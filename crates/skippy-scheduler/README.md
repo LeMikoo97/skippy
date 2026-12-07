@@ -52,6 +52,27 @@ enqueue-time score and is emitted as stale-fallback telemetry. New arrivals may
 re-rank the remaining queue. This request radix is scheduling-only and never
 changes unified-cache recency.
 
+## ANE work-unit planning (`ane_plan`)
+
+`skippy_scheduler::ane_plan` provides a runtime-independent (std-only) seam for
+scheduling heterogeneous Apple Neural Engine dispatches across models and worker
+pools:
+
+- `AneView` / `AnePlan`: checked constructors that enforce slot capacity,
+  per-model exclusivity, per-model concurrency caps, and CPU fallback
+  eligibility by construction.
+- `AneCostModel`: `FixedAneCost` and `OnlineAneCost` (recursive least squares
+  with forgetting and per-direction covariance bounds), plus lock-free
+  `SharedAneCostTerms` and `AneHostMetrics`.
+- `AnePolicy`: `LatencyBoundedAnePolicy` (priority, warm affinity, shortest
+  predicted runtime, starvation aging, contention capping, and CPU fallback
+  shedding) and `WorkBalancedAnePolicy` (longest-processing-time-first placement
+  and `assign_workers` for independent parallel batches).
+
+Consumers that need only `ane_plan` (such as `skippy-onnx`) depend on
+`skippy-scheduler` with `default-features = false`, avoiding the native runtime
+dependency.
+
 ## License
 
 Licensed under Apache-2.0.
