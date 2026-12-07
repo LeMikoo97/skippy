@@ -10,7 +10,8 @@ use anyhow::{Context, Result, ensure};
 use serde_json::Value;
 
 use crate::{
-    execution::SessionOptions,
+    ane_scheduler::{AneAssignment, AneRequest, AneScheduler, AneSchedulerConfig},
+    execution::{Device, SessionOptions},
     model::{Model as Engine, ModelBundle, OnnxTask},
     residency::{EngineLease, Residency},
 };
@@ -35,26 +36,42 @@ impl ModelConfig {
 pub struct Model {
     pub(crate) config: ModelConfig,
     residency: Residency<Engine>,
+    ane_scheduler: Arc<AneScheduler>,
     failure: Arc<Mutex<Option<(Instant, String)>>>,
 }
 
 pub struct Registry {
     pub(crate) models: BTreeMap<String, Arc<Model>>,
+    ane_scheduler: Arc<AneScheduler>,
 }
 
 impl Registry {
     pub fn new(configs: Vec<ModelConfig>) -> Result<Self> {
+        Self::with_ane_scheduler(configs, AneScheduler::new(AneSchedulerConfig::default()))
+    }
+
+    pub fn with_ane_scheduler(
+        configs: Vec<ModelConfig>,
+        ane_scheduler: Arc<AneScheduler>,
+    ) -> Result<Self> {
         let mut models = BTreeMap::new();
         for config in configs {
             config.validate()?;
             let id = config.model.clone();
-            let model = Model::new(config, None);
+            let model = Model::new(config, None, Arc::clone(&ane_scheduler));
             ensure!(
                 models.insert(id.clone(), model).is_none(),
                 "duplicate model ID: {id}"
             );
         }
-        Ok(Self { models })
+        Ok(Self {
+            models,
+            ane_scheduler,
+        })
+    }
+
+    pub fn ane_scheduler(&self) -> &Arc<AneScheduler> {
+        &self.ane_scheduler
     }
 
     pub fn select(&self, id: &str, task: OnnxTask) -> Result<Arc<Model>> {
@@ -95,19 +112,40 @@ impl Registry {
 }
 
 impl Model {
-    fn new(config: ModelConfig, engine: Option<Engine>) -> Arc<Self> {
+    fn new(
+        config: ModelConfig,
+        engine: Option<Engine>,
+        ane_scheduler: Arc<AneScheduler>,
+    ) -> Arc<Self> {
         Arc::new(Self {
             residency: Residency::new(config.idle_timeout, 32, engine),
             config,
+            ane_scheduler,
             failure: Arc::new(Mutex::new(None)),
         })
     }
 
     /// Load before publishing a managed model. Call on the manager's blocking worker.
     pub fn load_eager(config: ModelConfig) -> Result<Arc<Self>> {
+        Self::load_eager_with_scheduler(config, AneScheduler::shared_default())
+    }
+
+    /// Load before publishing a managed model using an explicit ANE scheduler.
+    pub fn load_eager_with_scheduler(
+        config: ModelConfig,
+        ane_scheduler: Arc<AneScheduler>,
+    ) -> Result<Arc<Self>> {
         config.validate()?;
-        let engine = config.bundle.load(&config.options, config.math)?;
-        Ok(Self::new(config, Some(engine)))
+        let engine = config.bundle.load_with_scheduler(
+            &config.options,
+            config.math,
+            Arc::clone(&ane_scheduler),
+        )?;
+        Ok(Self::new(config, Some(engine), ane_scheduler))
+    }
+
+    pub fn ane_scheduler(&self) -> &Arc<AneScheduler> {
+        &self.ane_scheduler
     }
     pub fn id(&self) -> &str {
         &self.config.model
@@ -139,13 +177,13 @@ impl Model {
     }
 
     pub async fn load(&self) -> Result<()> {
-        self.acquire().await.map(drop)
+        self.acquire_loaded().await.map(drop)
     }
 
-    pub(crate) async fn acquire(&self) -> Result<EngineLease<Engine>> {
+    async fn acquire_loaded(&self) -> Result<(EngineLease<Engine>, bool)> {
         let mut lease = self.residency.acquire().await?;
         if lease.engine().is_some() {
-            return Ok(lease);
+            return Ok((lease, true));
         }
         if let Some(message) = self.recent_failure() {
             anyhow::bail!("{message}");
@@ -153,9 +191,10 @@ impl Model {
         let bundle = self.config.bundle.clone();
         let options = self.config.options.clone();
         let math = self.config.math;
+        let ane_scheduler = Arc::clone(&self.ane_scheduler);
         let failure = self.failure.clone();
-        tokio::task::spawn_blocking(move || {
-            let loaded = bundle.load(&options, math);
+        let lease = tokio::task::spawn_blocking(move || {
+            let loaded = bundle.load_with_scheduler(&options, math, ane_scheduler);
             if let Ok(mut failure) = failure.lock() {
                 *failure = loaded
                     .as_ref()
@@ -163,9 +202,24 @@ impl Model {
                     .map(|error| (Instant::now(), error.to_string()));
             }
             *lease.engine() = Some(loaded?);
-            Ok(lease)
+            Ok::<_, anyhow::Error>(lease)
         })
         .await
-        .context("ONNX model loading worker failed")?
+        .context("ONNX model loading worker failed")??;
+        Ok((lease, false))
+    }
+
+    pub(crate) async fn acquire(&self) -> Result<EngineLease<Engine>> {
+        let (mut lease, resident_warm) = self.acquire_loaded().await?;
+        if self.config.options.device == Device::Ane {
+            let request =
+                AneRequest::for_task(&self.config.model, self.config.bundle.task(), resident_warm);
+            if let AneAssignment::Ane(grant) =
+                self.ane_scheduler.schedule_async(request, None).await?
+            {
+                lease.attach_ane_grant(grant);
+            }
+        }
+        Ok(lease)
     }
 }

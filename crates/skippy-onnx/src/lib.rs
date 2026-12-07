@@ -1,6 +1,7 @@
 //! ONNX graph execution and native task adapters for Skippy.
 
 pub mod adapters;
+pub mod ane_scheduler;
 pub mod backend;
 pub mod execution;
 mod inference_pool;

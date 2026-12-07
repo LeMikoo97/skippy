@@ -22,6 +22,10 @@ use super::{
     Compiled, InitialChoice, Review, Spec, TokenPolicy, UncertainOpening, check_cancel,
     compile::Generated,
 };
+use crate::ane_scheduler::{
+    AneAssignment, AneCostUnits, AneGrant, AneModelKey, AnePriority, AneRequest, AneScheduler,
+    AneWorkload,
+};
 use crate::execution::{
     Device, SessionOptions,
     compact_decoder::{self, cached_step::Bank, prompt},
@@ -45,6 +49,8 @@ pub(crate) struct Worker {
     send: SyncSender<Request>,
     busy: Arc<AtomicBool>,
     select: bool,
+    ane_scheduler: Option<Arc<AneScheduler>>,
+    model_key: AneModelKey,
 }
 
 struct Request {
@@ -55,6 +61,7 @@ struct Request {
     minimum_completion: usize,
     cancel: Arc<AtomicBool>,
     reply: mpsc::Sender<Reply>,
+    _ane_grant: Option<AneGrant>,
 }
 
 enum Reply {
@@ -126,6 +133,7 @@ impl Worker {
         encoder: PathBuf,
         decoder: PathBuf,
         contract: Contract,
+        ane_scheduler: Option<Arc<AneScheduler>>,
     ) -> Result<Option<Self>> {
         let cpu_only = options.coreml_cpu_only_control()?;
         let native_cpu_reference = cfg!(feature = "coreml-cpu-control")
@@ -146,7 +154,23 @@ impl Worker {
         } else {
             SequenceMode::Ane
         };
-        Self::spawn(encoder, decoder, contract, mode, select, synchronous)
+        let scheduler = (mode == SequenceMode::Ane)
+            .then_some(ane_scheduler)
+            .flatten();
+        let model_key = AneModelKey::from_name(&format!(
+            "{}:packed-sequence",
+            encoder.parent().unwrap_or(&encoder).display()
+        ));
+        Self::spawn(
+            encoder,
+            decoder,
+            contract,
+            mode,
+            select,
+            synchronous,
+            scheduler,
+            model_key,
+        )
     }
 
     pub(crate) fn for_cpu_review(
@@ -154,6 +178,7 @@ impl Worker {
         decoder: PathBuf,
         contract: Contract,
     ) -> Result<Option<Self>> {
+        let model_key = AneModelKey::from_name("packed-sequence:cpu-review");
         Self::spawn(
             encoder,
             decoder,
@@ -161,9 +186,12 @@ impl Worker {
             SequenceMode::CpuReview,
             false,
             false,
+            None,
+            model_key,
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn spawn(
         encoder: PathBuf,
         decoder: PathBuf,
@@ -171,6 +199,8 @@ impl Worker {
         mode: SequenceMode,
         select: bool,
         synchronous: bool,
+        ane_scheduler: Option<Arc<AneScheduler>>,
+        model_key: AneModelKey,
     ) -> Result<Option<Self>> {
         let busy = Arc::new(AtomicBool::new(false));
         let worker_busy = Arc::clone(&busy);
@@ -221,11 +251,18 @@ impl Worker {
                         })
                     };
                     drop(request.features);
+                    drop(request._ane_grant);
                     worker_busy.store(false, Ordering::Release);
                     let _ = request.reply.send(result);
                 }
             }) {
-            Ok(_) => Ok(Some(Self { send, busy, select })),
+            Ok(_) => Ok(Some(Self {
+                send,
+                busy,
+                select,
+                ane_scheduler,
+                model_key,
+            })),
             Err(error) => {
                 tracing::debug!(%error, "native sequence worker unavailable");
                 Ok(None)
@@ -255,6 +292,26 @@ impl Worker {
         {
             return Ok(Outcome::Fallback(features));
         }
+        let ane_grant = if let Some(scheduler) = &self.ane_scheduler {
+            let request = AneRequest {
+                model: self.model_key,
+                workload: AneWorkload::PackedSequence,
+                priority: AnePriority::Normal,
+                units: AneCostUnits::new(5.0).unwrap_or(AneCostUnits::ONE),
+                exclusive_model: true,
+                can_fallback_cpu: true,
+                resident_warm: true,
+            };
+            match scheduler.try_schedule_sync(request) {
+                AneAssignment::Ane(grant) => Some(grant),
+                AneAssignment::CpuFallback => {
+                    self.busy.store(false, Ordering::Release);
+                    return Ok(Outcome::Fallback(features));
+                }
+            }
+        } else {
+            None
+        };
         let features = Arc::new(features);
         let worker_cancel = Arc::new(AtomicBool::new(false));
         let (reply, receive) = mpsc::channel();
@@ -268,6 +325,7 @@ impl Worker {
                 minimum_completion,
                 cancel: Arc::clone(&worker_cancel),
                 reply,
+                _ane_grant: ane_grant,
             })
             .is_ok()
         {
@@ -891,6 +949,8 @@ mod tests {
             send,
             busy: Arc::clone(&busy),
             select: false,
+            ane_scheduler: None,
+            model_key: AneModelKey::from_name("test-packed-sequence"),
         };
         let (resume, wait) = mpsc::channel();
         let (ready, prepared) = mpsc::channel();
@@ -921,6 +981,56 @@ mod tests {
         let warm = worker.run(vec![3.0], &[0], false, 1, 0, &cancel)?;
         assert!(matches!(warm, Outcome::Tokens(result) if result.tokens == [5]));
         task.join().expect("mock native worker failed");
+        Ok(())
+    }
+
+    #[test]
+    fn saturated_ane_scheduler_routes_packed_sequence_worker_to_fallback() -> Result<()> {
+        use crate::ane_scheduler::{
+            AneLimits, AneSchedulerConfig, AneSlots, ContentionCap, FallbackWait,
+            LatencyBoundedAnePolicy, LatencyBoundedParams, MaxWait,
+        };
+        use std::num::{NonZeroU32, NonZeroUsize};
+
+        let scheduler = AneScheduler::new(AneSchedulerConfig {
+            limits: AneLimits {
+                max_in_flight: AneSlots::new(NonZeroUsize::new(1).unwrap()),
+                max_batch_pick: NonZeroUsize::new(1).unwrap(),
+                max_per_model: NonZeroUsize::new(1).unwrap(),
+            },
+            policy: Box::new(LatencyBoundedAnePolicy::new(LatencyBoundedParams {
+                contention_cap: ContentionCap::from_millis(NonZeroU32::new(50).unwrap()),
+                max_wait: MaxWait::DEFAULT,
+                fallback_wait: FallbackWait::IMMEDIATE,
+            })),
+            ..AneSchedulerConfig::default()
+        });
+        let occupied = scheduler.try_schedule_sync(AneRequest {
+            model: AneModelKey::from_name("other-model"),
+            workload: AneWorkload::CoreMlGraph,
+            priority: AnePriority::Interactive,
+            units: AneCostUnits::ONE,
+            exclusive_model: true,
+            can_fallback_cpu: false,
+            resident_warm: true,
+        });
+        assert!(matches!(occupied, AneAssignment::Ane(_)));
+
+        let (send, jobs) = mpsc::sync_channel::<Request>(1);
+        let worker = Worker {
+            send,
+            busy: Arc::new(AtomicBool::new(false)),
+            select: false,
+            ane_scheduler: Some(Arc::clone(&scheduler)),
+            model_key: AneModelKey::from_name("whisper:packed-sequence"),
+        };
+        let cancel = AtomicBool::new(false);
+        let shed = worker.run(vec![1.0], &[0], false, 1, 0, &cancel)?;
+        assert!(matches!(shed, Outcome::Fallback(values) if values == [1.0]));
+        assert!(matches!(jobs.try_recv(), Err(mpsc::TryRecvError::Empty)));
+
+        drop(occupied);
+        assert_eq!(scheduler.snapshot().active, 0);
         Ok(())
     }
 }

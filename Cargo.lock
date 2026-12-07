@@ -6228,6 +6228,7 @@ dependencies = [
  "skippy-model-artifact",
  "skippy-onnx-protobuf",
  "skippy-runtime",
+ "skippy-scheduler",
  "skippy-serving",
  "tempfile",
  "tokenizers 0.22.2",

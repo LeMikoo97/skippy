@@ -9,8 +9,9 @@ mod math;
 mod orientation;
 mod recognition;
 
-use std::{borrow::Cow, path::Path};
+use std::{borrow::Cow, path::Path, sync::Arc};
 
+use crate::ane_scheduler::AneScheduler;
 use crate::execution::Graph as Session;
 use anyhow::{Context, Result, bail};
 use image::GrayImage;
@@ -82,6 +83,15 @@ impl Engine {
         options: &SessionOptions,
         math: bool,
     ) -> Result<Self> {
+        Self::load_with_scheduler(model_dir, options, math, AneScheduler::shared_default())
+    }
+
+    pub(crate) fn load_with_scheduler(
+        model_dir: &Path,
+        options: &SessionOptions,
+        math: bool,
+        ane_scheduler: Arc<AneScheduler>,
+    ) -> Result<Self> {
         options.validate()?;
         let metadata: serde_json::Value = serde_json::from_slice(
             &std::fs::read(model_dir.join("meta.json")).context("read Indra meta.json")?,
@@ -98,7 +108,8 @@ impl Engine {
             })
             .transpose()?;
         let detector = options.load(&model_dir.join("det.onnx"))?;
-        let recognizers = Recognizers::load(model_dir, &metadata, options)?;
+        let recognizers =
+            Recognizers::load_with_scheduler(model_dir, &metadata, options, ane_scheduler)?;
         let order = model_dir.join("order.onnx");
         let order = order.is_file().then(|| options.load(&order)).transpose()?;
         let orientation = model_dir.join("orient.onnx");

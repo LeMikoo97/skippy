@@ -11,6 +11,8 @@ use std::{
 use anyhow::{Result, anyhow};
 use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard, OwnedSemaphorePermit, Semaphore};
 
+use crate::ane_scheduler::AneGrant;
+
 pub struct Residency<E> {
     engine: Arc<AsyncMutex<Option<E>>>,
     activity: Arc<Activity>,
@@ -29,6 +31,9 @@ struct RequestLease {
 }
 
 pub struct EngineLease<E> {
+    // Drop the ANE grant first so the slot is observed and released before the
+    // per-model mutex unlocks for the next queued caller.
+    ane_grant: Option<AneGrant>,
     engine: OwnedMutexGuard<Option<E>>,
     _request: RequestLease,
 }
@@ -59,6 +64,7 @@ impl<E> Residency<E> {
         };
         let engine = self.engine.clone().lock_owned().await;
         Ok(EngineLease {
+            ane_grant: None,
             engine,
             _request: request,
         })
@@ -95,6 +101,10 @@ impl<E> Residency<E> {
 impl<E> EngineLease<E> {
     pub fn engine(&mut self) -> &mut Option<E> {
         &mut self.engine
+    }
+
+    pub(crate) fn attach_ane_grant(&mut self, grant: AneGrant) {
+        self.ane_grant = Some(grant);
     }
 }
 

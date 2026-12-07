@@ -3,9 +3,11 @@
 use std::{
     collections::BTreeMap,
     path::{Path, PathBuf},
+    sync::Arc,
 };
 
 use crate::adapters::pixels::{inverted_padded_gray, resize_gray_triangle};
+use crate::ane_scheduler::{AneModelKey, AneScheduler};
 use crate::execution::Graph as Session;
 use anyhow::{Context, Result, bail};
 use image::GrayImage;
@@ -14,7 +16,7 @@ use unicode_normalization::UnicodeNormalization;
 
 use super::Line;
 use crate::execution::SessionOptions;
-use crate::inference_pool::{InferencePool, balance_jobs};
+use crate::inference_pool::InferencePool;
 
 const PAD_X: f32 = 0.3;
 const PAD_Y: f32 = 0.2;
@@ -68,6 +70,8 @@ pub struct Recognizers {
 
 struct ParallelRecognition {
     pool: InferencePool,
+    ane_scheduler: Arc<AneScheduler>,
+    model_key: AneModelKey,
     workers: Vec<RecognitionWorker>,
     directory: PathBuf,
     metadata: serde_json::Value,
@@ -85,14 +89,27 @@ struct RecognitionWorker {
 }
 
 impl Recognizers {
+    #[allow(dead_code)]
     pub fn load(
         model_dir: &Path,
         metadata: &serde_json::Value,
         options: &SessionOptions,
     ) -> Result<Self> {
+        Self::load_with_scheduler(model_dir, metadata, options, AneScheduler::shared_default())
+    }
+
+    pub fn load_with_scheduler(
+        model_dir: &Path,
+        metadata: &serde_json::Value,
+        options: &SessionOptions,
+        ane_scheduler: Arc<AneScheduler>,
+    ) -> Result<Self> {
+        let model_key = AneModelKey::from_name(&format!("{}:ocr-lines", model_dir.display()));
         let parallel = InferencePool::for_independent_calls(options).map(|(pool, options)| {
             ParallelRecognition {
                 pool,
+                ane_scheduler,
+                model_key,
                 workers: Vec::new(),
                 directory: model_dir.to_owned(),
                 metadata: metadata.clone(),
@@ -110,25 +127,41 @@ impl Recognizers {
         let Some(parallel) = self.parallel.as_mut() else {
             return self.primary.recognize_lines(page, boxes);
         };
-        let workers = parallel.pool.workers().min(boxes.len());
-        if workers <= 1 {
-            return self.primary.recognize_lines(page, boxes);
-        }
-        if let Err(error) = parallel.prepare_workers(workers - 1) {
-            tracing::warn!(%error, "could not prepare recognition workers");
-            self.parallel = None;
+        let max_workers = parallel.pool.workers().min(boxes.len());
+        if max_workers <= 1 {
             return self.primary.recognize_lines(page, boxes);
         }
         let costs = boxes
             .iter()
             .map(|&[left, top, right, bottom]| (right - left).max(1.0) / (bottom - top).max(1.0))
             .collect::<Vec<_>>();
-        let batches = balance_jobs(&costs, workers);
-        let jobs = std::iter::once(&mut self.primary)
-            .chain(parallel.workers[..workers - 1].iter_mut())
+        let (extra_grants, batches) = parallel.ane_scheduler.plan_ocr_batches(
+            parallel.model_key,
+            &costs,
+            max_workers,
+            !parallel.workers.is_empty(),
+        );
+        let workers = batches.len();
+        if workers <= 1 {
+            drop(extra_grants);
+            return self.primary.recognize_lines(page, boxes);
+        }
+        if let Err(error) = parallel.prepare_workers(workers - 1) {
+            tracing::warn!(%error, "could not prepare recognition workers");
+            drop(extra_grants);
+            self.parallel = None;
+            return self.primary.recognize_lines(page, boxes);
+        }
+        let jobs = std::iter::once((&mut self.primary, None))
+            .chain(
+                parallel.workers[..workers - 1]
+                    .iter_mut()
+                    .zip(extra_grants.into_iter().map(Some)),
+            )
             .zip(batches)
             .collect();
-        let batches = parallel.pool.try_map(jobs, |(worker, indices)| {
+        let batches = parallel.pool.try_map(jobs, |((worker, grant), indices)| {
+            let _ane_grant = grant;
             let assigned = indices
                 .iter()
                 .map(|&index| boxes[index])

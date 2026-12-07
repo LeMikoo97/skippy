@@ -1,6 +1,7 @@
 //! A complete ONNX model bundle selected by Skippy's artifact resolver.
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use anyhow::{Context, Result, ensure};
 use skippy_model_artifact::onnx::OnnxBundle;
@@ -9,6 +10,7 @@ pub use skippy_model_artifact::onnx::{OnnxTask, OnnxVariant};
 
 use crate::{
     adapters::{self, ModelKind, Variant, classification::Classifier, embedding::TextEncoder},
+    ane_scheduler::AneScheduler,
     execution::SessionOptions,
     ocr,
 };
@@ -67,6 +69,25 @@ impl ModelBundle {
     }
 
     pub fn load(&self, options: &SessionOptions, math: bool) -> Result<Model> {
+        self.load_inner(options, math, AneScheduler::shared_default(), false)
+    }
+
+    pub(crate) fn load_with_scheduler(
+        &self,
+        options: &SessionOptions,
+        math: bool,
+        ane_scheduler: Arc<AneScheduler>,
+    ) -> Result<Model> {
+        self.load_inner(options, math, ane_scheduler, true)
+    }
+
+    fn load_inner(
+        &self,
+        options: &SessionOptions,
+        math: bool,
+        ane_scheduler: Arc<AneScheduler>,
+        model_managed_ane: bool,
+    ) -> Result<Model> {
         options.validate()?;
         if math {
             ensure!(
@@ -76,10 +97,11 @@ impl ModelBundle {
         }
         let kind = match self.bundle.task {
             OnnxTask::DocumentOcr => {
-                return Ok(Model::Ocr(Box::new(ocr::Engine::load_with_execution(
+                return Ok(Model::Ocr(Box::new(ocr::Engine::load_with_scheduler(
                     &self.directory,
                     options,
                     math,
+                    ane_scheduler,
                 )?)));
             }
             OnnxTask::TextEmbedding => {
@@ -102,9 +124,17 @@ impl ModelBundle {
             OnnxVariant::Fp32 => Variant::Fp32,
             OnnxVariant::Int8 => Variant::Int8,
         };
-        let task =
-            adapters::Engine::load_with_execution(kind, &self.directory, options, variant)
-                .with_context(|| format!("load ONNX bundle from {}", self.directory.display()))?;
+        // When managed by `registry::Model`, the outer model lease already holds
+        // the ANE slot for the transcription request, avoiding double-charging.
+        let adapter_scheduler = (!model_managed_ane).then_some(ane_scheduler);
+        let task = adapters::Engine::load_with_scheduler(
+            kind,
+            &self.directory,
+            options,
+            variant,
+            adapter_scheduler,
+        )
+        .with_context(|| format!("load ONNX bundle from {}", self.directory.display()))?;
         Ok(Model::Adapter(task))
     }
 }
