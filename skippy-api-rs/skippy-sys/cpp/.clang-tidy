@@ -1,13 +1,19 @@
 # Rust boundary (TYPE-RULES.md §5): the bridge is the exception barrier.
 # Generated cxx headers (target/cxxbridge, rust/cxx.h) are outside this filter
 # and are never diagnosed.
-InheritParentConfig: true
 Checks: >
+  -*,
+  bugprone-*,
+  performance-*,
+  -performance-enum-size,
+  skippy-no-mutex,
   skippy-bridge-barrier,
   skippy-no-alloc-in-oom-handler,
   skippy-rust-string-lossy,
-  skippy-explicit-narrowing
+  skippy-explicit-narrowing,
+  skippy-span-buffer-extent
 HeaderFilterRegex: 'skippy-sys/cpp/.*'
+WarningsAsErrors: '*'
 
 CheckOptions:
   skippy-bridge-barrier.FileRegex: 'bridge\.cpp$'

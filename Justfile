@@ -261,8 +261,10 @@ skippy-llama-api-tidy *CHECKS="":
       printf '%s\n' "plugin failed to load in $tidy: $plugin" >&2
       exit 1
     fi
-    if [[ ! -d skippy-api-rs/target/cxxbridge ]]; then
+    cxxbridge_dir="$(find skippy-api-rs/target -maxdepth 3 -path '*/cxxbridge' -type d 2>/dev/null | sort | head -1 || true)"
+    if [[ -z "$cxxbridge_dir" ]]; then
       cargo check --manifest-path skippy-api-rs/Cargo.toml --locked
+      cxxbridge_dir="$(find skippy-api-rs/target -maxdepth 3 -path '*/cxxbridge' -type d | sort | head -1)"
     fi
     load_args=(--load="$plugin")
     checks="${1:-}"
@@ -292,7 +294,7 @@ skippy-llama-api-tidy *CHECKS="":
       -I skippy_api/include \
       -I "{{llama_dir}}/include" \
       -I "{{llama_dir}}/ggml/include" \
-      -I skippy-api-rs/target/cxxbridge \
+      -I "$cxxbridge_dir" \
       -I "$cxx_include" 2>&1 | tee -a "$log"
     if [[ "${checks:-*}" == "*" && -f "$repo_root/skippy_api/tidy/debt.txt" ]]; then
       debt="$repo_root/skippy_api/tidy/debt.txt"
