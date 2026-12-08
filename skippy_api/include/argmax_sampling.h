@@ -64,6 +64,10 @@ struct LogitBias {
     float bias;
 };
 
+/// Plans with at most this many distinct in-range biased tokens keep no
+/// per-token mask: their maximum resolves from the token list alone.
+inline constexpr std::size_t kSparseBiasLimit = 64;
+
 /// Immutable per-request bias index for the argmax fast path. Biases apply
 /// in sequence onto the original logit — never pre-summed, because float
 /// addition is order-sensitive and the reference chain applies them in order.
@@ -72,9 +76,11 @@ class ArgmaxPlan {
 public:
     ArgmaxPlan() = default;
 
-    /// Builds the index for a vocabulary of `n_vocab` tokens. The membership
-    /// mask is one byte per token, so `n_vocab` must be the model's real
-    /// vocabulary size, never a file-supplied or caller-inflated count.
+    /// Builds the index for a vocabulary of `n_vocab` tokens, which must be
+    /// the model's real vocabulary size, never a file-supplied or
+    /// caller-inflated count. Up to `kSparseBiasLimit` distinct in-range
+    /// tokens are indexed by token list alone; a wider bias set also gets a
+    /// one-byte-per-token membership mask over the whole vocabulary.
     explicit ArgmaxPlan(std::span<const LogitBias> biases, std::int32_t n_vocab);
 
     /// The unique biased argmax, or nullopt when the maximum is tied, NaN,
@@ -93,7 +99,22 @@ private:
         std::uint32_t count;
     };
 
+    void build_dense(std::span<const LogitBias> biases);
+    void build_sparse(std::span<const LogitBias> biases, std::span<const Token> unique);
+    /// Sparse plans (no mask): a vectorisable resolution over the whole row,
+    /// falling back to a merge-cursor scan when a biased token held and lost
+    /// the raw maximum.
+    [[nodiscard]] std::optional<Token> select_sparse(std::span<const float> row) const noexcept;
+    [[nodiscard]] std::optional<Token>
+    select_skipping(std::span<const float> row,
+                    const std::array<float, kSparseBiasLimit>& scores) const noexcept;
+    /// Dense plans: the membership-masked scan.
+    [[nodiscard]] std::optional<Token> select_dense(std::span<const float> row) const noexcept;
+
+    /// Empty unless the plan is dense.
     std::vector<std::uint8_t> biased_;
+    /// Sparse plans keep this sorted by token so `select_skipping` advances a
+    /// single cursor past the biased entries.
     std::vector<Biased> tokens_;
     std::vector<float> values_;
     std::int32_t n_vocab_ = 0;
