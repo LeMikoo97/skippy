@@ -147,4 +147,9 @@ StagedSession::embed(std::span<const llama_token> tokens, std::span<float> outpu
     return static_cast<std::uint32_t>(written); // bounded by: positive int32_t, see above
 }
 
+std::expected<void, StagedFailure> StagedSession::reset() {
+    ErrorSlot error;
+    return check(skippy_session_reset(session_.get(), &error.raw), error);
+}
+
 } // namespace skippy::llama

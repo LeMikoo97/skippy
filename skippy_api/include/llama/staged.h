@@ -99,6 +99,10 @@ public:
     [[nodiscard]] std::expected<std::uint32_t, StagedFailure>
     embed(std::span<const llama_token> tokens, std::span<float> output);
 
+    /// Clears recorded tokens and KV state so the session can be re-fed from
+    /// position zero.
+    [[nodiscard]] std::expected<void, StagedFailure> reset();
+
     [[nodiscard]] skippy_session* native() const noexcept { return session_.get(); }
 
 private:
