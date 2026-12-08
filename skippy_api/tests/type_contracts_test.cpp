@@ -3,10 +3,13 @@
 // a finding: the rule, pinned. The llama-side types carry their own pins in
 // their headers, where llama.h is on the include path.
 //
-// The pins are trait-based rather than requires-based: a requires-expression
-// over a concrete type is a hard error on the older toolchains in the lane
-// matrix, and a pin that breaks the build the wrong way protects nothing.
+// The pins are trait- or concept-based rather than raw requires-based: an
+// invalid expression in a requires-expression over concrete types is a hard
+// error on every toolchain (nothing is substituted, so nothing fails softly),
+// and a pin that breaks the build the wrong way protects nothing.
 
+#include "export_buffer.h"
+#include "plan_store.h"
 #include "skippy/failure.h"
 #include "skippy/geometry.h"
 #include "skippy/narrow.h"
@@ -14,10 +17,13 @@
 #include "types.h"
 #include "workload_error.h"
 
+#include <concepts>
 #include <cstdint>
 #include <functional>
+#include <span>
 #include <type_traits>
 #include <utility>
+#include <vector>
 
 // ---- T6 narrow/checked_*: the only integer-cast spelling ------------------
 
@@ -56,6 +62,33 @@ static_assert(noexcept(skippy::Failure<Code>::out_of_memory()));
 static_assert(noexcept(skippy::Failure<Code>::internal(std::declval<std::string_view>())));
 static_assert(std::is_nothrow_move_constructible_v<skippy::Failure<Code>>);
 } // namespace contracts
+
+// ---- PlanLease: the configs are a borrow behind a pin (TYPE-RULES.md 3.1, 4) --
+
+static_assert(!std::is_copy_constructible_v<skippy::PlanLease>);
+static_assert(std::is_nothrow_move_constructible_v<skippy::PlanLease>);
+static_assert(std::is_nothrow_destructible_v<skippy::PlanLease>);
+// Configs cannot be constructed without the pin they borrow from.
+static_assert(!std::is_constructible_v<skippy::PlanLease, std::vector<skippy::StageLoadConfig>>);
+// A named lease hands out its configs; a temporary cannot. Through concepts
+// because an invalid expression in a concrete requires-expression is a hard
+// error, not false (the WorkloadFailure probe below is the same shape).
+template <typename T>
+concept ConfigsOfLease = requires(T& lease) { lease.configs(); };
+template <typename T>
+concept ConfigsOfTemporary = requires(T lease) { std::move(lease).configs(); };
+static_assert(ConfigsOfLease<skippy::PlanLease>);
+static_assert(!ConfigsOfTemporary<skippy::PlanLease>);
+// They leave only as a view by value, never as a reference that could be moved from.
+static_assert(std::same_as<decltype(std::declval<const skippy::PlanLease&>().configs()),
+                           std::span<const skippy::StageLoadConfig>>);
+
+// ---- ExportBuffer: an owner whose move leaves an empty source (3.1, 3.4) ----
+
+static_assert(!std::is_copy_constructible_v<skippy::ExportBuffer>);
+static_assert(std::is_nothrow_move_constructible_v<skippy::ExportBuffer>);
+static_assert(std::is_nothrow_move_assignable_v<skippy::ExportBuffer>);
+static_assert(std::is_nothrow_destructible_v<skippy::ExportBuffer>);
 
 // ---- layout facts the ABI depends on ----------------------------------------
 

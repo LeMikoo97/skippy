@@ -145,6 +145,7 @@ option(SKIPPY_API_BUILD_TESTS "Build Skippy API tests" OFF)
 if(SKIPPY_API_BUILD_TESTS)
   include(FetchContent)
   enable_testing()
+  find_package(Threads REQUIRED)
 
   if(NOT TARGET GTest::gmock_main)
     FetchContent_Declare(
@@ -215,6 +216,7 @@ if(SKIPPY_API_BUILD_TESTS)
             GTest::gmock_main
             rapidcheck
             rapidcheck_gtest
+            Threads::Threads
     )
   include(GoogleTest)
   gtest_discover_tests(skippy_api_tests)

@@ -55,12 +55,12 @@ int main(
         std::cerr << "plan: " << lease.error().message << "\n";
         return 1;
     }
-    if (stage_index >= lease->configs.size()) {
+    if (stage_index >= lease->configs().size()) {
         std::cerr << "stage " << stage_index << " is out of range\n";
         return 2;
     }
 
-    const auto spec = skippy::llama::own(lease->configs[stage_index]);
+    const auto spec = skippy::llama::own(lease->configs()[stage_index]);
     auto model = skippy::llama::StagedModel::open(path, spec);
     if (!model) {
         std::cerr << "open: " << model.error().message << " (status " << model.error().status

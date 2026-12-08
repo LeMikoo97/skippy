@@ -312,7 +312,7 @@ PlanStagesResult Bridge::plan_stages(rust::Str path, std::uint32_t stage_count) 
         // The lease pins the plans these configs borrow from; it lives as long as
         // the loop below and the strings are copied into StagePlanInfo anyway.
 
-        for (const skippy::StageLoadConfig& config : lease->configs) {
+        for (const skippy::StageLoadConfig& config : lease->configs()) {
             StagePlanInfo info{};
             info.stage_index = config.stage_index;
             info.profile_id_hex = hex_of(config.profile_id);
@@ -403,7 +403,7 @@ StagedModelResult Bridge::load_staged_model(rust::Str path, std::uint32_t stages
             result.error = rust::String::lossy(lease.error().message);
             return result;
         }
-        const auto spec = skippy::llama::own(lease->configs[index]);
+        const auto spec = skippy::llama::own(lease->configs()[index]);
         auto model = skippy::llama::StagedModel::open(model_path, spec);
         if (!model) {
             result.error = rust::String::lossy(model.error().message);
