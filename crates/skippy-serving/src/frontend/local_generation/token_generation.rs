@@ -1058,6 +1058,22 @@ impl StageOpenAiBackend {
                     DFlashSpanProgress::NotUsed => {}
                 }
             }
+            let stream_direct_decode = first_post_decode_checkpoint_attempted
+                && !request.native_mtp_enabled
+                && state.dflash.is_none()
+                && state.linear_proposal_max_tokens == 0
+                && !state.generation_hooks_active
+                && !self.commits_local_receipt(request);
+            if stream_direct_decode {
+                self.decode_token_stream(
+                    request,
+                    session_id,
+                    &mut state,
+                    receipt_cancelled,
+                    emit_token,
+                )?;
+                break;
+            }
             let control = self.decode_one_token(request, session_id, &mut state, emit_token)?;
             if !first_post_decode_checkpoint_attempted && state.generated_token_ids.len() == 1 {
                 first_post_decode_checkpoint_attempted = true;

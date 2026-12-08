@@ -7,6 +7,7 @@ use crate::frontend::generation::{
     GenerationCacheStats, LocalGeneration, PhaseTimer, StageOpenAiBackend, TokenControl,
     decode_token_phase,
 };
+use crate::frontend::iteration_scheduler::DirectDecodeStreamRequest;
 use crate::frontend::iteration_scheduler::iteration_work::{IterationWork, StepRequestMeta};
 use crate::frontend::{NativeMtpDraft, NativeMtpDraftOrigin};
 
@@ -244,6 +245,129 @@ impl StageOpenAiBackend {
             self.emit_openai_phase("stage.openai_decode_token", token_timer, token_attrs);
         }
         emit_token(state.current)
+    }
+
+    pub(super) fn decode_token_stream(
+        &self,
+        request: &LocalGeneration<'_>,
+        session_id: &str,
+        state: &mut DecodeState,
+        receipt_cancelled: &mut bool,
+        emit_token: &mut impl FnMut(i32) -> InferenceResult<TokenControl>,
+    ) -> InferenceResult<()> {
+        let max_steps = (request.max_tokens as usize).saturating_sub(state.decoded_tokens);
+        if max_steps == 0 {
+            return Ok(());
+        }
+        let before_decode = self.take_pending_decode_headroom(session_id, state);
+        let step_meta = StepRequestMeta {
+            produced_tokens: u32::try_from(state.decoded_tokens).unwrap_or(u32::MAX),
+            context_tokens: request
+                .prompt_token_ids
+                .len()
+                .saturating_add(state.decoded_tokens),
+            output_bound: std::num::NonZeroU32::new(request.max_tokens),
+            ..StepRequestMeta::default()
+        };
+        let result = self.iteration_scheduler.execute_decode_stream(
+            DirectDecodeStreamRequest {
+                session_id,
+                initial_token: state.current,
+                max_steps,
+                sampling: request.sampling.enabled.then_some(request.sampling),
+                ignore_eos: request.sampling.ignore_eos,
+                step_meta,
+                cancellation: request.cancellation,
+                before_execute: before_decode,
+            },
+            |outcome| {
+                let decode_step = state.decoded_tokens;
+                let token_timer = PhaseTimer::start();
+                let decoding = state
+                    .emit_token_debug
+                    .then(|| self.enter_openai_phase(&token_timer))
+                    .flatten();
+                state.current = outcome.predicted;
+                state.runtime_lock_wait_ms += outcome.runtime_lock_wait_ms;
+                state.runtime_lock_wait_max_ms = state
+                    .runtime_lock_wait_max_ms
+                    .max(outcome.runtime_lock_wait_ms);
+                state.runtime_lock_hold_ms += outcome.runtime_lock_hold_ms;
+                state.runtime_lock_hold_max_ms = state
+                    .runtime_lock_hold_max_ms
+                    .max(outcome.runtime_lock_hold_ms);
+                state.runtime_lock_acquires += 1;
+                state.decoded_tokens += 1;
+                state.generated_token_ids.push(state.current);
+                drop(decoding);
+                if state.emit_token_debug {
+                    let mut token_attrs = self.openai_attrs(request.ids);
+                    token_attrs.insert("llama_stage.decode_step".to_string(), json!(decode_step));
+                    token_attrs.insert(
+                        "llama_stage.decode_token_phase".to_string(),
+                        json!(decode_token_phase(
+                            u32::try_from(decode_step).unwrap_or(u32::MAX)
+                        )),
+                    );
+                    token_attrs.insert(
+                        "llama_stage.stage0_compute_ms".to_string(),
+                        json!(token_timer.elapsed_ms()),
+                    );
+                    token_attrs.insert(
+                        "llama_stage.decode_call_ms".to_string(),
+                        json!(outcome.runtime_lock_hold_ms),
+                    );
+                    token_attrs.insert(
+                        "llama_stage.decode_batch_size".to_string(),
+                        json!(outcome.batch_size),
+                    );
+                    token_attrs.insert(
+                        "llama_stage.decode_batch_wait_ms".to_string(),
+                        json!(outcome.batch_wait_ms),
+                    );
+                    token_attrs.insert("llama_stage.signal_ms".to_string(), json!(0.0));
+                    token_attrs.insert(
+                        "llama_stage.runtime_lock_wait_ms".to_string(),
+                        json!(outcome.runtime_lock_wait_ms),
+                    );
+                    token_attrs.insert(
+                        "llama_stage.runtime_lock_hold_ms".to_string(),
+                        json!(outcome.runtime_lock_hold_ms),
+                    );
+                    token_attrs.insert(
+                        "llama_stage.predicted_token".to_string(),
+                        json!(state.current),
+                    );
+                    token_attrs
+                        .insert("llama_stage.message_kind".to_string(), json!("DecodeToken"));
+                    self.emit_openai_phase("stage.openai_decode_token", token_timer, token_attrs);
+                }
+                let control = emit_token(state.current)?;
+                if control == TokenControl::Stop {
+                    state.stopped = true;
+                }
+                Ok(control)
+            },
+        );
+        match result {
+            Ok(undelivered) => {
+                super::token_generation::include_undelivered_samples(
+                    &mut state.decoded_tokens,
+                    &mut state.generated_token_ids,
+                    &undelivered,
+                );
+                Ok(())
+            }
+            Err(error) => {
+                if request
+                    .cancellation
+                    .is_some_and(skippy_inference_api::CancellationToken::is_cancelled)
+                {
+                    *receipt_cancelled = true;
+                }
+                Err(error)
+            }
+        }
     }
 
     pub(super) fn emit_decode_summary(
