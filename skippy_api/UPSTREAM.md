@@ -114,6 +114,17 @@ the dispatch, not façade work.
 workload is permanently narrow; worth an upstream look at narrow-matrix tiling
 on Metal.
 
+### Linux vector `exp` follow-up for `logit_math`
+
+`skippy_api/src/logit_math.cpp` uses Apple Accelerate (`vDSP_vsadd`, `vDSP_vthr`
+at `-104.0F`, `vvexpf`) with shared 4-lane `double` tile reduction on macOS
+(1.87× on `log_sum_exp` and 2.54× on single-pass `logit_entropy` over
+128k–256k vocab rows on arm64 @ `aaa3cace`). Non-Apple platforms currently run
+`PortableKernel` (scalar `std::exp` over the same 4,096-float stack tile);
+dropping Google Highway (`hwy::contrib::math::Exp`) or SLEEF into
+`PortableKernel::fill` is the planned Linux SIMD follow-up without changing any
+caller or accuracy contract.
+
 ## Hardening observations (non-vulnerabilities)
 
 - **O(n²) duplicate detection** in `gguf.cpp`: duplicate KV keys and duplicate
