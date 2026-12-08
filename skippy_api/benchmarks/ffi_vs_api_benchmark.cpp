@@ -623,6 +623,13 @@ template <bool UseFfi> void BatchBuild(benchmark::State& state) {
 
     for (auto _ : state) {
         if constexpr (UseFfi) {
+#ifdef __clang__
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+#elifdef __GNUC__
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wdeprecated-declarations"
+#endif
             llama_batch batch = llama_batch_init(count, 0, 1);
             for (std::int32_t i = 0; i < count; ++i) {
                 batch.token[i] = static_cast<llama_token>(tokens[static_cast<std::size_t>(i)]);
@@ -633,6 +640,11 @@ template <bool UseFfi> void BatchBuild(benchmark::State& state) {
             }
             benchmark::DoNotOptimize(batch.n_tokens);
             llama_batch_free(batch);
+#ifdef __clang__
+#pragma clang diagnostic pop
+#elifdef __GNUC__
+#pragma GCC diagnostic pop
+#endif
         } else {
             skippy::detail::fill_embedding_batch(**reusable, view, skippy::SequenceId{0});
             benchmark::DoNotOptimize((*reusable)->n_tokens);

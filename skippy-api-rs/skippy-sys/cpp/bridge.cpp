@@ -228,7 +228,8 @@ ModelResult to_result(llama::LlamaRuntime& runtime,
     }
     std::unique_ptr<Model> model{new (std::nothrow) Model(std::move(*loaded))};
     if (!model) {
-        (void)runtime.unload_model(*loaded);
+        if (!runtime.unload_model(*loaded)) { /* best-effort cleanup on OOM */
+        }
         return {.status = RuntimeStatus::AllocationFailed, .model = nullptr, .error = {}};
     }
     return {.status = RuntimeStatus::Ok, .model = std::move(model), .error = {}};
@@ -239,7 +240,8 @@ SessionResult to_result(llama::LlamaRuntime& runtime,
     if (!created) return {.status = to_status(created.error()), .session = nullptr};
     std::unique_ptr<Session> session{new (std::nothrow) Session(std::move(*created))};
     if (!session) {
-        (void)runtime.release_session(*created);
+        if (!runtime.release_session(*created)) { /* best-effort cleanup on OOM */
+        }
         return {.status = RuntimeStatus::AllocationFailed, .session = nullptr};
     }
     return {.status = RuntimeStatus::Ok, .session = std::move(session)};
@@ -277,10 +279,10 @@ rust::String hex_of(std::string_view value) {
     out.reserve(value.size() * 2);
     for (const char byte : value) {
         const auto raw = std::bit_cast<unsigned char>(byte);
-        out.push_back(kHex[(raw >> 4U) & 0xFU]);
+        out.push_back(kHex[(static_cast<unsigned>(raw) >> 4U) & 0xFU]);
         out.push_back(kHex[raw & 0xFU]);
     }
-    return rust::String::lossy(std::move(out));
+    return rust::String::lossy(out);
 }
 
 /// Splits [0, layers) into `stage_count` contiguous ranges. Both inputs are
@@ -371,6 +373,7 @@ constexpr ModelFamily to_ffi(skippy::ModelFamily family) noexcept {
 
 } // namespace
 
+// NOLINTNEXTLINE(bugprone-easily-swappable-parameters): cxx bridge signature fixed by skippy-sys/src/lib.rs
 StagedModelResult Bridge::load_staged_model(rust::Str path, std::uint32_t stages,
                                             std::uint32_t index) noexcept {
     return guarded_message<StagedModelResult>("load_staged_model", [&]() -> StagedModelResult {

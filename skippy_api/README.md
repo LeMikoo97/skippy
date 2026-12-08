@@ -53,7 +53,7 @@ just skippy-api-rs-e2e <embed.gguf> <reranker.gguf>
 
 ## Stage planning
 
-`stage_plan.h` owns the typed plan model and its rules; `llama/stage_planner.h`
+`stage_plan.h` owns the typed plan model and its rules; `include/llama/stage_planner.h`
 wraps the native planner and copies nothing until a caller asks. A plan carries
 the per-family state annotations as data, so callers never branch on
 architecture:
@@ -75,7 +75,7 @@ just skippy-api-checkpoint "feat(skippy-api): ..." <embed.gguf> <reranker.gguf>
 ```
 
 `verify` is the gate CI-equivalent for this tree; `checkpoint` runs it, stages
-`skippy_api`, `skippy-api-rs`, `just/skippy.just`, and
+`skippy_api`, `skippy-api-rs`, `Justfile`, and
 `.gitignore`, then commits with the subject you pass. Both accept the models
 as optional arguments — without them the Rust tests run unit-only, and
 `SKIPPY_TEST_REQUIRE_MODELS` is left unset so they skip rather than fail.
