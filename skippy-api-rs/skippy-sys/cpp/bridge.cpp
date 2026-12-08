@@ -76,6 +76,16 @@ inline rust::String error_text(const WorkloadFailure& failure) noexcept {
     return rust::String::lossy(failure.message);
 }
 
+/// The one spelling of a failed workload result at the boundary: the status
+/// and the backend's text travel together, so no call site can keep the code
+/// and drop the reason (embed_batch once returned a DecodeFailed with none).
+template <typename Result> Result workload_failed(const WorkloadFailure& failure) noexcept {
+    Result result{};
+    result.status = to_status(failure);
+    result.error = error_text(failure);
+    return result;
+}
+
 template <typename Status> struct boundary_status;
 template <> struct boundary_status<RuntimeStatus> {
     static constexpr auto allocation = RuntimeStatus::AllocationFailed;
@@ -258,6 +268,11 @@ Status to_plain_status(std::expected<void, RuntimeError> result) noexcept {
 struct Bridge::Impl {
     llama::LlamaRuntime runtime{std::in_place};
     std::vector<Token> token_scratch;
+    // Per-call scratch, cleared and rebuilt from the caller's slices on every
+    // call and read only inside it: one embed_batch's group split, one
+    // rerank_batch's document views.
+    std::vector<std::span<const Token>> group_scratch;
+    std::vector<std::string_view> document_scratch;
 };
 
 Bridge::Bridge() : impl_(std::make_unique<Impl>()) {}
@@ -311,6 +326,7 @@ PlanStagesResult Bridge::plan_stages(rust::Str path, std::uint32_t stage_count) 
         if (!lease) return fail(lease.error().message);
         // The lease pins the plans these configs borrow from; it lives as long as
         // the loop below and the strings are copied into StagePlanInfo anyway.
+        result.stages.reserve(lease->configs().size());
 
         for (const skippy::StageLoadConfig& config : lease->configs()) {
             StagePlanInfo info{};
@@ -334,6 +350,7 @@ PlanStagesResult Bridge::plan_stages(rust::Str path, std::uint32_t stage_count) 
                 info.resident_identity_hex.push_back(hex_of(identity));
             }
             info.import_binding_hex.reserve(config.activation_import_bindings.size());
+            info.import_identity_hex.reserve(config.activation_import_identities.size());
             for (const std::string_view value : config.activation_import_identities) {
                 info.import_identity_hex.push_back(hex_of(value));
             }
@@ -341,6 +358,7 @@ PlanStagesResult Bridge::plan_stages(rust::Str path, std::uint32_t stage_count) 
                 info.import_binding_hex.push_back(hex_of(value));
             }
             info.export_binding_hex.reserve(config.activation_export_bindings.size());
+            info.export_identity_hex.reserve(config.activation_export_identities.size());
             for (const std::string_view value : config.activation_export_identities) {
                 info.export_identity_hex.push_back(hex_of(value));
             }
@@ -438,8 +456,8 @@ StagedEmbedResult Bridge::staged_embed(StagedSession& session,
         StagedEmbedResult result{};
         result.ok = false;
 
-        std::vector<llama_token> native(tokens.begin(), tokens.end());
-        auto produced = session.get().embed(native, output);
+        auto produced =
+            session.get().embed(std::span<const llama_token>{tokens.data(), tokens.size()}, output);
         if (!produced) {
             result.error = rust::String::lossy(produced.error().message);
             return result;
@@ -555,9 +573,7 @@ EmbedResult Bridge::embed(const Session& session, rust::Slice<const std::int32_t
             return EmbedResult{
                 .status = WorkloadStatus::Ok, .dimensions = result->dimensions, .error = {}};
 
-        EmbedResult failed{.status = to_status(result.error()),
-                           .dimensions = 0,
-                           .error = error_text(result.error())};
+        auto failed = workload_failed<EmbedResult>(result.error());
         if (result.error().code == WorkloadError::OutputTooSmall) {
             failed.dimensions = impl_->runtime
                                     .with_session(session,
@@ -577,25 +593,30 @@ EmbedResult Bridge::embed_batch(const Session& session, rust::Slice<const std::i
         const auto flat = as_tokens(tokens, impl_->token_scratch);
 
         // Split the flattened buffer into the per-group views embed_batch takes.
-        std::vector<std::span<const Token>> groups;
+        auto& groups = impl_->group_scratch;
+        groups.clear();
         groups.reserve(lengths.size());
         std::size_t at = 0;
         for (const std::uint32_t length : lengths) {
-            if (at + length > flat.size())
-                return EmbedResult{.status = WorkloadStatus::EmptyInput, .dimensions = 0};
+            // `at` never exceeds flat.size(), so the difference is exact, while
+            // `at + length` could wrap on a buffer near usize's limit.
+            if (length > flat.size() - at)
+                return EmbedResult{
+                    .status = WorkloadStatus::EmptyInput, .dimensions = 0, .error = {}};
             groups.emplace_back(flat.subspan(at, length));
             at += length;
         }
         if (at != flat.size())
-            return EmbedResult{.status = WorkloadStatus::EmptyInput, .dimensions = 0};
+            return EmbedResult{.status = WorkloadStatus::EmptyInput, .dimensions = 0, .error = {}};
 
         const auto result = skippy::embed_batch(
             impl_->runtime, session, groups,
             EmbeddingOutput<F32Format>{.values = {output.data(), output.size()}, .metadata = {}});
         if (result)
-            return EmbedResult{.status = WorkloadStatus::Ok, .dimensions = result->dimensions};
+            return EmbedResult{
+                .status = WorkloadStatus::Ok, .dimensions = result->dimensions, .error = {}};
 
-        EmbedResult failed{.status = to_status(result.error()), .dimensions = 0};
+        auto failed = workload_failed<EmbedResult>(result.error());
         if (result.error().code == WorkloadError::OutputTooSmall) {
             failed.dimensions = impl_->runtime
                                     .with_session(session,
@@ -612,14 +633,11 @@ RerankResult Bridge::rerank(const Session& session, rust::Str query, rust::Str d
     return guarded<RerankResult>([&] {
         const auto result =
             skippy::rerank(impl_->runtime, session, as_view(query), as_view(document));
-        if (!result)
-            return RerankResult{.status = to_status(result.error()),
-                                .score = 0.0f,
-                                .token_count = 0,
-                                .error = error_text(result.error())};
+        if (!result) return workload_failed<RerankResult>(result.error());
         return RerankResult{.status = WorkloadStatus::Ok,
                             .score = result->score,
-                            .token_count = result->token_count};
+                            .token_count = result->token_count,
+                            .error = {}};
     });
 }
 
@@ -627,7 +645,10 @@ RerankBatchResult Bridge::rerank_batch(const Session& session, rust::Str query,
                                        rust::Slice<const rust::Str> documents,
                                        rust::Slice<float> scores) noexcept {
     return guarded<RerankBatchResult>([&] {
-        std::vector<std::string_view> views;
+        // The document views borrow the caller's slices, so the scratch is
+        // emptied before it is rebuilt and again once the call is done.
+        auto& views = impl_->document_scratch;
+        views.clear();
         views.reserve(documents.size());
         for (const rust::Str document : documents) {
             views.emplace_back(document.data(), document.size());
@@ -635,9 +656,9 @@ RerankBatchResult Bridge::rerank_batch(const Session& session, rust::Str query,
         const auto result = skippy::rerank_batch(
             impl_->runtime, session, std::string_view{query.data(), query.size()}, views,
             std::span<float>{scores.data(), scores.size()});
+        views.clear();
         return result ? RerankBatchResult{.status = WorkloadStatus::Ok, .error = {}}
-                      : RerankBatchResult{.status = to_status(result.error()),
-                                          .error = error_text(result.error())};
+                      : workload_failed<RerankBatchResult>(result.error());
     });
 }
 
@@ -646,10 +667,11 @@ EncodeResult Bridge::encode(const Session& session,
     return guarded<EncodeResult>([&] {
         const auto result =
             skippy::encode_prompt(impl_->runtime, session, as_tokens(tokens, impl_->token_scratch));
-        if (!result)
-            return EncodeResult{.status = to_status(result.error()),
-                                .decoder_start = -1,
-                                .error = error_text(result.error())};
+        if (!result) {
+            auto failed = workload_failed<EncodeResult>(result.error());
+            failed.decoder_start = -1;
+            return failed;
+        }
         return EncodeResult{.status = WorkloadStatus::Ok,
                             .decoder_start = std::to_underlying(*result),
                             .error = {}};
@@ -693,15 +715,21 @@ static_assert(failed_with<RuntimeStatus>(RuntimeStatus::InternalError) ==
               RuntimeStatus::InternalError);
 
 static_assert(sizeof(Token) == sizeof(std::int32_t));
+// A Rust &[i32] of token ids is already llama's token buffer, so the staged
+// and chain paths hand it over as a span and never copy it.
+static_assert(std::is_same_v<llama_token, std::int32_t>);
 
 namespace {
 
-/// Collects the terminal frame so Rust can own it across the FFI boundary.
-struct CopyingSink {
-    std::vector<std::uint8_t> bytes;
-    std::optional<std::string> consume(skippy::FrameBytes frame) {
-        bytes.assign(reinterpret_cast<const std::uint8_t*>(frame.data()),
-                     reinterpret_cast<const std::uint8_t*>(frame.data()) + frame.size());
+/// Collects the terminal frame straight into the Rust-owned result, so no
+/// second copy of the frame exists on the C++ side.
+struct FrameSink {
+    rust::Vec<std::uint8_t>& frame;
+    std::optional<std::string> consume(skippy::FrameBytes source) {
+        frame.reserve(frame.size() + source.size());
+        for (const std::byte byte : source) {
+            frame.push_back(std::to_underlying(byte));
+        }
         return std::nullopt;
     }
 };
@@ -741,17 +769,14 @@ ChainRunResult Bridge::run_chain(StageChainHandle& chain,
         result.ok = false;
         result.has_frame = false;
 
-        std::vector<llama_token> native(tokens.begin(), tokens.end());
-        CopyingSink sink;
-        if (auto failure = chain.get().prefill(native, sink); !failure) {
+        FrameSink sink{result.frame};
+        if (auto failure = chain.get().prefill(
+                std::span<const llama_token>{tokens.data(), tokens.size()}, sink);
+            !failure) {
             result.error = rust::String::lossy(failure.error().message);
             return result;
         }
-        result.has_frame = !sink.bytes.empty();
-        result.frame.reserve(sink.bytes.size());
-        for (const std::uint8_t byte : sink.bytes) {
-            result.frame.push_back(byte);
-        }
+        result.has_frame = !result.frame.empty();
         result.ok = true;
         return result;
     });
