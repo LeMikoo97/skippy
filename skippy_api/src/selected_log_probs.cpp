@@ -13,13 +13,40 @@ bool selected_log_probabilities(std::span<const float> logits, std::span<const T
         selected.size() > max_selected_tokens) {
         return false;
     }
-    double maximum = -std::numeric_limits<double>::infinity();
-    for (const float logit : logits) {
-        const double value = logit;
-        if (std::isnan(value) || value == std::numeric_limits<double>::infinity()) return false;
-        maximum = std::max(value, maximum);
+    // Pass one, in four independent lanes so the compiler has a vectorisable
+    // maximum to build from. NaN and +inf are flagged on the float before it
+    // widens; -inf is a masked entry and stays valid.
+    const auto unusable = [](const float logit) noexcept {
+        return std::isnan(logit) || logit == std::numeric_limits<float>::infinity();
+    };
+    const double negative_infinity = -std::numeric_limits<double>::infinity();
+    double max0 = negative_infinity;
+    double max1 = negative_infinity;
+    double max2 = negative_infinity;
+    double max3 = negative_infinity;
+    bool invalid = false;
+    std::size_t index = 0;
+    const std::size_t end = logits.size() - (logits.size() % 4);
+    // NOLINTNEXTLINE(skippy-no-raw-loops): four strided lanes, the normalize.cpp idiom the SLP vectoriser packs
+    for (; index < end; index += 4) {
+        const float a = logits[index];
+        const float b = logits[index + 1];
+        const float c = logits[index + 2];
+        const float d = logits[index + 3];
+        max0 = std::max(max0, static_cast<double>(a));
+        max1 = std::max(max1, static_cast<double>(b));
+        max2 = std::max(max2, static_cast<double>(c));
+        max3 = std::max(max3, static_cast<double>(d));
+        invalid = invalid || unusable(a) || unusable(b) || unusable(c) || unusable(d);
     }
-    if (!std::isfinite(maximum)) return false;
+    // NOLINTNEXTLINE(skippy-no-raw-loops): the remainder of the four-lane stride
+    for (; index < logits.size(); ++index) {
+        const float logit = logits[index];
+        max0 = std::max(max0, static_cast<double>(logit));
+        invalid = invalid || unusable(logit);
+    }
+    const double maximum = std::max({max0, max1, max2, max3});
+    if (invalid || !std::isfinite(maximum)) return false;
     double sum = 0;
     for (const float logit : logits) {
         sum += std::exp(static_cast<double>(logit) - maximum);
