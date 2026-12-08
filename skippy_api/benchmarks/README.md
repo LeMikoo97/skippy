@@ -337,3 +337,15 @@ to dlopen. Neither is in this suite yet.
 The retained-context pool is an internal policy with a fixed bound of two.
 There is no `SessionConfig` knob for it; a caller that would rather pay the
 milliseconds than hold the memory has no way to say so.
+
+## Wave 2 pure-CPU & Accelerate A/B results (`aaa3cace`, Apple Silicon arm64, 15 interleaved reps)
+
+| Case | Baseline / FFI median (min) | Optimised API median (min) | Speedup |
+|---|---|---|---|
+| `Argmax/Select/151936` (`just skippy-ab sampling_argmax_select`) | FFI 80,526 ns (77,935 ns); pre-opt API 61,158 ns | **16,957 ns** (16,925 ns) | **4.75× vs FFI** (3.61× vs pre-opt) |
+| `LogSumExp/128256` (`skippy_api_benchmarks`) | Scalar 252,609 ns (248,557 ns) | **135,314 ns** (133,442 ns) | **1.87×** |
+| `LogSumExp/256000` (`skippy_api_benchmarks`) | Scalar 504,239 ns (495,680 ns) | **270,149 ns** (265,545 ns) | **1.87×** |
+| `LogitEntropy/128256` (`skippy_api_benchmarks`) | TwoPassScalar 514,034 ns (503,824 ns) | **202,044 ns** (197,999 ns) | **2.54×** |
+| `LogitEntropy/256000` (`skippy_api_benchmarks`) | TwoPassScalar 1,022,605 ns (1,004,086 ns) | **402,895 ns** (393,916 ns) | **2.54×** |
+
+All rows enforce output-equality / `< 1e-6` parity gates before and after the timed loop (`ArgmaxPlan::select_unique` is pure C++23 with L1D-resident 1,024-float tiles; `logit_math` uses 4,096-float stack tiles with `vvexpf` + 4-lane `double` reduction on macOS).
