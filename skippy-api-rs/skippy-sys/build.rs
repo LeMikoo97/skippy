@@ -92,14 +92,13 @@ fn dir_from_env(name: &str, default: impl FnOnce() -> PathBuf) -> PathBuf {
 fn link_system_dependencies(build_root: &Path, libraries: &BTreeMap<String, Library>) {
     let target = env::var("CARGO_CFG_TARGET_OS").expect("CARGO_CFG_TARGET_OS");
     if target == "macos" {
+        // skippy_core's logit_math.cpp calls vDSP and vvexpf on every build, so
+        // Accelerate is linked whatever GGML_ACCELERATE says.
+        println!("cargo:rustc-link-lib=framework=Accelerate");
         if libraries.contains_key("ggml-metal") {
             for framework in ["Foundation", "Metal", "MetalKit"] {
                 println!("cargo:rustc-link-lib=framework={framework}");
             }
-        }
-        let cache = fs::read_to_string(build_root.join("CMakeCache.txt")).expect("CMake cache");
-        if cache.lines().any(|line| line == "GGML_ACCELERATE:BOOL=ON") || libraries.contains_key("ggml-blas") {
-            println!("cargo:rustc-link-lib=framework=Accelerate");
         }
     }
     // CMake discovers the host OpenMP runtime; retain that exact link closure

@@ -84,6 +84,7 @@ add_library(skippy_core STATIC
     src/execution_contract.cpp
     src/family.cpp
     src/stage_load.cpp
+    src/logit_math.cpp
 )
 add_library(Skippy::Core ALIAS skippy_core)
 
@@ -94,6 +95,11 @@ target_include_directories(skippy_core
         $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
         $<INSTALL_INTERFACE:include>
 )
+if(APPLE)
+  # logit_math.cpp uses vDSP and vvexpf; every core-only consumer (tests,
+  # benchmarks, the ASAN tree) needs the framework too.
+  target_link_libraries(skippy_core PUBLIC "-framework Accelerate")
+endif()
 
 
 option(SKIPPY_BUILD_LLAMA "Build the llama.cpp backend (needs SKIPPY_LLAMA_SOURCE_DIR)" ON)
@@ -208,6 +214,7 @@ if(SKIPPY_API_BUILD_TESTS)
       tests/properties_test.cpp
       tests/native_message_test.cpp
       tests/rules_consistency_test.cpp
+      tests/logit_math_test.cpp
       fuzz/native_free_row_size.cpp
   )
   target_compile_options(skippy_api_tests PRIVATE -Wall -Wextra -Wpedantic -Werror)
@@ -271,7 +278,9 @@ if(SKIPPY_API_BUILD_BENCHMARKS)
 
   add_executable(skippy_api_benchmarks
         benchmarks/embedding_benchmark.cpp
+        benchmarks/logit_math_benchmark.cpp
     )
+  target_compile_options(skippy_api_benchmarks PRIVATE -Wall -Wextra -Wpedantic -Werror)
   target_link_libraries(skippy_api_benchmarks
         PRIVATE Skippy::Core benchmark::benchmark_main
     )
