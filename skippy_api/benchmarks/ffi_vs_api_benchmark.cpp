@@ -1015,15 +1015,15 @@ public:
             error = "plan: " + lease.error().message;
             return false;
         }
-        if (lease->configs.size() != ranges_.size()) {
-            error = "planner returned " + std::to_string(lease->configs.size()) + " configs for " +
-                    std::to_string(ranges_.size()) + " ranges";
+        if (lease->configs().size() != ranges_.size()) {
+            error = "planner returned " + std::to_string(lease->configs().size()) +
+                    " configs for " + std::to_string(ranges_.size()) + " ranges";
             return false;
         }
         lease_ = std::move(*lease);
         stages_.resize(ranges_.size());
         for (std::size_t index = 0; index < ranges_.size(); ++index) {
-            if (!open_stage(path, lease_.configs[index], stages_[index], error)) return false;
+            if (!open_stage(path, lease_.configs()[index], stages_[index], error)) return false;
         }
         return true;
     }
