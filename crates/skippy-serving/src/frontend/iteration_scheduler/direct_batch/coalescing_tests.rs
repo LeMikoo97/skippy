@@ -90,6 +90,38 @@ fn nonempty_direct_batch_collects_queued_commands_to_its_target() {
 }
 
 #[test]
+fn coalesce_uses_active_prefill_wait_while_scheduled_request_runs() {
+    let (commands, receiver) = std_mpsc::channel();
+    let mut worker = worker(receiver);
+    worker.active_runtime_sessions = 1;
+    let (reply, _events) = std_mpsc::channel();
+    worker.submit(ScheduledRequest {
+        id: "scheduled".into(),
+        priority: 0,
+        prompt_tokens: vec![1, 2],
+        max_tokens: 4,
+        sampling: None,
+        chat_sampling_metadata: None,
+        generated_tokens: vec![3],
+        runtime_configured: true,
+        retain_runtime: true,
+        reply,
+    });
+    worker
+        .direct_iterations
+        .push_back(tests::direct_iteration("prompt-1", 64));
+    commands
+        .send(SchedulerCommand::ExecuteIteration(Box::new(
+            tests::direct_iteration("prompt-2", 64),
+        )))
+        .unwrap();
+
+    assert!(worker.coalesce_direct_iterations());
+    assert_eq!(worker.direct_iterations.len(), 1);
+    assert_eq!(worker.direct_iterations[0].session_id, "prompt-1");
+}
+
+#[test]
 fn planned_work_reaches_runtime_admission_without_coalescing_an_empty_direct_queue() {
     let (commands, receiver) = std_mpsc::channel();
     let mut worker = worker(receiver);

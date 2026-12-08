@@ -929,7 +929,7 @@ impl StageOpenAiBackend {
     /// This is not a fallback serving scheduler: native MTP, linear proposals,
     /// hooks, and cache operations submit their target work to that worker.
     #[allow(clippy::too_many_arguments)]
-    fn run_scheduler_feature_loop(
+    pub(super) fn run_scheduler_feature_loop(
         &self,
         request: &mut LocalGeneration<'_>,
         session_id: &str,
@@ -940,10 +940,6 @@ impl StageOpenAiBackend {
         emit_token: &mut impl FnMut(i32) -> InferenceResult<TokenControl>,
     ) -> InferenceResult<Duration> {
         let decode_timer = PhaseTimer::start();
-        // Counted while it hands in one token a step; native MTP decodes
-        // through runtime operations instead.
-        let _generating =
-            (!request.native_mtp_enabled).then(|| self.iteration_scheduler.generating());
         let decoding = self.enter_openai_summary(&decode_timer);
         let mut state = self.prepare_decode_state(
             request,
@@ -999,6 +995,10 @@ impl StageOpenAiBackend {
             }
             return Ok(model_generation_elapsed);
         }
+        // Counted while it hands in one token a step; native MTP decodes
+        // through runtime operations instead.
+        let _generating =
+            (!request.native_mtp_enabled).then(|| self.iteration_scheduler.generating());
         // A recurrent request needs one serial decode before proposals can
         // advance the native session beyond the prompt boundary. The serial
         // attempt is the gate: a short prompt may be below the policy's

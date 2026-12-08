@@ -107,7 +107,9 @@ impl SchedulerWorker {
         let Gather { target, window } = self.batch_policy.gather(&BatchView::of(
             &self.direct_iterations,
             self.awaited_sessions(),
-            self.direct_sessions.generating(),
+            self.direct_sessions
+                .generating()
+                .saturating_add(self.requests.len()),
             self.batch_limits(),
         ));
         let queued_before = self.direct_iterations.len();

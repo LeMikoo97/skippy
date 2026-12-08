@@ -341,7 +341,7 @@ pub const OPTIONS: &[OptionSpec] = &[
         "scheduling",
         "batch.prefill_wait",
         Kind::Text,
-        "How long a batch that holds a prompt waits for more requests: wave (default) for a full set of lanes, or active for the sessions already running",
+        "How long a batch that holds a prompt waits for more requests: wave for a full set of lanes, or active for the sessions already running; unset, wave while idle and active while requests are generating tokens",
     ),
     option(
         "batch-mixing",

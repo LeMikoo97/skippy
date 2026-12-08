@@ -1341,3 +1341,127 @@ fn saturated_command_queue_defers_decode_headroom_eviction_to_first_decode_on_ti
     );
     assert_eq!(kv.radix.lock().unwrap().stats().resident_entries, 0);
 }
+
+#[test]
+fn resumed_scheduler_decode_does_not_count_as_direct_generating_session() {
+    let config = StageConfig {
+        run_id: "resumed-generating".to_string(),
+        topology_id: "resumed-generating".to_string(),
+        model_id: "resumed-generating".to_string(),
+        ctx_size: 256,
+        lane_count: 1,
+        layer_end: 2,
+        n_batch: Some(64),
+        n_ubatch: Some(64),
+        ..StageConfig::default()
+    };
+    let runtime = Arc::new(Mutex::new(
+        RuntimeState::new_modelless_with_capacity_for_test(1, 256),
+    ));
+    let telemetry = Telemetry::new(None, 1, config.clone(), TelemetryLevel::Off);
+    let iteration_scheduler =
+        IterationScheduler::new(runtime.clone(), &config, 4, true, None, telemetry.clone())
+            .unwrap();
+    let runtime_lane_admission = runtime.lock().unwrap().lane_admission();
+    let model = LoadedModel::from_runtime(&runtime);
+    let backend = Arc::new(StageOpenAiBackend {
+        runtime,
+        model,
+        runtime_lane_admission,
+        workload: Default::default(),
+        config,
+        telemetry,
+        model_id: "resumed-generating".to_string(),
+        default_max_tokens: 4,
+        request_defaults: EmbeddedOpenAiRequestDefaults::default().into(),
+        thinking: None,
+        ctx_size: 256,
+        mode: InferenceBackendMode::LocalRuntime,
+        draft: None,
+        speculative_window: 0,
+        adaptive_speculative_window: false,
+        ngram_max: 0,
+        speculative: SpeculativeDecodeConfig::default(),
+        speculation_governor: None,
+        runahead_governor: None,
+        generation_limit: Arc::new(GenerationConcurrencyController::fixed(1)),
+        generation_queue_depth: Arc::new(AtomicUsize::new(0)),
+        generation_queue_limit: 1,
+        generation_admission_timeout: Duration::from_secs(10),
+        generation_service_estimator: Arc::new(crate::frontend::GenerationServiceEstimator::new(1)),
+        generation_session_locks: Arc::new(Mutex::new(std::collections::BTreeMap::new())),
+        generation_token_budget: Arc::new(GenerationTokenBudget::new(256)),
+        hook_policy: None,
+        generation_receipt: None,
+        generation_lifecycle: None,
+        linear_proposal_ingress: None,
+        kv: None,
+        iteration_scheduler,
+        decision_calibration: None,
+    });
+
+    let (started_tx, started_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    backend
+        .iteration_scheduler
+        .execute_runtime_detached("hold-worker", move |_| {
+            started_tx.send(()).unwrap();
+            let _ = release_rx.recv();
+        })
+        .unwrap();
+    started_rx.recv().unwrap();
+
+    let (emitted_tx, emitted_rx) = std::sync::mpsc::channel();
+    let backend_thread = Arc::clone(&backend);
+    let handle = thread::spawn(move || {
+        let prompt_tokens = [1, 2, 3, 4];
+        let sampling = SamplingConfig::default();
+        let speculative = SpeculativeDecodeConfig::default();
+        let ids = InferenceGenerationIds::new_with_trust(
+            InferenceCacheHints::default(),
+            Some("resumed-session"),
+            true,
+            None,
+        );
+        let mut request = LocalGeneration {
+            prompt_token_ids: &prompt_tokens,
+            recurrent_cache_prefix_token_ids: None,
+            shared_system_prefix_tokens: None,
+            max_tokens: 4,
+            sampling: &sampling,
+            chat_sampling_metadata: None,
+            speculative: &speculative,
+            native_mtp_enabled: false,
+            hook_request: None,
+            hook_runtime: None,
+            cancellation: None,
+            ids: &ids,
+        };
+        let mut cache_stats = crate::frontend::generation::GenerationCacheStats::default();
+        let mut receipt_cancelled = false;
+        let _ = backend_thread.run_scheduler_feature_loop(
+            &mut request,
+            "resumed-session",
+            Some(7),
+            false,
+            &mut cache_stats,
+            &mut receipt_cancelled,
+            &mut |token| {
+                emitted_tx
+                    .send((
+                        token,
+                        backend_thread.iteration_scheduler.generating_sessions(),
+                    ))
+                    .unwrap();
+                Ok(TokenControl::Continue)
+            },
+        );
+    });
+
+    let (emitted_token, generating_at_emit) = emitted_rx.recv().unwrap();
+    assert_eq!(emitted_token, 7);
+    assert_eq!(generating_at_emit, 0);
+    assert_eq!(backend.iteration_scheduler.generating_sessions(), 0);
+    release_tx.send(()).unwrap();
+    handle.join().unwrap();
+}

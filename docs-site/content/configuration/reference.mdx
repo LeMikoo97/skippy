@@ -106,7 +106,7 @@ The environment overrides are `SKIPPY_SERVE_ON_DEMAND`,
 | `continuous_batching` | Serve concurrent lanes in the iteration scheduler |
 | `batch_policy` | Select `arrival_order` (default), `prompt_order` to prefill the oldest prompts first, `shortest_first`, or `co_finish` |
 | `batch_prefill_prompts` | Cap the prompts one batch prefills: `all`, or a count. Unset, `arrival_order` takes all and `prompt_order` takes 1 |
-| `batch_prefill_wait` | Select `wave`, where a batch holding a prompt waits for a full set of lanes (default under `arrival_order` and `prompt_order`), or `active`, where it waits only for the sessions already running (default under `shortest_first` and `co_finish`) |
+| `batch_prefill_wait` | Select `wave`, where a batch holding a prompt waits for a full set of lanes, or `active`, where it waits only for the sessions already running. Unset, `wave` while no request is generating tokens and `active` while any is under `arrival_order` and `prompt_order`, and `active` under `shortest_first` and `co_finish` |
 | `batch_mixing` | Select `mixed` (default), where generated tokens join batches that hold prompt chunks, or `separate`, where each batch holds one kind |
 | `batch_wait_sessions` | Select `runtime` (default), where a batch waits for every session the runtime holds, or `direct`, where it waits only for prompts in their chunked prefill and requests generating tokens, so a queued or finished session never holds it up |
 | `batch_prefill_chunk` | Select `microbatch` (default), where each step takes one `microbatch_size` chunk of a prompt, or `adaptive`, where a prompt takes up to `batch_size` tokens a step while no other request is generating tokens, and `batch_prefill_shared_tokens` less one token for each request that is |

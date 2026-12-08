@@ -79,7 +79,9 @@ fn unset_tuning_is_the_scheduler_default_on_every_platform() {
         assert_eq!(tuning.prefill_window_per_token, Duration::from_micros(15));
         assert_eq!(tuning.prefill_window_max, Duration::from_millis(8));
         assert_eq!(tuning.prefill_prompts, PrefillPrompts::All);
-        assert_eq!(tuning.prefill_wait, PrefillWait::Wave);
+        assert_eq!(tuning.prefill_wait, None);
+        assert_eq!(tuning.effective_prefill_wait(false), PrefillWait::Wave);
+        assert_eq!(tuning.effective_prefill_wait(true), PrefillWait::Active);
         assert_eq!(tuning.mixing, BatchMixing::Mixed);
     }
     let prompt_order = BatchConfig {
@@ -108,7 +110,7 @@ fn configured_tuning_replaces_the_platform_values() {
     assert_eq!(tuning.prefill_window_per_token, Duration::from_micros(40));
     assert_eq!(tuning.prefill_window_max, Duration::from_millis(20));
     assert_eq!(tuning.prefill_prompts, at_most(2));
-    assert_eq!(tuning.prefill_wait, PrefillWait::Active);
+    assert_eq!(tuning.prefill_wait, Some(PrefillWait::Active));
     assert_eq!(tuning.mixing, BatchMixing::Separate);
     assert_eq!(tuning.prefill_window(100), Duration::from_millis(4));
     assert_eq!(tuning.prefill_window(4096), Duration::from_millis(20));
@@ -120,6 +122,15 @@ fn a_prompt_gathers_a_full_wave_and_generation_the_active_sessions() {
     let policy = ArrivalOrder {
         tuning: default_tuning(),
     };
+    let mut cold_prompt = view(vec![queued("b", 512, prompt(0))], 4, 2048);
+    cold_prompt.active_sessions = 1;
+    assert_eq!(
+        policy.gather(&cold_prompt),
+        Gather {
+            target: 4,
+            window: Duration::from_micros(7_680),
+        }
+    );
     let mut with_prompt = view(
         vec![queued("a", 1, DECODE), queued("b", 512, prompt(0))],
         4,
@@ -129,8 +140,18 @@ fn a_prompt_gathers_a_full_wave_and_generation_the_active_sessions() {
     assert_eq!(
         policy.gather(&with_prompt),
         Gather {
-            target: 4,
-            window: Duration::from_micros(7_680),
+            target: 2,
+            window: Duration::from_millis(2),
+        }
+    );
+    let mut prompt_during_decode = view(vec![queued("b", 512, prompt(0))], 4, 2048);
+    prompt_during_decode.active_sessions = 2;
+    prompt_during_decode.generating_sessions = 1;
+    assert_eq!(
+        policy.gather(&prompt_during_decode),
+        Gather {
+            target: 2,
+            window: Duration::from_millis(2),
         }
     );
     let mut generating = view(vec![queued("a", 1, DECODE)], 4, 2048);
@@ -143,16 +164,29 @@ fn a_prompt_gathers_a_full_wave_and_generation_the_active_sessions() {
         }
     );
     assert_eq!(policy.gather(&view(Vec::new(), 4, 2048)).target, 0);
-    let active = ArrivalOrder {
+    let wave = ArrivalOrder {
         tuning: BatchTuning {
-            prefill_wait: PrefillWait::Active,
+            prefill_wait: Some(PrefillWait::Wave),
             ..default_tuning()
         },
     };
     assert_eq!(
-        active.gather(&with_prompt),
+        wave.gather(&with_prompt),
         Gather {
-            target: 2,
+            target: 4,
+            window: Duration::from_micros(7_680),
+        }
+    );
+    let active = ArrivalOrder {
+        tuning: BatchTuning {
+            prefill_wait: Some(PrefillWait::Active),
+            ..default_tuning()
+        },
+    };
+    assert_eq!(
+        active.gather(&cold_prompt),
+        Gather {
+            target: 1,
             window: Duration::from_millis(2),
         }
     );
@@ -432,7 +466,7 @@ fn step_planned_policies_wait_only_for_active_sessions_unless_a_wave_is_configur
                 ..BatchConfig::default()
             };
             let tuning = BatchTuning::resolve(BatchPlatform::Other, &config, None);
-            assert_eq!(tuning.prefill_wait, resolved, "{kind:?}");
+            assert_eq!(tuning.effective_prefill_wait(false), resolved, "{kind:?}");
             let mut idle = view(vec![queued("a", 512, prompt(0))], 16, 2048);
             idle.active_sessions = 1;
             assert_eq!(
