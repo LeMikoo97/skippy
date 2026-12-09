@@ -1,0 +1,2113 @@
+From b8a716c906889d60578f6c6e0bb951fbc2d0db35 Mon Sep 17 00:00:00 2001
+From: Georgi Gerganov <ggerganov@gmail.com>
+Date: Tue, 1 Dec 2026 09:26:03 +0200
+Subject: [PATCH 1/4] qwen4exp : simplify the PLE conv graph (#33380)
+
+* qwen4exp : remove redundant cont in ple conv output
+
+conv_out is contiguous after ggml_silu, so the extra ggml_cont before the reshape is unnecessary.
+
+Assisted-by: dsh:llama.cpp/ggml-org/DeepSeek-V4.1-Flash-1017-GGUF (Mac Studio, M5 Ultra, 256GB)
+
+* qwen4exp : avoid the permute copy in the PLE conv
+
+Fold the sequence axis into the channel axis so im2col writes the layout needed by the batched matmul directly, removing the cont(permute(x)) copy.
+
+Assisted-by: dsh:llama.cpp/ggml-org/DeepSeek-V4.1-Flash-1017-GGUF (Mac Studio, M5 Ultra, 256GB)
+
+* qwen4exp : load the PLE conv kernel as 3D
+
+Use TENSOR_ALLOW_RESHAPE to load ple_conv1d as [kern, 1, hc_dim], so the graph uses it directly without a reshape or f32 cast. Update the tensor op mapping to GGML_OP_MUL_MAT for buffer selection with the 3D shape.
+
+Assisted-by: dsh:llama.cpp/ggml-org/DeepSeek-V4.1-Flash-1017-GGUF (Mac Studio, M5 Ultra, 256GB)
+
+* qwen4exp : use a standalone shape tensor for im2col
+
+ggml_im2col only needs the kernel shape, so create the [kern, 1] tensor directly instead of viewing the PLE conv weight.
+
+Assisted-by: dsh:llama.cpp/ggml-org/DeepSeek-V4.1-Flash-1017-GGUF (Mac Studio, M5 Ultra, 256GB)
+(cherry picked from commit 7dca4a8daa01d1c040332dddd2cd236eab494e86)
+---
+ src/llama-arch.cpp      |  2 +-
+ src/models/qwen4exp.cpp | 36 ++++++++++--------------------------
+ 2 files changed, 11 insertions(+), 27 deletions(-)
+
+diff --git a/src/llama-arch.cpp b/src/llama-arch.cpp
+index 40bdcbcb1..ca65f45be 100644
+--- a/src/llama-arch.cpp
++++ b/src/llama-arch.cpp
+@@ -1156,7 +1156,7 @@ static const std::map<llm_tensor, llm_tensor_info> LLM_TENSOR_INFOS = {
+     {LLM_TENSOR_PLE_NORM_KEY,               {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL}},
+     {LLM_TENSOR_PLE_NORM_QUERY,             {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL}},
+     {LLM_TENSOR_PLE_NORM_CONV,              {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL}},
+-    {LLM_TENSOR_PLE_CONV1D,                 {LLM_TENSOR_LAYER_REPEATING, GGML_OP_SSM_CONV}},
++    {LLM_TENSOR_PLE_CONV1D,                 {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT}},
+     {LLM_TENSOR_ATTN_COMPRESSOR_WKV,        {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT}},
+     {LLM_TENSOR_ATTN_COMPRESSOR_WGATE,      {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT}},
+     {LLM_TENSOR_ATTN_COMPRESSOR_APE,        {LLM_TENSOR_LAYER_REPEATING, GGML_OP_GET_ROWS}},
+diff --git a/src/models/qwen4exp.cpp b/src/models/qwen4exp.cpp
+index f83e233c0..0d73232c3 100644
+--- a/src/models/qwen4exp.cpp
++++ b/src/models/qwen4exp.cpp
+@@ -294,7 +294,7 @@ void llama_model_qwen4exp::load_arch_tensors(llama_model_loader & ml) {
+             layer.ple_norm_key   = create_tensor(tn(LLM_TENSOR_PLE_NORM_KEY,   "weight", il), { n_embd, hc }, flags | TENSOR_ALLOW_RESHAPE);
+             layer.ple_norm_query = create_tensor(tn(LLM_TENSOR_PLE_NORM_QUERY, "weight", il), { n_embd, hc }, flags | TENSOR_ALLOW_RESHAPE);
+             layer.ple_norm_conv  = create_tensor(tn(LLM_TENSOR_PLE_NORM_CONV,  "weight", il), { n_embd, hc }, flags | TENSOR_ALLOW_RESHAPE);
+-            layer.ple_conv1d     = create_tensor(tn(LLM_TENSOR_PLE_CONV1D,     "weight", il), { hparams.ple_conv_kernel, hc_dim }, flags);
++            layer.ple_conv1d     = create_tensor(tn(LLM_TENSOR_PLE_CONV1D,     "weight", il), { hparams.ple_conv_kernel, 1, hc_dim }, flags | TENSOR_ALLOW_RESHAPE);
+         }
+ 
+         layer.ffn_gate_inp  = create_tensor(tn(LLM_TENSOR_FFN_GATE_INP,  "weight", il), { n_embd, n_expert }, flags);
+@@ -1495,34 +1495,18 @@ ggml_tensor * llama_model_qwen4exp::graph::build_ple(
+             ggml_reshape_3d(ctx0, normalized, hc_dim, n_seq_tokens, n_seqs),
+             hist, hc_dim, il);
+ 
+-    ggml_tensor * conv_out = nullptr;
+-    for (int64_t k = 0; k < kern; ++k) {
+-        // tap k reads (kern-1-k)*dilation positions back
+-        const int64_t start = hist - (kern - 1 - k) * dil;
+-
+-        ggml_tensor * shifted = ggml_cont(ctx0,
+-                ggml_transpose(ctx0,
+-                        ggml_view_3d(ctx0, padded, n_seq_tokens, hc_dim, n_seqs,
+-                                padded->nb[1], padded->nb[2],
+-                                ggml_row_size(padded->type, start))));
+-
+-        // column k of the [kern, hc_dim] kernel is one weight per channel
+-        ggml_tensor * wk = ggml_cont(ctx0,
+-                ggml_view_2d(ctx0, model.layers[il].ple_conv1d, 1, hc_dim,
+-                        model.layers[il].ple_conv1d->nb[1],
+-                        k * model.layers[il].ple_conv1d->nb[0]));
+-        // this kernel keeps the file type, so cast it before it multiplies an f32 activation
+-        wk = ggml_reshape_1d(ctx0, wk, hc_dim);
+-        if (wk->type != GGML_TYPE_F32) {
+-            wk = ggml_cast(ctx0, wk, GGML_TYPE_F32);
+-        }
++    ggml_tensor * w = model.layers[il].ple_conv1d;
+ 
+-        ggml_tensor * term = ggml_mul(ctx0, shifted, wk);
+-        conv_out = conv_out ? ggml_add(ctx0, conv_out, term) : term;
+-    }
++    ggml_tensor * padded2 = ggml_reshape_3d(ctx0, padded, padded->ne[0], 1, hc_dim * n_seqs);
++    ggml_tensor * kshape = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, kern, 1);
++    ggml_tensor * im = ggml_im2col(ctx0, kshape, padded2, 1, 0, 0, 0, dil, 0, false, GGML_TYPE_F32);
++    ggml_tensor * x = ggml_reshape_4d(ctx0, im, kern, n_seq_tokens, hc_dim, n_seqs);
++    ggml_tensor * y = ggml_mul_mat(ctx0, w, x);
++    y = ggml_cont(ctx0, ggml_permute(ctx0, y, 2, 1, 0, 3));
++    ggml_tensor * conv_out = ggml_reshape_3d(ctx0, y, hc_dim, n_seq_tokens, n_seqs);
+ 
+     conv_out = ggml_silu(ctx0, conv_out);
+-    conv_out = ggml_reshape_3d(ctx0, ggml_cont(ctx0, conv_out), n_embd, hc, n_tokens);
++    conv_out = ggml_reshape_3d(ctx0, conv_out, n_embd, hc, n_tokens);
+     cb(conv_out, "ple_conv_out", il);
+ 
+     return ggml_add(ctx0, hidden, ggml_add(ctx0, gated, conv_out));
+-- 
+2.54.0 (Apple Git-157)
+
+
+From e052dccc8082bbcd318440a377b1001a1959f9c1 Mon Sep 17 00:00:00 2001
+From: cyxu0401 <162444998+cyxu0401@users.noreply.github.com>
+Date: Mon, 30 Nov 2026 01:38:42 +0800
+Subject: [PATCH 2/4] models : add MiniCPM5 MoE support (#32644)
+
+* models: add MiniCPM5 MoE support
+
+Assisted-by: Codex
+(cherry picked from commit 7f63c7e3e3258dd3c769c7cc9dfa03ae9a23a1f4)
+
+* docs: clarify MiniCPM5 MoE DSpark startup options
+
+Assisted-by: Codex
+
+* models: preserve MiniCPM5 MoE HF BOS setting
+
+* convert: use the released MiniCPM5 MoE tokenizer settings
+
+Assisted-by: Codex
+
+* tests: remove MiniCPM5 MoE conversion tests
+
+Assisted-by: Codex
+
+* models: address MiniCPM5 MoE converter and graph review
+
+Assisted-by: Codex
+
+* models: default unset MiniCPM5 MoE gating to sigmoid
+
+Assisted-by: Codex
+
+* tests: update the MiniCPM5 MoE Metal fusion baseline
+
+Drop the model and speculative decoding documentation changes from this PR.
+
+Assisted-by: Codex
+
+---------
+
+Co-authored-by: xuchengyang <xuchengyang@modelbest.cn>
+(cherry picked from commit e18d1b21505423004e48b85403e3c699407e97c1)
+---
+ conversion/__init__.py      |   1 +
+ conversion/minicpm.py       |  50 ++++++++
+ gguf-py/gguf/constants.py   |  26 +++++
+ src/llama-arch.cpp          |   1 +
+ src/llama-arch.h            |   1 +
+ src/llama-model.cpp         |   3 +
+ src/models/minicpm5-moe.cpp | 221 ++++++++++++++++++++++++++++++++++++
+ src/models/models.h         |  12 ++
+ tests/fusion/MTL.csv        |   4 +
+ tests/test-llama-archs.cpp  |  12 +-
+ 10 files changed, 328 insertions(+), 3 deletions(-)
+ create mode 100644 src/models/minicpm5-moe.cpp
+
+diff --git a/conversion/__init__.py b/conversion/__init__.py
+index 159b163c6..ff6cca851 100644
+--- a/conversion/__init__.py
++++ b/conversion/__init__.py
+@@ -216,6 +216,7 @@ TEXT_MODEL_MAP: dict[str, str] = {
+     "MiMoV2FlashForCausalLM": "mimo",
+     "MiMoV2ForCausalLM": "mimo",
+     "MiniCPM3ForCausalLM": "minicpm",
++    "MiniCPM5MoEForCausalLM": "minicpm",
+     "MiniCPMForCausalLM": "minicpm",
+     "MiniCPMV4_6ForConditionalGeneration": "minicpm",
+     "MiniCPMV4_7ForConditionalGeneration": "minicpm",
+diff --git a/conversion/minicpm.py b/conversion/minicpm.py
+index 2b239437c..d230521dc 100644
+--- a/conversion/minicpm.py
++++ b/conversion/minicpm.py
+@@ -61,6 +61,56 @@ class MiniCPMModel(TextModel):
+         yield from super().modify_tensors(data_torch, name, bid)
+ 
+ 
++@ModelBase.register("MiniCPM5MoEForCausalLM")
++class MiniCPM5MoEModel(TextModel):
++    model_arch = gguf.MODEL_ARCH.MINICPM5_MOE
++
++    def __init__(self, *args, **kwargs):
++        super().__init__(*args, **kwargs)
++        if not self.hparams.get("use_gated_attention", False):
++            raise ValueError("MiniCPM5 MoE requires gated attention")
++        self._experts: list[dict[str, Tensor]] = [{} for _ in range(self.block_count)]
++
++    def set_gguf_parameters(self):
++        super().set_gguf_parameters()
++        self.gguf_writer.add_vocab_size(self.hparams["vocab_size"])
++        head_dim = self.hparams.get("head_dim", self.hparams["hidden_size"] // self.hparams["num_attention_heads"])
++        self.gguf_writer.add_rope_dimension_count(head_dim)
++        self.gguf_writer.add_expert_feed_forward_length(self.hparams["moe_intermediate_size"])
++        self.gguf_writer.add_expert_shared_count(self.hparams["n_shared_experts"])
++        self.gguf_writer.add_leading_dense_block_count(self.hparams["first_k_dense_replace"])
++        self.gguf_writer.add_expert_weights_norm(self.hparams.get("norm_topk_prob", True))
++        self.gguf_writer.add_expert_weights_scale(self.hparams["routed_scaling_factor"])
++
++    def modify_tensors(self, data_torch: Tensor, name: str, bid: int | None) -> Iterable[tuple[str, Tensor]]:
++        if name.endswith("self_attn.q_proj.weight"):
++            n_head = self.hparams["num_attention_heads"]
++            head_dim = self.hparams.get("head_dim", self.hparams["hidden_size"] // n_head)
++            # Each HF head stores its query rows followed by its gate rows.
++            query, gate = data_torch.reshape(n_head, 2 * head_dim, -1).chunk(2, dim=1)
++            query = query.reshape(n_head * head_dim, -1)
++            gate = gate.reshape(n_head * head_dim, -1)
++            yield self.format_tensor_name(gguf.MODEL_TENSOR.ATTN_Q, bid), query
++            yield self.format_tensor_name(gguf.MODEL_TENSOR.ATTN_GATE, bid), gate
++            return
++
++        if ".mlp.experts." in name:
++            n_experts = self.hparams["n_routed_experts"]
++            assert bid is not None
++            self._experts[bid][name] = data_torch
++            if len(self._experts[bid]) == n_experts * 3:
++                for projection in ("gate_proj", "up_proj", "down_proj"):
++                    tensors = [
++                        self._experts[bid].pop(f"model.layers.{bid}.mlp.experts.{eid}.{projection}.weight")
++                        for eid in range(n_experts)
++                    ]
++                    merged = torch.stack(tensors, dim=0)
++                    yield from super().modify_tensors(merged, f"model.layers.{bid}.mlp.experts.{projection}.weight", bid)
++            return
++
++        yield from super().modify_tensors(data_torch, name, bid)
++
++
+ @ModelBase.register("MiniCPM3ForCausalLM")
+ @ModelBase.example("openbmb/MiniCPM3-4B")
+ class MiniCPM3Model(TextModel):
+diff --git a/gguf-py/gguf/constants.py b/gguf-py/gguf/constants.py
+index dd381cfe5..f5128307c 100644
+--- a/gguf-py/gguf/constants.py
++++ b/gguf-py/gguf/constants.py
+@@ -734,6 +734,7 @@ class MODEL_ARCH(IntEnum):
+     DOTS3NOTE        = auto()
+     ARCEE            = auto()
+     AFMOE            = auto()
++    MINICPM5_MOE     = auto()
+     LAGUNA           = auto()
+     RICURSIVE        = auto()
+     ERNIE4_5         = auto()
+@@ -1771,6 +1772,7 @@ MODEL_ARCH_NAMES: dict[MODEL_ARCH, str] = {
+     MODEL_ARCH.DOTS3NOTE:        "dots3note",
+     MODEL_ARCH.ARCEE:            "arcee",
+     MODEL_ARCH.AFMOE:            "afmoe",
++    MODEL_ARCH.MINICPM5_MOE:     "minicpm5_moe",
+     MODEL_ARCH.LAGUNA:           "laguna",
+     MODEL_ARCH.RICURSIVE:        "ricursive",
+     MODEL_ARCH.ERNIE4_5:         "ernie4_5",
+@@ -5926,6 +5928,30 @@ MODEL_TENSORS: dict[MODEL_ARCH, list[MODEL_TENSOR]] = {
+         MODEL_TENSOR.FFN_UP,
+         MODEL_TENSOR.FFN_POST_NORM,
+     ],
++    MODEL_ARCH.MINICPM5_MOE: [
++        MODEL_TENSOR.TOKEN_EMBD,
++        MODEL_TENSOR.OUTPUT_NORM,
++        MODEL_TENSOR.OUTPUT,
++        MODEL_TENSOR.ATTN_NORM,
++        MODEL_TENSOR.ATTN_QKV,
++        MODEL_TENSOR.ATTN_Q,
++        MODEL_TENSOR.ATTN_K,
++        MODEL_TENSOR.ATTN_V,
++        MODEL_TENSOR.ATTN_OUT,
++        MODEL_TENSOR.ATTN_GATE,
++        MODEL_TENSOR.FFN_GATE,
++        MODEL_TENSOR.FFN_DOWN,
++        MODEL_TENSOR.FFN_UP,
++        MODEL_TENSOR.FFN_GATE_INP,
++        MODEL_TENSOR.FFN_GATE_EXP,
++        MODEL_TENSOR.FFN_DOWN_EXP,
++        MODEL_TENSOR.FFN_UP_EXP,
++        MODEL_TENSOR.FFN_GATE_SHEXP,
++        MODEL_TENSOR.FFN_UP_SHEXP,
++        MODEL_TENSOR.FFN_DOWN_SHEXP,
++        MODEL_TENSOR.FFN_NORM,
++        MODEL_TENSOR.FFN_EXP_PROBS_B,
++    ],
+     MODEL_ARCH.LAGUNA: [
+         MODEL_TENSOR.TOKEN_EMBD,
+         MODEL_TENSOR.OUTPUT_NORM,
+diff --git a/src/llama-arch.cpp b/src/llama-arch.cpp
+index ca65f45be..b869ae03a 100644
+--- a/src/llama-arch.cpp
++++ b/src/llama-arch.cpp
+@@ -128,6 +128,7 @@ static const std::map<llm_arch, const char *> LLM_ARCH_NAMES = {
+     { LLM_ARCH_DOTS3NOTE,        "dots3note"        },
+     { LLM_ARCH_ARCEE,            "arcee"            },
+     { LLM_ARCH_AFMOE,            "afmoe"            },
++    { LLM_ARCH_MINICPM5_MOE,     "minicpm5_moe"     },
+     { LLM_ARCH_LAGUNA,           "laguna"           },
+     { LLM_ARCH_ERNIE4_5,         "ernie4_5"         },
+     { LLM_ARCH_ERNIE4_5_MOE,     "ernie4_5-moe"     },
+diff --git a/src/llama-arch.h b/src/llama-arch.h
+index f51d7c0b5..f87fc40b3 100644
+--- a/src/llama-arch.h
++++ b/src/llama-arch.h
+@@ -132,6 +132,7 @@ enum llm_arch {
+     LLM_ARCH_DOTS3NOTE,
+     LLM_ARCH_ARCEE,
+     LLM_ARCH_AFMOE,
++    LLM_ARCH_MINICPM5_MOE,
+     LLM_ARCH_LAGUNA,
+     LLM_ARCH_ERNIE4_5,
+     LLM_ARCH_ERNIE4_5_MOE,
+diff --git a/src/llama-model.cpp b/src/llama-model.cpp
+index f73d0f1bd..47c8e73f2 100644
+--- a/src/llama-model.cpp
++++ b/src/llama-model.cpp
+@@ -305,6 +305,8 @@ static llama_model * llama_model_mapping(llm_arch arch, const llama_model_params
+             return new llama_model_arcee(params);
+         case LLM_ARCH_AFMOE:
+             return new llama_model_afmoe(params);
++        case LLM_ARCH_MINICPM5_MOE:
++            return new llama_model_minicpm5_moe(params);
+         case LLM_ARCH_LAGUNA:
+             return new llama_model_laguna(params);
+         case LLM_ARCH_RICURSIVE:
+@@ -4074,6 +4076,7 @@ llama_rope_type llama_model_rope_type(const llama_model * model) {
+         case LLM_ARCH_COGVLM:
+         case LLM_ARCH_PANGU_EMBED:
+         case LLM_ARCH_AFMOE:
++        case LLM_ARCH_MINICPM5_MOE:
+         case LLM_ARCH_LAGUNA:
+         case LLM_ARCH_QWEN3NEXT:
+         case LLM_ARCH_CLOVER_MOE:
+diff --git a/src/models/minicpm5-moe.cpp b/src/models/minicpm5-moe.cpp
+new file mode 100644
+index 000000000..cf0ceba0d
+--- /dev/null
++++ b/src/models/minicpm5-moe.cpp
+@@ -0,0 +1,221 @@
++#include "models.h"
++
++void llama_model_minicpm5_moe::load_arch_hparams(llama_model_loader & ml) {
++    if (hparams.n_embd_head_k_full != hparams.n_embd_head_v_full) {
++        throw std::runtime_error("MiniCPM5 MoE requires equal key and value head sizes");
++    }
++
++    ml.get_key(LLM_KV_ATTENTION_LAYERNORM_RMS_EPS, hparams.f_norm_rms_eps);
++    ml.get_key(LLM_KV_LEADING_DENSE_BLOCK_COUNT,   hparams.n_layer_dense_lead);
++    ml.get_key_or_arr(LLM_KV_EXPERT_FEED_FORWARD_LENGTH, hparams.n_ff_exp_arr, hparams.n_layer_all);
++    ml.get_key(LLM_KV_EXPERT_SHARED_COUNT,         hparams.n_expert_shared);
++    ml.get_key(LLM_KV_EXPERT_WEIGHTS_SCALE,        hparams.expert_weights_scale);
++    ml.get_key(LLM_KV_EXPERT_WEIGHTS_NORM,         hparams.expert_weights_norm);
++    ml.get_key(LLM_KV_EXPERT_GATING_FUNC,         hparams.expert_gating_func, false);
++
++    if (hparams.expert_gating_func == LLAMA_EXPERT_GATING_FUNC_TYPE_NONE) {
++        hparams.expert_gating_func = LLAMA_EXPERT_GATING_FUNC_TYPE_SIGMOID;
++    }
++    type = LLM_TYPE_UNKNOWN;
++}
++
++void llama_model_minicpm5_moe::load_arch_tensors(llama_model_loader &) {
++    LLAMA_LOAD_LOCALS;
++    const int64_t n_expert_shared = hparams.n_expert_shared;
++
++    tok_embd = create_tensor(tn(LLM_TENSOR_TOKEN_EMBD, "weight"), {n_embd, n_vocab}, 0);
++
++    // output
++    output_norm = create_tensor(tn(LLM_TENSOR_OUTPUT_NORM, "weight"), {n_embd}, 0);
++    output      = create_tensor(tn(LLM_TENSOR_OUTPUT,      "weight"), {n_embd, n_vocab}, TENSOR_NOT_REQUIRED);
++
++    // if output is NULL, init from the input tok embed
++    if (output == NULL) {
++        output = create_tensor(tn(LLM_TENSOR_TOKEN_EMBD, "weight"), {n_embd, n_vocab}, TENSOR_DUPLICATED);
++    }
++
++    const int64_t n_ff_exp = hparams.n_ff_exp();
++
++    for (int i = 0; i < n_layer; ++i) {
++        auto & layer = layers[i];
++
++        // attention pre-normalization
++        layer.attn_norm      = create_tensor(tn(LLM_TENSOR_ATTN_NORM,      "weight", i), {n_embd}, 0);
++
++        // attention projections
++        create_tensor_qkv(layer, i, n_embd, n_embd_head_k * n_head, n_embd_k_gqa, n_embd_v_gqa, 0);
++        layer.wo = create_tensor(tn(LLM_TENSOR_ATTN_OUT, "weight", i), {n_embd_head_k * n_head, n_embd}, 0);
++
++        // attention gating
++        layer.wqkv_gate = create_tensor(tn(LLM_TENSOR_ATTN_GATE, "weight", i), {n_embd, n_embd_head_k * n_head}, 0);
++
++        // FFN pre-normalization
++        layer.ffn_norm      = create_tensor(tn(LLM_TENSOR_FFN_NORM,      "weight", i), {n_embd}, 0);
++
++        if (static_cast<uint32_t>(i) >= hparams.n_layer_dense_lead) {
++            // MoE layers
++            layer.ffn_gate_inp = create_tensor(tn(LLM_TENSOR_FFN_GATE_INP, "weight", i), {n_embd, n_expert}, 0);
++            layer.ffn_exp_probs_b = create_tensor(tn(LLM_TENSOR_FFN_EXP_PROBS_B, "bias", i), {n_expert}, 0);
++
++            // grouped expert weights
++            layer.ffn_gate_exps = create_tensor(tn(LLM_TENSOR_FFN_GATE_EXPS, "weight", i), {n_embd, n_ff_exp, n_expert}, 0);
++            layer.ffn_down_exps = create_tensor(tn(LLM_TENSOR_FFN_DOWN_EXPS, "weight", i), {n_ff_exp, n_embd, n_expert}, 0);
++            layer.ffn_up_exps   = create_tensor(tn(LLM_TENSOR_FFN_UP_EXPS,   "weight", i), {n_embd, n_ff_exp, n_expert}, 0);
++
++            // shared expert
++            if (n_expert_shared > 0) {
++                const int64_t n_ff_shexp = n_ff_exp * n_expert_shared;
++                layer.ffn_gate_shexp = create_tensor(tn(LLM_TENSOR_FFN_GATE_SHEXP, "weight", i), {n_embd, n_ff_shexp}, 0);
++                layer.ffn_down_shexp = create_tensor(tn(LLM_TENSOR_FFN_DOWN_SHEXP, "weight", i), {n_ff_shexp, n_embd}, 0);
++                layer.ffn_up_shexp   = create_tensor(tn(LLM_TENSOR_FFN_UP_SHEXP,   "weight", i), {n_embd, n_ff_shexp}, 0);
++            }
++        } else {
++            // Dense layers
++            layer.ffn_gate = create_tensor(tn(LLM_TENSOR_FFN_GATE, "weight", i), {n_embd, n_ff}, 0);
++            layer.ffn_down = create_tensor(tn(LLM_TENSOR_FFN_DOWN, "weight", i), {n_ff, n_embd}, 0);
++            layer.ffn_up   = create_tensor(tn(LLM_TENSOR_FFN_UP,   "weight", i), {n_embd, n_ff}, 0);
++        }
++    }
++}
++
++std::unique_ptr<llm_graph_context> llama_model_minicpm5_moe::build_arch_graph(const llm_graph_params & params) const {
++    return std::make_unique<graph>(params);
++}
++
++llama_model_minicpm5_moe::graph::graph(const llm_graph_params & params) : llm_graph_context(params) {
++    const int64_t n_embd_head = hparams.n_embd_head_v();
++
++    ggml_tensor * cur;
++    ggml_tensor * inpL;
++
++    inpL = build_inp_embd(model.tok_embd);
++
++    // inp_pos - contains the positions
++    ggml_tensor * inp_pos = build_inp_pos();
++    auto * inp_attn = build_attn_inp_kv();
++    ggml_tensor * inp_out_ids = build_inp_out_ids();
++
++    const float kq_scale = 1.0f/sqrtf(float(n_embd_head));
++
++    for (int il = 0; il < n_layer; ++il) {
++        res->t_layer_inp[il] = inpL;
++
++        ggml_tensor * inpSA = inpL;
++
++        // attention pre-normalization (pre)
++        cur = build_norm(inpL,
++                model.layers[il].attn_norm, NULL,
++                LLM_NORM_RMS, il);
++        cb(cur, "attn_norm", il);
++
++        // self-attention
++        {
++            ggml_tensor * attn_inp = cur;  // save input for gate computation
++
++            auto [Qcur, Kcur, Vcur] = build_qkv(model.layers[il], cur,
++                    n_embd_head, n_head, n_head_kv, il);
++
++            // compute gate from input
++            ggml_tensor * gate = build_lora_mm(model.layers[il].wqkv_gate, attn_inp);
++            cb(gate, "attn_gate_proj", il);
++
++            Qcur = build_rope(Qcur, inp_pos, il);
++            cb(Qcur, "Qcur_rope", il);
++
++            Kcur = build_rope(Kcur, inp_pos, il);
++            cb(Kcur, "Kcur_rope", il);
++
++            cur = build_attn(inp_attn,
++                    NULL, NULL,  // wo will be applied after gating
++                    Qcur, Kcur, Vcur, nullptr, nullptr, nullptr, kq_scale, il);
++            cb(cur, "attn_out", il);
++
++            // attention gating: attn_out * sigmoid(gate) BEFORE o_proj
++            gate = ggml_sigmoid(ctx0, gate);
++            cb(gate, "attn_gate_sig", il);
++            cur = ggml_mul(ctx0, cur, gate);
++            cb(cur, "attn_gated", il);
++
++            // now apply output projection
++            cur = build_lora_mm(model.layers[il].wo, cur);
++            cb(cur, "attn_o_proj", il);
++        }
++
++        if (il == n_layer - 1 && inp_out_ids) {
++            cur   = ggml_get_rows(ctx0,   cur, inp_out_ids);
++            inpSA = ggml_get_rows(ctx0, inpSA, inp_out_ids);
++        }
++
++        ggml_tensor * ffn_inp = ggml_add(ctx0, cur, inpSA);
++        cb(ffn_inp, "ffn_inp", il);
++
++        // FFN pre-normalization (pre)
++        cur = build_norm(ffn_inp,
++                model.layers[il].ffn_norm, NULL,
++                LLM_NORM_RMS, il);
++        cb(cur, "ffn_norm", il);
++
++        // MoE or dense FFN
++        if ((uint32_t)il >= hparams.n_layer_dense_lead) {
++            ggml_tensor * moe_out = build_moe_ffn(cur,
++                    model.layers[il].ffn_gate_inp,
++                    model.layers[il].ffn_up_exps,
++                    model.layers[il].ffn_gate_exps,
++                    model.layers[il].ffn_down_exps,
++                    model.layers[il].ffn_exp_probs_b,
++                    n_expert, n_expert_used,
++                    LLM_FFN_SILU,
++                    hparams.expert_weights_norm,
++                    hparams.expert_weights_scale,
++                    (llama_expert_gating_func_type) hparams.expert_gating_func,
++                    il);
++            cb(moe_out, "ffn_moe_out", il);
++
++            // shared expert
++            if (hparams.n_expert_shared > 0) {
++                ggml_tensor * ffn_shexp = build_ffn(cur,
++                        model.layers[il].ffn_up_shexp,   NULL,
++                        model.layers[il].ffn_gate_shexp, NULL,
++                        model.layers[il].ffn_down_shexp, NULL,
++                        NULL,
++                        LLM_FFN_SILU, LLM_FFN_PAR, il);
++                cb(ffn_shexp, "ffn_shexp", il);
++
++                cur = ggml_add(ctx0, moe_out, ffn_shexp);
++                cb(cur, "ffn_out", il);
++            } else {
++                cur = moe_out;
++            }
++        } else {
++            // dense layer
++            cur = build_ffn(cur,
++                    model.layers[il].ffn_up,   NULL,
++                    model.layers[il].ffn_gate, NULL,
++                    model.layers[il].ffn_down, NULL,
++                    NULL,
++                    LLM_FFN_SILU, LLM_FFN_PAR, il);
++            cb(cur, "ffn_out", il);
++        }
++
++        cur = ggml_add(ctx0, cur, ffn_inp);
++        cur = build_cvec(cur, il);
++        cb(cur, "l_out", il);
++
++        // input for next layer
++        inpL = cur;
++    }
++
++    cur = inpL;
++
++    cur = build_norm(cur,
++            model.output_norm, NULL,
++            LLM_NORM_RMS, -1);
++    cb(cur, "result_norm", -1);
++
++    res->t_embd = cur;
++
++    // lm_head
++    cur = build_lora_mm(model.output, cur);
++    cb(cur, "result_output", -1);
++    res->t_logits = cur;
++}
+diff --git a/src/models/models.h b/src/models/models.h
+index 0aa5e514f..3679c1f02 100644
+--- a/src/models/models.h
++++ b/src/models/models.h
+@@ -2508,6 +2508,18 @@ struct llama_model_afmoe : public llama_model_base {
+     std::unique_ptr<llm_graph_context> build_arch_graph(const llm_graph_params & params) const override;
+ };
+ 
++struct llama_model_minicpm5_moe : public llama_model_base {
++    llama_model_minicpm5_moe(const struct llama_model_params & params) : llama_model_base(params) {}
++    void load_arch_hparams(llama_model_loader & ml) override;
++    void load_arch_tensors(llama_model_loader & ml) override;
++
++    struct graph : public llm_graph_context {
++        graph(const llm_graph_params & params);
++    };
++
++    std::unique_ptr<llm_graph_context> build_arch_graph(const llm_graph_params & params) const override;
++};
++
+ struct llama_model_beam : public llama_model_base {
+     llama_model_beam(const struct llama_model_params & params) : llama_model_base(params) {}
+     void load_arch_hparams(llama_model_loader & ml) override;
+diff --git a/tests/fusion/MTL.csv b/tests/fusion/MTL.csv
+index 57bf77b5e..d33dee2a4 100644
+--- a/tests/fusion/MTL.csv
++++ b/tests/fusion/MTL.csv
+@@ -241,6 +241,10 @@ minicpm             ,1   ,any     ,MUL+ADD                     ,      4
+ minicpm             ,1   ,any     ,RMS_NORM+MUL                ,      5
+ minicpm             ,1   ,any     ,SOFT_MAX+ARGSORT+GET_ROWS+SUM_ROWS+CLAMP+DIV,      2
+ minicpm3            ,0   ,any     ,RMS_NORM+MUL                ,      9
++minicpm5_moe        ,1   ,any     ,ADD+ADD                     ,      1
++minicpm5_moe        ,1   ,any     ,MUL+ADD                     ,      2
++minicpm5_moe        ,1   ,any     ,RMS_NORM+MUL                ,      5
++minicpm5_moe        ,1   ,any     ,UNARY+ADD+ARGSORT+GET_ROWS+SUM_ROWS+CLAMP+DIV+SCALE,      1
+ minimax-01          ,1   ,any     ,MUL+ADD                     ,      4
+ minimax-01          ,1   ,any     ,RMS_NORM+MUL                ,      6
+ minimax-01          ,1   ,any     ,SOFT_MAX+ARGSORT+GET_ROWS+SUM_ROWS+CLAMP+DIV,      2
+diff --git a/tests/test-llama-archs.cpp b/tests/test-llama-archs.cpp
+index b428f464d..558d0991d 100644
+--- a/tests/test-llama-archs.cpp
++++ b/tests/test-llama-archs.cpp
+@@ -335,7 +335,7 @@ static gguf_context_ptr get_gguf_ctx(
+         n_layer = 6;
+     } else if (arch == LLM_ARCH_STEP35 || arch == LLM_ARCH_LAGUNA) {
+         n_embd = 160; // exercise per-head tensor split granularity with head size 80
+-    } else if (arch == LLM_ARCH_QWEN3 || arch == LLM_ARCH_MUSE_GLIMMER || arch == LLM_ARCH_AFMOE || arch == LLM_ARCH_RICURSIVE) {
++    } else if (arch == LLM_ARCH_QWEN3 || arch == LLM_ARCH_MUSE_GLIMMER || arch == LLM_ARCH_AFMOE || arch == LLM_ARCH_MINICPM5_MOE || arch == LLM_ARCH_RICURSIVE) {
+         n_head = 4;
+     } else if (arch == LLM_ARCH_LIMITE) {
+         n_head  = 4;
+@@ -405,7 +405,7 @@ static gguf_context_ptr get_gguf_ctx(
+         n_head_kv = 1; // MQA coverage
+     } else if (arch == LLM_ARCH_MUSE_GLIMMER || arch == LLM_ARCH_MUSE_SPARK || arch == LLM_ARCH_AFMOE || arch == LLM_ARCH_MAION_CODER ||
+             arch == LLM_ARCH_KOLIBRI1 || arch == LLM_ARCH_LIMITE || arch == LLM_ARCH_GEMMA4 || arch == LLM_ARCH_RICURSIVE ||
+-            arch == LLM_ARCH_ZAYA1) {
++            arch == LLM_ARCH_ZAYA1 || arch == LLM_ARCH_MINICPM5_MOE) {
+         n_head_kv = 2; // GQA coverage
+     }
+     // Preserve the MiMo2 contract's full residual width, trunk and MTP depth
+@@ -424,7 +424,7 @@ static gguf_context_ptr get_gguf_ctx(
+         n_layer   = 4;
+     }
+     n_layer = std::max(n_layer, n_layer_min);
+-    const uint32_t n_embd_head = n_embd / n_head;
++    const uint32_t n_embd_head = (arch == LLM_ARCH_MINICPM5_MOE ? 2 : 1) * n_embd / n_head;
+ 
+     ms.add_kv(LLM_KV_GENERAL_ARCHITECTURE,      llama_arch_name(arch));
+     ms.add_kv(LLM_KV_VOCAB_SIZE,                n_vocab);
+@@ -1007,6 +1007,11 @@ static gguf_context_ptr get_gguf_ctx(
+         ms.add_kv(LLM_KV_EXPERT_USED_COUNT, uint32_t(8));
+     }
+ 
++    if (arch == LLM_ARCH_MINICPM5_MOE) {
++        ms.add_kv(LLM_KV_EXPERT_WEIGHTS_SCALE, 3.66f);
++        ms.add_kv(LLM_KV_EXPERT_WEIGHTS_NORM,  true);
++    }
++
+     if (arch == LLM_ARCH_BEAM) {
+         ms.add_kv(LLM_KV_EXPERT_COUNT,            uint32_t(8));
+         ms.add_kv(LLM_KV_EXPERT_GROUP_COUNT,      uint32_t(4));
+@@ -1434,6 +1439,7 @@ static bool moe_mandatory(const llm_arch arch) {
+         case LLM_ARCH_BAILINGMOE3:
+         case LLM_ARCH_DOTS1:
+         case LLM_ARCH_AFMOE:
++        case LLM_ARCH_MINICPM5_MOE:
+         case LLM_ARCH_BEAM:
+         case LLM_ARCH_ERNIE4_5:
+         case LLM_ARCH_ERNIE4_5_MOE:
+-- 
+2.54.0 (Apple Git-157)
+
+
+From 83c905cf9123d7dbb0de320d6d571d8b58524d83 Mon Sep 17 00:00:00 2001
+From: Xuan-Son Nguyen <son@huggingface.co>
+Date: Wed, 2 Dec 2026 13:03:48 +0100
+Subject: [PATCH 3/4] model: support Amazon-FMR/Ergo (#33485)
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+* model: support Amazon-FMR/Ergo
+
+* Proper tensor mapping
+
+* fix ci
+
+* Update conversion/ergo.py
+
+Co-authored-by: Sigbjørn Skjæret <sigbjorn.skjaeret@huggingface.co>
+
+* address review comments
+
+* no awkward renaming
+
+---------
+
+Co-authored-by: Sigbjørn Skjæret <sigbjorn.skjaeret@huggingface.co>
+(cherry picked from commit 9b4a75c47316f83f3d14ab8ac1189d9f459b7c26)
+---
+ conversion/__init__.py         |   1 +
+ conversion/ergo.py             | 142 +++++++++++++++++++++++
+ gguf-py/gguf/constants.py      |  29 +++++
+ gguf-py/gguf/tensor_mapping.py |  16 +++
+ src/llama-arch.cpp             |   3 +
+ src/llama-arch.h               |   2 +
+ src/llama-graph.cpp            |  12 +-
+ src/llama-model.cpp            |   3 +
+ src/llama-model.h              |   3 +
+ src/models/ergo.cpp            | 198 +++++++++++++++++++++++++++++++++
+ src/models/models.h            |  12 ++
+ tests/fusion/MTL.csv           |   4 +
+ tests/test-llama-archs.cpp     |   8 +-
+ 13 files changed, 431 insertions(+), 2 deletions(-)
+ create mode 100644 conversion/ergo.py
+ create mode 100644 src/models/ergo.cpp
+
+diff --git a/conversion/__init__.py b/conversion/__init__.py
+index ff6cca851..21e468c9d 100644
+--- a/conversion/__init__.py
++++ b/conversion/__init__.py
+@@ -87,6 +87,7 @@ TEXT_MODEL_MAP: dict[str, str] = {
+     "DotsOCRForCausalLM": "qwen",
+     "DreamModel": "dream",
+     "EmbeddingGemma2Model": "gemma",
++    "ErgoForCausalLM": "ergo",
+     "Ernie4_5ForCausalLM": "ernie",
+     "Ernie4_5_ForCausalLM": "ernie",
+     "Ernie4_5_MoeForCausalLM": "ernie",
+diff --git a/conversion/ergo.py b/conversion/ergo.py
+new file mode 100644
+index 000000000..4877b30f7
+--- /dev/null
++++ b/conversion/ergo.py
+@@ -0,0 +1,142 @@
++from __future__ import annotations
++
++import re
++
++from typing import Callable, Iterable, TYPE_CHECKING
++
++import numpy as np
++import torch
++
++if TYPE_CHECKING:
++    from torch import Tensor
++
++from .base import LazyTorchTensor, ModelBase, TextModel, gguf, logger
++
++
++@ModelBase.register("ErgoForCausalLM")
++class ErgoModel(TextModel):
++    model_arch = gguf.MODEL_ARCH.ERGO
++
++    def __init__(self, *args, **kwargs):
++        super().__init__(*args, **kwargs)
++        if self.hparams.get("global_attention_scale") is not None:
++            raise NotImplementedError("Ergo: global_attention_scale is not supported yet")
++        # newer transformers split the rope params per layer type, full attention is NoPE (None)
++        if "sliding_attention" in self.rope_parameters:
++            self.rope_parameters = dict(self.rope_parameters["sliding_attention"])
++        # post norm and residual gate of each branch, merged in modify_tensors
++        self._gate_parts: dict[str, dict[str, Tensor]] = {}
++
++    def set_vocab(self):
++        from sentencepiece import sentencepiece_model_pb2 as model
++
++        self._set_vocab_sentencepiece()
++
++        sentencepiece_model = model.ModelProto()  # ty: ignore[missing-attribute]
++        sentencepiece_model.ParseFromString(open(self.dir_model / "tokenizer.model", "rb").read())
++        self.gguf_writer.add_add_space_prefix(sentencepiece_model.normalizer_spec.add_dummy_prefix)
++
++    def set_gguf_parameters(self):
++        super().set_gguf_parameters()
++        hp = self.hparams
++
++        # intermediate_size is the expert size, the dense layers use their own
++        self.gguf_writer.add_feed_forward_length(hp["first_dense_intermediate_size"])
++        self.gguf_writer.add_leading_dense_block_count(hp["num_dense_blocks"])
++        self.gguf_writer.add_expert_feed_forward_length(hp["moe_intermediate_size"])
++        self.gguf_writer.add_expert_shared_feed_forward_length(hp["shared_intermediate_size"])
++        self.gguf_writer.add_expert_shared_count(1)
++        self.gguf_writer.add_expert_gating_func(gguf.ExpertGatingFuncType.SIGMOID)
++        self.gguf_writer.add_expert_weights_norm(True)
++        self.gguf_writer.add_expert_weights_scale(float(hp["moe_routed_scaling_factor"]))
++
++        # every n-th layer is full attention without RoPE, the others are SWA with RoPE
++        every_n = hp["global_attention_every_n_layers"]
++        self.gguf_writer.add_sliding_window(self.find_hparam(["sliding_window", "local_attention_window"]))
++        self.gguf_writer.add_sliding_window_pattern([(il + 1) % every_n != 0 for il in range(self.block_count)])
++
++    @classmethod
++    def filter_tensors(cls, item: tuple[str, Callable[[], Tensor]]) -> tuple[str, Callable[[], Tensor]] | None:
++        name, gen = item
++        # many tensors have no .weight / .bias suffix
++        # MXFP4 block scales (*_proj_scale) are kept as-is, see generate_extra_tensors
++        if name.endswith(".scale"):
++            name = name.removesuffix(".scale") + ".weight"
++        elif not name.endswith((".weight", ".bias", "_proj_scale")):
++            name += ".bias" if name.endswith("_bias") else ".weight"
++        return super().filter_tensors((name, gen))
++
++    def dequant_model(self):
++        # MXFP4 experts are repacked in generate_extra_tensors
++        if self._is_mxfp4:
++            return
++        return super().dequant_model()
++
++    def _mxfp4_experts(self, packed: Callable[[], Tensor], scale: Callable[[], Tensor]):
++        # unlike _mxfp4_expert_tensor, the experts are stacked, so load them once
++        # packed [n_expert, out, in/2], scale [n_expert, out, in/32]
++        n_expert, rows, packed_cols = packed().shape
++        byte_shape = (n_expert, rows, packed_cols * 2 // 32 * 17)
++
++        def load(fns) -> np.ndarray:
++            p = LazyTorchTensor.to_eager(fns[0]())
++            s = LazyTorchTensor.to_eager(fns[1]())
++            out = np.empty(byte_shape, dtype=np.uint8)
++            for e in range(n_expert):
++                out[e] = self.repack_mxfp4_blocks(p[e], s[e])
++            return out
++
++        return gguf.LazyNumpyTensor(
++            meta=gguf.LazyNumpyTensor.meta_with_dtype_and_shape(np.uint8, byte_shape),
++            args=((packed, scale),),
++            func=load,
++        )
++
++    def generate_extra_tensors(self) -> Iterable[tuple[str, Tensor]]:
++        # not a generator: the expert tensors must leave model_tensors before get_tensors() runs
++        if not self._is_mxfp4:
++            return ()
++        # loop over a copy, as the weight and its block scale are popped
++        for name in [n for n in self.model_tensors if n.endswith("_proj_scale")]:
++            weight_name = name.removesuffix("_scale") + ".weight"
++            data = self._mxfp4_experts(self.model_tensors.pop(weight_name), self.model_tensors.pop(name))
++            new_name = self.map_tensor_name(weight_name)
++            logger.info(f"{new_name}: repacked to MXFP4, n_expert = {data.shape[0]}")
++            self.gguf_writer.add_tensor(new_name, data, raw_dtype=gguf.GGMLQuantizationType.MXFP4)
++        return ()
++
++    def modify_tensors(self, data_torch: Tensor, name: str, bid: int | None) -> Iterable[tuple[str, Tensor]]:
++        # stored as [in, out]
++        if name.endswith(("feed_forward.gate_kernel.weight", "feed_forward.shared_up_proj.weight", "feed_forward.shared_down_proj.weight")):
++            data_torch = data_torch.transpose(0, 1)
++        # BF16 checkpoints store the experts as [n_expert, in, out]
++        elif name.endswith(("feed_forward.up_proj.weight", "feed_forward.down_proj.weight")):
++            data_torch = data_torch.transpose(1, 2)
++
++        # residual gate: out = sigmoid(w) * branch + sqrt(1 + sigmoid(w)) * exp(-0.5 * softplus(w)) * residual
++        # branch is the post norm output, so sigmoid(w) is merged into the post norm weight
++        m = re.match(r"layers\.\d+\.post_(attention|ffn)_(norm|residual)\.weight$", name)
++        if m:
++            assert bid is not None
++            parts = self._gate_parts.setdefault(f"{bid}.{m.group(1)}", {})
++            parts[m.group(2)] = data_torch
++            if len(parts) < 2:
++                return
++            del self._gate_parts[f"{bid}.{m.group(1)}"]
++            w = parts["residual"].float()
++            branch_scale = torch.sigmoid(w)
++            resid_scale = torch.sqrt(1.0 + branch_scale) * torch.exp(-0.5 * torch.nn.functional.softplus(w))
++            if m.group(1) == "attention":
++                norm_tensor, resid_tensor = gguf.MODEL_TENSOR.ATTN_POST_NORM, gguf.MODEL_TENSOR.ATTN_RESID_SCALE
++            else:
++                norm_tensor, resid_tensor = gguf.MODEL_TENSOR.FFN_POST_NORM, gguf.MODEL_TENSOR.FFN_RESID_SCALE
++            yield self.format_tensor_name(norm_tensor, bid), parts["norm"].float() * branch_scale
++            yield self.format_tensor_name(resid_tensor, bid), resid_scale
++            return
++
++        yield from super().modify_tensors(data_torch, name, bid)
++
++    def prepare_tensors(self):
++        super().prepare_tensors()
++        if self._gate_parts:
++            raise ValueError(f"Ergo: unpaired residual gate tensors: {sorted(self._gate_parts)}")
+diff --git a/gguf-py/gguf/constants.py b/gguf-py/gguf/constants.py
+index f5128307c..477352966 100644
+--- a/gguf-py/gguf/constants.py
++++ b/gguf-py/gguf/constants.py
+@@ -647,6 +647,7 @@ class MODEL_ARCH(IntEnum):
+     QWEN3NEXT        = auto()
+     HRM_TEXT         = auto()
+     BEAM             = auto()
++    ERGO             = auto()
+     QWEN3VL          = auto()
+     QWEN3VLMOE       = auto()
+     QWEN35           = auto()
+@@ -943,6 +944,7 @@ class MODEL_TENSOR(IntEnum):
+     FFN_RESID_BETA       = auto()
+     FFN_PRE_EXP_NORM     = auto()
+     FFN_POST_EXP_NORM    = auto()
++    FFN_POST_SHEXP_NORM  = auto()
+     ATTN_Q_NORM          = auto()
+     ATTN_K_NORM          = auto()
+     LAYER_OUT_NORM       = auto()
+@@ -1685,6 +1687,7 @@ MODEL_ARCH_NAMES: dict[MODEL_ARCH, str] = {
+     MODEL_ARCH.QWEN3NEXT:        "qwen3next",
+     MODEL_ARCH.HRM_TEXT:         "hrm_text",
+     MODEL_ARCH.BEAM:             "beam",
++    MODEL_ARCH.ERGO:             "ergo",
+     MODEL_ARCH.QWEN3VL:          "qwen3vl",
+     MODEL_ARCH.QWEN3VLMOE:       "qwen3vlmoe",
+     MODEL_ARCH.QWEN35:           "qwen35",
+@@ -1982,6 +1985,7 @@ TENSOR_NAMES: dict[MODEL_TENSOR, str] = {
+     MODEL_TENSOR.FFN_RESID_BETA:            "blk.{bid}.ffn_resid_beta",
+     MODEL_TENSOR.FFN_PRE_EXP_NORM:          "blk.{bid}.ffn_pre_exp_norm",
+     MODEL_TENSOR.FFN_POST_EXP_NORM:         "blk.{bid}.ffn_post_exp_norm",
++    MODEL_TENSOR.FFN_POST_SHEXP_NORM:       "blk.{bid}.ffn_post_shexp_norm",
+     MODEL_TENSOR.LAYER_OUT_NORM:            "blk.{bid}.layer_output_norm",
+     MODEL_TENSOR.LAYER_OUT_SCALE:           "blk.{bid}.layer_output_scale",
+     MODEL_TENSOR.ATTN_VRES_LAMBDA:          "blk.{bid}.attn_vres_lambda",
+@@ -3660,6 +3664,31 @@ MODEL_TENSORS: dict[MODEL_ARCH, list[MODEL_TENSOR]] = {
+         MODEL_TENSOR.FFN_DOWN_EXP,
+         MODEL_TENSOR.FFN_UP_EXP,
+     ],
++    MODEL_ARCH.ERGO: [
++        MODEL_TENSOR.TOKEN_EMBD,
++        MODEL_TENSOR.OUTPUT_NORM,
++        MODEL_TENSOR.OUTPUT,
++        MODEL_TENSOR.ATTN_NORM,
++        MODEL_TENSOR.ATTN_POST_NORM,
++        MODEL_TENSOR.ATTN_QKV,
++        MODEL_TENSOR.ATTN_OUT,
++        MODEL_TENSOR.ATTN_Q_NORM,
++        MODEL_TENSOR.ATTN_K_NORM,
++        MODEL_TENSOR.ATTN_RESID_SCALE,
++        MODEL_TENSOR.FFN_NORM,
++        MODEL_TENSOR.FFN_POST_NORM,
++        MODEL_TENSOR.FFN_RESID_SCALE,
++        MODEL_TENSOR.FFN_DOWN,
++        MODEL_TENSOR.FFN_UP,
++        MODEL_TENSOR.FFN_GATE_INP,
++        MODEL_TENSOR.FFN_EXP_PROBS_B,
++        MODEL_TENSOR.FFN_DOWN_EXP,
++        MODEL_TENSOR.FFN_UP_EXP,
++        MODEL_TENSOR.FFN_POST_EXP_NORM,
++        MODEL_TENSOR.FFN_DOWN_SHEXP,
++        MODEL_TENSOR.FFN_UP_SHEXP,
++        MODEL_TENSOR.FFN_POST_SHEXP_NORM,
++    ],
+     MODEL_ARCH.HRM_TEXT: [
+         MODEL_TENSOR.TOKEN_EMBD,
+         MODEL_TENSOR.OUTPUT,
+diff --git a/gguf-py/gguf/tensor_mapping.py b/gguf-py/gguf/tensor_mapping.py
+index bcfa6875c..42baea64a 100644
+--- a/gguf-py/gguf/tensor_mapping.py
++++ b/gguf-py/gguf/tensor_mapping.py
+@@ -310,6 +310,7 @@ class TensorNameMap:
+             "head.layers.{bid}.self_attn.in_proj",  # laya
+             "layers.{bid}.linear_attn.in_proj_qkv",                                # qwen3.5 text
+             "layers.{bid}.mixer.qkv",                                              # metis16
++            "layers.{bid}.attention.wqkv",  # ergo
+         ),
+ 
+         # Attention query
+@@ -698,6 +699,7 @@ class TensorNameMap:
+             "layers.{bid}.gate",                                # mistral-large
+             "backbone.layers.{bid}.mixer.gate",                 # nemotron-h-moe
+             "model.layers.{bid}.moe.gate",                      # step3.5
++            "layers.{bid}.feed_forward.gate_kernel",            # ergo
+             "model.layers.{bid}.router.proj",                   # gemma4
+             "layers.{bid}.moe.expert_router",                   # metis16
+         ),
+@@ -722,6 +724,7 @@ class TensorNameMap:
+             "model.layers.{bid}.moe.gate.e_score_correction",               # raon1_mini
+             "model.layers.{bid}.moe.router_bias",                           # step3.5 expert selection bias
+             "model.layers.{bid}.mlp.experts.e_score_correction",       # laguna
++            "layers.{bid}.feed_forward.router_bias",  # ergo
+         ),
+ 
+         # Feed-forward up
+@@ -769,6 +772,7 @@ class TensorNameMap:
+             "model.layers.{bid}.mlp.language_mlp.up_proj",            # cogvlm
+             "model.blocks.{bid}.mlp.mlp_linear",                      # talkie
+             "head.layers.{bid}.linear1",  # laya
++            "layers.{bid}.feed_forward.up",  # ergo
+         ),
+ 
+         MODEL_TENSOR.FFN_UP_EXP: (
+@@ -781,6 +785,7 @@ class TensorNameMap:
+             "encoder.layers.{bid}.mlp.experts.mlp.w1",              # nomic-bert-moe
+             "model.layers.{bid}.block_sparse_moe.experts.up", # smallthinker
+             "model.layers.{bid}.moe.up_proj",                       # step3.5
++            "layers.{bid}.feed_forward.up_proj",  # ergo
+         ),
+ 
+         MODEL_TENSOR.FFN_UP_SHEXP: (
+@@ -795,6 +800,7 @@ class TensorNameMap:
+             "model.layers.{bid}.block_sparse_moe.shared_experts.up_proj", # kimi
+             "model.layers.{bid}.moe.shared_experts.up_proj",              # raon1_mini
+             "model.layers.{bid}.share_expert.up_proj",               # step3.5
++            "layers.{bid}.feed_forward.shared_up_proj",  # ergo
+         ),
+ 
+         MODEL_TENSOR.FFN_UP_CHEXP: (
+@@ -962,6 +968,11 @@ class TensorNameMap:
+ 
+         MODEL_TENSOR.FFN_POST_EXP_NORM: (
+             "model.layers.{bid}.mlp.experts.post_expert_norm",             # muse-spark
++            "layers.{bid}.feed_forward.expert_output_norm",                # ergo
++        ),
++
++        MODEL_TENSOR.FFN_POST_SHEXP_NORM: (
++            "layers.{bid}.feed_forward.shared_expert_output_norm",         # ergo
+         ),
+ 
+         # Feed-forward down
+@@ -1004,6 +1015,7 @@ class TensorNameMap:
+             "model.layers.{bid}.mlp.language_mlp.down_proj",          # cogvlm
+             "model.blocks.{bid}.mlp.mlp_resid",                       # talkie
+             "head.layers.{bid}.linear2",  # laya
++            "layers.{bid}.feed_forward.down",  # ergo
+         ),
+ 
+         MODEL_TENSOR.FFN_DOWN_EXP: (
+@@ -1019,6 +1031,7 @@ class TensorNameMap:
+             "model.layers.{bid}.moe.down_proj",                     # step3.5
+             "model.layers.{bid}.experts.down_proj",                 # gemma4
+             "layers.{bid}.moe.local_experts.down",                  # metis16
++            "layers.{bid}.feed_forward.down_proj",  # ergo
+         ),
+ 
+         MODEL_TENSOR.FFN_DOWN_SHEXP: (
+@@ -1033,6 +1046,7 @@ class TensorNameMap:
+             "model.layers.{bid}.moe.shared_experts.down_proj",              # raon1_mini
+             "model.layers.{bid}.share_expert.down_proj",               # step3.5
+             "layers.{bid}.moe.shared_expert.down",                     # metis16
++            "layers.{bid}.feed_forward.shared_down_proj",  # ergo
+         ),
+ 
+         MODEL_TENSOR.FFN_DOWN_CHEXP: (
+@@ -1054,6 +1068,7 @@ class TensorNameMap:
+             "layers.{bid}.self_attn.q_norm",                                  # qwen3-embedding
+             "model.layers.{bid}.attention.query_layernorm",                   # apertus
+             "model.blocks.{bid}.attn.head_gain.head_g",                       # talkie
++            "layers.{bid}.attention.q_norm",  # ergo
+         ),
+ 
+         MODEL_TENSOR.ATTN_K_NORM: (
+@@ -1072,6 +1087,7 @@ class TensorNameMap:
+             "model.layers.{bid}.self_attn.k_rope_only_layernorm",             # dots3note
+             "model.layers.{bid}.attention.key_layernorm",                     # apertus
+             "model.layers.{bid}.attention.k_norm",                            # domynedge
++            "layers.{bid}.attention.k_norm",  # ergo
+         ),
+ 
+         MODEL_TENSOR.ROPE_FREQS: (
+diff --git a/src/llama-arch.cpp b/src/llama-arch.cpp
+index b869ae03a..dd9e69f2d 100644
+--- a/src/llama-arch.cpp
++++ b/src/llama-arch.cpp
+@@ -187,6 +187,7 @@ static const std::map<llm_arch, const char *> LLM_ARCH_NAMES = {
+     { LLM_ARCH_TINY_VOCA,        "tiny-voca"        },
+     { LLM_ARCH_K2_HORIZON,       "k2-horizon"       },
+     { LLM_ARCH_BEAM,             "beam"             },
++    { LLM_ARCH_ERGO,             "ergo"             },
+     { LLM_ARCH_KOLIBRI1,         "kolibri1"         },
+     { LLM_ARCH_RICURSIVE,        "ricursive"        },
+     { LLM_ARCH_INKLING2,         "inkling2"         },
+@@ -677,6 +678,7 @@ static const std::map<llm_tensor, const char *> LLM_TENSOR_NAMES = {
+     { LLM_TENSOR_FFN_EXP_EMBD,                           "blk.%d.ffn_exp_embd" },
+     { LLM_TENSOR_FFN_PRE_EXP_NORM,                       "blk.%d.ffn_pre_exp_norm" },
+     { LLM_TENSOR_FFN_POST_EXP_NORM,                      "blk.%d.ffn_post_exp_norm" },
++    { LLM_TENSOR_FFN_POST_SHEXP_NORM,                    "blk.%d.ffn_post_shexp_norm" },
+     { LLM_TENSOR_FFN_RESID_ALPHA,                        "blk.%d.ffn_resid_alpha" },
+     { LLM_TENSOR_FFN_RESID_BETA,                         "blk.%d.ffn_resid_beta" },
+     { LLM_TENSOR_ATTN_NORM_2,                            "blk.%d.attn_norm_2" },
+@@ -1438,6 +1440,7 @@ static const std::map<llm_tensor, llm_tensor_info> LLM_TENSOR_INFOS = {
+     {LLM_TENSOR_FFN_EXP_EMBD,               {LLM_TENSOR_LAYER_REPEATING, GGML_OP_GET_ROWS}},
+     {LLM_TENSOR_FFN_PRE_EXP_NORM,           {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL}},
+     {LLM_TENSOR_FFN_POST_EXP_NORM,          {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL}},
++    {LLM_TENSOR_FFN_POST_SHEXP_NORM,        {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL}},
+     {LLM_TENSOR_FFN_RESID_ALPHA,            {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL}},
+     {LLM_TENSOR_FFN_RESID_BETA,             {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL}},
+     {LLM_TENSOR_MASKED_EMBD_CENTROIDS,      {LLM_TENSOR_LAYER_INPUT,     GGML_OP_NONE}},
+diff --git a/src/llama-arch.h b/src/llama-arch.h
+index f87fc40b3..cb0c43790 100644
+--- a/src/llama-arch.h
++++ b/src/llama-arch.h
+@@ -190,6 +190,7 @@ enum llm_arch {
+     LLM_ARCH_HRM_TEXT,
+     LLM_ARCH_K2_HORIZON,
+     LLM_ARCH_BEAM,
++    LLM_ARCH_ERGO,
+     LLM_ARCH_KOLIBRI1,
+     LLM_ARCH_LIMITE,
+     LLM_ARCH_RICURSIVE,
+@@ -697,6 +698,7 @@ enum llm_tensor {
+     LLM_TENSOR_FFN_EXP_EMBD,
+     LLM_TENSOR_FFN_PRE_EXP_NORM,
+     LLM_TENSOR_FFN_POST_EXP_NORM,
++    LLM_TENSOR_FFN_POST_SHEXP_NORM,
+     LLM_TENSOR_FFN_RESID_ALPHA,
+     LLM_TENSOR_FFN_RESID_BETA,
+     LLM_TENSOR_ATTN_Q_NORM,
+diff --git a/src/llama-graph.cpp b/src/llama-graph.cpp
+index 94a92a45e..ed34cfb1f 100644
+--- a/src/llama-graph.cpp
++++ b/src/llama-graph.cpp
+@@ -3486,10 +3486,20 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
+     }
+ 
+     // an expert output can be scaled by a norm weight, then normalized, before the router weights apply
+-    if (post_exp_norm) {
++    // ergo: each expert has its own norm weight [n_embd, n_expert], applied after the norm
++    if (post_exp_norm && arch != LLM_ARCH_ERGO) {
+         experts = ggml_mul(ctx0, experts, post_exp_norm);
+         experts = ggml_rms_norm(ctx0, experts, post_exp_norm_eps);
+         cb(experts, "ffn_moe_post_exp_norm", il);
++    } else if (post_exp_norm) {
++        GGML_ASSERT(post_exp_norm->ne[1] == n_expert);
++        ggml_tensor * ids = ggml_is_contiguous(selected_experts) ? selected_experts : ggml_cont(ctx0, selected_experts);
++        ids = ggml_reshape_1d(ctx0, ids, n_expert_used * n_tokens);
++        ggml_tensor * norm_w = ggml_get_rows(ctx0, post_exp_norm, ids); // [n_embd, n_expert_used * n_tokens]
++        norm_w = ggml_reshape_3d(ctx0, norm_w, experts->ne[0], n_expert_used, n_tokens);
++        experts = ggml_rms_norm(ctx0, experts, post_exp_norm_eps);
++        experts = ggml_mul(ctx0, experts, norm_w);
++        cb(experts, "ffn_moe_post_exp_norm", il);
+     }
+ 
+     if (!weight_before_ffn) {
+diff --git a/src/llama-model.cpp b/src/llama-model.cpp
+index 47c8e73f2..5eb001e87 100644
+--- a/src/llama-model.cpp
++++ b/src/llama-model.cpp
+@@ -363,6 +363,8 @@ static llama_model * llama_model_mapping(llm_arch arch, const llama_model_params
+             return new llama_model_hrm_text(params);
+         case LLM_ARCH_BEAM:
+             return new llama_model_beam(params);
++        case LLM_ARCH_ERGO:
++            return new llama_model_ergo(params);
+         case LLM_ARCH_LIMITE:
+             return new llama_model_limite(params);
+         case LLM_ARCH_COGVLM:
+@@ -3991,6 +3993,7 @@ llama_rope_type llama_model_rope_type(const llama_model * model) {
+         case LLM_ARCH_ZONOS3:
+         case LLM_ARCH_LIMITE:
+         case LLM_ARCH_TINY_VOCA:
++        case LLM_ARCH_ERGO:
+             return LLAMA_ROPE_TYPE_NORM;
+         case LLM_ARCH_BAILINGMOE3:
+             // VL files carry mrope sections; text-only files keep NORM rope
+diff --git a/src/llama-model.h b/src/llama-model.h
+index 41580345c..76deb15c4 100644
+--- a/src/llama-model.h
++++ b/src/llama-model.h
+@@ -382,6 +382,9 @@ struct llama_layer {
+     struct ggml_tensor * ffn_pre_exp_norm  = nullptr;
+     struct ggml_tensor * ffn_post_exp_norm = nullptr;
+ 
++    // ff shared expert output norm
++    struct ggml_tensor * ffn_post_shexp_norm = nullptr;
++
+     // norm preserving residual coefficients
+     struct ggml_tensor * attn_resid_alpha = nullptr;
+     struct ggml_tensor * attn_resid_beta  = nullptr;
+diff --git a/src/models/ergo.cpp b/src/models/ergo.cpp
+new file mode 100644
+index 000000000..98fd501f5
+--- /dev/null
++++ b/src/models/ergo.cpp
+@@ -0,0 +1,198 @@
++#include "models.h"
++
++void llama_model_ergo::load_arch_hparams(llama_model_loader & ml) {
++    ml.get_key(LLM_KV_ATTENTION_LAYERNORM_RMS_EPS,       hparams.f_norm_rms_eps);
++    ml.get_key(LLM_KV_LEADING_DENSE_BLOCK_COUNT,         hparams.n_layer_dense_lead);
++    ml.get_key_or_arr(LLM_KV_EXPERT_FEED_FORWARD_LENGTH, hparams.n_ff_exp_arr, hparams.n_layer_all);
++    ml.get_key(LLM_KV_EXPERT_SHARED_FEED_FORWARD_LENGTH, hparams.n_ff_shexp);
++    ml.get_key(LLM_KV_EXPERT_GATING_FUNC,                hparams.expert_gating_func, false);
++    ml.get_key(LLM_KV_EXPERT_WEIGHTS_SCALE,              hparams.expert_weights_scale);
++    ml.get_key(LLM_KV_EXPERT_WEIGHTS_NORM,               hparams.expert_weights_norm);
++
++    if (hparams.expert_gating_func == LLAMA_EXPERT_GATING_FUNC_TYPE_NONE) {
++        hparams.expert_gating_func = LLAMA_EXPERT_GATING_FUNC_TYPE_SIGMOID;
++    }
++
++    if (hparams.n_layer_dense_lead > hparams.n_layer()) {
++        throw std::runtime_error("ergo: leading_dense_block_count exceeds the layer count");
++    }
++
++    ml.get_key(LLM_KV_ATTENTION_SLIDING_WINDOW, hparams.n_swa);
++    hparams.swa_type = LLAMA_SWA_TYPE_STANDARD;
++    load_swa_pattern(ml, 4);
++
++    // full attention layers are NoPE
++    hparams.rope_pattern = hparams.is_swa_impl;
++    hparams.rope_freq_base_train_swa  = hparams.rope_freq_base_train;
++    hparams.rope_freq_scale_train_swa = hparams.rope_freq_scale_train;
++}
++
++void llama_model_ergo::load_arch_tensors(llama_model_loader &) {
++    LLAMA_LOAD_LOCALS;
++
++    tok_embd = create_tensor(tn(LLM_TENSOR_TOKEN_EMBD, "weight"), {n_embd, n_vocab}, 0);
++
++    output_norm = create_tensor(tn(LLM_TENSOR_OUTPUT_NORM, "weight"), {n_embd}, 0);
++    output      = create_tensor(tn(LLM_TENSOR_OUTPUT,      "weight"), {n_embd, n_vocab}, 0);
++
++    const int64_t n_ff_shexp = hparams.n_ff_shexp;
++
++    for (int i = 0; i < n_layer; ++i) {
++        auto & layer = layers[i];
++
++        layer.attn_norm        = create_tensor(tn(LLM_TENSOR_ATTN_NORM,        "weight", i), {n_embd}, 0);
++        layer.attn_post_norm   = create_tensor(tn(LLM_TENSOR_ATTN_POST_NORM,   "weight", i), {n_embd}, 0);
++        layer.attn_resid_scale = create_tensor(tn(LLM_TENSOR_ATTN_RESID_SCALE, "weight", i), {n_embd}, 0);
++
++        create_tensor_qkv(layer, i, n_embd, n_embd_head_k * n_head, n_embd_k_gqa, n_embd_v_gqa, 0);
++        layer.wo = create_tensor(tn(LLM_TENSOR_ATTN_OUT, "weight", i), {n_embd_head_k * n_head, n_embd}, 0);
++
++        layer.attn_q_norm = create_tensor(tn(LLM_TENSOR_ATTN_Q_NORM, "weight", i), {n_embd_head_k}, 0);
++        layer.attn_k_norm = create_tensor(tn(LLM_TENSOR_ATTN_K_NORM, "weight", i), {n_embd_head_k}, 0);
++
++        layer.ffn_norm        = create_tensor(tn(LLM_TENSOR_FFN_NORM,        "weight", i), {n_embd}, 0);
++        layer.ffn_post_norm   = create_tensor(tn(LLM_TENSOR_FFN_POST_NORM,   "weight", i), {n_embd}, 0);
++        layer.ffn_resid_scale = create_tensor(tn(LLM_TENSOR_FFN_RESID_SCALE, "weight", i), {n_embd}, 0);
++
++        if ((uint32_t) i < hparams.n_layer_dense_lead) {
++            layer.ffn_up   = create_tensor(tn(LLM_TENSOR_FFN_UP,   "weight", i), {n_embd, n_ff}, 0);
++            layer.ffn_down = create_tensor(tn(LLM_TENSOR_FFN_DOWN, "weight", i), {n_ff, n_embd}, 0);
++        } else {
++            const int64_t n_ff_exp = hparams.n_ff_exp(i);
++
++            layer.ffn_gate_inp    = create_tensor(tn(LLM_TENSOR_FFN_GATE_INP,    "weight", i), {n_embd, n_expert}, 0);
++            layer.ffn_exp_probs_b = create_tensor(tn(LLM_TENSOR_FFN_EXP_PROBS_B, "bias",   i), {n_expert}, 0);
++
++            layer.ffn_up_exps       = create_tensor(tn(LLM_TENSOR_FFN_UP_EXPS,       "weight", i), {n_embd, n_ff_exp, n_expert}, 0);
++            layer.ffn_down_exps     = create_tensor(tn(LLM_TENSOR_FFN_DOWN_EXPS,     "weight", i), {n_ff_exp, n_embd, n_expert}, 0);
++            layer.ffn_post_exp_norm = create_tensor(tn(LLM_TENSOR_FFN_POST_EXP_NORM, "weight", i), {n_embd, n_expert}, 0);
++
++            layer.ffn_up_shexp        = create_tensor(tn(LLM_TENSOR_FFN_UP_SHEXP,        "weight", i), {n_embd, n_ff_shexp}, 0);
++            layer.ffn_down_shexp      = create_tensor(tn(LLM_TENSOR_FFN_DOWN_SHEXP,      "weight", i), {n_ff_shexp, n_embd}, 0);
++            layer.ffn_post_shexp_norm = create_tensor(tn(LLM_TENSOR_FFN_POST_SHEXP_NORM, "weight", i), {n_embd}, 0);
++        }
++    }
++}
++
++std::unique_ptr<llm_graph_context> llama_model_ergo::build_arch_graph(const llm_graph_params & params) const {
++    return std::make_unique<graph>(params);
++}
++
++llama_model_ergo::graph::graph(const llm_graph_params & params) : llm_graph_context(params) {
++    const int64_t n_embd_head = hparams.n_embd_head_v();
++    GGML_ASSERT(n_embd_head == hparams.n_embd_head_k());
++
++    ggml_tensor * cur;
++    ggml_tensor * inpL;
++
++    inpL = build_inp_embd(model.tok_embd);
++
++    ggml_tensor * inp_pos = build_inp_pos();
++
++    auto * inp_attn = build_attn_inp_kv_iswa();
++
++    ggml_tensor * inp_out_ids = build_inp_out_ids();
++
++    const float kq_scale = 1.0f / sqrtf(float(n_embd_head));
++
++    for (int il = 0; il < n_layer; ++il) {
++        const auto & layer = model.layers[il];
++
++        ggml_tensor * inpSA = inpL;
++
++        cur = build_norm(inpL, layer.attn_norm, NULL, LLM_NORM_RMS, il);
++        cb(cur, "attn_norm", il);
++
++        {
++            auto [Qcur, Kcur, Vcur] = build_qkv(layer, cur, n_embd_head, n_head, n_head_kv, il);
++
++            Qcur = build_norm(Qcur, layer.attn_q_norm, NULL, LLM_NORM_RMS, il);
++            Kcur = build_norm(Kcur, layer.attn_k_norm, NULL, LLM_NORM_RMS, il);
++            cb(Qcur, "Qcur_normed", il);
++            cb(Kcur, "Kcur_normed", il);
++
++            Qcur = build_rope(Qcur, inp_pos, il);
++            Kcur = build_rope(Kcur, inp_pos, il);
++            cb(Qcur, "Qcur", il);
++            cb(Kcur, "Kcur", il);
++
++            cur = build_attn(inp_attn,
++                    layer.wo, NULL,
++                    Qcur, Kcur, Vcur, nullptr, nullptr, nullptr, kq_scale, il);
++        }
++
++        if (il == n_layer - 1 && inp_out_ids) {
++            cur   = ggml_get_rows(ctx0,   cur, inp_out_ids);
++            inpSA = ggml_get_rows(ctx0, inpSA, inp_out_ids);
++        }
++
++        // the branch gate is merged into the post norm weight
++        cur = build_norm(cur, layer.attn_post_norm, NULL, LLM_NORM_RMS, il);
++        cb(cur, "attn_post_norm", il);
++
++        ggml_tensor * ffn_inp = ggml_add(ctx0, cur, ggml_mul(ctx0, inpSA, layer.attn_resid_scale));
++        cb(ffn_inp, "ffn_inp", il);
++
++        cur = build_norm(ffn_inp, layer.ffn_norm, NULL, LLM_NORM_RMS, il);
++        cb(cur, "ffn_norm", il);
++
++        if ((uint32_t) il < hparams.n_layer_dense_lead) {
++            cur = build_ffn(cur,
++                    layer.ffn_up,   NULL,
++                    NULL,           NULL,
++                    layer.ffn_down, NULL,
++                    NULL,
++                    LLM_FFN_RELU_SQR, LLM_FFN_SEQ, il);
++            cb(cur, "ffn_out", il);
++        } else {
++            ggml_tensor * moe_out = build_moe_ffn(cur,
++                    layer.ffn_gate_inp,
++                    layer.ffn_up_exps,
++                    nullptr,
++                    layer.ffn_down_exps,
++                    layer.ffn_exp_probs_b,
++                    n_expert, n_expert_used,
++                    LLM_FFN_RELU_SQR,
++                    hparams.expert_weights_norm,
++                    hparams.expert_weights_scale,
++                    (llama_expert_gating_func_type) hparams.expert_gating_func,
++                    il,
++                    nullptr, nullptr, nullptr,
++                    layer.ffn_post_exp_norm, hparams.f_norm_rms_eps);
++            cb(moe_out, "ffn_moe_out", il);
++
++            ggml_tensor * shexp_out = build_ffn(cur,
++                    layer.ffn_up_shexp,   NULL,
++                    NULL,                 NULL,
++                    layer.ffn_down_shexp, NULL,
++                    NULL,
++                    LLM_FFN_RELU_SQR, LLM_FFN_SEQ, il);
++            shexp_out = build_norm(shexp_out, layer.ffn_post_shexp_norm, NULL, LLM_NORM_RMS, il);
++            cb(shexp_out, "ffn_shexp_out", il);
++
++            cur = ggml_add(ctx0, moe_out, shexp_out);
++            cb(cur, "ffn_out", il);
++        }
++
++        cur = build_norm(cur, layer.ffn_post_norm, NULL, LLM_NORM_RMS, il);
++        cb(cur, "ffn_post_norm", il);
++
++        cur = ggml_add(ctx0, cur, ggml_mul(ctx0, ffn_inp, layer.ffn_resid_scale));
++
++        cur = build_cvec(cur, il);
++        cb(cur, "l_out", il);
++
++        inpL = cur;
++    }
++
++    cur = inpL;
++
++    cur = build_norm(cur, model.output_norm, NULL, LLM_NORM_RMS, -1);
++    cb(cur, "result_norm", -1);
++    res->t_embd = cur;
++
++    cur = build_lora_mm(model.output, cur);
++
++    cb(cur, "result_output", -1);
++    res->t_logits = cur;
++}
+diff --git a/src/models/models.h b/src/models/models.h
+index 3679c1f02..e2a5d87ea 100644
+--- a/src/models/models.h
++++ b/src/models/models.h
+@@ -2520,6 +2520,18 @@ struct llama_model_minicpm5_moe : public llama_model_base {
+     std::unique_ptr<llm_graph_context> build_arch_graph(const llm_graph_params & params) const override;
+ };
+ 
++struct llama_model_ergo : public llama_model_base {
++    llama_model_ergo(const struct llama_model_params & params) : llama_model_base(params) {}
++    void load_arch_hparams(llama_model_loader & ml) override;
++    void load_arch_tensors(llama_model_loader & ml) override;
++
++    struct graph : public llm_graph_context {
++        graph(const llm_graph_params & params);
++    };
++
++    std::unique_ptr<llm_graph_context> build_arch_graph(const llm_graph_params & params) const override;
++};
++
+ struct llama_model_beam : public llama_model_base {
+     llama_model_beam(const struct llama_model_params & params) : llama_model_base(params) {}
+     void load_arch_hparams(llama_model_loader & ml) override;
+diff --git a/tests/fusion/MTL.csv b/tests/fusion/MTL.csv
+index d33dee2a4..46899cbac 100644
+--- a/tests/fusion/MTL.csv
++++ b/tests/fusion/MTL.csv
+@@ -79,6 +79,10 @@ dots3note           ,1   ,any     ,NORM+MUL+ADD                ,      1
+ dots3note           ,1   ,any     ,RMS_NORM+MUL                ,     11
+ dots3note           ,1   ,any     ,UNARY+ADD+ARGSORT+GET_ROWS  ,      1
+ dream               ,0   ,any     ,RMS_NORM+MUL                ,      5
++ergo                ,1   ,any     ,MUL+ADD                     ,      2
++ergo                ,1   ,any     ,RMS_NORM+MUL                ,      9
++ergo                ,1   ,any     ,RMS_NORM+MUL+ADD            ,      5
++ergo                ,1   ,any     ,UNARY+ADD+ARGSORT+GET_ROWS+SUM_ROWS+CLAMP+DIV+SCALE,      1
+ ernie4_5-moe        ,1   ,any     ,ADD+ADD                     ,      1
+ ernie4_5-moe        ,1   ,any     ,MUL+ADD                     ,      2
+ ernie4_5-moe        ,1   ,any     ,RMS_NORM+MUL                ,      5
+diff --git a/tests/test-llama-archs.cpp b/tests/test-llama-archs.cpp
+index 558d0991d..ecf0548fb 100644
+--- a/tests/test-llama-archs.cpp
++++ b/tests/test-llama-archs.cpp
+@@ -587,7 +587,7 @@ static gguf_context_ptr get_gguf_ctx(
+         ms.add_kv(LLM_KV_ATTENTION_SLIDING_WINDOW_PATTERN, pattern);
+     } else if (arch == LLM_ARCH_COHERE2MOE || arch == LLM_ARCH_MIMO2 || arch == LLM_ARCH_STEP35 || arch == LLM_ARCH_SPARK2_5 ||
+             arch == LLM_ARCH_MUSE_GLIMMER || arch == LLM_ARCH_MUSE_SPARK || arch == LLM_ARCH_GRANITE_SWA || arch == LLM_ARCH_DOTS3NOTE ||
+-            arch == LLM_ARCH_KOLIBRI1 || arch == LLM_ARCH_MAPLE || arch == LLM_ARCH_FLINT || arch == LLM_ARCH_BEAM || arch == LLM_ARCH_RICURSIVE || arch == LLM_ARCH_DOMYN_EDGE ||
++            arch == LLM_ARCH_KOLIBRI1 || arch == LLM_ARCH_MAPLE || arch == LLM_ARCH_FLINT || arch == LLM_ARCH_BEAM || arch == LLM_ARCH_ERGO || arch == LLM_ARCH_RICURSIVE || arch == LLM_ARCH_DOMYN_EDGE ||
+             arch == LLM_ARCH_HY_V4_FLASH ||
+             // diffusion-gemma needs a mix: with every layer sliding, the non-SWA mask
+             // is built and used by nothing, so ggml-alloc never gives it a buffer and
+@@ -1020,6 +1020,11 @@ static gguf_context_ptr get_gguf_ctx(
+         ms.add_kv(LLM_KV_EXPERT_WEIGHTS_NORM,     true);
+     }
+ 
++    if (arch == LLM_ARCH_ERGO) {
++        ms.add_kv(LLM_KV_EXPERT_WEIGHTS_SCALE, 2.5f);
++        ms.add_kv(LLM_KV_EXPERT_WEIGHTS_NORM,  true);
++    }
++
+     if (arch == LLM_ARCH_MAION_CODER) {
+         ms.add_kv(LLM_KV_MOE_LATENT_SIZE, n_embd / 2);
+         ms.add_kv(LLM_KV_EXPERT_FEED_FORWARD_LENGTH, std::vector<uint32_t>{n_ff, n_ff / 2, n_ff, n_ff});
+@@ -1475,6 +1480,7 @@ static bool moe_mandatory(const llm_arch arch) {
+         case LLM_ARCH_ZONOS3:
+         case LLM_ARCH_INKLING2:
+         case LLM_ARCH_INKLING2_LOOP:
++        case LLM_ARCH_ERGO:
+             return true;
+         default:
+             return false;
+-- 
+2.54.0 (Apple Git-157)
+
+
+From aef5699f4e543b4bf59b7cfb1070555c633b950c Mon Sep 17 00:00:00 2001
+From: Xuan-Son Nguyen <son@huggingface.co>
+Date: Thu, 3 Dec 2026 19:18:55 +0100
+Subject: [PATCH 4/4] model: qwen4 (#33626)
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+Co-authored-by: Sigbjørn Skjæret <sigbjorn.skjaeret@huggingface.co>
+Co-authored-by: Pedro Cuenca <pedro@huggingface.co>
+Co-authored-by: Pascal <admin@serveurperso.com>
+(cherry picked from commit 74e7f44650e264c311e777cd894e24f9847dc050)
+---
+ common/parsers/qwen3-coder.cpp       |  23 ++-
+ conversion/__init__.py               |   6 +
+ conversion/qwen4exp.py               |  34 ++++-
+ gguf-py/gguf/constants.py            |   3 +
+ models/templates/Qwen4-35B-A3B.jinja | 220 +++++++++++++++++++++++++++
+ src/llama-vocab.cpp                  |   5 +
+ src/models/qwen4exp.cpp              |  21 ++-
+ tests/test-chat.cpp                  | 145 ++++++++++++++++++
+ tools/server/server-common.cpp       |   4 +-
+ 9 files changed, 451 insertions(+), 10 deletions(-)
+ create mode 100644 models/templates/Qwen4-35B-A3B.jinja
+
+diff --git a/common/parsers/qwen3-coder.cpp b/common/parsers/qwen3-coder.cpp
+index c943b93f3..3256660fc 100644
+--- a/common/parsers/qwen3-coder.cpp
++++ b/common/parsers/qwen3-coder.cpp
+@@ -20,12 +20,30 @@ common_chat_params common_chat_params_init_qwen3_coder(const common_chat_templat
+ 
+     auto is_qwen3_coder  = !supports_reasoning;
+ 
++    // Compact reasoning: "<think>" + reasoning + "</think>" + content with no separators (Qwen4), unlike the
++    // "<think>\n...\n</think>\n\n" of Qwen3.5. The template shows it when thinking is turned off.
++    bool compact_think = false;
++    if (supports_reasoning) {
++        autoparser::generation_params probe;
++        probe.messages              = json::array({ { { "role", "user" }, { "content", "x" } } });
++        probe.add_generation_prompt = true;
++        probe.enable_thinking       = false;
++        try {
++            compact_think = string_ends_with(common_chat_template_generation_prompt(tmpl, probe), "<think></think>");
++        } catch (const std::exception &) {
++            // a template that cannot render without thinking keeps the default layout
++        }
++    }
++
+     if (supports_reasoning) {
+         data.thinking_start_tag = "<think>";
+         // Support both </think> and <tool_call> as reasoning end sequences.
+         // The newline variant comes first so it is included in the forced message
+         // <function= is omitted, as it is a workaround for Qwen3-Coder which is not a thinking model
+         data.thinking_end_tags = { "\n</think>", "</think>", "<tool_call>" };
++        if (compact_think) {
++            data.thinking_end_tags = { "</think>", "<tool_call>" };
++        }
+         data.preserved_tokens.insert(data.preserved_tokens.end(), { "<think>", "</think>" });
+     }
+ 
+@@ -33,6 +51,7 @@ common_chat_params common_chat_params_init_qwen3_coder(const common_chat_templat
+         { COMMON_CHAT_ROLE_ASSISTANT, "<|im_start|>assistant"             },
+         { COMMON_CHAT_ROLE_TOOL,      "<|im_start|>user\n<tool_response>" }, // Qwen3-Coder, Qwen3.5, Nemotron Nano 3
+         { COMMON_CHAT_ROLE_TOOL,      "<|im_start|>tool_response"         }, // StepFun-3.5-Flash
++        { COMMON_CHAT_ROLE_TOOL,      "<|im_start|>tool\n"                }, // Qwen4
+         { COMMON_CHAT_ROLE_USER,      "<|im_start|>user"                  },
+         { COMMON_CHAT_ROLE_SYSTEM,    "<|im_start|>system"                },
+     };
+@@ -47,9 +66,9 @@ common_chat_params common_chat_params_init_qwen3_coder(const common_chat_templat
+ 
+         data.generation_prompt = GEN_PREFIX;
+         if (supports_reasoning) {
+-            data.generation_prompt += "<think>\n" + msg.reasoning_content;
++            data.generation_prompt += (compact_think ? "<think>" : "<think>\n") + msg.reasoning_content;
+             if (inputs.continue_final_message == COMMON_CHAT_CONTINUATION_CONTENT) {
+-                data.generation_prompt += "\n</think>\n\n";
++                data.generation_prompt += compact_think ? "</think>" : "\n</think>\n\n";
+             }
+         }
+         if (inputs.continue_final_message == COMMON_CHAT_CONTINUATION_CONTENT) {
+diff --git a/conversion/__init__.py b/conversion/__init__.py
+index 21e468c9d..4e838456d 100644
+--- a/conversion/__init__.py
++++ b/conversion/__init__.py
+@@ -307,6 +307,10 @@ TEXT_MODEL_MAP: dict[str, str] = {
+     "Qwen3_5TextModel": "qwen",
+     "Qwen4ExpForCausalLM": "qwen4exp",
+     "Qwen4ExpForConditionalGeneration": "qwen4exp",
++    "Qwen4MoeForCausalLM": "qwen4exp",
++    "Qwen4MoeForConditionalGeneration": "qwen4exp",
++    "Qwen4ForCausalLM": "qwen4exp",
++    "Qwen4ForConditionalGeneration": "qwen4exp",
+     "RND1": "qwen",
+     "RWForCausalLM": "falcon",
+     "RWKV6Qwen2ForCausalLM": "rwkv",
+@@ -452,6 +456,8 @@ MMPROJ_MODEL_MAP: dict[str, str] = {
+     "Qwen3_5ForConditionalGeneration": "qwen3vl",
+     "Qwen3_5MoeForConditionalGeneration": "qwen3vl",
+     "Qwen4ExpForConditionalGeneration": "qwen4exp",
++    "Qwen4MoeForConditionalGeneration": "qwen4exp",
++    "Qwen4ForConditionalGeneration": "qwen4exp",
+     "RADIOModel": "nemotron",
+     "Sarashina2VisionForCausalLM": "sarashina2",
+     "SmolVLMForConditionalGeneration": "smolvlm",
+diff --git a/conversion/qwen4exp.py b/conversion/qwen4exp.py
+index 8eac47275..409fe405c 100644
+--- a/conversion/qwen4exp.py
++++ b/conversion/qwen4exp.py
+@@ -1,5 +1,6 @@
+ from __future__ import annotations
+ 
++import json
+ from typing import Iterable, cast
+ 
+ import torch
+@@ -13,7 +14,9 @@ from .qwen import _LinearAttentionVReorderBase, _Qwen35MRopeMixin
+ from .qwen3vl import Qwen3VLVisionModel
+ 
+ 
+-@ModelBase.register("Qwen4ExpForConditionalGeneration", "Qwen4ExpForCausalLM")
++@ModelBase.register("Qwen4ExpForConditionalGeneration", "Qwen4ExpForCausalLM",
++                    "Qwen4MoeForConditionalGeneration", "Qwen4MoeForCausalLM",
++                    "Qwen4ForConditionalGeneration", "Qwen4ForCausalLM")
+ @ModelBase.example("Qwen/Qwen3.8-Flash-Next")
+ class Qwen4ExpTextModel(_Qwen35MRopeMixin, _LinearAttentionVReorderBase):
+     """Qwen3.8-Flash-Next.
+@@ -54,6 +57,29 @@ class Qwen4ExpTextModel(_Qwen35MRopeMixin, _LinearAttentionVReorderBase):
+                 self._ple_scale = float(scale[0])
+         super().dequant_model()
+ 
++    def set_vocab(self):
++        # no tokenizer.json at the root: load the one in tokenizer-compat/
++        compat = self.dir_model / "tokenizer-compat"
++        if (self.dir_model / "tokenizer.json").is_file() or not (compat / "tokenizer.json").is_file():
++            super().set_vocab()
++            return
++        dir_model = self.dir_model
++        self.dir_model = compat
++        try:
++            super().set_vocab()
++        finally:
++            self.dir_model = dir_model
++
++    def get_vocab_base_pre(self, tokenizer) -> str:
++        res = super().get_vocab_base_pre(tokenizer)
++        # Qwen4 hashes like Qwen3.5 but is tiktoken-encoded (ignore_merges)
++        tokenizer_json = self.dir_model / "tokenizer.json"
++        if res == "qwen35" and tokenizer_json.is_file():
++            with open(tokenizer_json, encoding="utf-8") as f:
++                if json.load(f).get("model", {}).get("ignore_merges"):
++                    res = "qwen4"
++        return res
++
+     def _has_fp8_source_scale(self, name: str) -> bool:
+         if ".ngram_embedding.shard_" in name:
+             prefix = name.split(".ngram_embedding.shard_")[0]
+@@ -102,14 +128,14 @@ class Qwen4ExpTextModel(_Qwen35MRopeMixin, _LinearAttentionVReorderBase):
+         layer_types = hp["layer_types"]
+         # the MTP block is a full-attention QSA layer too
+         self.gguf_writer.add_attention_compress_ratios(
+-            [ratio if layer_types[i] == "full_attention" else 0 for i in range(n_layer)]
++            [0 if layer_types[i] == "linear_attention" else ratio for i in range(n_layer)]
+             + [ratio] * (self.block_count - n_layer)
+         )
+ 
+         # ple_layer_ids is 1-based in the HF config; empty means no n-gram table,
+         # so emit no PLE keys rather than optional ones
+         # the MTP head never reads PLE, so an MTP-only file carries none of it
+-        ple_layers = [i - 1 for i in hp["ple_layer_ids"]]
++        ple_layers = [i - 1 for i in hp.get("ple_layer_ids") or []]
+         if not ple_layers or self.mtp_only:
+             return
+         self.gguf_writer.add_ple_layers(ple_layers)
+@@ -259,7 +285,7 @@ class Qwen4ExpTextModel(_Qwen35MRopeMixin, _LinearAttentionVReorderBase):
+             )
+ 
+ 
+-@ModelBase.register("Qwen4ExpForConditionalGeneration")
++@ModelBase.register("Qwen4ExpForConditionalGeneration", "Qwen4MoeForConditionalGeneration", "Qwen4ForConditionalGeneration")
+ @ModelBase.example("Qwen/Qwen3.8-Flash-Next")
+ class Qwen4ExpVisionModel(Qwen3VLVisionModel):
+     """The vision tower is an unmodified Qwen3-VL ViT."""
+diff --git a/gguf-py/gguf/constants.py b/gguf-py/gguf/constants.py
+index 477352966..bece1f416 100644
+--- a/gguf-py/gguf/constants.py
++++ b/gguf-py/gguf/constants.py
+@@ -3958,6 +3958,9 @@ MODEL_TENSORS: dict[MODEL_ARCH, list[MODEL_TENSOR]] = {
+         MODEL_TENSOR.SSM_BETA,
+         MODEL_TENSOR.SSM_ALPHA,
+         MODEL_TENSOR.SSM_OUT,
++        MODEL_TENSOR.FFN_GATE,
++        MODEL_TENSOR.FFN_UP,
++        MODEL_TENSOR.FFN_DOWN,
+         MODEL_TENSOR.FFN_GATE_INP,
+         MODEL_TENSOR.FFN_GATE_INP_SHEXP,
+         MODEL_TENSOR.FFN_UP_SHEXP,
+diff --git a/models/templates/Qwen4-35B-A3B.jinja b/models/templates/Qwen4-35B-A3B.jinja
+new file mode 100644
+index 000000000..88f39cd16
+--- /dev/null
++++ b/models/templates/Qwen4-35B-A3B.jinja
+@@ -0,0 +1,220 @@
++{#- Qwen4 Jinja chat template for compatibility only. Deliberate omissions:
++    - tool-result ordering is limited to text-only runs with explicit tool_call_id.
++      Media runs keep input order: HF collects media before rendering this template.
++      Missing/null tool_call_id never falls back to id: newer HF versions strip null
++      fields before rendering, so these cases cannot be distinguished here.
++      For full Python ordering semantics, reorder messages before media collection.
++    - tool_calls[].function.arguments is only read as a dict; other types cause exceptions.
++    - no anti-injection: the encoder tokenizes data with allow_special=false, so message
++      text can never become a control token. A flat string cannot express that, and
++      re-tokenizing it does not reproduce the encoder's token ids -- use the Qwen4
++      tokenizer's apply_chat_template(tokenize=True) for exact ids.
++    - the generation blocks (return_assistant_tokens_mask) cover a whole assistant
++      body; the encoder additionally masks out media placeholders inside it.
++-#}
++{%- macro render_content(content) -%}
++    {%- if content is string -%}
++        {{- content -}}
++    {%- elif content is iterable and content is not mapping -%}
++        {%- for item in content -%}
++            {%- if item is string -%}
++                {{- item -}}
++            {%- elif item.get('type') == 'text' -%}
++                {{- item.get('text', '') | default('', true) -}}
++            {%- elif item.get('type') in ('image', 'image_url') -%}
++                {{- '<|vision_start|><|image_pad|><|vision_end|>' -}}
++            {%- elif item.get('type') in ('video', 'video_url') -%}
++                {{- '<|vision_start|><|video_pad|><|vision_end|>' -}}
++            {%- elif item.get('type') in ('audio', 'audio_url') -%}
++                {{- '<|audio_start|><|audio_pad|><|audio_end|>' -}}
++            {%- else -%}
++                {{- raise_exception('Unexpected content part type ' ~ item.get('type') ~ '. Supported types are text, image, image_url, video, video_url, audio and audio_url.') -}}
++            {%- endif -%}
++        {%- endfor -%}
++    {%- elif content is not none -%}
++        {{- content | tojson -}}
++    {%- endif -%}
++{%- endmacro -%}
++{%- macro render_reasoning(reasoning) -%}
++    {%- if reasoning is string -%}
++        {{- reasoning -}}
++    {%- elif reasoning is iterable and reasoning is not mapping -%}
++        {%- for item in reasoning -%}
++            {%- if item is string -%}
++                {{- item -}}
++            {%- elif item.get('type') in (none, 'text') -%}
++                {{- item.get('text', '') | default('', true) -}}
++            {%- else -%}
++                {{- item | tojson -}}
++            {%- endif -%}
++        {%- endfor -%}
++    {%- elif reasoning is not none -%}
++        {{- reasoning | tojson -}}
++    {%- endif -%}
++{%- endmacro -%}
++{%- macro render_tools(tools) -%}
++    {{- '# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n' -}}
++    {%- for tool in tools -%}
++        {%- if tool is not mapping -%}
++            {{- raise_exception('Unexpected tool spec ' ~ tool ~ '. Expected a function schema dict.') -}}
++        {%- elif tool.get('type') == 'function' and 'function' in tool -%}
++            {{- tool | tojson -}}
++        {%- elif 'function' in tool -%}
++            {{- ({'type': 'function', 'function': tool['function']}) | tojson -}}
++        {%- else -%}
++            {{- ({'type': 'function', 'function': tool}) | tojson -}}
++        {%- endif -%}
++        {{- '\n' -}}
++    {%- endfor -%}
++    {{- '</tools>\n\nIf you choose to call a function, use exactly this format:\n' -}}
++    {{- '<tool_call>\n<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n</tool_call>' -}}
++{%- endmacro -%}
++{%- macro render_tool_calls(tool_calls) -%}
++    {%- for tool_call in tool_calls -%}
++        {%- if tool_call.function is mapping -%}
++            {%- set name = tool_call.function.get('name', '') -%}
++            {%- set arguments = tool_call.function.get('arguments') -%}
++        {%- else -%}
++            {%- set name = tool_call.get('name', '') -%}
++            {%- set arguments = tool_call.get('arguments') -%}
++        {%- endif -%}
++        {{- '<tool_call>\n<function=' ~ name ~ '>\n' -}}
++        {%- if arguments is mapping -%}
++            {%- for arg_name, arg_value in arguments | items -%}
++                {{- '<parameter=' ~ (arg_name if arg_name is string else arg_name | tojson) ~ '>\n' -}}
++                {{- arg_value if arg_value is string else arg_value | tojson -}}
++                {{- '\n</parameter>\n' -}}
++            {%- endfor -%}
++        {%- elif arguments is not none and (arguments is not string or (arguments | trim) != '')  -%}
++            {{- raise_exception('Unexpected argument types. Expected dict.') -}}
++        {%- endif -%}
++        {{- '</function>\n</tool_call>' -}}
++    {%- endfor -%}
++{%- endmacro -%}
++{%- set enable_thinking = enable_thinking | default(none) -%}
++{%- if enable_thinking is not none and enable_thinking is not boolean -%}
++    {{- raise_exception('Unexpected enable_thinking ' ~ enable_thinking ~ '. Expected true, false or none.') -}}
++{%- endif -%}
++{%- set reasoning_effort = reasoning_effort | default(none) -%}
++{%- if reasoning_effort is not none and reasoning_effort not in ('xhigh', 'high', 'low', 'off') -%}
++    {{- raise_exception('Unexpected reasoning effort ' ~ reasoning_effort ~ '. Supported efforts are xhigh, high, low and off.') -}}
++{%- endif -%}
++{%- if enable_thinking is none -%}
++    {%- set effort = reasoning_effort if reasoning_effort is not none else 'high' -%}
++{%- elif enable_thinking -%}
++    {%- if reasoning_effort == 'off' -%}
++        {{- raise_exception('Conflicting thinking settings: enable_thinking=true with reasoning_effort=off.') -}}
++    {%- endif -%}
++    {%- set effort = reasoning_effort if reasoning_effort is not none else 'high' -%}
++{%- else -%}
++    {%- if reasoning_effort is not none and reasoning_effort != 'off' -%}
++        {{- raise_exception('Conflicting thinking settings: enable_thinking=false with reasoning_effort=' ~ reasoning_effort ~ '.') -}}
++    {%- endif -%}
++    {%- set effort = 'off' -%}
++{%- endif -%}
++{%- set preserve_thinking = preserve_thinking | default(true) -%}
++{%- if preserve_thinking is not none and preserve_thinking is not boolean -%}
++    {{- raise_exception('Unexpected preserve_thinking ' ~ preserve_thinking ~ '. Expected true, false or none.') -}}
++{%- endif -%}
++{%- set preserve_thinking = true if preserve_thinking is none else preserve_thinking -%}
++{{- '<|im_start|>system\n' + 'Reasoning effort is set to ' + effort + '.' -}}
++{%- if tools -%}
++    {{- '\n\n' -}}
++    {{- render_tools(tools) -}}
++{%- endif -%}
++{{- '<|im_end|>\n' -}}
++{#- Sort text-only tool-result runs only when every explicit tool_call_id resolves. -#}
++{%- set order = namespace(messages=[], call_ids=[], pending=[], unresolved=false) -%}
++{%- for message in messages + [none] -%}
++    {%- if message is none or message.get('role') != 'tool' -%}
++        {%- if not order.unresolved -%}
++            {%- set order.pending = order.pending | sort(attribute='position') -%}
++        {%- endif -%}
++        {%- for item in order.pending -%}
++            {%- set order.messages = order.messages + [item.message] -%}
++        {%- endfor -%}
++        {%- set order.pending = [] -%}
++        {%- set order.unresolved = false -%}
++        {%- if message is not none -%}
++            {%- if message.get('role') == 'assistant' -%}
++                {%- set order.call_ids = [] -%}
++                {%- for call in message.get('tool_calls') or [] -%}
++                    {%- if call is mapping and call.get('id') is not none -%}
++                        {%- set order.call_ids = order.call_ids + [call.id | string] -%}
++                    {%- endif -%}
++                {%- endfor -%}
++            {%- endif -%}
++            {%- set order.messages = order.messages + [message] -%}
++        {%- endif -%}
++    {%- else -%}
++        {#- Do not reorder media independently of the processor's already-collected inputs. -#}
++        {%- set content = message.get('content') -%}
++        {%- if content is iterable and content is not string and content is not mapping -%}
++            {%- for part in content -%}
++                {%- if part is not string and (part is not mapping or part.get('type') != 'text') -%}
++                    {%- set order.unresolved = true -%}
++                {%- endif -%}
++            {%- endfor -%}
++        {%- elif content is not none and content is not string -%}
++            {%- set order.unresolved = true -%}
++        {%- endif -%}
++        {%- set cid = message.get('tool_call_id') -%}
++        {%- set match = namespace(position=none) -%}
++        {%- for call_id in order.call_ids -%}
++            {%- if cid is not none and call_id == (cid | string) and match.position is none -%}
++                {%- set match.position = loop.index0 -%}
++            {%- endif -%}
++        {%- endfor -%}
++        {%- if match.position is none -%}
++            {%- set order.unresolved = true -%}
++        {%- endif -%}
++        {%- set order.pending = order.pending + [{'position': match.position, 'message': message}] -%}
++    {%- endif -%}
++{%- endfor -%}
++{%- set messages = order.messages -%}
++{#- with preserve_thinking=false, reasoning survives only on and after the last user turn -#}
++{%- set ns = namespace(last_user=-1) -%}
++{%- if not preserve_thinking -%}
++    {%- for message in messages -%}
++        {%- if message.get('role') == 'user' -%}
++            {%- set ns.last_user = loop.index0 -%}
++        {%- endif -%}
++    {%- endfor -%}
++{%- endif -%}
++{%- for message in messages -%}
++    {%- set role = 'system' if message.get('role') == 'developer' else message.get('role') -%}
++    {%- if role in ('system', 'user') -%}
++        {{- '<|im_start|>' + role + '\n' + render_content(message.get('content')) + '<|im_end|>\n' -}}
++    {%- elif role == 'assistant' -%}
++        {%- if not preserve_thinking and loop.index0 < ns.last_user -%}
++            {%- set reasoning = '' -%}
++        {%- elif 'reasoning_content' in message -%}
++            {%- set reasoning = render_reasoning(message['reasoning_content']) | trim -%}
++        {%- elif 'reasoning' in message -%}
++            {%- set reasoning = render_reasoning(message['reasoning']) | trim -%}
++        {%- else -%}
++            {%- set reasoning = '' -%}
++        {%- endif -%}
++        {%- set content = render_content(message.get('content')) | trim -%}
++        {{- '<|im_start|>assistant\n' -}}
++        {%- generation -%}
++        {{- '<think>' + reasoning + '</think>' + content -}}
++        {%- if message.get('tool_calls') -%}
++            {{- render_tool_calls(message['tool_calls']) -}}
++        {%- endif -%}
++        {{- '<|im_end|>' -}}
++        {%- endgeneration -%}
++        {{- '\n' -}}
++    {%- elif role == 'tool' -%}
++        {{- '<|im_start|>tool\n' + render_content(message.get('content')) + '\n<|im_end|>\n' -}}
++    {%- else -%}
++        {{- raise_exception('Unexpected message role ' ~ message.get('role') ~ '. Supported roles are system, developer, user, assistant and tool.') -}}
++    {%- endif -%}
++{%- endfor -%}
++{%- if add_generation_prompt -%}
++    {{- '<|im_start|>assistant\n' -}}
++    {{- '<think>' -}}
++    {%- if effort == 'off' -%}
++        {{- '</think>' -}}
++    {%- endif -%}
++{%- endif -%}
+diff --git a/src/llama-vocab.cpp b/src/llama-vocab.cpp
+index 1ad23e1ef..d9a701390 100644
+--- a/src/llama-vocab.cpp
++++ b/src/llama-vocab.cpp
+@@ -2589,6 +2589,11 @@ void llama_vocab::impl::load(llama_model_loader & ml, const LLM_KV & kv) {
+                     tokenizer_pre == "qwen35") {
+                 pre_type = LLAMA_VOCAB_PRE_TYPE_QWEN35;
+                 clean_spaces = false;
++            } else if (
++                    tokenizer_pre == "qwen4") {
++                pre_type = LLAMA_VOCAB_PRE_TYPE_QWEN35;
++                ignore_merges = true;
++                clean_spaces = false;
+             } else if (
+                 tokenizer_pre == "stablelm2") {
+                 pre_type = LLAMA_VOCAB_PRE_TYPE_STABLELM2;
+diff --git a/src/models/qwen4exp.cpp b/src/models/qwen4exp.cpp
+index 0d73232c3..6b96c1002 100644
+--- a/src/models/qwen4exp.cpp
++++ b/src/models/qwen4exp.cpp
+@@ -166,6 +166,7 @@ void llama_model_qwen4exp::load_arch_hparams(llama_model_loader & ml) {
+     }
+ 
+     switch (hparams.n_layer()) {
++        case 40: type = LLM_TYPE_35B_A3B; break;
+         case 48: type = LLM_TYPE_A3B; break;
+         default: type = LLM_TYPE_UNKNOWN;
+     }
+@@ -225,7 +226,7 @@ void llama_model_qwen4exp::load_arch_tensors(llama_model_loader & ml) {
+     auto load_block = [&](int il, int flags) {
+         auto & layer = layers[il];
+ 
+-        const int64_t n_ff_exp   = hparams.n_ff_exp() ? hparams.n_ff_exp() : n_ff / n_expert_used;
++        const int64_t n_ff_exp   = hparams.n_ff_exp() ? hparams.n_ff_exp() : n_ff / std::max<int64_t>(n_expert_used, 1);
+         const int64_t n_ff_shexp = hparams.n_ff_shexp ? hparams.n_ff_shexp : n_ff;
+ 
+         const int64_t head_k_dim = hparams.ssm_d_state;
+@@ -297,6 +298,13 @@ void llama_model_qwen4exp::load_arch_tensors(llama_model_loader & ml) {
+             layer.ple_conv1d     = create_tensor(tn(LLM_TENSOR_PLE_CONV1D,     "weight", il), { hparams.ple_conv_kernel, 1, hc_dim }, flags | TENSOR_ALLOW_RESHAPE);
+         }
+ 
++        if (n_expert == 0) {
++            layer.ffn_gate = create_tensor(tn(LLM_TENSOR_FFN_GATE, "weight", il), { n_embd, hparams.n_ff(il) }, flags);
++            layer.ffn_up   = create_tensor(tn(LLM_TENSOR_FFN_UP,   "weight", il), { n_embd, hparams.n_ff(il) }, flags);
++            layer.ffn_down = create_tensor(tn(LLM_TENSOR_FFN_DOWN, "weight", il), { hparams.n_ff(il), n_embd }, flags);
++            return;
++        }
++
+         layer.ffn_gate_inp  = create_tensor(tn(LLM_TENSOR_FFN_GATE_INP,  "weight", il), { n_embd, n_expert }, flags);
+         layer.ffn_down_exps = create_tensor(tn(LLM_TENSOR_FFN_DOWN_EXPS, "weight", il), { n_ff_exp, n_embd, n_expert }, flags);
+         create_tensor_gate_up_exps(layer, il, n_embd, n_ff_exp, n_expert, flags);
+@@ -1232,7 +1240,16 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn_linear(
+ }
+ 
+ ggml_tensor * llama_model_qwen4exp::graph::build_layer_ffn(ggml_tensor * cur, const int il) {
+-    GGML_ASSERT(model.layers[il].ffn_gate_inp != nullptr);
++    if (model.layers[il].ffn_gate_inp == nullptr) {
++        cur = build_ffn(cur,
++            model.layers[il].ffn_up,   NULL,
++            model.layers[il].ffn_gate, NULL,
++            model.layers[il].ffn_down, NULL,
++            NULL,
++            LLM_FFN_SILU, LLM_FFN_PAR, il);
++        cb(cur, "ffn_out", il);
++        return cur;
++    }
+ 
+     ggml_tensor * moe_out =
+         build_moe_ffn(cur,
+diff --git a/tests/test-chat.cpp b/tests/test-chat.cpp
+index 19530a987..cb682a5f8 100644
+--- a/tests/test-chat.cpp
++++ b/tests/test-chat.cpp
+@@ -2890,6 +2890,77 @@ static void test_template_output_peg_parsers(bool detailed_debug) {
+         }
+     }
+ 
++    {
++        // Qwen4: Qwen3-Coder tool calls, compact "<think>...</think>" with no separators
++        auto tst = peg_tester("models/templates/Qwen4-35B-A3B.jinja", detailed_debug);
++        tst.specials(qwen3_coder_specials);
++
++        tst.test("I'm\nthinking</think>Hello, world!\nWhat's up?")
++            .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
++            .enable_thinking(true)
++            .expect(message_assist_thoughts)
++            .run();
++
++        tst.test("I'm\nthinking</think>Hello, world!\nWhat's up?")
++            .enable_thinking(true)
++            .reasoning_format(COMMON_REASONING_FORMAT_NONE)
++            .expect_content("<think>I'm\nthinking</think>Hello, world!\nWhat's up?")
++            .run();
++
++        tst.test("Hello, world!\nWhat's up?")
++            .enable_thinking(false)
++            .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
++            .expect(message_assist)
++            .run();
++
++        tst.test(
++               "I'm\nthinking</think>"
++               "<tool_call>\n"
++               "<function=special_function>\n"
++               "<parameter=arg1>\n1\n</parameter>\n"
++               "</function>\n"
++               "</tool_call>")
++            .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
++            .enable_thinking(true)
++            .tools({ special_function_tool })
++            .expect(message_assist_call_thoughts)
++            .run();
++
++        tst.test(
++               "<tool_call>\n"
++               "<function=special_function>\n"
++               "<parameter=arg1>\n1\n</parameter>\n"
++               "</function>\n"
++               "</tool_call>"
++               "<tool_call>\n"
++               "<function=special_function_with_opt>\n"
++               "<parameter=arg1>\n1\n</parameter>\n"
++               "<parameter=arg2>\n2\n</parameter>\n"
++               "</function>\n"
++               "</tool_call>")
++            .enable_thinking(false)
++            .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
++            .parallel_tool_calls(true)
++            .tools({
++                special_function_tool, special_function_tool_with_optional_param
++        })
++            .expect_tool_calls({
++                { "special_function", R"({"arg1": 1})", {} },
++                { "special_function_with_opt", R"({"arg1": 1, "arg2": 2})", {} },
++            })
++            .run();
++
++        tst.test(
++               "I need to output the invoice details in JSON</think>"
++               R"({"amount": 123.45, "date": "2025-12-03"})")
++            .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
++            .enable_thinking(true)
++            .json_schema(invoice_schema)
++            .expect_reasoning("I need to output the invoice details in JSON")
++            .expect_content(R"({"amount": 123.45, "date": "2025-12-03"})")
++            .run();
++    }
++
+     {
+         // Ministral-3-14B-Reasoning-2512
+         auto tst = peg_tester("models/templates/mistralai-Ministral-3-14B-Reasoning-2512.jinja", detailed_debug);
+@@ -8625,6 +8696,13 @@ static void test_template_generation_prompt() {
+         assert_ends_with(params.prompt.str(), expected_generation_prompt);
+     };
+ 
++    {
++        auto tmpls = read_templates("models/templates/Qwen4-35B-A3B.jinja");
++        check(tmpls, basic(),                  "<|im_start|>assistant\n<think>");
++        check(tmpls, continuation_content(),   "<|im_start|>assistant\n<think>I'm thinking</think>Hello, ");
++        check(tmpls, continuation_reasoning(), "<|im_start|>assistant\n<think>I'm");
++    }
++
+     {
+         auto tmpls = read_templates("models/templates/Qwen3.5-4B.jinja");
+         check(tmpls, basic(),                  "<|im_start|>assistant\n<think>\n");
+@@ -9487,6 +9565,71 @@ static void test_chat_session() {
+     }
+ }
+ 
++// Qwen4 writes "<think>" + reasoning + "</think>" + content with no separators
++static void test_qwen4_chat_session() {
++    LOG_DBG("%s\n", __func__);
++    auto tmpls = read_templates("models/templates/Qwen4-35B-A3B.jinja");
++
++    common_chat_templates_inputs inputs;
++    inputs.messages         = { message_user };
++    inputs.tools            = { special_function_tool };
++    inputs.reasoning_format = COMMON_REASONING_FORMAT_AUTO;
++
++    {
++        common_chat_session session(tmpls.get(), nullptr, inputs);
++        assert_equals(std::string("<|im_start|>assistant\n<think>"), session.generation_prompt());
++        // the reasoning budget closes with the bare tag, the template never writes a newline before it
++        assert_equals(json(std::vector<std::string>{ "</think>", "<tool_call>" }).dump(), json(session.thinking_end_tags()).dump());
++
++        const std::string output =
++            "I'm\nthinking</think>"
++            "Let me check."
++            "<tool_call>\n"
++            "<function=special_function>\n"
++            "<parameter=arg1>\n1\n</parameter>\n"
++            "</function>\n"
++            "</tool_call>";
++        for (size_t i = 0; i < output.size(); i += 3) {
++            session.feed(common_chat_input(output.substr(i, 3)));
++        }
++        assert_msg_equals(simple_assist_msg("Let me check.", "I'm\nthinking", "special_function", "{\"arg1\":1}"), session.finish());
++    }
++
++    // thinking off renders an empty think block, the output is content only
++    {
++        common_chat_templates_inputs off = inputs;
++        off.enable_thinking = false;
++        common_chat_session session(tmpls.get(), nullptr, off);
++        assert_equals(std::string("<|im_start|>assistant\n<think></think>"), session.generation_prompt());
++        session.feed(common_chat_input("Hello, world!"));
++        assert_msg_equals(simple_assist_msg("Hello, world!"), session.finish());
++    }
++
++    // a continued message is written back the way the template renders it
++    {
++        common_chat_templates_inputs cont;
++        cont.messages               = { message_user, message_assist_prefill_content };
++        cont.add_generation_prompt  = false;
++        cont.continue_final_message = COMMON_CHAT_CONTINUATION_CONTENT;
++        cont.reasoning_format       = COMMON_REASONING_FORMAT_AUTO;
++
++        common_chat_session session(tmpls.get(), nullptr, cont);
++        assert_equals(std::string("<|im_start|>assistant\n<think>I'm thinking</think>Hello, "), session.generation_prompt());
++        session.feed(common_chat_input("world!"));
++        assert_msg_equals(simple_assist_msg("Hello, world!", "I'm thinking"), session.msg());
++    }
++
++    // tool results are their own turn, "<|im_start|>tool"
++    {
++        bool found = false;
++        common_chat_session session(tmpls.get(), nullptr, inputs);
++        for (const auto & d : session.message_delimiters().delimiters) {
++            found |= d.role == COMMON_CHAT_ROLE_TOOL && d.delimiter == "<|im_start|>tool\n";
++        }
++        assert_equals(true, found);
++    }
++}
++
+ static void test_chat_json_depth() {
+     LOG_DBG("%s\n", __func__);
+     const auto arrays = [](size_t n) {
+@@ -9637,6 +9780,7 @@ static void test_reasoning_effort_caps() {
+     assert_effort_levels("models/templates/muse-spark.jinja", { "minimal", "low", "medium", "high" });
+     assert_effort_levels("models/templates/upstage-Solar-Open-100B.jinja", { "low" });
+     assert_effort_levels("models/templates/muse-glimmer.jinja", all_levels);
++    assert_effort_levels("models/templates/Qwen4-35B-A3B.jinja", { "low", "high", "xhigh" });
+     assert_effort_levels("models/templates/openai-gpt-oss-120b.jinja", all_levels);
+     assert_effort_levels("models/templates/Cohere2MoE.jinja", { "none" });
+     assert_effort_levels("models/templates/thinkingmachines-Inkling-2-Small.jinja", { "none", "minimal", "low", "medium", "high", "max" });
+@@ -9831,6 +9975,7 @@ int main(int argc, char ** argv) {
+         test_reasoning_effort_caps();
+         test_prompt_parts();
+         test_chat_session();
++        test_qwen4_chat_session();
+         test_chat_json_depth();
+         test_reasoning_budget_tokens_per_request();
+         test_reasoning_budget_message_per_request();
+diff --git a/tools/server/server-common.cpp b/tools/server/server-common.cpp
+index 5721a7bed..593c6afd4 100644
+--- a/tools/server/server-common.cpp
++++ b/tools/server/server-common.cpp
+@@ -1639,11 +1639,11 @@ json oaicompat_chat_params_parse(
+         throw std::invalid_argument("invalid type for \"enable_thinking\" (expected boolean, got string)");
+     }
+ 
+-    // Parse the OAI "reasoning_effort" field; "none" disables reasoning.
++    // Parse the OAI "reasoning_effort" field; "none" (or "off") disables reasoning.
+     if (body.contains("reasoning_effort")) {
+         auto reasoning_effort = json_value(body, "reasoning_effort", std::string(""));
+         const auto levels = caps.at("reasoning_effort_levels").get<std::vector<std::string>>();
+-        if (reasoning_effort == "none") {
++        if (reasoning_effort == "none" || reasoning_effort == "off") {
+             inputs.enable_thinking = false;
+             // Some models use reasoning_effort = none and some throw an exception, so check the model's list of effort levels first
+             if (std::find(levels.begin(), levels.end(), reasoning_effort) != levels.end()) {
+-- 
+2.54.0 (Apple Git-157)
+

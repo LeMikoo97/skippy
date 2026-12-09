@@ -176,6 +176,9 @@ contract; no downstream product's workflow topology applies here.
   in a fresh repository fetched from upstream's reachable history only, without
   local clone objects or alternates, and require the identical prepared native
   SHA. Retain cold-replay evidence and failures with preparation diagnostics.
+  Backports whose commits are already in the selected upstream must be dropped
+  during repair, not rebased: currently 0045 (Qwen4/Ergo/MiniCPM5 loaders, upstream
+  #33380 #32644 #33485 #33626) and the upstream-covered parts of 0047. Keep 0046.
   Patch application failures in `Run just llama-prepare` are candidate failures
   and return to bounded source repair; recognized network/disk/runner failures
   still stop source repair.

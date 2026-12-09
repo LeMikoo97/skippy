@@ -1,0 +1,56 @@
+From 54b3d669c2c0a4a84b1e223b6953aa1b9eb9eb95 Mon Sep 17 00:00:00 2001
+From: Gandalf <f5a0b7cc@buzz>
+Date: Fri, 4 Dec 2026 15:58:30 +1100
+Subject: [PATCH] skippy: retry disabled reasoning with the off effort spelling
+
+Qwen4's template accepts reasoning_effort xhigh, high, low and off and
+raises on none, which Skippy forces when a request turns thinking off.
+Retry the render with off, then with only enable_thinking=false, before
+reporting the original failure.
+---
+ common/stage-chat.cpp | 29 ++++++++++++++++++++++++++++-
+ 1 file changed, 28 insertions(+), 1 deletion(-)
+
+diff --git a/common/stage-chat.cpp b/common/stage-chat.cpp
+index d357342da..b29e12004 100644
+--- a/common/stage-chat.cpp
++++ b/common/stage-chat.cpp
+@@ -278,7 +278,34 @@ extern "C" SKIPPY_COMMON_API enum skippy_status skippy_apply_chat_template_json(
+         skippy_chat_templates_lock_guard templates_lock(model);
+         // This ABI carries text, not sampled token IDs. Keep its parser and grammar text-based.
+         common_chat_templates_set_specials(tmpls, {});
+-        common_chat_params params = common_chat_templates_apply(tmpls, inputs);
++        common_chat_params params;
++        try {
++            params = common_chat_templates_apply(tmpls, inputs);
++        } catch (const std::exception &) {
++            // Some templates (Qwen4) spell the disabled effort "off" and reject
++            // "none". Retry the forced off effort with that spelling, then with
++            // only enable_thinking=false, before reporting the first failure.
++            if (!(override_enable_thinking && !enable_thinking)) {
++                throw;
++            }
++            bool applied = false;
++            for (const char * effort : { R"("off")", "" }) {
++                if (effort[0] == '\0') {
++                    inputs.chat_template_kwargs.erase("reasoning_effort");
++                } else {
++                    inputs.chat_template_kwargs["reasoning_effort"] = effort;
++                }
++                try {
++                    params = common_chat_templates_apply(tmpls, inputs);
++                    applied = true;
++                    break;
++                } catch (const std::exception &) {
++                }
++            }
++            if (!applied) {
++                throw;
++            }
++        }
+         if (grammar != nullptr && grammar[0] != '\0') {
+             params.grammar = grammar;
+             params.grammar_lazy = false;
+-- 
+2.54.0 (Apple Git-157)
+

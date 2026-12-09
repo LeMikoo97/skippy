@@ -1,0 +1,35 @@
+From 684891236b1aecb89c9e9d47fa61955223253275 Mon Sep 17 00:00:00 2001
+From: Gandalf <f5a0b7cc@buzz>
+Date: Fri, 4 Dec 2026 16:01:10 +1100
+Subject: [PATCH] qwen4exp: allocate the replay inputs of the MTP draft graph
+
+The MTP block has no recurrent layer, so its graph never reads the GDN
+replay inputs. When the draft context enables recurrent replay, rep_n
+and rep_cols stay unallocated and set_input_rep asserts on a null
+buffer during the first MTP decode. Keep them in the graph the same way
+s_copy already is.
+---
+ src/models/qwen4exp.cpp | 6 +++++-
+ 1 file changed, 5 insertions(+), 1 deletion(-)
+
+diff --git a/src/models/qwen4exp.cpp b/src/models/qwen4exp.cpp
+index eb9f5daef..6e59a79f2 100644
+--- a/src/models/qwen4exp.cpp
++++ b/src/models/qwen4exp.cpp
+@@ -629,8 +629,12 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llm_graph_params & params) :
+     auto * inp_hyb = build_inp_mem_hybrid();
+     const auto * mctx_hyb = static_cast<const llama_memory_hybrid_idx_context *>(inp_hyb->mctx);
+ 
+-    // the draft memory has no recurrent layer, but its input still has to be allocated
++    // the draft memory has no recurrent layer, but its inputs still have to be allocated
+     ggml_build_forward_expand(gf, inp_hyb->get_recr()->s_copy);
++    if (inp_hyb->get_recr()->has_rep) {
++        ggml_build_forward_expand(gf, inp_hyb->get_recr()->rep_n);
++        ggml_build_forward_expand(gf, inp_hyb->get_recr()->rep_cols);
++    }
+ 
+     llm_graph_input_kpool * inp_kpool = nullptr;
+     if (mctx_hyb->get_idx() && hparams.indexer_kpool > 0) {
+-- 
+2.54.0 (Apple Git-157)
+
