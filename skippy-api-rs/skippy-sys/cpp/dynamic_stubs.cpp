@@ -54,8 +54,12 @@ namespace {
     /* ggml-backend.h */                                                                           \
     X(ggml_backend_dev_count, size_t, (void), ())                                                  \
     X(ggml_backend_dev_get, ggml_backend_dev_t, (size_t index), (index))                           \
+    X(ggml_backend_dev_get_props, void,                                                            \
+      (ggml_backend_dev_t device, struct ggml_backend_dev_props * props), (device, props))         \
     X(ggml_backend_dev_name, const char*, (ggml_backend_dev_t device), (device))                   \
     X(ggml_backend_dev_type, enum ggml_backend_dev_type, (ggml_backend_dev_t device), (device))    \
+    X(ggml_backend_load_all, void, (void), ())                                                     \
+    X(ggml_backend_reg_count, size_t, (void), ())                                                  \
     /* llama.h */                                                                                  \
     X(llama_backend_init, void, (void), ())                                                        \
     X(llama_batch_free, void, (struct llama_batch batch), (batch))                                 \
@@ -71,6 +75,10 @@ namespace {
     X(llama_get_memory, llama_memory_t, (const struct llama_context* ctx), (ctx))                  \
     X(llama_init_from_model, struct llama_context*,                                                \
       (struct llama_model * model, struct llama_context_params params), (model, params))           \
+    X(llama_log_get, void, (ggml_log_callback * log_callback, void** user_data),                   \
+      (log_callback, user_data))                                                                   \
+    X(llama_log_set, void, (ggml_log_callback log_callback, void* user_data),                      \
+      (log_callback, user_data))                                                                   \
     X(llama_memory_clear, void, (llama_memory_t mem, bool data), (mem, data))                      \
     X(llama_model_chat_template, const char*, (const struct llama_model* model, const char* name), \
       (model, name))                                                                               \

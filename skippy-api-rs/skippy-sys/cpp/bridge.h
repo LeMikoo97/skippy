@@ -10,18 +10,22 @@
 // generated header completes them. Nothing here throws: every status is a
 // return value.
 
+#include "ngram_cache.h"
 #include "runtime.h"
+#include "types.h"
 
 #include "rust/cxx.h"
 
 #include <cstdint>
 #include <memory>
+#include <vector>
 
 // SKIPPY_SYS_CORE_ONLY (build.rs: `dynamic-loader` without a prepared llama.cpp
 // checkout) compiles this bridge against skippy_core alone: the handles below
 // own nothing and bridge.cpp answers every call with a typed failure.
 #if !defined(SKIPPY_SYS_CORE_ONLY)
 #include "llama/asr.h"
+#include "llama/devices.h"
 #include "llama/stage_chain.h"
 #include "llama/staged.h"
 #endif
@@ -56,6 +60,14 @@ struct AsrDecodeResult;
 struct AsrModelResult;
 struct AsrTranscribeResult;
 struct AsrAbort;
+enum class NgramStatus : std::uint8_t;
+struct NgramCacheResult;
+struct NgramOpResult;
+struct NgramDraftResult;
+enum class BackendDeviceType : std::uint8_t;
+enum class DeviceStatus : std::uint8_t;
+struct BackendDeviceInfo;
+struct BackendDevicesResult;
 
 #if defined(SKIPPY_SYS_CORE_ONLY)
 class StageChainHandle {
@@ -133,6 +145,22 @@ private:
     skippy::llama::AsrModel model_;
 };
 #endif // SKIPPY_SYS_CORE_ONLY
+
+/// Thin owner so the cxx bridge can hold a pure-core N-gram cache in a UniquePtr.
+/// Threading: *not thread-affine; serialise calls* (matches `skippy::NgramCache`).
+class NgramCacheHandle {
+public:
+    explicit NgramCacheHandle(skippy::NgramCache cache) noexcept : cache_(std::move(cache)) {}
+
+    [[nodiscard]] NgramOpResult reset(rust::Slice<const std::int32_t> tokens) noexcept;
+    [[nodiscard]] NgramOpResult append(rust::Slice<const std::int32_t> tokens) noexcept;
+    [[nodiscard]] NgramDraftResult draft_after(rust::Slice<const std::int32_t> prefix,
+                                               std::uint16_t max_draft) const noexcept;
+
+private:
+    skippy::NgramCache cache_;
+    std::vector<Token> token_scratch_;
+};
 
 class Bridge {
 public:
@@ -263,5 +291,13 @@ private:
 [[nodiscard]] AsrModelResult asr_model_open(rust::Str path, rust::Str device) noexcept;
 // Copies scalars out of the model; nothing here can throw.
 [[nodiscard]] AsrModelInfo asr_model_info(const AsrModel& model) noexcept;
+
+// Pure-core N-gram cache; available in SKIPPY_SYS_CORE_ONLY builds too.
+[[nodiscard]] NgramCacheResult ngram_cache_create(std::uint16_t min_len,
+                                                  std::uint16_t max_len) noexcept;
+
+// Native ggml backend device discovery; returns DeviceStatus::Unsupported in
+// SKIPPY_SYS_CORE_ONLY builds.
+[[nodiscard]] BackendDevicesResult backend_devices() noexcept;
 
 } // namespace skippy::ffi

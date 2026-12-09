@@ -2,8 +2,171 @@
 
 #include "skippy-sys/src/lib.rs.h"
 
+#include <algorithm>
+#include <concepts>
+#include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <new>
+#include <span>
+#include <type_traits>
+#include <utility>
+#include <vector>
+
+namespace skippy::ffi {
+namespace {
+
+template <typename Status> struct boundary_status;
+template <> struct boundary_status<RuntimeStatus> {
+    static constexpr auto allocation = RuntimeStatus::AllocationFailed;
+    static constexpr auto internal = RuntimeStatus::InternalError;
+};
+template <> struct boundary_status<WorkloadStatus> {
+    static constexpr auto allocation = WorkloadStatus::AllocationFailed;
+    static constexpr auto internal = WorkloadStatus::InternalError;
+};
+// A family probe has no failure status to spell: any failure, allocation
+// included, reads as the unknown family.
+template <> struct boundary_status<ModelFamily> {
+    static constexpr auto allocation = ModelFamily::Unknown;
+    static constexpr auto internal = ModelFamily::Unknown;
+};
+// Out of memory is a code, never text: both arms leave `error` empty.
+template <> struct boundary_status<AsrStatus> {
+    static constexpr auto allocation = AsrStatus::RuntimeError;
+    static constexpr auto internal = AsrStatus::RuntimeError;
+};
+template <> struct boundary_status<NgramStatus> {
+    static constexpr auto allocation = NgramStatus::AllocationFailed;
+    static constexpr auto internal = NgramStatus::InternalError;
+};
+template <> struct boundary_status<DeviceStatus> {
+    static constexpr auto allocation = DeviceStatus::AllocationFailed;
+    static constexpr auto internal = DeviceStatus::InternalError;
+};
+
+template <typename Result> struct status_of {
+    using type = decltype(Result::status);
+};
+template <typename Result>
+    requires std::is_enum_v<Result>
+struct status_of<Result> {
+    using type = Result;
+};
+
+template <typename Result>
+constexpr Result failed_with(typename status_of<Result>::type status) noexcept {
+    if constexpr (std::is_enum_v<Result>) {
+        return status;
+    } else {
+        Result result{};
+        result.status = status;
+        return result;
+    }
+}
+
+// Last line of defence: nothing below may unwind into Rust.
+template <typename Result, std::invocable Body>
+    requires std::same_as<std::invoke_result_t<Body>, Result>
+Result guarded(Body&& body) noexcept {
+    using Boundary = boundary_status<typename status_of<Result>::type>;
+    try {
+        return std::forward<Body>(body)();
+    } catch (const std::bad_alloc&) {
+        return failed_with<Result>(Boundary::allocation);
+    } catch (...) {
+        return failed_with<Result>(Boundary::internal);
+    }
+}
+
+// A Rust &[i32] is layout-compatible with Token; `scratch` is written only on
+// standard libraries without start_lifetime_as.
+std::span<const Token> as_tokens(rust::Slice<const std::int32_t> tokens,
+                                 std::vector<Token>& scratch) {
+    return detail::tokens_from_native(std::span<const std::int32_t>{tokens.data(), tokens.size()},
+                                      scratch);
+}
+
+constexpr NgramStatus to_status(skippy::NgramError error) noexcept {
+    switch (error) {
+    case skippy::NgramError::InvalidWindow: return NgramStatus::InvalidWindow;
+    case skippy::NgramError::HistoryOverflow: return NgramStatus::HistoryOverflow;
+    }
+    return NgramStatus::InternalError;
+}
+
+constexpr const char* describe_ngram_error(skippy::NgramError error) noexcept {
+    switch (error) {
+    case skippy::NgramError::InvalidWindow:
+        return "invalid n-gram window: must satisfy 1 <= min <= max <= 4";
+    case skippy::NgramError::HistoryOverflow: return "n-gram history exceeds INT32_MAX tokens";
+    }
+    return "unknown n-gram error";
+}
+
+inline rust::String error_text(skippy::NgramError error) noexcept {
+    return rust::String::lossy(describe_ngram_error(error));
+}
+
+template <typename Result> Result ngram_failed(skippy::NgramError error) noexcept {
+    Result result{};
+    result.status = to_status(error);
+    result.error = error_text(error);
+    return result;
+}
+
+} // namespace
+
+// NOLINTNEXTLINE(bugprone-easily-swappable-parameters): cxx bridge signature fixed by skippy-sys/src/lib.rs
+NgramCacheResult ngram_cache_create(std::uint16_t min_len, std::uint16_t max_len) noexcept {
+    return guarded<NgramCacheResult>([&] {
+        const auto window = skippy::NgramWindow::make(min_len, max_len);
+        if (!window) return ngram_failed<NgramCacheResult>(window.error());
+        return NgramCacheResult{
+            .status = NgramStatus::Ok,
+            .cache = std::make_unique<NgramCacheHandle>(skippy::NgramCache{*window}),
+            .error = {},
+        };
+    });
+}
+
+NgramOpResult NgramCacheHandle::reset(rust::Slice<const std::int32_t> tokens) noexcept {
+    return guarded<NgramOpResult>([&] {
+        const auto result = cache_.reset(as_tokens(tokens, token_scratch_));
+        if (!result) return ngram_failed<NgramOpResult>(result.error());
+        return NgramOpResult{.status = NgramStatus::Ok, .error = {}};
+    });
+}
+
+NgramOpResult NgramCacheHandle::append(rust::Slice<const std::int32_t> tokens) noexcept {
+    return guarded<NgramOpResult>([&] {
+        const auto result = cache_.append(as_tokens(tokens, token_scratch_));
+        if (!result) return ngram_failed<NgramOpResult>(result.error());
+        return NgramOpResult{.status = NgramStatus::Ok, .error = {}};
+    });
+}
+
+NgramDraftResult NgramCacheHandle::draft_after(rust::Slice<const std::int32_t> prefix,
+                                               std::uint16_t max_draft) const noexcept {
+    return guarded<NgramDraftResult>([&] {
+        NgramDraftResult result{};
+        result.status = NgramStatus::Ok;
+        if (max_draft == 0) return result;
+        std::vector<Token> prefix_scratch;
+        const auto drafted = cache_.draft_after(as_tokens(prefix, prefix_scratch), max_draft);
+        result.tokens.reserve(drafted.size());
+        std::ranges::for_each(
+            drafted, [&](Token token) { result.tokens.push_back(std::to_underlying(token)); });
+        return result;
+    });
+}
+
+static_assert(skippy::kNgramMin == 1);
+static_assert(skippy::kNgramMax == 4);
+static_assert(to_status(skippy::NgramError::InvalidWindow) == NgramStatus::InvalidWindow);
+static_assert(to_status(skippy::NgramError::HistoryOverflow) == NgramStatus::HistoryOverflow);
+
+} // namespace skippy::ffi
 
 #if defined(SKIPPY_SYS_CORE_ONLY)
 
@@ -198,6 +361,16 @@ extern "C" bool skippy_sys_bind_dynamic_symbols(const void* (* /*lookup*/)(const
 
 extern "C" bool skippy_sys_dynamic_whisper_available() noexcept { return false; }
 
+BackendDevicesResult backend_devices() noexcept {
+    return guarded<BackendDevicesResult>([] {
+        return BackendDevicesResult{
+            .status = DeviceStatus::Unsupported,
+            .devices = {},
+            .error = rust::String::lossy("built without llama backend"),
+        };
+    });
+}
+
 } // namespace skippy::ffi
 
 #else // !SKIPPY_SYS_CORE_ONLY
@@ -349,61 +522,6 @@ template <typename Result> Result whisper_unbound() noexcept {
 bool whisper_bound() noexcept { return skippy_sys_dynamic_whisper_available(); }
 #endif
 
-template <typename Status> struct boundary_status;
-template <> struct boundary_status<RuntimeStatus> {
-    static constexpr auto allocation = RuntimeStatus::AllocationFailed;
-    static constexpr auto internal = RuntimeStatus::InternalError;
-};
-template <> struct boundary_status<WorkloadStatus> {
-    static constexpr auto allocation = WorkloadStatus::AllocationFailed;
-    static constexpr auto internal = WorkloadStatus::InternalError;
-};
-// A family probe has no failure status to spell: any failure, allocation
-// included, reads as the unknown family.
-template <> struct boundary_status<ModelFamily> {
-    static constexpr auto allocation = ModelFamily::Unknown;
-    static constexpr auto internal = ModelFamily::Unknown;
-};
-// Out of memory is a code, never text: both arms leave `error` empty.
-template <> struct boundary_status<AsrStatus> {
-    static constexpr auto allocation = AsrStatus::RuntimeError;
-    static constexpr auto internal = AsrStatus::RuntimeError;
-};
-
-template <typename Result> struct status_of {
-    using type = decltype(Result::status);
-};
-template <typename Result>
-    requires std::is_enum_v<Result>
-struct status_of<Result> {
-    using type = Result;
-};
-
-template <typename Result>
-constexpr Result failed_with(typename status_of<Result>::type status) noexcept {
-    if constexpr (std::is_enum_v<Result>) {
-        return status;
-    } else {
-        Result result{};
-        result.status = status;
-        return result;
-    }
-}
-
-// Last line of defence: nothing below may unwind into Rust.
-template <typename Result, std::invocable Body>
-    requires std::same_as<std::invoke_result_t<Body>, Result>
-Result guarded(Body&& body) noexcept {
-    using Boundary = boundary_status<typename status_of<Result>::type>;
-    try {
-        return std::forward<Body>(body)();
-    } catch (const std::bad_alloc&) {
-        return failed_with<Result>(Boundary::allocation);
-    } catch (...) {
-        return failed_with<Result>(Boundary::internal);
-    }
-}
-
 // The staged and plan surface reports failure in-band - ok=false plus a
 // message - so guarded<Result> cannot shape it. lossy never throws: it
 // crosses into Rust's from_utf8_lossy, so a message with arbitrary bytes
@@ -490,14 +608,6 @@ constexpr WorkloadInfo to_info(const skippy::WorkloadInfo& info) noexcept {
 }
 
 std::string_view as_view(rust::Str text) noexcept { return {text.data(), text.size()}; }
-
-// A Rust &[i32] is layout-compatible with Token; `scratch` is written only on
-// standard libraries without start_lifetime_as.
-std::span<const Token> as_tokens(rust::Slice<const std::int32_t> tokens,
-                                 std::vector<Token>& scratch) {
-    return detail::tokens_from_native(std::span<const std::int32_t>{tokens.data(), tokens.size()},
-                                      scratch);
-}
 
 // Moves a freshly minted handle onto the heap for Rust. If that allocation
 // fails the handle has not been moved from yet, so the resource is given back.
@@ -1280,6 +1390,56 @@ AsrTranscribeResult AsrModel::transcribe(rust::Slice<const float> samples,
                 .no_speech_prob = segment.no_speech_prob,
             });
         }
+        return result;
+    });
+}
+
+namespace {
+
+constexpr BackendDeviceType to_ffi(skippy::llama::BackendDeviceType type) noexcept {
+    switch (type) {
+    case skippy::llama::BackendDeviceType::Cpu: return BackendDeviceType::Cpu;
+    case skippy::llama::BackendDeviceType::Gpu: return BackendDeviceType::Gpu;
+    case skippy::llama::BackendDeviceType::IntegratedGpu: return BackendDeviceType::IntegratedGpu;
+    case skippy::llama::BackendDeviceType::Accelerator: return BackendDeviceType::Accelerator;
+    case skippy::llama::BackendDeviceType::Meta: return BackendDeviceType::Meta;
+    }
+    return BackendDeviceType::Accelerator;
+}
+
+static_assert(std::to_underlying(BackendDeviceType::Cpu) ==
+              std::to_underlying(skippy::llama::BackendDeviceType::Cpu));
+static_assert(std::to_underlying(BackendDeviceType::Gpu) ==
+              std::to_underlying(skippy::llama::BackendDeviceType::Gpu));
+static_assert(std::to_underlying(BackendDeviceType::IntegratedGpu) ==
+              std::to_underlying(skippy::llama::BackendDeviceType::IntegratedGpu));
+static_assert(std::to_underlying(BackendDeviceType::Accelerator) ==
+              std::to_underlying(skippy::llama::BackendDeviceType::Accelerator));
+static_assert(std::to_underlying(BackendDeviceType::Meta) ==
+              std::to_underlying(skippy::llama::BackendDeviceType::Meta));
+
+} // namespace
+
+BackendDevicesResult backend_devices() noexcept {
+    return guarded<BackendDevicesResult>([] {
+        const auto native = skippy::llama::backend_devices();
+        BackendDevicesResult result{};
+        result.status = DeviceStatus::Ok;
+        result.devices.reserve(native.size());
+        std::ranges::for_each(native, [&](const skippy::llama::BackendDeviceInfo& info) {
+            result.devices.push_back(BackendDeviceInfo{
+                .name = rust::String::lossy(info.name),
+                .has_description = info.description.has_value(),
+                .description =
+                    info.description ? rust::String::lossy(*info.description) : rust::String{},
+                .has_device_id = info.device_id.has_value(),
+                .device_id = info.device_id ? rust::String::lossy(*info.device_id) : rust::String{},
+                .memory_free = info.memory_free,
+                .memory_total = info.memory_total,
+                .device_type = to_ffi(info.device_type),
+                .caps = info.caps,
+            });
+        });
         return result;
     });
 }

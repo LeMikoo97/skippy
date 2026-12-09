@@ -340,6 +340,77 @@ pub mod ffi {
         error: String,
     }
 
+    /// `skippy::NgramError` plus `Ok`, `AllocationFailed`, and `InternalError`.
+    #[repr(u8)]
+    #[derive(Debug, Hash)]
+    enum NgramStatus {
+        Ok,
+        InvalidWindow,
+        HistoryOverflow,
+        AllocationFailed,
+        InternalError,
+    }
+
+    struct NgramCacheResult {
+        status: NgramStatus,
+        /// Null unless `status` is `Ok`.
+        cache: UniquePtr<NgramCacheHandle>,
+        error: String,
+    }
+
+    #[derive(Debug, Clone)]
+    struct NgramOpResult {
+        status: NgramStatus,
+        error: String,
+    }
+
+    #[derive(Debug, Clone)]
+    struct NgramDraftResult {
+        status: NgramStatus,
+        tokens: Vec<i32>,
+        error: String,
+    }
+
+    /// Mirrors `skippy::llama::BackendDeviceType`.
+    #[repr(u8)]
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+    enum BackendDeviceType {
+        Cpu = 0,
+        Gpu = 1,
+        IntegratedGpu = 2,
+        Accelerator = 3,
+        Meta = 4,
+    }
+
+    #[repr(u8)]
+    #[derive(Debug, Hash)]
+    enum DeviceStatus {
+        Ok,
+        Unsupported,
+        AllocationFailed,
+        InternalError,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    struct BackendDeviceInfo {
+        name: String,
+        has_description: bool,
+        description: String,
+        has_device_id: bool,
+        device_id: String,
+        memory_free: u64,
+        memory_total: u64,
+        device_type: BackendDeviceType,
+        caps: u64,
+    }
+
+    #[derive(Debug, Clone)]
+    struct BackendDevicesResult {
+        status: DeviceStatus,
+        devices: Vec<BackendDeviceInfo>,
+        error: String,
+    }
+
     unsafe extern "C++" {
         include!("skippy-sys/cpp/bridge.h");
 
@@ -486,6 +557,18 @@ pub mod ffi {
             options: &AsrTranscribeOptions,
             abort: &mut AsrAbort<'_>,
         ) -> AsrTranscribeResult;
+
+        /// Pure-core request-local N-gram proposal cache (`skippy::NgramCache`).
+        /// Works in `SKIPPY_SYS_CORE_ONLY` builds as well.
+        type NgramCacheHandle;
+
+        fn ngram_cache_create(min_len: u16, max_len: u16) -> NgramCacheResult;
+        fn reset(self: Pin<&mut NgramCacheHandle>, tokens: &[i32]) -> NgramOpResult;
+        fn append(self: Pin<&mut NgramCacheHandle>, tokens: &[i32]) -> NgramOpResult;
+        fn draft_after(self: &NgramCacheHandle, prefix: &[i32], max_draft: u16) -> NgramDraftResult;
+
+        /// Enumerates ggml backend devices available to the native runtime.
+        fn backend_devices() -> BackendDevicesResult;
     }
 
     // The cancellation poll `transcribe` calls back into. cxx turns the one
@@ -508,6 +591,10 @@ unsafe impl Send for ffi::Session {}
 // on several threads at once; its header comment is the authority.
 unsafe impl Send for ffi::AsrModel {}
 unsafe impl Sync for ffi::AsrModel {}
+
+// `skippy::NgramCache` declares itself *not thread-affine; serialise calls*
+// (may move across threads; caller serialises mutating vs read calls via Rust borrows).
+unsafe impl Send for ffi::NgramCacheHandle {}
 
 /// The caller's cancellation poll, borrowed for one `transcribe` call. C++
 /// reaches the closure only through `asr_abort_poll`.

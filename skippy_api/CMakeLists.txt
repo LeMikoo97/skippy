@@ -100,6 +100,7 @@ add_library(skippy_core STATIC
     src/logit_math.cpp
     src/asr.cpp
     src/clef.cpp
+    src/ngram_cache.cpp
     ${skippy_platform_sources}
 )
 add_library(Skippy::Core ALIAS skippy_core)
@@ -167,6 +168,7 @@ if(SKIPPY_BUILD_LLAMA)
     src/llama/stage_chain.cpp
     src/llama/type_contracts.cpp
     src/llama/asr.cpp
+    src/llama/devices.cpp
     )
   add_library(Skippy::Llama ALIAS skippy_llama)
   target_compile_options(skippy_llama PRIVATE -Wall -Wextra -Wpedantic -Werror)
@@ -319,6 +321,7 @@ if(SKIPPY_API_BUILD_TESTS)
       tests/logit_math_test.cpp
       tests/asr_test.cpp
       tests/clef_test.cpp
+      tests/ngram_cache_test.cpp
       fuzz/native_free_row_size.cpp
   )
   target_compile_options(skippy_api_tests PRIVATE -Wall -Wextra -Wpedantic -Werror)
@@ -406,6 +409,7 @@ option(SKIPPY_API_BUILD_FFI_BENCHMARKS
         benchmarks/ffi_vs_api_benchmark.cpp
         benchmarks/stage_plan_benchmark.cpp
         benchmarks/argmax_benchmark.cpp
+        benchmarks/ngram_cache_benchmark.cpp
       )
     target_compile_options(skippy_api_ffi_benchmarks PRIVATE -Wall -Wextra -Wpedantic -Werror)
     target_include_directories(skippy_api_ffi_benchmarks PRIVATE

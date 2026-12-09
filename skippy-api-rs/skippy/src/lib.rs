@@ -1046,10 +1046,171 @@ const _: () = {
 
 // A closure coerced to `fn()`: the body is type-checked, never run.
 const _: fn() = || {
+    fn assert_send<T: Send>() {}
     fn assert_send_sync<T: Send + Sync>() {}
+    // `NgramCache` is *not thread-affine; serialise calls*.
+    assert_send::<NgramCache>();
     // The owner's thread model is immutable-after-construction (see `AsrModel`).
     assert_send_sync::<AsrModel>();
 };
+
+/// Maximum n-gram prefix length supported by [`NgramCache`].
+pub const NGRAM_CACHE_MAX_NGRAM: usize = 4;
+
+/// Why an N-gram cache operation failed.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, thiserror::Error)]
+pub enum NgramError {
+    #[error("invalid n-gram window: {message}")]
+    InvalidWindow { message: String },
+    #[error("n-gram history capacity exceeded: {message}")]
+    HistoryOverflow { message: String },
+    #[error("invalid n-gram draft limit {max_draft}: exceeds u16::MAX")]
+    InvalidDraftLimit { max_draft: usize },
+    #[error("n-gram allocation failed")]
+    AllocationFailed,
+    #[error("n-gram cache failed: {message}")]
+    Internal { message: String },
+}
+
+/// Request-local N-gram proposal cache backed by pure C++23 (`skippy_core`).
+///
+/// Feed only committed history through [`Self::reset`] and [`Self::append`].
+/// [`Self::draft_after`] borrows `&self` and performs zero history copies.
+pub struct NgramCache {
+    handle: UniquePtr<sys::NgramCacheHandle>,
+}
+
+impl std::fmt::Debug for NgramCache {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.debug_struct("NgramCache").finish_non_exhaustive()
+    }
+}
+
+impl NgramCache {
+    pub fn new(ngram_min: usize, ngram_max: usize) -> Result<Self, NgramError> {
+        let (Ok(min_len), Ok(max_len)) = (u16::try_from(ngram_min), u16::try_from(ngram_max)) else {
+            return Err(NgramError::InvalidWindow {
+                message: format!(
+                    "n-gram window {ngram_min}..={ngram_max} exceeds NGRAM_CACHE_MAX_NGRAM ({NGRAM_CACHE_MAX_NGRAM})"
+                ),
+            });
+        };
+        let result = sys::ngram_cache_create(min_len, max_len);
+        ngram_result(result.status, &result.error)?;
+        let handle = result.cache;
+        if handle.is_null() {
+            return Err(NgramError::Internal { message: "ngram_cache_create returned a null handle".to_owned() });
+        }
+        Ok(Self { handle })
+    }
+
+    pub fn reset(&mut self, history: &[i32]) -> Result<(), NgramError> {
+        let result = self.handle.pin_mut().reset(history);
+        ngram_result(result.status, &result.error)
+    }
+
+    pub fn append(&mut self, committed: &[i32]) -> Result<(), NgramError> {
+        if committed.is_empty() {
+            return Ok(());
+        }
+        let result = self.handle.pin_mut().append(committed);
+        ngram_result(result.status, &result.error)
+    }
+
+    pub fn draft_after(&self, continuation_prefix: &[i32], max_draft: usize) -> Result<Vec<i32>, NgramError> {
+        if max_draft == 0 {
+            return Ok(Vec::new());
+        }
+        let max_draft = u16::try_from(max_draft).map_err(|_| NgramError::InvalidDraftLimit { max_draft })?;
+        let result = self.handle().draft_after(continuation_prefix, max_draft);
+        ngram_result(result.status, &result.error)?;
+        Ok(result.tokens)
+    }
+
+    fn handle(&self) -> &sys::NgramCacheHandle {
+        self.handle.as_ref().expect("an NgramCache always holds its handle")
+    }
+}
+
+fn ngram_result(status: sys::NgramStatus, message: &str) -> Result<(), NgramError> {
+    use sys::NgramStatus as S;
+    Err(match status {
+        S::Ok => return Ok(()),
+        S::InvalidWindow => NgramError::InvalidWindow { message: message.to_owned() },
+        S::HistoryOverflow => NgramError::HistoryOverflow { message: message.to_owned() },
+        S::AllocationFailed => NgramError::AllocationFailed,
+        _ => NgramError::Internal { message: message.to_owned() },
+    })
+}
+
+/// Kind of ggml backend device reported by [`backend_devices`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum BackendDeviceType {
+    Cpu,
+    Gpu,
+    IntegratedGpu,
+    Accelerator,
+    Meta,
+}
+
+/// Description of one ggml backend device available to the native runtime.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct BackendDevice {
+    pub name: String,
+    pub description: Option<String>,
+    pub device_id: Option<String>,
+    pub memory_free: u64,
+    pub memory_total: u64,
+    pub device_type: BackendDeviceType,
+    pub caps: u64,
+}
+
+/// Why querying ggml backend devices failed.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, thiserror::Error)]
+pub enum BackendDeviceError {
+    #[error("backend device discovery is unavailable: {message}")]
+    Unsupported { message: String },
+    #[error("backend device allocation failed")]
+    AllocationFailed,
+    #[error("backend device query failed: {message}")]
+    Internal { message: String },
+}
+
+/// Enumerates every ggml backend device available to the process.
+pub fn backend_devices() -> Result<Vec<BackendDevice>, BackendDeviceError> {
+    use sys::DeviceStatus as S;
+    let result = sys::backend_devices();
+    match result.status {
+        S::Ok => Ok(result
+            .devices
+            .into_iter()
+            .map(|device| BackendDevice {
+                name: device.name,
+                description: device.has_description.then_some(device.description),
+                device_id: device.has_device_id.then_some(device.device_id),
+                memory_free: device.memory_free,
+                memory_total: device.memory_total,
+                device_type: backend_device_type(device.device_type),
+                caps: device.caps,
+            })
+            .collect()),
+        S::Unsupported => Err(BackendDeviceError::Unsupported { message: result.error }),
+        S::AllocationFailed => Err(BackendDeviceError::AllocationFailed),
+        _ => Err(BackendDeviceError::Internal { message: result.error }),
+    }
+}
+
+fn backend_device_type(device_type: sys::BackendDeviceType) -> BackendDeviceType {
+    use sys::BackendDeviceType as T;
+    match device_type {
+        T::Cpu => BackendDeviceType::Cpu,
+        T::Gpu => BackendDeviceType::Gpu,
+        T::IntegratedGpu => BackendDeviceType::IntegratedGpu,
+        T::Accelerator => BackendDeviceType::Accelerator,
+        T::Meta => BackendDeviceType::Meta,
+        other => unreachable!("facade produced BackendDeviceType {}", other.repr),
+    }
+}
 
 /// Binds the llama.cpp entry points skippy_api's backend calls to the native
 /// runtime the host loaded, through the `skippy-sys/dynamic-loader` stubs.
@@ -1196,5 +1357,53 @@ mod tests {
         let reranker = WorkloadInfo { kind: WorkloadKind::Rerank, classifier_outputs: 1, ..zero_width };
         let error = embed_batch_of(reranker, &[&[Token(1)]]).unwrap_err();
         assert_eq!(error, WorkloadError::UnsupportedWorkload);
+    }
+
+    #[test]
+    fn ngram_cache_drafts_from_committed_history_and_never_mutates_for_a_prefix() {
+        let mut cache = NgramCache::new(2, 2).unwrap();
+        cache.reset(&[1, 2, 3, 1, 2, 3, 1, 2]).unwrap();
+
+        assert_eq!(cache.draft_after(&[], 2).unwrap(), vec![3, 1]);
+        assert_eq!(cache.draft_after(&[9], 2).unwrap(), Vec::<i32>::new());
+        assert_eq!(cache.draft_after(&[], 2).unwrap(), vec![3, 1]);
+    }
+
+    #[test]
+    fn ngram_cache_append_extends_the_committed_history() {
+        let mut cache = NgramCache::new(2, 2).unwrap();
+        cache.reset(&[1, 9, 7, 1, 9, 7, 1]).unwrap();
+
+        assert_eq!(cache.draft_after(&[9], 1).unwrap(), vec![7]);
+        cache.append(&[9, 7, 1]).unwrap();
+        assert_eq!(cache.draft_after(&[9], 1).unwrap(), vec![7]);
+    }
+
+    #[test]
+    fn ngram_cache_rejects_invalid_windows_and_draft_limits() {
+        for (min_len, max_len) in [(0, 2), (2, 1), (2, NGRAM_CACHE_MAX_NGRAM + 1), (2, usize::MAX)] {
+            assert!(
+                matches!(NgramCache::new(min_len, max_len), Err(NgramError::InvalidWindow { .. })),
+                "expected InvalidWindow for ({min_len}, {max_len})"
+            );
+        }
+
+        let cache = NgramCache::new(1, NGRAM_CACHE_MAX_NGRAM).unwrap();
+        assert_eq!(cache.draft_after(&[], 0), Ok(Vec::new()));
+        assert_eq!(cache.draft_after(&[], usize::MAX), Err(NgramError::InvalidDraftLimit { max_draft: usize::MAX }));
+    }
+
+    #[test]
+    fn backend_devices_enumerates_native_devices() {
+        let devices = backend_devices().expect("standalone build enumerates ggml backend devices");
+        assert!(!devices.is_empty());
+        // Note: in sandboxed macOS environments without Metal access, ggml-metal
+        // registers a Gpu entry with an empty `name` while CPU/BLAS remain intact.
+        let cpu = devices
+            .iter()
+            .find(|device| device.device_type == BackendDeviceType::Cpu)
+            .expect("at least one CPU backend device");
+        assert_eq!(cpu.name, "CPU");
+        assert!(cpu.memory_total > 0);
     }
 }
