@@ -1,4 +1,4 @@
-From 9aa97fa0b80f2749cc0e01247245dc2bca19162e Mon Sep 17 00:00:00 2001
+From 180742cbb6a6814df0497f8c742eccfd40ea9f13 Mon Sep 17 00:00:00 2001
 From: Skippy CI <ci@skippy.local>
 Date: Wed, 25 Nov 2026 07:34:04 +1100
 Subject: [PATCH] gemma4: register request inputs for shared KV pruning

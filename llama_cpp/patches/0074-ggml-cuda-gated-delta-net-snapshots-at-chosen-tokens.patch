@@ -1,4 +1,4 @@
-From 660f07c22597a705e30a3f488ff42112a8eae801 Mon Sep 17 00:00:00 2001
+From 073c4ae03d47dcd746efa44ac8b24532fc9203ac Mon Sep 17 00:00:00 2001
 From: Skippy contributors <ci@skippy.local>
 Date: Sat, 28 Nov 2026 17:15:34 +1100
 Subject: [PATCH] ggml-cuda: gated delta net snapshots at chosen tokens

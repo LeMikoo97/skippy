@@ -1,4 +1,4 @@
-From 4e1d856fe6ce9292faaa03db580cef09a591d4f9 Mon Sep 17 00:00:00 2001
+From 5bd60b7de9f5dde1b314be7bc18ce7c8fb73ec2c Mon Sep 17 00:00:00 2001
 From: Skippy contributors <ci@skippy.local>
 Date: Sat, 28 Nov 2026 12:48:37 +1100
 Subject: [PATCH] ggml: gated delta net snapshots at chosen tokens

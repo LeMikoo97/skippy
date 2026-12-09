@@ -1,4 +1,4 @@
-From 8e542d0d9ead08e9dcf643a143d47f3b5e530506 Mon Sep 17 00:00:00 2001
+From 28ce0a764072905aa294b42fe054664fd7527563 Mon Sep 17 00:00:00 2001
 From: Skippy CI <ci@skippy.local>
 Date: Mon, 30 Nov 2026 10:05:49 +1100
 Subject: [PATCH] skippy: preserve LoRA and expert-scale layouts across b12843
@@ -12,10 +12,10 @@ Subject: [PATCH] skippy: preserve LoRA and expert-scale layouts across b12843
  4 files changed, 257 insertions(+), 15 deletions(-)
 
 diff --git a/src/CMakeLists.txt b/src/CMakeLists.txt
-index 57a8172d651795041ddd14ec0cf1fa872c7ec824..bf6c8650e02a7d73226a0005d0da0c16b224e80c 100644
+index d1193f3a6fe37859b298cc740a76b4a10cc4e0fe..4b6666129e2abe5295e8eda5845f55f6f37aefe4 100644
 --- a/src/CMakeLists.txt
 +++ b/src/CMakeLists.txt
-@@ -389,6 +389,9 @@ if (LLAMA_STAGE_BUILD_TESTS)
+@@ -388,6 +388,9 @@ if (LLAMA_STAGE_BUILD_TESTS)
      target_link_libraries(skippy-expert-scales PRIVATE llama)
      add_test(NAME skippy_expert_scales COMMAND skippy-expert-scales)
      add_test(NAME skippy_moe_scale_routing COMMAND skippy-expert-scales --routing)

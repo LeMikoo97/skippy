@@ -1,4 +1,4 @@
-From 5b2af9dbce42e6c31feef7422de6024e81294c25 Mon Sep 17 00:00:00 2001
+From 17bb0ff7fa78501534dede9ffecd023aed094d9d Mon Sep 17 00:00:00 2001
 From: Jared Wyles <jared.wyles@gmail.com>
 Date: Thu, 5 Nov 2026 01:00:00 +1100
 Subject: [PATCH] skippy: sample a batch's requests concurrently
@@ -47,10 +47,10 @@ Claude-Session: https://claude.ai/code/session_01QA3dWey3RBtBgDz1Tery9Y
  create mode 100644 src/skippy/tests/concurrent_sampling.cpp
 
 diff --git a/src/CMakeLists.txt b/src/CMakeLists.txt
-index a62dbc4fdfc894169c56303c1c6a65cebd7ae344..a41ab041f2047cf49883244f87e1fda750b16d64 100644
+index f470927aa3d95fe04ea6ca9a80c9e6616923dbc2..e6e0908f3ae43fc082f10621cd580f17250db1e8 100644
 --- a/src/CMakeLists.txt
 +++ b/src/CMakeLists.txt
-@@ -81,6 +81,7 @@ add_library(llama
+@@ -80,6 +80,7 @@ add_library(llama
              ../common/json.cpp
              ../common/llguidance.cpp
              skippy/sampling.cpp
@@ -58,7 +58,7 @@ index a62dbc4fdfc894169c56303c1c6a65cebd7ae344..a41ab041f2047cf49883244f87e1fda7
              skippy/sampling_config.cpp
              skippy/chat_sampling.cpp
              skippy/sampling_vocab.cpp
-@@ -493,6 +494,17 @@ if (LLAMA_STAGE_BUILD_TESTS)
+@@ -492,6 +493,17 @@ if (LLAMA_STAGE_BUILD_TESTS)
      endfunction()
      add_skippy_sampling_history_state_tests(granitehybrid skippy-noalloc-granite-hybrid-fixture recurrent)
  

@@ -1,4 +1,4 @@
-From 48c32426aedfd10d4a45971bbf42afa6bb633ef0 Mon Sep 17 00:00:00 2001
+From 995f6c57c31a7f4bb331f25cc4c123e1d1922287 Mon Sep 17 00:00:00 2001
 From: Jared Wyles <jared.wyles@gmail.com>
 Date: Wed, 2 Dec 2026 18:06:39 +1100
 Subject: [PATCH] skippy: time resident checkpoint save, restore and drop
@@ -22,10 +22,10 @@ It exits 77 when no model is named.
  create mode 100644 src/skippy/tests/resident_checkpoint_timing.cpp
 
 diff --git a/src/CMakeLists.txt b/src/CMakeLists.txt
-index bf6c8650e02a7d73226a0005d0da0c16b224e80c..f4b3baaf773cd046dd420e7db60b423af34531ca 100644
+index 4b6666129e2abe5295e8eda5845f55f6f37aefe4..e80cf7b086528b51388f761ddc7a36be278952da 100644
 --- a/src/CMakeLists.txt
 +++ b/src/CMakeLists.txt
-@@ -480,6 +480,7 @@ if (LLAMA_STAGE_BUILD_TESTS)
+@@ -479,6 +479,7 @@ if (LLAMA_STAGE_BUILD_TESTS)
      add_executable(skippy-sampling-history
          skippy/tests/sampling_history.cpp
          skippy/tests/resident_checkpoint_gpu.cpp

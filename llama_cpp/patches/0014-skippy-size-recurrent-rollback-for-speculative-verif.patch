@@ -1,4 +1,4 @@
-From 75f782155a2d2a55dfe7da5b52034e649f972118 Mon Sep 17 00:00:00 2001
+From 08648e3220460d3bd417c457b6f9a0ec43c6ee5c Mon Sep 17 00:00:00 2001
 From: Daniel Winter <danielwinterw@gmail.com>
 Date: Wed, 28 Oct 2026 14:17:38 +1100
 Subject: [PATCH] skippy: size recurrent rollback for speculative verify

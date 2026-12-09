@@ -1,4 +1,4 @@
-From 30dd8fb5e2529173c8c878fe58c05844e6eec51e Mon Sep 17 00:00:00 2001
+From 5f1f2a04083b720169697d2aa4110a67dff73d58 Mon Sep 17 00:00:00 2001
 From: Jared Wyles <jared.wyles@gmail.com>
 Date: Thu, 12 Nov 2026 08:42:32 +1100
 Subject: [PATCH] llama: place each request's share of a batch together in the

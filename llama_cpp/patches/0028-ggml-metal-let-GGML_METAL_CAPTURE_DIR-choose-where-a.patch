@@ -1,4 +1,4 @@
-From 76a33df3f2aae5785ac0febe1b6545aa7eda36d8 Mon Sep 17 00:00:00 2001
+From 8f0444e5e539ce38134a811d6ff67b811bace9b8 Mon Sep 17 00:00:00 2001
 From: Jared Wyles <jared.wyles@gmail.com>
 Date: Sun, 8 Nov 2026 11:03:23 +1100
 Subject: [PATCH] ggml-metal: let GGML_METAL_CAPTURE_DIR choose where a capture

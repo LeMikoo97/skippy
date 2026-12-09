@@ -25,6 +25,7 @@
 #include "ggml-backend.h"
 #include "ggml.h"
 #include "gguf.h"
+#include "laya/laya.h"
 #include "llama.h"
 
 #include "skippy/common.h"
@@ -318,15 +319,46 @@ namespace {
 #define SKIPPY_SYS_WHISPER_ENTRY_POINTS(X)
 #endif
 
+// The Laya decision-model runtime (tools/laya/laya.cpp) is optional in a bound
+// runtime bundle: every laya_c_* entry point libskippy_llama.a references, or
+// none of it.
+#define SKIPPY_SYS_LAYA_ENTRY_POINTS(X)                                                            \
+    X(laya_c_context_compute_bytes, size_t, (const struct laya_context* ctx), (ctx))               \
+    X(laya_c_encode, int32_t,                                                                      \
+      (struct laya_context * ctx, const struct laya_batch* batch, float* out_logits,               \
+       size_t logits_cap, float* out_act_logits, size_t act_logits_cap, char* err_buf,             \
+       size_t err_cap),                                                                            \
+      (ctx, batch, out_logits, logits_cap, out_act_logits, act_logits_cap, err_buf, err_cap))      \
+    X(laya_c_free, void, (struct laya_context * ctx), (ctx))                                       \
+    X(laya_c_init, int32_t,                                                                        \
+      (const struct laya_model* model, int32_t n_threads, struct laya_context** out_ctx,           \
+       char* err_buf, size_t err_cap),                                                             \
+      (model, n_threads, out_ctx, err_buf, err_cap))                                               \
+    X(laya_c_model_free, void, (struct laya_model * model), (model))                               \
+    X(laya_c_model_hparams, int32_t,                                                               \
+      (const struct laya_model* model, struct laya_c_hparams* out_hp), (model, out_hp))            \
+    X(laya_c_model_load_from_file, int32_t,                                                        \
+      (const char* fname, const char* device, struct laya_model** out_model, char* err_buf,        \
+       size_t err_cap),                                                                            \
+      (fname, device, out_model, err_buf, err_cap))                                                \
+    X(laya_c_model_on_accelerator, bool, (const struct laya_model* model), (model))                \
+    X(laya_c_model_weights_bytes, size_t, (const struct laya_model* model), (model))               \
+    X(laya_c_tokenize, int32_t,                                                                    \
+      (const struct laya_model* model, const char* text, size_t text_len, int32_t* out_tokens,     \
+       size_t capacity, size_t* out_count, char* err_buf, size_t err_cap),                         \
+      (model, text, text_len, out_tokens, capacity, out_count, err_buf, err_cap))
+
 #define SKIPPY_SYS_COUNT(name, result, parameters, arguments) +1
 constexpr std::size_t kEntryPointCount = 0 SKIPPY_SYS_ENTRY_POINTS(SKIPPY_SYS_COUNT);
 constexpr std::size_t kWhisperEntryPointCount = 0 SKIPPY_SYS_WHISPER_ENTRY_POINTS(SKIPPY_SYS_COUNT);
+constexpr std::size_t kLayaEntryPointCount = 0 SKIPPY_SYS_LAYA_ENTRY_POINTS(SKIPPY_SYS_COUNT);
 
 #define SKIPPY_SYS_TARGET(name, result, parameters, arguments)                                     \
     using name##_fn = result(*) parameters;                                                        \
     std::atomic<name##_fn> name##_target{nullptr};
 SKIPPY_SYS_ENTRY_POINTS(SKIPPY_SYS_TARGET)
 SKIPPY_SYS_WHISPER_ENTRY_POINTS(SKIPPY_SYS_TARGET)
+SKIPPY_SYS_LAYA_ENTRY_POINTS(SKIPPY_SYS_TARGET)
 
 using ggml_abort_fn = void (*)(const char* file, int line, const char* fmt, ...);
 std::atomic<ggml_abort_fn> ggml_abort_target{nullptr};
@@ -334,6 +366,8 @@ std::atomic<ggml_abort_fn> ggml_abort_target{nullptr};
 /// Set by a bind that resolved every whisper entry point. Stored release after
 /// the pointers it speaks for; loaded acquire before they are read.
 std::atomic<bool> g_whisper_available{false};
+/// Set by a bind that resolved every laya_c_* entry point.
+std::atomic<bool> g_laya_available{false};
 
 /// The one exit of a stub called before its entry point was bound. Never
 /// returns: a null function pointer is not something to call through.
@@ -361,6 +395,7 @@ std::atomic<bool> g_whisper_available{false};
 // namespace would take away.
 SKIPPY_SYS_ENTRY_POINTS(SKIPPY_SYS_STUB)
 SKIPPY_SYS_WHISPER_ENTRY_POINTS(SKIPPY_SYS_STUB)
+SKIPPY_SYS_LAYA_ENTRY_POINTS(SKIPPY_SYS_STUB)
 
 extern "C" void ggml_abort(const char* file, int line, const char* fmt, ...) {
     const ggml_abort_fn target = ggml_abort_target.load(std::memory_order_acquire);
@@ -441,6 +476,24 @@ extern "C" bool skippy_sys_bind_dynamic_symbols(const void* (*lookup)(const char
     // Published after the pointers it speaks for; the acquire in
     // skippy_sys_dynamic_whisper_available orders it before their reads.
     g_whisper_available.store(whisper_complete, std::memory_order_release);
+
+#define SKIPPY_SYS_LAYA_RESOLVE(name, result, parameters, arguments)                               \
+    const name##_fn name##_resolved =                                                              \
+        reinterpret_cast<name##_fn>(const_cast<void*>(lookup(#name, ctx)));
+    SKIPPY_SYS_LAYA_ENTRY_POINTS(SKIPPY_SYS_LAYA_RESOLVE)
+
+    std::size_t laya_missing_count = 0;
+#define SKIPPY_SYS_LAYA_NOTE_MISSING(name, result, parameters, arguments)                          \
+    if (name##_resolved == nullptr) {                                                              \
+        ++laya_missing_count;                                                                      \
+    }
+    SKIPPY_SYS_LAYA_ENTRY_POINTS(SKIPPY_SYS_LAYA_NOTE_MISSING)
+    const bool laya_complete = kLayaEntryPointCount != 0 && laya_missing_count == 0;
+
+#define SKIPPY_SYS_LAYA_STORE(name, result, parameters, arguments)                                 \
+    name##_target.store(laya_complete ? name##_resolved : nullptr, std::memory_order_release);
+    SKIPPY_SYS_LAYA_ENTRY_POINTS(SKIPPY_SYS_LAYA_STORE)
+    g_laya_available.store(laya_complete, std::memory_order_release);
     return true;
 }
 
@@ -449,4 +502,9 @@ extern "C" bool skippy_sys_bind_dynamic_symbols(const void* (*lookup)(const char
 /// any of them missing, and in a build that has none.
 extern "C" bool skippy_sys_dynamic_whisper_available() noexcept {
     return g_whisper_available.load(std::memory_order_acquire);
+}
+
+/// Whether the bound runtime exports the Laya C ABI entry points.
+extern "C" bool skippy_sys_dynamic_laya_available() noexcept {
+    return g_laya_available.load(std::memory_order_acquire);
 }

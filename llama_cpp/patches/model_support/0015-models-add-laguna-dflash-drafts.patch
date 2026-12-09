@@ -1,4 +1,4 @@
-From dbad0486ee4b1ef2c5fa3ee5c6f31ebfacf399ec Mon Sep 17 00:00:00 2001
+From 4da38786624b64ad46ba6df367ac51fdab51527d Mon Sep 17 00:00:00 2001
 From: Daniel Winter <danielwinterw@gmail.com>
 Date: Mon, 9 Nov 2026 15:52:17 +1100
 Subject: [PATCH] models: add Laguna DFlash drafts

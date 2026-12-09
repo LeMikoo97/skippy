@@ -1,4 +1,4 @@
-From ad5949bb6ae8a5e12078587bffb52d1d0021e549 Mon Sep 17 00:00:00 2001
+From 12d72add218d3c6d30f2c9912e3b7c701489c7d7 Mon Sep 17 00:00:00 2001
 From: Skippy CI <ci@skippy.local>
 Date: Wed, 25 Nov 2026 13:04:07 +1100
 Subject: [PATCH] skippy: keep the text chat bridge compatible with token-aware

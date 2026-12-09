@@ -1,4 +1,4 @@
-From fc9cea0f543b86882868b3c4b5df7d3f8d63e38a Mon Sep 17 00:00:00 2001
+From 3943f570655e6d2fac5b71f9a274e41d983e112c Mon Sep 17 00:00:00 2001
 From: Jared Wyles <jared.wyles@gmail.com>
 Date: Thu, 12 Nov 2026 15:55:33 +1100
 Subject: [PATCH] tests: check row-list attention over the lists a unified KV

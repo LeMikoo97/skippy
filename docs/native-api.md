@@ -9,7 +9,7 @@ description: Generated reference for the capability-oriented Skippy C ABI.
 
 This reference is generated from the patched llama.cpp public headers. It documents the native C ABI used by Skippy's Rust FFI layer and staged runtime. The ABI is experimental and versioned for lockstep native/Rust builds.
 
-Current generated surface: **19 headers** and **134 exported functions**.
+Current generated surface: **17 headers** and **118 exported functions**.
 
 ## Quick navigation
 
@@ -68,32 +68,9 @@ Current generated surface: **19 headers** and **134 exported functions**.
       </div>
     </section>
     <section class="skippy-api-index__group">
-      <a class="skippy-api-index__group-title" href="#skippy-header-laya-h"><code>laya.h</code><span>6 functions</span></a>
-      <div class="skippy-api-index__functions">
-        <a href="#skippy-fn-skippy-laya-model-open"><code>skippy_laya_model_open</code></a>
-        <a href="#skippy-fn-skippy-laya-model-free"><code>skippy_laya_model_free</code></a>
-        <a href="#skippy-fn-skippy-laya-model-info-v1"><code>skippy_laya_model_info_v1</code></a>
-        <a href="#skippy-fn-skippy-laya-model-memory-v1"><code>skippy_laya_model_memory_v1</code></a>
-        <a href="#skippy-fn-skippy-laya-tokenize"><code>skippy_laya_tokenize</code></a>
-        <a href="#skippy-fn-skippy-laya-read"><code>skippy_laya_read</code></a>
-      </div>
-    </section>
-    <section class="skippy-api-index__group">
       <a class="skippy-api-index__group-title" href="#skippy-header-logprobs-h"><code>logprobs.h</code><span>1 function</span></a>
       <div class="skippy-api-index__functions">
         <a href="#skippy-fn-skippy-session-take-token-logprobs"><code>skippy_session_take_token_logprobs</code></a>
-      </div>
-    </section>
-    <section class="skippy-api-index__group">
-      <a class="skippy-api-index__group-title" href="#skippy-header-model-package-h"><code>model_package.h</code><span>7 functions</span></a>
-      <div class="skippy-api-index__functions">
-        <a href="#skippy-fn-skippy-model-info-open"><code>skippy_model_info_open</code></a>
-        <a href="#skippy-fn-skippy-model-info-free"><code>skippy_model_info_free</code></a>
-        <a href="#skippy-fn-skippy-model-info-tensor-count"><code>skippy_model_info_tensor_count</code></a>
-        <a href="#skippy-fn-skippy-model-info-tensor-at"><code>skippy_model_info_tensor_at</code></a>
-        <a href="#skippy-fn-skippy-write-gguf-metadata-from-parts"><code>skippy_write_gguf_metadata_from_parts</code></a>
-        <a href="#skippy-fn-skippy-write-gguf-from-parts"><code>skippy_write_gguf_from_parts</code></a>
-        <a href="#skippy-fn-skippy-write-gguf-from-parts-consuming"><code>skippy_write_gguf_from_parts_consuming</code></a>
       </div>
     </section>
     <section class="skippy-api-index__group">
@@ -208,11 +185,8 @@ Current generated surface: **19 headers** and **134 exported functions**.
       </div>
     </section>
     <section class="skippy-api-index__group">
-      <a class="skippy-api-index__group-title" href="#skippy-header-tokenization-h"><code>tokenization.h</code><span>6 functions</span></a>
+      <a class="skippy-api-index__group-title" href="#skippy-header-tokenization-h"><code>tokenization.h</code><span>3 functions</span></a>
       <div class="skippy-api-index__functions">
-        <a href="#skippy-fn-skippy-tokenize"><code>skippy_tokenize</code></a>
-        <a href="#skippy-fn-skippy-detokenize"><code>skippy_detokenize</code></a>
-        <a href="#skippy-fn-skippy-token-is-eog"><code>skippy_token_is_eog</code></a>
         <a href="#skippy-fn-skippy-model-native-model"><code>skippy_model_native_model</code></a>
         <a href="#skippy-fn-skippy-apply-chat-template-json"><code>skippy_apply_chat_template_json</code></a>
         <a href="#skippy-fn-skippy-parse-chat-response-json"><code>skippy_parse_chat_response_json</code></a>
@@ -256,9 +230,7 @@ Capability consumers can include a narrower header:
 | `include/skippy/common.h` | ABI versioning, feature discovery, status codes, and errors. Every other public Skippy header depends on this capability boundary. The ABI is intentionally C-compatible so Rust and other native callers do not depend on private llama.cpp C++ layouts. |
 | `include/skippy/events.h` | Versioned callbacks for model-open and runtime lifecycle progress. Event reporters are optional and operation-scoped. A reporter must remain valid until the corresponding model-open call returns. |
 | `include/skippy/execution.h` | Prefill, decode, verification, activation-frame, and batched execution. |
-| `include/skippy/laya.h` | Full-model Laya decision reads (encoder + typed decision head). Laya is non-autoregressive: one forward pass scores every option of every question. It does not load through `skippy_model_open`; it owns its GGUF, tokenizer, and execution context, which runs on the CPU backend or on a device the caller names, with CPU fallback. Callers build the per-question token sequences (see `skippy_laya_tokenize`) and read raw scorer and action-head logits back; temperature and softmax stay on the caller side. |
 | `include/skippy/logprobs.h` | Per-token log-probabilities recorded while sampling, for OpenAI-style logprobs. A decode call whose sampling config sets SKIPPY_SAMPLING_FLAG_LOGPROBS records, for every token it samples, the token's log-probability and the most likely alternatives. The distribution is the model's raw one: softmax of the logits at temperature 1, before penalties, truncation or temperature, which is what OpenAI-compatible clients and output verifiers compare against. |
-| `include/skippy/model_package.h` | Inspects GGUF tensors and writes metadata and multi-part packages. |
 | `include/skippy/receipts.h` | Recording and replay for verifiable inference receipts. A receipt commits, for every layer a stage runs, to the residual stream entering the layer and to the values entering and leaving its token-mixing regions (attention, recurrent state updates), with KV-cache rows as stored. Which ops mix tokens is decided per ggml op from the built graph; a graph with an op outside that table, or one that breaks a receipt guard, is reported as unreceiptable with the reason (docs/design/RECEIPTS_GLUE.md). While serving, the recorder reports each ubatch: its geometry (tokens, sequences, positions, output rows, KV cells, n_kv), the stage input rows, and the committed tensors of every layer. It also reports every KV-cache operation that changes which cells a sequence holds. To open a challenge, the caller replays the recorded ubatches of one sequence in a scratch context of the same model. Other sequences' columns are replaced by dummy columns at the recorded cells, and the recorded cells and n_kv are forced, so the challenged sequence computes bit for bit what it computed while serving. The replay also reports the inputs and outputs of every weight matmul of the challenged layer. An auditor checks the glue between those values by evaluating the layer itself: skippy_model_eval_receipt_glue() computes one layer on opened values, with every weight matmul and token-mixing output replaced by the opened value. |
 | `include/skippy/runtime.h` | Model loading, session lifecycle, and llama.cpp context access. |
 | `include/skippy/sampling.h` | Sampling parameters shared by single-token and batched decode calls. |
@@ -718,96 +690,6 @@ LLAMA_API enum skippy_status skippy_session_copy_output_activation_frame(
 
 <a class="skippy-api-backlink" href="#skippy-function-index">↩ Back to function index</a>
 
-<a id="skippy-header-laya-h"></a>
-### `laya.h`
-
-<a id="skippy-fn-skippy-laya-model-open"></a>
-#### `skippy_laya_model_open`
-
-Opens a Laya GGUF with its own loader; not a `skippy_model`. `device` selects where the weights live: NULL or "" is the CPU backend, "auto" is the first GPU device when one exists, and any other value names a ggml backend device such as "CUDA0" or "MTL0". On a GPU the CPU backend stays behind it for any unsupported op. `n_threads` sizes the CPU backend. Fails with SKIPPY_STATUS_MODEL_ERROR when the GGUF declares a `laya.max_len` above SKIPPY_LAYA_MAX_SEQUENCE_TOKENS or a head budget larger than it.
-
-```cpp
-LLAMA_API enum skippy_status skippy_laya_model_open(
-         const char * model_path,
-        int32_t n_threads,
-        const char * device,
-        struct skippy_laya_model ** out_model,
-        struct skippy_error ** out_error);
-```
-
-<a id="skippy-fn-skippy-laya-model-free"></a>
-#### `skippy_laya_model_free`
-
-Releases a model returned by `skippy_laya_model_open`.
-
-```cpp
-LLAMA_API void skippy_laya_model_free(
-        struct skippy_laya_model * model);
-```
-
-<a id="skippy-fn-skippy-laya-model-info-v1"></a>
-#### `skippy_laya_model_info_v1`
-
-Reports the model's sequence budgets, special tokens, and temperatures. `out_info` must be initialized with its `struct_size` and `abi_version`.
-
-```cpp
-LLAMA_API enum skippy_status skippy_laya_model_info_v1(
-         const struct skippy_laya_model * model,
-        struct skippy_laya_info_v1 * out_info,
-        struct skippy_error ** out_error);
-```
-
-<a id="skippy-fn-skippy-laya-model-memory-v1"></a>
-#### `skippy_laya_model_memory_v1`
-
-Measures the model's memory at its largest read. The first call runs one read of a full `max_len`-token sequence, so the scheduler reserves the buffers the biggest pass needs, then reports them with the weight buffer. `out_info` must be initialized with its `struct_size` and `abi_version`.
-
-```cpp
-LLAMA_API enum skippy_status skippy_laya_model_memory_v1(
-         struct skippy_laya_model * model,
-        struct skippy_laya_memory_v1 * out_info,
-        struct skippy_error ** out_error);
-```
-
-<a id="skippy-fn-skippy-laya-tokenize"></a>
-#### `skippy_laya_tokenize`
-
-Tokenizes UTF-8 text with the model's own Metaspace + BPE tokenizer. No special tokens are added. Returns SKIPPY_STATUS_BUFFER_TOO_SMALL with `out_token_count` set to the required length when `capacity` is short.
-
-```cpp
-LLAMA_API enum skippy_status skippy_laya_tokenize(
-         const struct skippy_laya_model * model,
-        const char * text,
-        size_t text_len,
-        int32_t * out_tokens,
-        size_t capacity,
-        size_t * out_token_count,
-        struct skippy_error ** out_error);
-```
-
-<a id="skippy-fn-skippy-laya-read"></a>
-#### `skippy_laya_read`
-
-Scores every question's options in one packed forward pass. `marker_positions` are sequence-local token indices. Outputs are row-major per sequence: `out_logits` holds `sequence_count * max_markers` scorer logits (unused markers are 0) and `out_act_logits` holds `sequence_count * n_act` action-head logits. Calls are serialized per model. Sequences are packed into passes of at most `max_len` tokens (see `skippy_laya_model_info_v1`), which open caps at SKIPPY_LAYA_MAX_SEQUENCE_TOKENS, so a pass's attention masks are bounded by the model's own sequence budget.
-
-```cpp
-LLAMA_API enum skippy_status skippy_laya_read(
-         struct skippy_laya_model * model,
-        const int32_t * tokens,
-        size_t token_count,
-        const int32_t * marker_positions,
-        size_t marker_count,
-        const struct skippy_laya_sequence * sequences,
-        size_t sequence_count,
-        float * out_logits,
-        size_t logits_capacity,
-        float * out_act_logits,
-        size_t act_logits_capacity,
-        struct skippy_error ** out_error);
-```
-
-<a class="skippy-api-backlink" href="#skippy-function-index">↩ Back to function index</a>
-
 <a id="skippy-header-logprobs-h"></a>
 ### `logprobs.h`
 
@@ -822,98 +704,6 @@ LLAMA_API enum skippy_status skippy_session_take_token_logprobs(
         struct skippy_token_logprobs * out_entries,
         size_t capacity,
         size_t * out_count,
-        struct skippy_error ** out_error);
-```
-
-<a class="skippy-api-backlink" href="#skippy-function-index">↩ Back to function index</a>
-
-<a id="skippy-header-model-package-h"></a>
-### `model_package.h`
-
-<a id="skippy-fn-skippy-model-info-open"></a>
-#### `skippy_model_info_open`
-
-Opens a model for tensor-level inspection without creating a runtime.
-
-```cpp
-LLAMA_API enum skippy_status skippy_model_info_open(
-         const char * path,
-        struct skippy_model_info ** out_info,
-        struct skippy_error ** out_error);
-```
-
-<a id="skippy-fn-skippy-model-info-free"></a>
-#### `skippy_model_info_free`
-
-Releases model-introspection state.
-
-```cpp
-LLAMA_API enum skippy_status skippy_model_info_free(
-         struct skippy_model_info * info,
-        struct skippy_error ** out_error);
-```
-
-<a id="skippy-fn-skippy-model-info-tensor-count"></a>
-#### `skippy_model_info_tensor_count`
-
-Returns the number of tensors visible to model introspection.
-
-```cpp
-LLAMA_API enum skippy_status skippy_model_info_tensor_count(
-         struct skippy_model_info * info,
-        size_t * out_count,
-        struct skippy_error ** out_error);
-```
-
-<a id="skippy-fn-skippy-model-info-tensor-at"></a>
-#### `skippy_model_info_tensor_at`
-
-Copies one tensor's metadata into `out_tensor`.
-
-```cpp
-LLAMA_API enum skippy_status skippy_model_info_tensor_at(
-         struct skippy_model_info * info,
-        size_t index,
-        struct skippy_tensor_info * out_tensor,
-        struct skippy_error ** out_error);
-```
-
-<a id="skippy-fn-skippy-write-gguf-metadata-from-parts"></a>
-#### `skippy_write_gguf_metadata_from_parts`
-
-Writes complete GGUF model metadata and tensor descriptors without payload bytes.
-
-```cpp
-LLAMA_API enum skippy_status skippy_write_gguf_metadata_from_parts(
-         const char * const * input_paths,
-        size_t input_count,
-        const char * output_path,
-        struct skippy_error ** out_error);
-```
-
-<a id="skippy-fn-skippy-write-gguf-from-parts"></a>
-#### `skippy_write_gguf_from_parts`
-
-Composes ordered GGUF parts into one output GGUF file.
-
-```cpp
-LLAMA_API enum skippy_status skippy_write_gguf_from_parts(
-         const char * const * input_paths,
-        size_t input_count,
-        const char * output_path,
-        struct skippy_error ** out_error);
-```
-
-<a id="skippy-fn-skippy-write-gguf-from-parts-consuming"></a>
-#### `skippy_write_gguf_from_parts_consuming`
-
-Materialize a GGUF while consuming scratch input parts. Each input is unlinked after its last selected tensor is copied. If the operation fails, earlier inputs may already be deleted and the output may be incomplete; later inputs remain available. Use only with disposable staging parts, never published package files that must survive.
-
-```cpp
-LLAMA_API enum skippy_status skippy_write_gguf_from_parts_consuming(
-         const char * const * input_paths,
-        size_t input_count,
-        const char * output_path,
         struct skippy_error ** out_error);
 ```
 
@@ -2026,51 +1816,6 @@ LLAMA_API enum skippy_status skippy_system_one_read(
 <a id="skippy-header-tokenization-h"></a>
 ### `tokenization.h`
 
-<a id="skippy-fn-skippy-tokenize"></a>
-#### `skippy_tokenize`
-
-Converts UTF-8 text into model tokens.
-
-```cpp
-LLAMA_API enum skippy_status skippy_tokenize(
-         struct skippy_model * model,
-        const char * text,
-        bool add_special,
-        llama_token * output_tokens,
-        size_t output_token_capacity,
-        size_t * out_token_count,
-        struct skippy_error ** out_error);
-```
-
-<a id="skippy-fn-skippy-detokenize"></a>
-#### `skippy_detokenize`
-
-Converts model tokens into UTF-8 text.
-
-```cpp
-LLAMA_API enum skippy_status skippy_detokenize(
-         struct skippy_model * model,
-        const llama_token * tokens,
-        size_t token_count,
-        char * output_text,
-        size_t output_text_capacity,
-        size_t * out_text_bytes,
-        struct skippy_error ** out_error);
-```
-
-<a id="skippy-fn-skippy-token-is-eog"></a>
-#### `skippy_token_is_eog`
-
-Reports whether a token is an end-of-generation token for the model.
-
-```cpp
-LLAMA_API enum skippy_status skippy_token_is_eog(
-         struct skippy_model * model,
-        llama_token token,
-        bool * out_is_eog,
-        struct skippy_error ** out_error);
-```
-
 <a id="skippy-fn-skippy-model-native-model"></a>
 #### `skippy_model_native_model`
 
@@ -2235,12 +1980,10 @@ LLAMA_API enum skippy_status skippy_session_encode_prompt(
 The headers also define the following enums, structs, opaque handles, and ABI constants:
 
 - `activation.h`: `skippy_activation_part_desc`, `skippy_activation_boundary_desc`, `skippy_activation_desc`, `SKIPPY_ACTIVATION_FRAME_VERSION = 2`, `SKIPPY_ACTIVATION_BOUNDARY_DESC_VERSION = 2`, `SKIPPY_ACTIVATION_IDENTITY_BYTES = 32`, `SKIPPY_ACTIVATION_MAX_DIMS = 4`, `SKIPPY_ACTIVATION_MAX_PARTS = 16`, `SKIPPY_ACTIVATION_PART_OPTIONAL = (UINT32_C(1) << 0)`
-- `common.h`: `skippy_feature`, `skippy_status`, `skippy_error`, `skippy_abi_version`, `SKIPPY_ABI_VERSION_MAJOR = 0`, `SKIPPY_ABI_VERSION_MINOR = 1`, `SKIPPY_ABI_VERSION_PATCH = 91`, `SKIPPY_FEATURE_RUNTIME_EVENT_REPORTER = ((uint64_t)1 << 31)`, `SKIPPY_FEATURE_MODEL_LOAD_EVENTS_V2 = ((uint64_t)1 << 32)`, `SKIPPY_FEATURE_KV_EVENTS = ((uint64_t)1 << 33)`, `SKIPPY_FEATURE_DEVICE_EVENTS = ((uint64_t)1 << 34)`, `SKIPPY_FEATURE_DIAGNOSTIC_EVENTS = ((uint64_t)1 << 35)`, `SKIPPY_FEATURE_NATIVE_TRACING = (UINT64_C(1) << 43)`, `SKIPPY_FEATURE_UNLOAD_EVENTS = ((uint64_t)1 << 36)`, `SKIPPY_FEATURE_NON_CHAT_WORKLOADS = ((uint64_t)1 << 37)`, `SKIPPY_FEATURE_SYSTEM_ONE = ((uint64_t)1 << 38)`, `SKIPPY_FEATURE_CACHEGEN_KV_PAGE = (UINT64_C(1) << 39)`, `SKIPPY_FEATURE_LAYA_DECISIONS = (UINT64_C(1) << 40)`
+- `common.h`: `skippy_feature`, `skippy_status`, `skippy_error`, `skippy_abi_version`, `SKIPPY_ABI_VERSION_MAJOR = 0`, `SKIPPY_ABI_VERSION_MINOR = 1`, `SKIPPY_ABI_VERSION_PATCH = 91`, `SKIPPY_FEATURE_RUNTIME_EVENT_REPORTER = ((uint64_t)1 << 31)`, `SKIPPY_FEATURE_MODEL_LOAD_EVENTS_V2 = ((uint64_t)1 << 32)`, `SKIPPY_FEATURE_KV_EVENTS = ((uint64_t)1 << 33)`, `SKIPPY_FEATURE_DEVICE_EVENTS = ((uint64_t)1 << 34)`, `SKIPPY_FEATURE_DIAGNOSTIC_EVENTS = ((uint64_t)1 << 35)`, `SKIPPY_FEATURE_NATIVE_TRACING = (UINT64_C(1) << 43)`, `SKIPPY_FEATURE_UNLOAD_EVENTS = ((uint64_t)1 << 36)`, `SKIPPY_FEATURE_NON_CHAT_WORKLOADS = ((uint64_t)1 << 37)`, `SKIPPY_FEATURE_SYSTEM_ONE = ((uint64_t)1 << 38)`, `SKIPPY_FEATURE_CACHEGEN_KV_PAGE = (UINT64_C(1) << 39)`
 - `events.h`: `skippy_runtime_event_v1`, `skippy_runtime_event_reporter_v1`, `SKIPPY_RUNTIME_EVENT_V1_ABI_VERSION = 1`
 - `execution.h`: `skippy_token_score_request`, `skippy_iteration_request`
-- `laya.h`: `skippy_laya_model`, `skippy_laya_qtype`, `skippy_laya_info_v1`, `skippy_laya_memory_v1`, `skippy_laya_sequence`, `SKIPPY_LAYA_INFO_V1_ABI_VERSION = 1`, `SKIPPY_LAYA_QTYPE_COUNT = 3`, `SKIPPY_LAYA_MEMORY_V1_ABI_VERSION = 1`, `SKIPPY_LAYA_MAX_SEQUENCE_TOKENS = 4096`
 - `logprobs.h`: `skippy_logprob_entry`, `skippy_token_logprobs`, `SKIPPY_MAX_TOP_LOGPROBS = 20`
-- `model_package.h`: `skippy_tensor_role`, `skippy_model_info`, `skippy_tensor_info`
 - `receipts.h`: `skippy_receipt_tensor_kind`, `skippy_receipt_tensor_flag`, `skippy_receipt_tensor`, `skippy_receipt_attention_window_kind`, `skippy_receipt_attention`, `skippy_receipt_ubatch`, `skippy_receipt_memory_op`, `skippy_receipt_memory_event`, `skippy_receipt_replay_kind`, `skippy_receipt_replay_step`, `skippy_receipt_anchor`, `skippy_receipt_glue_value`, `skippy_receipt_glue_request`
 - `runtime.h`: `skippy_load_mode`, `skippy_mtp_source`, `skippy_model`, `skippy_session`, `skippy_activation_boundary_desc`, `skippy_runtime_config`, `SKIPPY_GLM_DSA_POLICY_PROFILE_NONE = 0`, `SKIPPY_GLM_DSA_POLICY_PROFILE_V1 = 1`, `SKIPPY_GLM_DSA_POLICY_DIRECT_SPARSE_ATTN = (UINT32_C(1) << 0)`, `SKIPPY_GLM_DSA_POLICY_DIRECT_SPARSE_PREFILL = (UINT32_C(1) << 1)`, `SKIPPY_GLM_DSA_POLICY_DISABLE_COMPACT_FLASH_ATTN = (UINT32_C(1) << 2)`, `SKIPPY_GLM_DSA_POLICY_UNPROVEN_LARGE_DIRECT_SPARSE_PREFILL = (UINT32_C(1) << 3)`, `SKIPPY_TRISTATE_AUTO = (-1)`, `SKIPPY_TRISTATE_FALSE = (0)`, `SKIPPY_TRISTATE_TRUE = (1)`
 - `sampling.h`: `skippy_sampler_type`, `skippy_sampling_config`, `SKIPPY_MAX_LOGIT_BIAS = 256`, `SKIPPY_MAX_SAMPLERS = 16`, `SKIPPY_MAX_DRY_SEQUENCE_BREAKERS = 8`, `SKIPPY_MAX_DRY_SEQUENCE_BREAKER_BYTES = 16`, `SKIPPY_SAMPLING_FLAG_ENABLED = (1u << 0)`, `SKIPPY_SAMPLING_FLAG_IGNORE_EOS = (1u << 1)`, `SKIPPY_SAMPLING_FLAG_LOGPROBS = (1u << 2)`, `SKIPPY_SAMPLING_FLAG_INDEXED_DRAW = (1u << 3)`

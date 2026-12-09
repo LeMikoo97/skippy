@@ -1,4 +1,4 @@
-From 49205b58f0f10cb9d1da3223ebeda8ad16a8c868 Mon Sep 17 00:00:00 2001
+From 958a8afa5a2e45528144bc346bd9d0ca5e8c2299 Mon Sep 17 00:00:00 2001
 From: Skippy CI <ci@skippy.local>
 Date: Wed, 25 Nov 2026 13:13:03 +1100
 Subject: [PATCH] test: retain CacheGen fixture parameters through cache

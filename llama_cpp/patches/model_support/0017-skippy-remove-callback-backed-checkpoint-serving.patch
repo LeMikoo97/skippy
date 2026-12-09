@@ -1,4 +1,4 @@
-From 61890250f99b59083de070f2f978648db7fdd05b Mon Sep 17 00:00:00 2001
+From c467247cea61d44684f68e095e54f8248c9c90dd Mon Sep 17 00:00:00 2001
 From: Skippy <build@skippy.local>
 Date: Fri, 20 Nov 2026 16:34:51 +1100
 Subject: [PATCH] skippy: remove callback-backed checkpoint serving
@@ -18,7 +18,7 @@ Subject: [PATCH] skippy: remove callback-backed checkpoint serving
  delete mode 100644 src/skippy/model_source.cpp
 
 diff --git a/include/skippy.h b/include/skippy.h
-index 282ff9d9225f96f0e66de57cebb6b9b39f474614..f976a840454148a89e43d5dc4b389ac8db1d533d 100644
+index ab9c53fe2c1bd217145c1a1b58ac907a9097f8a4..b3c3353a6b7aa167b14ae8863e7526495b037d88 100644
 --- a/include/skippy.h
 +++ b/include/skippy.h
 @@ -14,7 +14,6 @@
@@ -30,7 +30,7 @@ index 282ff9d9225f96f0e66de57cebb6b9b39f474614..f976a840454148a89e43d5dc4b389ac8
  #include "skippy/activation.h"
  #include "skippy/sampling.h"
 diff --git a/include/skippy/common.h b/include/skippy/common.h
-index 25f124ba8c9a1b1b85e800feda6922269bfb6f28..8c67f5cd3f75b5328d2b2f9c238fcd6f45b90afe 100644
+index 4a1ec630ad2786ab903772949452727dd2a685d5..5723e46a80be5c76321c16a9cec3cef6db5ac3da 100644
 --- a/include/skippy/common.h
 +++ b/include/skippy/common.h
 @@ -46,7 +46,7 @@ extern "C" {
@@ -142,7 +142,7 @@ index 5d77f4804b3a34f9ccb7057d82846060c587ef37..00000000000000000000000000000000
 -
 -#endif // SKIPPY_MODEL_SOURCE_H
 diff --git a/src/CMakeLists.txt b/src/CMakeLists.txt
-index 6d6f3fc57fb3cd9f720ccec9443467f0df54c9bb..87cf9b9d582f2e563351e34208acebe7a2ce2e1c 100644
+index c44f51594f0b2f902c2495e17c768947e70cdd95..8a7061c3773e3b19471963a6bca72fec037a6ae0 100644
 --- a/src/CMakeLists.txt
 +++ b/src/CMakeLists.txt
 @@ -56,7 +56,6 @@ add_library(llama
@@ -198,7 +198,7 @@ index bad9730ba0830c202cce3eb77225131aa8db4812..8fee4d61bdaf2157eec97eb0397cf77d
          const char * path_model,
          struct llama_model_params params) {
 diff --git a/src/skippy/abi.cpp b/src/skippy/abi.cpp
-index bce6251184f529def3f8215b3f711e2c096cf6a7..de8183abbb432519a1962b4cc4f53983873b92d1 100644
+index 95a845de0d09b3e36643c8612c0746c9e4ac1063..63ff71b5ad9b3a47eae2c75713ff55902e5e66d6 100644
 --- a/src/skippy/abi.cpp
 +++ b/src/skippy/abi.cpp
 @@ -38,7 +38,6 @@ uint64_t skippy_abi_features(void) {

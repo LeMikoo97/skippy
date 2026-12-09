@@ -1,4 +1,4 @@
-From 481d210cd4e86058bc8b8d0086e3793573603b15 Mon Sep 17 00:00:00 2001
+From 9d04758c7ab1d2ef72a6f0397d2d47248351bd54 Mon Sep 17 00:00:00 2001
 From: Jared Wyles <jared.wyles@gmail.com>
 Date: Sun, 8 Nov 2026 20:18:33 +1100
 Subject: [PATCH] llama: zero KV pool cells as the high-water mark advances,

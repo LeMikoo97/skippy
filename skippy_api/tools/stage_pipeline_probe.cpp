@@ -18,17 +18,22 @@
 
 #include "llama/model_inventory.h"
 #include "llama/stage_planner.h"
+#include "llama/vocab.h"
 #include "probe_arguments.h"
 #include "stage_load.h"
 
 #include "skippy.h"
 
+#include <algorithm>
 #include <chrono>
 #include <cstdint>
 #include <cstring>
 #include <iostream>
+#include <iterator>
 #include <numeric>
+#include <ranges>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -258,20 +263,15 @@ std::expected<void, std::string> verify_boundary(skippy::llama::StagePlanner& pl
 
 std::expected<std::vector<llama_token>, std::string> tokenize(skippy_model* model,
                                                               const std::string& text) {
-    std::vector<llama_token> tokens(512);
-    std::size_t count = 0;
-    skippy_error* error = nullptr;
-    auto status =
-        skippy_tokenize(model, text.c_str(), true, tokens.data(), tokens.size(), &count, &error);
-    if (status == SKIPPY_STATUS_BUFFER_TOO_SMALL) {
-        if (error != nullptr) skippy_error_free(error);
-        error = nullptr;
-        tokens.resize(count);
-        status = skippy_tokenize(model, text.c_str(), true, tokens.data(), tokens.size(), &count,
-                                 &error);
-    }
-    if (status != SKIPPY_STATUS_OK) return std::unexpected(message_of(status, error));
-    tokens.resize(count);
+    constexpr std::size_t kMaxProbeTokens = 65536;
+    auto result = skippy::llama::vocab_tokenize_bounded(skippy_model_llama_model(model), text, true,
+                                                        kMaxProbeTokens);
+    if (!result) return std::unexpected(result.error().message);
+    if (!*result) return std::unexpected("prompt exceeded max probe token limit");
+    std::vector<llama_token> tokens;
+    tokens.reserve((**result).size());
+    std::ranges::transform(**result, std::back_inserter(tokens),
+                           [](skippy::Token token) { return std::to_underlying(token); });
     return tokens;
 }
 

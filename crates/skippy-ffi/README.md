@@ -193,7 +193,6 @@ Opaque handles are caller-owned after successful creation:
 | --- | --- | --- |
 | `skippy_model` | `skippy_model_open` | `skippy_model_free` |
 | `skippy_session` | `skippy_session_create` | `skippy_session_free` |
-| `skippy_model_info` | `skippy_model_info_open` | `skippy_model_info_free` |
 | `skippy_stage_planner` | `skippy_stage_planner_create_v1` | `skippy_stage_planner_free` |
 | `skippy_stage_plan` | `skippy_stage_planner_realize_v1` | `skippy_stage_plan_free` |
 
@@ -237,7 +236,7 @@ read it directly:
 | `RUNTIME_SLICE` | `1 << 0` | Runtime layer-range execution via `RuntimeConfig` and execution calls |
 | `LAYER_PACKAGE` | `1 << 1` | Layer-package load mode |
 | `ARTIFACT_SLICE` | `1 << 2` | Artifact-slice load mode |
-| `MODEL_INTROSPECTION` | `1 << 3` | `skippy_model_info_*` tensor metadata calls |
+| `MODEL_INTROSPECTION` | `1 << 3` | Reserved legacy model introspection feature bit (migrated to `skippy-api-rs`) |
 | `TOKENIZE_DETOKENIZE` | `1 << 6` | Tokenization, detokenization, EOG checks |
 | `ACTIVATION_FRAME` | `1 << 7` | Descriptor-plus-payload execution calls |
 | `SESSION_RESET` | `1 << 9` | `skippy_session_reset` |
@@ -356,18 +355,5 @@ hook currently bound by this crate.
 
 | Function | Purpose |
 | --- | --- |
-| `skippy_tokenize` | Tokenizes text with optional special-token insertion. |
-| `skippy_detokenize` | Converts token IDs back to text bytes. |
-| `skippy_token_is_eog` | Reports whether a token is an end-of-generation token. |
 | `skippy_apply_chat_template_json` | Applies llama.cpp's OpenAI-compatible chat template path from JSON messages, tools, and tool-choice metadata, returning the prompt plus parser metadata. |
 | `skippy_parse_chat_response_json` | Parses generated assistant text with llama.cpp's chat parser and returns an OpenAI-compatible assistant message JSON object, including tool calls when emitted by the model. |
-
-### Model introspection and package composition
-
-| Function | Purpose |
-| --- | --- |
-| `skippy_model_info_open` | Opens model metadata without creating an execution session. |
-| `skippy_model_info_free` | Releases model metadata. |
-| `skippy_model_info_tensor_count` | Returns the number of tensors visible through model metadata. |
-| `skippy_model_info_tensor_at` | Returns tensor metadata for one index. |
-| `skippy_write_gguf_from_parts` | Composes multiple GGUF parts into one materialized package. |

@@ -40,10 +40,6 @@ pub const SKIPPY_NATIVE_MTP_MAX_DRAFT_TOKENS: u32 = 8;
 pub const SKIPPY_CACHEGEN_RECORD_V1_ABI_VERSION: u32 = 1;
 pub const SKIPPY_MAX_TOP_LOGPROBS: u32 = 20;
 pub const SKIPPY_WORKLOAD_INFO_V1_ABI_VERSION: u32 = 1;
-pub const SKIPPY_LAYA_INFO_V1_ABI_VERSION: u32 = 1;
-pub const SKIPPY_LAYA_QTYPE_COUNT: u32 = 3;
-pub const SKIPPY_LAYA_MEMORY_V1_ABI_VERSION: u32 = 1;
-pub const SKIPPY_LAYA_MAX_SEQUENCE_TOKENS: u32 = 4096;
 #[repr(C)]
 #[derive(Debug, Copy, Clone)]
 pub struct llama_model {
@@ -1646,39 +1642,6 @@ unsafe extern "C" {
     ) -> skippy_status;
 }
 unsafe extern "C" {
-    #[doc = " @brief Converts UTF-8 text into model tokens."]
-    pub fn skippy_tokenize(
-        model: *mut skippy_model,
-        text: *const ::std::os::raw::c_char,
-        add_special: bool,
-        output_tokens: *mut llama_token,
-        output_token_capacity: usize,
-        out_token_count: *mut usize,
-        out_error: *mut *mut skippy_error,
-    ) -> skippy_status;
-}
-unsafe extern "C" {
-    #[doc = " @brief Converts model tokens into UTF-8 text."]
-    pub fn skippy_detokenize(
-        model: *mut skippy_model,
-        tokens: *const llama_token,
-        token_count: usize,
-        output_text: *mut ::std::os::raw::c_char,
-        output_text_capacity: usize,
-        out_text_bytes: *mut usize,
-        out_error: *mut *mut skippy_error,
-    ) -> skippy_status;
-}
-unsafe extern "C" {
-    #[doc = " @brief Reports whether a token is an end-of-generation token for the model."]
-    pub fn skippy_token_is_eog(
-        model: *mut skippy_model,
-        token: llama_token,
-        out_is_eog: *mut bool,
-        out_error: *mut *mut skippy_error,
-    ) -> skippy_status;
-}
-unsafe extern "C" {
     #[doc = " @brief Exposes the underlying llama model for native integrations."]
     pub fn skippy_model_native_model(model: *const skippy_model) -> *const llama_model;
 }
@@ -1718,92 +1681,6 @@ unsafe extern "C" {
         output_message_json: *mut ::std::os::raw::c_char,
         output_message_json_capacity: usize,
         out_message_json_bytes: *mut usize,
-        out_error: *mut *mut skippy_error,
-    ) -> skippy_status;
-}
-#[repr(u32)]
-#[derive(Debug, Copy, Clone, Hash, PartialEq, Eq)]
-pub enum skippy_tensor_role {
-    Unknown = 0,
-    Metadata = 1,
-    Tokenizer = 2,
-    Embedding = 3,
-    Layer = 4,
-    FinalNorm = 5,
-    Output = 6,
-}
-#[repr(C)]
-#[derive(Debug, Copy, Clone)]
-pub struct skippy_model_info {
-    _unused: [u8; 0],
-}
-#[doc = " @brief Metadata for one tensor discovered in a GGUF model."]
-#[repr(C)]
-#[derive(Debug, Copy, Clone, PartialEq)]
-pub struct skippy_tensor_info {
-    pub name: *const ::std::os::raw::c_char,
-    pub layer_index: i32,
-    pub role: skippy_tensor_role,
-    pub ggml_type: u32,
-    pub byte_size: u64,
-    pub element_count: u64,
-}
-unsafe extern "C" {
-    #[doc = " @brief Opens a model for tensor-level inspection without creating a runtime."]
-    pub fn skippy_model_info_open(
-        path: *const ::std::os::raw::c_char,
-        out_info: *mut *mut skippy_model_info,
-        out_error: *mut *mut skippy_error,
-    ) -> skippy_status;
-}
-unsafe extern "C" {
-    #[doc = " @brief Releases model-introspection state."]
-    pub fn skippy_model_info_free(
-        info: *mut skippy_model_info,
-        out_error: *mut *mut skippy_error,
-    ) -> skippy_status;
-}
-unsafe extern "C" {
-    #[doc = " @brief Returns the number of tensors visible to model introspection."]
-    pub fn skippy_model_info_tensor_count(
-        info: *mut skippy_model_info,
-        out_count: *mut usize,
-        out_error: *mut *mut skippy_error,
-    ) -> skippy_status;
-}
-unsafe extern "C" {
-    #[doc = " @brief Copies one tensor's metadata into `out_tensor`."]
-    pub fn skippy_model_info_tensor_at(
-        info: *mut skippy_model_info,
-        index: usize,
-        out_tensor: *mut skippy_tensor_info,
-        out_error: *mut *mut skippy_error,
-    ) -> skippy_status;
-}
-unsafe extern "C" {
-    #[doc = " @brief Writes complete GGUF model metadata and tensor descriptors without payload bytes."]
-    pub fn skippy_write_gguf_metadata_from_parts(
-        input_paths: *const *const ::std::os::raw::c_char,
-        input_count: usize,
-        output_path: *const ::std::os::raw::c_char,
-        out_error: *mut *mut skippy_error,
-    ) -> skippy_status;
-}
-unsafe extern "C" {
-    #[doc = " @brief Composes ordered GGUF parts into one output GGUF file."]
-    pub fn skippy_write_gguf_from_parts(
-        input_paths: *const *const ::std::os::raw::c_char,
-        input_count: usize,
-        output_path: *const ::std::os::raw::c_char,
-        out_error: *mut *mut skippy_error,
-    ) -> skippy_status;
-}
-unsafe extern "C" {
-    #[doc = " @brief Materialize a GGUF while consuming scratch input parts.\n\n Each input is unlinked after its last selected tensor is copied. If the\n operation fails, earlier inputs may already be deleted and the output may be\n incomplete; later inputs remain available. Use only with disposable staging\n parts, never published package files that must survive."]
-    pub fn skippy_write_gguf_from_parts_consuming(
-        input_paths: *const *const ::std::os::raw::c_char,
-        input_count: usize,
-        output_path: *const ::std::os::raw::c_char,
         out_error: *mut *mut skippy_error,
     ) -> skippy_status;
 }
@@ -2435,130 +2312,6 @@ unsafe extern "C" {
         out_error: *mut *mut skippy_error,
     ) -> skippy_status;
 }
-#[repr(C)]
-#[derive(Debug, Copy, Clone)]
-pub struct skippy_laya_model {
-    _unused: [u8; 0],
-}
-#[repr(u32)]
-#[doc = " @brief Question types, in the order the decision head was trained with."]
-#[derive(Debug, Copy, Clone, Hash, PartialEq, Eq)]
-pub enum skippy_laya_qtype {
-    Choice = 0,
-    Score = 1,
-    Noul = 2,
-}
-#[doc = " @brief Sequence budgets, special tokens, and temperatures of an opened Laya model."]
-#[repr(C)]
-#[derive(Debug, Copy, Clone, PartialEq)]
-pub struct skippy_laya_info_v1 {
-    pub struct_size: u32,
-    pub abi_version: u32,
-    #[doc = "< maximum tokens per question sequence"]
-    pub max_len: i32,
-    #[doc = "< token budget for the head and options region"]
-    pub head_max_len: i32,
-    #[doc = "< maximum options per question"]
-    pub max_markers: i32,
-    #[doc = "< action-head classes"]
-    pub n_act: i32,
-    pub cls_token_id: i32,
-    pub sep_token_id: i32,
-    pub mask_token_id: i32,
-    pub n_embd: i32,
-    pub n_layer: i32,
-    pub parameter_count: i64,
-    #[doc = " Per-qtype temperature from the GGUF; 0 when absent."]
-    pub temperature: [f32; 3usize],
-}
-#[doc = " @brief Measured memory of an opened Laya model."]
-#[repr(C)]
-#[derive(Debug, Copy, Clone, PartialEq)]
-pub struct skippy_laya_memory_v1 {
-    pub struct_size: u32,
-    pub abi_version: u32,
-    #[doc = "< the weight buffer"]
-    pub weights_bytes: u64,
-    #[doc = "< scheduler buffers after a full-length read"]
-    pub compute_bytes: u64,
-    #[doc = "< host-side attention masks one full pass builds"]
-    pub host_scratch_bytes: u64,
-    #[doc = "< weights live on a non-CPU device"]
-    pub on_accelerator: bool,
-}
-#[doc = " @brief One question sequence inside a packed read."]
-#[repr(C)]
-#[derive(Debug, Copy, Clone, PartialEq)]
-pub struct skippy_laya_sequence {
-    #[doc = "< first token in the packed token array"]
-    pub token_offset: usize,
-    pub token_count: usize,
-    #[doc = "< `enum skippy_laya_qtype`"]
-    pub qtype: i32,
-    #[doc = "< first marker in the packed marker array"]
-    pub marker_offset: usize,
-    #[doc = "< 1..max_markers option markers"]
-    pub marker_count: usize,
-}
-unsafe extern "C" {
-    #[doc = " @brief Opens a Laya GGUF with its own loader; not a `skippy_model`.\n\n `device` selects where the weights live: NULL or \"\" is the CPU backend,\n \"auto\" is the first GPU device when one exists, and any other value names a\n ggml backend device such as \"CUDA0\" or \"MTL0\". On a GPU the CPU backend\n stays behind it for any unsupported op. `n_threads` sizes the CPU backend.\n Fails\n with SKIPPY_STATUS_MODEL_ERROR when the GGUF declares a `laya.max_len` above\n SKIPPY_LAYA_MAX_SEQUENCE_TOKENS or a head budget larger than it."]
-    pub fn skippy_laya_model_open(
-        model_path: *const ::std::os::raw::c_char,
-        n_threads: i32,
-        device: *const ::std::os::raw::c_char,
-        out_model: *mut *mut skippy_laya_model,
-        out_error: *mut *mut skippy_error,
-    ) -> skippy_status;
-}
-unsafe extern "C" {
-    #[doc = " @brief Releases a model returned by `skippy_laya_model_open`."]
-    pub fn skippy_laya_model_free(model: *mut skippy_laya_model);
-}
-unsafe extern "C" {
-    #[doc = " @brief Reports the model's sequence budgets, special tokens, and temperatures.\n\n `out_info` must be initialized with its `struct_size` and `abi_version`."]
-    pub fn skippy_laya_model_info_v1(
-        model: *const skippy_laya_model,
-        out_info: *mut skippy_laya_info_v1,
-        out_error: *mut *mut skippy_error,
-    ) -> skippy_status;
-}
-unsafe extern "C" {
-    #[doc = " @brief Measures the model's memory at its largest read.\n\n The first call runs one read of a full `max_len`-token sequence, so the\n scheduler reserves the buffers the biggest pass needs, then reports them\n with the weight buffer. `out_info` must be initialized with its\n `struct_size` and `abi_version`."]
-    pub fn skippy_laya_model_memory_v1(
-        model: *mut skippy_laya_model,
-        out_info: *mut skippy_laya_memory_v1,
-        out_error: *mut *mut skippy_error,
-    ) -> skippy_status;
-}
-unsafe extern "C" {
-    #[doc = " @brief Tokenizes UTF-8 text with the model's own Metaspace + BPE tokenizer.\n\n No special tokens are added. Returns SKIPPY_STATUS_BUFFER_TOO_SMALL with\n `out_token_count` set to the required length when `capacity` is short."]
-    pub fn skippy_laya_tokenize(
-        model: *const skippy_laya_model,
-        text: *const ::std::os::raw::c_char,
-        text_len: usize,
-        out_tokens: *mut i32,
-        capacity: usize,
-        out_token_count: *mut usize,
-        out_error: *mut *mut skippy_error,
-    ) -> skippy_status;
-}
-unsafe extern "C" {
-    #[doc = " @brief Scores every question's options in one packed forward pass.\n\n `marker_positions` are sequence-local token indices. Outputs are row-major\n per sequence: `out_logits` holds `sequence_count * max_markers` scorer\n logits (unused markers are 0) and `out_act_logits` holds\n `sequence_count * n_act` action-head logits. Calls are serialized per\n model. Sequences are packed into passes of at most `max_len` tokens (see\n `skippy_laya_model_info_v1`), which open caps at\n SKIPPY_LAYA_MAX_SEQUENCE_TOKENS, so a pass's attention masks are bounded by\n the model's own sequence budget."]
-    pub fn skippy_laya_read(
-        model: *mut skippy_laya_model,
-        tokens: *const i32,
-        token_count: usize,
-        marker_positions: *const i32,
-        marker_count: usize,
-        sequences: *const skippy_laya_sequence,
-        sequence_count: usize,
-        out_logits: *mut f32,
-        logits_capacity: usize,
-        out_act_logits: *mut f32,
-        act_logits_capacity: usize,
-        out_error: *mut *mut skippy_error,
-    ) -> skippy_status;
-}
 pub const skippy_ffi_bridge_feature_runtime_event_reporter: u64 = 2147483648;
 pub const skippy_ffi_bridge_feature_model_load_events_v2: u64 = 4294967296;
 pub const skippy_ffi_bridge_feature_kv_events: u64 = 8589934592;
@@ -2568,6 +2321,5 @@ pub const skippy_ffi_bridge_feature_unload_events: u64 = 68719476736;
 pub const skippy_ffi_bridge_feature_non_chat_workloads: u64 = 137438953472;
 pub const skippy_ffi_bridge_feature_system_one: u64 = 274877906944;
 pub const skippy_ffi_bridge_feature_cachegen_kv_page: u64 = 549755813888;
-pub const skippy_ffi_bridge_feature_laya_decisions: u64 = 1099511627776;
 pub const skippy_ffi_bridge_feature_native_tracing: u64 = 8796093022208;
 pub const skippy_ffi_bridge_activation_part_optional: u32 = 1;

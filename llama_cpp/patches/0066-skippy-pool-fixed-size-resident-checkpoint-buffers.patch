@@ -1,4 +1,4 @@
-From e440eb5443f2eb5b2b7469d7829bbf477aca10f0 Mon Sep 17 00:00:00 2001
+From 2ca086525188ed7ef8be00e26c650c3e16203001 Mon Sep 17 00:00:00 2001
 From: Jared Wyles <jared.wyles@gmail.com>
 Date: Wed, 2 Dec 2026 18:43:58 +1100
 Subject: [PATCH] skippy: pool fixed-size resident checkpoint buffers
@@ -98,10 +98,10 @@ index 920b2b15d35532a3640edaa6e9ebf2a7267bdadc..cf1fc9b5b2384e0d9ed01ffebf472737
      if (end - begin > payload_bytes && end - begin - payload_bytes > payload_bytes) {
          return false;
 diff --git a/src/CMakeLists.txt b/src/CMakeLists.txt
-index f4b3baaf773cd046dd420e7db60b423af34531ca..0da9277b5cd24233abdbe0c0cb916107730dce4f 100644
+index e80cf7b086528b51388f761ddc7a36be278952da..14751e0e5dffbbebff258010a6bbb4823686560f 100644
 --- a/src/CMakeLists.txt
 +++ b/src/CMakeLists.txt
-@@ -481,11 +481,13 @@ if (LLAMA_STAGE_BUILD_TESTS)
+@@ -480,11 +480,13 @@ if (LLAMA_STAGE_BUILD_TESTS)
          skippy/tests/sampling_history.cpp
          skippy/tests/resident_checkpoint_gpu.cpp
          skippy/tests/resident_checkpoint_timing.cpp

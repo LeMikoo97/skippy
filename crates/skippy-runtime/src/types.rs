@@ -1,13 +1,14 @@
 use std::ffi::c_char;
 
 use anyhow::{Context, Result, anyhow, bail};
+use skippy::TensorRole;
 use skippy_ffi::{
     ACTIVATION_MAX_PARTS, ActivationBoundaryDesc as RawActivationBoundaryDesc,
     ActivationDesc as RawActivationDesc, ActivationPartDesc as RawActivationPartDesc,
     GenerationSignalWindow as RawGenerationSignalWindow,
     KvPageComponentDesc as RawKvPageComponentDesc, KvPageDesc as RawKvPageDesc,
     LogitBias as RawLogitBias, MAX_DRY_SEQUENCE_BREAKER_BYTES, MAX_DRY_SEQUENCE_BREAKERS,
-    MAX_SAMPLERS, SamplingConfig as RawSamplingConfig, TensorRole, TokenSignal as RawTokenSignal,
+    MAX_SAMPLERS, SamplingConfig as RawSamplingConfig, TokenSignal as RawTokenSignal,
 };
 
 pub const MAX_LOGIT_BIAS: usize = 256;

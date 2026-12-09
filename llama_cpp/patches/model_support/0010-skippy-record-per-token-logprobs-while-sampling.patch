@@ -1,4 +1,4 @@
-From 774c57bff23b82df96f0d313911377d096c74bdb Mon Sep 17 00:00:00 2001
+From 910b548c80000256182c0d0b929da71a39453345 Mon Sep 17 00:00:00 2001
 From: Virgile-pct <pourchetvirgile@gmail.com>
 Date: Wed, 21 Oct 2026 23:42:33 +0200
 Subject: [PATCH] skippy: record per-token logprobs while sampling
@@ -31,19 +31,19 @@ to touch common.h it carries the queue's ABI version, 0.1.77.
  create mode 100644 src/skippy/logprobs.cpp
 
 diff --git a/include/skippy.h b/include/skippy.h
-index cb999cc7664a8a7ad258f6fb0b71a911e2a18742..282ff9d9225f96f0e66de57cebb6b9b39f474614 100644
+index 466540560f73593e71e301c035165e7541475e03..ab9c53fe2c1bd217145c1a1b58ac907a9097f8a4 100644
 --- a/include/skippy.h
 +++ b/include/skippy.h
-@@ -24,6 +24,7 @@
+@@ -23,6 +23,7 @@
+ #include "skippy/state.h"
  #include "skippy/tokenization.h"
- #include "skippy/model_package.h"
  #include "skippy/signals.h"
 +#include "skippy/logprobs.h"
  #include "skippy/workloads.h"
  #include "skippy/system_one.h"
- #include "skippy/laya.h"
+ 
 diff --git a/include/skippy/common.h b/include/skippy/common.h
-index 2c9342d9168d2663babb5922f68d6ddfa9e706dc..25f124ba8c9a1b1b85e800feda6922269bfb6f28 100644
+index 559a8ea1f880c9f291466ebd2a47ad972d2b0586..4a1ec630ad2786ab903772949452727dd2a685d5 100644
 --- a/include/skippy/common.h
 +++ b/include/skippy/common.h
 @@ -46,7 +46,7 @@ extern "C" {
@@ -144,10 +144,10 @@ index 1b42f32c0c68b206273cdb4d992bad2419b6e6be..c1a755c4cc795170d3a71ae89f91a05e
  
  #ifdef __cplusplus
 diff --git a/src/CMakeLists.txt b/src/CMakeLists.txt
-index b437f56d5682ce84c2254de19c72d2aa5dadc997..bcb24d26aa824865dab21797e9be21328bed553a 100644
+index 0fbf0eaf98f4d3c40ad8ef47cb7924ebc7f071e8..c8cb38dd3a8bef0e9aa8248726b8171c6b0beb22 100644
 --- a/src/CMakeLists.txt
 +++ b/src/CMakeLists.txt
-@@ -88,6 +88,7 @@ add_library(llama
+@@ -87,6 +87,7 @@ add_library(llama
              skippy/sampling_config.cpp
              skippy/chat_sampling.cpp
              skippy/sampling_vocab.cpp

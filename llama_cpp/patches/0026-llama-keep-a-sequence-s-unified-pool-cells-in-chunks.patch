@@ -1,4 +1,4 @@
-From 0be2345ac17c5d59c486d753b77fc36aa5371a65 Mon Sep 17 00:00:00 2001
+From ef8b1be92fc9a0c2fa1611ef1f6c15b9ffb9fbce Mon Sep 17 00:00:00 2001
 From: Jared Wyles <jared.wyles@gmail.com>
 Date: Sat, 7 Nov 2026 21:27:50 +1100
 Subject: [PATCH] llama: keep a sequence's unified-pool cells in chunks

@@ -1,4 +1,4 @@
-From 0acfddc3ade86faeaea3699e1631927952426400 Mon Sep 17 00:00:00 2001
+From 4f892df18f4630979519135d3125129051d2838c Mon Sep 17 00:00:00 2001
 From: Jared Wyles <jared.wyles@gmail.com>
 Date: Wed, 2 Dec 2026 19:23:26 +1100
 Subject: [PATCH] skippy: reserve resident checkpoint buffers from the cache
@@ -30,7 +30,7 @@ ABI inventory (exact-version gate; the Rust mirror changes in lockstep):
  6 files changed, 56 insertions(+), 1 deletion(-)
 
 diff --git a/include/skippy/common.h b/include/skippy/common.h
-index 97e0486f0fe0c7d4acabf82bf280530b37b7460d..da1ab590041396bb4f40aeb922a2ff43cf4d1a49 100644
+index 8dd7656be12afd8d08e6c32d75c4b66ed5d61bf8..264b0c87dac2fa9d62c5c7c8fe8232084d1f13d8 100644
 --- a/include/skippy/common.h
 +++ b/include/skippy/common.h
 @@ -46,7 +46,7 @@ extern "C" {

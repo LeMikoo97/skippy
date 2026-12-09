@@ -1,4 +1,4 @@
-From cb4c796c3b4858862882798c06c1fe4f0058e359 Mon Sep 17 00:00:00 2001
+From d3bc71b314801a32610baa683b8a01e796bd8e99 Mon Sep 17 00:00:00 2001
 From: Skippy contributors <ci@skippy.local>
 Date: Sat, 28 Nov 2026 21:22:21 +1100
 Subject: [PATCH] llama: copy requested recurrent states out of the pass that
@@ -48,10 +48,10 @@ is, so ctest finds it.
  create mode 100644 src/skippy/tests/rs_snapshots.cpp
 
 diff --git a/src/CMakeLists.txt b/src/CMakeLists.txt
-index 6c91fcca0d8761af3d0afa4bdfb05c7b734b1111..0f6a4cfccdda18332191aeac55a0f348d23bc9d6 100644
+index 2d2d336736f92e807f77ebb9f894dbf4516c6d87..64c656d58d9677281f084e76b6b1d1c5b63d6b92 100644
 --- a/src/CMakeLists.txt
 +++ b/src/CMakeLists.txt
-@@ -477,6 +477,19 @@ if (LLAMA_STAGE_BUILD_TESTS)
+@@ -476,6 +476,19 @@ if (LLAMA_STAGE_BUILD_TESTS)
          FIXTURES_REQUIRED skippy-noalloc-qwen35-fixture ENVIRONMENT "SKIPPY_RS_SEQ=")
      set_property(TEST skippy_recurrent_retention_gemma skippy_recurrent_retention_qwen35 PROPERTY RESOURCE_LOCK skippy_recurrent_retention)
  

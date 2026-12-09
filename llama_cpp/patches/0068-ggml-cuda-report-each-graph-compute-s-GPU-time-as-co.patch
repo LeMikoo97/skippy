@@ -1,4 +1,4 @@
-From c2dbd40fa4a17f78527af357229863a4d6e5361d Mon Sep 17 00:00:00 2001
+From f2c1e4f0e6f831a93dd125e19b4a7124db7817ce Mon Sep 17 00:00:00 2001
 From: Skippy contributors <ci@skippy.local>
 Date: Fri, 27 Nov 2026 08:42:56 +1100
 Subject: [PATCH] ggml-cuda: report each graph compute's GPU time as command

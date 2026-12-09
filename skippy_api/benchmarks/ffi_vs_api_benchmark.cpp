@@ -22,6 +22,7 @@
 #include "llama/causal_readout.h"
 #include "llama/model_inventory.h"
 #include "llama/stage_chain.h"
+#include "llama/vocab.h"
 #include "logprobs.h"
 #include "normalize.h"
 #include "rerank.h"
@@ -35,7 +36,6 @@
 #include "skippy.h"
 #include "skippy/execution.h"
 #include "skippy/runtime.h"
-#include "skippy/tokenization.h"
 #include "skippy/workloads.h"
 
 #include <algorithm>
@@ -48,6 +48,7 @@
 #include <limits>
 #include <optional>
 #include <random>
+#include <ranges>
 #include <span>
 #include <string>
 #include <string_view>
@@ -107,6 +108,25 @@ std::string describe(skippy_status status, skippy_error* error) {
         skippy_error_free(error);
     }
     return message;
+}
+
+[[nodiscard]] bool tokenize_with_model(skippy_model* model, std::string_view text,
+                                       std::vector<llama_token>& out, std::string& error) {
+    constexpr std::size_t kMaxSetupTokens = std::size_t{1} << 16U;
+    auto tokenized = skippy::llama::vocab_tokenize_bounded(skippy_model_llama_model(model), text,
+                                                           true, kMaxSetupTokens);
+    if (!tokenized) {
+        error = tokenized.error().message;
+        return false;
+    }
+    if (!*tokenized) {
+        error = "prompt exceeded max setup token limit";
+        return false;
+    }
+    out.resize((**tokenized).size());
+    std::ranges::transform(**tokenized, out.begin(),
+                           [](skippy::Token token) { return std::to_underlying(token); });
+    return true;
 }
 
 // ---------------------------------------------------------------------------
@@ -422,22 +442,10 @@ struct Harness {
 
     bool tokenise_corpus() {
         const std::string corpus = corpus_text();
-        ffi_token_buffer.resize(2048);
-        skippy_error* error = nullptr;
-        std::size_t count = 0;
-        auto status = skippy_tokenize(ffi_model, corpus.c_str(), true, ffi_token_buffer.data(),
-                                      ffi_token_buffer.size(), &count, &error);
-        if (status == SKIPPY_STATUS_BUFFER_TOO_SMALL) {
-            ffi_token_buffer.resize(count);
-            error = nullptr;
-            status = skippy_tokenize(ffi_model, corpus.c_str(), true, ffi_token_buffer.data(),
-                                     ffi_token_buffer.size(), &count, &error);
-        }
-        if (status != SKIPPY_STATUS_OK) {
-            this->error = "skippy_tokenize: " + describe(status, error);
+        if (!tokenize_with_model(ffi_model, corpus, ffi_token_buffer, this->error)) {
             return false;
         }
-        ffi_token_buffer.resize(count);
+        const std::size_t count = ffi_token_buffer.size();
 
         corpus_tokens.resize(count);
         static_assert(sizeof(skippy::Token) == sizeof(llama_token));
@@ -565,22 +573,23 @@ template <bool UseFfi> void Tokenize(benchmark::State& state) {
 
     for (auto _ : state) {
         if constexpr (UseFfi) {
-            skippy_error* error = nullptr;
-            auto status = skippy_tokenize(harness->ffi_model, text.c_str(), true,
-                                          harness->ffi_token_buffer.data(),
-                                          harness->ffi_token_buffer.size(), &token_count, &error);
-            if (status == SKIPPY_STATUS_BUFFER_TOO_SMALL) {
-                harness->ffi_token_buffer.resize(token_count);
-                error = nullptr;
-                status = skippy_tokenize(harness->ffi_model, text.c_str(), true,
-                                         harness->ffi_token_buffer.data(),
-                                         harness->ffi_token_buffer.size(), &token_count, &error);
+            const llama_vocab* vocab =
+                llama_model_get_vocab(skippy_model_llama_model(harness->ffi_model));
+            const auto text_len = static_cast<std::int32_t>(text.size());
+            std::int32_t count = llama_tokenize(
+                vocab, text.data(), text_len, harness->ffi_token_buffer.data(),
+                static_cast<std::int32_t>(harness->ffi_token_buffer.size()), true, true);
+            if (count < 0) {
+                harness->ffi_token_buffer.resize(static_cast<std::size_t>(-count));
+                count = llama_tokenize(
+                    vocab, text.data(), text_len, harness->ffi_token_buffer.data(),
+                    static_cast<std::int32_t>(harness->ffi_token_buffer.size()), true, true);
             }
-            if (status != SKIPPY_STATUS_OK) {
-                const std::string message = describe(status, error);
-                state.SkipWithError(message.c_str());
+            if (count < 0) {
+                state.SkipWithError("llama_tokenize failed");
                 return;
             }
+            token_count = static_cast<std::size_t>(count);
         } else {
             std::optional<std::size_t> count;
             const auto tokenized = harness->api_runtime->with_session(
@@ -1219,25 +1228,14 @@ void stage_chain_body(benchmark::State& state, bool use_ffi) {
         state.SkipWithError(error.c_str());
         return;
     }
-    std::vector<llama_token> tokens(512);
+    std::vector<llama_token> tokens;
     {
         const std::string text = Harness::text(512);
-        std::size_t count = 0;
-        skippy_error* failure = nullptr;
-        auto status = skippy_tokenize(manual.first_model(), text.c_str(), true, tokens.data(),
-                                      tokens.size(), &count, &failure);
-        if (status == SKIPPY_STATUS_BUFFER_TOO_SMALL) {
-            if (failure != nullptr) skippy_error_free(failure);
-            tokens.resize(count);
-            failure = nullptr;
-            status = skippy_tokenize(manual.first_model(), text.c_str(), true, tokens.data(),
-                                     tokens.size(), &count, &failure);
-        }
-        if (status != SKIPPY_STATUS_OK) {
-            state.SkipWithError(describe(status, failure).c_str());
+        std::string tok_error;
+        if (!tokenize_with_model(manual.first_model(), text, tokens, tok_error)) {
+            state.SkipWithError(tok_error.c_str());
             return;
         }
-        tokens.resize(count);
     }
 
     auto chain = skippy::llama::StageChain::open(path, manual.ranges());
@@ -1442,23 +1440,12 @@ public:
 
 private:
     [[nodiscard]] bool tokenise(std::string& error) {
-        std::vector<llama_token> native(kMaxTokens);
+        std::vector<llama_token> native;
         const std::string text = Harness::text(4096);
-        std::size_t count = 0;
-        skippy_error* failure = nullptr;
-        auto status = skippy_tokenize(ffi_model_->native(), text.c_str(), true, native.data(),
-                                      native.size(), &count, &failure);
-        if (status == SKIPPY_STATUS_BUFFER_TOO_SMALL) {
-            if (failure != nullptr) skippy_error_free(failure);
-            native.resize(count);
-            failure = nullptr;
-            status = skippy_tokenize(ffi_model_->native(), text.c_str(), true, native.data(),
-                                     native.size(), &count, &failure);
-        }
-        if (status != SKIPPY_STATUS_OK) {
-            error = describe(status, failure);
+        if (!tokenize_with_model(ffi_model_->native(), text, native, error)) {
             return false;
         }
+        const std::size_t count = native.size();
         if (count < static_cast<std::size_t>(kMaxTokens)) {
             error = "corpus tokenised to only " + std::to_string(count) + " tokens";
             return false;
@@ -1849,23 +1836,12 @@ private:
     }
 
     [[nodiscard]] bool tokenise(std::string& error) {
-        std::vector<llama_token> native(kMaxTokens);
+        std::vector<llama_token> native;
         const std::string text = Harness::text(4096);
-        std::size_t count = 0;
-        skippy_error* failure = nullptr;
-        auto status = skippy_tokenize(token_source_->native(), text.c_str(), true, native.data(),
-                                      native.size(), &count, &failure);
-        if (status == SKIPPY_STATUS_BUFFER_TOO_SMALL) {
-            if (failure != nullptr) skippy_error_free(failure);
-            native.resize(count);
-            failure = nullptr;
-            status = skippy_tokenize(token_source_->native(), text.c_str(), true, native.data(),
-                                     native.size(), &count, &failure);
-        }
-        if (status != SKIPPY_STATUS_OK) {
-            error = describe(status, failure);
+        if (!tokenize_with_model(token_source_->native(), text, native, error)) {
             return false;
         }
+        const std::size_t count = native.size();
         if (count < kMinTokens) {
             error = "corpus tokenised to only " + std::to_string(count) + " tokens";
             return false;

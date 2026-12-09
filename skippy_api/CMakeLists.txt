@@ -177,6 +177,7 @@ if(SKIPPY_BUILD_LLAMA)
     src/llama/asr.cpp
     src/llama/clef.cpp
     src/llama/devices.cpp
+    src/llama/laya.cpp
     src/llama/model_package.cpp
     src/llama/vocab.cpp
     )
@@ -254,6 +255,8 @@ if(SKIPPY_BUILD_LLAMA)
   # Clef Jinja unit separate from unity builds too.
   target_include_directories(skippy_llama SYSTEM PRIVATE
     "${SKIPPY_LLAMA_SOURCE_DIR}/common"
+    "${SKIPPY_LLAMA_SOURCE_DIR}/tools"
+    "${SKIPPY_LLAMA_SOURCE_DIR}/tools/laya"
     "${SKIPPY_LLAMA_SOURCE_DIR}/vendor"
   )
   set_source_files_properties(src/llama/asr.cpp src/llama/clef.cpp PROPERTIES SKIP_UNITY_BUILD_INCLUSION ON)

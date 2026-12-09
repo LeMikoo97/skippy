@@ -1,4 +1,4 @@
-From 502b82e9197f810cbb86e16fd8a76dc929b2a014 Mon Sep 17 00:00:00 2001
+From 6f5328334746db6da763f0588bde3ae464866073 Mon Sep 17 00:00:00 2001
 From: Skippy CI <ci@skippy.local>
 Date: Wed, 25 Nov 2026 08:16:42 +1100
 Subject: [PATCH] test: expect native fill operations in recurrent planning
@@ -23,10 +23,10 @@ index 7470f33093c372d6ba12826d1f45500d0a527ea0..19c998e6a9aa71d8d3146620e7943e08
              if (node->op != expected) {
                  std::fprintf(stderr, "metadata-only %s state write uses op %d, expected %d\n",
 diff --git a/src/skippy/tests/renamed_multishard_planning.cpp b/src/skippy/tests/renamed_multishard_planning.cpp
-index 720ba457a714f33af14b6a234f6b563da5e5846d..9dbebc7b3c148cdb328ddd0a0782c1f9817bb8cc 100644
+index 75ddfea4a8169a5681a622227d12e35e286e9edd..09dce956eec683ba44b6c86fcd64a0a6e968d715 100644
 --- a/src/skippy/tests/renamed_multishard_planning.cpp
 +++ b/src/skippy/tests/renamed_multishard_planning.cpp
-@@ -726,7 +726,7 @@ bool build_profile(
+@@ -816,7 +816,7 @@ bool build_profile(
                  return false;
              }
              // Every declared write must reference its real graph node: CPY,
@@ -35,7 +35,7 @@ index 720ba457a714f33af14b6a234f6b563da5e5846d..9dbebc7b3c148cdb328ddd0a0782c1f9
              // storage. A discarded copy node or a non-write tensor registered as
              // the effect node fails here instead of mis-ordering stage plans.
              for (const auto & effect : effects) {
-@@ -740,7 +740,7 @@ bool build_profile(
+@@ -830,7 +830,7 @@ bool build_profile(
                  }
                  const bool rollback_conv = llama_n_rs_seq(context.get()) > 0 &&
                          effect.kind == skippy_state_kind::recurrent_conv && effect.write_ordinal == 2;

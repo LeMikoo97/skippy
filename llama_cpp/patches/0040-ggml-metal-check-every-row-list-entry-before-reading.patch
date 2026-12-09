@@ -1,4 +1,4 @@
-From 57b4757ec79dd1abe6baf8b1a838388df4701dd6 Mon Sep 17 00:00:00 2001
+From 3a64e3f6f73ae797cb6a93c8da4e34b6157ef97b Mon Sep 17 00:00:00 2001
 From: Jared Wyles <jared.wyles@gmail.com>
 Date: Wed, 18 Nov 2026 20:04:35 +1100
 Subject: [PATCH] ggml-metal: check every row-list entry before reading a block

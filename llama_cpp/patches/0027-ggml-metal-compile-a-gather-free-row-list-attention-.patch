@@ -1,4 +1,4 @@
-From 329a5234e153a812e9a18ec1c0799708f764f898 Mon Sep 17 00:00:00 2001
+From 45802392aee3de2551da99e781582b32b0f1cb87 Mon Sep 17 00:00:00 2001
 From: Jared Wyles <jared.wyles@gmail.com>
 Date: Sun, 8 Nov 2026 10:55:48 +1100
 Subject: [PATCH] ggml-metal: compile a gather-free row-list attention variant

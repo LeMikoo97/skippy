@@ -1,4 +1,4 @@
-From fc16088634df1efe3f781968167faa462e657521 Mon Sep 17 00:00:00 2001
+From ef264a0db5662e07ed657f26061ea30bc0f29bf5 Mon Sep 17 00:00:00 2001
 From: Skippy CI <ci@skippy.local>
 Date: Wed, 25 Nov 2026 07:22:58 +1100
 Subject: [PATCH] skippy: track upstream in-place state fill effects

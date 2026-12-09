@@ -1,4 +1,4 @@
-From 408efa18308580a29d565ef8d907e0550c00d35d Mon Sep 17 00:00:00 2001
+From a812220f2fd4e17b43d0f2dbda146c0c9831ed8e Mon Sep 17 00:00:00 2001
 From: Skippy contributors <ci@skippy.local>
 Date: Mon, 23 Nov 2026 13:51:35 +1100
 Subject: [PATCH] Skip clearing reclaimed KV chunks fully overwritten by raw
@@ -12,10 +12,10 @@ Subject: [PATCH] Skip clearing reclaimed KV chunks fully overwritten by raw
  4 files changed, 88 insertions(+), 14 deletions(-)
 
 diff --git a/src/CMakeLists.txt b/src/CMakeLists.txt
-index 3b3844f9cf8d7cd60f4e20687cbb1d1efd02fb49..08056bb073d9aef99af8d4263ecae6f7a5c6fd7c 100644
+index bdc0e055405a98a6aeb01e3d0004959e9f7ee7f3..d1c146af7fb12f0adeb2401de9d481d548ba8a69 100644
 --- a/src/CMakeLists.txt
 +++ b/src/CMakeLists.txt
-@@ -485,6 +485,12 @@ if (LLAMA_STAGE_BUILD_TESTS)
+@@ -484,6 +484,12 @@ if (LLAMA_STAGE_BUILD_TESTS)
          endforeach()
      endfunction()
      add_skippy_sampling_history_tests(gemma skippy-model-loader-fixtures dense)

@@ -19,7 +19,7 @@ fn plan_artifacts(tensors: &[TensorInfo]) -> Result<Vec<PlannedArtifact>> {
 #[test]
 fn assigns_every_role_to_its_canonical_artifact() {
     let planned = plan_artifacts(&[
-        info("tokenizer.ggml.tokens", TensorRole::Tokenizer, -1),
+        info("tokenizer.ggml.tokens", TensorRole::Metadata, -1),
         info("unknown.thing", TensorRole::Unknown, -1),
         info("caption.notes", TensorRole::Metadata, -1),
         info("token_embd.weight", TensorRole::Embedding, -1),
@@ -83,7 +83,7 @@ fn layer_tensor_without_index_fails_closed() {
 #[test]
 fn every_tensor_is_bound_exactly_once() {
     let tensors = vec![
-        info("tokenizer.ggml.tokens", TensorRole::Tokenizer, -1),
+        info("tokenizer.ggml.tokens", TensorRole::Metadata, -1),
         info("token_embd.weight", TensorRole::Embedding, -1),
         info("output_norm.weight", TensorRole::FinalNorm, -1),
         info("blk.0.attn_q.weight", TensorRole::Layer, 0),
@@ -161,7 +161,7 @@ fn oversized_common_group_splits_into_deterministic_parts() {
         info("token_embd.weight", TensorRole::Embedding, -1),
         info("output_norm.weight", TensorRole::FinalNorm, -1),
         info("output.weight", TensorRole::Output, -1),
-        info("tokenizer.ggml.tokens", TensorRole::Tokenizer, -1),
+        info("tokenizer.ggml.tokens", TensorRole::Metadata, -1),
     ]
     .map(|mut tensor| {
         tensor.byte_size = 10;

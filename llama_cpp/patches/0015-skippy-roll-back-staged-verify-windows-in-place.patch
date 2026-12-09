@@ -1,4 +1,4 @@
-From f04e8790ebdf36e1933a811e5884d68d0c6fd42b Mon Sep 17 00:00:00 2001
+From a66d8935f376843d60b7473675b0ae694484a378 Mon Sep 17 00:00:00 2001
 From: Daniel Winter <danielwinterw@gmail.com>
 Date: Thu, 29 Oct 2026 21:32:31 +1100
 Subject: [PATCH] skippy: roll back staged verify windows in place
@@ -110,7 +110,7 @@ index 1cfaaa5c69329eb0d21307c72cb7629267002be3..e8d0874a1bf45a002f86c2459af75a42
  LLAMA_API enum skippy_status skippy_export_kv_page(
          struct skippy_session * session,
 diff --git a/src/CMakeLists.txt b/src/CMakeLists.txt
-index 31b6bd2d38025af7eaf0d63fefedf9eccc141724..e8315decd1a2cbe91173bcbbaf868fadf0c4b6df 100644
+index 368522e306dbc7ab19ccef50950e26f90edeae4a..0e75c4a812ca96bd75d937164e95ec51551f3531 100644
 --- a/src/CMakeLists.txt
 +++ b/src/CMakeLists.txt
 @@ -59,6 +59,7 @@ add_library(llama
@@ -121,7 +121,7 @@ index 31b6bd2d38025af7eaf0d63fefedf9eccc141724..e8315decd1a2cbe91173bcbbaf868fad
              skippy/workloads.cpp
              skippy/abi.cpp
              skippy/block_boundaries.cpp
-@@ -412,6 +413,26 @@ if (LLAMA_STAGE_BUILD_TESTS)
+@@ -411,6 +412,26 @@ if (LLAMA_STAGE_BUILD_TESTS)
      set_tests_properties(skippy_generate_gemma_fixture PROPERTIES
          FIXTURES_SETUP skippy-model-loader-fixtures)
  

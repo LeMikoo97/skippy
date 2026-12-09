@@ -1,4 +1,4 @@
-From 2b99a1f71d3260e29d960aa39e3aee30785be712 Mon Sep 17 00:00:00 2001
+From 64c853d1c110612bd49359748addea0d93b20cb5 Mon Sep 17 00:00:00 2001
 From: Skippy contributors <ci@skippy.local>
 Date: Mon, 30 Nov 2026 21:20:10 +1100
 Subject: [PATCH] common: sample a top-k chain from its largest logits only
@@ -208,10 +208,10 @@ index 97b4c278a2c7c7e4e79b157c92c3dc2004df92a5..aa3199a38011b295c7d9bf7512fdf680
  
  // note: can mutate params in some cases
 diff --git a/src/CMakeLists.txt b/src/CMakeLists.txt
-index 51f05cbd11b1636a90d481d752f7a17ac66bc643..bdf775a1c8b5998daac15cfe66152a716259575b 100644
+index a7aa3f405c9c733af246319e94a220addfb31118..4f5b0bd3ea7ad1a3d2376875b5be31e3942a45dc 100644
 --- a/src/CMakeLists.txt
 +++ b/src/CMakeLists.txt
-@@ -562,6 +562,13 @@ if (LLAMA_STAGE_BUILD_TESTS)
+@@ -561,6 +561,13 @@ if (LLAMA_STAGE_BUILD_TESTS)
          COMMAND skippy-concurrent-sampling "${SKIPPY_MODEL_FIXTURE_DIR}/qwen35-dense.gguf")
      set_tests_properties(skippy_concurrent_sampling_qwen35 PROPERTIES FIXTURES_REQUIRED skippy-noalloc-qwen35-fixture)
  

@@ -1,6 +1,5 @@
+pub use skippy::TensorRole;
 pub use skippy_ffi::Status;
-#[cfg(test)]
-pub(crate) use skippy_ffi::TensorRole;
 
 mod activation;
 mod capability_probe;

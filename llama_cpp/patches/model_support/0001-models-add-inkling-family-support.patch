@@ -1,4 +1,4 @@
-From c347fec0a2ee39134a25e90f135af8be84fda183 Mon Sep 17 00:00:00 2001
+From 525963e78f01326d011923f7096f74265b9ba395 Mon Sep 17 00:00:00 2001
 From: James Dumay <jameswdumay@gmail.com>
 Date: Fri, 6 Nov 2026 10:32:22 -0800
 Subject: [PATCH] models: add inkling family support

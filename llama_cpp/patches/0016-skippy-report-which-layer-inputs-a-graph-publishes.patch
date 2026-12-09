@@ -1,4 +1,4 @@
-From 78878c7d68e1f334f8d798bf17c0be70a2498091 Mon Sep 17 00:00:00 2001
+From 1e904da42654a2a8ef4ea3f74bfd98e3bb0efd0b Mon Sep 17 00:00:00 2001
 From: Mesh-LLM CI <ci@mesh-llm.local>
 Date: Thu, 29 Oct 2026 19:55:52 -0400
 Subject: [PATCH] skippy: report published layer inputs including head input

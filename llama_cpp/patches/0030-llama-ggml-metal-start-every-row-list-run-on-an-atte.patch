@@ -1,4 +1,4 @@
-From 6ae3a2ab4464a3f9478fb17607c3aa79919ea98e Mon Sep 17 00:00:00 2001
+From 7c796d3e68639eff9d8b8f288233dcf32a603413 Mon Sep 17 00:00:00 2001
 From: Jared Wyles <jared.wyles@gmail.com>
 Date: Sun, 8 Nov 2026 12:17:27 +1100
 Subject: [PATCH] llama, ggml-metal: start every row-list run on an attention

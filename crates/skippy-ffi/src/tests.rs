@@ -58,14 +58,6 @@ fn versioned_descriptors_advertise_their_native_abi_size() {
         info.struct_size,
         u32::try_from(std::mem::size_of::<WorkloadInfoV1>()).unwrap()
     );
-    assert_eq!(
-        crate::LAYA_INFO_V1_ABI_VERSION,
-        crate::bindings::skippy::SKIPPY_LAYA_INFO_V1_ABI_VERSION
-    );
-    assert_eq!(
-        crate::LayaInfoV1::default().struct_size as usize,
-        std::mem::size_of::<crate::LayaInfoV1>()
-    );
 }
 
 /// The linked native library must advertise the same independent feature bits.

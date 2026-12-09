@@ -1,4 +1,4 @@
-From 96999dbd8f128f1225ab6d9b5549b8b1e5d6ee5d Mon Sep 17 00:00:00 2001
+From 7addfebf02f685a30a06cc79825a4902c7f55bbf Mon Sep 17 00:00:00 2001
 From: Daniel Winter <danielwinterw@gmail.com>
 Date: Fri, 6 Nov 2026 10:37:00 -0800
 Subject: [PATCH] models: add Qwen3-MoE native MTP
@@ -149,10 +149,10 @@ index 347378e612fa754e1235ab1f5b25143de1d440f3..8f101e52f5f9676d917023d78eaefad8
  
      MODEL_ARCH.FLINT: [
 diff --git a/src/CMakeLists.txt b/src/CMakeLists.txt
-index 714b41380762dd970913325391bc39be8a249cd5..6aaccd2fdf27c7513268b39c9dee4e724f786ae5 100644
+index bbc410e57f083d1358534a2e0aee597be5b6743c..284c1647b0a34467570fa331b9d4274cc5242837 100644
 --- a/src/CMakeLists.txt
 +++ b/src/CMakeLists.txt
-@@ -261,6 +261,14 @@ if (LLAMA_STAGE_BUILD_TESTS)
+@@ -259,6 +259,14 @@ if (LLAMA_STAGE_BUILD_TESTS)
      add_test(NAME skippy_glm_dsa_mtp COMMAND skippy-profile-residency
          "${GLM_DSA_MTP_FIXTURE_DIR}/dense-mtp.gguf")
      set_tests_properties(skippy_glm_dsa_mtp PROPERTIES FIXTURES_REQUIRED glm-dsa-mtp-model)

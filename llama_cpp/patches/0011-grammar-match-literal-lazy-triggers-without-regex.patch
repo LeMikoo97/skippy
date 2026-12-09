@@ -1,4 +1,4 @@
-From f3416779a6cda73c5dc5d854c28132ab05107e95 Mon Sep 17 00:00:00 2001
+From b470e5896233be3783591f3db9b9290822dd4a96 Mon Sep 17 00:00:00 2001
 From: Mesh-LLM CI <ci@mesh-llm.local>
 Date: Wed, 28 Oct 2026 20:57:15 +1300
 Subject: [PATCH] grammar: match literal lazy triggers without regex

@@ -1,4 +1,4 @@
-From ba937d293721795827a3043f5b9f0cc8bbf2a912 Mon Sep 17 00:00:00 2001
+From 3e78d850c8385a518539746b041e108e369b6b51 Mon Sep 17 00:00:00 2001
 From: Skippy contributors <ci@skippy.local>
 Date: Tue, 1 Dec 2026 16:32:23 +1100
 Subject: [PATCH] ggml-cuda: ssm_conv_update, storing its next states in the

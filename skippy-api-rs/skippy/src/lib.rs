@@ -1594,6 +1594,12 @@ pub fn dynamic_whisper_available() -> bool {
     sys::dynamic::whisper_available()
 }
 
+/// Whether the bound native runtime exports the Laya C ABI entry points.
+#[cfg(feature = "dynamic-loader")]
+pub fn dynamic_laya_available() -> bool {
+    sys::dynamic::laya_available()
+}
+
 /// Why a borrowed-model vocabulary call failed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, thiserror::Error)]
 pub enum VocabErrorKind {
@@ -1683,6 +1689,169 @@ pub unsafe fn vocab_token_is_eog(model: *const std::ffi::c_void, token: i32) -> 
     let result = unsafe { sys::vocab_token_is_eog(model.cast::<sys::BorrowedLlamaModel>(), token) };
     vocab_result(result.status, &result.error)?;
     Ok(result.value)
+}
+
+/// Number of Laya question types (`choice`, `score`, `noul`).
+pub const LAYA_QTYPE_COUNT: usize = 3;
+/// Maximum option markers per Laya question sequence (`LAYA_MAX_MARKERS`).
+pub const LAYA_MAX_MARKERS: usize = 16;
+/// Maximum sequence tokens supported by a Laya model (`kLayaMaxSequenceTokens`).
+pub const LAYA_MAX_SEQUENCE_TOKENS: usize = 4096;
+
+pub use skippy_sys::{LayaMemoryInfo as LayaMemory, LayaQuestionType, LayaSequence};
+
+/// Why a Laya decision model call failed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, thiserror::Error)]
+pub enum LayaErrorKind {
+    #[error("native Laya support is unavailable in this build")]
+    Unsupported,
+    #[error("invalid Laya argument")]
+    InvalidArgument,
+    #[error("invalid Laya model")]
+    ModelError,
+    #[error("Laya runtime failure")]
+    RuntimeError,
+    #[error("native Laya allocation failed")]
+    AllocationFailed,
+    #[error("native Laya layer failed unexpectedly")]
+    Internal,
+}
+
+/// A failed Laya operation: the kind and native reason when present.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct LayaError {
+    pub kind: LayaErrorKind,
+    pub message: String,
+}
+
+impl std::fmt::Display for LayaError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if self.message.is_empty() { self.kind.fmt(formatter) } else { formatter.write_str(&self.message) }
+    }
+}
+
+impl std::error::Error for LayaError {}
+
+fn laya_result(status: sys::LayaStatus, message: &str) -> Result<(), LayaError> {
+    use sys::LayaStatus as S;
+    let kind = match status {
+        S::Ok => return Ok(()),
+        S::Unsupported => LayaErrorKind::Unsupported,
+        S::InvalidArgument => LayaErrorKind::InvalidArgument,
+        S::ModelError => LayaErrorKind::ModelError,
+        S::RuntimeError => LayaErrorKind::RuntimeError,
+        S::AllocationFailed => LayaErrorKind::AllocationFailed,
+        _ => LayaErrorKind::Internal,
+    };
+    Err(LayaError { kind, message: message.to_owned() })
+}
+
+/// Sequence budgets, special tokens, dimensions, and temperatures of an opened Laya model.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LayaModelInfo {
+    pub max_len: usize,
+    pub head_max_len: usize,
+    pub max_markers: usize,
+    pub action_classes: usize,
+    pub cls_token_id: i32,
+    pub sep_token_id: i32,
+    pub mask_token_id: i32,
+    pub embedding_size: u32,
+    pub layer_count: u32,
+    pub parameter_count: u64,
+    pub temperature: [f32; LAYA_QTYPE_COUNT],
+}
+
+/// Row-major scorer and action-head logits returned by [`LayaModel::read`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct LayaReadOutput {
+    pub logits: Vec<f32>,
+    pub act_logits: Vec<f32>,
+}
+
+/// Whether Laya decision reads are supported in this build and bound runtime.
+#[must_use]
+pub fn laya_supported() -> bool {
+    sys::laya_supported()
+}
+
+/// An opened Laya decision model (`skippy::llama::LayaModel`).
+///
+/// Not thread-affine: may move between threads (`Send`), while callers must
+/// serialise mutating [`Self::memory`] and [`Self::read`] calls (`!Sync`).
+pub struct LayaModel {
+    handle: UniquePtr<sys::LayaModel>,
+    info: LayaModelInfo,
+}
+
+impl std::fmt::Debug for LayaModel {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.debug_struct("LayaModel").field("info", &self.info).finish_non_exhaustive()
+    }
+}
+
+impl LayaModel {
+    pub fn open(path: impl AsRef<Path>, threads: i32, device: Option<&str>) -> Result<Self, LayaError> {
+        let path_str = path.as_ref().to_str().ok_or_else(|| LayaError {
+            kind: LayaErrorKind::InvalidArgument,
+            message: "Laya model path is not valid UTF-8".to_owned(),
+        })?;
+        let result = sys::laya_model_open(path_str, threads, device.unwrap_or(""));
+        laya_result(result.status, &result.error)?;
+        let handle = result.model;
+        if handle.is_null() {
+            return Err(LayaError {
+                kind: LayaErrorKind::Internal,
+                message: "laya_model_open returned no model".to_owned(),
+            });
+        }
+        let info = LayaModelInfo {
+            max_len: usize::try_from(result.info.max_len).unwrap_or(0),
+            head_max_len: usize::try_from(result.info.head_max_len).unwrap_or(0),
+            max_markers: usize::try_from(result.info.max_markers).unwrap_or(0),
+            action_classes: usize::try_from(result.info.action_classes).unwrap_or(0),
+            cls_token_id: result.info.cls_token_id,
+            sep_token_id: result.info.sep_token_id,
+            mask_token_id: result.info.mask_token_id,
+            embedding_size: u32::try_from(result.info.embedding_size).unwrap_or(0),
+            layer_count: u32::try_from(result.info.layer_count).unwrap_or(0),
+            parameter_count: u64::try_from(result.info.parameter_count).unwrap_or(0),
+            temperature: result.info.temperature,
+        };
+        Ok(Self { handle, info })
+    }
+
+    #[must_use]
+    pub fn info(&self) -> &LayaModelInfo {
+        &self.info
+    }
+
+    pub fn memory(&mut self) -> Result<LayaMemory, LayaError> {
+        let result = self.handle.pin_mut().memory();
+        laya_result(result.status, &result.error)?;
+        Ok(result.memory)
+    }
+
+    pub fn tokenize(&self, text: &str) -> Result<Vec<i32>, LayaError> {
+        let result = self.handle().tokenize(text);
+        laya_result(result.status, &result.error)?;
+        Ok(result.tokens)
+    }
+
+    pub fn read(
+        &mut self,
+        tokens: &[i32],
+        marker_positions: &[i32],
+        sequences: &[LayaSequence],
+    ) -> Result<LayaReadOutput, LayaError> {
+        let result = self.handle.pin_mut().read(tokens, marker_positions, sequences);
+        laya_result(result.status, &result.error)?;
+        Ok(LayaReadOutput { logits: result.logits, act_logits: result.act_logits })
+    }
+
+    fn handle(&self) -> &sys::LayaModel {
+        self.handle.as_ref().expect("a LayaModel always holds its handle")
+    }
 }
 
 #[cfg(test)]
@@ -1993,5 +2162,43 @@ mod tests {
         }
         let bare = PackageError { kind: PackageErrorKind::IoError, message: String::new() };
         assert_eq!(bare.to_string(), "model package I/O failed");
+    }
+
+    #[test]
+    fn laya_status_maps_every_error_kind_and_empty_message_falls_back() {
+        assert_eq!(laya_result(sys::LayaStatus::Ok, ""), Ok(()));
+        for status in [
+            sys::LayaStatus::Unsupported,
+            sys::LayaStatus::InvalidArgument,
+            sys::LayaStatus::ModelError,
+            sys::LayaStatus::RuntimeError,
+            sys::LayaStatus::AllocationFailed,
+            sys::LayaStatus { repr: 200 },
+        ] {
+            let error = laya_result(status, "laya request rejected").unwrap_err();
+            assert_eq!(error.message, "laya request rejected");
+            let expected = match status {
+                sys::LayaStatus::Unsupported => LayaErrorKind::Unsupported,
+                sys::LayaStatus::InvalidArgument => LayaErrorKind::InvalidArgument,
+                sys::LayaStatus::ModelError => LayaErrorKind::ModelError,
+                sys::LayaStatus::RuntimeError => LayaErrorKind::RuntimeError,
+                sys::LayaStatus::AllocationFailed => LayaErrorKind::AllocationFailed,
+                _ => LayaErrorKind::Internal,
+            };
+            assert_eq!(error.kind, expected);
+            assert_eq!(error.to_string(), "laya request rejected");
+        }
+        let bare = LayaError { kind: LayaErrorKind::AllocationFailed, message: String::new() };
+        assert_eq!(bare.to_string(), "native Laya allocation failed");
+    }
+
+    #[test]
+    fn laya_open_rejects_empty_path_before_touching_files() {
+        let error = LayaModel::open("", 1, None).unwrap_err();
+        if laya_supported() {
+            assert_eq!(error.kind, LayaErrorKind::InvalidArgument);
+        } else {
+            assert_eq!(error.kind, LayaErrorKind::Unsupported);
+        }
     }
 }

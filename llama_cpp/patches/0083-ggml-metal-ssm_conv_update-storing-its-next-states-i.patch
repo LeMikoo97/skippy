@@ -1,4 +1,4 @@
-From 1fa29cd91d6463fcd650e85d6abd644af0d424cb Mon Sep 17 00:00:00 2001
+From 1d918b1e07aafca84cc9a7849cb69e4b58cff014 Mon Sep 17 00:00:00 2001
 From: Skippy contributors <ci@skippy.local>
 Date: Tue, 1 Dec 2026 16:32:23 +1100
 Subject: [PATCH] ggml-metal: ssm_conv_update, storing its next states in the

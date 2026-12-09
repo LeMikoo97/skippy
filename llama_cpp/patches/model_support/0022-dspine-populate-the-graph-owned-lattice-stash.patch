@@ -1,4 +1,4 @@
-From 007146d28673959df693e31020f1ff79fa4377ff Mon Sep 17 00:00:00 2001
+From 4151e423fbce69c492622d0bf318744dd4eff458 Mon Sep 17 00:00:00 2001
 From: Skippy CI <ci@skippy.local>
 Date: Wed, 25 Nov 2026 07:49:52 +1100
 Subject: [PATCH] dspine: populate the graph-owned lattice stash

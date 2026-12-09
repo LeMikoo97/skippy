@@ -1,4 +1,4 @@
-From 77c1e04fb95c30e12a9baa29d32ab5390e0b1f2b Mon Sep 17 00:00:00 2001
+From 19fa8e912ac90842224a2cb23f18987344f9647e Mon Sep 17 00:00:00 2001
 From: Skippy CI <ci@skippy.local>
 Date: Wed, 2 Dec 2026 18:36:56 +1100
 Subject: [PATCH] llama: grow top_p's sorted prefix in steps

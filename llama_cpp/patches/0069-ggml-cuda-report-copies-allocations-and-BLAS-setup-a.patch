@@ -1,4 +1,4 @@
-From 6fc40072d8b2b31dfb9831f5955aa1a6635df3c3 Mon Sep 17 00:00:00 2001
+From f34a2a936cbb852b117cfa410fcb83bd521ed320 Mon Sep 17 00:00:00 2001
 From: Skippy contributors <ci@skippy.local>
 Date: Fri, 27 Nov 2026 09:40:34 +1100
 Subject: [PATCH] ggml-cuda: report copies, allocations and BLAS setup as trace

@@ -1,4 +1,4 @@
-From 618cec34732f7bb791d97235fcc193cf5aa132da Mon Sep 17 00:00:00 2001
+From c1923df037ef38cadd0b3b7997d0b885af97a24d Mon Sep 17 00:00:00 2001
 From: Skippy contributors <ci@skippy.local>
 Date: Sat, 28 Nov 2026 02:34:42 +1100
 Subject: [PATCH] skippy: keep resident recurrent checkpoints in shared
@@ -59,10 +59,10 @@ variant of nothing (no recurrent memory), a pool buffer or a cell.
  5 files changed, 165 insertions(+), 36 deletions(-)
 
 diff --git a/src/CMakeLists.txt b/src/CMakeLists.txt
-index 0da9277b5cd24233abdbe0c0cb916107730dce4f..6c91fcca0d8761af3d0afa4bdfb05c7b734b1111 100644
+index 14751e0e5dffbbebff258010a6bbb4823686560f..2d2d336736f92e807f77ebb9f894dbf4516c6d87 100644
 --- a/src/CMakeLists.txt
 +++ b/src/CMakeLists.txt
-@@ -507,6 +507,14 @@ if (LLAMA_STAGE_BUILD_TESTS)
+@@ -506,6 +506,14 @@ if (LLAMA_STAGE_BUILD_TESTS)
      endif()
      add_skippy_sampling_history_tests(qwen35 skippy-noalloc-qwen35-fixture recurrent)
      add_skippy_sampling_history_tests(granitehybrid skippy-noalloc-granite-hybrid-fixture recurrent)

@@ -1,4 +1,4 @@
-From 90180da3f989f1aa950f89111c823fb34ac78c8e Mon Sep 17 00:00:00 2001
+From 02e76af126f3e4e27698a9e40f84de69789df35b Mon Sep 17 00:00:00 2001
 From: Michael Neale <14976+michaelneale@users.noreply.github.com>
 Date: Thu, 29 Oct 2026 17:27:44 +1100
 Subject: [PATCH] skippy: add clef joint decision reads

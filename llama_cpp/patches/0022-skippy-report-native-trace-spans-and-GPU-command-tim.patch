@@ -1,4 +1,4 @@
-From a8793109406639c68cf5007ac20cc3bf5b7637b9 Mon Sep 17 00:00:00 2001
+From cc4dbd498b3f34452afbe7f2c0dce9c7b2ed500e Mon Sep 17 00:00:00 2001
 From: Jared Wyles <jared.wyles@gmail.com>
 Date: Mon, 2 Nov 2026 09:00:00 +1100
 Subject: [PATCH] skippy: report native trace spans and GPU command timing
@@ -1232,7 +1232,7 @@ index ad75738511e1ea131b394c6953d57b7cafbdeef4..c54e571c84e773c65b6a880628a2a729
          return (void *)ggml_backend_metal_tuning_set_fa_vec_override;
      }
 diff --git a/include/skippy.h b/include/skippy.h
-index 8095f5127d68dc1ba5d3d797c4d7b39c28a71273..47ce1af52582d7846a8da4bd9773e0247d9ce7e2 100644
+index 85e770881038fddd7094b3132b82d3d0a1bf618e..224bde910238e4bff4d39b80d06f438faa9c7218 100644
 --- a/include/skippy.h
 +++ b/include/skippy.h
 @@ -12,6 +12,7 @@
@@ -1460,7 +1460,7 @@ index 0000000000000000000000000000000000000000..e9e57357c8c752581566e1cfa902f6c4
 +
 +#endif // SKIPPY_TRACING_H
 diff --git a/src/CMakeLists.txt b/src/CMakeLists.txt
-index 40aa08d58e63ba1e5f14d312376b0fc53dc99d04..a62dbc4fdfc894169c56303c1c6a65cebd7ae344 100644
+index 05a9726b3d33de342b8477d624e0ad3469427e87..f470927aa3d95fe04ea6ca9a80c9e6616923dbc2 100644
 --- a/src/CMakeLists.txt
 +++ b/src/CMakeLists.txt
 @@ -63,6 +63,7 @@ add_library(llama

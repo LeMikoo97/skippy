@@ -1,4 +1,4 @@
-From 6cc36b4ed34ce848abaa6b2d9aa7f41416ea7ee8 Mon Sep 17 00:00:00 2001
+From 5d127dd702df7c3d8f4436d30034d40b6431866c Mon Sep 17 00:00:00 2001
 From: Skippy contributors <ci@skippy.local>
 Date: Mon, 30 Nov 2026 21:54:40 +1100
 Subject: [PATCH] ggml-metal: convolve a decode's rows in full threadgroups

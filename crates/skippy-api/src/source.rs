@@ -4,7 +4,7 @@ use crate::package::{SkippyPackageIdentity, SkippyPackageSourceFile, source_file
 #[cfg(test)]
 use crate::{hash_cache, package::file_sha256};
 use anyhow::{Context, Result};
-use skippy_ffi::TensorRole;
+use skippy_runtime::TensorRole;
 use std::{
     fs::File,
     io::{BufReader, Read},
@@ -303,10 +303,7 @@ fn layer_weight_bytes_from_tensors(
                     let last = weights.len() - 1;
                     weights[last] = weights[last].saturating_add(bytes);
                 }
-                TensorRole::Unknown
-                | TensorRole::Metadata
-                | TensorRole::Tokenizer
-                | TensorRole::Layer => {
+                TensorRole::Unknown | TensorRole::Metadata | TensorRole::Layer => {
                     shared_bytes = shared_bytes.saturating_add(bytes);
                 }
             },

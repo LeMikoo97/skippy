@@ -1,15 +1,14 @@
-From 75f40093b064399ccb6dc17f21d07c9021b4e644 Mon Sep 17 00:00:00 2001
+From 4e275586073cdc83c79879ea6770f302d42d783e Mon Sep 17 00:00:00 2001
 From: James Dumay <james@generalinference.xyz>
 Date: Tue, 13 Oct 2026 22:06:42 +1100
 Subject: [PATCH] feat(skippy): define graph-derived native ABI
 
 ---
- include/skippy.h                      |  28 +++
+ include/skippy.h                      |  27 +++
  include/skippy/activation.h           |  66 ++++++
  include/skippy/common.h               | 146 ++++++++++++++
  include/skippy/events.h               | 229 +++++++++++++++++++++
  include/skippy/execution.h            | 264 ++++++++++++++++++++++++
- include/skippy/model_package.h        |  93 +++++++++
  include/skippy/model_source.h         |  84 ++++++++
  include/skippy/runtime.h              | 277 ++++++++++++++++++++++++++
  include/skippy/sampling.h             |  76 +++++++
@@ -17,15 +16,14 @@ Subject: [PATCH] feat(skippy): define graph-derived native ABI
  include/skippy/speculative_decoding.h |  30 +++
  include/skippy/stage_plan.h           | 256 ++++++++++++++++++++++++
  include/skippy/state.h                | 236 ++++++++++++++++++++++
- include/skippy/tokenization.h         |  85 ++++++++
+ include/skippy/tokenization.h         |  58 ++++++
  include/skippy/workloads.h            |  93 +++++++++
- 15 files changed, 2016 insertions(+)
+ 14 files changed, 1895 insertions(+)
  create mode 100644 include/skippy.h
  create mode 100644 include/skippy/activation.h
  create mode 100644 include/skippy/common.h
  create mode 100644 include/skippy/events.h
  create mode 100644 include/skippy/execution.h
- create mode 100644 include/skippy/model_package.h
  create mode 100644 include/skippy/model_source.h
  create mode 100644 include/skippy/runtime.h
  create mode 100644 include/skippy/sampling.h
@@ -38,10 +36,10 @@ Subject: [PATCH] feat(skippy): define graph-derived native ABI
 
 diff --git a/include/skippy.h b/include/skippy.h
 new file mode 100644
-index 0000000000000000000000000000000000000000..8095f5127d68dc1ba5d3d797c4d7b39c28a71273
+index 0000000000000000000000000000000000000000..85e770881038fddd7094b3132b82d3d0a1bf618e
 --- /dev/null
 +++ b/include/skippy.h
-@@ -0,0 +1,28 @@
+@@ -0,0 +1,27 @@
 +#ifndef SKIPPY_H
 +#define SKIPPY_H
 +
@@ -65,7 +63,6 @@ index 0000000000000000000000000000000000000000..8095f5127d68dc1ba5d3d797c4d7b39c
 +#include "skippy/execution.h"
 +#include "skippy/state.h"
 +#include "skippy/tokenization.h"
-+#include "skippy/model_package.h"
 +#include "skippy/signals.h"
 +#include "skippy/workloads.h"
 +
@@ -799,105 +796,6 @@ index 0000000000000000000000000000000000000000..7098677d8bf27a333c7438dc4895d185
 +#endif
 +
 +#endif // SKIPPY_EXECUTION_H
-diff --git a/include/skippy/model_package.h b/include/skippy/model_package.h
-new file mode 100644
-index 0000000000000000000000000000000000000000..944f57fdfc258b0608688272ed906f79152766e4
---- /dev/null
-+++ b/include/skippy/model_package.h
-@@ -0,0 +1,93 @@
-+#ifndef SKIPPY_MODEL_PACKAGE_H
-+#define SKIPPY_MODEL_PACKAGE_H
-+
-+/**
-+ * @file skippy/model_package.h
-+ * @brief Inspects GGUF tensors and writes metadata and multi-part packages.
-+ */
-+
-+#include "common.h"
-+
-+#ifdef __cplusplus
-+extern "C" {
-+#endif
-+
-+enum skippy_tensor_role {
-+    SKIPPY_TENSOR_ROLE_UNKNOWN            = 0,
-+    SKIPPY_TENSOR_ROLE_METADATA           = 1,
-+    SKIPPY_TENSOR_ROLE_TOKENIZER          = 2,
-+    SKIPPY_TENSOR_ROLE_EMBEDDING          = 3,
-+    SKIPPY_TENSOR_ROLE_LAYER              = 4,
-+    SKIPPY_TENSOR_ROLE_FINAL_NORM         = 5,
-+    SKIPPY_TENSOR_ROLE_OUTPUT             = 6,
-+};
-+
-+struct skippy_model_info;
-+
-+/** @brief Metadata for one tensor discovered in a GGUF model. */
-+struct skippy_tensor_info {
-+    const char * name;
-+    int32_t layer_index;
-+    enum skippy_tensor_role role;
-+    uint32_t ggml_type;
-+    uint64_t byte_size;
-+    uint64_t element_count;
-+};
-+
-+/** @brief Opens a model for tensor-level inspection without creating a runtime. */
-+LLAMA_API enum skippy_status skippy_model_info_open(
-+        const char * path,
-+        struct skippy_model_info ** out_info,
-+        struct skippy_error ** out_error);
-+
-+/** @brief Releases model-introspection state. */
-+LLAMA_API enum skippy_status skippy_model_info_free(
-+        struct skippy_model_info * info,
-+        struct skippy_error ** out_error);
-+
-+/** @brief Returns the number of tensors visible to model introspection. */
-+LLAMA_API enum skippy_status skippy_model_info_tensor_count(
-+        struct skippy_model_info * info,
-+        size_t * out_count,
-+        struct skippy_error ** out_error);
-+
-+/** @brief Copies one tensor's metadata into `out_tensor`. */
-+LLAMA_API enum skippy_status skippy_model_info_tensor_at(
-+        struct skippy_model_info * info,
-+        size_t index,
-+        struct skippy_tensor_info * out_tensor,
-+        struct skippy_error ** out_error);
-+
-+/** @brief Writes complete GGUF model metadata and tensor descriptors without payload bytes. */
-+LLAMA_API enum skippy_status skippy_write_gguf_metadata_from_parts(
-+        const char * const * input_paths,
-+        size_t input_count,
-+        const char * output_path,
-+        struct skippy_error ** out_error);
-+
-+/** @brief Composes ordered GGUF parts into one output GGUF file. */
-+LLAMA_API enum skippy_status skippy_write_gguf_from_parts(
-+        const char * const * input_paths,
-+        size_t input_count,
-+        const char * output_path,
-+        struct skippy_error ** out_error);
-+
-+/**
-+ * @brief Materialize a GGUF while consuming scratch input parts.
-+ *
-+ * Each input is unlinked after its last selected tensor is copied. If the
-+ * operation fails, earlier inputs may already be deleted and the output may be
-+ * incomplete; later inputs remain available. Use only with disposable staging
-+ * parts, never published package files that must survive.
-+ */
-+LLAMA_API enum skippy_status skippy_write_gguf_from_parts_consuming(
-+        const char * const * input_paths,
-+        size_t input_count,
-+        const char * output_path,
-+        struct skippy_error ** out_error);
-+
-+#ifdef __cplusplus
-+}
-+#endif
-+
-+#endif // SKIPPY_MODEL_PACKAGE_H
 diff --git a/include/skippy/model_source.h b/include/skippy/model_source.h
 new file mode 100644
 index 0000000000000000000000000000000000000000..5d77f4804b3a34f9ccb7057d82846060c587ef37
@@ -1954,10 +1852,10 @@ index 0000000000000000000000000000000000000000..1cfaaa5c69329eb0d21307c72cb76292
 +#endif // SKIPPY_STATE_H
 diff --git a/include/skippy/tokenization.h b/include/skippy/tokenization.h
 new file mode 100644
-index 0000000000000000000000000000000000000000..c9697cf6c5c6da8147b849d79c85062edf8e56ba
+index 0000000000000000000000000000000000000000..65611b735ce476390cb98bba282228fee1aafc2b
 --- /dev/null
 +++ b/include/skippy/tokenization.h
-@@ -0,0 +1,85 @@
+@@ -0,0 +1,58 @@
 +#ifndef SKIPPY_TOKENIZATION_H
 +#define SKIPPY_TOKENIZATION_H
 +
@@ -1971,33 +1869,6 @@ index 0000000000000000000000000000000000000000..c9697cf6c5c6da8147b849d79c85062e
 +#ifdef __cplusplus
 +extern "C" {
 +#endif
-+
-+/** @brief Converts UTF-8 text into model tokens. */
-+LLAMA_API enum skippy_status skippy_tokenize(
-+        struct skippy_model * model,
-+        const char * text,
-+        bool add_special,
-+        llama_token * output_tokens,
-+        size_t output_token_capacity,
-+        size_t * out_token_count,
-+        struct skippy_error ** out_error);
-+
-+/** @brief Converts model tokens into UTF-8 text. */
-+LLAMA_API enum skippy_status skippy_detokenize(
-+        struct skippy_model * model,
-+        const llama_token * tokens,
-+        size_t token_count,
-+        char * output_text,
-+        size_t output_text_capacity,
-+        size_t * out_text_bytes,
-+        struct skippy_error ** out_error);
-+
-+/** @brief Reports whether a token is an end-of-generation token for the model. */
-+LLAMA_API enum skippy_status skippy_token_is_eog(
-+        struct skippy_model * model,
-+        llama_token token,
-+        bool * out_is_eog,
-+        struct skippy_error ** out_error);
 +
 +/** @brief Exposes the underlying llama model for native integrations. */
 +LLAMA_API const struct llama_model * skippy_model_native_model(

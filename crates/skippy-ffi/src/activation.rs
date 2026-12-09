@@ -12,7 +12,6 @@ pub const ACTIVATION_MAX_PARTS: usize = bindings::skippy::SKIPPY_ACTIVATION_MAX_
 pub const ACTIVATION_PART_OPTIONAL: u32 =
     bindings::skippy::skippy_ffi_bridge_activation_part_optional;
 
-pub type TensorInfo = bindings::skippy::skippy_tensor_info;
 pub type ActivationPartDesc = bindings::skippy::skippy_activation_part_desc;
 
 #[allow(clippy::derivable_impls)]

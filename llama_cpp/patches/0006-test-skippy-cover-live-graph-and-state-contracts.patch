@@ -1,4 +1,4 @@
-From 62df298ca530d31b8772ace3f538ec549317d451 Mon Sep 17 00:00:00 2001
+From d825879e9ff98e0e50916464d891967a66069682 Mon Sep 17 00:00:00 2001
 From: James Dumay <james@generalinference.xyz>
 Date: Tue, 13 Oct 2026 22:06:43 +1100
 Subject: [PATCH] test(skippy): cover live graph and state contracts
@@ -6,7 +6,7 @@ Subject: [PATCH] test(skippy): cover live graph and state contracts
 ---
  .../tests/cast_destination_regression.h       |   27 +
  src/skippy/tests/embedding_input_regression.h |   91 +
- src/skippy/tests/graph_build_inputs.cpp       |  948 ++++++++++
+ src/skippy/tests/graph_build_inputs.cpp       |  948 +++++++++
  src/skippy/tests/graph_contract_cases.cmake   |  120 ++
  src/skippy/tests/graph_contract_checks.h      |  138 ++
  src/skippy/tests/graph_contract_models.cpp    |  223 +++
@@ -17,13 +17,13 @@ Subject: [PATCH] test(skippy): cover live graph and state contracts
  src/skippy/tests/log_gate.h                   |  138 ++
  src/skippy/tests/noalloc_graph_planning.cpp   | 1139 +++++++++++
  src/skippy/tests/profile_residency.cpp        |  232 +++
- .../tests/renamed_multishard_planning.cpp     | 1667 +++++++++++++++++
+ .../tests/renamed_multishard_planning.cpp     | 1757 +++++++++++++++++
  .../tests/residual_checkpoint_regression.h    |   52 +
  src/skippy/tests/runtime_events.cpp           |  697 +++++++
  src/skippy/tests/sampling_history.cpp         |  520 +++++
  src/skippy/tests/stage_plan_header.c          |   10 +
  src/skippy/tests/stage_plan_header.cpp        |   13 +
- src/skippy/tests/stage_slice_plan.cpp         | 1200 ++++++++++++
+ src/skippy/tests/stage_slice_plan.cpp         | 1200 +++++++++++
  tests/CMakeLists.txt                          |   35 +
  tests/test-chat-auto-parser.cpp               |   47 +
  tests/test-chat.cpp                           |  188 +-
@@ -37,12 +37,12 @@ Subject: [PATCH] test(skippy): cover live graph and state contracts
  tests/test-skippy-cachegen-metal.cpp          |  399 ++++
  tests/test-skippy-kv-cells-contiguous.cpp     |   20 +
  tests/test-skippy-kv-page-export.cpp          |  367 ++++
- tests/test-skippy-model-loader-accounting.cpp |  320 ++++
+ tests/test-skippy-model-loader-accounting.cpp |  320 +++
  .../test-skippy-recurrent-state-roundtrip.cpp |  160 ++
  tests/test-skippy-rerank-template.cpp         |   34 +
  tests/test-skippy-sampling-suppress.cpp       |   90 +
  ...st-skippy-verify-checkpoint-retirement.cpp |   26 +
- 38 files changed, 10270 insertions(+), 30 deletions(-)
+ 38 files changed, 10360 insertions(+), 30 deletions(-)
  create mode 100644 src/skippy/tests/cast_destination_regression.h
  create mode 100644 src/skippy/tests/embedding_input_regression.h
  create mode 100644 src/skippy/tests/graph_build_inputs.cpp
@@ -3613,10 +3613,10 @@ index 0000000000000000000000000000000000000000..c63f518c6628b7258babf9b077ec36da
 +}
 diff --git a/src/skippy/tests/renamed_multishard_planning.cpp b/src/skippy/tests/renamed_multishard_planning.cpp
 new file mode 100644
-index 0000000000000000000000000000000000000000..720ba457a714f33af14b6a234f6b563da5e5846d
+index 0000000000000000000000000000000000000000..75ddfea4a8169a5681a622227d12e35e286e9edd
 --- /dev/null
 +++ b/src/skippy/tests/renamed_multishard_planning.cpp
-@@ -0,0 +1,1667 @@
+@@ -0,0 +1,1757 @@
 +#include "embedding_input_regression.h"
 +#include "log_gate.h"
 +static const skippy::log_gate::installer skippy_log_gate_installer{};
@@ -3639,7 +3639,6 @@ index 0000000000000000000000000000000000000000..720ba457a714f33af14b6a234f6b563d
 +#include "llama.h"
 +#include "skippy/activation.h"
 +#include "skippy/execution.h"
-+#include "skippy/model_package.h"
 +#include "skippy/package_tensor_binding.h"
 +#include "skippy/runtime.h"
 +#include "skippy/runtime_types.h"
@@ -3907,19 +3906,110 @@ index 0000000000000000000000000000000000000000..720ba457a714f33af14b6a234f6b563d
 +        const std::vector<std::string> & input_paths,
 +        const std::string & output_path,
 +        std::string & error) {
-+    std::vector<const char *> paths;
-+    for (const auto & path : input_paths) {
-+        paths.push_back(path.c_str());
++    if (input_paths.empty() || input_paths.size() > UINT32_MAX) {
++        error = "metadata carrier input paths invalid";
++        return false;
 +    }
-+    skippy_error * native_error = nullptr;
-+    const skippy_status status = skippy_write_gguf_metadata_from_parts(
-+            paths.data(), paths.size(), output_path.c_str(), &native_error);
-+    if (status == SKIPPY_STATUS_OK) {
-+        return true;
++    struct part_source {
++        gguf_context_owner meta { nullptr, gguf_free };
++        ggml_context_owner tensors { nullptr, ggml_free };
++    };
++    std::vector<part_source> parts;
++    parts.reserve(input_paths.size());
++    bool split_metadata_expected = false;
++    for (size_t i = 0; i < input_paths.size(); ++i) {
++        ggml_context * tensors_raw = nullptr;
++        gguf_init_params init = { true, &tensors_raw };
++        part_source part;
++        part.meta.reset(gguf_init_from_file(input_paths[i].c_str(), init));
++        part.tensors.reset(tensors_raw);
++        if (!part.meta || !part.tensors) {
++            error = "failed to open GGUF metadata source";
++            return false;
++        }
++        if (input_paths.size() > 1) {
++            const int no_key = gguf_find_key(part.meta.get(), split_no_key);
++            const int count_key = gguf_find_key(part.meta.get(), split_count_key);
++            const bool has_no = no_key >= 0;
++            const bool has_count = count_key >= 0;
++            if (has_no != has_count) {
++                error = "inconsistent split metadata";
++                return false;
++            }
++            if (i == 0) {
++                split_metadata_expected = has_no && has_count;
++            } else if ((has_no && has_count) != split_metadata_expected) {
++                error = "inconsistent split metadata";
++                return false;
++            }
++            if (split_metadata_expected) {
++                if (gguf_get_kv_type(part.meta.get(), no_key) != GGUF_TYPE_UINT16 ||
++                        gguf_get_kv_type(part.meta.get(), count_key) != GGUF_TYPE_UINT16 ||
++                        gguf_get_val_u16(part.meta.get(), no_key) != i ||
++                        gguf_get_val_u16(part.meta.get(), count_key) != input_paths.size()) {
++                    error = "split metadata order or count mismatch";
++                    return false;
++                }
++            }
++        }
++        parts.push_back(std::move(part));
 +    }
-+    error = native_error == nullptr ? "metadata carrier write failed" : native_error->message;
-+    skippy_error_free(native_error);
-+    return false;
++
++    gguf_context_owner out_ctx(gguf_init_empty(), gguf_free);
++    if (!out_ctx) {
++        error = "failed to allocate output GGUF context";
++        return false;
++    }
++    gguf_set_kv(out_ctx.get(), parts.front().meta.get());
++    gguf_remove_key(out_ctx.get(), split_no_key);
++    gguf_remove_key(out_ctx.get(), split_count_key);
++    gguf_remove_key(out_ctx.get(), split_tensor_count_key);
++    gguf_remove_key(out_ctx.get(), "skippy.package.materialized");
++    gguf_set_val_bool(out_ctx.get(), "skippy.package.metadata_only", true);
++    gguf_set_val_u32(out_ctx.get(), "skippy.package.part_count", static_cast<uint32_t>(input_paths.size()));
++    gguf_set_val_u32(out_ctx.get(), "skippy.package.locator_schema", 1);
++
++    std::set<std::string> seen;
++    std::vector<uint32_t> tensor_parts;
++    std::vector<uint64_t> tensor_offsets;
++    std::vector<uint64_t> tensor_sizes;
++    std::vector<uint32_t> tensor_alignments;
++    for (size_t part_idx = 0; part_idx < parts.size(); ++part_idx) {
++        const auto * ctx = parts[part_idx].meta.get();
++        const int64_t n_tensors = gguf_get_n_tensors(ctx);
++        const uint64_t data_off = static_cast<uint64_t>(gguf_get_data_offset(ctx));
++        const uint32_t align = static_cast<uint32_t>(gguf_get_alignment(ctx));
++        for (int64_t t = 0; t < n_tensors; ++t) {
++            const char * name = gguf_get_tensor_name(ctx, t);
++            if (name == nullptr || !seen.insert(name).second) {
++                continue;
++            }
++            ggml_tensor * tensor = ggml_get_tensor(parts[part_idx].tensors.get(), name);
++            if (tensor == nullptr) {
++                error = "missing tensor descriptor in metadata source";
++                return false;
++            }
++            tensor_parts.push_back(static_cast<uint32_t>(part_idx));
++            tensor_offsets.push_back(data_off + static_cast<uint64_t>(gguf_get_tensor_offset(ctx, t)));
++            tensor_sizes.push_back(static_cast<uint64_t>(gguf_get_tensor_size(ctx, t)));
++            tensor_alignments.push_back(align);
++            gguf_add_tensor(out_ctx.get(), tensor);
++        }
++    }
++    gguf_set_arr_data(out_ctx.get(), "skippy.package.tensor_part", GGUF_TYPE_UINT32,
++            tensor_parts.data(), tensor_parts.size());
++    gguf_set_arr_data(out_ctx.get(), "skippy.package.tensor_offset", GGUF_TYPE_UINT64,
++            tensor_offsets.data(), tensor_offsets.size());
++    gguf_set_arr_data(out_ctx.get(), "skippy.package.tensor_size", GGUF_TYPE_UINT64,
++            tensor_sizes.data(), tensor_sizes.size());
++    gguf_set_arr_data(out_ctx.get(), "skippy.package.tensor_alignment", GGUF_TYPE_UINT32,
++            tensor_alignments.data(), tensor_alignments.size());
++
++    if (!gguf_write_to_file(out_ctx.get(), output_path.c_str(), true)) {
++        error = "failed to write metadata carrier";
++        return false;
++    }
++    return true;
 +}
 +
 +bool write_selected_payload(

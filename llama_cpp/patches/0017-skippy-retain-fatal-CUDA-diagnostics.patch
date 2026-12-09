@@ -1,4 +1,4 @@
-From 41e455ce88047dd92c318db85018cebe9762185d Mon Sep 17 00:00:00 2001
+From 0bec7cee0c228fea422e47577ae3d9f4bdd76438 Mon Sep 17 00:00:00 2001
 From: Skippy CI <ci@skippy.local>
 Date: Tue, 17 Nov 2026 21:32:09 +1100
 Subject: [PATCH] skippy: retain fatal CUDA diagnostics during quiet device

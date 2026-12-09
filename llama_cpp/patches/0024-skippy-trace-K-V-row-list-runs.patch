@@ -1,4 +1,4 @@
-From da1eb192b9359f88bf871b252e34d4eaaced94dc Mon Sep 17 00:00:00 2001
+From e5582117953989071908c75e07311cc1d7bd9376 Mon Sep 17 00:00:00 2001
 From: Jared Wyles <jared.wyles@gmail.com>
 Date: Sat, 7 Nov 2026 19:12:33 +1100
 Subject: [PATCH] skippy: trace K/V row-list runs
@@ -26,7 +26,7 @@ Claude-Session: https://claude.ai/code/session_01QA3dWey3RBtBgDz1Tery9Y
  create mode 100644 src/skippy/kv_rows_trace.h
 
 diff --git a/src/CMakeLists.txt b/src/CMakeLists.txt
-index a41ab041f2047cf49883244f87e1fda750b16d64..a1e7618f2ef1a90264a5bec199b27c1e6cd61c7c 100644
+index e6e0908f3ae43fc082f10621cd580f17250db1e8..30f97624d5bfdc7e66f90af9cdd9440ff091230d 100644
 --- a/src/CMakeLists.txt
 +++ b/src/CMakeLists.txt
 @@ -64,6 +64,7 @@ add_library(llama

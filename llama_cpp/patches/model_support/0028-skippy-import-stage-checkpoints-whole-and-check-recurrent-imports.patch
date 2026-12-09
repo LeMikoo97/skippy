@@ -1,4 +1,4 @@
-From ab73ec5952f714b1e70ec746b58ca578c5fa9df5 Mon Sep 17 00:00:00 2001
+From e6d9a2c5a25f21b27d3539a64496379364a7ac2b Mon Sep 17 00:00:00 2001
 From: Jared Wyles <jared.wyles@gmail.com>
 Date: Sat, 21 Nov 2026 22:30:00 +1100
 Subject: [PATCH] skippy: import stage checkpoints whole, and check recurrent
@@ -39,7 +39,7 @@ native ABI moves to 0.1.91.
  4 files changed, 182 insertions(+), 18 deletions(-)
 
 diff --git a/include/skippy/common.h b/include/skippy/common.h
-index da1ab590041396bb4f40aeb922a2ff43cf4d1a49..a6462b2a0c38a218fd497803890dc5899db5a9ad 100644
+index 264b0c87dac2fa9d62c5c7c8fe8232084d1f13d8..471ab030a62432ecf787330c9c3ce21865c73bbd 100644
 --- a/include/skippy/common.h
 +++ b/include/skippy/common.h
 @@ -46,7 +46,7 @@ extern "C" {

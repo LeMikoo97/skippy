@@ -1,4 +1,4 @@
-From 368f7ef70edd3461e332043b25293d21bc9ede1f Mon Sep 17 00:00:00 2001
+From 74086744aa02c5a5f4d8d42338fd254813e10688 Mon Sep 17 00:00:00 2001
 From: Jared Wyles <jared.wyles@gmail.com>
 Date: Tue, 10 Nov 2026 17:05:21 +1100
 Subject: [PATCH] skippy: size the unified KV pool and choose its memory

@@ -1,4 +1,4 @@
-From ed7298098b9ca7401f3a9b7968971505391e7c24 Mon Sep 17 00:00:00 2001
+From 7bee970f9dc3e059c3679db25691959e444b9b62 Mon Sep 17 00:00:00 2001
 From: Jared Wyles <jared.wyles@gmail.com>
 Date: Tue, 10 Nov 2026 21:00:00 +1100
 Subject: [PATCH] skippy: restore resident prefixes as shared cells plus
@@ -186,10 +186,10 @@ index e8d0874a1bf45a002f86c2459af75a426efcc05e..6d9028a18e72dc4c6b0ee19f5110e91a
  LLAMA_API enum skippy_status skippy_session_memory_used_cells(
          struct skippy_session * session,
 diff --git a/src/CMakeLists.txt b/src/CMakeLists.txt
-index e8315decd1a2cbe91173bcbbaf868fadf0c4b6df..a099269d4e25689bd9a545f6716f98fb81197f8c 100644
+index 0e75c4a812ca96bd75d937164e95ec51551f3531..e100556092aedc894a70276c40e2b17bceed0361 100644
 --- a/src/CMakeLists.txt
 +++ b/src/CMakeLists.txt
-@@ -88,6 +88,7 @@ add_library(llama
+@@ -87,6 +87,7 @@ add_library(llama
              skippy/stage_realization.cpp
              skippy/stage_execution_contract.cpp
              skippy/state.cpp
@@ -197,7 +197,7 @@ index e8315decd1a2cbe91173bcbbaf868fadf0c4b6df..a099269d4e25689bd9a545f6716f98fb
              skippy/state_memory.cpp
              skippy/state_effects.cpp
              skippy/speculative_decoding.cpp
-@@ -433,12 +434,17 @@ if (LLAMA_STAGE_BUILD_TESTS)
+@@ -432,12 +433,17 @@ if (LLAMA_STAGE_BUILD_TESTS)
      add_skippy_verify_rollback_test(qwen4exp qwen4exp-moe.gguf)
      # lfm2's fixture slides its attention window, so it checkpoints every window.
      add_skippy_verify_rollback_test(lfm2 lfm2-dense.gguf sliding-window)

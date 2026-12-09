@@ -1,4 +1,4 @@
-From 082c5d62dad41bfe4baf7e9788ec91fc9c3c79c4 Mon Sep 17 00:00:00 2001
+From ab9256ae65f6b0a4c6f9f759bf133bf1821c5b5a Mon Sep 17 00:00:00 2001
 From: Skippy CI <ci@skippy.local>
 Date: Wed, 25 Nov 2026 07:18:03 +1100
 Subject: [PATCH] cuda: retain device initialization without optional NVML

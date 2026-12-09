@@ -1,4 +1,4 @@
-From 829a021556dbd0f82e33e92700f0b3e6b77b5ce9 Mon Sep 17 00:00:00 2001
+From 069c7a980ee00e1f8df0c037d8c220bf06c165e4 Mon Sep 17 00:00:00 2001
 From: Skippy <build@skippy.local>
 Date: Sat, 28 Nov 2026 08:27:27 +1100
 Subject: [PATCH] skippy: add receipt recorder and replay
@@ -633,19 +633,19 @@ index c54e571c84e773c65b6a880628a2a729880ad04d..449980b74ec8856a652a4b3d6fae7d9e
          return (void *)ggml_backend_metal_get_features;
      }
 diff --git a/include/skippy.h b/include/skippy.h
-index f976a840454148a89e43d5dc4b389ac8db1d533d..d0e6af4fedb1ed63c119788d3152c5f52327c096 100644
+index b3c3353a6b7aa167b14ae8863e7526495b037d88..39f8165601dead300d2077818ef7d1d7e508aafe 100644
 --- a/include/skippy.h
 +++ b/include/skippy.h
-@@ -24,6 +24,7 @@
- #include "skippy/model_package.h"
+@@ -23,6 +23,7 @@
+ #include "skippy/tokenization.h"
  #include "skippy/signals.h"
  #include "skippy/logprobs.h"
 +#include "skippy/receipts.h"
  #include "skippy/workloads.h"
  #include "skippy/system_one.h"
- #include "skippy/laya.h"
+ 
 diff --git a/include/skippy/common.h b/include/skippy/common.h
-index c5b8711305923f65d6261b03eb32e3d5a95a7b94..97e0486f0fe0c7d4acabf82bf280530b37b7460d 100644
+index 2cd886eeb9039a878b5a9f5bcd577a7d9c53fe01..8dd7656be12afd8d08e6c32d75c4b66ed5d61bf8 100644
 --- a/include/skippy/common.h
 +++ b/include/skippy/common.h
 @@ -46,7 +46,7 @@ extern "C" {
@@ -1400,10 +1400,10 @@ index c1a755c4cc795170d3a71ae89f91a05ecb9b3a40..2ff44e01ebb25e4c616d3d06641ef7a7
  enum skippy_sampler_type {
      SKIPPY_SAMPLER_PENALTIES = 1,
 diff --git a/src/CMakeLists.txt b/src/CMakeLists.txt
-index 87cf9b9d582f2e563351e34208acebe7a2ce2e1c..4c2186dadd11757b53b170fca6af9f6efaaf97b5 100644
+index 8a7061c3773e3b19471963a6bca72fec037a6ae0..78d0a294621624f6f00ec9337781a735e49dadcf 100644
 --- a/src/CMakeLists.txt
 +++ b/src/CMakeLists.txt
-@@ -88,6 +88,18 @@ add_library(llama
+@@ -87,6 +87,18 @@ add_library(llama
              skippy/chat_sampling.cpp
              skippy/sampling_vocab.cpp
              skippy/logprobs.cpp
@@ -1422,7 +1422,7 @@ index 87cf9b9d582f2e563351e34208acebe7a2ce2e1c..4c2186dadd11757b53b170fca6af9f6e
              skippy/stage_slice_plan.cpp
              skippy/stage_plan.cpp
              skippy/stage_realization.cpp
-@@ -128,6 +140,33 @@ set_source_files_properties(${LLAMA_CORE_SOURCES} ../include/llama.h unicode.h .
+@@ -126,6 +138,33 @@ set_source_files_properties(${LLAMA_CORE_SOURCES} ../include/llama.h unicode.h .
  set_source_files_properties(${LLAMA_MODELS_SOURCES}
      PROPERTIES SKIP_UNITY_BUILD_INCLUSION ON)
  

@@ -1,4 +1,4 @@
-From 53533f637d38f14764f893708073b254e7bbaeb7 Mon Sep 17 00:00:00 2001
+From 462b38545a07e353839d3a391341ee2acabd79a7 Mon Sep 17 00:00:00 2001
 From: Skippy contributors <ci@skippy.local>
 Date: Sat, 28 Nov 2026 02:26:37 +1100
 Subject: [PATCH] llama: let recurrent memory hold states for sequences that do

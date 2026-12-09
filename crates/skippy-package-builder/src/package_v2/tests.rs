@@ -13,7 +13,7 @@ fn tensor_info(name: &str) -> TensorInfo {
     TensorInfo {
         name: name.to_string(),
         layer_index: None,
-        role: skippy_ffi::TensorRole::Unknown,
+        role: skippy_runtime::TensorRole::Unknown,
         ggml_type: 0,
         byte_size: 4,
         element_count: 1,

@@ -60,6 +60,10 @@ template <> struct boundary_status<PackageStatus> {
     static constexpr auto allocation = PackageStatus::InternalError;
     static constexpr auto internal = PackageStatus::InternalError;
 };
+template <> struct boundary_status<LayaStatus> {
+    static constexpr auto allocation = LayaStatus::AllocationFailed;
+    static constexpr auto internal = LayaStatus::InternalError;
+};
 
 namespace {
 
@@ -478,6 +482,54 @@ extern "C" bool skippy_sys_bind_dynamic_symbols(const void* (* /*lookup*/)(const
 }
 
 extern "C" bool skippy_sys_dynamic_whisper_available() noexcept { return false; }
+extern "C" bool skippy_sys_dynamic_laya_available() noexcept { return false; }
+
+bool laya_supported() noexcept { return false; }
+
+LayaModelResult laya_model_open(rust::Str /*path*/, std::int32_t /*n_threads*/,
+                                rust::Str /*device*/) noexcept {
+    return guarded<LayaModelResult>([] {
+        return LayaModelResult{
+            .status = LayaStatus::Unsupported,
+            .model = nullptr,
+            .info = {},
+            .error = rust::String::lossy(kCoreOnly),
+        };
+    });
+}
+
+LayaMemoryResult LayaModel::memory() noexcept {
+    return guarded<LayaMemoryResult>([] {
+        return LayaMemoryResult{
+            .status = LayaStatus::Unsupported,
+            .memory = {},
+            .error = rust::String::lossy(kCoreOnly),
+        };
+    });
+}
+
+LayaTokenizeResult LayaModel::tokenize(rust::Str /*text*/) const noexcept {
+    return guarded<LayaTokenizeResult>([] {
+        return LayaTokenizeResult{
+            .status = LayaStatus::Unsupported,
+            .tokens = {},
+            .error = rust::String::lossy(kCoreOnly),
+        };
+    });
+}
+
+LayaReadResult LayaModel::read(rust::Slice<const std::int32_t> /*tokens*/,
+                               rust::Slice<const std::int32_t> /*marker_positions*/,
+                               rust::Slice<const LayaSequence> /*sequences*/) noexcept {
+    return guarded<LayaReadResult>([] {
+        return LayaReadResult{
+            .status = LayaStatus::Unsupported,
+            .logits = {},
+            .act_logits = {},
+            .error = rust::String::lossy(kCoreOnly),
+        };
+    });
+}
 
 BackendDevicesResult backend_devices() noexcept {
     return guarded<BackendDevicesResult>([] {
@@ -721,6 +773,14 @@ template <typename Result> Result whisper_unbound() noexcept {
 
 /// Whether an ASR call may reach whisper.cpp.
 bool whisper_bound() noexcept { return skippy_sys_dynamic_whisper_available(); }
+
+extern "C" bool skippy_sys_dynamic_laya_available() noexcept;
+
+constexpr const char* kLayaUnbound =
+    "the loaded native runtime does not export Laya decision reads "
+    "(skippy_ffi::load_native_runtime_libraries)";
+
+bool laya_bound() noexcept { return skippy_sys_dynamic_laya_available(); }
 #endif
 
 // The staged and plan surface reports failure in-band - ok=false plus a
@@ -1948,6 +2008,148 @@ PackageWriteResult write_gguf_from_parts(rust::Slice<const rust::Str> input_path
         const auto result = skippy::llama::write_gguf_from_parts(inputs, output, consume_inputs);
         if (!result) return package_failed<PackageWriteResult>(result.error());
         return PackageWriteResult{.status = PackageStatus::Ok, .error = {}};
+    });
+}
+
+namespace {
+
+constexpr LayaStatus to_status(skippy::LayaErrorCode code) noexcept {
+    switch (code) {
+    case skippy::LayaErrorCode::InvalidArgument: return LayaStatus::InvalidArgument;
+    case skippy::LayaErrorCode::ModelError: return LayaStatus::ModelError;
+    case skippy::LayaErrorCode::RuntimeError: return LayaStatus::RuntimeError;
+    case skippy::LayaErrorCode::Unsupported: return LayaStatus::Unsupported;
+    }
+    return LayaStatus::InternalError;
+}
+
+constexpr skippy::LayaQuestionType from_ffi(LayaQuestionType qtype) noexcept {
+    switch (qtype) {
+    case LayaQuestionType::Choice: return skippy::LayaQuestionType::Choice;
+    case LayaQuestionType::Score: return skippy::LayaQuestionType::Score;
+    case LayaQuestionType::Noul: return skippy::LayaQuestionType::Noul;
+    }
+    return skippy::LayaQuestionType::Choice;
+}
+
+static_assert(std::to_underlying(LayaQuestionType::Choice) ==
+              std::to_underlying(skippy::LayaQuestionType::Choice));
+static_assert(std::to_underlying(LayaQuestionType::Score) ==
+              std::to_underlying(skippy::LayaQuestionType::Score));
+static_assert(std::to_underlying(LayaQuestionType::Noul) ==
+              std::to_underlying(skippy::LayaQuestionType::Noul));
+
+template <typename Result> Result laya_failed(const skippy::LayaFailure& failure) noexcept {
+    Result result{};
+    result.status = to_status(failure.code);
+    result.error = rust::String::lossy(failure.message);
+    return result;
+}
+
+LayaModelInfo to_info(const skippy::LayaModelInfo& info) noexcept {
+    LayaModelInfo out{};
+    out.max_len = info.budget.max_len();
+    out.head_max_len = info.budget.head_max_len();
+    out.max_markers = info.max_markers;
+    out.action_classes = info.budget.action_classes();
+    out.cls_token_id = std::to_underlying(info.cls_token_id);
+    out.sep_token_id = std::to_underlying(info.sep_token_id);
+    out.mask_token_id = std::to_underlying(info.mask_token_id);
+    out.embedding_size = info.embedding_size;
+    out.layer_count = info.layer_count;
+    out.parameter_count = info.parameter_count;
+    std::ranges::copy(info.temperature, out.temperature.begin());
+    return out;
+}
+
+} // namespace
+
+// NOLINTNEXTLINE(skippy-bridge-barrier): returns dynamic availability flag or constant true; cannot throw
+bool laya_supported() noexcept {
+#if defined(SKIPPY_SYS_DYNAMIC_LOADER)
+    return laya_bound();
+#else
+    return true;
+#endif
+}
+
+LayaModelResult laya_model_open(rust::Str path, std::int32_t n_threads, rust::Str device) noexcept {
+    return guarded<LayaModelResult>([&] {
+#if defined(SKIPPY_SYS_DYNAMIC_LOADER)
+        if (!laya_bound()) {
+            return laya_failed<LayaModelResult>(skippy::LayaFailure{
+                .code = skippy::LayaErrorCode::Unsupported,
+                .message = kLayaUnbound,
+            });
+        }
+#endif
+        auto opened =
+            skippy::llama::LayaModel::open(path_from_utf8(path), n_threads, as_view(device));
+        if (!opened) return laya_failed<LayaModelResult>(opened.error());
+        LayaModelResult result{};
+        result.status = LayaStatus::Ok;
+        result.info = to_info(opened->info());
+        result.model = std::make_unique<LayaModel>(std::move(*opened));
+        return result;
+    });
+}
+
+LayaMemoryResult LayaModel::memory() noexcept {
+    return guarded<LayaMemoryResult>([&] {
+        const auto measured = model_.memory();
+        if (!measured) return laya_failed<LayaMemoryResult>(measured.error());
+        return LayaMemoryResult{
+            .status = LayaStatus::Ok,
+            .memory =
+                LayaMemoryInfo{
+                    .weights_bytes = measured->weights_bytes,
+                    .compute_bytes = measured->compute_bytes,
+                    .host_scratch_bytes = measured->host_scratch_bytes,
+                    .on_accelerator = measured->on_accelerator,
+                },
+            .error = {},
+        };
+    });
+}
+
+LayaTokenizeResult LayaModel::tokenize(rust::Str text) const noexcept {
+    return guarded<LayaTokenizeResult>([&] {
+        const auto tokenized = model_.tokenize(as_view(text));
+        if (!tokenized) return laya_failed<LayaTokenizeResult>(tokenized.error());
+        LayaTokenizeResult result{};
+        result.status = LayaStatus::Ok;
+        result.tokens.reserve(tokenized->size());
+        std::ranges::copy(*tokenized, std::back_inserter(result.tokens));
+        return result;
+    });
+}
+
+LayaReadResult LayaModel::read(rust::Slice<const std::int32_t> tokens,
+                               rust::Slice<const std::int32_t> marker_positions,
+                               rust::Slice<const LayaSequence> sequences) noexcept {
+    return guarded<LayaReadResult>([&] {
+        std::vector<skippy::LayaSequenceSpec> specs;
+        specs.reserve(sequences.size());
+        std::ranges::transform(sequences, std::back_inserter(specs), [](const LayaSequence& seq) {
+            return skippy::LayaSequenceSpec{
+                .token_offset = seq.token_offset,
+                .token_count = seq.token_count,
+                .qtype = from_ffi(seq.qtype),
+                .marker_offset = seq.marker_offset,
+                .marker_count = seq.marker_count,
+            };
+        });
+        auto read_out = model_.read(
+            std::span<const std::int32_t>{tokens.data(), tokens.size()},
+            std::span<const std::int32_t>{marker_positions.data(), marker_positions.size()}, specs);
+        if (!read_out) return laya_failed<LayaReadResult>(read_out.error());
+        LayaReadResult result{};
+        result.status = LayaStatus::Ok;
+        result.logits.reserve(read_out->logits.size());
+        std::ranges::copy(read_out->logits, std::back_inserter(result.logits));
+        result.act_logits.reserve(read_out->act_logits.size());
+        std::ranges::copy(read_out->act_logits, std::back_inserter(result.act_logits));
+        return result;
     });
 }
 } // namespace skippy::ffi

@@ -183,8 +183,12 @@ fn main() {
         bridge.include(llama.join("include")).include(llama.join("ggml/include"));
     }
     match (&llama, mode) {
-        (Some(_), LinkMode::DynamicLoader) => {
-            bridge.file("cpp/dynamic_stubs.cpp").define("SKIPPY_SYS_DYNAMIC_LOADER", "1");
+        (Some(llama), LinkMode::DynamicLoader) => {
+            bridge
+                .file("cpp/dynamic_stubs.cpp")
+                .define("SKIPPY_SYS_DYNAMIC_LOADER", "1")
+                .include(llama.join("tools"))
+                .include(llama.join("tools/laya"));
             if let Some(whisper) = &whisper {
                 // The whisper stubs are declared by the same header
                 // libskippy_llama.a was compiled with, like the rest of the table.

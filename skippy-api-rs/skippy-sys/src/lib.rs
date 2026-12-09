@@ -597,6 +597,90 @@ pub mod ffi {
         error: String,
     }
 
+    /// `skippy::LayaErrorCode` plus `Ok`, `AllocationFailed`, and `InternalError`.
+    #[repr(u8)]
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+    enum LayaStatus {
+        Ok,
+        Unsupported,
+        InvalidArgument,
+        ModelError,
+        RuntimeError,
+        AllocationFailed,
+        InternalError,
+    }
+
+    /// Mirrors `skippy::LayaQuestionType`.
+    #[repr(i32)]
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+    enum LayaQuestionType {
+        Choice = 0,
+        Score = 1,
+        Noul = 2,
+    }
+
+    #[derive(Debug, Clone, Copy, Default, PartialEq)]
+    struct LayaModelInfo {
+        max_len: i32,
+        head_max_len: i32,
+        max_markers: i32,
+        action_classes: i32,
+        cls_token_id: i32,
+        sep_token_id: i32,
+        mask_token_id: i32,
+        embedding_size: i32,
+        layer_count: i32,
+        parameter_count: i64,
+        temperature: [f32; 3],
+    }
+
+    #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+    struct LayaMemoryInfo {
+        weights_bytes: u64,
+        compute_bytes: u64,
+        host_scratch_bytes: u64,
+        on_accelerator: bool,
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    struct LayaSequence {
+        token_offset: usize,
+        token_count: usize,
+        qtype: LayaQuestionType,
+        marker_offset: usize,
+        marker_count: usize,
+    }
+
+    struct LayaModelResult {
+        status: LayaStatus,
+        /// Null unless `status` is `Ok`.
+        model: UniquePtr<LayaModel>,
+        info: LayaModelInfo,
+        error: String,
+    }
+
+    #[derive(Debug, Clone)]
+    struct LayaMemoryResult {
+        status: LayaStatus,
+        memory: LayaMemoryInfo,
+        error: String,
+    }
+
+    #[derive(Debug, Clone)]
+    struct LayaTokenizeResult {
+        status: LayaStatus,
+        tokens: Vec<i32>,
+        error: String,
+    }
+
+    #[derive(Debug, Clone)]
+    struct LayaReadResult {
+        status: LayaStatus,
+        logits: Vec<f32>,
+        act_logits: Vec<f32>,
+        error: String,
+    }
+
     unsafe extern "C++" {
         include!("skippy-sys/cpp/bridge.h");
 
@@ -812,6 +896,20 @@ pub mod ffi {
         fn tensor_at(self: &ModelPackageInfo, index: usize) -> ModelPackageTensorResult;
         fn write_gguf_metadata_from_parts(input_paths: &[&str], output_path: &str) -> PackageWriteResult;
         fn write_gguf_from_parts(input_paths: &[&str], output_path: &str, consume_inputs: bool) -> PackageWriteResult;
+
+        /// An opened Laya decision model (`skippy::llama::LayaModel` behind a UniquePtr).
+        type LayaModel;
+
+        fn laya_supported() -> bool;
+        fn laya_model_open(path: &str, n_threads: i32, device: &str) -> LayaModelResult;
+        fn memory(self: Pin<&mut LayaModel>) -> LayaMemoryResult;
+        fn tokenize(self: &LayaModel, text: &str) -> LayaTokenizeResult;
+        fn read(
+            self: Pin<&mut LayaModel>,
+            tokens: &[i32],
+            marker_positions: &[i32],
+            sequences: &[LayaSequence],
+        ) -> LayaReadResult;
     }
 
     // The cancellation poll `transcribe` calls back into. cxx turns the one
@@ -846,6 +944,10 @@ unsafe impl Send for ffi::ClefModel {}
 // `skippy::llama::ModelPackageInfo` is immutable after construction.
 unsafe impl Send for ffi::ModelPackageInfo {}
 unsafe impl Sync for ffi::ModelPackageInfo {}
+
+// `skippy::llama::LayaModel` owns one `laya_context`; not thread-affine; caller
+// serialises mutating `memory` and `read` calls.
+unsafe impl Send for ffi::LayaModel {}
 
 /// The caller's cancellation poll, borrowed for one `transcribe` call. C++
 /// reaches the closure only through `asr_abort_poll`.
@@ -888,6 +990,7 @@ pub mod dynamic {
         // unless all of them resolve.
         fn skippy_sys_bind_dynamic_symbols(lookup: Lookup, context: *const c_void) -> bool;
         fn skippy_sys_dynamic_whisper_available() -> bool;
+        fn skippy_sys_dynamic_laya_available() -> bool;
     }
 
     /// Binds every llama.cpp entry point `skippy_llama` calls to what `lookup`
@@ -916,5 +1019,10 @@ pub mod dynamic {
     /// `asr_supported`.
     pub fn whisper_available() -> bool {
         unsafe { skippy_sys_dynamic_whisper_available() }
+    }
+
+    /// Whether the bound runtime exports the Laya C ABI entry points.
+    pub fn laya_available() -> bool {
+        unsafe { skippy_sys_dynamic_laya_available() }
     }
 }

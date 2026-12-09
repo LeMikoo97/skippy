@@ -1,4 +1,4 @@
-use crate::native_timing::native_call;
+use crate::native_timing::{native_call, timed};
 use std::ffi::CString;
 use std::path::{Path, PathBuf};
 use std::ptr;
@@ -985,10 +985,6 @@ fn parse_chat_response_json_native(
 
 const OPTIMISTIC_OUTPUT_HEADROOM: usize = 4 * 1024;
 
-fn optimistic_token_capacity(text_bytes: usize, max_tokens: usize) -> usize {
-    text_bytes.div_ceil(2).saturating_add(8).min(max_tokens)
-}
-
 fn optimistic_chat_prompt_capacity(
     messages_bytes: usize,
     tools_bytes: usize,
@@ -1070,49 +1066,22 @@ impl StageModelReader {
 
 fn detokenize_bytes(raw: *mut RawModel, tokens: &[i32]) -> Result<Vec<u8>> {
     ensure_in_vocabulary(tokens, vocabulary_size(raw)?)?;
-    let mut bytes = 0usize;
-    let mut error = ptr::null_mut();
-    let status = unsafe {
-        skippy_ffi::skippy_detokenize(
-            raw,
-            tokens.as_ptr(),
-            tokens.len(),
-            ptr::null_mut(),
-            0,
-            &mut bytes,
-            &mut error,
-        )
-    };
-    if status != Status::BufferTooSmall && status != Status::Ok {
-        ensure_ok(status, error)?;
-    } else {
-        free_error(error);
+    let model = unsafe { skippy_ffi::skippy_model_llama_model(raw) };
+    if model.is_null() {
+        anyhow::bail!("model has no native llama model");
     }
-
-    let mut output = vec![0_u8; bytes.max(1)];
-    let mut error = ptr::null_mut();
-    let status = unsafe {
-        skippy_ffi::skippy_detokenize(
-            raw,
-            tokens.as_ptr(),
-            tokens.len(),
-            output.as_mut_ptr().cast(),
-            output.len(),
-            &mut bytes,
-            &mut error,
-        )
-    };
-    ensure_ok(status, error)?;
-    output.truncate(bytes);
-    Ok(output)
+    unsafe { skippy::vocab_detokenize_bytes(model.cast(), tokens) }.map_err(anyhow::Error::from)
 }
 
 fn token_is_eog(raw: *mut RawModel, token: i32) -> Result<bool> {
-    let mut is_eog = false;
-    let mut error = ptr::null_mut();
-    let status = unsafe { skippy_ffi::skippy_token_is_eog(raw, token, &mut is_eog, &mut error) };
-    ensure_ok(status, error)?;
-    Ok(is_eog)
+    if raw.is_null() {
+        anyhow::bail!("model is not loaded");
+    }
+    let model = unsafe { skippy_ffi::skippy_model_llama_model(raw) };
+    if model.is_null() {
+        anyhow::bail!("model has no native llama model");
+    }
+    unsafe { skippy::vocab_token_is_eog(model.cast(), token) }.map_err(anyhow::Error::from)
 }
 
 fn tokenize(raw: *mut RawModel, text: &str, add_special: bool) -> Result<Vec<i32>> {
@@ -1126,56 +1095,20 @@ fn tokenize_bounded(
     add_special: bool,
     max_tokens: usize,
 ) -> Result<Option<Vec<i32>>> {
-    let initial_capacity = optimistic_token_capacity(text.len(), max_tokens);
-    let text = CString::new(text).context("text contains an interior NUL byte")?;
-    let mut tokens = vec![0_i32; initial_capacity];
-    let mut count = 0usize;
-    let mut error = ptr::null_mut();
-    let status = unsafe {
-        native_call!(skippy_tokenize(
-            raw,
-            text.as_ptr(),
-            add_special,
-            tokens.as_mut_ptr(),
-            tokens.len(),
-            &mut count,
-            &mut error,
-        ))
-    };
-    if status == Status::Ok {
-        ensure_ok(status, error)?;
-        tokens.truncate(count);
-        return Ok(Some(tokens));
+    if text.as_bytes().contains(&0) {
+        anyhow::bail!("text contains an interior NUL byte");
     }
-    if status != Status::BufferTooSmall {
-        ensure_ok(status, error)?;
+    if raw.is_null() {
+        anyhow::bail!("model is not loaded");
     }
-    free_error(error);
-
-    if count > max_tokens {
-        return Ok(None);
+    let model = unsafe { skippy_ffi::skippy_model_llama_model(raw) };
+    if model.is_null() {
+        anyhow::bail!("model has no native llama model");
     }
-
-    tokens.resize(count, 0);
-    let mut error = ptr::null_mut();
-    let status = unsafe {
-        native_call!(skippy_tokenize(
-            raw,
-            text.as_ptr(),
-            add_special,
-            tokens.as_mut_ptr(),
-            tokens.len(),
-            &mut count,
-            &mut error,
-        ))
-    };
-    if status == Status::BufferTooSmall {
-        free_error(error);
-        return Ok(None);
-    }
-    ensure_ok(status, error)?;
-    tokens.truncate(count);
-    Ok(Some(tokens))
+    timed("skippy::vocab_tokenize_bounded", || {
+        unsafe { skippy::vocab_tokenize_bounded(model.cast(), text, add_special, max_tokens) }
+            .map_err(anyhow::Error::from)
+    })
 }
 
 fn apply_chat_template_json(
@@ -1356,7 +1289,7 @@ mod output_capacity_tests {
     use super::{
         ModelStateKind, ModelWorkload, OPTIMISTIC_OUTPUT_HEADROOM, PoolingType, WorkloadInfo,
         capability_from_state_probes, classify_model_state, optimistic_chat_metadata_capacity,
-        optimistic_chat_parse_capacity, optimistic_chat_prompt_capacity, optimistic_token_capacity,
+        optimistic_chat_parse_capacity, optimistic_chat_prompt_capacity,
     };
 
     #[test]
@@ -1463,13 +1396,6 @@ mod output_capacity_tests {
             assert_eq!(capability.cache_capabilities.kv_recurrent, kv_recurrent);
             assert_eq!(capability.cache_capabilities.full_state, full_state);
         }
-    }
-
-    #[test]
-    fn token_capacity_is_optimistic_but_never_exceeds_bound() {
-        assert_eq!(optimistic_token_capacity(1_000, usize::MAX), 508);
-        assert_eq!(optimistic_token_capacity(1_000, 100), 100);
-        assert_eq!(optimistic_token_capacity(0, 0), 0);
     }
 
     #[test]

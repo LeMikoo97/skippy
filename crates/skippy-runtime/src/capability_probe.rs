@@ -1,6 +1,6 @@
 use skippy_ffi::native_symbol::{self, NativeSymbol};
 use skippy_ffi::{
-    FEATURE_DEVICE_EVENTS, FEATURE_DIAGNOSTIC_EVENTS, FEATURE_KV_EVENTS, FEATURE_LAYA_DECISIONS,
+    FEATURE_DEVICE_EVENTS, FEATURE_DIAGNOSTIC_EVENTS, FEATURE_KV_EVENTS,
     FEATURE_MODEL_LOAD_EVENTS_V2, FEATURE_NATIVE_TRACING, FEATURE_NON_CHAT_WORKLOADS,
     FEATURE_RUNTIME_EVENT_REPORTER, FEATURE_RUNTIME_EVENTS, FEATURE_UNLOAD_EVENTS,
 };
@@ -71,18 +71,6 @@ const FAMILIES: &[FamilySpec] = &[
             native_symbol::SKIPPY_SESSION_EMBED,
             native_symbol::SKIPPY_SESSION_RERANK,
             native_symbol::SKIPPY_SESSION_ENCODE_PROMPT,
-        ],
-    },
-    FamilySpec {
-        bit: FEATURE_LAYA_DECISIONS,
-        name: "laya_decisions",
-        required_symbols: &[
-            native_symbol::SKIPPY_LAYA_MODEL_OPEN,
-            native_symbol::SKIPPY_LAYA_MODEL_FREE,
-            native_symbol::SKIPPY_LAYA_MODEL_INFO_V1,
-            native_symbol::SKIPPY_LAYA_MODEL_MEMORY_V1,
-            native_symbol::SKIPPY_LAYA_TOKENIZE,
-            native_symbol::SKIPPY_LAYA_READ,
         ],
     },
     FamilySpec {

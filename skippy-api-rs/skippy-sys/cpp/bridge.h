@@ -10,6 +10,7 @@
 // generated header completes them. Nothing here throws: every status is a
 // return value.
 
+#include "laya.h"
 #include "model_package.h"
 #include "ngram_cache.h"
 #include "runtime.h"
@@ -30,6 +31,7 @@ struct llama_model;
 #include "llama/asr.h"
 #include "llama/clef.h"
 #include "llama/devices.h"
+#include "llama/laya.h"
 #include "llama/model_package.h"
 #include "llama/stage_chain.h"
 #include "llama/staged.h"
@@ -93,6 +95,15 @@ struct PackageTensorInfo;
 struct ModelPackageOpenResult;
 struct ModelPackageTensorResult;
 struct PackageWriteResult;
+enum class LayaStatus : std::uint8_t;
+enum class LayaQuestionType : std::int32_t;
+struct LayaModelInfo;
+struct LayaMemoryInfo;
+struct LayaSequence;
+struct LayaModelResult;
+struct LayaMemoryResult;
+struct LayaTokenizeResult;
+struct LayaReadResult;
 
 #if defined(SKIPPY_SYS_CORE_ONLY)
 struct BorrowedLlamaModel {};
@@ -136,6 +147,17 @@ public:
 
     [[nodiscard]] std::size_t tensor_count() const noexcept;
     [[nodiscard]] ModelPackageTensorResult tensor_at(std::size_t index) const noexcept;
+};
+
+class LayaModel {
+public:
+    LayaModel() = default;
+
+    [[nodiscard]] LayaMemoryResult memory() noexcept;
+    [[nodiscard]] LayaTokenizeResult tokenize(rust::Str text) const noexcept;
+    [[nodiscard]] LayaReadResult read(rust::Slice<const std::int32_t> tokens,
+                                      rust::Slice<const std::int32_t> marker_positions,
+                                      rust::Slice<const LayaSequence> sequences) noexcept;
 };
 #else
 /// Thin owners so the cxx bridge can hold a stage in a UniquePtr.
@@ -215,6 +237,21 @@ public:
 
 private:
     skippy::llama::ModelPackageInfo info_;
+};
+
+/// Thin owner so the cxx bridge can hold a Laya model in a UniquePtr.
+class LayaModel {
+public:
+    explicit LayaModel(skippy::llama::LayaModel model) noexcept : model_(std::move(model)) {}
+
+    [[nodiscard]] LayaMemoryResult memory() noexcept;
+    [[nodiscard]] LayaTokenizeResult tokenize(rust::Str text) const noexcept;
+    [[nodiscard]] LayaReadResult read(rust::Slice<const std::int32_t> tokens,
+                                      rust::Slice<const std::int32_t> marker_positions,
+                                      rust::Slice<const LayaSequence> sequences) noexcept;
+
+private:
+    skippy::llama::LayaModel model_;
 };
 #endif // SKIPPY_SYS_CORE_ONLY
 
@@ -404,5 +441,11 @@ write_gguf_metadata_from_parts(rust::Slice<const rust::Str> input_paths,
 [[nodiscard]] PackageWriteResult write_gguf_from_parts(rust::Slice<const rust::Str> input_paths,
                                                        rust::Str output_path,
                                                        bool consume_inputs) noexcept;
+
+// Laya decision model; returns LayaStatus::Unsupported in SKIPPY_SYS_CORE_ONLY
+// builds and when an unbound dynamic runtime lacks laya_c_*.
+[[nodiscard]] bool laya_supported() noexcept;
+[[nodiscard]] LayaModelResult laya_model_open(rust::Str path, std::int32_t n_threads,
+                                              rust::Str device) noexcept;
 
 } // namespace skippy::ffi

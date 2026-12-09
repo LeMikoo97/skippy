@@ -1,4 +1,4 @@
-From b3f9b3912a508eed3ffac3a781331b435c68679e Mon Sep 17 00:00:00 2001
+From 0e8cd2584256bf24569baf632764ba313e8c7488 Mon Sep 17 00:00:00 2001
 From: Skippy contributors <ci@skippy.local>
 Date: Fri, 27 Nov 2026 22:57:08 +1100
 Subject: [PATCH] llama: run a prompt chunk and the decodes of other sequences

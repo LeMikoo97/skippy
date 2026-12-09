@@ -1,4 +1,4 @@
-From 732cfefe7e6838b907f4701131256f0990aedb9f Mon Sep 17 00:00:00 2001
+From 333aff03a9acd01bf5bf1329db530c0a2bcd68b5 Mon Sep 17 00:00:00 2001
 From: Skippy contributors <ci@skippy.local>
 Date: Tue, 1 Dec 2026 16:32:23 +1100
 Subject: [PATCH] llama: take a decode's conv step in one ssm_conv_update

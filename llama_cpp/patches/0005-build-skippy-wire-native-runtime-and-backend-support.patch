@@ -1,4 +1,4 @@
-From ec0540fe3af8281eca20982102be9ef192a58234 Mon Sep 17 00:00:00 2001
+From acaf61f0aa1f1248e590427d7aa185ae72886a5c Mon Sep 17 00:00:00 2001
 From: James Dumay <james@generalinference.xyz>
 Date: Tue, 13 Oct 2026 22:06:42 +1100
 Subject: [PATCH] build(skippy): wire native runtime and backend support
@@ -30,12 +30,12 @@ Subject: [PATCH] build(skippy): wire native runtime and backend support
  ggml/src/ggml-metal/ggml-metal-device.m    | 482 ++++++++++++++-
  ggml/src/ggml-metal/ggml-metal.cpp         |   3 +
  ggml/src/ggml-metal/kernels/cachegen.metal | 195 ++++++
- src/CMakeLists.txt                         | 671 ++++++++++++++++++++-
+ src/CMakeLists.txt                         | 670 ++++++++++++++++++++-
  tools/mtmd/mtmd-audio.h                    |   1 +
  tools/mtmd/mtmd-helper.cpp                 |  47 +-
  tools/mtmd/mtmd-helper.h                   |  29 +
  tools/mtmd/mtmd-subcontext.cpp             |   4 +
- 31 files changed, 3057 insertions(+), 156 deletions(-)
+ 31 files changed, 3056 insertions(+), 156 deletions(-)
  create mode 100644 common/stage-chat.cpp
  create mode 100644 ggml/src/ggml-cuda/cachegen.cu
  create mode 100644 ggml/src/ggml-cuda/cachegen.cuh
@@ -3306,7 +3306,7 @@ index 0000000000000000000000000000000000000000..728899e4b43bbdd273c6f9b562ecce49
 +    }
 +}
 diff --git a/src/CMakeLists.txt b/src/CMakeLists.txt
-index 426c487411eeead95e75076f936ab4c1e2518e2a..1ea4eff2ca7388d9c88de04d38ab53256d359615 100644
+index 426c487411eeead95e75076f936ab4c1e2518e2a..edd4a7a180072c765e56b7fb402f7bc0ee535d21 100644
 --- a/src/CMakeLists.txt
 +++ b/src/CMakeLists.txt
 @@ -1,4 +1,5 @@
@@ -3315,7 +3315,7 @@ index 426c487411eeead95e75076f936ab4c1e2518e2a..1ea4eff2ca7388d9c88de04d38ab5325
  
  #
  # libraries
-@@ -47,6 +48,49 @@ set(LLAMA_CORE_SOURCES
+@@ -47,6 +48,48 @@ set(LLAMA_CORE_SOURCES
  add_library(llama
              ../include/llama.h
              ${LLAMA_CORE_SOURCES}
@@ -3336,7 +3336,6 @@ index 426c487411eeead95e75076f936ab4c1e2518e2a..1ea4eff2ca7388d9c88de04d38ab5325
 +            skippy/graph_dependencies.cpp
 +            skippy/graph_identity.cpp
 +            skippy/executable_graph.cpp
-+            skippy/model_package.cpp
 +            skippy/package_tensor_binding.cpp
 +            ../common/reasoning-budget.cpp
 +            ../common/sampling.cpp
@@ -3365,7 +3364,7 @@ index 426c487411eeead95e75076f936ab4c1e2518e2a..1ea4eff2ca7388d9c88de04d38ab5325
              unicode.h
              ${LLAMA_MODELS_SOURCES}
              )
-@@ -60,20 +104,641 @@ set_target_properties(llama PROPERTIES
+@@ -60,20 +103,641 @@ set_target_properties(llama PROPERTIES
  )
  
  # exclude non-model sources from unity build

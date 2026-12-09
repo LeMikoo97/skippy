@@ -1,4 +1,4 @@
-From 5880a8cea4601aa97329aa0961f74831c46476a1 Mon Sep 17 00:00:00 2001
+From 8fb22f19cca63bd69a2114fb03110071932ef9e7 Mon Sep 17 00:00:00 2001
 From: Mesh-LLM CI <ci@mesh-llm.local>
 Date: Mon, 9 Nov 2026 09:20:42 +1100
 Subject: [PATCH] test(skippy): cover head-input publication and stage capture
@@ -15,10 +15,10 @@ case runs in native-rollback mode.
  3 files changed, 134 insertions(+), 17 deletions(-)
 
 diff --git a/src/CMakeLists.txt b/src/CMakeLists.txt
-index 81c1cc808314e9b2c13fad369284b26f2f5b5f64..6d6f3fc57fb3cd9f720ccec9443467f0df54c9bb 100644
+index 6f79f7061ccf1f8093fcb5bdfe8f2fc170a66b11..c44f51594f0b2f902c2495e17c768947e70cdd95 100644
 --- a/src/CMakeLists.txt
 +++ b/src/CMakeLists.txt
-@@ -511,6 +511,9 @@ if (LLAMA_STAGE_BUILD_TESTS)
+@@ -509,6 +509,9 @@ if (LLAMA_STAGE_BUILD_TESTS)
      # lfm2's fixture slides its attention window, so it checkpoints every window.
      add_skippy_verify_rollback_test(lfm2 lfm2-dense.gguf sliding-window)
      add_skippy_verify_rollback_test(glm5-next glm5-next-moe.gguf)
@@ -28,7 +28,7 @@ index 81c1cc808314e9b2c13fad369284b26f2f5b5f64..6d6f3fc57fb3cd9f720ccec9443467f0
      add_executable(skippy-backend-sample-capacity skippy/tests/backend_sample_capacity.cpp)
      target_include_directories(skippy-backend-sample-capacity PRIVATE .)
      target_compile_features(skippy-backend-sample-capacity PRIVATE cxx_std_17)
-@@ -874,6 +877,19 @@ if (LLAMA_STAGE_BUILD_TESTS)
+@@ -872,6 +875,19 @@ if (LLAMA_STAGE_BUILD_TESTS)
      set_tests_properties(skippy_noalloc_graph_planning_recurrent_rollback PROPERTIES
          FIXTURES_REQUIRED skippy-noalloc-nemotron-h-fixture)
  

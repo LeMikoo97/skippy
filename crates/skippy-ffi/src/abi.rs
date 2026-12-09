@@ -36,7 +36,6 @@ pub const FEATURE_NON_CHAT_WORKLOADS: u64 =
 pub const FEATURE_SYSTEM_ONE: u64 = bindings::skippy::skippy_ffi_bridge_feature_system_one;
 pub const FEATURE_CACHEGEN_KV_PAGE: u64 =
     bindings::skippy::skippy_ffi_bridge_feature_cachegen_kv_page;
-pub const FEATURE_LAYA_DECISIONS: u64 = bindings::skippy::skippy_ffi_bridge_feature_laya_decisions;
 /// Native span and GPU command timing callbacks (`skippy/tracing.h`).
 pub const FEATURE_NATIVE_TRACING: u64 = bindings::skippy::skippy_ffi_bridge_feature_native_tracing;
 
@@ -46,9 +45,6 @@ pub const NATIVE_SPAN_ID_BIT: u64 = 1 << 63;
 pub const GPU_COMMAND_TIMING_V1_ABI_VERSION: u32 = 1;
 
 pub const WORKLOAD_INFO_V1_ABI_VERSION: u32 = bindings::skippy::SKIPPY_WORKLOAD_INFO_V1_ABI_VERSION;
-pub const LAYA_INFO_V1_ABI_VERSION: u32 = bindings::skippy::SKIPPY_LAYA_INFO_V1_ABI_VERSION;
-pub const LAYA_MEMORY_V1_ABI_VERSION: u32 = bindings::skippy::SKIPPY_LAYA_MEMORY_V1_ABI_VERSION;
-pub const LAYA_QTYPE_COUNT: usize = bindings::skippy::SKIPPY_LAYA_QTYPE_COUNT as usize;
 
 pub type WorkloadKind = bindings::skippy::skippy_workload_kind;
 pub type WorkloadPooling = bindings::skippy::skippy_workload_pooling;
@@ -75,48 +71,6 @@ impl Default for WorkloadInfoV1 {
 pub type IterationRequest = bindings::skippy::skippy_iteration_request;
 pub type TokenScoreRequest = bindings::skippy::skippy_token_score_request;
 pub type SystemOneSlot = bindings::skippy::skippy_system_one_slot;
-pub type LayaInfoV1 = bindings::skippy::skippy_laya_info_v1;
-
-impl Default for LayaInfoV1 {
-    /// Initialize the Laya descriptor with its ABI size and version.
-    fn default() -> Self {
-        Self {
-            struct_size: std::mem::size_of::<Self>() as u32,
-            abi_version: LAYA_INFO_V1_ABI_VERSION,
-            max_len: 0,
-            head_max_len: 0,
-            max_markers: 0,
-            n_act: 0,
-            cls_token_id: 0,
-            sep_token_id: 0,
-            mask_token_id: 0,
-            n_embd: 0,
-            n_layer: 0,
-            parameter_count: 0,
-            temperature: [0.0; LAYA_QTYPE_COUNT],
-        }
-    }
-}
-
-/// Measured memory of an opened Laya model.
-pub type LayaMemoryV1 = bindings::skippy::skippy_laya_memory_v1;
-
-impl Default for LayaMemoryV1 {
-    /// Initialize the memory descriptor with its ABI size and version.
-    fn default() -> Self {
-        Self {
-            struct_size: std::mem::size_of::<Self>() as u32,
-            abi_version: LAYA_MEMORY_V1_ABI_VERSION,
-            weights_bytes: 0,
-            compute_bytes: 0,
-            host_scratch_bytes: 0,
-            on_accelerator: false,
-        }
-    }
-}
-
-/// One question sequence inside a packed Laya read.
-pub type LayaSequence = bindings::skippy::skippy_laya_sequence;
 pub type AbiVersion = bindings::skippy::skippy_abi_version;
 
 /// Whether a native runtime reporting `version` can back this binary's ABI
@@ -267,15 +221,11 @@ impl Default for MtpSource {
     }
 }
 
-pub type TensorRole = bindings::skippy::skippy_tensor_role;
-
 pub type Error = bindings::skippy::skippy_error;
 pub type RuntimeConfig = bindings::skippy::skippy_runtime_config;
 
 pub type Model = bindings::skippy::skippy_model;
-pub type LayaModel = bindings::skippy::skippy_laya_model;
 pub type Session = bindings::skippy::skippy_session;
-pub type ModelInfo = bindings::skippy::skippy_model_info;
 
 pub type SkippyModelAttachMtpDraftModelFn = unsafe extern "C" fn(
     target_model: *mut Model,
