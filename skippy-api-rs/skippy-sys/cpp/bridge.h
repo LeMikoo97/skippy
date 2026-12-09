@@ -10,14 +10,20 @@
 // generated header completes them. Nothing here throws: every status is a
 // return value.
 
-#include "llama/stage_chain.h"
-#include "llama/staged.h"
 #include "runtime.h"
 
 #include "rust/cxx.h"
 
 #include <cstdint>
 #include <memory>
+
+// SKIPPY_SYS_CORE_ONLY (build.rs: `dynamic-loader` without a prepared llama.cpp
+// checkout) compiles this bridge against skippy_core alone: the handles below
+// own nothing and bridge.cpp answers every call with a typed failure.
+#if !defined(SKIPPY_SYS_CORE_ONLY)
+#include "llama/stage_chain.h"
+#include "llama/staged.h"
+#endif
 
 namespace skippy::ffi {
 
@@ -42,6 +48,22 @@ struct StagedEmbedResult;
 enum class ModelFamily : ::std::uint8_t;
 struct EncodeResult;
 
+#if defined(SKIPPY_SYS_CORE_ONLY)
+class StageChainHandle {
+public:
+    StageChainHandle() = default;
+};
+
+class StagedModel {
+public:
+    StagedModel() = default;
+};
+
+class StagedSession {
+public:
+    StagedSession() = default;
+};
+#else
 /// Thin owners so the cxx bridge can hold a stage in a UniquePtr.
 /// Owns a chain of stages; cxx holds it behind a Box because it is move-only.
 class StageChainHandle {
@@ -75,6 +97,7 @@ public:
 private:
     skippy::llama::StagedSession session_;
 };
+#endif // SKIPPY_SYS_CORE_ONLY
 
 class Bridge {
 public:

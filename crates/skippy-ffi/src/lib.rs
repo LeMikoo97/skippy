@@ -240,9 +240,9 @@ pub use dynamic::{
 
 #[cfg(feature = "dynamic-runtime")]
 pub use dynamic::{
-    skippy_clear_runtime_event_reporter_fn, skippy_set_gpu_command_timing_callback_fn,
-    skippy_set_native_span_callback_fn, skippy_set_runtime_event_reporter_fn,
-    skippy_set_trace_tag_fn, symbol_present,
+    lookup_loaded_symbol, skippy_clear_runtime_event_reporter_fn,
+    skippy_set_gpu_command_timing_callback_fn, skippy_set_native_span_callback_fn,
+    skippy_set_runtime_event_reporter_fn, skippy_set_trace_tag_fn, symbol_present,
 };
 
 #[cfg(not(feature = "dynamic-runtime"))]

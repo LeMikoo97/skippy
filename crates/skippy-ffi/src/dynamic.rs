@@ -415,12 +415,18 @@ impl Symbols {
     /// typed function pointer. Used for capability probing where the caller
     /// only needs to know a symbol exists, not call it directly.
     fn symbol_exists(&self, name: &[u8]) -> bool {
-        for library in self._libraries.iter().rev() {
-            if unsafe { library.get::<*const c_void>(name) }.is_ok() {
-                return true;
-            }
-        }
-        false
+        !self.lookup_address(name).is_null()
+    }
+
+    /// The address `name` (NUL-terminated) resolves to in the loaded
+    /// libraries, searched last-to-first like every typed lookup at load. Null
+    /// when none of them exports it.
+    fn lookup_address(&self, name: &[u8]) -> *const c_void {
+        self._libraries
+            .iter()
+            .rev()
+            .find_map(|library| unsafe { library.get::<*const c_void>(name) }.ok())
+            .map_or(std::ptr::null(), |symbol| *symbol)
     }
 }
 
@@ -434,6 +440,21 @@ impl Symbols {
 /// every other function in this module).
 pub fn symbol_present(name: &[u8]) -> bool {
     symbols().symbol_exists(name)
+}
+
+/// Resolves `name_with_nul` in the loaded native runtime libraries, searching
+/// from the last library backwards as every typed lookup does at load, and
+/// returns the address. Null when no runtime is loaded or none of the
+/// libraries exports the name; `symbol_present` is the boolean form.
+///
+/// The address is untyped: a caller that stores it behind a function pointer
+/// of its own choosing owns the signature check. `skippy-sys` binds the
+/// `llama_*`/`ggml_*` stubs of its `skippy_llama` from here, and those were
+/// compiled against the llama.cpp headers the runtime was built from.
+pub fn lookup_loaded_symbol(name_with_nul: &[u8]) -> *const c_void {
+    SYMBOLS.get().map_or(std::ptr::null(), |symbols| {
+        symbols.lookup_address(name_with_nul)
+    })
 }
 
 pub fn skippy_set_runtime_event_reporter_fn() -> Option<SkippySetRuntimeEventReporterFn> {

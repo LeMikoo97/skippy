@@ -6,24 +6,56 @@
 //!   SKIPPY_LLAMA_SOURCE_DIR   llama.cpp checkout; default: the nearest .deps/llama.cpp
 //!                             in a directory above this crate (normally the repository root)
 //!   SKIPPY_CMAKE_PROFILE      CMake build type; default Release
+//!
+//! Link modes, selected by Cargo feature:
+//!   default               CMake builds skippy_core, skippy_llama and llama.cpp itself;
+//!                         the rlib carries that whole static closure.
+//!   shared-stage-closure  CMake compiles skippy_core + skippy_llama against the prepared
+//!                         llama.cpp headers only and this script links just those two
+//!                         archives. The llama.cpp archives come from the one closure
+//!                         `skippy-ffi` links (skippy-ffi/build/native_link.rs), so a
+//!                         process hosting both crates registers each ggml backend once.
+//!   dynamic-loader        The same compile, but nothing of llama.cpp is linked:
+//!                         cpp/dynamic_stubs.cpp defines every entry point skippy_llama
+//!                         calls behind a function pointer that
+//!                         `skippy_sys_bind_dynamic_symbols` fills from the runtime
+//!                         skippy-ffi loads. Takes precedence over
+//!                         `shared-stage-closure` when Cargo unifies both. Without a
+//!                         prepared llama.cpp checkout (a `git archive` tree) it builds
+//!                         skippy_core alone and the bridge answers every workload with a
+//!                         typed failure (SKIPPY_SYS_CORE_ONLY) instead of failing the build.
 
 use std::collections::BTreeMap;
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 
+/// Which llama.cpp archives the rlib carries; see the crate doc.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LinkMode {
+    /// skippy_core + skippy_llama + a llama.cpp built in this CMake tree.
+    Standalone,
+    /// skippy_core + skippy_llama; llama.cpp comes from skippy-ffi's closure.
+    SharedStageClosure,
+    /// skippy_core + skippy_llama with skippy_llama's llama.cpp entry points bound
+    /// at runtime; nothing of llama.cpp is linked.
+    DynamicLoader,
+}
+
 fn main() {
     let manifest = PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR"));
 
     let skippy_api = dir_from_env("SKIPPY_API_DIR", || manifest.join("../../skippy_api"));
-    let llama = dir_from_env("SKIPPY_LLAMA_SOURCE_DIR", || {
-        manifest
-            .ancestors()
-            .map(|ancestor| ancestor.join(".deps/llama.cpp"))
-            .find(|candidate| candidate.join("include/llama.h").is_file())
-            .unwrap_or_else(|| manifest.join("../../../.deps/llama.cpp"))
-    });
     let profile = env::var("SKIPPY_CMAKE_PROFILE").unwrap_or_else(|_| "Release".into());
+    let mode = if env::var_os("CARGO_FEATURE_DYNAMIC_LOADER").is_some() {
+        LinkMode::DynamicLoader
+    } else if env::var_os("CARGO_FEATURE_SHARED_STAGE_CLOSURE").is_some() {
+        LinkMode::SharedStageClosure
+    } else {
+        LinkMode::Standalone
+    };
+    // `None` only under `dynamic-loader`: the core-only bridge, see the crate doc.
+    let llama = locate_llama(&manifest, mode);
 
     for name in ["SKIPPY_API_DIR", "SKIPPY_LLAMA_SOURCE_DIR", "SKIPPY_CMAKE_PROFILE"] {
         println!("cargo:rerun-if-env-changed={name}");
@@ -31,70 +63,142 @@ fn main() {
     for path in [
         manifest.join("cpp/bridge.h"),
         manifest.join("cpp/bridge.cpp"),
+        manifest.join("cpp/dynamic_stubs.cpp"),
         manifest.join("src/lib.rs"),
-        // The selected native checkout is part of this static link closure.
-        // Track it recursively, including prepared pin/patch stamps and
-        // caller-provided source overrides, so a new queue cannot reuse an
-        // archive compiled against the previous native inputs.
-        llama.clone(),
         skippy_api.join("CMakeLists.txt"),
         skippy_api.join("include"),
         skippy_api.join("src"),
     ] {
         println!("cargo:rerun-if-changed={}", path.display());
     }
+    if let Some(llama) = &llama {
+        // The selected native checkout is part of this compile closure. Track it
+        // recursively, including prepared pin/patch stamps and caller-provided
+        // source overrides, so a new queue cannot reuse an archive compiled
+        // against the previous native inputs.
+        for path in [llama.clone(), llama.join(".skippy-patched-sha")] {
+            println!("cargo:rerun-if-changed={}", path.display());
+        }
+    }
 
-    let build_root = cmake::Config::new(&skippy_api)
+    let mut cmake = cmake::Config::new(&skippy_api);
+    cmake
         .profile(&profile)
-        .define("SKIPPY_BUILD_LLAMA", "ON")
-        .define("SKIPPY_LLAMA_SOURCE_DIR", &llama)
         .define("SKIPPY_API_BUILD_TESTS", "OFF")
         .define("SKIPPY_API_BUILD_BENCHMARKS", "OFF")
         .define("CMAKE_POSITION_INDEPENDENT_CODE", "ON")
         // Native dependencies travel inside the rlib. Link arguments and rpaths
         // from this build script do not propagate to a downstream executable.
-        .define("BUILD_SHARED_LIBS", "OFF")
-        .define("GGML_BACKEND_DL", "OFF")
-        .define("LLAMA_BUILD_COMMON", "OFF")
-        .define("LLAMA_BUILD_TOOLS", "OFF")
-        .define("LLAMA_CURL", "OFF")
-        .define("GGML_CPU_KLEIDIAI", "OFF")
-        .build_target("skippy_llama")
-        .build()
-        .join("build");
+        .define("BUILD_SHARED_LIBS", "OFF");
+    let build_target = match (&llama, mode) {
+        (Some(llama), LinkMode::Standalone) => {
+            cmake
+                .define("SKIPPY_BUILD_LLAMA", "ON")
+                .define("SKIPPY_LLAMA_SOURCE_DIR", llama)
+                .define("GGML_BACKEND_DL", "OFF")
+                .define("LLAMA_BUILD_COMMON", "OFF")
+                .define("LLAMA_BUILD_TOOLS", "OFF")
+                .define("LLAMA_CURL", "OFF")
+                .define("GGML_CPU_KLEIDIAI", "OFF");
+            "skippy_llama"
+        }
+        (Some(llama), _) => {
+            cmake
+                .define("SKIPPY_BUILD_LLAMA", "ON")
+                .define("SKIPPY_PREBUILT_LLAMA", "ON")
+                .define("SKIPPY_LLAMA_SOURCE_DIR", llama);
+            "skippy_llama"
+        }
+        (None, LinkMode::DynamicLoader) => {
+            cmake.define("SKIPPY_BUILD_LLAMA", "OFF");
+            "skippy_core"
+        }
+        (None, _) => unreachable!("a missing llama.cpp checkout fails before CMake"),
+    };
+    let build_root = cmake.build_target(build_target).build().join("build");
 
-    let libraries = find_libraries(&build_root);
-    link(&libraries, "skippy_llama");
+    let libraries = find_libraries(&build_root, &llama, mode);
+    if llama.is_some() {
+        link(&libraries, "skippy_llama");
+    }
     link(&libraries, "skippy_core");
-    link(&libraries, "llama");
-    libraries.keys().filter(|name| name.starts_with("ggml")).for_each(|name| link(&libraries, name));
-    link_system_dependencies(&build_root, &libraries);
+    if mode == LinkMode::Standalone {
+        link(&libraries, "llama");
+        libraries.keys().filter(|name| name.starts_with("ggml")).for_each(|name| link(&libraries, name));
+        link_system_dependencies(&build_root, &libraries);
+    } else {
+        // The Metal frameworks, OpenMP and every other llama.cpp system
+        // dependency stay with the closure that links llama.cpp: skippy-ffi's.
+        link_accelerate();
+    }
 
-    cxx_build::bridge("src/lib.rs")
+    let mut bridge = cxx_build::bridge("src/lib.rs");
+    bridge
         .file("cpp/bridge.cpp")
         .include(skippy_api.join("include"))
-        .include(llama.join("include"))
-        .include(llama.join("ggml/include"))
         .std("c++2b")
         .flag_if_supported("-Wall")
         .flag_if_supported("-Wextra")
         .flag_if_supported("-Wpedantic")
-        .flag_if_supported("-Werror")
-        .compile("skippy_sys_bridge");
+        .flag_if_supported("-Werror");
+    if let Some(llama) = &llama {
+        bridge.include(llama.join("include")).include(llama.join("ggml/include"));
+    }
+    match (&llama, mode) {
+        (Some(_), LinkMode::DynamicLoader) => {
+            bridge.file("cpp/dynamic_stubs.cpp");
+        }
+        (None, LinkMode::DynamicLoader) => {
+            bridge.define("SKIPPY_SYS_CORE_ONLY", "1");
+        }
+        _ => {}
+    }
+    bridge.compile("skippy_sys_bridge");
 }
 
 fn dir_from_env(name: &str, default: impl FnOnce() -> PathBuf) -> PathBuf {
     let path = env::var_os(name).map_or_else(default, PathBuf::from);
+    readable_directory(name, path)
+}
+
+fn readable_directory(name: &str, path: PathBuf) -> PathBuf {
     path.canonicalize()
         .unwrap_or_else(|error| panic!("{name}: {} is not a readable directory: {error}", path.display()))
+}
+
+/// The prepared llama.cpp checkout to compile against: `SKIPPY_LLAMA_SOURCE_DIR`
+/// when set, else the nearest `.deps/llama.cpp` above this crate. Only
+/// `dynamic-loader` tolerates finding none.
+fn locate_llama(manifest: &Path, mode: LinkMode) -> Option<PathBuf> {
+    let has_headers = |path: &Path| path.join("include/llama.h").is_file();
+    if let Some(path) = env::var_os("SKIPPY_LLAMA_SOURCE_DIR") {
+        let path = PathBuf::from(path);
+        assert!(has_headers(&path), "SKIPPY_LLAMA_SOURCE_DIR: {} has no include/llama.h", path.display());
+        return Some(readable_directory("SKIPPY_LLAMA_SOURCE_DIR", path));
+    }
+    let found =
+        manifest.ancestors().map(|ancestor| ancestor.join(".deps/llama.cpp")).find(|candidate| has_headers(candidate));
+    if found.is_none() && mode != LinkMode::DynamicLoader {
+        panic!(
+            "no .deps/llama.cpp above {} carries include/llama.h; run `just llama-prepare` or set SKIPPY_LLAMA_SOURCE_DIR",
+            manifest.display()
+        );
+    }
+    found.map(|path| readable_directory("SKIPPY_LLAMA_SOURCE_DIR", path))
+}
+
+/// skippy_core's logit_math.cpp calls vDSP and vvexpf on every build, so
+/// Accelerate is linked whatever GGML_ACCELERATE says.
+fn link_accelerate() {
+    if env::var("CARGO_CFG_TARGET_OS").expect("CARGO_CFG_TARGET_OS") == "macos" {
+        println!("cargo:rustc-link-lib=framework=Accelerate");
+    }
 }
 
 fn link_system_dependencies(build_root: &Path, libraries: &BTreeMap<String, Library>) {
     let target = env::var("CARGO_CFG_TARGET_OS").expect("CARGO_CFG_TARGET_OS");
     if target == "macos" {
-        // skippy_core's logit_math.cpp calls vDSP and vvexpf on every build, so
-        // Accelerate is linked whatever GGML_ACCELERATE says.
-        println!("cargo:rustc-link-lib=framework=Accelerate");
+        link_accelerate();
         if libraries.contains_key("ggml-metal") {
             for framework in ["Foundation", "Metal", "MetalKit"] {
                 println!("cargo:rustc-link-lib=framework={framework}");
@@ -124,16 +228,33 @@ struct Library {
     dir: PathBuf,
 }
 
-/// Static archives under `root`. Ignore stale shared outputs from a previous
-/// configuration: discovering those would silently restore the loader defect.
-fn find_libraries(root: &Path) -> BTreeMap<String, Library> {
+/// Static archives under `root`, checked against the link mode. Ignore stale
+/// shared outputs from a previous configuration: discovering those would
+/// silently restore the loader defect. A prebuilt build must produce no
+/// llama.cpp archive at all, or the process would carry the closure twice.
+fn find_libraries(root: &Path, llama: &Option<PathBuf>, mode: LinkMode) -> BTreeMap<String, Library> {
     let mut found = BTreeMap::new();
     collect_libraries(root, &mut found);
-    assert!(
-        found.contains_key("skippy_llama") && found.contains_key("llama"),
-        "CMake build under {} produced no skippy_llama/llama libraries",
-        root.display()
-    );
+    let mut required: Vec<&str> = vec!["skippy_core"];
+    if llama.is_some() {
+        required.push("skippy_llama");
+    }
+    if mode == LinkMode::Standalone {
+        required.push("llama");
+    }
+    for name in &required {
+        assert!(found.contains_key(*name), "CMake build under {} produced no {name} library", root.display());
+    }
+    if mode != LinkMode::Standalone {
+        let llama_archives: Vec<&String> =
+            found.keys().filter(|name| name.as_str() == "llama" || name.starts_with("ggml")).collect();
+        assert!(
+            llama_archives.is_empty(),
+            "a prebuilt-llama build under {} must not produce llama.cpp archives, found {:?}",
+            root.display(),
+            llama_archives
+        );
+    }
     found
 }
 
