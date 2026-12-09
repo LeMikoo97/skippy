@@ -1,4 +1,4 @@
-From 1f83c8cb203102c5b210f887dd79858291fea5c4 Mon Sep 17 00:00:00 2001
+From fdd674a6f6671f1df401656a9a40abcd5a400648 Mon Sep 17 00:00:00 2001
 From: Skippy contributors <ci@skippy.local>
 Date: Mon, 30 Nov 2026 21:43:28 +1100
 Subject: [PATCH] llama: read a steady decode's conv states where they sit
@@ -32,10 +32,10 @@ either.
  3 files changed, 16 insertions(+), 12 deletions(-)
 
 diff --git a/src/CMakeLists.txt b/src/CMakeLists.txt
-index 948696eb53ea5cd3c0a67a650c5bac9cb1d0e8f8..5d5d8a749cc8f3155e95c9a666d3be4215f3ee83 100644
+index bdf775a1c8b5998daac15cfe66152a716259575b..fcf6e82a0096b77f9214f2951d70afc6be8671fc 100644
 --- a/src/CMakeLists.txt
 +++ b/src/CMakeLists.txt
-@@ -496,7 +496,7 @@ if (LLAMA_STAGE_BUILD_TESTS)
+@@ -495,7 +495,7 @@ if (LLAMA_STAGE_BUILD_TESTS)
      target_compile_features(skippy-rs-in-place PRIVATE cxx_std_17)
      target_link_libraries(skippy-rs-in-place PRIVATE llama)
      add_dependencies(skippy-noalloc-graph-planning skippy-rs-in-place)

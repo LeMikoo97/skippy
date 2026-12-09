@@ -1,4 +1,4 @@
-From d736fc4aa2e40b8924fc944fb4f6ce5ace1537d2 Mon Sep 17 00:00:00 2001
+From a8793109406639c68cf5007ac20cc3bf5b7637b9 Mon Sep 17 00:00:00 2001
 From: Jared Wyles <jared.wyles@gmail.com>
 Date: Mon, 2 Nov 2026 09:00:00 +1100
 Subject: [PATCH] skippy: report native trace spans and GPU command timing
@@ -249,7 +249,7 @@ index b3506772427d512633115a6fed61f87dc1255fdd..539aca1614ccb4f4dc6d3cef94ffd833
  
  #import <Foundation/Foundation.h>
  
-@@ -79,6 +80,11 @@ struct ggml_metal {
+@@ -79,6 +80,11 @@
      ggml_abort_callback abort_callback;
      void *              abort_callback_data;
  
@@ -274,7 +274,7 @@ index b3506772427d512633115a6fed61f87dc1255fdd..539aca1614ccb4f4dc6d3cef94ffd833
          res->cmd_bufs_ext = [[NSMutableArray alloc] init];
          res->buf_refs     = [[NSMutableArray alloc] init];
  
-@@ -254,6 +266,7 @@ const char * ggml_metal_get_name(ggml_metal_t ctx) {
+@@ -254,6 +266,7 @@ void ggml_metal_free(ggml_metal_t ctx) {
  void ggml_metal_synchronize(ggml_metal_t ctx) {
      // wait for any backend operations to finish
      if (ctx->cmd_buf_last) {
@@ -519,7 +519,7 @@ index b03b925c650ca5ab45c9f6b49280a5e8742a8fcf..52fe84b044002cc9d90810c373579032
  #if defined(GGML_METAL_HAS_RESIDENCY_SETS)
      if (@available(macOS 15.0, iOS 18.0, tvOS 18.0, visionOS 2.0, *)) {
          MTLResidencySetDescriptor * desc = [[MTLResidencySetDescriptor alloc] init];
-@@ -2393,6 +2404,10 @@ static void * ggml_metal_host_malloc(size_t n) {
+@@ -2393,6 +2404,10 @@ static void ggml_metal_buffer_rset_free(ggml_metal_buffer_t buf) {
  }
  
  ggml_metal_buffer_t ggml_metal_buffer_init(ggml_metal_device_t dev, size_t size, bool shared) {
@@ -1232,7 +1232,7 @@ index ad75738511e1ea131b394c6953d57b7cafbdeef4..c54e571c84e773c65b6a880628a2a729
          return (void *)ggml_backend_metal_tuning_set_fa_vec_override;
      }
 diff --git a/include/skippy.h b/include/skippy.h
-index dc8cbb431d31b21358507ce9136debd0fbe1fbbf..8d710ed646eb00880f69437e5a2130d6ab423047 100644
+index 8095f5127d68dc1ba5d3d797c4d7b39c28a71273..47ce1af52582d7846a8da4bd9773e0247d9ce7e2 100644
 --- a/include/skippy.h
 +++ b/include/skippy.h
 @@ -12,6 +12,7 @@
@@ -1240,9 +1240,9 @@ index dc8cbb431d31b21358507ce9136debd0fbe1fbbf..8d710ed646eb00880f69437e5a2130d6
  #include "skippy/common.h"
  #include "skippy/events.h"
 +#include "skippy/tracing.h"
- #include "skippy/devices.h"
  #include "skippy/runtime.h"
  #include "skippy/model_source.h"
+ #include "skippy/stage_plan.h"
 diff --git a/include/skippy/common.h b/include/skippy/common.h
 index cbba9184990715d863c59a19fa68a3a08f72d591..0e7b4f8a2bd23f59f547d121309f79ac66dee349 100644
 --- a/include/skippy/common.h
@@ -1460,13 +1460,13 @@ index 0000000000000000000000000000000000000000..e9e57357c8c752581566e1cfa902f6c4
 +
 +#endif // SKIPPY_TRACING_H
 diff --git a/src/CMakeLists.txt b/src/CMakeLists.txt
-index fb1c5b560dadc653821969f338d32bf0d5a51a15..9321a210276735bd66baaf3fac66c17aec3b47a9 100644
+index 40aa08d58e63ba1e5f14d312376b0fc53dc99d04..a62dbc4fdfc894169c56303c1c6a65cebd7ae344 100644
 --- a/src/CMakeLists.txt
 +++ b/src/CMakeLists.txt
-@@ -64,6 +64,7 @@ add_library(llama
+@@ -63,6 +63,7 @@ add_library(llama
+             skippy/workloads.cpp
              skippy/abi.cpp
              skippy/block_boundaries.cpp
-             skippy/devices.cpp
 +            skippy/tracing.cpp
              skippy/glm_dsa.cpp
              skippy/graph_dependencies.cpp
@@ -1992,18 +1992,18 @@ index ceed6e5d36ca9521bbba0d32a176defb2a425b3b..15c5c343bc42e295cb01a435d71b6d3b
             SKIPPY_FEATURE_UNLOAD_EVENTS |
             SKIPPY_FEATURE_NON_CHAT_WORKLOADS |
 diff --git a/src/skippy/activation.cpp b/src/skippy/activation.cpp
-index 7167e5f7a49541628823aee6dd5a695ec183f4d4..885b602e99b087b474437767e086e536f819a2a5 100644
+index 529a36f658429782e706fb63be14d32557c407a5..58a4c399979e8f8b38ecc4e322d872882e1dd37f 100644
 --- a/src/skippy/activation.cpp
 +++ b/src/skippy/activation.cpp
-@@ -7,6 +7,7 @@
+@@ -6,6 +6,7 @@
+ #include "skippy/glm_dsa.h"
  #include "skippy-verify-checkpoint.h"
- #include "skippy/devices.h"
  #include "skippy/verify_window.h"
 +#include "skippy/trace_scope.h"
  
  #include <mutex>
  #include "gguf.h"
-@@ -468,6 +469,7 @@ enum skippy_status skippy_decode_batch(
+@@ -467,6 +468,7 @@ enum skippy_status skippy_decode_batch(
          int32_t glm_dsa_phase_hint,
          struct skippy_error ** out_error,
          const skippy_graph_build_inputs * graph_build_inputs) {
@@ -2011,7 +2011,7 @@ index 7167e5f7a49541628823aee6dd5a695ec183f4d4..885b602e99b087b474437767e086e536
      if (session == nullptr || session->ctx == nullptr || token_count == 0) {
          skippy_set_error(out_error, SKIPPY_STATUS_INVALID_ARGUMENT, "session and at least one token are required");
          return SKIPPY_STATUS_INVALID_ARGUMENT;
-@@ -498,6 +500,7 @@ enum skippy_status skippy_decode_batch(
+@@ -497,6 +499,7 @@ enum skippy_status skippy_decode_batch(
                  inputs.selection.glm_dsa_phase_hint,
                  token_count);
      }
@@ -2058,10 +2058,10 @@ index 40faff815be00b44a316945bcf7d345cb008b9ce..a3154065215415d29def38414375bcb7
      for (size_t request_index = 0; request_index < request_count; ++request_index) {
          const auto & request = requests[request_index];
 diff --git a/src/skippy/model_loading.cpp b/src/skippy/model_loading.cpp
-index bbc1c2d4204ec72a331fab992a8abce333e5eeec..a4bf2a4756970f79ae7ea59680de0f49da59dd17 100644
+index a4cb5d9755be129c4fa7895c6d4061a6f0632826..5530aa3a1498f37f01d8a5b0add5b1254f5e34f4 100644
 --- a/src/skippy/model_loading.cpp
 +++ b/src/skippy/model_loading.cpp
-@@ -22,6 +22,7 @@
+@@ -21,6 +21,7 @@
  #include "llama-model-loader.h"
  #include "model_load_config_internal.h"
  #include "skippy/graph_identity.h"
@@ -2069,7 +2069,7 @@ index bbc1c2d4204ec72a331fab992a8abce333e5eeec..a4bf2a4756970f79ae7ea59680de0f49
  #include "../vendor/nlohmann/json.hpp"
  
  #include <algorithm>
-@@ -762,7 +763,10 @@ enum skippy_status skippy_finish_model_open(
+@@ -761,7 +762,10 @@ enum skippy_status skippy_finish_model_open(
      }
  
      const skippy_graph_build_inputs graph_build_inputs = skippy_graph_build_inputs_from_config(config);
@@ -2080,7 +2080,7 @@ index bbc1c2d4204ec72a331fab992a8abce333e5eeec..a4bf2a4756970f79ae7ea59680de0f49
      if (stage_model->ctx == nullptr) {
          const char * message = "failed to create llama context";
          if (event_scope != nullptr) {
-@@ -871,7 +875,10 @@ enum skippy_status skippy_finish_model_open(
+@@ -870,7 +874,10 @@ enum skippy_status skippy_finish_model_open(
          // MTP consumes raw multirow outputs, without session backend samplers.
          mtp_params.n_outputs_max_per_seq = 0;
          mtp_params.embeddings = false;
@@ -2091,7 +2091,7 @@ index bbc1c2d4204ec72a331fab992a8abce333e5eeec..a4bf2a4756970f79ae7ea59680de0f49
          if (stage_model->mtp_ctx != nullptr) {
              llama_set_embeddings_nextn(stage_model->ctx, true, false);
              llama_set_embeddings_nextn(stage_model->mtp_ctx, true, false);
-@@ -988,10 +995,12 @@ enum skippy_status skippy_model_open_impl(
+@@ -987,10 +994,12 @@ enum skippy_status skippy_model_open_impl(
          params.progress_callback_user_data = &event_scope;
      }
  
@@ -2104,7 +2104,7 @@ index bbc1c2d4204ec72a331fab992a8abce333e5eeec..a4bf2a4756970f79ae7ea59680de0f49
      std::vector<ggml_backend_dev_t> selected_devices;
      enum skippy_status device_status = skippy_apply_selected_backend_device(config, params, selected_devices, out_error);
      if (device_status != SKIPPY_STATUS_OK) {
-@@ -1003,8 +1012,10 @@ enum skippy_status skippy_model_open_impl(
+@@ -1002,8 +1011,10 @@ enum skippy_status skippy_model_open_impl(
          return device_status;
      }
      const auto selection = skippy_loader_selection(config);
@@ -2115,7 +2115,7 @@ index bbc1c2d4204ec72a331fab992a8abce333e5eeec..a4bf2a4756970f79ae7ea59680de0f49
      if (model == nullptr) {
          const char * message = "failed to load llama model";
          event_scope.emit_failure(SKIPPY_STATUS_MODEL_ERROR, message);
-@@ -1080,10 +1091,12 @@ enum skippy_status skippy_model_open_from_parts_impl(
+@@ -1079,10 +1090,12 @@ enum skippy_status skippy_model_open_from_parts_impl(
          params.progress_callback_user_data = &event_scope;
      }
  
@@ -2128,7 +2128,7 @@ index bbc1c2d4204ec72a331fab992a8abce333e5eeec..a4bf2a4756970f79ae7ea59680de0f49
      std::vector<ggml_backend_dev_t> selected_devices;
      enum skippy_status device_status = skippy_apply_selected_backend_device(config, params, selected_devices, out_error);
      if (device_status != SKIPPY_STATUS_OK) {
-@@ -1095,8 +1108,10 @@ enum skippy_status skippy_model_open_from_parts_impl(
+@@ -1094,8 +1107,10 @@ enum skippy_status skippy_model_open_from_parts_impl(
          return device_status;
      }
      const auto selection = skippy_loader_selection(config);
@@ -2139,7 +2139,7 @@ index bbc1c2d4204ec72a331fab992a8abce333e5eeec..a4bf2a4756970f79ae7ea59680de0f49
      if (model == nullptr) {
          const char * message = "failed to load llama model from GGUF parts";
          event_scope.emit_failure(SKIPPY_STATUS_MODEL_ERROR, message);
-@@ -1154,10 +1169,12 @@ enum skippy_status skippy_model_attach_mtp_draft_model(
+@@ -1153,10 +1168,12 @@ enum skippy_status skippy_model_attach_mtp_draft_model(
          skippy_apply_host_expert_placement(config, model_params, tensor_placement);
      }
  

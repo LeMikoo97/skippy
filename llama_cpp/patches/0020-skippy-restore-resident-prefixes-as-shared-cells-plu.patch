@@ -1,4 +1,4 @@
-From ca08167b5e6a52e9deec0f9dddcec08c67ebf12c Mon Sep 17 00:00:00 2001
+From ed7298098b9ca7401f3a9b7968971505391e7c24 Mon Sep 17 00:00:00 2001
 From: Jared Wyles <jared.wyles@gmail.com>
 Date: Tue, 10 Nov 2026 21:00:00 +1100
 Subject: [PATCH] skippy: restore resident prefixes as shared cells plus
@@ -186,10 +186,10 @@ index e8d0874a1bf45a002f86c2459af75a426efcc05e..6d9028a18e72dc4c6b0ee19f5110e91a
  LLAMA_API enum skippy_status skippy_session_memory_used_cells(
          struct skippy_session * session,
 diff --git a/src/CMakeLists.txt b/src/CMakeLists.txt
-index bb9de46afbefd642f11c7bf4e3d9ed3d4b87e29b..2e85dbfe12ae83a942324304529a6c3c7959d725 100644
+index e8315decd1a2cbe91173bcbbaf868fadf0c4b6df..a099269d4e25689bd9a545f6716f98fb81197f8c 100644
 --- a/src/CMakeLists.txt
 +++ b/src/CMakeLists.txt
-@@ -89,6 +89,7 @@ add_library(llama
+@@ -88,6 +88,7 @@ add_library(llama
              skippy/stage_realization.cpp
              skippy/stage_execution_contract.cpp
              skippy/state.cpp
@@ -197,7 +197,7 @@ index bb9de46afbefd642f11c7bf4e3d9ed3d4b87e29b..2e85dbfe12ae83a942324304529a6c3c
              skippy/state_memory.cpp
              skippy/state_effects.cpp
              skippy/speculative_decoding.cpp
-@@ -434,12 +435,17 @@ if (LLAMA_STAGE_BUILD_TESTS)
+@@ -433,12 +434,17 @@ if (LLAMA_STAGE_BUILD_TESTS)
      add_skippy_verify_rollback_test(qwen4exp qwen4exp-moe.gguf)
      # lfm2's fixture slides its attention window, so it checkpoints every window.
      add_skippy_verify_rollback_test(lfm2 lfm2-dense.gguf sliding-window)
@@ -254,10 +254,10 @@ index 0aca7331074d4a4a6d8ed99dc8901b02790d77a0..72aa587182dc81ec24718fae3e4a0e14
 +// which completes the deferred tensor reads before returning.
 +std::unique_ptr<llama_io_write_i> llama_io_write_host_create(uint8_t * dst, size_t size);
 diff --git a/src/skippy/model_loading.cpp b/src/skippy/model_loading.cpp
-index db5a69e38f4f32163ce796436501cfed76db1065..5bfd47c93c06128b7a0a4f00f81e2abf1931ca6e 100644
+index b424de192048c8763b455599b9732d1514c75ef4..ce2aad2b59c8c634dda854426d9b59cdfea9625c 100644
 --- a/src/skippy/model_loading.cpp
 +++ b/src/skippy/model_loading.cpp
-@@ -692,7 +692,8 @@ enum skippy_status skippy_finish_model_open(
+@@ -691,7 +691,8 @@ enum skippy_status skippy_finish_model_open(
      params.n_threads = config != nullptr && config->n_threads > 0 ? config->n_threads : skippy_default_thread_count();
      params.n_threads_batch = config != nullptr && config->n_threads_batch > 0 ? config->n_threads_batch : params.n_threads;
      params.n_seq_max = stage_model->lane_count;
@@ -267,7 +267,7 @@ index db5a69e38f4f32163ce796436501cfed76db1065..5bfd47c93c06128b7a0a4f00f81e2abf
      if (config != nullptr) {
          params.kv_unified = skippy_resolve_tristate(config->kv_unified, params.kv_unified);
          params.offload_kqv = skippy_resolve_tristate(config->kv_offload, params.offload_kqv);
-@@ -878,7 +879,6 @@ enum skippy_status skippy_finish_model_open(
+@@ -877,7 +878,6 @@ enum skippy_status skippy_finish_model_open(
  
  
      stage_model->lane_in_use.assign(stage_model->lane_count, false);
@@ -275,7 +275,7 @@ index db5a69e38f4f32163ce796436501cfed76db1065..5bfd47c93c06128b7a0a4f00f81e2abf
  
      const uint64_t native_model_id = reinterpret_cast<uint64_t>(stage_model);
      if (event_scope != nullptr) {
-@@ -1173,7 +1173,7 @@ enum skippy_status skippy_model_attach_mtp_draft_model(
+@@ -1172,7 +1172,7 @@ enum skippy_status skippy_model_attach_mtp_draft_model(
      ctx_params.n_threads = config != nullptr && config->n_threads > 0 ? config->n_threads : skippy_default_thread_count();
      ctx_params.n_threads_batch = config != nullptr && config->n_threads_batch > 0 ? config->n_threads_batch : ctx_params.n_threads;
      ctx_params.n_seq_max = target_model->lane_count;
@@ -774,10 +774,10 @@ index ec9fb94b1b65e552d016527984f588f79296ea56..3a2e3147e92af58ae1d11c844e5c3410
      std::vector<skippy_token_signal> signal_history;
      std::vector<llama_pos> prefill_positions;
 diff --git a/src/skippy/session.cpp b/src/skippy/session.cpp
-index 9d0ba6ee54f0cd039ee1615923f11f55ad6846b8..d5ac795e95f2bd41947b282f02aa53583ac39d9a 100644
+index 9e2c6f867464f576a5b74c34ac7b21454651119d..369ce1056cf2fd812440dc22d367ba997917049b 100644
 --- a/src/skippy/session.cpp
 +++ b/src/skippy/session.cpp
-@@ -147,9 +147,6 @@ enum skippy_status skippy_session_create(
+@@ -146,9 +146,6 @@ enum skippy_status skippy_session_create(
      if (skippy_mtp_available(session)) {
          skippy_mtp_clear_session_state(session);
      }
@@ -787,7 +787,7 @@ index 9d0ba6ee54f0cd039ee1615923f11f55ad6846b8..d5ac795e95f2bd41947b282f02aa5358
      if (llama_memory_t memory = model->ctx->get_memory()) {
          if (!llama_memory_seq_rm(memory, seq_id, -1, -1)) {
              skippy_release_execution_lane(model, seq_id);
-@@ -420,24 +417,7 @@ enum skippy_status skippy_session_free(
+@@ -419,24 +416,7 @@ enum skippy_status skippy_session_free(
              g_skippy_external_decode_session = nullptr;
          }
          if (session->ctx != nullptr) {
@@ -1766,7 +1766,7 @@ index 0000000000000000000000000000000000000000..d08029062144aa15c421dbd6d845bfc8
 +    return 0;
 +}
 diff --git a/src/skippy/tests/sampling_history.cpp b/src/skippy/tests/sampling_history.cpp
-index 0c81c9d473c504fe540c0b1a2b79ef1f9aa54443..4c7c891e168e59765050bdb322b0bd425b30767f 100644
+index 0c81c9d473c504fe540c0b1a2b79ef1f9aa54443..d210d87cdadd6712d261e38224a37610ac1f1f29 100644
 --- a/src/skippy/tests/sampling_history.cpp
 +++ b/src/skippy/tests/sampling_history.cpp
 @@ -5,26 +5,115 @@
@@ -1897,17 +1897,17 @@ index 0c81c9d473c504fe540c0b1a2b79ef1f9aa54443..4c7c891e168e59765050bdb322b0bd42
 +    const unsigned long layers = std::strtoul(value, nullptr, 10);
 +    CHECK(layers <= static_cast<unsigned long>(std::numeric_limits<int32_t>::max()));
 +    if (!layers) { return; }
-+    size_t count = 0;
-+    skippy_error * error = nullptr;
-+    auto status = skippy_backend_device_count(&count, &error);
-+    ok(status, error);
++    llama_backend_init();
++    if (!ggml_backend_reg_count()) {
++        ggml_backend_load_all();
++    }
++    const size_t count = ggml_backend_dev_count();
 +    for (size_t i = 0; i < count; ++i) {
-+        skippy_backend_device device{};
-+        error = nullptr;
-+        status = skippy_backend_device_at(i, &device, &error);
-+        ok(status, error);
-+        if (device.type != SKIPPY_BACKEND_DEVICE_TYPE_GPU && device.type != SKIPPY_BACKEND_DEVICE_TYPE_IGPU) { continue; }
-+        config.selected_backend_device = device.name;
++        ggml_backend_dev_props props{};
++        ggml_backend_dev_get_props(ggml_backend_dev_get(i), &props);
++        if (props.name == nullptr) { continue; }
++        if (props.type != GGML_BACKEND_DEVICE_TYPE_GPU && props.type != GGML_BACKEND_DEVICE_TYPE_IGPU) { continue; }
++        config.selected_backend_device = props.name;
 +        config.n_gpu_layers = static_cast<int32_t>(layers);
 +        return;
 +    }

@@ -1,4 +1,4 @@
-From 723e9278c3c33c2e2eb901b0fd16691a1b3b313a Mon Sep 17 00:00:00 2001
+From ca0c2b8f4e6c0f19ec060c207cac1cf0788a7627 Mon Sep 17 00:00:00 2001
 From: Mesh-LLM CI <ci@mesh-llm.local>
 Date: Fri, 6 Nov 2026 10:37:22 -0800
 Subject: [PATCH] models: expose glm5-next stage graph semantics
@@ -12,10 +12,10 @@ Subject: [PATCH] models: expose glm5-next stage graph semantics
  5 files changed, 217 insertions(+), 8 deletions(-)
 
 diff --git a/src/CMakeLists.txt b/src/CMakeLists.txt
-index 2746e6bf87969a515b8f2bfb3994a3570073375c..41fc936e93d78accb11bc0dc1a9447e3892d2852 100644
+index bcb24d26aa824865dab21797e9be21328bed553a..81c1cc808314e9b2c13fad369284b26f2f5b5f64 100644
 --- a/src/CMakeLists.txt
 +++ b/src/CMakeLists.txt
-@@ -308,6 +308,17 @@ if (LLAMA_STAGE_BUILD_TESTS)
+@@ -307,6 +307,17 @@ if (LLAMA_STAGE_BUILD_TESTS)
      add_test(NAME skippy_qwen3moe_mtp COMMAND skippy-profile-residency
          "${QWEN3MOE_MTP_FIXTURE_DIR}/dense-mtp.gguf")
      set_tests_properties(skippy_qwen3moe_mtp PROPERTIES FIXTURES_REQUIRED qwen3moe-mtp-model)
@@ -33,7 +33,7 @@ index 2746e6bf87969a515b8f2bfb3994a3570073375c..41fc936e93d78accb11bc0dc1a9447e3
      set(MULTIDEPTH_MTP_FIXTURE_DIR "${CMAKE_CURRENT_BINARY_DIR}/multidepth-mtp-models")
      file(MAKE_DIRECTORY "${MULTIDEPTH_MTP_FIXTURE_DIR}")
      add_test(NAME skippy_generate_multidepth_mtp COMMAND skippy-model-fixture-generator
-@@ -500,6 +511,7 @@ if (LLAMA_STAGE_BUILD_TESTS)
+@@ -499,6 +510,7 @@ if (LLAMA_STAGE_BUILD_TESTS)
      add_skippy_verify_rollback_test(qwen4exp qwen4exp-moe.gguf)
      # lfm2's fixture slides its attention window, so it checkpoints every window.
      add_skippy_verify_rollback_test(lfm2 lfm2-dense.gguf sliding-window)

@@ -1120,9 +1120,123 @@ const _: fn() = || {
     fn assert_send_sync<T: Send + Sync>() {}
     // `NgramCache` is *not thread-affine; serialise calls*.
     assert_send::<NgramCache>();
+    // `ClefModel` owns one `llama_context`; *not thread-affine; serialise mutating calls*.
+    assert_send::<ClefModel>();
     // The owner's thread model is immutable-after-construction (see `AsrModel`).
     assert_send_sync::<AsrModel>();
 };
+
+pub use skippy_sys::{ClefMetadataEntry, ClefModelInfo, ClefOrder};
+
+/// Why a Clef decision call failed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, thiserror::Error)]
+pub enum ClefErrorKind {
+    #[error("this build was compiled without Clef decision support")]
+    Unsupported,
+    #[error("the Clef request or open options were rejected")]
+    InvalidArgument,
+    #[error("the file is not a Clef decision model")]
+    ModelError,
+    #[error("the Clef prompt exceeds the model context")]
+    ContextOverflow,
+    #[error("the Clef runtime failed")]
+    RuntimeError,
+}
+
+/// A failed Clef decision call: the kind, and the native reason when there is one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClefError {
+    pub kind: ClefErrorKind,
+    /// The native explanation; empty when allocation failed before copying text.
+    pub message: String,
+}
+
+impl std::fmt::Display for ClefError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if self.message.is_empty() { self.kind.fmt(formatter) } else { formatter.write_str(&self.message) }
+    }
+}
+
+impl std::error::Error for ClefError {}
+
+fn clef_result(status: sys::ClefStatus, message: &str) -> Result<(), ClefError> {
+    use sys::ClefStatus as S;
+    let kind = match status {
+        S::Ok => return Ok(()),
+        S::Unsupported => ClefErrorKind::Unsupported,
+        S::InvalidArgument => ClefErrorKind::InvalidArgument,
+        S::ModelError => ClefErrorKind::ModelError,
+        S::ContextOverflow => ClefErrorKind::ContextOverflow,
+        _ => ClefErrorKind::RuntimeError,
+    };
+    Err(ClefError { kind, message: message.to_owned() })
+}
+
+/// Planned tokens and per-token decision orders for a Clef request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClefPlan {
+    pub tokens: Vec<Token>,
+    pub orders: Vec<ClefOrder>,
+    pub option_count: usize,
+}
+
+/// An opened Clef decision model (`skippy::llama::ClefModel`).
+///
+/// Not thread-affine: may move between threads (`Send`), while callers must
+/// serialise mutating [`Self::read`] calls (`!Sync`).
+pub struct ClefModel {
+    handle: UniquePtr<sys::ClefModel>,
+    info: ClefModelInfo,
+}
+
+impl std::fmt::Debug for ClefModel {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.debug_struct("ClefModel").field("info", &self.info).finish_non_exhaustive()
+    }
+}
+
+impl ClefModel {
+    /// Opens a Clef GGUF with a single-batch context of `context_tokens`.
+    pub fn open(path: &str, context_tokens: u32, threads: i32, gpu_layers: Option<i32>) -> Result<Self, ClefError> {
+        let result = sys::clef_model_open(path, context_tokens, threads, gpu_layers.unwrap_or(-1));
+        clef_result(result.status, &result.error)?;
+        let handle = result.model;
+        if handle.is_null() {
+            return Err(ClefError {
+                kind: ClefErrorKind::RuntimeError,
+                message: "clef_model_open returned no model".to_owned(),
+            });
+        }
+        Ok(Self { handle, info: result.info })
+    }
+
+    #[must_use]
+    pub fn info(&self) -> &ClefModelInfo {
+        &self.info
+    }
+
+    /// Plans prompt tokens and decision-order marks for `request_json`.
+    pub fn plan(&self, request_json: &str) -> Result<ClefPlan, ClefError> {
+        let result = self.handle().plan(request_json);
+        clef_result(result.status, &result.error)?;
+        Ok(ClefPlan {
+            tokens: tokens_from_native(result.tokens),
+            orders: result.orders,
+            option_count: result.option_count,
+        })
+    }
+
+    /// Evaluates one Clef joint decision read and returns one raw score per option.
+    pub fn read(&mut self, request_json: &str) -> Result<Vec<f32>, ClefError> {
+        let result = self.handle.pin_mut().read(request_json);
+        clef_result(result.status, &result.error)?;
+        Ok(result.scores)
+    }
+
+    fn handle(&self) -> &sys::ClefModel {
+        self.handle.as_ref().expect("a ClefModel always holds its handle")
+    }
+}
 
 /// Maximum n-gram prefix length supported by [`NgramCache`].
 pub const NGRAM_CACHE_MAX_NGRAM: usize = 4;
@@ -1520,5 +1634,40 @@ mod tests {
             .expect("at least one CPU backend device");
         assert_eq!(cpu.name, "CPU");
         assert!(cpu.memory_total > 0);
+    }
+
+    #[test]
+    fn clef_status_maps_every_error_kind_and_empty_message_falls_back() {
+        for status in [
+            sys::ClefStatus::Unsupported,
+            sys::ClefStatus::InvalidArgument,
+            sys::ClefStatus::ModelError,
+            sys::ClefStatus::ContextOverflow,
+            sys::ClefStatus::RuntimeError,
+            sys::ClefStatus { repr: 200 },
+        ] {
+            let error = clef_result(status, "clef prompt rejected").unwrap_err();
+            assert_eq!(error.message, "clef prompt rejected");
+            let expected = match status {
+                sys::ClefStatus::Unsupported => ClefErrorKind::Unsupported,
+                sys::ClefStatus::InvalidArgument => ClefErrorKind::InvalidArgument,
+                sys::ClefStatus::ModelError => ClefErrorKind::ModelError,
+                sys::ClefStatus::ContextOverflow => ClefErrorKind::ContextOverflow,
+                _ => ClefErrorKind::RuntimeError,
+            };
+            assert_eq!(error.kind, expected);
+            assert_eq!(error.to_string(), "clef prompt rejected");
+        }
+        let bare = ClefError { kind: ClefErrorKind::ContextOverflow, message: String::new() };
+        assert_eq!(bare.to_string(), "the Clef prompt exceeds the model context");
+    }
+
+    #[test]
+    fn clef_open_rejects_empty_path_or_zero_context_before_touching_files() {
+        let error = ClefModel::open("", 128, 1, None).unwrap_err();
+        assert_eq!(error.kind, ClefErrorKind::InvalidArgument);
+
+        let error = ClefModel::open("/nonexistent/clef.gguf", 0, 1, None).unwrap_err();
+        assert_eq!(error.kind, ClefErrorKind::InvalidArgument);
     }
 }

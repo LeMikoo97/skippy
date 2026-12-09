@@ -1,4 +1,4 @@
-From 038023133b1e453a199b6bd92dcaa9ef46851faa Mon Sep 17 00:00:00 2001
+From 4141f010e2ae7ca8b927199a5b5c6c761a1332b2 Mon Sep 17 00:00:00 2001
 From: Jared Wyles <jared.wyles@gmail.com>
 Date: Tue, 10 Nov 2026 21:05:00 +1100
 Subject: [PATCH] skippy: open models without rollback snapshots unless a plan
@@ -63,10 +63,10 @@ index 856c98f97a4ff9853d7777eec51183f48c5039e6..10ea60e7c436c9483b821149f72b582d
  
  /** @brief Sentinel for `skippy_runtime_config` tri-state fields: keep the derived default. */
 diff --git a/src/CMakeLists.txt b/src/CMakeLists.txt
-index 2e85dbfe12ae83a942324304529a6c3c7959d725..fb1c5b560dadc653821969f338d32bf0d5a51a15 100644
+index a099269d4e25689bd9a545f6716f98fb81197f8c..40aa08d58e63ba1e5f14d312376b0fc53dc99d04 100644
 --- a/src/CMakeLists.txt
 +++ b/src/CMakeLists.txt
-@@ -435,6 +435,33 @@ if (LLAMA_STAGE_BUILD_TESTS)
+@@ -434,6 +434,33 @@ if (LLAMA_STAGE_BUILD_TESTS)
      add_skippy_verify_rollback_test(qwen4exp qwen4exp-moe.gguf)
      # lfm2's fixture slides its attention window, so it checkpoints every window.
      add_skippy_verify_rollback_test(lfm2 lfm2-dense.gguf sliding-window)
@@ -101,10 +101,10 @@ index 2e85dbfe12ae83a942324304529a6c3c7959d725..fb1c5b560dadc653821969f338d32bf0
          skippy/tests/sampling_history.cpp
          skippy/tests/resident_checkpoint_gpu.cpp
 diff --git a/src/skippy/execution-single.cpp b/src/skippy/execution-single.cpp
-index 8a1b320ff3e5fe0d410aa82c4b86d67d70dd4b89..9658800712be5cf26a689ecdd871bae6db0b6345 100644
+index 1386945543db874929202dbfac32550f08484798..a38223c217d7aff49cb7e61ebb7203e1d1005a0f 100644
 --- a/src/skippy/execution-single.cpp
 +++ b/src/skippy/execution-single.cpp
-@@ -195,6 +195,17 @@ enum skippy_status skippy_decode_batch_sampled(
+@@ -194,6 +194,17 @@ enum skippy_status skippy_decode_batch_sampled(
          return SKIPPY_STATUS_UNSUPPORTED;
      }
  
@@ -123,10 +123,10 @@ index 8a1b320ff3e5fe0d410aa82c4b86d67d70dd4b89..9658800712be5cf26a689ecdd871bae6
      llama_batch batch = llama_batch_init(n_tokens, 0, 1);
      batch.n_tokens = n_tokens;
 diff --git a/src/skippy/model_loading.cpp b/src/skippy/model_loading.cpp
-index 5bfd47c93c06128b7a0a4f00f81e2abf1931ca6e..bbc1c2d4204ec72a331fab992a8abce333e5eeec 100644
+index ce2aad2b59c8c634dda854426d9b59cdfea9625c..a4cb5d9755be129c4fa7895c6d4061a6f0632826 100644
 --- a/src/skippy/model_loading.cpp
 +++ b/src/skippy/model_loading.cpp
-@@ -590,6 +590,7 @@ struct skippy_runtime_config skippy_runtime_config_default(void) {
+@@ -589,6 +589,7 @@ struct skippy_runtime_config skippy_runtime_config_default(void) {
      config.swa_full = SKIPPY_TRISTATE_AUTO;
      config.op_offload = SKIPPY_TRISTATE_AUTO;
      config.split_mode = SKIPPY_TRISTATE_AUTO;
@@ -134,7 +134,7 @@ index 5bfd47c93c06128b7a0a4f00f81e2abf1931ca6e..bbc1c2d4204ec72a331fab992a8abce3
      return config;
  }
  
-@@ -692,6 +693,11 @@ enum skippy_status skippy_finish_model_open(
+@@ -691,6 +692,11 @@ enum skippy_status skippy_finish_model_open(
      params.n_threads = config != nullptr && config->n_threads > 0 ? config->n_threads : skippy_default_thread_count();
      params.n_threads_batch = config != nullptr && config->n_threads_batch > 0 ? config->n_threads_batch : params.n_threads;
      params.n_seq_max = stage_model->lane_count;
@@ -146,7 +146,7 @@ index 5bfd47c93c06128b7a0a4f00f81e2abf1931ca6e..bbc1c2d4204ec72a331fab992a8abce3
      // Cache-owned sequence IDs share the attention pool even with one lane.
      params.kv_unified = true;
      if (config != nullptr) {
-@@ -738,9 +744,9 @@ enum skippy_status skippy_finish_model_open(
+@@ -737,9 +743,9 @@ enum skippy_status skippy_finish_model_open(
          // tokens needs N, or verify falls back to a host copy. Each snapshot
          // is another copy of the recurrent state per sequence, so the caller
          // sizes it from its speculative plan. SKIPPY_RS_SEQ overrides it.
@@ -159,7 +159,7 @@ index 5bfd47c93c06128b7a0a4f00f81e2abf1931ca6e..bbc1c2d4204ec72a331fab992a8abce3
          params.kv_unified = true;
      }
      // Multi-lane activation exports rely on the shared KV pool's batch order.
-@@ -862,6 +868,8 @@ enum skippy_status skippy_finish_model_open(
+@@ -861,6 +867,8 @@ enum skippy_status skippy_finish_model_open(
      if (skippy_should_create_native_mtp_sidecar(model, config)) {
          llama_context_params mtp_params = params;
          mtp_params.ctx_type = LLAMA_CONTEXT_TYPE_MTP;

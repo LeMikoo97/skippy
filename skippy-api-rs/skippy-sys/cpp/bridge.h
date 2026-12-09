@@ -25,6 +25,7 @@
 // own nothing and bridge.cpp answers every call with a typed failure.
 #if !defined(SKIPPY_SYS_CORE_ONLY)
 #include "llama/asr.h"
+#include "llama/clef.h"
 #include "llama/devices.h"
 #include "llama/stage_chain.h"
 #include "llama/staged.h"
@@ -60,6 +61,13 @@ struct AsrDecodeResult;
 struct AsrModelResult;
 struct AsrTranscribeResult;
 struct AsrAbort;
+enum class ClefStatus : std::uint8_t;
+enum class ClefOrder : std::int32_t;
+struct ClefMetadataEntry;
+struct ClefModelInfo;
+struct ClefModelResult;
+struct ClefPlanResult;
+struct ClefReadResult;
 enum class NgramStatus : std::uint8_t;
 struct NgramCacheResult;
 struct NgramOpResult;
@@ -97,6 +105,14 @@ public:
     [[nodiscard]] AsrTranscribeResult transcribe(rust::Slice<const float> samples,
                                                  const AsrTranscribeOptions& options,
                                                  AsrAbort& abort) const noexcept;
+};
+
+class ClefModel {
+public:
+    ClefModel() = default;
+
+    [[nodiscard]] ClefPlanResult plan(rust::Str request_json) const noexcept;
+    [[nodiscard]] ClefReadResult read(rust::Str request_json) noexcept;
 };
 #else
 /// Thin owners so the cxx bridge can hold a stage in a UniquePtr.
@@ -146,6 +162,19 @@ public:
 
 private:
     skippy::llama::AsrModel model_;
+};
+
+/// Thin owner so the cxx bridge can hold a Clef model in a UniquePtr.
+class ClefModel {
+public:
+    explicit ClefModel(skippy::llama::ClefModel model) noexcept : model_(std::move(model)) {}
+    [[nodiscard]] const skippy::llama::ClefModel& get() const noexcept { return model_; }
+
+    [[nodiscard]] ClefPlanResult plan(rust::Str request_json) const noexcept;
+    [[nodiscard]] ClefReadResult read(rust::Str request_json) noexcept;
+
+private:
+    skippy::llama::ClefModel model_;
 };
 #endif // SKIPPY_SYS_CORE_ONLY
 
@@ -294,6 +323,12 @@ private:
 [[nodiscard]] AsrModelResult asr_model_open(rust::Str path, rust::Str device) noexcept;
 // Copies scalars out of the model; nothing here can throw.
 [[nodiscard]] AsrModelInfo asr_model_info(const AsrModel& model) noexcept;
+
+// Llama-backed Clef decision model; returns ClefStatus::Unsupported in
+// SKIPPY_SYS_CORE_ONLY builds.
+[[nodiscard]] ClefModelResult clef_model_open(rust::Str path, std::uint32_t context_tokens,
+                                              std::int32_t threads,
+                                              std::int32_t gpu_layers) noexcept;
 
 // Pure-core N-gram cache; available in SKIPPY_SYS_CORE_ONLY builds too.
 [[nodiscard]] NgramCacheResult ngram_cache_create(std::uint16_t min_len,

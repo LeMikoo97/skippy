@@ -1,4 +1,4 @@
-From 0bd715e4b351b6a11c4e156281714f490323be3c Mon Sep 17 00:00:00 2001
+From 408efa18308580a29d565ef8d907e0550c00d35d Mon Sep 17 00:00:00 2001
 From: Skippy contributors <ci@skippy.local>
 Date: Mon, 23 Nov 2026 13:51:35 +1100
 Subject: [PATCH] Skip clearing reclaimed KV chunks fully overwritten by raw
@@ -12,10 +12,10 @@ Subject: [PATCH] Skip clearing reclaimed KV chunks fully overwritten by raw
  4 files changed, 88 insertions(+), 14 deletions(-)
 
 diff --git a/src/CMakeLists.txt b/src/CMakeLists.txt
-index cd6340976c2ef21c2972b2e0c77b4756f480c028..86e25d60fa8197e71399745e012a6b13b61ab38d 100644
+index 3b3844f9cf8d7cd60f4e20687cbb1d1efd02fb49..08056bb073d9aef99af8d4263ecae6f7a5c6fd7c 100644
 --- a/src/CMakeLists.txt
 +++ b/src/CMakeLists.txt
-@@ -486,6 +486,12 @@ if (LLAMA_STAGE_BUILD_TESTS)
+@@ -485,6 +485,12 @@ if (LLAMA_STAGE_BUILD_TESTS)
          endforeach()
      endfunction()
      add_skippy_sampling_history_tests(gemma skippy-model-loader-fixtures dense)
@@ -153,7 +153,7 @@ index 6d5eccaf72a510e8b42f67bc7f20f646b2b8c8b3..1343a605fd045875eafcba8e032ecc06
      // move used cells toward the beginning of each stream and copy the backing KV rows
      std::vector<compaction_move> compact_cells();
 diff --git a/src/skippy/tests/sampling_history.cpp b/src/skippy/tests/sampling_history.cpp
-index 1e636d0f3d17323962140fec935f3bfa6841d88d..db4a27bd227e6b84c29ae9b5628ab3dcc356f391 100644
+index 5b8ddfb0016f4376ec31cea84656aaae777359ad..e59806964ae6ed8fd779a373591162d6de00feca 100644
 --- a/src/skippy/tests/sampling_history.cpp
 +++ b/src/skippy/tests/sampling_history.cpp
 @@ -623,6 +623,37 @@ std::vector<float> decode_logits(skippy_session * session, llama_token token) {

@@ -1,4 +1,4 @@
-From efd6d13387254495195714706af5885ccec8215c Mon Sep 17 00:00:00 2001
+From 829a021556dbd0f82e33e92700f0b3e6b77b5ce9 Mon Sep 17 00:00:00 2001
 From: Skippy <build@skippy.local>
 Date: Sat, 28 Nov 2026 08:27:27 +1100
 Subject: [PATCH] skippy: add receipt recorder and replay
@@ -633,10 +633,10 @@ index c54e571c84e773c65b6a880628a2a729880ad04d..449980b74ec8856a652a4b3d6fae7d9e
          return (void *)ggml_backend_metal_get_features;
      }
 diff --git a/include/skippy.h b/include/skippy.h
-index d60181cac36eeba19ba9e6c36849f0030c8e00b4..135aecede378ead50d08e1814faceba65409b083 100644
+index f976a840454148a89e43d5dc4b389ac8db1d533d..d0e6af4fedb1ed63c119788d3152c5f52327c096 100644
 --- a/include/skippy.h
 +++ b/include/skippy.h
-@@ -25,6 +25,7 @@
+@@ -24,6 +24,7 @@
  #include "skippy/model_package.h"
  #include "skippy/signals.h"
  #include "skippy/logprobs.h"
@@ -645,7 +645,7 @@ index d60181cac36eeba19ba9e6c36849f0030c8e00b4..135aecede378ead50d08e1814faceba6
  #include "skippy/system_one.h"
  #include "skippy/laya.h"
 diff --git a/include/skippy/common.h b/include/skippy/common.h
-index 6d2c2f5f033aee2e20ac7d07eade087853aea12a..67ad80952fb873b7f8afada0e190b58f470fb501 100644
+index c5b8711305923f65d6261b03eb32e3d5a95a7b94..97e0486f0fe0c7d4acabf82bf280530b37b7460d 100644
 --- a/include/skippy/common.h
 +++ b/include/skippy/common.h
 @@ -46,7 +46,7 @@ extern "C" {
@@ -1400,10 +1400,10 @@ index c1a755c4cc795170d3a71ae89f91a05ecb9b3a40..2ff44e01ebb25e4c616d3d06641ef7a7
  enum skippy_sampler_type {
      SKIPPY_SAMPLER_PENALTIES = 1,
 diff --git a/src/CMakeLists.txt b/src/CMakeLists.txt
-index 16c787fbcd685750bc63470837d30cf48e3d99e2..4ae34689a0ae5e1b9b958730cf35f537693c3ecf 100644
+index 87cf9b9d582f2e563351e34208acebe7a2ce2e1c..4c2186dadd11757b53b170fca6af9f6efaaf97b5 100644
 --- a/src/CMakeLists.txt
 +++ b/src/CMakeLists.txt
-@@ -89,6 +89,18 @@ add_library(llama
+@@ -88,6 +88,18 @@ add_library(llama
              skippy/chat_sampling.cpp
              skippy/sampling_vocab.cpp
              skippy/logprobs.cpp
@@ -1422,7 +1422,7 @@ index 16c787fbcd685750bc63470837d30cf48e3d99e2..4ae34689a0ae5e1b9b958730cf35f537
              skippy/stage_slice_plan.cpp
              skippy/stage_plan.cpp
              skippy/stage_realization.cpp
-@@ -131,6 +143,33 @@ set_source_files_properties(${LLAMA_CORE_SOURCES} ../include/llama.h unicode.h .
+@@ -128,6 +140,33 @@ set_source_files_properties(${LLAMA_CORE_SOURCES} ../include/llama.h unicode.h .
  set_source_files_properties(${LLAMA_MODELS_SOURCES}
      PROPERTIES SKIP_UNITY_BUILD_INCLUSION ON)
  
@@ -1455,7 +1455,7 @@ index 16c787fbcd685750bc63470837d30cf48e3d99e2..4ae34689a0ae5e1b9b958730cf35f537
 +
  configure_file(llama-version.h.in ${CMAKE_CURRENT_BINARY_DIR}/llama-version.h @ONLY)
  
- # The Clef decision read renders the model's `systemone` chat template with
+ target_include_directories(llama PRIVATE . ../common ../tools/laya ${CMAKE_CURRENT_BINARY_DIR})
 diff --git a/src/llama-context.cpp b/src/llama-context.cpp
 index ff653874873ae6ff96922e1bb008ce371033912b..c5b2a4aa7140f0552eae1fb8e0fe0582f314e0d9 100644
 --- a/src/llama-context.cpp
@@ -2248,10 +2248,10 @@ index 2d266fbb71755be7e27aeed0f756f6b0f19ba364..a6cefa9f3b887f8161a0ff6599f93154
      skippy_mark_context_synchronized(session->stage_model);
      const auto * candidates = common_sampler_get_candidates(session->sampler, false);
 diff --git a/src/skippy/model_lifecycle.cpp b/src/skippy/model_lifecycle.cpp
-index caa9fcd6de0d0dabfe636feba45bbdd1808bf87f..1029871f6afa3ac151f93449cb7a6d6507a11161 100644
+index 0234a30d2a77f51c960db5639cf2f07fb8b1683a..a76029521fa9f4fdf3a6413702cd397d4223564e 100644
 --- a/src/skippy/model_lifecycle.cpp
 +++ b/src/skippy/model_lifecycle.cpp
-@@ -110,6 +110,8 @@ enum skippy_status skippy_model_free(
+@@ -109,6 +109,8 @@ enum skippy_status skippy_model_free(
          if (model->mtp_model != nullptr) {
              llama_model_free(model->mtp_model);
          }
@@ -2261,10 +2261,10 @@ index caa9fcd6de0d0dabfe636feba45bbdd1808bf87f..1029871f6afa3ac151f93449cb7a6d65
              llama_free(model->ctx);
          }
 diff --git a/src/skippy/model_loading.cpp b/src/skippy/model_loading.cpp
-index 0d47fe193c00884914b276ad47f82c6d1d5e3121..b216826de850cf91ffe0b045926bbccc45fceab8 100644
+index c846d705cdf90d24ee8a413fa10126b9ce907946..12cbfe5240d1e6f62dc6df849738acb71f097081 100644
 --- a/src/skippy/model_loading.cpp
 +++ b/src/skippy/model_loading.cpp
-@@ -23,6 +23,7 @@
+@@ -22,6 +22,7 @@
  #include "llama-model-loader.h"
  #include "model_load_config_internal.h"
  #include "skippy/graph_identity.h"
@@ -2272,7 +2272,7 @@ index 0d47fe193c00884914b276ad47f82c6d1d5e3121..b216826de850cf91ffe0b045926bbccc
  #include "skippy/state_memory.h"
  #include "skippy/trace_scope.h"
  #include "../vendor/nlohmann/json.hpp"
-@@ -817,6 +818,9 @@ enum skippy_status skippy_finish_model_open(
+@@ -816,6 +817,9 @@ enum skippy_status skippy_finish_model_open(
      context_trace.set_detail("target");
      stage_model->ctx = llama_init_from_model_with_graph_inputs(model, params, graph_build_inputs);
      context_trace.end();

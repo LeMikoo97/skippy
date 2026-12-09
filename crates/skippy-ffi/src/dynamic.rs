@@ -11,18 +11,18 @@ use crate::runtime::{
 };
 use crate::{
     ABI_VERSION_MAJOR, ABI_VERSION_MINOR, ABI_VERSION_PATCH, AbiVersion, ActivationBoundaryDesc,
-    ActivationDesc, BackendDevice, CacheGenRecordV1, CheckpointView, ClefInfoV1, ClefModel, Error,
-    GenerationSignalWindow, IterationRequest, KvPageDesc, LayaInfoV1, LayaMemoryV1, LayaModel,
-    LayaSequence, LlamaLogCallback, LlamaModelQuantizeParams, LlamaPerfContextFn, Model, ModelInfo,
-    MtmdBitmap, MtmdContext, MtmdContextParams, MtmdDecoderPos, MtmdGenAudioInfo,
-    MtmdHelperBitmapWrapper, MtmdHelperDecodeBudget, MtmdHelperGenAudio, MtmdHelperGenAudioInput,
-    MtmdHelperInitOpt, MtmdHelperVideo, MtmdInputChunkType, MtmdInputChunks, MtmdInputText,
-    NativeMtpDraft, NativeRuntimeLoadError, NgramCache, Opaque, ReceiptAnchor, ReceiptGlueRequest,
-    ReceiptMemoryFn, ReceiptReplayStep, ReceiptStateFn, ReceiptUbatchFn, RuntimeConfig,
-    SamplingConfig, Session, SkippyDecodeStepSampledMtpFn, SkippyModelAttachMtpDraftModelFn,
-    StagePlan, StagePlanDescV1, StagePlanProfileDescV1, StagePlanStateDescV1, StagePlanStringRefV1,
-    StagePlanValueDescV1, StagePlanValueKind, StagePlanner, StagePlannerConfigV1, Status,
-    SystemOneSlot, TensorInfo, TokenLogprobs, TokenSignal, WorkloadInfoV1, runtime_abi_supported,
+    ActivationDesc, CacheGenRecordV1, CheckpointView, Error, GenerationSignalWindow,
+    IterationRequest, KvPageDesc, LayaInfoV1, LayaMemoryV1, LayaModel, LayaSequence,
+    LlamaLogCallback, LlamaModelQuantizeParams, LlamaPerfContextFn, Model, ModelInfo, MtmdBitmap,
+    MtmdContext, MtmdContextParams, MtmdDecoderPos, MtmdGenAudioInfo, MtmdHelperBitmapWrapper,
+    MtmdHelperDecodeBudget, MtmdHelperGenAudio, MtmdHelperGenAudioInput, MtmdHelperInitOpt,
+    MtmdHelperVideo, MtmdInputChunkType, MtmdInputChunks, MtmdInputText, NativeMtpDraft,
+    NativeRuntimeLoadError, Opaque, ReceiptAnchor, ReceiptGlueRequest, ReceiptMemoryFn,
+    ReceiptReplayStep, ReceiptStateFn, ReceiptUbatchFn, RuntimeConfig, SamplingConfig, Session,
+    SkippyDecodeStepSampledMtpFn, SkippyModelAttachMtpDraftModelFn, StagePlan, StagePlanDescV1,
+    StagePlanProfileDescV1, StagePlanStateDescV1, StagePlanStringRefV1, StagePlanValueDescV1,
+    StagePlanValueKind, StagePlanner, StagePlannerConfigV1, Status, SystemOneSlot, TensorInfo,
+    TokenLogprobs, TokenSignal, WorkloadInfoV1, runtime_abi_supported,
 };
 
 static SYMBOLS: OnceLock<Symbols> = OnceLock::new();
@@ -181,13 +181,6 @@ dynamic_symbols! {
     llama_model_quantize_default_params() -> LlamaModelQuantizeParams;
     llama_model_quantize(fname_inp: *const c_char, fname_out: *const c_char, params: *const LlamaModelQuantizeParams) -> u32;
     skippy_error_free(error: *mut Error);
-    skippy_ngram_cache_create(ngram_min: u16, ngram_max: u16, out_cache: *mut *mut NgramCache, out_error: *mut *mut Error) -> Status;
-    skippy_ngram_cache_free(cache: *mut NgramCache);
-    skippy_ngram_cache_reset(cache: *mut NgramCache, token_ids: *const i32, token_count: usize, out_error: *mut *mut Error) -> Status;
-    skippy_ngram_cache_append(cache: *mut NgramCache, token_ids: *const i32, token_count: usize, out_error: *mut *mut Error) -> Status;
-    skippy_ngram_cache_draft(cache: *mut NgramCache, continuation_prefix: *const i32, continuation_prefix_count: usize, max_draft_tokens: u16, output_tokens: *mut i32, output_token_capacity: usize, out_token_count: *mut usize, out_error: *mut *mut Error) -> Status;
-    skippy_backend_device_count(out_count: *mut usize, out_error: *mut *mut Error) -> Status;
-    skippy_backend_device_at(index: usize, out_device: *mut BackendDevice, out_error: *mut *mut Error) -> Status;
     skippy_model_open(path: *const c_char, config: *const RuntimeConfig, out_model: *mut *mut Model, out_error: *mut *mut Error) -> Status;
     skippy_model_open_from_parts(paths: *const *const c_char, path_count: usize, config: *const RuntimeConfig, out_model: *mut *mut Model, out_error: *mut *mut Error) -> Status;
     skippy_model_free(model: *mut Model, out_error: *mut *mut Error) -> Status;
@@ -200,12 +193,6 @@ dynamic_symbols! {
     skippy_model_supports_causal_readout(model: *const Model) -> bool;
     skippy_laya_model_open(model_path: *const c_char, n_threads: i32, device: *const c_char, out_model: *mut *mut LayaModel, out_error: *mut *mut Error) -> Status;
     skippy_laya_model_free(model: *mut LayaModel);
-    skippy_clef_model_open(model_path: *const c_char, n_ctx: i32, n_threads: i32, n_gpu_layers: i32, out_model: *mut *mut ClefModel, out_error: *mut *mut Error) -> Status;
-    skippy_clef_model_free(model: *mut ClefModel);
-    skippy_clef_model_info_v1(model: *const ClefModel, out_info: *mut ClefInfoV1, out_error: *mut *mut Error) -> Status;
-    skippy_clef_model_decision_metadata(model: *const ClefModel, index: u32, out_key: *mut c_char, key_capacity: usize, out_value: *mut c_char, value_capacity: usize, out_error: *mut *mut Error) -> Status;
-    skippy_clef_plan(model: *const ClefModel, request_json: *const c_char, request_len: usize, out_tokens: *mut i32, out_orders: *mut i32, capacity: usize, out_token_count: *mut usize, out_error: *mut *mut Error) -> Status;
-    skippy_clef_read(model: *mut ClefModel, request_json: *const c_char, request_len: usize, out_scores: *mut f32, capacity: usize, out_score_count: *mut usize, out_error: *mut *mut Error) -> Status;
     skippy_laya_model_memory_v1(model: *mut LayaModel, out_info: *mut LayaMemoryV1, out_error: *mut *mut Error) -> Status;
     skippy_laya_model_info_v1(model: *const LayaModel, out_info: *mut LayaInfoV1, out_error: *mut *mut Error) -> Status;
     skippy_laya_tokenize(model: *const LayaModel, text: *const c_char, text_len: usize, out_tokens: *mut i32, capacity: usize, out_token_count: *mut usize, out_error: *mut *mut Error) -> Status;

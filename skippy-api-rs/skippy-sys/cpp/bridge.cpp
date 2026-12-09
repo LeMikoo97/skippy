@@ -15,7 +15,6 @@
 #include <vector>
 
 namespace skippy::ffi {
-namespace {
 
 template <typename Status> struct boundary_status;
 template <> struct boundary_status<RuntimeStatus> {
@@ -37,6 +36,10 @@ template <> struct boundary_status<AsrStatus> {
     static constexpr auto allocation = AsrStatus::RuntimeError;
     static constexpr auto internal = AsrStatus::RuntimeError;
 };
+template <> struct boundary_status<ClefStatus> {
+    static constexpr auto allocation = ClefStatus::AllocationFailed;
+    static constexpr auto internal = ClefStatus::InternalError;
+};
 template <> struct boundary_status<NgramStatus> {
     static constexpr auto allocation = NgramStatus::AllocationFailed;
     static constexpr auto internal = NgramStatus::InternalError;
@@ -49,6 +52,8 @@ template <> struct boundary_status<LogprobStatus> {
     static constexpr auto allocation = LogprobStatus::AllocationFailed;
     static constexpr auto internal = LogprobStatus::InternalError;
 };
+
+namespace {
 
 template <typename Result> struct status_of {
     using type = decltype(Result::status);
@@ -421,6 +426,40 @@ AsrTranscribeResult AsrModel::transcribe(rust::Slice<const float> /*samples*/,
             .language = "",
             .duration_seconds = 0.0,
             .error = rust::String::lossy(kCoreOnly)};
+}
+
+ClefModelResult clef_model_open(rust::Str /*path*/, std::uint32_t /*context_tokens*/,
+                                std::int32_t /*threads*/, std::int32_t /*gpu_layers*/) noexcept {
+    return guarded<ClefModelResult>([] {
+        return ClefModelResult{
+            .status = ClefStatus::Unsupported,
+            .model = nullptr,
+            .info = {},
+            .error = rust::String::lossy(kCoreOnly),
+        };
+    });
+}
+
+ClefPlanResult ClefModel::plan(rust::Str /*request_json*/) const noexcept {
+    return guarded<ClefPlanResult>([] {
+        return ClefPlanResult{
+            .status = ClefStatus::Unsupported,
+            .tokens = {},
+            .orders = {},
+            .option_count = 0,
+            .error = rust::String::lossy(kCoreOnly),
+        };
+    });
+}
+
+ClefReadResult ClefModel::read(rust::Str /*request_json*/) noexcept {
+    return guarded<ClefReadResult>([] {
+        return ClefReadResult{
+            .status = ClefStatus::Unsupported,
+            .scores = {},
+            .error = rust::String::lossy(kCoreOnly),
+        };
+    });
 }
 
 // Nothing to bind: this build puts no llama.cpp entry point behind a pointer.
@@ -1511,6 +1550,116 @@ BackendDevicesResult backend_devices() noexcept {
                 .caps = info.caps,
             });
         });
+        return result;
+    });
+}
+
+namespace {
+
+constexpr ClefStatus to_status(skippy::ClefErrorCode code) noexcept {
+    switch (code) {
+    case skippy::ClefErrorCode::InvalidArgument: return ClefStatus::InvalidArgument;
+    case skippy::ClefErrorCode::ModelError: return ClefStatus::ModelError;
+    case skippy::ClefErrorCode::ContextOverflow: return ClefStatus::ContextOverflow;
+    case skippy::ClefErrorCode::RuntimeError: return ClefStatus::RuntimeError;
+    }
+    return ClefStatus::RuntimeError;
+}
+
+constexpr ClefOrder to_ffi(skippy::ClefOrder order) noexcept {
+    switch (order) {
+    case skippy::ClefOrder::None: return ClefOrder::None;
+    case skippy::ClefOrder::QuestionNoul: return ClefOrder::QuestionNoul;
+    case skippy::ClefOrder::QuestionChoice: return ClefOrder::QuestionChoice;
+    case skippy::ClefOrder::QuestionScore: return ClefOrder::QuestionScore;
+    case skippy::ClefOrder::Option: return ClefOrder::Option;
+    }
+    return ClefOrder::None;
+}
+
+static_assert(std::to_underlying(ClefOrder::None) == std::to_underlying(skippy::ClefOrder::None));
+static_assert(std::to_underlying(ClefOrder::QuestionNoul) ==
+              std::to_underlying(skippy::ClefOrder::QuestionNoul));
+static_assert(std::to_underlying(ClefOrder::QuestionChoice) ==
+              std::to_underlying(skippy::ClefOrder::QuestionChoice));
+static_assert(std::to_underlying(ClefOrder::QuestionScore) ==
+              std::to_underlying(skippy::ClefOrder::QuestionScore));
+static_assert(std::to_underlying(ClefOrder::Option) ==
+              std::to_underlying(skippy::ClefOrder::Option));
+
+template <typename Result> Result clef_failed(const skippy::ClefFailure& failure) {
+    Result result{};
+    result.status = to_status(failure.code);
+    result.error = rust::String::lossy(failure.detail);
+    return result;
+}
+
+ClefModelInfo to_info(const skippy::ClefModelInfo& info) {
+    ClefModelInfo out{};
+    out.context_tokens = info.context_tokens;
+    out.embedding_size = info.embedding_size;
+    out.layer_count = info.layer_count;
+    out.vocab_size = info.vocab_size;
+    out.parameter_count = info.parameter_count;
+    out.model_bytes = info.model_bytes;
+    out.decision_type = rust::String::lossy(info.decision_type);
+    out.decision_metadata.reserve(info.decision_metadata.size());
+    std::ranges::for_each(info.decision_metadata, [&](const skippy::ClefMetadataEntry& entry) {
+        out.decision_metadata.push_back(ClefMetadataEntry{
+            .key = rust::String::lossy(entry.key),
+            .value = rust::String::lossy(entry.value),
+        });
+    });
+    return out;
+}
+
+} // namespace
+
+ClefModelResult clef_model_open(rust::Str path, std::uint32_t context_tokens, std::int32_t threads,
+                                std::int32_t gpu_layers) noexcept {
+    return guarded<ClefModelResult>([&] {
+        const skippy::llama::ClefOpenOptions options{
+            .context_tokens = context_tokens,
+            .threads = threads,
+            .gpu_layers = gpu_layers,
+        };
+        auto opened = skippy::llama::ClefModel::open(as_view(path), options);
+        if (!opened) return clef_failed<ClefModelResult>(opened.error());
+        ClefModelResult result{};
+        result.status = ClefStatus::Ok;
+        result.info = to_info(opened->info());
+        result.model = std::make_unique<ClefModel>(std::move(*opened));
+        return result;
+    });
+}
+
+ClefPlanResult ClefModel::plan(rust::Str request_json) const noexcept {
+    return guarded<ClefPlanResult>([&] {
+        auto planned = model_.plan(as_view(request_json));
+        if (!planned) return clef_failed<ClefPlanResult>(planned.error());
+        ClefPlanResult result{};
+        result.status = ClefStatus::Ok;
+        result.option_count = planned->option_count;
+        result.tokens.reserve(planned->tokens.size());
+        std::ranges::for_each(planned->tokens, [&](Token token) {
+            result.tokens.push_back(std::to_underlying(token));
+        });
+        result.orders.reserve(planned->orders.size());
+        std::ranges::for_each(planned->orders, [&](skippy::ClefOrder order) {
+            result.orders.push_back(to_ffi(order));
+        });
+        return result;
+    });
+}
+
+ClefReadResult ClefModel::read(rust::Str request_json) noexcept {
+    return guarded<ClefReadResult>([&] {
+        auto scores = model_.read(as_view(request_json));
+        if (!scores) return clef_failed<ClefReadResult>(scores.error());
+        ClefReadResult result{};
+        result.status = ClefStatus::Ok;
+        result.scores.reserve(scores->size());
+        std::ranges::for_each(*scores, [&](float score) { result.scores.push_back(score); });
         return result;
     });
 }

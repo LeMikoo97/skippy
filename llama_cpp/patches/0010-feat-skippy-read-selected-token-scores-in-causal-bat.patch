@@ -1,4 +1,4 @@
-From 9507f9671c900095db714613576fc3ce6afd4468 Mon Sep 17 00:00:00 2001
+From 6abdcd58c57c94cda360820fb9097735d30a49b3 Mon Sep 17 00:00:00 2001
 From: IvGolovach <20299097+IvGolovach@users.noreply.github.com>
 Date: Fri, 23 Oct 2026 12:00:00 -0700
 Subject: [PATCH] feat(skippy): read selected token scores in causal batches
@@ -54,10 +54,10 @@ index 7098677d8bf27a333c7438dc4895d1859fc8eab4..bf9fb497cfc4a9c78d9e6f7af065cf8c
  
  /**
 diff --git a/src/CMakeLists.txt b/src/CMakeLists.txt
-index 2bc7d6f6e49c99171722661daf308d435d260b6a..05108ad3894886d92e0e376bc2e3b40c296965a1 100644
+index 1ea4eff2ca7388d9c88de04d38ab53256d359615..d8ee5a8fdc9a24809adaff85f4f6a139024126d6 100644
 --- a/src/CMakeLists.txt
 +++ b/src/CMakeLists.txt
-@@ -168,6 +168,10 @@ endif()
+@@ -167,6 +167,10 @@ endif()
  if (LLAMA_STAGE_BUILD_TESTS)
      target_compile_definitions(llama PRIVATE LLAMA_STAGE_BUILD_TESTS)
  

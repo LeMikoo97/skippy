@@ -44,11 +44,6 @@ struct EnumRenamer;
 /// that are not derivable mechanically. Keep this table small and reviewable.
 const VARIANT_RENAMES: &[(&str, &str, &str)] = &[
     (
-        "skippy_backend_device_type",
-        "SKIPPY_BACKEND_DEVICE_TYPE_IGPU",
-        "IGpu",
-    ),
-    (
         "skippy_activation_dtype",
         "SKIPPY_ACTIVATION_DTYPE_BF16",
         "Bf16",

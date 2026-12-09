@@ -1,4 +1,4 @@
-From 9506f72ca424c0a5896d6791a824dfb38a07f0b8 Mon Sep 17 00:00:00 2001
+From 7c78387be60319bf5609b9239cb9f1a1e7651d73 Mon Sep 17 00:00:00 2001
 From: Jared Wyles <jared.wyles@gmail.com>
 Date: Thu, 12 Nov 2026 12:25:11 +1100
 Subject: [PATCH] skippy: sample a wave through a configurable executor
@@ -71,10 +71,10 @@ index 31ce347ea8fda1aec0c350c5d92341968ccfcb85..58b157319bd5fba131d5212bde7cc581
      // config.
      /** @brief Whether the backend offloads host tensor operations to device (mirrors upstream `op_offload`). SKIPPY_TRISTATE_AUTO preserves llama.cpp's derived default (enabled); FALSE/TRUE force the value. */
 diff --git a/src/CMakeLists.txt b/src/CMakeLists.txt
-index c6675d944001872c468294ca87bddb4f3b1d7a5b..cd6340976c2ef21c2972b2e0c77b4756f480c028 100644
+index a1e7618f2ef1a90264a5bec199b27c1e6cd61c7c..3b3844f9cf8d7cd60f4e20687cbb1d1efd02fb49 100644
 --- a/src/CMakeLists.txt
 +++ b/src/CMakeLists.txt
-@@ -84,6 +84,8 @@ add_library(llama
+@@ -83,6 +83,8 @@ add_library(llama
              ../common/llguidance.cpp
              skippy/sampling.cpp
              skippy/batch_sampling.cpp

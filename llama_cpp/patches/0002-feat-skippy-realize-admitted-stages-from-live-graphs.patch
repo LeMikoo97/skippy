@@ -1,4 +1,4 @@
-From 68e6dc5352663efd02a17830c3344b3c7d7c3f3d Mon Sep 17 00:00:00 2001
+From 1705b855f0d3a3389dc11e4a68655cd357b36487 Mon Sep 17 00:00:00 2001
 From: James Dumay <james@generalinference.xyz>
 Date: Tue, 13 Oct 2026 22:06:42 +1100
 Subject: [PATCH] feat(skippy): realize admitted stages from live graphs
@@ -23,14 +23,13 @@ Subject: [PATCH] feat(skippy): realize admitted stages from live graphs
  src/llama-memory-hybrid-idx.cpp         |   10 +
  src/llama-memory-hybrid-idx.h           |    4 +
  src/skippy/abi.cpp                      |   59 ++
- src/skippy/activation.cpp               | 1028 ++++++++++++++++++++
+ src/skippy/activation.cpp               | 1027 ++++++++++++++++++++
  src/skippy/activation_internal.h        |   88 ++
- src/skippy/activation_layout.cpp        |  164 ++++
+ src/skippy/activation_layout.cpp        |  163 ++++
  src/skippy/block_boundaries.cpp         |   64 ++
  src/skippy/block_boundaries.h           |   42 +
  src/skippy/chat_sampling.cpp            |   75 ++
  src/skippy/chat_sampling.h              |    7 +
- src/skippy/devices.cpp                  |  106 ++
  src/skippy/environment.h                |   48 +
  src/skippy/errors.h                     |   66 ++
  src/skippy/events.cpp                   |  243 +++++
@@ -38,7 +37,7 @@ Subject: [PATCH] feat(skippy): realize admitted stages from live graphs
  src/skippy/executable_graph.cpp         |  335 +++++++
  src/skippy/executable_graph.h           |   37 +
  src/skippy/execution-batch.cpp          |  499 ++++++++++
- src/skippy/execution-single.cpp         |  642 ++++++++++++
+ src/skippy/execution-single.cpp         |  641 ++++++++++++
  src/skippy/execution_internal.h         |   20 +
  src/skippy/glm_dsa.cpp                  |  857 ++++++++++++++++
  src/skippy/glm_dsa.h                    |   14 +
@@ -47,10 +46,10 @@ Subject: [PATCH] feat(skippy): realize admitted stages from live graphs
  src/skippy/graph_dependencies.h         |   11 +
  src/skippy/graph_identity.cpp           | 1092 +++++++++++++++++++++
  src/skippy/graph_identity.h             |   71 ++
- src/skippy/model_lifecycle.cpp          |  155 +++
- src/skippy/model_load_config.cpp        |  213 ++++
+ src/skippy/model_lifecycle.cpp          |  154 +++
+ src/skippy/model_load_config.cpp        |  212 ++++
  src/skippy/model_load_config_internal.h |   35 +
- src/skippy/model_loading.cpp            | 1189 +++++++++++++++++++++++
+ src/skippy/model_loading.cpp            | 1188 ++++++++++++++++++++++
  src/skippy/model_loading_internal.h     |   38 +
  src/skippy/model_package.cpp            |  782 +++++++++++++++
  src/skippy/model_source.cpp             |  463 +++++++++
@@ -63,7 +62,7 @@ Subject: [PATCH] feat(skippy): realize admitted stages from live graphs
  src/skippy/sampling_config.cpp          |  178 ++++
  src/skippy/sampling_internal.h          |   67 ++
  src/skippy/sampling_vocab.cpp           |   74 ++
- src/skippy/session.cpp                  |  521 ++++++++++
+ src/skippy/session.cpp                  |  520 ++++++++++
  src/skippy/speculative_decoding.cpp     |  568 +++++++++++
  src/skippy/speculative_internal.h       |   32 +
  src/skippy/stage_execution_contract.cpp |   78 ++
@@ -79,11 +78,11 @@ Subject: [PATCH] feat(skippy): realize admitted stages from live graphs
  src/skippy/state_memory.cpp             |  116 +++
  src/skippy/state_memory.h               |   16 +
  src/skippy/tokenization.cpp             |  179 ++++
- src/skippy/verification.cpp             |  256 +++++
+ src/skippy/verification.cpp             |  255 +++++
  src/skippy/workloads.cpp                |  373 +++++++
  src/skippy/workloads_internal.h         |    8 +
  tests/test-batch-alloc.cpp              |   21 +
- 79 files changed, 16496 insertions(+), 407 deletions(-)
+ 78 files changed, 16382 insertions(+), 407 deletions(-)
  create mode 100644 common/log-terminal.cpp
  create mode 100644 common/regex-escape.cpp
  create mode 100644 common/sampling-config.cpp
@@ -98,7 +97,6 @@ Subject: [PATCH] feat(skippy): realize admitted stages from live graphs
  create mode 100644 src/skippy/block_boundaries.h
  create mode 100644 src/skippy/chat_sampling.cpp
  create mode 100644 src/skippy/chat_sampling.h
- create mode 100644 src/skippy/devices.cpp
  create mode 100644 src/skippy/environment.h
  create mode 100644 src/skippy/errors.h
  create mode 100644 src/skippy/events.cpp
@@ -1645,10 +1643,10 @@ index 0000000000000000000000000000000000000000..ceed6e5d36ca9521bbba0d32a176defb
 +}
 diff --git a/src/skippy/activation.cpp b/src/skippy/activation.cpp
 new file mode 100644
-index 0000000000000000000000000000000000000000..d1c094548c7c3e0273366d2fb067c037d1878255
+index 0000000000000000000000000000000000000000..412415045748f1567b289ac00ba31e7ea838f9a7
 --- /dev/null
 +++ b/src/skippy/activation.cpp
-@@ -0,0 +1,1028 @@
+@@ -0,0 +1,1027 @@
 +#include "skippy.h"
 +#include "skippy/activation_internal.h"
 +#include "skippy/graph_build_inputs.h"
@@ -1656,7 +1654,6 @@ index 0000000000000000000000000000000000000000..d1c094548c7c3e0273366d2fb067c037
 +#include "skippy/environment.h"
 +#include "skippy/glm_dsa.h"
 +#include "skippy-verify-checkpoint.h"
-+#include "skippy/devices.h"
 +
 +#include <mutex>
 +#include "gguf.h"
@@ -2773,17 +2770,16 @@ index 0000000000000000000000000000000000000000..29674ebda7c23f0c136cc3b5b58a4ea1
 +        skippy_error ** out_error);
 diff --git a/src/skippy/activation_layout.cpp b/src/skippy/activation_layout.cpp
 new file mode 100644
-index 0000000000000000000000000000000000000000..0cb2181dfe5dfc953355ea4e10e86217e5f9dabd
+index 0000000000000000000000000000000000000000..e9907612843e3fff1e89519acd7df75863c3f82e
 --- /dev/null
 +++ b/src/skippy/activation_layout.cpp
-@@ -0,0 +1,164 @@
+@@ -0,0 +1,163 @@
 +#include "skippy.h"
 +#include "skippy/activation_internal.h"
 +#include "skippy/errors.h"
 +#include "skippy/environment.h"
 +#include "skippy/glm_dsa.h"
 +#include "skippy-verify-checkpoint.h"
-+#include "skippy/devices.h"
 +
 +#include <mutex>
 +#include "gguf.h"
@@ -3153,118 +3149,6 @@ index 0000000000000000000000000000000000000000..1c01b2bd032dbc912c26450f13462f0e
 +struct skippy_session;
 +void skippy_chat_accept_history(skippy_session * session);
 +llama_token skippy_chat_sample_token(skippy_session * session, int32_t logits_index);
-diff --git a/src/skippy/devices.cpp b/src/skippy/devices.cpp
-new file mode 100644
-index 0000000000000000000000000000000000000000..2068a9b1cd2030203a8bac51f964b299652e35a0
---- /dev/null
-+++ b/src/skippy/devices.cpp
-@@ -0,0 +1,106 @@
-+#include "skippy/devices.h"
-+#include "skippy/errors.h"
-+
-+#include <mutex>
-+
-+static enum skippy_backend_device_type skippy_backend_device_type_from_ggml(
-+        enum ggml_backend_dev_type type) {
-+    switch (type) {
-+        case GGML_BACKEND_DEVICE_TYPE_CPU:
-+            return SKIPPY_BACKEND_DEVICE_TYPE_CPU;
-+        case GGML_BACKEND_DEVICE_TYPE_GPU:
-+            return SKIPPY_BACKEND_DEVICE_TYPE_GPU;
-+        case GGML_BACKEND_DEVICE_TYPE_IGPU:
-+            return SKIPPY_BACKEND_DEVICE_TYPE_IGPU;
-+        case GGML_BACKEND_DEVICE_TYPE_ACCEL:
-+            return SKIPPY_BACKEND_DEVICE_TYPE_ACCEL;
-+        case GGML_BACKEND_DEVICE_TYPE_META:
-+            return SKIPPY_BACKEND_DEVICE_TYPE_META;
-+    }
-+    return SKIPPY_BACKEND_DEVICE_TYPE_ACCEL;
-+}
-+
-+static uint64_t skippy_backend_device_caps_from_ggml(const ggml_backend_dev_caps & caps) {
-+    uint64_t out = 0;
-+    if (caps.async) {
-+        out |= SKIPPY_BACKEND_DEVICE_CAP_ASYNC;
-+    }
-+    if (caps.host_buffer) {
-+        out |= SKIPPY_BACKEND_DEVICE_CAP_HOST_BUFFER;
-+    }
-+    if (caps.buffer_from_host_ptr) {
-+        out |= SKIPPY_BACKEND_DEVICE_CAP_BUFFER_FROM_HOST_PTR;
-+    }
-+    if (caps.events) {
-+        out |= SKIPPY_BACKEND_DEVICE_CAP_EVENTS;
-+    }
-+    return out;
-+}
-+
-+
-+static void skippy_silent_log_callback(enum ggml_log_level level, const char * text, void * user_data) {
-+    (void) level;
-+    (void) text;
-+    (void) user_data;
-+}
-+
-+static void skippy_load_backends_for_device_query() {
-+    static std::once_flag once;
-+    std::call_once(once, []() {
-+        ggml_log_callback previous_callback = nullptr;
-+        void * previous_user_data = nullptr;
-+        llama_log_get(&previous_callback, &previous_user_data);
-+
-+        llama_log_set(skippy_silent_log_callback, nullptr);
-+        llama_backend_init();
-+        if (!ggml_backend_reg_count()) {
-+            ggml_backend_load_all();
-+        }
-+        llama_log_set(previous_callback, previous_user_data);
-+    });
-+}
-+
-+enum skippy_status skippy_backend_device_count(
-+        size_t * out_count,
-+        struct skippy_error ** out_error) {
-+    if (out_count == nullptr) {
-+        skippy_set_error(out_error, SKIPPY_STATUS_INVALID_ARGUMENT, "out_count is required");
-+        return SKIPPY_STATUS_INVALID_ARGUMENT;
-+    }
-+
-+    skippy_load_backends_for_device_query();
-+    *out_count = ggml_backend_dev_count();
-+    return skippy_success(out_error);
-+}
-+
-+enum skippy_status skippy_backend_device_at(
-+        size_t index,
-+        struct skippy_backend_device * out_device,
-+        struct skippy_error ** out_error) {
-+    if (out_device == nullptr) {
-+        skippy_set_error(out_error, SKIPPY_STATUS_INVALID_ARGUMENT, "out_device is required");
-+        return SKIPPY_STATUS_INVALID_ARGUMENT;
-+    }
-+
-+    skippy_load_backends_for_device_query();
-+    const size_t device_count = ggml_backend_dev_count();
-+    if (index >= device_count) {
-+        skippy_set_error(out_error, SKIPPY_STATUS_INVALID_ARGUMENT, "backend device index is out of range");
-+        return SKIPPY_STATUS_INVALID_ARGUMENT;
-+    }
-+
-+    ggml_backend_dev_t device = ggml_backend_dev_get(index);
-+    ggml_backend_dev_props props = {};
-+    ggml_backend_dev_get_props(device, &props);
-+
-+    out_device->version = 1;
-+    out_device->name = props.name;
-+    out_device->description = props.description;
-+    out_device->device_id = props.device_id;
-+    out_device->memory_free = static_cast<uint64_t>(props.memory_free);
-+    out_device->memory_total = static_cast<uint64_t>(props.memory_total);
-+    out_device->type = skippy_backend_device_type_from_ggml(props.type);
-+    out_device->caps = skippy_backend_device_caps_from_ggml(props.caps);
-+    return skippy_success(out_error);
-+}
-+
 diff --git a/src/skippy/environment.h b/src/skippy/environment.h
 new file mode 100644
 index 0000000000000000000000000000000000000000..a9f574b2f271d21caf60e533fa5876ffd4832d60
@@ -4572,10 +4456,10 @@ index 0000000000000000000000000000000000000000..2b9593e0cfc957c583a5c4c9d2679f8a
 +} // extern "C"
 diff --git a/src/skippy/execution-single.cpp b/src/skippy/execution-single.cpp
 new file mode 100644
-index 0000000000000000000000000000000000000000..4ce3d4ba92e3a572bc8bc229d41f84eef8c36b61
+index 0000000000000000000000000000000000000000..766f96409fd3576cdc9faafbc355d429c161e610
 --- /dev/null
 +++ b/src/skippy/execution-single.cpp
-@@ -0,0 +1,642 @@
+@@ -0,0 +1,641 @@
 +#include "skippy.h"
 +#include "skippy/activation_internal.h"
 +#include "skippy/graph_build_inputs.h"
@@ -4583,7 +4467,6 @@ index 0000000000000000000000000000000000000000..4ce3d4ba92e3a572bc8bc229d41f84ee
 +#include "skippy/environment.h"
 +#include "skippy/glm_dsa.h"
 +#include "skippy-verify-checkpoint.h"
-+#include "skippy/devices.h"
 +
 +#include <mutex>
 +#include "gguf.h"
@@ -7499,16 +7382,15 @@ index 0000000000000000000000000000000000000000..843c7ba7fddea5fdadaded990108c96a
 +        std::string & error);
 diff --git a/src/skippy/model_lifecycle.cpp b/src/skippy/model_lifecycle.cpp
 new file mode 100644
-index 0000000000000000000000000000000000000000..caa9fcd6de0d0dabfe636feba45bbdd1808bf87f
+index 0000000000000000000000000000000000000000..0234a30d2a77f51c960db5639cf2f07fb8b1683a
 --- /dev/null
 +++ b/src/skippy/model_lifecycle.cpp
-@@ -0,0 +1,155 @@
+@@ -0,0 +1,154 @@
 +#include "skippy.h"
 +#include "skippy/errors.h"
 +#include "skippy/environment.h"
 +#include "skippy/glm_dsa.h"
 +#include "skippy-verify-checkpoint.h"
-+#include "skippy/devices.h"
 +
 +#include <mutex>
 +#include "gguf.h"
@@ -7660,16 +7542,15 @@ index 0000000000000000000000000000000000000000..caa9fcd6de0d0dabfe636feba45bbdd1
 +} // extern "C"
 diff --git a/src/skippy/model_load_config.cpp b/src/skippy/model_load_config.cpp
 new file mode 100644
-index 0000000000000000000000000000000000000000..2e8d3c4ed6d312e4ce618d04eddf18dae7782c5b
+index 0000000000000000000000000000000000000000..21bff6eb7b5e79266d02724f3d2fac864a801734
 --- /dev/null
 +++ b/src/skippy/model_load_config.cpp
-@@ -0,0 +1,213 @@
+@@ -0,0 +1,212 @@
 +#include "skippy.h"
 +#include "skippy/errors.h"
 +#include "skippy/environment.h"
 +#include "skippy/glm_dsa.h"
 +#include "skippy-verify-checkpoint.h"
-+#include "skippy/devices.h"
 +
 +#include <mutex>
 +#include "gguf.h"
@@ -7920,17 +7801,16 @@ index 0000000000000000000000000000000000000000..554d2bdd3be1a734c30fdd53ae7ef056
 +skippy_context_capabilities skippy_context_capabilities_of(const llama_model * model);
 diff --git a/src/skippy/model_loading.cpp b/src/skippy/model_loading.cpp
 new file mode 100644
-index 0000000000000000000000000000000000000000..60a27669fb6a2ef80651e41bc79de1da494a43a8
+index 0000000000000000000000000000000000000000..93a5e807705b9d9c838999d24514b6de37142028
 --- /dev/null
 +++ b/src/skippy/model_loading.cpp
-@@ -0,0 +1,1189 @@
+@@ -0,0 +1,1188 @@
 +#include "skippy.h"
 +#include "skippy/errors.h"
 +#include "skippy/environment.h"
 +#include "skippy/glm_dsa.h"
 +#include "skippy/graph_build_inputs.h"
 +#include "skippy-verify-checkpoint.h"
-+#include "skippy/devices.h"
 +
 +#include <mutex>
 +#include "gguf.h"
@@ -11804,16 +11684,15 @@ index 0000000000000000000000000000000000000000..baf83db4466ee03c9d58cb4e966f4643
 +}
 diff --git a/src/skippy/session.cpp b/src/skippy/session.cpp
 new file mode 100644
-index 0000000000000000000000000000000000000000..f1de95cc5290334672181cdda2ce7c7796e772c5
+index 0000000000000000000000000000000000000000..55c3eb3a6fa4f3426d5939504bc57cef66dd4f30
 --- /dev/null
 +++ b/src/skippy/session.cpp
-@@ -0,0 +1,521 @@
+@@ -0,0 +1,520 @@
 +#include "skippy.h"
 +#include "skippy/errors.h"
 +#include "skippy/environment.h"
 +#include "skippy/glm_dsa.h"
 +#include "skippy-verify-checkpoint.h"
-+#include "skippy/devices.h"
 +
 +#include <mutex>
 +#include "gguf.h"
@@ -17273,17 +17152,16 @@ index 0000000000000000000000000000000000000000..54753a1610a8a75da19b69f3264af1db
 +} // extern "C"
 diff --git a/src/skippy/verification.cpp b/src/skippy/verification.cpp
 new file mode 100644
-index 0000000000000000000000000000000000000000..0812485d71dfedc65a8760fe682ab8b89c3771a0
+index 0000000000000000000000000000000000000000..6350b0affb555886926b24cfcb94a245fa9f409f
 --- /dev/null
 +++ b/src/skippy/verification.cpp
-@@ -0,0 +1,256 @@
+@@ -0,0 +1,255 @@
 +#include "skippy.h"
 +#include "skippy/activation_internal.h"
 +#include "skippy/errors.h"
 +#include "skippy/environment.h"
 +#include "skippy/glm_dsa.h"
 +#include "skippy-verify-checkpoint.h"
-+#include "skippy/devices.h"
 +
 +#include <mutex>
 +#include "gguf.h"

@@ -1,4 +1,4 @@
-From 0044d1c94f1bf536e856ea03249ab9e3450f6026 Mon Sep 17 00:00:00 2001
+From 75f782155a2d2a55dfe7da5b52034e649f972118 Mon Sep 17 00:00:00 2001
 From: Daniel Winter <danielwinterw@gmail.com>
 Date: Wed, 28 Oct 2026 14:17:38 +1100
 Subject: [PATCH] skippy: size recurrent rollback for speculative verify
@@ -56,10 +56,10 @@ index 52dfe91c75de4526f662d73b692346d23423fdf0..2657085306eae301b88dde6fa09f57c6
                  }
              }
 diff --git a/src/skippy/model_loading.cpp b/src/skippy/model_loading.cpp
-index 7305cc5298062b5c70b2c38136a14afbfda8805e..db5a69e38f4f32163ce796436501cfed76db1065 100644
+index 272cc797b35aff32c6cdb881a2671c711052c392..b424de192048c8763b455599b9732d1514c75ef4 100644
 --- a/src/skippy/model_loading.cpp
 +++ b/src/skippy/model_loading.cpp
-@@ -733,7 +733,13 @@ enum skippy_status skippy_finish_model_open(
+@@ -732,7 +732,13 @@ enum skippy_status skippy_finish_model_open(
      }
      if (llm_arch_is_recurrent(model->arch) || llm_arch_is_hybrid(model->arch)) {
          params.n_seq_max = std::max<uint32_t>(params.n_seq_max, std::max<uint32_t>(2, stage_model->lane_count * 2));
@@ -90,10 +90,10 @@ index 6a13522711cd8119231df0dad8aa64219ca8e6a7..b688fce731da6af004ad3d6444cd9d67
      session->sampling_config_valid = false;
      session->chat_sampling_metadata.clear();
 diff --git a/src/skippy/session.cpp b/src/skippy/session.cpp
-index 36c972d921626cc32f1411d43ae2bf99630d80d4..4741f55cb5271c78b2947596ae987bed1c0b19f5 100644
+index 95ddc4a127c77fea883d3ec30eed8568dcb2cb7a..8cd914c7443134b8744edf2b73458122e3c1ab0a 100644
 --- a/src/skippy/session.cpp
 +++ b/src/skippy/session.cpp
-@@ -390,6 +390,7 @@ enum skippy_status skippy_session_reset(
+@@ -389,6 +389,7 @@ enum skippy_status skippy_session_reset(
              skippy_env_enabled("SKIPPY_DETACH_SAMPLER_ON_RESET");
      if (detach_sampler_on_reset || !skippy_reset_reusable_sampling(session)) {
          skippy_clear_chat_sampling(session);

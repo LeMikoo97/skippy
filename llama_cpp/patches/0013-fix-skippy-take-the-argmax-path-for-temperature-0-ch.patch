@@ -1,4 +1,4 @@
-From aa530bbd0e840eae5f0eb64dc3639b4920b332cb Mon Sep 17 00:00:00 2001
+From e1c70bdab88c03010fd9b51c71a7a2ca32ad40ea Mon Sep 17 00:00:00 2001
 From: Mesh-LLM CI <ci@mesh-llm.local>
 Date: Thu, 29 Oct 2026 19:55:52 -0400
 Subject: [PATCH] fix(skippy): take the argmax path for temperature-0 chains
@@ -17,7 +17,7 @@ Subject: [PATCH] fix(skippy): take the argmax path for temperature-0 chains
  create mode 100644 src/skippy/sampling_argmax.h
 
 diff --git a/src/CMakeLists.txt b/src/CMakeLists.txt
-index 05108ad3894886d92e0e376bc2e3b40c296965a1..ead5ea4b4527ab884a792174afa50a75aef32eb4 100644
+index d8ee5a8fdc9a24809adaff85f4f6a139024126d6..31b6bd2d38025af7eaf0d63fefedf9eccc141724 100644
 --- a/src/CMakeLists.txt
 +++ b/src/CMakeLists.txt
 @@ -50,6 +50,7 @@ add_library(llama
@@ -28,7 +28,7 @@ index 05108ad3894886d92e0e376bc2e3b40c296965a1..ead5ea4b4527ab884a792174afa50a75
              skippy/execution-batch.cpp
              skippy/execution-single.cpp
              skippy/model_load_config.cpp
-@@ -417,7 +418,7 @@ if (LLAMA_STAGE_BUILD_TESTS)
+@@ -416,7 +417,7 @@ if (LLAMA_STAGE_BUILD_TESTS)
      target_compile_features(skippy-sampling-history PRIVATE cxx_std_17)
      target_link_libraries(skippy-sampling-history PRIVATE llama)
      function(add_skippy_sampling_history_tests family fixture state)

@@ -1,4 +1,4 @@
-From 017ec35f177ed6eda0d5378aee81a02ca8754782 Mon Sep 17 00:00:00 2001
+From 48c32426aedfd10d4a45971bbf42afa6bb633ef0 Mon Sep 17 00:00:00 2001
 From: Jared Wyles <jared.wyles@gmail.com>
 Date: Wed, 2 Dec 2026 18:06:39 +1100
 Subject: [PATCH] skippy: time resident checkpoint save, restore and drop
@@ -22,10 +22,10 @@ It exits 77 when no model is named.
  create mode 100644 src/skippy/tests/resident_checkpoint_timing.cpp
 
 diff --git a/src/CMakeLists.txt b/src/CMakeLists.txt
-index 87eaa0d7ec8daf40eaa492eca1891773965c1243..08a6e0c04384c602e1b769e5ce99eac8e16cfe34 100644
+index bf6c8650e02a7d73226a0005d0da0c16b224e80c..f4b3baaf773cd046dd420e7db60b423af34531ca 100644
 --- a/src/CMakeLists.txt
 +++ b/src/CMakeLists.txt
-@@ -603,6 +603,7 @@ if (LLAMA_STAGE_BUILD_TESTS)
+@@ -480,6 +480,7 @@ if (LLAMA_STAGE_BUILD_TESTS)
      add_executable(skippy-sampling-history
          skippy/tests/sampling_history.cpp
          skippy/tests/resident_checkpoint_gpu.cpp
@@ -220,7 +220,7 @@ index 0000000000000000000000000000000000000000..73390522c5dcd366446eabafca50e6a7
 +    return 0;
 +}
 diff --git a/src/skippy/tests/sampling_history.cpp b/src/skippy/tests/sampling_history.cpp
-index 9d465e25f0336754cd56a19bd3cc21a6eb116072..d97b86a43569d2a3fc58248e149195a55cc253e5 100644
+index 5ced6c1c59439a249b960166b242f999acf18204..4d59ad113e5459173fb42500db074af31eb66173 100644
 --- a/src/skippy/tests/sampling_history.cpp
 +++ b/src/skippy/tests/sampling_history.cpp
 @@ -27,6 +27,7 @@ static const skippy::log_gate::installer skippy_log_gate_installer{};

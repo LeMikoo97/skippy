@@ -1,6 +1,6 @@
 # `llama_cpp/patches` Retirement Ledger
 
-Snapshot at `origin/main` (`33618ce6`): **84** core patches (`llama_cpp/patches/*.patch`) + **28** `model_support` patches (`llama_cpp/patches/model_support/*.patch`) = **112 patches total** (zero unclassified), and **147** `skippy_*` bindings in `crates/skippy-ffi/src/bindings/skippy.rs` (158 at the snapshot; R2-B retired the 11 `skippy_asr_*` functions).
+Snapshot at `origin/main` (`33618ce6`): **84** core patches (`llama_cpp/patches/*.patch`) + **28** `model_support` patches (`llama_cpp/patches/model_support/*.patch`) = **112 patches total** (zero unclassified), and **134** `skippy_*` bindings in `crates/skippy-ffi/src/bindings/skippy.rs` (158 at the snapshot; R2-B retired the 11 `skippy_asr_*` functions, and R3-D retired the 13 Clef/N-gram/device functions: 6 `skippy_clef_*`, 5 `skippy_ngram_cache_*`, 2 `skippy_backend_device_*`).
 
 Target end-state: `include/skippy/*` and `src/skippy/*` are completely removed from `llama_cpp/patches/`, leaving only `KEEP-LLAMA-INTERNAL` and `UPSTREAM-FIX` patches.
 
@@ -20,10 +20,10 @@ Target end-state: `include/skippy/*` and `src/skippy/*` are completely removed f
 |---|---|---|---|
 | **R1** | Single-closure link seam (`skippy-api-rs` ↔ `skippy-ffi`) + `dynamic-loader` shim + rebase `origin/port/mesh-2907-facade-contracts` (`argmax_sampling.h`, `selected_log_probs.h`, `host_experts.h`, `llama/causal_readout.h`, `verify_rollback.h`) | Cutover seam (follow-up: `cards/R1b-redesign-dynamic-native-runtime.md`) | Wave 0 (`Justfile` + `.clang-tidy`) |
 | **R2** | Pilot: Whisper ASR wrapper (`model_support/0009`) | Shrink `ms/0009` to build-only CMake; delete `skippy_asr_*` C ABI. **Done** (R2-B): `crates/skippy-runtime/src/speech_recognition.rs` calls `skippy-api-rs`, and `skippy-ffi` carries 147 bindings | Wave 0 + R1 (Phase B cutover) |
-| **R3a** | Argmax + selected logits (`0013`, `0010`) | Delete `0013`, strip `0010` | R1 |
-| **R3b** | Per-token logprobs (`model_support/0010`) | Delete `ms/0010` | R1 + `logit_math` |
-| **R3c** | System One & Clef (`ms/0004`, `ms/0005`, `ms/0012`) | Delete `ms/0004`, `ms/0005`, `ms/0012` | R1 |
-| **R3d** | Task pool & batch sampling (`0037`, `0041`, host half of `0023`) | Delete `0037`, `0041`; shrink `0023` | R1 |
+| **R3a** | Argmax + selected logits (`0013`, `0010`) | Delete `0013`, strip `0010` (`argmax_sampling.h`, `selected_log_probs.h`, `llama/causal_readout.h` covered in `skippy_api`; patch/FFI cutover stays for follow-up) | R1 |
+| **R3b** | Per-token logprobs (`model_support/0010`) | Delete `ms/0010` (`include/logprobs.h` + `skippy-api-rs` `compute_token_logprobs` covered in R3-C; patch/FFI cutover stays for follow-up) | R1 + `logit_math` |
+| **R3c** | System One & Clef (`ms/0004`, `ms/0005`, `ms/0012`) | **Clef done (R3-D)**: shrunk `ms/0012` to `llama_batch_ext_set_decision_order` in `include/llama.h`; `crates/skippy-runtime/src/clef.rs` cut over to `skippy-api-rs`; `skippy_clef_*` (6) & `FEATURE_CLEF_DECISIONS` retired (`147 -> 134` alongside N-gram/devices). `ms/0004` & `ms/0005` stay for System One | R1 |
+| **R3d** | Task pool, batch sampling, N-gram & devices (`0037`, `0041`, `0023`, `0001`/`0002`/`0005`) | **N-gram & devices done (R3-D)**: `skippy_ngram_cache_*` (5) removed from `0001`/`0005`, `skippy_backend_device_*` (2) removed from `0001`/`0002`/`0005`/`0020`, `ngram.rs` & `devices.rs` cut over to `skippy-api-rs`. `task_pool.h` & `sample_executor.h` covered in R3-C; `0037`/`0041`/`0023` patch cutover stays for follow-up | R1 |
 | **R4 Slice 1** | `workloads.cpp`, `tokenization.cpp`, `devices.cpp`, `events.cpp` | Shrink `0001`/`0002` | R1 |
 | **R4 Slice 2** | `sampling*.cpp`, `chat_sampling.cpp` | Shrink `0001`/`0002` | R1 + `logit_math` |
 | **R4 Slice 3** | `stage_plan*.cpp`, `stage_execution_contract.cpp`, `model_{source,package}.cpp` | Shrink `0001`/`0002`/`0004`/`0006` | R1 |
@@ -34,11 +34,11 @@ Target end-state: `include/skippy/*` and `src/skippy/*` are completely removed f
 
 | Patch | Bucket | `skippy_api` Destination / Notes | Live Rust Callers (`crates/skippy-runtime`) |
 |---|---|---|---|
-| `0001-feat-skippy-define-graph-derived-native-ABI.patch` | `RETIRE-HOST-HALF` | `include/{embed,rerank,encode,tokenize,sampling,stage_plan,llama/staged}.h` | `session.rs`, `stage_planning.rs`, `native.rs` |
-| `0002-feat-skippy-realize-admitted-stages-from-live-graphs.patch` | `RETIRE-HOST-HALF` | `include/{embed,rerank,encode,tokenize,sampling,stage_plan,llama/staged}.h` | `session.rs`, `stage_planning.rs`, `native.rs` |
+| `0001-feat-skippy-define-graph-derived-native-ABI.patch` | `RETIRE-HOST-HALF` | `include/{embed,rerank,encode,tokenize,sampling,stage_plan,llama/staged}.h` (`include/skippy/devices.h` & `skippy_ngram_cache_*` retired in R3-D) | `session.rs`, `stage_planning.rs`, `native.rs` |
+| `0002-feat-skippy-realize-admitted-stages-from-live-graphs.patch` | `RETIRE-HOST-HALF` | `include/{embed,rerank,encode,tokenize,sampling,stage_plan,llama/staged}.h` (`src/skippy/devices.cpp` & its includes retired in R3-D) | `session.rs`, `stage_planning.rs`, `native.rs` |
 | `0003-feat-llama-integrate-live-stage-planning-and-executi.patch` | `KEEP-LLAMA-INTERNAL` | — (feat(llama): integrate live stage planning and execution) | — |
 | `0004-feat-models-expose-stage-independent-graph-semantics.patch` | `RETIRE-HOST-HALF` | `include/{embed,rerank,encode,tokenize,sampling,stage_plan,llama/staged}.h` | `crates/skippy-runtime` (via `skippy-ffi`) |
-| `0005-build-skippy-wire-native-runtime-and-backend-support.patch` | `KEEP-LLAMA-INTERNAL` | — (build(skippy): wire native runtime and backend support) | — |
+| `0005-build-skippy-wire-native-runtime-and-backend-support.patch` | `KEEP-LLAMA-INTERNAL` | — (build(skippy): wire native runtime and backend support; `skippy_ngram_cache_*` & `skippy/devices.cpp` CMake entry removed in R3-D) | — |
 | `0006-test-skippy-cover-live-graph-and-state-contracts.patch` | `RETIRE-FULL` | `include/llama/resident_prefix.h` (new) | `native_mtp/`, `verification_batch.rs`, `resident_prefix.rs`, `kv_pages.rs` |
 | `0007-fix-skippy-keep-native-MTP-state-across-verify-trims.patch` | `RETIRE-FULL` | `include/verify_rollback.h` (`origin/port/mesh-2907-facade-contracts`) | `crates/skippy-runtime` (via `skippy-ffi`) |
 | `0008-fix-skippy-stop-re-attaching-backend-samplers-betwee.patch` | `RETIRE-FULL` | `include/llama/mtp.h` (new) | `crates/skippy-runtime` (via `skippy-ffi`) |
@@ -132,9 +132,9 @@ Target end-state: `include/skippy/*` and `src/skippy/*` are completely removed f
 | `0007-fix-muse-glimmer-parse-implicit-reasoning-continuati.patch` | `KEEP-LLAMA-INTERNAL` | — (fix(muse-glimmer): parse implicit reasoning continuations) | — |
 | `0008-models-add-qwen3-moe-native-mtp.patch` | `KEEP-LLAMA-INTERNAL` | — (models: add Qwen3-MoE native MTP) | — |
 | `0009-skippy-add-whisper-speech-recognition.patch` | `RETIRE-HOST-HALF` | **Host half retired (R2-B)**: `include/skippy/asr.h`, `src/skippy/asr.cpp`, `#include "skippy/asr.h"` and `SKIPPY_FEATURE_SPEECH_RECOGNITION` are gone from the queue; the patch keeps only the `SKIPPY_WHISPER_SOURCE_DIR` CMake hook, which `WHOLE_ARCHIVE`-links `whisper` into a shared `libllama` so it still exports `whisper_*`. Destination: `include/asr.h`, `src/asr.cpp`, `include/llama/asr.h`, `src/llama/asr.cpp` (under `skippy_api/`), reached from `skippy-api-rs/skippy/src/lib.rs` | `speech_recognition.rs` (through `skippy-api-rs`, no `skippy-ffi` symbol) |
-| `0010-skippy-record-per-token-logprobs-while-sampling.patch` | `RETIRE-HOST-HALF` | `include/logprobs.h` (new, + `include/logit_math.h`) | `resident_prefix.rs`, `kv_pages.rs`, `session.rs`, `types.rs`, `tests.rs`, `verification_batch.rs` |
+| `0010-skippy-record-per-token-logprobs-while-sampling.patch` | `RETIRE-HOST-HALF` | `include/logprobs.h` + `include/logit_math.h` (pure C++23 `compute_token_logprobs` in `skippy_api` / `skippy-api-rs`; patch/FFI cutover stays for follow-up) | `resident_prefix.rs`, `kv_pages.rs`, `session.rs`, `types.rs`, `tests.rs`, `verification_batch.rs` |
 | `0011-models-expose-glm5-next-stage-graph-semantics.patch` | `RETIRE-HOST-HALF` | `include/llama/` (host wrapper) | `crates/skippy-runtime` (via `skippy-ffi`) |
-| `0012-skippy-add-clef-joint-decision-reads.patch` | `RETIRE-HOST-HALF` | `include/clef.h` (new) | `clef.rs` |
+| `0012-skippy-add-clef-joint-decision-reads.patch` | `RETIRE-HOST-HALF` | **Host half retired (R3-D)**: `include/skippy/clef.h`, `src/skippy/clef.cpp`, `#include "skippy/clef.h"`, and `SKIPPY_FEATURE_CLEF_DECISIONS` are gone from the queue; the patch keeps only the `extern "C"` export of `enum llama_decision_order` + `llama_batch_ext_set_decision_order` in `include/llama.h`. Destination: `include/clef.h`, `src/clef.cpp`, `include/llama/clef.h`, `src/llama/clef.cpp` (under `skippy_api/`), reached from `skippy-api-rs/skippy/src/lib.rs` | `clef.rs` (through `skippy-api-rs`, no `skippy-ffi` symbol) |
 | `0013-models-expose-metis16-delegated-pass-layers.patch` | `KEEP-LLAMA-INTERNAL` | — (models: expose Metis16 delegated pass layers) | — |
 | `0014-test-skippy-cover-head-input-publication.patch` | `RETIRE-FULL` | `include/verify_rollback.h` (`origin/port/mesh-2907-facade-contracts`) | `crates/skippy-runtime` (via `skippy-ffi`) |
 | `0015-models-add-laguna-dflash-drafts.patch` | `RETIRE-HOST-HALF` | `include/verify_rollback.h` (`origin/port/mesh-2907-facade-contracts`) | `crates/skippy-runtime` (via `skippy-ffi`) |
@@ -152,22 +152,14 @@ Target end-state: `include/skippy/*` and `src/skippy/*` are completely removed f
 | `0027-skippy-reserve-resident-checkpoint-buffers-from-the.patch` | `RETIRE-FULL` | `include/llama/resident_prefix.h` (new) | `resident_prefix.rs`, `kv_pages.rs` |
 | `0028-skippy-import-stage-checkpoints-whole-and-check-recurrent-imports.patch` | `RETIRE-FULL` | `include/llama/resident_prefix.h` (new) | `resident_prefix.rs`, `kv_pages.rs` |
 
-## `skippy-ffi` Symbol Coverage (147 `skippy_*` bindings)
+## `skippy-ffi` Symbol Coverage (134 `skippy_*` bindings)
 
 | Symbol | Current Coverage / Target Wave | Live Callers |
 |---|---|---|
 | `skippy_abi_features` | Wave R4 Slice 3 (`stage_plan` / `session` / `native`) | none (re-exported / unused) |
 | `skippy_abi_version` | Wave R4 Slice 3 (`stage_plan` / `session` / `native`) | `artifact_plan_tests.rs`, `package.rs` |
 | `skippy_apply_chat_template_json` | Wave R4 Slice 3 (`stage_plan` / `session` / `native`) | `native.rs` |
-| `skippy_backend_device_at` | Wave R4 Slice 3 (`stage_plan` / `session` / `native`) | `devices.rs` |
-| `skippy_backend_device_count` | Wave R4 Slice 3 (`stage_plan` / `session` / `native`) | `devices.rs` |
 | `skippy_clear_runtime_event_reporter` | Wave R4 Slice 3 (`stage_plan` / `session` / `native`) | `runtime_event_reporter.rs`, `model_open_tests.rs` |
-| `skippy_clef_model_decision_metadata` | Wave R3c (`ms/0004,0005,0012`) | `clef.rs` |
-| `skippy_clef_model_free` | Covered (`skippy_api` `origin/main`) | `clef.rs` |
-| `skippy_clef_model_info_v1` | Covered (`skippy_api` `origin/main`) | `clef.rs` |
-| `skippy_clef_model_open` | Covered (`skippy_api` `origin/main`) | `clef.rs` |
-| `skippy_clef_plan` | Wave R3c (`ms/0004,0005,0012`) | `clef.rs` |
-| `skippy_clef_read` | Wave R3c (`ms/0004,0005,0012`) | `clef.rs` |
 | `skippy_decode_batch_sampled` | Wave R3d / R4 Slice 2 | `session.rs` |
 | `skippy_decode_step_frame_batch_sampled` | Wave R3d / R4 Slice 2 | `activation.rs` |
 | `skippy_decode_step_frame_sampled` | Wave R3d / R4 Slice 2 | `activation.rs` |
@@ -180,7 +172,7 @@ Target end-state: `include/skippy/*` and `src/skippy/*` are completely removed f
 | `skippy_emit_kv_event` | Wave R4 Slice 3 (`stage_plan` / `session` / `native`) | `capability_probe.rs` |
 | `skippy_emit_model_load_event_v2` | Wave R4 Slice 3 (`stage_plan` / `session` / `native`) | none (re-exported / unused) |
 | `skippy_emit_unload_event` | Wave R4 Slice 3 (`stage_plan` / `session` / `native`) | none (re-exported / unused) |
-| `skippy_error_free` | Covered (`skippy_api` `origin/main`) | `clef.rs`, `error.rs`, `receipts.rs` |
+| `skippy_error_free` | Covered (`skippy_api` `origin/main`) | `error.rs`, `receipts.rs` |
 | `skippy_export_full_state` | Wave R4 Slice 3 (`stage_plan` / `session` / `native`) | `kv_pages.rs` |
 | `skippy_export_kv_page` | Wave R4 Slice 4 | `kv_pages.rs` |
 | `skippy_export_recurrent_state` | Wave R4 Slice 4 | `kv_pages.rs` |
@@ -234,11 +226,6 @@ Target end-state: `include/skippy/*` and `src/skippy/*` are completely removed f
 | `skippy_model_set_receipt_state_observer` | Wave R4 Slice 5 (`ms/0026`) | `receipts.rs` |
 | `skippy_model_supports_causal_readout` | Ported (`origin/port/mesh-2907-facade-contracts`) | `native.rs` |
 | `skippy_model_workload_info_v1` | Wave R4 Slice 3 (`stage_plan` / `session` / `native`) | `capability_probe.rs`, `native.rs` |
-| `skippy_ngram_cache_append` | Wave R4 Slice 3 (`stage_plan` / `session` / `native`) | `ngram.rs` |
-| `skippy_ngram_cache_create` | Wave R4 Slice 3 (`stage_plan` / `session` / `native`) | `ngram.rs` |
-| `skippy_ngram_cache_draft` | Wave R4 Slice 3 (`stage_plan` / `session` / `native`) | `ngram.rs` |
-| `skippy_ngram_cache_free` | Wave R4 Slice 3 (`stage_plan` / `session` / `native`) | `ngram.rs` |
-| `skippy_ngram_cache_reset` | Wave R4 Slice 3 (`stage_plan` / `session` / `native`) | `ngram.rs` |
 | `skippy_parse_chat_response_json` | Wave R4 Slice 3 (`stage_plan` / `session` / `native`) | `native.rs`, `README.md`, `qwen35_partial_tool_calls.txt`, `record_partial_tool_calls.cpp` |
 | `skippy_prefill_chunk` | Wave R4 Slice 3 (`stage_plan` / `session` / `native`) | `activation.rs`, `native_timing.rs`, `session.rs` |
 | `skippy_prefill_chunk_frame` | Wave R4 Slice 3 (`stage_plan` / `session` / `native`) | `activation.rs` |

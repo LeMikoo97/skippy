@@ -352,14 +352,6 @@ hook currently bound by this crate.
 | `skippy_prefill_chunk_frame` | Prefills a token chunk using `ActivationDesc` plus payload buffers. |
 | `skippy_decode_step_frame_sampled` | Decodes one token with activation-frame I/O and `SamplingConfig`. |
 
-### Self-speculative proposal
-
-| Function | Purpose |
-| --- | --- |
-| `skippy_ngram_cache_create` / `free` | Allocates or releases a request-owned cache handle. |
-| `skippy_ngram_cache_reset` / `append` | Rebuilds or extends the cache with target-committed token history only. |
-| `skippy_ngram_cache_draft` | Drafts after committed history and an optional non-mutating continuation prefix, such as a native MTP candidate. |
-
 ### Token and chat helpers
 
 | Function | Purpose |

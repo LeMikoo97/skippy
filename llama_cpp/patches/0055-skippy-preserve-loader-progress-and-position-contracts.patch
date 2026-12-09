@@ -1,4 +1,4 @@
-From 312d12aebbb0d73645ca3c87234e204237b5bdb6 Mon Sep 17 00:00:00 2001
+From feb1bb7fb7d93c92fcfe674f2d1663760e747748 Mon Sep 17 00:00:00 2001
 From: Skippy CI <ci@skippy.local>
 Date: Wed, 25 Nov 2026 11:11:17 +1100
 Subject: [PATCH] skippy: preserve loader, sampling and position contracts
@@ -129,10 +129,10 @@ index 783705c0e3533c7284d60c806ddd0f942be37e2d..4da8cde42878f662f3472a84d9cfac37
                      tensor != nullptr;
                      tensor = ggml_get_next_tensor(ctx.get(), tensor)) {
 diff --git a/src/skippy/model_loading.cpp b/src/skippy/model_loading.cpp
-index 5f100aa461bc9b0f2dfd47e84d681b016c052551..364ae850e8455830c3d9b12b5be119239d86b5ea 100644
+index baad920338b7080831ee6692984292eda4211911..a7290bf2a0ebf4359212c4ed4df0dafc5dc1efc6 100644
 --- a/src/skippy/model_loading.cpp
 +++ b/src/skippy/model_loading.cpp
-@@ -534,7 +534,7 @@ static bool skippy_should_create_native_mtp_sidecar(
+@@ -533,7 +533,7 @@ static bool skippy_should_create_native_mtp_sidecar(
          config == nullptr ||
          !skippy_runtime_is_terminal_stage(config) ||
          config->mtp_source != SKIPPY_MTP_SOURCE_INTEGRATED ||
@@ -158,7 +158,7 @@ index 6be5559e23d9db28d07485eeefefd8d2af5891e4..32b36bdcd413a58b384e5e5dd483569b
          params.grammar = {COMMON_GRAMMAR_TYPE_TOOL_CALLS, grammar};
      }
 diff --git a/src/skippy/tests/sampling_history.cpp b/src/skippy/tests/sampling_history.cpp
-index db4a27bd227e6b84c29ae9b5628ab3dcc356f391..9d465e25f0336754cd56a19bd3cc21a6eb116072 100644
+index e59806964ae6ed8fd779a373591162d6de00feca..5ced6c1c59439a249b960166b242f999acf18204 100644
 --- a/src/skippy/tests/sampling_history.cpp
 +++ b/src/skippy/tests/sampling_history.cpp
 @@ -8,6 +8,7 @@

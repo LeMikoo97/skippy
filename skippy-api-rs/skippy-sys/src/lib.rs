@@ -340,6 +340,74 @@ pub mod ffi {
         error: String,
     }
 
+    /// `skippy::ClefErrorCode` plus `Ok`, `Unsupported`, `AllocationFailed`, and `InternalError`.
+    #[repr(u8)]
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+    enum ClefStatus {
+        Ok,
+        Unsupported,
+        InvalidArgument,
+        ModelError,
+        ContextOverflow,
+        RuntimeError,
+        AllocationFailed,
+        InternalError,
+    }
+
+    /// Mirrors `skippy::ClefOrder` / `enum llama_decision_order`.
+    #[repr(i32)]
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+    enum ClefOrder {
+        None = 0,
+        QuestionNoul = 1,
+        QuestionChoice = 2,
+        QuestionScore = 3,
+        Option = 4,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    struct ClefMetadataEntry {
+        key: String,
+        value: String,
+    }
+
+    #[derive(Debug, Clone, Default, PartialEq, Eq)]
+    struct ClefModelInfo {
+        context_tokens: u32,
+        embedding_size: u32,
+        layer_count: u32,
+        vocab_size: u32,
+        parameter_count: u64,
+        model_bytes: u64,
+        decision_type: String,
+        decision_metadata: Vec<ClefMetadataEntry>,
+    }
+
+    struct ClefModelResult {
+        status: ClefStatus,
+        /// Null unless `status` is `Ok`.
+        model: UniquePtr<ClefModel>,
+        info: ClefModelInfo,
+        /// The native explanation on every failure; empty when out of memory.
+        error: String,
+    }
+
+    #[derive(Debug, Clone)]
+    struct ClefPlanResult {
+        status: ClefStatus,
+        tokens: Vec<i32>,
+        orders: Vec<ClefOrder>,
+        option_count: usize,
+        error: String,
+    }
+
+    #[derive(Debug, Clone)]
+    struct ClefReadResult {
+        status: ClefStatus,
+        scores: Vec<f32>,
+        error: String,
+    }
+
     /// `skippy::NgramError` plus `Ok`, `AllocationFailed`, and `InternalError`.
     #[repr(u8)]
     #[derive(Debug, Hash)]
@@ -588,6 +656,13 @@ pub mod ffi {
             abort: &mut AsrAbort<'_>,
         ) -> AsrTranscribeResult;
 
+        /// An opened Clef decision model (`skippy::llama::ClefModel` behind a UniquePtr).
+        type ClefModel;
+
+        fn clef_model_open(path: &str, context_tokens: u32, threads: i32, gpu_layers: i32) -> ClefModelResult;
+        fn plan(self: &ClefModel, request_json: &str) -> ClefPlanResult;
+        fn read(self: Pin<&mut ClefModel>, request_json: &str) -> ClefReadResult;
+
         /// Pure-core request-local N-gram proposal cache (`skippy::NgramCache`).
         /// Works in `SKIPPY_SYS_CORE_ONLY` builds as well.
         type NgramCacheHandle;
@@ -629,6 +704,10 @@ unsafe impl Sync for ffi::AsrModel {}
 // `skippy::NgramCache` declares itself *not thread-affine; serialise calls*
 // (may move across threads; caller serialises mutating vs read calls via Rust borrows).
 unsafe impl Send for ffi::NgramCacheHandle {}
+
+// `skippy::llama::ClefModel` owns one `llama_context`; not thread-affine; caller
+// serialises mutating `read` calls.
+unsafe impl Send for ffi::ClefModel {}
 
 /// The caller's cancellation poll, borrowed for one `transcribe` call. C++
 /// reaches the closure only through `asr_abort_poll`.

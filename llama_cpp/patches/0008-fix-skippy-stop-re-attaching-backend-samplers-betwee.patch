@@ -1,4 +1,4 @@
-From 4fe4735053162b25c6b771932088a7b33c9bd42b Mon Sep 17 00:00:00 2001
+From cf92dfc437ff8525cbd2c454735486711ff2a61d Mon Sep 17 00:00:00 2001
 From: Daniel Winter <danielwinterw@gmail.com>
 Date: Sat, 10 Oct 2026 18:34:14 +0100
 Subject: [PATCH] fix(skippy): stop re-attaching backend samplers between
@@ -61,10 +61,10 @@ index 6fd1240e375eb08280bdc303ff6ce90a1e8ccf67..de5fa6ba5b7eaab955cd2bc4169b38e6
          // scheduler may reset and reuse the same chain on every iteration;
          // attaching it again violates llama_sampler_chain's one-shot init
 diff --git a/src/skippy/session.cpp b/src/skippy/session.cpp
-index f1de95cc5290334672181cdda2ce7c7796e772c5..36c972d921626cc32f1411d43ae2bf99630d80d4 100644
+index 55c3eb3a6fa4f3426d5939504bc57cef66dd4f30..95ddc4a127c77fea883d3ec30eed8568dcb2cb7a 100644
 --- a/src/skippy/session.cpp
 +++ b/src/skippy/session.cpp
-@@ -392,6 +392,7 @@ enum skippy_status skippy_session_reset(
+@@ -391,6 +391,7 @@ enum skippy_status skippy_session_reset(
          skippy_clear_chat_sampling(session);
      }
      skippy_mtp_clear_session_state(session);
@@ -97,10 +97,10 @@ index d764514ed16b47c3177cb3641d7686a9de7e05ba..4bceea3cdb3072a2e86627a40781c1a7
  
      // Embedding and rerank batches request every output row. Their shared
 diff --git a/src/skippy/verification.cpp b/src/skippy/verification.cpp
-index bb3c0e6214fcae24ae75193ee1dbbf31f4a2670c..2e9b20c48db9a617880c692499079ee1652f1a78 100644
+index 65e9b66be72825722b91a37d72a8d3d2eeed16cc..41f30b0d97e4623c371321a2b6891624e8e52618 100644
 --- a/src/skippy/verification.cpp
 +++ b/src/skippy/verification.cpp
-@@ -138,6 +138,7 @@ enum skippy_status skippy_verify_tokens_frame_sampled(
+@@ -137,6 +137,7 @@ enum skippy_status skippy_verify_tokens_frame_sampled(
      if (!skippy_retire_backend_sampling(session, out_error)) {
          return SKIPPY_STATUS_RUNTIME_ERROR;
      }

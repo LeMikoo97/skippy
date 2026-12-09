@@ -1,4 +1,4 @@
-From 769b71543d74850115787774d7d239a186eea804 Mon Sep 17 00:00:00 2001
+From 368f7ef70edd3461e332043b25293d21bc9ede1f Mon Sep 17 00:00:00 2001
 From: Jared Wyles <jared.wyles@gmail.com>
 Date: Tue, 10 Nov 2026 17:05:21 +1100
 Subject: [PATCH] skippy: size the unified KV pool and choose its memory
@@ -147,10 +147,10 @@ index c08f2d510d27cd1ee0ec0bc022c1a34df305692c..d5f13eaf2373b9c85e03770c21fe530c
      if ((config != nullptr && (skippy_runtime_has_stage_plan(config) || config->glm_dsa_policy_profile != 0)) ||
              has_phase_hint) {
 diff --git a/src/skippy/model_loading.cpp b/src/skippy/model_loading.cpp
-index a4bf2a4756970f79ae7ea59680de0f49da59dd17..5f100aa461bc9b0f2dfd47e84d681b016c052551 100644
+index 5530aa3a1498f37f01d8a5b0add5b1254f5e34f4..baad920338b7080831ee6692984292eda4211911 100644
 --- a/src/skippy/model_loading.cpp
 +++ b/src/skippy/model_loading.cpp
-@@ -22,6 +22,7 @@
+@@ -21,6 +21,7 @@
  #include "llama-model-loader.h"
  #include "model_load_config_internal.h"
  #include "skippy/graph_identity.h"
@@ -158,7 +158,7 @@ index a4bf2a4756970f79ae7ea59680de0f49da59dd17..5f100aa461bc9b0f2dfd47e84d681b01
  #include "skippy/trace_scope.h"
  #include "../vendor/nlohmann/json.hpp"
  
-@@ -589,6 +590,9 @@ struct skippy_runtime_config skippy_runtime_config_default(void) {
+@@ -588,6 +589,9 @@ struct skippy_runtime_config skippy_runtime_config_default(void) {
      config.kv_offload = SKIPPY_TRISTATE_AUTO;
      config.kv_unified = SKIPPY_TRISTATE_AUTO;
      config.swa_full = SKIPPY_TRISTATE_AUTO;
@@ -168,7 +168,7 @@ index a4bf2a4756970f79ae7ea59680de0f49da59dd17..5f100aa461bc9b0f2dfd47e84d681b01
      config.op_offload = SKIPPY_TRISTATE_AUTO;
      config.split_mode = SKIPPY_TRISTATE_AUTO;
      config.recurrent_rollback_tokens = 2;
-@@ -750,9 +754,7 @@ enum skippy_status skippy_finish_model_open(
+@@ -749,9 +753,7 @@ enum skippy_status skippy_finish_model_open(
          params.n_rs_seq = skippy_env_u32("SKIPPY_RS_SEQ", default_rs_seq, 0, 64);
          params.kv_unified = true;
      }
@@ -179,7 +179,7 @@ index a4bf2a4756970f79ae7ea59680de0f49da59dd17..5f100aa461bc9b0f2dfd47e84d681b01
          if (event_scope != nullptr) {
              event_scope->emit_failure(SKIPPY_STATUS_INVALID_ARGUMENT, message);
          }
-@@ -760,6 +762,23 @@ enum skippy_status skippy_finish_model_open(
+@@ -759,6 +761,23 @@ enum skippy_status skippy_finish_model_open(
          delete stage_model;
          skippy_set_error(out_error, SKIPPY_STATUS_INVALID_ARGUMENT, message);
          return SKIPPY_STATUS_INVALID_ARGUMENT;
@@ -203,7 +203,7 @@ index a4bf2a4756970f79ae7ea59680de0f49da59dd17..5f100aa461bc9b0f2dfd47e84d681b01
      }
  
      const skippy_graph_build_inputs graph_build_inputs = skippy_graph_build_inputs_from_config(config);
-@@ -777,6 +796,7 @@ enum skippy_status skippy_finish_model_open(
+@@ -776,6 +795,7 @@ enum skippy_status skippy_finish_model_open(
          skippy_set_error(out_error, SKIPPY_STATUS_RUNTIME_ERROR, message);
          return SKIPPY_STATUS_RUNTIME_ERROR;
      }
@@ -211,7 +211,7 @@ index a4bf2a4756970f79ae7ea59680de0f49da59dd17..5f100aa461bc9b0f2dfd47e84d681b01
  
      const auto fail_boundary_load = [&](const char * message) {
          if (event_scope != nullptr) {
-@@ -880,6 +900,7 @@ enum skippy_status skippy_finish_model_open(
+@@ -879,6 +899,7 @@ enum skippy_status skippy_finish_model_open(
          stage_model->mtp_ctx = llama_init_from_model_with_graph_inputs(model, mtp_params, graph_build_inputs);
          mtp_trace.end();
          if (stage_model->mtp_ctx != nullptr) {
@@ -219,7 +219,7 @@ index a4bf2a4756970f79ae7ea59680de0f49da59dd17..5f100aa461bc9b0f2dfd47e84d681b01
              llama_set_embeddings_nextn(stage_model->ctx, true, false);
              llama_set_embeddings_nextn(stage_model->mtp_ctx, true, false);
          } else {
-@@ -1192,7 +1213,8 @@ enum skippy_status skippy_model_attach_mtp_draft_model(
+@@ -1191,7 +1212,8 @@ enum skippy_status skippy_model_attach_mtp_draft_model(
      llama_context_params ctx_params = llama_context_default_params();
      ctx_params.ctx_type = LLAMA_CONTEXT_TYPE_MTP;
      ctx_params.ctx_other = target_model->ctx;
@@ -229,7 +229,7 @@ index a4bf2a4756970f79ae7ea59680de0f49da59dd17..5f100aa461bc9b0f2dfd47e84d681b01
      ctx_params.n_batch = config->n_batch > 0 ? static_cast<uint32_t>(config->n_batch) : context_size_per_lane;
      ctx_params.n_ubatch = config != nullptr && config->n_ubatch > 0 ? static_cast<uint32_t>(config->n_ubatch) : 0u;
      ctx_params.n_threads = config != nullptr && config->n_threads > 0 ? config->n_threads : skippy_default_thread_count();
-@@ -1216,6 +1238,7 @@ enum skippy_status skippy_model_attach_mtp_draft_model(
+@@ -1215,6 +1237,7 @@ enum skippy_status skippy_model_attach_mtp_draft_model(
          skippy_set_error(out_error, SKIPPY_STATUS_RUNTIME_ERROR, "failed to create MTP draft context");
          return SKIPPY_STATUS_RUNTIME_ERROR;
      }

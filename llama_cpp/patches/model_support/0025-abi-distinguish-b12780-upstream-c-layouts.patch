@@ -1,4 +1,4 @@
-From 8457e3ccad89b36fe7fc0bc8c9f1cc25c88032c9 Mon Sep 17 00:00:00 2001
+From 27f4ff7ed2533c580ce34e5a9936d609902c234b Mon Sep 17 00:00:00 2001
 From: Skippy CI <ci@skippy.local>
 Date: Sat, 28 Nov 2026 12:09:27 +1100
 Subject: [PATCH] abi: distinguish b12780 upstream C layouts
@@ -8,7 +8,7 @@ Subject: [PATCH] abi: distinguish b12780 upstream C layouts
  1 file changed, 1 insertion(+), 1 deletion(-)
 
 diff --git a/include/skippy/common.h b/include/skippy/common.h
-index e06e491d546c2d8497d49092cdee347f1d9cbd39..ee9bb3f1f928885d3256ebcb2a6fe4b46fdbb386 100644
+index 8c67f5cd3f75b5328d2b2f9c238fcd6f45b90afe..c5b8711305923f65d6261b03eb32e3d5a95a7b94 100644
 --- a/include/skippy/common.h
 +++ b/include/skippy/common.h
 @@ -46,7 +46,7 @@ extern "C" {

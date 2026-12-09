@@ -1,4 +1,4 @@
-From ece37662ff992bdbb02f6796399445ec875619db Mon Sep 17 00:00:00 2001
+From ec0540fe3af8281eca20982102be9ef192a58234 Mon Sep 17 00:00:00 2001
 From: James Dumay <james@generalinference.xyz>
 Date: Tue, 13 Oct 2026 22:06:42 +1100
 Subject: [PATCH] build(skippy): wire native runtime and backend support
@@ -12,7 +12,7 @@ Subject: [PATCH] build(skippy): wire native runtime and backend support
  common/chat-peg-parser.h                   |   2 +-
  common/chat.cpp                            |  36 +-
  common/chat.h                              |   6 +-
- common/ngram-cache.cpp                     | 158 ++++-
+ common/ngram-cache.cpp                     |  11 +-
  common/peg-parser.cpp                      | 395 ++++++++++++
  common/peg-parser.h                        |   8 +
  common/reasoning-budget.cpp                | 142 +++--
@@ -30,12 +30,12 @@ Subject: [PATCH] build(skippy): wire native runtime and backend support
  ggml/src/ggml-metal/ggml-metal-device.m    | 482 ++++++++++++++-
  ggml/src/ggml-metal/ggml-metal.cpp         |   3 +
  ggml/src/ggml-metal/kernels/cachegen.metal | 195 ++++++
- src/CMakeLists.txt                         | 672 ++++++++++++++++++++-
+ src/CMakeLists.txt                         | 671 ++++++++++++++++++++-
  tools/mtmd/mtmd-audio.h                    |   1 +
  tools/mtmd/mtmd-helper.cpp                 |  47 +-
  tools/mtmd/mtmd-helper.h                   |  29 +
  tools/mtmd/mtmd-subcontext.cpp             |   4 +
- 31 files changed, 3205 insertions(+), 156 deletions(-)
+ 31 files changed, 3057 insertions(+), 156 deletions(-)
  create mode 100644 common/stage-chat.cpp
  create mode 100644 ggml/src/ggml-cuda/cachegen.cu
  create mode 100644 ggml/src/ggml-cuda/cachegen.cuh
@@ -474,172 +474,10 @@ index f80ef4ed203b981e109c17473882a12dc1e836ef..c799a04ee0990f452c46923413b5933d
  
      bool operator!=(const common_chat_msg & other) const { return !(*this == other); }
 diff --git a/common/ngram-cache.cpp b/common/ngram-cache.cpp
-index 419a0ebc9833bde8e660dd582ae0c0273924066a..2c844ba2fd06817f315b7a527309813faad80102 100644
+index 419a0ebc9833bde8e660dd582ae0c0273924066a..d3e2ac114694dbbd8f9ce4c08b210c56730ef2f5 100644
 --- a/common/ngram-cache.cpp
 +++ b/common/ngram-cache.cpp
-@@ -1,14 +1,161 @@
- #include "ngram-cache.h"
- #include "common.h"
- #include "log.h"
-+#include "../include/skippy.h"
- 
- #include <cinttypes>
- #include <cstdint>
- #include <cstdio>
- #include <fstream>
-+#include <limits>
- #include <thread>
- #include <algorithm>
- 
-+struct skippy_ngram_cache {
-+    uint16_t ngram_min;
-+    uint16_t ngram_max;
-+    std::vector<llama_token> history;
-+    common_ngram_cache context;
-+    common_ngram_cache dynamic;
-+    common_ngram_cache static_cache;
-+};
-+
-+static bool skippy_ngram_cache_valid_config(uint16_t ngram_min, uint16_t ngram_max) {
-+    return ngram_min >= LLAMA_NGRAM_MIN && ngram_min <= ngram_max && ngram_max <= LLAMA_NGRAM_MAX;
-+}
-+
-+static void skippy_ngram_cache_clear_request_state(skippy_ngram_cache * cache) {
-+    cache->history.clear();
-+    cache->context.clear();
-+    cache->dynamic.clear();
-+    cache->static_cache.clear();
-+}
-+
-+static enum skippy_status skippy_ngram_cache_update(
-+        skippy_ngram_cache * cache,
-+        const llama_token * token_ids,
-+        size_t token_count,
-+        bool reset) {
-+    if (cache == nullptr || (token_count > 0 && token_ids == nullptr)) {
-+        return SKIPPY_STATUS_INVALID_ARGUMENT;
-+    }
-+    if (token_count == 0) {
-+        if (reset) {
-+            skippy_ngram_cache_clear_request_state(cache);
-+        }
-+        return SKIPPY_STATUS_OK;
-+    }
-+    if (token_count > static_cast<size_t>(std::numeric_limits<int>::max()) ||
-+            cache->history.size() > static_cast<size_t>(std::numeric_limits<int>::max()) - token_count) {
-+        return SKIPPY_STATUS_INVALID_ARGUMENT;
-+    }
-+    if (reset) {
-+        skippy_ngram_cache_clear_request_state(cache);
-+        cache->history.assign(token_ids, token_ids + token_count);
-+        common_ngram_cache_update(
-+                cache->context,
-+                cache->ngram_min,
-+                cache->ngram_max,
-+                cache->history,
-+                static_cast<int>(token_count),
-+                false);
-+        return SKIPPY_STATUS_OK;
-+    }
-+    cache->history.insert(cache->history.end(), token_ids, token_ids + token_count);
-+    common_ngram_cache_update(
-+            cache->context,
-+            cache->ngram_min,
-+            cache->ngram_max,
-+            cache->history,
-+            static_cast<int>(token_count),
-+            false);
-+    return SKIPPY_STATUS_OK;
-+}
-+
-+extern "C" SKIPPY_COMMON_API enum skippy_status skippy_ngram_cache_create(
-+        uint16_t ngram_min,
-+        uint16_t ngram_max,
-+        struct skippy_ngram_cache ** out_cache,
-+        struct skippy_error ** /* out_error */) {
-+    if (out_cache == nullptr || !skippy_ngram_cache_valid_config(ngram_min, ngram_max)) {
-+        return SKIPPY_STATUS_INVALID_ARGUMENT;
-+    }
-+    // common_ngram_cache_update() reads ggml_time_ms(), which on Windows divides
-+    // by a timer frequency that only ggml_time_init() sets. This cache can run
-+    // before any model open or device query has initialized ggml, so initialize
-+    // the timer here: it is once-only on Windows and a no-op elsewhere.
-+    ggml_time_init();
-+    *out_cache = new skippy_ngram_cache{ ngram_min, ngram_max, {}, {}, {}, {} };
-+    return SKIPPY_STATUS_OK;
-+}
-+
-+extern "C" SKIPPY_COMMON_API void skippy_ngram_cache_free(struct skippy_ngram_cache * cache) {
-+    delete cache;
-+}
-+
-+extern "C" SKIPPY_COMMON_API enum skippy_status skippy_ngram_cache_reset(
-+        struct skippy_ngram_cache * cache,
-+        const llama_token * token_ids,
-+        size_t token_count,
-+        struct skippy_error ** /* out_error */) {
-+    return skippy_ngram_cache_update(cache, token_ids, token_count, true);
-+}
-+
-+extern "C" SKIPPY_COMMON_API enum skippy_status skippy_ngram_cache_append(
-+        struct skippy_ngram_cache * cache,
-+        const llama_token * token_ids,
-+        size_t token_count,
-+        struct skippy_error ** /* out_error */) {
-+    return skippy_ngram_cache_update(cache, token_ids, token_count, false);
-+}
-+
-+extern "C" SKIPPY_COMMON_API enum skippy_status skippy_ngram_cache_draft(
-+        struct skippy_ngram_cache * cache,
-+        const llama_token * continuation_prefix,
-+        size_t continuation_prefix_count,
-+        uint16_t max_draft_tokens,
-+        llama_token * output_tokens,
-+        size_t output_token_capacity,
-+        size_t * out_token_count,
-+        struct skippy_error ** /* out_error */) {
-+    if (out_token_count == nullptr || cache == nullptr ||
-+            (continuation_prefix_count > 0 && continuation_prefix == nullptr)) {
-+        return SKIPPY_STATUS_INVALID_ARGUMENT;
-+    }
-+    *out_token_count = 0;
-+    if (max_draft_tokens == 0 || cache->history.empty()) {
-+        return SKIPPY_STATUS_OK;
-+    }
-+
-+    std::vector<llama_token> input = cache->history;
-+    std::vector<llama_token> draft;
-+    if (continuation_prefix_count == 0) {
-+        draft.push_back(input.back());
-+    } else {
-+        input.insert(input.end(), continuation_prefix, continuation_prefix + continuation_prefix_count);
-+        draft.push_back(continuation_prefix[continuation_prefix_count - 1]);
-+    }
-+    common_ngram_cache_draft(
-+            input,
-+            draft,
-+            max_draft_tokens,
-+            cache->ngram_min,
-+            cache->ngram_max,
-+            cache->context,
-+            cache->dynamic,
-+            cache->static_cache);
-+    const size_t drafted_count = draft.size() - 1;
-+    *out_token_count = drafted_count;
-+    if (drafted_count == 0) {
-+        return SKIPPY_STATUS_OK;
-+    }
-+    if (output_tokens == nullptr || output_token_capacity < drafted_count) {
-+        return SKIPPY_STATUS_BUFFER_TOO_SMALL;
-+    }
-+    std::copy(draft.begin() + 1, draft.end(), output_tokens);
-+    return SKIPPY_STATUS_OK;
-+}
-+
- void common_ngram_cache_update(common_ngram_cache & ngram_cache, int ngram_min, int ngram_max,
-                               std::vector<llama_token> & inp, int nnew, bool print_progress) {
-     const int64_t t_start_ms = ggml_time_ms();
-@@ -97,12 +244,13 @@ static llama_token try_draft(common_ngram_cache & nc_static, const common_ngram
+@@ -97,12 +97,13 @@ static llama_token try_draft(common_ngram_cache & nc_static, const common_ngram
  // Try to draft a token from primary cache (context/dynamic), validate with static cache:
  static llama_token try_draft(
      common_ngram_cache & nc_primary, const std::vector<common_ngram> & ngrams_primary, const common_ngram_cache_part & part_static,
@@ -654,7 +492,7 @@ index 419a0ebc9833bde8e660dd582ae0c0273924066a..2c844ba2fd06817f315b7a527309813f
  
          common_ngram_cache::iterator part_primary_it = nc_primary.find(ngram_primary);
          if (part_primary_it == nc_primary.end()) {
-@@ -131,10 +279,10 @@ static llama_token try_draft(
+@@ -131,10 +132,10 @@ static llama_token try_draft(
              sum_count_primary += count_primary;
          }
  
@@ -667,7 +505,7 @@ index 419a0ebc9833bde8e660dd582ae0c0273924066a..2c844ba2fd06817f315b7a527309813f
              continue;;
          }
          drafted_token = max_token;
-@@ -177,10 +325,10 @@ void common_ngram_cache_draft(
+@@ -177,10 +178,10 @@ void common_ngram_cache_draft(
              ngrams_cd.push_back(ngram_cd);
          }
          if (drafted_token == LLAMA_TOKEN_NULL) {
@@ -2651,7 +2489,7 @@ index f7f05b6bbcbf3e621c411ed3f75e7a8563a69466..b03b925c650ca5ab45c9f6b49280a5e8
      X(FA_AUX,          fa_aux)         \
      X(FA_F16,          fa_f16)         \
      X(FA_F32,          fa_f32)         \
-@@ -181,6 +184,11 @@ struct ggml_metal_library {
+@@ -181,6 +184,11 @@ int ggml_metal_pipeline_max_theads_per_threadgroup(struct ggml_metal_pipeline_wi
      ggml_metal_device_t dev;
      ggml_metal_pipelines_t pipelines; // cache of compiled pipelines
  
@@ -3468,7 +3306,7 @@ index 0000000000000000000000000000000000000000..728899e4b43bbdd273c6f9b562ecce49
 +    }
 +}
 diff --git a/src/CMakeLists.txt b/src/CMakeLists.txt
-index 426c487411eeead95e75076f936ab4c1e2518e2a..2bc7d6f6e49c99171722661daf308d435d260b6a 100644
+index 426c487411eeead95e75076f936ab4c1e2518e2a..1ea4eff2ca7388d9c88de04d38ab53256d359615 100644
 --- a/src/CMakeLists.txt
 +++ b/src/CMakeLists.txt
 @@ -1,4 +1,5 @@
@@ -3477,7 +3315,7 @@ index 426c487411eeead95e75076f936ab4c1e2518e2a..2bc7d6f6e49c99171722661daf308d43
  
  #
  # libraries
-@@ -47,6 +48,50 @@ set(LLAMA_CORE_SOURCES
+@@ -47,6 +48,49 @@ set(LLAMA_CORE_SOURCES
  add_library(llama
              ../include/llama.h
              ${LLAMA_CORE_SOURCES}
@@ -3494,7 +3332,6 @@ index 426c487411eeead95e75076f936ab4c1e2518e2a..2bc7d6f6e49c99171722661daf308d43
 +            skippy/workloads.cpp
 +            skippy/abi.cpp
 +            skippy/block_boundaries.cpp
-+            skippy/devices.cpp
 +            skippy/glm_dsa.cpp
 +            skippy/graph_dependencies.cpp
 +            skippy/graph_identity.cpp
@@ -3528,7 +3365,7 @@ index 426c487411eeead95e75076f936ab4c1e2518e2a..2bc7d6f6e49c99171722661daf308d43
              unicode.h
              ${LLAMA_MODELS_SOURCES}
              )
-@@ -60,20 +105,641 @@ set_target_properties(llama PROPERTIES
+@@ -60,20 +104,641 @@ set_target_properties(llama PROPERTIES
  )
  
  # exclude non-model sources from unity build

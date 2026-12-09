@@ -173,6 +173,7 @@ if(SKIPPY_BUILD_LLAMA)
     src/llama/stage_chain.cpp
     src/llama/type_contracts.cpp
     src/llama/asr.cpp
+    src/llama/clef.cpp
     src/llama/devices.cpp
     )
   add_library(Skippy::Llama ALIAS skippy_llama)
@@ -245,9 +246,42 @@ if(SKIPPY_BUILD_LLAMA)
     message(STATUS "skippy: speech recognition from ${SKIPPY_WHISPER_SOURCE_DIR}")
   endif()
   # The ASR source compiles a file-local miniaudio out of the llama.cpp
-  # checkout; keep its definitions in their own translation unit.
-  target_include_directories(skippy_llama SYSTEM PRIVATE "${SKIPPY_LLAMA_SOURCE_DIR}/vendor")
-  set_source_files_properties(src/llama/asr.cpp PROPERTIES SKIP_UNITY_BUILD_INCLUSION ON)
+  # checkout; keep its definitions in their own translation unit, and keep the
+  # Clef Jinja unit separate from unity builds too.
+  target_include_directories(skippy_llama SYSTEM PRIVATE
+    "${SKIPPY_LLAMA_SOURCE_DIR}/common"
+    "${SKIPPY_LLAMA_SOURCE_DIR}/vendor"
+  )
+  set_source_files_properties(src/llama/asr.cpp src/llama/clef.cpp PROPERTIES SKIP_UNITY_BUILD_INCLUSION ON)
+
+  # Clef template rendering compiles llama.cpp's pure-C++17 Jinja subset into
+  # skippy_llama by default. Closures that already link libcommon.a (such as
+  # shared-stage-closure) set SKIPPY_USE_EXTERNAL_JINJA=ON to reuse libcommon's
+  # copies and avoid duplicate symbols.
+  option(SKIPPY_USE_EXTERNAL_JINJA
+    "Reuse Jinja symbols from an external llama common library instead of compiling them into skippy_llama"
+    OFF)
+  if(NOT SKIPPY_USE_EXTERNAL_JINJA)
+    add_library(skippy_clef_jinja OBJECT
+      "${SKIPPY_LLAMA_SOURCE_DIR}/common/json.cpp"
+      "${SKIPPY_LLAMA_SOURCE_DIR}/common/unicode.cpp"
+      "${SKIPPY_LLAMA_SOURCE_DIR}/common/jinja/caps.cpp"
+      "${SKIPPY_LLAMA_SOURCE_DIR}/common/jinja/lexer.cpp"
+      "${SKIPPY_LLAMA_SOURCE_DIR}/common/jinja/parser.cpp"
+      "${SKIPPY_LLAMA_SOURCE_DIR}/common/jinja/runtime.cpp"
+      "${SKIPPY_LLAMA_SOURCE_DIR}/common/jinja/string.cpp"
+      "${SKIPPY_LLAMA_SOURCE_DIR}/common/jinja/value.cpp"
+    )
+    target_compile_features(skippy_clef_jinja PRIVATE cxx_std_17)
+    set_target_properties(skippy_clef_jinja PROPERTIES POSITION_INDEPENDENT_CODE ON)
+    target_include_directories(skippy_clef_jinja SYSTEM PRIVATE
+      "${SKIPPY_LLAMA_SOURCE_DIR}/common"
+      "${SKIPPY_LLAMA_SOURCE_DIR}/include"
+      "${SKIPPY_LLAMA_SOURCE_DIR}/ggml/include"
+      "${SKIPPY_LLAMA_SOURCE_DIR}/vendor"
+    )
+    target_sources(skippy_llama PRIVATE $<TARGET_OBJECTS:skippy_clef_jinja>)
+  endif()
 
   # What the Rust side links
   # Core, plus the llama backend

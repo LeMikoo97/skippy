@@ -15,7 +15,7 @@ use super::{
     DecisionError, DecisionModel, DecisionOutput, DecisionQuestion, DecisionQuestionKind,
     DecisionRequest, check_output,
 };
-use crate::{Status, clef::ClefModel, error::NativeError};
+use crate::clef::ClefModel;
 
 impl DecisionModel for ClefModel {
     fn decide(&self, request: &DecisionRequest) -> Result<DecisionOutput, DecisionError> {
@@ -263,10 +263,18 @@ impl Calibration {
 }
 
 fn invalid_or_backend(error: anyhow::Error) -> DecisionError {
-    // The native plan and read reject malformed or oversized requests with
-    // SKIPPY_STATUS_INVALID_ARGUMENT; every other status is a backend failure.
-    match NativeError::find(&error) {
-        Some(native) if native.status == Status::InvalidArgument => {
+    // Clef plan and read reject malformed or oversized requests with
+    // InvalidArgument or ContextOverflow; every other error is a backend failure.
+    match error
+        .chain()
+        .find_map(|cause| cause.downcast_ref::<skippy::ClefError>())
+    {
+        Some(clef)
+            if matches!(
+                clef.kind,
+                skippy::ClefErrorKind::InvalidArgument | skippy::ClefErrorKind::ContextOverflow
+            ) =>
+        {
             DecisionError::InvalidRequest(format!("{error:#}"))
         }
         _ => DecisionError::Backend(error),

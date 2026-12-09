@@ -9,7 +9,7 @@ description: Generated reference for the capability-oriented Skippy C ABI.
 
 This reference is generated from the patched llama.cpp public headers. It documents the native C ABI used by Skippy's Rust FFI layer and staged runtime. The ABI is experimental and versioned for lockstep native/Rust builds.
 
-Current generated surface: **21 headers** and **147 exported functions**.
+Current generated surface: **19 headers** and **134 exported functions**.
 
 ## Quick navigation
 
@@ -27,29 +27,11 @@ Current generated surface: **21 headers** and **147 exported functions**.
   </div>
   <div class="skippy-api-index__groups">
     <section class="skippy-api-index__group">
-      <a class="skippy-api-index__group-title" href="#skippy-header-clef-h"><code>clef.h</code><span>6 functions</span></a>
-      <div class="skippy-api-index__functions">
-        <a href="#skippy-fn-skippy-clef-model-open"><code>skippy_clef_model_open</code></a>
-        <a href="#skippy-fn-skippy-clef-model-free"><code>skippy_clef_model_free</code></a>
-        <a href="#skippy-fn-skippy-clef-model-info-v1"><code>skippy_clef_model_info_v1</code></a>
-        <a href="#skippy-fn-skippy-clef-model-decision-metadata"><code>skippy_clef_model_decision_metadata</code></a>
-        <a href="#skippy-fn-skippy-clef-plan"><code>skippy_clef_plan</code></a>
-        <a href="#skippy-fn-skippy-clef-read"><code>skippy_clef_read</code></a>
-      </div>
-    </section>
-    <section class="skippy-api-index__group">
       <a class="skippy-api-index__group-title" href="#skippy-header-common-h"><code>common.h</code><span>3 functions</span></a>
       <div class="skippy-api-index__functions">
         <a href="#skippy-fn-skippy-abi-version"><code>skippy_abi_version</code></a>
         <a href="#skippy-fn-skippy-abi-features"><code>skippy_abi_features</code></a>
         <a href="#skippy-fn-skippy-error-free"><code>skippy_error_free</code></a>
-      </div>
-    </section>
-    <section class="skippy-api-index__group">
-      <a class="skippy-api-index__group-title" href="#skippy-header-devices-h"><code>devices.h</code><span>2 functions</span></a>
-      <div class="skippy-api-index__functions">
-        <a href="#skippy-fn-skippy-backend-device-count"><code>skippy_backend_device_count</code></a>
-        <a href="#skippy-fn-skippy-backend-device-at"><code>skippy_backend_device_at</code></a>
       </div>
     </section>
     <section class="skippy-api-index__group">
@@ -174,16 +156,6 @@ Current generated surface: **21 headers** and **147 exported functions**.
       </div>
     </section>
     <section class="skippy-api-index__group">
-      <a class="skippy-api-index__group-title" href="#skippy-header-speculative-decoding-h"><code>speculative_decoding.h</code><span>5 functions</span></a>
-      <div class="skippy-api-index__functions">
-        <a href="#skippy-fn-skippy-ngram-cache-create"><code>skippy_ngram_cache_create</code></a>
-        <a href="#skippy-fn-skippy-ngram-cache-free"><code>skippy_ngram_cache_free</code></a>
-        <a href="#skippy-fn-skippy-ngram-cache-reset"><code>skippy_ngram_cache_reset</code></a>
-        <a href="#skippy-fn-skippy-ngram-cache-append"><code>skippy_ngram_cache_append</code></a>
-        <a href="#skippy-fn-skippy-ngram-cache-draft"><code>skippy_ngram_cache_draft</code></a>
-      </div>
-    </section>
-    <section class="skippy-api-index__group">
       <a class="skippy-api-index__group-title" href="#skippy-header-stage-plan-h"><code>stage_plan.h</code><span>11 functions</span></a>
       <div class="skippy-api-index__functions">
         <a href="#skippy-fn-skippy-stage-planner-create-v1"><code>skippy_stage_planner_create_v1</code></a>
@@ -281,9 +253,7 @@ Capability consumers can include a narrower header:
 |---|---|
 | `include/skippy.h` | Umbrella include for the capability-oriented Skippy C API. Include a narrower header when a consumer only needs one capability. This file exists for consumers that want the complete staged-runtime surface. |
 | `include/skippy/activation.h` | Describes activation-frame payloads exchanged between stages. The descriptor carries a typed directory for every tensor crossing a stage frontier. Parts are matched by planner identity rather than model family. |
-| `include/skippy/clef.h` | Joint Clef decision reads (prompt rendering, decision order, one-pass scoring). Clef is a decision model whose head scores every option of every question of a request in one non-causal forward pass. It does not load through `skippy_model_open`; it owns its GGUF, tokenizer, `systemone` chat template, and an embeddings-mode execution context. The caller supplies the request as JSON in prompt order; the runtime renders the template, splits the prompt on the Clef separator, tokenizes each piece, marks the decision order of every token, decodes the whole prompt in one micro-batch, and returns one raw score per option. Temperature and softmax stay on the caller side (see `skippy_clef_model_decision_metadata`). |
 | `include/skippy/common.h` | ABI versioning, feature discovery, status codes, and errors. Every other public Skippy header depends on this capability boundary. The ABI is intentionally C-compatible so Rust and other native callers do not depend on private llama.cpp C++ layouts. |
-| `include/skippy/devices.h` | Enumerates backend devices available to the staged runtime. |
 | `include/skippy/events.h` | Versioned callbacks for model-open and runtime lifecycle progress. Event reporters are optional and operation-scoped. A reporter must remain valid until the corresponding model-open call returns. |
 | `include/skippy/execution.h` | Prefill, decode, verification, activation-frame, and batched execution. |
 | `include/skippy/laya.h` | Full-model Laya decision reads (encoder + typed decision head). Laya is non-autoregressive: one forward pass scores every option of every question. It does not load through `skippy_model_open`; it owns its GGUF, tokenizer, and execution context, which runs on the CPU backend or on a device the caller names, with CPU fallback. Callers build the per-question token sequences (see `skippy_laya_tokenize`) and read raw scorer and action-head logits back; temperature and softmax stay on the caller side. |
@@ -293,7 +263,7 @@ Capability consumers can include a narrower header:
 | `include/skippy/runtime.h` | Model loading, session lifecycle, and llama.cpp context access. |
 | `include/skippy/sampling.h` | Sampling parameters shared by single-token and batched decode calls. |
 | `include/skippy/signals.h` | Generation uncertainty and repetition signals for routing or policy. |
-| `include/skippy/speculative_decoding.h` | Native MTP draft results and request-local n-gram drafting. |
+| `include/skippy/speculative_decoding.h` | Native MTP draft results. |
 | `include/skippy/stage_plan.h` | Metadata-only construction and inspection of guarded stage plans. |
 | `include/skippy/state.h` | Moves KV, recurrent, checkpoint, and resident-prefix state. |
 | `include/skippy/system_one.h` | One-pass structured label scoring for diffusion decision models. |
@@ -312,97 +282,6 @@ Capability consumers can include a narrower header:
 
 <a id="skippy-exported-functions"></a>
 ## Exported functions
-
-<a id="skippy-header-clef-h"></a>
-### `clef.h`
-
-<a id="skippy-fn-skippy-clef-model-open"></a>
-#### `skippy_clef_model_open`
-
-Opens a Clef GGUF with an embeddings-mode context; not a `skippy_model`. `n_ctx` bounds the tokens of one request and sizes the single micro-batch that reads it. `n_gpu_layers` follows llama.cpp (negative offloads all layers). Fails with SKIPPY_STATUS_MODEL_ERROR when the GGUF is not a Clef decision model or has no `systemone` chat template.
-
-```cpp
-LLAMA_API enum skippy_status skippy_clef_model_open(
-         const char * model_path,
-        int32_t n_ctx,
-        int32_t n_threads,
-        int32_t n_gpu_layers,
-        struct skippy_clef_model ** out_model,
-        struct skippy_error ** out_error);
-```
-
-<a id="skippy-fn-skippy-clef-model-free"></a>
-#### `skippy_clef_model_free`
-
-Releases a model returned by `skippy_clef_model_open`.
-
-```cpp
-LLAMA_API void skippy_clef_model_free(
-        struct skippy_clef_model * model);
-```
-
-<a id="skippy-fn-skippy-clef-model-info-v1"></a>
-#### `skippy_clef_model_info_v1`
-
-Reports the model's sizes, decision type, and metadata count. `out_info` must be initialized with its `struct_size` and `abi_version`.
-
-```cpp
-LLAMA_API enum skippy_status skippy_clef_model_info_v1(
-         const struct skippy_clef_model * model,
-        struct skippy_clef_info_v1 * out_info,
-        struct skippy_error ** out_error);
-```
-
-<a id="skippy-fn-skippy-clef-model-decision-metadata"></a>
-#### `skippy_clef_model_decision_metadata`
-
-Reads one `<arch>.decision.*` GGUF metadata entry by index. `out_key` receives the key suffix after `<arch>.decision.` (for example `temperature.choice.3_5` or `score_bias.5.2`) and `out_value` its string value; both are NUL-terminated and truncated to their capacities. Indices run over `decision_metadata_count` of `skippy_clef_info_v1`.
-
-```cpp
-LLAMA_API enum skippy_status skippy_clef_model_decision_metadata(
-         const struct skippy_clef_model * model,
-        uint32_t index,
-        char * out_key,
-        size_t key_capacity,
-        char * out_value,
-        size_t value_capacity,
-        struct skippy_error ** out_error);
-```
-
-<a id="skippy-fn-skippy-clef-plan"></a>
-#### `skippy_clef_plan`
-
-Plans the prompt of a request: token ids with their decision order. `request_json` is `{"state": ..., "questions": [{"id", "type", "instructions", "options": [{"key", "description"}]}]}` with the questions and options in the order the caller wants the scores back. The runtime sorts object keys, escapes the Clef marker in the input, renders the `systemone` template, splits on the separator, and tokenizes each piece on its own without special tokens. Returns SKIPPY_STATUS_BUFFER_TOO_SMALL with `out_token_count` set to the required length when `capacity` is short.
-
-```cpp
-LLAMA_API enum skippy_status skippy_clef_plan(
-         const struct skippy_clef_model * model,
-        const char * request_json,
-        size_t request_len,
-        int32_t * out_tokens,
-        int32_t * out_orders,
-        size_t capacity,
-        size_t * out_token_count,
-        struct skippy_error ** out_error);
-```
-
-<a id="skippy-fn-skippy-clef-read"></a>
-#### `skippy_clef_read`
-
-Scores every option of every question of a request in one pass. Plans the prompt like `skippy_clef_plan`, decodes it in one micro-batch, and writes one raw score per option in prompt order to `out_scores`. The head reports an unusable decision order as NaN, which fails the read with SKIPPY_STATUS_RUNTIME_ERROR. Calls are serialized per model. Returns SKIPPY_STATUS_BUFFER_TOO_SMALL with `out_score_count` set when `capacity` is short, and SKIPPY_STATUS_INVALID_ARGUMENT when the prompt exceeds `n_ctx`.
-
-```cpp
-LLAMA_API enum skippy_status skippy_clef_read(
-         struct skippy_clef_model * model,
-        const char * request_json,
-        size_t request_len,
-        float * out_scores,
-        size_t capacity,
-        size_t * out_score_count,
-        struct skippy_error ** out_error);
-```
-
-<a class="skippy-api-backlink" href="#skippy-function-index">↩ Back to function index</a>
 
 <a id="skippy-header-common-h"></a>
 ### `common.h`
@@ -435,34 +314,6 @@ Releases an error returned through an `out_error` parameter.
 ```cpp
 LLAMA_API void skippy_error_free(
         struct skippy_error * error);
-```
-
-<a class="skippy-api-backlink" href="#skippy-function-index">↩ Back to function index</a>
-
-<a id="skippy-header-devices-h"></a>
-### `devices.h`
-
-<a id="skippy-fn-skippy-backend-device-count"></a>
-#### `skippy_backend_device_count`
-
-Returns the number of enumerated backend devices.
-
-```cpp
-LLAMA_API enum skippy_status skippy_backend_device_count(
-         size_t * out_count,
-        struct skippy_error ** out_error);
-```
-
-<a id="skippy-fn-skippy-backend-device-at"></a>
-#### `skippy_backend_device_at`
-
-Copies the description of one backend device into `out_device`.
-
-```cpp
-LLAMA_API enum skippy_status skippy_backend_device_at(
-         size_t index,
-        struct skippy_backend_device * out_device,
-        struct skippy_error ** out_error);
 ```
 
 <a class="skippy-api-backlink" href="#skippy-function-index">↩ Back to function index</a>
@@ -1656,77 +1507,6 @@ LLAMA_API enum skippy_status skippy_session_signal_window(
 
 <a class="skippy-api-backlink" href="#skippy-function-index">↩ Back to function index</a>
 
-<a id="skippy-header-speculative-decoding-h"></a>
-### `speculative_decoding.h`
-
-<a id="skippy-fn-skippy-ngram-cache-create"></a>
-#### `skippy_ngram_cache_create`
-
-Creates a request-local n-gram proposal cache.
-
-```cpp
-SKIPPY_COMMON_API enum skippy_status skippy_ngram_cache_create(
-         uint16_t ngram_min,
-        uint16_t ngram_max,
-        struct skippy_ngram_cache ** out_cache,
-        struct skippy_error ** out_error);
-```
-
-<a id="skippy-fn-skippy-ngram-cache-free"></a>
-#### `skippy_ngram_cache_free`
-
-Releases an n-gram proposal cache.
-
-```cpp
-SKIPPY_COMMON_API void skippy_ngram_cache_free(
-        struct skippy_ngram_cache * cache);
-```
-
-<a id="skippy-fn-skippy-ngram-cache-reset"></a>
-#### `skippy_ngram_cache_reset`
-
-Replaces committed history in an n-gram proposal cache.
-
-```cpp
-SKIPPY_COMMON_API enum skippy_status skippy_ngram_cache_reset(
-         struct skippy_ngram_cache * cache,
-        const llama_token * token_ids,
-        size_t token_count,
-        struct skippy_error ** out_error);
-```
-
-<a id="skippy-fn-skippy-ngram-cache-append"></a>
-#### `skippy_ngram_cache_append`
-
-Appends newly committed tokens to an n-gram proposal cache.
-
-```cpp
-SKIPPY_COMMON_API enum skippy_status skippy_ngram_cache_append(
-         struct skippy_ngram_cache * cache,
-        const llama_token * token_ids,
-        size_t token_count,
-        struct skippy_error ** out_error);
-```
-
-<a id="skippy-fn-skippy-ngram-cache-draft"></a>
-#### `skippy_ngram_cache_draft`
-
-Drafts tokens from committed history plus an optional provisional prefix.
-
-```cpp
-SKIPPY_COMMON_API enum skippy_status skippy_ngram_cache_draft(
-         struct skippy_ngram_cache * cache,
-        const llama_token * continuation_prefix,
-        size_t continuation_prefix_count,
-        uint16_t max_draft_tokens,
-        llama_token * output_tokens,
-        size_t output_token_capacity,
-        size_t * out_token_count,
-        struct skippy_error ** out_error);
-```
-
-<a class="skippy-api-backlink" href="#skippy-function-index">↩ Back to function index</a>
-
 <a id="skippy-header-stage-plan-h"></a>
 ### `stage_plan.h`
 
@@ -2455,9 +2235,7 @@ LLAMA_API enum skippy_status skippy_session_encode_prompt(
 The headers also define the following enums, structs, opaque handles, and ABI constants:
 
 - `activation.h`: `skippy_activation_part_desc`, `skippy_activation_boundary_desc`, `skippy_activation_desc`, `SKIPPY_ACTIVATION_FRAME_VERSION = 2`, `SKIPPY_ACTIVATION_BOUNDARY_DESC_VERSION = 2`, `SKIPPY_ACTIVATION_IDENTITY_BYTES = 32`, `SKIPPY_ACTIVATION_MAX_DIMS = 4`, `SKIPPY_ACTIVATION_MAX_PARTS = 16`, `SKIPPY_ACTIVATION_PART_OPTIONAL = (UINT32_C(1) << 0)`
-- `clef.h`: `skippy_clef_model`, `skippy_clef_order`, `skippy_clef_info_v1`, `SKIPPY_CLEF_INFO_V1_ABI_VERSION = 1`
-- `common.h`: `skippy_feature`, `skippy_status`, `skippy_error`, `skippy_abi_version`, `SKIPPY_ABI_VERSION_MAJOR = 0`, `SKIPPY_ABI_VERSION_MINOR = 1`, `SKIPPY_ABI_VERSION_PATCH = 91`, `SKIPPY_FEATURE_RUNTIME_EVENT_REPORTER = ((uint64_t)1 << 31)`, `SKIPPY_FEATURE_MODEL_LOAD_EVENTS_V2 = ((uint64_t)1 << 32)`, `SKIPPY_FEATURE_KV_EVENTS = ((uint64_t)1 << 33)`, `SKIPPY_FEATURE_DEVICE_EVENTS = ((uint64_t)1 << 34)`, `SKIPPY_FEATURE_DIAGNOSTIC_EVENTS = ((uint64_t)1 << 35)`, `SKIPPY_FEATURE_NATIVE_TRACING = (UINT64_C(1) << 43)`, `SKIPPY_FEATURE_UNLOAD_EVENTS = ((uint64_t)1 << 36)`, `SKIPPY_FEATURE_NON_CHAT_WORKLOADS = ((uint64_t)1 << 37)`, `SKIPPY_FEATURE_SYSTEM_ONE = ((uint64_t)1 << 38)`, `SKIPPY_FEATURE_CACHEGEN_KV_PAGE = (UINT64_C(1) << 39)`, `SKIPPY_FEATURE_LAYA_DECISIONS = (UINT64_C(1) << 40)`, `SKIPPY_FEATURE_CLEF_DECISIONS = (UINT64_C(1) << 42)`
-- `devices.h`: `skippy_backend_device_type`, `skippy_backend_device_cap`, `skippy_backend_device`
+- `common.h`: `skippy_feature`, `skippy_status`, `skippy_error`, `skippy_abi_version`, `SKIPPY_ABI_VERSION_MAJOR = 0`, `SKIPPY_ABI_VERSION_MINOR = 1`, `SKIPPY_ABI_VERSION_PATCH = 91`, `SKIPPY_FEATURE_RUNTIME_EVENT_REPORTER = ((uint64_t)1 << 31)`, `SKIPPY_FEATURE_MODEL_LOAD_EVENTS_V2 = ((uint64_t)1 << 32)`, `SKIPPY_FEATURE_KV_EVENTS = ((uint64_t)1 << 33)`, `SKIPPY_FEATURE_DEVICE_EVENTS = ((uint64_t)1 << 34)`, `SKIPPY_FEATURE_DIAGNOSTIC_EVENTS = ((uint64_t)1 << 35)`, `SKIPPY_FEATURE_NATIVE_TRACING = (UINT64_C(1) << 43)`, `SKIPPY_FEATURE_UNLOAD_EVENTS = ((uint64_t)1 << 36)`, `SKIPPY_FEATURE_NON_CHAT_WORKLOADS = ((uint64_t)1 << 37)`, `SKIPPY_FEATURE_SYSTEM_ONE = ((uint64_t)1 << 38)`, `SKIPPY_FEATURE_CACHEGEN_KV_PAGE = (UINT64_C(1) << 39)`, `SKIPPY_FEATURE_LAYA_DECISIONS = (UINT64_C(1) << 40)`
 - `events.h`: `skippy_runtime_event_v1`, `skippy_runtime_event_reporter_v1`, `SKIPPY_RUNTIME_EVENT_V1_ABI_VERSION = 1`
 - `execution.h`: `skippy_token_score_request`, `skippy_iteration_request`
 - `laya.h`: `skippy_laya_model`, `skippy_laya_qtype`, `skippy_laya_info_v1`, `skippy_laya_memory_v1`, `skippy_laya_sequence`, `SKIPPY_LAYA_INFO_V1_ABI_VERSION = 1`, `SKIPPY_LAYA_QTYPE_COUNT = 3`, `SKIPPY_LAYA_MEMORY_V1_ABI_VERSION = 1`, `SKIPPY_LAYA_MAX_SEQUENCE_TOKENS = 4096`
@@ -2467,7 +2245,7 @@ The headers also define the following enums, structs, opaque handles, and ABI co
 - `runtime.h`: `skippy_load_mode`, `skippy_mtp_source`, `skippy_model`, `skippy_session`, `skippy_activation_boundary_desc`, `skippy_runtime_config`, `SKIPPY_GLM_DSA_POLICY_PROFILE_NONE = 0`, `SKIPPY_GLM_DSA_POLICY_PROFILE_V1 = 1`, `SKIPPY_GLM_DSA_POLICY_DIRECT_SPARSE_ATTN = (UINT32_C(1) << 0)`, `SKIPPY_GLM_DSA_POLICY_DIRECT_SPARSE_PREFILL = (UINT32_C(1) << 1)`, `SKIPPY_GLM_DSA_POLICY_DISABLE_COMPACT_FLASH_ATTN = (UINT32_C(1) << 2)`, `SKIPPY_GLM_DSA_POLICY_UNPROVEN_LARGE_DIRECT_SPARSE_PREFILL = (UINT32_C(1) << 3)`, `SKIPPY_TRISTATE_AUTO = (-1)`, `SKIPPY_TRISTATE_FALSE = (0)`, `SKIPPY_TRISTATE_TRUE = (1)`
 - `sampling.h`: `skippy_sampler_type`, `skippy_sampling_config`, `SKIPPY_MAX_LOGIT_BIAS = 256`, `SKIPPY_MAX_SAMPLERS = 16`, `SKIPPY_MAX_DRY_SEQUENCE_BREAKERS = 8`, `SKIPPY_MAX_DRY_SEQUENCE_BREAKER_BYTES = 16`, `SKIPPY_SAMPLING_FLAG_ENABLED = (1u << 0)`, `SKIPPY_SAMPLING_FLAG_IGNORE_EOS = (1u << 1)`, `SKIPPY_SAMPLING_FLAG_LOGPROBS = (1u << 2)`, `SKIPPY_SAMPLING_FLAG_INDEXED_DRAW = (1u << 3)`
 - `signals.h`: `skippy_token_signal`, `skippy_generation_signal_window`
-- `speculative_decoding.h`: `skippy_ngram_cache`, `skippy_native_mtp_draft`, `SKIPPY_NATIVE_MTP_MAX_DRAFT_TOKENS = 8`
+- `speculative_decoding.h`: `skippy_native_mtp_draft`, `SKIPPY_NATIVE_MTP_MAX_DRAFT_TOKENS = 8`
 - `stage_plan.h`: `skippy_stage_planner`, `skippy_stage_plan`, `skippy_stage_plan_string_ref_v1`, `skippy_stage_planner_tensor_v1`, `skippy_stage_planner_profile_v1`, `skippy_stage_planner_config_v1`, `skippy_stage_plan_value_kind`, `skippy_stage_plan_state_kind`, `skippy_stage_plan_state_access`, `skippy_stage_plan_state_residency`, `skippy_stage_plan_desc_v1`, `skippy_stage_plan_profile_desc_v1`, `skippy_stage_plan_value_desc_v1`, `skippy_stage_plan_state_desc_v1`, `SKIPPY_STAGE_PLANNER_CONFIG_V1_ABI_VERSION = 1`, `SKIPPY_STAGE_PLANNER_TENSOR_V1_ABI_VERSION = 1`, `SKIPPY_STAGE_PLANNER_PROFILE_V1_ABI_VERSION = 1`, `SKIPPY_STAGE_PLAN_DESC_V1_ABI_VERSION = 1`, `SKIPPY_STAGE_PLAN_PROFILE_DESC_V1_ABI_VERSION = 1`, `SKIPPY_STAGE_PLAN_VALUE_DESC_V1_ABI_VERSION = 1`, `SKIPPY_STAGE_PLAN_STATE_DESC_V1_ABI_VERSION = 1`, `SKIPPY_STAGE_PLAN_MAX_DIMS = 4`
 - `state.h`: `skippy_memory_cache_capability`, `skippy_kv_page_flag`, `skippy_kv_page_codec`, `skippy_kv_page_component_role`, `skippy_cachegen_record_kind`, `skippy_cachegen_record_v1`, `skippy_kv_page_component_desc`, `skippy_kv_page_desc`, `skippy_checkpoint_part`, `skippy_checkpoint_view`, `SKIPPY_CACHEGEN_RECORD_V1_ABI_VERSION = 1`
 - `system_one.h`: `skippy_model`, `skippy_system_one_slot`

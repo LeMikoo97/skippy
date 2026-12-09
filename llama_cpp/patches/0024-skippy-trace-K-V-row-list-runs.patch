@@ -1,4 +1,4 @@
-From 7c5c8a419219716fc1c0e1244380474d462c0f8f Mon Sep 17 00:00:00 2001
+From da1eb192b9359f88bf871b252e34d4eaaced94dc Mon Sep 17 00:00:00 2001
 From: Jared Wyles <jared.wyles@gmail.com>
 Date: Sat, 7 Nov 2026 19:12:33 +1100
 Subject: [PATCH] skippy: trace K/V row-list runs
@@ -26,12 +26,12 @@ Claude-Session: https://claude.ai/code/session_01QA3dWey3RBtBgDz1Tery9Y
  create mode 100644 src/skippy/kv_rows_trace.h
 
 diff --git a/src/CMakeLists.txt b/src/CMakeLists.txt
-index e17e72c3154184acc50b205442799487d1c2f6aa..c6675d944001872c468294ca87bddb4f3b1d7a5b 100644
+index a41ab041f2047cf49883244f87e1fda750b16d64..a1e7618f2ef1a90264a5bec199b27c1e6cd61c7c 100644
 --- a/src/CMakeLists.txt
 +++ b/src/CMakeLists.txt
-@@ -65,6 +65,7 @@ add_library(llama
+@@ -64,6 +64,7 @@ add_library(llama
+             skippy/abi.cpp
              skippy/block_boundaries.cpp
-             skippy/devices.cpp
              skippy/tracing.cpp
 +            skippy/kv_rows_trace.cpp
              skippy/glm_dsa.cpp

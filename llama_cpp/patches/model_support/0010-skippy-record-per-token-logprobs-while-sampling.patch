@@ -1,4 +1,4 @@
-From 6c1c49d69e4f7358a81edc4489aaa50c91267d40 Mon Sep 17 00:00:00 2001
+From 774c57bff23b82df96f0d313911377d096c74bdb Mon Sep 17 00:00:00 2001
 From: Virgile-pct <pourchetvirgile@gmail.com>
 Date: Wed, 21 Oct 2026 23:42:33 +0200
 Subject: [PATCH] skippy: record per-token logprobs while sampling
@@ -31,10 +31,10 @@ to touch common.h it carries the queue's ABI version, 0.1.77.
  create mode 100644 src/skippy/logprobs.cpp
 
 diff --git a/include/skippy.h b/include/skippy.h
-index a1d73ac5aeb58a1096bd2e9a747cd1246ffcf4c3..7bb7847b0248a1924f0fbd86d77c95ae4bbca66a 100644
+index cb999cc7664a8a7ad258f6fb0b71a911e2a18742..282ff9d9225f96f0e66de57cebb6b9b39f474614 100644
 --- a/include/skippy.h
 +++ b/include/skippy.h
-@@ -25,6 +25,7 @@
+@@ -24,6 +24,7 @@
  #include "skippy/tokenization.h"
  #include "skippy/model_package.h"
  #include "skippy/signals.h"
@@ -144,10 +144,10 @@ index 1b42f32c0c68b206273cdb4d992bad2419b6e6be..c1a755c4cc795170d3a71ae89f91a05e
  
  #ifdef __cplusplus
 diff --git a/src/CMakeLists.txt b/src/CMakeLists.txt
-index a4fe94526e858d7645eef7bb044f8cf43209906b..9bff64217054a4dca25aebc8bb4c1cda53da173e 100644
+index b437f56d5682ce84c2254de19c72d2aa5dadc997..bcb24d26aa824865dab21797e9be21328bed553a 100644
 --- a/src/CMakeLists.txt
 +++ b/src/CMakeLists.txt
-@@ -89,6 +89,7 @@ add_library(llama
+@@ -88,6 +88,7 @@ add_library(llama
              skippy/sampling_config.cpp
              skippy/chat_sampling.cpp
              skippy/sampling_vocab.cpp
@@ -351,10 +351,10 @@ index 38621b6e923e0b588baa08ee486d9b86f0114d0d..9847f95f0aa6ee724ae0f1c0843d9458
          skippy_session * session,
          const llama_token * token_ids,
 diff --git a/src/skippy/session.cpp b/src/skippy/session.cpp
-index d5ac795e95f2bd41947b282f02aa53583ac39d9a..a08cd599f3f1bf507c2abf3336ddbeea8d987d8a 100644
+index 369ce1056cf2fd812440dc22d367ba997917049b..995295ef176e3ff178a3ceb6ac2ab2426b3cebc3 100644
 --- a/src/skippy/session.cpp
 +++ b/src/skippy/session.cpp
-@@ -381,6 +381,7 @@ enum skippy_status skippy_session_reset(
+@@ -380,6 +380,7 @@ enum skippy_status skippy_session_reset(
          session->token_history.clear();
      }
      session->signal_history.clear();

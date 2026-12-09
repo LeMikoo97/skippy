@@ -1,4 +1,4 @@
-From 6d8a6e34746864ff157604e154bb0c40e236efbc Mon Sep 17 00:00:00 2001
+From e1f983b84bbc08b13577f073c72d4bedc66f3ca9 Mon Sep 17 00:00:00 2001
 From: Jared Wyles <jared.wyles@gmail.com>
 Date: Wed, 2 Dec 2026 18:22:06 +1100
 Subject: [PATCH] skippy: reuse a dropped checkpoint's bytes for the next save
@@ -71,7 +71,7 @@ index 3a2e3147e92af58ae1d11c844e5c3410e12b6dc0..363ebfd3d2e17116f9b0d3f5c0bb9deb
      void * chat_templates = nullptr;
      void (*chat_templates_free)(void *) = nullptr;
 diff --git a/src/skippy/tests/sampling_history.cpp b/src/skippy/tests/sampling_history.cpp
-index d97b86a43569d2a3fc58248e149195a55cc253e5..69202bf7e9c92b13dda0541f7c193b0dd37fbdc9 100644
+index 4d59ad113e5459173fb42500db074af31eb66173..e960fda4bf69931d032437c048b4c008dbed592c 100644
 --- a/src/skippy/tests/sampling_history.cpp
 +++ b/src/skippy/tests/sampling_history.cpp
 @@ -891,6 +891,27 @@ void resident_prefix_ownership(skippy_model * model, bool typed = false) {

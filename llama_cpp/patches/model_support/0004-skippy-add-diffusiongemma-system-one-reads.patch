@@ -1,4 +1,4 @@
-From 3adcfd949c23cff1de394a99a8b805a24c412963 Mon Sep 17 00:00:00 2001
+From c70945fc53750f790a9607f2052efd3743152750 Mon Sep 17 00:00:00 2001
 From: Codex <codex@openai.com>
 Date: Sun, 20 Sep 2026 11:19:07 +1000
 Subject: [PATCH] skippy: add DiffusionGemma system-one reads
@@ -20,10 +20,10 @@ Signed-off-by: Michael Neale <14976+michaelneale@users.noreply.github.com>
  create mode 100644 src/skippy/system_one.cpp
 
 diff --git a/include/skippy.h b/include/skippy.h
-index 8d710ed646eb00880f69437e5a2130d6ab423047..cd65095a5cca1baa93c540c1a1e4c465651f9ebb 100644
+index 47ce1af52582d7846a8da4bd9773e0247d9ce7e2..251363cad242f157ad748ed6dce9c457190a27dd 100644
 --- a/include/skippy.h
 +++ b/include/skippy.h
-@@ -26,5 +26,6 @@
+@@ -25,5 +25,6 @@
  #include "skippy/model_package.h"
  #include "skippy/signals.h"
  #include "skippy/workloads.h"
@@ -118,10 +118,10 @@ index 0000000000000000000000000000000000000000..4faf057ba9d302358e7924642ffbe5e7
 +
 +#endif // SKIPPY_SYSTEM_ONE_H
 diff --git a/src/CMakeLists.txt b/src/CMakeLists.txt
-index 3ef703016283a8a3d0806019c4e9584a590ec380..7e174b4d3e96ee60f91a6e515cc1dab22af53cf6 100644
+index fcf6e82a0096b77f9214f2951d70afc6be8671fc..8116fda4103cee7c25783982a2722e401e740f97 100644
 --- a/src/CMakeLists.txt
 +++ b/src/CMakeLists.txt
-@@ -100,6 +100,7 @@ add_library(llama
+@@ -99,6 +99,7 @@ add_library(llama
              skippy/speculative_decoding.cpp
              skippy/tokenization.cpp
              skippy/events.cpp

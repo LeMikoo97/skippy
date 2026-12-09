@@ -1,9 +1,8 @@
 use skippy_ffi::native_symbol::{self, NativeSymbol};
 use skippy_ffi::{
-    FEATURE_CLEF_DECISIONS, FEATURE_DEVICE_EVENTS, FEATURE_DIAGNOSTIC_EVENTS, FEATURE_KV_EVENTS,
-    FEATURE_LAYA_DECISIONS, FEATURE_MODEL_LOAD_EVENTS_V2, FEATURE_NATIVE_TRACING,
-    FEATURE_NON_CHAT_WORKLOADS, FEATURE_RUNTIME_EVENT_REPORTER, FEATURE_RUNTIME_EVENTS,
-    FEATURE_UNLOAD_EVENTS,
+    FEATURE_DEVICE_EVENTS, FEATURE_DIAGNOSTIC_EVENTS, FEATURE_KV_EVENTS, FEATURE_LAYA_DECISIONS,
+    FEATURE_MODEL_LOAD_EVENTS_V2, FEATURE_NATIVE_TRACING, FEATURE_NON_CHAT_WORKLOADS,
+    FEATURE_RUNTIME_EVENT_REPORTER, FEATURE_RUNTIME_EVENTS, FEATURE_UNLOAD_EVENTS,
 };
 
 use crate::logging::write_native_log_note;
@@ -84,18 +83,6 @@ const FAMILIES: &[FamilySpec] = &[
             native_symbol::SKIPPY_LAYA_MODEL_MEMORY_V1,
             native_symbol::SKIPPY_LAYA_TOKENIZE,
             native_symbol::SKIPPY_LAYA_READ,
-        ],
-    },
-    FamilySpec {
-        bit: FEATURE_CLEF_DECISIONS,
-        name: "clef_decisions",
-        required_symbols: &[
-            native_symbol::SKIPPY_CLEF_MODEL_OPEN,
-            native_symbol::SKIPPY_CLEF_MODEL_FREE,
-            native_symbol::SKIPPY_CLEF_MODEL_INFO_V1,
-            native_symbol::SKIPPY_CLEF_MODEL_DECISION_METADATA,
-            native_symbol::SKIPPY_CLEF_PLAN,
-            native_symbol::SKIPPY_CLEF_READ,
         ],
     },
     FamilySpec {

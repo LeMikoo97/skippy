@@ -1,4 +1,4 @@
-From e8a2be8936858b0421e1c7121b477e7ca83ecdb3 Mon Sep 17 00:00:00 2001
+From c7987365eda1c1df75c07b6ac4d620571cc3caf3 Mon Sep 17 00:00:00 2001
 From: Skippy CI <ci@skippy.local>
 Date: Thu, 26 Nov 2026 14:49:56 +1100
 Subject: [PATCH] graph: share MoE routing across optional projection scales
@@ -10,10 +10,10 @@ Subject: [PATCH] graph: share MoE routing across optional projection scales
  3 files changed, 134 insertions(+), 396 deletions(-)
 
 diff --git a/src/CMakeLists.txt b/src/CMakeLists.txt
-index 37542b3ce4202c5af3d0df2eef01f8f98cde1c13..1985b193a40d2ab166dd58cf983c70a7ded75fe8 100644
+index eb01288e0b227d45951d0f5041b2945fb4321ae3..57a8172d651795041ddd14ec0cf1fa872c7ec824 100644
 --- a/src/CMakeLists.txt
 +++ b/src/CMakeLists.txt
-@@ -389,6 +389,7 @@ if (LLAMA_STAGE_BUILD_TESTS)
+@@ -388,6 +388,7 @@ if (LLAMA_STAGE_BUILD_TESTS)
      target_compile_features(skippy-expert-scales PRIVATE cxx_std_17)
      target_link_libraries(skippy-expert-scales PRIVATE llama)
      add_test(NAME skippy_expert_scales COMMAND skippy-expert-scales)

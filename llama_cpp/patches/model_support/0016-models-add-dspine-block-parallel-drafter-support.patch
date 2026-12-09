@@ -1,4 +1,4 @@
-From 8893f7b6f1b4066c3103aa05c78a7357cec53561 Mon Sep 17 00:00:00 2001
+From 57aa2b79be87f243a0b58e81472dae9ae0a2dbb6 Mon Sep 17 00:00:00 2001
 From: AjHomelab <31621065+Ajay9o9@users.noreply.github.com>
 Date: Mon, 9 Nov 2026 07:03:22 +1100
 Subject: [PATCH] dflash : add DSpine draft model support
@@ -313,7 +313,7 @@ index a4de98e8f20e70473ace7e21605d993d2b66ba75..f51d7c0b5b7ffcba6314e9b6653eea27
      LLM_TENSOR_LILICORR_PASS_HIDDEN_PROJ,
      LLM_TENSOR_LILICORR_SLOT_EMBD,
 diff --git a/src/llama-model.h b/src/llama-model.h
-index 0c082ad2e1d4bca443825ef0134d90a2db12fa40..a92c7dad3200fddcfb6fcfdc2ce1663c9af2e8c3 100644
+index daf472ff2a834bacf52705e2698b0ef8385331a3..41580345c6f4a068ba1631a17652058dccf5c297 100644
 --- a/src/llama-model.h
 +++ b/src/llama-model.h
 @@ -422,6 +422,8 @@ struct llama_layer {

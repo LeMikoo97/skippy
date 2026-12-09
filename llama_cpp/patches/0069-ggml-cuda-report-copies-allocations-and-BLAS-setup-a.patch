@@ -1,4 +1,4 @@
-From 61498e284a4e2d1e3f8b7da947430ffa3466e41c Mon Sep 17 00:00:00 2001
+From 6fc40072d8b2b31dfb9831f5955aa1a6635df3c3 Mon Sep 17 00:00:00 2001
 From: Skippy contributors <ci@skippy.local>
 Date: Fri, 27 Nov 2026 09:40:34 +1100
 Subject: [PATCH] ggml-cuda: report copies, allocations and BLAS setup as trace
@@ -59,7 +59,7 @@ index 968afd56cdce04506a7c80de360411de9e069117..c07fe4f537a5345c18a7b3ec889b6791
  
      typedef void (*ggml_backend_trace_span_callback_t)(
 diff --git a/ggml/src/ggml-cuda/batch-copy.cu b/ggml/src/ggml-cuda/batch-copy.cu
-index 920b2b15d35532a3640edaa6e9ebf2a7267bdadc..65166caab6842e3700d7a99f8677f93099ccb162 100644
+index cf1fc9b5b2384e0d9ed01ffebf47273779ea6a52..87d88349a65594596a198a5a89dde75a58aefe5b 100644
 --- a/ggml/src/ggml-cuda/batch-copy.cu
 +++ b/ggml/src/ggml-cuda/batch-copy.cu
 @@ -54,8 +54,10 @@ struct ggml_cuda_batch_copy_mapping {

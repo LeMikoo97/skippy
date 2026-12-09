@@ -1,4 +1,4 @@
-From d5a40d3f75704cfcc46e186c8e919f8db7296a05 Mon Sep 17 00:00:00 2001
+From c347fec0a2ee39134a25e90f135af8be84fda183 Mon Sep 17 00:00:00 2001
 From: James Dumay <jameswdumay@gmail.com>
 Date: Fri, 6 Nov 2026 10:32:22 -0800
 Subject: [PATCH] models: add inkling family support
@@ -1048,7 +1048,7 @@ index 1be118c4d8d8c599685f6be7ddc180782088546e..b719f22c1857bc6d9550800fa7dc70d1
      // see llama_kv_cache::get_prev_tokens()
      void get_prev_tokens(const llama_ubatch & ubatch, uint32_t n, std::vector<llama_token> & res) const;
 diff --git a/src/llama-model.cpp b/src/llama-model.cpp
-index f522436951c2f5d15b97d2d0d268e461c85418a4..e3a295b99e4ecb01b90824e1728ff2024cf74588 100644
+index bf2f4d9669232bff4c8ae6f59b6d1b4cf6a0e69e..360a24e3a8d6c241e012a9217013b54ea94b2587 100644
 --- a/src/llama-model.cpp
 +++ b/src/llama-model.cpp
 @@ -407,6 +407,8 @@ static llama_model * llama_model_mapping(llm_arch arch, const llama_model_params
@@ -1089,7 +1089,7 @@ index f522436951c2f5d15b97d2d0d268e461c85418a4..e3a295b99e4ecb01b90824e1728ff202
  
          // use what we call a normal RoPE, operating on pairs of consecutive head values
 diff --git a/src/llama-model.h b/src/llama-model.h
-index b7480fd9d012afe77b764ef1e1c1e75e833d4352..c841eae96638845f2db50326545b31abbda1d515 100644
+index 1c36f2835ca2dd7c0b8e17344d0da15aae10ed57..e411b47f4011734761c48583a3d88e6a000478da 100644
 --- a/src/llama-model.h
 +++ b/src/llama-model.h
 @@ -685,6 +685,15 @@ struct llama_layer {

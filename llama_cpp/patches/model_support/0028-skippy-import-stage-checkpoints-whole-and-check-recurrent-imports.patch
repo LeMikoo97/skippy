@@ -1,4 +1,4 @@
-From 6bc80ec610fffc24ca0af4c2a32ffa6d88c493fc Mon Sep 17 00:00:00 2001
+From ab73ec5952f714b1e70ec746b58ca578c5fa9df5 Mon Sep 17 00:00:00 2001
 From: Jared Wyles <jared.wyles@gmail.com>
 Date: Sat, 21 Nov 2026 22:30:00 +1100
 Subject: [PATCH] skippy: import stage checkpoints whole, and check recurrent
@@ -39,7 +39,7 @@ native ABI moves to 0.1.91.
  4 files changed, 182 insertions(+), 18 deletions(-)
 
 diff --git a/include/skippy/common.h b/include/skippy/common.h
-index c0ccad53c..625598b0d 100644
+index da1ab590041396bb4f40aeb922a2ff43cf4d1a49..a6462b2a0c38a218fd497803890dc5899db5a9ad 100644
 --- a/include/skippy/common.h
 +++ b/include/skippy/common.h
 @@ -46,7 +46,7 @@ extern "C" {
@@ -52,7 +52,7 @@ index c0ccad53c..625598b0d 100644
  #if defined(_MSC_VER)
  #define SKIPPY_DEPRECATED(message) __declspec(deprecated(message))
 diff --git a/include/skippy/state.h b/include/skippy/state.h
-index 1ac258682..b2c52a346 100644
+index 1ac258682aa5b730721d9f90865bb5270eab3d2d..b2c52a3468bef100d60929a8c34c19560740008e 100644
 --- a/include/skippy/state.h
 +++ b/include/skippy/state.h
 @@ -157,7 +157,10 @@ LLAMA_API enum skippy_status skippy_export_full_state(
@@ -125,7 +125,7 @@ index 1ac258682..b2c52a346 100644
  LLAMA_API enum skippy_status skippy_trim_session(
          struct skippy_session * session,
 diff --git a/src/skippy/resident_prefix.cpp b/src/skippy/resident_prefix.cpp
-index b43944ef1..757476689 100644
+index b43944ef1b4910bc6558d99d3b24a52c211b8add..7574766896162065e7fa0a157e11fac7ec0b7827 100644
 --- a/src/skippy/resident_prefix.cpp
 +++ b/src/skippy/resident_prefix.cpp
 @@ -23,6 +23,7 @@
@@ -249,7 +249,7 @@ index b43944ef1..757476689 100644
          int32_t cache_seq_id, void * output, size_t capacity, size_t * bytes, skippy_error ** error) {
      if (!bytes) {
 diff --git a/src/skippy/tests/sampling_history.cpp b/src/skippy/tests/sampling_history.cpp
-index b6b25ad5c..db222ef06 100644
+index 6235319c24c0482a6802987d23709600874b6ff4..cf19bbc1485bdb8c82c144d4728556a6195e863f 100644
 --- a/src/skippy/tests/sampling_history.cpp
 +++ b/src/skippy/tests/sampling_history.cpp
 @@ -233,23 +233,23 @@ struct snapshot {
@@ -332,6 +332,3 @@ index b6b25ad5c..db222ef06 100644
      auto * restored = create(model);
      checkpoint.restore(restored, prefix);
      const auto restored_page = export_page(restored, prefix.size());
--- 
-2.54.0 (Apple Git-157)
-

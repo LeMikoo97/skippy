@@ -37,8 +37,6 @@ pub const FEATURE_SYSTEM_ONE: u64 = bindings::skippy::skippy_ffi_bridge_feature_
 pub const FEATURE_CACHEGEN_KV_PAGE: u64 =
     bindings::skippy::skippy_ffi_bridge_feature_cachegen_kv_page;
 pub const FEATURE_LAYA_DECISIONS: u64 = bindings::skippy::skippy_ffi_bridge_feature_laya_decisions;
-/// Joint Clef decision reads (`skippy/clef.h`).
-pub const FEATURE_CLEF_DECISIONS: u64 = bindings::skippy::skippy_ffi_bridge_feature_clef_decisions;
 /// Native span and GPU command timing callbacks (`skippy/tracing.h`).
 pub const FEATURE_NATIVE_TRACING: u64 = bindings::skippy::skippy_ffi_bridge_feature_native_tracing;
 
@@ -51,16 +49,6 @@ pub const WORKLOAD_INFO_V1_ABI_VERSION: u32 = bindings::skippy::SKIPPY_WORKLOAD_
 pub const LAYA_INFO_V1_ABI_VERSION: u32 = bindings::skippy::SKIPPY_LAYA_INFO_V1_ABI_VERSION;
 pub const LAYA_MEMORY_V1_ABI_VERSION: u32 = bindings::skippy::SKIPPY_LAYA_MEMORY_V1_ABI_VERSION;
 pub const LAYA_QTYPE_COUNT: usize = bindings::skippy::SKIPPY_LAYA_QTYPE_COUNT as usize;
-pub const CLEF_INFO_V1_ABI_VERSION: u32 = bindings::skippy::SKIPPY_CLEF_INFO_V1_ABI_VERSION;
-
-/// Decision-order marks of Clef prompt tokens (`enum skippy_clef_order`).
-pub const CLEF_ORDER_NONE: i32 = bindings::skippy::skippy_clef_order::None as i32;
-pub const CLEF_ORDER_QUESTION_NOUL: i32 = bindings::skippy::skippy_clef_order::QuestionNoul as i32;
-pub const CLEF_ORDER_QUESTION_CHOICE: i32 =
-    bindings::skippy::skippy_clef_order::QuestionChoice as i32;
-pub const CLEF_ORDER_QUESTION_SCORE: i32 =
-    bindings::skippy::skippy_clef_order::QuestionScore as i32;
-pub const CLEF_ORDER_OPTION: i32 = bindings::skippy::skippy_clef_order::Option as i32;
 
 pub type WorkloadKind = bindings::skippy::skippy_workload_kind;
 pub type WorkloadPooling = bindings::skippy::skippy_workload_pooling;
@@ -123,27 +111,6 @@ impl Default for LayaMemoryV1 {
             compute_bytes: 0,
             host_scratch_bytes: 0,
             on_accelerator: false,
-        }
-    }
-}
-
-/// Sizes and budgets of an opened Clef model.
-pub type ClefInfoV1 = bindings::skippy::skippy_clef_info_v1;
-
-impl Default for ClefInfoV1 {
-    /// Initialize the Clef descriptor with its ABI size and version.
-    fn default() -> Self {
-        Self {
-            struct_size: std::mem::size_of::<Self>() as u32,
-            abi_version: CLEF_INFO_V1_ABI_VERSION,
-            n_ctx: 0,
-            n_embd: 0,
-            n_layer: 0,
-            n_vocab: 0,
-            parameter_count: 0,
-            model_bytes: 0,
-            decision_metadata_count: 0,
-            decision_type: [0; 32],
         }
     }
 }
@@ -301,24 +268,12 @@ impl Default for MtpSource {
 }
 
 pub type TensorRole = bindings::skippy::skippy_tensor_role;
-pub type BackendDeviceType = bindings::skippy::skippy_backend_device_type;
-
-pub const BACKEND_DEVICE_CAP_ASYNC: u64 = bindings::skippy::skippy_backend_device_cap::Async as u64;
-pub const BACKEND_DEVICE_CAP_HOST_BUFFER: u64 =
-    bindings::skippy::skippy_backend_device_cap::HostBuffer as u64;
-pub const BACKEND_DEVICE_CAP_BUFFER_FROM_HOST_PTR: u64 =
-    bindings::skippy::skippy_backend_device_cap::BufferFromHostPtr as u64;
-pub const BACKEND_DEVICE_CAP_EVENTS: u64 =
-    bindings::skippy::skippy_backend_device_cap::Events as u64;
 
 pub type Error = bindings::skippy::skippy_error;
 pub type RuntimeConfig = bindings::skippy::skippy_runtime_config;
-pub type BackendDevice = bindings::skippy::skippy_backend_device;
 
 pub type Model = bindings::skippy::skippy_model;
 pub type LayaModel = bindings::skippy::skippy_laya_model;
-pub type ClefModel = bindings::skippy::skippy_clef_model;
-pub type NgramCache = bindings::skippy::skippy_ngram_cache;
 pub type Session = bindings::skippy::skippy_session;
 pub type ModelInfo = bindings::skippy::skippy_model_info;
 

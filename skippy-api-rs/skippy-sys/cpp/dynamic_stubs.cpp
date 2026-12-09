@@ -36,7 +36,9 @@
 #include "whisper.h"
 #endif
 
+#include <array>
 #include <atomic>
+#include <cstdarg>
 #include <cstddef>
 #include <cstdio>
 #include <cstdlib>
@@ -62,6 +64,17 @@ namespace {
     X(ggml_backend_reg_count, size_t, (void), ())                                                  \
     /* llama.h */                                                                                  \
     X(llama_backend_init, void, (void), ())                                                        \
+    X(llama_batch_ext_add_token, int32_t,                                                          \
+      (struct llama_batch_ext * batch, llama_seq_id seq_id, llama_token id), (batch, seq_id, id))  \
+    X(llama_batch_ext_free, void, (struct llama_batch_ext * batch), (batch))                       \
+    X(llama_batch_ext_init, struct llama_batch_ext*, (struct llama_context * ctx), (ctx))          \
+    X(llama_batch_ext_set_decision_order, bool,                                                    \
+      (struct llama_batch_ext * batch, int32_t idx, enum llama_decision_order order),              \
+      (batch, idx, order))                                                                         \
+    X(llama_batch_ext_set_output_embd, bool,                                                       \
+      (struct llama_batch_ext * batch, int32_t idx, bool value), (batch, idx, value))              \
+    X(llama_batch_ext_set_pos, bool,                                                               \
+      (struct llama_batch_ext * batch, int32_t idx, const llama_pos* pos), (batch, idx, pos))      \
     X(llama_batch_free, void, (struct llama_batch batch), (batch))                                 \
     X(llama_batch_init, struct llama_batch, (int32_t n_tokens, int32_t embd, int32_t n_seq_max),   \
       (n_tokens, embd, n_seq_max))                                                                 \
@@ -91,16 +104,30 @@ namespace {
     X(llama_model_has_encoder, bool, (const struct llama_model* model), (model))                   \
     X(llama_model_load_from_file, struct llama_model*,                                             \
       (const char* path_model, struct llama_model_params params), (path_model, params))            \
+    X(llama_model_meta_count, int32_t, (const struct llama_model* model), (model))                 \
+    X(llama_model_meta_key_by_index, int32_t,                                                      \
+      (const struct llama_model* model, int32_t i, char* buf, size_t buf_size),                    \
+      (model, i, buf, buf_size))                                                                   \
     X(llama_model_meta_val_str, int32_t,                                                           \
       (const struct llama_model* model, const char* key, char* buf, size_t buf_size),              \
       (model, key, buf, buf_size))                                                                 \
+    X(llama_model_meta_val_str_by_index, int32_t,                                                  \
+      (const struct llama_model* model, int32_t i, char* buf, size_t buf_size),                    \
+      (model, i, buf, buf_size))                                                                   \
     X(llama_model_n_cls_out, uint32_t, (const struct llama_model* model), (model))                 \
+    X(llama_model_n_embd, int32_t, (const struct llama_model* model), (model))                     \
     X(llama_model_n_embd_out, int32_t, (const struct llama_model* model), (model))                 \
+    X(llama_model_n_layer, int32_t, (const struct llama_model* model), (model))                    \
+    X(llama_model_n_params, uint64_t, (const struct llama_model* model), (model))                  \
+    X(llama_model_size, uint64_t, (const struct llama_model* model), (model))                      \
     X(llama_n_batch, uint32_t, (const struct llama_context* ctx), (ctx))                           \
     X(llama_n_ctx, uint32_t, (const struct llama_context* ctx), (ctx))                             \
     X(llama_n_seq_max, uint32_t, (const struct llama_context* ctx), (ctx))                         \
     X(llama_n_ubatch, uint32_t, (const struct llama_context* ctx), (ctx))                          \
     X(llama_pooling_type, enum llama_pooling_type, (const struct llama_context* ctx), (ctx))       \
+    X(llama_process, int32_t,                                                                      \
+      (struct llama_context * ctx, enum llama_process_type type, struct llama_batch_ext * batch),  \
+      (ctx, type, batch))                                                                          \
     X(llama_synchronize, void, (struct llama_context * ctx), (ctx))                                \
     X(llama_token_to_piece, int32_t,                                                               \
       (const struct llama_vocab* vocab, llama_token token, char* buf, int32_t length,              \
@@ -114,6 +141,7 @@ namespace {
     X(llama_vocab_eos, llama_token, (const struct llama_vocab* vocab), (vocab))                    \
     X(llama_vocab_get_add_eos, bool, (const struct llama_vocab* vocab), (vocab))                   \
     X(llama_vocab_get_add_sep, bool, (const struct llama_vocab* vocab), (vocab))                   \
+    X(llama_vocab_n_tokens, int32_t, (const struct llama_vocab* vocab), (vocab))                   \
     X(llama_vocab_sep, llama_token, (const struct llama_vocab* vocab), (vocab))                    \
     /* skippy/common.h */                                                                          \
     X(skippy_error_free, void, (struct skippy_error * error), (error))                             \
@@ -252,6 +280,9 @@ constexpr std::size_t kWhisperEntryPointCount = 0 SKIPPY_SYS_WHISPER_ENTRY_POINT
 SKIPPY_SYS_ENTRY_POINTS(SKIPPY_SYS_TARGET)
 SKIPPY_SYS_WHISPER_ENTRY_POINTS(SKIPPY_SYS_TARGET)
 
+using ggml_abort_fn = void (*)(const char* file, int line, const char* fmt, ...);
+std::atomic<ggml_abort_fn> ggml_abort_target{nullptr};
+
 /// Set by a bind that resolved every whisper entry point. Stored release after
 /// the pointers it speaks for; loaded acquire before they are read.
 std::atomic<bool> g_whisper_available{false};
@@ -283,6 +314,20 @@ std::atomic<bool> g_whisper_available{false};
 SKIPPY_SYS_ENTRY_POINTS(SKIPPY_SYS_STUB)
 SKIPPY_SYS_WHISPER_ENTRY_POINTS(SKIPPY_SYS_STUB)
 
+extern "C" void ggml_abort(const char* file, int line, const char* fmt, ...) {
+    const ggml_abort_fn target = ggml_abort_target.load(std::memory_order_acquire);
+    if (target == nullptr) {
+        abort_unbound("ggml_abort");
+    }
+    std::array<char, 2048> message{};
+    va_list args;
+    va_start(args, fmt);
+    std::vsnprintf(message.data(), message.size(), fmt, args);
+    va_end(args);
+    target(file, line, "%s", message.data());
+    std::abort();
+}
+
 extern "C" bool skippy_sys_bind_dynamic_symbols(const void* (*lookup)(const char* name,
                                                                       const void* ctx),
                                                 const void* ctx) noexcept {
@@ -292,14 +337,19 @@ extern "C" bool skippy_sys_bind_dynamic_symbols(const void* (*lookup)(const char
     const name##_fn name##_resolved =                                                              \
         reinterpret_cast<name##_fn>(const_cast<void*>(lookup(#name, ctx)));
     SKIPPY_SYS_ENTRY_POINTS(SKIPPY_SYS_RESOLVE)
+    const auto ggml_abort_resolved =
+        reinterpret_cast<ggml_abort_fn>(const_cast<void*>(lookup("ggml_abort", ctx)));
 
-    const char* missing[kEntryPointCount + 1] = {};
+    const char* missing[kEntryPointCount + 2] = {};
     std::size_t missing_count = 0;
 #define SKIPPY_SYS_NOTE_MISSING(name, result, parameters, arguments)                               \
     if (name##_resolved == nullptr) {                                                              \
         missing[missing_count++] = #name;                                                          \
     }
     SKIPPY_SYS_ENTRY_POINTS(SKIPPY_SYS_NOTE_MISSING)
+    if (ggml_abort_resolved == nullptr) {
+        missing[missing_count++] = "ggml_abort";
+    }
     if (missing_count != 0) {
         std::fputs("skippy-sys: the loaded native runtime is missing llama.cpp entry points "
                    "skippy_api needs:",
@@ -317,6 +367,7 @@ extern "C" bool skippy_sys_bind_dynamic_symbols(const void* (*lookup)(const char
 #define SKIPPY_SYS_STORE(name, result, parameters, arguments)                                      \
     name##_target.store(name##_resolved, std::memory_order_release);
     SKIPPY_SYS_ENTRY_POINTS(SKIPPY_SYS_STORE)
+    ggml_abort_target.store(ggml_abort_resolved, std::memory_order_release);
 
     // whisper.cpp binds all or nothing as well, but nothing is not a failure:
     // a runtime bundle built without speech recognition exports none of it.

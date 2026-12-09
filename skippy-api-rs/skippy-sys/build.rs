@@ -124,6 +124,9 @@ fn main() {
                 .define("SKIPPY_BUILD_LLAMA", "ON")
                 .define("SKIPPY_PREBUILT_LLAMA", "ON")
                 .define("SKIPPY_LLAMA_SOURCE_DIR", llama);
+            if mode == LinkMode::SharedStageClosure {
+                cmake.define("SKIPPY_USE_EXTERNAL_JINJA", "ON");
+            }
             "skippy_llama"
         }
         (None, LinkMode::DynamicLoader) => {

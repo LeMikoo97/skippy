@@ -1,4 +1,4 @@
-From 4b425d26ff07b67e59783a57899fe84fcfcb25d6 Mon Sep 17 00:00:00 2001
+From bd0d6b073eb2e280b3ef561769c6853e404b81b9 Mon Sep 17 00:00:00 2001
 From: Daniel Winter <danielwinterw@gmail.com>
 Date: Sat, 10 Oct 2026 17:10:06 +0100
 Subject: [PATCH] fix(skippy): keep native MTP state across verify trims
@@ -233,10 +233,10 @@ index f035ea13fdcfd88fb0681918f3acf389199bc81b..15c48419d05f9c1ea36751e793de609c
      session->ctx->synchronize();
  
 diff --git a/src/skippy/verification.cpp b/src/skippy/verification.cpp
-index 0812485d71dfedc65a8760fe682ab8b89c3771a0..bb3c0e6214fcae24ae75193ee1dbbf31f4a2670c 100644
+index 6350b0affb555886926b24cfcb94a245fa9f409f..65e9b66be72825722b91a37d72a8d3d2eeed16cc 100644
 --- a/src/skippy/verification.cpp
 +++ b/src/skippy/verification.cpp
-@@ -230,13 +230,24 @@ enum skippy_status skippy_verify_tokens_frame_sampled(
+@@ -229,13 +229,24 @@ enum skippy_status skippy_verify_tokens_frame_sampled(
                  break;
              }
          }
