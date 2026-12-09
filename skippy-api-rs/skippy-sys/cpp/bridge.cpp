@@ -1,12 +1,14 @@
 #include "skippy-sys/cpp/bridge.h"
 
 #include "logprobs.h"
+#include "signals.h"
 #include "skippy-sys/src/lib.rs.h"
 
 #include <algorithm>
 #include <concepts>
 #include <cstddef>
 #include <cstdint>
+#include <iterator>
 #include <memory>
 #include <new>
 #include <span>
@@ -51,6 +53,10 @@ template <> struct boundary_status<DeviceStatus> {
 template <> struct boundary_status<LogprobStatus> {
     static constexpr auto allocation = LogprobStatus::AllocationFailed;
     static constexpr auto internal = LogprobStatus::InternalError;
+};
+template <> struct boundary_status<SignalStatus> {
+    static constexpr auto allocation = SignalStatus::AllocationFailed;
+    static constexpr auto internal = SignalStatus::InternalError;
 };
 template <> struct boundary_status<VocabStatus> {
     static constexpr auto allocation = VocabStatus::RuntimeError;
@@ -163,6 +169,66 @@ inline rust::String error_text(skippy::LogprobError error) noexcept {
     return rust::String::lossy(describe_logprob_error(error));
 }
 
+constexpr SignalStatus to_status(skippy::SignalError error) noexcept {
+    switch (error) {
+    case skippy::SignalError::EmptyLogits: return SignalStatus::EmptyLogits;
+    case skippy::SignalError::NonFiniteLogits: return SignalStatus::NonFiniteLogits;
+    case skippy::SignalError::ZeroWindowSize: return SignalStatus::ZeroWindowSize;
+    case skippy::SignalError::EmptyHistory: return SignalStatus::EmptyHistory;
+    }
+    return SignalStatus::InternalError;
+}
+
+constexpr const char* describe_signal_error(skippy::SignalError error) noexcept {
+    switch (error) {
+    case skippy::SignalError::EmptyLogits: return "logits row is empty";
+    case skippy::SignalError::NonFiniteLogits:
+        return "logits row contains NaN, +infinity, or only masked entries";
+    case skippy::SignalError::ZeroWindowSize: return "signal window size must be greater than zero";
+    case skippy::SignalError::EmptyHistory: return "token signal history is empty";
+    }
+    return "unknown signal failure";
+}
+
+inline rust::String error_text(skippy::SignalError error) noexcept {
+    return rust::String::lossy(describe_signal_error(error));
+}
+
+constexpr TokenSignalRecord to_ffi(const skippy::TokenSignal& signal) noexcept {
+    return TokenSignalRecord{
+        .entropy = signal.entropy,
+        .top_logprob = signal.top_logprob,
+        .second_logprob = signal.second_logprob,
+        .margin = signal.margin,
+        .top_token = std::to_underlying(signal.top_token),
+        .second_token = std::to_underlying(signal.second_token),
+    };
+}
+
+constexpr skippy::TokenSignal from_ffi(const TokenSignalRecord& record) noexcept {
+    return skippy::TokenSignal{
+        .entropy = record.entropy,
+        .top_logprob = record.top_logprob,
+        .second_logprob = record.second_logprob,
+        .margin = record.margin,
+        .top_token = skippy::Token{record.top_token},
+        .second_token = skippy::Token{record.second_token},
+    };
+}
+
+constexpr GenerationSignalWindowRecord
+to_ffi(const skippy::GenerationSignalWindow& window) noexcept {
+    return GenerationSignalWindowRecord{
+        .token_count = window.token_count,
+        .mean_entropy = window.mean_entropy,
+        .max_entropy = window.max_entropy,
+        .mean_margin = window.mean_margin,
+        .min_margin = window.min_margin,
+        .high_entropy_count = window.high_entropy_count,
+        .repetition_count = window.repetition_count,
+    };
+}
+
 } // namespace
 
 // NOLINTBEGIN(bugprone-easily-swappable-parameters): cxx bridge signature fixed by skippy-sys/src/lib.rs
@@ -204,6 +270,66 @@ TokenLogprobsResult compute_token_logprobs(rust::Slice<const float> logits,
         return result;
     });
 }
+
+TokenSignalResult compute_token_signal(rust::Slice<const float> logits) noexcept {
+    return guarded<TokenSignalResult>([&] {
+        const auto computed =
+            skippy::compute_token_signal(std::span<const float>{logits.data(), logits.size()});
+        if (!computed) {
+            return TokenSignalResult{.status = to_status(computed.error()),
+                                     .signal = {},
+                                     .error = error_text(computed.error())};
+        }
+        return TokenSignalResult{
+            .status = SignalStatus::Ok,
+            .signal = to_ffi(*computed),
+            .error = {},
+        };
+    });
+}
+
+SignalWindowResult summarize_signal_window(rust::Slice<const TokenSignalRecord> signals,
+                                           rust::Slice<const std::int32_t> recent_tokens,
+                                           std::uint32_t window_tokens) noexcept {
+    return guarded<SignalWindowResult>([&] {
+        const auto window = skippy::SignalWindowSize::make(window_tokens);
+        if (!window) {
+            return SignalWindowResult{.status = to_status(window.error()),
+                                      .window = {},
+                                      .error = error_text(window.error())};
+        }
+        if (signals.empty()) {
+            return SignalWindowResult{.status = to_status(skippy::SignalError::EmptyHistory),
+                                      .window = {},
+                                      .error = error_text(skippy::SignalError::EmptyHistory)};
+        }
+        const auto tail_records =
+            std::span<const TokenSignalRecord>{signals.data(), signals.size()}.last(
+                std::min<std::size_t>(window_tokens, signals.size()));
+        std::vector<skippy::TokenSignal> native_signals;
+        native_signals.reserve(tail_records.size());
+        std::ranges::transform(tail_records, std::back_inserter(native_signals),
+                               [](const TokenSignalRecord& record) { return from_ffi(record); });
+        std::vector<Token> token_scratch;
+        const auto summary = skippy::summarize_signal_window(
+            native_signals, as_tokens(recent_tokens, token_scratch), *window);
+        if (!summary) {
+            return SignalWindowResult{.status = to_status(summary.error()),
+                                      .window = {},
+                                      .error = error_text(summary.error())};
+        }
+        return SignalWindowResult{
+            .status = SignalStatus::Ok,
+            .window = to_ffi(*summary),
+            .error = {},
+        };
+    });
+}
+
+static_assert(to_status(skippy::SignalError::EmptyLogits) == SignalStatus::EmptyLogits);
+static_assert(to_status(skippy::SignalError::NonFiniteLogits) == SignalStatus::NonFiniteLogits);
+static_assert(to_status(skippy::SignalError::ZeroWindowSize) == SignalStatus::ZeroWindowSize);
+static_assert(to_status(skippy::SignalError::EmptyHistory) == SignalStatus::EmptyHistory);
 
 // NOLINTNEXTLINE(bugprone-easily-swappable-parameters): cxx bridge signature fixed by skippy-sys/src/lib.rs
 NgramCacheResult ngram_cache_create(std::uint16_t min_len, std::uint16_t max_len) noexcept {
@@ -571,6 +697,18 @@ VocabBoolResult vocab_token_is_eog(const BorrowedLlamaModel* /*model*/,
         return VocabBoolResult{
             .status = VocabStatus::Unsupported,
             .value = false,
+            .error = rust::String::lossy(kCoreOnly),
+        };
+    });
+}
+
+TokenSignalResult compute_context_token_signal(const BorrowedLlamaModel* /*model*/,
+                                               BorrowedLlamaContext* /*ctx*/,
+                                               std::int32_t /*logits_index*/) noexcept {
+    return guarded<TokenSignalResult>([] {
+        return TokenSignalResult{
+            .status = SignalStatus::Unsupported,
+            .signal = {},
             .error = rust::String::lossy(kCoreOnly),
         };
     });
@@ -1834,6 +1972,7 @@ template <typename Result> Result vocab_failed(const skippy::VocabFailure& failu
 }
 
 static_assert(std::is_same_v<BorrowedLlamaModel, ::llama_model>);
+static_assert(std::is_same_v<BorrowedLlamaContext, ::llama_context>);
 static_assert(to_status(skippy::VocabErrorCode::InvalidArgument) == VocabStatus::InvalidArgument);
 static_assert(to_status(skippy::VocabErrorCode::RuntimeError) == VocabStatus::RuntimeError);
 static_assert(to_status(skippy::VocabErrorCode::Unsupported) == VocabStatus::Unsupported);
@@ -1948,6 +2087,24 @@ VocabBoolResult vocab_token_is_eog(const BorrowedLlamaModel* model, std::int32_t
         return VocabBoolResult{
             .status = VocabStatus::Ok,
             .value = *is_eog,
+            .error = {},
+        };
+    });
+}
+
+TokenSignalResult compute_context_token_signal(const BorrowedLlamaModel* model,
+                                               BorrowedLlamaContext* ctx,
+                                               std::int32_t logits_index) noexcept {
+    return guarded<TokenSignalResult>([&] {
+        const auto computed = skippy::llama::compute_context_token_signal(model, ctx, logits_index);
+        if (!computed) {
+            return TokenSignalResult{.status = to_status(computed.error()),
+                                     .signal = {},
+                                     .error = error_text(computed.error())};
+        }
+        return TokenSignalResult{
+            .status = SignalStatus::Ok,
+            .signal = to_ffi(*computed),
             .error = {},
         };
     });

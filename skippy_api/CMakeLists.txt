@@ -101,6 +101,7 @@ add_library(skippy_core STATIC
     src/stage_load.cpp
     src/logit_math.cpp
     src/logprobs.cpp
+    src/signals.cpp
     src/task_pool.cpp
     src/asr.cpp
     src/clef.cpp
@@ -179,6 +180,7 @@ if(SKIPPY_BUILD_LLAMA)
     src/llama/devices.cpp
     src/llama/laya.cpp
     src/llama/model_package.cpp
+    src/llama/signals.cpp
     src/llama/vocab.cpp
     )
   add_library(Skippy::Llama ALIAS skippy_llama)
@@ -366,6 +368,7 @@ if(SKIPPY_API_BUILD_TESTS)
       tests/rules_consistency_test.cpp
       tests/logit_math_test.cpp
       tests/logprobs_test.cpp
+      tests/signals_test.cpp
       tests/task_pool_test.cpp
       tests/asr_test.cpp
       tests/clef_test.cpp

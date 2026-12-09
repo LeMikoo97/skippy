@@ -14,6 +14,7 @@
 #include "model_package.h"
 #include "ngram_cache.h"
 #include "runtime.h"
+#include "signals.h"
 #include "types.h"
 
 #include "rust/cxx.h"
@@ -28,11 +29,13 @@
 // own nothing and bridge.cpp answers every call with a typed failure.
 #if !defined(SKIPPY_SYS_CORE_ONLY)
 struct llama_model;
+struct llama_context;
 #include "llama/asr.h"
 #include "llama/clef.h"
 #include "llama/devices.h"
 #include "llama/laya.h"
 #include "llama/model_package.h"
+#include "llama/signals.h"
 #include "llama/stage_chain.h"
 #include "llama/staged.h"
 #endif
@@ -85,6 +88,11 @@ struct BackendDevicesResult;
 enum class LogprobStatus : std::uint8_t;
 struct TokenLogprobEntry;
 struct TokenLogprobsResult;
+enum class SignalStatus : std::uint8_t;
+struct TokenSignalRecord;
+struct GenerationSignalWindowRecord;
+struct TokenSignalResult;
+struct SignalWindowResult;
 enum class VocabStatus : std::uint8_t;
 struct VocabTokenizeResult;
 struct VocabDetokenizeResult;
@@ -107,6 +115,7 @@ struct LayaReadResult;
 
 #if defined(SKIPPY_SYS_CORE_ONLY)
 struct BorrowedLlamaModel {};
+struct BorrowedLlamaContext {};
 class StageChainHandle {
 public:
     StageChainHandle() = default;
@@ -223,6 +232,7 @@ private:
 };
 
 using BorrowedLlamaModel = ::llama_model;
+using BorrowedLlamaContext = ::llama_context;
 
 /// Thin owner so the cxx bridge can hold GGUF package metadata in a UniquePtr.
 /// Immutable once open, so every method is const.
@@ -420,6 +430,20 @@ private:
 [[nodiscard]] TokenLogprobsResult compute_token_logprobs(rust::Slice<const float> logits,
                                                          std::int32_t sampled_token,
                                                          std::uint32_t top_logprobs) noexcept;
+
+// Pure skippy_core generation signals over one raw logits row or recent signal
+// window; available in SKIPPY_SYS_CORE_ONLY builds as well.
+[[nodiscard]] TokenSignalResult compute_token_signal(rust::Slice<const float> logits) noexcept;
+[[nodiscard]] SignalWindowResult
+summarize_signal_window(rust::Slice<const TokenSignalRecord> signals,
+                        rust::Slice<const std::int32_t> recent_tokens,
+                        std::uint32_t window_tokens) noexcept;
+
+// Borrowed llama_model + llama_context generation signal; returns
+// SignalStatus::Unsupported in SKIPPY_SYS_CORE_ONLY builds.
+[[nodiscard]] TokenSignalResult compute_context_token_signal(const BorrowedLlamaModel* model,
+                                                             BorrowedLlamaContext* ctx,
+                                                             std::int32_t logits_index) noexcept;
 
 // Borrowed llama_model vocabulary helpers; returns VocabStatus::Unsupported in
 // SKIPPY_SYS_CORE_ONLY builds.

@@ -99,6 +99,145 @@ fn logprob_result(status: sys::LogprobStatus) -> Result<(), LogprobError> {
     })
 }
 
+/// Entropy threshold (`skippy::kHighEntropyThreshold`) above which a token
+/// counts toward `GenerationSignalWindow::high_entropy_count`.
+pub const SIGNAL_HIGH_ENTROPY_THRESHOLD: f32 = 4.0;
+
+/// Why a generation signal operation failed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, thiserror::Error)]
+pub enum SignalError {
+    #[error("native signal support is unavailable in this build")]
+    Unsupported,
+    #[error("logits row is empty")]
+    EmptyLogits,
+    #[error("logits row contains NaN, +infinity, or only masked entries")]
+    NonFiniteLogits,
+    #[error("signal window size must be greater than zero")]
+    ZeroWindowSize,
+    #[error("token signal history is empty")]
+    EmptyHistory,
+    #[error("native allocation failed")]
+    AllocationFailed,
+    #[error("native layer failed unexpectedly")]
+    Internal,
+}
+
+/// Uncertainty and top-2 probability margin for one decoded logits row.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct TokenSignal {
+    pub entropy: f32,
+    pub top_logprob: f32,
+    pub second_logprob: f32,
+    pub margin: f32,
+    pub top_token: i32,
+    pub second_token: i32,
+}
+
+/// Aggregated uncertainty and repetition statistics over a trailing window.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct GenerationSignalWindow {
+    pub token_count: u32,
+    pub mean_entropy: f32,
+    pub max_entropy: f32,
+    pub mean_margin: f32,
+    pub min_margin: f32,
+    pub high_entropy_count: u32,
+    pub repetition_count: u32,
+}
+
+fn token_signal_from_sys(record: sys::TokenSignalRecord) -> TokenSignal {
+    TokenSignal {
+        entropy: record.entropy,
+        top_logprob: record.top_logprob,
+        second_logprob: record.second_logprob,
+        margin: record.margin,
+        top_token: record.top_token,
+        second_token: record.second_token,
+    }
+}
+
+fn token_signal_to_sys(signal: &TokenSignal) -> sys::TokenSignalRecord {
+    sys::TokenSignalRecord {
+        entropy: signal.entropy,
+        top_logprob: signal.top_logprob,
+        second_logprob: signal.second_logprob,
+        margin: signal.margin,
+        top_token: signal.top_token,
+        second_token: signal.second_token,
+    }
+}
+
+fn signal_result(status: sys::SignalStatus) -> Result<(), SignalError> {
+    use sys::SignalStatus as S;
+    Err(match status {
+        S::Ok => return Ok(()),
+        S::Unsupported => SignalError::Unsupported,
+        S::EmptyLogits => SignalError::EmptyLogits,
+        S::NonFiniteLogits => SignalError::NonFiniteLogits,
+        S::ZeroWindowSize => SignalError::ZeroWindowSize,
+        S::EmptyHistory => SignalError::EmptyHistory,
+        S::AllocationFailed => SignalError::AllocationFailed,
+        _ => SignalError::Internal,
+    })
+}
+
+/// Computes Shannon entropy, top-2 log probabilities, margin, and top-2 token
+/// ids over one raw vocabulary `logits` row. Pure `skippy_core`, available in
+/// `SKIPPY_SYS_CORE_ONLY` builds as well.
+pub fn compute_token_signal(logits: &[f32]) -> Result<TokenSignal, SignalError> {
+    let result = sys::compute_token_signal(logits);
+    signal_result(result.status)?;
+    Ok(token_signal_from_sys(result.signal))
+}
+
+/// Computes [`TokenSignal`] for row `logits_index` of a borrowed native
+/// `llama_context*` using `model`'s vocabulary size.
+///
+/// # Safety
+///
+/// `model` must either be null (returning `Err(SignalError::EmptyLogits)` in
+/// native builds or `Err(SignalError::Unsupported)` in core-only builds) or
+/// point to a valid `llama_model`, and `ctx` must either be null or point to a
+/// valid `llama_context` for the duration of the call.
+pub unsafe fn compute_context_token_signal(
+    model: *const std::ffi::c_void,
+    ctx: *mut std::ffi::c_void,
+    logits_index: i32,
+) -> Result<TokenSignal, SignalError> {
+    // SAFETY: Caller guarantees `model` and `ctx` are either null or valid native objects.
+    let result = unsafe {
+        sys::compute_context_token_signal(
+            model.cast::<sys::BorrowedLlamaModel>(),
+            ctx.cast::<sys::BorrowedLlamaContext>(),
+            logits_index,
+        )
+    };
+    signal_result(result.status)?;
+    Ok(token_signal_from_sys(result.signal))
+}
+
+/// Aggregates uncertainty over the trailing `min(window_tokens, signals.len())`
+/// signals and adjacent token repetitions over the trailing
+/// `min(window_tokens, recent_tokens.len())` tokens. Pure `skippy_core`.
+pub fn summarize_signal_window(
+    signals: &[TokenSignal],
+    recent_tokens: &[i32],
+    window_tokens: u32,
+) -> Result<GenerationSignalWindow, SignalError> {
+    let records: Vec<sys::TokenSignalRecord> = signals.iter().map(token_signal_to_sys).collect();
+    let result = sys::summarize_signal_window(&records, recent_tokens, window_tokens);
+    signal_result(result.status)?;
+    Ok(GenerationSignalWindow {
+        token_count: result.window.token_count,
+        mean_entropy: result.window.mean_entropy,
+        max_entropy: result.window.max_entropy,
+        mean_margin: result.window.mean_margin,
+        min_margin: result.window.min_margin,
+        high_entropy_count: result.window.high_entropy_count,
+        repetition_count: result.window.repetition_count,
+    })
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Hash, thiserror::Error)]
 pub enum RuntimeError {
     #[error("model handle does not resolve")]
@@ -2027,6 +2166,18 @@ mod tests {
             compute_token_logprobs(&[f32::NEG_INFINITY, f32::NEG_INFINITY], Token(0), 0),
             Err(LogprobError::NonFiniteLogits)
         );
+    }
+
+    #[test]
+    fn signal_status_mapping_is_total() {
+        assert_eq!(signal_result(sys::SignalStatus::Ok), Ok(()));
+        assert_eq!(signal_result(sys::SignalStatus::Unsupported), Err(SignalError::Unsupported));
+        assert_eq!(signal_result(sys::SignalStatus::EmptyLogits), Err(SignalError::EmptyLogits));
+        assert_eq!(signal_result(sys::SignalStatus::NonFiniteLogits), Err(SignalError::NonFiniteLogits));
+        assert_eq!(signal_result(sys::SignalStatus::ZeroWindowSize), Err(SignalError::ZeroWindowSize));
+        assert_eq!(signal_result(sys::SignalStatus::EmptyHistory), Err(SignalError::EmptyHistory));
+        assert_eq!(signal_result(sys::SignalStatus::AllocationFailed), Err(SignalError::AllocationFailed));
+        assert_eq!(signal_result(sys::SignalStatus { repr: 200 }), Err(SignalError::Internal));
     }
 
     #[test]

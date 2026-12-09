@@ -18,9 +18,9 @@ mod common;
 use common::model_env;
 use skippy::{
     ASR_MAX_SAMPLES, ASR_SAMPLE_RATE, AsrErrorKind, AsrModel, ModelPackageInfo, PackageErrorKind, PackageTensorInfo,
-    Pooling, Runtime, RuntimeError, SessionConfig, TensorRole, Token, TranscribeOptions, VocabError, VocabErrorKind,
-    WorkloadError, WorkloadKind, write_gguf_from_parts, write_gguf_from_parts_consuming,
-    write_gguf_metadata_from_parts,
+    Pooling, Runtime, RuntimeError, SessionConfig, SignalError, TensorRole, Token, TokenSignal, TranscribeOptions,
+    VocabError, VocabErrorKind, WorkloadError, WorkloadKind, compute_context_token_signal, compute_token_signal,
+    summarize_signal_window, write_gguf_from_parts, write_gguf_from_parts_consuming, write_gguf_metadata_from_parts,
 };
 
 fn model_path(variable: &str) -> Option<String> {
@@ -521,6 +521,56 @@ fn borrowed_vocab_rejects_null_model_without_crashing() {
     let err: VocabError = unsafe { skippy::vocab_token_is_eog(std::ptr::null(), 0) }.unwrap_err();
     assert_eq!(err.kind, VocabErrorKind::InvalidArgument);
     assert!(!err.message.is_empty());
+}
+
+#[test]
+fn compute_token_signal_and_window_match_expected_values() {
+    assert_eq!(compute_token_signal(&[]), Err(SignalError::EmptyLogits));
+    assert_eq!(compute_token_signal(&[0.0f32, f32::NAN]), Err(SignalError::NonFiniteLogits));
+    assert_eq!(compute_token_signal(&[f32::NEG_INFINITY, f32::NEG_INFINITY]), Err(SignalError::NonFiniteLogits));
+
+    let single = compute_token_signal(&[2.5f32]).unwrap();
+    assert_eq!(single.entropy, 0.0);
+    assert_eq!(single.top_logprob, 0.0);
+    assert_eq!(single.second_logprob, f32::NEG_INFINITY);
+    assert_eq!(single.margin, f32::INFINITY);
+    assert_eq!(single.top_token, 0);
+    assert_eq!(single.second_token, 0);
+
+    let logits = [1.0f32, 3.0, 3.0, 2.0];
+    let sig = compute_token_signal(&logits).unwrap();
+    let max = 3.0f64;
+    let lse = max + logits.iter().map(|&x| (f64::from(x) - max).exp()).sum::<f64>().ln();
+    let expected_top = (3.0f64 - lse) as f32;
+    assert_eq!(sig.top_token, 1);
+    assert_eq!(sig.second_token, 2);
+    assert!((sig.top_logprob - expected_top).abs() < 1e-5);
+    assert!((sig.second_logprob - expected_top).abs() < 1e-5);
+    assert_eq!(sig.margin, 0.0);
+    assert!(sig.entropy > 0.0);
+
+    assert_eq!(summarize_signal_window(&[], &[], 4), Err(SignalError::EmptyHistory));
+    assert_eq!(summarize_signal_window(&[sig], &[], 0), Err(SignalError::ZeroWindowSize));
+
+    let history = [
+        TokenSignal { entropy: 5.0, margin: 0.2, ..TokenSignal::default() },
+        TokenSignal { entropy: 4.0, margin: 1.0, ..TokenSignal::default() },
+        TokenSignal { entropy: 4.1, margin: 2.0, ..TokenSignal::default() },
+    ];
+    let summary = summarize_signal_window(&history, &[10, 10, 20, 20, 20], 2).unwrap();
+    assert_eq!(summary.token_count, 2);
+    assert!((summary.mean_entropy - 4.05).abs() < 1e-5);
+    assert_eq!(summary.max_entropy, 4.1);
+    assert!((summary.mean_margin - 1.5).abs() < 1e-5);
+    assert_eq!(summary.min_margin, 1.0);
+    assert_eq!(summary.high_entropy_count, 1);
+    assert_eq!(summary.repetition_count, 1);
+}
+
+#[test]
+fn compute_context_token_signal_rejects_null_pointers_without_crashing() {
+    let err = unsafe { compute_context_token_signal(std::ptr::null(), std::ptr::null_mut(), -1) }.unwrap_err();
+    assert_eq!(err, SignalError::EmptyLogits);
 }
 
 // ---- Model package ----

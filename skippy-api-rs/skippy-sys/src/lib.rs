@@ -509,6 +509,57 @@ pub mod ffi {
         error: String,
     }
 
+    /// `skippy::SignalError` plus `Ok`, `Unsupported`, `AllocationFailed`, and `InternalError`.
+    #[repr(u8)]
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+    enum SignalStatus {
+        Ok,
+        Unsupported,
+        EmptyLogits,
+        NonFiniteLogits,
+        ZeroWindowSize,
+        EmptyHistory,
+        AllocationFailed,
+        InternalError,
+    }
+
+    /// Per-token distribution signal record across the cxx boundary.
+    #[derive(Debug, Clone, Copy, Default, PartialEq)]
+    struct TokenSignalRecord {
+        entropy: f32,
+        top_logprob: f32,
+        second_logprob: f32,
+        margin: f32,
+        top_token: i32,
+        second_token: i32,
+    }
+
+    /// Aggregated generation signal summary over a recent window across the cxx boundary.
+    #[derive(Debug, Clone, Copy, Default, PartialEq)]
+    struct GenerationSignalWindowRecord {
+        token_count: u32,
+        mean_entropy: f32,
+        max_entropy: f32,
+        mean_margin: f32,
+        min_margin: f32,
+        high_entropy_count: u32,
+        repetition_count: u32,
+    }
+
+    #[derive(Debug, Clone)]
+    struct TokenSignalResult {
+        status: SignalStatus,
+        signal: TokenSignalRecord,
+        error: String,
+    }
+
+    #[derive(Debug, Clone)]
+    struct SignalWindowResult {
+        status: SignalStatus,
+        window: GenerationSignalWindowRecord,
+        error: String,
+    }
+
     /// `skippy::VocabErrorCode` plus `Ok` and `InternalError`.
     #[repr(u8)]
     #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -851,8 +902,36 @@ pub mod ffi {
         /// alternatives over one raw vocabulary `logits` row. Pure `skippy_core`.
         fn compute_token_logprobs(logits: &[f32], sampled_token: i32, top_logprobs: u32) -> TokenLogprobsResult;
 
+        /// Computes distribution uncertainty and top-2 token signal over one raw
+        /// vocabulary `logits` row. Pure `skippy_core`.
+        fn compute_token_signal(logits: &[f32]) -> TokenSignalResult;
+
+        /// Summarises `signals` and `recent_tokens` over a trailing window of
+        /// `window_tokens` entries. Pure `skippy_core`.
+        fn summarize_signal_window(
+            signals: &[TokenSignalRecord],
+            recent_tokens: &[i32],
+            window_tokens: u32,
+        ) -> SignalWindowResult;
+
         /// Opaque borrowed `::llama_model` pointer target.
         type BorrowedLlamaModel;
+        /// Opaque borrowed `::llama_context` pointer target.
+        type BorrowedLlamaContext;
+
+        /// Computes distribution uncertainty and top-2 token signal from a borrowed
+        /// native `llama_model*` and `llama_context*` at `logits_index`.
+        ///
+        /// # Safety
+        ///
+        /// `model` and `ctx` must either be null or point to valid native objects
+        /// for the duration of the call.
+        #[allow(clippy::missing_safety_doc)]
+        unsafe fn compute_context_token_signal(
+            model: *const BorrowedLlamaModel,
+            ctx: *mut BorrowedLlamaContext,
+            logits_index: i32,
+        ) -> TokenSignalResult;
 
         /// Tokenises `text` with a borrowed `llama_model*` up to `max_tokens`.
         ///

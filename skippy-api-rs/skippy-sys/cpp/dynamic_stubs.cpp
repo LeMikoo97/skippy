@@ -132,6 +132,7 @@ namespace {
     X(llama_get_embeddings_ith, float*, (struct llama_context * ctx, int32_t i), (ctx, i))         \
     X(llama_get_embeddings_seq, float*, (struct llama_context * ctx, llama_seq_id seq_id),         \
       (ctx, seq_id))                                                                               \
+    X(llama_get_logits_ith, float*, (struct llama_context * ctx, int32_t i), (ctx, i))             \
     X(llama_get_memory, llama_memory_t, (const struct llama_context* ctx), (ctx))                  \
     X(llama_init_from_model, struct llama_context*,                                                \
       (struct llama_model * model, struct llama_context_params params), (model, params))           \
