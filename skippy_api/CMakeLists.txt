@@ -99,6 +99,7 @@ add_library(skippy_core STATIC
     src/stage_load.cpp
     src/logit_math.cpp
     src/asr.cpp
+    src/clef.cpp
     ${skippy_platform_sources}
 )
 add_library(Skippy::Core ALIAS skippy_core)
@@ -317,6 +318,7 @@ if(SKIPPY_API_BUILD_TESTS)
       tests/rules_consistency_test.cpp
       tests/logit_math_test.cpp
       tests/asr_test.cpp
+      tests/clef_test.cpp
       fuzz/native_free_row_size.cpp
   )
   target_compile_options(skippy_api_tests PRIVATE -Wall -Wextra -Wpedantic -Werror)
