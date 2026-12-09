@@ -141,6 +141,8 @@ namespace {
     X(llama_vocab_eos, llama_token, (const struct llama_vocab* vocab), (vocab))                    \
     X(llama_vocab_get_add_eos, bool, (const struct llama_vocab* vocab), (vocab))                   \
     X(llama_vocab_get_add_sep, bool, (const struct llama_vocab* vocab), (vocab))                   \
+    X(llama_vocab_is_eog, bool, (const struct llama_vocab* vocab, llama_token token),              \
+      (vocab, token))                                                                              \
     X(llama_vocab_n_tokens, int32_t, (const struct llama_vocab* vocab), (vocab))                   \
     X(llama_vocab_sep, llama_token, (const struct llama_vocab* vocab), (vocab))                    \
     /* skippy/common.h */                                                                          \

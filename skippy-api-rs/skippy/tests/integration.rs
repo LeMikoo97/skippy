@@ -18,7 +18,7 @@ mod common;
 use common::model_env;
 use skippy::{
     ASR_MAX_SAMPLES, ASR_SAMPLE_RATE, AsrErrorKind, AsrModel, Pooling, Runtime, RuntimeError, SessionConfig, Token,
-    TranscribeOptions, WorkloadError, WorkloadKind,
+    TranscribeOptions, VocabError, VocabErrorKind, WorkloadError, WorkloadKind,
 };
 
 fn model_path(variable: &str) -> Option<String> {
@@ -503,4 +503,20 @@ fn asr_transcribes_a_clip_when_a_model_is_supplied() {
         let error = model.transcribe(&samples, &german, || false).unwrap_err();
         assert_eq!(error.kind, AsrErrorKind::InvalidArgument);
     }
+}
+
+#[test]
+fn borrowed_vocab_rejects_null_model_without_crashing() {
+    let err: VocabError = unsafe { skippy::vocab_tokenize_bounded(std::ptr::null(), "hello", true, 16) }.unwrap_err();
+    assert_eq!(err.kind, VocabErrorKind::InvalidArgument);
+    assert!(!err.message.is_empty());
+    assert!(!err.to_string().is_empty());
+
+    let err: VocabError = unsafe { skippy::vocab_detokenize_bytes(std::ptr::null(), &[1, 2, 3]) }.unwrap_err();
+    assert_eq!(err.kind, VocabErrorKind::InvalidArgument);
+    assert!(!err.message.is_empty());
+
+    let err: VocabError = unsafe { skippy::vocab_token_is_eog(std::ptr::null(), 0) }.unwrap_err();
+    assert_eq!(err.kind, VocabErrorKind::InvalidArgument);
+    assert!(!err.message.is_empty());
 }

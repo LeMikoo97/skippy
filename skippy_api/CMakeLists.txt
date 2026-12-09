@@ -176,6 +176,7 @@ if(SKIPPY_BUILD_LLAMA)
     src/llama/asr.cpp
     src/llama/clef.cpp
     src/llama/devices.cpp
+    src/llama/vocab.cpp
     )
   add_library(Skippy::Llama ALIAS skippy_llama)
   target_compile_options(skippy_llama PRIVATE -Wall -Wextra -Wpedantic -Werror)
@@ -365,6 +366,7 @@ if(SKIPPY_API_BUILD_TESTS)
       tests/clef_test.cpp
       tests/laya_test.cpp
       tests/ngram_cache_test.cpp
+      tests/vocab_test.cpp
       fuzz/native_free_row_size.cpp
   )
   target_compile_options(skippy_api_tests PRIVATE -Wall -Wextra -Wpedantic -Werror)

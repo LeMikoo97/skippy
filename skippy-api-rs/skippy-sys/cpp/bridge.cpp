@@ -52,6 +52,10 @@ template <> struct boundary_status<LogprobStatus> {
     static constexpr auto allocation = LogprobStatus::AllocationFailed;
     static constexpr auto internal = LogprobStatus::InternalError;
 };
+template <> struct boundary_status<VocabStatus> {
+    static constexpr auto allocation = VocabStatus::RuntimeError;
+    static constexpr auto internal = VocabStatus::InternalError;
+};
 
 namespace {
 
@@ -481,6 +485,41 @@ BackendDevicesResult backend_devices() noexcept {
     });
 }
 
+VocabTokenizeResult vocab_tokenize_bounded(const BorrowedLlamaModel* /*model*/, rust::Str /*text*/,
+                                           bool /*add_special*/,
+                                           std::size_t /*max_tokens*/) noexcept {
+    return guarded<VocabTokenizeResult>([] {
+        return VocabTokenizeResult{
+            .status = VocabStatus::Unsupported,
+            .exceeded_limit = false,
+            .tokens = {},
+            .error = rust::String::lossy(kCoreOnly),
+        };
+    });
+}
+
+VocabDetokenizeResult vocab_detokenize_bytes(const BorrowedLlamaModel* /*model*/,
+                                             rust::Slice<const std::int32_t> /*tokens*/) noexcept {
+    return guarded<VocabDetokenizeResult>([] {
+        return VocabDetokenizeResult{
+            .status = VocabStatus::Unsupported,
+            .bytes = {},
+            .error = rust::String::lossy(kCoreOnly),
+        };
+    });
+}
+
+VocabBoolResult vocab_token_is_eog(const BorrowedLlamaModel* /*model*/,
+                                   std::int32_t /*token*/) noexcept {
+    return guarded<VocabBoolResult>([] {
+        return VocabBoolResult{
+            .status = VocabStatus::Unsupported,
+            .value = false,
+            .error = rust::String::lossy(kCoreOnly),
+        };
+    });
+}
+
 } // namespace skippy::ffi
 
 #else // !SKIPPY_SYS_CORE_ONLY
@@ -496,6 +535,7 @@ BackendDevicesResult backend_devices() noexcept {
 #include "llama/causal_readout.h"
 #include "llama/model_inventory.h"
 #include "llama/stage_planner.h"
+#include "llama/vocab.h"
 #include "rerank.h"
 #include "selected_log_probs.h"
 #include "types.h"
@@ -1661,6 +1701,82 @@ ClefReadResult ClefModel::read(rust::Str request_json) noexcept {
         result.scores.reserve(scores->size());
         std::ranges::for_each(*scores, [&](float score) { result.scores.push_back(score); });
         return result;
+    });
+}
+
+namespace {
+
+constexpr VocabStatus to_status(skippy::VocabErrorCode code) noexcept {
+    switch (code) {
+    case skippy::VocabErrorCode::InvalidArgument: return VocabStatus::InvalidArgument;
+    case skippy::VocabErrorCode::RuntimeError: return VocabStatus::RuntimeError;
+    case skippy::VocabErrorCode::Unsupported: return VocabStatus::Unsupported;
+    }
+    return VocabStatus::InternalError;
+}
+
+template <typename Result> Result vocab_failed(const skippy::VocabFailure& failure) {
+    Result result{};
+    result.status = to_status(failure.code);
+    result.error = rust::String::lossy(failure.message);
+    return result;
+}
+
+static_assert(std::is_same_v<BorrowedLlamaModel, ::llama_model>);
+static_assert(to_status(skippy::VocabErrorCode::InvalidArgument) == VocabStatus::InvalidArgument);
+static_assert(to_status(skippy::VocabErrorCode::RuntimeError) == VocabStatus::RuntimeError);
+static_assert(to_status(skippy::VocabErrorCode::Unsupported) == VocabStatus::Unsupported);
+
+} // namespace
+
+VocabTokenizeResult vocab_tokenize_bounded(const BorrowedLlamaModel* model, rust::Str text,
+                                           bool add_special, std::size_t max_tokens) noexcept {
+    return guarded<VocabTokenizeResult>([&] {
+        const auto tokenized =
+            skippy::llama::vocab_tokenize_bounded(model, as_view(text), add_special, max_tokens);
+        if (!tokenized) return vocab_failed<VocabTokenizeResult>(tokenized.error());
+        if (!*tokenized) {
+            return VocabTokenizeResult{
+                .status = VocabStatus::Ok,
+                .exceeded_limit = true,
+                .tokens = {},
+                .error = {},
+            };
+        }
+        VocabTokenizeResult result{};
+        result.status = VocabStatus::Ok;
+        result.exceeded_limit = false;
+        result.tokens.reserve((*tokenized)->size());
+        std::ranges::for_each(
+            **tokenized, [&](Token token) { result.tokens.push_back(std::to_underlying(token)); });
+        return result;
+    });
+}
+
+VocabDetokenizeResult vocab_detokenize_bytes(const BorrowedLlamaModel* model,
+                                             rust::Slice<const std::int32_t> tokens) noexcept {
+    return guarded<VocabDetokenizeResult>([&] {
+        std::vector<Token> scratch;
+        const auto decoded =
+            skippy::llama::vocab_detokenize_bytes(model, as_tokens(tokens, scratch));
+        if (!decoded) return vocab_failed<VocabDetokenizeResult>(decoded.error());
+        VocabDetokenizeResult result{};
+        result.status = VocabStatus::Ok;
+        result.bytes.reserve(decoded->size());
+        std::ranges::for_each(*decoded, [&](std::uint8_t byte) { result.bytes.push_back(byte); });
+        return result;
+    });
+}
+
+VocabBoolResult vocab_token_is_eog(const BorrowedLlamaModel* model, std::int32_t token) noexcept {
+    return guarded<VocabBoolResult>([&] {
+        const auto is_eog = skippy::llama::vocab_token_is_eog(model, Token{token});
+        if (!is_eog) return vocab_failed<VocabBoolResult>(is_eog.error());
+        return VocabBoolResult{
+            .status = VocabStatus::Ok,
+            .value = *is_eog,
+            .error = {},
+        };
     });
 }
 

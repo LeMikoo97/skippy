@@ -1413,6 +1413,97 @@ pub fn dynamic_whisper_available() -> bool {
     sys::dynamic::whisper_available()
 }
 
+/// Why a borrowed-model vocabulary call failed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, thiserror::Error)]
+pub enum VocabErrorKind {
+    #[error("native vocab support is unavailable in this build")]
+    Unsupported,
+    #[error("the vocab arguments were rejected")]
+    InvalidArgument,
+    #[error("the native vocab call failed")]
+    RuntimeError,
+    #[error("the native vocab layer failed unexpectedly")]
+    InternalError,
+}
+
+/// A failed borrowed-model vocabulary call: the kind and native reason when present.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct VocabError {
+    pub kind: VocabErrorKind,
+    pub message: String,
+}
+
+impl std::fmt::Display for VocabError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if self.message.is_empty() { self.kind.fmt(formatter) } else { formatter.write_str(&self.message) }
+    }
+}
+
+impl std::error::Error for VocabError {}
+
+fn vocab_result(status: sys::VocabStatus, message: &str) -> Result<(), VocabError> {
+    use sys::VocabStatus as S;
+    let kind = match status {
+        S::Ok => return Ok(()),
+        S::Unsupported => VocabErrorKind::Unsupported,
+        S::InvalidArgument => VocabErrorKind::InvalidArgument,
+        S::RuntimeError => VocabErrorKind::RuntimeError,
+        _ => VocabErrorKind::InternalError,
+    };
+    Err(VocabError { kind, message: message.to_owned() })
+}
+
+/// Tokenises `text` with a borrowed native `llama_model*` up to `max_tokens`.
+///
+/// Returns `Ok(None)` when `text` requires more than `max_tokens` tokens.
+///
+/// # Safety
+///
+/// `model` must either be null (which returns `Err(VocabError)` with
+/// [`VocabErrorKind::InvalidArgument`]) or point to a valid, immutable
+/// `llama_model` that remains alive for the duration of the call.
+pub unsafe fn vocab_tokenize_bounded(
+    model: *const std::ffi::c_void,
+    text: &str,
+    add_special: bool,
+    max_tokens: usize,
+) -> Result<Option<Vec<i32>>, VocabError> {
+    // SAFETY: Caller guarantees `model` is either null or a valid `llama_model`.
+    let result =
+        unsafe { sys::vocab_tokenize_bounded(model.cast::<sys::BorrowedLlamaModel>(), text, add_special, max_tokens) };
+    vocab_result(result.status, &result.error)?;
+    Ok((!result.exceeded_limit).then_some(result.tokens))
+}
+
+/// Detokenises `tokens` to raw UTF-8 bytes with a borrowed native `llama_model*`.
+///
+/// # Safety
+///
+/// `model` must either be null (which returns `Err(VocabError)` with
+/// [`VocabErrorKind::InvalidArgument`]) or point to a valid, immutable
+/// `llama_model` that remains alive for the duration of the call.
+pub unsafe fn vocab_detokenize_bytes(model: *const std::ffi::c_void, tokens: &[i32]) -> Result<Vec<u8>, VocabError> {
+    // SAFETY: Caller guarantees `model` is either null or a valid `llama_model`.
+    let result = unsafe { sys::vocab_detokenize_bytes(model.cast::<sys::BorrowedLlamaModel>(), tokens) };
+    vocab_result(result.status, &result.error)?;
+    Ok(result.bytes)
+}
+
+/// Returns whether `token` is an end-of-generation token in a borrowed native
+/// `llama_model*`'s vocabulary.
+///
+/// # Safety
+///
+/// `model` must either be null (which returns `Err(VocabError)` with
+/// [`VocabErrorKind::InvalidArgument`]) or point to a valid, immutable
+/// `llama_model` that remains alive for the duration of the call.
+pub unsafe fn vocab_token_is_eog(model: *const std::ffi::c_void, token: i32) -> Result<bool, VocabError> {
+    // SAFETY: Caller guarantees `model` is either null or a valid `llama_model`.
+    let result = unsafe { sys::vocab_token_is_eog(model.cast::<sys::BorrowedLlamaModel>(), token) };
+    vocab_result(result.status, &result.error)?;
+    Ok(result.value)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1669,5 +1760,30 @@ mod tests {
 
         let error = ClefModel::open("/nonexistent/clef.gguf", 0, 1, None).unwrap_err();
         assert_eq!(error.kind, ClefErrorKind::InvalidArgument);
+    }
+
+    #[test]
+    fn vocab_status_maps_every_error_kind_and_empty_message_falls_back() {
+        assert_eq!(vocab_result(sys::VocabStatus::Ok, ""), Ok(()));
+        for status in [
+            sys::VocabStatus::Unsupported,
+            sys::VocabStatus::InvalidArgument,
+            sys::VocabStatus::RuntimeError,
+            sys::VocabStatus::InternalError,
+            sys::VocabStatus { repr: 200 },
+        ] {
+            let error = vocab_result(status, "vocab call rejected").unwrap_err();
+            assert_eq!(error.message, "vocab call rejected");
+            let expected = match status {
+                sys::VocabStatus::Unsupported => VocabErrorKind::Unsupported,
+                sys::VocabStatus::InvalidArgument => VocabErrorKind::InvalidArgument,
+                sys::VocabStatus::RuntimeError => VocabErrorKind::RuntimeError,
+                _ => VocabErrorKind::InternalError,
+            };
+            assert_eq!(error.kind, expected);
+            assert_eq!(error.to_string(), "vocab call rejected");
+        }
+        let bare = VocabError { kind: VocabErrorKind::InvalidArgument, message: String::new() };
+        assert_eq!(bare.to_string(), "the vocab arguments were rejected");
     }
 }

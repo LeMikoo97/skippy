@@ -24,6 +24,7 @@
 // checkout) compiles this bridge against skippy_core alone: the handles below
 // own nothing and bridge.cpp answers every call with a typed failure.
 #if !defined(SKIPPY_SYS_CORE_ONLY)
+struct llama_model;
 #include "llama/asr.h"
 #include "llama/clef.h"
 #include "llama/devices.h"
@@ -79,8 +80,13 @@ struct BackendDevicesResult;
 enum class LogprobStatus : std::uint8_t;
 struct TokenLogprobEntry;
 struct TokenLogprobsResult;
+enum class VocabStatus : std::uint8_t;
+struct VocabTokenizeResult;
+struct VocabDetokenizeResult;
+struct VocabBoolResult;
 
 #if defined(SKIPPY_SYS_CORE_ONLY)
+struct BorrowedLlamaModel {};
 class StageChainHandle {
 public:
     StageChainHandle() = default;
@@ -176,6 +182,8 @@ public:
 private:
     skippy::llama::ClefModel model_;
 };
+
+using BorrowedLlamaModel = ::llama_model;
 #endif // SKIPPY_SYS_CORE_ONLY
 
 /// Thin owner so the cxx bridge can hold a pure-core N-gram cache in a UniquePtr.
@@ -343,5 +351,16 @@ private:
 [[nodiscard]] TokenLogprobsResult compute_token_logprobs(rust::Slice<const float> logits,
                                                          std::int32_t sampled_token,
                                                          std::uint32_t top_logprobs) noexcept;
+
+// Borrowed llama_model vocabulary helpers; returns VocabStatus::Unsupported in
+// SKIPPY_SYS_CORE_ONLY builds.
+[[nodiscard]] VocabTokenizeResult vocab_tokenize_bounded(const BorrowedLlamaModel* model,
+                                                         rust::Str text, bool add_special,
+                                                         std::size_t max_tokens) noexcept;
+[[nodiscard]] VocabDetokenizeResult
+vocab_detokenize_bytes(const BorrowedLlamaModel* model,
+                       rust::Slice<const std::int32_t> tokens) noexcept;
+[[nodiscard]] VocabBoolResult vocab_token_is_eog(const BorrowedLlamaModel* model,
+                                                 std::int32_t token) noexcept;
 
 } // namespace skippy::ffi

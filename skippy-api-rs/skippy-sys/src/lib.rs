@@ -509,6 +509,39 @@ pub mod ffi {
         error: String,
     }
 
+    /// `skippy::VocabErrorCode` plus `Ok` and `InternalError`.
+    #[repr(u8)]
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+    enum VocabStatus {
+        Ok,
+        InvalidArgument,
+        RuntimeError,
+        Unsupported,
+        InternalError,
+    }
+
+    #[derive(Debug, Clone)]
+    struct VocabTokenizeResult {
+        status: VocabStatus,
+        exceeded_limit: bool,
+        tokens: Vec<i32>,
+        error: String,
+    }
+
+    #[derive(Debug, Clone)]
+    struct VocabDetokenizeResult {
+        status: VocabStatus,
+        bytes: Vec<u8>,
+        error: String,
+    }
+
+    #[derive(Debug, Clone)]
+    struct VocabBoolResult {
+        status: VocabStatus,
+        value: bool,
+        error: String,
+    }
+
     unsafe extern "C++" {
         include!("skippy-sys/cpp/bridge.h");
 
@@ -678,6 +711,43 @@ pub mod ffi {
         /// Computes `log P(sampled_token)` and up to `top_logprobs` (0..=20)
         /// alternatives over one raw vocabulary `logits` row. Pure `skippy_core`.
         fn compute_token_logprobs(logits: &[f32], sampled_token: i32, top_logprobs: u32) -> TokenLogprobsResult;
+
+        /// Opaque borrowed `::llama_model` pointer target.
+        type BorrowedLlamaModel;
+
+        /// Tokenises `text` with a borrowed `llama_model*` up to `max_tokens`.
+        ///
+        /// # Safety
+        ///
+        /// `model` must either be null or point to a valid, immutable
+        /// `BorrowedLlamaModel` for the duration of the call.
+        // cxx::bridge generates wrappers that trigger clippy::missing_safety_doc on raw cxx unsafe fns;
+        // documented safety contracts live here and on the public `skippy::vocab_*` wrappers.
+        #[allow(clippy::missing_safety_doc)]
+        unsafe fn vocab_tokenize_bounded(
+            model: *const BorrowedLlamaModel,
+            text: &str,
+            add_special: bool,
+            max_tokens: usize,
+        ) -> VocabTokenizeResult;
+
+        /// Detokenises `tokens` into UTF-8 bytes with a borrowed `llama_model*`.
+        ///
+        /// # Safety
+        ///
+        /// `model` must either be null or point to a valid, immutable
+        /// `BorrowedLlamaModel` for the duration of the call.
+        #[allow(clippy::missing_safety_doc)]
+        unsafe fn vocab_detokenize_bytes(model: *const BorrowedLlamaModel, tokens: &[i32]) -> VocabDetokenizeResult;
+
+        /// Returns whether `token` is an end-of-generation token for `model`.
+        ///
+        /// # Safety
+        ///
+        /// `model` must either be null or point to a valid, immutable
+        /// `BorrowedLlamaModel` for the duration of the call.
+        #[allow(clippy::missing_safety_doc)]
+        unsafe fn vocab_token_is_eog(model: *const BorrowedLlamaModel, token: i32) -> VocabBoolResult;
     }
 
     // The cancellation poll `transcribe` calls back into. cxx turns the one
