@@ -68,6 +68,9 @@ enum class BackendDeviceType : std::uint8_t;
 enum class DeviceStatus : std::uint8_t;
 struct BackendDeviceInfo;
 struct BackendDevicesResult;
+enum class LogprobStatus : std::uint8_t;
+struct TokenLogprobEntry;
+struct TokenLogprobsResult;
 
 #if defined(SKIPPY_SYS_CORE_ONLY)
 class StageChainHandle {
@@ -299,5 +302,11 @@ private:
 // Native ggml backend device discovery; returns DeviceStatus::Unsupported in
 // SKIPPY_SYS_CORE_ONLY builds.
 [[nodiscard]] BackendDevicesResult backend_devices() noexcept;
+
+// Pure skippy_core per-token logprobs over one raw vocabulary logits row;
+// available in SKIPPY_SYS_CORE_ONLY builds as well.
+[[nodiscard]] TokenLogprobsResult compute_token_logprobs(rust::Slice<const float> logits,
+                                                         std::int32_t sampled_token,
+                                                         std::uint32_t top_logprobs) noexcept;
 
 } // namespace skippy::ffi

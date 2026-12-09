@@ -1,5 +1,6 @@
 #include "skippy-sys/cpp/bridge.h"
 
+#include "logprobs.h"
 #include "skippy-sys/src/lib.rs.h"
 
 #include <algorithm>
@@ -43,6 +44,10 @@ template <> struct boundary_status<NgramStatus> {
 template <> struct boundary_status<DeviceStatus> {
     static constexpr auto allocation = DeviceStatus::AllocationFailed;
     static constexpr auto internal = DeviceStatus::InternalError;
+};
+template <> struct boundary_status<LogprobStatus> {
+    static constexpr auto allocation = LogprobStatus::AllocationFailed;
+    static constexpr auto internal = LogprobStatus::InternalError;
 };
 
 template <typename Result> struct status_of {
@@ -115,7 +120,73 @@ template <typename Result> Result ngram_failed(skippy::NgramError error) noexcep
     return result;
 }
 
+constexpr LogprobStatus to_status(skippy::LogprobError error) noexcept {
+    switch (error) {
+    case skippy::LogprobError::EmptyLogits: return LogprobStatus::EmptyLogits;
+    case skippy::LogprobError::TokenOutOfRange: return LogprobStatus::TokenOutOfRange;
+    case skippy::LogprobError::TopCountTooLarge: return LogprobStatus::TopCountTooLarge;
+    case skippy::LogprobError::NonFiniteLogits: return LogprobStatus::NonFiniteLogits;
+    }
+    return LogprobStatus::InternalError;
+}
+
+constexpr const char* describe_logprob_error(skippy::LogprobError error) noexcept {
+    switch (error) {
+    case skippy::LogprobError::EmptyLogits: return "logits row is empty";
+    case skippy::LogprobError::TokenOutOfRange: return "sampled token is out of range";
+    case skippy::LogprobError::TopCountTooLarge:
+        return "requested top_logprobs exceeds maximum (20)";
+    case skippy::LogprobError::NonFiniteLogits:
+        return "logits row contains NaN, +infinity, or only masked entries";
+    }
+    return "unknown logprob failure";
+}
+
+inline rust::String error_text(skippy::LogprobError error) noexcept {
+    return rust::String::lossy(describe_logprob_error(error));
+}
+
 } // namespace
+
+// NOLINTBEGIN(bugprone-easily-swappable-parameters): cxx bridge signature fixed by skippy-sys/src/lib.rs
+TokenLogprobsResult compute_token_logprobs(rust::Slice<const float> logits,
+                                           std::int32_t sampled_token,
+                                           std::uint32_t top_logprobs) noexcept {
+    // NOLINTEND(bugprone-easily-swappable-parameters)
+    return guarded<TokenLogprobsResult>([&] {
+        const auto wanted = skippy::TopLogprobCount::make(top_logprobs);
+        if (!wanted) {
+            return TokenLogprobsResult{.status = to_status(wanted.error()),
+                                       .token = sampled_token,
+                                       .logprob = 0.0F,
+                                       .top = {},
+                                       .error = error_text(wanted.error())};
+        }
+        const auto computed =
+            skippy::compute_token_logprobs(std::span<const float>{logits.data(), logits.size()},
+                                           skippy::Token{sampled_token}, *wanted);
+        if (!computed) {
+            return TokenLogprobsResult{.status = to_status(computed.error()),
+                                       .token = sampled_token,
+                                       .logprob = 0.0F,
+                                       .top = {},
+                                       .error = error_text(computed.error())};
+        }
+        TokenLogprobsResult result{};
+        result.status = LogprobStatus::Ok;
+        result.token = std::to_underlying(computed->token);
+        result.logprob = computed->logprob;
+        const auto top = computed->top_entries();
+        result.top.reserve(top.size());
+        std::ranges::for_each(top, [&](const skippy::TokenLogprob& entry) {
+            result.top.push_back(TokenLogprobEntry{
+                .token = std::to_underlying(entry.token),
+                .logprob = entry.logprob,
+            });
+        });
+        return result;
+    });
+}
 
 // NOLINTNEXTLINE(bugprone-easily-swappable-parameters): cxx bridge signature fixed by skippy-sys/src/lib.rs
 NgramCacheResult ngram_cache_create(std::uint16_t min_len, std::uint16_t max_len) noexcept {

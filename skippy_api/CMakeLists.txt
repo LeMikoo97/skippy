@@ -87,6 +87,8 @@ else()
   list(APPEND skippy_platform_sources src/platform/default_logit_tile.cpp)
 endif()
 
+find_package(Threads REQUIRED)
+
 add_library(skippy_core STATIC
     src/runtime.cpp
     src/normalize.cpp
@@ -98,6 +100,8 @@ add_library(skippy_core STATIC
     src/family.cpp
     src/stage_load.cpp
     src/logit_math.cpp
+    src/logprobs.cpp
+    src/task_pool.cpp
     src/asr.cpp
     src/clef.cpp
     src/ngram_cache.cpp
@@ -112,6 +116,7 @@ target_include_directories(skippy_core
         $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
         $<INSTALL_INTERFACE:include>
 )
+target_link_libraries(skippy_core PUBLIC Threads::Threads)
 if(APPLE)
   # src/platform/apple_logit_tile.cpp uses vDSP and vvexpf; every core-only
   # consumer (tests, benchmarks, the ASAN tree) needs the framework too.
@@ -319,6 +324,8 @@ if(SKIPPY_API_BUILD_TESTS)
       tests/native_message_test.cpp
       tests/rules_consistency_test.cpp
       tests/logit_math_test.cpp
+      tests/logprobs_test.cpp
+      tests/task_pool_test.cpp
       tests/asr_test.cpp
       tests/clef_test.cpp
       tests/ngram_cache_test.cpp

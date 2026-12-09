@@ -28,6 +28,76 @@ use sys::cxx::UniquePtr;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct Token(pub i32);
 
+/// Most alternatives recorded per token (`skippy::kMaxTopLogprobs`).
+pub const MAX_TOP_LOGPROBS: u32 = 20;
+
+/// Why a logits row yielded no log probabilities.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, thiserror::Error)]
+pub enum LogprobError {
+    #[error("logits row is empty")]
+    EmptyLogits,
+    #[error("sampled token is out of range")]
+    TokenOutOfRange,
+    #[error("requested top_logprobs exceeds maximum ({MAX_TOP_LOGPROBS})")]
+    TopCountTooLarge,
+    #[error("logits row contains NaN, +infinity, or only masked entries")]
+    NonFiniteLogits,
+    #[error("native allocation failed")]
+    AllocationFailed,
+    #[error("native layer failed unexpectedly")]
+    Internal,
+}
+
+/// One alternative token and its log probability.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TokenLogprob {
+    pub token: Token,
+    pub logprob: f32,
+}
+
+/// The log probabilities recorded for one sampled token over a raw logits row.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TokenLogprobs {
+    pub token: Token,
+    pub logprob: f32,
+    pub top: Vec<TokenLogprob>,
+}
+
+/// Computes `log P(sampled_token)` under `logits` and up to `top_logprobs`
+/// (`0..=MAX_TOP_LOGPROBS`) most likely alternatives, ordered by logit
+/// descending (ties preserve smaller token id). Pure `skippy_core`, available
+/// in `SKIPPY_SYS_CORE_ONLY` builds as well.
+pub fn compute_token_logprobs(
+    logits: &[f32],
+    sampled_token: Token,
+    top_logprobs: u32,
+) -> Result<TokenLogprobs, LogprobError> {
+    let result = sys::compute_token_logprobs(logits, sampled_token.0, top_logprobs);
+    logprob_result(result.status)?;
+    Ok(TokenLogprobs {
+        token: Token(result.token),
+        logprob: result.logprob,
+        top: result
+            .top
+            .into_iter()
+            .map(|entry| TokenLogprob { token: Token(entry.token), logprob: entry.logprob })
+            .collect(),
+    })
+}
+
+fn logprob_result(status: sys::LogprobStatus) -> Result<(), LogprobError> {
+    use sys::LogprobStatus as S;
+    Err(match status {
+        S::Ok => return Ok(()),
+        S::EmptyLogits => LogprobError::EmptyLogits,
+        S::TokenOutOfRange => LogprobError::TokenOutOfRange,
+        S::TopCountTooLarge => LogprobError::TopCountTooLarge,
+        S::NonFiniteLogits => LogprobError::NonFiniteLogits,
+        S::AllocationFailed => LogprobError::AllocationFailed,
+        _ => LogprobError::Internal,
+    })
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Hash, thiserror::Error)]
 pub enum RuntimeError {
     #[error("model handle does not resolve")]
@@ -1357,6 +1427,51 @@ mod tests {
         let reranker = WorkloadInfo { kind: WorkloadKind::Rerank, classifier_outputs: 1, ..zero_width };
         let error = embed_batch_of(reranker, &[&[Token(1)]]).unwrap_err();
         assert_eq!(error, WorkloadError::UnsupportedWorkload);
+    }
+
+    #[test]
+    fn compute_token_logprobs_valid_and_top_k_ordering() {
+        let logits = [1.0f32, 3.0, 3.0, 2.0, f32::NEG_INFINITY];
+        let res = compute_token_logprobs(&logits, Token(3), 4).unwrap();
+        assert_eq!(res.token, Token(3));
+
+        // Double reference: max = 3.0, sum_exp = exp(-2) + 1 + 1 + exp(-1) + 0
+        let max = 3.0f64;
+        let lse = max + logits.iter().map(|&x| (f64::from(x) - max).exp()).sum::<f64>().ln();
+        let expected_sampled = (2.0f64 - lse) as f32;
+        assert!((res.logprob - expected_sampled).abs() < 1e-5);
+
+        assert_eq!(res.top.len(), 4);
+        // Ties (tokens 1 and 2 at 3.0) preserve smaller token id first.
+        assert_eq!(res.top[0].token, Token(1));
+        assert_eq!(res.top[1].token, Token(2));
+        assert_eq!(res.top[2].token, Token(3));
+        assert_eq!(res.top[3].token, Token(0));
+        assert!(res.top[0].logprob >= res.top[2].logprob);
+        assert!(res.top[2].logprob >= res.top[3].logprob);
+
+        let zero_top = compute_token_logprobs(&logits, Token(4), 0).unwrap();
+        assert_eq!(zero_top.logprob, f32::NEG_INFINITY);
+        assert!(zero_top.top.is_empty());
+    }
+
+    #[test]
+    fn compute_token_logprobs_rejections() {
+        assert_eq!(compute_token_logprobs(&[], Token(0), 0), Err(LogprobError::EmptyLogits));
+
+        let logits = [0.0f32, 1.0, 2.0];
+        assert_eq!(compute_token_logprobs(&logits, Token(-1), 0), Err(LogprobError::TokenOutOfRange));
+        assert_eq!(compute_token_logprobs(&logits, Token(3), 0), Err(LogprobError::TokenOutOfRange));
+        assert_eq!(
+            compute_token_logprobs(&logits, Token(0), MAX_TOP_LOGPROBS + 1),
+            Err(LogprobError::TopCountTooLarge)
+        );
+        assert_eq!(compute_token_logprobs(&[0.0f32, f32::NAN], Token(0), 0), Err(LogprobError::NonFiniteLogits));
+        assert_eq!(compute_token_logprobs(&[0.0f32, f32::INFINITY], Token(0), 0), Err(LogprobError::NonFiniteLogits));
+        assert_eq!(
+            compute_token_logprobs(&[f32::NEG_INFINITY, f32::NEG_INFINITY], Token(0), 0),
+            Err(LogprobError::NonFiniteLogits)
+        );
     }
 
     #[test]

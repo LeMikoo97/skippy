@@ -22,6 +22,7 @@
 #include "llama/causal_readout.h"
 #include "llama/model_inventory.h"
 #include "llama/stage_chain.h"
+#include "logprobs.h"
 #include "normalize.h"
 #include "rerank.h"
 #include "runtime.h"
@@ -44,10 +45,13 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <optional>
+#include <random>
 #include <span>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -1956,6 +1960,234 @@ void verify_rollback_api(benchmark::State& state) {
 
 BENCHMARK(verify_rollback_ffi)->Name("verify_rollback/FFI")->UseRealTime();
 BENCHMARK(verify_rollback_api)->Name("verify_rollback/API")->UseRealTime();
+
+namespace {
+
+// ---------------------------------------------------------------------------
+// Per-token logprobs: legacy 2-pass scalar loop (.deps/llama.cpp/src/skippy/
+// logprobs.cpp:36-70) versus skippy::compute_token_logprobs (tiled log_sum_exp
+// + single-pass bounded top-K insertion), on 248,320-vocab logits and (when
+// SKIPPY_BENCH_MODEL is set) real decoded model logits with top_logprobs = 20.
+// ---------------------------------------------------------------------------
+
+SKIPPY_NOINLINE bool token_logprobs_legacy(std::span<const float> logits, skippy::Token token,
+                                           std::uint32_t top_logprobs,
+                                           skippy::TokenLogprobs& entry) noexcept {
+    const auto n_vocab = static_cast<std::int32_t>(logits.size());
+    const auto token_id = std::to_underlying(token);
+    if (n_vocab <= 0 || token_id < 0 || token_id >= n_vocab) return false;
+
+    float max_logit = -std::numeric_limits<float>::infinity();
+    for (std::int32_t v = 0; v < n_vocab; ++v) {
+        max_logit = std::max(max_logit, logits[static_cast<std::size_t>(v)]);
+    }
+    double sum_exp = 0.0;
+    for (std::int32_t v = 0; v < n_vocab; ++v) {
+        sum_exp += std::exp(static_cast<double>(logits[static_cast<std::size_t>(v)] - max_logit));
+    }
+    if (!std::isfinite(max_logit) || !(sum_exp > 0.0) || !std::isfinite(sum_exp)) return false;
+
+    const double log_sum_exp = static_cast<double>(max_logit) + std::log(sum_exp);
+    entry.token = token;
+    entry.logprob = static_cast<float>(
+        static_cast<double>(logits[static_cast<std::size_t>(token_id)]) - log_sum_exp);
+
+    const std::uint32_t wanted = std::min(top_logprobs, skippy::kMaxTopLogprobs);
+    std::uint32_t count = 0;
+    for (std::int32_t v = 0; v < n_vocab && wanted > 0; ++v) {
+        const float logit = logits[static_cast<std::size_t>(v)];
+        if (count == wanted &&
+            logit <=
+                logits[static_cast<std::size_t>(std::to_underlying(entry.top[count - 1].token))]) {
+            continue;
+        }
+        std::uint32_t at = count < wanted ? count++ : wanted - 1;
+        while (at > 0 &&
+               logits[static_cast<std::size_t>(std::to_underlying(entry.top[at - 1].token))] <
+                   logit) {
+            entry.top[at] = entry.top[at - 1];
+            --at;
+        }
+        entry.top[at].token = skippy::Token{v};
+    }
+    for (std::uint32_t i = 0; i < count; ++i) {
+        const auto id = static_cast<std::size_t>(std::to_underlying(entry.top[i].token));
+        entry.top[i].logprob = static_cast<float>(static_cast<double>(logits[id]) - log_sum_exp);
+    }
+    entry.top_count = count;
+    return true;
+}
+
+bool token_logprobs_agree(const skippy::TokenLogprobs& legacy,
+                          const skippy::TokenLogprobs& facade) noexcept {
+    constexpr float kTolerance = 1e-5F;
+    if (legacy.token != facade.token || legacy.top_count == 0 ||
+        legacy.top_count != facade.top_count) {
+        return false;
+    }
+    if (std::abs(legacy.logprob - facade.logprob) >= kTolerance) return false;
+    for (std::uint32_t i = 0; i < legacy.top_count; ++i) {
+        if (legacy.top[i].token != facade.top[i].token) return false;
+        if (std::abs(legacy.top[i].logprob - facade.top[i].logprob) >= kTolerance) return false;
+    }
+    return true;
+}
+
+std::span<const float> synthetic_token_logprob_logits() {
+    constexpr std::size_t kVocab = 248320;
+    static const std::vector<float> row = [] {
+        std::vector<float> values(kVocab, 0.0F);
+        std::mt19937 generator(42);
+        std::normal_distribution<float> normal(0.0F, 2.0F);
+        std::ranges::generate(values, [&] { return normal(generator); });
+        return values;
+    }();
+    return row;
+}
+
+void run_token_logprobs_pair(benchmark::State& state, std::span<const float> logits, bool use_ffi) {
+    const auto top_count = skippy::TopLogprobCount::make(skippy::kMaxTopLogprobs);
+    if (!top_count) {
+        state.SkipWithError("TopLogprobCount::make failed");
+        return;
+    }
+    constexpr skippy::Token kSampled{0};
+    skippy::TokenLogprobs legacy_check{};
+    const auto api_check = skippy::compute_token_logprobs(logits, kSampled, *top_count);
+    if (!token_logprobs_legacy(logits, kSampled, skippy::kMaxTopLogprobs, legacy_check) ||
+        !api_check || !token_logprobs_agree(legacy_check, *api_check)) {
+        state.SkipWithError("token_logprobs sides disagree before timed loop");
+        return;
+    }
+
+    skippy::TokenLogprobs result{};
+    if (use_ffi) {
+        for (auto _ : state) {
+            if (!token_logprobs_legacy(logits, kSampled, skippy::kMaxTopLogprobs, result)) {
+                state.SkipWithError("legacy token_logprobs failed");
+                return;
+            }
+            benchmark::DoNotOptimize(result);
+        }
+    } else {
+        for (auto _ : state) {
+            const auto computed = skippy::compute_token_logprobs(logits, kSampled, *top_count);
+            if (!computed) {
+                state.SkipWithError("compute_token_logprobs failed");
+                return;
+            }
+            result = *computed;
+            benchmark::DoNotOptimize(result);
+        }
+    }
+
+    if (!token_logprobs_agree(legacy_check, result)) {
+        state.SkipWithError("token_logprobs diverged during the run");
+        return;
+    }
+    state.SetItemsProcessed(state.iterations() * static_cast<std::int64_t>(logits.size()));
+    state.SetLabel(std::to_string(logits.size()) + " vocab, top " +
+                   std::to_string(skippy::kMaxTopLogprobs));
+}
+
+void token_logprobs_ffi(benchmark::State& state) {
+    run_token_logprobs_pair(state, synthetic_token_logprob_logits(), true);
+}
+
+void token_logprobs_api(benchmark::State& state) {
+    run_token_logprobs_pair(state, synthetic_token_logprob_logits(), false);
+}
+
+bool load_real_model_logits(const char* path, std::vector<float>& logits, std::string& error) {
+    llama_model_params mparams = llama_model_default_params();
+    mparams.n_gpu_layers = 999;
+    llama_model* model = llama_model_load_from_file(path, mparams);
+    if (model == nullptr) {
+        error = "llama_model_load_from_file failed";
+        return false;
+    }
+    llama_context_params cparams = llama_context_default_params();
+    cparams.n_ctx = 64;
+    cparams.n_batch = 64;
+    cparams.n_ubatch = 64;
+    llama_context* ctx = llama_init_from_model(model, cparams);
+    if (ctx == nullptr) {
+        llama_model_free(model);
+        error = "llama_init_from_model failed";
+        return false;
+    }
+    const llama_vocab* vocab = llama_model_get_vocab(model);
+    const std::int32_t n_vocab = llama_vocab_n_tokens(vocab);
+    llama_token bos = llama_vocab_bos(vocab);
+    if (bos < 0 || bos >= n_vocab) bos = 0;
+
+#ifdef __clang__
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+#elifdef __GNUC__
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wdeprecated-declarations"
+#endif
+    const llama_batch batch = llama_batch_get_one(&bos, 1);
+    const std::int32_t rc = llama_decode(ctx, batch);
+#ifdef __clang__
+#pragma clang diagnostic pop
+#elifdef __GNUC__
+#pragma GCC diagnostic pop
+#endif
+    if (rc != 0) {
+        llama_free(ctx);
+        llama_model_free(model);
+        error = "llama_decode failed";
+        return false;
+    }
+    const float* raw = llama_get_logits_ith(ctx, 0);
+    if (raw == nullptr || n_vocab <= 0) {
+        llama_free(ctx);
+        llama_model_free(model);
+        error = "llama_get_logits_ith returned null";
+        return false;
+    }
+    logits.assign(raw, raw + static_cast<std::size_t>(n_vocab));
+    llama_free(ctx);
+    llama_model_free(model);
+    return true;
+}
+
+void token_logprobs_model_body(benchmark::State& state, bool use_ffi) {
+    const char* path = std::getenv("SKIPPY_BENCH_MODEL");
+    if (path == nullptr || *path == '\0') {
+        state.SkipWithError("SKIPPY_BENCH_MODEL is not set");
+        return;
+    }
+    static std::string cached_path;
+    static std::vector<float> cached_logits;
+    static std::string cached_error;
+    if (cached_path != path) {
+        cached_path = path;
+        cached_logits.clear();
+        cached_error.clear();
+        if (!load_real_model_logits(path, cached_logits, cached_error)) {
+            cached_logits.clear();
+        }
+    }
+    if (cached_logits.empty()) {
+        state.SkipWithError(cached_error.empty() ? "failed to decode real model logits"
+                                                 : cached_error.c_str());
+        return;
+    }
+    run_token_logprobs_pair(state, cached_logits, use_ffi);
+}
+
+void token_logprobs_model_ffi(benchmark::State& state) { token_logprobs_model_body(state, true); }
+void token_logprobs_model_api(benchmark::State& state) { token_logprobs_model_body(state, false); }
+
+} // namespace
+
+BENCHMARK(token_logprobs_ffi)->Name("token_logprobs/FFI");
+BENCHMARK(token_logprobs_api)->Name("token_logprobs/API");
+BENCHMARK(token_logprobs_model_ffi)->Name("token_logprobs_model/FFI");
+BENCHMARK(token_logprobs_model_api)->Name("token_logprobs_model/API");
 
 // Our own main so a missing model is one line on stderr, and the llama-free
 // benchmarks still run: BatchBuild and Normalize need no GGUF.

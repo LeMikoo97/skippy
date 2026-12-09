@@ -411,6 +411,36 @@ pub mod ffi {
         error: String,
     }
 
+    /// `skippy::LogprobError` plus `Ok`, `AllocationFailed`, and `InternalError`.
+    #[repr(u8)]
+    #[derive(Debug, Hash)]
+    enum LogprobStatus {
+        Ok,
+        EmptyLogits,
+        TokenOutOfRange,
+        TopCountTooLarge,
+        NonFiniteLogits,
+        AllocationFailed,
+        InternalError,
+    }
+
+    /// One alternative token and its log probability.
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    struct TokenLogprobEntry {
+        token: i32,
+        logprob: f32,
+    }
+
+    /// Per-token log probabilities over one raw logits row.
+    #[derive(Debug, Clone)]
+    struct TokenLogprobsResult {
+        status: LogprobStatus,
+        token: i32,
+        logprob: f32,
+        top: Vec<TokenLogprobEntry>,
+        error: String,
+    }
+
     unsafe extern "C++" {
         include!("skippy-sys/cpp/bridge.h");
 
@@ -569,6 +599,10 @@ pub mod ffi {
 
         /// Enumerates ggml backend devices available to the native runtime.
         fn backend_devices() -> BackendDevicesResult;
+
+        /// Computes `log P(sampled_token)` and up to `top_logprobs` (0..=20)
+        /// alternatives over one raw vocabulary `logits` row. Pure `skippy_core`.
+        fn compute_token_logprobs(logits: &[f32], sampled_token: i32, top_logprobs: u32) -> TokenLogprobsResult;
     }
 
     // The cancellation poll `transcribe` calls back into. cxx turns the one
