@@ -238,7 +238,31 @@ have your context, and this file is the only thing that survives it.
 - Rust consumers link one static facade/llama/ggml closure. Build-script rpaths
   do not propagate to external executables; keep static linkage and its system
   dependencies complete. Never co-link this closure with the production dynamic
-  llama runtime before a separately reviewed cutover.
+  llama runtime outside the reviewed seam: the two `skippy-sys` Cargo features
+  behind the root workspace's `skippy-runtime -> skippy` dependency (design,
+  evidence and the open items: `cards/R1b-redesign-dynamic-native-runtime.md`).
+  - `shared-stage-closure` compiles `skippy_core` + `skippy_llama` against the
+    prepared llama.cpp headers (`-DSKIPPY_PREBUILT_LLAMA=ON`, no
+    `add_subdirectory`) and links only those two archives plus Accelerate. The
+    llama.cpp/ggml archives come from the one closure `skippy-ffi` links
+    (`crates/skippy-ffi/build/native_link.rs`), so a process hosting both
+    crates registers each ggml backend once. rustc hands the linker
+    `skippy_sys`'s rlib before `skippy_ffi`'s because `crates/skippy-runtime/src/lib.rs`
+    resolves `skippy_ffi` before `skippy`; keep that order, since a single-pass
+    linker (GNU ld) needs the dependent first.
+  - `dynamic-loader` links no llama.cpp at all. `skippy-api-rs/skippy-sys/cpp/dynamic_stubs.cpp` defines
+    every entry point `libskippy_llama.a` leaves undefined (its table is
+    `nm -u libskippy_llama.a | grep -E '_?(ggml_|llama_|skippy_)'`, 61 today) as
+    an `extern "C"` stub behind an `std::atomic` function pointer, and
+    `skippy_runtime::load_native_runtime_librar*` binds them right after
+    skippy-ffi loads a bundle (`skippy_ffi::lookup_loaded_symbol`), failing the
+    load when the bundle lacks one. An unbound stub names itself on stderr and
+    aborts; it never calls through null. A build without a prepared llama.cpp
+    checkout (`git archive`, `scripts/embedding-consumer.py`) compiles the
+    bridge with `SKIPPY_SYS_CORE_ONLY` (core only, every workload a typed
+    failure) instead of failing. When Cargo unifies both features,
+    `dynamic-loader` wins. Adding a `skippy_llama` call to a new llama.cpp or
+    skippy entry point means adding its row to that table.
 
 ## Never modify llama.cpp from here
 

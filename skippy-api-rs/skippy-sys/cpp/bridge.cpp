@@ -1,8 +1,181 @@
 #include "skippy-sys/cpp/bridge.h"
 
-#include "llama/stage_chain.h"
-
 #include "skippy-sys/src/lib.rs.h"
+
+#include <cstdint>
+#include <memory>
+
+#if defined(SKIPPY_SYS_CORE_ONLY)
+
+// skippy-sys built without a llama.cpp checkout (build.rs: `dynamic-loader` with
+// no prepared headers). skippy_core is linked and the Bridge exists, so the Rust
+// facade constructs; every workload answers with a typed failure carrying
+// kCoreOnly instead of a link error or a null dereference.
+
+namespace skippy::ffi {
+
+namespace {
+
+constexpr const char* kCoreOnly = "skippy-sys was built without llama.cpp headers "
+                                  "(SKIPPY_SYS_CORE_ONLY): the llama backend is unavailable";
+
+} // namespace
+
+struct Bridge::Impl {};
+
+Bridge::Bridge() : impl_(std::make_unique<Impl>()) {}
+Bridge::~Bridge() = default;
+
+std::unique_ptr<Bridge> new_bridge() noexcept {
+    try {
+        return std::make_unique<Bridge>();
+    } catch (...) {
+        return nullptr;
+    }
+}
+
+ModelResult Bridge::load_model(rust::Str /*path*/) noexcept {
+    return {.status = RuntimeStatus::LoadFailed,
+            .model = nullptr,
+            .error = rust::String::lossy(kCoreOnly)};
+}
+
+PlanStagesResult Bridge::plan_stages(rust::Str /*path*/,
+                                     std::uint32_t /*stage_count*/) const noexcept {
+    return {.ok = false, .error = rust::String::lossy(kCoreOnly), .stages = {}};
+}
+
+StagedModelResult Bridge::load_staged_model(rust::Str /*path*/, std::uint32_t /*stages*/,
+                                            std::uint32_t /*index*/) noexcept {
+    return {.ok = false, .error = rust::String::lossy(kCoreOnly), .model = nullptr};
+}
+
+StagedModelResult Bridge::load_staged_model_host_experts(rust::Str /*path*/,
+                                                         std::uint32_t /*stages*/,
+                                                         std::uint32_t /*index*/,
+                                                         std::int32_t /*host_start*/,
+                                                         std::int32_t /*host_end*/) noexcept {
+    return {.ok = false, .error = rust::String::lossy(kCoreOnly), .model = nullptr};
+}
+
+StagedModelResult Bridge::load_staged_model_verify_rollback(rust::Str /*path*/,
+                                                            std::uint32_t /*stages*/,
+                                                            std::uint32_t /*index*/,
+                                                            std::uint32_t /*rollback*/) noexcept {
+    return {.ok = false, .error = rust::String::lossy(kCoreOnly), .model = nullptr};
+}
+
+StagedSessionResult Bridge::create_staged_session(const StagedModel& /*model*/) noexcept {
+    return {.ok = false, .error = rust::String::lossy(kCoreOnly), .session = nullptr};
+}
+
+StagedEmbedResult Bridge::staged_embed(StagedSession& /*session*/,
+                                       rust::Slice<const std::int32_t> /*tokens*/,
+                                       rust::Slice<float> /*output*/) noexcept {
+    return {.ok = false, .error = rust::String::lossy(kCoreOnly), .dimensions = 0};
+}
+
+ReadoutResult Bridge::staged_readout(StagedSession& /*session*/,
+                                     rust::Slice<const std::int32_t> /*tokens*/,
+                                     rust::Slice<const std::int32_t> /*selected*/) noexcept {
+    return {.ok = false, .error = rust::String::lossy(kCoreOnly), .status = 0, .scores = {}};
+}
+
+std::int32_t Bridge::staged_batch_width(const StagedSession& /*session*/) const noexcept {
+    return 0;
+}
+
+ChainResult Bridge::open_chain(rust::Str /*path*/,
+                               rust::Slice<const std::int32_t> /*ranges*/) noexcept {
+    return {.ok = false,
+            .error = rust::String::lossy(kCoreOnly),
+            .chain = std::make_unique<StageChainHandle>()};
+}
+
+ChainRunResult Bridge::run_chain(StageChainHandle& /*chain*/,
+                                 rust::Slice<const std::int32_t> /*tokens*/) noexcept {
+    return {.ok = false, .error = rust::String::lossy(kCoreOnly), .has_frame = false, .frame = {}};
+}
+
+ModelFamily Bridge::model_family(rust::Str /*path*/) const noexcept { return ModelFamily::Unknown; }
+
+ChainValidation Bridge::validate_chain(rust::Str /*path*/,
+                                       std::uint32_t /*stage_count*/) const noexcept {
+    return {.ok = false, .error = rust::String::lossy(kCoreOnly)};
+}
+
+RuntimeStatus Bridge::unload_model(Model& /*model*/) noexcept {
+    return RuntimeStatus::InvalidModel;
+}
+
+SessionResult Bridge::create_session(const Model& /*model*/, SessionConfig /*config*/) noexcept {
+    return {.status = RuntimeStatus::InvalidModel, .session = nullptr};
+}
+
+RuntimeStatus Bridge::release_session(Session& /*session*/) noexcept {
+    return RuntimeStatus::InvalidSession;
+}
+
+WorkloadResult Bridge::workload(const Session& /*session*/) const noexcept {
+    return {.status = RuntimeStatus::InvalidSession, .info = {}};
+}
+
+WorkloadStatus Bridge::tokenize(const Session& /*session*/, rust::Str /*text*/,
+                                rust::Vec<std::int32_t>& /*tokens*/) noexcept {
+    return WorkloadStatus::UnsupportedWorkload;
+}
+
+EmbedResult Bridge::embed(const Session& /*session*/, rust::Slice<const std::int32_t> /*tokens*/,
+                          rust::Slice<float> /*output*/) noexcept {
+    return {.status = WorkloadStatus::UnsupportedWorkload,
+            .dimensions = 0,
+            .error = rust::String::lossy(kCoreOnly)};
+}
+
+EmbedResult Bridge::embed_batch(const Session& /*session*/,
+                                rust::Slice<const std::int32_t> /*tokens*/,
+                                rust::Slice<const std::uint32_t> /*lengths*/,
+                                rust::Slice<float> /*output*/) noexcept {
+    return {.status = WorkloadStatus::UnsupportedWorkload,
+            .dimensions = 0,
+            .error = rust::String::lossy(kCoreOnly)};
+}
+
+RerankResult Bridge::rerank(const Session& /*session*/, rust::Str /*query*/,
+                            rust::Str /*document*/) noexcept {
+    return {.status = WorkloadStatus::UnsupportedWorkload,
+            .score = 0.0F,
+            .token_count = 0,
+            .error = rust::String::lossy(kCoreOnly)};
+}
+
+RerankBatchResult Bridge::rerank_batch(const Session& /*session*/, rust::Str /*query*/,
+                                       rust::Slice<const rust::Str> /*documents*/,
+                                       rust::Slice<float> /*scores*/) noexcept {
+    return {.status = WorkloadStatus::UnsupportedWorkload, .error = rust::String::lossy(kCoreOnly)};
+}
+
+EncodeResult Bridge::encode(const Session& /*session*/,
+                            rust::Slice<const std::int32_t> /*tokens*/) noexcept {
+    return {.status = WorkloadStatus::UnsupportedWorkload,
+            .decoder_start = -1,
+            .error = rust::String::lossy(kCoreOnly)};
+}
+
+// Nothing to bind: this build puts no llama.cpp entry point behind a pointer.
+extern "C" bool skippy_sys_bind_dynamic_symbols(const void* (* /*lookup*/)(const char*,
+                                                                           const void*),
+                                                const void* /*ctx*/) noexcept {
+    return true;
+}
+
+extern "C" bool skippy_sys_dynamic_whisper_available() noexcept { return false; }
+
+} // namespace skippy::ffi
+
+#else // !SKIPPY_SYS_CORE_ONLY
+
+#include "llama/stage_chain.h"
 
 #include "embed.h"
 #include "encode.h"
@@ -931,3 +1104,5 @@ ChainRunResult Bridge::run_chain(StageChainHandle& chain,
 }
 
 } // namespace skippy::ffi
+
+#endif // SKIPPY_SYS_CORE_ONLY

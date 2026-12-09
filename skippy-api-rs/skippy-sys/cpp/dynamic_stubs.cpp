@@ -1,0 +1,249 @@
+// The function-pointer seam between skippy_llama and a llama.cpp loaded after
+// the process starts (skippy-sys feature `dynamic-loader`).
+//
+// skippy_llama is compiled against the prepared llama.cpp headers but links
+// none of llama.cpp. Every entry point it calls is defined here instead, as an
+// extern "C" stub that forwards through an atomic function pointer.
+// skippy_sys_bind_dynamic_symbols fills the pointers from the libraries
+// skippy-ffi loaded; a call before that prints the symbol's name and aborts,
+// so an unbound entry point never jumps through null. There is no mutex: the
+// table is written once under release and read under acquire.
+//
+// The headers are included, so a stub whose signature drifts from the
+// declaration skippy_llama was compiled against fails to build. The table is
+// exactly the undefined C surface of libskippy_llama.a:
+//   nm -u libskippy_llama.a | awk '{print $NF}' | grep -E '^_?(ggml_|llama_|skippy_)'
+
+#include "ggml.h"
+#include "llama.h"
+
+#include "skippy/common.h"
+#include "skippy/execution.h"
+#include "skippy/runtime.h"
+#include "skippy/stage_plan.h"
+#include "skippy/workloads.h"
+
+#include <atomic>
+#include <cstddef>
+#include <cstdio>
+#include <cstdlib>
+
+namespace {
+
+// name, return type, parameter list, argument list: one row per entry point
+// skippy_llama references, by declaring header then name.
+#define SKIPPY_SYS_ENTRY_POINTS(X)                                                                 \
+    /* ggml.h */                                                                                   \
+    X(ggml_blck_size, int64_t, (enum ggml_type type), (type))                                      \
+    X(ggml_type_size, size_t, (enum ggml_type type), (type))                                       \
+    /* llama.h */                                                                                  \
+    X(llama_backend_init, void, (void), ())                                                        \
+    X(llama_batch_free, void, (struct llama_batch batch), (batch))                                 \
+    X(llama_batch_init, struct llama_batch, (int32_t n_tokens, int32_t embd, int32_t n_seq_max),   \
+      (n_tokens, embd, n_seq_max))                                                                 \
+    X(llama_context_default_params, struct llama_context_params, (void), ())                       \
+    X(llama_decode, int32_t, (struct llama_context * ctx, struct llama_batch batch), (ctx, batch)) \
+    X(llama_encode, int32_t, (struct llama_context * ctx, struct llama_batch batch), (ctx, batch)) \
+    X(llama_free, void, (struct llama_context * ctx), (ctx))                                       \
+    X(llama_get_embeddings_ith, float*, (struct llama_context * ctx, int32_t i), (ctx, i))         \
+    X(llama_get_embeddings_seq, float*, (struct llama_context * ctx, llama_seq_id seq_id),         \
+      (ctx, seq_id))                                                                               \
+    X(llama_get_memory, llama_memory_t, (const struct llama_context* ctx), (ctx))                  \
+    X(llama_init_from_model, struct llama_context*,                                                \
+      (struct llama_model * model, struct llama_context_params params), (model, params))           \
+    X(llama_memory_clear, void, (llama_memory_t mem, bool data), (mem, data))                      \
+    X(llama_model_chat_template, const char*, (const struct llama_model* model, const char* name), \
+      (model, name))                                                                               \
+    X(llama_model_decoder_start_token, llama_token, (const struct llama_model* model), (model))    \
+    X(llama_model_default_params, struct llama_model_params, (void), ())                           \
+    X(llama_model_free, void, (struct llama_model * model), (model))                               \
+    X(llama_model_get_vocab, const struct llama_vocab*, (const struct llama_model* model),         \
+      (model))                                                                                     \
+    X(llama_model_has_decoder, bool, (const struct llama_model* model), (model))                   \
+    X(llama_model_has_encoder, bool, (const struct llama_model* model), (model))                   \
+    X(llama_model_load_from_file, struct llama_model*,                                             \
+      (const char* path_model, struct llama_model_params params), (path_model, params))            \
+    X(llama_model_meta_val_str, int32_t,                                                           \
+      (const struct llama_model* model, const char* key, char* buf, size_t buf_size),              \
+      (model, key, buf, buf_size))                                                                 \
+    X(llama_model_n_cls_out, uint32_t, (const struct llama_model* model), (model))                 \
+    X(llama_model_n_embd_out, int32_t, (const struct llama_model* model), (model))                 \
+    X(llama_n_batch, uint32_t, (const struct llama_context* ctx), (ctx))                           \
+    X(llama_n_ctx, uint32_t, (const struct llama_context* ctx), (ctx))                             \
+    X(llama_n_seq_max, uint32_t, (const struct llama_context* ctx), (ctx))                         \
+    X(llama_n_ubatch, uint32_t, (const struct llama_context* ctx), (ctx))                          \
+    X(llama_pooling_type, enum llama_pooling_type, (const struct llama_context* ctx), (ctx))       \
+    X(llama_synchronize, void, (struct llama_context * ctx), (ctx))                                \
+    X(llama_token_to_piece, int32_t,                                                               \
+      (const struct llama_vocab* vocab, llama_token token, char* buf, int32_t length,              \
+       int32_t lstrip, bool special),                                                              \
+      (vocab, token, buf, length, lstrip, special))                                                \
+    X(llama_tokenize, int32_t,                                                                     \
+      (const struct llama_vocab* vocab, const char* text, int32_t text_len, llama_token* tokens,   \
+       int32_t n_tokens_max, bool add_special, bool parse_special),                                \
+      (vocab, text, text_len, tokens, n_tokens_max, add_special, parse_special))                   \
+    X(llama_vocab_bos, llama_token, (const struct llama_vocab* vocab), (vocab))                    \
+    X(llama_vocab_eos, llama_token, (const struct llama_vocab* vocab), (vocab))                    \
+    X(llama_vocab_get_add_eos, bool, (const struct llama_vocab* vocab), (vocab))                   \
+    X(llama_vocab_get_add_sep, bool, (const struct llama_vocab* vocab), (vocab))                   \
+    X(llama_vocab_sep, llama_token, (const struct llama_vocab* vocab), (vocab))                    \
+    /* skippy/common.h */                                                                          \
+    X(skippy_error_free, void, (struct skippy_error * error), (error))                             \
+    /* skippy/execution.h */                                                                       \
+    X(skippy_iteration_batch_sampled, enum skippy_status,                                          \
+      (const struct skippy_iteration_request* requests, size_t request_count,                      \
+       struct skippy_activation_desc* output_descs, void* const* output_payloads,                  \
+       const size_t* output_payload_capacities, size_t* out_output_payload_bytes,                  \
+       size_t* out_sampled_request_indexes, llama_token* out_predicted_tokens,                     \
+       size_t sampled_output_capacity, size_t* out_sampled_output_count,                           \
+       struct skippy_error** out_error),                                                           \
+      (requests, request_count, output_descs, output_payloads, output_payload_capacities,          \
+       out_output_payload_bytes, out_sampled_request_indexes, out_predicted_tokens,                \
+       sampled_output_capacity, out_sampled_output_count, out_error))                              \
+    X(skippy_model_supports_causal_readout, bool, (const struct skippy_model* model), (model))     \
+    X(skippy_prefill_chunk_frame, enum skippy_status,                                              \
+      (struct skippy_session * session, const llama_token* token_ids, size_t token_count,          \
+       const struct skippy_activation_desc* input_desc, const void* input_payload,                 \
+       struct skippy_activation_desc* output_desc, void* output_payload,                           \
+       size_t output_payload_capacity, size_t* out_output_payload_bytes,                           \
+       struct skippy_error** out_error),                                                           \
+      (session, token_ids, token_count, input_desc, input_payload, output_desc, output_payload,    \
+       output_payload_capacity, out_output_payload_bytes, out_error))                              \
+    /* skippy/runtime.h */                                                                         \
+    X(skippy_model_free, enum skippy_status,                                                       \
+      (struct skippy_model * model, struct skippy_error * *out_error), (model, out_error))         \
+    X(skippy_model_open, enum skippy_status,                                                       \
+      (const char* path, const struct skippy_runtime_config* config,                               \
+       struct skippy_model** out_model, struct skippy_error** out_error),                          \
+      (path, config, out_model, out_error))                                                        \
+    X(skippy_runtime_config_default, struct skippy_runtime_config, (void), ())                     \
+    X(skippy_session_batch_size, int32_t, (const struct skippy_session* session), (session))       \
+    X(skippy_session_create, enum skippy_status,                                                   \
+      (struct skippy_model * model, struct skippy_session * *out_session,                          \
+       struct skippy_error * *out_error),                                                          \
+      (model, out_session, out_error))                                                             \
+    X(skippy_session_free, enum skippy_status,                                                     \
+      (struct skippy_session * session, struct skippy_error * *out_error), (session, out_error))   \
+    X(skippy_session_reset, enum skippy_status,                                                    \
+      (struct skippy_session * session, struct skippy_error * *out_error), (session, out_error))   \
+    /* skippy/stage_plan.h */                                                                      \
+    X(skippy_stage_plan_describe_v1, enum skippy_status,                                           \
+      (const struct skippy_stage_plan* plan, struct skippy_stage_plan_desc_v1* out_desc,           \
+       struct skippy_error** out_error),                                                           \
+      (plan, out_desc, out_error))                                                                 \
+    X(skippy_stage_plan_free, void, (struct skippy_stage_plan * plan), (plan))                     \
+    X(skippy_stage_plan_profile_at_v1, enum skippy_status,                                         \
+      (const struct skippy_stage_plan* plan, size_t index,                                         \
+       struct skippy_stage_plan_profile_desc_v1* out_desc, struct skippy_error** out_error),       \
+      (plan, index, out_desc, out_error))                                                          \
+    X(skippy_stage_plan_resident_tensor_at_v1, enum skippy_status,                                 \
+      (const struct skippy_stage_plan* plan, size_t index,                                         \
+       struct skippy_stage_plan_value_desc_v1* out_desc, struct skippy_error** out_error),         \
+      (plan, index, out_desc, out_error))                                                          \
+    X(skippy_stage_plan_state_at_v1, enum skippy_status,                                           \
+      (const struct skippy_stage_plan* plan, size_t profile_index, size_t index,                   \
+       struct skippy_stage_plan_state_desc_v1* out_desc, struct skippy_error** out_error),         \
+      (plan, profile_index, index, out_desc, out_error))                                           \
+    X(skippy_stage_plan_string_v1, enum skippy_status,                                             \
+      (const struct skippy_stage_plan* plan, struct skippy_stage_plan_string_ref_v1 reference,     \
+       const char** out_data, size_t* out_length, struct skippy_error** out_error),                \
+      (plan, reference, out_data, out_length, out_error))                                          \
+    X(skippy_stage_plan_validate_chain_v1, enum skippy_status,                                     \
+      (const struct skippy_stage_plan* const* plans, size_t plan_count,                            \
+       struct skippy_error** out_error),                                                           \
+      (plans, plan_count, out_error))                                                              \
+    X(skippy_stage_plan_value_at_v1, enum skippy_status,                                           \
+      (const struct skippy_stage_plan* plan, size_t profile_index,                                 \
+       enum skippy_stage_plan_value_kind kind, size_t index,                                       \
+       struct skippy_stage_plan_value_desc_v1* out_desc, struct skippy_error** out_error),         \
+      (plan, profile_index, kind, index, out_desc, out_error))                                     \
+    X(skippy_stage_planner_create_v1, enum skippy_status,                                          \
+      (const struct skippy_stage_planner_config_v1* config,                                        \
+       struct skippy_stage_planner** out_planner, struct skippy_error** out_error),                \
+      (config, out_planner, out_error))                                                            \
+    X(skippy_stage_planner_free, void, (struct skippy_stage_planner * planner), (planner))         \
+    X(skippy_stage_planner_realize_v1, enum skippy_status,                                         \
+      (const struct skippy_stage_planner* planner, int32_t layer_start, int32_t layer_end,         \
+       struct skippy_stage_plan** out_plan, struct skippy_error** out_error),                      \
+      (planner, layer_start, layer_end, out_plan, out_error))                                      \
+    /* skippy/workloads.h */                                                                       \
+    X(skippy_session_embed, enum skippy_status,                                                    \
+      (struct skippy_session * session, const llama_token* token_ids, size_t token_count,          \
+       float* output, size_t output_capacity, size_t* out_dimensions,                              \
+       struct skippy_error** out_error),                                                           \
+      (session, token_ids, token_count, output, output_capacity, out_dimensions, out_error))
+
+#define SKIPPY_SYS_COUNT(name, result, parameters, arguments) +1
+constexpr std::size_t kEntryPointCount = 0 SKIPPY_SYS_ENTRY_POINTS(SKIPPY_SYS_COUNT);
+
+#define SKIPPY_SYS_TARGET(name, result, parameters, arguments)                                     \
+    using name##_fn = result(*) parameters;                                                        \
+    std::atomic<name##_fn> name##_target{nullptr};
+SKIPPY_SYS_ENTRY_POINTS(SKIPPY_SYS_TARGET)
+
+/// The one exit of a stub called before its entry point was bound. Never
+/// returns: a null function pointer is not something to call through.
+[[noreturn]] void abort_unbound(const char* name) noexcept {
+    std::fprintf(stderr,
+                 "skippy-sys: '%s' was called before the native runtime was bound; load a Skippy "
+                 "native runtime (skippy_ffi::load_native_runtime_libraries) first\n",
+                 name);
+    std::fflush(stderr);
+    std::abort();
+}
+
+#define SKIPPY_SYS_STUB(name, result, parameters, arguments)                                       \
+    extern "C" result name parameters {                                                            \
+        const name##_fn target = name##_target.load(std::memory_order_acquire);                    \
+        if (target == nullptr) {                                                                   \
+            abort_unbound(#name);                                                                  \
+        }                                                                                          \
+        return target arguments;                                                                   \
+    }
+
+} // namespace
+
+// At namespace scope: C linkage is external linkage, which an anonymous
+// namespace would take away.
+SKIPPY_SYS_ENTRY_POINTS(SKIPPY_SYS_STUB)
+
+extern "C" bool skippy_sys_bind_dynamic_symbols(const void* (*lookup)(const char* name,
+                                                                      const void* ctx),
+                                                const void* ctx) noexcept {
+    // Resolve everything first: every entry point binds or none does, so a
+    // partially bound table is never observable.
+#define SKIPPY_SYS_RESOLVE(name, result, parameters, arguments)                                    \
+    const name##_fn name##_resolved =                                                              \
+        reinterpret_cast<name##_fn>(const_cast<void*>(lookup(#name, ctx)));
+    SKIPPY_SYS_ENTRY_POINTS(SKIPPY_SYS_RESOLVE)
+
+    const char* missing[kEntryPointCount + 1] = {};
+    std::size_t missing_count = 0;
+#define SKIPPY_SYS_NOTE_MISSING(name, result, parameters, arguments)                               \
+    if (name##_resolved == nullptr) {                                                              \
+        missing[missing_count++] = #name;                                                          \
+    }
+    SKIPPY_SYS_ENTRY_POINTS(SKIPPY_SYS_NOTE_MISSING)
+    if (missing_count != 0) {
+        std::fputs("skippy-sys: the loaded native runtime is missing llama.cpp entry points "
+                   "skippy_api needs:",
+                   stderr);
+        for (const char* name : missing) {
+            if (name != nullptr) {
+                std::fprintf(stderr, " %s", name);
+            }
+        }
+        std::fputc('\n', stderr);
+        std::fflush(stderr);
+        return false;
+    }
+
+#define SKIPPY_SYS_STORE(name, result, parameters, arguments)                                      \
+    name##_target.store(name##_resolved, std::memory_order_release);
+    SKIPPY_SYS_ENTRY_POINTS(SKIPPY_SYS_STORE)
+    return true;
+}
+
+/// Whether the bound runtime exports the whisper entry points. The stub table
+/// has none yet, so there is nothing a runtime could provide.
+extern "C" bool skippy_sys_dynamic_whisper_available() noexcept { return false; }

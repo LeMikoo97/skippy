@@ -389,3 +389,51 @@ pub use ffi::*;
 
 /// The cxx version these bindings were generated with; `UniquePtr` lives here.
 pub use cxx;
+
+/// Binds the llama.cpp entry points `skippy_llama` calls to a runtime loaded
+/// after the process starts. Built by the `dynamic-loader` feature: the crate
+/// then links no llama.cpp, `cpp/dynamic_stubs.cpp` defines every entry point
+/// `skippy_llama` references behind an atomic function pointer, and
+/// [`dynamic::bind_dynamic_symbols`] fills them from the libraries the host
+/// loaded. A stub called before that prints its symbol and aborts, so nothing
+/// ever calls through a null pointer.
+#[cfg(feature = "dynamic-loader")]
+pub mod dynamic {
+    use std::ffi::{CStr, c_char, c_void};
+
+    /// Resolves a NUL-terminated native symbol name to the address of the
+    /// function it names, or null when the loaded runtime does not export it.
+    pub type Lookup = unsafe extern "C" fn(name: *const c_char, context: *const c_void) -> *const c_void;
+
+    unsafe extern "C" {
+        // Defined in cpp/dynamic_stubs.cpp, or in bridge.cpp for a build without
+        // llama.cpp headers: resolves every entry point first and binds none
+        // unless all of them resolve.
+        fn skippy_sys_bind_dynamic_symbols(lookup: Lookup, context: *const c_void) -> bool;
+        fn skippy_sys_dynamic_whisper_available() -> bool;
+    }
+
+    /// Binds every llama.cpp entry point `skippy_llama` calls to what `lookup`
+    /// resolves. Returns false, binding nothing, when any is missing; the
+    /// missing names are on stderr. A runtime that fails here was not built for
+    /// this `skippy_llama`, and the first call into it would otherwise abort.
+    pub fn bind_dynamic_symbols<L: FnMut(&CStr) -> *const c_void>(mut lookup: L) -> bool {
+        unsafe extern "C" fn trampoline<L: FnMut(&CStr) -> *const c_void>(
+            name: *const c_char,
+            context: *const c_void,
+        ) -> *const c_void {
+            // SAFETY: `context` is the `&mut lookup` bind_dynamic_symbols sends
+            // with this call and it lives for the whole call, exclusively; `name`
+            // is one of the NUL-terminated literals in the stub table.
+            unsafe { (*context.cast_mut().cast::<L>())(CStr::from_ptr(name)) }
+        }
+        // SAFETY: the trampoline reads `context` only as the `&mut lookup` sent with it.
+        unsafe { skippy_sys_bind_dynamic_symbols(trampoline::<L>, std::ptr::from_mut(&mut lookup).cast()) }
+    }
+
+    /// Whether the bound runtime exports the whisper entry points. False until
+    /// the stub table gains them.
+    pub fn whisper_available() -> bool {
+        unsafe { skippy_sys_dynamic_whisper_available() }
+    }
+}

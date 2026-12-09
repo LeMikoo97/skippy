@@ -28,6 +28,61 @@ That shim is intentionally transitional:
   - `scripts/embedding-consumer.py`
   - `skippy_api/AGENTS.md`
 
+## Landed by R1-B (the transitional shim this card retires)
+
+- `skippy_api/CMakeLists.txt`: `SKIPPY_PREBUILT_LLAMA` (default `OFF`) compiles
+  `skippy_llama` against prepared llama.cpp headers without `add_subdirectory`.
+- `skippy-api-rs/skippy-sys`: features `shared-stage-closure` (link only
+  `skippy_llama` + `skippy_core`; llama.cpp comes from skippy-ffi's closure) and
+  `dynamic-loader` (link no llama.cpp; `cpp/dynamic_stubs.cpp` defines the 61
+  entry points `libskippy_llama.a` leaves undefined behind atomic function
+  pointers; without a prepared checkout the bridge is `SKIPPY_SYS_CORE_ONLY`).
+  Both package manifests carry literal `version`/`edition`/`rust-version`/
+  `publish`: Cargo resolves a path dependency's `*.workspace = true` against
+  the *depending* workspace root, so the nested workspace here cannot be
+  inherited from once the root workspace depends on it.
+- `crates/skippy-ffi`: `lookup_loaded_symbol` (untyped address, last library
+  first). `crates/skippy-runtime`: depends on `skippy`, wraps
+  `load_native_runtime_librar*` to bind after load, and
+  `tests/single_closure_smoke.rs` drives both consumers in one process.
+
+## Findings to settle before this card's redesign is chosen
+
+- **`scripts/ci-crates.py` rejects the new dependency.** `skippy-runtime` is
+  `publish = ["crates-io"]` at `0.80.0`; `publish_order` requires every path
+  dependency of a publishable member to be a publishable, release-versioned
+  (`^0.80.0`) member, and `skippy` (`skippy-api-rs`, `0.1.0`, `publish =
+  false`, unversioned path) is none of those: `plan()` raises `skippy-runtime
+  needs a publishable, release-versioned skippy`, and `cargo package` of
+  `skippy-runtime` rejects an unversioned path dependency outside the package.
+  Release packaging needs either a publishable, release-versioned `skippy`
+  crate or the dependency moved behind a shape `ci-crates.py` accepts.
+- **`scripts/embedding-consumer.py` stages git-tracked files only** (`git
+  ls-files -co --exclude-standard`), so no `.deps/llama.cpp` reaches the
+  fixture. `skippy-sys/build.rs` takes the `SKIPPY_SYS_CORE_ONLY` path there:
+  skippy_core only, the skippy_api facade reports every workload unsupported.
+  The fixture job now needs `cmake`, a C++23 compiler and libclang (cxx's
+  `include!` parsing) where it needed none; its lock review passes because the
+  root `Cargo.lock` carries `skippy`, `skippy-sys`, `cxx`, `cxx-build`,
+  `cxxbridge-cmd`, `cxxbridge-flags`, `cxxbridge-macro`, `link-cplusplus` and
+  `scratch`. Setting `SKIPPY_LLAMA_SOURCE_DIR` to a prepared checkout for the
+  fixture build restores the full dynamic bridge there.
+- **Every root-workspace build now compiles `skippy-sys`** (`cargo clippy
+  --workspace`, `cargo test --workspace`, `just lint`): CMake for
+  `skippy_core` + `skippy_llama`, cxx with libclang, and outside
+  `dynamic-loader` the prepared `.deps/llama.cpp` headers.
+- **Link order is an implicit invariant.** Static archives travel inside the
+  rlibs; rustc emits them in reverse load order, so `skippy_sys`'s rlib precedes
+  `skippy_ffi`'s only because `skippy-runtime/src/lib.rs` resolves
+  `skippy_ffi` before `skippy`. A single-pass linker (GNU ld on Linux) needs
+  that order; confirm it with a Linux `just skippy-cli-build` before relying on
+  `shared-stage-closure` there.
+- **`skippy-quantize` loads through `skippy_ffi::load_native_runtime_libraries`
+  directly** (three sites), bypassing `skippy-runtime`'s binding wrapper. It
+  makes no skippy_api call, so the stubs stay unbound and untouched; a crate
+  that adds one after a direct skippy-ffi load must bind explicitly
+  (`skippy::bind_dynamic_runtime`) or load through `skippy_runtime`.
+
 ## Done When
 - Only **one** dynamic-loading mechanism exists across the workspace (no parallel `skippy-ffi` + `dynamic_stubs.cpp` hand-maintained symbol tables).
 - `just skippy-cli-build`, `just release-runtime-build`, `just embedding-contract-check`, and `just skippy-api-verify` all pass on macOS Metal, Linux CPU/CUDA, and Windows.

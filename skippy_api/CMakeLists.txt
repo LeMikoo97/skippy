@@ -104,19 +104,27 @@ endif()
 
 
 option(SKIPPY_BUILD_LLAMA "Build the llama.cpp backend (needs SKIPPY_LLAMA_SOURCE_DIR)" ON)
+option(SKIPPY_PREBUILT_LLAMA
+  "Compile skippy_llama against prebuilt llama.cpp headers without add_subdirectory" OFF)
 
 if(SKIPPY_BUILD_LLAMA)
   #TODO, lets figure this out properly, aso I can just add_subdir
   set(SKIPPY_LLAMA_SOURCE_DIR "" CACHE PATH
         "Path to the prepared llama.cpp source checkout")
 
-  if(NOT TARGET llama)
+  if(SKIPPY_PREBUILT_LLAMA OR NOT TARGET llama)
     if(NOT EXISTS "${SKIPPY_LLAMA_SOURCE_DIR}/include/llama.h")
       message(FATAL_ERROR
                 "Set SKIPPY_LLAMA_SOURCE_DIR to the llama.cpp source checkout, "
                 "or configure with -DSKIPPY_BUILD_LLAMA=OFF for core + tests only")
     endif()
+  endif()
 
+  # The prebuilt mode is the Rust co-linking seam (skippy-sys features
+  # `shared-stage-closure` and `dynamic-loader`): skippy_llama compiles
+  # against the headers only and this tree builds no llama.cpp archive, so the
+  # process takes llama.cpp from exactly one closure, the one skippy-ffi links.
+  if(NOT SKIPPY_PREBUILT_LLAMA AND NOT TARGET llama)
     set(LLAMA_BUILD_TESTS OFF CACHE BOOL "" FORCE)
     set(LLAMA_BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
     set(LLAMA_BUILD_SERVER OFF CACHE BOOL "" FORCE)
@@ -141,7 +149,14 @@ if(SKIPPY_BUILD_LLAMA)
     )
   add_library(Skippy::Llama ALIAS skippy_llama)
   target_compile_options(skippy_llama PRIVATE -Wall -Wextra -Wpedantic -Werror)
-  target_link_libraries(skippy_llama PUBLIC Skippy::Core llama)
+  if(SKIPPY_PREBUILT_LLAMA)
+    target_include_directories(skippy_llama PUBLIC
+        "${SKIPPY_LLAMA_SOURCE_DIR}/include"
+        "${SKIPPY_LLAMA_SOURCE_DIR}/ggml/include")
+    target_link_libraries(skippy_llama PUBLIC Skippy::Core)
+  else()
+    target_link_libraries(skippy_llama PUBLIC Skippy::Core llama)
+  endif()
 
   # What the Rust side links
   # Core, plus the llama backend

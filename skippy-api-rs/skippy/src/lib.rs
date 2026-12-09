@@ -853,6 +853,23 @@ const _: () = {
     assert!(align_of::<Token>() == align_of::<i32>());
 };
 
+/// Binds the llama.cpp entry points skippy_api's backend calls to the native
+/// runtime the host loaded, through the `skippy-sys/dynamic-loader` stubs.
+/// Call it once after the runtime loads and before the first [`Runtime`] call.
+/// Returns false, binding nothing, when the runtime lacks an entry point this
+/// build needs: an incompatible runtime is then reported where it loads,
+/// instead of aborting at its first use.
+#[cfg(feature = "dynamic-loader")]
+pub fn bind_dynamic_runtime(lookup: impl FnMut(&std::ffi::CStr) -> *const std::ffi::c_void) -> bool {
+    sys::dynamic::bind_dynamic_symbols(lookup)
+}
+
+/// Whether the bound native runtime exports the whisper entry points.
+#[cfg(feature = "dynamic-loader")]
+pub fn dynamic_whisper_available() -> bool {
+    sys::dynamic::whisper_available()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
