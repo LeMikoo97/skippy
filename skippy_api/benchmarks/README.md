@@ -410,3 +410,28 @@ spread. The row is read on the median, and the verdict is parity.
 `sampling_argmax_select` ran in the same session as a control: the API side is
 `4.53x` faster than FFI at `6b044dbc`, consistent with the `4.75x` recorded
 above on `aaa3cace`, so its `win` stands.
+
+---
+
+## Wave R3 A/B results (`token_logprobs` & `ngram_cache_draft`, `@ 79ed44b9`)
+
+Idle host, Apple Silicon arm64 (Apple M4 Max), Metal + BLAS, Release, 15
+repetitions with random interleaving (`--benchmark_repetitions=15
+--benchmark_enable_random_interleaving=true`). Every row gates on exact output
+parity before and after the timed loop (`token_logprobs*`: identical top-20
+token IDs and `< 1e-5` logprob delta; `ngram_cache_draft`: identical non-empty
+draft tokens).
+
+| Case | Workload | FFI median (mean, CV) | API median (mean, CV) | Ratio | Verdict |
+|---|---|---:|---:|---:|---|
+| `token_logprobs_model` | `qwen35-4b` decoded logits: 248,320 vocab, `top_logprobs = 20` | 689.387 µs (698.323 µs, 3.21%) | 376.004 µs (375.950 µs, 2.65%) | 1.83x | win |
+| `token_logprobs` | Synthetic 248,320 vocab, `top_logprobs = 20` | 686.290 µs (692.675 µs, 2.01%) | 389.749 µs (385.997 µs, 2.57%) | 1.76x | win |
+| `ngram_cache_draft` (`4096`) | 4,096 committed history tokens, zero-copy `Continuation` view vs legacy full-history copy | 651 ns (647 ns, 2.79%) | 96.4 ns (96.6 ns, 2.22%) | 6.75x | win |
+| `ngram_cache_draft` (`16384`) | 16,384 committed history tokens, zero-copy `Continuation` view vs legacy full-history copy | 2,326 ns (2,338 ns, 2.50%) | 99.1 ns (98.1 ns, 2.93%) | 23.5x | win |
+
+`token_logprobs_model` gains `1.83x` on the 248,320-token `qwen35-4b` logits row
+by replacing `model_support/0010`'s two-pass scalar `std::exp` loop with Wave
+2's L1-tiled Accelerate `logit_math::log_sum_exp`. `ngram_cache_draft` holds
+constant `~96–99 ns` regardless of history length (`6.75x` at 4k, `23.5x` at
+16k) by eliminating legacy `common/ngram-cache.cpp`'s per-call `std::vector`
+copy of the entire committed history.
