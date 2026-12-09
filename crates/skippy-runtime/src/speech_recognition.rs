@@ -1,18 +1,14 @@
-use crate::native_timing::native_call;
-use std::ffi::{CStr, CString, c_void};
 use std::path::Path;
-use std::ptr;
 
 use anyhow::{Context, Result, anyhow};
 
-use crate::error::ensure_ok;
 use crate::logging::write_native_log_note;
-use crate::path_cstring::path_to_cstring;
+use crate::native_timing::timed;
 
 /// Sample rate of the PCM [`decode_audio`] returns and transcription expects.
-pub const SPEECH_SAMPLE_RATE: u32 = skippy_ffi::ASR_SAMPLE_RATE;
+pub const SPEECH_SAMPLE_RATE: u32 = skippy::ASR_SAMPLE_RATE;
 /// Longest audio decoded or transcribed in one call: 30 minutes.
-pub const MAX_SPEECH_SAMPLES: usize = skippy_ffi::ASR_MAX_SAMPLES;
+pub const MAX_SPEECH_SAMPLES: usize = skippy::ASR_MAX_SAMPLES;
 
 /// Shape and weight memory of a loaded speech-recognition model.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -25,6 +21,20 @@ pub struct SpeechRecognitionModelInfo {
     pub mel_count: u32,
     pub weights_bytes: u64,
     pub on_accelerator: bool,
+}
+
+impl From<skippy::AsrModelInfo> for SpeechRecognitionModelInfo {
+    fn from(info: skippy::AsrModelInfo) -> Self {
+        Self {
+            multilingual: info.multilingual,
+            vocab_size: info.vocab_size,
+            audio_layer_count: info.audio_layer_count,
+            text_layer_count: info.text_layer_count,
+            mel_count: info.mel_count,
+            weights_bytes: info.weights_bytes,
+            on_accelerator: info.on_accelerator,
+        }
+    }
 }
 
 /// Options for one transcription.
@@ -53,6 +63,17 @@ pub struct TranscriptSegment {
     pub no_speech_prob: f32,
 }
 
+impl From<skippy::TranscriptSegment> for TranscriptSegment {
+    fn from(segment: skippy::TranscriptSegment) -> Self {
+        Self {
+            start_ms: segment.start_ms,
+            end_ms: segment.end_ms,
+            text: segment.text,
+            no_speech_prob: segment.no_speech_prob,
+        }
+    }
+}
+
 /// The segments and detected language of one transcription.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Transcription {
@@ -60,6 +81,20 @@ pub struct Transcription {
     /// ISO 639-1 code of the spoken language; empty when it is unknown.
     pub language: String,
     pub duration_seconds: f64,
+}
+
+impl From<skippy::Transcription> for Transcription {
+    fn from(transcription: skippy::Transcription) -> Self {
+        Self {
+            segments: transcription
+                .segments
+                .into_iter()
+                .map(TranscriptSegment::from)
+                .collect(),
+            language: transcription.language,
+            duration_seconds: transcription.duration_seconds,
+        }
+    }
 }
 
 impl Transcription {
@@ -79,14 +114,9 @@ impl Transcription {
 /// Speech recognition does not load through `skippy_model_open`: it owns its
 /// whisper.cpp model file and runs on the runtime's ggml backends.
 pub struct SpeechRecognitionModel {
-    raw: *mut skippy_ffi::AsrModel,
+    model: skippy::AsrModel,
     info: SpeechRecognitionModelInfo,
 }
-
-// The native model is immutable after loading; every transcription allocates
-// its own decoder state.
-unsafe impl Send for SpeechRecognitionModel {}
-unsafe impl Sync for SpeechRecognitionModel {}
 
 impl SpeechRecognitionModel {
     /// Opens a whisper.cpp model file. `device` is `None` for the CPU backend,
@@ -95,63 +125,20 @@ impl SpeechRecognitionModel {
     pub fn open(path: impl AsRef<Path>, device: Option<&str>) -> Result<Self> {
         ensure_speech_recognition_supported()?;
         let path = path.as_ref();
+        let model_path = model_path(path)?;
+        write_native_log_note(format!("asr_model_open begin path={}", path.display()));
+        let model = timed("asr_model_open", || {
+            skippy::AsrModel::open(model_path, device)
+        })
+        .with_context(|| format!("open speech model {}", path.display()))?;
+        let info = SpeechRecognitionModelInfo::from(model.info());
         write_native_log_note(format!(
-            "skippy_asr_model_open begin path={}",
-            path.display()
-        ));
-        let c_path = path_to_cstring(path, "speech model path")?;
-        let c_device = device
-            .map(|device| CString::new(device).context("speech device name contains a NUL byte"))
-            .transpose()?;
-        let mut raw = ptr::null_mut();
-        let mut error = ptr::null_mut();
-        let status = unsafe {
-            native_call!(skippy_asr_model_open(
-                c_path.as_ptr(),
-                c_device
-                    .as_ref()
-                    .map_or(ptr::null(), |device| device.as_ptr()),
-                &mut raw,
-                &mut error,
-            ))
-        };
-        ensure_ok(status, error)
-            .with_context(|| format!("open speech model {}", path.display()))?;
-        if raw.is_null() {
-            return Err(anyhow!("skippy_asr_model_open returned a null handle"));
-        }
-        let mut model = Self {
-            raw,
-            info: SpeechRecognitionModelInfo {
-                multilingual: false,
-                vocab_size: 0,
-                audio_layer_count: 0,
-                text_layer_count: 0,
-                mel_count: 0,
-                weights_bytes: 0,
-                on_accelerator: false,
-            },
-        };
-        let mut info = skippy_ffi::AsrInfoV1::default();
-        let mut error = ptr::null_mut();
-        let status = unsafe { skippy_ffi::skippy_asr_model_info_v1(raw, &mut info, &mut error) };
-        ensure_ok(status, error).context("read speech model info")?;
-        model.info = SpeechRecognitionModelInfo {
-            multilingual: info.multilingual,
-            vocab_size: u32::try_from(info.n_vocab).unwrap_or(0),
-            audio_layer_count: u32::try_from(info.n_audio_layer).unwrap_or(0),
-            text_layer_count: u32::try_from(info.n_text_layer).unwrap_or(0),
-            mel_count: u32::try_from(info.n_mels).unwrap_or(0),
-            weights_bytes: info.weights_bytes,
-            on_accelerator: info.on_accelerator,
-        };
-        write_native_log_note(format!(
-            "skippy_asr_model_open done path={} multilingual={} on_accelerator={}",
+            "asr_model_open done path={} multilingual={} on_accelerator={}",
             path.display(),
-            model.info.multilingual,
-            model.info.on_accelerator
+            info.multilingual,
+            info.on_accelerator
         ));
-        Ok(model)
+        Ok(Self { model, info })
     }
 
     pub fn info(&self) -> &SpeechRecognitionModelInfo {
@@ -172,86 +159,49 @@ impl SpeechRecognitionModel {
     where
         F: Fn() -> bool + Sync,
     {
-        if samples.is_empty() {
-            return Err(anyhow!("transcription needs at least one audio sample"));
+        // Both reach whisper.cpp as NUL-terminated strings, where an embedded
+        // NUL would silently cut the text short.
+        for (name, text) in [("language", &options.language), ("prompt", &options.prompt)] {
+            if text.as_deref().is_some_and(|text| text.contains('\0')) {
+                return Err(anyhow!("{name} contains a NUL byte"));
+            }
         }
-        if samples.len() > MAX_SPEECH_SAMPLES {
-            return Err(anyhow!("transcription takes at most 30 minutes of audio"));
-        }
-        let language = options
-            .language
-            .as_deref()
-            .map(|language| CString::new(language).context("language contains a NUL byte"))
-            .transpose()?;
-        let prompt = options
-            .prompt
-            .as_deref()
-            .map(|prompt| CString::new(prompt).context("prompt contains a NUL byte"))
-            .transpose()?;
-        let params = skippy_ffi::AsrTranscribeParamsV1 {
-            language: language
-                .as_ref()
-                .map_or(ptr::null(), |value| value.as_ptr()),
+        let native = skippy::TranscribeOptions {
+            language: options.language.clone().unwrap_or_default(),
             translate: options.translate,
-            prompt: prompt.as_ref().map_or(ptr::null(), |value| value.as_ptr()),
-            temperature: options.temperature.max(0.0),
+            prompt: options.prompt.clone().unwrap_or_default(),
+            temperature: options.temperature,
             n_threads: clamp_threads(options.threads),
-            ..Default::default()
         };
-        let mut raw = ptr::null_mut();
-        let mut error = ptr::null_mut();
-        let status = unsafe {
-            native_call!(skippy_asr_transcribe(
-                self.raw,
-                samples.as_ptr(),
-                samples.len(),
-                &params,
-                Some(poll_cancellation::<F>),
-                &cancelled as *const F as *mut c_void,
-                &mut raw,
-                &mut error,
-            ))
-        };
-        ensure_ok(status, error).context("transcribe audio")?;
-        if raw.is_null() {
-            return Err(anyhow!("skippy_asr_transcribe returned a null result"));
-        }
-        let result = NativeResult(raw);
-        result.read()
+        timed("asr_transcribe", || {
+            self.model.transcribe(samples, &native, cancelled)
+        })
+        .map(Transcription::from)
+        .context("transcribe audio")
     }
 }
 
-impl Drop for SpeechRecognitionModel {
-    fn drop(&mut self) {
-        if !self.raw.is_null() {
-            unsafe { native_call!(skippy_asr_model_free(self.raw)) };
-        }
+/// The model path as the facade takes it: whisper.cpp opens it through a
+/// NUL-terminated C string, so an interior NUL is refused rather than
+/// truncating the name, and the bridge carries only UTF-8.
+fn model_path(path: &Path) -> Result<&str> {
+    let text = path.to_str().with_context(|| {
+        format!(
+            "open speech model {}: the path is not valid UTF-8",
+            path.display()
+        )
+    })?;
+    if text.contains('\0') {
+        return Err(anyhow!("speech model path contains an interior NUL byte"));
     }
+    Ok(text)
 }
 
 /// Decodes a WAV, MP3, or FLAC upload to 16 kHz mono PCM. Audio longer than
 /// [`MAX_SPEECH_SAMPLES`] is refused while decoding.
 pub fn decode_audio(bytes: &[u8]) -> Result<Vec<f32>> {
     ensure_speech_recognition_supported()?;
-    let mut samples = ptr::null_mut();
-    let mut count = 0usize;
-    let mut error = ptr::null_mut();
-    let status = unsafe {
-        native_call!(skippy_asr_decode_audio(
-            bytes.as_ptr(),
-            bytes.len(),
-            &mut samples,
-            &mut count,
-            &mut error,
-        ))
-    };
-    ensure_ok(status, error).context("decode audio upload")?;
-    if samples.is_null() {
-        return Err(anyhow!("skippy_asr_decode_audio returned no samples"));
-    }
-    let decoded = unsafe { std::slice::from_raw_parts(samples, count) }.to_vec();
-    unsafe { skippy_ffi::skippy_asr_samples_free(samples) };
-    Ok(decoded)
+    timed("asr_decode_audio", || skippy::asr_decode_audio(bytes)).context("decode audio upload")
 }
 
 /// The shape a whisper.cpp model file declares in its header.
@@ -344,10 +294,11 @@ pub fn is_speech_recognition_model_file(path: impl AsRef<Path>) -> bool {
     matches!(SpeechModelHeader::read(path), Ok(Some(_)))
 }
 
-/// Whether the loaded native runtime was built with speech recognition.
+/// Whether the loaded native runtime can transcribe speech. A static build
+/// answers for the whisper.cpp it was linked with; a dynamic one only once a
+/// bundle that carries it is loaded.
 pub fn speech_recognition_supported() -> bool {
-    skippy_ffi::try_abi_features()
-        .is_some_and(|features| features & skippy_ffi::FEATURE_SPEECH_RECOGNITION != 0)
+    crate::native_runtime_loaded() && skippy::asr_supported()
 }
 
 fn ensure_speech_recognition_supported() -> Result<()> {
@@ -359,15 +310,6 @@ fn ensure_speech_recognition_supported() -> Result<()> {
     Ok(())
 }
 
-/// Bridges the native abort poll to the caller's cancellation closure.
-/// `user_data` is the `&F` that [`SpeechRecognitionModel::transcribe`]
-/// passes and keeps alive for the whole native call. A panicking closure
-/// cannot unwind into C, so it is treated as a request to cancel.
-unsafe extern "C" fn poll_cancellation<F: Fn() -> bool>(user_data: *mut c_void) -> bool {
-    let cancelled = unsafe { &*(user_data as *const F) };
-    std::panic::catch_unwind(std::panic::AssertUnwindSafe(cancelled)).unwrap_or(true)
-}
-
 /// Explicit thread counts are clamped to the available parallelism; zero
 /// leaves the choice to the runtime.
 fn clamp_threads(requested: usize) -> i32 {
@@ -376,50 +318,6 @@ fn clamp_threads(requested: usize) -> i32 {
     }
     let available = std::thread::available_parallelism().map_or(1, usize::from);
     i32::try_from(requested.min(available)).unwrap_or(i32::MAX)
-}
-
-/// Owns a native result until its segments are copied out.
-struct NativeResult(*mut skippy_ffi::AsrResult);
-
-impl NativeResult {
-    fn read(&self) -> Result<Transcription> {
-        let count = unsafe { skippy_ffi::skippy_asr_result_segment_count(self.0) };
-        let mut segments = Vec::with_capacity(count);
-        for index in 0..count {
-            let mut segment = skippy_ffi::AsrSegmentV1::default();
-            let mut error = ptr::null_mut();
-            let status = unsafe {
-                skippy_ffi::skippy_asr_result_segment_v1(self.0, index, &mut segment, &mut error)
-            };
-            ensure_ok(status, error).with_context(|| format!("read transcript segment {index}"))?;
-            segments.push(TranscriptSegment {
-                start_ms: segment.start_ms,
-                end_ms: segment.end_ms,
-                text: native_string(segment.text),
-                no_speech_prob: segment.no_speech_prob,
-            });
-        }
-        Ok(Transcription {
-            segments,
-            language: native_string(unsafe { skippy_ffi::skippy_asr_result_language(self.0) }),
-            duration_seconds: unsafe { skippy_ffi::skippy_asr_result_duration_seconds(self.0) },
-        })
-    }
-}
-
-impl Drop for NativeResult {
-    fn drop(&mut self) {
-        unsafe { skippy_ffi::skippy_asr_result_free(self.0) };
-    }
-}
-
-fn native_string(value: *const std::ffi::c_char) -> String {
-    if value.is_null() {
-        return String::new();
-    }
-    unsafe { CStr::from_ptr(value) }
-        .to_string_lossy()
-        .into_owned()
 }
 
 #[cfg(test)]

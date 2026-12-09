@@ -37,8 +37,6 @@ pub const FEATURE_SYSTEM_ONE: u64 = bindings::skippy::skippy_ffi_bridge_feature_
 pub const FEATURE_CACHEGEN_KV_PAGE: u64 =
     bindings::skippy::skippy_ffi_bridge_feature_cachegen_kv_page;
 pub const FEATURE_LAYA_DECISIONS: u64 = bindings::skippy::skippy_ffi_bridge_feature_laya_decisions;
-pub const FEATURE_SPEECH_RECOGNITION: u64 =
-    bindings::skippy::skippy_ffi_bridge_feature_speech_recognition;
 /// Joint Clef decision reads (`skippy/clef.h`).
 pub const FEATURE_CLEF_DECISIONS: u64 = bindings::skippy::skippy_ffi_bridge_feature_clef_decisions;
 /// Native span and GPU command timing callbacks (`skippy/tracing.h`).
@@ -52,12 +50,6 @@ pub const GPU_COMMAND_TIMING_V1_ABI_VERSION: u32 = 1;
 pub const WORKLOAD_INFO_V1_ABI_VERSION: u32 = bindings::skippy::SKIPPY_WORKLOAD_INFO_V1_ABI_VERSION;
 pub const LAYA_INFO_V1_ABI_VERSION: u32 = bindings::skippy::SKIPPY_LAYA_INFO_V1_ABI_VERSION;
 pub const LAYA_MEMORY_V1_ABI_VERSION: u32 = bindings::skippy::SKIPPY_LAYA_MEMORY_V1_ABI_VERSION;
-pub const ASR_INFO_V1_ABI_VERSION: u32 = bindings::skippy::SKIPPY_ASR_INFO_V1_ABI_VERSION;
-pub const ASR_TRANSCRIBE_PARAMS_V1_ABI_VERSION: u32 =
-    bindings::skippy::SKIPPY_ASR_TRANSCRIBE_PARAMS_V1_ABI_VERSION;
-pub const ASR_SEGMENT_V1_ABI_VERSION: u32 = bindings::skippy::SKIPPY_ASR_SEGMENT_V1_ABI_VERSION;
-pub const ASR_SAMPLE_RATE: u32 = bindings::skippy::SKIPPY_ASR_SAMPLE_RATE;
-pub const ASR_MAX_SAMPLES: usize = bindings::skippy::SKIPPY_ASR_MAX_SAMPLES as usize;
 pub const LAYA_QTYPE_COUNT: usize = bindings::skippy::SKIPPY_LAYA_QTYPE_COUNT as usize;
 pub const CLEF_INFO_V1_ABI_VERSION: u32 = bindings::skippy::SKIPPY_CLEF_INFO_V1_ABI_VERSION;
 
@@ -158,61 +150,6 @@ impl Default for ClefInfoV1 {
 
 /// One question sequence inside a packed Laya read.
 pub type LayaSequence = bindings::skippy::skippy_laya_sequence;
-/// Shape and memory of an opened speech-recognition model.
-pub type AsrInfoV1 = bindings::skippy::skippy_asr_info_v1;
-
-impl Default for AsrInfoV1 {
-    fn default() -> Self {
-        Self {
-            struct_size: std::mem::size_of::<Self>() as u32,
-            abi_version: ASR_INFO_V1_ABI_VERSION,
-            multilingual: false,
-            n_vocab: 0,
-            n_audio_layer: 0,
-            n_text_layer: 0,
-            n_mels: 0,
-            weights_bytes: 0,
-            on_accelerator: false,
-        }
-    }
-}
-/// Options for one transcription. Zero values select the defaults.
-pub type AsrTranscribeParamsV1 = bindings::skippy::skippy_asr_transcribe_params_v1;
-
-impl Default for AsrTranscribeParamsV1 {
-    /// Initialize the transcription options with their ABI size and version.
-    fn default() -> Self {
-        Self {
-            struct_size: std::mem::size_of::<Self>() as u32,
-            abi_version: ASR_TRANSCRIBE_PARAMS_V1_ABI_VERSION,
-            language: std::ptr::null(),
-            translate: false,
-            prompt: std::ptr::null(),
-            temperature: 0.0,
-            n_threads: 0,
-        }
-    }
-}
-
-/// One timed segment; `text` is owned by the native result.
-pub type AsrSegmentV1 = bindings::skippy::skippy_asr_segment_v1;
-
-impl Default for AsrSegmentV1 {
-    /// Initialize the segment descriptor with its ABI size and version.
-    fn default() -> Self {
-        Self {
-            struct_size: std::mem::size_of::<Self>() as u32,
-            abi_version: ASR_SEGMENT_V1_ABI_VERSION,
-            start_ms: 0,
-            end_ms: 0,
-            text: std::ptr::null(),
-            no_speech_prob: 0.0,
-        }
-    }
-}
-
-/// Polled between decoder steps; returning true cancels the transcription.
-pub type AsrAbortCallback = bindings::skippy::skippy_asr_abort_callback;
 pub type AbiVersion = bindings::skippy::skippy_abi_version;
 
 /// Whether a native runtime reporting `version` can back this binary's ABI
@@ -381,8 +318,6 @@ pub type BackendDevice = bindings::skippy::skippy_backend_device;
 pub type Model = bindings::skippy::skippy_model;
 pub type LayaModel = bindings::skippy::skippy_laya_model;
 pub type ClefModel = bindings::skippy::skippy_clef_model;
-pub type AsrModel = bindings::skippy::skippy_asr_model;
-pub type AsrResult = bindings::skippy::skippy_asr_result;
 pub type NgramCache = bindings::skippy::skippy_ngram_cache;
 pub type Session = bindings::skippy::skippy_session;
 pub type ModelInfo = bindings::skippy::skippy_model_info;

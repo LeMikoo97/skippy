@@ -1,4 +1,4 @@
-From 43e00e94929da1ab48dae0740b7bf509f414f5c4 Mon Sep 17 00:00:00 2001
+From 6c1c49d69e4f7358a81edc4489aaa50c91267d40 Mon Sep 17 00:00:00 2001
 From: Virgile-pct <pourchetvirgile@gmail.com>
 Date: Wed, 21 Oct 2026 23:42:33 +0200
 Subject: [PATCH] skippy: record per-token logprobs while sampling
@@ -31,7 +31,7 @@ to touch common.h it carries the queue's ABI version, 0.1.77.
  create mode 100644 src/skippy/logprobs.cpp
 
 diff --git a/include/skippy.h b/include/skippy.h
-index fb2e80806d804b01e504ad99f0f6c3fd3bb20f4c..37a15eea339f3dc3297ea99be6eef0d8c3ff4141 100644
+index a1d73ac5aeb58a1096bd2e9a747cd1246ffcf4c3..7bb7847b0248a1924f0fbd86d77c95ae4bbca66a 100644
 --- a/include/skippy.h
 +++ b/include/skippy.h
 @@ -25,6 +25,7 @@
@@ -43,14 +43,14 @@ index fb2e80806d804b01e504ad99f0f6c3fd3bb20f4c..37a15eea339f3dc3297ea99be6eef0d8
  #include "skippy/system_one.h"
  #include "skippy/laya.h"
 diff --git a/include/skippy/common.h b/include/skippy/common.h
-index cc08d38990445089e9fc86d30fbb2bb980ce8ef0..d014c10da1e5fe6fd0cbd957a4ee61bbe3c2b884 100644
+index 2c9342d9168d2663babb5922f68d6ddfa9e706dc..25f124ba8c9a1b1b85e800feda6922269bfb6f28 100644
 --- a/include/skippy/common.h
 +++ b/include/skippy/common.h
 @@ -46,7 +46,7 @@ extern "C" {
  
  #define SKIPPY_ABI_VERSION_MAJOR 0
  #define SKIPPY_ABI_VERSION_MINOR 1
--#define SKIPPY_ABI_VERSION_PATCH 78
+-#define SKIPPY_ABI_VERSION_PATCH 76
 +#define SKIPPY_ABI_VERSION_PATCH 81
  
  #if defined(_MSC_VER)
@@ -144,7 +144,7 @@ index 1b42f32c0c68b206273cdb4d992bad2419b6e6be..c1a755c4cc795170d3a71ae89f91a05e
  
  #ifdef __cplusplus
 diff --git a/src/CMakeLists.txt b/src/CMakeLists.txt
-index 8ad230e423fbd379b9315d6c318c9d92134018ad..2746e6bf87969a515b8f2bfb3994a3570073375c 100644
+index a4fe94526e858d7645eef7bb044f8cf43209906b..9bff64217054a4dca25aebc8bb4c1cda53da173e 100644
 --- a/src/CMakeLists.txt
 +++ b/src/CMakeLists.txt
 @@ -89,6 +89,7 @@ add_library(llama
@@ -256,10 +256,10 @@ index 0000000000000000000000000000000000000000..43260dfc2644db3e053333704f2a6583
 +    return skippy_success(out_error);
 +}
 diff --git a/src/skippy/resident_prefix.cpp b/src/skippy/resident_prefix.cpp
-index 653a911a4a7a58547f5b6cfffd80318ed82398e2..8d4e5f742ed5fbeda130d6382b571261eb1c808e 100644
+index 69b15d983a5fd20e96f682286fd1fe8c4918cf61..3ea32b2cc7acff9b0744a3827e3f7e8e3d39e39f 100644
 --- a/src/skippy/resident_prefix.cpp
 +++ b/src/skippy/resident_prefix.cpp
-@@ -211,6 +211,7 @@ skippy_status restore_checkpoint(skippy_session * session, int32_t cache_seq_id,
+@@ -210,6 +210,7 @@ skippy_status restore_checkpoint(skippy_session * session, int32_t cache_seq_id,
      session->n_past = static_cast<int32_t>(count);
      session->token_history = std::move(history);
      session->signal_history.clear();

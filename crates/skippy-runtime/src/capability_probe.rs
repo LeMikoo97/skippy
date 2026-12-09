@@ -3,7 +3,7 @@ use skippy_ffi::{
     FEATURE_CLEF_DECISIONS, FEATURE_DEVICE_EVENTS, FEATURE_DIAGNOSTIC_EVENTS, FEATURE_KV_EVENTS,
     FEATURE_LAYA_DECISIONS, FEATURE_MODEL_LOAD_EVENTS_V2, FEATURE_NATIVE_TRACING,
     FEATURE_NON_CHAT_WORKLOADS, FEATURE_RUNTIME_EVENT_REPORTER, FEATURE_RUNTIME_EVENTS,
-    FEATURE_SPEECH_RECOGNITION, FEATURE_UNLOAD_EVENTS,
+    FEATURE_UNLOAD_EVENTS,
 };
 
 use crate::logging::write_native_log_note;
@@ -96,23 +96,6 @@ const FAMILIES: &[FamilySpec] = &[
             native_symbol::SKIPPY_CLEF_MODEL_DECISION_METADATA,
             native_symbol::SKIPPY_CLEF_PLAN,
             native_symbol::SKIPPY_CLEF_READ,
-        ],
-    },
-    FamilySpec {
-        bit: FEATURE_SPEECH_RECOGNITION,
-        name: "speech_recognition",
-        required_symbols: &[
-            native_symbol::SKIPPY_ASR_MODEL_OPEN,
-            native_symbol::SKIPPY_ASR_MODEL_FREE,
-            native_symbol::SKIPPY_ASR_MODEL_INFO_V1,
-            native_symbol::SKIPPY_ASR_DECODE_AUDIO,
-            native_symbol::SKIPPY_ASR_SAMPLES_FREE,
-            native_symbol::SKIPPY_ASR_TRANSCRIBE,
-            native_symbol::SKIPPY_ASR_RESULT_SEGMENT_COUNT,
-            native_symbol::SKIPPY_ASR_RESULT_SEGMENT_V1,
-            native_symbol::SKIPPY_ASR_RESULT_LANGUAGE,
-            native_symbol::SKIPPY_ASR_RESULT_DURATION_SECONDS,
-            native_symbol::SKIPPY_ASR_RESULT_FREE,
         ],
     },
     FamilySpec {

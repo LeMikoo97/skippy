@@ -45,11 +45,6 @@ pub const SKIPPY_LAYA_QTYPE_COUNT: u32 = 3;
 pub const SKIPPY_LAYA_MEMORY_V1_ABI_VERSION: u32 = 1;
 pub const SKIPPY_LAYA_MAX_SEQUENCE_TOKENS: u32 = 4096;
 pub const SKIPPY_CLEF_INFO_V1_ABI_VERSION: u32 = 1;
-pub const SKIPPY_ASR_INFO_V1_ABI_VERSION: u32 = 1;
-pub const SKIPPY_ASR_TRANSCRIBE_PARAMS_V1_ABI_VERSION: u32 = 1;
-pub const SKIPPY_ASR_SEGMENT_V1_ABI_VERSION: u32 = 1;
-pub const SKIPPY_ASR_SAMPLE_RATE: u32 = 16000;
-pub const SKIPPY_ASR_MAX_SAMPLES: u32 = 28800000;
 #[repr(C)]
 #[derive(Debug, Copy, Clone)]
 pub struct llama_model {
@@ -2752,141 +2747,6 @@ unsafe extern "C" {
         out_error: *mut *mut skippy_error,
     ) -> skippy_status;
 }
-#[repr(C)]
-#[derive(Debug, Copy, Clone)]
-pub struct skippy_asr_model {
-    _unused: [u8; 0],
-}
-#[repr(C)]
-#[derive(Debug, Copy, Clone)]
-pub struct skippy_asr_result {
-    _unused: [u8; 0],
-}
-#[doc = " @brief Shape and memory of an opened ASR model."]
-#[repr(C)]
-#[derive(Debug, Copy, Clone, PartialEq)]
-pub struct skippy_asr_info_v1 {
-    pub struct_size: u32,
-    pub abi_version: u32,
-    #[doc = "< false for English-only (`.en`) models"]
-    pub multilingual: bool,
-    pub n_vocab: i32,
-    pub n_audio_layer: i32,
-    pub n_text_layer: i32,
-    pub n_mels: i32,
-    #[doc = "< size of the model file, which is almost all tensor data"]
-    pub weights_bytes: u64,
-    #[doc = "< weights live on a non-CPU device"]
-    pub on_accelerator: bool,
-}
-#[doc = " @brief Options for one transcription. Zero values select the defaults."]
-#[repr(C)]
-#[derive(Debug, Copy, Clone, PartialEq)]
-pub struct skippy_asr_transcribe_params_v1 {
-    pub struct_size: u32,
-    pub abi_version: u32,
-    #[doc = " ISO 639-1 code such as \"en\"; NULL, \"\" or \"auto\" detects the language."]
-    pub language: *const ::std::os::raw::c_char,
-    #[doc = " Translate the speech into English instead of transcribing it."]
-    pub translate: bool,
-    #[doc = " Optional text that conditions the first window, such as vocabulary."]
-    pub prompt: *const ::std::os::raw::c_char,
-    #[doc = " 0 decodes greedily; above 0 samples, with fallback on low confidence."]
-    pub temperature: f32,
-    #[doc = " CPU threads for the parts that run on the CPU; 0 picks a default."]
-    pub n_threads: i32,
-}
-#[doc = " @brief One timed segment of a transcription."]
-#[repr(C)]
-#[derive(Debug, Copy, Clone, PartialEq)]
-pub struct skippy_asr_segment_v1 {
-    pub struct_size: u32,
-    pub abi_version: u32,
-    pub start_ms: i64,
-    pub end_ms: i64,
-    #[doc = " UTF-8 text, owned by the result and valid until it is freed."]
-    pub text: *const ::std::os::raw::c_char,
-    #[doc = " Probability that the segment holds no speech."]
-    pub no_speech_prob: f32,
-}
-#[doc = " @brief Polled between decoder steps; returning true cancels the call."]
-pub type skippy_asr_abort_callback =
-    ::std::option::Option<unsafe extern "C" fn(user_data: *mut ::std::os::raw::c_void) -> bool>;
-unsafe extern "C" {
-    #[doc = " @brief Opens a whisper.cpp model file (`ggml-*.bin`).\n\n `device` follows `skippy_laya_model_open`: NULL or \"\" is the CPU backend,\n \"auto\" is the first GPU device when one exists, and any other value names a\n ggml backend device such as \"CUDA0\" or \"MTL0\". Fails with\n SKIPPY_STATUS_UNSUPPORTED when the runtime was built without whisper.cpp,\n and with SKIPPY_STATUS_MODEL_ERROR when the file is not a Whisper model."]
-    pub fn skippy_asr_model_open(
-        model_path: *const ::std::os::raw::c_char,
-        device: *const ::std::os::raw::c_char,
-        out_model: *mut *mut skippy_asr_model,
-        out_error: *mut *mut skippy_error,
-    ) -> skippy_status;
-}
-unsafe extern "C" {
-    #[doc = " @brief Releases a model returned by `skippy_asr_model_open`."]
-    pub fn skippy_asr_model_free(model: *mut skippy_asr_model);
-}
-unsafe extern "C" {
-    #[doc = " @brief Reports the model's shape and weight memory.\n\n `out_info` must be initialized with its `struct_size` and `abi_version`."]
-    pub fn skippy_asr_model_info_v1(
-        model: *const skippy_asr_model,
-        out_info: *mut skippy_asr_info_v1,
-        out_error: *mut *mut skippy_error,
-    ) -> skippy_status;
-}
-unsafe extern "C" {
-    #[doc = " @brief Decodes a WAV, MP3, or FLAC upload to 16 kHz mono float PCM.\n\n Returns SKIPPY_STATUS_INVALID_ARGUMENT for any other container and for\n audio longer than SKIPPY_ASR_MAX_SAMPLES, which is refused while decoding\n rather than after. Free `*out_samples` with `skippy_asr_samples_free`."]
-    pub fn skippy_asr_decode_audio(
-        data: *const u8,
-        len: usize,
-        out_samples: *mut *mut f32,
-        out_sample_count: *mut usize,
-        out_error: *mut *mut skippy_error,
-    ) -> skippy_status;
-}
-unsafe extern "C" {
-    #[doc = " @brief Releases samples returned by `skippy_asr_decode_audio`."]
-    pub fn skippy_asr_samples_free(samples: *mut f32);
-}
-unsafe extern "C" {
-    #[doc = " @brief Transcribes 16 kHz mono PCM.\n\n `params` must be initialized with its `struct_size` and `abi_version`.\n `abort_callback` may be NULL. A cancelled call fails with\n SKIPPY_STATUS_RUNTIME_ERROR and returns no result."]
-    pub fn skippy_asr_transcribe(
-        model: *mut skippy_asr_model,
-        samples: *const f32,
-        sample_count: usize,
-        params: *const skippy_asr_transcribe_params_v1,
-        abort_callback: skippy_asr_abort_callback,
-        abort_user_data: *mut ::std::os::raw::c_void,
-        out_result: *mut *mut skippy_asr_result,
-        out_error: *mut *mut skippy_error,
-    ) -> skippy_status;
-}
-unsafe extern "C" {
-    #[doc = " @brief Number of segments in a transcription."]
-    pub fn skippy_asr_result_segment_count(result: *const skippy_asr_result) -> usize;
-}
-unsafe extern "C" {
-    #[doc = " @brief Reads one segment. `out_segment` must be initialized with its\n `struct_size` and `abi_version`."]
-    pub fn skippy_asr_result_segment_v1(
-        result: *const skippy_asr_result,
-        index: usize,
-        out_segment: *mut skippy_asr_segment_v1,
-        out_error: *mut *mut skippy_error,
-    ) -> skippy_status;
-}
-unsafe extern "C" {
-    #[doc = " @brief ISO 639-1 code of the spoken language, owned by the result."]
-    pub fn skippy_asr_result_language(
-        result: *const skippy_asr_result,
-    ) -> *const ::std::os::raw::c_char;
-}
-unsafe extern "C" {
-    #[doc = " @brief Seconds of audio the result covers."]
-    pub fn skippy_asr_result_duration_seconds(result: *const skippy_asr_result) -> f64;
-}
-unsafe extern "C" {
-    #[doc = " @brief Releases a result returned by `skippy_asr_transcribe`."]
-    pub fn skippy_asr_result_free(result: *mut skippy_asr_result);
-}
 pub const skippy_ffi_bridge_feature_runtime_event_reporter: u64 = 2147483648;
 pub const skippy_ffi_bridge_feature_model_load_events_v2: u64 = 4294967296;
 pub const skippy_ffi_bridge_feature_kv_events: u64 = 8589934592;
@@ -2897,7 +2757,6 @@ pub const skippy_ffi_bridge_feature_non_chat_workloads: u64 = 137438953472;
 pub const skippy_ffi_bridge_feature_system_one: u64 = 274877906944;
 pub const skippy_ffi_bridge_feature_cachegen_kv_page: u64 = 549755813888;
 pub const skippy_ffi_bridge_feature_laya_decisions: u64 = 1099511627776;
-pub const skippy_ffi_bridge_feature_speech_recognition: u64 = 2199023255552;
 pub const skippy_ffi_bridge_feature_clef_decisions: u64 = 4398046511104;
 pub const skippy_ffi_bridge_feature_native_tracing: u64 = 8796093022208;
 pub const skippy_ffi_bridge_activation_part_optional: u32 = 1;

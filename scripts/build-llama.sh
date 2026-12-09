@@ -18,7 +18,9 @@ LLAMA_STAGE_FULL_REPLAY="${LLAMA_STAGE_FULL_REPLAY:-OFF}"
 LLAMA_STAGE_UPSTREAM_TESTS="${LLAMA_STAGE_UPSTREAM_TESTS:-OFF}"
 LLAMA_STAGE_WORKLOAD_ORACLE="${LLAMA_STAGE_WORKLOAD_ORACLE:-OFF}"
 # Speech recognition folds pinned whisper.cpp into libllama on this tree's
-# ggml. OFF builds a runtime whose skippy_asr_* calls report UNSUPPORTED.
+# ggml, where skippy_api reaches it through whisper.h. OFF builds a runtime
+# without it: skippy::asr_supported() then reports false and every ASR call
+# fails as unsupported.
 SKIPPY_SPEECH_RECOGNITION="${SKIPPY_SPEECH_RECOGNITION:-ON}"
 WHISPER_SOURCE_DIR="${WHISPER_WORKDIR:-$ROOT/.deps/whisper.cpp}"
 LLAMA_BUILD_TESTS=OFF

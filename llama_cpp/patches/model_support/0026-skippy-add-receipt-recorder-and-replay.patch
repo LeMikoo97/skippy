@@ -1,4 +1,4 @@
-From ff2b955e87ab0860bc821bfce006fd10d8547909 Mon Sep 17 00:00:00 2001
+From efd6d13387254495195714706af5885ccec8215c Mon Sep 17 00:00:00 2001
 From: Skippy <build@skippy.local>
 Date: Sat, 28 Nov 2026 08:27:27 +1100
 Subject: [PATCH] skippy: add receipt recorder and replay
@@ -96,26 +96,26 @@ ABI 0.1.78 -> 0.1.91.
  src/skippy/chat_sampling.cpp            |    4 +
  src/skippy/model_lifecycle.cpp          |    2 +
  src/skippy/model_loading.cpp            |    4 +
- src/skippy/receipts.cpp                 |  863 +++++++++++++++++++
+ src/skippy/receipts.cpp                 |  884 +++++++++++++++++++
  src/skippy/receipts_attention.cpp       |  215 +++++
  src/skippy/receipts_attention.h         |   72 ++
  src/skippy/receipts_digest.cpp          |  150 ++++
  src/skippy/receipts_draw.cpp            |  179 ++++
  src/skippy/receipts_draw.h              |   33 +
- src/skippy/receipts_glue.cpp            |  425 ++++++++++
+ src/skippy/receipts_glue.cpp            |  428 ++++++++++
  src/skippy/receipts_graph.cpp           |  816 ++++++++++++++++++
- src/skippy/receipts_internal.h          |  407 +++++++++
- src/skippy/receipts_layers.cpp          |  610 ++++++++++++++
+ src/skippy/receipts_internal.h          |  409 +++++++++
+ src/skippy/receipts_layers.cpp          |  610 +++++++++++++
  src/skippy/receipts_layers.h            |  162 ++++
  src/skippy/receipts_mixing_state.cpp    |  162 ++++
  src/skippy/receipts_mixing_state.h      |   34 +
- src/skippy/receipts_readback.cpp        | 1013 +++++++++++++++++++++++
+ src/skippy/receipts_readback.cpp        | 1036 +++++++++++++++++++++++
  src/skippy/receipts_scratch.h           |   48 ++
  src/skippy/receipts_source.cpp          |   10 +
- src/skippy/receipts_state.cpp           |  280 +++++++
+ src/skippy/receipts_state.cpp           |  280 ++++++
  src/skippy/receipts_storage.h           |   23 +
- src/skippy/receipts_token_axis.cpp      |  429 ++++++++++
- src/skippy/receipts_token_axis.h        |  116 +++
+ src/skippy/receipts_token_axis.cpp      |  431 ++++++++++
+ src/skippy/receipts_token_axis.h        |  118 +++
  src/skippy/receipts_values.h            |   80 ++
  src/skippy/runtime_types.h              |    7 +
  src/skippy/sampling_config.cpp          |    5 +
@@ -126,7 +126,7 @@ ABI 0.1.78 -> 0.1.91.
  tests/test-skippy-kv-place-together.cpp |   29 +
  tests/test-skippy-receipt-classify.cpp  |  532 ++++++++++++
  tests/test-skippy-receipt-draw.cpp      |  137 +++
- 49 files changed, 8556 insertions(+), 9 deletions(-)
+ 49 files changed, 8609 insertions(+), 9 deletions(-)
  create mode 100644 ggml/src/ggml-cuda/receipt-digest.cu
  create mode 100644 ggml/src/ggml-cuda/receipt-digest.cuh
  create mode 100644 include/skippy/receipts.h
@@ -156,7 +156,7 @@ ABI 0.1.78 -> 0.1.91.
  create mode 100644 tests/test-skippy-receipt-draw.cpp
 
 diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
-index 18485449f..358097863 100644
+index 18485449f0c3a02e522645c2263311cae0ade483..3580978635ef6f79cf008f7d09e99e1c1752221a 100644
 --- a/ggml/src/ggml-cuda/ggml-cuda.cu
 +++ b/ggml/src/ggml-cuda/ggml-cuda.cu
 @@ -28,6 +28,7 @@
@@ -179,7 +179,7 @@ index 18485449f..358097863 100644
  
 diff --git a/ggml/src/ggml-cuda/receipt-digest.cu b/ggml/src/ggml-cuda/receipt-digest.cu
 new file mode 100644
-index 000000000..469dcd1a7
+index 0000000000000000000000000000000000000000..469dcd1a7b1bcbe8ce8c798cc9c7958f2f8f0c47
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/receipt-digest.cu
 @@ -0,0 +1,377 @@
@@ -562,7 +562,7 @@ index 000000000..469dcd1a7
 +}
 diff --git a/ggml/src/ggml-cuda/receipt-digest.cuh b/ggml/src/ggml-cuda/receipt-digest.cuh
 new file mode 100644
-index 000000000..c4100f38c
+index 0000000000000000000000000000000000000000..c4100f38c138c380b97d649e68253036555d0ee2
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/receipt-digest.cuh
 @@ -0,0 +1,46 @@
@@ -613,7 +613,7 @@ index 000000000..c4100f38c
 +        uint64_t       * bases,
 +        void           * out);
 diff --git a/ggml/src/ggml-metal/ggml-metal.cpp b/ggml/src/ggml-metal/ggml-metal.cpp
-index c54e571c8..449980b74 100644
+index c54e571c84e773c65b6a880628a2a729880ad04d..449980b74ec8856a652a4b3d6fae7d9eebaeb304 100644
 --- a/ggml/src/ggml-metal/ggml-metal.cpp
 +++ b/ggml/src/ggml-metal/ggml-metal.cpp
 @@ -1018,7 +1018,15 @@ static void ggml_backend_metal_fusion_set_enabled(ggml_backend_fusion_t finfo, b
@@ -633,7 +633,7 @@ index c54e571c8..449980b74 100644
          return (void *)ggml_backend_metal_get_features;
      }
 diff --git a/include/skippy.h b/include/skippy.h
-index 27f96181e..abe4423e7 100644
+index d60181cac36eeba19ba9e6c36849f0030c8e00b4..135aecede378ead50d08e1814faceba65409b083 100644
 --- a/include/skippy.h
 +++ b/include/skippy.h
 @@ -25,6 +25,7 @@
@@ -645,7 +645,7 @@ index 27f96181e..abe4423e7 100644
  #include "skippy/system_one.h"
  #include "skippy/laya.h"
 diff --git a/include/skippy/common.h b/include/skippy/common.h
-index ee9bb3f1f..5a2a5cbc0 100644
+index 6d2c2f5f033aee2e20ac7d07eade087853aea12a..67ad80952fb873b7f8afada0e190b58f470fb501 100644
 --- a/include/skippy/common.h
 +++ b/include/skippy/common.h
 @@ -46,7 +46,7 @@ extern "C" {
@@ -659,7 +659,7 @@ index ee9bb3f1f..5a2a5cbc0 100644
  #define SKIPPY_DEPRECATED(message) __declspec(deprecated(message))
 diff --git a/include/skippy/receipts.h b/include/skippy/receipts.h
 new file mode 100644
-index 000000000..fad8dad03
+index 0000000000000000000000000000000000000000..fad8dad03b6d17d6016a77cff4462ea5a68fc892
 --- /dev/null
 +++ b/include/skippy/receipts.h
 @@ -0,0 +1,719 @@
@@ -1383,7 +1383,7 @@ index 000000000..fad8dad03
 +
 +#endif // SKIPPY_RECEIPTS_H
 diff --git a/include/skippy/sampling.h b/include/skippy/sampling.h
-index c1a755c4c..2ff44e01e 100644
+index c1a755c4cc795170d3a71ae89f91a05ecb9b3a40..2ff44e01ebb25e4c616d3d06641ef7a795332b73 100644
 --- a/include/skippy/sampling.h
 +++ b/include/skippy/sampling.h
 @@ -20,6 +20,12 @@ extern "C" {
@@ -1400,7 +1400,7 @@ index c1a755c4c..2ff44e01e 100644
  enum skippy_sampler_type {
      SKIPPY_SAMPLER_PENALTIES = 1,
 diff --git a/src/CMakeLists.txt b/src/CMakeLists.txt
-index 74622f4ea..87eaa0d7e 100644
+index 16c787fbcd685750bc63470837d30cf48e3d99e2..4ae34689a0ae5e1b9b958730cf35f537693c3ecf 100644
 --- a/src/CMakeLists.txt
 +++ b/src/CMakeLists.txt
 @@ -89,6 +89,18 @@ add_library(llama
@@ -1422,9 +1422,9 @@ index 74622f4ea..87eaa0d7e 100644
              skippy/stage_slice_plan.cpp
              skippy/stage_plan.cpp
              skippy/stage_realization.cpp
-@@ -136,6 +148,33 @@ set_source_files_properties(${LLAMA_MODELS_SOURCES}
- # composites so those definitions stay in their own translation unit.
- set_source_files_properties(skippy/asr.cpp PROPERTIES SKIP_UNITY_BUILD_INCLUSION ON)
+@@ -131,6 +143,33 @@ set_source_files_properties(${LLAMA_CORE_SOURCES} ../include/llama.h unicode.h .
+ set_source_files_properties(${LLAMA_MODELS_SOURCES}
+     PROPERTIES SKIP_UNITY_BUILD_INCLUSION ON)
  
 +# The receipt sources keep small file-local helpers; keep them in their
 +# own translation units.
@@ -1457,7 +1457,7 @@ index 74622f4ea..87eaa0d7e 100644
  
  # The Clef decision read renders the model's `systemone` chat template with
 diff --git a/src/llama-context.cpp b/src/llama-context.cpp
-index ff6538748..c5b2a4aa7 100644
+index ff653874873ae6ff96922e1bb008ce371033912b..c5b2a4aa7140f0552eae1fb8e0fe0582f314e0d9 100644
 --- a/src/llama-context.cpp
 +++ b/src/llama-context.cpp
 @@ -17,6 +17,7 @@
@@ -1562,7 +1562,7 @@ index ff6538748..c5b2a4aa7 100644
      if ((cache_capabilities & skippy_cache_admitted_capabilities) != skippy_cache_admitted_capabilities) {
          LLAMA_LOG_ERROR("%s: reserved graph state exceeds loaded cache admission\n", __func__);
 diff --git a/src/llama-context.h b/src/llama-context.h
-index e09428d41..4b9e2b2a3 100644
+index e09428d41be74052aadb0b914977b376c7b3e6be..4b9e2b2a333851dee9f12dfd5439fb4d1faa709f 100644
 --- a/src/llama-context.h
 +++ b/src/llama-context.h
 @@ -50,6 +50,7 @@ llama_context * llama_init_from_model_with_graph_inputs(
@@ -1593,7 +1593,7 @@ index e09428d41..4b9e2b2a3 100644
  
      // pointers and buffer types used for the compute buffer of each backend
 diff --git a/src/llama-graph.cpp b/src/llama-graph.cpp
-index c32fcdde2..8d502e907 100644
+index c32fcdde2176b24da4e2504aa2f92f2a6d44abe0..8d502e9078cabb2679422e41f29ec796c2536c90 100644
 --- a/src/llama-graph.cpp
 +++ b/src/llama-graph.cpp
 @@ -1782,6 +1782,7 @@ void llm_graph_result::reset() {
@@ -1632,7 +1632,7 @@ index c32fcdde2..8d502e907 100644
          ggml_cgraph * graph,
          std::vector<skippy_activation_port> imports,
 diff --git a/src/llama-graph.h b/src/llama-graph.h
-index 6e12da792..22d718095 100644
+index 6e12da7921b583544e3304596071bd4621a43cf0..22d7180957033d8fb1b5887a8ce7c91d2fe7ed9f 100644
 --- a/src/llama-graph.h
 +++ b/src/llama-graph.h
 @@ -18,6 +18,7 @@
@@ -1669,7 +1669,7 @@ index 6e12da792..22d718095 100644
      std::vector<skippy_input_choice> input_choices;
  
 diff --git a/src/llama-kv-cache.cpp b/src/llama-kv-cache.cpp
-index bc8fdc058..6db5e5b0e 100644
+index bc8fdc0585c52bc840e7a8f133b2b9dc90baa4c6..6db5e5b0ea5ba83e0fc73bacee07511bbb078edc 100644
 --- a/src/llama-kv-cache.cpp
 +++ b/src/llama-kv-cache.cpp
 @@ -551,6 +551,8 @@ void llama_kv_cache::init_rotation(const char * name_tag) {
@@ -2106,7 +2106,7 @@ index bc8fdc058..6db5e5b0e 100644
      // Full-cache and update contexts do not carry a concrete ubatch/slot pair.
      if (ubatches.empty() || sinfos.empty() || i_cur >= ubatches.size() || i_cur >= sinfos.size()) {
 diff --git a/src/llama-kv-cache.h b/src/llama-kv-cache.h
-index b719f22c1..e4c3930b3 100644
+index b719f22c1857bc6d9550800fa7dc70d14508394b..e4c3930b3cf4df11a3a859d87ca44147ff7b3872 100644
 --- a/src/llama-kv-cache.h
 +++ b/src/llama-kv-cache.h
 @@ -5,7 +5,10 @@
@@ -2201,7 +2201,7 @@ index b719f22c1..e4c3930b3 100644
  
      // the rows of a group view of the current ubatch, see llama_ubatch::group_view()
 diff --git a/src/llama-kv-cells.h b/src/llama-kv-cells.h
-index d30090efd..6f3463d58 100644
+index d30090efd63eb042f97f5dafd00d4870fd586b27..6f3463d585a21e3a17f021ab060f5ffee41a073f 100644
 --- a/src/llama-kv-cells.h
 +++ b/src/llama-kv-cells.h
 @@ -664,11 +664,19 @@ public:
@@ -2226,7 +2226,7 @@ index d30090efd..6f3463d58 100644
          struct share {
              llama_seq_id          seq;
 diff --git a/src/skippy/chat_sampling.cpp b/src/skippy/chat_sampling.cpp
-index 2d266fbb7..a6cefa9f3 100644
+index 2d266fbb71755be7e27aeed0f756f6b0f19ba364..a6cefa9f3b887f8161a0ff6599f9315425e18c69 100644
 --- a/src/skippy/chat_sampling.cpp
 +++ b/src/skippy/chat_sampling.cpp
 @@ -3,6 +3,7 @@
@@ -2248,7 +2248,7 @@ index 2d266fbb7..a6cefa9f3 100644
      skippy_mark_context_synchronized(session->stage_model);
      const auto * candidates = common_sampler_get_candidates(session->sampler, false);
 diff --git a/src/skippy/model_lifecycle.cpp b/src/skippy/model_lifecycle.cpp
-index caa9fcd6d..1029871f6 100644
+index caa9fcd6de0d0dabfe636feba45bbdd1808bf87f..1029871f6afa3ac151f93449cb7a6d6507a11161 100644
 --- a/src/skippy/model_lifecycle.cpp
 +++ b/src/skippy/model_lifecycle.cpp
 @@ -110,6 +110,8 @@ enum skippy_status skippy_model_free(
@@ -2261,10 +2261,10 @@ index caa9fcd6d..1029871f6 100644
              llama_free(model->ctx);
          }
 diff --git a/src/skippy/model_loading.cpp b/src/skippy/model_loading.cpp
-index 0e3b77c2b..22797b9e3 100644
+index 0d47fe193c00884914b276ad47f82c6d1d5e3121..b216826de850cf91ffe0b045926bbccc45fceab8 100644
 --- a/src/skippy/model_loading.cpp
 +++ b/src/skippy/model_loading.cpp
-@@ -22,6 +22,7 @@
+@@ -23,6 +23,7 @@
  #include "llama-model-loader.h"
  #include "model_load_config_internal.h"
  #include "skippy/graph_identity.h"
@@ -2272,7 +2272,7 @@ index 0e3b77c2b..22797b9e3 100644
  #include "skippy/state_memory.h"
  #include "skippy/trace_scope.h"
  #include "../vendor/nlohmann/json.hpp"
-@@ -803,6 +804,9 @@ enum skippy_status skippy_finish_model_open(
+@@ -817,6 +818,9 @@ enum skippy_status skippy_finish_model_open(
      context_trace.set_detail("target");
      stage_model->ctx = llama_init_from_model_with_graph_inputs(model, params, graph_build_inputs);
      context_trace.end();
@@ -2284,7 +2284,7 @@ index 0e3b77c2b..22797b9e3 100644
          if (event_scope != nullptr) {
 diff --git a/src/skippy/receipts.cpp b/src/skippy/receipts.cpp
 new file mode 100644
-index 000000000..e2974e09d
+index 0000000000000000000000000000000000000000..c0c13d90ca04036672478b539182f721f5f87b11
 --- /dev/null
 +++ b/src/skippy/receipts.cpp
 @@ -0,0 +1,884 @@
@@ -3174,7 +3174,7 @@ index 000000000..e2974e09d
 +}
 diff --git a/src/skippy/receipts_attention.cpp b/src/skippy/receipts_attention.cpp
 new file mode 100644
-index 000000000..e8d5fe245
+index 0000000000000000000000000000000000000000..e8d5fe24555f67e7132034dd6f5e9408f19276ee
 --- /dev/null
 +++ b/src/skippy/receipts_attention.cpp
 @@ -0,0 +1,215 @@
@@ -3395,7 +3395,7 @@ index 000000000..e8d5fe245
 +}
 diff --git a/src/skippy/receipts_attention.h b/src/skippy/receipts_attention.h
 new file mode 100644
-index 000000000..23fb6a936
+index 0000000000000000000000000000000000000000..23fb6a936c49eb647e9fe5e5b705a7d081627243
 --- /dev/null
 +++ b/src/skippy/receipts_attention.h
 @@ -0,0 +1,72 @@
@@ -3473,7 +3473,7 @@ index 000000000..23fb6a936
 +        const std::unordered_set<const ggml_tensor *> & constants);
 diff --git a/src/skippy/receipts_digest.cpp b/src/skippy/receipts_digest.cpp
 new file mode 100644
-index 000000000..e4944141f
+index 0000000000000000000000000000000000000000..e4944141f2f379c5205dad506cfa52549cd549f0
 --- /dev/null
 +++ b/src/skippy/receipts_digest.cpp
 @@ -0,0 +1,150 @@
@@ -3629,7 +3629,7 @@ index 000000000..e4944141f
 +}
 diff --git a/src/skippy/receipts_draw.cpp b/src/skippy/receipts_draw.cpp
 new file mode 100644
-index 000000000..2135b3f17
+index 0000000000000000000000000000000000000000..2135b3f17ee3f28401a3ceb963551dc603bcf8c8
 --- /dev/null
 +++ b/src/skippy/receipts_draw.cpp
 @@ -0,0 +1,179 @@
@@ -3814,7 +3814,7 @@ index 000000000..2135b3f17
 +}
 diff --git a/src/skippy/receipts_draw.h b/src/skippy/receipts_draw.h
 new file mode 100644
-index 000000000..ce84702f7
+index 0000000000000000000000000000000000000000..ce84702f79faaa2688c1d967396fa7d507718ed4
 --- /dev/null
 +++ b/src/skippy/receipts_draw.h
 @@ -0,0 +1,33 @@
@@ -3853,7 +3853,7 @@ index 000000000..ce84702f7
 +void skippy_receipt_draw_set_index(llama_sampler * chain, uint64_t index);
 diff --git a/src/skippy/receipts_glue.cpp b/src/skippy/receipts_glue.cpp
 new file mode 100644
-index 000000000..4740dd542
+index 0000000000000000000000000000000000000000..93fe3133a110712f92127ce7457aab923b502ba9
 --- /dev/null
 +++ b/src/skippy/receipts_glue.cpp
 @@ -0,0 +1,428 @@
@@ -4287,7 +4287,7 @@ index 000000000..4740dd542
 +}
 diff --git a/src/skippy/receipts_graph.cpp b/src/skippy/receipts_graph.cpp
 new file mode 100644
-index 000000000..928c24c59
+index 0000000000000000000000000000000000000000..928c24c5988167914cf4721f8fee863dcb755fc4
 --- /dev/null
 +++ b/src/skippy/receipts_graph.cpp
 @@ -0,0 +1,816 @@
@@ -5109,7 +5109,7 @@ index 000000000..928c24c59
 +}
 diff --git a/src/skippy/receipts_internal.h b/src/skippy/receipts_internal.h
 new file mode 100644
-index 000000000..f52ce9f0e
+index 0000000000000000000000000000000000000000..3b659e27f85a3e34150b585f24094807831cb4da
 --- /dev/null
 +++ b/src/skippy/receipts_internal.h
 @@ -0,0 +1,409 @@
@@ -5524,7 +5524,7 @@ index 000000000..f52ce9f0e
 +        llama_context & ctx, int32_t seq, const uint8_t * bytes, size_t n_bytes, std::string & error);
 diff --git a/src/skippy/receipts_layers.cpp b/src/skippy/receipts_layers.cpp
 new file mode 100644
-index 000000000..efb52d03c
+index 0000000000000000000000000000000000000000..efb52d03c91ef2666f3dd43fab55ee0642232ea7
 --- /dev/null
 +++ b/src/skippy/receipts_layers.cpp
 @@ -0,0 +1,610 @@
@@ -6140,7 +6140,7 @@ index 000000000..efb52d03c
 +}
 diff --git a/src/skippy/receipts_layers.h b/src/skippy/receipts_layers.h
 new file mode 100644
-index 000000000..4d87c6753
+index 0000000000000000000000000000000000000000..4d87c6753986417641915979c856011bd3a2638c
 --- /dev/null
 +++ b/src/skippy/receipts_layers.h
 @@ -0,0 +1,162 @@
@@ -6308,7 +6308,7 @@ index 000000000..4d87c6753
 +int64_t skippy_receipt_columns(const skippy_receipt_value & value);
 diff --git a/src/skippy/receipts_mixing_state.cpp b/src/skippy/receipts_mixing_state.cpp
 new file mode 100644
-index 000000000..b7e159633
+index 0000000000000000000000000000000000000000..b7e15963307a8c63a14256a2afc8148b6aa1d6b5
 --- /dev/null
 +++ b/src/skippy/receipts_mixing_state.cpp
 @@ -0,0 +1,162 @@
@@ -6476,7 +6476,7 @@ index 000000000..b7e159633
 +}
 diff --git a/src/skippy/receipts_mixing_state.h b/src/skippy/receipts_mixing_state.h
 new file mode 100644
-index 000000000..01d8a995f
+index 0000000000000000000000000000000000000000..01d8a995f0ec2814fd71df14c558def481ab8607
 --- /dev/null
 +++ b/src/skippy/receipts_mixing_state.h
 @@ -0,0 +1,34 @@
@@ -6516,7 +6516,7 @@ index 000000000..01d8a995f
 +        std::vector<skippy_receipt_state> & states);
 diff --git a/src/skippy/receipts_readback.cpp b/src/skippy/receipts_readback.cpp
 new file mode 100644
-index 000000000..c6e584621
+index 0000000000000000000000000000000000000000..4361f64630b705966de3db4de0a3e812504f1a1f
 --- /dev/null
 +++ b/src/skippy/receipts_readback.cpp
 @@ -0,0 +1,1036 @@
@@ -7558,7 +7558,7 @@ index 000000000..c6e584621
 +}
 diff --git a/src/skippy/receipts_scratch.h b/src/skippy/receipts_scratch.h
 new file mode 100644
-index 000000000..8293c7348
+index 0000000000000000000000000000000000000000..8293c7348c0cc8e1ec9c2136840145ae069bd29e
 --- /dev/null
 +++ b/src/skippy/receipts_scratch.h
 @@ -0,0 +1,48 @@
@@ -7612,7 +7612,7 @@ index 000000000..8293c7348
 +};
 diff --git a/src/skippy/receipts_source.cpp b/src/skippy/receipts_source.cpp
 new file mode 100644
-index 000000000..b1404e74b
+index 0000000000000000000000000000000000000000..b1404e74b1fdb134c8ee64daa2f6c86b4afb1757
 --- /dev/null
 +++ b/src/skippy/receipts_source.cpp
 @@ -0,0 +1,10 @@
@@ -7628,7 +7628,7 @@ index 000000000..b1404e74b
 +}
 diff --git a/src/skippy/receipts_state.cpp b/src/skippy/receipts_state.cpp
 new file mode 100644
-index 000000000..18a9713cf
+index 0000000000000000000000000000000000000000..18a9713cf6dfd58b5b705c54108d45719e99c364
 --- /dev/null
 +++ b/src/skippy/receipts_state.cpp
 @@ -0,0 +1,280 @@
@@ -7914,7 +7914,7 @@ index 000000000..18a9713cf
 +}
 diff --git a/src/skippy/receipts_storage.h b/src/skippy/receipts_storage.h
 new file mode 100644
-index 000000000..1f4adbb1c
+index 0000000000000000000000000000000000000000..1f4adbb1c447195762050ccf942c5dfd1ad1c208
 --- /dev/null
 +++ b/src/skippy/receipts_storage.h
 @@ -0,0 +1,23 @@
@@ -7943,7 +7943,7 @@ index 000000000..1f4adbb1c
 +}
 diff --git a/src/skippy/receipts_token_axis.cpp b/src/skippy/receipts_token_axis.cpp
 new file mode 100644
-index 000000000..e0af3744e
+index 0000000000000000000000000000000000000000..e0af3744ee2f09c66da22cf664adebc4f3f3e146
 --- /dev/null
 +++ b/src/skippy/receipts_token_axis.cpp
 @@ -0,0 +1,431 @@
@@ -8380,7 +8380,7 @@ index 000000000..e0af3744e
 +}  // namespace skippy_receipt_token_axis
 diff --git a/src/skippy/receipts_token_axis.h b/src/skippy/receipts_token_axis.h
 new file mode 100644
-index 000000000..59930711f
+index 0000000000000000000000000000000000000000..59930711f885ec3317a0e5675b4c68d0eccad6a6
 --- /dev/null
 +++ b/src/skippy/receipts_token_axis.h
 @@ -0,0 +1,118 @@
@@ -8504,7 +8504,7 @@ index 000000000..59930711f
 +}  // namespace skippy_receipt_token_axis
 diff --git a/src/skippy/receipts_values.h b/src/skippy/receipts_values.h
 new file mode 100644
-index 000000000..04d9a0d8c
+index 0000000000000000000000000000000000000000..04d9a0d8c69931959df22f1a81ddb395139ca3a2
 --- /dev/null
 +++ b/src/skippy/receipts_values.h
 @@ -0,0 +1,80 @@
@@ -8589,7 +8589,7 @@ index 000000000..04d9a0d8c
 +
 +}  // namespace skippy_receipt_values
 diff --git a/src/skippy/runtime_types.h b/src/skippy/runtime_types.h
-index c6af63060..a0ac1630e 100644
+index c6af6306079e2ec3deb685b181ac82ce4549c626..a0ac1630e68012389e04a213946ed72a40ec6f40 100644
 --- a/src/skippy/runtime_types.h
 +++ b/src/skippy/runtime_types.h
 @@ -10,6 +10,7 @@
@@ -8614,7 +8614,7 @@ index c6af63060..a0ac1630e 100644
      bool has_input_activation_boundary = false;
      skippy_activation_boundary_desc input_activation_boundary = {};
 diff --git a/src/skippy/sampling_config.cpp b/src/skippy/sampling_config.cpp
-index 32b36bdcd..2e577f994 100644
+index 32b36bdcd413a58b384e5e5dd483569b815452cc..2e577f99462abfdda297c235babfb694e7749d65 100644
 --- a/src/skippy/sampling_config.cpp
 +++ b/src/skippy/sampling_config.cpp
 @@ -1,5 +1,6 @@
@@ -8636,7 +8636,7 @@ index 32b36bdcd..2e577f994 100644
      session->sampling_has_reasoning_budget = !params.reasoning_budget_start.empty() &&
              !params.reasoning_budget_end.empty() && (params.grammar_lazy || params.reasoning_budget_tokens >= 0);
 diff --git a/src/skippy/stage_realization.cpp b/src/skippy/stage_realization.cpp
-index 481528345..9791cd17d 100644
+index 481528345e1e9f936ab159cd78e6c901f0b794ec..9791cd17daab9b74728b282c2cf1f6a8376852c9 100644
 --- a/src/skippy/stage_realization.cpp
 +++ b/src/skippy/stage_realization.cpp
 @@ -297,6 +297,7 @@ void skippy_realize_stage_graph(
@@ -8648,7 +8648,7 @@ index 481528345..9791cd17d 100644
      ggml_cgraph * graph = ggml_new_graph_custom(
              result.get_ctx(), result.get_max_nodes(), false);
 diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
-index f07c0fc21..e65d53e4d 100644
+index b2fb29f8d8d5126778e8b24b81e84f910afde94b..760f5f93e46993e9d268b943131bd9badd8b7f35 100644
 --- a/tests/CMakeLists.txt
 +++ b/tests/CMakeLists.txt
 @@ -199,6 +199,8 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
@@ -8662,7 +8662,7 @@ index f07c0fc21..e65d53e4d 100644
      llama_build_and_test(test-unicode.cpp  LABEL behavior  LINK llama)
 diff --git a/tests/skippy-receipt-storage.h b/tests/skippy-receipt-storage.h
 new file mode 100644
-index 000000000..0ba005299
+index 0000000000000000000000000000000000000000..0ba005299b0ce081d3704b056f040837ac2374b3
 --- /dev/null
 +++ b/tests/skippy-receipt-storage.h
 @@ -0,0 +1,43 @@
@@ -8710,7 +8710,7 @@ index 000000000..0ba005299
 +
 +} // namespace receipt_storage_tests
 diff --git a/tests/test-skippy-kv-page-export.cpp b/tests/test-skippy-kv-page-export.cpp
-index 8c109c1e9..fd33f881d 100644
+index 8c109c1e9ab8fa8d88a5f3d0f11a14ea364c278d..fd33f881d13d0d4f32cb333338e3bbf8b836f802 100644
 --- a/tests/test-skippy-kv-page-export.cpp
 +++ b/tests/test-skippy-kv-page-export.cpp
 @@ -274,7 +274,29 @@ int main() {
@@ -8809,7 +8809,7 @@ index 8c109c1e9..fd33f881d 100644
      return 0;
  }
 diff --git a/tests/test-skippy-kv-place-together.cpp b/tests/test-skippy-kv-place-together.cpp
-index b7c50f142..e3eaf10c7 100644
+index b7c50f142b4007e2a5fe88373876c1952da40677..e3eaf10c7dece4289978fd7183ca91e154eab12f 100644
 --- a/tests/test-skippy-kv-place-together.cpp
 +++ b/tests/test-skippy-kv-place-together.cpp
 @@ -153,6 +153,34 @@ static void fragmented_pool() {
@@ -8857,7 +8857,7 @@ index b7c50f142..e3eaf10c7 100644
          std::printf("ok\n");
 diff --git a/tests/test-skippy-receipt-classify.cpp b/tests/test-skippy-receipt-classify.cpp
 new file mode 100644
-index 000000000..a8c9eb5aa
+index 0000000000000000000000000000000000000000..a8c9eb5aacf79ed043d5a42da91f34d255886496
 --- /dev/null
 +++ b/tests/test-skippy-receipt-classify.cpp
 @@ -0,0 +1,532 @@
@@ -9395,7 +9395,7 @@ index 000000000..a8c9eb5aa
 +}
 diff --git a/tests/test-skippy-receipt-draw.cpp b/tests/test-skippy-receipt-draw.cpp
 new file mode 100644
-index 000000000..3c3d6f245
+index 0000000000000000000000000000000000000000..3c3d6f2459690f0eeebc0512b84869c88e325777
 --- /dev/null
 +++ b/tests/test-skippy-receipt-draw.cpp
 @@ -0,0 +1,137 @@
@@ -9536,6 +9536,3 @@ index 000000000..3c3d6f245
 +    std::printf("receipt draw: ok\n");
 +    return 0;
 +}
--- 
-2.54.0
-

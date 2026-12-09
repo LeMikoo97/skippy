@@ -47,12 +47,7 @@ fn feature_bits_match_the_generated_header_values() {
         crate::FEATURE_RUNTIME_EVENTS,
         crate::bindings::skippy::skippy_feature::RuntimeEvents as u64
     );
-    assert_eq!(
-        crate::FEATURE_SPEECH_RECOGNITION,
-        crate::FEATURE_SPEECH_RECOGNITION
-    );
     assert_eq!(crate::FEATURE_STAGE_PLAN, 1 << 17);
-    assert_eq!(crate::FEATURE_SPEECH_RECOGNITION, 1 << 41);
     assert_eq!(crate::FEATURE_CLEF_DECISIONS, 1 << 42);
 }
 

@@ -1,6 +1,6 @@
 # `llama_cpp/patches` Retirement Ledger
 
-Snapshot at `origin/main` (`33618ce6`): **84** core patches (`llama_cpp/patches/*.patch`) + **28** `model_support` patches (`llama_cpp/patches/model_support/*.patch`) = **112 patches total** (zero unclassified), and **158** `skippy_*` bindings in `crates/skippy-ffi/src/bindings/skippy.rs`.
+Snapshot at `origin/main` (`33618ce6`): **84** core patches (`llama_cpp/patches/*.patch`) + **28** `model_support` patches (`llama_cpp/patches/model_support/*.patch`) = **112 patches total** (zero unclassified), and **147** `skippy_*` bindings in `crates/skippy-ffi/src/bindings/skippy.rs` (158 at the snapshot; R2-B retired the 11 `skippy_asr_*` functions).
 
 Target end-state: `include/skippy/*` and `src/skippy/*` are completely removed from `llama_cpp/patches/`, leaving only `KEEP-LLAMA-INTERNAL` and `UPSTREAM-FIX` patches.
 
@@ -19,7 +19,7 @@ Target end-state: `include/skippy/*` and `src/skippy/*` are completely removed f
 | Wave | Scope | Patches Retired / Shrunk | Prerequisite |
 |---|---|---|---|
 | **R1** | Single-closure link seam (`skippy-api-rs` ↔ `skippy-ffi`) + `dynamic-loader` shim + rebase `origin/port/mesh-2907-facade-contracts` (`argmax_sampling.h`, `selected_log_probs.h`, `host_experts.h`, `llama/causal_readout.h`, `verify_rollback.h`) | Cutover seam (follow-up: `cards/R1b-redesign-dynamic-native-runtime.md`) | Wave 0 (`Justfile` + `.clang-tidy`) |
-| **R2** | Pilot: Whisper ASR wrapper (`model_support/0009`) | Shrink `ms/0009` to build-only CMake; delete `skippy_asr_*` C ABI | Wave 0 + R1 (Phase B cutover) |
+| **R2** | Pilot: Whisper ASR wrapper (`model_support/0009`) | Shrink `ms/0009` to build-only CMake; delete `skippy_asr_*` C ABI. **Done** (R2-B): `crates/skippy-runtime/src/speech_recognition.rs` calls `skippy-api-rs`, and `skippy-ffi` carries 147 bindings | Wave 0 + R1 (Phase B cutover) |
 | **R3a** | Argmax + selected logits (`0013`, `0010`) | Delete `0013`, strip `0010` | R1 |
 | **R3b** | Per-token logprobs (`model_support/0010`) | Delete `ms/0010` | R1 + `logit_math` |
 | **R3c** | System One & Clef (`ms/0004`, `ms/0005`, `ms/0012`) | Delete `ms/0004`, `ms/0005`, `ms/0012` | R1 |
@@ -131,7 +131,7 @@ Target end-state: `include/skippy/*` and `src/skippy/*` are completely removed f
 | `0006-models-add-laya-decision-model-support.patch` | `RETIRE-HOST-HALF` | `include/{embed,rerank,encode,tokenize,sampling,stage_plan,llama/staged}.h` | `crates/skippy-runtime` (via `skippy-ffi`) |
 | `0007-fix-muse-glimmer-parse-implicit-reasoning-continuati.patch` | `KEEP-LLAMA-INTERNAL` | — (fix(muse-glimmer): parse implicit reasoning continuations) | — |
 | `0008-models-add-qwen3-moe-native-mtp.patch` | `KEEP-LLAMA-INTERNAL` | — (models: add Qwen3-MoE native MTP) | — |
-| `0009-skippy-add-whisper-speech-recognition.patch` | `RETIRE-HOST-HALF` | `include/asr.h`, `include/llama/asr.h` (new) | `speech_recognition.rs` |
+| `0009-skippy-add-whisper-speech-recognition.patch` | `RETIRE-HOST-HALF` | **Host half retired (R2-B)**: `include/skippy/asr.h`, `src/skippy/asr.cpp`, `#include "skippy/asr.h"` and `SKIPPY_FEATURE_SPEECH_RECOGNITION` are gone from the queue; the patch keeps only the `SKIPPY_WHISPER_SOURCE_DIR` CMake hook, which `WHOLE_ARCHIVE`-links `whisper` into a shared `libllama` so it still exports `whisper_*`. Destination: `include/asr.h`, `src/asr.cpp`, `include/llama/asr.h`, `src/llama/asr.cpp` (under `skippy_api/`), reached from `skippy-api-rs/skippy/src/lib.rs` | `speech_recognition.rs` (through `skippy-api-rs`, no `skippy-ffi` symbol) |
 | `0010-skippy-record-per-token-logprobs-while-sampling.patch` | `RETIRE-HOST-HALF` | `include/logprobs.h` (new, + `include/logit_math.h`) | `resident_prefix.rs`, `kv_pages.rs`, `session.rs`, `types.rs`, `tests.rs`, `verification_batch.rs` |
 | `0011-models-expose-glm5-next-stage-graph-semantics.patch` | `RETIRE-HOST-HALF` | `include/llama/` (host wrapper) | `crates/skippy-runtime` (via `skippy-ffi`) |
 | `0012-skippy-add-clef-joint-decision-reads.patch` | `RETIRE-HOST-HALF` | `include/clef.h` (new) | `clef.rs` |
@@ -152,24 +152,13 @@ Target end-state: `include/skippy/*` and `src/skippy/*` are completely removed f
 | `0027-skippy-reserve-resident-checkpoint-buffers-from-the.patch` | `RETIRE-FULL` | `include/llama/resident_prefix.h` (new) | `resident_prefix.rs`, `kv_pages.rs` |
 | `0028-skippy-import-stage-checkpoints-whole-and-check-recurrent-imports.patch` | `RETIRE-FULL` | `include/llama/resident_prefix.h` (new) | `resident_prefix.rs`, `kv_pages.rs` |
 
-## `skippy-ffi` Symbol Coverage (158 `skippy_*` bindings)
+## `skippy-ffi` Symbol Coverage (147 `skippy_*` bindings)
 
 | Symbol | Current Coverage / Target Wave | Live Callers |
 |---|---|---|
 | `skippy_abi_features` | Wave R4 Slice 3 (`stage_plan` / `session` / `native`) | none (re-exported / unused) |
 | `skippy_abi_version` | Wave R4 Slice 3 (`stage_plan` / `session` / `native`) | `artifact_plan_tests.rs`, `package.rs` |
 | `skippy_apply_chat_template_json` | Wave R4 Slice 3 (`stage_plan` / `session` / `native`) | `native.rs` |
-| `skippy_asr_decode_audio` | Wave R2 (`model_support/0009` pilot) | `speech_recognition.rs` |
-| `skippy_asr_model_free` | Covered (`skippy_api` `origin/main`) | `speech_recognition.rs` |
-| `skippy_asr_model_info_v1` | Covered (`skippy_api` `origin/main`) | `speech_recognition.rs` |
-| `skippy_asr_model_open` | Covered (`skippy_api` `origin/main`) | `speech_recognition.rs` |
-| `skippy_asr_result_duration_seconds` | Wave R2 (`model_support/0009` pilot) | `speech_recognition.rs` |
-| `skippy_asr_result_free` | Wave R2 (`model_support/0009` pilot) | `speech_recognition.rs` |
-| `skippy_asr_result_language` | Wave R2 (`model_support/0009` pilot) | `speech_recognition.rs` |
-| `skippy_asr_result_segment_count` | Wave R2 (`model_support/0009` pilot) | `speech_recognition.rs` |
-| `skippy_asr_result_segment_v1` | Wave R2 (`model_support/0009` pilot) | `speech_recognition.rs` |
-| `skippy_asr_samples_free` | Wave R2 (`model_support/0009` pilot) | `speech_recognition.rs` |
-| `skippy_asr_transcribe` | Wave R2 (`model_support/0009` pilot) | `speech_recognition.rs` |
 | `skippy_backend_device_at` | Wave R4 Slice 3 (`stage_plan` / `session` / `native`) | `devices.rs` |
 | `skippy_backend_device_count` | Wave R4 Slice 3 (`stage_plan` / `session` / `native`) | `devices.rs` |
 | `skippy_clear_runtime_event_reporter` | Wave R4 Slice 3 (`stage_plan` / `session` / `native`) | `runtime_event_reporter.rs`, `model_open_tests.rs` |

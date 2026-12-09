@@ -1,4 +1,4 @@
-From 9674df70ea5b4cf4264c4b608f42df18e7b39f89 Mon Sep 17 00:00:00 2001
+From 850ee551a063aed9d0cc1cc33ee05bb08d8e855d Mon Sep 17 00:00:00 2001
 From: Michael Neale <14976+michaelneale@users.noreply.github.com>
 Date: Thu, 29 Oct 2026 17:27:44 +1100
 Subject: [PATCH] skippy: add clef joint decision reads
@@ -11,22 +11,21 @@ in one micro-batch, as the upstream server does for clef.
  include/skippy/clef.h   | 144 +++++++++++
  include/skippy/common.h |   4 +-
  src/CMakeLists.txt      |  20 ++
- src/skippy/abi.cpp      |   1 +
+ src/skippy/abi.cpp      |   4 +-
  src/skippy/clef.cpp     | 517 ++++++++++++++++++++++++++++++++++++++++
- 6 files changed, 686 insertions(+), 1 deletion(-)
+ 6 files changed, 688 insertions(+), 2 deletions(-)
  create mode 100644 include/skippy/clef.h
  create mode 100644 src/skippy/clef.cpp
 
 diff --git a/include/skippy.h b/include/skippy.h
-index 37a15eea339f3dc3297ea99be6eef0d8c3ff4141..15d9af0320da4f7a647332ba7963c3dae991cccf 100644
+index 7bb7847b0248a1924f0fbd86d77c95ae4bbca66a..4943eed97a0a81bf18f26fd8328f9ec90b6d9dba 100644
 --- a/include/skippy.h
 +++ b/include/skippy.h
-@@ -29,6 +29,7 @@
+@@ -29,5 +29,6 @@
  #include "skippy/workloads.h"
  #include "skippy/system_one.h"
  #include "skippy/laya.h"
 +#include "skippy/clef.h"
- #include "skippy/asr.h"
  
  #endif // SKIPPY_H
 diff --git a/include/skippy/clef.h b/include/skippy/clef.h
@@ -180,7 +179,7 @@ index 0000000000000000000000000000000000000000..cf13822edddfcc88ab93a7fc7bae17b8
 +
 +#endif // SKIPPY_CLEF_H
 diff --git a/include/skippy/common.h b/include/skippy/common.h
-index d014c10da1e5fe6fd0cbd957a4ee61bbe3c2b884..63a16bd85b67620114d5a76537140610b1f73ebf 100644
+index 25f124ba8c9a1b1b85e800feda6922269bfb6f28..56035c0eab422a22e2f68996a53b861b4da0392e 100644
 --- a/include/skippy/common.h
 +++ b/include/skippy/common.h
 @@ -46,7 +46,7 @@ extern "C" {
@@ -192,17 +191,17 @@ index d014c10da1e5fe6fd0cbd957a4ee61bbe3c2b884..63a16bd85b67620114d5a76537140610
  
  #if defined(_MSC_VER)
  #define SKIPPY_DEPRECATED(message) __declspec(deprecated(message))
-@@ -114,6 +114,8 @@ enum skippy_feature {
+@@ -112,6 +112,8 @@ enum skippy_feature {
+ #define SKIPPY_FEATURE_CACHEGEN_KV_PAGE       (UINT64_C(1) << 39)
+ /** @brief Full-model Laya decision reads (`skippy/laya.h`). */
  #define SKIPPY_FEATURE_LAYA_DECISIONS         (UINT64_C(1) << 40)
- /** @brief Full-model speech recognition (`skippy/asr.h`). */
- #define SKIPPY_FEATURE_SPEECH_RECOGNITION     (UINT64_C(1) << 41)
 +/** @brief Joint Clef decision reads (`skippy/clef.h`). */
 +#define SKIPPY_FEATURE_CLEF_DECISIONS         (UINT64_C(1) << 42)
  
  enum skippy_status {
      SKIPPY_STATUS_OK                      = 0,
 diff --git a/src/CMakeLists.txt b/src/CMakeLists.txt
-index 41fc936e93d78accb11bc0dc1a9447e3892d2852..4f568de0fac3147fea085e7132fba962463a8a61 100644
+index 3fdd8f7d66d7a717c8127c471474f007f17aa84e..17ec9b4f5f314ab159f99a8e8fc397017ddee079 100644
 --- a/src/CMakeLists.txt
 +++ b/src/CMakeLists.txt
 @@ -103,6 +103,8 @@ add_library(llama
@@ -212,9 +211,9 @@ index 41fc936e93d78accb11bc0dc1a9447e3892d2852..4f568de0fac3147fea085e7132fba962
 +            skippy/clef.cpp
 +            $<TARGET_OBJECTS:llama-clef-template>
              ../tools/laya/laya.cpp
-             skippy/asr.cpp
              unicode.h
-@@ -137,6 +139,24 @@ set_source_files_properties(skippy/asr.cpp PROPERTIES SKIP_UNITY_BUILD_INCLUSION
+             ${LLAMA_MODELS_SOURCES}
+@@ -132,6 +134,24 @@ set_source_files_properties(${LLAMA_MODELS_SOURCES}
  
  configure_file(llama-version.h.in ${CMAKE_CURRENT_BINARY_DIR}/llama-version.h @ONLY)
  
@@ -240,17 +239,20 @@ index 41fc936e93d78accb11bc0dc1a9447e3892d2852..4f568de0fac3147fea085e7132fba962
  target_include_directories(llama PUBLIC ../include)
  target_compile_features   (llama PRIVATE cxx_std_17) # don't bump
 diff --git a/src/skippy/abi.cpp b/src/skippy/abi.cpp
-index ec369088b9395c5105d5356fd7b39a420c221bea..c772a376619df8ac204f51dd61eb59cc2169fa6d 100644
+index bce6251184f529def3f8215b3f711e2c096cf6a7..3d3cfd227cb1eee0a6aaae2dbbd0335f760623c0 100644
 --- a/src/skippy/abi.cpp
 +++ b/src/skippy/abi.cpp
-@@ -50,6 +50,7 @@ uint64_t skippy_abi_features(void) {
+@@ -49,7 +49,9 @@ uint64_t skippy_abi_features(void) {
+            SKIPPY_FEATURE_NON_CHAT_WORKLOADS |
             SKIPPY_FEATURE_SYSTEM_ONE |
             SKIPPY_FEATURE_CACHEGEN_KV_PAGE |
-            SKIPPY_FEATURE_LAYA_DECISIONS |
+-           SKIPPY_FEATURE_LAYA_DECISIONS;
++           SKIPPY_FEATURE_LAYA_DECISIONS |
 +           SKIPPY_FEATURE_CLEF_DECISIONS |
- #if defined(SKIPPY_HAS_WHISPER)
-            SKIPPY_FEATURE_SPEECH_RECOGNITION |
- #endif
++           0;
+ }
+ 
+ void skippy_error_free(struct skippy_error * error) {
 diff --git a/src/skippy/clef.cpp b/src/skippy/clef.cpp
 new file mode 100644
 index 0000000000000000000000000000000000000000..6ccd39221b8fc6c211c26a4090bf5b0a63a0d603
