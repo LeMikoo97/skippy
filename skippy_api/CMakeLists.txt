@@ -104,6 +104,7 @@ add_library(skippy_core STATIC
     src/task_pool.cpp
     src/asr.cpp
     src/clef.cpp
+    src/laya.cpp
     src/ngram_cache.cpp
     ${skippy_platform_sources}
 )
@@ -362,6 +363,7 @@ if(SKIPPY_API_BUILD_TESTS)
       tests/task_pool_test.cpp
       tests/asr_test.cpp
       tests/clef_test.cpp
+      tests/laya_test.cpp
       tests/ngram_cache_test.cpp
       fuzz/native_free_row_size.cpp
   )
