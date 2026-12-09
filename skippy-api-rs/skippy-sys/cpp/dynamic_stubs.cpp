@@ -24,6 +24,7 @@
 
 #include "ggml-backend.h"
 #include "ggml.h"
+#include "gguf.h"
 #include "llama.h"
 
 #include "skippy/common.h"
@@ -50,9 +51,17 @@ namespace {
 #define SKIPPY_SYS_ENTRY_POINTS(X)                                                                 \
     /* ggml.h */                                                                                   \
     X(ggml_blck_size, int64_t, (enum ggml_type type), (type))                                      \
-    X(ggml_type_size, size_t, (enum ggml_type type), (type))                                       \
+    X(ggml_free, void, (struct ggml_context * ctx), (ctx))                                         \
+    X(ggml_init, struct ggml_context*, (struct ggml_init_params params), (params))                 \
     X(ggml_log_get, void, (ggml_log_callback * log_callback, void** user_data),                    \
       (log_callback, user_data))                                                                   \
+    X(ggml_new_tensor, struct ggml_tensor*,                                                        \
+      (struct ggml_context * ctx, enum ggml_type type, int n_dims, const int64_t* ne),             \
+      (ctx, type, n_dims, ne))                                                                     \
+    X(ggml_set_name, struct ggml_tensor*, (struct ggml_tensor * tensor, const char* name),         \
+      (tensor, name))                                                                              \
+    X(ggml_tensor_overhead, size_t, (void), ())                                                    \
+    X(ggml_type_size, size_t, (enum ggml_type type), (type))                                       \
     /* ggml-backend.h */                                                                           \
     X(ggml_backend_dev_count, size_t, (void), ())                                                  \
     X(ggml_backend_dev_get, ggml_backend_dev_t, (size_t index), (index))                           \
@@ -62,6 +71,43 @@ namespace {
     X(ggml_backend_dev_type, enum ggml_backend_dev_type, (ggml_backend_dev_t device), (device))    \
     X(ggml_backend_load_all, void, (void), ())                                                     \
     X(ggml_backend_reg_count, size_t, (void), ())                                                  \
+    /* gguf.h */                                                                                   \
+    X(gguf_add_tensor, void, (struct gguf_context * ctx, const struct ggml_tensor* tensor),        \
+      (ctx, tensor))                                                                               \
+    X(gguf_find_key, int64_t, (const struct gguf_context* ctx, const char* key), (ctx, key))       \
+    X(gguf_free, void, (struct gguf_context * ctx), (ctx))                                         \
+    X(gguf_get_alignment, size_t, (const struct gguf_context* ctx), (ctx))                         \
+    X(gguf_get_data_offset, size_t, (const struct gguf_context* ctx), (ctx))                       \
+    X(gguf_get_kv_type, enum gguf_type, (const struct gguf_context* ctx, int64_t key_id),          \
+      (ctx, key_id))                                                                               \
+    X(gguf_get_n_tensors, int64_t, (const struct gguf_context* ctx), (ctx))                        \
+    X(gguf_get_tensor_name, const char*, (const struct gguf_context* ctx, int64_t tensor_id),      \
+      (ctx, tensor_id))                                                                            \
+    X(gguf_get_tensor_ne, const int64_t*, (const struct gguf_context* ctx, int64_t tensor_id),     \
+      (ctx, tensor_id))                                                                            \
+    X(gguf_get_tensor_offset, size_t, (const struct gguf_context* ctx, int64_t tensor_id),         \
+      (ctx, tensor_id))                                                                            \
+    X(gguf_get_tensor_size, size_t, (const struct gguf_context* ctx, int64_t tensor_id),           \
+      (ctx, tensor_id))                                                                            \
+    X(gguf_get_tensor_type, enum ggml_type, (const struct gguf_context* ctx, int64_t tensor_id),   \
+      (ctx, tensor_id))                                                                            \
+    X(gguf_get_val_u16, uint16_t, (const struct gguf_context* ctx, int64_t key_id), (ctx, key_id)) \
+    X(gguf_init_empty, struct gguf_context*, (void), ())                                           \
+    X(gguf_init_from_file, struct gguf_context*,                                                   \
+      (const char* fname, struct gguf_init_params params), (fname, params))                        \
+    X(gguf_remove_key, int64_t, (struct gguf_context * ctx, const char* key), (ctx, key))          \
+    X(gguf_set_arr_data, void,                                                                     \
+      (struct gguf_context * ctx, const char* key, enum gguf_type type, const void* data,          \
+       size_t n),                                                                                  \
+      (ctx, key, type, data, n))                                                                   \
+    X(gguf_set_kv, void, (struct gguf_context * ctx, const struct gguf_context* src), (ctx, src))  \
+    X(gguf_set_val_bool, void, (struct gguf_context * ctx, const char* key, bool val),             \
+      (ctx, key, val))                                                                             \
+    X(gguf_set_val_u32, void, (struct gguf_context * ctx, const char* key, uint32_t val),          \
+      (ctx, key, val))                                                                             \
+    X(gguf_write_to_file, bool,                                                                    \
+      (const struct gguf_context* ctx, const char* fname, bool only_meta),                         \
+      (ctx, fname, only_meta))                                                                     \
     /* llama.h */                                                                                  \
     X(llama_backend_init, void, (void), ())                                                        \
     X(llama_batch_ext_add_token, int32_t,                                                          \

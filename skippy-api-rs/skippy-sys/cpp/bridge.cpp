@@ -56,6 +56,10 @@ template <> struct boundary_status<VocabStatus> {
     static constexpr auto allocation = VocabStatus::RuntimeError;
     static constexpr auto internal = VocabStatus::InternalError;
 };
+template <> struct boundary_status<PackageStatus> {
+    static constexpr auto allocation = PackageStatus::InternalError;
+    static constexpr auto internal = PackageStatus::InternalError;
+};
 
 namespace {
 
@@ -520,6 +524,50 @@ VocabBoolResult vocab_token_is_eog(const BorrowedLlamaModel* /*model*/,
     });
 }
 
+ModelPackageOpenResult model_package_open(rust::Str /*path*/) noexcept {
+    return guarded<ModelPackageOpenResult>([] {
+        return ModelPackageOpenResult{
+            .status = PackageStatus::Unsupported,
+            .info = nullptr,
+            .error = rust::String::lossy(kCoreOnly),
+        };
+    });
+}
+
+// NOLINTNEXTLINE(skippy-bridge-barrier): nothrow size getter; nothing can throw
+std::size_t ModelPackageInfo::tensor_count() const noexcept { return 0; }
+
+ModelPackageTensorResult ModelPackageInfo::tensor_at(std::size_t /*index*/) const noexcept {
+    return guarded<ModelPackageTensorResult>([] {
+        return ModelPackageTensorResult{
+            .status = PackageStatus::Unsupported,
+            .tensor = {},
+            .error = rust::String::lossy(kCoreOnly),
+        };
+    });
+}
+
+PackageWriteResult write_gguf_metadata_from_parts(rust::Slice<const rust::Str> /*input_paths*/,
+                                                  rust::Str /*output_path*/) noexcept {
+    return guarded<PackageWriteResult>([] {
+        return PackageWriteResult{
+            .status = PackageStatus::Unsupported,
+            .error = rust::String::lossy(kCoreOnly),
+        };
+    });
+}
+
+PackageWriteResult write_gguf_from_parts(rust::Slice<const rust::Str> /*input_paths*/,
+                                         rust::Str /*output_path*/,
+                                         bool /*consume_inputs*/) noexcept {
+    return guarded<PackageWriteResult>([] {
+        return PackageWriteResult{
+            .status = PackageStatus::Unsupported,
+            .error = rust::String::lossy(kCoreOnly),
+        };
+    });
+}
+
 } // namespace skippy::ffi
 
 #else // !SKIPPY_SYS_CORE_ONLY
@@ -543,10 +591,13 @@ VocabBoolResult vocab_token_is_eog(const BorrowedLlamaModel* /*model*/,
 #include "workload_error.h"
 
 #include <algorithm>
+#include <bit>
 #include <cstddef>
 #include <cstdint>
 #include <exception>
 #include <expected>
+#include <filesystem>
+#include <iterator>
 #include <new>
 #include <optional>
 #include <span>
@@ -1727,6 +1778,68 @@ static_assert(to_status(skippy::VocabErrorCode::InvalidArgument) == VocabStatus:
 static_assert(to_status(skippy::VocabErrorCode::RuntimeError) == VocabStatus::RuntimeError);
 static_assert(to_status(skippy::VocabErrorCode::Unsupported) == VocabStatus::Unsupported);
 
+constexpr PackageStatus to_status(skippy::PackageErrorCode code) noexcept {
+    switch (code) {
+    case skippy::PackageErrorCode::InvalidArgument: return PackageStatus::InvalidArgument;
+    case skippy::PackageErrorCode::ModelError: return PackageStatus::ModelError;
+    case skippy::PackageErrorCode::IoError: return PackageStatus::IoError;
+    case skippy::PackageErrorCode::InternalError: return PackageStatus::InternalError;
+    case skippy::PackageErrorCode::Unsupported: return PackageStatus::Unsupported;
+    }
+    return PackageStatus::InternalError;
+}
+
+constexpr PackageTensorRole to_ffi(skippy::PackageTensorRole role) noexcept {
+    switch (role) {
+    case skippy::PackageTensorRole::Unknown: return PackageTensorRole::Unknown;
+    case skippy::PackageTensorRole::Metadata: return PackageTensorRole::Metadata;
+    case skippy::PackageTensorRole::Embedding: return PackageTensorRole::Embedding;
+    case skippy::PackageTensorRole::Layer: return PackageTensorRole::Layer;
+    case skippy::PackageTensorRole::FinalNorm: return PackageTensorRole::FinalNorm;
+    case skippy::PackageTensorRole::Output: return PackageTensorRole::Output;
+    }
+    return PackageTensorRole::Unknown;
+}
+
+static_assert(std::to_underlying(PackageTensorRole::Unknown) ==
+              std::to_underlying(skippy::PackageTensorRole::Unknown));
+static_assert(std::to_underlying(PackageTensorRole::Metadata) ==
+              std::to_underlying(skippy::PackageTensorRole::Metadata));
+static_assert(std::to_underlying(PackageTensorRole::Embedding) ==
+              std::to_underlying(skippy::PackageTensorRole::Embedding));
+static_assert(std::to_underlying(PackageTensorRole::Layer) ==
+              std::to_underlying(skippy::PackageTensorRole::Layer));
+static_assert(std::to_underlying(PackageTensorRole::FinalNorm) ==
+              std::to_underlying(skippy::PackageTensorRole::FinalNorm));
+static_assert(std::to_underlying(PackageTensorRole::Output) ==
+              std::to_underlying(skippy::PackageTensorRole::Output));
+
+template <typename Result> Result package_failed(const skippy::PackageFailure& failure) noexcept {
+    Result result{};
+    result.status = to_status(failure.code);
+    result.error = rust::String::lossy(failure.message);
+    return result;
+}
+
+char8_t to_char8(char ch) { return std::bit_cast<char8_t>(ch); }
+
+std::filesystem::path path_from_utf8(rust::Str utf8) {
+    std::u8string u8;
+    u8.reserve(utf8.size());
+    std::ranges::transform(std::span<const char>{utf8.data(), utf8.size()}, std::back_inserter(u8),
+                           to_char8);
+    return std::filesystem::path{u8};
+}
+
+std::vector<std::filesystem::path> paths_from_utf8(rust::Slice<const rust::Str> inputs) {
+    std::vector<std::filesystem::path> paths;
+    paths.reserve(inputs.size());
+    std::ranges::transform(std::span<const rust::Str>{inputs.data(), inputs.size()},
+                           std::back_inserter(paths),
+                           [](rust::Str path) { return path_from_utf8(path); });
+    return paths;
+}
+
 } // namespace
 
 VocabTokenizeResult vocab_tokenize_bounded(const BorrowedLlamaModel* model, rust::Str text,
@@ -1780,6 +1893,63 @@ VocabBoolResult vocab_token_is_eog(const BorrowedLlamaModel* model, std::int32_t
     });
 }
 
+ModelPackageOpenResult model_package_open(rust::Str path) noexcept {
+    return guarded<ModelPackageOpenResult>([&] {
+        auto opened = skippy::llama::ModelPackageInfo::open(path_from_utf8(path));
+        if (!opened) return package_failed<ModelPackageOpenResult>(opened.error());
+        return ModelPackageOpenResult{
+            .status = PackageStatus::Ok,
+            .info = std::make_unique<ModelPackageInfo>(std::move(*opened)),
+            .error = {},
+        };
+    });
+}
+
+// NOLINTNEXTLINE(skippy-bridge-barrier): nothrow size getter; nothing can throw
+std::size_t ModelPackageInfo::tensor_count() const noexcept { return info_.tensor_count(); }
+
+ModelPackageTensorResult ModelPackageInfo::tensor_at(std::size_t index) const noexcept {
+    return guarded<ModelPackageTensorResult>([&] {
+        const auto tensor = info_.tensor_at(index);
+        if (!tensor) return package_failed<ModelPackageTensorResult>(tensor.error());
+        return ModelPackageTensorResult{
+            .status = PackageStatus::Ok,
+            .tensor =
+                PackageTensorInfo{
+                    .name = rust::String::lossy(tensor->name),
+                    .has_layer_index = tensor->layer_index.has_value(),
+                    .layer_index = tensor->layer_index.value_or(0),
+                    .role = to_ffi(tensor->role),
+                    .ggml_type = tensor->ggml_type,
+                    .byte_size = tensor->byte_size,
+                    .element_count = tensor->element_count,
+                },
+            .error = {},
+        };
+    });
+}
+
+PackageWriteResult write_gguf_metadata_from_parts(rust::Slice<const rust::Str> input_paths,
+                                                  rust::Str output_path) noexcept {
+    return guarded<PackageWriteResult>([&] {
+        const auto inputs = paths_from_utf8(input_paths);
+        const auto output = path_from_utf8(output_path);
+        const auto result = skippy::llama::write_gguf_metadata_from_parts(inputs, output);
+        if (!result) return package_failed<PackageWriteResult>(result.error());
+        return PackageWriteResult{.status = PackageStatus::Ok, .error = {}};
+    });
+}
+
+PackageWriteResult write_gguf_from_parts(rust::Slice<const rust::Str> input_paths,
+                                         rust::Str output_path, bool consume_inputs) noexcept {
+    return guarded<PackageWriteResult>([&] {
+        const auto inputs = paths_from_utf8(input_paths);
+        const auto output = path_from_utf8(output_path);
+        const auto result = skippy::llama::write_gguf_from_parts(inputs, output, consume_inputs);
+        if (!result) return package_failed<PackageWriteResult>(result.error());
+        return PackageWriteResult{.status = PackageStatus::Ok, .error = {}};
+    });
+}
 } // namespace skippy::ffi
 
 #endif // SKIPPY_SYS_CORE_ONLY

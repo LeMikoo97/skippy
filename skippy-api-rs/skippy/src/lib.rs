@@ -18,6 +18,7 @@
 //! sessions of one runtime is a type-system fact, not a runtime one.
 
 use std::marker::PhantomData;
+use std::path::Path;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use skippy_sys as sys;
@@ -1124,6 +1125,7 @@ const _: fn() = || {
     assert_send::<ClefModel>();
     // The owner's thread model is immutable-after-construction (see `AsrModel`).
     assert_send_sync::<AsrModel>();
+    assert_send_sync::<ModelPackageInfo>();
 };
 
 pub use skippy_sys::{ClefMetadataEntry, ClefModelInfo, ClefOrder};
@@ -1382,6 +1384,185 @@ pub fn backend_devices() -> Result<Vec<BackendDevice>, BackendDeviceError> {
         S::AllocationFailed => Err(BackendDeviceError::AllocationFailed),
         _ => Err(BackendDeviceError::Internal { message: result.error }),
     }
+}
+
+/// Architectural role of a tensor inside a GGUF model package.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum TensorRole {
+    Unknown,
+    Metadata,
+    Embedding,
+    Layer,
+    FinalNorm,
+    Output,
+}
+
+/// Parsed metadata for one tensor inside a GGUF model package.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct PackageTensorInfo {
+    pub name: String,
+    pub layer_index: Option<u32>,
+    pub role: TensorRole,
+    pub ggml_type: u32,
+    pub byte_size: u64,
+    pub element_count: u64,
+}
+
+/// Why a model package operation failed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, thiserror::Error)]
+pub enum PackageErrorKind {
+    #[error("this build was compiled without native GGUF package support")]
+    Unsupported,
+    #[error("invalid model package argument")]
+    InvalidArgument,
+    #[error("invalid or unreadable GGUF model package")]
+    ModelError,
+    #[error("model package I/O failed")]
+    IoError,
+    #[error("native model package failure")]
+    Internal,
+}
+
+/// A failed GGUF model package operation: the kind and native reason.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PackageError {
+    pub kind: PackageErrorKind,
+    pub message: String,
+}
+
+impl std::fmt::Display for PackageError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if self.message.is_empty() { self.kind.fmt(formatter) } else { formatter.write_str(&self.message) }
+    }
+}
+
+impl std::error::Error for PackageError {}
+
+/// An opened GGUF package metadata reader (`skippy::llama::ModelPackageInfo`).
+///
+/// Immutable after construction (`Send + Sync`).
+pub struct ModelPackageInfo {
+    handle: UniquePtr<sys::ModelPackageInfo>,
+}
+
+impl std::fmt::Debug for ModelPackageInfo {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.debug_struct("ModelPackageInfo").field("tensor_count", &self.tensor_count()).finish()
+    }
+}
+
+impl ModelPackageInfo {
+    pub fn open(path: impl AsRef<Path>) -> Result<Self, PackageError> {
+        let path_str = path_as_utf8(path.as_ref())?;
+        let result = sys::model_package_open(path_str);
+        package_result(result.status, &result.error)?;
+        let handle = result.info;
+        if handle.is_null() {
+            return Err(PackageError {
+                kind: PackageErrorKind::Internal,
+                message: "model_package_open returned no info handle".to_owned(),
+            });
+        }
+        Ok(Self { handle })
+    }
+
+    #[must_use]
+    pub fn tensor_count(&self) -> usize {
+        self.handle().tensor_count()
+    }
+
+    pub fn tensor_at(&self, index: usize) -> Result<PackageTensorInfo, PackageError> {
+        let result = self.handle().tensor_at(index);
+        package_result(result.status, &result.error)?;
+        Ok(PackageTensorInfo {
+            name: result.tensor.name,
+            layer_index: result.tensor.has_layer_index.then_some(result.tensor.layer_index),
+            role: tensor_role(result.tensor.role),
+            ggml_type: result.tensor.ggml_type,
+            byte_size: result.tensor.byte_size,
+            element_count: result.tensor.element_count,
+        })
+    }
+
+    pub fn tensors(&self) -> Result<Vec<PackageTensorInfo>, PackageError> {
+        (0..self.tensor_count()).map(|index| self.tensor_at(index)).collect()
+    }
+
+    fn handle(&self) -> &sys::ModelPackageInfo {
+        self.handle.as_ref().expect("a ModelPackageInfo always holds its handle")
+    }
+}
+
+pub fn write_gguf_metadata_from_parts(
+    input_paths: &[impl AsRef<Path>],
+    output_path: impl AsRef<Path>,
+) -> Result<(), PackageError> {
+    let inputs = paths_as_utf8(input_paths)?;
+    let output = path_as_utf8(output_path.as_ref())?;
+    let result = sys::write_gguf_metadata_from_parts(&inputs, output);
+    package_result(result.status, &result.error)
+}
+
+pub fn write_gguf_from_parts(
+    input_paths: &[impl AsRef<Path>],
+    output_path: impl AsRef<Path>,
+) -> Result<(), PackageError> {
+    write_gguf_from_parts_impl(input_paths, output_path, false)
+}
+
+pub fn write_gguf_from_parts_consuming(
+    input_paths: &[impl AsRef<Path>],
+    output_path: impl AsRef<Path>,
+) -> Result<(), PackageError> {
+    write_gguf_from_parts_impl(input_paths, output_path, true)
+}
+
+fn write_gguf_from_parts_impl(
+    input_paths: &[impl AsRef<Path>],
+    output_path: impl AsRef<Path>,
+    consume_inputs: bool,
+) -> Result<(), PackageError> {
+    let inputs = paths_as_utf8(input_paths)?;
+    let output = path_as_utf8(output_path.as_ref())?;
+    let result = sys::write_gguf_from_parts(&inputs, output, consume_inputs);
+    package_result(result.status, &result.error)
+}
+
+fn path_as_utf8(path: &Path) -> Result<&str, PackageError> {
+    path.to_str().ok_or_else(|| PackageError {
+        kind: PackageErrorKind::InvalidArgument,
+        message: "package path is not valid UTF-8".to_owned(),
+    })
+}
+
+fn paths_as_utf8(paths: &[impl AsRef<Path>]) -> Result<Vec<&str>, PackageError> {
+    paths.iter().map(|path| path_as_utf8(path.as_ref())).collect()
+}
+
+fn tensor_role(role: sys::PackageTensorRole) -> TensorRole {
+    use sys::PackageTensorRole as R;
+    match role {
+        R::Unknown => TensorRole::Unknown,
+        R::Metadata => TensorRole::Metadata,
+        R::Embedding => TensorRole::Embedding,
+        R::Layer => TensorRole::Layer,
+        R::FinalNorm => TensorRole::FinalNorm,
+        R::Output => TensorRole::Output,
+        other => unreachable!("facade produced PackageTensorRole {}", other.repr),
+    }
+}
+
+fn package_result(status: sys::PackageStatus, message: &str) -> Result<(), PackageError> {
+    use sys::PackageStatus as S;
+    let kind = match status {
+        S::Ok => return Ok(()),
+        S::Unsupported => PackageErrorKind::Unsupported,
+        S::InvalidArgument => PackageErrorKind::InvalidArgument,
+        S::ModelError => PackageErrorKind::ModelError,
+        S::IoError => PackageErrorKind::IoError,
+        _ => PackageErrorKind::Internal,
+    };
+    Err(PackageError { kind, message: message.to_owned() })
 }
 
 fn backend_device_type(device_type: sys::BackendDeviceType) -> BackendDeviceType {
@@ -1785,5 +1966,32 @@ mod tests {
         }
         let bare = VocabError { kind: VocabErrorKind::InvalidArgument, message: String::new() };
         assert_eq!(bare.to_string(), "the vocab arguments were rejected");
+    }
+
+    #[test]
+    fn package_status_maps_every_error_kind_and_empty_message_falls_back() {
+        assert_eq!(package_result(sys::PackageStatus::Ok, ""), Ok(()));
+        for status in [
+            sys::PackageStatus::Unsupported,
+            sys::PackageStatus::InvalidArgument,
+            sys::PackageStatus::ModelError,
+            sys::PackageStatus::IoError,
+            sys::PackageStatus::InternalError,
+            sys::PackageStatus { repr: 200 },
+        ] {
+            let error = package_result(status, "package failure").unwrap_err();
+            assert_eq!(error.message, "package failure");
+            let expected = match status {
+                sys::PackageStatus::Unsupported => PackageErrorKind::Unsupported,
+                sys::PackageStatus::InvalidArgument => PackageErrorKind::InvalidArgument,
+                sys::PackageStatus::ModelError => PackageErrorKind::ModelError,
+                sys::PackageStatus::IoError => PackageErrorKind::IoError,
+                _ => PackageErrorKind::Internal,
+            };
+            assert_eq!(error.kind, expected);
+            assert_eq!(error.to_string(), "package failure");
+        }
+        let bare = PackageError { kind: PackageErrorKind::IoError, message: String::new() };
+        assert_eq!(bare.to_string(), "model package I/O failed");
     }
 }

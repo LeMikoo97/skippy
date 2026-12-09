@@ -17,8 +17,10 @@ mod common;
 
 use common::model_env;
 use skippy::{
-    ASR_MAX_SAMPLES, ASR_SAMPLE_RATE, AsrErrorKind, AsrModel, Pooling, Runtime, RuntimeError, SessionConfig, Token,
-    TranscribeOptions, VocabError, VocabErrorKind, WorkloadError, WorkloadKind,
+    ASR_MAX_SAMPLES, ASR_SAMPLE_RATE, AsrErrorKind, AsrModel, ModelPackageInfo, PackageErrorKind, PackageTensorInfo,
+    Pooling, Runtime, RuntimeError, SessionConfig, TensorRole, Token, TranscribeOptions, VocabError, VocabErrorKind,
+    WorkloadError, WorkloadKind, write_gguf_from_parts, write_gguf_from_parts_consuming,
+    write_gguf_metadata_from_parts,
 };
 
 fn model_path(variable: &str) -> Option<String> {
@@ -519,4 +521,230 @@ fn borrowed_vocab_rejects_null_model_without_crashing() {
     let err: VocabError = unsafe { skippy::vocab_token_is_eog(std::ptr::null(), 0) }.unwrap_err();
     assert_eq!(err.kind, VocabErrorKind::InvalidArgument);
     assert!(!err.message.is_empty());
+}
+
+// ---- Model package ----
+
+struct TempPackageDir {
+    path: std::path::PathBuf,
+}
+
+impl TempPackageDir {
+    fn new(label: &str) -> Self {
+        static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let id = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!("skippy-pkg-test-{label}-{}-{id}", std::process::id()));
+        std::fs::create_dir_all(&path).unwrap();
+        Self { path }
+    }
+}
+
+impl Drop for TempPackageDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.path);
+    }
+}
+
+enum GgufTestKv<'a> {
+    U16(&'a str, u16),
+    Str(&'a str, &'a str),
+}
+
+struct GgufTestTensor<'a> {
+    name: &'a str,
+    dims: &'a [i64],
+    fill: u8,
+}
+
+fn push_gguf_str(buf: &mut Vec<u8>, s: &str) {
+    buf.extend_from_slice(&(s.len() as u64).to_le_bytes());
+    buf.extend_from_slice(s.as_bytes());
+}
+
+fn align_up_32(n: usize) -> usize {
+    (n + 31) & !31
+}
+
+fn write_minimal_gguf_v3(path: &std::path::Path, kvs: &[GgufTestKv<'_>], tensors: &[GgufTestTensor<'_>]) {
+    let mut out = Vec::new();
+    out.extend_from_slice(b"GGUF");
+    out.extend_from_slice(&3u32.to_le_bytes());
+    out.extend_from_slice(&(tensors.len() as u64).to_le_bytes());
+    out.extend_from_slice(&(kvs.len() as u64).to_le_bytes());
+
+    for kv in kvs {
+        match kv {
+            GgufTestKv::U16(k, v) => {
+                push_gguf_str(&mut out, k);
+                out.extend_from_slice(&2u32.to_le_bytes()); // GGUF_TYPE_UINT16
+                out.extend_from_slice(&v.to_le_bytes());
+            }
+            GgufTestKv::Str(k, v) => {
+                push_gguf_str(&mut out, k);
+                out.extend_from_slice(&8u32.to_le_bytes()); // GGUF_TYPE_STRING
+                push_gguf_str(&mut out, v);
+            }
+        }
+    }
+
+    let mut data_offset = 0usize;
+    let mut tensor_blobs = Vec::with_capacity(tensors.len());
+    for t in tensors {
+        push_gguf_str(&mut out, t.name);
+        out.extend_from_slice(&(t.dims.len() as u32).to_le_bytes());
+        for &d in t.dims {
+            out.extend_from_slice(&d.to_le_bytes());
+        }
+        out.extend_from_slice(&0u32.to_le_bytes()); // GGML_TYPE_F32
+        out.extend_from_slice(&(data_offset as u64).to_le_bytes());
+
+        let elem_count: usize = t.dims.iter().map(|&d| usize::try_from(d).unwrap()).product();
+        let byte_size = elem_count * 4;
+        tensor_blobs.push(vec![t.fill; byte_size]);
+        data_offset += align_up_32(byte_size);
+    }
+
+    out.resize(align_up_32(out.len()), 0);
+    for blob in tensor_blobs {
+        let padded = align_up_32(blob.len());
+        out.extend_from_slice(&blob);
+        out.resize(out.len() + (padded - blob.len()), 0);
+    }
+    std::fs::write(path, out).unwrap();
+}
+
+#[test]
+fn model_package_open_missing_file_returns_model_error() {
+    let missing = "/nonexistent/model-package.gguf";
+    let err = ModelPackageInfo::open(missing).unwrap_err();
+    assert_eq!(err.kind, PackageErrorKind::ModelError);
+    assert!(err.message.contains(missing), "message was: {}", err.message);
+}
+
+#[test]
+fn model_package_open_inspects_tensors_roles_and_layer_indices() {
+    let dir = TempPackageDir::new("inspect");
+    let model_path = dir.path.join("fixture.gguf");
+    write_minimal_gguf_v3(
+        &model_path,
+        &[GgufTestKv::Str("general.architecture", "llama")],
+        &[
+            GgufTestTensor { name: "token_embd.weight", dims: &[4, 2], fill: 0x11 },
+            GgufTestTensor { name: "blk.3.attn_q.weight", dims: &[2, 2], fill: 0x22 },
+            GgufTestTensor { name: "cache_k_l7", dims: &[4], fill: 0x33 },
+            GgufTestTensor { name: "output_norm.weight", dims: &[4], fill: 0x44 },
+            GgufTestTensor { name: "output.weight", dims: &[4, 2], fill: 0x55 },
+            GgufTestTensor { name: "rope_freqs.weight", dims: &[2], fill: 0x66 },
+        ],
+    );
+
+    let info = ModelPackageInfo::open(&model_path).unwrap();
+    assert_eq!(info.tensor_count(), 6);
+    assert_eq!(
+        info.tensors().unwrap(),
+        vec![
+            PackageTensorInfo {
+                name: "token_embd.weight".to_owned(),
+                layer_index: None,
+                role: TensorRole::Embedding,
+                ggml_type: 0,
+                byte_size: 32,
+                element_count: 8,
+            },
+            PackageTensorInfo {
+                name: "blk.3.attn_q.weight".to_owned(),
+                layer_index: Some(3),
+                role: TensorRole::Layer,
+                ggml_type: 0,
+                byte_size: 16,
+                element_count: 4,
+            },
+            PackageTensorInfo {
+                name: "cache_k_l7".to_owned(),
+                layer_index: Some(7),
+                role: TensorRole::Layer,
+                ggml_type: 0,
+                byte_size: 16,
+                element_count: 4,
+            },
+            PackageTensorInfo {
+                name: "output_norm.weight".to_owned(),
+                layer_index: None,
+                role: TensorRole::FinalNorm,
+                ggml_type: 0,
+                byte_size: 16,
+                element_count: 4,
+            },
+            PackageTensorInfo {
+                name: "output.weight".to_owned(),
+                layer_index: None,
+                role: TensorRole::Output,
+                ggml_type: 0,
+                byte_size: 32,
+                element_count: 8,
+            },
+            PackageTensorInfo {
+                name: "rope_freqs.weight".to_owned(),
+                layer_index: None,
+                role: TensorRole::Metadata,
+                ggml_type: 0,
+                byte_size: 8,
+                element_count: 2,
+            },
+        ]
+    );
+    assert_eq!(info.tensor_at(1).unwrap().layer_index, Some(3));
+    assert_eq!(info.tensor_at(6).unwrap_err().kind, PackageErrorKind::InvalidArgument);
+}
+
+#[test]
+fn model_package_writes_metadata_and_materializes_parts_with_consuming() {
+    let dir = TempPackageDir::new("parts");
+    let part0 = dir.path.join("part-0.gguf");
+    let part1 = dir.path.join("part-1.gguf");
+    write_minimal_gguf_v3(
+        &part0,
+        &[GgufTestKv::U16("split.no", 0), GgufTestKv::U16("split.count", 2)],
+        &[
+            GgufTestTensor { name: "token_embd.weight", dims: &[4], fill: 0xaa },
+            GgufTestTensor { name: "blk.0.attn_q.weight", dims: &[4], fill: 0xbb },
+        ],
+    );
+    write_minimal_gguf_v3(
+        &part1,
+        &[GgufTestKv::U16("split.no", 1), GgufTestKv::U16("split.count", 2)],
+        &[
+            GgufTestTensor { name: "blk.0.attn_q.weight", dims: &[4], fill: 0xff },
+            GgufTestTensor { name: "output.weight", dims: &[8], fill: 0xcc },
+        ],
+    );
+
+    // Out-of-order split metadata is rejected for metadata-only packages.
+    let bad_meta = dir.path.join("bad-meta.gguf");
+    let err = write_gguf_metadata_from_parts(&[&part1, &part0], &bad_meta).unwrap_err();
+    assert_eq!(err.kind, PackageErrorKind::InvalidArgument);
+
+    let meta_out = dir.path.join("package.meta.gguf");
+    write_gguf_metadata_from_parts(&[&part0, &part1], &meta_out).unwrap();
+    let meta_info = ModelPackageInfo::open(&meta_out).unwrap();
+    let names: Vec<String> = meta_info.tensors().unwrap().into_iter().map(|t| t.name).collect();
+    assert_eq!(names, ["token_embd.weight", "blk.0.attn_q.weight", "output.weight"]);
+
+    let materialized_out = dir.path.join("materialized.gguf");
+    write_gguf_from_parts(&[&part0, &part1], &materialized_out).unwrap();
+    assert!(part0.exists());
+    assert!(part1.exists());
+    let materialized_info = ModelPackageInfo::open(&materialized_out).unwrap();
+    assert_eq!(materialized_info.tensor_count(), 3);
+    let materialized_bytes = std::fs::read(&materialized_out).unwrap();
+    assert!(materialized_bytes.windows(16).any(|w| w == [0xaa; 16]));
+    assert!(materialized_bytes.windows(16).any(|w| w == [0xbb; 16]));
+    assert!(materialized_bytes.windows(32).any(|w| w == [0xcc; 32]));
+    assert!(!materialized_bytes.windows(16).any(|w| w == [0xff; 16]));
+
+    let consumed_out = dir.path.join("consumed.gguf");
+    write_gguf_from_parts_consuming(&[&part0, &part1], &consumed_out).unwrap();
+    assert!(!part0.exists(), "part-0.gguf should have been unlinked");
+    assert!(!part1.exists(), "part-1.gguf should have been unlinked");
+    assert_eq!(std::fs::read(&consumed_out).unwrap(), materialized_bytes);
 }

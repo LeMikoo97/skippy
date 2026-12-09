@@ -10,12 +10,14 @@
 // generated header completes them. Nothing here throws: every status is a
 // return value.
 
+#include "model_package.h"
 #include "ngram_cache.h"
 #include "runtime.h"
 #include "types.h"
 
 #include "rust/cxx.h"
 
+#include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <vector>
@@ -28,6 +30,7 @@ struct llama_model;
 #include "llama/asr.h"
 #include "llama/clef.h"
 #include "llama/devices.h"
+#include "llama/model_package.h"
 #include "llama/stage_chain.h"
 #include "llama/staged.h"
 #endif
@@ -84,6 +87,12 @@ enum class VocabStatus : std::uint8_t;
 struct VocabTokenizeResult;
 struct VocabDetokenizeResult;
 struct VocabBoolResult;
+enum class PackageTensorRole : std::uint8_t;
+enum class PackageStatus : std::uint8_t;
+struct PackageTensorInfo;
+struct ModelPackageOpenResult;
+struct ModelPackageTensorResult;
+struct PackageWriteResult;
 
 #if defined(SKIPPY_SYS_CORE_ONLY)
 struct BorrowedLlamaModel {};
@@ -119,6 +128,14 @@ public:
 
     [[nodiscard]] ClefPlanResult plan(rust::Str request_json) const noexcept;
     [[nodiscard]] ClefReadResult read(rust::Str request_json) noexcept;
+};
+
+class ModelPackageInfo {
+public:
+    ModelPackageInfo() = default;
+
+    [[nodiscard]] std::size_t tensor_count() const noexcept;
+    [[nodiscard]] ModelPackageTensorResult tensor_at(std::size_t index) const noexcept;
 };
 #else
 /// Thin owners so the cxx bridge can hold a stage in a UniquePtr.
@@ -184,6 +201,21 @@ private:
 };
 
 using BorrowedLlamaModel = ::llama_model;
+
+/// Thin owner so the cxx bridge can hold GGUF package metadata in a UniquePtr.
+/// Immutable once open, so every method is const.
+class ModelPackageInfo {
+public:
+    explicit ModelPackageInfo(skippy::llama::ModelPackageInfo info) noexcept
+        : info_(std::move(info)) {}
+    [[nodiscard]] const skippy::llama::ModelPackageInfo& get() const noexcept { return info_; }
+
+    [[nodiscard]] std::size_t tensor_count() const noexcept;
+    [[nodiscard]] ModelPackageTensorResult tensor_at(std::size_t index) const noexcept;
+
+private:
+    skippy::llama::ModelPackageInfo info_;
+};
 #endif // SKIPPY_SYS_CORE_ONLY
 
 /// Thin owner so the cxx bridge can hold a pure-core N-gram cache in a UniquePtr.
@@ -362,5 +394,15 @@ vocab_detokenize_bytes(const BorrowedLlamaModel* model,
                        rust::Slice<const std::int32_t> tokens) noexcept;
 [[nodiscard]] VocabBoolResult vocab_token_is_eog(const BorrowedLlamaModel* model,
                                                  std::int32_t token) noexcept;
+
+// Native GGUF package inspection and part composition; returns
+// PackageStatus::Unsupported in SKIPPY_SYS_CORE_ONLY builds.
+[[nodiscard]] ModelPackageOpenResult model_package_open(rust::Str path) noexcept;
+[[nodiscard]] PackageWriteResult
+write_gguf_metadata_from_parts(rust::Slice<const rust::Str> input_paths,
+                               rust::Str output_path) noexcept;
+[[nodiscard]] PackageWriteResult write_gguf_from_parts(rust::Slice<const rust::Str> input_paths,
+                                                       rust::Str output_path,
+                                                       bool consume_inputs) noexcept;
 
 } // namespace skippy::ffi

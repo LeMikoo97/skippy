@@ -542,6 +542,61 @@ pub mod ffi {
         error: String,
     }
 
+    /// Mirrors `skippy::PackageTensorRole`.
+    #[repr(u8)]
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+    enum PackageTensorRole {
+        Unknown = 0,
+        Metadata = 1,
+        Embedding = 2,
+        Layer = 3,
+        FinalNorm = 4,
+        Output = 5,
+    }
+
+    /// `skippy::PackageErrorCode` plus `Ok`.
+    #[repr(u8)]
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+    enum PackageStatus {
+        Ok,
+        InvalidArgument,
+        ModelError,
+        IoError,
+        Unsupported,
+        InternalError,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq, Hash)]
+    struct PackageTensorInfo {
+        name: String,
+        has_layer_index: bool,
+        layer_index: u32,
+        role: PackageTensorRole,
+        ggml_type: u32,
+        byte_size: u64,
+        element_count: u64,
+    }
+
+    struct ModelPackageOpenResult {
+        status: PackageStatus,
+        /// Null unless `status` is `Ok`.
+        info: UniquePtr<ModelPackageInfo>,
+        error: String,
+    }
+
+    #[derive(Debug, Clone)]
+    struct ModelPackageTensorResult {
+        status: PackageStatus,
+        tensor: PackageTensorInfo,
+        error: String,
+    }
+
+    #[derive(Debug, Clone)]
+    struct PackageWriteResult {
+        status: PackageStatus,
+        error: String,
+    }
+
     unsafe extern "C++" {
         include!("skippy-sys/cpp/bridge.h");
 
@@ -748,6 +803,15 @@ pub mod ffi {
         /// `BorrowedLlamaModel` for the duration of the call.
         #[allow(clippy::missing_safety_doc)]
         unsafe fn vocab_token_is_eog(model: *const BorrowedLlamaModel, token: i32) -> VocabBoolResult;
+
+        /// An opened GGUF package metadata reader (`skippy::llama::ModelPackageInfo`).
+        type ModelPackageInfo;
+
+        fn model_package_open(path: &str) -> ModelPackageOpenResult;
+        fn tensor_count(self: &ModelPackageInfo) -> usize;
+        fn tensor_at(self: &ModelPackageInfo, index: usize) -> ModelPackageTensorResult;
+        fn write_gguf_metadata_from_parts(input_paths: &[&str], output_path: &str) -> PackageWriteResult;
+        fn write_gguf_from_parts(input_paths: &[&str], output_path: &str, consume_inputs: bool) -> PackageWriteResult;
     }
 
     // The cancellation poll `transcribe` calls back into. cxx turns the one
@@ -778,6 +842,10 @@ unsafe impl Send for ffi::NgramCacheHandle {}
 // `skippy::llama::ClefModel` owns one `llama_context`; not thread-affine; caller
 // serialises mutating `read` calls.
 unsafe impl Send for ffi::ClefModel {}
+
+// `skippy::llama::ModelPackageInfo` is immutable after construction.
+unsafe impl Send for ffi::ModelPackageInfo {}
+unsafe impl Sync for ffi::ModelPackageInfo {}
 
 /// The caller's cancellation poll, borrowed for one `transcribe` call. C++
 /// reaches the closure only through `asr_abort_poll`.

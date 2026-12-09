@@ -105,6 +105,7 @@ add_library(skippy_core STATIC
     src/asr.cpp
     src/clef.cpp
     src/laya.cpp
+    src/model_package.cpp
     src/ngram_cache.cpp
     ${skippy_platform_sources}
 )
@@ -176,6 +177,7 @@ if(SKIPPY_BUILD_LLAMA)
     src/llama/asr.cpp
     src/llama/clef.cpp
     src/llama/devices.cpp
+    src/llama/model_package.cpp
     src/llama/vocab.cpp
     )
   add_library(Skippy::Llama ALIAS skippy_llama)
@@ -365,6 +367,7 @@ if(SKIPPY_API_BUILD_TESTS)
       tests/asr_test.cpp
       tests/clef_test.cpp
       tests/laya_test.cpp
+      tests/model_package_test.cpp
       tests/ngram_cache_test.cpp
       tests/vocab_test.cpp
       fuzz/native_free_row_size.cpp
