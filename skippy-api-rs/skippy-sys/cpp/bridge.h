@@ -21,6 +21,7 @@
 // checkout) compiles this bridge against skippy_core alone: the handles below
 // own nothing and bridge.cpp answers every call with a typed failure.
 #if !defined(SKIPPY_SYS_CORE_ONLY)
+#include "llama/asr.h"
 #include "llama/stage_chain.h"
 #include "llama/staged.h"
 #endif
@@ -47,6 +48,14 @@ struct ReadoutResult;
 struct StagedEmbedResult;
 enum class ModelFamily : ::std::uint8_t;
 struct EncodeResult;
+enum class AsrStatus : std::uint8_t;
+struct AsrModelInfo;
+struct AsrTranscribeOptions;
+struct TranscriptSegment;
+struct AsrDecodeResult;
+struct AsrModelResult;
+struct AsrTranscribeResult;
+struct AsrAbort;
 
 #if defined(SKIPPY_SYS_CORE_ONLY)
 class StageChainHandle {
@@ -62,6 +71,17 @@ public:
 class StagedSession {
 public:
     StagedSession() = default;
+};
+
+/// Owns nothing, like the handles above: no ASR model can be opened without
+/// llama.cpp headers, and transcribe answers as every other call here does.
+class AsrModel {
+public:
+    AsrModel() = default;
+
+    [[nodiscard]] AsrTranscribeResult transcribe(rust::Slice<const float> samples,
+                                                 const AsrTranscribeOptions& options,
+                                                 AsrAbort& abort) const noexcept;
 };
 #else
 /// Thin owners so the cxx bridge can hold a stage in a UniquePtr.
@@ -96,6 +116,21 @@ public:
 
 private:
     skippy::llama::StagedSession session_;
+};
+
+/// Thin owner so the cxx bridge can hold an ASR model in a UniquePtr. The
+/// model is immutable once open, so every method is const.
+class AsrModel {
+public:
+    explicit AsrModel(skippy::llama::AsrModel model) noexcept : model_(std::move(model)) {}
+    [[nodiscard]] const skippy::llama::AsrModel& get() const noexcept { return model_; }
+
+    [[nodiscard]] AsrTranscribeResult transcribe(rust::Slice<const float> samples,
+                                                 const AsrTranscribeOptions& options,
+                                                 AsrAbort& abort) const noexcept;
+
+private:
+    skippy::llama::AsrModel model_;
 };
 #endif // SKIPPY_SYS_CORE_ONLY
 
@@ -214,5 +249,19 @@ private:
 
 // Null when the runtime could not be allocated.
 [[nodiscard]] std::unique_ptr<Bridge> new_bridge() noexcept;
+
+// Speech recognition. None of these needs a Bridge: a Whisper model owns its
+// own native context and decodes on a state each call allocates. A build
+// without whisper.cpp, or under SKIPPY_SYS_DYNAMIC_LOADER (build.rs:
+// `dynamic-loader` with the prepared headers) a bound runtime that exports
+// none, leaves asr_supported() false and makes asr_decode_audio and
+// asr_model_open fail with Unsupported, naming the reason. The decode needs
+// no whisper entry point of its own; it is gated alike so the surface keeps
+// one answer.
+[[nodiscard]] bool asr_supported() noexcept;
+[[nodiscard]] AsrDecodeResult asr_decode_audio(rust::Slice<const std::uint8_t> bytes) noexcept;
+[[nodiscard]] AsrModelResult asr_model_open(rust::Str path, rust::Str device) noexcept;
+// Copies scalars out of the model; nothing here can throw.
+[[nodiscard]] AsrModelInfo asr_model_info(const AsrModel& model) noexcept;
 
 } // namespace skippy::ffi

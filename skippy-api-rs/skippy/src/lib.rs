@@ -400,6 +400,195 @@ impl Runtime {
 /// `Unknown`, never an error.
 pub use skippy_sys::ModelFamily;
 
+/// Sample rate of the PCM [`asr_decode_audio`] returns and [`AsrModel::transcribe`] takes.
+pub const ASR_SAMPLE_RATE: u32 = 16_000;
+/// Longest audio decoded or transcribed in one call: 30 minutes.
+pub const ASR_MAX_SAMPLES: usize = 28_800_000;
+
+/// Why a speech-recognition call failed, ordered by where in a call it is detected.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, thiserror::Error)]
+pub enum AsrErrorKind {
+    #[error("this build has no speech recognition")]
+    Unsupported,
+    #[error("the upload, the options or the sample count were rejected")]
+    InvalidArgument,
+    #[error("the file is not a model the decoder can open")]
+    ModelError,
+    #[error("the call was cancelled")]
+    Cancelled,
+    #[error("the decoder failed")]
+    RuntimeError,
+}
+
+/// A failed speech-recognition call: the kind, and the native reason when there is one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AsrError {
+    pub kind: AsrErrorKind,
+    /// The native explanation; empty when even copying it failed (out of memory).
+    pub message: String,
+}
+
+impl std::fmt::Display for AsrError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if self.message.is_empty() { self.kind.fmt(formatter) } else { formatter.write_str(&self.message) }
+    }
+}
+
+impl std::error::Error for AsrError {}
+
+/// The status-to-error mapping every ASR call goes through; the reason text
+/// travels with the status, never without it.
+fn asr_result(status: sys::AsrStatus, message: &str) -> Result<(), AsrError> {
+    use sys::AsrStatus as S;
+    let kind = match status {
+        S::Ok => return Ok(()),
+        S::Unsupported => AsrErrorKind::Unsupported,
+        S::InvalidArgument => AsrErrorKind::InvalidArgument,
+        S::ModelError => AsrErrorKind::ModelError,
+        S::Cancelled => AsrErrorKind::Cancelled,
+        _ => AsrErrorKind::RuntimeError,
+    };
+    Err(AsrError { kind, message: message.to_owned() })
+}
+
+/// Whether the native library was built with speech recognition. False means
+/// every other ASR call fails with [`AsrErrorKind::Unsupported`].
+pub fn asr_supported() -> bool {
+    sys::asr_supported()
+}
+
+fn unsupported() -> AsrError {
+    AsrError {
+        kind: AsrErrorKind::Unsupported,
+        message: "this runtime was built without speech recognition".to_owned(),
+    }
+}
+
+/// Decodes a WAV, MP3 or FLAC upload to 16 kHz mono PCM, the format
+/// [`AsrModel::transcribe`] takes. Audio longer than [`ASR_MAX_SAMPLES`] is
+/// refused while decoding, never materialised first.
+pub fn asr_decode_audio(bytes: &[u8]) -> Result<Vec<f32>, AsrError> {
+    if !asr_supported() {
+        return Err(unsupported());
+    }
+    let result = sys::asr_decode_audio(bytes);
+    asr_result(result.status, &result.error)?;
+    if result.samples.is_empty() {
+        return Err(AsrError {
+            kind: AsrErrorKind::InvalidArgument,
+            message: "the audio upload holds no samples".to_owned(),
+        });
+    }
+    Ok(result.samples)
+}
+
+/// Shape and weight memory of an opened ASR model.
+pub use skippy_sys::AsrModelInfo;
+/// Options for one transcription.
+pub use skippy_sys::AsrTranscribeOptions as TranscribeOptions;
+/// One timed segment of a transcription.
+pub use skippy_sys::TranscriptSegment;
+
+/// The segments of one transcription, and the language it was spoken in.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Transcription {
+    pub segments: Vec<TranscriptSegment>,
+    /// ISO 639-1 code of the spoken language; empty when it is unknown.
+    pub language: String,
+    /// Seconds of audio the transcription covers.
+    pub duration_seconds: f64,
+}
+
+impl Transcription {
+    /// The segments joined into one transcript with surrounding space trimmed.
+    #[must_use]
+    pub fn text(&self) -> String {
+        self.segments.iter().map(|segment| segment.text.as_str()).collect::<String>().trim().to_string()
+    }
+}
+
+/// An opened Whisper model.
+///
+/// Speech recognition does not load through the llama model loader: the model
+/// owns its whisper.cpp file and runs on the runtime's ggml backends. It is
+/// immutable once open and every transcription allocates its own decoder
+/// state, so one model may be transcribed on several threads at once.
+pub struct AsrModel {
+    handle: UniquePtr<sys::AsrModel>,
+}
+
+impl std::fmt::Debug for AsrModel {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.debug_struct("AsrModel").field("info", &self.info()).finish()
+    }
+}
+
+impl AsrModel {
+    /// Opens a whisper.cpp model file. `device` is `None` for the CPU backend,
+    /// `Some("auto")` for the first GPU device, or a ggml backend device name
+    /// such as `Some("MTL0")`.
+    pub fn open(path: &str, device: Option<&str>) -> Result<Self, AsrError> {
+        if !asr_supported() {
+            return Err(unsupported());
+        }
+        let result = sys::asr_model_open(path, device.unwrap_or(""));
+        asr_result(result.status, &result.error)?;
+        let handle = result.model;
+        if handle.is_null() {
+            return Err(AsrError {
+                kind: AsrErrorKind::RuntimeError,
+                message: "asr_model_open returned no model".to_owned(),
+            });
+        }
+        Ok(Self { handle })
+    }
+
+    #[must_use]
+    pub fn info(&self) -> AsrModelInfo {
+        sys::asr_model_info(self.handle())
+    }
+
+    /// Transcribes 16 kHz mono PCM, 1..=[`ASR_MAX_SAMPLES`] samples. `cancelled`
+    /// is polled between decoder steps; once it returns true the call fails with
+    /// [`AsrErrorKind::Cancelled`] instead of finishing. A poll that panics is
+    /// treated as a request to cancel. Backends poll on the calling thread
+    /// today; the `Sync` bound keeps it sound if one ever polls from a worker.
+    pub fn transcribe<F>(
+        &self,
+        samples: &[f32],
+        options: &TranscribeOptions,
+        cancelled: F,
+    ) -> Result<Transcription, AsrError>
+    where
+        F: Fn() -> bool + Sync,
+    {
+        if samples.is_empty() {
+            return Err(AsrError {
+                kind: AsrErrorKind::InvalidArgument,
+                message: "transcription needs at least one audio sample".to_owned(),
+            });
+        }
+        if samples.len() > ASR_MAX_SAMPLES {
+            return Err(AsrError {
+                kind: AsrErrorKind::InvalidArgument,
+                message: "transcription takes at most 30 minutes of audio".to_owned(),
+            });
+        }
+        let mut abort = sys::AsrAbort::new(&cancelled);
+        let result = self.handle().transcribe(samples, options, &mut abort);
+        asr_result(result.status, &result.error)?;
+        Ok(Transcription {
+            segments: result.segments,
+            language: result.language,
+            duration_seconds: result.duration_seconds,
+        })
+    }
+
+    fn handle(&self) -> &sys::AsrModel {
+        self.handle.as_ref().expect("an AsrModel always holds its handle")
+    }
+}
+
 /// A stage of a split model, opened as its own model.
 ///
 /// A stage is a real model: it owns native resources and must outlive every
@@ -851,6 +1040,15 @@ fn tokens_from_native(mut tokens: Vec<i32>) -> Vec<Token> {
 const _: () = {
     assert!(size_of::<Token>() == size_of::<i32>());
     assert!(align_of::<Token>() == align_of::<i32>());
+    // The bridge pins the same numbers against the facade's constants.
+    assert!(ASR_MAX_SAMPLES == ASR_SAMPLE_RATE as usize * 60 * 30);
+};
+
+// A closure coerced to `fn()`: the body is type-checked, never run.
+const _: fn() = || {
+    fn assert_send_sync<T: Send + Sync>() {}
+    // The owner's thread model is immutable-after-construction (see `AsrModel`).
+    assert_send_sync::<AsrModel>();
 };
 
 /// Binds the llama.cpp entry points skippy_api's backend calls to the native
@@ -911,6 +1109,34 @@ mod tests {
     fn unknown_pooling_is_preserved() {
         assert_eq!(native_pooling(sys::NativePooling { repr: 9 }), NativePooling::Other(9));
         assert_eq!(native_pooling(sys::NativePooling::Rank), NativePooling::Rank);
+    }
+
+    #[test]
+    fn asr_status_mapping_is_total_and_carries_the_reason() {
+        assert_eq!(asr_result(sys::AsrStatus::Ok, ""), Ok(()));
+        for status in [
+            sys::AsrStatus::Unsupported,
+            sys::AsrStatus::InvalidArgument,
+            sys::AsrStatus::ModelError,
+            sys::AsrStatus::Cancelled,
+            sys::AsrStatus::RuntimeError,
+            sys::AsrStatus { repr: 200 },
+        ] {
+            let error = asr_result(status, "whisper: no decoder").unwrap_err();
+            assert_eq!(error.message, "whisper: no decoder");
+            let expected = match status {
+                sys::AsrStatus::Unsupported => AsrErrorKind::Unsupported,
+                sys::AsrStatus::InvalidArgument => AsrErrorKind::InvalidArgument,
+                sys::AsrStatus::ModelError => AsrErrorKind::ModelError,
+                sys::AsrStatus::Cancelled => AsrErrorKind::Cancelled,
+                _ => AsrErrorKind::RuntimeError,
+            };
+            assert_eq!(error.kind, expected);
+            assert_eq!(error.to_string(), "whisper: no decoder");
+        }
+        // Out of memory arrives as a bare code; the kind supplies the text.
+        let bare = AsrError { kind: AsrErrorKind::RuntimeError, message: String::new() };
+        assert_eq!(bare.to_string(), "the decoder failed");
     }
 
     #[test]

@@ -9,6 +9,8 @@
 //!   `Model`/`Session`  tokens minted by the runtime; they own nothing and must be
 //!                      handed back to `unload_model`/`release_session` or they
 //!                      stop resolving when the `Bridge` drops
+//!   `AsrModel`         a Whisper model outside the runtime: immutable once open,
+//!                      owning its own native context, `Send` and `Sync`
 
 #[cxx::bridge(namespace = "skippy::ffi")]
 pub mod ffi {
@@ -256,6 +258,88 @@ pub mod ffi {
         error: String,
     }
 
+    /// `skippy::AsrErrorKind` plus `Ok`. The barrier's out-of-memory arm reads as
+    /// `RuntimeError` with no text: out of memory is a code, never text.
+    #[repr(u8)]
+    #[derive(Debug, Hash)]
+    enum AsrStatus {
+        Ok,
+        Unsupported,
+        InvalidArgument,
+        ModelError,
+        Cancelled,
+        RuntimeError,
+    }
+
+    /// Shape and weight memory of an opened ASR model; re-exported by `skippy`.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+    struct AsrModelInfo {
+        /// False for English-only (`.en`) Whisper models.
+        multilingual: bool,
+        vocab_size: u32,
+        audio_layer_count: u32,
+        text_layer_count: u32,
+        mel_count: u32,
+        /// Size of the model file, which is almost all tensor data.
+        weights_bytes: u64,
+        /// Weights live on a non-CPU device.
+        on_accelerator: bool,
+    }
+
+    /// Options for one transcription; re-exported by `skippy` as `TranscribeOptions`.
+    #[derive(Debug, Clone, Default, PartialEq)]
+    struct AsrTranscribeOptions {
+        /// ISO 639-1 code such as "en"; empty detects the language.
+        language: String,
+        /// Translate the speech into English instead of transcribing it.
+        translate: bool,
+        /// Text that conditions the first window, such as expected vocabulary.
+        prompt: String,
+        /// `0.0` decodes greedily; above it samples, with fallback on low confidence.
+        temperature: f32,
+        /// CPU threads for the parts that run on the CPU; `0` picks at most four, and
+        /// every count is clamped to the hardware.
+        n_threads: i32,
+    }
+
+    /// One timed segment of a transcription; re-exported by `skippy`.
+    #[derive(Debug, Clone, PartialEq)]
+    struct TranscriptSegment {
+        start_ms: i64,
+        end_ms: i64,
+        text: String,
+        /// Probability that the segment holds no speech.
+        no_speech_prob: f32,
+    }
+
+    /// `samples` is empty unless `status` is `Ok`.
+    #[derive(Debug, Clone)]
+    struct AsrDecodeResult {
+        status: AsrStatus,
+        samples: Vec<f32>,
+        /// The native explanation on every failure; empty when out of memory.
+        error: String,
+    }
+
+    struct AsrModelResult {
+        status: AsrStatus,
+        /// Null unless `status` is `Ok`.
+        model: UniquePtr<AsrModel>,
+        /// The native explanation on every failure; empty when out of memory.
+        error: String,
+    }
+
+    #[derive(Debug, Clone)]
+    struct AsrTranscribeResult {
+        status: AsrStatus,
+        segments: Vec<TranscriptSegment>,
+        /// ISO 639-1 code of the spoken language; empty when it is unknown.
+        language: String,
+        duration_seconds: f64,
+        /// The native explanation on every failure; empty when out of memory.
+        error: String,
+    }
+
     unsafe extern "C++" {
         include!("skippy-sys/cpp/bridge.h");
 
@@ -375,6 +459,40 @@ pub mod ffi {
         ) -> RerankBatchResult;
 
         fn encode(self: Pin<&mut Bridge>, session: &Session, tokens: &[i32]) -> EncodeResult;
+
+        /// An opened Whisper model, `skippy::llama::AsrModel` behind a UniquePtr.
+        type AsrModel;
+
+        /// Whether this build carries whisper.cpp and, under `dynamic-loader`,
+        /// the bound runtime exports it. False means every other ASR call fails
+        /// with `Unsupported`.
+        fn asr_supported() -> bool;
+
+        /// Decodes a WAV, MP3 or FLAC upload to 16 kHz mono PCM. Audio longer than
+        /// 30 minutes is refused while decoding.
+        fn asr_decode_audio(bytes: &[u8]) -> AsrDecodeResult;
+
+        /// Opens a whisper.cpp model file. An empty `device` is the CPU backend,
+        /// `"auto"` the first GPU device, and any other name a ggml backend device.
+        fn asr_model_open(path: &str, device: &str) -> AsrModelResult;
+
+        fn asr_model_info(model: &AsrModel) -> AsrModelInfo;
+
+        /// Transcribes 16 kHz mono PCM, at most 30 minutes of it. `abort` is polled
+        /// between decoder steps for the length of the call.
+        fn transcribe(
+            self: &AsrModel,
+            samples: &[f32],
+            options: &AsrTranscribeOptions,
+            abort: &mut AsrAbort<'_>,
+        ) -> AsrTranscribeResult;
+    }
+
+    // The cancellation poll `transcribe` calls back into. cxx turns the one
+    // method into the member the C++ side calls on the opaque type.
+    extern "Rust" {
+        type AsrAbort<'a>;
+        fn asr_abort_poll(self: &AsrAbort) -> bool;
     }
 }
 
@@ -384,6 +502,27 @@ pub mod ffi {
 unsafe impl Send for ffi::Bridge {}
 unsafe impl Send for ffi::Model {}
 unsafe impl Send for ffi::Session {}
+
+// `skippy::llama::AsrModel` declares itself immutable after construction and
+// allocates a decoder state per transcription, so one model may be transcribed
+// on several threads at once; its header comment is the authority.
+unsafe impl Send for ffi::AsrModel {}
+unsafe impl Sync for ffi::AsrModel {}
+
+/// The caller's cancellation poll, borrowed for one `transcribe` call. C++
+/// reaches the closure only through `asr_abort_poll`.
+pub struct AsrAbort<'a>(&'a (dyn Fn() -> bool + Sync));
+
+impl<'a> AsrAbort<'a> {
+    pub fn new(poll: &'a (dyn Fn() -> bool + Sync)) -> Self {
+        Self(poll)
+    }
+
+    fn asr_abort_poll(&self) -> bool {
+        // A panicking poll cannot unwind into C, so it is treated as a request to cancel.
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| (self.0)())).unwrap_or(true)
+    }
+}
 
 pub use ffi::*;
 
@@ -414,9 +553,11 @@ pub mod dynamic {
     }
 
     /// Binds every llama.cpp entry point `skippy_llama` calls to what `lookup`
-    /// resolves. Returns false, binding nothing, when any is missing; the
-    /// missing names are on stderr. A runtime that fails here was not built for
-    /// this `skippy_llama`, and the first call into it would otherwise abort.
+    /// resolves, and the whisper ones when the runtime has all of them.
+    /// Returns false, binding nothing, when any llama.cpp entry point is
+    /// missing; the missing names are on stderr. A runtime that fails here was
+    /// not built for this `skippy_llama`, and the first call into it would
+    /// otherwise abort. A runtime without speech recognition still binds.
     pub fn bind_dynamic_symbols<L: FnMut(&CStr) -> *const c_void>(mut lookup: L) -> bool {
         unsafe extern "C" fn trampoline<L: FnMut(&CStr) -> *const c_void>(
             name: *const c_char,
@@ -431,8 +572,10 @@ pub mod dynamic {
         unsafe { skippy_sys_bind_dynamic_symbols(trampoline::<L>, std::ptr::from_mut(&mut lookup).cast()) }
     }
 
-    /// Whether the bound runtime exports the whisper entry points. False until
-    /// the stub table gains them.
+    /// Whether the bound runtime exports the whisper entry points: false before
+    /// a bind, after a bind whose runtime lacks speech recognition, and in a
+    /// build without a whisper.cpp checkout. The bridge folds it into
+    /// `asr_supported`.
     pub fn whisper_available() -> bool {
         unsafe { skippy_sys_dynamic_whisper_available() }
     }

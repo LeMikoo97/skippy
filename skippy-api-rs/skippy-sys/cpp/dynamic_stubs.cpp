@@ -12,8 +12,17 @@
 // The headers are included, so a stub whose signature drifts from the
 // declaration skippy_llama was compiled against fails to build. The table is
 // exactly the undefined C surface of libskippy_llama.a:
-//   nm -u libskippy_llama.a | awk '{print $NF}' | grep -E '^_?(ggml_|llama_|skippy_)'
+//   nm -u libskippy_llama.a | awk '{print $NF}' | grep -E '^_?(ggml_|llama_|skippy_|whisper_)'
+//
+// The whisper.cpp entry points skippy_llama's speech recognition calls sit in
+// a second table, SKIPPY_SYS_WHISPER_ENTRY_POINTS, and are optional: a runtime
+// bundle built without speech recognition exports none of them, which leaves
+// speech recognition unsupported (skippy_sys_dynamic_whisper_available) rather
+// than failing the bind. build.rs defines SKIPPY_HAS_WHISPER, as CMake does for
+// skippy_llama, when it found a whisper.cpp checkout: the table then exists
+// exactly when the archive references whisper entry points.
 
+#include "ggml-backend.h"
 #include "ggml.h"
 #include "llama.h"
 
@@ -22,6 +31,10 @@
 #include "skippy/runtime.h"
 #include "skippy/stage_plan.h"
 #include "skippy/workloads.h"
+
+#ifdef SKIPPY_HAS_WHISPER
+#include "whisper.h"
+#endif
 
 #include <atomic>
 #include <cstddef>
@@ -36,6 +49,13 @@ namespace {
     /* ggml.h */                                                                                   \
     X(ggml_blck_size, int64_t, (enum ggml_type type), (type))                                      \
     X(ggml_type_size, size_t, (enum ggml_type type), (type))                                       \
+    X(ggml_log_get, void, (ggml_log_callback * log_callback, void** user_data),                    \
+      (log_callback, user_data))                                                                   \
+    /* ggml-backend.h */                                                                           \
+    X(ggml_backend_dev_count, size_t, (void), ())                                                  \
+    X(ggml_backend_dev_get, ggml_backend_dev_t, (size_t index), (index))                           \
+    X(ggml_backend_dev_name, const char*, (ggml_backend_dev_t device), (device))                   \
+    X(ggml_backend_dev_type, enum ggml_backend_dev_type, (ggml_backend_dev_t device), (device))    \
     /* llama.h */                                                                                  \
     X(llama_backend_init, void, (void), ())                                                        \
     X(llama_batch_free, void, (struct llama_batch batch), (batch))                                 \
@@ -173,13 +193,60 @@ namespace {
        struct skippy_error** out_error),                                                           \
       (session, token_ids, token_count, output, output_capacity, out_dimensions, out_error))
 
+#ifdef SKIPPY_HAS_WHISPER
+// The speech recognition half of skippy_llama, optional in a bound runtime:
+// every whisper entry point libskippy_llama.a references, or none of it.
+#define SKIPPY_SYS_WHISPER_ENTRY_POINTS(X)                                                         \
+    X(whisper_context_default_params, struct whisper_context_params, (void), ())                   \
+    X(whisper_free, void, (struct whisper_context * ctx), (ctx))                                   \
+    X(whisper_free_state, void, (struct whisper_state * state), (state))                           \
+    X(whisper_full_default_params, struct whisper_full_params,                                     \
+      (enum whisper_sampling_strategy strategy), (strategy))                                       \
+    X(whisper_full_get_segment_no_speech_prob_from_state, float,                                   \
+      (struct whisper_state * state, int i_segment), (state, i_segment))                           \
+    X(whisper_full_get_segment_t0_from_state, int64_t,                                             \
+      (struct whisper_state * state, int i_segment), (state, i_segment))                           \
+    X(whisper_full_get_segment_t1_from_state, int64_t,                                             \
+      (struct whisper_state * state, int i_segment), (state, i_segment))                           \
+    X(whisper_full_get_segment_text_from_state, const char*,                                       \
+      (struct whisper_state * state, int i_segment), (state, i_segment))                           \
+    X(whisper_full_lang_id_from_state, int, (struct whisper_state * state), (state))               \
+    X(whisper_full_n_segments_from_state, int, (struct whisper_state * state), (state))            \
+    X(whisper_full_with_state, int,                                                                \
+      (struct whisper_context * ctx, struct whisper_state * state,                                 \
+       struct whisper_full_params params, const float* samples, int n_samples),                    \
+      (ctx, state, params, samples, n_samples))                                                    \
+    X(whisper_init_from_file_with_params_no_state, struct whisper_context*,                        \
+      (const char* path_model, struct whisper_context_params params), (path_model, params))        \
+    X(whisper_init_state, struct whisper_state*, (struct whisper_context * ctx), (ctx))            \
+    X(whisper_is_multilingual, int, (struct whisper_context * ctx), (ctx))                         \
+    X(whisper_lang_id, int, (const char* lang), (lang))                                            \
+    X(whisper_lang_str, const char*, (int id), (id))                                               \
+    X(whisper_log_set, void, (ggml_log_callback log_callback, void* user_data),                    \
+      (log_callback, user_data))                                                                   \
+    X(whisper_model_n_audio_layer, int, (struct whisper_context * ctx), (ctx))                     \
+    X(whisper_model_n_mels, int, (struct whisper_context * ctx), (ctx))                            \
+    X(whisper_model_n_text_layer, int, (struct whisper_context * ctx), (ctx))                      \
+    X(whisper_model_n_vocab, int, (struct whisper_context * ctx), (ctx))
+#else
+// Without a whisper.cpp checkout libskippy_llama.a references no whisper entry
+// point, so there is none to declare: an empty table, and never an available one.
+#define SKIPPY_SYS_WHISPER_ENTRY_POINTS(X)
+#endif
+
 #define SKIPPY_SYS_COUNT(name, result, parameters, arguments) +1
 constexpr std::size_t kEntryPointCount = 0 SKIPPY_SYS_ENTRY_POINTS(SKIPPY_SYS_COUNT);
+constexpr std::size_t kWhisperEntryPointCount = 0 SKIPPY_SYS_WHISPER_ENTRY_POINTS(SKIPPY_SYS_COUNT);
 
 #define SKIPPY_SYS_TARGET(name, result, parameters, arguments)                                     \
     using name##_fn = result(*) parameters;                                                        \
     std::atomic<name##_fn> name##_target{nullptr};
 SKIPPY_SYS_ENTRY_POINTS(SKIPPY_SYS_TARGET)
+SKIPPY_SYS_WHISPER_ENTRY_POINTS(SKIPPY_SYS_TARGET)
+
+/// Set by a bind that resolved every whisper entry point. Stored release after
+/// the pointers it speaks for; loaded acquire before they are read.
+std::atomic<bool> g_whisper_available{false};
 
 /// The one exit of a stub called before its entry point was bound. Never
 /// returns: a null function pointer is not something to call through.
@@ -206,6 +273,7 @@ SKIPPY_SYS_ENTRY_POINTS(SKIPPY_SYS_TARGET)
 // At namespace scope: C linkage is external linkage, which an anonymous
 // namespace would take away.
 SKIPPY_SYS_ENTRY_POINTS(SKIPPY_SYS_STUB)
+SKIPPY_SYS_WHISPER_ENTRY_POINTS(SKIPPY_SYS_STUB)
 
 extern "C" bool skippy_sys_bind_dynamic_symbols(const void* (*lookup)(const char* name,
                                                                       const void* ctx),
@@ -241,9 +309,37 @@ extern "C" bool skippy_sys_bind_dynamic_symbols(const void* (*lookup)(const char
 #define SKIPPY_SYS_STORE(name, result, parameters, arguments)                                      \
     name##_target.store(name##_resolved, std::memory_order_release);
     SKIPPY_SYS_ENTRY_POINTS(SKIPPY_SYS_STORE)
+
+    // whisper.cpp binds all or nothing as well, but nothing is not a failure:
+    // a runtime bundle built without speech recognition exports none of it.
+    // Every pointer is stored either way, so a bind that follows one with
+    // whisper leaves no pointer of the earlier runtime behind.
+#define SKIPPY_SYS_WHISPER_RESOLVE(name, result, parameters, arguments)                            \
+    const name##_fn name##_resolved =                                                              \
+        reinterpret_cast<name##_fn>(const_cast<void*>(lookup(#name, ctx)));
+    SKIPPY_SYS_WHISPER_ENTRY_POINTS(SKIPPY_SYS_WHISPER_RESOLVE)
+
+    std::size_t whisper_missing_count = 0;
+#define SKIPPY_SYS_WHISPER_NOTE_MISSING(name, result, parameters, arguments)                       \
+    if (name##_resolved == nullptr) {                                                              \
+        ++whisper_missing_count;                                                                   \
+    }
+    SKIPPY_SYS_WHISPER_ENTRY_POINTS(SKIPPY_SYS_WHISPER_NOTE_MISSING)
+    // A build without the whisper table has none to offer, whatever was bound.
+    const bool whisper_complete = kWhisperEntryPointCount != 0 && whisper_missing_count == 0;
+
+#define SKIPPY_SYS_WHISPER_STORE(name, result, parameters, arguments)                              \
+    name##_target.store(whisper_complete ? name##_resolved : nullptr, std::memory_order_release);
+    SKIPPY_SYS_WHISPER_ENTRY_POINTS(SKIPPY_SYS_WHISPER_STORE)
+    // Published after the pointers it speaks for; the acquire in
+    // skippy_sys_dynamic_whisper_available orders it before their reads.
+    g_whisper_available.store(whisper_complete, std::memory_order_release);
     return true;
 }
 
-/// Whether the bound runtime exports the whisper entry points. The stub table
-/// has none yet, so there is nothing a runtime could provide.
-extern "C" bool skippy_sys_dynamic_whisper_available() noexcept { return false; }
+/// Whether the bound runtime exports the whisper entry points: true after a
+/// bind that resolved all of them, false before any bind, after one that found
+/// any of them missing, and in a build that has none.
+extern "C" bool skippy_sys_dynamic_whisper_available() noexcept {
+    return g_whisper_available.load(std::memory_order_acquire);
+}

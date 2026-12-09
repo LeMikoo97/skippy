@@ -5,6 +5,10 @@
 //!   SKIPPY_API_DIR            skippy_api checkout; default ../../skippy_api
 //!   SKIPPY_LLAMA_SOURCE_DIR   llama.cpp checkout; default: the nearest .deps/llama.cpp
 //!                             in a directory above this crate (normally the repository root)
+//!   SKIPPY_WHISPER_SOURCE_DIR whisper.cpp checkout speech recognition is built from;
+//!                             default: the checkout beside that llama.cpp one
+//!                             (.deps/whisper.cpp). OFF builds without it, and every
+//!                             ASR call reports Unsupported
 //!   SKIPPY_CMAKE_PROFILE      CMake build type; default Release
 //!
 //! Link modes, selected by Cargo feature:
@@ -24,6 +28,12 @@
 //!                         prepared llama.cpp checkout (a `git archive` tree) it builds
 //!                         skippy_core alone and the bridge answers every workload with a
 //!                         typed failure (SKIPPY_SYS_CORE_ONLY) instead of failing the build.
+//!
+//! whisper.cpp travels with llama.cpp in every mode: built and linked beside it in the
+//! default one, left to skippy-ffi's closure in `shared-stage-closure`, and bound with the
+//! rest of the runtime in `dynamic-loader`, where the whisper entry points are optional:
+//! a runtime built without speech recognition binds none of them, `asr_supported()`
+//! stays false, and no ASR call reaches an unbound stub.
 
 use std::collections::BTreeMap;
 use std::env;
@@ -56,8 +66,9 @@ fn main() {
     };
     // `None` only under `dynamic-loader`: the core-only bridge, see the crate doc.
     let llama = locate_llama(&manifest, mode);
+    let whisper = locate_whisper(llama.as_deref(), &manifest);
 
-    for name in ["SKIPPY_API_DIR", "SKIPPY_LLAMA_SOURCE_DIR", "SKIPPY_CMAKE_PROFILE"] {
+    for name in ["SKIPPY_API_DIR", "SKIPPY_LLAMA_SOURCE_DIR", "SKIPPY_WHISPER_SOURCE_DIR", "SKIPPY_CMAKE_PROFILE"] {
         println!("cargo:rerun-if-env-changed={name}");
     }
     for path in [
@@ -79,6 +90,12 @@ fn main() {
         for path in [llama.clone(), llama.join(".skippy-patched-sha")] {
             println!("cargo:rerun-if-changed={}", path.display());
         }
+    }
+    if let Some(whisper) = &whisper {
+        // The same closure membership: the default mode compiles whisper.cpp from
+        // it, the others its header. A path that does not exist is not tracked:
+        // Cargo would re-run this script on every build of a tree without it.
+        println!("cargo:rerun-if-changed={}", whisper.display());
     }
 
     let mut cmake = cmake::Config::new(&skippy_api);
@@ -115,14 +132,26 @@ fn main() {
         }
         (None, _) => unreachable!("a missing llama.cpp checkout fails before CMake"),
     };
+    if llama.is_some() {
+        // Passed in every mode that builds skippy_llama, so CMake and the bridge
+        // below agree on whether whisper.cpp is in the build; OFF is CMake's own
+        // spelling for a build without it.
+        let whisper = whisper.as_deref().unwrap_or(Path::new("OFF"));
+        cmake.define("SKIPPY_WHISPER_SOURCE_DIR", whisper);
+    }
     let build_root = cmake.build_target(build_target).build().join("build");
 
-    let libraries = find_libraries(&build_root, &llama, mode);
+    let libraries = find_libraries(&build_root, &llama, &whisper, mode);
     if llama.is_some() {
         link(&libraries, "skippy_llama");
     }
     link(&libraries, "skippy_core");
     if mode == LinkMode::Standalone {
+        // skippy_llama's dependencies in the order a single-pass linker needs:
+        // each archive follows the one that references it.
+        if whisper.is_some() {
+            link(&libraries, "whisper");
+        }
         link(&libraries, "llama");
         libraries.keys().filter(|name| name.starts_with("ggml")).for_each(|name| link(&libraries, name));
         link_system_dependencies(&build_root, &libraries);
@@ -146,7 +175,12 @@ fn main() {
     }
     match (&llama, mode) {
         (Some(_), LinkMode::DynamicLoader) => {
-            bridge.file("cpp/dynamic_stubs.cpp");
+            bridge.file("cpp/dynamic_stubs.cpp").define("SKIPPY_SYS_DYNAMIC_LOADER", "1");
+            if let Some(whisper) = &whisper {
+                // The whisper stubs are declared by the same header
+                // libskippy_llama.a was compiled with, like the rest of the table.
+                bridge.include(whisper.join("include")).define("SKIPPY_HAS_WHISPER", "1");
+            }
         }
         (None, LinkMode::DynamicLoader) => {
             bridge.define("SKIPPY_SYS_CORE_ONLY", "1");
@@ -185,6 +219,29 @@ fn locate_llama(manifest: &Path, mode: LinkMode) -> Option<PathBuf> {
         );
     }
     found.map(|path| readable_directory("SKIPPY_LLAMA_SOURCE_DIR", path))
+}
+
+/// The whisper.cpp checkout speech recognition is built from, or `None` for a
+/// build without it: `SKIPPY_WHISPER_SOURCE_DIR` when set (OFF disables), else
+/// the checkout `scripts/prepare-whisper.sh` keeps beside llama.cpp's, then the
+/// nearest `.deps/whisper.cpp` above this crate. `llama` is the checkout
+/// `locate_llama` settled on.
+fn locate_whisper(llama: Option<&Path>, manifest: &Path) -> Option<PathBuf> {
+    let has_header = |path: &Path| path.join("include/whisper.h").is_file();
+    if let Some(path) = env::var_os("SKIPPY_WHISPER_SOURCE_DIR").filter(|value| !value.is_empty()) {
+        if path == "OFF" {
+            return None;
+        }
+        let path = PathBuf::from(path);
+        assert!(has_header(&path), "SKIPPY_WHISPER_SOURCE_DIR: {} has no include/whisper.h", path.display());
+        return Some(readable_directory("SKIPPY_WHISPER_SOURCE_DIR", path));
+    }
+    let beside_llama = llama.and_then(Path::parent).map(|deps| deps.join("whisper.cpp"));
+    beside_llama
+        .into_iter()
+        .chain(manifest.ancestors().map(|ancestor| ancestor.join(".deps/whisper.cpp")))
+        .find(|candidate| has_header(candidate))
+        .map(|path| readable_directory("SKIPPY_WHISPER_SOURCE_DIR", path))
 }
 
 /// skippy_core's logit_math.cpp calls vDSP and vvexpf on every build, so
@@ -232,7 +289,15 @@ struct Library {
 /// shared outputs from a previous configuration: discovering those would
 /// silently restore the loader defect. A prebuilt build must produce no
 /// llama.cpp archive at all, or the process would carry the closure twice.
-fn find_libraries(root: &Path, llama: &Option<PathBuf>, mode: LinkMode) -> BTreeMap<String, Library> {
+/// whisper.cpp is part of that closure: skippy-ffi links it there, so a
+/// prebuilt build produces none either, and the default mode produces one
+/// exactly when a whisper.cpp checkout was given.
+fn find_libraries(
+    root: &Path,
+    llama: &Option<PathBuf>,
+    whisper: &Option<PathBuf>,
+    mode: LinkMode,
+) -> BTreeMap<String, Library> {
     let mut found = BTreeMap::new();
     collect_libraries(root, &mut found);
     let mut required: Vec<&str> = vec!["skippy_core"];
@@ -241,18 +306,23 @@ fn find_libraries(root: &Path, llama: &Option<PathBuf>, mode: LinkMode) -> BTree
     }
     if mode == LinkMode::Standalone {
         required.push("llama");
+        if whisper.is_some() {
+            required.push("whisper");
+        }
     }
     for name in &required {
         assert!(found.contains_key(*name), "CMake build under {} produced no {name} library", root.display());
     }
-    if mode != LinkMode::Standalone {
-        let llama_archives: Vec<&String> =
-            found.keys().filter(|name| name.as_str() == "llama" || name.starts_with("ggml")).collect();
+    if mode != LinkMode::Standalone || whisper.is_none() {
+        let native_archives: Vec<&String> = found
+            .keys()
+            .filter(|name| matches!(name.as_str(), "llama" | "whisper") || name.starts_with("ggml"))
+            .collect();
         assert!(
-            llama_archives.is_empty(),
-            "a prebuilt-llama build under {} must not produce llama.cpp archives, found {:?}",
+            native_archives.is_empty(),
+            "a build under {} that must not carry llama.cpp or whisper.cpp produced {:?}",
             root.display(),
-            llama_archives
+            native_archives
         );
     }
     found

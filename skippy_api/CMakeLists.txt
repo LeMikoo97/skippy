@@ -86,6 +86,7 @@ add_library(skippy_core STATIC
     src/family.cpp
     src/stage_load.cpp
     src/logit_math.cpp
+    src/asr.cpp
 )
 add_library(Skippy::Core ALIAS skippy_core)
 
@@ -111,6 +112,11 @@ if(SKIPPY_BUILD_LLAMA)
   #TODO, lets figure this out properly, aso I can just add_subdir
   set(SKIPPY_LLAMA_SOURCE_DIR "" CACHE PATH
         "Path to the prepared llama.cpp source checkout")
+  # Declared before llama.cpp is added: a path supplied here lets that tree
+  # build whisper.cpp and fold it into its own library, and the speech
+  # recognition block below then only links the `whisper` target it finds.
+  set(SKIPPY_WHISPER_SOURCE_DIR "" CACHE PATH
+        "Path to the whisper.cpp source checkout that speech recognition is built from; OFF disables it")
 
   if(SKIPPY_PREBUILT_LLAMA OR NOT TARGET llama)
     if(NOT EXISTS "${SKIPPY_LLAMA_SOURCE_DIR}/include/llama.h")
@@ -146,6 +152,7 @@ if(SKIPPY_BUILD_LLAMA)
     src/llama/staged.cpp
     src/llama/stage_chain.cpp
     src/llama/type_contracts.cpp
+    src/llama/asr.cpp
     )
   add_library(Skippy::Llama ALIAS skippy_llama)
   target_compile_options(skippy_llama PRIVATE -Wall -Wextra -Wpedantic -Werror)
@@ -157,6 +164,63 @@ if(SKIPPY_BUILD_LLAMA)
   else()
     target_link_libraries(skippy_llama PUBLIC Skippy::Core llama)
   endif()
+
+  # Speech recognition: whisper.cpp built on this build's ggml targets rather
+  # than its own copy, and linked into skippy_llama. Without a source directory
+  # the ASR entry points stay defined and report Unsupported. An unset one
+  # defaults to the checkout the native recipe prepares beside llama.cpp; OFF
+  # keeps speech recognition out even when that checkout is present. The
+  # default is not written to the cache, so it configures this library only.
+  if(SKIPPY_WHISPER_SOURCE_DIR STREQUAL ""
+     AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../.deps/whisper.cpp/include/whisper.h")
+    set(SKIPPY_WHISPER_SOURCE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../.deps/whisper.cpp")
+  endif()
+  if(SKIPPY_WHISPER_SOURCE_DIR)
+    if(NOT EXISTS "${SKIPPY_WHISPER_SOURCE_DIR}/include/whisper.h")
+      message(FATAL_ERROR
+                "SKIPPY_WHISPER_SOURCE_DIR has no include/whisper.h: "
+                "${SKIPPY_WHISPER_SOURCE_DIR}")
+    endif()
+    # A prebuilt build compiles against the headers only, like llama.cpp's: the
+    # archive comes from the closure that links llama.cpp (skippy-ffi's
+    # native_link.rs links libwhisper.a, a dynamic bundle exports whisper_*),
+    # so building or linking whisper.cpp here would carry it twice.
+    if(NOT SKIPPY_PREBUILT_LLAMA)
+      if(NOT TARGET whisper)
+        # Satisfy whisper.cpp's find_package(ggml) with the in-tree targets. The
+        # empty redirect makes find_package(ggml) succeed for the whole build
+        # without defining anything, which relies on whisper.cpp linking the bare
+        # `ggml` target (as its CMakeLists does) rather than ggml::ggml or
+        # variables a real ggml-config.cmake would set.
+        set(ggml_DIR "${CMAKE_CURRENT_BINARY_DIR}/skippy-ggml-package")
+        file(MAKE_DIRECTORY "${ggml_DIR}")
+        file(WRITE "${ggml_DIR}/ggml-config.cmake" "")
+        set(WHISPER_USE_SYSTEM_GGML ON  CACHE BOOL "" FORCE)
+        set(WHISPER_BUILD_EXAMPLES  OFF CACHE BOOL "" FORCE)
+        set(WHISPER_BUILD_TESTS     OFF CACHE BOOL "" FORCE)
+        set(WHISPER_BUILD_SERVER    OFF CACHE BOOL "" FORCE)
+        set(WHISPER_ALL_WARNINGS    OFF CACHE BOOL "" FORCE)
+        # whisper.cpp is linked into skippy_llama as a static, position-independent
+        # archive whatever the link mode; restore both settings afterwards.
+        set(SKIPPY_SAVED_BUILD_SHARED_LIBS ${BUILD_SHARED_LIBS})
+        set(SKIPPY_SAVED_PIC ${CMAKE_POSITION_INDEPENDENT_CODE})
+        set(BUILD_SHARED_LIBS OFF)
+        set(CMAKE_POSITION_INDEPENDENT_CODE ON)
+        add_subdirectory("${SKIPPY_WHISPER_SOURCE_DIR}"
+                        "${CMAKE_CURRENT_BINARY_DIR}/whisper" EXCLUDE_FROM_ALL)
+        set(BUILD_SHARED_LIBS ${SKIPPY_SAVED_BUILD_SHARED_LIBS})
+        set(CMAKE_POSITION_INDEPENDENT_CODE ${SKIPPY_SAVED_PIC})
+      endif()
+      target_link_libraries(skippy_llama PRIVATE whisper)
+    endif()
+    target_include_directories(skippy_llama SYSTEM PRIVATE "${SKIPPY_WHISPER_SOURCE_DIR}/include")
+    target_compile_definitions(skippy_llama PRIVATE SKIPPY_HAS_WHISPER)
+    message(STATUS "skippy: speech recognition from ${SKIPPY_WHISPER_SOURCE_DIR}")
+  endif()
+  # The ASR source compiles a file-local miniaudio out of the llama.cpp
+  # checkout; keep its definitions in their own translation unit.
+  target_include_directories(skippy_llama SYSTEM PRIVATE "${SKIPPY_LLAMA_SOURCE_DIR}/vendor")
+  set_source_files_properties(src/llama/asr.cpp PROPERTIES SKIP_UNITY_BUILD_INCLUSION ON)
 
   # What the Rust side links
   # Core, plus the llama backend
@@ -233,6 +297,7 @@ if(SKIPPY_API_BUILD_TESTS)
       tests/native_message_test.cpp
       tests/rules_consistency_test.cpp
       tests/logit_math_test.cpp
+      tests/asr_test.cpp
       fuzz/native_free_row_size.cpp
   )
   target_compile_options(skippy_api_tests PRIVATE -Wall -Wextra -Wpedantic -Werror)

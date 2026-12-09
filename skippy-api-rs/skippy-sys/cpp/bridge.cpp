@@ -162,6 +162,33 @@ EncodeResult Bridge::encode(const Session& /*session*/,
             .error = rust::String::lossy(kCoreOnly)};
 }
 
+// Speech recognition needs no Bridge, and has as little here: no model can
+// be opened, so asr_model_info has nothing to read and answers with zeros.
+bool asr_supported() noexcept { return false; }
+
+AsrDecodeResult asr_decode_audio(rust::Slice<const std::uint8_t> /*bytes*/) noexcept {
+    return {
+        .status = AsrStatus::Unsupported, .samples = {}, .error = rust::String::lossy(kCoreOnly)};
+}
+
+AsrModelResult asr_model_open(rust::Str /*path*/, rust::Str /*device*/) noexcept {
+    return {.status = AsrStatus::Unsupported,
+            .model = nullptr,
+            .error = rust::String::lossy(kCoreOnly)};
+}
+
+AsrModelInfo asr_model_info(const AsrModel& /*model*/) noexcept { return {}; }
+
+AsrTranscribeResult AsrModel::transcribe(rust::Slice<const float> /*samples*/,
+                                         const AsrTranscribeOptions& /*options*/,
+                                         AsrAbort& /*abort*/) const noexcept {
+    return {.status = AsrStatus::Unsupported,
+            .segments = {},
+            .language = "",
+            .duration_seconds = 0.0,
+            .error = rust::String::lossy(kCoreOnly)};
+}
+
 // Nothing to bind: this build puts no llama.cpp entry point behind a pointer.
 extern "C" bool skippy_sys_bind_dynamic_symbols(const void* (* /*lookup*/)(const char*,
                                                                            const void*),
@@ -177,9 +204,11 @@ extern "C" bool skippy_sys_dynamic_whisper_available() noexcept { return false; 
 
 #include "llama/stage_chain.h"
 
+#include "asr.h"
 #include "embed.h"
 #include "encode.h"
 #include "family.h"
+#include "llama/asr.h"
 #include "llama/backend.h"
 #include "llama/causal_readout.h"
 #include "llama/model_inventory.h"
@@ -261,6 +290,65 @@ template <typename Result> Result workload_failed(const WorkloadFailure& failure
     return result;
 }
 
+constexpr AsrStatus to_status(skippy::AsrErrorKind kind) noexcept {
+    switch (kind) {
+    case skippy::AsrErrorKind::Unsupported: return AsrStatus::Unsupported;
+    case skippy::AsrErrorKind::InvalidArgument: return AsrStatus::InvalidArgument;
+    case skippy::AsrErrorKind::ModelError: return AsrStatus::ModelError;
+    case skippy::AsrErrorKind::Cancelled: return AsrStatus::Cancelled;
+    case skippy::AsrErrorKind::RuntimeError: return AsrStatus::RuntimeError;
+    }
+    return AsrStatus::RuntimeError;
+}
+
+/// An ASR failure carries its reason in the value; it crosses lossily, as
+/// every native text does.
+inline rust::String error_text(const skippy::AsrError& error) noexcept {
+    return rust::String::lossy(error.message);
+}
+
+/// The one spelling of a failed ASR result: the status and the reason travel
+/// together, as `workload_failed` does for the workload surface.
+template <typename Result> Result asr_failed(const skippy::AsrError& error) noexcept {
+    Result result{};
+    result.status = to_status(error.kind);
+    result.error = error_text(error);
+    return result;
+}
+
+constexpr AsrModelInfo to_info(const skippy::AsrModelInfo& info) noexcept {
+    return AsrModelInfo{.multilingual = info.multilingual,
+                        .vocab_size = info.vocab_size,
+                        .audio_layer_count = info.audio_layer_count,
+                        .text_layer_count = info.text_layer_count,
+                        .mel_count = info.mel_count,
+                        .weights_bytes = info.weights_bytes,
+                        .on_accelerator = info.on_accelerator};
+}
+
+#if defined(SKIPPY_SYS_DYNAMIC_LOADER)
+// Defined in cpp/dynamic_stubs.cpp: whether the bound runtime exported every
+// whisper entry point skippy_llama calls. False before a bind, and after a
+// bind that found any of them missing.
+extern "C" bool skippy_sys_dynamic_whisper_available() noexcept;
+
+// Why an ASR call is refused while none of whisper.cpp is bound.
+constexpr const char* kWhisperUnbound =
+    "the loaded native runtime does not export whisper.cpp; load a Skippy native "
+    "runtime built with speech recognition (skippy_ffi::load_native_runtime_libraries)";
+
+/// The refusal of an ASR call that must not reach an unbound whisper entry
+/// point: Unsupported with the reason above, in the shape every ASR failure
+/// takes.
+template <typename Result> Result whisper_unbound() noexcept {
+    return asr_failed<Result>(
+        skippy::AsrError{.kind = skippy::AsrErrorKind::Unsupported, .message = kWhisperUnbound});
+}
+
+/// Whether an ASR call may reach whisper.cpp.
+bool whisper_bound() noexcept { return skippy_sys_dynamic_whisper_available(); }
+#endif
+
 template <typename Status> struct boundary_status;
 template <> struct boundary_status<RuntimeStatus> {
     static constexpr auto allocation = RuntimeStatus::AllocationFailed;
@@ -275,6 +363,11 @@ template <> struct boundary_status<WorkloadStatus> {
 template <> struct boundary_status<ModelFamily> {
     static constexpr auto allocation = ModelFamily::Unknown;
     static constexpr auto internal = ModelFamily::Unknown;
+};
+// Out of memory is a code, never text: both arms leave `error` empty.
+template <> struct boundary_status<AsrStatus> {
+    static constexpr auto allocation = AsrStatus::RuntimeError;
+    static constexpr auto internal = AsrStatus::RuntimeError;
 };
 
 template <typename Result> struct status_of {
@@ -371,6 +464,12 @@ Result guarded_message(const char* where, Body&& body) noexcept {
 
 constexpr NativePooling to_native(skippy::NativePooling pooling) noexcept {
     return static_cast<NativePooling>(std::to_underlying(pooling));
+}
+
+/// The callback whisper.cpp polls between decoder steps. Its user data is the
+/// caller's poll itself, handed back unread except for this one cast.
+bool asr_abort_trampoline(void* user_data) noexcept {
+    return static_cast<const AsrAbort*>(user_data)->asr_abort_poll();
 }
 
 constexpr NativePooling to_native(std::optional<Pooling> pooling) noexcept {
@@ -1036,6 +1135,11 @@ static_assert(failed_with<RuntimeStatus>(RuntimeStatus::InternalError) ==
               RuntimeStatus::InternalError);
 
 static_assert(sizeof(Token) == sizeof(std::int32_t));
+// The Rust crate spells the sample bounds as its own numbers; a change on one
+// side that is not mirrored fails here or there.
+static_assert(skippy::kAsrSampleRate == 16000);
+static_assert(skippy::kAsrMaxSamples == 28'800'000);
+static_assert(to_status(skippy::AsrErrorKind::Cancelled) == AsrStatus::Cancelled);
 // A Rust &[i32] of token ids is already llama's token buffer, so the staged
 // and chain paths hand it over as a span and never copy it.
 static_assert(std::is_same_v<llama_token, std::int32_t>);
@@ -1099,6 +1203,83 @@ ChainRunResult Bridge::run_chain(StageChainHandle& chain,
         }
         result.has_frame = !result.frame.empty();
         result.ok = true;
+        return result;
+    });
+}
+
+bool asr_supported() noexcept {
+    bool supported = skippy::llama::asr_supported();
+#if defined(SKIPPY_SYS_DYNAMIC_LOADER)
+    // whisper.cpp is bound with the rest of the runtime, and a runtime built
+    // without it binds none of it: no ASR call may reach it then.
+    supported = supported && whisper_bound();
+#endif
+    return supported;
+}
+
+AsrDecodeResult asr_decode_audio(rust::Slice<const std::uint8_t> bytes) noexcept {
+    return guarded<AsrDecodeResult>([&] {
+#if defined(SKIPPY_SYS_DYNAMIC_LOADER)
+        // The decoders are miniaudio and need no whisper entry point, but the
+        // surface keeps one answer: asr_supported() is false, so this is too.
+        if (!whisper_bound()) return whisper_unbound<AsrDecodeResult>();
+#endif
+        const auto decoded =
+            skippy::llama::decode_audio(std::span<const std::uint8_t>{bytes.data(), bytes.size()});
+        if (!decoded) return asr_failed<AsrDecodeResult>(decoded.error());
+        AsrDecodeResult result{};
+        result.status = AsrStatus::Ok;
+        result.samples.reserve(decoded->size());
+        std::ranges::for_each(*decoded, [&](float sample) { result.samples.push_back(sample); });
+        return result;
+    });
+}
+
+AsrModelResult asr_model_open(rust::Str path, rust::Str device) noexcept {
+    return guarded<AsrModelResult>([&] {
+#if defined(SKIPPY_SYS_DYNAMIC_LOADER)
+        // Checked first: an unbound stub aborts at its first call, and opening
+        // a model makes several.
+        if (!whisper_bound()) return whisper_unbound<AsrModelResult>();
+#endif
+        auto model = skippy::llama::AsrModel::open(as_view(path), as_view(device));
+        if (!model) return asr_failed<AsrModelResult>(model.error());
+        AsrModelResult result{};
+        result.status = AsrStatus::Ok;
+        result.model = std::make_unique<AsrModel>(std::move(*model));
+        return result;
+    });
+}
+
+AsrModelInfo asr_model_info(const AsrModel& model) noexcept { return to_info(model.get().info()); }
+
+AsrTranscribeResult AsrModel::transcribe(rust::Slice<const float> samples,
+                                         const AsrTranscribeOptions& options,
+                                         AsrAbort& abort) const noexcept {
+    return guarded<AsrTranscribeResult>([&] {
+        const skippy::TranscribeOptions native{
+            .language = std::string(as_view(options.language)),
+            .translate = options.translate,
+            .prompt = std::string(as_view(options.prompt)),
+            .temperature = options.temperature,
+            .n_threads = options.n_threads,
+        };
+        auto transcribed = model_.transcribe(std::span<const float>{samples.data(), samples.size()},
+                                             native, asr_abort_trampoline, &abort);
+        if (!transcribed) return asr_failed<AsrTranscribeResult>(transcribed.error());
+        AsrTranscribeResult result{};
+        result.status = AsrStatus::Ok;
+        result.language = rust::String::lossy(transcribed->language);
+        result.duration_seconds = transcribed->duration_seconds;
+        result.segments.reserve(transcribed->segments.size());
+        for (const skippy::TranscriptSegment& segment : transcribed->segments) {
+            result.segments.push_back(TranscriptSegment{
+                .start_ms = segment.start_ms,
+                .end_ms = segment.end_ms,
+                .text = rust::String::lossy(segment.text),
+                .no_speech_prob = segment.no_speech_prob,
+            });
+        }
         return result;
     });
 }

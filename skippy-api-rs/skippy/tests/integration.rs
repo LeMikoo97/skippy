@@ -5,13 +5,21 @@
 //!                         end_to_end asserts the Bert family, so nomic/e5
 //!                         GGUFs fail there and are not supported fixtures)
 //!   SKIPPY_TEST_RERANKER  optional; a reranker with one classifier output
+//!   SKIPPY_ASR_TEST_MODEL  optional; a whisper.cpp `ggml-*.bin` model, with
+//!   SKIPPY_ASR_TEST_AUDIO  a WAV, MP3 or FLAC clip of speech, and optionally
+//!   SKIPPY_ASR_TEST_DEVICE a ggml device name; the three gate one transcription test
 //!
-//! Tests that need a file skip when its variable is unset or empty.
+//! Tests that need a file skip when their variable is unset or empty. The ASR
+//! tests that need no file skip only on a build without speech recognition,
+//! and fail instead when SKIPPY_TEST_REQUIRE_MODELS is set.
 
 mod common;
 
 use common::model_env;
-use skippy::{Pooling, Runtime, RuntimeError, SessionConfig, Token, WorkloadError, WorkloadKind};
+use skippy::{
+    ASR_MAX_SAMPLES, ASR_SAMPLE_RATE, AsrErrorKind, AsrModel, Pooling, Runtime, RuntimeError, SessionConfig, Token,
+    TranscribeOptions, WorkloadError, WorkloadKind,
+};
 
 fn model_path(variable: &str) -> Option<String> {
     let path = model_env(variable);
@@ -322,4 +330,177 @@ fn reranker_scores_relevant_document_higher() {
     assert!(relevant.token_count > 0);
     assert!(relevant.score > irrelevant.score, "{relevant:?} vs {irrelevant:?}");
     assert_eq!(session.embed(&[Token(1)]).err(), Some(WorkloadError::UnsupportedWorkload));
+}
+
+// ---- Speech recognition ----
+
+/// Speech recognition is built from the whisper.cpp checkout beside llama.cpp.
+/// A build without it skips the ASR tests that need no file, like a missing
+/// GGUF, and fails instead when `SKIPPY_TEST_REQUIRE_MODELS` demands fixtures.
+fn asr_available() -> bool {
+    if skippy::asr_supported() {
+        return true;
+    }
+    if model_env("SKIPPY_TEST_REQUIRE_MODELS").is_some() {
+        panic!("SKIPPY_TEST_REQUIRE_MODELS is set, but this build has no speech recognition");
+    }
+    eprintln!("speech recognition unsupported in this build; skipping");
+    false
+}
+
+/// A 16-bit mono PCM WAV file: RIFF header, `fmt ` and `data` chunks, samples.
+fn pcm_wav(samples: &[i16], sample_rate: u32) -> Vec<u8> {
+    let data_bytes = u32::try_from(size_of_val(samples)).unwrap();
+    let mut bytes = Vec::with_capacity(44 + data_bytes as usize);
+    let u16_at = |bytes: &mut Vec<u8>, value: u16| bytes.extend_from_slice(&value.to_le_bytes());
+    let u32_at = |bytes: &mut Vec<u8>, value: u32| bytes.extend_from_slice(&value.to_le_bytes());
+    bytes.extend_from_slice(b"RIFF");
+    u32_at(&mut bytes, 36 + data_bytes);
+    bytes.extend_from_slice(b"WAVEfmt ");
+    u32_at(&mut bytes, 16);
+    u16_at(&mut bytes, 1); // PCM
+    u16_at(&mut bytes, 1); // mono
+    u32_at(&mut bytes, sample_rate);
+    u32_at(&mut bytes, sample_rate * 2); // byte rate
+    u16_at(&mut bytes, 2); // block align
+    u16_at(&mut bytes, 16); // bits per sample
+    bytes.extend_from_slice(b"data");
+    u32_at(&mut bytes, data_bytes);
+    for sample in samples {
+        bytes.extend_from_slice(&sample.to_le_bytes());
+    }
+    bytes
+}
+
+/// A 90% full-scale sine of `frequency` Hz, sampled at `sample_rate` for
+/// `seconds` and quantised to 16 bits.
+fn sine(frequency: f64, sample_rate: u32, seconds: f64) -> Vec<i16> {
+    let frames = (seconds * f64::from(sample_rate)) as usize;
+    (0..frames)
+        .map(|frame| {
+            let t = frame as f64 / f64::from(sample_rate);
+            let angle = 2.0 * std::f64::consts::PI * frequency * t;
+            (f64::from(i16::MAX) * 0.9 * angle.sin()).round() as i16
+        })
+        .collect()
+}
+
+/// How far the decoded samples drift from `expected`, as a fraction of full
+/// scale, after the decoder's filter has warmed up.
+fn max_drift(decoded: &[f32], expected: &[f32]) -> f32 {
+    decoded[64..].iter().zip(&expected[64..]).map(|(value, want)| (value - want).abs()).fold(0.0, f32::max)
+}
+
+/// How far `decoded` departs from a `frequency` sine sampled at `sample_rate`,
+/// as a fraction of full scale: any three consecutive samples of such a sine
+/// satisfy `y[n] = 2 cos(w) y[n-1] - y[n-2]`, whatever its phase, so a decoder
+/// that shifts or resamples the tone still has to land on the same curve.
+fn sine_residual(decoded: &[f32], frequency: f64, sample_rate: u32) -> f32 {
+    let w = 2.0 * std::f64::consts::PI * frequency / f64::from(sample_rate);
+    let twice_cosine = (2.0 * w.cos()) as f32;
+    decoded[64..].windows(3).map(|y| (y[2] - twice_cosine * y[1] + y[0]).abs()).fold(0.0, f32::max)
+}
+
+#[test]
+fn asr_decode_returns_the_upload_as_16khz_mono_floats() {
+    if !asr_available() {
+        return;
+    }
+    // Already 16 kHz: the decoder resamples by one, and every frame survives.
+    let input = sine(220.0, ASR_SAMPLE_RATE, 0.25);
+    let decoded = skippy::asr_decode_audio(&pcm_wav(&input, ASR_SAMPLE_RATE)).unwrap();
+    assert_eq!(decoded.len(), input.len());
+    let expected: Vec<f32> = input.iter().map(|sample| f32::from(*sample) / 32768.0).collect();
+    assert!(max_drift(&decoded, &expected) < 1e-3, "{decoded:?}");
+
+    // 8 kHz in: one second becomes ASR_SAMPLE_RATE frames, and a 110 Hz tone
+    // comes through as the same tone at the same level, whatever delay the
+    // resampler's filter adds.
+    let input = sine(110.0, 8000, 1.0);
+    let decoded = skippy::asr_decode_audio(&pcm_wav(&input, 8000)).unwrap();
+    assert!(decoded.len().abs_diff(ASR_SAMPLE_RATE as usize) <= 2, "{}", decoded.len());
+    let residual = sine_residual(&decoded, 110.0, ASR_SAMPLE_RATE);
+    assert!(residual < 2e-3, "residual {residual}");
+    let peak = decoded[64..].iter().fold(0.0f32, |peak, value| peak.max(value.abs()));
+    assert!((peak - 0.9).abs() < 5e-3, "peak {peak}");
+
+    // A header without samples is refused rather than decoded to nothing.
+    let error = skippy::asr_decode_audio(&pcm_wav(&[], ASR_SAMPLE_RATE)).unwrap_err();
+    assert_eq!(error.kind, AsrErrorKind::InvalidArgument);
+    assert!(!error.message.is_empty(), "{error:?}");
+}
+
+#[test]
+fn asr_decode_rejects_other_containers_with_the_native_reason() {
+    if !asr_available() {
+        return;
+    }
+    let ogg = [b"OggS".as_slice(), &[0x5a; 60]].concat();
+    let error = skippy::asr_decode_audio(&ogg).unwrap_err();
+    assert_eq!(error.kind, AsrErrorKind::InvalidArgument);
+    // The reason is decoder-side text; it must survive the boundary intact.
+    assert_eq!(error.message, "unsupported audio format; send WAV, MP3, or FLAC");
+    assert_eq!(error.to_string(), error.message);
+
+    for short in [&b"RIFF"[..], &b"fLaC\0\0"[..]] {
+        let error = skippy::asr_decode_audio(short).unwrap_err();
+        assert_eq!(error.kind, AsrErrorKind::InvalidArgument, "{short:?}");
+    }
+}
+
+#[test]
+fn asr_open_names_the_missing_model_file_and_an_unknown_device() {
+    if !asr_available() {
+        return;
+    }
+    let path = "/nonexistent/ggml-tiny.en.bin";
+    let error = AsrModel::open(path, None).unwrap_err();
+    assert_eq!(error.kind, AsrErrorKind::ModelError);
+    assert!(error.message.contains(path), "{error:?}");
+
+    // The device is checked before the file is touched.
+    let error = AsrModel::open(path, Some("No such device 7")).unwrap_err();
+    assert_eq!(error.kind, AsrErrorKind::InvalidArgument);
+    assert!(error.message.contains("No such device 7"), "{error:?}");
+}
+
+#[test]
+fn asr_transcribes_a_clip_when_a_model_is_supplied() {
+    let (Some(model_path), Some(audio_path)) = (model_env("SKIPPY_ASR_TEST_MODEL"), model_env("SKIPPY_ASR_TEST_AUDIO"))
+    else {
+        eprintln!("SKIPPY_ASR_TEST_MODEL / SKIPPY_ASR_TEST_AUDIO unset; skipping");
+        return;
+    };
+    let device = model_env("SKIPPY_ASR_TEST_DEVICE");
+    let model = AsrModel::open(&model_path, device.as_deref()).unwrap();
+    let info = model.info();
+    assert!(info.vocab_size > 0 && info.audio_layer_count > 0 && info.mel_count > 0, "{info:?}");
+
+    let samples = skippy::asr_decode_audio(&std::fs::read(&audio_path).unwrap()).unwrap();
+    let transcription = model.transcribe(&samples, &TranscribeOptions::default(), || false).unwrap();
+    assert!(!transcription.text().is_empty(), "{transcription:?}");
+    assert!(transcription.duration_seconds > 0.0);
+    assert!(transcription.segments.iter().all(|segment| segment.end_ms > segment.start_ms));
+
+    // The poll is honoured: a caller that cancels gets Cancelled, and so does one that panics.
+    let cancelled = model.transcribe(&samples, &TranscribeOptions::default(), || true).unwrap_err();
+    assert_eq!(cancelled.kind, AsrErrorKind::Cancelled);
+    let panicking = model.transcribe(&samples, &TranscribeOptions::default(), || panic!("poll")).unwrap_err();
+    assert_eq!(panicking.kind, AsrErrorKind::Cancelled);
+
+    // Sample bounds are checked before the decoder is asked.
+    let error = model.transcribe(&[], &TranscribeOptions::default(), || false).unwrap_err();
+    assert_eq!(error.kind, AsrErrorKind::InvalidArgument);
+    let error = model.transcribe(&vec![0.0; ASR_MAX_SAMPLES + 1], &TranscribeOptions::default(), || false).unwrap_err();
+    assert_eq!(error.kind, AsrErrorKind::InvalidArgument);
+
+    // An English-only model takes neither translation nor another language.
+    if !info.multilingual {
+        let translate = TranscribeOptions { translate: true, ..TranscribeOptions::default() };
+        let error = model.transcribe(&samples, &translate, || false).unwrap_err();
+        assert_eq!(error.kind, AsrErrorKind::InvalidArgument);
+        let german = TranscribeOptions { language: "de".to_owned(), ..TranscribeOptions::default() };
+        let error = model.transcribe(&samples, &german, || false).unwrap_err();
+        assert_eq!(error.kind, AsrErrorKind::InvalidArgument);
+    }
 }
