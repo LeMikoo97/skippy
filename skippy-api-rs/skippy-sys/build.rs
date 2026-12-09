@@ -170,6 +170,12 @@ fn main() {
         .flag_if_supported("-Wextra")
         .flag_if_supported("-Wpedantic")
         .flag_if_supported("-Werror");
+    if env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
+        // windows.h, reached through llama.cpp's and whisper.cpp's headers,
+        // defines min/max macros. The same definition skippy_api/CMakeLists.txt
+        // gives skippy_llama, so no source carries a #define of its own.
+        bridge.define("NOMINMAX", None);
+    }
     if let Some(llama) = &llama {
         bridge.include(llama.join("include")).include(llama.join("ggml/include"));
     }
@@ -244,8 +250,8 @@ fn locate_whisper(llama: Option<&Path>, manifest: &Path) -> Option<PathBuf> {
         .map(|path| readable_directory("SKIPPY_WHISPER_SOURCE_DIR", path))
 }
 
-/// skippy_core's logit_math.cpp calls vDSP and vvexpf on every build, so
-/// Accelerate is linked whatever GGML_ACCELERATE says.
+/// skippy_core's src/platform/apple_logit_tile.cpp calls vDSP and vvexpf on
+/// every macOS build, so Accelerate is linked whatever GGML_ACCELERATE says.
 fn link_accelerate() {
     if env::var("CARGO_CFG_TARGET_OS").expect("CARGO_CFG_TARGET_OS") == "macos" {
         println!("cargo:rustc-link-lib=framework=Accelerate");

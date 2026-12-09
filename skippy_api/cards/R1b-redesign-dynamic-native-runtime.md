@@ -71,12 +71,10 @@ That shim is intentionally transitional:
   --workspace`, `cargo test --workspace`, `just lint`): CMake for
   `skippy_core` + `skippy_llama`, cxx with libclang, and outside
   `dynamic-loader` the prepared `.deps/llama.cpp` headers.
-- **Link order is an implicit invariant.** Static archives travel inside the
-  rlibs; rustc emits them in reverse load order, so `skippy_sys`'s rlib precedes
-  `skippy_ffi`'s only because `skippy-runtime/src/lib.rs` resolves
-  `skippy_ffi` before `skippy`. A single-pass linker (GNU ld on Linux) needs
-  that order; confirm it with a Linux `just skippy-cli-build` before relying on
-  `shared-stage-closure` there.
+- **Link order is an implicit invariant** — moved to
+  `skippy_api/cards/PLATFORM.md` (issue 3), with the `Cargo.toml` and
+  `build.rs` anchors and the GNU `ld` contract: the Linux single-pass link of
+  `shared-stage-closure` is platform-linker qualification, not packaging.
 - **`skippy-quantize` loads through `skippy_ffi::load_native_runtime_libraries`
   directly** (three sites), bypassing `skippy-runtime`'s binding wrapper. It
   makes no skippy_api call, so the stubs stay unbound and untouched; a crate
@@ -85,5 +83,5 @@ That shim is intentionally transitional:
 
 ## Done When
 - Only **one** dynamic-loading mechanism exists across the workspace (no parallel `skippy-ffi` + `dynamic_stubs.cpp` hand-maintained symbol tables).
-- `just skippy-cli-build`, `just release-runtime-build`, `just embedding-contract-check`, and `just skippy-api-verify` all pass on macOS Metal, Linux CPU/CUDA, and Windows.
+- `just skippy-cli-build`, `just release-runtime-build`, `just embedding-contract-check`, and `just skippy-api-verify` pass on macOS Metal. The Linux CPU/CUDA and Windows runs are tracked in `skippy_api/cards/PLATFORM.md` (issue 5): they are blocked on the platform-linkage and bundle-export issues recorded there, not on this card's packaging.
 - `skippy_api/AGENTS.md` records the permanent link and packaging contract.

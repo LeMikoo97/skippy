@@ -38,8 +38,9 @@ logit_entropy_scalar(std::span<const float> logits) noexcept;
 
 namespace detail {
 
-/// The portable 4,096-float stack tiles, on every platform: the Linux
-/// fallback, and the drop-in point for a SIMD exp.
+/// The portable 4,096-float stack tiles, on every platform: the reference
+/// the build-selected kernel (src/platform/) is held to, and the spelling a
+/// future SIMD exp on another platform must agree with.
 [[nodiscard]] std::optional<double> log_sum_exp_portable(std::span<const float> logits) noexcept;
 [[nodiscard]] std::optional<LogitEntropy>
 logit_entropy_portable(std::span<const float> logits) noexcept;

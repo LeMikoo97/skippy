@@ -39,6 +39,7 @@ include/            public headers, one per capability
   family.h          typed model families
   llama/            the only headers allowed to include llama/skippy headers
 src/                implementations; src/llama/ owns everything native
+  platform/         the platform seam: one implementation file per OS, chosen by CMake
 tests/              GoogleTest, **no llama dependency allowed**
 benchmarks/         A/B harness, case manifest, comparison script
 tools/              probes (planner, stage pipeline, stage chain)
@@ -140,6 +141,16 @@ have your context, and this file is the only thing that survives it.
   `utils`/`helpers`/`common` buckets.
 - Do not add a method that is a dozen lines of straight-line logic with three
   early returns — name the phases instead (clang-tidy enforces complexity).
+- **The OS is selected by the build, never by an `#ifdef` in a shared
+  source.** `src/` and `include/` carry no `#ifdef __APPLE__`, `_WIN32` or
+  `__linux__` (`rg -n '#if.*(__APPLE__|_WIN32|__linux__)' skippy_api/src
+  skippy_api/include` is empty): a platform difference is a seam —
+  `src/platform/logit_tile.h` declares the operation with typed parameters
+  (`TileShift`, `TileBuffers`; two adjacent `float`s or spans trip
+  `bugprone-easily-swappable-parameters`), one file per platform implements
+  it, and `CMakeLists.txt` selects exactly one. Compile definitions such as
+  `NOMINMAX` are `target_compile_definitions`, never a `#define` in a source.
+  What is still deferred to Linux and Windows, and why, is `cards/PLATFORM.md`.
 
 ### Performance
 

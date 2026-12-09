@@ -1,5 +1,7 @@
 #include "logit_math.h"
 
+#include "platform/logit_tile.h"
+
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -12,10 +14,6 @@
 #include <ranges>
 #include <span>
 #include <tuple>
-
-#ifdef __APPLE__
-#include <Accelerate/Accelerate.h>
-#endif
 
 namespace skippy {
 namespace {
@@ -95,8 +93,9 @@ template <bool WithEntropy> Moments reduce_tile(const Tile& tile, std::size_t co
         });
 }
 
-// A tile kernel fills a tile for `values`; `fill` is the drop-in point for a
-// SIMD exp.
+// A tile kernel fills a tile for `values`. Both hand the arithmetic to
+// src/platform/logit_tile.h, where the build — never an #ifdef here — selects
+// the implementation.
 template <typename Kernel>
 concept TileKernel = requires(std::span<const float> values, float row_max, Tile& tile) {
     { Kernel::fill(values, row_max, tile) } -> std::same_as<void>;
@@ -121,35 +120,32 @@ Moments tiled_moments(std::span<const float> logits, float row_max) noexcept {
         });
 }
 
+// One tile's outputs, sized to the values that fill it.
+[[nodiscard]] platform::TileBuffers tile_buffers(Tile& tile, std::size_t count) noexcept {
+    return {
+        .shifted = std::span(tile.shifted).first(count),
+        .exp = std::span(tile.exp).first(count),
+    };
+}
+
 struct PortableKernel {
     static void fill(std::span<const float> values, float row_max, Tile& tile) noexcept {
-        const std::span<float> shifted = std::span(tile.shifted).first(values.size());
-        std::ranges::transform(values, shifted.begin(), [row_max](float value) {
-            return std::max(value - row_max, kShiftFloor);
-        });
-        std::ranges::transform(shifted, tile.exp.begin(),
-                               [](float value) { return std::exp(value); });
+        platform::fill_logit_tile_portable(values, {.row_max = row_max, .shift_floor = kShiftFloor},
+                                           tile_buffers(tile, values.size()));
     }
 };
 
-#ifdef __APPLE__
-// The float32 shift is the precision floor: ~1.5e-6 against the double
-// reference in the adversarial worst case (opposite-sign cancellation over
-// 256k logits); standard and peaked rows stay below 1e-6.
-struct AccelerateKernel {
+// The build's selection: Accelerate (vDSP + vvexpf) on Apple platforms, the
+// portable tiles everywhere else. The float32 shift is the precision floor:
+// ~1.5e-6 against the double reference in the adversarial worst case
+// (opposite-sign cancellation over 256k logits); standard and peaked rows
+// stay below 1e-6.
+struct PlatformKernel {
     static void fill(std::span<const float> values, float row_max, Tile& tile) noexcept {
-        const float neg_max = -row_max;
-        const auto count = static_cast<vDSP_Length>(values.size()); // bounded by kTileFloats
-        vDSP_vsadd(values.data(), 1, &neg_max, tile.shifted.data(), 1, count);
-        vDSP_vthr(tile.shifted.data(), 1, &kShiftFloor, tile.shifted.data(), 1, count);
-        const auto count_i32 = static_cast<int>(count); // bounded by kTileFloats
-        vvexpf(tile.exp.data(), tile.shifted.data(), &count_i32);
+        platform::fill_logit_tile(values, {.row_max = row_max, .shift_floor = kShiftFloor},
+                                  tile_buffers(tile, values.size()));
     }
 };
-using ActiveKernel = AccelerateKernel;
-#else
-using ActiveKernel = PortableKernel;
-#endif
 
 template <TileKernel Kernel>
 std::optional<double> tiled_log_sum_exp(std::span<const float> logits) noexcept {
@@ -196,11 +192,11 @@ std::optional<LogitEntropy> logit_entropy_scalar(std::span<const float> logits) 
 }
 
 std::optional<double> log_sum_exp(std::span<const float> logits) noexcept {
-    return tiled_log_sum_exp<ActiveKernel>(logits);
+    return tiled_log_sum_exp<PlatformKernel>(logits);
 }
 
 std::optional<LogitEntropy> logit_entropy(std::span<const float> logits) noexcept {
-    return tiled_entropy<ActiveKernel>(logits);
+    return tiled_entropy<PlatformKernel>(logits);
 }
 
 namespace detail {

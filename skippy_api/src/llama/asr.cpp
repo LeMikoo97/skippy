@@ -15,10 +15,6 @@
 #include <vector>
 
 #ifdef SKIPPY_HAS_WHISPER
-// miniaudio includes windows.h, whose min/max macros would rewrite std::max below.
-#if defined(_WIN32) && !defined(NOMINMAX)
-#define NOMINMAX
-#endif
 #include "ggml-backend.h"
 #include "whisper.h"
 

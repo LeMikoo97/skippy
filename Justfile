@@ -278,12 +278,26 @@ skippy-llama-api-tidy *CHECKS="":
       -DSKIPPY_API_BUILD_PLANNER_PROBE=ON \
       -DSKIPPY_LINK_COMPILE_COMMANDS=OFF \
       -DSKIPPY_LLAMA_SOURCE_DIR="{{absolute_path(llama_dir)}}"
+    # Only the sources this configure compiled. src/platform/ holds one file
+    # per OS and CMake selects exactly one, so a bare `find src` would hand
+    # clang-tidy the unselected ones with no compile command to read
+    # (skippy_api/cards/PLATFORM.md). The fuzzers are off in this configure
+    # and are checked without a compile command, as before.
+    selected_sources=()
+    while IFS= read -r source; do
+      selected_sources+=("$source")
+    done < <(jq -r '.[].file' "$build_path/compile_commands.json" \
+      | grep -E '/skippy_api/(src|tools)/.*\.cpp$' | sort -u)
+    if [[ ${#selected_sources[@]} -eq 0 ]]; then
+      printf '%s\n' "no skippy_api src/ or tools/ sources in $build_path/compile_commands.json" >&2
+      exit 1
+    fi
     log="$build_path/tidy-gate.log"
     : > "$log"
     cd skippy_api
     "$tidy" -p "$build_path" ${wae_args[@]+"${wae_args[@]}"} \
       "${load_args[@]+"${load_args[@]}"}" \
-      $(find src tools fuzz -name '*.cpp' | sort) 2>&1 | tee -a "$log"
+      "${selected_sources[@]}" $(find fuzz -name '*.cpp' | sort) 2>&1 | tee -a "$log"
     cd "$repo_root"
     cxx_include="$(find "${CARGO_HOME:-$HOME/.cargo}/registry/src" -maxdepth 4 -path '*/cxx-*/include' -type d | sort | tail -1)"
     "$tidy" ${wae_args[@]+"${wae_args[@]}"} \

@@ -75,6 +75,18 @@ if(SKIPPY_ENABLE_CLANG_TIDY)
 endif()
 
 
+# The platform seam (cards/PLATFORM.md): the OS is selected here, never by an
+# #ifdef in a shared source. One file per platform implements
+# src/platform/logit_tile.h; exactly one of them joins skippy_core.
+set(skippy_platform_sources
+    src/platform/portable_logit_tile.cpp
+)
+if(APPLE)
+  list(APPEND skippy_platform_sources src/platform/apple_logit_tile.cpp)
+else()
+  list(APPEND skippy_platform_sources src/platform/default_logit_tile.cpp)
+endif()
+
 add_library(skippy_core STATIC
     src/runtime.cpp
     src/normalize.cpp
@@ -87,6 +99,7 @@ add_library(skippy_core STATIC
     src/stage_load.cpp
     src/logit_math.cpp
     src/asr.cpp
+    ${skippy_platform_sources}
 )
 add_library(Skippy::Core ALIAS skippy_core)
 
@@ -98,8 +111,8 @@ target_include_directories(skippy_core
         $<INSTALL_INTERFACE:include>
 )
 if(APPLE)
-  # logit_math.cpp uses vDSP and vvexpf; every core-only consumer (tests,
-  # benchmarks, the ASAN tree) needs the framework too.
+  # src/platform/apple_logit_tile.cpp uses vDSP and vvexpf; every core-only
+  # consumer (tests, benchmarks, the ASAN tree) needs the framework too.
   target_link_libraries(skippy_core PUBLIC "-framework Accelerate")
 endif()
 
@@ -156,6 +169,12 @@ if(SKIPPY_BUILD_LLAMA)
     )
   add_library(Skippy::Llama ALIAS skippy_llama)
   target_compile_options(skippy_llama PRIVATE -Wall -Wextra -Wpedantic -Werror)
+  if(WIN32)
+    # windows.h, reached through whisper.cpp and miniaudio in src/llama/asr.cpp,
+    # defines min/max macros that rewrite std::max; the definition belongs to
+    # the build, not to a #define in the source (cards/PLATFORM.md).
+    target_compile_definitions(skippy_llama PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
+  endif()
   if(SKIPPY_PREBUILT_LLAMA)
     target_include_directories(skippy_llama PUBLIC
         "${SKIPPY_LLAMA_SOURCE_DIR}/include"
@@ -503,13 +522,16 @@ if(PROJECT_IS_TOP_LEVEL)
   file(GLOB_RECURSE skippy_guard_tree_cpp CONFIGURE_DEPENDS RELATIVE
     "${CMAKE_CURRENT_SOURCE_DIR}" ${skippy_guard_globs})
   # The llama backend sources are gated on SKIPPY_BUILD_LLAMA like an option:
-  # the fuzz tree builds core-only and must not see them as orphans.
-  list(FILTER skippy_guard_tree_cpp EXCLUDE REGEX "^src/llama/")
+  # the fuzz tree builds core-only and must not see them as orphans. The
+  # platform seam is selected above: only the file this build compiled joins
+  # the list, so the other OS's implementation is not an orphan either.
+  list(FILTER skippy_guard_tree_cpp EXCLUDE REGEX "^src/(llama|platform)/")
   if(SKIPPY_BUILD_LLAMA)
     file(GLOB_RECURSE skippy_guard_llama_cpp CONFIGURE_DEPENDS RELATIVE
       "${CMAKE_CURRENT_SOURCE_DIR}" "src/llama/*.cpp")
     list(APPEND skippy_guard_tree_cpp ${skippy_guard_llama_cpp})
   endif()
+  list(APPEND skippy_guard_tree_cpp ${skippy_platform_sources})
   foreach(skippy_guard_file IN LISTS skippy_guard_tree_cpp)
     if(NOT skippy_guard_file IN_LIST skippy_guard_known)
       list(APPEND skippy_guard_orphans "${skippy_guard_file}")
