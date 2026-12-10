@@ -885,6 +885,116 @@ pub mod ffi {
         plans: Vec<RealizedStagePlanRecord>,
     }
 
+    // --- Tracing ---
+
+    #[repr(u8)]
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+    enum GpuOpClass {
+        Other = 0,
+        Attention = 1,
+        Matmul = 2,
+        Recurrent = 3,
+        KvWrite = 4,
+        Mixed = 5,
+    }
+
+    #[repr(u8)]
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+    enum TracingStatus {
+        Ok = 0,
+        InvalidTag = 1,
+        Unsupported = 2,
+        OutOfMemory = 3,
+        Internal = 4,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    struct NativeSpanRecord {
+        abi_version: u32,
+        id: u64,
+        parent: u64,
+        name: String,
+        detail: String,
+        start_unix_ns: i64,
+        end_unix_ns: i64,
+        value_name: String,
+        value: i64,
+        name_truncated: bool,
+        detail_truncated: bool,
+        value_name_truncated: bool,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    struct GpuCommandTimingRecord {
+        abi_version: u32,
+        tag: u64,
+        backend_name: String,
+        context_id: u32,
+        compute_index: u32,
+        command_index: u32,
+        command_count: u32,
+        node_count: u32,
+        status: i32,
+        encode_start_unix_ns: i64,
+        encode_end_unix_ns: i64,
+        execute_start_unix_ns: i64,
+        execute_end_unix_ns: i64,
+        op_class: GpuOpClass,
+        layer: i32,
+        split_by_class: bool,
+        attention_kv_cells: u32,
+        attention_queries: u32,
+        attention_row_list_nodes: u32,
+        attention_flash_nodes: u32,
+        attention_nodes: u32,
+        matmul_nodes: u32,
+        recurrent_nodes: u32,
+        kv_write_nodes: u32,
+        other_nodes: u32,
+        attention_bytes: u64,
+        matmul_bytes: u64,
+        recurrent_bytes: u64,
+        kv_write_bytes: u64,
+        other_bytes: u64,
+        recurrent_states: u32,
+        recurrent_states_carried: u32,
+    }
+
+    struct TraceCollectorResult {
+        status: TracingStatus,
+        collector: UniquePtr<TraceCollectorHandle>,
+        error: String,
+    }
+
+    #[derive(Debug, Clone)]
+    struct TraceOpResult {
+        status: TracingStatus,
+        error: String,
+    }
+
+    #[derive(Debug, Clone)]
+    struct TraceRecordResult {
+        status: TracingStatus,
+        recorded: bool,
+        error: String,
+    }
+
+    #[derive(Debug, Clone)]
+    struct TraceSpansResult {
+        status: TracingStatus,
+        spans: Vec<NativeSpanRecord>,
+        dropped: u64,
+        error: String,
+    }
+
+    #[derive(Debug, Clone)]
+    struct GpuTimingsResult {
+        status: TracingStatus,
+        timings: Vec<GpuCommandTimingRecord>,
+        dropped: u64,
+        error: String,
+    }
+
     unsafe extern "C++" {
         include!("skippy-sys/cpp/bridge.h");
 
@@ -1243,6 +1353,25 @@ pub mod ffi {
             ranges: &[StageLayerRange],
             validate_chain: bool,
         ) -> StagePlanBatchResult;
+
+        // --- Tracing ---
+
+        /// Lock-free native trace collector (`skippy::TraceCollector` /
+        /// `skippy::llama::BackendTracingHost`).
+        type TraceCollectorHandle;
+
+        fn create_trace_collector() -> TraceCollectorResult;
+        fn enable_backend_tracing(self: Pin<&mut TraceCollectorHandle>) -> TraceOpResult;
+        fn disable_backend_tracing(self: Pin<&mut TraceCollectorHandle>) -> TraceOpResult;
+        fn backend_tracing_enabled(self: &TraceCollectorHandle) -> bool;
+        fn set_trace_tag(self: &TraceCollectorHandle, tag: u64) -> TraceOpResult;
+        fn next_span_id(self: &TraceCollectorHandle) -> u64;
+        fn record_span(self: &TraceCollectorHandle, record: &NativeSpanRecord) -> TraceRecordResult;
+        fn record_gpu_timing(self: &TraceCollectorHandle, record: &GpuCommandTimingRecord) -> TraceRecordResult;
+        fn drain_spans(self: &TraceCollectorHandle, max_records: usize) -> TraceSpansResult;
+        fn drain_gpu_timings(self: &TraceCollectorHandle, max_records: usize) -> GpuTimingsResult;
+        fn dropped_spans(self: &TraceCollectorHandle) -> u64;
+        fn dropped_gpu_timings(self: &TraceCollectorHandle) -> u64;
     }
 
     // The cancellation poll `transcribe` calls back into. cxx turns the one
@@ -1281,6 +1410,12 @@ unsafe impl Sync for ffi::ModelPackageInfo {}
 // `skippy::llama::LayaModel` owns one `laya_context`; not thread-affine; caller
 // serialises mutating `memory` and `read` calls.
 unsafe impl Send for ffi::LayaModel {}
+
+// `skippy::TraceCollector` and `skippy::llama::BackendTracingHost` declare
+// themselves *thread-safe; lock-free record capture*, so concurrent callers may
+// share `&TraceCollectorHandle` across threads.
+unsafe impl Send for ffi::TraceCollectorHandle {}
+unsafe impl Sync for ffi::TraceCollectorHandle {}
 
 /// The caller's cancellation poll, borrowed for one `transcribe` call. C++
 /// reaches the closure only through `asr_abort_poll`.

@@ -15,6 +15,7 @@
 #include "ngram_cache.h"
 #include "runtime.h"
 #include "signals.h"
+#include "tracing.h"
 #include "types.h"
 
 #include "rust/cxx.h"
@@ -38,6 +39,7 @@ struct llama_context;
 #include "llama/signals.h"
 #include "llama/stage_chain.h"
 #include "llama/staged.h"
+#include "llama/tracing.h"
 #include "llama/workloads.h"
 #endif
 
@@ -130,6 +132,17 @@ struct StageValueBinding;
 struct StageProfileFrontier;
 struct RealizedStagePlanRecord;
 struct StagePlanBatchResult;
+
+// --- Tracing ---
+enum class GpuOpClass : std::uint8_t;
+enum class TracingStatus : std::uint8_t;
+struct NativeSpanRecord;
+struct GpuCommandTimingRecord;
+struct TraceCollectorResult;
+struct TraceOpResult;
+struct TraceRecordResult;
+struct TraceSpansResult;
+struct GpuTimingsResult;
 
 #if defined(SKIPPY_SYS_CORE_ONLY)
 struct BorrowedLlamaModel {};
@@ -528,5 +541,48 @@ borrowed_session_encode_prompt(const BorrowedLlamaModel* model, BorrowedLlamaCon
 [[nodiscard]] StagePlanBatchResult plan_gguf_stages(const StagePlannerConfigInput& config,
                                                     rust::Slice<const StageLayerRange> ranges,
                                                     bool validate_chain) noexcept;
+
+// --- Tracing ---
+
+/// Thin owner so the cxx bridge can hold a trace collector in a UniquePtr.
+/// Threading: *thread-safe; lock-free record capture* (`Send + Sync` in Rust).
+class TraceCollectorHandle {
+public:
+    TraceCollectorHandle() = default;
+    TraceCollectorHandle(const TraceCollectorHandle&) = delete;
+    TraceCollectorHandle& operator=(const TraceCollectorHandle&) = delete;
+    TraceCollectorHandle(TraceCollectorHandle&&) = delete;
+    TraceCollectorHandle& operator=(TraceCollectorHandle&&) = delete;
+    ~TraceCollectorHandle() = default;
+
+    [[nodiscard]] TraceOpResult enable_backend_tracing() noexcept;
+    [[nodiscard]] TraceOpResult disable_backend_tracing() noexcept;
+    [[nodiscard]] bool backend_tracing_enabled() const noexcept;
+    [[nodiscard]] TraceOpResult set_trace_tag(std::uint64_t tag) const noexcept;
+    [[nodiscard]] std::uint64_t next_span_id() const noexcept;
+    [[nodiscard]] TraceRecordResult record_span(const NativeSpanRecord& record) const noexcept;
+    [[nodiscard]] TraceRecordResult
+    record_gpu_timing(const GpuCommandTimingRecord& record) const noexcept;
+    [[nodiscard]] TraceSpansResult drain_spans(std::size_t max_records) const noexcept;
+    [[nodiscard]] GpuTimingsResult drain_gpu_timings(std::size_t max_records) const noexcept;
+    [[nodiscard]] std::uint64_t dropped_spans() const noexcept;
+    [[nodiscard]] std::uint64_t dropped_gpu_timings() const noexcept;
+
+private:
+    // Interior lock-free mutability for Rust `&TraceCollectorHandle` (`Sync`):
+    // capture, drain, and sequence generation on `TraceCollector` are
+    // thread-safe and lock-free; callback install/uninstall stays `Pin<&mut>`.
+#if defined(SKIPPY_SYS_CORE_ONLY)
+    [[nodiscard]] skippy::TraceCollector& collector_ref() const noexcept { return collector_; }
+    mutable skippy::TraceCollector collector_;
+#else
+    [[nodiscard]] skippy::TraceCollector& collector_ref() const noexcept {
+        return host_.collector();
+    }
+    mutable skippy::llama::BackendTracingHost host_;
+#endif
+};
+
+[[nodiscard]] TraceCollectorResult create_trace_collector() noexcept;
 
 } // namespace skippy::ffi

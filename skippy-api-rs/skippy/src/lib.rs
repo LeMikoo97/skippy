@@ -2407,6 +2407,227 @@ pub fn plan_gguf_stages(
         .collect())
 }
 
+// --- Tracing ---
+
+/// Bit 63 is set on every native span ID so IDs never collide with caller tags.
+pub const NATIVE_SPAN_ID_BIT: u64 = 1 << 63;
+pub const NATIVE_SPAN_ABI_VERSION: u32 = 1;
+pub const GPU_COMMAND_TIMING_ABI_VERSION: u32 = 1;
+
+pub use skippy_sys::{GpuCommandTimingRecord, GpuOpClass, NativeSpanRecord};
+
+/// Process-unique, nonzero native span identifier (`NATIVE_SPAN_ID_BIT` set).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct SpanId(u64);
+
+impl SpanId {
+    /// Parses a raw native span ID, rejecting `0`, values with bit 63 clear, and
+    /// `NATIVE_SPAN_ID_BIT` with a zero sequence.
+    #[must_use]
+    pub const fn parse(raw: u64) -> Option<Self> {
+        if (raw & NATIVE_SPAN_ID_BIT) == 0 || raw == NATIVE_SPAN_ID_BIT {
+            return None;
+        }
+        Some(Self(raw))
+    }
+
+    #[must_use]
+    pub const fn raw(self) -> u64 {
+        self.0
+    }
+}
+
+/// Caller-supplied trace correlation tag with bit 63 (`NATIVE_SPAN_ID_BIT`) clear.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub struct TraceTag(u64);
+
+impl TraceTag {
+    #[must_use]
+    pub const fn none() -> Self {
+        Self(0)
+    }
+
+    /// Validates that `raw` leaves bit 63 (`NATIVE_SPAN_ID_BIT`) clear.
+    pub fn new(raw: u64) -> Result<Self, TracingError> {
+        if (raw & NATIVE_SPAN_ID_BIT) != 0 {
+            return Err(TracingError {
+                kind: TracingErrorKind::InvalidTag,
+                message: "trace tag cannot set bit 63 (reserved for native span IDs)".to_owned(),
+            });
+        }
+        Ok(Self(raw))
+    }
+
+    #[must_use]
+    pub const fn raw(self) -> u64 {
+        self.0
+    }
+
+    #[must_use]
+    pub const fn is_none(self) -> bool {
+        self.0 == 0
+    }
+}
+
+/// Why a trace collector or backend tracing operation failed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, thiserror::Error)]
+pub enum TracingErrorKind {
+    #[error("invalid trace tag: bit 63 is reserved for native span IDs")]
+    InvalidTag,
+    #[error("native backend tracing is unavailable in this build")]
+    Unsupported,
+    #[error("trace collector allocation failed")]
+    OutOfMemory,
+    #[error("trace collector failed unexpectedly")]
+    Internal,
+}
+
+/// A failed tracing operation: the kind and native reason when present.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct TracingError {
+    pub kind: TracingErrorKind,
+    pub message: String,
+}
+
+impl std::fmt::Display for TracingError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if self.message.is_empty() { self.kind.fmt(formatter) } else { formatter.write_str(&self.message) }
+    }
+}
+
+impl std::error::Error for TracingError {}
+
+fn tracing_result(status: sys::TracingStatus, message: &str) -> Result<(), TracingError> {
+    use sys::TracingStatus as S;
+    let kind = match status {
+        S::Ok => return Ok(()),
+        S::InvalidTag => TracingErrorKind::InvalidTag,
+        S::Unsupported => TracingErrorKind::Unsupported,
+        S::OutOfMemory => TracingErrorKind::OutOfMemory,
+        _ => TracingErrorKind::Internal,
+    };
+    Err(TracingError { kind, message: message.to_owned() })
+}
+
+/// Native spans drained from a [`TraceCollector`] along with the cumulative drop count.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DrainedSpans {
+    pub spans: Vec<NativeSpanRecord>,
+    pub dropped: u64,
+}
+
+/// GPU command timing records drained from a [`TraceCollector`] along with the cumulative drop count.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DrainedGpuTimings {
+    pub timings: Vec<GpuCommandTimingRecord>,
+    pub dropped: u64,
+}
+
+/// Thread-safe lock-free trace collector (`skippy::TraceCollector` /
+/// `skippy::llama::BackendTracingHost`).
+///
+/// Threading: *thread-safe; lock-free record capture* (`Send + Sync`).
+pub struct TraceCollector {
+    handle: UniquePtr<sys::TraceCollectorHandle>,
+}
+
+impl std::fmt::Debug for TraceCollector {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("TraceCollector")
+            .field("backend_tracing_enabled", &self.backend_tracing_enabled())
+            .field("dropped_spans", &self.dropped_spans())
+            .field("dropped_gpu_timings", &self.dropped_gpu_timings())
+            .finish()
+    }
+}
+
+impl TraceCollector {
+    pub fn new() -> Result<Self, TracingError> {
+        let result = sys::create_trace_collector();
+        tracing_result(result.status, &result.error)?;
+        let handle = result.collector;
+        if handle.is_null() {
+            return Err(TracingError {
+                kind: TracingErrorKind::OutOfMemory,
+                message: "create_trace_collector returned null".to_owned(),
+            });
+        }
+        Ok(Self { handle })
+    }
+
+    pub fn enable_backend_tracing(&mut self) -> Result<(), TracingError> {
+        let result = self.handle_mut().enable_backend_tracing();
+        tracing_result(result.status, &result.error)
+    }
+
+    pub fn disable_backend_tracing(&mut self) -> Result<(), TracingError> {
+        let result = self.handle_mut().disable_backend_tracing();
+        tracing_result(result.status, &result.error)
+    }
+
+    #[must_use]
+    pub fn backend_tracing_enabled(&self) -> bool {
+        self.handle().backend_tracing_enabled()
+    }
+
+    pub fn set_trace_tag(&self, tag: TraceTag) -> Result<(), TracingError> {
+        let result = self.handle().set_trace_tag(tag.raw());
+        tracing_result(result.status, &result.error)
+    }
+
+    pub fn clear_trace_tag(&self) -> Result<(), TracingError> {
+        self.set_trace_tag(TraceTag::none())
+    }
+
+    #[must_use]
+    pub fn next_span_id(&self) -> SpanId {
+        SpanId(self.handle().next_span_id())
+    }
+
+    pub fn record_span(&self, span: &NativeSpanRecord) -> Result<bool, TracingError> {
+        let result = self.handle().record_span(span);
+        tracing_result(result.status, &result.error)?;
+        Ok(result.recorded)
+    }
+
+    pub fn record_gpu_timing(&self, timing: &GpuCommandTimingRecord) -> Result<bool, TracingError> {
+        let result = self.handle().record_gpu_timing(timing);
+        tracing_result(result.status, &result.error)?;
+        Ok(result.recorded)
+    }
+
+    pub fn drain_spans(&self, max_records: usize) -> Result<DrainedSpans, TracingError> {
+        let result = self.handle().drain_spans(max_records);
+        tracing_result(result.status, &result.error)?;
+        Ok(DrainedSpans { spans: result.spans, dropped: result.dropped })
+    }
+
+    pub fn drain_gpu_timings(&self, max_records: usize) -> Result<DrainedGpuTimings, TracingError> {
+        let result = self.handle().drain_gpu_timings(max_records);
+        tracing_result(result.status, &result.error)?;
+        Ok(DrainedGpuTimings { timings: result.timings, dropped: result.dropped })
+    }
+
+    #[must_use]
+    pub fn dropped_spans(&self) -> u64 {
+        self.handle().dropped_spans()
+    }
+
+    #[must_use]
+    pub fn dropped_gpu_timings(&self) -> u64 {
+        self.handle().dropped_gpu_timings()
+    }
+
+    fn handle(&self) -> &sys::TraceCollectorHandle {
+        self.handle.as_ref().expect("a TraceCollector always holds its handle")
+    }
+
+    fn handle_mut(&mut self) -> std::pin::Pin<&mut sys::TraceCollectorHandle> {
+        self.handle.pin_mut()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2876,5 +3097,28 @@ mod tests {
         assert_eq!(stage_planner_result(true, 2, "").unwrap_err().kind, StagePlannerErrorKind::Rejected);
         let bare = StagePlannerError { kind: StagePlannerErrorKind::BackendFailed, message: String::new() };
         assert_eq!(bare.to_string(), "native stage planner backend failed");
+    }
+
+    #[test]
+    fn tracing_status_maps_every_error_kind_and_validates_tags() {
+        fn assert_send_sync<T: Send + Sync>() {}
+        assert_send_sync::<TraceCollector>();
+
+        assert_eq!(tracing_result(sys::TracingStatus::Ok, ""), Ok(()));
+        for (status, expected) in [
+            (sys::TracingStatus::InvalidTag, TracingErrorKind::InvalidTag),
+            (sys::TracingStatus::Unsupported, TracingErrorKind::Unsupported),
+            (sys::TracingStatus::OutOfMemory, TracingErrorKind::OutOfMemory),
+            (sys::TracingStatus { repr: 200 }, TracingErrorKind::Internal),
+        ] {
+            let error = tracing_result(status, "trace failure").unwrap_err();
+            assert_eq!(error.kind, expected);
+            assert_eq!(error.message, "trace failure");
+        }
+        assert_eq!(TraceTag::new(NATIVE_SPAN_ID_BIT).unwrap_err().kind, TracingErrorKind::InvalidTag);
+        assert_eq!(TraceTag::new(42).unwrap().raw(), 42);
+        assert!(SpanId::parse(0).is_none());
+        assert!(SpanId::parse(NATIVE_SPAN_ID_BIT).is_none());
+        assert_eq!(SpanId::parse(NATIVE_SPAN_ID_BIT | 7).unwrap().raw(), NATIVE_SPAN_ID_BIT | 7);
     }
 }

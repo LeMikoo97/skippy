@@ -112,6 +112,7 @@ add_library(skippy_core STATIC
     src/ngram_cache.cpp
     src/session_state.cpp
     src/system_one.cpp
+    src/tracing.cpp
     ${skippy_platform_sources}
 )
 add_library(Skippy::Core ALIAS skippy_core)
@@ -186,6 +187,7 @@ if(SKIPPY_BUILD_LLAMA)
     src/llama/model_package.cpp
     src/llama/signals.cpp
     src/llama/system_one.cpp
+    src/llama/tracing.cpp
     src/llama/vocab.cpp
     src/llama/workloads.cpp
     )
@@ -386,6 +388,7 @@ if(SKIPPY_API_BUILD_TESTS)
       tests/session_state_test.cpp
       tests/vocab_test.cpp
       tests/system_one_test.cpp
+      tests/tracing_test.cpp
       fuzz/native_free_row_size.cpp
   )
   target_compile_options(skippy_api_tests PRIVATE -Wall -Wextra -Wpedantic -Werror)

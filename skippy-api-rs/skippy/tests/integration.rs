@@ -880,3 +880,137 @@ fn plan_gguf_stages_rejects_empty_and_missing_shard_configs_without_crashing() {
     assert_eq!(empty_ranges_err.kind, StagePlannerErrorKind::Rejected);
     assert!(!empty_ranges_err.message.is_empty());
 }
+
+#[test]
+fn trace_collector_records_drains_and_validates_tags_across_threads() {
+    use skippy::{
+        GPU_COMMAND_TIMING_ABI_VERSION, GpuCommandTimingRecord, GpuOpClass, NATIVE_SPAN_ABI_VERSION,
+        NATIVE_SPAN_ID_BIT, NativeSpanRecord, SpanId, TraceCollector, TraceTag, TracingErrorKind,
+    };
+
+    assert_eq!(TraceTag::new(NATIVE_SPAN_ID_BIT).unwrap_err().kind, TracingErrorKind::InvalidTag);
+    let tag = TraceTag::new(9001).unwrap();
+
+    let mut collector = TraceCollector::new().unwrap();
+    assert!(!collector.backend_tracing_enabled());
+
+    collector.enable_backend_tracing().unwrap();
+    assert!(collector.backend_tracing_enabled());
+    collector.set_trace_tag(tag).unwrap();
+
+    let long_detail = "x".repeat(200);
+    let span_id = collector.next_span_id();
+    assert!(SpanId::parse(span_id.raw()).is_some());
+    assert!(
+        collector
+            .record_span(&NativeSpanRecord {
+                abi_version: NATIVE_SPAN_ABI_VERSION,
+                id: span_id.raw(),
+                parent: tag.raw(),
+                name: "rust.integration.span".to_owned(),
+                detail: long_detail,
+                start_unix_ns: 100,
+                end_unix_ns: 250,
+                value_name: "bytes".to_owned(),
+                value: 4096,
+                name_truncated: false,
+                detail_truncated: false,
+                value_name_truncated: false,
+            })
+            .unwrap()
+    );
+
+    assert!(
+        collector
+            .record_gpu_timing(&GpuCommandTimingRecord {
+                abi_version: GPU_COMMAND_TIMING_ABI_VERSION,
+                tag: tag.raw(),
+                backend_name: "MTL".to_owned(),
+                context_id: 1,
+                compute_index: 2,
+                command_index: 0,
+                command_count: 1,
+                node_count: 8,
+                status: 0,
+                encode_start_unix_ns: 10,
+                encode_end_unix_ns: 20,
+                execute_start_unix_ns: 30,
+                execute_end_unix_ns: 90,
+                op_class: GpuOpClass::Attention,
+                layer: 3,
+                split_by_class: true,
+                attention_kv_cells: 128,
+                attention_queries: 4,
+                attention_row_list_nodes: 2,
+                attention_flash_nodes: 2,
+                attention_nodes: 2,
+                matmul_nodes: 4,
+                recurrent_nodes: 0,
+                kv_write_nodes: 1,
+                other_nodes: 1,
+                attention_bytes: 1024,
+                matmul_bytes: 2048,
+                recurrent_bytes: 0,
+                kv_write_bytes: 512,
+                other_bytes: 64,
+                recurrent_states: 0,
+                recurrent_states_carried: 0,
+            })
+            .unwrap()
+    );
+
+    let drained_spans = collector.drain_spans(64).unwrap();
+    assert_eq!(drained_spans.dropped, 0);
+    let recorded_span = drained_spans.spans.iter().find(|s| s.id == span_id.raw()).expect("recorded span present");
+    assert_eq!(recorded_span.name, "rust.integration.span");
+    assert_eq!(recorded_span.detail.len(), 128);
+    assert!(recorded_span.detail_truncated);
+    assert!(!recorded_span.name_truncated);
+    assert_eq!(recorded_span.value, 4096);
+
+    let drained_timings = collector.drain_gpu_timings(64).unwrap();
+    assert_eq!(drained_timings.dropped, 0);
+    assert_eq!(drained_timings.timings.len(), 1);
+    assert_eq!(drained_timings.timings[0].op_class, GpuOpClass::Attention);
+    assert_eq!(drained_timings.timings[0].backend_name, "MTL");
+    assert_eq!(drained_timings.timings[0].tag, tag.raw());
+
+    // Concurrent lock-free sharing across threads (`Sync`) without any mutex.
+    std::thread::scope(|scope| {
+        for worker in 0..4u64 {
+            let collector_ref = &collector;
+            scope.spawn(move || {
+                let worker_tag = TraceTag::new(worker + 1).unwrap();
+                collector_ref.set_trace_tag(worker_tag).unwrap();
+                for seq in 0..50 {
+                    let id = collector_ref.next_span_id();
+                    collector_ref
+                        .record_span(&NativeSpanRecord {
+                            abi_version: NATIVE_SPAN_ABI_VERSION,
+                            id: id.raw(),
+                            parent: worker_tag.raw(),
+                            name: "rust.thread.span".to_owned(),
+                            detail: String::new(),
+                            start_unix_ns: seq,
+                            end_unix_ns: seq + 1,
+                            value_name: String::new(),
+                            value: seq,
+                            name_truncated: false,
+                            detail_truncated: false,
+                            value_name_truncated: false,
+                        })
+                        .unwrap();
+                }
+            });
+        }
+    });
+
+    let thread_spans = collector.drain_spans(512).unwrap();
+    assert_eq!(thread_spans.spans.len(), 200);
+    assert_eq!(collector.dropped_spans(), 0);
+    assert_eq!(collector.dropped_gpu_timings(), 0);
+
+    collector.clear_trace_tag().unwrap();
+    collector.disable_backend_tracing().unwrap();
+    assert!(!collector.backend_tracing_enabled());
+}

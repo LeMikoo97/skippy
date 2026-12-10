@@ -78,6 +78,10 @@ template <> struct boundary_status<BorrowedWorkloadStatus> {
     static constexpr auto allocation = BorrowedWorkloadStatus::AllocationFailed;
     static constexpr auto internal = BorrowedWorkloadStatus::InternalError;
 };
+template <> struct boundary_status<TracingStatus> {
+    static constexpr auto allocation = TracingStatus::OutOfMemory;
+    static constexpr auto internal = TracingStatus::Internal;
+};
 
 namespace {
 
@@ -407,6 +411,232 @@ static_assert(skippy::kNgramMin == 1);
 static_assert(skippy::kNgramMax == 4);
 static_assert(to_status(skippy::NgramError::InvalidWindow) == NgramStatus::InvalidWindow);
 static_assert(to_status(skippy::NgramError::HistoryOverflow) == NgramStatus::HistoryOverflow);
+
+// --- Tracing ---
+
+namespace {
+
+inline rust::String lossy_trace_view(std::string_view text) noexcept {
+    return text.empty() ? rust::String{} : rust::String::lossy(text.data(), text.size());
+}
+
+[[nodiscard]] skippy::SpanText to_span_text(const rust::String& text) noexcept {
+    return skippy::SpanText::from_bytes(std::string_view{text.data(), text.size()});
+}
+
+constexpr GpuOpClass to_ffi_op_class(skippy::GpuOpClass op_class) noexcept {
+    switch (op_class) {
+    case skippy::GpuOpClass::Other: return GpuOpClass::Other;
+    case skippy::GpuOpClass::Attention: return GpuOpClass::Attention;
+    case skippy::GpuOpClass::Matmul: return GpuOpClass::Matmul;
+    case skippy::GpuOpClass::Recurrent: return GpuOpClass::Recurrent;
+    case skippy::GpuOpClass::KvWrite: return GpuOpClass::KvWrite;
+    case skippy::GpuOpClass::Mixed: return GpuOpClass::Mixed;
+    }
+    return GpuOpClass::Mixed;
+}
+
+constexpr skippy::GpuOpClass from_ffi_op_class(GpuOpClass op_class) noexcept {
+    switch (op_class) {
+    case GpuOpClass::Other: return skippy::GpuOpClass::Other;
+    case GpuOpClass::Attention: return skippy::GpuOpClass::Attention;
+    case GpuOpClass::Matmul: return skippy::GpuOpClass::Matmul;
+    case GpuOpClass::Recurrent: return skippy::GpuOpClass::Recurrent;
+    case GpuOpClass::KvWrite: return skippy::GpuOpClass::KvWrite;
+    case GpuOpClass::Mixed: return skippy::GpuOpClass::Mixed;
+    }
+    return skippy::GpuOpClass::Mixed;
+}
+
+NativeSpanRecord to_ffi_span(const skippy::NativeSpanRecord& rec) noexcept {
+    return NativeSpanRecord{
+        .abi_version = rec.abi_version,
+        .id = rec.id.raw(),
+        .parent = rec.parent,
+        .name = lossy_trace_view(rec.name.as_view()),
+        .detail = lossy_trace_view(rec.detail.as_view()),
+        .start_unix_ns = rec.timestamps.start_unix_ns,
+        .end_unix_ns = rec.timestamps.end_unix_ns,
+        .value_name = lossy_trace_view(rec.value_name.as_view()),
+        .value = rec.value,
+        .name_truncated = rec.name.truncated(),
+        .detail_truncated = rec.detail.truncated(),
+        .value_name_truncated = rec.value_name.truncated(),
+    };
+}
+
+GpuCommandTimingRecord to_ffi_timing(const skippy::GpuCommandTimingRecord& rec) noexcept {
+    return GpuCommandTimingRecord{
+        .abi_version = rec.abi_version,
+        .tag = rec.tag.raw(),
+        .backend_name = lossy_trace_view(rec.backend_name.as_view()),
+        .context_id = rec.context_id,
+        .compute_index = rec.compute_index,
+        .command_index = rec.command_index,
+        .command_count = rec.command_count,
+        .node_count = rec.node_count,
+        .status = rec.status,
+        .encode_start_unix_ns = rec.timestamps.encode_start_unix_ns,
+        .encode_end_unix_ns = rec.timestamps.encode_end_unix_ns,
+        .execute_start_unix_ns = rec.timestamps.execute_start_unix_ns,
+        .execute_end_unix_ns = rec.timestamps.execute_end_unix_ns,
+        .op_class = to_ffi_op_class(rec.op_class),
+        .layer = rec.layer,
+        .split_by_class = rec.split_by_class,
+        .attention_kv_cells = rec.attention_kv_cells,
+        .attention_queries = rec.attention_queries,
+        .attention_row_list_nodes = rec.attention_row_list_nodes,
+        .attention_flash_nodes = rec.attention_flash_nodes,
+        .attention_nodes = rec.attention_nodes,
+        .matmul_nodes = rec.matmul_nodes,
+        .recurrent_nodes = rec.recurrent_nodes,
+        .kv_write_nodes = rec.kv_write_nodes,
+        .other_nodes = rec.other_nodes,
+        .attention_bytes = rec.attention_bytes,
+        .matmul_bytes = rec.matmul_bytes,
+        .recurrent_bytes = rec.recurrent_bytes,
+        .kv_write_bytes = rec.kv_write_bytes,
+        .other_bytes = rec.other_bytes,
+        .recurrent_states = rec.recurrent_states,
+        .recurrent_states_carried = rec.recurrent_states_carried,
+    };
+}
+
+} // namespace
+
+TraceCollectorResult create_trace_collector() noexcept {
+    return guarded<TraceCollectorResult>([] {
+        return TraceCollectorResult{
+            .status = TracingStatus::Ok,
+            .collector = std::make_unique<TraceCollectorHandle>(),
+            .error = {},
+        };
+    });
+}
+
+// NOLINTNEXTLINE(skippy-bridge-barrier): lock-free atomic fetch_add; cannot throw
+std::uint64_t TraceCollectorHandle::next_span_id() const noexcept {
+    return collector_ref().next_span_id().raw();
+}
+
+TraceRecordResult TraceCollectorHandle::record_span(const NativeSpanRecord& record) const noexcept {
+    return guarded<TraceRecordResult>([&] {
+        const auto span_id = record.id == 0
+                                 ? std::optional<skippy::SpanId>{collector_ref().next_span_id()}
+                                 : skippy::SpanId::parse(record.id);
+        if (!span_id) {
+            return TraceRecordResult{
+                .status = TracingStatus::InvalidTag,
+                .recorded = false,
+                .error = rust::String::lossy("invalid native span id: bit 63 must be set"),
+            };
+        }
+        const bool recorded = collector_ref().record_span(skippy::NativeSpanRecord{
+            .abi_version =
+                record.abi_version == 0 ? skippy::kNativeSpanAbiVersion : record.abi_version,
+            .id = *span_id,
+            .parent = record.parent,
+            .name = to_span_text(record.name),
+            .detail = to_span_text(record.detail),
+            .timestamps =
+                {
+                    .start_unix_ns = record.start_unix_ns,
+                    .end_unix_ns = record.end_unix_ns,
+                },
+            .value_name = to_span_text(record.value_name),
+            .value = record.value,
+        });
+        return TraceRecordResult{.status = TracingStatus::Ok, .recorded = recorded, .error = {}};
+    });
+}
+
+TraceRecordResult
+TraceCollectorHandle::record_gpu_timing(const GpuCommandTimingRecord& record) const noexcept {
+    return guarded<TraceRecordResult>([&] {
+        const auto tag = skippy::TraceTag::make(record.tag);
+        if (!tag) {
+            return TraceRecordResult{
+                .status = TracingStatus::InvalidTag,
+                .recorded = false,
+                .error = rust::String::lossy(
+                    "invalid trace tag: bit 63 is reserved for native span IDs"),
+            };
+        }
+        const bool recorded = collector_ref().record_gpu_timing(skippy::GpuCommandTimingRecord{
+            .abi_version =
+                record.abi_version == 0 ? skippy::kGpuCommandTimingAbiVersion : record.abi_version,
+            .tag = *tag,
+            .backend_name = to_span_text(record.backend_name),
+            .context_id = record.context_id,
+            .compute_index = record.compute_index,
+            .command_index = record.command_index,
+            .command_count = record.command_count,
+            .node_count = record.node_count,
+            .status = record.status,
+            .timestamps =
+                {
+                    .encode_start_unix_ns = record.encode_start_unix_ns,
+                    .encode_end_unix_ns = record.encode_end_unix_ns,
+                    .execute_start_unix_ns = record.execute_start_unix_ns,
+                    .execute_end_unix_ns = record.execute_end_unix_ns,
+                },
+            .op_class = from_ffi_op_class(record.op_class),
+            .layer = record.layer,
+            .split_by_class = record.split_by_class,
+            .attention_kv_cells = record.attention_kv_cells,
+            .attention_queries = record.attention_queries,
+            .attention_row_list_nodes = record.attention_row_list_nodes,
+            .attention_flash_nodes = record.attention_flash_nodes,
+            .attention_nodes = record.attention_nodes,
+            .matmul_nodes = record.matmul_nodes,
+            .recurrent_nodes = record.recurrent_nodes,
+            .kv_write_nodes = record.kv_write_nodes,
+            .other_nodes = record.other_nodes,
+            .attention_bytes = record.attention_bytes,
+            .matmul_bytes = record.matmul_bytes,
+            .recurrent_bytes = record.recurrent_bytes,
+            .kv_write_bytes = record.kv_write_bytes,
+            .other_bytes = record.other_bytes,
+            .recurrent_states = record.recurrent_states,
+            .recurrent_states_carried = record.recurrent_states_carried,
+        });
+        return TraceRecordResult{.status = TracingStatus::Ok, .recorded = recorded, .error = {}};
+    });
+}
+
+TraceSpansResult TraceCollectorHandle::drain_spans(std::size_t max_records) const noexcept {
+    return guarded<TraceSpansResult>([&] {
+        const auto drained = collector_ref().drain_spans(max_records);
+        TraceSpansResult result{};
+        result.status = TracingStatus::Ok;
+        result.dropped = collector_ref().dropped_spans();
+        result.spans.reserve(drained.size());
+        std::ranges::transform(drained, std::back_inserter(result.spans), to_ffi_span);
+        return result;
+    });
+}
+
+GpuTimingsResult TraceCollectorHandle::drain_gpu_timings(std::size_t max_records) const noexcept {
+    return guarded<GpuTimingsResult>([&] {
+        const auto drained = collector_ref().drain_gpu_timings(max_records);
+        GpuTimingsResult result{};
+        result.status = TracingStatus::Ok;
+        result.dropped = collector_ref().dropped_gpu_timings();
+        result.timings.reserve(drained.size());
+        std::ranges::transform(drained, std::back_inserter(result.timings), to_ffi_timing);
+        return result;
+    });
+}
+
+// NOLINTNEXTLINE(skippy-bridge-barrier): lock-free atomic load; cannot throw
+std::uint64_t TraceCollectorHandle::dropped_spans() const noexcept {
+    return collector_ref().dropped_spans();
+}
+
+// NOLINTNEXTLINE(skippy-bridge-barrier): lock-free atomic load; cannot throw
+std::uint64_t TraceCollectorHandle::dropped_gpu_timings() const noexcept {
+    return collector_ref().dropped_gpu_timings();
+}
 
 } // namespace skippy::ffi
 
@@ -891,6 +1121,40 @@ StagePlanBatchResult plan_gguf_stages(const StagePlannerConfigInput& /*config*/,
                 rust::String::lossy("stage planning requires the native llama backend"),
             .plans = {},
         };
+    });
+}
+
+// --- Tracing ---
+
+TraceOpResult TraceCollectorHandle::enable_backend_tracing() noexcept {
+    return guarded<TraceOpResult>([] {
+        return TraceOpResult{
+            .status = TracingStatus::Unsupported,
+            .error = rust::String::lossy(kCoreOnly),
+        };
+    });
+}
+
+TraceOpResult TraceCollectorHandle::disable_backend_tracing() noexcept {
+    return guarded<TraceOpResult>(
+        [] { return TraceOpResult{.status = TracingStatus::Ok, .error = {}}; });
+}
+
+// NOLINTNEXTLINE(skippy-bridge-barrier): constant false in SKIPPY_SYS_CORE_ONLY; cannot throw
+bool TraceCollectorHandle::backend_tracing_enabled() const noexcept { return false; }
+
+TraceOpResult TraceCollectorHandle::set_trace_tag(std::uint64_t tag) const noexcept {
+    return guarded<TraceOpResult>([&] {
+        const auto parsed = skippy::TraceTag::make(tag);
+        if (!parsed) {
+            return TraceOpResult{
+                .status = TracingStatus::InvalidTag,
+                .error = rust::String::lossy(
+                    "invalid trace tag: bit 63 is reserved for native span IDs"),
+            };
+        }
+        skippy::swap_thread_trace_tag(*parsed);
+        return TraceOpResult{.status = TracingStatus::Ok, .error = {}};
     });
 }
 
@@ -2903,6 +3167,79 @@ StagePlanBatchResult plan_gguf_stages(const StagePlannerConfigInput& config,
         return result;
     });
 }
+
+// --- Tracing ---
+
+namespace {
+
+constexpr TracingStatus to_ffi_tracing_status(skippy::TracingStatus status) noexcept {
+    switch (status) {
+    case skippy::TracingStatus::Ok: return TracingStatus::Ok;
+    case skippy::TracingStatus::InvalidTag: return TracingStatus::InvalidTag;
+    case skippy::TracingStatus::Unsupported: return TracingStatus::Unsupported;
+    case skippy::TracingStatus::OutOfMemory: return TracingStatus::OutOfMemory;
+    case skippy::TracingStatus::Internal: return TracingStatus::Internal;
+    }
+    return TracingStatus::Internal;
+}
+
+} // namespace
+
+TraceOpResult TraceCollectorHandle::enable_backend_tracing() noexcept {
+    return guarded<TraceOpResult>([&] {
+        const auto status = host_.enable();
+        return TraceOpResult{.status = to_ffi_tracing_status(status), .error = {}};
+    });
+}
+
+TraceOpResult TraceCollectorHandle::disable_backend_tracing() noexcept {
+    return guarded<TraceOpResult>([&] {
+        host_.disable();
+        return TraceOpResult{.status = TracingStatus::Ok, .error = {}};
+    });
+}
+
+// NOLINTNEXTLINE(skippy-bridge-barrier): lock-free atomic load; cannot throw
+bool TraceCollectorHandle::backend_tracing_enabled() const noexcept { return host_.enabled(); }
+
+TraceOpResult TraceCollectorHandle::set_trace_tag(std::uint64_t tag) const noexcept {
+    return guarded<TraceOpResult>([&] {
+        const auto parsed = skippy::TraceTag::make(tag);
+        if (!parsed) {
+            return TraceOpResult{
+                .status = TracingStatus::InvalidTag,
+                .error = rust::String::lossy(
+                    "invalid trace tag: bit 63 is reserved for native span IDs"),
+            };
+        }
+        host_.set_trace_tag(*parsed);
+        return TraceOpResult{.status = TracingStatus::Ok, .error = {}};
+    });
+}
+
+static_assert(std::to_underlying(GpuOpClass::Other) ==
+              std::to_underlying(skippy::GpuOpClass::Other));
+static_assert(std::to_underlying(GpuOpClass::Attention) ==
+              std::to_underlying(skippy::GpuOpClass::Attention));
+static_assert(std::to_underlying(GpuOpClass::Matmul) ==
+              std::to_underlying(skippy::GpuOpClass::Matmul));
+static_assert(std::to_underlying(GpuOpClass::Recurrent) ==
+              std::to_underlying(skippy::GpuOpClass::Recurrent));
+static_assert(std::to_underlying(GpuOpClass::KvWrite) ==
+              std::to_underlying(skippy::GpuOpClass::KvWrite));
+static_assert(std::to_underlying(GpuOpClass::Mixed) ==
+              std::to_underlying(skippy::GpuOpClass::Mixed));
+static_assert(std::to_underlying(TracingStatus::Ok) ==
+              std::to_underlying(skippy::TracingStatus::Ok));
+static_assert(std::to_underlying(TracingStatus::InvalidTag) ==
+              std::to_underlying(skippy::TracingStatus::InvalidTag));
+static_assert(std::to_underlying(TracingStatus::Unsupported) ==
+              std::to_underlying(skippy::TracingStatus::Unsupported));
+static_assert(std::to_underlying(TracingStatus::OutOfMemory) ==
+              std::to_underlying(skippy::TracingStatus::OutOfMemory));
+static_assert(std::to_underlying(TracingStatus::Internal) ==
+              std::to_underlying(skippy::TracingStatus::Internal));
+
 } // namespace skippy::ffi
 
 #endif // SKIPPY_SYS_CORE_ONLY

@@ -71,6 +71,10 @@ namespace {
     X(ggml_backend_dev_type, enum ggml_backend_dev_type, (ggml_backend_dev_t device), (device))    \
     X(ggml_backend_load_all, void, (void), ())                                                     \
     X(ggml_backend_reg_count, size_t, (void), ())                                                  \
+    X(ggml_backend_reg_get, ggml_backend_reg_t, (size_t index), (index))                           \
+    X(ggml_backend_reg_get_proc_address, void*, (ggml_backend_reg_t reg, const char* name),        \
+      (reg, name))                                                                                 \
+    X(ggml_backend_reg_name, const char*, (ggml_backend_reg_t reg), (reg))                         \
     /* gguf.h */                                                                                   \
     X(gguf_add_tensor, void, (struct gguf_context * ctx, const struct ggml_tensor* tensor),        \
       (ctx, tensor))                                                                               \
@@ -386,6 +390,11 @@ std::atomic<llama_model_is_diffusion_fn> llama_model_is_diffusion_target{nullptr
 using llama_model_has_classifier_head_fn = bool (*)(const struct llama_model* model);
 std::atomic<llama_model_has_classifier_head_fn> llama_model_has_classifier_head_target{nullptr};
 
+using ggml_backend_set_buffer_event_callback_fn =
+    void (*)(ggml_backend_buffer_event_callback_t callback, void* user_data);
+std::atomic<ggml_backend_set_buffer_event_callback_fn>
+    ggml_backend_set_buffer_event_callback_target{nullptr};
+
 using ggml_abort_fn = void (*)(const char* file, int line, const char* fmt, ...);
 std::atomic<ggml_abort_fn> ggml_abort_target{nullptr};
 
@@ -444,6 +453,16 @@ extern "C" bool llama_model_has_classifier_head(const struct llama_model* model)
     const llama_model_has_classifier_head_fn target =
         llama_model_has_classifier_head_target.load(std::memory_order_acquire);
     return target != nullptr && target(model);
+}
+
+extern "C" void
+ggml_backend_set_buffer_event_callback(ggml_backend_buffer_event_callback_t callback,
+                                       void* user_data) {
+    const ggml_backend_set_buffer_event_callback_fn target =
+        ggml_backend_set_buffer_event_callback_target.load(std::memory_order_acquire);
+    if (target != nullptr) {
+        target(callback, user_data);
+    }
 }
 
 extern "C" void ggml_abort(const char* file, int line, const char* fmt, ...) {
@@ -575,6 +594,11 @@ extern "C" bool skippy_sys_bind_dynamic_symbols(const void* (*lookup)(const char
         const_cast<void*>(lookup("llama_model_has_classifier_head", ctx)));
     llama_model_has_classifier_head_target.store(classifier_head_resolved,
                                                  std::memory_order_release);
+
+    const auto buffer_event_resolved = reinterpret_cast<ggml_backend_set_buffer_event_callback_fn>(
+        const_cast<void*>(lookup("ggml_backend_set_buffer_event_callback", ctx)));
+    ggml_backend_set_buffer_event_callback_target.store(buffer_event_resolved,
+                                                        std::memory_order_release);
     return true;
 }
 
