@@ -109,6 +109,7 @@ add_library(skippy_core STATIC
     src/laya.cpp
     src/model_package.cpp
     src/ngram_cache.cpp
+    src/session_state.cpp
     src/system_one.cpp
     ${skippy_platform_sources}
 )
@@ -380,6 +381,7 @@ if(SKIPPY_API_BUILD_TESTS)
       tests/laya_test.cpp
       tests/model_package_test.cpp
       tests/ngram_cache_test.cpp
+      tests/session_state_test.cpp
       tests/vocab_test.cpp
       tests/system_one_test.cpp
       fuzz/native_free_row_size.cpp
