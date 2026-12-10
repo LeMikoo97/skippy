@@ -52,6 +52,8 @@ public:
         return AdmittedBatch{tokens};
     }
 
+    [[nodiscard]] constexpr std::uint32_t ubatch() const noexcept { return ubatch_; }
+
 private:
     std::uint32_t ubatch_;
 };

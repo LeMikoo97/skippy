@@ -223,10 +223,7 @@ diff --git a/src/skippy/state.cpp b/src/skippy/state.cpp
 index f035ea13fdcfd88fb0681918f3acf389199bc81b..15c48419d05f9c1ea36751e793de609c37e7ad06 100644
 --- a/src/skippy/state.cpp
 +++ b/src/skippy/state.cpp
-@@ -852,7 +852,7 @@ enum skippy_status skippy_trim_session(
-     if (session->signal_history.size() > token_count) {
-         session->signal_history.resize(static_cast<size_t>(token_count));
-     }
+@@ -846,4 +846,4 @@ enum skippy_status skippy_trim_session(
 -    skippy_mtp_clear_session_state(session);
 +    skippy_mtp_trim_session_state(session, static_cast<llama_pos>(token_count));
      session->verify_checkpoints.clear();

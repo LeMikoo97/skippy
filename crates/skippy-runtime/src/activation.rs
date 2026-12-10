@@ -153,6 +153,7 @@ impl StageSession {
             .token_count
             .checked_add(u64::try_from(token_ids.len()).context("token count exceeds u64")?)
             .context("session token count overflow")?;
+        self.record_decoded_tokens(token_ids);
         self.dflash_after_prefill(DecodedRows::for_prefill(token_ids.len(), positions));
         Ok((output_desc, output_payload))
     }
@@ -270,6 +271,7 @@ impl StageSession {
             .token_count
             .checked_add(u64::try_from(token_ids.len()).context("token count exceeds u64")?)
             .context("session token count overflow")?;
+        self.record_decoded_tokens(token_ids);
         self.dflash_after_prefill(DecodedRows::for_prefill(token_ids.len(), positions));
         Ok((predicted_token, output_desc, output_payload))
     }
@@ -371,6 +373,7 @@ impl StageSession {
             .token_count
             .checked_add(1)
             .context("session token count overflow")?;
+        self.token_history.push(token_id);
         self.dflash_after_decode(DecodedRows::trailing(0, 1));
         Ok((predicted_token, output_desc, output_payload))
     }
@@ -429,6 +432,7 @@ impl StageSession {
             .token_count
             .checked_add(1)
             .context("session token count overflow")?;
+        self.token_history.push(token_id);
         self.dflash_after_decode(DecodedRows::trailing(0, 1));
         Ok((
             predicted_token,
@@ -543,6 +547,7 @@ impl StageSession {
             .collect::<Result<Vec<_>>>()?;
         for (row, (request, updated)) in requests.iter_mut().zip(updated_counts).enumerate() {
             request.session.token_count = updated;
+            request.session.token_history.push(request.token_id);
             request
                 .session
                 .dflash_after_decode(DecodedRows::trailing(row, 1));
@@ -722,6 +727,7 @@ impl StageSession {
             .token_count
             .checked_add(u64::try_from(token_ids.len()).context("token count exceeds u64")?)
             .context("session token count overflow")?;
+        self.record_decoded_tokens(token_ids);
         self.dflash_after_decode(DecodedRows::trailing(0, token_ids.len()));
         Ok(RawVerifyFrameOutput {
             predicted_tokens: predicted,

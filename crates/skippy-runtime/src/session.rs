@@ -4,8 +4,7 @@ use std::ptr;
 
 use anyhow::{Context, Result, anyhow};
 use skippy_ffi::{
-    GenerationSignalWindow as RawGenerationSignalWindow, NativeMtpDraft as RawNativeMtpDraft,
-    SamplingConfig as RawSamplingConfig, Session as RawSession, TokenSignal as RawTokenSignal,
+    NativeMtpDraft as RawNativeMtpDraft, SamplingConfig as RawSamplingConfig, Session as RawSession,
 };
 
 use crate::chat_sampling_metadata::chat_sampling_metadata_for_native;
@@ -36,7 +35,9 @@ impl GraphReuseStats {
 
 pub struct StageSession {
     pub(crate) raw: *mut RawSession,
+    pub(crate) model_raw: *const skippy_ffi::Opaque,
     pub(crate) token_count: u64,
+    pub(crate) borrowed_prefix_tokens: Option<usize>,
     pub(crate) terminal_stage: bool,
     /// Whether one native batch may carry activation exports for more than one
     /// request. False for memory layouts that split an all-output batch by
@@ -46,6 +47,8 @@ pub struct StageSession {
     pub(crate) dflash: Option<crate::dflash::DFlashSessionLink>,
     /// Split-DFlash feature capture and the rows an earlier stage sent.
     pub(crate) dflash_split: Option<Box<crate::dflash::DFlashSplitSession>>,
+    pub(crate) signal_history: Vec<skippy::TokenSignal>,
+    pub(crate) token_history: Vec<i32>,
 }
 
 pub struct DecodeBatchRequest<'a> {
@@ -71,6 +74,21 @@ fn validate_native_sequence_id(sequence_id: i32) -> Result<i32> {
 unsafe impl Send for StageSession {}
 
 impl StageSession {
+    pub(crate) fn record_decoded_tokens(&mut self, token_ids: &[i32]) {
+        self.token_history.extend_from_slice(token_ids);
+    }
+
+    pub(crate) fn truncate_histories(&mut self, token_count: u64) {
+        let limit = usize::try_from(token_count).unwrap_or(usize::MAX);
+        self.token_history.truncate(limit);
+        self.signal_history.truncate(limit);
+    }
+
+    pub(crate) fn clear_histories(&mut self) {
+        self.token_history.clear();
+        self.signal_history.clear();
+    }
+
     /// Restore the actual prefix tokens after importing KV/recurrent state.
     /// Native sampling retains its chat configuration and restarts acceptance
     /// over this history, including penalties and generated-token grammar state.
@@ -86,7 +104,11 @@ impl StageSession {
                 &mut error,
             ))
         };
-        ensure_ok(status, error)
+        ensure_ok(status, error)?;
+        self.token_history.clear();
+        self.token_history.extend_from_slice(token_ids);
+        self.signal_history.clear();
+        Ok(())
     }
 
     /// Graph reuse counters for this session's llama context.
@@ -148,6 +170,12 @@ impl StageSession {
         let status = unsafe { native_call!(skippy_session_reset(self.raw, &mut error)) };
         ensure_ok(status, error)?;
         self.token_count = 0;
+        self.signal_history.clear();
+        if let Some(prefix_tokens) = self.borrowed_prefix_tokens {
+            self.token_history.truncate(prefix_tokens);
+        } else {
+            self.token_history.clear();
+        }
         self.dflash_after_replace();
         Ok(())
     }
@@ -178,6 +206,7 @@ impl StageSession {
             ));
         }
         self.token_count = u64::try_from(token_ids.len()).context("token count exceeds u64")?;
+        self.clear_histories();
         Ok(output)
     }
 
@@ -201,6 +230,7 @@ impl StageSession {
         };
         ensure_ok(status, error)?;
         self.token_count = u64::try_from(token_count).context("token count exceeds u64")?;
+        self.clear_histories();
         Ok((score, token_count))
     }
 
@@ -219,6 +249,7 @@ impl StageSession {
         };
         ensure_ok(status, error)?;
         self.token_count = 0;
+        self.clear_histories();
         Ok(decoder_start_token)
     }
 
@@ -288,6 +319,7 @@ impl StageSession {
             unsafe { native_call!(skippy_trim_session(self.raw, token_count, &mut error)) };
         ensure_ok(status, error)?;
         self.token_count = token_count;
+        self.truncate_histories(token_count);
         self.dflash_after_rewind();
         Ok(())
     }
@@ -299,6 +331,7 @@ impl StageSession {
             unsafe { native_call!(skippy_session_set_position(self.raw, n_past, &mut error)) };
         ensure_ok(status, error)?;
         self.token_count = token_count;
+        self.truncate_histories(token_count);
         self.dflash_after_rewind();
         Ok(())
     }
@@ -346,6 +379,9 @@ impl StageSession {
         };
         ensure_ok(status, error)?;
         self.token_count = u64::try_from(token_ids.len()).context("token count exceeds u64")?;
+        self.token_history.clear();
+        self.token_history.extend_from_slice(token_ids);
+        self.signal_history.clear();
         self.dflash_after_replace();
         Ok(())
     }
@@ -392,6 +428,7 @@ impl StageSession {
             .token_count
             .checked_add(u64::try_from(token_ids.len()).context("token count exceeds u64")?)
             .context("session token count overflow")?;
+        self.record_decoded_tokens(token_ids);
         self.dflash_after_prefill(DecodedRows::trailing(0, token_ids.len()));
         Ok(())
     }
@@ -442,6 +479,7 @@ impl StageSession {
             .token_count
             .checked_add(1)
             .context("session token count overflow")?;
+        self.token_history.push(token_id);
         self.dflash_after_decode(DecodedRows::trailing(0, 1));
         Ok(predicted_token)
     }
@@ -481,6 +519,7 @@ impl StageSession {
             .token_count
             .checked_add(1)
             .context("session token count overflow")?;
+        self.token_history.push(token_id);
         self.dflash_after_decode(DecodedRows::trailing(0, 1));
         Ok((predicted_token, NativeMtpDraft::from_raw(mtp_draft)))
     }
@@ -530,6 +569,7 @@ impl StageSession {
                 .token_count
                 .checked_add(1)
                 .context("session token count overflow")?;
+            request.session.token_history.push(request.token_id);
             request
                 .session
                 .dflash_after_decode(DecodedRows::trailing(row, 1));
@@ -538,17 +578,25 @@ impl StageSession {
     }
 
     pub fn last_token_signal(&mut self) -> Result<TokenSignal> {
-        let mut signal = RawTokenSignal::default();
-        let mut error = ptr::null_mut();
-        let status = unsafe {
-            native_call!(skippy_session_last_token_signal(
-                self.raw,
-                &mut signal,
-                &mut error
-            ))
-        };
-        ensure_ok(status, error)?;
-        Ok(signal.into())
+        if self.raw.is_null() {
+            return Err(anyhow!("session and out_signal are required"));
+        }
+        let ctx: *mut skippy_ffi::Opaque =
+            unsafe { skippy_ffi::skippy_session_llama_context(self.raw) }.cast();
+        let position =
+            usize::try_from(self.native_position()?).context("session position exceeds usize")?;
+        if self.signal_history.len() < position && !self.model_raw.is_null() && !ctx.is_null() {
+            if let Ok(signal) = unsafe {
+                skippy::compute_context_token_signal(self.model_raw.cast(), ctx.cast(), -1)
+            } {
+                self.signal_history.push(signal);
+            }
+        }
+        self.signal_history
+            .last()
+            .copied()
+            .map(TokenSignal::from)
+            .ok_or_else(|| anyhow!("no token signal is available"))
     }
 
     /// Moves out the log-probabilities recorded for every token sampled with a
@@ -587,18 +635,12 @@ impl StageSession {
     }
 
     pub fn signal_window(&mut self, window_tokens: u32) -> Result<GenerationSignalWindow> {
-        let mut window = RawGenerationSignalWindow::default();
-        let mut error = ptr::null_mut();
-        let status = unsafe {
-            native_call!(skippy_session_signal_window(
-                self.raw,
-                window_tokens,
-                &mut window,
-                &mut error,
-            ))
-        };
-        ensure_ok(status, error)?;
-        Ok(window.into())
+        if self.raw.is_null() {
+            return Err(anyhow!("session and out_window are required"));
+        }
+        skippy::summarize_signal_window(&self.signal_history, &self.token_history, window_tokens)
+            .map(GenerationSignalWindow::from)
+            .map_err(|err| anyhow!("{err}"))
     }
 
     /// Verifies a speculative window and advances the session.
@@ -628,6 +670,7 @@ impl StageSession {
             .token_count
             .checked_add(u64::try_from(token_ids.len()).context("token count exceeds u64")?)
             .context("session token count overflow")?;
+        self.record_decoded_tokens(token_ids);
         self.dflash_after_decode(DecodedRows::trailing(0, token_ids.len()));
         predicted.truncate(output_count);
         Ok(predicted)

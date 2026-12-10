@@ -70,6 +70,10 @@ template <> struct boundary_status<LayaStatus> {
     static constexpr auto allocation = LayaStatus::AllocationFailed;
     static constexpr auto internal = LayaStatus::InternalError;
 };
+template <> struct boundary_status<SystemOneStatus> {
+    static constexpr auto allocation = SystemOneStatus::AllocationFailed;
+    static constexpr auto internal = SystemOneStatus::InternalError;
+};
 
 namespace {
 
@@ -609,6 +613,8 @@ extern "C" bool skippy_sys_bind_dynamic_symbols(const void* (* /*lookup*/)(const
 
 extern "C" bool skippy_sys_dynamic_whisper_available() noexcept { return false; }
 extern "C" bool skippy_sys_dynamic_laya_available() noexcept { return false; }
+extern "C" bool skippy_sys_dynamic_diffusion_available() noexcept { return false; }
+extern "C" bool skippy_sys_dynamic_causal_attn_available() noexcept { return false; }
 
 bool laya_supported() noexcept { return false; }
 
@@ -758,6 +764,37 @@ PackageWriteResult write_gguf_from_parts(rust::Slice<const rust::Str> /*input_pa
     });
 }
 
+// NOLINTNEXTLINE(skippy-bridge-barrier): constant false in SKIPPY_SYS_CORE_ONLY
+bool system_one_supported() noexcept { return false; }
+
+SystemOneCanvasLengthResult system_one_canvas_length(const BorrowedLlamaModel* /*model*/) noexcept {
+    return guarded<SystemOneCanvasLengthResult>([] {
+        return SystemOneCanvasLengthResult{
+            .status = SystemOneStatus::Unsupported,
+            .canvas_length = 0,
+            .error = rust::String::lossy(kCoreOnly),
+        };
+    });
+}
+
+SystemOneReadResult system_one_read(BorrowedLlamaModel* /*model*/, BorrowedLlamaContext* /*ctx*/,
+                                    std::int32_t /*seq_id*/,
+                                    rust::Slice<const std::int32_t> /*prompt_tokens*/,
+                                    rust::Slice<const std::int32_t> /*canvas_tokens*/,
+                                    rust::Slice<const std::int32_t> /*label_token_ids*/,
+                                    rust::Slice<const SystemOneSlot> /*slots*/) noexcept {
+    return guarded<SystemOneReadResult>([] {
+        return SystemOneReadResult{
+            .status = SystemOneStatus::Unsupported,
+            .probabilities = {},
+            .error = rust::String::lossy(kCoreOnly),
+        };
+    });
+}
+
+// NOLINTNEXTLINE(skippy-bridge-barrier): constant false in SKIPPY_SYS_CORE_ONLY
+bool model_supports_causal_readout(const BorrowedLlamaModel* /*model*/) noexcept { return false; }
+
 } // namespace skippy::ffi
 
 #else // !SKIPPY_SYS_CORE_ONLY
@@ -773,6 +810,7 @@ PackageWriteResult write_gguf_from_parts(rust::Slice<const rust::Str> /*input_pa
 #include "llama/causal_readout.h"
 #include "llama/model_inventory.h"
 #include "llama/stage_planner.h"
+#include "llama/system_one.h"
 #include "llama/vocab.h"
 #include "rerank.h"
 #include "selected_log_probs.h"
@@ -919,6 +957,16 @@ constexpr const char* kLayaUnbound =
     "(skippy_ffi::load_native_runtime_libraries)";
 
 bool laya_bound() noexcept { return skippy_sys_dynamic_laya_available(); }
+
+extern "C" bool skippy_sys_dynamic_diffusion_available() noexcept;
+extern "C" bool skippy_sys_dynamic_causal_attn_available() noexcept;
+
+constexpr const char* kDiffusionUnbound =
+    "the loaded native runtime does not export DiffusionGemma system-one reads "
+    "(skippy_ffi::load_native_runtime_libraries)";
+
+bool diffusion_bound() noexcept { return skippy_sys_dynamic_diffusion_available(); }
+bool causal_attn_bound() noexcept { return skippy_sys_dynamic_causal_attn_available(); }
 #endif
 
 // The staged and plan surface reports failure in-band - ok=false plus a
@@ -2308,6 +2356,107 @@ LayaReadResult LayaModel::read(rust::Slice<const std::int32_t> tokens,
         std::ranges::copy(read_out->act_logits, std::back_inserter(result.act_logits));
         return result;
     });
+}
+
+namespace {
+
+constexpr SystemOneStatus to_status(skippy::SystemOneErrorCode code) noexcept {
+    switch (code) {
+    case skippy::SystemOneErrorCode::InvalidArgument: return SystemOneStatus::InvalidArgument;
+    case skippy::SystemOneErrorCode::Unsupported: return SystemOneStatus::Unsupported;
+    case skippy::SystemOneErrorCode::ModelError: return SystemOneStatus::ModelError;
+    case skippy::SystemOneErrorCode::RuntimeError: return SystemOneStatus::RuntimeError;
+    case skippy::SystemOneErrorCode::BufferTooSmall: return SystemOneStatus::BufferTooSmall;
+    }
+    return SystemOneStatus::InternalError;
+}
+
+template <typename Result>
+Result system_one_failed(const skippy::SystemOneFailure& failure) noexcept {
+    Result result{};
+    result.status = to_status(failure.code);
+    result.error = rust::String::lossy(failure.message);
+    return result;
+}
+
+} // namespace
+
+// NOLINTNEXTLINE(skippy-bridge-barrier): returns dynamic availability flag or constant true; cannot throw
+bool system_one_supported() noexcept {
+#if defined(SKIPPY_SYS_DYNAMIC_LOADER)
+    return diffusion_bound();
+#else
+    return true;
+#endif
+}
+
+SystemOneCanvasLengthResult system_one_canvas_length(const BorrowedLlamaModel* model) noexcept {
+    return guarded<SystemOneCanvasLengthResult>([&] {
+#if defined(SKIPPY_SYS_DYNAMIC_LOADER)
+        if (!diffusion_bound()) {
+            return system_one_failed<SystemOneCanvasLengthResult>(skippy::SystemOneFailure{
+                .code = skippy::SystemOneErrorCode::Unsupported,
+                .message = kDiffusionUnbound,
+            });
+        }
+#endif
+        const auto len = skippy::llama::system_one_canvas_length(model);
+        if (!len) return system_one_failed<SystemOneCanvasLengthResult>(len.error());
+        return SystemOneCanvasLengthResult{
+            .status = SystemOneStatus::Ok,
+            .canvas_length = *len,
+            .error = {},
+        };
+    });
+}
+
+SystemOneReadResult system_one_read(BorrowedLlamaModel* model, BorrowedLlamaContext* ctx,
+                                    std::int32_t seq_id,
+                                    rust::Slice<const std::int32_t> prompt_tokens,
+                                    rust::Slice<const std::int32_t> canvas_tokens,
+                                    rust::Slice<const std::int32_t> label_token_ids,
+                                    rust::Slice<const SystemOneSlot> slots) noexcept {
+    return guarded<SystemOneReadResult>([&] {
+#if defined(SKIPPY_SYS_DYNAMIC_LOADER)
+        if (!diffusion_bound()) {
+            return system_one_failed<SystemOneReadResult>(skippy::SystemOneFailure{
+                .code = skippy::SystemOneErrorCode::Unsupported,
+                .message = kDiffusionUnbound,
+            });
+        }
+#endif
+        std::vector<Token> prompt_scratch;
+        std::vector<Token> canvas_scratch;
+        std::vector<Token> label_scratch;
+        std::vector<skippy::SystemOneSlot> native_slots;
+        native_slots.reserve(slots.size());
+        std::ranges::transform(slots, std::back_inserter(native_slots),
+                               [](const SystemOneSlot& slot) {
+                                   return skippy::SystemOneSlot{
+                                       .canvas_position = slot.canvas_position,
+                                       .label_token_offset = slot.label_token_offset,
+                                       .label_token_count = slot.label_token_count,
+                                   };
+                               });
+        const auto probs = skippy::llama::system_one_read(
+            model, ctx, seq_id, as_tokens(prompt_tokens, prompt_scratch),
+            as_tokens(canvas_tokens, canvas_scratch), as_tokens(label_token_ids, label_scratch),
+            native_slots);
+        if (!probs) return system_one_failed<SystemOneReadResult>(probs.error());
+        SystemOneReadResult result{};
+        result.status = SystemOneStatus::Ok;
+        result.probabilities.reserve(probs->size());
+        std::ranges::copy(*probs, std::back_inserter(result.probabilities));
+        return result;
+    });
+}
+
+// NOLINTNEXTLINE(skippy-bridge-barrier): pure nothrow capability check on borrowed llama_model pointer
+bool model_supports_causal_readout(const BorrowedLlamaModel* model) noexcept {
+#if defined(SKIPPY_SYS_DYNAMIC_LOADER)
+    if (!causal_attn_bound()) return false;
+#endif
+    return skippy::llama::supports_causal_readout(model);
 }
 } // namespace skippy::ffi
 

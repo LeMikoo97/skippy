@@ -247,7 +247,6 @@ read it directly:
 | `LOGIT_BIAS` | `1 << 15` | `SamplingConfig.logit_bias` |
 | `SESSION_TRIM` | `1 << 16` | `skippy_trim_session` |
 | `PACKAGE_PART_LOAD` | `1 << 18` | Ordered GGUF package part loading |
-| `GENERATION_SIGNALS` | `1 << 19` | Generation progress and cancellation signal hooks |
 | `EXTERNAL_MEDIA_PREFILL` | `1 << 20` | Multimodal prefill from externally materialized media chunks |
 | `CHAT_TEMPLATE_TOOLS` | `1 << 21` | llama.cpp OpenAI-compatible chat templating and tool-call response parsing |
 | `CHAT_SAMPLING_GRAMMAR` | `1 << 22` | Session-local llama.cpp grammar-constrained sampling from chat template metadata |

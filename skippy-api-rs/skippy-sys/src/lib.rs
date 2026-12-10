@@ -732,6 +732,41 @@ pub mod ffi {
         error: String,
     }
 
+    /// `skippy::SystemOneErrorCode` plus `Ok` and `AllocationFailed`.
+    #[repr(u8)]
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+    enum SystemOneStatus {
+        Ok,
+        Unsupported,
+        InvalidArgument,
+        ModelError,
+        RuntimeError,
+        BufferTooSmall,
+        AllocationFailed,
+        InternalError,
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+    struct SystemOneSlot {
+        canvas_position: u32,
+        label_token_offset: usize,
+        label_token_count: usize,
+    }
+
+    #[derive(Debug, Clone)]
+    struct SystemOneCanvasLengthResult {
+        status: SystemOneStatus,
+        canvas_length: usize,
+        error: String,
+    }
+
+    #[derive(Debug, Clone)]
+    struct SystemOneReadResult {
+        status: SystemOneStatus,
+        probabilities: Vec<f32>,
+        error: String,
+    }
+
     unsafe extern "C++" {
         include!("skippy-sys/cpp/bridge.h");
 
@@ -989,6 +1024,45 @@ pub mod ffi {
             marker_positions: &[i32],
             sequences: &[LayaSequence],
         ) -> LayaReadResult;
+
+        /// Whether native DiffusionGemma system-one reads are available in this build and bound runtime.
+        fn system_one_supported() -> bool;
+
+        /// Queries `diffusion.canvas_length` from a borrowed native `llama_model*`.
+        ///
+        /// # Safety
+        ///
+        /// `model` must either be null or point to a valid `llama_model` for
+        /// the duration of the call.
+        #[allow(clippy::missing_safety_doc)]
+        unsafe fn system_one_canvas_length(model: *const BorrowedLlamaModel) -> SystemOneCanvasLengthResult;
+
+        /// Runs a zero-self-conditioning DiffusionGemma system-one read on a
+        /// borrowed `llama_model*` and `llama_context*`.
+        ///
+        /// # Safety
+        ///
+        /// `model` and `ctx` must either be null or point to valid native objects
+        /// for the duration of the call.
+        #[allow(clippy::missing_safety_doc)]
+        unsafe fn system_one_read(
+            model: *mut BorrowedLlamaModel,
+            ctx: *mut BorrowedLlamaContext,
+            seq_id: i32,
+            prompt_tokens: &[i32],
+            canvas_tokens: &[i32],
+            label_token_ids: &[i32],
+            slots: &[SystemOneSlot],
+        ) -> SystemOneReadResult;
+
+        /// Whether a borrowed native `llama_model*` supports causal next-token score reads.
+        ///
+        /// # Safety
+        ///
+        /// `model` must either be null or point to a valid `llama_model` for
+        /// the duration of the call.
+        #[allow(clippy::missing_safety_doc)]
+        unsafe fn model_supports_causal_readout(model: *const BorrowedLlamaModel) -> bool;
     }
 
     // The cancellation poll `transcribe` calls back into. cxx turns the one
@@ -1070,6 +1144,7 @@ pub mod dynamic {
         fn skippy_sys_bind_dynamic_symbols(lookup: Lookup, context: *const c_void) -> bool;
         fn skippy_sys_dynamic_whisper_available() -> bool;
         fn skippy_sys_dynamic_laya_available() -> bool;
+        fn skippy_sys_dynamic_diffusion_available() -> bool;
     }
 
     /// Binds every llama.cpp entry point `skippy_llama` calls to what `lookup`
@@ -1103,5 +1178,10 @@ pub mod dynamic {
     /// Whether the bound runtime exports the Laya C ABI entry points.
     pub fn laya_available() -> bool {
         unsafe { skippy_sys_dynamic_laya_available() }
+    }
+
+    /// Whether the bound runtime exports the DiffusionGemma system-one entry points.
+    pub fn diffusion_available() -> bool {
+        unsafe { skippy_sys_dynamic_diffusion_available() }
     }
 }

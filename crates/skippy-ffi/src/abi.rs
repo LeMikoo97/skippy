@@ -33,7 +33,6 @@ pub const FEATURE_DIAGNOSTIC_EVENTS: u64 =
 pub const FEATURE_UNLOAD_EVENTS: u64 = bindings::skippy::skippy_ffi_bridge_feature_unload_events;
 pub const FEATURE_NON_CHAT_WORKLOADS: u64 =
     bindings::skippy::skippy_ffi_bridge_feature_non_chat_workloads;
-pub const FEATURE_SYSTEM_ONE: u64 = bindings::skippy::skippy_ffi_bridge_feature_system_one;
 pub const FEATURE_CACHEGEN_KV_PAGE: u64 =
     bindings::skippy::skippy_ffi_bridge_feature_cachegen_kv_page;
 /// Native span and GPU command timing callbacks (`skippy/tracing.h`).
@@ -70,7 +69,6 @@ impl Default for WorkloadInfoV1 {
 
 pub type IterationRequest = bindings::skippy::skippy_iteration_request;
 pub type TokenScoreRequest = bindings::skippy::skippy_token_score_request;
-pub type SystemOneSlot = bindings::skippy::skippy_system_one_slot;
 pub type AbiVersion = bindings::skippy::skippy_abi_version;
 
 /// Whether a native runtime reporting `version` can back this binary's ABI

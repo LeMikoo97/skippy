@@ -353,7 +353,7 @@ index 9cc21d429a9fdb80ccf6da11c53d91010264e0af..c6585e7d3a4a840564fc17b91d8053c5
  
      // no hc_head: collapse with the last FFN's pre-mix
 diff --git a/src/models/diffusion-gemma.cpp b/src/models/diffusion-gemma.cpp
-index 02ba1e47c87f17296dccbe61a16770827e30376b..40dca0d59b37c3b81accaaa0606792ea0f2faf21 100644
+index aa552e055dce3cef8e4c9e0bfb828b8ccbf3bbb1..b6fcf6354579a0a9264cf6b7d7c738c371ac4622 100644
 --- a/src/models/diffusion-gemma.cpp
 +++ b/src/models/diffusion-gemma.cpp
 @@ -493,6 +493,8 @@ llama_model_diffusion_gemma::graph::graph(const llama_model & model, const llm_g

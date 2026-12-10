@@ -402,6 +402,7 @@ fn advance_iteration_counts(requests: &mut [IterationBatchRequest<'_>]) -> Resul
     let mut first_row = 0usize;
     for (request, count) in requests.iter_mut().zip(counts) {
         request.session.token_count = count;
+        request.session.record_decoded_tokens(request.token_ids);
         let rows = request.token_ids.len();
         let decoded = DecodedRows::for_prefill(rows, request.positions).offset(first_row);
         match request.phase {

@@ -1739,6 +1739,12 @@ pub fn dynamic_laya_available() -> bool {
     sys::dynamic::laya_available()
 }
 
+/// Whether the bound native runtime exports the DiffusionGemma system-one entry points.
+#[cfg(feature = "dynamic-loader")]
+pub fn dynamic_diffusion_available() -> bool {
+    sys::dynamic::diffusion_available()
+}
+
 /// Why a borrowed-model vocabulary call failed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, thiserror::Error)]
 pub enum VocabErrorKind {
@@ -1991,6 +1997,121 @@ impl LayaModel {
     fn handle(&self) -> &sys::LayaModel {
         self.handle.as_ref().expect("a LayaModel always holds its handle")
     }
+}
+
+pub use skippy_sys::SystemOneSlot;
+
+/// Why a DiffusionGemma system-one read failed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, thiserror::Error)]
+pub enum SystemOneErrorKind {
+    #[error("native system-one reads are unavailable in this build")]
+    Unsupported,
+    #[error("system-one request rejected")]
+    InvalidArgument,
+    #[error("the model does not support system-one reads")]
+    ModelError,
+    #[error("the native system-one read failed")]
+    RuntimeError,
+    #[error("system-one output buffer is too small")]
+    BufferTooSmall,
+    #[error("native system-one allocation failed")]
+    AllocationFailed,
+    #[error("native system-one read failed unexpectedly")]
+    Internal,
+}
+
+/// A failed DiffusionGemma system-one operation: the kind and native reason when present.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct SystemOneError {
+    pub kind: SystemOneErrorKind,
+    pub message: String,
+}
+
+impl std::fmt::Display for SystemOneError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if self.message.is_empty() { self.kind.fmt(formatter) } else { formatter.write_str(&self.message) }
+    }
+}
+
+impl std::error::Error for SystemOneError {}
+
+fn system_one_result(status: sys::SystemOneStatus, message: &str) -> Result<(), SystemOneError> {
+    use sys::SystemOneStatus as S;
+    let kind = match status {
+        S::Ok => return Ok(()),
+        S::Unsupported => SystemOneErrorKind::Unsupported,
+        S::InvalidArgument => SystemOneErrorKind::InvalidArgument,
+        S::ModelError => SystemOneErrorKind::ModelError,
+        S::RuntimeError => SystemOneErrorKind::RuntimeError,
+        S::BufferTooSmall => SystemOneErrorKind::BufferTooSmall,
+        S::AllocationFailed => SystemOneErrorKind::AllocationFailed,
+        _ => SystemOneErrorKind::Internal,
+    };
+    Err(SystemOneError { kind, message: message.to_owned() })
+}
+
+/// Whether native DiffusionGemma system-one reads are supported in this build and bound runtime.
+#[must_use]
+pub fn system_one_supported() -> bool {
+    sys::system_one_supported()
+}
+
+/// Returns `diffusion.canvas_length` for a borrowed native `llama_model*`.
+///
+/// # Safety
+///
+/// `model` must either be null (returning [`SystemOneErrorKind::InvalidArgument`]
+/// in native builds or [`SystemOneErrorKind::Unsupported`] in core-only /
+/// unbound dynamic builds) or point to a valid `llama_model` for the duration of
+/// the call.
+pub unsafe fn system_one_canvas_length(model: *const std::ffi::c_void) -> Result<usize, SystemOneError> {
+    // SAFETY: Caller guarantees `model` is either null or a valid `llama_model`.
+    let result = unsafe { sys::system_one_canvas_length(model.cast::<sys::BorrowedLlamaModel>()) };
+    system_one_result(result.status, &result.error)?;
+    Ok(result.canvas_length)
+}
+
+/// Runs a single zero-self-conditioning DiffusionGemma system-one read over a
+/// borrowed `llama_model*` and `llama_context*`.
+///
+/// # Safety
+///
+/// `model` and `ctx` must either be null or point to valid native objects for
+/// the duration of the call.
+pub unsafe fn system_one_read(
+    model: *mut std::ffi::c_void,
+    ctx: *mut std::ffi::c_void,
+    seq_id: i32,
+    prompt_tokens: &[i32],
+    canvas_tokens: &[i32],
+    label_token_ids: &[i32],
+    slots: &[SystemOneSlot],
+) -> Result<Vec<f32>, SystemOneError> {
+    // SAFETY: Caller guarantees `model` and `ctx` are either null or valid native objects.
+    let result = unsafe {
+        sys::system_one_read(
+            model.cast::<sys::BorrowedLlamaModel>(),
+            ctx.cast::<sys::BorrowedLlamaContext>(),
+            seq_id,
+            prompt_tokens,
+            canvas_tokens,
+            label_token_ids,
+            slots,
+        )
+    };
+    system_one_result(result.status, &result.error)?;
+    Ok(result.probabilities)
+}
+
+/// Whether a borrowed native `llama_model*` supports causal next-token score reads.
+///
+/// # Safety
+///
+/// `model` must either be null (returning `false`) or point to a valid
+/// `llama_model` for the duration of the call.
+pub unsafe fn model_supports_causal_readout(model: *const std::ffi::c_void) -> bool {
+    // SAFETY: Caller guarantees `model` is either null or a valid `llama_model`.
+    unsafe { sys::model_supports_causal_readout(model.cast::<sys::BorrowedLlamaModel>()) }
 }
 
 #[cfg(test)]
@@ -2351,5 +2472,50 @@ mod tests {
         } else {
             assert_eq!(error.kind, LayaErrorKind::Unsupported);
         }
+    }
+
+    #[test]
+    fn system_one_status_maps_every_error_kind_and_empty_message_falls_back() {
+        assert_eq!(system_one_result(sys::SystemOneStatus::Ok, ""), Ok(()));
+        for status in [
+            sys::SystemOneStatus::Unsupported,
+            sys::SystemOneStatus::InvalidArgument,
+            sys::SystemOneStatus::ModelError,
+            sys::SystemOneStatus::RuntimeError,
+            sys::SystemOneStatus::BufferTooSmall,
+            sys::SystemOneStatus::AllocationFailed,
+            sys::SystemOneStatus { repr: 200 },
+        ] {
+            let error = system_one_result(status, "system-one request rejected").unwrap_err();
+            assert_eq!(error.message, "system-one request rejected");
+            let expected = match status {
+                sys::SystemOneStatus::Unsupported => SystemOneErrorKind::Unsupported,
+                sys::SystemOneStatus::InvalidArgument => SystemOneErrorKind::InvalidArgument,
+                sys::SystemOneStatus::ModelError => SystemOneErrorKind::ModelError,
+                sys::SystemOneStatus::RuntimeError => SystemOneErrorKind::RuntimeError,
+                sys::SystemOneStatus::BufferTooSmall => SystemOneErrorKind::BufferTooSmall,
+                sys::SystemOneStatus::AllocationFailed => SystemOneErrorKind::AllocationFailed,
+                _ => SystemOneErrorKind::Internal,
+            };
+            assert_eq!(error.kind, expected);
+            assert_eq!(error.to_string(), "system-one request rejected");
+        }
+        let bare = SystemOneError { kind: SystemOneErrorKind::RuntimeError, message: String::new() };
+        assert_eq!(bare.to_string(), "the native system-one read failed");
+    }
+
+    #[test]
+    fn system_one_and_causal_readout_reject_null_pointers() {
+        let canvas_err = unsafe { system_one_canvas_length(std::ptr::null()) }.unwrap_err();
+        let read_err =
+            unsafe { system_one_read(std::ptr::null_mut(), std::ptr::null_mut(), 0, &[], &[], &[], &[]) }.unwrap_err();
+        if system_one_supported() {
+            assert_eq!(canvas_err.kind, SystemOneErrorKind::InvalidArgument);
+            assert_eq!(read_err.kind, SystemOneErrorKind::InvalidArgument);
+        } else {
+            assert_eq!(canvas_err.kind, SystemOneErrorKind::Unsupported);
+            assert_eq!(read_err.kind, SystemOneErrorKind::Unsupported);
+        }
+        assert!(!unsafe { model_supports_causal_readout(std::ptr::null()) });
     }
 }

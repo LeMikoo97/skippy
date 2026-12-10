@@ -289,7 +289,7 @@ new file mode 100644
 index 0000000000000000000000000000000000000000..317c96b46e2670cfaab9b5460d258b28f7b1abb9
 --- /dev/null
 +++ b/src/skippy/resident_prefix.cpp
-@@ -0,0 +1,438 @@
+@@ -0,0 +1,437 @@
 +#include "skippy/state.h"
 +#include "skippy/state_memory.h"
 +#include "skippy/errors.h"
@@ -459,7 +459,6 @@ index 0000000000000000000000000000000000000000..317c96b46e2670cfaab9b5460d258b28
 +    }
 +    session->n_past = static_cast<int32_t>(count);
 +    session->token_history = std::move(history);
-+    session->signal_history.clear();
 +    skippy_mtp_clear_session_state(session);
 +    skippy_clear_verify_windows(session);
 +    return skippy_success(error);
@@ -764,14 +763,13 @@ index ec9fb94b1b65e552d016527984f588f79296ea56..3a2e3147e92af58ae1d11c844e5c3410
      std::mutex chat_templates_mutex;
      void * chat_templates = nullptr;
      void (*chat_templates_free)(void *) = nullptr;
-@@ -142,8 +151,6 @@ struct skippy_session {
+@@ -142,7 +151,5 @@ struct skippy_session {
      int32_t n_past = 0;
      bool borrowed_sequence = false;
      int32_t borrowed_prefix_tokens = 0;
 -    bool preserve_prefix_on_free = false;
 -    int32_t preserve_prefix_tokens = 0;
      std::vector<llama_token> token_history;
-     std::vector<skippy_token_signal> signal_history;
      std::vector<llama_pos> prefill_positions;
 diff --git a/src/skippy/session.cpp b/src/skippy/session.cpp
 index 9e2c6f867464f576a5b74c34ac7b21454651119d..369ce1056cf2fd812440dc22d367ba997917049b 100644
@@ -787,7 +785,7 @@ index 9e2c6f867464f576a5b74c34ac7b21454651119d..369ce1056cf2fd812440dc22d367ba99
      if (llama_memory_t memory = model->ctx->get_memory()) {
          if (!llama_memory_seq_rm(memory, seq_id, -1, -1)) {
              skippy_release_execution_lane(model, seq_id);
-@@ -419,24 +416,7 @@ enum skippy_status skippy_session_free(
+@@ -415,24 +412,7 @@ enum skippy_status skippy_session_free(
              g_skippy_external_decode_session = nullptr;
          }
          if (session->ctx != nullptr) {
@@ -825,7 +823,7 @@ index 44b924b0b45ce004e3ea3408f024d2f5185d6edd..a36c31925ab4906d3dd1e5d59a216c49
  #include <vector>
  
  extern "C" {
-@@ -281,121 +282,6 @@ enum skippy_status skippy_import_full_state(
+@@ -278,121 +279,6 @@ enum skippy_status skippy_import_full_state(
      return skippy_success(out_error);
  }
  
@@ -947,7 +945,7 @@ index 44b924b0b45ce004e3ea3408f024d2f5185d6edd..a36c31925ab4906d3dd1e5d59a216c49
  static llama_kv_cache * skippy_get_kv_cache(
          skippy_session * session,
          skippy_error ** out_error) {
-@@ -894,331 +780,4 @@ enum skippy_status skippy_trim_session(
+@@ -888,330 +774,4 @@ enum skippy_status skippy_trim_session(
      return skippy_success(out_error);
  }
  
@@ -1098,7 +1096,6 @@ index 44b924b0b45ce004e3ea3408f024d2f5185d6edd..a36c31925ab4906d3dd1e5d59a216c49
 -    } else {
 -        session->token_history.assign(token_ids, token_ids + token_count);
 -    }
--    session->signal_history.clear();
 -    skippy_mtp_clear_session_state(session);
 -    skippy_clear_verify_windows(session);
 -    return skippy_success(out_error);

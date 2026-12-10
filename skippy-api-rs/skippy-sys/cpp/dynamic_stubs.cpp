@@ -176,6 +176,8 @@ namespace {
     X(llama_process, int32_t,                                                                      \
       (struct llama_context * ctx, enum llama_process_type type, struct llama_batch_ext * batch),  \
       (ctx, type, batch))                                                                          \
+    X(llama_set_causal_attn, void, (struct llama_context * ctx, bool causal_attn),                 \
+      (ctx, causal_attn))                                                                          \
     X(llama_synchronize, void, (struct llama_context * ctx), (ctx))                                \
     X(llama_token_to_piece, int32_t,                                                               \
       (const struct llama_vocab* vocab, llama_token token, char* buf, int32_t length,              \
@@ -206,7 +208,6 @@ namespace {
       (requests, request_count, output_descs, output_payloads, output_payload_capacities,          \
        out_output_payload_bytes, out_sampled_request_indexes, out_predicted_tokens,                \
        sampled_output_capacity, out_sampled_output_count, out_error))                              \
-    X(skippy_model_supports_causal_readout, bool, (const struct skippy_model* model), (model))     \
     X(skippy_prefill_chunk_frame, enum skippy_status,                                              \
       (struct skippy_session * session, const llama_token* token_ids, size_t token_count,          \
        const struct skippy_activation_desc* input_desc, const void* input_payload,                 \
@@ -218,6 +219,8 @@ namespace {
     /* skippy/runtime.h */                                                                         \
     X(skippy_model_free, enum skippy_status,                                                       \
       (struct skippy_model * model, struct skippy_error * *out_error), (model, out_error))         \
+    X(skippy_model_llama_model, const struct llama_model*, (const struct skippy_model* model),     \
+      (model))                                                                                     \
     X(skippy_model_open, enum skippy_status,                                                       \
       (const char* path, const struct skippy_runtime_config* config,                               \
        struct skippy_model** out_model, struct skippy_error** out_error),                          \
@@ -349,10 +352,23 @@ namespace {
        size_t capacity, size_t* out_count, char* err_buf, size_t err_cap),                         \
       (model, text, text_len, out_tokens, capacity, out_count, err_buf, err_cap))
 
+// DiffusionGemma system-one entry points are optional in an external bound
+// runtime: every llama_diffusion_* entry point or none of it.
+#define SKIPPY_SYS_DIFFUSION_ENTRY_POINTS(X)                                                       \
+    X(llama_diffusion_canvas_length, int32_t, (const struct llama_model* model), (model))          \
+    X(llama_diffusion_set_phase, void,                                                             \
+      (struct llama_model * model, int phase, int32_t P, int32_t off), (model, phase, P, off))     \
+    X(llama_diffusion_set_sc, void,                                                                \
+      (struct llama_model * model, const float* sc_logits, float use_sc, float temp_inv,           \
+       bool enabled),                                                                              \
+      (model, sc_logits, use_sc, temp_inv, enabled))
+
 #define SKIPPY_SYS_COUNT(name, result, parameters, arguments) +1
 constexpr std::size_t kEntryPointCount = 0 SKIPPY_SYS_ENTRY_POINTS(SKIPPY_SYS_COUNT);
 constexpr std::size_t kWhisperEntryPointCount = 0 SKIPPY_SYS_WHISPER_ENTRY_POINTS(SKIPPY_SYS_COUNT);
 constexpr std::size_t kLayaEntryPointCount = 0 SKIPPY_SYS_LAYA_ENTRY_POINTS(SKIPPY_SYS_COUNT);
+constexpr std::size_t kDiffusionEntryPointCount =
+    0 SKIPPY_SYS_DIFFUSION_ENTRY_POINTS(SKIPPY_SYS_COUNT);
 
 #define SKIPPY_SYS_TARGET(name, result, parameters, arguments)                                     \
     using name##_fn = result(*) parameters;                                                        \
@@ -360,6 +376,13 @@ constexpr std::size_t kLayaEntryPointCount = 0 SKIPPY_SYS_LAYA_ENTRY_POINTS(SKIP
 SKIPPY_SYS_ENTRY_POINTS(SKIPPY_SYS_TARGET)
 SKIPPY_SYS_WHISPER_ENTRY_POINTS(SKIPPY_SYS_TARGET)
 SKIPPY_SYS_LAYA_ENTRY_POINTS(SKIPPY_SYS_TARGET)
+SKIPPY_SYS_DIFFUSION_ENTRY_POINTS(SKIPPY_SYS_TARGET)
+
+using llama_model_has_causal_attn_fn = bool (*)(const struct llama_model* model);
+std::atomic<llama_model_has_causal_attn_fn> llama_model_has_causal_attn_target{nullptr};
+
+using llama_model_is_diffusion_fn = bool (*)(const struct llama_model* model);
+std::atomic<llama_model_is_diffusion_fn> llama_model_is_diffusion_target{nullptr};
 
 using ggml_abort_fn = void (*)(const char* file, int line, const char* fmt, ...);
 std::atomic<ggml_abort_fn> ggml_abort_target{nullptr};
@@ -369,6 +392,10 @@ std::atomic<ggml_abort_fn> ggml_abort_target{nullptr};
 std::atomic<bool> g_whisper_available{false};
 /// Set by a bind that resolved every laya_c_* entry point.
 std::atomic<bool> g_laya_available{false};
+/// Set by a bind that resolved every llama_diffusion_* entry point.
+std::atomic<bool> g_diffusion_available{false};
+/// Set by a bind that resolved llama_model_has_causal_attn.
+std::atomic<bool> g_causal_attn_available{false};
 
 /// The one exit of a stub called before its entry point was bound. Never
 /// returns: a null function pointer is not something to call through.
@@ -397,6 +424,19 @@ std::atomic<bool> g_laya_available{false};
 SKIPPY_SYS_ENTRY_POINTS(SKIPPY_SYS_STUB)
 SKIPPY_SYS_WHISPER_ENTRY_POINTS(SKIPPY_SYS_STUB)
 SKIPPY_SYS_LAYA_ENTRY_POINTS(SKIPPY_SYS_STUB)
+SKIPPY_SYS_DIFFUSION_ENTRY_POINTS(SKIPPY_SYS_STUB)
+
+extern "C" bool llama_model_has_causal_attn(const struct llama_model* model) {
+    const llama_model_has_causal_attn_fn target =
+        llama_model_has_causal_attn_target.load(std::memory_order_acquire);
+    return target != nullptr && target(model);
+}
+
+extern "C" bool llama_model_is_diffusion(const struct llama_model* model) {
+    const llama_model_is_diffusion_fn target =
+        llama_model_is_diffusion_target.load(std::memory_order_acquire);
+    return target != nullptr && target(model);
+}
 
 extern "C" void ggml_abort(const char* file, int line, const char* fmt, ...) {
     const ggml_abort_fn target = ggml_abort_target.load(std::memory_order_acquire);
@@ -495,6 +535,33 @@ extern "C" bool skippy_sys_bind_dynamic_symbols(const void* (*lookup)(const char
     name##_target.store(laya_complete ? name##_resolved : nullptr, std::memory_order_release);
     SKIPPY_SYS_LAYA_ENTRY_POINTS(SKIPPY_SYS_LAYA_STORE)
     g_laya_available.store(laya_complete, std::memory_order_release);
+
+#define SKIPPY_SYS_DIFFUSION_RESOLVE(name, result, parameters, arguments)                          \
+    const name##_fn name##_resolved =                                                              \
+        reinterpret_cast<name##_fn>(const_cast<void*>(lookup(#name, ctx)));
+    SKIPPY_SYS_DIFFUSION_ENTRY_POINTS(SKIPPY_SYS_DIFFUSION_RESOLVE)
+
+    std::size_t diffusion_missing_count = 0;
+#define SKIPPY_SYS_DIFFUSION_NOTE_MISSING(name, result, parameters, arguments)                     \
+    if (name##_resolved == nullptr) {                                                              \
+        ++diffusion_missing_count;                                                                 \
+    }
+    SKIPPY_SYS_DIFFUSION_ENTRY_POINTS(SKIPPY_SYS_DIFFUSION_NOTE_MISSING)
+    const bool diffusion_complete = kDiffusionEntryPointCount != 0 && diffusion_missing_count == 0;
+
+#define SKIPPY_SYS_DIFFUSION_STORE(name, result, parameters, arguments)                            \
+    name##_target.store(diffusion_complete ? name##_resolved : nullptr, std::memory_order_release);
+    SKIPPY_SYS_DIFFUSION_ENTRY_POINTS(SKIPPY_SYS_DIFFUSION_STORE)
+    g_diffusion_available.store(diffusion_complete, std::memory_order_release);
+
+    const auto causal_attn_resolved = reinterpret_cast<llama_model_has_causal_attn_fn>(
+        const_cast<void*>(lookup("llama_model_has_causal_attn", ctx)));
+    llama_model_has_causal_attn_target.store(causal_attn_resolved, std::memory_order_release);
+    g_causal_attn_available.store(causal_attn_resolved != nullptr, std::memory_order_release);
+
+    const auto is_diffusion_resolved = reinterpret_cast<llama_model_is_diffusion_fn>(
+        const_cast<void*>(lookup("llama_model_is_diffusion", ctx)));
+    llama_model_is_diffusion_target.store(is_diffusion_resolved, std::memory_order_release);
     return true;
 }
 
@@ -508,4 +575,14 @@ extern "C" bool skippy_sys_dynamic_whisper_available() noexcept {
 /// Whether the bound runtime exports the Laya C ABI entry points.
 extern "C" bool skippy_sys_dynamic_laya_available() noexcept {
     return g_laya_available.load(std::memory_order_acquire);
+}
+
+/// Whether the bound runtime exports the DiffusionGemma system-one entry points.
+extern "C" bool skippy_sys_dynamic_diffusion_available() noexcept {
+    return g_diffusion_available.load(std::memory_order_acquire);
+}
+
+/// Whether the bound runtime exports `llama_model_has_causal_attn`.
+extern "C" bool skippy_sys_dynamic_causal_attn_available() noexcept {
+    return g_causal_attn_available.load(std::memory_order_acquire);
 }

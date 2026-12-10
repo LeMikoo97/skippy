@@ -1345,7 +1345,7 @@ public:
             error = "ffi open: " + ffi_model.error().message;
             return false;
         }
-        if (!skippy_model_supports_causal_readout(ffi_model->native())) {
+        if (!skippy::llama::supports_causal_readout(*ffi_model)) {
             error = "model does not support causal readout; point SKIPPY_BENCH_MODEL at a causal "
                     "decoder";
             return false;
@@ -1665,7 +1665,7 @@ public:
             return false;
         }
         token_source_.emplace(std::move(*source));
-        if (!skippy_model_supports_causal_readout(token_source_->native())) {
+        if (!skippy::llama::supports_causal_readout(*token_source_)) {
             error = "model does not support causal readout; point SKIPPY_BENCH_MODEL at a "
                     "causal decoder";
             return false;

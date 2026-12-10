@@ -1579,7 +1579,7 @@ new file mode 100644
 index 0000000000000000000000000000000000000000..ceed6e5d36ca9521bbba0d32a176defb2a425b3b
 --- /dev/null
 +++ b/src/skippy/abi.cpp
-@@ -0,0 +1,59 @@
+@@ -0,0 +1,58 @@
 +#include "skippy/common.h"
 +
 +#include <cstdlib>
@@ -1609,7 +1609,6 @@ index 0000000000000000000000000000000000000000..ceed6e5d36ca9521bbba0d32a176defb
 +           SKIPPY_FEATURE_SESSION_TRIM |
 +           SKIPPY_FEATURE_STAGE_PLAN |
 +           SKIPPY_FEATURE_PACKAGE_PART_LOAD |
-+           SKIPPY_FEATURE_GENERATION_SIGNALS |
 +           SKIPPY_FEATURE_EXTERNAL_MEDIA_PREFILL |
 +           SKIPPY_FEATURE_CHAT_TEMPLATE_TOOLS |
 +           SKIPPY_FEATURE_CHAT_SAMPLING_GRAMMAR |
@@ -9763,7 +9762,7 @@ new file mode 100644
 index 0000000000000000000000000000000000000000..f19a25b76a54088ef1cf49c27ac75a22f88514cd
 --- /dev/null
 +++ b/src/skippy/runtime_types.h
-@@ -0,0 +1,183 @@
+@@ -0,0 +1,182 @@
 +#pragma once
 +
 +#include "skippy.h"
@@ -9905,7 +9904,6 @@ index 0000000000000000000000000000000000000000..f19a25b76a54088ef1cf49c27ac75a22
 +    bool preserve_prefix_on_free = false;
 +    int32_t preserve_prefix_tokens = 0;
 +    std::vector<llama_token> token_history;
-+    std::vector<skippy_token_signal> signal_history;
 +    std::vector<llama_pos> prefill_positions;
 +    std::vector<int32_t> prefill_n_seq_ids;
 +    std::vector<llama_seq_id> prefill_seq_ids;
@@ -9952,7 +9950,7 @@ new file mode 100644
 index 0000000000000000000000000000000000000000..6fd1240e375eb08280bdc303ff6ce90a1e8ccf67
 --- /dev/null
 +++ b/src/skippy/sampling.cpp
-@@ -0,0 +1,602 @@
+@@ -0,0 +1,511 @@
 +#include "skippy/sampling.h"
 +#include "skippy/chat_sampling.h"
 +#include "skippy/errors.h"
@@ -9992,8 +9990,6 @@ index 0000000000000000000000000000000000000000..6fd1240e375eb08280bdc303ff6ce90a
 +        session->token_history.insert(session->token_history.end(), token_ids, token_ids + token_count);
 +    }
 +}
-+
-+void skippy_record_signal(skippy_session * session, int32_t logits_index);
 +
 +enum skippy_status skippy_decode_tokens(
 +        skippy_session * session,
@@ -10171,95 +10167,6 @@ index 0000000000000000000000000000000000000000..6fd1240e375eb08280bdc303ff6ce90a
 +
 +llama_token skippy_greedy_sample_ith(skippy_session * session, int32_t index) {
 +    return skippy_greedy_sample_context(session->stage_model->model, session->ctx, index);
-+}
-+
-+static bool skippy_compute_token_signal_context(
-+        const llama_model * model,
-+        llama_context * ctx,
-+        int32_t logits_index,
-+        skippy_token_signal * out_signal) {
-+    if (model == nullptr || ctx == nullptr || out_signal == nullptr) {
-+        return false;
-+    }
-+
-+    const llama_vocab * vocab = llama_model_get_vocab(model);
-+    const int32_t n_vocab = llama_vocab_n_tokens(vocab);
-+    const float * logits = llama_get_logits_ith(ctx, logits_index);
-+    if (logits == nullptr || n_vocab <= 0) {
-+        return false;
-+    }
-+
-+    int32_t top_token = 0;
-+    int32_t second_token = 0;
-+    float top_logit = -std::numeric_limits<float>::infinity();
-+    float second_logit = -std::numeric_limits<float>::infinity();
-+    float max_logit = -std::numeric_limits<float>::infinity();
-+    for (int32_t token = 0; token < n_vocab; ++token) {
-+        const float logit = logits[token];
-+        if (logit > max_logit) {
-+            max_logit = logit;
-+        }
-+        if (logit > top_logit) {
-+            second_logit = top_logit;
-+            second_token = top_token;
-+            top_logit = logit;
-+            top_token = token;
-+        } else if (logit > second_logit) {
-+            second_logit = logit;
-+            second_token = token;
-+        }
-+    }
-+
-+    if (!std::isfinite(max_logit)) {
-+        return false;
-+    }
-+
-+    double sum_exp = 0.0;
-+    double entropy = 0.0;
-+    for (int32_t token = 0; token < n_vocab; ++token) {
-+        sum_exp += std::exp(static_cast<double>(logits[token] - max_logit));
-+    }
-+    if (sum_exp <= 0.0 || !std::isfinite(sum_exp)) {
-+        return false;
-+    }
-+    const double log_sum_exp = static_cast<double>(max_logit) + std::log(sum_exp);
-+    for (int32_t token = 0; token < n_vocab; ++token) {
-+        const double logprob = static_cast<double>(logits[token]) - log_sum_exp;
-+        const double prob = std::exp(logprob);
-+        entropy -= prob * logprob;
-+    }
-+
-+    const float top_logprob = static_cast<float>(static_cast<double>(top_logit) - log_sum_exp);
-+    const float second_logprob = static_cast<float>(static_cast<double>(second_logit) - log_sum_exp);
-+    *out_signal = {};
-+    out_signal->entropy = static_cast<float>(entropy);
-+    out_signal->top_logprob = top_logprob;
-+    out_signal->second_logprob = second_logprob;
-+    out_signal->margin = top_logprob - second_logprob;
-+    out_signal->top_token = top_token;
-+    out_signal->second_token = second_token;
-+    return true;
-+}
-+
-+static bool skippy_compute_token_signal(
-+        skippy_session * session,
-+        int32_t logits_index,
-+        skippy_token_signal * out_signal) {
-+    if (session == nullptr || session->stage_model == nullptr) {
-+        return false;
-+    }
-+    return skippy_compute_token_signal_context(
-+            session->stage_model->model,
-+            session->ctx,
-+            logits_index,
-+            out_signal);
-+}
-+
-+void skippy_record_signal(skippy_session * session, int32_t logits_index) {
-+    skippy_token_signal signal = {};
-+    if (skippy_compute_token_signal(session, logits_index, &signal)) {
-+        session->signal_history.push_back(signal);
-+    }
 +}
 +
 +void skippy_clear_chat_sampling(skippy_session * session) {
@@ -10744,7 +10651,7 @@ new file mode 100644
 index 0000000000000000000000000000000000000000..7bbf160164aa3c25d33ab90dcad39d63f5250847
 --- /dev/null
 +++ b/src/skippy/sampling_internal.h
-@@ -0,0 +1,67 @@
+@@ -0,0 +1,66 @@
 +#pragma once
 +
 +#include "skippy/common.h"
@@ -10764,7 +10671,6 @@ index 0000000000000000000000000000000000000000..7bbf160164aa3c25d33ab90dcad39d63
 +struct skippy_session;
 +
 +void skippy_record_tokens(skippy_session * session, const llama_token * token_ids, size_t token_count);
-+void skippy_record_signal(skippy_session * session, int32_t logits_index);
 +enum skippy_status skippy_decode_tokens(
 +        skippy_session * session,
 +        const llama_token * token_ids,
@@ -10897,7 +10803,7 @@ new file mode 100644
 index 0000000000000000000000000000000000000000..55c3eb3a6fa4f3426d5939504bc57cef66dd4f30
 --- /dev/null
 +++ b/src/skippy/session.cpp
-@@ -0,0 +1,520 @@
+@@ -0,0 +1,438 @@
 +#include "skippy.h"
 +#include "skippy/errors.h"
 +#include "skippy/environment.h"
@@ -11136,9 +11042,6 @@ index 0000000000000000000000000000000000000000..55c3eb3a6fa4f3426d5939504bc57cef
 +        session->token_history.resize(static_cast<size_t>(n_past));
 +        skippy_clear_chat_sampling(session);
 +    }
-+    if (session->signal_history.size() > static_cast<size_t>(n_past)) {
-+        session->signal_history.resize(static_cast<size_t>(n_past));
-+    }
 +    skippy_mtp_clear_session_state(session);
 +    session->verify_checkpoints.clear();
 +    return skippy_success(out_error);
@@ -11277,7 +11180,6 @@ index 0000000000000000000000000000000000000000..55c3eb3a6fa4f3426d5939504bc57cef
 +    } else {
 +        session->token_history.clear();
 +    }
-+    session->signal_history.clear();
 +    // Keep a reusable backend sampler attached across reset. Detaching it
 +    // makes the next sampled decode reattach the chain and mark the scheduler
 +    // for reserve, which rebuilds compute buffers at every request boundary.
@@ -11336,84 +11238,6 @@ index 0000000000000000000000000000000000000000..55c3eb3a6fa4f3426d5939504bc57cef
 +        skippy_mtp_clear_session_state(session);
 +        delete session;
 +    }
-+    return skippy_success(out_error);
-+}
-+
-+enum skippy_status skippy_session_last_token_signal(
-+        struct skippy_session * session,
-+        struct skippy_token_signal * out_signal,
-+        struct skippy_error ** out_error) {
-+    if (session == nullptr || out_signal == nullptr) {
-+        skippy_set_error(out_error, SKIPPY_STATUS_INVALID_ARGUMENT, "session and out_signal are required");
-+        return SKIPPY_STATUS_INVALID_ARGUMENT;
-+    }
-+    if (session->signal_history.size() < static_cast<size_t>(std::max(session->n_past, 0))) {
-+        skippy_record_signal(session, -1);
-+    }
-+    if (session->signal_history.empty()) {
-+        skippy_set_error(out_error, SKIPPY_STATUS_INVALID_ARGUMENT, "no token signal is available");
-+        return SKIPPY_STATUS_INVALID_ARGUMENT;
-+    }
-+
-+    *out_signal = session->signal_history.back();
-+    return skippy_success(out_error);
-+}
-+
-+enum skippy_status skippy_session_signal_window(
-+        struct skippy_session * session,
-+        uint32_t window_tokens,
-+        struct skippy_generation_signal_window * out_window,
-+        struct skippy_error ** out_error) {
-+    if (session == nullptr || out_window == nullptr) {
-+        skippy_set_error(out_error, SKIPPY_STATUS_INVALID_ARGUMENT, "session and out_window are required");
-+        return SKIPPY_STATUS_INVALID_ARGUMENT;
-+    }
-+    if (window_tokens == 0) {
-+        skippy_set_error(out_error, SKIPPY_STATUS_INVALID_ARGUMENT, "window_tokens must be greater than zero");
-+        return SKIPPY_STATUS_INVALID_ARGUMENT;
-+    }
-+    if (session->signal_history.empty()) {
-+        skippy_set_error(out_error, SKIPPY_STATUS_INVALID_ARGUMENT, "no token signals are available");
-+        return SKIPPY_STATUS_INVALID_ARGUMENT;
-+    }
-+
-+    const size_t count = std::min<size_t>(window_tokens, session->signal_history.size());
-+    const size_t start = session->signal_history.size() - count;
-+    double entropy_sum = 0.0;
-+    double margin_sum = 0.0;
-+    float max_entropy = 0.0f;
-+    float min_margin = std::numeric_limits<float>::infinity();
-+    uint32_t high_entropy_count = 0;
-+    for (size_t i = start; i < session->signal_history.size(); ++i) {
-+        const skippy_token_signal & signal = session->signal_history[i];
-+        entropy_sum += signal.entropy;
-+        margin_sum += signal.margin;
-+        max_entropy = std::max(max_entropy, signal.entropy);
-+        min_margin = std::min(min_margin, signal.margin);
-+        if (signal.entropy > 4.0f) {
-+            ++high_entropy_count;
-+        }
-+    }
-+
-+    uint32_t repetition_count = 0;
-+    if (!session->token_history.empty()) {
-+        const size_t token_count = std::min<size_t>(window_tokens, session->token_history.size());
-+        const size_t token_start = session->token_history.size() - token_count;
-+        for (size_t i = token_start + 1; i < session->token_history.size(); ++i) {
-+            if (session->token_history[i] == session->token_history[i - 1]) {
-+                ++repetition_count;
-+            }
-+        }
-+    }
-+
-+    *out_window = {};
-+    out_window->token_count = static_cast<uint32_t>(count);
-+    out_window->mean_entropy = static_cast<float>(entropy_sum / static_cast<double>(count));
-+    out_window->max_entropy = max_entropy;
-+    out_window->mean_margin = static_cast<float>(margin_sum / static_cast<double>(count));
-+    out_window->min_margin = min_margin;
-+    out_window->high_entropy_count = high_entropy_count;
-+    out_window->repetition_count = repetition_count;
 +    return skippy_success(out_error);
 +}
 +
@@ -14305,7 +14129,7 @@ new file mode 100644
 index 0000000000000000000000000000000000000000..f035ea13fdcfd88fb0681918f3acf389199bc81b
 --- /dev/null
 +++ b/src/skippy/state.cpp
-@@ -0,0 +1,1189 @@
+@@ -0,0 +1,1182 @@
 +#include "skippy/state.h"
 +#include "skippy/state_memory.h"
 +#include "skippy/errors.h"
@@ -14377,9 +14201,6 @@ index 0000000000000000000000000000000000000000..f035ea13fdcfd88fb0681918f3acf389
 +                    static_cast<uint32_t>(std::numeric_limits<int32_t>::max()))));
 +    if (session->token_history.size() > static_cast<size_t>(session->n_past)) {
 +        session->token_history.resize(static_cast<size_t>(session->n_past));
-+    }
-+    if (session->signal_history.size() > static_cast<size_t>(session->n_past)) {
-+        session->signal_history.resize(static_cast<size_t>(session->n_past));
 +    }
 +    skippy_mtp_clear_session_state(session);
 +    session->verify_checkpoints.clear();
@@ -15157,9 +14978,6 @@ index 0000000000000000000000000000000000000000..f035ea13fdcfd88fb0681918f3acf389
 +        // token_count, but the sampler already accepted the window's first row.
 +        skippy_clear_chat_sampling(session);
 +    }
-+    if (session->signal_history.size() > token_count) {
-+        session->signal_history.resize(static_cast<size_t>(token_count));
-+    }
 +    skippy_mtp_clear_session_state(session);
 +    session->verify_checkpoints.clear();
 +    session->ctx->synchronize();
@@ -15314,7 +15132,6 @@ index 0000000000000000000000000000000000000000..f035ea13fdcfd88fb0681918f3acf389
 +    } else {
 +        session->token_history.assign(token_ids, token_ids + token_count);
 +    }
-+    session->signal_history.clear();
 +    skippy_mtp_clear_session_state(session);
 +    session->verify_checkpoints.clear();
 +    return skippy_success(out_error);
@@ -16507,7 +16324,7 @@ new file mode 100644
 index 0000000000000000000000000000000000000000..d3de66cbe98390974482208af891fa3567967f51
 --- /dev/null
 +++ b/src/skippy/workloads.cpp
-@@ -0,0 +1,373 @@
+@@ -0,0 +1,372 @@
 +#include "skippy/workloads.h"
 +
 +#include "llama.h"
@@ -16600,7 +16417,6 @@ index 0000000000000000000000000000000000000000..d3de66cbe98390974482208af891fa35
 +    }
 +    session->n_past = 0;
 +    session->token_history.clear();
-+    session->signal_history.clear();
 +}
 +
 +namespace {

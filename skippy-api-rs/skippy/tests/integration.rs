@@ -18,9 +18,11 @@ mod common;
 use common::model_env;
 use skippy::{
     ASR_MAX_SAMPLES, ASR_SAMPLE_RATE, AsrErrorKind, AsrModel, ModelPackageInfo, PackageErrorKind, PackageTensorInfo,
-    Pooling, Runtime, RuntimeError, SessionConfig, SignalError, TensorRole, Token, TokenSignal, TranscribeOptions,
-    VocabError, VocabErrorKind, WorkloadError, WorkloadKind, compute_context_token_signal, compute_token_signal,
-    summarize_signal_window, write_gguf_from_parts, write_gguf_from_parts_consuming, write_gguf_metadata_from_parts,
+    Pooling, Runtime, RuntimeError, SessionConfig, SignalError, SystemOneErrorKind, SystemOneSlot, TensorRole, Token,
+    TokenSignal, TranscribeOptions, VocabError, VocabErrorKind, WorkloadError, WorkloadKind,
+    compute_context_token_signal, compute_token_signal, model_supports_causal_readout, summarize_signal_window,
+    system_one_canvas_length, system_one_read, system_one_supported, write_gguf_from_parts,
+    write_gguf_from_parts_consuming, write_gguf_metadata_from_parts,
 };
 
 fn model_path(variable: &str) -> Option<String> {
@@ -571,6 +573,19 @@ fn compute_token_signal_and_window_match_expected_values() {
 fn compute_context_token_signal_rejects_null_pointers_without_crashing() {
     let err = unsafe { compute_context_token_signal(std::ptr::null(), std::ptr::null_mut(), -1) }.unwrap_err();
     assert_eq!(err, SignalError::EmptyLogits);
+}
+
+#[test]
+fn system_one_and_causal_readout_reject_null_pointers_without_crashing() {
+    let expected =
+        if system_one_supported() { SystemOneErrorKind::InvalidArgument } else { SystemOneErrorKind::Unsupported };
+    let canvas_err = unsafe { system_one_canvas_length(std::ptr::null()) }.unwrap_err();
+    assert_eq!(canvas_err.kind, expected);
+    let slot = SystemOneSlot { canvas_position: 0, label_token_offset: 0, label_token_count: 1 };
+    let read_err = unsafe { system_one_read(std::ptr::null_mut(), std::ptr::null_mut(), 0, &[1], &[2], &[3], &[slot]) }
+        .unwrap_err();
+    assert_eq!(read_err.kind, expected);
+    assert!(!unsafe { model_supports_causal_readout(std::ptr::null()) });
 }
 
 // ---- Model package ----

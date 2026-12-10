@@ -5,10 +5,9 @@ use skippy::TensorRole;
 use skippy_ffi::{
     ACTIVATION_MAX_PARTS, ActivationBoundaryDesc as RawActivationBoundaryDesc,
     ActivationDesc as RawActivationDesc, ActivationPartDesc as RawActivationPartDesc,
-    GenerationSignalWindow as RawGenerationSignalWindow,
     KvPageComponentDesc as RawKvPageComponentDesc, KvPageDesc as RawKvPageDesc,
     LogitBias as RawLogitBias, MAX_DRY_SEQUENCE_BREAKER_BYTES, MAX_DRY_SEQUENCE_BREAKERS,
-    MAX_SAMPLERS, SamplingConfig as RawSamplingConfig, TokenSignal as RawTokenSignal,
+    MAX_SAMPLERS, SamplingConfig as RawSamplingConfig,
 };
 
 pub const MAX_LOGIT_BIAS: usize = 256;
@@ -588,8 +587,8 @@ impl From<&skippy_ffi::TokenLogprobs> for TokenLogprobs {
     }
 }
 
-impl From<RawTokenSignal> for TokenSignal {
-    fn from(raw: RawTokenSignal) -> Self {
+impl From<skippy::TokenSignal> for TokenSignal {
+    fn from(raw: skippy::TokenSignal) -> Self {
         Self {
             entropy: raw.entropy,
             top_logprob: raw.top_logprob,
@@ -612,8 +611,8 @@ pub struct GenerationSignalWindow {
     pub repetition_count: u32,
 }
 
-impl From<RawGenerationSignalWindow> for GenerationSignalWindow {
-    fn from(raw: RawGenerationSignalWindow) -> Self {
+impl From<skippy::GenerationSignalWindow> for GenerationSignalWindow {
+    fn from(raw: skippy::GenerationSignalWindow) -> Self {
         Self {
             token_count: raw.token_count,
             mean_entropy: raw.mean_entropy,

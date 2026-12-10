@@ -123,6 +123,8 @@ struct StageModelInner {
     raw: *mut RawModel,
     source_gguf: Option<PathBuf>,
     terminal_stage: bool,
+    lane_count: u32,
+    has_stage_plan: bool,
     capability: Option<LoadedModelCapability>,
     /// External DFlash draft that borrows this model's context. Freed before
     /// the native model.
@@ -193,6 +195,8 @@ impl StageModel {
                 raw: std::ptr::null_mut(),
                 source_gguf: None,
                 terminal_stage: true,
+                lane_count: 1,
+                has_stage_plan: false,
                 capability: None,
                 dflash: None,
                 dflash_capture: None,
@@ -296,7 +300,7 @@ impl StageModel {
     /// A loaded causal graph can read next-token scores without sampling.
     /// This is independent of whether this worker owns the terminal head.
     pub fn supports_causal_readout(&self) -> bool {
-        unsafe { skippy_ffi::skippy_model_supports_causal_readout(self.inner.raw) }
+        self.inner.supports_causal_readout()
     }
 
     fn from_opened_raw(
@@ -316,6 +320,8 @@ impl StageModel {
                 raw,
                 source_gguf,
                 terminal_stage: config.is_terminal_stage(),
+                lane_count: config.lane_count.max(1),
+                has_stage_plan: config.has_stage_plan(),
                 capability,
                 dflash: None,
                 dflash_capture: None,
@@ -617,13 +623,19 @@ impl StageModel {
         if raw.is_null() {
             return Err(anyhow!("skippy_session_create returned a null handle"));
         }
+        let model_raw: *const skippy_ffi::Opaque =
+            unsafe { skippy_ffi::skippy_model_llama_model(self.inner.raw) }.cast();
         let mut session = StageSession {
             raw,
+            model_raw,
             token_count: 0,
+            borrowed_prefix_tokens: None,
             terminal_stage: self.inner.terminal_stage,
             batched_activation_exports: self.supports_batched_activation_exports(),
             dflash: None,
             dflash_split: None,
+            signal_history: Vec::new(),
+            token_history: Vec::new(),
         };
         self.link_session_dflash(&mut session)?;
         Ok(session)
@@ -652,13 +664,19 @@ impl StageModel {
                 "skippy_session_create_from_resident_prefix returned a null handle"
             ));
         }
+        let model_raw: *const skippy_ffi::Opaque =
+            unsafe { skippy_ffi::skippy_model_llama_model(self.inner.raw) }.cast();
         let mut session = StageSession {
             raw,
+            model_raw,
             token_count: u64::try_from(token_ids.len()).context("token count exceeds u64")?,
+            borrowed_prefix_tokens: Some(token_ids.len()),
             terminal_stage: self.inner.terminal_stage,
             batched_activation_exports: self.supports_batched_activation_exports(),
             dflash: None,
             dflash_split: None,
+            signal_history: Vec::new(),
+            token_history: token_ids.to_vec(),
         };
         self.link_session_dflash(&mut session)?;
         Ok(session)
@@ -717,10 +735,16 @@ impl StageModel {
         canvas_tokens: &[i32],
         slots: &[SystemOneReadSlot],
     ) -> Result<Vec<Vec<f32>>> {
-        if skippy_ffi::try_abi_features()
-            .is_none_or(|features| features & skippy_ffi::FEATURE_SYSTEM_ONE == 0)
-        {
-            return Err(anyhow!("native runtime does not support System One reads"));
+        if self.inner.raw.is_null() {
+            return Err(anyhow!("model handle does not resolve"));
+        }
+        if self.inner.has_stage_plan {
+            return Err(anyhow!("system-one reads require a complete unsplit model"));
+        }
+        if self.inner.lane_count != 1 {
+            return Err(anyhow!(
+                "system-one reads currently require exactly one runtime execution lane"
+            ));
         }
 
         let label_count = slots
@@ -734,38 +758,36 @@ impl StageModel {
         for slot in slots {
             let label_token_offset = labels.len();
             labels.extend_from_slice(&slot.label_token_ids);
-            raw_slots.push(skippy_ffi::SystemOneSlot {
+            raw_slots.push(skippy::SystemOneSlot {
                 canvas_position: slot.canvas_position,
                 label_token_offset,
                 label_token_count: slot.label_token_ids.len(),
             });
         }
 
-        let mut probabilities = vec![0.0_f32; labels.len()];
-        let mut output_count = 0usize;
-        let mut error = ptr::null_mut();
-        let status = unsafe {
-            native_call!(skippy_system_one_read(
-                self.inner.raw,
-                prompt_tokens.as_ptr(),
-                prompt_tokens.len(),
-                canvas_tokens.as_ptr(),
-                canvas_tokens.len(),
-                labels.as_ptr(),
-                labels.len(),
-                raw_slots.as_ptr(),
-                raw_slots.len(),
-                probabilities.as_mut_ptr(),
-                probabilities.len(),
-                &mut output_count,
-                &mut error,
-            ))
-        };
-        ensure_ok(status, error)?;
-        if output_count != probabilities.len() {
+        let session = self.create_session()?;
+        let seq_id = session.native_sequence_id()?;
+        let llama_model =
+            unsafe { skippy_ffi::skippy_model_llama_model(self.inner.raw) }.cast_mut();
+        let ctx: *mut skippy_ffi::Opaque =
+            unsafe { skippy_ffi::skippy_session_llama_context(session.raw) }.cast();
+        let probabilities = unsafe {
+            skippy::system_one_read(
+                llama_model.cast(),
+                ctx.cast(),
+                seq_id,
+                prompt_tokens,
+                canvas_tokens,
+                &labels,
+                &raw_slots,
+            )
+        }
+        .map_err(|err| anyhow!("{err}"))?;
+        if probabilities.len() != labels.len() {
             return Err(anyhow!(
-                "native System One read returned {output_count} probabilities for {} labels",
-                probabilities.len()
+                "native System One read returned {} probabilities for {} labels",
+                probabilities.len(),
+                labels.len()
             ));
         }
 
@@ -783,22 +805,13 @@ impl StageModel {
 
     /// Returns the fixed answer-canvas length encoded by a DiffusionGemma model.
     pub fn system_one_canvas_length(&self) -> Result<usize> {
-        if skippy_ffi::try_abi_features()
-            .is_none_or(|features| features & skippy_ffi::FEATURE_SYSTEM_ONE == 0)
-        {
-            return Err(anyhow!("native runtime does not support System One reads"));
+        if self.inner.raw.is_null() {
+            return Err(anyhow!("model handle does not resolve"));
         }
-
-        let mut canvas_token_count = 0usize;
-        let mut error = ptr::null_mut();
-        let status = unsafe {
-            native_call!(skippy_system_one_canvas_length(
-                self.inner.raw,
-                &mut canvas_token_count,
-                &mut error,
-            ))
-        };
-        ensure_ok(status, error)?;
+        let llama_model: *const skippy_ffi::Opaque =
+            unsafe { skippy_ffi::skippy_model_llama_model(self.inner.raw) }.cast();
+        let canvas_token_count = unsafe { skippy::system_one_canvas_length(llama_model.cast()) }
+            .map_err(|err| anyhow!("{err}"))?;
         if canvas_token_count == 0 {
             return Err(anyhow!(
                 "native System One canvas length must be greater than zero"
@@ -1017,10 +1030,21 @@ fn chat_template_json_result(prompt: Vec<u8>, metadata: Vec<u8>) -> Result<ChatT
     })
 }
 
+impl StageModelInner {
+    fn supports_causal_readout(&self) -> bool {
+        if self.raw.is_null() {
+            return false;
+        }
+        let model: *const skippy_ffi::Opaque =
+            unsafe { skippy_ffi::skippy_model_llama_model(self.raw) }.cast();
+        unsafe { skippy::model_supports_causal_readout(model.cast()) }
+    }
+}
+
 impl StageModelReader {
     /// Whether the immutable loaded model supports causal selected-token scores.
     pub fn supports_causal_readout(&self) -> bool {
-        unsafe { skippy_ffi::skippy_model_supports_causal_readout(self.inner.raw) }
+        self.inner.supports_causal_readout()
     }
 
     pub fn tokenize(&self, text: &str, add_special: bool) -> Result<Vec<i32>> {

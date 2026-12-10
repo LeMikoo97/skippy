@@ -39,7 +39,7 @@ new file mode 100644
 index 0000000000000000000000000000000000000000..85e770881038fddd7094b3132b82d3d0a1bf618e
 --- /dev/null
 +++ b/include/skippy.h
-@@ -0,0 +1,27 @@
+@@ -0,0 +1,26 @@
 +#ifndef SKIPPY_H
 +#define SKIPPY_H
 +
@@ -63,7 +63,6 @@ index 0000000000000000000000000000000000000000..85e770881038fddd7094b3132b82d3d0
 +#include "skippy/execution.h"
 +#include "skippy/state.h"
 +#include "skippy/tokenization.h"
-+#include "skippy/signals.h"
 +#include "skippy/workloads.h"
 +
 +#endif // SKIPPY_H
@@ -144,7 +143,7 @@ new file mode 100644
 index 0000000000000000000000000000000000000000..b9b5259afe44fe588e485a3abeccb8bc58bf0ed8
 --- /dev/null
 +++ b/include/skippy/common.h
-@@ -0,0 +1,146 @@
+@@ -0,0 +1,145 @@
 +#ifndef SKIPPY_COMMON_H
 +#define SKIPPY_COMMON_H
 +
@@ -222,7 +221,6 @@ index 0000000000000000000000000000000000000000..b9b5259afe44fe588e485a3abeccb8bc
 +    SKIPPY_FEATURE_SESSION_TRIM           = 1 << 16,
 +    SKIPPY_FEATURE_STAGE_PLAN             = 1 << 17,
 +    SKIPPY_FEATURE_PACKAGE_PART_LOAD      = 1 << 18,
-+    SKIPPY_FEATURE_GENERATION_SIGNALS     = 1 << 19,
 +    SKIPPY_FEATURE_EXTERNAL_MEDIA_PREFILL = 1 << 20,
 +    SKIPPY_FEATURE_CHAT_TEMPLATE_TOOLS    = 1 << 21,
 +    SKIPPY_FEATURE_CHAT_SAMPLING_GRAMMAR  = 1 << 22,
@@ -1251,65 +1249,6 @@ index 0000000000000000000000000000000000000000..1b42f32c0c68b206273cdb4d992bad24
 +#endif
 +
 +#endif // SKIPPY_SAMPLING_H
-diff --git a/include/skippy/signals.h b/include/skippy/signals.h
-new file mode 100644
-index 0000000000000000000000000000000000000000..c4d3d24d92ab40ccb0f62d1479076bc5fd619183
---- /dev/null
-+++ b/include/skippy/signals.h
-@@ -0,0 +1,53 @@
-+#ifndef SKIPPY_SIGNALS_H
-+#define SKIPPY_SIGNALS_H
-+
-+/**
-+ * @file skippy/signals.h
-+ * @brief Generation uncertainty and repetition signals for routing or policy.
-+ */
-+
-+#include "runtime.h"
-+
-+#ifdef __cplusplus
-+extern "C" {
-+#endif
-+
-+/** @brief Statistics for the most recently sampled token. */
-+struct skippy_token_signal {
-+    float entropy;
-+    float top_logprob;
-+    float second_logprob;
-+    float margin;
-+    int32_t top_token;
-+    int32_t second_token;
-+};
-+
-+/** @brief Aggregated uncertainty and repetition statistics over a token window. */
-+struct skippy_generation_signal_window {
-+    uint32_t token_count;
-+    float mean_entropy;
-+    float max_entropy;
-+    float mean_margin;
-+    float min_margin;
-+    uint32_t high_entropy_count;
-+    uint32_t repetition_count;
-+};
-+
-+/** @brief Returns signal statistics for the most recently sampled token. */
-+LLAMA_API enum skippy_status skippy_session_last_token_signal(
-+        struct skippy_session * session,
-+        struct skippy_token_signal * out_signal,
-+        struct skippy_error ** out_error);
-+
-+/** @brief Computes signal statistics over the requested recent token window. */
-+LLAMA_API enum skippy_status skippy_session_signal_window(
-+        struct skippy_session * session,
-+        uint32_t window_tokens,
-+        struct skippy_generation_signal_window * out_window,
-+        struct skippy_error ** out_error);
-+
-+#ifdef __cplusplus
-+}
-+#endif
-+
-+#endif // SKIPPY_SIGNALS_H
 diff --git a/include/skippy/speculative_decoding.h b/include/skippy/speculative_decoding.h
 new file mode 100644
 index 0000000000000000000000000000000000000000..5b97db776a187154c9cb325b95c491e8c890be95

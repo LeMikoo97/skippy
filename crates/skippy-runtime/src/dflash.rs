@@ -1530,11 +1530,15 @@ impl StageSession {
     pub fn detached_dflash_for_test() -> Self {
         Self {
             raw: ptr::null_mut(),
+            model_raw: ptr::null(),
             token_count: 0,
+            borrowed_prefix_tokens: None,
             terminal_stage: true,
             batched_activation_exports: true,
             dflash: Some(DFlashSessionLink::detached(0)),
             dflash_split: None,
+            signal_history: Vec::new(),
+            token_history: Vec::new(),
         }
     }
 
@@ -1659,11 +1663,15 @@ mod tests {
     fn drafting_session() -> StageSession {
         StageSession {
             raw: ptr::null_mut(),
+            model_raw: ptr::null(),
             token_count: 0,
+            borrowed_prefix_tokens: None,
             terminal_stage: true,
             batched_activation_exports: true,
             dflash: Some(DFlashSessionLink::detached(0)),
             dflash_split: None,
+            signal_history: Vec::new(),
+            token_history: Vec::new(),
         }
     }
 

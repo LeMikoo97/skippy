@@ -112,6 +112,10 @@ struct LayaModelResult;
 struct LayaMemoryResult;
 struct LayaTokenizeResult;
 struct LayaReadResult;
+enum class SystemOneStatus : std::uint8_t;
+struct SystemOneSlot;
+struct SystemOneCanvasLengthResult;
+struct SystemOneReadResult;
 
 #if defined(SKIPPY_SYS_CORE_ONLY)
 struct BorrowedLlamaModel {};
@@ -471,5 +475,19 @@ write_gguf_metadata_from_parts(rust::Slice<const rust::Str> input_paths,
 [[nodiscard]] bool laya_supported() noexcept;
 [[nodiscard]] LayaModelResult laya_model_open(rust::Str path, std::int32_t n_threads,
                                               rust::Str device) noexcept;
+
+// DiffusionGemma system-one reads and causal-readout capability probe over
+// borrowed llama_model/llama_context handles. Returns SystemOneStatus::Unsupported
+// / false in SKIPPY_SYS_CORE_ONLY builds or when optional dynamic symbols are unbound.
+[[nodiscard]] bool system_one_supported() noexcept;
+[[nodiscard]] SystemOneCanvasLengthResult
+system_one_canvas_length(const BorrowedLlamaModel* model) noexcept;
+[[nodiscard]] SystemOneReadResult system_one_read(BorrowedLlamaModel* model,
+                                                  BorrowedLlamaContext* ctx, std::int32_t seq_id,
+                                                  rust::Slice<const std::int32_t> prompt_tokens,
+                                                  rust::Slice<const std::int32_t> canvas_tokens,
+                                                  rust::Slice<const std::int32_t> label_token_ids,
+                                                  rust::Slice<const SystemOneSlot> slots) noexcept;
+[[nodiscard]] bool model_supports_causal_readout(const BorrowedLlamaModel* model) noexcept;
 
 } // namespace skippy::ffi

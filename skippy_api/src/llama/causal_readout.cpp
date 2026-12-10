@@ -42,8 +42,14 @@ struct ErrorSlot {
 
 } // namespace
 
+// NOLINTNEXTLINE(skippy-no-raw-pointer): borrowed non-owning llama_model pointer from FFI caller
+bool supports_causal_readout(const llama_model* model) noexcept {
+    return model != nullptr && llama_model_has_decoder(model) && !llama_model_has_encoder(model) &&
+           llama_model_has_causal_attn(model) && !llama_model_is_diffusion(model);
+}
+
 bool supports_causal_readout(const StagedModel& model) noexcept {
-    return skippy_model_supports_causal_readout(model.native());
+    return supports_causal_readout(skippy_model_llama_model(model.native()));
 }
 
 std::expected<void, ReadoutFailure> read_selected_log_probs(StagedSession& session,

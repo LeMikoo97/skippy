@@ -16,17 +16,27 @@ Readouts do not invoke samplers or advance generation history.
  create mode 100644 src/skippy/selected_logits.h
  create mode 100644 src/skippy/tests/selected_logits.cpp
 
+diff --git a/include/llama.h b/include/llama.h
+--- a/include/llama.h
++++ b/include/llama.h
+@@ -681,6 +681,9 @@ extern "C" {
+     // Returns true if the model contains a decoder that requires llama_decode() call
+     LLAMA_API bool llama_model_has_decoder(const struct llama_model * model);
+ 
++    // Returns true if the model uses causal attention
++    LLAMA_API bool llama_model_has_causal_attn(const struct llama_model * model);
++
+     // For encoder-decoder models, this function returns id of the token that must be provided
+     // to the decoder to start generating output sequence. For other models, it returns -1.
+     LLAMA_API llama_token llama_model_decoder_start_token(const struct llama_model * model);
 diff --git a/include/skippy/execution.h b/include/skippy/execution.h
 index 7098677d8bf27a333c7438dc4895d1859fc8eab4..bf9fb497cfc4a9c78d9e6f7af065cf8ca0303641 100644
 --- a/include/skippy/execution.h
 +++ b/include/skippy/execution.h
-@@ -15,6 +15,23 @@
+@@ -15,6 +15,20 @@
  extern "C" {
  #endif
  
-+/** @brief Whether the loaded graph supports causal next-token score reads. */
-+LLAMA_API bool skippy_model_supports_causal_readout(const struct skippy_model * model);
-+
 +/**
 + * @brief A bounded, unsampled read of selected final-row token log probabilities.
 + *
@@ -44,7 +54,7 @@ index 7098677d8bf27a333c7438dc4895d1859fc8eab4..bf9fb497cfc4a9c78d9e6f7af065cf8c
  /** @brief Prefills tokens and emits a raw activation payload for the next stage. */
  LLAMA_API enum skippy_status skippy_prefill_chunk(
          struct skippy_session * session,
-@@ -79,6 +96,8 @@ struct skippy_iteration_request {
+@@ -79,6 +93,8 @@ struct skippy_iteration_request {
          const struct skippy_activation_desc * input_desc;
          const void * input_payload;
          bool sample_last;
@@ -68,6 +78,20 @@ index edd4a7a180072c765e56b7fb402f7bc0ee535d21..01fe7593592853dd7a9163028caaebea
      add_executable(skippy-hardware-application-probe
          skippy/tests/hardware_application_probe.cpp)
      target_include_directories(skippy-hardware-application-probe PRIVATE .)
+diff --git a/src/llama-model.cpp b/src/llama-model.cpp
+--- a/src/llama-model.cpp
++++ b/src/llama-model.cpp
+@@ -4224,6 +4224,10 @@ bool llama_model_has_decoder(const llama_model * model) {
+         default:                 return true;
+     }
+ }
++
++bool llama_model_has_causal_attn(const llama_model * model) {
++    return model != nullptr && model->hparams.causal_attn;
++}
+ 
+ llama_token llama_model_decoder_start_token(const llama_model * model) {
+     return model->hparams.dec_start_token_id;
 diff --git a/src/skippy/execution-batch.cpp b/src/skippy/execution-batch.cpp
 index 2b9593e0cfc957c583a5c4c9d2679f8ab4c70d9a..86ea1ed55749ec66d964197a68eaa1437e53a4e8 100644
 --- a/src/skippy/execution-batch.cpp
@@ -80,16 +104,18 @@ index 2b9593e0cfc957c583a5c4c9d2679f8ab4c70d9a..86ea1ed55749ec66d964197a68eaa143
  
  #include "llama-arch.h"
  #include "llama-context.h"
-@@ -235,6 +236,12 @@ static enum skippy_status skippy_copy_batched_exports(
+@@ -234,8 +234,14 @@ static enum skippy_status skippy_copy_batched_exports(
+     return SKIPPY_STATUS_OK;
+ }
  
- extern "C" {
- 
-+bool skippy_model_supports_causal_readout(const struct skippy_model * model) {
++static bool model_supports_causal_readout(const struct skippy_model * model) {
 +    return model != nullptr && model->model != nullptr &&
 +            llama_model_has_decoder(model->model) && !llama_model_has_encoder(model->model) &&
-+            model->model->hparams.causal_attn && !llama_model_is_diffusion(model->model);
++            llama_model_has_causal_attn(model->model) && !llama_model_is_diffusion(model->model);
 +}
 +
+ extern "C" {
+ 
  enum skippy_status skippy_iteration_batch_sampled(
          const struct skippy_iteration_request * requests,
          size_t request_count,
@@ -99,7 +125,7 @@ index 2b9593e0cfc957c583a5c4c9d2679f8ab4c70d9a..86ea1ed55749ec66d964197a68eaa143
          const auto & request = requests[index];
 +        if (request.readout != nullptr) {
 +            const auto & readout = *request.readout;
-+            if (!skippy_model_supports_causal_readout(first->stage_model)) {
++            if (!model_supports_causal_readout(first->stage_model)) {
 +                skippy_set_error(out_error, SKIPPY_STATUS_UNSUPPORTED, "model does not support causal readouts");
 +                return SKIPPY_STATUS_UNSUPPORTED;
 +            }

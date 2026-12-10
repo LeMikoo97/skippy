@@ -34,13 +34,11 @@ diff --git a/include/skippy.h b/include/skippy.h
 index 466540560f73593e71e301c035165e7541475e03..ab9c53fe2c1bd217145c1a1b58ac907a9097f8a4 100644
 --- a/include/skippy.h
 +++ b/include/skippy.h
-@@ -23,6 +23,7 @@
+@@ -23,4 +23,5 @@
  #include "skippy/state.h"
  #include "skippy/tokenization.h"
- #include "skippy/signals.h"
 +#include "skippy/logprobs.h"
  #include "skippy/workloads.h"
- #include "skippy/system_one.h"
  
 diff --git a/include/skippy/common.h b/include/skippy/common.h
 index 559a8ea1f880c9f291466ebd2a47ad972d2b0586..4a1ec630ad2786ab903772949452727dd2a685d5 100644
@@ -259,10 +257,9 @@ diff --git a/src/skippy/resident_prefix.cpp b/src/skippy/resident_prefix.cpp
 index 69b15d983a5fd20e96f682286fd1fe8c4918cf61..3ea32b2cc7acff9b0744a3827e3f7e8e3d39e39f 100644
 --- a/src/skippy/resident_prefix.cpp
 +++ b/src/skippy/resident_prefix.cpp
-@@ -210,6 +210,7 @@ skippy_status restore_checkpoint(skippy_session * session, int32_t cache_seq_id,
+@@ -210,5 +210,6 @@ skippy_status restore_checkpoint(skippy_session * session, int32_t cache_seq_id,
      session->n_past = static_cast<int32_t>(count);
      session->token_history = std::move(history);
-     session->signal_history.clear();
 +    session->token_logprobs.clear();
      skippy_mtp_clear_session_state(session);
      skippy_clear_verify_windows(session);
@@ -271,10 +268,9 @@ diff --git a/src/skippy/runtime_types.h b/src/skippy/runtime_types.h
 index 69fe501db612cb181f0498836bf3361818062263..c6af6306079e2ec3deb685b181ac82ce4549c626 100644
 --- a/src/skippy/runtime_types.h
 +++ b/src/skippy/runtime_types.h
-@@ -190,6 +190,8 @@ struct skippy_session {
+@@ -189,5 +189,7 @@ struct skippy_session {
      int32_t borrowed_prefix_tokens = 0;
      std::vector<llama_token> token_history;
-     std::vector<skippy_token_signal> signal_history;
 +    // Recorded by sampling with SKIPPY_SAMPLING_FLAG_LOGPROBS until the caller takes them.
 +    std::vector<skippy_token_logprobs> token_logprobs;
      std::vector<llama_pos> prefill_positions;
@@ -336,10 +332,9 @@ diff --git a/src/skippy/sampling_internal.h b/src/skippy/sampling_internal.h
 index 38621b6e923e0b588baa08ee486d9b86f0114d0d..9847f95f0aa6ee724ae0f1c0843d94580b36b811 100644
 --- a/src/skippy/sampling_internal.h
 +++ b/src/skippy/sampling_internal.h
-@@ -18,6 +18,13 @@ struct skippy_session;
+@@ -18,5 +18,12 @@ struct skippy_session;
  
  void skippy_record_tokens(skippy_session * session, const llama_token * token_ids, size_t token_count);
- void skippy_record_signal(skippy_session * session, int32_t logits_index);
 +bool skippy_sampling_wants_logprobs(const skippy_sampling_config * sampling);
 +void skippy_record_token_logprobs(
 +        skippy_session * session,
@@ -354,10 +349,9 @@ diff --git a/src/skippy/session.cpp b/src/skippy/session.cpp
 index 369ce1056cf2fd812440dc22d367ba997917049b..995295ef176e3ff178a3ceb6ac2ab2426b3cebc3 100644
 --- a/src/skippy/session.cpp
 +++ b/src/skippy/session.cpp
-@@ -380,6 +380,7 @@ enum skippy_status skippy_session_reset(
+@@ -377,5 +377,6 @@ enum skippy_status skippy_session_reset(
          session->token_history.clear();
      }
-     session->signal_history.clear();
 +    session->token_logprobs.clear();
      // Keep a reusable backend sampler attached across reset. Detaching it
      // makes the next sampled decode reattach the chain and mark the scheduler
@@ -366,10 +360,9 @@ diff --git a/src/skippy/workloads.cpp b/src/skippy/workloads.cpp
 index d3de66cbe98390974482208af891fa3567967f51..3ca967bf3c519b089f765619ad0e33a816c1ea5f 100644
 --- a/src/skippy/workloads.cpp
 +++ b/src/skippy/workloads.cpp
-@@ -91,6 +91,7 @@ void skippy_prepare_non_chat_workload(skippy_session * session) {
+@@ -91,5 +91,6 @@ void skippy_prepare_non_chat_workload(skippy_session * session) {
      session->n_past = 0;
      session->token_history.clear();
-     session->signal_history.clear();
 +    session->token_logprobs.clear();
  }
  

@@ -360,6 +360,7 @@ impl StageSession {
             ))
         };
         ensure_ok(status, error)?;
+        self.signal_history.clear();
         // Imported target state has no matching draft features.
         self.dflash_after_replace();
         Ok(())
@@ -433,6 +434,7 @@ impl StageSession {
             ))
         };
         ensure_ok(status, error)?;
+        self.signal_history.clear();
         // Imported target state has no matching draft features.
         self.dflash_after_replace();
         Ok(())
@@ -448,6 +450,7 @@ impl StageSession {
         self.import_full_state(layer_start, layer_end, input)?;
         let native_position = self.native_position()?;
         self.token_count = native_position;
+        self.truncate_histories(native_position);
         validate_imported_full_state_position(token_count, native_position)?;
         Ok(())
     }
@@ -559,9 +562,11 @@ impl StageSession {
             ))
         };
         ensure_ok(status, error)?;
-        self.token_count = self
+        let updated = self
             .token_count
             .max(desc.token_start.saturating_add(desc.token_count));
+        self.token_count = updated;
+        self.truncate_histories(updated);
         // Imported target state has no matching draft features.
         self.dflash_after_replace();
         Ok(())
@@ -591,9 +596,11 @@ impl StageSession {
             ))
         };
         ensure_ok(status, error)?;
-        self.token_count = self
+        let updated = self
             .token_count
             .max(desc.token_start.saturating_add(desc.token_count));
+        self.token_count = updated;
+        self.truncate_histories(updated);
         // Imported target state has no matching draft features.
         self.dflash_after_replace();
         Ok(())
@@ -646,10 +653,12 @@ impl StageSession {
         };
         if let Err(error) = ensure_ok(status, error) {
             if !self.raw.is_null() && apply_recurrent_import_error(status, &mut self.token_count) {
+                self.clear_histories();
                 self.dflash_after_replace();
             }
             return Err(error);
         }
+        self.signal_history.clear();
         // Imported target state has no matching draft features.
         self.dflash_after_replace();
         Ok(())
@@ -706,10 +715,18 @@ impl StageSession {
             if !self.raw.is_null() {
                 let position = self.native_position();
                 sync_token_count_after_checkpoint_error(&mut self.token_count, position);
+                if self.token_count == 0 {
+                    self.clear_histories();
+                }
             }
             return Err(error);
         }
         self.token_count = token_count;
+        self.signal_history.clear();
+        self.token_history.clear();
+        if !tokens.is_empty() {
+            self.token_history.extend_from_slice(tokens);
+        }
         // Imported target state has no matching draft features.
         self.dflash_after_replace();
         Ok(())
@@ -909,11 +926,15 @@ mod tests {
     fn import_checkpoint_into_occupied_session_preserves_token_count() {
         let mut session = crate::session::StageSession {
             raw: std::ptr::null_mut(),
+            model_raw: std::ptr::null(),
             token_count: 11,
+            borrowed_prefix_tokens: None,
             terminal_stage: true,
             batched_activation_exports: true,
             dflash: None,
             dflash_split: None,
+            signal_history: Vec::new(),
+            token_history: Vec::new(),
         };
         let parts = CheckpointParts::fit(CheckpointShape::Recurrent, None, b"state")
             .expect("valid recurrent checkpoint parts");

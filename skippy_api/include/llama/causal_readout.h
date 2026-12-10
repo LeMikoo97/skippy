@@ -33,6 +33,8 @@ struct ReadoutFailure {
 /// (decoder-only, causal attention, not a diffusion model). A model that
 /// fails this never accepted a readout; gating on it avoids treating a
 /// missing capability as a runtime error.
+// NOLINTNEXTLINE(skippy-no-raw-pointer): borrowed non-owning llama_model pointer from FFI caller
+[[nodiscard]] bool supports_causal_readout(const llama_model* model) noexcept;
 [[nodiscard]] bool supports_causal_readout(const StagedModel& model) noexcept;
 
 /// Writes `selected.size()` log probabilities into `out_scores`.

@@ -62,35 +62,3 @@ impl Default for NativeMtpDraft {
         }
     }
 }
-
-pub type TokenSignal = bindings::skippy::skippy_token_signal;
-pub type GenerationSignalWindow = bindings::skippy::skippy_generation_signal_window;
-
-#[allow(clippy::derivable_impls)]
-impl Default for TokenSignal {
-    fn default() -> Self {
-        Self {
-            entropy: 0.0,
-            top_logprob: 0.0,
-            second_logprob: 0.0,
-            margin: 0.0,
-            top_token: 0,
-            second_token: 0,
-        }
-    }
-}
-
-#[allow(clippy::derivable_impls)]
-impl Default for GenerationSignalWindow {
-    fn default() -> Self {
-        Self {
-            token_count: 0,
-            mean_entropy: 0.0,
-            max_entropy: 0.0,
-            mean_margin: 0.0,
-            min_margin: 0.0,
-            high_entropy_count: 0,
-            repetition_count: 0,
-        }
-    }
-}

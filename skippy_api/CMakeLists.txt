@@ -183,6 +183,7 @@ if(SKIPPY_BUILD_LLAMA)
     src/llama/laya.cpp
     src/llama/model_package.cpp
     src/llama/signals.cpp
+    src/llama/system_one.cpp
     src/llama/vocab.cpp
     )
   add_library(Skippy::Llama ALIAS skippy_llama)

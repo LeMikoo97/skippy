@@ -67,10 +67,9 @@ diff --git a/src/CMakeLists.txt b/src/CMakeLists.txt
 index dbca73463a16430610f47f4d0cbdec559c422677..bbc410e57f083d1358534a2e0aee597be5b6743c 100644
 --- a/src/CMakeLists.txt
 +++ b/src/CMakeLists.txt
-@@ -99,6 +99,7 @@ add_library(llama
+@@ -98,5 +98,6 @@ add_library(llama
              skippy/tokenization.cpp
              skippy/events.cpp
-             skippy/system_one.cpp
 +            ../tools/laya/laya.cpp
              unicode.h
              ${LLAMA_MODELS_SOURCES}

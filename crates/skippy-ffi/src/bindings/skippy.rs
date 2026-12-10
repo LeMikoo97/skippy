@@ -79,7 +79,6 @@ pub enum skippy_feature {
     SessionTrim = 65536,
     StagePlan = 131072,
     PackagePartLoad = 262144,
-    GenerationSignals = 524288,
     ExternalMediaPrefill = 1048576,
     ChatTemplateTools = 2097152,
     ChatSamplingGrammar = 4194304,
@@ -1030,10 +1029,6 @@ pub struct skippy_native_mtp_draft {
     pub token_ids: [llama_token; 8usize],
     pub proposal_compute_us: i64,
 }
-unsafe extern "C" {
-    #[doc = " @brief Whether the loaded graph supports causal next-token score reads."]
-    pub fn skippy_model_supports_causal_readout(model: *const skippy_model) -> bool;
-}
 #[doc = " @brief A bounded, unsampled read of selected final-row token log probabilities.\n\n Values use the full, unmodified vocabulary distribution, before temperature,\n penalties or grammar. The caller owns both arrays for the entire iteration.\n Only terminal stages write scores; intermediate stages forward activations.\n This read never samples a token or changes sampler history."]
 #[repr(C)]
 #[derive(Debug, Copy, Clone, PartialEq)]
@@ -1684,46 +1679,6 @@ unsafe extern "C" {
         out_error: *mut *mut skippy_error,
     ) -> skippy_status;
 }
-#[doc = " @brief Statistics for the most recently sampled token."]
-#[repr(C)]
-#[derive(Debug, Copy, Clone, PartialEq)]
-pub struct skippy_token_signal {
-    pub entropy: f32,
-    pub top_logprob: f32,
-    pub second_logprob: f32,
-    pub margin: f32,
-    pub top_token: i32,
-    pub second_token: i32,
-}
-#[doc = " @brief Aggregated uncertainty and repetition statistics over a token window."]
-#[repr(C)]
-#[derive(Debug, Copy, Clone, PartialEq)]
-pub struct skippy_generation_signal_window {
-    pub token_count: u32,
-    pub mean_entropy: f32,
-    pub max_entropy: f32,
-    pub mean_margin: f32,
-    pub min_margin: f32,
-    pub high_entropy_count: u32,
-    pub repetition_count: u32,
-}
-unsafe extern "C" {
-    #[doc = " @brief Returns signal statistics for the most recently sampled token."]
-    pub fn skippy_session_last_token_signal(
-        session: *mut skippy_session,
-        out_signal: *mut skippy_token_signal,
-        out_error: *mut *mut skippy_error,
-    ) -> skippy_status;
-}
-unsafe extern "C" {
-    #[doc = " @brief Computes signal statistics over the requested recent token window."]
-    pub fn skippy_session_signal_window(
-        session: *mut skippy_session,
-        window_tokens: u32,
-        out_window: *mut skippy_generation_signal_window,
-        out_error: *mut *mut skippy_error,
-    ) -> skippy_status;
-}
 #[doc = " @brief One candidate token and its log-probability."]
 #[repr(C)]
 #[derive(Debug, Copy, Clone, PartialEq)]
@@ -2278,40 +2233,6 @@ unsafe extern "C" {
         out_error: *mut *mut skippy_error,
     ) -> skippy_status;
 }
-#[doc = " Describes one answer slot in a diffusion canvas.\n\n `canvas_position` is zero-based. The label token IDs for this slot occupy\n `[label_token_offset, label_token_offset + label_token_count)` in the\n request's flattened label-token array."]
-#[repr(C)]
-#[derive(Debug, Copy, Clone, PartialEq)]
-pub struct skippy_system_one_slot {
-    pub canvas_position: u32,
-    pub label_token_offset: usize,
-    pub label_token_count: usize,
-}
-unsafe extern "C" {
-    #[doc = " @brief Returns the fixed answer-canvas length encoded by a DiffusionGemma model.\n\n Callers use this value to size and pad the canvas supplied to\n `skippy_system_one_read`."]
-    pub fn skippy_system_one_canvas_length(
-        model: *mut skippy_model,
-        out_canvas_token_count: *mut usize,
-        out_error: *mut *mut skippy_error,
-    ) -> skippy_status;
-}
-unsafe extern "C" {
-    #[doc = " @brief Scores structured labels with one DiffusionGemma read.\n\n Runs a single zero-self-conditioning DiffusionGemma read and returns a\n probability distribution over each slot's declared label tokens.\n\n Output probabilities use the same flattened layout as `label_token_ids`.\n The model must be a complete, unsplit DiffusionGemma model with one runtime\n execution lane. The canvas length must match `diffusion.canvas_length` in\n the GGUF metadata."]
-    pub fn skippy_system_one_read(
-        model: *mut skippy_model,
-        prompt_tokens: *const llama_token,
-        prompt_token_count: usize,
-        canvas_tokens: *const llama_token,
-        canvas_token_count: usize,
-        label_token_ids: *const llama_token,
-        label_token_count: usize,
-        slots: *const skippy_system_one_slot,
-        slot_count: usize,
-        out_probabilities: *mut f32,
-        output_capacity: usize,
-        out_output_count: *mut usize,
-        out_error: *mut *mut skippy_error,
-    ) -> skippy_status;
-}
 pub const skippy_ffi_bridge_feature_runtime_event_reporter: u64 = 2147483648;
 pub const skippy_ffi_bridge_feature_model_load_events_v2: u64 = 4294967296;
 pub const skippy_ffi_bridge_feature_kv_events: u64 = 8589934592;
@@ -2319,7 +2240,6 @@ pub const skippy_ffi_bridge_feature_device_events: u64 = 17179869184;
 pub const skippy_ffi_bridge_feature_diagnostic_events: u64 = 34359738368;
 pub const skippy_ffi_bridge_feature_unload_events: u64 = 68719476736;
 pub const skippy_ffi_bridge_feature_non_chat_workloads: u64 = 137438953472;
-pub const skippy_ffi_bridge_feature_system_one: u64 = 274877906944;
 pub const skippy_ffi_bridge_feature_cachegen_kv_page: u64 = 549755813888;
 pub const skippy_ffi_bridge_feature_native_tracing: u64 = 8796093022208;
 pub const skippy_ffi_bridge_activation_part_optional: u32 = 1;
