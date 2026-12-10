@@ -18,9 +18,10 @@ mod common;
 use common::model_env;
 use skippy::{
     ASR_MAX_SAMPLES, ASR_SAMPLE_RATE, AsrErrorKind, AsrModel, BorrowedWorkloadErrorKind, ModelPackageInfo,
-    PackageErrorKind, PackageTensorInfo, Pooling, Runtime, RuntimeError, SessionConfig, SignalError,
-    SystemOneErrorKind, SystemOneSlot, TensorRole, Token, TokenSignal, TranscribeOptions, VocabError, VocabErrorKind,
-    WorkloadError, WorkloadKind, compute_context_token_signal, compute_token_signal, model_supports_causal_readout,
+    PackageErrorKind, PackageTensorInfo, Pooling, Runtime, RuntimeError, SessionConfig, SignalError, StageLayerRange,
+    StagePlannerConfig, StagePlannerErrorKind, StagePlannerProfile, StagePlannerTensor, SystemOneErrorKind,
+    SystemOneSlot, TensorRole, Token, TokenSignal, TranscribeOptions, VocabError, VocabErrorKind, WorkloadError,
+    WorkloadKind, compute_context_token_signal, compute_token_signal, model_supports_causal_readout, plan_gguf_stages,
     summarize_signal_window, system_one_canvas_length, system_one_read, system_one_supported, write_gguf_from_parts,
     write_gguf_from_parts_consuming, write_gguf_metadata_from_parts,
 };
@@ -833,4 +834,52 @@ fn model_package_writes_metadata_and_materializes_parts_with_consuming() {
     assert!(!part0.exists(), "part-0.gguf should have been unlinked");
     assert!(!part1.exists(), "part-1.gguf should have been unlinked");
     assert_eq!(std::fs::read(&consumed_out).unwrap(), materialized_bytes);
+}
+
+#[test]
+fn plan_gguf_stages_rejects_empty_and_missing_shard_configs_without_crashing() {
+    let range = [StageLayerRange { start: 0, end: 1 }];
+
+    let empty_err = plan_gguf_stages(&StagePlannerConfig::default(), &range, true).unwrap_err();
+    assert_eq!(empty_err.kind, StagePlannerErrorKind::Rejected);
+    assert!(!empty_err.message.is_empty());
+
+    let missing_shard_config = StagePlannerConfig {
+        package_id: "sha256:0000000000000000000000000000000000000000000000000000000000000000".to_owned(),
+        shard_paths: vec!["/nonexistent/missing-stage-shard.gguf".to_owned()],
+        tensors: vec![StagePlannerTensor {
+            tensor_id: "token_embd.weight".to_owned(),
+            native_name: "token_embd.weight".to_owned(),
+            ggml_type: 0,
+            dimensions: vec![4, 2],
+            split_no: 0,
+            data_offset: 0,
+            stored_length: 32,
+        }],
+        profiles: vec![StagePlannerProfile {
+            profile_id: "decode".to_owned(),
+            n_tokens: 1,
+            n_sequences: 1,
+            n_outputs: 1,
+            n_recurrent_rollback_sequences: 0,
+        }],
+        graph_configuration_id: "test-graph-config".to_owned(),
+        backend_id: "cpu".to_owned(),
+    };
+    let missing_err = plan_gguf_stages(&missing_shard_config, &range, true).unwrap_err();
+    assert!(
+        matches!(missing_err.kind, StagePlannerErrorKind::BackendFailed | StagePlannerErrorKind::Rejected),
+        "unexpected error: {missing_err:?}"
+    );
+    assert!(!missing_err.message.is_empty());
+
+    let mut bad_rank = missing_shard_config.clone();
+    bad_rank.tensors[0].dimensions = vec![1, 2, 3, 4, 5];
+    let rank_err = plan_gguf_stages(&bad_rank, &range, false).unwrap_err();
+    assert_eq!(rank_err.kind, StagePlannerErrorKind::Rejected);
+    assert!(!rank_err.message.is_empty());
+
+    let empty_ranges_err = plan_gguf_stages(&missing_shard_config, &[], true).unwrap_err();
+    assert_eq!(empty_ranges_err.kind, StagePlannerErrorKind::Rejected);
+    assert!(!empty_ranges_err.message.is_empty());
 }

@@ -122,6 +122,14 @@ struct BorrowedWorkloadInfoResult;
 struct BorrowedEmbedResult;
 struct BorrowedRerankResult;
 struct BorrowedEncodeResult;
+struct StagePlannerTensorInput;
+struct StagePlannerProfileInput;
+struct StagePlannerConfigInput;
+struct StageLayerRange;
+struct StageValueBinding;
+struct StageProfileFrontier;
+struct RealizedStagePlanRecord;
+struct StagePlanBatchResult;
 
 #if defined(SKIPPY_SYS_CORE_ONLY)
 struct BorrowedLlamaModel {};
@@ -514,5 +522,11 @@ borrowed_session_rerank(const BorrowedLlamaModel* model, BorrowedLlamaContext* c
 borrowed_session_encode_prompt(const BorrowedLlamaModel* model, BorrowedLlamaContext* ctx,
                                bool has_classifier_head,
                                rust::Slice<const std::int32_t> tokens) noexcept;
+// Plans GGUF layer ranges synchronously via skippy::llama::StagePlanner and
+// materializes each stage plan's resident tensors, execution contract, and
+// per-profile activation frontiers. Returns ok=false in SKIPPY_SYS_CORE_ONLY.
+[[nodiscard]] StagePlanBatchResult plan_gguf_stages(const StagePlannerConfigInput& config,
+                                                    rust::Slice<const StageLayerRange> ranges,
+                                                    bool validate_chain) noexcept;
 
 } // namespace skippy::ffi

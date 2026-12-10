@@ -2146,6 +2146,79 @@ impl std::fmt::Display for BorrowedWorkloadError {
     }
 }
 
+pub use skippy_sys::{StageLayerRange, StageProfileFrontier, StageValueBinding};
+
+/// Exact package tensor binding passed to [`plan_gguf_stages`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
+pub struct StagePlannerTensor {
+    pub tensor_id: String,
+    pub native_name: String,
+    pub ggml_type: i32,
+    pub dimensions: Vec<i64>,
+    pub split_no: u32,
+    pub data_offset: u64,
+    pub stored_length: u64,
+}
+
+/// Guarded execution profile requested from [`plan_gguf_stages`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
+pub struct StagePlannerProfile {
+    pub profile_id: String,
+    pub n_tokens: u32,
+    pub n_sequences: u32,
+    pub n_outputs: u32,
+    pub n_recurrent_rollback_sequences: u32,
+}
+
+/// Metadata-only GGUF stage planner configuration passed to [`plan_gguf_stages`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
+pub struct StagePlannerConfig {
+    pub package_id: String,
+    pub shard_paths: Vec<String>,
+    pub tensors: Vec<StagePlannerTensor>,
+    pub profiles: Vec<StagePlannerProfile>,
+    pub graph_configuration_id: String,
+    pub backend_id: String,
+}
+
+/// Materialized plan for one layer range returned by [`plan_gguf_stages`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
+pub struct RealizedStagePlan {
+    pub layer_start: i32,
+    pub layer_end: i32,
+    pub resident_tensor_names: Vec<String>,
+    pub execution_contract: String,
+    pub profiles: Vec<StageProfileFrontier>,
+}
+
+/// Why a synchronous GGUF stage planning call failed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, thiserror::Error)]
+pub enum StagePlannerErrorKind {
+    #[error("stage planning requires the native llama backend")]
+    Unsupported,
+    #[error("stage planning request was rejected")]
+    Rejected,
+    #[error("native stage planner backend failed")]
+    BackendFailed,
+    #[error("native stage planner allocation failed")]
+    AllocationFailed,
+    #[error("native stage planner failed unexpectedly")]
+    Internal,
+}
+
+/// A failed synchronous GGUF stage planning call: the kind and native reason when present.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct StagePlannerError {
+    pub kind: StagePlannerErrorKind,
+    pub message: String,
+}
+
+impl std::fmt::Display for StagePlannerError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if self.message.is_empty() { self.kind.fmt(formatter) } else { formatter.write_str(&self.message) }
+    }
+}
+
 impl std::error::Error for BorrowedWorkloadError {}
 
 fn borrowed_workload_result(status: sys::BorrowedWorkloadStatus, message: &str) -> Result<(), BorrowedWorkloadError> {
@@ -2271,6 +2344,75 @@ pub unsafe fn borrowed_session_encode_prompt(
     };
     borrowed_workload_result(result.status, &result.error)?;
     Ok(result.decoder_start)
+}
+
+impl std::error::Error for StagePlannerError {}
+
+fn stage_planner_result(ok: bool, status: i32, message: &str) -> Result<(), StagePlannerError> {
+    if ok && status == 0 {
+        return Ok(());
+    }
+    let kind = match status {
+        1 => StagePlannerErrorKind::Unsupported,
+        2 => StagePlannerErrorKind::Rejected,
+        3 => StagePlannerErrorKind::BackendFailed,
+        4 => StagePlannerErrorKind::AllocationFailed,
+        _ => StagePlannerErrorKind::Internal,
+    };
+    Err(StagePlannerError { kind, message: message.to_owned() })
+}
+
+/// Creates a metadata-only native `StagePlanner`, realizes `ranges`, optionally
+/// validates the resulting chain, and returns each stage's resident tensor
+/// names, execution contract, and per-profile activation frontier.
+pub fn plan_gguf_stages(
+    config: &StagePlannerConfig,
+    ranges: &[StageLayerRange],
+    validate_chain: bool,
+) -> Result<Vec<RealizedStagePlan>, StagePlannerError> {
+    let sys_config = sys::StagePlannerConfigInput {
+        package_id: config.package_id.clone(),
+        shard_paths: config.shard_paths.clone(),
+        tensors: config
+            .tensors
+            .iter()
+            .map(|tensor| sys::StagePlannerTensorInput {
+                tensor_id: tensor.tensor_id.clone(),
+                native_name: tensor.native_name.clone(),
+                ggml_type: tensor.ggml_type,
+                dimensions: tensor.dimensions.clone(),
+                split_no: tensor.split_no,
+                data_offset: tensor.data_offset,
+                stored_length: tensor.stored_length,
+            })
+            .collect(),
+        profiles: config
+            .profiles
+            .iter()
+            .map(|profile| sys::StagePlannerProfileInput {
+                profile_id: profile.profile_id.clone(),
+                n_tokens: profile.n_tokens,
+                n_sequences: profile.n_sequences,
+                n_outputs: profile.n_outputs,
+                n_recurrent_rollback_sequences: profile.n_recurrent_rollback_sequences,
+            })
+            .collect(),
+        graph_configuration_id: config.graph_configuration_id.clone(),
+        backend_id: config.backend_id.clone(),
+    };
+    let result = sys::plan_gguf_stages(&sys_config, ranges, validate_chain);
+    stage_planner_result(result.ok, result.status, &result.error_message)?;
+    Ok(result
+        .plans
+        .into_iter()
+        .map(|plan| RealizedStagePlan {
+            layer_start: plan.layer_start,
+            layer_end: plan.layer_end,
+            resident_tensor_names: plan.resident_tensor_names,
+            execution_contract: plan.execution_contract,
+            profiles: plan.profiles,
+        })
+        .collect())
 }
 
 #[cfg(test)]
@@ -2721,5 +2863,26 @@ mod tests {
             assert_eq!(err.kind, BorrowedWorkloadErrorKind::InvalidArgument);
             assert!(!err.message.is_empty());
         }
+    }
+
+    #[test]
+    fn stage_planner_status_maps_every_error_kind_and_empty_message_falls_back() {
+        assert_eq!(stage_planner_result(true, 0, ""), Ok(()));
+        for (status, expected) in [
+            (1, StagePlannerErrorKind::Unsupported),
+            (2, StagePlannerErrorKind::Rejected),
+            (3, StagePlannerErrorKind::BackendFailed),
+            (4, StagePlannerErrorKind::AllocationFailed),
+            (99, StagePlannerErrorKind::Internal),
+        ] {
+            let error = stage_planner_result(false, status, "planner failure").unwrap_err();
+            assert_eq!(error.kind, expected);
+            assert_eq!(error.message, "planner failure");
+            assert_eq!(error.to_string(), "planner failure");
+        }
+        assert_eq!(stage_planner_result(false, 0, "").unwrap_err().kind, StagePlannerErrorKind::Internal);
+        assert_eq!(stage_planner_result(true, 2, "").unwrap_err().kind, StagePlannerErrorKind::Rejected);
+        let bare = StagePlannerError { kind: StagePlannerErrorKind::BackendFailed, message: String::new() };
+        assert_eq!(bare.to_string(), "native stage planner backend failed");
     }
 }

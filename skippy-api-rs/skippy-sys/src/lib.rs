@@ -811,6 +811,80 @@ pub mod ffi {
         error: String,
     }
 
+    /// Exact package tensor descriptor passed to [`plan_gguf_stages`].
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    struct StagePlannerTensorInput {
+        tensor_id: String,
+        native_name: String,
+        ggml_type: i32,
+        dimensions: Vec<i64>,
+        split_no: u32,
+        data_offset: u64,
+        stored_length: u64,
+    }
+
+    /// Guarded execution profile requested from [`plan_gguf_stages`].
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    struct StagePlannerProfileInput {
+        profile_id: String,
+        n_tokens: u32,
+        n_sequences: u32,
+        n_outputs: u32,
+        n_recurrent_rollback_sequences: u32,
+    }
+
+    /// Metadata-only GGUF stage planner configuration passed to [`plan_gguf_stages`].
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    struct StagePlannerConfigInput {
+        package_id: String,
+        shard_paths: Vec<String>,
+        tensors: Vec<StagePlannerTensorInput>,
+        profiles: Vec<StagePlannerProfileInput>,
+        graph_configuration_id: String,
+        backend_id: String,
+    }
+
+    /// Half-open layer range `[start, end)` to realize.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+    struct StageLayerRange {
+        start: i32,
+        end: i32,
+    }
+
+    /// Semantic identity and tensor binding of one activation frontier value.
+    #[derive(Debug, Clone, PartialEq, Eq, Hash)]
+    struct StageValueBinding {
+        identity: String,
+        binding: String,
+    }
+
+    /// Activation frontier for one execution profile of a realized stage.
+    #[derive(Debug, Clone, PartialEq, Eq, Hash)]
+    struct StageProfileFrontier {
+        profile_id: String,
+        activation_imports: Vec<StageValueBinding>,
+        activation_exports: Vec<StageValueBinding>,
+    }
+
+    /// One materialized stage plan returned by [`plan_gguf_stages`].
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    struct RealizedStagePlanRecord {
+        layer_start: i32,
+        layer_end: i32,
+        resident_tensor_names: Vec<String>,
+        execution_contract: String,
+        profiles: Vec<StageProfileFrontier>,
+    }
+
+    /// Synchronous batch result returned by [`plan_gguf_stages`].
+    #[derive(Debug, Clone)]
+    struct StagePlanBatchResult {
+        ok: bool,
+        status: i32,
+        error_message: String,
+        plans: Vec<RealizedStagePlanRecord>,
+    }
+
     unsafe extern "C++" {
         include!("skippy-sys/cpp/bridge.h");
 
@@ -1166,6 +1240,13 @@ pub mod ffi {
             has_classifier_head: bool,
             tokens: &[i32],
         ) -> BorrowedEncodeResult;
+        /// Creates a metadata-only native `StagePlanner`, realizes `ranges`,
+        /// optionally validates the resulting chain, and materializes every stage plan.
+        fn plan_gguf_stages(
+            config: &StagePlannerConfigInput,
+            ranges: &[StageLayerRange],
+            validate_chain: bool,
+        ) -> StagePlanBatchResult;
     }
 
     // The cancellation poll `transcribe` calls back into. cxx turns the one

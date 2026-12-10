@@ -81,6 +81,26 @@ template <> struct boundary_status<BorrowedWorkloadStatus> {
 
 namespace {
 
+enum class StagePlanBatchStatus : std::int32_t {
+    Ok = 0,
+    Unsupported = 1,
+    Rejected = 2,
+    BackendFailed = 3,
+    AllocationFailed = 4,
+    InternalError = 5,
+};
+
+} // namespace
+
+template <> struct boundary_status<std::int32_t> {
+    static constexpr std::int32_t allocation =
+        std::to_underlying(StagePlanBatchStatus::AllocationFailed);
+    static constexpr std::int32_t internal =
+        std::to_underlying(StagePlanBatchStatus::InternalError);
+};
+
+namespace {
+
 template <typename Result> struct status_of {
     using type = decltype(Result::status);
 };
@@ -859,6 +879,20 @@ borrowed_session_encode_prompt(const BorrowedLlamaModel* /*model*/, BorrowedLlam
             .status = BorrowedWorkloadStatus::Unsupported,
             .decoder_start = -1,
             .error = rust::String::lossy(kCoreOnly),
+        };
+    });
+}
+
+StagePlanBatchResult plan_gguf_stages(const StagePlannerConfigInput& /*config*/,
+                                      rust::Slice<const StageLayerRange> /*ranges*/,
+                                      bool /*validate_chain*/) noexcept {
+    return guarded<StagePlanBatchResult>([] {
+        return StagePlanBatchResult{
+            .ok = false,
+            .status = std::to_underlying(StagePlanBatchStatus::Unsupported),
+            .error_message =
+                rust::String::lossy("stage planning requires the native llama backend"),
+            .plans = {},
         };
     });
 }
@@ -2674,6 +2708,208 @@ borrowed_session_encode_prompt(const BorrowedLlamaModel* model, BorrowedLlamaCon
             .decoder_start = std::to_underlying(*start),
             .error = {},
         };
+    });
+}
+
+namespace {
+
+constexpr StagePlanBatchStatus to_stage_plan_status(skippy::PlanError error) noexcept {
+    switch (error) {
+    case skippy::PlanError::BackendFailed: return StagePlanBatchStatus::BackendFailed;
+    case skippy::PlanError::EmptyChain:
+    case skippy::PlanError::InvalidRange:
+    case skippy::PlanError::IncompletePartition:
+    case skippy::PlanError::LayerCountMismatch:
+    case skippy::PlanError::PackageMismatch:
+    case skippy::PlanError::ProfileCountMismatch:
+    case skippy::PlanError::ProfileIdentityMismatch:
+    case skippy::PlanError::ActivationFrontierMismatch:
+    case skippy::PlanError::Rejected: return StagePlanBatchStatus::Rejected;
+    }
+    return StagePlanBatchStatus::BackendFailed;
+}
+
+inline rust::String lossy_view(std::string_view text) noexcept {
+    return text.empty() ? rust::String{} : rust::String::lossy(text.data(), text.size());
+}
+
+StagePlanBatchResult stage_plan_failed(skippy::PlanError error, std::string_view message) noexcept {
+    return StagePlanBatchResult{
+        .ok = false,
+        .status = std::to_underlying(to_stage_plan_status(error)),
+        .error_message = lossy_view(message),
+        .plans = {},
+    };
+}
+
+StagePlanBatchResult stage_plan_failed(const skippy::PlanFailure& failure) noexcept {
+    const std::string_view message = failure.message.empty() ? skippy::describe(failure.code)
+                                                             : std::string_view{failure.message};
+    return stage_plan_failed(failure.code, message);
+}
+
+constexpr bool has_nul(std::string_view text) noexcept {
+    return text.find('\0') != std::string_view::npos;
+}
+
+std::expected<skippy::StagePlannerInputs, skippy::PlanFailure>
+to_planner_inputs(const StagePlannerConfigInput& config) {
+    const auto reject = [](std::string message) -> std::unexpected<skippy::PlanFailure> {
+        return std::unexpected(skippy::PlanFailure{
+            .code = skippy::PlanError::Rejected,
+            .message = std::move(message),
+        });
+    };
+
+    const std::string_view package_view{config.package_id.data(), config.package_id.size()};
+    const std::string_view graph_config_view{config.graph_configuration_id.data(),
+                                             config.graph_configuration_id.size()};
+    const std::string_view backend_view{config.backend_id.data(), config.backend_id.size()};
+    if (has_nul(package_view) || has_nul(graph_config_view) || has_nul(backend_view)) {
+        return reject("stage planner configuration contains an interior NUL byte");
+    }
+
+    skippy::StagePlannerInputs inputs;
+    inputs.package = skippy::PackageId{std::string(package_view)};
+    inputs.graph_configuration = skippy::GraphConfigurationId{std::string(graph_config_view)};
+    inputs.backend = skippy::BackendId{std::string(backend_view)};
+
+    inputs.shard_paths.reserve(config.shard_paths.size());
+    for (const rust::String& path : config.shard_paths) {
+        const std::string_view view{path.data(), path.size()};
+        if (has_nul(view)) return reject("stage planner shard path contains an interior NUL byte");
+        inputs.shard_paths.emplace_back(view);
+    }
+
+    inputs.tensors.reserve(config.tensors.size());
+    for (const StagePlannerTensorInput& tensor : config.tensors) {
+        const std::string_view id_view{tensor.tensor_id.data(), tensor.tensor_id.size()};
+        const std::string_view name_view{tensor.native_name.data(), tensor.native_name.size()};
+        if (has_nul(id_view) || has_nul(name_view)) {
+            return reject("stage planner tensor identifier contains an interior NUL byte");
+        }
+        if (tensor.dimensions.empty() || tensor.dimensions.size() > 4) {
+            return reject("stage planner tensor rank must be between 1 and 4");
+        }
+        if (std::ranges::any_of(tensor.dimensions, [](std::int64_t dim) { return dim <= 0; })) {
+            return reject("stage planner tensor dimensions must be positive");
+        }
+        skippy::PackageTensor entry{};
+        entry.id = skippy::TensorId{std::string(id_view)};
+        entry.native_name = std::string(name_view);
+        entry.ggml_type = tensor.ggml_type;
+        entry.dimension_count =
+            static_cast<std::uint32_t>(tensor.dimensions.size()); // bounded by: checked <= 4 above
+        std::ranges::copy(tensor.dimensions, entry.dimensions.begin());
+        entry.split_no = tensor.split_no;
+        entry.data_offset = tensor.data_offset;
+        entry.stored_length = tensor.stored_length;
+        inputs.tensors.push_back(std::move(entry));
+    }
+
+    inputs.profiles.reserve(config.profiles.size());
+    for (const StagePlannerProfileInput& profile : config.profiles) {
+        const std::string_view id_view{profile.profile_id.data(), profile.profile_id.size()};
+        if (has_nul(id_view)) {
+            return reject("stage planner profile identifier contains an interior NUL byte");
+        }
+        inputs.profiles.push_back(skippy::ProfileSpec{
+            .id = skippy::ProfileId{std::string(id_view)},
+            .tokens = profile.n_tokens,
+            .sequences = profile.n_sequences,
+            .outputs = profile.n_outputs,
+            .recurrent_rollback_sequences = profile.n_recurrent_rollback_sequences,
+        });
+    }
+
+    return inputs;
+}
+
+RealizedStagePlanRecord to_ffi_plan(const skippy::StagePlan& plan) {
+    RealizedStagePlanRecord record{};
+    record.layer_start = plan.range.start;
+    record.layer_end = plan.range.end;
+    record.execution_contract = rust::String::lossy(plan.execution_contract);
+
+    record.resident_tensor_names.reserve(plan.resident_identities.size());
+    std::ranges::transform(
+        plan.resident_identities, std::back_inserter(record.resident_tensor_names),
+        [&](const skippy::TensorSlice& slice) { return lossy_view(plan.view(slice.slice)); });
+
+    record.profiles.reserve(plan.profiles.size());
+    for (const skippy::PlanProfile& profile : plan.profiles) {
+        StageProfileFrontier frontier{};
+        frontier.profile_id = lossy_view(profile.id.view());
+
+        const auto imports = plan.activation_imports_of(profile);
+        frontier.activation_imports.reserve(imports.size());
+        std::ranges::transform(imports, std::back_inserter(frontier.activation_imports),
+                               [&](const skippy::FrontierValue& value) {
+                                   return StageValueBinding{
+                                       .identity = lossy_view(plan.view(value.identity.slice)),
+                                       .binding = lossy_view(plan.view(value.binding.slice)),
+                                   };
+                               });
+
+        const auto exports = plan.activation_exports_of(profile);
+        frontier.activation_exports.reserve(exports.size());
+        std::ranges::transform(exports, std::back_inserter(frontier.activation_exports),
+                               [&](const skippy::FrontierValue& value) {
+                                   return StageValueBinding{
+                                       .identity = lossy_view(plan.view(value.identity.slice)),
+                                       .binding = lossy_view(plan.view(value.binding.slice)),
+                                   };
+                               });
+
+        record.profiles.push_back(std::move(frontier));
+    }
+    return record;
+}
+
+} // namespace
+
+StagePlanBatchResult plan_gguf_stages(const StagePlannerConfigInput& config,
+                                      rust::Slice<const StageLayerRange> ranges,
+                                      bool validate_chain) noexcept {
+    return guarded<StagePlanBatchResult>([&]() -> StagePlanBatchResult {
+        auto inputs = to_planner_inputs(config);
+        if (!inputs) return stage_plan_failed(inputs.error());
+
+        if (const auto valid = skippy::validate_inputs(*inputs); !valid) {
+            return stage_plan_failed(valid.error());
+        }
+        if (ranges.empty()) {
+            return stage_plan_failed(skippy::PlanError::EmptyChain, "stage plan ranges are empty");
+        }
+
+        auto planner = skippy::llama::StagePlanner::create(*inputs);
+        if (!planner) return stage_plan_failed(planner.error());
+
+        std::vector<skippy::llama::StagePlanHandle> handles;
+        handles.reserve(ranges.size());
+        for (const StageLayerRange& range : ranges) {
+            auto realized =
+                planner->realize(skippy::LayerRange{.start = range.start, .end = range.end});
+            if (!realized) return stage_plan_failed(realized.error());
+            handles.push_back(std::move(*realized));
+        }
+
+        if (validate_chain) {
+            if (const auto chain_ok = skippy::llama::validate_chain(handles); !chain_ok) {
+                return stage_plan_failed(chain_ok.error());
+            }
+        }
+
+        StagePlanBatchResult result{};
+        result.ok = true;
+        result.status = std::to_underlying(StagePlanBatchStatus::Ok);
+        result.plans.reserve(handles.size());
+        for (const skippy::llama::StagePlanHandle& handle : handles) {
+            auto plan = handle.materialize();
+            if (!plan) return stage_plan_failed(plan.error());
+            result.plans.push_back(to_ffi_plan(*plan));
+        }
+        return result;
     });
 }
 } // namespace skippy::ffi
