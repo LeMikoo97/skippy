@@ -134,7 +134,7 @@ TracingStatus BackendTracingHost::enable() noexcept {
         if (set_tag == nullptr && set_span_cb == nullptr && set_timing_cb == nullptr) continue;
 
         BackendSlot& slot = backend_slots_[slot_index];
-        slot.host = this;
+        slot.host.store(this, std::memory_order_release);
         slot.backend_name = SpanText::from_bytes(c_str_view(ggml_backend_reg_name(reg)));
         slot.set_tag.store(set_tag, std::memory_order_release);
         slot.set_span_cb.store(set_span_cb, std::memory_order_release);
@@ -154,6 +154,10 @@ TracingStatus BackendTracingHost::enable() noexcept {
     }
 
     timing_backend_count_.store(timing_count, std::memory_order_release);
+    if (!current_tag.is_none()) {
+        llama_set_trace_tag(current_tag.raw());
+    }
+    llama_set_trace_span_callback(forward_llama_span, this);
     ggml_backend_set_buffer_event_callback(forward_buffer_event, this);
     return TracingStatus::Ok;
 }
@@ -161,6 +165,7 @@ TracingStatus BackendTracingHost::enable() noexcept {
 void BackendTracingHost::disable() noexcept {
     if (!enabled_.exchange(false, std::memory_order_acq_rel)) return;
 
+    llama_set_trace_span_callback(nullptr, nullptr);
     ggml_backend_set_buffer_event_callback(nullptr, nullptr);
     for (BackendSlot& slot : backend_slots_) {
         if (const auto set_span_cb = slot.set_span_cb.exchange(nullptr, std::memory_order_acq_rel);
@@ -173,7 +178,7 @@ void BackendTracingHost::disable() noexcept {
             set_timing_cb(nullptr, nullptr);
         }
         slot.set_tag.store(nullptr, std::memory_order_release);
-        slot.host = nullptr;
+        slot.host.store(nullptr, std::memory_order_release);
     }
     timing_backend_count_.store(0, std::memory_order_release);
 
@@ -185,6 +190,7 @@ void BackendTracingHost::disable() noexcept {
 
 void BackendTracingHost::set_trace_tag(TraceTag tag) const noexcept {
     swap_thread_trace_tag(tag);
+    llama_set_trace_tag(tag.raw());
     for (const BackendSlot& slot : backend_slots_) {
         const auto set_tag = slot.set_tag.load(std::memory_order_acquire);
         if (set_tag != nullptr) {
@@ -193,7 +199,16 @@ void BackendTracingHost::set_trace_tag(TraceTag tag) const noexcept {
     }
 }
 
-// NOLINTBEGIN(skippy-no-raw-pointer): ggml C ABI callback trampolines
+// NOLINTBEGIN(skippy-no-raw-pointer): ggml and llama C ABI callback trampolines
+void BackendTracingHost::forward_llama_span(const llama_trace_span* span,
+                                            void* user_data) noexcept {
+    if (span == nullptr || span->name == nullptr || user_data == nullptr) return;
+    auto* const host = static_cast<BackendTracingHost*>(user_data);
+    CallbackGuard guard{host->active_callbacks_};
+    if (!host->enabled_.load(std::memory_order_acquire)) return;
+    host->on_llama_span(*span);
+}
+
 void BackendTracingHost::forward_backend_span(const ggml_backend_trace_span* span,
                                               void* user_data) noexcept {
     if (span == nullptr || span->name == nullptr || user_data == nullptr) return;
@@ -216,7 +231,7 @@ void BackendTracingHost::forward_command_timing(const ggml_backend_command_timin
                                                 void* user_data) noexcept {
     if (timing == nullptr || user_data == nullptr) return;
     const auto* const slot = static_cast<const BackendSlot*>(user_data);
-    BackendTracingHost* const host = slot->host;
+    BackendTracingHost* const host = slot->host.load(std::memory_order_acquire);
     if (host == nullptr) return;
     CallbackGuard guard{host->active_callbacks_};
     if (!host->enabled_.load(std::memory_order_acquire)) return;
@@ -224,8 +239,29 @@ void BackendTracingHost::forward_command_timing(const ggml_backend_command_timin
 }
 // NOLINTEND(skippy-no-raw-pointer)
 
+void BackendTracingHost::on_llama_span(const llama_trace_span& span) noexcept {
+    if (span.abi_version != LLAMA_TRACE_SPAN_ABI_VERSION ||
+        span.struct_size < sizeof(llama_trace_span)) {
+        return;
+    }
+    const auto id = SpanId::parse(span.id);
+    if (!id.has_value()) return;
+
+    collector_.record_span(NativeSpanRecord{
+        .abi_version = kNativeSpanAbiVersion,
+        .id = *id,
+        .parent = span.parent,
+        .name = SpanText::from_bytes(c_str_view(span.name)),
+        .detail = SpanText::from_bytes(c_str_view(span.detail)),
+        .timestamps = {.start_unix_ns = span.start_unix_ns, .end_unix_ns = span.end_unix_ns},
+        .value_name = SpanText::from_bytes(c_str_view(span.value_name)),
+        .value = span.value,
+    });
+}
+
 void BackendTracingHost::on_backend_span(const ggml_backend_trace_span& span) noexcept {
-    const std::uint64_t active_span = current_thread_span_raw();
+    const std::uint64_t llama_span = llama_trace_current_span_id();
+    const std::uint64_t active_span = llama_span != 0 ? llama_span : current_thread_span_raw();
     std::uint64_t parent = 0;
     if (active_span != 0) {
         parent = active_span;
@@ -277,11 +313,13 @@ void BackendTracingHost::on_buffer_event(const ggml_backend_buffer_event& event)
     const std::int64_t now = unix_now_ns();
     const std::int64_t bytes =
         skippy::narrow<std::int64_t>(event.size).value_or(std::numeric_limits<std::int64_t>::max());
+    const std::uint64_t llama_span = llama_trace_current_span_id();
+    const std::uint64_t parent = llama_span != 0 ? llama_span : current_trace_parent();
 
     collector_.record_span(NativeSpanRecord{
         .abi_version = kNativeSpanAbiVersion,
         .id = collector_.next_span_id(),
-        .parent = current_trace_parent(),
+        .parent = parent,
         .name = SpanText::from_bytes(buffer_event_name(event.kind)),
         .detail = SpanText::from_bytes(std::string_view{detail_buf.data(), pos}),
         .timestamps = {.start_unix_ns = now, .end_unix_ns = now},

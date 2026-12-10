@@ -884,7 +884,7 @@ new file mode 100644
 index 0000000000000000000000000000000000000000..799bdca2dadf1ef102ea5b207827ffda1ef8abf0
 --- /dev/null
 +++ b/include/skippy/runtime.h
-@@ -0,0 +1,277 @@
+@@ -0,0 +1,273 @@
 +#ifndef SKIPPY_RUNTIME_H
 +#define SKIPPY_RUNTIME_H
 +
@@ -1095,10 +1095,6 @@ index 0000000000000000000000000000000000000000..799bdca2dadf1ef102ea5b207827ffda
 +
 +/** @brief Returns the session's current token position. */
 +LLAMA_API int32_t skippy_session_position(
-+        const struct skippy_session * session);
-+
-+/** @brief Returns the native batch width currently configured for the session. */
-+LLAMA_API int32_t skippy_session_batch_size(
 +        const struct skippy_session * session);
 +
 +/** @brief Returns the llama.cpp sequence ID claimed by the session. */

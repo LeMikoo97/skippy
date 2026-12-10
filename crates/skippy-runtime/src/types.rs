@@ -573,15 +573,15 @@ pub struct TokenLogprobs {
     pub top: Vec<(i32, f32)>,
 }
 
-impl From<&skippy_ffi::TokenLogprobs> for TokenLogprobs {
-    fn from(raw: &skippy_ffi::TokenLogprobs) -> Self {
-        let count = (raw.top_count as usize).min(skippy_ffi::MAX_TOP_LOGPROBS);
+impl From<skippy::TokenLogprobs> for TokenLogprobs {
+    fn from(raw: skippy::TokenLogprobs) -> Self {
         Self {
-            token: raw.token,
+            token: raw.token.0,
             logprob: raw.logprob,
-            top: raw.top[..count]
-                .iter()
-                .map(|entry| (entry.token, entry.logprob))
+            top: raw
+                .top
+                .into_iter()
+                .map(|entry| (entry.token.0, entry.logprob))
                 .collect(),
         }
     }
@@ -863,11 +863,11 @@ impl SamplingConfig {
         }
         if self
             .top_logprobs
-            .is_some_and(|count| count as usize > skippy_ffi::MAX_TOP_LOGPROBS)
+            .is_some_and(|count| count as usize > crate::MAX_TOP_LOGPROBS)
         {
             return Err(anyhow!(
                 "sampling top_logprobs exceeds the native limit of {}",
-                skippy_ffi::MAX_TOP_LOGPROBS
+                crate::MAX_TOP_LOGPROBS
             ));
         }
         let mut logit_bias = [RawLogitBias {

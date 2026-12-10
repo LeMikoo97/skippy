@@ -1008,7 +1008,8 @@ fn trace_collector_records_drains_and_validates_tags_across_threads() {
     });
 
     let thread_spans = collector.drain_spans(512).unwrap();
-    assert_eq!(thread_spans.spans.len(), 200);
+    let thread_span_count = thread_spans.spans.iter().filter(|span| span.name == "rust.thread.span").count();
+    assert_eq!(thread_span_count, 200);
     assert_eq!(collector.dropped_spans(), 0);
     assert_eq!(collector.dropped_gpu_timings(), 0);
 

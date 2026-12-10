@@ -663,6 +663,7 @@ impl StageModel {
         }
         let model_raw: *const skippy_ffi::Opaque =
             unsafe { skippy_ffi::skippy_model_llama_model(self.inner.raw) }.cast();
+        let state = skippy::SessionState::new().map_err(|error| anyhow!("{error}"))?;
         let mut session = StageSession {
             raw,
             model_raw,
@@ -675,6 +676,7 @@ impl StageModel {
             dflash_split: None,
             signal_history: Vec::new(),
             token_history: Vec::new(),
+            state,
         };
         self.link_session_dflash(&mut session)?;
         Ok(session)
@@ -705,6 +707,13 @@ impl StageModel {
         }
         let model_raw: *const skippy_ffi::Opaque =
             unsafe { skippy_ffi::skippy_model_llama_model(self.inner.raw) }.cast();
+        let prefix_len =
+            i32::try_from(token_ids.len()).context("resident prefix token count exceeds i32")?;
+        let mut state = skippy::SessionState::from_borrowed_prefix(prefix_len)
+            .map_err(|error| anyhow!("{error}"))?;
+        state
+            .restore_token_history(token_ids)
+            .map_err(|error| anyhow!("{error}"))?;
         let mut session = StageSession {
             raw,
             model_raw,
@@ -717,6 +726,7 @@ impl StageModel {
             dflash_split: None,
             signal_history: Vec::new(),
             token_history: token_ids.to_vec(),
+            state,
         };
         self.link_session_dflash(&mut session)?;
         Ok(session)

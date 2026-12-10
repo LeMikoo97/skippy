@@ -30,7 +30,7 @@ private:
 class BatchLimit {
 public:
     explicit BatchLimit(const llama_context& context) noexcept
-        : ubatch_{llama_n_ubatch(&context)} {}
+        : ubatch_{llama_n_ubatch(&context)}, batch_{llama_n_batch(&context)} {}
 
     // Both bounds in one place: the session's contract and the context's physical batch.
     [[nodiscard]] std::expected<AdmittedBatch, WorkloadFailure>
@@ -53,9 +53,11 @@ public:
     }
 
     [[nodiscard]] constexpr std::uint32_t ubatch() const noexcept { return ubatch_; }
+    [[nodiscard]] constexpr std::uint32_t batch() const noexcept { return batch_; }
 
 private:
     std::uint32_t ubatch_;
+    std::uint32_t batch_;
 };
 
 // Pins (docs/TYPE_DESIGN.md T3): admission is produced only by the check.

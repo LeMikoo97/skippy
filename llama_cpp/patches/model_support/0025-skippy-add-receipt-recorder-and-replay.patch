@@ -636,9 +636,9 @@ diff --git a/include/skippy.h b/include/skippy.h
 index b3c3353a6b7aa167b14ae8863e7526495b037d88..39f8165601dead300d2077818ef7d1d7e508aafe 100644
 --- a/include/skippy.h
 +++ b/include/skippy.h
-@@ -24,3 +24,4 @@
+@@ -20,3 +20,4 @@
+ #include "skippy/state.h"
  #include "skippy/tokenization.h"
- #include "skippy/logprobs.h"
 +#include "skippy/receipts.h"
  
 diff --git a/include/skippy/common.h b/include/skippy/common.h
@@ -1385,7 +1385,7 @@ index c1a755c4cc795170d3a71ae89f91a05ecb9b3a40..2ff44e01ebb25e4c616d3d06641ef7a7
 +++ b/include/skippy/sampling.h
 @@ -20,6 +20,12 @@ extern "C" {
  #define SKIPPY_SAMPLING_FLAG_IGNORE_EOS (1u << 1)
- /** Record each sampled token's log-probability and top_logprobs alternatives (skippy/logprobs.h). */
+ /** Keep raw CPU logits available so the host runtime can record token log-probabilities. */
  #define SKIPPY_SAMPLING_FLAG_LOGPROBS (1u << 2)
 +/**
 + * Draw each sampled token with a uniform derived from the seed and the token's position, over the
@@ -1400,10 +1400,10 @@ diff --git a/src/CMakeLists.txt b/src/CMakeLists.txt
 index 8a7061c3773e3b19471963a6bca72fec037a6ae0..78d0a294621624f6f00ec9337781a735e49dadcf 100644
 --- a/src/CMakeLists.txt
 +++ b/src/CMakeLists.txt
-@@ -87,6 +87,18 @@ add_library(llama
+@@ -85,6 +85,18 @@ add_library(llama
+             skippy/sampling_config.cpp
              skippy/chat_sampling.cpp
              skippy/sampling_vocab.cpp
-             skippy/logprobs.cpp
 +            skippy/receipts.cpp
 +            skippy/receipts_attention.cpp
 +            skippy/receipts_glue.cpp
@@ -1419,7 +1419,7 @@ index 8a7061c3773e3b19471963a6bca72fec037a6ae0..78d0a294621624f6f00ec9337781a735
              skippy/stage_slice_plan.cpp
              skippy/stage_plan.cpp
              skippy/stage_realization.cpp
-@@ -126,6 +138,33 @@ set_source_files_properties(${LLAMA_CORE_SOURCES} ../include/llama.h unicode.h .
+@@ -125,6 +137,33 @@ set_source_files_properties(${LLAMA_CORE_SOURCES} ../include/llama.h unicode.h .
  set_source_files_properties(${LLAMA_MODELS_SOURCES}
      PROPERTIES SKIP_UNITY_BUILD_INCLUSION ON)
  

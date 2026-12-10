@@ -103,6 +103,8 @@ public:
     /// position zero.
     [[nodiscard]] std::expected<void, StagedFailure> reset();
 
+    [[nodiscard]] std::uint32_t batch_width() const noexcept;
+
     [[nodiscard]] skippy_session* native() const noexcept { return session_.get(); }
 
 private:

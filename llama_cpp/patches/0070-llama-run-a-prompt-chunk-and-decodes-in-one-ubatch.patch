@@ -1715,7 +1715,7 @@ index f78090f2cb1983e0fb8f725d72440a7fa7455021..fa982d575d44dfc72c79e08e23ee95ff
 +    {{1, 1, 1}, {0, 0, 0}}, // an equal ubatch replays what the grouped ones left pending
 +}};
 +
-+void count_ubatch(const skippy_native_span_v1 * span, void * count) {
++void count_ubatch(const llama_trace_span * span, void * count) {
 +    if (std::strcmp(span->name, "llama.process_ubatch") == 0) {
 +        ++*static_cast<size_t *>(count);
 +    }
@@ -1800,7 +1800,7 @@ index f78090f2cb1983e0fb8f725d72440a7fa7455021..fa982d575d44dfc72c79e08e23ee95ff
 +        past[seq] = static_cast<llama_pos>(prefix_take[seq]);
 +    }
 +    size_t ubatches = 0;
-+    CHECK(skippy_set_native_span_callback(count_ubatch, &ubatches) == SKIPPY_STATUS_OK);
++    llama_set_trace_span_callback(count_ubatch, &ubatches);
 +    float maximum = 0;
 +    for (const auto & step : mixed_steps) {
 +        ubatches = 0;
@@ -1827,7 +1827,7 @@ index f78090f2cb1983e0fb8f725d72440a7fa7455021..fa982d575d44dfc72c79e08e23ee95ff
 +            if (rejected) { past[seq] = kept; }
 +        }
 +    }
-+    CHECK(skippy_set_native_span_callback(nullptr, nullptr) == SKIPPY_STATUS_OK);
++    llama_set_trace_span_callback(nullptr, nullptr);
 +    std::fprintf(stderr, "MIXED_STEPS retention=%u grouped=%d steps=%zu max_rel=%.9g limit=%.9g\n",
 +            retention, grouped ? 1 : 0, mixed_steps.size(), maximum, batch_shape_limit);
 +    CHECK(maximum <= batch_shape_limit);

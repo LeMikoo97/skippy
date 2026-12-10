@@ -115,7 +115,7 @@ diff --git a/tests/test-skippy-tracing-metal.cpp b/tests/test-skippy-tracing-met
 index dc9cacbcc2a022c6005a6cb1dbb15c207da96d9c..9806a373d267cb0258a59432bae6e6a832bd9e2a 100644
 --- a/tests/test-skippy-tracing-metal.cpp
 +++ b/tests/test-skippy-tracing-metal.cpp
-@@ -13,6 +13,7 @@
+@@ -11,6 +11,7 @@
  #include <chrono>
  #include <cstdint>
  #include <cstdio>
@@ -123,7 +123,7 @@ index dc9cacbcc2a022c6005a6cb1dbb15c207da96d9c..9806a373d267cb0258a59432bae6e6a8
  #include <cstring>
  #include <mutex>
  #include <string>
-@@ -55,11 +56,6 @@ void receive_span(const skippy_native_span_v1 * span, void *) {
+@@ -53,11 +54,6 @@ void receive_span(const ggml_backend_trace_span * span, void *) {
              span->start_unix_ns, span->end_unix_ns });
  }
  
@@ -135,7 +135,7 @@ index dc9cacbcc2a022c6005a6cb1dbb15c207da96d9c..9806a373d267cb0258a59432bae6e6a8
  bool has_span(const char * name, uint64_t parent) {
      std::lock_guard<std::mutex> lock(g_mutex);
      for (const auto & span : g_spans) {
-@@ -73,6 +69,7 @@ bool has_span(const char * name, uint64_t parent) {
+@@ -71,6 +67,7 @@ bool has_span(const char * name, uint64_t parent) {
  } // namespace
  
  int main() {
@@ -143,9 +143,9 @@ index dc9cacbcc2a022c6005a6cb1dbb15c207da96d9c..9806a373d267cb0258a59432bae6e6a8
      ggml_backend_t backend = ggml_backend_metal_init();
      if (backend == nullptr) {
          std::fprintf(stderr, "no Metal device; skipping\n");
-@@ -84,12 +81,16 @@ int main() {
+@@ -90,12 +87,16 @@ int main() {
      CHECK(has_span("mtl.library_init", 0));
-     CHECK(skippy_set_gpu_command_timing_callback(receive, nullptr) == SKIPPY_STATUS_OK);
+     set_timing_cb(receive, nullptr);
  
 -    ggml_init_params params = { ggml_tensor_overhead() * 8 + ggml_graph_overhead(), nullptr, true };
 +    constexpr int extra_nodes = 512;
@@ -161,7 +161,7 @@ index dc9cacbcc2a022c6005a6cb1dbb15c207da96d9c..9806a373d267cb0258a59432bae6e6a8
      ggml_cgraph * gf = ggml_new_graph(ctx);
      ggml_build_forward_expand(gf, c);
  
-@@ -108,7 +109,13 @@ int main() {
+@@ -115,7 +116,13 @@ int main() {
      CHECK(has_span("mtl.pipeline_compile", TAG));
  
      // completion handlers run after the GPU finishes, possibly after synchronize returns
@@ -176,7 +176,7 @@ index dc9cacbcc2a022c6005a6cb1dbb15c207da96d9c..9806a373d267cb0258a59432bae6e6a8
          std::this_thread::sleep_for(std::chrono::milliseconds(10));
      }
  
-@@ -117,14 +124,20 @@ int main() {
+@@ -123,13 +130,19 @@ int main() {
          std::lock_guard<std::mutex> lock(g_mutex);
          received = g_received;
      }
@@ -189,7 +189,6 @@ index dc9cacbcc2a022c6005a6cb1dbb15c207da96d9c..9806a373d267cb0258a59432bae6e6a8
 +        CHECK(value == 2.0f);
 +    }
  
-     const char * backend_name = ggml_backend_reg_name(ggml_backend_metal_reg());
      const int64_t submitted_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
              submitted.time_since_epoch()).count();
 -    // Mul/add and empty trailing command buffers are neither attention,
@@ -198,11 +197,11 @@ index dc9cacbcc2a022c6005a6cb1dbb15c207da96d9c..9806a373d267cb0258a59432bae6e6a8
      uint32_t other_nodes = 0;
 +    std::vector<bool> commands(received.size(), false);
      for (const auto & t : received) {
-         std::fprintf(stderr, "timing: command=%u/%u nodes=%u class=%s other=%u\n",
-                 t.command_index, t.command_count, t.node_count, t.op_class, t.other_nodes);
-@@ -132,8 +145,12 @@ int main() {
-         CHECK(std::strcmp(t.op_class, "other") == 0);
-         CHECK(t.attention_nodes == 0 && t.matmul_nodes == 0 && t.recurrent_nodes == 0 && t.kv_write_nodes == 0);
+         std::fprintf(stderr, "timing: command=%u/%u nodes=%u class=%d other=%u\n",
+                 t.command_index, t.command_count, t.node_count, t.op_class, t.class_nodes[GGML_BACKEND_OP_CLASS_OTHER]);
+@@ -138,7 +151,11 @@ int main() {
+         CHECK(t.op_class == GGML_BACKEND_OP_CLASS_OTHER);
+         CHECK(t.class_nodes[GGML_BACKEND_OP_CLASS_ATTENTION] == 0 && t.class_nodes[GGML_BACKEND_OP_CLASS_MATMUL] == 0 && t.class_nodes[GGML_BACKEND_OP_CLASS_RECURRENT] == 0 && t.class_nodes[GGML_BACKEND_OP_CLASS_KV_WRITE] == 0);
          CHECK(t.layer == -1);
 +        CHECK(t.command_count == received.size());
 +        CHECK(t.command_index < commands.size());
@@ -213,4 +212,3 @@ index dc9cacbcc2a022c6005a6cb1dbb15c207da96d9c..9806a373d267cb0258a59432bae6e6a8
 +    CHECK(other_nodes == extra_nodes + 2);
      for (const auto & t : received) {
          CHECK(t.tag == TAG);
-         CHECK(std::strcmp(t.backend_name, backend_name) == 0);

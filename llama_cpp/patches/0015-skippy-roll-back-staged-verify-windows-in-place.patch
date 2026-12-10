@@ -537,7 +537,7 @@ diff --git a/src/skippy/session.cpp b/src/skippy/session.cpp
 index 8cd914c7443134b8744edf2b73458122e3c1ab0a..9e2c6f867464f576a5b74c34ac7b21454651119d 100644
 --- a/src/skippy/session.cpp
 +++ b/src/skippy/session.cpp
-@@ -189,7 +189,7 @@ int32_t skippy_session_batch_size(
+@@ -184,7 +184,7 @@ int32_t skippy_session_sequence_id(
  enum skippy_status skippy_session_begin_external_decode(
          struct skippy_session * session,
          struct skippy_error ** out_error) {
@@ -546,7 +546,7 @@ index 8cd914c7443134b8744edf2b73458122e3c1ab0a..9e2c6f867464f576a5b74c34ac7b2145
          skippy_set_error(out_error, SKIPPY_STATUS_INVALID_ARGUMENT, "session is required");
          return SKIPPY_STATUS_INVALID_ARGUMENT;
      }
-@@ -197,6 +197,11 @@ enum skippy_status skippy_session_begin_external_decode(
+@@ -192,6 +192,11 @@ enum skippy_status skippy_session_begin_external_decode(
          skippy_set_error(out_error, SKIPPY_STATUS_RUNTIME_ERROR, "another external decode session is already active on this thread");
          return SKIPPY_STATUS_RUNTIME_ERROR;
      }
@@ -558,14 +558,14 @@ index 8cd914c7443134b8744edf2b73458122e3c1ab0a..9e2c6f867464f576a5b74c34ac7b2145
      session->pending_activation_exports.clear();
  
      g_skippy_external_decode_session = session;
-@@ -243,5 +248,5 @@ enum skippy_status skippy_session_set_position(
+@@ -238,5 +243,5 @@ enum skippy_status skippy_session_set_position(
      skippy_mtp_clear_session_state(session);
 -    session->verify_checkpoints.clear();
 +    skippy_clear_verify_windows(session);
      return skippy_success(out_error);
  }
  
-@@ -392,7 +397,9 @@ enum skippy_status skippy_session_reset(
+@@ -387,7 +392,9 @@ enum skippy_status skippy_session_reset(
      session->sampling_backend_verifying = false;
      session->sampling_backend_row_invalid = true;
      session->reset_required = false;

@@ -68,17 +68,7 @@ std::expected<void, ReadoutFailure> read_selected_log_probs(StagedSession& sessi
     // never supplied by the caller, so every fed-token path pays this check
     // and no caller can mislabel it with its own geometry. Feeding past the
     // width is a GGML_ASSERT abort inside llama_decode, not an error.
-    const std::int64_t reported_width = skippy_session_batch_size(session.native());
-    if (reported_width < 0) {
-        return std::unexpected(ReadoutFailure{
-            .status = kInvalidArgument,
-            .message = "the session reported a negative batch width (" +
-                       std::to_string(reported_width) + ")",
-        });
-    }
-    // reported_width is non-negative here, so widening it cannot change it.
-    const auto batch_width =
-        static_cast<std::size_t>(reported_width); // bounded by: the sign check above
+    const auto batch_width = std::size_t{session.batch_width()};
     if (tokens.size() > batch_width) {
         return std::unexpected(ReadoutFailure{
             .status = kInvalidArgument,

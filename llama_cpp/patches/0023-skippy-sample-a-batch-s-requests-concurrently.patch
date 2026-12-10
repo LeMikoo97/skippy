@@ -470,7 +470,7 @@ index 0000000000000000000000000000000000000000..0e19dbce58746265b7ac566eb6a126f3
 +std::vector<span> g_spans;
 +std::atomic<bool>  g_receiving { false };
 +
-+void receive(const skippy_native_span_v1 * received, void *) {
++void receive(const llama_trace_span * received, void *) {
 +    while (g_receiving.exchange(true, std::memory_order_acquire)) {}
 +    g_spans.push_back({ received->id, received->parent, received->name });
 +    g_receiving.store(false, std::memory_order_release);
@@ -558,7 +558,7 @@ index 0000000000000000000000000000000000000000..0e19dbce58746265b7ac566eb6a126f3
 +        next[lane] = static_cast<llama_token>(9 + lane);
 +    });
 +
-+    CHECK(skippy_set_native_span_callback(receive, nullptr) == SKIPPY_STATUS_OK);
++    llama_set_trace_span_callback(receive, nullptr);
 +    std::vector<llama_token> generated;
 +    for (int step = 0; step < STEPS; ++step) {
 +        g_spans.clear();
@@ -588,7 +588,7 @@ index 0000000000000000000000000000000000000000..0e19dbce58746265b7ac566eb6a126f3
 +        generated.insert(generated.end(), predicted.begin(), predicted.end());
 +        next = predicted;
 +    }
-+    CHECK(skippy_set_native_span_callback(nullptr, nullptr) == SKIPPY_STATUS_OK);
++    llama_set_trace_span_callback(nullptr, nullptr);
 +    // seeded random sampling over a random model varies its choices
 +    std::sort(generated.begin(), generated.end());
 +    CHECK(std::distance(generated.begin(), std::unique(generated.begin(), generated.end())) > 4);

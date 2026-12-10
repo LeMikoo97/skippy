@@ -19,6 +19,7 @@
 
 #include "../tracing.h"
 #include "ggml-backend.h"
+#include "llama.h"
 #include "skippy/poison.h"
 
 #include <array>
@@ -71,7 +72,7 @@ public:
 private:
     struct BackendSlot {
         // NOLINTNEXTLINE(skippy-no-raw-pointer): non-owning back-pointer; slot is owned inline by BackendTracingHost
-        BackendTracingHost* host = nullptr;
+        std::atomic<BackendTracingHost*> host{nullptr};
         SpanText backend_name = SpanText::empty();
         std::atomic<ggml_backend_set_command_timing_tag_t> set_tag{nullptr};
         std::atomic<ggml_backend_set_trace_span_callback_t> set_span_cb{nullptr};
@@ -80,7 +81,8 @@ private:
 
     class CallbackGuard;
 
-    // NOLINTBEGIN(skippy-no-raw-pointer): ggml C ABI callback signatures require pointer parameters
+    // NOLINTBEGIN(skippy-no-raw-pointer): ggml and llama C ABI callback signatures require pointer parameters
+    static void forward_llama_span(const llama_trace_span* span, void* user_data) noexcept;
     static void forward_backend_span(const ggml_backend_trace_span* span, void* user_data) noexcept;
     static void forward_buffer_event(const ggml_backend_buffer_event* event,
                                      void* user_data) noexcept;
@@ -88,6 +90,7 @@ private:
                                        void* user_data) noexcept;
     // NOLINTEND(skippy-no-raw-pointer)
 
+    void on_llama_span(const llama_trace_span& span) noexcept;
     void on_backend_span(const ggml_backend_trace_span& span) noexcept;
     void on_buffer_event(const ggml_backend_buffer_event& event) noexcept;
     void on_command_timing(const ggml_backend_command_timing& timing,

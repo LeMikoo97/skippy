@@ -37,9 +37,7 @@ many.
  ggml/src/ggml-cuda/common.cuh             |  25 ++++
  ggml/src/ggml-cuda/ggml-cuda.cu           |  70 ++++++++-
  ggml/src/ggml-metal/ggml-metal-timing.cpp |   4 +-
- src/skippy/tracing.cpp                    |   2 +-
- tests/test-skippy-tracing.cpp             |  10 +-
- 9 files changed, 266 insertions(+), 29 deletions(-)
+ 7 files changed, 260 insertions(+), 23 deletions(-)
 
 diff --git a/ggml/include/ggml-backend.h b/ggml/include/ggml-backend.h
 index 968afd56cdce04506a7c80de360411de9e069117..c07fe4f537a5345c18a7b3ec889b6791bf48ccaf 100644
@@ -708,53 +706,3 @@ index 89e7db442c1e97f7fd82aaa1c017b24a005732fa..43957b592423f12e4af2ac0e432e42b3
          };
          deliver_span(callback, user_data, span);
      }
-diff --git a/src/skippy/tracing.cpp b/src/skippy/tracing.cpp
-index 48d827d34436ed1e2bb9515e3da7d34490137c5f..b9ce02d7aa38ba808cb7aa26f3681bfe836dac48 100644
---- a/src/skippy/tracing.cpp
-+++ b/src/skippy/tracing.cpp
-@@ -84,7 +84,7 @@ void forward_backend_span(const ggml_backend_trace_span * span, void *) {
-     }
-     const uint64_t parent = backend_span_parent(*span);
-     deliver_span(next_span_id(), parent, span->name, span->detail,
--            span->start_unix_ns, span->end_unix_ns, nullptr, 0);
-+            span->start_unix_ns, span->end_unix_ns, span->value_name, span->value);
- }
- 
- const char * buffer_usage_name(enum ggml_backend_buffer_usage usage) {
-diff --git a/tests/test-skippy-tracing.cpp b/tests/test-skippy-tracing.cpp
-index 804c2f7e0405196fc1f2bc665f0471335b90d6ae..c9d33fd1bd51b2014bb34f44b37fc08c3e8ecbb2 100644
---- a/tests/test-skippy-tracing.cpp
-+++ b/tests/test-skippy-tracing.cpp
-@@ -203,19 +203,19 @@ int check_backend() {
- 
-     // a span the backend kept from before the install has no parent
-     g_spans.clear();
--    ggml_backend_trace_span span = { 0, "test.kept", "kept detail", 1000, 2000 };
-+    ggml_backend_trace_span span = { 0, "test.kept", "kept detail", 1000, 2000, nullptr, 0 };
-     g_backend_span_callback(&span, g_backend_span_user_data);
-     // one from this thread joins its tag, or its open scope
-     const int64_t now = unix_now_ns();
--    span = { 0, "test.backend", "pipeline", now, now + 10 };
-+    span = { 0, "test.backend", "pipeline", now, now + 10, "bytes", 4096 };
-     g_backend_span_callback(&span, g_backend_span_user_data);
-     {
-         skippy_trace::scope open("test.open");
--        span = { 5, "test.nested", nullptr, now, now + 10 };
-+        span = { 5, "test.nested", nullptr, now, now + 10, nullptr, 0 };
-         g_backend_span_callback(&span, g_backend_span_user_data);
-     }
-     // a backend tag wins outside a scope (a dispatch worker encoding)
--    span = { 9, "test.worker", nullptr, now, now + 10 };
-+    span = { 9, "test.worker", nullptr, now, now + 10, nullptr, 0 };
-     g_backend_span_callback(&span, g_backend_span_user_data);
- 
-     const auto * kept   = find_span("test.kept");
-@@ -230,6 +230,8 @@ int check_backend() {
-     CHECK(worker->span.parent == 9);
-     CHECK((owned->span.id & SKIPPY_NATIVE_SPAN_ID_BIT) != 0);
-     CHECK(owned->span.start_unix_ns == now && owned->span.end_unix_ns == now + 10);
-+    CHECK(owned->span.value == 4096 && owned->span.value_name != nullptr && std::strcmp(owned->span.value_name, "bytes") == 0);
-+    CHECK(kept->span.value_name == nullptr);
- 
-     ggml_backend_command_timing timing = {};
-     timing.tag                   = 77;

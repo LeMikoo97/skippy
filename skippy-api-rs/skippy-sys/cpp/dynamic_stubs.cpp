@@ -246,7 +246,6 @@ namespace {
        struct skippy_model** out_model, struct skippy_error** out_error),                          \
       (path, config, out_model, out_error))                                                        \
     X(skippy_runtime_config_default, struct skippy_runtime_config, (void), ())                     \
-    X(skippy_session_batch_size, int32_t, (const struct skippy_session* session), (session))       \
     X(skippy_session_create, enum skippy_status,                                                   \
       (struct skippy_model * model, struct skippy_session * *out_session,                          \
        struct skippy_error * *out_error),                                                          \
@@ -409,6 +408,16 @@ using ggml_backend_set_buffer_event_callback_fn =
 std::atomic<ggml_backend_set_buffer_event_callback_fn>
     ggml_backend_set_buffer_event_callback_target{nullptr};
 
+using llama_set_trace_span_callback_fn = void (*)(llama_trace_span_callback callback,
+                                                  void* user_data);
+std::atomic<llama_set_trace_span_callback_fn> llama_set_trace_span_callback_target{nullptr};
+
+using llama_set_trace_tag_fn = void (*)(uint64_t tag);
+std::atomic<llama_set_trace_tag_fn> llama_set_trace_tag_target{nullptr};
+
+using llama_trace_current_span_id_fn = uint64_t (*)();
+std::atomic<llama_trace_current_span_id_fn> llama_trace_current_span_id_target{nullptr};
+
 using ggml_abort_fn = void (*)(const char* file, int line, const char* fmt, ...);
 std::atomic<ggml_abort_fn> ggml_abort_target{nullptr};
 
@@ -477,6 +486,28 @@ ggml_backend_set_buffer_event_callback(ggml_backend_buffer_event_callback_t call
     if (target != nullptr) {
         target(callback, user_data);
     }
+}
+
+extern "C" void llama_set_trace_span_callback(llama_trace_span_callback callback, void* user_data) {
+    const llama_set_trace_span_callback_fn target =
+        llama_set_trace_span_callback_target.load(std::memory_order_acquire);
+    if (target != nullptr) {
+        target(callback, user_data);
+    }
+}
+
+extern "C" void llama_set_trace_tag(uint64_t tag) {
+    const llama_set_trace_tag_fn target =
+        llama_set_trace_tag_target.load(std::memory_order_acquire);
+    if (target != nullptr) {
+        target(tag);
+    }
+}
+
+extern "C" uint64_t llama_trace_current_span_id() {
+    const llama_trace_current_span_id_fn target =
+        llama_trace_current_span_id_target.load(std::memory_order_acquire);
+    return target != nullptr ? target() : 0;
 }
 
 extern "C" void ggml_abort(const char* file, int line, const char* fmt, ...) {
@@ -613,6 +644,19 @@ extern "C" bool skippy_sys_bind_dynamic_symbols(const void* (*lookup)(const char
         const_cast<void*>(lookup("ggml_backend_set_buffer_event_callback", ctx)));
     ggml_backend_set_buffer_event_callback_target.store(buffer_event_resolved,
                                                         std::memory_order_release);
+
+    const auto trace_span_cb_resolved = reinterpret_cast<llama_set_trace_span_callback_fn>(
+        const_cast<void*>(lookup("llama_set_trace_span_callback", ctx)));
+    llama_set_trace_span_callback_target.store(trace_span_cb_resolved, std::memory_order_release);
+
+    const auto trace_tag_resolved = reinterpret_cast<llama_set_trace_tag_fn>(
+        const_cast<void*>(lookup("llama_set_trace_tag", ctx)));
+    llama_set_trace_tag_target.store(trace_tag_resolved, std::memory_order_release);
+
+    const auto trace_current_span_resolved = reinterpret_cast<llama_trace_current_span_id_fn>(
+        const_cast<void*>(lookup("llama_trace_current_span_id", ctx)));
+    llama_trace_current_span_id_target.store(trace_current_span_resolved,
+                                             std::memory_order_release);
     return true;
 }
 

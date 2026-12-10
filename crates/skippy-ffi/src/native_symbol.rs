@@ -60,7 +60,4 @@ native_symbols! {
     SKIPPY_EMIT_DEVICE_EVENT = skippy_emit_device_event,
     SKIPPY_EMIT_DIAGNOSTIC_EVENT = skippy_emit_diagnostic_event,
     SKIPPY_EMIT_UNLOAD_EVENT = skippy_emit_unload_event,
-    SKIPPY_SET_NATIVE_SPAN_CALLBACK = skippy_set_native_span_callback,
-    SKIPPY_SET_GPU_COMMAND_TIMING_CALLBACK = skippy_set_gpu_command_timing_callback,
-    SKIPPY_SET_TRACE_TAG = skippy_set_trace_tag,
 }

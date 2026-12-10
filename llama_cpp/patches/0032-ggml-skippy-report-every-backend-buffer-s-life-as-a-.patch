@@ -15,8 +15,7 @@ Claude-Session: https://claude.ai/code/session_01QA3dWey3RBtBgDz1Tery9Y
 ---
  ggml/include/ggml-backend.h | 29 ++++++++++++++++
  ggml/src/ggml-backend.cpp   | 67 +++++++++++++++++++++++++++++++++++++
- src/skippy/tracing.cpp      | 36 ++++++++++++++++++++
- 3 files changed, 132 insertions(+)
+ 2 files changed, 96 insertions(+)
 
 diff --git a/ggml/include/ggml-backend.h b/ggml/include/ggml-backend.h
 index c73210ab5baa4c10e76e8e6ea330c83dd47cf6d5..83ad19bea934f83f6d9e2921475925986ae35b77 100644
@@ -163,65 +162,4 @@ index c8c05e442267e3b40d5afedefee364911fb82486..7b4d3a6d0da3fdc5435a8c9a52969256
 +        buffer_event(GGML_BACKEND_BUFFER_EVENT_USAGE, buffer);
      }
  }
- 
-diff --git a/src/skippy/tracing.cpp b/src/skippy/tracing.cpp
-index 29e9047b1efd97cd7087aa8953c5a50aff7661bf..48d827d34436ed1e2bb9515e3da7d34490137c5f 100644
---- a/src/skippy/tracing.cpp
-+++ b/src/skippy/tracing.cpp
-@@ -6,6 +6,7 @@
- #include <array>
- #include <atomic>
- #include <chrono>
-+#include <cstdio>
- 
- namespace {
- 
-@@ -86,6 +87,39 @@ void forward_backend_span(const ggml_backend_trace_span * span, void *) {
-             span->start_unix_ns, span->end_unix_ns, nullptr, 0);
- }
- 
-+const char * buffer_usage_name(enum ggml_backend_buffer_usage usage) {
-+    switch (usage) {
-+        case GGML_BACKEND_BUFFER_USAGE_WEIGHTS: return "weights";
-+        case GGML_BACKEND_BUFFER_USAGE_COMPUTE: return "compute";
-+        case GGML_BACKEND_BUFFER_USAGE_ANY:     return "any";
-+    }
-+    return "other";
-+}
-+
-+const char * buffer_event_name(enum ggml_backend_buffer_event_kind kind) {
-+    switch (kind) {
-+        case GGML_BACKEND_BUFFER_EVENT_ALLOC: return "ggml.buffer_alloc";
-+        case GGML_BACKEND_BUFFER_EVENT_USAGE: return "ggml.buffer_usage";
-+        case GGML_BACKEND_BUFFER_EVENT_FREE:  return "ggml.buffer_free";
-+    }
-+    return "ggml.buffer";
-+}
-+
-+// A buffer's life as instant spans, so a trace can say what device memory
-+// is made of: detail is "<type> <usage> <id>", the value its size in bytes.
-+void forward_buffer_event(const ggml_backend_buffer_event * event, void *) {
-+    if (event == nullptr) {
-+        return;
-+    }
-+    char detail[96];
-+    std::snprintf(detail, sizeof(detail), "%s %s %p",
-+            event->buft_name != nullptr ? event->buft_name : "?",
-+            buffer_usage_name(event->usage), static_cast<const void *>(event->buffer));
-+    const int64_t now = unix_now_ns();
-+    deliver_span(next_span_id(), t_current != 0 ? t_current : t_tag, buffer_event_name(event->kind), detail,
-+            now, now, "bytes", static_cast<int64_t>(event->size));
-+}
-+
- // the names skippy/tracing.h documents for ggml_backend_op_class
- const char * op_class_name(int32_t op_class) {
-     switch (op_class) {
-@@ -234,6 +268,8 @@ enum skippy_status skippy_set_native_span_callback(
-             set_callback(callback != nullptr ? forward_backend_span : nullptr, nullptr);
-         }
-     }
-+    // Buffers alive now are replayed from this thread as allocations.
-+    ggml_backend_set_buffer_event_callback(callback != nullptr ? forward_buffer_event : nullptr, nullptr);
- 
-     // Skippy and llama report their own spans with or without a backend.
-     return SKIPPY_STATUS_OK;
+

@@ -931,6 +931,7 @@ mod tests {
             dflash_split: Some(Box::new(DFlashSplitSession::with_captured(rows))),
             signal_history: Vec::new(),
             token_history: Vec::new(),
+            state: skippy::SessionState::new().expect("split dflash test session state"),
         }
     }
 
@@ -1039,6 +1040,7 @@ mod tests {
             dflash_split: None,
             signal_history: Vec::new(),
             token_history: Vec::new(),
+            state: skippy::SessionState::new().expect("split dflash test session state"),
         };
         session.dflash_mark_unattended(true);
         assert!(session.dflash_split.is_none());
@@ -1198,6 +1200,7 @@ mod tests {
             dflash_split: None,
             signal_history: Vec::new(),
             token_history: Vec::new(),
+            state: skippy::SessionState::new().expect("split dflash test session state"),
         }
     }
 

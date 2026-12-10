@@ -9,7 +9,7 @@ description: Generated reference for the capability-oriented Skippy C ABI.
 
 This reference is generated from the patched llama.cpp public headers. It documents the native C ABI used by Skippy's Rust FFI layer and staged runtime. The ABI is experimental and versioned for lockstep native/Rust builds.
 
-Current generated surface: **14 headers** and **108 exported functions**.
+Current generated surface: **12 headers** and **103 exported functions**.
 
 ## Quick navigation
 
@@ -67,12 +67,6 @@ Current generated surface: **14 headers** and **108 exported functions**.
       </div>
     </section>
     <section class="skippy-api-index__group">
-      <a class="skippy-api-index__group-title" href="#skippy-header-logprobs-h"><code>logprobs.h</code><span>1 function</span></a>
-      <div class="skippy-api-index__functions">
-        <a href="#skippy-fn-skippy-session-take-token-logprobs"><code>skippy_session_take_token_logprobs</code></a>
-      </div>
-    </section>
-    <section class="skippy-api-index__group">
       <a class="skippy-api-index__group-title" href="#skippy-header-receipts-h"><code>receipts.h</code><span>18 functions</span></a>
       <div class="skippy-api-index__functions">
         <a href="#skippy-fn-skippy-model-set-receipt-recorder"><code>skippy_model_set_receipt_recorder</code></a>
@@ -96,7 +90,7 @@ Current generated surface: **14 headers** and **108 exported functions**.
       </div>
     </section>
     <section class="skippy-api-index__group">
-      <a class="skippy-api-index__group-title" href="#skippy-header-runtime-h"><code>runtime.h</code><span>24 functions</span></a>
+      <a class="skippy-api-index__group-title" href="#skippy-header-runtime-h"><code>runtime.h</code><span>23 functions</span></a>
       <div class="skippy-api-index__functions">
         <a href="#skippy-fn-skippy-runtime-config-default"><code>skippy_runtime_config_default</code></a>
         <a href="#skippy-fn-skippy-model-open"><code>skippy_model_open</code></a>
@@ -112,7 +106,6 @@ Current generated surface: **14 headers** and **108 exported functions**.
         <a href="#skippy-fn-skippy-session-create-from-resident-prefix"><code>skippy_session_create_from_resident_prefix</code></a>
         <a href="#skippy-fn-skippy-session-llama-context"><code>skippy_session_llama_context</code></a>
         <a href="#skippy-fn-skippy-session-position"><code>skippy_session_position</code></a>
-        <a href="#skippy-fn-skippy-session-batch-size"><code>skippy_session_batch_size</code></a>
         <a href="#skippy-fn-skippy-session-sequence-id"><code>skippy_session_sequence_id</code></a>
         <a href="#skippy-fn-skippy-session-begin-external-decode"><code>skippy_session_begin_external_decode</code></a>
         <a href="#skippy-fn-skippy-session-end-external-decode"><code>skippy_session_end_external_decode</code></a>
@@ -176,14 +169,6 @@ Current generated surface: **14 headers** and **108 exported functions**.
         <a href="#skippy-fn-skippy-parse-chat-response-json"><code>skippy_parse_chat_response_json</code></a>
       </div>
     </section>
-    <section class="skippy-api-index__group">
-      <a class="skippy-api-index__group-title" href="#skippy-header-tracing-h"><code>tracing.h</code><span>3 functions</span></a>
-      <div class="skippy-api-index__functions">
-        <a href="#skippy-fn-skippy-set-native-span-callback"><code>skippy_set_native_span_callback</code></a>
-        <a href="#skippy-fn-skippy-set-gpu-command-timing-callback"><code>skippy_set_gpu_command_timing_callback</code></a>
-        <a href="#skippy-fn-skippy-set-trace-tag"><code>skippy_set_trace_tag</code></a>
-      </div>
-    </section>
   </div>
 </div>
 
@@ -205,7 +190,6 @@ Capability consumers can include a narrower header:
 | `include/skippy/common.h` | ABI versioning, feature discovery, status codes, and errors. Every other public Skippy header depends on this capability boundary. The ABI is intentionally C-compatible so Rust and other native callers do not depend on private llama.cpp C++ layouts. |
 | `include/skippy/events.h` | Versioned callbacks for model-open and runtime lifecycle progress. Event reporters are optional and operation-scoped. A reporter must remain valid until the corresponding model-open call returns. |
 | `include/skippy/execution.h` | Prefill, decode, verification, activation-frame, and batched execution. |
-| `include/skippy/logprobs.h` | Per-token log-probabilities recorded while sampling, for OpenAI-style logprobs. A decode call whose sampling config sets SKIPPY_SAMPLING_FLAG_LOGPROBS records, for every token it samples, the token's log-probability and the most likely alternatives. The distribution is the model's raw one: softmax of the logits at temperature 1, before penalties, truncation or temperature, which is what OpenAI-compatible clients and output verifiers compare against. |
 | `include/skippy/receipts.h` | Recording and replay for verifiable inference receipts. A receipt commits, for every layer a stage runs, to the residual stream entering the layer and to the values entering and leaving its token-mixing regions (attention, recurrent state updates), with KV-cache rows as stored. Which ops mix tokens is decided per ggml op from the built graph; a graph with an op outside that table, or one that breaks a receipt guard, is reported as unreceiptable with the reason (docs/design/RECEIPTS_GLUE.md). While serving, the recorder reports each ubatch: its geometry (tokens, sequences, positions, output rows, KV cells, n_kv), the stage input rows, and the committed tensors of every layer. It also reports every KV-cache operation that changes which cells a sequence holds. To open a challenge, the caller replays the recorded ubatches of one sequence in a scratch context of the same model. Other sequences' columns are replaced by dummy columns at the recorded cells, and the recorded cells and n_kv are forced, so the challenged sequence computes bit for bit what it computed while serving. The replay also reports the inputs and outputs of every weight matmul of the challenged layer. An auditor checks the glue between those values by evaluating the layer itself: skippy_model_eval_receipt_glue() computes one layer on opened values, with every weight matmul and token-mixing output replaced by the opened value. |
 | `include/skippy/runtime.h` | Model loading, session lifecycle, and llama.cpp context access. |
 | `include/skippy/sampling.h` | Sampling parameters shared by single-token and batched decode calls. |
@@ -213,7 +197,6 @@ Capability consumers can include a narrower header:
 | `include/skippy/stage_plan.h` | Metadata-only construction and inspection of guarded stage plans. |
 | `include/skippy/state.h` | Moves KV, recurrent, checkpoint, and resident-prefix state. |
 | `include/skippy/tokenization.h` | Token, detokenization, chat-template, and chat-response helpers. |
-| `include/skippy/tracing.h` | Where time goes inside native calls: native spans and GPU command timing. Requires SKIPPY_FEATURE_NATIVE_TRACING. Two callbacks report what a native call did, for a caller that already times the call itself. Native spans name the phases of host work (preparing a batch, building and allocating the llama graph, encoding it, waiting for the device, extracting outputs, sampling, and in a backend that reports them, compiling kernel libraries and pipelines); each arrives when it ends, on the thread that did the work. GPU command timing reports each unit of device work (Metal: a command buffer) once the device has finished it, on a backend completion thread. Both carry the tag the calling thread set with skippy_set_trace_tag, so a caller that sets a fresh tag before each native call can place everything the call caused under it, though spans and device records arrive later. |
 
 <a id="skippy-abi-conventions"></a>
 ## ABI conventions
@@ -647,25 +630,6 @@ LLAMA_API enum skippy_status skippy_session_copy_output_activation_frame(
         void * output_payload,
         size_t output_payload_capacity,
         size_t * out_output_payload_bytes,
-        struct skippy_error ** out_error);
-```
-
-<a class="skippy-api-backlink" href="#skippy-function-index">↩ Back to function index</a>
-
-<a id="skippy-header-logprobs-h"></a>
-### `logprobs.h`
-
-<a id="skippy-fn-skippy-session-take-token-logprobs"></a>
-#### `skippy_session_take_token_logprobs`
-
-Moves recorded per-token log-probabilities out of the session, oldest first. Copies up to capacity entries into out_entries and removes them from the session. With out_entries NULL or capacity 0, nothing is removed and out_count receives the number of pending entries. Entries are also dropped when the session resets.
-
-```cpp
-LLAMA_API enum skippy_status skippy_session_take_token_logprobs(
-         struct skippy_session * session,
-        struct skippy_token_logprobs * out_entries,
-        size_t capacity,
-        size_t * out_count,
         struct skippy_error ** out_error);
 ```
 
@@ -1108,16 +1072,6 @@ Returns the session's current token position.
 
 ```cpp
 LLAMA_API int32_t skippy_session_position(
-         const struct skippy_session * session);
-```
-
-<a id="skippy-fn-skippy-session-batch-size"></a>
-#### `skippy_session_batch_size`
-
-Returns the native batch width currently configured for the session.
-
-```cpp
-LLAMA_API int32_t skippy_session_batch_size(
          const struct skippy_session * session);
 ```
 
@@ -1758,59 +1712,20 @@ SKIPPY_COMMON_API enum skippy_status skippy_parse_chat_response_json(
 
 <a class="skippy-api-backlink" href="#skippy-function-index">↩ Back to function index</a>
 
-<a id="skippy-header-tracing-h"></a>
-### `tracing.h`
-
-<a id="skippy-fn-skippy-set-native-span-callback"></a>
-#### `skippy_set_native_span_callback`
-
-Installs the process-global native span callback. Install once, before the calls to observe; a null callback stops reporting. A callback already running may finish after it is cleared. Installing reaches every loaded backend, which may initialise the backend registry on the calling thread. Backend spans that ended before a backend received its first callback (device initialisation compiles kernel libraries) are delivered from within this call: those that began during it under the calling thread's tag, earlier ones with no parent.
-
-```cpp
-LLAMA_API enum skippy_status skippy_set_native_span_callback(
-         skippy_native_span_callback callback,
-        void * user_data);
-```
-
-<a id="skippy-fn-skippy-set-gpu-command-timing-callback"></a>
-#### `skippy_set_gpu_command_timing_callback`
-
-Installs the process-global GPU command timing callback. Install once, before submitting work; a null callback stops reporting. A callback already running may finish after it is cleared. Returns SKIPPY_STATUS_UNSUPPORTED when no loaded backend reports command timing.
-
-```cpp
-LLAMA_API enum skippy_status skippy_set_gpu_command_timing_callback(
-         skippy_gpu_command_timing_callback callback,
-        void * user_data);
-```
-
-<a id="skippy-fn-skippy-set-trace-tag"></a>
-#### `skippy_set_trace_tag`
-
-Sets the calling thread's trace tag for the work it does afterwards. Native spans without an enclosing native span, and GPU work the thread submits, carry the tag. Thread-local and cheap; pass 0 to stop tagging. Tags should leave SKIPPY_NATIVE_SPAN_ID_BIT clear. Backends see the tag once either callback has been installed.
-
-```cpp
-LLAMA_API void skippy_set_trace_tag(
-        uint64_t tag);
-```
-
-<a class="skippy-api-backlink" href="#skippy-function-index">↩ Back to function index</a>
-
 <a id="skippy-native-declarations"></a>
 ## Native declarations
 
 The headers also define the following enums, structs, opaque handles, and ABI constants:
 
 - `activation.h`: `skippy_activation_part_desc`, `skippy_activation_boundary_desc`, `skippy_activation_desc`, `SKIPPY_ACTIVATION_FRAME_VERSION = 2`, `SKIPPY_ACTIVATION_BOUNDARY_DESC_VERSION = 2`, `SKIPPY_ACTIVATION_IDENTITY_BYTES = 32`, `SKIPPY_ACTIVATION_MAX_DIMS = 4`, `SKIPPY_ACTIVATION_MAX_PARTS = 16`, `SKIPPY_ACTIVATION_PART_OPTIONAL = (UINT32_C(1) << 0)`
-- `common.h`: `skippy_feature`, `skippy_status`, `skippy_error`, `skippy_abi_version`, `SKIPPY_ABI_VERSION_MAJOR = 0`, `SKIPPY_ABI_VERSION_MINOR = 1`, `SKIPPY_ABI_VERSION_PATCH = 91`, `SKIPPY_FEATURE_RUNTIME_EVENT_REPORTER = ((uint64_t)1 << 31)`, `SKIPPY_FEATURE_MODEL_LOAD_EVENTS_V2 = ((uint64_t)1 << 32)`, `SKIPPY_FEATURE_KV_EVENTS = ((uint64_t)1 << 33)`, `SKIPPY_FEATURE_DEVICE_EVENTS = ((uint64_t)1 << 34)`, `SKIPPY_FEATURE_DIAGNOSTIC_EVENTS = ((uint64_t)1 << 35)`, `SKIPPY_FEATURE_NATIVE_TRACING = (UINT64_C(1) << 43)`, `SKIPPY_FEATURE_UNLOAD_EVENTS = ((uint64_t)1 << 36)`, `SKIPPY_FEATURE_CACHEGEN_KV_PAGE = (UINT64_C(1) << 39)`
+- `common.h`: `skippy_feature`, `skippy_status`, `skippy_error`, `skippy_abi_version`, `SKIPPY_ABI_VERSION_MAJOR = 0`, `SKIPPY_ABI_VERSION_MINOR = 1`, `SKIPPY_ABI_VERSION_PATCH = 91`, `SKIPPY_FEATURE_RUNTIME_EVENT_REPORTER = ((uint64_t)1 << 31)`, `SKIPPY_FEATURE_MODEL_LOAD_EVENTS_V2 = ((uint64_t)1 << 32)`, `SKIPPY_FEATURE_KV_EVENTS = ((uint64_t)1 << 33)`, `SKIPPY_FEATURE_DEVICE_EVENTS = ((uint64_t)1 << 34)`, `SKIPPY_FEATURE_DIAGNOSTIC_EVENTS = ((uint64_t)1 << 35)`, `SKIPPY_FEATURE_UNLOAD_EVENTS = ((uint64_t)1 << 36)`, `SKIPPY_FEATURE_CACHEGEN_KV_PAGE = (UINT64_C(1) << 39)`
 - `events.h`: `skippy_runtime_event_v1`, `skippy_runtime_event_reporter_v1`, `SKIPPY_RUNTIME_EVENT_V1_ABI_VERSION = 1`
 - `execution.h`: `skippy_token_score_request`, `skippy_iteration_request`
-- `logprobs.h`: `skippy_logprob_entry`, `skippy_token_logprobs`, `SKIPPY_MAX_TOP_LOGPROBS = 20`
 - `receipts.h`: `skippy_receipt_tensor_kind`, `skippy_receipt_tensor_flag`, `skippy_receipt_tensor`, `skippy_receipt_attention_window_kind`, `skippy_receipt_attention`, `skippy_receipt_ubatch`, `skippy_receipt_memory_op`, `skippy_receipt_memory_event`, `skippy_receipt_replay_kind`, `skippy_receipt_replay_step`, `skippy_receipt_anchor`, `skippy_receipt_glue_value`, `skippy_receipt_glue_request`
 - `runtime.h`: `skippy_load_mode`, `skippy_mtp_source`, `skippy_model`, `skippy_session`, `skippy_activation_boundary_desc`, `skippy_runtime_config`, `SKIPPY_GLM_DSA_POLICY_PROFILE_NONE = 0`, `SKIPPY_GLM_DSA_POLICY_PROFILE_V1 = 1`, `SKIPPY_GLM_DSA_POLICY_DIRECT_SPARSE_ATTN = (UINT32_C(1) << 0)`, `SKIPPY_GLM_DSA_POLICY_DIRECT_SPARSE_PREFILL = (UINT32_C(1) << 1)`, `SKIPPY_GLM_DSA_POLICY_DISABLE_COMPACT_FLASH_ATTN = (UINT32_C(1) << 2)`, `SKIPPY_GLM_DSA_POLICY_UNPROVEN_LARGE_DIRECT_SPARSE_PREFILL = (UINT32_C(1) << 3)`, `SKIPPY_TRISTATE_AUTO = (-1)`, `SKIPPY_TRISTATE_FALSE = (0)`, `SKIPPY_TRISTATE_TRUE = (1)`
 - `sampling.h`: `skippy_sampler_type`, `skippy_sampling_config`, `SKIPPY_MAX_LOGIT_BIAS = 256`, `SKIPPY_MAX_SAMPLERS = 16`, `SKIPPY_MAX_DRY_SEQUENCE_BREAKERS = 8`, `SKIPPY_MAX_DRY_SEQUENCE_BREAKER_BYTES = 16`, `SKIPPY_SAMPLING_FLAG_ENABLED = (1u << 0)`, `SKIPPY_SAMPLING_FLAG_IGNORE_EOS = (1u << 1)`, `SKIPPY_SAMPLING_FLAG_LOGPROBS = (1u << 2)`, `SKIPPY_SAMPLING_FLAG_INDEXED_DRAW = (1u << 3)`
 - `speculative_decoding.h`: `skippy_native_mtp_draft`, `SKIPPY_NATIVE_MTP_MAX_DRAFT_TOKENS = 8`
 - `stage_plan.h`: `skippy_stage_planner`, `skippy_stage_plan`, `skippy_stage_plan_string_ref_v1`, `skippy_stage_planner_tensor_v1`, `skippy_stage_planner_profile_v1`, `skippy_stage_planner_config_v1`, `skippy_stage_plan_value_kind`, `skippy_stage_plan_state_kind`, `skippy_stage_plan_state_access`, `skippy_stage_plan_state_residency`, `skippy_stage_plan_desc_v1`, `skippy_stage_plan_profile_desc_v1`, `skippy_stage_plan_value_desc_v1`, `skippy_stage_plan_state_desc_v1`, `SKIPPY_STAGE_PLANNER_CONFIG_V1_ABI_VERSION = 1`, `SKIPPY_STAGE_PLANNER_TENSOR_V1_ABI_VERSION = 1`, `SKIPPY_STAGE_PLANNER_PROFILE_V1_ABI_VERSION = 1`, `SKIPPY_STAGE_PLAN_DESC_V1_ABI_VERSION = 1`, `SKIPPY_STAGE_PLAN_PROFILE_DESC_V1_ABI_VERSION = 1`, `SKIPPY_STAGE_PLAN_VALUE_DESC_V1_ABI_VERSION = 1`, `SKIPPY_STAGE_PLAN_STATE_DESC_V1_ABI_VERSION = 1`, `SKIPPY_STAGE_PLAN_MAX_DIMS = 4`
 - `state.h`: `skippy_memory_cache_capability`, `skippy_kv_page_flag`, `skippy_kv_page_codec`, `skippy_kv_page_component_role`, `skippy_cachegen_record_kind`, `skippy_cachegen_record_v1`, `skippy_kv_page_component_desc`, `skippy_kv_page_desc`, `skippy_checkpoint_part`, `skippy_checkpoint_view`, `SKIPPY_CACHEGEN_RECORD_V1_ABI_VERSION = 1`
-- `tracing.h`: `skippy_native_span_v1`, `skippy_gpu_command_timing_v1`, `SKIPPY_NATIVE_SPAN_V1_ABI_VERSION = 1`, `SKIPPY_NATIVE_SPAN_ID_BIT = (UINT64_C(1) << 63)`, `SKIPPY_GPU_COMMAND_TIMING_V1_ABI_VERSION = 1`
 
 Source directory: `include/skippy/`. Regenerate this page after changing any public header or exported function.

@@ -16,6 +16,7 @@ fn serial_decode_accepts_explicit_phase_and_matching_position() {
         dflash_split: None,
         signal_history: Vec::new(),
         token_history: Vec::new(),
+        state: skippy::SessionState::new().expect("test session state"),
     };
     let request = IterationBatchRequest {
         session: &mut session,
@@ -46,6 +47,7 @@ fn serial_decode_accepts_framed_origin_for_recurrent_downstream_stage() {
             dflash_split: None,
             signal_history: Vec::new(),
             token_history: Vec::new(),
+            state: skippy::SessionState::new().expect("test session state"),
         };
         let frame = ActivationFrame {
             desc: activation_desc(1),
@@ -86,6 +88,7 @@ fn serial_decode_rejects_invalid_decode_shapes() {
             dflash_split: None,
             signal_history: Vec::new(),
             token_history: Vec::new(),
+            state: skippy::SessionState::new().expect("test session state"),
         };
         let request = IterationBatchRequest {
             session: &mut session,
@@ -116,6 +119,7 @@ fn one_token_prefill_tail_is_explicitly_not_decode() {
         dflash_split: None,
         signal_history: Vec::new(),
         token_history: Vec::new(),
+        state: skippy::SessionState::new().expect("test session state"),
     };
     let request = IterationBatchRequest {
         session: &mut session,
@@ -144,6 +148,7 @@ fn serial_iteration_omits_samples_for_intermediate_stages() {
         dflash_split: None,
         signal_history: Vec::new(),
         token_history: Vec::new(),
+        state: skippy::SessionState::new().expect("test session state"),
     };
     let request = IterationBatchRequest {
         session: &mut session,
@@ -192,6 +197,7 @@ fn batch_session(terminal_stage: bool, batched_activation_exports: bool) -> Stag
         dflash_split: None,
         signal_history: Vec::new(),
         token_history: Vec::new(),
+        state: skippy::SessionState::new().expect("test session state"),
     }
 }
 

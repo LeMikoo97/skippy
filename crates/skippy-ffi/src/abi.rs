@@ -33,13 +33,6 @@ pub const FEATURE_DIAGNOSTIC_EVENTS: u64 =
 pub const FEATURE_UNLOAD_EVENTS: u64 = bindings::skippy::skippy_ffi_bridge_feature_unload_events;
 pub const FEATURE_CACHEGEN_KV_PAGE: u64 =
     bindings::skippy::skippy_ffi_bridge_feature_cachegen_kv_page;
-/// Native span and GPU command timing callbacks (`skippy/tracing.h`).
-pub const FEATURE_NATIVE_TRACING: u64 = bindings::skippy::skippy_ffi_bridge_feature_native_tracing;
-
-pub const NATIVE_SPAN_V1_ABI_VERSION: u32 = 1;
-/// Set in every native span id, so span ids never collide with caller tags.
-pub const NATIVE_SPAN_ID_BIT: u64 = 1 << 63;
-pub const GPU_COMMAND_TIMING_V1_ABI_VERSION: u32 = 1;
 
 pub type IterationRequest = bindings::skippy::skippy_iteration_request;
 pub type TokenScoreRequest = bindings::skippy::skippy_token_score_request;
@@ -135,23 +128,6 @@ pub type SkippyRuntimeEventFailureCode = bindings::skippy::skippy_runtime_event_
 /// callers read it only when `struct_size` covers it.
 pub type SkippyRuntimeEventV1 = bindings::skippy::skippy_runtime_event_v1;
 pub type SkippyRuntimeEventReporterV1 = bindings::skippy::skippy_runtime_event_reporter_v1;
-
-/// One finished phase of native work (`skippy/tracing.h`). Times are Unix
-/// nanoseconds.
-pub type SkippyNativeSpanV1 = bindings::skippy::skippy_native_span_v1;
-pub type SkippyNativeSpanCallback = bindings::skippy::skippy_native_span_callback;
-pub type SkippySetNativeSpanCallbackFn =
-    unsafe extern "C" fn(callback: SkippyNativeSpanCallback, user_data: *mut c_void) -> Status;
-
-/// One unit of device work, such as a Metal command buffer
-/// (`skippy/tracing.h`). Times are Unix nanoseconds; 0 when unobserved.
-pub type SkippyGpuCommandTimingV1 = bindings::skippy::skippy_gpu_command_timing_v1;
-pub type SkippyGpuCommandTimingCallback = bindings::skippy::skippy_gpu_command_timing_callback;
-pub type SkippySetGpuCommandTimingCallbackFn = unsafe extern "C" fn(
-    callback: SkippyGpuCommandTimingCallback,
-    user_data: *mut c_void,
-) -> Status;
-pub type SkippySetTraceTagFn = unsafe extern "C" fn(tag: u64);
 
 pub type Status = bindings::skippy::skippy_status;
 

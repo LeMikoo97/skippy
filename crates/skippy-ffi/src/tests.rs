@@ -43,7 +43,6 @@ fn native_workload_feature_preserves_runtime_event_features() {
     // SAFETY: This process-global ABI query takes no pointers or mutable state.
     let features = unsafe { crate::skippy_abi_features() };
     for expected in [
-        crate::FEATURE_NATIVE_TRACING,
         crate::FEATURE_RUNTIME_EVENT_REPORTER,
         crate::FEATURE_MODEL_LOAD_EVENTS_V2,
         crate::FEATURE_KV_EVENTS,

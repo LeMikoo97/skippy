@@ -21,14 +21,13 @@ diff --git a/include/skippy.h b/include/skippy.h
 index ab9c53fe2c1bd217145c1a1b58ac907a9097f8a4..b3c3353a6b7aa167b14ae8863e7526495b037d88 100644
 --- a/include/skippy.h
 +++ b/include/skippy.h
-@@ -14,7 +14,6 @@
+@@ -12,6 +12,5 @@
+ // Public umbrella for the capability-oriented Skippy C API.
+ #include "skippy/common.h"
  #include "skippy/events.h"
- #include "skippy/tracing.h"
  #include "skippy/runtime.h"
 -#include "skippy/model_source.h"
  #include "skippy/stage_plan.h"
- #include "skippy/activation.h"
- #include "skippy/sampling.h"
 diff --git a/include/skippy/common.h b/include/skippy/common.h
 index 4a1ec630ad2786ab903772949452727dd2a685d5..5723e46a80be5c76321c16a9cec3cef6db5ac3da 100644
 --- a/include/skippy/common.h

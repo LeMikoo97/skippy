@@ -17,34 +17,6 @@ pub const SAMPLING_FLAG_LOGPROBS: u32 = bindings::skippy::SKIPPY_SAMPLING_FLAG_L
 /// token's position, so a receipt's client can replay the draw.
 pub const SAMPLING_FLAG_INDEXED_DRAW: u32 = bindings::skippy::SKIPPY_SAMPLING_FLAG_INDEXED_DRAW;
 
-/// Alternatives recorded per token with [`SAMPLING_FLAG_LOGPROBS`].
-pub const MAX_TOP_LOGPROBS: usize = bindings::skippy::SKIPPY_MAX_TOP_LOGPROBS as usize;
-
-pub type LogprobEntry = bindings::skippy::skippy_logprob_entry;
-pub type TokenLogprobs = bindings::skippy::skippy_token_logprobs;
-
-#[allow(clippy::derivable_impls)]
-impl Default for LogprobEntry {
-    fn default() -> Self {
-        Self {
-            token: 0,
-            logprob: 0.0,
-        }
-    }
-}
-
-#[allow(clippy::derivable_impls)]
-impl Default for TokenLogprobs {
-    fn default() -> Self {
-        Self {
-            token: 0,
-            logprob: 0.0,
-            top_count: 0,
-            top: [LogprobEntry::default(); MAX_TOP_LOGPROBS],
-        }
-    }
-}
-
 pub const NATIVE_MTP_MAX_DRAFT_TOKENS: usize =
     bindings::skippy::SKIPPY_NATIVE_MTP_MAX_DRAFT_TOKENS as usize;
 

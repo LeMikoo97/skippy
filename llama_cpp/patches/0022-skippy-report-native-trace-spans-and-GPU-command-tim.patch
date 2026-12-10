@@ -3,10 +3,8 @@ From: Jared Wyles <jared.wyles@gmail.com>
 Date: Mon, 2 Nov 2026 09:00:00 +1100
 Subject: [PATCH] skippy: report native trace spans and GPU command timing
 
-skippy/tracing.h reports where time goes inside a native call, for a
-caller that already times the call itself. skippy_set_native_span_callback
-delivers one span per finished phase of host work, on the thread that did
-it: Skippy batch preparation, output handling and sampling; llama decode,
+Internal llama trace spans and GPU command timing (`llama_trace_span`).
+`llama_set_trace_span_callback` delivers one span per finished phase of host work, on the thread that did it: Skippy batch preparation, output handling and sampling; llama decode,
 batch init, memory slot search, output reserve, per-ubatch graph build,
 allocation, input upload and submission, output extraction, the recurrent
 state sync and synchronize (the host waiting for the device); sampler
@@ -16,13 +14,12 @@ restore; graph reserve, backend and memory creation, and model load
 (GGUF open, hyperparameters, vocabulary, tensors and their data) at
 startup. Spans nest under the open
 span on their thread, else under the tag the caller set with
-skippy_set_trace_tag, and work a thread does on another's behalf can adopt
+`llama_set_trace_tag`, and work a thread does on another's behalf can adopt
 that thread's open span as its parent; span ids carry
-SKIPPY_NATIVE_SPAN_ID_BIT so they never collide with caller tags.
-skippy_set_gpu_command_timing_callback reports, for each unit of device
+LLAMA_TRACE_SPAN_ID_BIT so they never collide with caller tags.
+Backend command timing callbacks report, for each unit of device
 work, when it was encoded and when the GPU ran it, carrying the submitting
-thread's tag. SKIPPY_FEATURE_NATIVE_TRACING advertises the symbols; with no
-callback installed a span costs one atomic load.
+thread's tag; with no callback installed a span costs one atomic load.
 
 Backends expose the capability through three registry procs,
 ggml_backend_set_command_timing_callback, ggml_backend_set_command_timing_tag
@@ -63,9 +60,8 @@ The first compute of a graph with a new node count reports an
 mtl.graph_ops span whose detail counts the graph's nodes by op, so the
 graphs two runtimes build for the same model can be compared op by op.
 
-The ABI version does not change: SKIPPY_FEATURE_NATIVE_TRACING advertises
-the symbols and the Rust mirror looks them up at run time, so a runtime
-built without this patch simply reports no native spans.
+The ABI version does not change: host tracing consumers attach at runtime
+through `llama_set_trace_span_callback` and the backend registry procs.
 
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
@@ -78,34 +74,30 @@ Claude-Session: https://claude.ai/code/session_01QA3dWey3RBtBgDz1Tery9Y
  ggml/src/ggml-metal/ggml-metal-timing.cpp | 529 ++++++++++++++++++++++
  ggml/src/ggml-metal/ggml-metal-timing.h   | 102 +++++
  ggml/src/ggml-metal/ggml-metal.cpp        |  10 +
- include/skippy.h                          |   1 +
- include/skippy/common.h                   |   2 +
- include/skippy/tracing.h                  | 197 ++++++++
+ include/llama.h                           |  30 +
  src/CMakeLists.txt                        |   1 +
  src/llama-context.cpp                     |  52 ++-
  src/llama-kv-cache.cpp                    |  10 +
  src/llama-memory-recurrent.cpp            |   8 +
  src/llama-model.cpp                       |   3 +
  src/llama-sampler.cpp                     |   7 +
+ src/llama-trace.cpp                       | 122 +++++
  src/llama-vocab.cpp                       |   2 +
  src/llama.cpp                             |   8 +
- src/skippy/abi.cpp                        |   1 +
  src/skippy/activation.cpp                 |   3 +
  src/skippy/execution-batch.cpp            |   6 +
  src/skippy/model_loading.cpp              |  17 +
  src/skippy/sampling.cpp                   |   2 +
  src/skippy/speculative_decoding.cpp       |   2 +
  src/skippy/trace_scope.h                  |  61 +++
- src/skippy/tracing.cpp                    | 272 +++++++++++
  tests/CMakeLists.txt                      |   4 +
- tests/test-skippy-tracing-metal.cpp       | 155 +++++++
- tests/test-skippy-tracing.cpp             | 306 +++++++++++++
- 29 files changed, 2018 insertions(+), 2 deletions(-)
+ tests/test-skippy-tracing-metal.cpp       | 158 +++++++
+ tests/test-skippy-tracing.cpp             | 184 +++++++
+ 26 files changed, 1796 insertions(+), 2 deletions(-)
  create mode 100644 ggml/src/ggml-metal/ggml-metal-timing.cpp
  create mode 100644 ggml/src/ggml-metal/ggml-metal-timing.h
- create mode 100644 include/skippy/tracing.h
+ create mode 100644 src/llama-trace.cpp
  create mode 100644 src/skippy/trace_scope.h
- create mode 100644 src/skippy/tracing.cpp
  create mode 100644 tests/test-skippy-tracing-metal.cpp
  create mode 100644 tests/test-skippy-tracing.cpp
 
@@ -1231,234 +1223,48 @@ index ad75738511e1ea131b394c6953d57b7cafbdeef4..c54e571c84e773c65b6a880628a2a729
      if (strcmp(name, "ggml_backend_metal_tuning_set_fa_vec_override") == 0) {
          return (void *)ggml_backend_metal_tuning_set_fa_vec_override;
      }
-diff --git a/include/skippy.h b/include/skippy.h
-index 85e770881038fddd7094b3132b82d3d0a1bf618e..224bde910238e4bff4d39b80d06f438faa9c7218 100644
---- a/include/skippy.h
-+++ b/include/skippy.h
-@@ -12,6 +12,7 @@
- // Public umbrella for the capability-oriented Skippy C API.
- #include "skippy/common.h"
- #include "skippy/events.h"
-+#include "skippy/tracing.h"
- #include "skippy/runtime.h"
- #include "skippy/model_source.h"
- #include "skippy/stage_plan.h"
-diff --git a/include/skippy/common.h b/include/skippy/common.h
-index cbba9184990715d863c59a19fa68a3a08f72d591..0e7b4f8a2bd23f59f547d121309f79ac66dee349 100644
---- a/include/skippy/common.h
-+++ b/include/skippy/common.h
-@@ -102,6 +102,8 @@ enum skippy_feature {
- #define SKIPPY_FEATURE_KV_EVENTS              ((uint64_t)1 << 33)
- #define SKIPPY_FEATURE_DEVICE_EVENTS          ((uint64_t)1 << 34)
- #define SKIPPY_FEATURE_DIAGNOSTIC_EVENTS      ((uint64_t)1 << 35)
-+/** @brief Native span and GPU command timing callbacks (`skippy/tracing.h`). */
-+#define SKIPPY_FEATURE_NATIVE_TRACING         (UINT64_C(1) << 43)
- #define SKIPPY_FEATURE_UNLOAD_EVENTS          ((uint64_t)1 << 36)
+diff --git a/include/llama.h b/include/llama.h
+index 7a2b918b40eae4a476da4714617eee37a9c2b337..0000000000000000000000000000000000000000 100644
+--- a/include/llama.h
++++ b/include/llama.h
+@@ -1713,6 +1713,37 @@ extern "C" {
+     LLAMA_API void llama_log_get(ggml_log_callback * log_callback, void ** user_data);
+     LLAMA_API void llama_log_set(ggml_log_callback   log_callback, void *  user_data);
  
- #define SKIPPY_FEATURE_CACHEGEN_KV_PAGE       (UINT64_C(1) << 39)
-diff --git a/include/skippy/tracing.h b/include/skippy/tracing.h
-new file mode 100644
-index 0000000000000000000000000000000000000000..e9e57357c8c752581566e1cfa902f6c44b60eee3
---- /dev/null
-+++ b/include/skippy/tracing.h
-@@ -0,0 +1,197 @@
-+#ifndef SKIPPY_TRACING_H
-+#define SKIPPY_TRACING_H
++#define LLAMA_TRACE_SPAN_ABI_VERSION 1
++#define LLAMA_TRACE_SPAN_ID_BIT (UINT64_C(1) << 63)
 +
-+/**
-+ * @file skippy/tracing.h
-+ * @brief Where time goes inside native calls: native spans and GPU command timing.
-+ *
-+ * Requires SKIPPY_FEATURE_NATIVE_TRACING. Two callbacks report what a native
-+ * call did, for a caller that already times the call itself. Native spans
-+ * name the phases of host work (preparing a batch, building and allocating
-+ * the llama graph, encoding it, waiting for the device, extracting outputs,
-+ * sampling, and in a backend that reports them, compiling kernel libraries
-+ * and pipelines); each arrives when it ends, on the thread that did the work.
-+ * GPU command timing reports each unit of device work (Metal: a command
-+ * buffer) once the device has finished it, on a backend completion thread.
-+ * Both carry the tag the calling thread set with skippy_set_trace_tag, so a
-+ * caller that sets a fresh tag before each native call can place everything
-+ * the call caused under it, though spans and device records arrive later.
-+ */
++    // Host-side trace spans for llama internals.
++    // Every span id has LLAMA_TRACE_SPAN_ID_BIT set so ids never collide
++    // with caller tags that leave the top bit clear.
++    struct llama_trace_span {
++        uint32_t abi_version;
++        uint32_t struct_size;
++        uint64_t id;
++        uint64_t parent;
++        const char * name;
++        const char * detail;
++        int64_t start_unix_ns;
++        int64_t end_unix_ns;
++        const char * value_name;
++        int64_t value;
++    };
 +
-+#include "common.h"
++    typedef void (*llama_trace_span_callback)(
++            const struct llama_trace_span * span,
++            void * user_data);
 +
-+#ifdef __cplusplus
-+extern "C" {
-+#endif
++    LLAMA_API void llama_set_trace_span_callback(
++            llama_trace_span_callback callback,
++            void * user_data);
 +
-+#define SKIPPY_NATIVE_SPAN_V1_ABI_VERSION 1
++    LLAMA_API void llama_set_trace_tag(uint64_t tag);
 +
-+/**
-+ * @brief Set in every native span id, so ids never collide with caller tags
-+ * that leave the top bit clear.
-+ */
-+#define SKIPPY_NATIVE_SPAN_ID_BIT (UINT64_C(1) << 63)
++    LLAMA_API uint64_t llama_trace_current_span_id(void);
 +
-+/** @brief One finished phase of native work. */
-+struct skippy_native_span_v1 {
-+    uint32_t abi_version;
-+    uint32_t struct_size;
-+    /** Process-unique and nonzero; SKIPPY_NATIVE_SPAN_ID_BIT is set. */
-+    uint64_t id;
-+    /**
-+     * The enclosing native span's id when there is one, else the reporting
-+     * thread's trace tag, else 0. Children end, and so arrive, before their
-+     * parent.
-+     */
-+    uint64_t parent;
-+    /** Dotted span name such as "llama.graph_compute"; static storage. */
-+    const char * name;
-+    /** Null, or what the span worked on; valid only during the callback. */
-+    const char * detail;
-+    /** Unix nanoseconds. */
-+    int64_t start_unix_ns;
-+    int64_t end_unix_ns;
-+    /** Null, or the name of one measured quantity; static storage. */
-+    const char * value_name;
-+    int64_t value;
-+};
-+
-+/**
-+ * @brief Receives one native span, on the thread that did the work.
-+ *
-+ * That is usually the thread inside the native call, so a slow callback
-+ * slows the call it measures. The span is valid only for the call.
-+ */
-+typedef void (*skippy_native_span_callback)(
-+        const struct skippy_native_span_v1 * span,
-+        void * user_data);
-+
-+/**
-+ * @brief Installs the process-global native span callback.
-+ *
-+ * Install once, before the calls to observe; a null callback stops
-+ * reporting. A callback already running may finish after it is cleared.
-+ * Installing reaches every loaded backend, which may initialise the backend
-+ * registry on the calling thread. Backend spans that ended before a backend
-+ * received its first callback (device initialisation compiles kernel
-+ * libraries) are delivered from within this call: those that began during
-+ * it under the calling thread's tag, earlier ones with no parent.
-+ */
-+LLAMA_API enum skippy_status skippy_set_native_span_callback(
-+        skippy_native_span_callback callback,
-+        void * user_data);
-+
-+#define SKIPPY_GPU_COMMAND_TIMING_V1_ABI_VERSION 1
-+
-+/** @brief Timing of one unit of device work, such as a Metal command buffer. */
-+struct skippy_gpu_command_timing_v1 {
-+    uint32_t abi_version;
-+    uint32_t struct_size;
-+    /** The submitting thread's trace tag; 0 when none was set. */
-+    uint64_t tag;
-+    /** The ggml backend registry name, such as "MTL"; static storage. */
-+    const char * backend_name;
-+    /** Backend instance, and its 1-based graph compute count. */
-+    uint32_t context_id;
-+    uint32_t compute_index;
-+    /** Execution order of this command within its graph compute. */
-+    uint32_t command_index;
-+    uint32_t command_count;
-+    /** Graph nodes encoded into this command. */
-+    uint32_t node_count;
-+    /** 0 when the device completed the command, else a backend status. */
-+    int32_t status;
-+    /** Unix nanoseconds; 0 when the backend did not observe the instant. */
-+    int64_t encode_start_unix_ns;
-+    int64_t encode_end_unix_ns;
-+    int64_t execute_start_unix_ns;
-+    int64_t execute_end_unix_ns;
-+    /**
-+     * What the command's graph nodes do: "attention", "matmul", "recurrent",
-+     * "kv_write" or "other" when every classified node shares that class,
-+     * else "mixed"; static storage. Views and reshapes have no class.
-+     * Attention is flash attention, or the masked soft max and K/Q, K/Q/V
-+     * products of unfused attention; recurrent is SSM, RWKV, gated linear
-+     * attention and delta-net state, and copies to or from its cache.
-+     */
-+    const char * op_class;
-+    /** The model layer of the command's first layer-named node; -1 when unknown. */
-+    int32_t layer;
-+    /**
-+     * 1 when the backend split this graph at op class boundaries so each
-+     * command holds one class (Metal: GGML_METAL_OP_PROFILE=1), else 0.
-+     */
-+    uint32_t split_by_class;
-+    /**
-+     * Attention nodes: the most KV cells one query addresses (the row list
-+     * length for attention that reads per-sequence row lists, else the K/V
-+     * span; for unfused attention, the K/Q product's K span), the most query
-+     * rows one node processes, how many nodes read row lists, and how many
-+     * are flash attention (unfused attention has none).
-+     */
-+    uint32_t attention_kv_cells;
-+    uint32_t attention_queries;
-+    uint32_t attention_row_list_nodes;
-+    uint32_t attention_flash_nodes;
-+    /** Graph nodes by class. */
-+    uint32_t attention_nodes;
-+    uint32_t matmul_nodes;
-+    uint32_t recurrent_nodes;
-+    uint32_t kv_write_nodes;
-+    uint32_t other_nodes;
-+    /**
-+     * Bytes the nodes read, by class: weights and activations for mat-muls;
-+     * for gathers from and row writes into a cache, only the rows read or
-+     * written; for attention only the K/V rows its nodes address.
-+     */
-+    uint64_t attention_bytes;
-+    uint64_t matmul_bytes;
-+    uint64_t recurrent_bytes;
-+    uint64_t kv_write_bytes;
-+    uint64_t other_bytes;
-+    /**
-+     * Recurrent state caches: the most states one gather reads (the states
-+     * of the batch's sequences and every state between them), and the most
-+     * of those a copy writes back unchanged because no sequence in the batch
-+     * owns them.
-+     */
-+    uint32_t recurrent_states;
-+    uint32_t recurrent_states_carried;
-+};
-+
-+/**
-+ * @brief Receives one timing record, on a backend-owned completion thread.
-+ *
-+ * The record is valid only for the duration of the call. Return quickly:
-+ * the thread may be serving completion for every command on the device.
-+ */
-+typedef void (*skippy_gpu_command_timing_callback)(
-+        const struct skippy_gpu_command_timing_v1 * timing,
-+        void * user_data);
-+
-+/**
-+ * @brief Installs the process-global GPU command timing callback.
-+ *
-+ * Install once, before submitting work; a null callback stops reporting. A
-+ * callback already running may finish after it is cleared. Returns
-+ * SKIPPY_STATUS_UNSUPPORTED when no loaded backend reports command timing.
-+ */
-+LLAMA_API enum skippy_status skippy_set_gpu_command_timing_callback(
-+        skippy_gpu_command_timing_callback callback,
-+        void * user_data);
-+
-+/**
-+ * @brief Sets the calling thread's trace tag for the work it does afterwards.
-+ *
-+ * Native spans without an enclosing native span, and GPU work the thread
-+ * submits, carry the tag. Thread-local and cheap; pass 0 to stop tagging.
-+ * Tags should leave SKIPPY_NATIVE_SPAN_ID_BIT clear. Backends see the tag
-+ * once either callback has been installed.
-+ */
-+LLAMA_API void skippy_set_trace_tag(uint64_t tag);
-+
-+#ifdef __cplusplus
-+}
-+#endif
-+
-+#endif // SKIPPY_TRACING_H
+     //
+     // Performance utils
+     //
 diff --git a/src/CMakeLists.txt b/src/CMakeLists.txt
 index 05a9726b3d33de342b8477d624e0ad3469427e87..f470927aa3d95fe04ea6ca9a80c9e6616923dbc2 100644
 --- a/src/CMakeLists.txt
@@ -1466,7 +1272,7 @@ index 05a9726b3d33de342b8477d624e0ad3469427e87..f470927aa3d95fe04ea6ca9a80c9e661
 @@ -63,5 +63,6 @@ add_library(llama
              skippy/abi.cpp
              skippy/block_boundaries.cpp
-+            skippy/tracing.cpp
++            llama-trace.cpp
              skippy/glm_dsa.cpp
              skippy/graph_dependencies.cpp
              skippy/graph_identity.cpp
@@ -1978,18 +1784,6 @@ index 10beaeed437b806f70d4cf4382ef41a5b09334ee..bad9730ba0830c202cce3eb77225131a
  
          return {0, model_ptr.release()};
      } catch (const std::exception & err) {
-diff --git a/src/skippy/abi.cpp b/src/skippy/abi.cpp
-index ceed6e5d36ca9521bbba0d32a176defb2a425b3b..15c5c343bc42e295cb01a435d71b6d3b59096c3f 100644
---- a/src/skippy/abi.cpp
-+++ b/src/skippy/abi.cpp
-@@ -43,6 +43,7 @@ uint64_t skippy_abi_features(void) {
-            SKIPPY_FEATURE_MODEL_LOAD_EVENTS_V2 |
-            SKIPPY_FEATURE_KV_EVENTS |
-            SKIPPY_FEATURE_DEVICE_EVENTS |
-+           SKIPPY_FEATURE_NATIVE_TRACING |
-            SKIPPY_FEATURE_DIAGNOSTIC_EVENTS |
-            SKIPPY_FEATURE_UNLOAD_EVENTS |
-            SKIPPY_FEATURE_CACHEGEN_KV_PAGE;
 diff --git a/src/skippy/activation.cpp b/src/skippy/activation.cpp
 index 529a36f658429782e706fb63be14d32557c407a5..58a4c399979e8f8b38ecc4e322d872882e1dd37f 100644
 --- a/src/skippy/activation.cpp
@@ -2199,7 +1993,7 @@ index 0000000000000000000000000000000000000000..b64d9da37e7f08800fee12329d90e683
 @@ -0,0 +1,61 @@
 +#pragma once
 +
-+// Native trace spans (skippy/tracing.h) for Skippy and llama internals. With
++// Native trace spans (llama.h) for Skippy and llama internals. With
 +// no span callback installed a scope costs one atomic load.
 +
 +#include <cstdint>
@@ -2258,45 +2052,38 @@ index 0000000000000000000000000000000000000000..b64d9da37e7f08800fee12329d90e683
 +};
 +
 +} // namespace skippy_trace
-diff --git a/src/skippy/tracing.cpp b/src/skippy/tracing.cpp
+diff --git a/src/llama-trace.cpp b/src/llama-trace.cpp
 new file mode 100644
 index 0000000000000000000000000000000000000000..9aa48e08c0710174796a9bf7c1303810361a833d
 --- /dev/null
-+++ b/src/skippy/tracing.cpp
-@@ -0,0 +1,272 @@
-+#include "skippy/tracing.h"
++++ b/src/llama-trace.cpp
+@@ -0,0 +1,126 @@
++#include "llama.h"
 +#include "skippy/trace_scope.h"
 +
-+#include "ggml-backend.h"
-+
-+#include <array>
 +#include <atomic>
 +#include <chrono>
++#include <cstdint>
++#include <thread>
 +
 +namespace {
 +
-+// Each supporting backend registry gets its own forwarder, so a record can
-+// name the backend it came from.
-+constexpr size_t MAX_TRACING_BACKENDS = 4;
++constexpr uint64_t LLAMA_TRACE_SPAN_SOURCE_BIT = UINT64_C(1) << 62;
 +
-+std::atomic<skippy_native_span_callback> g_span_callback { nullptr };
-+std::atomic<void *>                      g_span_user_data { nullptr };
-+
-+std::atomic<skippy_gpu_command_timing_callback> g_gpu_callback { nullptr };
-+std::atomic<void *>                             g_gpu_user_data { nullptr };
-+
-+// Read on every tagged native call, so lock-free.
-+std::array<std::atomic<ggml_backend_set_command_timing_tag_t>, MAX_TRACING_BACKENDS> g_tag_setters {};
++std::atomic<llama_trace_span_callback> g_span_callback { nullptr };
++std::atomic<void *>                    g_span_user_data { nullptr };
++std::atomic<uint64_t>                  g_active_callbacks { 0 };
 +
 +std::atomic<uint64_t> g_next_span_id { 0 };
-+
-+// when the span callback was last installed; backend spans kept from before
-+// then have no known parent
-+std::atomic<int64_t> g_span_install_unix_ns { 0 };
 +
 +// the innermost open scope on this thread, and the tag its caller set
 +thread_local uint64_t t_current = 0;
 +thread_local uint64_t t_tag     = 0;
++
++struct callback_guard {
++    callback_guard() noexcept { g_active_callbacks.fetch_add(1, std::memory_order_seq_cst); }
++    ~callback_guard() { g_active_callbacks.fetch_sub(1, std::memory_order_release); }
++};
 +
 +int64_t unix_now_ns() {
 +    return std::chrono::duration_cast<std::chrono::nanoseconds>(
@@ -2304,18 +2091,21 @@ index 0000000000000000000000000000000000000000..9aa48e08c0710174796a9bf7c1303810
 +}
 +
 +uint64_t next_span_id() {
-+    return (g_next_span_id.fetch_add(1, std::memory_order_relaxed) + 1) | SKIPPY_NATIVE_SPAN_ID_BIT;
++    const uint64_t seq = (g_next_span_id.fetch_add(1, std::memory_order_relaxed) + 1) &
++            ((UINT64_C(1) << 62) - 1);
++    return (seq != 0 ? seq : UINT64_C(1)) | LLAMA_TRACE_SPAN_ID_BIT | LLAMA_TRACE_SPAN_SOURCE_BIT;
 +}
 +
 +void deliver_span(
 +        uint64_t id, uint64_t parent, const char * name, const char * detail,
 +        int64_t start_unix_ns, int64_t end_unix_ns, const char * value_name, int64_t value) {
-+    const auto callback = g_span_callback.load(std::memory_order_acquire);
++    callback_guard guard;
++    const auto callback = g_span_callback.load(std::memory_order_seq_cst);
 +    if (callback == nullptr) {
 +        return;
 +    }
-+    skippy_native_span_v1 span = {};
-+    span.abi_version   = SKIPPY_NATIVE_SPAN_V1_ABI_VERSION;
++    llama_trace_span span = {};
++    span.abi_version   = LLAMA_TRACE_SPAN_ABI_VERSION;
 +    span.struct_size   = sizeof(span);
 +    span.id            = id;
 +    span.parent        = parent;
@@ -2326,110 +2116,6 @@ index 0000000000000000000000000000000000000000..9aa48e08c0710174796a9bf7c1303810
 +    span.value_name    = value_name;
 +    span.value         = value;
 +    callback(&span, g_span_user_data.load(std::memory_order_acquire));
-+}
-+
-+// A backend span joins the open scope on its thread when there is one (a
-+// pipeline compiled inside llama.graph_compute), else the tag the backend
-+// carried (a dispatch worker encoding for a tagged call), else the thread's
-+// own tag: device initialisation that the install itself triggered. Spans
-+// kept from before the install began have no parent.
-+uint64_t backend_span_parent(const ggml_backend_trace_span & span) {
-+    if (t_current != 0) {
-+        return t_current;
-+    }
-+    if (span.tag != 0) {
-+        return span.tag;
-+    }
-+    return span.start_unix_ns < g_span_install_unix_ns.load(std::memory_order_acquire) ? 0 : t_tag;
-+}
-+
-+void forward_backend_span(const ggml_backend_trace_span * span, void *) {
-+    if (span == nullptr || span->name == nullptr) {
-+        return;
-+    }
-+    const uint64_t parent = backend_span_parent(*span);
-+    deliver_span(next_span_id(), parent, span->name, span->detail,
-+            span->start_unix_ns, span->end_unix_ns, nullptr, 0);
-+}
-+
-+// the names skippy/tracing.h documents for ggml_backend_op_class
-+const char * op_class_name(int32_t op_class) {
-+    switch (op_class) {
-+        case GGML_BACKEND_OP_CLASS_OTHER:     return "other";
-+        case GGML_BACKEND_OP_CLASS_ATTENTION: return "attention";
-+        case GGML_BACKEND_OP_CLASS_MATMUL:    return "matmul";
-+        case GGML_BACKEND_OP_CLASS_RECURRENT: return "recurrent";
-+        case GGML_BACKEND_OP_CLASS_KV_WRITE:  return "kv_write";
-+        default:                              return "mixed";
-+    }
-+}
-+
-+void fill_op_classes(skippy_gpu_command_timing_v1 & record, const ggml_backend_command_timing & timing) {
-+    record.op_class                 = op_class_name(timing.op_class);
-+    record.layer                    = timing.layer;
-+    record.split_by_class           = timing.split_by_class;
-+    record.attention_kv_cells       = timing.attention_kv_cells;
-+    record.attention_queries        = timing.attention_queries;
-+    record.attention_row_list_nodes = timing.attention_row_list_nodes;
-+    record.attention_flash_nodes    = timing.attention_flash_nodes;
-+    record.attention_nodes          = timing.class_nodes[GGML_BACKEND_OP_CLASS_ATTENTION];
-+    record.matmul_nodes             = timing.class_nodes[GGML_BACKEND_OP_CLASS_MATMUL];
-+    record.recurrent_nodes          = timing.class_nodes[GGML_BACKEND_OP_CLASS_RECURRENT];
-+    record.kv_write_nodes           = timing.class_nodes[GGML_BACKEND_OP_CLASS_KV_WRITE];
-+    record.other_nodes              = timing.class_nodes[GGML_BACKEND_OP_CLASS_OTHER];
-+    record.attention_bytes          = timing.class_bytes[GGML_BACKEND_OP_CLASS_ATTENTION];
-+    record.matmul_bytes             = timing.class_bytes[GGML_BACKEND_OP_CLASS_MATMUL];
-+    record.recurrent_bytes          = timing.class_bytes[GGML_BACKEND_OP_CLASS_RECURRENT];
-+    record.kv_write_bytes           = timing.class_bytes[GGML_BACKEND_OP_CLASS_KV_WRITE];
-+    record.other_bytes              = timing.class_bytes[GGML_BACKEND_OP_CLASS_OTHER];
-+    record.recurrent_states         = timing.recurrent_states;
-+    record.recurrent_states_carried = timing.recurrent_states_carried;
-+}
-+
-+void forward_command_timing(const ggml_backend_command_timing * timing, void * user_data) {
-+    const auto callback = g_gpu_callback.load(std::memory_order_acquire);
-+    if (callback == nullptr || timing == nullptr) {
-+        return;
-+    }
-+    auto * reg = static_cast<ggml_backend_reg_t>(user_data);
-+
-+    skippy_gpu_command_timing_v1 record = {};
-+    record.abi_version           = SKIPPY_GPU_COMMAND_TIMING_V1_ABI_VERSION;
-+    record.struct_size           = sizeof(record);
-+    record.tag                   = timing->tag;
-+    record.backend_name          = reg != nullptr ? ggml_backend_reg_name(reg) : "";
-+    record.context_id            = timing->context_id;
-+    record.compute_index         = timing->compute_index;
-+    record.command_index         = timing->command_index;
-+    record.command_count         = timing->command_count;
-+    record.node_count            = timing->node_count;
-+    record.status                = timing->status;
-+    record.encode_start_unix_ns  = timing->encode_start_unix_ns;
-+    record.encode_end_unix_ns    = timing->encode_end_unix_ns;
-+    record.execute_start_unix_ns = timing->execute_start_unix_ns;
-+    record.execute_end_unix_ns   = timing->execute_end_unix_ns;
-+    fill_op_classes(record, *timing);
-+
-+    callback(&record, g_gpu_user_data.load(std::memory_order_acquire));
-+}
-+
-+template <typename T>
-+T backend_proc(ggml_backend_reg_t reg, const char * name) {
-+    return reinterpret_cast<T>(ggml_backend_reg_get_proc_address(reg, name));
-+}
-+
-+// Remember every backend that takes a tag, so skippy_set_trace_tag reaches
-+// it whichever callback was installed. Returns how many there are.
-+size_t register_tag_setters() {
-+    size_t count = 0;
-+    for (size_t i = 0; i < ggml_backend_reg_count() && count < MAX_TRACING_BACKENDS; ++i) {
-+        const auto set_tag = backend_proc<ggml_backend_set_command_timing_tag_t>(
-+                ggml_backend_reg_get(i), "ggml_backend_set_command_timing_tag");
-+        if (set_tag != nullptr) {
-+            g_tag_setters[count++].store(set_tag, std::memory_order_release);
-+        }
-+    }
-+    return count;
 +}
 +
 +} // namespace
@@ -2477,64 +2163,26 @@ index 0000000000000000000000000000000000000000..9aa48e08c0710174796a9bf7c1303810
 +
 +} // namespace skippy_trace
 +
-+enum skippy_status skippy_set_native_span_callback(
-+        skippy_native_span_callback callback,
++void llama_set_trace_span_callback(
++        llama_trace_span_callback callback,
 +        void * user_data) {
-+    if (callback == nullptr) {
-+        g_span_callback.store(nullptr, std::memory_order_release);
-+    } else {
-+        g_span_install_unix_ns.store(unix_now_ns(), std::memory_order_release);
-+        g_span_user_data.store(user_data, std::memory_order_relaxed);
++    if (g_span_callback.exchange(nullptr, std::memory_order_seq_cst) != nullptr) {
++        while (g_active_callbacks.load(std::memory_order_seq_cst) != 0) {
++            std::this_thread::yield();
++        }
++    }
++    g_span_user_data.store(user_data, std::memory_order_release);
++    if (callback != nullptr) {
 +        g_span_callback.store(callback, std::memory_order_release);
 +    }
-+
-+    register_tag_setters();
-+    for (size_t i = 0; i < ggml_backend_reg_count(); ++i) {
-+        const auto set_callback = backend_proc<ggml_backend_set_trace_span_callback_t>(
-+                ggml_backend_reg_get(i), "ggml_backend_set_trace_span_callback");
-+        if (set_callback != nullptr) {
-+            set_callback(callback != nullptr ? forward_backend_span : nullptr, nullptr);
-+        }
-+    }
-+
-+    // Skippy and llama report their own spans with or without a backend.
-+    return SKIPPY_STATUS_OK;
 +}
 +
-+enum skippy_status skippy_set_gpu_command_timing_callback(
-+        skippy_gpu_command_timing_callback callback,
-+        void * user_data) {
-+    if (callback == nullptr) {
-+        g_gpu_callback.store(nullptr, std::memory_order_release);
-+    } else {
-+        g_gpu_user_data.store(user_data, std::memory_order_relaxed);
-+        g_gpu_callback.store(callback, std::memory_order_release);
-+    }
-+
-+    register_tag_setters();
-+    size_t supported = 0;
-+    for (size_t i = 0; i < ggml_backend_reg_count(); ++i) {
-+        ggml_backend_reg_t reg = ggml_backend_reg_get(i);
-+        const auto set_callback = backend_proc<ggml_backend_set_command_timing_callback_t>(
-+                reg, "ggml_backend_set_command_timing_callback");
-+        if (set_callback != nullptr) {
-+            set_callback(callback != nullptr ? forward_command_timing : nullptr, reg);
-+            ++supported;
-+        }
-+    }
-+
-+    return supported > 0 ? SKIPPY_STATUS_OK : SKIPPY_STATUS_UNSUPPORTED;
-+}
-+
-+void skippy_set_trace_tag(uint64_t tag) {
++void llama_set_trace_tag(uint64_t tag) {
 +    t_tag = tag;
-+    for (const auto & setter : g_tag_setters) {
-+        const auto set_tag = setter.load(std::memory_order_acquire);
-+        if (set_tag == nullptr) {
-+            return;
-+        }
-+        set_tag(tag);
-+    }
++}
++
++uint64_t llama_trace_current_span_id(void) {
++    return t_current;
 +}
 diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
 index 2e017268d51396c450c2d12b672f6ea29ff962db..c152c27d5de2d8a5f0ef291a14d7b04254004525 100644
@@ -2563,18 +2211,16 @@ new file mode 100644
 index 0000000000000000000000000000000000000000..365052e0ed4accc3789f38664163f2c90798d943
 --- /dev/null
 +++ b/tests/test-skippy-tracing-metal.cpp
-@@ -0,0 +1,155 @@
-+// skippy native tracing on the real Metal backend: library initialisation
-+// that ran before the install is still reported, and a tagged graph compute
-+// reports the pipelines it compiled and the command buffers that ran, in
-+// order, on the GPU
+@@ -0,0 +1,160 @@
++// ggml Metal backend tracing directly on the Metal registry procs: library
++// initialisation that ran before the install is still reported, and a tagged
++// graph compute reports the pipelines it compiled and the command buffers
++// that ran, in order, on the GPU
 +
 +#include "ggml-alloc.h"
 +#include "ggml-backend.h"
 +#include "ggml-metal.h"
 +#include "ggml.h"
-+#include "skippy/common.h"
-+#include "skippy/tracing.h"
 +
 +#include <chrono>
 +#include <cstdint>
@@ -2607,17 +2253,17 @@ index 0000000000000000000000000000000000000000..365052e0ed4accc3789f38664163f2c9
 +
 +// timings arrive on Metal's completion thread, spans on encoding threads
 +std::mutex                                g_mutex;
-+std::vector<skippy_gpu_command_timing_v1> g_received;
++std::vector<ggml_backend_command_timing>  g_received;
 +std::vector<received_span>                g_spans;
 +
-+void receive(const skippy_gpu_command_timing_v1 * timing, void *) {
++void receive(const ggml_backend_command_timing * timing, void *) {
 +    std::lock_guard<std::mutex> lock(g_mutex);
 +    g_received.push_back(*timing);
 +}
 +
-+void receive_span(const skippy_native_span_v1 * span, void *) {
++void receive_span(const ggml_backend_trace_span * span, void *) {
 +    std::lock_guard<std::mutex> lock(g_mutex);
-+    g_spans.push_back({ span->name, span->detail != nullptr ? span->detail : "", span->parent,
++    g_spans.push_back({ span->name, span->detail != nullptr ? span->detail : "", span->tag,
 +            span->start_unix_ns, span->end_unix_ns });
 +}
 +
@@ -2645,10 +2291,19 @@ index 0000000000000000000000000000000000000000..365052e0ed4accc3789f38664163f2c9
 +        return 0;
 +    }
 +
++    ggml_backend_reg_t reg = ggml_backend_metal_reg();
++    const auto set_span_cb = reinterpret_cast<ggml_backend_set_trace_span_callback_t>(
++            ggml_backend_reg_get_proc_address(reg, "ggml_backend_set_trace_span_callback"));
++    const auto set_timing_cb = reinterpret_cast<ggml_backend_set_command_timing_callback_t>(
++            ggml_backend_reg_get_proc_address(reg, "ggml_backend_set_command_timing_callback"));
++    const auto set_tag = reinterpret_cast<ggml_backend_set_command_timing_tag_t>(
++            ggml_backend_reg_get_proc_address(reg, "ggml_backend_set_command_timing_tag"));
++    CHECK(set_span_cb != nullptr && set_timing_cb != nullptr && set_tag != nullptr);
++
 +    // the device compiled its libraries before anyone listened
-+    CHECK(skippy_set_native_span_callback(receive_span, nullptr) == SKIPPY_STATUS_OK);
++    set_span_cb(receive_span, nullptr);
 +    CHECK(has_span("mtl.library_init", 0));
-+    CHECK(skippy_set_gpu_command_timing_callback(receive, nullptr) == SKIPPY_STATUS_OK);
++    set_timing_cb(receive, nullptr);
 +
 +    ggml_init_params params = { ggml_tensor_overhead() * 8 + ggml_graph_overhead(), nullptr, true };
 +    ggml_context * ctx = ggml_init(params);
@@ -2666,9 +2321,9 @@ index 0000000000000000000000000000000000000000..365052e0ed4accc3789f38664163f2c9
 +    ggml_backend_tensor_set(b, ones.data(), 0, ggml_nbytes(b));
 +
 +    const auto submitted = std::chrono::system_clock::now();
-+    skippy_set_trace_tag(TAG);
++    set_tag(TAG);
 +    CHECK(ggml_backend_graph_compute(backend, gf) == GGML_STATUS_SUCCESS);
-+    skippy_set_trace_tag(0);
++    set_tag(0);
 +
 +    // the graph's kernels were first used here, by this call
 +    CHECK(has_span("mtl.pipeline_compile", TAG));
@@ -2678,28 +2333,26 @@ index 0000000000000000000000000000000000000000..365052e0ed4accc3789f38664163f2c9
 +        std::this_thread::sleep_for(std::chrono::milliseconds(10));
 +    }
 +
-+    std::vector<skippy_gpu_command_timing_v1> received;
++    std::vector<ggml_backend_command_timing> received;
 +    {
 +        std::lock_guard<std::mutex> lock(g_mutex);
 +        received = g_received;
 +    }
 +    CHECK(!received.empty());
 +
-+    const char * backend_name = ggml_backend_reg_name(ggml_backend_metal_reg());
 +    const int64_t submitted_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
 +            submitted.time_since_epoch()).count();
 +    // mul and add are neither attention, mat-muls, recurrent state nor KV writes
 +    uint32_t other_nodes = 0;
 +    for (const auto & t : received) {
-+        other_nodes += t.other_nodes;
-+        CHECK(std::strcmp(t.op_class, "other") == 0);
-+        CHECK(t.attention_nodes == 0 && t.matmul_nodes == 0 && t.recurrent_nodes == 0 && t.kv_write_nodes == 0);
++        other_nodes += t.class_nodes[GGML_BACKEND_OP_CLASS_OTHER];
++        CHECK(t.op_class == GGML_BACKEND_OP_CLASS_OTHER);
++        CHECK(t.class_nodes[GGML_BACKEND_OP_CLASS_ATTENTION] == 0 && t.class_nodes[GGML_BACKEND_OP_CLASS_MATMUL] == 0 && t.class_nodes[GGML_BACKEND_OP_CLASS_RECURRENT] == 0 && t.class_nodes[GGML_BACKEND_OP_CLASS_KV_WRITE] == 0);
 +        CHECK(t.layer == -1);
 +    }
 +    CHECK(other_nodes == 2);
 +    for (const auto & t : received) {
 +        CHECK(t.tag == TAG);
-+        CHECK(std::strcmp(t.backend_name, backend_name) == 0);
 +        CHECK(t.status == 0);
 +        CHECK(t.compute_index >= 1);
 +        CHECK(t.command_index < t.command_count);
@@ -2710,8 +2363,8 @@ index 0000000000000000000000000000000000000000..365052e0ed4accc3789f38664163f2c9
 +        CHECK(t.execute_end_unix_ns < submitted_ns + 10000000000LL);
 +    }
 +
-+    CHECK(skippy_set_gpu_command_timing_callback(nullptr, nullptr) == SKIPPY_STATUS_OK);
-+    CHECK(skippy_set_native_span_callback(nullptr, nullptr) == SKIPPY_STATUS_OK);
++    set_timing_cb(nullptr, nullptr);
++    set_span_cb(nullptr, nullptr);
 +    ggml_backend_buffer_free(buffer);
 +    ggml_free(ctx);
 +    ggml_backend_free(backend);
@@ -2724,15 +2377,11 @@ new file mode 100644
 index 0000000000000000000000000000000000000000..804c2f7e0405196fc1f2bc665f0471335b90d6ae
 --- /dev/null
 +++ b/tests/test-skippy-tracing.cpp
-@@ -0,0 +1,306 @@
-+// skippy native tracing on any platform: scope nesting and tags, and a fake
-+// backend registry for span and GPU command timing forwarding
+@@ -0,0 +1,148 @@
++// llama native tracing: scope nesting, tags, current span id, and callback teardown
 +
-+#include "ggml-backend-impl.h"
-+#include "ggml-backend.h"
-+#include "skippy/common.h"
++#include "llama.h"
 +#include "skippy/trace_scope.h"
-+#include "skippy/tracing.h"
 +
 +#include <chrono>
 +#include <cstdint>
@@ -2752,81 +2401,22 @@ index 0000000000000000000000000000000000000000..804c2f7e0405196fc1f2bc665f047133
 +
 +namespace {
 +
-+// what the fake backend was handed
-+ggml_backend_command_timing_callback_t g_backend_callback       = nullptr;
-+void *                                 g_backend_user_data      = nullptr;
-+ggml_backend_trace_span_callback_t     g_backend_span_callback  = nullptr;
-+void *                                 g_backend_span_user_data = nullptr;
-+uint64_t                               g_backend_tag            = 0;
-+
-+void fake_set_callback(ggml_backend_command_timing_callback_t callback, void * user_data) {
-+    g_backend_callback  = callback;
-+    g_backend_user_data = user_data;
-+}
-+
-+void fake_set_span_callback(ggml_backend_trace_span_callback_t callback, void * user_data) {
-+    g_backend_span_callback  = callback;
-+    g_backend_span_user_data = user_data;
-+}
-+
-+void fake_set_tag(uint64_t tag) {
-+    g_backend_tag = tag;
-+}
-+
-+const char * fake_name(ggml_backend_reg_t) {
-+    return "FakeGPU";
-+}
-+
-+size_t fake_device_count(ggml_backend_reg_t) {
-+    return 0;
-+}
-+
-+ggml_backend_dev_t fake_device(ggml_backend_reg_t, size_t) {
-+    return nullptr;
-+}
-+
-+void * fake_proc(ggml_backend_reg_t, const char * name) {
-+    if (std::strcmp(name, "ggml_backend_set_command_timing_callback") == 0) {
-+        return (void *) (ggml_backend_set_command_timing_callback_t) fake_set_callback;
-+    }
-+    if (std::strcmp(name, "ggml_backend_set_command_timing_tag") == 0) {
-+        return (void *) (ggml_backend_set_command_timing_tag_t) fake_set_tag;
-+    }
-+    if (std::strcmp(name, "ggml_backend_set_trace_span_callback") == 0) {
-+        return (void *) (ggml_backend_set_trace_span_callback_t) fake_set_span_callback;
-+    }
-+    return nullptr;
-+}
-+
-+ggml_backend_reg g_fake_reg = {
-+    /* .api_version = */ GGML_BACKEND_API_VERSION,
-+    /* .iface       = */ { fake_name, fake_device_count, fake_device, fake_proc },
-+    /* .context     = */ nullptr,
-+};
-+
 +struct received_span {
-+    skippy_native_span_v1 span;
-+    std::string           name;
-+    std::string           detail;
++    llama_trace_span span;
++    std::string      name;
++    std::string      detail;
 +};
 +
 +int g_user_marker = 0;
 +
-+std::vector<received_span>                g_spans;
-+std::vector<skippy_gpu_command_timing_v1> g_timings;
++std::vector<received_span> g_spans;
 +
-+// built-in backends may report their own spans; keep the test's
-+void receive_span(const skippy_native_span_v1 * span, void * user_data) {
++// built-in callers may report their own spans; keep the test's
++void receive_span(const llama_trace_span * span, void * user_data) {
 +    if (span == nullptr || user_data != &g_user_marker || std::strncmp(span->name, "test.", 5) != 0) {
 +        return;
 +    }
 +    g_spans.push_back({ *span, span->name, span->detail != nullptr ? span->detail : "" });
-+}
-+
-+void receive_timing(const skippy_gpu_command_timing_v1 * timing, void * user_data) {
-+    if (timing != nullptr && user_data == &g_user_marker) {
-+        g_timings.push_back(*timing);
-+    }
 +}
 +
 +const received_span * find_span(const char * name) {
@@ -2838,31 +2428,35 @@ index 0000000000000000000000000000000000000000..804c2f7e0405196fc1f2bc665f047133
 +    return nullptr;
 +}
 +
-+int64_t unix_now_ns() {
-+    return std::chrono::duration_cast<std::chrono::nanoseconds>(
-+            std::chrono::system_clock::now().time_since_epoch()).count();
-+}
-+
 +int check_scopes() {
 +    // nothing is reported before a callback is installed
 +    {
 +        skippy_trace::scope early("test.early");
++        CHECK(llama_trace_current_span_id() == 0);
 +    }
-+    CHECK(skippy_set_native_span_callback(receive_span, &g_user_marker) == SKIPPY_STATUS_OK);
++    llama_set_trace_span_callback(receive_span, &g_user_marker);
 +    CHECK(find_span("test.early") == nullptr);
++    CHECK(llama_trace_current_span_id() == 0);
 +
-+    skippy_set_trace_tag(42);
++    llama_set_trace_tag(42);
 +    {
 +        skippy_trace::scope outer("test.outer", "tokens", 7);
++        const uint64_t outer_id = llama_trace_current_span_id();
++        CHECK((outer_id & LLAMA_TRACE_SPAN_ID_BIT) != 0);
 +        {
 +            skippy_trace::scope inner("test.inner");
 +            inner.set_detail("reuse");
++            CHECK(llama_trace_current_span_id() != 0);
++            CHECK(llama_trace_current_span_id() != outer_id);
 +        }
++        CHECK(llama_trace_current_span_id() == outer_id);
 +        skippy_trace::scope sibling("test.sibling");
 +        sibling.end();
 +        sibling.end();
++        CHECK(llama_trace_current_span_id() == outer_id);
 +    }
-+    skippy_set_trace_tag(0);
++    CHECK(llama_trace_current_span_id() == 0);
++    llama_set_trace_tag(0);
 +    {
 +        skippy_trace::scope untagged("test.untagged");
 +    }
@@ -2877,9 +2471,9 @@ index 0000000000000000000000000000000000000000..804c2f7e0405196fc1f2bc665f047133
 +    CHECK(g_spans[0].name == "test.inner" && g_spans[2].name == "test.outer");
 +
 +    for (const auto & got : g_spans) {
-+        CHECK(got.span.abi_version == SKIPPY_NATIVE_SPAN_V1_ABI_VERSION);
-+        CHECK(got.span.struct_size == sizeof(skippy_native_span_v1));
-+        CHECK((got.span.id & SKIPPY_NATIVE_SPAN_ID_BIT) != 0);
++        CHECK(got.span.abi_version == LLAMA_TRACE_SPAN_ABI_VERSION);
++        CHECK(got.span.struct_size == sizeof(llama_trace_span));
++        CHECK((got.span.id & LLAMA_TRACE_SPAN_ID_BIT) != 0);
 +        CHECK(got.span.start_unix_ns > 0 && got.span.start_unix_ns <= got.span.end_unix_ns);
 +    }
 +    CHECK(outer->span.parent == 42);
@@ -2913,119 +2507,20 @@ index 0000000000000000000000000000000000000000..804c2f7e0405196fc1f2bc665f047133
 +    CHECK(handing && adopted && lone);
 +    CHECK(adopted->span.parent == handing->span.id);
 +    CHECK(lone->span.parent == 0);
-+    return 0;
-+}
 +
-+int check_backend() {
-+    ggml_backend_register(&g_fake_reg);
-+
-+    CHECK(skippy_set_native_span_callback(receive_span, &g_user_marker) == SKIPPY_STATUS_OK);
-+    CHECK(g_backend_span_callback != nullptr);
-+    CHECK(skippy_set_gpu_command_timing_callback(receive_timing, &g_user_marker) == SKIPPY_STATUS_OK);
-+    CHECK(g_backend_callback != nullptr);
-+    CHECK(g_backend_user_data == &g_fake_reg);
-+
-+    skippy_set_trace_tag(77);
-+    CHECK(g_backend_tag == 77);
-+
-+    // a span the backend kept from before the install has no parent
-+    g_spans.clear();
-+    ggml_backend_trace_span span = { 0, "test.kept", "kept detail", 1000, 2000 };
-+    g_backend_span_callback(&span, g_backend_span_user_data);
-+    // one from this thread joins its tag, or its open scope
-+    const int64_t now = unix_now_ns();
-+    span = { 0, "test.backend", "pipeline", now, now + 10 };
-+    g_backend_span_callback(&span, g_backend_span_user_data);
-+    {
-+        skippy_trace::scope open("test.open");
-+        span = { 5, "test.nested", nullptr, now, now + 10 };
-+        g_backend_span_callback(&span, g_backend_span_user_data);
-+    }
-+    // a backend tag wins outside a scope (a dispatch worker encoding)
-+    span = { 9, "test.worker", nullptr, now, now + 10 };
-+    g_backend_span_callback(&span, g_backend_span_user_data);
-+
-+    const auto * kept   = find_span("test.kept");
-+    const auto * owned  = find_span("test.backend");
-+    const auto * open   = find_span("test.open");
-+    const auto * nested = find_span("test.nested");
-+    const auto * worker = find_span("test.worker");
-+    CHECK(kept && owned && open && nested && worker);
-+    CHECK(kept->span.parent == 0 && kept->detail == "kept detail");
-+    CHECK(owned->span.parent == 77 && owned->detail == "pipeline");
-+    CHECK(nested->span.parent == open->span.id);
-+    CHECK(worker->span.parent == 9);
-+    CHECK((owned->span.id & SKIPPY_NATIVE_SPAN_ID_BIT) != 0);
-+    CHECK(owned->span.start_unix_ns == now && owned->span.end_unix_ns == now + 10);
-+
-+    ggml_backend_command_timing timing = {};
-+    timing.tag                   = 77;
-+    timing.context_id            = 3;
-+    timing.compute_index         = 7;
-+    timing.command_index         = 1;
-+    timing.command_count         = 2;
-+    timing.node_count            = 64;
-+    timing.encode_start_unix_ns  = 1000;
-+    timing.encode_end_unix_ns    = 2000;
-+    timing.execute_start_unix_ns = 2500;
-+    timing.execute_end_unix_ns   = 9000;
-+    timing.op_class                 = GGML_BACKEND_OP_CLASS_ATTENTION;
-+    timing.layer                    = 11;
-+    timing.split_by_class           = 1;
-+    timing.attention_kv_cells       = 4096;
-+    timing.attention_queries        = 4;
-+    timing.attention_row_list_nodes = 2;
-+    timing.attention_flash_nodes    = 2;
-+    timing.class_nodes[GGML_BACKEND_OP_CLASS_ATTENTION] = 2;
-+    timing.class_nodes[GGML_BACKEND_OP_CLASS_OTHER]     = 3;
-+    timing.class_bytes[GGML_BACKEND_OP_CLASS_ATTENTION] = 1 << 20;
-+    timing.class_bytes[GGML_BACKEND_OP_CLASS_MATMUL]    = 1 << 10;
-+    timing.recurrent_states         = 9;
-+    timing.recurrent_states_carried = 5;
-+    g_backend_callback(&timing, g_backend_user_data);
-+
-+    CHECK(g_timings.size() == 1);
-+    const skippy_gpu_command_timing_v1 & got = g_timings[0];
-+    CHECK(got.abi_version == SKIPPY_GPU_COMMAND_TIMING_V1_ABI_VERSION);
-+    CHECK(got.struct_size == sizeof(skippy_gpu_command_timing_v1));
-+    CHECK(got.tag == 77);
-+    CHECK(std::strcmp(got.backend_name, "FakeGPU") == 0);
-+    CHECK(got.context_id == 3 && got.compute_index == 7);
-+    CHECK(got.command_index == 1 && got.command_count == 2 && got.node_count == 64);
-+    CHECK(got.status == 0);
-+    CHECK(got.encode_start_unix_ns == 1000 && got.encode_end_unix_ns == 2000);
-+    CHECK(got.execute_start_unix_ns == 2500 && got.execute_end_unix_ns == 9000);
-+    CHECK(std::strcmp(got.op_class, "attention") == 0);
-+    CHECK(got.layer == 11 && got.split_by_class == 1);
-+    CHECK(got.attention_kv_cells == 4096 && got.attention_queries == 4 && got.attention_row_list_nodes == 2);
-+    CHECK(got.attention_flash_nodes == 2);
-+    CHECK(got.attention_nodes == 2 && got.other_nodes == 3 && got.matmul_nodes == 0);
-+    CHECK(got.attention_bytes == (1 << 20) && got.matmul_bytes == (1 << 10) && got.other_bytes == 0);
-+    CHECK(got.recurrent_states == 9 && got.recurrent_states_carried == 5);
-+
-+    // a command that mixes classes says so
-+    timing.op_class = GGML_BACKEND_OP_CLASS_COUNT;
-+    g_backend_callback(&timing, g_backend_user_data);
-+    CHECK(g_timings.size() == 2 && std::strcmp(g_timings[1].op_class, "mixed") == 0);
-+
-+    // clearing stops both reports
-+    CHECK(skippy_set_gpu_command_timing_callback(nullptr, nullptr) == SKIPPY_STATUS_OK);
-+    CHECK(g_backend_callback == nullptr);
-+    CHECK(skippy_set_native_span_callback(nullptr, nullptr) == SKIPPY_STATUS_OK);
-+    CHECK(g_backend_span_callback == nullptr);
++    llama_set_trace_span_callback(nullptr, nullptr);
 +    g_spans.clear();
 +    {
 +        skippy_trace::scope cleared("test.cleared");
 +    }
 +    CHECK(g_spans.empty());
-+    skippy_set_trace_tag(0);
 +    return 0;
 +}
 +
 +} // namespace
 +
 +int main() {
-+    if (check_scopes() != 0 || check_backend() != 0) {
++    if (check_scopes() != 0) {
 +        return 1;
 +    }
 +    std::printf("ok\n");

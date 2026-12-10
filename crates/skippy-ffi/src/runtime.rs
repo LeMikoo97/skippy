@@ -9,8 +9,7 @@ use crate::{Error, Model, Opaque, RuntimeConfig, SkippyRuntimeEventReporterV1, S
 #[cfg(not(feature = "dynamic-runtime"))]
 use crate::{
     LlamaPerfContextData, LlamaPerfContextFn, SkippyDecodeStepSampledMtpFn,
-    SkippyModelAttachMtpDraftModelFn, SkippySetGpuCommandTimingCallbackFn,
-    SkippySetNativeSpanCallbackFn, SkippySetTraceTagFn,
+    SkippyModelAttachMtpDraftModelFn,
 };
 
 #[cfg(not(feature = "dynamic-runtime"))]
@@ -262,21 +261,6 @@ pub fn skippy_set_runtime_event_reporter_fn() -> Option<SkippySetRuntimeEventRep
 #[cfg(not(feature = "dynamic-runtime"))]
 pub fn skippy_clear_runtime_event_reporter_fn() -> Option<SkippyClearRuntimeEventReporterFn> {
     Some(static_bindings::skippy_clear_runtime_event_reporter)
-}
-
-#[cfg(not(feature = "dynamic-runtime"))]
-pub fn skippy_set_native_span_callback_fn() -> Option<SkippySetNativeSpanCallbackFn> {
-    Some(static_bindings::skippy_set_native_span_callback)
-}
-
-#[cfg(not(feature = "dynamic-runtime"))]
-pub fn skippy_set_gpu_command_timing_callback_fn() -> Option<SkippySetGpuCommandTimingCallbackFn> {
-    Some(static_bindings::skippy_set_gpu_command_timing_callback)
-}
-
-#[cfg(not(feature = "dynamic-runtime"))]
-pub fn skippy_set_trace_tag_fn() -> Option<SkippySetTraceTagFn> {
-    Some(static_bindings::skippy_set_trace_tag)
 }
 
 /// Graph reuse counters for a statically linked native runtime.

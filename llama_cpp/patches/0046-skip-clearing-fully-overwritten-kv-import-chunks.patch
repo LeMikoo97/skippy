@@ -174,15 +174,15 @@ index 5b8ddfb0016f4376ec31cea84656aaae777359ad..e59806964ae6ed8fd779a373591162d6
 +
 +    auto * restored = create(model);
 +    int64_t cleared_bytes = 0;
-+    const auto receive = [](const skippy_native_span_v1 * span, void * context) {
++    const auto receive = [](const llama_trace_span * span, void * context) {
 +        if (std::strcmp(span->name, "llama.kv_reclaim_cells") == 0) {
 +            CHECK(span->value_name && std::strcmp(span->value_name, "bytes") == 0);
 +            *static_cast<int64_t *>(context) += span->value;
 +        }
 +    };
-+    CHECK(skippy_set_native_span_callback(receive, &cleared_bytes) == SKIPPY_STATUS_OK);
++    llama_set_trace_span_callback(receive, &cleared_bytes);
 +    saved.restore(restored, prefix);
-+    CHECK(skippy_set_native_span_callback(nullptr, nullptr) == SKIPPY_STATUS_OK);
++    llama_set_trace_span_callback(nullptr, nullptr);
 +    constexpr size_t cells_per_chunk = 64;
 +    CHECK(saved.payload.size() % prefix.size() == 0);
 +    CHECK(cleared_bytes == static_cast<int64_t>(saved.payload.size() / prefix.size() * cells_per_chunk));

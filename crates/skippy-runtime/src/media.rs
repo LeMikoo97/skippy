@@ -609,10 +609,8 @@ impl StageModel {
             return Err(anyhow!("skippy session is not initialized"));
         }
         let seq_id = session.native_sequence_id()?;
-        let n_batch = unsafe { skippy_ffi::skippy_session_batch_size(session.raw) };
-        if n_batch <= 0 {
-            return Err(anyhow!("skippy session has no valid batch size"));
-        }
+        let n_batch =
+            i32::try_from(session.batch_size()?).context("session batch size exceeds i32")?;
         let lctx: *mut skippy_ffi::Opaque =
             unsafe { skippy_ffi::skippy_session_llama_context(session.raw) }.cast();
         if lctx.is_null() {
@@ -673,6 +671,7 @@ impl StageModel {
         ensure_ok(status, error)?;
         session.token_count =
             u64::try_from(new_n_past).context("multimodal position is negative")?;
+        session.sync_state_position(session.token_count);
 
         Ok((token_count, session.token_count))
     }
@@ -806,10 +805,8 @@ impl StageModel {
             return Err(anyhow!("skippy session is not initialized"));
         }
         let seq_id = session.native_sequence_id()?;
-        let n_batch = unsafe { skippy_ffi::skippy_session_batch_size(session.raw) };
-        if n_batch <= 0 {
-            return Err(anyhow!("skippy session has no valid batch size"));
-        }
+        let n_batch =
+            i32::try_from(session.batch_size()?).context("session batch size exceeds i32")?;
         let lctx: *mut skippy_ffi::Opaque =
             unsafe { skippy_ffi::skippy_session_llama_context(session.raw) }.cast();
         if lctx.is_null() {
@@ -947,6 +944,7 @@ impl StageModel {
             unsafe { native_call!(skippy_session_set_position(session.raw, n_past, &mut error)) };
         ensure_ok(status, error)?;
         session.token_count = u64::try_from(n_past).context("multimodal position is negative")?;
+        session.sync_state_position(session.token_count);
 
         if copied_tokens != token_count {
             return Err(anyhow!(

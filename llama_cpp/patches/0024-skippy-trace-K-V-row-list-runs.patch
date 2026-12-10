@@ -20,7 +20,7 @@ Claude-Session: https://claude.ai/code/session_01QA3dWey3RBtBgDz1Tery9Y
  src/skippy/kv_rows_trace.cpp | 41 ++++++++++++++++++++++++++++++++++++
  src/skippy/kv_rows_trace.h   |  7 ++++++
  src/skippy/trace_scope.h     |  3 +++
- src/skippy/tracing.cpp       |  4 ++++
+ src/llama-trace.cpp          |  4 ++++
  6 files changed, 58 insertions(+)
  create mode 100644 src/skippy/kv_rows_trace.cpp
  create mode 100644 src/skippy/kv_rows_trace.h
@@ -32,7 +32,7 @@ index e6e0908f3ae43fc082f10621cd580f17250db1e8..30f97624d5bfdc7e66f90af9cdd9440f
 @@ -64,6 +64,7 @@ add_library(llama
              skippy/abi.cpp
              skippy/block_boundaries.cpp
-             skippy/tracing.cpp
+             llama-trace.cpp
 +            skippy/kv_rows_trace.cpp
              skippy/glm_dsa.cpp
              skippy/graph_dependencies.cpp
@@ -129,11 +129,11 @@ index b64d9da37e7f08800fee12329d90e6835b7e7d43..6e6641571bd6d7baa47e824b058b31ac
  // While it lives, spans this thread begins nest under `parent`, so work done
  // on another thread's behalf joins that thread's trace.
  class adopt {
-diff --git a/src/skippy/tracing.cpp b/src/skippy/tracing.cpp
+diff --git a/src/llama-trace.cpp b/src/llama-trace.cpp
 index 9aa48e08c0710174796a9bf7c1303810361a833d..29e9047b1efd97cd7087aa8953c5a50aff7661bf 100644
---- a/src/skippy/tracing.cpp
-+++ b/src/skippy/tracing.cpp
-@@ -199,6 +199,10 @@ uint64_t current_parent() noexcept {
+--- a/src/llama-trace.cpp
++++ b/src/llama-trace.cpp
+@@ -87,6 +87,10 @@ uint64_t current_parent() noexcept {
      return t_current != 0 ? t_current : t_tag;
  }
  

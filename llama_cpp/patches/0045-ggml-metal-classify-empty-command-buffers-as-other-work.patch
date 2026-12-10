@@ -35,8 +35,7 @@ diff --git a/tests/test-skippy-tracing-metal.cpp b/tests/test-skippy-tracing-met
 index 365052e0ed4accc3789f38664163f2c90798d943..dc9cacbcc2a022c6005a6cb1dbb15c207da96d9c 100644
 --- a/tests/test-skippy-tracing-metal.cpp
 +++ b/tests/test-skippy-tracing-metal.cpp
-@@ -122,9 +122,12 @@ int main() {
-     const char * backend_name = ggml_backend_reg_name(ggml_backend_metal_reg());
+@@ -129,8 +129,11 @@ int main() {
      const int64_t submitted_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
              submitted.time_since_epoch()).count();
 -    // mul and add are neither attention, mat-muls, recurrent state nor KV writes
@@ -44,8 +43,8 @@ index 365052e0ed4accc3789f38664163f2c90798d943..dc9cacbcc2a022c6005a6cb1dbb15c20
 +    // mat-muls, recurrent state nor KV writes.
      uint32_t other_nodes = 0;
      for (const auto & t : received) {
-+        std::fprintf(stderr, "timing: command=%u/%u nodes=%u class=%s other=%u\n",
-+                t.command_index, t.command_count, t.node_count, t.op_class, t.other_nodes);
-         other_nodes += t.other_nodes;
-         CHECK(std::strcmp(t.op_class, "other") == 0);
-         CHECK(t.attention_nodes == 0 && t.matmul_nodes == 0 && t.recurrent_nodes == 0 && t.kv_write_nodes == 0);
++        std::fprintf(stderr, "timing: command=%u/%u nodes=%u class=%d other=%u\n",
++                t.command_index, t.command_count, t.node_count, t.op_class, t.class_nodes[GGML_BACKEND_OP_CLASS_OTHER]);
+         other_nodes += t.class_nodes[GGML_BACKEND_OP_CLASS_OTHER];
+         CHECK(t.op_class == GGML_BACKEND_OP_CLASS_OTHER);
+         CHECK(t.class_nodes[GGML_BACKEND_OP_CLASS_ATTENTION] == 0 && t.class_nodes[GGML_BACKEND_OP_CLASS_MATMUL] == 0 && t.class_nodes[GGML_BACKEND_OP_CLASS_RECURRENT] == 0 && t.class_nodes[GGML_BACKEND_OP_CLASS_KV_WRITE] == 0);

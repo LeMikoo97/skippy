@@ -50,6 +50,7 @@ pub struct StageSession {
     pub(crate) dflash_split: Option<Box<crate::dflash::DFlashSplitSession>>,
     pub(crate) signal_history: Vec<skippy::TokenSignal>,
     pub(crate) token_history: Vec<i32>,
+    pub(crate) state: skippy::SessionState,
 }
 
 pub struct DecodeBatchRequest<'a> {
@@ -77,6 +78,47 @@ unsafe impl Send for StageSession {}
 impl StageSession {
     pub(crate) fn record_decoded_tokens(&mut self, token_ids: &[i32]) {
         self.token_history.extend_from_slice(token_ids);
+        let _ = self.state.record_decoded_tokens(token_ids);
+    }
+
+    pub(crate) fn sync_state_position(&mut self, token_count: u64) {
+        if let Ok(position) = i32::try_from(token_count) {
+            let _ = self.state.set_position(position);
+        }
+    }
+
+    pub(crate) fn record_sampled_logprobs(
+        &mut self,
+        predicted_token: i32,
+        logits_index: i32,
+        sampling: Option<&SamplingConfig>,
+    ) {
+        if !self.terminal_stage {
+            return;
+        }
+        let Some(top_logprobs) = sampling.and_then(|config| config.top_logprobs) else {
+            return;
+        };
+        let ctx: *mut skippy_ffi::Opaque =
+            unsafe { skippy_ffi::skippy_session_llama_context(self.raw) }.cast();
+        let computed = unsafe {
+            skippy::compute_context_token_logprobs(
+                self.model_raw.cast(),
+                ctx.cast(),
+                logits_index,
+                skippy::Token(predicted_token),
+                top_logprobs,
+            )
+        };
+        let entry = match computed {
+            Ok(logprobs) => logprobs,
+            Err(_) => skippy::TokenLogprobs {
+                token: skippy::Token(predicted_token),
+                logprob: f32::NAN,
+                top: Vec::new(),
+            },
+        };
+        let _ = self.state.record_token_logprobs(&entry);
     }
 
     pub(crate) fn truncate_histories(&mut self, token_count: u64) {
@@ -88,6 +130,7 @@ impl StageSession {
     pub(crate) fn clear_histories(&mut self) {
         self.token_history.clear();
         self.signal_history.clear();
+        self.state.clear_for_non_chat_workload();
     }
 
     /// Restore the actual prefix tokens after importing KV/recurrent state.
@@ -109,6 +152,8 @@ impl StageSession {
         self.token_history.clear();
         self.token_history.extend_from_slice(token_ids);
         self.signal_history.clear();
+        self.sync_state_position(self.token_count);
+        let _ = self.state.restore_token_history(token_ids);
         Ok(())
     }
 
@@ -154,8 +199,16 @@ impl StageSession {
     }
 
     pub fn batch_size(&self) -> Result<usize> {
-        let n_batch = unsafe { skippy_ffi::skippy_session_batch_size(self.raw) };
-        if n_batch <= 0 {
+        if self.raw.is_null() {
+            return Err(anyhow!("skippy session has no valid batch size"));
+        }
+        let ctx: *const skippy_ffi::Opaque =
+            unsafe { skippy_ffi::skippy_session_llama_context(self.raw) }.cast();
+        if ctx.is_null() {
+            return Err(anyhow!("skippy session has no valid batch size"));
+        }
+        let n_batch = unsafe { skippy_ffi::llama_n_batch(ctx) };
+        if n_batch == 0 {
             return Err(anyhow!("skippy session has no valid batch size"));
         }
         usize::try_from(n_batch).context("session batch size exceeds usize")
@@ -177,6 +230,7 @@ impl StageSession {
         } else {
             self.token_history.clear();
         }
+        self.state.reset();
         self.dflash_after_replace();
         Ok(())
     }
@@ -218,6 +272,7 @@ impl StageSession {
         ensure_ok(status, error)?;
         self.token_count = u64::try_from(token_count).context("token count exceeds u64")?;
         self.clear_histories();
+        self.sync_state_position(self.token_count);
         Ok(())
     }
 
@@ -350,12 +405,26 @@ impl StageSession {
     }
 
     pub fn trim_session(&mut self, token_count: u64) -> Result<()> {
+        let previous_token_count = self.token_count;
         let mut error = ptr::null_mut();
         let status =
             unsafe { native_call!(skippy_trim_session(self.raw, token_count, &mut error)) };
         ensure_ok(status, error)?;
         self.token_count = token_count;
         self.truncate_histories(token_count);
+        if let Ok(target) = i32::try_from(token_count) {
+            if let Ok(previous) = i32::try_from(previous_token_count)
+                && self.state.position() < previous
+            {
+                let _ = self.state.set_position(previous);
+            }
+            if self.state.trim(target).is_err() {
+                let _ = self.state.set_position(target);
+                if token_count < previous_token_count {
+                    let _ = self.state.take_token_logprobs(usize::MAX);
+                }
+            }
+        }
         self.dflash_after_rewind();
         Ok(())
     }
@@ -368,6 +437,7 @@ impl StageSession {
         ensure_ok(status, error)?;
         self.token_count = token_count;
         self.truncate_histories(token_count);
+        self.sync_state_position(token_count);
         self.dflash_after_rewind();
         Ok(())
     }
@@ -418,6 +488,7 @@ impl StageSession {
         self.token_history.clear();
         self.token_history.extend_from_slice(token_ids);
         self.signal_history.clear();
+        let _ = self.state.restore_prefix(token_ids);
         self.dflash_after_replace();
         Ok(())
     }
@@ -515,7 +586,8 @@ impl StageSession {
             .token_count
             .checked_add(1)
             .context("session token count overflow")?;
-        self.token_history.push(token_id);
+        self.record_decoded_tokens(&[token_id]);
+        self.record_sampled_logprobs(predicted_token, -1, sampling);
         self.dflash_after_decode(DecodedRows::trailing(0, 1));
         Ok(predicted_token)
     }
@@ -555,7 +627,8 @@ impl StageSession {
             .token_count
             .checked_add(1)
             .context("session token count overflow")?;
-        self.token_history.push(token_id);
+        self.record_decoded_tokens(&[token_id]);
+        self.record_sampled_logprobs(predicted_token, -1, sampling);
         self.dflash_after_decode(DecodedRows::trailing(0, 1));
         Ok((predicted_token, NativeMtpDraft::from_raw(mtp_draft)))
     }
@@ -605,7 +678,13 @@ impl StageSession {
                 .token_count
                 .checked_add(1)
                 .context("session token count overflow")?;
-            request.session.token_history.push(request.token_id);
+            request.session.record_decoded_tokens(&[request.token_id]);
+            let logits_index = i32::try_from(row).context("decode batch row exceeds i32")?;
+            request.session.record_sampled_logprobs(
+                predicted_tokens[row],
+                logits_index,
+                request.sampling,
+            );
             request
                 .session
                 .dflash_after_decode(DecodedRows::trailing(row, 1));
@@ -621,12 +700,14 @@ impl StageSession {
             unsafe { skippy_ffi::skippy_session_llama_context(self.raw) }.cast();
         let position =
             usize::try_from(self.native_position()?).context("session position exceeds usize")?;
-        if self.signal_history.len() < position && !self.model_raw.is_null() && !ctx.is_null() {
-            if let Ok(signal) = unsafe {
+        if self.signal_history.len() < position
+            && !self.model_raw.is_null()
+            && !ctx.is_null()
+            && let Ok(signal) = unsafe {
                 skippy::compute_context_token_signal(self.model_raw.cast(), ctx.cast(), -1)
-            } {
-                self.signal_history.push(signal);
             }
+        {
+            self.signal_history.push(signal);
         }
         self.signal_history
             .last()
@@ -638,36 +719,11 @@ impl StageSession {
     /// Moves out the log-probabilities recorded for every token sampled with a
     /// config that set `top_logprobs`, oldest first.
     pub fn take_token_logprobs(&mut self) -> Result<Vec<TokenLogprobs>> {
-        let mut pending = 0_usize;
-        let mut error = ptr::null_mut();
-        let status = unsafe {
-            native_call!(skippy_session_take_token_logprobs(
-                self.raw,
-                ptr::null_mut(),
-                0,
-                &mut pending,
-                &mut error,
-            ))
-        };
-        ensure_ok(status, error)?;
-        if pending == 0 {
-            return Ok(Vec::new());
-        }
-        let mut raw = vec![skippy_ffi::TokenLogprobs::default(); pending];
-        let mut taken = 0_usize;
-        let mut error = ptr::null_mut();
-        let status = unsafe {
-            native_call!(skippy_session_take_token_logprobs(
-                self.raw,
-                raw.as_mut_ptr(),
-                raw.len(),
-                &mut taken,
-                &mut error,
-            ))
-        };
-        ensure_ok(status, error)?;
-        raw.truncate(taken);
-        Ok(raw.iter().map(TokenLogprobs::from).collect())
+        let raw = self
+            .state
+            .take_token_logprobs(usize::MAX)
+            .map_err(|error| anyhow!("{error}"))?;
+        Ok(raw.into_iter().map(TokenLogprobs::from).collect())
     }
 
     pub fn signal_window(&mut self, window_tokens: u32) -> Result<GenerationSignalWindow> {

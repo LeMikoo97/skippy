@@ -451,6 +451,7 @@ impl StageSession {
         let native_position = self.native_position()?;
         self.token_count = native_position;
         self.truncate_histories(native_position);
+        self.sync_state_position(native_position);
         validate_imported_full_state_position(token_count, native_position)?;
         Ok(())
     }
@@ -567,6 +568,7 @@ impl StageSession {
             .max(desc.token_start.saturating_add(desc.token_count));
         self.token_count = updated;
         self.truncate_histories(updated);
+        self.sync_state_position(updated);
         // Imported target state has no matching draft features.
         self.dflash_after_replace();
         Ok(())
@@ -601,6 +603,7 @@ impl StageSession {
             .max(desc.token_start.saturating_add(desc.token_count));
         self.token_count = updated;
         self.truncate_histories(updated);
+        self.sync_state_position(updated);
         // Imported target state has no matching draft features.
         self.dflash_after_replace();
         Ok(())
@@ -726,6 +729,10 @@ impl StageSession {
         self.token_history.clear();
         if !tokens.is_empty() {
             self.token_history.extend_from_slice(tokens);
+            let _ = self.state.restore_prefix(tokens);
+        } else {
+            self.sync_state_position(token_count);
+            let _ = self.state.take_token_logprobs(usize::MAX);
         }
         // Imported target state has no matching draft features.
         self.dflash_after_replace();
@@ -936,6 +943,7 @@ mod tests {
             dflash_split: None,
             signal_history: Vec::new(),
             token_history: Vec::new(),
+            state: skippy::SessionState::new().expect("kv_pages test session state"),
         };
         let parts = CheckpointParts::fit(CheckpointShape::Recurrent, None, b"state")
             .expect("valid recurrent checkpoint parts");

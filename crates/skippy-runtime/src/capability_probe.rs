@@ -1,8 +1,8 @@
 use skippy_ffi::native_symbol::{self, NativeSymbol};
 use skippy_ffi::{
     FEATURE_DEVICE_EVENTS, FEATURE_DIAGNOSTIC_EVENTS, FEATURE_KV_EVENTS,
-    FEATURE_MODEL_LOAD_EVENTS_V2, FEATURE_NATIVE_TRACING, FEATURE_RUNTIME_EVENT_REPORTER,
-    FEATURE_RUNTIME_EVENTS, FEATURE_UNLOAD_EVENTS,
+    FEATURE_MODEL_LOAD_EVENTS_V2, FEATURE_RUNTIME_EVENT_REPORTER, FEATURE_RUNTIME_EVENTS,
+    FEATURE_UNLOAD_EVENTS,
 };
 
 use crate::logging::write_native_log_note;
@@ -13,7 +13,7 @@ use crate::runtime_events::abi_features_bitmask;
 /// specific family, and is reported once rather than disabling anything.
 /// It tracks the highest `FEATURE_*` bit `skippy_ffi` defines, family or
 /// not: a bit this build names is not reserved to a future one.
-const MAX_KNOWN_FEATURE_BIT: u32 = 43;
+const MAX_KNOWN_FEATURE_BIT: u32 = 39;
 
 struct FamilySpec {
     bit: u64,
@@ -62,15 +62,6 @@ const FAMILIES: &[FamilySpec] = &[
         bit: FEATURE_UNLOAD_EVENTS,
         name: "unload_events",
         required_symbols: &[native_symbol::SKIPPY_EMIT_UNLOAD_EVENT],
-    },
-    FamilySpec {
-        bit: FEATURE_NATIVE_TRACING,
-        name: "native_tracing",
-        required_symbols: &[
-            native_symbol::SKIPPY_SET_NATIVE_SPAN_CALLBACK,
-            native_symbol::SKIPPY_SET_GPU_COMMAND_TIMING_CALLBACK,
-            native_symbol::SKIPPY_SET_TRACE_TAG,
-        ],
     },
 ];
 
@@ -130,10 +121,9 @@ pub(crate) fn build_report(
 }
 
 /// Probes the loaded native runtime's family bit+symbol groups
-/// (bits 24, 31-36, and 43), logging one bounded health record per malformed
-/// family plus at most one for reserved bits. Callers must have already
-/// confirmed exact ABI compatibility; this probe never runs that check
-/// itself.
+/// (bits 24, 31-36), logging one bounded health record per malformed family plus
+/// at most one for reserved bits. Callers must have already confirmed exact
+/// ABI compatibility; this probe never runs that check itself.
 pub fn probe_capabilities() -> CapabilityReport {
     if !skippy_ffi::native_runtime_loaded() {
         return CapabilityReport::default();
@@ -152,42 +142,42 @@ pub fn probe_capabilities() -> CapabilityReport {
 mod tests {
     use super::*;
 
-    const TRACING_SYMBOLS: &[&[u8]] = &[
-        b"skippy_set_native_span_callback\0",
-        b"skippy_set_gpu_command_timing_callback\0",
-        b"skippy_set_trace_tag\0",
+    const RUNTIME_EVENT_REPORTER_SYMBOLS: &[&[u8]] = &[
+        b"skippy_set_runtime_event_reporter\0",
+        b"skippy_clear_runtime_event_reporter\0",
     ];
 
     #[test]
-    fn complete_tracing_family_checks_all_exports_without_reserved_warning() {
+    fn complete_reporter_family_checks_all_exports_without_reserved_warning() {
         let checked = std::cell::RefCell::new(Vec::new());
-        let report = build_report(FEATURE_NATIVE_TRACING, |symbol| {
+        let report = build_report(FEATURE_RUNTIME_EVENT_REPORTER, |symbol| {
             checked.borrow_mut().push(symbol.name().to_vec());
-            TRACING_SYMBOLS.contains(&symbol.name())
+            RUNTIME_EVENT_REPORTER_SYMBOLS.contains(&symbol.name())
         });
-        assert_eq!(report.confirmed, FEATURE_NATIVE_TRACING);
+        assert_eq!(report.confirmed, FEATURE_RUNTIME_EVENT_REPORTER);
         assert!(report.health_messages.is_empty());
-        assert_eq!(*checked.borrow(), TRACING_SYMBOLS);
+        assert_eq!(*checked.borrow(), RUNTIME_EVENT_REPORTER_SYMBOLS);
     }
 
     #[test]
-    fn each_missing_tracing_export_disables_only_the_tracing_family() {
-        for missing in TRACING_SYMBOLS {
-            let report = build_report(FEATURE_NATIVE_TRACING | FEATURE_KV_EVENTS, |symbol| {
-                symbol.name() != *missing
-            });
-            assert!(!report.family_confirmed(FEATURE_NATIVE_TRACING));
+    fn each_missing_reporter_export_disables_only_its_family() {
+        for missing in RUNTIME_EVENT_REPORTER_SYMBOLS {
+            let report = build_report(
+                FEATURE_RUNTIME_EVENT_REPORTER | FEATURE_KV_EVENTS,
+                |symbol| symbol.name() != *missing,
+            );
+            assert!(!report.family_confirmed(FEATURE_RUNTIME_EVENT_REPORTER));
             assert!(report.family_confirmed(FEATURE_KV_EVENTS));
             assert_eq!(report.health_messages.len(), 1);
-            assert!(report.health_messages[0].contains("native_tracing"));
+            assert!(report.health_messages[0].contains("runtime_event_reporter"));
             assert!(!report.health_messages[0].contains("reserved"));
         }
     }
 
     #[test]
-    fn unadvertised_tracing_family_does_not_resolve_its_exports() {
+    fn unadvertised_reporter_family_does_not_resolve_its_exports() {
         let report = build_report(FEATURE_KV_EVENTS, |symbol| {
-            assert!(!TRACING_SYMBOLS.contains(&symbol.name()));
+            assert!(!RUNTIME_EVENT_REPORTER_SYMBOLS.contains(&symbol.name()));
             true
         });
         assert_eq!(report.confirmed, FEATURE_KV_EVENTS);
@@ -197,10 +187,10 @@ mod tests {
     #[test]
     fn the_bit_after_the_highest_known_bit_remains_reserved() {
         let report = build_report(
-            FEATURE_NATIVE_TRACING | (1 << (MAX_KNOWN_FEATURE_BIT + 1)),
+            FEATURE_KV_EVENTS | (1 << (MAX_KNOWN_FEATURE_BIT + 1)),
             |_| true,
         );
-        assert!(report.family_confirmed(FEATURE_NATIVE_TRACING));
+        assert!(report.family_confirmed(FEATURE_KV_EVENTS));
         assert_eq!(report.health_messages.len(), 1);
         assert!(report.health_messages[0].contains("reserved"));
     }

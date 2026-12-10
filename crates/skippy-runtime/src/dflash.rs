@@ -1540,6 +1540,7 @@ impl StageSession {
             dflash_split: None,
             signal_history: Vec::new(),
             token_history: Vec::new(),
+            state: skippy::SessionState::new().expect("dflash test session state"),
         }
     }
 
@@ -1674,6 +1675,7 @@ mod tests {
             dflash_split: None,
             signal_history: Vec::new(),
             token_history: Vec::new(),
+            state: skippy::SessionState::new().expect("dflash test session state"),
         }
     }
 

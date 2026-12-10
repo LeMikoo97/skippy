@@ -1,6 +1,7 @@
 #include "llama/staged.h"
 
 #include "host_experts.h"
+#include "llama/batch_limit.h"
 #include "llama/workloads.h"
 #include "skippy/narrow.h"
 
@@ -227,6 +228,13 @@ StagedSession::embed(std::span<const llama_token> tokens, std::span<float> outpu
 std::expected<void, StagedFailure> StagedSession::reset() {
     ErrorSlot error;
     return check(skippy_session_reset(session_.get(), &error.raw), error);
+}
+
+std::uint32_t StagedSession::batch_width() const noexcept {
+    if (session_ == nullptr) return 0;
+    // NOLINTNEXTLINE(skippy-no-raw-pointer): borrowed llama_context handle exposed by skippy_session
+    const llama_context* const ctx = skippy_session_llama_context(session_.get());
+    return ctx != nullptr ? BatchLimit{*ctx}.batch() : 0;
 }
 
 } // namespace skippy::llama

@@ -20,8 +20,7 @@ use crate::{
     ReceiptReplayStep, ReceiptStateFn, ReceiptUbatchFn, RuntimeConfig, SamplingConfig, Session,
     SkippyDecodeStepSampledMtpFn, SkippyModelAttachMtpDraftModelFn, StagePlan, StagePlanDescV1,
     StagePlanProfileDescV1, StagePlanStateDescV1, StagePlanStringRefV1, StagePlanValueDescV1,
-    StagePlanValueKind, StagePlanner, StagePlannerConfigV1, Status, TokenLogprobs,
-    runtime_abi_supported,
+    StagePlanValueKind, StagePlanner, StagePlannerConfigV1, Status, runtime_abi_supported,
 };
 
 static SYMBOLS: OnceLock<Symbols> = OnceLock::new();
@@ -172,6 +171,7 @@ macro_rules! dynamic_symbols {
 
 dynamic_symbols! {
     llama_get_embeddings_ith(ctx: *mut Opaque, index: i32) -> *mut f32;
+    llama_n_batch(ctx: *const Opaque) -> u32;
     llama_set_embeddings(ctx: *mut Opaque, embeddings: bool);
     llama_model_get_vocab(model: *const Opaque) -> *const Opaque;
     llama_vocab_n_tokens(vocab: *const Opaque) -> i32;
@@ -190,7 +190,6 @@ dynamic_symbols! {
     skippy_session_create_from_resident_prefix(model: *mut Model, cache_seq_id: i32, token_ids: *const i32, token_count: usize, out_session: *mut *mut Session, out_error: *mut *mut Error) -> Status;
     skippy_session_llama_context(session: *mut Session) -> *mut Opaque;
     skippy_session_position(session: *const Session) -> i32;
-    skippy_session_batch_size(session: *const Session) -> i32;
     skippy_session_sequence_id(session: *const Session) -> i32;
     skippy_session_begin_external_decode(session: *mut Session, out_error: *mut *mut Error) -> Status;
     skippy_session_end_external_decode(session: *mut Session, out_error: *mut *mut Error) -> Status;
@@ -214,7 +213,6 @@ dynamic_symbols! {
     skippy_decode_step_frame_batch_sampled(sessions: *const *mut Session, token_ids: *const i32, sampling: *const *const SamplingConfig, input_descs: *const *const ActivationDesc, input_payloads: *const *const c_void, output_descs: *mut ActivationDesc, output_payloads: *const *mut c_void, output_payload_capacities: *const usize, out_output_payload_bytes: *mut usize, out_predicted_tokens: *mut i32, predicted_token_capacity: usize, request_count: usize, out_error: *mut *mut Error) -> Status;
     skippy_verify_tokens_frame_sampled(session: *mut Session, token_ids: *const i32, token_count: usize, sampling: *const SamplingConfig, input_desc: *const ActivationDesc, input_payload: *const c_void, output_desc: *mut ActivationDesc, output_payload: *mut c_void, output_payload_capacity: usize, out_output_payload_bytes: *mut usize, output_tokens: *mut i32, output_token_capacity: usize, out_token_count: *mut usize, max_draft_tokens: usize, out_mtp_draft: *mut NativeMtpDraft, out_error: *mut *mut Error) -> Status;
     skippy_session_copy_output_activation_frame(session: *mut Session, token_count: usize, output_desc: *mut ActivationDesc, output_payload: *mut c_void, output_payload_capacity: usize, out_output_payload_bytes: *mut usize, out_error: *mut *mut Error) -> Status;
-    skippy_session_take_token_logprobs(session: *mut Session, out_entries: *mut TokenLogprobs, capacity: usize, out_count: *mut usize, out_error: *mut *mut Error) -> Status;
     skippy_model_set_receipt_recorder(model: *mut Model, on_ubatch: ReceiptUbatchFn, on_memory: ReceiptMemoryFn, user_data: *mut c_void, out_error: *mut *mut Error) -> Status;
     skippy_model_release_receipt_scratch(model: *mut Model, out_error: *mut *mut Error) -> Status;
     skippy_model_flush_receipt_recorder(model: *mut Model, out_error: *mut *mut Error) -> Status;
@@ -421,32 +419,6 @@ pub fn skippy_clear_runtime_event_reporter_fn() -> Option<SkippyClearRuntimeEven
         symbols().lookup_optional::<SkippyClearRuntimeEventReporterFn>(
             b"skippy_clear_runtime_event_reporter\0",
         )
-    })
-}
-
-pub fn skippy_set_gpu_command_timing_callback_fn()
--> Option<crate::SkippySetGpuCommandTimingCallbackFn> {
-    static CACHE: OnceLock<Option<crate::SkippySetGpuCommandTimingCallbackFn>> = OnceLock::new();
-    *CACHE.get_or_init(|| {
-        symbols().lookup_optional::<crate::SkippySetGpuCommandTimingCallbackFn>(
-            b"skippy_set_gpu_command_timing_callback\0",
-        )
-    })
-}
-
-pub fn skippy_set_native_span_callback_fn() -> Option<crate::SkippySetNativeSpanCallbackFn> {
-    static CACHE: OnceLock<Option<crate::SkippySetNativeSpanCallbackFn>> = OnceLock::new();
-    *CACHE.get_or_init(|| {
-        symbols().lookup_optional::<crate::SkippySetNativeSpanCallbackFn>(
-            b"skippy_set_native_span_callback\0",
-        )
-    })
-}
-
-pub fn skippy_set_trace_tag_fn() -> Option<crate::SkippySetTraceTagFn> {
-    static CACHE: OnceLock<Option<crate::SkippySetTraceTagFn>> = OnceLock::new();
-    *CACHE.get_or_init(|| {
-        symbols().lookup_optional::<crate::SkippySetTraceTagFn>(b"skippy_set_trace_tag\0")
     })
 }
 

@@ -2100,7 +2100,7 @@ ReadoutResult Bridge::staged_readout(StagedSession& session, rust::Slice<const s
 
 // NOLINTNEXTLINE(skippy-bridge-barrier): nothrow C-ABI getter; nothing can throw across it
 std::int32_t Bridge::staged_batch_width(const StagedSession& session) const noexcept {
-    return skippy_session_batch_size(session.get().native());
+    return skippy::narrow<std::int32_t>(session.get().batch_width()).value_or(0);
 }
 
 ModelFamily Bridge::model_family(rust::Str path) const noexcept {

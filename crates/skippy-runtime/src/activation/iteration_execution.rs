@@ -250,6 +250,11 @@ impl StageSession {
             free_error(error);
             return Self::iteration_batch_sampled_raw(requests, &output_bytes, selections);
         }
+        let mut offsets = Vec::with_capacity(requests.len() + 1);
+        offsets.push(0usize);
+        for request in requests.iter() {
+            offsets.push(offsets.last().copied().unwrap_or(0) + request.token_ids.len());
+        }
         ensure_ok(status, error)?;
         let samples = collect_iteration_samples(
             requests.len(),
@@ -258,6 +263,14 @@ impl StageSession {
             &predicted_tokens,
         )?;
         advance_iteration_counts(requests)?;
+        for sample in &samples {
+            let request = &mut requests[sample.request_index];
+            let row = i32::try_from(offsets[sample.request_index + 1] - 1)
+                .context("iteration logits row exceeds i32")?;
+            request
+                .session
+                .record_sampled_logprobs(sample.predicted_token, row, request.sampling);
+        }
         validate_score_outputs(requests, &mut score_outputs)?;
         let request_outputs = iteration_frames(output_payloads, output_descs, output_bytes)?;
         Ok((
