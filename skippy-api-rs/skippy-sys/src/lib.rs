@@ -767,6 +767,50 @@ pub mod ffi {
         error: String,
     }
 
+    /// `skippy::llama::BorrowedWorkloadErrorCode` plus `Ok`, `AllocationFailed`, and `InternalError`.
+    #[repr(u8)]
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+    enum BorrowedWorkloadStatus {
+        Ok,
+        Unsupported,
+        InvalidArgument,
+        ModelError,
+        RuntimeError,
+        BufferTooSmall,
+        AllocationFailed,
+        InternalError,
+    }
+
+    #[derive(Debug, Clone)]
+    struct BorrowedWorkloadInfoResult {
+        status: BorrowedWorkloadStatus,
+        info: WorkloadInfo,
+        error: String,
+    }
+
+    #[derive(Debug, Clone)]
+    struct BorrowedEmbedResult {
+        status: BorrowedWorkloadStatus,
+        dimensions: usize,
+        values: Vec<f32>,
+        error: String,
+    }
+
+    #[derive(Debug, Clone)]
+    struct BorrowedRerankResult {
+        status: BorrowedWorkloadStatus,
+        score: f32,
+        token_count: usize,
+        error: String,
+    }
+
+    #[derive(Debug, Clone)]
+    struct BorrowedEncodeResult {
+        status: BorrowedWorkloadStatus,
+        decoder_start: i32,
+        error: String,
+    }
+
     unsafe extern "C++" {
         include!("skippy-sys/cpp/bridge.h");
 
@@ -1063,6 +1107,65 @@ pub mod ffi {
         /// the duration of the call.
         #[allow(clippy::missing_safety_doc)]
         unsafe fn model_supports_causal_readout(model: *const BorrowedLlamaModel) -> bool;
+
+        /// Classifies a borrowed native `llama_model*` and `llama_context*` into a `WorkloadInfo`.
+        ///
+        /// # Safety
+        ///
+        /// `model` and `ctx` must either be null or point to valid native objects
+        /// for the duration of the call.
+        #[allow(clippy::missing_safety_doc)]
+        unsafe fn borrowed_model_workload_info(
+            model: *const BorrowedLlamaModel,
+            ctx: *const BorrowedLlamaContext,
+            has_classifier_head: bool,
+        ) -> BorrowedWorkloadInfoResult;
+
+        /// Decodes `tokens` on a borrowed `llama_context*` and returns the normalised embedding.
+        ///
+        /// # Safety
+        ///
+        /// `model` and `ctx` must either be null or point to valid native objects
+        /// for the duration of the call.
+        #[allow(clippy::missing_safety_doc)]
+        unsafe fn borrowed_session_embed(
+            model: *const BorrowedLlamaModel,
+            ctx: *mut BorrowedLlamaContext,
+            seq_id: i32,
+            has_classifier_head: bool,
+            tokens: &[i32],
+            dimensions: usize,
+        ) -> BorrowedEmbedResult;
+
+        /// Scores a query/document pair on a borrowed reranker `llama_model*` and `llama_context*`.
+        ///
+        /// # Safety
+        ///
+        /// `model` and `ctx` must either be null or point to valid native objects
+        /// for the duration of the call.
+        #[allow(clippy::missing_safety_doc)]
+        unsafe fn borrowed_session_rerank(
+            model: *const BorrowedLlamaModel,
+            ctx: *mut BorrowedLlamaContext,
+            seq_id: i32,
+            has_classifier_head: bool,
+            query: &str,
+            document: &str,
+        ) -> BorrowedRerankResult;
+
+        /// Encodes `tokens` on a borrowed encoder-decoder `llama_model*` and `llama_context*`.
+        ///
+        /// # Safety
+        ///
+        /// `model` and `ctx` must either be null or point to valid native objects
+        /// for the duration of the call.
+        #[allow(clippy::missing_safety_doc)]
+        unsafe fn borrowed_session_encode_prompt(
+            model: *const BorrowedLlamaModel,
+            ctx: *mut BorrowedLlamaContext,
+            has_classifier_head: bool,
+            tokens: &[i32],
+        ) -> BorrowedEncodeResult;
     }
 
     // The cancellation poll `transcribe` calls back into. cxx turns the one

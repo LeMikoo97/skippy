@@ -123,6 +123,8 @@ namespace {
     X(llama_batch_ext_set_pos, bool,                                                               \
       (struct llama_batch_ext * batch, int32_t idx, const llama_pos* pos), (batch, idx, pos))      \
     X(llama_batch_free, void, (struct llama_batch batch), (batch))                                 \
+    X(llama_batch_get_one, struct llama_batch, (llama_token * tokens, int32_t n_tokens),           \
+      (tokens, n_tokens))                                                                          \
     X(llama_batch_init, struct llama_batch, (int32_t n_tokens, int32_t embd, int32_t n_seq_max),   \
       (n_tokens, embd, n_seq_max))                                                                 \
     X(llama_context_default_params, struct llama_context_params, (void), ())                       \

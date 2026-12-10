@@ -2114,6 +2114,165 @@ pub unsafe fn model_supports_causal_readout(model: *const std::ffi::c_void) -> b
     unsafe { sys::model_supports_causal_readout(model.cast::<sys::BorrowedLlamaModel>()) }
 }
 
+/// Why a borrowed-context non-chat workload operation failed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, thiserror::Error)]
+pub enum BorrowedWorkloadErrorKind {
+    #[error("native borrowed workloads are unavailable in this build")]
+    Unsupported,
+    #[error("borrowed workload request rejected")]
+    InvalidArgument,
+    #[error("the model does not support the requested borrowed workload")]
+    ModelError,
+    #[error("the native borrowed workload failed")]
+    RuntimeError,
+    #[error("borrowed workload output buffer is too small")]
+    BufferTooSmall,
+    #[error("native borrowed workload allocation failed")]
+    AllocationFailed,
+    #[error("native borrowed workload failed unexpectedly")]
+    Internal,
+}
+
+/// A failed borrowed-context non-chat workload operation: the kind and native reason.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct BorrowedWorkloadError {
+    pub kind: BorrowedWorkloadErrorKind,
+    pub message: String,
+}
+
+impl std::fmt::Display for BorrowedWorkloadError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if self.message.is_empty() { self.kind.fmt(formatter) } else { formatter.write_str(&self.message) }
+    }
+}
+
+impl std::error::Error for BorrowedWorkloadError {}
+
+fn borrowed_workload_result(status: sys::BorrowedWorkloadStatus, message: &str) -> Result<(), BorrowedWorkloadError> {
+    use sys::BorrowedWorkloadStatus as S;
+    let kind = match status {
+        S::Ok => return Ok(()),
+        S::Unsupported => BorrowedWorkloadErrorKind::Unsupported,
+        S::InvalidArgument => BorrowedWorkloadErrorKind::InvalidArgument,
+        S::ModelError => BorrowedWorkloadErrorKind::ModelError,
+        S::RuntimeError => BorrowedWorkloadErrorKind::RuntimeError,
+        S::BufferTooSmall => BorrowedWorkloadErrorKind::BufferTooSmall,
+        S::AllocationFailed => BorrowedWorkloadErrorKind::AllocationFailed,
+        _ => BorrowedWorkloadErrorKind::Internal,
+    };
+    Err(BorrowedWorkloadError { kind, message: message.to_owned() })
+}
+
+/// Classifies a borrowed native `llama_model*` and `llama_context*` into [`WorkloadInfo`].
+///
+/// # Safety
+///
+/// `model` and `ctx` must either be null (returning [`BorrowedWorkloadErrorKind::InvalidArgument`]
+/// in native builds or [`BorrowedWorkloadErrorKind::Unsupported`] in core-only builds) or point to
+/// valid native objects for the duration of the call.
+pub unsafe fn borrowed_model_workload_info(
+    model: *const std::ffi::c_void,
+    ctx: *const std::ffi::c_void,
+    has_classifier_head: bool,
+) -> Result<WorkloadInfo, BorrowedWorkloadError> {
+    // SAFETY: Caller guarantees `model` and `ctx` are either null or valid native objects.
+    let result = unsafe {
+        sys::borrowed_model_workload_info(
+            model.cast::<sys::BorrowedLlamaModel>(),
+            ctx.cast::<sys::BorrowedLlamaContext>(),
+            has_classifier_head,
+        )
+    };
+    borrowed_workload_result(result.status, &result.error)?;
+    Ok(workload_info(result.info))
+}
+
+/// Decodes `tokens` on a borrowed native `llama_model*` and `llama_context*` for sequence
+/// `seq_id`, L2-normalises the embedding, and returns `dimensions` floats.
+///
+/// # Safety
+///
+/// `model` and `ctx` must either be null or point to valid native objects for the duration of
+/// the call.
+pub unsafe fn borrowed_session_embed(
+    model: *const std::ffi::c_void,
+    ctx: *mut std::ffi::c_void,
+    seq_id: i32,
+    has_classifier_head: bool,
+    tokens: &[i32],
+    dimensions: usize,
+) -> Result<Vec<f32>, BorrowedWorkloadError> {
+    // SAFETY: Caller guarantees `model` and `ctx` are either null or valid native objects.
+    let result = unsafe {
+        sys::borrowed_session_embed(
+            model.cast::<sys::BorrowedLlamaModel>(),
+            ctx.cast::<sys::BorrowedLlamaContext>(),
+            seq_id,
+            has_classifier_head,
+            tokens,
+            dimensions,
+        )
+    };
+    borrowed_workload_result(result.status, &result.error)?;
+    Ok(result.values)
+}
+
+/// Scores a `query`/`document` pair on a borrowed native reranker `llama_model*` and
+/// `llama_context*` for sequence `seq_id`.
+///
+/// # Safety
+///
+/// `model` and `ctx` must either be null or point to valid native objects for the duration of
+/// the call.
+pub unsafe fn borrowed_session_rerank(
+    model: *const std::ffi::c_void,
+    ctx: *mut std::ffi::c_void,
+    seq_id: i32,
+    has_classifier_head: bool,
+    query: &str,
+    document: &str,
+) -> Result<Rerank, BorrowedWorkloadError> {
+    // SAFETY: Caller guarantees `model` and `ctx` are either null or valid native objects.
+    let result = unsafe {
+        sys::borrowed_session_rerank(
+            model.cast::<sys::BorrowedLlamaModel>(),
+            ctx.cast::<sys::BorrowedLlamaContext>(),
+            seq_id,
+            has_classifier_head,
+            query,
+            document,
+        )
+    };
+    borrowed_workload_result(result.status, &result.error)?;
+    Ok(Rerank { score: result.score, token_count: result.token_count })
+}
+
+/// Encodes `tokens` on a borrowed native encoder-decoder `llama_model*` and `llama_context*`
+/// and returns the decoder's start token id.
+///
+/// # Safety
+///
+/// `model` and `ctx` must either be null or point to valid native objects for the duration of
+/// the call.
+pub unsafe fn borrowed_session_encode_prompt(
+    model: *const std::ffi::c_void,
+    ctx: *mut std::ffi::c_void,
+    has_classifier_head: bool,
+    tokens: &[i32],
+) -> Result<i32, BorrowedWorkloadError> {
+    // SAFETY: Caller guarantees `model` and `ctx` are either null or valid native objects.
+    let result = unsafe {
+        sys::borrowed_session_encode_prompt(
+            model.cast::<sys::BorrowedLlamaModel>(),
+            ctx.cast::<sys::BorrowedLlamaContext>(),
+            has_classifier_head,
+            tokens,
+        )
+    };
+    borrowed_workload_result(result.status, &result.error)?;
+    Ok(result.decoder_start)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2517,5 +2676,50 @@ mod tests {
             assert_eq!(read_err.kind, SystemOneErrorKind::Unsupported);
         }
         assert!(!unsafe { model_supports_causal_readout(std::ptr::null()) });
+    }
+
+    #[test]
+    fn borrowed_workload_status_maps_every_error_kind_and_empty_message_falls_back() {
+        assert_eq!(borrowed_workload_result(sys::BorrowedWorkloadStatus::Ok, ""), Ok(()));
+        for status in [
+            sys::BorrowedWorkloadStatus::Unsupported,
+            sys::BorrowedWorkloadStatus::InvalidArgument,
+            sys::BorrowedWorkloadStatus::ModelError,
+            sys::BorrowedWorkloadStatus::RuntimeError,
+            sys::BorrowedWorkloadStatus::BufferTooSmall,
+            sys::BorrowedWorkloadStatus::AllocationFailed,
+            sys::BorrowedWorkloadStatus { repr: 200 },
+        ] {
+            let error = borrowed_workload_result(status, "borrowed workload rejected").unwrap_err();
+            assert_eq!(error.message, "borrowed workload rejected");
+            let expected = match status {
+                sys::BorrowedWorkloadStatus::Unsupported => BorrowedWorkloadErrorKind::Unsupported,
+                sys::BorrowedWorkloadStatus::InvalidArgument => BorrowedWorkloadErrorKind::InvalidArgument,
+                sys::BorrowedWorkloadStatus::ModelError => BorrowedWorkloadErrorKind::ModelError,
+                sys::BorrowedWorkloadStatus::RuntimeError => BorrowedWorkloadErrorKind::RuntimeError,
+                sys::BorrowedWorkloadStatus::BufferTooSmall => BorrowedWorkloadErrorKind::BufferTooSmall,
+                sys::BorrowedWorkloadStatus::AllocationFailed => BorrowedWorkloadErrorKind::AllocationFailed,
+                _ => BorrowedWorkloadErrorKind::Internal,
+            };
+            assert_eq!(error.kind, expected);
+            assert_eq!(error.to_string(), "borrowed workload rejected");
+        }
+        let bare = BorrowedWorkloadError { kind: BorrowedWorkloadErrorKind::RuntimeError, message: String::new() };
+        assert_eq!(bare.to_string(), "the native borrowed workload failed");
+    }
+
+    #[test]
+    fn borrowed_workloads_reject_null_pointers() {
+        let info_err = unsafe { borrowed_model_workload_info(std::ptr::null(), std::ptr::null(), false) }.unwrap_err();
+        let embed_err =
+            unsafe { borrowed_session_embed(std::ptr::null(), std::ptr::null_mut(), 0, false, &[1], 4) }.unwrap_err();
+        let rerank_err =
+            unsafe { borrowed_session_rerank(std::ptr::null(), std::ptr::null_mut(), 0, false, "q", "d") }.unwrap_err();
+        let encode_err =
+            unsafe { borrowed_session_encode_prompt(std::ptr::null(), std::ptr::null_mut(), false, &[1]) }.unwrap_err();
+        for err in [info_err, embed_err, rerank_err, encode_err] {
+            assert_eq!(err.kind, BorrowedWorkloadErrorKind::InvalidArgument);
+            assert!(!err.message.is_empty());
+        }
     }
 }

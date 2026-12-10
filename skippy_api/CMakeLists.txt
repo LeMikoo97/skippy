@@ -185,6 +185,7 @@ if(SKIPPY_BUILD_LLAMA)
     src/llama/signals.cpp
     src/llama/system_one.cpp
     src/llama/vocab.cpp
+    src/llama/workloads.cpp
     )
   add_library(Skippy::Llama ALIAS skippy_llama)
   target_compile_options(skippy_llama PRIVATE -Wall -Wextra -Wpedantic -Werror)
@@ -398,6 +399,20 @@ if(SKIPPY_API_BUILD_TESTS)
     )
   include(GoogleTest)
   gtest_discover_tests(skippy_api_tests)
+
+  if(SKIPPY_BUILD_LLAMA)
+    add_executable(skippy_api_llama_tests
+        tests/workloads_test.cpp
+    )
+    target_compile_options(skippy_api_llama_tests PRIVATE -Wall -Wextra -Wpedantic -Werror)
+    target_link_libraries(skippy_api_llama_tests
+        PRIVATE
+            Skippy::Api
+            GTest::gmock_main
+            Threads::Threads
+    )
+    gtest_discover_tests(skippy_api_llama_tests)
+  endif()
 endif()
 
 option(SKIPPY_API_BUILD_FUZZERS "Build Skippy API libFuzzer targets (clang only)" OFF)
@@ -553,7 +568,7 @@ endif()
 # orphans), never silent.
 if(PROJECT_IS_TOP_LEVEL)
   set(skippy_guard_targets
-    skippy_core skippy_llama skippy_api_tests
+    skippy_core skippy_llama skippy_api_tests skippy_api_llama_tests
     fuzz_inventory fuzz_arena_slice fuzz_stage_plan_chain
     skippy_api_benchmarks skippy_api_ffi_benchmarks
     skippy_api_planner_probe skippy_api_stage_pipeline_probe
@@ -595,6 +610,8 @@ if(PROJECT_IS_TOP_LEVEL)
     file(GLOB_RECURSE skippy_guard_llama_cpp CONFIGURE_DEPENDS RELATIVE
       "${CMAKE_CURRENT_SOURCE_DIR}" "src/llama/*.cpp")
     list(APPEND skippy_guard_tree_cpp ${skippy_guard_llama_cpp})
+  else()
+    list(FILTER skippy_guard_tree_cpp EXCLUDE REGEX "^tests/workloads_test\\.cpp$")
   endif()
   list(APPEND skippy_guard_tree_cpp ${skippy_platform_sources})
   foreach(skippy_guard_file IN LISTS skippy_guard_tree_cpp)

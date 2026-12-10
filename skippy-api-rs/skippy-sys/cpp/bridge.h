@@ -38,6 +38,7 @@ struct llama_context;
 #include "llama/signals.h"
 #include "llama/stage_chain.h"
 #include "llama/staged.h"
+#include "llama/workloads.h"
 #endif
 
 namespace skippy::ffi {
@@ -116,6 +117,11 @@ enum class SystemOneStatus : std::uint8_t;
 struct SystemOneSlot;
 struct SystemOneCanvasLengthResult;
 struct SystemOneReadResult;
+enum class BorrowedWorkloadStatus : std::uint8_t;
+struct BorrowedWorkloadInfoResult;
+struct BorrowedEmbedResult;
+struct BorrowedRerankResult;
+struct BorrowedEncodeResult;
 
 #if defined(SKIPPY_SYS_CORE_ONLY)
 struct BorrowedLlamaModel {};
@@ -489,5 +495,24 @@ system_one_canvas_length(const BorrowedLlamaModel* model) noexcept;
                                                   rust::Slice<const std::int32_t> label_token_ids,
                                                   rust::Slice<const SystemOneSlot> slots) noexcept;
 [[nodiscard]] bool model_supports_causal_readout(const BorrowedLlamaModel* model) noexcept;
+
+// Borrowed-context non-chat workloads over caller-owned llama_model and
+// llama_context handles; returns BorrowedWorkloadStatus::Unsupported in
+// SKIPPY_SYS_CORE_ONLY builds.
+[[nodiscard]] BorrowedWorkloadInfoResult
+borrowed_model_workload_info(const BorrowedLlamaModel* model, const BorrowedLlamaContext* ctx,
+                             bool has_classifier_head) noexcept;
+[[nodiscard]] BorrowedEmbedResult
+borrowed_session_embed(const BorrowedLlamaModel* model, BorrowedLlamaContext* ctx,
+                       std::int32_t seq_id, bool has_classifier_head,
+                       rust::Slice<const std::int32_t> tokens, std::size_t dimensions) noexcept;
+[[nodiscard]] BorrowedRerankResult
+borrowed_session_rerank(const BorrowedLlamaModel* model, BorrowedLlamaContext* ctx,
+                        std::int32_t seq_id, bool has_classifier_head, rust::Str query,
+                        rust::Str document) noexcept;
+[[nodiscard]] BorrowedEncodeResult
+borrowed_session_encode_prompt(const BorrowedLlamaModel* model, BorrowedLlamaContext* ctx,
+                               bool has_classifier_head,
+                               rust::Slice<const std::int32_t> tokens) noexcept;
 
 } // namespace skippy::ffi

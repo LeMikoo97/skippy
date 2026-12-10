@@ -17,11 +17,11 @@ mod common;
 
 use common::model_env;
 use skippy::{
-    ASR_MAX_SAMPLES, ASR_SAMPLE_RATE, AsrErrorKind, AsrModel, ModelPackageInfo, PackageErrorKind, PackageTensorInfo,
-    Pooling, Runtime, RuntimeError, SessionConfig, SignalError, SystemOneErrorKind, SystemOneSlot, TensorRole, Token,
-    TokenSignal, TranscribeOptions, VocabError, VocabErrorKind, WorkloadError, WorkloadKind,
-    compute_context_token_signal, compute_token_signal, model_supports_causal_readout, summarize_signal_window,
-    system_one_canvas_length, system_one_read, system_one_supported, write_gguf_from_parts,
+    ASR_MAX_SAMPLES, ASR_SAMPLE_RATE, AsrErrorKind, AsrModel, BorrowedWorkloadErrorKind, ModelPackageInfo,
+    PackageErrorKind, PackageTensorInfo, Pooling, Runtime, RuntimeError, SessionConfig, SignalError,
+    SystemOneErrorKind, SystemOneSlot, TensorRole, Token, TokenSignal, TranscribeOptions, VocabError, VocabErrorKind,
+    WorkloadError, WorkloadKind, compute_context_token_signal, compute_token_signal, model_supports_causal_readout,
+    summarize_signal_window, system_one_canvas_length, system_one_read, system_one_supported, write_gguf_from_parts,
     write_gguf_from_parts_consuming, write_gguf_metadata_from_parts,
 };
 
@@ -586,6 +586,27 @@ fn system_one_and_causal_readout_reject_null_pointers_without_crashing() {
         .unwrap_err();
     assert_eq!(read_err.kind, expected);
     assert!(!unsafe { model_supports_causal_readout(std::ptr::null()) });
+}
+
+#[test]
+fn borrowed_workloads_reject_null_pointers_without_crashing() {
+    let info_err =
+        unsafe { skippy::borrowed_model_workload_info(std::ptr::null(), std::ptr::null(), false) }.unwrap_err();
+    let embed_err =
+        unsafe { skippy::borrowed_session_embed(std::ptr::null(), std::ptr::null_mut(), 0, false, &[1, 2], 4) }
+            .unwrap_err();
+    let rerank_err =
+        unsafe { skippy::borrowed_session_rerank(std::ptr::null(), std::ptr::null_mut(), 0, false, "query", "doc") }
+            .unwrap_err();
+    let encode_err =
+        unsafe { skippy::borrowed_session_encode_prompt(std::ptr::null(), std::ptr::null_mut(), false, &[1, 2]) }
+            .unwrap_err();
+
+    for err in [info_err, embed_err, rerank_err, encode_err] {
+        assert_eq!(err.kind, BorrowedWorkloadErrorKind::InvalidArgument);
+        assert!(!err.message.is_empty());
+        assert!(!err.to_string().is_empty());
+    }
 }
 
 // ---- Model package ----
