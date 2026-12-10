@@ -26,6 +26,7 @@
 #include "ggml.h"
 #include "gguf.h"
 #include "laya/laya.h"
+#include "llama-receipt.h"
 #include "llama.h"
 
 #include "skippy/common.h"
@@ -215,6 +216,85 @@ namespace {
       (vocab, token))                                                                              \
     X(llama_vocab_n_tokens, int32_t, (const struct llama_vocab* vocab), (vocab))                   \
     X(llama_vocab_sep, llama_token, (const struct llama_vocab* vocab), (vocab))                    \
+    /* llama-receipt.h */                                                                          \
+    X(llama_receipt_arm_state, enum llama_receipt_status,                                          \
+      (struct llama_context * ctx, int32_t seq, char* err_buf, size_t err_cap),                    \
+      (ctx, seq, err_buf, err_cap))                                                                \
+    X(llama_receipt_eval_entry, enum llama_receipt_status,                                         \
+      (struct llama_context * stage_ctx, struct llama_receipt_scratch * scratch,                   \
+       const int32_t* tokens, const int32_t* pos, int32_t n_cols,                                  \
+       llama_receipt_ubatch_fn on_result, void* user_data, char* err_buf, size_t err_cap),         \
+      (stage_ctx, scratch, tokens, pos, n_cols, on_result, user_data, err_buf, err_cap))           \
+    X(llama_receipt_eval_glue, enum llama_receipt_status,                                          \
+      (struct llama_context * stage_ctx, struct llama_receipt_scratch * scratch,                   \
+       const struct llama_receipt_stage_input* stage_input,                                        \
+       const struct llama_receipt_glue_request* request, llama_receipt_ubatch_fn on_result,        \
+       void* user_data, char* err_buf, size_t err_cap),                                            \
+      (stage_ctx, scratch, stage_input, request, on_result, user_data, err_buf, err_cap))          \
+    X(llama_receipt_eval_region, enum llama_receipt_status,                                        \
+      (struct llama_context * stage_ctx, struct llama_receipt_scratch * scratch,                   \
+       const struct llama_receipt_stage_input* stage_input,                                        \
+       const struct llama_receipt_glue_request* request, llama_receipt_ubatch_fn on_result,        \
+       void* user_data, char* err_buf, size_t err_cap),                                            \
+      (stage_ctx, scratch, stage_input, request, on_result, user_data, err_buf, err_cap))          \
+    X(llama_receipt_flush_recorder, enum llama_receipt_status,                                     \
+      (struct llama_context * ctx, char* err_buf, size_t err_cap), (ctx, err_buf, err_cap))        \
+    X(llama_receipt_kv_streams, enum llama_receipt_status,                                         \
+      (struct llama_context * stage_ctx, uint32_t* out_streams, char* err_buf, size_t err_cap),    \
+      (stage_ctx, out_streams, err_buf, err_cap))                                                  \
+    X(llama_receipt_pin_cells, enum llama_receipt_status,                                          \
+      (struct llama_context * stage_ctx, const uint32_t* cells, const int32_t* streams,            \
+       size_t n_cells, char* err_buf, size_t err_cap),                                             \
+      (stage_ctx, cells, streams, n_cells, err_buf, err_cap))                                      \
+    X(llama_receipt_read_rows, enum llama_receipt_status,                                          \
+      (struct llama_context * stage_ctx, int32_t layer, int32_t seq, const uint32_t* cells,        \
+       size_t n_cells, llama_receipt_ubatch_fn on_rows, void* user_data, char* err_buf,            \
+       size_t err_cap),                                                                            \
+      (stage_ctx, layer, seq, cells, n_cells, on_rows, user_data, err_buf, err_cap))               \
+    X(llama_receipt_release_scratch, enum llama_receipt_status,                                    \
+      (struct llama_receipt_scratch * scratch, char* err_buf, size_t err_cap),                     \
+      (scratch, err_buf, err_cap))                                                                 \
+    X(llama_receipt_replay, enum llama_receipt_status,                                             \
+      (struct llama_context * stage_ctx, struct llama_receipt_scratch * scratch,                   \
+       const struct llama_receipt_stage_input* stage_input, int32_t seq, const int32_t* layers,    \
+       size_t n_layers, const struct llama_receipt_replay_step* steps, size_t n_steps,             \
+       llama_receipt_ubatch_fn on_capture, void* user_data, char* err_buf, size_t err_cap),        \
+      (stage_ctx, scratch, stage_input, seq, layers, n_layers, steps, n_steps, on_capture,         \
+       user_data, err_buf, err_cap))                                                               \
+    X(llama_receipt_replay_anchored, enum llama_receipt_status,                                    \
+      (struct llama_context * stage_ctx, struct llama_receipt_scratch * scratch,                   \
+       const struct llama_receipt_stage_input* stage_input, int32_t seq, const int32_t* layers,    \
+       size_t n_layers, const struct llama_receipt_replay_step* steps, size_t n_steps,             \
+       const struct llama_receipt_anchor* anchors, size_t n_anchors,                               \
+       llama_receipt_ubatch_fn on_capture, void* user_data, char* err_buf, size_t err_cap),        \
+      (stage_ctx, scratch, stage_input, seq, layers, n_layers, steps, n_steps, anchors, n_anchors, \
+       on_capture, user_data, err_buf, err_cap))                                                   \
+    X(llama_receipt_replay_committed, enum llama_receipt_status,                                   \
+      (struct llama_context * stage_ctx, struct llama_receipt_scratch * scratch,                   \
+       const struct llama_receipt_stage_input* stage_input, int32_t seq, const int32_t* layers,    \
+       size_t n_layers, const struct llama_receipt_replay_step* steps, size_t n_steps,             \
+       llama_receipt_ubatch_fn on_capture, void* user_data, char* err_buf, size_t err_cap),        \
+      (stage_ctx, scratch, stage_input, seq, layers, n_layers, steps, n_steps, on_capture,         \
+       user_data, err_buf, err_cap))                                                               \
+    X(llama_receipt_scratch_free, void, (struct llama_receipt_scratch * scratch), (scratch))       \
+    X(llama_receipt_scratch_new, struct llama_receipt_scratch*, (void), ())                        \
+    X(llama_receipt_seed_replay, enum llama_receipt_status,                                        \
+      (struct llama_context * stage_ctx, struct llama_receipt_scratch * scratch, int32_t seq,      \
+       const uint32_t* cells, const int32_t* pos, size_t n_seeded, uint32_t n_cells,               \
+       char* err_buf, size_t err_cap),                                                             \
+      (stage_ctx, scratch, seq, cells, pos, n_seeded, n_cells, err_buf, err_cap))                  \
+    X(llama_receipt_seed_state, enum llama_receipt_status,                                         \
+      (struct llama_context * stage_ctx, struct llama_receipt_scratch * scratch, int32_t seq,      \
+       const void* bytes, size_t n_bytes, char* err_buf, size_t err_cap),                          \
+      (stage_ctx, scratch, seq, bytes, n_bytes, err_buf, err_cap))                                 \
+    X(llama_receipt_set_recorder, enum llama_receipt_status,                                       \
+      (struct llama_context * ctx, llama_receipt_ubatch_fn on_ubatch,                              \
+       llama_receipt_memory_fn on_memory, void* user_data, char* err_buf, size_t err_cap),         \
+      (ctx, on_ubatch, on_memory, user_data, err_buf, err_cap))                                    \
+    X(llama_receipt_set_state_observer, enum llama_receipt_status,                                 \
+      (struct llama_context * ctx, llama_receipt_state_fn on_state, void* user_data,               \
+       bool* out_recurrent, char* err_buf, size_t err_cap),                                        \
+      (ctx, on_state, user_data, out_recurrent, err_buf, err_cap))                                 \
     /* skippy/common.h */                                                                          \
     X(skippy_error_free, void, (struct skippy_error * error), (error))                             \
     /* skippy/execution.h */                                                                       \

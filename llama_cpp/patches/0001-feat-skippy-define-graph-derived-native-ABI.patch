@@ -1,23 +1,22 @@
-From 4e275586073cdc83c79879ea6770f302d42d783e Mon Sep 17 00:00:00 2001
+From 6fbd63f15f692745170aabdf2aa01c6019e199e0 Mon Sep 17 00:00:00 2001
 From: James Dumay <james@generalinference.xyz>
 Date: Tue, 13 Oct 2026 22:06:42 +1100
 Subject: [PATCH] feat(skippy): define graph-derived native ABI
 
 ---
- include/skippy.h                      |  26 +++
+ include/skippy.h                      |  25 +++
  include/skippy/activation.h           |  66 ++++++
- include/skippy/common.h               | 144 ++++++++++++++
+ include/skippy/common.h               | 143 +++++++++++++
  include/skippy/events.h               | 229 +++++++++++++++++++++
  include/skippy/execution.h            | 264 ++++++++++++++++++++++++
  include/skippy/model_source.h         |  84 ++++++++
  include/skippy/runtime.h              | 277 ++++++++++++++++++++++++++
  include/skippy/sampling.h             |  76 +++++++
- include/skippy/signals.h              |  53 +++++
  include/skippy/speculative_decoding.h |  30 +++
  include/skippy/stage_plan.h           | 256 ++++++++++++++++++++++++
  include/skippy/state.h                | 236 ++++++++++++++++++++++
- include/skippy/tokenization.h         |  54 ++++++
- 13 files changed, 1795 insertions(+)
+ include/skippy/tokenization.h         |  54 +++++
+ 12 files changed, 1740 insertions(+)
  create mode 100644 include/skippy.h
  create mode 100644 include/skippy/activation.h
  create mode 100644 include/skippy/common.h
@@ -26,7 +25,6 @@ Subject: [PATCH] feat(skippy): define graph-derived native ABI
  create mode 100644 include/skippy/model_source.h
  create mode 100644 include/skippy/runtime.h
  create mode 100644 include/skippy/sampling.h
- create mode 100644 include/skippy/signals.h
  create mode 100644 include/skippy/speculative_decoding.h
  create mode 100644 include/skippy/stage_plan.h
  create mode 100644 include/skippy/state.h
@@ -34,7 +32,7 @@ Subject: [PATCH] feat(skippy): define graph-derived native ABI
 
 diff --git a/include/skippy.h b/include/skippy.h
 new file mode 100644
-index 0000000000000000000000000000000000000000..85e770881038fddd7094b3132b82d3d0a1bf618e
+index 0000000000000000000000000000000000000000..6907ce7554db4b50ca9c21fce305063f8085f5b1
 --- /dev/null
 +++ b/include/skippy.h
 @@ -0,0 +1,25 @@
@@ -137,7 +135,7 @@ index 0000000000000000000000000000000000000000..673c1d81cafffd797ac6a63b34e0f48e
 +#endif // SKIPPY_ACTIVATION_H
 diff --git a/include/skippy/common.h b/include/skippy/common.h
 new file mode 100644
-index 0000000000000000000000000000000000000000..b9b5259afe44fe588e485a3abeccb8bc58bf0ed8
+index 0000000000000000000000000000000000000000..c6294e7111ae2c25023fae4ccf19fdf2c77f32d2
 --- /dev/null
 +++ b/include/skippy/common.h
 @@ -0,0 +1,143 @@
@@ -881,10 +879,10 @@ index 0000000000000000000000000000000000000000..5d77f4804b3a34f9ccb7057d82846060
 +#endif // SKIPPY_MODEL_SOURCE_H
 diff --git a/include/skippy/runtime.h b/include/skippy/runtime.h
 new file mode 100644
-index 0000000000000000000000000000000000000000..799bdca2dadf1ef102ea5b207827ffda1ef8abf0
+index 0000000000000000000000000000000000000000..c8a83ec68bc7c3efbdb68fa8359f581744112f73
 --- /dev/null
 +++ b/include/skippy/runtime.h
-@@ -0,0 +1,273 @@
+@@ -0,0 +1,277 @@
 +#ifndef SKIPPY_RUNTIME_H
 +#define SKIPPY_RUNTIME_H
 +
@@ -1063,6 +1061,10 @@ index 0000000000000000000000000000000000000000..799bdca2dadf1ef102ea5b207827ffda
 +/** @brief Returns the underlying llama.cpp model for native read-only integrations. */
 +LLAMA_API const struct llama_model * skippy_model_llama_model(
 +        const struct skippy_model * model);
++
++/** @brief Returns the underlying llama.cpp context for native integrations. */
++LLAMA_API struct llama_context * skippy_model_llama_context(
++        struct skippy_model * model);
 +
 +/** @brief Reads the configured stage graph's observed output boundary descriptor. */
 +LLAMA_API bool skippy_model_output_activation_boundary(
@@ -1782,7 +1784,7 @@ index 0000000000000000000000000000000000000000..1cfaaa5c69329eb0d21307c72cb76292
 +#endif // SKIPPY_STATE_H
 diff --git a/include/skippy/tokenization.h b/include/skippy/tokenization.h
 new file mode 100644
-index 0000000000000000000000000000000000000000..65611b735ce476390cb98bba282228fee1aafc2b
+index 0000000000000000000000000000000000000000..55f36d245a1270421eb04966c1e7c6da081d5210
 --- /dev/null
 +++ b/include/skippy/tokenization.h
 @@ -0,0 +1,54 @@
@@ -1840,3 +1842,6 @@ index 0000000000000000000000000000000000000000..65611b735ce476390cb98bba282228fe
 +#endif
 +
 +#endif // SKIPPY_TOKENIZATION_H
+-- 
+2.54.0 (Apple Git-157)
+

@@ -1,4 +1,4 @@
-From db1ecd5ce9c924a052d597af60e272c307199e8b Mon Sep 17 00:00:00 2001
+From 571a9e48f3561473ec0e3f884d58e9ab5baf19f2 Mon Sep 17 00:00:00 2001
 From: James Dumay <james@generalinference.xyz>
 Date: Tue, 13 Oct 2026 22:06:42 +1100
 Subject: [PATCH] feat(skippy): realize admitted stages from live graphs
@@ -22,7 +22,7 @@ Subject: [PATCH] feat(skippy): realize admitted stages from live graphs
  src/llama-context.cpp                   |    4 +-
  src/llama-memory-hybrid-idx.cpp         |   10 +
  src/llama-memory-hybrid-idx.h           |    4 +
- src/skippy/abi.cpp                      |   59 ++
+ src/skippy/abi.cpp                      |   57 ++
  src/skippy/activation.cpp               | 1027 ++++++++++++++++++++
  src/skippy/activation_internal.h        |   88 ++
  src/skippy/activation_layout.cpp        |  163 ++++
@@ -46,21 +46,21 @@ Subject: [PATCH] feat(skippy): realize admitted stages from live graphs
  src/skippy/graph_dependencies.h         |   11 +
  src/skippy/graph_identity.cpp           | 1092 +++++++++++++++++++++
  src/skippy/graph_identity.h             |   71 ++
- src/skippy/model_lifecycle.cpp          |  154 +++
+ src/skippy/model_lifecycle.cpp          |  159 +++
  src/skippy/model_load_config.cpp        |  212 ++++
  src/skippy/model_load_config_internal.h |   35 +
- src/skippy/model_loading.cpp            | 1188 ++++++++++++++++++++++
+ src/skippy/model_loading.cpp            | 1188 +++++++++++++++++++++++
  src/skippy/model_loading_internal.h     |   38 +
  src/skippy/model_source.cpp             |  463 +++++++++
  src/skippy/package_tensor_binding.cpp   |  120 +++
  src/skippy/package_tensor_binding.h     |   27 +
  src/skippy/runtime_support.h            |   47 +
- src/skippy/runtime_types.h              |  183 ++++
- src/skippy/sampling.cpp                 |  602 ++++++++++++
+ src/skippy/runtime_types.h              |  182 ++++
+ src/skippy/sampling.cpp                 |  511 ++++++++++
  src/skippy/sampling_config.cpp          |  178 ++++
- src/skippy/sampling_internal.h          |   67 ++
+ src/skippy/sampling_internal.h          |   66 ++
  src/skippy/sampling_vocab.cpp           |   74 ++
- src/skippy/session.cpp                  |  520 ++++++++++
+ src/skippy/session.cpp                  |  433 +++++++++
  src/skippy/speculative_decoding.cpp     |  568 +++++++++++
  src/skippy/speculative_internal.h       |   32 +
  src/skippy/stage_execution_contract.cpp |   78 ++
@@ -70,15 +70,15 @@ Subject: [PATCH] feat(skippy): realize admitted stages from live graphs
  src/skippy/stage_realization.h          |   21 +
  src/skippy/stage_slice_plan.cpp         |  907 +++++++++++++++++
  src/skippy/stage_slice_plan.h           |  136 +++
- src/skippy/state.cpp                    | 1189 +++++++++++++++++++++++
+ src/skippy/state.cpp                    | 1182 ++++++++++++++++++++++
  src/skippy/state_effects.cpp            |  450 +++++++++
  src/skippy/state_effects.h              |   74 ++
  src/skippy/state_memory.cpp             |  116 +++
  src/skippy/state_memory.h               |   16 +
- src/skippy/tokenization.cpp             |   47 ++
+ src/skippy/tokenization.cpp             |   47 +
  src/skippy/verification.cpp             |  255 +++++
  tests/test-batch-alloc.cpp              |   21 +
- 74 files changed, 15050 insertions(+), 407 deletions(-)
+ 74 files changed, 14867 insertions(+), 407 deletions(-)
  create mode 100644 common/log-terminal.cpp
  create mode 100644 common/regex-escape.cpp
  create mode 100644 common/sampling-config.cpp
@@ -1570,7 +1570,7 @@ index ebd082ab5685215db13b334aef318e03b921e9d2..d32ea0c7b1f32442d214396d7a16bf0e
      // state write/load
 diff --git a/src/skippy/abi.cpp b/src/skippy/abi.cpp
 new file mode 100644
-index 0000000000000000000000000000000000000000..ceed6e5d36ca9521bbba0d32a176defb2a425b3b
+index 0000000000000000000000000000000000000000..aa0fe5b139dbf51f7e6732deb6ea4086790d41de
 --- /dev/null
 +++ b/src/skippy/abi.cpp
 @@ -0,0 +1,57 @@
@@ -7372,10 +7372,10 @@ index 0000000000000000000000000000000000000000..843c7ba7fddea5fdadaded990108c96a
 +        std::string & error);
 diff --git a/src/skippy/model_lifecycle.cpp b/src/skippy/model_lifecycle.cpp
 new file mode 100644
-index 0000000000000000000000000000000000000000..0234a30d2a77f51c960db5639cf2f07fb8b1683a
+index 0000000000000000000000000000000000000000..1711b423ad50773baa77fe4ea1372e9b04025af8
 --- /dev/null
 +++ b/src/skippy/model_lifecycle.cpp
-@@ -0,0 +1,154 @@
+@@ -0,0 +1,159 @@
 +#include "skippy.h"
 +#include "skippy/errors.h"
 +#include "skippy/environment.h"
@@ -7506,6 +7506,11 @@ index 0000000000000000000000000000000000000000..0234a30d2a77f51c960db5639cf2f07f
 +const struct llama_model * skippy_model_llama_model(
 +        const struct skippy_model * model) {
 +    return model != nullptr ? model->model : nullptr;
++}
++
++struct llama_context * skippy_model_llama_context(
++        struct skippy_model * model) {
++    return model != nullptr ? model->ctx : nullptr;
 +}
 +
 +bool skippy_model_output_activation_boundary(
@@ -9710,7 +9715,7 @@ index 0000000000000000000000000000000000000000..d7e99130754c2447fac040b6af979b68
 +        skippy_error ** out_error);
 diff --git a/src/skippy/runtime_types.h b/src/skippy/runtime_types.h
 new file mode 100644
-index 0000000000000000000000000000000000000000..f19a25b76a54088ef1cf49c27ac75a22f88514cd
+index 0000000000000000000000000000000000000000..22ec83f7da5abbd6026794fa00fbd2dabfe31962
 --- /dev/null
 +++ b/src/skippy/runtime_types.h
 @@ -0,0 +1,182 @@
@@ -9898,7 +9903,7 @@ index 0000000000000000000000000000000000000000..f19a25b76a54088ef1cf49c27ac75a22
 +};
 diff --git a/src/skippy/sampling.cpp b/src/skippy/sampling.cpp
 new file mode 100644
-index 0000000000000000000000000000000000000000..6fd1240e375eb08280bdc303ff6ce90a1e8ccf67
+index 0000000000000000000000000000000000000000..0ac91ce33b9a5d8510a70d4b5bdb080ae539432d
 --- /dev/null
 +++ b/src/skippy/sampling.cpp
 @@ -0,0 +1,511 @@
@@ -10599,7 +10604,7 @@ index 0000000000000000000000000000000000000000..6be5559e23d9db28d07485eeefefd8d2
 +}
 diff --git a/src/skippy/sampling_internal.h b/src/skippy/sampling_internal.h
 new file mode 100644
-index 0000000000000000000000000000000000000000..7bbf160164aa3c25d33ab90dcad39d63f5250847
+index 0000000000000000000000000000000000000000..019cf9a66000c908f1a12d7eea396280276faee3
 --- /dev/null
 +++ b/src/skippy/sampling_internal.h
 @@ -0,0 +1,66 @@
@@ -10751,7 +10756,7 @@ index 0000000000000000000000000000000000000000..baf83db4466ee03c9d58cb4e966f4643
 +}
 diff --git a/src/skippy/session.cpp b/src/skippy/session.cpp
 new file mode 100644
-index 0000000000000000000000000000000000000000..55c3eb3a6fa4f3426d5939504bc57cef66dd4f30
+index 0000000000000000000000000000000000000000..b3389fbae29774ad3d1dcae5245d5f66baa1a9a6
 --- /dev/null
 +++ b/src/skippy/session.cpp
 @@ -0,0 +1,433 @@
@@ -14072,7 +14077,7 @@ index 0000000000000000000000000000000000000000..1cb24c7cb74226c999296f4d42ab761d
 +        std::string & error);
 diff --git a/src/skippy/state.cpp b/src/skippy/state.cpp
 new file mode 100644
-index 0000000000000000000000000000000000000000..f035ea13fdcfd88fb0681918f3acf389199bc81b
+index 0000000000000000000000000000000000000000..5b64de688b7c61bef27b10dec0ee6e178e64e769
 --- /dev/null
 +++ b/src/skippy/state.cpp
 @@ -0,0 +1,1182 @@
@@ -15940,7 +15945,7 @@ index 0000000000000000000000000000000000000000..4875cf39855d72989869e0f492de01cd
 +uint32_t skippy_graph_cache_capabilities(const llm_graph_result & result);
 diff --git a/src/skippy/tokenization.cpp b/src/skippy/tokenization.cpp
 new file mode 100644
-index 0000000000000000000000000000000000000000..b79a5e34022ece4c8b5537f7b54b1a0e6cdab4be
+index 0000000000000000000000000000000000000000..f06b35de08c96fa6333d07a74610853ba58e7e4a
 --- /dev/null
 +++ b/src/skippy/tokenization.cpp
 @@ -0,0 +1,47 @@
@@ -16284,3 +16289,6 @@ index 49e2b075521a3655be94f386189d178ca2e1abe4..93f8e4ef5ee64bec5fe9aff304cff8a9
      t.test("token_batch_explicit_fields", [&](testing & t) {
          llama_token  token[3]    = { 5, 6, 7 };
          llama_pos    pos[3]      = { 3, 4, 5 };
+-- 
+2.54.0 (Apple Git-157)
+

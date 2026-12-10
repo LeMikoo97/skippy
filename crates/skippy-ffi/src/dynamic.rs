@@ -16,8 +16,7 @@ use crate::{
     MtmdContextParams, MtmdDecoderPos, MtmdGenAudioInfo, MtmdHelperBitmapWrapper,
     MtmdHelperDecodeBudget, MtmdHelperGenAudio, MtmdHelperGenAudioInput, MtmdHelperInitOpt,
     MtmdHelperVideo, MtmdInputChunkType, MtmdInputChunks, MtmdInputText, NativeMtpDraft,
-    NativeRuntimeLoadError, Opaque, ReceiptAnchor, ReceiptGlueRequest, ReceiptMemoryFn,
-    ReceiptReplayStep, ReceiptStateFn, ReceiptUbatchFn, RuntimeConfig, SamplingConfig, Session,
+    NativeRuntimeLoadError, Opaque, RuntimeConfig, SamplingConfig, Session,
     SkippyDecodeStepSampledMtpFn, SkippyModelAttachMtpDraftModelFn, StagePlan, StagePlanDescV1,
     StagePlanProfileDescV1, StagePlanStateDescV1, StagePlanStringRefV1, StagePlanValueDescV1,
     StagePlanValueKind, StagePlanner, StagePlannerConfigV1, Status, runtime_abi_supported,
@@ -184,6 +183,7 @@ dynamic_symbols! {
     skippy_model_open_from_parts(paths: *const *const c_char, path_count: usize, config: *const RuntimeConfig, out_model: *mut *mut Model, out_error: *mut *mut Error) -> Status;
     skippy_model_free(model: *mut Model, out_error: *mut *mut Error) -> Status;
     skippy_model_llama_model(model: *const Model) -> *const Opaque;
+    skippy_model_llama_context(model: *mut Model) -> *mut Opaque;
     skippy_model_output_activation_boundary(model: *const Model, out_desc: *mut ActivationBoundaryDesc) -> bool;
     skippy_model_input_activation_boundary(model: *const Model, out_desc: *mut ActivationBoundaryDesc) -> bool;
     skippy_session_create(model: *mut Model, out_session: *mut *mut Session, out_error: *mut *mut Error) -> Status;
@@ -213,24 +213,6 @@ dynamic_symbols! {
     skippy_decode_step_frame_batch_sampled(sessions: *const *mut Session, token_ids: *const i32, sampling: *const *const SamplingConfig, input_descs: *const *const ActivationDesc, input_payloads: *const *const c_void, output_descs: *mut ActivationDesc, output_payloads: *const *mut c_void, output_payload_capacities: *const usize, out_output_payload_bytes: *mut usize, out_predicted_tokens: *mut i32, predicted_token_capacity: usize, request_count: usize, out_error: *mut *mut Error) -> Status;
     skippy_verify_tokens_frame_sampled(session: *mut Session, token_ids: *const i32, token_count: usize, sampling: *const SamplingConfig, input_desc: *const ActivationDesc, input_payload: *const c_void, output_desc: *mut ActivationDesc, output_payload: *mut c_void, output_payload_capacity: usize, out_output_payload_bytes: *mut usize, output_tokens: *mut i32, output_token_capacity: usize, out_token_count: *mut usize, max_draft_tokens: usize, out_mtp_draft: *mut NativeMtpDraft, out_error: *mut *mut Error) -> Status;
     skippy_session_copy_output_activation_frame(session: *mut Session, token_count: usize, output_desc: *mut ActivationDesc, output_payload: *mut c_void, output_payload_capacity: usize, out_output_payload_bytes: *mut usize, out_error: *mut *mut Error) -> Status;
-    skippy_model_set_receipt_recorder(model: *mut Model, on_ubatch: ReceiptUbatchFn, on_memory: ReceiptMemoryFn, user_data: *mut c_void, out_error: *mut *mut Error) -> Status;
-    skippy_model_release_receipt_scratch(model: *mut Model, out_error: *mut *mut Error) -> Status;
-    skippy_model_flush_receipt_recorder(model: *mut Model, out_error: *mut *mut Error) -> Status;
-    skippy_model_eval_receipt_glue(model: *mut Model, request: *const ReceiptGlueRequest, on_result: ReceiptUbatchFn, user_data: *mut c_void, out_error: *mut *mut Error) -> Status;
-    skippy_model_eval_receipt_region(model: *mut Model, request: *const ReceiptGlueRequest, on_result: ReceiptUbatchFn, user_data: *mut c_void, out_error: *mut *mut Error) -> Status;
-    skippy_model_eval_receipt_entry(model: *mut Model, tokens: *const i32, pos: *const i32, n_cols: i32, on_result: ReceiptUbatchFn, user_data: *mut c_void, out_error: *mut *mut Error) -> Status;
-    skippy_receipt_runtime_source() -> *const c_char;
-    skippy_receipt_stored_row_error(ggml_type: i32, stored: *const c_void, stored_len: usize, computed: *const f32, n: i64, stored_error: *mut f64, rounding_error: *mut f64, norm: *mut f64, out_error: *mut *mut Error) -> Status;
-    skippy_model_replay_receipt(model: *mut Model, seq: i32, layers: *const i32, n_layers: usize, steps: *const ReceiptReplayStep, n_steps: usize, on_capture: ReceiptUbatchFn, user_data: *mut c_void, out_error: *mut *mut Error) -> Status;
-    skippy_model_replay_receipt_committed(model: *mut Model, seq: i32, layers: *const i32, n_layers: usize, steps: *const ReceiptReplayStep, n_steps: usize, on_capture: ReceiptUbatchFn, user_data: *mut c_void, out_error: *mut *mut Error) -> Status;
-    skippy_model_replay_receipt_anchored(model: *mut Model, seq: i32, layers: *const i32, n_layers: usize, steps: *const ReceiptReplayStep, n_steps: usize, anchors: *const ReceiptAnchor, n_anchors: usize, on_capture: ReceiptUbatchFn, user_data: *mut c_void, out_error: *mut *mut Error) -> Status;
-    skippy_model_seed_receipt_replay(model: *mut Model, seq: i32, cells: *const u32, pos: *const i32, n_seeded: usize, n_cells: u32, out_error: *mut *mut Error) -> Status;
-    skippy_model_read_receipt_rows(model: *mut Model, layer: i32, seq: i32, cells: *const u32, n_cells: usize, on_rows: ReceiptUbatchFn, user_data: *mut c_void, out_error: *mut *mut Error) -> Status;
-    skippy_model_pin_receipt_cells(model: *mut Model, streams: *const u32, cells: *const u32, n_cells: usize, out_error: *mut *mut Error) -> Status;
-    skippy_model_receipt_kv_streams(model: *mut Model, out_streams: *mut u32, out_error: *mut *mut Error) -> Status;
-    skippy_model_set_receipt_state_observer(model: *mut Model, on_state: ReceiptStateFn, user_data: *mut c_void, out_recurrent: *mut bool, out_error: *mut *mut Error) -> Status;
-    skippy_model_arm_receipt_state(model: *mut Model, seq: i32, out_error: *mut *mut Error) -> Status;
-    skippy_model_seed_receipt_state(model: *mut Model, seq: i32, bytes: *const c_void, n_bytes: usize, out_error: *mut *mut Error) -> Status;
     skippy_trim_session(session: *mut Session, token_count: u64, out_error: *mut *mut Error) -> Status;
     skippy_retire_verify_checkpoint(session: *mut Session, token_start: u64, token_count: u64, out_error: *mut *mut Error) -> Status;
     skippy_session_verify_rollback_counts(session: *const Session, out_in_place: *mut u64, out_checkpointed: *mut u64, out_error: *mut *mut Error) -> Status;

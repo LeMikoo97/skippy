@@ -6,11 +6,12 @@ use std::ffi::{CStr, c_void};
 use std::ptr;
 
 use anyhow::{Result, anyhow};
-use skippy_ffi::{ReceiptGlueRequest, ReceiptGlueValue, ReceiptUbatch};
+use skippy::receipts::{
+    RECEIPT_TENSOR_MIXING_STATE, ReceiptGlueRequest, ReceiptGlueValue, ReceiptUbatch,
+};
 
 use super::StageModel;
-use super::receipts::tensor_views;
-use crate::error::ensure_ok;
+use super::receipts::{llama_context, tensor_views};
 
 /// Values of an opened tensor, column after column.
 #[derive(Clone, Copy)]
@@ -154,7 +155,7 @@ impl OpenedEval {
     /// first position.
     fn columns(self, kind: i32, n_cols: usize) -> usize {
         match self {
-            Self::Region if kind == skippy_ffi::RECEIPT_TENSOR_MIXING_STATE => 1,
+            Self::Region if kind == RECEIPT_TENSOR_MIXING_STATE => 1,
             _ => n_cols,
         }
     }
@@ -230,28 +231,35 @@ impl StageModel {
             n_values: values.len(),
             values: values.as_ptr(),
         };
+        let ctx = llama_context(self.inner.raw)?;
+        let scratch = self
+            .inner
+            .receipt_scratch
+            .as_ref()
+            .ok_or_else(|| anyhow!("receipt scratch is unavailable"))?;
         let mut state = GlueState { result: None };
-        let mut error = ptr::null_mut();
         let user_data = ptr::from_mut(&mut state).cast::<c_void>();
         let status = unsafe {
             match eval {
-                OpenedEval::Glue => skippy_ffi::skippy_model_eval_receipt_glue(
-                    self.inner.raw,
+                OpenedEval::Glue => skippy::receipts::eval_glue(
+                    ctx,
+                    scratch,
+                    self.inner.receipt_stage_input,
                     &raw,
                     Some(deliver_glue),
                     user_data,
-                    &mut error,
                 ),
-                OpenedEval::Region => skippy_ffi::skippy_model_eval_receipt_region(
-                    self.inner.raw,
+                OpenedEval::Region => skippy::receipts::eval_region(
+                    ctx,
+                    scratch,
+                    self.inner.receipt_stage_input,
                     &raw,
                     Some(deliver_glue),
                     user_data,
-                    &mut error,
                 ),
             }
         };
-        ensure_ok(status, error)?;
+        status.map_err(|err| anyhow!("{err}"))?;
         match state.result {
             Some(Ok(result)) => Ok(result),
             Some(Err(reason)) => Err(anyhow!("the layer cannot be evaluated: {reason}")),
@@ -270,20 +278,24 @@ impl StageModel {
         if tokens.is_empty() || tokens.len() != positions.len() {
             return Err(anyhow!("an entry evaluation needs a position per token"));
         }
+        let ctx = llama_context(self.inner.raw)?;
+        let scratch = self
+            .inner
+            .receipt_scratch
+            .as_ref()
+            .ok_or_else(|| anyhow!("receipt scratch is unavailable"))?;
         let mut state = GlueState { result: None };
-        let mut error = ptr::null_mut();
-        let status = unsafe {
-            skippy_ffi::skippy_model_eval_receipt_entry(
-                self.inner.raw,
-                tokens.as_ptr(),
-                positions.as_ptr(),
-                i32::try_from(tokens.len())?,
+        unsafe {
+            skippy::receipts::eval_entry(
+                ctx,
+                scratch,
+                tokens,
+                positions,
                 Some(deliver_glue),
                 ptr::from_mut(&mut state).cast::<c_void>(),
-                &mut error,
             )
-        };
-        ensure_ok(status, error)?;
+        }
+        .map_err(|err| anyhow!("{err}"))?;
         match state.result {
             Some(Ok(result)) => Ok(result),
             Some(Err(reason)) => Err(anyhow!(
@@ -302,25 +314,11 @@ pub fn receipt_stored_row_error(
     stored: &[u8],
     computed: &[f32],
 ) -> Result<StoredRowError> {
-    let mut out = StoredRowError {
-        stored: 0.0,
-        rounding: 0.0,
-        norm: 0.0,
-    };
-    let mut error = ptr::null_mut();
-    let status = unsafe {
-        skippy_ffi::skippy_receipt_stored_row_error(
-            ggml_type,
-            stored.as_ptr().cast::<c_void>(),
-            stored.len(),
-            computed.as_ptr(),
-            i64::try_from(computed.len())?,
-            &mut out.stored,
-            &mut out.rounding,
-            &mut out.norm,
-            &mut error,
-        )
-    };
-    ensure_ok(status, error)?;
-    Ok(out)
+    let measured = skippy::receipts::receipt_stored_row_error(ggml_type, stored, computed)
+        .map_err(|err| anyhow!("{err}"))?;
+    Ok(StoredRowError {
+        stored: measured.stored_error,
+        rounding: measured.rounding_error,
+        norm: measured.norm,
+    })
 }

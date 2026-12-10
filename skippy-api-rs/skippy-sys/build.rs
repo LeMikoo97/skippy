@@ -74,8 +74,10 @@ fn main() {
     for path in [
         manifest.join("cpp/bridge.h"),
         manifest.join("cpp/bridge.cpp"),
+        manifest.join("cpp/receipts_bridge.cpp"),
         manifest.join("cpp/dynamic_stubs.cpp"),
         manifest.join("src/lib.rs"),
+        manifest.join("src/receipts.rs"),
         skippy_api.join("CMakeLists.txt"),
         skippy_api.join("include"),
         skippy_api.join("src"),
@@ -167,6 +169,7 @@ fn main() {
     let mut bridge = cxx_build::bridge("src/lib.rs");
     bridge
         .file("cpp/bridge.cpp")
+        .file("cpp/receipts_bridge.cpp")
         .include(skippy_api.join("include"))
         .std("c++2b")
         .flag_if_supported("-Wall")

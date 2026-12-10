@@ -24,6 +24,8 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 use skippy_sys as sys;
 use sys::cxx::UniquePtr;
 
+pub mod receipts;
+
 /// A vocabulary token id; layout-compatible with llama's `int32_t`.
 #[repr(transparent)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]

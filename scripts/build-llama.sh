@@ -641,18 +641,6 @@ if [[ "$LLAMA_STAGE_FULL_REPLAY" == "ON" ]]; then
     test-skippy-tracing
     test-skippy-verify-checkpoint-retirement
   )
-  # tests/CMakeLists.txt skips these two targets on Windows shared builds
-  # because they link internal llama symbols directly.
-  case "$(uname -s)" in
-    MINGW*|MSYS*|CYGWIN*)
-      if [[ "$LLAMA_LINK_MODE" != "dynamic" ]]; then
-        BUILD_TARGETS+=(test-skippy-receipt-classify test-skippy-receipt-draw)
-      fi
-      ;;
-    *)
-      BUILD_TARGETS+=(test-skippy-receipt-classify test-skippy-receipt-draw)
-      ;;
-  esac
   if [[ "$LLAMA_BACKEND" == "metal" ]]; then
     # test-backend-ops runs as the ctest skippy_backend_ops_kv_rows
     BUILD_TARGETS+=(test-skippy-cachegen-metal test-skippy-tracing-metal test-backend-ops)

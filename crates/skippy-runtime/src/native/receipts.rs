@@ -8,12 +8,14 @@ use std::ptr;
 use std::sync::{Arc, Condvar, Mutex, PoisonError, Weak};
 
 use anyhow::{Result, anyhow, bail};
-use skippy_ffi::{ReceiptAnchor, ReceiptReplayStep, ReceiptTensor, ReceiptUbatch};
+use skippy::receipts::{
+    RECEIPT_REPLAY_DECODE, RECEIPT_REPLAY_SEQ_RM, ReceiptAnchor, ReceiptReplayStep, ReceiptTensor,
+    ReceiptUbatch, ReceiptUbatchFn,
+};
 
 use super::{StageModel, StageModelInner};
 
-use crate::error::ensure_ok;
-pub use skippy_ffi::ReceiptMemoryEvent;
+pub use skippy::receipts::ReceiptMemoryEvent;
 
 /// One reported tensor, column per token (or per output row).
 #[derive(Clone, Copy)]
@@ -138,6 +140,33 @@ struct RecorderBinding {
 /// Keeps the sink alive while the native recorder points at it.
 #[derive(Default)]
 pub(super) struct InstalledRecorder(Mutex<Option<Box<RecorderBinding>>>);
+
+impl InstalledRecorder {
+    pub(super) fn uninstall(&self, raw: *mut skippy_ffi::Model) {
+        let old = self.0.lock().unwrap_or_else(PoisonError::into_inner).take();
+        if let Some(old) = old {
+            old.gate.wait_released();
+            if !raw.is_null() {
+                let ctx = unsafe { skippy_ffi::skippy_model_llama_context(raw) }.cast::<c_void>();
+                if !ctx.is_null() {
+                    let _ =
+                        unsafe { skippy::receipts::set_recorder(ctx, None, None, ptr::null_mut()) };
+                }
+            }
+        }
+    }
+}
+
+pub(super) fn llama_context(raw: *mut skippy_ffi::Model) -> Result<*mut c_void> {
+    if raw.is_null() {
+        bail!("receipt operation requires a loaded model");
+    }
+    let ctx = unsafe { skippy_ffi::skippy_model_llama_context(raw) }.cast::<c_void>();
+    if ctx.is_null() {
+        bail!("loaded model has no native llama context");
+    }
+    Ok(ctx)
+}
 
 struct RecordedTensor {
     layer: u32,
@@ -517,6 +546,12 @@ impl ReceiptReplayer {
         steps: &[ReceiptReplayStepRef<'_>],
         on_capture: &mut dyn FnMut(&ReceiptUbatchView<'_>) -> Result<()>,
     ) -> Result<()> {
+        let ctx = llama_context(self.inner.raw)?;
+        let scratch = self
+            .inner
+            .receipt_scratch
+            .as_ref()
+            .ok_or_else(|| anyhow!("receipt scratch is unavailable"))?;
         let raw_steps = steps.iter().map(raw_step).collect::<Result<Vec<_>>>()?;
         let layers = layers
             .iter()
@@ -526,42 +561,51 @@ impl ReceiptReplayer {
             on_capture,
             error: None,
         };
-        let mut error = ptr::null_mut();
         let user_data = ptr::from_mut(&mut state).cast::<c_void>();
-        let (model, steps) = (self.inner.raw, raw_steps.as_ptr());
-        let (n_layers, n_steps, layers) = (layers.len(), raw_steps.len(), layers.as_ptr());
-        let on_capture: skippy_ffi::ReceiptUbatchFn = Some(deliver_capture);
+        let on_capture: ReceiptUbatchFn = Some(deliver_capture);
         let status = match scope {
             ReceiptReplayScope::Full => unsafe {
-                skippy_ffi::skippy_model_replay_receipt(
-                    model, seq, layers, n_layers, steps, n_steps, on_capture, user_data, &mut error,
+                skippy::receipts::replay(
+                    ctx,
+                    scratch,
+                    self.inner.receipt_stage_input,
+                    seq,
+                    &layers,
+                    &raw_steps,
+                    on_capture,
+                    user_data,
                 )
             },
             ReceiptReplayScope::Committed => unsafe {
-                skippy_ffi::skippy_model_replay_receipt_committed(
-                    model, seq, layers, n_layers, steps, n_steps, on_capture, user_data, &mut error,
+                skippy::receipts::replay_committed(
+                    ctx,
+                    scratch,
+                    self.inner.receipt_stage_input,
+                    seq,
+                    &layers,
+                    &raw_steps,
+                    on_capture,
+                    user_data,
                 )
             },
             ReceiptReplayScope::Anchored(anchors) => {
                 let anchors = anchors.iter().map(raw_anchor).collect::<Result<Vec<_>>>()?;
                 unsafe {
-                    skippy_ffi::skippy_model_replay_receipt_anchored(
-                        model,
+                    skippy::receipts::replay_anchored(
+                        ctx,
+                        scratch,
+                        self.inner.receipt_stage_input,
                         seq,
-                        layers,
-                        n_layers,
-                        steps,
-                        n_steps,
-                        anchors.as_ptr(),
-                        anchors.len(),
+                        &layers,
+                        &raw_steps,
+                        &anchors,
                         on_capture,
                         user_data,
-                        &mut error,
                     )
                 }
             }
         };
-        ensure_ok(status, error)?;
+        status.map_err(|err| anyhow!("{err}"))?;
         state.error.map_or(Ok(()), Err)
     }
 
@@ -589,19 +633,14 @@ impl ReceiptReplayer {
         if cells.len() != pos.len() {
             bail!("a seeded cell needs a position");
         }
-        let mut error = ptr::null_mut();
-        let status = unsafe {
-            skippy_ffi::skippy_model_seed_receipt_replay(
-                self.inner.raw,
-                seq,
-                cells.as_ptr(),
-                pos.as_ptr(),
-                cells.len(),
-                n_cells,
-                &mut error,
-            )
-        };
-        ensure_ok(status, error)
+        let ctx = llama_context(self.inner.raw)?;
+        let scratch = self
+            .inner
+            .receipt_scratch
+            .as_ref()
+            .ok_or_else(|| anyhow!("receipt scratch is unavailable"))?;
+        unsafe { skippy::receipts::seed_replay(ctx, scratch, seq, cells, pos, n_cells) }
+            .map_err(|err| anyhow!("{err}"))
     }
 
     /// Imports the recurrent state a turn started from into `seq` of the
@@ -610,26 +649,23 @@ impl ReceiptReplayer {
     /// in between.
     pub fn seed_state(&self, idle: &StageIdle<'_>, seq: i32, state: &[u8]) -> Result<()> {
         self.check_idle(idle)?;
-        let mut error = ptr::null_mut();
-        let status = unsafe {
-            skippy_ffi::skippy_model_seed_receipt_state(
-                self.inner.raw,
-                seq,
-                state.as_ptr().cast::<c_void>(),
-                state.len(),
-                &mut error,
-            )
-        };
-        ensure_ok(status, error)
+        let ctx = llama_context(self.inner.raw)?;
+        let scratch = self
+            .inner
+            .receipt_scratch
+            .as_ref()
+            .ok_or_else(|| anyhow!("receipt scratch is unavailable"))?;
+        unsafe { skippy::receipts::seed_state(ctx, scratch, seq, state) }
+            .map_err(|err| anyhow!("{err}"))
     }
 
     /// Frees the scratch context; the next replay creates it again. A
     /// running replay keeps it.
     pub fn release_scratch(&self) -> Result<()> {
-        let mut error = ptr::null_mut();
-        let status =
-            unsafe { skippy_ffi::skippy_model_release_receipt_scratch(self.inner.raw, &mut error) };
-        ensure_ok(status, error)
+        if let Some(scratch) = self.inner.receipt_scratch.as_ref() {
+            scratch.release().map_err(|err| anyhow!("{err}"))?;
+        }
+        Ok(())
     }
 }
 
@@ -649,10 +685,8 @@ impl ReceiptFlusher {
         let Some(inner) = self.inner.upgrade() else {
             return Ok(());
         };
-        let mut error = ptr::null_mut();
-        let status =
-            unsafe { skippy_ffi::skippy_model_flush_receipt_recorder(inner.raw, &mut error) };
-        ensure_ok(status, error)
+        let ctx = llama_context(inner.raw)?;
+        unsafe { skippy::receipts::flush_recorder(ctx) }.map_err(|err| anyhow!("{err}"))
     }
 
     /// Starts a new turn of `seq`: on a model with hybrid memory, its next
@@ -661,10 +695,8 @@ impl ReceiptFlusher {
         let Some(inner) = self.inner.upgrade() else {
             return Ok(());
         };
-        let mut error = ptr::null_mut();
-        let status =
-            unsafe { skippy_ffi::skippy_model_arm_receipt_state(inner.raw, seq, &mut error) };
-        ensure_ok(status, error)
+        let ctx = llama_context(inner.raw)?;
+        unsafe { skippy::receipts::arm_state(ctx, seq) }.map_err(|err| anyhow!("{err}"))
     }
 }
 
@@ -705,7 +737,7 @@ fn raw_step(step: &ReceiptReplayStepRef<'_>) -> Result<ReceiptReplayStep> {
                 (rows.as_ptr().cast::<c_void>(), row, t)
             });
             ReceiptReplayStep {
-                kind: skippy_ffi::RECEIPT_REPLAY_DECODE,
+                kind: RECEIPT_REPLAY_DECODE,
                 n_tokens: i32::try_from(n)?,
                 token: token.as_ptr(),
                 seq: seq.as_ptr(),
@@ -722,7 +754,7 @@ fn raw_step(step: &ReceiptReplayStepRef<'_>) -> Result<ReceiptReplayStep> {
             }
         }
         ReceiptReplayStepRef::SeqRm { p0, p1 } => ReceiptReplayStep {
-            kind: skippy_ffi::RECEIPT_REPLAY_SEQ_RM,
+            kind: RECEIPT_REPLAY_SEQ_RM,
             n_tokens: 0,
             token: ptr::null(),
             seq: ptr::null(),
@@ -745,9 +777,7 @@ impl StageModel {
     /// receipts. Returns whether the model has hybrid memory, whose turns
     /// also report the recurrent state they start from.
     pub fn set_receipt_recorder(&self, sink: Arc<dyn ReceiptRecorderSink>) -> Result<bool> {
-        if self.inner.raw.is_null() {
-            return Err(anyhow!("receipt recorder needs a loaded model"));
-        }
+        let ctx = llama_context(self.inner.raw)?;
         let mut slot = self
             .inner
             .receipt_recorder
@@ -766,45 +796,27 @@ impl StageModel {
         let user_data = ptr::from_ref::<RecorderBinding>(&*boxed)
             .cast_mut()
             .cast::<c_void>();
-        let mut error = ptr::null_mut();
-        let status = unsafe {
-            skippy_ffi::skippy_model_set_receipt_recorder(
-                self.inner.raw,
+        unsafe {
+            skippy::receipts::set_recorder(
+                ctx,
                 Some(deliver_ubatch),
                 Some(deliver_memory),
                 user_data,
-                &mut error,
             )
-        };
-        ensure_ok(status, error)?;
-        let mut recurrent = false;
-        let status = unsafe {
-            skippy_ffi::skippy_model_set_receipt_state_observer(
-                self.inner.raw,
-                Some(deliver_state),
-                user_data,
-                &mut recurrent,
-                &mut error,
-            )
-        };
-        if let Err(err) = ensure_ok(status, error) {
-            let mut rollback_error = ptr::null_mut();
-            let _ = unsafe {
-                skippy_ffi::skippy_model_set_receipt_recorder(
-                    self.inner.raw,
-                    None,
-                    None,
-                    ptr::null_mut(),
-                    &mut rollback_error,
-                )
-            };
-            if !rollback_error.is_null() {
-                unsafe { skippy_ffi::skippy_error_free(rollback_error) };
-            }
-            return Err(err);
         }
-        *slot = Some(boxed);
-        Ok(recurrent)
+        .map_err(|err| anyhow!("{err}"))?;
+        let state_res =
+            unsafe { skippy::receipts::set_state_observer(ctx, Some(deliver_state), user_data) };
+        match state_res {
+            Ok(recurrent) => {
+                *slot = Some(boxed);
+                Ok(recurrent)
+            }
+            Err(err) => {
+                let _ = unsafe { skippy::receipts::set_recorder(ctx, None, None, ptr::null_mut()) };
+                Err(anyhow!("{err}"))
+            }
+        }
     }
 
     /// Proof for a [`ReceiptReplayer`] that this model's stage context is
@@ -835,13 +847,7 @@ impl StageModel {
 /// The llama.cpp commit and patch queue the native runtime was built from,
 /// as its receipts name them, or `unknown`.
 pub fn receipt_runtime_source() -> String {
-    let source = unsafe { skippy_ffi::skippy_receipt_runtime_source() };
-    if source.is_null() {
-        return "unknown".to_owned();
-    }
-    unsafe { CStr::from_ptr(source) }
-        .to_string_lossy()
-        .into_owned()
+    skippy::receipts::receipt_runtime_source()
 }
 
 #[cfg(test)]

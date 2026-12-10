@@ -1,4 +1,5 @@
 #include "llama/receipts.h"
+#include "llama/receipts_runtime.h"
 
 #include "ggml-backend-impl.h"
 #include "ggml-cpu.h"
@@ -10,8 +11,10 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <optional>
 #include <span>
 #include <string_view>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -340,6 +343,109 @@ TEST(ReceiptsLlamaTest, ReceiptRuntimeSourceReadsConfiguredPinAndDigest) {
     EXPECT_NE(src, "unknown");
     EXPECT_TRUE(src.starts_with("llama.cpp "));
     EXPECT_NE(src.find(" patches "), std::string_view::npos);
+}
+
+void noop_ubatch(void* /*user_data*/, const llama_receipt_ubatch* /*ubatch*/) {}
+void noop_memory(void* /*user_data*/, const llama_receipt_memory_event* /*event*/) {}
+void noop_state(void* /*user_data*/, std::int32_t /*seq*/, const void* /*bytes*/,
+                std::size_t /*n_bytes*/) {}
+
+TEST(ReceiptsLlamaTest, ReceiptScratchMoveSemanticsAndReleaseContract) {
+    using skippy::llama::ReceiptScratch;
+
+    static_assert(!std::is_copy_constructible_v<ReceiptScratch>);
+    static_assert(!std::is_copy_assignable_v<ReceiptScratch>);
+    static_assert(std::is_nothrow_move_constructible_v<ReceiptScratch>);
+    static_assert(std::is_nothrow_move_assignable_v<ReceiptScratch>);
+    static_assert(std::is_nothrow_destructible_v<ReceiptScratch>);
+
+    ReceiptScratch empty;
+    EXPECT_FALSE(static_cast<bool>(empty));
+    EXPECT_EQ(empty.get(), nullptr);
+    EXPECT_TRUE(skippy::llama::release_scratch(empty).has_value());
+
+    auto created = ReceiptScratch::create();
+    ASSERT_TRUE(created.has_value()) << created.error().message;
+    ASSERT_TRUE(static_cast<bool>(*created));
+    llama_receipt_scratch* const raw_ptr = created->get();
+    ASSERT_NE(raw_ptr, nullptr);
+
+    ReceiptScratch moved_ctor(std::move(*created));
+    EXPECT_EQ(created->get(), nullptr);
+    EXPECT_FALSE(static_cast<bool>(*created));
+    EXPECT_EQ(moved_ctor.get(), raw_ptr);
+
+    ReceiptScratch moved_assign;
+    moved_assign = std::move(moved_ctor);
+    EXPECT_EQ(moved_ctor.get(), nullptr);
+    EXPECT_EQ(moved_assign.get(), raw_ptr);
+
+    EXPECT_TRUE(skippy::llama::release_scratch(moved_assign).has_value());
+
+    llama_receipt_scratch* const released = moved_assign.release();
+    EXPECT_EQ(released, raw_ptr);
+    EXPECT_EQ(moved_assign.get(), nullptr);
+    EXPECT_FALSE(static_cast<bool>(moved_assign));
+    llama_receipt_scratch_free(released);
+}
+
+TEST(ReceiptsLlamaTest, ReceiptRuntimeRejectsNullContextAndInvalidArgumentsWithMessage) {
+    auto scratch = skippy::llama::ReceiptScratch::create();
+    ASSERT_TRUE(scratch.has_value());
+
+    const auto expect_invalid = [](const auto& result) {
+        ASSERT_FALSE(result.has_value());
+        EXPECT_EQ(result.error().code, ReceiptNativeErrorCode::InvalidArgument);
+        EXPECT_FALSE(result.error().message.empty());
+    };
+
+    expect_invalid(skippy::llama::set_recorder(nullptr, noop_ubatch, noop_memory, nullptr));
+    expect_invalid(skippy::llama::set_state_observer(nullptr, noop_state, nullptr));
+    expect_invalid(skippy::llama::flush_recorder(nullptr));
+    expect_invalid(skippy::llama::arm_state(nullptr, 0));
+
+    const std::array<std::int32_t, 1> layers{0};
+    const std::array<llama_receipt_replay_step, 1> steps{
+        llama_receipt_replay_step{.kind = LLAMA_RECEIPT_REPLAY_SEQ_RM, .p0 = 0, .p1 = -1}};
+    const std::array<llama_receipt_anchor, 1> anchors{llama_receipt_anchor{}};
+
+    expect_invalid(skippy::llama::replay(nullptr, *scratch, std::nullopt, 0, layers, steps,
+                                         noop_ubatch, nullptr));
+    expect_invalid(skippy::llama::replay_committed(nullptr, *scratch, std::nullopt, 0, layers,
+                                                   steps, noop_ubatch, nullptr));
+    expect_invalid(skippy::llama::replay_anchored(nullptr, *scratch, std::nullopt, 0, layers, steps,
+                                                  anchors, noop_ubatch, nullptr));
+
+    const std::array<std::uint32_t, 2> cells{0U, 1U};
+    const std::array<std::int32_t, 1> pos1{0};
+    const std::array<std::int32_t, 2> pos2{0, 1};
+    const std::array<std::int32_t, 1> streams1{0};
+    const std::array<std::int32_t, 2> streams2{0, 0};
+
+    expect_invalid(skippy::llama::seed_replay(nullptr, *scratch, 0, cells, pos1, 4));
+    expect_invalid(skippy::llama::seed_replay(nullptr, *scratch, 0, cells, pos2, 4));
+    expect_invalid(skippy::llama::seed_state(nullptr, *scratch, 0, {}));
+    expect_invalid(skippy::llama::read_rows(nullptr, 0, 0, cells, noop_ubatch, nullptr));
+    expect_invalid(skippy::llama::pin_cells(nullptr, cells, streams1));
+    expect_invalid(skippy::llama::pin_cells(nullptr, cells, streams2));
+    expect_invalid(skippy::llama::kv_streams(nullptr));
+
+    const llama_receipt_glue_request glue_req{};
+    expect_invalid(
+        skippy::llama::eval_glue(nullptr, *scratch, std::nullopt, nullptr, noop_ubatch, nullptr));
+    expect_invalid(
+        skippy::llama::eval_glue(nullptr, *scratch, std::nullopt, &glue_req, noop_ubatch, nullptr));
+    expect_invalid(
+        skippy::llama::eval_region(nullptr, *scratch, std::nullopt, nullptr, noop_ubatch, nullptr));
+    expect_invalid(skippy::llama::eval_region(nullptr, *scratch, std::nullopt, &glue_req,
+                                              noop_ubatch, nullptr));
+
+    const std::array<std::int32_t, 2> tokens{1, 2};
+    expect_invalid(skippy::llama::eval_entry(nullptr, *scratch, {}, {}, noop_ubatch, nullptr));
+    expect_invalid(
+        skippy::llama::eval_entry(nullptr, *scratch, tokens, pos1, noop_ubatch, nullptr));
+    expect_invalid(
+        skippy::llama::eval_entry(nullptr, *scratch, tokens, pos2, noop_ubatch, nullptr));
 }
 
 } // namespace

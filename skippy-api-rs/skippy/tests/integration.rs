@@ -1215,3 +1215,137 @@ fn session_state_logprobs_fifo_rollbacks_reset_and_non_chat_clear() {
     });
     assert_eq!(moved_pos, 1);
 }
+
+#[test]
+fn receipts_runtime_source_and_stored_row_error_work_and_null_ctx_is_rejected() {
+    use skippy::receipts::{
+        ReceiptErrorKind, ReceiptGlueRequest, ReceiptMemoryEvent, ReceiptReplayStep, ReceiptScratch, arm_state,
+        eval_entry, eval_glue, eval_region, flush_recorder, kv_streams, pin_cells, read_rows, receipt_runtime_source,
+        receipt_stored_row_error, replay, replay_anchored, replay_committed, seed_replay, seed_state, set_recorder,
+        set_state_observer,
+    };
+
+    fn assert_send_sync<T: Send + Sync>() {}
+    assert_send_sync::<ReceiptScratch>();
+    assert_eq!(std::mem::size_of::<ReceiptMemoryEvent>(), 20);
+
+    let source = receipt_runtime_source();
+    assert!(!source.is_empty());
+    assert_ne!(source, "unknown");
+    assert!(source.starts_with("llama.cpp "), "unexpected source: {source}");
+
+    let computed = [3.0f32, -4.0, 0.0, 0.0];
+    let mut stored = [0u8; 16];
+    for (dst, val) in stored.as_chunks_mut::<4>().0.iter_mut().zip(computed.iter()) {
+        *dst = val.to_le_bytes();
+    }
+    let exact = receipt_stored_row_error(0, &stored, &computed).unwrap();
+    assert_eq!(exact.stored_error, 0.0);
+    assert_eq!(exact.rounding_error, 0.0);
+    assert!((exact.norm - 5.0).abs() < 1e-12);
+
+    let bad_type = receipt_stored_row_error(-1, &stored, &computed).unwrap_err();
+    assert_eq!(bad_type.kind, ReceiptErrorKind::InvalidArgument);
+    assert!(!bad_type.message.is_empty());
+
+    let bad_len = receipt_stored_row_error(0, &stored[..8], &computed).unwrap_err();
+    assert_eq!(bad_len.kind, ReceiptErrorKind::InvalidArgument);
+    assert!(bad_len.message.contains("16 bytes, not 8"), "{}", bad_len.message);
+
+    let scratch = ReceiptScratch::new().unwrap();
+    scratch.release().unwrap();
+
+    for err in [
+        unsafe { set_recorder(std::ptr::null_mut(), None, None, std::ptr::null_mut()) }.unwrap_err(),
+        unsafe { set_state_observer(std::ptr::null_mut(), None, std::ptr::null_mut()) }.unwrap_err(),
+        unsafe { flush_recorder(std::ptr::null_mut()) }.unwrap_err(),
+        unsafe { arm_state(std::ptr::null_mut(), 0) }.unwrap_err(),
+        unsafe {
+            replay(
+                std::ptr::null_mut(),
+                &scratch,
+                None,
+                0,
+                &[],
+                &[] as &[ReceiptReplayStep],
+                None,
+                std::ptr::null_mut(),
+            )
+        }
+        .unwrap_err(),
+        unsafe {
+            replay_committed(
+                std::ptr::null_mut(),
+                &scratch,
+                None,
+                0,
+                &[],
+                &[] as &[ReceiptReplayStep],
+                None,
+                std::ptr::null_mut(),
+            )
+        }
+        .unwrap_err(),
+        unsafe {
+            replay_anchored(
+                std::ptr::null_mut(),
+                &scratch,
+                None,
+                0,
+                &[],
+                &[] as &[ReceiptReplayStep],
+                &[],
+                None,
+                std::ptr::null_mut(),
+            )
+        }
+        .unwrap_err(),
+        unsafe { seed_replay(std::ptr::null_mut(), &scratch, 0, &[], &[], 4) }.unwrap_err(),
+        unsafe { seed_state(std::ptr::null_mut(), &scratch, 0, &[1, 2, 3]) }.unwrap_err(),
+        unsafe { read_rows(std::ptr::null_mut(), 0, 0, &[], None, std::ptr::null_mut()) }.unwrap_err(),
+        unsafe { pin_cells(std::ptr::null_mut(), &[], &[]) }.unwrap_err(),
+        unsafe { kv_streams(std::ptr::null_mut()) }.unwrap_err(),
+        unsafe {
+            eval_glue(
+                std::ptr::null_mut(),
+                &scratch,
+                None,
+                &ReceiptGlueRequest {
+                    layer: 0,
+                    n_cols: 0,
+                    pos: std::ptr::null(),
+                    residual: std::ptr::null(),
+                    residual_len: 0,
+                    n_values: 0,
+                    values: std::ptr::null(),
+                },
+                None,
+                std::ptr::null_mut(),
+            )
+        }
+        .unwrap_err(),
+        unsafe {
+            eval_region(
+                std::ptr::null_mut(),
+                &scratch,
+                None,
+                &ReceiptGlueRequest {
+                    layer: 0,
+                    n_cols: 0,
+                    pos: std::ptr::null(),
+                    residual: std::ptr::null(),
+                    residual_len: 0,
+                    n_values: 0,
+                    values: std::ptr::null(),
+                },
+                None,
+                std::ptr::null_mut(),
+            )
+        }
+        .unwrap_err(),
+        unsafe { eval_entry(std::ptr::null_mut(), &scratch, &[1], &[0], None, std::ptr::null_mut()) }.unwrap_err(),
+    ] {
+        assert_eq!(err.kind, ReceiptErrorKind::InvalidArgument);
+        assert!(!err.message.is_empty());
+    }
+}

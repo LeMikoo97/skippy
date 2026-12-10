@@ -197,6 +197,7 @@ if(SKIPPY_BUILD_LLAMA)
     src/llama/vocab.cpp
     src/llama/workloads.cpp
     src/llama/receipts.cpp
+    src/llama/receipts_runtime.cpp
     )
   add_library(Skippy::Llama ALIAS skippy_llama)
   target_compile_options(skippy_llama PRIVATE -Wall -Wextra -Wpedantic -Werror)

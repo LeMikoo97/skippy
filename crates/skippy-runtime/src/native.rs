@@ -165,6 +165,8 @@ struct StageModelInner {
     /// Target-layer capture for a split DFlash draft on a later stage.
     dflash_capture: Option<SharedDFlashCapture>,
     receipt_recorder: receipts::InstalledRecorder,
+    receipt_scratch: Option<skippy::receipts::ReceiptScratch>,
+    receipt_stage_input: Option<skippy::receipts::ReceiptStageInput>,
 }
 
 /// A read-only model handle for vocabulary operations that do not touch a
@@ -236,6 +238,8 @@ impl StageModel {
                 dflash: None,
                 dflash_capture: None,
                 receipt_recorder: Default::default(),
+                receipt_scratch: None,
+                receipt_stage_input: None,
             }),
             media: None,
         }
@@ -345,6 +349,7 @@ impl StageModel {
         }
         let capability = loaded_model_capability(raw);
         let full_model_only = !config.has_stage_plan() && config.layer_start == 0;
+        let receipt_stage_input = compute_receipt_stage_input(raw, config);
         // Own the native model before projector loading can fail; otherwise a
         // rejected projector leaks the model's host and accelerator allocations.
         let mut model = Self {
@@ -360,6 +365,8 @@ impl StageModel {
                 dflash: None,
                 dflash_capture: None,
                 receipt_recorder: Default::default(),
+                receipt_scratch: None,
+                receipt_stage_input,
             }),
             media: None,
         };
@@ -369,9 +376,10 @@ impl StageModel {
             .map(|projector_path| MediaProjector::open(projector_path, raw, config))
             .transpose()?;
         let workload_info = probe_workload_info(raw)?;
-        Arc::get_mut(&mut model.inner)
-            .expect("unique StageModelInner during open")
-            .workload_info = Some(workload_info);
+        let receipt_scratch = skippy::receipts::ReceiptScratch::new().ok();
+        let inner = Arc::get_mut(&mut model.inner).expect("unique StageModelInner during open");
+        inner.workload_info = Some(workload_info);
+        inner.receipt_scratch = receipt_scratch;
         Ok(model)
     }
 
@@ -1330,12 +1338,45 @@ impl Drop for StageModelInner {
         // The draft context borrows tensors from this model's context.
         self.dflash.take();
         self.dflash_capture.take();
+        // Uninstall any active receipt recorder (waiting on ReleaseGate if held)
+        // and drop the replay scratch (whose context borrows the llama_model)
+        // before freeing the native model.
+        self.receipt_recorder.uninstall(self.raw);
+        self.receipt_scratch.take();
         if !self.raw.is_null() {
             unsafe {
                 let _ = native_call!(skippy_model_free(self.raw, ptr::null_mut()));
             }
         }
     }
+}
+
+fn compute_receipt_stage_input(
+    raw: *mut RawModel,
+    config: &RuntimeConfig,
+) -> Option<skippy::receipts::ReceiptStageInput> {
+    if config.activation_import_identities.len() != 1 {
+        return None;
+    }
+    let mut boundary = skippy_ffi::ActivationBoundaryDesc::default();
+    let has_boundary =
+        unsafe { skippy_ffi::skippy_model_input_activation_boundary(raw, &mut boundary) };
+    if !has_boundary || boundary.part_count != 1 {
+        return None;
+    }
+    let part = boundary.parts[0];
+    if part.ggml_type >= skippy_ffi::GgmlType::Count as u32
+        || part.rank != 2
+        || part.token_axis != 1
+        || part.dimensions[0] <= 0
+    {
+        return None;
+    }
+    let ggml_type = i32::try_from(part.ggml_type).ok()?;
+    Some(skippy::receipts::ReceiptStageInput {
+        ggml_type,
+        width: part.dimensions[0],
+    })
 }
 
 fn optional_c_string(value: Option<&str>, field: &str) -> Result<Option<CString>> {

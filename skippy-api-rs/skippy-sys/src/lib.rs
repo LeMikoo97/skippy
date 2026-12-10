@@ -1557,6 +1557,8 @@ impl<'a> AsrAbort<'a> {
 
 pub use ffi::*;
 
+pub mod receipts;
+
 /// The cxx version these bindings were generated with; `UniquePtr` lives here.
 pub use cxx;
 
