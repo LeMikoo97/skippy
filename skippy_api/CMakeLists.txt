@@ -116,6 +116,7 @@ add_library(skippy_core STATIC
     src/receipts_values.cpp
     src/session_state.cpp
     src/system_one.cpp
+    src/receipts_digest.cpp
     src/tracing.cpp
     ${skippy_platform_sources}
 )
@@ -195,6 +196,7 @@ if(SKIPPY_BUILD_LLAMA)
     src/llama/tracing.cpp
     src/llama/vocab.cpp
     src/llama/workloads.cpp
+    src/llama/receipts.cpp
     )
   add_library(Skippy::Llama ALIAS skippy_llama)
   target_compile_options(skippy_llama PRIVATE -Wall -Wextra -Wpedantic -Werror)
@@ -275,6 +277,24 @@ if(SKIPPY_BUILD_LLAMA)
     "${SKIPPY_LLAMA_SOURCE_DIR}/vendor"
   )
   set_source_files_properties(src/llama/asr.cpp src/llama/clef.cpp PROPERTIES SKIP_UNITY_BUILD_INCLUSION ON)
+
+  set(SKIPPY_RECEIPT_SOURCE "unknown")
+  set(SKIPPY_RECEIPT_UPSTREAM_FILE "${SKIPPY_LLAMA_SOURCE_DIR}/.skippy-upstream-sha")
+  set(SKIPPY_RECEIPT_DIGEST_FILE "${SKIPPY_LLAMA_SOURCE_DIR}/.skippy-patch-digest")
+  if(EXISTS "${SKIPPY_RECEIPT_UPSTREAM_FILE}" AND EXISTS "${SKIPPY_RECEIPT_DIGEST_FILE}")
+    if(SKIPPY_PREBUILT_LLAMA)
+      set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
+        "${SKIPPY_RECEIPT_UPSTREAM_FILE}" "${SKIPPY_RECEIPT_DIGEST_FILE}")
+    endif()
+    file(STRINGS "${SKIPPY_RECEIPT_UPSTREAM_FILE}" SKIPPY_RECEIPT_UPSTREAM LIMIT_COUNT 1 REGEX "^[0-9a-f]+$")
+    file(STRINGS "${SKIPPY_RECEIPT_DIGEST_FILE}" SKIPPY_RECEIPT_DIGEST LIMIT_COUNT 1 REGEX "^[0-9a-f]+$")
+    if(SKIPPY_RECEIPT_UPSTREAM AND SKIPPY_RECEIPT_DIGEST)
+      set(SKIPPY_RECEIPT_SOURCE "llama.cpp ${SKIPPY_RECEIPT_UPSTREAM} patches ${SKIPPY_RECEIPT_DIGEST}")
+    endif()
+  endif()
+  set_source_files_properties(src/llama/receipts.cpp PROPERTIES
+    SKIP_UNITY_BUILD_INCLUSION ON
+    COMPILE_DEFINITIONS "SKIPPY_RECEIPT_SOURCE=\"${SKIPPY_RECEIPT_SOURCE}\"")
 
   # Clef template rendering compiles llama.cpp's pure-C++17 Jinja subset into
   # skippy_llama by default. Closures that already link libcommon.a (such as
@@ -397,6 +417,7 @@ if(SKIPPY_API_BUILD_TESTS)
       tests/session_state_test.cpp
       tests/vocab_test.cpp
       tests/system_one_test.cpp
+      tests/receipts_digest_test.cpp
       tests/tracing_test.cpp
       fuzz/native_free_row_size.cpp
   )
@@ -420,7 +441,10 @@ if(SKIPPY_API_BUILD_TESTS)
     add_executable(skippy_api_llama_tests
         tests/workloads_test.cpp
         tests/context_logprobs_test.cpp
+        tests/receipts_llama_test.cpp
     )
+    target_include_directories(skippy_api_llama_tests PRIVATE
+        "${SKIPPY_LLAMA_SOURCE_DIR}/ggml/src")
     target_compile_options(skippy_api_llama_tests PRIVATE -Wall -Wextra -Wpedantic -Werror)
     target_link_libraries(skippy_api_llama_tests
         PRIVATE
@@ -628,7 +652,7 @@ if(PROJECT_IS_TOP_LEVEL)
       "${CMAKE_CURRENT_SOURCE_DIR}" "src/llama/*.cpp")
     list(APPEND skippy_guard_tree_cpp ${skippy_guard_llama_cpp})
   else()
-    list(FILTER skippy_guard_tree_cpp EXCLUDE REGEX "^tests/(workloads_test|context_logprobs_test)\\.cpp$")
+    list(FILTER skippy_guard_tree_cpp EXCLUDE REGEX "^tests/(workloads_test|context_logprobs_test|receipts_llama_test)\\.cpp$")
   endif()
   list(APPEND skippy_guard_tree_cpp ${skippy_platform_sources})
   foreach(skippy_guard_file IN LISTS skippy_guard_tree_cpp)

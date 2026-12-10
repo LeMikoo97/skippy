@@ -52,23 +52,37 @@ namespace {
     /* ggml.h */                                                                                   \
     X(ggml_blck_size, int64_t, (enum ggml_type type), (type))                                      \
     X(ggml_free, void, (struct ggml_context * ctx), (ctx))                                         \
+    X(ggml_get_type_traits, const struct ggml_type_traits*, (enum ggml_type type), (type))         \
     X(ggml_init, struct ggml_context*, (struct ggml_init_params params), (params))                 \
     X(ggml_log_get, void, (ggml_log_callback * log_callback, void** user_data),                    \
       (log_callback, user_data))                                                                   \
     X(ggml_new_tensor, struct ggml_tensor*,                                                        \
       (struct ggml_context * ctx, enum ggml_type type, int n_dims, const int64_t* ne),             \
       (ctx, type, n_dims, ne))                                                                     \
+    X(ggml_quantize_chunk, size_t,                                                                 \
+      (enum ggml_type type, const float* src, void* dst, int64_t start, int64_t nrows,             \
+       int64_t n_per_row, const float* imatrix),                                                   \
+      (type, src, dst, start, nrows, n_per_row, imatrix))                                          \
+    X(ggml_quantize_requires_imatrix, bool, (enum ggml_type type), (type))                         \
+    X(ggml_row_size, size_t, (enum ggml_type type, int64_t ne), (type, ne))                        \
     X(ggml_set_name, struct ggml_tensor*, (struct ggml_tensor * tensor, const char* name),         \
       (tensor, name))                                                                              \
     X(ggml_tensor_overhead, size_t, (void), ())                                                    \
+    X(ggml_type_name, const char*, (enum ggml_type type), (type))                                  \
     X(ggml_type_size, size_t, (enum ggml_type type), (type))                                       \
     /* ggml-backend.h */                                                                           \
+    X(ggml_backend_buffer_get_type, ggml_backend_buffer_type_t, (ggml_backend_buffer_t buffer),    \
+      (buffer))                                                                                    \
+    X(ggml_backend_buffer_is_host, bool, (ggml_backend_buffer_t buffer), (buffer))                 \
+    X(ggml_backend_buft_get_device, ggml_backend_dev_t, (ggml_backend_buffer_type_t buft), (buft)) \
+    X(ggml_backend_dev_backend_reg, ggml_backend_reg_t, (ggml_backend_dev_t device), (device))     \
     X(ggml_backend_dev_count, size_t, (void), ())                                                  \
     X(ggml_backend_dev_get, ggml_backend_dev_t, (size_t index), (index))                           \
     X(ggml_backend_dev_get_props, void,                                                            \
       (ggml_backend_dev_t device, struct ggml_backend_dev_props * props), (device, props))         \
     X(ggml_backend_dev_name, const char*, (ggml_backend_dev_t device), (device))                   \
     X(ggml_backend_dev_type, enum ggml_backend_dev_type, (ggml_backend_dev_t device), (device))    \
+    X(ggml_backend_get_device, ggml_backend_dev_t, (ggml_backend_t backend), (backend))            \
     X(ggml_backend_load_all, void, (void), ())                                                     \
     X(ggml_backend_reg_count, size_t, (void), ())                                                  \
     X(ggml_backend_reg_get, ggml_backend_reg_t, (size_t index), (index))                           \
