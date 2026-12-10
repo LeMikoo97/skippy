@@ -106,6 +106,7 @@ add_library(skippy_core STATIC
     src/task_pool.cpp
     src/asr.cpp
     src/clef.cpp
+    src/events.cpp
     src/laya.cpp
     src/model_package.cpp
     src/ngram_cache.cpp
@@ -378,6 +379,7 @@ if(SKIPPY_API_BUILD_TESTS)
       tests/task_pool_test.cpp
       tests/asr_test.cpp
       tests/clef_test.cpp
+      tests/events_test.cpp
       tests/laya_test.cpp
       tests/model_package_test.cpp
       tests/ngram_cache_test.cpp
