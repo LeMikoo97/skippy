@@ -19,12 +19,12 @@ Subject: [PATCH] test(skippy): cover live graph and state contracts
  src/skippy/tests/profile_residency.cpp        |  232 +++
  .../tests/renamed_multishard_planning.cpp     | 1757 +++++++++++++++++
  .../tests/residual_checkpoint_regression.h    |   52 +
- src/skippy/tests/runtime_events.cpp           |  697 +++++++
+ src/skippy/tests/runtime_events.cpp           |  701 +++++++
  src/skippy/tests/sampling_history.cpp         |  520 +++++
  src/skippy/tests/stage_plan_header.c          |   10 +
  src/skippy/tests/stage_plan_header.cpp        |   13 +
  src/skippy/tests/stage_slice_plan.cpp         | 1200 +++++++++++
- tests/CMakeLists.txt                          |   35 +
+ tests/CMakeLists.txt                          |   34 +
  tests/test-chat-auto-parser.cpp               |   47 +
  tests/test-chat.cpp                           |  188 +-
  tests/test-deepseek4-mtp.h                    |   88 +
@@ -39,10 +39,9 @@ Subject: [PATCH] test(skippy): cover live graph and state contracts
  tests/test-skippy-kv-page-export.cpp          |  367 ++++
  tests/test-skippy-model-loader-accounting.cpp |  320 +++
  .../test-skippy-recurrent-state-roundtrip.cpp |  160 ++
- tests/test-skippy-rerank-template.cpp         |   34 +
  tests/test-skippy-sampling-suppress.cpp       |   90 +
  ...st-skippy-verify-checkpoint-retirement.cpp |   26 +
- 38 files changed, 10360 insertions(+), 30 deletions(-)
+ 37 files changed, 10329 insertions(+), 30 deletions(-)
  create mode 100644 src/skippy/tests/cast_destination_regression.h
  create mode 100644 src/skippy/tests/embedding_input_regression.h
  create mode 100644 src/skippy/tests/graph_build_inputs.cpp
@@ -72,7 +71,6 @@ Subject: [PATCH] test(skippy): cover live graph and state contracts
  create mode 100644 tests/test-skippy-kv-page-export.cpp
  create mode 100644 tests/test-skippy-model-loader-accounting.cpp
  create mode 100644 tests/test-skippy-recurrent-state-roundtrip.cpp
- create mode 100644 tests/test-skippy-rerank-template.cpp
  create mode 100644 tests/test-skippy-sampling-suppress.cpp
  create mode 100644 tests/test-skippy-verify-checkpoint-retirement.cpp
 
@@ -5437,7 +5435,7 @@ new file mode 100644
 index 0000000000000000000000000000000000000000..d764514ed16b47c3177cb3641d7686a9de7e05ba
 --- /dev/null
 +++ b/src/skippy/tests/runtime_events.cpp
-@@ -0,0 +1,697 @@
+@@ -0,0 +1,701 @@
 +#include "skippy.h"
 +#include "log_gate.h"
 +static const skippy::log_gate::installer skippy_log_gate_installer{};
@@ -5445,7 +5443,6 @@ index 0000000000000000000000000000000000000000..d764514ed16b47c3177cb3641d7686a9
 +#include "../events_internal.h"
 +#include "../runtime_support.h"
 +#include "../runtime_types.h"
-+#include "../workloads_internal.h"
 +#include "../../../common/sampling.h"
 +
 +#include <atomic>
@@ -5945,10 +5942,15 @@ index 0000000000000000000000000000000000000000..d764514ed16b47c3177cb3641d7686a9
 +            &error) == SKIPPY_STATUS_OK);
 +    CHECK(session->sampling_backend_enabled);
 +
-+    // Embedding and rerank batches request every output row. Their shared
-+    // preparation boundary must detach a sampler retained by the chat path,
-+    // after which a multi-output decode is valid.
-+    skippy_prepare_non_chat_workload(session);
++    // Embedding and rerank batches request every output row. Detaching any
++    // sampler retained by the chat path makes a multi-output decode valid.
++    skippy_synchronize_context_if_pending(session->stage_model);
++    skippy_clear_chat_sampling(session);
++    if (llama_memory_t memory = llama_get_memory(session->ctx)) {
++        llama_memory_clear(memory, true);
++    }
++    session->n_past = 0;
++    session->token_history.clear();
 +    CHECK(!session->sampling_backend_enabled);
 +    CHECK(session->sampling_chain == nullptr);
 +    llama_batch multi_output = llama_batch_init(2, 0, 1);
@@ -7906,11 +7908,10 @@ diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
 index 46fd38d5f585170bceae9e6a648850dfdfa90fc5..3f6218e13f75152185292df3dfb6b5bb662ddd24 100644
 --- a/tests/CMakeLists.txt
 +++ b/tests/CMakeLists.txt
-@@ -181,7 +181,16 @@ set(LLAMA_CONTEXT_TEST_SRC
+@@ -181,7 +181,15 @@ set(LLAMA_CONTEXT_TEST_SRC
  )
  llama_build(${LLAMA_CONTEXT_TEST_SRC})
  
-+llama_build_and_test(test-skippy-rerank-template.cpp)
 +llama_build_and_test(test-skippy-activation-validation.cpp)
 +
  if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
@@ -10844,46 +10845,6 @@ index 0000000000000000000000000000000000000000..0fae7bbd4efbd65e862972e7bbed24e4
 +        return 7;
 +    }
 +
-+    return 0;
-+}
-diff --git a/tests/test-skippy-rerank-template.cpp b/tests/test-skippy-rerank-template.cpp
-new file mode 100644
-index 0000000000000000000000000000000000000000..d6f9570ba4631f77a672fe080ff1d5709764602d
---- /dev/null
-+++ b/tests/test-skippy-rerank-template.cpp
-@@ -0,0 +1,34 @@
-+#include "../src/skippy/rerank_template.h"
-+
-+#include <cstdio>
-+#include <string_view>
-+
-+static bool expect_rendered(
-+        std::string_view prompt_template,
-+        std::string_view query,
-+        std::string_view document,
-+        std::string_view expected) {
-+    const auto rendered = skippy_render_rerank_template(prompt_template, query, document);
-+    if (std::string_view(rendered) == expected) {
-+        return true;
-+    }
-+    std::fprintf(stderr, "rerank template rendered unexpected text: %s\n", rendered.c_str());
-+    return false;
-+}
-+
-+int main() {
-+    if (!expect_rendered(
-+                "Q={query}|D={document}|Q={query}",
-+                "literal {document}",
-+                "literal {query}",
-+                "Q=literal {document}|D=literal {query}|Q=literal {document}")) {
-+        return 1;
-+    }
-+    if (!expect_rendered("{query}{document}", "a", "b", "ab")) {
-+        return 2;
-+    }
-+    if (!expect_rendered("no markers", "a", "b", "no markers")) {
-+        return 3;
-+    }
 +    return 0;
 +}
 diff --git a/tests/test-skippy-sampling-suppress.cpp b/tests/test-skippy-sampling-suppress.cpp

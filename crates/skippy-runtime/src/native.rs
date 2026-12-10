@@ -5,7 +5,7 @@ use std::ptr;
 use std::sync::Arc;
 
 use anyhow::{Context, Result, anyhow};
-use skippy_ffi::Model as RawModel;
+use skippy_ffi::{Model as RawModel, Session as RawSession};
 
 use crate::dflash::{DFlashSplitSession, SharedDFlashCapture, SharedDFlashDraft};
 use crate::error::{ensure_ok, free_error};
@@ -70,42 +70,73 @@ pub struct WorkloadInfo {
     pub full_model_only: bool,
 }
 
-impl TryFrom<skippy_ffi::WorkloadInfoV1> for WorkloadInfo {
+impl TryFrom<skippy::WorkloadInfo> for WorkloadInfo {
     type Error = anyhow::Error;
 
-    /// Validate the native descriptor layout and translate supported workload and pooling values.
-    fn try_from(raw: skippy_ffi::WorkloadInfoV1) -> Result<Self> {
-        if raw.abi_version != skippy_ffi::WORKLOAD_INFO_V1_ABI_VERSION
-            || raw.struct_size != std::mem::size_of::<skippy_ffi::WorkloadInfoV1>() as u32
-        {
-            return Err(anyhow!(
-                "native workload descriptor uses an incompatible ABI"
-            ));
-        }
-        let kind = match raw.kind {
-            skippy_ffi::WorkloadKind::CausalGeneration => ModelWorkload::CausalGeneration,
-            skippy_ffi::WorkloadKind::Embedding => ModelWorkload::Embedding,
-            skippy_ffi::WorkloadKind::Rerank => ModelWorkload::Rerank,
-            skippy_ffi::WorkloadKind::EncoderDecoder => ModelWorkload::EncoderDecoder,
+    /// Translate the facade's workload descriptor and validate pooling and width bounds.
+    fn try_from(info: skippy::WorkloadInfo) -> Result<Self> {
+        let kind = match info.kind {
+            skippy::WorkloadKind::CausalGeneration => ModelWorkload::CausalGeneration,
+            skippy::WorkloadKind::Embedding => ModelWorkload::Embedding,
+            skippy::WorkloadKind::Rerank => ModelWorkload::Rerank,
+            skippy::WorkloadKind::EncoderDecoder => ModelWorkload::EncoderDecoder,
         };
-        let pooling = match raw.pooling {
-            skippy_ffi::WorkloadPooling::Unspecified => PoolingType::Unspecified,
-            skippy_ffi::WorkloadPooling::None => PoolingType::None,
-            skippy_ffi::WorkloadPooling::Mean => PoolingType::Mean,
-            skippy_ffi::WorkloadPooling::Cls => PoolingType::Cls,
-            skippy_ffi::WorkloadPooling::Last => PoolingType::Last,
-            skippy_ffi::WorkloadPooling::Rank => PoolingType::Rank,
+        let pooling = match info.pooling {
+            skippy::NativePooling::Unspecified => PoolingType::Unspecified,
+            skippy::NativePooling::None => PoolingType::None,
+            skippy::NativePooling::Mean => PoolingType::Mean,
+            skippy::NativePooling::Cls => PoolingType::Cls,
+            skippy::NativePooling::Last => PoolingType::Last,
+            skippy::NativePooling::Rank => PoolingType::Rank,
+            skippy::NativePooling::Other(other) => {
+                return Err(anyhow!("unsupported native pooling mode {other}"));
+            }
         };
+        let output_dimensions = u32::try_from(info.output_dimensions)
+            .context("native workload output dimensions exceed u32")?;
+        let classifier_outputs = u32::try_from(info.classifier_outputs)
+            .context("native workload classifier outputs exceed u32")?;
         Ok(Self {
             kind,
             pooling,
-            output_dimensions: raw.output_dimensions,
-            classifier_outputs: raw.classifier_outputs,
-            has_encoder: raw.has_encoder,
-            has_decoder: raw.has_decoder,
-            full_model_only: raw.full_model_only,
+            output_dimensions,
+            classifier_outputs,
+            has_encoder: info.has_encoder,
+            has_decoder: info.has_decoder,
+            full_model_only: true,
         })
     }
+}
+
+struct TempSession(*mut RawSession);
+
+impl Drop for TempSession {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe {
+                let _ = native_call!(skippy_session_free(self.0, ptr::null_mut()));
+            }
+        }
+    }
+}
+
+fn probe_workload_info(raw: *mut RawModel) -> Result<WorkloadInfo> {
+    let mut temp_raw = ptr::null_mut();
+    let mut error = ptr::null_mut();
+    let status = unsafe { native_call!(skippy_session_create(raw, &mut temp_raw, &mut error)) };
+    ensure_ok(status, error)?;
+    if temp_raw.is_null() {
+        return Err(anyhow!("skippy_session_create returned a null handle"));
+    }
+    let session = TempSession(temp_raw);
+    let llama_model: *const skippy_ffi::Opaque =
+        unsafe { skippy_ffi::skippy_model_llama_model(raw) }.cast();
+    let llama_ctx: *const skippy_ffi::Opaque =
+        unsafe { skippy_ffi::skippy_session_llama_context(session.0) }.cast();
+    let info =
+        unsafe { skippy::borrowed_model_workload_info(llama_model.cast(), llama_ctx.cast()) }
+            .map_err(|err| anyhow!("{err}"))?;
+    WorkloadInfo::try_from(info)
 }
 
 pub struct StageModel {
@@ -125,6 +156,8 @@ struct StageModelInner {
     terminal_stage: bool,
     lane_count: u32,
     has_stage_plan: bool,
+    full_model_only: bool,
+    workload_info: Option<WorkloadInfo>,
     capability: Option<LoadedModelCapability>,
     /// External DFlash draft that borrows this model's context. Freed before
     /// the native model.
@@ -197,6 +230,8 @@ impl StageModel {
                 terminal_stage: true,
                 lane_count: 1,
                 has_stage_plan: false,
+                full_model_only: true,
+                workload_info: None,
                 capability: None,
                 dflash: None,
                 dflash_capture: None,
@@ -266,15 +301,11 @@ impl StageModel {
         present.then(|| raw.into())
     }
 
-    /// Read the loaded model's ABI-validated workload, pooling, and output dimensions.
+    /// Return the loaded model's cached workload, pooling, and output dimensions.
     pub fn workload_info(&self) -> Result<WorkloadInfo> {
-        let mut raw = skippy_ffi::WorkloadInfoV1::default();
-        let mut error = ptr::null_mut();
-        let status = unsafe {
-            skippy_ffi::skippy_model_workload_info_v1(self.inner.raw, &mut raw, &mut error)
-        };
-        ensure_ok(status, error)?;
-        raw.try_into()
+        self.inner
+            .workload_info
+            .ok_or_else(|| anyhow!("an opened native model is required"))
     }
 
     /// The model's `<arch>.block_count`, the layer count llama.cpp counts
@@ -313,6 +344,7 @@ impl StageModel {
             return Err(anyhow!(null_handle_message));
         }
         let capability = loaded_model_capability(raw);
+        let full_model_only = !config.has_stage_plan() && config.layer_start == 0;
         // Own the native model before projector loading can fail; otherwise a
         // rejected projector leaks the model's host and accelerator allocations.
         let mut model = Self {
@@ -322,6 +354,8 @@ impl StageModel {
                 terminal_stage: config.is_terminal_stage(),
                 lane_count: config.lane_count.max(1),
                 has_stage_plan: config.has_stage_plan(),
+                full_model_only,
+                workload_info: None,
                 capability,
                 dflash: None,
                 dflash_capture: None,
@@ -334,6 +368,10 @@ impl StageModel {
             .as_deref()
             .map(|projector_path| MediaProjector::open(projector_path, raw, config))
             .transpose()?;
+        let workload_info = probe_workload_info(raw)?;
+        Arc::get_mut(&mut model.inner)
+            .expect("unique StageModelInner during open")
+            .workload_info = Some(workload_info);
         Ok(model)
     }
 
@@ -631,6 +669,7 @@ impl StageModel {
             token_count: 0,
             borrowed_prefix_tokens: None,
             terminal_stage: self.inner.terminal_stage,
+            full_model_only: self.inner.full_model_only,
             batched_activation_exports: self.supports_batched_activation_exports(),
             dflash: None,
             dflash_split: None,
@@ -672,6 +711,7 @@ impl StageModel {
             token_count: u64::try_from(token_ids.len()).context("token count exceeds u64")?,
             borrowed_prefix_tokens: Some(token_ids.len()),
             terminal_stage: self.inner.terminal_stage,
+            full_model_only: self.inner.full_model_only,
             batched_activation_exports: self.supports_batched_activation_exports(),
             dflash: None,
             dflash_split: None,
@@ -1317,33 +1357,29 @@ mod output_capacity_tests {
     };
 
     #[test]
-    /// Cover all supported native workload and pooling discriminants.
+    /// Cover all supported facade workload and pooling discriminants.
     fn workload_descriptor_converts_all_native_classes_and_pooling_modes() {
         let cases = [
             (
-                skippy_ffi::WorkloadKind::CausalGeneration,
+                skippy::WorkloadKind::CausalGeneration,
                 ModelWorkload::CausalGeneration,
             ),
+            (skippy::WorkloadKind::Embedding, ModelWorkload::Embedding),
+            (skippy::WorkloadKind::Rerank, ModelWorkload::Rerank),
             (
-                skippy_ffi::WorkloadKind::Embedding,
-                ModelWorkload::Embedding,
-            ),
-            (skippy_ffi::WorkloadKind::Rerank, ModelWorkload::Rerank),
-            (
-                skippy_ffi::WorkloadKind::EncoderDecoder,
+                skippy::WorkloadKind::EncoderDecoder,
                 ModelWorkload::EncoderDecoder,
             ),
         ];
         for (raw_kind, expected_kind) in cases {
-            let converted = WorkloadInfo::try_from(skippy_ffi::WorkloadInfoV1 {
+            let converted = WorkloadInfo::try_from(skippy::WorkloadInfo {
                 kind: raw_kind,
-                pooling: skippy_ffi::WorkloadPooling::Mean,
+                pooling: skippy::NativePooling::Mean,
+                embedding_pooling: Some(skippy::Pooling::Mean),
                 output_dimensions: 768,
                 classifier_outputs: 2,
                 has_encoder: true,
                 has_decoder: false,
-                full_model_only: true,
-                ..Default::default()
             })
             .expect("valid workload descriptor");
 
@@ -1358,19 +1394,31 @@ mod output_capacity_tests {
     }
 
     #[test]
-    /// Reject incompatible native descriptor versions and sizes.
-    fn workload_descriptor_rejects_incompatible_layout_versions() {
-        let invalid_version = skippy_ffi::WorkloadInfoV1 {
-            abi_version: skippy_ffi::WORKLOAD_INFO_V1_ABI_VERSION + 1,
-            ..Default::default()
+    /// Reject unknown pooling modes or output counts that overflow u32.
+    fn workload_descriptor_rejects_unsupported_pooling_or_width_overflow() {
+        let unsupported_pooling = skippy::WorkloadInfo {
+            kind: skippy::WorkloadKind::Embedding,
+            pooling: skippy::NativePooling::Other(42),
+            embedding_pooling: None,
+            output_dimensions: 768,
+            classifier_outputs: 0,
+            has_encoder: false,
+            has_decoder: false,
         };
-        assert!(WorkloadInfo::try_from(invalid_version).is_err());
+        assert!(WorkloadInfo::try_from(unsupported_pooling).is_err());
 
-        let invalid_size = skippy_ffi::WorkloadInfoV1 {
-            struct_size: 0,
-            ..Default::default()
-        };
-        assert!(WorkloadInfo::try_from(invalid_size).is_err());
+        if usize::BITS > 32 {
+            let overflow_dimensions = skippy::WorkloadInfo {
+                kind: skippy::WorkloadKind::Embedding,
+                pooling: skippy::NativePooling::Mean,
+                embedding_pooling: Some(skippy::Pooling::Mean),
+                output_dimensions: usize::MAX,
+                classifier_outputs: 0,
+                has_encoder: false,
+                has_decoder: false,
+            };
+            assert!(WorkloadInfo::try_from(overflow_dimensions).is_err());
+        }
     }
 
     #[test]

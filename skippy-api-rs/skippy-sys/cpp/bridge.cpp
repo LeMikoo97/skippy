@@ -819,9 +819,9 @@ SystemOneReadResult system_one_read(BorrowedLlamaModel* /*model*/, BorrowedLlama
 // NOLINTNEXTLINE(skippy-bridge-barrier): constant false in SKIPPY_SYS_CORE_ONLY
 bool model_supports_causal_readout(const BorrowedLlamaModel* /*model*/) noexcept { return false; }
 
-BorrowedWorkloadInfoResult borrowed_model_workload_info(const BorrowedLlamaModel* /*model*/,
-                                                        const BorrowedLlamaContext* /*ctx*/,
-                                                        bool /*has_classifier_head*/) noexcept {
+BorrowedWorkloadInfoResult
+borrowed_model_workload_info(const BorrowedLlamaModel* /*model*/,
+                             const BorrowedLlamaContext* /*ctx*/) noexcept {
     return guarded<BorrowedWorkloadInfoResult>([] {
         return BorrowedWorkloadInfoResult{
             .status = BorrowedWorkloadStatus::Unsupported,
@@ -842,7 +842,6 @@ BorrowedWorkloadInfoResult borrowed_model_workload_info(const BorrowedLlamaModel
 
 BorrowedEmbedResult borrowed_session_embed(const BorrowedLlamaModel* /*model*/,
                                            BorrowedLlamaContext* /*ctx*/, std::int32_t /*seq_id*/,
-                                           bool /*has_classifier_head*/,
                                            rust::Slice<const std::int32_t> /*tokens*/,
                                            std::size_t /*dimensions*/) noexcept {
     return guarded<BorrowedEmbedResult>([] {
@@ -858,8 +857,7 @@ BorrowedEmbedResult borrowed_session_embed(const BorrowedLlamaModel* /*model*/,
 // NOLINTNEXTLINE(bugprone-easily-swappable-parameters): cxx bridge signature fixed by skippy-sys/src/lib.rs
 BorrowedRerankResult borrowed_session_rerank(const BorrowedLlamaModel* /*model*/,
                                              BorrowedLlamaContext* /*ctx*/, std::int32_t /*seq_id*/,
-                                             bool /*has_classifier_head*/, rust::Str /*query*/,
-                                             rust::Str /*document*/) noexcept {
+                                             rust::Str /*query*/, rust::Str /*document*/) noexcept {
     return guarded<BorrowedRerankResult>([] {
         return BorrowedRerankResult{
             .status = BorrowedWorkloadStatus::Unsupported,
@@ -872,7 +870,6 @@ BorrowedRerankResult borrowed_session_rerank(const BorrowedLlamaModel* /*model*/
 
 BorrowedEncodeResult
 borrowed_session_encode_prompt(const BorrowedLlamaModel* /*model*/, BorrowedLlamaContext* /*ctx*/,
-                               bool /*has_classifier_head*/,
                                rust::Slice<const std::int32_t> /*tokens*/) noexcept {
     return guarded<BorrowedEncodeResult>([] {
         return BorrowedEncodeResult{
@@ -2602,11 +2599,9 @@ Result borrowed_workload_failed(const skippy::llama::BorrowedWorkloadFailure& fa
 } // namespace
 
 BorrowedWorkloadInfoResult borrowed_model_workload_info(const BorrowedLlamaModel* model,
-                                                        const BorrowedLlamaContext* ctx,
-                                                        bool has_classifier_head) noexcept {
+                                                        const BorrowedLlamaContext* ctx) noexcept {
     return guarded<BorrowedWorkloadInfoResult>([&] {
-        const auto info =
-            skippy::llama::borrowed_model_workload_info(model, ctx, has_classifier_head);
+        const auto info = skippy::llama::borrowed_model_workload_info(model, ctx);
         if (!info) return borrowed_workload_failed<BorrowedWorkloadInfoResult>(info.error());
         return BorrowedWorkloadInfoResult{
             .status = BorrowedWorkloadStatus::Ok,
@@ -2618,12 +2613,10 @@ BorrowedWorkloadInfoResult borrowed_model_workload_info(const BorrowedLlamaModel
 
 BorrowedEmbedResult borrowed_session_embed(const BorrowedLlamaModel* model,
                                            BorrowedLlamaContext* ctx, std::int32_t seq_id,
-                                           bool has_classifier_head,
                                            rust::Slice<const std::int32_t> tokens,
                                            std::size_t dimensions) noexcept {
     return guarded<BorrowedEmbedResult>([&] {
-        const auto info =
-            skippy::llama::borrowed_model_workload_info(model, ctx, has_classifier_head);
+        const auto info = skippy::llama::borrowed_model_workload_info(model, ctx);
         if (!info) return borrowed_workload_failed<BorrowedEmbedResult>(info.error());
         if (info->kind != skippy::WorkloadKind::Embedding) {
             return borrowed_workload_failed<BorrowedEmbedResult>(
@@ -2659,7 +2652,7 @@ BorrowedEmbedResult borrowed_session_embed(const BorrowedLlamaModel* model,
         std::vector<Token> scratch;
         std::vector<float> output(info->output_dimensions);
         const auto written = skippy::llama::borrowed_session_embed(
-            model, ctx, seq_id, has_classifier_head, as_tokens(tokens, scratch), output);
+            model, ctx, seq_id, as_tokens(tokens, scratch), output);
         if (!written) return borrowed_workload_failed<BorrowedEmbedResult>(written.error());
 
         BorrowedEmbedResult result{};
@@ -2675,11 +2668,10 @@ BorrowedEmbedResult borrowed_session_embed(const BorrowedLlamaModel* model,
 // NOLINTNEXTLINE(bugprone-easily-swappable-parameters): cxx bridge signature fixed by skippy-sys/src/lib.rs
 BorrowedRerankResult borrowed_session_rerank(const BorrowedLlamaModel* model,
                                              BorrowedLlamaContext* ctx, std::int32_t seq_id,
-                                             bool has_classifier_head, rust::Str query,
-                                             rust::Str document) noexcept {
+                                             rust::Str query, rust::Str document) noexcept {
     return guarded<BorrowedRerankResult>([&] {
         const auto reranked = skippy::llama::borrowed_session_rerank(
-            model, ctx, seq_id, has_classifier_head, as_view(query), as_view(document));
+            model, ctx, seq_id, as_view(query), as_view(document));
         if (!reranked) return borrowed_workload_failed<BorrowedRerankResult>(reranked.error());
         return BorrowedRerankResult{
             .status = BorrowedWorkloadStatus::Ok,
@@ -2692,12 +2684,11 @@ BorrowedRerankResult borrowed_session_rerank(const BorrowedLlamaModel* model,
 
 BorrowedEncodeResult
 borrowed_session_encode_prompt(const BorrowedLlamaModel* model, BorrowedLlamaContext* ctx,
-                               bool has_classifier_head,
                                rust::Slice<const std::int32_t> tokens) noexcept {
     return guarded<BorrowedEncodeResult>([&] {
         std::vector<Token> scratch;
-        const auto start = skippy::llama::borrowed_session_encode_prompt(
-            model, ctx, has_classifier_head, as_tokens(tokens, scratch));
+        const auto start =
+            skippy::llama::borrowed_session_encode_prompt(model, ctx, as_tokens(tokens, scratch));
         if (!start) {
             auto failed = borrowed_workload_failed<BorrowedEncodeResult>(start.error());
             failed.decoder_start = -1;

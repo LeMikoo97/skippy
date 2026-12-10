@@ -8,11 +8,13 @@
 #include "llama/model_inventory.h"
 #include "llama/stage_planner.h"
 #include "llama/staged.h"
+#include "llama/workloads.h"
 
 #include <array>
 #include <cstdlib>
 #include <iostream>
 #include <string>
+#include <utility>
 
 namespace {
 // bounded strtol: a probe count from argv; a non-numeric argument keeps the default
@@ -77,17 +79,14 @@ int main(
         return 1;
     }
 
-    skippy_workload_info_v1 info{};
-    info.abi_version = SKIPPY_WORKLOAD_INFO_V1_ABI_VERSION;
-    info.struct_size = sizeof(info);
-    skippy_error* error = nullptr;
-    if (skippy_model_workload_info_v1(model->native(), &info, &error) != SKIPPY_STATUS_OK) {
-        std::cerr << "workload info failed\n";
-        if (error != nullptr) skippy_error_free(error);
+    const auto info = skippy::llama::borrowed_model_workload_info(
+        skippy_model_llama_model(model->native()), skippy_session_llama_context(session->native()));
+    if (!info) {
+        std::cerr << "workload info failed: " << info.error().message << "\n";
         return 1;
     }
-    std::cout << "workload: kind=" << static_cast<unsigned>(info.kind)
-              << " pooling=" << static_cast<unsigned>(info.pooling)
-              << " classifier=" << info.classifier_outputs << "\n";
+    std::cout << "workload: kind=" << static_cast<unsigned>(std::to_underlying(info->kind))
+              << " pooling=" << static_cast<unsigned>(std::to_underlying(info->pooling))
+              << " classifier=" << info->classifier_outputs << "\n";
     return 0;
 }

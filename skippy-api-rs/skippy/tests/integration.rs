@@ -591,17 +591,14 @@ fn system_one_and_causal_readout_reject_null_pointers_without_crashing() {
 
 #[test]
 fn borrowed_workloads_reject_null_pointers_without_crashing() {
-    let info_err =
-        unsafe { skippy::borrowed_model_workload_info(std::ptr::null(), std::ptr::null(), false) }.unwrap_err();
+    let info_err = unsafe { skippy::borrowed_model_workload_info(std::ptr::null(), std::ptr::null()) }.unwrap_err();
     let embed_err =
-        unsafe { skippy::borrowed_session_embed(std::ptr::null(), std::ptr::null_mut(), 0, false, &[1, 2], 4) }
-            .unwrap_err();
+        unsafe { skippy::borrowed_session_embed(std::ptr::null(), std::ptr::null_mut(), 0, &[1, 2], 4) }.unwrap_err();
     let rerank_err =
-        unsafe { skippy::borrowed_session_rerank(std::ptr::null(), std::ptr::null_mut(), 0, false, "query", "doc") }
+        unsafe { skippy::borrowed_session_rerank(std::ptr::null(), std::ptr::null_mut(), 0, "query", "doc") }
             .unwrap_err();
     let encode_err =
-        unsafe { skippy::borrowed_session_encode_prompt(std::ptr::null(), std::ptr::null_mut(), false, &[1, 2]) }
-            .unwrap_err();
+        unsafe { skippy::borrowed_session_encode_prompt(std::ptr::null(), std::ptr::null_mut(), &[1, 2]) }.unwrap_err();
 
     for err in [info_err, embed_err, rerank_err, encode_err] {
         assert_eq!(err.kind, BorrowedWorkloadErrorKind::InvalidArgument);

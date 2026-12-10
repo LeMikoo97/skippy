@@ -930,6 +930,7 @@ mod tests {
             token_count: 11,
             borrowed_prefix_tokens: None,
             terminal_stage: true,
+            full_model_only: true,
             batched_activation_exports: true,
             dflash: None,
             dflash_split: None,

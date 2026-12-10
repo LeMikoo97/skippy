@@ -508,19 +508,19 @@ system_one_canvas_length(const BorrowedLlamaModel* model) noexcept;
 // llama_context handles; returns BorrowedWorkloadStatus::Unsupported in
 // SKIPPY_SYS_CORE_ONLY builds.
 [[nodiscard]] BorrowedWorkloadInfoResult
-borrowed_model_workload_info(const BorrowedLlamaModel* model, const BorrowedLlamaContext* ctx,
-                             bool has_classifier_head) noexcept;
-[[nodiscard]] BorrowedEmbedResult
-borrowed_session_embed(const BorrowedLlamaModel* model, BorrowedLlamaContext* ctx,
-                       std::int32_t seq_id, bool has_classifier_head,
-                       rust::Slice<const std::int32_t> tokens, std::size_t dimensions) noexcept;
-[[nodiscard]] BorrowedRerankResult
-borrowed_session_rerank(const BorrowedLlamaModel* model, BorrowedLlamaContext* ctx,
-                        std::int32_t seq_id, bool has_classifier_head, rust::Str query,
-                        rust::Str document) noexcept;
+borrowed_model_workload_info(const BorrowedLlamaModel* model,
+                             const BorrowedLlamaContext* ctx) noexcept;
+[[nodiscard]] BorrowedEmbedResult borrowed_session_embed(const BorrowedLlamaModel* model,
+                                                         BorrowedLlamaContext* ctx,
+                                                         std::int32_t seq_id,
+                                                         rust::Slice<const std::int32_t> tokens,
+                                                         std::size_t dimensions) noexcept;
+[[nodiscard]] BorrowedRerankResult borrowed_session_rerank(const BorrowedLlamaModel* model,
+                                                           BorrowedLlamaContext* ctx,
+                                                           std::int32_t seq_id, rust::Str query,
+                                                           rust::Str document) noexcept;
 [[nodiscard]] BorrowedEncodeResult
 borrowed_session_encode_prompt(const BorrowedLlamaModel* model, BorrowedLlamaContext* ctx,
-                               bool has_classifier_head,
                                rust::Slice<const std::int32_t> tokens) noexcept;
 // Plans GGUF layer ranges synchronously via skippy::llama::StagePlanner and
 // materializes each stage plan's resident tensors, execution contract, and

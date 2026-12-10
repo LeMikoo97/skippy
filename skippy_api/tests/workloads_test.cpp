@@ -41,13 +41,12 @@ TEST(BorrowedWorkloadsTest, WorkloadInfoRejectsNullPointers) {
     const auto* fake_model = reinterpret_cast<const llama_model*>(dummy_storage.data());
     const auto* fake_ctx = reinterpret_cast<const llama_context*>(dummy_storage.data());
 
-    for (const auto& [model, ctx, has_cls] : {
-             std::tuple<const llama_model*, const llama_context*, bool>{nullptr, nullptr, false},
-             std::tuple<const llama_model*, const llama_context*, bool>{nullptr, nullptr, true},
-             std::tuple<const llama_model*, const llama_context*, bool>{nullptr, fake_ctx, false},
-             std::tuple<const llama_model*, const llama_context*, bool>{fake_model, nullptr, true},
+    for (const auto& [model, ctx] : {
+             std::tuple<const llama_model*, const llama_context*>{nullptr, nullptr},
+             std::tuple<const llama_model*, const llama_context*>{nullptr, fake_ctx},
+             std::tuple<const llama_model*, const llama_context*>{fake_model, nullptr},
          }) {
-        const auto result = borrowed_model_workload_info(model, ctx, has_cls);
+        const auto result = borrowed_model_workload_info(model, ctx);
         ASSERT_FALSE(result.has_value());
         EXPECT_EQ(result.error().code, BorrowedWorkloadErrorCode::InvalidArgument);
         EXPECT_FALSE(result.error().message.empty());
@@ -61,13 +60,12 @@ TEST(BorrowedWorkloadsTest, SessionEmbedRejectsNullPointers) {
     const std::array<Token, 2> tokens{Token{1}, Token{2}};
     std::array<float, 4> output{};
 
-    for (const auto& [model, ctx, has_cls] : {
-             std::tuple<const llama_model*, llama_context*, bool>{nullptr, nullptr, false},
-             std::tuple<const llama_model*, llama_context*, bool>{nullptr, nullptr, true},
-             std::tuple<const llama_model*, llama_context*, bool>{nullptr, fake_ctx, false},
-             std::tuple<const llama_model*, llama_context*, bool>{fake_model, nullptr, true},
+    for (const auto& [model, ctx] : {
+             std::tuple<const llama_model*, llama_context*>{nullptr, nullptr},
+             std::tuple<const llama_model*, llama_context*>{nullptr, fake_ctx},
+             std::tuple<const llama_model*, llama_context*>{fake_model, nullptr},
          }) {
-        const auto result = borrowed_session_embed(model, ctx, 0, has_cls, tokens, output);
+        const auto result = borrowed_session_embed(model, ctx, 0, tokens, output);
         ASSERT_FALSE(result.has_value());
         EXPECT_EQ(result.error().code, BorrowedWorkloadErrorCode::InvalidArgument);
         EXPECT_FALSE(result.error().message.empty());
@@ -79,13 +77,12 @@ TEST(BorrowedWorkloadsTest, SessionRerankRejectsNullPointers) {
     const auto* fake_model = reinterpret_cast<const llama_model*>(dummy_storage.data());
     auto* fake_ctx = reinterpret_cast<llama_context*>(dummy_storage.data());
 
-    for (const auto& [model, ctx, has_cls] : {
-             std::tuple<const llama_model*, llama_context*, bool>{nullptr, nullptr, false},
-             std::tuple<const llama_model*, llama_context*, bool>{nullptr, nullptr, true},
-             std::tuple<const llama_model*, llama_context*, bool>{nullptr, fake_ctx, false},
-             std::tuple<const llama_model*, llama_context*, bool>{fake_model, nullptr, true},
+    for (const auto& [model, ctx] : {
+             std::tuple<const llama_model*, llama_context*>{nullptr, nullptr},
+             std::tuple<const llama_model*, llama_context*>{nullptr, fake_ctx},
+             std::tuple<const llama_model*, llama_context*>{fake_model, nullptr},
          }) {
-        const auto result = borrowed_session_rerank(model, ctx, 0, has_cls, "query", "document");
+        const auto result = borrowed_session_rerank(model, ctx, 0, "query", "document");
         ASSERT_FALSE(result.has_value());
         EXPECT_EQ(result.error().code, BorrowedWorkloadErrorCode::InvalidArgument);
         EXPECT_FALSE(result.error().message.empty());
@@ -98,13 +95,12 @@ TEST(BorrowedWorkloadsTest, SessionEncodePromptRejectsNullPointers) {
     auto* fake_ctx = reinterpret_cast<llama_context*>(dummy_storage.data());
     const std::array<Token, 2> tokens{Token{1}, Token{2}};
 
-    for (const auto& [model, ctx, has_cls] : {
-             std::tuple<const llama_model*, llama_context*, bool>{nullptr, nullptr, false},
-             std::tuple<const llama_model*, llama_context*, bool>{nullptr, nullptr, true},
-             std::tuple<const llama_model*, llama_context*, bool>{nullptr, fake_ctx, false},
-             std::tuple<const llama_model*, llama_context*, bool>{fake_model, nullptr, true},
+    for (const auto& [model, ctx] : {
+             std::tuple<const llama_model*, llama_context*>{nullptr, nullptr},
+             std::tuple<const llama_model*, llama_context*>{nullptr, fake_ctx},
+             std::tuple<const llama_model*, llama_context*>{fake_model, nullptr},
          }) {
-        const auto result = borrowed_session_encode_prompt(model, ctx, has_cls, tokens);
+        const auto result = borrowed_session_encode_prompt(model, ctx, tokens);
         ASSERT_FALSE(result.has_value());
         EXPECT_EQ(result.error().code, BorrowedWorkloadErrorCode::InvalidArgument);
         EXPECT_FALSE(result.error().message.empty());

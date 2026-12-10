@@ -39,6 +39,7 @@ pub struct StageSession {
     pub(crate) token_count: u64,
     pub(crate) borrowed_prefix_tokens: Option<usize>,
     pub(crate) terminal_stage: bool,
+    pub(crate) full_model_only: bool,
     /// Whether one native batch may carry activation exports for more than one
     /// request. False for memory layouts that split an all-output batch by
     /// sequence, where only the last microbatch's exports stay live.
@@ -180,74 +181,109 @@ impl StageSession {
         Ok(())
     }
 
+    /// Prepare a fresh full-model session for a non-chat workload, detaching any
+    /// retained chat sampler so multi-row pooled or encoder batches can run cleanly.
+    fn prepare_non_chat_workload(
+        &mut self,
+    ) -> Result<(*const skippy_ffi::Opaque, *mut skippy_ffi::Opaque, i32)> {
+        if self.raw.is_null() {
+            return Err(anyhow!("an active session is required"));
+        }
+        if !self.full_model_only {
+            return Err(anyhow!("non-chat workloads currently require a full model"));
+        }
+        self.reset()?;
+        let mut error = ptr::null_mut();
+        let status = unsafe {
+            native_call!(skippy_session_configure_chat_sampling(
+                self.raw,
+                ptr::null(),
+                c"".as_ptr(),
+                0,
+                &mut error,
+            ))
+        };
+        ensure_ok(status, error)?;
+        let ctx: *mut skippy_ffi::Opaque =
+            unsafe { skippy_ffi::skippy_session_llama_context(self.raw) }.cast();
+        let seq_id = self.native_sequence_id()?;
+        Ok((self.model_raw, ctx, seq_id))
+    }
+
+    fn set_non_chat_position(&mut self, token_count: usize) -> Result<()> {
+        let n_past = i32::try_from(token_count).context("token count exceeds i32")?;
+        let mut error = ptr::null_mut();
+        let status =
+            unsafe { native_call!(skippy_session_set_position(self.raw, n_past, &mut error)) };
+        ensure_ok(status, error)?;
+        self.token_count = u64::try_from(token_count).context("token count exceeds u64")?;
+        self.clear_histories();
+        Ok(())
+    }
+
     /// Produce one native pooled vector with a positive, caller-verified dimension.
     pub fn embed(&mut self, token_ids: &[i32], dimensions: usize) -> Result<Vec<f32>> {
         if dimensions == 0 {
             return Err(anyhow!("embedding dimensions must be greater than zero"));
         }
-        let mut output = vec![0.0_f32; dimensions];
-        let mut actual_dimensions = 0usize;
-        let mut error = ptr::null_mut();
-        let status = unsafe {
-            native_call!(skippy_session_embed(
-                self.raw,
-                token_ids.as_ptr(),
-                token_ids.len(),
-                output.as_mut_ptr(),
-                output.len(),
-                &mut actual_dimensions,
-                &mut error,
-            ))
-        };
-        ensure_ok(status, error)?;
+        let (model, ctx, seq_id) = self.prepare_non_chat_workload()?;
+        let output = unsafe {
+            skippy::borrowed_session_embed(model.cast(), ctx.cast(), seq_id, token_ids, dimensions)
+        }
+        .map_err(|error| anyhow!("{error}"))?;
+        let actual_dimensions = output.len();
         if actual_dimensions != dimensions {
             return Err(anyhow!(
                 "native embedding dimensions changed from {dimensions} to {actual_dimensions}"
             ));
         }
-        self.token_count = u64::try_from(token_ids.len()).context("token count exceeds u64")?;
-        self.clear_histories();
+        self.set_non_chat_position(token_ids.len())?;
         Ok(output)
     }
 
     /// Score a query/document pair and return the native template's consumed tokens.
     pub fn rerank(&mut self, query: &str, document: &str) -> Result<(f32, usize)> {
-        let query = CString::new(query).context("rerank query contains an interior NUL byte")?;
-        let document =
-            CString::new(document).context("rerank document contains an interior NUL byte")?;
-        let mut score = 0.0_f32;
-        let mut token_count = 0usize;
-        let mut error = ptr::null_mut();
-        let status = unsafe {
-            native_call!(skippy_session_rerank(
-                self.raw,
-                query.as_ptr(),
-                document.as_ptr(),
-                &mut score,
-                &mut token_count,
-                &mut error,
-            ))
-        };
-        ensure_ok(status, error)?;
-        self.token_count = u64::try_from(token_count).context("token count exceeds u64")?;
-        self.clear_histories();
-        Ok((score, token_count))
+        anyhow::ensure!(
+            !query.contains('\0'),
+            "rerank query contains an interior NUL byte"
+        );
+        anyhow::ensure!(
+            !document.contains('\0'),
+            "rerank document contains an interior NUL byte"
+        );
+        let (model, ctx, seq_id) = self.prepare_non_chat_workload()?;
+        let reranked = unsafe {
+            skippy::borrowed_session_rerank(model.cast(), ctx.cast(), seq_id, query, document)
+        }
+        .map_err(|error| anyhow!("{error}"))?;
+        self.set_non_chat_position(reranked.token_count)?;
+        Ok((reranked.score, reranked.token_count))
     }
 
     /// Encode source tokens and reset decoder position, returning its first input token.
     pub fn encode_prompt(&mut self, token_ids: &[i32]) -> Result<i32> {
-        let mut decoder_start_token = 0_i32;
+        let (model, ctx, _) = self.prepare_non_chat_workload()?;
+        struct ExternalDecodeGuard(*mut RawSession);
+        impl Drop for ExternalDecodeGuard {
+            fn drop(&mut self) {
+                let mut error = ptr::null_mut();
+                unsafe {
+                    let _ = native_call!(skippy_session_end_external_decode(self.0, &mut error));
+                }
+                if !error.is_null() {
+                    unsafe { skippy_ffi::skippy_error_free(error) };
+                }
+            }
+        }
         let mut error = ptr::null_mut();
-        let status = unsafe {
-            native_call!(skippy_session_encode_prompt(
-                self.raw,
-                token_ids.as_ptr(),
-                token_ids.len(),
-                &mut decoder_start_token,
-                &mut error,
-            ))
-        };
+        let status =
+            unsafe { native_call!(skippy_session_begin_external_decode(self.raw, &mut error)) };
         ensure_ok(status, error)?;
+        let guard = ExternalDecodeGuard(self.raw);
+        let decoder_start_token =
+            unsafe { skippy::borrowed_session_encode_prompt(model.cast(), ctx.cast(), token_ids) }
+                .map_err(|error| anyhow!("{error}"))?;
+        drop(guard);
         self.token_count = 0;
         self.clear_histories();
         Ok(decoder_start_token)

@@ -32,7 +32,6 @@
 #include "skippy/execution.h"
 #include "skippy/runtime.h"
 #include "skippy/stage_plan.h"
-#include "skippy/workloads.h"
 
 #ifdef SKIPPY_HAS_WHISPER
 #include "whisper.h"
@@ -136,6 +135,7 @@ namespace {
       (ctx, seq_id))                                                                               \
     X(llama_get_logits_ith, float*, (struct llama_context * ctx, int32_t i), (ctx, i))             \
     X(llama_get_memory, llama_memory_t, (const struct llama_context* ctx), (ctx))                  \
+    X(llama_get_model, const struct llama_model*, (const struct llama_context* ctx), (ctx))        \
     X(llama_init_from_model, struct llama_context*,                                                \
       (struct llama_model * model, struct llama_context_params params), (model, params))           \
     X(llama_log_get, void, (ggml_log_callback * log_callback, void** user_data),                   \
@@ -235,8 +235,11 @@ namespace {
       (model, out_session, out_error))                                                             \
     X(skippy_session_free, enum skippy_status,                                                     \
       (struct skippy_session * session, struct skippy_error * *out_error), (session, out_error))   \
+    X(skippy_session_llama_context, struct llama_context*, (struct skippy_session * session),      \
+      (session))                                                                                   \
     X(skippy_session_reset, enum skippy_status,                                                    \
       (struct skippy_session * session, struct skippy_error * *out_error), (session, out_error))   \
+    X(skippy_session_sequence_id, int32_t, (const struct skippy_session* session), (session))      \
     /* skippy/stage_plan.h */                                                                      \
     X(skippy_stage_plan_describe_v1, enum skippy_status,                                           \
       (const struct skippy_stage_plan* plan, struct skippy_stage_plan_desc_v1* out_desc,           \
@@ -276,13 +279,7 @@ namespace {
     X(skippy_stage_planner_realize_v1, enum skippy_status,                                         \
       (const struct skippy_stage_planner* planner, int32_t layer_start, int32_t layer_end,         \
        struct skippy_stage_plan** out_plan, struct skippy_error** out_error),                      \
-      (planner, layer_start, layer_end, out_plan, out_error))                                      \
-    /* skippy/workloads.h */                                                                       \
-    X(skippy_session_embed, enum skippy_status,                                                    \
-      (struct skippy_session * session, const llama_token* token_ids, size_t token_count,          \
-       float* output, size_t output_capacity, size_t* out_dimensions,                              \
-       struct skippy_error** out_error),                                                           \
-      (session, token_ids, token_count, output, output_capacity, out_dimensions, out_error))
+      (planner, layer_start, layer_end, out_plan, out_error))
 
 #ifdef SKIPPY_HAS_WHISPER
 // The speech recognition half of skippy_llama, optional in a bound runtime:
@@ -386,6 +383,9 @@ std::atomic<llama_model_has_causal_attn_fn> llama_model_has_causal_attn_target{n
 using llama_model_is_diffusion_fn = bool (*)(const struct llama_model* model);
 std::atomic<llama_model_is_diffusion_fn> llama_model_is_diffusion_target{nullptr};
 
+using llama_model_has_classifier_head_fn = bool (*)(const struct llama_model* model);
+std::atomic<llama_model_has_classifier_head_fn> llama_model_has_classifier_head_target{nullptr};
+
 using ggml_abort_fn = void (*)(const char* file, int line, const char* fmt, ...);
 std::atomic<ggml_abort_fn> ggml_abort_target{nullptr};
 
@@ -437,6 +437,12 @@ extern "C" bool llama_model_has_causal_attn(const struct llama_model* model) {
 extern "C" bool llama_model_is_diffusion(const struct llama_model* model) {
     const llama_model_is_diffusion_fn target =
         llama_model_is_diffusion_target.load(std::memory_order_acquire);
+    return target != nullptr && target(model);
+}
+
+extern "C" bool llama_model_has_classifier_head(const struct llama_model* model) {
+    const llama_model_has_classifier_head_fn target =
+        llama_model_has_classifier_head_target.load(std::memory_order_acquire);
     return target != nullptr && target(model);
 }
 
@@ -564,6 +570,11 @@ extern "C" bool skippy_sys_bind_dynamic_symbols(const void* (*lookup)(const char
     const auto is_diffusion_resolved = reinterpret_cast<llama_model_is_diffusion_fn>(
         const_cast<void*>(lookup("llama_model_is_diffusion", ctx)));
     llama_model_is_diffusion_target.store(is_diffusion_resolved, std::memory_order_release);
+
+    const auto classifier_head_resolved = reinterpret_cast<llama_model_has_classifier_head_fn>(
+        const_cast<void*>(lookup("llama_model_has_classifier_head", ctx)));
+    llama_model_has_classifier_head_target.store(classifier_head_resolved,
+                                                 std::memory_order_release);
     return true;
 }
 

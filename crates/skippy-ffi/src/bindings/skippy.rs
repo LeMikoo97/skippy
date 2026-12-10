@@ -39,7 +39,6 @@ pub const SKIPPY_STAGE_PLAN_MAX_DIMS: u32 = 4;
 pub const SKIPPY_NATIVE_MTP_MAX_DRAFT_TOKENS: u32 = 8;
 pub const SKIPPY_CACHEGEN_RECORD_V1_ABI_VERSION: u32 = 1;
 pub const SKIPPY_MAX_TOP_LOGPROBS: u32 = 20;
-pub const SKIPPY_WORKLOAD_INFO_V1_ABI_VERSION: u32 = 1;
 #[repr(C)]
 #[derive(Debug, Copy, Clone)]
 pub struct llama_model {
@@ -1637,10 +1636,6 @@ unsafe extern "C" {
     ) -> skippy_status;
 }
 unsafe extern "C" {
-    #[doc = " @brief Exposes the underlying llama model for native integrations."]
-    pub fn skippy_model_native_model(model: *const skippy_model) -> *const llama_model;
-}
-unsafe extern "C" {
     #[doc = " @brief Renders OpenAI-style JSON messages through the model chat template."]
     pub fn skippy_apply_chat_template_json(
         model: *mut skippy_model,
@@ -2159,87 +2154,12 @@ unsafe extern "C" {
     #[doc = " @brief Names the source the runtime was built from.\n\n `llama.cpp <upstream commit> patches <patch queue digest>`, as the\n prepared llama.cpp checkout recorded them when the library was built, or\n `unknown` for a checkout without that record. A receipt names it, so an\n auditor knows whether its own runtime computes like the node's."]
     pub fn skippy_receipt_runtime_source() -> *const ::std::os::raw::c_char;
 }
-#[repr(u32)]
-#[derive(Debug, Copy, Clone, Hash, PartialEq, Eq)]
-pub enum skippy_workload_kind {
-    CausalGeneration = 0,
-    Embedding = 1,
-    Rerank = 2,
-    EncoderDecoder = 3,
-}
-#[repr(i32)]
-#[derive(Debug, Copy, Clone, Hash, PartialEq, Eq)]
-pub enum skippy_workload_pooling {
-    Unspecified = -1,
-    None = 0,
-    Mean = 1,
-    Cls = 2,
-    Last = 3,
-    Rank = 4,
-}
-#[doc = " @brief Runtime-probed workload properties for an opened model."]
-#[repr(C)]
-#[derive(Debug, Copy, Clone, PartialEq)]
-pub struct skippy_workload_info_v1 {
-    pub abi_version: u32,
-    pub struct_size: u32,
-    pub kind: skippy_workload_kind,
-    pub pooling: skippy_workload_pooling,
-    pub output_dimensions: u32,
-    pub classifier_outputs: u32,
-    pub has_encoder: bool,
-    pub has_decoder: bool,
-    pub full_model_only: bool,
-    pub reserved0: u8,
-}
-unsafe extern "C" {
-    #[doc = " @brief Describes the workload implemented by an opened model.\n\n The caller must initialize out_info->abi_version to SKIPPY_WORKLOAD_INFO_V1_ABI_VERSION\n and out_info->struct_size to sizeof(struct skippy_workload_info_v1).\n Incorrect values are rejected with SKIPPY_STATUS_INVALID_ARGUMENT."]
-    pub fn skippy_model_workload_info_v1(
-        model: *const skippy_model,
-        out_info: *mut skippy_workload_info_v1,
-        out_error: *mut *mut skippy_error,
-    ) -> skippy_status;
-}
-unsafe extern "C" {
-    #[doc = " @brief Computes one normalized embedding for a tokenized input."]
-    pub fn skippy_session_embed(
-        session: *mut skippy_session,
-        token_ids: *const llama_token,
-        token_count: usize,
-        output: *mut f32,
-        output_capacity: usize,
-        out_dimensions: *mut usize,
-        out_error: *mut *mut skippy_error,
-    ) -> skippy_status;
-}
-unsafe extern "C" {
-    #[doc = " @brief Computes one scalar relevance score for a query-document pair."]
-    pub fn skippy_session_rerank(
-        session: *mut skippy_session,
-        query: *const ::std::os::raw::c_char,
-        document: *const ::std::os::raw::c_char,
-        out_score: *mut f32,
-        out_token_count: *mut usize,
-        out_error: *mut *mut skippy_error,
-    ) -> skippy_status;
-}
-unsafe extern "C" {
-    #[doc = " @brief Encodes an encoder-decoder prompt and returns its first decoder token."]
-    pub fn skippy_session_encode_prompt(
-        session: *mut skippy_session,
-        token_ids: *const llama_token,
-        token_count: usize,
-        out_decoder_start_token: *mut llama_token,
-        out_error: *mut *mut skippy_error,
-    ) -> skippy_status;
-}
 pub const skippy_ffi_bridge_feature_runtime_event_reporter: u64 = 2147483648;
 pub const skippy_ffi_bridge_feature_model_load_events_v2: u64 = 4294967296;
 pub const skippy_ffi_bridge_feature_kv_events: u64 = 8589934592;
 pub const skippy_ffi_bridge_feature_device_events: u64 = 17179869184;
 pub const skippy_ffi_bridge_feature_diagnostic_events: u64 = 34359738368;
 pub const skippy_ffi_bridge_feature_unload_events: u64 = 68719476736;
-pub const skippy_ffi_bridge_feature_non_chat_workloads: u64 = 137438953472;
 pub const skippy_ffi_bridge_feature_cachegen_kv_page: u64 = 549755813888;
 pub const skippy_ffi_bridge_feature_native_tracing: u64 = 8796093022208;
 pub const skippy_ffi_bridge_activation_part_optional: u32 = 1;

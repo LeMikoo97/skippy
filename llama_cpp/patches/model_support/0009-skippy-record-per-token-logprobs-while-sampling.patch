@@ -25,8 +25,7 @@ to touch common.h it carries the queue's ABI version, 0.1.77.
  src/skippy/sampling.cpp        | 21 +++++++-
  src/skippy/sampling_internal.h |  7 +++
  src/skippy/session.cpp         |  1 +
- src/skippy/workloads.cpp       |  1 +
- 12 files changed, 193 insertions(+), 2 deletions(-)
+ 11 files changed, 192 insertions(+), 2 deletions(-)
  create mode 100644 include/skippy/logprobs.h
  create mode 100644 src/skippy/logprobs.cpp
 
@@ -34,11 +33,10 @@ diff --git a/include/skippy.h b/include/skippy.h
 index 466540560f73593e71e301c035165e7541475e03..ab9c53fe2c1bd217145c1a1b58ac907a9097f8a4 100644
 --- a/include/skippy.h
 +++ b/include/skippy.h
-@@ -23,4 +23,5 @@
+@@ -23,3 +23,4 @@
  #include "skippy/state.h"
  #include "skippy/tokenization.h"
 +#include "skippy/logprobs.h"
- #include "skippy/workloads.h"
  
 diff --git a/include/skippy/common.h b/include/skippy/common.h
 index 559a8ea1f880c9f291466ebd2a47ad972d2b0586..4a1ec630ad2786ab903772949452727dd2a685d5 100644
@@ -356,14 +354,3 @@ index 369ce1056cf2fd812440dc22d367ba997917049b..995295ef176e3ff178a3ceb6ac2ab242
      // Keep a reusable backend sampler attached across reset. Detaching it
      // makes the next sampled decode reattach the chain and mark the scheduler
      // for reserve, which rebuilds compute buffers at every request boundary.
-diff --git a/src/skippy/workloads.cpp b/src/skippy/workloads.cpp
-index d3de66cbe98390974482208af891fa3567967f51..3ca967bf3c519b089f765619ad0e33a816c1ea5f 100644
---- a/src/skippy/workloads.cpp
-+++ b/src/skippy/workloads.cpp
-@@ -91,5 +91,6 @@ void skippy_prepare_non_chat_workload(skippy_session * session) {
-     session->n_past = 0;
-     session->token_history.clear();
-+    session->token_logprobs.clear();
- }
- 
- namespace {

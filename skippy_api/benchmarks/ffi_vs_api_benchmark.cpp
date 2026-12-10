@@ -4,8 +4,8 @@
 // the same context geometry (n_ctx = n_batch = n_ubatch = 512, one sequence),
 // so what is left in the difference is the interface itself:
 //
-//   FFI  skippy_session_embed()   patch 0010's decode path
-//   API  skippy::embed()          LlamaSession::embed + normalize_embedding
+//   FFI  skippy::llama::borrowed_session_embed()   direct llama_decode path
+//   API  skippy::embed()                           LlamaSession::embed + normalize_embedding
 //
 // Set SKIPPY_BENCH_MODEL to an embedding GGUF. A reranker adds the Rerank
 // pair; without one those two benchmarks skip themselves.
@@ -23,6 +23,7 @@
 #include "llama/model_inventory.h"
 #include "llama/stage_chain.h"
 #include "llama/vocab.h"
+#include "llama/workloads.h"
 #include "logprobs.h"
 #include "normalize.h"
 #include "rerank.h"
@@ -36,7 +37,6 @@
 #include "skippy.h"
 #include "skippy/execution.h"
 #include "skippy/runtime.h"
-#include "skippy/workloads.h"
 
 #include <algorithm>
 #include <array>
@@ -203,16 +203,14 @@ struct Harness {
     }
 
     bool embed_ffi(std::span<const skippy::Token> tokens, std::vector<float>& output) {
-        skippy_error* error = nullptr;
-        std::size_t written = 0;
-        const auto status =
-            skippy_session_embed(ffi_session, reinterpret_cast<const llama_token*>(tokens.data()),
-                                 tokens.size(), output.data(), output.size(), &written, &error);
-        if (status != SKIPPY_STATUS_OK) {
-            last_error = describe(status, error);
+        const auto written = skippy::llama::borrowed_session_embed(
+            skippy_model_llama_model(ffi_model), skippy_session_llama_context(ffi_session),
+            skippy_session_sequence_id(ffi_session), tokens, output);
+        if (!written) {
+            last_error = written.error().message;
             return false;
         }
-        return written == output.size();
+        return *written == output.size();
     }
 
     bool embed_api(std::span<const skippy::Token> tokens, std::vector<float>& output) {
@@ -278,16 +276,14 @@ struct Harness {
     }
 
     bool rerank_ffi(std::string_view query, std::string_view document, float& score) {
-        skippy_error* error = nullptr;
-        std::size_t token_count = 0;
-        const std::string query_text(query);
-        const std::string document_text(document);
-        const auto status = skippy_session_rerank(
-            ffi_session, query_text.c_str(), document_text.c_str(), &score, &token_count, &error);
-        if (status != SKIPPY_STATUS_OK) {
-            last_error = describe(status, error);
+        const auto reranked = skippy::llama::borrowed_session_rerank(
+            skippy_model_llama_model(ffi_model), skippy_session_llama_context(ffi_session),
+            skippy_session_sequence_id(ffi_session), query, document);
+        if (!reranked) {
+            last_error = reranked.error().message;
             return false;
         }
+        score = reranked->score;
         return true;
     }
 
@@ -388,21 +384,19 @@ struct Harness {
     }
 
     bool read_workload() {
-        skippy_workload_info_v1 info{};
-        info.abi_version = SKIPPY_WORKLOAD_INFO_V1_ABI_VERSION;
-        info.struct_size = sizeof(info);
-        skippy_error* native_error = nullptr;
-        if (const auto status = skippy_model_workload_info_v1(ffi_model, &info, &native_error);
-            status != SKIPPY_STATUS_OK) {
-            this->error = "skippy_model_workload_info_v1: " + describe(status, native_error);
+        const auto info = skippy::llama::borrowed_model_workload_info(
+            skippy_model_llama_model(ffi_model), skippy_session_llama_context(ffi_session));
+        if (!info) {
+            this->error = "borrowed_model_workload_info: " + info.error().message;
             return false;
         }
-        if (info.kind != SKIPPY_WORKLOAD_EMBEDDING && info.kind != SKIPPY_WORKLOAD_RERANK) {
+        if (info->kind != skippy::WorkloadKind::Embedding &&
+            info->kind != skippy::WorkloadKind::Rerank) {
             this->error = "model is neither an embedding nor a rerank model";
             return false;
         }
-        rerank_workload = info.kind == SKIPPY_WORKLOAD_RERANK;
-        dimensions = info.output_dimensions;
+        rerank_workload = info->kind == skippy::WorkloadKind::Rerank;
+        dimensions = info->output_dimensions;
 
         std::size_t api_dimensions = 0;
         int api_kind = -1;
@@ -423,10 +417,10 @@ struct Harness {
         }
 
         std::fprintf(stderr,
-                     "ffi_vs_api_benchmark: ffi kind=%d pooling=%d cls=%u dims=%u | "
+                     "ffi_vs_api_benchmark: ffi kind=%d pooling=%d cls=%zu dims=%zu | "
                      "api kind=%d pooling=%d cls=%zu dims=%zu\n",
-                     static_cast<int>(info.kind), static_cast<int>(info.pooling),
-                     info.classifier_outputs, info.output_dimensions, api_kind, api_pooling,
+                     static_cast<int>(info->kind), static_cast<int>(info->pooling),
+                     info->classifier_outputs, info->output_dimensions, api_kind, api_pooling,
                      api_classifiers, api_dimensions);
         if (api_dimensions != dimensions) {
             error = "workload widths disagree: ffi " + std::to_string(dimensions) + ", api " +

@@ -275,8 +275,7 @@ tokenize_rerank_prompt(const llama_vocab* vocab, const std::string& prompt) {
 // NOLINTBEGIN(skippy-no-raw-pointer): borrowed non-owning llama_model/llama_context pointers from FFI caller
 
 std::expected<WorkloadInfo, BorrowedWorkloadFailure>
-borrowed_model_workload_info(const llama_model* model, const llama_context* ctx,
-                             bool has_classifier_head) {
+borrowed_model_workload_info(const llama_model* model, const llama_context* ctx) {
     if (model == nullptr || ctx == nullptr) {
         return fail(BorrowedWorkloadErrorCode::InvalidArgument, "model and ctx are required");
     }
@@ -286,7 +285,7 @@ borrowed_model_workload_info(const llama_model* model, const llama_context* ctx,
     const std::size_t embedding_dimensions =
         raw_embd_out > 0 ? skippy::narrow<std::size_t>(raw_embd_out).value_or(0) : 0;
     const std::size_t classifier_outputs =
-        (has_classifier_head || pooling == LLAMA_POOLING_TYPE_RANK)
+        (llama_model_has_classifier_head(model) || pooling == LLAMA_POOLING_TYPE_RANK)
             ? std::size_t{llama_model_n_cls_out(model)}
             : 0;
 
@@ -301,9 +300,8 @@ borrowed_model_workload_info(const llama_model* model, const llama_context* ctx,
 
 std::expected<std::size_t, BorrowedWorkloadFailure>
 borrowed_session_embed(const llama_model* model, llama_context* ctx, llama_seq_id seq_id,
-                       bool has_classifier_head, std::span<const Token> token_ids,
-                       std::span<float> output) {
-    const auto info = borrowed_model_workload_info(model, ctx, has_classifier_head);
+                       std::span<const Token> token_ids, std::span<float> output) {
+    const auto info = borrowed_model_workload_info(model, ctx);
     if (!info) return std::unexpected(info.error());
     if (info->kind != WorkloadKind::Embedding) {
         return fail(BorrowedWorkloadErrorCode::Unsupported,
@@ -332,10 +330,10 @@ borrowed_session_embed(const llama_model* model, llama_context* ctx, llama_seq_i
 }
 
 std::expected<BorrowedRerankResult, BorrowedWorkloadFailure> borrowed_session_rerank(
-    const llama_model* model, llama_context* ctx, llama_seq_id seq_id, bool has_classifier_head,
+    const llama_model* model, llama_context* ctx, llama_seq_id seq_id,
     // NOLINTNEXTLINE(bugprone-easily-swappable-parameters): query precedes document to match the rerank API
     std::string_view query, std::string_view document) {
-    const auto info = borrowed_model_workload_info(model, ctx, has_classifier_head);
+    const auto info = borrowed_model_workload_info(model, ctx);
     if (!info) return std::unexpected(info.error());
     if (info->kind != WorkloadKind::Rerank) {
         return fail(BorrowedWorkloadErrorCode::Unsupported,
@@ -363,8 +361,8 @@ std::expected<BorrowedRerankResult, BorrowedWorkloadFailure> borrowed_session_re
 
 std::expected<Token, BorrowedWorkloadFailure>
 borrowed_session_encode_prompt(const llama_model* model, llama_context* ctx,
-                               bool has_classifier_head, std::span<const Token> token_ids) {
-    const auto info = borrowed_model_workload_info(model, ctx, has_classifier_head);
+                               std::span<const Token> token_ids) {
+    const auto info = borrowed_model_workload_info(model, ctx);
     if (!info) return std::unexpected(info.error());
     if (info->kind != WorkloadKind::EncoderDecoder) {
         return fail(BorrowedWorkloadErrorCode::Unsupported,

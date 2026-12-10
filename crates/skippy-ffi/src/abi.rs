@@ -31,8 +31,6 @@ pub const FEATURE_DEVICE_EVENTS: u64 = bindings::skippy::skippy_ffi_bridge_featu
 pub const FEATURE_DIAGNOSTIC_EVENTS: u64 =
     bindings::skippy::skippy_ffi_bridge_feature_diagnostic_events;
 pub const FEATURE_UNLOAD_EVENTS: u64 = bindings::skippy::skippy_ffi_bridge_feature_unload_events;
-pub const FEATURE_NON_CHAT_WORKLOADS: u64 =
-    bindings::skippy::skippy_ffi_bridge_feature_non_chat_workloads;
 pub const FEATURE_CACHEGEN_KV_PAGE: u64 =
     bindings::skippy::skippy_ffi_bridge_feature_cachegen_kv_page;
 /// Native span and GPU command timing callbacks (`skippy/tracing.h`).
@@ -42,30 +40,6 @@ pub const NATIVE_SPAN_V1_ABI_VERSION: u32 = 1;
 /// Set in every native span id, so span ids never collide with caller tags.
 pub const NATIVE_SPAN_ID_BIT: u64 = 1 << 63;
 pub const GPU_COMMAND_TIMING_V1_ABI_VERSION: u32 = 1;
-
-pub const WORKLOAD_INFO_V1_ABI_VERSION: u32 = bindings::skippy::SKIPPY_WORKLOAD_INFO_V1_ABI_VERSION;
-
-pub type WorkloadKind = bindings::skippy::skippy_workload_kind;
-pub type WorkloadPooling = bindings::skippy::skippy_workload_pooling;
-pub type WorkloadInfoV1 = bindings::skippy::skippy_workload_info_v1;
-
-impl Default for WorkloadInfoV1 {
-    /// Initialize the workload descriptor with its ABI size and version.
-    fn default() -> Self {
-        Self {
-            abi_version: WORKLOAD_INFO_V1_ABI_VERSION,
-            struct_size: std::mem::size_of::<Self>() as u32,
-            kind: WorkloadKind::CausalGeneration,
-            pooling: WorkloadPooling::None,
-            output_dimensions: 0,
-            classifier_outputs: 0,
-            has_encoder: false,
-            has_decoder: false,
-            full_model_only: true,
-            reserved0: 0,
-        }
-    }
-}
 
 pub type IterationRequest = bindings::skippy::skippy_iteration_request;
 pub type TokenScoreRequest = bindings::skippy::skippy_token_score_request;

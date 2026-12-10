@@ -19,12 +19,15 @@ Readouts do not invoke samplers or advance generation history.
 diff --git a/include/llama.h b/include/llama.h
 --- a/include/llama.h
 +++ b/include/llama.h
-@@ -681,6 +681,9 @@ extern "C" {
+@@ -681,6 +681,12 @@ extern "C" {
      // Returns true if the model contains a decoder that requires llama_decode() call
      LLAMA_API bool llama_model_has_decoder(const struct llama_model * model);
  
 +    // Returns true if the model uses causal attention
 +    LLAMA_API bool llama_model_has_causal_attn(const struct llama_model * model);
++
++    // Returns true if the model has a classifier head without a vocabulary output head
++    LLAMA_API bool llama_model_has_classifier_head(const struct llama_model * model);
 +
      // For encoder-decoder models, this function returns id of the token that must be provided
      // to the decoder to start generating output sequence. For other models, it returns -1.
@@ -81,13 +84,17 @@ index edd4a7a180072c765e56b7fb402f7bc0ee535d21..01fe7593592853dd7a9163028caaebea
 diff --git a/src/llama-model.cpp b/src/llama-model.cpp
 --- a/src/llama-model.cpp
 +++ b/src/llama-model.cpp
-@@ -4224,6 +4224,10 @@ bool llama_model_has_decoder(const llama_model * model) {
+@@ -4224,6 +4224,14 @@ bool llama_model_has_decoder(const llama_model * model) {
          default:                 return true;
      }
  }
 +
 +bool llama_model_has_causal_attn(const llama_model * model) {
 +    return model != nullptr && model->hparams.causal_attn;
++}
++
++bool llama_model_has_classifier_head(const llama_model * model) {
++    return model != nullptr && (model->cls != nullptr || model->cls_out != nullptr) && model->output == nullptr;
 +}
  
  llama_token llama_model_decoder_start_token(const llama_model * model) {

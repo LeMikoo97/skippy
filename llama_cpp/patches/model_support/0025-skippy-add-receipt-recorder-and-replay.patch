@@ -636,11 +636,10 @@ diff --git a/include/skippy.h b/include/skippy.h
 index b3c3353a6b7aa167b14ae8863e7526495b037d88..39f8165601dead300d2077818ef7d1d7e508aafe 100644
 --- a/include/skippy.h
 +++ b/include/skippy.h
-@@ -24,4 +24,5 @@
+@@ -24,3 +24,4 @@
  #include "skippy/tokenization.h"
  #include "skippy/logprobs.h"
 +#include "skippy/receipts.h"
- #include "skippy/workloads.h"
  
 diff --git a/include/skippy/common.h b/include/skippy/common.h
 index 2cd886eeb9039a878b5a9f5bcd577a7d9c53fe01..8dd7656be12afd8d08e6c32d75c4b66ed5d61bf8 100644

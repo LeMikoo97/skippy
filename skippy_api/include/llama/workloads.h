@@ -45,31 +45,27 @@ struct BorrowedRerankResult {
 // NOLINTBEGIN(skippy-no-raw-pointer): borrowed non-owning llama_model/llama_context pointers from FFI caller
 
 /// Classifies `model` and `ctx` into a `WorkloadInfo` matching the non-chat
-/// workload ABI. `has_classifier_head` gates `llama_model_n_cls_out` unless
-/// `llama_pooling_type(ctx) == LLAMA_POOLING_TYPE_RANK`.
+/// workload ABI.
 [[nodiscard]] std::expected<WorkloadInfo, BorrowedWorkloadFailure>
-borrowed_model_workload_info(const llama_model* model, const llama_context* ctx,
-                             bool has_classifier_head);
+borrowed_model_workload_info(const llama_model* model, const llama_context* ctx);
 
 /// Decodes `token_ids` on `ctx` for sequence `seq_id`, L2-normalises the
 /// resulting embedding into `output`, and returns the model's output dimension.
 [[nodiscard]] std::expected<std::size_t, BorrowedWorkloadFailure>
 borrowed_session_embed(const llama_model* model, llama_context* ctx, llama_seq_id seq_id,
-                       bool has_classifier_head, std::span<const Token> token_ids,
-                       std::span<float> output);
+                       std::span<const Token> token_ids, std::span<float> output);
 
 /// Renders and tokenises a rerank prompt for `query` and `document`, decodes
 /// it on `ctx` for `seq_id`, and returns the classifier score and token count.
 [[nodiscard]] std::expected<BorrowedRerankResult, BorrowedWorkloadFailure>
 borrowed_session_rerank(const llama_model* model, llama_context* ctx, llama_seq_id seq_id,
-                        bool has_classifier_head, std::string_view query,
-                        std::string_view document);
+                        std::string_view query, std::string_view document);
 
 /// Encodes `token_ids` on an encoder-decoder `ctx` and returns the decoder's
 /// start token (`llama_model_decoder_start_token` falling back to BOS).
 [[nodiscard]] std::expected<Token, BorrowedWorkloadFailure>
 borrowed_session_encode_prompt(const llama_model* model, llama_context* ctx,
-                               bool has_classifier_head, std::span<const Token> token_ids);
+                               std::span<const Token> token_ids);
 
 // NOLINTEND(skippy-no-raw-pointer)
 

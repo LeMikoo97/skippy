@@ -1,10 +1,13 @@
 #include "llama/staged.h"
 
 #include "host_experts.h"
+#include "llama/workloads.h"
+#include "skippy/narrow.h"
 
 #include <algorithm>
 #include <iterator>
 #include <utility>
+#include <vector>
 
 namespace skippy::llama {
 namespace {
@@ -33,6 +36,26 @@ std::expected<void, StagedFailure> check(enum skippy_status status, ErrorSlot& e
     };
     if (error.raw != nullptr && error.raw->message != nullptr) failure.message = error.raw->message;
     return std::unexpected(std::move(failure));
+}
+
+[[nodiscard]] constexpr enum skippy_status
+to_skippy_status(BorrowedWorkloadErrorCode code) noexcept {
+    switch (code) {
+    case BorrowedWorkloadErrorCode::InvalidArgument: return SKIPPY_STATUS_INVALID_ARGUMENT;
+    case BorrowedWorkloadErrorCode::Unsupported: return SKIPPY_STATUS_UNSUPPORTED;
+    case BorrowedWorkloadErrorCode::ModelError: return SKIPPY_STATUS_MODEL_ERROR;
+    case BorrowedWorkloadErrorCode::RuntimeError: return SKIPPY_STATUS_RUNTIME_ERROR;
+    case BorrowedWorkloadErrorCode::BufferTooSmall: return SKIPPY_STATUS_BUFFER_TOO_SMALL;
+    }
+    return SKIPPY_STATUS_RUNTIME_ERROR;
+}
+
+[[nodiscard]] StagedFailure to_staged_failure(const BorrowedWorkloadFailure& failure) {
+    return StagedFailure{
+        .status = static_cast<int>(
+            to_skippy_status(failure.code)), // bounded by: skippy_status enumerators are 0..7
+        .message = failure.message,
+    };
 }
 
 } // namespace
@@ -167,15 +190,38 @@ void StagedSessionDeleter::operator()(skippy_session* session) const noexcept {
 
 std::expected<std::uint32_t, StagedFailure>
 StagedSession::embed(std::span<const llama_token> tokens, std::span<float> output) {
-    std::size_t written = 0;
-    ErrorSlot error;
-    const skippy_status status =
-        skippy_session_embed(session_.get(), tokens.data(), tokens.size(), output.data(),
-                             output.size(), &written, &error.raw);
-    if (auto ok = check(status, error); !ok.has_value()) return std::unexpected(ok.error());
-    // `skippy_session_embed` writes the model's output width, which it has checked to be a
-    // positive int32_t.
-    return static_cast<std::uint32_t>(written); // bounded by: positive int32_t, see above
+    if (session_ == nullptr) {
+        return std::unexpected(StagedFailure{
+            .status = static_cast<int>(SKIPPY_STATUS_INVALID_ARGUMENT),
+            .message = "an active session is required",
+        });
+    }
+    if (auto cleared = reset(); !cleared.has_value()) {
+        return std::unexpected(cleared.error());
+    }
+    // NOLINTBEGIN(skippy-no-raw-pointer): borrowed llama.cpp handles exposed by skippy_session for workloads
+    llama_context* const ctx = skippy_session_llama_context(session_.get());
+    const llama_model* const model = ctx != nullptr ? llama_get_model(ctx) : nullptr;
+    // NOLINTEND(skippy-no-raw-pointer)
+    const llama_seq_id seq_id = skippy_session_sequence_id(session_.get());
+
+    std::vector<skippy::Token> token_ids;
+    token_ids.reserve(tokens.size());
+    std::ranges::transform(tokens, std::back_inserter(token_ids),
+                           [](llama_token token) { return skippy::Token{token}; });
+
+    const auto written = borrowed_session_embed(model, ctx, seq_id, token_ids, output);
+    if (!written.has_value()) {
+        return std::unexpected(to_staged_failure(written.error()));
+    }
+    const auto narrowed = skippy::narrow<std::uint32_t>(*written);
+    if (!narrowed.has_value()) {
+        return std::unexpected(StagedFailure{
+            .status = static_cast<int>(SKIPPY_STATUS_MODEL_ERROR),
+            .message = "embedding width exceeds uint32_t range",
+        });
+    }
+    return *narrowed;
 }
 
 std::expected<void, StagedFailure> StagedSession::reset() {

@@ -1192,7 +1192,6 @@ pub mod ffi {
         unsafe fn borrowed_model_workload_info(
             model: *const BorrowedLlamaModel,
             ctx: *const BorrowedLlamaContext,
-            has_classifier_head: bool,
         ) -> BorrowedWorkloadInfoResult;
 
         /// Decodes `tokens` on a borrowed `llama_context*` and returns the normalised embedding.
@@ -1206,7 +1205,6 @@ pub mod ffi {
             model: *const BorrowedLlamaModel,
             ctx: *mut BorrowedLlamaContext,
             seq_id: i32,
-            has_classifier_head: bool,
             tokens: &[i32],
             dimensions: usize,
         ) -> BorrowedEmbedResult;
@@ -1222,7 +1220,6 @@ pub mod ffi {
             model: *const BorrowedLlamaModel,
             ctx: *mut BorrowedLlamaContext,
             seq_id: i32,
-            has_classifier_head: bool,
             query: &str,
             document: &str,
         ) -> BorrowedRerankResult;
@@ -1237,7 +1234,6 @@ pub mod ffi {
         unsafe fn borrowed_session_encode_prompt(
             model: *const BorrowedLlamaModel,
             ctx: *mut BorrowedLlamaContext,
-            has_classifier_head: bool,
             tokens: &[i32],
         ) -> BorrowedEncodeResult;
         /// Creates a metadata-only native `StagePlanner`, realizes `ranges`,

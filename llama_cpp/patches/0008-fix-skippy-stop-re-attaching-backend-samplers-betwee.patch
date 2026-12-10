@@ -76,7 +76,7 @@ diff --git a/src/skippy/tests/runtime_events.cpp b/src/skippy/tests/runtime_even
 index d764514ed16b47c3177cb3641d7686a9de7e05ba..4bceea3cdb3072a2e86627a40781c1a7947289ae 100644
 --- a/src/skippy/tests/runtime_events.cpp
 +++ b/src/skippy/tests/runtime_events.cpp
-@@ -500,9 +500,19 @@ int test_native_model_load_production(const char * fixture_path) {
+@@ -499,9 +499,19 @@ int test_native_model_load_production(const char * fixture_path) {
      CHECK(!session->sampling_backend_enabled);
      CHECK(session->sampling_backend_retired);
  
@@ -95,7 +95,7 @@ index d764514ed16b47c3177cb3641d7686a9de7e05ba..4bceea3cdb3072a2e86627a40781c1a7
 +            &error) == SKIPPY_STATUS_OK);
      CHECK(session->sampling_backend_enabled);
  
-     // Embedding and rerank batches request every output row. Their shared
+     // Embedding and rerank batches request every output row. Detaching any
 diff --git a/src/skippy/verification.cpp b/src/skippy/verification.cpp
 index 65e9b66be72825722b91a37d72a8d3d2eeed16cc..41f30b0d97e4623c371321a2b6891624e8e52618 100644
 --- a/src/skippy/verification.cpp

@@ -2246,14 +2246,12 @@ fn borrowed_workload_result(status: sys::BorrowedWorkloadStatus, message: &str) 
 pub unsafe fn borrowed_model_workload_info(
     model: *const std::ffi::c_void,
     ctx: *const std::ffi::c_void,
-    has_classifier_head: bool,
 ) -> Result<WorkloadInfo, BorrowedWorkloadError> {
     // SAFETY: Caller guarantees `model` and `ctx` are either null or valid native objects.
     let result = unsafe {
         sys::borrowed_model_workload_info(
             model.cast::<sys::BorrowedLlamaModel>(),
             ctx.cast::<sys::BorrowedLlamaContext>(),
-            has_classifier_head,
         )
     };
     borrowed_workload_result(result.status, &result.error)?;
@@ -2271,7 +2269,6 @@ pub unsafe fn borrowed_session_embed(
     model: *const std::ffi::c_void,
     ctx: *mut std::ffi::c_void,
     seq_id: i32,
-    has_classifier_head: bool,
     tokens: &[i32],
     dimensions: usize,
 ) -> Result<Vec<f32>, BorrowedWorkloadError> {
@@ -2281,7 +2278,6 @@ pub unsafe fn borrowed_session_embed(
             model.cast::<sys::BorrowedLlamaModel>(),
             ctx.cast::<sys::BorrowedLlamaContext>(),
             seq_id,
-            has_classifier_head,
             tokens,
             dimensions,
         )
@@ -2301,7 +2297,6 @@ pub unsafe fn borrowed_session_rerank(
     model: *const std::ffi::c_void,
     ctx: *mut std::ffi::c_void,
     seq_id: i32,
-    has_classifier_head: bool,
     query: &str,
     document: &str,
 ) -> Result<Rerank, BorrowedWorkloadError> {
@@ -2311,7 +2306,6 @@ pub unsafe fn borrowed_session_rerank(
             model.cast::<sys::BorrowedLlamaModel>(),
             ctx.cast::<sys::BorrowedLlamaContext>(),
             seq_id,
-            has_classifier_head,
             query,
             document,
         )
@@ -2330,7 +2324,6 @@ pub unsafe fn borrowed_session_rerank(
 pub unsafe fn borrowed_session_encode_prompt(
     model: *const std::ffi::c_void,
     ctx: *mut std::ffi::c_void,
-    has_classifier_head: bool,
     tokens: &[i32],
 ) -> Result<i32, BorrowedWorkloadError> {
     // SAFETY: Caller guarantees `model` and `ctx` are either null or valid native objects.
@@ -2338,7 +2331,6 @@ pub unsafe fn borrowed_session_encode_prompt(
         sys::borrowed_session_encode_prompt(
             model.cast::<sys::BorrowedLlamaModel>(),
             ctx.cast::<sys::BorrowedLlamaContext>(),
-            has_classifier_head,
             tokens,
         )
     };
@@ -2852,13 +2844,13 @@ mod tests {
 
     #[test]
     fn borrowed_workloads_reject_null_pointers() {
-        let info_err = unsafe { borrowed_model_workload_info(std::ptr::null(), std::ptr::null(), false) }.unwrap_err();
+        let info_err = unsafe { borrowed_model_workload_info(std::ptr::null(), std::ptr::null()) }.unwrap_err();
         let embed_err =
-            unsafe { borrowed_session_embed(std::ptr::null(), std::ptr::null_mut(), 0, false, &[1], 4) }.unwrap_err();
+            unsafe { borrowed_session_embed(std::ptr::null(), std::ptr::null_mut(), 0, &[1], 4) }.unwrap_err();
         let rerank_err =
-            unsafe { borrowed_session_rerank(std::ptr::null(), std::ptr::null_mut(), 0, false, "q", "d") }.unwrap_err();
+            unsafe { borrowed_session_rerank(std::ptr::null(), std::ptr::null_mut(), 0, "q", "d") }.unwrap_err();
         let encode_err =
-            unsafe { borrowed_session_encode_prompt(std::ptr::null(), std::ptr::null_mut(), false, &[1]) }.unwrap_err();
+            unsafe { borrowed_session_encode_prompt(std::ptr::null(), std::ptr::null_mut(), &[1]) }.unwrap_err();
         for err in [info_err, embed_err, rerank_err, encode_err] {
             assert_eq!(err.kind, BorrowedWorkloadErrorKind::InvalidArgument);
             assert!(!err.message.is_empty());

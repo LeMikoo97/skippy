@@ -7,8 +7,7 @@
 //! and cross-boundary agreement, not hard-coded field offsets.
 
 use crate::{
-    ABI_VERSION_MAJOR, ABI_VERSION_MINOR, ABI_VERSION_PATCH, AbiVersion, WorkloadInfoV1,
-    runtime_abi_supported,
+    ABI_VERSION_MAJOR, ABI_VERSION_MINOR, ABI_VERSION_PATCH, AbiVersion, runtime_abi_supported,
 };
 
 #[cfg(not(feature = "dynamic-runtime"))]
@@ -20,19 +19,6 @@ const fn version(major: u32, minor: u32, patch: u32) -> AbiVersion {
         minor,
         patch,
     }
-}
-
-#[test]
-/// Runtime-event families must never masquerade as full-model workload support.
-fn workload_feature_is_distinct_from_runtime_event_features() {
-    let events = crate::FEATURE_RUNTIME_EVENT_REPORTER
-        | crate::FEATURE_MODEL_LOAD_EVENTS_V2
-        | crate::FEATURE_KV_EVENTS
-        | crate::FEATURE_DEVICE_EVENTS
-        | crate::FEATURE_DIAGNOSTIC_EVENTS
-        | crate::FEATURE_UNLOAD_EVENTS;
-    assert_eq!(crate::FEATURE_NON_CHAT_WORKLOADS, 1_u64 << 37);
-    assert_eq!(events & crate::FEATURE_NON_CHAT_WORKLOADS, 0);
 }
 
 /// The re-exported feature bits must equal the generated header values: this
@@ -50,16 +36,6 @@ fn feature_bits_match_the_generated_header_values() {
     assert_eq!(crate::FEATURE_STAGE_PLAN, 1 << 17);
 }
 
-#[test]
-fn versioned_descriptors_advertise_their_native_abi_size() {
-    let info = WorkloadInfoV1::default();
-    assert_eq!(info.abi_version, crate::WORKLOAD_INFO_V1_ABI_VERSION);
-    assert_eq!(
-        info.struct_size,
-        u32::try_from(std::mem::size_of::<WorkloadInfoV1>()).unwrap()
-    );
-}
-
 /// The linked native library must advertise the same independent feature bits.
 #[test]
 #[cfg(not(feature = "dynamic-runtime"))]
@@ -67,7 +43,7 @@ fn native_workload_feature_preserves_runtime_event_features() {
     // SAFETY: This process-global ABI query takes no pointers or mutable state.
     let features = unsafe { crate::skippy_abi_features() };
     for expected in [
-        crate::FEATURE_NON_CHAT_WORKLOADS,
+        crate::FEATURE_NATIVE_TRACING,
         crate::FEATURE_RUNTIME_EVENT_REPORTER,
         crate::FEATURE_MODEL_LOAD_EVENTS_V2,
         crate::FEATURE_KV_EVENTS,

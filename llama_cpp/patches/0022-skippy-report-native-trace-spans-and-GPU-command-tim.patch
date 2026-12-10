@@ -1254,8 +1254,8 @@ index cbba9184990715d863c59a19fa68a3a08f72d591..0e7b4f8a2bd23f59f547d121309f79ac
 +/** @brief Native span and GPU command timing callbacks (`skippy/tracing.h`). */
 +#define SKIPPY_FEATURE_NATIVE_TRACING         (UINT64_C(1) << 43)
  #define SKIPPY_FEATURE_UNLOAD_EVENTS          ((uint64_t)1 << 36)
- /** @brief Full-model embedding, reranking, and encoder-decoder execution. */
- #define SKIPPY_FEATURE_NON_CHAT_WORKLOADS     ((uint64_t)1 << 37)
+ 
+ #define SKIPPY_FEATURE_CACHEGEN_KV_PAGE       (UINT64_C(1) << 39)
 diff --git a/include/skippy/tracing.h b/include/skippy/tracing.h
 new file mode 100644
 index 0000000000000000000000000000000000000000..e9e57357c8c752581566e1cfa902f6c44b60eee3
@@ -1463,8 +1463,7 @@ diff --git a/src/CMakeLists.txt b/src/CMakeLists.txt
 index 05a9726b3d33de342b8477d624e0ad3469427e87..f470927aa3d95fe04ea6ca9a80c9e6616923dbc2 100644
 --- a/src/CMakeLists.txt
 +++ b/src/CMakeLists.txt
-@@ -63,6 +63,7 @@ add_library(llama
-             skippy/workloads.cpp
+@@ -63,5 +63,6 @@ add_library(llama
              skippy/abi.cpp
              skippy/block_boundaries.cpp
 +            skippy/tracing.cpp
@@ -1990,7 +1989,7 @@ index ceed6e5d36ca9521bbba0d32a176defb2a425b3b..15c5c343bc42e295cb01a435d71b6d3b
 +           SKIPPY_FEATURE_NATIVE_TRACING |
             SKIPPY_FEATURE_DIAGNOSTIC_EVENTS |
             SKIPPY_FEATURE_UNLOAD_EVENTS |
-            SKIPPY_FEATURE_NON_CHAT_WORKLOADS |
+            SKIPPY_FEATURE_CACHEGEN_KV_PAGE;
 diff --git a/src/skippy/activation.cpp b/src/skippy/activation.cpp
 index 529a36f658429782e706fb63be14d32557c407a5..58a4c399979e8f8b38ecc4e322d872882e1dd37f 100644
 --- a/src/skippy/activation.cpp
