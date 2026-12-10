@@ -14,6 +14,7 @@
 #include "model_package.h"
 #include "ngram_cache.h"
 #include "runtime.h"
+#include "session_state.h"
 #include "signals.h"
 #include "tracing.h"
 #include "types.h"
@@ -35,6 +36,7 @@ struct llama_context;
 #include "llama/clef.h"
 #include "llama/devices.h"
 #include "llama/laya.h"
+#include "llama/logprobs.h"
 #include "llama/model_package.h"
 #include "llama/signals.h"
 #include "llama/stage_chain.h"
@@ -584,5 +586,68 @@ private:
 };
 
 [[nodiscard]] TraceCollectorResult create_trace_collector() noexcept;
+
+// --- Context Logprobs & SessionState ---
+
+enum class SessionStateStatus : std::uint8_t;
+struct SessionVerifyRollbackCounts;
+struct SessionTokenLogprobsRecord;
+struct SessionStateCreateResult;
+struct SessionStateOpResult;
+struct SessionTokenHistoryResult;
+struct SessionSignalsResult;
+struct SessionLogprobsBatchResult;
+
+/// Thin owner so the cxx bridge can hold a pure-core session state in a UniquePtr.
+/// Threading: *not thread-affine; serialise calls* (matches `skippy::SessionState`).
+class SessionStateHandle {
+public:
+    SessionStateHandle() noexcept = default;
+    explicit SessionStateHandle(skippy::SessionState state) noexcept : state_(std::move(state)) {}
+
+    [[nodiscard]] std::int32_t position() const noexcept;
+    [[nodiscard]] bool has_borrowed_prefix() const noexcept;
+    [[nodiscard]] std::int32_t borrowed_prefix_tokens() const noexcept;
+    [[nodiscard]] bool reset_required() const noexcept;
+    [[nodiscard]] SessionVerifyRollbackCounts verify_rollbacks() const noexcept;
+    [[nodiscard]] SessionTokenHistoryResult token_history() const noexcept;
+    [[nodiscard]] SessionSignalsResult signal_history() const noexcept;
+    [[nodiscard]] std::size_t pending_logprobs_count() const noexcept;
+
+    [[nodiscard]] SessionStateOpResult
+    record_decoded_tokens(rust::Slice<const std::int32_t> tokens) noexcept;
+    [[nodiscard]] SessionStateOpResult record_token_signal(TokenSignalRecord signal) noexcept;
+    [[nodiscard]] SessionStateOpResult
+    record_token_logprobs(std::int32_t sampled_token, float logprob,
+                          rust::Slice<const TokenLogprobEntry> top) noexcept;
+    [[nodiscard]] SessionLogprobsBatchResult take_token_logprobs(std::size_t max_count) noexcept;
+    void record_verify_in_place() noexcept;
+    void record_verify_checkpointed() noexcept;
+    void mark_reset_required() noexcept;
+    [[nodiscard]] SessionStateOpResult trim(std::int32_t target) noexcept;
+    [[nodiscard]] SessionStateOpResult set_position(std::int32_t target) noexcept;
+    [[nodiscard]] SessionStateOpResult
+    restore_prefix(rust::Slice<const std::int32_t> prefix_tokens) noexcept;
+    [[nodiscard]] SessionStateOpResult
+    restore_token_history(rust::Slice<const std::int32_t> tokens) noexcept;
+    void reset() noexcept;
+    void clear_for_non_chat_workload() noexcept;
+
+private:
+    skippy::SessionState state_;
+    std::vector<Token> token_scratch_;
+};
+
+// Pure skippy_core session state machine; available in SKIPPY_SYS_CORE_ONLY builds.
+[[nodiscard]] SessionStateCreateResult new_session_state() noexcept;
+[[nodiscard]] SessionStateCreateResult
+session_state_from_borrowed_prefix(std::int32_t prefix_tokens) noexcept;
+
+// Borrowed llama_model + llama_context per-token logprobs; returns
+// LogprobStatus::Unsupported in SKIPPY_SYS_CORE_ONLY builds.
+[[nodiscard]] TokenLogprobsResult
+compute_context_token_logprobs(const BorrowedLlamaModel* model, BorrowedLlamaContext* ctx,
+                               std::int32_t logits_index, std::int32_t sampled_token,
+                               std::uint32_t top_logprobs) noexcept;
 
 } // namespace skippy::ffi

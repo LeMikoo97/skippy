@@ -184,6 +184,7 @@ if(SKIPPY_BUILD_LLAMA)
     src/llama/clef.cpp
     src/llama/devices.cpp
     src/llama/laya.cpp
+    src/llama/logprobs.cpp
     src/llama/model_package.cpp
     src/llama/signals.cpp
     src/llama/system_one.cpp
@@ -410,6 +411,7 @@ if(SKIPPY_API_BUILD_TESTS)
   if(SKIPPY_BUILD_LLAMA)
     add_executable(skippy_api_llama_tests
         tests/workloads_test.cpp
+        tests/context_logprobs_test.cpp
     )
     target_compile_options(skippy_api_llama_tests PRIVATE -Wall -Wextra -Wpedantic -Werror)
     target_link_libraries(skippy_api_llama_tests
@@ -618,7 +620,7 @@ if(PROJECT_IS_TOP_LEVEL)
       "${CMAKE_CURRENT_SOURCE_DIR}" "src/llama/*.cpp")
     list(APPEND skippy_guard_tree_cpp ${skippy_guard_llama_cpp})
   else()
-    list(FILTER skippy_guard_tree_cpp EXCLUDE REGEX "^tests/workloads_test\\.cpp$")
+    list(FILTER skippy_guard_tree_cpp EXCLUDE REGEX "^tests/(workloads_test|context_logprobs_test)\\.cpp$")
   endif()
   list(APPEND skippy_guard_tree_cpp ${skippy_platform_sources})
   foreach(skippy_guard_file IN LISTS skippy_guard_tree_cpp)

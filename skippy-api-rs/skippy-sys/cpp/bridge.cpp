@@ -3,6 +3,7 @@
 #include "logprobs.h"
 #include "signals.h"
 #include "skippy-sys/src/lib.rs.h"
+#include "skippy/narrow.h"
 
 #include <algorithm>
 #include <concepts>
@@ -81,6 +82,10 @@ template <> struct boundary_status<BorrowedWorkloadStatus> {
 template <> struct boundary_status<TracingStatus> {
     static constexpr auto allocation = TracingStatus::OutOfMemory;
     static constexpr auto internal = TracingStatus::Internal;
+};
+template <> struct boundary_status<SessionStateStatus> {
+    static constexpr auto allocation = SessionStateStatus::OutOfMemory;
+    static constexpr auto internal = SessionStateStatus::InternalError;
 };
 
 namespace {
@@ -201,6 +206,31 @@ inline rust::String error_text(skippy::LogprobError error) noexcept {
     return rust::String::lossy(describe_logprob_error(error));
 }
 
+inline TokenLogprobsResult logprobs_failed(skippy::LogprobError error,
+                                           std::int32_t sampled_token) noexcept {
+    return TokenLogprobsResult{.status = to_status(error),
+                               .token = sampled_token,
+                               .logprob = 0.0F,
+                               .top = {},
+                               .error = error_text(error)};
+}
+
+TokenLogprobsResult to_ffi_logprobs(const skippy::TokenLogprobs& computed) {
+    TokenLogprobsResult result{};
+    result.status = LogprobStatus::Ok;
+    result.token = std::to_underlying(computed.token);
+    result.logprob = computed.logprob;
+    const auto top = computed.top_entries();
+    result.top.reserve(top.size());
+    std::ranges::for_each(top, [&](const skippy::TokenLogprob& entry) {
+        result.top.push_back(TokenLogprobEntry{
+            .token = std::to_underlying(entry.token),
+            .logprob = entry.logprob,
+        });
+    });
+    return result;
+}
+
 constexpr SignalStatus to_status(skippy::SignalError error) noexcept {
     switch (error) {
     case skippy::SignalError::EmptyLogits: return SignalStatus::EmptyLogits;
@@ -270,36 +300,12 @@ TokenLogprobsResult compute_token_logprobs(rust::Slice<const float> logits,
     // NOLINTEND(bugprone-easily-swappable-parameters)
     return guarded<TokenLogprobsResult>([&] {
         const auto wanted = skippy::TopLogprobCount::make(top_logprobs);
-        if (!wanted) {
-            return TokenLogprobsResult{.status = to_status(wanted.error()),
-                                       .token = sampled_token,
-                                       .logprob = 0.0F,
-                                       .top = {},
-                                       .error = error_text(wanted.error())};
-        }
+        if (!wanted) return logprobs_failed(wanted.error(), sampled_token);
         const auto computed =
             skippy::compute_token_logprobs(std::span<const float>{logits.data(), logits.size()},
                                            skippy::Token{sampled_token}, *wanted);
-        if (!computed) {
-            return TokenLogprobsResult{.status = to_status(computed.error()),
-                                       .token = sampled_token,
-                                       .logprob = 0.0F,
-                                       .top = {},
-                                       .error = error_text(computed.error())};
-        }
-        TokenLogprobsResult result{};
-        result.status = LogprobStatus::Ok;
-        result.token = std::to_underlying(computed->token);
-        result.logprob = computed->logprob;
-        const auto top = computed->top_entries();
-        result.top.reserve(top.size());
-        std::ranges::for_each(top, [&](const skippy::TokenLogprob& entry) {
-            result.top.push_back(TokenLogprobEntry{
-                .token = std::to_underlying(entry.token),
-                .logprob = entry.logprob,
-            });
-        });
-        return result;
+        if (!computed) return logprobs_failed(computed.error(), sampled_token);
+        return to_ffi_logprobs(*computed);
     });
 }
 
@@ -636,6 +642,275 @@ std::uint64_t TraceCollectorHandle::dropped_spans() const noexcept {
 // NOLINTNEXTLINE(skippy-bridge-barrier): lock-free atomic load; cannot throw
 std::uint64_t TraceCollectorHandle::dropped_gpu_timings() const noexcept {
     return collector_ref().dropped_gpu_timings();
+}
+
+// --- Context Logprobs & SessionState ---
+
+namespace {
+
+constexpr SessionStateStatus to_status(skippy::SessionStateError error) noexcept {
+    switch (error) {
+    case skippy::SessionStateError::NegativePosition: return SessionStateStatus::NegativePosition;
+    case skippy::SessionStateError::PositionOverflow: return SessionStateStatus::PositionOverflow;
+    case skippy::SessionStateError::PositionExceedsHistory:
+        return SessionStateStatus::PositionExceedsHistory;
+    case skippy::SessionStateError::HistoryLengthMismatch:
+        return SessionStateStatus::HistoryLengthMismatch;
+    case skippy::SessionStateError::ResetRequired: return SessionStateStatus::ResetRequired;
+    }
+    return SessionStateStatus::InternalError;
+}
+
+static_assert(to_status(skippy::SessionStateError::NegativePosition) ==
+              SessionStateStatus::NegativePosition);
+static_assert(to_status(skippy::SessionStateError::PositionOverflow) ==
+              SessionStateStatus::PositionOverflow);
+static_assert(to_status(skippy::SessionStateError::PositionExceedsHistory) ==
+              SessionStateStatus::PositionExceedsHistory);
+static_assert(to_status(skippy::SessionStateError::HistoryLengthMismatch) ==
+              SessionStateStatus::HistoryLengthMismatch);
+static_assert(to_status(skippy::SessionStateError::ResetRequired) ==
+              SessionStateStatus::ResetRequired);
+
+constexpr const char* describe_session_state_error(skippy::SessionStateError error) noexcept {
+    switch (error) {
+    case skippy::SessionStateError::NegativePosition:
+        return "session position must be non-negative";
+    case skippy::SessionStateError::PositionOverflow: return "session position exceeds INT32_MAX";
+    case skippy::SessionStateError::PositionExceedsHistory:
+        return "trim target position exceeds current session position";
+    case skippy::SessionStateError::HistoryLengthMismatch:
+        return "restored token history length does not match session position";
+    case skippy::SessionStateError::ResetRequired:
+        return "session requires reset before recording additional decoded tokens";
+    }
+    return "unknown session state error";
+}
+
+template <typename Result>
+Result session_state_failed(SessionStateStatus status, const char* message) noexcept {
+    Result result{};
+    result.status = status;
+    result.error = rust::String::lossy(message);
+    return result;
+}
+
+template <typename Result> Result session_state_failed(skippy::SessionStateError error) noexcept {
+    return session_state_failed<Result>(to_status(error), describe_session_state_error(error));
+}
+
+SessionTokenLogprobsRecord to_ffi_session_logprobs(const skippy::TokenLogprobs& entry) {
+    SessionTokenLogprobsRecord record{};
+    record.token = std::to_underlying(entry.token);
+    record.logprob = entry.logprob;
+    const auto top = entry.top_entries();
+    record.top.reserve(top.size());
+    std::ranges::for_each(top, [&](const skippy::TokenLogprob& item) {
+        record.top.push_back(TokenLogprobEntry{
+            .token = std::to_underlying(item.token),
+            .logprob = item.logprob,
+        });
+    });
+    return record;
+}
+
+} // namespace
+
+SessionStateCreateResult new_session_state() noexcept {
+    return guarded<SessionStateCreateResult>([] {
+        return SessionStateCreateResult{
+            .status = SessionStateStatus::Ok,
+            .state = std::make_unique<SessionStateHandle>(),
+            .error = {},
+        };
+    });
+}
+
+SessionStateCreateResult session_state_from_borrowed_prefix(std::int32_t prefix_tokens) noexcept {
+    return guarded<SessionStateCreateResult>([&] {
+        const auto pos = skippy::SessionPosition::make(prefix_tokens);
+        if (!pos) return session_state_failed<SessionStateCreateResult>(pos.error());
+        return SessionStateCreateResult{
+            .status = SessionStateStatus::Ok,
+            .state = std::make_unique<SessionStateHandle>(
+                skippy::SessionState::from_borrowed_prefix(*pos)),
+            .error = {},
+        };
+    });
+}
+
+// NOLINTNEXTLINE(skippy-bridge-barrier): nothrow scalar getter; cannot throw
+std::int32_t SessionStateHandle::position() const noexcept { return state_.position().value(); }
+
+// NOLINTNEXTLINE(skippy-bridge-barrier): nothrow boolean getter; cannot throw
+bool SessionStateHandle::has_borrowed_prefix() const noexcept {
+    return state_.borrowed_prefix_tokens().has_value();
+}
+
+// NOLINTNEXTLINE(skippy-bridge-barrier): nothrow scalar getter; cannot throw
+std::int32_t SessionStateHandle::borrowed_prefix_tokens() const noexcept {
+    const auto prefix = state_.borrowed_prefix_tokens();
+    return prefix ? prefix->value() : 0;
+}
+
+// NOLINTNEXTLINE(skippy-bridge-barrier): nothrow boolean getter; cannot throw
+bool SessionStateHandle::reset_required() const noexcept { return state_.reset_required(); }
+
+// NOLINTNEXTLINE(skippy-bridge-barrier): nothrow POD counter getter; cannot throw
+SessionVerifyRollbackCounts SessionStateHandle::verify_rollbacks() const noexcept {
+    const auto counts = state_.verify_rollbacks();
+    return SessionVerifyRollbackCounts{
+        .in_place = counts.in_place,
+        .checkpointed = counts.checkpointed,
+    };
+}
+
+SessionTokenHistoryResult SessionStateHandle::token_history() const noexcept {
+    return guarded<SessionTokenHistoryResult>([&] {
+        const auto history = state_.token_history();
+        SessionTokenHistoryResult result{};
+        result.status = SessionStateStatus::Ok;
+        result.tokens.reserve(history.size());
+        std::ranges::for_each(
+            history, [&](Token token) { result.tokens.push_back(std::to_underlying(token)); });
+        return result;
+    });
+}
+
+SessionSignalsResult SessionStateHandle::signal_history() const noexcept {
+    return guarded<SessionSignalsResult>([&] {
+        const auto signals = state_.signal_history();
+        SessionSignalsResult result{};
+        result.status = SessionStateStatus::Ok;
+        result.signals.reserve(signals.size());
+        std::ranges::for_each(signals, [&](const skippy::TokenSignal& signal) {
+            result.signals.push_back(to_ffi(signal));
+        });
+        return result;
+    });
+}
+
+// NOLINTNEXTLINE(skippy-bridge-barrier): nothrow size getter; cannot throw
+std::size_t SessionStateHandle::pending_logprobs_count() const noexcept {
+    return state_.pending_logprobs().size();
+}
+
+SessionStateOpResult
+SessionStateHandle::record_decoded_tokens(rust::Slice<const std::int32_t> tokens) noexcept {
+    return guarded<SessionStateOpResult>([&] {
+        const auto res = state_.record_decoded_tokens(as_tokens(tokens, token_scratch_));
+        if (!res) return session_state_failed<SessionStateOpResult>(res.error());
+        return SessionStateOpResult{.status = SessionStateStatus::Ok, .error = {}};
+    });
+}
+
+SessionStateOpResult SessionStateHandle::record_token_signal(TokenSignalRecord signal) noexcept {
+    return guarded<SessionStateOpResult>([&] {
+        state_.record_token_signal(from_ffi(signal));
+        return SessionStateOpResult{.status = SessionStateStatus::Ok, .error = {}};
+    });
+}
+
+// NOLINTBEGIN(bugprone-easily-swappable-parameters): cxx bridge signature fixed by skippy-sys/src/lib.rs
+SessionStateOpResult
+SessionStateHandle::record_token_logprobs(std::int32_t sampled_token, float logprob,
+                                          rust::Slice<const TokenLogprobEntry> top) noexcept {
+    // NOLINTEND(bugprone-easily-swappable-parameters)
+    return guarded<SessionStateOpResult>([&] {
+        const auto narrowed = skippy::narrow<std::uint32_t>(top.size());
+        if (!narrowed) {
+            return session_state_failed<SessionStateOpResult>(SessionStateStatus::TopCountTooLarge,
+                                                              "requested top_logprobs exceeds "
+                                                              "maximum (20)");
+        }
+        const auto count = skippy::TopLogprobCount::make(*narrowed);
+        if (!count) {
+            return session_state_failed<SessionStateOpResult>(SessionStateStatus::TopCountTooLarge,
+                                                              "requested top_logprobs exceeds "
+                                                              "maximum (20)");
+        }
+        skippy::TokenLogprobs entry{};
+        entry.token = skippy::Token{sampled_token};
+        entry.logprob = logprob;
+        entry.top_count = *narrowed;
+        std::ranges::transform(top, entry.top.begin(), [](const TokenLogprobEntry& item) {
+            return skippy::TokenLogprob{
+                .token = skippy::Token{item.token},
+                .logprob = item.logprob,
+            };
+        });
+        state_.record_token_logprobs(entry);
+        return SessionStateOpResult{.status = SessionStateStatus::Ok, .error = {}};
+    });
+}
+
+SessionLogprobsBatchResult SessionStateHandle::take_token_logprobs(std::size_t max_count) noexcept {
+    return guarded<SessionLogprobsBatchResult>([&] {
+        const auto taken = state_.take_token_logprobs(max_count);
+        SessionLogprobsBatchResult result{};
+        result.status = SessionStateStatus::Ok;
+        result.entries.reserve(taken.size());
+        std::ranges::transform(
+            taken, std::back_inserter(result.entries),
+            [](const skippy::TokenLogprobs& entry) { return to_ffi_session_logprobs(entry); });
+        return result;
+    });
+}
+
+// NOLINTNEXTLINE(skippy-bridge-barrier): delegates to noexcept counter increment; cannot throw
+void SessionStateHandle::record_verify_in_place() noexcept { state_.record_verify_in_place(); }
+
+// NOLINTNEXTLINE(skippy-bridge-barrier): delegates to noexcept counter increment; cannot throw
+void SessionStateHandle::record_verify_checkpointed() noexcept {
+    state_.record_verify_checkpointed();
+}
+
+// NOLINTNEXTLINE(skippy-bridge-barrier): delegates to noexcept flag setter; cannot throw
+void SessionStateHandle::mark_reset_required() noexcept { state_.mark_reset_required(); }
+
+SessionStateOpResult SessionStateHandle::trim(std::int32_t target) noexcept {
+    return guarded<SessionStateOpResult>([&] {
+        const auto pos = skippy::SessionPosition::make(target);
+        if (!pos) return session_state_failed<SessionStateOpResult>(pos.error());
+        const auto trimmed = state_.trim(*pos);
+        if (!trimmed) return session_state_failed<SessionStateOpResult>(trimmed.error());
+        return SessionStateOpResult{.status = SessionStateStatus::Ok, .error = {}};
+    });
+}
+
+SessionStateOpResult SessionStateHandle::set_position(std::int32_t target) noexcept {
+    return guarded<SessionStateOpResult>([&] {
+        const auto pos = skippy::SessionPosition::make(target);
+        if (!pos) return session_state_failed<SessionStateOpResult>(pos.error());
+        state_.set_position(*pos);
+        return SessionStateOpResult{.status = SessionStateStatus::Ok, .error = {}};
+    });
+}
+
+SessionStateOpResult
+SessionStateHandle::restore_prefix(rust::Slice<const std::int32_t> prefix_tokens) noexcept {
+    return guarded<SessionStateOpResult>([&] {
+        const auto res = state_.restore_prefix(as_tokens(prefix_tokens, token_scratch_));
+        if (!res) return session_state_failed<SessionStateOpResult>(res.error());
+        return SessionStateOpResult{.status = SessionStateStatus::Ok, .error = {}};
+    });
+}
+
+SessionStateOpResult
+SessionStateHandle::restore_token_history(rust::Slice<const std::int32_t> tokens) noexcept {
+    return guarded<SessionStateOpResult>([&] {
+        const auto res = state_.restore_token_history(as_tokens(tokens, token_scratch_));
+        if (!res) return session_state_failed<SessionStateOpResult>(res.error());
+        return SessionStateOpResult{.status = SessionStateStatus::Ok, .error = {}};
+    });
+}
+
+// NOLINTNEXTLINE(skippy-bridge-barrier): delegates to noexcept reset; cannot throw
+void SessionStateHandle::reset() noexcept { state_.reset(); }
+
+// NOLINTNEXTLINE(skippy-bridge-barrier): delegates to noexcept state clear; cannot throw
+void SessionStateHandle::clear_for_non_chat_workload() noexcept {
+    state_.clear_for_non_chat_workload();
 }
 
 } // namespace skippy::ffi
@@ -1158,6 +1433,25 @@ TraceOpResult TraceCollectorHandle::set_trace_tag(std::uint64_t tag) const noexc
     });
 }
 
+// --- Context Logprobs & SessionState ---
+
+// NOLINTBEGIN(bugprone-easily-swappable-parameters): cxx bridge signature fixed by skippy-sys/src/lib.rs
+TokenLogprobsResult compute_context_token_logprobs(const BorrowedLlamaModel* /*model*/,
+                                                   BorrowedLlamaContext* /*ctx*/,
+                                                   std::int32_t /*logits_index*/,
+                                                   std::int32_t sampled_token,
+                                                   std::uint32_t /*top_logprobs*/) noexcept {
+    // NOLINTEND(bugprone-easily-swappable-parameters)
+    return guarded<TokenLogprobsResult>([&] {
+        return TokenLogprobsResult{
+            .status = LogprobStatus::Unsupported,
+            .token = sampled_token,
+            .logprob = 0.0F,
+            .top = {},
+            .error = rust::String::lossy(kCoreOnly),
+        };
+    });
+}
 } // namespace skippy::ffi
 
 #else // !SKIPPY_SYS_CORE_ONLY
@@ -3240,6 +3534,24 @@ static_assert(std::to_underlying(TracingStatus::OutOfMemory) ==
 static_assert(std::to_underlying(TracingStatus::Internal) ==
               std::to_underlying(skippy::TracingStatus::Internal));
 
+// --- Context Logprobs & SessionState ---
+
+// NOLINTBEGIN(bugprone-easily-swappable-parameters): cxx bridge signature fixed by skippy-sys/src/lib.rs
+TokenLogprobsResult compute_context_token_logprobs(const BorrowedLlamaModel* model,
+                                                   BorrowedLlamaContext* ctx,
+                                                   std::int32_t logits_index,
+                                                   std::int32_t sampled_token,
+                                                   std::uint32_t top_logprobs) noexcept {
+    // NOLINTEND(bugprone-easily-swappable-parameters)
+    return guarded<TokenLogprobsResult>([&] {
+        const auto wanted = skippy::TopLogprobCount::make(top_logprobs);
+        if (!wanted) return logprobs_failed(wanted.error(), sampled_token);
+        const auto computed = skippy::llama::compute_context_token_logprobs(
+            model, ctx, logits_index, skippy::Token{sampled_token}, *wanted);
+        if (!computed) return logprobs_failed(computed.error(), sampled_token);
+        return to_ffi_logprobs(*computed);
+    });
+}
 } // namespace skippy::ffi
 
 #endif // SKIPPY_SYS_CORE_ONLY

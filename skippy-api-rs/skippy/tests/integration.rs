@@ -17,12 +17,14 @@ mod common;
 
 use common::model_env;
 use skippy::{
-    ASR_MAX_SAMPLES, ASR_SAMPLE_RATE, AsrErrorKind, AsrModel, BorrowedWorkloadErrorKind, ModelPackageInfo,
-    PackageErrorKind, PackageTensorInfo, Pooling, Runtime, RuntimeError, SessionConfig, SignalError, StageLayerRange,
-    StagePlannerConfig, StagePlannerErrorKind, StagePlannerProfile, StagePlannerTensor, SystemOneErrorKind,
-    SystemOneSlot, TensorRole, Token, TokenSignal, TranscribeOptions, VocabError, VocabErrorKind, WorkloadError,
-    WorkloadKind, compute_context_token_signal, compute_token_signal, model_supports_causal_readout, plan_gguf_stages,
-    summarize_signal_window, system_one_canvas_length, system_one_read, system_one_supported, write_gguf_from_parts,
+    ASR_MAX_SAMPLES, ASR_SAMPLE_RATE, AsrErrorKind, AsrModel, BorrowedWorkloadErrorKind, LogprobError,
+    MAX_TOP_LOGPROBS, ModelPackageInfo, PackageErrorKind, PackageTensorInfo, Pooling, Runtime, RuntimeError,
+    SessionConfig, SessionState, SessionStateError, SignalError, StageLayerRange, StagePlannerConfig,
+    StagePlannerErrorKind, StagePlannerProfile, StagePlannerTensor, SystemOneErrorKind, SystemOneSlot, TensorRole,
+    Token, TokenLogprob, TokenLogprobs, TokenSignal, TranscribeOptions, VerifyRollbackCounts, VocabError,
+    VocabErrorKind, WorkloadError, WorkloadKind, compute_context_token_logprobs, compute_context_token_signal,
+    compute_token_signal, model_supports_causal_readout, plan_gguf_stages, summarize_signal_window,
+    system_one_canvas_length, system_one_read, system_one_supported, write_gguf_from_parts,
     write_gguf_from_parts_consuming, write_gguf_metadata_from_parts,
 };
 
@@ -1013,4 +1015,202 @@ fn trace_collector_records_drains_and_validates_tags_across_threads() {
     collector.clear_trace_tag().unwrap();
     collector.disable_backend_tracing().unwrap();
     assert!(!collector.backend_tracing_enabled());
+}
+
+// --- Context Logprobs & SessionState ---
+
+#[test]
+fn compute_context_token_logprobs_rejects_null_pointers_and_excess_top_count() {
+    let err =
+        unsafe { compute_context_token_logprobs(std::ptr::null(), std::ptr::null_mut(), -1, Token(0), 0) }.unwrap_err();
+    assert_eq!(err, LogprobError::EmptyLogits);
+
+    let err_top = unsafe {
+        compute_context_token_logprobs(std::ptr::null(), std::ptr::null_mut(), -1, Token(0), MAX_TOP_LOGPROBS + 1)
+    }
+    .unwrap_err();
+    assert_eq!(err_top, LogprobError::TopCountTooLarge);
+}
+
+#[test]
+fn session_state_construction_borrowed_prefix_and_negative_rejection() {
+    let plain = SessionState::new().unwrap();
+    assert_eq!(plain.position(), 0);
+    assert!(!plain.has_borrowed_prefix());
+    assert_eq!(plain.borrowed_prefix_tokens(), None);
+    assert!(!plain.reset_required());
+    assert_eq!(plain.verify_rollbacks(), VerifyRollbackCounts { in_place: 0, checkpointed: 0 });
+    assert_eq!(plain.token_history().unwrap(), Vec::<i32>::new());
+    assert_eq!(plain.signal_history().unwrap(), Vec::<TokenSignal>::new());
+    assert_eq!(plain.pending_logprobs_count(), 0);
+
+    assert_eq!(SessionState::from_borrowed_prefix(-1).unwrap_err(), SessionStateError::NegativePosition);
+    assert_eq!(SessionState::from_borrowed_prefix(i32::MIN).unwrap_err(), SessionStateError::NegativePosition);
+
+    let zero_borrowed = SessionState::from_borrowed_prefix(0).unwrap();
+    assert_eq!(zero_borrowed.position(), 0);
+    assert!(zero_borrowed.has_borrowed_prefix());
+    assert_eq!(zero_borrowed.borrowed_prefix_tokens(), Some(0));
+
+    let borrowed = SessionState::from_borrowed_prefix(3).unwrap();
+    assert_eq!(borrowed.position(), 3);
+    assert!(borrowed.has_borrowed_prefix());
+    assert_eq!(borrowed.borrowed_prefix_tokens(), Some(3));
+}
+
+#[test]
+fn session_state_record_trim_overflow_and_history_mismatch() {
+    let mut state = SessionState::new().unwrap();
+    state.record_decoded_tokens(&[]).unwrap();
+    state.record_decoded_tokens(&[10, 20, 30, 40]).unwrap();
+    assert_eq!(state.position(), 4);
+    assert_eq!(state.token_history().unwrap(), vec![10, 20, 30, 40]);
+
+    for i in 1..=4 {
+        state
+            .record_token_signal(TokenSignal {
+                entropy: i as f32,
+                top_logprob: -0.2,
+                second_logprob: -1.5,
+                margin: 1.3,
+                top_token: i,
+                second_token: i + 10,
+            })
+            .unwrap();
+    }
+    state.record_token_logprobs(&TokenLogprobs { token: Token(40), logprob: -0.4, top: Vec::new() }).unwrap();
+    assert_eq!(state.pending_logprobs_count(), 1);
+
+    assert_eq!(state.trim(-1).unwrap_err(), SessionStateError::NegativePosition);
+    assert_eq!(state.trim(5).unwrap_err(), SessionStateError::PositionExceedsHistory);
+    assert_eq!(state.position(), 4);
+
+    // Trimming to current position preserves pending logprobs and histories.
+    state.trim(4).unwrap();
+    assert_eq!(state.pending_logprobs_count(), 1);
+
+    // Trimming strictly backwards truncates histories and clears pending logprobs.
+    state.trim(2).unwrap();
+    assert_eq!(state.position(), 2);
+    assert_eq!(state.token_history().unwrap(), vec![10, 20]);
+    let sigs = state.signal_history().unwrap();
+    assert_eq!(sigs.len(), 2);
+    assert_eq!(sigs[0].top_token, 1);
+    assert_eq!(sigs[1].top_token, 2);
+    assert_eq!(state.pending_logprobs_count(), 0);
+
+    // set_position rejects negatives and truncates when shrinking.
+    assert_eq!(state.set_position(-1).unwrap_err(), SessionStateError::NegativePosition);
+    state.set_position(1).unwrap();
+    assert_eq!(state.position(), 1);
+    assert_eq!(state.token_history().unwrap(), vec![10]);
+    assert_eq!(state.signal_history().unwrap().len(), 1);
+
+    // restore_token_history enforces exact length match with position.
+    assert_eq!(state.restore_token_history(&[1, 2]).unwrap_err(), SessionStateError::HistoryLengthMismatch);
+    state.restore_token_history(&[99]).unwrap();
+    assert_eq!(state.token_history().unwrap(), vec![99]);
+
+    // restore_prefix replaces position and history and clears signals/logprobs.
+    state.restore_prefix(&[100, 200, 300]).unwrap();
+    assert_eq!(state.position(), 3);
+    assert_eq!(state.token_history().unwrap(), vec![100, 200, 300]);
+    assert!(state.signal_history().unwrap().is_empty());
+    assert_eq!(state.pending_logprobs_count(), 0);
+
+    // mark_reset_required blocks further decoded token recording until reset.
+    state.mark_reset_required();
+    assert!(state.reset_required());
+    assert_eq!(state.record_decoded_tokens(&[400]).unwrap_err(), SessionStateError::ResetRequired);
+    assert_eq!(state.position(), 3);
+
+    // Position overflow near i32::MAX is rejected without mutating state.
+    let mut near_max = SessionState::from_borrowed_prefix(i32::MAX - 1).unwrap();
+    assert_eq!(near_max.record_decoded_tokens(&[1, 2]).unwrap_err(), SessionStateError::PositionOverflow);
+    assert_eq!(near_max.position(), i32::MAX - 1);
+    assert!(near_max.token_history().unwrap().is_empty());
+    near_max.record_decoded_tokens(&[7]).unwrap();
+    assert_eq!(near_max.position(), i32::MAX);
+    assert_eq!(near_max.record_decoded_tokens(&[8]).unwrap_err(), SessionStateError::PositionOverflow);
+}
+
+#[test]
+fn session_state_logprobs_fifo_rollbacks_reset_and_non_chat_clear() {
+    let mut state = SessionState::from_borrowed_prefix(2).unwrap();
+    state.restore_token_history(&[5, 6]).unwrap();
+    state.record_decoded_tokens(&[7, 8]).unwrap();
+    state
+        .record_token_signal(TokenSignal {
+            entropy: 1.0,
+            top_logprob: -0.1,
+            second_logprob: -2.0,
+            margin: 1.9,
+            top_token: 7,
+            second_token: 9,
+        })
+        .unwrap();
+
+    let too_many_top = TokenLogprobs {
+        token: Token(7),
+        logprob: -0.1,
+        top: (0..=MAX_TOP_LOGPROBS as i32).map(|id| TokenLogprob { token: Token(id), logprob: -0.5 }).collect(),
+    };
+    assert_eq!(state.record_token_logprobs(&too_many_top).unwrap_err(), SessionStateError::TopCountTooLarge);
+    assert_eq!(state.pending_logprobs_count(), 0);
+
+    let first = TokenLogprobs {
+        token: Token(7),
+        logprob: -0.25,
+        top: vec![TokenLogprob { token: Token(7), logprob: -0.25 }, TokenLogprob { token: Token(9), logprob: -1.5 }],
+    };
+    let second = TokenLogprobs { token: Token(8), logprob: -0.5, top: Vec::new() };
+    let third = TokenLogprobs { token: Token(9), logprob: -0.75, top: Vec::new() };
+    state.record_token_logprobs(&first).unwrap();
+    state.record_token_logprobs(&second).unwrap();
+    state.record_token_logprobs(&third).unwrap();
+    assert_eq!(state.pending_logprobs_count(), 3);
+
+    assert!(state.take_token_logprobs(0).unwrap().is_empty());
+    assert_eq!(state.take_token_logprobs(2).unwrap(), vec![first, second]);
+    assert_eq!(state.pending_logprobs_count(), 1);
+    assert_eq!(state.take_token_logprobs(8).unwrap(), vec![third]);
+    assert_eq!(state.pending_logprobs_count(), 0);
+
+    state.record_verify_in_place();
+    state.record_verify_checkpointed();
+    state.record_verify_checkpointed();
+    assert_eq!(state.verify_rollbacks(), VerifyRollbackCounts { in_place: 1, checkpointed: 2 });
+
+    // Re-queue one entry and mark reset required before verifying reset().
+    state.record_token_logprobs(&TokenLogprobs { token: Token(11), logprob: -0.1, top: Vec::new() }).unwrap();
+    state.mark_reset_required();
+    state.reset();
+    assert_eq!(state.position(), 2);
+    assert_eq!(state.borrowed_prefix_tokens(), Some(2));
+    assert_eq!(state.token_history().unwrap(), vec![5, 6]);
+    assert!(state.signal_history().unwrap().is_empty());
+    assert_eq!(state.pending_logprobs_count(), 0);
+    assert!(!state.reset_required());
+    assert_eq!(state.verify_rollbacks(), VerifyRollbackCounts { in_place: 0, checkpointed: 0 });
+
+    // Non-chat workload clear resets position/histories while keeping borrowed_prefix_tokens and verify_rollbacks.
+    state.record_decoded_tokens(&[12]).unwrap();
+    state.record_verify_in_place();
+    state.clear_for_non_chat_workload();
+    assert_eq!(state.position(), 0);
+    assert_eq!(state.borrowed_prefix_tokens(), Some(2));
+    assert!(state.token_history().unwrap().is_empty());
+    assert_eq!(state.verify_rollbacks(), VerifyRollbackCounts { in_place: 1, checkpointed: 0 });
+
+    // SessionState is Send and usable after moving to another thread.
+    let moved_pos = std::thread::scope(|scope| {
+        scope
+            .spawn(|| {
+                state.record_decoded_tokens(&[42]).unwrap();
+                state.position()
+            })
+            .join()
+            .unwrap()
+    });
+    assert_eq!(moved_pos, 1);
 }

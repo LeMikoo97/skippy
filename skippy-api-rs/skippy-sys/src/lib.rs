@@ -479,11 +479,12 @@ pub mod ffi {
         error: String,
     }
 
-    /// `skippy::LogprobError` plus `Ok`, `AllocationFailed`, and `InternalError`.
+    /// `skippy::LogprobError` plus `Ok`, `Unsupported`, `AllocationFailed`, and `InternalError`.
     #[repr(u8)]
     #[derive(Debug, Hash)]
     enum LogprobStatus {
         Ok,
+        Unsupported,
         EmptyLogits,
         TokenOutOfRange,
         TopCountTooLarge,
@@ -995,6 +996,70 @@ pub mod ffi {
         error: String,
     }
 
+    // --- Context Logprobs & SessionState ---
+
+    /// `skippy::SessionStateError` plus `Ok`, `TopCountTooLarge`, `OutOfMemory`, and `InternalError`.
+    #[repr(u8)]
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+    enum SessionStateStatus {
+        Ok,
+        NegativePosition,
+        PositionOverflow,
+        PositionExceedsHistory,
+        HistoryLengthMismatch,
+        ResetRequired,
+        TopCountTooLarge,
+        OutOfMemory,
+        InternalError,
+    }
+
+    #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+    struct SessionVerifyRollbackCounts {
+        in_place: u64,
+        checkpointed: u64,
+    }
+
+    #[derive(Debug, Clone)]
+    struct SessionTokenLogprobsRecord {
+        token: i32,
+        logprob: f32,
+        top: Vec<TokenLogprobEntry>,
+    }
+
+    struct SessionStateCreateResult {
+        status: SessionStateStatus,
+        /// Null unless `status` is `Ok`.
+        state: UniquePtr<SessionStateHandle>,
+        error: String,
+    }
+
+    #[derive(Debug, Clone)]
+    struct SessionStateOpResult {
+        status: SessionStateStatus,
+        error: String,
+    }
+
+    #[derive(Debug, Clone)]
+    struct SessionTokenHistoryResult {
+        status: SessionStateStatus,
+        tokens: Vec<i32>,
+        error: String,
+    }
+
+    #[derive(Debug, Clone)]
+    struct SessionSignalsResult {
+        status: SessionStateStatus,
+        signals: Vec<TokenSignalRecord>,
+        error: String,
+    }
+
+    #[derive(Debug, Clone)]
+    struct SessionLogprobsBatchResult {
+        status: SessionStateStatus,
+        entries: Vec<SessionTokenLogprobsRecord>,
+        error: String,
+    }
+
     unsafe extern "C++" {
         include!("skippy-sys/cpp/bridge.h");
 
@@ -1372,6 +1437,60 @@ pub mod ffi {
         fn drain_gpu_timings(self: &TraceCollectorHandle, max_records: usize) -> GpuTimingsResult;
         fn dropped_spans(self: &TraceCollectorHandle) -> u64;
         fn dropped_gpu_timings(self: &TraceCollectorHandle) -> u64;
+
+        // --- Context Logprobs & SessionState ---
+
+        /// Computes `log P(sampled_token)` and up to `top_logprobs` (0..=20)
+        /// alternatives from a borrowed native `llama_model*` and
+        /// `llama_context*` at `logits_index`.
+        ///
+        /// # Safety
+        ///
+        /// `model` and `ctx` must either be null or point to valid native
+        /// objects for the duration of the call.
+        #[allow(clippy::missing_safety_doc)]
+        unsafe fn compute_context_token_logprobs(
+            model: *const BorrowedLlamaModel,
+            ctx: *mut BorrowedLlamaContext,
+            logits_index: i32,
+            sampled_token: i32,
+            top_logprobs: u32,
+        ) -> TokenLogprobsResult;
+
+        /// Pure-core session state machine (`skippy::SessionState`), available in
+        /// `SKIPPY_SYS_CORE_ONLY` builds as well.
+        type SessionStateHandle;
+
+        fn new_session_state() -> SessionStateCreateResult;
+        fn session_state_from_borrowed_prefix(prefix_tokens: i32) -> SessionStateCreateResult;
+
+        fn position(self: &SessionStateHandle) -> i32;
+        fn has_borrowed_prefix(self: &SessionStateHandle) -> bool;
+        fn borrowed_prefix_tokens(self: &SessionStateHandle) -> i32;
+        fn reset_required(self: &SessionStateHandle) -> bool;
+        fn verify_rollbacks(self: &SessionStateHandle) -> SessionVerifyRollbackCounts;
+        fn token_history(self: &SessionStateHandle) -> SessionTokenHistoryResult;
+        fn signal_history(self: &SessionStateHandle) -> SessionSignalsResult;
+        fn pending_logprobs_count(self: &SessionStateHandle) -> usize;
+
+        fn record_decoded_tokens(self: Pin<&mut SessionStateHandle>, tokens: &[i32]) -> SessionStateOpResult;
+        fn record_token_signal(self: Pin<&mut SessionStateHandle>, signal: TokenSignalRecord) -> SessionStateOpResult;
+        fn record_token_logprobs(
+            self: Pin<&mut SessionStateHandle>,
+            sampled_token: i32,
+            logprob: f32,
+            top: &[TokenLogprobEntry],
+        ) -> SessionStateOpResult;
+        fn take_token_logprobs(self: Pin<&mut SessionStateHandle>, max_count: usize) -> SessionLogprobsBatchResult;
+        fn record_verify_in_place(self: Pin<&mut SessionStateHandle>);
+        fn record_verify_checkpointed(self: Pin<&mut SessionStateHandle>);
+        fn mark_reset_required(self: Pin<&mut SessionStateHandle>);
+        fn trim(self: Pin<&mut SessionStateHandle>, target: i32) -> SessionStateOpResult;
+        fn set_position(self: Pin<&mut SessionStateHandle>, target: i32) -> SessionStateOpResult;
+        fn restore_prefix(self: Pin<&mut SessionStateHandle>, prefix_tokens: &[i32]) -> SessionStateOpResult;
+        fn restore_token_history(self: Pin<&mut SessionStateHandle>, tokens: &[i32]) -> SessionStateOpResult;
+        fn reset(self: Pin<&mut SessionStateHandle>);
+        fn clear_for_non_chat_workload(self: Pin<&mut SessionStateHandle>);
     }
 
     // The cancellation poll `transcribe` calls back into. cxx turns the one
@@ -1416,6 +1535,10 @@ unsafe impl Send for ffi::LayaModel {}
 // share `&TraceCollectorHandle` across threads.
 unsafe impl Send for ffi::TraceCollectorHandle {}
 unsafe impl Sync for ffi::TraceCollectorHandle {}
+
+// `skippy::SessionState` declares itself *not thread-affine; serialise calls*
+// (may move across threads; caller serialises mutating vs read calls via Rust borrows).
+unsafe impl Send for ffi::SessionStateHandle {}
 
 /// The caller's cancellation poll, borrowed for one `transcribe` call. C++
 /// reaches the closure only through `asr_abort_poll`.

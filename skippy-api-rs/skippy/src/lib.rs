@@ -35,6 +35,8 @@ pub const MAX_TOP_LOGPROBS: u32 = 20;
 /// Why a logits row yielded no log probabilities.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, thiserror::Error)]
 pub enum LogprobError {
+    #[error("native logprobs support is unavailable in this build")]
+    Unsupported,
     #[error("logits row is empty")]
     EmptyLogits,
     #[error("sampled token is out of range")]
@@ -75,7 +77,11 @@ pub fn compute_token_logprobs(
 ) -> Result<TokenLogprobs, LogprobError> {
     let result = sys::compute_token_logprobs(logits, sampled_token.0, top_logprobs);
     logprob_result(result.status)?;
-    Ok(TokenLogprobs {
+    Ok(token_logprobs_from_sys(result))
+}
+
+fn token_logprobs_from_sys(result: sys::TokenLogprobsResult) -> TokenLogprobs {
+    TokenLogprobs {
         token: Token(result.token),
         logprob: result.logprob,
         top: result
@@ -83,13 +89,14 @@ pub fn compute_token_logprobs(
             .into_iter()
             .map(|entry| TokenLogprob { token: Token(entry.token), logprob: entry.logprob })
             .collect(),
-    })
+    }
 }
 
 fn logprob_result(status: sys::LogprobStatus) -> Result<(), LogprobError> {
     use sys::LogprobStatus as S;
     Err(match status {
         S::Ok => return Ok(()),
+        S::Unsupported => LogprobError::Unsupported,
         S::EmptyLogits => LogprobError::EmptyLogits,
         S::TokenOutOfRange => LogprobError::TokenOutOfRange,
         S::TopCountTooLarge => LogprobError::TopCountTooLarge,
@@ -1260,6 +1267,8 @@ const _: fn() = || {
     fn assert_send_sync<T: Send + Sync>() {}
     // `NgramCache` is *not thread-affine; serialise calls*.
     assert_send::<NgramCache>();
+    // `SessionState` is *not thread-affine; serialise calls*.
+    assert_send::<SessionState>();
     // `ClefModel` owns one `llama_context`; *not thread-affine; serialise mutating calls*.
     assert_send::<ClefModel>();
     // The owner's thread model is immutable-after-construction (see `AsrModel`).
@@ -2628,6 +2637,248 @@ impl TraceCollector {
     }
 }
 
+// --- Context Logprobs & SessionState ---
+
+/// Computes `log P(sampled_token)` and up to `top_logprobs`
+/// (`0..=MAX_TOP_LOGPROBS`) alternatives from row `logits_index` of a borrowed
+/// native `llama_context*` using `model`'s vocabulary size.
+///
+/// # Safety
+///
+/// `model` must either be null (returning `Err(LogprobError::EmptyLogits)` in
+/// native builds or `Err(LogprobError::Unsupported)` in core-only builds) or
+/// point to a valid `llama_model`, and `ctx` must either be null or point to a
+/// valid `llama_context` for the duration of the call.
+pub unsafe fn compute_context_token_logprobs(
+    model: *const std::ffi::c_void,
+    ctx: *mut std::ffi::c_void,
+    logits_index: i32,
+    sampled_token: Token,
+    top_logprobs: u32,
+) -> Result<TokenLogprobs, LogprobError> {
+    // SAFETY: Caller guarantees `model` and `ctx` are either null or valid native objects.
+    let result = unsafe {
+        sys::compute_context_token_logprobs(
+            model.cast::<sys::BorrowedLlamaModel>(),
+            ctx.cast::<sys::BorrowedLlamaContext>(),
+            logits_index,
+            sampled_token.0,
+            top_logprobs,
+        )
+    };
+    logprob_result(result.status)?;
+    Ok(token_logprobs_from_sys(result))
+}
+
+/// Why a [`SessionState`] operation was rejected or failed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, thiserror::Error)]
+pub enum SessionStateError {
+    #[error("session position must be non-negative")]
+    NegativePosition,
+    #[error("session position exceeds i32::MAX")]
+    PositionOverflow,
+    #[error("trim target position exceeds current session position")]
+    PositionExceedsHistory,
+    #[error("restored token history length does not match session position")]
+    HistoryLengthMismatch,
+    #[error("session requires reset before recording additional decoded tokens")]
+    ResetRequired,
+    #[error("requested top_logprobs exceeds maximum ({MAX_TOP_LOGPROBS})")]
+    TopCountTooLarge,
+    #[error("session state allocation failed")]
+    OutOfMemory,
+    #[error("session state operation failed unexpectedly")]
+    Internal,
+}
+
+/// Counts of speculative verify windows held in place vs restored via host checkpoint.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub struct VerifyRollbackCounts {
+    pub in_place: u64,
+    pub checkpointed: u64,
+}
+
+fn session_state_result(status: sys::SessionStateStatus) -> Result<(), SessionStateError> {
+    use sys::SessionStateStatus as S;
+    Err(match status {
+        S::Ok => return Ok(()),
+        S::NegativePosition => SessionStateError::NegativePosition,
+        S::PositionOverflow => SessionStateError::PositionOverflow,
+        S::PositionExceedsHistory => SessionStateError::PositionExceedsHistory,
+        S::HistoryLengthMismatch => SessionStateError::HistoryLengthMismatch,
+        S::ResetRequired => SessionStateError::ResetRequired,
+        S::TopCountTooLarge => SessionStateError::TopCountTooLarge,
+        S::OutOfMemory => SessionStateError::OutOfMemory,
+        _ => SessionStateError::Internal,
+    })
+}
+
+/// Pure C++23 session state machine (`skippy::SessionState`), available in
+/// `SKIPPY_SYS_CORE_ONLY` builds as well.
+///
+/// Not thread-affine: may move between threads (`Send`), while callers must
+/// serialise calls (`!Sync`).
+pub struct SessionState {
+    handle: UniquePtr<sys::SessionStateHandle>,
+}
+
+impl std::fmt::Debug for SessionState {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("SessionState")
+            .field("position", &self.position())
+            .field("reset_required", &self.reset_required())
+            .finish_non_exhaustive()
+    }
+}
+
+impl SessionState {
+    pub fn new() -> Result<Self, SessionStateError> {
+        let result = sys::new_session_state();
+        session_state_result(result.status)?;
+        let handle = result.state;
+        if handle.is_null() {
+            return Err(SessionStateError::OutOfMemory);
+        }
+        Ok(Self { handle })
+    }
+
+    pub fn from_borrowed_prefix(prefix_tokens: i32) -> Result<Self, SessionStateError> {
+        let result = sys::session_state_from_borrowed_prefix(prefix_tokens);
+        session_state_result(result.status)?;
+        let handle = result.state;
+        if handle.is_null() {
+            return Err(SessionStateError::OutOfMemory);
+        }
+        Ok(Self { handle })
+    }
+
+    #[must_use]
+    pub fn position(&self) -> i32 {
+        self.handle().position()
+    }
+
+    #[must_use]
+    pub fn has_borrowed_prefix(&self) -> bool {
+        self.handle().has_borrowed_prefix()
+    }
+
+    #[must_use]
+    pub fn borrowed_prefix_tokens(&self) -> Option<i32> {
+        self.has_borrowed_prefix().then(|| self.handle().borrowed_prefix_tokens())
+    }
+
+    #[must_use]
+    pub fn reset_required(&self) -> bool {
+        self.handle().reset_required()
+    }
+
+    #[must_use]
+    pub fn verify_rollbacks(&self) -> VerifyRollbackCounts {
+        let counts = self.handle().verify_rollbacks();
+        VerifyRollbackCounts { in_place: counts.in_place, checkpointed: counts.checkpointed }
+    }
+
+    pub fn token_history(&self) -> Result<Vec<i32>, SessionStateError> {
+        let result = self.handle().token_history();
+        session_state_result(result.status)?;
+        Ok(result.tokens)
+    }
+
+    pub fn signal_history(&self) -> Result<Vec<TokenSignal>, SessionStateError> {
+        let result = self.handle().signal_history();
+        session_state_result(result.status)?;
+        Ok(result.signals.into_iter().map(token_signal_from_sys).collect())
+    }
+
+    #[must_use]
+    pub fn pending_logprobs_count(&self) -> usize {
+        self.handle().pending_logprobs_count()
+    }
+
+    pub fn record_decoded_tokens(&mut self, tokens: &[i32]) -> Result<(), SessionStateError> {
+        let result = self.handle.pin_mut().record_decoded_tokens(tokens);
+        session_state_result(result.status)
+    }
+
+    pub fn record_token_signal(&mut self, signal: TokenSignal) -> Result<(), SessionStateError> {
+        let result = self.handle.pin_mut().record_token_signal(token_signal_to_sys(&signal));
+        session_state_result(result.status)
+    }
+
+    pub fn record_token_logprobs(&mut self, entry: &TokenLogprobs) -> Result<(), SessionStateError> {
+        let top: Vec<sys::TokenLogprobEntry> = entry
+            .top
+            .iter()
+            .map(|item| sys::TokenLogprobEntry { token: item.token.0, logprob: item.logprob })
+            .collect();
+        let result = self.handle.pin_mut().record_token_logprobs(entry.token.0, entry.logprob, &top);
+        session_state_result(result.status)
+    }
+
+    pub fn take_token_logprobs(&mut self, max_count: usize) -> Result<Vec<TokenLogprobs>, SessionStateError> {
+        let result = self.handle.pin_mut().take_token_logprobs(max_count);
+        session_state_result(result.status)?;
+        Ok(result
+            .entries
+            .into_iter()
+            .map(|record| TokenLogprobs {
+                token: Token(record.token),
+                logprob: record.logprob,
+                top: record
+                    .top
+                    .into_iter()
+                    .map(|item| TokenLogprob { token: Token(item.token), logprob: item.logprob })
+                    .collect(),
+            })
+            .collect())
+    }
+
+    pub fn record_verify_in_place(&mut self) {
+        self.handle.pin_mut().record_verify_in_place();
+    }
+
+    pub fn record_verify_checkpointed(&mut self) {
+        self.handle.pin_mut().record_verify_checkpointed();
+    }
+
+    pub fn mark_reset_required(&mut self) {
+        self.handle.pin_mut().mark_reset_required();
+    }
+
+    pub fn trim(&mut self, target: i32) -> Result<(), SessionStateError> {
+        let result = self.handle.pin_mut().trim(target);
+        session_state_result(result.status)
+    }
+
+    pub fn set_position(&mut self, target: i32) -> Result<(), SessionStateError> {
+        let result = self.handle.pin_mut().set_position(target);
+        session_state_result(result.status)
+    }
+
+    pub fn restore_prefix(&mut self, prefix_tokens: &[i32]) -> Result<(), SessionStateError> {
+        let result = self.handle.pin_mut().restore_prefix(prefix_tokens);
+        session_state_result(result.status)
+    }
+
+    pub fn restore_token_history(&mut self, tokens: &[i32]) -> Result<(), SessionStateError> {
+        let result = self.handle.pin_mut().restore_token_history(tokens);
+        session_state_result(result.status)
+    }
+
+    pub fn reset(&mut self) {
+        self.handle.pin_mut().reset();
+    }
+
+    pub fn clear_for_non_chat_workload(&mut self) {
+        self.handle.pin_mut().clear_for_non_chat_workload();
+    }
+
+    fn handle(&self) -> &sys::SessionStateHandle {
+        self.handle.as_ref().expect("a SessionState always holds its handle")
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2813,6 +3064,43 @@ mod tests {
         assert_eq!(signal_result(sys::SignalStatus::EmptyHistory), Err(SignalError::EmptyHistory));
         assert_eq!(signal_result(sys::SignalStatus::AllocationFailed), Err(SignalError::AllocationFailed));
         assert_eq!(signal_result(sys::SignalStatus { repr: 200 }), Err(SignalError::Internal));
+    }
+
+    #[test]
+    fn logprob_and_session_state_status_mappings_are_total() {
+        assert_eq!(logprob_result(sys::LogprobStatus::Ok), Ok(()));
+        assert_eq!(logprob_result(sys::LogprobStatus::Unsupported), Err(LogprobError::Unsupported));
+        assert_eq!(logprob_result(sys::LogprobStatus::EmptyLogits), Err(LogprobError::EmptyLogits));
+        assert_eq!(logprob_result(sys::LogprobStatus::TokenOutOfRange), Err(LogprobError::TokenOutOfRange));
+        assert_eq!(logprob_result(sys::LogprobStatus::TopCountTooLarge), Err(LogprobError::TopCountTooLarge));
+        assert_eq!(logprob_result(sys::LogprobStatus::NonFiniteLogits), Err(LogprobError::NonFiniteLogits));
+        assert_eq!(logprob_result(sys::LogprobStatus::AllocationFailed), Err(LogprobError::AllocationFailed));
+        assert_eq!(logprob_result(sys::LogprobStatus { repr: 200 }), Err(LogprobError::Internal));
+
+        assert_eq!(session_state_result(sys::SessionStateStatus::Ok), Ok(()));
+        assert_eq!(
+            session_state_result(sys::SessionStateStatus::NegativePosition),
+            Err(SessionStateError::NegativePosition)
+        );
+        assert_eq!(
+            session_state_result(sys::SessionStateStatus::PositionOverflow),
+            Err(SessionStateError::PositionOverflow)
+        );
+        assert_eq!(
+            session_state_result(sys::SessionStateStatus::PositionExceedsHistory),
+            Err(SessionStateError::PositionExceedsHistory)
+        );
+        assert_eq!(
+            session_state_result(sys::SessionStateStatus::HistoryLengthMismatch),
+            Err(SessionStateError::HistoryLengthMismatch)
+        );
+        assert_eq!(session_state_result(sys::SessionStateStatus::ResetRequired), Err(SessionStateError::ResetRequired));
+        assert_eq!(
+            session_state_result(sys::SessionStateStatus::TopCountTooLarge),
+            Err(SessionStateError::TopCountTooLarge)
+        );
+        assert_eq!(session_state_result(sys::SessionStateStatus::OutOfMemory), Err(SessionStateError::OutOfMemory));
+        assert_eq!(session_state_result(sys::SessionStateStatus { repr: 200 }), Err(SessionStateError::Internal));
     }
 
     #[test]
