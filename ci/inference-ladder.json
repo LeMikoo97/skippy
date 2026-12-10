@@ -56,6 +56,13 @@
       "architecture": "qwen4-preview",
       "pr": true,
       "split": true
+    },
+    {
+      "id": "inkling2-mini",
+      "model": "thinkingmachines/Inkling-2-Mini",
+      "architecture": "inkling-loop-moe",
+      "pr": true,
+      "split": false
     }
   ]
 }

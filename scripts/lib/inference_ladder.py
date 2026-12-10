@@ -29,8 +29,8 @@ def plan(profile, sha):
         key, name, architecture = model["id"], model["model"], model["architecture"]
         if (
             not isinstance(key, str) or not re.fullmatch(r"[a-z0-9-]+", key) or key in ids
-            or not isinstance(name, str) or not name.startswith("Qwen/") or name in names
-            or architecture not in {"hybrid-dense", "full-attention-moe", "hybrid-moe", "qwen4-preview"}
+            or not isinstance(name, str) or not name.startswith(("Qwen/", "thinkingmachines/")) or name in names
+            or architecture not in {"hybrid-dense", "full-attention-moe", "hybrid-moe", "qwen4-preview", "inkling-loop-moe"}
             or type(model["pr"]) is not bool or type(model["split"]) is not bool
         ):
             raise ValueError(f"invalid or duplicate inference model: {key}")

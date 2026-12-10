@@ -21,8 +21,8 @@ class LadderTests(unittest.TestCase):
     def test_short_profile(self):
         plan = inference_ladder.plan("pr", self.sha)
         rows = plan["rows"]
-        self.assertEqual(len(rows), 7)
-        self.assertEqual(len({row["architecture"] for row in rows}), 4)
+        self.assertEqual(len(rows), 8)
+        self.assertEqual(len({row["architecture"] for row in rows}), 5)
         self.assertEqual(sum(row["mode"] == "split" for row in rows), 3)
         self.assertNotIn("qwen35-4b-split", {row["id"] for row in rows})
         self.assertEqual(plan["performance_claim"], "smoke-only")
@@ -35,7 +35,7 @@ class LadderTests(unittest.TestCase):
         nightly = inference_ladder.plan("nightly", self.sha)["rows"]
         release = inference_ladder.plan("release", self.sha)["rows"]
         self.assertEqual(nightly, release)
-        self.assertEqual(len({row["id"] for row in release}), 12)
+        self.assertEqual(len({row["id"] for row in release}), 13)
         self.assertEqual({row["id"] for row in release if row["mode"] == "split"}, {
             "qwen38-27b-split", "qwen3-coder-30b-a3b-split",
             "qwen36-35b-a3b-split", "qwen38-flash-next-split",

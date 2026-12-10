@@ -483,5 +483,27 @@
       "tokenizer_config.json"
     ],
     "trained_context": 1048576
+  },
+  "inkling2-mini": {
+    "repo": "unsloth/Inkling-2-Mini-GGUF",
+    "revision": "8078d149286eec7193795413b9e0643da6d11fa1",
+    "files": [
+      {
+        "path": "Inkling-2-Mini-UD-Q4_K_XL.gguf",
+        "sha256": "e64276656f072e9b2197a61723667cbdb71da66a716ffd966e572c21088f3cd3",
+        "size": 17629760736
+      }
+    ],
+    "tokenizer_repo": "thinkingmachines/Inkling-2-Mini",
+    "tokenizer_revision": "fcd43a4241eb71e9f56f5f4d4bb125438cc613d9",
+    "layers": 24,
+    "activation_width": 2304,
+    "tokenizer_files": [
+      "chat_template.jinja",
+      "config.json",
+      "tokenizer.json",
+      "tokenizer_config.json"
+    ],
+    "trained_context": 1048576
   }
 }
