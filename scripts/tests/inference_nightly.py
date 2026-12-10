@@ -117,11 +117,11 @@ class NightlyTests(unittest.TestCase):
     def test_matrix_preserves_existing_profiles_and_uses_pr_smoke(self):
         ordinary = matrix("nightly", SOURCE)
         both = matrix("nightly", SOURCE, include_smoke=True)
-        self.assertEqual(both[:12], ordinary)
-        self.assertEqual(len(both), 19)
-        self.assertEqual(len({row["id"] for row in both}), 19)
+        self.assertEqual(both[:len(ordinary)], ordinary)
+        self.assertEqual(len(both), len(ordinary) + len(matrix("pr", SOURCE)))
+        self.assertEqual(len({row["id"] for row in both}), len(both))
         self.assertEqual(
-            [{**row, "id": row["configuration"]} for row in both[12:]], matrix("pr", SOURCE),
+            [{**row, "id": row["configuration"]} for row in both[len(ordinary):]], matrix("pr", SOURCE),
         )
         with self.assertRaises(ValueError):
             matrix("release", SOURCE, include_smoke=True)
@@ -192,7 +192,7 @@ class NightlyTests(unittest.TestCase):
                          if config["id"] == "qwen3-coder-30b-a3b-split" and config["workload"] == "DGX Spark warm probe v2")
             self.assertEqual(split["outcome"], "passed")
             self.assertEqual(report["outcome"], "failed")
-            self.assertEqual(len(report["configurations"]), 19)
+            self.assertEqual(len(report["configurations"]), 21)
             wrong_source = nightly_run(root, "b" * 40, "23", "1", report["started_at"], True)
             self.assertTrue(all(config["outcome"] != "passed" for config in wrong_source["configurations"]))
 
