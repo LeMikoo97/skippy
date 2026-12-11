@@ -223,13 +223,11 @@ impl StageSession {
         let mut context_ids = Vec::with_capacity(requests.len());
         let mut model_ids = Vec::with_capacity(requests.len());
         let mut parsed_inputs = Vec::with_capacity(requests.len());
-        let mut token_vecs = Vec::with_capacity(requests.len());
-        let mut readout_token_vecs = Vec::with_capacity(requests.len());
         let mut score_outputs = selections
             .iter()
             .map(|tokens| vec![f32::NAN; tokens.len()])
             .collect::<Vec<_>>();
-        for (idx, request) in requests.iter().enumerate() {
+        for request in requests.iter() {
             seq_ids.push(request.session.native_sequence_id()?);
             session_ids.push(request.session.session_handle_id());
             let lane_ctx = request.session.llama_context_ptr()?;
@@ -244,28 +242,11 @@ impl StageSession {
                     })
                     .transpose()?,
             );
-            token_vecs.push(
-                request
-                    .token_ids
-                    .iter()
-                    .copied()
-                    .map(skippy::Token)
-                    .collect::<Vec<_>>(),
-            );
-            let selected = selections.get(idx).copied().unwrap_or(&[]);
-            readout_token_vecs.push(if selected.is_empty() {
-                None
-            } else {
-                Some(
-                    selected
-                        .iter()
-                        .copied()
-                        .map(skippy::Token)
-                        .collect::<Vec<_>>(),
-                )
-            });
         }
-        let mut scratch = skippy::NativeBatchScratch::new().map_err(execution_error)?;
+        let mut scratch = match requests[0].session.scratch.take() {
+            Some(scratch) => scratch,
+            None => skippy::NativeBatchScratch::new().map_err(execution_error)?,
+        };
         let mut items = Vec::with_capacity(requests.len());
         if !score_outputs.is_empty() {
             for (idx, (request, scores)) in requests
@@ -275,13 +256,16 @@ impl StageSession {
             {
                 let input_desc = parsed_inputs[idx].as_ref();
                 let input_payload = request.input.map_or(&[][..], |f| f.payload.as_slice());
-                let readout = readout_token_vecs[idx].as_deref().map(|token_ids| {
-                    skippy::BatchCausalReadout {
-                        token_ids,
-                        output_capacity: token_ids.len(),
+                let selected = selections.get(idx).copied().unwrap_or(&[]);
+                let readout = if selected.is_empty() {
+                    None
+                } else {
+                    Some(skippy::BatchCausalReadout {
+                        token_ids: skippy::Token::from_i32_slice(selected),
+                        output_capacity: selected.len(),
                         scores: scores.as_mut_slice(),
-                    }
-                });
+                    })
+                };
                 let sampler =
                     if request.sample_last && role.is_terminal_stage {
                         Some(request.session.sampler.as_mut().ok_or_else(|| {
@@ -295,7 +279,7 @@ impl StageSession {
                     context_id: context_ids[idx],
                     stage_model_id: model_ids[idx],
                     sequence_id: seq_ids[idx],
-                    tokens: &token_vecs[idx],
+                    tokens: skippy::Token::from_i32_slice(request.token_ids),
                     positions: request.positions,
                     sample_last: request.sample_last,
                     readout,
@@ -329,7 +313,7 @@ impl StageSession {
                     context_id: context_ids[idx],
                     stage_model_id: model_ids[idx],
                     sequence_id: seq_ids[idx],
-                    tokens: &token_vecs[idx],
+                    tokens: skippy::Token::from_i32_slice(request.token_ids),
                     positions: request.positions,
                     sample_last: request.sample_last,
                     readout: None,
@@ -347,10 +331,11 @@ impl StageSession {
                 });
             }
         }
-        let mut result =
-            unsafe { skippy::execute_batch_iteration(&target, &mut items, &mut scratch) }
-                .map_err(execution_error)?;
+        let exec_res =
+            unsafe { skippy::execute_batch_iteration(&target, &mut items, &mut scratch) };
         drop(items);
+        requests[0].session.scratch = Some(scratch);
+        let mut result = exec_res.map_err(execution_error)?;
         let sampled_indices = result.sampled_request_indices();
         let predicted_tokens: Vec<i32> = result.predicted_tokens().iter().map(|t| t.0).collect();
         let samples = collect_iteration_samples(

@@ -2,6 +2,7 @@
 #include "llama/model_inventory.h"
 #include "workload_profile.h"
 
+#include "llama/decode_checked.h"
 #include "llama/stage_planner.h"
 
 #include "batch.h"
@@ -74,6 +75,18 @@ std::optional<enum llama_pooling_type> parse_pooling(const char* value) noexcept
     case LLAMA_POOLING_TYPE_RANK: return static_cast<enum llama_pooling_type>(parsed);
     default: return std::nullopt;
     }
+}
+
+std::optional<NativePooling> native_pooling_of(enum llama_pooling_type pooling) noexcept {
+    switch (pooling) {
+    case LLAMA_POOLING_TYPE_UNSPECIFIED: return NativePooling::Unspecified;
+    case LLAMA_POOLING_TYPE_NONE: return NativePooling::None;
+    case LLAMA_POOLING_TYPE_MEAN: return NativePooling::Mean;
+    case LLAMA_POOLING_TYPE_CLS: return NativePooling::Cls;
+    case LLAMA_POOLING_TYPE_LAST: return NativePooling::Last;
+    case LLAMA_POOLING_TYPE_RANK: return NativePooling::Rank;
+    }
+    return std::nullopt;
 }
 
 // The pooling a GGUF declares for itself. Read from metadata rather than from a
@@ -347,6 +360,13 @@ LlamaSession::score_many(std::span<const std::span<const Token>> inputs) {
 
 std::expected<void, std::string> LlamaSession::run_pass(Pass pass) {
     try {
+        if (pass == Pass::Decode) {
+            if (const auto decoded = decode_checked(context_.get(), *batch_);
+                !decoded.has_value()) {
+                return std::unexpected(std::string{describe_decode_status(decoded.error())});
+            }
+            return {};
+        }
 #ifdef __clang__
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"
@@ -354,8 +374,7 @@ std::expected<void, std::string> LlamaSession::run_pass(Pass pass) {
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Wdeprecated-declarations"
 #endif
-        const int status = pass == Pass::Decode ? llama_decode(context_.get(), *batch_)
-                                                : llama_encode(context_.get(), *batch_);
+        const int status = llama_encode(context_.get(), *batch_);
 #ifdef __clang__
 #pragma clang diagnostic pop
 #elifdef __GNUC__
@@ -623,10 +642,14 @@ LlamaBackend::create_session(LlamaModel& model, const SessionConfig& config) {
         if (!context) return std::unexpected(RuntimeError::SessionCreationFailed);
     }
 
+    const auto resolved_pooling = native_pooling_of(llama_pooling_type(context.get()));
+    if (!resolved_pooling.has_value())
+        return std::unexpected(RuntimeError::UnsupportedConfiguration);
+
     const bool rerank_workload =
         classifier_workload || traits.declared_pooling == LLAMA_POOLING_TYPE_RANK;
     WorkloadProbe probe{
-        .pooling = static_cast<NativePooling>(llama_pooling_type(context.get())),
+        .pooling = *resolved_pooling,
         .has_encoder = model.has_encoder(),
         .has_decoder = model.has_decoder(),
         .embedding_dimensions = model.embedding_dimensions(),

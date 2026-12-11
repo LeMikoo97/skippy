@@ -241,7 +241,9 @@ impl ActivationBoundaryDesc {
         Ok(())
     }
 
-    pub(crate) fn from_skippy_boundary(desc: &skippy::ActivationBoundaryDescriptor) -> Result<Self> {
+    pub(crate) fn from_skippy_boundary(
+        desc: &skippy::ActivationBoundaryDescriptor,
+    ) -> Result<Self> {
         if desc.parts.is_empty() || desc.parts.len() > ACTIVATION_MAX_PARTS {
             bail!("activation boundary part count is invalid");
         }

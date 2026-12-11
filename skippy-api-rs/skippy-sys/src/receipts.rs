@@ -182,6 +182,126 @@ pub struct ReceiptStageInput {
     pub width: i64,
 }
 
+const _: () = {
+    use std::mem::{align_of, offset_of, size_of};
+
+    assert!(size_of::<ReceiptMemoryEvent>() == 20);
+    assert!(align_of::<ReceiptMemoryEvent>() == 4);
+    assert!(offset_of!(ReceiptMemoryEvent, op) == 0);
+    assert!(offset_of!(ReceiptMemoryEvent, seq) == 4);
+    assert!(offset_of!(ReceiptMemoryEvent, seq_dst) == 8);
+    assert!(offset_of!(ReceiptMemoryEvent, p0) == 12);
+    assert!(offset_of!(ReceiptMemoryEvent, p1) == 16);
+
+    assert!(size_of::<ReceiptStageInput>() == 16);
+    assert!(align_of::<ReceiptStageInput>() == 8);
+    assert!(offset_of!(ReceiptStageInput, ggml_type) == 0);
+    assert!(offset_of!(ReceiptStageInput, width) == 8);
+
+    assert!(size_of::<ReceiptTensor>() == 72);
+    assert!(align_of::<ReceiptTensor>() == 8);
+    assert!(offset_of!(ReceiptTensor, layer) == 0);
+    assert!(offset_of!(ReceiptTensor, kind) == 4);
+    assert!(offset_of!(ReceiptTensor, index) == 8);
+    assert!(offset_of!(ReceiptTensor, ggml_type) == 12);
+    assert!(offset_of!(ReceiptTensor, flags) == 16);
+    assert!(offset_of!(ReceiptTensor, len) == 24);
+    assert!(offset_of!(ReceiptTensor, row_bytes) == 32);
+    assert!(offset_of!(ReceiptTensor, n_cols) == 40);
+    assert!(offset_of!(ReceiptTensor, values) == 48);
+    assert!(offset_of!(ReceiptTensor, name) == 56);
+    assert!(offset_of!(ReceiptTensor, digests) == 64);
+
+    assert!(size_of::<ReceiptGlueValue>() == 32);
+    assert!(align_of::<ReceiptGlueValue>() == 8);
+    assert!(offset_of!(ReceiptGlueValue, kind) == 0);
+    assert!(offset_of!(ReceiptGlueValue, index) == 4);
+    assert!(offset_of!(ReceiptGlueValue, ggml_type) == 8);
+    assert!(offset_of!(ReceiptGlueValue, len) == 16);
+    assert!(offset_of!(ReceiptGlueValue, values) == 24);
+
+    assert!(size_of::<ReceiptGlueRequest>() == 48);
+    assert!(align_of::<ReceiptGlueRequest>() == 8);
+    assert!(offset_of!(ReceiptGlueRequest, layer) == 0);
+    assert!(offset_of!(ReceiptGlueRequest, n_cols) == 4);
+    assert!(offset_of!(ReceiptGlueRequest, pos) == 8);
+    assert!(offset_of!(ReceiptGlueRequest, residual) == 16);
+    assert!(offset_of!(ReceiptGlueRequest, residual_len) == 24);
+    assert!(offset_of!(ReceiptGlueRequest, n_values) == 32);
+    assert!(offset_of!(ReceiptGlueRequest, values) == 40);
+
+    assert!(size_of::<ReceiptAnchor>() == 48);
+    assert!(align_of::<ReceiptAnchor>() == 8);
+    assert!(offset_of!(ReceiptAnchor, step) == 0);
+    assert!(offset_of!(ReceiptAnchor, seq) == 8);
+    assert!(offset_of!(ReceiptAnchor, pos) == 12);
+    assert!(offset_of!(ReceiptAnchor, layer) == 16);
+    assert!(offset_of!(ReceiptAnchor, kind) == 20);
+    assert!(offset_of!(ReceiptAnchor, index) == 24);
+    assert!(offset_of!(ReceiptAnchor, len) == 32);
+    assert!(offset_of!(ReceiptAnchor, values) == 40);
+
+    assert!(size_of::<ReceiptAttention>() == 96);
+    assert!(align_of::<ReceiptAttention>() == 8);
+    assert!(offset_of!(ReceiptAttention, layer) == 0);
+    assert!(offset_of!(ReceiptAttention, error) == 8);
+    assert!(offset_of!(ReceiptAttention, q_input) == 16);
+    assert!(offset_of!(ReceiptAttention, k_store) == 20);
+    assert!(offset_of!(ReceiptAttention, v_store) == 24);
+    assert!(offset_of!(ReceiptAttention, output) == 28);
+    assert!(offset_of!(ReceiptAttention, n_head) == 32);
+    assert!(offset_of!(ReceiptAttention, n_head_kv) == 36);
+    assert!(offset_of!(ReceiptAttention, head_dim_k) == 40);
+    assert!(offset_of!(ReceiptAttention, head_dim_v) == 44);
+    assert!(offset_of!(ReceiptAttention, scale) == 48);
+    assert!(offset_of!(ReceiptAttention, softcap) == 52);
+    assert!(offset_of!(ReceiptAttention, window_kind) == 56);
+    assert!(offset_of!(ReceiptAttention, window) == 60);
+    assert!(offset_of!(ReceiptAttention, sinks) == 64);
+    assert!(offset_of!(ReceiptAttention, output_gate) == 72);
+    assert!(offset_of!(ReceiptAttention, output_rotation_n) == 76);
+    assert!(offset_of!(ReceiptAttention, output_rotation) == 80);
+    assert!(offset_of!(ReceiptAttention, q_rounding) == 88);
+
+    assert!(size_of::<ReceiptUbatch>() == 144);
+    assert!(align_of::<ReceiptUbatch>() == 8);
+    assert!(offset_of!(ReceiptUbatch, step) == 0);
+    assert!(offset_of!(ReceiptUbatch, n_tokens) == 8);
+    assert!(offset_of!(ReceiptUbatch, token) == 16);
+    assert!(offset_of!(ReceiptUbatch, seq) == 24);
+    assert!(offset_of!(ReceiptUbatch, pos) == 32);
+    assert!(offset_of!(ReceiptUbatch, output) == 40);
+    assert!(offset_of!(ReceiptUbatch, cell) == 48);
+    assert!(offset_of!(ReceiptUbatch, n_kv) == 56);
+    assert!(offset_of!(ReceiptUbatch, input) == 64);
+    assert!(offset_of!(ReceiptUbatch, input_row_bytes) == 72);
+    assert!(offset_of!(ReceiptUbatch, input_type) == 80);
+    assert!(offset_of!(ReceiptUbatch, n_tensors) == 88);
+    assert!(offset_of!(ReceiptUbatch, tensors) == 96);
+    assert!(offset_of!(ReceiptUbatch, error) == 104);
+    assert!(offset_of!(ReceiptUbatch, n_unchecked_weights) == 112);
+    assert!(offset_of!(ReceiptUbatch, unchecked_weights) == 120);
+    assert!(offset_of!(ReceiptUbatch, n_attention) == 128);
+    assert!(offset_of!(ReceiptUbatch, attention) == 136);
+
+    assert!(size_of::<ReceiptReplayStep>() == 88);
+    assert!(align_of::<ReceiptReplayStep>() == 8);
+    assert!(offset_of!(ReceiptReplayStep, kind) == 0);
+    assert!(offset_of!(ReceiptReplayStep, n_tokens) == 4);
+    assert!(offset_of!(ReceiptReplayStep, token) == 8);
+    assert!(offset_of!(ReceiptReplayStep, seq) == 16);
+    assert!(offset_of!(ReceiptReplayStep, pos) == 24);
+    assert!(offset_of!(ReceiptReplayStep, output) == 32);
+    assert!(offset_of!(ReceiptReplayStep, cell) == 40);
+    assert!(offset_of!(ReceiptReplayStep, n_kv) == 48);
+    assert!(offset_of!(ReceiptReplayStep, input) == 56);
+    assert!(offset_of!(ReceiptReplayStep, input_row_bytes) == 64);
+    assert!(offset_of!(ReceiptReplayStep, input_type) == 72);
+    assert!(offset_of!(ReceiptReplayStep, p0) == 76);
+    assert!(offset_of!(ReceiptReplayStep, p1) == 80);
+    assert!(offset_of!(ReceiptReplayStep, capture) == 84);
+};
+
 pub type ReceiptUbatchFn = Option<unsafe extern "C" fn(user_data: *mut c_void, ubatch: *const ReceiptUbatch)>;
 pub type ReceiptMemoryFn = Option<unsafe extern "C" fn(user_data: *mut c_void, event: *const ReceiptMemoryEvent)>;
 pub type ReceiptStateFn =

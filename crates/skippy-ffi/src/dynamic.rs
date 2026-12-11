@@ -101,9 +101,9 @@ fn check_runtime_abi(libraries: &[Library]) -> Result<(), NativeRuntimeLoadError
     }
     let mut abi_fingerprint = None;
     for library in libraries.iter().rev() {
-        if let Ok(symbol) = unsafe {
-            library.get::<LlamaSkippyAbiFingerprintFn>(b"llama_skippy_abi_fingerprint\0")
-        } {
+        if let Ok(symbol) =
+            unsafe { library.get::<LlamaSkippyAbiFingerprintFn>(b"llama_skippy_abi_fingerprint\0") }
+        {
             abi_fingerprint = Some(unsafe { symbol() });
             break;
         }
@@ -117,6 +117,12 @@ fn check_runtime_abi(libraries: &[Library]) -> Result<(), NativeRuntimeLoadError
         return Err(NativeRuntimeLoadError::Load(
             "native runtime ABI fingerprint is zero".to_string(),
         ));
+    }
+    if crate::EXPECTED_ABI_FINGERPRINT != 0 && fingerprint != crate::EXPECTED_ABI_FINGERPRINT {
+        return Err(NativeRuntimeLoadError::Load(format!(
+            "native runtime ABI fingerprint 0x{fingerprint:016x} does not match expected 0x{:016x}",
+            crate::EXPECTED_ABI_FINGERPRINT,
+        )));
     }
     Ok(())
 }

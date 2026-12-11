@@ -1877,7 +1877,7 @@ pub struct ActivationFrameReadoutSpec {
 /// `ctx` must either be null (rejected cleanly) or point to a valid `llama_context` for the
 /// duration of the call.
 pub unsafe fn read_context_activation_frame(
-    ctx: *const c_void,
+    ctx: *mut c_void,
     spec: &ActivationFrameReadoutSpec,
 ) -> Result<Option<(ActivationFrameDescriptor, Vec<u8>)>, ExecutionError> {
     let sys_spec = sys::ActivationFrameReadoutSpecRecord {

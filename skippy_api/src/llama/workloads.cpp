@@ -1,6 +1,7 @@
 #include "llama/workloads.h"
 
 #include "llama/batch_limit.h"
+#include "llama/decode_checked.h"
 #include "normalize.h"
 #include "rerank_template.h"
 #include "skippy/narrow.h"
@@ -30,7 +31,8 @@ constexpr std::size_t kStackPieceBytes = 128;
     return std::unexpected(BorrowedWorkloadFailure{.code = code, .message = std::move(message)});
 }
 
-[[nodiscard]] constexpr NativePooling to_native_pooling(enum llama_pooling_type pooling) noexcept {
+[[nodiscard]] constexpr std::optional<NativePooling>
+to_native_pooling(enum llama_pooling_type pooling) noexcept {
     switch (pooling) {
     case LLAMA_POOLING_TYPE_UNSPECIFIED: return NativePooling::Unspecified;
     case LLAMA_POOLING_TYPE_NONE: return NativePooling::None;
@@ -39,7 +41,7 @@ constexpr std::size_t kStackPieceBytes = 128;
     case LLAMA_POOLING_TYPE_LAST: return NativePooling::Last;
     case LLAMA_POOLING_TYPE_RANK: return NativePooling::Rank;
     }
-    return NativePooling::Unspecified;
+    return std::nullopt;
 }
 
 class LlamaBatchGuard {
@@ -89,21 +91,9 @@ private:
 
 // NOLINTBEGIN(skippy-no-raw-pointer): borrowed non-owning llama_model/llama_context/llama_vocab pointers and output views
 
-[[nodiscard]] std::int32_t decode_batch(llama_context* ctx, llama_batch& batch) noexcept {
-#ifdef __clang__
-#pragma clang diagnostic push
-#pragma clang diagnostic ignored "-Wdeprecated-declarations"
-#elifdef __GNUC__
-#pragma GCC diagnostic push
-#pragma GCC diagnostic ignored "-Wdeprecated-declarations"
-#endif
-    const std::int32_t status = llama_decode(ctx, batch);
-#ifdef __clang__
-#pragma clang diagnostic pop
-#elifdef __GNUC__
-#pragma GCC diagnostic pop
-#endif
-    return status;
+[[nodiscard]] std::expected<void, DecodeStatus> decode_batch(llama_context* ctx,
+                                                             llama_batch& batch) noexcept {
+    return decode_checked(ctx, batch);
 }
 
 [[nodiscard]] std::int32_t encode_tokens_batch(llama_context* ctx, llama_token* tokens,
@@ -172,16 +162,16 @@ decode_embedding_batch(llama_context* ctx, llama_seq_id seq_id, std::span<const 
         batch.logits[index] = 1;
     }
 
-    std::int32_t decode_status = 0;
+    std::expected<void, DecodeStatus> decode_status{};
     try {
         decode_status = decode_batch(ctx, batch);
     } catch (const std::exception& failure) {
         return fail(BorrowedWorkloadErrorCode::RuntimeError,
                     failure.what() != nullptr ? failure.what() : "llama_decode threw an exception");
     }
-    if (decode_status != 0) {
+    if (!decode_status.has_value()) {
         return fail(BorrowedWorkloadErrorCode::RuntimeError,
-                    "llama_decode failed for non-chat workload");
+                    std::string(describe_decode_status(decode_status.error())));
     }
 
     const enum llama_pooling_type pooling = llama_pooling_type(ctx);
@@ -289,8 +279,13 @@ borrowed_model_workload_info(const llama_model* model, const llama_context* ctx)
             ? std::size_t{llama_model_n_cls_out(model)}
             : 0;
 
+    const auto native_pooling = to_native_pooling(pooling);
+    if (!native_pooling.has_value()) {
+        return fail(BorrowedWorkloadErrorCode::ModelError, "unsupported llama pooling type");
+    }
+
     return make_workload_info(WorkloadProbe{
-        .pooling = to_native_pooling(pooling),
+        .pooling = *native_pooling,
         .has_encoder = llama_model_has_encoder(model),
         .has_decoder = llama_model_has_decoder(model),
         .embedding_dimensions = embedding_dimensions,

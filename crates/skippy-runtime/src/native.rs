@@ -164,6 +164,7 @@ pub(crate) struct StageModelInner {
     lane_count: u32,
     has_stage_plan: bool,
     full_model_only: bool,
+    pub(crate) is_inkling: bool,
     input_boundary: Option<skippy::ActivationBoundarySpec>,
     output_boundary: Option<skippy::ActivationBoundarySpec>,
     workload_info: Option<WorkloadInfo>,
@@ -191,8 +192,9 @@ pub struct StageModelReader {
 unsafe impl Send for StageModelInner {}
 unsafe impl Sync for StageModelInner {}
 
-// The experimental C ABI owns synchronization internally for model/session use.
-// Rust stage-server access is additionally serialized behind a Mutex.
+// `StageModelInner` holds a staged native model handle whose internal
+// chat-template cache is synchronized by `llama_chat_templates_handle::mutex`;
+// per-session inference contexts remain externally serialized by `StageSession`.
 unsafe impl Send for StageModel {}
 
 fn classify_model_state(recurrent: bool, hybrid: bool, diffusion: bool) -> ModelStateKind {
@@ -253,6 +255,7 @@ impl StageModel {
                 lane_count: 1,
                 has_stage_plan: false,
                 full_model_only: true,
+                is_inkling: false,
                 input_boundary: None,
                 output_boundary: None,
                 workload_info: None,
@@ -385,6 +388,14 @@ impl StageModel {
             });
         let receipt_stage_input = compute_receipt_stage_input(&staged, config);
         let workload_info = probe_workload_info(&staged)?;
+        let is_inkling = unsafe {
+            skippy_ffi::llama_model_meta_val_str(
+                staged.llama_model().cast(),
+                "general.architecture",
+            )
+        }
+        .as_deref()
+            == Some("inkling");
         let receipt_scratch = skippy::receipts::ReceiptScratch::new().ok();
         let ctx = staged.llama_context();
         let resident_prefixes = if ctx.is_null() {
@@ -411,6 +422,7 @@ impl StageModel {
                 lane_count: config.lane_count.max(1),
                 has_stage_plan: config.has_stage_plan(),
                 full_model_only,
+                is_inkling,
                 input_boundary: None,
                 output_boundary: None,
                 workload_info: Some(workload_info),
@@ -476,17 +488,21 @@ impl StageModel {
         let path_str = path_to_utf8_string(&source_gguf, "model path")?;
         let staged_config = config.to_staged_open_config()?;
         let runtime = skippy_runtime()?;
-        let open_result = runtime_events::run_staged_model_open(
-            || {
-                timed("llama_model_load_from_file_stage", || {
-                    runtime
-                        .open_staged_model(&path_str, &staged_config)
-                        .map_err(stage_error)
-                })
-            },
-            event_queue,
-            use_events,
-        )
+        let open_result = timed("llama_model_load_from_file_stage", || match event_queue {
+            Some(queue) if use_events => runtime_events::collect_native_model_open_events(
+                queue,
+                |callback, user_data| unsafe {
+                    runtime.open_staged_model_with_events(
+                        &path_str,
+                        &staged_config,
+                        callback,
+                        user_data,
+                    )
+                },
+            ),
+            _ => runtime.open_staged_model(&path_str, &staged_config),
+        })
+        .map_err(stage_error)
         .map_err(with_last_native_error);
         match &open_result {
             Ok(_) => write_native_log_note(format!("{end_label} ok")),
@@ -528,17 +544,21 @@ impl StageModel {
         let staged_config = config.to_staged_open_config()?;
         let runtime = skippy_runtime()?;
         clear_last_native_error();
-        let open_result = runtime_events::run_staged_model_open(
-            || {
-                timed("llama_model_load_from_parts_stage", || {
-                    runtime
-                        .open_staged_model_from_parts(&part_paths, &staged_config)
-                        .map_err(stage_error)
-                })
-            },
-            event_queue,
-            use_events,
-        )
+        let open_result = timed("llama_model_load_from_parts_stage", || match event_queue {
+            Some(queue) if use_events => runtime_events::collect_native_model_open_events(
+                queue,
+                |callback, user_data| unsafe {
+                    runtime.open_staged_model_from_parts_with_events(
+                        &part_paths,
+                        &staged_config,
+                        callback,
+                        user_data,
+                    )
+                },
+            ),
+            _ => runtime.open_staged_model_from_parts(&part_paths, &staged_config),
+        })
+        .map_err(stage_error)
         .map_err(with_last_native_error);
         match &open_result {
             Ok(_) => write_native_log_note(format!("{end_label} ok")),
@@ -564,13 +584,6 @@ impl StageModel {
         config: &RuntimeConfig,
         event_queue: &Arc<ModelOpenEventQueue>,
     ) -> Result<Self> {
-        #[cfg(test)]
-        {
-            let _ = event_queue;
-            Self::open_path_with_optional_event_queue(path, config, None)
-        }
-
-        #[cfg(not(test))]
         Self::open_path_with_optional_event_queue(path, config, Some(event_queue))
     }
 
@@ -584,13 +597,6 @@ impl StageModel {
         config: &RuntimeConfig,
         event_queue: &Arc<ModelOpenEventQueue>,
     ) -> Result<Self> {
-        #[cfg(test)]
-        {
-            let _ = event_queue;
-            Self::open_parts_with_optional_event_queue(paths, config, None)
-        }
-
-        #[cfg(not(test))]
         Self::open_parts_with_optional_event_queue(paths, config, Some(event_queue))
     }
 
@@ -634,9 +640,8 @@ impl StageModel {
         // SAFETY: `StageSession` holds `Arc<StageModelInner>` whose `staged`
         // field drops after `StageSession::staged`, and `attach_mtp_draft_model`
         // requires exclusive `Arc::get_mut` access.
-        let staged_model_ref: &'static skippy::StagedModel<'static> = unsafe {
-            &*(ptr::from_ref(staged_model) as *const skippy::StagedModel<'static>)
-        };
+        let staged_model_ref: &'static skippy::StagedModel<'static> =
+            unsafe { &*(ptr::from_ref(staged_model) as *const skippy::StagedModel<'static>) };
         let staged_session = staged_model_ref.create_session().map_err(stage_error)?;
         write_native_log_note("staged_session_create returned ok");
         let model_raw: *const skippy_ffi::Opaque = staged_model.llama_model().cast();
@@ -662,7 +667,8 @@ impl StageModel {
             sampler_metadata_json: None,
             sampler_policy: None,
             chat_sampler_configured: false,
-            scratch,
+            scratch: Some(scratch),
+            mtp_embd_scratch: Vec::new(),
             verify_host,
         };
         self.link_session_dflash(&mut session)?;

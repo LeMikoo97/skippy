@@ -19,6 +19,24 @@ const _: () = assert!(ABI_VERSION_PATCH == bindings::skippy::LLAMA_SKIPPY_ABI_VE
 #[doc(hidden)]
 pub const NATIVE_LINK_FINGERPRINT: &str = env!("SKIPPY_NATIVE_LINK_FINGERPRINT");
 
+const fn parse_u64_decimal(raw: &str) -> u64 {
+    let bytes = raw.as_bytes();
+    let mut acc = 0u64;
+    let mut idx = 0;
+    while idx < bytes.len() {
+        let b = bytes[idx];
+        assert!(b >= b'0' && b <= b'9', "expected decimal u64");
+        acc = acc * 10 + (b - b'0') as u64;
+        idx += 1;
+    }
+    acc
+}
+
+/// Expected 64-bit ABI header fingerprint computed from `.deps/llama.cpp` at
+/// build time (or `0` when building standalone without an upstream header tree).
+pub const EXPECTED_ABI_FINGERPRINT: u64 =
+    parse_u64_decimal(env!("SKIPPY_EXPECTED_ABI_FINGERPRINT"));
+
 /// Bindgen-generated FFI declarations for the native ABI surfaces Skippy
 /// consumes. These are the single source of truth for native layouts; the
 /// modules below provide safe wrappers and ergonomic re-exports only.

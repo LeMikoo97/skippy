@@ -291,8 +291,10 @@ impl RuntimeConfig {
             self.activation_import_bindings.len() == self.activation_import_identities.len(),
             "activation import bindings must match activation import identities"
         );
-        let import_bindings =
-            validate_string_list(&self.activation_import_bindings, "activation import binding")?;
+        let import_bindings = validate_string_list(
+            &self.activation_import_bindings,
+            "activation import binding",
+        )?;
         let export_identities = validate_string_list(
             &self.activation_export_identities,
             "activation export identity",
@@ -301,8 +303,10 @@ impl RuntimeConfig {
             self.activation_export_bindings.len() == self.activation_export_identities.len(),
             "activation export bindings must match activation export identities"
         );
-        let export_bindings =
-            validate_string_list(&self.activation_export_bindings, "activation export binding")?;
+        let export_bindings = validate_string_list(
+            &self.activation_export_bindings,
+            "activation export binding",
+        )?;
         anyhow::ensure!(
             !self.execution_contract.as_bytes().contains(&0),
             "execution_contract contains an interior NUL byte"
@@ -534,7 +538,10 @@ mod tests {
                 recurrent_rollback_tokens: depth,
                 ..super::RuntimeConfig::default()
             };
-            assert_eq!(config.to_staged_open_config()?.recurrent_rollback_tokens, depth);
+            assert_eq!(
+                config.to_staged_open_config()?.recurrent_rollback_tokens,
+                depth
+            );
         }
         Ok(())
     }

@@ -2818,10 +2818,28 @@ StagedModelResult Bridge::open_staged_model(rust::Str /*path*/,
     });
 }
 
+StagedModelResult Bridge::open_staged_model_with_events(
+    rust::Str /*path*/, const StagedOpenConfigRecord& /*config*/,
+    const skippy::ffi::BorrowedRuntimeEventReporter* /*reporter*/) noexcept {
+    return guarded_message<StagedModelResult>("open_staged_model_with_events", [] {
+        return StagedModelResult{
+            .ok = false, .error = rust::String::lossy(kCoreOnly), .model = nullptr};
+    });
+}
+
 StagedModelResult
 Bridge::open_staged_model_from_parts(rust::Slice<const rust::String> /*paths*/,
                                      const StagedOpenConfigRecord& /*config*/) noexcept {
     return guarded_message<StagedModelResult>("open_staged_model_from_parts", [] {
+        return StagedModelResult{
+            .ok = false, .error = rust::String::lossy(kCoreOnly), .model = nullptr};
+    });
+}
+
+StagedModelResult Bridge::open_staged_model_from_parts_with_events(
+    rust::Slice<const rust::String> /*paths*/, const StagedOpenConfigRecord& /*config*/,
+    const skippy::ffi::BorrowedRuntimeEventReporter* /*reporter*/) noexcept {
+    return guarded_message<StagedModelResult>("open_staged_model_from_parts_with_events", [] {
         return StagedModelResult{
             .ok = false, .error = rust::String::lossy(kCoreOnly), .model = nullptr};
     });
@@ -3048,7 +3066,6 @@ extern "C" bool skippy_sys_bind_dynamic_symbols(const void* (* /*lookup*/)(const
 extern "C" bool skippy_sys_dynamic_whisper_available() noexcept { return false; }
 extern "C" bool skippy_sys_dynamic_laya_available() noexcept { return false; }
 extern "C" bool skippy_sys_dynamic_diffusion_available() noexcept { return false; }
-extern "C" bool skippy_sys_dynamic_causal_attn_available() noexcept { return false; }
 
 bool laya_supported() noexcept { return false; }
 
@@ -3663,7 +3680,7 @@ copy_batched_export_tensor(const BorrowedGgmlTensor* /*source_tensor*/,
 }
 
 ActivationFrameReadoutResult
-read_context_activation_frame(const BorrowedLlamaContext* /*ctx*/,
+read_context_activation_frame(BorrowedLlamaContext* /*ctx*/,
                               const ActivationFrameReadoutSpecRecord& /*spec*/) noexcept {
     return guarded<ActivationFrameReadoutResult>(
         [] { return execution_core_only<ActivationFrameReadoutResult>(); });
@@ -4133,14 +4150,12 @@ constexpr const char* kLayaUnbound =
 bool laya_bound() noexcept { return skippy_sys_dynamic_laya_available(); }
 
 extern "C" bool skippy_sys_dynamic_diffusion_available() noexcept;
-extern "C" bool skippy_sys_dynamic_causal_attn_available() noexcept;
 
 constexpr const char* kDiffusionUnbound =
     "the loaded native runtime does not export DiffusionGemma system-one reads "
     "(skippy_ffi::load_native_runtime_libraries)";
 
 bool diffusion_bound() noexcept { return skippy_sys_dynamic_diffusion_available(); }
-bool causal_attn_bound() noexcept { return skippy_sys_dynamic_causal_attn_available(); }
 #endif
 
 constexpr NativePooling to_native(skippy::NativePooling pooling) noexcept {
@@ -4586,26 +4601,70 @@ skippy::llama::StagedOpenConfig from_ffi_staged_open_config(const StagedOpenConf
     };
 }
 
+struct StagedOpenReporterCtx {
+    SkippySysRuntimeEventCallback callback = nullptr;
+    void* user_data = nullptr;
+};
+
+// NOLINTNEXTLINE(skippy-no-raw-pointer): llama_runtime_event_cb trampoline forwarding per-call reporter
+void forward_staged_open_event(void* raw_ctx, const llama_runtime_event_v1* event) noexcept {
+    if (raw_ctx == nullptr || event == nullptr) return;
+    const auto* const ctx = static_cast<const StagedOpenReporterCtx*>(raw_ctx);
+    if (ctx->callback == nullptr) return;
+    SkippySysRuntimeEventV1 sys_event{};
+    static_assert(sizeof(sys_event) == sizeof(*event));
+    std::memcpy(&sys_event, event, sizeof(sys_event));
+    ctx->callback(ctx->user_data, &sys_event);
+}
+
+void attach_staged_open_reporter(const skippy::ffi::BorrowedRuntimeEventReporter* reporter,
+                                 StagedOpenReporterCtx& ctx,
+                                 skippy::llama::StagedOpenConfig& native_cfg) noexcept {
+    if (reporter == nullptr || reporter->callback == nullptr) return;
+    ctx.callback = reporter->callback;
+    ctx.user_data = reporter->user_data;
+    native_cfg.runtime_event_callback = &forward_staged_open_event;
+    native_cfg.runtime_event_user_data = &ctx;
+}
+
+StagedModelResult to_staged_model_result(
+    std::expected<skippy::llama::StagedModel, skippy::llama::StagedFailure> model) {
+    if (!model) {
+        return StagedModelResult{
+            .ok = false,
+            .error = rust::String::lossy(model.error().message),
+            .model = nullptr,
+        };
+    }
+    return StagedModelResult{
+        .ok = true,
+        .error = {},
+        .model = std::make_unique<StagedModel>(std::move(*model)),
+    };
+}
+
 } // namespace
 
 StagedModelResult Bridge::open_staged_model(rust::Str path,
                                             const StagedOpenConfigRecord& config) noexcept {
     return guarded_message<StagedModelResult>("open_staged_model", [&]() -> StagedModelResult {
         const auto native_cfg = from_ffi_staged_open_config(config);
-        auto model = skippy::llama::StagedModel::open(std::string(path), native_cfg);
-        if (!model) {
-            return StagedModelResult{
-                .ok = false,
-                .error = rust::String::lossy(model.error().message),
-                .model = nullptr,
-            };
-        }
-        return StagedModelResult{
-            .ok = true,
-            .error = {},
-            .model = std::make_unique<StagedModel>(std::move(*model)),
-        };
+        return to_staged_model_result(
+            skippy::llama::StagedModel::open(std::string(path), native_cfg));
     });
+}
+
+StagedModelResult Bridge::open_staged_model_with_events(
+    rust::Str path, const StagedOpenConfigRecord& config,
+    const skippy::ffi::BorrowedRuntimeEventReporter* reporter) noexcept {
+    return guarded_message<StagedModelResult>(
+        "open_staged_model_with_events", [&]() -> StagedModelResult {
+            auto native_cfg = from_ffi_staged_open_config(config);
+            StagedOpenReporterCtx reporter_ctx{};
+            attach_staged_open_reporter(reporter, reporter_ctx, native_cfg);
+            return to_staged_model_result(
+                skippy::llama::StagedModel::open(std::string(path), native_cfg));
+        });
 }
 
 StagedModelResult
@@ -4618,19 +4677,25 @@ Bridge::open_staged_model_from_parts(rust::Slice<const rust::String> paths,
             std::ranges::transform(paths, std::back_inserter(native_paths),
                                    [](const rust::String& s) { return std::string(s); });
             const auto native_cfg = from_ffi_staged_open_config(config);
-            auto model = skippy::llama::StagedModel::open_from_parts(native_paths, native_cfg);
-            if (!model) {
-                return StagedModelResult{
-                    .ok = false,
-                    .error = rust::String::lossy(model.error().message),
-                    .model = nullptr,
-                };
-            }
-            return StagedModelResult{
-                .ok = true,
-                .error = {},
-                .model = std::make_unique<StagedModel>(std::move(*model)),
-            };
+            return to_staged_model_result(
+                skippy::llama::StagedModel::open_from_parts(native_paths, native_cfg));
+        });
+}
+
+StagedModelResult Bridge::open_staged_model_from_parts_with_events(
+    rust::Slice<const rust::String> paths, const StagedOpenConfigRecord& config,
+    const skippy::ffi::BorrowedRuntimeEventReporter* reporter) noexcept {
+    return guarded_message<StagedModelResult>(
+        "open_staged_model_from_parts_with_events", [&]() -> StagedModelResult {
+            std::vector<std::string> native_paths;
+            native_paths.reserve(paths.size());
+            std::ranges::transform(paths, std::back_inserter(native_paths),
+                                   [](const rust::String& s) { return std::string(s); });
+            auto native_cfg = from_ffi_staged_open_config(config);
+            StagedOpenReporterCtx reporter_ctx{};
+            attach_staged_open_reporter(reporter, reporter_ctx, native_cfg);
+            return to_staged_model_result(
+                skippy::llama::StagedModel::open_from_parts(native_paths, native_cfg));
         });
 }
 
@@ -5734,9 +5799,6 @@ SystemOneReadResult system_one_read(BorrowedLlamaModel* model, BorrowedLlamaCont
 
 // NOLINTNEXTLINE(skippy-bridge-barrier): pure nothrow capability check on borrowed llama_model pointer
 bool model_supports_causal_readout(const BorrowedLlamaModel* model) noexcept {
-#if defined(SKIPPY_SYS_DYNAMIC_LOADER)
-    if (!causal_attn_bound()) return false;
-#endif
     return skippy::llama::supports_causal_readout(model);
 }
 
@@ -6628,6 +6690,28 @@ BorrowedStateOpResult borrowed_context_import_cachegen_kv_page(
     return guarded<BorrowedStateOpResult>([&] {
         static_assert(sizeof(BorrowedCacheGenRecordV1) == sizeof(llama_cachegen_record_v1));
         static_assert(alignof(BorrowedCacheGenRecordV1) == alignof(llama_cachegen_record_v1));
+        static_assert(offsetof(BorrowedCacheGenRecordV1, abi_version) ==
+                      offsetof(llama_cachegen_record_v1, abi_version));
+        static_assert(offsetof(BorrowedCacheGenRecordV1, kind) ==
+                      offsetof(llama_cachegen_record_v1, kind));
+        static_assert(offsetof(BorrowedCacheGenRecordV1, element_bytes) ==
+                      offsetof(llama_cachegen_record_v1, element_bytes));
+        static_assert(offsetof(BorrowedCacheGenRecordV1, reserved0) ==
+                      offsetof(llama_cachegen_record_v1, reserved0));
+        static_assert(offsetof(BorrowedCacheGenRecordV1, output_offset) ==
+                      offsetof(llama_cachegen_record_v1, output_offset));
+        static_assert(offsetof(BorrowedCacheGenRecordV1, decoded_bytes) ==
+                      offsetof(llama_cachegen_record_v1, decoded_bytes));
+        static_assert(offsetof(BorrowedCacheGenRecordV1, token_count) ==
+                      offsetof(llama_cachegen_record_v1, token_count));
+        static_assert(offsetof(BorrowedCacheGenRecordV1, token_start) ==
+                      offsetof(llama_cachegen_record_v1, token_start));
+        static_assert(offsetof(BorrowedCacheGenRecordV1, total_tokens) ==
+                      offsetof(llama_cachegen_record_v1, total_tokens));
+        static_assert(offsetof(BorrowedCacheGenRecordV1, payload) ==
+                      offsetof(llama_cachegen_record_v1, payload));
+        static_assert(offsetof(BorrowedCacheGenRecordV1, payload_bytes) ==
+                      offsetof(llama_cachegen_record_v1, payload_bytes));
         const auto pos = skippy::SessionPosition::make(target.session_position);
         if (!pos) {
             return state_failed<BorrowedStateOpResult>(
@@ -8264,7 +8348,7 @@ copy_batched_export_tensor(const BorrowedGgmlTensor* source_tensor,
 
 // NOLINTNEXTLINE(skippy-no-raw-pointer): borrowed non-owning llama_context validated inside read_context_activation_frame
 ActivationFrameReadoutResult
-read_context_activation_frame(const BorrowedLlamaContext* ctx,
+read_context_activation_frame(BorrowedLlamaContext* ctx,
                               const ActivationFrameReadoutSpecRecord& spec) noexcept {
     return guarded<ActivationFrameReadoutResult>([&] {
         const auto frontier_id = skippy::ActivationIdentity::from_bytes(spec.frontier_identity);

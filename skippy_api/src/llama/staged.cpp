@@ -3,14 +3,18 @@
 #include "ggml-backend.h"
 #include "host_experts.h"
 #include "llama/batch_limit.h"
+#include "llama/events_bridge.h"
 #include "llama/workloads.h"
 #include "skippy/narrow.h"
 #include "stage-chat.h"
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <bit>
 #include <cerrno>
+#include <chrono>
+#include <cmath>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
@@ -430,38 +434,218 @@ create_integrated_mtp_context(struct llama_model* model, struct llama_context* m
     }
     llama_context_apply_kv_memory_config(mtp_ctx.get(), &kv_mem_cfg);
     llama_set_embeddings_nextn(main_ctx, true, false);
+    llama_set_embeddings_nextn(mtp_ctx.get(), true, false);
     llama_context_set_mtp_context(main_ctx, mtp_ctx.get());
     return mtp_ctx;
 }
 
-} // namespace
+[[nodiscard]] std::uint64_t steady_now_ns() noexcept {
+    return static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                          std::chrono::steady_clock::now().time_since_epoch())
+                                          .count());
+}
 
-std::expected<StagedModel, StagedFailure>
-StagedModel::finish_open(std::unique_ptr<struct llama_model, StagedLlamaModelDeleter> model,
-                         const StagedOpenConfig& config, std::optional<LayerRange> host_placement) {
-    const std::int32_t n_layer = llama_model_n_layer(model.get());
-    if (const auto bounds_ok = validate_stage_open_bounds(model.get(), config, n_layer);
-        !bounds_ok) {
-        return std::unexpected(bounds_ok.error());
+[[nodiscard]] EventFailureCode failure_code_of_status(int status) noexcept {
+    switch (status) {
+    case LLAMA_STATE_INVALID_ARGUMENT:
+    case LLAMA_STATE_UNSUPPORTED: return EventFailureCode::InvalidArgument;
+    case LLAMA_STATE_BUFFER_TOO_SMALL:
+    case LLAMA_STATE_RUNTIME_ERROR: return EventFailureCode::RuntimeError;
+    default: return EventFailureCode::ModelError;
+    }
+}
+
+// Lock-free per-call open event emitter forwarding into StagedOpenConfig::runtime_event_callback
+// while chaining any caller progress_callback into llama_model_params::progress_callback.
+// NOLINTBEGIN(skippy-no-raw-pointer): C callback and opaque caller context pointers borrowed for open()
+class StagedOpenEventScope {
+public:
+    explicit StagedOpenEventScope(const StagedOpenConfig& config) noexcept
+        : callback_(config.runtime_event_callback), user_data_(config.runtime_event_user_data),
+          stage_id_(config.stage_index >= 0 ? static_cast<std::uint64_t>(config.stage_index) : 0U),
+          chained_progress_cb_(config.progress_callback),
+          chained_progress_user_data_(config.progress_callback_user_data) {}
+
+    [[nodiscard]] bool enabled() const noexcept { return callback_ != nullptr; }
+
+    void set_model_id(std::uint64_t model_id) noexcept {
+        model_id_.store(model_id, std::memory_order_release);
     }
 
-    const ModelCapabilities caps = inspect_model_capabilities(model.get());
-    const std::uint32_t lane_count = caps.encoder_decoder ? 1U : std::max(config.lane_count, 1U);
-    const auto capacity = resolve_context_capacity(config, lane_count);
-    if (!capacity) {
-        return std::unexpected(capacity.error());
+    static bool progress_trampoline(float progress, void* opaque) noexcept {
+        auto* const self = static_cast<StagedOpenEventScope*>(opaque);
+        if (self == nullptr) return true;
+        self->emit_progress(progress);
+        if (self->chained_progress_cb_ != nullptr) {
+            return self->chained_progress_cb_(progress, self->chained_progress_user_data_);
+        }
+        return true;
     }
-    const auto [per_lane_ctx, total_ctx_base] = *capacity;
 
+    struct LoadObservationInput {
+        EventKind kind;
+        std::uint64_t model_id = 0U;
+        std::uint64_t summary0 = 0U;
+        std::uint64_t summary1 = 0U;
+        std::string_view detail;
+    };
+
+    void emit_started(std::string_view detail) noexcept {
+        constexpr EventProgress kNoProgress{};
+        constexpr EventNumericSummaries kNoSummaries{};
+        dispatch_local(EventCategory::ModelOpen, EventKind::ModelOpenStarted,
+                       EventEmitterKind::OpenThread, kNoProgress, EventFailureCode::None, 0, detail,
+                       kNoSummaries);
+    }
+
+    void emit_progress(float progress) noexcept {
+        if (!enabled()) return;
+        const float clamped = std::clamp(progress, 0.0F, 1.0F);
+        const auto scaled = static_cast<std::uint64_t>(std::llround(clamped * 1000.0F));
+        std::uint64_t prev = last_progress_step_.load(std::memory_order_relaxed);
+        const bool advanced = std::ranges::any_of(std::views::iota(0, 64), [&](int) noexcept {
+            if (scaled <= prev) return false;
+            return last_progress_step_.compare_exchange_weak(
+                prev, scaled, std::memory_order_acq_rel, std::memory_order_relaxed);
+        });
+        if (!advanced) return;
+        constexpr EventNumericSummaries kNoSummaries{};
+        EventProgress ev_progress{};
+        ev_progress.current = scaled;
+        ev_progress.total = 1000U;
+        ev_progress.unit = EventProgressUnit::Steps;
+        dispatch_local(EventCategory::ModelOpen, EventKind::ModelOpenProgress,
+                       EventEmitterKind::WorkerThread, ev_progress, EventFailureCode::None, 0, {},
+                       kNoSummaries);
+    }
+
+    void emit_backend_selected(std::string_view device_name) noexcept {
+        if (!enabled() || device_name.empty()) return;
+        if (backend_emitted_.exchange(true, std::memory_order_acq_rel)) return;
+        constexpr EventProgress kNoProgress{};
+        constexpr EventNumericSummaries kNoSummaries{};
+        dispatch_local(EventCategory::ModelOpen, EventKind::BackendDeviceSelected,
+                       EventEmitterKind::OpenThread, kNoProgress, EventFailureCode::None, 0,
+                       device_name, kNoSummaries);
+    }
+
+    void emit_model_load_observation(const LoadObservationInput& input) noexcept {
+        set_model_id(input.model_id);
+        constexpr EventProgress kNoProgress{};
+        const EventDispatchSpec spec{
+            .category = EventCategory::ModelOpen,
+            .kind = input.kind,
+            .emitter = EventEmitterKind::OpenThread,
+            .ids = EventIds{.model_id = input.model_id, .stage_id = stage_id_},
+            .progress = kNoProgress,
+            .failure_code = EventFailureCode::None,
+            .status = 0,
+            .detail = EventDetail::from_bytes(input.detail),
+            .summaries = EventNumericSummaries{.s0 = input.summary0, .s1 = input.summary1},
+        };
+        if (enabled()) {
+            dispatch_spec(spec);
+            return;
+        }
+        emit_runtime_event_v1(to_llama_runtime_event_v1(spec));
+    }
+
+    void emit_finished(std::string_view detail) noexcept {
+        constexpr EventProgress kNoProgress{};
+        constexpr EventNumericSummaries kNoSummaries{};
+        dispatch_local(EventCategory::ModelOpen, EventKind::ModelOpenFinished,
+                       EventEmitterKind::OpenThread, kNoProgress, EventFailureCode::None, 0, detail,
+                       kNoSummaries);
+    }
+
+    void emit_failure(const StagedFailure& failure) noexcept {
+        constexpr EventProgress kNoProgress{};
+        constexpr EventNumericSummaries kNoSummaries{};
+        dispatch_local(EventCategory::ModelOpen, EventKind::ModelOpenFailedHandled,
+                       EventEmitterKind::OpenThread, kNoProgress,
+                       failure_code_of_status(failure.status), failure.status, failure.message,
+                       kNoSummaries);
+    }
+
+    void emit_failure(const std::expected<void, StagedFailure>& result) noexcept {
+        if (!result) emit_failure(result.error());
+    }
+
+private:
+    void dispatch_local(EventCategory category, EventKind kind, EventEmitterKind emitter,
+                        EventProgress progress, EventFailureCode failure_code, int status,
+                        std::string_view detail, EventNumericSummaries summaries) noexcept {
+        if (!enabled()) return;
+        dispatch_spec(EventDispatchSpec{
+            .category = category,
+            .kind = kind,
+            .emitter = emitter,
+            .ids =
+                EventIds{
+                    .model_id = model_id_.load(std::memory_order_acquire),
+                    .stage_id = stage_id_,
+                },
+            .progress = progress,
+            .failure_code = failure_code,
+            .status = status,
+            .detail = EventDetail::from_bytes(detail),
+            .summaries = summaries,
+        });
+    }
+
+    void dispatch_spec(const EventDispatchSpec& spec) noexcept {
+        llama_runtime_event_v1 native = to_llama_runtime_event_v1(spec);
+        native.sequence = sequence_.fetch_add(1U, std::memory_order_relaxed);
+        native.timestamp_mono_ns = steady_now_ns();
+        callback_(user_data_, &native);
+    }
+
+    llama_runtime_event_cb callback_ = nullptr;
+    void* user_data_ = nullptr;
+    std::uint64_t stage_id_ = 0;
+    std::atomic<std::uint64_t> model_id_{0};
+    std::atomic<std::uint64_t> sequence_{1};
+    std::atomic<std::uint64_t> last_progress_step_{0};
+    std::atomic<bool> backend_emitted_{false};
+    llama_progress_callback chained_progress_cb_ = nullptr;
+    void* chained_progress_user_data_ = nullptr;
+};
+
+[[nodiscard]] std::string_view
+observable_backend_device_name(const StagedOpenConfig& config) noexcept {
+    if (!config.selected_backend_device.empty()) {
+        return config.selected_backend_device;
+    }
+    if (config.n_gpu_layers == 0) {
+        return "CPU";
+    }
+    if (ggml_backend_dev_t gpu = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_GPU);
+        gpu != nullptr) {
+        if (const char* name = ggml_backend_dev_name(gpu); name != nullptr && name[0] != '\0') {
+            return name;
+        }
+    }
+    return "CPU";
+}
+struct StagedContextGeometry {
+    std::uint32_t lane_count = 1U;
+    std::uint32_t per_lane_ctx = 0U;
+    std::uint32_t total_ctx_base = 0U;
+};
+
+[[nodiscard]] std::expected<llama_context_params, StagedFailure>
+build_staged_context_params(const llama_model* model, const StagedOpenConfig& config,
+                            const ModelCapabilities& caps,
+                            const StagedContextGeometry& geometry) noexcept {
     llama_context_params params = llama_context_default_params();
-    params.n_ctx = total_ctx_base;
-    params.n_batch = config.n_batch > 0U ? config.n_batch : per_lane_ctx;
+    params.n_ctx = geometry.total_ctx_base;
+    params.n_batch = config.n_batch > 0U ? config.n_batch : geometry.per_lane_ctx;
     params.n_ubatch = config.n_ubatch;
     params.n_threads = config.n_threads > 0 ? config.n_threads : skippy::physical_core_count();
     params.n_threads_batch = config.n_threads_batch > 0 ? config.n_threads_batch : params.n_threads;
-    params.n_seq_max = lane_count;
+    params.n_seq_max = geometry.lane_count;
     params.n_rs_seq = config.recurrent_rollback_tokens;
-    params.kv_unified = lane_count > 1U;
+    params.kv_unified = geometry.lane_count > 1U;
     apply_context_hardware_params(config, params);
     if (caps.classifier) {
         params.pooling_type = LLAMA_POOLING_TYPE_RANK;
@@ -471,46 +655,132 @@ StagedModel::finish_open(std::unique_ptr<struct llama_model, StagedLlamaModelDel
     if (caps.pooled_embeddings) {
         params.n_ubatch = params.n_batch;
     }
-    if (llama_model_is_recurrent(model.get()) || llama_model_is_hybrid(model.get())) {
-        params.n_seq_max = std::max({params.n_seq_max, 2U, lane_count * 2U});
+    if (llama_model_is_recurrent(model) || llama_model_is_hybrid(model)) {
+        params.n_seq_max = std::max({params.n_seq_max, 2U, geometry.lane_count * 2U});
         params.kv_unified = true;
     }
     if (config.kv_pool_tokens > 0U) {
         if (!params.kv_unified) {
             return fail_invalid("kv_pool_tokens requires a unified KV cache");
         }
-        if (config.kv_pool_tokens < per_lane_ctx) {
+        if (config.kv_pool_tokens < geometry.per_lane_ctx) {
             return fail_invalid("kv_pool_tokens must be at least ctx_size");
         }
         params.n_ctx = config.kv_pool_tokens;
     }
-    if (activation_export_stage && lane_count > 1U && !params.kv_unified) {
+    if (activation_export_stage && geometry.lane_count > 1U && !params.kv_unified) {
         return fail_invalid("an exporting stage with multiple lanes requires a unified KV cache");
     }
+    return params;
+}
+
+void emit_staged_model_open_observations(const llama_model* model, const llama_context* mtp_ctx,
+                                         const StagedOpenConfig& config, std::int32_t n_layer,
+                                         StagedOpenEventScope* event_scope) noexcept {
+    const auto native_model_id =
+        static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(model));
+    const llama_vocab* const vocab = llama_model_get_vocab(model);
+    const std::uint64_t n_vocab =
+        vocab != nullptr ? static_cast<std::uint64_t>(std::max(llama_vocab_n_tokens(vocab), 0))
+                         : 0U;
+    const auto emit_load = [&](EventKind kind, std::uint64_t s0, std::uint64_t s1,
+                               std::string_view detail) noexcept {
+        if (event_scope != nullptr) {
+            event_scope->emit_model_load_observation(StagedOpenEventScope::LoadObservationInput{
+                .kind = kind,
+                .model_id = native_model_id,
+                .summary0 = s0,
+                .summary1 = s1,
+                .detail = detail,
+            });
+            return;
+        }
+        constexpr EventProgress kNoProgress{};
+        const EventDispatchSpec spec{
+            .category = EventCategory::ModelOpen,
+            .kind = kind,
+            .emitter = EventEmitterKind::OpenThread,
+            .ids = EventIds{.model_id = native_model_id},
+            .progress = kNoProgress,
+            .failure_code = EventFailureCode::None,
+            .status = 0,
+            .detail = EventDetail::from_bytes(detail),
+            .summaries = EventNumericSummaries{.s0 = s0, .s1 = s1},
+        };
+        emit_runtime_event_v1(to_llama_runtime_event_v1(spec));
+    };
+
+    if (event_scope != nullptr) {
+        event_scope->set_model_id(native_model_id);
+        event_scope->emit_backend_selected(observable_backend_device_name(config));
+    }
+    emit_load(EventKind::ModelLoadPhaseChanged, static_cast<std::uint64_t>(std::max(n_layer, 0)),
+              0U, "execution context ready");
+    emit_load(EventKind::ModelLoadTokenizerReady, n_vocab, 0U, "tokenizer ready");
+    if (mtp_ctx != nullptr) {
+        emit_load(EventKind::ModelLoadAuxComponentReady, 1U, 0U, "mtp draft context ready");
+    }
+    if (event_scope != nullptr) {
+        event_scope->emit_finished("model opened");
+    }
+}
+
+// NOLINTEND(skippy-no-raw-pointer)
+
+} // namespace
+
+std::expected<StagedModel, StagedFailure> StagedModel::finish_open(
+    std::unique_ptr<struct llama_model, StagedLlamaModelDeleter> model,
+    const StagedOpenConfig& config, std::optional<LayerRange> host_placement,
+    void*
+        event_scope_opaque) { // NOLINT(skippy-no-raw-pointer): internal opaque StagedOpenEventScope*
+    auto* const event_scope = static_cast<StagedOpenEventScope*>(event_scope_opaque);
+    const auto fail_scoped = [&](const StagedFailure& failure) {
+        if (event_scope != nullptr) event_scope->emit_failure(failure);
+        return std::unexpected(failure);
+    };
+
+    const std::int32_t n_layer = llama_model_n_layer(model.get());
+    if (const auto bounds_ok = validate_stage_open_bounds(model.get(), config, n_layer);
+        !bounds_ok) {
+        return fail_scoped(bounds_ok.error());
+    }
+
+    const ModelCapabilities caps = inspect_model_capabilities(model.get());
+    const std::uint32_t lane_count = caps.encoder_decoder ? 1U : std::max(config.lane_count, 1U);
+    const auto capacity = resolve_context_capacity(config, lane_count);
+    if (!capacity) return fail_scoped(capacity.error());
+    const auto [per_lane_ctx, total_ctx_base] = *capacity;
+
+    const auto params = build_staged_context_params(model.get(), config, caps,
+                                                    StagedContextGeometry{
+                                                        .lane_count = lane_count,
+                                                        .per_lane_ctx = per_lane_ctx,
+                                                        .total_ctx_base = total_ctx_base,
+                                                    });
+    if (!params) return fail_scoped(params.error());
 
     StageGraphConfigStorage graph_cfg = build_stage_graph_config(config, host_placement);
     std::array<char, kErrBufCap> err_buf{};
     std::unique_ptr<struct llama_context, StagedLlamaContextDeleter> ctx{
-        llama_init_from_model_stage(model.get(), params, &graph_cfg.native, err_buf.data(),
+        llama_init_from_model_stage(model.get(), *params, &graph_cfg.native, err_buf.data(),
                                     err_buf.size())};
     if (!ctx) {
         const std::string_view msg = err_buf[0] != '\0' ? std::string_view{err_buf.data()}
                                                         : "failed to create llama context";
-        return fail_runtime(msg);
+        return fail_scoped(fail_runtime(msg).error());
     }
     const llama_kv_memory_config kv_mem_cfg = make_kv_memory_config(config);
     llama_context_apply_kv_memory_config(ctx.get(), &kv_mem_cfg);
 
-    auto mtp_ctx = create_integrated_mtp_context(model.get(), ctx.get(), config, params, graph_cfg,
+    auto mtp_ctx = create_integrated_mtp_context(model.get(), ctx.get(), config, *params, graph_cfg,
                                                  kv_mem_cfg);
-    if (!mtp_ctx) {
-        return std::unexpected(mtp_ctx.error());
-    }
+    if (!mtp_ctx) return fail_scoped(mtp_ctx.error());
 
     auto templates = ChatTemplates::create(model.get());
-    if (!templates) {
-        return std::unexpected(templates.error());
-    }
+    if (!templates) return fail_scoped(templates.error());
+
+    emit_staged_model_open_observations(model.get(), mtp_ctx->get(), config, n_layer, event_scope);
 
     auto lanes = std::make_shared<StagedLanePool>(lane_count);
     const LayerRange layers = has_stage_plan(config)
@@ -683,13 +953,9 @@ std::optional<llama_seq_id> StagedLanePool::claim() noexcept {
     (void)std::ranges::any_of(std::views::iota(0U, lane_count_), [&](std::uint32_t lane) noexcept {
         const std::size_t word = lane / 64U;
         const std::uint64_t bit = std::uint64_t{1} << (lane % 64U);
-        std::uint64_t cur = allocated_[word].load(std::memory_order_relaxed);
-        while ((cur & bit) == 0U) {
-            if (allocated_[word].compare_exchange_weak(cur, cur | bit, std::memory_order_acquire,
-                                                       std::memory_order_relaxed)) {
-                claimed = static_cast<llama_seq_id>(lane);
-                return true;
-            }
+        if ((allocated_[word].fetch_or(bit, std::memory_order_acquire) & bit) == 0U) {
+            claimed = static_cast<llama_seq_id>(lane);
+            return true;
         }
         return false;
     });
@@ -731,6 +997,29 @@ StagedModel::~StagedModel() noexcept {
     if (ctx_ && mtp_ctx_) {
         llama_context_set_mtp_context(ctx_.get(), nullptr);
     }
+    const std::uint64_t model_id =
+        model_ ? static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(model_.get())) : 0U;
+    if (model_id != 0U) {
+        emit_runtime_event_v1(to_llama_runtime_event_v1(EventDispatchSpec{
+            .category = EventCategory::Unload,
+            .kind = EventKind::UnloadStarted,
+            .emitter = EventEmitterKind::WorkerThread,
+            .ids = EventIds{.model_id = model_id},
+        }));
+    }
+    mtp_ctx_.reset();
+    mtp_model_.reset();
+    ctx_.reset();
+    chat_templates_ = ChatTemplates{};
+    model_.reset();
+    if (model_id != 0U) {
+        emit_runtime_event_v1(to_llama_runtime_event_v1(EventDispatchSpec{
+            .category = EventCategory::Unload,
+            .kind = EventKind::UnloadCompleted,
+            .emitter = EventEmitterKind::WorkerThread,
+            .ids = EventIds{.model_id = model_id},
+        }));
+    }
 }
 
 std::expected<StagedModel, StagedFailure> StagedModel::open(const std::string& path,
@@ -745,21 +1034,33 @@ std::expected<StagedModel, StagedFailure> StagedModel::open(const std::string& p
 // NOLINTBEGIN(skippy-no-raw-pointer): C API boundary for llama_model_load_from_{file,parts}_stage
 std::expected<StagedModel, StagedFailure> StagedModel::open(const std::string& path,
                                                             const StagedOpenConfig& config) {
+    StagedOpenEventScope event_scope{config};
+    event_scope.emit_started(path);
     if (path.empty()) {
-        return fail_invalid("model path is required");
+        auto err = fail_invalid("model path is required");
+        event_scope.emit_failure(err.error());
+        return err;
     }
     if (auto valid = validate_stage_plan(config); !valid) {
+        event_scope.emit_failure(valid.error());
         return std::unexpected(valid.error());
     }
     const auto placement = skippy::host_expert_placement(config.host_experts);
     if (!placement) {
-        return fail_invalid(skippy::describe(placement.error()));
+        auto err = fail_invalid(skippy::describe(placement.error()));
+        event_scope.emit_failure(err.error());
+        return err;
     }
 
     llama_model_params params{};
     std::array<ggml_backend_dev_t, 2> devices{};
     if (auto ok = prepare_model_params(config, false, params, devices); !ok) {
+        event_scope.emit_failure(ok.error());
         return std::unexpected(ok.error());
+    }
+    if (event_scope.enabled()) {
+        params.progress_callback = &StagedOpenEventScope::progress_trampoline;
+        params.progress_callback_user_data = &event_scope;
     }
 
     const bool staged = has_stage_plan(config);
@@ -777,29 +1078,43 @@ std::expected<StagedModel, StagedFailure> StagedModel::open(const std::string& p
     if (!model) {
         const std::string msg =
             err_buf[0] != '\0' ? std::string{err_buf.data()} : "failed to load llama model";
-        return fail_runtime(msg);
+        auto err = fail_runtime(msg);
+        event_scope.emit_failure(err.error());
+        return err;
     }
-    return finish_open(std::move(model), config, *placement);
+    return finish_open(std::move(model), config, *placement, &event_scope);
 }
 
 std::expected<StagedModel, StagedFailure>
 StagedModel::open_from_parts(std::span<const std::string> paths, const StagedOpenConfig& config) {
+    StagedOpenEventScope event_scope{config};
+    event_scope.emit_started(paths.empty() ? std::string_view{} : std::string_view{paths.front()});
     if (paths.empty() ||
         std::ranges::any_of(paths, [](const std::string& p) { return p.empty(); })) {
-        return fail_invalid("at least one non-empty GGUF part path is required");
+        auto err = fail_invalid("at least one non-empty GGUF part path is required");
+        event_scope.emit_failure(err.error());
+        return err;
     }
     if (auto valid = validate_stage_plan(config); !valid) {
+        event_scope.emit_failure(valid.error());
         return std::unexpected(valid.error());
     }
     const auto placement = skippy::host_expert_placement(config.host_experts);
     if (!placement) {
-        return fail_invalid(skippy::describe(placement.error()));
+        auto err = fail_invalid(skippy::describe(placement.error()));
+        event_scope.emit_failure(err.error());
+        return err;
     }
 
     llama_model_params params{};
     std::array<ggml_backend_dev_t, 2> devices{};
     if (auto ok = prepare_model_params(config, false, params, devices); !ok) {
+        event_scope.emit_failure(ok.error());
         return std::unexpected(ok.error());
+    }
+    if (event_scope.enabled()) {
+        params.progress_callback = &StagedOpenEventScope::progress_trampoline;
+        params.progress_callback_user_data = &event_scope;
     }
 
     std::vector<const char*> part_ptrs;
@@ -822,9 +1137,11 @@ StagedModel::open_from_parts(std::span<const std::string> paths, const StagedOpe
     if (!model) {
         const std::string msg = err_buf[0] != '\0' ? std::string{err_buf.data()}
                                                    : "failed to load llama model from GGUF parts";
-        return fail_runtime(msg);
+        auto err = fail_runtime(msg);
+        event_scope.emit_failure(err.error());
+        return err;
     }
-    return finish_open(std::move(model), config, *placement);
+    return finish_open(std::move(model), config, *placement, &event_scope);
 }
 
 std::expected<void, StagedFailure>

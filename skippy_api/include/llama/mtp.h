@@ -129,6 +129,9 @@ public:
 
 private:
     friend struct detail::MtpEngine;
+    friend std::expected<skippy::Token, MtpFailure>
+    greedy_sample_context(const llama_model* model, llama_context* ctx, std::int32_t row_index,
+                          MtpScratch& scratch) noexcept;
 
     std::vector<llama_token> batch_tokens_;
     std::vector<llama_token> prefix_tokens_;
@@ -172,6 +175,15 @@ write_nextn_embeddings_rows(llama_context* ctx, MtpNextnRowSlice slice,
 [[nodiscard]] std::expected<skippy::Token, MtpFailure>
 greedy_sample_context(const llama_model* model, llama_context* ctx,
                       std::int32_t row_index) noexcept;
+
+/// Overload reusing `scratch.suppress_mask()` across repeated calls.
+[[nodiscard]] std::expected<skippy::Token, MtpFailure>
+greedy_sample_context(const llama_model* model, llama_context* ctx, std::int32_t row_index,
+                      MtpScratch& scratch) noexcept;
+
+/// Returns true when `model` declares the Inkling architecture (`general.architecture ==
+/// "inkling"`).
+[[nodiscard]] bool model_is_inkling(const llama_model* model) noexcept;
 
 /// Clears MTP sidecar sequence memory and resets `state` to `session_pos`.
 void clear_mtp_state(const MtpTargetHandles& handles, skippy::SessionPosition session_pos,

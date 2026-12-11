@@ -622,12 +622,12 @@ decode_stage_checked(llama_context* ctx, llama_batch batch, const StageDecodeInp
                      std::size_t token_count) noexcept;
 
 [[nodiscard]] std::expected<void, NativeExecutionFailure>
-read_context_activation_frame(const llama_context* ctx, const ActivationFrameReadoutSpec& spec,
+read_context_activation_frame(llama_context* ctx, const ActivationFrameReadoutSpec& spec,
                               llama_activation_frame_desc& out_desc,
                               std::vector<std::byte>& out_payload) noexcept;
 
 [[nodiscard]] std::expected<void, NativeExecutionFailure>
-read_context_activation_frame_into(const llama_context* ctx, const ActivationFrameReadoutSpec& spec,
+read_context_activation_frame_into(llama_context* ctx, const ActivationFrameReadoutSpec& spec,
                                    PreparedExport& out_export) noexcept;
 // NOLINTEND(skippy-no-raw-pointer)
 

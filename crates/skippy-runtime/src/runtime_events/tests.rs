@@ -199,8 +199,12 @@ pub(crate) fn assert_model_open_events_success() {
             callback(ptr::null(), (*reporter).user_data);
         }
 
-        let mut too_small =
-            make_raw_runtime_event(RUNTIME_EVENT_KIND_MODEL_OPEN_STARTED, 0, Status::Ok, b"ignored");
+        let mut too_small = make_raw_runtime_event(
+            RUNTIME_EVENT_KIND_MODEL_OPEN_STARTED,
+            0,
+            Status::Ok,
+            b"ignored",
+        );
         too_small.struct_size = std::mem::offset_of!(RawRuntimeEvent, numeric_summary_0) as u32 - 1;
         unsafe {
             callback(&too_small, (*reporter).user_data);

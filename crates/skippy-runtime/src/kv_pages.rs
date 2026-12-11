@@ -560,12 +560,12 @@ impl StageSession {
             return Err(err);
         }
         if !tokens.is_empty() {
-            let skippy_tokens: Vec<skippy::Token> =
-                tokens.iter().copied().map(skippy::Token).collect();
-            if let Err(err) = self
-                .staged_mut()
-                .and_then(|staged| staged.restore_token_history(&skippy_tokens).map_err(stage_error))
-            {
+            let skippy_tokens = skippy::Token::from_i32_slice(tokens);
+            if let Err(err) = self.staged_mut().and_then(|staged| {
+                staged
+                    .restore_token_history(skippy_tokens)
+                    .map_err(stage_error)
+            }) {
                 rollback(self);
                 return Err(err);
             }

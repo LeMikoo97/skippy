@@ -1105,4 +1105,14 @@ std::expected<void, StateFailure> import_llama_sequence_state(llama_context* ctx
 
 // NOLINTEND(skippy-no-raw-pointer)
 
+static_assert(sizeof(llama_kv_page_component_desc) == 80U);
+static_assert(offsetof(llama_kv_page_component_desc, token_start) == 8U);
+static_assert(offsetof(llama_kv_page_component_desc, payload_offset) == 56U);
+static_assert(offsetof(llama_kv_page_component_desc, flags) == 72U);
+
+static_assert(sizeof(llama_kv_page_desc) == 248U);
+static_assert(offsetof(llama_kv_page_desc, token_start) == 16U);
+static_assert(offsetof(llama_kv_page_desc, payload_bytes) == 64U);
+static_assert(offsetof(llama_kv_page_desc, components) == 88U);
+
 } // namespace skippy::llama

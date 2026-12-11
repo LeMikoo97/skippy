@@ -367,18 +367,40 @@ pub unsafe extern "C" fn llama_set_embeddings_nextn(ctx: *mut Opaque, value: boo
     unsafe { llama::llama_set_embeddings_nextn(ctx.cast(), value, masked) }
 }
 
-// `include/llama.h` binds inside `extern "C"`, so these upstream entry points
-// resolve by their undecorated names on every platform. The pinned upstream
-// moved them there from the C++ staging header `src/llama-ext.h`; the
-// undecorated names stay stable; keep these parameter types synchronized with
-// the generated bindings because C symbol names do not encode signatures.
-unsafe extern "C" {
-    pub fn llama_get_embeddings_nextn(ctx: *mut Opaque) -> *mut f32;
-    pub fn llama_set_embeddings_layer_inp(ctx: *mut Opaque, lid: u32, value: bool);
-    pub fn llama_get_embeddings_layer_inp(ctx: *mut Opaque, lid: u32) -> *mut f32;
-    pub fn llama_model_target_layer_ids(model: *const Opaque) -> *const i32;
-    pub fn llama_model_target_layer_ids_n(model: *const Opaque) -> u32;
-    pub fn llama_model_dflash_selector_top_k(model: *const Opaque) -> i32;
+/// # Safety
+/// `ctx` must be a live upstream llama context owned by this runtime.
+pub unsafe extern "C" fn llama_get_embeddings_nextn(ctx: *mut Opaque) -> *mut f32 {
+    unsafe { llama::llama_get_embeddings_nextn(ctx.cast()) }
+}
+
+/// # Safety
+/// `ctx` must be a live upstream llama context owned by this runtime.
+pub unsafe extern "C" fn llama_set_embeddings_layer_inp(ctx: *mut Opaque, lid: u32, value: bool) {
+    unsafe { llama::llama_set_embeddings_layer_inp(ctx.cast(), lid, value) }
+}
+
+/// # Safety
+/// `ctx` must be a live upstream llama context owned by this runtime.
+pub unsafe extern "C" fn llama_get_embeddings_layer_inp(ctx: *mut Opaque, lid: u32) -> *mut f32 {
+    unsafe { llama::llama_get_embeddings_layer_inp(ctx.cast(), lid) }
+}
+
+/// # Safety
+/// `model` must be a live upstream llama model owned by this runtime.
+pub unsafe extern "C" fn llama_model_target_layer_ids(model: *const Opaque) -> *const i32 {
+    unsafe { llama::llama_model_target_layer_ids(model.cast()) }
+}
+
+/// # Safety
+/// `model` must be a live upstream llama model owned by this runtime.
+pub unsafe extern "C" fn llama_model_target_layer_ids_n(model: *const Opaque) -> u32 {
+    unsafe { llama::llama_model_target_layer_ids_n(model.cast()) }
+}
+
+/// # Safety
+/// `model` must be a live upstream llama model owned by this runtime.
+pub unsafe extern "C" fn llama_model_dflash_selector_top_k(model: *const Opaque) -> i32 {
+    unsafe { llama::llama_model_dflash_selector_top_k(model.cast()) }
 }
 
 // `src/llama-ext.h` is a C++ staging header, so its entry points keep C++

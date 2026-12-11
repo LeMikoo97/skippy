@@ -271,7 +271,10 @@ impl BindingGenerator {
                          llama_synchronize|llama_memory_clear|llama_n_seq_max|llama_n_rs_seq|\
                          llama_model_n_layer_nextn|llama_model_n_embd_inp|\
                          llama_model_n_embd_out|llama_set_embeddings_nextn|\
-                         llama_get_embeddings_nextn_ith|\
+                         llama_get_embeddings_nextn|llama_get_embeddings_nextn_ith|\
+                         llama_set_embeddings_layer_inp|llama_get_embeddings_layer_inp|\
+                         llama_model_target_layer_ids|llama_model_target_layer_ids_n|\
+                         llama_model_dflash_selector_top_k|\
                          llama_memory_seq_rm|llama_get_logits_ith|llama_n_ctx|llama_n_batch|\
                          llama_n_ubatch|llama_model_n_embd|llama_model_n_layer|\
                          llama_model_rope_type|llama_set_causal_attn|\

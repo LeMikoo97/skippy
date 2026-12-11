@@ -2,6 +2,7 @@
 
 #include "llama/batch_limit.h"
 #include "llama/context_capacity.h"
+#include "llama/decode_checked.h"
 #include "skippy/narrow.h"
 
 #include <algorithm>
@@ -22,12 +23,18 @@ namespace {
     return std::unexpected(SystemOneFailure{.code = code, .message = std::move(message)});
 }
 
-// NOLINTBEGIN(skippy-no-raw-pointer): borrowed llama_model pointer cleared via RAII on scope exit
+// NOLINTBEGIN(skippy-no-raw-pointer): borrowed llama_model and llama_context pointers restored via RAII on scope exit
 class DiffusionResetGuard {
 public:
-    explicit DiffusionResetGuard(llama_model* model) noexcept : model_(model) {}
+    explicit DiffusionResetGuard(llama_model* model, llama_context* ctx) noexcept
+        : model_(model), ctx_(ctx),
+          prev_causal_attn_(ctx != nullptr ? llama_get_causal_attn(ctx) : true) {}
 
     ~DiffusionResetGuard() {
+        if (ctx_ != nullptr) {
+            llama_synchronize(ctx_);
+            llama_set_causal_attn(ctx_, prev_causal_attn_);
+        }
         if (model_ != nullptr) {
             llama_diffusion_set_sc(model_, nullptr, 0.0F, 1.0F, false);
             llama_diffusion_set_phase(model_, 0, 0, 0);
@@ -41,6 +48,8 @@ public:
 
 private:
     llama_model* model_;
+    llama_context* ctx_;
+    bool prev_causal_attn_;
 };
 // NOLINTEND(skippy-no-raw-pointer)
 
@@ -91,21 +100,9 @@ private:
 
 // NOLINTBEGIN(skippy-no-raw-pointer): borrowed non-owning llama_model/llama_context pointers and logits views
 
-[[nodiscard]] std::int32_t decode_batch(llama_context* ctx, llama_batch& batch) noexcept {
-#ifdef __clang__
-#pragma clang diagnostic push
-#pragma clang diagnostic ignored "-Wdeprecated-declarations"
-#elifdef __GNUC__
-#pragma GCC diagnostic push
-#pragma GCC diagnostic ignored "-Wdeprecated-declarations"
-#endif
-    const std::int32_t status = llama_decode(ctx, batch);
-#ifdef __clang__
-#pragma clang diagnostic pop
-#elifdef __GNUC__
-#pragma GCC diagnostic pop
-#endif
-    return status;
+[[nodiscard]] std::expected<void, DecodeStatus> decode_batch(llama_context* ctx,
+                                                             llama_batch& batch) noexcept {
+    return decode_checked(ctx, batch);
 }
 
 struct PreparedSystemOneRead {
@@ -217,8 +214,9 @@ prefill_prompt_chunks(llama_model* model, llama_context* ctx, llama_seq_id seq_i
             batch.seq_id[idx][0] = seq_id;
             batch.logits[idx] = (idx + 1 == chunk_count) ? 1 : 0;
         }
-        if (decode_batch(ctx, batch) != 0) {
-            return fail(SystemOneErrorCode::RuntimeError, "DiffusionGemma prompt prefill failed");
+        if (const auto decoded = decode_batch(ctx, batch); !decoded.has_value()) {
+            return fail(SystemOneErrorCode::RuntimeError,
+                        std::string(describe_decode_status(decoded.error())));
         }
     }
     return {};
@@ -246,8 +244,9 @@ run_canvas_read(llama_model* model, llama_context* ctx, llama_seq_id seq_id, lla
         batch.seq_id[idx][0] = seq_id;
         batch.logits[idx] = (canvas_u32 && prepared.plan.is_active_position(*canvas_u32)) ? 1 : 0;
     }
-    if (decode_batch(ctx, batch) != 0) {
-        return fail(SystemOneErrorCode::RuntimeError, "DiffusionGemma canvas read failed");
+    if (const auto decoded = decode_batch(ctx, batch); !decoded.has_value()) {
+        return fail(SystemOneErrorCode::RuntimeError,
+                    std::string(describe_decode_status(decoded.error())));
     }
     llama_synchronize(ctx);
     return {};
@@ -317,7 +316,7 @@ system_one_read(llama_model* model, llama_context* ctx, llama_seq_id seq_id,
         return std::unexpected(prepared.error());
     }
 
-    DiffusionResetGuard reset_guard{model};
+    DiffusionResetGuard reset_guard{model, ctx};
     llama_synchronize(ctx);
     llama_set_causal_attn(ctx, false);
     llama_diffusion_set_sc(model, nullptr, 0.0F, 1.0F, false);

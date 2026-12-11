@@ -97,12 +97,18 @@ std::optional<StateResidency> residency_of(std::int32_t value) noexcept {
 namespace {
 /// Appends bytes to an arena and returns the slice naming them; the twin of
 /// the helper in stage_plan.cpp for the direct-to-plan materialise path.
-ArenaSlice arena_put(std::string& arena, std::string_view bytes) {
+std::expected<ArenaSlice, PlanFailure> arena_put(std::string& arena, std::string_view bytes) {
     const auto offset = skippy::narrow<std::uint32_t>(arena.size());
     const auto length = skippy::narrow<std::uint32_t>(bytes.size());
+    if (!offset.has_value() || !length.has_value()) {
+        return std::unexpected(PlanFailure{
+            .code = PlanError::Rejected,
+            .message = "identity arena slice offset or length overflows uint32_t",
+        });
+    }
     const ArenaSlice slice{
-        .offset = offset.value_or(0),
-        .length = length.value_or(0),
+        .offset = *offset,
+        .length = *length,
     };
     arena.append(bytes);
     return slice;
@@ -136,10 +142,12 @@ append_values(const llama_stage_plan& plan, std::size_t profile_index,
         // Arena put: append the bytes, remember the slice. One arena growth for
         // the whole plan instead of an allocation per identity.
         const auto identity_slice = arena_put(arena, *identity);
+        if (!identity_slice.has_value()) return std::unexpected(identity_slice.error());
         const auto binding_slice = arena_put(arena, *binding);
+        if (!binding_slice.has_value()) return std::unexpected(binding_slice.error());
         storage.push_back(FrontierValue{
-            .identity = ValueIdentitySlice{identity_slice},
-            .binding = ValueBindingSlice{binding_slice},
+            .identity = ValueIdentitySlice{*identity_slice},
+            .binding = ValueBindingSlice{*binding_slice},
         });
     }
     return {};
@@ -479,9 +487,9 @@ std::expected<StagePlan, PlanFailure> StagePlanHandle::materialize() const {
         if (auto ok = check(status, err_buf); !ok.has_value()) return std::unexpected(ok.error());
         auto identity = read_view(*plan_, value.identity);
         if (!identity.has_value()) return std::unexpected(identity.error());
-        plan.resident_identities.push_back(TensorSlice{
-            arena_put(plan.identity_arena, *identity),
-        });
+        const auto slice = arena_put(plan.identity_arena, *identity);
+        if (!slice.has_value()) return std::unexpected(slice.error());
+        plan.resident_identities.push_back(TensorSlice{*slice});
     }
 
     const auto profile_count =

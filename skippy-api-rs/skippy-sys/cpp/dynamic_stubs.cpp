@@ -84,6 +84,7 @@ namespace {
     X(ggml_backend_buft_get_device, ggml_backend_dev_t, (ggml_backend_buffer_type_t buft), (buft)) \
     X(ggml_backend_dev_backend_reg, ggml_backend_reg_t, (ggml_backend_dev_t device), (device))     \
     X(ggml_backend_dev_by_name, ggml_backend_dev_t, (const char* name), (name))                    \
+    X(ggml_backend_dev_by_type, ggml_backend_dev_t, (enum ggml_backend_dev_type type), (type))     \
     X(ggml_backend_dev_count, size_t, (void), ())                                                  \
     X(ggml_backend_dev_get, ggml_backend_dev_t, (size_t index), (index))                           \
     X(ggml_backend_dev_get_props, void,                                                            \
@@ -173,6 +174,7 @@ namespace {
     X(llama_emit_runtime_event_v1, void, (const struct llama_runtime_event_v1* event), (event))    \
     X(llama_encode, int32_t, (struct llama_context * ctx, struct llama_batch batch), (ctx, batch)) \
     X(llama_free, void, (struct llama_context * ctx), (ctx))                                       \
+    X(llama_get_causal_attn, bool, (const struct llama_context* ctx), (ctx))                       \
     X(llama_get_ctx_other, struct llama_context*, (struct llama_context * ctx), (ctx))             \
     X(llama_get_embeddings_ith, float*, (struct llama_context * ctx, int32_t i), (ctx, i))         \
     X(llama_get_embeddings_nextn_ith, float*, (struct llama_context * ctx, int32_t i), (ctx, i))   \
@@ -210,8 +212,11 @@ namespace {
     X(llama_model_free, void, (struct llama_model * model), (model))                               \
     X(llama_model_get_vocab, const struct llama_vocab*, (const struct llama_model* model),         \
       (model))                                                                                     \
+    X(llama_model_has_causal_attn, bool, (const struct llama_model* model), (model))               \
+    X(llama_model_has_classifier_head, bool, (const struct llama_model* model), (model))           \
     X(llama_model_has_decoder, bool, (const struct llama_model* model), (model))                   \
     X(llama_model_has_encoder, bool, (const struct llama_model* model), (model))                   \
+    X(llama_model_is_diffusion, bool, (const struct llama_model* model), (model))                  \
     X(llama_model_is_hybrid, bool, (const struct llama_model* model), (model))                     \
     X(llama_model_is_recurrent, bool, (const struct llama_model* model), (model))                  \
     X(llama_model_load_from_file, struct llama_model*,                                             \
@@ -708,15 +713,6 @@ SKIPPY_SYS_WHISPER_ENTRY_POINTS(SKIPPY_SYS_TARGET)
 SKIPPY_SYS_LAYA_ENTRY_POINTS(SKIPPY_SYS_TARGET)
 SKIPPY_SYS_DIFFUSION_ENTRY_POINTS(SKIPPY_SYS_TARGET)
 
-using llama_model_has_causal_attn_fn = bool (*)(const struct llama_model* model);
-std::atomic<llama_model_has_causal_attn_fn> llama_model_has_causal_attn_target{nullptr};
-
-using llama_model_is_diffusion_fn = bool (*)(const struct llama_model* model);
-std::atomic<llama_model_is_diffusion_fn> llama_model_is_diffusion_target{nullptr};
-
-using llama_model_has_classifier_head_fn = bool (*)(const struct llama_model* model);
-std::atomic<llama_model_has_classifier_head_fn> llama_model_has_classifier_head_target{nullptr};
-
 using ggml_backend_set_buffer_event_callback_fn =
     void (*)(ggml_backend_buffer_event_callback_t callback, void* user_data);
 std::atomic<ggml_backend_set_buffer_event_callback_fn>
@@ -742,8 +738,6 @@ std::atomic<bool> g_whisper_available{false};
 std::atomic<bool> g_laya_available{false};
 /// Set by a bind that resolved every llama_diffusion_* entry point.
 std::atomic<bool> g_diffusion_available{false};
-/// Set by a bind that resolved llama_model_has_causal_attn.
-std::atomic<bool> g_causal_attn_available{false};
 /// Set by a bind that resolved all llama runtime-event entry points.
 std::atomic<bool> g_runtime_events_available{false};
 
@@ -775,24 +769,6 @@ SKIPPY_SYS_ENTRY_POINTS(SKIPPY_SYS_STUB)
 SKIPPY_SYS_WHISPER_ENTRY_POINTS(SKIPPY_SYS_STUB)
 SKIPPY_SYS_LAYA_ENTRY_POINTS(SKIPPY_SYS_STUB)
 SKIPPY_SYS_DIFFUSION_ENTRY_POINTS(SKIPPY_SYS_STUB)
-
-extern "C" bool llama_model_has_causal_attn(const struct llama_model* model) {
-    const llama_model_has_causal_attn_fn target =
-        llama_model_has_causal_attn_target.load(std::memory_order_acquire);
-    return target != nullptr && target(model);
-}
-
-extern "C" bool llama_model_is_diffusion(const struct llama_model* model) {
-    const llama_model_is_diffusion_fn target =
-        llama_model_is_diffusion_target.load(std::memory_order_acquire);
-    return target != nullptr && target(model);
-}
-
-extern "C" bool llama_model_has_classifier_head(const struct llama_model* model) {
-    const llama_model_has_classifier_head_fn target =
-        llama_model_has_classifier_head_target.load(std::memory_order_acquire);
-    return target != nullptr && target(model);
-}
 
 extern "C" void
 ggml_backend_set_buffer_event_callback(ggml_backend_buffer_event_callback_t callback,
@@ -877,6 +853,20 @@ extern "C" bool skippy_sys_bind_dynamic_symbols(const void* (*lookup)(const char
         return false;
     }
 
+#ifdef SKIPPY_EXPECTED_ABI_FINGERPRINT
+    const uint64_t runtime_fingerprint = llama_skippy_abi_fingerprint_resolved();
+    if (runtime_fingerprint != SKIPPY_EXPECTED_ABI_FINGERPRINT) {
+        std::fprintf(stderr,
+                     "skippy-sys: native runtime ABI fingerprint 0x%016llx does not match "
+                     "expected 0x%016llx\n",
+                     static_cast<unsigned long long>(runtime_fingerprint),
+                     static_cast<unsigned long long>(SKIPPY_EXPECTED_ABI_FINGERPRINT));
+        std::fflush(stderr);
+        g_runtime_events_available.store(false, std::memory_order_release);
+        return false;
+    }
+#endif
+
 #define SKIPPY_SYS_STORE(name, result, parameters, arguments)                                      \
     name##_target.store(name##_resolved, std::memory_order_release);
     SKIPPY_SYS_ENTRY_POINTS(SKIPPY_SYS_STORE)
@@ -943,20 +933,6 @@ extern "C" bool skippy_sys_bind_dynamic_symbols(const void* (*lookup)(const char
     SKIPPY_SYS_DIFFUSION_ENTRY_POINTS(SKIPPY_SYS_DIFFUSION_STORE)
     g_diffusion_available.store(diffusion_complete, std::memory_order_release);
 
-    const auto causal_attn_resolved = reinterpret_cast<llama_model_has_causal_attn_fn>(
-        const_cast<void*>(lookup("llama_model_has_causal_attn", ctx)));
-    llama_model_has_causal_attn_target.store(causal_attn_resolved, std::memory_order_release);
-    g_causal_attn_available.store(causal_attn_resolved != nullptr, std::memory_order_release);
-
-    const auto is_diffusion_resolved = reinterpret_cast<llama_model_is_diffusion_fn>(
-        const_cast<void*>(lookup("llama_model_is_diffusion", ctx)));
-    llama_model_is_diffusion_target.store(is_diffusion_resolved, std::memory_order_release);
-
-    const auto classifier_head_resolved = reinterpret_cast<llama_model_has_classifier_head_fn>(
-        const_cast<void*>(lookup("llama_model_has_classifier_head", ctx)));
-    llama_model_has_classifier_head_target.store(classifier_head_resolved,
-                                                 std::memory_order_release);
-
     const auto buffer_event_resolved = reinterpret_cast<ggml_backend_set_buffer_event_callback_fn>(
         const_cast<void*>(lookup("ggml_backend_set_buffer_event_callback", ctx)));
     ggml_backend_set_buffer_event_callback_target.store(buffer_event_resolved,
@@ -998,11 +974,6 @@ extern "C" bool skippy_sys_dynamic_laya_available() noexcept {
 /// Whether the bound runtime exports the DiffusionGemma system-one entry points.
 extern "C" bool skippy_sys_dynamic_diffusion_available() noexcept {
     return g_diffusion_available.load(std::memory_order_acquire);
-}
-
-/// Whether the bound runtime exports `llama_model_has_causal_attn`.
-extern "C" bool skippy_sys_dynamic_causal_attn_available() noexcept {
-    return g_causal_attn_available.load(std::memory_order_acquire);
 }
 
 /// Whether the bound runtime exports the `llama_*runtime_event*` hooks.

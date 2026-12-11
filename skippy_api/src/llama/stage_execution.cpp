@@ -2,6 +2,8 @@
 
 #include "llama/batch_limit.h"
 #include "llama/context_capacity.h"
+#include "llama/mtp.h"
+#include "mtp_draft.h"
 
 #include <algorithm>
 #include <array>
@@ -569,7 +571,7 @@ build_iteration_plan(const NativeStageCapabilities& caps, const BatchExecutionTa
         if (!planned.has_value()) {
             return fail_plan(NativeExecutionError::PlanRejected, planned.error());
         }
-        return *planned;
+        return std::move(*planned);
     } catch (const std::bad_alloc&) {
         return std::unexpected(NativeExecutionFailure::out_of_memory());
     } catch (const std::exception& err) {
@@ -2165,9 +2167,107 @@ std::expected<void, NativeExecutionFailure> decode_stage_checked(llama_context* 
 
 namespace {
 
+struct ExternalMtpPartSpec {
+    std::int32_t n_embd = 0;
+    std::uint32_t token_count = 0U;
+    std::size_t ext_mtp_floats = 0U;
+    std::size_t total_bytes = 0U;
+};
+
+struct ExternalMtpPartOffsets {
+    std::size_t offset = 0U;
+    std::size_t bytes = 0U;
+    std::size_t next_total = 0U;
+};
+
+[[nodiscard]] std::expected<ExternalMtpPartOffsets, NativeExecutionFailure>
+append_external_mtp_part(const ExternalMtpPartSpec& spec,
+                         llama_activation_part_desc& mtp_part) noexcept {
+    const auto bytes_opt = skippy::checked_mul<std::size_t>(spec.ext_mtp_floats, sizeof(float));
+    if (!bytes_opt.has_value()) {
+        return fail_with(NativeExecutionError::ExportCopyFailed,
+                         "external MTP embedding payload overflows size_t");
+    }
+    const auto next_total = skippy::checked_add<std::size_t>(spec.total_bytes, *bytes_opt);
+    if (!next_total.has_value()) {
+        return fail_with(NativeExecutionError::ExportCopyFailed,
+                         "activation export frame payload overflows size_t");
+    }
+
+    std::ranges::copy(skippy::kMtpInputEmbeddingIdentityBytes, mtp_part.identity);
+    mtp_part.ggml_type = static_cast<std::uint32_t>(GGML_TYPE_F32);
+    mtp_part.rank = 2U;
+    mtp_part.token_axis = 1;
+    // NOLINTNEXTLINE(bugprone-signed-bitwise): upstream llama-stage.h shifts unsigned literal by 0
+    mtp_part.flags = LLAMA_ACTIVATION_PART_OPTIONAL;
+    mtp_part.dimensions[0] = spec.n_embd;
+    mtp_part.dimensions[1] = static_cast<std::int64_t>(spec.token_count);
+    mtp_part.dimensions[2] = 1;
+    mtp_part.dimensions[3] = 1;
+    mtp_part.byte_strides[0] = sizeof(float);
+    mtp_part.byte_strides[1] = static_cast<std::uint64_t>(spec.n_embd) * sizeof(float);
+    mtp_part.byte_strides[2] = 0U;
+    mtp_part.byte_strides[3] = 0U;
+    mtp_part.payload_offset = static_cast<std::uint64_t>(spec.total_bytes);
+    mtp_part.payload_bytes = static_cast<std::uint64_t>(*bytes_opt);
+    return ExternalMtpPartOffsets{
+        .offset = spec.total_bytes,
+        .bytes = *bytes_opt,
+        .next_total = *next_total,
+    };
+}
+
+[[nodiscard]] bool take_valid_inkling_external_mtp(llama_context* ctx, std::uint32_t token_count,
+                                                   const float*& out_data, std::size_t& out_floats,
+                                                   std::int32_t& out_n_embd) noexcept {
+    const llama_model* const model = llama_get_model(ctx);
+    out_n_embd = model != nullptr ? llama_model_n_embd(model) : 0;
+    return model != nullptr && model_is_inkling(model) &&
+           llama_context_take_external_mtp_embeddings(ctx, &out_data, &out_floats) &&
+           out_data != nullptr && out_floats > 0U && token_count > 0U && out_n_embd > 0 &&
+           out_floats ==
+               static_cast<std::size_t>(out_n_embd) * static_cast<std::size_t>(token_count);
+}
+
+[[nodiscard]] std::expected<std::size_t, NativeExecutionFailure> collect_context_activation_exports(
+    llama_context* ctx, std::size_t export_count, llama_activation_frame_desc& out_desc,
+    std::array<const ggml_tensor*, LLAMA_ACTIVATION_MAX_PARTS>& tensors) noexcept {
+    std::size_t total_bytes = 0U;
+    std::expected<void, NativeExecutionFailure> collect_ok{};
+    (void)std::ranges::find_if(
+        std::views::iota(std::size_t{0}, export_count), [&](std::size_t idx) {
+            llama_activation_part_desc& part = out_desc.parts[idx];
+            const ggml_tensor* tensor = nullptr;
+            if (!llama_context_activation_export_at(ctx, idx, &part, &tensor) ||
+                tensor == nullptr) {
+                collect_ok = fail_with(NativeExecutionError::ExportCopyFailed,
+                                       "live activation export descriptor is unavailable");
+                return true;
+            }
+            const auto part_bytes = skippy::narrow<std::size_t>(part.payload_bytes);
+            if (!part_bytes.has_value()) {
+                collect_ok = fail_with(NativeExecutionError::ExportCopyFailed,
+                                       "activation export part payload exceeds size_t");
+                return true;
+            }
+            part.payload_offset = static_cast<std::uint64_t>(total_bytes);
+            const auto next_total = skippy::checked_add<std::size_t>(total_bytes, *part_bytes);
+            if (!next_total.has_value()) {
+                collect_ok = fail_with(NativeExecutionError::ExportCopyFailed,
+                                       "activation export frame payload overflows size_t");
+                return true;
+            }
+            total_bytes = *next_total;
+            tensors[idx] = tensor;
+            return false;
+        });
+    if (!collect_ok.has_value()) return std::unexpected(std::move(collect_ok).error());
+    return total_bytes;
+}
+
 template <typename ReserveFn>
 [[nodiscard]] std::expected<void, NativeExecutionFailure>
-read_context_activation_frame_impl(const llama_context* ctx, const ActivationFrameReadoutSpec& spec,
+read_context_activation_frame_impl(llama_context* ctx, const ActivationFrameReadoutSpec& spec,
                                    llama_activation_frame_desc& out_desc,
                                    ReserveFn&& reserve_bytes) noexcept {
     if (ctx == nullptr) {
@@ -2185,48 +2285,50 @@ read_context_activation_frame_impl(const llama_context* ctx, const ActivationFra
         std::ranges::copy(spec.frontier_identity.as_bytes(), out_desc.frontier_identity);
 
         const std::size_t export_count = llama_context_activation_export_count(ctx);
-        if (export_count == 0U) {
+        const float* ext_mtp_data = nullptr;
+        std::size_t ext_mtp_floats = 0;
+        std::int32_t n_embd = 0;
+        const bool want_ext_mtp = take_valid_inkling_external_mtp(
+            ctx, spec.token_count, ext_mtp_data, ext_mtp_floats, n_embd);
+
+        const std::size_t total_parts = export_count + (want_ext_mtp ? 1U : 0U);
+        if (total_parts == 0U) {
             reserve_bytes(std::size_t{0});
             return {};
         }
-        if (export_count > LLAMA_ACTIVATION_MAX_PARTS) {
+        if (total_parts > LLAMA_ACTIVATION_MAX_PARTS) {
             return fail_with(NativeExecutionError::ExportCopyFailed,
                              "live context exports exceed LLAMA_ACTIVATION_MAX_PARTS");
         }
         out_desc.part_count =
-            static_cast<std::uint32_t>(export_count); // bounded by: <= LLAMA_ACTIVATION_MAX_PARTS
+            static_cast<std::uint32_t>(total_parts); // bounded by: <= LLAMA_ACTIVATION_MAX_PARTS
 
         std::array<const ggml_tensor*, LLAMA_ACTIVATION_MAX_PARTS> tensors{};
-        std::size_t total_bytes = 0U;
-        std::expected<void, NativeExecutionFailure> collect_ok{};
-        (void)std::ranges::find_if(
-            std::views::iota(std::size_t{0}, export_count), [&](std::size_t idx) {
-                llama_activation_part_desc& part = out_desc.parts[idx];
-                const ggml_tensor* tensor = nullptr;
-                if (!llama_context_activation_export_at(ctx, idx, &part, &tensor) ||
-                    tensor == nullptr) {
-                    collect_ok = fail_with(NativeExecutionError::ExportCopyFailed,
-                                           "live activation export descriptor is unavailable");
-                    return true;
-                }
-                const auto part_bytes = skippy::narrow<std::size_t>(part.payload_bytes);
-                if (!part_bytes.has_value()) {
-                    collect_ok = fail_with(NativeExecutionError::ExportCopyFailed,
-                                           "activation export part payload exceeds size_t");
-                    return true;
-                }
-                part.payload_offset = static_cast<std::uint64_t>(total_bytes);
-                const auto next_total = skippy::checked_add<std::size_t>(total_bytes, *part_bytes);
-                if (!next_total.has_value()) {
-                    collect_ok = fail_with(NativeExecutionError::ExportCopyFailed,
-                                           "activation export frame payload overflows size_t");
-                    return true;
-                }
-                total_bytes = *next_total;
-                tensors[idx] = tensor;
-                return false;
-            });
-        if (!collect_ok.has_value()) return std::unexpected(std::move(collect_ok).error());
+        const auto total_bytes_res =
+            collect_context_activation_exports(ctx, export_count, out_desc, tensors);
+        if (!total_bytes_res.has_value()) {
+            return std::unexpected(total_bytes_res.error());
+        }
+        std::size_t total_bytes = *total_bytes_res;
+
+        std::size_t ext_mtp_offset = 0U;
+        std::size_t ext_mtp_bytes = 0U;
+        if (want_ext_mtp) {
+            const auto part_res = append_external_mtp_part(
+                ExternalMtpPartSpec{
+                    .n_embd = n_embd,
+                    .token_count = spec.token_count,
+                    .ext_mtp_floats = ext_mtp_floats,
+                    .total_bytes = total_bytes,
+                },
+                out_desc.parts[export_count]);
+            if (!part_res.has_value()) {
+                return std::unexpected(part_res.error());
+            }
+            ext_mtp_offset = part_res->offset;
+            ext_mtp_bytes = part_res->bytes;
+            total_bytes = part_res->next_total;
+        }
 
         out_desc.payload_bytes = static_cast<std::uint64_t>(total_bytes);
         const std::span<std::byte> dst_span = reserve_bytes(total_bytes);
@@ -2267,7 +2369,12 @@ read_context_activation_frame_impl(const llama_context* ctx, const ActivationFra
                 }
                 return false;
             });
-        return copy_ok;
+        if (!copy_ok.has_value()) return copy_ok;
+        if (want_ext_mtp && ext_mtp_bytes > 0U) {
+            std::memcpy(dst_span.subspan(ext_mtp_offset, ext_mtp_bytes).data(), ext_mtp_data,
+                        ext_mtp_bytes);
+        }
+        return {};
     } catch (const std::bad_alloc&) {
         return std::unexpected(NativeExecutionFailure::out_of_memory());
     } catch (const std::exception& err) {
@@ -2282,7 +2389,7 @@ read_context_activation_frame_impl(const llama_context* ctx, const ActivationFra
 } // namespace
 
 std::expected<void, NativeExecutionFailure>
-read_context_activation_frame(const llama_context* ctx, const ActivationFrameReadoutSpec& spec,
+read_context_activation_frame(llama_context* ctx, const ActivationFrameReadoutSpec& spec,
                               llama_activation_frame_desc& out_desc,
                               std::vector<std::byte>& out_payload) noexcept {
     return read_context_activation_frame_impl(ctx, spec, out_desc,
@@ -2293,7 +2400,7 @@ read_context_activation_frame(const llama_context* ctx, const ActivationFrameRea
 }
 
 std::expected<void, NativeExecutionFailure>
-read_context_activation_frame_into(const llama_context* ctx, const ActivationFrameReadoutSpec& spec,
+read_context_activation_frame_into(llama_context* ctx, const ActivationFrameReadoutSpec& spec,
                                    PreparedExport& out_export) noexcept {
     return read_context_activation_frame_impl(
         ctx, spec, out_export.desc, [&](std::size_t needed) -> std::span<std::byte> {

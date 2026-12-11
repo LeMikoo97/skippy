@@ -2780,14 +2780,34 @@ pub mod ffi {
             rollback: u32,
         ) -> StagedModelResult;
 
+        type BorrowedRuntimeEventReporter = crate::events::BorrowedRuntimeEventReporter;
+
         /// Opens a staged or unsplit model with a full native `StagedOpenConfig`.
         fn open_staged_model(self: Pin<&mut Bridge>, path: &str, config: &StagedOpenConfigRecord) -> StagedModelResult;
+
+        /// Opens a staged or unsplit model with a per-call native runtime-event reporter.
+        #[allow(clippy::missing_safety_doc)]
+        unsafe fn open_staged_model_with_events(
+            self: Pin<&mut Bridge>,
+            path: &str,
+            config: &StagedOpenConfigRecord,
+            reporter: *const BorrowedRuntimeEventReporter,
+        ) -> StagedModelResult;
 
         /// Opens a split GGUF staged model from `paths` with a full native `StagedOpenConfig`.
         fn open_staged_model_from_parts(
             self: Pin<&mut Bridge>,
             paths: &[String],
             config: &StagedOpenConfigRecord,
+        ) -> StagedModelResult;
+
+        /// Opens a split GGUF staged model from `paths` with a per-call native runtime-event reporter.
+        #[allow(clippy::missing_safety_doc)]
+        unsafe fn open_staged_model_from_parts_with_events(
+            self: Pin<&mut Bridge>,
+            paths: &[String],
+            config: &StagedOpenConfigRecord,
+            reporter: *const BorrowedRuntimeEventReporter,
         ) -> StagedModelResult;
 
         /// Attaches an external `LLAMA_CONTEXT_TYPE_MTP` draft model + context to `model`.
@@ -3572,7 +3592,7 @@ pub mod ffi {
 
         #[allow(clippy::missing_safety_doc)]
         unsafe fn read_context_activation_frame(
-            ctx: *const BorrowedLlamaContext,
+            ctx: *mut BorrowedLlamaContext,
             spec: &ActivationFrameReadoutSpecRecord,
         ) -> ActivationFrameReadoutResult;
 
@@ -4105,6 +4125,24 @@ pub mod cachegen_ffi {
         type Id = cxx::type_id!("skippy::ffi::BorrowedCacheGenRecordV1");
         type Kind = cxx::kind::Trivial;
     }
+
+    const _: () = {
+        use std::mem::{align_of, offset_of, size_of};
+
+        assert!(size_of::<BorrowedCacheGenRecordV1>() == 72);
+        assert!(align_of::<BorrowedCacheGenRecordV1>() == 8);
+        assert!(offset_of!(BorrowedCacheGenRecordV1, abi_version) == 0);
+        assert!(offset_of!(BorrowedCacheGenRecordV1, kind) == 4);
+        assert!(offset_of!(BorrowedCacheGenRecordV1, element_bytes) == 8);
+        assert!(offset_of!(BorrowedCacheGenRecordV1, reserved0) == 12);
+        assert!(offset_of!(BorrowedCacheGenRecordV1, output_offset) == 16);
+        assert!(offset_of!(BorrowedCacheGenRecordV1, decoded_bytes) == 24);
+        assert!(offset_of!(BorrowedCacheGenRecordV1, token_count) == 32);
+        assert!(offset_of!(BorrowedCacheGenRecordV1, token_start) == 40);
+        assert!(offset_of!(BorrowedCacheGenRecordV1, total_tokens) == 48);
+        assert!(offset_of!(BorrowedCacheGenRecordV1, payload) == 56);
+        assert!(offset_of!(BorrowedCacheGenRecordV1, payload_bytes) == 64);
+    };
 }
 
 pub use ffi::*;

@@ -145,39 +145,103 @@ sync_native_session_position_and_history(StagedSession& session, SessionPosition
 }
 
 [[nodiscard]] std::expected<void, StateFailure>
-settle_active_inplace_if_needed(llama_context* ctx, SequenceId seq_id,
-                                VerifyWindowHostState& host) noexcept {
-    const std::optional<skippy::VerifyWindowBounds> ib = host.tracker().inplace_bounds();
-    if (!ib.has_value() || ib->token_count() < 2U) {
-        return fail_with(StateErrorCode::RuntimeError,
-                         "active in-place verify window cannot be settled");
-    }
-    const auto rollback_u32 = skippy::narrow<std::uint32_t>(ib->token_count() - 1U);
-    const auto snapshot_pos = skippy::narrow<llama_pos>(ib->token_start().as_size());
-    if (!rollback_u32.has_value() || !snapshot_pos.has_value()) {
+export_recurrent_seq_rolled_back_into(llama_context* ctx, SequenceId seq_id,
+                                      std::uint32_t rollback_tokens, llama_pos snapshot_pos,
+                                      skippy::VerifyCheckpoint& target) noexcept {
+    if (ctx == nullptr || std::to_underlying(seq_id) < 0) {
         return fail_with(StateErrorCode::InvalidArgument,
-                         "in-place verify window bounds exceed native range");
+                         "llama_context and non-negative sequence id are required");
     }
-    skippy::VerifyCheckpoint settled = host.tracker().acquire_checkpoint();
-    std::vector<std::byte> state_buf;
-    // Reuse capacity inside `settled` via export helper.
-    auto exported = export_recurrent_seq_rolled_back_data(ctx, seq_id, *rollback_u32, *snapshot_pos,
-                                                          std::move(state_buf));
-    if (!exported.has_value()) {
-        host.tracker().recycle_checkpoint(std::move(settled));
-        return std::unexpected(std::move(exported).error());
+    std::array<char, kErrBufBytes> err_buf{};
+    std::size_t needed = 0;
+    const enum llama_state_status size_status = llama_recurrent_seq_get_rolled_back_data(
+        ctx, std::to_underlying(seq_id), rollback_tokens, snapshot_pos, nullptr, 0U, &needed,
+        err_buf.data(), err_buf.size());
+    if (size_status != LLAMA_STATE_OK && size_status != LLAMA_STATE_BUFFER_TOO_SMALL) {
+        return fail_with(map_state_status(size_status), err_buf.data());
     }
     try {
-        settled.assign_state(*exported);
+        const std::span<std::byte> dst = target.resize_state(needed);
+        if (needed == 0U) return {};
+        std::size_t written = 0;
+        err_buf.fill('\0');
+        const enum llama_state_status copy_status = llama_recurrent_seq_get_rolled_back_data(
+            ctx, std::to_underlying(seq_id), rollback_tokens, snapshot_pos, dst.data(), dst.size(),
+            &written, err_buf.data(), err_buf.size());
+        if (copy_status != LLAMA_STATE_OK) {
+            return fail_with(map_state_status(copy_status), err_buf.data());
+        }
+        if (written < dst.size()) {
+            (void)target.resize_state(written);
+        }
+        return {};
     } catch (const std::bad_alloc&) {
-        host.tracker().recycle_checkpoint(std::move(settled));
         return std::unexpected(StateFailure{.code = StateErrorCode::OutOfMemory, .message = {}});
+    } catch (...) {
+        return fail_with(StateErrorCode::RuntimeError,
+                         "failed to export rolled-back recurrent state");
     }
-    if (const auto pushed = host.tracker().settle_inplace_to_checkpoint(std::move(settled));
-        !pushed.has_value()) {
-        return fail_with(StateErrorCode::RuntimeError, describe_verify_error(pushed.error()));
+}
+
+[[nodiscard]] std::expected<void, StateFailure>
+export_recurrent_seq_into(llama_context* ctx, SequenceId seq_id,
+                          skippy::VerifyCheckpoint& target) noexcept {
+    if (ctx == nullptr || std::to_underlying(seq_id) < 0) {
+        return fail_with(StateErrorCode::InvalidArgument,
+                         "llama_context and non-negative sequence id are required");
     }
-    return {};
+    const std::size_t needed = llama_recurrent_seq_get_size(ctx, std::to_underlying(seq_id));
+    try {
+        const std::span<std::byte> dst = target.resize_state(needed);
+        if (needed == 0U) return {};
+        std::array<char, kErrBufBytes> err_buf{};
+        std::size_t written = 0;
+        const enum llama_state_status status =
+            llama_recurrent_seq_get_data(ctx, std::to_underlying(seq_id), dst.data(), dst.size(),
+                                         &written, err_buf.data(), err_buf.size());
+        if (status != LLAMA_STATE_OK) {
+            return fail_with(map_state_status(status), err_buf.data());
+        }
+        if (written < dst.size()) {
+            (void)target.resize_state(written);
+        }
+        return {};
+    } catch (const std::bad_alloc&) {
+        return std::unexpected(StateFailure{.code = StateErrorCode::OutOfMemory, .message = {}});
+    } catch (...) {
+        return fail_with(StateErrorCode::RuntimeError, "failed to export recurrent state");
+    }
+}
+
+[[nodiscard]] std::expected<skippy::VerifyCheckpoint, StateFailure>
+prepare_settled_inplace_checkpoint(llama_context* ctx, SequenceId seq_id,
+                                   VerifyWindowHostState& host) noexcept {
+    try {
+        const std::optional<skippy::VerifyWindowBounds> ib = host.tracker().inplace_bounds();
+        if (!ib.has_value() || ib->token_count() < 2U) {
+            return fail_with(StateErrorCode::RuntimeError,
+                             "active in-place verify window cannot be settled");
+        }
+        const auto rollback_u32 = skippy::narrow<std::uint32_t>(ib->token_count() - 1U);
+        const auto snapshot_pos = skippy::narrow<llama_pos>(ib->token_start().as_size());
+        if (!rollback_u32.has_value() || !snapshot_pos.has_value()) {
+            return fail_with(StateErrorCode::InvalidArgument,
+                             "in-place verify window bounds exceed native range");
+        }
+        skippy::VerifyCheckpoint settled = host.tracker().acquire_checkpoint();
+        if (const auto exported = export_recurrent_seq_rolled_back_into(ctx, seq_id, *rollback_u32,
+                                                                        *snapshot_pos, settled);
+            !exported.has_value()) {
+            host.tracker().recycle_checkpoint(std::move(settled));
+            return std::unexpected(exported.error());
+        }
+        return settled;
+    } catch (const std::bad_alloc&) {
+        return std::unexpected(StateFailure{.code = StateErrorCode::OutOfMemory, .message = {}});
+    } catch (...) {
+        return fail_with(StateErrorCode::RuntimeError,
+                         "failed to prepare settled verify checkpoint");
+    }
 }
 
 [[nodiscard]] skippy::VerifyActivationInput capture_verify_activation(
@@ -347,55 +411,139 @@ slice_activation_frame_for_replay(const llama_activation_frame_desc& src, std::s
     }
 }
 
-[[nodiscard]] std::expected<void, StateFailure>
-record_verify_checkpoint_or_inplace(const SessionTarget& target, VerifyWindowHostState& host,
-                                    const skippy::VerifyWindowBounds& bounds,
-                                    const VerifyFrameRequest& request) noexcept {
-    try {
-        if (!llama_memory_needs_verify_checkpoint(target.ctx)) return {};
-        const skippy::VerifyRollbackEligibility eligibility =
-            inspect_verify_rollback_eligibility(target.ctx);
-        const auto plan = host.tracker().begin_window(target.position, bounds, eligibility);
-        if (!plan.has_value()) {
-            return fail_with(StateErrorCode::RuntimeError, describe_verify_error(plan.error()));
+class PendingVerifyWindow {
+public:
+    PendingVerifyWindow(VerifyWindowHostState& host, const skippy::VerifyWindowBounds& bounds,
+                        const VerifyFrameRequest& request) noexcept
+        : host_(&host), bounds_(bounds), request_(&request) {}
+
+    PendingVerifyWindow(const PendingVerifyWindow&) = delete;
+    PendingVerifyWindow& operator=(const PendingVerifyWindow&) = delete;
+    PendingVerifyWindow(PendingVerifyWindow&&) = delete;
+    PendingVerifyWindow& operator=(PendingVerifyWindow&&) = delete;
+
+    ~PendingVerifyWindow() {
+        if (committed_) return;
+        if (settled_cp_.has_value()) {
+            host_->tracker().recycle_checkpoint(std::move(*settled_cp_));
         }
-        if (plan->settle_inplace_window.has_value()) {
-            if (const auto settled =
-                    settle_active_inplace_if_needed(target.ctx, target.seq_id, host);
-                !settled.has_value()) {
-                return std::unexpected(settled.error());
-            }
+        if (window_cp_.has_value()) {
+            host_->tracker().recycle_checkpoint(std::move(*window_cp_));
         }
-        std::array<std::byte, sizeof(llama_activation_frame_desc)> desc_storage{};
-        const skippy::VerifyActivationInput act_in =
-            capture_verify_activation(request.input_desc, request.input_payload, desc_storage);
-        if (plan->mode == skippy::VerifyWindowMode::InPlace) {
-            host.tracker().record_inplace(bounds, request.tokens, act_in);
-            return {};
-        }
-        if (target.position.as_size() == 0U) return {};
-        skippy::VerifyCheckpoint cp = host.tracker().acquire_checkpoint();
-        cp.record_inputs(bounds, request.tokens, act_in);
-        auto state_data = export_recurrent_seq_data(target.ctx, target.seq_id);
-        if (!state_data.has_value()) {
-            host.tracker().recycle_checkpoint(std::move(cp));
-            return std::unexpected(std::move(state_data).error());
-        }
-        cp.assign_state(*state_data);
-        if (const auto pushed = host.tracker().push_checkpoint(std::move(cp));
-            !pushed.has_value()) {
-            return fail_with(StateErrorCode::RuntimeError, describe_verify_error(pushed.error()));
-        }
-        return {};
-    } catch (const std::bad_alloc&) {
-        return std::unexpected(StateFailure{.code = StateErrorCode::OutOfMemory, .message = {}});
-    } catch (const std::exception& err) {
-        return fail_with(StateErrorCode::RuntimeError, err.what());
-    } catch (...) {
-        return fail_with(StateErrorCode::RuntimeError,
-                         "verify checkpoint recording failed unexpectedly");
     }
-}
+
+    [[nodiscard]] std::expected<void, StateFailure> prepare(const SessionTarget& target) noexcept {
+        try {
+            if (!llama_memory_needs_verify_checkpoint(target.ctx)) return {};
+            const skippy::VerifyRollbackEligibility eligibility =
+                inspect_verify_rollback_eligibility(target.ctx);
+            const auto plan = host_->tracker().begin_window(target.position, bounds_, eligibility);
+            if (!plan.has_value()) {
+                return fail_with(StateErrorCode::RuntimeError, describe_verify_error(plan.error()));
+            }
+            const bool need_settle = plan->settle_inplace_window.has_value();
+            const bool need_cp = (plan->mode == skippy::VerifyWindowMode::Checkpointed) &&
+                                 (target.position.as_size() > 0U);
+            const std::size_t new_slots = (need_settle ? 1U : 0U) + (need_cp ? 1U : 0U);
+            if (host_->tracker().active_checkpoint_count() + new_slots >
+                skippy::VerifyWindowTracker::kMaxActiveCheckpoints) {
+                return fail_with(StateErrorCode::RuntimeError,
+                                 describe_verify_error(skippy::VerifyWindowError::DepthExceeded));
+            }
+            if (need_settle) {
+                auto settled =
+                    prepare_settled_inplace_checkpoint(target.ctx, target.seq_id, *host_);
+                if (!settled.has_value()) {
+                    return std::unexpected(std::move(settled).error());
+                }
+                settled_cp_.emplace(std::move(*settled));
+            }
+            if (plan->mode == skippy::VerifyWindowMode::InPlace) {
+                record_inplace_ = true;
+                active_ = true;
+                return {};
+            }
+            if (!need_cp) {
+                active_ = true;
+                return {};
+            }
+            skippy::VerifyCheckpoint cp = host_->tracker().acquire_checkpoint();
+            const skippy::VerifyActivationInput act_in = capture_verify_activation(
+                request_->input_desc, request_->input_payload, desc_storage_);
+            cp.record_inputs(bounds_, request_->tokens, act_in);
+            if (const auto exported = export_recurrent_seq_into(target.ctx, target.seq_id, cp);
+                !exported.has_value()) {
+                host_->tracker().recycle_checkpoint(std::move(cp));
+                return std::unexpected(exported.error());
+            }
+            window_cp_.emplace(std::move(cp));
+            active_ = true;
+            return {};
+        } catch (const std::bad_alloc&) {
+            return std::unexpected(
+                StateFailure{.code = StateErrorCode::OutOfMemory, .message = {}});
+        } catch (const std::exception& err) {
+            return fail_with(StateErrorCode::RuntimeError, err.what());
+        } catch (...) {
+            return fail_with(StateErrorCode::RuntimeError,
+                             "verify checkpoint preparation failed unexpectedly");
+        }
+    }
+
+    [[nodiscard]] std::expected<void, StateFailure> commit() noexcept {
+        committed_ = true;
+        if (!active_) return {};
+        try {
+            if (settled_cp_.has_value()) {
+                skippy::VerifyCheckpoint settled = std::move(*settled_cp_);
+                settled_cp_.reset();
+                if (const auto pushed =
+                        host_->tracker().settle_inplace_to_checkpoint(std::move(settled));
+                    !pushed.has_value()) {
+                    return fail_with(StateErrorCode::RuntimeError,
+                                     describe_verify_error(pushed.error()));
+                }
+            }
+            if (record_inplace_) {
+                const skippy::VerifyActivationInput act_in = capture_verify_activation(
+                    request_->input_desc, request_->input_payload, desc_storage_);
+                host_->tracker().record_inplace(bounds_, request_->tokens, act_in);
+                return {};
+            }
+            if (window_cp_.has_value()) {
+                skippy::VerifyCheckpoint cp = std::move(*window_cp_);
+                window_cp_.reset();
+                if (const auto pushed = host_->tracker().push_checkpoint(std::move(cp));
+                    !pushed.has_value()) {
+                    return fail_with(StateErrorCode::RuntimeError,
+                                     describe_verify_error(pushed.error()));
+                }
+            }
+            return {};
+        } catch (const std::bad_alloc&) {
+            return std::unexpected(
+                StateFailure{.code = StateErrorCode::OutOfMemory, .message = {}});
+        } catch (const std::exception& err) {
+            return fail_with(StateErrorCode::RuntimeError, err.what());
+        } catch (...) {
+            return fail_with(StateErrorCode::RuntimeError,
+                             "verify checkpoint commit failed unexpectedly");
+        }
+    }
+
+private:
+    // NOLINTBEGIN(skippy-no-raw-pointer): borrowed non-owning host and request references within verify_tokens_frame_sampled
+    VerifyWindowHostState* host_;
+    skippy::VerifyWindowBounds bounds_;
+    const VerifyFrameRequest* request_;
+    // NOLINTEND(skippy-no-raw-pointer)
+    std::array<std::byte, sizeof(llama_activation_frame_desc)> desc_storage_{};
+    std::optional<skippy::VerifyCheckpoint> settled_cp_;
+    std::optional<skippy::VerifyCheckpoint> window_cp_;
+    bool record_inplace_ = false;
+    bool active_ = false;
+    bool committed_ = false;
+};
 
 [[nodiscard]] std::expected<void, StateFailure>
 sync_verify_mtp_inputs(const SessionTarget& target, VerifyWindowHostState& host,
@@ -459,7 +607,8 @@ sync_verify_mtp_inputs(const SessionTarget& target, VerifyWindowHostState& host,
 [[nodiscard]] std::expected<Token, StateFailure>
 sample_single_verify_row(const SessionTarget& target, const llama_vocab& vocab, std::size_t row,
                          std::span<const Token> full_history, skippy::SessionState& session_state,
-                         const VerifyFrameRequest& request, VerifyFrameOutput& out) {
+                         VerifyWindowHostState& host, const VerifyFrameRequest& request,
+                         VerifyFrameOutput& out) {
     const auto row_i32 = skippy::narrow<std::int32_t>(row);
     if (!row_i32.has_value()) {
         return fail_with(StateErrorCode::InvalidArgument, "verify row overflows int32_t");
@@ -475,7 +624,8 @@ sample_single_verify_row(const SessionTarget& target, const llama_vocab& vocab, 
         }
         predicted = *sampled;
     } else {
-        const auto greedy = greedy_sample_context(target.model, target.ctx, *row_i32);
+        const auto greedy =
+            greedy_sample_context(target.model, target.ctx, *row_i32, host.mtp_scratch());
         if (!greedy.has_value()) {
             return fail_with(StateErrorCode::RuntimeError, greedy.error().message);
         }
@@ -560,7 +710,7 @@ sample_and_propose_verify_rows(const SessionTarget& target, VerifyWindowHostStat
         (void)std::ranges::find_if(
             std::views::iota(std::size_t{0}, request.tokens.size()), [&](std::size_t row) {
                 const auto predicted = sample_single_verify_row(target, *vocab, row, full_history,
-                                                                session_state, request, out);
+                                                                session_state, host, request, out);
                 if (!predicted.has_value()) {
                     sample_ok = std::unexpected(predicted.error());
                     return true;
@@ -889,7 +1039,15 @@ settle_verify_before_decode(StagedSession& session, VerifyWindowHostState& host,
     if (!target.has_value()) return std::unexpected(std::move(target).error());
     if (!llama_memory_needs_verify_checkpoint(target->ctx)) return {};
     if (!host.tracker().should_settle_inplace(session_state.position())) return {};
-    return settle_active_inplace_if_needed(target->ctx, target->seq_id, host);
+    auto settled = prepare_settled_inplace_checkpoint(target->ctx, target->seq_id, host);
+    if (!settled.has_value()) {
+        return std::unexpected(std::move(settled).error());
+    }
+    if (const auto pushed = host.tracker().settle_inplace_to_checkpoint(std::move(*settled));
+        !pushed.has_value()) {
+        return fail_with(StateErrorCode::RuntimeError, describe_verify_error(pushed.error()));
+    }
+    return {};
 }
 
 std::expected<std::vector<Token>, StateFailure>
@@ -911,8 +1069,8 @@ verify_tokens_frame_sampled(StagedSession& session, VerifyWindowHostState& host,
         if (!target.has_value()) return std::unexpected(std::move(target).error());
         const auto bounds = validate_verify_frame_preconditions(*target, request);
         if (!bounds.has_value()) return std::unexpected(bounds.error());
-        if (const auto cp_ok = record_verify_checkpoint_or_inplace(*target, host, *bounds, request);
-            !cp_ok.has_value()) {
+        PendingVerifyWindow pending_window{host, *bounds, request};
+        if (const auto cp_ok = pending_window.prepare(*target); !cp_ok.has_value()) {
             return std::unexpected(cp_ok.error());
         }
 
@@ -948,10 +1106,13 @@ verify_tokens_frame_sampled(StagedSession& session, VerifyWindowHostState& host,
                 decode_stage_checked(target->ctx, host.batch_scratch().native_batch(),
                                      decode_inputs, request.tokens.size());
             !decoded.has_value()) {
-            return std::unexpected(
-                fail_with(StateErrorCode::RuntimeError, decoded.error().message));
+            return fail_with(StateErrorCode::RuntimeError, decoded.error().message);
         }
         llama_synchronize(target->ctx);
+
+        if (const auto committed = pending_window.commit(); !committed.has_value()) {
+            return std::unexpected(committed.error());
+        }
 
         if (const auto rec = session_state.record_decoded_tokens(request.tokens);
             !rec.has_value()) {

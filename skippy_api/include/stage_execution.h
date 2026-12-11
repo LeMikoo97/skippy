@@ -611,6 +611,12 @@ struct BatchFrontierPartPlan {
 
 class BatchIterationPlan {
 public:
+    BatchIterationPlan(const BatchIterationPlan&) = delete;
+    BatchIterationPlan& operator=(const BatchIterationPlan&) = delete;
+    BatchIterationPlan(BatchIterationPlan&&) noexcept = default;
+    BatchIterationPlan& operator=(BatchIterationPlan&&) noexcept = default;
+    ~BatchIterationPlan() noexcept = default;
+
     struct State {
         std::vector<std::size_t> token_offsets;
         std::size_t total_tokens = 0;
@@ -626,8 +632,6 @@ public:
         std::vector<ActivationFrameDescriptor> planned_outputs;
         std::vector<BatchFrontierPartPlan> frontier_parts;
     };
-
-    explicit BatchIterationPlan(State state) noexcept : state_(std::move(state)) {}
 
     [[nodiscard]] std::size_t total_tokens() const noexcept { return state_.total_tokens; }
 
@@ -716,9 +720,18 @@ public:
         "first");
 
 private:
+    explicit BatchIterationPlan(State state) noexcept : state_(std::move(state)) {}
+
+    friend std::expected<BatchIterationPlan, StageExecutionError>
+    plan_batch_iteration(const BatchIterationRequest& request);
+
     State state_;
 };
 
+static_assert(!std::is_default_constructible_v<BatchIterationPlan>);
+static_assert(!std::is_constructible_v<BatchIterationPlan, BatchIterationPlan::State>);
+static_assert(!std::is_copy_constructible_v<BatchIterationPlan>);
+static_assert(!std::is_copy_assignable_v<BatchIterationPlan>);
 static_assert(std::is_nothrow_move_constructible_v<BatchIterationPlan>);
 static_assert(std::is_nothrow_move_assignable_v<BatchIterationPlan>);
 static_assert(std::is_nothrow_destructible_v<BatchIterationPlan>);
@@ -755,8 +768,11 @@ struct ExportSliceOp {
 
 class ExportSlicePlan {
 public:
-    ExportSlicePlan(ExportSliceTransferKind kind, std::vector<ExportSliceOp> ops) noexcept
-        : kind_(kind), ops_(std::move(ops)) {}
+    ExportSlicePlan(const ExportSlicePlan&) = delete;
+    ExportSlicePlan& operator=(const ExportSlicePlan&) = delete;
+    ExportSlicePlan(ExportSlicePlan&&) noexcept = default;
+    ExportSlicePlan& operator=(ExportSlicePlan&&) noexcept = default;
+    ~ExportSlicePlan() noexcept = default;
 
     [[nodiscard]] ExportSliceTransferKind kind() const noexcept { return kind_; }
 
@@ -767,9 +783,24 @@ public:
         "first");
 
 private:
+    ExportSlicePlan(ExportSliceTransferKind kind, std::vector<ExportSliceOp> ops) noexcept
+        : kind_(kind), ops_(std::move(ops)) {}
+
+    friend std::expected<ExportSlicePlan, StageExecutionError>
+    plan_batched_export_copy(const ExportSliceRequest& request);
+
     ExportSliceTransferKind kind_;
     std::vector<ExportSliceOp> ops_;
 };
+
+static_assert(!std::is_default_constructible_v<ExportSlicePlan>);
+static_assert(
+    !std::is_constructible_v<ExportSlicePlan, ExportSliceTransferKind, std::vector<ExportSliceOp>>);
+static_assert(!std::is_copy_constructible_v<ExportSlicePlan>);
+static_assert(!std::is_copy_assignable_v<ExportSlicePlan>);
+static_assert(std::is_nothrow_move_constructible_v<ExportSlicePlan>);
+static_assert(std::is_nothrow_move_assignable_v<ExportSlicePlan>);
+static_assert(std::is_nothrow_destructible_v<ExportSlicePlan>);
 
 /// Validates a live export tensor against one request's slice of a batched iteration
 /// and computes the packed or strided-2D transfer operations.

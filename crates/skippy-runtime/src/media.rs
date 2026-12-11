@@ -65,9 +65,8 @@ fn generate_speech_audio_inner(
     language: Option<&CString>,
     cancellation_requested: impl Fn() -> bool,
 ) -> Result<SpeechAudio> {
-    let generator = AudioGenerator(unsafe {
-        native_call!(mtmd_helper_gen_audio_init(lctx, projector.raw))
-    });
+    let generator =
+        AudioGenerator(unsafe { native_call!(mtmd_helper_gen_audio_init(lctx, projector.raw)) });
     if generator.0.is_null() {
         return Err(anyhow!("failed to initialize speech synthesis pipeline"));
     }
@@ -112,8 +111,7 @@ fn generate_speech_audio_inner(
         ..SamplingConfig::default()
     };
     let mut sampled = session.sample_current(Some(&sampling))?;
-    let mut hidden_state =
-        unsafe { skippy_ffi::llama_get_embeddings_ith(lctx, -1) }.cast_const();
+    let mut hidden_state = unsafe { skippy_ffi::llama_get_embeddings_ith(lctx, -1) }.cast_const();
     if hidden_state.is_null() {
         return Err(anyhow!("speech backbone did not produce a hidden state"));
     }
@@ -379,45 +377,86 @@ impl StageModel {
         let lctx = session.llama_context_ptr()?;
 
         session.reset()?;
-        unsafe { skippy_ffi::llama_set_embeddings(lctx, true) };
-        let run_result = (|| -> Result<SpeechAudio> {
-            session.begin_external_decode()?;
-            let inner = generate_speech_audio_inner(
-                projector,
-                session,
-                lctx,
-                config,
-                info.n_channels,
-                &prompt,
-                language.as_ref(),
-                cancellation_requested,
-            );
-            let end_res = session
-                .end_external_decode()
-                .context("end speech external-decode scope");
-            let audio = inner?;
-            end_res?;
-            Ok(audio)
-        })();
-        // Restore logits output even when speech setup or generation exits with an error.
-        unsafe { skippy_ffi::llama_set_embeddings(lctx, false) };
-        match run_result {
-            Ok(audio) => {
-                session
-                    .begin_external_decode()
-                    .context("refresh stage program after speech synthesis")?;
-                session
-                    .end_external_decode()
-                    .context("end stage-program refresh after speech synthesis")?;
-                Ok(audio)
-            }
-            Err(err) => {
-                if session.begin_external_decode().is_ok() {
-                    let _ = session.end_external_decode();
+        struct EmbeddingsResetGuard {
+            lctx: *mut skippy_ffi::Opaque,
+            active: bool,
+        }
+        impl Drop for EmbeddingsResetGuard {
+            fn drop(&mut self) {
+                if self.active {
+                    unsafe { skippy_ffi::llama_set_embeddings(self.lctx, false) };
                 }
-                Err(err)
             }
         }
+        struct SpeechEmbeddingsGuard<'a> {
+            session: &'a mut StageSession,
+            lctx: *mut skippy_ffi::Opaque,
+            finished: bool,
+        }
+        impl<'a> SpeechEmbeddingsGuard<'a> {
+            fn enter(session: &'a mut StageSession, lctx: *mut skippy_ffi::Opaque) -> Result<Self> {
+                unsafe { skippy_ffi::llama_set_embeddings(lctx, true) };
+                let mut reset_guard = EmbeddingsResetGuard { lctx, active: true };
+                session.begin_external_decode()?;
+                reset_guard.active = false;
+                Ok(Self {
+                    session,
+                    lctx,
+                    finished: false,
+                })
+            }
+
+            fn finish(mut self) -> Result<()> {
+                self.finished = true;
+                let end_res = self
+                    .session
+                    .end_external_decode()
+                    .context("end speech external-decode scope");
+                unsafe { skippy_ffi::llama_set_embeddings(self.lctx, false) };
+                let refresh_begin = self
+                    .session
+                    .begin_external_decode()
+                    .context("refresh stage program after speech synthesis");
+                let refresh_end = if refresh_begin.is_ok() {
+                    self.session
+                        .end_external_decode()
+                        .context("end stage-program refresh after speech synthesis")
+                } else {
+                    Ok(())
+                };
+                end_res?;
+                refresh_begin?;
+                refresh_end
+            }
+        }
+        impl Drop for SpeechEmbeddingsGuard<'_> {
+            fn drop(&mut self) {
+                if self.finished {
+                    return;
+                }
+                let _ = self.session.end_external_decode();
+                unsafe { skippy_ffi::llama_set_embeddings(self.lctx, false) };
+                if self.session.begin_external_decode().is_ok() {
+                    let _ = self.session.end_external_decode();
+                }
+            }
+        }
+
+        let speech_guard = SpeechEmbeddingsGuard::enter(session, lctx)?;
+        let audio = generate_speech_audio_inner(
+            projector,
+            speech_guard.session,
+            lctx,
+            config,
+            info.n_channels,
+            &prompt,
+            language.as_ref(),
+            cancellation_requested,
+        );
+        let finish_res = speech_guard.finish();
+        let audio = audio?;
+        finish_res?;
+        Ok(audio)
     }
 
     fn eval_media(
@@ -543,21 +582,94 @@ impl StageModel {
             i32::try_from(session.batch_size()?).context("session batch size exceeds i32")?;
         let lctx = session.llama_context_ptr()?;
 
-        let (eval_status, new_n_past) = session.with_external_decode(|_session| {
-            let mut new_n_past = 0_i32;
-            let eval_status = unsafe {
-                native_call!(mtmd_helper_eval_chunks(
-                    projector.raw,
-                    lctx,
-                    chunks.raw,
-                    n_past,
-                    seq_id,
-                    n_batch,
-                    true,
-                    &mut new_n_past,
-                ))
-            };
-            Ok((eval_status, new_n_past))
+        let mtp_ctx = if session.terminal_stage {
+            unsafe { skippy::companion_mtp_context(lctx.cast()) }
+        } else {
+            std::ptr::null_mut()
+        };
+        let (eval_status, new_n_past) = session.with_external_decode(|session| {
+            if mtp_ctx.is_null() {
+                let mut new_n_past = 0_i32;
+                let eval_status = unsafe {
+                    native_call!(mtmd_helper_eval_chunks(
+                        projector.raw,
+                        lctx,
+                        chunks.raw,
+                        n_past,
+                        seq_id,
+                        n_batch,
+                        true,
+                        &mut new_n_past,
+                    ))
+                };
+                return Ok((eval_status, new_n_past));
+            }
+            let capture_guard = ExternalMtpCaptureGuard::enter(lctx.cast())?;
+            let chunk_count = unsafe { skippy_ffi::mtmd_input_chunks_size(chunks.raw) };
+            let mut cur_n_past = n_past;
+            for index in 0..chunk_count {
+                let chunk = unsafe { skippy_ffi::mtmd_input_chunks_get(chunks.raw, index) };
+                if chunk.is_null() {
+                    return Err(anyhow!("multimodal chunk {index} is null"));
+                }
+                let chunk_type = unsafe { skippy_ffi::mtmd_input_chunk_get_type(chunk) };
+                let chunk_tokens = unsafe { skippy_ffi::mtmd_input_chunk_get_n_tokens(chunk) };
+                if chunk_tokens == 0 {
+                    continue;
+                }
+                let text_tokens = if chunk_type == skippy_ffi::MtmdInputChunkType::Text {
+                    let mut text_token_count = 0usize;
+                    let raw_tokens = unsafe {
+                        skippy_ffi::mtmd_input_chunk_get_tokens_text(chunk, &mut text_token_count)
+                    };
+                    if raw_tokens.is_null() || text_token_count != chunk_tokens {
+                        return Err(anyhow!(
+                            "multimodal text chunk {index} token view did not match its declared token count"
+                        ));
+                    }
+                    unsafe { std::slice::from_raw_parts(raw_tokens, text_token_count) }
+                } else {
+                    &[]
+                };
+                let is_terminal_stage = session.terminal_stage;
+                let mut cb_state = MtpMediaEvalState {
+                    session,
+                    handles: skippy::MtpTargetHandles {
+                        target_ctx: lctx.cast(),
+                        mtp_ctx,
+                        sequence_id: seq_id,
+                        is_terminal_stage,
+                    },
+                    text_tokens,
+                    text_offset: 0,
+                    token_start: cur_n_past,
+                    error: None,
+                };
+                let mut next_n_past = cur_n_past;
+                let status = unsafe {
+                    native_call!(mtmd_helper_eval_chunk_single_with_callback(
+                        projector.raw,
+                        lctx,
+                        chunk,
+                        cur_n_past,
+                        seq_id,
+                        n_batch,
+                        index + 1 == chunk_count,
+                        &mut next_n_past,
+                        Some(sync_media_mtp_microbatch),
+                        (&mut cb_state as *mut MtpMediaEvalState<'_>).cast(),
+                    ))
+                };
+                if let Some(err) = cb_state.error {
+                    return Err(err);
+                }
+                if status != 0 {
+                    return Ok((status, next_n_past));
+                }
+                cur_n_past = next_n_past;
+            }
+            capture_guard.disarm()?;
+            Ok((0, cur_n_past))
         })?;
         if eval_status != 0 {
             return Err(anyhow!(
@@ -700,8 +812,14 @@ impl StageModel {
         let lctx = session.llama_context_ptr()?;
 
         let use_mrope = unsafe { skippy_ffi::mtmd_decode_use_mrope(projector.raw) };
+        let capture_inkling_mtp = session.model.as_ref().is_some_and(|m| m.is_inkling);
         let (token_positions, chunk_frames, copied_tokens, n_past) =
             session.with_external_decode(|session| {
+                let capture_guard = if capture_inkling_mtp {
+                    Some(ExternalMtpCaptureGuard::enter(lctx.cast())?)
+                } else {
+                    None
+                };
                 let chunk_count = unsafe { skippy_ffi::mtmd_input_chunks_size(chunks.raw) };
                 let mut token_positions = Vec::<[i32; 4]>::new();
                 let mut chunk_frames = Vec::new();
@@ -819,6 +937,9 @@ impl StageModel {
                     )?);
                     n_past = new_n_past;
                 }
+                if let Some(guard) = capture_guard {
+                    guard.disarm()?;
+                }
                 Ok((token_positions, chunk_frames, copied_tokens, n_past))
             })?;
 
@@ -886,6 +1007,110 @@ impl StageModel {
             output,
             chunks,
         })
+    }
+}
+
+struct ExternalMtpCaptureGuard {
+    lctx: *mut std::ffi::c_void,
+    enabled: bool,
+}
+
+impl ExternalMtpCaptureGuard {
+    fn enter(lctx: *mut std::ffi::c_void) -> Result<Self> {
+        unsafe { skippy::configure_external_mtp_capture(lctx, true) }
+            .map_err(|err| anyhow!("enable external MTP capture: {err}"))?;
+        Ok(Self {
+            lctx,
+            enabled: true,
+        })
+    }
+
+    fn disarm(mut self) -> Result<()> {
+        self.enabled = false;
+        unsafe { skippy::configure_external_mtp_capture(self.lctx, false) }
+            .map_err(|err| anyhow!("disable external MTP capture: {err}"))
+    }
+}
+
+impl Drop for ExternalMtpCaptureGuard {
+    fn drop(&mut self) {
+        if self.enabled {
+            let _ = unsafe { skippy::configure_external_mtp_capture(self.lctx, false) };
+        }
+    }
+}
+
+struct MtpMediaEvalState<'a> {
+    session: &'a mut StageSession,
+    handles: skippy::MtpTargetHandles,
+    text_tokens: &'a [i32],
+    text_offset: usize,
+    token_start: i32,
+    error: Option<anyhow::Error>,
+}
+
+unsafe extern "C" fn sync_media_mtp_microbatch(count: i32, opaque: *mut std::ffi::c_void) -> i32 {
+    // SAFETY: eval_media passes its live, exclusively borrowed MtpMediaEvalState for the chunk call.
+    let state = unsafe { &mut *opaque.cast::<MtpMediaEvalState<'_>>() };
+    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> Result<()> {
+        let count = usize::try_from(count).context("negative multimodal microbatch count")?;
+        if count == 0 {
+            return Ok(());
+        }
+        let captured = unsafe { skippy::take_external_mtp_embeddings(state.handles.target_ctx) }
+            .map_err(|err| anyhow!("take external MTP embeddings: {err}"))?;
+        if let Some(ref embds) = captured {
+            let sync_input = skippy::MtpSyncInput {
+                token_ids: &[],
+                input_embeddings: embds,
+                token_count: count,
+                token_start: state.token_start,
+            };
+            unsafe {
+                state
+                    .session
+                    .verify_host
+                    .sync_mtp_target_inputs(state.handles, &sync_input)
+            }
+            .map_err(|err| anyhow!("sync MTP media embeddings: {err}"))?;
+        } else if !state.text_tokens.is_empty() {
+            let end = state
+                .text_offset
+                .checked_add(count)
+                .filter(|end| *end <= state.text_tokens.len())
+                .ok_or_else(|| anyhow!("multimodal text microbatch exceeds chunk token count"))?;
+            let tokens = skippy::Token::from_i32_slice(&state.text_tokens[state.text_offset..end]);
+            let sync_input = skippy::MtpSyncInput {
+                token_ids: tokens,
+                input_embeddings: &[],
+                token_count: count,
+                token_start: state.token_start,
+            };
+            unsafe {
+                state
+                    .session
+                    .verify_host
+                    .sync_mtp_target_inputs(state.handles, &sync_input)
+            }
+            .map_err(|err| anyhow!("sync MTP media tokens: {err}"))?;
+            state.text_offset = end;
+        }
+        state.token_start = state
+            .token_start
+            .checked_add(i32::try_from(count).context("MTP token_start exceeds i32")?)
+            .context("MTP token_start overflow")?;
+        Ok(())
+    }));
+    match res {
+        Ok(Ok(())) => 0,
+        Ok(Err(err)) => {
+            state.error = Some(err);
+            -1
+        }
+        Err(_) => {
+            state.error = Some(anyhow!("panic while syncing media MTP microbatch"));
+            -1
+        }
     }
 }
 

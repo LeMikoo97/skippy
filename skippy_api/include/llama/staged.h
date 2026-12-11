@@ -6,7 +6,9 @@
 ///
 /// Ownership:
 ///   ChatTemplates   move-only RAII owner of `llama_chat_templates_handle*`,
-///                   freed via `llama_chat_json_templates_free` (zero `std::mutex`)
+///                   freed via `llama_chat_json_templates_free` (synchronised
+///                   internally inside libllama via
+///                   `llama_chat_templates_handle::mutex`)
 ///   StagedModel     move-only RAII owner of primary `llama_model*`, primary
 ///                   `llama_context*`, optional companion MTP `llama_model*` +
 ///                   `llama_context*`, `ChatTemplates`, and a heap-pinned atomic
@@ -105,7 +107,8 @@ struct ChatTemplateJsonOutput {
     std::string metadata_json;
 };
 
-/// Move-only RAII owner of `llama_chat_templates_handle*` (zero `std::mutex`).
+/// Move-only RAII owner of `llama_chat_templates_handle*`
+/// (synchronised internally via libllama's handle mutex).
 class ChatTemplates {
 public:
     ChatTemplates() noexcept = default;
@@ -197,9 +200,11 @@ struct StagedOpenConfig {
     std::vector<std::string> import_bindings;
     std::vector<std::string> export_identities;
     std::vector<std::string> export_bindings;
-    // NOLINTBEGIN(skippy-no-raw-pointer): optional C progress callback forwarded to llama_model_params
+    // NOLINTBEGIN(skippy-no-raw-pointer): optional C progress and runtime-event callbacks forwarded during open()
     llama_progress_callback progress_callback = nullptr;
     void* progress_callback_user_data = nullptr;
+    llama_runtime_event_cb runtime_event_callback = nullptr;
+    void* runtime_event_user_data = nullptr;
     // NOLINTEND(skippy-no-raw-pointer)
 
     [[nodiscard]] static StagedOpenConfig from_stage_spec(const StageSpec& spec);
@@ -290,9 +295,11 @@ private:
           chat_templates_(std::move(chat_templates)), lanes_(std::move(lanes)), layers_(layers),
           lane_count_(lane_count) {}
 
-    [[nodiscard]] static std::expected<StagedModel, StagedFailure>
-    finish_open(std::unique_ptr<struct llama_model, StagedLlamaModelDeleter> model,
-                const StagedOpenConfig& config, std::optional<LayerRange> host_placement);
+    [[nodiscard]] static std::expected<StagedModel, StagedFailure> finish_open(
+        std::unique_ptr<struct llama_model, StagedLlamaModelDeleter> model,
+        const StagedOpenConfig& config, std::optional<LayerRange> host_placement,
+        void* event_scope_opaque =
+            nullptr); // NOLINT(skippy-no-raw-pointer): internal opaque StagedOpenEventScope* during open
 
     std::unique_ptr<struct llama_model, StagedLlamaModelDeleter> model_;
     std::unique_ptr<struct llama_context, StagedLlamaContextDeleter> ctx_;

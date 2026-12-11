@@ -25,6 +25,7 @@
 #include "types.h"
 #include "verify_window.h"
 
+#include "events_types.h"
 #include "rust/cxx.h"
 
 #include <array>
@@ -712,9 +713,17 @@ public:
     [[nodiscard]] StagedModelResult
     open_staged_model(rust::Str path, const StagedOpenConfigRecord& config) noexcept;
 
+    [[nodiscard]] StagedModelResult open_staged_model_with_events(
+        rust::Str path, const StagedOpenConfigRecord& config,
+        const skippy::ffi::BorrowedRuntimeEventReporter* reporter) noexcept;
+
     [[nodiscard]] StagedModelResult
     open_staged_model_from_parts(rust::Slice<const rust::String> paths,
                                  const StagedOpenConfigRecord& config) noexcept;
+
+    [[nodiscard]] StagedModelResult open_staged_model_from_parts_with_events(
+        rust::Slice<const rust::String> paths, const StagedOpenConfigRecord& config,
+        const skippy::ffi::BorrowedRuntimeEventReporter* reporter) noexcept;
 
     [[nodiscard]] StagedOpResult
     attach_mtp_draft_model(StagedModel& model, rust::Str path,
@@ -1299,7 +1308,7 @@ copy_batched_export_tensor(const BorrowedGgmlTensor* source_tensor,
                            const BatchedExportSliceTargetRecord& target,
                            rust::Slice<std::uint8_t> destination_payload) noexcept;
 [[nodiscard]] ActivationFrameReadoutResult
-read_context_activation_frame(const BorrowedLlamaContext* ctx,
+read_context_activation_frame(BorrowedLlamaContext* ctx,
                               const ActivationFrameReadoutSpecRecord& spec) noexcept;
 
 // --- VerifyCheckpointPool, VerifyWindowLedger & MTP ---

@@ -1,10 +1,14 @@
+#[cfg(test)]
 use std::mem;
+#[cfg(test)]
 use std::ptr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+#[cfg(test)]
 use crate::Status;
 pub(crate) use skippy_ffi::try_abi_features as abi_features_bitmask;
+#[cfg(test)]
 use skippy_ffi::{
     RUNTIME_EVENT_CATEGORY_MODEL_OPEN, RUNTIME_EVENT_EMITTER_OPEN_THREAD,
     RUNTIME_EVENT_FAILURE_NONE, RUNTIME_EVENT_FAILURE_RUNTIME_ERROR,
@@ -17,7 +21,8 @@ mod model_open_queue;
 mod native_record;
 mod wire_types;
 #[cfg(test)]
-use model_open_queue::{LocalRuntimeEventReporterV1, ModelOpenEventReporterRegistration};
+use model_open_queue::LocalRuntimeEventReporterV1;
+use model_open_queue::ModelOpenEventReporterRegistration;
 pub use model_open_queue::{MODEL_OPEN_RECORD_CAPACITY, ModelOpenEventQueue};
 pub use native_record::{INLINE_DETAIL_BYTES, NativeEventRecord, RecordRejection};
 pub use wire_types::{
@@ -42,6 +47,18 @@ pub fn next_operation_id() -> OperationId {
     OperationId(NEXT.fetch_add(1, Ordering::Relaxed))
 }
 
+pub(crate) fn collect_native_model_open_events<T, OpenFn>(
+    queue: &Arc<ModelOpenEventQueue>,
+    open_fn: OpenFn,
+) -> T
+where
+    OpenFn: FnOnce(skippy::RuntimeEventCallback, *mut std::ffi::c_void) -> T,
+{
+    let registration = ModelOpenEventReporterRegistration::new(queue);
+    let (callback, user_data) = registration.native_callback_and_user_data();
+    open_fn(callback, user_data)
+}
+
 #[cfg(test)]
 pub(crate) fn collect_model_open_events<T, OpenFn>(
     queue: &Arc<ModelOpenEventQueue>,
@@ -54,6 +71,7 @@ where
     open_fn(registration.reporter_ptr())
 }
 
+#[cfg(test)]
 fn push_model_open_lifecycle_event(
     queue: &Arc<ModelOpenEventQueue>,
     kind: u32,
@@ -94,8 +112,7 @@ fn push_model_open_lifecycle_event(
     unsafe { queue.deliver_for_test(&raw) };
 }
 
-/// Records lifecycle events on `queue` when supplied and supported, running
-/// `open_fn` either way. The returned result is authoritative.
+#[cfg(test)]
 pub(crate) fn run_staged_model_open<T, OpenFn>(
     open_fn: OpenFn,
     queue: Option<&Arc<ModelOpenEventQueue>>,

@@ -631,6 +631,15 @@ unsafe extern "C" {
     ) -> u32;
 }
 unsafe extern "C" {
+    pub fn llama_model_dflash_selector_top_k(model: *const llama_model) -> i32;
+}
+unsafe extern "C" {
+    pub fn llama_model_target_layer_ids(model: *const llama_model) -> *const i32;
+}
+unsafe extern "C" {
+    pub fn llama_model_target_layer_ids_n(model: *const llama_model) -> u32;
+}
+unsafe extern "C" {
     pub fn llama_memory_clear(mem: llama_memory_t, data: bool);
 }
 unsafe extern "C" {
@@ -663,7 +672,16 @@ unsafe extern "C" {
     pub fn llama_set_embeddings_nextn(ctx: *mut llama_context, value: bool, masked: bool);
 }
 unsafe extern "C" {
+    pub fn llama_get_embeddings_nextn(ctx: *mut llama_context) -> *mut f32;
+}
+unsafe extern "C" {
     pub fn llama_get_embeddings_nextn_ith(ctx: *mut llama_context, i: i32) -> *mut f32;
+}
+unsafe extern "C" {
+    pub fn llama_set_embeddings_layer_inp(ctx: *mut llama_context, lid: u32, value: bool);
+}
+unsafe extern "C" {
+    pub fn llama_get_embeddings_layer_inp(ctx: *mut llama_context, lid: u32) -> *mut f32;
 }
 unsafe extern "C" {
     pub fn llama_vocab_mask(vocab: *const llama_vocab) -> llama_token;

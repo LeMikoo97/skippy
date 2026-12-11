@@ -87,6 +87,20 @@ pub use verify_mtp::{
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct Token(pub i32);
 
+impl Token {
+    /// Zero-copy view of raw `i32` token IDs as `&[Token]`.
+    #[must_use]
+    pub const fn from_i32_slice(ids: &[i32]) -> &[Self] {
+        const {
+            assert!(std::mem::size_of::<Self>() == std::mem::size_of::<i32>());
+            assert!(std::mem::align_of::<Self>() == std::mem::align_of::<i32>());
+        }
+        // SAFETY: `Token` is `#[repr(transparent)]` over `i32`, so `&[i32]` and `&[Token]`
+        // share identical layout, alignment, and validity across all initialized bit patterns.
+        unsafe { std::slice::from_raw_parts(ids.as_ptr().cast::<Self>(), ids.len()) }
+    }
+}
+
 /// Most alternatives recorded per token (`skippy::kMaxTopLogprobs`).
 pub const MAX_TOP_LOGPROBS: u32 = 20;
 
@@ -668,6 +682,28 @@ impl Runtime {
         Ok(StagedModel { runtime: self, handle: result.model })
     }
 
+    /// Opens a staged or unsplit model with a full [`StagedOpenConfig`] and per-call runtime-event reporter.
+    ///
+    /// # Safety
+    ///
+    /// `callback` and `user_data` must be thread-safe, non-blocking, and remain valid for the duration
+    /// of this call.
+    pub unsafe fn open_staged_model_with_events(
+        &self,
+        path: &str,
+        config: &StagedOpenConfig,
+        callback: events::RuntimeEventCallback,
+        user_data: *mut std::ffi::c_void,
+    ) -> Result<StagedModel<'_>, StageError> {
+        let sys_cfg = config.to_sys();
+        let reporter = sys::events::BorrowedRuntimeEventReporter { callback, user_data };
+        let result = unsafe { self.lock().pin_mut().open_staged_model_with_events(path, &sys_cfg, &reporter) };
+        if !result.ok || result.model.is_null() {
+            return Err(StageError::Rejected(result.error));
+        }
+        Ok(StagedModel { runtime: self, handle: result.model })
+    }
+
     /// Opens a split GGUF model from `paths` with a full [`StagedOpenConfig`].
     pub fn open_staged_model_from_parts(
         &self,
@@ -676,6 +712,29 @@ impl Runtime {
     ) -> Result<StagedModel<'_>, StageError> {
         let sys_cfg = config.to_sys();
         let result = self.lock().pin_mut().open_staged_model_from_parts(paths, &sys_cfg);
+        if !result.ok || result.model.is_null() {
+            return Err(StageError::Rejected(result.error));
+        }
+        Ok(StagedModel { runtime: self, handle: result.model })
+    }
+
+    /// Opens a split GGUF model from `paths` with a full [`StagedOpenConfig`] and per-call runtime-event reporter.
+    ///
+    /// # Safety
+    ///
+    /// `callback` and `user_data` must be thread-safe, non-blocking, and remain valid for the duration
+    /// of this call.
+    pub unsafe fn open_staged_model_from_parts_with_events(
+        &self,
+        paths: &[String],
+        config: &StagedOpenConfig,
+        callback: events::RuntimeEventCallback,
+        user_data: *mut std::ffi::c_void,
+    ) -> Result<StagedModel<'_>, StageError> {
+        let sys_cfg = config.to_sys();
+        let reporter = sys::events::BorrowedRuntimeEventReporter { callback, user_data };
+        let result =
+            unsafe { self.lock().pin_mut().open_staged_model_from_parts_with_events(paths, &sys_cfg, &reporter) };
         if !result.ok || result.model.is_null() {
             return Err(StageError::Rejected(result.error));
         }

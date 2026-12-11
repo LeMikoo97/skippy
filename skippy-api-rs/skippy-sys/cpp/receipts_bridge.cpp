@@ -9,8 +9,125 @@
 #include <utility>
 
 #if !defined(SKIPPY_SYS_CORE_ONLY)
+#include "llama-receipt.h"
 #include "llama/receipts.h"
 #include "llama/receipts_runtime.h"
+
+static_assert(sizeof(llama_receipt_memory_event) == 20U);
+static_assert(alignof(llama_receipt_memory_event) == 4U);
+static_assert(offsetof(llama_receipt_memory_event, op) == 0U);
+static_assert(offsetof(llama_receipt_memory_event, seq) == 4U);
+static_assert(offsetof(llama_receipt_memory_event, seq_dst) == 8U);
+static_assert(offsetof(llama_receipt_memory_event, p0) == 12U);
+static_assert(offsetof(llama_receipt_memory_event, p1) == 16U);
+
+static_assert(sizeof(llama_receipt_stage_input) == 16U);
+static_assert(alignof(llama_receipt_stage_input) == 8U);
+static_assert(offsetof(llama_receipt_stage_input, ggml_type) == 0U);
+static_assert(offsetof(llama_receipt_stage_input, width) == 8U);
+
+static_assert(sizeof(llama_receipt_tensor) == 72U);
+static_assert(alignof(llama_receipt_tensor) == 8U);
+static_assert(offsetof(llama_receipt_tensor, layer) == 0U);
+static_assert(offsetof(llama_receipt_tensor, kind) == 4U);
+static_assert(offsetof(llama_receipt_tensor, index) == 8U);
+static_assert(offsetof(llama_receipt_tensor, ggml_type) == 12U);
+static_assert(offsetof(llama_receipt_tensor, flags) == 16U);
+static_assert(offsetof(llama_receipt_tensor, len) == 24U);
+static_assert(offsetof(llama_receipt_tensor, row_bytes) == 32U);
+static_assert(offsetof(llama_receipt_tensor, n_cols) == 40U);
+static_assert(offsetof(llama_receipt_tensor, values) == 48U);
+static_assert(offsetof(llama_receipt_tensor, name) == 56U);
+static_assert(offsetof(llama_receipt_tensor, digests) == 64U);
+
+static_assert(sizeof(llama_receipt_glue_value) == 32U);
+static_assert(alignof(llama_receipt_glue_value) == 8U);
+static_assert(offsetof(llama_receipt_glue_value, kind) == 0U);
+static_assert(offsetof(llama_receipt_glue_value, index) == 4U);
+static_assert(offsetof(llama_receipt_glue_value, ggml_type) == 8U);
+static_assert(offsetof(llama_receipt_glue_value, len) == 16U);
+static_assert(offsetof(llama_receipt_glue_value, values) == 24U);
+
+static_assert(sizeof(llama_receipt_glue_request) == 48U);
+static_assert(alignof(llama_receipt_glue_request) == 8U);
+static_assert(offsetof(llama_receipt_glue_request, layer) == 0U);
+static_assert(offsetof(llama_receipt_glue_request, n_cols) == 4U);
+static_assert(offsetof(llama_receipt_glue_request, pos) == 8U);
+static_assert(offsetof(llama_receipt_glue_request, residual) == 16U);
+static_assert(offsetof(llama_receipt_glue_request, residual_len) == 24U);
+static_assert(offsetof(llama_receipt_glue_request, n_values) == 32U);
+static_assert(offsetof(llama_receipt_glue_request, values) == 40U);
+
+static_assert(sizeof(llama_receipt_anchor) == 48U);
+static_assert(alignof(llama_receipt_anchor) == 8U);
+static_assert(offsetof(llama_receipt_anchor, step) == 0U);
+static_assert(offsetof(llama_receipt_anchor, seq) == 8U);
+static_assert(offsetof(llama_receipt_anchor, pos) == 12U);
+static_assert(offsetof(llama_receipt_anchor, layer) == 16U);
+static_assert(offsetof(llama_receipt_anchor, kind) == 20U);
+static_assert(offsetof(llama_receipt_anchor, index) == 24U);
+static_assert(offsetof(llama_receipt_anchor, len) == 32U);
+static_assert(offsetof(llama_receipt_anchor, values) == 40U);
+
+static_assert(sizeof(llama_receipt_attention) == 96U);
+static_assert(alignof(llama_receipt_attention) == 8U);
+static_assert(offsetof(llama_receipt_attention, layer) == 0U);
+static_assert(offsetof(llama_receipt_attention, error) == 8U);
+static_assert(offsetof(llama_receipt_attention, q_input) == 16U);
+static_assert(offsetof(llama_receipt_attention, k_store) == 20U);
+static_assert(offsetof(llama_receipt_attention, v_store) == 24U);
+static_assert(offsetof(llama_receipt_attention, output) == 28U);
+static_assert(offsetof(llama_receipt_attention, n_head) == 32U);
+static_assert(offsetof(llama_receipt_attention, n_head_kv) == 36U);
+static_assert(offsetof(llama_receipt_attention, head_dim_k) == 40U);
+static_assert(offsetof(llama_receipt_attention, head_dim_v) == 44U);
+static_assert(offsetof(llama_receipt_attention, scale) == 48U);
+static_assert(offsetof(llama_receipt_attention, softcap) == 52U);
+static_assert(offsetof(llama_receipt_attention, window_kind) == 56U);
+static_assert(offsetof(llama_receipt_attention, window) == 60U);
+static_assert(offsetof(llama_receipt_attention, sinks) == 64U);
+static_assert(offsetof(llama_receipt_attention, output_gate) == 72U);
+static_assert(offsetof(llama_receipt_attention, output_rotation_n) == 76U);
+static_assert(offsetof(llama_receipt_attention, output_rotation) == 80U);
+static_assert(offsetof(llama_receipt_attention, q_rounding) == 88U);
+
+static_assert(sizeof(llama_receipt_ubatch) == 144U);
+static_assert(alignof(llama_receipt_ubatch) == 8U);
+static_assert(offsetof(llama_receipt_ubatch, step) == 0U);
+static_assert(offsetof(llama_receipt_ubatch, n_tokens) == 8U);
+static_assert(offsetof(llama_receipt_ubatch, token) == 16U);
+static_assert(offsetof(llama_receipt_ubatch, seq) == 24U);
+static_assert(offsetof(llama_receipt_ubatch, pos) == 32U);
+static_assert(offsetof(llama_receipt_ubatch, output) == 40U);
+static_assert(offsetof(llama_receipt_ubatch, cell) == 48U);
+static_assert(offsetof(llama_receipt_ubatch, n_kv) == 56U);
+static_assert(offsetof(llama_receipt_ubatch, input) == 64U);
+static_assert(offsetof(llama_receipt_ubatch, input_row_bytes) == 72U);
+static_assert(offsetof(llama_receipt_ubatch, input_type) == 80U);
+static_assert(offsetof(llama_receipt_ubatch, n_tensors) == 88U);
+static_assert(offsetof(llama_receipt_ubatch, tensors) == 96U);
+static_assert(offsetof(llama_receipt_ubatch, error) == 104U);
+static_assert(offsetof(llama_receipt_ubatch, n_unchecked_weights) == 112U);
+static_assert(offsetof(llama_receipt_ubatch, unchecked_weights) == 120U);
+static_assert(offsetof(llama_receipt_ubatch, n_attention) == 128U);
+static_assert(offsetof(llama_receipt_ubatch, attention) == 136U);
+
+static_assert(sizeof(llama_receipt_replay_step) == 88U);
+static_assert(alignof(llama_receipt_replay_step) == 8U);
+static_assert(offsetof(llama_receipt_replay_step, kind) == 0U);
+static_assert(offsetof(llama_receipt_replay_step, n_tokens) == 4U);
+static_assert(offsetof(llama_receipt_replay_step, token) == 8U);
+static_assert(offsetof(llama_receipt_replay_step, seq) == 16U);
+static_assert(offsetof(llama_receipt_replay_step, pos) == 24U);
+static_assert(offsetof(llama_receipt_replay_step, output) == 32U);
+static_assert(offsetof(llama_receipt_replay_step, cell) == 40U);
+static_assert(offsetof(llama_receipt_replay_step, n_kv) == 48U);
+static_assert(offsetof(llama_receipt_replay_step, input) == 56U);
+static_assert(offsetof(llama_receipt_replay_step, input_row_bytes) == 64U);
+static_assert(offsetof(llama_receipt_replay_step, input_type) == 72U);
+static_assert(offsetof(llama_receipt_replay_step, p0) == 76U);
+static_assert(offsetof(llama_receipt_replay_step, p1) == 80U);
+static_assert(offsetof(llama_receipt_replay_step, capture) == 84U);
 #else
 struct llama_context;
 struct llama_receipt_ubatch;

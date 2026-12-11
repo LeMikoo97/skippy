@@ -70,7 +70,7 @@ constexpr std::size_t kArchNameBufferBytes = 64;
 
 // NOLINTBEGIN(skippy-no-raw-pointer): borrowed C ABI pointers from public llama.h
 
-[[nodiscard]] bool model_is_inkling(const llama_model* model) noexcept {
+[[nodiscard]] bool read_inkling_arch(const llama_model* model) noexcept {
     if (model == nullptr) return false;
     std::array<char, kArchNameBufferBytes> arch{};
     const std::int32_t len =
@@ -827,7 +827,7 @@ inspect_mtp_capabilities(const MtpTargetHandles& handles) noexcept {
             return map_draft_error(depth.error());
         }
         caps.depth = *depth;
-        caps.is_inkling_arch = model_is_inkling(mtp_model);
+        caps.is_inkling_arch = read_inkling_arch(mtp_model);
         caps.ctx_other_matches_target =
             (llama_get_ctx_other(handles.mtp_ctx) == handles.target_ctx);
         const auto mtp_hidden = skippy::MtpHiddenWidth::make(llama_model_n_embd_out(mtp_model));
@@ -942,6 +942,15 @@ std::expected<skippy::Token, MtpFailure> greedy_sample_context(const llama_model
     std::vector<std::uint8_t> suppress_mask;
     return greedy_sample_with_scratch(model, ctx, row_index, suppress_mask);
 }
+
+std::expected<skippy::Token, MtpFailure> greedy_sample_context(const llama_model* model,
+                                                               llama_context* ctx,
+                                                               std::int32_t row_index,
+                                                               MtpScratch& scratch) noexcept {
+    return greedy_sample_with_scratch(model, ctx, row_index, scratch.suppress_mask_);
+}
+
+bool model_is_inkling(const llama_model* model) noexcept { return read_inkling_arch(model); }
 // NOLINTEND(skippy-no-raw-pointer)
 
 void clear_mtp_state(const MtpTargetHandles& handles, skippy::SessionPosition session_pos,

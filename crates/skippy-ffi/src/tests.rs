@@ -79,7 +79,9 @@ fn linked_native_abi_matches_the_rust_facade() {
     assert_eq!(native.minor, ABI_VERSION_MINOR);
     assert_eq!(native.patch, ABI_VERSION_PATCH);
     let fingerprint = unsafe { crate::llama_skippy_abi_fingerprint() };
+    assert_ne!(crate::EXPECTED_ABI_FINGERPRINT, 0);
     assert_ne!(fingerprint, 0);
+    assert_eq!(fingerprint, crate::EXPECTED_ABI_FINGERPRINT);
 }
 
 #[test]

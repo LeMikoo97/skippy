@@ -474,7 +474,7 @@ struct ExportPayloadRange {
     std::size_t part_payload_bytes = 0;
 };
 
-[[nodiscard]] std::expected<ExportSlicePlan, StageExecutionError>
+[[nodiscard]] std::expected<std::vector<ExportSliceOp>, StageExecutionError>
 plan_strided_2d_export(const ExportSliceRequest& request, const ExportPayloadRange& range) {
     const ActivationPartDescriptor& part = request.destination_part;
     const ExportTensorGeometry& tensor = request.source_tensor;
@@ -542,7 +542,7 @@ plan_strided_2d_export(const ExportSliceRequest& request, const ExportPayloadRan
     if (dst_cursor != range.part_payload_bytes) {
         return std::unexpected(StageExecutionError::ExportTensorShapeMismatch);
     }
-    return ExportSlicePlan{ExportSliceTransferKind::Strided2D, std::move(ops)};
+    return ops;
 }
 
 struct PackedExportBounds {
@@ -552,7 +552,7 @@ struct PackedExportBounds {
     std::size_t dst_plane_bytes = 0;
 };
 
-[[nodiscard]] std::expected<ExportSlicePlan, StageExecutionError>
+[[nodiscard]] std::expected<std::vector<ExportSliceOp>, StageExecutionError>
 plan_packed_export(const ExportSliceRequest& request, const PackedExportBounds& bounds) {
     const ActivationPartDescriptor& part = request.destination_part;
     const ExportTensorGeometry& tensor = request.source_tensor;
@@ -603,7 +603,7 @@ plan_packed_export(const ExportSliceRequest& request, const PackedExportBounds& 
         });
 
     if (!outer_status.has_value()) return std::unexpected(outer_status.error());
-    return ExportSlicePlan{ExportSliceTransferKind::PackedPlanes, std::move(ops)};
+    return ops;
 }
 
 } // namespace
@@ -959,17 +959,21 @@ plan_batched_export_copy(const ExportSliceRequest& request) {
         [&](std::size_t d) noexcept { return tensor.byte_strides[d] == part.byte_strides[d]; });
     if (!packed_inner) {
         if (token_axis == 0U) return std::unexpected(StageExecutionError::InvalidTokenAxis);
-        return plan_strided_2d_export(request, ExportPayloadRange{
-                                                   .part_base_offset = *part_base_offset,
-                                                   .part_payload_bytes = *part_payload_bytes,
-                                               });
+        auto ops = plan_strided_2d_export(request, ExportPayloadRange{
+                                                       .part_base_offset = *part_base_offset,
+                                                       .part_payload_bytes = *part_payload_bytes,
+                                                   });
+        if (!ops.has_value()) return std::unexpected(ops.error());
+        return ExportSlicePlan{ExportSliceTransferKind::Strided2D, std::move(*ops)};
     }
-    return plan_packed_export(request, PackedExportBounds{
-                                           .part_base_offset = *part_base_offset,
-                                           .part_payload_bytes = *part_payload_bytes,
-                                           .inner_bytes = *inner_bytes,
-                                           .dst_plane_bytes = *dst_plane_bytes,
-                                       });
+    auto ops = plan_packed_export(request, PackedExportBounds{
+                                               .part_base_offset = *part_base_offset,
+                                               .part_payload_bytes = *part_payload_bytes,
+                                               .inner_bytes = *inner_bytes,
+                                               .dst_plane_bytes = *dst_plane_bytes,
+                                           });
+    if (!ops.has_value()) return std::unexpected(ops.error());
+    return ExportSlicePlan{ExportSliceTransferKind::PackedPlanes, std::move(*ops)};
 }
 
 } // namespace skippy

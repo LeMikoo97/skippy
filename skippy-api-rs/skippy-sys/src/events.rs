@@ -130,6 +130,19 @@ impl Default for SkippySysRuntimeEventV1 {
 pub type SkippySysRuntimeEventCallback =
     Option<unsafe extern "C" fn(user_data: *mut c_void, event: *const SkippySysRuntimeEventV1)>;
 
+/// Per-call runtime-event reporter descriptor borrowed across `cxx` during `open_staged_model_with_events`.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct BorrowedRuntimeEventReporter {
+    pub callback: SkippySysRuntimeEventCallback,
+    pub user_data: *mut c_void,
+}
+
+unsafe impl cxx::ExternType for BorrowedRuntimeEventReporter {
+    type Id = cxx::type_id!("skippy::ffi::BorrowedRuntimeEventReporter");
+    type Kind = cxx::kind::Trivial;
+}
+
 unsafe extern "C" {
     pub fn skippy_sys_runtime_events_supported() -> bool;
     pub fn skippy_sys_set_runtime_event_callback(cb: SkippySysRuntimeEventCallback, user_data: *mut c_void);

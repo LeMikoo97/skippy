@@ -159,6 +159,55 @@ pub(super) unsafe extern "C" fn model_open_event_trampoline(
     }));
 }
 
+const _: () = {
+    use std::mem::{align_of, offset_of, size_of};
+    assert!(size_of::<skippy::RuntimeEventV1>() == size_of::<RawRuntimeEvent>());
+    assert!(align_of::<skippy::RuntimeEventV1>() == align_of::<RawRuntimeEvent>());
+    assert!(
+        offset_of!(skippy::RuntimeEventV1, abi_version) == offset_of!(RawRuntimeEvent, abi_version)
+    );
+    assert!(
+        offset_of!(skippy::RuntimeEventV1, struct_size) == offset_of!(RawRuntimeEvent, struct_size)
+    );
+    assert!(offset_of!(skippy::RuntimeEventV1, category) == offset_of!(RawRuntimeEvent, category));
+    assert!(offset_of!(skippy::RuntimeEventV1, kind) == offset_of!(RawRuntimeEvent, kind));
+    assert!(offset_of!(skippy::RuntimeEventV1, emitter) == offset_of!(RawRuntimeEvent, emitter));
+    assert!(offset_of!(skippy::RuntimeEventV1, sequence) == offset_of!(RawRuntimeEvent, sequence));
+    assert!(
+        offset_of!(skippy::RuntimeEventV1, progress_current)
+            == offset_of!(RawRuntimeEvent, progress_current)
+    );
+    assert!(
+        offset_of!(skippy::RuntimeEventV1, progress_total)
+            == offset_of!(RawRuntimeEvent, progress_total)
+    );
+    assert!(offset_of!(skippy::RuntimeEventV1, status) == offset_of!(RawRuntimeEvent, status));
+    assert!(
+        offset_of!(skippy::RuntimeEventV1, detail_ptr) == offset_of!(RawRuntimeEvent, detail_ptr)
+    );
+    assert!(
+        offset_of!(skippy::RuntimeEventV1, detail_len) == offset_of!(RawRuntimeEvent, detail_len)
+    );
+    assert!(
+        offset_of!(skippy::RuntimeEventV1, numeric_summary_0)
+            == offset_of!(RawRuntimeEvent, numeric_summary_0)
+    );
+    assert!(
+        offset_of!(skippy::RuntimeEventV1, numeric_summary_3)
+            == offset_of!(RawRuntimeEvent, numeric_summary_3)
+    );
+};
+
+/// Trampoline matching `skippy::RuntimeEventCallback`'s `(user_data, event)` order.
+pub(crate) unsafe extern "C" fn model_open_native_event_trampoline(
+    user_data: *mut c_void,
+    event: *const skippy::RuntimeEventV1,
+) {
+    // SAFETY: compile-time checks above guarantee identical `#[repr(C)]` layout
+    // and `ModelOpenEventReporterRegistration` keeps the queue alive for the call.
+    unsafe { model_open_event_trampoline(event.cast::<RawRuntimeEvent>(), user_data) };
+}
+
 #[cfg(test)]
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
@@ -171,16 +220,16 @@ pub(super) struct LocalRuntimeEventReporterV1 {
 
 /// Owns the queue handle and the reporter descriptor that points at it for the
 /// duration of one model-open call.
-#[cfg(test)]
 pub(super) struct ModelOpenEventReporterRegistration {
-    _queue: Arc<ModelOpenEventQueue>,
+    queue: Arc<ModelOpenEventQueue>,
+    #[cfg(test)]
     reporter: LocalRuntimeEventReporterV1,
 }
 
-#[cfg(test)]
 impl ModelOpenEventReporterRegistration {
     pub(super) fn new(queue: &Arc<ModelOpenEventQueue>) -> Self {
         let queue = Arc::clone(queue);
+        #[cfg(test)]
         let reporter = LocalRuntimeEventReporterV1 {
             abi_version: RUNTIME_EVENT_V1_ABI_VERSION,
             struct_size: mem::size_of::<LocalRuntimeEventReporterV1>() as u32,
@@ -188,11 +237,22 @@ impl ModelOpenEventReporterRegistration {
             user_data: Arc::as_ptr(&queue) as *mut c_void,
         };
         Self {
-            _queue: queue,
+            queue,
+            #[cfg(test)]
             reporter,
         }
     }
 
+    pub(super) fn native_callback_and_user_data(
+        &self,
+    ) -> (skippy::RuntimeEventCallback, *mut c_void) {
+        (
+            Some(model_open_native_event_trampoline),
+            Arc::as_ptr(&self.queue) as *mut c_void,
+        )
+    }
+
+    #[cfg(test)]
     pub(super) fn reporter_ptr(&self) -> *const LocalRuntimeEventReporterV1 {
         &self.reporter
     }
