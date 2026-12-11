@@ -67,9 +67,9 @@ These items close every known **compiles-cleanly / fails-silently** hole across 
 
 ---
 
-## Track 2 — Upstream the ~15 Non-Proprietary PRs
+## Track 2 — Upstream the ~15 Non-Proprietary PRs & Reduce `KEEP-LLAMA-INTERNAL`
 
-Cross-reference and track filing/acceptance in `skippy_api/UPSTREAM.md`:
+Cross-reference `skippy_api/UPSTREAM.md`, the exhaustive patch-by-patch reduction plan in `skippy_api/cards/KEEP-INTERNAL-REDUCTION.md` (`R5-0`..`R5-6`), and the uniform receipt-auditing plugin plan in `skippy_api/cards/RECEIPT-AUDITING-PLUGIN.md`:
 
 - **Standalone `UPSTREAM-FIX` patches (5):**
   - `0009` — server: use a secure RNG for generated IDs
