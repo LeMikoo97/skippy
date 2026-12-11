@@ -10,12 +10,16 @@
 // generated header completes them. Nothing here throws: every status is a
 // return value.
 
+#include "activation_layout.h"
+#include "chat_sampling.h"
 #include "laya.h"
 #include "model_package.h"
 #include "ngram_cache.h"
 #include "runtime.h"
+#include "sampling_policy.h"
 #include "session_state.h"
 #include "signals.h"
+#include "stage_execution.h"
 #include "tracing.h"
 #include "types.h"
 
@@ -24,15 +28,18 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <vector>
 
 // SKIPPY_SYS_CORE_ONLY (build.rs: `dynamic-loader` without a prepared llama.cpp
 // checkout) compiles this bridge against skippy_core alone: the handles below
 // own nothing and bridge.cpp answers every call with a typed failure.
 #if !defined(SKIPPY_SYS_CORE_ONLY)
+struct ggml_tensor;
 struct llama_model;
 struct llama_context;
 #include "llama/asr.h"
+#include "llama/chat_sampling.h"
 #include "llama/clef.h"
 #include "llama/devices.h"
 #include "llama/kv_pages.h"
@@ -42,6 +49,7 @@ struct llama_context;
 #include "llama/resident_prefix.h"
 #include "llama/signals.h"
 #include "llama/stage_chain.h"
+#include "llama/stage_execution.h"
 #include "llama/staged.h"
 #include "llama/tracing.h"
 #include "llama/workloads.h"
@@ -148,9 +156,73 @@ struct TraceRecordResult;
 struct TraceSpansResult;
 struct GpuTimingsResult;
 
+// --- ChatSampler & Stage Execution ---
+enum class SamplerKind : std::int32_t;
+enum class MirostatMode : std::uint8_t;
+enum class GrammarTriggerKind : std::uint8_t;
+enum class BackendSamplerStatus : std::uint8_t;
+enum class ReasoningBudgetState : std::uint8_t;
+enum class ChatSamplerStatus : std::uint8_t;
+struct LogitBiasRecord;
+struct SamplingPolicyRecord;
+struct GrammarTriggerRecord;
+struct ChatSamplingMetadataRecord;
+struct ChatSamplerConfigRecord;
+struct ChatSamplerMetadataRecord;
+struct TokenCandidateRecord;
+struct ChatSamplerCreateResult;
+struct ChatSamplerOpResult;
+struct ChatSamplerBoolResult;
+struct ChatSamplerTokenResult;
+enum class ExecutionStatus : std::uint8_t;
+enum class StagePlanRejectCode : std::uint8_t;
+enum class ExecutionPhaseHint : std::uint8_t;
+enum class ExecutionProfileKind : std::uint8_t;
+enum class SingleStepKind : std::uint8_t;
+enum class StageInputSource : std::uint8_t;
+enum class ExportSliceTransferKind : std::uint8_t;
+struct StageExecutionRoleRecord;
+struct CausalReadoutCapabilitiesRecord;
+struct NativeStageCapabilitiesRecord;
+struct StageCapabilitiesResult;
+struct StageEnvironmentSpecRecord;
+struct BatchStageEnvironmentResult;
+struct ActivationBlockSpecRecord;
+struct ActivationPartSpecRecord;
+struct ActivationBoundaryRecord;
+struct ActivationPartDescRecord;
+struct ActivationFrameDescRecord;
+struct ActivationResolvedPartRecord;
+struct OutputFramePlanRecord;
+struct ActivationInputValidationRecord;
+struct StageContractAuxRange;
+struct StageExecutionContractRecord;
+struct StageContractValidationInputsRecord;
+struct ExecutionOpResult;
+struct NativeBatchScratchResult;
+struct SingleBatchSpecRecord;
+struct SingleStepContextRecord;
+struct SingleStepRequestRecord;
+struct SingleStepPlanRecord;
+struct SingleStepResult;
+struct LegacyBatchTargetRecord;
+struct LegacyBatchLaneResultRecord;
+struct LegacyBatchResult;
+struct BatchExecutionTargetRecord;
+struct BatchFrontierCopySliceRecord;
+struct BatchFrontierPartPlanRecord;
+struct BatchIterationPlanRecord;
+struct BatchIterationOptLogprobsRecord;
+struct BatchIterationOptSignalRecord;
+struct BatchIterationResultRecord;
+struct BatchedExportSliceTargetRecord;
+struct ExportSliceOpRecord;
+struct ExportSliceResult;
+
 #if defined(SKIPPY_SYS_CORE_ONLY)
 struct BorrowedLlamaModel {};
 struct BorrowedLlamaContext {};
+struct BorrowedGgmlTensor {};
 class StageChainHandle {
 public:
     StageChainHandle() = default;
@@ -202,6 +274,53 @@ public:
     [[nodiscard]] LayaReadResult read(rust::Slice<const std::int32_t> tokens,
                                       rust::Slice<const std::int32_t> marker_positions,
                                       rust::Slice<const LayaSequence> sequences) noexcept;
+};
+
+class ChatSamplerHandle {
+public:
+    ChatSamplerHandle() noexcept = default;
+
+    [[nodiscard]] ChatSamplerOpResult reconfigure(const BorrowedLlamaModel* model,
+                                                  const ChatSamplerConfigRecord& config) noexcept;
+    [[nodiscard]] ChatSamplerBoolResult attach_to_context(BorrowedLlamaContext* ctx,
+                                                          std::int32_t seq_id) noexcept;
+    [[nodiscard]] ChatSamplerOpResult retire_from_context(BorrowedLlamaContext* ctx,
+                                                          std::int32_t seq_id) noexcept;
+    [[nodiscard]] ChatSamplerOpResult
+    accept_pending(rust::Slice<const std::int32_t> history) noexcept;
+    [[nodiscard]] ChatSamplerTokenResult sample_ith(const BorrowedLlamaModel* model,
+                                                    BorrowedLlamaContext* ctx,
+                                                    std::int32_t logits_index,
+                                                    std::size_t draw_index) noexcept;
+    [[nodiscard]] bool force_reasoning_budget() noexcept;
+    void reset(std::uint64_t generated_start) noexcept;
+    [[nodiscard]] ChatSamplerBoolResult can_reuse_for(const SamplingPolicyRecord& requested,
+                                                      bool has_chat_metadata) const noexcept;
+    [[nodiscard]] ChatSamplerBoolResult try_reuse(const SamplingPolicyRecord& requested,
+                                                  bool has_chat_metadata,
+                                                  std::uint64_t generated_start) noexcept;
+    void mark_verifying() noexcept;
+    void clear_verifying() noexcept;
+    void mark_row_valid() noexcept;
+    void mark_row_invalid() noexcept;
+    [[nodiscard]] bool valid() const noexcept;
+    [[nodiscard]] std::uint32_t seed() const noexcept;
+    [[nodiscard]] ChatSamplerMetadataRecord metadata() const noexcept;
+    [[nodiscard]] ChatSamplerOpResult
+    last_candidates_into(rust::Vec<TokenCandidateRecord>& out) const noexcept;
+};
+
+class NativeBatchScratchHandle {
+public:
+    NativeBatchScratchHandle() noexcept = default;
+
+    [[nodiscard]] ExecutionOpResult
+    prepare_single(const SingleBatchSpecRecord& spec, rust::Slice<const std::int32_t> tokens,
+                   rust::Slice<const std::int32_t> positions) noexcept;
+    [[nodiscard]] std::size_t token_count() const noexcept;
+    [[nodiscard]] rust::Slice<const std::int32_t> tokens() const noexcept;
+    [[nodiscard]] rust::Slice<const std::int32_t> positions() const noexcept;
+    [[nodiscard]] rust::Slice<const std::int8_t> logits_flags() const noexcept;
 };
 #else
 /// Thin owners so the cxx bridge can hold a stage in a UniquePtr.
@@ -268,6 +387,73 @@ private:
 
 using BorrowedLlamaModel = ::llama_model;
 using BorrowedLlamaContext = ::llama_context;
+using BorrowedGgmlTensor = ::ggml_tensor;
+
+/// Thin owner so the cxx bridge can hold a `ChatSampler` in a UniquePtr.
+/// Threading: *not thread-affine; serialise calls* per instance.
+class ChatSamplerHandle {
+public:
+    explicit ChatSamplerHandle(skippy::llama::ChatSampler sampler) noexcept
+        : sampler_(std::move(sampler)) {}
+
+    [[nodiscard]] skippy::llama::ChatSampler& get() noexcept { return sampler_; }
+    [[nodiscard]] const skippy::llama::ChatSampler& get() const noexcept { return sampler_; }
+
+    [[nodiscard]] ChatSamplerOpResult reconfigure(const BorrowedLlamaModel* model,
+                                                  const ChatSamplerConfigRecord& config) noexcept;
+    [[nodiscard]] ChatSamplerBoolResult attach_to_context(BorrowedLlamaContext* ctx,
+                                                          std::int32_t seq_id) noexcept;
+    [[nodiscard]] ChatSamplerOpResult retire_from_context(BorrowedLlamaContext* ctx,
+                                                          std::int32_t seq_id) noexcept;
+    [[nodiscard]] ChatSamplerOpResult
+    accept_pending(rust::Slice<const std::int32_t> history) noexcept;
+    [[nodiscard]] ChatSamplerTokenResult sample_ith(const BorrowedLlamaModel* model,
+                                                    BorrowedLlamaContext* ctx,
+                                                    std::int32_t logits_index,
+                                                    std::size_t draw_index) noexcept;
+    [[nodiscard]] bool force_reasoning_budget() noexcept;
+    void reset(std::uint64_t generated_start) noexcept;
+    [[nodiscard]] ChatSamplerBoolResult can_reuse_for(const SamplingPolicyRecord& requested,
+                                                      bool has_chat_metadata) const noexcept;
+    [[nodiscard]] ChatSamplerBoolResult try_reuse(const SamplingPolicyRecord& requested,
+                                                  bool has_chat_metadata,
+                                                  std::uint64_t generated_start) noexcept;
+    void mark_verifying() noexcept;
+    void clear_verifying() noexcept;
+    void mark_row_valid() noexcept;
+    void mark_row_invalid() noexcept;
+    [[nodiscard]] bool valid() const noexcept;
+    [[nodiscard]] std::uint32_t seed() const noexcept;
+    [[nodiscard]] ChatSamplerMetadataRecord metadata() const noexcept;
+    [[nodiscard]] ChatSamplerOpResult
+    last_candidates_into(rust::Vec<TokenCandidateRecord>& out) const noexcept;
+
+private:
+    skippy::llama::ChatSampler sampler_;
+    std::vector<Token> token_scratch_;
+};
+
+/// Move-only reusable flat batch scratch (`skippy::llama::NativeBatchScratch`).
+/// Threading: *not thread-affine; serialise calls*.
+class NativeBatchScratchHandle {
+public:
+    NativeBatchScratchHandle() noexcept = default;
+
+    [[nodiscard]] skippy::llama::NativeBatchScratch& get() noexcept { return scratch_; }
+    [[nodiscard]] const skippy::llama::NativeBatchScratch& get() const noexcept { return scratch_; }
+
+    [[nodiscard]] ExecutionOpResult
+    prepare_single(const SingleBatchSpecRecord& spec, rust::Slice<const std::int32_t> tokens,
+                   rust::Slice<const std::int32_t> positions) noexcept;
+    [[nodiscard]] std::size_t token_count() const noexcept;
+    [[nodiscard]] rust::Slice<const std::int32_t> tokens() const noexcept;
+    [[nodiscard]] rust::Slice<const std::int32_t> positions() const noexcept;
+    [[nodiscard]] rust::Slice<const std::int8_t> logits_flags() const noexcept;
+
+private:
+    skippy::llama::NativeBatchScratch scratch_;
+    std::vector<Token> token_scratch_;
+};
 
 /// Thin owner so the cxx bridge can hold GGUF package metadata in a UniquePtr.
 /// Immutable once open, so every method is const.
@@ -721,9 +907,56 @@ public:
     void reset() noexcept;
     void clear_for_non_chat_workload() noexcept;
 
+    [[nodiscard]] skippy::SessionState& get() noexcept { return state_; }
+    [[nodiscard]] const skippy::SessionState& get() const noexcept { return state_; }
+
 private:
     skippy::SessionState state_;
     std::vector<Token> token_scratch_;
+};
+
+/// C-ABI layout matching `skippy::ffi::execution_ffi::BorrowedNativeBatchLane`.
+struct BorrowedNativeBatchLane {
+    std::uint64_t session_handle_id;
+    std::uint64_t context_id;
+    std::uint64_t stage_model_id;
+    std::int32_t sequence_id;
+    std::int32_t token_id;
+    bool has_top_logprobs;
+    std::uint32_t top_logprobs;
+    bool record_signal;
+    SessionStateHandle* session_state;
+    ChatSamplerHandle* sampler;
+};
+
+/// C-ABI layout matching `skippy::ffi::execution_ffi::BorrowedNativeIterationItem`.
+struct BorrowedNativeIterationItem {
+    std::uint64_t session_handle_id;
+    std::uint64_t context_id;
+    std::uint64_t stage_model_id;
+    std::int32_t sequence_id;
+    const std::int32_t* tokens_ptr;
+    std::size_t tokens_len;
+    const std::int32_t* positions_ptr;
+    std::size_t positions_len;
+    bool sample_last;
+    bool has_readout;
+    const std::int32_t* readout_tokens_ptr;
+    std::size_t readout_tokens_len;
+    std::size_t readout_output_capacity;
+    float* readout_scores_ptr;
+    std::size_t readout_scores_len;
+    bool has_top_logprobs;
+    std::uint32_t top_logprobs;
+    bool record_signal;
+    bool has_input_desc;
+    std::size_t input_desc_index;
+    const std::uint8_t* input_payload_ptr;
+    std::size_t input_payload_len;
+    bool has_output_plan;
+    std::size_t output_plan_index;
+    SessionStateHandle* session_state;
+    ChatSamplerHandle* sampler;
 };
 
 // Pure skippy_core session state machine; available in SKIPPY_SYS_CORE_ONLY builds.
@@ -789,5 +1022,56 @@ borrowed_context_import_checkpoint(BorrowedLlamaContext* ctx, BorrowedCheckpoint
                                    rust::Slice<const std::uint8_t> recurrent_state) noexcept;
 [[nodiscard]] ResidentPrefixCacheResult
 new_resident_prefix_cache(const BorrowedLlamaContext* ctx, std::uint32_t lane_count) noexcept;
+
+// --- ChatSampler & Stage Execution ---
+
+[[nodiscard]] ChatSamplerCreateResult
+create_chat_sampler(const BorrowedLlamaModel* model,
+                    const ChatSamplerConfigRecord& config) noexcept;
+[[nodiscard]] NativeBatchScratchResult new_native_batch_scratch() noexcept;
+[[nodiscard]] StageCapabilitiesResult
+inspect_stage_capabilities(const BorrowedLlamaModel* model,
+                           const BorrowedLlamaContext* ctx) noexcept;
+[[nodiscard]] BatchStageEnvironmentResult
+build_batch_stage_environment(const BorrowedLlamaModel* model, const BorrowedLlamaContext* ctx,
+                              const StageEnvironmentSpecRecord& spec) noexcept;
+[[nodiscard]] ExecutionOpResult
+validate_stage_contract(const StageContractValidationInputsRecord& inputs,
+                        rust::Slice<const rust::Str> contract_strs,
+                        rust::Slice<const StageContractAuxRange> contract_aux,
+                        rust::Slice<const rust::Str> resident_tensor_names,
+                        rust::Slice<const rust::Str> realized_parameters) noexcept;
+[[nodiscard]] SingleStepResult execute_single_step(
+    const BorrowedLlamaModel* model, BorrowedLlamaContext* ctx,
+    const SingleStepContextRecord& target, rust::Slice<const rust::Str> contract_strs,
+    rust::Slice<const StageContractAuxRange> contract_aux,
+    rust::Slice<const rust::Str> resident_tensor_names,
+    rust::Slice<const rust::Str> realized_parameters, const SingleStepRequestRecord& request,
+    rust::Slice<const std::int32_t> tokens, rust::Slice<const std::int32_t> positions,
+    rust::Slice<const std::uint8_t> input_payload,
+    rust::Slice<const ActivationBoundaryRecord> output_boundaries,
+    rust::Slice<const ActivationFrameDescRecord> output_frame_descs,
+    rust::Slice<const ActivationResolvedPartRecord> resolved_parts,
+    rust::Slice<const ActivationPartDescRecord> pending_optional_parts, ChatSamplerHandle* sampler,
+    SessionStateHandle& session_state, NativeBatchScratchHandle& scratch) noexcept;
+[[nodiscard]] LegacyBatchResult
+execute_legacy_decode_batch(const BorrowedLlamaModel* model, BorrowedLlamaContext* ctx,
+                            const LegacyBatchTargetRecord& target,
+                            rust::Slice<const BorrowedNativeBatchLane> lanes,
+                            NativeBatchScratchHandle& scratch) noexcept;
+[[nodiscard]] BatchIterationResultRecord
+execute_batch_iteration(const BorrowedLlamaModel* model, BorrowedLlamaContext* ctx,
+                        const BatchExecutionTargetRecord& target,
+                        rust::Slice<const BorrowedNativeIterationItem> items,
+                        rust::Slice<const ActivationBoundaryRecord> boundaries,
+                        rust::Slice<const ActivationFrameDescRecord> frame_descs,
+                        rust::Slice<const OutputFramePlanRecord> output_plans,
+                        rust::Slice<const ActivationResolvedPartRecord> resolved_parts,
+                        rust::Slice<const ActivationPartDescRecord> pending_optional_parts,
+                        NativeBatchScratchHandle& scratch) noexcept;
+[[nodiscard]] ExportSliceResult
+copy_batched_export_tensor(const BorrowedGgmlTensor* source_tensor,
+                           const BatchedExportSliceTargetRecord& target,
+                           rust::Slice<std::uint8_t> destination_payload) noexcept;
 
 } // namespace skippy::ffi

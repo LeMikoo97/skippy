@@ -6,13 +6,19 @@
 #include "skippy/narrow.h"
 
 #include <algorithm>
+#include <array>
 #include <concepts>
 #include <cstddef>
 #include <cstdint>
+#include <expected>
 #include <iterator>
 #include <memory>
 #include <new>
+#include <optional>
+#include <ranges>
 #include <span>
+#include <string>
+#include <string_view>
 #include <type_traits>
 #include <utility>
 #include <vector>
@@ -90,6 +96,14 @@ template <> struct boundary_status<SessionStateStatus> {
 template <> struct boundary_status<StateStatus> {
     static constexpr auto allocation = StateStatus::OutOfMemory;
     static constexpr auto internal = StateStatus::InternalError;
+};
+template <> struct boundary_status<ChatSamplerStatus> {
+    static constexpr auto allocation = ChatSamplerStatus::OutOfMemory;
+    static constexpr auto internal = ChatSamplerStatus::InternalError;
+};
+template <> struct boundary_status<ExecutionStatus> {
+    static constexpr auto allocation = ExecutionStatus::OutOfMemory;
+    static constexpr auto internal = ExecutionStatus::InternalError;
 };
 
 namespace {
@@ -917,6 +931,340 @@ void SessionStateHandle::clear_for_non_chat_workload() noexcept {
     state_.clear_for_non_chat_workload();
 }
 
+// --- Pure Stage Contract Validation (Available in SKIPPY_SYS_CORE_ONLY) ---
+
+namespace {
+
+constexpr StagePlanRejectCode to_plan_reject_code(skippy::StageExecutionError err) noexcept {
+    switch (err) {
+    case skippy::StageExecutionError::MissingExecutionContract:
+        return StagePlanRejectCode::MissingExecutionContract;
+    case skippy::StageExecutionError::UnsupportedContractVersion:
+        return StagePlanRejectCode::UnsupportedContractVersion;
+    case skippy::StageExecutionError::ContractStageRangeMismatch:
+        return StagePlanRejectCode::ContractStageRangeMismatch;
+    case skippy::StageExecutionError::EmptyParameterName:
+        return StagePlanRejectCode::EmptyParameterName;
+    case skippy::StageExecutionError::ParametersNotSortedOrUnique:
+        return StagePlanRejectCode::ParametersNotSortedOrUnique;
+    case skippy::StageExecutionError::InvalidAuxiliaryOffset:
+        return StagePlanRejectCode::InvalidAuxiliaryOffset;
+    case skippy::StageExecutionError::MissingAuxiliaryProfile:
+        return StagePlanRejectCode::MissingAuxiliaryProfile;
+    case skippy::StageExecutionError::MissingEmbeddingProfile:
+        return StagePlanRejectCode::MissingEmbeddingProfile;
+    case skippy::StageExecutionError::ResidentSetMismatch:
+        return StagePlanRejectCode::ResidentSetMismatch;
+    case skippy::StageExecutionError::RealizedDependencyMismatch:
+        return StagePlanRejectCode::RealizedDependencyMismatch;
+    case skippy::StageExecutionError::EmptyRequestBatch:
+        return StagePlanRejectCode::EmptyRequestBatch;
+    case skippy::StageExecutionError::EmptyTokenInput: return StagePlanRejectCode::EmptyTokenInput;
+    case skippy::StageExecutionError::TokenCountOverflow:
+        return StagePlanRejectCode::TokenCountOverflow;
+    case skippy::StageExecutionError::ZeroPosDimensions:
+        return StagePlanRejectCode::ZeroPosDimensions;
+    case skippy::StageExecutionError::InvalidStageRole:
+        return StagePlanRejectCode::InvalidStageRole;
+    case skippy::StageExecutionError::ActivationInputRequired:
+        return StagePlanRejectCode::ActivationInputRequired;
+    case skippy::StageExecutionError::DuplicateLaneSession:
+        return StagePlanRejectCode::DuplicateLaneSession;
+    case skippy::StageExecutionError::MismatchedContextOrStage:
+        return StagePlanRejectCode::MismatchedContextOrStage;
+    case skippy::StageExecutionError::InvalidPositionSideband:
+        return StagePlanRejectCode::InvalidPositionSideband;
+    case skippy::StageExecutionError::PositionOverflow:
+        return StagePlanRejectCode::PositionOverflow;
+    case skippy::StageExecutionError::OutputCapacityTooSmall:
+        return StagePlanRejectCode::OutputCapacityTooSmall;
+    case skippy::StageExecutionError::CausalReadoutUnsupported:
+        return StagePlanRejectCode::CausalReadoutUnsupported;
+    case skippy::StageExecutionError::ReadoutConflictsWithSampling:
+        return StagePlanRejectCode::ReadoutConflictsWithSampling;
+    case skippy::StageExecutionError::InvalidReadoutRequest:
+        return StagePlanRejectCode::InvalidReadoutRequest;
+    case skippy::StageExecutionError::ReadoutTokenOutOfVocabulary:
+        return StagePlanRejectCode::ReadoutTokenOutOfVocabulary;
+    case skippy::StageExecutionError::ExportBatchRequiresUnifiedKv:
+        return StagePlanRejectCode::ExportBatchRequiresUnifiedKv;
+    case skippy::StageExecutionError::ExportBatchDisallowedForRecurrentOrHybrid:
+        return StagePlanRejectCode::ExportBatchDisallowedForRecurrentOrHybrid;
+    case skippy::StageExecutionError::ExportBatchExceedsUbatch:
+        return StagePlanRejectCode::ExportBatchExceedsUbatch;
+    case skippy::StageExecutionError::IncompatibleBatchFrontier:
+        return StagePlanRejectCode::IncompatibleBatchFrontier;
+    case skippy::StageExecutionError::InvalidTokenAxis:
+        return StagePlanRejectCode::InvalidTokenAxis;
+    case skippy::StageExecutionError::ExportTensorShapeMismatch:
+        return StagePlanRejectCode::ExportTensorShapeMismatch;
+    case skippy::StageExecutionError::InvalidActivationLayout:
+        return StagePlanRejectCode::InvalidActivationLayout;
+    }
+    return StagePlanRejectCode::None;
+}
+
+constexpr const char* describe_stage_plan_error(skippy::StageExecutionError err) noexcept {
+    switch (err) {
+    case skippy::StageExecutionError::MissingExecutionContract:
+        return "stage execution contract is missing";
+    case skippy::StageExecutionError::UnsupportedContractVersion:
+        return "stage execution contract version is unsupported";
+    case skippy::StageExecutionError::ContractStageRangeMismatch:
+        return "stage execution contract layer range mismatches stage";
+    case skippy::StageExecutionError::EmptyParameterName:
+        return "stage execution contract contains an empty parameter name";
+    case skippy::StageExecutionError::ParametersNotSortedOrUnique:
+        return "stage execution contract parameters must be sorted and unique";
+    case skippy::StageExecutionError::InvalidAuxiliaryOffset:
+        return "stage execution contract auxiliary profile offsets must be dense";
+    case skippy::StageExecutionError::MissingAuxiliaryProfile:
+        return "stage execution contract lacks the requested auxiliary profile";
+    case skippy::StageExecutionError::MissingEmbeddingProfile:
+        return "stage execution contract lacks the decoder embedding profile";
+    case skippy::StageExecutionError::ResidentSetMismatch:
+        return "stage resident tensors do not match the admitted execution contract";
+    case skippy::StageExecutionError::RealizedDependencyMismatch:
+        return "realized graph dependencies do not match the admitted execution contract";
+    case skippy::StageExecutionError::EmptyRequestBatch: return "execution request batch is empty";
+    case skippy::StageExecutionError::EmptyTokenInput: return "token input must not be empty";
+    case skippy::StageExecutionError::TokenCountOverflow:
+        return "token count exceeds execution limits";
+    case skippy::StageExecutionError::ZeroPosDimensions:
+        return "model position dimensions per embedding must be positive";
+    case skippy::StageExecutionError::InvalidStageRole:
+        return "stage role cannot execute the requested token-only batch";
+    case skippy::StageExecutionError::ActivationInputRequired:
+        return "non-source filtered stage requires an activation frame input";
+    case skippy::StageExecutionError::DuplicateLaneSession:
+        return "batched execution requires unique session handles";
+    case skippy::StageExecutionError::MismatchedContextOrStage:
+        return "batch item context or stage model id mismatches target";
+    case skippy::StageExecutionError::InvalidPositionSideband:
+        return "position sideband length does not match token_count * pos_per_embd";
+    case skippy::StageExecutionError::PositionOverflow:
+        return "session position exceeds 32-bit range";
+    case skippy::StageExecutionError::OutputCapacityTooSmall:
+        return "output buffer capacity is smaller than required";
+    case skippy::StageExecutionError::CausalReadoutUnsupported:
+        return "model does not support causal token-probability readouts";
+    case skippy::StageExecutionError::ReadoutConflictsWithSampling:
+        return "causal readout and last-token sampling are mutually exclusive";
+    case skippy::StageExecutionError::InvalidReadoutRequest:
+        return "causal readout token selection is empty or exceeds bound";
+    case skippy::StageExecutionError::ReadoutTokenOutOfVocabulary:
+        return "causal readout token is outside model vocabulary";
+    case skippy::StageExecutionError::ExportBatchRequiresUnifiedKv:
+        return "batched activation exports require a unified KV cache";
+    case skippy::StageExecutionError::ExportBatchDisallowedForRecurrentOrHybrid:
+        return "recurrent and hybrid stages cannot batch activation exports";
+    case skippy::StageExecutionError::ExportBatchExceedsUbatch:
+        return "exporting iteration batch exceeds native microbatch capacity";
+    case skippy::StageExecutionError::IncompatibleBatchFrontier:
+        return "batched activation frontier descriptors are incompatible";
+    case skippy::StageExecutionError::InvalidTokenAxis:
+        return "activation export has an invalid token axis";
+    case skippy::StageExecutionError::ExportTensorShapeMismatch:
+        return "live export tensor shape does not match activation descriptor";
+    case skippy::StageExecutionError::InvalidActivationLayout:
+        return "activation frame layout validation failed";
+    }
+    return "stage execution plan rejected";
+}
+
+struct ConvertedExecutionFailure {
+    ExecutionStatus status = ExecutionStatus::InvalidArgument;
+    StagePlanRejectCode plan_error = StagePlanRejectCode::None;
+    std::string message;
+};
+
+template <typename Result>
+Result execution_failed(ExecutionStatus status, StagePlanRejectCode plan_error,
+                        std::string_view message) noexcept {
+    Result result{};
+    result.status = status;
+    result.plan_error = plan_error;
+    result.error =
+        message.empty() ? rust::String{} : rust::String::lossy(message.data(), message.size());
+    return result;
+}
+
+template <typename Result>
+Result execution_failed(const ConvertedExecutionFailure& failure) noexcept {
+    return execution_failed<Result>(failure.status, failure.plan_error, failure.message);
+}
+
+constexpr skippy::LayerRange from_ffi_layer_range(StageLayerRange range) noexcept {
+    return skippy::LayerRange{.start = range.start, .end = range.end};
+}
+
+std::expected<skippy::ExecutionProfileSelection, ConvertedExecutionFailure>
+from_ffi_profile_selection(ExecutionProfileKind kind, std::int32_t auxiliary_offset) {
+    switch (kind) {
+    case ExecutionProfileKind::Decoder: return skippy::ExecutionProfileSelection::decoder();
+    case ExecutionProfileKind::DecoderEmbeddings:
+        return skippy::ExecutionProfileSelection::decoder_embeddings();
+    case ExecutionProfileKind::Auxiliary: {
+        const auto selected = skippy::ExecutionProfileSelection::auxiliary(auxiliary_offset);
+        if (!selected) {
+            return std::unexpected(ConvertedExecutionFailure{
+                .status = ExecutionStatus::ContractValidationFailed,
+                .plan_error = to_plan_reject_code(selected.error()),
+                .message = std::string{describe_stage_plan_error(selected.error())},
+            });
+        }
+        return *selected;
+    }
+    }
+    return std::unexpected(ConvertedExecutionFailure{
+        .status = ExecutionStatus::InvalidArgument,
+        .plan_error = StagePlanRejectCode::None,
+        .message = "unknown stage execution profile kind",
+    });
+}
+
+std::vector<std::string_view> to_string_views(rust::Slice<const rust::Str> values) {
+    std::vector<std::string_view> views;
+    views.reserve(values.size());
+    std::ranges::transform(values, std::back_inserter(views), [](const rust::Str& item) {
+        return std::string_view{item.data(), item.size()};
+    });
+    return views;
+}
+
+std::expected<std::span<const std::string_view>, ConvertedExecutionFailure> slice_contract_views(
+    std::span<const std::string_view> all_views,
+    std::size_t start, // NOLINT(bugprone-easily-swappable-parameters): bounds checked immediately
+    std::size_t len) {
+    if (start > all_views.size() || len > all_views.size() - start) {
+        return std::unexpected(ConvertedExecutionFailure{
+            .status = ExecutionStatus::InvalidArgument,
+            .plan_error = StagePlanRejectCode::None,
+            .message = "stage execution contract string slice is out of range",
+        });
+    }
+    return all_views.subspan(start, len);
+}
+
+struct ConvertedStageContract {
+    std::vector<std::string_view> all_strings;
+    std::vector<skippy::StageExecutionContract::AuxiliarySpec> aux_specs;
+    std::optional<skippy::StageExecutionContract> contract;
+};
+
+std::expected<ConvertedStageContract, ConvertedExecutionFailure>
+from_ffi_stage_contract(bool has_contract, const StageExecutionContractRecord& rec,
+                        rust::Slice<const rust::Str> contract_strs,
+                        rust::Slice<const StageContractAuxRange> contract_aux) {
+    ConvertedStageContract out;
+    if (!has_contract) return out;
+
+    out.all_strings = to_string_views(contract_strs);
+    const std::span<const std::string_view> all_views{out.all_strings};
+
+    const auto decoder_views = slice_contract_views(all_views, rec.decoder_start, rec.decoder_len);
+    if (!decoder_views) return std::unexpected(decoder_views.error());
+
+    std::optional<std::span<const std::string_view>> embeddings_views;
+    if (rec.has_decoder_embeddings) {
+        const auto slice =
+            slice_contract_views(all_views, rec.embeddings_start, rec.embeddings_len);
+        if (!slice) return std::unexpected(slice.error());
+        embeddings_views = *slice;
+    }
+
+    std::optional<std::span<const std::string_view>> borrowed_views;
+    if (rec.has_borrowed) {
+        const auto slice = slice_contract_views(all_views, rec.borrowed_start, rec.borrowed_len);
+        if (!slice) return std::unexpected(slice.error());
+        borrowed_views = *slice;
+    }
+
+    if (rec.aux_start > contract_aux.size() || rec.aux_len > contract_aux.size() - rec.aux_start) {
+        return std::unexpected(ConvertedExecutionFailure{
+            .status = ExecutionStatus::InvalidArgument,
+            .plan_error = StagePlanRejectCode::None,
+            .message = "stage execution contract auxiliary range is out of range",
+        });
+    }
+    out.aux_specs.reserve(rec.aux_len);
+    const auto aux_slice =
+        std::span<const StageContractAuxRange>{contract_aux.data(), contract_aux.size()}.subspan(
+            rec.aux_start, rec.aux_len);
+    for (const StageContractAuxRange& aux : aux_slice) {
+        const auto params = slice_contract_views(all_views, aux.start, aux.len);
+        if (!params) return std::unexpected(params.error());
+        out.aux_specs.push_back(skippy::StageExecutionContract::AuxiliarySpec{
+            .offset = aux.offset,
+            .parameters = *params,
+        });
+    }
+
+    auto built = skippy::StageExecutionContract::make(skippy::StageExecutionContract::Spec{
+        .version = rec.version,
+        .range = from_ffi_layer_range(rec.range),
+        .decoder = *decoder_views,
+        .decoder_embeddings = embeddings_views,
+        .auxiliary = out.aux_specs,
+        .borrowed = borrowed_views,
+    });
+    if (!built) {
+        return std::unexpected(ConvertedExecutionFailure{
+            .status = ExecutionStatus::ContractValidationFailed,
+            .plan_error = to_plan_reject_code(built.error()),
+            .message = std::string{describe_stage_plan_error(built.error())},
+        });
+    }
+    out.contract = std::move(*built);
+    return out;
+}
+
+} // namespace
+
+// NOLINTBEGIN(bugprone-easily-swappable-parameters): cxx bridge signature fixed by skippy-sys/src/lib.rs
+ExecutionOpResult
+validate_stage_contract(const StageContractValidationInputsRecord& inputs,
+                        rust::Slice<const rust::Str> contract_strs,
+                        rust::Slice<const StageContractAuxRange> contract_aux,
+                        rust::Slice<const rust::Str> resident_tensor_names,
+                        rust::Slice<const rust::Str> realized_parameters) noexcept {
+    // NOLINTEND(bugprone-easily-swappable-parameters)
+    return guarded<ExecutionOpResult>([&] {
+        auto contract = from_ffi_stage_contract(inputs.has_contract, inputs.contract, contract_strs,
+                                                contract_aux);
+        if (!contract) return execution_failed<ExecutionOpResult>(contract.error());
+
+        const auto profile =
+            from_ffi_profile_selection(inputs.profile_kind, inputs.auxiliary_offset);
+        if (!profile) return execution_failed<ExecutionOpResult>(profile.error());
+
+        const auto resident = to_string_views(resident_tensor_names);
+        const auto realized = to_string_views(realized_parameters);
+
+        const skippy::ExecutionDependencyCheckInputs check_inputs{
+            .stage_range = from_ffi_layer_range(inputs.stage_range),
+            .contract = contract->contract.has_value()
+                            ? std::optional<std::reference_wrapper<
+                                  const skippy::StageExecutionContract>>{*contract->contract}
+                            : std::nullopt,
+            .profile = *profile,
+            .resident_tensor_names = resident,
+            .realized_parameters = realized,
+        };
+        const auto valid = skippy::validate_execution_dependencies(check_inputs);
+        if (!valid) {
+            return execution_failed<ExecutionOpResult>(ExecutionStatus::ContractValidationFailed,
+                                                       to_plan_reject_code(valid.error()),
+                                                       describe_stage_plan_error(valid.error()));
+        }
+        return ExecutionOpResult{
+            .status = ExecutionStatus::Ok,
+            .plan_error = StagePlanRejectCode::None,
+            .error = {},
+        };
+    });
+}
+
 } // namespace skippy::ffi
 
 #if defined(SKIPPY_SYS_CORE_ONLY)
@@ -1573,6 +1921,199 @@ ResidentPrefixCacheResult new_resident_prefix_cache(const BorrowedLlamaContext* 
                                                     std::uint32_t /*lane_count*/) noexcept {
     return guarded<ResidentPrefixCacheResult>(
         [] { return state_core_only<ResidentPrefixCacheResult>(); });
+}
+
+// --- ChatSampler & Stage Execution (SKIPPY_SYS_CORE_ONLY) ---
+
+template <typename Result> Result chat_sampler_core_only() noexcept {
+    Result result{};
+    result.status = ChatSamplerStatus::Unsupported;
+    result.error = rust::String::lossy(kCoreOnly);
+    return result;
+}
+
+template <typename Result> Result execution_core_only() noexcept {
+    Result result{};
+    result.status = ExecutionStatus::Unsupported;
+    result.plan_error = StagePlanRejectCode::None;
+    result.error = rust::String::lossy(kCoreOnly);
+    return result;
+}
+
+ChatSamplerCreateResult create_chat_sampler(const BorrowedLlamaModel* /*model*/,
+                                            const ChatSamplerConfigRecord& /*config*/) noexcept {
+    return guarded<ChatSamplerCreateResult>(
+        [] { return chat_sampler_core_only<ChatSamplerCreateResult>(); });
+}
+
+ChatSamplerOpResult
+ChatSamplerHandle::reconfigure(const BorrowedLlamaModel* /*model*/,
+                               const ChatSamplerConfigRecord& /*config*/) noexcept {
+    return guarded<ChatSamplerOpResult>(
+        [] { return chat_sampler_core_only<ChatSamplerOpResult>(); });
+}
+
+ChatSamplerBoolResult ChatSamplerHandle::attach_to_context(BorrowedLlamaContext* /*ctx*/,
+                                                           std::int32_t /*seq_id*/) noexcept {
+    return guarded<ChatSamplerBoolResult>(
+        [] { return chat_sampler_core_only<ChatSamplerBoolResult>(); });
+}
+
+ChatSamplerOpResult ChatSamplerHandle::retire_from_context(BorrowedLlamaContext* /*ctx*/,
+                                                           std::int32_t /*seq_id*/) noexcept {
+    return guarded<ChatSamplerOpResult>(
+        [] { return chat_sampler_core_only<ChatSamplerOpResult>(); });
+}
+
+ChatSamplerOpResult
+ChatSamplerHandle::accept_pending(rust::Slice<const std::int32_t> /*history*/) noexcept {
+    return guarded<ChatSamplerOpResult>(
+        [] { return chat_sampler_core_only<ChatSamplerOpResult>(); });
+}
+
+ChatSamplerTokenResult ChatSamplerHandle::sample_ith(const BorrowedLlamaModel* /*model*/,
+                                                     BorrowedLlamaContext* /*ctx*/,
+                                                     std::int32_t /*logits_index*/,
+                                                     std::size_t /*draw_index*/) noexcept {
+    return guarded<ChatSamplerTokenResult>(
+        [] { return chat_sampler_core_only<ChatSamplerTokenResult>(); });
+}
+
+// NOLINTNEXTLINE(skippy-bridge-barrier): constant false in SKIPPY_SYS_CORE_ONLY; cannot throw
+bool ChatSamplerHandle::force_reasoning_budget() noexcept { return false; }
+
+// NOLINTNEXTLINE(skippy-bridge-barrier): no-op in SKIPPY_SYS_CORE_ONLY; cannot throw
+void ChatSamplerHandle::reset(std::uint64_t /*generated_start*/) noexcept {}
+
+ChatSamplerBoolResult ChatSamplerHandle::can_reuse_for(const SamplingPolicyRecord& /*requested*/,
+                                                       bool /*has_chat_metadata*/) const noexcept {
+    return guarded<ChatSamplerBoolResult>(
+        [] { return chat_sampler_core_only<ChatSamplerBoolResult>(); });
+}
+
+ChatSamplerBoolResult ChatSamplerHandle::try_reuse(const SamplingPolicyRecord& /*requested*/,
+                                                   bool /*has_chat_metadata*/,
+                                                   std::uint64_t /*generated_start*/) noexcept {
+    return guarded<ChatSamplerBoolResult>(
+        [] { return chat_sampler_core_only<ChatSamplerBoolResult>(); });
+}
+
+// NOLINTNEXTLINE(skippy-bridge-barrier): no-op in SKIPPY_SYS_CORE_ONLY; cannot throw
+void ChatSamplerHandle::mark_verifying() noexcept {}
+
+// NOLINTNEXTLINE(skippy-bridge-barrier): no-op in SKIPPY_SYS_CORE_ONLY; cannot throw
+void ChatSamplerHandle::clear_verifying() noexcept {}
+
+// NOLINTNEXTLINE(skippy-bridge-barrier): no-op in SKIPPY_SYS_CORE_ONLY; cannot throw
+void ChatSamplerHandle::mark_row_valid() noexcept {}
+
+// NOLINTNEXTLINE(skippy-bridge-barrier): no-op in SKIPPY_SYS_CORE_ONLY; cannot throw
+void ChatSamplerHandle::mark_row_invalid() noexcept {}
+
+// NOLINTNEXTLINE(skippy-bridge-barrier): constant false in SKIPPY_SYS_CORE_ONLY; cannot throw
+bool ChatSamplerHandle::valid() const noexcept { return false; }
+
+// NOLINTNEXTLINE(skippy-bridge-barrier): constant default seed in SKIPPY_SYS_CORE_ONLY; cannot throw
+std::uint32_t ChatSamplerHandle::seed() const noexcept { return skippy::kDefaultSamplingSeed; }
+
+// NOLINTNEXTLINE(skippy-bridge-barrier): constant POD in SKIPPY_SYS_CORE_ONLY; cannot throw
+ChatSamplerMetadataRecord ChatSamplerHandle::metadata() const noexcept {
+    return ChatSamplerMetadataRecord{};
+}
+
+ChatSamplerOpResult
+ChatSamplerHandle::last_candidates_into(rust::Vec<TokenCandidateRecord>& out) const noexcept {
+    return guarded<ChatSamplerOpResult>([&] {
+        out.clear();
+        return chat_sampler_core_only<ChatSamplerOpResult>();
+    });
+}
+
+NativeBatchScratchResult new_native_batch_scratch() noexcept {
+    return guarded<NativeBatchScratchResult>(
+        [] { return execution_core_only<NativeBatchScratchResult>(); });
+}
+
+ExecutionOpResult
+NativeBatchScratchHandle::prepare_single(const SingleBatchSpecRecord& /*spec*/,
+                                         rust::Slice<const std::int32_t> /*tokens*/,
+                                         rust::Slice<const std::int32_t> /*positions*/) noexcept {
+    return guarded<ExecutionOpResult>([] { return execution_core_only<ExecutionOpResult>(); });
+}
+
+// NOLINTNEXTLINE(skippy-bridge-barrier): constant 0 in SKIPPY_SYS_CORE_ONLY; cannot throw
+std::size_t NativeBatchScratchHandle::token_count() const noexcept { return 0; }
+
+// NOLINTNEXTLINE(skippy-bridge-barrier): constant empty slice in SKIPPY_SYS_CORE_ONLY; cannot throw
+rust::Slice<const std::int32_t> NativeBatchScratchHandle::tokens() const noexcept { return {}; }
+
+// NOLINTNEXTLINE(skippy-bridge-barrier): constant empty slice in SKIPPY_SYS_CORE_ONLY; cannot throw
+rust::Slice<const std::int32_t> NativeBatchScratchHandle::positions() const noexcept { return {}; }
+
+// NOLINTNEXTLINE(skippy-bridge-barrier): constant empty slice in SKIPPY_SYS_CORE_ONLY; cannot throw
+rust::Slice<const std::int8_t> NativeBatchScratchHandle::logits_flags() const noexcept {
+    return {};
+}
+
+StageCapabilitiesResult inspect_stage_capabilities(const BorrowedLlamaModel* /*model*/,
+                                                   const BorrowedLlamaContext* /*ctx*/) noexcept {
+    return guarded<StageCapabilitiesResult>(
+        [] { return execution_core_only<StageCapabilitiesResult>(); });
+}
+
+BatchStageEnvironmentResult
+build_batch_stage_environment(const BorrowedLlamaModel* /*model*/,
+                              const BorrowedLlamaContext* /*ctx*/,
+                              const StageEnvironmentSpecRecord& /*spec*/) noexcept {
+    return guarded<BatchStageEnvironmentResult>(
+        [] { return execution_core_only<BatchStageEnvironmentResult>(); });
+}
+
+SingleStepResult execute_single_step(
+    const BorrowedLlamaModel* /*model*/, BorrowedLlamaContext* /*ctx*/,
+    const SingleStepContextRecord& /*target*/, rust::Slice<const rust::Str> /*contract_strs*/,
+    rust::Slice<const StageContractAuxRange> /*contract_aux*/,
+    rust::Slice<const rust::Str> /*resident_tensor_names*/,
+    rust::Slice<const rust::Str> /*realized_parameters*/,
+    const SingleStepRequestRecord& /*request*/, rust::Slice<const std::int32_t> /*tokens*/,
+    rust::Slice<const std::int32_t> /*positions*/,
+    rust::Slice<const std::uint8_t> /*input_payload*/,
+    rust::Slice<const ActivationBoundaryRecord> /*output_boundaries*/,
+    rust::Slice<const ActivationFrameDescRecord> /*output_frame_descs*/,
+    rust::Slice<const ActivationResolvedPartRecord> /*resolved_parts*/,
+    rust::Slice<const ActivationPartDescRecord> /*pending_optional_parts*/,
+    ChatSamplerHandle* /*sampler*/, SessionStateHandle& /*session_state*/,
+    NativeBatchScratchHandle& /*scratch*/) noexcept {
+    return guarded<SingleStepResult>([] { return execution_core_only<SingleStepResult>(); });
+}
+
+LegacyBatchResult execute_legacy_decode_batch(const BorrowedLlamaModel* /*model*/,
+                                              BorrowedLlamaContext* /*ctx*/,
+                                              const LegacyBatchTargetRecord& /*target*/,
+                                              rust::Slice<const BorrowedNativeBatchLane> /*lanes*/,
+                                              NativeBatchScratchHandle& /*scratch*/) noexcept {
+    return guarded<LegacyBatchResult>([] { return execution_core_only<LegacyBatchResult>(); });
+}
+
+BatchIterationResultRecord
+execute_batch_iteration(const BorrowedLlamaModel* /*model*/, BorrowedLlamaContext* /*ctx*/,
+                        const BatchExecutionTargetRecord& /*target*/,
+                        rust::Slice<const BorrowedNativeIterationItem> /*items*/,
+                        rust::Slice<const ActivationBoundaryRecord> /*boundaries*/,
+                        rust::Slice<const ActivationFrameDescRecord> /*frame_descs*/,
+                        rust::Slice<const OutputFramePlanRecord> /*output_plans*/,
+                        rust::Slice<const ActivationResolvedPartRecord> /*resolved_parts*/,
+                        rust::Slice<const ActivationPartDescRecord> /*pending_optional_parts*/,
+                        NativeBatchScratchHandle& /*scratch*/) noexcept {
+    return guarded<BatchIterationResultRecord>(
+        [] { return execution_core_only<BatchIterationResultRecord>(); });
+}
+
+ExportSliceResult
+copy_batched_export_tensor(const BorrowedGgmlTensor* /*source_tensor*/,
+                           const BatchedExportSliceTargetRecord& /*target*/,
+                           rust::Slice<std::uint8_t> /*destination_payload*/) noexcept {
+    return guarded<ExportSliceResult>([] { return execution_core_only<ExportSliceResult>(); });
 }
 
 // NOLINTNEXTLINE(skippy-bridge-barrier): constant 0 in SKIPPY_SYS_CORE_ONLY; cannot throw
@@ -4385,6 +4926,1517 @@ BorrowedStateBytesResult ResidentPrefixCacheHandle::export_resident_recurrent_st
             .bytes = *written,
             .error = {},
         };
+    });
+}
+
+// --- ChatSampler & Stage Execution ---
+
+namespace {
+
+constexpr ChatSamplerStatus to_status(skippy::llama::ChatSamplerError code) noexcept {
+    switch (code) {
+    case skippy::llama::ChatSamplerError::InvalidArgument:
+        return ChatSamplerStatus::InvalidArgument;
+    case skippy::llama::ChatSamplerError::Unsupported: return ChatSamplerStatus::Unsupported;
+    case skippy::llama::ChatSamplerError::InitFailed: return ChatSamplerStatus::InitFailed;
+    case skippy::llama::ChatSamplerError::BackendAttachFailed:
+        return ChatSamplerStatus::BackendAttachFailed;
+    case skippy::llama::ChatSamplerError::SamplingFailed: return ChatSamplerStatus::SamplingFailed;
+    case skippy::llama::ChatSamplerError::Exhausted: return ChatSamplerStatus::Exhausted;
+    }
+    return ChatSamplerStatus::InternalError;
+}
+
+template <typename Result>
+Result chat_sampler_failed(ChatSamplerStatus status, std::string_view message) noexcept {
+    Result result{};
+    result.status = status;
+    result.error =
+        message.empty() ? rust::String{} : rust::String::lossy(message.data(), message.size());
+    return result;
+}
+
+template <typename Result>
+Result chat_sampler_failed(const skippy::llama::ChatSamplerFailure& failure) noexcept {
+    return chat_sampler_failed<Result>(to_status(failure.code), failure.message);
+}
+
+constexpr ReasoningBudgetState
+to_ffi_reasoning_state(skippy::llama::ReasoningBudgetState state) noexcept {
+    switch (state) {
+    case skippy::llama::ReasoningBudgetState::Idle: return ReasoningBudgetState::Idle;
+    case skippy::llama::ReasoningBudgetState::Counting: return ReasoningBudgetState::Counting;
+    case skippy::llama::ReasoningBudgetState::Forcing: return ReasoningBudgetState::Forcing;
+    case skippy::llama::ReasoningBudgetState::WaitingUtf8: return ReasoningBudgetState::WaitingUtf8;
+    case skippy::llama::ReasoningBudgetState::Done: return ReasoningBudgetState::Done;
+    }
+    return ReasoningBudgetState::Idle;
+}
+
+constexpr BackendSamplerStatus to_ffi_backend_status(skippy::BackendSamplerStatus status) noexcept {
+    switch (status) {
+    case skippy::BackendSamplerStatus::Detached: return BackendSamplerStatus::Detached;
+    case skippy::BackendSamplerStatus::Attached: return BackendSamplerStatus::Attached;
+    case skippy::BackendSamplerStatus::Retired: return BackendSamplerStatus::Retired;
+    }
+    return BackendSamplerStatus::Detached;
+}
+
+std::expected<skippy::SamplerKind, skippy::llama::ChatSamplerFailure>
+from_ffi_sampler_kind(SamplerKind kind) {
+    switch (kind) {
+    case SamplerKind::Penalties: return skippy::SamplerKind::penalties;
+    case SamplerKind::Dry: return skippy::SamplerKind::dry;
+    case SamplerKind::TopNSigma: return skippy::SamplerKind::top_n_sigma;
+    case SamplerKind::TopK: return skippy::SamplerKind::top_k;
+    case SamplerKind::TypicalP: return skippy::SamplerKind::typical_p;
+    case SamplerKind::TopP: return skippy::SamplerKind::top_p;
+    case SamplerKind::MinP: return skippy::SamplerKind::min_p;
+    case SamplerKind::Xtc: return skippy::SamplerKind::xtc;
+    case SamplerKind::Temperature: return skippy::SamplerKind::temperature;
+    }
+    return std::unexpected(skippy::llama::ChatSamplerFailure{
+        .code = skippy::llama::ChatSamplerError::InvalidArgument,
+        .message = "unknown Skippy sampler kind",
+    });
+}
+
+std::expected<skippy::MirostatMode, skippy::llama::ChatSamplerFailure>
+from_ffi_mirostat_mode(MirostatMode mode) {
+    switch (mode) {
+    case MirostatMode::Disabled: return skippy::MirostatMode::Disabled;
+    case MirostatMode::V1: return skippy::MirostatMode::V1;
+    case MirostatMode::V2: return skippy::MirostatMode::V2;
+    }
+    return std::unexpected(skippy::llama::ChatSamplerFailure{
+        .code = skippy::llama::ChatSamplerError::InvalidArgument,
+        .message = "unknown Skippy mirostat mode",
+    });
+}
+
+std::expected<skippy::GrammarTriggerKind, skippy::llama::ChatSamplerFailure>
+from_ffi_trigger_kind(GrammarTriggerKind kind) {
+    switch (kind) {
+    case GrammarTriggerKind::Token: return skippy::GrammarTriggerKind::Token;
+    case GrammarTriggerKind::Word: return skippy::GrammarTriggerKind::Word;
+    case GrammarTriggerKind::Pattern: return skippy::GrammarTriggerKind::Pattern;
+    case GrammarTriggerKind::PatternFull: return skippy::GrammarTriggerKind::PatternFull;
+    }
+    return std::unexpected(skippy::llama::ChatSamplerFailure{
+        .code = skippy::llama::ChatSamplerError::InvalidArgument,
+        .message = "unknown chat grammar trigger type",
+    });
+}
+
+std::expected<skippy::SamplingPolicy, skippy::llama::ChatSamplerFailure>
+from_ffi_sampling_policy(const SamplingPolicyRecord& rec) {
+    const auto mirostat = from_ffi_mirostat_mode(rec.mirostat_mode);
+    if (!mirostat) return std::unexpected(mirostat.error());
+
+    skippy::SamplingPolicy policy{
+        .flags =
+            skippy::SamplingFlags{
+                .enabled = rec.enabled,
+                .ignore_eos = rec.ignore_eos,
+                .record_logprobs = rec.record_logprobs,
+                .indexed_draw = rec.indexed_draw,
+            },
+        .seed = rec.seed,
+        .top_k = rec.top_k,
+        .penalty_last_n = rec.penalty_last_n,
+        .temperature = rec.temperature,
+        .top_p = rec.top_p,
+        .presence_penalty = rec.presence_penalty,
+        .frequency_penalty = rec.frequency_penalty,
+        .repeat_penalty = rec.repeat_penalty,
+        .min_p = rec.min_p,
+        .typical_p = rec.typical_p,
+        .top_nsigma = rec.top_nsigma,
+        .dynatemp_range = rec.dynatemp_range,
+        .dynatemp_exponent = rec.dynatemp_exponent,
+        .dry_multiplier = rec.dry_multiplier,
+        .dry_base = rec.dry_base,
+        .dry_allowed_length = rec.dry_allowed_length,
+        .dry_penalty_last_n = rec.dry_penalty_last_n,
+        .xtc_probability = rec.xtc_probability,
+        .xtc_threshold = rec.xtc_threshold,
+        .mirostat_mode = *mirostat,
+        .mirostat_entropy = rec.mirostat_entropy,
+        .mirostat_learning_rate = rec.mirostat_learning_rate,
+        .reasoning_budget_tokens = rec.reasoning_budget_tokens,
+        .top_logprobs = rec.top_logprobs,
+        .samplers = {},
+        .dry_sequence_breakers = {},
+        .logit_bias = {},
+    };
+
+    policy.samplers.reserve(rec.samplers.size());
+    for (const SamplerKind kind : rec.samplers) {
+        const auto mapped = from_ffi_sampler_kind(kind);
+        if (!mapped) return std::unexpected(mapped.error());
+        policy.samplers.push_back(*mapped);
+    }
+
+    policy.dry_sequence_breakers.reserve(rec.dry_sequence_breakers.size());
+    std::ranges::transform(rec.dry_sequence_breakers,
+                           std::back_inserter(policy.dry_sequence_breakers),
+                           [](const rust::String& s) { return std::string{s.data(), s.size()}; });
+
+    policy.logit_bias.reserve(rec.logit_bias.size());
+    std::ranges::transform(rec.logit_bias, std::back_inserter(policy.logit_bias),
+                           [](const LogitBiasRecord& item) {
+                               return skippy::LogitBias{
+                                   .token = skippy::Token{item.token},
+                                   .bias = item.bias,
+                               };
+                           });
+    return policy;
+}
+
+std::expected<skippy::ChatSamplingMetadataSpec, skippy::llama::ChatSamplerFailure>
+from_ffi_chat_metadata(const ChatSamplingMetadataRecord& rec) {
+    skippy::ChatSamplingMetadataSpec metadata{
+        .grammar = std::string{rec.grammar.data(), rec.grammar.size()},
+        .grammar_root = std::string{rec.grammar_root.data(), rec.grammar_root.size()},
+        .grammar_lazy = rec.grammar_lazy,
+        .prefill_grammar = rec.prefill_grammar,
+        .generation_prompt =
+            std::string{rec.generation_prompt.data(), rec.generation_prompt.size()},
+        .triggers = {},
+        .supports_thinking = rec.supports_thinking,
+        .thinking_start_tag =
+            std::string{rec.thinking_start_tag.data(), rec.thinking_start_tag.size()},
+        .thinking_end_tags = {},
+    };
+
+    metadata.triggers.reserve(rec.triggers.size());
+    for (const GrammarTriggerRecord& trigger : rec.triggers) {
+        const auto kind = from_ffi_trigger_kind(trigger.kind);
+        if (!kind) return std::unexpected(kind.error());
+        metadata.triggers.push_back(skippy::GrammarTriggerSpec{
+            .kind = *kind,
+            .value = std::string{trigger.value.data(), trigger.value.size()},
+            .token = skippy::Token{trigger.token},
+        });
+    }
+
+    metadata.thinking_end_tags.reserve(rec.thinking_end_tags.size());
+    std::ranges::transform(rec.thinking_end_tags, std::back_inserter(metadata.thinking_end_tags),
+                           [](const rust::String& s) { return std::string{s.data(), s.size()}; });
+
+    return metadata;
+}
+
+std::expected<skippy::llama::ChatSamplerConfig, skippy::llama::ChatSamplerFailure>
+from_ffi_chat_sampler_config(const ChatSamplerConfigRecord& rec) {
+    auto policy = from_ffi_sampling_policy(rec.policy);
+    if (!policy) return std::unexpected(policy.error());
+
+    std::optional<skippy::ChatSamplingMetadataSpec> metadata;
+    if (rec.has_chat_metadata) {
+        auto parsed_meta = from_ffi_chat_metadata(rec.chat_metadata);
+        if (!parsed_meta) return std::unexpected(parsed_meta.error());
+        metadata = std::move(*parsed_meta);
+    }
+
+    return skippy::llama::ChatSamplerConfig{
+        .policy = std::move(*policy),
+        .chat_metadata = std::move(metadata),
+        .configure_reasoning = rec.configure_reasoning,
+    };
+}
+
+constexpr ExecutionStatus to_status(skippy::llama::NativeExecutionError code) noexcept {
+    switch (code) {
+    case skippy::llama::NativeExecutionError::InvalidArgument:
+        return ExecutionStatus::InvalidArgument;
+    case skippy::llama::NativeExecutionError::Unsupported: return ExecutionStatus::Unsupported;
+    case skippy::llama::NativeExecutionError::ResetRequired: return ExecutionStatus::ResetRequired;
+    case skippy::llama::NativeExecutionError::BatchCapacityExceeded:
+        return ExecutionStatus::BatchCapacityExceeded;
+    case skippy::llama::NativeExecutionError::ContractValidationFailed:
+        return ExecutionStatus::ContractValidationFailed;
+    case skippy::llama::NativeExecutionError::PlanRejected: return ExecutionStatus::PlanRejected;
+    case skippy::llama::NativeExecutionError::FrameValidationFailed:
+        return ExecutionStatus::FrameValidationFailed;
+    case skippy::llama::NativeExecutionError::DecodeFailed: return ExecutionStatus::DecodeFailed;
+    case skippy::llama::NativeExecutionError::SamplingFailed:
+        return ExecutionStatus::SamplingFailed;
+    case skippy::llama::NativeExecutionError::ReadoutFailed: return ExecutionStatus::ReadoutFailed;
+    case skippy::llama::NativeExecutionError::LogprobsFailed:
+        return ExecutionStatus::LogprobsFailed;
+    case skippy::llama::NativeExecutionError::SignalFailed: return ExecutionStatus::SignalFailed;
+    case skippy::llama::NativeExecutionError::ExportCopyFailed:
+        return ExecutionStatus::ExportCopyFailed;
+    case skippy::llama::NativeExecutionError::OutOfMemory: return ExecutionStatus::OutOfMemory;
+    }
+    return ExecutionStatus::InternalError;
+}
+
+template <typename Result>
+Result execution_failed(const skippy::llama::NativeExecutionFailure& failure) noexcept {
+    const StagePlanRejectCode plan_err = failure.plan_status.has_value()
+                                             ? StagePlanRejectCode::None
+                                             : to_plan_reject_code(failure.plan_status.error());
+    return execution_failed<Result>(to_status(failure.code), plan_err, failure.message);
+}
+
+constexpr skippy::StageExecutionRole
+from_ffi_stage_role(const StageExecutionRoleRecord& rec) noexcept {
+    return skippy::StageExecutionRole{
+        .stage_range = from_ffi_layer_range(rec.stage_range),
+        .is_filtered_stage = rec.is_filtered_stage,
+        .is_terminal_stage = rec.is_terminal_stage,
+        .emits_activation_frame = rec.emits_activation_frame,
+    };
+}
+
+constexpr CausalReadoutCapabilitiesRecord
+to_ffi_readout_caps(const skippy::CausalReadoutCapabilities& caps) noexcept {
+    return CausalReadoutCapabilitiesRecord{
+        .has_decoder = caps.has_decoder,
+        .has_encoder = caps.has_encoder,
+        .has_causal_attention = caps.has_causal_attention,
+        .is_diffusion = caps.is_diffusion,
+        .vocabulary_size = caps.vocabulary_size,
+    };
+}
+
+constexpr ExecutionPhaseHint to_ffi_phase_hint(skippy::ExecutionPhaseHint hint) noexcept {
+    switch (hint) {
+    case skippy::ExecutionPhaseHint::Auto: return ExecutionPhaseHint::Auto;
+    case skippy::ExecutionPhaseHint::Prefill: return ExecutionPhaseHint::Prefill;
+    case skippy::ExecutionPhaseHint::Decode: return ExecutionPhaseHint::Decode;
+    }
+    return ExecutionPhaseHint::Auto;
+}
+
+constexpr StageInputSource to_ffi_input_source(skippy::StageInputSource src) noexcept {
+    switch (src) {
+    case skippy::StageInputSource::Tokens: return StageInputSource::Tokens;
+    case skippy::StageInputSource::ActivationFrame: return StageInputSource::ActivationFrame;
+    }
+    return StageInputSource::Tokens;
+}
+
+constexpr ExportSliceTransferKind
+to_ffi_transfer_kind(skippy::ExportSliceTransferKind kind) noexcept {
+    switch (kind) {
+    case skippy::ExportSliceTransferKind::PackedPlanes:
+        return ExportSliceTransferKind::PackedPlanes;
+    case skippy::ExportSliceTransferKind::Strided2D: return ExportSliceTransferKind::Strided2D;
+    }
+    return ExportSliceTransferKind::PackedPlanes;
+}
+
+std::expected<skippy::SingleStepKind, ConvertedExecutionFailure>
+from_ffi_step_kind(SingleStepKind kind) {
+    switch (kind) {
+    case SingleStepKind::Prefill: return skippy::SingleStepKind::Prefill;
+    case SingleStepKind::Decode: return skippy::SingleStepKind::Decode;
+    case SingleStepKind::Verify: return skippy::SingleStepKind::Verify;
+    }
+    return std::unexpected(ConvertedExecutionFailure{
+        .status = ExecutionStatus::InvalidArgument,
+        .plan_error = StagePlanRejectCode::None,
+        .message = "unknown single-step execution kind",
+    });
+}
+
+std::expected<skippy::ActivationIdentity, ConvertedExecutionFailure>
+from_ffi_identity(const std::array<std::uint8_t, 32>& bytes) {
+    const auto id = skippy::ActivationIdentity::from_bytes(std::span{bytes});
+    if (!id) {
+        return std::unexpected(ConvertedExecutionFailure{
+            .status = ExecutionStatus::FrameValidationFailed,
+            .plan_error = StagePlanRejectCode::InvalidActivationLayout,
+            .message = "invalid 32-byte activation identity",
+        });
+    }
+    return *id;
+}
+
+std::expected<skippy::ActivationBlockSpec, ConvertedExecutionFailure>
+from_ffi_block_spec(const ActivationBlockSpecRecord& rec) {
+    const auto spec =
+        skippy::ActivationBlockSpec::make(rec.ggml_type_id, rec.block_size, rec.type_bytes);
+    if (!spec) {
+        return std::unexpected(ConvertedExecutionFailure{
+            .status = ExecutionStatus::FrameValidationFailed,
+            .plan_error = StagePlanRejectCode::InvalidActivationLayout,
+            .message = "activation block_size and type_bytes must be positive",
+        });
+    }
+    return *spec;
+}
+
+std::expected<skippy::ActivationPartSpec, ConvertedExecutionFailure>
+from_ffi_part_spec(const ActivationPartSpecRecord& rec) {
+    const auto identity = from_ffi_identity(rec.identity);
+    if (!identity) return std::unexpected(identity.error());
+    const auto block = from_ffi_block_spec(rec.block_spec);
+    if (!block) return std::unexpected(block.error());
+    const auto rank = skippy::ActivationPartRank::make(rec.rank);
+    if (!rank) {
+        return std::unexpected(ConvertedExecutionFailure{
+            .status = ExecutionStatus::FrameValidationFailed,
+            .plan_error = StagePlanRejectCode::InvalidActivationLayout,
+            .message = "activation tensor rank must be in [1, 4]",
+        });
+    }
+    const auto token_axis = skippy::TokenAxis::make(rec.token_axis, *rank);
+    if (!token_axis) {
+        return std::unexpected(ConvertedExecutionFailure{
+            .status = ExecutionStatus::FrameValidationFailed,
+            .plan_error = StagePlanRejectCode::InvalidTokenAxis,
+            .message = "activation token axis must be in [0, rank)",
+        });
+    }
+    return skippy::ActivationPartSpec{
+        .identity = *identity,
+        .block_spec = *block,
+        .rank = *rank,
+        .token_axis = *token_axis,
+        .optional = rec.optional,
+        .dimensions = rec.dimensions,
+    };
+}
+
+std::expected<skippy::ActivationBoundarySpec, ConvertedExecutionFailure>
+from_ffi_boundary(const ActivationBoundaryRecord& rec) {
+    const auto frontier = from_ffi_identity(rec.frontier_identity);
+    if (!frontier) return std::unexpected(frontier.error());
+
+    std::vector<skippy::ActivationPartSpec> parts;
+    parts.reserve(rec.parts.size());
+    for (const ActivationPartSpecRecord& part : rec.parts) {
+        auto parsed = from_ffi_part_spec(part);
+        if (!parsed) return std::unexpected(parsed.error());
+        parts.push_back(*parsed);
+    }
+    auto built = skippy::ActivationBoundarySpec::make(rec.version, *frontier, parts);
+    if (!built) {
+        return std::unexpected(ConvertedExecutionFailure{
+            .status = ExecutionStatus::FrameValidationFailed,
+            .plan_error = StagePlanRejectCode::InvalidActivationLayout,
+            .message = "activation boundary specification is invalid",
+        });
+    }
+    return *built;
+}
+
+std::expected<skippy::ActivationPartDescriptor, ConvertedExecutionFailure>
+from_ffi_part_desc(const ActivationPartDescRecord& rec) {
+    const auto identity = from_ffi_identity(rec.identity);
+    if (!identity) return std::unexpected(identity.error());
+    const auto block = from_ffi_block_spec(rec.block_spec);
+    if (!block) return std::unexpected(block.error());
+    const auto rank = skippy::ActivationPartRank::make(rec.rank);
+    if (!rank) {
+        return std::unexpected(ConvertedExecutionFailure{
+            .status = ExecutionStatus::FrameValidationFailed,
+            .plan_error = StagePlanRejectCode::InvalidActivationLayout,
+            .message = "activation part rank must be in [1, 4]",
+        });
+    }
+    const auto token_axis = skippy::TokenAxis::make(rec.token_axis, *rank);
+    if (!token_axis) {
+        return std::unexpected(ConvertedExecutionFailure{
+            .status = ExecutionStatus::FrameValidationFailed,
+            .plan_error = StagePlanRejectCode::InvalidTokenAxis,
+            .message = "activation part token axis must be in [0, rank)",
+        });
+    }
+    return skippy::ActivationPartDescriptor{
+        .identity = *identity,
+        .block_spec = *block,
+        .rank = *rank,
+        .token_axis = *token_axis,
+        .optional = rec.optional,
+        .dimensions = rec.dimensions,
+        .byte_strides = rec.byte_strides,
+        .payload_offset = rec.payload_offset,
+        .payload_bytes = rec.payload_bytes,
+    };
+}
+
+std::expected<skippy::ActivationFrameDescriptor, ConvertedExecutionFailure>
+from_ffi_frame_desc(const ActivationFrameDescRecord& rec) {
+    const auto frontier = from_ffi_identity(rec.frontier_identity);
+    if (!frontier) return std::unexpected(frontier.error());
+
+    std::vector<skippy::ActivationPartDescriptor> parts;
+    parts.reserve(rec.parts.size());
+    for (const ActivationPartDescRecord& part : rec.parts) {
+        auto parsed = from_ffi_part_desc(part);
+        if (!parsed) return std::unexpected(parsed.error());
+        parts.push_back(*parsed);
+    }
+    return skippy::ActivationFrameDescriptor::from_spec(skippy::ActivationFrameDescriptor::Spec{
+        .version = rec.version,
+        .producer_stage_index = rec.producer_stage_index,
+        .layer_start = rec.layer_start,
+        .layer_end = rec.layer_end,
+        .token_count = rec.token_count,
+        .sequence_count = rec.sequence_count,
+        .frontier_identity = *frontier,
+        .parts = std::move(parts),
+        .payload_bytes = rec.payload_bytes,
+    });
+}
+
+std::expected<skippy::ActivationResolvedPart, ConvertedExecutionFailure>
+from_ffi_resolved_part(const ActivationResolvedPartRecord& rec) {
+    const auto identity = from_ffi_identity(rec.identity);
+    if (!identity) return std::unexpected(identity.error());
+    const auto block = from_ffi_block_spec(rec.block_spec);
+    if (!block) return std::unexpected(block.error());
+    const auto rank = skippy::ActivationPartRank::make(skippy::kMaxActivationDims);
+    if (!rank) {
+        return std::unexpected(ConvertedExecutionFailure{
+            .status = ExecutionStatus::FrameValidationFailed,
+            .plan_error = StagePlanRejectCode::InvalidActivationLayout,
+            .message = "invalid max activation rank",
+        });
+    }
+    const auto token_axis = skippy::TokenAxis::make(rec.token_axis, *rank);
+    if (!token_axis) {
+        return std::unexpected(ConvertedExecutionFailure{
+            .status = ExecutionStatus::FrameValidationFailed,
+            .plan_error = StagePlanRejectCode::InvalidTokenAxis,
+            .message = "resolved activation token axis must be in [0, 4)",
+        });
+    }
+    return skippy::ActivationResolvedPart{
+        .identity = *identity,
+        .block_spec = *block,
+        .token_axis = *token_axis,
+        .dimensions = rec.dimensions,
+    };
+}
+
+constexpr ActivationBlockSpecRecord to_ffi_block_spec(skippy::ActivationBlockSpec spec) noexcept {
+    return ActivationBlockSpecRecord{
+        .ggml_type_id = spec.ggml_type_id(),
+        .block_size = spec.block_size(),
+        .type_bytes = spec.type_bytes(),
+    };
+}
+
+ActivationPartDescRecord to_ffi_part_desc(const skippy::ActivationPartDescriptor& part) noexcept {
+    std::array<std::uint8_t, 32> id{};
+    std::ranges::copy(part.identity.as_bytes(), id.begin());
+    return ActivationPartDescRecord{
+        .identity = id,
+        .block_spec = to_ffi_block_spec(part.block_spec),
+        .rank = part.rank.value(),
+        .token_axis = part.token_axis.value(),
+        .optional = part.optional,
+        .dimensions = part.dimensions,
+        .byte_strides = part.byte_strides,
+        .payload_offset = part.payload_offset,
+        .payload_bytes = part.payload_bytes,
+    };
+}
+
+ActivationFrameDescRecord to_ffi_frame_desc(const skippy::ActivationFrameDescriptor& desc) {
+    ActivationFrameDescRecord rec{};
+    rec.version = desc.version();
+    rec.producer_stage_index = desc.producer_stage_index();
+    rec.layer_start = desc.layer_start();
+    rec.layer_end = desc.layer_end();
+    rec.token_count = desc.token_count();
+    rec.sequence_count = desc.sequence_count();
+    const auto frontier_identity = desc.frontier_identity();
+    std::ranges::copy(frontier_identity.as_bytes(), rec.frontier_identity.begin());
+    rec.parts.reserve(desc.parts().size());
+    std::ranges::transform(desc.parts(), std::back_inserter(rec.parts), to_ffi_part_desc);
+    rec.payload_bytes = desc.payload_bytes();
+    return rec;
+}
+
+template <typename T>
+std::expected<std::span<const T>, ConvertedExecutionFailure> subspan_checked(
+    rust::Slice<const T> slice,
+    std::size_t offset, // NOLINT(bugprone-easily-swappable-parameters): bounds checked immediately
+    std::size_t count, std::string_view label) {
+    if (offset > slice.size() || count > slice.size() - offset) {
+        return std::unexpected(ConvertedExecutionFailure{
+            .status = ExecutionStatus::InvalidArgument,
+            .plan_error = StagePlanRejectCode::None,
+            .message = std::string{label} + " slice range is out of bounds",
+        });
+    }
+    return std::span<const T>{slice.data(), slice.size()}.subspan(offset, count);
+}
+
+struct ConvertedActivationTables {
+    std::vector<skippy::ActivationBoundarySpec> boundaries;
+    std::vector<skippy::ActivationFrameDescriptor> frame_descs;
+    std::vector<skippy::ActivationResolvedPart> resolved_parts;
+    std::vector<skippy::ActivationPartDescriptor> pending_optional_parts;
+};
+
+std::expected<ConvertedActivationTables, ConvertedExecutionFailure>
+convert_activation_tables(rust::Slice<const ActivationBoundaryRecord> boundaries,
+                          rust::Slice<const ActivationFrameDescRecord> frame_descs,
+                          rust::Slice<const ActivationResolvedPartRecord> resolved_parts,
+                          rust::Slice<const ActivationPartDescRecord> pending_optional_parts) {
+    ConvertedActivationTables out;
+    out.boundaries.reserve(boundaries.size());
+    for (const ActivationBoundaryRecord& b : boundaries) {
+        auto parsed = from_ffi_boundary(b);
+        if (!parsed) return std::unexpected(parsed.error());
+        out.boundaries.push_back(std::move(*parsed));
+    }
+    out.frame_descs.reserve(frame_descs.size());
+    for (const ActivationFrameDescRecord& f : frame_descs) {
+        auto parsed = from_ffi_frame_desc(f);
+        if (!parsed) return std::unexpected(parsed.error());
+        out.frame_descs.push_back(std::move(*parsed));
+    }
+    out.resolved_parts.reserve(resolved_parts.size());
+    for (const ActivationResolvedPartRecord& r : resolved_parts) {
+        auto parsed = from_ffi_resolved_part(r);
+        if (!parsed) return std::unexpected(parsed.error());
+        out.resolved_parts.push_back(*parsed);
+    }
+    out.pending_optional_parts.reserve(pending_optional_parts.size());
+    for (const ActivationPartDescRecord& p : pending_optional_parts) {
+        auto parsed = from_ffi_part_desc(p);
+        if (!parsed) return std::unexpected(parsed.error());
+        out.pending_optional_parts.push_back(*parsed);
+    }
+    return out;
+}
+
+std::expected<skippy::OutputFramePlanRequest, ConvertedExecutionFailure>
+build_output_frame_plan(const OutputFramePlanRecord& rec, const ConvertedActivationTables& tables) {
+    std::optional<std::reference_wrapper<const skippy::ActivationBoundarySpec>> out_boundary;
+    if (rec.has_output_boundary) {
+        if (rec.output_boundary_index >= tables.boundaries.size()) {
+            return std::unexpected(ConvertedExecutionFailure{
+                .status = ExecutionStatus::InvalidArgument,
+                .plan_error = StagePlanRejectCode::None,
+                .message = "output boundary index is out of bounds",
+            });
+        }
+        out_boundary = tables.boundaries[rec.output_boundary_index];
+    }
+
+    std::optional<std::reference_wrapper<const skippy::ActivationFrameDescriptor>> in_desc;
+    if (rec.has_input_desc) {
+        if (rec.input_desc_index >= tables.frame_descs.size()) {
+            return std::unexpected(ConvertedExecutionFailure{
+                .status = ExecutionStatus::InvalidArgument,
+                .plan_error = StagePlanRejectCode::None,
+                .message = "output plan input descriptor index is out of bounds",
+            });
+        }
+        in_desc = tables.frame_descs[rec.input_desc_index];
+    }
+
+    if (rec.resolved_parts_offset > tables.resolved_parts.size() ||
+        rec.resolved_parts_len > tables.resolved_parts.size() - rec.resolved_parts_offset) {
+        return std::unexpected(ConvertedExecutionFailure{
+            .status = ExecutionStatus::InvalidArgument,
+            .plan_error = StagePlanRejectCode::None,
+            .message = "output plan resolved_parts range is out of bounds",
+        });
+    }
+    if (rec.pending_optional_offset > tables.pending_optional_parts.size() ||
+        rec.pending_optional_len >
+            tables.pending_optional_parts.size() - rec.pending_optional_offset) {
+        return std::unexpected(ConvertedExecutionFailure{
+            .status = ExecutionStatus::InvalidArgument,
+            .plan_error = StagePlanRejectCode::None,
+            .message = "output plan pending_optional_parts range is out of bounds",
+        });
+    }
+
+    return skippy::OutputFramePlanRequest{
+        .output_boundary = out_boundary,
+        .emits_activation_frame = rec.emits_activation_frame,
+        .producer_stage_index = rec.producer_stage_index,
+        .layer_start = rec.layer_start,
+        .layer_end = rec.layer_end,
+        .token_count = rec.token_count,
+        .sequence_count = rec.has_sequence_count ? std::optional<std::uint32_t>{rec.sequence_count}
+                                                 : std::nullopt,
+        .input_desc = in_desc,
+        .resolved_parts =
+            std::span<const skippy::ActivationResolvedPart>{tables.resolved_parts}.subspan(
+                rec.resolved_parts_offset, rec.resolved_parts_len),
+        .pending_optional_parts =
+            std::span<const skippy::ActivationPartDescriptor>{tables.pending_optional_parts}
+                .subspan(rec.pending_optional_offset, rec.pending_optional_len),
+        .output_capacity = rec.has_output_capacity ? std::optional<std::size_t>{rec.output_capacity}
+                                                   : std::nullopt,
+    };
+}
+
+template <typename T>
+std::expected<std::span<T>, ConvertedExecutionFailure>
+span_from_raw_checked(T* ptr, std::size_t len, std::string_view label) {
+    if (ptr == nullptr && len > 0U) {
+        return std::unexpected(ConvertedExecutionFailure{
+            .status = ExecutionStatus::InvalidArgument,
+            .plan_error = StagePlanRejectCode::None,
+            .message = std::string{label} + " pointer cannot be null when length is non-zero",
+        });
+    }
+    return (ptr == nullptr || len == 0U) ? std::span<T>{} : std::span<T>{ptr, len};
+}
+
+std::expected<std::optional<skippy::TopLogprobCount>, ConvertedExecutionFailure>
+from_ffi_top_logprobs(bool present, std::uint32_t count) {
+    if (!present) return std::optional<skippy::TopLogprobCount>{std::nullopt};
+    const auto parsed = skippy::TopLogprobCount::make(count);
+    if (!parsed) {
+        return std::unexpected(ConvertedExecutionFailure{
+            .status = ExecutionStatus::LogprobsFailed,
+            .plan_error = StagePlanRejectCode::None,
+            .message = "requested top_logprobs exceeds maximum (20)",
+        });
+    }
+    return *parsed;
+}
+
+} // namespace
+
+ChatSamplerCreateResult create_chat_sampler(const BorrowedLlamaModel* model,
+                                            const ChatSamplerConfigRecord& config) noexcept {
+    return guarded<ChatSamplerCreateResult>([&] {
+        if (model == nullptr) {
+            return chat_sampler_failed<ChatSamplerCreateResult>(ChatSamplerStatus::InvalidArgument,
+                                                                "model handle is required");
+        }
+        const llama_vocab* const vocab = llama_model_get_vocab(model);
+        if (vocab == nullptr) {
+            return chat_sampler_failed<ChatSamplerCreateResult>(ChatSamplerStatus::InvalidArgument,
+                                                                "model vocabulary is unavailable");
+        }
+        auto native_config = from_ffi_chat_sampler_config(config);
+        if (!native_config)
+            return chat_sampler_failed<ChatSamplerCreateResult>(native_config.error());
+        auto created = skippy::llama::ChatSampler::create(*vocab, *native_config);
+        if (!created) return chat_sampler_failed<ChatSamplerCreateResult>(created.error());
+        return ChatSamplerCreateResult{
+            .status = ChatSamplerStatus::Ok,
+            .sampler = std::make_unique<ChatSamplerHandle>(std::move(*created)),
+            .error = {},
+        };
+    });
+}
+
+ChatSamplerOpResult ChatSamplerHandle::reconfigure(const BorrowedLlamaModel* model,
+                                                   const ChatSamplerConfigRecord& config) noexcept {
+    return guarded<ChatSamplerOpResult>([&] {
+        if (model == nullptr) {
+            return chat_sampler_failed<ChatSamplerOpResult>(ChatSamplerStatus::InvalidArgument,
+                                                            "model handle is required");
+        }
+        const llama_vocab* const vocab = llama_model_get_vocab(model);
+        if (vocab == nullptr) {
+            return chat_sampler_failed<ChatSamplerOpResult>(ChatSamplerStatus::InvalidArgument,
+                                                            "model vocabulary is unavailable");
+        }
+        auto native_config = from_ffi_chat_sampler_config(config);
+        if (!native_config) return chat_sampler_failed<ChatSamplerOpResult>(native_config.error());
+        if (!native_config->chat_metadata.has_value() &&
+            sampler_.try_reuse(native_config->policy, false)) {
+            return ChatSamplerOpResult{.status = ChatSamplerStatus::Ok, .error = {}};
+        }
+        auto rebuilt = skippy::llama::ChatSampler::create(*vocab, *native_config);
+        if (!rebuilt) return chat_sampler_failed<ChatSamplerOpResult>(rebuilt.error());
+        sampler_ = std::move(*rebuilt);
+        return ChatSamplerOpResult{.status = ChatSamplerStatus::Ok, .error = {}};
+    });
+}
+
+ChatSamplerBoolResult ChatSamplerHandle::attach_to_context(BorrowedLlamaContext* ctx,
+                                                           std::int32_t seq_id) noexcept {
+    return guarded<ChatSamplerBoolResult>([&] {
+        if (ctx == nullptr) {
+            return chat_sampler_failed<ChatSamplerBoolResult>(ChatSamplerStatus::InvalidArgument,
+                                                              "context handle is required");
+        }
+        const bool attached = sampler_.attach_to_context(*ctx, seq_id);
+        return ChatSamplerBoolResult{
+            .status = ChatSamplerStatus::Ok,
+            .value = attached,
+            .error = {},
+        };
+    });
+}
+
+ChatSamplerOpResult ChatSamplerHandle::retire_from_context(BorrowedLlamaContext* ctx,
+                                                           std::int32_t seq_id) noexcept {
+    return guarded<ChatSamplerOpResult>([&] {
+        if (ctx == nullptr) {
+            return chat_sampler_failed<ChatSamplerOpResult>(ChatSamplerStatus::InvalidArgument,
+                                                            "context handle is required");
+        }
+        const auto retired = sampler_.retire_from_context(*ctx, seq_id);
+        if (!retired) return chat_sampler_failed<ChatSamplerOpResult>(retired.error());
+        return ChatSamplerOpResult{.status = ChatSamplerStatus::Ok, .error = {}};
+    });
+}
+
+ChatSamplerOpResult
+ChatSamplerHandle::accept_pending(rust::Slice<const std::int32_t> history) noexcept {
+    return guarded<ChatSamplerOpResult>([&] {
+        const std::span<const Token> tokens =
+            history.empty() ? std::span<const Token>{} : as_tokens(history, token_scratch_);
+        sampler_.accept_pending(tokens);
+        return ChatSamplerOpResult{.status = ChatSamplerStatus::Ok, .error = {}};
+    });
+}
+
+// NOLINTBEGIN(bugprone-easily-swappable-parameters): cxx bridge signature fixed by skippy-sys/src/lib.rs
+ChatSamplerTokenResult ChatSamplerHandle::sample_ith(const BorrowedLlamaModel* model,
+                                                     BorrowedLlamaContext* ctx,
+                                                     std::int32_t logits_index,
+                                                     std::size_t draw_index) noexcept {
+    // NOLINTEND(bugprone-easily-swappable-parameters)
+    return guarded<ChatSamplerTokenResult>([&] {
+        if (model == nullptr || ctx == nullptr) {
+            return chat_sampler_failed<ChatSamplerTokenResult>(
+                ChatSamplerStatus::InvalidArgument, "model and context handles are required");
+        }
+        const llama_vocab* const vocab = llama_model_get_vocab(model);
+        if (vocab == nullptr) {
+            return chat_sampler_failed<ChatSamplerTokenResult>(ChatSamplerStatus::InvalidArgument,
+                                                               "model vocabulary is unavailable");
+        }
+        const auto sampled = sampler_.sample_ith(*vocab, *ctx, logits_index, draw_index);
+        if (!sampled) return chat_sampler_failed<ChatSamplerTokenResult>(sampled.error());
+        return ChatSamplerTokenResult{
+            .status = ChatSamplerStatus::Ok,
+            .token = std::to_underlying(*sampled),
+            .error = {},
+        };
+    });
+}
+
+// NOLINTNEXTLINE(skippy-bridge-barrier): delegates to noexcept ChatSampler::force_reasoning_budget; cannot throw
+bool ChatSamplerHandle::force_reasoning_budget() noexcept {
+    return sampler_.force_reasoning_budget();
+}
+
+// NOLINTNEXTLINE(skippy-bridge-barrier): delegates to noexcept ChatSampler::reset; cannot throw
+void ChatSamplerHandle::reset(std::uint64_t generated_start) noexcept {
+    sampler_.reset(skippy::PromptGeneratedBoundary::make(generated_start));
+}
+
+ChatSamplerBoolResult ChatSamplerHandle::can_reuse_for(const SamplingPolicyRecord& requested,
+                                                       bool has_chat_metadata) const noexcept {
+    return guarded<ChatSamplerBoolResult>([&] {
+        const auto policy = from_ffi_sampling_policy(requested);
+        if (!policy) return chat_sampler_failed<ChatSamplerBoolResult>(policy.error());
+        return ChatSamplerBoolResult{
+            .status = ChatSamplerStatus::Ok,
+            .value = sampler_.can_reuse_for(*policy, has_chat_metadata),
+            .error = {},
+        };
+    });
+}
+
+ChatSamplerBoolResult ChatSamplerHandle::try_reuse(const SamplingPolicyRecord& requested,
+                                                   bool has_chat_metadata,
+                                                   std::uint64_t generated_start) noexcept {
+    return guarded<ChatSamplerBoolResult>([&] {
+        const auto policy = from_ffi_sampling_policy(requested);
+        if (!policy) return chat_sampler_failed<ChatSamplerBoolResult>(policy.error());
+        const bool reused = sampler_.try_reuse(
+            *policy, has_chat_metadata, skippy::PromptGeneratedBoundary::make(generated_start));
+        return ChatSamplerBoolResult{
+            .status = ChatSamplerStatus::Ok,
+            .value = reused,
+            .error = {},
+        };
+    });
+}
+
+// NOLINTNEXTLINE(skippy-bridge-barrier): delegates to noexcept flag setter; cannot throw
+void ChatSamplerHandle::mark_verifying() noexcept { sampler_.mark_verifying(); }
+
+// NOLINTNEXTLINE(skippy-bridge-barrier): delegates to noexcept flag clearer; cannot throw
+void ChatSamplerHandle::clear_verifying() noexcept { sampler_.clear_verifying(); }
+
+// NOLINTNEXTLINE(skippy-bridge-barrier): delegates to noexcept flag setter; cannot throw
+void ChatSamplerHandle::mark_row_valid() noexcept { sampler_.mark_row_valid(); }
+
+// NOLINTNEXTLINE(skippy-bridge-barrier): delegates to noexcept flag setter; cannot throw
+void ChatSamplerHandle::mark_row_invalid() noexcept { sampler_.mark_row_invalid(); }
+
+// NOLINTNEXTLINE(skippy-bridge-barrier): noexcept scalar getter; cannot throw
+bool ChatSamplerHandle::valid() const noexcept { return sampler_.valid(); }
+
+// NOLINTNEXTLINE(skippy-bridge-barrier): noexcept scalar getter; cannot throw
+std::uint32_t ChatSamplerHandle::seed() const noexcept { return sampler_.spec().seed; }
+
+// NOLINTNEXTLINE(skippy-bridge-barrier): noexcept POD metadata snapshot; cannot throw
+ChatSamplerMetadataRecord ChatSamplerHandle::metadata() const noexcept {
+    const auto& spec = sampler_.spec();
+    const auto& policy = sampler_.policy();
+    const auto backend = sampler_.backend_state();
+    return ChatSamplerMetadataRecord{
+        .seed = spec.seed,
+        .enabled = spec.enabled,
+        .ignore_eos = spec.ignore_eos,
+        .record_logprobs = spec.record_logprobs,
+        .top_logprobs = policy.top_logprobs,
+        .greedy_equivalent = spec.greedy_equivalent,
+        .has_grammar = sampler_.has_grammar(),
+        .grammar_lazy = sampler_.grammar_lazy(),
+        .has_reasoning_budget = sampler_.has_reasoning_budget(),
+        .reasoning_budget_tokens = sampler_.reasoning_budget().raw_tokens(),
+        .reasoning_budget_state = to_ffi_reasoning_state(sampler_.reasoning_budget_state()),
+        .has_chat_metadata = sampler_.has_chat_metadata(),
+        .indexed_draw = sampler_.indexed_draw(),
+        .argmax_eligible = sampler_.argmax_eligible(),
+        .backend_status = to_ffi_backend_status(backend.status()),
+        .backend_verifying = backend.verifying(),
+        .backend_row_invalid = backend.row_invalid(),
+        .generated_start = sampler_.generated_start().get(),
+        .accepted_count = sampler_.accepted_count(),
+        .reuse_hit_count = backend.reuse_hit_count(),
+        .argmax_count = backend.argmax_count(),
+    };
+}
+
+ChatSamplerOpResult
+ChatSamplerHandle::last_candidates_into(rust::Vec<TokenCandidateRecord>& out) const noexcept {
+    return guarded<ChatSamplerOpResult>([&] {
+        out.clear();
+        const auto candidates = sampler_.last_candidates();
+        out.reserve(candidates.size());
+        std::ranges::transform(candidates, std::back_inserter(out),
+                               [](const llama_token_data& item) {
+                                   return TokenCandidateRecord{
+                                       .token = item.id,
+                                       .logit = item.logit,
+                                       .prob = item.p,
+                                   };
+                               });
+        return ChatSamplerOpResult{.status = ChatSamplerStatus::Ok, .error = {}};
+    });
+}
+
+NativeBatchScratchResult new_native_batch_scratch() noexcept {
+    return guarded<NativeBatchScratchResult>([] {
+        return NativeBatchScratchResult{
+            .status = ExecutionStatus::Ok,
+            .plan_error = StagePlanRejectCode::None,
+            .scratch = std::make_unique<NativeBatchScratchHandle>(),
+            .error = {},
+        };
+    });
+}
+
+ExecutionOpResult
+NativeBatchScratchHandle::prepare_single(const SingleBatchSpecRecord& spec,
+                                         rust::Slice<const std::int32_t> tokens,
+                                         rust::Slice<const std::int32_t> positions) noexcept {
+    return guarded<ExecutionOpResult>([&] {
+        const auto pos_per_embd = skippy::llama::PosPerEmbedding::make(spec.pos_per_embd);
+        if (!pos_per_embd) {
+            return execution_failed<ExecutionOpResult>(
+                ExecutionStatus::InvalidArgument, StagePlanRejectCode::ZeroPosDimensions,
+                "position dimensions per embedding must be positive");
+        }
+        const std::span<const Token> token_span =
+            tokens.empty() ? std::span<const Token>{} : as_tokens(tokens, token_scratch_);
+        const std::span<const std::int32_t> pos_span =
+            positions.empty() ? std::span<const std::int32_t>{}
+                              : std::span<const std::int32_t>{positions.data(), positions.size()};
+        const auto res = scratch_.prepare_single(skippy::llama::NativeBatchScratch::SingleBatchSpec{
+            .tokens = token_span,
+            .positions = pos_span,
+            .pos_per_embd = *pos_per_embd,
+            .sequence_id = skippy::SequenceId{spec.sequence_id},
+            .session_n_past = spec.session_n_past,
+            .request_logits = spec.request_logits,
+            .logits_all = spec.logits_all,
+        });
+        if (!res) return execution_failed<ExecutionOpResult>(res.error());
+        return ExecutionOpResult{
+            .status = ExecutionStatus::Ok,
+            .plan_error = StagePlanRejectCode::None,
+            .error = {},
+        };
+    });
+}
+
+// NOLINTNEXTLINE(skippy-bridge-barrier): noexcept scalar getter; cannot throw
+std::size_t NativeBatchScratchHandle::token_count() const noexcept {
+    return scratch_.token_count();
+}
+
+// NOLINTNEXTLINE(skippy-bridge-barrier): noexcept non-allocating span view; cannot throw
+rust::Slice<const std::int32_t> NativeBatchScratchHandle::tokens() const noexcept {
+    const auto span = scratch_.tokens();
+    return span.empty() ? rust::Slice<const std::int32_t>{}
+                        : rust::Slice<const std::int32_t>{span.data(), span.size()};
+}
+
+// NOLINTNEXTLINE(skippy-bridge-barrier): noexcept non-allocating span view; cannot throw
+rust::Slice<const std::int32_t> NativeBatchScratchHandle::positions() const noexcept {
+    const auto span = scratch_.positions();
+    return span.empty() ? rust::Slice<const std::int32_t>{}
+                        : rust::Slice<const std::int32_t>{span.data(), span.size()};
+}
+
+// NOLINTNEXTLINE(skippy-bridge-barrier): noexcept non-allocating span view; cannot throw
+rust::Slice<const std::int8_t> NativeBatchScratchHandle::logits_flags() const noexcept {
+    const auto span = scratch_.logits_flags();
+    return span.empty() ? rust::Slice<const std::int8_t>{}
+                        : rust::Slice<const std::int8_t>{span.data(), span.size()};
+}
+
+StageCapabilitiesResult inspect_stage_capabilities(const BorrowedLlamaModel* model,
+                                                   const BorrowedLlamaContext* ctx) noexcept {
+    return guarded<StageCapabilitiesResult>([&] {
+        const auto caps = skippy::llama::inspect_stage_capabilities(model, ctx);
+        if (!caps) return execution_failed<StageCapabilitiesResult>(caps.error());
+        return StageCapabilitiesResult{
+            .status = ExecutionStatus::Ok,
+            .plan_error = StagePlanRejectCode::None,
+            .capabilities =
+                NativeStageCapabilitiesRecord{
+                    .pos_per_embd = caps->pos_per_embd.as_i32(),
+                    .n_batch = caps->n_batch,
+                    .n_ubatch = caps->n_ubatch,
+                    .n_seq_max = caps->n_seq_max,
+                    .is_recurrent_or_hybrid = caps->is_recurrent_or_hybrid,
+                    .readout = to_ffi_readout_caps(caps->readout),
+                },
+            .error = {},
+        };
+    });
+}
+
+BatchStageEnvironmentResult
+build_batch_stage_environment(const BorrowedLlamaModel* model, const BorrowedLlamaContext* ctx,
+                              const StageEnvironmentSpecRecord& spec) noexcept {
+    return guarded<BatchStageEnvironmentResult>([&] {
+        const skippy::llama::NativeStageEnvironmentSpec native_spec{
+            .role = from_ffi_stage_role(spec.role),
+            .context_id = spec.context_id,
+            .stage_model_id = spec.stage_model_id,
+            .kv_unified = spec.kv_unified,
+            .input_boundary = std::nullopt,
+            .output_boundary = std::nullopt,
+        };
+        const auto env = skippy::llama::build_batch_stage_environment(model, ctx, native_spec);
+        if (!env) return execution_failed<BatchStageEnvironmentResult>(env.error());
+        return BatchStageEnvironmentResult{
+            .status = ExecutionStatus::Ok,
+            .plan_error = StagePlanRejectCode::None,
+            .n_pos_per_embd = env->n_pos_per_embd,
+            .n_ubatch = env->n_ubatch,
+            .is_recurrent_or_hybrid = env->is_recurrent_or_hybrid,
+            .readout = to_ffi_readout_caps(env->readout_capabilities),
+            .error = {},
+        };
+    });
+}
+
+// NOLINTBEGIN(bugprone-easily-swappable-parameters): cxx bridge signature fixed by skippy-sys/src/lib.rs
+SingleStepResult execute_single_step(
+    const BorrowedLlamaModel* model, BorrowedLlamaContext* ctx,
+    const SingleStepContextRecord& target, rust::Slice<const rust::Str> contract_strs,
+    rust::Slice<const StageContractAuxRange> contract_aux,
+    rust::Slice<const rust::Str> resident_tensor_names,
+    rust::Slice<const rust::Str> realized_parameters, const SingleStepRequestRecord& request,
+    rust::Slice<const std::int32_t> tokens, rust::Slice<const std::int32_t> positions,
+    rust::Slice<const std::uint8_t> input_payload,
+    rust::Slice<const ActivationBoundaryRecord> output_boundaries,
+    rust::Slice<const ActivationFrameDescRecord> output_frame_descs,
+    rust::Slice<const ActivationResolvedPartRecord> resolved_parts,
+    rust::Slice<const ActivationPartDescRecord> pending_optional_parts, ChatSamplerHandle* sampler,
+    SessionStateHandle& session_state, NativeBatchScratchHandle& scratch) noexcept {
+    // NOLINTEND(bugprone-easily-swappable-parameters)
+    return guarded<SingleStepResult>([&] {
+        auto contract = from_ffi_stage_contract(target.has_contract, target.contract, contract_strs,
+                                                contract_aux);
+        if (!contract) return execution_failed<SingleStepResult>(contract.error());
+
+        const auto profile =
+            from_ffi_profile_selection(target.profile_kind, target.auxiliary_offset);
+        if (!profile) return execution_failed<SingleStepResult>(profile.error());
+
+        const auto step_kind = from_ffi_step_kind(request.kind);
+        if (!step_kind) return execution_failed<SingleStepResult>(step_kind.error());
+
+        const auto top_lp = from_ffi_top_logprobs(request.has_top_logprobs, request.top_logprobs);
+        if (!top_lp) return execution_failed<SingleStepResult>(top_lp.error());
+
+        const auto resident = to_string_views(resident_tensor_names);
+        const auto realized = to_string_views(realized_parameters);
+
+        auto tables = convert_activation_tables(output_boundaries, output_frame_descs,
+                                                resolved_parts, pending_optional_parts);
+        if (!tables) return execution_failed<SingleStepResult>(tables.error());
+
+        std::optional<skippy::ActivationBoundarySpec> in_boundary;
+        std::optional<skippy::ActivationFrameDescriptor> in_desc;
+        std::optional<skippy::ActivationInputValidationRequest> act_input;
+        if (request.has_activation_input) {
+            const auto& in_rec = request.activation_input;
+            if (in_rec.has_boundary) {
+                auto parsed = from_ffi_boundary(in_rec.boundary);
+                if (!parsed) return execution_failed<SingleStepResult>(parsed.error());
+                in_boundary = std::move(*parsed);
+            }
+            if (in_rec.has_input_desc) {
+                auto parsed = from_ffi_frame_desc(in_rec.input_desc);
+                if (!parsed) return execution_failed<SingleStepResult>(parsed.error());
+                in_desc = std::move(*parsed);
+            }
+            act_input = skippy::ActivationInputValidationRequest{
+                .boundary = in_boundary.has_value()
+                                ? std::optional<std::reference_wrapper<
+                                      const skippy::ActivationBoundarySpec>>{*in_boundary}
+                                : std::nullopt,
+                .is_source_stage = in_rec.is_source_stage,
+                .stage_layer_start = in_rec.stage_layer_start,
+                .expected_token_count = in_rec.expected_token_count,
+                .expected_sequence_count = in_rec.expected_sequence_count,
+                .input_desc = in_desc.has_value()
+                                  ? std::optional<std::reference_wrapper<
+                                        const skippy::ActivationFrameDescriptor>>{*in_desc}
+                                  : std::nullopt,
+                .input_payload =
+                    input_payload.empty()
+                        ? std::span<const std::uint8_t>{}
+                        : std::span<const std::uint8_t>{input_payload.data(), input_payload.size()},
+            };
+        }
+
+        std::optional<skippy::OutputFramePlanRequest> act_output;
+        if (request.has_activation_output) {
+            auto built = build_output_frame_plan(request.activation_output, *tables);
+            if (!built) return execution_failed<SingleStepResult>(built.error());
+            act_output = *built;
+        }
+
+        std::vector<Token> token_scratch;
+        const std::span<const Token> token_span =
+            tokens.empty() ? std::span<const Token>{} : as_tokens(tokens, token_scratch);
+        const std::span<const std::int32_t> pos_span =
+            positions.empty() ? std::span<const std::int32_t>{}
+                              : std::span<const std::int32_t>{positions.data(), positions.size()};
+
+        const skippy::llama::SingleStepExecutionContext exec_ctx{
+            .model = model,
+            .ctx = ctx,
+            .sequence_id = skippy::SequenceId{target.sequence_id},
+            .role = from_ffi_stage_role(target.role),
+            .contract = contract->contract.has_value()
+                            ? std::optional<std::reference_wrapper<
+                                  const skippy::StageExecutionContract>>{*contract->contract}
+                            : std::nullopt,
+            .profile = *profile,
+            .resident_tensor_names = resident,
+            .realized_parameters = realized,
+        };
+        const skippy::llama::SingleStepExecutionRequest exec_req{
+            .kind = *step_kind,
+            .tokens = token_span,
+            .positions = pos_span,
+            .request_logits = request.request_logits,
+            .want_predicted_token = request.want_predicted_token,
+            .requested_mtp_draft_tokens = request.requested_mtp_draft_tokens,
+            .top_logprobs = *top_lp,
+            .record_signal = request.record_signal,
+            .activation_input = act_input,
+            .activation_output = act_output,
+            .sampler = sampler != nullptr ? &sampler->get() : nullptr,
+        };
+
+        auto res = skippy::llama::execute_single_step(exec_ctx, exec_req, session_state.get(),
+                                                      scratch.get());
+        if (!res) return execution_failed<SingleStepResult>(res.error());
+
+        const auto& plan = res->plan();
+        SingleStepResult out{};
+        out.status = ExecutionStatus::Ok;
+        out.plan_error = StagePlanRejectCode::None;
+        out.plan = SingleStepPlanRecord{
+            .token_count = plan.token_count.count(),
+            .input_source = to_ffi_input_source(plan.input_source),
+            .phase_hint = to_ffi_phase_hint(plan.phase_hint),
+            .request_logits = plan.request_logits,
+            .sample_output_token = plan.sample_output_token,
+            .emits_activation_frame = plan.emits_activation_frame,
+            .mtp_draft_tokens = plan.mtp_draft_budget.tokens(),
+            .has_output_frame = plan.output_frame.has_value(),
+            .output_frame = plan.output_frame.has_value() ? to_ffi_frame_desc(*plan.output_frame)
+                                                          : ActivationFrameDescRecord{},
+        };
+        if (const auto pred = res->predicted_token(); pred.has_value()) {
+            out.has_predicted_token = true;
+            out.predicted_token = std::to_underlying(*pred);
+        }
+        if (const auto& lp = res->logprobs(); lp.has_value()) {
+            out.has_logprobs = true;
+            out.logprobs = to_ffi_session_logprobs(*lp);
+        }
+        if (const auto sig = res->signal(); sig.has_value()) {
+            out.has_signal = true;
+            out.signal = to_ffi(*sig);
+        }
+        return out;
+    });
+}
+
+LegacyBatchResult execute_legacy_decode_batch(const BorrowedLlamaModel* model,
+                                              BorrowedLlamaContext* ctx,
+                                              const LegacyBatchTargetRecord& target,
+                                              rust::Slice<const BorrowedNativeBatchLane> lanes,
+                                              NativeBatchScratchHandle& scratch) noexcept {
+    return guarded<LegacyBatchResult>([&] {
+        std::vector<skippy::llama::NativeBatchLane> native_lanes;
+        native_lanes.reserve(lanes.size());
+        for (const BorrowedNativeBatchLane& lane : lanes) {
+            if (lane.session_state == nullptr || lane.sampler == nullptr) {
+                return execution_failed<LegacyBatchResult>(
+                    ExecutionStatus::InvalidArgument, StagePlanRejectCode::None,
+                    "legacy decode batch lane requires non-null SessionState and ChatSampler");
+            }
+            const auto top_lp = from_ffi_top_logprobs(lane.has_top_logprobs, lane.top_logprobs);
+            if (!top_lp) return execution_failed<LegacyBatchResult>(top_lp.error());
+            native_lanes.push_back(skippy::llama::NativeBatchLane{
+                .session_handle_id = lane.session_handle_id,
+                .context_id = lane.context_id,
+                .stage_model_id = lane.stage_model_id,
+                .sequence_id = skippy::SequenceId{lane.sequence_id},
+                .token_id = skippy::Token{lane.token_id},
+                .top_logprobs = *top_lp,
+                .record_signal = lane.record_signal,
+                .session_state = &lane.session_state->get(),
+                .sampler = &lane.sampler->get(),
+            });
+        }
+
+        const skippy::llama::LegacyBatchExecutionTarget native_target{
+            .model = model,
+            .ctx = ctx,
+            .role = from_ffi_stage_role(target.role),
+            .expected_context_id = target.expected_context_id,
+            .expected_stage_model_id = target.expected_stage_model_id,
+            .sample_threads = skippy::llama::SampleThreadCap::from_raw(target.sample_threads),
+        };
+        auto res =
+            skippy::llama::execute_legacy_decode_batch(native_target, native_lanes, scratch.get());
+        if (!res) return execution_failed<LegacyBatchResult>(res.error());
+
+        LegacyBatchResult out{};
+        out.status = ExecutionStatus::Ok;
+        out.plan_error = StagePlanRejectCode::None;
+        out.results.reserve(res->size());
+        std::ranges::transform(
+            *res, std::back_inserter(out.results),
+            [](const skippy::llama::LegacyBatchLaneResult& item) {
+                return LegacyBatchLaneResultRecord{
+                    .predicted_token = std::to_underlying(item.predicted_token),
+                    .has_logprobs = item.logprobs.has_value(),
+                    .logprobs = item.logprobs.has_value() ? to_ffi_session_logprobs(*item.logprobs)
+                                                          : SessionTokenLogprobsRecord{},
+                    .has_signal = item.signal.has_value(),
+                    .signal = item.signal.has_value() ? to_ffi(*item.signal) : TokenSignalRecord{},
+                };
+            });
+        return out;
+    });
+}
+
+BatchIterationResultRecord
+execute_batch_iteration(const BorrowedLlamaModel* model, BorrowedLlamaContext* ctx,
+                        const BatchExecutionTargetRecord& target,
+                        rust::Slice<const BorrowedNativeIterationItem> items,
+                        rust::Slice<const ActivationBoundaryRecord> boundaries,
+                        rust::Slice<const ActivationFrameDescRecord> frame_descs,
+                        rust::Slice<const OutputFramePlanRecord> output_plans,
+                        rust::Slice<const ActivationResolvedPartRecord> resolved_parts,
+                        rust::Slice<const ActivationPartDescRecord> pending_optional_parts,
+                        NativeBatchScratchHandle& scratch) noexcept {
+    return guarded<BatchIterationResultRecord>([&] {
+        auto tables = convert_activation_tables(boundaries, frame_descs, resolved_parts,
+                                                pending_optional_parts);
+        if (!tables) return execution_failed<BatchIterationResultRecord>(tables.error());
+
+        std::optional<std::reference_wrapper<const skippy::ActivationBoundarySpec>> in_boundary;
+        if (target.has_input_boundary) {
+            if (target.input_boundary_index >= tables->boundaries.size()) {
+                return execution_failed<BatchIterationResultRecord>(
+                    ExecutionStatus::InvalidArgument, StagePlanRejectCode::None,
+                    "batch target input boundary index is out of bounds");
+            }
+            in_boundary = tables->boundaries[target.input_boundary_index];
+        }
+        std::optional<std::reference_wrapper<const skippy::ActivationBoundarySpec>> out_boundary;
+        if (target.has_output_boundary) {
+            if (target.output_boundary_index >= tables->boundaries.size()) {
+                return execution_failed<BatchIterationResultRecord>(
+                    ExecutionStatus::InvalidArgument, StagePlanRejectCode::None,
+                    "batch target output boundary index is out of bounds");
+            }
+            out_boundary = tables->boundaries[target.output_boundary_index];
+        }
+
+        std::vector<std::vector<Token>> token_scratches(items.size());
+        std::vector<std::vector<Token>> readout_token_scratches(items.size());
+        std::vector<skippy::llama::NativeIterationItem> native_items;
+        native_items.reserve(items.size());
+
+        for (const std::size_t idx : std::views::iota(std::size_t{0}, items.size())) {
+            const BorrowedNativeIterationItem& item = items[idx];
+            if (item.session_state == nullptr) {
+                return execution_failed<BatchIterationResultRecord>(
+                    ExecutionStatus::InvalidArgument, StagePlanRejectCode::None,
+                    "batch iteration item requires a non-null SessionState");
+            }
+
+            const auto raw_tokens =
+                span_from_raw_checked(item.tokens_ptr, item.tokens_len, "iteration tokens");
+            if (!raw_tokens)
+                return execution_failed<BatchIterationResultRecord>(raw_tokens.error());
+            const std::span<const Token> token_span =
+                raw_tokens->empty()
+                    ? std::span<const Token>{}
+                    : skippy::detail::tokens_from_native(*raw_tokens, token_scratches[idx]);
+
+            const auto pos_span = span_from_raw_checked(item.positions_ptr, item.positions_len,
+                                                        "iteration positions");
+            if (!pos_span) return execution_failed<BatchIterationResultRecord>(pos_span.error());
+
+            const auto payload_span = span_from_raw_checked(
+                item.input_payload_ptr, item.input_payload_len, "iteration input payload");
+            if (!payload_span) {
+                return execution_failed<BatchIterationResultRecord>(payload_span.error());
+            }
+
+            const auto readout_scores = span_from_raw_checked(
+                item.readout_scores_ptr, item.readout_scores_len, "iteration readout scores");
+            if (!readout_scores) {
+                return execution_failed<BatchIterationResultRecord>(readout_scores.error());
+            }
+
+            std::optional<skippy::CausalReadoutSpec> readout;
+            if (item.has_readout) {
+                const auto raw_readout_tokens = span_from_raw_checked(
+                    item.readout_tokens_ptr, item.readout_tokens_len, "iteration readout tokens");
+                if (!raw_readout_tokens) {
+                    return execution_failed<BatchIterationResultRecord>(raw_readout_tokens.error());
+                }
+                const std::span<const Token> readout_tok_span =
+                    raw_readout_tokens->empty()
+                        ? std::span<const Token>{}
+                        : skippy::detail::tokens_from_native(*raw_readout_tokens,
+                                                             readout_token_scratches[idx]);
+                readout = skippy::CausalReadoutSpec{
+                    .token_ids = readout_tok_span,
+                    .output_capacity = item.readout_output_capacity,
+                };
+            }
+
+            const auto top_lp = from_ffi_top_logprobs(item.has_top_logprobs, item.top_logprobs);
+            if (!top_lp) return execution_failed<BatchIterationResultRecord>(top_lp.error());
+
+            std::optional<std::reference_wrapper<const skippy::ActivationFrameDescriptor>> in_desc;
+            if (item.has_input_desc) {
+                if (item.input_desc_index >= tables->frame_descs.size()) {
+                    return execution_failed<BatchIterationResultRecord>(
+                        ExecutionStatus::InvalidArgument, StagePlanRejectCode::None,
+                        "iteration input descriptor index is out of bounds");
+                }
+                in_desc = tables->frame_descs[item.input_desc_index];
+            }
+
+            std::optional<skippy::OutputFramePlanRequest> out_plan;
+            if (item.has_output_plan) {
+                if (item.output_plan_index >= output_plans.size()) {
+                    return execution_failed<BatchIterationResultRecord>(
+                        ExecutionStatus::InvalidArgument, StagePlanRejectCode::None,
+                        "iteration output plan index is out of bounds");
+                }
+                auto built = build_output_frame_plan(output_plans[item.output_plan_index], *tables);
+                if (!built) return execution_failed<BatchIterationResultRecord>(built.error());
+                out_plan = *built;
+            }
+
+            native_items.push_back(skippy::llama::NativeIterationItem{
+                .session_handle_id = item.session_handle_id,
+                .context_id = item.context_id,
+                .stage_model_id = item.stage_model_id,
+                .sequence_id = skippy::SequenceId{item.sequence_id},
+                .tokens = token_span,
+                .positions = *pos_span,
+                .sample_last = item.sample_last,
+                .readout = readout,
+                .readout_scores = *readout_scores,
+                .top_logprobs = *top_lp,
+                .record_signal = item.record_signal,
+                .input_desc = in_desc,
+                .input_payload = *payload_span,
+                .output_plan = out_plan,
+                .session_state = &item.session_state->get(),
+                .sampler = item.sampler != nullptr ? &item.sampler->get() : nullptr,
+            });
+        }
+
+        const skippy::llama::BatchExecutionTarget native_target{
+            .model = model,
+            .ctx = ctx,
+            .role = from_ffi_stage_role(target.role),
+            .context_id = target.context_id,
+            .stage_model_id = target.stage_model_id,
+            .kv_unified = target.kv_unified,
+            .sample_threads = skippy::llama::SampleThreadCap::from_raw(target.sample_threads),
+            .input_boundary = in_boundary,
+            .output_boundary = out_boundary,
+        };
+        auto res =
+            skippy::llama::execute_batch_iteration(native_target, native_items, scratch.get());
+        if (!res) return execution_failed<BatchIterationResultRecord>(res.error());
+
+        const auto& plan = res->plan();
+        BatchIterationPlanRecord plan_rec{};
+        plan_rec.total_tokens = plan.total_tokens();
+        plan_rec.token_offsets.reserve(plan.token_offsets().size());
+        std::ranges::copy(plan.token_offsets(), std::back_inserter(plan_rec.token_offsets));
+        plan_rec.flat_tokens.reserve(plan.flat_tokens().size());
+        std::ranges::transform(plan.flat_tokens(), std::back_inserter(plan_rec.flat_tokens),
+                               [](Token t) { return std::to_underlying(t); });
+        plan_rec.flat_positions.reserve(plan.flat_positions().size());
+        std::ranges::copy(plan.flat_positions(), std::back_inserter(plan_rec.flat_positions));
+        plan_rec.flat_sequence_ids.reserve(plan.flat_sequence_ids().size());
+        std::ranges::transform(plan.flat_sequence_ids(),
+                               std::back_inserter(plan_rec.flat_sequence_ids),
+                               [](skippy::SequenceId s) { return std::to_underlying(s); });
+        plan_rec.flat_logits_flags.reserve(plan.flat_logits_flags().size());
+        std::ranges::copy(plan.flat_logits_flags(), std::back_inserter(plan_rec.flat_logits_flags));
+        plan_rec.sampled_request_indices.reserve(plan.sampled_request_indices().size());
+        std::ranges::copy(plan.sampled_request_indices(),
+                          std::back_inserter(plan_rec.sampled_request_indices));
+        plan_rec.sampled_batch_rows.reserve(plan.sampled_batch_rows().size());
+        std::ranges::copy(plan.sampled_batch_rows(),
+                          std::back_inserter(plan_rec.sampled_batch_rows));
+        plan_rec.readout_request_indices.reserve(plan.readout_request_indices().size());
+        std::ranges::copy(plan.readout_request_indices(),
+                          std::back_inserter(plan_rec.readout_request_indices));
+        plan_rec.readout_batch_rows.reserve(plan.readout_batch_rows().size());
+        std::ranges::copy(plan.readout_batch_rows(),
+                          std::back_inserter(plan_rec.readout_batch_rows));
+        plan_rec.retire_backend_sampling_indices.reserve(
+            plan.retire_backend_sampling_indices().size());
+        std::ranges::copy(plan.retire_backend_sampling_indices(),
+                          std::back_inserter(plan_rec.retire_backend_sampling_indices));
+        plan_rec.planned_outputs.reserve(plan.planned_outputs().size());
+        std::ranges::transform(plan.planned_outputs(), std::back_inserter(plan_rec.planned_outputs),
+                               to_ffi_frame_desc);
+        plan_rec.frontier_parts.reserve(plan.frontier_parts().size());
+        for (const skippy::BatchFrontierPartPlan& part : plan.frontier_parts()) {
+            BatchFrontierPartPlanRecord part_rec{};
+            std::ranges::copy(part.identity.as_bytes(), part_rec.identity.begin());
+            part_rec.block_spec = to_ffi_block_spec(part.block_spec);
+            part_rec.rank = part.rank.value();
+            part_rec.token_axis = part.token_axis.value();
+            part_rec.combined_dimensions = part.combined_dimensions;
+            part_rec.byte_strides = part.byte_strides;
+            part_rec.total_payload_bytes = part.total_payload_bytes;
+            part_rec.copy_slices.reserve(part.copy_slices.size());
+            std::ranges::transform(part.copy_slices, std::back_inserter(part_rec.copy_slices),
+                                   [](const skippy::BatchFrontierCopySlice& s) {
+                                       return BatchFrontierCopySliceRecord{
+                                           .request_index = s.request_index,
+                                           .source_offset_bytes = s.source_offset_bytes,
+                                           .destination_offset_bytes = s.destination_offset_bytes,
+                                           .copy_bytes = s.copy_bytes,
+                                       };
+                                   });
+            part_rec.sequence_ids.reserve(part.sequence_ids.size());
+            std::ranges::transform(part.sequence_ids, std::back_inserter(part_rec.sequence_ids),
+                                   [](skippy::SequenceId s) { return std::to_underlying(s); });
+            part_rec.sequence_offsets.reserve(part.sequence_offsets.size());
+            std::ranges::copy(part.sequence_offsets, std::back_inserter(part_rec.sequence_offsets));
+            part_rec.sequence_pos_starts.reserve(part.sequence_pos_starts.size());
+            std::ranges::copy(part.sequence_pos_starts,
+                              std::back_inserter(part_rec.sequence_pos_starts));
+            plan_rec.frontier_parts.push_back(std::move(part_rec));
+        }
+
+        BatchIterationResultRecord out{};
+        out.status = ExecutionStatus::Ok;
+        out.plan_error = StagePlanRejectCode::None;
+        out.plan = std::move(plan_rec);
+        out.sampled_request_indices.reserve(res->sampled_request_indices().size());
+        std::ranges::copy(res->sampled_request_indices(),
+                          std::back_inserter(out.sampled_request_indices));
+        out.predicted_tokens.reserve(res->predicted_tokens().size());
+        std::ranges::transform(res->predicted_tokens(), std::back_inserter(out.predicted_tokens),
+                               [](Token t) { return std::to_underlying(t); });
+        out.sampled_logprobs.reserve(res->sampled_logprobs().size());
+        std::ranges::transform(res->sampled_logprobs(), std::back_inserter(out.sampled_logprobs),
+                               [](const std::optional<skippy::TokenLogprobs>& lp) {
+                                   return BatchIterationOptLogprobsRecord{
+                                       .present = lp.has_value(),
+                                       .entry = lp.has_value() ? to_ffi_session_logprobs(*lp)
+                                                               : SessionTokenLogprobsRecord{},
+                                   };
+                               });
+        out.signals.reserve(res->signals().size());
+        std::ranges::transform(res->signals(), std::back_inserter(out.signals),
+                               [](const std::optional<skippy::TokenSignal>& sig) {
+                                   return BatchIterationOptSignalRecord{
+                                       .present = sig.has_value(),
+                                       .signal =
+                                           sig.has_value() ? to_ffi(*sig) : TokenSignalRecord{},
+                                   };
+                               });
+        return out;
+    });
+}
+
+ExportSliceResult
+copy_batched_export_tensor(const BorrowedGgmlTensor* source_tensor,
+                           const BatchedExportSliceTargetRecord& target,
+                           rust::Slice<std::uint8_t> destination_payload) noexcept {
+    return guarded<ExportSliceResult>([&] {
+        auto dest_part = from_ffi_part_desc(target.destination_part);
+        if (!dest_part) return execution_failed<ExportSliceResult>(dest_part.error());
+
+        const skippy::llama::BatchedExportSliceTarget native_target{
+            .source_tensor = source_tensor,
+            .destination_part = *dest_part,
+            .batch_total_tokens = target.batch_total_tokens,
+            .request_token_offset = target.request_token_offset,
+            .request_token_count = target.request_token_count,
+            .destination_payload = as_writable_bytes(destination_payload),
+        };
+        const auto res = skippy::llama::copy_batched_export_tensor(native_target);
+        if (!res) return execution_failed<ExportSliceResult>(res.error());
+
+        ExportSliceResult out{};
+        out.status = ExecutionStatus::Ok;
+        out.plan_error = StagePlanRejectCode::None;
+        out.kind = to_ffi_transfer_kind(res->kind());
+        out.ops.reserve(res->ops().size());
+        std::ranges::transform(
+            res->ops(), std::back_inserter(out.ops), [](const skippy::ExportSliceOp& op) {
+                return ExportSliceOpRecord{
+                    .source_offset_bytes = op.source_offset_bytes,
+                    .destination_offset_bytes = op.destination_offset_bytes,
+                    .row_bytes = op.row_bytes,
+                    .row_count = op.row_count,
+                    .source_row_stride_bytes = op.source_row_stride_bytes,
+                    .destination_row_stride_bytes = op.destination_row_stride_bytes,
+                };
+            });
+        return out;
     });
 }
 } // namespace skippy::ffi

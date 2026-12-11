@@ -1512,3 +1512,315 @@ fn runtime_events_install_emit_all_five_families_and_clear() {
     }
     let _ = RUNTIME_EVENT_V1_ABI_VERSION;
 }
+
+#[test]
+fn stage_contract_validation_enforces_profiles_and_core_only_safety() {
+    let contract = skippy::StageExecutionContract {
+        version: skippy::STAGE_EXECUTION_CONTRACT_VERSION,
+        range: StageLayerRange { start: 2, end: 6 },
+        decoder: &["blk.2.attn_q.weight", "blk.3.attn_q.weight"],
+        decoder_embeddings: Some(&["token_embd.weight"]),
+        auxiliary: &[skippy::StageContractAuxiliarySpec { offset: 0, parameters: &["mtp.head.weight"] }],
+        borrowed: Some(&["output_norm.weight"]),
+    };
+
+    skippy::validate_stage_contract(&skippy::StageDependencyCheckInputs {
+        stage_range: StageLayerRange { start: 2, end: 6 },
+        contract: Some(&contract),
+        profile: skippy::ExecutionProfileSelection {
+            kind: skippy::ExecutionProfileKind::Auxiliary,
+            auxiliary_offset: 0,
+        },
+        resident_tensor_names: &[
+            "blk.2.attn_q.weight",
+            "blk.3.attn_q.weight",
+            "mtp.head.weight",
+            "output_norm.weight",
+            "token_embd.weight",
+        ],
+        realized_parameters: &["mtp.head.weight"],
+    })
+    .expect("pure stage contract validation must succeed in both native and core-only builds");
+
+    let missing_aux = skippy::validate_stage_contract(&skippy::StageDependencyCheckInputs {
+        stage_range: StageLayerRange { start: 2, end: 6 },
+        contract: Some(&contract),
+        profile: skippy::ExecutionProfileSelection {
+            kind: skippy::ExecutionProfileKind::Auxiliary,
+            auxiliary_offset: 1,
+        },
+        resident_tensor_names: &[
+            "blk.2.attn_q.weight",
+            "blk.3.attn_q.weight",
+            "mtp.head.weight",
+            "output_norm.weight",
+            "token_embd.weight",
+        ],
+        realized_parameters: &[],
+    })
+    .unwrap_err();
+    assert_eq!(missing_aux.kind, skippy::ExecutionErrorKind::ContractValidationFailed);
+    assert_eq!(missing_aux.plan_error, Some(skippy::StageExecutionError::MissingAuxiliaryProfile));
+
+    let missing_realized = skippy::validate_stage_contract(&skippy::StageDependencyCheckInputs {
+        stage_range: StageLayerRange { start: 2, end: 6 },
+        contract: Some(&contract),
+        profile: skippy::ExecutionProfileSelection {
+            kind: skippy::ExecutionProfileKind::DecoderEmbeddings,
+            auxiliary_offset: 0,
+        },
+        resident_tensor_names: &[
+            "blk.2.attn_q.weight",
+            "blk.3.attn_q.weight",
+            "mtp.head.weight",
+            "output_norm.weight",
+            "token_embd.weight",
+        ],
+        realized_parameters: &["blk.2.attn_q.weight", "blk.3.attn_q.weight"],
+    })
+    .unwrap_err();
+    assert_eq!(missing_realized.kind, skippy::ExecutionErrorKind::ContractValidationFailed);
+    assert_eq!(missing_realized.plan_error, Some(skippy::StageExecutionError::RealizedDependencyMismatch));
+}
+
+#[test]
+fn native_batch_scratch_lifecycle_reuse_and_send() {
+    let mut scratch = match skippy::NativeBatchScratch::new() {
+        Ok(s) => s,
+        Err(err) => {
+            assert_eq!(err.kind, skippy::ExecutionErrorKind::Unsupported);
+            return;
+        }
+    };
+
+    assert_eq!(scratch.token_count(), 0);
+    assert!(scratch.tokens().is_empty());
+    assert!(scratch.positions().is_empty());
+    assert!(scratch.logits_flags().is_empty());
+
+    let empty_err = scratch
+        .prepare_single(
+            &skippy::SingleBatchSpec {
+                pos_per_embd: 1,
+                sequence_id: 0,
+                session_n_past: 0,
+                request_logits: true,
+                logits_all: false,
+            },
+            &[],
+            &[],
+        )
+        .unwrap_err();
+    assert_eq!(empty_err.kind, skippy::ExecutionErrorKind::InvalidArgument);
+    assert_eq!(empty_err.plan_error, None);
+
+    let sideband_err = scratch
+        .prepare_single(
+            &skippy::SingleBatchSpec {
+                pos_per_embd: 1,
+                sequence_id: 0,
+                session_n_past: 0,
+                request_logits: false,
+                logits_all: false,
+            },
+            &[Token(1), Token(2), Token(3)],
+            &[0, 1],
+        )
+        .unwrap_err();
+    assert_eq!(sideband_err.kind, skippy::ExecutionErrorKind::PlanRejected);
+    assert_eq!(sideband_err.plan_error, Some(skippy::StageExecutionError::InvalidPositionSideband));
+
+    scratch
+        .prepare_single(
+            &skippy::SingleBatchSpec {
+                pos_per_embd: 1,
+                sequence_id: 7,
+                session_n_past: 10,
+                request_logits: true,
+                logits_all: false,
+            },
+            &[Token(11), Token(12), Token(13)],
+            &[],
+        )
+        .expect("valid single batch prepare should succeed");
+    assert_eq!(scratch.token_count(), 3);
+    assert_eq!(scratch.tokens(), &[Token(11), Token(12), Token(13)]);
+    assert_eq!(scratch.positions(), &[10, 11, 12]);
+    assert_eq!(scratch.logits_flags(), &[0, 0, 1]);
+
+    // Reusing the same handle on a smaller batch clears trailing state without stale values.
+    let scratch = std::thread::spawn(move || {
+        scratch
+            .prepare_single(
+                &skippy::SingleBatchSpec {
+                    pos_per_embd: 1,
+                    sequence_id: 7,
+                    session_n_past: 0,
+                    request_logits: true,
+                    logits_all: true,
+                },
+                &[Token(21), Token(22)],
+                &[4, 8],
+            )
+            .expect("reused scratch should prepare new batch");
+        assert_eq!(scratch.token_count(), 2);
+        assert_eq!(scratch.tokens(), &[Token(21), Token(22)]);
+        assert_eq!(scratch.positions(), &[4, 8]);
+        assert_eq!(scratch.logits_flags(), &[1, 1]);
+        scratch
+    })
+    .join()
+    .expect("NativeBatchScratch should move across threads cleanly");
+    assert_eq!(scratch.token_count(), 2);
+}
+
+#[test]
+fn chat_sampler_and_stage_execution_reject_null_and_invalid_inputs() {
+    let sampler_err =
+        match unsafe { skippy::ChatSampler::create(std::ptr::null(), &skippy::ChatSamplerConfig::default()) } {
+            Ok(_) => panic!("null model pointer must fail ChatSampler::create"),
+            Err(err) => err,
+        };
+    assert!(matches!(
+        sampler_err.kind,
+        skippy::ChatSamplerErrorKind::InvalidArgument | skippy::ChatSamplerErrorKind::Unsupported
+    ));
+    assert!(!sampler_err.to_string().is_empty());
+
+    let caps_err = unsafe { skippy::inspect_stage_capabilities(std::ptr::null(), std::ptr::null()) }.unwrap_err();
+    assert!(matches!(
+        caps_err.kind,
+        skippy::ExecutionErrorKind::InvalidArgument | skippy::ExecutionErrorKind::Unsupported
+    ));
+
+    let env_err = unsafe {
+        skippy::build_batch_stage_environment(
+            std::ptr::null(),
+            std::ptr::null(),
+            &skippy::StageEnvironmentSpec::default(),
+        )
+    }
+    .unwrap_err();
+    assert!(matches!(
+        env_err.kind,
+        skippy::ExecutionErrorKind::InvalidArgument | skippy::ExecutionErrorKind::Unsupported
+    ));
+
+    let mut export_buf = [0_u8; 64];
+    let export_err = unsafe {
+        skippy::copy_batched_export_tensor(
+            std::ptr::null(),
+            &skippy::BatchedExportSliceTarget {
+                destination_part: skippy::ActivationPartDescriptor {
+                    identity: [1_u8; skippy::ACTIVATION_IDENTITY_BYTES],
+                    block_spec: skippy::ActivationBlockSpec { ggml_type_id: 0, block_size: 1, type_bytes: 4 },
+                    rank: 2,
+                    token_axis: 1,
+                    optional: false,
+                    dimensions: [4, 2, 1, 1],
+                    byte_strides: [4, 16, 32, 32],
+                    payload_offset: 0,
+                    payload_bytes: 32,
+                },
+                batch_total_tokens: 4,
+                request_token_offset: 0,
+                request_token_count: 2,
+            },
+            &mut export_buf,
+        )
+    }
+    .unwrap_err();
+    assert!(matches!(
+        export_err.kind,
+        skippy::ExecutionErrorKind::InvalidArgument
+            | skippy::ExecutionErrorKind::ExportCopyFailed
+            | skippy::ExecutionErrorKind::Unsupported
+    ));
+
+    let Ok(mut scratch) = skippy::NativeBatchScratch::new() else {
+        return;
+    };
+
+    let mut state = SessionState::new().expect("new SessionState");
+    let step_err = unsafe {
+        skippy::execute_single_step(
+            &skippy::SingleStepExecutionContext {
+                model: std::ptr::null(),
+                ctx: std::ptr::null_mut(),
+                sequence_id: 0,
+                role: skippy::StageExecutionRole {
+                    stage_range: StageLayerRange { start: 0, end: 1 },
+                    is_filtered_stage: false,
+                    is_terminal_stage: true,
+                    emits_activation_frame: false,
+                },
+                contract: None,
+                profile: skippy::ExecutionProfileSelection::default(),
+                resident_tensor_names: &[],
+                realized_parameters: &[],
+            },
+            &mut skippy::SingleStepExecutionRequest {
+                kind: skippy::SingleStepKind::Prefill,
+                tokens: &[Token(1)],
+                positions: &[0],
+                request_logits: false,
+                want_predicted_token: false,
+                requested_mtp_draft_tokens: 0,
+                top_logprobs: None,
+                record_signal: false,
+                activation_input: None,
+                activation_output: None,
+                sampler: None,
+            },
+            &mut state,
+            &mut scratch,
+        )
+    }
+    .unwrap_err();
+    assert_eq!(step_err.kind, skippy::ExecutionErrorKind::InvalidArgument);
+
+    let mut legacy_out = Vec::new();
+    let empty_legacy_err = unsafe {
+        skippy::execute_legacy_decode_batch_into(
+            &skippy::LegacyBatchExecutionTarget {
+                model: std::ptr::null(),
+                ctx: std::ptr::null_mut(),
+                role: skippy::StageExecutionRole::default(),
+                expected_context_id: 1,
+                expected_stage_model_id: 1,
+                sample_threads: skippy::SampleThreadCap::from_raw(0),
+            },
+            &mut [],
+            &mut scratch,
+            &mut legacy_out,
+        )
+    }
+    .unwrap_err();
+    assert!(matches!(
+        empty_legacy_err.kind,
+        skippy::ExecutionErrorKind::PlanRejected | skippy::ExecutionErrorKind::InvalidArgument
+    ));
+
+    let empty_iter_err = unsafe {
+        skippy::execute_batch_iteration(
+            &skippy::BatchExecutionTarget {
+                model: std::ptr::null(),
+                ctx: std::ptr::null_mut(),
+                role: skippy::StageExecutionRole::default(),
+                context_id: 1,
+                stage_model_id: 1,
+                kv_unified: true,
+                sample_threads: skippy::SampleThreadCap::from_raw(0),
+                input_boundary: None,
+                output_boundary: None,
+            },
+            &mut [],
+            &mut scratch,
+        )
+    }
+    .unwrap_err();
+    assert!(matches!(
+        empty_iter_err.kind,
+        skippy::ExecutionErrorKind::PlanRejected | skippy::ExecutionErrorKind::InvalidArgument
+    ));
+}

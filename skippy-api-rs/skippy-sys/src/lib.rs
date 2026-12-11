@@ -846,7 +846,7 @@ pub mod ffi {
     }
 
     /// Half-open layer range `[start, end)` to realize.
-    #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+    #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
     struct StageLayerRange {
         start: i32,
         end: i32,
@@ -1306,6 +1306,684 @@ pub mod ffi {
         status: StateStatus,
         cache: UniquePtr<ResidentPrefixCacheHandle>,
         error: String,
+    }
+
+    // --- ChatSampler & Stage Execution ---
+
+    /// Mirrors `skippy::SamplerKind`.
+    #[repr(i32)]
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+    enum SamplerKind {
+        Penalties = 1,
+        Dry = 2,
+        TopNSigma = 3,
+        TopK = 4,
+        TypicalP = 5,
+        TopP = 6,
+        MinP = 7,
+        Xtc = 8,
+        Temperature = 9,
+    }
+
+    /// Mirrors `skippy::MirostatMode`.
+    #[repr(u8)]
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+    enum MirostatMode {
+        Disabled = 0,
+        V1 = 1,
+        V2 = 2,
+    }
+
+    /// Mirrors `skippy::GrammarTriggerKind`.
+    #[repr(u8)]
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+    enum GrammarTriggerKind {
+        Token = 0,
+        Word = 1,
+        Pattern = 2,
+        PatternFull = 3,
+    }
+
+    /// Mirrors `skippy::BackendSamplerStatus`.
+    #[repr(u8)]
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+    enum BackendSamplerStatus {
+        Detached = 0,
+        Attached = 1,
+        Retired = 2,
+    }
+
+    /// Mirrors `skippy::llama::ReasoningBudgetState`.
+    #[repr(u8)]
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+    enum ReasoningBudgetState {
+        Idle = 0,
+        Counting = 1,
+        Forcing = 2,
+        WaitingUtf8 = 3,
+        Done = 4,
+    }
+
+    /// `skippy::llama::ChatSamplerError` plus `Ok`, `OutOfMemory`, and `InternalError`.
+    #[repr(u8)]
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+    enum ChatSamplerStatus {
+        Ok = 0,
+        InvalidArgument,
+        Unsupported,
+        InitFailed,
+        BackendAttachFailed,
+        SamplingFailed,
+        Exhausted,
+        OutOfMemory,
+        InternalError,
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    struct LogitBiasRecord {
+        token: i32,
+        bias: f32,
+    }
+
+    #[derive(Debug, Clone, PartialEq)]
+    struct SamplingPolicyRecord {
+        enabled: bool,
+        ignore_eos: bool,
+        record_logprobs: bool,
+        indexed_draw: bool,
+        seed: u32,
+        top_k: i32,
+        penalty_last_n: i32,
+        temperature: f32,
+        top_p: f32,
+        presence_penalty: f32,
+        frequency_penalty: f32,
+        repeat_penalty: f32,
+        min_p: f32,
+        typical_p: f32,
+        top_nsigma: f32,
+        dynatemp_range: f32,
+        dynatemp_exponent: f32,
+        dry_multiplier: f32,
+        dry_base: f32,
+        dry_allowed_length: i32,
+        dry_penalty_last_n: i32,
+        xtc_probability: f32,
+        xtc_threshold: f32,
+        mirostat_mode: MirostatMode,
+        mirostat_entropy: f32,
+        mirostat_learning_rate: f32,
+        reasoning_budget_tokens: i32,
+        top_logprobs: u32,
+        samplers: Vec<SamplerKind>,
+        dry_sequence_breakers: Vec<String>,
+        logit_bias: Vec<LogitBiasRecord>,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    struct GrammarTriggerRecord {
+        kind: GrammarTriggerKind,
+        value: String,
+        token: i32,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    struct ChatSamplingMetadataRecord {
+        grammar: String,
+        grammar_root: String,
+        grammar_lazy: bool,
+        prefill_grammar: bool,
+        generation_prompt: String,
+        triggers: Vec<GrammarTriggerRecord>,
+        supports_thinking: bool,
+        thinking_start_tag: String,
+        thinking_end_tags: Vec<String>,
+    }
+
+    #[derive(Debug, Clone, PartialEq)]
+    struct ChatSamplerConfigRecord {
+        policy: SamplingPolicyRecord,
+        has_chat_metadata: bool,
+        chat_metadata: ChatSamplingMetadataRecord,
+        configure_reasoning: bool,
+    }
+
+    #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+    struct ChatSamplerMetadataRecord {
+        seed: u32,
+        enabled: bool,
+        ignore_eos: bool,
+        record_logprobs: bool,
+        top_logprobs: u32,
+        greedy_equivalent: bool,
+        has_grammar: bool,
+        grammar_lazy: bool,
+        has_reasoning_budget: bool,
+        reasoning_budget_tokens: i32,
+        reasoning_budget_state: ReasoningBudgetState,
+        has_chat_metadata: bool,
+        indexed_draw: bool,
+        argmax_eligible: bool,
+        backend_status: BackendSamplerStatus,
+        backend_verifying: bool,
+        backend_row_invalid: bool,
+        generated_start: u64,
+        accepted_count: usize,
+        reuse_hit_count: u64,
+        argmax_count: u64,
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    struct TokenCandidateRecord {
+        token: i32,
+        logit: f32,
+        prob: f32,
+    }
+
+    struct ChatSamplerCreateResult {
+        status: ChatSamplerStatus,
+        sampler: UniquePtr<ChatSamplerHandle>,
+        error: String,
+    }
+
+    #[derive(Debug, Clone)]
+    struct ChatSamplerOpResult {
+        status: ChatSamplerStatus,
+        error: String,
+    }
+
+    #[derive(Debug, Clone)]
+    struct ChatSamplerBoolResult {
+        status: ChatSamplerStatus,
+        value: bool,
+        error: String,
+    }
+
+    #[derive(Debug, Clone)]
+    struct ChatSamplerTokenResult {
+        status: ChatSamplerStatus,
+        token: i32,
+        error: String,
+    }
+
+    /// `skippy::llama::NativeExecutionError` plus `Ok` and `InternalError`.
+    #[repr(u8)]
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+    enum ExecutionStatus {
+        Ok = 0,
+        InvalidArgument,
+        Unsupported,
+        ResetRequired,
+        BatchCapacityExceeded,
+        ContractValidationFailed,
+        PlanRejected,
+        FrameValidationFailed,
+        DecodeFailed,
+        SamplingFailed,
+        ReadoutFailed,
+        LogprobsFailed,
+        SignalFailed,
+        ExportCopyFailed,
+        OutOfMemory,
+        InternalError,
+    }
+
+    /// `skippy::StageExecutionError` plus `None = 0`.
+    #[repr(u8)]
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+    enum StagePlanRejectCode {
+        None = 0,
+        MissingExecutionContract,
+        UnsupportedContractVersion,
+        ContractStageRangeMismatch,
+        EmptyParameterName,
+        ParametersNotSortedOrUnique,
+        InvalidAuxiliaryOffset,
+        MissingAuxiliaryProfile,
+        MissingEmbeddingProfile,
+        ResidentSetMismatch,
+        RealizedDependencyMismatch,
+        EmptyRequestBatch,
+        EmptyTokenInput,
+        TokenCountOverflow,
+        ZeroPosDimensions,
+        InvalidStageRole,
+        ActivationInputRequired,
+        DuplicateLaneSession,
+        MismatchedContextOrStage,
+        InvalidPositionSideband,
+        PositionOverflow,
+        OutputCapacityTooSmall,
+        CausalReadoutUnsupported,
+        ReadoutConflictsWithSampling,
+        InvalidReadoutRequest,
+        ReadoutTokenOutOfVocabulary,
+        ExportBatchRequiresUnifiedKv,
+        ExportBatchDisallowedForRecurrentOrHybrid,
+        ExportBatchExceedsUbatch,
+        IncompatibleBatchFrontier,
+        InvalidTokenAxis,
+        ExportTensorShapeMismatch,
+        InvalidActivationLayout,
+    }
+
+    #[repr(u8)]
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+    enum ExecutionPhaseHint {
+        Auto = 0,
+        Prefill = 1,
+        Decode = 2,
+    }
+
+    #[repr(u8)]
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+    enum ExecutionProfileKind {
+        Decoder = 0,
+        DecoderEmbeddings = 1,
+        Auxiliary = 2,
+    }
+
+    #[repr(u8)]
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+    enum SingleStepKind {
+        Prefill = 0,
+        Decode = 1,
+        Verify = 2,
+    }
+
+    #[repr(u8)]
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+    enum StageInputSource {
+        Tokens = 0,
+        ActivationFrame = 1,
+    }
+
+    #[repr(u8)]
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+    enum ExportSliceTransferKind {
+        PackedPlanes = 0,
+        Strided2D = 1,
+    }
+
+    #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+    struct StageExecutionRoleRecord {
+        stage_range: StageLayerRange,
+        is_filtered_stage: bool,
+        is_terminal_stage: bool,
+        emits_activation_frame: bool,
+    }
+
+    #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+    struct CausalReadoutCapabilitiesRecord {
+        has_decoder: bool,
+        has_encoder: bool,
+        has_causal_attention: bool,
+        is_diffusion: bool,
+        vocabulary_size: i32,
+    }
+
+    #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+    struct NativeStageCapabilitiesRecord {
+        pos_per_embd: i32,
+        n_batch: u32,
+        n_ubatch: u32,
+        n_seq_max: u32,
+        is_recurrent_or_hybrid: bool,
+        readout: CausalReadoutCapabilitiesRecord,
+    }
+
+    #[derive(Debug, Clone)]
+    struct StageCapabilitiesResult {
+        status: ExecutionStatus,
+        plan_error: StagePlanRejectCode,
+        capabilities: NativeStageCapabilitiesRecord,
+        error: String,
+    }
+
+    #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+    struct StageEnvironmentSpecRecord {
+        role: StageExecutionRoleRecord,
+        context_id: u64,
+        stage_model_id: u64,
+        kv_unified: bool,
+    }
+
+    #[derive(Debug, Clone)]
+    struct BatchStageEnvironmentResult {
+        status: ExecutionStatus,
+        plan_error: StagePlanRejectCode,
+        n_pos_per_embd: i32,
+        n_ubatch: usize,
+        is_recurrent_or_hybrid: bool,
+        readout: CausalReadoutCapabilitiesRecord,
+        error: String,
+    }
+
+    #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+    struct ActivationBlockSpecRecord {
+        ggml_type_id: u32,
+        block_size: u64,
+        type_bytes: u64,
+    }
+
+    #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+    struct ActivationPartSpecRecord {
+        identity: [u8; 32],
+        block_spec: ActivationBlockSpecRecord,
+        rank: u32,
+        token_axis: i32,
+        optional: bool,
+        dimensions: [i64; 4],
+    }
+
+    #[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
+    struct ActivationBoundaryRecord {
+        version: u32,
+        frontier_identity: [u8; 32],
+        parts: Vec<ActivationPartSpecRecord>,
+    }
+
+    #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+    struct ActivationPartDescRecord {
+        identity: [u8; 32],
+        block_spec: ActivationBlockSpecRecord,
+        rank: u32,
+        token_axis: i32,
+        optional: bool,
+        dimensions: [i64; 4],
+        byte_strides: [u64; 4],
+        payload_offset: u64,
+        payload_bytes: u64,
+    }
+
+    #[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
+    struct ActivationFrameDescRecord {
+        version: u32,
+        producer_stage_index: i32,
+        layer_start: i32,
+        layer_end: i32,
+        token_count: u32,
+        sequence_count: u32,
+        frontier_identity: [u8; 32],
+        parts: Vec<ActivationPartDescRecord>,
+        payload_bytes: u64,
+    }
+
+    #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+    struct ActivationResolvedPartRecord {
+        identity: [u8; 32],
+        block_spec: ActivationBlockSpecRecord,
+        token_axis: i32,
+        dimensions: [i64; 4],
+    }
+
+    #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+    struct OutputFramePlanRecord {
+        has_output_boundary: bool,
+        output_boundary_index: usize,
+        emits_activation_frame: bool,
+        producer_stage_index: i32,
+        layer_start: i32,
+        layer_end: i32,
+        token_count: usize,
+        has_sequence_count: bool,
+        sequence_count: u32,
+        has_input_desc: bool,
+        input_desc_index: usize,
+        resolved_parts_offset: usize,
+        resolved_parts_len: usize,
+        pending_optional_offset: usize,
+        pending_optional_len: usize,
+        has_output_capacity: bool,
+        output_capacity: usize,
+    }
+
+    #[derive(Debug, Clone, Default, PartialEq, Eq)]
+    struct ActivationInputValidationRecord {
+        has_boundary: bool,
+        boundary: ActivationBoundaryRecord,
+        is_source_stage: bool,
+        stage_layer_start: i32,
+        expected_token_count: usize,
+        expected_sequence_count: u32,
+        has_input_desc: bool,
+        input_desc: ActivationFrameDescRecord,
+    }
+
+    #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+    struct StageContractAuxRange {
+        offset: i32,
+        start: usize,
+        len: usize,
+    }
+
+    #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+    struct StageExecutionContractRecord {
+        version: i32,
+        range: StageLayerRange,
+        decoder_start: usize,
+        decoder_len: usize,
+        has_decoder_embeddings: bool,
+        embeddings_start: usize,
+        embeddings_len: usize,
+        aux_start: usize,
+        aux_len: usize,
+        has_borrowed: bool,
+        borrowed_start: usize,
+        borrowed_len: usize,
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+    struct StageContractValidationInputsRecord {
+        stage_range: StageLayerRange,
+        has_contract: bool,
+        contract: StageExecutionContractRecord,
+        profile_kind: ExecutionProfileKind,
+        auxiliary_offset: i32,
+    }
+
+    #[derive(Debug, Clone)]
+    struct ExecutionOpResult {
+        status: ExecutionStatus,
+        plan_error: StagePlanRejectCode,
+        error: String,
+    }
+
+    struct NativeBatchScratchResult {
+        status: ExecutionStatus,
+        plan_error: StagePlanRejectCode,
+        scratch: UniquePtr<NativeBatchScratchHandle>,
+        error: String,
+    }
+
+    #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+    struct SingleBatchSpecRecord {
+        pos_per_embd: i32,
+        sequence_id: i32,
+        session_n_past: i32,
+        request_logits: bool,
+        logits_all: bool,
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+    struct SingleStepContextRecord {
+        sequence_id: i32,
+        role: StageExecutionRoleRecord,
+        has_contract: bool,
+        contract: StageExecutionContractRecord,
+        profile_kind: ExecutionProfileKind,
+        auxiliary_offset: i32,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    struct SingleStepRequestRecord {
+        kind: SingleStepKind,
+        request_logits: bool,
+        want_predicted_token: bool,
+        requested_mtp_draft_tokens: usize,
+        has_top_logprobs: bool,
+        top_logprobs: u32,
+        record_signal: bool,
+        has_activation_input: bool,
+        activation_input: ActivationInputValidationRecord,
+        has_activation_output: bool,
+        activation_output: OutputFramePlanRecord,
+    }
+
+    #[derive(Debug, Clone)]
+    struct SingleStepPlanRecord {
+        token_count: usize,
+        input_source: StageInputSource,
+        phase_hint: ExecutionPhaseHint,
+        request_logits: bool,
+        sample_output_token: bool,
+        emits_activation_frame: bool,
+        mtp_draft_tokens: usize,
+        has_output_frame: bool,
+        output_frame: ActivationFrameDescRecord,
+    }
+
+    #[derive(Debug, Clone)]
+    struct SingleStepResult {
+        status: ExecutionStatus,
+        plan_error: StagePlanRejectCode,
+        error: String,
+        plan: SingleStepPlanRecord,
+        has_predicted_token: bool,
+        predicted_token: i32,
+        has_logprobs: bool,
+        logprobs: SessionTokenLogprobsRecord,
+        has_signal: bool,
+        signal: TokenSignalRecord,
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+    struct LegacyBatchTargetRecord {
+        role: StageExecutionRoleRecord,
+        expected_context_id: u64,
+        expected_stage_model_id: u64,
+        sample_threads: u32,
+    }
+
+    #[derive(Debug, Clone)]
+    struct LegacyBatchLaneResultRecord {
+        predicted_token: i32,
+        has_logprobs: bool,
+        logprobs: SessionTokenLogprobsRecord,
+        has_signal: bool,
+        signal: TokenSignalRecord,
+    }
+
+    #[derive(Debug, Clone)]
+    struct LegacyBatchResult {
+        status: ExecutionStatus,
+        plan_error: StagePlanRejectCode,
+        error: String,
+        results: Vec<LegacyBatchLaneResultRecord>,
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+    struct BatchExecutionTargetRecord {
+        role: StageExecutionRoleRecord,
+        context_id: u64,
+        stage_model_id: u64,
+        kv_unified: bool,
+        sample_threads: u32,
+        has_input_boundary: bool,
+        input_boundary_index: usize,
+        has_output_boundary: bool,
+        output_boundary_index: usize,
+    }
+
+    #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+    struct BatchFrontierCopySliceRecord {
+        request_index: usize,
+        source_offset_bytes: usize,
+        destination_offset_bytes: usize,
+        copy_bytes: usize,
+    }
+
+    #[derive(Debug, Clone, Default, PartialEq, Eq)]
+    struct BatchFrontierPartPlanRecord {
+        identity: [u8; 32],
+        block_spec: ActivationBlockSpecRecord,
+        rank: u32,
+        token_axis: i32,
+        combined_dimensions: [i64; 4],
+        byte_strides: [u64; 4],
+        total_payload_bytes: usize,
+        copy_slices: Vec<BatchFrontierCopySliceRecord>,
+        sequence_ids: Vec<i32>,
+        sequence_offsets: Vec<usize>,
+        sequence_pos_starts: Vec<i32>,
+    }
+
+    #[derive(Debug, Clone, Default)]
+    struct BatchIterationPlanRecord {
+        total_tokens: usize,
+        token_offsets: Vec<usize>,
+        flat_tokens: Vec<i32>,
+        flat_positions: Vec<i32>,
+        flat_sequence_ids: Vec<i32>,
+        flat_logits_flags: Vec<u8>,
+        sampled_request_indices: Vec<usize>,
+        sampled_batch_rows: Vec<i32>,
+        readout_request_indices: Vec<usize>,
+        readout_batch_rows: Vec<i32>,
+        retire_backend_sampling_indices: Vec<usize>,
+        planned_outputs: Vec<ActivationFrameDescRecord>,
+        frontier_parts: Vec<BatchFrontierPartPlanRecord>,
+    }
+
+    #[derive(Debug, Clone)]
+    struct BatchIterationOptLogprobsRecord {
+        present: bool,
+        entry: SessionTokenLogprobsRecord,
+    }
+
+    #[derive(Debug, Clone)]
+    struct BatchIterationOptSignalRecord {
+        present: bool,
+        signal: TokenSignalRecord,
+    }
+
+    #[derive(Debug, Clone)]
+    struct BatchIterationResultRecord {
+        status: ExecutionStatus,
+        plan_error: StagePlanRejectCode,
+        error: String,
+        plan: BatchIterationPlanRecord,
+        sampled_request_indices: Vec<usize>,
+        predicted_tokens: Vec<i32>,
+        sampled_logprobs: Vec<BatchIterationOptLogprobsRecord>,
+        signals: Vec<BatchIterationOptSignalRecord>,
+    }
+
+    #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+    struct BatchedExportSliceTargetRecord {
+        destination_part: ActivationPartDescRecord,
+        batch_total_tokens: usize,
+        request_token_offset: usize,
+        request_token_count: usize,
+    }
+
+    #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+    struct ExportSliceOpRecord {
+        source_offset_bytes: usize,
+        destination_offset_bytes: usize,
+        row_bytes: usize,
+        row_count: usize,
+        source_row_stride_bytes: usize,
+        destination_row_stride_bytes: usize,
+    }
+
+    #[derive(Debug, Clone)]
+    struct ExportSliceResult {
+        status: ExecutionStatus,
+        plan_error: StagePlanRejectCode,
+        error: String,
+        kind: ExportSliceTransferKind,
+        ops: Vec<ExportSliceOpRecord>,
     }
 
     unsafe extern "C++" {
@@ -1901,6 +2579,167 @@ pub mod ffi {
             cache_seq_id: i32,
             output: &mut [u8],
         ) -> BorrowedStateBytesResult;
+
+        // --- ChatSampler & Stage Execution ---
+
+        /// Opaque borrowed `::ggml_tensor` pointer target.
+        type BorrowedGgmlTensor;
+
+        /// Move-only chat sampler (`skippy::llama::ChatSampler`).
+        type ChatSamplerHandle;
+
+        #[allow(clippy::missing_safety_doc)]
+        unsafe fn create_chat_sampler(
+            model: *const BorrowedLlamaModel,
+            config: &ChatSamplerConfigRecord,
+        ) -> ChatSamplerCreateResult;
+
+        #[allow(clippy::missing_safety_doc)]
+        unsafe fn reconfigure(
+            self: Pin<&mut ChatSamplerHandle>,
+            model: *const BorrowedLlamaModel,
+            config: &ChatSamplerConfigRecord,
+        ) -> ChatSamplerOpResult;
+
+        #[allow(clippy::missing_safety_doc)]
+        unsafe fn attach_to_context(
+            self: Pin<&mut ChatSamplerHandle>,
+            ctx: *mut BorrowedLlamaContext,
+            seq_id: i32,
+        ) -> ChatSamplerBoolResult;
+
+        #[allow(clippy::missing_safety_doc)]
+        unsafe fn retire_from_context(
+            self: Pin<&mut ChatSamplerHandle>,
+            ctx: *mut BorrowedLlamaContext,
+            seq_id: i32,
+        ) -> ChatSamplerOpResult;
+
+        fn accept_pending(self: Pin<&mut ChatSamplerHandle>, history: &[i32]) -> ChatSamplerOpResult;
+
+        #[allow(clippy::missing_safety_doc)]
+        unsafe fn sample_ith(
+            self: Pin<&mut ChatSamplerHandle>,
+            model: *const BorrowedLlamaModel,
+            ctx: *mut BorrowedLlamaContext,
+            logits_index: i32,
+            draw_index: usize,
+        ) -> ChatSamplerTokenResult;
+
+        fn force_reasoning_budget(self: Pin<&mut ChatSamplerHandle>) -> bool;
+        fn reset(self: Pin<&mut ChatSamplerHandle>, generated_start: u64);
+        fn can_reuse_for(
+            self: &ChatSamplerHandle,
+            requested: &SamplingPolicyRecord,
+            has_chat_metadata: bool,
+        ) -> ChatSamplerBoolResult;
+        fn try_reuse(
+            self: Pin<&mut ChatSamplerHandle>,
+            requested: &SamplingPolicyRecord,
+            has_chat_metadata: bool,
+            generated_start: u64,
+        ) -> ChatSamplerBoolResult;
+        fn mark_verifying(self: Pin<&mut ChatSamplerHandle>);
+        fn clear_verifying(self: Pin<&mut ChatSamplerHandle>);
+        fn mark_row_valid(self: Pin<&mut ChatSamplerHandle>);
+        fn mark_row_invalid(self: Pin<&mut ChatSamplerHandle>);
+        fn valid(self: &ChatSamplerHandle) -> bool;
+        fn seed(self: &ChatSamplerHandle) -> u32;
+        fn metadata(self: &ChatSamplerHandle) -> ChatSamplerMetadataRecord;
+        fn last_candidates_into(self: &ChatSamplerHandle, out: &mut Vec<TokenCandidateRecord>) -> ChatSamplerOpResult;
+
+        /// Move-only reusable flat batch scratch (`skippy::llama::NativeBatchScratch`).
+        type NativeBatchScratchHandle;
+
+        fn new_native_batch_scratch() -> NativeBatchScratchResult;
+        fn prepare_single(
+            self: Pin<&mut NativeBatchScratchHandle>,
+            spec: &SingleBatchSpecRecord,
+            tokens: &[i32],
+            positions: &[i32],
+        ) -> ExecutionOpResult;
+        fn token_count(self: &NativeBatchScratchHandle) -> usize;
+        fn tokens(self: &NativeBatchScratchHandle) -> &[i32];
+        fn positions(self: &NativeBatchScratchHandle) -> &[i32];
+        fn logits_flags(self: &NativeBatchScratchHandle) -> &[i8];
+
+        type BorrowedNativeBatchLane = crate::execution_ffi::BorrowedNativeBatchLane;
+        type BorrowedNativeIterationItem = crate::execution_ffi::BorrowedNativeIterationItem;
+
+        #[allow(clippy::missing_safety_doc)]
+        unsafe fn inspect_stage_capabilities(
+            model: *const BorrowedLlamaModel,
+            ctx: *const BorrowedLlamaContext,
+        ) -> StageCapabilitiesResult;
+
+        #[allow(clippy::missing_safety_doc)]
+        unsafe fn build_batch_stage_environment(
+            model: *const BorrowedLlamaModel,
+            ctx: *const BorrowedLlamaContext,
+            spec: &StageEnvironmentSpecRecord,
+        ) -> BatchStageEnvironmentResult;
+
+        fn validate_stage_contract(
+            inputs: &StageContractValidationInputsRecord,
+            contract_strs: &[&str],
+            contract_aux: &[StageContractAuxRange],
+            resident_tensor_names: &[&str],
+            realized_parameters: &[&str],
+        ) -> ExecutionOpResult;
+
+        #[allow(clippy::missing_safety_doc)]
+        #[allow(clippy::too_many_arguments)]
+        unsafe fn execute_single_step(
+            model: *const BorrowedLlamaModel,
+            ctx: *mut BorrowedLlamaContext,
+            target: &SingleStepContextRecord,
+            contract_strs: &[&str],
+            contract_aux: &[StageContractAuxRange],
+            resident_tensor_names: &[&str],
+            realized_parameters: &[&str],
+            request: &SingleStepRequestRecord,
+            tokens: &[i32],
+            positions: &[i32],
+            input_payload: &[u8],
+            output_boundaries: &[ActivationBoundaryRecord],
+            output_frame_descs: &[ActivationFrameDescRecord],
+            resolved_parts: &[ActivationResolvedPartRecord],
+            pending_optional_parts: &[ActivationPartDescRecord],
+            sampler: *mut ChatSamplerHandle,
+            session_state: Pin<&mut SessionStateHandle>,
+            scratch: Pin<&mut NativeBatchScratchHandle>,
+        ) -> SingleStepResult;
+
+        #[allow(clippy::missing_safety_doc)]
+        unsafe fn execute_legacy_decode_batch(
+            model: *const BorrowedLlamaModel,
+            ctx: *mut BorrowedLlamaContext,
+            target: &LegacyBatchTargetRecord,
+            lanes: &[BorrowedNativeBatchLane],
+            scratch: Pin<&mut NativeBatchScratchHandle>,
+        ) -> LegacyBatchResult;
+
+        #[allow(clippy::missing_safety_doc)]
+        #[allow(clippy::too_many_arguments)]
+        unsafe fn execute_batch_iteration(
+            model: *const BorrowedLlamaModel,
+            ctx: *mut BorrowedLlamaContext,
+            target: &BatchExecutionTargetRecord,
+            items: &[BorrowedNativeIterationItem],
+            boundaries: &[ActivationBoundaryRecord],
+            frame_descs: &[ActivationFrameDescRecord],
+            output_plans: &[OutputFramePlanRecord],
+            resolved_parts: &[ActivationResolvedPartRecord],
+            pending_optional_parts: &[ActivationPartDescRecord],
+            scratch: Pin<&mut NativeBatchScratchHandle>,
+        ) -> BatchIterationResultRecord;
+
+        #[allow(clippy::missing_safety_doc)]
+        unsafe fn copy_batched_export_tensor(
+            source_tensor: *const BorrowedGgmlTensor,
+            target: &BatchedExportSliceTargetRecord,
+            destination_payload: &mut [u8],
+        ) -> ExportSliceResult;
     }
 
     // The cancellation poll `transcribe` calls back into. cxx turns the one
@@ -1953,6 +2792,91 @@ unsafe impl Send for ffi::SessionStateHandle {}
 // `skippy::llama::ResidentPrefixCache` declares itself *not thread-affine; serialise calls*
 // (may move across threads; caller serialises mutating vs read calls via Rust borrows).
 unsafe impl Send for ffi::ResidentPrefixCacheHandle {}
+
+// `skippy::llama::ChatSampler` declares itself *not thread-affine; serialise calls*
+// per instance (`llama/stage_execution.h`: concurrent workers require distinct instances).
+unsafe impl Send for ffi::ChatSamplerHandle {}
+
+// `skippy::llama::NativeBatchScratch` declares itself *not thread-affine; serialise calls*.
+unsafe impl Send for ffi::NativeBatchScratchHandle {}
+
+impl Default for ffi::BackendSamplerStatus {
+    fn default() -> Self {
+        Self::Detached
+    }
+}
+
+impl Default for ffi::ReasoningBudgetState {
+    fn default() -> Self {
+        Self::Idle
+    }
+}
+
+pub mod execution_ffi {
+    use crate::ffi::{ChatSamplerHandle, SessionStateHandle};
+
+    /// C-ABI layout matching `skippy::ffi::BorrowedNativeBatchLane`.
+    #[repr(C)]
+    #[derive(Debug, Clone, Copy)]
+    pub struct BorrowedNativeBatchLane {
+        pub session_handle_id: u64,
+        pub context_id: u64,
+        pub stage_model_id: u64,
+        pub sequence_id: i32,
+        pub token_id: i32,
+        pub has_top_logprobs: bool,
+        pub top_logprobs: u32,
+        pub record_signal: bool,
+        pub session_state: *mut SessionStateHandle,
+        pub sampler: *mut ChatSamplerHandle,
+    }
+
+    // SAFETY: `BorrowedNativeBatchLane` matches `skippy::ffi::BorrowedNativeBatchLane`
+    // in layout and is trivially copyable across FFI for the duration of a synchronous call.
+    unsafe impl cxx::ExternType for BorrowedNativeBatchLane {
+        type Id = cxx::type_id!("skippy::ffi::BorrowedNativeBatchLane");
+        type Kind = cxx::kind::Trivial;
+    }
+
+    /// C-ABI layout matching `skippy::ffi::BorrowedNativeIterationItem`.
+    #[repr(C)]
+    #[derive(Debug, Clone, Copy)]
+    pub struct BorrowedNativeIterationItem {
+        pub session_handle_id: u64,
+        pub context_id: u64,
+        pub stage_model_id: u64,
+        pub sequence_id: i32,
+        pub tokens_ptr: *const i32,
+        pub tokens_len: usize,
+        pub positions_ptr: *const i32,
+        pub positions_len: usize,
+        pub sample_last: bool,
+        pub has_readout: bool,
+        pub readout_tokens_ptr: *const i32,
+        pub readout_tokens_len: usize,
+        pub readout_output_capacity: usize,
+        pub readout_scores_ptr: *mut f32,
+        pub readout_scores_len: usize,
+        pub has_top_logprobs: bool,
+        pub top_logprobs: u32,
+        pub record_signal: bool,
+        pub has_input_desc: bool,
+        pub input_desc_index: usize,
+        pub input_payload_ptr: *const u8,
+        pub input_payload_len: usize,
+        pub has_output_plan: bool,
+        pub output_plan_index: usize,
+        pub session_state: *mut SessionStateHandle,
+        pub sampler: *mut ChatSamplerHandle,
+    }
+
+    // SAFETY: `BorrowedNativeIterationItem` matches `skippy::ffi::BorrowedNativeIterationItem`
+    // in layout and is trivially copyable across FFI for the duration of a synchronous call.
+    unsafe impl cxx::ExternType for BorrowedNativeIterationItem {
+        type Id = cxx::type_id!("skippy::ffi::BorrowedNativeIterationItem");
+        type Kind = cxx::kind::Trivial;
+    }
+}
 
 /// The caller's cancellation poll, borrowed for one `transcribe` call. C++
 /// reaches the closure only through `asr_abort_poll`.

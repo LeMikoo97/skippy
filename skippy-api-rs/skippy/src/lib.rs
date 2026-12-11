@@ -25,8 +25,29 @@ use skippy_sys as sys;
 use sys::cxx::UniquePtr;
 
 pub mod events;
+pub mod execution;
 pub mod receipts;
 pub mod state;
+
+pub use execution::{
+    ACTIVATION_BOUNDARY_DESC_VERSION, ACTIVATION_FRAME_VERSION, ACTIVATION_IDENTITY_BYTES, ActivationBlockSpec,
+    ActivationBoundarySpec, ActivationFrameDescriptor, ActivationInputValidationRequest, ActivationPartDescriptor,
+    ActivationPartSpec, ActivationResolvedPart, BackendSamplerStatus, BatchCausalReadout, BatchExecutionTarget,
+    BatchFrontierCopySlice, BatchFrontierPartPlan, BatchIterationPlan, BatchIterationResult, BatchStageEnvironment,
+    BatchedExportSliceTarget, CausalReadoutCapabilities, ChatSampler, ChatSamplerConfig, ChatSamplerError,
+    ChatSamplerErrorKind, ChatSamplerMetadata, ChatSamplingMetadataSpec, DEFAULT_SAMPLING_SEED, ExecutionError,
+    ExecutionErrorKind, ExecutionPhaseHint, ExecutionProfileKind, ExecutionProfileSelection, ExportSliceOp,
+    ExportSlicePlan, ExportSliceTransferKind, GrammarTriggerKind, GrammarTriggerSpec, LegacyBatchExecutionTarget,
+    LegacyBatchLaneResult, LogitBias, MAX_ACTIVATION_DIMS, MAX_ACTIVATION_PARTS, MAX_DRY_SEQUENCE_BREAKER_BYTES,
+    MAX_DRY_SEQUENCE_BREAKERS, MAX_LOGIT_BIAS, MAX_SAMPLERS, MirostatMode, NativeBatchLane, NativeBatchScratch,
+    NativeIterationItem, NativeStageCapabilities, OutputFramePlanRequest, ReasoningBudgetState,
+    STAGE_EXECUTION_CONTRACT_VERSION, SampleThreadCap, SamplerKind, SamplingPolicy, SingleBatchSpec,
+    SingleStepExecutionContext, SingleStepExecutionRequest, SingleStepExecutionResult, SingleStepKind, SingleStepPlan,
+    StageContractAuxiliarySpec, StageDependencyCheckInputs, StageEnvironmentSpec, StageExecutionContract,
+    StageExecutionError, StageExecutionRole, StageInputSource, TokenCandidate, build_batch_stage_environment,
+    copy_batched_export_tensor, execute_batch_iteration, execute_legacy_decode_batch, execute_legacy_decode_batch_into,
+    execute_single_step, inspect_stage_capabilities, validate_stage_contract,
+};
 
 pub use state::{
     CACHEGEN_RECORD_V1_ABI_VERSION, CacheGenRecordKind, CacheGenRecordV1, CheckpointPartMask,
@@ -169,7 +190,7 @@ pub struct GenerationSignalWindow {
     pub repetition_count: u32,
 }
 
-fn token_signal_from_sys(record: sys::TokenSignalRecord) -> TokenSignal {
+pub(crate) fn token_signal_from_sys(record: sys::TokenSignalRecord) -> TokenSignal {
     TokenSignal {
         entropy: record.entropy,
         top_logprob: record.top_logprob,
@@ -1251,9 +1272,14 @@ fn native_pooling(pooling: sys::NativePooling) -> NativePooling {
 
 // Token is repr(transparent) over i32: same size, alignment and allocation
 // layout, so a Vec or slice of one is a Vec or slice of the other.
-fn tokens_as_native(tokens: &[Token]) -> &[i32] {
+pub(crate) fn tokens_as_native(tokens: &[Token]) -> &[i32] {
     // SAFETY: see above; the slice keeps its length and lifetime.
     unsafe { std::slice::from_raw_parts(tokens.as_ptr().cast::<i32>(), tokens.len()) }
+}
+
+pub(crate) fn tokens_slice_from_native(tokens: &[i32]) -> &[Token] {
+    // SAFETY: `Token` is `#[repr(transparent)]` over `i32`.
+    unsafe { std::slice::from_raw_parts(tokens.as_ptr().cast::<Token>(), tokens.len()) }
 }
 
 fn tokens_into_native(mut tokens: Vec<Token>) -> Vec<i32> {
@@ -1264,7 +1290,7 @@ fn tokens_into_native(mut tokens: Vec<Token>) -> Vec<i32> {
     unsafe { Vec::from_raw_parts(ptr.cast::<i32>(), len, capacity) }
 }
 
-fn tokens_from_native(mut tokens: Vec<i32>) -> Vec<Token> {
+pub(crate) fn tokens_from_native(mut tokens: Vec<i32>) -> Vec<Token> {
     let (ptr, len, capacity) = (tokens.as_mut_ptr(), tokens.len(), tokens.capacity());
     std::mem::forget(tokens);
     // SAFETY: as tokens_into_native, in the other direction.
@@ -1286,6 +1312,10 @@ const _: fn() = || {
     assert_send::<NgramCache>();
     // `SessionState` is *not thread-affine; serialise calls*.
     assert_send::<SessionState>();
+    // `ChatSampler` is *not thread-affine; serialise calls*.
+    assert_send::<ChatSampler>();
+    // `NativeBatchScratch` is *not thread-affine; serialise calls*.
+    assert_send::<NativeBatchScratch>();
     // `ClefModel` owns one `llama_context`; *not thread-affine; serialise mutating calls*.
     assert_send::<ClefModel>();
     // The owner's thread model is immutable-after-construction (see `AsrModel`).
@@ -3070,6 +3100,15 @@ impl SessionState {
 
     fn handle(&self) -> &sys::SessionStateHandle {
         self.handle.as_ref().expect("a SessionState always holds its handle")
+    }
+
+    pub(crate) fn handle_mut(&mut self) -> std::pin::Pin<&mut sys::SessionStateHandle> {
+        self.handle.pin_mut()
+    }
+
+    pub(crate) fn as_sys_mut_ptr(&mut self) -> *mut sys::SessionStateHandle {
+        // SAFETY: Used only for synchronous FFI execution calls borrowing `&mut SessionState`.
+        unsafe { self.handle_mut().get_unchecked_mut() as *mut sys::SessionStateHandle }
     }
 }
 
