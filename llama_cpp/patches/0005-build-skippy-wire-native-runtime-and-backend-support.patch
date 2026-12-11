@@ -1,10 +1,10 @@
-From ead95122162cf5488d8344fc99f74196869b5458 Mon Sep 17 00:00:00 2001
+From c1416d0035e8b846ceb008293c4e034339e8187b Mon Sep 17 00:00:00 2001
 From: James Dumay <james@generalinference.xyz>
 Date: Tue, 13 Oct 2026 22:06:42 +1100
 Subject: [PATCH] build(skippy): wire native runtime and backend support
 
 ---
- CMakeLists.txt                             |  18 +
+ CMakeLists.txt                             |  19 +
  common/CMakeLists.txt                      |  40 +-
  common/chat-auto-parser-generator.cpp      |  51 +-
  common/chat-diff-analyzer.cpp              |  10 +-
@@ -30,19 +30,19 @@ Subject: [PATCH] build(skippy): wire native runtime and backend support
  ggml/src/ggml-metal/ggml-metal-device.m    | 482 ++++++++++++++-
  ggml/src/ggml-metal/ggml-metal.cpp         |   3 +
  ggml/src/ggml-metal/kernels/cachegen.metal | 195 ++++++
- src/CMakeLists.txt                         | 670 ++++++++++++++++++++-
+ src/CMakeLists.txt                         | 672 ++++++++++++++++++++-
  tools/mtmd/mtmd-audio.h                    |   1 +
  tools/mtmd/mtmd-helper.cpp                 |  47 +-
  tools/mtmd/mtmd-helper.h                   |  29 +
  tools/mtmd/mtmd-subcontext.cpp             |   4 +
- 31 files changed, 3057 insertions(+), 156 deletions(-)
+ 31 files changed, 3060 insertions(+), 156 deletions(-)
  create mode 100644 common/stage-chat.cpp
  create mode 100644 ggml/src/ggml-cuda/cachegen.cu
  create mode 100644 ggml/src/ggml-cuda/cachegen.cuh
  create mode 100644 ggml/src/ggml-metal/kernels/cachegen.metal
 
 diff --git a/CMakeLists.txt b/CMakeLists.txt
-index 93543defd9fd8498ae2b660c8d1b6c7077b1a6b8..ecf2f4e140b130983872136b13aaa639607cba95 100644
+index 93543defd9fd8498ae2b660c8d1b6c7077b1a6b8..36bc345eb29f9cbda57509f3775367e0f4c5acb2 100644
 --- a/CMakeLists.txt
 +++ b/CMakeLists.txt
 @@ -2,6 +2,18 @@ cmake_minimum_required(VERSION 3.14...3.28) # for add_link_options and implicit
@@ -64,16 +64,17 @@ index 93543defd9fd8498ae2b660c8d1b6c7077b1a6b8..ecf2f4e140b130983872136b13aaa639
  ### llama.cpp version
  set(LLAMA_VERSION_MAJOR 1)
  set(LLAMA_VERSION_MINOR 1)
-@@ -285,6 +297,8 @@ set(LLAMA_BIN_INSTALL_DIR     ${CMAKE_INSTALL_BINDIR}     CACHE PATH "Location o
+@@ -285,6 +297,9 @@ set(LLAMA_BIN_INSTALL_DIR     ${CMAKE_INSTALL_BINDIR}     CACHE PATH "Location o
  
  set(LLAMA_PUBLIC_HEADERS
      ${CMAKE_CURRENT_SOURCE_DIR}/include/llama.h
 +    ${CMAKE_CURRENT_SOURCE_DIR}/include/llama-stage-plan.h
++    ${CMAKE_CURRENT_SOURCE_DIR}/include/llama-state.h
 +    ${CMAKE_CURRENT_SOURCE_DIR}/include/skippy.h
      ${CMAKE_CURRENT_SOURCE_DIR}/include/llama-cpp.h)
  
  set_target_properties(llama
-@@ -292,6 +306,10 @@ set_target_properties(llama
+@@ -292,6 +307,10 @@ set_target_properties(llama
          PUBLIC_HEADER "${LLAMA_PUBLIC_HEADERS}")
  
  install(TARGETS llama LIBRARY PUBLIC_HEADER)
@@ -3307,7 +3308,7 @@ index 0000000000000000000000000000000000000000..728899e4b43bbdd273c6f9b562ecce49
 +    }
 +}
 diff --git a/src/CMakeLists.txt b/src/CMakeLists.txt
-index 426c487411eeead95e75076f936ab4c1e2518e2a..3655670a3e9c73b86549d053069ccb49771f4f3d 100644
+index 426c487411eeead95e75076f936ab4c1e2518e2a..bbaa9c70df259071303afdfac87ab64829398a55 100644
 --- a/src/CMakeLists.txt
 +++ b/src/CMakeLists.txt
 @@ -1,4 +1,5 @@
@@ -3316,13 +3317,15 @@ index 426c487411eeead95e75076f936ab4c1e2518e2a..3655670a3e9c73b86549d053069ccb49
  
  #
  # libraries
-@@ -46,7 +47,49 @@ set(LLAMA_CORE_SOURCES
+@@ -46,7 +47,51 @@ set(LLAMA_CORE_SOURCES
  
  add_library(llama
              ../include/llama.h
 +            ../include/llama-stage-plan.h
++            ../include/llama-state.h
              ${LLAMA_CORE_SOURCES}
 +            llama-events.cpp
++            llama-state.cpp
 +            skippy/activation.cpp
 +            skippy/activation_layout.cpp
 +            skippy/execution-batch.cpp
@@ -3366,12 +3369,12 @@ index 426c487411eeead95e75076f936ab4c1e2518e2a..3655670a3e9c73b86549d053069ccb49
              unicode.h
              ${LLAMA_MODELS_SOURCES}
              )
-@@ -60,20 +103,641 @@ set_target_properties(llama PROPERTIES
+@@ -60,20 +105,641 @@ set_target_properties(llama PROPERTIES
  )
  
  # exclude non-model sources from unity build
 -set_source_files_properties(${LLAMA_CORE_SOURCES} ../include/llama.h unicode.h
-+set_source_files_properties(${LLAMA_CORE_SOURCES} ../include/llama.h ../include/llama-stage-plan.h unicode.h ../common/reasoning-budget.cpp
++set_source_files_properties(${LLAMA_CORE_SOURCES} ../include/llama.h ../include/llama-stage-plan.h ../include/llama-state.h llama-state.cpp unicode.h ../common/reasoning-budget.cpp
 +    ../common/sampling.cpp ../common/sampling-config.cpp ../common/sampling-timing.cpp
 +    ../common/tokenization.cpp ../common/regex-escape.cpp ../common/log-terminal.cpp
 +    ../common/log.cpp ../common/json.cpp

@@ -1,4 +1,4 @@
-From ddca23c953b9b86d0d9ffd41fdbc941e45a20e85 Mon Sep 17 00:00:00 2001
+From d551fee35e6e128b8336a19a10470ec710a3700f Mon Sep 17 00:00:00 2001
 From: Mesh-LLM CI <ci@mesh-llm.local>
 Date: Thu, 29 Oct 2026 19:55:52 -0400
 Subject: [PATCH] fix(skippy): take the argmax path for temperature-0 chains
@@ -17,18 +17,18 @@ Subject: [PATCH] fix(skippy): take the argmax path for temperature-0 chains
  create mode 100644 src/skippy/sampling_argmax.h
 
 diff --git a/src/CMakeLists.txt b/src/CMakeLists.txt
-index a77f3efa017cfd52d0d08321f2bd16b3a52da401..d002a5b610ab6e525f5324ddf1cf9a7a29933d66 100644
+index e2b7f88310be1ade97538e83619148bcf36916c9..8a32f1ea56976f18b798c800fbb4d3b746af9829 100644
 --- a/src/CMakeLists.txt
 +++ b/src/CMakeLists.txt
-@@ -52,6 +52,7 @@ add_library(llama
-             llama-events.cpp
+@@ -54,6 +54,7 @@ add_library(llama
+             llama-state.cpp
              skippy/activation.cpp
              skippy/activation_layout.cpp
 +            skippy/sampling_argmax.cpp
              skippy/execution-batch.cpp
              skippy/execution-single.cpp
              skippy/model_load_config.cpp
-@@ -415,7 +416,7 @@ if (LLAMA_STAGE_BUILD_TESTS)
+@@ -417,7 +418,7 @@ if (LLAMA_STAGE_BUILD_TESTS)
      target_compile_features(skippy-sampling-history PRIVATE cxx_std_17)
      target_link_libraries(skippy-sampling-history PRIVATE llama)
      function(add_skippy_sampling_history_tests family fixture state)
@@ -338,18 +338,19 @@ index 0000000000000000000000000000000000000000..d06000f1149c0d43ac1ce340136f1614
 +        int32_t n_vocab,
 +        const skippy_argmax_plan & plan);
 diff --git a/src/skippy/tests/sampling_history.cpp b/src/skippy/tests/sampling_history.cpp
-index b191ecf34eb520294c09efe517676db6d9ab16bb..5ae8e15b4b0bf31f2cd3b15ce96ac8a6a8463de1 100644
+index 938e427eb6a4a7b5f85161e7f77eccbf41765c44..2047848ad355316c9f1f46c5eadf0e2658392546 100644
 --- a/src/skippy/tests/sampling_history.cpp
 +++ b/src/skippy/tests/sampling_history.cpp
-@@ -1,5 +1,7 @@
+@@ -1,6 +1,8 @@
  #include "skippy.h"
+ #include "llama-state.h"
  #include "../runtime_types.h"
 +#include "../sampling_internal.h"
 +#include "../sampling_argmax.h"
  #include "../runtime_support.h"
  #include "llama-model.h"
  #include "../../../common/sampling.h"
-@@ -290,6 +292,108 @@ void penalty_restore(skippy_model * model, bool full) {
+@@ -295,6 +297,108 @@ void penalty_restore(skippy_model * model, bool full) {
      release(restored);
  }
  
@@ -458,7 +459,7 @@ index b191ecf34eb520294c09efe517676db6d9ab16bb..5ae8e15b4b0bf31f2cd3b15ce96ac8a6
  
  int32_t stage_layers(skippy_session * session) {
      return session->stage_model->model->hparams.n_layer();
-@@ -444,6 +548,7 @@ void adapter_contracts(skippy_model * model) {
+@@ -448,6 +552,7 @@ void adapter_contracts(skippy_model * model) {
      error = nullptr;
  
      config = sampling_config();
@@ -466,7 +467,7 @@ index b191ecf34eb520294c09efe517676db6d9ab16bb..5ae8e15b4b0bf31f2cd3b15ce96ac8a6
      config.ignore_eos = 1;
      config.logit_bias_count = 3;
      const auto * vocab = llama_model_get_vocab(model->model);
-@@ -479,7 +584,8 @@ int main(int argc, char ** argv) {
+@@ -483,7 +588,8 @@ int main(int argc, char ** argv) {
      CHECK(argc == 4);
      const bool grammar = std::strcmp(argv[2], "grammar") == 0;
      const bool state = std::strcmp(argv[2], "state") == 0;
@@ -476,7 +477,7 @@ index b191ecf34eb520294c09efe517676db6d9ab16bb..5ae8e15b4b0bf31f2cd3b15ce96ac8a6
      CHECK(std::strcmp(argv[3], "dense") == 0 || std::strcmp(argv[3], "recurrent") == 0);
      require_recurrent = std::strcmp(argv[3], "recurrent") == 0;
      auto config = skippy_runtime_config_default();
-@@ -494,6 +600,8 @@ int main(int argc, char ** argv) {
+@@ -498,6 +604,8 @@ int main(int argc, char ** argv) {
          // partial side payload is intentionally empty there.
          CHECK(require_recurrent);
          state_round_trip(model);

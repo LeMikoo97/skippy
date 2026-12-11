@@ -26,7 +26,9 @@
 //   `const StagedModel&` (matching `StagedModel::create_session() const`) because
 //   `skippy_model` internally synchronises its lanes and resident prefix table.
 
+#include "checkpoint_pool.h"
 #include "ggml-backend.h"
+#include "llama-state.h"
 #include "llama/staged.h"
 #include "skippy/poison.h"
 #include "skippy/state.h"
@@ -230,6 +232,16 @@ static_assert(!std::is_copy_assignable_v<ResidentPrefixSession>);
 static_assert(std::is_nothrow_move_constructible_v<ResidentPrefixSession>);
 static_assert(std::is_nothrow_move_assignable_v<ResidentPrefixSession>);
 static_assert(std::is_nothrow_destructible_v<ResidentPrefixSession>);
+
+// NOLINTBEGIN(skippy-no-raw-pointer): borrowed non-owning llama_context handle
+[[nodiscard]] std::expected<MemoryCacheCapabilities, StateFailure>
+context_memory_cache_capabilities(const llama_context* ctx) noexcept;
+[[nodiscard]] std::uint32_t context_kv_pool_cells(const llama_context* ctx) noexcept;
+[[nodiscard]] std::expected<CheckpointPartMask, StateFailure>
+context_checkpoint_parts(const llama_context* ctx) noexcept;
+[[nodiscard]] std::expected<std::uint64_t, StateFailure>
+context_memory_used_attention_cells(const llama_context* ctx) noexcept;
+// NOLINTEND(skippy-no-raw-pointer)
 
 [[nodiscard]] std::uint32_t memory_cache_capabilities(const StagedModel& model) noexcept;
 [[nodiscard]] std::uint32_t kv_pool_cells(const StagedModel& model) noexcept;

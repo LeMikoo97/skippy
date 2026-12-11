@@ -1,38 +1,39 @@
-From 6e2ddacc7299c5211bab2e65b82da244f0d1c6de Mon Sep 17 00:00:00 2001
+From 2b31324f40cc2e82d06b82f49ef97c82d5869821 Mon Sep 17 00:00:00 2001
 From: Skippy CI <ci@skippy.local>
 Date: Fri, 20 Nov 2026 07:55:59 +1100
 Subject: [PATCH] test-skippy: restore both hybrid checkpoint components
 
 ---
- src/skippy/tests/sampling_history.cpp | 36 +++++++++------------------
- 1 file changed, 12 insertions(+), 24 deletions(-)
+ src/skippy/tests/sampling_history.cpp | 37 +++++++++------------------
+ 1 file changed, 12 insertions(+), 25 deletions(-)
 
 diff --git a/src/skippy/tests/sampling_history.cpp b/src/skippy/tests/sampling_history.cpp
-index d210d87cdadd6712d261e38224a37610ac1f1f29..5b8ddfb0016f4376ec31cea84656aaae777359ad 100644
+index 190b9cdc64c308d9568db314c9e78492203abcab..15b01dea51d9ec7aa337e4421c970ea4431841e1 100644
 --- a/src/skippy/tests/sampling_history.cpp
 +++ b/src/skippy/tests/sampling_history.cpp
-@@ -568,6 +568,10 @@ std::vector<uint8_t> export_page(skippy_session * session, size_t token_count) {
+@@ -573,6 +573,10 @@ std::vector<uint8_t> export_page(skippy_session * session, size_t token_count) {
      const auto layers = stage_layers(session);
-     auto status = skippy_export_kv_page(session, 0, layers, 0, token_count, &page,
-             nullptr, 0, &bytes, &error);
-+    if (status != SKIPPY_STATUS_BUFFER_TOO_SMALL && status != SKIPPY_STATUS_OK) {
+     auto status = llama_kv_page_export(session->ctx, session->seq_id, 0, layers, 0, token_count, &page,
+             nullptr, 0, &bytes, err_buf, sizeof(err_buf));
++    if (status != LLAMA_STATE_BUFFER_TOO_SMALL && status != LLAMA_STATE_OK) {
 +        std::fprintf(stderr, "KV page export failed (%d): %s\n", status,
-+                error ? error->message : "no detail");
++                err_buf[0] != '\0' ? err_buf : "no detail");
 +    }
-     CHECK(status == SKIPPY_STATUS_BUFFER_TOO_SMALL || status == SKIPPY_STATUS_OK);
-     skippy_error_free(error);
-     error = nullptr;
-@@ -593,19 +597,6 @@ std::vector<uint8_t> export_recurrent(skippy_session * session) {
+     CHECK(status == LLAMA_STATE_BUFFER_TOO_SMALL || status == LLAMA_STATE_OK);
+     std::vector<uint8_t> payload(bytes);
+     status = llama_kv_page_export(session->ctx, session->seq_id, 0, layers, 0, token_count, &page,
+@@ -596,20 +600,6 @@ std::vector<uint8_t> export_recurrent(skippy_session * session) {
      return payload;
  }
  
 -void restore_recurrent(skippy_session * session, const std::vector<uint8_t> & payload,
 -        const std::vector<llama_token> & prefix) {
 -    skippy_error * error = nullptr;
--    auto status = skippy_import_recurrent_state(session, payload.data(), payload.size(), &error);
--    ok(status, error);
--    error = nullptr;
--    status = skippy_session_set_position(session, prefix.size(), &error);
+-    char err_buf[256] = {};
+-    CHECK(llama_recurrent_seq_set_data(
+-            session->ctx, session->seq_id, payload.data(), payload.size(), err_buf, sizeof(err_buf))
+-            == LLAMA_STATE_OK);
+-    auto status = skippy_session_set_position(session, prefix.size(), &error);
 -    ok(status, error);
 -    error = nullptr;
 -    status = skippy_session_restore_token_history(session, prefix.data(), prefix.size(), &error);
@@ -42,7 +43,7 @@ index d210d87cdadd6712d261e38224a37610ac1f1f29..5b8ddfb0016f4376ec31cea84656aaae
  skippy_sampling_config greedy_config() {
      skippy_sampling_config config{};
      config.version = 1;
-@@ -632,15 +623,10 @@ std::vector<float> decode_logits(skippy_session * session, llama_token token) {
+@@ -636,15 +626,10 @@ std::vector<float> decode_logits(skippy_session * session, llama_token token) {
      return std::vector<float>(logits, logits + n_vocab);
  }
  
@@ -62,7 +63,7 @@ index d210d87cdadd6712d261e38224a37610ac1f1f29..5b8ddfb0016f4376ec31cea84656aaae
  void state_round_trip(skippy_model * model) {
      const std::vector<llama_token> prefix(128, 1);
      auto * source = create(model);
-@@ -649,13 +635,15 @@ void state_round_trip(skippy_model * model) {
+@@ -653,13 +638,15 @@ void state_round_trip(skippy_model * model) {
      CHECK(!source_page.empty());
      const auto recurrent = export_recurrent(source);
      CHECK(!recurrent.empty());
@@ -79,7 +80,7 @@ index d210d87cdadd6712d261e38224a37610ac1f1f29..5b8ddfb0016f4376ec31cea84656aaae
      release(restored);
  
      const std::vector<llama_token> suffix(8, 2);
-@@ -665,7 +653,7 @@ void state_round_trip(skippy_model * model) {
+@@ -669,7 +656,7 @@ void state_round_trip(skippy_model * model) {
      const auto cold_logits = decode_logits(cold, suffix.back());
      release(cold);
      auto * warm = create(model);
@@ -88,3 +89,6 @@ index d210d87cdadd6712d261e38224a37610ac1f1f29..5b8ddfb0016f4376ec31cea84656aaae
      prefill(warm, suffix);
      const auto warm_logits = decode_logits(warm, suffix.back());
      release(warm);
+-- 
+2.54.0 (Apple Git-157)
+

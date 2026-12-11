@@ -1,4 +1,4 @@
-From 799b1827531be28c1d97fc4d75273e220e2add4f Mon Sep 17 00:00:00 2001
+From abdc0f237fe9d376224718445a1223ec12f95dd0 Mon Sep 17 00:00:00 2001
 From: Skippy CI <ci@skippy.local>
 Date: Wed, 25 Nov 2026 11:11:17 +1100
 Subject: [PATCH] skippy: preserve loader, sampling and position contracts
@@ -18,10 +18,10 @@ Subject: [PATCH] skippy: preserve loader, sampling and position contracts
  11 files changed, 182 insertions(+), 13 deletions(-)
 
 diff --git a/include/skippy/state.h b/include/skippy/state.h
-index fc5dcd3894938bfe35a9957d8295b95ba93a4910..6f8a934844112295a656a7bd33f7326d2ae1cc2e 100644
+index 9392aa262f724e58a6a1bc1698f70a48bfab3d7c..b90ae2c74f27395d6a2441931456a4e46dfa9534 100644
 --- a/include/skippy/state.h
 +++ b/include/skippy/state.h
-@@ -36,6 +36,8 @@ LLAMA_API uint32_t skippy_model_kv_pool_cells(const struct skippy_model * model)
+@@ -15,6 +15,8 @@ extern "C" {
  enum skippy_kv_page_flag {
      SKIPPY_KV_PAGE_FLAG_V_TRANSPOSED      = 1 << 0,
      SKIPPY_KV_PAGE_FLAG_HAS_K_IDX         = 1 << 1,
@@ -69,7 +69,7 @@ index 706b35ce07d944745076181e4ceee66ddb186b63..5d106837bf2cd451fa5f2339ebb7dcf1
          return nullptr;
      }
 diff --git a/src/llama-kv-cache.cpp b/src/llama-kv-cache.cpp
-index e86784f5ac618bfc895c919118bf01ad412d2dd2..c030afcfe3822f9baf928f957f71cb88f20e7df2 100644
+index 52a2b1f5d7d7bbf6479741b7dc64d093eb502094..6c93c1bd506f7426cd916156766ef536537b03b6 100644
 --- a/src/llama-kv-cache.cpp
 +++ b/src/llama-kv-cache.cpp
 @@ -2000,6 +2000,18 @@ bool llama_kv_cache::stage_export_kv_page(
@@ -94,18 +94,18 @@ index e86784f5ac618bfc895c919118bf01ad412d2dd2..c030afcfe3822f9baf928f957f71cb88
 @@ -2091,6 +2103,9 @@ bool llama_kv_cache::stage_export_kv_page(
      out_desc->k_idx_row_bytes = k_idx_row_bytes;
      out_desc->payload_bytes = payload_bytes;
-     out_desc->flags = v_trans ? SKIPPY_KV_PAGE_FLAG_V_TRANSPOSED : 0;
+     out_desc->flags = v_trans ? LLAMA_KV_PAGE_FLAG_V_TRANSPOSED : 0;
 +    if (hparams.n_pos_per_embd() > 1) {
-+        out_desc->flags |= SKIPPY_KV_PAGE_FLAG_CANONICAL_POSITIONS;
++        out_desc->flags |= LLAMA_KV_PAGE_FLAG_CANONICAL_POSITIONS;
 +    }
      if (k_idx_row_bytes > 0) {
-         out_desc->flags |= SKIPPY_KV_PAGE_FLAG_HAS_K_IDX;
+         out_desc->flags |= LLAMA_KV_PAGE_FLAG_HAS_K_IDX;
      }
 @@ -2177,6 +2192,10 @@ bool llama_kv_cache::stage_import_kv_page(
          error = "unsupported native KV page descriptor version";
          return false;
      }
-+    if (hparams.n_pos_per_embd() > 1 && !(desc.flags & SKIPPY_KV_PAGE_FLAG_CANONICAL_POSITIONS)) {
++    if (hparams.n_pos_per_embd() > 1 && !(desc.flags & LLAMA_KV_PAGE_FLAG_CANONICAL_POSITIONS)) {
 +        error = "native KV page import requires canonical secondary positions";
 +        return false;
 +    }
@@ -129,10 +129,10 @@ index 783705c0e3533c7284d60c806ddd0f942be37e2d..4da8cde42878f662f3472a84d9cfac37
                      tensor != nullptr;
                      tensor = ggml_get_next_tensor(ctx.get(), tensor)) {
 diff --git a/src/skippy/model_loading.cpp b/src/skippy/model_loading.cpp
-index baad920338b7080831ee6692984292eda4211911..a7290bf2a0ebf4359212c4ed4df0dafc5dc1efc6 100644
+index ba6990919489f37c92ab00b2ead118840b33fdd1..f5072b2ef2fe060f706ccf72fae720beabb2abdf 100644
 --- a/src/skippy/model_loading.cpp
 +++ b/src/skippy/model_loading.cpp
-@@ -533,7 +533,7 @@ static bool skippy_should_create_native_mtp_sidecar(
+@@ -534,7 +534,7 @@ static bool skippy_should_create_native_mtp_sidecar(
          config == nullptr ||
          !skippy_runtime_is_terminal_stage(config) ||
          config->mtp_source != SKIPPY_MTP_SOURCE_INTEGRATED ||
@@ -158,10 +158,10 @@ index 6be5559e23d9db28d07485eeefefd8d2af5891e4..32b36bdcd413a58b384e5e5dd483569b
          params.grammar = {COMMON_GRAMMAR_TYPE_TOOL_CALLS, grammar};
      }
 diff --git a/src/skippy/tests/sampling_history.cpp b/src/skippy/tests/sampling_history.cpp
-index e59806964ae6ed8fd779a373591162d6de00feca..5ced6c1c59439a249b960166b242f999acf18204 100644
+index 38c2a861e0507db33635cc15a82e3bf2e22df752..316671c656c326584f1834621c20f4df108473e6 100644
 --- a/src/skippy/tests/sampling_history.cpp
 +++ b/src/skippy/tests/sampling_history.cpp
-@@ -8,6 +8,7 @@
+@@ -9,6 +9,7 @@
  #include "llama-graph.h"
  #include "ggml-backend.h"
  #include "../../../common/sampling.h"
@@ -169,7 +169,7 @@ index e59806964ae6ed8fd779a373591162d6de00feca..5ced6c1c59439a249b960166b242f999
  
  #include "log_gate.h"
  static const skippy::log_gate::installer skippy_log_gate_installer{};
-@@ -265,6 +266,26 @@ void release(skippy_session * session) {
+@@ -270,6 +271,26 @@ void release(skippy_session * session) {
      ok(status, error);
  }
  
@@ -196,7 +196,7 @@ index e59806964ae6ed8fd779a373591162d6de00feca..5ced6c1c59439a249b960166b242f999
  void grammar_restore(skippy_model * model, bool full, bool lazy) {
      const auto sampling = sampling_config();
      const std::vector<llama_token> prefix(256, 1);
-@@ -1054,6 +1075,7 @@ int main(int argc, char ** argv) {
+@@ -1055,6 +1076,7 @@ int main(int argc, char ** argv) {
      } else if (raw_reclaim) {
          raw_import_reclaims_chunks(model);
      } else {
@@ -297,7 +297,7 @@ index 3a520bddaab136148b7734df7cf12f9826322b39..252811ec1bea4a60d618eb7c32fa2a03
      }
      if (arch == LLM_ARCH_MIMO2 && mtp_layers) {
 diff --git a/tests/test-skippy-cachegen-import.cpp b/tests/test-skippy-cachegen-import.cpp
-index f0d28e15c1f714cc9e772a8a53de24071ce49be6..3dcc05c647edd80e43483290ce45f8ab41798bc8 100644
+index c96c3048a9ece7afccd43616d45b522c077c95e0..cc13b578a5e9ddcdd0aefa64aa0d8e079249de22 100644
 --- a/tests/test-skippy-cachegen-import.cpp
 +++ b/tests/test-skippy-cachegen-import.cpp
 @@ -143,8 +143,9 @@ std::unique_ptr<llama_kv_cache> make_cache(const llama_model & model, const llam
@@ -331,7 +331,7 @@ index f0d28e15c1f714cc9e772a8a53de24071ce49be6..3dcc05c647edd80e43483290ce45f8ab
      ubatch.pos          = pos.data();
      ubatch.n_seq_id     = n_seq_id.data();
      ubatch.seq_id       = seq_id.data();
-@@ -227,6 +231,40 @@ struct import_result {
+@@ -226,6 +230,40 @@ struct import_result {
      std::string error;
  };
  
@@ -340,14 +340,14 @@ index f0d28e15c1f714cc9e772a8a53de24071ce49be6..3dcc05c647edd80e43483290ce45f8ab
 +    hparams.rope_type = LLAMA_ROPE_TYPE_MROPE;
 +    auto source = make_cache(model, hparams);
 +    if (!populate(*source, page_token_count, true)) { return false; }
-+    skippy_kv_page_desc desc{};
++    llama_kv_page_desc desc{};
 +    std::vector<uint8_t> payload;
 +    std::string error;
 +    if (!export_page(*source, page_token_count, desc, payload, error) ||
-+            !(desc.flags & SKIPPY_KV_PAGE_FLAG_CANONICAL_POSITIONS)) { return false; }
++            !(desc.flags & LLAMA_KV_PAGE_FLAG_CANONICAL_POSITIONS)) { return false; }
 +    auto target = make_cache(model, hparams);
 +    auto unknown_positions = desc;
-+    unknown_positions.flags &= ~uint64_t(SKIPPY_KV_PAGE_FLAG_CANONICAL_POSITIONS);
++    unknown_positions.flags &= ~uint64_t(LLAMA_KV_PAGE_FLAG_CANONICAL_POSITIONS);
 +    if (target->stage_import_kv_page(0, unknown_positions, payload.data(), payload.size(), error) ||
 +            error.find("canonical secondary positions") == std::string::npos || target->seq_pos_max(0) != -1) {
 +        return false;
@@ -359,7 +359,7 @@ index f0d28e15c1f714cc9e772a8a53de24071ce49be6..3dcc05c647edd80e43483290ce45f8ab
 +        return false;
 +    }
 +    if (!target->stage_import_kv_page(0, desc, payload.data(), payload.size(), error)) { return false; }
-+    skippy_kv_page_desc restored{};
++    llama_kv_page_desc restored{};
 +    std::vector<uint8_t> restored_payload;
 +    if (!export_page(*target, page_token_count, restored, restored_payload, error) ||
 +            restored.flags != desc.flags || restored_payload != payload) { return false; }
@@ -371,8 +371,8 @@ index f0d28e15c1f714cc9e772a8a53de24071ce49be6..3dcc05c647edd80e43483290ce45f8ab
 +
  import_result import_page(
          llama_kv_cache &                  kv,
-         const skippy_kv_page_desc &       desc,
-@@ -255,6 +293,9 @@ int main() {
+         const llama_kv_page_desc &       desc,
+@@ -254,6 +292,9 @@ int main() {
      if (!cachegen_slots_preserve_other_sequences(*model)) {
          return fail("CacheGen allocation can displace another sequence's SWA cells");
      }
@@ -437,3 +437,6 @@ index 22b92c0a8513c9ea5c1983d942aba98dcd0acee0..4145b5b0bb8bbd9efed37b876f5d110b
              !check_contextless_fallback(argv[1]) ||
              !check_exact_resident_selection(argv[1]) ||
              !check_multilane_context_capacity(argv[1])) {
+-- 
+2.54.0 (Apple Git-157)
+

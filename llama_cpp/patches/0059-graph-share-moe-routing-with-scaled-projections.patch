@@ -1,4 +1,4 @@
-From 0c7cd713963e0ac55c57096f1ba16a99f6a4d8d7 Mon Sep 17 00:00:00 2001
+From 9c978f1e505b73588535d0bb14afbc52c0e43007 Mon Sep 17 00:00:00 2001
 From: Skippy CI <ci@skippy.local>
 Date: Thu, 26 Nov 2026 14:49:56 +1100
 Subject: [PATCH] graph: share MoE routing across optional projection scales
@@ -10,10 +10,10 @@ Subject: [PATCH] graph: share MoE routing across optional projection scales
  3 files changed, 134 insertions(+), 396 deletions(-)
 
 diff --git a/src/CMakeLists.txt b/src/CMakeLists.txt
-index 9d23231de449ad68619d7505bf6b3a7b20e59f7c..d1193f3a6fe37859b298cc740a76b4a10cc4e0fe 100644
+index 3685b6fbbe1404d4380444fe12b19cc4e25c47c7..383ac3463e936803889c99942596c85d81d90b89 100644
 --- a/src/CMakeLists.txt
 +++ b/src/CMakeLists.txt
-@@ -387,6 +387,7 @@ if (LLAMA_STAGE_BUILD_TESTS)
+@@ -389,6 +389,7 @@ if (LLAMA_STAGE_BUILD_TESTS)
      target_compile_features(skippy-expert-scales PRIVATE cxx_std_17)
      target_link_libraries(skippy-expert-scales PRIVATE llama)
      add_test(NAME skippy_expert_scales COMMAND skippy-expert-scales)
@@ -620,3 +620,6 @@ index 0d9a7ee8e4dcc1df6f8184dfd7d39302e2c18fdb..c268725c802f8940a755c4036b041cc7
 +    if (argc != 1) return 2;
      return check_expert_scales(false) && check_expert_scales(true) ? 0 : 1;
  }
+-- 
+2.54.0 (Apple Git-157)
+

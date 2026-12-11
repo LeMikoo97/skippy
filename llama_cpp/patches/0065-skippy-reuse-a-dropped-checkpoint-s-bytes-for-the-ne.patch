@@ -1,4 +1,4 @@
-From cc5757e543176d0721ab252cc4f50f76c3fc810d Mon Sep 17 00:00:00 2001
+From 72f72dcae4ead931fcacef8b99bc2570759fa05a Mon Sep 17 00:00:00 2001
 From: Jared Wyles <jared.wyles@gmail.com>
 Date: Wed, 2 Dec 2026 18:22:06 +1100
 Subject: [PATCH] skippy: reuse a dropped checkpoint's bytes for the next save
@@ -21,10 +21,10 @@ budget is one checkpoint.
  3 files changed, 40 insertions(+), 2 deletions(-)
 
 diff --git a/src/skippy/resident_prefix.cpp b/src/skippy/resident_prefix.cpp
-index 57b1d78acff050502af87b8a49bb9c15482f15ab..f331ab2ea5b7735cb5b5f592d6cdbbb31ee06868 100644
+index ddb868e7fbcd1c05cb0a5db99e9b1fb22e1cf8bb..51021fc9a9389e14ee68625b2dd94b26adb4906d 100644
 --- a/src/skippy/resident_prefix.cpp
 +++ b/src/skippy/resident_prefix.cpp
-@@ -251,7 +251,12 @@ enum skippy_status skippy_session_save_prefix(skippy_session * session, int32_t
+@@ -270,7 +270,12 @@ enum skippy_status skippy_session_save_prefix(skippy_session * session, int32_t
          if (auto * recurrent = skippy_memory_recurrent_adapter(memory)) {
              recurrent_buffer_writer measure;
              recurrent->state_write(measure, session->seq_id, LLAMA_STATE_SEQ_FLAGS_NONE);
@@ -38,7 +38,7 @@ index 57b1d78acff050502af87b8a49bb9c15482f15ab..f331ab2ea5b7735cb5b5f592d6cdbbb3
              auto writer = llama_io_write_host_create(checkpoint.recurrent.data(), checkpoint.recurrent.size());
              recurrent->state_write(*writer, session->seq_id, LLAMA_STATE_SEQ_FLAGS_NONE);
              if (writer->n_bytes() != checkpoint.recurrent.size()) {
-@@ -319,7 +324,13 @@ enum skippy_status skippy_session_drop_sequence(skippy_session * session, int32_
+@@ -338,7 +343,13 @@ enum skippy_status skippy_session_drop_sequence(skippy_session * session, int32_
                  return SKIPPY_STATUS_RUNTIME_ERROR;
              }
          }
@@ -54,7 +54,7 @@ index 57b1d78acff050502af87b8a49bb9c15482f15ab..f331ab2ea5b7735cb5b5f592d6cdbbb3
      } catch (const std::exception & exception) { return native_error(error, exception); }
  }
 diff --git a/src/skippy/runtime_types.h b/src/skippy/runtime_types.h
-index 3a2e3147e92af58ae1d11c844e5c3410e12b6dc0..363ebfd3d2e17116f9b0d3f5c0bb9deb09881128 100644
+index 1cd8e1cf2cb49a3d0558fa333c3384e1ef0d2179..2bfca524a23ca6e6d46baa89e38b9f0b15aaeff9 100644
 --- a/src/skippy/runtime_types.h
 +++ b/src/skippy/runtime_types.h
 @@ -121,6 +121,12 @@ struct skippy_model {
@@ -71,10 +71,10 @@ index 3a2e3147e92af58ae1d11c844e5c3410e12b6dc0..363ebfd3d2e17116f9b0d3f5c0bb9deb
      void * chat_templates = nullptr;
      void (*chat_templates_free)(void *) = nullptr;
 diff --git a/src/skippy/tests/sampling_history.cpp b/src/skippy/tests/sampling_history.cpp
-index 4d59ad113e5459173fb42500db074af31eb66173..e960fda4bf69931d032437c048b4c008dbed592c 100644
+index 55acfb366d2eaf163101f83eb604a618b280e1a6..117ae4cc85184060315c36bb74b2c59073a2b6ec 100644
 --- a/src/skippy/tests/sampling_history.cpp
 +++ b/src/skippy/tests/sampling_history.cpp
-@@ -891,6 +891,27 @@ void resident_prefix_ownership(skippy_model * model, bool typed = false) {
+@@ -892,6 +892,27 @@ void resident_prefix_ownership(skippy_model * model, bool typed = false) {
          CHECK(std::fabs(persisted_logits[i] - expected_a[i]) <= 1e-6f);
      }
      release(persisted);
@@ -102,3 +102,6 @@ index 4d59ad113e5459173fb42500db074af31eb66173..e960fda4bf69931d032437c048b4c008
      }
  
  void adapter_contracts(skippy_model * model) {
+-- 
+2.54.0 (Apple Git-157)
+

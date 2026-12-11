@@ -1,4 +1,4 @@
-From dbff3b86e2c5a269be52f3735f07b6bd8b38c788 Mon Sep 17 00:00:00 2001
+From fd9a4c0d128dfd396acdf646f60e430702dbc0eb Mon Sep 17 00:00:00 2001
 From: Jared Wyles <jared.wyles@gmail.com>
 Date: Wed, 18 Nov 2026 20:03:10 +1100
 Subject: [PATCH] llama: reclaim released chunks before compaction copies rows
@@ -26,7 +26,7 @@ moved rows.
  create mode 100644 tests/test-skippy-kv-release-compact.cpp
 
 diff --git a/src/llama-kv-cache.cpp b/src/llama-kv-cache.cpp
-index cb016ab007eba72cf073c43a1ed5ce59d0b7a692..1962d3a7ab74342658ea406fd901189e03c6853e 100644
+index ff1007b7e617ca69440187a0d630b65c9886980f..c566ca22dde210cbcb4adba2711f7e916740bad7 100644
 --- a/src/llama-kv-cache.cpp
 +++ b/src/llama-kv-cache.cpp
 @@ -675,6 +675,20 @@ void llama_kv_cache::reclaim_chunks(uint32_t stream, const std::vector<uint32_t>
@@ -60,7 +60,7 @@ index cb016ab007eba72cf073c43a1ed5ce59d0b7a692..1962d3a7ab74342658ea406fd901189e
                  LLAMA_LOG_DEBUG("%s: compacted %zu KV cells\n", __func__, moves.size());
              }
 diff --git a/src/llama-kv-cache.h b/src/llama-kv-cache.h
-index 21c2e18e5b84fa62bd271135567ce9a84a7d5f79..6d5eccaf72a510e8b42f67bc7f20f646b2b8c8b3 100644
+index d0d92affc72bdc5873973fa75ec0414e0266de20..36f597c88f41ce4721b1e19eec4bcf673addd02b 100644
 --- a/src/llama-kv-cache.h
 +++ b/src/llama-kv-cache.h
 @@ -313,6 +313,7 @@ public:
@@ -72,10 +72,10 @@ index 21c2e18e5b84fa62bd271135567ce9a84a7d5f79..6d5eccaf72a510e8b42f67bc7f20f646
      void for_each_chunk_range(uint32_t stream, uint32_t chunk0, uint32_t chunk1,
              const std::function<void(ggml_tensor *, size_t, size_t)> & fn) const;
 diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
-index b3f0cce27e22cf9cf3db64db19f2fb69c3f36499..d79157d7f77ff6a82835efa8ad9627c0762ee343 100644
+index a62fc136d10d8452ae7555175c89281bdf645924..8604b757c115b72a06ca95502955acabab3e545a 100644
 --- a/tests/CMakeLists.txt
 +++ b/tests/CMakeLists.txt
-@@ -195,6 +195,7 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
+@@ -194,6 +194,7 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
      llama_build_and_test(test-skippy-kv-cells-contiguous.cpp)
      llama_build_and_test(test-skippy-kv-rows-aligned.cpp)
      llama_build_and_test(test-skippy-kv-place-together.cpp)
@@ -209,3 +209,6 @@ index 0000000000000000000000000000000000000000..9ea25b89fc5a28c566969bd33bdecb08
 +    std::printf("OK\n");
 +    return 0;
 +}
+-- 
+2.54.0 (Apple Git-157)
+

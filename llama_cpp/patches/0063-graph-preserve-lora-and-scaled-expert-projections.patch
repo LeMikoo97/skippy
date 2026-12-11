@@ -1,4 +1,4 @@
-From 28ce0a764072905aa294b42fe054664fd7527563 Mon Sep 17 00:00:00 2001
+From c25c6e9f2268197d5f4ee9ef5d3b86bccd67c756 Mon Sep 17 00:00:00 2001
 From: Skippy CI <ci@skippy.local>
 Date: Mon, 30 Nov 2026 10:05:49 +1100
 Subject: [PATCH] skippy: preserve LoRA and expert-scale layouts across b12843
@@ -12,10 +12,10 @@ Subject: [PATCH] skippy: preserve LoRA and expert-scale layouts across b12843
  4 files changed, 257 insertions(+), 15 deletions(-)
 
 diff --git a/src/CMakeLists.txt b/src/CMakeLists.txt
-index d1193f3a6fe37859b298cc740a76b4a10cc4e0fe..4b6666129e2abe5295e8eda5845f55f6f37aefe4 100644
+index 383ac3463e936803889c99942596c85d81d90b89..5a016bacc5105393b2ab03533006a1001f3acb3c 100644
 --- a/src/CMakeLists.txt
 +++ b/src/CMakeLists.txt
-@@ -388,6 +388,9 @@ if (LLAMA_STAGE_BUILD_TESTS)
+@@ -390,6 +390,9 @@ if (LLAMA_STAGE_BUILD_TESTS)
      target_link_libraries(skippy-expert-scales PRIVATE llama)
      add_test(NAME skippy_expert_scales COMMAND skippy-expert-scales)
      add_test(NAME skippy_moe_scale_routing COMMAND skippy-expert-scales --routing)
@@ -354,3 +354,6 @@ index c268725c802f8940a755c4036b041cc763db96cf..71d2f11748b6e1cdb51315f1950c95c8
      if (argc == 2 && std::strcmp(argv[1], "--routing") == 0) {
          bool passed = true;
          for (bool random : {false, true}) {
+-- 
+2.54.0 (Apple Git-157)
+

@@ -1,4 +1,4 @@
-From c8cc74a7bada035602c8ac96a4b7f67d9afcecb1 Mon Sep 17 00:00:00 2001
+From 20ef150cbc8151d269c0e4e2ff0bdf2c8ef19d87 Mon Sep 17 00:00:00 2001
 From: Skippy <build@skippy.local>
 Date: Fri, 20 Nov 2026 16:34:51 +1100
 Subject: [PATCH] skippy: remove callback-backed checkpoint serving
@@ -142,10 +142,10 @@ index 5d77f4804b3a34f9ccb7057d82846060c587ef37..00000000000000000000000000000000
 -
 -#endif // SKIPPY_MODEL_SOURCE_H
 diff --git a/src/CMakeLists.txt b/src/CMakeLists.txt
-index 3a3a3d5c1842381932c454534a0a452589a26e2c..70b52a53805fc0338e41209211b865f4be730252 100644
+index f16c56aeb9c71c8a6a9782ec14dbcf3727e38424..fbacd0e3c7bcdd9ea857d640e50c67bba521412c 100644
 --- a/src/CMakeLists.txt
 +++ b/src/CMakeLists.txt
-@@ -58,7 +58,6 @@ add_library(llama
+@@ -60,7 +60,6 @@ add_library(llama
              skippy/model_load_config.cpp
              skippy/model_lifecycle.cpp
              skippy/model_loading.cpp

@@ -1,4 +1,4 @@
-From 9c748ffb17040bd780869f87f4c8556a35111f93 Mon Sep 17 00:00:00 2001
+From 76807a6e72dcff7f507fba70d0befd564e1fe90f Mon Sep 17 00:00:00 2001
 From: IvGolovach <20299097+IvGolovach@users.noreply.github.com>
 Date: Fri, 23 Oct 2026 12:00:00 -0700
 Subject: [PATCH] feat(skippy): read selected token scores in causal batches
@@ -7,16 +7,19 @@ Keep full vocabulary logits on the terminal worker and read bounded
 conditional log probabilities before another iteration can replace them.
 Readouts do not invoke samplers or advance generation history.
 ---
- include/skippy/execution.h           | 19 ++++++++++
+ include/llama.h                      |  6 ++++
+ include/skippy/execution.h           | 16 +++++++++
  src/CMakeLists.txt                   |  4 +++
+ src/llama-model.cpp                  |  8 +++++
  src/skippy/execution-batch.cpp       | 52 +++++++++++++++++++++++++++-
  src/skippy/selected_logits.h         | 43 +++++++++++++++++++++++
  src/skippy/tests/selected_logits.cpp | 25 +++++++++++++
- 5 files changed, 142 insertions(+), 1 deletion(-)
+ 7 files changed, 153 insertions(+), 1 deletion(-)
  create mode 100644 src/skippy/selected_logits.h
  create mode 100644 src/skippy/tests/selected_logits.cpp
 
 diff --git a/include/llama.h b/include/llama.h
+index c137222455997cec2ed66be1b9dadcadd1ac9587..b097bd3cf4b3d523096fa96e422156e312847ad9 100644
 --- a/include/llama.h
 +++ b/include/llama.h
 @@ -681,6 +681,12 @@ extern "C" {
@@ -33,7 +36,7 @@ diff --git a/include/llama.h b/include/llama.h
      // to the decoder to start generating output sequence. For other models, it returns -1.
      LLAMA_API llama_token llama_model_decoder_start_token(const struct llama_model * model);
 diff --git a/include/skippy/execution.h b/include/skippy/execution.h
-index 7098677d8bf27a333c7438dc4895d1859fc8eab4..bf9fb497cfc4a9c78d9e6f7af065cf8ca0303641 100644
+index 7098677d8bf27a333c7438dc4895d1859fc8eab4..7fb768765c5f2b7b1b2eaad05cbb2ef195f15662 100644
 --- a/include/skippy/execution.h
 +++ b/include/skippy/execution.h
 @@ -15,6 +15,20 @@
@@ -67,10 +70,10 @@ index 7098677d8bf27a333c7438dc4895d1859fc8eab4..bf9fb497cfc4a9c78d9e6f7af065cf8c
  
  /**
 diff --git a/src/CMakeLists.txt b/src/CMakeLists.txt
-index edd4a7a180072c765e56b7fb402f7bc0ee535d21..01fe7593592853dd7a9163028caaebea04bad025 100644
+index bbaa9c70df259071303afdfac87ab64829398a55..e2b7f88310be1ade97538e83619148bcf36916c9 100644
 --- a/src/CMakeLists.txt
 +++ b/src/CMakeLists.txt
-@@ -166,6 +166,10 @@ endif()
+@@ -168,6 +168,10 @@ endif()
  if (LLAMA_STAGE_BUILD_TESTS)
      target_compile_definitions(llama PRIVATE LLAMA_STAGE_BUILD_TESTS)
  
@@ -82,13 +85,13 @@ index edd4a7a180072c765e56b7fb402f7bc0ee535d21..01fe7593592853dd7a9163028caaebea
          skippy/tests/hardware_application_probe.cpp)
      target_include_directories(skippy-hardware-application-probe PRIVATE .)
 diff --git a/src/llama-model.cpp b/src/llama-model.cpp
+index 6fb12e12793b8d63e700a15fa48f0c1e9ddd3676..3edb978392575f749fb10d6fa8c5a803e44c090e 100644
 --- a/src/llama-model.cpp
 +++ b/src/llama-model.cpp
-@@ -4224,6 +4224,14 @@ bool llama_model_has_decoder(const llama_model * model) {
-         default:                 return true;
+@@ -4225,6 +4225,14 @@ bool llama_model_has_decoder(const llama_model * model) {
      }
  }
-+
+ 
 +bool llama_model_has_causal_attn(const llama_model * model) {
 +    return model != nullptr && model->hparams.causal_attn;
 +}
@@ -96,11 +99,12 @@ diff --git a/src/llama-model.cpp b/src/llama-model.cpp
 +bool llama_model_has_classifier_head(const llama_model * model) {
 +    return model != nullptr && (model->cls != nullptr || model->cls_out != nullptr) && model->output == nullptr;
 +}
- 
++
  llama_token llama_model_decoder_start_token(const llama_model * model) {
      return model->hparams.dec_start_token_id;
+ }
 diff --git a/src/skippy/execution-batch.cpp b/src/skippy/execution-batch.cpp
-index 2b9593e0cfc957c583a5c4c9d2679f8ab4c70d9a..86ea1ed55749ec66d964197a68eaa1437e53a4e8 100644
+index 2b9593e0cfc957c583a5c4c9d2679f8ab4c70d9a..52fcd03ae0aa67a1049935b77b440e03db710e9e 100644
 --- a/src/skippy/execution-batch.cpp
 +++ b/src/skippy/execution-batch.cpp
 @@ -5,6 +5,7 @@
@@ -111,7 +115,7 @@ index 2b9593e0cfc957c583a5c4c9d2679f8ab4c70d9a..86ea1ed55749ec66d964197a68eaa143
  
  #include "llama-arch.h"
  #include "llama-context.h"
-@@ -234,8 +234,14 @@ static enum skippy_status skippy_copy_batched_exports(
+@@ -233,6 +234,12 @@ static enum skippy_status skippy_copy_batched_exports(
      return SKIPPY_STATUS_OK;
  }
  
@@ -124,8 +128,6 @@ index 2b9593e0cfc957c583a5c4c9d2679f8ab4c70d9a..86ea1ed55749ec66d964197a68eaa143
  extern "C" {
  
  enum skippy_status skippy_iteration_batch_sampled(
-         const struct skippy_iteration_request * requests,
-         size_t request_count,
 @@ -270,6 +277,26 @@ enum skippy_status skippy_iteration_batch_sampled(
      size_t sampled_count = 0;
      for (size_t index = 0; index < request_count; ++index) {
@@ -279,3 +281,6 @@ index 0000000000000000000000000000000000000000..d33237d1a62c4200d6659f14b13488f4
 +    if (skippy_selected_log_probabilities(inf.data(), inf.size(), selected.data() + 1, 1, result.data())) return 8;
 +    return 0;
 +}
+-- 
+2.54.0 (Apple Git-157)
+

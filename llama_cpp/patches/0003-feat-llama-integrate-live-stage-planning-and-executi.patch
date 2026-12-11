@@ -1,4 +1,4 @@
-From c3788107d4b903af4501c7149c03e6fd6ee06821 Mon Sep 17 00:00:00 2001
+From 43c9762e85d6d137e850e86d1ae3ee0d59413aa8 Mon Sep 17 00:00:00 2001
 From: James Dumay <james@generalinference.xyz>
 Date: Tue, 13 Oct 2026 22:06:42 +1100
 Subject: [PATCH] feat(llama): integrate live stage planning and execution
@@ -49,7 +49,7 @@ those bounds cover their current allowances and parity/reservation tests pass.
  create mode 100644 src/skippy-verify-checkpoint.h
 
 diff --git a/include/llama.h b/include/llama.h
-index 9cc17a82b529098c8849f3f023f22818bf3d64eb..7a2b918b40eae4a476da4714617eee37a9c2b337 100644
+index ff573065f727bc3ec5666e3893dc44c6a9b877aa..c137222455997cec2ed66be1b9dadcadd1ac9587 100644
 --- a/include/llama.h
 +++ b/include/llama.h
 @@ -555,6 +555,13 @@ extern "C" {
@@ -1212,7 +1212,7 @@ index 545347cd7a5775ed6e81badc30e0c47a43279228..bc3311d98e6c48cfb0af72fd55397c99
          LLAMA_LOG_ERROR("%s: failed to decode, ret = %d\n", __func__, ret);
      }
 diff --git a/src/llama-context.h b/src/llama-context.h
-index 3e3921c7df283783b44b82d81ce06cc4d0f8282b..668065b39d7fc434d5fbc08fad9c9d4f2fbc61b0 100644
+index 3e3921c7df283783b44b82d81ce06cc4d0f8282b..f685a624ccaf5e6a5771ef9a268ff0ac796a5fa2 100644
 --- a/src/llama-context.h
 +++ b/src/llama-context.h
 @@ -14,15 +14,38 @@
@@ -1320,7 +1320,7 @@ index 3e3921c7df283783b44b82d81ce06cc4d0f8282b..668065b39d7fc434d5fbc08fad9c9d4f
  
      // can reuse the llm_graph_result instance of the context (for example to update a memory module)
      llm_graph_result * get_gf_res_reserve() const;
-+    uint32_t admit_skippy_cache_capabilities(uint32_t memory_capabilities) {
++    uint32_t admit_skippy_cache_capabilities(uint32_t memory_capabilities) const {
 +        if (!skippy_cache_admission_bound) {
 +            skippy_cache_admitted_capabilities = skippy_cache_profile_seen
 +                    ? skippy_cache_capabilities & memory_capabilities : 0;
@@ -1401,8 +1401,8 @@ index 3e3921c7df283783b44b82d81ce06cc4d0f8282b..668065b39d7fc434d5fbc08fad9c9d4f
 +    // Intersect every reserved prefill/decode profile; no configuration can authorize state coverage.
 +    uint32_t skippy_cache_capabilities = UINT32_MAX;
 +    bool skippy_cache_profile_seen = false;
-+    uint32_t skippy_cache_admitted_capabilities = 0;
-+    bool skippy_cache_admission_bound = false;
++    mutable uint32_t skippy_cache_admitted_capabilities = 0;
++    mutable bool skippy_cache_admission_bound = false;
  
      llm_graph_result * gf_res_prev_active = nullptr;
  
@@ -1602,14 +1602,14 @@ index 2d6bac0cb23cf8f07458b83df398f4bfa487d636..8ef36beb33b79627962b449a6e41a2c4
  
  void llama_kv_cache_msa::clear(bool data) {
 diff --git a/src/llama-kv-cache.cpp b/src/llama-kv-cache.cpp
-index c0166d30b4ad8fc9f2397c4ab773cbddba52c7eb..9c49fc71690ce9bbc51fa577dd7c8229e5884611 100644
+index c0166d30b4ad8fc9f2397c4ab773cbddba52c7eb..cd770e13101b6dc9b5b8f7cb3748e46a51f954f1 100644
 --- a/src/llama-kv-cache.cpp
 +++ b/src/llama-kv-cache.cpp
 @@ -4,6 +4,7 @@
  #include "llama-io.h"
  #include "llama-model.h"
  #include "llama-context.h"
-+#include "skippy.h"
++#include "llama-state.h"
  
  #include <algorithm>
  #include <cassert>
@@ -2180,7 +2180,7 @@ index c0166d30b4ad8fc9f2397c4ab773cbddba52c7eb..9c49fc71690ce9bbc51fa577dd7c8229
 +        int32_t layer_end,
 +        uint64_t token_start,
 +        uint64_t token_count,
-+        skippy_kv_page_desc * out_desc,
++        llama_kv_page_desc * out_desc,
 +        void * output,
 +        size_t output_capacity,
 +        size_t * out_bytes,
@@ -2349,9 +2349,9 @@ index c0166d30b4ad8fc9f2397c4ab773cbddba52c7eb..9c49fc71690ce9bbc51fa577dd7c8229
 +    out_desc->v_element_bytes = v_element_bytes;
 +    out_desc->k_idx_row_bytes = k_idx_row_bytes;
 +    out_desc->payload_bytes = payload_bytes;
-+    out_desc->flags = v_trans ? SKIPPY_KV_PAGE_FLAG_V_TRANSPOSED : 0;
++    out_desc->flags = v_trans ? LLAMA_KV_PAGE_FLAG_V_TRANSPOSED : 0;
 +    if (k_idx_row_bytes > 0) {
-+        out_desc->flags |= SKIPPY_KV_PAGE_FLAG_HAS_K_IDX;
++        out_desc->flags |= LLAMA_KV_PAGE_FLAG_HAS_K_IDX;
 +    }
 +    *out_bytes = static_cast<size_t>(payload_bytes);
 +
@@ -2422,7 +2422,7 @@ index c0166d30b4ad8fc9f2397c4ab773cbddba52c7eb..9c49fc71690ce9bbc51fa577dd7c8229
 +
 +bool llama_kv_cache::stage_import_kv_page(
 +        llama_seq_id seq_id,
-+        const skippy_kv_page_desc & desc,
++        const llama_kv_page_desc & desc,
 +        const void * input,
 +        size_t input_bytes,
 +        std::string & error,
@@ -2453,7 +2453,7 @@ index c0166d30b4ad8fc9f2397c4ab773cbddba52c7eb..9c49fc71690ce9bbc51fa577dd7c8229
 +        error = "token range is too large";
 +        return false;
 +    }
-+    if ((desc.flags & SKIPPY_KV_PAGE_FLAG_V_TRANSPOSED) != (v_trans ? SKIPPY_KV_PAGE_FLAG_V_TRANSPOSED : 0)) {
++    if ((desc.flags & LLAMA_KV_PAGE_FLAG_V_TRANSPOSED) != (v_trans ? LLAMA_KV_PAGE_FLAG_V_TRANSPOSED : 0)) {
 +        error = "native KV page V transposition does not match runtime";
 +        return false;
 +    }
@@ -2660,7 +2660,7 @@ index c0166d30b4ad8fc9f2397c4ab773cbddba52c7eb..9c49fc71690ce9bbc51fa577dd7c8229
 +           static_cast<uint32_t>(bytes[2]) << 16 | static_cast<uint32_t>(bytes[3]) << 24;
 +}
 +
-+static bool skippy_cachegen_validate_segment(const skippy_cachegen_record_v1 & record,
++static bool skippy_cachegen_validate_segment(const llama_cachegen_record_v1 & record,
 +                                             size_t                            expected_rows,
 +                                             size_t                            expected_channels,
 +                                             size_t                            output_element_bytes,
@@ -2670,7 +2670,7 @@ index c0166d30b4ad8fc9f2397c4ab773cbddba52c7eb..9c49fc71690ce9bbc51fa577dd7c8229
 +    constexpr size_t cdf_entries  = 33;
 +    constexpr size_t max_rows     = 256;
 +    const auto *     payload      = static_cast<const uint8_t *>(record.payload);
-+    if (record.abi_version != SKIPPY_CACHEGEN_RECORD_V1_ABI_VERSION || record.reserved0 != 0 ||
++    if (record.abi_version != LLAMA_CACHEGEN_RECORD_V1_ABI_VERSION || record.reserved0 != 0 ||
 +        record.element_bytes != output_element_bytes || payload == nullptr || record.payload_bytes < header_bytes ||
 +        record.decoded_bytes == 0 || record.token_count != expected_rows || expected_rows == 0 ||
 +        expected_rows > max_rows || expected_channels == 0 ||
@@ -2790,8 +2790,8 @@ index c0166d30b4ad8fc9f2397c4ab773cbddba52c7eb..9c49fc71690ce9bbc51fa577dd7c8229
 +};
 +
 +bool llama_kv_cache::stage_import_cachegen_kv_page(llama_seq_id                      seq_id,
-+                                                   const skippy_kv_page_desc &       desc,
-+                                                   const skippy_cachegen_record_v1 * records,
++                                                   const llama_kv_page_desc &       desc,
++                                                   const llama_cachegen_record_v1 * records,
 +                                                   size_t                            record_count,
 +                                                   size_t                            output_base,
 +                                                   std::string &                     error,
@@ -2854,19 +2854,19 @@ index c0166d30b4ad8fc9f2397c4ab773cbddba52c7eb..9c49fc71690ce9bbc51fa577dd7c8229
 +            }
 +            const auto &   record = records[record_index++];
 +            const size_t   rows   = static_cast<size_t>(record.token_count);
-+            uint32_t expected_kind = SKIPPY_CACHEGEN_RECORD_F16;
++            uint32_t expected_kind = LLAMA_CACHEGEN_RECORD_F16;
 +            switch (dst->type) {
 +                case GGML_TYPE_F16:
-+                    expected_kind = transposed ? SKIPPY_CACHEGEN_RECORD_F16_TRANSPOSED : SKIPPY_CACHEGEN_RECORD_F16;
++                    expected_kind = transposed ? LLAMA_CACHEGEN_RECORD_F16_TRANSPOSED : LLAMA_CACHEGEN_RECORD_F16;
 +                    break;
 +                case GGML_TYPE_F32:
-+                    expected_kind = transposed ? SKIPPY_CACHEGEN_RECORD_F32_TRANSPOSED : SKIPPY_CACHEGEN_RECORD_F32;
++                    expected_kind = transposed ? LLAMA_CACHEGEN_RECORD_F32_TRANSPOSED : LLAMA_CACHEGEN_RECORD_F32;
 +                    break;
 +                case GGML_TYPE_Q8_0:
-+                    expected_kind = SKIPPY_CACHEGEN_RECORD_Q8_0;
++                    expected_kind = LLAMA_CACHEGEN_RECORD_Q8_0;
 +                    break;
 +                case GGML_TYPE_Q4_0:
-+                    expected_kind = SKIPPY_CACHEGEN_RECORD_Q4_0;
++                    expected_kind = LLAMA_CACHEGEN_RECORD_Q4_0;
 +                    break;
 +                default:
 +                    GGML_ABORT("unreachable CacheGen destination type");
@@ -2915,7 +2915,7 @@ index c0166d30b4ad8fc9f2397c4ab773cbddba52c7eb..9c49fc71690ce9bbc51fa577dd7c8229
 +        }
 +    }
 +
-+    const skippy_cachegen_record_v1 * exact = nullptr;
++    const llama_cachegen_record_v1 * exact = nullptr;
 +    if (desc.k_idx_row_bytes != 0 && (desc.token_count > std::numeric_limits<size_t>::max() / desc.k_idx_row_bytes ||
 +                                      static_cast<size_t>(desc.token_count) * desc.k_idx_row_bytes >
 +                                          std::numeric_limits<size_t>::max() / selected.size())) {
@@ -2929,8 +2929,8 @@ index c0166d30b4ad8fc9f2397c4ab773cbddba52c7eb..9c49fc71690ce9bbc51fa577dd7c8229
 +            return false;
 +        }
 +        exact = &records[record_index++];
-+        if (exact->abi_version != SKIPPY_CACHEGEN_RECORD_V1_ABI_VERSION ||
-+            exact->kind != SKIPPY_CACHEGEN_RECORD_EXACT || exact->element_bytes != 1 || exact->reserved0 != 0 ||
++        if (exact->abi_version != LLAMA_CACHEGEN_RECORD_V1_ABI_VERSION ||
++            exact->kind != LLAMA_CACHEGEN_RECORD_EXACT || exact->element_bytes != 1 || exact->reserved0 != 0 ||
 +            exact->output_offset != logical_offset || exact->decoded_bytes != exact_bytes ||
 +            exact->token_count != desc.token_count || exact->token_start != 0 || exact->total_tokens != 0 ||
 +            exact->payload == nullptr || exact->payload_bytes != exact_bytes) {
@@ -3584,7 +3584,7 @@ index c0166d30b4ad8fc9f2397c4ab773cbddba52c7eb..9c49fc71690ce9bbc51fa577dd7c8229
      kv->get_prev_tokens(ubatch, n, res);
  }
 diff --git a/src/llama-kv-cache.h b/src/llama-kv-cache.h
-index acff46e19c5931eeb47120b44ea2cefb01b12282..bc29bfd608e724630ebbf5edc44a439a1cd3968e 100644
+index acff46e19c5931eeb47120b44ea2cefb01b12282..00155dd43b9e968e79e10b2e89d0065e1250a956 100644
 --- a/src/llama-kv-cache.h
 +++ b/src/llama-kv-cache.h
 @@ -6,12 +6,15 @@
@@ -3598,8 +3598,8 @@ index acff46e19c5931eeb47120b44ea2cefb01b12282..bc29bfd608e724630ebbf5edc44a439a
  struct llama_hparams;
  struct llama_model;
  struct llama_context;
-+struct skippy_kv_page_desc;
-+struct skippy_cachegen_record_v1;
++struct llama_kv_page_desc;
++struct llama_cachegen_record_v1;
  
  //
  // llama_kv_cache
@@ -3644,7 +3644,7 @@ index acff46e19c5931eeb47120b44ea2cefb01b12282..bc29bfd608e724630ebbf5edc44a439a
 +            int32_t layer_end,
 +            uint64_t token_start,
 +            uint64_t token_count,
-+            skippy_kv_page_desc * out_desc,
++            llama_kv_page_desc * out_desc,
 +            void * output,
 +            size_t output_capacity,
 +            size_t * out_bytes,
@@ -3652,7 +3652,7 @@ index acff46e19c5931eeb47120b44ea2cefb01b12282..bc29bfd608e724630ebbf5edc44a439a
 +
 +    bool stage_import_kv_page(
 +            llama_seq_id seq_id,
-+            const skippy_kv_page_desc & desc,
++            const llama_kv_page_desc & desc,
 +            const void * input,
 +            size_t input_bytes,
 +            std::string & error,
@@ -3660,8 +3660,8 @@ index acff46e19c5931eeb47120b44ea2cefb01b12282..bc29bfd608e724630ebbf5edc44a439a
 +
 +    bool stage_import_cachegen_kv_page(
 +            llama_seq_id seq_id,
-+            const skippy_kv_page_desc & desc,
-+            const skippy_cachegen_record_v1 * records,
++            const llama_kv_page_desc & desc,
++            const llama_cachegen_record_v1 * records,
 +            size_t record_count,
 +            size_t output_base,
 +            std::string & error,
@@ -5348,3 +5348,6 @@ index 0000000000000000000000000000000000000000..8793000c101ace2fa78b5ae4356c4bed
 +    checkpoints.erase(it);
 +    return true;
 +}
+-- 
+2.54.0 (Apple Git-157)
+

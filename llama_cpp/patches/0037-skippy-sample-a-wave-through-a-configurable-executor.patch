@@ -1,4 +1,4 @@
-From 5228bd250ed50027bc08e28cb74ec3836bf670a2 Mon Sep 17 00:00:00 2001
+From d3617b5b2b818e04fb9714a049c31ac85ea0ad6e Mon Sep 17 00:00:00 2001
 From: Jared Wyles <jared.wyles@gmail.com>
 Date: Thu, 12 Nov 2026 12:25:11 +1100
 Subject: [PATCH] skippy: sample a wave through a configurable executor
@@ -44,7 +44,7 @@ Claude-Session: https://claude.ai/code/session_01QA3dWey3RBtBgDz1Tery9Y
  create mode 100644 tests/test-skippy-task-pool.cpp
 
 diff --git a/include/skippy/common.h b/include/skippy/common.h
-index b16229b1b78c2df981ca9870f6e4c7357b885af9..557ba51694839de1611ef2b33a7cce90437e8b84 100644
+index 055c5beb3da9a8e5775cb2dad8052f77bafbc585..8f909289e5c7482b6a319e82183fb2ea8a39c963 100644
 --- a/include/skippy/common.h
 +++ b/include/skippy/common.h
 @@ -46,7 +46,7 @@ extern "C" {
@@ -57,10 +57,10 @@ index b16229b1b78c2df981ca9870f6e4c7357b885af9..557ba51694839de1611ef2b33a7cce90
  #if defined(_MSC_VER)
  #define SKIPPY_DEPRECATED(message) __declspec(deprecated(message))
 diff --git a/include/skippy/runtime.h b/include/skippy/runtime.h
-index 31ce347ea8fda1aec0c350c5d92341968ccfcb85..58b157319bd5fba131d5212bde7cc5810e4213ac 100644
+index 9b0d6d8ac7aa7e498619df4faea0a348e911ecc7..4570833575abdd40711a7584fd237bc8d6707aeb 100644
 --- a/include/skippy/runtime.h
 +++ b/include/skippy/runtime.h
-@@ -111,6 +111,9 @@ struct skippy_runtime_config {
+@@ -236,6 +236,9 @@ struct skippy_runtime_config {
      /** @brief Whether attention reads a unified pool through per-owner row lists. AUTO and TRUE use row lists wherever the backend supports them; FALSE keeps ordinary attention over the whole pool, to measure one against the other. */
      int32_t kv_row_attention;
  
@@ -71,10 +71,10 @@ index 31ce347ea8fda1aec0c350c5d92341968ccfcb85..58b157319bd5fba131d5212bde7cc581
      // config.
      /** @brief Whether the backend offloads host tensor operations to device (mirrors upstream `op_offload`). SKIPPY_TRISTATE_AUTO preserves llama.cpp's derived default (enabled); FALSE/TRUE force the value. */
 diff --git a/src/CMakeLists.txt b/src/CMakeLists.txt
-index 30f97624d5bfdc7e66f90af9cdd9440ff091230d..bdc0e055405a98a6aeb01e3d0004959e9f7ee7f3 100644
+index bbd54c37326dcbb3e3084a012c93c3e671749fcb..71c38fdaeaa948a384019c6ec44d04ab08e9a08d 100644
 --- a/src/CMakeLists.txt
 +++ b/src/CMakeLists.txt
-@@ -82,6 +82,8 @@ add_library(llama
+@@ -85,6 +85,8 @@ add_library(llama
              ../common/llguidance.cpp
              skippy/sampling.cpp
              skippy/batch_sampling.cpp
@@ -397,10 +397,10 @@ index 0000000000000000000000000000000000000000..e33523ea799a63f4278b88af650d5c9b
 +    std::vector<std::thread> threads; // grown by run() under `turn`
 +};
 diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
-index 4189d102dead13cc2a14bf48e8d76d67ae1dc9ba..18134816d471fad63570f3140ebeeb952065a0b3 100644
+index 1cd9394b766837ac8a857bd2ea4ded199aba6b18..41c5214da39207e4748eea05bd5a68b058008d19 100644
 --- a/tests/CMakeLists.txt
 +++ b/tests/CMakeLists.txt
-@@ -195,6 +195,8 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
+@@ -194,6 +194,8 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
      llama_build_and_test(test-skippy-kv-cells-contiguous.cpp)
      llama_build_and_test(test-skippy-kv-rows-aligned.cpp)
      llama_build_and_test(test-skippy-kv-place-together.cpp)
@@ -586,3 +586,6 @@ index 0000000000000000000000000000000000000000..e9b9284e0ab5b403f5dee0e2fb19920b
 +    }
 +    return failures == 0 ? 0 : 1;
 +}
+-- 
+2.54.0 (Apple Git-157)
+

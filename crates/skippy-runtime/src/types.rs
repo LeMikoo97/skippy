@@ -64,6 +64,18 @@ impl MemoryCacheCapabilities {
     }
 }
 
+impl From<skippy::MemoryCacheCapabilities> for MemoryCacheCapabilities {
+    fn from(caps: skippy::MemoryCacheCapabilities) -> Self {
+        Self {
+            resident: caps.resident,
+            resident_checkpoint: caps.resident_checkpoint,
+            resident_attention: caps.resident_attention,
+            kv_recurrent: caps.kv_recurrent,
+            full_state: caps.full_state,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LoadedModelCapability {
     pub state_kind: ModelStateKind,
@@ -399,9 +411,48 @@ impl RuntimeKvPageComponentDesc {
             flags: self.flags,
         }
     }
+
+    pub(crate) fn as_skippy(self) -> skippy::KvPageComponentDesc {
+        skippy::KvPageComponentDesc {
+            version: self.version,
+            role: self.role,
+            token_start: self.token_start,
+            token_count: self.token_count,
+            layer_count: self.layer_count,
+            k_type: self.k_type,
+            v_type: self.v_type,
+            k_row_bytes: self.k_row_bytes,
+            v_row_bytes: self.v_row_bytes,
+            v_element_bytes: self.v_element_bytes,
+            k_idx_row_bytes: self.k_idx_row_bytes,
+            payload_offset: self.payload_offset,
+            payload_bytes: self.payload_bytes,
+            flags: self.flags,
+        }
+    }
 }
 impl From<RawKvPageComponentDesc> for RuntimeKvPageComponentDesc {
     fn from(raw: RawKvPageComponentDesc) -> Self {
+        Self {
+            version: raw.version,
+            role: raw.role,
+            token_start: raw.token_start,
+            token_count: raw.token_count,
+            layer_count: raw.layer_count,
+            k_type: raw.k_type,
+            v_type: raw.v_type,
+            k_row_bytes: raw.k_row_bytes,
+            v_row_bytes: raw.v_row_bytes,
+            v_element_bytes: raw.v_element_bytes,
+            k_idx_row_bytes: raw.k_idx_row_bytes,
+            payload_offset: raw.payload_offset,
+            payload_bytes: raw.payload_bytes,
+            flags: raw.flags,
+        }
+    }
+}
+impl From<skippy::KvPageComponentDesc> for RuntimeKvPageComponentDesc {
+    fn from(raw: skippy::KvPageComponentDesc) -> Self {
         Self {
             version: raw.version,
             role: raw.role,
@@ -451,7 +502,7 @@ impl RuntimeKvPageDesc {
     /// reuses rows that fall out of the window as the sequence grows, so its
     /// rows below a position do not stay resident.
     pub fn has_sliding_window_component(&self) -> bool {
-        self.codec == skippy_ffi::KV_PAGE_CODEC_ISWA_COMPOSITE_V1
+        self.codec == skippy::KV_PAGE_CODEC_ISWA_COMPOSITE_V1
     }
 
     pub fn validate_payload(&self, payload_len: usize) -> Result<()> {
@@ -459,20 +510,20 @@ impl RuntimeKvPageDesc {
         if self.payload_bytes != payload_len {
             return Err(anyhow!("KV page payload length does not match descriptor"));
         }
-        let has_k_idx_flag = self.flags & skippy_ffi::KV_PAGE_FLAG_HAS_K_IDX;
+        let has_k_idx_flag = self.flags & skippy::KV_PAGE_FLAG_HAS_K_IDX;
         if (self.k_idx_row_bytes > 0) != (has_k_idx_flag != 0) {
             return Err(anyhow!(
                 "KV page k_idx flag does not match its indexer row size"
             ));
         }
         match self.codec {
-            0 | skippy_ffi::KV_PAGE_CODEC_SINGLE_V1 if self.component_count == 0 => Ok(()),
-            skippy_ffi::KV_PAGE_CODEC_ISWA_COMPOSITE_V1
+            0 | skippy::KV_PAGE_CODEC_SINGLE_V1 if self.component_count == 0 => Ok(()),
+            skippy::KV_PAGE_CODEC_ISWA_COMPOSITE_V1
                 if self.version == 2 && self.component_count == 2 =>
             {
                 let [base, swa] = *self.components;
-                let base_k_idx_flag = base.flags & skippy_ffi::KV_PAGE_FLAG_HAS_K_IDX;
-                let swa_k_idx_flag = swa.flags & skippy_ffi::KV_PAGE_FLAG_HAS_K_IDX;
+                let base_k_idx_flag = base.flags & skippy::KV_PAGE_FLAG_HAS_K_IDX;
+                let swa_k_idx_flag = swa.flags & skippy::KV_PAGE_FLAG_HAS_K_IDX;
                 if base.version != 1
                     || base.role != 1
                     || base.payload_offset != 0
@@ -518,6 +569,55 @@ impl RuntimeKvPageDesc {
                 .components
                 .as_ref()
                 .map(RuntimeKvPageComponentDesc::as_raw),
+        }
+    }
+
+    pub(crate) fn as_skippy(&self) -> skippy::KvPageDesc {
+        skippy::KvPageDesc {
+            version: self.version,
+            layer_start: self.layer_start,
+            layer_end: self.layer_end,
+            token_start: self.token_start,
+            token_count: self.token_count,
+            layer_count: self.layer_count,
+            k_type: self.k_type,
+            v_type: self.v_type,
+            k_row_bytes: self.k_row_bytes,
+            v_row_bytes: self.v_row_bytes,
+            v_element_bytes: self.v_element_bytes,
+            k_idx_row_bytes: self.k_idx_row_bytes,
+            payload_bytes: self.payload_bytes,
+            flags: self.flags,
+            codec: self.codec,
+            component_count: self.component_count,
+            components: self
+                .components
+                .as_ref()
+                .map(RuntimeKvPageComponentDesc::as_skippy),
+        }
+    }
+}
+
+impl From<skippy::KvPageDesc> for RuntimeKvPageDesc {
+    fn from(raw: skippy::KvPageDesc) -> Self {
+        Self {
+            version: raw.version,
+            layer_start: raw.layer_start,
+            layer_end: raw.layer_end,
+            token_start: raw.token_start,
+            token_count: raw.token_count,
+            layer_count: raw.layer_count,
+            k_type: raw.k_type,
+            v_type: raw.v_type,
+            k_row_bytes: raw.k_row_bytes,
+            v_row_bytes: raw.v_row_bytes,
+            v_element_bytes: raw.v_element_bytes,
+            k_idx_row_bytes: raw.k_idx_row_bytes,
+            payload_bytes: raw.payload_bytes,
+            flags: raw.flags,
+            codec: raw.codec,
+            component_count: raw.component_count,
+            components: Box::new(raw.components.map(Into::into)),
         }
     }
 }

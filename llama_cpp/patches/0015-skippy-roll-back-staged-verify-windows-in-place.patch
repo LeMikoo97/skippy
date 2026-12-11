@@ -1,4 +1,4 @@
-From 8c7ef189a2ae4a59d715f0e62ab6f3caa714f792 Mon Sep 17 00:00:00 2001
+From 8e3e9b759b57684578ecce3b3151f494e9bcfdb2 Mon Sep 17 00:00:00 2001
 From: Daniel Winter <danielwinterw@gmail.com>
 Date: Thu, 29 Oct 2026 21:32:31 +1100
 Subject: [PATCH] skippy: roll back staged verify windows in place
@@ -59,13 +59,13 @@ rewind must be refused as unsupported.
  src/skippy/runtime_support.h                  |   7 +
  src/skippy/runtime_types.h                    |  17 +
  src/skippy/session.cpp                        |  13 +-
- src/skippy/state.cpp                          |  65 ++-
+ src/skippy/state.cpp                          |  59 ++-
  src/skippy/tests/sampling_history.cpp         |  49 +++
  src/skippy/tests/verify_rollback.cpp          | 392 ++++++++++++++++++
  src/skippy/verify_window.cpp                  | 229 ++++++++++
  src/skippy/verify_window.h                    |  38 ++
  ...st-skippy-verify-checkpoint-retirement.cpp |   9 +
- 16 files changed, 953 insertions(+), 79 deletions(-)
+ 16 files changed, 950 insertions(+), 76 deletions(-)
  create mode 100644 src/skippy/tests/verify_rollback.cpp
  create mode 100644 src/skippy/verify_window.cpp
  create mode 100644 src/skippy/verify_window.h
@@ -84,10 +84,10 @@ index 7be9bc3045c905258e567475fb9a985c4b4f13ff..fc539d7a6de4902efb4f7ec2a5daf9f9
  #if defined(_MSC_VER)
  #define SKIPPY_DEPRECATED(message) __declspec(deprecated(message))
 diff --git a/include/skippy/state.h b/include/skippy/state.h
-index 1cfaaa5c69329eb0d21307c72cb7629267002be3..e8d0874a1bf45a002f86c2459af75a426efcc05e 100644
+index 311e259d52fde45ca4d5ed889248d13388922ddd..e6631fdf5d1bc63f4c103414b8dd36686a880e26 100644
 --- a/include/skippy/state.h
 +++ b/include/skippy/state.h
-@@ -173,6 +173,21 @@ LLAMA_API enum skippy_status skippy_retire_verify_checkpoint(
+@@ -106,6 +106,21 @@ LLAMA_API enum skippy_status skippy_retire_verify_checkpoint(
          uint64_t token_count,
          struct skippy_error ** out_error);
  
@@ -106,14 +106,14 @@ index 1cfaaa5c69329eb0d21307c72cb7629267002be3..e8d0874a1bf45a002f86c2459af75a42
 +        uint64_t * out_checkpointed,
 +        struct skippy_error ** out_error);
 +
- /** @brief Exports a token/layer KV page with an explicit layout descriptor. */
- LLAMA_API enum skippy_status skippy_export_kv_page(
+ /** @brief Saves a session prefix into a resident cache sequence. */
+ LLAMA_API enum skippy_status skippy_session_save_prefix(
          struct skippy_session * session,
 diff --git a/src/CMakeLists.txt b/src/CMakeLists.txt
-index d002a5b610ab6e525f5324ddf1cf9a7a29933d66..25bf006c7c3e679bb035f82c0a95c81c504962a5 100644
+index 8a32f1ea56976f18b798c800fbb4d3b746af9829..d11c40a907236d2b15c7dd690ab1f04d5676136e 100644
 --- a/src/CMakeLists.txt
 +++ b/src/CMakeLists.txt
-@@ -61,6 +61,7 @@ add_library(llama
+@@ -63,6 +63,7 @@ add_library(llama
              skippy/model_source.cpp
              skippy/session.cpp
              skippy/verification.cpp
@@ -121,7 +121,7 @@ index d002a5b610ab6e525f5324ddf1cf9a7a29933d66..25bf006c7c3e679bb035f82c0a95c81c
              skippy/abi.cpp
              skippy/block_boundaries.cpp
              skippy/glm_dsa.cpp
-@@ -411,6 +412,26 @@ if (LLAMA_STAGE_BUILD_TESTS)
+@@ -413,6 +414,26 @@ if (LLAMA_STAGE_BUILD_TESTS)
      set_tests_properties(skippy_generate_gemma_fixture PROPERTIES
          FIXTURES_SETUP skippy-model-loader-fixtures)
  
@@ -580,37 +580,10 @@ index dcf79ab8ae446b08c9ac4574fe8aa7003903ed7d..9dd478e19a73797c6a2c71c8d28fb7eb
              LLAMA_RUNTIME_EVENT_KIND_KV_PRESSURE_CLEARED,
              static_cast<uint64_t>(session->seq_id),
 diff --git a/src/skippy/state.cpp b/src/skippy/state.cpp
-index ac408d1a35c3a7a014c3fca5ed1f242fdcdfae00..f063e18f337157d50cb10a92571e2fe62b0dde90 100644
+index 1509978e011821c396485d6e1a9553b640a7e1fa..cddd4a645f880b3a937ea7c4ddcd3ab757db216f 100644
 --- a/src/skippy/state.cpp
 +++ b/src/skippy/state.cpp
-@@ -71,7 +71,7 @@ static void skippy_update_session_state_after_import(
-         session->token_history.resize(static_cast<size_t>(session->n_past));
-     }
-     skippy_mtp_clear_session_state(session);
--    session->verify_checkpoints.clear();
-+    skippy_clear_verify_windows(session);
- }
- 
- static enum skippy_status skippy_imported_session_position(
-@@ -643,7 +643,7 @@ enum skippy_status skippy_import_kv_page(
-     }
-     session->n_past = std::max<int32_t>(session->n_past, static_cast<int32_t>(std::min<uint64_t>(desc->token_start + desc->token_count, std::numeric_limits<int32_t>::max())));
-     skippy_mtp_clear_session_state(session);
--    session->verify_checkpoints.clear();
-+    skippy_clear_verify_windows(session);
-     session->ctx->synchronize();
-     return skippy_success(out_error);
- }
-@@ -739,7 +739,7 @@ enum skippy_status skippy_import_cachegen_kv_page_v1(struct skippy_session *
-                                         static_cast<int32_t>(std::min<uint64_t>(desc->token_start + desc->token_count,
-                                                                                 std::numeric_limits<int32_t>::max())));
-     skippy_mtp_clear_session_state(session);
--    session->verify_checkpoints.clear();
-+    skippy_clear_verify_windows(session);
-     session->ctx->synchronize();
-     return skippy_success(out_error);
- }
-@@ -756,17 +756,28 @@ enum skippy_status skippy_retire_verify_checkpoint(
+@@ -34,17 +34,28 @@ enum skippy_status skippy_retire_verify_checkpoint(
      if (!skippy_memory_needs_verify_checkpoint(session->ctx->get_memory())) {
          return skippy_success(out_error);
      }
@@ -647,7 +620,7 @@ index ac408d1a35c3a7a014c3fca5ed1f242fdcdfae00..f063e18f337157d50cb10a92571e2fe6
  }
  
  enum skippy_status skippy_trim_session(
-@@ -796,6 +807,25 @@ enum skippy_status skippy_trim_session(
+@@ -74,6 +85,25 @@ enum skippy_status skippy_trim_session(
          skippy_set_error(out_error, SKIPPY_STATUS_RUNTIME_ERROR, "runtime memory is unavailable");
          return SKIPPY_STATUS_RUNTIME_ERROR;
      }
@@ -673,7 +646,7 @@ index ac408d1a35c3a7a014c3fca5ed1f242fdcdfae00..f063e18f337157d50cb10a92571e2fe6
      bool restored_verify_prefix = false;
      enum skippy_status status = skippy_restore_verify_prefix(
              session,
-@@ -833,8 +863,13 @@ enum skippy_status skippy_trim_session(
+@@ -111,8 +141,13 @@ enum skippy_status skippy_trim_session(
                  return SKIPPY_STATUS_RUNTIME_ERROR;
              }
          } else if (dynamic_cast<llama_memory_recurrent *>(memory) == nullptr) {
@@ -689,7 +662,7 @@ index ac408d1a35c3a7a014c3fca5ed1f242fdcdfae00..f063e18f337157d50cb10a92571e2fe6
          }
      }
      session->n_past = static_cast<int32_t>(token_count);
-@@ -847,7 +882,7 @@ enum skippy_status skippy_trim_session(
+@@ -125,7 +160,7 @@ enum skippy_status skippy_trim_session(
          skippy_clear_chat_sampling(session);
      }
      skippy_mtp_trim_session_state(session, static_cast<llama_pos>(token_count));
@@ -698,7 +671,7 @@ index ac408d1a35c3a7a014c3fca5ed1f242fdcdfae00..f063e18f337157d50cb10a92571e2fe6
      session->ctx->synchronize();
  
      return skippy_success(out_error);
-@@ -1001,7 +1036,7 @@ enum skippy_status skippy_session_restore_prefix(
+@@ -279,7 +314,7 @@ enum skippy_status skippy_session_restore_prefix(
          session->token_history.assign(token_ids, token_ids + token_count);
      }
      skippy_mtp_clear_session_state(session);
@@ -708,10 +681,10 @@ index ac408d1a35c3a7a014c3fca5ed1f242fdcdfae00..f063e18f337157d50cb10a92571e2fe6
  }
  
 diff --git a/src/skippy/tests/sampling_history.cpp b/src/skippy/tests/sampling_history.cpp
-index 5ae8e15b4b0bf31f2cd3b15ce96ac8a6a8463de1..0c81c9d473c504fe540c0b1a2b79ef1f9aa54443 100644
+index 2047848ad355316c9f1f46c5eadf0e2658392546..8e249ee574ffd55606db05d7c30e926ec6731f9b 100644
 --- a/src/skippy/tests/sampling_history.cpp
 +++ b/src/skippy/tests/sampling_history.cpp
-@@ -3,6 +3,7 @@
+@@ -4,6 +4,7 @@
  #include "../sampling_internal.h"
  #include "../sampling_argmax.h"
  #include "../runtime_support.h"
@@ -719,7 +692,7 @@ index 5ae8e15b4b0bf31f2cd3b15ce96ac8a6a8463de1..0c81c9d473c504fe540c0b1a2b79ef1f
  #include "llama-model.h"
  #include "../../../common/sampling.h"
  
-@@ -266,6 +267,53 @@ void verify_restore_keeps_sampler(skippy_model * model) {
+@@ -271,6 +272,53 @@ void verify_restore_keeps_sampler(skippy_model * model) {
      release(session);
  }
  
@@ -773,7 +746,7 @@ index 5ae8e15b4b0bf31f2cd3b15ce96ac8a6a8463de1..0c81c9d473c504fe540c0b1a2b79ef1f
  void penalty_restore(skippy_model * model, bool full) {
      auto sampling = sampling_config();
      sampling.penalty_last_n = 512;
-@@ -617,6 +665,7 @@ int main(int argc, char ** argv) {
+@@ -621,6 +669,7 @@ int main(int argc, char ** argv) {
              if (require_recurrent) {
                  // Only recurrent memory restores verify windows from a checkpoint.
                  verify_restore_keeps_sampler(model);

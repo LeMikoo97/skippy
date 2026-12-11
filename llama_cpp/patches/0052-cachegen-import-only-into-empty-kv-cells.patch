@@ -1,4 +1,4 @@
-From 8fbe327ac904d92b05431443e967aa6349f6bbae Mon Sep 17 00:00:00 2001
+From 483d8cb38f9a604df395b47eab39f169339433f8 Mon Sep 17 00:00:00 2001
 From: Skippy CI <ci@skippy.local>
 Date: Wed, 25 Nov 2026 07:49:52 +1100
 Subject: [PATCH] cachegen: import only into empty KV cells
@@ -6,11 +6,11 @@ Subject: [PATCH] cachegen: import only into empty KV cells
 ---
  src/llama-kv-cache.cpp                |  8 +++---
  src/llama-kv-cache.h                  |  2 +-
- tests/test-skippy-cachegen-import.cpp | 37 ++++++++++++++++++++++++---
- 3 files changed, 40 insertions(+), 7 deletions(-)
+ tests/test-skippy-cachegen-import.cpp | 36 ++++++++++++++++++++++++---
+ 3 files changed, 39 insertions(+), 7 deletions(-)
 
 diff --git a/src/llama-kv-cache.cpp b/src/llama-kv-cache.cpp
-index e4ea262935b2f644aea7c79afd1646f205cb31d6..e86784f5ac618bfc895c919118bf01ad412d2dd2 100644
+index 8585790de603a172d319c7ff2abe493949e2781a..52a2b1f5d7d7bbf6479741b7dc64d093eb502094 100644
 --- a/src/llama-kv-cache.cpp
 +++ b/src/llama-kv-cache.cpp
 @@ -1298,7 +1298,7 @@ std::vector<uint32_t> llama_kv_cache::find_chunked_cells(
@@ -43,7 +43,7 @@ index e4ea262935b2f644aea7c79afd1646f205cb31d6..e86784f5ac618bfc895c919118bf01ad
          error = "failed to allocate KV cache cells for CacheGen page";
          return false;
 diff --git a/src/llama-kv-cache.h b/src/llama-kv-cache.h
-index 1343a605fd045875eafcba8e032ecc06836252ed..52c06ffa44be8c62c2eab7b3671006d33a0702b6 100644
+index 4ab8ca7a9ebb8bd2ed0caf69d5cb3f77b2c663bd..41bf50a35f7e8a5e9dfaf3d80db1668bd4a9129f 100644
 --- a/src/llama-kv-cache.h
 +++ b/src/llama-kv-cache.h
 @@ -274,7 +274,7 @@ public:
@@ -56,7 +56,7 @@ index 1343a605fd045875eafcba8e032ecc06836252ed..52c06ffa44be8c62c2eab7b3671006d3
      // cells a sequence claims at a time in the unified pool; a multiple of the
      // row-attention kernels' 32-row block
 diff --git a/tests/test-skippy-cachegen-import.cpp b/tests/test-skippy-cachegen-import.cpp
-index 43cc3f7d6b6c06ffda668a68544d7585db66b32c..f0d28e15c1f714cc9e772a8a53de24071ce49be6 100644
+index 7ef9d60b8ed64eda2c50fbc2f517c168755ea529..c96c3048a9ece7afccd43616d45b522c077c95e0 100644
 --- a/tests/test-skippy-cachegen-import.cpp
 +++ b/tests/test-skippy-cachegen-import.cpp
 @@ -121,7 +121,7 @@ llama_hparams make_hparams(bool mla) {
@@ -79,11 +79,10 @@ index 43cc3f7d6b6c06ffda668a68544d7585db66b32c..f0d28e15c1f714cc9e772a8a53de2407
              nullptr,
              [](int32_t il) { return il == 0; },
              {},
-@@ -181,6 +181,34 @@ bool populate(llama_kv_cache & kv, uint32_t n_tokens) {
+@@ -181,6 +181,33 @@ bool populate(llama_kv_cache & kv, uint32_t n_tokens) {
      return kv.seq_pos_min(0) == 0 && kv.seq_pos_max(0) == static_cast<llama_pos>(n_tokens) - 1;
  }
  
-+
 +// A CacheGen decoder can fail after allocation. Only empty cells are safe:
 +// an SWA-reusable cell still belongs to another sequence until overwritten.
 +bool cachegen_slots_preserve_other_sequences(const llama_model & model) {
@@ -111,10 +110,10 @@ index 43cc3f7d6b6c06ffda668a68544d7585db66b32c..f0d28e15c1f714cc9e772a8a53de2407
 +            kv->seq_pos_min(0) == 1 && kv->seq_pos_max(0) == kv_capacity - 1;
 +}
 +
- bool export_page(llama_kv_cache & kv, uint32_t tokens, skippy_kv_page_desc & desc,
+ bool export_page(llama_kv_cache & kv, uint32_t tokens, llama_kv_page_desc & desc,
          std::vector<uint8_t> & payload, std::string & error) {
      size_t bytes = 0;
-@@ -224,6 +252,9 @@ int main() {
+@@ -224,6 +251,9 @@ int main() {
          return fail("failed to create test model");
      }
  
@@ -124,3 +123,6 @@ index 43cc3f7d6b6c06ffda668a68544d7585db66b32c..f0d28e15c1f714cc9e772a8a53de2407
      const llama_hparams mla_hparams = make_hparams(true);
      std::unique_ptr<llama_kv_cache> mla_kv = make_cache(*model, mla_hparams);
      if (!populate(*mla_kv, page_token_count)) {
+-- 
+2.54.0 (Apple Git-157)
+

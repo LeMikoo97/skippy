@@ -1,4 +1,4 @@
-From 7c796d3e68639eff9d8b8f288233dcf32a603413 Mon Sep 17 00:00:00 2001
+From 225bd0298a647e397975c560f95e88fb1b817026 Mon Sep 17 00:00:00 2001
 From: Jared Wyles <jared.wyles@gmail.com>
 Date: Sun, 8 Nov 2026 12:17:27 +1100
 Subject: [PATCH] llama, ggml-metal: start every row-list run on an attention
@@ -91,7 +91,7 @@ index adfe8d816940266332789bdd9e25aa11f8d780bf..f61b0b919a879b5f1a49d6e77fef3e74
                      const int first = rows_list[ic];
                      const int last  = rows_list[ic + C - 1];
 diff --git a/src/llama-kv-cache.cpp b/src/llama-kv-cache.cpp
-index fea9e839c997fe2af3ec8de6b98851ed0d59a93b..38215348adae1acaf466db01fd0ef68e35a237ca 100644
+index f571a8f00a7e749540e325fe31e0ff454254e40b..2c6c21c03f85f03b637072929d473be1b28eb2a6 100644
 --- a/src/llama-kv-cache.cpp
 +++ b/src/llama-kv-cache.cpp
 @@ -2696,6 +2696,22 @@ uint32_t llama_kv_cache::get_n_kv_rows(const llama_ubatch & ubatch) const {
@@ -132,7 +132,7 @@ index fea9e839c997fe2af3ec8de6b98851ed0d59a93b..38215348adae1acaf466db01fd0ef68e
      }
  
 diff --git a/src/llama-kv-cache.h b/src/llama-kv-cache.h
-index a6da0bf9b2064f5a1d27ec3344b3fcb64a1793d4..631adf9d4b826ed1f0131d10b913bccca72e43ba 100644
+index 3dfa393e0e2f7a154087da7349202c27c8881352..2a61495a500f90b0ddd8687f2d6625b401166560 100644
 --- a/src/llama-kv-cache.h
 +++ b/src/llama-kv-cache.h
 @@ -278,6 +278,9 @@ public:
@@ -252,10 +252,10 @@ index 6b15791a4b42a7ac740be481a328382fe8295d4c..8775a4e6bb52842f4e2e8efd4c8728ae
      // return -1 if the sequence is not present
      llama_pos seq_pos_min(llama_seq_id seq_id) const {
 diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
-index 71349552962c849a6d496de7d6ddbc1cf3ab5a56..26fe9aa16111bcb8d91f7bf0428fbd8a19650a24 100644
+index 8e15a719bc5935b71c989d287c7b9ef112051915..a3263de986a85e10de8188c55677dc69d2158412 100644
 --- a/tests/CMakeLists.txt
 +++ b/tests/CMakeLists.txt
-@@ -193,6 +193,7 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
+@@ -192,6 +192,7 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
      llama_build_and_test(test-skippy-kv-page-export.cpp)
      llama_build_and_test(test-skippy-verify-checkpoint-retirement.cpp)
      llama_build_and_test(test-skippy-kv-cells-contiguous.cpp)
@@ -428,3 +428,6 @@ index 0000000000000000000000000000000000000000..5cc440ab3bd5988faa6e460d224c3b62
 +    std::printf("%s\n", failures ? "FAILED" : "aligned row lists: all checks passed");
 +    return failures != 0;
 +}
+-- 
+2.54.0 (Apple Git-157)
+

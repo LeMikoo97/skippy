@@ -1,4 +1,4 @@
-From 2d043deddf25ff7cb49bad941146c6e9f8172ae9 Mon Sep 17 00:00:00 2001
+From 14a9cec886c76fbce016ed8c4b35e39dbcb79331 Mon Sep 17 00:00:00 2001
 From: Skippy CI <ci@skippy.local>
 Date: Fri, 20 Nov 2026 08:08:55 +1100
 Subject: [PATCH] test-skippy: admit separate resident capability components
@@ -8,28 +8,28 @@ Subject: [PATCH] test-skippy: admit separate resident capability components
  1 file changed, 11 insertions(+), 7 deletions(-)
 
 diff --git a/tests/test-skippy-kv-page-export.cpp b/tests/test-skippy-kv-page-export.cpp
-index 30c88b49028395dea438ab6697a578463457d1b8..d5e26d9849a985ae6ae29a1c7011bf7ab61ec0a2 100644
+index 29df780fec9fc4594db1706c6e33a75f7e15e620..24102008b37ff79a77ec6fd682adaaa1e12bc436 100644
 --- a/tests/test-skippy-kv-page-export.cpp
 +++ b/tests/test-skippy-kv-page-export.cpp
 @@ -38,12 +38,15 @@ static bool graph_cache_capabilities_cover_complete_state() {
          });
          return skippy_graph_cache_capabilities(result);
      };
--    const uint32_t dense = SKIPPY_MEMORY_CACHE_RESIDENT | SKIPPY_MEMORY_CACHE_KV_RECURRENT |
+-    const uint32_t dense = LLAMA_MEMORY_CACHE_RESIDENT | LLAMA_MEMORY_CACHE_KV_RECURRENT |
 +    // Graph admission constrains exporter completeness. The concrete memory
 +    // adapter decides which resident components the admitted graph can own.
-+    const uint32_t admitted = SKIPPY_MEMORY_CACHE_RESIDENT | SKIPPY_MEMORY_CACHE_RESIDENT_ATTENTION |
-+            SKIPPY_MEMORY_CACHE_RESIDENT_CHECKPOINT | SKIPPY_MEMORY_CACHE_KV_RECURRENT |
-             SKIPPY_MEMORY_CACHE_FULL_STATE;
++    const uint32_t admitted = LLAMA_MEMORY_CACHE_RESIDENT | LLAMA_MEMORY_CACHE_RESIDENT_ATTENTION |
++            LLAMA_MEMORY_CACHE_RESIDENT_CHECKPOINT | LLAMA_MEMORY_CACHE_KV_RECURRENT |
+             LLAMA_MEMORY_CACHE_FULL_STATE;
 -    if (capabilities(skippy_state_kind::kv_key) != dense ||
 -            capabilities(skippy_state_kind::kv_value) != dense ||
--            capabilities(skippy_state_kind::recurrent_conv) != (SKIPPY_MEMORY_CACHE_KV_RECURRENT | SKIPPY_MEMORY_CACHE_FULL_STATE) ||
--            capabilities(skippy_state_kind::recurrent_ssm) != (SKIPPY_MEMORY_CACHE_KV_RECURRENT | SKIPPY_MEMORY_CACHE_FULL_STATE) ||
+-            capabilities(skippy_state_kind::recurrent_conv) != (LLAMA_MEMORY_CACHE_KV_RECURRENT | LLAMA_MEMORY_CACHE_FULL_STATE) ||
+-            capabilities(skippy_state_kind::recurrent_ssm) != (LLAMA_MEMORY_CACHE_KV_RECURRENT | LLAMA_MEMORY_CACHE_FULL_STATE) ||
 +    if (capabilities(skippy_state_kind::kv_key) != admitted ||
 +            capabilities(skippy_state_kind::kv_value) != admitted ||
 +            capabilities(skippy_state_kind::recurrent_conv) != admitted ||
 +            capabilities(skippy_state_kind::recurrent_ssm) != admitted ||
-             capabilities(skippy_state_kind::derived_persistent) != SKIPPY_MEMORY_CACHE_FULL_STATE) {
+             capabilities(skippy_state_kind::derived_persistent) != LLAMA_MEMORY_CACHE_FULL_STATE) {
          return false;
      }
 @@ -66,7 +69,7 @@ static bool graph_cache_capabilities_cover_complete_state() {
@@ -45,9 +45,12 @@ index 30c88b49028395dea438ab6697a578463457d1b8..d5e26d9849a985ae6ae29a1c7011bf7a
              {});
  
      if (skippy_memory_cache_capabilities(&kv) !=
--            (SKIPPY_MEMORY_CACHE_RESIDENT | SKIPPY_MEMORY_CACHE_KV_RECURRENT | SKIPPY_MEMORY_CACHE_FULL_STATE) ||
-+            (SKIPPY_MEMORY_CACHE_RESIDENT | SKIPPY_MEMORY_CACHE_RESIDENT_ATTENTION |
-+             SKIPPY_MEMORY_CACHE_KV_RECURRENT | SKIPPY_MEMORY_CACHE_FULL_STATE) ||
-             skippy_model_memory_cache_capabilities(nullptr) != 0) {
+-            (LLAMA_MEMORY_CACHE_RESIDENT | LLAMA_MEMORY_CACHE_KV_RECURRENT | LLAMA_MEMORY_CACHE_FULL_STATE) ||
++            (LLAMA_MEMORY_CACHE_RESIDENT | LLAMA_MEMORY_CACHE_RESIDENT_ATTENTION |
++             LLAMA_MEMORY_CACHE_KV_RECURRENT | LLAMA_MEMORY_CACHE_FULL_STATE) ||
+             llama_context_memory_cache_capabilities(nullptr) != 0) {
          return 1;
      }
+-- 
+2.54.0 (Apple Git-157)
+

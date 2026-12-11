@@ -1,4 +1,4 @@
-From e5582117953989071908c75e07311cc1d7bd9376 Mon Sep 17 00:00:00 2001
+From 648095b91903f419bf82cf5a3a393eda8795616c Mon Sep 17 00:00:00 2001
 From: Jared Wyles <jared.wyles@gmail.com>
 Date: Sat, 7 Nov 2026 19:12:33 +1100
 Subject: [PATCH] skippy: trace K/V row-list runs
@@ -17,19 +17,19 @@ Claude-Session: https://claude.ai/code/session_01QA3dWey3RBtBgDz1Tery9Y
 ---
  src/CMakeLists.txt           |  1 +
  src/llama-kv-cache.cpp       |  2 ++
+ src/llama-trace.cpp          |  4 ++++
  src/skippy/kv_rows_trace.cpp | 41 ++++++++++++++++++++++++++++++++++++
  src/skippy/kv_rows_trace.h   |  7 ++++++
  src/skippy/trace_scope.h     |  3 +++
- src/llama-trace.cpp          |  4 ++++
  6 files changed, 58 insertions(+)
  create mode 100644 src/skippy/kv_rows_trace.cpp
  create mode 100644 src/skippy/kv_rows_trace.h
 
 diff --git a/src/CMakeLists.txt b/src/CMakeLists.txt
-index e6e0908f3ae43fc082f10621cd580f17250db1e8..30f97624d5bfdc7e66f90af9cdd9440ff091230d 100644
+index e109361d151ccb86b5e0fbe82f4fad5f580191d8..bbd54c37326dcbb3e3084a012c93c3e671749fcb 100644
 --- a/src/CMakeLists.txt
 +++ b/src/CMakeLists.txt
-@@ -64,6 +64,7 @@ add_library(llama
+@@ -67,6 +67,7 @@ add_library(llama
              skippy/abi.cpp
              skippy/block_boundaries.cpp
              llama-trace.cpp
@@ -38,7 +38,7 @@ index e6e0908f3ae43fc082f10621cd580f17250db1e8..30f97624d5bfdc7e66f90af9cdd9440f
              skippy/graph_dependencies.cpp
              skippy/graph_identity.cpp
 diff --git a/src/llama-kv-cache.cpp b/src/llama-kv-cache.cpp
-index da0994238f7aae8591bd9ad1e6098dbeb8a585d1..389b920d860cbfa3717a974ef0730650be001c92 100644
+index dcd17bd8293287fd92a357b3f79da319345c79be..f170d84b242e258dc5ed317f47e32ea9c623ea57 100644
 --- a/src/llama-kv-cache.cpp
 +++ b/src/llama-kv-cache.cpp
 @@ -1,4 +1,5 @@
@@ -55,6 +55,21 @@ index da0994238f7aae8591bd9ad1e6098dbeb8a585d1..389b920d860cbfa3717a974ef0730650
      }
  
      // the mask is left unallocated when the graph only stores K/V without attending
+diff --git a/src/llama-trace.cpp b/src/llama-trace.cpp
+index f8c6b92c33609645c9ace51e9dfa402f6d933553..6c01f6240ddd47642f5dd030012221a1a687906a 100644
+--- a/src/llama-trace.cpp
++++ b/src/llama-trace.cpp
+@@ -91,6 +91,10 @@ uint64_t current_parent() noexcept {
+     return t_current != 0 ? t_current : t_tag;
+ }
+ 
++bool active() noexcept {
++    return g_span_callback.load(std::memory_order_relaxed) != nullptr;
++}
++
+ adopt::adopt(uint64_t parent) noexcept : previous_(t_current) {
+     if (parent != 0) {
+         t_current = parent;
 diff --git a/src/skippy/kv_rows_trace.cpp b/src/skippy/kv_rows_trace.cpp
 new file mode 100644
 index 0000000000000000000000000000000000000000..e5f06b61424c05d1d396932737f36ff1f2dc8df8
@@ -116,7 +131,7 @@ index 0000000000000000000000000000000000000000..537a4f4cd2a742b0268801eb0572c42c
 +// `n_slices` lists of `n_per_slice` cell indices each, -1 where padded.
 +void skippy_trace_kv_rows(const int32_t * data, int64_t n_per_slice, int64_t n_slices);
 diff --git a/src/skippy/trace_scope.h b/src/skippy/trace_scope.h
-index b64d9da37e7f08800fee12329d90e6835b7e7d43..6e6641571bd6d7baa47e824b058b31ac75c1ad3c 100644
+index 5b5b7eb52423c89b97e0f2c1a430a8e973c1b50a..fa863af21fee83b04c0dedf1ab86e21db8aaf69e 100644
 --- a/src/skippy/trace_scope.h
 +++ b/src/skippy/trace_scope.h
 @@ -44,6 +44,9 @@ class scope {
@@ -129,18 +144,6 @@ index b64d9da37e7f08800fee12329d90e6835b7e7d43..6e6641571bd6d7baa47e824b058b31ac
  // While it lives, spans this thread begins nest under `parent`, so work done
  // on another thread's behalf joins that thread's trace.
  class adopt {
-diff --git a/src/llama-trace.cpp b/src/llama-trace.cpp
-index 9aa48e08c0710174796a9bf7c1303810361a833d..29e9047b1efd97cd7087aa8953c5a50aff7661bf 100644
---- a/src/llama-trace.cpp
-+++ b/src/llama-trace.cpp
-@@ -87,6 +87,10 @@ uint64_t current_parent() noexcept {
-     return t_current != 0 ? t_current : t_tag;
- }
- 
-+bool active() noexcept {
-+    return g_span_callback.load(std::memory_order_relaxed) != nullptr;
-+}
-+
- adopt::adopt(uint64_t parent) noexcept : previous_(t_current) {
-     if (parent != 0) {
-         t_current = parent;
+-- 
+2.54.0 (Apple Git-157)
+

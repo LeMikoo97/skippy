@@ -1,4 +1,4 @@
-From b028cd313427b55dc2bb1a846c762cf3ab1398f3 Mon Sep 17 00:00:00 2001
+From ec625ca1c1f74f0055166e590539b55134cf08c8 Mon Sep 17 00:00:00 2001
 From: Daniel Winter <danielwinterw@gmail.com>
 Date: Thu, 22 Oct 2026 17:15:05 +1100
 Subject: [PATCH] skippy: add Whisper speech recognition
@@ -17,10 +17,10 @@ a linker taking only what llama needs would export none of it.
  1 file changed, 37 insertions(+)
 
 diff --git a/src/CMakeLists.txt b/src/CMakeLists.txt
-index 284c1647b0a34467570fa331b9d4274cc5242837..0fbf0eaf98f4d3c40ad8ef47cb7924ebc7f071e8 100644
+index f5c46bc78e7deec742487d35e731ab948adc285a..a0134d84bdb5d30608a5193cab8f3abd409d7e83 100644
 --- a/src/CMakeLists.txt
 +++ b/src/CMakeLists.txt
-@@ -173,6 +173,43 @@ if (LLAMA_LLGUIDANCE)
+@@ -174,6 +174,43 @@ if (LLAMA_LLGUIDANCE)
  endif()
  
  
@@ -64,3 +64,6 @@ index 284c1647b0a34467570fa331b9d4274cc5242837..0fbf0eaf98f4d3c40ad8ef47cb7924eb
  if (LLAMA_STAGE_BUILD_TESTS)
      target_compile_definitions(llama PRIVATE LLAMA_STAGE_BUILD_TESTS)
  
+-- 
+2.54.0 (Apple Git-157)
+

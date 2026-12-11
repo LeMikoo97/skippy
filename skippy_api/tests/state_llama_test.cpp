@@ -174,6 +174,14 @@ TEST(StateLlamaTest, ResidentPrefixWrappersRejectEmptyModelsAndSessions) {
     EXPECT_EQ(skippy::llama::memory_cache_capabilities(empty_model), 0U);
     EXPECT_EQ(skippy::llama::kv_pool_cells(empty_model), 0U);
     EXPECT_EQ(skippy::llama::checkpoint_parts(empty_model), 0U);
+    const auto null_caps = skippy::llama::context_memory_cache_capabilities(nullptr);
+    ASSERT_TRUE(null_caps.has_value());
+    EXPECT_EQ(null_caps->raw_bits(), 0U);
+    EXPECT_EQ(skippy::llama::context_kv_pool_cells(nullptr), 0U);
+    const auto null_parts = skippy::llama::context_checkpoint_parts(nullptr);
+    ASSERT_TRUE(null_parts.has_value());
+    EXPECT_EQ(null_parts->raw_bits(), 0U);
+    expect_invalid(skippy::llama::context_memory_used_attention_cells(nullptr));
 
     const auto seq_id = ResidentCacheSeqId::make(0);
     const auto prefix_len = ResidentPrefixLength::make(4);
@@ -254,6 +262,85 @@ TEST(StateLlamaTest, KvPagesAndSequenceStateRejectInvalidSessionsAndBorrowedArgs
     expect_invalid(skippy::llama::import_llama_sequence_state(nullptr, 0, payload, false));
     expect_invalid(skippy::llama::import_llama_sequence_state(fake_ctx, -1, payload, false));
     expect_invalid(skippy::llama::import_llama_sequence_state(fake_ctx, 0, {}, true));
+
+    const StateRangeSpec bad_range{.layer_start = -1, .layer_end = 1};
+    const KvPageQuerySpec bad_query{
+        .layers = range,
+        .token_start = std::numeric_limits<std::uint64_t>::max(),
+        .token_count = 2,
+    };
+    llama_kv_page_desc llama_page_desc{};
+    llama_page_desc.version = 1;
+    llama_page_desc.layer_start = 0;
+    llama_page_desc.layer_end = 1;
+    llama_page_desc.token_start = 0;
+    llama_page_desc.token_count = 1;
+    llama_page_desc.layer_count = 1;
+    llama_page_desc.payload_bytes = payload.size();
+    llama_page_desc.codec = LLAMA_KV_PAGE_CODEC_ISWA_COMPOSITE_V1;
+    llama_page_desc.component_count = 2;
+    llama_kv_page_desc llama_out_desc{};
+    const std::array<llama_cachegen_record_v1, 1> llama_records{};
+    const auto fresh_pos = SessionPosition::zero();
+    const auto non_fresh_pos = SessionPosition::make(1);
+    ASSERT_TRUE(non_fresh_pos.has_value());
+
+    expect_invalid(skippy::llama::borrowed_state_size(nullptr, SequenceId{0}, range, false));
+    expect_invalid(skippy::llama::borrowed_state_size(fake_ctx, SequenceId{-1}, range, false));
+    expect_invalid(skippy::llama::borrowed_state_size(fake_ctx, SequenceId{0}, bad_range, true));
+    expect_invalid(
+        skippy::llama::borrowed_export_state_into(nullptr, SequenceId{0}, range, false, payload));
+    expect_invalid(
+        skippy::llama::borrowed_export_state_into(fake_ctx, SequenceId{-1}, range, true, payload));
+    expect_invalid(skippy::llama::borrowed_export_state(nullptr, SequenceId{0}, range, false));
+    expect_invalid(skippy::llama::borrowed_export_state(fake_ctx, SequenceId{0}, bad_range, true));
+    expect_invalid(
+        skippy::llama::borrowed_import_state(nullptr, SequenceId{0}, range, payload, false));
+    expect_invalid(
+        skippy::llama::borrowed_import_state(fake_ctx, SequenceId{-1}, range, payload, true));
+    expect_invalid(
+        skippy::llama::borrowed_import_state(fake_ctx, SequenceId{0}, bad_range, payload, false));
+    expect_invalid(skippy::llama::borrowed_import_state(fake_ctx, SequenceId{0}, range, {}, true));
+
+    expect_invalid(skippy::llama::borrowed_recurrent_state_size(nullptr, SequenceId{0}));
+    expect_invalid(skippy::llama::borrowed_recurrent_state_size(fake_ctx, SequenceId{-1}));
+    expect_invalid(
+        skippy::llama::borrowed_export_recurrent_state_into(nullptr, SequenceId{0}, payload));
+    expect_invalid(
+        skippy::llama::borrowed_export_recurrent_state_into(fake_ctx, SequenceId{-1}, payload));
+    expect_invalid(skippy::llama::borrowed_export_recurrent_state(nullptr, SequenceId{0}));
+    expect_invalid(skippy::llama::borrowed_export_recurrent_state(fake_ctx, SequenceId{-1}));
+    expect_invalid(skippy::llama::borrowed_import_recurrent_state(nullptr, SequenceId{0}, payload));
+    expect_invalid(
+        skippy::llama::borrowed_import_recurrent_state(fake_ctx, SequenceId{-1}, payload));
+    EXPECT_TRUE(
+        skippy::llama::borrowed_import_recurrent_state(fake_ctx, SequenceId{0}, {}).has_value());
+
+    expect_invalid(skippy::llama::borrowed_kv_page_layout(nullptr, SequenceId{0}, query));
+    expect_invalid(skippy::llama::borrowed_kv_page_layout(fake_ctx, SequenceId{-1}, query));
+    expect_invalid(skippy::llama::borrowed_kv_page_layout(fake_ctx, SequenceId{0}, bad_query));
+    expect_invalid(skippy::llama::borrowed_export_kv_page_into(nullptr, SequenceId{0}, query,
+                                                               llama_out_desc, payload));
+    expect_invalid(skippy::llama::borrowed_export_kv_page_into(fake_ctx, SequenceId{-1}, query,
+                                                               llama_out_desc, payload));
+    expect_invalid(skippy::llama::borrowed_export_kv_page_into(fake_ctx, SequenceId{0}, bad_query,
+                                                               llama_out_desc, payload));
+    expect_invalid(skippy::llama::borrowed_import_kv_page(nullptr, SequenceId{0}, fresh_pos,
+                                                          llama_page_desc, payload));
+    expect_invalid(skippy::llama::borrowed_import_kv_page(fake_ctx, SequenceId{-1}, fresh_pos,
+                                                          llama_page_desc, payload));
+    expect_invalid(skippy::llama::borrowed_import_kv_page(fake_ctx, SequenceId{0}, fresh_pos,
+                                                          llama_page_desc, {}));
+    expect_invalid(skippy::llama::borrowed_import_kv_page(fake_ctx, SequenceId{0}, *non_fresh_pos,
+                                                          llama_page_desc, payload));
+    expect_invalid(skippy::llama::borrowed_import_cachegen_kv_page(
+        nullptr, SequenceId{0}, fresh_pos, llama_page_desc, llama_records));
+    expect_invalid(skippy::llama::borrowed_import_cachegen_kv_page(
+        fake_ctx, SequenceId{-1}, fresh_pos, llama_page_desc, llama_records));
+    expect_invalid(skippy::llama::borrowed_import_cachegen_kv_page(fake_ctx, SequenceId{0},
+                                                                   fresh_pos, llama_page_desc, {}));
+    expect_invalid(skippy::llama::borrowed_import_cachegen_kv_page(
+        fake_ctx, SequenceId{0}, *non_fresh_pos, llama_page_desc, llama_records));
 }
 
 TEST(StateLlamaTest, VerifyWindowRejectsInvalidSessionsAndBorrowedArgs) {

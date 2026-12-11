@@ -26,6 +26,20 @@ use sys::cxx::UniquePtr;
 
 pub mod events;
 pub mod receipts;
+pub mod state;
+
+pub use state::{
+    CACHEGEN_RECORD_V1_ABI_VERSION, CacheGenRecordKind, CacheGenRecordV1, CheckpointPartMask,
+    KV_PAGE_CODEC_ISWA_COMPOSITE_V1, KV_PAGE_CODEC_SINGLE_V1, KV_PAGE_COMPONENT_BASE, KV_PAGE_COMPONENT_SWA,
+    KV_PAGE_FLAG_CANONICAL_POSITIONS, KV_PAGE_FLAG_HAS_K_IDX, KV_PAGE_FLAG_V_TRANSPOSED, KvPageComponentDesc,
+    KvPageDesc, MemoryCacheCapabilities, StateError, StateErrorKind, borrowed_context_checkpoint_parts,
+    borrowed_context_kv_pool_cells, borrowed_context_memory_cache_capabilities,
+    borrowed_context_memory_used_attention_cells, borrowed_export_kv_page, borrowed_export_kv_page_into,
+    borrowed_export_recurrent_state, borrowed_export_recurrent_state_into, borrowed_export_state,
+    borrowed_export_state_into, borrowed_import_cachegen_kv_page, borrowed_import_kv_page,
+    borrowed_import_recurrent_state, borrowed_import_state, borrowed_kv_page_layout, borrowed_recurrent_state_size,
+    borrowed_state_size,
+};
 
 /// A vocabulary token id; layout-compatible with llama's `int32_t`.
 #[repr(transparent)]

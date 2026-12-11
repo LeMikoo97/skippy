@@ -868,26 +868,6 @@ unsafe extern "C" {
         out_error: *mut *mut skippy_error,
     ) -> skippy_status;
 }
-#[repr(u32)]
-#[doc = " @brief Complete cache representations supported by the loaded memory adapters."]
-#[derive(Debug, Copy, Clone, Hash, PartialEq, Eq)]
-pub enum skippy_memory_cache_capability {
-    Resident = 1,
-    KvRecurrent = 2,
-    FullState = 4,
-    #[doc = " Resident prefixes restore only their exact saved recurrent checkpoint boundary."]
-    ResidentCheckpoint = 8,
-    #[doc = " Complete resident prefixes contain attention cells in addition to any recurrent state."]
-    ResidentAttention = 16,
-}
-unsafe extern "C" {
-    #[doc = " @brief Returns complete cache representations admitted by the built graph and loaded memory.\n Graph state effects restrict the loaded memory adapters' complete export capabilities.\n Full-state serialization is admitted explicitly too. Zero means no complete\n cache representation is available; callers cannot supply capability labels."]
-    pub fn skippy_model_memory_cache_capabilities(model: *const skippy_model) -> u32;
-}
-unsafe extern "C" {
-    #[doc = " @brief Cells in the model's KV pool, the capacity admission shares among its lanes; 0 before a context exists."]
-    pub fn skippy_model_kv_pool_cells(model: *const skippy_model) -> u32;
-}
 unsafe extern "C" {
     #[doc = " @brief Keeps freed recurrent checkpoint buffers for later saves, up to `max_bytes`, and allocates all of them now.\n\n Without recurrent memory there are no checkpoint buffers and this reserves nothing.\n `out_reserved_bytes` receives the bytes of the buffers then held for reuse."]
     pub fn skippy_model_reserve_resident_checkpoints(
@@ -985,71 +965,6 @@ pub struct skippy_kv_page_desc {
     pub component_count: u32,
     pub components: [skippy_kv_page_component_desc; 2usize],
 }
-unsafe extern "C" {
-    #[doc = " @brief Exports the selected layer-range state for staged transfer."]
-    pub fn skippy_export_state(
-        session: *mut skippy_session,
-        layer_start: i32,
-        layer_end: i32,
-        output: *mut ::std::os::raw::c_void,
-        output_capacity: usize,
-        out_bytes: *mut usize,
-        out_error: *mut *mut skippy_error,
-    ) -> skippy_status;
-}
-unsafe extern "C" {
-    #[doc = " @brief Imports a layer-range state payload into a session."]
-    pub fn skippy_import_state(
-        session: *mut skippy_session,
-        layer_start: i32,
-        layer_end: i32,
-        input: *const ::std::os::raw::c_void,
-        input_bytes: usize,
-        out_error: *mut *mut skippy_error,
-    ) -> skippy_status;
-}
-unsafe extern "C" {
-    #[doc = " @brief Exports full KV state for the selected layer range."]
-    pub fn skippy_export_full_state(
-        session: *mut skippy_session,
-        layer_start: i32,
-        layer_end: i32,
-        output: *mut ::std::os::raw::c_void,
-        output_capacity: usize,
-        out_bytes: *mut usize,
-        out_error: *mut *mut skippy_error,
-    ) -> skippy_status;
-}
-unsafe extern "C" {
-    #[doc = " @brief Exports the session's recurrent state alone, without its attention cells.\n It checkpoints a stage by itself only when skippy_model_checkpoint_parts\n names no KV page part; skippy_export_full_state exports the whole sequence."]
-    pub fn skippy_export_recurrent_state(
-        session: *mut skippy_session,
-        output: *mut ::std::os::raw::c_void,
-        output_capacity: usize,
-        out_bytes: *mut usize,
-        out_error: *mut *mut skippy_error,
-    ) -> skippy_status;
-}
-unsafe extern "C" {
-    #[doc = " @brief Imports full KV state for the selected layer range."]
-    pub fn skippy_import_full_state(
-        session: *mut skippy_session,
-        layer_start: i32,
-        layer_end: i32,
-        input: *const ::std::os::raw::c_void,
-        input_bytes: usize,
-        out_error: *mut *mut skippy_error,
-    ) -> skippy_status;
-}
-unsafe extern "C" {
-    #[doc = " @brief Imports recurrent state after the attention cells it continues from.\n When the stage holds attention layers, the session's attention cells must\n already end where the state does: import the KV page first. A state that\n ends elsewhere is refused, and the sequence is left empty."]
-    pub fn skippy_import_recurrent_state(
-        session: *mut skippy_session,
-        input: *const ::std::os::raw::c_void,
-        input_bytes: usize,
-        out_error: *mut *mut skippy_error,
-    ) -> skippy_status;
-}
 #[repr(u32)]
 #[doc = " @brief The parts of a stage checkpoint."]
 #[derive(Debug, Copy, Clone, Hash, PartialEq, Eq)]
@@ -1057,11 +972,7 @@ pub enum skippy_checkpoint_part {
     KvPage = 1,
     Recurrent = 2,
 }
-unsafe extern "C" {
-    #[doc = " @brief Returns the skippy_checkpoint_part bits a checkpoint of this stage carries.\n The parts follow the stage's layers rather than its model family: a hybrid\n model's stage holding no attention layers is checkpointed by its recurrent\n state alone. Zero means only full state checkpoints the stage."]
-    pub fn skippy_model_checkpoint_parts(model: *const skippy_model) -> u32;
-}
-#[doc = " @brief One stage checkpoint, in the parts skippy_model_checkpoint_parts names."]
+#[doc = " @brief One stage checkpoint, in the parts `llama_context_checkpoint_parts` names."]
 #[repr(C)]
 #[derive(Debug, Copy, Clone, PartialEq)]
 pub struct skippy_checkpoint_view {
@@ -1069,7 +980,7 @@ pub struct skippy_checkpoint_view {
     pub page: *const skippy_kv_page_desc,
     pub page_payload: *const ::std::os::raw::c_void,
     pub page_payload_bytes: usize,
-    #[doc = " skippy_export_recurrent_state's bytes, or none when the checkpoint has no recurrent part."]
+    #[doc = " Recurrent checkpoint bytes, or none when the checkpoint has no recurrent part."]
     pub recurrent: *const ::std::os::raw::c_void,
     pub recurrent_bytes: usize,
     #[doc = " The position the checkpoint resumes from."]
@@ -1108,41 +1019,6 @@ unsafe extern "C" {
         session: *const skippy_session,
         out_in_place: *mut u64,
         out_checkpointed: *mut u64,
-        out_error: *mut *mut skippy_error,
-    ) -> skippy_status;
-}
-unsafe extern "C" {
-    #[doc = " @brief Exports a token/layer KV page with an explicit layout descriptor."]
-    pub fn skippy_export_kv_page(
-        session: *mut skippy_session,
-        layer_start: i32,
-        layer_end: i32,
-        token_start: u64,
-        token_count: u64,
-        out_desc: *mut skippy_kv_page_desc,
-        output: *mut ::std::os::raw::c_void,
-        output_capacity: usize,
-        out_bytes: *mut usize,
-        out_error: *mut *mut skippy_error,
-    ) -> skippy_status;
-}
-unsafe extern "C" {
-    #[doc = " @brief Imports a described KV page. Composite pages require a fresh session and are cleared on failure."]
-    pub fn skippy_import_kv_page(
-        session: *mut skippy_session,
-        desc: *const skippy_kv_page_desc,
-        input: *const ::std::os::raw::c_void,
-        input_bytes: usize,
-        out_error: *mut *mut skippy_error,
-    ) -> skippy_status;
-}
-unsafe extern "C" {
-    #[doc = " @brief Imports validated CacheGen records directly into resident KV storage."]
-    pub fn skippy_import_cachegen_kv_page_v1(
-        session: *mut skippy_session,
-        desc: *const skippy_kv_page_desc,
-        records: *const skippy_cachegen_record_v1,
-        record_count: usize,
         out_error: *mut *mut skippy_error,
     ) -> skippy_status;
 }
@@ -1198,14 +1074,6 @@ unsafe extern "C" {
         session: *mut skippy_session,
         cache_seq_id: i32,
         out_bytes: *mut u64,
-        out_error: *mut *mut skippy_error,
-    ) -> skippy_status;
-}
-unsafe extern "C" {
-    #[doc = " @brief Reports physically occupied cells in the session's unified KV cache."]
-    pub fn skippy_session_memory_used_cells(
-        session: *mut skippy_session,
-        out_used_cells: *mut u64,
         out_error: *mut *mut skippy_error,
     ) -> skippy_status;
 }

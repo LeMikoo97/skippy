@@ -1,38 +1,41 @@
-From 26a4b2fc99f3c5d496c250db47c2a9329efcc6ae Mon Sep 17 00:00:00 2001
+From 43d18c9b82e7a200d31a9e0d5ddd34b96598d35f Mon Sep 17 00:00:00 2001
 From: Skippy CI <ci@skippy.local>
 Date: Wed, 25 Nov 2026 07:49:52 +1100
 Subject: [PATCH] cache: restore composite attention occupancy reporting
 
 ---
- src/skippy/resident_prefix.cpp | 26 ++++++++++++++++++++++++++
- 1 file changed, 26 insertions(+)
+ src/llama-state.cpp | 33 +++++++++++++++++++++++++++++++++
+ 1 file changed, 33 insertions(+)
 
-diff --git a/src/skippy/resident_prefix.cpp b/src/skippy/resident_prefix.cpp
-index 317c96b46e2670cfaab9b5460d258b28f7b1abb9..57b1d78acff050502af87b8a49bb9c15482f15ab 100644
---- a/src/skippy/resident_prefix.cpp
-+++ b/src/skippy/resident_prefix.cpp
-@@ -7,6 +7,10 @@
+diff --git a/src/llama-state.cpp b/src/llama-state.cpp
+index 0425d96a3afd287e17bd89c8f95acd56460ba63e..692554c318d781a2749a177386613ec14ad7b3c6 100644
+--- a/src/llama-state.cpp
++++ b/src/llama-state.cpp
+@@ -4,7 +4,11 @@
+ #include "llama-impl.h"
  #include "llama-io.h"
  #include "llama-kv-cache.h"
- #include "llama-kv-cache-iswa.h"
 +#include "llama-kv-cache-dsa.h"
 +#include "llama-kv-cache-dsa-iswa.h"
 +#include "llama-kv-cache-dsv4.h"
+ #include "llama-kv-cache-iswa.h"
 +#include "llama-kv-cache-msa.h"
  #include "llama-memory-hybrid.h"
  #include "llama-memory-hybrid-iswa.h"
  #include "llama-memory-recurrent.h"
-@@ -180,6 +184,28 @@ skippy_status native_error(skippy_error ** error, const std::exception & excepti
- 
- bool used_attention_cells(llama_memory_t memory, uint64_t * cells) {
-     if (!memory) { *cells = 0; return true; }
+@@ -68,6 +72,35 @@ bool used_attention_cells(llama_memory_t memory, uint64_t * cells) {
+         *cells = 0;
+         return true;
+     }
 +    if (auto * dsa = dynamic_cast<llama_kv_cache_dsa *>(memory)) {
 +        *cells = std::max(dsa->get_mla()->get_used_cells(), dsa->get_lid()->get_used_cells());
 +        return true;
 +    }
 +    if (auto * dsa_iswa = dynamic_cast<llama_kv_cache_dsa_iswa *>(memory)) {
 +        uint64_t dsa_cells = 0;
-+        if (!used_attention_cells(dsa_iswa->get_dsa(), &dsa_cells)) { return false; }
++        if (!used_attention_cells(dsa_iswa->get_dsa(), &dsa_cells)) {
++            return false;
++        }
 +        *cells = std::max(dsa_cells, static_cast<uint64_t>(dsa_iswa->get_swa()->get_used_cells()));
 +        return true;
 +    }
@@ -42,12 +45,20 @@ index 317c96b46e2670cfaab9b5460d258b28f7b1abb9..57b1d78acff050502af87b8a49bb9c15
 +    }
 +    if (auto * dsv4 = dynamic_cast<llama_kv_cache_dsv4 *>(memory)) {
 +        uint64_t raw_cells = 0;
-+        if (!used_attention_cells(dsv4->get_raw(), &raw_cells)) { return false; }
-+        *cells = std::max({raw_cells, static_cast<uint64_t>(dsv4->get_csa()->get_used_cells()),
-+                static_cast<uint64_t>(dsv4->get_hca()->get_used_cells()),
-+                static_cast<uint64_t>(dsv4->get_lid()->get_used_cells())});
++        if (!used_attention_cells(dsv4->get_raw(), &raw_cells)) {
++            return false;
++        }
++        *cells = std::max({
++            raw_cells,
++            static_cast<uint64_t>(dsv4->get_csa()->get_used_cells()),
++            static_cast<uint64_t>(dsv4->get_hca()->get_used_cells()),
++            static_cast<uint64_t>(dsv4->get_lid()->get_used_cells()),
++        });
 +        return true;
 +    }
      if (auto * kv = dynamic_cast<llama_kv_cache *>(memory)) {
          *cells = kv->get_used_cells();
          return true;
+-- 
+2.54.0 (Apple Git-157)
+

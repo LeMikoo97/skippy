@@ -1,4 +1,4 @@
-From 995f6c57c31a7f4bb331f25cc4c123e1d1922287 Mon Sep 17 00:00:00 2001
+From 0cec7fefc060ad500b608ecb91533c6039577e54 Mon Sep 17 00:00:00 2001
 From: Jared Wyles <jared.wyles@gmail.com>
 Date: Wed, 2 Dec 2026 18:06:39 +1100
 Subject: [PATCH] skippy: time resident checkpoint save, restore and drop
@@ -16,16 +16,16 @@ checkpoint-timing op=<name> n= p50_ms= min_ms= max_ms= bytes= gib_per_s=.
 It exits 77 when no model is named.
 ---
  src/CMakeLists.txt                            |   1 +
- .../tests/resident_checkpoint_timing.cpp      | 180 ++++++++++++++++++
+ .../tests/resident_checkpoint_timing.cpp      | 215 ++++++++++++++++++
  src/skippy/tests/sampling_history.cpp         |   9 +
- 3 files changed, 190 insertions(+)
+ 3 files changed, 225 insertions(+)
  create mode 100644 src/skippy/tests/resident_checkpoint_timing.cpp
 
 diff --git a/src/CMakeLists.txt b/src/CMakeLists.txt
-index 4b6666129e2abe5295e8eda5845f55f6f37aefe4..e80cf7b086528b51388f761ddc7a36be278952da 100644
+index 5a016bacc5105393b2ab03533006a1001f3acb3c..09e09e2750ef7099206d5f23ca424b5cc2cd06f0 100644
 --- a/src/CMakeLists.txt
 +++ b/src/CMakeLists.txt
-@@ -479,6 +479,7 @@ if (LLAMA_STAGE_BUILD_TESTS)
+@@ -481,6 +481,7 @@ if (LLAMA_STAGE_BUILD_TESTS)
      add_executable(skippy-sampling-history
          skippy/tests/sampling_history.cpp
          skippy/tests/resident_checkpoint_gpu.cpp
@@ -35,14 +35,16 @@ index 4b6666129e2abe5295e8eda5845f55f6f37aefe4..e80cf7b086528b51388f761ddc7a36be
      target_compile_features(skippy-sampling-history PRIVATE cxx_std_17)
 diff --git a/src/skippy/tests/resident_checkpoint_timing.cpp b/src/skippy/tests/resident_checkpoint_timing.cpp
 new file mode 100644
-index 0000000000000000000000000000000000000000..73390522c5dcd366446eabafca50e6a7e622c115
+index 0000000000000000000000000000000000000000..2d0637707977d5ee71b44bb22cc7ac608dd6eddb
 --- /dev/null
 +++ b/src/skippy/tests/resident_checkpoint_timing.cpp
-@@ -0,0 +1,180 @@
+@@ -0,0 +1,215 @@
 +// Opt-in real-model timing of resident checkpoints: what saving, restoring and
-+// dropping one costs, and how copying a recurrent state to the host splits into
-+// allocating host memory and moving the bytes.
++// dropping one costs, how copying a recurrent state to the host splits into
++// allocating host memory and moving the bytes, and what a first save costs
++// with nothing pooled against a pool warmed for twice the lanes.
 +#include "skippy.h"
++#include "llama-state.h"
 +#include "../runtime_types.h"
 +#include "llama-model.h"
 +#include "ggml-backend.h"
@@ -53,6 +55,8 @@ index 0000000000000000000000000000000000000000..73390522c5dcd366446eabafca50e6a7
 +#include <cstdlib>
 +#include <cstring>
 +#include <functional>
++#include <iterator>
++#include <mutex>
 +#include <string>
 +#include <vector>
 +
@@ -61,6 +65,7 @@ index 0000000000000000000000000000000000000000..73390522c5dcd366446eabafca50e6a7
 +namespace {
 +constexpr int32_t cache_id = 8;
 +constexpr size_t rounds = 12;
++constexpr size_t first_save_rounds = 6;
 +
 +#define REQUIRE(condition) do { if (!(condition)) { \
 +    std::fprintf(stderr, "checkpoint timing failed: %s at %s:%d\n", #condition, __FILE__, __LINE__); \
@@ -100,19 +105,15 @@ index 0000000000000000000000000000000000000000..73390522c5dcd366446eabafca50e6a7
 +}
 +
 +size_t recurrent_bytes(skippy_session * session) {
-+    size_t bytes = 0;
-+    skippy_error * error = nullptr;
-+    const auto status = skippy_export_recurrent_state(session, nullptr, 0, &bytes, &error);
-+    REQUIRE(status == SKIPPY_STATUS_BUFFER_TOO_SMALL || status == SKIPPY_STATUS_OK);
-+    skippy_error_free(error);
-+    return bytes;
++    return llama_recurrent_seq_get_size(session->ctx, session->seq_id);
 +}
 +
 +void export_into(skippy_session * session, uint8_t * output, size_t capacity) {
 +    size_t bytes = 0;
-+    skippy_error * error = nullptr;
-+    const auto status = skippy_export_recurrent_state(session, output, capacity, &bytes, &error);
-+    ok(status, error);
++    char err_buf[256] = {};
++    const auto status = llama_recurrent_seq_get_data(
++            session->ctx, session->seq_id, output, capacity, &bytes, err_buf, sizeof(err_buf));
++    REQUIRE(status == LLAMA_STATE_OK);
 +    REQUIRE(bytes == capacity);
 +}
 +
@@ -144,8 +145,8 @@ index 0000000000000000000000000000000000000000..73390522c5dcd366446eabafca50e6a7
 +    skippy_model * model = nullptr;
 +    skippy_error * error = nullptr;
 +    ok(skippy_model_open(model_path, &config, &model, &error), error);
-+    const auto capabilities = skippy_model_memory_cache_capabilities(model);
-+    REQUIRE(capabilities & SKIPPY_MEMORY_CACHE_RESIDENT_CHECKPOINT);
++    const auto capabilities = llama_context_memory_cache_capabilities(model->ctx);
++    REQUIRE(capabilities & LLAMA_MEMORY_CACHE_RESIDENT_CHECKPOINT);
 +    const int32_t vocab = llama_vocab_n_tokens(llama_model_get_vocab(model->model));
 +    std::vector<llama_token> tokens(count);
 +    for (size_t i = 0; i < count; ++i) { tokens[i] = 32 + static_cast<llama_token>((i * 17) % (vocab - 32)); }
@@ -208,7 +209,41 @@ index 0000000000000000000000000000000000000000..73390522c5dcd366446eabafca50e6a7
 +            REQUIRE(zeroed.back() == 0);
 +        }));
 +    }
++    Samples cold{"first_save_cold_pool", {}}, warmed{"first_save_warm_pool", {}},
++            warming{"warm_pool_lanes_x2", {}};
++    const size_t warm_count = 2 * model->lane_count;
++    const auto save_then_drop = [&] {
++        const double ms = timed([&] {
++            skippy_error * e = nullptr;
++            ok(skippy_session_save_prefix(session, cache_id, count, &e), e);
++        });
++        skippy_error * e = nullptr;
++        ok(skippy_session_drop_sequence(session, cache_id, &e), e);
++        return ms;
++    };
++    const auto empty_pool = [&] {
++        std::lock_guard<std::mutex> lock(model->resident_prefix_mutex);
++        model->checkpoint_pool = skippy_checkpoint_pool(model->checkpoint_pool.buffer_size(),
++                model->checkpoint_pool.pinned_type());
++    };
++    std::generate_n(std::back_inserter(cold.ms), first_save_rounds, [&] {
++        empty_pool();
++        return save_then_drop();
++    });
++    std::generate_n(std::back_inserter(warmed.ms), first_save_rounds, [&] {
++        empty_pool();
++        warming.ms.push_back(timed([&] {
++            std::lock_guard<std::mutex> lock(model->resident_prefix_mutex);
++            model->checkpoint_pool.reserve(warm_count, warm_count);
++        }));
++        return save_then_drop();
++    });
 +    for (const auto * samples : {&save, &restore, &release, &drop, &drop_absent}) { report(*samples, bytes); }
++    if (bytes) {
++        report(cold, bytes);
++        report(warmed, bytes);
++        report(warming, bytes * warm_count);
++    }
 +    for (const auto * samples : {&fresh, &free_vector, &reused, &pinned, &alloc}) {
 +        if (!samples->ms.empty()) { report(*samples, bytes); }
 +    }
@@ -220,10 +255,10 @@ index 0000000000000000000000000000000000000000..73390522c5dcd366446eabafca50e6a7
 +    return 0;
 +}
 diff --git a/src/skippy/tests/sampling_history.cpp b/src/skippy/tests/sampling_history.cpp
-index 5ced6c1c59439a249b960166b242f999acf18204..4d59ad113e5459173fb42500db074af31eb66173 100644
+index 316671c656c326584f1834621c20f4df108473e6..55acfb366d2eaf163101f83eb604a618b280e1a6 100644
 --- a/src/skippy/tests/sampling_history.cpp
 +++ b/src/skippy/tests/sampling_history.cpp
-@@ -27,6 +27,7 @@ static const skippy::log_gate::installer skippy_log_gate_installer{};
+@@ -28,6 +28,7 @@ static const skippy::log_gate::installer skippy_log_gate_installer{};
      std::exit(1); } } while (0)
  
  int skippy_test_resident_checkpoint_gpu(const char * model_path, skippy_runtime_config config);
@@ -231,7 +266,7 @@ index 5ced6c1c59439a249b960166b242f999acf18204..4d59ad113e5459173fb42500db074af3
  int skippy_test_resident_checkpoint_writer();
  
  namespace {
-@@ -1018,6 +1019,14 @@ int main(int argc, char ** argv) {
+@@ -1019,6 +1020,14 @@ int main(int argc, char ** argv) {
          configure_test_gpu(config);
          return skippy_test_resident_checkpoint_gpu(model_path, config);
      }
@@ -246,3 +281,6 @@ index 5ced6c1c59439a249b960166b242f999acf18204..4d59ad113e5459173fb42500db074af3
      CHECK(argc == 4 || argc == 6);
      const bool grammar = std::strcmp(argv[2], "grammar") == 0;
      const bool state = std::strcmp(argv[2], "state") == 0;
+-- 
+2.54.0 (Apple Git-157)
+

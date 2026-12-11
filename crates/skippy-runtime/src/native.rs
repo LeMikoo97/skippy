@@ -215,11 +215,18 @@ fn loaded_model_capability(raw: *mut RawModel) -> Option<LoadedModelCapability> 
     if model.is_null() {
         return None;
     }
+    let ctx = unsafe { skippy_ffi::skippy_model_llama_context(raw) };
+    let cache_bits = if ctx.is_null() {
+        0
+    } else {
+        unsafe { skippy::borrowed_context_memory_cache_capabilities(ctx.cast()) }
+            .map_or(0, |caps| caps.raw_bits)
+    };
     capability_from_state_probes(
         unsafe { skippy_ffi::llama_model_is_recurrent(model) },
         unsafe { skippy_ffi::llama_model_is_hybrid(model) },
         unsafe { skippy_ffi::llama_model_is_diffusion(model) },
-        unsafe { skippy_ffi::skippy_model_memory_cache_capabilities(raw) },
+        cache_bits,
     )
 }
 
@@ -256,8 +263,14 @@ impl StageModel {
     /// Cells in the native KV pool, the capacity admission shares among the
     /// lanes. The dummy model has no pool.
     pub fn kv_pool_cells(&self) -> Option<u32> {
-        self.has_native_model()
-            .then(|| unsafe { skippy_ffi::skippy_model_kv_pool_cells(self.inner.raw) })
+        self.has_native_model().then(|| {
+            let ctx = unsafe { skippy_ffi::skippy_model_llama_context(self.inner.raw) };
+            if ctx.is_null() {
+                0
+            } else {
+                unsafe { skippy::borrowed_context_kv_pool_cells(ctx.cast()) }.unwrap_or(0)
+            }
+        })
     }
 
     /// Keeps freed recurrent checkpoint buffers for later saves, up to
@@ -285,9 +298,16 @@ impl StageModel {
     /// The parts an exact checkpoint of this stage carries, or `None` when
     /// only full state checkpoints it, and for the dummy model.
     pub fn checkpoint_shape(&self) -> Option<crate::CheckpointShape> {
-        self.has_native_model()
-            .then(|| unsafe { skippy_ffi::skippy_model_checkpoint_parts(self.inner.raw) })
-            .and_then(crate::CheckpointShape::from_native_parts)
+        if !self.has_native_model() {
+            return None;
+        }
+        let ctx = unsafe { skippy_ffi::skippy_model_llama_context(self.inner.raw) };
+        if ctx.is_null() {
+            return None;
+        }
+        unsafe { skippy::borrowed_context_checkpoint_parts(ctx.cast()) }
+            .ok()
+            .and_then(crate::CheckpointShape::from_part_mask)
     }
 
     pub fn output_activation_boundary(&self) -> Option<ActivationBoundaryDesc> {

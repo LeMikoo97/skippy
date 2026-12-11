@@ -1,4 +1,4 @@
-From ef8b1be92fc9a0c2fa1611ef1f6c15b9ffb9fbce Mon Sep 17 00:00:00 2001
+From 5d496fc133655146b2086ab24b8a850f5f256bf9 Mon Sep 17 00:00:00 2001
 From: Jared Wyles <jared.wyles@gmail.com>
 Date: Sat, 7 Nov 2026 21:27:50 +1100
 Subject: [PATCH] llama: keep a sequence's unified-pool cells in chunks
@@ -20,11 +20,11 @@ Claude-Session: https://claude.ai/code/session_01QA3dWey3RBtBgDz1Tery9Y
  3 files changed, 115 insertions(+)
 
 diff --git a/src/llama-kv-cache.cpp b/src/llama-kv-cache.cpp
-index 389b920d860cbfa3717a974ef0730650be001c92..fea9e839c997fe2af3ec8de6b98851ed0d59a93b 100644
+index f170d84b242e258dc5ed317f47e32ea9c623ea57..f571a8f00a7e749540e325fe31e0ff454254e40b 100644
 --- a/src/llama-kv-cache.cpp
 +++ b/src/llama-kv-cache.cpp
 @@ -9,6 +9,7 @@
- #include "skippy.h"
+ #include "llama-state.h"
  
  #include <algorithm>
 +#include <array>
@@ -129,7 +129,7 @@ index 389b920d860cbfa3717a974ef0730650be001c92..fea9e839c997fe2af3ec8de6b98851ed
  
          // for continuous slots, we test that all tokens in the ubatch fit, starting from the current head
 diff --git a/src/llama-kv-cache.h b/src/llama-kv-cache.h
-index 0d683ec3e0630c7e3f353837686216752ab7ee71..a6da0bf9b2064f5a1d27ec3344b3fcb64a1793d4 100644
+index c380a3dcc98e654cb0f542c30add3d049db8bb40..3dfa393e0e2f7a154087da7349202c27c8881352 100644
 --- a/src/llama-kv-cache.h
 +++ b/src/llama-kv-cache.h
 @@ -275,6 +275,13 @@ public:
@@ -188,3 +188,6 @@ index 4fcb33d167cce985bd5d1a487578b8fc27f204ec..6b15791a4b42a7ac740be481a328382f
      // note: call only if the cell is not empty
      llama_pos pos_get(uint32_t i) const {
          assert(i < pos.size());
+-- 
+2.54.0 (Apple Git-157)
+

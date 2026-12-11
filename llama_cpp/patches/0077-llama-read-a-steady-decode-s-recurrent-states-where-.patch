@@ -1,4 +1,4 @@
-From a84a384241e327d9e452edb0791bbb0bd2a526c7 Mon Sep 17 00:00:00 2001
+From 0b8e04cfc5e9032e618a9d2f8c1719c8e7b692fe Mon Sep 17 00:00:00 2001
 From: Skippy contributors <ci@skippy.local>
 Date: Mon, 30 Nov 2026 15:27:56 +1100
 Subject: [PATCH] llama: read a steady decode's recurrent states where they sit
@@ -42,10 +42,10 @@ without a rollback.
  create mode 100644 src/skippy/tests/rs_in_place.cpp
 
 diff --git a/src/CMakeLists.txt b/src/CMakeLists.txt
-index 64c656d58d9677281f084e76b6b1d1c5b63d6b92..a7aa3f405c9c733af246319e94a220addfb31118 100644
+index 40386755b67dddc3c825f6b861ba3fd9b387f2fe..87fb3dfa194038354f4c94dd03498bc8ba8d5770 100644
 --- a/src/CMakeLists.txt
 +++ b/src/CMakeLists.txt
-@@ -489,6 +489,19 @@ if (LLAMA_STAGE_BUILD_TESTS)
+@@ -491,6 +491,19 @@ if (LLAMA_STAGE_BUILD_TESTS)
              FIXTURES_REQUIRED skippy-noalloc-qwen35-fixture ENVIRONMENT "SKIPPY_RESIDENT_CELLS=2;SKIPPY_RS_SEQ=")
      endforeach()
  
@@ -360,3 +360,6 @@ index 0000000000000000000000000000000000000000..3ad0ea686c03e308aecfe1c7a9b49d56
 +    CHECK(join <= TOLERANCE);
 +    return 0;
 +}
+-- 
+2.54.0 (Apple Git-157)
+

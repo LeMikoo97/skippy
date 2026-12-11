@@ -87,6 +87,10 @@ template <> struct boundary_status<SessionStateStatus> {
     static constexpr auto allocation = SessionStateStatus::OutOfMemory;
     static constexpr auto internal = SessionStateStatus::InternalError;
 };
+template <> struct boundary_status<StateStatus> {
+    static constexpr auto allocation = StateStatus::OutOfMemory;
+    static constexpr auto internal = StateStatus::InternalError;
+};
 
 namespace {
 
@@ -1451,6 +1455,111 @@ TokenLogprobsResult compute_context_token_logprobs(const BorrowedLlamaModel* /*m
             .error = rust::String::lossy(kCoreOnly),
         };
     });
+}
+
+// --- Context Memory Queries, State & KV Pages ---
+
+template <typename Result> Result state_core_only() noexcept {
+    Result result{};
+    result.status = StateStatus::Unsupported;
+    result.error = rust::String::lossy(kCoreOnly);
+    return result;
+}
+
+BorrowedMemoryCapabilitiesResult
+borrowed_context_memory_cache_capabilities(const BorrowedLlamaContext* /*ctx*/) noexcept {
+    return guarded<BorrowedMemoryCapabilitiesResult>(
+        [] { return state_core_only<BorrowedMemoryCapabilitiesResult>(); });
+}
+
+BorrowedKvPoolCellsResult
+borrowed_context_kv_pool_cells(const BorrowedLlamaContext* /*ctx*/) noexcept {
+    return guarded<BorrowedKvPoolCellsResult>(
+        [] { return state_core_only<BorrowedKvPoolCellsResult>(); });
+}
+
+BorrowedCheckpointPartsResult
+borrowed_context_checkpoint_parts(const BorrowedLlamaContext* /*ctx*/) noexcept {
+    return guarded<BorrowedCheckpointPartsResult>(
+        [] { return state_core_only<BorrowedCheckpointPartsResult>(); });
+}
+
+BorrowedUsedCellsResult
+borrowed_context_memory_used_attention_cells(const BorrowedLlamaContext* /*ctx*/) noexcept {
+    return guarded<BorrowedUsedCellsResult>(
+        [] { return state_core_only<BorrowedUsedCellsResult>(); });
+}
+
+BorrowedStateBytesResult borrowed_context_state_size(BorrowedLlamaContext* /*ctx*/,
+                                                     std::int32_t /*seq_id*/,
+                                                     BorrowedStateRange /*range*/,
+                                                     bool /*full_state*/) noexcept {
+    return guarded<BorrowedStateBytesResult>(
+        [] { return state_core_only<BorrowedStateBytesResult>(); });
+}
+
+BorrowedStateBytesResult
+borrowed_context_export_state_into(BorrowedLlamaContext* /*ctx*/, std::int32_t /*seq_id*/,
+                                   BorrowedStateRange /*range*/, bool /*full_state*/,
+                                   rust::Slice<std::uint8_t> /*output*/) noexcept {
+    return guarded<BorrowedStateBytesResult>(
+        [] { return state_core_only<BorrowedStateBytesResult>(); });
+}
+
+BorrowedStateImportResult
+borrowed_context_import_state(BorrowedLlamaContext* /*ctx*/, std::int32_t /*seq_id*/,
+                              BorrowedStateRange /*range*/, bool /*full_state*/,
+                              rust::Slice<const std::uint8_t> /*payload*/) noexcept {
+    return guarded<BorrowedStateImportResult>(
+        [] { return state_core_only<BorrowedStateImportResult>(); });
+}
+
+BorrowedStateBytesResult borrowed_context_recurrent_state_size(BorrowedLlamaContext* /*ctx*/,
+                                                               std::int32_t /*seq_id*/) noexcept {
+    return guarded<BorrowedStateBytesResult>(
+        [] { return state_core_only<BorrowedStateBytesResult>(); });
+}
+
+BorrowedStateBytesResult
+borrowed_context_export_recurrent_state_into(BorrowedLlamaContext* /*ctx*/, std::int32_t /*seq_id*/,
+                                             rust::Slice<std::uint8_t> /*output*/) noexcept {
+    return guarded<BorrowedStateBytesResult>(
+        [] { return state_core_only<BorrowedStateBytesResult>(); });
+}
+
+BorrowedStateOpResult
+borrowed_context_import_recurrent_state(BorrowedLlamaContext* /*ctx*/, std::int32_t /*seq_id*/,
+                                        rust::Slice<const std::uint8_t> /*payload*/) noexcept {
+    return guarded<BorrowedStateOpResult>([] { return state_core_only<BorrowedStateOpResult>(); });
+}
+
+BorrowedKvPageLayoutResult borrowed_context_kv_page_layout(BorrowedLlamaContext* /*ctx*/,
+                                                           std::int32_t /*seq_id*/,
+                                                           BorrowedKvPageQuery /*query*/) noexcept {
+    return guarded<BorrowedKvPageLayoutResult>(
+        [] { return state_core_only<BorrowedKvPageLayoutResult>(); });
+}
+
+BorrowedKvPageExportResult
+borrowed_context_export_kv_page_into(BorrowedLlamaContext* /*ctx*/, std::int32_t /*seq_id*/,
+                                     BorrowedKvPageQuery /*query*/,
+                                     rust::Slice<std::uint8_t> /*output*/) noexcept {
+    return guarded<BorrowedKvPageExportResult>(
+        [] { return state_core_only<BorrowedKvPageExportResult>(); });
+}
+
+BorrowedStateOpResult
+borrowed_context_import_kv_page(BorrowedLlamaContext* /*ctx*/, BorrowedKvImportTarget /*target*/,
+                                const BorrowedKvPageDesc& /*desc*/,
+                                rust::Slice<const std::uint8_t> /*payload*/) noexcept {
+    return guarded<BorrowedStateOpResult>([] { return state_core_only<BorrowedStateOpResult>(); });
+}
+
+BorrowedStateOpResult borrowed_context_import_cachegen_kv_page(
+    BorrowedLlamaContext* /*ctx*/, BorrowedKvImportTarget /*target*/,
+    const BorrowedKvPageDesc& /*desc*/,
+    rust::Slice<const BorrowedCacheGenRecordV1> /*records*/) noexcept {
+    return guarded<BorrowedStateOpResult>([] { return state_core_only<BorrowedStateOpResult>(); });
 }
 } // namespace skippy::ffi
 
@@ -3617,6 +3726,414 @@ TokenLogprobsResult compute_context_token_logprobs(const BorrowedLlamaModel* mod
             model, ctx, logits_index, skippy::Token{sampled_token}, *wanted);
         if (!computed) return logprobs_failed(computed.error(), sampled_token);
         return to_ffi_logprobs(*computed);
+    });
+}
+
+// --- Context Memory Queries, State & KV Pages ---
+
+namespace {
+
+constexpr StateStatus to_status(skippy::llama::StateErrorCode code) noexcept {
+    switch (code) {
+    case skippy::llama::StateErrorCode::InvalidArgument: return StateStatus::InvalidArgument;
+    case skippy::llama::StateErrorCode::Unsupported: return StateStatus::Unsupported;
+    case skippy::llama::StateErrorCode::BufferTooSmall: return StateStatus::BufferTooSmall;
+    case skippy::llama::StateErrorCode::RuntimeError: return StateStatus::RuntimeError;
+    case skippy::llama::StateErrorCode::OutOfMemory: return StateStatus::OutOfMemory;
+    }
+    return StateStatus::InternalError;
+}
+
+template <typename Result>
+Result state_failed(const skippy::llama::StateFailure& failure) noexcept {
+    Result result{};
+    result.status = to_status(failure.code);
+    result.error = failure.message.empty() ? rust::String{} : rust::String::lossy(failure.message);
+    return result;
+}
+
+template <typename Result>
+Result state_failed(skippy::llama::StateErrorCode code, std::string_view message) noexcept {
+    Result result{};
+    result.status = to_status(code);
+    result.error =
+        message.empty() ? rust::String{} : rust::String::lossy(message.data(), message.size());
+    return result;
+}
+
+constexpr MemoryCacheCapabilitiesRecord
+to_ffi_capabilities(skippy::MemoryCacheCapabilities caps) noexcept {
+    return MemoryCacheCapabilitiesRecord{
+        .raw_bits = caps.raw_bits(),
+        .resident = caps.has(skippy::MemoryCacheCapabilityBit::Resident),
+        .kv_recurrent = caps.has(skippy::MemoryCacheCapabilityBit::KvRecurrent),
+        .full_state = caps.has(skippy::MemoryCacheCapabilityBit::FullState),
+        .resident_checkpoint = caps.has(skippy::MemoryCacheCapabilityBit::ResidentCheckpoint),
+        .resident_attention = caps.has(skippy::MemoryCacheCapabilityBit::ResidentAttention),
+    };
+}
+
+constexpr CheckpointPartsRecord to_ffi_parts(skippy::CheckpointPartMask parts) noexcept {
+    return CheckpointPartsRecord{
+        .raw_bits = parts.raw_bits(),
+        .kv_page = parts.needs_kv_page(),
+        .recurrent = parts.needs_recurrent(),
+    };
+}
+
+constexpr skippy::llama::StateRangeSpec to_state_range(BorrowedStateRange range) noexcept {
+    return skippy::llama::StateRangeSpec{
+        .layer_start = range.layer_start,
+        .layer_end = range.layer_end,
+    };
+}
+
+constexpr skippy::llama::KvPageQuerySpec to_kv_query(BorrowedKvPageQuery query) noexcept {
+    return skippy::llama::KvPageQuerySpec{
+        .layers =
+            skippy::llama::StateRangeSpec{
+                .layer_start = query.layer_start,
+                .layer_end = query.layer_end,
+            },
+        .token_start = query.token_start,
+        .token_count = query.token_count,
+    };
+}
+
+constexpr BorrowedKvPageComponentDesc
+to_ffi_component(const llama_kv_page_component_desc& src) noexcept {
+    return BorrowedKvPageComponentDesc{
+        .version = src.version,
+        .role = src.role,
+        .token_start = src.token_start,
+        .token_count = src.token_count,
+        .layer_count = src.layer_count,
+        .k_type = src.k_type,
+        .v_type = src.v_type,
+        .k_row_bytes = src.k_row_bytes,
+        .v_row_bytes = src.v_row_bytes,
+        .v_element_bytes = src.v_element_bytes,
+        .k_idx_row_bytes = src.k_idx_row_bytes,
+        .payload_offset = src.payload_offset,
+        .payload_bytes = src.payload_bytes,
+        .flags = src.flags,
+    };
+}
+
+constexpr llama_kv_page_component_desc
+from_ffi_component(const BorrowedKvPageComponentDesc& src) noexcept {
+    return llama_kv_page_component_desc{
+        .version = src.version,
+        .role = src.role,
+        .token_start = src.token_start,
+        .token_count = src.token_count,
+        .layer_count = src.layer_count,
+        .k_type = src.k_type,
+        .v_type = src.v_type,
+        .k_row_bytes = src.k_row_bytes,
+        .v_row_bytes = src.v_row_bytes,
+        .v_element_bytes = src.v_element_bytes,
+        .k_idx_row_bytes = src.k_idx_row_bytes,
+        .payload_offset = src.payload_offset,
+        .payload_bytes = src.payload_bytes,
+        .flags = src.flags,
+    };
+}
+
+constexpr BorrowedKvPageDesc to_ffi_kv_page_desc(const llama_kv_page_desc& src) noexcept {
+    return BorrowedKvPageDesc{
+        .version = src.version,
+        .layer_start = src.layer_start,
+        .layer_end = src.layer_end,
+        .token_start = src.token_start,
+        .token_count = src.token_count,
+        .layer_count = src.layer_count,
+        .k_type = src.k_type,
+        .v_type = src.v_type,
+        .k_row_bytes = src.k_row_bytes,
+        .v_row_bytes = src.v_row_bytes,
+        .v_element_bytes = src.v_element_bytes,
+        .k_idx_row_bytes = src.k_idx_row_bytes,
+        .payload_bytes = src.payload_bytes,
+        .flags = src.flags,
+        .codec = src.codec,
+        .component_count = src.component_count,
+        .components =
+            {
+                to_ffi_component(src.components[0]),
+                to_ffi_component(src.components[1]),
+            },
+    };
+}
+
+constexpr llama_kv_page_desc from_ffi_kv_page_desc(const BorrowedKvPageDesc& src) noexcept {
+    return llama_kv_page_desc{
+        .version = src.version,
+        .layer_start = src.layer_start,
+        .layer_end = src.layer_end,
+        .token_start = src.token_start,
+        .token_count = src.token_count,
+        .layer_count = src.layer_count,
+        .k_type = src.k_type,
+        .v_type = src.v_type,
+        .k_row_bytes = src.k_row_bytes,
+        .v_row_bytes = src.v_row_bytes,
+        .v_element_bytes = src.v_element_bytes,
+        .k_idx_row_bytes = src.k_idx_row_bytes,
+        .payload_bytes = src.payload_bytes,
+        .flags = src.flags,
+        .codec = src.codec,
+        .component_count = src.component_count,
+        .components =
+            {
+                from_ffi_component(src.components[0]),
+                from_ffi_component(src.components[1]),
+            },
+    };
+}
+
+std::span<const std::byte> as_const_bytes(rust::Slice<const std::uint8_t> bytes) noexcept {
+    return bytes.empty() ? std::span<const std::byte>{}
+                         : std::as_bytes(std::span<const std::uint8_t>{bytes.data(), bytes.size()});
+}
+
+std::span<std::byte> as_writable_bytes(rust::Slice<std::uint8_t> bytes) noexcept {
+    return bytes.empty()
+               ? std::span<std::byte>{}
+               : std::as_writable_bytes(std::span<std::uint8_t>{bytes.data(), bytes.size()});
+}
+
+constexpr llama_cachegen_record_v1
+from_ffi_cachegen_record(const BorrowedCacheGenRecordV1& src) noexcept {
+    return llama_cachegen_record_v1{
+        .abi_version = src.abi_version,
+        .kind = src.kind,
+        .element_bytes = src.element_bytes,
+        .reserved0 = src.reserved0,
+        .output_offset = src.output_offset,
+        .decoded_bytes = src.decoded_bytes,
+        .token_count = src.token_count,
+        .token_start = src.token_start,
+        .total_tokens = src.total_tokens,
+        .payload = src.payload,
+        .payload_bytes = src.payload_bytes,
+    };
+}
+
+} // namespace
+
+BorrowedMemoryCapabilitiesResult
+borrowed_context_memory_cache_capabilities(const BorrowedLlamaContext* ctx) noexcept {
+    return guarded<BorrowedMemoryCapabilitiesResult>([&] {
+        const auto caps = skippy::llama::context_memory_cache_capabilities(ctx);
+        if (!caps) return state_failed<BorrowedMemoryCapabilitiesResult>(caps.error());
+        return BorrowedMemoryCapabilitiesResult{
+            .status = StateStatus::Ok,
+            .capabilities = to_ffi_capabilities(*caps),
+            .error = {},
+        };
+    });
+}
+
+BorrowedKvPoolCellsResult borrowed_context_kv_pool_cells(const BorrowedLlamaContext* ctx) noexcept {
+    return guarded<BorrowedKvPoolCellsResult>([&] {
+        return BorrowedKvPoolCellsResult{
+            .status = StateStatus::Ok,
+            .cells = skippy::llama::context_kv_pool_cells(ctx),
+            .error = {},
+        };
+    });
+}
+
+BorrowedCheckpointPartsResult
+borrowed_context_checkpoint_parts(const BorrowedLlamaContext* ctx) noexcept {
+    return guarded<BorrowedCheckpointPartsResult>([&] {
+        const auto parts = skippy::llama::context_checkpoint_parts(ctx);
+        if (!parts) return state_failed<BorrowedCheckpointPartsResult>(parts.error());
+        return BorrowedCheckpointPartsResult{
+            .status = StateStatus::Ok,
+            .parts = to_ffi_parts(*parts),
+            .error = {},
+        };
+    });
+}
+
+BorrowedUsedCellsResult
+borrowed_context_memory_used_attention_cells(const BorrowedLlamaContext* ctx) noexcept {
+    return guarded<BorrowedUsedCellsResult>([&] {
+        const auto used = skippy::llama::context_memory_used_attention_cells(ctx);
+        if (!used) return state_failed<BorrowedUsedCellsResult>(used.error());
+        return BorrowedUsedCellsResult{
+            .status = StateStatus::Ok,
+            .cells = *used,
+            .error = {},
+        };
+    });
+}
+
+BorrowedStateBytesResult borrowed_context_state_size(BorrowedLlamaContext* ctx, std::int32_t seq_id,
+                                                     BorrowedStateRange range,
+                                                     bool full_state) noexcept {
+    return guarded<BorrowedStateBytesResult>([&] {
+        const auto bytes = skippy::llama::borrowed_state_size(ctx, skippy::SequenceId{seq_id},
+                                                              to_state_range(range), full_state);
+        if (!bytes) return state_failed<BorrowedStateBytesResult>(bytes.error());
+        return BorrowedStateBytesResult{
+            .status = StateStatus::Ok,
+            .bytes = *bytes,
+            .error = {},
+        };
+    });
+}
+
+BorrowedStateBytesResult
+borrowed_context_export_state_into(BorrowedLlamaContext* ctx, std::int32_t seq_id,
+                                   BorrowedStateRange range, bool full_state,
+                                   rust::Slice<std::uint8_t> output) noexcept {
+    return guarded<BorrowedStateBytesResult>([&] {
+        const auto written = skippy::llama::borrowed_export_state_into(
+            ctx, skippy::SequenceId{seq_id}, to_state_range(range), full_state,
+            as_writable_bytes(output));
+        if (!written) return state_failed<BorrowedStateBytesResult>(written.error());
+        return BorrowedStateBytesResult{
+            .status = StateStatus::Ok,
+            .bytes = *written,
+            .error = {},
+        };
+    });
+}
+
+BorrowedStateImportResult
+borrowed_context_import_state(BorrowedLlamaContext* ctx, std::int32_t seq_id,
+                              BorrowedStateRange range, bool full_state,
+                              rust::Slice<const std::uint8_t> payload) noexcept {
+    return guarded<BorrowedStateImportResult>([&] {
+        const auto imported_pos = skippy::llama::borrowed_import_state(
+            ctx, skippy::SequenceId{seq_id}, to_state_range(range), as_const_bytes(payload),
+            full_state);
+        if (!imported_pos) return state_failed<BorrowedStateImportResult>(imported_pos.error());
+        return BorrowedStateImportResult{
+            .status = StateStatus::Ok,
+            .position = *imported_pos,
+            .error = {},
+        };
+    });
+}
+
+BorrowedStateBytesResult borrowed_context_recurrent_state_size(BorrowedLlamaContext* ctx,
+                                                               std::int32_t seq_id) noexcept {
+    return guarded<BorrowedStateBytesResult>([&] {
+        const auto bytes =
+            skippy::llama::borrowed_recurrent_state_size(ctx, skippy::SequenceId{seq_id});
+        if (!bytes) return state_failed<BorrowedStateBytesResult>(bytes.error());
+        return BorrowedStateBytesResult{
+            .status = StateStatus::Ok,
+            .bytes = *bytes,
+            .error = {},
+        };
+    });
+}
+
+BorrowedStateBytesResult
+borrowed_context_export_recurrent_state_into(BorrowedLlamaContext* ctx, std::int32_t seq_id,
+                                             rust::Slice<std::uint8_t> output) noexcept {
+    return guarded<BorrowedStateBytesResult>([&] {
+        const auto written = skippy::llama::borrowed_export_recurrent_state_into(
+            ctx, skippy::SequenceId{seq_id}, as_writable_bytes(output));
+        if (!written) return state_failed<BorrowedStateBytesResult>(written.error());
+        return BorrowedStateBytesResult{
+            .status = StateStatus::Ok,
+            .bytes = *written,
+            .error = {},
+        };
+    });
+}
+
+BorrowedStateOpResult
+borrowed_context_import_recurrent_state(BorrowedLlamaContext* ctx, std::int32_t seq_id,
+                                        rust::Slice<const std::uint8_t> payload) noexcept {
+    return guarded<BorrowedStateOpResult>([&] {
+        const auto imported = skippy::llama::borrowed_import_recurrent_state(
+            ctx, skippy::SequenceId{seq_id}, as_const_bytes(payload));
+        if (!imported) return state_failed<BorrowedStateOpResult>(imported.error());
+        return BorrowedStateOpResult{.status = StateStatus::Ok, .error = {}};
+    });
+}
+
+BorrowedKvPageLayoutResult borrowed_context_kv_page_layout(BorrowedLlamaContext* ctx,
+                                                           std::int32_t seq_id,
+                                                           BorrowedKvPageQuery query) noexcept {
+    return guarded<BorrowedKvPageLayoutResult>([&] {
+        const auto desc = skippy::llama::borrowed_kv_page_layout(ctx, skippy::SequenceId{seq_id},
+                                                                 to_kv_query(query));
+        if (!desc) return state_failed<BorrowedKvPageLayoutResult>(desc.error());
+        return BorrowedKvPageLayoutResult{
+            .status = StateStatus::Ok,
+            .desc = to_ffi_kv_page_desc(*desc),
+            .error = {},
+        };
+    });
+}
+
+BorrowedKvPageExportResult
+borrowed_context_export_kv_page_into(BorrowedLlamaContext* ctx, std::int32_t seq_id,
+                                     BorrowedKvPageQuery query,
+                                     rust::Slice<std::uint8_t> output) noexcept {
+    return guarded<BorrowedKvPageExportResult>([&] {
+        llama_kv_page_desc native_desc{};
+        const auto written = skippy::llama::borrowed_export_kv_page_into(
+            ctx, skippy::SequenceId{seq_id}, to_kv_query(query), native_desc,
+            as_writable_bytes(output));
+        if (!written) return state_failed<BorrowedKvPageExportResult>(written.error());
+        return BorrowedKvPageExportResult{
+            .status = StateStatus::Ok,
+            .desc = to_ffi_kv_page_desc(native_desc),
+            .bytes = *written,
+            .error = {},
+        };
+    });
+}
+
+BorrowedStateOpResult
+borrowed_context_import_kv_page(BorrowedLlamaContext* ctx, BorrowedKvImportTarget target,
+                                const BorrowedKvPageDesc& desc,
+                                rust::Slice<const std::uint8_t> payload) noexcept {
+    return guarded<BorrowedStateOpResult>([&] {
+        const auto pos = skippy::SessionPosition::make(target.session_position);
+        if (!pos) {
+            return state_failed<BorrowedStateOpResult>(
+                skippy::llama::StateErrorCode::InvalidArgument,
+                "session position must be non-negative");
+        }
+        const llama_kv_page_desc native_desc = from_ffi_kv_page_desc(desc);
+        const auto imported = skippy::llama::borrowed_import_kv_page(
+            ctx, skippy::SequenceId{target.seq_id}, *pos, native_desc, as_const_bytes(payload));
+        if (!imported) return state_failed<BorrowedStateOpResult>(imported.error());
+        return BorrowedStateOpResult{.status = StateStatus::Ok, .error = {}};
+    });
+}
+
+BorrowedStateOpResult borrowed_context_import_cachegen_kv_page(
+    BorrowedLlamaContext* ctx, BorrowedKvImportTarget target, const BorrowedKvPageDesc& desc,
+    rust::Slice<const BorrowedCacheGenRecordV1> records) noexcept {
+    return guarded<BorrowedStateOpResult>([&] {
+        static_assert(sizeof(BorrowedCacheGenRecordV1) == sizeof(llama_cachegen_record_v1));
+        static_assert(alignof(BorrowedCacheGenRecordV1) == alignof(llama_cachegen_record_v1));
+        const auto pos = skippy::SessionPosition::make(target.session_position);
+        if (!pos) {
+            return state_failed<BorrowedStateOpResult>(
+                skippy::llama::StateErrorCode::InvalidArgument,
+                "session position must be non-negative");
+        }
+        const llama_kv_page_desc native_desc = from_ffi_kv_page_desc(desc);
+        std::vector<llama_cachegen_record_v1> native_records;
+        native_records.reserve(records.size());
+        std::ranges::transform(records, std::back_inserter(native_records),
+                               from_ffi_cachegen_record);
+        const auto imported = skippy::llama::borrowed_import_cachegen_kv_page(
+            ctx, skippy::SequenceId{target.seq_id}, *pos, native_desc, native_records);
+        if (!imported) return state_failed<BorrowedStateOpResult>(imported.error());
+        return BorrowedStateOpResult{.status = StateStatus::Ok, .error = {}};
     });
 }
 } // namespace skippy::ffi

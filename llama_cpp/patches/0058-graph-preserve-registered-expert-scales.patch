@@ -1,4 +1,4 @@
-From bfaf66a751f6ebf3324bdfa78bf960b395f2e7a8 Mon Sep 17 00:00:00 2001
+From f58462b1e79bf659bbf08fbca0529d84578e6d92 Mon Sep 17 00:00:00 2001
 From: Skippy CI <ci@skippy.local>
 Date: Thu, 26 Nov 2026 14:39:36 +1100
 Subject: [PATCH] graph: preserve registered expert scales in explicit overload
@@ -12,10 +12,10 @@ Subject: [PATCH] graph: preserve registered expert scales in explicit overload
  create mode 100644 src/skippy/tests/expert_scales.cpp
 
 diff --git a/src/CMakeLists.txt b/src/CMakeLists.txt
-index d1c146af7fb12f0adeb2401de9d481d548ba8a69..9d23231de449ad68619d7505bf6b3a7b20e59f7c 100644
+index 54dacff148dc098856cba78525eb87d45443f96d..3685b6fbbe1404d4380444fe12b19cc4e25c47c7 100644
 --- a/src/CMakeLists.txt
 +++ b/src/CMakeLists.txt
-@@ -382,12 +382,19 @@ if (LLAMA_STAGE_BUILD_TESTS)
+@@ -384,12 +384,19 @@ if (LLAMA_STAGE_BUILD_TESTS)
          NAME skippy_stage_slice_plan
          COMMAND skippy-stage-slice-plan)
  
@@ -163,3 +163,6 @@ index 0000000000000000000000000000000000000000..0d9a7ee8e4dcc1df6f8184dfd7d39302
 +int main() {
 +    return check_expert_scales(false) && check_expert_scales(true) ? 0 : 1;
 +}
+-- 
+2.54.0 (Apple Git-157)
+

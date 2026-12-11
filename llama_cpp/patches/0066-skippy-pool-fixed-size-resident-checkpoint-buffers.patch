@@ -1,4 +1,4 @@
-From 2ca086525188ed7ef8be00e26c650c3e16203001 Mon Sep 17 00:00:00 2001
+From 38a35170956213d924df21dd3ef2651db3ff06d5 Mon Sep 17 00:00:00 2001
 From: Jared Wyles <jared.wyles@gmail.com>
 Date: Wed, 2 Dec 2026 18:43:58 +1100
 Subject: [PATCH] skippy: pool fixed-size resident checkpoint buffers
@@ -65,18 +65,17 @@ eight threads taking and giving back buffers, each stamping the buffers
 it holds, and checks no buffer is shared and none is lost; it fills and
 empties every slot as well.
 ---
- ggml/src/ggml-cuda/batch-copy.cu              |   6 +
- src/CMakeLists.txt                            |   2 +
- src/llama-memory-recurrent.cpp                |  16 ++
- src/llama-memory-recurrent.h                  |   3 +
- src/skippy/checkpoint_pool.h                  | 184 ++++++++++++++++++
- src/skippy/model_loading.cpp                  |  20 ++
- src/skippy/resident_prefix.cpp                |  69 +++++--
- src/skippy/runtime_types.h                    |  12 +-
- src/skippy/tests/checkpoint_pool.cpp          | 137 +++++++++++++
- .../tests/resident_checkpoint_timing.cpp      |  42 +++-
- src/skippy/tests/sampling_history.cpp         |   5 +
- 11 files changed, 466 insertions(+), 30 deletions(-)
+ ggml/src/ggml-cuda/batch-copy.cu      |   6 +
+ src/CMakeLists.txt                    |   2 +
+ src/llama-memory-recurrent.cpp        |  16 +++
+ src/llama-memory-recurrent.h          |   3 +
+ src/skippy/checkpoint_pool.h          | 184 ++++++++++++++++++++++++++
+ src/skippy/model_loading.cpp          |  20 +++
+ src/skippy/resident_prefix.cpp        |  69 +++++++---
+ src/skippy/runtime_types.h            |  12 +-
+ src/skippy/tests/checkpoint_pool.cpp  | 137 +++++++++++++++++++
+ src/skippy/tests/sampling_history.cpp |   5 +
+ 10 files changed, 426 insertions(+), 28 deletions(-)
  create mode 100644 src/skippy/checkpoint_pool.h
  create mode 100644 src/skippy/tests/checkpoint_pool.cpp
 
@@ -98,10 +97,10 @@ index 920b2b15d35532a3640edaa6e9ebf2a7267bdadc..cf1fc9b5b2384e0d9ed01ffebf472737
      if (end - begin > payload_bytes && end - begin - payload_bytes > payload_bytes) {
          return false;
 diff --git a/src/CMakeLists.txt b/src/CMakeLists.txt
-index e80cf7b086528b51388f761ddc7a36be278952da..14751e0e5dffbbebff258010a6bbb4823686560f 100644
+index 09e09e2750ef7099206d5f23ca424b5cc2cd06f0..174b946f31839c05d2fb571a24b418de9a25bc0f 100644
 --- a/src/CMakeLists.txt
 +++ b/src/CMakeLists.txt
-@@ -480,11 +480,13 @@ if (LLAMA_STAGE_BUILD_TESTS)
+@@ -482,11 +482,13 @@ if (LLAMA_STAGE_BUILD_TESTS)
          skippy/tests/sampling_history.cpp
          skippy/tests/resident_checkpoint_gpu.cpp
          skippy/tests/resident_checkpoint_timing.cpp
@@ -347,7 +346,7 @@ index 0000000000000000000000000000000000000000..0429fc2bb2510d4307d9d9820da87ef1
 +    std::unique_ptr<slot_table> slots;
 +};
 diff --git a/src/skippy/model_loading.cpp b/src/skippy/model_loading.cpp
-index a7290bf2a0ebf4359212c4ed4df0dafc5dc1efc6..a644d5a152cdb46811d17b0313face8883b66579 100644
+index f5072b2ef2fe060f706ccf72fae720beabb2abdf..6ee20bbcb1a9c23c2ea3b1208253889f1610c214 100644
 --- a/src/skippy/model_loading.cpp
 +++ b/src/skippy/model_loading.cpp
 @@ -11,6 +11,7 @@
@@ -358,7 +357,7 @@ index a7290bf2a0ebf4359212c4ed4df0dafc5dc1efc6..a644d5a152cdb46811d17b0313face88
  #include "llama-kv-cache.h"
  #include "llama-kv-cache-iswa.h"
  #include "llama-kv-cache-dsa.h"
-@@ -62,6 +63,19 @@ using json = nlohmann::ordered_json;
+@@ -63,6 +64,19 @@ using json = nlohmann::ordered_json;
  #include "skippy/runtime_support.h"
  #include "skippy/runtime_types.h"
  
@@ -378,7 +377,7 @@ index a7290bf2a0ebf4359212c4ed4df0dafc5dc1efc6..a644d5a152cdb46811d17b0313face88
  static uint64_t skippy_runtime_event_timestamp_mono_ns() {
      const int64_t now_us = ggml_time_us();
      return now_us > 0 ? static_cast<uint64_t>(now_us) * UINT64_C(1000) : 0;
-@@ -796,6 +810,12 @@ enum skippy_status skippy_finish_model_open(
+@@ -797,6 +811,12 @@ enum skippy_status skippy_finish_model_open(
          return SKIPPY_STATUS_RUNTIME_ERROR;
      }
      skippy_apply_kv_memory_config(stage_model->ctx->get_memory(), config);
@@ -392,10 +391,10 @@ index a7290bf2a0ebf4359212c4ed4df0dafc5dc1efc6..a644d5a152cdb46811d17b0313face88
      const auto fail_boundary_load = [&](const char * message) {
          if (event_scope != nullptr) {
 diff --git a/src/skippy/resident_prefix.cpp b/src/skippy/resident_prefix.cpp
-index f331ab2ea5b7735cb5b5f592d6cdbbb31ee06868..57bdb69586364eb0c9b5cf2794539db424c558e2 100644
+index 51021fc9a9389e14ee68625b2dd94b26adb4906d..e4c631d8781a718290e34bc43ec1552fa99d0e82 100644
 --- a/src/skippy/resident_prefix.cpp
 +++ b/src/skippy/resident_prefix.cpp
-@@ -4,6 +4,7 @@
+@@ -5,6 +5,7 @@
  #include "skippy/runtime_support.h"
  #include "skippy/runtime_types.h"
  #include "skippy-verify-checkpoint.h"
@@ -403,7 +402,7 @@ index f331ab2ea5b7735cb5b5f592d6cdbbb31ee06868..57bdb69586364eb0c9b5cf2794539db4
  #include "llama-io.h"
  #include "llama-kv-cache.h"
  #include "llama-kv-cache-iswa.h"
-@@ -15,12 +16,43 @@
+@@ -12,12 +13,43 @@
  #include "llama-memory-hybrid-iswa.h"
  #include "llama-memory-recurrent.h"
  #include "ggml-backend.h"
@@ -447,7 +446,7 @@ index f331ab2ea5b7735cb5b5f592d6cdbbb31ee06868..57bdb69586364eb0c9b5cf2794539db4
  namespace {
  
  // These adapters cover complete memory objects, not model-family names. Never
-@@ -86,7 +118,6 @@ private:
+@@ -83,7 +115,6 @@ private:
  
  class checkpoint_reader final : public llama_io_read_i {
  public:
@@ -455,7 +454,7 @@ index f331ab2ea5b7735cb5b5f592d6cdbbb31ee06868..57bdb69586364eb0c9b5cf2794539db4
      checkpoint_reader(const uint8_t * payload, size_t bytes) : payload(payload), bytes(bytes) {}
      void read(void * destination, size_t bytes) override {
          require(bytes);
-@@ -154,9 +185,10 @@ skippy_status restore_checkpoint(skippy_session * session, int32_t cache_seq_id,
+@@ -151,9 +182,10 @@ skippy_status restore_checkpoint(skippy_session * session, int32_t cache_seq_id,
      const auto & checkpoint = session->stage_model->resident_prefixes.at(cache_seq_id);
      try {
          if (auto * recurrent = skippy_memory_recurrent_adapter(memory)) {
@@ -468,7 +467,7 @@ index f331ab2ea5b7735cb5b5f592d6cdbbb31ee06868..57bdb69586364eb0c9b5cf2794539db4
                  throw std::runtime_error("resident recurrent checkpoint has trailing data");
              }
          }
-@@ -249,18 +281,11 @@ enum skippy_status skippy_session_save_prefix(skippy_session * session, int32_t
+@@ -268,18 +300,11 @@ enum skippy_status skippy_session_save_prefix(skippy_session * session, int32_t
          skippy_synchronize_context_if_pending(session->stage_model);
          auto * memory = session->ctx->get_memory();
          if (auto * recurrent = skippy_memory_recurrent_adapter(memory)) {
@@ -491,7 +490,7 @@ index f331ab2ea5b7735cb5b5f592d6cdbbb31ee06868..57bdb69586364eb0c9b5cf2794539db4
              }
              // Upstream's host writer defers tensor reads until destruction.
              // Finish them while the destination and resident owner are stable,
-@@ -327,8 +352,9 @@ enum skippy_status skippy_session_drop_sequence(skippy_session * session, int32_
+@@ -346,8 +371,9 @@ enum skippy_status skippy_session_drop_sequence(skippy_session * session, int32_
          auto & checkpoints = session->stage_model->resident_prefixes;
          const auto found = checkpoints.find(cache_seq_id);
          if (found != checkpoints.end()) {
@@ -503,7 +502,7 @@ index f331ab2ea5b7735cb5b5f592d6cdbbb31ee06868..57bdb69586364eb0c9b5cf2794539db4
              checkpoints.erase(found);
          }
          return skippy_success(error);
-@@ -349,7 +375,8 @@ enum skippy_status skippy_session_resident_prefix_bytes(skippy_session * session
+@@ -368,7 +394,8 @@ enum skippy_status skippy_session_resident_prefix_bytes(skippy_session * session
          const auto & checkpoints = session->stage_model->resident_prefixes;
          const auto found = checkpoints.find(cache_seq_id);
          if (found != checkpoints.end()) {
@@ -513,7 +512,7 @@ index f331ab2ea5b7735cb5b5f592d6cdbbb31ee06868..57bdb69586364eb0c9b5cf2794539db4
          }
          return skippy_success(error);
      } catch (const std::exception & exception) { return native_error(error, exception); }
-@@ -433,13 +460,13 @@ enum skippy_status skippy_session_export_resident_recurrent_state(skippy_session
+@@ -391,13 +418,13 @@ enum skippy_status skippy_session_export_resident_recurrent_state(skippy_session
              return SKIPPY_STATUS_INVALID_ARGUMENT;
          }
          const auto & payload = found->second.recurrent;
@@ -532,7 +531,7 @@ index f331ab2ea5b7735cb5b5f592d6cdbbb31ee06868..57bdb69586364eb0c9b5cf2794539db4
      } catch (const std::exception & exception) { return native_error(error, exception); }
  }
 diff --git a/src/skippy/runtime_types.h b/src/skippy/runtime_types.h
-index 363ebfd3d2e17116f9b0d3f5c0bb9deb09881128..e1b99074f9351856bcb0b1a201085dab94471e40 100644
+index 2bfca524a23ca6e6d46baa89e38b9f0b15aaeff9..551fc3c1c9d8bd5ac24f42343f18c4e57b48c471 100644
 --- a/src/skippy/runtime_types.h
 +++ b/src/skippy/runtime_types.h
 @@ -5,6 +5,7 @@
@@ -718,84 +717,11 @@ index 0000000000000000000000000000000000000000..2077ca1fb79a6e08e2deb9a8ac93b4f0
 +    std::printf("checkpoint pool: ok\n");
 +    return 0;
 +}
-diff --git a/src/skippy/tests/resident_checkpoint_timing.cpp b/src/skippy/tests/resident_checkpoint_timing.cpp
-index 73390522c5dcd366446eabafca50e6a7e622c115..8526fac7908e312789f54b57b7d1eef1a397d0ee 100644
---- a/src/skippy/tests/resident_checkpoint_timing.cpp
-+++ b/src/skippy/tests/resident_checkpoint_timing.cpp
-@@ -1,6 +1,7 @@
- // Opt-in real-model timing of resident checkpoints: what saving, restoring and
--// dropping one costs, and how copying a recurrent state to the host splits into
--// allocating host memory and moving the bytes.
-+// dropping one costs, how copying a recurrent state to the host splits into
-+// allocating host memory and moving the bytes, and what a first save costs
-+// with nothing pooled against a pool warmed for twice the lanes.
- #include "skippy.h"
- #include "../runtime_types.h"
- #include "llama-model.h"
-@@ -12,6 +13,8 @@
- #include <cstdlib>
- #include <cstring>
- #include <functional>
-+#include <iterator>
-+#include <mutex>
- #include <string>
- #include <vector>
- 
-@@ -20,6 +23,7 @@ int skippy_test_resident_checkpoint_timing(const char * model_path, skippy_runti
- namespace {
- constexpr int32_t cache_id = 8;
- constexpr size_t rounds = 12;
-+constexpr size_t first_save_rounds = 6;
- 
- #define REQUIRE(condition) do { if (!(condition)) { \
-     std::fprintf(stderr, "checkpoint timing failed: %s at %s:%d\n", #condition, __FILE__, __LINE__); \
-@@ -167,7 +171,41 @@ int skippy_test_resident_checkpoint_timing(const char * model_path, skippy_runti
-             REQUIRE(zeroed.back() == 0);
-         }));
-     }
-+    Samples cold{"first_save_cold_pool", {}}, warmed{"first_save_warm_pool", {}},
-+            warming{"warm_pool_lanes_x2", {}};
-+    const size_t warm_count = 2 * model->lane_count;
-+    const auto save_then_drop = [&] {
-+        const double ms = timed([&] {
-+            skippy_error * e = nullptr;
-+            ok(skippy_session_save_prefix(session, cache_id, count, &e), e);
-+        });
-+        skippy_error * e = nullptr;
-+        ok(skippy_session_drop_sequence(session, cache_id, &e), e);
-+        return ms;
-+    };
-+    const auto empty_pool = [&] {
-+        std::lock_guard<std::mutex> lock(model->resident_prefix_mutex);
-+        model->checkpoint_pool = skippy_checkpoint_pool(model->checkpoint_pool.buffer_size(),
-+                model->checkpoint_pool.pinned_type());
-+    };
-+    std::generate_n(std::back_inserter(cold.ms), first_save_rounds, [&] {
-+        empty_pool();
-+        return save_then_drop();
-+    });
-+    std::generate_n(std::back_inserter(warmed.ms), first_save_rounds, [&] {
-+        empty_pool();
-+        warming.ms.push_back(timed([&] {
-+            std::lock_guard<std::mutex> lock(model->resident_prefix_mutex);
-+            model->checkpoint_pool.reserve(warm_count, warm_count);
-+        }));
-+        return save_then_drop();
-+    });
-     for (const auto * samples : {&save, &restore, &release, &drop, &drop_absent}) { report(*samples, bytes); }
-+    if (bytes) {
-+        report(cold, bytes);
-+        report(warmed, bytes);
-+        report(warming, bytes * warm_count);
-+    }
-     for (const auto * samples : {&fresh, &free_vector, &reused, &pinned, &alloc}) {
-         if (!samples->ms.empty()) { report(*samples, bytes); }
-     }
 diff --git a/src/skippy/tests/sampling_history.cpp b/src/skippy/tests/sampling_history.cpp
-index e960fda4bf69931d032437c048b4c008dbed592c..c9654aca32e28c7e9e8631ed20f88570bfa850e2 100644
+index 117ae4cc85184060315c36bb74b2c59073a2b6ec..d1e9c66fdbf1ad578b5487d403221348e528db1a 100644
 --- a/src/skippy/tests/sampling_history.cpp
 +++ b/src/skippy/tests/sampling_history.cpp
-@@ -28,6 +28,7 @@ static const skippy::log_gate::installer skippy_log_gate_installer{};
+@@ -29,6 +29,7 @@ static const skippy::log_gate::installer skippy_log_gate_installer{};
  
  int skippy_test_resident_checkpoint_gpu(const char * model_path, skippy_runtime_config config);
  int skippy_test_resident_checkpoint_timing(const char * model_path, skippy_runtime_config config);
@@ -803,7 +729,7 @@ index e960fda4bf69931d032437c048b4c008dbed592c..c9654aca32e28c7e9e8631ed20f88570
  int skippy_test_resident_checkpoint_writer();
  
  namespace {
-@@ -750,6 +751,7 @@ void resident_prefix_ownership(skippy_model * model, bool typed = false) {
+@@ -751,6 +752,7 @@ void resident_prefix_ownership(skippy_model * model, bool typed = false) {
      CHECK(checkpoint_bytes >= prefix.size() * sizeof(llama_token));
      const auto source_page = export_page(source, prefix.size());
      snapshot persistent(source, false);
@@ -811,7 +737,7 @@ index e960fda4bf69931d032437c048b4c008dbed592c..c9654aca32e28c7e9e8631ed20f88570
      if (typed) { verify_typed_attention(model, persistent.page); }
      if (require_recurrent) {
          CHECK(checkpoint_bytes > prefix.size() * sizeof(llama_token));
-@@ -1032,6 +1034,9 @@ int main(int argc, char ** argv) {
+@@ -1033,6 +1035,9 @@ int main(int argc, char ** argv) {
      if (argc == 2 && std::strcmp(argv[1], "resident-writer") == 0) {
          return 0;
      }
@@ -821,3 +747,6 @@ index e960fda4bf69931d032437c048b4c008dbed592c..c9654aca32e28c7e9e8631ed20f88570
      if (argc == 2 && std::strcmp(argv[1], "resident-gpu-long") == 0) {
          const char * model_path = std::getenv("SKIPPY_NATIVE_TEST_REAL_MODEL");
          if (!model_path) { std::fprintf(stderr, "SKIPPY_NATIVE_TEST_REAL_MODEL is unset; skipping real GPU checkpoint proof\n"); return 77; }
+-- 
+2.54.0 (Apple Git-157)
+

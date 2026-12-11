@@ -1,4 +1,4 @@
-From aa1c8b43c9e855554740e43e3160b5e75335ea93 Mon Sep 17 00:00:00 2001
+From c08692078332d6d27d31cbc141db8b7af3ae1d5d Mon Sep 17 00:00:00 2001
 From: Skippy <build@skippy.local>
 Date: Sat, 28 Nov 2026 08:27:27 +1100
 Subject: [PATCH] skippy: add receipt recorder and replay
@@ -144,7 +144,7 @@ ABI 0.1.78 -> 0.1.91.
  create mode 100644 src/skippy/receipts_values.h
 
 diff --git a/CMakeLists.txt b/CMakeLists.txt
-index ecf2f4e140b130983872136b13aaa639607cba95..2a3b16f93214900178117402ecbbc988535fd57e 100644
+index 36bc345eb29f9cbda57509f3775367e0f4c5acb2..aab15ce025dd81c6db80732886f273d147c6aac1 100644
 --- a/CMakeLists.txt
 +++ b/CMakeLists.txt
 @@ -297,6 +297,7 @@ set(LLAMA_BIN_INSTALL_DIR     ${CMAKE_INSTALL_BINDIR}     CACHE PATH "Location o
@@ -153,8 +153,8 @@ index ecf2f4e140b130983872136b13aaa639607cba95..2a3b16f93214900178117402ecbbc988
      ${CMAKE_CURRENT_SOURCE_DIR}/include/llama.h
 +    ${CMAKE_CURRENT_SOURCE_DIR}/include/llama-receipt.h
      ${CMAKE_CURRENT_SOURCE_DIR}/include/llama-stage-plan.h
+     ${CMAKE_CURRENT_SOURCE_DIR}/include/llama-state.h
      ${CMAKE_CURRENT_SOURCE_DIR}/include/skippy.h
-     ${CMAKE_CURRENT_SOURCE_DIR}/include/llama-cpp.h)
 diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
 index 18485449f0c3a02e522645c2263311cae0ade483..3580978635ef6f79cf008f7d09e99e1c1752221a 100644
 --- a/ggml/src/ggml-cuda/ggml-cuda.cu
@@ -1396,7 +1396,7 @@ index 5e745c5f299751f1576793c243874d4c5f362ef3..8cfcc10b14cf03ccb31066d3bfef392b
  enum skippy_sampler_type {
      SKIPPY_SAMPLER_PENALTIES = 1,
 diff --git a/src/CMakeLists.txt b/src/CMakeLists.txt
-index 70b52a53805fc0338e41209211b865f4be730252..42600b9e813364d039faa05d1b38fa301fb463d0 100644
+index fbacd0e3c7bcdd9ea857d640e50c67bba521412c..ea3b51a02535db1a987662e855e28c1b91b2bc09 100644
 --- a/src/CMakeLists.txt
 +++ b/src/CMakeLists.txt
 @@ -47,6 +47,7 @@ set(LLAMA_CORE_SOURCES
@@ -1405,9 +1405,9 @@ index 70b52a53805fc0338e41209211b865f4be730252..42600b9e813364d039faa05d1b38fa30
              ../include/llama.h
 +            ../include/llama-receipt.h
              ../include/llama-stage-plan.h
+             ../include/llama-state.h
              ${LLAMA_CORE_SOURCES}
-             llama-events.cpp
-@@ -87,6 +88,17 @@ add_library(llama
+@@ -89,6 +90,17 @@ add_library(llama
              skippy/sampling_config.cpp
              skippy/chat_sampling.cpp
              skippy/sampling_vocab.cpp
@@ -1425,16 +1425,16 @@ index 70b52a53805fc0338e41209211b865f4be730252..42600b9e813364d039faa05d1b38fa30
              skippy/stage_slice_plan.cpp
              skippy/stage_plan.cpp
              skippy/stage_realization.cpp
-@@ -111,7 +123,7 @@ set_target_properties(llama PROPERTIES
+@@ -113,7 +125,7 @@ set_target_properties(llama PROPERTIES
  )
  
  # exclude non-model sources from unity build
--set_source_files_properties(${LLAMA_CORE_SOURCES} ../include/llama.h ../include/llama-stage-plan.h unicode.h ../common/reasoning-budget.cpp
-+set_source_files_properties(${LLAMA_CORE_SOURCES} ../include/llama.h ../include/llama-receipt.h ../include/llama-stage-plan.h unicode.h ../common/reasoning-budget.cpp
+-set_source_files_properties(${LLAMA_CORE_SOURCES} ../include/llama.h ../include/llama-stage-plan.h ../include/llama-state.h llama-state.cpp unicode.h ../common/reasoning-budget.cpp
++set_source_files_properties(${LLAMA_CORE_SOURCES} ../include/llama.h ../include/llama-receipt.h ../include/llama-stage-plan.h ../include/llama-state.h llama-state.cpp unicode.h ../common/reasoning-budget.cpp
      ../common/sampling.cpp ../common/sampling-config.cpp ../common/sampling-timing.cpp
      ../common/tokenization.cpp ../common/regex-escape.cpp ../common/log-terminal.cpp
      ../common/log.cpp ../common/json.cpp
-@@ -124,6 +136,14 @@ set_source_files_properties(${LLAMA_CORE_SOURCES} ../include/llama.h ../include/
+@@ -126,6 +138,14 @@ set_source_files_properties(${LLAMA_CORE_SOURCES} ../include/llama.h ../include/
  set_source_files_properties(${LLAMA_MODELS_SOURCES}
      PROPERTIES SKIP_UNITY_BUILD_INCLUSION ON)
  
@@ -1578,7 +1578,7 @@ index ff653874873ae6ff96922e1bb008ce371033912b..14d1c0eb48f302a7ab6165524af3ae99
      if ((cache_capabilities & skippy_cache_admitted_capabilities) != skippy_cache_admitted_capabilities) {
          LLAMA_LOG_ERROR("%s: reserved graph state exceeds loaded cache admission\n", __func__);
 diff --git a/src/llama-context.h b/src/llama-context.h
-index e09428d41be74052aadb0b914977b376c7b3e6be..df590576a933d8cc24b1b81d609ed623171f17dd 100644
+index 9bac7f30424b34dfff9f498fb5569f628ddc4bdc..625ff197233c6b7dbec8457b40b0636ebd90c1f6 100644
 --- a/src/llama-context.h
 +++ b/src/llama-context.h
 @@ -50,6 +50,7 @@ llama_context * llama_init_from_model_with_graph_inputs(
@@ -1702,7 +1702,7 @@ index 6e12da7921b583544e3304596071bd4621a43cf0..22d7180957033d8fb1b5887a8ce7c91d
      std::vector<skippy_input_choice> input_choices;
  
 diff --git a/src/llama-kv-cache.cpp b/src/llama-kv-cache.cpp
-index bc8fdc0585c52bc840e7a8f133b2b9dc90baa4c6..276a1a02c30fa9e7834c4a78dee3bb1a04a0a2f3 100644
+index 7ca538573b5a65ea2b78f63fb74ec4cc3c0d7d28..bbd150ea6854b8646eb47a777b18d0fcd1a9102b 100644
 --- a/src/llama-kv-cache.cpp
 +++ b/src/llama-kv-cache.cpp
 @@ -6,6 +6,7 @@
@@ -1710,7 +1710,7 @@ index bc8fdc0585c52bc840e7a8f133b2b9dc90baa4c6..276a1a02c30fa9e7834c4a78dee3bb1a
  #include "llama-model.h"
  #include "llama-context.h"
 +#include "llama-receipt.h"
- #include "skippy.h"
+ #include "llama-state.h"
  
  #include <algorithm>
 @@ -551,6 +552,8 @@ void llama_kv_cache::init_rotation(const char * name_tag) {
@@ -2147,7 +2147,7 @@ index bc8fdc0585c52bc840e7a8f133b2b9dc90baa4c6..276a1a02c30fa9e7834c4a78dee3bb1a
      // Full-cache and update contexts do not carry a concrete ubatch/slot pair.
      if (ubatches.empty() || sinfos.empty() || i_cur >= ubatches.size() || i_cur >= sinfos.size()) {
 diff --git a/src/llama-kv-cache.h b/src/llama-kv-cache.h
-index b719f22c1857bc6d9550800fa7dc70d14508394b..914cb0a175a9bdbde2aab904152514481aae6371 100644
+index cca7a38507c26962ec8f8d47a13efa439ab5fdcc..6e7eb5fff4e9cded43a7013f4e2dc6dfb63d8538 100644
 --- a/src/llama-kv-cache.h
 +++ b/src/llama-kv-cache.h
 @@ -5,7 +5,10 @@
@@ -8640,12 +8640,12 @@ index 481528345e1e9f936ab159cd78e6c901f0b794ec..9791cd17daab9b74728b282c2cf1f6a8
      ggml_cgraph * graph = ggml_new_graph_custom(
              result.get_ctx(), result.get_max_nodes(), false);
 diff --git a/tests/test-skippy-kv-page-export.cpp b/tests/test-skippy-kv-page-export.cpp
-index 8c109c1e9ab8fa8d88a5f3d0f11a14ea364c278d..6cb202dcd649d8dc15bb39b024e214003f7ff495 100644
+index b8ba25adbbb9edfb90473a4bd32498ec65ceb970..fdfa6f7850d0ff6359cb23573bb2529d84373a3f 100644
 --- a/tests/test-skippy-kv-page-export.cpp
 +++ b/tests/test-skippy-kv-page-export.cpp
 @@ -1,3 +1,4 @@
 +#include "llama-receipt.h"
- #include "skippy.h"
+ #include "llama-state.h"
  #include "ggml-alloc.h"
  #include "ggml-cpu.h"
 @@ -274,7 +275,29 @@ int main() {
@@ -8688,7 +8688,7 @@ index 8c109c1e9ab8fa8d88a5f3d0f11a14ea364c278d..6cb202dcd649d8dc15bb39b024e21400
 +    }
  
      uint8_t empty_payload = 0;
-     skippy_kv_page_desc invalid_range_desc = desc;
+     llama_kv_page_desc invalid_range_desc = desc;
 @@ -300,6 +327,10 @@ int main() {
          fprintf(stderr, "out-of-bounds KV page layer range was accepted\n");
          return 1;

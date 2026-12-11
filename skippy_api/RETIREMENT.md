@@ -1,6 +1,6 @@
 # `llama_cpp/patches` Retirement Ledger
 
-Snapshot at `origin/main` (`33618ce6`): **84** core patches (`llama_cpp/patches/*.patch`) + **27** `model_support` patches (`llama_cpp/patches/model_support/*.patch`) = **111 patches total** (zero unclassified; **112 -> 111** in R4-2D via deletion of `model_support/0005`), and **86** `skippy_*` bindings in `crates/skippy-ffi/src/bindings/skippy.rs` (158 at the snapshot; R2-B retired the 11 `skippy_asr_*` functions, R3-D retired the 13 Clef/N-gram/device functions: 6 `skippy_clef_*`, 5 `skippy_ngram_cache_*`, 2 `skippy_backend_device_*`, R4-1D retired 16 functions: 6 `skippy_laya_*`, 7 `skippy_model_info_*`/`skippy_write_gguf_*`, and 3 `skippy_{tokenize,detokenize,token_is_eog}`, R4-2D retired 5 functions: `skippy_session_last_token_signal`, `skippy_session_signal_window`, `skippy_system_one_canvas_length`, `skippy_system_one_read`, and `skippy_model_supports_causal_readout`, R4-3D retired 5 functions: `skippy_model_workload_info_v1`, `skippy_session_embed`, `skippy_session_rerank`, `skippy_session_encode_prompt`, and `skippy_model_native_model`, R4-3B-D retired 5 functions: `skippy_set_native_span_callback`, `skippy_set_gpu_command_timing_callback`, `skippy_set_trace_tag`, `skippy_session_take_token_logprobs`, and `skippy_session_batch_size`, and R4-5B retired all 18 `skippy_*receipt*` bindings while adding temporary `skippy_model_llama_context` retiring in Slice 3C).
+Snapshot at `origin/main` (`33618ce6`): **84** core patches (`llama_cpp/patches/*.patch`) + **27** `model_support` patches (`llama_cpp/patches/model_support/*.patch`) = **111 patches total** (zero unclassified; **112 -> 111** in R4-2D via deletion of `model_support/0005`), and **55** `skippy_*` bindings in `crates/skippy-ffi/src/bindings/skippy.rs` (158 at the snapshot; R2-B retired the 11 `skippy_asr_*` functions, R3-D retired the 13 Clef/N-gram/device functions: 6 `skippy_clef_*`, 5 `skippy_ngram_cache_*`, 2 `skippy_backend_device_*`, R4-1D retired 16 functions: 6 `skippy_laya_*`, 7 `skippy_model_info_*`/`skippy_write_gguf_*`, and 3 `skippy_{tokenize,detokenize,token_is_eog}`, R4-2D retired 5 functions: `skippy_session_last_token_signal`, `skippy_session_signal_window`, `skippy_system_one_canvas_length`, `skippy_system_one_read`, and `skippy_model_supports_causal_readout`, R4-3D retired 5 functions: `skippy_model_workload_info_v1`, `skippy_session_embed`, `skippy_session_rerank`, `skippy_session_encode_prompt`, and `skippy_model_native_model`, R4-3B-D retired 5 functions: `skippy_set_native_span_callback`, `skippy_set_gpu_command_timing_callback`, `skippy_set_trace_tag`, `skippy_session_take_token_logprobs`, and `skippy_session_batch_size`, R4-5B retired all 18 `skippy_*receipt*` bindings while adding temporary `skippy_model_llama_context`, R4-3C-1 retired 18 `stage_plan`/`event` bindings -> 68, and R4-4B-1 retired the 13 model-memory query, state export/import, and KV-page/CacheGen bindings -> **55**).
 
 Target end-state: `include/skippy/*` and `src/skippy/*` are completely removed from `llama_cpp/patches/`, leaving only `KEEP-LLAMA-INTERNAL` and `UPSTREAM-FIX` patches.
 
@@ -27,7 +27,7 @@ Target end-state: `include/skippy/*` and `src/skippy/*` are completely removed f
 | **R4 Slice 1** | `workloads.cpp`, `tokenization.cpp`, `devices.cpp`, `events.cpp`, `model_package.cpp`, `ms/0005` (`laya`, ex-`0006`) | **Partial (R4-1D, R4-3D)**: retired `skippy_{tokenize,detokenize,token_is_eog}` from `0001`/`0002`, retired `model_package.{h,cpp}` from `0001`/`0002`/`0005`/core `0006` tests, and shrank `ms/0005` (ex-`0006`) to `tools/laya` C ABI (`134 -> 118` bindings; `laya.rs`, `gguf_writer.rs`, `native.rs` cut over to `skippy-api-rs`); `workloads.{h,cpp}` retired in R4-3D. `events.cpp` and chat-template helpers in `tokenization.cpp` remain | R1 |
 | **R4 Slice 2** | `sampling*.cpp`, `chat_sampling.cpp`, `signals` | **Partial (R4-2D)**: retired `include/skippy/signals.h`, `SKIPPY_FEATURE_GENERATION_SIGNALS`, `signal_history`, `skippy_compute_token_signal*`, `skippy_record_signal`, and `skippy_session_{last_token_signal,signal_window}` from `0001`/`0002`/`0007`/`0015`/`0020`/`ms/0009`/`ms/0025`; `session.rs` & `types.rs` cut over to `skippy-api-rs` (`118 -> 113` bindings, `112 -> 111` patches). Remaining `sampling*.cpp` / `chat_sampling.cpp` cutover stays for follow-up | R1 + `logit_math` |
 | **R4 Slice 3** | `stage_plan*.cpp`, `stage_execution_contract.cpp`, `model_source.cpp`, `workloads.cpp`, `tracing`, `logprobs` | **Partial (R4-3D, R4-3B-D)**: retired `include/skippy/workloads.h`, `src/skippy/{workloads.cpp,workloads_internal.h,rerank_template.h}`, `SKIPPY_FEATURE_NON_CHAT_WORKLOADS`, and 5 `skippy_*` bindings (`skippy_model_workload_info_v1`, `skippy_session_{embed,rerank,encode_prompt}`, `skippy_model_native_model`; `113 -> 108`); R4-3B-D retired `include/skippy/{tracing,logprobs}.h`, `src/skippy/{tracing,logprobs}.cpp`, `SKIPPY_FEATURE_NATIVE_TRACING`, and 5 `skippy_*` bindings (`skippy_set_{native_span_callback,gpu_command_timing_callback,trace_tag}`, `skippy_session_take_token_logprobs`, `skippy_session_batch_size`; `108 -> 103`), switched internal tracing to `include/llama.h` (`llama_trace_span`) + `src/llama-trace.cpp` hooked by `BackendTracingHost`, cut `native_tracing` over to `skippy::TraceCollector`, logprobs over to `skippy::SessionState` + `skippy::compute_context_token_logprobs`, and batch size over to `llama_n_batch`. Remaining `stage_plan*` / `stage_execution_contract` C ABI retirement stays for Slice 3 follow-up | R1 |
-| **R4 Slice 4** | `speculative_decoding.cpp`, `verification.cpp`, resident prefix/checkpoint (`0020`, `0027`, `0028`, `0035`, `0064`–`0066`, `0072`) | Delete `0064`–`0065`, `0072`; shrink `0020`/`0035`/`0066` | R1 |
+| **R4 Slice 4** | `speculative_decoding.cpp`, `verification.cpp`, resident prefix/checkpoint (`0020`, `0027`, `0028`, `0035`, `0064`–`0066`, `0072`) | **Partial (R4-4B-1)**: retired the 13 model-memory query, state export/import, and KV-page/CacheGen bindings (`68 -> 55`) from `include/skippy/state.h` & `src/skippy/{state,state_memory}.cpp` onto `include/llama-state.h` (`llama_*`), `skippy_api` (`resident_prefix.{h,cpp}`, `kv_pages.{h,cpp}`), and `skippy-api-rs` (`skippy::state`); `skippy-runtime/{native,session,kv_pages,types,checkpoint_shape}.rs` cut over. Remaining resident-prefix/checkpoint (`skippy_import_checkpoint`) and verify-window retirement stays for 4B-2 | R1 |
 | **R4 Slice 5** | Receipt recorder/replay host half (`model_support/0025`, ex-`0026`) | **Done (R4-5A + R4-5B)**: pure receipt core in `skippy_api/{include,src}/receipts_*`, native wrapper in `include/llama/receipts{,_runtime}.h` + `src/llama/receipts{,_runtime}.cpp`, and Rust bridge in `skippy-api-rs` (`skippy::receipts`); `ms/0025` decoupled onto `include/llama-receipt.h`; `include/skippy/receipts.h`, `src/skippy/receipts_source.cpp`, and all 18 `skippy_*receipt*` bindings retired (`103 -> 86`, `+1` temporary `skippy_model_llama_context` retiring in Slice 3C); `skippy-runtime` cut over | R1 |
 
 ## Core Patches (`llama_cpp/patches/*.patch` — 84)
@@ -151,7 +151,7 @@ Target end-state: `include/skippy/*` and `src/skippy/*` are completely removed f
 | `0026-skippy-reserve-resident-checkpoint-buffers-from-the.patch` | `RETIRE-FULL` | `include/llama/resident_prefix.h` (new) | `resident_prefix.rs`, `kv_pages.rs` |
 | `0027-skippy-import-stage-checkpoints-whole-and-check-recurrent-imports.patch` | `RETIRE-FULL` | `include/llama/resident_prefix.h` (new) | `resident_prefix.rs`, `kv_pages.rs` |
 
-## `skippy-ffi` Symbol Coverage (68 `skippy_*` bindings)
+## `skippy-ffi` Symbol Coverage (55 `skippy_*` bindings)
 
 | Symbol | Current Coverage / Target Wave | Live Callers |
 |---|---|---|
@@ -165,60 +165,47 @@ Target end-state: `include/skippy/*` and `src/skippy/*` are completely removed f
 | `skippy_decode_step_sampled` | Wave R3d / R4 Slice 2 | `session.rs` |
 | `skippy_decode_step_sampled_mtp` | Wave R3d / R4 Slice 2 | `session.rs` |
 | `skippy_error_free` | Covered (`skippy_api` `origin/main`) | `error.rs`, `receipts.rs` |
-| `skippy_export_full_state` | Wave R4 Slice 3 (`stage_plan` / `session` / `native`) | `kv_pages.rs` |
-| `skippy_export_kv_page` | Wave R4 Slice 4 | `kv_pages.rs` |
-| `skippy_export_recurrent_state` | Wave R4 Slice 4 | `kv_pages.rs` |
-| `skippy_export_state` | Wave R4 Slice 3 (`stage_plan` / `session` / `native`) | `kv_pages.rs` |
-| `skippy_import_cachegen_kv_page_v1` | Wave R4 Slice 4 | `kv_pages.rs` |
-| `skippy_import_checkpoint` | Wave R4 Slice 4 | `kv_pages.rs` |
-| `skippy_import_full_state` | Wave R4 Slice 3 (`stage_plan` / `session` / `native`) | `kv_pages.rs` |
-| `skippy_import_kv_page` | Wave R4 Slice 4 | `kv_pages.rs` |
-| `skippy_import_recurrent_state` | Wave R4 Slice 4 | `kv_pages.rs` |
-| `skippy_import_state` | Wave R4 Slice 3 (`stage_plan` / `session` / `native`) | `kv_pages.rs` |
+| `skippy_import_checkpoint` | Wave R4 Slice 4 (4B-2) | `kv_pages.rs` |
 | `skippy_iteration_batch_sampled` | Wave R3d / R4 Slice 2 | `span_components.rs`, `native_calls.rs`, `iteration_execution.rs` |
 | `skippy_model_attach_mtp_draft_model` | Wave R4 Slice 3 (`stage_plan` / `session` / `native`) | `native.rs` |
-| `skippy_model_checkpoint_parts` | Wave R4 Slice 4 | `native.rs` |
 | `skippy_model_free` | Covered (`skippy_api` `origin/main`) | `native.rs` |
 | `skippy_model_input_activation_boundary` | Wave R4 Slice 3 (`stage_plan` / `session` / `native`) | `native.rs` |
-| `skippy_model_kv_pool_cells` | Wave R4 Slice 3 (`stage_plan` / `session` / `native`) | `native.rs` |
-| `skippy_model_llama_context` | Temporary (Wave R4 Slice 5B; retires in Slice 3C) | `native/receipts.rs`, `native/receipt_attention.rs`, `native/receipt_glue.rs` |
+| `skippy_model_llama_context` | Temporary (Wave R4 Slice 5B / 4B-1; retires in Slice 3C) | `native.rs`, `native/receipts.rs`, `native/receipt_attention.rs`, `native/receipt_glue.rs` |
 | `skippy_model_llama_model` | Wave R4 Slice 3 (`stage_plan` / `session` / `native`) | `native.rs`, `media.rs`, `vocabulary.rs` |
-| `skippy_model_memory_cache_capabilities` | Covered (`skippy_api` `origin/main`) | `native.rs` |
 | `skippy_model_open` | Covered (`skippy_api` `origin/main`) | `speech_recognition.rs`, `logging.rs`, `native.rs`, `runtime_events.rs` (+2) |
 | `skippy_model_open_from_parts` | Covered (`skippy_api` `origin/main`) | `runtime_events.rs`, `native.rs` |
 | `skippy_model_open_from_parts_with_events` | Covered (`skippy_api` `origin/main`) | `runtime_events.rs`, `native.rs` |
 | `skippy_model_open_with_events` | Covered (`skippy_api` `origin/main`) | `runtime_events.rs`, `native.rs` |
 | `skippy_model_output_activation_boundary` | Wave R4 Slice 3 (`stage_plan` / `session` / `native`) | `native.rs` |
-| `skippy_model_reserve_resident_checkpoints` | Wave R4 Slice 4 | `native.rs` |
+| `skippy_model_reserve_resident_checkpoints` | Wave R4 Slice 4 (4B-2) | `native.rs` |
 | `skippy_parse_chat_response_json` | Wave R4 Slice 3 (`stage_plan` / `session` / `native`) | `native.rs`, `README.md`, `qwen35_partial_tool_calls.txt`, `record_partial_tool_calls.cpp` |
 | `skippy_prefill_chunk` | Wave R4 Slice 3 (`stage_plan` / `session` / `native`) | `activation.rs`, `native_timing.rs`, `session.rs` |
 | `skippy_prefill_chunk_frame` | Wave R4 Slice 3 (`stage_plan` / `session` / `native`) | `activation.rs` |
 | `skippy_prefill_chunk_frame_sampled` | Wave R3d / R4 Slice 2 | `activation.rs` |
 | `skippy_prefill_chunk_frame_sampled_with_positions` | Wave R3d / R4 Slice 2 | `activation.rs` |
 | `skippy_prefill_chunk_frame_with_positions` | Wave R4 Slice 3 (`stage_plan` / `session` / `native`) | `activation.rs` |
-| `skippy_retire_verify_checkpoint` | Wave R4 Slice 4 | `session.rs` |
+| `skippy_retire_verify_checkpoint` | Wave R4 Slice 4 (4B-2) | `session.rs` |
 | `skippy_runtime_config_default` | Wave R4 Slice 3 (`stage_plan` / `session` / `native`) | none (re-exported / unused) |
 | `skippy_session_begin_external_decode` | Wave R4 Slice 3 (`stage_plan` / `session` / `native`) | `dflash.rs`, `media.rs` |
 | `skippy_session_configure_chat_sampling` | Wave R3d / R4 Slice 2 | `session.rs` |
 | `skippy_session_copy_output_activation_frame` | Wave R4 Slice 3 (`stage_plan` / `session` / `native`) | `activation.rs` |
 | `skippy_session_create` | Wave R4 Slice 3 (`stage_plan` / `session` / `native`) | `native.rs` |
-| `skippy_session_create_from_resident_prefix` | Wave R4 Slice 4 | `native.rs` |
-| `skippy_session_drop_sequence` | Wave R4 Slice 4 | `session.rs` |
+| `skippy_session_create_from_resident_prefix` | Wave R4 Slice 4 (4B-2) | `native.rs` |
+| `skippy_session_drop_sequence` | Wave R4 Slice 4 (4B-2) | `session.rs` |
 | `skippy_session_end_external_decode` | Wave R4 Slice 3 (`stage_plan` / `session` / `native`) | `media.rs`, `dflash.rs`, `session.rs` |
-| `skippy_session_export_resident_kv_page` | Wave R4 Slice 4 | `resident_prefix.rs` |
-| `skippy_session_export_resident_recurrent_state` | Wave R4 Slice 4 | `resident_prefix.rs` |
+| `skippy_session_export_resident_kv_page` | Wave R4 Slice 4 (4B-2) | `resident_prefix.rs` |
+| `skippy_session_export_resident_recurrent_state` | Wave R4 Slice 4 (4B-2) | `resident_prefix.rs` |
 | `skippy_session_free` | Wave R4 Slice 3 (`stage_plan` / `session` / `native`) | `session.rs`, `lane_lifecycle.rs`, `runtime_state.rs` |
-| `skippy_session_llama_context` | Wave R4 Slice 3 (`stage_plan` / `session` / `native`) | `split.rs`, `session.rs`, `dflash.rs`, `media.rs` |
-| `skippy_session_memory_used_cells` | Wave R4 Slice 4 | `session.rs` |
-| `skippy_session_position` | Wave R4 Slice 3 (`stage_plan` / `session` / `native`) | `session.rs`, `media.rs` |
+| `skippy_session_llama_context` | Wave R4 Slice 3 (`stage_plan` / `session` / `native`) | `split.rs`, `session.rs`, `kv_pages.rs`, `dflash.rs`, `media.rs` |
+| `skippy_session_position` | Wave R4 Slice 3 (`stage_plan` / `session` / `native`) | `session.rs`, `kv_pages.rs`, `media.rs` |
 | `skippy_session_reset` | Wave R4 Slice 3 (`stage_plan` / `session` / `native`) | `session.rs` |
-| `skippy_session_resident_prefix_bytes` | Wave R4 Slice 4 | `session.rs` |
-| `skippy_session_restore_prefix` | Wave R4 Slice 4 | `session.rs` |
+| `skippy_session_resident_prefix_bytes` | Wave R4 Slice 4 (4B-2) | `session.rs` |
+| `skippy_session_restore_prefix` | Wave R4 Slice 4 (4B-2) | `session.rs` |
 | `skippy_session_restore_token_history` | Wave R4 Slice 3 (`stage_plan` / `session` / `native`) | `session.rs` |
 | `skippy_session_sample_current` | Wave R3d / R4 Slice 2 | `activation.rs` |
-| `skippy_session_save_prefix` | Wave R4 Slice 4 | `session.rs` |
+| `skippy_session_save_prefix` | Wave R4 Slice 4 (4B-2) | `session.rs` |
 | `skippy_session_sequence_id` | Wave R4 Slice 3 (`stage_plan` / `session` / `native`) | `session.rs` |
-| `skippy_session_set_position` | Wave R4 Slice 3 (`stage_plan` / `session` / `native`) | `media.rs`, `session.rs` |
+| `skippy_session_set_position` | Wave R4 Slice 3 (`stage_plan` / `session` / `native`) | `media.rs`, `session.rs`, `kv_pages.rs` |
 | `skippy_session_verify_rollback_counts` | Ported (`origin/port/mesh-2907-facade-contracts`) | `session.rs` |
 | `skippy_trim_session` | Wave R4 Slice 3 (`stage_plan` / `session` / `native`) | `session.rs` |
 | `skippy_verify_tokens` | Wave R4 Slice 3 (`stage_plan` / `session` / `native`) | `activation.rs`, `session.rs` |

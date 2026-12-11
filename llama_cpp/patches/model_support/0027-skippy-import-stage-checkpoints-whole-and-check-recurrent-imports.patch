@@ -1,4 +1,4 @@
-From e6d9a2c5a25f21b27d3539a64496379364a7ac2b Mon Sep 17 00:00:00 2001
+From 9eb258648d0ef98f04a0ce7c4afcc4159b91ec0e Mon Sep 17 00:00:00 2001
 From: Jared Wyles <jared.wyles@gmail.com>
 Date: Sat, 21 Nov 2026 22:30:00 +1100
 Subject: [PATCH] skippy: import stage checkpoints whole, and check recurrent
@@ -32,14 +32,14 @@ hybrid state test also checks that the recurrent state alone, and the page
 alone, are refused and leave the session usable for the whole pair. The
 native ABI moves to 0.1.91.
 ---
- include/skippy/common.h               |  2 +-
- include/skippy/state.h                | 49 +++++++++++++-
- src/skippy/resident_prefix.cpp        | 95 +++++++++++++++++++++++++++
- src/skippy/tests/sampling_history.cpp | 54 ++++++++++-----
- 4 files changed, 182 insertions(+), 18 deletions(-)
+ include/skippy/common.h               |   2 +-
+ include/skippy/state.h                |  31 +++
+ src/skippy/resident_prefix.cpp        | 312 +++++++++++++++++---------
+ src/skippy/tests/sampling_history.cpp | 120 +++++++---
+ 4 files changed, 327 insertions(+), 138 deletions(-)
 
 diff --git a/include/skippy/common.h b/include/skippy/common.h
-index 264b0c87dac2fa9d62c5c7c8fe8232084d1f13d8..471ab030a62432ecf787330c9c3ce21865c73bbd 100644
+index 9c7bf98e2061d2e5774d8b1546904eff76134986..a7987c1bf85fdc75ef11d3e700c96baa53ac4bc5 100644
 --- a/include/skippy/common.h
 +++ b/include/skippy/common.h
 @@ -46,7 +46,7 @@ extern "C" {
@@ -52,36 +52,12 @@ index 264b0c87dac2fa9d62c5c7c8fe8232084d1f13d8..471ab030a62432ecf787330c9c3ce218
  #if defined(_MSC_VER)
  #define SKIPPY_DEPRECATED(message) __declspec(deprecated(message))
 diff --git a/include/skippy/state.h b/include/skippy/state.h
-index 1ac258682aa5b730721d9f90865bb5270eab3d2d..b2c52a3468bef100d60929a8c34c19560740008e 100644
+index e55b1302ba9bdb184d6a561a9a890c8891f6d4f9..cb55ffe3dd3d6fa5f85a6fbe9dfcbe66d909e88d 100644
 --- a/include/skippy/state.h
 +++ b/include/skippy/state.h
-@@ -157,7 +157,10 @@ LLAMA_API enum skippy_status skippy_export_full_state(
-         size_t * out_bytes,
-         struct skippy_error ** out_error);
- 
--/** @brief Exports only recurrent memory; attention pages are exported independently. */
-+/** @brief Exports the session's recurrent state alone, without its attention cells.
-+ * It checkpoints a stage by itself only when skippy_model_checkpoint_parts
-+ * names no KV page part; skippy_export_full_state exports the whole sequence.
-+ */
- LLAMA_API enum skippy_status skippy_export_recurrent_state(
-         struct skippy_session * session,
-         void * output,
-@@ -174,13 +177,55 @@ LLAMA_API enum skippy_status skippy_import_full_state(
-         size_t input_bytes,
-         struct skippy_error ** out_error);
- 
--/** @brief Imports recurrent-only state into a session. */
-+/** @brief Imports recurrent state after the attention cells it continues from.
-+ * When the stage holds attention layers, the session's attention cells must
-+ * already end where the state does: import the KV page first. A state that
-+ * ends elsewhere is refused, and the sequence is left empty.
-+ */
- LLAMA_API enum skippy_status skippy_import_recurrent_state(
-         struct skippy_session * session,
-         const void * input,
-         size_t input_bytes,
-         struct skippy_error ** out_error);
+@@ -107,6 +107,37 @@ struct skippy_kv_page_desc {
+     struct skippy_kv_page_component_desc components[2];
+ };
  
 +/** @brief The parts of a stage checkpoint. */
 +enum skippy_checkpoint_part {
@@ -89,20 +65,13 @@ index 1ac258682aa5b730721d9f90865bb5270eab3d2d..b2c52a3468bef100d60929a8c34c1956
 +    SKIPPY_CHECKPOINT_PART_RECURRENT = 1 << 1,
 +};
 +
-+/** @brief Returns the skippy_checkpoint_part bits a checkpoint of this stage carries.
-+ * The parts follow the stage's layers rather than its model family: a hybrid
-+ * model's stage holding no attention layers is checkpointed by its recurrent
-+ * state alone. Zero means only full state checkpoints the stage.
-+ */
-+LLAMA_API uint32_t skippy_model_checkpoint_parts(const struct skippy_model * model);
-+
-+/** @brief One stage checkpoint, in the parts skippy_model_checkpoint_parts names. */
++/** @brief One stage checkpoint, in the parts `llama_context_checkpoint_parts` names. */
 +struct skippy_checkpoint_view {
 +    /** The KV page, or null when the checkpoint has no KV page part. */
 +    const struct skippy_kv_page_desc * page;
 +    const void * page_payload;
 +    size_t page_payload_bytes;
-+    /** skippy_export_recurrent_state's bytes, or none when the checkpoint has no recurrent part. */
++    /** Recurrent checkpoint bytes, or none when the checkpoint has no recurrent part. */
 +    const void * recurrent;
 +    size_t recurrent_bytes;
 +    /** The position the checkpoint resumes from. */
@@ -125,10 +94,21 @@ index 1ac258682aa5b730721d9f90865bb5270eab3d2d..b2c52a3468bef100d60929a8c34c1956
  LLAMA_API enum skippy_status skippy_trim_session(
          struct skippy_session * session,
 diff --git a/src/skippy/resident_prefix.cpp b/src/skippy/resident_prefix.cpp
-index b43944ef1b4910bc6558d99d3b24a52c211b8add..7574766896162065e7fa0a157e11fac7ec0b7827 100644
+index 9d54988a8e717d3e30ec0fbe734dd15ddd389694..14aa5062142add0c60fd9107f02b704e17b35212 100644
 --- a/src/skippy/resident_prefix.cpp
 +++ b/src/skippy/resident_prefix.cpp
-@@ -23,6 +23,7 @@
+@@ -9,6 +9,10 @@
+ #include "llama-io.h"
+ #include "llama-kv-cache.h"
+ #include "llama-kv-cache-iswa.h"
++#include "llama-kv-cache-dsa.h"
++#include "llama-kv-cache-dsa-iswa.h"
++#include "llama-kv-cache-dsv4.h"
++#include "llama-kv-cache-msa.h"
+ #include "llama-memory-hybrid.h"
+ #include "llama-memory-hybrid-iswa.h"
+ #include "llama-memory-recurrent.h"
+@@ -20,6 +24,7 @@
  #include <iterator>
  #include <limits>
  #include <stdexcept>
@@ -136,28 +116,15 @@ index b43944ef1b4910bc6558d99d3b24a52c211b8add..7574766896162065e7fa0a157e11fac7
  #include <variant>
  
  skippy_checkpoint_buffer::skippy_checkpoint_buffer(size_t size)
-@@ -68,6 +69,28 @@ llama_memory_t attention_memory(llama_memory_t memory) {
+@@ -65,6 +70,15 @@ llama_memory_t attention_memory(llama_memory_t memory) {
      return skippy_memory_recurrent_adapter(memory) ? nullptr : memory;
  }
  
-+// A hybrid stage whose layer range holds no attention layers keeps attention
-+// cells with no rows; its recurrent state checkpoints it alone.
-+bool holds_attention_rows(llama_memory_t memory) {
-+    auto * attention = attention_memory(memory);
-+    if (auto * iswa = dynamic_cast<llama_kv_cache_iswa *>(attention)) {
-+        return !iswa->get_base()->get_layer_ids().empty() || !iswa->get_swa()->get_layer_ids().empty();
-+    }
-+    if (auto * kv = dynamic_cast<llama_kv_cache *>(attention)) {
-+        return !kv->get_layer_ids().empty();
-+    }
-+    return attention != nullptr;
-+}
-+
 +const char * describe_parts(uint32_t parts) {
 +    switch (parts) {
-+        case SKIPPY_CHECKPOINT_PART_KV_PAGE | SKIPPY_CHECKPOINT_PART_RECURRENT: return "a KV page and recurrent state";
-+        case SKIPPY_CHECKPOINT_PART_KV_PAGE: return "a KV page alone";
-+        case SKIPPY_CHECKPOINT_PART_RECURRENT: return "recurrent state alone";
++        case LLAMA_CHECKPOINT_PART_KV_PAGE | LLAMA_CHECKPOINT_PART_RECURRENT: return "a KV page and recurrent state";
++        case LLAMA_CHECKPOINT_PART_KV_PAGE: return "a KV page alone";
++        case LLAMA_CHECKPOINT_PART_RECURRENT: return "recurrent state alone";
 +        default: return "no parts";
 +    }
 +}
@@ -165,32 +132,239 @@ index b43944ef1b4910bc6558d99d3b24a52c211b8add..7574766896162065e7fa0a157e11fac7
  skippy_status validate_session(skippy_session * session, int32_t cache_seq_id,
          skippy_error ** error) {
      if (!session || !session->ctx || !session->stage_model || !session->ctx->get_memory()) {
-@@ -497,10 +520,82 @@ enum skippy_status skippy_import_recurrent_state(skippy_session * session, const
-         if (reader.n_bytes() != bytes) {
-             throw std::runtime_error("recurrent checkpoint has trailing data");
-         }
-+        auto * memory = session->ctx->get_memory();
-+        if (holds_attention_rows(memory)
-+                && attention_memory(memory)->seq_pos_max(session->seq_id) != recurrent->seq_pos_max(session->seq_id)) {
-+            memory->seq_rm(session->seq_id, -1, -1);
-+            skippy_session_set_position(session, 0, nullptr);
-+            skippy_set_error(error, SKIPPY_STATUS_INVALID_ARGUMENT,
-+                    "recurrent state does not end where the session's attention cells do; import its KV page first");
-+            return SKIPPY_STATUS_INVALID_ARGUMENT;
-+        }
+@@ -85,35 +99,7 @@ skippy_status validate_session(skippy_session * session, int32_t cache_seq_id,
+     return SKIPPY_STATUS_OK;
+ }
+ 
+-// A size query never touches tensor bytes. Export writes directly to the
+-// caller's allocation, avoiding an extra full recurrent payload temporary.
+-class recurrent_buffer_writer final : public llama_io_write_i {
+-public:
+-    recurrent_buffer_writer(void * data = nullptr, size_t capacity = 0)
+-        : data(static_cast<uint8_t *>(data)), capacity(capacity) {}
+-    void write(const void * source, size_t bytes) override {
+-        reserve(bytes);
+-        if (data && bytes) { std::memcpy(data + position, source, bytes); }
+-        position += bytes;
+-    }
+-    void write_tensor(ggml_tensor * tensor, size_t offset, size_t bytes) override {
+-        reserve(bytes);
+-        if (data && bytes) { ggml_backend_tensor_get(tensor, data + position, offset, bytes); }
+-        position += bytes;
+-    }
+-    size_t n_bytes() override { return position; }
+-private:
+-    void reserve(size_t bytes) const {
+-        if (bytes > std::numeric_limits<size_t>::max() - position
+-                || (data && (position > capacity || bytes > capacity - position))) {
+-            throw std::runtime_error("recurrent export buffer is too small");
+-        }
+-    }
+-    uint8_t * data;
+-    size_t capacity;
+-    size_t position = 0;
+-};
+-
++// Checkpoint reader for restoring resident recurrent buffers directly.
+ class checkpoint_reader final : public llama_io_read_i {
+ public:
+     checkpoint_reader(const uint8_t * payload, size_t bytes) : payload(payload), bytes(bytes) {}
+@@ -156,8 +142,8 @@ skippy_status validate_checkpoint(skippy_session * session, int32_t cache_seq_id
+         skippy_set_error(error, SKIPPY_STATUS_INVALID_ARGUMENT, "resident prefix identity or exact recurrent boundary does not match");
+         return SKIPPY_STATUS_INVALID_ARGUMENT;
+     }
+-    auto * attention = attention_memory(session->ctx->get_memory());
+-    if (attention && count && attention->seq_pos_max(cache_seq_id) < static_cast<llama_pos>(count - 1)) {
++    const llama_pos attn_max = llama_attention_seq_pos_max(session->ctx, cache_seq_id);
++    if (attention_memory(session->ctx->get_memory()) && count && attn_max < static_cast<llama_pos>(count - 1)) {
+         skippy_set_error(error, SKIPPY_STATUS_INVALID_ARGUMENT, "resident attention prefix is incomplete");
+         return SKIPPY_STATUS_INVALID_ARGUMENT;
+     }
+@@ -216,64 +202,6 @@ skippy_status native_error(skippy_error ** error, const std::exception & excepti
+     return SKIPPY_STATUS_RUNTIME_ERROR;
+ }
+ 
+-skippy_kv_page_component_desc to_skippy_kv_page_component_desc(const llama_kv_page_component_desc & src) {
+-    skippy_kv_page_component_desc dst{};
+-    dst.version = src.version;
+-    dst.role = src.role;
+-    dst.token_start = src.token_start;
+-    dst.token_count = src.token_count;
+-    dst.layer_count = src.layer_count;
+-    dst.k_type = src.k_type;
+-    dst.v_type = src.v_type;
+-    dst.k_row_bytes = src.k_row_bytes;
+-    dst.v_row_bytes = src.v_row_bytes;
+-    dst.v_element_bytes = src.v_element_bytes;
+-    dst.k_idx_row_bytes = src.k_idx_row_bytes;
+-    dst.payload_offset = src.payload_offset;
+-    dst.payload_bytes = src.payload_bytes;
+-    dst.flags = src.flags;
+-    return dst;
+-}
+-
+-skippy_kv_page_desc to_skippy_kv_page_desc(const llama_kv_page_desc & src) {
+-    skippy_kv_page_desc dst{};
+-    dst.version = src.version;
+-    dst.layer_start = src.layer_start;
+-    dst.layer_end = src.layer_end;
+-    dst.token_start = src.token_start;
+-    dst.token_count = src.token_count;
+-    dst.layer_count = src.layer_count;
+-    dst.k_type = src.k_type;
+-    dst.v_type = src.v_type;
+-    dst.k_row_bytes = src.k_row_bytes;
+-    dst.v_row_bytes = src.v_row_bytes;
+-    dst.v_element_bytes = src.v_element_bytes;
+-    dst.k_idx_row_bytes = src.k_idx_row_bytes;
+-    dst.payload_bytes = src.payload_bytes;
+-    dst.flags = src.flags;
+-    dst.codec = src.codec;
+-    dst.component_count = src.component_count;
+-    dst.components[0] = to_skippy_kv_page_component_desc(src.components[0]);
+-    dst.components[1] = to_skippy_kv_page_component_desc(src.components[1]);
+-    return dst;
+-}
+-
+-enum skippy_status status_from_llama_state(enum llama_state_status status) {
+-    switch (status) {
+-        case LLAMA_STATE_OK:
+-            return SKIPPY_STATUS_OK;
+-        case LLAMA_STATE_INVALID_ARGUMENT:
+-            return SKIPPY_STATUS_INVALID_ARGUMENT;
+-        case LLAMA_STATE_UNSUPPORTED:
+-            return SKIPPY_STATUS_UNSUPPORTED;
+-        case LLAMA_STATE_BUFFER_TOO_SMALL:
+-            return SKIPPY_STATUS_BUFFER_TOO_SMALL;
+-        case LLAMA_STATE_RUNTIME_ERROR:
+-            return SKIPPY_STATUS_RUNTIME_ERROR;
+-    }
+-    return SKIPPY_STATUS_RUNTIME_ERROR;
+-}
+-
+ // A lane whose cell holds its state outright, with no rollback pending, shares
+ // the cell with the cache sequence while a resident cell is free; otherwise the
+ // state is copied to a pooled host buffer.
+@@ -321,6 +249,115 @@ size_t recurrent_size(const skippy_resident_recurrent & recurrent) {
+     return 0;
+ }
+ 
++enum skippy_status status_from_llama_state(
++        enum llama_state_status status,
++        const char * err_buf,
++        skippy_error ** out_error) {
++    enum skippy_status mapped = SKIPPY_STATUS_OK;
++    switch (status) {
++        case LLAMA_STATE_OK:
++            return skippy_success(out_error);
++        case LLAMA_STATE_INVALID_ARGUMENT:
++            mapped = SKIPPY_STATUS_INVALID_ARGUMENT;
++            break;
++        case LLAMA_STATE_UNSUPPORTED:
++            mapped = SKIPPY_STATUS_UNSUPPORTED;
++            break;
++        case LLAMA_STATE_BUFFER_TOO_SMALL:
++            mapped = SKIPPY_STATUS_BUFFER_TOO_SMALL;
++            break;
++        case LLAMA_STATE_RUNTIME_ERROR:
++            mapped = SKIPPY_STATUS_RUNTIME_ERROR;
++            break;
++    }
++    skippy_set_error(out_error, mapped, err_buf != nullptr && err_buf[0] != '\0' ? err_buf : "state operation failed");
++    return mapped;
++}
++
++llama_kv_page_component_desc to_llama_component(const skippy_kv_page_component_desc & src) {
++    llama_kv_page_component_desc dst = {};
++    dst.version = src.version;
++    dst.role = src.role;
++    dst.token_start = src.token_start;
++    dst.token_count = src.token_count;
++    dst.layer_count = src.layer_count;
++    dst.k_type = src.k_type;
++    dst.v_type = src.v_type;
++    dst.k_row_bytes = src.k_row_bytes;
++    dst.v_row_bytes = src.v_row_bytes;
++    dst.v_element_bytes = src.v_element_bytes;
++    dst.k_idx_row_bytes = src.k_idx_row_bytes;
++    dst.payload_offset = src.payload_offset;
++    dst.payload_bytes = src.payload_bytes;
++    dst.flags = src.flags;
++    return dst;
++}
++
++skippy_kv_page_component_desc to_skippy_component(const llama_kv_page_component_desc & src) {
++    skippy_kv_page_component_desc dst = {};
++    dst.version = src.version;
++    dst.role = src.role;
++    dst.token_start = src.token_start;
++    dst.token_count = src.token_count;
++    dst.layer_count = src.layer_count;
++    dst.k_type = src.k_type;
++    dst.v_type = src.v_type;
++    dst.k_row_bytes = src.k_row_bytes;
++    dst.v_row_bytes = src.v_row_bytes;
++    dst.v_element_bytes = src.v_element_bytes;
++    dst.k_idx_row_bytes = src.k_idx_row_bytes;
++    dst.payload_offset = src.payload_offset;
++    dst.payload_bytes = src.payload_bytes;
++    dst.flags = src.flags;
++    return dst;
++}
++
++llama_kv_page_desc to_llama_kv_page_desc(const skippy_kv_page_desc & src) {
++    llama_kv_page_desc dst = {};
++    dst.version = src.version;
++    dst.layer_start = src.layer_start;
++    dst.layer_end = src.layer_end;
++    dst.token_start = src.token_start;
++    dst.token_count = src.token_count;
++    dst.layer_count = src.layer_count;
++    dst.k_type = src.k_type;
++    dst.v_type = src.v_type;
++    dst.k_row_bytes = src.k_row_bytes;
++    dst.v_row_bytes = src.v_row_bytes;
++    dst.v_element_bytes = src.v_element_bytes;
++    dst.k_idx_row_bytes = src.k_idx_row_bytes;
++    dst.payload_bytes = src.payload_bytes;
++    dst.flags = src.flags;
++    dst.codec = src.codec;
++    dst.component_count = src.component_count;
++    dst.components[0] = to_llama_component(src.components[0]);
++    dst.components[1] = to_llama_component(src.components[1]);
++    return dst;
++}
++
++skippy_kv_page_desc to_skippy_kv_page_desc(const llama_kv_page_desc & src) {
++    skippy_kv_page_desc dst = {};
++    dst.version = src.version;
++    dst.layer_start = src.layer_start;
++    dst.layer_end = src.layer_end;
++    dst.token_start = src.token_start;
++    dst.token_count = src.token_count;
++    dst.layer_count = src.layer_count;
++    dst.k_type = src.k_type;
++    dst.v_type = src.v_type;
++    dst.k_row_bytes = src.k_row_bytes;
++    dst.v_row_bytes = src.v_row_bytes;
++    dst.v_element_bytes = src.v_element_bytes;
++    dst.k_idx_row_bytes = src.k_idx_row_bytes;
++    dst.payload_bytes = src.payload_bytes;
++    dst.flags = src.flags;
++    dst.codec = src.codec;
++    dst.component_count = src.component_count;
++    dst.components[0] = to_skippy_component(src.components[0]);
++    dst.components[1] = to_skippy_component(src.components[1]);
++    return dst;
++}
++
+ } // namespace
+ 
+ extern "C" {
+@@ -457,6 +494,69 @@ enum skippy_status skippy_model_reserve_resident_checkpoints(skippy_model * mode
          return skippy_success(error);
      } catch (const std::exception & exception) { return native_error(error, exception); }
  }
- 
-+uint32_t skippy_model_checkpoint_parts(const skippy_model * model) {
-+    if (!model || !model->ctx || !model->ctx->get_memory()
-+            || !(skippy_model_memory_cache_capabilities(model) & SKIPPY_MEMORY_CACHE_KV_RECURRENT)) {
-+        return 0;
-+    }
-+    auto * memory = model->ctx->get_memory();
-+    return (holds_attention_rows(memory) ? SKIPPY_CHECKPOINT_PART_KV_PAGE : 0u)
-+            | (skippy_memory_recurrent_adapter(memory) ? SKIPPY_CHECKPOINT_PART_RECURRENT : 0u);
-+}
 +
 +enum skippy_status skippy_import_checkpoint(skippy_session * session,
 +        const skippy_checkpoint_view * checkpoint, skippy_error ** error) {
@@ -200,13 +374,13 @@ index b43944ef1b4910bc6558d99d3b24a52c211b8add..7574766896162065e7fa0a157e11fac7
 +        skippy_set_error(error, SKIPPY_STATUS_INVALID_ARGUMENT, "session and checkpoint are required");
 +        return SKIPPY_STATUS_INVALID_ARGUMENT;
 +    }
-+    const uint32_t needed = skippy_model_checkpoint_parts(session->stage_model);
++    const uint32_t needed = llama_context_checkpoint_parts(session->ctx);
 +    if (!needed) {
 +        skippy_set_error(error, SKIPPY_STATUS_UNSUPPORTED, "only full state checkpoints this stage");
 +        return SKIPPY_STATUS_UNSUPPORTED;
 +    }
-+    const uint32_t carried = (checkpoint->page ? SKIPPY_CHECKPOINT_PART_KV_PAGE : 0u)
-+            | (checkpoint->recurrent_bytes ? SKIPPY_CHECKPOINT_PART_RECURRENT : 0u);
++    const uint32_t carried = (checkpoint->page ? LLAMA_CHECKPOINT_PART_KV_PAGE : 0u)
++            | (checkpoint->recurrent_bytes ? LLAMA_CHECKPOINT_PART_RECURRENT : 0u);
 +    if (carried != needed) {
 +        const std::string message = std::string("this stage is checkpointed by ") + describe_parts(needed)
 +                + ", but the checkpoint carries " + describe_parts(carried);
@@ -228,15 +402,24 @@ index b43944ef1b4910bc6558d99d3b24a52c211b8add..7574766896162065e7fa0a157e11fac7
 +        skippy_session_set_position(session, 0, nullptr);
 +        return status;
 +    };
++    char err_buf[512] = {};
 +    if (checkpoint->page) {
-+        const auto status = skippy_import_kv_page(session, checkpoint->page, checkpoint->page_payload,
-+                checkpoint->page_payload_bytes, error);
-+        if (status != SKIPPY_STATUS_OK) { return empty_again(status); }
++        const llama_kv_page_desc llama_page = to_llama_kv_page_desc(*checkpoint->page);
++        const auto llama_status = llama_kv_page_import(
++                session->ctx, session->seq_id, &llama_page,
++                checkpoint->page_payload, checkpoint->page_payload_bytes,
++                err_buf, sizeof(err_buf));
++        if (llama_status != LLAMA_STATE_OK) {
++            return empty_again(status_from_llama_state(llama_status, err_buf, error));
++        }
 +    }
 +    if (checkpoint->recurrent_bytes) {
-+        const auto status = skippy_import_recurrent_state(session, checkpoint->recurrent,
-+                checkpoint->recurrent_bytes, error);
-+        if (status != SKIPPY_STATUS_OK) { return empty_again(status); }
++        const auto llama_status = llama_recurrent_seq_set_data(
++                session->ctx, session->seq_id, checkpoint->recurrent,
++                checkpoint->recurrent_bytes, err_buf, sizeof(err_buf));
++        if (llama_status != LLAMA_STATE_OK) {
++            return empty_again(status_from_llama_state(llama_status, err_buf, error));
++        }
 +    }
 +    auto status = skippy_session_set_position(session, static_cast<int32_t>(checkpoint->token_count), error);
 +    if (status == SKIPPY_STATUS_OK && checkpoint->tokens) {
@@ -248,11 +431,143 @@ index b43944ef1b4910bc6558d99d3b24a52c211b8add..7574766896162065e7fa0a157e11fac7
  enum skippy_status skippy_session_export_resident_recurrent_state(skippy_session * session,
          int32_t cache_seq_id, void * output, size_t capacity, size_t * bytes, skippy_error ** error) {
      if (!bytes) {
+@@ -480,11 +580,10 @@ enum skippy_status skippy_session_export_resident_recurrent_state(skippy_session
+             return SKIPPY_STATUS_BUFFER_TOO_SMALL;
+         }
+         if (std::holds_alternative<skippy_resident_cell>(found->second.recurrent)) {
+-            skippy_synchronize_context_if_pending(session->stage_model);
+-            recurrent_buffer_writer writer(output, capacity);
+-            skippy_memory_recurrent_adapter(session->ctx->get_memory())->state_write(writer, cache_seq_id,
+-                    LLAMA_STATE_SEQ_FLAGS_NONE);
+-            return skippy_success(error);
++            char err_buf[512] = {};
++            const auto status = llama_recurrent_seq_get_data(
++                    session->ctx, cache_seq_id, output, capacity, bytes, err_buf, sizeof(err_buf));
++            return status_from_llama_state(status, err_buf, error);
+         }
+         const auto & payload = std::get<skippy_checkpoint_buffer>(found->second.recurrent);
+         std::memcpy(output, payload.data(), payload.size());
+@@ -508,22 +607,17 @@ enum skippy_status skippy_session_export_resident_kv_page(skippy_session * sessi
+             skippy_set_error(error, SKIPPY_STATUS_INVALID_ARGUMENT, "resident KV export exceeds the saved prefix");
+             return SKIPPY_STATUS_INVALID_ARGUMENT;
+         }
+-        if (!descriptor) {
+-            skippy_set_error(error, SKIPPY_STATUS_INVALID_ARGUMENT, "kv page descriptor output is required");
+-            return SKIPPY_STATUS_INVALID_ARGUMENT;
++        llama_kv_page_desc llama_desc = {};
++        char err_buf[512] = {};
++        const auto status = llama_kv_page_export(
++                session->ctx, cache_seq_id, layer_start, layer_end,
++                token_start, token_count,
++                descriptor != nullptr ? &llama_desc : nullptr,
++                output, capacity, bytes, err_buf, sizeof(err_buf));
++        if (descriptor != nullptr && (status == LLAMA_STATE_OK || status == LLAMA_STATE_BUFFER_TOO_SMALL)) {
++            *descriptor = to_skippy_kv_page_desc(llama_desc);
+         }
+-        llama_kv_page_desc llama_desc{};
+-        char err_buf[256] = {};
+-        const enum llama_state_status st = llama_kv_page_export(
+-                session->ctx, cache_seq_id, layer_start, layer_end, token_start, token_count,
+-                &llama_desc, output, capacity, bytes, err_buf, sizeof(err_buf));
+-        *descriptor = to_skippy_kv_page_desc(llama_desc);
+-        if (st != LLAMA_STATE_OK) {
+-            const enum skippy_status skippy_st = status_from_llama_state(st);
+-            skippy_set_error(error, skippy_st, err_buf[0] != '\0' ? err_buf : "resident KV page export failed");
+-            return skippy_st;
+-        }
+-        return skippy_success(error);
++        return status_from_llama_state(status, err_buf, error);
+     } catch (const std::exception & exception) { return native_error(error, exception); }
+ }
+ 
 diff --git a/src/skippy/tests/sampling_history.cpp b/src/skippy/tests/sampling_history.cpp
-index 6235319c24c0482a6802987d23709600874b6ff4..cf19bbc1485bdb8c82c144d4728556a6195e863f 100644
+index c6bf2181545928c9421eaa8202fef96c1cb43303..efdc4c15cdcc506f192a774657b1376dcfbbaa85 100644
 --- a/src/skippy/tests/sampling_history.cpp
 +++ b/src/skippy/tests/sampling_history.cpp
-@@ -233,23 +233,23 @@ struct snapshot {
+@@ -58,7 +58,7 @@ ggml_type verify_attention_read(skippy_model * model, ggml_tensor * input, int32
+     return input->type;
+ }
+ 
+-void verify_typed_attention(skippy_model * model, const llama_kv_page_desc & page) {
++void verify_typed_attention(skippy_model * model, const skippy_kv_page_desc & page) {
+     const auto & config = model->config;
+     const auto check_types = [&](uint32_t k, uint32_t v) {
+         CHECK(k == static_cast<uint32_t>(config.cache_type_k));
+@@ -195,10 +195,52 @@ llama_token decode(skippy_session * session, const skippy_sampling_config & samp
+ struct snapshot {
+     bool full;
+     int32_t layers;
+-    llama_kv_page_desc page{};
++    skippy_kv_page_desc page{};
+     std::vector<uint8_t> payload;
+     std::vector<uint8_t> recurrent;
+ 
++    skippy_kv_page_component_desc to_skippy_component(const llama_kv_page_component_desc & src) {
++        skippy_kv_page_component_desc dst{};
++        dst.version = src.version;
++        dst.role = src.role;
++        dst.token_start = src.token_start;
++        dst.token_count = src.token_count;
++        dst.layer_count = src.layer_count;
++        dst.k_type = src.k_type;
++        dst.v_type = src.v_type;
++        dst.k_row_bytes = src.k_row_bytes;
++        dst.v_row_bytes = src.v_row_bytes;
++        dst.v_element_bytes = src.v_element_bytes;
++        dst.k_idx_row_bytes = src.k_idx_row_bytes;
++        dst.payload_offset = src.payload_offset;
++        dst.payload_bytes = src.payload_bytes;
++        dst.flags = src.flags;
++        return dst;
++    }
++
++    skippy_kv_page_desc to_skippy_desc(const llama_kv_page_desc & src) {
++        skippy_kv_page_desc dst{};
++        dst.version = src.version;
++        dst.layer_start = src.layer_start;
++        dst.layer_end = src.layer_end;
++        dst.token_start = src.token_start;
++        dst.token_count = src.token_count;
++        dst.layer_count = src.layer_count;
++        dst.k_type = src.k_type;
++        dst.v_type = src.v_type;
++        dst.k_row_bytes = src.k_row_bytes;
++        dst.v_row_bytes = src.v_row_bytes;
++        dst.v_element_bytes = src.v_element_bytes;
++        dst.k_idx_row_bytes = src.k_idx_row_bytes;
++        dst.payload_bytes = src.payload_bytes;
++        dst.flags = src.flags;
++        dst.codec = src.codec;
++        dst.component_count = src.component_count;
++        dst.components[0] = to_skippy_component(src.components[0]);
++        dst.components[1] = to_skippy_component(src.components[1]);
++        return dst;
++    }
++
+     snapshot(skippy_session * source, bool full_state) : full(full_state),
+             layers(source->stage_model->model->hparams.n_layer()) {
+         if (full) {
+@@ -208,15 +250,17 @@ struct snapshot {
+             payload.resize(bytes);
+             CHECK(llama_state_seq_get_data(source->ctx, payload.data(), payload.size(), source->seq_id) == bytes);
+         } else {
++            llama_kv_page_desc llama_page{};
+             size_t bytes = 0;
+             char err_buf[256] = {};
+             const auto status = llama_kv_page_export(source->ctx, source->seq_id, 0, layers, 0, source->n_past,
+-                    &page, nullptr, 0, &bytes, err_buf, sizeof(err_buf));
++                    &llama_page, nullptr, 0, &bytes, err_buf, sizeof(err_buf));
+             CHECK(status == LLAMA_STATE_BUFFER_TOO_SMALL || status == LLAMA_STATE_OK);
+             CHECK(bytes > 0);
+             payload.resize(bytes);
+             CHECK(llama_kv_page_export(source->ctx, source->seq_id, 0, layers, 0, source->n_past,
+-                    &page, payload.data(), payload.size(), &bytes, err_buf, sizeof(err_buf)) == LLAMA_STATE_OK);
++                    &llama_page, payload.data(), payload.size(), &bytes, err_buf, sizeof(err_buf)) == LLAMA_STATE_OK);
++            page = to_skippy_desc(llama_page);
+             bytes = 0;
+             const auto recurrent_status = llama_recurrent_seq_get_data(
+                     source->ctx, source->seq_id, nullptr, 0, &bytes, err_buf, sizeof(err_buf));
+@@ -233,28 +277,24 @@ struct snapshot {
          }
      }
  
@@ -263,25 +578,27 @@ index 6235319c24c0482a6802987d23709600874b6ff4..cf19bbc1485bdb8c82c144d4728556a6
 +
      void restore(skippy_session * session, const std::vector<llama_token> & prefix) const {
          skippy_error * error = nullptr;
--        auto status = full
--            ? skippy_import_full_state(session, 0, layers, payload.data(), payload.size(), &error)
--            : skippy_import_kv_page(session, &page, payload.data(), payload.size(), &error);
--        ok(status, error);
--        if (!recurrent.empty()) {
-+        if (full) {
-+            ok(skippy_import_full_state(session, 0, layers, payload.data(), payload.size(), &error), error);
-+            error = nullptr;
+-        char err_buf[256] = {};
+         if (full) {
+             llama_synchronize(session->ctx);
+             CHECK(llama_state_seq_set_data(session->ctx, payload.data(), payload.size(), session->seq_id)
+                     == payload.size());
 +            ok(skippy_session_set_position(session, prefix.size(), &error), error);
-             error = nullptr;
--            status = skippy_import_recurrent_state(session, recurrent.data(), recurrent.size(), &error);
--            ok(status, error);
++            error = nullptr;
 +            ok(skippy_session_restore_token_history(session, prefix.data(), prefix.size(), &error), error);
-+        } else {
+         } else {
+-            CHECK(llama_kv_page_import(
+-                    session->ctx, session->seq_id, &page, payload.data(), payload.size(), err_buf, sizeof(err_buf))
+-                    == LLAMA_STATE_OK);
+-            if (!recurrent.empty()) {
+-                CHECK(llama_recurrent_seq_set_data(
+-                        session->ctx, session->seq_id, recurrent.data(), recurrent.size(), err_buf, sizeof(err_buf))
+-                        == LLAMA_STATE_OK);
+-            }
 +            const auto checkpoint = view(prefix);
 +            ok(skippy_import_checkpoint(session, &checkpoint, &error), error);
          }
--        error = nullptr;
--        status = skippy_session_set_position(session, prefix.size(), &error);
+-        auto status = skippy_session_set_position(session, prefix.size(), &error);
 -        ok(status, error);
 -        error = nullptr;
 -        status = skippy_session_restore_token_history(session, prefix.data(), prefix.size(), &error);
@@ -289,7 +606,44 @@ index 6235319c24c0482a6802987d23709600874b6ff4..cf19bbc1485bdb8c82c144d4728556a6
          CHECK(session->token_history == prefix);
      }
  };
-@@ -679,9 +679,12 @@ void raw_import_reclaims_chunks(skippy_model * model) {
+@@ -590,15 +630,14 @@ int32_t stage_layers(skippy_session * session) {
+ }
+ 
+ std::vector<uint8_t> export_page(skippy_session * session, size_t token_count) {
++    char err_buf[256] = {};
+     size_t bytes = 0;
+     llama_kv_page_desc page{};
+-    char err_buf[256] = {};
+     const auto layers = stage_layers(session);
+     auto status = llama_kv_page_export(session->ctx, session->seq_id, 0, layers, 0, token_count, &page,
+             nullptr, 0, &bytes, err_buf, sizeof(err_buf));
+     if (status != LLAMA_STATE_BUFFER_TOO_SMALL && status != LLAMA_STATE_OK) {
+-        std::fprintf(stderr, "KV page export failed (%d): %s\n", status,
+-                err_buf[0] != '\0' ? err_buf : "no detail");
++        std::fprintf(stderr, "KV page export failed (%d): %s\n", status, err_buf);
+     }
+     CHECK(status == LLAMA_STATE_BUFFER_TOO_SMALL || status == LLAMA_STATE_OK);
+     std::vector<uint8_t> payload(bytes);
+@@ -610,14 +649,13 @@ std::vector<uint8_t> export_page(skippy_session * session, size_t token_count) {
+ }
+ 
+ std::vector<uint8_t> export_recurrent(skippy_session * session) {
+-    size_t bytes = 0;
+     char err_buf[256] = {};
+-    auto status = llama_recurrent_seq_get_data(
+-            session->ctx, session->seq_id, nullptr, 0, &bytes, err_buf, sizeof(err_buf));
++    size_t bytes = 0;
++    auto status = llama_recurrent_seq_get_data(session->ctx, session->seq_id, nullptr, 0, &bytes, err_buf, sizeof(err_buf));
+     CHECK(status == LLAMA_STATE_BUFFER_TOO_SMALL || status == LLAMA_STATE_OK);
+     std::vector<uint8_t> payload(bytes);
+-    status = llama_recurrent_seq_get_data(
+-            session->ctx, session->seq_id, payload.data(), payload.size(), &bytes, err_buf, sizeof(err_buf));
++    status = llama_recurrent_seq_get_data(session->ctx, session->seq_id, payload.data(), payload.size(), &bytes,
++            err_buf, sizeof(err_buf));
+     CHECK(status == LLAMA_STATE_OK);
+     payload.resize(bytes);
+     return payload;
+@@ -682,9 +720,12 @@ void raw_import_reclaims_chunks(skippy_model * model) {
  
  // A hybrid checkpoint is the composition of an independently exported attention
  // page and recurrent-only component. Restoring the recurrent component alone
@@ -299,20 +653,21 @@ index 6235319c24c0482a6802987d23709600874b6ff4..cf19bbc1485bdb8c82c144d4728556a6
 +// session empty for the whole pair. Compare both components byte for byte after
 +// restore, then compare continuation logits with a prefix prefilled from scratch.
  void state_round_trip(skippy_model * model) {
-+    CHECK(skippy_model_checkpoint_parts(model)
-+            == (SKIPPY_CHECKPOINT_PART_KV_PAGE | SKIPPY_CHECKPOINT_PART_RECURRENT));
++    CHECK(llama_context_checkpoint_parts(model->ctx)
++            == (LLAMA_CHECKPOINT_PART_KV_PAGE | LLAMA_CHECKPOINT_PART_RECURRENT));
      const std::vector<llama_token> prefix(128, 1);
      auto * source = create(model);
      prefill(source, prefix);
-@@ -692,6 +695,27 @@ void state_round_trip(skippy_model * model) {
+@@ -695,6 +736,28 @@ void state_round_trip(skippy_model * model) {
      const snapshot checkpoint(source, false);
      release(source);
  
 +    auto * half = create(model);
 +    skippy_error * error = nullptr;
-+    CHECK(skippy_import_recurrent_state(half, checkpoint.recurrent.data(), checkpoint.recurrent.size(), &error)
-+            == SKIPPY_STATUS_INVALID_ARGUMENT);
-+    skippy_error_free(error);
++    char err_buf[256] = {};
++    CHECK(llama_recurrent_seq_set_data(half->ctx, half->seq_id, checkpoint.recurrent.data(), checkpoint.recurrent.size(),
++            err_buf, sizeof(err_buf)) == LLAMA_STATE_INVALID_ARGUMENT);
++    ok(skippy_session_set_position(half, 0, &error), error);
 +    auto recurrent_alone = checkpoint.view(prefix);
 +    recurrent_alone.page = nullptr;
 +    error = nullptr;
@@ -332,3 +687,14 @@ index 6235319c24c0482a6802987d23709600874b6ff4..cf19bbc1485bdb8c82c144d4728556a6
      auto * restored = create(model);
      checkpoint.restore(restored, prefix);
      const auto restored_page = export_page(restored, prefix.size());
+@@ -748,6 +811,7 @@ void resident_prefix_ownership(skippy_model * model, bool typed = false) {
+     skippy_error * error = nullptr;
+     uint64_t before_cells = 0;
+     CHECK(llama_memory_used_attention_cells(source->ctx, &before_cells));
++    error = nullptr;
+     ok(skippy_session_save_prefix(source, cache_id, prefix.size(), &error), error);
+     uint64_t after_cells = 0;
+     CHECK(llama_memory_used_attention_cells(source->ctx, &after_cells));
+-- 
+2.54.0 (Apple Git-157)
+

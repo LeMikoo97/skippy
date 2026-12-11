@@ -1,4 +1,4 @@
-From 17bb0ff7fa78501534dede9ffecd023aed094d9d Mon Sep 17 00:00:00 2001
+From 49c4491c69be54ef240e941e3cc56ba5a486e39f Mon Sep 17 00:00:00 2001
 From: Jared Wyles <jared.wyles@gmail.com>
 Date: Thu, 5 Nov 2026 01:00:00 +1100
 Subject: [PATCH] skippy: sample a batch's requests concurrently
@@ -47,10 +47,10 @@ Claude-Session: https://claude.ai/code/session_01QA3dWey3RBtBgDz1Tery9Y
  create mode 100644 src/skippy/tests/concurrent_sampling.cpp
 
 diff --git a/src/CMakeLists.txt b/src/CMakeLists.txt
-index f470927aa3d95fe04ea6ca9a80c9e6616923dbc2..e6e0908f3ae43fc082f10621cd580f17250db1e8 100644
+index e96a07bc1a680988bbe02f8d34a4678f59839b9b..e109361d151ccb86b5e0fbe82f4fad5f580191d8 100644
 --- a/src/CMakeLists.txt
 +++ b/src/CMakeLists.txt
-@@ -80,6 +80,7 @@ add_library(llama
+@@ -83,6 +83,7 @@ add_library(llama
              ../common/json.cpp
              ../common/llguidance.cpp
              skippy/sampling.cpp
@@ -58,7 +58,7 @@ index f470927aa3d95fe04ea6ca9a80c9e6616923dbc2..e6e0908f3ae43fc082f10621cd580f17
              skippy/sampling_config.cpp
              skippy/chat_sampling.cpp
              skippy/sampling_vocab.cpp
-@@ -492,6 +493,17 @@ if (LLAMA_STAGE_BUILD_TESTS)
+@@ -494,6 +495,17 @@ if (LLAMA_STAGE_BUILD_TESTS)
      endfunction()
      add_skippy_sampling_history_state_tests(granitehybrid skippy-noalloc-granite-hybrid-fixture recurrent)
  
@@ -119,7 +119,7 @@ index 26e1a100cc67977e07f6cc0793ad1d96d5b33624..8e53a0d5f3e8b6fe91ee2d105954316d
      const uint64_t n_embd     = model.hparams.n_embd;
      const uint64_t n_embd_out = model.hparams.n_embd_out();
 diff --git a/src/llama-context.h b/src/llama-context.h
-index 75cea4e84b48484ab40020c4508219d9ee97acb3..e09428d41be74052aadb0b914977b376c7b3e6be 100644
+index b328a4619cd067ad4b2195f471eea1420db3230d..9bac7f30424b34dfff9f498fb5569f628ddc4bdc 100644
 --- a/src/llama-context.h
 +++ b/src/llama-context.h
 @@ -66,6 +66,36 @@ struct llama_memory_buffer {
@@ -293,7 +293,7 @@ index 0000000000000000000000000000000000000000..0c253ca71c614dffa4e31d6665c3d143
 +// same time, one thread each; the rest sample first, on this thread.
 +std::vector<llama_token> skippy_sample_requests(const std::vector<skippy_sample_request> & requests);
 diff --git a/src/skippy/execution-batch.cpp b/src/skippy/execution-batch.cpp
-index a3154065215415d29def38414375bcb7dcc2ff05..83c290ee273c9c104a67d9345404f10e485adee8 100644
+index 7f4f65a4455920628e50429faee7d912f4ed9df9..b72ed5ef6cdd8d75d2cf14ca943d3b601728c21e 100644
 --- a/src/skippy/execution-batch.cpp
 +++ b/src/skippy/execution-batch.cpp
 @@ -1,5 +1,6 @@
@@ -344,10 +344,10 @@ index a3154065215415d29def38414375bcb7dcc2ff05..83c290ee273c9c104a67d9345404f10e
  }
  
 diff --git a/src/skippy/sampling.cpp b/src/skippy/sampling.cpp
-index 671ccbb3cc487caff8774de0420d26c5fb43063d..d9f980c394c805284bc274f28ad940f723f6a255 100644
+index d6827ac41d3ba130862d7eb01f0e8de625d32633..6ca40f96247c41a4c3035d447cf5257ef08cc1df 100644
 --- a/src/skippy/sampling.cpp
 +++ b/src/skippy/sampling.cpp
-@@ -545,6 +545,40 @@ static bool skippy_ensure_plain_sampling_chain(
+@@ -454,6 +454,40 @@ static bool skippy_ensure_plain_sampling_chain(
      return true;
  }
  
@@ -388,7 +388,7 @@ index 671ccbb3cc487caff8774de0420d26c5fb43063d..d9f980c394c805284bc274f28ad940f7
  void skippy_refresh_backend_sampling(
          skippy_session * session,
          const skippy_sampling_config * sampling) {
-@@ -577,15 +611,11 @@ llama_token skippy_sample_token_ith(
+@@ -486,15 +520,11 @@ llama_token skippy_sample_token_ith(
          const skippy_sampling_config * sampling,
          int32_t logits_index) {
      skippy_trace::scope trace("skippy.sample");
@@ -407,10 +407,10 @@ index 671ccbb3cc487caff8774de0420d26c5fb43063d..d9f980c394c805284bc274f28ad940f7
          }
          if (skippy_ensure_plain_sampling_chain(session, sampling)) {
 diff --git a/src/skippy/sampling_internal.h b/src/skippy/sampling_internal.h
-index 7bbf160164aa3c25d33ab90dcad39d63f5250847..38621b6e923e0b588baa08ee486d9b86f0114d0d 100644
+index 019cf9a66000c908f1a12d7eea396280276faee3..9595615852dc10639883ec811146e91013789873 100644
 --- a/src/skippy/sampling_internal.h
 +++ b/src/skippy/sampling_internal.h
-@@ -64,4 +64,10 @@ llama_token skippy_sample_token_ith(
+@@ -63,4 +63,10 @@ llama_token skippy_sample_token_ith(
          skippy_session * session,
          const skippy_sampling_config * sampling,
          int32_t logits_index);
@@ -423,7 +423,7 @@ index 7bbf160164aa3c25d33ab90dcad39d63f5250847..38621b6e923e0b588baa08ee486d9b86
  llama_token skippy_sample_token(skippy_session * session, const skippy_sampling_config * sampling);
 diff --git a/src/skippy/tests/concurrent_sampling.cpp b/src/skippy/tests/concurrent_sampling.cpp
 new file mode 100644
-index 0000000000000000000000000000000000000000..0e19dbce58746265b7ac566eb6a126f3c95e42fa
+index 0000000000000000000000000000000000000000..7a7efdab77e4e1490ea63a605ac5cbbf415ba696
 --- /dev/null
 +++ b/src/skippy/tests/concurrent_sampling.cpp
 @@ -0,0 +1,175 @@
@@ -602,3 +602,6 @@ index 0000000000000000000000000000000000000000..0e19dbce58746265b7ac566eb6a126f3
 +    std::printf("ok\n");
 +    return 0;
 +}
+-- 
+2.54.0 (Apple Git-157)
+

@@ -1110,6 +1110,167 @@ pub mod ffi {
         error: String,
     }
 
+    // --- Context Memory Queries, State & KV Pages ---
+
+    /// `skippy::llama::StateErrorCode` plus `Ok` and `InternalError`.
+    #[repr(u8)]
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+    enum StateStatus {
+        Ok,
+        InvalidArgument,
+        Unsupported,
+        BufferTooSmall,
+        RuntimeError,
+        OutOfMemory,
+        InternalError,
+    }
+
+    /// Validated `skippy::MemoryCacheCapabilities` flags for a context.
+    #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+    struct MemoryCacheCapabilitiesRecord {
+        raw_bits: u32,
+        resident: bool,
+        kv_recurrent: bool,
+        full_state: bool,
+        resident_checkpoint: bool,
+        resident_attention: bool,
+    }
+
+    /// Validated `skippy::CheckpointPartMask` flags for a context.
+    #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+    struct CheckpointPartsRecord {
+        raw_bits: u32,
+        kv_page: bool,
+        recurrent: bool,
+    }
+
+    /// Half-open layer range `[layer_start, layer_end)` for state export/import.
+    #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+    struct BorrowedStateRange {
+        layer_start: i32,
+        layer_end: i32,
+    }
+
+    /// Layer and token range for KV page layout and export queries.
+    #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+    struct BorrowedKvPageQuery {
+        layer_start: i32,
+        layer_end: i32,
+        token_start: u64,
+        token_count: u64,
+    }
+
+    /// Sequence and current session position paired to prevent argument swapping.
+    #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+    struct BorrowedKvImportTarget {
+        seq_id: i32,
+        session_position: i32,
+    }
+
+    /// Component geometry and payload bounds within a composite KV page.
+    #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+    struct BorrowedKvPageComponentDesc {
+        version: u32,
+        role: u32,
+        token_start: u64,
+        token_count: u64,
+        layer_count: u32,
+        k_type: u32,
+        v_type: u32,
+        k_row_bytes: u32,
+        v_row_bytes: u32,
+        v_element_bytes: u32,
+        k_idx_row_bytes: u32,
+        payload_offset: u64,
+        payload_bytes: u64,
+        flags: u64,
+    }
+
+    /// Descriptor mirroring `llama_kv_page_desc`.
+    #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+    struct BorrowedKvPageDesc {
+        version: u32,
+        layer_start: i32,
+        layer_end: i32,
+        token_start: u64,
+        token_count: u64,
+        layer_count: u32,
+        k_type: u32,
+        v_type: u32,
+        k_row_bytes: u32,
+        v_row_bytes: u32,
+        v_element_bytes: u32,
+        k_idx_row_bytes: u32,
+        payload_bytes: u64,
+        flags: u64,
+        codec: u32,
+        component_count: u32,
+        components: [BorrowedKvPageComponentDesc; 2],
+    }
+
+    #[derive(Debug, Clone)]
+    struct BorrowedMemoryCapabilitiesResult {
+        status: StateStatus,
+        capabilities: MemoryCacheCapabilitiesRecord,
+        error: String,
+    }
+
+    #[derive(Debug, Clone)]
+    struct BorrowedKvPoolCellsResult {
+        status: StateStatus,
+        cells: u32,
+        error: String,
+    }
+
+    #[derive(Debug, Clone)]
+    struct BorrowedCheckpointPartsResult {
+        status: StateStatus,
+        parts: CheckpointPartsRecord,
+        error: String,
+    }
+
+    #[derive(Debug, Clone)]
+    struct BorrowedUsedCellsResult {
+        status: StateStatus,
+        cells: u64,
+        error: String,
+    }
+
+    #[derive(Debug, Clone)]
+    struct BorrowedStateBytesResult {
+        status: StateStatus,
+        bytes: usize,
+        error: String,
+    }
+
+    #[derive(Debug, Clone)]
+    struct BorrowedStateImportResult {
+        status: StateStatus,
+        position: u32,
+        error: String,
+    }
+
+    #[derive(Debug, Clone)]
+    struct BorrowedStateOpResult {
+        status: StateStatus,
+        error: String,
+    }
+
+    #[derive(Debug, Clone)]
+    struct BorrowedKvPageLayoutResult {
+        status: StateStatus,
+        desc: BorrowedKvPageDesc,
+        error: String,
+    }
+
+    #[derive(Debug, Clone)]
+    struct BorrowedKvPageExportResult {
+        status: StateStatus,
+        desc: BorrowedKvPageDesc,
+        bytes: usize,
+        error: String,
+    }
+
     unsafe extern "C++" {
         include!("skippy-sys/cpp/bridge.h");
 
@@ -1541,6 +1702,91 @@ pub mod ffi {
         fn restore_token_history(self: Pin<&mut SessionStateHandle>, tokens: &[i32]) -> SessionStateOpResult;
         fn reset(self: Pin<&mut SessionStateHandle>);
         fn clear_for_non_chat_workload(self: Pin<&mut SessionStateHandle>);
+
+        // --- Context Memory Queries, State & KV Pages ---
+
+        /// Layout-compatible with `llama_cachegen_record_v1` for zero-copy slice import.
+        type BorrowedCacheGenRecordV1 = crate::cachegen_ffi::BorrowedCacheGenRecordV1;
+
+        #[allow(clippy::missing_safety_doc)]
+        unsafe fn borrowed_context_memory_cache_capabilities(
+            ctx: *const BorrowedLlamaContext,
+        ) -> BorrowedMemoryCapabilitiesResult;
+        #[allow(clippy::missing_safety_doc)]
+        unsafe fn borrowed_context_kv_pool_cells(ctx: *const BorrowedLlamaContext) -> BorrowedKvPoolCellsResult;
+        #[allow(clippy::missing_safety_doc)]
+        unsafe fn borrowed_context_checkpoint_parts(ctx: *const BorrowedLlamaContext) -> BorrowedCheckpointPartsResult;
+        #[allow(clippy::missing_safety_doc)]
+        unsafe fn borrowed_context_memory_used_attention_cells(
+            ctx: *const BorrowedLlamaContext,
+        ) -> BorrowedUsedCellsResult;
+        #[allow(clippy::missing_safety_doc)]
+        unsafe fn borrowed_context_state_size(
+            ctx: *mut BorrowedLlamaContext,
+            seq_id: i32,
+            range: BorrowedStateRange,
+            full_state: bool,
+        ) -> BorrowedStateBytesResult;
+        #[allow(clippy::missing_safety_doc)]
+        unsafe fn borrowed_context_export_state_into(
+            ctx: *mut BorrowedLlamaContext,
+            seq_id: i32,
+            range: BorrowedStateRange,
+            full_state: bool,
+            output: &mut [u8],
+        ) -> BorrowedStateBytesResult;
+        #[allow(clippy::missing_safety_doc)]
+        unsafe fn borrowed_context_import_state(
+            ctx: *mut BorrowedLlamaContext,
+            seq_id: i32,
+            range: BorrowedStateRange,
+            full_state: bool,
+            payload: &[u8],
+        ) -> BorrowedStateImportResult;
+        #[allow(clippy::missing_safety_doc)]
+        unsafe fn borrowed_context_recurrent_state_size(
+            ctx: *mut BorrowedLlamaContext,
+            seq_id: i32,
+        ) -> BorrowedStateBytesResult;
+        #[allow(clippy::missing_safety_doc)]
+        unsafe fn borrowed_context_export_recurrent_state_into(
+            ctx: *mut BorrowedLlamaContext,
+            seq_id: i32,
+            output: &mut [u8],
+        ) -> BorrowedStateBytesResult;
+        #[allow(clippy::missing_safety_doc)]
+        unsafe fn borrowed_context_import_recurrent_state(
+            ctx: *mut BorrowedLlamaContext,
+            seq_id: i32,
+            payload: &[u8],
+        ) -> BorrowedStateOpResult;
+        #[allow(clippy::missing_safety_doc)]
+        unsafe fn borrowed_context_kv_page_layout(
+            ctx: *mut BorrowedLlamaContext,
+            seq_id: i32,
+            query: BorrowedKvPageQuery,
+        ) -> BorrowedKvPageLayoutResult;
+        #[allow(clippy::missing_safety_doc)]
+        unsafe fn borrowed_context_export_kv_page_into(
+            ctx: *mut BorrowedLlamaContext,
+            seq_id: i32,
+            query: BorrowedKvPageQuery,
+            output: &mut [u8],
+        ) -> BorrowedKvPageExportResult;
+        #[allow(clippy::missing_safety_doc)]
+        unsafe fn borrowed_context_import_kv_page(
+            ctx: *mut BorrowedLlamaContext,
+            target: BorrowedKvImportTarget,
+            desc: &BorrowedKvPageDesc,
+            payload: &[u8],
+        ) -> BorrowedStateOpResult;
+        #[allow(clippy::missing_safety_doc)]
+        unsafe fn borrowed_context_import_cachegen_kv_page(
+            ctx: *mut BorrowedLlamaContext,
+            target: BorrowedKvImportTarget,
+            desc: &BorrowedKvPageDesc,
+            records: &[BorrowedCacheGenRecordV1],
+        ) -> BorrowedStateOpResult;
     }
 
     // The cancellation poll `transcribe` calls back into. cxx turns the one
@@ -1602,6 +1848,35 @@ impl<'a> AsrAbort<'a> {
     fn asr_abort_poll(&self) -> bool {
         // A panicking poll cannot unwind into C, so it is treated as a request to cancel.
         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| (self.0)())).unwrap_or(true)
+    }
+}
+
+pub mod cachegen_ffi {
+    use std::ffi::c_void;
+
+    /// C-ABI layout matching `llama_cachegen_record_v1` / `skippy::ffi::BorrowedCacheGenRecordV1`.
+    #[repr(C)]
+    #[derive(Debug, Clone, Copy)]
+    pub struct BorrowedCacheGenRecordV1 {
+        pub abi_version: u32,
+        pub kind: u32,
+        pub element_bytes: u32,
+        pub reserved0: u32,
+        pub output_offset: u64,
+        pub decoded_bytes: u64,
+        pub token_count: u64,
+        pub token_start: u64,
+        pub total_tokens: u64,
+        pub payload: *const c_void,
+        pub payload_bytes: usize,
+    }
+
+    // SAFETY: `BorrowedCacheGenRecordV1` matches the `#[repr(C)]` layout of
+    // `skippy::ffi::BorrowedCacheGenRecordV1` (exact field order/widths as
+    // `llama_cachegen_record_v1`) and is trivially copyable across FFI.
+    unsafe impl cxx::ExternType for BorrowedCacheGenRecordV1 {
+        type Id = cxx::type_id!("skippy::ffi::BorrowedCacheGenRecordV1");
+        type Kind = cxx::kind::Trivial;
     }
 }
 

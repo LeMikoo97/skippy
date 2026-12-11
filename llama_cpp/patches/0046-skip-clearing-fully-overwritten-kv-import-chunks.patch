@@ -1,4 +1,4 @@
-From a812220f2fd4e17b43d0f2dbda146c0c9831ed8e Mon Sep 17 00:00:00 2001
+From 01a3595c0365253d77e926a34f077a176fb5c0b3 Mon Sep 17 00:00:00 2001
 From: Skippy contributors <ci@skippy.local>
 Date: Mon, 23 Nov 2026 13:51:35 +1100
 Subject: [PATCH] Skip clearing reclaimed KV chunks fully overwritten by raw
@@ -12,10 +12,10 @@ Subject: [PATCH] Skip clearing reclaimed KV chunks fully overwritten by raw
  4 files changed, 88 insertions(+), 14 deletions(-)
 
 diff --git a/src/CMakeLists.txt b/src/CMakeLists.txt
-index bdc0e055405a98a6aeb01e3d0004959e9f7ee7f3..d1c146af7fb12f0adeb2401de9d481d548ba8a69 100644
+index 71c38fdaeaa948a384019c6ec44d04ab08e9a08d..54dacff148dc098856cba78525eb87d45443f96d 100644
 --- a/src/CMakeLists.txt
 +++ b/src/CMakeLists.txt
-@@ -484,6 +484,12 @@ if (LLAMA_STAGE_BUILD_TESTS)
+@@ -486,6 +486,12 @@ if (LLAMA_STAGE_BUILD_TESTS)
          endforeach()
      endfunction()
      add_skippy_sampling_history_tests(gemma skippy-model-loader-fixtures dense)
@@ -29,7 +29,7 @@ index bdc0e055405a98a6aeb01e3d0004959e9f7ee7f3..d1c146af7fb12f0adeb2401de9d481d5
      add_skippy_sampling_history_tests(granitehybrid skippy-noalloc-granite-hybrid-fixture recurrent)
  
 diff --git a/src/llama-kv-cache.cpp b/src/llama-kv-cache.cpp
-index 1962d3a7ab74342658ea406fd901189e03c6853e..e4ea262935b2f644aea7c79afd1646f205cb31d6 100644
+index c566ca22dde210cbcb4adba2711f7e916740bad7..8585790de603a172d319c7ff2abe493949e2781a 100644
 --- a/src/llama-kv-cache.cpp
 +++ b/src/llama-kv-cache.cpp
 @@ -645,7 +645,7 @@ void llama_kv_cache::release_free_chunks(uint32_t stream) {
@@ -123,7 +123,7 @@ index 1962d3a7ab74342658ea406fd901189e03c6853e..e4ea262935b2f644aea7c79afd1646f2
      const auto cell_runs = llama_kv_cache_cell_runs(sinfo.idxs[0]);
      const char * src = static_cast<const char *>(input);
 diff --git a/src/llama-kv-cache.h b/src/llama-kv-cache.h
-index 6d5eccaf72a510e8b42f67bc7f20f646b2b8c8b3..1343a605fd045875eafcba8e032ecc06836252ed 100644
+index 36f597c88f41ce4721b1e19eec4bcf673addd02b..4ab8ca7a9ebb8bd2ed0caf69d5cb3f77b2c663bd 100644
 --- a/src/llama-kv-cache.h
 +++ b/src/llama-kv-cache.h
 @@ -304,7 +304,7 @@ public:
@@ -153,10 +153,10 @@ index 6d5eccaf72a510e8b42f67bc7f20f646b2b8c8b3..1343a605fd045875eafcba8e032ecc06
      // move used cells toward the beginning of each stream and copy the backing KV rows
      std::vector<compaction_move> compact_cells();
 diff --git a/src/skippy/tests/sampling_history.cpp b/src/skippy/tests/sampling_history.cpp
-index 5b8ddfb0016f4376ec31cea84656aaae777359ad..e59806964ae6ed8fd779a373591162d6de00feca 100644
+index 15b01dea51d9ec7aa337e4421c970ea4431841e1..38c2a861e0507db33635cc15a82e3bf2e22df752 100644
 --- a/src/skippy/tests/sampling_history.cpp
 +++ b/src/skippy/tests/sampling_history.cpp
-@@ -623,6 +623,37 @@ std::vector<float> decode_logits(skippy_session * session, llama_token token) {
+@@ -626,6 +626,37 @@ std::vector<float> decode_logits(skippy_session * session, llama_token token) {
      return std::vector<float>(logits, logits + n_vocab);
  }
  
@@ -194,7 +194,7 @@ index 5b8ddfb0016f4376ec31cea84656aaae777359ad..e59806964ae6ed8fd779a373591162d6
  // A hybrid checkpoint is the composition of an independently exported attention
  // page and recurrent-only component. Restoring the recurrent component alone
  // leaves no attention cells. Compare both components byte for byte after restore,
-@@ -970,8 +1001,9 @@ int main(int argc, char ** argv) {
+@@ -971,8 +1002,9 @@ int main(int argc, char ** argv) {
      const bool grammar = std::strcmp(argv[2], "grammar") == 0;
      const bool state = std::strcmp(argv[2], "state") == 0;
      const bool argmax = std::strcmp(argv[2], "argmax") == 0;
@@ -205,7 +205,7 @@ index 5b8ddfb0016f4376ec31cea84656aaae777359ad..e59806964ae6ed8fd779a373591162d6
      const bool automatic = resident && std::strcmp(argv[3], "auto") == 0;
      CHECK(automatic || std::strcmp(argv[3], "dense") == 0 || std::strcmp(argv[3], "recurrent") == 0);
      CHECK(argc == 4 || resident);
-@@ -985,6 +1017,11 @@ int main(int argc, char ** argv) {
+@@ -986,6 +1018,11 @@ int main(int argc, char ** argv) {
          config.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
      }
      config.ctx_size = 512;
@@ -217,7 +217,7 @@ index 5b8ddfb0016f4376ec31cea84656aaae777359ad..e59806964ae6ed8fd779a373591162d6
      if (resident) { config.lane_count = 2; config.kv_unified = 1; }
      skippy_model * model = nullptr;
      skippy_error * error = nullptr;
-@@ -1014,6 +1051,8 @@ int main(int argc, char ** argv) {
+@@ -1015,6 +1052,8 @@ int main(int argc, char ** argv) {
          state_round_trip(model);
      } else if (argmax) {
          argmax_path(model);
@@ -226,3 +226,6 @@ index 5b8ddfb0016f4376ec31cea84656aaae777359ad..e59806964ae6ed8fd779a373591162d6
      } else {
          for (const bool full : {false, true}) {
              if (grammar) {
+-- 
+2.54.0 (Apple Git-157)
+

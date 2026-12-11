@@ -28,6 +28,7 @@
 #include "laya/laya.h"
 #include "llama-receipt.h"
 #include "llama-stage-plan.h"
+#include "llama-state.h"
 #include "llama.h"
 
 #include "skippy/common.h"
@@ -430,6 +431,7 @@ namespace {
     /* skippy/runtime.h */                                                                         \
     X(skippy_model_free, enum skippy_status,                                                       \
       (struct skippy_model * model, struct skippy_error * *out_error), (model, out_error))         \
+    X(skippy_model_llama_context, struct llama_context*, (struct skippy_model * model), (model))   \
     X(skippy_model_llama_model, const struct llama_model*, (const struct skippy_model* model),     \
       (model))                                                                                     \
     X(skippy_model_open, enum skippy_status,                                                       \
@@ -449,9 +451,13 @@ namespace {
       (struct skippy_session * session, struct skippy_error * *out_error), (session, out_error))   \
     X(skippy_session_llama_context, struct llama_context*, (struct skippy_session * session),      \
       (session))                                                                                   \
+    X(skippy_session_position, int32_t, (const struct skippy_session* session), (session))         \
     X(skippy_session_reset, enum skippy_status,                                                    \
       (struct skippy_session * session, struct skippy_error * *out_error), (session, out_error))   \
     X(skippy_session_sequence_id, int32_t, (const struct skippy_session* session), (session))      \
+    X(skippy_session_set_position, enum skippy_status,                                             \
+      (struct skippy_session * session, int32_t n_past, struct skippy_error** out_error),          \
+      (session, n_past, out_error))                                                                \
     /* llama-stage-plan.h */                                                                       \
     X(llama_stage_plan_describe_v1, enum llama_stage_plan_status,                                  \
       (const struct llama_stage_plan* plan, struct llama_stage_plan_desc_v1* out_desc,             \
@@ -492,54 +498,47 @@ namespace {
       (const struct llama_stage_planner* planner, int32_t layer_start, int32_t layer_end,          \
        struct llama_stage_plan** out_plan, char* err_buf, size_t err_cap),                         \
       (planner, layer_start, layer_end, out_plan, err_buf, err_cap))                               \
+    /* llama-state.h */                                                                            \
+    X(llama_attention_seq_pos_max, llama_pos,                                                      \
+      (const struct llama_context* ctx, llama_seq_id seq_id), (ctx, seq_id))                       \
+    X(llama_context_checkpoint_parts, uint32_t, (const struct llama_context* ctx), (ctx))          \
+    X(llama_context_memory_cache_capabilities, uint32_t, (const struct llama_context* ctx), (ctx)) \
+    X(llama_kv_page_export, enum llama_state_status,                                               \
+      (struct llama_context * ctx, llama_seq_id seq_id, int32_t layer_start, int32_t layer_end,    \
+       uint64_t token_start, uint64_t token_count, struct llama_kv_page_desc* out_desc,            \
+       void* output, size_t output_capacity, size_t* out_bytes, char* err_buf, size_t err_cap),    \
+      (ctx, seq_id, layer_start, layer_end, token_start, token_count, out_desc, output,            \
+       output_capacity, out_bytes, err_buf, err_cap))                                              \
+    X(llama_kv_page_import, enum llama_state_status,                                               \
+      (struct llama_context * ctx, llama_seq_id seq_id, const struct llama_kv_page_desc* desc,     \
+       const void* input, size_t input_bytes, char* err_buf, size_t err_cap),                      \
+      (ctx, seq_id, desc, input, input_bytes, err_buf, err_cap))                                   \
+    X(llama_kv_page_import_cachegen_v1, enum llama_state_status,                                   \
+      (struct llama_context * ctx, llama_seq_id seq_id, const struct llama_kv_page_desc* desc,     \
+       const struct llama_cachegen_record_v1* records, size_t record_count, char* err_buf,         \
+       size_t err_cap),                                                                            \
+      (ctx, seq_id, desc, records, record_count, err_buf, err_cap))                                \
+    X(llama_kv_pool_cells, uint32_t, (const struct llama_context* ctx), (ctx))                     \
+    X(llama_memory_has_recurrent, bool, (const struct llama_context* ctx), (ctx))                  \
+    X(llama_memory_used_attention_cells, bool,                                                     \
+      (const struct llama_context* ctx, uint64_t* out_cells), (ctx, out_cells))                    \
+    X(llama_recurrent_seq_get_data, enum llama_state_status,                                       \
+      (struct llama_context * ctx, llama_seq_id seq_id, void* output, size_t output_capacity,      \
+       size_t* out_bytes, char* err_buf, size_t err_cap),                                          \
+      (ctx, seq_id, output, output_capacity, out_bytes, err_buf, err_cap))                         \
+    X(llama_recurrent_seq_get_size, size_t, (struct llama_context * ctx, llama_seq_id seq_id),     \
+      (ctx, seq_id))                                                                               \
+    X(llama_recurrent_seq_pos_max, llama_pos,                                                      \
+      (const struct llama_context* ctx, llama_seq_id seq_id), (ctx, seq_id))                       \
+    X(llama_recurrent_seq_set_data, enum llama_state_status,                                       \
+      (struct llama_context * ctx, llama_seq_id dest_seq_id, const void* input,                    \
+       size_t input_bytes, char* err_buf, size_t err_cap),                                         \
+      (ctx, dest_seq_id, input, input_bytes, err_buf, err_cap))                                    \
     /* skippy/state.h */                                                                           \
-    X(skippy_export_full_state, enum skippy_status,                                                \
-      (struct skippy_session * session, int32_t layer_start, int32_t layer_end, void* output,      \
-       size_t output_capacity, size_t* out_bytes, struct skippy_error** out_error),                \
-      (session, layer_start, layer_end, output, output_capacity, out_bytes, out_error))            \
-    X(skippy_export_kv_page, enum skippy_status,                                                   \
-      (struct skippy_session * session, int32_t layer_start, int32_t layer_end,                    \
-       uint64_t token_start, uint64_t token_count, struct skippy_kv_page_desc* out_desc,           \
-       void* output, size_t output_capacity, size_t* out_bytes, struct skippy_error** out_error),  \
-      (session, layer_start, layer_end, token_start, token_count, out_desc, output,                \
-       output_capacity, out_bytes, out_error))                                                     \
-    X(skippy_export_recurrent_state, enum skippy_status,                                           \
-      (struct skippy_session * session, void* output, size_t output_capacity, size_t* out_bytes,   \
-       struct skippy_error** out_error),                                                           \
-      (session, output, output_capacity, out_bytes, out_error))                                    \
-    X(skippy_export_state, enum skippy_status,                                                     \
-      (struct skippy_session * session, int32_t layer_start, int32_t layer_end, void* output,      \
-       size_t output_capacity, size_t* out_bytes, struct skippy_error** out_error),                \
-      (session, layer_start, layer_end, output, output_capacity, out_bytes, out_error))            \
-    X(skippy_import_cachegen_kv_page_v1, enum skippy_status,                                       \
-      (struct skippy_session * session, const struct skippy_kv_page_desc* desc,                    \
-       const struct skippy_cachegen_record_v1* records, size_t record_count,                       \
-       struct skippy_error** out_error),                                                           \
-      (session, desc, records, record_count, out_error))                                           \
     X(skippy_import_checkpoint, enum skippy_status,                                                \
       (struct skippy_session * session, const struct skippy_checkpoint_view* checkpoint,           \
        struct skippy_error** out_error),                                                           \
       (session, checkpoint, out_error))                                                            \
-    X(skippy_import_full_state, enum skippy_status,                                                \
-      (struct skippy_session * session, int32_t layer_start, int32_t layer_end, const void* input, \
-       size_t input_bytes, struct skippy_error** out_error),                                       \
-      (session, layer_start, layer_end, input, input_bytes, out_error))                            \
-    X(skippy_import_kv_page, enum skippy_status,                                                   \
-      (struct skippy_session * session, const struct skippy_kv_page_desc* desc, const void* input, \
-       size_t input_bytes, struct skippy_error** out_error),                                       \
-      (session, desc, input, input_bytes, out_error))                                              \
-    X(skippy_import_recurrent_state, enum skippy_status,                                           \
-      (struct skippy_session * session, const void* input, size_t input_bytes,                     \
-       struct skippy_error** out_error),                                                           \
-      (session, input, input_bytes, out_error))                                                    \
-    X(skippy_import_state, enum skippy_status,                                                     \
-      (struct skippy_session * session, int32_t layer_start, int32_t layer_end, const void* input, \
-       size_t input_bytes, struct skippy_error** out_error),                                       \
-      (session, layer_start, layer_end, input, input_bytes, out_error))                            \
-    X(skippy_model_checkpoint_parts, uint32_t, (const struct skippy_model* model), (model))        \
-    X(skippy_model_kv_pool_cells, uint32_t, (const struct skippy_model* model), (model))           \
-    X(skippy_model_memory_cache_capabilities, uint32_t, (const struct skippy_model* model),        \
-      (model))                                                                                     \
     X(skippy_model_reserve_resident_checkpoints, enum skippy_status,                               \
       (struct skippy_model * model, uint64_t max_bytes, uint64_t* out_reserved_bytes,              \
        struct skippy_error** out_error),                                                           \
@@ -562,10 +561,6 @@ namespace {
       (struct skippy_session * session, int32_t cache_seq_id, void* output,                        \
        size_t output_capacity, size_t* out_bytes, struct skippy_error** out_error),                \
       (session, cache_seq_id, output, output_capacity, out_bytes, out_error))                      \
-    X(skippy_session_memory_used_cells, enum skippy_status,                                        \
-      (struct skippy_session * session, uint64_t* out_used_cells,                                  \
-       struct skippy_error** out_error),                                                           \
-      (session, out_used_cells, out_error))                                                        \
     X(skippy_session_resident_prefix_bytes, enum skippy_status,                                    \
       (struct skippy_session * session, int32_t cache_seq_id, uint64_t* out_bytes,                 \
        struct skippy_error** out_error),                                                           \

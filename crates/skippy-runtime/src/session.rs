@@ -500,17 +500,26 @@ impl StageSession {
         ensure_ok(status, error)
     }
 
+    pub(crate) fn borrowed_llama_context(&mut self) -> Result<(*mut std::ffi::c_void, i32)> {
+        if self.raw.is_null() {
+            anyhow::bail!("an active session is required");
+        }
+        let ctx = unsafe { skippy_ffi::skippy_session_llama_context(self.raw) };
+        if ctx.is_null() {
+            anyhow::bail!("skippy session has no active native llama_context");
+        }
+        let seq_id = validate_native_sequence_id(unsafe {
+            skippy_ffi::skippy_session_sequence_id(self.raw)
+        })?;
+        Ok((ctx.cast(), seq_id))
+    }
+
     pub fn memory_used_cells(&mut self) -> Result<u64> {
-        let mut used_cells = 0u64;
-        let mut error = ptr::null_mut();
-        let status = unsafe {
-            native_call!(skippy_session_memory_used_cells(
-                self.raw,
-                &mut used_cells,
-                &mut error
-            ))
-        };
-        ensure_ok(status, error)?;
+        let (ctx, _) = self.borrowed_llama_context()?;
+        let used_cells =
+            crate::native_timing::timed("llama_memory_used_attention_cells", || unsafe {
+                skippy::borrowed_context_memory_used_attention_cells(ctx.cast())
+            })?;
         Ok(used_cells)
     }
 

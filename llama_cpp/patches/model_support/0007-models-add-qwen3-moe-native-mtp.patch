@@ -1,4 +1,4 @@
-From 7addfebf02f685a30a06cc79825a4902c7f55bbf Mon Sep 17 00:00:00 2001
+From 55fb6e0f20bb59946a0b10690254cc7c8bb5877d Mon Sep 17 00:00:00 2001
 From: Daniel Winter <danielwinterw@gmail.com>
 Date: Fri, 6 Nov 2026 10:37:00 -0800
 Subject: [PATCH] models: add Qwen3-MoE native MTP
@@ -149,10 +149,10 @@ index 347378e612fa754e1235ab1f5b25143de1d440f3..8f101e52f5f9676d917023d78eaefad8
  
      MODEL_ARCH.FLINT: [
 diff --git a/src/CMakeLists.txt b/src/CMakeLists.txt
-index bbc410e57f083d1358534a2e0aee597be5b6743c..284c1647b0a34467570fa331b9d4274cc5242837 100644
+index 88f2f84663d0b3581e9faf8b9d72265b821a6c43..f5c46bc78e7deec742487d35e731ab948adc285a 100644
 --- a/src/CMakeLists.txt
 +++ b/src/CMakeLists.txt
-@@ -259,6 +259,14 @@ if (LLAMA_STAGE_BUILD_TESTS)
+@@ -260,6 +260,14 @@ if (LLAMA_STAGE_BUILD_TESTS)
      add_test(NAME skippy_glm_dsa_mtp COMMAND skippy-profile-residency
          "${GLM_DSA_MTP_FIXTURE_DIR}/dense-mtp.gguf")
      set_tests_properties(skippy_glm_dsa_mtp PROPERTIES FIXTURES_REQUIRED glm-dsa-mtp-model)
@@ -489,3 +489,6 @@ index 2ad7538be245bbfc43c58f1d689eeb77cb3de992..0e8c34acfc4439f3a0df0793922b7e19
                      0,
                      glm_dsa_indexshare_fixture::DEFAULT,
                      256, 8, false, 2 + dense_mtp_depth, 256);
+-- 
+2.54.0 (Apple Git-157)
+

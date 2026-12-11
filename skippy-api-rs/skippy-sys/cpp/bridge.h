@@ -35,9 +35,11 @@ struct llama_context;
 #include "llama/asr.h"
 #include "llama/clef.h"
 #include "llama/devices.h"
+#include "llama/kv_pages.h"
 #include "llama/laya.h"
 #include "llama/logprobs.h"
 #include "llama/model_package.h"
+#include "llama/resident_prefix.h"
 #include "llama/signals.h"
 #include "llama/stage_chain.h"
 #include "llama/staged.h"
@@ -598,6 +600,41 @@ struct SessionTokenHistoryResult;
 struct SessionSignalsResult;
 struct SessionLogprobsBatchResult;
 
+// --- Context Memory Queries, State & KV Pages ---
+
+enum class StateStatus : std::uint8_t;
+struct MemoryCacheCapabilitiesRecord;
+struct CheckpointPartsRecord;
+struct BorrowedStateRange;
+struct BorrowedKvPageQuery;
+struct BorrowedKvImportTarget;
+struct BorrowedKvPageComponentDesc;
+struct BorrowedKvPageDesc;
+struct BorrowedMemoryCapabilitiesResult;
+struct BorrowedKvPoolCellsResult;
+struct BorrowedCheckpointPartsResult;
+struct BorrowedUsedCellsResult;
+struct BorrowedStateBytesResult;
+struct BorrowedStateImportResult;
+struct BorrowedStateOpResult;
+struct BorrowedKvPageLayoutResult;
+struct BorrowedKvPageExportResult;
+
+/// ABI-compatible CacheGen record view matching `llama_cachegen_record_v1`.
+struct BorrowedCacheGenRecordV1 {
+    std::uint32_t abi_version;
+    std::uint32_t kind;
+    std::uint32_t element_bytes;
+    std::uint32_t reserved0;
+    std::uint64_t output_offset;
+    std::uint64_t decoded_bytes;
+    std::uint64_t token_count;
+    std::uint64_t token_start;
+    std::uint64_t total_tokens;
+    const void* payload;
+    std::size_t payload_bytes;
+};
+
 /// Thin owner so the cxx bridge can hold a pure-core session state in a UniquePtr.
 /// Threading: *not thread-affine; serialise calls* (matches `skippy::SessionState`).
 class SessionStateHandle {
@@ -649,5 +686,50 @@ session_state_from_borrowed_prefix(std::int32_t prefix_tokens) noexcept;
 compute_context_token_logprobs(const BorrowedLlamaModel* model, BorrowedLlamaContext* ctx,
                                std::int32_t logits_index, std::int32_t sampled_token,
                                std::uint32_t top_logprobs) noexcept;
+
+// --- Context Memory Queries, State & KV Pages ---
+
+[[nodiscard]] BorrowedMemoryCapabilitiesResult
+borrowed_context_memory_cache_capabilities(const BorrowedLlamaContext* ctx) noexcept;
+[[nodiscard]] BorrowedKvPoolCellsResult
+borrowed_context_kv_pool_cells(const BorrowedLlamaContext* ctx) noexcept;
+[[nodiscard]] BorrowedCheckpointPartsResult
+borrowed_context_checkpoint_parts(const BorrowedLlamaContext* ctx) noexcept;
+[[nodiscard]] BorrowedUsedCellsResult
+borrowed_context_memory_used_attention_cells(const BorrowedLlamaContext* ctx) noexcept;
+[[nodiscard]] BorrowedStateBytesResult borrowed_context_state_size(BorrowedLlamaContext* ctx,
+                                                                   std::int32_t seq_id,
+                                                                   BorrowedStateRange range,
+                                                                   bool full_state) noexcept;
+[[nodiscard]] BorrowedStateBytesResult
+borrowed_context_export_state_into(BorrowedLlamaContext* ctx, std::int32_t seq_id,
+                                   BorrowedStateRange range, bool full_state,
+                                   rust::Slice<std::uint8_t> output) noexcept;
+[[nodiscard]] BorrowedStateImportResult
+borrowed_context_import_state(BorrowedLlamaContext* ctx, std::int32_t seq_id,
+                              BorrowedStateRange range, bool full_state,
+                              rust::Slice<const std::uint8_t> payload) noexcept;
+[[nodiscard]] BorrowedStateBytesResult
+borrowed_context_recurrent_state_size(BorrowedLlamaContext* ctx, std::int32_t seq_id) noexcept;
+[[nodiscard]] BorrowedStateBytesResult
+borrowed_context_export_recurrent_state_into(BorrowedLlamaContext* ctx, std::int32_t seq_id,
+                                             rust::Slice<std::uint8_t> output) noexcept;
+[[nodiscard]] BorrowedStateOpResult
+borrowed_context_import_recurrent_state(BorrowedLlamaContext* ctx, std::int32_t seq_id,
+                                        rust::Slice<const std::uint8_t> payload) noexcept;
+[[nodiscard]] BorrowedKvPageLayoutResult
+borrowed_context_kv_page_layout(BorrowedLlamaContext* ctx, std::int32_t seq_id,
+                                BorrowedKvPageQuery query) noexcept;
+[[nodiscard]] BorrowedKvPageExportResult
+borrowed_context_export_kv_page_into(BorrowedLlamaContext* ctx, std::int32_t seq_id,
+                                     BorrowedKvPageQuery query,
+                                     rust::Slice<std::uint8_t> output) noexcept;
+[[nodiscard]] BorrowedStateOpResult
+borrowed_context_import_kv_page(BorrowedLlamaContext* ctx, BorrowedKvImportTarget target,
+                                const BorrowedKvPageDesc& desc,
+                                rust::Slice<const std::uint8_t> payload) noexcept;
+[[nodiscard]] BorrowedStateOpResult borrowed_context_import_cachegen_kv_page(
+    BorrowedLlamaContext* ctx, BorrowedKvImportTarget target, const BorrowedKvPageDesc& desc,
+    rust::Slice<const BorrowedCacheGenRecordV1> records) noexcept;
 
 } // namespace skippy::ffi

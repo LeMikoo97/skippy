@@ -1,4 +1,4 @@
-From 0e8cd2584256bf24569baf632764ba313e8c7488 Mon Sep 17 00:00:00 2001
+From b8d3d775499972c525633842299e4b6d62d168e3 Mon Sep 17 00:00:00 2001
 From: Skippy contributors <ci@skippy.local>
 Date: Fri, 27 Nov 2026 22:57:08 +1100
 Subject: [PATCH] llama: run a prompt chunk and the decodes of other sequences
@@ -651,7 +651,7 @@ index 8f2faf06cb6a6fb4690379156e40af0430bbdec3..8189d9bcd077eb0301d86e90ba9feedc
  
      ggml_tensor * build_attn(
 diff --git a/src/llama-kv-cache.cpp b/src/llama-kv-cache.cpp
-index c030afcfe3822f9baf928f957f71cb88f20e7df2..741c65b0b50449a23f51c1e8f548eeb46e9d2a93 100644
+index 6c93c1bd506f7426cd916156766ef536537b03b6..428876e689f5d201a51f0efd797b26ee4be7bc75 100644
 --- a/src/llama-kv-cache.cpp
 +++ b/src/llama-kv-cache.cpp
 @@ -3388,8 +3388,8 @@ static void set_input_attn_mask_impl(const args_set_input_attn_mask & args, T *
@@ -677,7 +677,7 @@ index c030afcfe3822f9baf928f957f71cb88f20e7df2..741c65b0b50449a23f51c1e8f548eeb4
      // Full-cache and update contexts do not carry a concrete ubatch/slot pair.
      if (ubatches.empty() || sinfos.empty() || i_cur >= ubatches.size() || i_cur >= sinfos.size()) {
 diff --git a/src/llama-kv-cache.h b/src/llama-kv-cache.h
-index 52c06ffa44be8c62c2eab7b3671006d33a0702b6..1be118c4d8d8c599685f6be7ddc180782088546e 100644
+index 41bf50a35f7e8a5e9dfaf3d80db1668bd4a9129f..36e11ad4e570538deeee62f99141bf6b4648a806 100644
 --- a/src/llama-kv-cache.h
 +++ b/src/llama-kv-cache.h
 @@ -542,6 +542,9 @@ public:
@@ -1681,10 +1681,10 @@ index 1b926691a406fd1cf7fa80967bfe482be550a3f3..a19cc9748ef29091d1ddd80ec5985fc8
  
  ggml_tensor * llama_model_qwen35moe::graph::build_layer_ffn(ggml_tensor * cur, const int il) {
 diff --git a/src/skippy/tests/recurrent_retention.cpp b/src/skippy/tests/recurrent_retention.cpp
-index f78090f2cb1983e0fb8f725d72440a7fa7455021..fa982d575d44dfc72c79e08e23ee95ff81abaf03 100644
+index e31f2242d8536ee2ddf118a76a3f8e7531bc386b..b193591ec79822393800a561b1af8cf8592d4ac9 100644
 --- a/src/skippy/tests/recurrent_retention.cpp
 +++ b/src/skippy/tests/recurrent_retention.cpp
-@@ -7,9 +7,12 @@
+@@ -8,9 +8,12 @@
  #include "llama-model.h"
  #include "ggml-cpu.h"
  #include <algorithm>
@@ -1697,7 +1697,7 @@ index f78090f2cb1983e0fb8f725d72440a7fa7455021..fa982d575d44dfc72c79e08e23ee95ff
  #include <string>
  #include <vector>
  
-@@ -286,6 +289,138 @@ void cross_mode_restore(skippy_model * source_model, skippy_model * target_model
+@@ -287,6 +290,138 @@ void cross_mode_restore(skippy_model * source_model, skippy_model * target_model
      compare(reference, teacher_trace(restored.value), "cross-mode-current-state-import");
  }
  
@@ -1836,7 +1836,7 @@ index f78090f2cb1983e0fb8f725d72440a7fa7455021..fa982d575d44dfc72c79e08e23ee95ff
  void defaults(const char * path) {
      CHECK(skippy_runtime_config_default().recurrent_rollback_tokens == 2);
      {
-@@ -333,6 +468,9 @@ int main(int argc, char ** argv) {
+@@ -334,6 +469,9 @@ int main(int argc, char ** argv) {
              cache_continuation(retained.value, argv[1], retained_config), "zero-versus-two");
      cross_mode_restore(off.value, retained.value);
      cross_mode_restore(retained.value, off.value);
@@ -2036,3 +2036,6 @@ index 2636db5aed57d43b7d856b13a1809ce206d11810..891f9d035f57bb5f274255b548362835
      t.test("mrope",          test_mrope);
      t.test("mtp_embd_width", test_mtp_embd_width);
  
+-- 
+2.54.0 (Apple Git-157)
+

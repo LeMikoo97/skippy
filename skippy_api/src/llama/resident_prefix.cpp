@@ -63,10 +63,11 @@ struct ErrorSlot {
     });
 }
 
-[[nodiscard]] std::unexpected<StateFailure> fail_invalid(std::string_view message) noexcept {
+[[nodiscard]] std::unexpected<StateFailure> fail_with(StateErrorCode code,
+                                                      std::string_view message) noexcept {
     try {
         return std::unexpected(StateFailure{
-            .code = StateErrorCode::InvalidArgument,
+            .code = code,
             .message = std::string{message},
         });
     } catch (const std::bad_alloc&) {
@@ -74,6 +75,10 @@ struct ErrorSlot {
     } catch (...) {
         return std::unexpected(StateFailure{.code = StateErrorCode::RuntimeError, .message = {}});
     }
+}
+
+[[nodiscard]] std::unexpected<StateFailure> fail_invalid(std::string_view message) noexcept {
+    return fail_with(StateErrorCode::InvalidArgument, message);
 }
 
 [[nodiscard]] constexpr llama_token to_native_token(Token token) noexcept {
@@ -251,19 +256,11 @@ memory_used_cells_raw(skippy_session* session) noexcept {
     if (session == nullptr) {
         return fail_invalid("an active session is required");
     }
-    try {
-        std::uint64_t cells = 0;
-        ErrorSlot error;
-        const skippy_status status = skippy_session_memory_used_cells(session, &cells, &error.raw);
-        if (status != SKIPPY_STATUS_OK) {
-            return make_failure(status, error);
-        }
-        return cells;
-    } catch (const std::bad_alloc&) {
-        return std::unexpected(StateFailure{.code = StateErrorCode::OutOfMemory, .message = {}});
-    } catch (...) {
-        return std::unexpected(StateFailure{.code = StateErrorCode::RuntimeError, .message = {}});
+    const llama_context* const ctx = skippy_session_llama_context(session);
+    if (ctx == nullptr) {
+        return fail_invalid("an active session is required");
     }
+    return context_memory_used_attention_cells(ctx);
 }
 
 [[nodiscard]] std::expected<void, StateFailure>
@@ -356,16 +353,76 @@ std::expected<void, StateFailure> ResidentPrefixSession::reset() noexcept {
     }
 }
 
+// NOLINTBEGIN(skippy-no-raw-pointer): borrowed non-owning llama_context handle
+
+std::expected<MemoryCacheCapabilities, StateFailure>
+context_memory_cache_capabilities(const llama_context* ctx) noexcept {
+    if (ctx == nullptr) {
+        return MemoryCacheCapabilities::none();
+    }
+    const std::uint32_t bits = llama_context_memory_cache_capabilities(ctx);
+    const auto parsed = MemoryCacheCapabilities::from_bits(bits);
+    if (!parsed.has_value()) {
+        return fail_with(StateErrorCode::Unsupported,
+                         "native context reported unknown memory cache capability bits");
+    }
+    return *parsed;
+}
+
+std::uint32_t context_kv_pool_cells(const llama_context* ctx) noexcept {
+    return ctx != nullptr ? llama_kv_pool_cells(ctx) : 0U;
+}
+
+std::expected<CheckpointPartMask, StateFailure>
+context_checkpoint_parts(const llama_context* ctx) noexcept {
+    if (ctx == nullptr) {
+        return CheckpointPartMask::full_state_only();
+    }
+    const std::uint32_t bits = llama_context_checkpoint_parts(ctx);
+    const auto parsed = CheckpointPartMask::from_bits(bits);
+    if (!parsed.has_value()) {
+        return fail_with(StateErrorCode::Unsupported,
+                         "native context reported unknown checkpoint part bits");
+    }
+    return *parsed;
+}
+
+std::expected<std::uint64_t, StateFailure>
+context_memory_used_attention_cells(const llama_context* ctx) noexcept {
+    if (ctx == nullptr) {
+        return fail_invalid("llama context is required");
+    }
+    std::uint64_t cells = 0;
+    if (!llama_memory_used_attention_cells(ctx, &cells)) {
+        return fail_with(StateErrorCode::Unsupported,
+                         "physical occupancy is unavailable for this memory type");
+    }
+    return cells;
+}
+
+// NOLINTEND(skippy-no-raw-pointer)
+
 std::uint32_t memory_cache_capabilities(const StagedModel& model) noexcept {
-    return model.native() != nullptr ? skippy_model_memory_cache_capabilities(model.native()) : 0U;
+    // NOLINTNEXTLINE(skippy-no-raw-pointer): borrowed llama_context handle owned by skippy_model
+    const llama_context* const ctx =
+        model.native() != nullptr ? skippy_model_llama_context(model.native()) : nullptr;
+    const auto caps = context_memory_cache_capabilities(ctx);
+    return caps.has_value() ? caps->raw_bits() : 0U;
 }
 
 std::uint32_t kv_pool_cells(const StagedModel& model) noexcept {
-    return model.native() != nullptr ? skippy_model_kv_pool_cells(model.native()) : 0U;
+    // NOLINTNEXTLINE(skippy-no-raw-pointer): borrowed llama_context handle owned by skippy_model
+    const llama_context* const ctx =
+        model.native() != nullptr ? skippy_model_llama_context(model.native()) : nullptr;
+    return context_kv_pool_cells(ctx);
 }
 
 std::uint32_t checkpoint_parts(const StagedModel& model) noexcept {
-    return model.native() != nullptr ? skippy_model_checkpoint_parts(model.native()) : 0U;
+    // NOLINTNEXTLINE(skippy-no-raw-pointer): borrowed llama_context handle owned by skippy_model
+    const llama_context* const ctx =
+        model.native() != nullptr ? skippy_model_llama_context(model.native()) : nullptr;
+    const auto parts = context_checkpoint_parts(ctx);
+    return parts.has_value() ? parts->raw_bits() : 0U;
 }
 
 std::expected<std::uint64_t, StateFailure>

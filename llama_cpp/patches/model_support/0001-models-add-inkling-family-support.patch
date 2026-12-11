@@ -1,4 +1,4 @@
-From 525963e78f01326d011923f7096f74265b9ba395 Mon Sep 17 00:00:00 2001
+From b39ddcb4f6ac0897d48f780e58348fece3e093d0 Mon Sep 17 00:00:00 2001
 From: James Dumay <jameswdumay@gmail.com>
 Date: Fri, 6 Nov 2026 10:32:22 -0800
 Subject: [PATCH] models: add inkling family support
@@ -970,7 +970,7 @@ index 0e74e3e33cc058e9cfc9f616ebc7e97736abd348..12486b9e65304a192a2463f2970924c1
      std::array<uint32_t, LLAMA_MAX_LAYERS> n_head_kv_arr;
      std::array<uint32_t, LLAMA_MAX_LAYERS> n_ff_arr;
 diff --git a/src/llama-kv-cache.cpp b/src/llama-kv-cache.cpp
-index 741c65b0b50449a23f51c1e8f548eeb46e9d2a93..bc8fdc0585c52bc840e7a8f133b2b9dc90baa4c6 100644
+index 428876e689f5d201a51f0efd797b26ee4be7bc75..7ca538573b5a65ea2b78f63fb74ec4cc3c0d7d28 100644
 --- a/src/llama-kv-cache.cpp
 +++ b/src/llama-kv-cache.cpp
 @@ -3762,7 +3762,7 @@ void llama_kv_cache::set_input_kpool(ggml_tensor * pool_idxs, ggml_tensor * pool
@@ -1026,7 +1026,7 @@ index 741c65b0b50449a23f51c1e8f548eeb46e9d2a93..bc8fdc0585c52bc840e7a8f133b2b9dc
  
  void llama_kv_cache_context::get_prev_tokens(const llama_ubatch & ubatch, uint32_t n, std::vector<llama_token> & res) const {
 diff --git a/src/llama-kv-cache.h b/src/llama-kv-cache.h
-index 1be118c4d8d8c599685f6be7ddc180782088546e..b719f22c1857bc6d9550800fa7dc70d14508394b 100644
+index 36e11ad4e570538deeee62f99141bf6b4648a806..cca7a38507c26962ec8f8d47a13efa439ab5fdcc 100644
 --- a/src/llama-kv-cache.h
 +++ b/src/llama-kv-cache.h
 @@ -355,7 +355,7 @@ public:
@@ -1048,7 +1048,7 @@ index 1be118c4d8d8c599685f6be7ddc180782088546e..b719f22c1857bc6d9550800fa7dc70d1
      // see llama_kv_cache::get_prev_tokens()
      void get_prev_tokens(const llama_ubatch & ubatch, uint32_t n, std::vector<llama_token> & res) const;
 diff --git a/src/llama-model.cpp b/src/llama-model.cpp
-index bf2f4d9669232bff4c8ae6f59b6d1b4cf6a0e69e..360a24e3a8d6c241e012a9217013b54ea94b2587 100644
+index 8fe45015e47be235897e30999f634f5d5b0a3429..a8a21cd954c6b5b186ddb33560ddc52021800dab 100644
 --- a/src/llama-model.cpp
 +++ b/src/llama-model.cpp
 @@ -407,6 +407,8 @@ static llama_model * llama_model_mapping(llm_arch arch, const llama_model_params
@@ -2290,11 +2290,11 @@ index 319811b77315755f760e2c028fe24ae038a1682b..ef7a87c078bcc7b34960dde2aec8e09c
      mtmd_hparams hparams;
      hparams.image_longest_edge = 1540;
 diff --git a/tests/test-skippy-kv-page-export.cpp b/tests/test-skippy-kv-page-export.cpp
-index d5e26d9849a985ae6ae29a1c7011bf7ab61ec0a2..8c109c1e9ab8fa8d88a5f3d0f11a14ea364c278d 100644
+index 24102008b37ff79a77ec6fd682adaaa1e12bc436..b8ba25adbbb9edfb90473a4bd32498ec65ceb970 100644
 --- a/tests/test-skippy-kv-page-export.cpp
 +++ b/tests/test-skippy-kv-page-export.cpp
 @@ -1,4 +1,8 @@
- #include "skippy.h"
+ #include "llama-state.h"
 +#include "ggml-alloc.h"
 +#include "ggml-cpu.h"
 +#include <algorithm>
@@ -3013,3 +3013,6 @@ index e99d25792acc1a318f8d5c2d2b88698488436169..58a8229b33c07b166a886d678b0c3ddd
                  } else {
                      // other models, we only need the total number of tokens
                      image_tokens->nx = n_tokens;
+-- 
+2.54.0 (Apple Git-157)
+
