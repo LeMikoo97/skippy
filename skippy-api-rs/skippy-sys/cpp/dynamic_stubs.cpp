@@ -161,6 +161,15 @@ namespace {
     X(llama_get_logits_ith, float*, (struct llama_context * ctx, int32_t i), (ctx, i))             \
     X(llama_get_memory, llama_memory_t, (const struct llama_context* ctx), (ctx))                  \
     X(llama_get_model, const struct llama_model*, (const struct llama_context* ctx), (ctx))        \
+    X(llama_get_sampled_candidates_ith, llama_token*, (struct llama_context * ctx, int32_t i),     \
+      (ctx, i))                                                                                    \
+    X(llama_get_sampled_logits_count_ith, uint32_t, (struct llama_context * ctx, int32_t i),       \
+      (ctx, i))                                                                                    \
+    X(llama_get_sampled_logits_ith, float*, (struct llama_context * ctx, int32_t i), (ctx, i))     \
+    X(llama_get_sampled_probs_count_ith, uint32_t, (struct llama_context * ctx, int32_t i),        \
+      (ctx, i))                                                                                    \
+    X(llama_get_sampled_probs_ith, float*, (struct llama_context * ctx, int32_t i), (ctx, i))      \
+    X(llama_get_sampled_token_ith, llama_token, (struct llama_context * ctx, int32_t i), (ctx, i)) \
     X(llama_init_from_model, struct llama_context*,                                                \
       (struct llama_model * model, struct llama_context_params params), (model, params))           \
     X(llama_log_get, void, (ggml_log_callback * log_callback, void** user_data),                   \
@@ -206,8 +215,66 @@ namespace {
     X(llama_process, int32_t,                                                                      \
       (struct llama_context * ctx, enum llama_process_type type, struct llama_batch_ext * batch),  \
       (ctx, type, batch))                                                                          \
+    X(llama_sampler_accept, void, (struct llama_sampler * smpl, llama_token token), (smpl, token)) \
+    X(llama_sampler_apply, void, (struct llama_sampler * smpl, llama_token_data_array * cur_p),    \
+      (smpl, cur_p))                                                                               \
+    X(llama_sampler_chain_add, void, (struct llama_sampler * chain, struct llama_sampler * smpl),  \
+      (chain, smpl))                                                                               \
+    X(llama_sampler_chain_default_params, struct llama_sampler_chain_params, (void), ())           \
+    X(llama_sampler_chain_get, struct llama_sampler*, (struct llama_sampler * chain, int32_t i),   \
+      (chain, i))                                                                                  \
+    X(llama_sampler_chain_init, struct llama_sampler*, (struct llama_sampler_chain_params params), \
+      (params))                                                                                    \
+    X(llama_sampler_chain_n, int32_t, (const struct llama_sampler* chain), (chain))                \
+    X(llama_sampler_clone, struct llama_sampler*, (const struct llama_sampler* smpl), (smpl))      \
+    X(llama_sampler_free, void, (struct llama_sampler * smpl), (smpl))                             \
+    X(llama_sampler_init, struct llama_sampler*,                                                   \
+      (struct llama_sampler_i * iface, llama_sampler_context_t ctx), (iface, ctx))                 \
+    X(llama_sampler_init_dist, struct llama_sampler*, (uint32_t seed), (seed))                     \
+    X(llama_sampler_init_dry, struct llama_sampler*,                                               \
+      (const struct llama_vocab* vocab, float dry_multiplier, float dry_base,                      \
+       int32_t dry_allowed_length, int32_t dry_penalty_last_n, const char** seq_breakers,          \
+       size_t num_breakers),                                                                       \
+      (vocab, dry_multiplier, dry_base, dry_allowed_length, dry_penalty_last_n, seq_breakers,      \
+       num_breakers))                                                                              \
+    X(llama_sampler_init_grammar, struct llama_sampler*,                                           \
+      (const struct llama_vocab* vocab, const char* grammar_str, const char* grammar_root),        \
+      (vocab, grammar_str, grammar_root))                                                          \
+    X(llama_sampler_init_grammar_lazy_patterns, struct llama_sampler*,                             \
+      (const struct llama_vocab* vocab, const char* grammar_str, const char* grammar_root,         \
+       const char** trigger_patterns, size_t num_trigger_patterns,                                 \
+       const llama_token* trigger_tokens, size_t num_trigger_tokens),                              \
+      (vocab, grammar_str, grammar_root, trigger_patterns, num_trigger_patterns, trigger_tokens,   \
+       num_trigger_tokens))                                                                        \
+    X(llama_sampler_init_greedy, struct llama_sampler*, (void), ())                                \
+    X(llama_sampler_init_logit_bias, struct llama_sampler*,                                        \
+      (int32_t n_vocab, int32_t n_logit_bias, const llama_logit_bias* logit_bias),                 \
+      (n_vocab, n_logit_bias, logit_bias))                                                         \
+    X(llama_sampler_init_min_p, struct llama_sampler*, (float p, size_t min_keep), (p, min_keep))  \
+    X(llama_sampler_init_mirostat, struct llama_sampler*,                                          \
+      (int32_t n_vocab, uint32_t seed, float tau, float eta, int32_t m),                           \
+      (n_vocab, seed, tau, eta, m))                                                                \
+    X(llama_sampler_init_mirostat_v2, struct llama_sampler*,                                       \
+      (uint32_t seed, float tau, float eta), (seed, tau, eta))                                     \
+    X(llama_sampler_init_penalties, struct llama_sampler*,                                         \
+      (int32_t n_vocab, int32_t penalty_last_n, float penalty_repeat, float penalty_freq,          \
+       float penalty_present),                                                                     \
+      (n_vocab, penalty_last_n, penalty_repeat, penalty_freq, penalty_present))                    \
+    X(llama_sampler_init_temp_ext, struct llama_sampler*, (float t, float delta, float exponent),  \
+      (t, delta, exponent))                                                                        \
+    X(llama_sampler_init_top_k, struct llama_sampler*, (int32_t k), (k))                           \
+    X(llama_sampler_init_top_n_sigma, struct llama_sampler*, (float n), (n))                       \
+    X(llama_sampler_init_top_p, struct llama_sampler*, (float p, size_t min_keep), (p, min_keep))  \
+    X(llama_sampler_init_typical, struct llama_sampler*, (float p, size_t min_keep),               \
+      (p, min_keep))                                                                               \
+    X(llama_sampler_init_xtc, struct llama_sampler*,                                               \
+      (float p, float t, size_t min_keep, uint32_t seed), (p, t, min_keep, seed))                  \
+    X(llama_sampler_reset, void, (struct llama_sampler * smpl), (smpl))                            \
     X(llama_set_causal_attn, void, (struct llama_context * ctx, bool causal_attn),                 \
       (ctx, causal_attn))                                                                          \
+    X(llama_set_sampler, bool,                                                                     \
+      (struct llama_context * ctx, llama_seq_id seq_id, struct llama_sampler * smpl),              \
+      (ctx, seq_id, smpl))                                                                         \
     X(llama_state_seq_get_data_ext, size_t,                                                        \
       (struct llama_context * ctx, uint8_t* dst, size_t size, llama_seq_id seq_id,                 \
        llama_state_seq_flags flags),                                                               \
@@ -232,6 +299,8 @@ namespace {
     X(llama_vocab_eos, llama_token, (const struct llama_vocab* vocab), (vocab))                    \
     X(llama_vocab_get_add_eos, bool, (const struct llama_vocab* vocab), (vocab))                   \
     X(llama_vocab_get_add_sep, bool, (const struct llama_vocab* vocab), (vocab))                   \
+    X(llama_vocab_get_suppress_tokens, const llama_token*,                                         \
+      (const struct llama_vocab* vocab, int32_t* n_suppress_tokens), (vocab, n_suppress_tokens))   \
     X(llama_vocab_is_eog, bool, (const struct llama_vocab* vocab, llama_token token),              \
       (vocab, token))                                                                              \
     X(llama_vocab_n_tokens, int32_t, (const struct llama_vocab* vocab), (vocab))                   \
