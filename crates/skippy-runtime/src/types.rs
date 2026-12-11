@@ -393,25 +393,6 @@ pub struct RuntimeKvPageComponentDesc {
 }
 
 impl RuntimeKvPageComponentDesc {
-    fn as_raw(self) -> RawKvPageComponentDesc {
-        RawKvPageComponentDesc {
-            version: self.version,
-            role: self.role,
-            token_start: self.token_start,
-            token_count: self.token_count,
-            layer_count: self.layer_count,
-            k_type: self.k_type,
-            v_type: self.v_type,
-            k_row_bytes: self.k_row_bytes,
-            v_row_bytes: self.v_row_bytes,
-            v_element_bytes: self.v_element_bytes,
-            k_idx_row_bytes: self.k_idx_row_bytes,
-            payload_offset: self.payload_offset,
-            payload_bytes: self.payload_bytes,
-            flags: self.flags,
-        }
-    }
-
     pub(crate) fn as_skippy(self) -> skippy::KvPageComponentDesc {
         skippy::KvPageComponentDesc {
             version: self.version,
@@ -544,31 +525,6 @@ impl RuntimeKvPageDesc {
                 Ok(())
             }
             _ => Err(anyhow!("unsupported KV page codec {}", self.codec)),
-        }
-    }
-
-    pub(crate) fn as_raw(&self) -> RawKvPageDesc {
-        RawKvPageDesc {
-            version: self.version,
-            layer_start: self.layer_start,
-            layer_end: self.layer_end,
-            token_start: self.token_start,
-            token_count: self.token_count,
-            layer_count: self.layer_count,
-            k_type: self.k_type,
-            v_type: self.v_type,
-            k_row_bytes: self.k_row_bytes,
-            v_row_bytes: self.v_row_bytes,
-            v_element_bytes: self.v_element_bytes,
-            k_idx_row_bytes: self.k_idx_row_bytes,
-            payload_bytes: self.payload_bytes,
-            flags: self.flags,
-            codec: self.codec,
-            component_count: self.component_count,
-            components: self
-                .components
-                .as_ref()
-                .map(RuntimeKvPageComponentDesc::as_raw),
         }
     }
 

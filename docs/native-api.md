@@ -9,7 +9,7 @@ description: Generated reference for the capability-oriented Skippy C ABI.
 
 This reference is generated from the patched llama.cpp public headers. It documents the native C ABI used by Skippy's Rust FFI layer and staged runtime. The ABI is experimental and versioned for lockstep native/Rust builds.
 
-Current generated surface: **9 headers** and **55 exported functions**.
+Current generated surface: **9 headers** and **46 exported functions**.
 
 ## Quick navigation
 
@@ -55,7 +55,7 @@ Current generated surface: **9 headers** and **55 exported functions**.
       </div>
     </section>
     <section class="skippy-api-index__group">
-      <a class="skippy-api-index__group-title" href="#skippy-header-runtime-h"><code>runtime.h</code><span>24 functions</span></a>
+      <a class="skippy-api-index__group-title" href="#skippy-header-runtime-h"><code>runtime.h</code><span>23 functions</span></a>
       <div class="skippy-api-index__functions">
         <a href="#skippy-fn-skippy-runtime-config-default"><code>skippy_runtime_config_default</code></a>
         <a href="#skippy-fn-skippy-model-open"><code>skippy_model_open</code></a>
@@ -69,7 +69,6 @@ Current generated surface: **9 headers** and **55 exported functions**.
         <a href="#skippy-fn-skippy-model-output-activation-boundary"><code>skippy_model_output_activation_boundary</code></a>
         <a href="#skippy-fn-skippy-model-input-activation-boundary"><code>skippy_model_input_activation_boundary</code></a>
         <a href="#skippy-fn-skippy-session-create"><code>skippy_session_create</code></a>
-        <a href="#skippy-fn-skippy-session-create-from-resident-prefix"><code>skippy_session_create_from_resident_prefix</code></a>
         <a href="#skippy-fn-skippy-session-llama-context"><code>skippy_session_llama_context</code></a>
         <a href="#skippy-fn-skippy-session-position"><code>skippy_session_position</code></a>
         <a href="#skippy-fn-skippy-session-sequence-id"><code>skippy_session_sequence_id</code></a>
@@ -84,19 +83,11 @@ Current generated surface: **9 headers** and **55 exported functions**.
       </div>
     </section>
     <section class="skippy-api-index__group">
-      <a class="skippy-api-index__group-title" href="#skippy-header-state-h"><code>state.h</code><span>11 functions</span></a>
+      <a class="skippy-api-index__group-title" href="#skippy-header-state-h"><code>state.h</code><span>3 functions</span></a>
       <div class="skippy-api-index__functions">
-        <a href="#skippy-fn-skippy-model-reserve-resident-checkpoints"><code>skippy_model_reserve_resident_checkpoints</code></a>
-        <a href="#skippy-fn-skippy-import-checkpoint"><code>skippy_import_checkpoint</code></a>
         <a href="#skippy-fn-skippy-trim-session"><code>skippy_trim_session</code></a>
         <a href="#skippy-fn-skippy-retire-verify-checkpoint"><code>skippy_retire_verify_checkpoint</code></a>
         <a href="#skippy-fn-skippy-session-verify-rollback-counts"><code>skippy_session_verify_rollback_counts</code></a>
-        <a href="#skippy-fn-skippy-session-save-prefix"><code>skippy_session_save_prefix</code></a>
-        <a href="#skippy-fn-skippy-session-restore-prefix"><code>skippy_session_restore_prefix</code></a>
-        <a href="#skippy-fn-skippy-session-export-resident-kv-page"><code>skippy_session_export_resident_kv_page</code></a>
-        <a href="#skippy-fn-skippy-session-export-resident-recurrent-state"><code>skippy_session_export_resident_recurrent_state</code></a>
-        <a href="#skippy-fn-skippy-session-resident-prefix-bytes"><code>skippy_session_resident_prefix_bytes</code></a>
-        <a href="#skippy-fn-skippy-session-drop-sequence"><code>skippy_session_drop_sequence</code></a>
       </div>
     </section>
     <section class="skippy-api-index__group">
@@ -625,21 +616,6 @@ LLAMA_API enum skippy_status skippy_session_create(
         struct skippy_error ** out_error);
 ```
 
-<a id="skippy-fn-skippy-session-create-from-resident-prefix"></a>
-#### `skippy_session_create_from_resident_prefix`
-
-Creates a session restored from a resident prefix-cache sequence.
-
-```cpp
-LLAMA_API enum skippy_status skippy_session_create_from_resident_prefix(
-         struct skippy_model * model,
-        int32_t cache_seq_id,
-        const llama_token * token_ids,
-        size_t token_count,
-        struct skippy_session ** out_session,
-        struct skippy_error ** out_error);
-```
-
 <a id="skippy-fn-skippy-session-llama-context"></a>
 #### `skippy_session_llama_context`
 
@@ -771,31 +747,6 @@ LLAMA_API enum skippy_status skippy_session_free(
 <a id="skippy-header-state-h"></a>
 ### `state.h`
 
-<a id="skippy-fn-skippy-model-reserve-resident-checkpoints"></a>
-#### `skippy_model_reserve_resident_checkpoints`
-
-Keeps freed recurrent checkpoint buffers for later saves, up to `max_bytes`, and allocates all of them now. Without recurrent memory there are no checkpoint buffers and this reserves nothing. `out_reserved_bytes` receives the bytes of the buffers then held for reuse.
-
-```cpp
-LLAMA_API enum skippy_status skippy_model_reserve_resident_checkpoints(
-         struct skippy_model * model,
-        uint64_t max_bytes,
-        uint64_t * out_reserved_bytes,
-        struct skippy_error ** out_error);
-```
-
-<a id="skippy-fn-skippy-import-checkpoint"></a>
-#### `skippy_import_checkpoint`
-
-Imports a checkpoint into a fresh session whole, or leaves the session empty. The checkpoint must carry exactly the parts the stage needs, and its KV page must end at token_count. The page goes in first, then the recurrent state, the position and the token history; any failure empties the sequence again.
-
-```cpp
-LLAMA_API enum skippy_status skippy_import_checkpoint(
-         struct skippy_session * session,
-        const struct skippy_checkpoint_view * checkpoint,
-        struct skippy_error ** out_error);
-```
-
 <a id="skippy-fn-skippy-trim-session"></a>
 #### `skippy_trim_session`
 
@@ -831,93 +782,6 @@ LLAMA_API enum skippy_status skippy_session_verify_rollback_counts(
          const struct skippy_session * session,
         uint64_t * out_in_place,
         uint64_t * out_checkpointed,
-        struct skippy_error ** out_error);
-```
-
-<a id="skippy-fn-skippy-session-save-prefix"></a>
-#### `skippy_session_save_prefix`
-
-Retains shared attention cells and an immutable recurrent checkpoint owned by the cache. Recurrent memory requires token_count equal to the current session position.
-
-```cpp
-LLAMA_API enum skippy_status skippy_session_save_prefix(
-         struct skippy_session * session,
-        int32_t cache_seq_id,
-        uint64_t token_count,
-        struct skippy_error ** out_error);
-```
-
-<a id="skippy-fn-skippy-session-restore-prefix"></a>
-#### `skippy_session_restore_prefix`
-
-Shares retained attention cells and restores a private mutable recurrent row. Token identity must match; recurrent prefixes require the exact saved boundary.
-
-```cpp
-LLAMA_API enum skippy_status skippy_session_restore_prefix(
-         struct skippy_session * session,
-        int32_t cache_seq_id,
-        const llama_token * token_ids,
-        size_t token_count,
-        struct skippy_error ** out_error);
-```
-
-<a id="skippy-fn-skippy-session-export-resident-kv-page"></a>
-#### `skippy_session_export_resident_kv_page`
-
-Exports a cache-owned attention page for cold offload without claiming or restoring an execution lane.
-
-```cpp
-LLAMA_API enum skippy_status skippy_session_export_resident_kv_page(
-         struct skippy_session * session,
-        int32_t cache_seq_id,
-        int32_t layer_start,
-        int32_t layer_end,
-        uint64_t token_start,
-        uint64_t token_count,
-        struct skippy_kv_page_desc * out_desc,
-        void * output,
-        size_t output_capacity,
-        size_t * out_bytes,
-        struct skippy_error ** out_error);
-```
-
-<a id="skippy-fn-skippy-session-export-resident-recurrent-state"></a>
-#### `skippy_session_export_resident_recurrent_state`
-
-Copies a cache-owned recurrent-only checkpoint for cold offload; a size query does not read tensors.
-
-```cpp
-LLAMA_API enum skippy_status skippy_session_export_resident_recurrent_state(
-         struct skippy_session * session,
-        int32_t cache_seq_id,
-        void * output,
-        size_t output_capacity,
-        size_t * out_bytes,
-        struct skippy_error ** out_error);
-```
-
-<a id="skippy-fn-skippy-session-resident-prefix-bytes"></a>
-#### `skippy_session_resident_prefix_bytes`
-
-Reports cache-owned recurrent checkpoint and token identity bytes; shared attention cells remain in the native pool.
-
-```cpp
-LLAMA_API enum skippy_status skippy_session_resident_prefix_bytes(
-         struct skippy_session * session,
-        int32_t cache_seq_id,
-        uint64_t * out_bytes,
-        struct skippy_error ** out_error);
-```
-
-<a id="skippy-fn-skippy-session-drop-sequence"></a>
-#### `skippy_session_drop_sequence`
-
-Drops a llama.cpp sequence from the session's cache.
-
-```cpp
-LLAMA_API enum skippy_status skippy_session_drop_sequence(
-         struct skippy_session * session,
-        int32_t seq_id,
         struct skippy_error ** out_error);
 ```
 
@@ -986,6 +850,6 @@ The headers also define the following enums, structs, opaque handles, and ABI co
 - `runtime.h`: `skippy_runtime_event_v1`, `skippy_runtime_event_reporter_v1`, `skippy_load_mode`, `skippy_mtp_source`, `skippy_model`, `skippy_session`, `skippy_activation_boundary_desc`, `skippy_runtime_config`, `SKIPPY_RUNTIME_EVENT_V1_ABI_VERSION = 1`, `SKIPPY_GLM_DSA_POLICY_PROFILE_NONE = 0`, `SKIPPY_GLM_DSA_POLICY_PROFILE_V1 = 1`, `SKIPPY_GLM_DSA_POLICY_DIRECT_SPARSE_ATTN = (UINT32_C(1) << 0)`, `SKIPPY_GLM_DSA_POLICY_DIRECT_SPARSE_PREFILL = (UINT32_C(1) << 1)`, `SKIPPY_GLM_DSA_POLICY_DISABLE_COMPACT_FLASH_ATTN = (UINT32_C(1) << 2)`, `SKIPPY_GLM_DSA_POLICY_UNPROVEN_LARGE_DIRECT_SPARSE_PREFILL = (UINT32_C(1) << 3)`, `SKIPPY_TRISTATE_AUTO = (-1)`, `SKIPPY_TRISTATE_FALSE = (0)`, `SKIPPY_TRISTATE_TRUE = (1)`
 - `sampling.h`: `skippy_sampler_type`, `skippy_sampling_config`, `SKIPPY_MAX_LOGIT_BIAS = 256`, `SKIPPY_MAX_SAMPLERS = 16`, `SKIPPY_MAX_DRY_SEQUENCE_BREAKERS = 8`, `SKIPPY_MAX_DRY_SEQUENCE_BREAKER_BYTES = 16`, `SKIPPY_SAMPLING_FLAG_ENABLED = (1u << 0)`, `SKIPPY_SAMPLING_FLAG_IGNORE_EOS = (1u << 1)`, `SKIPPY_SAMPLING_FLAG_LOGPROBS = (1u << 2)`, `SKIPPY_SAMPLING_FLAG_INDEXED_DRAW = (1u << 3)`
 - `speculative_decoding.h`: `skippy_native_mtp_draft`, `SKIPPY_NATIVE_MTP_MAX_DRAFT_TOKENS = 8`
-- `state.h`: `skippy_kv_page_flag`, `skippy_kv_page_codec`, `skippy_kv_page_component_role`, `skippy_cachegen_record_kind`, `skippy_cachegen_record_v1`, `skippy_kv_page_component_desc`, `skippy_kv_page_desc`, `skippy_checkpoint_part`, `skippy_checkpoint_view`, `SKIPPY_CACHEGEN_RECORD_V1_ABI_VERSION = 1`
+- `state.h`: `skippy_kv_page_flag`, `skippy_kv_page_codec`, `skippy_kv_page_component_role`, `skippy_cachegen_record_kind`, `skippy_cachegen_record_v1`, `skippy_kv_page_component_desc`, `skippy_kv_page_desc`, `SKIPPY_CACHEGEN_RECORD_V1_ABI_VERSION = 1`
 
 Source directory: `include/skippy/`. Regenerate this page after changing any public header or exported function.

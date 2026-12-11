@@ -922,6 +922,7 @@ mod tests {
         StageSession {
             raw: std::ptr::null_mut(),
             model_raw: std::ptr::null(),
+            model: None,
             token_count: 0,
             borrowed_prefix_tokens: None,
             terminal_stage: false,
@@ -1031,6 +1032,7 @@ mod tests {
         let mut session = StageSession {
             raw: std::ptr::null_mut(),
             model_raw: std::ptr::null(),
+            model: None,
             token_count: 0,
             borrowed_prefix_tokens: None,
             terminal_stage: false,
@@ -1191,6 +1193,7 @@ mod tests {
         StageSession {
             raw: std::ptr::null_mut(),
             model_raw: std::ptr::null(),
+            model: None,
             token_count: 0,
             borrowed_prefix_tokens: None,
             terminal_stage: true,

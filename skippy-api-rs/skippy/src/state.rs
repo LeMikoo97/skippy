@@ -596,6 +596,291 @@ pub unsafe fn borrowed_import_cachegen_kv_page(
     state_result(res.status, res.error)
 }
 
+/// Layer and token range query for KV-page export calls.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub struct KvPageQuery {
+    pub layer_start: i32,
+    pub layer_end: i32,
+    pub token_start: u64,
+    pub token_count: u64,
+}
+
+impl KvPageQuery {
+    const fn as_sys(self) -> sys::BorrowedKvPageQuery {
+        sys::BorrowedKvPageQuery {
+            layer_start: self.layer_start,
+            layer_end: self.layer_end,
+            token_start: self.token_start,
+            token_count: self.token_count,
+        }
+    }
+}
+
+/// Imports a validated stage checkpoint into a fresh borrowed sequence (`session_position == 0`).
+///
+/// # Safety
+///
+/// `ctx` must either be null or point to a valid `llama_context` with exclusive access for the call.
+pub unsafe fn borrowed_import_checkpoint(
+    ctx: *mut std::ffi::c_void,
+    seq_id: i32,
+    session_position: i32,
+    page: Option<(&KvPageDesc, &[u8])>,
+    recurrent_state: &[u8],
+    token_count: u64,
+) -> Result<(), StateError> {
+    let (has_page, page_desc, page_payload) = match page {
+        Some((desc, payload)) => (true, desc.to_sys(), payload),
+        None => (false, sys::BorrowedKvPageDesc::default(), &[][..]),
+    };
+    let target = sys::BorrowedCheckpointImportTarget { seq_id, session_position, token_count, has_page };
+    let res = unsafe {
+        sys::borrowed_context_import_checkpoint(
+            ctx.cast::<sys::BorrowedLlamaContext>(),
+            target,
+            &page_desc,
+            page_payload,
+            recurrent_state,
+        )
+    };
+    state_result(res.status, res.error)
+}
+
+/// Move-only host resident-prefix cache owning `CheckpointPool`,
+/// `ResidentCellBudget`, and `ResidentPrefixTable` (`skippy::llama::ResidentPrefixCache`).
+///
+/// Not thread-affine: may move between threads (`Send`), while callers must
+/// serialise calls (`!Sync`).
+pub struct ResidentPrefixCache {
+    handle: sys::cxx::UniquePtr<sys::ResidentPrefixCacheHandle>,
+}
+
+impl std::fmt::Debug for ResidentPrefixCache {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.debug_struct("ResidentPrefixCache").field("entry_count", &self.entry_count()).finish_non_exhaustive()
+    }
+}
+
+impl ResidentPrefixCache {
+    fn handle(&self) -> &sys::ResidentPrefixCacheHandle {
+        self.handle.as_ref().expect("ResidentPrefixCache holds a non-null handle")
+    }
+
+    /// Creates a resident-prefix cache sized from `ctx`'s checkpoint geometry and `lane_count`.
+    ///
+    /// # Safety
+    ///
+    /// `ctx` must either be null or point to a valid `llama_context` with exclusive access for the call.
+    pub unsafe fn create(ctx: *const std::ffi::c_void, lane_count: u32) -> Result<Self, StateError> {
+        let res = unsafe { sys::new_resident_prefix_cache(ctx.cast::<sys::BorrowedLlamaContext>(), lane_count) };
+        state_result(res.status, res.error)?;
+        if res.cache.is_null() {
+            return Err(StateError { kind: StateErrorKind::OutOfMemory, message: String::new() });
+        }
+        Ok(Self { handle: res.cache })
+    }
+
+    #[must_use]
+    pub fn entry_count(&self) -> usize {
+        self.handle().entry_count()
+    }
+
+    pub fn reserve_checkpoints(&mut self, max_bytes: u64) -> Result<u64, StateError> {
+        let res = self.handle.pin_mut().reserve_checkpoints(max_bytes);
+        state_result(res.status, res.error)?;
+        Ok(res.bytes)
+    }
+
+    /// Captures the prefix of `src_seq_id` into resident `cache_seq_id` at `session_position`.
+    ///
+    /// # Safety
+    ///
+    /// `ctx` must either be null or point to a valid `llama_context` with exclusive access for the call.
+    pub unsafe fn save_prefix(
+        &mut self,
+        ctx: *mut std::ffi::c_void,
+        src_seq_id: i32,
+        cache_seq_id: i32,
+        session_position: i32,
+        prefix_tokens: &[i32],
+    ) -> Result<(), StateError> {
+        let spec = sys::BorrowedResidentSaveSpec { src_seq_id, cache_seq_id, session_position };
+        let res =
+            unsafe { self.handle.pin_mut().save_prefix(ctx.cast::<sys::BorrowedLlamaContext>(), spec, prefix_tokens) };
+        state_result(res.status, res.error)
+    }
+
+    /// Restores resident `cache_seq_id` into `dst_seq_id` if its prefix matches `tokens`.
+    ///
+    /// # Safety
+    ///
+    /// `ctx` must either be null or point to a valid `llama_context` with exclusive access for the call.
+    pub unsafe fn restore_prefix(
+        &mut self,
+        ctx: *mut std::ffi::c_void,
+        dst_seq_id: i32,
+        cache_seq_id: i32,
+        tokens: &[i32],
+    ) -> Result<(), StateError> {
+        let spec = sys::BorrowedResidentRestoreSpec { dst_seq_id, cache_seq_id };
+        let res =
+            unsafe { self.handle.pin_mut().restore_prefix(ctx.cast::<sys::BorrowedLlamaContext>(), spec, tokens) };
+        state_result(res.status, res.error)
+    }
+
+    /// Drops resident `cache_seq_id` and releases any backing cell or host buffer.
+    ///
+    /// # Safety
+    ///
+    /// `ctx` must either be null or point to a valid `llama_context` with exclusive access for the call.
+    pub unsafe fn drop_sequence(&mut self, ctx: *mut std::ffi::c_void, cache_seq_id: i32) -> Result<(), StateError> {
+        let res = unsafe { self.handle.pin_mut().drop_sequence(ctx.cast::<sys::BorrowedLlamaContext>(), cache_seq_id) };
+        state_result(res.status, res.error)
+    }
+
+    /// Returns resident host + cell bytes attributed to `cache_seq_id` (0 when absent).
+    ///
+    /// # Safety
+    ///
+    /// `ctx` must either be null or point to a valid `llama_context` with exclusive access for the call.
+    pub unsafe fn resident_prefix_bytes(
+        &self,
+        ctx: *const std::ffi::c_void,
+        cache_seq_id: i32,
+    ) -> Result<u64, StateError> {
+        let res = unsafe { self.handle().resident_prefix_bytes(ctx.cast::<sys::BorrowedLlamaContext>(), cache_seq_id) };
+        state_result(res.status, res.error)?;
+        Ok(res.bytes)
+    }
+
+    /// Queries the KV-page layout of resident `cache_seq_id` without copying page payload.
+    ///
+    /// # Safety
+    ///
+    /// `ctx` must either be null or point to a valid `llama_context` with exclusive access for the call.
+    pub unsafe fn export_resident_kv_page_layout(
+        &mut self,
+        ctx: *mut std::ffi::c_void,
+        cache_seq_id: i32,
+        query: KvPageQuery,
+    ) -> Result<KvPageDesc, StateError> {
+        let res = unsafe {
+            self.handle.pin_mut().export_resident_kv_page_layout(
+                ctx.cast::<sys::BorrowedLlamaContext>(),
+                cache_seq_id,
+                query.as_sys(),
+            )
+        };
+        state_result(res.status, res.error)?;
+        Ok(res.desc.into())
+    }
+
+    /// Exports a KV page from resident `cache_seq_id` directly into caller-provided `output`.
+    ///
+    /// # Safety
+    ///
+    /// `ctx` must either be null or point to a valid `llama_context` with exclusive access for the call.
+    pub unsafe fn export_resident_kv_page_into(
+        &mut self,
+        ctx: *mut std::ffi::c_void,
+        cache_seq_id: i32,
+        query: KvPageQuery,
+        output: &mut [u8],
+    ) -> Result<(KvPageDesc, usize), StateError> {
+        let res = unsafe {
+            self.handle.pin_mut().export_resident_kv_page_into(
+                ctx.cast::<sys::BorrowedLlamaContext>(),
+                cache_seq_id,
+                query.as_sys(),
+                output,
+            )
+        };
+        state_result(res.status, res.error)?;
+        Ok((res.desc.into(), res.bytes))
+    }
+
+    /// Exports a KV page from resident `cache_seq_id` into a freshly sized Rust `Vec<u8>`.
+    ///
+    /// # Safety
+    ///
+    /// `ctx` must either be null or point to a valid `llama_context` with exclusive access for the call.
+    pub unsafe fn export_resident_kv_page(
+        &mut self,
+        ctx: *mut std::ffi::c_void,
+        cache_seq_id: i32,
+        query: KvPageQuery,
+    ) -> Result<(KvPageDesc, Vec<u8>), StateError> {
+        let layout = unsafe { self.export_resident_kv_page_layout(ctx, cache_seq_id, query) }?;
+        let required = usize::try_from(layout.payload_bytes).map_err(|_| StateError {
+            kind: StateErrorKind::OutOfMemory,
+            message: "KV page byte count exceeds usize".to_owned(),
+        })?;
+        let mut payload = vec![0_u8; required];
+        let (desc, written) = unsafe { self.export_resident_kv_page_into(ctx, cache_seq_id, query, &mut payload) }?;
+        payload.truncate(written);
+        Ok((desc, payload))
+    }
+
+    /// Returns the recurrent checkpoint byte size of resident `cache_seq_id`.
+    ///
+    /// # Safety
+    ///
+    /// `ctx` must either be null or point to a valid `llama_context` with exclusive access for the call.
+    pub unsafe fn resident_recurrent_state_size(
+        &self,
+        ctx: *const std::ffi::c_void,
+        cache_seq_id: i32,
+    ) -> Result<usize, StateError> {
+        let res = unsafe {
+            self.handle().resident_recurrent_state_size(ctx.cast::<sys::BorrowedLlamaContext>(), cache_seq_id)
+        };
+        state_result(res.status, res.error)?;
+        Ok(res.bytes)
+    }
+
+    /// Exports resident `cache_seq_id`'s recurrent checkpoint directly into caller-provided `output`.
+    ///
+    /// # Safety
+    ///
+    /// `ctx` must either be null or point to a valid `llama_context` with exclusive access for the call.
+    pub unsafe fn export_resident_recurrent_state_into(
+        &mut self,
+        ctx: *mut std::ffi::c_void,
+        cache_seq_id: i32,
+        output: &mut [u8],
+    ) -> Result<usize, StateError> {
+        let res = unsafe {
+            self.handle.pin_mut().export_resident_recurrent_state_into(
+                ctx.cast::<sys::BorrowedLlamaContext>(),
+                cache_seq_id,
+                output,
+            )
+        };
+        state_result(res.status, res.error)?;
+        Ok(res.bytes)
+    }
+
+    /// Exports resident `cache_seq_id`'s recurrent checkpoint into a freshly sized Rust `Vec<u8>`.
+    ///
+    /// # Safety
+    ///
+    /// `ctx` must either be null or point to a valid `llama_context` with exclusive access for the call.
+    pub unsafe fn export_resident_recurrent_state(
+        &mut self,
+        ctx: *mut std::ffi::c_void,
+        cache_seq_id: i32,
+    ) -> Result<Vec<u8>, StateError> {
+        let required = unsafe { self.resident_recurrent_state_size(ctx, cache_seq_id) }?;
+        if required == 0 {
+            return Ok(Vec::new());
+        }
+        let mut payload = vec![0_u8; required];
+        let written = unsafe { self.export_resident_recurrent_state_into(ctx, cache_seq_id, &mut payload) }?;
+        payload.truncate(written);
+        Ok(payload)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -664,5 +949,11 @@ mod tests {
 
         let imported = unsafe { borrowed_import_kv_page(std::ptr::null_mut(), 0, 0, &KvPageDesc::default(), &[1, 2]) };
         assert!(imported.is_err());
+
+        let cache = unsafe { ResidentPrefixCache::create(std::ptr::null(), 1) };
+        assert!(cache.is_err());
+
+        let checkpoint = unsafe { borrowed_import_checkpoint(std::ptr::null_mut(), 0, 0, None, &[], 0) };
+        assert!(checkpoint.is_err());
     }
 }

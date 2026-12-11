@@ -1,4 +1,4 @@
-From 8e3e9b759b57684578ecce3b3151f494e9bcfdb2 Mon Sep 17 00:00:00 2001
+From b7bf66db5ba8f74c2d7b917fb06e061f9f114ae0 Mon Sep 17 00:00:00 2001
 From: Daniel Winter <danielwinterw@gmail.com>
 Date: Thu, 29 Oct 2026 21:32:31 +1100
 Subject: [PATCH] skippy: roll back staged verify windows in place
@@ -84,7 +84,7 @@ index 7be9bc3045c905258e567475fb9a985c4b4f13ff..fc539d7a6de4902efb4f7ec2a5daf9f9
  #if defined(_MSC_VER)
  #define SKIPPY_DEPRECATED(message) __declspec(deprecated(message))
 diff --git a/include/skippy/state.h b/include/skippy/state.h
-index 311e259d52fde45ca4d5ed889248d13388922ddd..e6631fdf5d1bc63f4c103414b8dd36686a880e26 100644
+index b294337b1cef6904c91bf5659d7ef8f4208ffa3b..0c62b6c075105d9b779ca0233b5da9602f570de9 100644
 --- a/include/skippy/state.h
 +++ b/include/skippy/state.h
 @@ -106,6 +106,21 @@ LLAMA_API enum skippy_status skippy_retire_verify_checkpoint(
@@ -106,9 +106,9 @@ index 311e259d52fde45ca4d5ed889248d13388922ddd..e6631fdf5d1bc63f4c103414b8dd3668
 +        uint64_t * out_checkpointed,
 +        struct skippy_error ** out_error);
 +
- /** @brief Saves a session prefix into a resident cache sequence. */
- LLAMA_API enum skippy_status skippy_session_save_prefix(
-         struct skippy_session * session,
+ #ifdef __cplusplus
+ }
+ #endif
 diff --git a/src/CMakeLists.txt b/src/CMakeLists.txt
 index 8a32f1ea56976f18b798c800fbb4d3b746af9829..d11c40a907236d2b15c7dd690ab1f04d5676136e 100644
 --- a/src/CMakeLists.txt
@@ -1457,6 +1457,3 @@ index d09acccb4434eb7fbc05f3bf09a88763f4532450..8d68604c31b4bed3c1660cfe1033e87e
 +    if (skippy_retire_verify_checkpoint_exact(checkpoints, 30, 4, &retired)) return 10;
      return 0;
  }
--- 
-2.54.0 (Apple Git-157)
-

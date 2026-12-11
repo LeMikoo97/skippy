@@ -1271,6 +1271,43 @@ pub mod ffi {
         error: String,
     }
 
+    /// Paired source sequence, cache slot, and session position for `ResidentPrefixCache::save_prefix`.
+    #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+    struct BorrowedResidentSaveSpec {
+        src_seq_id: i32,
+        cache_seq_id: i32,
+        session_position: i32,
+    }
+
+    /// Paired destination sequence and cache slot for `ResidentPrefixCache::restore_prefix`.
+    #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+    struct BorrowedResidentRestoreSpec {
+        dst_seq_id: i32,
+        cache_seq_id: i32,
+    }
+
+    /// Paired target fields for `borrowed_context_import_checkpoint`.
+    #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+    struct BorrowedCheckpointImportTarget {
+        seq_id: i32,
+        session_position: i32,
+        token_count: u64,
+        has_page: bool,
+    }
+
+    #[derive(Debug, Clone)]
+    struct BorrowedResidentBytesResult {
+        status: StateStatus,
+        bytes: u64,
+        error: String,
+    }
+
+    struct ResidentPrefixCacheResult {
+        status: StateStatus,
+        cache: UniquePtr<ResidentPrefixCacheHandle>,
+        error: String,
+    }
+
     unsafe extern "C++" {
         include!("skippy-sys/cpp/bridge.h");
 
@@ -1787,6 +1824,83 @@ pub mod ffi {
             desc: &BorrowedKvPageDesc,
             records: &[BorrowedCacheGenRecordV1],
         ) -> BorrowedStateOpResult;
+        #[allow(clippy::missing_safety_doc)]
+        unsafe fn borrowed_context_import_checkpoint(
+            ctx: *mut BorrowedLlamaContext,
+            target: BorrowedCheckpointImportTarget,
+            page: &BorrowedKvPageDesc,
+            page_payload: &[u8],
+            recurrent_state: &[u8],
+        ) -> BorrowedStateOpResult;
+
+        /// Move-only host resident prefix cache (`skippy::llama::ResidentPrefixCache`).
+        type ResidentPrefixCacheHandle;
+
+        #[allow(clippy::missing_safety_doc)]
+        unsafe fn new_resident_prefix_cache(
+            ctx: *const BorrowedLlamaContext,
+            lane_count: u32,
+        ) -> ResidentPrefixCacheResult;
+
+        fn entry_count(self: &ResidentPrefixCacheHandle) -> usize;
+        fn reserve_checkpoints(
+            self: Pin<&mut ResidentPrefixCacheHandle>,
+            max_bytes: u64,
+        ) -> BorrowedResidentBytesResult;
+        #[allow(clippy::missing_safety_doc)]
+        unsafe fn save_prefix(
+            self: Pin<&mut ResidentPrefixCacheHandle>,
+            ctx: *mut BorrowedLlamaContext,
+            spec: BorrowedResidentSaveSpec,
+            prefix_tokens: &[i32],
+        ) -> BorrowedStateOpResult;
+        #[allow(clippy::missing_safety_doc)]
+        unsafe fn restore_prefix(
+            self: Pin<&mut ResidentPrefixCacheHandle>,
+            ctx: *mut BorrowedLlamaContext,
+            spec: BorrowedResidentRestoreSpec,
+            tokens: &[i32],
+        ) -> BorrowedStateOpResult;
+        #[allow(clippy::missing_safety_doc)]
+        unsafe fn drop_sequence(
+            self: Pin<&mut ResidentPrefixCacheHandle>,
+            ctx: *mut BorrowedLlamaContext,
+            cache_seq_id: i32,
+        ) -> BorrowedStateOpResult;
+        #[allow(clippy::missing_safety_doc)]
+        unsafe fn resident_prefix_bytes(
+            self: &ResidentPrefixCacheHandle,
+            ctx: *const BorrowedLlamaContext,
+            cache_seq_id: i32,
+        ) -> BorrowedResidentBytesResult;
+        #[allow(clippy::missing_safety_doc)]
+        unsafe fn export_resident_kv_page_layout(
+            self: Pin<&mut ResidentPrefixCacheHandle>,
+            ctx: *mut BorrowedLlamaContext,
+            cache_seq_id: i32,
+            query: BorrowedKvPageQuery,
+        ) -> BorrowedKvPageLayoutResult;
+        #[allow(clippy::missing_safety_doc)]
+        unsafe fn export_resident_kv_page_into(
+            self: Pin<&mut ResidentPrefixCacheHandle>,
+            ctx: *mut BorrowedLlamaContext,
+            cache_seq_id: i32,
+            query: BorrowedKvPageQuery,
+            output: &mut [u8],
+        ) -> BorrowedKvPageExportResult;
+        #[allow(clippy::missing_safety_doc)]
+        unsafe fn resident_recurrent_state_size(
+            self: &ResidentPrefixCacheHandle,
+            ctx: *const BorrowedLlamaContext,
+            cache_seq_id: i32,
+        ) -> BorrowedStateBytesResult;
+        #[allow(clippy::missing_safety_doc)]
+        unsafe fn export_resident_recurrent_state_into(
+            self: Pin<&mut ResidentPrefixCacheHandle>,
+            ctx: *mut BorrowedLlamaContext,
+            cache_seq_id: i32,
+            output: &mut [u8],
+        ) -> BorrowedStateBytesResult;
     }
 
     // The cancellation poll `transcribe` calls back into. cxx turns the one
@@ -1835,6 +1949,10 @@ unsafe impl Sync for ffi::TraceCollectorHandle {}
 // `skippy::SessionState` declares itself *not thread-affine; serialise calls*
 // (may move across threads; caller serialises mutating vs read calls via Rust borrows).
 unsafe impl Send for ffi::SessionStateHandle {}
+
+// `skippy::llama::ResidentPrefixCache` declares itself *not thread-affine; serialise calls*
+// (may move across threads; caller serialises mutating vs read calls via Rust borrows).
+unsafe impl Send for ffi::ResidentPrefixCacheHandle {}
 
 /// The caller's cancellation poll, borrowed for one `transcribe` call. C++
 /// reaches the closure only through `asr_abort_poll`.

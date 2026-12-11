@@ -150,7 +150,10 @@ pub struct SystemOneReadSlot {
     pub label_token_ids: Vec<i32>,
 }
 
-struct StageModelInner {
+pub(crate) struct StageModelInner {
+    // Dropped before `raw` so native pinned checkpoint buffers and KV cells are
+    // released while the model's llama_context is still valid.
+    resident_prefixes: Option<std::sync::Mutex<skippy::ResidentPrefixCache>>,
     raw: *mut RawModel,
     source_gguf: Option<PathBuf>,
     terminal_stage: bool,
@@ -234,6 +237,7 @@ impl StageModel {
     pub fn new_dummy() -> Self {
         Self {
             inner: Arc::new(StageModelInner {
+                resident_prefixes: None,
                 raw: std::ptr::null_mut(),
                 source_gguf: None,
                 terminal_stage: true,
@@ -280,19 +284,11 @@ impl StageModel {
         if !self.has_native_model() {
             return Ok(0);
         }
-        let mut reserved = 0;
-        let mut error = ptr::null_mut();
-        // SAFETY: The model is live and both output pointers are valid for this call.
-        let status = unsafe {
-            native_call!(skippy_model_reserve_resident_checkpoints(
-                self.inner.raw,
-                max_bytes,
-                &mut reserved,
-                &mut error,
-            ))
-        };
-        ensure_ok(status, error)?;
-        Ok(reserved)
+        let mut cache = self.inner.lock_resident_prefixes()?;
+        timed("ResidentPrefixCache::reserve_checkpoints", || {
+            cache.reserve_checkpoints(max_bytes)
+        })
+        .map_err(anyhow::Error::from)
     }
 
     /// The parts an exact checkpoint of this stage carries, or `None` when
@@ -374,6 +370,7 @@ impl StageModel {
         // rejected projector leaks the model's host and accelerator allocations.
         let mut model = Self {
             inner: Arc::new(StageModelInner {
+                resident_prefixes: None,
                 raw,
                 source_gguf,
                 terminal_stage: config.is_terminal_stage(),
@@ -397,9 +394,21 @@ impl StageModel {
             .transpose()?;
         let workload_info = probe_workload_info(raw)?;
         let receipt_scratch = skippy::receipts::ReceiptScratch::new().ok();
+        let ctx = unsafe { skippy_ffi::skippy_model_llama_context(raw) };
+        let resident_prefixes = if ctx.is_null() {
+            None
+        } else {
+            Some(std::sync::Mutex::new(
+                unsafe {
+                    skippy::ResidentPrefixCache::create(ctx.cast(), config.lane_count.max(1))
+                }
+                .map_err(|error| anyhow!("{error}"))?,
+            ))
+        };
         let inner = Arc::get_mut(&mut model.inner).expect("unique StageModelInner during open");
         inner.workload_info = Some(workload_info);
         inner.receipt_scratch = receipt_scratch;
+        inner.resident_prefixes = resident_prefixes;
         Ok(model)
     }
 
@@ -695,6 +704,7 @@ impl StageModel {
         let mut session = StageSession {
             raw,
             model_raw,
+            model: Some(Arc::clone(&self.inner)),
             token_count: 0,
             borrowed_prefix_tokens: None,
             terminal_stage: self.inner.terminal_stage,
@@ -715,26 +725,8 @@ impl StageModel {
         cache_seq_id: i32,
         token_ids: &[i32],
     ) -> Result<StageSession> {
-        let mut raw = ptr::null_mut();
-        let mut error = ptr::null_mut();
-        let status = unsafe {
-            native_call!(skippy_session_create_from_resident_prefix(
-                self.inner.raw,
-                cache_seq_id,
-                token_ids.as_ptr(),
-                token_ids.len(),
-                &mut raw,
-                &mut error,
-            ))
-        };
-        ensure_ok(status, error)?;
-        if raw.is_null() {
-            return Err(anyhow!(
-                "skippy_session_create_from_resident_prefix returned a null handle"
-            ));
-        }
-        let model_raw: *const skippy_ffi::Opaque =
-            unsafe { skippy_ffi::skippy_model_llama_model(self.inner.raw) }.cast();
+        let mut session = self.create_session()?;
+        session.restore_prefix(cache_seq_id, token_ids)?;
         let prefix_len =
             i32::try_from(token_ids.len()).context("resident prefix token count exceeds i32")?;
         let mut state = skippy::SessionState::from_borrowed_prefix(prefix_len)
@@ -742,21 +734,8 @@ impl StageModel {
         state
             .restore_token_history(token_ids)
             .map_err(|error| anyhow!("{error}"))?;
-        let mut session = StageSession {
-            raw,
-            model_raw,
-            token_count: u64::try_from(token_ids.len()).context("token count exceeds u64")?,
-            borrowed_prefix_tokens: Some(token_ids.len()),
-            terminal_stage: self.inner.terminal_stage,
-            full_model_only: self.inner.full_model_only,
-            batched_activation_exports: self.supports_batched_activation_exports(),
-            dflash: None,
-            dflash_split: None,
-            signal_history: Vec::new(),
-            token_history: token_ids.to_vec(),
-            state,
-        };
-        self.link_session_dflash(&mut session)?;
+        session.borrowed_prefix_tokens = Some(token_ids.len());
+        session.state = state;
         Ok(session)
     }
 
@@ -1353,11 +1332,27 @@ fn apply_chat_template_json(
     chat_template_json_result(prompt, metadata)
 }
 
+impl StageModelInner {
+    pub(crate) fn lock_resident_prefixes(
+        &self,
+    ) -> Result<std::sync::MutexGuard<'_, skippy::ResidentPrefixCache>> {
+        let mutex = self
+            .resident_prefixes
+            .as_ref()
+            .ok_or_else(|| anyhow!("active model resident prefix cache is unavailable"))?;
+        Ok(mutex
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner))
+    }
+}
+
 impl Drop for StageModelInner {
     fn drop(&mut self) {
         // The draft context borrows tensors from this model's context.
         self.dflash.take();
         self.dflash_capture.take();
+        // Release pinned host checkpoint buffers while llama_context is alive.
+        self.resident_prefixes.take();
         // Uninstall any active receipt recorder (waiting on ReleaseGate if held)
         // and drop the replay scratch (whose context borrows the llama_model)
         // before freeing the native model.

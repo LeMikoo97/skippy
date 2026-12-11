@@ -1,7 +1,7 @@
 #pragma once
 
-// Native resident prefix-cache wrappers over `skippy/state.h` and `skippy/runtime.h`,
-// plus shared state failure and pinned-buffer RAII types.
+// Native resident prefix-cache and pinned-buffer wrappers over `llama-state.h` and
+// `checkpoint_pool.h`, plus shared state failure and pinned-buffer RAII types.
 //
 // Ownership:
 //   StateErrorCode         a value
@@ -14,22 +14,24 @@
 //   StateRangeSpec         a value
 //   KvPageQuerySpec        a value
 //   KvPageExport           a value owning exported payload bytes
-//   ResidentPrefixSession  move-only RAII owner of `skippy_session*` via
-//                          `StagedSessionDeleter`, borrowing the parent `StagedModel`
-//   All free functions borrow `StagedModel`, `StagedSession`, `ResidentPrefixSession`,
-//   and spans for the duration of the call only.
+//   ResidentPrefixCache    move-only owner of `CheckpointPool`, `ResidentCellBudget`,
+//                          and `ResidentPrefixTable` (`include/checkpoint_pool.h`),
+//                          borrowing no `llama_context*` between calls; callers must
+//                          drop the cache before freeing the parent `llama_context*`
+//                          when CUDA page-locked host buffers are used
+//   All free functions and `ResidentPrefixCache` methods borrow `llama_context*`,
+//   `StagedModel`, `StagedSession`, and spans for the duration of the call only.
 //
 // Threading:
-//   `GgmlPinnedBuffer` and `ResidentPrefixSession` are *not thread-affine; serialise
+//   `GgmlPinnedBuffer` and `ResidentPrefixCache` are *not thread-affine; serialise
 //   calls*: each may move across threads, and its owner must serialise mutating calls
-//   against reads/destruction. `create_session_from_resident_prefix()` takes
-//   `const StagedModel&` (matching `StagedModel::create_session() const`) because
-//   `skippy_model` internally synchronises its lanes and resident prefix table.
+//   against reads/destruction (zero `std::mutex`).
 
 #include "checkpoint_pool.h"
 #include "ggml-backend.h"
 #include "llama-state.h"
 #include "llama/staged.h"
+#include "session_state.h"
 #include "skippy/poison.h"
 #include "skippy/state.h"
 #include "types.h"
@@ -200,38 +202,83 @@ struct KvPageExport {
 
 using ResidentKvPageExport = KvPageExport;
 
-/// Move-only RAII owner of a `skippy_session*` restored from a resident prefix.
-class ResidentPrefixSession {
+/// Move-only host resident prefix cache owning `CheckpointPool`, `ResidentCellBudget`,
+/// and `ResidentPrefixTable` over borrowed `llama_context*` handles (`llama-state.h`).
+/// `*not thread-affine; serialise calls*` (zero `std::mutex`).
+class ResidentPrefixCache {
 public:
-    ResidentPrefixSession() = default;
-    ResidentPrefixSession(ResidentPrefixSession&&) noexcept = default;
-    ResidentPrefixSession& operator=(ResidentPrefixSession&&) noexcept = default;
-    ResidentPrefixSession(const ResidentPrefixSession&) = delete;
-    ResidentPrefixSession& operator=(const ResidentPrefixSession&) = delete;
-    ~ResidentPrefixSession() noexcept = default;
+    ResidentPrefixCache(const ResidentPrefixCache&) = delete;
+    ResidentPrefixCache& operator=(const ResidentPrefixCache&) = delete;
+    ResidentPrefixCache(ResidentPrefixCache&&) noexcept = default;
+    ResidentPrefixCache& operator=(ResidentPrefixCache&&) noexcept = default;
+    ~ResidentPrefixCache() noexcept = default;
 
-    [[nodiscard]] explicit operator bool() const noexcept { return session_ != nullptr; }
-    [[nodiscard]] skippy_session* native() const noexcept { return session_.get(); }
-    [[nodiscard]] std::uint32_t batch_width() noexcept;
-    [[nodiscard]] std::expected<void, StateFailure> reset() noexcept;
+    // NOLINTBEGIN(skippy-no-raw-pointer): borrowed non-owning llama_context handle
+    [[nodiscard]] static std::expected<ResidentPrefixCache, StateFailure>
+    create(const llama_context* ctx, std::uint32_t lane_count) noexcept;
+    // NOLINTEND(skippy-no-raw-pointer)
+
+    [[nodiscard]] LaneBound lane_count() const noexcept { return lane_count_; }
+    [[nodiscard]] std::size_t checkpoint_buffer_size() const noexcept {
+        return table_.pool().buffer_size();
+    }
+    [[nodiscard]] std::uint32_t resident_cell_capacity() const noexcept {
+        return table_.cell_budget().capacity();
+    }
+    [[nodiscard]] std::uint32_t resident_cells_available() const noexcept {
+        return table_.cell_budget().available();
+    }
+    [[nodiscard]] std::size_t entry_count() const noexcept { return table_.size(); }
+
+    [[nodiscard]] std::expected<std::uint64_t, StateFailure>
+    reserve_checkpoints(std::uint64_t max_bytes) noexcept;
+
+    // NOLINTBEGIN(skippy-no-raw-pointer): borrowed non-owning llama_context handle
+    [[nodiscard]] std::expected<void, StateFailure>
+    save_prefix(llama_context* ctx, SequenceId src_seq_id, std::int32_t cache_seq_id,
+                SessionPosition session_pos, std::span<const Token> prefix_tokens) noexcept;
+
+    [[nodiscard]] std::expected<void, StateFailure>
+    restore_prefix(llama_context* ctx, SequenceId dst_seq_id, std::int32_t cache_seq_id,
+                   std::span<const Token> tokens) noexcept;
+
+    [[nodiscard]] std::expected<void, StateFailure>
+    drop_sequence(llama_context* ctx, std::int32_t cache_seq_id) noexcept;
+
+    [[nodiscard]] std::expected<std::uint64_t, StateFailure>
+    resident_prefix_bytes(const llama_context* ctx, std::int32_t cache_seq_id) const noexcept;
+
+    [[nodiscard]] std::expected<llama_kv_page_desc, StateFailure>
+    export_resident_kv_page_layout(llama_context* ctx, std::int32_t cache_seq_id,
+                                   const KvPageQuerySpec& query) noexcept;
+
+    [[nodiscard]] std::expected<std::size_t, StateFailure>
+    export_resident_kv_page_into(llama_context* ctx, std::int32_t cache_seq_id,
+                                 const KvPageQuerySpec& query, llama_kv_page_desc& out_desc,
+                                 std::span<std::byte> output) noexcept;
+
+    [[nodiscard]] std::expected<std::size_t, StateFailure>
+    resident_recurrent_state_size(const llama_context* ctx,
+                                  std::int32_t cache_seq_id) const noexcept;
+
+    [[nodiscard]] std::expected<std::size_t, StateFailure>
+    export_resident_recurrent_state_into(llama_context* ctx, std::int32_t cache_seq_id,
+                                         std::span<std::byte> output) noexcept;
+    // NOLINTEND(skippy-no-raw-pointer)
 
 private:
-    friend std::expected<ResidentPrefixSession, StateFailure>
-    create_session_from_resident_prefix(const StagedModel& model, ResidentCacheSeqId cache_seq_id,
-                                        std::span<const Token> tokens) noexcept;
+    ResidentPrefixCache(LaneBound lane_count, ResidentPrefixTable table) noexcept
+        : lane_count_(lane_count), table_(std::move(table)) {}
 
-    explicit ResidentPrefixSession(
-        std::unique_ptr<skippy_session, StagedSessionDeleter> session) noexcept
-        : session_(std::move(session)) {}
-
-    std::unique_ptr<skippy_session, StagedSessionDeleter> session_;
+    LaneBound lane_count_;
+    ResidentPrefixTable table_;
 };
 
-static_assert(!std::is_copy_constructible_v<ResidentPrefixSession>);
-static_assert(!std::is_copy_assignable_v<ResidentPrefixSession>);
-static_assert(std::is_nothrow_move_constructible_v<ResidentPrefixSession>);
-static_assert(std::is_nothrow_move_assignable_v<ResidentPrefixSession>);
-static_assert(std::is_nothrow_destructible_v<ResidentPrefixSession>);
+static_assert(!std::is_copy_constructible_v<ResidentPrefixCache>);
+static_assert(!std::is_copy_assignable_v<ResidentPrefixCache>);
+static_assert(std::is_nothrow_move_constructible_v<ResidentPrefixCache>);
+static_assert(std::is_nothrow_move_assignable_v<ResidentPrefixCache>);
+static_assert(std::is_nothrow_destructible_v<ResidentPrefixCache>);
 
 // NOLINTBEGIN(skippy-no-raw-pointer): borrowed non-owning llama_context handle
 [[nodiscard]] std::expected<MemoryCacheCapabilities, StateFailure>
@@ -248,61 +295,6 @@ context_memory_used_attention_cells(const llama_context* ctx) noexcept;
 [[nodiscard]] std::uint32_t checkpoint_parts(const StagedModel& model) noexcept;
 
 [[nodiscard]] std::expected<std::uint64_t, StateFailure>
-reserve_resident_checkpoints(StagedModel& model, std::uint64_t max_bytes) noexcept;
-
-[[nodiscard]] std::expected<ResidentPrefixSession, StateFailure>
-create_session_from_resident_prefix(const StagedModel& model, ResidentCacheSeqId cache_seq_id,
-                                    std::span<const Token> tokens) noexcept;
-
-[[nodiscard]] std::expected<void, StateFailure>
-save_resident_prefix(StagedSession& session, ResidentCacheSeqId cache_seq_id,
-                     ResidentPrefixLength prefix_length) noexcept;
-[[nodiscard]] std::expected<void, StateFailure>
-save_resident_prefix(ResidentPrefixSession& session, ResidentCacheSeqId cache_seq_id,
-                     ResidentPrefixLength prefix_length) noexcept;
-
-[[nodiscard]] std::expected<void, StateFailure>
-restore_resident_prefix(StagedSession& session, ResidentCacheSeqId cache_seq_id,
-                        std::span<const Token> tokens) noexcept;
-[[nodiscard]] std::expected<void, StateFailure>
-restore_resident_prefix(ResidentPrefixSession& session, ResidentCacheSeqId cache_seq_id,
-                        std::span<const Token> tokens) noexcept;
-
-[[nodiscard]] std::expected<ResidentKvPageExport, StateFailure>
-export_resident_kv_page(StagedSession& session, ResidentCacheSeqId cache_seq_id,
-                        const KvPageQuerySpec& query) noexcept;
-[[nodiscard]] std::expected<ResidentKvPageExport, StateFailure>
-export_resident_kv_page(ResidentPrefixSession& session, ResidentCacheSeqId cache_seq_id,
-                        const KvPageQuerySpec& query) noexcept;
-
-[[nodiscard]] std::expected<std::size_t, StateFailure>
-export_resident_kv_page_into(StagedSession& session, ResidentCacheSeqId cache_seq_id,
-                             const KvPageQuerySpec& query, skippy_kv_page_desc& out_desc,
-                             std::span<std::byte> output) noexcept;
-
-[[nodiscard]] std::expected<std::vector<std::byte>, StateFailure>
-export_resident_recurrent_state(StagedSession& session, ResidentCacheSeqId cache_seq_id) noexcept;
-[[nodiscard]] std::expected<std::vector<std::byte>, StateFailure>
-export_resident_recurrent_state(ResidentPrefixSession& session,
-                                ResidentCacheSeqId cache_seq_id) noexcept;
-
-[[nodiscard]] std::expected<std::size_t, StateFailure>
-export_resident_recurrent_state_into(StagedSession& session, ResidentCacheSeqId cache_seq_id,
-                                     std::span<std::byte> output) noexcept;
-
-[[nodiscard]] std::expected<std::uint64_t, StateFailure>
-resident_prefix_bytes(StagedSession& session, ResidentCacheSeqId cache_seq_id) noexcept;
-[[nodiscard]] std::expected<std::uint64_t, StateFailure>
-resident_prefix_bytes(ResidentPrefixSession& session, ResidentCacheSeqId cache_seq_id) noexcept;
-
-[[nodiscard]] std::expected<std::uint64_t, StateFailure>
 memory_used_cells(StagedSession& session) noexcept;
-[[nodiscard]] std::expected<std::uint64_t, StateFailure>
-memory_used_cells(ResidentPrefixSession& session) noexcept;
-
-[[nodiscard]] std::expected<void, StateFailure>
-drop_resident_sequence(StagedSession& session, ResidentCacheSeqId cache_seq_id) noexcept;
-[[nodiscard]] std::expected<void, StateFailure>
-drop_resident_sequence(ResidentPrefixSession& session, ResidentCacheSeqId cache_seq_id) noexcept;
 
 } // namespace skippy::llama

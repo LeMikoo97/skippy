@@ -619,6 +619,57 @@ struct BorrowedStateImportResult;
 struct BorrowedStateOpResult;
 struct BorrowedKvPageLayoutResult;
 struct BorrowedKvPageExportResult;
+struct BorrowedResidentSaveSpec;
+struct BorrowedResidentRestoreSpec;
+struct BorrowedCheckpointImportTarget;
+struct BorrowedResidentBytesResult;
+struct ResidentPrefixCacheResult;
+
+/// Move-only host resident prefix cache owning `skippy::llama::ResidentPrefixCache`
+/// (`CheckpointPool`, `ResidentCellBudget`, and `ResidentPrefixTable`).
+/// Threading: *not thread-affine; serialise calls* (zero `std::mutex`).
+class ResidentPrefixCacheHandle {
+public:
+#if defined(SKIPPY_SYS_CORE_ONLY)
+    ResidentPrefixCacheHandle() noexcept = default;
+#else
+    explicit ResidentPrefixCacheHandle(skippy::llama::ResidentPrefixCache cache) noexcept
+        : cache_(std::move(cache)) {}
+#endif
+
+    [[nodiscard]] std::size_t entry_count() const noexcept;
+    [[nodiscard]] BorrowedResidentBytesResult reserve_checkpoints(std::uint64_t max_bytes) noexcept;
+    [[nodiscard]] BorrowedStateOpResult
+    save_prefix(BorrowedLlamaContext* ctx, BorrowedResidentSaveSpec spec,
+                rust::Slice<const std::int32_t> prefix_tokens) noexcept;
+    [[nodiscard]] BorrowedStateOpResult
+    restore_prefix(BorrowedLlamaContext* ctx, BorrowedResidentRestoreSpec spec,
+                   rust::Slice<const std::int32_t> tokens) noexcept;
+    [[nodiscard]] BorrowedStateOpResult drop_sequence(BorrowedLlamaContext* ctx,
+                                                      std::int32_t cache_seq_id) noexcept;
+    [[nodiscard]] BorrowedResidentBytesResult
+    resident_prefix_bytes(const BorrowedLlamaContext* ctx,
+                          std::int32_t cache_seq_id) const noexcept;
+    [[nodiscard]] BorrowedKvPageLayoutResult
+    export_resident_kv_page_layout(BorrowedLlamaContext* ctx, std::int32_t cache_seq_id,
+                                   BorrowedKvPageQuery query) noexcept;
+    [[nodiscard]] BorrowedKvPageExportResult
+    export_resident_kv_page_into(BorrowedLlamaContext* ctx, std::int32_t cache_seq_id,
+                                 BorrowedKvPageQuery query,
+                                 rust::Slice<std::uint8_t> output) noexcept;
+    [[nodiscard]] BorrowedStateBytesResult
+    resident_recurrent_state_size(const BorrowedLlamaContext* ctx,
+                                  std::int32_t cache_seq_id) const noexcept;
+    [[nodiscard]] BorrowedStateBytesResult
+    export_resident_recurrent_state_into(BorrowedLlamaContext* ctx, std::int32_t cache_seq_id,
+                                         rust::Slice<std::uint8_t> output) noexcept;
+
+private:
+#if !defined(SKIPPY_SYS_CORE_ONLY)
+    skippy::llama::ResidentPrefixCache cache_;
+    std::vector<Token> token_scratch_;
+#endif
+};
 
 /// ABI-compatible CacheGen record view matching `llama_cachegen_record_v1`.
 struct BorrowedCacheGenRecordV1 {
@@ -731,5 +782,12 @@ borrowed_context_import_kv_page(BorrowedLlamaContext* ctx, BorrowedKvImportTarge
 [[nodiscard]] BorrowedStateOpResult borrowed_context_import_cachegen_kv_page(
     BorrowedLlamaContext* ctx, BorrowedKvImportTarget target, const BorrowedKvPageDesc& desc,
     rust::Slice<const BorrowedCacheGenRecordV1> records) noexcept;
+[[nodiscard]] BorrowedStateOpResult
+borrowed_context_import_checkpoint(BorrowedLlamaContext* ctx, BorrowedCheckpointImportTarget target,
+                                   const BorrowedKvPageDesc& page,
+                                   rust::Slice<const std::uint8_t> page_payload,
+                                   rust::Slice<const std::uint8_t> recurrent_state) noexcept;
+[[nodiscard]] ResidentPrefixCacheResult
+new_resident_prefix_cache(const BorrowedLlamaContext* ctx, std::uint32_t lane_count) noexcept;
 
 } // namespace skippy::ffi

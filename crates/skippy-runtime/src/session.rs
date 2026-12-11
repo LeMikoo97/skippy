@@ -1,6 +1,7 @@
 use crate::native_timing::native_call;
 use std::ffi::CString;
 use std::ptr;
+use std::sync::Arc;
 
 use anyhow::{Context, Result, anyhow};
 use skippy_ffi::{
@@ -36,6 +37,7 @@ impl GraphReuseStats {
 pub struct StageSession {
     pub(crate) raw: *mut RawSession,
     pub(crate) model_raw: *const skippy_ffi::Opaque,
+    pub(crate) model: Option<Arc<crate::native::StageModelInner>>,
     pub(crate) token_count: u64,
     pub(crate) borrowed_prefix_tokens: Option<usize>,
     pub(crate) terminal_stage: bool,
@@ -442,48 +444,92 @@ impl StageSession {
         Ok(())
     }
 
+    pub(crate) fn resident_prefix_model(&self) -> Result<&crate::native::StageModelInner> {
+        self.model
+            .as_deref()
+            .ok_or_else(|| anyhow!("an active staged model is required"))
+    }
+
     /// Host bytes owned by one native prefix, excluding shared attention cells.
     pub fn resident_prefix_bytes(&mut self, cache_seq_id: i32) -> Result<u64> {
-        let mut bytes = 0;
-        let mut error = ptr::null_mut();
-        // SAFETY: The session is live and both output pointers are valid for this call.
-        let status = unsafe {
-            native_call!(skippy_session_resident_prefix_bytes(
-                self.raw,
-                cache_seq_id,
-                &mut bytes,
-                &mut error,
-            ))
-        };
-        ensure_ok(status, error)?;
-        Ok(bytes)
+        let (ctx, _) = self.borrowed_llama_context()?;
+        let model = self.resident_prefix_model()?;
+        let cache = model.lock_resident_prefixes()?;
+        crate::native_timing::timed("ResidentPrefixCache::resident_prefix_bytes", || unsafe {
+            cache.resident_prefix_bytes(ctx.cast(), cache_seq_id)
+        })
+        .map_err(anyhow::Error::from)
     }
 
     pub fn save_prefix(&mut self, cache_seq_id: i32, token_count: u64) -> Result<()> {
-        let mut error = ptr::null_mut();
-        let status = unsafe {
-            native_call!(skippy_session_save_prefix(
-                self.raw,
+        let (ctx, src_seq_id) = self.borrowed_llama_context()?;
+        let session_pos_u64 = self.native_position()?;
+        let session_pos = i32::try_from(session_pos_u64).context("session position exceeds i32")?;
+        let token_len = usize::try_from(token_count).context("prefix token count exceeds usize")?;
+        let prefix_tokens = self.token_history.get(..token_len).ok_or_else(|| {
+            anyhow!("resident save requires an available exact checkpoint boundary")
+        })?;
+        let model = self.resident_prefix_model()?;
+        let mut cache = model.lock_resident_prefixes()?;
+        crate::native_timing::timed("ResidentPrefixCache::save_prefix", || unsafe {
+            cache.save_prefix(
+                ctx.cast(),
+                src_seq_id,
                 cache_seq_id,
-                token_count,
-                &mut error
-            ))
-        };
-        ensure_ok(status, error)
+                session_pos,
+                prefix_tokens,
+            )
+        })
+        .map_err(anyhow::Error::from)
     }
 
     pub fn restore_prefix(&mut self, cache_seq_id: i32, token_ids: &[i32]) -> Result<()> {
-        let mut error = ptr::null_mut();
-        let status = unsafe {
-            native_call!(skippy_session_restore_prefix(
-                self.raw,
-                cache_seq_id,
-                token_ids.as_ptr(),
-                token_ids.len(),
-                &mut error,
-            ))
+        let (ctx, dst_seq_id) = self.borrowed_llama_context()?;
+        let n_past =
+            i32::try_from(token_ids.len()).context("resident prefix token count exceeds i32")?;
+        let restored = {
+            let model = self.resident_prefix_model()?;
+            let mut cache = model.lock_resident_prefixes()?;
+            crate::native_timing::timed("ResidentPrefixCache::restore_prefix", || unsafe {
+                cache.restore_prefix(ctx.cast(), dst_seq_id, cache_seq_id, token_ids)
+            })
         };
-        ensure_ok(status, error)?;
+        let reset_on_error = |session: &mut Self| {
+            let _ = unsafe { skippy_ffi::skippy_session_reset(session.raw, ptr::null_mut()) };
+            session.token_count = 0;
+            session.clear_histories();
+            session.state.reset();
+            session.dflash_after_replace();
+        };
+        if let Err(error) = restored {
+            // Copy/clear failures after wiping the destination lane require a reset.
+            if error.kind == skippy::StateErrorKind::RuntimeError && !self.raw.is_null() {
+                reset_on_error(self);
+            }
+            return Err(error.into());
+        }
+        let mut error = ptr::null_mut();
+        let pos_status =
+            unsafe { skippy_ffi::skippy_session_set_position(self.raw, n_past, &mut error) };
+        if let Err(err) = ensure_ok(pos_status, error) {
+            reset_on_error(self);
+            return Err(err);
+        }
+        if !token_ids.is_empty() {
+            let mut hist_error = ptr::null_mut();
+            let hist_status = unsafe {
+                skippy_ffi::skippy_session_restore_token_history(
+                    self.raw,
+                    token_ids.as_ptr(),
+                    token_ids.len(),
+                    &mut hist_error,
+                )
+            };
+            if let Err(err) = ensure_ok(hist_status, hist_error) {
+                reset_on_error(self);
+                return Err(err);
+            }
+        }
         self.token_count = u64::try_from(token_ids.len()).context("token count exceeds u64")?;
         self.token_history.clear();
         self.token_history.extend_from_slice(token_ids);
@@ -494,10 +540,13 @@ impl StageSession {
     }
 
     pub fn drop_sequence(&mut self, seq_id: i32) -> Result<()> {
-        let mut error = ptr::null_mut();
-        let status =
-            unsafe { native_call!(skippy_session_drop_sequence(self.raw, seq_id, &mut error)) };
-        ensure_ok(status, error)
+        let (ctx, _) = self.borrowed_llama_context()?;
+        let model = self.resident_prefix_model()?;
+        let mut cache = model.lock_resident_prefixes()?;
+        crate::native_timing::timed("ResidentPrefixCache::drop_sequence", || unsafe {
+            cache.drop_sequence(ctx.cast(), seq_id)
+        })
+        .map_err(anyhow::Error::from)
     }
 
     pub(crate) fn borrowed_llama_context(&mut self) -> Result<(*mut std::ffi::c_void, i32)> {

@@ -1,4 +1,4 @@
-From 0b8e04cfc5e9032e618a9d2f8c1719c8e7b692fe Mon Sep 17 00:00:00 2001
+From 514a900e3da314d44b5acd705f115bd2f3a63af2 Mon Sep 17 00:00:00 2001
 From: Skippy contributors <ci@skippy.local>
 Date: Mon, 30 Nov 2026 15:27:56 +1100
 Subject: [PATCH] llama: read a steady decode's recurrent states where they sit
@@ -42,10 +42,10 @@ without a rollback.
  create mode 100644 src/skippy/tests/rs_in_place.cpp
 
 diff --git a/src/CMakeLists.txt b/src/CMakeLists.txt
-index 40386755b67dddc3c825f6b861ba3fd9b387f2fe..87fb3dfa194038354f4c94dd03498bc8ba8d5770 100644
+index 5d652e6336619655887173e0241cb51bc848506f..a72aee987eb457c8e4f4c11c13f589c9d4f7abd2 100644
 --- a/src/CMakeLists.txt
 +++ b/src/CMakeLists.txt
-@@ -491,6 +491,19 @@ if (LLAMA_STAGE_BUILD_TESTS)
+@@ -494,6 +494,19 @@ if (LLAMA_STAGE_BUILD_TESTS)
              FIXTURES_REQUIRED skippy-noalloc-qwen35-fixture ENVIRONMENT "SKIPPY_RESIDENT_CELLS=2;SKIPPY_RS_SEQ=")
      endforeach()
  
@@ -64,7 +64,7 @@ index 40386755b67dddc3c825f6b861ba3fd9b387f2fe..87fb3dfa194038354f4c94dd03498bc8
 +
      add_executable(skippy-sampling-history
          skippy/tests/sampling_history.cpp
-         skippy/tests/resident_checkpoint_gpu.cpp
+         skippy/tests/resident_checkpoint_writer.cpp)
 diff --git a/src/llama-graph.cpp b/src/llama-graph.cpp
 index 7a3df2f809343dae06d5f64764c6ba6afe004bcc..2e62d075c42f900ac7317360251c45f3aef7d9e8 100644
 --- a/src/llama-graph.cpp
@@ -360,6 +360,3 @@ index 0000000000000000000000000000000000000000..3ad0ea686c03e308aecfe1c7a9b49d56
 +    CHECK(join <= TOLERANCE);
 +    return 0;
 +}
--- 
-2.54.0 (Apple Git-157)
-

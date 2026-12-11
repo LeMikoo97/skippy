@@ -1,4 +1,4 @@
-From 01a3595c0365253d77e926a34f077a176fb5c0b3 Mon Sep 17 00:00:00 2001
+From 6dcf65f637322f3494ffe707eab62120132656f4 Mon Sep 17 00:00:00 2001
 From: Skippy contributors <ci@skippy.local>
 Date: Mon, 23 Nov 2026 13:51:35 +1100
 Subject: [PATCH] Skip clearing reclaimed KV chunks fully overwritten by raw
@@ -12,10 +12,10 @@ Subject: [PATCH] Skip clearing reclaimed KV chunks fully overwritten by raw
  4 files changed, 88 insertions(+), 14 deletions(-)
 
 diff --git a/src/CMakeLists.txt b/src/CMakeLists.txt
-index 71c38fdaeaa948a384019c6ec44d04ab08e9a08d..54dacff148dc098856cba78525eb87d45443f96d 100644
+index 756470e7e7d045e28f5c173bf09e148e1cc2f9a7..3b1d21dff3dec196ff8558ae6b4ae9bd05ab728b 100644
 --- a/src/CMakeLists.txt
 +++ b/src/CMakeLists.txt
-@@ -486,6 +486,12 @@ if (LLAMA_STAGE_BUILD_TESTS)
+@@ -482,6 +482,12 @@ if (LLAMA_STAGE_BUILD_TESTS)
          endforeach()
      endfunction()
      add_skippy_sampling_history_tests(gemma skippy-model-loader-fixtures dense)
@@ -153,10 +153,10 @@ index 36f597c88f41ce4721b1e19eec4bcf673addd02b..4ab8ca7a9ebb8bd2ed0caf69d5cb3f77
      // move used cells toward the beginning of each stream and copy the backing KV rows
      std::vector<compaction_move> compact_cells();
 diff --git a/src/skippy/tests/sampling_history.cpp b/src/skippy/tests/sampling_history.cpp
-index 15b01dea51d9ec7aa337e4421c970ea4431841e1..38c2a861e0507db33635cc15a82e3bf2e22df752 100644
+index 7cac1ad632439f161b1ee1c1f5d8dff4d4fe8254..41284e21ebf966d8752c30d6872b10548c3f9640 100644
 --- a/src/skippy/tests/sampling_history.cpp
 +++ b/src/skippy/tests/sampling_history.cpp
-@@ -626,6 +626,37 @@ std::vector<float> decode_logits(skippy_session * session, llama_token token) {
+@@ -543,6 +543,37 @@ std::vector<float> decode_logits(skippy_session * session, llama_token token) {
      return std::vector<float>(logits, logits + n_vocab);
  }
  
@@ -194,30 +194,28 @@ index 15b01dea51d9ec7aa337e4421c970ea4431841e1..38c2a861e0507db33635cc15a82e3bf2
  // A hybrid checkpoint is the composition of an independently exported attention
  // page and recurrent-only component. Restoring the recurrent component alone
  // leaves no attention cells. Compare both components byte for byte after restore,
-@@ -971,8 +1002,9 @@ int main(int argc, char ** argv) {
+@@ -674,13 +705,19 @@ int main(int argc, char ** argv) {
      const bool grammar = std::strcmp(argv[2], "grammar") == 0;
      const bool state = std::strcmp(argv[2], "state") == 0;
      const bool argmax = std::strcmp(argv[2], "argmax") == 0;
+-    CHECK(grammar || state || argmax || std::strcmp(argv[2], "penalty") == 0);
 +    const bool raw_reclaim = std::strcmp(argv[2], "raw-reclaim") == 0;
-     const bool resident = std::strcmp(argv[2], "resident") == 0;
--    CHECK(grammar || state || resident || argmax || std::strcmp(argv[2], "penalty") == 0);
-+    CHECK(grammar || state || resident || argmax || raw_reclaim || std::strcmp(argv[2], "penalty") == 0);
-     const bool automatic = resident && std::strcmp(argv[3], "auto") == 0;
-     CHECK(automatic || std::strcmp(argv[3], "dense") == 0 || std::strcmp(argv[3], "recurrent") == 0);
-     CHECK(argc == 4 || resident);
-@@ -986,6 +1018,11 @@ int main(int argc, char ** argv) {
-         config.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
-     }
++    CHECK(grammar || state || argmax || raw_reclaim || std::strcmp(argv[2], "penalty") == 0);
+     CHECK(std::strcmp(argv[3], "dense") == 0 || std::strcmp(argv[3], "recurrent") == 0);
+     require_recurrent = std::strcmp(argv[3], "recurrent") == 0;
+     auto config = skippy_runtime_config_default();
+     config.selected_backend_device = "CPU";
+     configure_test_gpu(config);
      config.ctx_size = 512;
 +    if (raw_reclaim) {
 +        config.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
 +        config.kv_lazy_clear = SKIPPY_TRISTATE_TRUE;
 +        config.kv_release_pages = SKIPPY_TRISTATE_TRUE;
 +    }
-     if (resident) { config.lane_count = 2; config.kv_unified = 1; }
      skippy_model * model = nullptr;
      skippy_error * error = nullptr;
-@@ -1015,6 +1052,8 @@ int main(int argc, char ** argv) {
+     const auto status = skippy_model_open(argv[1], &config, &model, &error);
+@@ -702,6 +739,8 @@ int main(int argc, char ** argv) {
          state_round_trip(model);
      } else if (argmax) {
          argmax_path(model);
@@ -226,6 +224,3 @@ index 15b01dea51d9ec7aa337e4421c970ea4431841e1..38c2a861e0507db33635cc15a82e3bf2
      } else {
          for (const bool full : {false, true}) {
              if (grammar) {
--- 
-2.54.0 (Apple Git-157)
-

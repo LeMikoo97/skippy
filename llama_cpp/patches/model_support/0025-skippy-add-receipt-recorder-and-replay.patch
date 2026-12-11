@@ -1,4 +1,4 @@
-From c08692078332d6d27d31cbc141db8b7af3ae1d5d Mon Sep 17 00:00:00 2001
+From 4d04de6cc4203ecd4daedcefdd387eee1e875695 Mon Sep 17 00:00:00 2001
 From: Skippy <build@skippy.local>
 Date: Sat, 28 Nov 2026 08:27:27 +1100
 Subject: [PATCH] skippy: add receipt recorder and replay
@@ -1366,7 +1366,7 @@ index 0000000000000000000000000000000000000000..c02b83b0e48903d1b2cb9049d86e7555
 +
 +#endif // LLAMA_RECEIPT_H
 diff --git a/include/skippy/common.h b/include/skippy/common.h
-index 91d22fa375089e525d40bae2d4d3c3a200b35584..86ef5a204c09c8e6c8a2b62b8c8f91bf9d3af6b9 100644
+index 91d22fa375089e525d40bae2d4d3c3a200b35584..a7987c1bf85fdc75ef11d3e700c96baa53ac4bc5 100644
 --- a/include/skippy/common.h
 +++ b/include/skippy/common.h
 @@ -46,7 +46,7 @@ extern "C" {
@@ -1374,7 +1374,7 @@ index 91d22fa375089e525d40bae2d4d3c3a200b35584..86ef5a204c09c8e6c8a2b62b8c8f91bf
  #define SKIPPY_ABI_VERSION_MAJOR 0
  #define SKIPPY_ABI_VERSION_MINOR 1
 -#define SKIPPY_ABI_VERSION_PATCH 88
-+#define SKIPPY_ABI_VERSION_PATCH 89
++#define SKIPPY_ABI_VERSION_PATCH 91
  
  #if defined(_MSC_VER)
  #define SKIPPY_DEPRECATED(message) __declspec(deprecated(message))
@@ -1396,7 +1396,7 @@ index 5e745c5f299751f1576793c243874d4c5f362ef3..8cfcc10b14cf03ccb31066d3bfef392b
  enum skippy_sampler_type {
      SKIPPY_SAMPLER_PENALTIES = 1,
 diff --git a/src/CMakeLists.txt b/src/CMakeLists.txt
-index fbacd0e3c7bcdd9ea857d640e50c67bba521412c..ea3b51a02535db1a987662e855e28c1b91b2bc09 100644
+index af615a62deb906485a519f6f34261bdd9665a022..9ea7e30cd52e448db22a6b8ac3cb6c7e8feee586 100644
 --- a/src/CMakeLists.txt
 +++ b/src/CMakeLists.txt
 @@ -47,6 +47,7 @@ set(LLAMA_CORE_SOURCES
@@ -1425,7 +1425,7 @@ index fbacd0e3c7bcdd9ea857d640e50c67bba521412c..ea3b51a02535db1a987662e855e28c1b
              skippy/stage_slice_plan.cpp
              skippy/stage_plan.cpp
              skippy/stage_realization.cpp
-@@ -113,7 +125,7 @@ set_target_properties(llama PROPERTIES
+@@ -112,7 +124,7 @@ set_target_properties(llama PROPERTIES
  )
  
  # exclude non-model sources from unity build
@@ -1434,7 +1434,7 @@ index fbacd0e3c7bcdd9ea857d640e50c67bba521412c..ea3b51a02535db1a987662e855e28c1b
      ../common/sampling.cpp ../common/sampling-config.cpp ../common/sampling-timing.cpp
      ../common/tokenization.cpp ../common/regex-escape.cpp ../common/log-terminal.cpp
      ../common/log.cpp ../common/json.cpp
-@@ -126,6 +138,14 @@ set_source_files_properties(${LLAMA_CORE_SOURCES} ../include/llama.h ../include/
+@@ -125,6 +137,14 @@ set_source_files_properties(${LLAMA_CORE_SOURCES} ../include/llama.h ../include/
  set_source_files_properties(${LLAMA_MODELS_SOURCES}
      PROPERTIES SKIP_UNITY_BUILD_INCLUSION ON)
  
@@ -8790,6 +8790,3 @@ index b7c50f142b4007e2a5fe88373876c1952da40677..e3eaf10c7dece4289978fd7183ca91e1
      random_pools();
      if (failures == 0) {
          std::printf("ok\n");
--- 
-2.54.0 (Apple Git-157)
-

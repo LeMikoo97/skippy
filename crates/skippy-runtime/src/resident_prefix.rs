@@ -1,9 +1,7 @@
 //! Export cache-owned prefixes only at explicit cold/offload boundaries.
-use crate::error::{ensure_ok, free_error};
-use crate::native_timing::native_call;
-use crate::{RuntimeKvPage, RuntimeKvPageDesc, Status, session::StageSession};
+use crate::native_timing::timed;
+use crate::{RuntimeKvPage, RuntimeKvPageDesc, session::StageSession};
 use anyhow::{Result, ensure};
-use std::ptr;
 
 impl StageSession {
     pub fn resident_kv_page_desc(
@@ -12,30 +10,19 @@ impl StageSession {
         layers: (i32, i32),
         tokens: u64,
     ) -> Result<RuntimeKvPageDesc> {
-        let mut desc = skippy_ffi::KvPageDesc::default();
-        let mut bytes = 0;
-        let mut error = ptr::null_mut();
-        // SAFETY: The live session and all output pointers remain valid for the call.
-        let status = unsafe {
-            native_call!(skippy_session_export_resident_kv_page(
-                self.raw,
-                sequence,
-                layers.0,
-                layers.1,
-                0,
-                tokens,
-                &mut desc,
-                ptr::null_mut(),
-                0,
-                &mut bytes,
-                &mut error,
-            ))
+        let (ctx, _) = self.borrowed_llama_context()?;
+        let query = skippy::KvPageQuery {
+            layer_start: layers.0,
+            layer_end: layers.1,
+            token_start: 0,
+            token_count: tokens,
         };
-        check_export_size(status, error)?;
-        ensure!(
-            desc.payload_bytes == bytes as u64,
-            "resident KV export size mismatch"
-        );
+        let model = self.resident_prefix_model()?;
+        let mut cache = model.lock_resident_prefixes()?;
+        let desc = timed(
+            "ResidentPrefixCache::export_resident_kv_page_layout",
+            || unsafe { cache.export_resident_kv_page_layout(ctx.cast(), sequence, query) },
+        )?;
         Ok(desc.into())
     }
 
@@ -46,27 +33,22 @@ impl StageSession {
         tokens: u64,
         bytes: usize,
     ) -> Result<RuntimeKvPage> {
-        let mut desc = skippy_ffi::KvPageDesc::default();
-        let mut payload = vec![0; bytes];
-        let mut written = 0;
-        let mut error = ptr::null_mut();
-        // SAFETY: The session is live and the output allocation has the advertised capacity.
-        let status = unsafe {
-            native_call!(skippy_session_export_resident_kv_page(
-                self.raw,
-                sequence,
-                layers.0,
-                layers.1,
-                0,
-                tokens,
-                &mut desc,
-                payload.as_mut_ptr().cast(),
-                payload.len(),
-                &mut written,
-                &mut error,
-            ))
+        let (ctx, _) = self.borrowed_llama_context()?;
+        let query = skippy::KvPageQuery {
+            layer_start: layers.0,
+            layer_end: layers.1,
+            token_start: 0,
+            token_count: tokens,
         };
-        ensure_ok(status, error)?;
+        let mut payload = vec![0; bytes];
+        let model = self.resident_prefix_model()?;
+        let mut cache = model.lock_resident_prefixes()?;
+        let (desc, written) = timed(
+            "ResidentPrefixCache::export_resident_kv_page_into",
+            || unsafe {
+                cache.export_resident_kv_page_into(ctx.cast(), sequence, query, &mut payload)
+            },
+        )?;
         ensure!(
             written <= payload.len(),
             "resident KV export exceeded reserved bytes"
@@ -79,21 +61,14 @@ impl StageSession {
     }
 
     pub fn resident_recurrent_state_bytes(&mut self, sequence: i32) -> Result<usize> {
-        let mut bytes = 0;
-        let mut error = ptr::null_mut();
-        // SAFETY: The live session and byte-count/error outputs are valid.
-        let status = unsafe {
-            native_call!(skippy_session_export_resident_recurrent_state(
-                self.raw,
-                sequence,
-                ptr::null_mut(),
-                0,
-                &mut bytes,
-                &mut error,
-            ))
-        };
-        check_export_size(status, error)?;
-        Ok(bytes)
+        let (ctx, _) = self.borrowed_llama_context()?;
+        let model = self.resident_prefix_model()?;
+        let cache = model.lock_resident_prefixes()?;
+        timed(
+            "ResidentPrefixCache::resident_recurrent_state_size",
+            || unsafe { cache.resident_recurrent_state_size(ctx.cast(), sequence) },
+        )
+        .map_err(anyhow::Error::from)
     }
 
     pub fn export_resident_recurrent_state(
@@ -101,35 +76,21 @@ impl StageSession {
         sequence: i32,
         bytes: usize,
     ) -> Result<Vec<u8>> {
+        let (ctx, _) = self.borrowed_llama_context()?;
         let mut payload = vec![0; bytes];
-        let mut written = 0;
-        let mut error = ptr::null_mut();
-        // SAFETY: The session is live and output storage matches the reserved capacity.
-        let status = unsafe {
-            native_call!(skippy_session_export_resident_recurrent_state(
-                self.raw,
-                sequence,
-                payload.as_mut_ptr().cast(),
-                payload.len(),
-                &mut written,
-                &mut error,
-            ))
-        };
-        ensure_ok(status, error)?;
+        let model = self.resident_prefix_model()?;
+        let mut cache = model.lock_resident_prefixes()?;
+        let written = timed(
+            "ResidentPrefixCache::export_resident_recurrent_state_into",
+            || unsafe {
+                cache.export_resident_recurrent_state_into(ctx.cast(), sequence, &mut payload)
+            },
+        )?;
         ensure!(
             written <= payload.len(),
             "resident recurrent export exceeded reserved bytes"
         );
         payload.truncate(written);
         Ok(payload)
-    }
-}
-
-fn check_export_size(status: Status, error: *mut skippy_ffi::Error) -> Result<()> {
-    if status == Status::BufferTooSmall || status == Status::Ok {
-        free_error(error);
-        Ok(())
-    } else {
-        ensure_ok(status, error)
     }
 }

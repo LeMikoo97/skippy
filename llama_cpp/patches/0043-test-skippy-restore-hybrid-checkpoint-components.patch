@@ -1,17 +1,17 @@
-From 2b31324f40cc2e82d06b82f49ef97c82d5869821 Mon Sep 17 00:00:00 2001
+From 4e4faa35473e55d957f6adeb2979af10c41fa423 Mon Sep 17 00:00:00 2001
 From: Skippy CI <ci@skippy.local>
 Date: Fri, 20 Nov 2026 07:55:59 +1100
 Subject: [PATCH] test-skippy: restore both hybrid checkpoint components
 
 ---
- src/skippy/tests/sampling_history.cpp | 37 +++++++++------------------
- 1 file changed, 12 insertions(+), 25 deletions(-)
+ src/skippy/tests/sampling_history.cpp | 50 +++++++++++++--------------
+ 1 file changed, 25 insertions(+), 25 deletions(-)
 
 diff --git a/src/skippy/tests/sampling_history.cpp b/src/skippy/tests/sampling_history.cpp
-index 190b9cdc64c308d9568db314c9e78492203abcab..15b01dea51d9ec7aa337e4421c970ea4431841e1 100644
+index b77399bae3e7249cd6b93bcc4c00b9135a701f76..7cac1ad632439f161b1ee1c1f5d8dff4d4fe8254 100644
 --- a/src/skippy/tests/sampling_history.cpp
 +++ b/src/skippy/tests/sampling_history.cpp
-@@ -573,6 +573,10 @@ std::vector<uint8_t> export_page(skippy_session * session, size_t token_count) {
+@@ -490,6 +490,10 @@ std::vector<uint8_t> export_page(skippy_session * session, size_t token_count) {
      const auto layers = stage_layers(session);
      auto status = llama_kv_page_export(session->ctx, session->seq_id, 0, layers, 0, token_count, &page,
              nullptr, 0, &bytes, err_buf, sizeof(err_buf));
@@ -22,7 +22,7 @@ index 190b9cdc64c308d9568db314c9e78492203abcab..15b01dea51d9ec7aa337e4421c970ea4
      CHECK(status == LLAMA_STATE_BUFFER_TOO_SMALL || status == LLAMA_STATE_OK);
      std::vector<uint8_t> payload(bytes);
      status = llama_kv_page_export(session->ctx, session->seq_id, 0, layers, 0, token_count, &page,
-@@ -596,20 +600,6 @@ std::vector<uint8_t> export_recurrent(skippy_session * session) {
+@@ -513,20 +517,6 @@ std::vector<uint8_t> export_recurrent(skippy_session * session) {
      return payload;
  }
  
@@ -43,7 +43,7 @@ index 190b9cdc64c308d9568db314c9e78492203abcab..15b01dea51d9ec7aa337e4421c970ea4
  skippy_sampling_config greedy_config() {
      skippy_sampling_config config{};
      config.version = 1;
-@@ -636,15 +626,10 @@ std::vector<float> decode_logits(skippy_session * session, llama_token token) {
+@@ -553,16 +543,13 @@ std::vector<float> decode_logits(skippy_session * session, llama_token token) {
      return std::vector<float>(logits, logits + n_vocab);
  }
  
@@ -61,15 +61,29 @@ index 190b9cdc64c308d9568db314c9e78492203abcab..15b01dea51d9ec7aa337e4421c970ea4
 +// leaves no attention cells. Compare both components byte for byte after restore,
 +// then compare continuation logits with a prefix prefilled from scratch.
  void state_round_trip(skippy_model * model) {
++    CHECK(llama_context_checkpoint_parts(model->ctx)
++            == (LLAMA_CHECKPOINT_PART_KV_PAGE | LLAMA_CHECKPOINT_PART_RECURRENT));
      const std::vector<llama_token> prefix(128, 1);
      auto * source = create(model);
-@@ -653,13 +638,15 @@ void state_round_trip(skippy_model * model) {
+     prefill(source, prefix);
+@@ -570,13 +557,26 @@ void state_round_trip(skippy_model * model) {
      CHECK(!source_page.empty());
      const auto recurrent = export_recurrent(source);
      CHECK(!recurrent.empty());
 +    const snapshot checkpoint(source, false);
      release(source);
  
++    auto * half = create(model);
++    skippy_error * error = nullptr;
++    char err_buf[256] = {};
++    CHECK(llama_recurrent_seq_set_data(half->ctx, half->seq_id, checkpoint.recurrent.data(), checkpoint.recurrent.size(),
++            err_buf, sizeof(err_buf)) == LLAMA_STATE_INVALID_ARGUMENT);
++    ok(skippy_session_set_position(half, 0, &error), error);
++    CHECK(half->n_past == 0);
++    checkpoint.restore(half, prefix);
++    CHECK(export_page(half, prefix.size()) == source_page);
++    release(half);
++
      auto * restored = create(model);
 -    restore_recurrent(restored, recurrent, prefix);
 +    checkpoint.restore(restored, prefix);
@@ -80,7 +94,7 @@ index 190b9cdc64c308d9568db314c9e78492203abcab..15b01dea51d9ec7aa337e4421c970ea4
      release(restored);
  
      const std::vector<llama_token> suffix(8, 2);
-@@ -669,7 +656,7 @@ void state_round_trip(skippy_model * model) {
+@@ -586,7 +586,7 @@ void state_round_trip(skippy_model * model) {
      const auto cold_logits = decode_logits(cold, suffix.back());
      release(cold);
      auto * warm = create(model);
@@ -89,6 +103,3 @@ index 190b9cdc64c308d9568db314c9e78492203abcab..15b01dea51d9ec7aa337e4421c970ea4
      prefill(warm, suffix);
      const auto warm_logits = decode_logits(warm, suffix.back());
      release(warm);
--- 
-2.54.0 (Apple Git-157)
-

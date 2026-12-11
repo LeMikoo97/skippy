@@ -1561,6 +1561,83 @@ BorrowedStateOpResult borrowed_context_import_cachegen_kv_page(
     rust::Slice<const BorrowedCacheGenRecordV1> /*records*/) noexcept {
     return guarded<BorrowedStateOpResult>([] { return state_core_only<BorrowedStateOpResult>(); });
 }
+
+BorrowedStateOpResult borrowed_context_import_checkpoint(
+    BorrowedLlamaContext* /*ctx*/, BorrowedCheckpointImportTarget /*target*/,
+    const BorrowedKvPageDesc& /*page*/, rust::Slice<const std::uint8_t> /*page_payload*/,
+    rust::Slice<const std::uint8_t> /*recurrent_state*/) noexcept {
+    return guarded<BorrowedStateOpResult>([] { return state_core_only<BorrowedStateOpResult>(); });
+}
+
+ResidentPrefixCacheResult new_resident_prefix_cache(const BorrowedLlamaContext* /*ctx*/,
+                                                    std::uint32_t /*lane_count*/) noexcept {
+    return guarded<ResidentPrefixCacheResult>(
+        [] { return state_core_only<ResidentPrefixCacheResult>(); });
+}
+
+// NOLINTNEXTLINE(skippy-bridge-barrier): constant 0 in SKIPPY_SYS_CORE_ONLY; cannot throw
+std::size_t ResidentPrefixCacheHandle::entry_count() const noexcept { return 0; }
+
+BorrowedResidentBytesResult
+ResidentPrefixCacheHandle::reserve_checkpoints(std::uint64_t /*max_bytes*/) noexcept {
+    return guarded<BorrowedResidentBytesResult>(
+        [] { return state_core_only<BorrowedResidentBytesResult>(); });
+}
+
+BorrowedStateOpResult
+ResidentPrefixCacheHandle::save_prefix(BorrowedLlamaContext* /*ctx*/,
+                                       BorrowedResidentSaveSpec /*spec*/,
+                                       rust::Slice<const std::int32_t> /*prefix_tokens*/) noexcept {
+    return guarded<BorrowedStateOpResult>([] { return state_core_only<BorrowedStateOpResult>(); });
+}
+
+BorrowedStateOpResult
+ResidentPrefixCacheHandle::restore_prefix(BorrowedLlamaContext* /*ctx*/,
+                                          BorrowedResidentRestoreSpec /*spec*/,
+                                          rust::Slice<const std::int32_t> /*tokens*/) noexcept {
+    return guarded<BorrowedStateOpResult>([] { return state_core_only<BorrowedStateOpResult>(); });
+}
+
+BorrowedStateOpResult
+ResidentPrefixCacheHandle::drop_sequence(BorrowedLlamaContext* /*ctx*/,
+                                         std::int32_t /*cache_seq_id*/) noexcept {
+    return guarded<BorrowedStateOpResult>([] { return state_core_only<BorrowedStateOpResult>(); });
+}
+
+BorrowedResidentBytesResult
+ResidentPrefixCacheHandle::resident_prefix_bytes(const BorrowedLlamaContext* /*ctx*/,
+                                                 std::int32_t /*cache_seq_id*/) const noexcept {
+    return guarded<BorrowedResidentBytesResult>(
+        [] { return state_core_only<BorrowedResidentBytesResult>(); });
+}
+
+BorrowedKvPageLayoutResult
+ResidentPrefixCacheHandle::export_resident_kv_page_layout(BorrowedLlamaContext* /*ctx*/,
+                                                          std::int32_t /*cache_seq_id*/,
+                                                          BorrowedKvPageQuery /*query*/) noexcept {
+    return guarded<BorrowedKvPageLayoutResult>(
+        [] { return state_core_only<BorrowedKvPageLayoutResult>(); });
+}
+
+BorrowedKvPageExportResult ResidentPrefixCacheHandle::export_resident_kv_page_into(
+    BorrowedLlamaContext* /*ctx*/, std::int32_t /*cache_seq_id*/, BorrowedKvPageQuery /*query*/,
+    rust::Slice<std::uint8_t> /*output*/) noexcept {
+    return guarded<BorrowedKvPageExportResult>(
+        [] { return state_core_only<BorrowedKvPageExportResult>(); });
+}
+
+BorrowedStateBytesResult ResidentPrefixCacheHandle::resident_recurrent_state_size(
+    const BorrowedLlamaContext* /*ctx*/, std::int32_t /*cache_seq_id*/) const noexcept {
+    return guarded<BorrowedStateBytesResult>(
+        [] { return state_core_only<BorrowedStateBytesResult>(); });
+}
+
+BorrowedStateBytesResult ResidentPrefixCacheHandle::export_resident_recurrent_state_into(
+    BorrowedLlamaContext* /*ctx*/, std::int32_t /*cache_seq_id*/,
+    rust::Slice<std::uint8_t> /*output*/) noexcept {
+    return guarded<BorrowedStateBytesResult>(
+        [] { return state_core_only<BorrowedStateBytesResult>(); });
+}
 } // namespace skippy::ffi
 
 #else // !SKIPPY_SYS_CORE_ONLY
@@ -4134,6 +4211,180 @@ BorrowedStateOpResult borrowed_context_import_cachegen_kv_page(
             ctx, skippy::SequenceId{target.seq_id}, *pos, native_desc, native_records);
         if (!imported) return state_failed<BorrowedStateOpResult>(imported.error());
         return BorrowedStateOpResult{.status = StateStatus::Ok, .error = {}};
+    });
+}
+
+BorrowedStateOpResult
+borrowed_context_import_checkpoint(BorrowedLlamaContext* ctx, BorrowedCheckpointImportTarget target,
+                                   const BorrowedKvPageDesc& page,
+                                   rust::Slice<const std::uint8_t> page_payload,
+                                   rust::Slice<const std::uint8_t> recurrent_state) noexcept {
+    return guarded<BorrowedStateOpResult>([&] {
+        const auto pos = skippy::SessionPosition::make(target.session_position);
+        if (!pos) {
+            return state_failed<BorrowedStateOpResult>(
+                skippy::llama::StateErrorCode::InvalidArgument,
+                "session position must be non-negative");
+        }
+        const std::optional<llama_kv_page_desc> native_page =
+            target.has_page ? std::optional<llama_kv_page_desc>{from_ffi_kv_page_desc(page)}
+                            : std::nullopt;
+        const skippy::llama::BorrowedCheckpointImportSpec spec{
+            .page = native_page.has_value() ? &(*native_page) : nullptr,
+            .page_payload = as_const_bytes(page_payload),
+            .recurrent_state = as_const_bytes(recurrent_state),
+            .token_count = target.token_count,
+        };
+        const auto imported = skippy::llama::borrowed_import_checkpoint(
+            ctx, skippy::SequenceId{target.seq_id}, *pos, spec);
+        if (!imported) return state_failed<BorrowedStateOpResult>(imported.error());
+        return BorrowedStateOpResult{.status = StateStatus::Ok, .error = {}};
+    });
+}
+
+ResidentPrefixCacheResult new_resident_prefix_cache(const BorrowedLlamaContext* ctx,
+                                                    std::uint32_t lane_count) noexcept {
+    return guarded<ResidentPrefixCacheResult>([&] {
+        auto created = skippy::llama::ResidentPrefixCache::create(ctx, lane_count);
+        if (!created) return state_failed<ResidentPrefixCacheResult>(created.error());
+        return ResidentPrefixCacheResult{
+            .status = StateStatus::Ok,
+            .cache = std::make_unique<ResidentPrefixCacheHandle>(std::move(*created)),
+            .error = {},
+        };
+    });
+}
+
+// NOLINTNEXTLINE(skippy-bridge-barrier): noexcept trivial getter; cannot throw
+std::size_t ResidentPrefixCacheHandle::entry_count() const noexcept { return cache_.entry_count(); }
+
+BorrowedResidentBytesResult
+ResidentPrefixCacheHandle::reserve_checkpoints(std::uint64_t max_bytes) noexcept {
+    return guarded<BorrowedResidentBytesResult>([&] {
+        const auto reserved = cache_.reserve_checkpoints(max_bytes);
+        if (!reserved) return state_failed<BorrowedResidentBytesResult>(reserved.error());
+        return BorrowedResidentBytesResult{
+            .status = StateStatus::Ok,
+            .bytes = *reserved,
+            .error = {},
+        };
+    });
+}
+
+BorrowedStateOpResult
+ResidentPrefixCacheHandle::save_prefix(BorrowedLlamaContext* ctx, BorrowedResidentSaveSpec spec,
+                                       rust::Slice<const std::int32_t> prefix_tokens) noexcept {
+    return guarded<BorrowedStateOpResult>([&] {
+        const auto pos = skippy::SessionPosition::make(spec.session_position);
+        if (!pos) {
+            return state_failed<BorrowedStateOpResult>(
+                skippy::llama::StateErrorCode::InvalidArgument,
+                "session position must be non-negative");
+        }
+        const std::span<const Token> tokens = prefix_tokens.empty()
+                                                  ? std::span<const Token>{}
+                                                  : as_tokens(prefix_tokens, token_scratch_);
+        const auto saved = cache_.save_prefix(ctx, skippy::SequenceId{spec.src_seq_id},
+                                              spec.cache_seq_id, *pos, tokens);
+        if (!saved) return state_failed<BorrowedStateOpResult>(saved.error());
+        return BorrowedStateOpResult{.status = StateStatus::Ok, .error = {}};
+    });
+}
+
+BorrowedStateOpResult
+ResidentPrefixCacheHandle::restore_prefix(BorrowedLlamaContext* ctx,
+                                          BorrowedResidentRestoreSpec spec,
+                                          rust::Slice<const std::int32_t> tokens) noexcept {
+    return guarded<BorrowedStateOpResult>([&] {
+        const std::span<const Token> prefix_tokens =
+            tokens.empty() ? std::span<const Token>{} : as_tokens(tokens, token_scratch_);
+        const auto restored = cache_.restore_prefix(ctx, skippy::SequenceId{spec.dst_seq_id},
+                                                    spec.cache_seq_id, prefix_tokens);
+        if (!restored) return state_failed<BorrowedStateOpResult>(restored.error());
+        return BorrowedStateOpResult{.status = StateStatus::Ok, .error = {}};
+    });
+}
+
+BorrowedStateOpResult ResidentPrefixCacheHandle::drop_sequence(BorrowedLlamaContext* ctx,
+                                                               std::int32_t cache_seq_id) noexcept {
+    return guarded<BorrowedStateOpResult>([&] {
+        const auto dropped = cache_.drop_sequence(ctx, cache_seq_id);
+        if (!dropped) return state_failed<BorrowedStateOpResult>(dropped.error());
+        return BorrowedStateOpResult{.status = StateStatus::Ok, .error = {}};
+    });
+}
+
+BorrowedResidentBytesResult
+ResidentPrefixCacheHandle::resident_prefix_bytes(const BorrowedLlamaContext* ctx,
+                                                 std::int32_t cache_seq_id) const noexcept {
+    return guarded<BorrowedResidentBytesResult>([&] {
+        const auto bytes = cache_.resident_prefix_bytes(ctx, cache_seq_id);
+        if (!bytes) return state_failed<BorrowedResidentBytesResult>(bytes.error());
+        return BorrowedResidentBytesResult{
+            .status = StateStatus::Ok,
+            .bytes = *bytes,
+            .error = {},
+        };
+    });
+}
+
+BorrowedKvPageLayoutResult ResidentPrefixCacheHandle::export_resident_kv_page_layout(
+    BorrowedLlamaContext* ctx, std::int32_t cache_seq_id, BorrowedKvPageQuery query) noexcept {
+    return guarded<BorrowedKvPageLayoutResult>([&] {
+        const auto desc =
+            cache_.export_resident_kv_page_layout(ctx, cache_seq_id, to_kv_query(query));
+        if (!desc) return state_failed<BorrowedKvPageLayoutResult>(desc.error());
+        return BorrowedKvPageLayoutResult{
+            .status = StateStatus::Ok,
+            .desc = to_ffi_kv_page_desc(*desc),
+            .error = {},
+        };
+    });
+}
+
+BorrowedKvPageExportResult ResidentPrefixCacheHandle::export_resident_kv_page_into(
+    BorrowedLlamaContext* ctx, std::int32_t cache_seq_id, BorrowedKvPageQuery query,
+    rust::Slice<std::uint8_t> output) noexcept {
+    return guarded<BorrowedKvPageExportResult>([&] {
+        llama_kv_page_desc native_desc{};
+        const auto written = cache_.export_resident_kv_page_into(
+            ctx, cache_seq_id, to_kv_query(query), native_desc, as_writable_bytes(output));
+        if (!written) return state_failed<BorrowedKvPageExportResult>(written.error());
+        return BorrowedKvPageExportResult{
+            .status = StateStatus::Ok,
+            .desc = to_ffi_kv_page_desc(native_desc),
+            .bytes = *written,
+            .error = {},
+        };
+    });
+}
+
+BorrowedStateBytesResult
+ResidentPrefixCacheHandle::resident_recurrent_state_size(const BorrowedLlamaContext* ctx,
+                                                         std::int32_t cache_seq_id) const noexcept {
+    return guarded<BorrowedStateBytesResult>([&] {
+        const auto bytes = cache_.resident_recurrent_state_size(ctx, cache_seq_id);
+        if (!bytes) return state_failed<BorrowedStateBytesResult>(bytes.error());
+        return BorrowedStateBytesResult{
+            .status = StateStatus::Ok,
+            .bytes = *bytes,
+            .error = {},
+        };
+    });
+}
+
+BorrowedStateBytesResult ResidentPrefixCacheHandle::export_resident_recurrent_state_into(
+    BorrowedLlamaContext* ctx, std::int32_t cache_seq_id,
+    rust::Slice<std::uint8_t> output) noexcept {
+    return guarded<BorrowedStateBytesResult>([&] {
+        const auto written = cache_.export_resident_recurrent_state_into(ctx, cache_seq_id,
+                                                                         as_writable_bytes(output));
+        if (!written) return state_failed<BorrowedStateBytesResult>(written.error());
+        return BorrowedStateBytesResult{
+            .status = StateStatus::Ok,
+            .bytes = *written,
+            .error = {},
+        };
     });
 }
 } // namespace skippy::ffi

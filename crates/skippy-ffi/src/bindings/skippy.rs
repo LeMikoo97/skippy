@@ -514,17 +514,6 @@ unsafe extern "C" {
     ) -> skippy_status;
 }
 unsafe extern "C" {
-    #[doc = " @brief Creates a session restored from a resident prefix-cache sequence."]
-    pub fn skippy_session_create_from_resident_prefix(
-        model: *mut skippy_model,
-        cache_seq_id: i32,
-        token_ids: *const llama_token,
-        token_count: usize,
-        out_session: *mut *mut skippy_session,
-        out_error: *mut *mut skippy_error,
-    ) -> skippy_status;
-}
-unsafe extern "C" {
     #[doc = " @brief Returns the underlying llama.cpp context for native integrations."]
     pub fn skippy_session_llama_context(session: *mut skippy_session) -> *mut llama_context;
 }
@@ -868,15 +857,6 @@ unsafe extern "C" {
         out_error: *mut *mut skippy_error,
     ) -> skippy_status;
 }
-unsafe extern "C" {
-    #[doc = " @brief Keeps freed recurrent checkpoint buffers for later saves, up to `max_bytes`, and allocates all of them now.\n\n Without recurrent memory there are no checkpoint buffers and this reserves nothing.\n `out_reserved_bytes` receives the bytes of the buffers then held for reuse."]
-    pub fn skippy_model_reserve_resident_checkpoints(
-        model: *mut skippy_model,
-        max_bytes: u64,
-        out_reserved_bytes: *mut u64,
-        out_error: *mut *mut skippy_error,
-    ) -> skippy_status;
-}
 #[repr(u32)]
 #[derive(Debug, Copy, Clone, Hash, PartialEq, Eq)]
 pub enum skippy_kv_page_flag {
@@ -965,37 +945,6 @@ pub struct skippy_kv_page_desc {
     pub component_count: u32,
     pub components: [skippy_kv_page_component_desc; 2usize],
 }
-#[repr(u32)]
-#[doc = " @brief The parts of a stage checkpoint."]
-#[derive(Debug, Copy, Clone, Hash, PartialEq, Eq)]
-pub enum skippy_checkpoint_part {
-    KvPage = 1,
-    Recurrent = 2,
-}
-#[doc = " @brief One stage checkpoint, in the parts `llama_context_checkpoint_parts` names."]
-#[repr(C)]
-#[derive(Debug, Copy, Clone, PartialEq)]
-pub struct skippy_checkpoint_view {
-    #[doc = " The KV page, or null when the checkpoint has no KV page part."]
-    pub page: *const skippy_kv_page_desc,
-    pub page_payload: *const ::std::os::raw::c_void,
-    pub page_payload_bytes: usize,
-    #[doc = " Recurrent checkpoint bytes, or none when the checkpoint has no recurrent part."]
-    pub recurrent: *const ::std::os::raw::c_void,
-    pub recurrent_bytes: usize,
-    #[doc = " The position the checkpoint resumes from."]
-    pub token_count: u64,
-    #[doc = " The token history, token_count long, or null to leave it empty."]
-    pub tokens: *const llama_token,
-}
-unsafe extern "C" {
-    #[doc = " @brief Imports a checkpoint into a fresh session whole, or leaves the session empty.\n The checkpoint must carry exactly the parts the stage needs, and its KV page\n must end at token_count. The page goes in first, then the recurrent state,\n the position and the token history; any failure empties the sequence again."]
-    pub fn skippy_import_checkpoint(
-        session: *mut skippy_session,
-        checkpoint: *const skippy_checkpoint_view,
-        out_error: *mut *mut skippy_error,
-    ) -> skippy_status;
-}
 unsafe extern "C" {
     #[doc = " @brief Trims the session's token history and associated state."]
     pub fn skippy_trim_session(
@@ -1019,69 +968,6 @@ unsafe extern "C" {
         session: *const skippy_session,
         out_in_place: *mut u64,
         out_checkpointed: *mut u64,
-        out_error: *mut *mut skippy_error,
-    ) -> skippy_status;
-}
-unsafe extern "C" {
-    #[doc = " @brief Retains shared attention cells and an immutable recurrent checkpoint owned by the cache.\n Recurrent memory requires token_count equal to the current session position."]
-    pub fn skippy_session_save_prefix(
-        session: *mut skippy_session,
-        cache_seq_id: i32,
-        token_count: u64,
-        out_error: *mut *mut skippy_error,
-    ) -> skippy_status;
-}
-unsafe extern "C" {
-    #[doc = " @brief Shares retained attention cells and restores a private mutable recurrent row.\n Token identity must match; recurrent prefixes require the exact saved boundary."]
-    pub fn skippy_session_restore_prefix(
-        session: *mut skippy_session,
-        cache_seq_id: i32,
-        token_ids: *const llama_token,
-        token_count: usize,
-        out_error: *mut *mut skippy_error,
-    ) -> skippy_status;
-}
-unsafe extern "C" {
-    #[doc = " @brief Exports a cache-owned attention page for cold offload without claiming or restoring an execution lane."]
-    pub fn skippy_session_export_resident_kv_page(
-        session: *mut skippy_session,
-        cache_seq_id: i32,
-        layer_start: i32,
-        layer_end: i32,
-        token_start: u64,
-        token_count: u64,
-        out_desc: *mut skippy_kv_page_desc,
-        output: *mut ::std::os::raw::c_void,
-        output_capacity: usize,
-        out_bytes: *mut usize,
-        out_error: *mut *mut skippy_error,
-    ) -> skippy_status;
-}
-unsafe extern "C" {
-    #[doc = " @brief Copies a cache-owned recurrent-only checkpoint for cold offload; a size query does not read tensors."]
-    pub fn skippy_session_export_resident_recurrent_state(
-        session: *mut skippy_session,
-        cache_seq_id: i32,
-        output: *mut ::std::os::raw::c_void,
-        output_capacity: usize,
-        out_bytes: *mut usize,
-        out_error: *mut *mut skippy_error,
-    ) -> skippy_status;
-}
-unsafe extern "C" {
-    #[doc = " @brief Reports cache-owned recurrent checkpoint and token identity bytes; shared attention cells remain in the native pool."]
-    pub fn skippy_session_resident_prefix_bytes(
-        session: *mut skippy_session,
-        cache_seq_id: i32,
-        out_bytes: *mut u64,
-        out_error: *mut *mut skippy_error,
-    ) -> skippy_status;
-}
-unsafe extern "C" {
-    #[doc = " @brief Drops a llama.cpp sequence from the session's cache."]
-    pub fn skippy_session_drop_sequence(
-        session: *mut skippy_session,
-        seq_id: i32,
         out_error: *mut *mut skippy_error,
     ) -> skippy_status;
 }

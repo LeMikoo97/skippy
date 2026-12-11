@@ -9,12 +9,12 @@
 //                       `skippy_sampling_config*` / `skippy_activation_desc*` views
 //                       for the duration of `verify_tokens_frame_sampled()` only
 //   VerifyFrameOutput   owns `predicted_tokens` and `output_payload` buffers
-//   All functions borrow `StagedSession`, `ResidentPrefixSession`, and `llama_context*`
-//   for the duration of the call only and retain no pointers.
+//   All functions borrow `StagedSession` and `llama_context*` for the duration of
+//   the call only and retain no pointers.
 //
 // Threading:
 //   Stateless wrappers; callers must serialise concurrent access to any shared
-//   `StagedSession`, `ResidentPrefixSession`, or `llama_context*`.
+//   `StagedSession` or `llama_context*`.
 
 #include "llama.h"
 #include "llama/resident_prefix.h"
@@ -61,29 +61,18 @@ struct VerifyFrameOutput {
 
 [[nodiscard]] std::expected<std::vector<Token>, StateFailure>
 verify_tokens(StagedSession& session, std::span<const Token> tokens) noexcept;
-[[nodiscard]] std::expected<std::vector<Token>, StateFailure>
-verify_tokens(ResidentPrefixSession& session, std::span<const Token> tokens) noexcept;
 
 [[nodiscard]] std::expected<VerifyFrameOutput, StateFailure>
 verify_tokens_frame_sampled(StagedSession& session, const VerifyFrameRequest& request) noexcept;
-[[nodiscard]] std::expected<VerifyFrameOutput, StateFailure>
-verify_tokens_frame_sampled(ResidentPrefixSession& session,
-                            const VerifyFrameRequest& request) noexcept;
 
 [[nodiscard]] std::expected<void, StateFailure> trim_session(StagedSession& session,
-                                                             SessionPosition target) noexcept;
-[[nodiscard]] std::expected<void, StateFailure> trim_session(ResidentPrefixSession& session,
                                                              SessionPosition target) noexcept;
 
 [[nodiscard]] std::expected<void, StateFailure>
 retire_verify_checkpoint(StagedSession& session, VerifyRetireSpec spec) noexcept;
-[[nodiscard]] std::expected<void, StateFailure>
-retire_verify_checkpoint(ResidentPrefixSession& session, VerifyRetireSpec spec) noexcept;
 
 [[nodiscard]] std::expected<VerifyRollbackCounters, StateFailure>
 verify_rollback_counts(const StagedSession& session) noexcept;
-[[nodiscard]] std::expected<VerifyRollbackCounters, StateFailure>
-verify_rollback_counts(const ResidentPrefixSession& session) noexcept;
 
 // NOLINTBEGIN(skippy-no-raw-pointer): borrowed non-owning llama_context handle for external decode lanes
 [[nodiscard]] std::expected<void, StateFailure>

@@ -7,6 +7,7 @@ fn serial_decode_accepts_explicit_phase_and_matching_position() {
     let mut session = StageSession {
         raw: ptr::null_mut(),
         model_raw: ptr::null(),
+        model: None,
         token_count: 4,
         borrowed_prefix_tokens: None,
         terminal_stage: true,
@@ -38,6 +39,7 @@ fn serial_decode_accepts_framed_origin_for_recurrent_downstream_stage() {
         let mut session = StageSession {
             raw: ptr::null_mut(),
             model_raw: ptr::null(),
+            model: None,
             token_count: 0,
             borrowed_prefix_tokens: None,
             terminal_stage: true,
@@ -79,6 +81,7 @@ fn serial_decode_rejects_invalid_decode_shapes() {
         let mut session = StageSession {
             raw: ptr::null_mut(),
             model_raw: ptr::null(),
+            model: None,
             token_count: session_tokens,
             borrowed_prefix_tokens: None,
             terminal_stage: true,
@@ -110,6 +113,7 @@ fn one_token_prefill_tail_is_explicitly_not_decode() {
     let mut session = StageSession {
         raw: ptr::null_mut(),
         model_raw: ptr::null(),
+        model: None,
         token_count: 4,
         borrowed_prefix_tokens: None,
         terminal_stage: true,
@@ -139,6 +143,7 @@ fn serial_iteration_omits_samples_for_intermediate_stages() {
     let mut session = StageSession {
         raw: ptr::null_mut(),
         model_raw: ptr::null(),
+        model: None,
         token_count: 4,
         borrowed_prefix_tokens: None,
         terminal_stage: false,
@@ -188,6 +193,7 @@ fn batch_session(terminal_stage: bool, batched_activation_exports: bool) -> Stag
     StageSession {
         raw: ptr::null_mut(),
         model_raw: ptr::null(),
+        model: None,
         token_count: 0,
         borrowed_prefix_tokens: None,
         terminal_stage,

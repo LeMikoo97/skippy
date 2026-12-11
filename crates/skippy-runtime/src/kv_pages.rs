@@ -1,7 +1,7 @@
-use crate::native_timing::{native_call, timed};
+use crate::native_timing::timed;
 use std::ptr;
 
-use anyhow::{Result, bail, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use skippy::{CacheGenRecordKind, CacheGenRecordV1};
 use skippy_cache::cachegen::archive::{
     CacheGenArchive, ComponentLayout, PageLayout, RecordKind, ValidatedArchive, ValueType,
@@ -524,38 +524,62 @@ impl StageSession {
         if let Some((desc, payload)) = page {
             desc.validate_payload(payload.len())?;
         }
-        let raw_desc = page.map(|(desc, _)| desc.as_raw());
-        let state = parts.state();
-        let view = skippy_ffi::CheckpointView {
-            page: raw_desc.as_ref().map_or(ptr::null(), ptr::from_ref),
-            page_payload: page.map_or(ptr::null(), |(_, payload)| payload.as_ptr().cast()),
-            page_payload_bytes: page.map_or(0, |(_, payload)| payload.len()),
-            recurrent: if state.is_empty() {
-                ptr::null()
-            } else {
-                state.as_ptr().cast()
-            },
-            recurrent_bytes: state.len(),
-            token_count,
-            tokens: if tokens.is_empty() {
-                ptr::null()
-            } else {
-                tokens.as_ptr()
-            },
+        let (ctx, seq_id) = self.borrowed_llama_context()?;
+        let session_pos = unsafe { skippy_ffi::skippy_session_position(self.raw) };
+        if session_pos != 0 {
+            bail!("a checkpoint is imported into a fresh session");
+        }
+        let native_desc = page.map(|(desc, _)| desc.as_skippy());
+        let native_page = match (&native_desc, page) {
+            (Some(desc), Some((_, payload))) => Some((desc, payload)),
+            _ => None,
         };
-        let mut error = ptr::null_mut();
-        // SAFETY: every pointer in the view borrows from `parts`, `raw_desc`
-        // or `tokens`, all of which outlive the call; native code copies them.
-        let status = unsafe { native_call!(skippy_import_checkpoint(self.raw, &view, &mut error)) };
-        if let Err(error) = ensure_ok(status, error) {
-            if !self.raw.is_null() {
-                let position = self.native_position();
-                sync_token_count_after_checkpoint_error(&mut self.token_count, position);
-                if self.token_count == 0 {
-                    self.clear_histories();
+        let state = parts.state();
+        let rollback = |session: &mut Self| {
+            if !session.raw.is_null() {
+                let _ = unsafe { skippy_ffi::skippy_session_reset(session.raw, ptr::null_mut()) };
+                let position = session.native_position();
+                sync_token_count_after_checkpoint_error(&mut session.token_count, position);
+                if session.token_count == 0 {
+                    session.clear_histories();
                 }
             }
-            return Err(error);
+        };
+        if let Err(error) = timed("borrowed_import_checkpoint", || unsafe {
+            skippy::borrowed_import_checkpoint(
+                ctx,
+                seq_id,
+                session_pos,
+                native_page,
+                state,
+                token_count,
+            )
+        }) {
+            rollback(self);
+            return Err(error.into());
+        }
+        let next_pos = i32::try_from(token_count).context("checkpoint token count exceeds i32")?;
+        let mut error = ptr::null_mut();
+        let pos_status =
+            unsafe { skippy_ffi::skippy_session_set_position(self.raw, next_pos, &mut error) };
+        if let Err(err) = ensure_ok(pos_status, error) {
+            rollback(self);
+            return Err(err);
+        }
+        if !tokens.is_empty() {
+            let mut hist_error = ptr::null_mut();
+            let hist_status = unsafe {
+                skippy_ffi::skippy_session_restore_token_history(
+                    self.raw,
+                    tokens.as_ptr(),
+                    tokens.len(),
+                    &mut hist_error,
+                )
+            };
+            if let Err(err) = ensure_ok(hist_status, hist_error) {
+                rollback(self);
+                return Err(err);
+            }
         }
         self.token_count = token_count;
         self.signal_history.clear();
@@ -595,7 +619,7 @@ fn apply_recurrent_import_error(kind: skippy::StateErrorKind, token_count: &mut 
 }
 
 /// Synchronize Rust's cached `token_count` with the native position after a
-/// failed `skippy_import_checkpoint` call: preserve an occupied session's
+/// failed `import_checkpoint` call: preserve an occupied session's
 /// untouched position, and reset to 0 when native rollback emptied the session.
 fn sync_token_count_after_checkpoint_error(token_count: &mut u64, native_position: Result<u64>) {
     if let Ok(position) = native_position {
@@ -765,6 +789,7 @@ mod tests {
         let mut session = crate::session::StageSession {
             raw: std::ptr::null_mut(),
             model_raw: std::ptr::null(),
+            model: None,
             token_count: 11,
             borrowed_prefix_tokens: None,
             terminal_stage: true,

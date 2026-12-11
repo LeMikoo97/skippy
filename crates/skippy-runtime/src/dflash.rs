@@ -1531,6 +1531,7 @@ impl StageSession {
         Self {
             raw: ptr::null_mut(),
             model_raw: ptr::null(),
+            model: None,
             token_count: 0,
             borrowed_prefix_tokens: None,
             terminal_stage: true,
@@ -1666,6 +1667,7 @@ mod tests {
         StageSession {
             raw: ptr::null_mut(),
             model_raw: ptr::null(),
+            model: None,
             token_count: 0,
             borrowed_prefix_tokens: None,
             terminal_stage: true,

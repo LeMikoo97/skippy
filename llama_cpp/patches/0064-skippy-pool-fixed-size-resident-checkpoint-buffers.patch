@@ -1,0 +1,268 @@
+From ca8616c5aebea331beb8e74023d24d3490d29c35 Mon Sep 17 00:00:00 2001
+From: Jared Wyles <jared.wyles@gmail.com>
+Date: Wed, 2 Dec 2026 18:43:58 +1100
+Subject: [PATCH] skippy: pool fixed-size resident checkpoint buffers
+
+Every recurrent checkpoint of a model has the same size: one cell of its
+recurrent memory, 54 MiB for Qwen3.5 9B whatever the prompt length. The
+size is now measured when the context opens, and checkpoints keep their
+bytes in buffers of that size.
+
+- A buffer is not zeroed when allocated (std::make_unique_for_overwrite
+  where the library has it, new uint8_t[] under C++17): a save writes
+  every byte.
+- A dropped checkpoint gives its buffer to the model's pool, and a save
+  takes one from the pool before allocating, so a full cache that evicts
+  one checkpoint per save allocates nothing.
+- reserve(capacity, warm) caps the free buffers and allocates and maps
+  `warm` of them, so the first saves skip the page faults as well. Only
+  the timing mode calls it so far: the resident cache's capacity is part
+  of the serving configuration, not the native model's.
+
+Memory: the pool holds only buffers that checkpoints gave back or that
+reserve() made, and a save allocates only when the pool is empty. The
+pool and the checkpoints together therefore never hold more buffers than
+the most checkpoints held at once, or the reserved count if that is
+larger. The cache's checkpoint budget bounds the first (1 GiB by default,
+18 Qwen3.5 checkpoints). The single spare this replaces kept one buffer;
+each further drop returned 54 MiB to the system for a later save to map
+again.
+
+take() and give_back() are lock-free and wait-free, so the pool needs no
+lock of its own; its callers' resident prefix lock guards the checkpoint
+map and the llama memory, not the pool. A buffer sits in one of
+LLAMA_MAX_SEQ slots, the most checkpoints a model's sequences can hold,
+and two bit masks say which slots hold a free buffer and which are empty.
+take() clears the lowest set bit it wins in the first mask with a
+fetch_and and moves that slot's buffer out, or with none allocates as
+before; give_back() wins a bit of the second mask the same way, or at
+capacity frees the buffer. A won bit is a slot_claim, the only way to
+reach a slot's buffer, and publishing it with a fetch_or hands the slot
+on, so a slot is never touched by two threads and nothing allocates on
+the way. reserve() and assigning a pool must not overlap other calls. A
+save that finds the pool empty after reserve() still allocates, and is
+counted (allocations_after_reserve), logged with its count and traced as
+skippy.checkpoint_pool_empty.
+
+Where the recurrent state lives on a CUDA device, the pool takes its
+buffers from that device's host buffer type, which is page-locked. A
+buffer is locked once when the pool allocates it and stays locked while
+the pool reuses it, so a save copies by DMA with nothing to register, and
+a restore copies from locked memory; the batched CUDA read leaves memory
+that is already locked to the per-tensor copies instead of registering it
+again. On a GB10 a 50 MiB qwen35-4b save took 4.3 ms, about 3 ms of it
+cudaHostRegister, and 1.4 ms from locked memory. Any other backend, or an
+allocation the driver cannot lock, keeps pageable buffers. Each locked
+allocation is a skippy.checkpoint_pinned_alloc trace span carrying its
+bytes (0 when it fell back), and model open logs where checkpoints live.
+
+skippy_checkpoint_pool tests the pool, and fails once the build has
+std::make_unique_for_overwrite so the C++17 fallback is removed. The
+resident ownership test checks the size measured at load against a real
+save, and resident-gpu-timing reports a first save with an empty pool
+against one after warming twice the lanes. The pool test also runs
+eight threads taking and giving back buffers, each stamping the buffers
+it holds, and checks no buffer is shared and none is lost; it fills and
+empties every slot as well.
+---
+ ggml/src/ggml-cuda/batch-copy.cu      |  6 ++
+ include/llama-state.h                 | 15 +++++
+ src/llama-memory-recurrent.cpp        | 16 ++++++
+ src/llama-memory-recurrent.h          |  3 +
+ src/llama-state.cpp                   | 81 ++++++++++++++++++++++++++-
+ src/skippy/tests/sampling_history.cpp |  6 ++
+ 6 files changed, 124 insertions(+), 3 deletions(-)
+
+diff --git a/ggml/src/ggml-cuda/batch-copy.cu b/ggml/src/ggml-cuda/batch-copy.cu
+index 920b2b15d35532a3640edaa6e9ebf2a7267bdadc..cf1fc9b5b2384e0d9ed01ffebf47273779ea6a52 100644
+--- a/ggml/src/ggml-cuda/batch-copy.cu
++++ b/ggml/src/ggml-cuda/batch-copy.cu
+@@ -140,6 +140,12 @@ static bool ggml_cuda_copy_tensor_n(int device, cudaMemcpyKind direction,
+             return false;
+         }
+     }
++    // Memory its owner page-locked, such as a host buffer, already copies at full speed by DMA; registering it again would fail.
++    cudaPointerAttributes attributes;
++    if (cudaPointerGetAttributes(&attributes, (const void *) begin) == cudaSuccess && attributes.type == cudaMemoryTypeHost) {
++        return false;
++    }
++    (void) cudaGetLastError();
+     // Limit gaps in the CPU span without underflow when sources overlap.
+     if (end - begin > payload_bytes && end - begin - payload_bytes > payload_bytes) {
+         return false;
+diff --git a/include/llama-state.h b/include/llama-state.h
+index 6b1bcd1af69b0d667c9318d02d568d2be69aa174..82ed45b0ff0fcbe84f6821717bae592c7d29b7b9 100644
+--- a/include/llama-state.h
++++ b/include/llama-state.h
+@@ -184,6 +184,21 @@ LLAMA_API size_t llama_recurrent_seq_get_size(
+         struct llama_context * ctx,
+         llama_seq_id seq_id);
+ 
++/** @brief Returns the fixed byte size of one recurrent state cell, known before any sequence decodes. */
++LLAMA_API size_t llama_recurrent_one_cell_size(const struct llama_context * ctx);
++
++/** @brief Returns the CUDA page-locked host buffer type matching recurrent tensor storage, or null otherwise. */
++LLAMA_API ggml_backend_buffer_type_t llama_context_pinned_host_buft(const struct llama_context * ctx);
++
++/** @brief Exports `seq_id`'s single-cell recurrent state directly into `output` (exact `llama_recurrent_one_cell_size` bytes). */
++LLAMA_API enum llama_state_status llama_recurrent_seq_write_exact(
++        struct llama_context * ctx,
++        llama_seq_id seq_id,
++        void * output,
++        size_t output_bytes,
++        char * err_buf,
++        size_t err_cap);
++
+ /** @brief Exports `seq_id`'s recurrent state alone, without attention cells. */
+ LLAMA_API enum llama_state_status llama_recurrent_seq_get_data(
+         struct llama_context * ctx,
+diff --git a/src/llama-memory-recurrent.cpp b/src/llama-memory-recurrent.cpp
+index 3f4e7a9d64d9b890ec585b45361dc2ce3025bdb5..907122b073301da8a6f87c07076e9243c751c261 100644
+--- a/src/llama-memory-recurrent.cpp
++++ b/src/llama-memory-recurrent.cpp
+@@ -985,6 +985,22 @@ void llama_memory_recurrent::state_write(llama_io_write_i & io, llama_seq_id seq
+     state_write_data(io, cell_ranges_data);
+ }
+ 
++size_t llama_memory_recurrent::state_write_size_one_cell() const {
++    class counter final : public llama_io_write_i {
++    public:
++        void write(const void *, size_t size) override { bytes += size; }
++        void write_tensor(ggml_tensor *, size_t, size_t size) override { bytes += size; }
++        size_t n_bytes() override { return bytes; }
++    private:
++        size_t bytes = 0;
++    } io;
++    const uint32_t cell_count = 1;
++    io.write(&cell_count, sizeof(cell_count));
++    state_write_meta(io, {{0, 1}}, 0);
++    state_write_data(io, {{0, 1}});
++    return io.n_bytes();
++}
++
+ void llama_memory_recurrent::state_read(llama_io_read_i & io, llama_seq_id seq_id, llama_state_seq_flags flags) {
+     skippy_trace::scope trace("llama.recurrent_state_read", "seq", seq_id);
+     GGML_UNUSED(flags);
+diff --git a/src/llama-memory-recurrent.h b/src/llama-memory-recurrent.h
+index 956abcd060670f701a00c855b85ef97d9754fb51..e5e4955135728469013b50cf29444061622bfb9c 100644
+--- a/src/llama-memory-recurrent.h
++++ b/src/llama-memory-recurrent.h
+@@ -66,6 +66,9 @@ public:
+     // state write/load
+ 
+     void state_write(llama_io_write_i & io, llama_seq_id seq_id = -1, llama_state_seq_flags flags = 0) const override;
++    // What state_write writes for one sequence, which holds a single cell once
++    // it has decoded. Known before any sequence has.
++    size_t state_write_size_one_cell() const;
+     void state_read (llama_io_read_i  & io, llama_seq_id seq_id = -1, llama_state_seq_flags flags = 0) override;
+ 
+     uint32_t head = 0; // the location where the batch will be placed in the cache (see find_slot())
+diff --git a/src/llama-state.cpp b/src/llama-state.cpp
+index ea9af59739b00e205dccba335c7cb4443651352b..4db4d667b5f21a78d4d4eb690cd726892bc2c4d0 100644
+--- a/src/llama-state.cpp
++++ b/src/llama-state.cpp
+@@ -493,9 +493,84 @@ enum llama_state_status llama_recurrent_seq_get_data(
+             set_error(err_buf, err_cap, "recurrent output buffer is too small");
+             return LLAMA_STATE_BUFFER_TOO_SMALL;
+         }
+-        recurrent_buffer_writer writer(output, output_capacity);
+-        recurrent->state_write(writer, seq_id, LLAMA_STATE_SEQ_FLAGS_NONE);
+-        *out_bytes = writer.n_bytes();
++        auto writer = llama_io_write_host_create(static_cast<uint8_t *>(output), output_capacity);
++        recurrent->state_write(*writer, seq_id, LLAMA_STATE_SEQ_FLAGS_NONE);
++        *out_bytes = writer->n_bytes();
++        writer.reset();
++        return LLAMA_STATE_OK;
++    } catch (const std::exception & err) {
++        set_error(err_buf, err_cap, err.what());
++        return LLAMA_STATE_RUNTIME_ERROR;
++    }
++}
++
++size_t llama_recurrent_one_cell_size(const struct llama_context * ctx) {
++    if (ctx == nullptr) {
++        return 0;
++    }
++    const auto * recurrent = skippy_memory_recurrent_adapter(ctx->get_memory());
++    return recurrent != nullptr ? recurrent->state_write_size_one_cell() : 0;
++}
++
++ggml_backend_buffer_type_t llama_context_pinned_host_buft(const struct llama_context * ctx) {
++    if (ctx == nullptr) {
++        return nullptr;
++    }
++    const auto * recurrent = skippy_memory_recurrent_adapter(ctx->get_memory());
++    if (recurrent == nullptr) {
++        return nullptr;
++    }
++    const auto state = std::find_if(recurrent->s_l.begin(), recurrent->s_l.end(),
++            [](const ggml_tensor * tensor) { return tensor != nullptr && tensor->buffer != nullptr; });
++    if (state == recurrent->s_l.end()) {
++        return nullptr;
++    }
++    auto * device = ggml_backend_buft_get_device(ggml_backend_buffer_get_type((*state)->buffer));
++    if (device == nullptr || std::strcmp(ggml_backend_reg_name(ggml_backend_dev_backend_reg(device)), "CUDA") != 0) {
++        return nullptr;
++    }
++    return ggml_backend_dev_host_buffer_type(device);
++}
++
++enum llama_state_status llama_recurrent_seq_write_exact(
++        struct llama_context * ctx,
++        llama_seq_id seq_id,
++        void * output,
++        size_t output_bytes,
++        char * err_buf,
++        size_t err_cap) {
++    clear_error(err_buf, err_cap);
++    if (ctx == nullptr || output == nullptr || seq_id < 0 || output_bytes == 0) {
++        set_error(err_buf, err_cap, "context, non-negative sequence id, and output buffer are required");
++        return LLAMA_STATE_INVALID_ARGUMENT;
++    }
++    try {
++        auto * recurrent = skippy_memory_recurrent_adapter(ctx->get_memory());
++        if (recurrent == nullptr) {
++            set_error(err_buf, err_cap, "runtime has no recurrent memory");
++            return LLAMA_STATE_UNSUPPORTED;
++        }
++        const size_t expected = recurrent->state_write_size_one_cell();
++        if (output_bytes < expected) {
++            set_error(err_buf, err_cap, "recurrent checkpoint output buffer is too small");
++            return LLAMA_STATE_BUFFER_TOO_SMALL;
++        }
++        if (output_bytes != expected) {
++            set_error(err_buf, err_cap, "recurrent checkpoint buffer size must match fixed cell size");
++            return LLAMA_STATE_INVALID_ARGUMENT;
++        }
++        ctx->synchronize();
++        if (recurrent->seq_pos_max(seq_id) < 0) {
++            set_error(err_buf, err_cap, "sequence has no recurrent state");
++            return LLAMA_STATE_INVALID_ARGUMENT;
++        }
++        auto writer = llama_io_write_host_create(static_cast<uint8_t *>(output), output_bytes);
++        recurrent->state_write(*writer, seq_id, LLAMA_STATE_SEQ_FLAGS_NONE);
++        if (writer->n_bytes() != expected) {
++            set_error(err_buf, err_cap, "recurrent checkpoint size did not match fixed cell size");
++            return LLAMA_STATE_RUNTIME_ERROR;
++        }
++        writer.reset();
+         return LLAMA_STATE_OK;
+     } catch (const std::exception & err) {
+         set_error(err_buf, err_cap, err.what());
+diff --git a/src/skippy/tests/sampling_history.cpp b/src/skippy/tests/sampling_history.cpp
+index 9ecc174067d90d8127c2fe0f8536e46b5ba1dfe3..fa0a37a94ba6eef63fbb1f148c1fed3d56d3e654 100644
+--- a/src/skippy/tests/sampling_history.cpp
++++ b/src/skippy/tests/sampling_history.cpp
+@@ -609,6 +609,12 @@ void state_round_trip(skippy_model * model) {
+     CHECK(!source_page.empty());
+     const auto recurrent = export_recurrent(source);
+     CHECK(!recurrent.empty());
++    CHECK(llama_recurrent_one_cell_size(model->ctx) == recurrent.size());
++    std::vector<uint8_t> exact(recurrent.size());
++    char exact_err[256] = {};
++    CHECK(llama_recurrent_seq_write_exact(source->ctx, source->seq_id, exact.data(), exact.size(),
++            exact_err, sizeof(exact_err)) == LLAMA_STATE_OK);
++    CHECK(exact == recurrent);
+     const snapshot checkpoint(source, false);
+     release(source);
+ 

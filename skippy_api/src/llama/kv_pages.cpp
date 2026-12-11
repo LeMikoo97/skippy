@@ -667,37 +667,82 @@ import_cachegen_kv_page_raw(skippy_session* session, const skippy_kv_page_desc& 
     }
 }
 
+[[nodiscard]] constexpr std::string_view describe_checkpoint_parts(bool has_page,
+                                                                   bool has_recurrent) noexcept {
+    if (has_page && has_recurrent) {
+        return "KV page + recurrent state";
+    }
+    if (has_page) {
+        return "KV page";
+    }
+    if (has_recurrent) {
+        return "recurrent state";
+    }
+    return "none";
+}
+
 [[nodiscard]] std::expected<void, StateFailure>
 import_checkpoint_raw(skippy_session* session, const CheckpointImportSpec& spec) noexcept {
-    if (session == nullptr) {
+    auto target = session_context_and_seq(session);
+    if (!target) {
+        return std::unexpected(std::move(target).error());
+    }
+    const auto session_pos = SessionPosition::make(skippy_session_position(session));
+    if (!session_pos.has_value()) {
         return fail_with(StateErrorCode::InvalidArgument, "an active session is required");
     }
     if (!spec.tokens.empty() && spec.tokens.size() != spec.token_count) {
         return fail_with(StateErrorCode::InvalidArgument,
                          "checkpoint token history length must match token_count when provided");
     }
-    try {
-        const TokenScratch native_tokens{spec.tokens};
-        const skippy_checkpoint_view view{
-            .page = spec.page,
-            .page_payload = spec.page_payload.empty() ? nullptr : spec.page_payload.data(),
-            .page_payload_bytes = spec.page_payload.size(),
-            .recurrent = spec.recurrent_state.empty() ? nullptr : spec.recurrent_state.data(),
-            .recurrent_bytes = spec.recurrent_state.size(),
-            .token_count = spec.token_count,
-            .tokens = native_tokens.view().empty() ? nullptr : native_tokens.view().data(),
-        };
-        ErrorSlot error;
-        const skippy_status status = skippy_import_checkpoint(session, &view, &error.raw);
-        if (status != SKIPPY_STATUS_OK) {
-            return make_failure(status, error);
+    const std::optional<llama_kv_page_desc> llama_page =
+        spec.page != nullptr ? std::optional<llama_kv_page_desc>{to_llama_desc(*spec.page)}
+                             : std::nullopt;
+    const BorrowedCheckpointImportSpec borrowed_spec{
+        .page = llama_page.has_value() ? &(*llama_page) : nullptr,
+        .page_payload = spec.page_payload,
+        .recurrent_state = spec.recurrent_state,
+        .token_count = spec.token_count,
+    };
+    auto imported =
+        borrowed_import_checkpoint(target->first, target->second, *session_pos, borrowed_spec);
+    if (!imported) {
+        if (*session_pos == SessionPosition::zero()) {
+            (void)skippy_session_reset(session, nullptr);
         }
-        return {};
-    } catch (const std::bad_alloc&) {
-        return std::unexpected(StateFailure{.code = StateErrorCode::OutOfMemory, .message = {}});
-    } catch (...) {
-        return std::unexpected(StateFailure{.code = StateErrorCode::RuntimeError, .message = {}});
+        return std::unexpected(std::move(imported).error());
     }
+    const auto token_count_i32 = skippy::narrow<std::int32_t>(spec.token_count);
+    if (!token_count_i32.has_value()) {
+        (void)skippy_session_reset(session, nullptr);
+        return fail_with(StateErrorCode::InvalidArgument,
+                         "checkpoint token_count exceeds supported range");
+    }
+    if (auto pos_res = update_session_position(session, *token_count_i32); !pos_res) {
+        (void)skippy_session_reset(session, nullptr);
+        return std::unexpected(std::move(pos_res).error());
+    }
+    if (!spec.tokens.empty()) {
+        try {
+            const TokenScratch native_tokens{spec.tokens};
+            ErrorSlot error;
+            const skippy_status status = skippy_session_restore_token_history(
+                session, native_tokens.view().data(), native_tokens.view().size(), &error.raw);
+            if (status != SKIPPY_STATUS_OK) {
+                (void)skippy_session_reset(session, nullptr);
+                return make_failure(status, error);
+            }
+        } catch (const std::bad_alloc&) {
+            (void)skippy_session_reset(session, nullptr);
+            return std::unexpected(
+                StateFailure{.code = StateErrorCode::OutOfMemory, .message = {}});
+        } catch (...) {
+            (void)skippy_session_reset(session, nullptr);
+            return std::unexpected(
+                StateFailure{.code = StateErrorCode::RuntimeError, .message = {}});
+        }
+    }
+    return {};
 }
 
 // NOLINTEND(skippy-no-raw-pointer)
@@ -709,17 +754,7 @@ std::expected<std::vector<std::byte>, StateFailure> export_state(StagedSession& 
     return export_state_raw(session.native(), range, false);
 }
 
-std::expected<std::vector<std::byte>, StateFailure> export_state(ResidentPrefixSession& session,
-                                                                 StateRangeSpec range) noexcept {
-    return export_state_raw(session.native(), range, false);
-}
-
 std::expected<void, StateFailure> import_state(StagedSession& session, StateRangeSpec range,
-                                               std::span<const std::byte> payload) noexcept {
-    return import_state_raw(session.native(), range, payload, false);
-}
-
-std::expected<void, StateFailure> import_state(ResidentPrefixSession& session, StateRangeSpec range,
                                                std::span<const std::byte> payload) noexcept {
     return import_state_raw(session.native(), range, payload, false);
 }
@@ -729,18 +764,7 @@ export_full_state(StagedSession& session, StateRangeSpec range) noexcept {
     return export_state_raw(session.native(), range, true);
 }
 
-std::expected<std::vector<std::byte>, StateFailure>
-export_full_state(ResidentPrefixSession& session, StateRangeSpec range) noexcept {
-    return export_state_raw(session.native(), range, true);
-}
-
 std::expected<void, StateFailure> import_full_state(StagedSession& session, StateRangeSpec range,
-                                                    std::span<const std::byte> payload) noexcept {
-    return import_state_raw(session.native(), range, payload, true);
-}
-
-std::expected<void, StateFailure> import_full_state(ResidentPrefixSession& session,
-                                                    StateRangeSpec range,
                                                     std::span<const std::byte> payload) noexcept {
     return import_state_raw(session.native(), range, payload, true);
 }
@@ -750,28 +774,12 @@ export_recurrent_state(StagedSession& session) noexcept {
     return export_recurrent_state_raw(session.native());
 }
 
-std::expected<std::vector<std::byte>, StateFailure>
-export_recurrent_state(ResidentPrefixSession& session) noexcept {
-    return export_recurrent_state_raw(session.native());
-}
-
 std::expected<void, StateFailure>
 import_recurrent_state(StagedSession& session, std::span<const std::byte> payload) noexcept {
     return import_recurrent_state_raw(session.native(), payload);
 }
 
-std::expected<void, StateFailure>
-import_recurrent_state(ResidentPrefixSession& session,
-                       std::span<const std::byte> payload) noexcept {
-    return import_recurrent_state_raw(session.native(), payload);
-}
-
 std::expected<KvPageExport, StateFailure> export_kv_page(StagedSession& session,
-                                                         const KvPageQuerySpec& query) noexcept {
-    return export_kv_page_raw(session.native(), query);
-}
-
-std::expected<KvPageExport, StateFailure> export_kv_page(ResidentPrefixSession& session,
                                                          const KvPageQuerySpec& query) noexcept {
     return export_kv_page_raw(session.native(), query);
 }
@@ -796,30 +804,13 @@ std::expected<void, StateFailure> import_kv_page(StagedSession& session,
     return import_kv_page_raw(session.native(), desc, payload);
 }
 
-std::expected<void, StateFailure> import_kv_page(ResidentPrefixSession& session,
-                                                 const skippy_kv_page_desc& desc,
-                                                 std::span<const std::byte> payload) noexcept {
-    return import_kv_page_raw(session.native(), desc, payload);
-}
-
 std::expected<void, StateFailure>
 import_cachegen_kv_page(StagedSession& session, const skippy_kv_page_desc& desc,
                         std::span<const skippy_cachegen_record_v1> records) noexcept {
     return import_cachegen_kv_page_raw(session.native(), desc, records);
 }
 
-std::expected<void, StateFailure>
-import_cachegen_kv_page(ResidentPrefixSession& session, const skippy_kv_page_desc& desc,
-                        std::span<const skippy_cachegen_record_v1> records) noexcept {
-    return import_cachegen_kv_page_raw(session.native(), desc, records);
-}
-
 std::expected<void, StateFailure> import_checkpoint(StagedSession& session,
-                                                    const CheckpointImportSpec& spec) noexcept {
-    return import_checkpoint_raw(session.native(), spec);
-}
-
-std::expected<void, StateFailure> import_checkpoint(ResidentPrefixSession& session,
                                                     const CheckpointImportSpec& spec) noexcept {
     return import_checkpoint_raw(session.native(), spec);
 }
@@ -1117,6 +1108,99 @@ borrowed_import_cachegen_kv_page(llama_context* ctx, SequenceId seq_id,
     } catch (...) {
         return std::unexpected(StateFailure{.code = StateErrorCode::RuntimeError, .message = {}});
     }
+}
+
+[[nodiscard]] std::expected<void, StateFailure>
+validate_checkpoint_import_spec(const llama_context* ctx, SessionPosition session_position,
+                                const BorrowedCheckpointImportSpec& spec) noexcept {
+    if (spec.page != nullptr && spec.page_payload.empty()) {
+        return fail_with(StateErrorCode::InvalidArgument,
+                         "checkpoint KV page payload must be non-empty");
+    }
+    if (spec.page == nullptr && !spec.page_payload.empty()) {
+        return fail_with(StateErrorCode::InvalidArgument,
+                         "a checkpoint KV page descriptor is required for KV page payload");
+    }
+    auto needed = context_checkpoint_parts(ctx);
+    if (!needed) {
+        return std::unexpected(std::move(needed).error());
+    }
+    if (needed->raw_bits() == 0U) {
+        return fail_with(StateErrorCode::Unsupported, "only full state checkpoints this stage");
+    }
+    const bool has_page = spec.page != nullptr;
+    const bool has_recurrent = !spec.recurrent_state.empty();
+    if (has_page != needed->needs_kv_page() || has_recurrent != needed->needs_recurrent()) {
+        try {
+            std::string message = "this stage is checkpointed by ";
+            message.append(
+                describe_checkpoint_parts(needed->needs_kv_page(), needed->needs_recurrent()));
+            message.append(", but the checkpoint carries ");
+            message.append(describe_checkpoint_parts(has_page, has_recurrent));
+            return std::unexpected(StateFailure{
+                .code = StateErrorCode::InvalidArgument,
+                .message = std::move(message),
+            });
+        } catch (const std::bad_alloc&) {
+            return std::unexpected(
+                StateFailure{.code = StateErrorCode::OutOfMemory, .message = {}});
+        } catch (...) {
+            return std::unexpected(
+                StateFailure{.code = StateErrorCode::RuntimeError, .message = {}});
+        }
+    }
+    if (session_position != SessionPosition::zero()) {
+        return fail_with(StateErrorCode::InvalidArgument,
+                         "a checkpoint is imported into a fresh session");
+    }
+    if (!skippy::narrow<std::int32_t>(spec.token_count).has_value()) {
+        return fail_with(StateErrorCode::InvalidArgument,
+                         "checkpoint token_count exceeds supported range");
+    }
+    if (spec.page != nullptr &&
+        (spec.page->token_start > spec.token_count ||
+         spec.page->token_count != spec.token_count - spec.page->token_start)) {
+        return fail_with(StateErrorCode::InvalidArgument,
+                         "the checkpoint's KV page must end at its position");
+    }
+    return {};
+}
+
+std::expected<void, StateFailure>
+borrowed_import_checkpoint(llama_context* ctx, SequenceId seq_id, SessionPosition session_position,
+                           const BorrowedCheckpointImportSpec& spec) noexcept {
+    if (ctx == nullptr) {
+        return fail_with(StateErrorCode::InvalidArgument, "llama context is required");
+    }
+    const std::int32_t raw_seq = std::to_underlying(seq_id);
+    if (raw_seq < 0) {
+        return fail_with(StateErrorCode::InvalidArgument, "sequence id must be non-negative");
+    }
+    if (auto valid = validate_checkpoint_import_spec(ctx, session_position, spec); !valid) {
+        return std::unexpected(std::move(valid).error());
+    }
+
+    // Apply attention KV page BEFORE recurrent state because llama_recurrent_seq_set_data
+    // asserts attention seq_pos_max matches recurrent seq_pos_max on hybrid models.
+    if (spec.page != nullptr) {
+        auto page_res =
+            borrowed_import_kv_page(ctx, seq_id, session_position, *spec.page, spec.page_payload);
+        if (!page_res) {
+            (void)llama_attention_seq_rm(ctx, raw_seq, -1, -1);
+            return std::unexpected(std::move(page_res).error());
+        }
+    }
+    if (!spec.recurrent_state.empty()) {
+        auto rec_res = borrowed_import_recurrent_state(ctx, seq_id, spec.recurrent_state);
+        if (!rec_res) {
+            if (spec.page != nullptr) {
+                (void)llama_attention_seq_rm(ctx, raw_seq, -1, -1);
+            }
+            (void)llama_recurrent_seq_rm(ctx, raw_seq, -1, -1);
+            return std::unexpected(std::move(rec_res).error());
+        }
+    }
+    return {};
 }
 
 std::expected<std::vector<std::byte>, StateFailure>

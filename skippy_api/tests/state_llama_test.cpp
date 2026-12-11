@@ -23,12 +23,13 @@ namespace {
 using skippy::SequenceId;
 using skippy::SessionPosition;
 using skippy::Token;
+using skippy::llama::BorrowedCheckpointImportSpec;
 using skippy::llama::CheckpointImportSpec;
 using skippy::llama::GgmlPinnedBuffer;
 using skippy::llama::KvPageQuerySpec;
 using skippy::llama::ResidentCacheSeqId;
+using skippy::llama::ResidentPrefixCache;
 using skippy::llama::ResidentPrefixLength;
-using skippy::llama::ResidentPrefixSession;
 using skippy::llama::StagedModel;
 using skippy::llama::StagedSession;
 using skippy::llama::StateErrorCode;
@@ -42,10 +43,10 @@ static_assert(!std::is_copy_constructible_v<GgmlPinnedBuffer>);
 static_assert(std::is_nothrow_move_constructible_v<GgmlPinnedBuffer>);
 static_assert(std::is_nothrow_move_assignable_v<GgmlPinnedBuffer>);
 static_assert(std::is_nothrow_destructible_v<GgmlPinnedBuffer>);
-static_assert(!std::is_copy_constructible_v<ResidentPrefixSession>);
-static_assert(std::is_nothrow_move_constructible_v<ResidentPrefixSession>);
-static_assert(std::is_nothrow_move_assignable_v<ResidentPrefixSession>);
-static_assert(std::is_nothrow_destructible_v<ResidentPrefixSession>);
+static_assert(!std::is_copy_constructible_v<ResidentPrefixCache>);
+static_assert(std::is_nothrow_move_constructible_v<ResidentPrefixCache>);
+static_assert(std::is_nothrow_move_assignable_v<ResidentPrefixCache>);
+static_assert(std::is_nothrow_destructible_v<ResidentPrefixCache>);
 
 template <typename T>
 concept BytesFromLvalue = requires(T& buf) { buf.bytes(); };
@@ -188,49 +189,19 @@ TEST(StateLlamaTest, ResidentPrefixWrappersRejectEmptyModelsAndSessions) {
     ASSERT_TRUE(seq_id.has_value());
     ASSERT_TRUE(prefix_len.has_value());
 
-    const std::array<Token, 2> tokens{Token{1}, Token{2}};
-    expect_invalid(skippy::llama::reserve_resident_checkpoints(empty_model, 4096));
-    expect_invalid(
-        skippy::llama::create_session_from_resident_prefix(empty_model, *seq_id, tokens));
-
     StagedSession empty_session;
-    ResidentPrefixSession empty_resident_session;
-    EXPECT_FALSE(static_cast<bool>(empty_resident_session));
-    EXPECT_EQ(empty_resident_session.native(), nullptr);
-    EXPECT_EQ(empty_resident_session.batch_width(), 0U);
-    expect_invalid(empty_resident_session.reset());
+    EXPECT_EQ(skippy::llama::memory_used_cells(empty_session).error().code,
+              StateErrorCode::InvalidArgument);
 
-    const KvPageQuerySpec query{.layers = StateRangeSpec{.layer_start = 0, .layer_end = 1},
-                                .token_start = 0,
-                                .token_count = 2};
-    skippy_kv_page_desc out_desc{};
-    std::array<std::byte, 32> scratch{};
-
-    expect_invalid(skippy::llama::save_resident_prefix(empty_session, *seq_id, *prefix_len));
-    expect_invalid(skippy::llama::restore_resident_prefix(empty_session, *seq_id, tokens));
-    expect_invalid(skippy::llama::export_resident_kv_page(empty_session, *seq_id, query));
-    expect_invalid(skippy::llama::export_resident_kv_page_into(empty_session, *seq_id, query,
-                                                               out_desc, scratch));
-    expect_invalid(skippy::llama::export_resident_recurrent_state(empty_session, *seq_id));
-    expect_invalid(
-        skippy::llama::export_resident_recurrent_state_into(empty_session, *seq_id, scratch));
-    expect_invalid(skippy::llama::resident_prefix_bytes(empty_session, *seq_id));
-    expect_invalid(skippy::llama::memory_used_cells(empty_session));
-    expect_invalid(skippy::llama::drop_resident_sequence(empty_session, *seq_id));
-
-    expect_invalid(
-        skippy::llama::save_resident_prefix(empty_resident_session, *seq_id, *prefix_len));
-    expect_invalid(skippy::llama::restore_resident_prefix(empty_resident_session, *seq_id, tokens));
-    expect_invalid(skippy::llama::export_resident_kv_page(empty_resident_session, *seq_id, query));
-    expect_invalid(skippy::llama::export_resident_recurrent_state(empty_resident_session, *seq_id));
-    expect_invalid(skippy::llama::resident_prefix_bytes(empty_resident_session, *seq_id));
-    expect_invalid(skippy::llama::memory_used_cells(empty_resident_session));
-    expect_invalid(skippy::llama::drop_resident_sequence(empty_resident_session, *seq_id));
+    alignas(64) std::array<std::byte, 64> dummy_storage{};
+    auto* fake_ctx = reinterpret_cast<llama_context*>(dummy_storage.data());
+    expect_invalid(ResidentPrefixCache::create(nullptr, 1));
+    expect_invalid(ResidentPrefixCache::create(fake_ctx, 0));
+    expect_invalid(ResidentPrefixCache::create(fake_ctx, 129));
 }
 
 TEST(StateLlamaTest, KvPagesAndSequenceStateRejectInvalidSessionsAndBorrowedArgs) {
     StagedSession empty_session;
-    ResidentPrefixSession empty_resident_session;
     const StateRangeSpec range{.layer_start = 0, .layer_end = 1};
     const KvPageQuerySpec query{.layers = range, .token_start = 0, .token_count = 2};
     const skippy_kv_page_desc page_desc{};
@@ -250,9 +221,6 @@ TEST(StateLlamaTest, KvPagesAndSequenceStateRejectInvalidSessionsAndBorrowedArgs
     expect_invalid(skippy::llama::import_kv_page(empty_session, page_desc, payload));
     expect_invalid(skippy::llama::import_cachegen_kv_page(empty_session, page_desc, records));
     expect_invalid(skippy::llama::import_checkpoint(empty_session, checkpoint));
-
-    expect_invalid(skippy::llama::export_state(empty_resident_session, range));
-    expect_invalid(skippy::llama::import_checkpoint(empty_resident_session, checkpoint));
 
     alignas(64) std::array<std::byte, 64> dummy_storage{};
     auto* fake_ctx = reinterpret_cast<llama_context*>(dummy_storage.data());
@@ -341,11 +309,21 @@ TEST(StateLlamaTest, KvPagesAndSequenceStateRejectInvalidSessionsAndBorrowedArgs
                                                                    fresh_pos, llama_page_desc, {}));
     expect_invalid(skippy::llama::borrowed_import_cachegen_kv_page(
         fake_ctx, SequenceId{0}, *non_fresh_pos, llama_page_desc, llama_records));
+
+    expect_invalid(skippy::llama::borrowed_import_checkpoint(nullptr, SequenceId{0}, fresh_pos,
+                                                             BorrowedCheckpointImportSpec{}));
+    expect_invalid(skippy::llama::borrowed_import_checkpoint(fake_ctx, SequenceId{-1}, fresh_pos,
+                                                             BorrowedCheckpointImportSpec{}));
+    expect_invalid(skippy::llama::borrowed_import_checkpoint(
+        fake_ctx, SequenceId{0}, fresh_pos,
+        BorrowedCheckpointImportSpec{.page = &llama_page_desc, .page_payload = {}}));
+    expect_invalid(skippy::llama::borrowed_import_checkpoint(
+        fake_ctx, SequenceId{0}, fresh_pos,
+        BorrowedCheckpointImportSpec{.page = nullptr, .page_payload = payload}));
 }
 
 TEST(StateLlamaTest, VerifyWindowRejectsInvalidSessionsAndBorrowedArgs) {
     StagedSession empty_session;
-    ResidentPrefixSession empty_resident_session;
     const std::array<Token, 2> tokens{Token{1}, Token{2}};
     const VerifyFrameRequest request{.tokens = tokens};
     const auto pos = SessionPosition::make(1);
@@ -357,12 +335,6 @@ TEST(StateLlamaTest, VerifyWindowRejectsInvalidSessionsAndBorrowedArgs) {
     expect_invalid(skippy::llama::trim_session(empty_session, *pos));
     expect_invalid(skippy::llama::retire_verify_checkpoint(empty_session, retire));
     expect_invalid(skippy::llama::verify_rollback_counts(empty_session));
-
-    expect_invalid(skippy::llama::verify_tokens(empty_resident_session, tokens));
-    expect_invalid(skippy::llama::verify_tokens_frame_sampled(empty_resident_session, request));
-    expect_invalid(skippy::llama::trim_session(empty_resident_session, *pos));
-    expect_invalid(skippy::llama::retire_verify_checkpoint(empty_resident_session, retire));
-    expect_invalid(skippy::llama::verify_rollback_counts(empty_resident_session));
 
     alignas(64) std::array<std::byte, 64> dummy_storage{};
     auto* fake_ctx = reinterpret_cast<llama_context*>(dummy_storage.data());

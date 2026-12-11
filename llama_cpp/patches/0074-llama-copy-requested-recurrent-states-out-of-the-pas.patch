@@ -1,4 +1,4 @@
-From db51e829467d79782a0e1192d44f6657369edc21 Mon Sep 17 00:00:00 2001
+From 410175b3e5e1ab057ba83fac64f32c1cf1ca21ac Mon Sep 17 00:00:00 2001
 From: Skippy contributors <ci@skippy.local>
 Date: Sat, 28 Nov 2026 21:22:21 +1100
 Subject: [PATCH] llama: copy requested recurrent states out of the pass that
@@ -48,12 +48,12 @@ is, so ctest finds it.
  create mode 100644 src/skippy/tests/rs_snapshots.cpp
 
 diff --git a/src/CMakeLists.txt b/src/CMakeLists.txt
-index f1040f4037419cbfda0ba06ef9b68f66c158fa52..40386755b67dddc3c825f6b861ba3fd9b387f2fe 100644
+index 185d1dbe659218ad3231583f7e95c4b616016a6e..5d652e6336619655887173e0241cb51bc848506f 100644
 --- a/src/CMakeLists.txt
 +++ b/src/CMakeLists.txt
-@@ -478,6 +478,19 @@ if (LLAMA_STAGE_BUILD_TESTS)
-         FIXTURES_REQUIRED skippy-noalloc-qwen35-fixture ENVIRONMENT "SKIPPY_RS_SEQ=")
-     set_property(TEST skippy_recurrent_retention_gemma skippy_recurrent_retention_qwen35 PROPERTY RESOURCE_LOCK skippy_recurrent_retention)
+@@ -481,6 +481,19 @@ if (LLAMA_STAGE_BUILD_TESTS)
+         FIXTURES_REQUIRED skippy-noalloc-qwen35-fixture ENVIRONMENT "SKIPPY_RS_SEQ=;SKIPPY_RESIDENT_CELLS=1")
+     set_property(TEST skippy_recurrent_retention_gemma skippy_recurrent_retention_qwen35 skippy_recurrent_retention_qwen35_resident_cells PROPERTY RESOURCE_LOCK skippy_recurrent_retention)
  
 +    add_executable(skippy-rs-snapshots skippy/tests/rs_snapshots.cpp)
 +    target_include_directories(skippy-rs-snapshots PRIVATE .)
@@ -70,7 +70,7 @@ index f1040f4037419cbfda0ba06ef9b68f66c158fa52..40386755b67dddc3c825f6b861ba3fd9
 +
      add_executable(skippy-sampling-history
          skippy/tests/sampling_history.cpp
-         skippy/tests/resident_checkpoint_gpu.cpp
+         skippy/tests/resident_checkpoint_writer.cpp)
 diff --git a/src/llama-graph.cpp b/src/llama-graph.cpp
 index 79b788ee16e7261b662cc65c87f1f74065df0613..7a3df2f809343dae06d5f64764c6ba6afe004bcc 100644
 --- a/src/llama-graph.cpp
@@ -759,6 +759,3 @@ index 0000000000000000000000000000000000000000..db6a320967cadd188bded69a5ff81457
 +    CHECK(at_end <= TOLERANCE);
 +    return 0;
 +}
--- 
-2.54.0 (Apple Git-157)
-

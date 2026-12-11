@@ -277,28 +277,12 @@ verify_tokens(StagedSession& session, std::span<const Token> tokens) noexcept {
     return verify_tokens_raw(session.native(), tokens);
 }
 
-std::expected<std::vector<Token>, StateFailure>
-verify_tokens(ResidentPrefixSession& session, std::span<const Token> tokens) noexcept {
-    return verify_tokens_raw(session.native(), tokens);
-}
-
 std::expected<VerifyFrameOutput, StateFailure>
 verify_tokens_frame_sampled(StagedSession& session, const VerifyFrameRequest& request) noexcept {
     return verify_tokens_frame_sampled_raw(session.native(), request);
 }
 
-std::expected<VerifyFrameOutput, StateFailure>
-verify_tokens_frame_sampled(ResidentPrefixSession& session,
-                            const VerifyFrameRequest& request) noexcept {
-    return verify_tokens_frame_sampled_raw(session.native(), request);
-}
-
 std::expected<void, StateFailure> trim_session(StagedSession& session,
-                                               SessionPosition target) noexcept {
-    return trim_session_raw(session.native(), target);
-}
-
-std::expected<void, StateFailure> trim_session(ResidentPrefixSession& session,
                                                SessionPosition target) noexcept {
     return trim_session_raw(session.native(), target);
 }
@@ -308,18 +292,8 @@ std::expected<void, StateFailure> retire_verify_checkpoint(StagedSession& sessio
     return retire_verify_checkpoint_raw(session.native(), spec);
 }
 
-std::expected<void, StateFailure> retire_verify_checkpoint(ResidentPrefixSession& session,
-                                                           VerifyRetireSpec spec) noexcept {
-    return retire_verify_checkpoint_raw(session.native(), spec);
-}
-
 std::expected<VerifyRollbackCounters, StateFailure>
 verify_rollback_counts(const StagedSession& session) noexcept {
-    return verify_rollback_counts_raw(session.native());
-}
-
-std::expected<VerifyRollbackCounters, StateFailure>
-verify_rollback_counts(const ResidentPrefixSession& session) noexcept {
     return verify_rollback_counts_raw(session.native());
 }
 

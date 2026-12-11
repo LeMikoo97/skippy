@@ -1,4 +1,4 @@
-From 04accd5491348a03f5f47ef5f88ab8523402129b Mon Sep 17 00:00:00 2001
+From d9d155c9f56b07615fae58a344ecc16b7349e4e7 Mon Sep 17 00:00:00 2001
 From: Jared Wyles <jared.wyles@gmail.com>
 Date: Tue, 10 Nov 2026 21:05:00 +1100
 Subject: [PATCH] skippy: open models without rollback snapshots unless a plan
@@ -38,15 +38,14 @@ Claude-Session: https://claude.ai/code/session_01QA3dWey3RBtBgDz1Tery9Y
  src/CMakeLists.txt                           |  27 ++
  src/skippy/execution-single.cpp              |  11 +
  src/skippy/model_loading.cpp                 |  14 +-
- src/skippy/tests/backend_sample_capacity.cpp | 251 ++++++++++++++
- src/skippy/tests/recurrent_retention.cpp     | 339 +++++++++++++++++++
- src/skippy/tests/resident_checkpoint_gpu.cpp |  39 +--
- 7 files changed, 659 insertions(+), 26 deletions(-)
+ src/skippy/tests/backend_sample_capacity.cpp | 251 +++++++++++++
+ src/skippy/tests/recurrent_retention.cpp     | 353 +++++++++++++++++++
+ 6 files changed, 655 insertions(+), 5 deletions(-)
  create mode 100644 src/skippy/tests/backend_sample_capacity.cpp
  create mode 100644 src/skippy/tests/recurrent_retention.cpp
 
 diff --git a/include/skippy/runtime.h b/include/skippy/runtime.h
-index 46c92df83ab0ebaacdb22a56ae6626f6cb74f75e..28ce104d6fefc4244967ef9d95d39ca63cdf8f4c 100644
+index 5791f67c22ac422cfc22b3b59dc57bf2630760e3..efe4a0c3d7e5116634d03d910f2e5ed28877f503 100644
 --- a/include/skippy/runtime.h
 +++ b/include/skippy/runtime.h
 @@ -250,11 +250,11 @@ struct skippy_runtime_config {
@@ -64,10 +63,10 @@ index 46c92df83ab0ebaacdb22a56ae6626f6cb74f75e..28ce104d6fefc4244967ef9d95d39ca6
  
  /** @brief Sentinel for `skippy_runtime_config` tri-state fields: keep the derived default. */
 diff --git a/src/CMakeLists.txt b/src/CMakeLists.txt
-index 22ec5dec509e02ba658151dd93af76228d44d500..4515935f3c41390f52c411336edf3eb45631c97a 100644
+index 617634d69918568e762489cc0797e7abd53f32e8..f187e643300b215609e9554d0a6d5bec2391bba1 100644
 --- a/src/CMakeLists.txt
 +++ b/src/CMakeLists.txt
-@@ -435,6 +435,33 @@ if (LLAMA_STAGE_BUILD_TESTS)
+@@ -434,6 +434,33 @@ if (LLAMA_STAGE_BUILD_TESTS)
      add_skippy_verify_rollback_test(qwen4exp qwen4exp-moe.gguf)
      # lfm2's fixture slides its attention window, so it checkpoints every window.
      add_skippy_verify_rollback_test(lfm2 lfm2-dense.gguf sliding-window)
@@ -100,7 +99,7 @@ index 22ec5dec509e02ba658151dd93af76228d44d500..4515935f3c41390f52c411336edf3eb4
 +
      add_executable(skippy-sampling-history
          skippy/tests/sampling_history.cpp
-         skippy/tests/resident_checkpoint_gpu.cpp
+         skippy/tests/resident_checkpoint_writer.cpp)
 diff --git a/src/skippy/execution-single.cpp b/src/skippy/execution-single.cpp
 index 1386945543db874929202dbfac32550f08484798..a38223c217d7aff49cb7e61ebb7203e1d1005a0f 100644
 --- a/src/skippy/execution-single.cpp
@@ -428,10 +427,10 @@ index 0000000000000000000000000000000000000000..b234872a70e8e97d211ecd317fbb3c31
 +}
 diff --git a/src/skippy/tests/recurrent_retention.cpp b/src/skippy/tests/recurrent_retention.cpp
 new file mode 100644
-index 0000000000000000000000000000000000000000..e31f2242d8536ee2ddf118a76a3f8e7531bc386b
+index 0000000000000000000000000000000000000000..ad1bdd3d3fdac2a71c576ef33b3cdfec2003d131
 --- /dev/null
 +++ b/src/skippy/tests/recurrent_retention.cpp
-@@ -0,0 +1,339 @@
+@@ -0,0 +1,353 @@
 +// Explicit snapshot retention must preserve outputs and cache continuation.
 +#include "skippy.h"
 +#include "llama-state.h"
@@ -675,18 +674,32 @@ index 0000000000000000000000000000000000000000..e31f2242d8536ee2ddf118a76a3f8e75
 +    const Snapshot saved(source.value);
 +    CHECK(!recurrent(model) || !saved.state.empty());
 +    const int32_t cache_id = static_cast<int32_t>(model->lane_count * 2);
-+    ok([&](auto error) {
-+        return skippy_session_save_prefix(source.value, cache_id, prefix.size(), error);
-+    });
++    char err_buf[256] = {};
++    if (llama_memory_has_attention(source.value->ctx)) {
++        CHECK(llama_attention_seq_cp(source.value->ctx, source.value->seq_id, cache_id, 0,
++                static_cast<llama_pos>(prefix.size()), err_buf, sizeof(err_buf)) == LLAMA_STATE_OK);
++    }
 +    const Trace reference = teacher_trace(source.value);
 +    source.release();
 +    Session restored(model);
++    if (llama_memory_has_attention(restored.value->ctx)) {
++        CHECK(llama_attention_seq_cp(restored.value->ctx, cache_id, restored.value->seq_id, 0,
++                static_cast<llama_pos>(prefix.size()), err_buf, sizeof(err_buf)) == LLAMA_STATE_OK);
++    }
++    if (!saved.state.empty()) {
++        CHECK(llama_recurrent_seq_set_data(restored.value->ctx, restored.value->seq_id,
++                saved.state.data(), saved.state.size(), err_buf, sizeof(err_buf)) == LLAMA_STATE_OK);
++    }
++    ok([&](auto error) { return skippy_session_set_position(restored.value, prefix.size(), error); });
 +    ok([&](auto error) {
-+        return skippy_session_restore_prefix(restored.value, cache_id, prefix.data(), prefix.size(), error);
++        return skippy_session_restore_token_history(restored.value, prefix.data(), prefix.size(), error);
 +    });
 +    same_snapshot(saved, Snapshot(restored.value));
 +    compare(reference, teacher_trace(restored.value), "resident-restore");
 +    same_snapshot(parked_before, Snapshot(parked.value));
++    if (llama_memory_has_attention(restored.value->ctx)) {
++        CHECK(llama_attention_seq_rm(restored.value->ctx, cache_id, -1, -1));
++    }
 +    restored.release();
 +    Session imported(model);
 +    saved.restore(imported.value);
@@ -771,74 +784,3 @@ index 0000000000000000000000000000000000000000..e31f2242d8536ee2ddf118a76a3f8e75
 +    std::fprintf(stderr, "RECURRENT_RETENTION defaults=2 explicit_off=0 positive=1 teacher_steps=32 PASS\n");
 +    return 0;
 +}
-diff --git a/src/skippy/tests/resident_checkpoint_gpu.cpp b/src/skippy/tests/resident_checkpoint_gpu.cpp
-index 691e92c37c28e0254a97ed306de7476968e7efd1..898aba1c782ca1156ab2f94a391a93a8144e1ba8 100644
---- a/src/skippy/tests/resident_checkpoint_gpu.cpp
-+++ b/src/skippy/tests/resident_checkpoint_gpu.cpp
-@@ -1,5 +1,6 @@
- // Opt-in real-model GPU proof: separate checkpoint ownership from HTTP scheduling.
- #include "skippy.h"
-+#include "llama-state.h"
- #include "../runtime_types.h"
- #include "llama-model.h"
- #include "ggml-backend.h"
-@@ -96,29 +97,25 @@ struct Components {
- 
- Components components(skippy_session * session) {
-     const int32_t layers = static_cast<int32_t>(session->stage_model->model->hparams.n_layer());
--    skippy_kv_page_desc desc{};
-+    llama_kv_page_desc desc{};
-     size_t bytes = 0;
--    skippy_error * error = nullptr;
--    auto status = skippy_export_kv_page(session, 0, layers, 0, session->n_past,
--            &desc, nullptr, 0, &bytes, &error);
--    REQUIRE(status == SKIPPY_STATUS_BUFFER_TOO_SMALL && bytes > 0);
--    skippy_error_free(error);
-+    char err_buf[256] = {};
-+    auto status = llama_kv_page_export(session->ctx, session->seq_id, 0, layers, 0, session->n_past,
-+            &desc, nullptr, 0, &bytes, err_buf, sizeof(err_buf));
-+    REQUIRE(status == LLAMA_STATE_BUFFER_TOO_SMALL && bytes > 0);
-     Components result;
-     result.kv.resize(bytes);
--    error = nullptr;
--    status = skippy_export_kv_page(session, 0, layers, 0, session->n_past,
--            &desc, result.kv.data(), result.kv.size(), &bytes, &error);
--    ok(status, error);
-+    status = llama_kv_page_export(session->ctx, session->seq_id, 0, layers, 0, session->n_past,
-+            &desc, result.kv.data(), result.kv.size(), &bytes, err_buf, sizeof(err_buf));
-+    REQUIRE(status == LLAMA_STATE_OK);
-     result.kv.resize(bytes);
--    error = nullptr;
--    status = skippy_export_recurrent_state(session, nullptr, 0, &bytes, &error);
--    REQUIRE(status == SKIPPY_STATUS_BUFFER_TOO_SMALL && bytes > 0);
--    skippy_error_free(error);
-+    bytes = 0;
-+    status = llama_recurrent_seq_get_data(session->ctx, session->seq_id, nullptr, 0, &bytes, err_buf, sizeof(err_buf));
-+    REQUIRE(status == LLAMA_STATE_BUFFER_TOO_SMALL && bytes > 0);
-     result.recurrent.resize(bytes);
--    error = nullptr;
--    status = skippy_export_recurrent_state(session, result.recurrent.data(),
--            result.recurrent.size(), &bytes, &error);
--    ok(status, error);
-+    status = llama_recurrent_seq_get_data(session->ctx, session->seq_id, result.recurrent.data(),
-+            result.recurrent.size(), &bytes, err_buf, sizeof(err_buf));
-+    REQUIRE(status == LLAMA_STATE_OK);
-     result.recurrent.resize(bytes);
-     return result;
- }
-@@ -239,9 +236,9 @@ int skippy_test_resident_checkpoint_gpu(const char * model_path, skippy_runtime_
-     ok(status, error);
-     require_gpu_weights(model);
-     REQUIRE(config.ctx_size <= llama_model_n_ctx_train(model->model));
--    const auto capabilities = skippy_model_memory_cache_capabilities(model);
--    REQUIRE(capabilities & SKIPPY_MEMORY_CACHE_RESIDENT_ATTENTION);
--    REQUIRE(capabilities & SKIPPY_MEMORY_CACHE_RESIDENT_CHECKPOINT);
-+    const auto capabilities = llama_context_memory_cache_capabilities(model->ctx);
-+    REQUIRE(capabilities & LLAMA_MEMORY_CACHE_RESIDENT_ATTENTION);
-+    REQUIRE(capabilities & LLAMA_MEMORY_CACHE_RESIDENT_CHECKPOINT);
-     const int32_t vocab_size = llama_vocab_n_tokens(llama_model_get_vocab(model->model));
-     const auto prefixes = tokens(count, vocab_size, 0);
-     auto source = create(model);
--- 
-2.54.0 (Apple Git-157)
-
