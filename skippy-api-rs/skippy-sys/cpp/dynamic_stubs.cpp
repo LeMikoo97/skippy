@@ -33,6 +33,7 @@
 #include "skippy/execution.h"
 #include "skippy/runtime.h"
 #include "skippy/stage_plan.h"
+#include "skippy/state.h"
 
 #ifdef SKIPPY_HAS_WHISPER
 #include "whisper.h"
@@ -72,9 +73,14 @@ namespace {
     X(ggml_type_name, const char*, (enum ggml_type type), (type))                                  \
     X(ggml_type_size, size_t, (enum ggml_type type), (type))                                       \
     /* ggml-backend.h */                                                                           \
+    X(ggml_backend_buffer_free, void, (ggml_backend_buffer_t buffer), (buffer))                    \
+    X(ggml_backend_buffer_get_base, void*, (ggml_backend_buffer_t buffer), (buffer))               \
+    X(ggml_backend_buffer_get_size, size_t, (ggml_backend_buffer_t buffer), (buffer))              \
     X(ggml_backend_buffer_get_type, ggml_backend_buffer_type_t, (ggml_backend_buffer_t buffer),    \
       (buffer))                                                                                    \
     X(ggml_backend_buffer_is_host, bool, (ggml_backend_buffer_t buffer), (buffer))                 \
+    X(ggml_backend_buft_alloc_buffer, ggml_backend_buffer_t,                                       \
+      (ggml_backend_buffer_type_t buft, size_t size), (buft, size))                                \
     X(ggml_backend_buft_get_device, ggml_backend_dev_t, (ggml_backend_buffer_type_t buft), (buft)) \
     X(ggml_backend_dev_backend_reg, ggml_backend_reg_t, (ggml_backend_dev_t device), (device))     \
     X(ggml_backend_dev_count, size_t, (void), ())                                                  \
@@ -162,6 +168,9 @@ namespace {
     X(llama_log_set, void, (ggml_log_callback log_callback, void* user_data),                      \
       (log_callback, user_data))                                                                   \
     X(llama_memory_clear, void, (llama_memory_t mem, bool data), (mem, data))                      \
+    X(llama_memory_seq_rm, bool,                                                                   \
+      (llama_memory_t mem, llama_seq_id seq_id, llama_pos p0, llama_pos p1),                       \
+      (mem, seq_id, p0, p1))                                                                       \
     X(llama_model_chat_template, const char*, (const struct llama_model* model, const char* name), \
       (model, name))                                                                               \
     X(llama_model_decoder_start_token, llama_token, (const struct llama_model* model), (model))    \
@@ -199,6 +208,17 @@ namespace {
       (ctx, type, batch))                                                                          \
     X(llama_set_causal_attn, void, (struct llama_context * ctx, bool causal_attn),                 \
       (ctx, causal_attn))                                                                          \
+    X(llama_state_seq_get_data_ext, size_t,                                                        \
+      (struct llama_context * ctx, uint8_t* dst, size_t size, llama_seq_id seq_id,                 \
+       llama_state_seq_flags flags),                                                               \
+      (ctx, dst, size, seq_id, flags))                                                             \
+    X(llama_state_seq_get_size_ext, size_t,                                                        \
+      (struct llama_context * ctx, llama_seq_id seq_id, llama_state_seq_flags flags),              \
+      (ctx, seq_id, flags))                                                                        \
+    X(llama_state_seq_set_data_ext, size_t,                                                        \
+      (struct llama_context * ctx, const uint8_t* src, size_t size, llama_seq_id dest_seq_id,      \
+       llama_state_seq_flags flags),                                                               \
+      (ctx, src, size, dest_seq_id, flags))                                                        \
     X(llama_synchronize, void, (struct llama_context * ctx), (ctx))                                \
     X(llama_token_to_piece, int32_t,                                                               \
       (const struct llama_vocab* vocab, llama_token token, char* buf, int32_t length,              \
@@ -316,6 +336,24 @@ namespace {
        struct skippy_error** out_error),                                                           \
       (session, token_ids, token_count, input_desc, input_payload, output_desc, output_payload,    \
        output_payload_capacity, out_output_payload_bytes, out_error))                              \
+    X(skippy_verify_tokens, enum skippy_status,                                                    \
+      (struct skippy_session * session, const llama_token* token_ids, size_t token_count,          \
+       llama_token* output_tokens, size_t output_token_capacity, size_t* out_token_count,          \
+       struct skippy_error** out_error),                                                           \
+      (session, token_ids, token_count, output_tokens, output_token_capacity, out_token_count,     \
+       out_error))                                                                                 \
+    X(skippy_verify_tokens_frame_sampled, enum skippy_status,                                      \
+      (struct skippy_session * session, const llama_token* token_ids, size_t token_count,          \
+       const struct skippy_sampling_config* sampling,                                              \
+       const struct skippy_activation_desc* input_desc, const void* input_payload,                 \
+       struct skippy_activation_desc* output_desc, void* output_payload,                           \
+       size_t output_payload_capacity, size_t* out_output_payload_bytes,                           \
+       llama_token* output_tokens, size_t output_token_capacity, size_t* out_token_count,          \
+       size_t max_draft_tokens, struct skippy_native_mtp_draft* out_mtp_draft,                     \
+       struct skippy_error** out_error),                                                           \
+      (session, token_ids, token_count, sampling, input_desc, input_payload, output_desc,          \
+       output_payload, output_payload_capacity, out_output_payload_bytes, output_tokens,           \
+       output_token_capacity, out_token_count, max_draft_tokens, out_mtp_draft, out_error))        \
     /* skippy/runtime.h */                                                                         \
     X(skippy_model_free, enum skippy_status,                                                       \
       (struct skippy_model * model, struct skippy_error * *out_error), (model, out_error))         \
@@ -330,6 +368,10 @@ namespace {
       (struct skippy_model * model, struct skippy_session * *out_session,                          \
        struct skippy_error * *out_error),                                                          \
       (model, out_session, out_error))                                                             \
+    X(skippy_session_create_from_resident_prefix, enum skippy_status,                              \
+      (struct skippy_model * model, int32_t cache_seq_id, const llama_token* token_ids,            \
+       size_t token_count, struct skippy_session** out_session, struct skippy_error** out_error),  \
+      (model, cache_seq_id, token_ids, token_count, out_session, out_error))                       \
     X(skippy_session_free, enum skippy_status,                                                     \
       (struct skippy_session * session, struct skippy_error * *out_error), (session, out_error))   \
     X(skippy_session_llama_context, struct llama_context*, (struct skippy_session * session),      \
@@ -376,7 +418,100 @@ namespace {
     X(skippy_stage_planner_realize_v1, enum skippy_status,                                         \
       (const struct skippy_stage_planner* planner, int32_t layer_start, int32_t layer_end,         \
        struct skippy_stage_plan** out_plan, struct skippy_error** out_error),                      \
-      (planner, layer_start, layer_end, out_plan, out_error))
+      (planner, layer_start, layer_end, out_plan, out_error))                                      \
+    /* skippy/state.h */                                                                           \
+    X(skippy_export_full_state, enum skippy_status,                                                \
+      (struct skippy_session * session, int32_t layer_start, int32_t layer_end, void* output,      \
+       size_t output_capacity, size_t* out_bytes, struct skippy_error** out_error),                \
+      (session, layer_start, layer_end, output, output_capacity, out_bytes, out_error))            \
+    X(skippy_export_kv_page, enum skippy_status,                                                   \
+      (struct skippy_session * session, int32_t layer_start, int32_t layer_end,                    \
+       uint64_t token_start, uint64_t token_count, struct skippy_kv_page_desc* out_desc,           \
+       void* output, size_t output_capacity, size_t* out_bytes, struct skippy_error** out_error),  \
+      (session, layer_start, layer_end, token_start, token_count, out_desc, output,                \
+       output_capacity, out_bytes, out_error))                                                     \
+    X(skippy_export_recurrent_state, enum skippy_status,                                           \
+      (struct skippy_session * session, void* output, size_t output_capacity, size_t* out_bytes,   \
+       struct skippy_error** out_error),                                                           \
+      (session, output, output_capacity, out_bytes, out_error))                                    \
+    X(skippy_export_state, enum skippy_status,                                                     \
+      (struct skippy_session * session, int32_t layer_start, int32_t layer_end, void* output,      \
+       size_t output_capacity, size_t* out_bytes, struct skippy_error** out_error),                \
+      (session, layer_start, layer_end, output, output_capacity, out_bytes, out_error))            \
+    X(skippy_import_cachegen_kv_page_v1, enum skippy_status,                                       \
+      (struct skippy_session * session, const struct skippy_kv_page_desc* desc,                    \
+       const struct skippy_cachegen_record_v1* records, size_t record_count,                       \
+       struct skippy_error** out_error),                                                           \
+      (session, desc, records, record_count, out_error))                                           \
+    X(skippy_import_checkpoint, enum skippy_status,                                                \
+      (struct skippy_session * session, const struct skippy_checkpoint_view* checkpoint,           \
+       struct skippy_error** out_error),                                                           \
+      (session, checkpoint, out_error))                                                            \
+    X(skippy_import_full_state, enum skippy_status,                                                \
+      (struct skippy_session * session, int32_t layer_start, int32_t layer_end, const void* input, \
+       size_t input_bytes, struct skippy_error** out_error),                                       \
+      (session, layer_start, layer_end, input, input_bytes, out_error))                            \
+    X(skippy_import_kv_page, enum skippy_status,                                                   \
+      (struct skippy_session * session, const struct skippy_kv_page_desc* desc, const void* input, \
+       size_t input_bytes, struct skippy_error** out_error),                                       \
+      (session, desc, input, input_bytes, out_error))                                              \
+    X(skippy_import_recurrent_state, enum skippy_status,                                           \
+      (struct skippy_session * session, const void* input, size_t input_bytes,                     \
+       struct skippy_error** out_error),                                                           \
+      (session, input, input_bytes, out_error))                                                    \
+    X(skippy_import_state, enum skippy_status,                                                     \
+      (struct skippy_session * session, int32_t layer_start, int32_t layer_end, const void* input, \
+       size_t input_bytes, struct skippy_error** out_error),                                       \
+      (session, layer_start, layer_end, input, input_bytes, out_error))                            \
+    X(skippy_model_checkpoint_parts, uint32_t, (const struct skippy_model* model), (model))        \
+    X(skippy_model_kv_pool_cells, uint32_t, (const struct skippy_model* model), (model))           \
+    X(skippy_model_memory_cache_capabilities, uint32_t, (const struct skippy_model* model),        \
+      (model))                                                                                     \
+    X(skippy_model_reserve_resident_checkpoints, enum skippy_status,                               \
+      (struct skippy_model * model, uint64_t max_bytes, uint64_t* out_reserved_bytes,              \
+       struct skippy_error** out_error),                                                           \
+      (model, max_bytes, out_reserved_bytes, out_error))                                           \
+    X(skippy_retire_verify_checkpoint, enum skippy_status,                                         \
+      (struct skippy_session * session, uint64_t token_start, uint64_t token_count,                \
+       struct skippy_error** out_error),                                                           \
+      (session, token_start, token_count, out_error))                                              \
+    X(skippy_session_drop_sequence, enum skippy_status,                                            \
+      (struct skippy_session * session, int32_t seq_id, struct skippy_error** out_error),          \
+      (session, seq_id, out_error))                                                                \
+    X(skippy_session_export_resident_kv_page, enum skippy_status,                                  \
+      (struct skippy_session * session, int32_t cache_seq_id, int32_t layer_start,                 \
+       int32_t layer_end, uint64_t token_start, uint64_t token_count,                              \
+       struct skippy_kv_page_desc* out_desc, void* output, size_t output_capacity,                 \
+       size_t* out_bytes, struct skippy_error** out_error),                                        \
+      (session, cache_seq_id, layer_start, layer_end, token_start, token_count, out_desc, output,  \
+       output_capacity, out_bytes, out_error))                                                     \
+    X(skippy_session_export_resident_recurrent_state, enum skippy_status,                          \
+      (struct skippy_session * session, int32_t cache_seq_id, void* output,                        \
+       size_t output_capacity, size_t* out_bytes, struct skippy_error** out_error),                \
+      (session, cache_seq_id, output, output_capacity, out_bytes, out_error))                      \
+    X(skippy_session_memory_used_cells, enum skippy_status,                                        \
+      (struct skippy_session * session, uint64_t* out_used_cells,                                  \
+       struct skippy_error** out_error),                                                           \
+      (session, out_used_cells, out_error))                                                        \
+    X(skippy_session_resident_prefix_bytes, enum skippy_status,                                    \
+      (struct skippy_session * session, int32_t cache_seq_id, uint64_t* out_bytes,                 \
+       struct skippy_error** out_error),                                                           \
+      (session, cache_seq_id, out_bytes, out_error))                                               \
+    X(skippy_session_restore_prefix, enum skippy_status,                                           \
+      (struct skippy_session * session, int32_t cache_seq_id, const llama_token* token_ids,        \
+       size_t token_count, struct skippy_error** out_error),                                       \
+      (session, cache_seq_id, token_ids, token_count, out_error))                                  \
+    X(skippy_session_save_prefix, enum skippy_status,                                              \
+      (struct skippy_session * session, int32_t cache_seq_id, uint64_t token_count,                \
+       struct skippy_error** out_error),                                                           \
+      (session, cache_seq_id, token_count, out_error))                                             \
+    X(skippy_session_verify_rollback_counts, enum skippy_status,                                   \
+      (const struct skippy_session* session, uint64_t* out_in_place, uint64_t* out_checkpointed,   \
+       struct skippy_error** out_error),                                                           \
+      (session, out_in_place, out_checkpointed, out_error))                                        \
+    X(skippy_trim_session, enum skippy_status,                                                     \
+      (struct skippy_session * session, uint64_t token_count, struct skippy_error** out_error),    \
+      (session, token_count, out_error))
 
 #ifdef SKIPPY_HAS_WHISPER
 // The speech recognition half of skippy_llama, optional in a bound runtime:
