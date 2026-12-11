@@ -86,6 +86,17 @@ if(APPLE)
 else()
   list(APPEND skippy_platform_sources src/platform/default_logit_tile.cpp)
 endif()
+if(APPLE)
+  list(APPEND skippy_platform_sources src/platform/apple_cpu_topology.cpp)
+elseif(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+  list(APPEND skippy_platform_sources src/platform/linux_cpu_topology.cpp)
+elseif(WIN32)
+  list(APPEND skippy_platform_sources src/platform/windows_cpu_topology.cpp)
+  set_source_files_properties(src/platform/windows_cpu_topology.cpp PROPERTIES
+    COMPILE_DEFINITIONS "NOMINMAX;WIN32_LEAN_AND_MEAN")
+else()
+  list(APPEND skippy_platform_sources src/platform/portable_cpu_topology.cpp)
+endif()
 
 find_package(Threads REQUIRED)
 
@@ -100,6 +111,7 @@ add_library(skippy_core STATIC
     src/chat_sampling.cpp
     src/stage_plan.cpp
     src/execution_contract.cpp
+    src/stage_execution.cpp
     src/family.cpp
     src/stage_load.cpp
     src/logit_math.cpp
@@ -402,6 +414,7 @@ if(SKIPPY_API_BUILD_TESTS)
       tests/types_test.cpp
       tests/stage_plan_test.cpp
       tests/execution_contract_test.cpp
+      tests/stage_execution_test.cpp
     tests/family_test.cpp
     tests/stage_chain_test.cpp
       tests/stage_load_test.cpp

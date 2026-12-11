@@ -429,4 +429,9 @@ resolve_fallback_thread_count(std::uint32_t hardware_concurrency) noexcept {
         selected); // bounded by: selected <= UINT32_MAX / 2 == INT32_MAX
 }
 
+/// Host physical CPU core count (performance cores on Apple Silicon), falling
+/// back via `resolve_fallback_thread_count(std::thread::hardware_concurrency())`
+/// when platform topology queries are unavailable. Always positive (`>= 1`).
+[[nodiscard]] std::int32_t physical_core_count() noexcept;
+
 } // namespace skippy

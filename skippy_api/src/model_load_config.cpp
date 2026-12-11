@@ -1,5 +1,7 @@
 #include "model_load_config.h"
 
+#include "platform/cpu_topology.h"
+
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
@@ -125,5 +127,7 @@ validate_stage_load_inputs(const StageFrontierValidationInputs& inputs) {
             });
         });
 }
+
+std::int32_t physical_core_count() noexcept { return platform::physical_core_count(); }
 
 } // namespace skippy
