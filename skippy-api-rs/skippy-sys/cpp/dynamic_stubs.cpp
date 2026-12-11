@@ -72,6 +72,7 @@ namespace {
     X(ggml_set_name, struct ggml_tensor*, (struct ggml_tensor * tensor, const char* name),         \
       (tensor, name))                                                                              \
     X(ggml_tensor_overhead, size_t, (void), ())                                                    \
+    X(ggml_time_us, int64_t, (void), ())                                                           \
     X(ggml_type_name, const char*, (enum ggml_type type), (type))                                  \
     X(ggml_type_size, size_t, (enum ggml_type type), (type))                                       \
     /* ggml-backend.h */                                                                           \
@@ -144,14 +145,22 @@ namespace {
       (ctx, fname, only_meta))                                                                     \
     /* llama.h */                                                                                  \
     X(llama_backend_init, void, (void), ())                                                        \
+    X(llama_batch_ext_add_embd, int32_t,                                                           \
+      (struct llama_batch_ext * batch, llama_seq_id seq_id, struct llama_embd embd),               \
+      (batch, seq_id, embd))                                                                       \
     X(llama_batch_ext_add_token, int32_t,                                                          \
       (struct llama_batch_ext * batch, llama_seq_id seq_id, llama_token id), (batch, seq_id, id))  \
+    X(llama_batch_ext_clear, void, (struct llama_batch_ext * batch), (batch))                      \
     X(llama_batch_ext_free, void, (struct llama_batch_ext * batch), (batch))                       \
     X(llama_batch_ext_init, struct llama_batch_ext*, (struct llama_context * ctx), (ctx))          \
     X(llama_batch_ext_set_decision_order, bool,                                                    \
       (struct llama_batch_ext * batch, int32_t idx, enum llama_decision_order order),              \
       (batch, idx, order))                                                                         \
+    X(llama_batch_ext_set_embd_state, bool,                                                        \
+      (struct llama_batch_ext * batch, int32_t idx, struct llama_embd embd), (batch, idx, embd))   \
     X(llama_batch_ext_set_output_embd, bool,                                                       \
+      (struct llama_batch_ext * batch, int32_t idx, bool value), (batch, idx, value))              \
+    X(llama_batch_ext_set_output_logits, bool,                                                     \
       (struct llama_batch_ext * batch, int32_t idx, bool value), (batch, idx, value))              \
     X(llama_batch_ext_set_pos, bool,                                                               \
       (struct llama_batch_ext * batch, int32_t idx, const llama_pos* pos), (batch, idx, pos))      \
@@ -166,7 +175,12 @@ namespace {
     X(llama_emit_runtime_event_v1, void, (const struct llama_runtime_event_v1* event), (event))    \
     X(llama_encode, int32_t, (struct llama_context * ctx, struct llama_batch batch), (ctx, batch)) \
     X(llama_free, void, (struct llama_context * ctx), (ctx))                                       \
+    X(llama_get_ctx_other, struct llama_context*, (struct llama_context * ctx), (ctx))             \
     X(llama_get_embeddings_ith, float*, (struct llama_context * ctx, int32_t i), (ctx, i))         \
+    X(llama_get_embeddings_nextn_ith, float*, (struct llama_context * ctx, int32_t i), (ctx, i))   \
+    X(llama_get_embeddings_nextn_rows, bool,                                                       \
+      (struct llama_context * ctx, int64_t row0, int64_t n_rows, float* out),                      \
+      (ctx, row0, n_rows, out))                                                                    \
     X(llama_get_embeddings_seq, float*, (struct llama_context * ctx, llama_seq_id seq_id),         \
       (ctx, seq_id))                                                                               \
     X(llama_get_logits_ith, float*, (struct llama_context * ctx, int32_t i), (ctx, i))             \
@@ -218,6 +232,7 @@ namespace {
     X(llama_model_n_embd, int32_t, (const struct llama_model* model), (model))                     \
     X(llama_model_n_embd_out, int32_t, (const struct llama_model* model), (model))                 \
     X(llama_model_n_layer, int32_t, (const struct llama_model* model), (model))                    \
+    X(llama_model_n_layer_nextn, int32_t, (const struct llama_model* model), (model))              \
     X(llama_model_n_params, uint64_t, (const struct llama_model* model), (model))                  \
     X(llama_model_rope_type, enum llama_rope_type, (const struct llama_model* model), (model))     \
     X(llama_model_size, uint64_t, (const struct llama_model* model), (model))                      \
@@ -286,6 +301,17 @@ namespace {
     X(llama_sampler_reset, void, (struct llama_sampler * smpl), (smpl))                            \
     X(llama_set_causal_attn, void, (struct llama_context * ctx, bool causal_attn),                 \
       (ctx, causal_attn))                                                                          \
+    X(llama_set_ctx_state_src, bool, (struct llama_context * ctx, struct llama_context * ctx_src), \
+      (ctx, ctx_src))                                                                              \
+    X(llama_set_embeddings_nextn, void, (struct llama_context * ctx, bool value, bool masked),     \
+      (ctx, value, masked))                                                                        \
+    X(llama_set_embeddings_nextn_dev, bool, (struct llama_context * ctx, bool value),              \
+      (ctx, value))                                                                                \
+    X(llama_set_embeddings_nextn_rows, bool,                                                       \
+      (struct llama_context * ctx, int64_t row0, int64_t n_rows, const float* data),               \
+      (ctx, row0, n_rows, data))                                                                   \
+    X(llama_set_nextn_layer_offset, void, (struct llama_context * ctx, int32_t offset),            \
+      (ctx, offset))                                                                               \
     X(llama_set_runtime_event_callback, void, (llama_runtime_event_cb cb, void* user_data),        \
       (cb, user_data))                                                                             \
     X(llama_set_sampler, bool,                                                                     \
