@@ -121,6 +121,7 @@ add_library(skippy_core STATIC
     src/receipts_digest.cpp
     src/tracing.cpp
     src/checkpoint_pool.cpp
+    src/activation_layout.cpp
     ${skippy_platform_sources}
 )
 add_library(Skippy::Core ALIAS skippy_core)
@@ -429,6 +430,7 @@ if(SKIPPY_API_BUILD_TESTS)
       tests/receipts_digest_test.cpp
       tests/tracing_test.cpp
       tests/checkpoint_pool_test.cpp
+      tests/activation_layout_test.cpp
       fuzz/native_free_row_size.cpp
   )
   target_compile_options(skippy_api_tests PRIVATE -Wall -Wextra -Wpedantic -Werror)
