@@ -205,6 +205,10 @@ impl BindingGenerator {
                          llama_init_from_model_stage|\
                          llama_context_get_(input|output)_activation_boundary|\
                          llama_decode_stage|llama_context_activation_.*|\
+                         llama_model_n_pos_per_embd|\
+                         llama_context_set_external_mtp_capture|\
+                         llama_context_take_external_mtp_embeddings|\
+                         llama_context_set_mtp_context|llama_context_mtp_context|\
                          llama_context_memory_cache_capabilities|\
                          llama_context_checkpoint_parts|llama_kv_pool_cells|\
                          llama_memory_used_attention_cells|llama_context_kv_unified|\
@@ -262,22 +266,7 @@ impl BindingGenerator {
                          llama_model_meta_val_str|llama_log_set|ggml_log_set|\
                          llama_model_default_params|llama_context_default_params|\
                          llama_model_load_from_file|llama_model_free|llama_init_from_model|\
-                         llama_free|llama_decode|llama_decode_stage|\
-                         llama_skippy_abi_version|llama_skippy_abi_fingerprint|\
-                         llama_stage_graph_config_default|\
-                         llama_model_load_from_file_stage|llama_model_load_from_parts_stage|\
-                         llama_init_from_model_stage|\
-                         llama_context_get_input_activation_boundary|\
-                         llama_context_get_output_activation_boundary|\
-                         llama_context_apply_kv_memory_config|\
-                         llama_context_activation_export_count|\
-                         llama_context_activation_export_at|llama_model_n_pos_per_embd|\
-                         llama_context_set_external_mtp_capture|\
-                         llama_context_take_external_mtp_embeddings|\
-                         llama_context_set_mtp_context|llama_context_mtp_context|\
-                         llama_memory_needs_verify_checkpoint|\
-                         llama_verify_window_inplace_capacity|\
-                         llama_recurrent_seq_get_rolled_back_data|\
+                         llama_free|llama_decode|\
                          llama_get_model|llama_get_memory|\
                          llama_synchronize|llama_memory_clear|llama_n_seq_max|llama_n_rs_seq|\
                          llama_model_n_layer_nextn|llama_model_n_embd_inp|\

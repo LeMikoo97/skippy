@@ -6,7 +6,7 @@
 //! impls that stamp `struct_size`/`abi_version`), the ABI compatibility
 //! predicate, and callback aliases remain hand-written.
 
-use std::ffi::{c_char, c_void};
+use std::ffi::c_void;
 
 use crate::bindings;
 

@@ -1,0 +1,52 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Skippy CI <ci@skippy.local>
+Date: Wed, 25 Nov 2026 07:49:52 +1100
+Subject: [PATCH] cache: restore composite attention occupancy reporting
+
+---
+ src/llama-state.cpp | 29 +++++++++++++++++++++++++++++
+ 1 file changed, 29 insertions(+)
+
+diff --git a/src/llama-state.cpp b/src/llama-state.cpp
+index 53731dd45..e3319e3de 100644
+--- a/src/llama-state.cpp
++++ b/src/llama-state.cpp
+@@ -113,6 +113,35 @@ bool used_attention_cells(llama_memory_t memory, uint64_t * cells) {
+         *cells = 0;
+         return true;
+     }
++    if (auto * dsa = dynamic_cast<llama_kv_cache_dsa *>(memory)) {
++        *cells = std::max(dsa->get_mla()->get_used_cells(), dsa->get_lid()->get_used_cells());
++        return true;
++    }
++    if (auto * dsa_iswa = dynamic_cast<llama_kv_cache_dsa_iswa *>(memory)) {
++        uint64_t dsa_cells = 0;
++        if (!used_attention_cells(dsa_iswa->get_dsa(), &dsa_cells)) {
++            return false;
++        }
++        *cells = std::max(dsa_cells, static_cast<uint64_t>(dsa_iswa->get_swa()->get_used_cells()));
++        return true;
++    }
++    if (auto * msa = dynamic_cast<llama_kv_cache_msa *>(memory)) {
++        *cells = std::max(msa->get_base()->get_used_cells(), msa->get_idx()->get_used_cells());
++        return true;
++    }
++    if (auto * dsv4 = dynamic_cast<llama_kv_cache_dsv4 *>(memory)) {
++        uint64_t raw_cells = 0;
++        if (!used_attention_cells(dsv4->get_raw(), &raw_cells)) {
++            return false;
++        }
++        *cells = std::max({
++            raw_cells,
++            static_cast<uint64_t>(dsv4->get_csa()->get_used_cells()),
++            static_cast<uint64_t>(dsv4->get_hca()->get_used_cells()),
++            static_cast<uint64_t>(dsv4->get_lid()->get_used_cells()),
++        });
++        return true;
++    }
+     if (auto * kv = dynamic_cast<llama_kv_cache *>(memory)) {
+         *cells = kv->get_used_cells();
+         return true;
+-- 
+2.54.0 (Apple Git-157)
+

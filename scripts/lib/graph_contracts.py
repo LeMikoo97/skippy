@@ -9,7 +9,7 @@ from .upgrade_source import PIN, git
 
 MANIFEST = "ci/llama-canary/model-fixtures.json"
 POLICY = "ci/llama-canary/graph-coverage.json"
-TABLE = "src/skippy/tests/graph_contract_cases.cmake"
+TABLE = "tests/stage/graph_contract_cases.cmake"
 MODES = {"causal", "causal-tokens", "stateless", "shared-kv-18", "shared-kv-22",
          "encoder-decoder-rejection"}
 

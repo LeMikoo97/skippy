@@ -1,18 +1,18 @@
-From 4be5d42fbefca3d4aebf464a60d55897c3c38d72 Mon Sep 17 00:00:00 2001
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Mesh-LLM CI <ci@mesh-llm.local>
 Date: Fri, 6 Nov 2026 10:37:22 -0800
 Subject: [PATCH] models: expose glm5-next stage graph semantics
 
 ---
- src/CMakeLists.txt                          |  11 ++
- src/models/glm5-next.cpp                    |  51 +++++++-
- src/skippy/tests/graph_build_inputs.cpp     | 136 ++++++++++++++++++++
- src/skippy/tests/graph_contract_cases.cmake |  17 +++
- tests/test-llama-archs.cpp                  |   9 +-
+ src/CMakeLists.txt                     |  11 ++
+ src/models/glm5-next.cpp               |  51 ++++++++--
+ tests/stage/graph_build_inputs.cpp     | 136 +++++++++++++++++++++++++
+ tests/stage/graph_contract_cases.cmake |  17 ++++
+ tests/test-llama-archs.cpp             |   9 +-
  5 files changed, 216 insertions(+), 8 deletions(-)
 
 diff --git a/src/CMakeLists.txt b/src/CMakeLists.txt
-index df8d8c5eeb0ae625da4b37424b3e69ae50049809..e1be3f8918ea2f1c1e6f90c164e570797cb59de2 100644
+index 4ce4f2967..8ec14d567 100644
 --- a/src/CMakeLists.txt
 +++ b/src/CMakeLists.txt
 @@ -306,6 +306,17 @@ if (LLAMA_STAGE_BUILD_TESTS)
@@ -34,7 +34,7 @@ index df8d8c5eeb0ae625da4b37424b3e69ae50049809..e1be3f8918ea2f1c1e6f90c164e57079
      file(MAKE_DIRECTORY "${MULTIDEPTH_MTP_FIXTURE_DIR}")
      add_test(NAME skippy_generate_multidepth_mtp COMMAND skippy-model-fixture-generator
 diff --git a/src/models/glm5-next.cpp b/src/models/glm5-next.cpp
-index a2d67b164f9a7a95873563e8f7c70803eb83fc82..c2b4081518fe8102223e04afff80ae82d6c5adeb 100644
+index a2d67b164..c2b408151 100644
 --- a/src/models/glm5-next.cpp
 +++ b/src/models/glm5-next.cpp
 @@ -215,7 +215,7 @@ ggml_tensor * llama_model_glm5_next::graph::build_kda_conv1d(
@@ -165,10 +165,10 @@ index a2d67b164f9a7a95873563e8f7c70803eb83fc82..c2b4081518fe8102223e04afff80ae82
  
      cb(sel, "kq_mask_dsa", il);
  
-diff --git a/src/skippy/tests/graph_build_inputs.cpp b/src/skippy/tests/graph_build_inputs.cpp
-index 5aab920cd04436d65dbfa384c325f04ed8ea0806..5fbf171f8352adf1e41e18087c7fa1a1da4f35bd 100644
---- a/src/skippy/tests/graph_build_inputs.cpp
-+++ b/src/skippy/tests/graph_build_inputs.cpp
+diff --git a/tests/stage/graph_build_inputs.cpp b/tests/stage/graph_build_inputs.cpp
+index 6de984187..9aca1290b 100644
+--- a/tests/stage/graph_build_inputs.cpp
++++ b/tests/stage/graph_build_inputs.cpp
 @@ -1,4 +1,5 @@
  #include "llama-context.h"
 +#include "llama-ext.h"
@@ -176,7 +176,7 @@ index 5aab920cd04436d65dbfa384c325f04ed8ea0806..5fbf171f8352adf1e41e18087c7fa1a1
  #include "llama-kv-cache-msa.h"
  #include "ggml-cpu.h"
 @@ -13,6 +14,7 @@ static const skippy::log_gate::installer skippy_log_gate_installer{};
- #include "skippy/stage_realization.h"
+ #include "llama-stage/stage_realization.h"
  
  #include <atomic>
 +#include <cmath>
@@ -331,10 +331,10 @@ index 5aab920cd04436d65dbfa384c325f04ed8ea0806..5fbf171f8352adf1e41e18087c7fa1a1
      if (argc == 3 && std::strcmp(argv[1], "--stage-fused-ops") == 0) {
          llama_backend_init();
          const int rc = check_stage_fused_ops_auto(argv[2]);
-diff --git a/src/skippy/tests/graph_contract_cases.cmake b/src/skippy/tests/graph_contract_cases.cmake
-index 4ee862411340737eaf63fe9bbd3e3268b444d413..0d1bbf6e729562f1ea075700522c740cb50f8a69 100644
---- a/src/skippy/tests/graph_contract_cases.cmake
-+++ b/src/skippy/tests/graph_contract_cases.cmake
+diff --git a/tests/stage/graph_contract_cases.cmake b/tests/stage/graph_contract_cases.cmake
+index 4ee862411..0d1bbf6e7 100644
+--- a/tests/stage/graph_contract_cases.cmake
++++ b/tests/stage/graph_contract_cases.cmake
 @@ -118,3 +118,20 @@ add_test(NAME skippy_graph_contract_glm53_synthetic COMMAND skippy-graph-contrac
      "${glm53_contract_dir}/graph-contract.gguf" causal)
  set_tests_properties(skippy_graph_contract_glm53_synthetic PROPERTIES
@@ -357,7 +357,7 @@ index 4ee862411340737eaf63fe9bbd3e3268b444d413..0d1bbf6e729562f1ea075700522c740c
 +set_tests_properties(skippy_glm5_next_stage_layer_inputs PROPERTIES
 +    FIXTURES_REQUIRED contract-glm5-next-synthetic TIMEOUT 900)
 diff --git a/tests/test-llama-archs.cpp b/tests/test-llama-archs.cpp
-index 0e8c34acfc4439f3a0df0793922b7e19297d2188..a66d76a91a2061b35c6747e1b3c383d15efba168 100644
+index 0e8c34acf..a66d76a91 100644
 --- a/tests/test-llama-archs.cpp
 +++ b/tests/test-llama-archs.cpp
 @@ -2405,7 +2405,7 @@ int main(int argc, char ** argv) {
@@ -383,3 +383,6 @@ index 0e8c34acfc4439f3a0df0793922b7e19297d2188..a66d76a91a2061b35c6747e1b3c383d1
              saver.add_tensors_from_model();
              saver.save(path);
              require_fixture_written(path);
+-- 
+2.54.0 (Apple Git-157)
+

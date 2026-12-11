@@ -5,7 +5,7 @@ all 95 canary registry families (89 distinct architecture identifiers). Generati
 and graph planning require no downloaded weights. These structural tests do not run numerical
 inference or establish real-model, projector, audio, OCR or encoder-decoder correctness.
 
-The native CTest table in `src/skippy/tests/graph_contract_cases.cmake` is carried
+The native CTest table in `tests/stage/graph_contract_cases.cmake` is carried
 by core patch `0006-test-skippy-cover-live-graph-and-state-contracts.patch`.
 `scripts/graph-contract-coverage.py`, run during preparation and `just llama-check`,
 compares every registered family, architecture, trunk depth, activation width,

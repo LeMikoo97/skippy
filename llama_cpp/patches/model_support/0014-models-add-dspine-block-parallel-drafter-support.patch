@@ -1,4 +1,4 @@
-From 8dd2e4f553b4e9f9cc94a9a26188de231ffaa73c Mon Sep 17 00:00:00 2001
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: AjHomelab <31621065+Ajay9o9@users.noreply.github.com>
 Date: Mon, 9 Nov 2026 07:03:22 +1100
 Subject: [PATCH] dflash : add DSpine draft model support
@@ -33,7 +33,7 @@ Review hardening on top of the import:
  10 files changed, 416 insertions(+), 1 deletion(-)
 
 diff --git a/conversion/qwen.py b/conversion/qwen.py
-index 6b6416f995cfdaf064ddd9386aaed4f302c76afc..6e3e0f9c980ae3feb62e83b042a59b40535398ad 100644
+index 6b6416f99..6e3e0f9c9 100644
 --- a/conversion/qwen.py
 +++ b/conversion/qwen.py
 @@ -1101,6 +1101,9 @@ class DFlashModel(Qwen3Model):
@@ -138,7 +138,7 @@ index 6b6416f995cfdaf064ddd9386aaed4f302c76afc..6e3e0f9c980ae3feb62e83b042a59b40
  
  
 diff --git a/docs/speculative.md b/docs/speculative.md
-index 3cd77046dca299283628cd8b53b8451a5aff69d9..1664e0a481824ab980a80e354a097cbbd10bb2f8 100644
+index 3cd77046d..1664e0a48 100644
 --- a/docs/speculative.md
 +++ b/docs/speculative.md
 @@ -176,6 +176,45 @@ llama-server -m target.gguf -md LiliCorr.gguf --spec-type draft-lilicorr -fa on
@@ -188,7 +188,7 @@ index 3cd77046dca299283628cd8b53b8451a5aff69d9..1664e0a481824ab980a80e354a097cbb
  ### n-gram Cache (`ngram-cache`)
  
 diff --git a/gguf-py/gguf/constants.py b/gguf-py/gguf/constants.py
-index 1a77055820cf82dddce78a88ec53b67dc51046d2..dd381cfe52ca25c860d13a4962e716abbee1efc9 100644
+index 1a7705582..dd381cfe5 100644
 --- a/gguf-py/gguf/constants.py
 +++ b/gguf-py/gguf/constants.py
 @@ -1565,6 +1565,12 @@ class MODEL_TENSOR(IntEnum):
@@ -231,7 +231,7 @@ index 1a77055820cf82dddce78a88ec53b67dc51046d2..dd381cfe52ca25c860d13a4962e716ab
          MODEL_TENSOR.LILICORR_PASS_HIDDEN_PROJ,
          MODEL_TENSOR.LILICORR_SLOT_EMBD,
 diff --git a/gguf-py/gguf/tensor_mapping.py b/gguf-py/gguf/tensor_mapping.py
-index a8e7367c396be01dc6b439c50d9d40cf3263a1bd..bcfa6875ca98ebb567bd6eaacd52ceaeb8a77f23 100644
+index a8e7367c3..bcfa6875c 100644
 --- a/gguf-py/gguf/tensor_mapping.py
 +++ b/gguf-py/gguf/tensor_mapping.py
 @@ -1900,6 +1900,30 @@ class TensorNameMap:
@@ -266,7 +266,7 @@ index a8e7367c396be01dc6b439c50d9d40cf3263a1bd..bcfa6875ca98ebb567bd6eaacd52ceae
              "model.lilicorr.layers.{bid}.attn.in_proj",
          ),
 diff --git a/src/llama-arch.cpp b/src/llama-arch.cpp
-index da3b432f7c3579e4d34fe6c25ab4dd8f538dfad2..40bdcbcb18ea42a32fee4cdd4abd531e9641ccfe 100644
+index da3b432f7..40bdcbcb1 100644
 --- a/src/llama-arch.cpp
 +++ b/src/llama-arch.cpp
 @@ -996,6 +996,12 @@ static const std::map<llm_tensor, const char *> LLM_TENSOR_NAMES = {
@@ -296,7 +296,7 @@ index da3b432f7c3579e4d34fe6c25ab4dd8f538dfad2..40bdcbcb18ea42a32fee4cdd4abd531e
      {LLM_TENSOR_LILICORR_PASS_HIDDEN_PROJ,  {LLM_TENSOR_LAYER_OUTPUT,    GGML_OP_MUL_MAT}},
      {LLM_TENSOR_LILICORR_SLOT_EMBD,         {LLM_TENSOR_LAYER_OUTPUT,    GGML_OP_ADD}},
 diff --git a/src/llama-arch.h b/src/llama-arch.h
-index a4de98e8f20e70473ace7e21605d993d2b66ba75..f51d7c0b5b7ffcba6314e9b6653eea27b430fc0d 100644
+index a4de98e8f..f51d7c0b5 100644
 --- a/src/llama-arch.h
 +++ b/src/llama-arch.h
 @@ -998,6 +998,12 @@ enum llm_tensor {
@@ -313,7 +313,7 @@ index a4de98e8f20e70473ace7e21605d993d2b66ba75..f51d7c0b5b7ffcba6314e9b6653eea27
      LLM_TENSOR_LILICORR_PASS_HIDDEN_PROJ,
      LLM_TENSOR_LILICORR_SLOT_EMBD,
 diff --git a/src/llama-model.h b/src/llama-model.h
-index daf472ff2a834bacf52705e2698b0ef8385331a3..41580345c6f4a068ba1631a17652058dccf5c297 100644
+index daf472ff2..41580345c 100644
 --- a/src/llama-model.h
 +++ b/src/llama-model.h
 @@ -422,6 +422,8 @@ struct llama_layer {
@@ -340,7 +340,7 @@ index daf472ff2a834bacf52705e2698b0ef8385331a3..41580345c6f4a068ba1631a17652058d
      struct ggml_tensor * lilicorr_token_proj_b        = nullptr;
      struct ggml_tensor * lilicorr_pass_hidden_proj    = nullptr;
 diff --git a/src/llama-quant.cpp b/src/llama-quant.cpp
-index 69a453e15d250a7dd92551d7fcff0e1a8bd61090..7d24bcf24adff17cf453b291d469f6d6770c7838 100644
+index 69a453e15..7d24bcf24 100644
 --- a/src/llama-quant.cpp
 +++ b/src/llama-quant.cpp
 @@ -386,6 +386,11 @@ static bool tensor_allows_quantization(const llama_model_quantize_params * param
@@ -356,7 +356,7 @@ index 69a453e15d250a7dd92551d7fcff0e1a8bd61090..7d24bcf24adff17cf453b291d469f6d6
      if (arch == LLM_ARCH_KIMI_K31) {
          quantize &= name.find("indexer.attn_q_b") == std::string::npos;
 diff --git a/src/models/dflash.cpp b/src/models/dflash.cpp
-index 5cb6987190eecb29452791281771fb7586f573a9..4bbe706da6c24271e49b03fcd7d034b551c21dd7 100644
+index 5cb698719..4bbe706da 100644
 --- a/src/models/dflash.cpp
 +++ b/src/models/dflash.cpp
 @@ -138,7 +138,13 @@ void llama_model_dflash::load_arch_tensors(llama_model_loader &) {
@@ -616,7 +616,7 @@ index 5cb6987190eecb29452791281771fb7586f573a9..4bbe706da6c24271e49b03fcd7d034b5
  
  std::unique_ptr<llm_graph_context> llama_model_dflash::build_arch_graph(const llm_graph_params & params) const {
 diff --git a/src/models/models.h b/src/models/models.h
-index 348dda5125bb6f26c34b97ce10d7f59ac684dcb4..fa83389204a2df78d40d73cada468ab4cbb3e4ed 100644
+index 348dda512..fa8338920 100644
 --- a/src/models/models.h
 +++ b/src/models/models.h
 @@ -1801,6 +1801,13 @@ struct llama_model_eagle3 : public llama_model_base {
@@ -643,3 +643,6 @@ index 348dda5125bb6f26c34b97ce10d7f59ac684dcb4..fa83389204a2df78d40d73cada468ab4
          graph_base(const llm_graph_params & params);
  
          ggml_tensor * build_inject();
+-- 
+2.54.0 (Apple Git-157)
+

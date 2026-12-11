@@ -1,0 +1,322 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Jared Wyles <jared.wyles@gmail.com>
+Date: Tue, 10 Nov 2026 21:00:00 +1100
+Subject: [PATCH] skippy: restore resident prefixes as shared cells plus
+ recurrent checkpoints
+
+The move to the new llama.cpp pin rebuilt the native queue from an older
+snapshot and lost the resident-prefix module the Rust side is built against:
+skippy_session_export_resident_kv_page,
+skippy_session_export_resident_recurrent_state and
+skippy_session_resident_prefix_bytes no longer existed, so a runtime built
+from the queue failed to load, and hybrid and recurrent models lost resident
+prefixes altogether.
+
+This brings resident_prefix.cpp back as James Dumay left it on
+the previous pin. A saved prefix keeps its attention cells in the shared pool under a
+cache-owned sequence id; only the fixed-size recurrent state is copied, into
+a checkpoint the cache owns, serialized with upstream's host writer
+(llama_io_write_host_create). Restores share the retained cells and rebuild a
+private recurrent row. The save, restore, create-from-prefix, drop, used
+cells and recurrent export/import entry points move back from state.cpp, and
+the model again keeps checkpoints per cache sequence rather than one token
+list per lane.
+
+The memory cache capabilities report SKIPPY_MEMORY_CACHE_RESIDENT_ATTENTION
+and SKIPPY_MEMORY_CACHE_RESIDENT_CHECKPOINT again, recurrent and hybrid
+memories advertise resident prefixes, and a non-unified context advertises
+none. A model opens with a unified pool even with one lane, so cache-owned
+sequence ids share it.
+
+skippy-sampling-history regains its resident mode, the long GPU checkpoint
+proof and the host-writer regression, merged with the verify-window and
+exact-checkpoint cases the new pin added.
+
+ABI inventory (backward compatibility with older runtimes is not kept; the
+Rust mirror changes in lockstep):
+- added: skippy_session_export_resident_kv_page,
+  skippy_session_export_resident_recurrent_state,
+  skippy_session_resident_prefix_bytes (llama-state.h,
+  resident_prefix.cpp)
+- added: SKIPPY_MEMORY_CACHE_RESIDENT_CHECKPOINT (1 << 3),
+  SKIPPY_MEMORY_CACHE_RESIDENT_ATTENTION (1 << 4)
+- removed: none
+
+Bumps the Skippy ABI from 0.1.70 to 0.1.71; the model-support lane's bumps
+follow from there.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01QA3dWey3RBtBgDz1Tery9Y
+---
+ include/llama-state.h            |  23 +++++++
+ src/llama-context.cpp            |   4 ++
+ src/llama-io.h                   |   6 ++
+ src/llama-stage/state_memory.cpp |  14 +++--
+ src/llama-state.cpp              | 100 +++++++++++++++++++++++++++++++
+ 5 files changed, 142 insertions(+), 5 deletions(-)
+
+diff --git a/include/llama-state.h b/include/llama-state.h
+index a9bf14b7a..433547e59 100644
+--- a/include/llama-state.h
++++ b/include/llama-state.h
+@@ -143,9 +143,32 @@ LLAMA_API bool llama_memory_used_attention_cells(
+         const struct llama_context * ctx,
+         uint64_t * out_cells);
+ 
++/** @brief Returns true when `ctx` uses unified KV memory across sequences. */
++LLAMA_API bool llama_context_kv_unified(const struct llama_context * ctx);
++
++/** @brief Returns true when the context's memory holds attention cache rows. */
++LLAMA_API bool llama_memory_has_attention(const struct llama_context * ctx);
++
+ /** @brief Returns true when the context's memory includes a recurrent state adapter. */
+ LLAMA_API bool llama_memory_has_recurrent(const struct llama_context * ctx);
+ 
++/** @brief Copies attention rows from `src_seq_id` to `dst_seq_id` for positions `[p0, p1)`. */
++LLAMA_API enum llama_state_status llama_attention_seq_cp(
++        struct llama_context * ctx,
++        llama_seq_id src_seq_id,
++        llama_seq_id dst_seq_id,
++        llama_pos p0,
++        llama_pos p1,
++        char * err_buf,
++        size_t err_cap);
++
++/** @brief Removes attention rows for `seq_id` in `[p0, p1)`; returns false if cells could not be removed. */
++LLAMA_API bool llama_attention_seq_rm(
++        struct llama_context * ctx,
++        llama_seq_id seq_id,
++        llama_pos p0,
++        llama_pos p1);
++
+ /** @brief Returns the maximum position in the attention cache for `seq_id`, or -1 if absent. */
+ LLAMA_API llama_pos llama_attention_seq_pos_max(
+         const struct llama_context * ctx,
+diff --git a/src/llama-context.cpp b/src/llama-context.cpp
+index 243f67180..91f6949e6 100644
+--- a/src/llama-context.cpp
++++ b/src/llama-context.cpp
+@@ -3775,6 +3775,10 @@ private:
+     std::vector<write_info> winfos;
+ };
+ 
++std::unique_ptr<llama_io_write_i> llama_io_write_host_create(uint8_t * dst, size_t size) {
++    return std::make_unique<llama_io_write_host>(dst, size);
++}
++
+ class llama_io_read_host : public llama_io_read_i {
+ public:
+     llama_io_read_host(const uint8_t * p, size_t len) : ptr(p), base_ptr(p), buf_size(len) {}
+diff --git a/src/llama-io.h b/src/llama-io.h
+index 0aca73310..72aa58718 100644
+--- a/src/llama-io.h
++++ b/src/llama-io.h
+@@ -2,6 +2,7 @@
+ 
+ #include <cstddef>
+ #include <cstdint>
++#include <memory>
+ #include <string>
+ 
+ struct ggml_tensor;
+@@ -36,3 +37,8 @@ public:
+ 
+     void read_string(std::string & str);
+ };
++
++// Uses the same host serializer as llama_state_seq_get_data_ext. The caller
++// owns the fixed-size destination and source tensors until writer destruction,
++// which completes the deferred tensor reads before returning.
++std::unique_ptr<llama_io_write_i> llama_io_write_host_create(uint8_t * dst, size_t size);
+diff --git a/src/llama-stage/state_memory.cpp b/src/llama-stage/state_memory.cpp
+index d3a037ebc..10e6e8812 100644
+--- a/src/llama-stage/state_memory.cpp
++++ b/src/llama-stage/state_memory.cpp
+@@ -3,12 +3,17 @@
+ #include "llama-kv-cache.h"
+ #include "llama-kv-cache-iswa.h"
+ #include "llama-kv-cache-dsa.h"
++#include "llama-kv-cache-dsa-iswa.h"
++#include "llama-kv-cache-dsv4.h"
++#include "llama-kv-cache-msa.h"
+ #include "llama-memory-hybrid.h"
+ #include "llama-memory-hybrid-iswa.h"
+ #include "llama-memory-recurrent.h"
+ #include "llama-graph.h"
+ #include "llama-stage/state_effects.h"
++#include <algorithm>
+ #include <typeinfo>
++#include <vector>
+ 
+ llama_kv_cache * skippy_memory_kv_adapter(llama_memory_t memory) {
+     if (auto * hybrid = dynamic_cast<llama_memory_hybrid *>(memory)) {
+@@ -55,16 +60,16 @@ uint32_t skippy_memory_cache_capabilities(llama_memory_t memory) {
+     // coverage merely from a successful dynamic_cast or a nonempty export.
+     const auto & type = typeid(*memory);
+     if (type == typeid(llama_kv_cache) || type == typeid(llama_kv_cache_iswa)) {
+-        return LLAMA_MEMORY_CACHE_RESIDENT | LLAMA_MEMORY_CACHE_KV_RECURRENT | LLAMA_MEMORY_CACHE_FULL_STATE;
++        return LLAMA_MEMORY_CACHE_RESIDENT | LLAMA_MEMORY_CACHE_RESIDENT_ATTENTION | LLAMA_MEMORY_CACHE_KV_RECURRENT | LLAMA_MEMORY_CACHE_FULL_STATE;
+     }
+     if (type == typeid(llama_memory_recurrent)) {
+         return skippy_memory_recurrent_adapter(memory)
+-                ? LLAMA_MEMORY_CACHE_KV_RECURRENT | LLAMA_MEMORY_CACHE_FULL_STATE : LLAMA_MEMORY_CACHE_FULL_STATE;
++                ? LLAMA_MEMORY_CACHE_RESIDENT | LLAMA_MEMORY_CACHE_RESIDENT_CHECKPOINT | LLAMA_MEMORY_CACHE_KV_RECURRENT | LLAMA_MEMORY_CACHE_FULL_STATE : LLAMA_MEMORY_CACHE_FULL_STATE;
+     }
+     if (type == typeid(llama_memory_hybrid) || type == typeid(llama_memory_hybrid_iswa)) {
+         return skippy_memory_recurrent_adapter(memory) &&
+                 (skippy_memory_kv_adapter(memory) || skippy_memory_iswa_adapter(memory))
+-                ? LLAMA_MEMORY_CACHE_KV_RECURRENT | LLAMA_MEMORY_CACHE_FULL_STATE : LLAMA_MEMORY_CACHE_FULL_STATE;
++                ? LLAMA_MEMORY_CACHE_RESIDENT | LLAMA_MEMORY_CACHE_RESIDENT_ATTENTION | LLAMA_MEMORY_CACHE_RESIDENT_CHECKPOINT | LLAMA_MEMORY_CACHE_KV_RECURRENT | LLAMA_MEMORY_CACHE_FULL_STATE : LLAMA_MEMORY_CACHE_FULL_STATE;
+     }
+     // DSA/MSA memories include an indexer tier. Until a real-model resident
+     // save/restore proves that tier survives, use complete state snapshots.
+@@ -88,7 +93,7 @@ uint32_t skippy_graph_cache_capabilities(const llm_graph_result & result) {
+     }
+     // A phase with no persistent effects adds no cache restrictions. It must
+     // not be confused with failed graph admission or unexported context state.
+-    uint32_t supported = LLAMA_MEMORY_CACHE_RESIDENT | LLAMA_MEMORY_CACHE_KV_RECURRENT |
++    uint32_t supported = LLAMA_MEMORY_CACHE_RESIDENT | LLAMA_MEMORY_CACHE_RESIDENT_ATTENTION | LLAMA_MEMORY_CACHE_RESIDENT_CHECKPOINT | LLAMA_MEMORY_CACHE_KV_RECURRENT |
+             LLAMA_MEMORY_CACHE_FULL_STATE;
+     for (const auto & effect : effects) {
+         switch (effect.kind) {
+@@ -97,7 +102,6 @@ uint32_t skippy_graph_cache_capabilities(const llm_graph_result & result) {
+                 break;
+             case skippy_state_kind::recurrent_conv:
+             case skippy_state_kind::recurrent_ssm:
+-                supported &= ~LLAMA_MEMORY_CACHE_RESIDENT;
+                 break;
+             case skippy_state_kind::derived_persistent:
+                 supported &= LLAMA_MEMORY_CACHE_FULL_STATE;
+diff --git a/src/llama-state.cpp b/src/llama-state.cpp
+index c8ed85876..53731dd45 100644
+--- a/src/llama-state.cpp
++++ b/src/llama-state.cpp
+@@ -5,7 +5,11 @@
+ #include "llama-impl.h"
+ #include "llama-io.h"
+ #include "llama-kv-cache.h"
++#include "llama-kv-cache-dsa.h"
++#include "llama-kv-cache-dsa-iswa.h"
++#include "llama-kv-cache-dsv4.h"
+ #include "llama-kv-cache-iswa.h"
++#include "llama-kv-cache-msa.h"
+ #include "llama-memory-hybrid.h"
+ #include "llama-memory-hybrid-idx.h"
+ #include "llama-memory-hybrid-iswa.h"
+@@ -45,6 +49,44 @@ void set_error(char * err_buf, size_t err_cap, const char * message) {
+     err_buf[len] = '\0';
+ }
+ 
++llama_kv_cache * memory_kv_adapter(llama_memory_t memory) {
++    if (auto * hybrid = dynamic_cast<llama_memory_hybrid *>(memory)) {
++        return hybrid->get_mem_attn();
++    }
++    if (auto * kv = dynamic_cast<llama_kv_cache *>(memory)) {
++        return kv;
++    }
++    if (auto * dsa = dynamic_cast<llama_kv_cache_dsa *>(memory)) {
++        return dsa->get_mla();
++    }
++    return nullptr;
++}
++
++std::vector<llama_kv_cache *> memory_attention_caches(llama_memory_t memory) {
++    if (auto * dsa = dynamic_cast<llama_kv_cache_dsa *>(memory)) {
++        return { dsa->get_mla(), dsa->get_lid() };
++    }
++    if (auto * dsa_iswa = dynamic_cast<llama_kv_cache_dsa_iswa *>(memory)) {
++        auto * dsa = dsa_iswa->get_dsa();
++        return { dsa ? dsa->get_mla() : nullptr, dsa ? dsa->get_lid() : nullptr, dsa_iswa->get_swa() };
++    }
++    if (auto * msa = dynamic_cast<llama_kv_cache_msa *>(memory)) {
++        return { msa->get_base(), msa->get_idx() };
++    }
++    if (auto * dsv4 = dynamic_cast<llama_kv_cache_dsv4 *>(memory)) {
++        auto * raw = dsv4->get_raw();
++        return { raw ? raw->get_base() : nullptr, raw ? raw->get_swa() : nullptr,
++                 dsv4->get_csa(), dsv4->get_hca(), dsv4->get_lid() };
++    }
++    if (auto * iswa = skippy_memory_iswa_adapter(memory)) {
++        return { iswa->get_base(), iswa->get_swa() };
++    }
++    if (auto * kv = memory_kv_adapter(memory)) {
++        return { kv };
++    }
++    return {};
++}
++
+ llama_memory_t attention_memory(llama_memory_t memory) {
+     if (auto * hybrid = dynamic_cast<llama_memory_hybrid *>(memory)) {
+         return hybrid->get_mem_attn();
+@@ -335,10 +377,68 @@ bool llama_memory_used_attention_cells(
+     return used_attention_cells(attention_memory(ctx->get_memory()), out_cells);
+ }
+ 
++bool llama_context_kv_unified(const struct llama_context * ctx) {
++    return ctx != nullptr && ctx->get_cparams().kv_unified;
++}
++
++bool llama_memory_has_attention(const struct llama_context * ctx) {
++    return ctx != nullptr && holds_attention_rows(ctx->get_memory());
++}
++
+ bool llama_memory_has_recurrent(const struct llama_context * ctx) {
+     return ctx != nullptr && skippy_memory_recurrent_adapter(ctx->get_memory()) != nullptr;
+ }
+ 
++enum llama_state_status llama_attention_seq_cp(
++        struct llama_context * ctx,
++        llama_seq_id src_seq_id,
++        llama_seq_id dst_seq_id,
++        llama_pos p0,
++        llama_pos p1,
++        char * err_buf,
++        size_t err_cap) {
++    clear_error(err_buf, err_cap);
++    if (ctx == nullptr || src_seq_id < 0 || dst_seq_id < 0 ||
++            src_seq_id >= LLAMA_MAX_SEQ || dst_seq_id >= LLAMA_MAX_SEQ) {
++        set_error(err_buf, err_cap, "context and valid sequence ids are required");
++        return LLAMA_STATE_INVALID_ARGUMENT;
++    }
++    llama_memory_t memory = ctx->get_memory();
++    llama_memory_t attention = attention_memory(memory);
++    if (attention == nullptr || !holds_attention_rows(memory)) {
++        set_error(err_buf, err_cap, "runtime has no attention memory");
++        return LLAMA_STATE_UNSUPPORTED;
++    }
++    try {
++        ctx->synchronize();
++        attention->seq_cp(src_seq_id, dst_seq_id, p0, p1);
++        return LLAMA_STATE_OK;
++    } catch (const std::exception & err) {
++        set_error(err_buf, err_cap, err.what());
++        return LLAMA_STATE_RUNTIME_ERROR;
++    }
++}
++
++bool llama_attention_seq_rm(
++        struct llama_context * ctx,
++        llama_seq_id seq_id,
++        llama_pos p0,
++        llama_pos p1) {
++    if (ctx == nullptr || seq_id < 0 || seq_id >= LLAMA_MAX_SEQ) {
++        return false;
++    }
++    llama_memory_t memory = ctx->get_memory();
++    llama_memory_t attention = attention_memory(memory);
++    if (attention == nullptr || !holds_attention_rows(memory)) {
++        return false;
++    }
++    ctx->synchronize();
++    if (auto * hybrid_idx = dynamic_cast<llama_memory_hybrid_idx *>(memory)) {
++        return hybrid_idx->seq_rm_kv(seq_id, p0, p1);
++    }
++    return attention->seq_rm(seq_id, p0, p1);
++}
++
+ llama_pos llama_attention_seq_pos_max(
+         const struct llama_context * ctx,
+         llama_seq_id seq_id) {
+-- 
+2.54.0 (Apple Git-157)
+

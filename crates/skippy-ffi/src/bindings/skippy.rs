@@ -564,6 +564,25 @@ unsafe extern "C" {
         out_tensor: *mut *const ggml_tensor,
     ) -> bool;
 }
+unsafe extern "C" {
+    pub fn llama_model_n_pos_per_embd(model: *const llama_model) -> i32;
+}
+unsafe extern "C" {
+    pub fn llama_context_set_external_mtp_capture(ctx: *mut llama_context, enable: bool);
+}
+unsafe extern "C" {
+    pub fn llama_context_take_external_mtp_embeddings(
+        ctx: *mut llama_context,
+        out_data: *mut *const f32,
+        out_floats: *mut usize,
+    ) -> bool;
+}
+unsafe extern "C" {
+    pub fn llama_context_set_mtp_context(ctx: *mut llama_context, mtp_ctx: *mut llama_context);
+}
+unsafe extern "C" {
+    pub fn llama_context_mtp_context(ctx: *const llama_context) -> *mut llama_context;
+}
 #[repr(u32)]
 #[doc = " @brief Status code returned by fallible llama state C API calls."]
 #[derive(Debug, Copy, Clone, Hash, PartialEq, Eq)]

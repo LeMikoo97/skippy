@@ -1,4 +1,4 @@
-From 4223419f23f74a7a854cc5cde2b969a51d456046 Mon Sep 17 00:00:00 2001
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: James Dumay <james@generalinference.xyz>
 Date: Tue, 13 Oct 2026 22:06:42 +1100
 Subject: [PATCH] feat(skippy): define graph-derived native ABI
@@ -15,7 +15,7 @@ Subject: [PATCH] feat(skippy): define graph-derived native ABI
 
 diff --git a/include/llama-stage-plan.h b/include/llama-stage-plan.h
 new file mode 100644
-index 0000000000000000000000000000000000000000..9e9396d9caf8bbb340f9adfb20b8d0d0a57b615c
+index 000000000..9e9396d9c
 --- /dev/null
 +++ b/include/llama-stage-plan.h
 @@ -0,0 +1,277 @@
@@ -298,7 +298,7 @@ index 0000000000000000000000000000000000000000..9e9396d9caf8bbb340f9adfb20b8d0d0
 +#endif // LLAMA_STAGE_PLAN_H
 diff --git a/include/llama-stage.h b/include/llama-stage.h
 new file mode 100644
-index 0000000000000000000000000000000000000000..13e0d8fa7bab47278c85f9d7a1b721804e14d49f
+index 000000000..13e0d8fa7
 --- /dev/null
 +++ b/include/llama-stage.h
 @@ -0,0 +1,199 @@
@@ -503,7 +503,7 @@ index 0000000000000000000000000000000000000000..13e0d8fa7bab47278c85f9d7a1b72180
 +#endif // LLAMA_STAGE_H
 diff --git a/include/llama-state.h b/include/llama-state.h
 new file mode 100644
-index 0000000000000000000000000000000000000000..a9bf14b7a346be7e457d39d45099ac7c174b6981
+index 000000000..a9bf14b7a
 --- /dev/null
 +++ b/include/llama-state.h
 @@ -0,0 +1,253 @@
@@ -761,7 +761,7 @@ index 0000000000000000000000000000000000000000..a9bf14b7a346be7e457d39d45099ac7c
 +
 +#endif // LLAMA_STATE_H
 diff --git a/include/llama.h b/include/llama.h
-index 9cc17a82b529098c8849f3f023f22818bf3d64eb..ff573065f727bc3ec5666e3893dc44c6a9b877aa 100644
+index 9cc17a82b..ff573065f 100644
 --- a/include/llama.h
 +++ b/include/llama.h
 @@ -1700,6 +1700,130 @@ extern "C" {
@@ -895,3 +895,6 @@ index 9cc17a82b529098c8849f3f023f22818bf3d64eb..ff573065f727bc3ec5666e3893dc44c6
      //
      // Performance utils
      //
+-- 
+2.54.0 (Apple Git-157)
+

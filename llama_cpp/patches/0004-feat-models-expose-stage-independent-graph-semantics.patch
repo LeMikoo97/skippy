@@ -1,53 +1,53 @@
-From 57f5653c7b91c56761502778040204169b08cfb0 Mon Sep 17 00:00:00 2001
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: James Dumay <james@generalinference.xyz>
 Date: Tue, 13 Oct 2026 22:06:42 +1100
 Subject: [PATCH] feat(models): expose stage-independent graph semantics
 
 ---
- src/llama-context.cpp            |   19 +-
- src/llama-context.h              |    3 +-
- src/llama-graph.cpp              | 1421 +++++++++++++++++++++++++++---
- src/llama-graph.h                |  282 +++++-
- src/llama-kv-cache.cpp           |   18 -
- src/llama-kv-cache.h             |    5 +
- src/models/bailingmoe3.cpp       |   12 +-
- src/models/bitnet.cpp            |    4 +-
- src/models/chameleon.cpp         |   25 +-
- src/models/deepseek32.cpp        |   18 +-
- src/models/deepseek4.cpp         |   38 +-
- src/models/delta-net-base.cpp    |   17 +-
- src/models/gemma4.cpp            |    5 +-
- src/models/glm-dsa.cpp           |   70 +-
- src/models/glm4-moe.cpp          |    9 +-
- src/models/glm4.cpp              |    9 +-
- src/models/granite-swa.cpp       |   36 +-
- src/models/granite-switch.cpp    |   53 +-
- src/models/kimi-k3.cpp           |   44 +-
- src/models/kimi-k31.cpp          |    6 +-
- src/models/kimi-linear.cpp       |   31 +-
- src/models/lfm-base.cpp          |    4 +-
- src/models/mamba-base.cpp        |   57 +-
- src/models/mimo2.cpp             |   15 +-
- src/models/minicpm3.cpp          |    4 +-
- src/models/minimax-01.cpp        |   13 +-
- src/models/minimax-m3.cpp        |   50 +-
- src/models/models.h              |    5 +
- src/models/nemotron-h-moe.cpp    |   42 +-
- src/models/nemotron-h.cpp        |   11 +-
- src/models/qwen2moe.cpp          |    5 +-
- src/models/qwen35.cpp            |    3 +-
- src/models/qwen35moe.cpp         |    3 +-
- src/models/qwen3next.cpp         |    5 +-
- src/models/qwen3vl.cpp           |    3 +-
- src/models/qwen4exp.cpp          |   16 +-
- src/models/rwkv6-base.cpp        |    9 +-
- src/models/rwkv6.cpp             |    2 +-
- src/models/rwkv7-base.cpp        |    9 +-
- src/skippy/stage_realization.cpp |   15 +-
+ src/llama-context.cpp                 |   19 +-
+ src/llama-context.h                   |    3 +-
+ src/llama-graph.cpp                   | 1421 +++++++++++++++++++++++--
+ src/llama-graph.h                     |  282 ++++-
+ src/llama-kv-cache.cpp                |   18 -
+ src/llama-kv-cache.h                  |    5 +
+ src/llama-stage/stage_realization.cpp |   15 +-
+ src/models/bailingmoe3.cpp            |   12 +-
+ src/models/bitnet.cpp                 |    4 +-
+ src/models/chameleon.cpp              |   25 +-
+ src/models/deepseek32.cpp             |   18 +-
+ src/models/deepseek4.cpp              |   38 +-
+ src/models/delta-net-base.cpp         |   17 +-
+ src/models/gemma4.cpp                 |    5 +-
+ src/models/glm-dsa.cpp                |   70 +-
+ src/models/glm4-moe.cpp               |    9 +-
+ src/models/glm4.cpp                   |    9 +-
+ src/models/granite-swa.cpp            |   36 +-
+ src/models/granite-switch.cpp         |   53 +-
+ src/models/kimi-k3.cpp                |   44 +-
+ src/models/kimi-k31.cpp               |    6 +-
+ src/models/kimi-linear.cpp            |   31 +-
+ src/models/lfm-base.cpp               |    4 +-
+ src/models/mamba-base.cpp             |   57 +-
+ src/models/mimo2.cpp                  |   15 +-
+ src/models/minicpm3.cpp               |    4 +-
+ src/models/minimax-01.cpp             |   13 +-
+ src/models/minimax-m3.cpp             |   50 +-
+ src/models/models.h                   |    5 +
+ src/models/nemotron-h-moe.cpp         |   42 +-
+ src/models/nemotron-h.cpp             |   11 +-
+ src/models/qwen2moe.cpp               |    5 +-
+ src/models/qwen35.cpp                 |    3 +-
+ src/models/qwen35moe.cpp              |    3 +-
+ src/models/qwen3next.cpp              |    5 +-
+ src/models/qwen3vl.cpp                |    3 +-
+ src/models/qwen4exp.cpp               |   16 +-
+ src/models/rwkv6-base.cpp             |    9 +-
+ src/models/rwkv6.cpp                  |    2 +-
+ src/models/rwkv7-base.cpp             |    9 +-
  40 files changed, 2053 insertions(+), 343 deletions(-)
 
 diff --git a/src/llama-context.cpp b/src/llama-context.cpp
-index 030cbf937bb82709cfd5ec49982cceff3231153f..2d02415f333ac0bf12197ad12bcf370a6696ce08 100644
+index aa666efe6..79c56cc04 100644
 --- a/src/llama-context.cpp
 +++ b/src/llama-context.cpp
 @@ -722,7 +722,7 @@ void llama_context::resolve_fused_ops(
@@ -112,7 +112,7 @@ index 030cbf937bb82709cfd5ec49982cceff3231153f..2d02415f333ac0bf12197ad12bcf370a
          /*.computation_generation=*/ computation_generation,
          /*.n_outputs   =*/ n_outputs,
 diff --git a/src/llama-context.h b/src/llama-context.h
-index 7dd41ac8af55d7c15bcc925fabe3e227f25092dd..77304c1153abd0604ae0916d6489c733a2cf7a8f 100644
+index 7dd41ac8a..77304c115 100644
 --- a/src/llama-context.h
 +++ b/src/llama-context.h
 @@ -329,7 +329,8 @@ public:
@@ -126,7 +126,7 @@ index 7dd41ac8af55d7c15bcc925fabe3e227f25092dd..77304c1153abd0604ae0916d6489c733
      bool get_activation_boundary(enum ggml_type & type, uint64_t & elements_per_token, uint64_t & bytes_per_token) const;
      bool get_input_activation_boundary(enum ggml_type & type, uint64_t & elements_per_token, uint64_t & bytes_per_token) const;
 diff --git a/src/llama-graph.cpp b/src/llama-graph.cpp
-index 31200d0d1267f7e91312bde9f8ef2c4245cd1cca..4b4f73e2f9c6962a98f3e52aa6a5556a468efb03 100644
+index 31200d0d1..4b4f73e2f 100644
 --- a/src/llama-graph.cpp
 +++ b/src/llama-graph.cpp
 @@ -17,6 +17,7 @@
@@ -2187,16 +2187,16 @@ index 31200d0d1267f7e91312bde9f8ef2c4245cd1cca..4b4f73e2f9c6962a98f3e52aa6a5556a
      inp->self_rel_pos = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, attn_ctx->get_base()->get_n_kv(), ubatch.n_tokens);
      ggml_set_input(inp->self_rel_pos);
 diff --git a/src/llama-graph.h b/src/llama-graph.h
-index c7488ff29cd14c4cf7df3cebcd42ca0086d8ed9c..60ae9769df9cedf980d5f759045e631ac08d522f 100644
+index c7488ff29..d6b9446d7 100644
 --- a/src/llama-graph.h
 +++ b/src/llama-graph.h
 @@ -5,11 +5,17 @@
  #include "llama-hparams.h"
  #include "llama-adapter.h"
  
-+#include "skippy/block_boundaries.h"
-+#include "skippy/graph_identity.h"
-+#include "skippy/state_effects.h"
++#include "llama-stage/block_boundaries.h"
++#include "llama-stage/graph_identity.h"
++#include "llama-stage/state_effects.h"
 +
 +#include <array>
  #include <cstdint>
@@ -2650,7 +2650,7 @@ index c7488ff29cd14c4cf7df3cebcd42ca0086d8ed9c..60ae9769df9cedf980d5f759045e631a
      ggml_tensor * build_rwkv_token_shift_load(
          llm_graph_input_rs * inp,
 diff --git a/src/llama-kv-cache.cpp b/src/llama-kv-cache.cpp
-index cd770e13101b6dc9b5b8f7cb3748e46a51f954f1..2837f7bc2773be914e33fe91fa48875ae040dca7 100644
+index cd770e131..2837f7bc2 100644
 --- a/src/llama-kv-cache.cpp
 +++ b/src/llama-kv-cache.cpp
 @@ -3449,24 +3449,6 @@ void llama_kv_cache::set_input_pos_rel_flat(ggml_tensor * dst, const llama_ubatc
@@ -2679,7 +2679,7 @@ index cd770e13101b6dc9b5b8f7cb3748e46a51f954f1..2837f7bc2773be914e33fe91fa48875a
      // M-RoPE needs the 2D position, the PLE / Engram n-gram hashes need the token id
      return hparams.n_pos_per_embd() > 1 || hparams.ple_n_heads > 0;
 diff --git a/src/llama-kv-cache.h b/src/llama-kv-cache.h
-index 00155dd43b9e968e79e10b2e89d0065e1250a956..c380a3dcc98e654cb0f542c30add3d049db8bb40 100644
+index 00155dd43..c380a3dcc 100644
 --- a/src/llama-kv-cache.h
 +++ b/src/llama-kv-cache.h
 @@ -310,6 +310,10 @@ public:
@@ -2701,8 +2701,34 @@ index 00155dd43b9e968e79e10b2e89d0065e1250a956..c380a3dcc98e654cb0f542c30add3d04
  
      // see llama_kv_cache::get_prev_tokens()
      void get_prev_tokens(const llama_ubatch & ubatch, uint32_t n, std::vector<llama_token> & res) const;
+diff --git a/src/llama-stage/stage_realization.cpp b/src/llama-stage/stage_realization.cpp
+index 4a91e986b..481528345 100644
+--- a/src/llama-stage/stage_realization.cpp
++++ b/src/llama-stage/stage_realization.cpp
+@@ -277,14 +277,13 @@ void skippy_realize_stage_graph(
+     explicit_import_token_axes.reserve(selection.activation_imports.size());
+     for (size_t index = 0; index < selection.activation_imports.size(); ++index) {
+         const ggml_tensor * source = selection.activation_imports[index];
+-        if (index < params.build_inputs.activation_frontier.size()) {
+-            const int32_t admitted_axis = params.build_inputs.activation_frontier[index].token_axis;
+-            import_token_axes.push_back(skippy_activation_token_axis(source, params.ubatch.n_tokens, admitted_axis));
+-            explicit_import_token_axes.push_back(admitted_axis >= 0);
+-        } else {
+-            import_token_axes.push_back(infer_token_axis(source, params.ubatch.n_tokens));
+-            explicit_import_token_axes.push_back(false);
+-        }
++        const int32_t admitted_axis = index < params.build_inputs.activation_frontier.size()
++                ? params.build_inputs.activation_frontier[index].token_axis : -1;
++        const int32_t prepared_axis = index < params.activation_import_token_axes.size()
++                ? params.activation_import_token_axes[index] : -1;
++        const int32_t axis = admitted_axis >= 0 ? admitted_axis : prepared_axis;
++        import_token_axes.push_back(skippy_activation_token_axis(source, params.ubatch.n_tokens, axis));
++        explicit_import_token_axes.push_back(axis >= 0);
+     }
+ 
+     std::unordered_map<const ggml_tensor *, ggml_tensor *> replacements;
 diff --git a/src/models/bailingmoe3.cpp b/src/models/bailingmoe3.cpp
-index 112ad927617b82b9c157a1e19f785129fc44e286..06295e71b6fad4e07c6599e1205a3dedbcc4004a 100644
+index 112ad9276..06295e71b 100644
 --- a/src/models/bailingmoe3.cpp
 +++ b/src/models/bailingmoe3.cpp
 @@ -184,7 +184,7 @@ ggml_tensor * llama_model_bailingmoe3::graph::build_causal_conv1d(
@@ -2753,7 +2779,7 @@ index 112ad927617b82b9c157a1e19f785129fc44e286..06295e71b6fad4e07c6599e1205a3ded
      ggml_tensor * ffn_inp = ggml_add(ctx0, cur, inpSA);
      cur = build_norm(ffn_inp, layer.ffn_norm, nullptr, LLM_NORM_RMS, il);
 diff --git a/src/models/bitnet.cpp b/src/models/bitnet.cpp
-index 5c2145a4fb3fb8d2fdad9940789b77cc15a36b59..981c2ee474ea4db65d4bc3ac721bc2d9c4a21615 100644
+index 5c2145a4f..981c2ee47 100644
 --- a/src/models/bitnet.cpp
 +++ b/src/models/bitnet.cpp
 @@ -16,6 +16,7 @@ void llama_model_bitnet::load_arch_tensors(llama_model_loader &) {
@@ -2775,7 +2801,7 @@ index 5c2145a4fb3fb8d2fdad9940789b77cc15a36b59..981c2ee474ea4db65d4bc3ac721bc2d9
      cb(cur, "result_output", -1);
      res->t_logits = cur;
 diff --git a/src/models/chameleon.cpp b/src/models/chameleon.cpp
-index 599890705969f595cad8027710f56bd228149fa2..9dc6644d24c063ec8a36f497813bfc5794374315 100644
+index 599890705..9dc6644d2 100644
 --- a/src/models/chameleon.cpp
 +++ b/src/models/chameleon.cpp
 @@ -176,17 +176,20 @@ llama_model_chameleon::graph::graph(const llm_graph_params & params) : llm_graph
@@ -2811,7 +2837,7 @@ index 599890705969f595cad8027710f56bd228149fa2..9dc6644d24c063ec8a36f497813bfc57
      cb(cur, "result_output", -1);
      res->t_logits = cur;
 diff --git a/src/models/deepseek32.cpp b/src/models/deepseek32.cpp
-index 0f22161ec5863fae55bdac321c7db28dd512366a..522dd68e56544f583b7bdbb200fe08bc434d0ebb 100644
+index 0f22161ec..522dd68e5 100644
 --- a/src/models/deepseek32.cpp
 +++ b/src/models/deepseek32.cpp
 @@ -200,6 +200,8 @@ llama_model_deepseek32::graph::graph(const llm_graph_params & params) :
@@ -2855,7 +2881,7 @@ index 0f22161ec5863fae55bdac321c7db28dd512366a..522dd68e56544f583b7bdbb200fe08bc
  
              ggml_tensor * q = build_lora_mm(model.layers[il].wq_b, qr);
 diff --git a/src/models/deepseek4.cpp b/src/models/deepseek4.cpp
-index fb7fb304813704221d9bfa3ad99d5a0178206f6e..7fc139050734338fa4073f7af9d442fec681b268 100644
+index fb7fb3048..7fc139050 100644
 --- a/src/models/deepseek4.cpp
 +++ b/src/models/deepseek4.cpp
 @@ -12,7 +12,8 @@ void llama_model_deepseek4::load_arch_hparams(llama_model_loader & ml) {
@@ -2950,7 +2976,7 @@ index fb7fb304813704221d9bfa3ad99d5a0178206f6e..7fc139050734338fa4073f7af9d442fe
      cur = build_hc_head(inpL, model.hc_head_fn, model.hc_head_scale, model.hc_head_base);
      cb(cur, "mtp_hc_head", -1);
 diff --git a/src/models/delta-net-base.cpp b/src/models/delta-net-base.cpp
-index 4ea6fb757d90f1e78882fd4a2d170dab35d84a8a..692a320ee144df1e1a5551552970a5e104654034 100644
+index 4ea6fb757..692a320ee 100644
 --- a/src/models/delta-net-base.cpp
 +++ b/src/models/delta-net-base.cpp
 @@ -63,7 +63,7 @@ ggml_tensor * llm_build_delta_net_base::build_conv_state(
@@ -3006,7 +3032,7 @@ index 4ea6fb757d90f1e78882fd4a2d170dab35d84a8a..692a320ee144df1e1a5551552970a5e1
      return output;
  }
 diff --git a/src/models/gemma4.cpp b/src/models/gemma4.cpp
-index 2af261dd052e01afdc44c27b6aad0dde51b72e05..3f0e604cd71631c17f9b23cf126f2c02d5bf0afd 100644
+index 2af261dd0..3f0e604cd 100644
 --- a/src/models/gemma4.cpp
 +++ b/src/models/gemma4.cpp
 @@ -114,8 +114,9 @@ void llama_model_gemma4::load_arch_tensors(llama_model_loader &) {
@@ -3037,7 +3063,7 @@ index 2af261dd052e01afdc44c27b6aad0dde51b72e05..3f0e604cd71631c17f9b23cf126f2c02
  
          inp_per_layer = ggml_get_rows(ctx0, model.per_layer_tok_embd, inp->token0);
 diff --git a/src/models/glm-dsa.cpp b/src/models/glm-dsa.cpp
-index 5881933b2ced55eca1a91c42073467ac11a77c3c..998a8f98f870c2e9806d52c8647b2f355d0e492d 100644
+index 5881933b2..998a8f98f 100644
 --- a/src/models/glm-dsa.cpp
 +++ b/src/models/glm-dsa.cpp
 @@ -56,14 +56,77 @@ void llama_model_glm_dsa::load_arch_hparams(llama_model_loader & ml) {
@@ -3131,7 +3157,7 @@ index 5881933b2ced55eca1a91c42073467ac11a77c3c..998a8f98f870c2e9806d52c8647b2f35
      const uint32_t kv_lora_rank = hparams.n_lora_kv;
  
 diff --git a/src/models/glm4-moe.cpp b/src/models/glm4-moe.cpp
-index 73de9cbea9bffc2e9bd460aa8d4732ed7d46cdad..e6b73f2ca4b6457466deeeabd7766384fcd87d96 100644
+index 73de9cbea..e6b73f2ca 100644
 --- a/src/models/glm4-moe.cpp
 +++ b/src/models/glm4-moe.cpp
 @@ -285,13 +285,8 @@ llama_model_glm4_moe::graph::graph(const llm_graph_params & params) : llm_graph_
@@ -3151,7 +3177,7 @@ index 73de9cbea9bffc2e9bd460aa8d4732ed7d46cdad..e6b73f2ca4b6457466deeeabd7766384
      // inp_pos - contains the positions
      ggml_tensor * inp_pos = build_inp_pos();
 diff --git a/src/models/glm4.cpp b/src/models/glm4.cpp
-index f2f9c2f57009befd6ee3c1840a463d575f2780b9..bf6f34af0044938a5c2eda0015cbb138173998be 100644
+index f2f9c2f57..bf6f34af0 100644
 --- a/src/models/glm4.cpp
 +++ b/src/models/glm4.cpp
 @@ -77,13 +77,8 @@ llama_model_glm4::graph::graph(const llm_graph_params & params) : llm_graph_cont
@@ -3171,7 +3197,7 @@ index f2f9c2f57009befd6ee3c1840a463d575f2780b9..bf6f34af0044938a5c2eda0015cbb138
      // inp_pos - contains the positions
      ggml_tensor * inp_pos = build_inp_pos();
 diff --git a/src/models/granite-swa.cpp b/src/models/granite-swa.cpp
-index 021de4537613011f98b64b59a935792c7725fc87..0246e11365d7ee2adfb64768651b823c259fca73 100644
+index 021de4537..0246e1136 100644
 --- a/src/models/granite-swa.cpp
 +++ b/src/models/granite-swa.cpp
 @@ -53,7 +53,7 @@ void llama_model_granite_swa::load_arch_hparams(llama_model_loader & ml) {
@@ -3233,7 +3259,7 @@ index 021de4537613011f98b64b59a935792c7725fc87..0246e11365d7ee2adfb64768651b823c
  
              cur = ggml_add(ctx0, moe_out, ffn_shexp);
 diff --git a/src/models/granite-switch.cpp b/src/models/granite-switch.cpp
-index f6f1906c651c2438e6a5af263413d42636ab55c0..cb9a2eaacbfe98fa612a51ef1f62631c7f6a01a0 100644
+index f6f1906c6..cb9a2eaac 100644
 --- a/src/models/granite-switch.cpp
 +++ b/src/models/granite-switch.cpp
 @@ -22,8 +22,14 @@ void llama_model_granite_switch::load_arch_hparams(llama_model_loader & ml) {
@@ -3332,7 +3358,7 @@ index f6f1906c651c2438e6a5af263413d42636ab55c0..cb9a2eaacbfe98fa612a51ef1f62631c
  
      // embed the substituted ids directly; build_inp_embd would embed the raw tokens
 diff --git a/src/models/kimi-k3.cpp b/src/models/kimi-k3.cpp
-index 882c45811d92f48ba8cbf9a8187f853677adc229..be64d662a776293d9e55e4690e21fc983a28ac65 100644
+index 882c45811..be64d662a 100644
 --- a/src/models/kimi-k3.cpp
 +++ b/src/models/kimi-k3.cpp
 @@ -351,6 +351,35 @@ llama_model_kimi_k3::graph::graph(const llm_graph_params & params) :
@@ -3401,7 +3427,7 @@ index 882c45811d92f48ba8cbf9a8187f853677adc229..be64d662a776293d9e55e4690e21fc98
  
      const float eps_norm = hparams.f_norm_rms_eps;
 diff --git a/src/models/kimi-k31.cpp b/src/models/kimi-k31.cpp
-index 62719ba15f3f1268a449cd198e0a925c401911fe..5cda968252d133b3e1c12e7afaa836c1d717b748 100644
+index 62719ba15..5cda96825 100644
 --- a/src/models/kimi-k31.cpp
 +++ b/src/models/kimi-k31.cpp
 @@ -412,7 +412,7 @@ ggml_tensor * llama_model_kimi_k31::graph::build_kda_conv1d(
@@ -3432,7 +3458,7 @@ index 62719ba15f3f1268a449cd198e0a925c401911fe..5cda968252d133b3e1c12e7afaa836c1
  
      const float eps_norm = hparams.f_norm_rms_eps;
 diff --git a/src/models/kimi-linear.cpp b/src/models/kimi-linear.cpp
-index 81b147152c7e2d59f8557e7ff424d03eafd48256..778b39143ee7a963d498f9f6893d86b06ea0e2ac 100644
+index 81b147152..778b39143 100644
 --- a/src/models/kimi-linear.cpp
 +++ b/src/models/kimi-linear.cpp
 @@ -203,13 +203,13 @@ static ggml_tensor * causal_conv1d(ggml_cgraph * gf, ggml_context * ctx0, ggml_t
@@ -3503,7 +3529,7 @@ index 81b147152c7e2d59f8557e7ff424d03eafd48256..778b39143ee7a963d498f9f6893d86b0
              // Output gating g2 = g_b(g_a(x))
              ggml_tensor * cur_2d = ggml_reshape_2d(ctx0, cur, cur->ne[0], n_seq_tokens * n_seqs);
 diff --git a/src/models/lfm-base.cpp b/src/models/lfm-base.cpp
-index 03bf1c063ede1f0795e06d087fada6e204024077..599e24bbf3f4edc3bcb9be1e4d1b4f568e92b4e9 100644
+index 03bf1c063..599e24bbf 100644
 --- a/src/models/lfm-base.cpp
 +++ b/src/models/lfm-base.cpp
 @@ -37,7 +37,7 @@ ggml_tensor * llm_build_lfm_base::build_lfm_shortconv(const llama_memory_recurre
@@ -3525,7 +3551,7 @@ index 03bf1c063ede1f0795e06d087fada6e204024077..599e24bbf3f4edc3bcb9be1e4d1b4f56
      auto * conv_kernel = model.layers[il].shortconv.conv;
      auto * conv_out    = ggml_ssm_conv(ctx0, bx, conv_kernel);
 diff --git a/src/models/mamba-base.cpp b/src/models/mamba-base.cpp
-index 11ec79c76a0df5bcf588f08770b88dae1b2b3d7c..49b3eda7157830b966bd5ea0acf3bb3c7bf9e38f 100644
+index 11ec79c76..49b3eda71 100644
 --- a/src/models/mamba-base.cpp
 +++ b/src/models/mamba-base.cpp
 @@ -36,7 +36,8 @@ ggml_tensor * llm_build_mamba_base::build_mamba_layer(llm_graph_input_rs * inp,
@@ -3656,7 +3682,7 @@ index 11ec79c76a0df5bcf588f08770b88dae1b2b3d7c..49b3eda7157830b966bd5ea0acf3bb3c
          // grouped RMS norm
          if (model.layers[il].ssm_norm) {
 diff --git a/src/models/mimo2.cpp b/src/models/mimo2.cpp
-index 06f0adf00f7cf0f34b35a59b56ea30cac016fc79..5f1512eddfd7e520c90176cab5ef1a3c199c686c 100644
+index 06f0adf00..5f1512edd 100644
 --- a/src/models/mimo2.cpp
 +++ b/src/models/mimo2.cpp
 @@ -9,6 +9,9 @@ void llama_model_mimo2::load_arch_hparams(llama_model_loader & ml) {
@@ -3698,7 +3724,7 @@ index 06f0adf00f7cf0f34b35a59b56ea30cac016fc79..5f1512eddfd7e520c90176cab5ef1a3c
      ggml_tensor * head_norm_w = layer.nextn.shared_head_norm
              ? layer.nextn.shared_head_norm
 diff --git a/src/models/minicpm3.cpp b/src/models/minicpm3.cpp
-index 5c182d91d3f0e3bb00ba94c41d72805601618104..6db9fcc00de5aeb7d46375cc5b3c3a85dc986ee1 100644
+index 5c182d91d..6db9fcc00 100644
 --- a/src/models/minicpm3.cpp
 +++ b/src/models/minicpm3.cpp
 @@ -171,8 +171,8 @@ llama_model_minicpm3::graph::graph(const llm_graph_params & params) : llm_graph_
@@ -3713,7 +3739,7 @@ index 5c182d91d3f0e3bb00ba94c41d72805601618104..6db9fcc00de5aeb7d46375cc5b3c3a85
  
              cur = build_attn(inp_attn,
 diff --git a/src/models/minimax-01.cpp b/src/models/minimax-01.cpp
-index 14df1bfb4c676ffd78d0ec691bcf45522c14b0da..eed269ac59a73ae28a54b374069a17da3d4aaccb 100644
+index 14df1bfb4..eed269ac5 100644
 --- a/src/models/minimax-01.cpp
 +++ b/src/models/minimax-01.cpp
 @@ -273,7 +273,7 @@ llama_model_minimax_01::graph::graph(const llm_graph_params & params) : llm_grap
@@ -3751,7 +3777,7 @@ index 14df1bfb4c676ffd78d0ec691bcf45522c14b0da..eed269ac59a73ae28a54b374069a17da
              qkv = ggml_cont(ctx0, ggml_permute(ctx0, qkv, 0, 2, 1, 3));
              cb(qkv, "qkv_permuted", il);
 diff --git a/src/models/minimax-m3.cpp b/src/models/minimax-m3.cpp
-index 92c7ca757e0479752e6d7541597e16157d75b7d4..af245931e4462bb80fc8afc643c632bfc0f7a950 100644
+index 92c7ca757..af245931e 100644
 --- a/src/models/minimax-m3.cpp
 +++ b/src/models/minimax-m3.cpp
 @@ -18,11 +18,13 @@ void llama_model_minimax_m3::load_arch_hparams(llama_model_loader & ml) {
@@ -3854,7 +3880,7 @@ index 92c7ca757e0479752e6d7541597e16157d75b7d4..af245931e4462bb80fc8afc643c632bf
              msa_mf = ggml_cast(ctx0, msa_kqm, GGML_TYPE_F32);
          }
 diff --git a/src/models/models.h b/src/models/models.h
-index 128722e69d2ced73080c2370c9652a83e3d43efe..322f2286ef5a047d9d6848b13d080ceb1c16ff16 100644
+index 128722e69..322f2286e 100644
 --- a/src/models/models.h
 +++ b/src/models/models.h
 @@ -3310,6 +3310,11 @@ struct llama_model_kimi_k3 : public llama_model_base {
@@ -3870,7 +3896,7 @@ index 128722e69d2ced73080c2370c9652a83e3d43efe..322f2286ef5a047d9d6848b13d080ceb
                                        llm_graph_input_attn_k  * inp_attn_k,
                                        llm_graph_input_attn_kv * inp_attn_kv,
 diff --git a/src/models/nemotron-h-moe.cpp b/src/models/nemotron-h-moe.cpp
-index 05a02322315f8f1a080a10215908e8aa99bfb887..90d07963c1d5ee19aeff6f22f60d3cf7f978d639 100644
+index 05a023223..90d07963c 100644
 --- a/src/models/nemotron-h-moe.cpp
 +++ b/src/models/nemotron-h-moe.cpp
 @@ -22,8 +22,13 @@ llama_model_nemotron_h_moe::graph_mtp::graph_mtp(const llm_graph_params & params
@@ -3950,7 +3976,7 @@ index 05a02322315f8f1a080a10215908e8aa99bfb887..90d07963c1d5ee19aeff6f22f60d3cf7
  
      res->t_logits = cur;
 diff --git a/src/models/nemotron-h.cpp b/src/models/nemotron-h.cpp
-index 3b8760343e3cf08ca777f3bb1cc2865d8c48287a..813c10954061222ba0961a495ae724810242118b 100644
+index 3b8760343..813c10954 100644
 --- a/src/models/nemotron-h.cpp
 +++ b/src/models/nemotron-h.cpp
 @@ -64,14 +64,16 @@ void llama_model_nemotron_h::load_arch_tensors(llama_model_loader & ml) {
@@ -3984,7 +4010,7 @@ index 3b8760343e3cf08ca777f3bb1cc2865d8c48287a..813c10954061222ba0961a495ae72481
          layer.ffn_latent_up   = create_tensor(tn(LLM_TENSOR_FFN_LATENT_UP,   "weight", i), {moe_n_embd, n_embd}, mtp_flags | TENSOR_NOT_REQUIRED);
          layer.ffn_down_exps   = create_tensor(tn(LLM_TENSOR_FFN_DOWN_EXPS,   "weight", i), {n_ff_exp,   moe_n_embd, n_expert}, mtp_flags);
 diff --git a/src/models/qwen2moe.cpp b/src/models/qwen2moe.cpp
-index abb2f5a8c510c5ad14a2a7e109b70684c10b8f32..56f137b97304abc9d1942cfaf25e6aa05a9b23c1 100644
+index abb2f5a8c..56f137b97 100644
 --- a/src/models/qwen2moe.cpp
 +++ b/src/models/qwen2moe.cpp
 @@ -20,7 +20,10 @@ void llama_model_qwen2moe::load_arch_tensors(llama_model_loader &) {
@@ -4000,7 +4026,7 @@ index abb2f5a8c510c5ad14a2a7e109b70684c10b8f32..56f137b97304abc9d1942cfaf25e6aa0
      for (int i = 0; i < n_layer; ++i) {
          auto & layer = layers[i];
 diff --git a/src/models/qwen35.cpp b/src/models/qwen35.cpp
-index 542e150cbe086984aa884ae8a2eb5388ea652bb5..883e3c03460375dde17a86809591decc84f50557 100644
+index 542e150cb..883e3c034 100644
 --- a/src/models/qwen35.cpp
 +++ b/src/models/qwen35.cpp
 @@ -418,7 +418,7 @@ ggml_tensor * llama_model_qwen35::graph::build_layer_attn_linear(
@@ -4021,7 +4047,7 @@ index 542e150cbe086984aa884ae8a2eb5388ea652bb5..883e3c03460375dde17a86809591decc
      cb(k_conv, "k_conv", il);
      cb(v_conv, "v_conv", il);
 diff --git a/src/models/qwen35moe.cpp b/src/models/qwen35moe.cpp
-index cf6dd9e747219ec86e11f791092eb65dc94ec8c2..1b926691a406fd1cf7fa80967bfe482be550a3f3 100644
+index cf6dd9e74..1b926691a 100644
 --- a/src/models/qwen35moe.cpp
 +++ b/src/models/qwen35moe.cpp
 @@ -393,7 +393,7 @@ ggml_tensor * llama_model_qwen35moe::graph::build_layer_attn_linear(
@@ -4042,7 +4068,7 @@ index cf6dd9e747219ec86e11f791092eb65dc94ec8c2..1b926691a406fd1cf7fa80967bfe482b
      cb(k_conv, "k_conv", il);
      cb(v_conv, "v_conv", il);
 diff --git a/src/models/qwen3next.cpp b/src/models/qwen3next.cpp
-index 2c093cd09ff3c33e869924e166dea37bf521063f..8ddd339b383d2271a48d15b779a636bc2dfaebd8 100644
+index 2c093cd09..8ddd339b3 100644
 --- a/src/models/qwen3next.cpp
 +++ b/src/models/qwen3next.cpp
 @@ -264,6 +264,7 @@ ggml_tensor * llama_model_qwen3next::graph::build_layer_attn(
@@ -4079,7 +4105,7 @@ index 2c093cd09ff3c33e869924e166dea37bf521063f..8ddd339b383d2271a48d15b779a636bc
      cb(k_conv, "k_conv", il);
      cb(v_conv, "v_conv", il);
 diff --git a/src/models/qwen3vl.cpp b/src/models/qwen3vl.cpp
-index 3873cb5ea36063d531ed3cb26fe226b74f92378d..2c31f2090668b45129279c2db8a7a64e577088f6 100644
+index 3873cb5ea..2c31f2090 100644
 --- a/src/models/qwen3vl.cpp
 +++ b/src/models/qwen3vl.cpp
 @@ -169,7 +169,8 @@ llama_model_qwen3vl::graph::graph(const llm_graph_params & params) : llm_graph_c
@@ -4093,7 +4119,7 @@ index 3873cb5ea36063d531ed3cb26fe226b74f92378d..2c31f2090668b45129279c2db8a7a64e
      if (n_vocab_in > n_vocab_out) {
          // case: output head smaller than vocab, see load_arch_tensors
 diff --git a/src/models/qwen4exp.cpp b/src/models/qwen4exp.cpp
-index 6f672e9e2049db9594307152568d84004e7099db..a3cd1cb97f4ad80806144c4a19924e752c72e22b 100644
+index 6f672e9e2..a3cd1cb97 100644
 --- a/src/models/qwen4exp.cpp
 +++ b/src/models/qwen4exp.cpp
 @@ -805,6 +805,15 @@ llama_model_qwen4exp::llm_graph_input_kpool * llama_model_qwen4exp::graph::build
@@ -4148,7 +4174,7 @@ index 6f672e9e2049db9594307152568d84004e7099db..a3cd1cb97f4ad80806144c4a19924e75
      res->add_input(std::move(ple_inp));
  
 diff --git a/src/models/rwkv6-base.cpp b/src/models/rwkv6-base.cpp
-index 7eb917d1de7d04cb2f767670b546d963fee2a19e..8c88dd6dc02c9740e8964772dfb1e6814498b812 100644
+index 7eb917d1d..8c88dd6dc 100644
 --- a/src/models/rwkv6-base.cpp
 +++ b/src/models/rwkv6-base.cpp
 @@ -129,7 +129,7 @@ ggml_tensor * llm_build_rwkv6_base::build_rwkv6_time_mix(llm_graph_input_rs * in
@@ -4176,7 +4202,7 @@ index 7eb917d1de7d04cb2f767670b546d963fee2a19e..8c88dd6dc02c9740e8964772dfb1e681
      if (!is_qrwkv) {
          // group norm with head_count groups
 diff --git a/src/models/rwkv6.cpp b/src/models/rwkv6.cpp
-index 2a6ac3769f4440d7d711b327acd5e27814fc2f53..ea92a377df830755c3c50c414fa792089bbcae1e 100644
+index 2a6ac3769..ea92a377d 100644
 --- a/src/models/rwkv6.cpp
 +++ b/src/models/rwkv6.cpp
 @@ -62,7 +62,7 @@ void llama_model_rwkv6::load_arch_tensors(llama_model_loader &) {
@@ -4189,7 +4215,7 @@ index 2a6ac3769f4440d7d711b327acd5e27814fc2f53..ea92a377df830755c3c50c414fa79208
          layer.time_mix_first = create_tensor(tn(LLM_TENSOR_TIME_MIX_FIRST, "weight", i), {head_size, n_embd / head_size}, 0);
          layer.time_mix_decay = create_tensor(tn(LLM_TENSOR_TIME_MIX_DECAY, "weight", i), {n_embd}, 0);
 diff --git a/src/models/rwkv7-base.cpp b/src/models/rwkv7-base.cpp
-index fdcead7c063e93590bf5b6727f91be6e27b77d7e..94012ec5a9b7030adae33b99c2a5d33bf70b0cce 100644
+index fdcead7c0..94012ec5a 100644
 --- a/src/models/rwkv7-base.cpp
 +++ b/src/models/rwkv7-base.cpp
 @@ -101,16 +101,17 @@ ggml_tensor * llm_build_rwkv7_base::build_rwkv7_time_mix(llm_graph_input_rs * in
@@ -4214,29 +4240,6 @@ index fdcead7c063e93590bf5b6727f91be6e27b77d7e..94012ec5a9b7030adae33b99c2a5d33b
  
      if (layer.time_mix_ln && layer.time_mix_ln_b) {
          // group norm with head_count groups
-diff --git a/src/skippy/stage_realization.cpp b/src/skippy/stage_realization.cpp
-index 4a91e986b7383b52c10e198babb502074e65dcb5..481528345e1e9f936ab159cd78e6c901f0b794ec 100644
---- a/src/skippy/stage_realization.cpp
-+++ b/src/skippy/stage_realization.cpp
-@@ -277,14 +277,13 @@ void skippy_realize_stage_graph(
-     explicit_import_token_axes.reserve(selection.activation_imports.size());
-     for (size_t index = 0; index < selection.activation_imports.size(); ++index) {
-         const ggml_tensor * source = selection.activation_imports[index];
--        if (index < params.build_inputs.activation_frontier.size()) {
--            const int32_t admitted_axis = params.build_inputs.activation_frontier[index].token_axis;
--            import_token_axes.push_back(skippy_activation_token_axis(source, params.ubatch.n_tokens, admitted_axis));
--            explicit_import_token_axes.push_back(admitted_axis >= 0);
--        } else {
--            import_token_axes.push_back(infer_token_axis(source, params.ubatch.n_tokens));
--            explicit_import_token_axes.push_back(false);
--        }
-+        const int32_t admitted_axis = index < params.build_inputs.activation_frontier.size()
-+                ? params.build_inputs.activation_frontier[index].token_axis : -1;
-+        const int32_t prepared_axis = index < params.activation_import_token_axes.size()
-+                ? params.activation_import_token_axes[index] : -1;
-+        const int32_t axis = admitted_axis >= 0 ? admitted_axis : prepared_axis;
-+        import_token_axes.push_back(skippy_activation_token_axis(source, params.ubatch.n_tokens, axis));
-+        explicit_import_token_axes.push_back(axis >= 0);
-     }
- 
-     std::unordered_map<const ggml_tensor *, ggml_tensor *> replacements;
+-- 
+2.54.0 (Apple Git-157)
+

@@ -1,4 +1,4 @@
-From 9cc19828bc68d10f20d1f1aab6a2294158bc9355 Mon Sep 17 00:00:00 2001
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Daniel Winter <danielwinterw@gmail.com>
 Date: Wed, 28 Oct 2026 14:17:38 +1100
 Subject: [PATCH] skippy: size recurrent rollback for speculative verify
@@ -19,7 +19,7 @@ backend-sampling output limit is restored.
  1 file changed, 4 insertions(+), 3 deletions(-)
 
 diff --git a/src/llama-context.cpp b/src/llama-context.cpp
-index 2d02415f333ac0bf12197ad12bcf370a6696ce08..441b47200712be23c9e5194e347ddaa000f8665a 100644
+index 79c56cc04..4c4bb5458 100644
 --- a/src/llama-context.cpp
 +++ b/src/llama-context.cpp
 @@ -2337,9 +2337,10 @@ int llama_context::decode(
@@ -36,3 +36,6 @@ index 2d02415f333ac0bf12197ad12bcf370a6696ce08..441b47200712be23c9e5194e347ddaa0
                      return -1;
                  }
              }
+-- 
+2.54.0 (Apple Git-157)
+

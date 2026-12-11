@@ -1,4 +1,4 @@
-From b9bd97926935d3013e7460873ce5037b966bd91d Mon Sep 17 00:00:00 2001
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Daniel Winter <danielwinterw@gmail.com>
 Date: Mon, 9 Nov 2026 15:52:17 +1100
 Subject: [PATCH] models: add Laguna DFlash drafts
@@ -33,20 +33,20 @@ the head input as published on one- and two-sequence contexts; splits
 of the Laguna contract fixture keep the draft's target layers 2, 14,
 26, 34 and 40 on the stages that compute them.
 ---
- conversion/__init__.py                      |  1 +
- conversion/laguna.py                        | 74 +++++++++++++++
- gguf-py/gguf/constants.py                   |  5 ++
- gguf-py/gguf/gguf_writer.py                 |  3 +
- src/llama-arch.cpp                          |  3 +
- src/llama-arch.h                            |  2 +
- src/models/dflash.cpp                       | 99 +++++++++++++++++++--
- src/models/laguna.cpp                       | 14 ++-
- src/models/models.h                         |  8 ++
- src/skippy/tests/graph_contract_cases.cmake | 23 +++++
+ conversion/__init__.py                 |  1 +
+ conversion/laguna.py                   | 74 +++++++++++++++++++
+ gguf-py/gguf/constants.py              |  5 ++
+ gguf-py/gguf/gguf_writer.py            |  3 +
+ src/llama-arch.cpp                     |  3 +
+ src/llama-arch.h                       |  2 +
+ src/models/dflash.cpp                  | 99 ++++++++++++++++++++++++--
+ src/models/laguna.cpp                  | 14 +++-
+ src/models/models.h                    |  8 +++
+ tests/stage/graph_contract_cases.cmake | 23 ++++++
  10 files changed, 225 insertions(+), 7 deletions(-)
 
 diff --git a/conversion/__init__.py b/conversion/__init__.py
-index 6796820109a938b017e39bd0eff560028093801b..159b163c67eaa2a2cd74c91e801ce87ba0fb31e0 100644
+index 679682010..159b163c6 100644
 --- a/conversion/__init__.py
 +++ b/conversion/__init__.py
 @@ -66,6 +66,7 @@ TEXT_MODEL_MAP: dict[str, str] = {
@@ -58,7 +58,7 @@ index 6796820109a938b017e39bd0eff560028093801b..159b163c67eaa2a2cd74c91e801ce87b
      "Qwen3DSparkModel": "qwen",
      "DSparkDraftModel": "qwen",
 diff --git a/conversion/laguna.py b/conversion/laguna.py
-index 29e0b3d6b318b73aa7f5c608103b9e3a90ddd271..3510a048967eee972777c4707dfc74f3e56609a4 100644
+index 29e0b3d6b..3510a0489 100644
 --- a/conversion/laguna.py
 +++ b/conversion/laguna.py
 @@ -10,6 +10,7 @@ if TYPE_CHECKING:
@@ -147,7 +147,7 @@ index 29e0b3d6b318b73aa7f5c608103b9e3a90ddd271..3510a048967eee972777c4707dfc74f3
 +
 +        yield from super().modify_tensors(data_torch, name, bid)
 diff --git a/gguf-py/gguf/constants.py b/gguf-py/gguf/constants.py
-index 8f101e52f5f9676d917023d78eaefad89796437e..1a77055820cf82dddce78a88ec53b67dc51046d2 100644
+index 8f101e52f..1a7705582 100644
 --- a/gguf-py/gguf/constants.py
 +++ b/gguf-py/gguf/constants.py
 @@ -176,6 +176,7 @@ class Keys:
@@ -191,7 +191,7 @@ index 8f101e52f5f9676d917023d78eaefad89796437e..1a77055820cf82dddce78a88ec53b67d
          # optional DSpark heads
          MODEL_TENSOR.DSPARK_MARKOV_W1,
 diff --git a/gguf-py/gguf/gguf_writer.py b/gguf-py/gguf/gguf_writer.py
-index 887352b2619d4765e885b8bf95255d7cafe5db46..6a9e84fdf040b0d073e425845d662a3363e8b88b 100644
+index 887352b26..6a9e84fdf 100644
 --- a/gguf-py/gguf/gguf_writer.py
 +++ b/gguf-py/gguf/gguf_writer.py
 @@ -1110,6 +1110,9 @@ class GGUFWriter:
@@ -205,7 +205,7 @@ index 887352b2619d4765e885b8bf95255d7cafe5db46..6a9e84fdf040b0d073e425845d662a33
          self.add_bool(Keys.LLM.SAMPLE_FROM_ANCHOR.format(arch=self.arch), value)
  
 diff --git a/src/llama-arch.cpp b/src/llama-arch.cpp
-index 44576b6d6e0ed99b5e0058c8f38b655d0fd0ee57..da3b432f7c3579e4d34fe6c25ab4dd8f538dfad2 100644
+index 44576b6d6..da3b432f7 100644
 --- a/src/llama-arch.cpp
 +++ b/src/llama-arch.cpp
 @@ -469,6 +469,7 @@ static const std::map<llm_kv, const char *> LLM_KV_NAMES = {
@@ -233,7 +233,7 @@ index 44576b6d6e0ed99b5e0058c8f38b655d0fd0ee57..da3b432f7c3579e4d34fe6c25ab4dd8f
      {LLM_TENSOR_ROPE_FACTORS_LONG,          {LLM_TENSOR_LAYER_REPEATING, GGML_OP_ROPE}},
      {LLM_TENSOR_ROPE_FACTORS_SHORT,         {LLM_TENSOR_LAYER_REPEATING, GGML_OP_ROPE}},
 diff --git a/src/llama-arch.h b/src/llama-arch.h
-index 3c515e98b0b99bc7b2764c84d5d9a09f5deb6d0e..a4de98e8f20e70473ace7e21605d993d2b66ba75 100644
+index 3c515e98b..a4de98e8f 100644
 --- a/src/llama-arch.h
 +++ b/src/llama-arch.h
 @@ -515,6 +515,7 @@ enum llm_kv {
@@ -253,7 +253,7 @@ index 3c515e98b0b99bc7b2764c84d5d9a09f5deb6d0e..a4de98e8f20e70473ace7e21605d993d
      LLM_TENSOR_CLS_OUT,
      LLM_TENSOR_CLS_NORM,
 diff --git a/src/models/dflash.cpp b/src/models/dflash.cpp
-index 04749dfadd33c3a6b83a2fbc867a340bd95a7fca..5cb6987190eecb29452791281771fb7586f573a9 100644
+index 04749dfad..5cb698719 100644
 --- a/src/models/dflash.cpp
 +++ b/src/models/dflash.cpp
 @@ -84,6 +84,23 @@ void llama_model_dflash::load_arch_hparams(llama_model_loader & ml) {
@@ -417,7 +417,7 @@ index 04749dfadd33c3a6b83a2fbc867a340bd95a7fca..5cb6987190eecb29452791281771fb75
          if (hparams.f_attn_value_scale != 0.0f) {
              cur = ggml_scale(ctx0, cur, hparams.f_attn_value_scale);
 diff --git a/src/models/laguna.cpp b/src/models/laguna.cpp
-index 177b31451e1085360218fb63d6911500320b920e..7544d0d1b5b390ca1b60069562b0fc60b9c12b35 100644
+index 177b31451..7544d0d1b 100644
 --- a/src/models/laguna.cpp
 +++ b/src/models/laguna.cpp
 @@ -181,6 +181,9 @@ llama_model_laguna::graph::graph(const llm_graph_params & params) : llm_graph_co
@@ -463,7 +463,7 @@ index 177b31451e1085360218fb63d6911500320b920e..7544d0d1b5b390ca1b60069562b0fc60
      cb(cur, "result_norm", -1);
      res->t_embd = cur;
 diff --git a/src/models/models.h b/src/models/models.h
-index 04acdd08c1741d97408299db1b41a3c0f5bed52c..348dda5125bb6f26c34b97ce10d7f59ac684dcb4 100644
+index 04acdd08c..348dda512 100644
 --- a/src/models/models.h
 +++ b/src/models/models.h
 @@ -1835,6 +1835,14 @@ struct llama_model_dflash : public llama_model_base {
@@ -481,10 +481,10 @@ index 04acdd08c1741d97408299db1b41a3c0f5bed52c..348dda5125bb6f26c34b97ce10d7f59a
      template <bool is_enc>
      struct graph : public llm_graph_context {
          graph(const llm_graph_params & params);
-diff --git a/src/skippy/tests/graph_contract_cases.cmake b/src/skippy/tests/graph_contract_cases.cmake
-index fdcdc631fa672bdd052fa77e3e3b9bbd74a749e9..725b75ad21c475ec3b7fe499ec254fe576a0f693 100644
---- a/src/skippy/tests/graph_contract_cases.cmake
-+++ b/src/skippy/tests/graph_contract_cases.cmake
+diff --git a/tests/stage/graph_contract_cases.cmake b/tests/stage/graph_contract_cases.cmake
+index fdcdc631f..725b75ad2 100644
+--- a/tests/stage/graph_contract_cases.cmake
++++ b/tests/stage/graph_contract_cases.cmake
 @@ -158,3 +158,26 @@ add_test(NAME skippy_qwen3_head_input_not_published COMMAND skippy-graph-build-i
      "${SKIPPY_MODEL_FIXTURE_DIR}/contract-qwen3-dense/graph-contract.gguf" 0)
  set_tests_properties(skippy_qwen3_head_input_not_published PROPERTIES
@@ -512,3 +512,6 @@ index fdcdc631fa672bdd052fa77e3e3b9bbd74a749e9..725b75ad21c475ec3b7fe499ec254fe5
 +    "${SKIPPY_MODEL_FIXTURE_DIR}/contract-laguna/graph-contract.gguf" 2,14,26,34,40)
 +set_tests_properties(skippy_laguna_stage_layer_inputs PROPERTIES
 +    FIXTURES_REQUIRED contract-laguna TIMEOUT 900)
+-- 
+2.54.0 (Apple Git-157)
+

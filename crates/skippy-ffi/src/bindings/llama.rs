@@ -836,53 +836,6 @@ pub struct llama_stage_graph_config {
     pub host_expert_layer_end: i32,
     pub reserved: i32,
 }
-unsafe extern "C" {
-    pub fn llama_skippy_abi_version() -> llama_skippy_abi_version;
-}
-unsafe extern "C" {
-    pub fn llama_skippy_abi_fingerprint() -> u64;
-}
-unsafe extern "C" {
-    pub fn llama_stage_graph_config_default() -> llama_stage_graph_config;
-}
-unsafe extern "C" {
-    pub fn llama_model_load_from_file_stage(
-        path: *const ::std::os::raw::c_char,
-        params: llama_model_params,
-        layer_start: i32,
-        layer_end: i32,
-        resident_tensors: *const *const ::std::os::raw::c_char,
-        n_resident: usize,
-        host_expert_start: i32,
-        host_expert_end: i32,
-        err_buf: *mut ::std::os::raw::c_char,
-        err_cap: usize,
-    ) -> *mut llama_model;
-}
-unsafe extern "C" {
-    pub fn llama_model_load_from_parts_stage(
-        paths: *const *const ::std::os::raw::c_char,
-        n_paths: usize,
-        params: llama_model_params,
-        layer_start: i32,
-        layer_end: i32,
-        resident_tensors: *const *const ::std::os::raw::c_char,
-        n_resident: usize,
-        host_expert_start: i32,
-        host_expert_end: i32,
-        err_buf: *mut ::std::os::raw::c_char,
-        err_cap: usize,
-    ) -> *mut llama_model;
-}
-unsafe extern "C" {
-    pub fn llama_init_from_model_stage(
-        model: *mut llama_model,
-        params: llama_context_params,
-        stage_cfg: *const llama_stage_graph_config,
-        err_buf: *mut ::std::os::raw::c_char,
-        err_cap: usize,
-    ) -> *mut llama_context;
-}
 #[repr(C)]
 #[derive(Debug, Copy, Clone, PartialEq)]
 pub struct llama_activation_part_desc {
@@ -904,18 +857,6 @@ pub struct llama_activation_boundary_desc {
     pub frontier_identity: [u8; 32usize],
     pub parts: [llama_activation_part_desc; 16usize],
 }
-unsafe extern "C" {
-    pub fn llama_context_get_input_activation_boundary(
-        ctx: *const llama_context,
-        out_desc: *mut llama_activation_boundary_desc,
-    ) -> bool;
-}
-unsafe extern "C" {
-    pub fn llama_context_get_output_activation_boundary(
-        ctx: *const llama_context,
-        out_desc: *mut llama_activation_boundary_desc,
-    ) -> bool;
-}
 #[repr(C)]
 #[derive(Debug, Copy, Clone, PartialEq)]
 pub struct llama_activation_frame_desc {
@@ -930,50 +871,6 @@ pub struct llama_activation_frame_desc {
     pub payload_bytes: u64,
     pub frontier_identity: [u8; 32usize],
     pub parts: [llama_activation_part_desc; 16usize],
-}
-unsafe extern "C" {
-    pub fn llama_decode_stage(
-        ctx: *mut llama_context,
-        batch: llama_batch,
-        input_frame: *const llama_activation_frame_desc,
-        input_payload: *const ::std::os::raw::c_void,
-        mtp_tokens: *const llama_token,
-        n_mtp_tokens: usize,
-        mtp_embeddings: *const f32,
-        mtp_n_embd: u32,
-        mtp_pos_start: llama_pos,
-        glm_dsa_phase_hint: i32,
-    ) -> i32;
-}
-unsafe extern "C" {
-    pub fn llama_context_activation_export_count(ctx: *const llama_context) -> usize;
-}
-unsafe extern "C" {
-    pub fn llama_context_activation_export_at(
-        ctx: *const llama_context,
-        index: usize,
-        out_part: *mut llama_activation_part_desc,
-        out_tensor: *mut *const ggml_tensor,
-    ) -> bool;
-}
-unsafe extern "C" {
-    pub fn llama_model_n_pos_per_embd(model: *const llama_model) -> i32;
-}
-unsafe extern "C" {
-    pub fn llama_context_set_external_mtp_capture(ctx: *mut llama_context, enable: bool);
-}
-unsafe extern "C" {
-    pub fn llama_context_take_external_mtp_embeddings(
-        ctx: *mut llama_context,
-        out_data: *mut *const f32,
-        out_floats: *mut usize,
-    ) -> bool;
-}
-unsafe extern "C" {
-    pub fn llama_context_set_mtp_context(ctx: *mut llama_context, mtp_ctx: *mut llama_context);
-}
-unsafe extern "C" {
-    pub fn llama_context_mtp_context(ctx: *const llama_context) -> *mut llama_context;
 }
 #[repr(u32)]
 #[doc = " @brief Status code returned by fallible llama state C API calls."]
@@ -1087,35 +984,6 @@ pub struct llama_kv_memory_config {
     pub kv_release_pages: i32,
     #[doc = " 0 = ordinary attention; -1 (auto) or 1 = per-owner row lists where supported."]
     pub kv_row_attention: i32,
-}
-unsafe extern "C" {
-    #[doc = " @brief Returns whether the context's memory requires verify-window checkpoints or snapshots."]
-    pub fn llama_memory_needs_verify_checkpoint(ctx: *const llama_context) -> bool;
-}
-unsafe extern "C" {
-    #[doc = " @brief Returns the maximum verify window length the context can roll back in place (0 if unsupported)."]
-    pub fn llama_verify_window_inplace_capacity(ctx: *const llama_context) -> u32;
-}
-unsafe extern "C" {
-    #[doc = " @brief Serializes a recurrent sequence's state after rolling back `rollback_tokens` in place at `snapshot_pos`."]
-    pub fn llama_recurrent_seq_get_rolled_back_data(
-        ctx: *mut llama_context,
-        seq_id: llama_seq_id,
-        rollback_tokens: u32,
-        snapshot_pos: llama_pos,
-        output: *mut ::std::os::raw::c_void,
-        output_capacity: usize,
-        out_bytes: *mut usize,
-        err_buf: *mut ::std::os::raw::c_char,
-        err_cap: usize,
-    ) -> llama_state_status;
-}
-unsafe extern "C" {
-    #[doc = " @brief Applies KV cache lazy-clear and page-release policy to every attention cache owned by `ctx`."]
-    pub fn llama_context_apply_kv_memory_config(
-        ctx: *mut llama_context,
-        config: *const llama_kv_memory_config,
-    );
 }
 #[repr(C)]
 #[derive(Debug, Copy, Clone, PartialEq)]

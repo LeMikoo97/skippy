@@ -1,4 +1,4 @@
-From 34bf2e639f3fb0990d8eb0eb52eb7ebe322efd6e Mon Sep 17 00:00:00 2001
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Mesh-LLM CI <ci@mesh-llm.local>
 Date: Fri, 6 Nov 2026 10:38:07 -0800
 Subject: [PATCH] models: expose Metis16 delegated pass layers
@@ -9,7 +9,7 @@ Subject: [PATCH] models: expose Metis16 delegated pass layers
  2 files changed, 90 insertions(+), 80 deletions(-)
 
 diff --git a/src/models/metis16.cpp b/src/models/metis16.cpp
-index 443daf11684bce438f921048b1071b9d1e617f38..2010594bce83d259d26b60fdc034dd6a25d038c1 100644
+index 443daf116..2010594bc 100644
 --- a/src/models/metis16.cpp
 +++ b/src/models/metis16.cpp
 @@ -258,17 +258,98 @@ ggml_tensor * llama_model_metis16::graph::route_features(const llama_model_metis
@@ -200,7 +200,7 @@ index 443daf11684bce438f921048b1071b9d1e617f38..2010594bce83d259d26b60fdc034dd6a
          // end of the pass: one more memory read, the depth head, and an entry recording where the pass left the token
          ggml_tensor * retrieved = mem_read(model, &x);
 diff --git a/src/models/models.h b/src/models/models.h
-index 0c5d7a67611ef21daeeb7c4a64b6cc4cb46085c6..04acdd08c1741d97408299db1b41a3c0f5bed52c 100644
+index 0c5d7a676..04acdd08c 100644
 --- a/src/models/models.h
 +++ b/src/models/models.h
 @@ -2085,6 +2085,9 @@ struct llama_model_metis16 : public llama_model_base {
@@ -213,3 +213,6 @@ index 0c5d7a67611ef21daeeb7c4a64b6cc4cb46085c6..04acdd08c1741d97408299db1b41a3c0
  
          // memory bank of the current forward: keys [n_mem, n_entry, n_tokens], values [n_entry, n_mem, n_tokens]
          ggml_tensor * bank_k  = nullptr;
+-- 
+2.54.0 (Apple Git-157)
+

@@ -578,6 +578,17 @@ option(SKIPPY_API_BUILD_FFI_BENCHMARKS
     target_link_libraries(skippy_api_ffi_benchmarks
         PRIVATE Skippy::Api benchmark::benchmark
       )
+    if(NOT SKIPPY_PREBUILT_LLAMA)
+      add_executable(skippy_flash_attn_rows_perf
+          benchmarks/flash_attn_rows_perf.cpp
+        )
+      target_compile_features(skippy_flash_attn_rows_perf PRIVATE cxx_std_23)
+      target_compile_options(skippy_flash_attn_rows_perf PRIVATE -Wall -Wextra -Wpedantic -Werror)
+      target_include_directories(skippy_flash_attn_rows_perf PRIVATE
+          "${SKIPPY_LLAMA_SOURCE_DIR}/ggml/include"
+        )
+      target_link_libraries(skippy_flash_attn_rows_perf PRIVATE ggml)
+    endif()
   endif()
 endif()
 
@@ -654,7 +665,7 @@ if(PROJECT_IS_TOP_LEVEL)
   set(skippy_guard_targets
     skippy_core skippy_llama skippy_api_tests skippy_api_llama_tests
     fuzz_inventory fuzz_arena_slice fuzz_stage_plan_chain
-    skippy_api_benchmarks skippy_api_ffi_benchmarks
+    skippy_api_benchmarks skippy_api_ffi_benchmarks skippy_flash_attn_rows_perf
     skippy_api_planner_probe skippy_api_stage_pipeline_probe
     skippy_api_staged_probe skippy_api_stage_chain_probe)
   set(skippy_guard_known "")
@@ -685,6 +696,9 @@ if(PROJECT_IS_TOP_LEVEL)
   endif()
   file(GLOB_RECURSE skippy_guard_tree_cpp CONFIGURE_DEPENDS RELATIVE
     "${CMAKE_CURRENT_SOURCE_DIR}" ${skippy_guard_globs})
+  if(SKIPPY_PREBUILT_LLAMA)
+    list(FILTER skippy_guard_tree_cpp EXCLUDE REGEX "^benchmarks/flash_attn_rows_perf\\.cpp$")
+  endif()
   # The llama backend sources are gated on SKIPPY_BUILD_LLAMA like an option:
   # the fuzz tree builds core-only and must not see them as orphans. The
   # platform seam is selected above: only the file this build compiled joins

@@ -1,4 +1,4 @@
-From 3d0a000a9018446b6b891b98d035f09d0b6f8e90 Mon Sep 17 00:00:00 2001
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Codex <codex@openai.com>
 Date: Sun, 20 Sep 2026 11:19:07 +1000
 Subject: [PATCH] skippy: export llama_diffusion_canvas_length
@@ -14,7 +14,7 @@ Signed-off-by: Michael Neale <14976+michaelneale@users.noreply.github.com>
  2 files changed, 8 insertions(+)
 
 diff --git a/include/llama.h b/include/llama.h
-index d68caa838a5dc14d871c588e7fc9d914e0431ca6..406dd2b38f7bede769402503129e47065394e40c 100644
+index d68caa838..406dd2b38 100644
 --- a/include/llama.h
 +++ b/include/llama.h
 @@ -652,6 +652,9 @@ extern "C" {
@@ -28,7 +28,7 @@ index d68caa838a5dc14d871c588e7fc9d914e0431ca6..406dd2b38f7bede769402503129e4706
      LLAMA_API int32_t llama_model_n_embd       (const struct llama_model * model);
      LLAMA_API int32_t llama_model_n_embd_inp   (const struct llama_model * model);
 diff --git a/src/models/diffusion-gemma.cpp b/src/models/diffusion-gemma.cpp
-index 02ba1e47c87f17296dccbe61a16770827e30376b..aa552e055dce3cef8e4c9e0bfb828b8ccbf3bbb1 100644
+index 02ba1e47c..aa552e055 100644
 --- a/src/models/diffusion-gemma.cpp
 +++ b/src/models/diffusion-gemma.cpp
 @@ -848,3 +848,8 @@ void llama_diffusion_set_phase(struct llama_model * model, int phase, int32_t P,
@@ -40,3 +40,6 @@ index 02ba1e47c87f17296dccbe61a16770827e30376b..aa552e055dce3cef8e4c9e0bfb828b8c
 +    const auto * dm = dynamic_cast<const llama_model_diffusion_gemma *>(model);
 +    return dm != nullptr && dm->canvas_length > 0 && dm->canvas_length <= static_cast<uint32_t>(INT32_MAX) ? static_cast<int32_t>(dm->canvas_length) : 0;
 +}
+-- 
+2.54.0 (Apple Git-157)
+

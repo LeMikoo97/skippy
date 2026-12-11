@@ -1,4 +1,4 @@
-From 96afd71a09762a52b91f69700692a00c7f2dc89e Mon Sep 17 00:00:00 2001
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Daniel Winter <danielwinterw@gmail.com>
 Date: Sun, 27 Sep 2026 21:12:21 +1000
 Subject: [PATCH] models: add Laya decision model support
@@ -50,13 +50,13 @@ Co-authored-by: ZhangYu <zhangyub@uniontech.com>
  create mode 100644 tools/laya/laya.h
 
 diff --git a/src/CMakeLists.txt b/src/CMakeLists.txt
-index b2d358ac04397403a7fc35289ac158dc78409fc8..cbcc324a1e6fb4b95b29d32d24582a878db04df6 100644
+index 5b6e80d43..50a60aee5 100644
 --- a/src/CMakeLists.txt
 +++ b/src/CMakeLists.txt
 @@ -77,6 +77,7 @@ add_library(llama
-             skippy/stage_execution_contract.cpp
-             skippy/state_memory.cpp
-             skippy/state_effects.cpp
+             llama-stage/stage_execution_contract.cpp
+             llama-stage/state_memory.cpp
+             llama-stage/state_effects.cpp
 +            ../tools/laya/laya.cpp
              unicode.h
              ${LLAMA_MODELS_SOURCES}
@@ -71,7 +71,7 @@ index b2d358ac04397403a7fc35289ac158dc78409fc8..cbcc324a1e6fb4b95b29d32d24582a87
  target_compile_features   (llama PRIVATE cxx_std_17) # don't bump
  # Upstream added a models.h PCH for the llama target. The Skippy stage
 diff --git a/src/llama-arch.cpp b/src/llama-arch.cpp
-index 232dd9e4a40c078e927cdc5f3220c7c98d938df7..44576b6d6e0ed99b5e0058c8f38b655d0fd0ee57 100644
+index 232dd9e4a..44576b6d6 100644
 --- a/src/llama-arch.cpp
 +++ b/src/llama-arch.cpp
 @@ -22,6 +22,7 @@ static const std::map<llm_arch, const char *> LLM_ARCH_NAMES = {
@@ -143,7 +143,7 @@ index 232dd9e4a40c078e927cdc5f3220c7c98d938df7..44576b6d6e0ed99b5e0058c8f38b655d
              return false;
          default:
 diff --git a/src/llama-arch.h b/src/llama-arch.h
-index dcf8d90d860fc69a27b68ef1da0e7bd0b084d158..3c515e98b0b99bc7b2764c84d5d9a09f5deb6d0e 100644
+index dcf8d90d8..3c515e98b 100644
 --- a/src/llama-arch.h
 +++ b/src/llama-arch.h
 @@ -26,6 +26,7 @@ enum llm_arch {
@@ -188,7 +188,7 @@ index dcf8d90d860fc69a27b68ef1da0e7bd0b084d158..3c515e98b0b99bc7b2764c84d5d9a09f
      LLM_TENSOR_CONVNEXT_DW,
      LLM_TENSOR_CONVNEXT_NORM,
 diff --git a/src/llama-model.cpp b/src/llama-model.cpp
-index 52e620a33740b25d3aab827ff45357f71fc54ad8..c8d9bb5a91b5e857479f1f2d25da8fca60d48712 100644
+index d053c5709..018250ae7 100644
 --- a/src/llama-model.cpp
 +++ b/src/llama-model.cpp
 @@ -411,6 +411,11 @@ static llama_model * llama_model_mapping(llm_arch arch, const llama_model_params
@@ -220,7 +220,7 @@ index 52e620a33740b25d3aab827ff45357f71fc54ad8..c8d9bb5a91b5e857479f1f2d25da8fca
          case LLM_ARCH_NOMIC_BERT_MOE:
          case LLM_ARCH_EUROBERT:
 diff --git a/tools/CMakeLists.txt b/tools/CMakeLists.txt
-index 57d53df256591f9fffd0a8f43fdc3579fafa0689..673b8cc97bdbc45eaefebd1ecc2540e5dec1af7a 100644
+index 57d53df25..673b8cc97 100644
 --- a/tools/CMakeLists.txt
 +++ b/tools/CMakeLists.txt
 @@ -30,6 +30,7 @@ else()
@@ -233,7 +233,7 @@ index 57d53df256591f9fffd0a8f43fdc3579fafa0689..673b8cc97bdbc45eaefebd1ecc2540e5
      endif()
 diff --git a/tools/laya/CMakeLists.txt b/tools/laya/CMakeLists.txt
 new file mode 100644
-index 0000000000000000000000000000000000000000..608e677b8e48de9a4b79e821c2e7f5a5c1294ec7
+index 000000000..608e677b8
 --- /dev/null
 +++ b/tools/laya/CMakeLists.txt
 @@ -0,0 +1,23 @@
@@ -262,7 +262,7 @@ index 0000000000000000000000000000000000000000..608e677b8e48de9a4b79e821c2e7f5a5
 +endif()
 diff --git a/tools/laya/laya-cli.cpp b/tools/laya/laya-cli.cpp
 new file mode 100644
-index 0000000000000000000000000000000000000000..b225ceff05e0a19293c71ff1677c34a703392bfa
+index 000000000..b225ceff0
 --- /dev/null
 +++ b/tools/laya/laya-cli.cpp
 @@ -0,0 +1,670 @@
@@ -938,7 +938,7 @@ index 0000000000000000000000000000000000000000..b225ceff05e0a19293c71ff1677c34a7
 +}
 diff --git a/tools/laya/laya.cpp b/tools/laya/laya.cpp
 new file mode 100644
-index 0000000000000000000000000000000000000000..23383977e14bb1ad2778605d287c56e5de65442e
+index 000000000..23383977e
 --- /dev/null
 +++ b/tools/laya/laya.cpp
 @@ -0,0 +1,1356 @@
@@ -2300,7 +2300,7 @@ index 0000000000000000000000000000000000000000..23383977e14bb1ad2778605d287c56e5
 +
 diff --git a/tools/laya/laya.h b/tools/laya/laya.h
 new file mode 100644
-index 0000000000000000000000000000000000000000..f3e21a96d1f6e97463f03c0c42b51651a1f4e616
+index 000000000..f3e21a96d
 --- /dev/null
 +++ b/tools/laya/laya.h
 @@ -0,0 +1,156 @@
@@ -2460,3 +2460,6 @@ index 0000000000000000000000000000000000000000..f3e21a96d1f6e97463f03c0c42b51651
 +}
 +#endif
 +
+-- 
+2.54.0 (Apple Git-157)
+

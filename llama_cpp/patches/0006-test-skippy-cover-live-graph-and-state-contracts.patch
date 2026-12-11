@@ -1,62 +1,62 @@
-From bf62a3b98eddf40ef4409396ae25f5f9b825efdc Mon Sep 17 00:00:00 2001
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: James Dumay <james@generalinference.xyz>
 Date: Tue, 13 Oct 2026 22:06:43 +1100
 Subject: [PATCH] test(skippy): cover live graph and state contracts
 
 ---
- .../tests/cast_destination_regression.h       |   27 +
- src/skippy/tests/embedding_input_regression.h |   79 +
- src/skippy/tests/graph_build_inputs.cpp       |  948 ++++++++++
- src/skippy/tests/graph_contract_cases.cmake   |  120 ++
- src/skippy/tests/graph_contract_checks.h      |  136 ++
- src/skippy/tests/graph_contract_models.cpp    |  212 +++
- .../tests/hardware_application_probe.cpp      |   63 +
- src/skippy/tests/input_capabilities.cpp       |   79 +
- .../tests/input_leaf_state_regression.h       |   49 +
- src/skippy/tests/live_graph_reference.h       |  289 +++
- src/skippy/tests/log_gate.h                   |  138 ++
- src/skippy/tests/noalloc_graph_planning.cpp   | 1139 +++++++++++
- src/skippy/tests/profile_residency.cpp        |  322 ++++
- .../tests/renamed_multishard_planning.cpp     | 1675 +++++++++++++++++
- .../tests/residual_checkpoint_regression.h    |   52 +
- src/skippy/tests/runtime_events.cpp           |  341 ++++
- src/skippy/tests/stage_plan_header.c          |   10 +
- src/skippy/tests/stage_plan_header.cpp        |   13 +
- src/skippy/tests/stage_slice_plan.cpp         | 1199 ++++++++++++
  tests/CMakeLists.txt                          |   31 +
+ tests/stage/cast_destination_regression.h     |   27 +
+ tests/stage/embedding_input_regression.h      |   79 +
+ tests/stage/graph_build_inputs.cpp            |  948 ++++++++++
+ tests/stage/graph_contract_cases.cmake        |  120 ++
+ tests/stage/graph_contract_checks.h           |  136 ++
+ tests/stage/graph_contract_models.cpp         |  212 +++
+ tests/stage/hardware_application_probe.cpp    |   63 +
+ tests/stage/input_capabilities.cpp            |   79 +
+ tests/stage/input_leaf_state_regression.h     |   49 +
+ tests/stage/live_graph_reference.h            |  289 +++
+ tests/stage/log_gate.h                        |  138 ++
+ tests/stage/noalloc_graph_planning.cpp        | 1139 +++++++++++
+ tests/stage/profile_residency.cpp             |  322 ++++
+ tests/stage/renamed_multishard_planning.cpp   | 1675 +++++++++++++++++
+ tests/stage/residual_checkpoint_regression.h  |   52 +
+ tests/stage/runtime_events.cpp                |  341 ++++
+ tests/stage/stage_plan_header.c               |   10 +
+ tests/stage/stage_plan_header.cpp             |   13 +
+ tests/stage/stage_slice_plan.cpp              | 1199 ++++++++++++
  tests/test-chat-auto-parser.cpp               |   47 +
  tests/test-chat.cpp                           |  188 +-
  tests/test-deepseek4-mtp.h                    |  152 ++
- tests/test-graph-contract-fixture.h           |  155 ++
+ tests/test-graph-contract-fixture.h           |  159 ++
  tests/test-jinja.cpp                          |    5 +
- tests/test-llama-archs.cpp                    |  361 +++-
+ tests/test-llama-archs.cpp                    |  368 +++-
  tests/test-reasoning-budget.cpp               |   24 +
  tests/test-skippy-cachegen-import.cpp         |  347 ++++
  tests/test-skippy-cachegen-metal.cpp          |  399 ++++
  tests/test-skippy-kv-cells-contiguous.cpp     |   20 +
- tests/test-skippy-kv-page-export.cpp          |  367 ++++
+ tests/test-skippy-kv-page-export.cpp          |  371 ++++
  tests/test-skippy-model-loader-accounting.cpp |  345 ++++
- .../test-skippy-recurrent-state-roundtrip.cpp |  160 ++
- 33 files changed, 9462 insertions(+), 30 deletions(-)
- create mode 100644 src/skippy/tests/cast_destination_regression.h
- create mode 100644 src/skippy/tests/embedding_input_regression.h
- create mode 100644 src/skippy/tests/graph_build_inputs.cpp
- create mode 100644 src/skippy/tests/graph_contract_cases.cmake
- create mode 100644 src/skippy/tests/graph_contract_checks.h
- create mode 100644 src/skippy/tests/graph_contract_models.cpp
- create mode 100644 src/skippy/tests/hardware_application_probe.cpp
- create mode 100644 src/skippy/tests/input_capabilities.cpp
- create mode 100644 src/skippy/tests/input_leaf_state_regression.h
- create mode 100644 src/skippy/tests/live_graph_reference.h
- create mode 100644 src/skippy/tests/log_gate.h
- create mode 100644 src/skippy/tests/noalloc_graph_planning.cpp
- create mode 100644 src/skippy/tests/profile_residency.cpp
- create mode 100644 src/skippy/tests/renamed_multishard_planning.cpp
- create mode 100644 src/skippy/tests/residual_checkpoint_regression.h
- create mode 100644 src/skippy/tests/runtime_events.cpp
- create mode 100644 src/skippy/tests/stage_plan_header.c
- create mode 100644 src/skippy/tests/stage_plan_header.cpp
- create mode 100644 src/skippy/tests/stage_slice_plan.cpp
+ .../test-skippy-recurrent-state-roundtrip.cpp |  161 ++
+ 33 files changed, 9478 insertions(+), 30 deletions(-)
+ create mode 100644 tests/stage/cast_destination_regression.h
+ create mode 100644 tests/stage/embedding_input_regression.h
+ create mode 100644 tests/stage/graph_build_inputs.cpp
+ create mode 100644 tests/stage/graph_contract_cases.cmake
+ create mode 100644 tests/stage/graph_contract_checks.h
+ create mode 100644 tests/stage/graph_contract_models.cpp
+ create mode 100644 tests/stage/hardware_application_probe.cpp
+ create mode 100644 tests/stage/input_capabilities.cpp
+ create mode 100644 tests/stage/input_leaf_state_regression.h
+ create mode 100644 tests/stage/live_graph_reference.h
+ create mode 100644 tests/stage/log_gate.h
+ create mode 100644 tests/stage/noalloc_graph_planning.cpp
+ create mode 100644 tests/stage/profile_residency.cpp
+ create mode 100644 tests/stage/renamed_multishard_planning.cpp
+ create mode 100644 tests/stage/residual_checkpoint_regression.h
+ create mode 100644 tests/stage/runtime_events.cpp
+ create mode 100644 tests/stage/stage_plan_header.c
+ create mode 100644 tests/stage/stage_plan_header.cpp
+ create mode 100644 tests/stage/stage_slice_plan.cpp
  create mode 100644 tests/test-deepseek4-mtp.h
  create mode 100644 tests/test-graph-contract-fixture.h
  create mode 100644 tests/test-skippy-cachegen-import.cpp
@@ -66,11 +66,75 @@ Subject: [PATCH] test(skippy): cover live graph and state contracts
  create mode 100644 tests/test-skippy-model-loader-accounting.cpp
  create mode 100644 tests/test-skippy-recurrent-state-roundtrip.cpp
 
-diff --git a/src/skippy/tests/cast_destination_regression.h b/src/skippy/tests/cast_destination_regression.h
+diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
+index 46fd38d5f..6a6f3fa24 100644
+--- a/tests/CMakeLists.txt
++++ b/tests/CMakeLists.txt
+@@ -181,7 +181,12 @@ set(LLAMA_CONTEXT_TEST_SRC
+ )
+ llama_build(${LLAMA_CONTEXT_TEST_SRC})
+ 
++
+ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
++    llama_build_and_test(test-skippy-cachegen-import.cpp)
++    llama_build_and_test(test-skippy-kv-page-export.cpp)
++    llama_build_and_test(test-skippy-kv-cells-contiguous.cpp)
++    llama_build_and_test(test-skippy-recurrent-state-roundtrip.cpp)
+     # these tests are disabled on Windows because they use internal functions not exported with LLAMA_API (when building with shared libraries)
+     llama_build_and_test(test-unicode.cpp  LABEL behavior  LINK llama)
+     llama_build_and_test(test-sampling.cpp  LABEL behavior  LINK llama)
+@@ -263,6 +268,24 @@ set_tests_properties(test-generate-models PROPERTIES
+     FIXTURES_SETUP generate-models
+ )
+ 
++if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
++    llama_build_and_test(
++        test-skippy-model-loader-accounting.cpp
++        LABEL main
++        ARGS "${MODEL_DIR}/gemma-dense.gguf"
++    )
++    target_include_directories(test-skippy-model-loader-accounting PRIVATE ${PROJECT_SOURCE_DIR}/src)
++    set_tests_properties(test-skippy-model-loader-accounting PROPERTIES FIXTURES_REQUIRED generate-models)
++
++    llama_test(
++        test-skippy-model-loader-accounting
++        NAME test-skippy-model-loader-accounting-moe
++        LABEL main
++        ARGS "${MODEL_DIR}/qwen2moe-moe.gguf"
++    )
++    set_tests_properties(test-skippy-model-loader-accounting-moe PROPERTIES FIXTURES_REQUIRED generate-models)
++endif()
++
+ # Target model for test-speculative-rejection-sampling
+ set(SPEC_TARGET_DIR "${CMAKE_CURRENT_BINARY_DIR}/test-speculative-models/target")
+ file(MAKE_DIRECTORY "${SPEC_TARGET_DIR}")
+@@ -300,6 +323,10 @@ llama_build(test-fusion.cpp)
+ llama_build_and_test(test-chat-peg-parser.cpp peg-parser/simple-tokenize.cpp  LABEL behavior)
+ llama_build_and_test(test-jinja.cpp  LABEL behavior)
+ llama_test(test-jinja  NAME test-jinja-py  ARGS -py  LABEL "python behavior")
++# the reproducible build maps __FILE__ onto a virtual root; hand the python
++# reference script's real path to the test instead of embedding it in the binary
++set_tests_properties(test-jinja-py PROPERTIES
++    ENVIRONMENT "LLAMA_TTS_NORM_REF=${CMAKE_CURRENT_SOURCE_DIR}/../scripts/chat_tts_norm.py")
+ llama_test_cmd(python3
+     NAME test-conversion-fp8
+     LABEL "python behavior"
+@@ -315,6 +342,10 @@ llama_test_cmd(python3
+ llama_build_and_test(test-json-schema.cpp  LABEL behavior)
+ llama_build_and_test(test-chat-auto-parser.cpp  LABEL behavior  WORKING_DIRECTORY ${PROJECT_SOURCE_DIR})
+ llama_build_and_test(test-chat-template.cpp  LABEL behavior)
++
++if (GGML_METAL)
++    llama_build_and_test(test-skippy-cachegen-metal.cpp)
++endif()
+ # debug tool for chat template differential analysis (not registered as a test, run it manually)
+ llama_build(test-chat-analysis.cpp)
+ llama_build_and_test(test-log.cpp  LABEL behavior)
+diff --git a/tests/stage/cast_destination_regression.h b/tests/stage/cast_destination_regression.h
 new file mode 100644
-index 0000000000000000000000000000000000000000..84da82c91140944ce7c2b4e6cb9aaa7f4d1b555c
+index 000000000..84da82c91
 --- /dev/null
-+++ b/src/skippy/tests/cast_destination_regression.h
++++ b/tests/stage/cast_destination_regression.h
 @@ -0,0 +1,27 @@
 +// ggml_cast's CPY destination is the new node itself, not an execution cycle.
 +static int check_cast_destination_clone() {
@@ -99,11 +163,11 @@ index 0000000000000000000000000000000000000000..84da82c91140944ce7c2b4e6cb9aaa7f
 +    }
 +    return 0;
 +}
-diff --git a/src/skippy/tests/embedding_input_regression.h b/src/skippy/tests/embedding_input_regression.h
+diff --git a/tests/stage/embedding_input_regression.h b/tests/stage/embedding_input_regression.h
 new file mode 100644
-index 0000000000000000000000000000000000000000..14012648a0a60271193b3a003c5d7a53a9ad1b60
+index 000000000..14012648a
 --- /dev/null
-+++ b/src/skippy/tests/embedding_input_regression.h
++++ b/tests/stage/embedding_input_regression.h
 @@ -0,0 +1,79 @@
 +#pragma once
 +
@@ -184,25 +248,25 @@ index 0000000000000000000000000000000000000000..14012648a0a60271193b3a003c5d7a53
 +    }
 +    return passed;
 +}
-diff --git a/src/skippy/tests/graph_build_inputs.cpp b/src/skippy/tests/graph_build_inputs.cpp
+diff --git a/tests/stage/graph_build_inputs.cpp b/tests/stage/graph_build_inputs.cpp
 new file mode 100644
-index 0000000000000000000000000000000000000000..f1a028195e12723dc09efd6b2dcdddaebd4251a4
+index 000000000..4b61e426f
 --- /dev/null
-+++ b/src/skippy/tests/graph_build_inputs.cpp
++++ b/tests/stage/graph_build_inputs.cpp
 @@ -0,0 +1,948 @@
 +#include "llama-context.h"
 +#include "llama-graph.h"
 +#include "llama-kv-cache-msa.h"
 +#include "ggml-cpu.h"
-+#include "skippy/stage_execution_contract.h"
++#include "llama-stage/stage_execution_contract.h"
 +#include "../../vendor/nlohmann/json.hpp"
 +#include "llama-memory.h"
 +#include "llama-model.h"
 +#include "llama.h"
 +#include "log_gate.h"
 +static const skippy::log_gate::installer skippy_log_gate_installer{};
-+#include "skippy/stage_slice_plan.h"
-+#include "skippy/stage_realization.h"
++#include "llama-stage/stage_slice_plan.h"
++#include "llama-stage/stage_realization.h"
 +
 +#include <atomic>
 +#include <cstdint>
@@ -1138,11 +1202,11 @@ index 0000000000000000000000000000000000000000..f1a028195e12723dc09efd6b2dcdddae
 +    llama_backend_free();
 +    return rc;
 +}
-diff --git a/src/skippy/tests/graph_contract_cases.cmake b/src/skippy/tests/graph_contract_cases.cmake
+diff --git a/tests/stage/graph_contract_cases.cmake b/tests/stage/graph_contract_cases.cmake
 new file mode 100644
-index 0000000000000000000000000000000000000000..4ee862411340737eaf63fe9bbd3e3268b444d413
+index 000000000..4ee862411
 --- /dev/null
-+++ b/src/skippy/tests/graph_contract_cases.cmake
++++ b/tests/stage/graph_contract_cases.cmake
 @@ -0,0 +1,120 @@
 +# Registry dimensions are checked by scripts/tests/test_synthetic_graph_registry.py.
 +function(skippy_contract_case family arch layers width mtp mode)
@@ -1264,11 +1328,11 @@ index 0000000000000000000000000000000000000000..4ee862411340737eaf63fe9bbd3e3268
 +    "${glm53_contract_dir}/graph-contract.gguf" causal)
 +set_tests_properties(skippy_graph_contract_glm53_synthetic PROPERTIES
 +    FIXTURES_REQUIRED contract-glm53-synthetic TIMEOUT 900)
-diff --git a/src/skippy/tests/graph_contract_checks.h b/src/skippy/tests/graph_contract_checks.h
+diff --git a/tests/stage/graph_contract_checks.h b/tests/stage/graph_contract_checks.h
 new file mode 100644
-index 0000000000000000000000000000000000000000..eec32117716b7cce8619dcb1864ebbe9432f6ada
+index 000000000..eec321177
 --- /dev/null
-+++ b/src/skippy/tests/graph_contract_checks.h
++++ b/tests/stage/graph_contract_checks.h
 @@ -0,0 +1,136 @@
 +#pragma once
 +#include <set>
@@ -1406,11 +1470,11 @@ index 0000000000000000000000000000000000000000..eec32117716b7cce8619dcb1864ebbe9
 +    llama_stage_planner_free(invalid);
 +    if (!rejected) { throw std::runtime_error("impossible output profile was admitted"); }
 +}
-diff --git a/src/skippy/tests/graph_contract_models.cpp b/src/skippy/tests/graph_contract_models.cpp
+diff --git a/tests/stage/graph_contract_models.cpp b/tests/stage/graph_contract_models.cpp
 new file mode 100644
-index 0000000000000000000000000000000000000000..2532317e327162e4e6c5f03a93d035a25a56e3b6
+index 000000000..2532317e3
 --- /dev/null
-+++ b/src/skippy/tests/graph_contract_models.cpp
++++ b/tests/stage/graph_contract_models.cpp
 @@ -0,0 +1,212 @@
 +#include "ggml.h"
 +#include "gguf.h"
@@ -1624,11 +1688,11 @@ index 0000000000000000000000000000000000000000..2532317e327162e4e6c5f03a93d035a2
 +        return 1;
 +    }
 +}
-diff --git a/src/skippy/tests/hardware_application_probe.cpp b/src/skippy/tests/hardware_application_probe.cpp
+diff --git a/tests/stage/hardware_application_probe.cpp b/tests/stage/hardware_application_probe.cpp
 new file mode 100644
-index 0000000000000000000000000000000000000000..be98a94cf528ce6b57dcadd46b69ee68511236e7
+index 000000000..be98a94cf
 --- /dev/null
-+++ b/src/skippy/tests/hardware_application_probe.cpp
++++ b/tests/stage/hardware_application_probe.cpp
 @@ -0,0 +1,63 @@
 +#include "log_gate.h"
 +static const skippy::log_gate::installer skippy_log_gate_installer{};
@@ -1693,11 +1757,11 @@ index 0000000000000000000000000000000000000000..be98a94cf528ce6b57dcadd46b69ee68
 +
 +    return passed ? 0 : 1;
 +}
-diff --git a/src/skippy/tests/input_capabilities.cpp b/src/skippy/tests/input_capabilities.cpp
+diff --git a/tests/stage/input_capabilities.cpp b/tests/stage/input_capabilities.cpp
 new file mode 100644
-index 0000000000000000000000000000000000000000..94c8f6d7a90ed8fd35742a53d43f1b910a3c53ad
+index 000000000..94c8f6d7a
 --- /dev/null
-+++ b/src/skippy/tests/input_capabilities.cpp
++++ b/tests/stage/input_capabilities.cpp
 @@ -0,0 +1,79 @@
 +#include "ggml.h"
 +#include "log_gate.h"
@@ -1778,11 +1842,11 @@ index 0000000000000000000000000000000000000000..94c8f6d7a90ed8fd35742a53d43f1b91
 +    }
 +    return 0;
 +}
-diff --git a/src/skippy/tests/input_leaf_state_regression.h b/src/skippy/tests/input_leaf_state_regression.h
+diff --git a/tests/stage/input_leaf_state_regression.h b/tests/stage/input_leaf_state_regression.h
 new file mode 100644
-index 0000000000000000000000000000000000000000..33d3faca9f56b6926fcd7bb05e4470b2cd53b592
+index 000000000..33d3faca9
 --- /dev/null
-+++ b/src/skippy/tests/input_leaf_state_regression.h
++++ b/tests/stage/input_leaf_state_regression.h
 @@ -0,0 +1,49 @@
 +#pragma once
 +
@@ -1833,11 +1897,11 @@ index 0000000000000000000000000000000000000000..33d3faca9f56b6926fcd7bb05e4470b2
 +    if (skippy_infer_state_effects({}, graph, boundaries, effects, error)) { return 96; }
 +    return 0;
 +}
-diff --git a/src/skippy/tests/live_graph_reference.h b/src/skippy/tests/live_graph_reference.h
+diff --git a/tests/stage/live_graph_reference.h b/tests/stage/live_graph_reference.h
 new file mode 100644
-index 0000000000000000000000000000000000000000..7c9506c20cd3de9abb881235dcf635eac1ba9f69
+index 000000000..7c9506c20
 --- /dev/null
-+++ b/src/skippy/tests/live_graph_reference.h
++++ b/tests/stage/live_graph_reference.h
 @@ -0,0 +1,289 @@
 +#pragma once
 +
@@ -2128,11 +2192,11 @@ index 0000000000000000000000000000000000000000..7c9506c20cd3de9abb881235dcf635ea
 +    llama_activation_frame_desc desc{};
 +    std::vector<uint8_t> payload = std::vector<uint8_t>(1024 * 1024);
 +};
-diff --git a/src/skippy/tests/log_gate.h b/src/skippy/tests/log_gate.h
+diff --git a/tests/stage/log_gate.h b/tests/stage/log_gate.h
 new file mode 100644
-index 0000000000000000000000000000000000000000..afafe0565442231095fd877319f2304bf6799ea9
+index 000000000..afafe0565
 --- /dev/null
-+++ b/src/skippy/tests/log_gate.h
++++ b/tests/stage/log_gate.h
 @@ -0,0 +1,138 @@
 +#pragma once
 +
@@ -2272,11 +2336,11 @@ index 0000000000000000000000000000000000000000..afafe0565442231095fd877319f2304b
 +};
 +
 +} // namespace skippy::log_gate
-diff --git a/src/skippy/tests/noalloc_graph_planning.cpp b/src/skippy/tests/noalloc_graph_planning.cpp
+diff --git a/tests/stage/noalloc_graph_planning.cpp b/tests/stage/noalloc_graph_planning.cpp
 new file mode 100644
-index 0000000000000000000000000000000000000000..7470f33093c372d6ba12826d1f45500d0a527ea0
+index 000000000..c37d28725
 --- /dev/null
-+++ b/src/skippy/tests/noalloc_graph_planning.cpp
++++ b/tests/stage/noalloc_graph_planning.cpp
 @@ -0,0 +1,1139 @@
 +#include "ggml-backend.h"
 +#include "log_gate.h"
@@ -2292,11 +2356,11 @@ index 0000000000000000000000000000000000000000..7470f33093c372d6ba12826d1f45500d
 +#include "llama-memory-recurrent.h"
 +#include "llama-model.h"
 +#include "llama.h"
-+#include "skippy/block_boundaries.h"
-+#include "skippy/executable_graph.h"
-+#include "skippy/graph_dependencies.h"
-+#include "skippy/stage_slice_plan.h"
-+#include "skippy/state_effects.h"
++#include "llama-stage/block_boundaries.h"
++#include "llama-stage/executable_graph.h"
++#include "llama-stage/graph_dependencies.h"
++#include "llama-stage/stage_slice_plan.h"
++#include "llama-stage/state_effects.h"
 +
 +#include <algorithm>
 +#include <cstdint>
@@ -3417,11 +3481,11 @@ index 0000000000000000000000000000000000000000..7470f33093c372d6ba12826d1f45500d
 +    llama_backend_free();
 +    return result;
 +}
-diff --git a/src/skippy/tests/profile_residency.cpp b/src/skippy/tests/profile_residency.cpp
+diff --git a/tests/stage/profile_residency.cpp b/tests/stage/profile_residency.cpp
 new file mode 100644
-index 0000000000000000000000000000000000000000..e13a6988b71571a22ced68026b9a612182f1c018
+index 000000000..e13a6988b
 --- /dev/null
-+++ b/src/skippy/tests/profile_residency.cpp
++++ b/tests/stage/profile_residency.cpp
 @@ -0,0 +1,322 @@
 +#include "llama-stage.h"
 +#include "llama-stage-plan.h"
@@ -3745,11 +3809,11 @@ index 0000000000000000000000000000000000000000..e13a6988b71571a22ced68026b9a6121
 +    llama_backend_free();
 +    return result;
 +}
-diff --git a/src/skippy/tests/renamed_multishard_planning.cpp b/src/skippy/tests/renamed_multishard_planning.cpp
+diff --git a/tests/stage/renamed_multishard_planning.cpp b/tests/stage/renamed_multishard_planning.cpp
 new file mode 100644
-index 0000000000000000000000000000000000000000..e2fa5b0833619384199e979c2316bfb831416521
+index 000000000..6ab21bedb
 --- /dev/null
-+++ b/src/skippy/tests/renamed_multishard_planning.cpp
++++ b/tests/stage/renamed_multishard_planning.cpp
 @@ -0,0 +1,1675 @@
 +#include "embedding_input_regression.h"
 +#include "log_gate.h"
@@ -3772,9 +3836,9 @@ index 0000000000000000000000000000000000000000..e2fa5b0833619384199e979c2316bfb8
 +#include "llama-model.h"
 +#include "llama.h"
 +#include "llama-stage.h"
-+#include "skippy/package_tensor_binding.h"
++#include "llama-stage/package_tensor_binding.h"
 +#include "llama-stage-plan.h"
-+#include "skippy/stage_slice_plan.h"
++#include "llama-stage/stage_slice_plan.h"
 +
 +#include <algorithm>
 +#include <cstdint>
@@ -5426,11 +5490,11 @@ index 0000000000000000000000000000000000000000..e2fa5b0833619384199e979c2316bfb8
 +    llama_backend_free();
 +    return result;
 +}
-diff --git a/src/skippy/tests/residual_checkpoint_regression.h b/src/skippy/tests/residual_checkpoint_regression.h
+diff --git a/tests/stage/residual_checkpoint_regression.h b/tests/stage/residual_checkpoint_regression.h
 new file mode 100644
-index 0000000000000000000000000000000000000000..31734bf5660b7b3c6db41785425e6eb2b2da3e44
+index 000000000..31734bf56
 --- /dev/null
-+++ b/src/skippy/tests/residual_checkpoint_regression.h
++++ b/tests/stage/residual_checkpoint_regression.h
 @@ -0,0 +1,52 @@
 +#pragma once
 +
@@ -5484,17 +5548,17 @@ index 0000000000000000000000000000000000000000..31734bf5660b7b3c6db41785425e6eb2
 +    }
 +    return 0;
 +}
-diff --git a/src/skippy/tests/runtime_events.cpp b/src/skippy/tests/runtime_events.cpp
+diff --git a/tests/stage/runtime_events.cpp b/tests/stage/runtime_events.cpp
 new file mode 100644
-index 0000000000000000000000000000000000000000..ea45b6060e5082941a7b3cf9aaf1e9f59faffa8e
+index 000000000..533693d29
 --- /dev/null
-+++ b/src/skippy/tests/runtime_events.cpp
++++ b/tests/stage/runtime_events.cpp
 @@ -0,0 +1,341 @@
 +#include "llama.h"
 +#include "log_gate.h"
 +static const skippy::log_gate::installer skippy_log_gate_installer{};
 +
-+#include "../events_internal.h"
++#include "llama-stage/events_internal.h"
 +
 +#include <atomic>
 +#include <cstdio>
@@ -5831,11 +5895,11 @@ index 0000000000000000000000000000000000000000..ea45b6060e5082941a7b3cf9aaf1e9f5
 +    std::fprintf(stderr, "unknown test: %s\n", name.c_str());
 +    return 2;
 +}
-diff --git a/src/skippy/tests/stage_plan_header.c b/src/skippy/tests/stage_plan_header.c
+diff --git a/tests/stage/stage_plan_header.c b/tests/stage/stage_plan_header.c
 new file mode 100644
-index 0000000000000000000000000000000000000000..95f83e95f36edd169996c22dcac5b157b639e881
+index 000000000..95f83e95f
 --- /dev/null
-+++ b/src/skippy/tests/stage_plan_header.c
++++ b/tests/stage/stage_plan_header.c
 @@ -0,0 +1,10 @@
 +#include "llama-stage-plan.h"
 +
@@ -5847,11 +5911,11 @@ index 0000000000000000000000000000000000000000..95f83e95f36edd169996c22dcac5b157
 +    return sizeof(descriptor) > 0 && config.graph_configuration_id != 0 &&
 +            config.backend_id != 0 && LLAMA_STAGE_PLAN_DESC_V1_ABI_VERSION == 1 ? 0 : 1;
 +}
-diff --git a/src/skippy/tests/stage_plan_header.cpp b/src/skippy/tests/stage_plan_header.cpp
+diff --git a/tests/stage/stage_plan_header.cpp b/tests/stage/stage_plan_header.cpp
 new file mode 100644
-index 0000000000000000000000000000000000000000..92eb5c1bf331a47108b4ea8dbc397af1dfa63f62
+index 000000000..92eb5c1bf
 --- /dev/null
-+++ b/src/skippy/tests/stage_plan_header.cpp
++++ b/tests/stage/stage_plan_header.cpp
 @@ -0,0 +1,13 @@
 +#include "llama-stage-plan.h"
 +
@@ -5866,11 +5930,11 @@ index 0000000000000000000000000000000000000000..92eb5c1bf331a47108b4ea8dbc397af1
 +            offsetof(llama_stage_planner_config_v1, profile_count), "identity fields must be appended");
 +    return LLAMA_STAGE_PLAN_PROFILE_DESC_V1_ABI_VERSION == 1 ? 0 : 1;
 +}
-diff --git a/src/skippy/tests/stage_slice_plan.cpp b/src/skippy/tests/stage_slice_plan.cpp
+diff --git a/tests/stage/stage_slice_plan.cpp b/tests/stage/stage_slice_plan.cpp
 new file mode 100644
-index 0000000000000000000000000000000000000000..4966940765f1c05a7881d146d9c15a2552a927c5
+index 000000000..566b1dbde
 --- /dev/null
-+++ b/src/skippy/tests/stage_slice_plan.cpp
++++ b/tests/stage/stage_slice_plan.cpp
 @@ -0,0 +1,1199 @@
 +#include "ggml.h"
 +#include "log_gate.h"
@@ -5878,10 +5942,10 @@ index 0000000000000000000000000000000000000000..4966940765f1c05a7881d146d9c15a25
 +#include "ggml-backend.h"
 +#include "ggml-cpu.h"
 +#include "llama-model.h"
-+#include "skippy/executable_graph.h"
-+#include "../../../ggml/src/ggml-impl.h"
-+#include "skippy/stage_slice_plan.h"
-+#include "skippy/state_effects.h"
++#include "llama-stage/executable_graph.h"
++#include "../../ggml/src/ggml-impl.h"
++#include "llama-stage/stage_slice_plan.h"
++#include "llama-stage/state_effects.h"
 +
 +#include <algorithm>
 +#include <cstdio>
@@ -7071,72 +7135,8 @@ index 0000000000000000000000000000000000000000..4966940765f1c05a7881d146d9c15a25
 +    if (result) { std::fprintf(stderr, "stage slice test failed: %d\n", result); }
 +    return result;
 +}
-diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
-index 46fd38d5f585170bceae9e6a648850dfdfa90fc5..6a6f3fa247908898d6a0fdb1b46bcb5b8154486a 100644
---- a/tests/CMakeLists.txt
-+++ b/tests/CMakeLists.txt
-@@ -181,7 +181,12 @@ set(LLAMA_CONTEXT_TEST_SRC
- )
- llama_build(${LLAMA_CONTEXT_TEST_SRC})
- 
-+
- if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
-+    llama_build_and_test(test-skippy-cachegen-import.cpp)
-+    llama_build_and_test(test-skippy-kv-page-export.cpp)
-+    llama_build_and_test(test-skippy-kv-cells-contiguous.cpp)
-+    llama_build_and_test(test-skippy-recurrent-state-roundtrip.cpp)
-     # these tests are disabled on Windows because they use internal functions not exported with LLAMA_API (when building with shared libraries)
-     llama_build_and_test(test-unicode.cpp  LABEL behavior  LINK llama)
-     llama_build_and_test(test-sampling.cpp  LABEL behavior  LINK llama)
-@@ -263,6 +268,24 @@ set_tests_properties(test-generate-models PROPERTIES
-     FIXTURES_SETUP generate-models
- )
- 
-+if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
-+    llama_build_and_test(
-+        test-skippy-model-loader-accounting.cpp
-+        LABEL main
-+        ARGS "${MODEL_DIR}/gemma-dense.gguf"
-+    )
-+    target_include_directories(test-skippy-model-loader-accounting PRIVATE ${PROJECT_SOURCE_DIR}/src)
-+    set_tests_properties(test-skippy-model-loader-accounting PROPERTIES FIXTURES_REQUIRED generate-models)
-+
-+    llama_test(
-+        test-skippy-model-loader-accounting
-+        NAME test-skippy-model-loader-accounting-moe
-+        LABEL main
-+        ARGS "${MODEL_DIR}/qwen2moe-moe.gguf"
-+    )
-+    set_tests_properties(test-skippy-model-loader-accounting-moe PROPERTIES FIXTURES_REQUIRED generate-models)
-+endif()
-+
- # Target model for test-speculative-rejection-sampling
- set(SPEC_TARGET_DIR "${CMAKE_CURRENT_BINARY_DIR}/test-speculative-models/target")
- file(MAKE_DIRECTORY "${SPEC_TARGET_DIR}")
-@@ -300,6 +323,10 @@ llama_build(test-fusion.cpp)
- llama_build_and_test(test-chat-peg-parser.cpp peg-parser/simple-tokenize.cpp  LABEL behavior)
- llama_build_and_test(test-jinja.cpp  LABEL behavior)
- llama_test(test-jinja  NAME test-jinja-py  ARGS -py  LABEL "python behavior")
-+# the reproducible build maps __FILE__ onto a virtual root; hand the python
-+# reference script's real path to the test instead of embedding it in the binary
-+set_tests_properties(test-jinja-py PROPERTIES
-+    ENVIRONMENT "LLAMA_TTS_NORM_REF=${CMAKE_CURRENT_SOURCE_DIR}/../scripts/chat_tts_norm.py")
- llama_test_cmd(python3
-     NAME test-conversion-fp8
-     LABEL "python behavior"
-@@ -315,6 +342,10 @@ llama_test_cmd(python3
- llama_build_and_test(test-json-schema.cpp  LABEL behavior)
- llama_build_and_test(test-chat-auto-parser.cpp  LABEL behavior  WORKING_DIRECTORY ${PROJECT_SOURCE_DIR})
- llama_build_and_test(test-chat-template.cpp  LABEL behavior)
-+
-+if (GGML_METAL)
-+    llama_build_and_test(test-skippy-cachegen-metal.cpp)
-+endif()
- # debug tool for chat template differential analysis (not registered as a test, run it manually)
- llama_build(test-chat-analysis.cpp)
- llama_build_and_test(test-log.cpp  LABEL behavior)
 diff --git a/tests/test-chat-auto-parser.cpp b/tests/test-chat-auto-parser.cpp
-index b9a40718276b3c7aafd7b890f07ffaaef7486f12..7cc5c57f686508d742da92a12380a98c80cd557e 100644
+index b9a407182..7cc5c57f6 100644
 --- a/tests/test-chat-auto-parser.cpp
 +++ b/tests/test-chat-auto-parser.cpp
 @@ -74,9 +74,11 @@ static void test_laguna_s_preserve_reasoning(testing & t);
@@ -7217,7 +7217,7 @@ index b9a40718276b3c7aafd7b890f07ffaaef7486f12..7cc5c57f686508d742da92a12380a98c
  
  static void test_cohere_reasoning_detection(testing & t) {
 diff --git a/tests/test-chat.cpp b/tests/test-chat.cpp
-index cb075a75e86f114825d8379b247a8a5200650376..49d9417d4c88bed9351ce53beeea46bae6088f58 100644
+index cb075a75e..49d9417d4 100644
 --- a/tests/test-chat.cpp
 +++ b/tests/test-chat.cpp
 @@ -518,6 +518,21 @@ static common_chat_tool special_function_tool{
@@ -7488,7 +7488,7 @@ index cb075a75e86f114825d8379b247a8a5200650376..49d9417d4c88bed9351ce53beeea46ba
          return 0;
 diff --git a/tests/test-deepseek4-mtp.h b/tests/test-deepseek4-mtp.h
 new file mode 100644
-index 0000000000000000000000000000000000000000..b899c4170695036e69ed6fc7b6f0dbd9023b334b
+index 000000000..b899c4170
 --- /dev/null
 +++ b/tests/test-deepseek4-mtp.h
 @@ -0,0 +1,152 @@
@@ -7646,10 +7646,10 @@ index 0000000000000000000000000000000000000000..b899c4170695036e69ed6fc7b6f0dbd9
 +}
 diff --git a/tests/test-graph-contract-fixture.h b/tests/test-graph-contract-fixture.h
 new file mode 100644
-index 0000000000000000000000000000000000000000..c45915888339575d44e94e5b62514dd7906cc3d8
+index 000000000..3a520bdda
 --- /dev/null
 +++ b/tests/test-graph-contract-fixture.h
-@@ -0,0 +1,155 @@
+@@ -0,0 +1,159 @@
 +#pragma once
 +#include <cstdio>
 +#include <filesystem>
@@ -7787,7 +7787,11 @@ index 0000000000000000000000000000000000000000..c45915888339575d44e94e5b62514dd7
 +    if (arch == LLM_ARCH_MIMO2 && mtp_layers) {
 +        ggml_context_ptr fused(ggml_init({ggml_tensor_overhead() * mtp_layers, nullptr, true}));
 +        for (uint32_t head = 0; head < mtp_layers; ++head) {
-+            auto * qkv = ggml_new_tensor_2d(fused.get(), GGML_TYPE_F32, width, 3 * width);
++            const uint32_t layer = layers + head;
++            const auto & hparams = model->hparams;
++            const int64_t qkv_width = hparams.n_embd_head_k(layer) * hparams.n_head(layer) +
++                    hparams.n_embd_k_gqa(layer) + hparams.n_embd_v_gqa(layer);
++            auto * qkv = ggml_new_tensor_2d(fused.get(), GGML_TYPE_F32, width, qkv_width);
 +            ggml_format_name(qkv, "blk.%u.attn_qkv.weight", layers + head);
 +            gguf_add_tensor(output.get(), qkv);
 +        }
@@ -7806,7 +7810,7 @@ index 0000000000000000000000000000000000000000..c45915888339575d44e94e5b62514dd7
 +    return 0;
 +}
 diff --git a/tests/test-jinja.cpp b/tests/test-jinja.cpp
-index 624542838540c8aa47c6446cabc07b3a65983dab..fe4869cc1998f001712009ae9f4a7f6f0ec235b3 100644
+index 624542838..fe4869cc1 100644
 --- a/tests/test-jinja.cpp
 +++ b/tests/test-jinja.cpp
 @@ -3363,6 +3363,11 @@ sys.stdout.buffer.write(result.encode())
@@ -7822,7 +7826,7 @@ index 624542838540c8aa47c6446cabc07b3a65983dab..fe4869cc1998f001712009ae9f4a7f6f
      const size_t pos = path.find_last_of("/\\");
      return (pos == std::string::npos ? std::string(".") : path.substr(0, pos)) + "/../scripts/chat_tts_norm.py";
 diff --git a/tests/test-llama-archs.cpp b/tests/test-llama-archs.cpp
-index d7ecf29bf519f8d69419a42ee37d533b138349e5..f4c09dc492b8a092b4e5f2f2a38d7a7bf9257bf1 100644
+index d7ecf29bf..37115641b 100644
 --- a/tests/test-llama-archs.cpp
 +++ b/tests/test-llama-archs.cpp
 @@ -7,12 +7,14 @@
@@ -7933,7 +7937,21 @@ index d7ecf29bf519f8d69419a42ee37d533b138349e5..f4c09dc492b8a092b4e5f2f2a38d7a7b
      uint32_t n_head_kv = n_head;
      if (arch == LLM_ARCH_QWEN3) {
          n_head_kv = 1; // MQA coverage
-@@ -362,7 +414,10 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const
+@@ -348,6 +400,13 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const
+             arch == LLM_ARCH_ZAYA1) {
+         n_head_kv = 2; // GQA coverage
+     }
++    // Preserve the MiMo2 contract's full residual width, trunk and MTP depth
++    // without inheriting two 2048-wide KV heads in the 4096-wide fixture.
++    // GQA with 128-wide heads exercises the same graph contracts in bounded RAM.
++    if (contract_layers && arch == LLM_ARCH_MIMO2 && n_embd >= 256 && n_embd % 256 == 0) {
++        n_head = n_embd / 128;
++        n_head_kv = 2;
++    }
+     if (arch == LLM_ARCH_BEAM) {
+         n_head    = 4;
+         n_head_kv = 2;
+@@ -362,7 +421,10 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const
      ms.add_kv(LLM_KV_EMBEDDING_LENGTH,          n_embd);
      ms.add_kv(LLM_KV_FEATURES_LENGTH,           n_embd);
      ms.add_kv(LLM_KV_BLOCK_COUNT,               n_layer);
@@ -7945,7 +7963,7 @@ index d7ecf29bf519f8d69419a42ee37d533b138349e5..f4c09dc492b8a092b4e5f2f2a38d7a7b
  
      if (arch == LLM_ARCH_K2_HORIZON) {
          ms.add_kv(LLM_KV_ROPE_SCALING_YARN_BETA_FAST, 128.0f);
-@@ -434,7 +489,7 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const
+@@ -434,7 +496,7 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const
      if (arch == LLM_ARCH_DEEPSEEK4 || arch == LLM_ARCH_DEEPSEEK41) {
          ms.add_kv(LLM_KV_ATTENTION_KEY_LENGTH,   n_embd_head);
          ms.add_kv(LLM_KV_ATTENTION_VALUE_LENGTH, n_embd_head);
@@ -7954,7 +7972,7 @@ index d7ecf29bf519f8d69419a42ee37d533b138349e5..f4c09dc492b8a092b4e5f2f2a38d7a7b
      } else if (arch == LLM_ARCH_DEEPSEEK2
              || arch == LLM_ARCH_DEEPSEEK32
              || arch == LLM_ARCH_GLM_DSA
-@@ -603,12 +658,45 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const
+@@ -603,12 +665,45 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const
      // note: using a realistic top-k here makes the results unstable and hard to match between CPU and GPU
      //       a large value makes things deterministic since all data is selected by the indexer
      //ms.add_kv(LLM_KV_ATTENTION_INDEXER_TOP_K,        uint32_t(8));
@@ -8001,7 +8019,7 @@ index d7ecf29bf519f8d69419a42ee37d533b138349e5..f4c09dc492b8a092b4e5f2f2a38d7a7b
      // mrope sections count rope pairs; Ling 3.0 VL files carry [t, h, w] sections
      // summing to n_rot / 2 (n_rot is 64 in this fixture)
      if (arch == LLM_ARCH_BAILINGMOE3) {
-@@ -619,7 +707,6 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const
+@@ -619,7 +714,6 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const
      } else {
          ms.add_kv(LLM_KV_ROPE_DIMENSION_SECTIONS, std::vector<uint32_t>({n_embd_head/4, n_embd_head/4, n_embd_head/4, n_embd_head/4}));
      }
@@ -8009,7 +8027,7 @@ index d7ecf29bf519f8d69419a42ee37d533b138349e5..f4c09dc492b8a092b4e5f2f2a38d7a7b
      if (arch == LLM_ARCH_HY_V4) {
          ms.add_kv(LLM_KV_HYPER_CONNECTION_COUNT,     uint32_t(4));
          ms.add_kv(LLM_KV_HYPER_CONNECTION_EPSILON,   1.0e-6f);
-@@ -692,13 +779,15 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const
+@@ -692,13 +786,15 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const
      }
  
      if (arch == LLM_ARCH_DEEPSEEK4) {
@@ -8032,7 +8050,7 @@ index d7ecf29bf519f8d69419a42ee37d533b138349e5..f4c09dc492b8a092b4e5f2f2a38d7a7b
          ms.add_kv(LLM_KV_HASH_LAYER_COUNT,                      uint32_t(0));
          ms.add_kv(LLM_KV_SWIGLU_CLAMP_EXP,                      10.0f);
          ms.add_kv(LLM_KV_EXPERT_WEIGHTS_SCALE,                  1.0f);
-@@ -933,6 +1022,16 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const
+@@ -933,6 +1029,16 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const
          ggml_format_name(&t, "convnext.%" PRIu32 ".dw.weight", il);
          gguf_add_tensor(ms.gguf_ctx, &t);
      }
@@ -8049,7 +8067,7 @@ index d7ecf29bf519f8d69419a42ee37d533b138349e5..f4c09dc492b8a092b4e5f2f2a38d7a7b
      return ret;
  }
  
-@@ -940,6 +1039,61 @@ static bool silent_model_load_progress(float /*progress*/, void * /*user_data*/)
+@@ -940,6 +1046,61 @@ static bool silent_model_load_progress(float /*progress*/, void * /*user_data*/)
      return true;
  }
  
@@ -8111,7 +8129,7 @@ index d7ecf29bf519f8d69419a42ee37d533b138349e5..f4c09dc492b8a092b4e5f2f2a38d7a7b
  static std::string get_tmp_gguf_path() {
      static size_t id = 0;
      return (std::filesystem::temp_directory_path() / ("test-llama-archs-" + std::to_string(++id) + ".gguf")).string();
-@@ -973,7 +1127,9 @@ static std::pair<llama_model_ptr, llama_context_ptr> get_model_and_ctx(
+@@ -973,7 +1134,9 @@ static std::pair<llama_model_ptr, llama_context_ptr> get_model_and_ctx(
          struct gguf_context * gguf_ctx, FILE * file, const size_t seed, const float stdev,
          const std::vector<ggml_backend_dev_t> & devs,
          const llama_split_mode split_mode = LLAMA_SPLIT_MODE_LAYER, bool encode = false,
@@ -8122,7 +8140,7 @@ index d7ecf29bf519f8d69419a42ee37d533b138349e5..f4c09dc492b8a092b4e5f2f2a38d7a7b
      llama_model_ptr model = get_model(gguf_ctx, file, seed, stdev, devs, split_mode, tensor_buft_overrides);
  
      llama_context_params ctx_params = llama_context_default_params();
-@@ -988,6 +1144,9 @@ static std::pair<llama_model_ptr, llama_context_ptr> get_model_and_ctx(
+@@ -988,6 +1151,9 @@ static std::pair<llama_model_ptr, llama_context_ptr> get_model_and_ctx(
          ctx_params.moe_cache_size = moe_cache_size;
          ctx_params.n_ubatch = 2;
      }
@@ -8132,7 +8150,7 @@ index d7ecf29bf519f8d69419a42ee37d533b138349e5..f4c09dc492b8a092b4e5f2f2a38d7a7b
  
      llama_context_ptr lctx(llama_init_from_model(model.get(), ctx_params));
      if (!lctx) {
-@@ -996,6 +1155,17 @@ static std::pair<llama_model_ptr, llama_context_ptr> get_model_and_ctx(
+@@ -996,6 +1162,17 @@ static std::pair<llama_model_ptr, llama_context_ptr> get_model_and_ctx(
      return std::make_pair(std::move(model), std::move(lctx));
  }
  
@@ -8150,7 +8168,7 @@ index d7ecf29bf519f8d69419a42ee37d533b138349e5..f4c09dc492b8a092b4e5f2f2a38d7a7b
  static std::vector<float> get_logits(
          llama_model * model, llama_context * lctx, const std::vector<llama_token> & tokens, bool encode = false) {
      const uint32_t n_vocab  = llama_vocab_n_tokens(llama_model_get_vocab(model));
-@@ -1316,7 +1486,21 @@ static bool arch_supported(const llm_arch arch) {
+@@ -1316,7 +1493,21 @@ static bool arch_supported(const llm_arch arch) {
      return true;
  }
  
@@ -8173,7 +8191,7 @@ index d7ecf29bf519f8d69419a42ee37d533b138349e5..f4c09dc492b8a092b4e5f2f2a38d7a7b
      struct user_data_t {
          struct {
              ggml_log_callback callback;
-@@ -1360,11 +1544,20 @@ static int save_models(const std::string & arch_filter, const size_t seed, const
+@@ -1360,11 +1551,20 @@ static int save_models(const std::string & arch_filter, const size_t seed, const
                  LOG_INF("%s: %s model (%s) is unsupported, skipping\n", __func__, llama_arch_name(arch), moe ? "MoE" : "dense");
                  continue;
              }
@@ -8195,7 +8213,7 @@ index d7ecf29bf519f8d69419a42ee37d533b138349e5..f4c09dc492b8a092b4e5f2f2a38d7a7b
              const std::uintmax_t size = std::filesystem::file_size(path);
              LOG_CNT(" (%.2f MB)\n", (double) size / (1024.0 * 1024.0));
          }
-@@ -1541,6 +1734,12 @@ static int test_backends(const std::string & arch_filter, const size_t seed, con
+@@ -1541,6 +1741,12 @@ static int test_backends(const std::string & arch_filter, const size_t seed, con
                  char mixed_str[12] = {0};
  
                  bool skip = !arch_supported(arch) || (dc.split_mode == LLAMA_SPLIT_MODE_TENSOR && dc.devs.empty());
@@ -8208,7 +8226,7 @@ index d7ecf29bf519f8d69419a42ee37d533b138349e5..f4c09dc492b8a092b4e5f2f2a38d7a7b
                  bool test_executed = false;
                  bool test_ok = true;
                  if (!skip) {
-@@ -2014,6 +2213,8 @@ static bool add_rpc_devices(const std::string & endpoints) {
+@@ -2014,6 +2220,8 @@ static bool add_rpc_devices(const std::string & endpoints) {
      }
      return true;
  }
@@ -8217,7 +8235,7 @@ index d7ecf29bf519f8d69419a42ee37d533b138349e5..f4c09dc492b8a092b4e5f2f2a38d7a7b
  
  int main(int argc, char ** argv) {
      // init the logger at max verbosity. filter with a custom callback respecting the user-configure verbosity
-@@ -2029,11 +2230,50 @@ int main(int argc, char ** argv) {
+@@ -2029,11 +2237,50 @@ int main(int argc, char ** argv) {
      std::string out;
      const char * target_backend = nullptr;
      bool kv_shift = false;
@@ -8270,7 +8288,7 @@ index d7ecf29bf519f8d69419a42ee37d533b138349e5..f4c09dc492b8a092b4e5f2f2a38d7a7b
              usage(argv);
              return 0;
          } else if (strcmp(argv[i], "-a") == 0 || strcmp(argv[i], "--arch") == 0) {
-@@ -2123,8 +2363,89 @@ int main(int argc, char ** argv) {
+@@ -2123,8 +2370,89 @@ int main(int argc, char ** argv) {
      init_normal_pool(seed, stdev);
  
      try {
@@ -8362,7 +8380,7 @@ index d7ecf29bf519f8d69419a42ee37d533b138349e5..f4c09dc492b8a092b4e5f2f2a38d7a7b
          if (kv_shift) {
              return test_kv_shift(arch_filter, seed, stdev, verbosity);
 diff --git a/tests/test-reasoning-budget.cpp b/tests/test-reasoning-budget.cpp
-index a50a10824db72654ee93c61cec753551e290cf72..e87e0b064b88b88e5e29f93b8c26ba6f1c508648 100644
+index a50a10824..e87e0b064 100644
 --- a/tests/test-reasoning-budget.cpp
 +++ b/tests/test-reasoning-budget.cpp
 @@ -1,5 +1,6 @@
@@ -8404,7 +8422,7 @@ index a50a10824db72654ee93c61cec753551e290cf72..e87e0b064b88b88e5e29f93b8c26ba6f
          auto * sampler = common_reasoning_budget_init(nullptr, start, end, {102}, 0, REASONING_BUDGET_FORCING);
 diff --git a/tests/test-skippy-cachegen-import.cpp b/tests/test-skippy-cachegen-import.cpp
 new file mode 100644
-index 0000000000000000000000000000000000000000..7ef9d60b8ed64eda2c50fbc2f517c168755ea529
+index 000000000..7ef9d60b8
 --- /dev/null
 +++ b/tests/test-skippy-cachegen-import.cpp
 @@ -0,0 +1,347 @@
@@ -8757,7 +8775,7 @@ index 0000000000000000000000000000000000000000..7ef9d60b8ed64eda2c50fbc2f517c168
 +}
 diff --git a/tests/test-skippy-cachegen-metal.cpp b/tests/test-skippy-cachegen-metal.cpp
 new file mode 100644
-index 0000000000000000000000000000000000000000..b15b5e53a6918b43d72d4ad7aedf531282214bdd
+index 000000000..b15b5e53a
 --- /dev/null
 +++ b/tests/test-skippy-cachegen-metal.cpp
 @@ -0,0 +1,399 @@
@@ -9162,7 +9180,7 @@ index 0000000000000000000000000000000000000000..b15b5e53a6918b43d72d4ad7aedf5312
 +}
 diff --git a/tests/test-skippy-kv-cells-contiguous.cpp b/tests/test-skippy-kv-cells-contiguous.cpp
 new file mode 100644
-index 0000000000000000000000000000000000000000..0e95c35b29ff81c65f0a4fef6de24ae2e4b2a597
+index 000000000..0e95c35b2
 --- /dev/null
 +++ b/tests/test-skippy-kv-cells-contiguous.cpp
 @@ -0,0 +1,20 @@
@@ -9188,12 +9206,12 @@ index 0000000000000000000000000000000000000000..0e95c35b29ff81c65f0a4fef6de24ae2
 +}
 diff --git a/tests/test-skippy-kv-page-export.cpp b/tests/test-skippy-kv-page-export.cpp
 new file mode 100644
-index 0000000000000000000000000000000000000000..29df780fec9fc4594db1706c6e33a75f7e15e620
+index 000000000..bb18c6fd3
 --- /dev/null
 +++ b/tests/test-skippy-kv-page-export.cpp
-@@ -0,0 +1,367 @@
+@@ -0,0 +1,371 @@
 +#include "llama-state.h"
-+#include "../src/skippy/state_memory.h"
++#include "../src/llama-stage/state_memory.h"
 +
 +#include "../src/llama-batch.h"
 +#include "../src/llama-kv-cache.h"
@@ -9232,12 +9250,15 @@ index 0000000000000000000000000000000000000000..29df780fec9fc4594db1706c6e33a75f
 +        });
 +        return skippy_graph_cache_capabilities(result);
 +    };
-+    const uint32_t dense = LLAMA_MEMORY_CACHE_RESIDENT | LLAMA_MEMORY_CACHE_KV_RECURRENT |
++    // Graph admission constrains exporter completeness. The concrete memory
++    // adapter decides which resident components the admitted graph can own.
++    const uint32_t admitted = LLAMA_MEMORY_CACHE_RESIDENT | LLAMA_MEMORY_CACHE_RESIDENT_ATTENTION |
++            LLAMA_MEMORY_CACHE_RESIDENT_CHECKPOINT | LLAMA_MEMORY_CACHE_KV_RECURRENT |
 +            LLAMA_MEMORY_CACHE_FULL_STATE;
-+    if (capabilities(skippy_state_kind::kv_key) != dense ||
-+            capabilities(skippy_state_kind::kv_value) != dense ||
-+            capabilities(skippy_state_kind::recurrent_conv) != (LLAMA_MEMORY_CACHE_KV_RECURRENT | LLAMA_MEMORY_CACHE_FULL_STATE) ||
-+            capabilities(skippy_state_kind::recurrent_ssm) != (LLAMA_MEMORY_CACHE_KV_RECURRENT | LLAMA_MEMORY_CACHE_FULL_STATE) ||
++    if (capabilities(skippy_state_kind::kv_key) != admitted ||
++            capabilities(skippy_state_kind::kv_value) != admitted ||
++            capabilities(skippy_state_kind::recurrent_conv) != admitted ||
++            capabilities(skippy_state_kind::recurrent_ssm) != admitted ||
 +            capabilities(skippy_state_kind::derived_persistent) != LLAMA_MEMORY_CACHE_FULL_STATE) {
 +        return false;
 +    }
@@ -9260,7 +9281,7 @@ index 0000000000000000000000000000000000000000..29df780fec9fc4594db1706c6e33a75f
 +        {skippy_block_boundary_kind::entry, 0, input},
 +        {skippy_block_boundary_kind::exit, 0, stateless_output},
 +    };
-+    if (skippy_graph_cache_capabilities(result) != dense) { return false; }
++    if (skippy_graph_cache_capabilities(result) != admitted) { return false; }
 +
 +    // Context-owned cross-attention state is missing even from full memory
 +    // snapshots. Each input owner declares that fact without a family lookup.
@@ -9312,7 +9333,8 @@ index 0000000000000000000000000000000000000000..29df780fec9fc4594db1706c6e33a75f
 +            {});
 +
 +    if (skippy_memory_cache_capabilities(&kv) !=
-+            (LLAMA_MEMORY_CACHE_RESIDENT | LLAMA_MEMORY_CACHE_KV_RECURRENT | LLAMA_MEMORY_CACHE_FULL_STATE) ||
++            (LLAMA_MEMORY_CACHE_RESIDENT | LLAMA_MEMORY_CACHE_RESIDENT_ATTENTION |
++             LLAMA_MEMORY_CACHE_KV_RECURRENT | LLAMA_MEMORY_CACHE_FULL_STATE) ||
 +            llama_context_memory_cache_capabilities(nullptr) != 0) {
 +        return 1;
 +    }
@@ -9561,7 +9583,7 @@ index 0000000000000000000000000000000000000000..29df780fec9fc4594db1706c6e33a75f
 +}
 diff --git a/tests/test-skippy-model-loader-accounting.cpp b/tests/test-skippy-model-loader-accounting.cpp
 new file mode 100644
-index 0000000000000000000000000000000000000000..7713e742a0508f14ae4a4a1071a51c2e41d88846
+index 000000000..7713e742a
 --- /dev/null
 +++ b/tests/test-skippy-model-loader-accounting.cpp
 @@ -0,0 +1,345 @@
@@ -9912,10 +9934,10 @@ index 0000000000000000000000000000000000000000..7713e742a0508f14ae4a4a1071a51c2e
 +}
 diff --git a/tests/test-skippy-recurrent-state-roundtrip.cpp b/tests/test-skippy-recurrent-state-roundtrip.cpp
 new file mode 100644
-index 0000000000000000000000000000000000000000..0fae7bbd4efbd65e862972e7bbed24e41a378753
+index 000000000..a8a52c17b
 --- /dev/null
 +++ b/tests/test-skippy-recurrent-state-roundtrip.cpp
-@@ -0,0 +1,160 @@
+@@ -0,0 +1,161 @@
 +#include "../src/llama-batch.h"
 +#include "../src/llama-io.h"
 +#include "../src/llama-memory-recurrent.h"
@@ -9990,6 +10012,7 @@ index 0000000000000000000000000000000000000000..0fae7bbd4efbd65e862972e7bbed24e4
 +            4,
 +            2,
 +            0,
++            /*rs_replay=*/ false,
 +            {});
 +}
 +
@@ -10076,3 +10099,6 @@ index 0000000000000000000000000000000000000000..0fae7bbd4efbd65e862972e7bbed24e4
 +
 +    return 0;
 +}
+-- 
+2.54.0 (Apple Git-157)
+

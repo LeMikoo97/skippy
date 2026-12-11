@@ -1,4 +1,4 @@
-From cc4a011a110c722827bea7947f2c98d693a42d37 Mon Sep 17 00:00:00 2001
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Mesh-LLM CI <ci@mesh-llm.local>
 Date: Mon, 9 Nov 2026 09:20:42 +1100
 Subject: [PATCH] test(skippy): cover head-input publication and stage capture
@@ -9,16 +9,16 @@ covers target layers 41, 42 and 43 on every stage of an even 2- and
 4-way cut, and llama_layer_inp_published reports it. Its verify-rollback
 case runs in native-rollback mode.
 ---
- src/CMakeLists.txt                          |  13 +++
- src/skippy/tests/graph_build_inputs.cpp     | 112 +++++++++++++++++---
- src/skippy/tests/graph_contract_cases.cmake |  23 ++++
+ src/CMakeLists.txt                     |  13 +++
+ tests/stage/graph_build_inputs.cpp     | 112 +++++++++++++++++++++----
+ tests/stage/graph_contract_cases.cmake |  23 +++++
  3 files changed, 131 insertions(+), 17 deletions(-)
 
 diff --git a/src/CMakeLists.txt b/src/CMakeLists.txt
-index e1be3f8918ea2f1c1e6f90c164e570797cb59de2..1c851bea6912ec9b66eace4dfa1f0912cde6077f 100644
+index 8ec14d567..8386bf213 100644
 --- a/src/CMakeLists.txt
 +++ b/src/CMakeLists.txt
-@@ -777,6 +777,19 @@ if (LLAMA_STAGE_BUILD_TESTS)
+@@ -770,6 +770,19 @@ if (LLAMA_STAGE_BUILD_TESTS)
      set_tests_properties(skippy_noalloc_graph_planning_recurrent_rollback PROPERTIES
          FIXTURES_REQUIRED skippy-noalloc-nemotron-h-fixture)
  
@@ -38,13 +38,13 @@ index e1be3f8918ea2f1c1e6f90c164e570797cb59de2..1c851bea6912ec9b66eace4dfa1f0912
      add_test(
          NAME skippy_generate_mamba2_fixture
          COMMAND skippy-model-fixture-generator
-diff --git a/src/skippy/tests/graph_build_inputs.cpp b/src/skippy/tests/graph_build_inputs.cpp
-index 5fbf171f8352adf1e41e18087c7fa1a1da4f35bd..628ef1174150248e01de311bbae58bc18dce1233 100644
---- a/src/skippy/tests/graph_build_inputs.cpp
-+++ b/src/skippy/tests/graph_build_inputs.cpp
+diff --git a/tests/stage/graph_build_inputs.cpp b/tests/stage/graph_build_inputs.cpp
+index 9aca1290b..522411b4b 100644
+--- a/tests/stage/graph_build_inputs.cpp
++++ b/tests/stage/graph_build_inputs.cpp
 @@ -13,7 +13,9 @@ static const skippy::log_gate::installer skippy_log_gate_installer{};
- #include "skippy/stage_slice_plan.h"
- #include "skippy/stage_realization.h"
+ #include "llama-stage/stage_slice_plan.h"
+ #include "llama-stage/stage_realization.h"
  
 +#include <algorithm>
  #include <atomic>
@@ -225,10 +225,10 @@ index 5fbf171f8352adf1e41e18087c7fa1a1da4f35bd..628ef1174150248e01de311bbae58bc1
          llama_backend_free();
          return rc;
      }
-diff --git a/src/skippy/tests/graph_contract_cases.cmake b/src/skippy/tests/graph_contract_cases.cmake
-index 0d1bbf6e729562f1ea075700522c740cb50f8a69..fdcdc631fa672bdd052fa77e3e3b9bbd74a749e9 100644
---- a/src/skippy/tests/graph_contract_cases.cmake
-+++ b/src/skippy/tests/graph_contract_cases.cmake
+diff --git a/tests/stage/graph_contract_cases.cmake b/tests/stage/graph_contract_cases.cmake
+index 0d1bbf6e7..fdcdc631f 100644
+--- a/tests/stage/graph_contract_cases.cmake
++++ b/tests/stage/graph_contract_cases.cmake
 @@ -135,3 +135,26 @@ add_test(NAME skippy_glm5_next_stage_layer_inputs COMMAND skippy-graph-build-inp
      "${glm5_next_contract_dir}/graph-contract.gguf")
  set_tests_properties(skippy_glm5_next_stage_layer_inputs PROPERTIES
@@ -256,3 +256,6 @@ index 0d1bbf6e729562f1ea075700522c740cb50f8a69..fdcdc631fa672bdd052fa77e3e3b9bbd
 +    "${SKIPPY_MODEL_FIXTURE_DIR}/contract-qwen3-dense/graph-contract.gguf" 0)
 +set_tests_properties(skippy_qwen3_head_input_not_published PROPERTIES
 +    FIXTURES_REQUIRED contract-qwen3-dense TIMEOUT 900)
+-- 
+2.54.0 (Apple Git-157)
+

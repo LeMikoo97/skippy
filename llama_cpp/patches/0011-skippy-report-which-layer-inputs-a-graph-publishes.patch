@@ -1,4 +1,4 @@
-From f8bdfec82b5f37d633cd26e3552ba7ce66e1900d Mon Sep 17 00:00:00 2001
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Mesh-LLM CI <ci@mesh-llm.local>
 Date: Thu, 29 Oct 2026 19:55:52 -0400
 Subject: [PATCH] skippy: report published layer inputs including head input
@@ -10,7 +10,7 @@ Subject: [PATCH] skippy: report published layer inputs including head input
  3 files changed, 104 insertions(+), 1 deletion(-)
 
 diff --git a/src/llama-context.cpp b/src/llama-context.cpp
-index 441b47200712be23c9e5194e347ddaa000f8665a..8151396a00896636c70471c99a8abedd50f9a8ad 100644
+index 4c4bb5458..243f67180 100644
 --- a/src/llama-context.cpp
 +++ b/src/llama-context.cpp
 @@ -23,6 +23,7 @@
@@ -97,7 +97,7 @@ index 441b47200712be23c9e5194e347ddaa000f8665a..8151396a00896636c70471c99a8abedd
      ctx->set_nextn_layer_offset(offset);
  }
 diff --git a/src/llama-context.h b/src/llama-context.h
-index 77304c1153abd0604ae0916d6489c733a2cf7a8f..3842475b53d30c768e4dc887d1ec3cd60740542f 100644
+index 77304c115..3842475b5 100644
 --- a/src/llama-context.h
 +++ b/src/llama-context.h
 @@ -14,6 +14,7 @@
@@ -129,7 +129,7 @@ index 77304c1153abd0604ae0916d6489c733a2cf7a8f..3842475b53d30c768e4dc887d1ec3cd6
      const skippy_graph_build_inputs graph_build_inputs;
      uint64_t computation_generation = 0;
 diff --git a/src/llama-ext.h b/src/llama-ext.h
-index e5f2e6c919019ad07667c8cd6b54b993a5ea2d54..f9c4b0c65f5a937fc555318978103c7818199e44 100644
+index e5f2e6c91..f9c4b0c65 100644
 --- a/src/llama-ext.h
 +++ b/src/llama-ext.h
 @@ -152,6 +152,58 @@ LLAMA_API bool llama_batch_ext_set_decision_group(struct llama_batch_ext * batch
@@ -191,3 +191,6 @@ index e5f2e6c919019ad07667c8cd6b54b993a5ea2d54..f9c4b0c65f5a937fc555318978103c78
  //
  // model/context data extraction
  //
+-- 
+2.54.0 (Apple Git-157)
+

@@ -1,4 +1,4 @@
-From e842cc5c85a3045f62a25b3f12f9d1b01ac75602 Mon Sep 17 00:00:00 2001
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: James Dumay <james@generalinference.xyz>
 Date: Tue, 13 Oct 2026 22:06:42 +1100
 Subject: [PATCH] feat(llama): integrate live stage planning and execution
@@ -39,16 +39,16 @@ those bounds cover their current allowances and parity/reservation tests pass.
  src/llama-mmap.cpp             |   39 +-
  src/llama-mmap.h               |   10 +
  src/llama-model-loader.cpp     |  280 +++++-
- src/llama-model-loader.h       |   55 +-
+ src/llama-model-loader.h       |   48 +-
  src/llama-model.cpp            |  165 ++-
  src/llama-model.h              |   22 +-
  src/llama-quant.cpp            |   12 +-
  src/llama-state.cpp            |  112 +++
- src/llama.cpp                  |   91 +-
- 25 files changed, 3223 insertions(+), 328 deletions(-)
+ src/llama.cpp                  |   76 +-
+ 25 files changed, 3201 insertions(+), 328 deletions(-)
 
 diff --git a/include/llama.h b/include/llama.h
-index ff573065f727bc3ec5666e3893dc44c6a9b877aa..c137222455997cec2ed66be1b9dadcadd1ac9587 100644
+index ff573065f..c13722245 100644
 --- a/include/llama.h
 +++ b/include/llama.h
 @@ -555,6 +555,13 @@ extern "C" {
@@ -66,7 +66,7 @@ index ff573065f727bc3ec5666e3893dc44c6a9b877aa..c137222455997cec2ed66be1b9dadcad
              const struct llama_model * model,
                          const char * path_model);
 diff --git a/src/llama-arch.cpp b/src/llama-arch.cpp
-index fe0b808b3a4dda69cd943df0d190c9b81e355134..d3b46066600fe1df2f4d003ec2ba1d5814692616 100644
+index fe0b808b3..d3b460666 100644
 --- a/src/llama-arch.cpp
 +++ b/src/llama-arch.cpp
 @@ -345,6 +345,8 @@ static const std::map<llm_kv, const char *> LLM_KV_NAMES = {
@@ -123,7 +123,7 @@ index fe0b808b3a4dda69cd943df0d190c9b81e355134..d3b46066600fe1df2f4d003ec2ba1d58
      {LLM_TENSOR_VISEXP_ATTN_OUT,            {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT}},
      {LLM_TENSOR_VISEXP_FFN_GATE,            {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT}},
 diff --git a/src/llama-arch.h b/src/llama-arch.h
-index 305aae22aa5554c08b926f2327d64f2dd1e5421d..b36f0fb7f402c117213a18912bc50e1ce18aa45f 100644
+index 305aae22a..b36f0fb7f 100644
 --- a/src/llama-arch.h
 +++ b/src/llama-arch.h
 @@ -349,6 +349,8 @@ enum llm_kv {
@@ -136,7 +136,7 @@ index 305aae22aa5554c08b926f2327d64f2dd1e5421d..b36f0fb7f402c117213a18912bc50e1c
      LLM_KV_ATTENTION_INDEXER_LOCAL_BLOCKS,
      LLM_KV_ATTENTION_INDEXER_TYPES,
 diff --git a/src/llama-context.cpp b/src/llama-context.cpp
-index 545347cd7a5775ed6e81badc30e0c47a43279228..030cbf937bb82709cfd5ec49982cceff3231153f 100644
+index 545347cd7..aa666efe6 100644
 --- a/src/llama-context.cpp
 +++ b/src/llama-context.cpp
 @@ -12,11 +12,15 @@
@@ -145,7 +145,7 @@ index 545347cd7a5775ed6e81badc30e0c47a43279228..030cbf937bb82709cfd5ec49982cceff
  #include "llama-sampler.h"
 +#include "llama-stage.h"
  #include "llama.h"
-+#include "skippy/state_memory.h"
++#include "llama-stage/state_memory.h"
  
  #include <algorithm>
 +#include <atomic>
@@ -1261,7 +1261,7 @@ index 545347cd7a5775ed6e81badc30e0c47a43279228..030cbf937bb82709cfd5ec49982cceff
          LLAMA_LOG_ERROR("%s: failed to decode, ret = %d\n", __func__, ret);
      }
 diff --git a/src/llama-context.h b/src/llama-context.h
-index 3e3921c7df283783b44b82d81ce06cc4d0f8282b..7dd41ac8af55d7c15bcc925fabe3e227f25092dd 100644
+index 3e3921c7d..7dd41ac8a 100644
 --- a/src/llama-context.h
 +++ b/src/llama-context.h
 @@ -14,15 +14,36 @@
@@ -1493,7 +1493,7 @@ index 3e3921c7df283783b44b82d81ce06cc4d0f8282b..7dd41ac8af55d7c15bcc925fabe3e227
      bool hadamard_verified = false;
  
 diff --git a/src/llama-ext.h b/src/llama-ext.h
-index a77b2f40948a287b9d839f8c1cdc6dd0ed950561..e5f2e6c919019ad07667c8cd6b54b993a5ea2d54 100644
+index a77b2f409..e5f2e6c91 100644
 --- a/src/llama-ext.h
 +++ b/src/llama-ext.h
 @@ -75,6 +75,12 @@ LLAMA_API bool llama_quant_tensor_allows_quantization(
@@ -1510,7 +1510,7 @@ index a77b2f40948a287b9d839f8c1cdc6dd0ed950561..e5f2e6c919019ad07667c8cd6b54b993
  // All tensors should be quantizable (use llama_quant_tensor_allows_quantization to filter).
  // result_types: caller-allocated array of n_tensors elements, filled with assigned types.
 diff --git a/src/llama-graph.h b/src/llama-graph.h
-index 4a1d497b7dbd8e02640253e9f72facffd0678f3d..c7488ff29cd14c4cf7df3cebcd42ca0086d8ed9c 100644
+index 4a1d497b7..c7488ff29 100644
 --- a/src/llama-graph.h
 +++ b/src/llama-graph.h
 @@ -116,6 +116,10 @@ public:
@@ -1541,7 +1541,7 @@ index 4a1d497b7dbd8e02640253e9f72facffd0678f3d..c7488ff29cd14c4cf7df3cebcd42ca00
      void set_input(const llama_ubatch * ubatch) override;
  
 diff --git a/src/llama-hparams.cpp b/src/llama-hparams.cpp
-index 807f7987f2643d7b7938bf930d4b56650e7af54e..ec7a529c91861d6196f018f4002db2dbc9af6cf5 100644
+index 807f7987f..ec7a529c9 100644
 --- a/src/llama-hparams.cpp
 +++ b/src/llama-hparams.cpp
 @@ -205,7 +205,22 @@ uint32_t llama_hparams::n_embd_v_gqa_max() const {
@@ -1568,7 +1568,7 @@ index 807f7987f2643d7b7938bf930d4b56650e7af54e..ec7a529c91861d6196f018f4002db2db
          // for RWKV models
          return token_shift_count * n_embd;
 diff --git a/src/llama-hparams.h b/src/llama-hparams.h
-index 3e846be030fd9253b250b9b0cfa5b88bbb19613d..0e74e3e33cc058e9cfc9f616ebc7e97736abd348 100644
+index 3e846be03..0e74e3e33 100644
 --- a/src/llama-hparams.h
 +++ b/src/llama-hparams.h
 @@ -74,9 +74,7 @@ struct llama_hparams {
@@ -1620,7 +1620,7 @@ index 3e846be030fd9253b250b9b0cfa5b88bbb19613d..0e74e3e33cc058e9cfc9f616ebc7e977
      // corresponds to Mamba's conv_states size or RWKV's token_shift states size
      uint32_t n_embd_r() const;
 diff --git a/src/llama-kv-cache-dsv4.cpp b/src/llama-kv-cache-dsv4.cpp
-index 9c0a9b22dffc99568778da1c205b8cb50f6d050f..9d73acd39ac3eaed217c6e4ceca092b7a9599fd6 100644
+index 9c0a9b22d..9d73acd39 100644
 --- a/src/llama-kv-cache-dsv4.cpp
 +++ b/src/llama-kv-cache-dsv4.cpp
 @@ -1177,14 +1177,16 @@ ggml_tensor * llama_dsv4_comp_state::get_kv_all(ggml_context * ctx, int32_t il)
@@ -1643,7 +1643,7 @@ index 9c0a9b22dffc99568778da1c205b8cb50f6d050f..9d73acd39ac3eaed217c6e4ceca092b7
  
  ggml_tensor * llama_dsv4_comp_state::get_kv(ggml_context * ctx, int32_t il) const {
 diff --git a/src/llama-kv-cache-msa.cpp b/src/llama-kv-cache-msa.cpp
-index 2d6bac0cb23cf8f07458b83df398f4bfa487d636..8ef36beb33b79627962b449a6e41a2c4c2df5372 100644
+index 2d6bac0cb..8ef36beb3 100644
 --- a/src/llama-kv-cache-msa.cpp
 +++ b/src/llama-kv-cache-msa.cpp
 @@ -38,7 +38,9 @@ llama_kv_cache_msa::llama_kv_cache_msa(
@@ -1667,7 +1667,7 @@ index 2d6bac0cb23cf8f07458b83df398f4bfa487d636..8ef36beb33b79627962b449a6e41a2c4
  
  void llama_kv_cache_msa::clear(bool data) {
 diff --git a/src/llama-kv-cache.cpp b/src/llama-kv-cache.cpp
-index c0166d30b4ad8fc9f2397c4ab773cbddba52c7eb..cd770e13101b6dc9b5b8f7cb3748e46a51f954f1 100644
+index c0166d30b..cd770e131 100644
 --- a/src/llama-kv-cache.cpp
 +++ b/src/llama-kv-cache.cpp
 @@ -4,6 +4,7 @@
@@ -3649,7 +3649,7 @@ index c0166d30b4ad8fc9f2397c4ab773cbddba52c7eb..cd770e13101b6dc9b5b8f7cb3748e46a
      kv->get_prev_tokens(ubatch, n, res);
  }
 diff --git a/src/llama-kv-cache.h b/src/llama-kv-cache.h
-index acff46e19c5931eeb47120b44ea2cefb01b12282..00155dd43b9e968e79e10b2e89d0065e1250a956 100644
+index acff46e19..00155dd43 100644
 --- a/src/llama-kv-cache.h
 +++ b/src/llama-kv-cache.h
 @@ -6,12 +6,15 @@
@@ -3872,7 +3872,7 @@ index acff46e19c5931eeb47120b44ea2cefb01b12282..00155dd43b9e968e79e10b2e89d0065e
      //
      // update context
 diff --git a/src/llama-kv-cells.h b/src/llama-kv-cells.h
-index 1187cc736441afffeb78538d6af1c3664f231ecc..4fcb33d167cce985bd5d1a487578b8fc27f204ec 100644
+index 1187cc736..4fcb33d16 100644
 --- a/src/llama-kv-cells.h
 +++ b/src/llama-kv-cells.h
 @@ -92,6 +92,7 @@ public:
@@ -3984,7 +3984,7 @@ index 1187cc736441afffeb78538d6af1c3664f231ecc..4fcb33d167cce985bd5d1a487578b8fc
  
      // remove cell i
 diff --git a/src/llama-memory-recurrent.cpp b/src/llama-memory-recurrent.cpp
-index 0af05571cc1a2b646612e9eea3019e385dc74816..5c0e32e03749fade7af0bb042bd656e061b9d517 100644
+index 0af05571c..5c0e32e03 100644
 --- a/src/llama-memory-recurrent.cpp
 +++ b/src/llama-memory-recurrent.cpp
 @@ -28,7 +28,8 @@ llama_memory_recurrent::llama_memory_recurrent(
@@ -4116,7 +4116,7 @@ index 0af05571cc1a2b646612e9eea3019e385dc74816..5c0e32e03749fade7af0bb042bd656e0
  
  bool llama_memory_recurrent_context::get_rs_replay() const {
 diff --git a/src/llama-memory-recurrent.h b/src/llama-memory-recurrent.h
-index f444b9b8ea1590cdbe3e642a39fdd56c8e085b29..956abcd060670f701a00c855b85ef97d9754fb51 100644
+index f444b9b8e..956abcd06 100644
 --- a/src/llama-memory-recurrent.h
 +++ b/src/llama-memory-recurrent.h
 @@ -131,6 +131,16 @@ public:
@@ -4146,7 +4146,7 @@ index f444b9b8ea1590cdbe3e642a39fdd56c8e085b29..956abcd060670f701a00c855b85ef97d
  
      size_t size_r_bytes() const;
 diff --git a/src/llama-mmap.cpp b/src/llama-mmap.cpp
-index 02e4ede7c4d69c5792fc945b96c33e499b49c7ea..0c2c97bc2e0928ce27b5fee1ecfcbd510870d154 100644
+index 02e4ede7c..0c2c97bc2 100644
 --- a/src/llama-mmap.cpp
 +++ b/src/llama-mmap.cpp
 @@ -646,6 +646,31 @@ llama_file::llama_file(FILE * file) : pimpl(std::make_unique<impl>(file)) {}
@@ -4203,7 +4203,7 @@ index 02e4ede7c4d69c5792fc945b96c33e499b49c7ea..0c2c97bc2e0928ce27b5fee1ecfcbd51
  uint32_t llama_file::read_u32() { return pimpl->read_u32(); }
  
 diff --git a/src/llama-mmap.h b/src/llama-mmap.h
-index 39715bfc38b5bec7cb188f7faf2d5f4e0b5d1a0a..c777a59a92ffc46e8d8a98d03f6545fcc803237f 100644
+index 39715bfc3..c777a59a9 100644
 --- a/src/llama-mmap.h
 +++ b/src/llama-mmap.h
 @@ -13,6 +13,16 @@ struct llama_file;
@@ -4224,7 +4224,7 @@ index 39715bfc38b5bec7cb188f7faf2d5f4e0b5d1a0a..c777a59a92ffc46e8d8a98d03f6545fc
  using llama_mmaps  = std::vector<std::unique_ptr<llama_mmap>>;
  using llama_mlocks = std::vector<std::unique_ptr<llama_mlock>>;
 diff --git a/src/llama-model-loader.cpp b/src/llama-model-loader.cpp
-index 83c8c042ba484b26f8295f1c19457ab210e896b3..783705c0e3533c7284d60c806ddd0f942be37e2d 100644
+index 83c8c042b..783705c0e 100644
 --- a/src/llama-model-loader.cpp
 +++ b/src/llama-model-loader.cpp
 @@ -9,6 +9,7 @@
@@ -4732,10 +4732,10 @@ index 83c8c042ba484b26f8295f1c19457ab210e896b3..783705c0e3533c7284d60c806ddd0f94
          if (use_mmap) {
              for (uint32_t idx = 0; idx < mappings.size(); idx++) {
 diff --git a/src/llama-model-loader.h b/src/llama-model-loader.h
-index e2db7395bcf7db282b8b34d744a65b9ed9e1292d..72d9fc0b2922d20d1b0777c5fb69d3b8d4e3b54d 100644
+index e2db7395b..fc1b0e7a5 100644
 --- a/src/llama-model-loader.h
 +++ b/src/llama-model-loader.h
-@@ -14,11 +14,37 @@
+@@ -14,11 +14,30 @@
  #include <map>
  #include <set>
  #include <stdexcept>
@@ -4752,13 +4752,6 @@ index e2db7395bcf7db282b8b34d744a65b9ed9e1292d..72d9fc0b2922d20d1b0777c5fb69d3b8
 +    std::unordered_set<std::string> resident_tensor_names;
 +};
 +
-+struct llama_model * llama_model_init_from_user_with_selection(
-+        struct gguf_context * metadata,
-+        llama_model_set_tensor_data_t set_tensor_data,
-+        void * set_tensor_data_ud,
-+        struct llama_model_params params,
-+        const llama_model_loader_stage_selection * selection);
-+
 +struct llama_model * llama_model_load_from_file_with_selection(
 +        const char * path_model,
 +        struct llama_model_params params,
@@ -4773,7 +4766,7 @@ index e2db7395bcf7db282b8b34d744a65b9ed9e1292d..72d9fc0b2922d20d1b0777c5fb69d3b8
  enum llama_fver {
      GGUF_FILE_VERSION_V1 = 1,
      GGUF_FILE_VERSION_V2 = 2,
-@@ -35,14 +61,20 @@ struct llama_model_loader {
+@@ -35,14 +54,20 @@ struct llama_model_loader {
  
          ggml_tensor * tensor;
  
@@ -4796,7 +4789,7 @@ index e2db7395bcf7db282b8b34d744a65b9ed9e1292d..72d9fc0b2922d20d1b0777c5fb69d3b8
                  throw std::runtime_error(format("tensor '%s' data is not within the file bounds, model is corrupted or incomplete", ggml_get_name(tensor)));
              }
          }
-@@ -124,6 +156,10 @@ struct llama_model_loader {
+@@ -124,6 +149,10 @@ struct llama_model_loader {
  
      std::map<std::string, llama_tensor_weight, weight_name_comparer> weights_map;
      std::unordered_map<std::string, llama_model_kv_override> kv_overrides;
@@ -4807,7 +4800,7 @@ index e2db7395bcf7db282b8b34d744a65b9ed9e1292d..72d9fc0b2922d20d1b0777c5fb69d3b8
      const llama_model_tensor_buft_override * tensor_buft_overrides;
  
      gguf_context_ptr metadata_ptr;
-@@ -150,10 +186,17 @@ struct llama_model_loader {
+@@ -150,10 +179,17 @@ struct llama_model_loader {
      struct ctx_key {
          ggml_backend_buffer_type_t buft;
          bool lazy;
@@ -4825,7 +4818,7 @@ index e2db7395bcf7db282b8b34d744a65b9ed9e1292d..72d9fc0b2922d20d1b0777c5fb69d3b8
              if (lhs.lazy != rhs.lazy) {
                  return lhs.lazy < rhs.lazy;
              }
-@@ -179,13 +222,19 @@ struct llama_model_loader {
+@@ -179,13 +215,19 @@ struct llama_model_loader {
          void * set_tensor_data_ud,
          const std::string & fname,
          std::vector<std::string> & splits, // optional, only need if the split does not follow naming scheme
@@ -4847,14 +4840,14 @@ index e2db7395bcf7db282b8b34d744a65b9ed9e1292d..72d9fc0b2922d20d1b0777c5fb69d3b8
      template<typename T>
      typename std::enable_if<std::is_integral<T>::value, bool>::type
 diff --git a/src/llama-model.cpp b/src/llama-model.cpp
-index f06ea2ec03ce5e69cff1383667192bcee94ba724..6fb12e12793b8d63e700a15fa48f0c1e9ddd3676 100644
+index f06ea2ec0..26729ab3c 100644
 --- a/src/llama-model.cpp
 +++ b/src/llama-model.cpp
 @@ -7,6 +7,7 @@
  #include "llama-mmap.h"
  #include "llama-cparams.h"
  #include "llama-model-loader.h"
-+#include "skippy/stage_realization.h"
++#include "llama-stage/stage_realization.h"
  
  #include "llama-kv-cache.h"
  #include "llama-kv-cache-iswa.h"
@@ -5150,7 +5143,7 @@ index f06ea2ec03ce5e69cff1383667192bcee94ba724..6fb12e12793b8d63e700a15fa48f0c1e
      if (out == nullptr) {
          return (uint32_t) nelements;
 diff --git a/src/llama-model.h b/src/llama-model.h
-index c3334469d239a59c948635bd9f2e5855d47dced1..b7480fd9d012afe77b764ef1e1c1e75e833d4352 100644
+index c3334469d..b7480fd9d 100644
 --- a/src/llama-model.h
 +++ b/src/llama-model.h
 @@ -1025,6 +1025,18 @@ struct llama_model {
@@ -5191,7 +5184,7 @@ index c3334469d239a59c948635bd9f2e5855d47dced1..b7480fd9d012afe77b764ef1e1c1e75e
      // apply Hadamard transform to the lightning indexer keys
      virtual bool lid_k_hdmd() const { return false; }
 diff --git a/src/llama-quant.cpp b/src/llama-quant.cpp
-index 38eb0d588ba80fdacb5b3bfa86a4ae388bed0f2c..7dc9cf36a28af65765cf6af1d95804132c2181e6 100644
+index 38eb0d588..7dc9cf36a 100644
 --- a/src/llama-quant.cpp
 +++ b/src/llama-quant.cpp
 @@ -469,6 +469,7 @@ static ggml_type fallback_type_for(const ggml_type target_type) {
@@ -5235,7 +5228,7 @@ index 38eb0d588ba80fdacb5b3bfa86a4ae388bed0f2c..7dc9cf36a28af65765cf6af1d9580413
  
      // build metadata from tensor names
 diff --git a/src/llama-state.cpp b/src/llama-state.cpp
-index b0acee2b07ea7b9e77bb3dbfc8f157a0a7bf19be..a72564c9ae1e750afe6703df8caa999b8014e0d8 100644
+index 3e82d58a4..c8ed85876 100644
 --- a/src/llama-state.cpp
 +++ b/src/llama-state.cpp
 @@ -1,5 +1,6 @@
@@ -5250,7 +5243,7 @@ index b0acee2b07ea7b9e77bb3dbfc8f157a0a7bf19be..a72564c9ae1e750afe6703df8caa999b
  #include "llama-memory-hybrid-iswa.h"
  #include "llama-memory-recurrent.h"
 +#include "llama-model.h"
- #include "skippy/state_memory.h"
+ #include "llama-stage/state_memory.h"
  
  #include "ggml-backend.h"
 @@ -710,3 +712,113 @@ enum llama_state_status llama_kv_page_import_cachegen_v1(
@@ -5368,7 +5361,7 @@ index b0acee2b07ea7b9e77bb3dbfc8f157a0a7bf19be..a72564c9ae1e750afe6703df8caa999b
 +    }
 +}
 diff --git a/src/llama.cpp b/src/llama.cpp
-index cee6a7dc4428efc1146b075d1cb118de22ef1b58..10beaeed437b806f70d4cf4382ef41a5b09334ee 100644
+index cee6a7dc4..57b2134e8 100644
 --- a/src/llama.cpp
 +++ b/src/llama.cpp
 @@ -314,10 +314,12 @@ static bool llama_prepare_model_devices(const llama_model_params & params, llama
@@ -5410,27 +5403,12 @@ index cee6a7dc4428efc1146b075d1cb118de22ef1b58..10beaeed437b806f70d4cf4382ef41a5
      GGML_ASSERT(status <= 0);
      if (status < 0) {
          if (status == -1) {
-@@ -453,14 +459,38 @@ struct llama_model * llama_model_init_from_user(
+@@ -453,14 +459,23 @@ struct llama_model * llama_model_init_from_user(
      std::vector<std::string> splits = {};
      params.load_mode = LLAMA_LOAD_MODE_NONE;
      params.use_extra_bufts = false;
 -    return llama_model_load_from_file_impl(metadata, set_tensor_data, set_tensor_data_ud, path_model, splits, /*file*/ nullptr, params);
 +    return llama_model_load_from_file_impl(metadata, set_tensor_data, set_tensor_data_ud, path_model, splits, /*ordered_parts*/ false, /*file*/ nullptr, params);
-+}
-+
-+struct llama_model * llama_model_init_from_user_with_selection(
-+        struct gguf_context * metadata,
-+        llama_model_set_tensor_data_t set_tensor_data,
-+        void * set_tensor_data_ud,
-+        struct llama_model_params params,
-+        const llama_model_loader_stage_selection * selection) {
-+    GGML_ASSERT(metadata != nullptr);
-+    std::string path_model;
-+    std::vector<std::string> splits = {};
-+    params.load_mode = LLAMA_LOAD_MODE_NONE;
-+    params.use_extra_bufts = false;
-+    return llama_model_load_from_file_impl(metadata, set_tensor_data, set_tensor_data_ud,
-+            path_model, splits, false, nullptr, params, selection);
  }
  
  struct llama_model * llama_model_load_from_file(
@@ -5451,7 +5429,7 @@ index cee6a7dc4428efc1146b075d1cb118de22ef1b58..10beaeed437b806f70d4cf4382ef41a5
  }
  
  struct llama_model * llama_model_load_from_splits(
-@@ -476,7 +506,49 @@ struct llama_model * llama_model_load_from_splits(
+@@ -476,7 +491,49 @@ struct llama_model * llama_model_load_from_splits(
      for (size_t i = 0; i < n_paths; ++i) {
          splits.push_back(paths[i]);
      }
@@ -5502,7 +5480,7 @@ index cee6a7dc4428efc1146b075d1cb118de22ef1b58..10beaeed437b806f70d4cf4382ef41a5
  }
  
  struct llama_model * llama_model_load_from_file_ptr(FILE * file, struct llama_model_params params) {
-@@ -486,7 +558,7 @@ struct llama_model * llama_model_load_from_file_ptr(FILE * file, struct llama_mo
+@@ -486,7 +543,7 @@ struct llama_model * llama_model_load_from_file_ptr(FILE * file, struct llama_mo
      }
      std::string path_model;
      std::vector<std::string> splits = {};
@@ -5511,8 +5489,11 @@ index cee6a7dc4428efc1146b075d1cb118de22ef1b58..10beaeed437b806f70d4cf4382ef41a5
  }
  
  void llama_model_save_to_file(const struct llama_model * model, const char * path_model) {
-@@ -611,4 +683,3 @@ const char * llama_print_system_info(void) {
+@@ -611,4 +668,3 @@ const char * llama_print_system_info(void) {
  
      return s.c_str();
  }
 -
+-- 
+2.54.0 (Apple Git-157)
+

@@ -1,10 +1,10 @@
-From 033458ed6c4d95a9491a8f8a8489c47d455161a6 Mon Sep 17 00:00:00 2001
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: James Dumay <james@generalinference.xyz>
 Date: Tue, 13 Oct 2026 22:06:42 +1100
 Subject: [PATCH] build(skippy): wire native runtime and backend support
 
 ---
- CMakeLists.txt                             |  20 +
+ CMakeLists.txt                             |  15 +
  common/CMakeLists.txt                      |  41 +-
  common/chat-auto-parser-generator.cpp      |  51 +-
  common/chat-diff-analyzer.cpp              |  10 +-
@@ -36,7 +36,7 @@ Subject: [PATCH] build(skippy): wire native runtime and backend support
  tools/mtmd/mtmd-helper.cpp                 |  47 +-
  tools/mtmd/mtmd-helper.h                   |  29 +
  tools/mtmd/mtmd-subcontext.cpp             |   4 +
- 32 files changed, 3124 insertions(+), 156 deletions(-)
+ 32 files changed, 3119 insertions(+), 156 deletions(-)
  create mode 100644 common/stage-chat.cpp
  create mode 100644 common/stage-chat.h
  create mode 100644 ggml/src/ggml-cuda/cachegen.cu
@@ -44,7 +44,7 @@ Subject: [PATCH] build(skippy): wire native runtime and backend support
  create mode 100644 ggml/src/ggml-metal/kernels/cachegen.metal
 
 diff --git a/CMakeLists.txt b/CMakeLists.txt
-index 93543defd9fd8498ae2b660c8d1b6c7077b1a6b8..5506b142e729b4349ed4c717af6b5f8a0a6bc4fd 100644
+index 93543defd..d6b16cce6 100644
 --- a/CMakeLists.txt
 +++ b/CMakeLists.txt
 @@ -2,6 +2,18 @@ cmake_minimum_required(VERSION 3.14...3.28) # for add_link_options and implicit
@@ -66,30 +66,18 @@ index 93543defd9fd8498ae2b660c8d1b6c7077b1a6b8..5506b142e729b4349ed4c717af6b5f8a
  ### llama.cpp version
  set(LLAMA_VERSION_MAJOR 1)
  set(LLAMA_VERSION_MINOR 1)
-@@ -285,6 +297,10 @@ set(LLAMA_BIN_INSTALL_DIR     ${CMAKE_INSTALL_BINDIR}     CACHE PATH "Location o
+@@ -285,6 +297,9 @@ set(LLAMA_BIN_INSTALL_DIR     ${CMAKE_INSTALL_BINDIR}     CACHE PATH "Location o
  
  set(LLAMA_PUBLIC_HEADERS
      ${CMAKE_CURRENT_SOURCE_DIR}/include/llama.h
 +    ${CMAKE_CURRENT_SOURCE_DIR}/include/llama-stage.h
 +    ${CMAKE_CURRENT_SOURCE_DIR}/include/llama-stage-plan.h
 +    ${CMAKE_CURRENT_SOURCE_DIR}/include/llama-state.h
-+    ${CMAKE_CURRENT_SOURCE_DIR}/include/skippy.h
      ${CMAKE_CURRENT_SOURCE_DIR}/include/llama-cpp.h)
  
  set_target_properties(llama
-@@ -292,6 +308,10 @@ set_target_properties(llama
-         PUBLIC_HEADER "${LLAMA_PUBLIC_HEADERS}")
- 
- install(TARGETS llama LIBRARY PUBLIC_HEADER)
-+install(
-+    DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}/include/skippy
-+    DESTINATION ${LLAMA_INCLUDE_INSTALL_DIR}
-+    FILES_MATCHING PATTERN "*.h")
- 
- if (LLAMA_BUILD_COMMON)
-     install(TARGETS llama-common LIBRARY)
 diff --git a/common/CMakeLists.txt b/common/CMakeLists.txt
-index c454f6bb3c60ea339b2f8f5ed2177056691eae2a..637cebb458a75f3564cce54d8e3eae33cd2b7251 100644
+index c454f6bb3..637cebb45 100644
 --- a/common/CMakeLists.txt
 +++ b/common/CMakeLists.txt
 @@ -90,10 +90,7 @@ add_library(${TARGET}
@@ -165,7 +153,7 @@ index c454f6bb3c60ea339b2f8f5ed2177056691eae2a..637cebb458a75f3564cce54d8e3eae33
  
  if (CMAKE_SYSTEM_NAME MATCHES "AIX")
 diff --git a/common/chat-auto-parser-generator.cpp b/common/chat-auto-parser-generator.cpp
-index d3e0a7f1102cbd806075a57f6d5f4f9bb977d2c8..65e4f9b3b82839b2c827d08d9cb9d0d42cd59aba 100644
+index d3e0a7f11..65e4f9b3b 100644
 --- a/common/chat-auto-parser-generator.cpp
 +++ b/common/chat-auto-parser-generator.cpp
 @@ -13,6 +13,18 @@
@@ -253,7 +241,7 @@ index d3e0a7f1102cbd806075a57f6d5f4f9bb977d2c8..65e4f9b3b82839b2c827d08d9cb9d0d4
  
          if (!arguments.start.empty()) {
 diff --git a/common/chat-diff-analyzer.cpp b/common/chat-diff-analyzer.cpp
-index a7e370578fd9290f9516b87dc5f0515820748629..39ffa20f1237560369296c80297e5c1f1d5d4df5 100644
+index a7e370578..39ffa20f1 100644
 --- a/common/chat-diff-analyzer.cpp
 +++ b/common/chat-diff-analyzer.cpp
 @@ -484,7 +484,8 @@ void analyze_reasoning::compare_reasoning_presence() {
@@ -294,7 +282,7 @@ index a7e370578fd9290f9516b87dc5f0515820748629..39ffa20f1237560369296c80297e5c1f
  
      template_params params_content_only;
 diff --git a/common/chat-peg-parser.cpp b/common/chat-peg-parser.cpp
-index 51c64abec3cad2677373459fc6da43bf67b96adf..556688f1cf4e1784e082646fdf33ea2932205064 100644
+index 51c64abec..556688f1c 100644
 --- a/common/chat-peg-parser.cpp
 +++ b/common/chat-peg-parser.cpp
 @@ -393,11 +393,12 @@ void common_chat_peg_mapper::map(const common_peg_ast_node & node) {
@@ -354,7 +342,7 @@ index 51c64abec3cad2677373459fc6da43bf67b96adf..556688f1cf4e1784e082646fdf33ea29
          // Build ID parsers if keys are provided
          common_peg_parser id_parser = eps();
 diff --git a/common/chat-peg-parser.h b/common/chat-peg-parser.h
-index 62ae5b8fe20e61d8c47f03842f3fc860d0d96506..a99c4e03781dfd6a935ef7bb9726adc859fff895 100644
+index 62ae5b8fe..a99c4e037 100644
 --- a/common/chat-peg-parser.h
 +++ b/common/chat-peg-parser.h
 @@ -5,6 +5,7 @@
@@ -374,7 +362,7 @@ index 62ae5b8fe20e61d8c47f03842f3fc860d0d96506..a99c4e03781dfd6a935ef7bb9726adc8
      common_peg_parser permute(const std::string & rule_prefix, const std::vector<common_peg_parser> & parsers);
  
 diff --git a/common/chat.cpp b/common/chat.cpp
-index 9e810d6d098b3990a21b8e9aa6e3a8122b65720c..c144697de6ee5b3485c7a60066bbbbec8bbd9e39 100644
+index 9e810d6d0..c144697de 100644
 --- a/common/chat.cpp
 +++ b/common/chat.cpp
 @@ -204,6 +204,11 @@ json common_chat_msg::to_json_oaicompat(bool concat_typed_text) const {
@@ -456,7 +444,7 @@ index 9e810d6d098b3990a21b8e9aa6e3a8122b65720c..c144697de6ee5b3485c7a60066bbbbec
          if (!template_tool_use_src.empty()) {
              default_template_src = template_tool_use_src;
 diff --git a/common/chat.h b/common/chat.h
-index f80ef4ed203b981e109c17473882a12dc1e836ef..c799a04ee0990f452c46923413b5933d89d69011 100644
+index f80ef4ed2..c799a04ee 100644
 --- a/common/chat.h
 +++ b/common/chat.h
 @@ -98,6 +98,9 @@ struct common_chat_msg {
@@ -480,7 +468,7 @@ index f80ef4ed203b981e109c17473882a12dc1e836ef..c799a04ee0990f452c46923413b5933d
  
      bool operator!=(const common_chat_msg & other) const { return !(*this == other); }
 diff --git a/common/ngram-cache.cpp b/common/ngram-cache.cpp
-index 419a0ebc9833bde8e660dd582ae0c0273924066a..d3e2ac114694dbbd8f9ce4c08b210c56730ef2f5 100644
+index 419a0ebc9..d3e2ac114 100644
 --- a/common/ngram-cache.cpp
 +++ b/common/ngram-cache.cpp
 @@ -97,12 +97,13 @@ static llama_token try_draft(common_ngram_cache & nc_static, const common_ngram
@@ -525,7 +513,7 @@ index 419a0ebc9833bde8e660dd582ae0c0273924066a..d3e2ac114694dbbd8f9ce4c08b210c56
          if (drafted_token == LLAMA_TOKEN_NULL) {
              drafted_token = try_draft(nc_static, ngram_static);
 diff --git a/common/peg-parser.cpp b/common/peg-parser.cpp
-index 924289097752d23d05cd344f4b27673e82a71f19..8de366170c33d2fbac6c5a49e01526c3e8ba8bb4 100644
+index 924289097..8de366170 100644
 --- a/common/peg-parser.cpp
 +++ b/common/peg-parser.cpp
 @@ -2255,6 +2255,401 @@ void common_peg_arena::build_grammar(const common_grammar_builder & builder, boo
@@ -931,7 +919,7 @@ index 924289097752d23d05cd344f4b27673e82a71f19..8de366170c33d2fbac6c5a49e01526c3
      common_peg_parser_builder builder;
      builder.set_root(fn(builder));
 diff --git a/common/peg-parser.h b/common/peg-parser.h
-index b7e97083b386d9880b253e66125c961ac477f085..fbf4b6f7b91a0a30a9efc0cbe434b30b4c2e63d1 100644
+index b7e97083b..fbf4b6f7b 100644
 --- a/common/peg-parser.h
 +++ b/common/peg-parser.h
 @@ -404,6 +404,14 @@ class common_peg_arena {
@@ -950,7 +938,7 @@ index b7e97083b386d9880b253e66125c961ac477f085..fbf4b6f7b91a0a30a9efc0cbe434b30b
  
    private:
 diff --git a/common/reasoning-budget.cpp b/common/reasoning-budget.cpp
-index ac2cd261db08b0726a8c57385986483b0f2cd83e..674bb914d5de942e18c0f0fb270d91c81f21406f 100644
+index ac2cd261d..674bb914d 100644
 --- a/common/reasoning-budget.cpp
 +++ b/common/reasoning-budget.cpp
 @@ -1,9 +1,4 @@
@@ -1252,7 +1240,7 @@ index ac2cd261db08b0726a8c57385986483b0f2cd83e..674bb914d5de942e18c0f0fb270d91c8
      return true;
  }
 diff --git a/common/reasoning-budget.h b/common/reasoning-budget.h
-index 1b89a04c42e8056d6450d3266e4f0c1e2a561d2e..85d5c35dc42e95dbed1a489216f28708230fd54d 100644
+index 1b89a04c4..85d5c35dc 100644
 --- a/common/reasoning-budget.h
 +++ b/common/reasoning-budget.h
 @@ -2,8 +2,6 @@
@@ -1294,7 +1282,7 @@ index 1b89a04c42e8056d6450d3266e4f0c1e2a561d2e..85d5c35dc42e95dbed1a489216f28708
 +LLAMA_API bool common_reasoning_budget_force(struct llama_sampler * smpl);
 diff --git a/common/stage-chat.cpp b/common/stage-chat.cpp
 new file mode 100644
-index 0000000000000000000000000000000000000000..67175237346503f47aaa238042beab7373a6a64e
+index 000000000..671752373
 --- /dev/null
 +++ b/common/stage-chat.cpp
 @@ -0,0 +1,356 @@
@@ -1656,7 +1644,7 @@ index 0000000000000000000000000000000000000000..67175237346503f47aaa238042beab73
 +} // extern "C"
 diff --git a/common/stage-chat.h b/common/stage-chat.h
 new file mode 100644
-index 0000000000000000000000000000000000000000..979df1e25bc7c6dc5a2c6f2f485280873a5100c7
+index 000000000..979df1e25
 --- /dev/null
 +++ b/common/stage-chat.h
 @@ -0,0 +1,91 @@
@@ -1752,7 +1740,7 @@ index 0000000000000000000000000000000000000000..979df1e25bc7c6dc5a2c6f2f48528087
 +
 +#endif // LLAMA_STAGE_CHAT_H
 diff --git a/ggml/cmake/common.cmake b/ggml/cmake/common.cmake
-index 39c1fbb489820bbd87256e3213a08c799d954973..bc4790fb876b8d391164fcadaac7f4783669ff60 100644
+index 39c1fbb48..bc4790fb8 100644
 --- a/ggml/cmake/common.cmake
 +++ b/ggml/cmake/common.cmake
 @@ -99,8 +99,13 @@ function(ggml_cuda_fattn_instances DIR OUT_SRCS)
@@ -1772,7 +1760,7 @@ index 39c1fbb489820bbd87256e3213a08c799d954973..bc4790fb876b8d391164fcadaac7f478
          foreach (TYPE_K IN LISTS FA_TYPES)
              if ("${TYPE_K}-${TYPE_V}" IN_LIST FA_COMBINATIONS)
 diff --git a/ggml/include/ggml-backend.h b/ggml/include/ggml-backend.h
-index 58e771d42180ef92eaa79018d635a33add61ea44..60096c0df2d86f735355acb9744d3c1e4115c711 100644
+index 58e771d42..60096c0df 100644
 --- a/ggml/include/ggml-backend.h
 +++ b/ggml/include/ggml-backend.h
 @@ -243,6 +243,33 @@ extern "C" {
@@ -1810,7 +1798,7 @@ index 58e771d42180ef92eaa79018d635a33add61ea44..60096c0df2d86f735355acb9744d3c1e
      // Backend registry
      //
 diff --git a/ggml/src/ggml-backend.cpp b/ggml/src/ggml-backend.cpp
-index 9a12391bb6e36aa6e45939e4e7a82c6da8198f35..c8c05e442267e3b40d5afedefee364911fb82486 100644
+index 9a12391bb..c8c05e442 100644
 --- a/ggml/src/ggml-backend.cpp
 +++ b/ggml/src/ggml-backend.cpp
 @@ -1500,14 +1500,30 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
@@ -1860,7 +1848,7 @@ index 9a12391bb6e36aa6e45939e4e7a82c6da8198f35..c8c05e442267e3b40d5afedefee36491
      sched->splits = (ggml_backend_sched_split *) calloc(initial_splits_capacity, sizeof(sched->splits[0]));
 diff --git a/ggml/src/ggml-cuda/cachegen.cu b/ggml/src/ggml-cuda/cachegen.cu
 new file mode 100644
-index 0000000000000000000000000000000000000000..394c1d45ed6961466c41b40a8022a32c8b78d199
+index 000000000..394c1d45e
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/cachegen.cu
 @@ -0,0 +1,223 @@
@@ -2089,7 +2077,7 @@ index 0000000000000000000000000000000000000000..394c1d45ed6961466c41b40a8022a32c
 +#endif // !defined(GGML_USE_MUSA)
 diff --git a/ggml/src/ggml-cuda/cachegen.cuh b/ggml/src/ggml-cuda/cachegen.cuh
 new file mode 100644
-index 0000000000000000000000000000000000000000..7118c9aa9617988b26a0f14d57dda6855346e54b
+index 000000000..7118c9aa9
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/cachegen.cuh
 @@ -0,0 +1,27 @@
@@ -2121,7 +2109,7 @@ index 0000000000000000000000000000000000000000..7118c9aa9617988b26a0f14d57dda685
 +
 +#endif // !defined(GGML_USE_MUSA)
 diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
-index 8bae601333115f689e18b25bbae0c0f9fc8574d0..4700191f7754f1975494130141c7244ac2b2dda2 100644
+index 8bae60133..4700191f7 100644
 --- a/ggml/src/ggml-cuda/ggml-cuda.cu
 +++ b/ggml/src/ggml-cuda/ggml-cuda.cu
 @@ -12,6 +12,7 @@
@@ -2511,7 +2499,7 @@ index 8bae601333115f689e18b25bbae0c0f9fc8574d0..4700191f7754f1975494130141c7244a
  }
  
 diff --git a/ggml/src/ggml-cuda/vendors/hip.h b/ggml/src/ggml-cuda/vendors/hip.h
-index a97233c1e658609d1e5090caf7a01f8f1c4137e5..1ccfe1669da4ee6f9da72cb02a2cce20c34eb1b0 100644
+index a97233c1e..1ccfe1669 100644
 --- a/ggml/src/ggml-cuda/vendors/hip.h
 +++ b/ggml/src/ggml-cuda/vendors/hip.h
 @@ -32,6 +32,12 @@ typedef uint64_t ggml_cuda_thread_mask_t;
@@ -2528,7 +2516,7 @@ index a97233c1e658609d1e5090caf7a01f8f1c4137e5..1ccfe1669da4ee6f9da72cb02a2cce20
  #define cublasCreate hipblasCreate
  #define cublasDestroy hipblasDestroy
 diff --git a/ggml/src/ggml-metal/CMakeLists.txt b/ggml/src/ggml-metal/CMakeLists.txt
-index 0ecc07c45fff692ea42cfb8acc7b24ca119cf0c3..14168ffec1516f46f2f0f4cfd2585643bc3fc159 100644
+index 0ecc07c45..14168ffec 100644
 --- a/ggml/src/ggml-metal/CMakeLists.txt
 +++ b/ggml/src/ggml-metal/CMakeLists.txt
 @@ -37,6 +37,7 @@ set(METALLIB_KERNELS_FA_SHARED
@@ -2540,7 +2528,7 @@ index 0ecc07c45fff692ea42cfb8acc7b24ca119cf0c3..14168ffec1516f46f2f0f4cfd2585643
      kernels/fa_f16.metal
      kernels/fa_f32.metal
 diff --git a/ggml/src/ggml-metal/ggml-metal-device.h b/ggml/src/ggml-metal/ggml-metal-device.h
-index c370ce9a798cd8097ec0f79650ba22ba6b16f187..009b4ce2ef4dc9757a061d0e7784a2395c4a0a43 100644
+index c370ce9a7..009b4ce2e 100644
 --- a/ggml/src/ggml-metal/ggml-metal-device.h
 +++ b/ggml/src/ggml-metal/ggml-metal-device.h
 @@ -1,6 +1,7 @@
@@ -2565,7 +2553,7 @@ index c370ce9a798cd8097ec0f79650ba22ba6b16f187..009b4ce2ef4dc9757a061d0e7784a239
  }
  #endif
 diff --git a/ggml/src/ggml-metal/ggml-metal-device.m b/ggml/src/ggml-metal/ggml-metal-device.m
-index f7f05b6bbcbf3e621c411ed3f75e7a8563a69466..b03b925c650ca5ab45c9f6b49280a5e8742a8fcf 100644
+index f7f05b6bb..b03b925c6 100644
 --- a/ggml/src/ggml-metal/ggml-metal-device.m
 +++ b/ggml/src/ggml-metal/ggml-metal-device.m
 @@ -11,6 +11,8 @@
@@ -3187,7 +3175,7 @@ index f7f05b6bbcbf3e621c411ed3f75e7a8563a69466..b03b925c650ca5ab45c9f6b49280a5e8
 +    return true;
 +}
 diff --git a/ggml/src/ggml-metal/ggml-metal.cpp b/ggml/src/ggml-metal/ggml-metal.cpp
-index bcd70c797f54b41eb9c6c291c6282a22a30719f5..ad75738511e1ea131b394c6953d57b7cafbdeef4 100644
+index bcd70c797..ad7573851 100644
 --- a/ggml/src/ggml-metal/ggml-metal.cpp
 +++ b/ggml/src/ggml-metal/ggml-metal.cpp
 @@ -1021,6 +1021,9 @@ static void * ggml_backend_metal_get_proc_address(ggml_backend_reg_t reg, const
@@ -3202,7 +3190,7 @@ index bcd70c797f54b41eb9c6c291c6282a22a30719f5..ad75738511e1ea131b394c6953d57b7c
      }
 diff --git a/ggml/src/ggml-metal/kernels/cachegen.metal b/ggml/src/ggml-metal/kernels/cachegen.metal
 new file mode 100644
-index 0000000000000000000000000000000000000000..728899e4b43bbdd273c6f9b562ecce49f59918c7
+index 000000000..728899e4b
 --- /dev/null
 +++ b/ggml/src/ggml-metal/kernels/cachegen.metal
 @@ -0,0 +1,195 @@
@@ -3402,7 +3390,7 @@ index 0000000000000000000000000000000000000000..728899e4b43bbdd273c6f9b562ecce49
 +    }
 +}
 diff --git a/src/CMakeLists.txt b/src/CMakeLists.txt
-index 426c487411eeead95e75076f936ab4c1e2518e2a..cb1ccf4357d188c83df46f87f93c99b82a16744a 100644
+index 426c48741..331901b22 100644
 --- a/src/CMakeLists.txt
 +++ b/src/CMakeLists.txt
 @@ -1,4 +1,5 @@
@@ -3422,11 +3410,11 @@ index 426c487411eeead95e75076f936ab4c1e2518e2a..cb1ccf4357d188c83df46f87f93c99b8
 +            llama-events.cpp
 +            llama-stage.cpp
 +            llama-state.cpp
-+            skippy/block_boundaries.cpp
-+            skippy/graph_dependencies.cpp
-+            skippy/graph_identity.cpp
-+            skippy/executable_graph.cpp
-+            skippy/package_tensor_binding.cpp
++            llama-stage/block_boundaries.cpp
++            llama-stage/graph_dependencies.cpp
++            llama-stage/graph_identity.cpp
++            llama-stage/executable_graph.cpp
++            llama-stage/package_tensor_binding.cpp
 +            ../common/reasoning-budget.cpp
 +            ../common/sampling.cpp
 +            ../common/sampling-config.cpp
@@ -3437,12 +3425,12 @@ index 426c487411eeead95e75076f936ab4c1e2518e2a..cb1ccf4357d188c83df46f87f93c99b8
 +            ../common/log.cpp
 +            ../common/json.cpp
 +            ../common/llguidance.cpp
-+            skippy/stage_slice_plan.cpp
-+            skippy/stage_plan.cpp
-+            skippy/stage_realization.cpp
-+            skippy/stage_execution_contract.cpp
-+            skippy/state_memory.cpp
-+            skippy/state_effects.cpp
++            llama-stage/stage_slice_plan.cpp
++            llama-stage/stage_plan.cpp
++            llama-stage/stage_realization.cpp
++            llama-stage/stage_execution_contract.cpp
++            llama-stage/state_memory.cpp
++            llama-stage/state_effects.cpp
              unicode.h
              ${LLAMA_MODELS_SOURCES}
              )
@@ -3545,7 +3533,7 @@ index 426c487411eeead95e75076f936ab4c1e2518e2a..cb1ccf4357d188c83df46f87f93c99b8
 +    target_compile_definitions(llama PRIVATE LLAMA_STAGE_BUILD_TESTS)
 +
 +    add_executable(skippy-hardware-application-probe
-+        skippy/tests/hardware_application_probe.cpp)
++        ../tests/stage/hardware_application_probe.cpp)
 +    target_include_directories(skippy-hardware-application-probe PRIVATE .)
 +    target_compile_features(skippy-hardware-application-probe PRIVATE cxx_std_17)
 +    target_link_libraries(skippy-hardware-application-probe PRIVATE llama)
@@ -3556,7 +3544,7 @@ index 426c487411eeead95e75076f936ab4c1e2518e2a..cb1ccf4357d188c83df46f87f93c99b8
 +    target_compile_definitions(llama PRIVATE SKIPPY_RUNTIME_EVENTS_TEST_HOOKS)
 +
 +    add_executable(skippy-runtime-events-test
-+        skippy/tests/runtime_events.cpp)
++        ../tests/stage/runtime_events.cpp)
 +    target_include_directories(skippy-runtime-events-test PRIVATE .)
 +    target_compile_features(skippy-runtime-events-test PRIVATE cxx_std_17)
 +    target_compile_definitions(skippy-runtime-events-test PRIVATE
@@ -3600,7 +3588,7 @@ index 426c487411eeead95e75076f936ab4c1e2518e2a..cb1ccf4357d188c83df46f87f93c99b8
 +    set_tests_properties(skippy_mtp_width PROPERTIES FIXTURES_REQUIRED mtp-width-model)
 +
 +
-+    add_executable(skippy-profile-residency skippy/tests/profile_residency.cpp)
++    add_executable(skippy-profile-residency ../tests/stage/profile_residency.cpp)
 +    target_include_directories(skippy-profile-residency PRIVATE .)
 +    target_compile_definitions(skippy-profile-residency PRIVATE LLAMA_STAGE_BUILD_TESTS)
 +    target_compile_features(skippy-profile-residency PRIVATE cxx_std_17)
@@ -3640,24 +3628,24 @@ index 426c487411eeead95e75076f936ab4c1e2518e2a..cb1ccf4357d188c83df46f87f93c99b8
 +    target_link_libraries(skippy-model-loader-accounting PRIVATE llama-common)
 +
 +    add_executable(skippy-noalloc-graph-planning
-+        skippy/tests/noalloc_graph_planning.cpp)
++        ../tests/stage/noalloc_graph_planning.cpp)
 +    target_include_directories(skippy-noalloc-graph-planning PRIVATE .)
 +    target_compile_features(skippy-noalloc-graph-planning PRIVATE cxx_std_17)
 +    target_link_libraries(skippy-noalloc-graph-planning PRIVATE llama)
 +
 +    add_executable(skippy-renamed-multishard-planning
-+        skippy/tests/renamed_multishard_planning.cpp)
++        ../tests/stage/renamed_multishard_planning.cpp)
 +    target_include_directories(skippy-renamed-multishard-planning PRIVATE .)
 +    target_compile_definitions(skippy-renamed-multishard-planning PRIVATE LLAMA_STAGE_BUILD_TESTS)
 +    target_compile_features(skippy-renamed-multishard-planning PRIVATE cxx_std_17)
 +    target_link_libraries(skippy-renamed-multishard-planning PRIVATE llama)
 +    add_dependencies(skippy-noalloc-graph-planning skippy-renamed-multishard-planning)
 +
-+    add_executable(skippy-graph-contract-models skippy/tests/graph_contract_models.cpp)
++    add_executable(skippy-graph-contract-models ../tests/stage/graph_contract_models.cpp)
 +    target_compile_features(skippy-graph-contract-models PRIVATE cxx_std_17)
 +    target_link_libraries(skippy-graph-contract-models PRIVATE llama)
 +    add_dependencies(skippy-noalloc-graph-planning skippy-graph-contract-models)
-+    include(skippy/tests/graph_contract_cases.cmake)
++    include(../tests/stage/graph_contract_cases.cmake)
 +
 +    foreach(LFM_FAMILY lfm2 lfm2-vl)
 +        add_test(NAME skippy_live_graph_${LFM_FAMILY}_cross_sequence_geometry
@@ -3686,7 +3674,7 @@ index 426c487411eeead95e75076f936ab4c1e2518e2a..cb1ccf4357d188c83df46f87f93c99b8
 +            --expect-invalid --out "${GLM_DSA_SYNTHETIC_FIXTURE_DIR}")
 +    endforeach()
 +
-+    add_executable(skippy-input-capabilities skippy/tests/input_capabilities.cpp)
++    add_executable(skippy-input-capabilities ../tests/stage/input_capabilities.cpp)
 +    target_compile_features(skippy-input-capabilities PRIVATE cxx_std_17)
 +    target_link_libraries(skippy-input-capabilities PRIVATE llama)
 +    add_dependencies(skippy-noalloc-graph-planning skippy-input-capabilities)
@@ -3718,12 +3706,12 @@ index 426c487411eeead95e75076f936ab4c1e2518e2a..cb1ccf4357d188c83df46f87f93c99b8
 +    set_tests_properties(skippy_input_capabilities_embeddings PROPERTIES FIXTURES_REQUIRED skippy-model-loader-fixtures)
 +
 +    add_executable(skippy-stage-plan-header-c
-+        skippy/tests/stage_plan_header.c)
++        ../tests/stage/stage_plan_header.c)
 +    target_compile_features(skippy-stage-plan-header-c PRIVATE c_std_11)
 +    target_include_directories(skippy-stage-plan-header-c PRIVATE ../include ../ggml/include)
 +
 +    add_executable(skippy-stage-plan-header-cpp
-+        skippy/tests/stage_plan_header.cpp)
++        ../tests/stage/stage_plan_header.cpp)
 +    target_compile_features(skippy-stage-plan-header-cpp PRIVATE cxx_std_17)
 +    target_include_directories(skippy-stage-plan-header-cpp PRIVATE ../include ../ggml/include)
 +
@@ -3731,7 +3719,7 @@ index 426c487411eeead95e75076f936ab4c1e2518e2a..cb1ccf4357d188c83df46f87f93c99b8
 +    add_test(NAME skippy_stage_plan_header_cpp COMMAND skippy-stage-plan-header-cpp)
 +
 +    add_executable(skippy-stage-slice-plan
-+        skippy/tests/stage_slice_plan.cpp)
++        ../tests/stage/stage_slice_plan.cpp)
 +    target_include_directories(skippy-stage-slice-plan PRIVATE .)
 +    target_compile_features(skippy-stage-slice-plan PRIVATE cxx_std_17)
 +    target_link_libraries(skippy-stage-slice-plan PRIVATE llama)
@@ -3742,7 +3730,7 @@ index 426c487411eeead95e75076f936ab4c1e2518e2a..cb1ccf4357d188c83df46f87f93c99b8
 +        COMMAND skippy-stage-slice-plan)
 +
 +    add_executable(skippy-graph-build-inputs
-+        skippy/tests/graph_build_inputs.cpp)
++        ../tests/stage/graph_build_inputs.cpp)
 +    target_include_directories(skippy-graph-build-inputs PRIVATE .)
 +    target_compile_definitions(skippy-graph-build-inputs PRIVATE LLAMA_STAGE_BUILD_TESTS)
 +    target_compile_features(skippy-graph-build-inputs PRIVATE cxx_std_17)
@@ -4087,7 +4075,7 @@ index 426c487411eeead95e75076f936ab4c1e2518e2a..cb1ccf4357d188c83df46f87f93c99b8
 +    target_link_libraries(llama PRIVATE ${SKIPPY_ACCELERATE_FRAMEWORK})
 +endif()
 diff --git a/tools/mtmd/mtmd-audio.h b/tools/mtmd/mtmd-audio.h
-index 269e78cc40f5b43086973aa0dad3b7e561afe208..7ca00190cf7a7e39b8f0660ad48a997035d8a2a8 100644
+index 269e78cc4..7ca00190c 100644
 --- a/tools/mtmd/mtmd-audio.h
 +++ b/tools/mtmd/mtmd-audio.h
 @@ -75,6 +75,7 @@ struct mtmd_audio_mel_config {
@@ -4099,7 +4087,7 @@ index 269e78cc40f5b43086973aa0dad3b7e561afe208..7ca00190cf7a7e39b8f0660ad48a9970
  
      const mtmd_audio_cache * cache = nullptr;
 diff --git a/tools/mtmd/mtmd-helper.cpp b/tools/mtmd/mtmd-helper.cpp
-index 165936d80c1a79b1ab5f1c5c5f649f209889975b..9a27d955abe90557e3c504b29f0de7be5f1f95de 100644
+index 165936d80..9a27d955a 100644
 --- a/tools/mtmd/mtmd-helper.cpp
 +++ b/tools/mtmd/mtmd-helper.cpp
 @@ -132,6 +132,11 @@ int32_t mtmd_helper_decode_image_chunk(
@@ -4192,7 +4180,7 @@ index 165936d80c1a79b1ab5f1c5c5f649f209889975b..9a27d955abe90557e3c504b29f0de7be
              LOG_ERR("failed to decode %s\n", name);
              return ret;
 diff --git a/tools/mtmd/mtmd-helper.h b/tools/mtmd/mtmd-helper.h
-index c20cb0a20bbd3ca672517a4d03cb2d4160e372dc..6f8c7475fa41a9a2ca5912b95405dd0ed6c655be 100644
+index c20cb0a20..6f8c7475f 100644
 --- a/tools/mtmd/mtmd-helper.h
 +++ b/tools/mtmd/mtmd-helper.h
 @@ -183,6 +183,35 @@ MTMD_API int32_t mtmd_helper_eval_chunk_single(mtmd_context * ctx,
@@ -4232,7 +4220,7 @@ index c20cb0a20bbd3ca672517a4d03cb2d4160e372dc..6f8c7475fa41a9a2ca5912b95405dd0e
  struct mtmd_helper_embd_batch {
      int32_t n_tokens;
 diff --git a/tools/mtmd/mtmd-subcontext.cpp b/tools/mtmd/mtmd-subcontext.cpp
-index 640950c5c8324987a1fcbb157477887af66e9845..4ea2217d04bb1d4d5de91cc05b81ac70c94e5b0a 100644
+index 640950c5c..4ea2217d0 100644
 --- a/tools/mtmd/mtmd-subcontext.cpp
 +++ b/tools/mtmd/mtmd-subcontext.cpp
 @@ -323,6 +323,10 @@ bool mtmd_audio_log_mel(const mtmd_audio_mel_config & config, const float * samp
@@ -4246,3 +4234,6 @@ index 640950c5c8324987a1fcbb157477887af66e9845..4ea2217d04bb1d4d5de91cc05b81ac70
          if (config.use_magnitude) {
              cur = ggml_sqrt(ctx0, cur);
          }
+-- 
+2.54.0 (Apple Git-157)
+

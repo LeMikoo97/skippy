@@ -361,13 +361,18 @@ pub unsafe extern "C" fn ggml_backend_dev_by_name(name: *const c_char) -> *mut O
     unsafe { llama::ggml_backend_dev_by_name(name).cast() }
 }
 
+/// # Safety
+/// `ctx` must be a live upstream llama context owned by this runtime.
+pub unsafe extern "C" fn llama_set_embeddings_nextn(ctx: *mut Opaque, value: bool, masked: bool) {
+    unsafe { llama::llama_set_embeddings_nextn(ctx.cast(), value, masked) }
+}
+
 // `include/llama.h` binds inside `extern "C"`, so these upstream entry points
 // resolve by their undecorated names on every platform. The pinned upstream
 // moved them there from the C++ staging header `src/llama-ext.h`; the
 // undecorated names stay stable; keep these parameter types synchronized with
 // the generated bindings because C symbol names do not encode signatures.
 unsafe extern "C" {
-    pub fn llama_set_embeddings_nextn(ctx: *mut Opaque, value: bool, masked: bool);
     pub fn llama_get_embeddings_nextn(ctx: *mut Opaque) -> *mut f32;
     pub fn llama_set_embeddings_layer_inp(ctx: *mut Opaque, lid: u32, value: bool);
     pub fn llama_get_embeddings_layer_inp(ctx: *mut Opaque, lid: u32) -> *mut f32;

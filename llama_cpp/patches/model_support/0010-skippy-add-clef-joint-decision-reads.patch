@@ -1,4 +1,4 @@
-From 775e3057a937aa8366134609a092fde603ef130e Mon Sep 17 00:00:00 2001
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Michael Neale <14976+michaelneale@users.noreply.github.com>
 Date: Thu, 29 Oct 2026 17:27:44 +1100
 Subject: [PATCH] skippy: add clef joint decision reads
@@ -10,7 +10,7 @@ Export enum llama_decision_order and llama_batch_ext_set_decision_order in the e
  2 files changed, 17 insertions(+), 14 deletions(-)
 
 diff --git a/include/llama.h b/include/llama.h
-index 406dd2b38f7bede769402503129e47065394e40c..3a5ccc2b6c67989520bc37ab71fa9d9844bf641f 100644
+index 406dd2b38..3a5ccc2b6 100644
 --- a/include/llama.h
 +++ b/include/llama.h
 @@ -1169,6 +1169,23 @@ extern "C" {
@@ -38,7 +38,7 @@ index 406dd2b38f7bede769402503129e47065394e40c..3a5ccc2b6c67989520bc37ab71fa9d98
  
      // Return values are the same as llama_decode()
 diff --git a/src/llama-ext.h b/src/llama-ext.h
-index f9c4b0c65f5a937fc555318978103c7818199e44..2ac7f6350896af8d9ca3b1e51319dde54ef8d742 100644
+index f9c4b0c65..2ac7f6350 100644
 --- a/src/llama-ext.h
 +++ b/src/llama-ext.h
 @@ -131,20 +131,6 @@ LLAMA_API std::vector<ggml_backend_buffer_t> llama_memory_get_buffers(const llam
@@ -62,3 +62,6 @@ index f9c4b0c65f5a937fc555318978103c7818199e44..2ac7f6350896af8d9ca3b1e51319dde5
  // Questions packed after a shared state in one sequence, contexts without memory only
  // 0 (default) is the state, k > 0 the k-th question; full attention layers hide other questions from a question
  LLAMA_API bool llama_batch_ext_set_decision_group(struct llama_batch_ext * batch, int32_t idx, int32_t group);
+-- 
+2.54.0 (Apple Git-157)
+

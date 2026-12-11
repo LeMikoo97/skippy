@@ -1,0 +1,84 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Jared Wyles <jared.wyles@gmail.com>
+Date: Tue, 10 Nov 2026 17:05:21 +1100
+Subject: [PATCH] skippy: size the unified KV pool and choose its memory
+ behaviour from the runtime config
+
+A unified pool was always ctx_size x lane_count cells: every lane holds a
+full window at once. With Qwen3-Coder's 131072 window and four lanes that is
+524288 cells, 48 GiB of Metal allocation before a request arrives, where
+llama-server with -c 32768 -np 4 shares 32768 cells among its slots.
+
+skippy_runtime_config gains four KV controls:
+
+- kv_pool_tokens: the cells of a unified pool. 0 keeps ctx_size x
+  lane_count. Any other value is the whole pool, which the lanes share as
+  llama-server's slots do with --kv-unified; it must hold at least one
+  lane's ctx_size and needs a unified cache, since a split cache gives each
+  lane n_ctx / lanes. The MTP draft context takes the target's pool rather
+  than recomputing it.
+- kv_lazy_clear: FALSE zeroes the whole pool at creation, as llama.cpp does.
+- kv_release_pages: FALSE keeps the pages of free chunks.
+- kv_row_attention: FALSE keeps ordinary attention over the unified pool, to
+  measure the row path against it.
+
+AUTO and TRUE take what each cache supports, so only FALSE changes a cache's
+own choice; skippy_apply_kv_memory_config applies the two memory controls to
+every attention cache behind a context's memory.
+
+skippy_model_kv_pool_cells reports the pool so the host admits against what
+native allocated instead of mirroring the product.
+
+ABI inventory (backward compatibility with older runtimes is not kept; the
+Rust mirror changes in lockstep):
+- added: uint32_t skippy_model_kv_pool_cells(const struct skippy_model *),
+  llama-state.h, src/llama-stage/state_memory.cpp
+- changed: struct skippy_runtime_config gains uint32_t kv_pool_tokens and
+  int32_t kv_lazy_clear, kv_release_pages, kv_row_attention after swa_full,
+  llama-stage.h
+- removed: none
+
+Bumps the Skippy ABI from 0.1.71 to 0.1.72 at this patch; the model-support
+lane's bumps follow from there.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01QA3dWey3RBtBgDz1Tery9Y
+---
+ src/llama-context.cpp | 4 +++-
+ src/llama-graph.h     | 3 +++
+ 2 files changed, 6 insertions(+), 1 deletion(-)
+
+diff --git a/src/llama-context.cpp b/src/llama-context.cpp
+index 8f7716607..fee4307cf 100644
+--- a/src/llama-context.cpp
++++ b/src/llama-context.cpp
+@@ -424,9 +424,11 @@ llama_context::llama_context(
+     {
+         cparams.fused_kv_rows = false;
+ 
++        // the caller may also keep ordinary attention over the unified pool, to measure
++        // the row path against it; nothing forces a row operation onto an unsupported backend
+         const char * LLAMA_KV_ROWS_DISABLE = getenv("LLAMA_KV_ROWS_DISABLE");
+         if (!LLAMA_KV_ROWS_DISABLE) {
+-            cparams.auto_fkvr = cparams.kv_unified;
++            cparams.auto_fkvr = cparams.kv_unified && this->graph_build_inputs.kv_rows;
+         } else {
+             LLAMA_LOG_INFO("%s: LLAMA_KV_ROWS_DISABLE set, disabling kv_rows\n", __func__);
+             cparams.auto_fkvr = false;
+diff --git a/src/llama-graph.h b/src/llama-graph.h
+index d6b9446d7..c3baafb39 100644
+--- a/src/llama-graph.h
++++ b/src/llama-graph.h
+@@ -102,6 +102,9 @@ struct skippy_graph_build_inputs {
+     std::vector<std::string> activation_export_bindings;
+     std::vector<std::string> resident_tensor_names;
+     std::string execution_contract;
++    // whether a context may read a unified pool through per-owner row lists
++    // where its backend supports them; false keeps ordinary attention
++    bool kv_rows = true;
+ 
+     bool topology_equal(const skippy_graph_build_inputs & other) const;
+ };
+-- 
+2.54.0 (Apple Git-157)
+

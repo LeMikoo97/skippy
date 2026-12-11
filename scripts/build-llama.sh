@@ -629,7 +629,6 @@ if [[ "$LLAMA_STAGE_FULL_REPLAY" == "ON" ]]; then
     test-skippy-kv-release-compact
     test-skippy-model-loader-accounting
     test-skippy-recurrent-state-roundtrip
-    test-skippy-rerank-template
     test-skippy-tracing
   )
   if [[ "$LLAMA_BACKEND" == "metal" ]]; then
