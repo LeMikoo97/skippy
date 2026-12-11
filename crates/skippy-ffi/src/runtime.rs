@@ -249,20 +249,6 @@ pub fn skippy_model_open_from_parts_with_events_fn() -> Option<SkippyModelOpenFr
     Some(static_bindings::skippy_model_open_from_parts_with_events)
 }
 
-pub(crate) type SkippySetRuntimeEventReporterFn =
-    unsafe extern "C" fn(reporter: *const SkippyRuntimeEventReporterV1) -> Status;
-pub(crate) type SkippyClearRuntimeEventReporterFn = unsafe extern "C" fn();
-
-#[cfg(not(feature = "dynamic-runtime"))]
-pub fn skippy_set_runtime_event_reporter_fn() -> Option<SkippySetRuntimeEventReporterFn> {
-    Some(static_bindings::skippy_set_runtime_event_reporter)
-}
-
-#[cfg(not(feature = "dynamic-runtime"))]
-pub fn skippy_clear_runtime_event_reporter_fn() -> Option<SkippyClearRuntimeEventReporterFn> {
-    Some(static_bindings::skippy_clear_runtime_event_reporter)
-}
-
 /// Graph reuse counters for a statically linked native runtime.
 ///
 /// There is nothing to probe here: a static runtime either exports the symbol

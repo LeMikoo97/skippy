@@ -16,8 +16,9 @@
 #include "stage_load.h"
 #include "stage_plan.h"
 
-#include "skippy.h"
+#include "llama-stage-plan.h"
 
+#include <cstddef>
 #include <cstdint>
 #include <expected>
 #include <memory>
@@ -27,11 +28,22 @@
 
 namespace skippy::llama {
 
+// NOLINTBEGIN(skippy-no-raw-pointer): C ABI custom deleters and handle interop for llama_stage_plan*
 struct StagePlanDeleter {
-    void operator()(skippy_stage_plan* plan) const noexcept;
+    void operator()(llama_stage_plan* plan) const noexcept;
 };
 struct StagePlannerDeleter {
-    void operator()(skippy_stage_planner* planner) const noexcept;
+    void operator()(llama_stage_planner* planner) const noexcept;
+};
+
+/// One persistent-state effect with its native semantic identity string.
+struct StageStateEffectRecord {
+    StateKind kind = StateKind::KvKey;
+    StateAccess access = StateAccess::Read;
+    std::int32_t layer = 0;
+    StateResidency residency = StateResidency::LayerLocal;
+    std::int64_t write_ordinal = 0;
+    std::string identity;
 };
 
 /// An immutable realized plan. Move-only; owns the native allocation.
@@ -51,14 +63,18 @@ public:
     /// Copies the plan into facade values. One pass, exact reservations.
     [[nodiscard]] std::expected<StagePlan, PlanFailure> materialize() const;
 
-    [[nodiscard]] const skippy_stage_plan* native() const noexcept { return plan_.get(); }
+    /// Reads state effects with their semantic identities for `profile_index`.
+    [[nodiscard]] std::expected<std::vector<StageStateEffectRecord>, PlanFailure>
+    state_effects_with_identities(std::size_t profile_index) const;
+
+    [[nodiscard]] const llama_stage_plan* native() const noexcept { return plan_.get(); }
 
 private:
     friend class StagePlanner;
-    explicit StagePlanHandle(std::unique_ptr<skippy_stage_plan, StagePlanDeleter> plan)
+    explicit StagePlanHandle(std::unique_ptr<llama_stage_plan, StagePlanDeleter> plan)
         : plan_(std::move(plan)) {}
 
-    std::unique_ptr<skippy_stage_plan, StagePlanDeleter> plan_;
+    std::unique_ptr<llama_stage_plan, StagePlanDeleter> plan_;
 };
 
 /// Metadata-only planner. Move-only; owns the native allocation.
@@ -79,8 +95,9 @@ public:
     [[nodiscard]] bool valid() const noexcept { return planner_ != nullptr; }
 
 private:
-    std::unique_ptr<skippy_stage_planner, StagePlannerDeleter> planner_;
+    std::unique_ptr<llama_stage_planner, StagePlannerDeleter> planner_;
 };
+// NOLINTEND(skippy-no-raw-pointer)
 
 /// Plans `ranges` of `path` and returns each stage's loader configuration.
 ///

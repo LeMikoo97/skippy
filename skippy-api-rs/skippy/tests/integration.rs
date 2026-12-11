@@ -18,13 +18,19 @@ mod common;
 use common::model_env;
 use skippy::{
     ASR_MAX_SAMPLES, ASR_SAMPLE_RATE, AsrErrorKind, AsrModel, BorrowedWorkloadErrorKind, LogprobError,
-    MAX_TOP_LOGPROBS, ModelPackageInfo, PackageErrorKind, PackageTensorInfo, Pooling, Runtime, RuntimeError,
-    SessionConfig, SessionState, SessionStateError, SignalError, StageLayerRange, StagePlannerConfig,
-    StagePlannerErrorKind, StagePlannerProfile, StagePlannerTensor, SystemOneErrorKind, SystemOneSlot, TensorRole,
-    Token, TokenLogprob, TokenLogprobs, TokenSignal, TranscribeOptions, VerifyRollbackCounts, VocabError,
-    VocabErrorKind, WorkloadError, WorkloadKind, compute_context_token_logprobs, compute_context_token_signal,
-    compute_token_signal, model_supports_causal_readout, plan_gguf_stages, summarize_signal_window,
-    system_one_canvas_length, system_one_read, system_one_supported, write_gguf_from_parts,
+    MAX_TOP_LOGPROBS, ModelPackageInfo, PackageErrorKind, PackageTensorInfo, Pooling, RUNTIME_EVENT_CATEGORY_DEVICE,
+    RUNTIME_EVENT_CATEGORY_DIAGNOSTIC, RUNTIME_EVENT_CATEGORY_KV, RUNTIME_EVENT_CATEGORY_MODEL_OPEN,
+    RUNTIME_EVENT_CATEGORY_UNLOAD, RUNTIME_EVENT_EMITTER_OPEN_THREAD, RUNTIME_EVENT_FAILURE_IO_ERROR,
+    RUNTIME_EVENT_FAILURE_NONE, RUNTIME_EVENT_KIND_DEVICE_READY, RUNTIME_EVENT_KIND_DIAGNOSTIC_WARNING_RAISED,
+    RUNTIME_EVENT_KIND_KV_INITIALIZED, RUNTIME_EVENT_KIND_MODEL_LOAD_PHASE_CHANGED,
+    RUNTIME_EVENT_KIND_UNLOAD_COMPLETED, RUNTIME_EVENT_PROGRESS_UNIT_STEPS, RUNTIME_EVENT_V1_ABI_VERSION, Runtime,
+    RuntimeError, RuntimeEventInput, RuntimeEventV1, SessionConfig, SessionState, SessionStateError, SignalError,
+    StageLayerRange, StagePlannerConfig, StagePlannerErrorKind, StagePlannerProfile, StagePlannerTensor,
+    SystemOneErrorKind, SystemOneSlot, TensorRole, Token, TokenLogprob, TokenLogprobs, TokenSignal, TranscribeOptions,
+    VerifyRollbackCounts, VocabError, VocabErrorKind, WorkloadError, WorkloadKind, clear_runtime_event_callback,
+    compute_context_token_logprobs, compute_context_token_signal, compute_token_signal, emit_runtime_event,
+    model_supports_causal_readout, plan_gguf_stages, runtime_events_supported, set_runtime_event_callback,
+    summarize_signal_window, system_one_canvas_length, system_one_read, system_one_supported, write_gguf_from_parts,
     write_gguf_from_parts_consuming, write_gguf_metadata_from_parts,
 };
 
@@ -1348,4 +1354,161 @@ fn receipts_runtime_source_and_stored_row_error_work_and_null_ctx_is_rejected() 
         assert_eq!(err.kind, ReceiptErrorKind::InvalidArgument);
         assert!(!err.message.is_empty());
     }
+}
+
+#[test]
+fn runtime_events_install_emit_all_five_families_and_clear() {
+    use std::ffi::c_void;
+    use std::sync::Mutex;
+
+    if !runtime_events_supported() {
+        eprintln!("runtime events unsupported in this loader mode; skipping");
+        return;
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    struct RecordedEvent {
+        user_data_addr: usize,
+        category: u32,
+        kind: u32,
+        model_id: u64,
+        stage_id: u64,
+        session_id: u64,
+        sequence: u64,
+        timestamp_mono_ns: u64,
+        failure_code: u32,
+        status: i32,
+        detail: String,
+        summaries: [u64; 4],
+    }
+
+    struct Capture {
+        records: Mutex<Vec<RecordedEvent>>,
+    }
+
+    unsafe extern "C" fn capture_cb(user_data: *mut c_void, event: *const RuntimeEventV1) {
+        if user_data.is_null() || event.is_null() {
+            return;
+        }
+        // SAFETY: `user_data` points to `capture` for the duration of registration and
+        // `event` points to the synchronous `RuntimeEventV1` struct on the emitter stack.
+        let capture = unsafe { &*(user_data as *const Capture) };
+        let ev = unsafe { &*event };
+        let detail = if ev.detail_ptr.is_null() || ev.detail_len == 0 {
+            String::new()
+        } else {
+            let bytes = unsafe { std::slice::from_raw_parts(ev.detail_ptr.cast::<u8>(), ev.detail_len as usize) };
+            String::from_utf8_lossy(bytes).into_owned()
+        };
+        capture.records.lock().unwrap().push(RecordedEvent {
+            user_data_addr: user_data as usize,
+            category: ev.category,
+            kind: ev.kind,
+            model_id: ev.model_id,
+            stage_id: ev.stage_id,
+            session_id: ev.session_id,
+            sequence: ev.sequence,
+            timestamp_mono_ns: ev.timestamp_mono_ns,
+            failure_code: ev.failure_code,
+            status: ev.status,
+            detail,
+            summaries: [ev.numeric_summary_0, ev.numeric_summary_1, ev.numeric_summary_2, ev.numeric_summary_3],
+        });
+    }
+
+    let capture = Capture { records: Mutex::new(Vec::new()) };
+    let expected_user_data = std::ptr::from_ref(&capture).cast_mut().cast::<c_void>();
+    let expected_addr = expected_user_data as usize;
+
+    // SAFETY: `capture_cb` reads `capture` synchronously before `clear_runtime_event_callback` returns.
+    unsafe { set_runtime_event_callback(Some(capture_cb), expected_user_data) };
+
+    let cases = [
+        (
+            RUNTIME_EVENT_CATEGORY_MODEL_OPEN,
+            RUNTIME_EVENT_KIND_MODEL_LOAD_PHASE_CHANGED,
+            "model-load-v2",
+            RUNTIME_EVENT_FAILURE_NONE,
+            [11, 12, 13, 14],
+        ),
+        (
+            RUNTIME_EVENT_CATEGORY_KV,
+            RUNTIME_EVENT_KIND_KV_INITIALIZED,
+            "kv-init",
+            RUNTIME_EVENT_FAILURE_NONE,
+            [21, 22, 23, 24],
+        ),
+        (
+            RUNTIME_EVENT_CATEGORY_DEVICE,
+            RUNTIME_EVENT_KIND_DEVICE_READY,
+            "device-ready",
+            RUNTIME_EVENT_FAILURE_NONE,
+            [31, 32, 33, 34],
+        ),
+        (
+            RUNTIME_EVENT_CATEGORY_DIAGNOSTIC,
+            RUNTIME_EVENT_KIND_DIAGNOSTIC_WARNING_RAISED,
+            "diag-warn",
+            RUNTIME_EVENT_FAILURE_IO_ERROR,
+            [41, 42, 43, 44],
+        ),
+        (
+            RUNTIME_EVENT_CATEGORY_UNLOAD,
+            RUNTIME_EVENT_KIND_UNLOAD_COMPLETED,
+            "unload-done",
+            RUNTIME_EVENT_FAILURE_NONE,
+            [51, 52, 53, 54],
+        ),
+    ];
+
+    for (idx, (category, kind, detail, failure_code, summaries)) in cases.iter().enumerate() {
+        emit_runtime_event(&RuntimeEventInput {
+            category: *category,
+            kind: *kind,
+            emitter: RUNTIME_EVENT_EMITTER_OPEN_THREAD,
+            model_id: 100 + idx as u64,
+            stage_id: 200 + idx as u64,
+            session_id: 300 + idx as u64,
+            progress_current: idx as u64 + 1,
+            progress_total: cases.len() as u64,
+            progress_unit: RUNTIME_EVENT_PROGRESS_UNIT_STEPS,
+            failure_code: *failure_code,
+            status: -(idx as i32),
+            detail,
+            numeric_summary_0: summaries[0],
+            numeric_summary_1: summaries[1],
+            numeric_summary_2: summaries[2],
+            numeric_summary_3: summaries[3],
+            ..Default::default()
+        });
+    }
+
+    clear_runtime_event_callback();
+
+    // Events emitted after clearing must not reach the old callback.
+    emit_runtime_event(&RuntimeEventInput {
+        category: RUNTIME_EVENT_CATEGORY_UNLOAD,
+        kind: RUNTIME_EVENT_KIND_UNLOAD_COMPLETED,
+        detail: "after-clear",
+        ..Default::default()
+    });
+
+    let records = capture.records.lock().unwrap();
+    assert_eq!(records.len(), cases.len());
+    for (idx, ((category, kind, detail, failure_code, summaries), rec)) in cases.iter().zip(records.iter()).enumerate()
+    {
+        assert_eq!(rec.user_data_addr, expected_addr);
+        assert_eq!(rec.category, *category);
+        assert_eq!(rec.kind, *kind);
+        assert_eq!(rec.model_id, 100 + idx as u64);
+        assert_eq!(rec.stage_id, 200 + idx as u64);
+        assert_eq!(rec.session_id, 300 + idx as u64);
+        assert!(rec.sequence > 0);
+        assert!(rec.timestamp_mono_ns > 0);
+        assert_eq!(rec.failure_code, *failure_code);
+        assert_eq!(rec.status, -(idx as i32));
+        assert_eq!(rec.detail, *detail);
+        assert_eq!(rec.summaries, *summaries);
+    }
+    let _ = RUNTIME_EVENT_V1_ABI_VERSION;
 }

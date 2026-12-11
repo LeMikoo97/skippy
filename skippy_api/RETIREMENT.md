@@ -34,11 +34,11 @@ Target end-state: `include/skippy/*` and `src/skippy/*` are completely removed f
 
 | Patch | Bucket | `skippy_api` Destination / Notes | Live Rust Callers (`crates/skippy-runtime`) |
 |---|---|---|---|
-| `0001-feat-skippy-define-graph-derived-native-ABI.patch` | `RETIRE-HOST-HALF` | `include/{embed,rerank,encode,tokenize,sampling,stage_plan,llama/staged}.h` (`include/skippy/devices.h` & `skippy_ngram_cache_*` retired in R3-D; `include/skippy/model_package.h`, `SKIPPY_FEATURE_LAYA_DECISIONS`, and `skippy_{tokenize,detokenize,token_is_eog}` retired in R4-1D; `include/skippy/signals.h` & `SKIPPY_FEATURE_GENERATION_SIGNALS` retired in R4-2D; `include/skippy/workloads.h`, `SKIPPY_FEATURE_NON_CHAT_WORKLOADS`, and `skippy_model_native_model` retired in R4-3D; `skippy_session_batch_size` retired in R4-3B-D) | `session.rs`, `native.rs` |
-| `0002-feat-skippy-realize-admitted-stages-from-live-graphs.patch` | `RETIRE-HOST-HALF` | `include/{embed,rerank,encode,tokenize,sampling,stage_plan,llama/staged}.h` (`src/skippy/devices.cpp` & its includes retired in R3-D; `src/skippy/model_package.cpp` and `skippy_{tokenize,detokenize,token_is_eog}` retired in R4-1D; `signal_history`, `skippy_compute_token_signal*`, `skippy_record_signal`, and `skippy_session_{last_token_signal,signal_window}` retired in R4-2D; `src/skippy/{workloads.cpp,workloads_internal.h,rerank_template.h}`, `SKIPPY_FEATURE_NON_CHAT_WORKLOADS`, and `skippy_model_native_model` retired in R4-3D; `skippy_session_batch_size` retired in R4-3B-D) | `session.rs`, `native.rs` |
+| `0001-feat-skippy-define-graph-derived-native-ABI.patch` | `RETIRE-HOST-HALF` | `include/{embed,rerank,encode,tokenize,sampling,llama/staged}.h` (`include/skippy/devices.h` & `skippy_ngram_cache_*` retired in R3-D; `include/skippy/model_package.h`, `SKIPPY_FEATURE_LAYA_DECISIONS`, and `skippy_{tokenize,detokenize,token_is_eog}` retired in R4-1D; `include/skippy/signals.h` & `SKIPPY_FEATURE_GENERATION_SIGNALS` retired in R4-2D; `include/skippy/workloads.h`, `SKIPPY_FEATURE_NON_CHAT_WORKLOADS`, and `skippy_model_native_model` retired in R4-3D; `skippy_session_batch_size` retired in R4-3B-D; `include/skippy/stage_plan.h`, 11 `skippy_stage_plan*` bindings, and 7 `skippy_*event*` bindings retired in R4-3C-1; `skippy_runtime_event_v1` / `skippy_runtime_event_reporter_v1` remain for `model_open*_with_events` until 3C-3) | `session.rs`, `native.rs` |
+| `0002-feat-skippy-realize-admitted-stages-from-live-graphs.patch` | `RETIRE-HOST-HALF` | `include/{embed,rerank,encode,tokenize,sampling,llama/staged}.h` (`src/skippy/devices.cpp` & its includes retired in R3-D; `src/skippy/model_package.cpp` and `skippy_{tokenize,detokenize,token_is_eog}` retired in R4-1D; `signal_history`, `skippy_compute_token_signal*`, `skippy_record_signal`, and `skippy_session_{last_token_signal,signal_window}` retired in R4-2D; `src/skippy/{workloads.cpp,workloads_internal.h,rerank_template.h}`, `SKIPPY_FEATURE_NON_CHAT_WORKLOADS`, and `skippy_model_native_model` retired in R4-3D; `skippy_session_batch_size` retired in R4-3B-D; `src/skippy/stage_plan.cpp` & `src/skippy/events.cpp` decoupled to `llama-stage-plan.h` & `src/llama-events.cpp` in R4-3C-1) | `session.rs`, `native.rs` |
 | `0003-feat-llama-integrate-live-stage-planning-and-executi.patch` | `KEEP-LLAMA-INTERNAL` | — (feat(llama): integrate live stage planning and execution) | — |
-| `0004-feat-models-expose-stage-independent-graph-semantics.patch` | `RETIRE-HOST-HALF` | `include/{embed,rerank,encode,tokenize,sampling,stage_plan,llama/staged}.h` | `crates/skippy-runtime` (via `skippy-ffi`) |
-| `0005-build-skippy-wire-native-runtime-and-backend-support.patch` | `KEEP-LLAMA-INTERNAL` | — (build(skippy): wire native runtime and backend support; `skippy_ngram_cache_*`, `skippy/devices.cpp`, `skippy/model_package.cpp`, and `skippy/workloads.cpp` CMake entries removed; `common/stage-chat.cpp` uses `skippy_model_llama_model`) | — |
+| `0004-feat-models-expose-stage-independent-graph-semantics.patch` | `RETIRE-HOST-HALF` | `include/{embed,rerank,encode,tokenize,sampling,llama/staged}.h` | `crates/skippy-runtime` (via `skippy-ffi`) |
+| `0005-build-skippy-wire-native-runtime-and-backend-support.patch` | `KEEP-LLAMA-INTERNAL` | — (build(skippy): wire native runtime and backend support; `skippy_ngram_cache_*`, `skippy/devices.cpp`, `skippy/model_package.cpp`, `skippy/workloads.cpp`, and `skippy/events.cpp` CMake entries removed / switched to `llama-events.cpp`; `common/stage-chat.cpp` uses `skippy_model_llama_model`) | — |
 | `0006-test-skippy-cover-live-graph-and-state-contracts.patch` | `RETIRE-FULL` | `include/llama/resident_prefix.h` (`renamed_multishard_planning.cpp` switched to direct `gguf`/`ggml` metadata carrier in R4-1D; `test-skippy-rerank-template.cpp` removed & `runtime_events.cpp` inlined in R4-3D) | `native_mtp/`, `verification_batch.rs`, `resident_prefix.rs`, `kv_pages.rs` |
 | `0007-fix-skippy-keep-native-MTP-state-across-verify-trims.patch` | `RETIRE-FULL` | `include/verify_rollback.h` (`origin/port/mesh-2907-facade-contracts`) | `crates/skippy-runtime` (via `skippy-ffi`) |
 | `0008-fix-skippy-stop-re-attaching-backend-samplers-betwee.patch` | `RETIRE-FULL` | `include/llama/mtp.h` (new) | `crates/skippy-runtime` (via `skippy-ffi`) |
@@ -151,25 +151,19 @@ Target end-state: `include/skippy/*` and `src/skippy/*` are completely removed f
 | `0026-skippy-reserve-resident-checkpoint-buffers-from-the.patch` | `RETIRE-FULL` | `include/llama/resident_prefix.h` (new) | `resident_prefix.rs`, `kv_pages.rs` |
 | `0027-skippy-import-stage-checkpoints-whole-and-check-recurrent-imports.patch` | `RETIRE-FULL` | `include/llama/resident_prefix.h` (new) | `resident_prefix.rs`, `kv_pages.rs` |
 
-## `skippy-ffi` Symbol Coverage (86 `skippy_*` bindings)
+## `skippy-ffi` Symbol Coverage (68 `skippy_*` bindings)
 
 | Symbol | Current Coverage / Target Wave | Live Callers |
 |---|---|---|
 | `skippy_abi_features` | Wave R4 Slice 3 (`stage_plan` / `session` / `native`) | none (re-exported / unused) |
 | `skippy_abi_version` | Wave R4 Slice 3 (`stage_plan` / `session` / `native`) | `artifact_plan_tests.rs`, `package.rs` |
 | `skippy_apply_chat_template_json` | Wave R4 Slice 3 (`stage_plan` / `session` / `native`) | `native.rs` |
-| `skippy_clear_runtime_event_reporter` | Wave R4 Slice 3 (`stage_plan` / `session` / `native`) | `runtime_event_reporter.rs`, `model_open_tests.rs` |
 | `skippy_decode_batch_sampled` | Wave R3d / R4 Slice 2 | `session.rs` |
 | `skippy_decode_step_frame_batch_sampled` | Wave R3d / R4 Slice 2 | `activation.rs` |
 | `skippy_decode_step_frame_sampled` | Wave R3d / R4 Slice 2 | `activation.rs` |
 | `skippy_decode_step_frame_sampled_mtp` | Wave R3d / R4 Slice 2 | `activation.rs` |
 | `skippy_decode_step_sampled` | Wave R3d / R4 Slice 2 | `session.rs` |
 | `skippy_decode_step_sampled_mtp` | Wave R3d / R4 Slice 2 | `session.rs` |
-| `skippy_emit_device_event` | Wave R4 Slice 3 (`stage_plan` / `session` / `native`) | none (re-exported / unused) |
-| `skippy_emit_diagnostic_event` | Wave R4 Slice 3 (`stage_plan` / `session` / `native`) | none (re-exported / unused) |
-| `skippy_emit_kv_event` | Wave R4 Slice 3 (`stage_plan` / `session` / `native`) | `capability_probe.rs` |
-| `skippy_emit_model_load_event_v2` | Wave R4 Slice 3 (`stage_plan` / `session` / `native`) | none (re-exported / unused) |
-| `skippy_emit_unload_event` | Wave R4 Slice 3 (`stage_plan` / `session` / `native`) | none (re-exported / unused) |
 | `skippy_error_free` | Covered (`skippy_api` `origin/main`) | `error.rs`, `receipts.rs` |
 | `skippy_export_full_state` | Wave R4 Slice 3 (`stage_plan` / `session` / `native`) | `kv_pages.rs` |
 | `skippy_export_kv_page` | Wave R4 Slice 4 | `kv_pages.rs` |
@@ -226,18 +220,6 @@ Target end-state: `include/skippy/*` and `src/skippy/*` are completely removed f
 | `skippy_session_sequence_id` | Wave R4 Slice 3 (`stage_plan` / `session` / `native`) | `session.rs` |
 | `skippy_session_set_position` | Wave R4 Slice 3 (`stage_plan` / `session` / `native`) | `media.rs`, `session.rs` |
 | `skippy_session_verify_rollback_counts` | Ported (`origin/port/mesh-2907-facade-contracts`) | `session.rs` |
-| `skippy_set_runtime_event_reporter` | Wave R4 Slice 3 (`stage_plan` / `session` / `native`) | `capability_probe.rs`, `runtime_event_reporter.rs`, `model_open_tests.rs` |
-| `skippy_stage_plan_describe_v1` | Covered (`skippy-api-rs`, R4-3D cutover) | none (`stage_planning.rs` cut over to `skippy::plan_gguf_stages`) |
-| `skippy_stage_plan_free` | Covered (`skippy-api-rs`, R4-3D cutover) | none (`stage_planning.rs` cut over to `skippy::plan_gguf_stages`) |
-| `skippy_stage_plan_profile_at_v1` | Covered (`skippy-api-rs`, R4-3D cutover) | none (`stage_planning.rs` cut over to `skippy::plan_gguf_stages`) |
-| `skippy_stage_plan_resident_tensor_at_v1` | Covered (`skippy-api-rs`, R4-3D cutover) | none (`stage_planning.rs` cut over to `skippy::plan_gguf_stages`) |
-| `skippy_stage_plan_state_at_v1` | Covered (`skippy-api-rs`, R4-3D cutover) | none (re-exported / unused) |
-| `skippy_stage_plan_string_v1` | Covered (`skippy-api-rs`, R4-3D cutover) | none (`stage_planning.rs` cut over to `skippy::plan_gguf_stages`) |
-| `skippy_stage_plan_validate_chain_v1` | Covered (`skippy-api-rs`, R4-3D cutover) | none (`stage_planning.rs` cut over to `skippy::plan_gguf_stages`) |
-| `skippy_stage_plan_value_at_v1` | Covered (`skippy-api-rs`, R4-3D cutover) | none (`stage_planning.rs` cut over to `skippy::plan_gguf_stages`) |
-| `skippy_stage_planner_create_v1` | Covered (`skippy-api-rs`, R4-3D cutover) | none (`stage_planning.rs` cut over to `skippy::plan_gguf_stages`) |
-| `skippy_stage_planner_free` | Covered (`skippy-api-rs`, R4-3D cutover) | none (`stage_planning.rs` cut over to `skippy::plan_gguf_stages`) |
-| `skippy_stage_planner_realize_v1` | Covered (`skippy-api-rs`, R4-3D cutover) | none (`stage_planning.rs` cut over to `skippy::plan_gguf_stages`) |
 | `skippy_trim_session` | Wave R4 Slice 3 (`stage_plan` / `session` / `native`) | `session.rs` |
 | `skippy_verify_tokens` | Wave R4 Slice 3 (`stage_plan` / `session` / `native`) | `activation.rs`, `session.rs` |
 | `skippy_verify_tokens_frame_sampled` | Wave R3d / R4 Slice 2 | `activation.rs` |

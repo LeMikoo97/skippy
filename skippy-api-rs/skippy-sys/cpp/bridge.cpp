@@ -3374,10 +3374,38 @@ to_planner_inputs(const StagePlannerConfigInput& config) {
     return inputs;
 }
 
-RealizedStagePlanRecord to_ffi_plan(const skippy::StagePlan& plan) {
+constexpr StageStateKind to_stage_state_kind(skippy::StateKind kind) noexcept {
+    switch (kind) {
+    case skippy::StateKind::KvKey: return StageStateKind::KvKey;
+    case skippy::StateKind::KvValue: return StageStateKind::KvValue;
+    case skippy::StateKind::RecurrentConvolution: return StageStateKind::RecurrentConv;
+    case skippy::StateKind::RecurrentSsm: return StageStateKind::RecurrentSsm;
+    case skippy::StateKind::DerivedPersistent: return StageStateKind::DerivedPersistent;
+    }
+}
+
+constexpr StageStateAccess to_stage_state_access(skippy::StateAccess access) noexcept {
+    switch (access) {
+    case skippy::StateAccess::Write: return StageStateAccess::Write;
+    case skippy::StateAccess::Read: return StageStateAccess::Read;
+    }
+}
+
+constexpr StageStateResidency to_stage_state_residency(skippy::StateResidency residency) noexcept {
+    switch (residency) {
+    case skippy::StateResidency::PerStage: return StageStateResidency::PerStage;
+    case skippy::StateResidency::LayerLocal: return StageStateResidency::LayerLocal;
+    }
+}
+
+std::expected<RealizedStagePlanRecord, skippy::PlanFailure>
+to_ffi_plan(const skippy::StagePlan& plan, const skippy::llama::StagePlanHandle& handle) {
     RealizedStagePlanRecord record{};
+    record.package_id = lossy_view(plan.package.view());
+    record.plan_id = lossy_view(plan.id.view());
     record.layer_start = plan.range.start;
     record.layer_end = plan.range.end;
+    record.layer_count = plan.layer_count;
     record.execution_contract = rust::String::lossy(plan.execution_contract);
 
     record.resident_tensor_names.reserve(plan.resident_identities.size());
@@ -3386,9 +3414,20 @@ RealizedStagePlanRecord to_ffi_plan(const skippy::StagePlan& plan) {
         [&](const skippy::TensorSlice& slice) { return lossy_view(plan.view(slice.slice)); });
 
     record.profiles.reserve(plan.profiles.size());
+    std::size_t profile_index = 0;
     for (const skippy::PlanProfile& profile : plan.profiles) {
         StageProfileFrontier frontier{};
         frontier.profile_id = lossy_view(profile.id.view());
+        frontier.graph_identity = lossy_view(profile.graph_identity.view());
+        frontier.profile_identity = lossy_view(profile.profile_identity.view());
+        frontier.slice_identity = lossy_view(profile.slice_identity.view());
+        frontier.source_snapshot_identity = lossy_view(profile.source_snapshot.view());
+        frontier.graph_configuration_id = lossy_view(profile.graph_configuration.view());
+        frontier.backend_id = lossy_view(profile.backend.view());
+        frontier.n_tokens = profile.tokens;
+        frontier.n_sequences = profile.sequences;
+        frontier.n_outputs = profile.outputs;
+        frontier.n_recurrent_rollback_sequences = profile.recurrent_rollback_sequences;
 
         const auto imports = plan.activation_imports_of(profile);
         frontier.activation_imports.reserve(imports.size());
@@ -3410,7 +3449,33 @@ RealizedStagePlanRecord to_ffi_plan(const skippy::StagePlan& plan) {
                                    };
                                });
 
+        const auto requests = plan.request_inputs_of(profile);
+        frontier.request_inputs.reserve(requests.size());
+        std::ranges::transform(requests, std::back_inserter(frontier.request_inputs),
+                               [&](const skippy::FrontierValue& value) {
+                                   return StageValueBinding{
+                                       .identity = lossy_view(plan.view(value.identity.slice)),
+                                       .binding = lossy_view(plan.view(value.binding.slice)),
+                                   };
+                               });
+
+        auto state_effects = handle.state_effects_with_identities(profile_index);
+        if (!state_effects) return std::unexpected(state_effects.error());
+        frontier.state_effects.reserve(state_effects->size());
+        std::ranges::transform(*state_effects, std::back_inserter(frontier.state_effects),
+                               [&](const skippy::llama::StageStateEffectRecord& effect) {
+                                   return StageStateEffectRecord{
+                                       .identity = rust::String::lossy(effect.identity),
+                                       .kind = to_stage_state_kind(effect.kind),
+                                       .access = to_stage_state_access(effect.access),
+                                       .residency = to_stage_state_residency(effect.residency),
+                                       .layer = effect.layer,
+                                       .write_ordinal = effect.write_ordinal,
+                                   };
+                               });
+
         record.profiles.push_back(std::move(frontier));
+        ++profile_index;
     }
     return record;
 }
@@ -3456,7 +3521,9 @@ StagePlanBatchResult plan_gguf_stages(const StagePlannerConfigInput& config,
         for (const skippy::llama::StagePlanHandle& handle : handles) {
             auto plan = handle.materialize();
             if (!plan) return stage_plan_failed(plan.error());
-            result.plans.push_back(to_ffi_plan(*plan));
+            auto ffi_plan = to_ffi_plan(*plan, handle);
+            if (!ffi_plan) return stage_plan_failed(ffi_plan.error());
+            result.plans.push_back(std::move(*ffi_plan));
         }
         return result;
     });

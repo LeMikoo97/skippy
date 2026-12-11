@@ -25,9 +25,10 @@ use crate::{
 pub use crate::bindings::skippy::*;
 
 pub use llama::{
-    ggml_log_set, llama_log_set, llama_model_is_diffusion, llama_model_is_hybrid,
-    llama_model_is_recurrent, llama_model_meta_val_str, llama_model_quantize,
-    llama_model_quantize_default_params, llama_perf_context,
+    ggml_log_set, llama_clear_runtime_event_callback, llama_emit_runtime_event_v1, llama_log_set,
+    llama_model_is_diffusion, llama_model_is_hybrid, llama_model_is_recurrent,
+    llama_model_meta_val_str, llama_model_quantize, llama_model_quantize_default_params,
+    llama_perf_context, llama_set_runtime_event_callback,
 };
 pub use mtmd::{
     mtmd_bitmap_free, mtmd_bitmap_get_n_bytes, mtmd_context_params_default, mtmd_decode_use_mrope,

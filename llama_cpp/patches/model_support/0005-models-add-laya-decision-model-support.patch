@@ -1,4 +1,4 @@
-From d52a8458480526ee7d9ffb39d6aa5b12610842f4 Mon Sep 17 00:00:00 2001
+From 1cab4fc4ffab390d2a150cbd14d7a3e714730b20 Mon Sep 17 00:00:00 2001
 From: Daniel Winter <danielwinterw@gmail.com>
 Date: Sun, 27 Sep 2026 21:12:21 +1000
 Subject: [PATCH] models: add Laya decision model support
@@ -51,7 +51,7 @@ Co-authored-by: ZhangYu <zhangyub@uniontech.com>
  create mode 100644 tools/laya/laya.h
 
 diff --git a/include/skippy/common.h b/include/skippy/common.h
-index 108d50c48519c0f09fe9e85b641bf9b7a2f24db5..559a8ea1f880c9f291466ebd2a47ad972d2b0586 100644
+index 48b47b93c89db971b46b267092a46a64266cf5ec..3fb52f974bb3904f34533cb16bc8c4b8a728d1bc 100644
 --- a/include/skippy/common.h
 +++ b/include/skippy/common.h
 @@ -46,7 +46,7 @@ extern "C" {
@@ -64,17 +64,18 @@ index 108d50c48519c0f09fe9e85b641bf9b7a2f24db5..559a8ea1f880c9f291466ebd2a47ad97
  #if defined(_MSC_VER)
  #define SKIPPY_DEPRECATED(message) __declspec(deprecated(message))
 diff --git a/src/CMakeLists.txt b/src/CMakeLists.txt
-index dbca73463a16430610f47f4d0cbdec559c422677..bbc410e57f083d1358534a2e0aee597be5b6743c 100644
+index 29f67532c49b4fc9c6d8527245e20dade7f61086..4e038bda7655acf26866495ef9197be9c160f0de 100644
 --- a/src/CMakeLists.txt
 +++ b/src/CMakeLists.txt
-@@ -98,5 +98,6 @@ add_library(llama
+@@ -98,6 +98,7 @@ add_library(llama
+             skippy/state_effects.cpp
+             skippy/speculative_decoding.cpp
              skippy/tokenization.cpp
-             skippy/events.cpp
 +            ../tools/laya/laya.cpp
              unicode.h
              ${LLAMA_MODELS_SOURCES}
              )
-@@ -127,7 +128,7 @@ set_source_files_properties(${LLAMA_MODELS_SOURCES}
+@@ -126,7 +127,7 @@ set_source_files_properties(${LLAMA_MODELS_SOURCES}
  
  configure_file(llama-version.h.in ${CMAKE_CURRENT_BINARY_DIR}/llama-version.h @ONLY)
  
@@ -201,7 +202,7 @@ index dcf8d90d860fc69a27b68ef1da0e7bd0b084d158..3c515e98b0b99bc7b2764c84d5d9a09f
      LLM_TENSOR_CONVNEXT_DW,
      LLM_TENSOR_CONVNEXT_NORM,
 diff --git a/src/llama-model.cpp b/src/llama-model.cpp
-index 4f21a9895d723b3157c61b9e4dc32a686bd34239..3919c093ad919872559284bf40127abe4552e875 100644
+index 52e620a33740b25d3aab827ff45357f71fc54ad8..c8d9bb5a91b5e857479f1f2d25da8fca60d48712 100644
 --- a/src/llama-model.cpp
 +++ b/src/llama-model.cpp
 @@ -411,6 +411,11 @@ static llama_model * llama_model_mapping(llm_arch arch, const llama_model_params
@@ -2473,3 +2474,6 @@ index 0000000000000000000000000000000000000000..f3e21a96d1f6e97463f03c0c42b51651
 +}
 +#endif
 +
+-- 
+2.54.0 (Apple Git-157)
+

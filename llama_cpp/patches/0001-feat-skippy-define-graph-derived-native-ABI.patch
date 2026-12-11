@@ -1,41 +1,458 @@
-From 6fbd63f15f692745170aabdf2aa01c6019e199e0 Mon Sep 17 00:00:00 2001
+From 1b9006be3f16d1f03b59a07622851416ffc9a58c Mon Sep 17 00:00:00 2001
 From: James Dumay <james@generalinference.xyz>
 Date: Tue, 13 Oct 2026 22:06:42 +1100
 Subject: [PATCH] feat(skippy): define graph-derived native ABI
 
 ---
- include/skippy.h                      |  25 +++
- include/skippy/activation.h           |  66 ++++++
- include/skippy/common.h               | 143 +++++++++++++
- include/skippy/events.h               | 229 +++++++++++++++++++++
- include/skippy/execution.h            | 264 ++++++++++++++++++++++++
- include/skippy/model_source.h         |  84 ++++++++
- include/skippy/runtime.h              | 277 ++++++++++++++++++++++++++
- include/skippy/sampling.h             |  76 +++++++
- include/skippy/speculative_decoding.h |  30 +++
- include/skippy/stage_plan.h           | 256 ++++++++++++++++++++++++
- include/skippy/state.h                | 236 ++++++++++++++++++++++
- include/skippy/tokenization.h         |  54 +++++
- 12 files changed, 1740 insertions(+)
+ include/llama-stage-plan.h            | 277 ++++++++++++++++++
+ include/llama.h                       | 124 ++++++++
+ include/skippy.h                      |  23 ++
+ include/skippy/activation.h           |  66 +++++
+ include/skippy/common.h               | 143 +++++++++
+ include/skippy/execution.h            | 264 +++++++++++++++++
+ include/skippy/model_source.h         |  84 ++++++
+ include/skippy/runtime.h              | 402 ++++++++++++++++++++++++++
+ include/skippy/sampling.h             |  76 +++++
+ include/skippy/speculative_decoding.h |  30 ++
+ include/skippy/state.h                | 236 +++++++++++++++
+ include/skippy/tokenization.h         |  54 ++++
+ 12 files changed, 1779 insertions(+)
+ create mode 100644 include/llama-stage-plan.h
  create mode 100644 include/skippy.h
  create mode 100644 include/skippy/activation.h
  create mode 100644 include/skippy/common.h
- create mode 100644 include/skippy/events.h
  create mode 100644 include/skippy/execution.h
  create mode 100644 include/skippy/model_source.h
  create mode 100644 include/skippy/runtime.h
  create mode 100644 include/skippy/sampling.h
  create mode 100644 include/skippy/speculative_decoding.h
- create mode 100644 include/skippy/stage_plan.h
  create mode 100644 include/skippy/state.h
  create mode 100644 include/skippy/tokenization.h
 
+diff --git a/include/llama-stage-plan.h b/include/llama-stage-plan.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..9e9396d9caf8bbb340f9adfb20b8d0d0a57b615c
+--- /dev/null
++++ b/include/llama-stage-plan.h
+@@ -0,0 +1,277 @@
++#ifndef LLAMA_STAGE_PLAN_H
++#define LLAMA_STAGE_PLAN_H
++
++/**
++ * @file llama-stage-plan.h
++ * @brief Metadata-only construction and inspection of guarded stage plans.
++ */
++
++#include <stdbool.h>
++#include <stddef.h>
++#include <stdint.h>
++
++#include "llama.h"
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++#define LLAMA_STAGE_PLANNER_CONFIG_V1_ABI_VERSION 1
++#define LLAMA_STAGE_PLANNER_TENSOR_V1_ABI_VERSION 1
++#define LLAMA_STAGE_PLANNER_PROFILE_V1_ABI_VERSION 1
++#define LLAMA_STAGE_PLAN_DESC_V1_ABI_VERSION 1
++#define LLAMA_STAGE_PLAN_PROFILE_DESC_V1_ABI_VERSION 1
++#define LLAMA_STAGE_PLAN_VALUE_DESC_V1_ABI_VERSION 1
++#define LLAMA_STAGE_PLAN_STATE_DESC_V1_ABI_VERSION 1
++#define LLAMA_STAGE_PLAN_MAX_DIMS 4
++
++/** @brief Status code returned by fallible stage-planning C API calls. */
++enum llama_stage_plan_status {
++    LLAMA_STAGE_PLAN_OK               = 0,
++    LLAMA_STAGE_PLAN_INVALID_ARGUMENT = 1,
++    LLAMA_STAGE_PLAN_UNSUPPORTED      = 2,
++    LLAMA_STAGE_PLAN_RUNTIME_ERROR    = 3,
++};
++
++struct llama_stage_planner;
++struct llama_stage_plan;
++
++/** @brief Offset and length of a UTF-8 string owned by a stage plan. */
++struct llama_stage_plan_string_ref_v1 {
++    uint64_t offset;
++    uint64_t length;
++};
++
++/** @brief Exact package tensor binding used by metadata planning. */
++struct llama_stage_planner_tensor_v1 {
++    uint32_t abi_version;
++    uint32_t struct_size;
++    const char * tensor_id;
++    const char * native_name;
++    int32_t ggml_type;
++    uint32_t dimension_count;
++    int64_t dimensions[LLAMA_STAGE_PLAN_MAX_DIMS];
++    uint32_t split_no;
++    uint32_t reserved;
++    uint64_t data_offset;
++    uint64_t stored_length;
++};
++
++/** @brief One requested whole-model execution profile. */
++struct llama_stage_planner_profile_v1 {
++    uint32_t abi_version;
++    uint32_t struct_size;
++    const char * profile_id;
++    uint32_t n_tokens;
++    uint32_t n_sequences;
++    uint32_t n_outputs;
++    uint32_t n_recurrent_rollback_sequences;
++};
++
++/** @brief Versioned inputs for a metadata-only stage planner.
++ *
++ * Graph configuration and backend identities are copied by the planner and
++ * become part of every guarded profile and plan identity.
++ */
++struct llama_stage_planner_config_v1 {
++    uint32_t abi_version;
++    uint32_t struct_size;
++    const char * package_id;
++    const char * const * shard_paths;
++    size_t shard_count;
++    const struct llama_stage_planner_tensor_v1 * tensors;
++    size_t tensor_count;
++    const struct llama_stage_planner_profile_v1 * profiles;
++    size_t profile_count;
++    const char * graph_configuration_id;
++    const char * backend_id;
++};
++
++/** @brief Kind of semantic value enumerated for an execution profile. */
++enum llama_stage_plan_value_kind {
++    LLAMA_STAGE_PLAN_VALUE_ACTIVATION_IMPORT = 0,
++    LLAMA_STAGE_PLAN_VALUE_ACTIVATION_EXPORT = 1,
++    LLAMA_STAGE_PLAN_VALUE_REQUEST_INPUT     = 2,
++};
++
++/** @brief Kind of persistent state accessed by a stage. */
++enum llama_stage_plan_state_kind {
++    LLAMA_STAGE_PLAN_STATE_KV_KEY         = 0,
++    LLAMA_STAGE_PLAN_STATE_KV_VALUE       = 1,
++    LLAMA_STAGE_PLAN_STATE_RECURRENT_CONV = 2,
++    LLAMA_STAGE_PLAN_STATE_RECURRENT_SSM  = 3,
++    /** State a graph derives and keeps across steps outside a KV or recurrent
++     * cache (DeepSeek-V4's compressor and indexer state, say); a stage that
++     * holds it snapshots its full state. */
++    LLAMA_STAGE_PLAN_STATE_DERIVED_PERSISTENT = 4,
++};
++
++/** @brief Access performed against persistent state. */
++enum llama_stage_plan_state_access {
++    LLAMA_STAGE_PLAN_STATE_READ  = 0,
++    LLAMA_STAGE_PLAN_STATE_WRITE = 1,
++};
++
++/** @brief Residency policy for persistent state. */
++enum llama_stage_plan_state_residency {
++    LLAMA_STAGE_PLAN_STATE_LAYER_LOCAL = 0,
++    LLAMA_STAGE_PLAN_STATE_PER_STAGE   = 1,
++};
++
++/** @brief Pointer-free summary of one realized guarded stage plan. */
++struct llama_stage_plan_desc_v1 {
++    uint32_t abi_version;
++    uint32_t struct_size;
++    struct llama_stage_plan_string_ref_v1 package_id;
++    struct llama_stage_plan_string_ref_v1 plan_id;
++    int32_t layer_count;
++    int32_t layer_start;
++    int32_t layer_end;
++    uint32_t reserved;
++    uint64_t profile_count;
++    uint64_t resident_tensor_count;
++    /** @brief Opaque native execution dependency contract; carry unchanged to runtime config. */
++    struct llama_stage_plan_string_ref_v1 execution_contract;
++};
++
++/** @brief Pointer-free guard and identity summary for one graph profile. */
++struct llama_stage_plan_profile_desc_v1 {
++    uint32_t abi_version;
++    uint32_t struct_size;
++    struct llama_stage_plan_string_ref_v1 profile_id;
++    struct llama_stage_plan_string_ref_v1 graph_identity;
++    struct llama_stage_plan_string_ref_v1 profile_identity;
++    struct llama_stage_plan_string_ref_v1 slice_identity;
++    struct llama_stage_plan_string_ref_v1 source_snapshot_identity;
++    struct llama_stage_plan_string_ref_v1 graph_configuration_id;
++    struct llama_stage_plan_string_ref_v1 backend_id;
++    uint32_t n_tokens;
++    uint32_t n_sequences;
++    uint32_t n_outputs;
++    uint32_t n_recurrent_rollback_sequences;
++    uint64_t activation_import_count;
++    uint64_t activation_export_count;
++    uint64_t request_input_count;
++    uint64_t state_effect_count;
++};
++
++/** @brief Pointer-free semantic identity for a resident or frontier value. */
++struct llama_stage_plan_value_desc_v1 {
++    uint32_t abi_version;
++    uint32_t struct_size;
++    struct llama_stage_plan_string_ref_v1 identity;
++    struct llama_stage_plan_string_ref_v1 binding;
++};
++
++/** @brief Pointer-free persistent-state effect descriptor. */
++struct llama_stage_plan_state_desc_v1 {
++    uint32_t abi_version;
++    uint32_t struct_size;
++    struct llama_stage_plan_string_ref_v1 identity;
++    int32_t kind;
++    int32_t access;
++    int32_t layer;
++    int32_t residency;
++    int64_t write_ordinal;
++};
++
++/** @brief Creates a planner from explicit ordered shards and exact package bindings.
++ *
++ * All pointed-to inputs are borrowed only for this synchronous call. On
++ * success `out_planner` owns an independent metadata-only model. On failure it
++ * is set to null and no partial planner is returned.
++ */
++LLAMA_API enum llama_stage_plan_status llama_stage_planner_create_v1(
++        const struct llama_stage_planner_config_v1 * config,
++        struct llama_stage_planner ** out_planner,
++        char * err_buf,
++        size_t err_cap);
++
++/** @brief Releases a metadata-only stage planner. */
++LLAMA_API void llama_stage_planner_free(struct llama_stage_planner * planner);
++
++/** @brief Realizes one guarded layer range across every configured profile.
++ *
++ * The returned immutable plan remains valid independently of the planner and
++ * must be released with `llama_stage_plan_free`. On failure `out_plan` is set
++ * to null.
++ */
++LLAMA_API enum llama_stage_plan_status llama_stage_planner_realize_v1(
++        const struct llama_stage_planner * planner,
++        int32_t layer_start,
++        int32_t layer_end,
++        struct llama_stage_plan ** out_plan,
++        char * err_buf,
++        size_t err_cap);
++
++/** @brief Releases an immutable realized stage plan. */
++LLAMA_API void llama_stage_plan_free(struct llama_stage_plan * plan);
++
++/** @brief Copies the root descriptor for a realized plan. */
++LLAMA_API enum llama_stage_plan_status llama_stage_plan_describe_v1(
++        const struct llama_stage_plan * plan,
++        struct llama_stage_plan_desc_v1 * out_desc,
++        char * err_buf,
++        size_t err_cap);
++
++/** @brief Copies one profile descriptor by deterministic profile index. */
++LLAMA_API enum llama_stage_plan_status llama_stage_plan_profile_at_v1(
++        const struct llama_stage_plan * plan,
++        size_t index,
++        struct llama_stage_plan_profile_desc_v1 * out_desc,
++        char * err_buf,
++        size_t err_cap);
++
++/** @brief Copies one resident package tensor identity by sorted index. */
++LLAMA_API enum llama_stage_plan_status llama_stage_plan_resident_tensor_at_v1(
++        const struct llama_stage_plan * plan,
++        size_t index,
++        struct llama_stage_plan_value_desc_v1 * out_desc,
++        char * err_buf,
++        size_t err_cap);
++
++/** @brief Copies one activation-frontier or request-input identity. */
++LLAMA_API enum llama_stage_plan_status llama_stage_plan_value_at_v1(
++        const struct llama_stage_plan * plan,
++        size_t profile_index,
++        enum llama_stage_plan_value_kind kind,
++        size_t index,
++        struct llama_stage_plan_value_desc_v1 * out_desc,
++        char * err_buf,
++        size_t err_cap);
++
++/** @brief Copies one persistent-state effect by profile and deterministic index. */
++LLAMA_API enum llama_stage_plan_status llama_stage_plan_state_at_v1(
++        const struct llama_stage_plan * plan,
++        size_t profile_index,
++        size_t index,
++        struct llama_stage_plan_state_desc_v1 * out_desc,
++        char * err_buf,
++        size_t err_cap);
++
++/** @brief Resolves a plan-owned string reference.
++ *
++ * On success `out_data` points into immutable plan storage and remains valid
++ * until the plan is freed. The bytes are not NUL-terminated; `out_length`
++ * receives their exact length.
++ */
++LLAMA_API enum llama_stage_plan_status llama_stage_plan_string_v1(
++        const struct llama_stage_plan * plan,
++        struct llama_stage_plan_string_ref_v1 reference,
++        const char ** out_data,
++        size_t * out_length,
++        char * err_buf,
++        size_t err_cap);
++
++/** @brief Validates that realized plans form one complete compatible chain. */
++LLAMA_API enum llama_stage_plan_status llama_stage_plan_validate_chain_v1(
++        const struct llama_stage_plan * const * plans,
++        size_t plan_count,
++        char * err_buf,
++        size_t err_cap);
++
++#ifdef __cplusplus
++}
++#endif
++
++#endif // LLAMA_STAGE_PLAN_H
+diff --git a/include/llama.h b/include/llama.h
+index 9cc17a82b529098c8849f3f023f22818bf3d64eb..ff573065f727bc3ec5666e3893dc44c6a9b877aa 100644
+--- a/include/llama.h
++++ b/include/llama.h
+@@ -1700,6 +1700,130 @@ extern "C" {
+     LLAMA_API void llama_log_get(ggml_log_callback * log_callback, void ** user_data);
+     LLAMA_API void llama_log_set(ggml_log_callback   log_callback, void *  user_data);
+ 
++#define LLAMA_RUNTIME_EVENT_V1_ABI_VERSION 1
++
++    typedef uint32_t llama_runtime_event_category;
++    enum {
++        LLAMA_RUNTIME_EVENT_CATEGORY_MODEL_OPEN = 1,
++        LLAMA_RUNTIME_EVENT_CATEGORY_BACKEND    = 2,
++        LLAMA_RUNTIME_EVENT_CATEGORY_SESSION    = 3,
++        LLAMA_RUNTIME_EVENT_CATEGORY_KV         = 4,
++        LLAMA_RUNTIME_EVENT_CATEGORY_WARNING    = 5,
++        LLAMA_RUNTIME_EVENT_CATEGORY_DEVICE     = 6,
++        LLAMA_RUNTIME_EVENT_CATEGORY_DIAGNOSTIC = 7,
++        LLAMA_RUNTIME_EVENT_CATEGORY_UNLOAD     = 8,
++    };
++
++    typedef uint32_t llama_runtime_event_kind;
++    enum {
++        LLAMA_RUNTIME_EVENT_KIND_MODEL_OPEN_STARTED        = 1,
++        LLAMA_RUNTIME_EVENT_KIND_MODEL_OPEN_PROGRESS       = 2,
++        LLAMA_RUNTIME_EVENT_KIND_BACKEND_DEVICE_SELECTED   = 3,
++        LLAMA_RUNTIME_EVENT_KIND_MODEL_OPEN_FINISHED       = 4,
++        LLAMA_RUNTIME_EVENT_KIND_MODEL_OPEN_FAILED_HANDLED = 5,
++
++        LLAMA_RUNTIME_EVENT_KIND_MODEL_LOAD_PHASE_CHANGED       = 100,
++        LLAMA_RUNTIME_EVENT_KIND_MODEL_LOAD_MEMORY_ALLOCATED    = 101,
++        LLAMA_RUNTIME_EVENT_KIND_MODEL_LOAD_TENSORS_OFFLOADED   = 102,
++        LLAMA_RUNTIME_EVENT_KIND_MODEL_LOAD_TOKENIZER_READY     = 103,
++        LLAMA_RUNTIME_EVENT_KIND_MODEL_LOAD_AUX_COMPONENT_READY = 104,
++
++        LLAMA_RUNTIME_EVENT_KIND_KV_INITIALIZED                  = 200,
++        LLAMA_RUNTIME_EVENT_KIND_KV_PRESSURE_CROSSED             = 201,
++        LLAMA_RUNTIME_EVENT_KIND_KV_PRESSURE_CLEARED             = 202,
++        LLAMA_RUNTIME_EVENT_KIND_KV_CONTEXT_APPROACHING_CAPACITY = 203,
++        LLAMA_RUNTIME_EVENT_KIND_KV_CONTEXT_CAPACITY_EXHAUSTED   = 204,
++
++        LLAMA_RUNTIME_EVENT_KIND_DEVICE_BACKEND_INITIALIZED = 300,
++        LLAMA_RUNTIME_EVENT_KIND_DEVICE_READY               = 301,
++        LLAMA_RUNTIME_EVENT_KIND_DEVICE_DEGRADED            = 302,
++        LLAMA_RUNTIME_EVENT_KIND_DEVICE_UNAVAILABLE         = 303,
++        LLAMA_RUNTIME_EVENT_KIND_DEVICE_RECOVERED           = 304,
++        LLAMA_RUNTIME_EVENT_KIND_DEVICE_LOST                = 305,
++        LLAMA_RUNTIME_EVENT_KIND_DEVICE_RESOURCE_ALLOCATED  = 306,
++        LLAMA_RUNTIME_EVENT_KIND_DEVICE_OUT_OF_MEMORY       = 307,
++        LLAMA_RUNTIME_EVENT_KIND_DEVICE_FALLBACK_ACTIVATED  = 308,
++
++        LLAMA_RUNTIME_EVENT_KIND_DIAGNOSTIC_WARNING_RAISED      = 400,
++        LLAMA_RUNTIME_EVENT_KIND_DIAGNOSTIC_WARNING_CLEARED     = 401,
++        LLAMA_RUNTIME_EVENT_KIND_DIAGNOSTIC_RECOVERABLE_FAILURE = 402,
++        LLAMA_RUNTIME_EVENT_KIND_DIAGNOSTIC_FATAL_FAILURE       = 403,
++        LLAMA_RUNTIME_EVENT_KIND_DIAGNOSTIC_INVARIANT_VIOLATION = 404,
++
++        LLAMA_RUNTIME_EVENT_KIND_UNLOAD_STARTED          = 500,
++        LLAMA_RUNTIME_EVENT_KIND_UNLOAD_COMPLETED        = 501,
++        LLAMA_RUNTIME_EVENT_KIND_UNLOAD_FAILED           = 502,
++        LLAMA_RUNTIME_EVENT_KIND_UNLOAD_FORCED           = 503,
++        LLAMA_RUNTIME_EVENT_KIND_UNLOAD_SESSION_DRAINING = 504,
++    };
++
++    typedef uint32_t llama_runtime_event_emitter_kind;
++    enum {
++        LLAMA_RUNTIME_EVENT_EMITTER_UNKNOWN       = 0,
++        LLAMA_RUNTIME_EVENT_EMITTER_OPEN_THREAD   = 1,
++        LLAMA_RUNTIME_EVENT_EMITTER_WORKER_THREAD = 2,
++    };
++
++    typedef uint32_t llama_runtime_event_progress_unit;
++    enum {
++        LLAMA_RUNTIME_EVENT_PROGRESS_UNIT_NONE    = 0,
++        LLAMA_RUNTIME_EVENT_PROGRESS_UNIT_BYTES   = 1,
++        LLAMA_RUNTIME_EVENT_PROGRESS_UNIT_ITEMS   = 2,
++        LLAMA_RUNTIME_EVENT_PROGRESS_UNIT_TENSORS = 3,
++        LLAMA_RUNTIME_EVENT_PROGRESS_UNIT_STEPS   = 4,
++    };
++
++    typedef uint32_t llama_runtime_event_failure_code;
++    enum {
++        LLAMA_RUNTIME_EVENT_FAILURE_NONE             = 0,
++        LLAMA_RUNTIME_EVENT_FAILURE_INVALID_ARGUMENT = 1,
++        LLAMA_RUNTIME_EVENT_FAILURE_IO_ERROR         = 2,
++        LLAMA_RUNTIME_EVENT_FAILURE_MODEL_ERROR      = 3,
++        LLAMA_RUNTIME_EVENT_FAILURE_RUNTIME_ERROR    = 4,
++        LLAMA_RUNTIME_EVENT_FAILURE_BACKEND_ERROR    = 5,
++        LLAMA_RUNTIME_EVENT_FAILURE_CANCELLED        = 6,
++        LLAMA_RUNTIME_EVENT_FAILURE_INTERNAL_ERROR   = 7,
++    };
++
++    struct llama_runtime_event_v1 {
++        uint32_t abi_version;
++        uint32_t struct_size;
++        llama_runtime_event_category category;
++        llama_runtime_event_kind kind;
++        llama_runtime_event_emitter_kind emitter;
++        uint32_t reserved0;
++        uint64_t sequence;
++        uint64_t timestamp_mono_ns;
++        uint64_t model_id;
++        uint64_t stage_id;
++        uint64_t session_id;
++        uint64_t progress_current;
++        uint64_t progress_total;
++        llama_runtime_event_progress_unit progress_unit;
++        llama_runtime_event_failure_code failure_code;
++        int32_t status;
++        uint32_t reserved1;
++        const char * detail_ptr;
++        uint64_t detail_len;
++        uint64_t numeric_summary_0;
++        uint64_t numeric_summary_1;
++        uint64_t numeric_summary_2;
++        uint64_t numeric_summary_3;
++    };
++
++    typedef void (*llama_runtime_event_cb)(
++            void * user_data,
++            const struct llama_runtime_event_v1 * event);
++
++    LLAMA_API void llama_set_runtime_event_callback(
++            llama_runtime_event_cb cb,
++            void * user_data);
++
++    LLAMA_API void llama_clear_runtime_event_callback(void);
++
++    LLAMA_API void llama_emit_runtime_event_v1(
++            const struct llama_runtime_event_v1 * event);
++
+     //
+     // Performance utils
+     //
 diff --git a/include/skippy.h b/include/skippy.h
 new file mode 100644
-index 0000000000000000000000000000000000000000..6907ce7554db4b50ca9c21fce305063f8085f5b1
+index 0000000000000000000000000000000000000000..c414ca27359a335e808fb38ca6ac842d5948fe9d
 --- /dev/null
 +++ b/include/skippy.h
-@@ -0,0 +1,25 @@
+@@ -0,0 +1,23 @@
 +#ifndef SKIPPY_H
 +#define SKIPPY_H
 +
@@ -49,10 +466,8 @@ index 0000000000000000000000000000000000000000..6907ce7554db4b50ca9c21fce305063f
 +
 +// Public umbrella for the capability-oriented Skippy C API.
 +#include "skippy/common.h"
-+#include "skippy/events.h"
 +#include "skippy/runtime.h"
 +#include "skippy/model_source.h"
-+#include "skippy/stage_plan.h"
 +#include "skippy/activation.h"
 +#include "skippy/sampling.h"
 +#include "skippy/speculative_decoding.h"
@@ -282,241 +697,6 @@ index 0000000000000000000000000000000000000000..c6294e7111ae2c25023fae4ccf19fdf2
 +#endif
 +
 +#endif // SKIPPY_COMMON_H
-diff --git a/include/skippy/events.h b/include/skippy/events.h
-new file mode 100644
-index 0000000000000000000000000000000000000000..2e0aa446f6df19d28dd6af958f71e983ed01f4ac
---- /dev/null
-+++ b/include/skippy/events.h
-@@ -0,0 +1,229 @@
-+#ifndef SKIPPY_EVENTS_H
-+#define SKIPPY_EVENTS_H
-+
-+/**
-+ * @file skippy/events.h
-+ * @brief Versioned callbacks for model-open and runtime lifecycle progress.
-+ *
-+ * Event reporters are optional and operation-scoped. A reporter must remain
-+ * valid until the corresponding model-open call returns.
-+ */
-+
-+#include "common.h"
-+
-+#ifdef __cplusplus
-+extern "C" {
-+#endif
-+
-+#define SKIPPY_RUNTIME_EVENT_V1_ABI_VERSION 1
-+
-+typedef uint32_t skippy_runtime_event_category;
-+enum {
-+    SKIPPY_RUNTIME_EVENT_CATEGORY_MODEL_OPEN = 1,
-+    SKIPPY_RUNTIME_EVENT_CATEGORY_BACKEND    = 2,
-+    SKIPPY_RUNTIME_EVENT_CATEGORY_SESSION    = 3,
-+    SKIPPY_RUNTIME_EVENT_CATEGORY_KV         = 4,
-+    SKIPPY_RUNTIME_EVENT_CATEGORY_WARNING    = 5,
-+    SKIPPY_RUNTIME_EVENT_CATEGORY_DEVICE     = 6,
-+    SKIPPY_RUNTIME_EVENT_CATEGORY_DIAGNOSTIC = 7,
-+    SKIPPY_RUNTIME_EVENT_CATEGORY_UNLOAD     = 8,
-+};
-+
-+typedef uint32_t skippy_runtime_event_kind;
-+enum {
-+    SKIPPY_RUNTIME_EVENT_KIND_MODEL_OPEN_STARTED       = 1,
-+    SKIPPY_RUNTIME_EVENT_KIND_MODEL_OPEN_PROGRESS      = 2,
-+    SKIPPY_RUNTIME_EVENT_KIND_BACKEND_DEVICE_SELECTED  = 3,
-+    SKIPPY_RUNTIME_EVENT_KIND_MODEL_OPEN_FINISHED      = 4,
-+    SKIPPY_RUNTIME_EVENT_KIND_MODEL_OPEN_FAILED_HANDLED = 5,
-+
-+    // SKIPPY_FEATURE_MODEL_LOAD_EVENTS_V2 (coarse load-phase facts, category
-+    // MODEL_OPEN). Kept in the shared kind space so a MODEL_OPEN-category
-+    // event's `kind` is decodable without a second enum lookup per category.
-+    SKIPPY_RUNTIME_EVENT_KIND_MODEL_LOAD_PHASE_CHANGED       = 100,
-+    SKIPPY_RUNTIME_EVENT_KIND_MODEL_LOAD_MEMORY_ALLOCATED    = 101,
-+    SKIPPY_RUNTIME_EVENT_KIND_MODEL_LOAD_TENSORS_OFFLOADED   = 102,
-+    SKIPPY_RUNTIME_EVENT_KIND_MODEL_LOAD_TOKENIZER_READY     = 103,
-+    SKIPPY_RUNTIME_EVENT_KIND_MODEL_LOAD_AUX_COMPONENT_READY = 104,
-+
-+    // SKIPPY_FEATURE_KV_EVENTS (category KV).
-+    SKIPPY_RUNTIME_EVENT_KIND_KV_INITIALIZED                  = 200,
-+    SKIPPY_RUNTIME_EVENT_KIND_KV_PRESSURE_CROSSED             = 201,
-+    SKIPPY_RUNTIME_EVENT_KIND_KV_PRESSURE_CLEARED             = 202,
-+    SKIPPY_RUNTIME_EVENT_KIND_KV_CONTEXT_APPROACHING_CAPACITY = 203,
-+    SKIPPY_RUNTIME_EVENT_KIND_KV_CONTEXT_CAPACITY_EXHAUSTED   = 204,
-+
-+    // SKIPPY_FEATURE_DEVICE_EVENTS (category DEVICE).
-+    SKIPPY_RUNTIME_EVENT_KIND_DEVICE_BACKEND_INITIALIZED = 300,
-+    SKIPPY_RUNTIME_EVENT_KIND_DEVICE_READY               = 301,
-+    SKIPPY_RUNTIME_EVENT_KIND_DEVICE_DEGRADED            = 302,
-+    SKIPPY_RUNTIME_EVENT_KIND_DEVICE_UNAVAILABLE         = 303,
-+    SKIPPY_RUNTIME_EVENT_KIND_DEVICE_RECOVERED           = 304,
-+    SKIPPY_RUNTIME_EVENT_KIND_DEVICE_LOST                = 305,
-+    SKIPPY_RUNTIME_EVENT_KIND_DEVICE_RESOURCE_ALLOCATED  = 306,
-+    SKIPPY_RUNTIME_EVENT_KIND_DEVICE_OUT_OF_MEMORY       = 307,
-+    SKIPPY_RUNTIME_EVENT_KIND_DEVICE_FALLBACK_ACTIVATED  = 308,
-+
-+    // SKIPPY_FEATURE_DIAGNOSTIC_EVENTS (category DIAGNOSTIC).
-+    SKIPPY_RUNTIME_EVENT_KIND_DIAGNOSTIC_WARNING_RAISED      = 400,
-+    SKIPPY_RUNTIME_EVENT_KIND_DIAGNOSTIC_WARNING_CLEARED     = 401,
-+    SKIPPY_RUNTIME_EVENT_KIND_DIAGNOSTIC_RECOVERABLE_FAILURE = 402,
-+    SKIPPY_RUNTIME_EVENT_KIND_DIAGNOSTIC_FATAL_FAILURE       = 403,
-+    SKIPPY_RUNTIME_EVENT_KIND_DIAGNOSTIC_INVARIANT_VIOLATION = 404,
-+
-+    // SKIPPY_FEATURE_UNLOAD_EVENTS (category UNLOAD).
-+    SKIPPY_RUNTIME_EVENT_KIND_UNLOAD_STARTED          = 500,
-+    SKIPPY_RUNTIME_EVENT_KIND_UNLOAD_COMPLETED        = 501,
-+    SKIPPY_RUNTIME_EVENT_KIND_UNLOAD_FAILED           = 502,
-+    SKIPPY_RUNTIME_EVENT_KIND_UNLOAD_FORCED           = 503,
-+    SKIPPY_RUNTIME_EVENT_KIND_UNLOAD_SESSION_DRAINING = 504,
-+};
-+
-+typedef uint32_t skippy_runtime_event_emitter_kind;
-+enum {
-+    SKIPPY_RUNTIME_EVENT_EMITTER_UNKNOWN       = 0,
-+    SKIPPY_RUNTIME_EVENT_EMITTER_OPEN_THREAD   = 1,
-+    SKIPPY_RUNTIME_EVENT_EMITTER_WORKER_THREAD = 2,
-+};
-+
-+typedef uint32_t skippy_runtime_event_progress_unit;
-+enum {
-+    SKIPPY_RUNTIME_EVENT_PROGRESS_UNIT_NONE    = 0,
-+    SKIPPY_RUNTIME_EVENT_PROGRESS_UNIT_BYTES   = 1,
-+    SKIPPY_RUNTIME_EVENT_PROGRESS_UNIT_ITEMS   = 2,
-+    SKIPPY_RUNTIME_EVENT_PROGRESS_UNIT_TENSORS = 3,
-+    SKIPPY_RUNTIME_EVENT_PROGRESS_UNIT_STEPS   = 4,
-+};
-+
-+typedef uint32_t skippy_runtime_event_failure_code;
-+enum {
-+    SKIPPY_RUNTIME_EVENT_FAILURE_NONE             = 0,
-+    SKIPPY_RUNTIME_EVENT_FAILURE_INVALID_ARGUMENT = 1,
-+    SKIPPY_RUNTIME_EVENT_FAILURE_IO_ERROR         = 2,
-+    SKIPPY_RUNTIME_EVENT_FAILURE_MODEL_ERROR      = 3,
-+    SKIPPY_RUNTIME_EVENT_FAILURE_RUNTIME_ERROR    = 4,
-+    SKIPPY_RUNTIME_EVENT_FAILURE_BACKEND_ERROR    = 5,
-+    SKIPPY_RUNTIME_EVENT_FAILURE_CANCELLED        = 6,
-+    SKIPPY_RUNTIME_EVENT_FAILURE_INTERNAL_ERROR   = 7,
-+};
-+
-+/** @brief Versioned event payload delivered to a runtime event callback. */
-+struct skippy_runtime_event_v1 {
-+    uint32_t abi_version;
-+    uint32_t struct_size;
-+    skippy_runtime_event_category category;
-+    skippy_runtime_event_kind kind;
-+    skippy_runtime_event_emitter_kind emitter;
-+    uint32_t reserved0;
-+    uint64_t sequence;
-+    uint64_t timestamp_mono_ns;
-+    uint64_t model_id;
-+    uint64_t stage_id;
-+    uint64_t session_id;
-+    uint64_t progress_current;
-+    uint64_t progress_total;
-+    skippy_runtime_event_progress_unit progress_unit;
-+    skippy_runtime_event_failure_code failure_code;
-+    int32_t status;
-+    uint32_t reserved1;
-+    const char * detail_ptr;
-+    uint64_t detail_len;
-+
-+    // Append-only extension fields. Advertised by `struct_size` under the
-+    // unchanged SKIPPY_RUNTIME_EVENT_V1_ABI_VERSION; a caller only reads a
-+    // field when `struct_size` covers its offset.
-+    uint64_t numeric_summary_0;
-+    uint64_t numeric_summary_1;
-+    uint64_t numeric_summary_2;
-+    uint64_t numeric_summary_3;
-+};
-+
-+/** @brief Callback type used by a runtime event reporter. */
-+typedef void (*skippy_runtime_event_callback)(
-+        const struct skippy_runtime_event_v1 * event,
-+        void * user_data);
-+
-+/** @brief Callback registration passed to model-open-with-events entrypoints. */
-+struct skippy_runtime_event_reporter_v1 {
-+    uint32_t abi_version;
-+    uint32_t struct_size;
-+    skippy_runtime_event_callback callback;
-+    void * user_data;
-+};
-+
-+/**
-+ * @brief Installs one process-global runtime-scoped event reporter.
-+ *
-+ * Requires SKIPPY_FEATURE_RUNTIME_EVENT_REPORTER. Replaces any previously
-+ * installed global reporter. The per-call model-open reporter passed to a
-+ * `*_with_events` entrypoint still takes precedence for
-+ * SKIPPY_RUNTIME_EVENT_CATEGORY_MODEL_OPEN events during that call; the
-+ * global reporter receives events published through it by any capability
-+ * module (backend/device/KV/diagnostic/unload/model-load-v2, added by
-+ * sibling patches) via the shared internal dispatch path.
-+ *
-+ * Returns SKIPPY_STATUS_INVALID_ARGUMENT if `reporter` is null or its
-+ * `struct_size` is smaller than `sizeof(struct
-+ * skippy_runtime_event_reporter_v1)`, or if called from a reporter callback.
-+ * When replacing an existing reporter, waits until every in-flight callback
-+ * using the previous reporter has returned before installing the replacement.
-+ */
-+LLAMA_API enum skippy_status skippy_set_runtime_event_reporter(
-+        const struct skippy_runtime_event_reporter_v1 * reporter);
-+
-+/**
-+ * @brief Removes the process-global runtime-scoped event reporter.
-+ *
-+ * Returns only after every in-flight callback invocation of the previously
-+ * installed reporter has returned, so no callback occurs after this call
-+ * returns. Idempotent: clearing when no reporter is installed is a no-op.
-+ * When called from a reporter callback, disables future callback admission
-+ * and returns immediately; the calling callback remains active until it
-+ * returns normally.
-+ */
-+LLAMA_API void skippy_clear_runtime_event_reporter(void);
-+
-+/**
-+ * @brief Emits SKIPPY_FEATURE_MODEL_LOAD_EVENTS_V2 category MODEL_OPEN
-+ * events through the global reporter. No-op if no reporter is installed.
-+ */
-+LLAMA_API void skippy_emit_model_load_event_v2(
-+        skippy_runtime_event_kind kind,
-+        uint64_t model_id,
-+        uint64_t numeric_summary_0,
-+        uint64_t numeric_summary_1,
-+        const char * detail_ptr,
-+        uint64_t detail_len);
-+
-+/** @brief Emits SKIPPY_FEATURE_KV_EVENTS category KV events. */
-+LLAMA_API void skippy_emit_kv_event(
-+        skippy_runtime_event_kind kind,
-+        uint64_t session_id,
-+        uint64_t numeric_summary_0,
-+        uint64_t numeric_summary_1);
-+
-+/** @brief Emits SKIPPY_FEATURE_DEVICE_EVENTS category DEVICE events. */
-+LLAMA_API void skippy_emit_device_event(
-+        skippy_runtime_event_kind kind,
-+        uint64_t numeric_summary_0,
-+        const char * detail_ptr,
-+        uint64_t detail_len);
-+
-+/** @brief Emits SKIPPY_FEATURE_DIAGNOSTIC_EVENTS category DIAGNOSTIC events. */
-+LLAMA_API void skippy_emit_diagnostic_event(
-+        skippy_runtime_event_kind kind,
-+        skippy_runtime_event_failure_code failure_code,
-+        const char * detail_ptr,
-+        uint64_t detail_len);
-+
-+/** @brief Emits SKIPPY_FEATURE_UNLOAD_EVENTS category UNLOAD events. */
-+LLAMA_API void skippy_emit_unload_event(
-+        skippy_runtime_event_kind kind,
-+        uint64_t model_id,
-+        uint64_t numeric_summary_0);
-+
-+#ifdef __cplusplus
-+}
-+#endif
-+
-+#endif // SKIPPY_EVENTS_H
 diff --git a/include/skippy/execution.h b/include/skippy/execution.h
 new file mode 100644
 index 0000000000000000000000000000000000000000..7098677d8bf27a333c7438dc4895d1859fc8eab4
@@ -879,10 +1059,10 @@ index 0000000000000000000000000000000000000000..5d77f4804b3a34f9ccb7057d82846060
 +#endif // SKIPPY_MODEL_SOURCE_H
 diff --git a/include/skippy/runtime.h b/include/skippy/runtime.h
 new file mode 100644
-index 0000000000000000000000000000000000000000..c8a83ec68bc7c3efbdb68fa8359f581744112f73
+index 0000000000000000000000000000000000000000..1c144108dc88f6d8f8e13e11f6c465925a29bbf4
 --- /dev/null
 +++ b/include/skippy/runtime.h
-@@ -0,0 +1,277 @@
+@@ -0,0 +1,402 @@
 +#ifndef SKIPPY_RUNTIME_H
 +#define SKIPPY_RUNTIME_H
 +
@@ -892,12 +1072,137 @@ index 0000000000000000000000000000000000000000..c8a83ec68bc7c3efbdb68fa8359f5817
 + */
 +
 +#include "common.h"
-+#include "events.h"
 +#include "sampling.h"
 +
 +#ifdef __cplusplus
 +extern "C" {
 +#endif
++
++#define SKIPPY_RUNTIME_EVENT_V1_ABI_VERSION 1
++
++typedef uint32_t skippy_runtime_event_category;
++enum {
++    SKIPPY_RUNTIME_EVENT_CATEGORY_MODEL_OPEN = 1,
++    SKIPPY_RUNTIME_EVENT_CATEGORY_BACKEND    = 2,
++    SKIPPY_RUNTIME_EVENT_CATEGORY_SESSION    = 3,
++    SKIPPY_RUNTIME_EVENT_CATEGORY_KV         = 4,
++    SKIPPY_RUNTIME_EVENT_CATEGORY_WARNING    = 5,
++    SKIPPY_RUNTIME_EVENT_CATEGORY_DEVICE     = 6,
++    SKIPPY_RUNTIME_EVENT_CATEGORY_DIAGNOSTIC = 7,
++    SKIPPY_RUNTIME_EVENT_CATEGORY_UNLOAD     = 8,
++};
++
++typedef uint32_t skippy_runtime_event_kind;
++enum {
++    SKIPPY_RUNTIME_EVENT_KIND_MODEL_OPEN_STARTED       = 1,
++    SKIPPY_RUNTIME_EVENT_KIND_MODEL_OPEN_PROGRESS      = 2,
++    SKIPPY_RUNTIME_EVENT_KIND_BACKEND_DEVICE_SELECTED  = 3,
++    SKIPPY_RUNTIME_EVENT_KIND_MODEL_OPEN_FINISHED      = 4,
++    SKIPPY_RUNTIME_EVENT_KIND_MODEL_OPEN_FAILED_HANDLED = 5,
++
++    SKIPPY_RUNTIME_EVENT_KIND_MODEL_LOAD_PHASE_CHANGED       = 100,
++    SKIPPY_RUNTIME_EVENT_KIND_MODEL_LOAD_MEMORY_ALLOCATED    = 101,
++    SKIPPY_RUNTIME_EVENT_KIND_MODEL_LOAD_TENSORS_OFFLOADED   = 102,
++    SKIPPY_RUNTIME_EVENT_KIND_MODEL_LOAD_TOKENIZER_READY     = 103,
++    SKIPPY_RUNTIME_EVENT_KIND_MODEL_LOAD_AUX_COMPONENT_READY = 104,
++
++    SKIPPY_RUNTIME_EVENT_KIND_KV_INITIALIZED                  = 200,
++    SKIPPY_RUNTIME_EVENT_KIND_KV_PRESSURE_CROSSED             = 201,
++    SKIPPY_RUNTIME_EVENT_KIND_KV_PRESSURE_CLEARED             = 202,
++    SKIPPY_RUNTIME_EVENT_KIND_KV_CONTEXT_APPROACHING_CAPACITY = 203,
++    SKIPPY_RUNTIME_EVENT_KIND_KV_CONTEXT_CAPACITY_EXHAUSTED   = 204,
++
++    SKIPPY_RUNTIME_EVENT_KIND_DEVICE_BACKEND_INITIALIZED = 300,
++    SKIPPY_RUNTIME_EVENT_KIND_DEVICE_READY               = 301,
++    SKIPPY_RUNTIME_EVENT_KIND_DEVICE_DEGRADED            = 302,
++    SKIPPY_RUNTIME_EVENT_KIND_DEVICE_UNAVAILABLE         = 303,
++    SKIPPY_RUNTIME_EVENT_KIND_DEVICE_RECOVERED           = 304,
++    SKIPPY_RUNTIME_EVENT_KIND_DEVICE_LOST                = 305,
++    SKIPPY_RUNTIME_EVENT_KIND_DEVICE_RESOURCE_ALLOCATED  = 306,
++    SKIPPY_RUNTIME_EVENT_KIND_DEVICE_OUT_OF_MEMORY       = 307,
++    SKIPPY_RUNTIME_EVENT_KIND_DEVICE_FALLBACK_ACTIVATED  = 308,
++
++    SKIPPY_RUNTIME_EVENT_KIND_DIAGNOSTIC_WARNING_RAISED      = 400,
++    SKIPPY_RUNTIME_EVENT_KIND_DIAGNOSTIC_WARNING_CLEARED     = 401,
++    SKIPPY_RUNTIME_EVENT_KIND_DIAGNOSTIC_RECOVERABLE_FAILURE = 402,
++    SKIPPY_RUNTIME_EVENT_KIND_DIAGNOSTIC_FATAL_FAILURE       = 403,
++    SKIPPY_RUNTIME_EVENT_KIND_DIAGNOSTIC_INVARIANT_VIOLATION = 404,
++
++    SKIPPY_RUNTIME_EVENT_KIND_UNLOAD_STARTED          = 500,
++    SKIPPY_RUNTIME_EVENT_KIND_UNLOAD_COMPLETED        = 501,
++    SKIPPY_RUNTIME_EVENT_KIND_UNLOAD_FAILED           = 502,
++    SKIPPY_RUNTIME_EVENT_KIND_UNLOAD_FORCED           = 503,
++    SKIPPY_RUNTIME_EVENT_KIND_UNLOAD_SESSION_DRAINING = 504,
++};
++
++typedef uint32_t skippy_runtime_event_emitter_kind;
++enum {
++    SKIPPY_RUNTIME_EVENT_EMITTER_UNKNOWN       = 0,
++    SKIPPY_RUNTIME_EVENT_EMITTER_OPEN_THREAD   = 1,
++    SKIPPY_RUNTIME_EVENT_EMITTER_WORKER_THREAD = 2,
++};
++
++typedef uint32_t skippy_runtime_event_progress_unit;
++enum {
++    SKIPPY_RUNTIME_EVENT_PROGRESS_UNIT_NONE    = 0,
++    SKIPPY_RUNTIME_EVENT_PROGRESS_UNIT_BYTES   = 1,
++    SKIPPY_RUNTIME_EVENT_PROGRESS_UNIT_ITEMS   = 2,
++    SKIPPY_RUNTIME_EVENT_PROGRESS_UNIT_TENSORS = 3,
++    SKIPPY_RUNTIME_EVENT_PROGRESS_UNIT_STEPS   = 4,
++};
++
++typedef uint32_t skippy_runtime_event_failure_code;
++enum {
++    SKIPPY_RUNTIME_EVENT_FAILURE_NONE             = 0,
++    SKIPPY_RUNTIME_EVENT_FAILURE_INVALID_ARGUMENT = 1,
++    SKIPPY_RUNTIME_EVENT_FAILURE_IO_ERROR         = 2,
++    SKIPPY_RUNTIME_EVENT_FAILURE_MODEL_ERROR      = 3,
++    SKIPPY_RUNTIME_EVENT_FAILURE_RUNTIME_ERROR    = 4,
++    SKIPPY_RUNTIME_EVENT_FAILURE_BACKEND_ERROR    = 5,
++    SKIPPY_RUNTIME_EVENT_FAILURE_CANCELLED        = 6,
++    SKIPPY_RUNTIME_EVENT_FAILURE_INTERNAL_ERROR   = 7,
++};
++
++/** @brief Versioned event payload delivered to a runtime event callback. */
++struct skippy_runtime_event_v1 {
++    uint32_t abi_version;
++    uint32_t struct_size;
++    skippy_runtime_event_category category;
++    skippy_runtime_event_kind kind;
++    skippy_runtime_event_emitter_kind emitter;
++    uint32_t reserved0;
++    uint64_t sequence;
++    uint64_t timestamp_mono_ns;
++    uint64_t model_id;
++    uint64_t stage_id;
++    uint64_t session_id;
++    uint64_t progress_current;
++    uint64_t progress_total;
++    skippy_runtime_event_progress_unit progress_unit;
++    skippy_runtime_event_failure_code failure_code;
++    int32_t status;
++    uint32_t reserved1;
++    const char * detail_ptr;
++    uint64_t detail_len;
++
++    uint64_t numeric_summary_0;
++    uint64_t numeric_summary_1;
++    uint64_t numeric_summary_2;
++    uint64_t numeric_summary_3;
++};
++
++/** @brief Callback type used by a runtime event reporter. */
++typedef void (*skippy_runtime_event_callback)(
++        const struct skippy_runtime_event_v1 * event,
++        void * user_data);
++
++/** @brief Callback registration passed to model-open-with-events entrypoints. */
++struct skippy_runtime_event_reporter_v1 {
++    uint32_t abi_version;
++    uint32_t struct_size;
++    skippy_runtime_event_callback callback;
++    void * user_data;
++};
 +
 +enum skippy_load_mode {
 +    SKIPPY_LOAD_MODE_RUNTIME_SLICE        = 0,
@@ -1278,268 +1583,6 @@ index 0000000000000000000000000000000000000000..5b97db776a187154c9cb325b95c491e8
 +#endif
 +
 +#endif // SKIPPY_SPECULATIVE_DECODING_H
-diff --git a/include/skippy/stage_plan.h b/include/skippy/stage_plan.h
-new file mode 100644
-index 0000000000000000000000000000000000000000..7ffe652772e8c3a4ca737b12b8b4877a9b1d01a9
---- /dev/null
-+++ b/include/skippy/stage_plan.h
-@@ -0,0 +1,256 @@
-+#ifndef SKIPPY_STAGE_PLAN_H
-+#define SKIPPY_STAGE_PLAN_H
-+
-+/**
-+ * @file skippy/stage_plan.h
-+ * @brief Metadata-only construction and inspection of guarded stage plans.
-+ */
-+
-+#include "common.h"
-+
-+#ifdef __cplusplus
-+extern "C" {
-+#endif
-+
-+#define SKIPPY_STAGE_PLANNER_CONFIG_V1_ABI_VERSION 1
-+#define SKIPPY_STAGE_PLANNER_TENSOR_V1_ABI_VERSION 1
-+#define SKIPPY_STAGE_PLANNER_PROFILE_V1_ABI_VERSION 1
-+#define SKIPPY_STAGE_PLAN_DESC_V1_ABI_VERSION 1
-+#define SKIPPY_STAGE_PLAN_PROFILE_DESC_V1_ABI_VERSION 1
-+#define SKIPPY_STAGE_PLAN_VALUE_DESC_V1_ABI_VERSION 1
-+#define SKIPPY_STAGE_PLAN_STATE_DESC_V1_ABI_VERSION 1
-+#define SKIPPY_STAGE_PLAN_MAX_DIMS 4
-+
-+struct skippy_stage_planner;
-+struct skippy_stage_plan;
-+
-+/** @brief Offset and length of a UTF-8 string owned by a stage plan. */
-+struct skippy_stage_plan_string_ref_v1 {
-+    uint64_t offset;
-+    uint64_t length;
-+};
-+
-+/** @brief Exact package tensor binding used by metadata planning. */
-+struct skippy_stage_planner_tensor_v1 {
-+    uint32_t abi_version;
-+    uint32_t struct_size;
-+    const char * tensor_id;
-+    const char * native_name;
-+    int32_t ggml_type;
-+    uint32_t dimension_count;
-+    int64_t dimensions[SKIPPY_STAGE_PLAN_MAX_DIMS];
-+    uint32_t split_no;
-+    uint32_t reserved;
-+    uint64_t data_offset;
-+    uint64_t stored_length;
-+};
-+
-+/** @brief One requested whole-model execution profile. */
-+struct skippy_stage_planner_profile_v1 {
-+    uint32_t abi_version;
-+    uint32_t struct_size;
-+    const char * profile_id;
-+    uint32_t n_tokens;
-+    uint32_t n_sequences;
-+    uint32_t n_outputs;
-+    uint32_t n_recurrent_rollback_sequences;
-+};
-+
-+/** @brief Versioned inputs for a metadata-only stage planner.
-+ *
-+ * Graph configuration and backend identities are copied by the planner and
-+ * become part of every guarded profile and plan identity.
-+ */
-+struct skippy_stage_planner_config_v1 {
-+    uint32_t abi_version;
-+    uint32_t struct_size;
-+    const char * package_id;
-+    const char * const * shard_paths;
-+    size_t shard_count;
-+    const struct skippy_stage_planner_tensor_v1 * tensors;
-+    size_t tensor_count;
-+    const struct skippy_stage_planner_profile_v1 * profiles;
-+    size_t profile_count;
-+    const char * graph_configuration_id;
-+    const char * backend_id;
-+};
-+
-+/** @brief Kind of semantic value enumerated for an execution profile. */
-+enum skippy_stage_plan_value_kind {
-+    SKIPPY_STAGE_PLAN_VALUE_ACTIVATION_IMPORT = 0,
-+    SKIPPY_STAGE_PLAN_VALUE_ACTIVATION_EXPORT = 1,
-+    SKIPPY_STAGE_PLAN_VALUE_REQUEST_INPUT = 2,
-+};
-+
-+/** @brief Kind of persistent state accessed by a stage. */
-+enum skippy_stage_plan_state_kind {
-+    SKIPPY_STAGE_PLAN_STATE_KV_KEY = 0,
-+    SKIPPY_STAGE_PLAN_STATE_KV_VALUE = 1,
-+    SKIPPY_STAGE_PLAN_STATE_RECURRENT_CONV = 2,
-+    SKIPPY_STAGE_PLAN_STATE_RECURRENT_SSM = 3,
-+    /** State a graph derives and keeps across steps outside a KV or recurrent
-+     * cache (DeepSeek-V4's compressor and indexer state, say); a stage that
-+     * holds it snapshots its full state. */
-+    SKIPPY_STAGE_PLAN_STATE_DERIVED_PERSISTENT = 4,
-+};
-+
-+/** @brief Access performed against persistent state. */
-+enum skippy_stage_plan_state_access {
-+    SKIPPY_STAGE_PLAN_STATE_READ = 0,
-+    SKIPPY_STAGE_PLAN_STATE_WRITE = 1,
-+};
-+
-+/** @brief Residency policy for persistent state. */
-+enum skippy_stage_plan_state_residency {
-+    SKIPPY_STAGE_PLAN_STATE_LAYER_LOCAL = 0,
-+    SKIPPY_STAGE_PLAN_STATE_PER_STAGE = 1,
-+};
-+
-+/** @brief Pointer-free summary of one realized guarded stage plan. */
-+struct skippy_stage_plan_desc_v1 {
-+    uint32_t abi_version;
-+    uint32_t struct_size;
-+    struct skippy_stage_plan_string_ref_v1 package_id;
-+    struct skippy_stage_plan_string_ref_v1 plan_id;
-+    int32_t layer_count;
-+    int32_t layer_start;
-+    int32_t layer_end;
-+    uint32_t reserved;
-+    uint64_t profile_count;
-+    uint64_t resident_tensor_count;
-+    /** @brief Opaque native execution dependency contract; carry unchanged to runtime config. */
-+    struct skippy_stage_plan_string_ref_v1 execution_contract;
-+};
-+
-+/** @brief Pointer-free guard and identity summary for one graph profile. */
-+struct skippy_stage_plan_profile_desc_v1 {
-+    uint32_t abi_version;
-+    uint32_t struct_size;
-+    struct skippy_stage_plan_string_ref_v1 profile_id;
-+    struct skippy_stage_plan_string_ref_v1 graph_identity;
-+    struct skippy_stage_plan_string_ref_v1 profile_identity;
-+    struct skippy_stage_plan_string_ref_v1 slice_identity;
-+    struct skippy_stage_plan_string_ref_v1 source_snapshot_identity;
-+    struct skippy_stage_plan_string_ref_v1 graph_configuration_id;
-+    struct skippy_stage_plan_string_ref_v1 backend_id;
-+    uint32_t n_tokens;
-+    uint32_t n_sequences;
-+    uint32_t n_outputs;
-+    uint32_t n_recurrent_rollback_sequences;
-+    uint64_t activation_import_count;
-+    uint64_t activation_export_count;
-+    uint64_t request_input_count;
-+    uint64_t state_effect_count;
-+};
-+
-+/** @brief Pointer-free semantic identity for a resident or frontier value. */
-+struct skippy_stage_plan_value_desc_v1 {
-+    uint32_t abi_version;
-+    uint32_t struct_size;
-+    struct skippy_stage_plan_string_ref_v1 identity;
-+    struct skippy_stage_plan_string_ref_v1 binding;
-+};
-+
-+/** @brief Pointer-free persistent-state effect descriptor. */
-+struct skippy_stage_plan_state_desc_v1 {
-+    uint32_t abi_version;
-+    uint32_t struct_size;
-+    struct skippy_stage_plan_string_ref_v1 identity;
-+    int32_t kind;
-+    int32_t access;
-+    int32_t layer;
-+    int32_t residency;
-+    int64_t write_ordinal;
-+};
-+
-+/** @brief Creates a planner from explicit ordered shards and exact package bindings.
-+ *
-+ * All pointed-to inputs are borrowed only for this synchronous call. On
-+ * success `out_planner` owns an independent metadata-only model. On failure it
-+ * is set to null and no partial planner is returned.
-+ */
-+LLAMA_API enum skippy_status skippy_stage_planner_create_v1(
-+        const struct skippy_stage_planner_config_v1 * config,
-+        struct skippy_stage_planner ** out_planner,
-+        struct skippy_error ** out_error);
-+
-+/** @brief Releases a metadata-only stage planner. */
-+LLAMA_API void skippy_stage_planner_free(struct skippy_stage_planner * planner);
-+
-+/** @brief Realizes one guarded layer range across every configured profile.
-+ *
-+ * The returned immutable plan remains valid independently of the planner and
-+ * must be released with `skippy_stage_plan_free`. On failure `out_plan` is set
-+ * to null.
-+ */
-+LLAMA_API enum skippy_status skippy_stage_planner_realize_v1(
-+        const struct skippy_stage_planner * planner,
-+        int32_t layer_start,
-+        int32_t layer_end,
-+        struct skippy_stage_plan ** out_plan,
-+        struct skippy_error ** out_error);
-+
-+/** @brief Releases an immutable realized stage plan. */
-+LLAMA_API void skippy_stage_plan_free(struct skippy_stage_plan * plan);
-+
-+/** @brief Copies the root descriptor for a realized plan. */
-+LLAMA_API enum skippy_status skippy_stage_plan_describe_v1(
-+        const struct skippy_stage_plan * plan,
-+        struct skippy_stage_plan_desc_v1 * out_desc,
-+        struct skippy_error ** out_error);
-+
-+/** @brief Copies one profile descriptor by deterministic profile index. */
-+LLAMA_API enum skippy_status skippy_stage_plan_profile_at_v1(
-+        const struct skippy_stage_plan * plan,
-+        size_t index,
-+        struct skippy_stage_plan_profile_desc_v1 * out_desc,
-+        struct skippy_error ** out_error);
-+
-+/** @brief Copies one resident package tensor identity by sorted index. */
-+LLAMA_API enum skippy_status skippy_stage_plan_resident_tensor_at_v1(
-+        const struct skippy_stage_plan * plan,
-+        size_t index,
-+        struct skippy_stage_plan_value_desc_v1 * out_desc,
-+        struct skippy_error ** out_error);
-+
-+/** @brief Copies one activation-frontier or request-input identity. */
-+LLAMA_API enum skippy_status skippy_stage_plan_value_at_v1(
-+        const struct skippy_stage_plan * plan,
-+        size_t profile_index,
-+        enum skippy_stage_plan_value_kind kind,
-+        size_t index,
-+        struct skippy_stage_plan_value_desc_v1 * out_desc,
-+        struct skippy_error ** out_error);
-+
-+/** @brief Copies one persistent-state effect by profile and deterministic index. */
-+LLAMA_API enum skippy_status skippy_stage_plan_state_at_v1(
-+        const struct skippy_stage_plan * plan,
-+        size_t profile_index,
-+        size_t index,
-+        struct skippy_stage_plan_state_desc_v1 * out_desc,
-+        struct skippy_error ** out_error);
-+
-+/** @brief Resolves a plan-owned string reference.
-+ *
-+ * On success `out_data` points into immutable plan storage and remains valid
-+ * until the plan is freed. The bytes are not NUL-terminated; `out_length`
-+ * receives their exact length.
-+ */
-+LLAMA_API enum skippy_status skippy_stage_plan_string_v1(
-+        const struct skippy_stage_plan * plan,
-+        struct skippy_stage_plan_string_ref_v1 reference,
-+        const char ** out_data,
-+        size_t * out_length,
-+        struct skippy_error ** out_error);
-+
-+/** @brief Validates that realized plans form one complete compatible chain. */
-+LLAMA_API enum skippy_status skippy_stage_plan_validate_chain_v1(
-+        const struct skippy_stage_plan * const * plans,
-+        size_t plan_count,
-+        struct skippy_error ** out_error);
-+
-+#ifdef __cplusplus
-+}
-+#endif
-+
-+#endif // SKIPPY_STAGE_PLAN_H
 diff --git a/include/skippy/state.h b/include/skippy/state.h
 new file mode 100644
 index 0000000000000000000000000000000000000000..1cfaaa5c69329eb0d21307c72cb7629267002be3

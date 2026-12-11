@@ -9,7 +9,7 @@ description: Generated reference for the capability-oriented Skippy C ABI.
 
 This reference is generated from the patched llama.cpp public headers. It documents the native C ABI used by Skippy's Rust FFI layer and staged runtime. The ABI is experimental and versioned for lockstep native/Rust builds.
 
-Current generated surface: **11 headers** and **86 exported functions**.
+Current generated surface: **9 headers** and **68 exported functions**.
 
 ## Quick navigation
 
@@ -32,18 +32,6 @@ Current generated surface: **11 headers** and **86 exported functions**.
         <a href="#skippy-fn-skippy-abi-version"><code>skippy_abi_version</code></a>
         <a href="#skippy-fn-skippy-abi-features"><code>skippy_abi_features</code></a>
         <a href="#skippy-fn-skippy-error-free"><code>skippy_error_free</code></a>
-      </div>
-    </section>
-    <section class="skippy-api-index__group">
-      <a class="skippy-api-index__group-title" href="#skippy-header-events-h"><code>events.h</code><span>7 functions</span></a>
-      <div class="skippy-api-index__functions">
-        <a href="#skippy-fn-skippy-set-runtime-event-reporter"><code>skippy_set_runtime_event_reporter</code></a>
-        <a href="#skippy-fn-skippy-clear-runtime-event-reporter"><code>skippy_clear_runtime_event_reporter</code></a>
-        <a href="#skippy-fn-skippy-emit-model-load-event-v2"><code>skippy_emit_model_load_event_v2</code></a>
-        <a href="#skippy-fn-skippy-emit-kv-event"><code>skippy_emit_kv_event</code></a>
-        <a href="#skippy-fn-skippy-emit-device-event"><code>skippy_emit_device_event</code></a>
-        <a href="#skippy-fn-skippy-emit-diagnostic-event"><code>skippy_emit_diagnostic_event</code></a>
-        <a href="#skippy-fn-skippy-emit-unload-event"><code>skippy_emit_unload_event</code></a>
       </div>
     </section>
     <section class="skippy-api-index__group">
@@ -93,22 +81,6 @@ Current generated surface: **11 headers** and **86 exported functions**.
         <a href="#skippy-fn-skippy-session-configure-chat-sampling"><code>skippy_session_configure_chat_sampling</code></a>
         <a href="#skippy-fn-skippy-session-reset"><code>skippy_session_reset</code></a>
         <a href="#skippy-fn-skippy-session-free"><code>skippy_session_free</code></a>
-      </div>
-    </section>
-    <section class="skippy-api-index__group">
-      <a class="skippy-api-index__group-title" href="#skippy-header-stage-plan-h"><code>stage_plan.h</code><span>11 functions</span></a>
-      <div class="skippy-api-index__functions">
-        <a href="#skippy-fn-skippy-stage-planner-create-v1"><code>skippy_stage_planner_create_v1</code></a>
-        <a href="#skippy-fn-skippy-stage-planner-free"><code>skippy_stage_planner_free</code></a>
-        <a href="#skippy-fn-skippy-stage-planner-realize-v1"><code>skippy_stage_planner_realize_v1</code></a>
-        <a href="#skippy-fn-skippy-stage-plan-free"><code>skippy_stage_plan_free</code></a>
-        <a href="#skippy-fn-skippy-stage-plan-describe-v1"><code>skippy_stage_plan_describe_v1</code></a>
-        <a href="#skippy-fn-skippy-stage-plan-profile-at-v1"><code>skippy_stage_plan_profile_at_v1</code></a>
-        <a href="#skippy-fn-skippy-stage-plan-resident-tensor-at-v1"><code>skippy_stage_plan_resident_tensor_at_v1</code></a>
-        <a href="#skippy-fn-skippy-stage-plan-value-at-v1"><code>skippy_stage_plan_value_at_v1</code></a>
-        <a href="#skippy-fn-skippy-stage-plan-state-at-v1"><code>skippy_stage_plan_state_at_v1</code></a>
-        <a href="#skippy-fn-skippy-stage-plan-string-v1"><code>skippy_stage_plan_string_v1</code></a>
-        <a href="#skippy-fn-skippy-stage-plan-validate-chain-v1"><code>skippy_stage_plan_validate_chain_v1</code></a>
       </div>
     </section>
     <section class="skippy-api-index__group">
@@ -166,12 +138,10 @@ Capability consumers can include a narrower header:
 | `include/skippy.h` | Umbrella include for the capability-oriented Skippy C API. Include a narrower header when a consumer only needs one capability. This file exists for consumers that want the complete staged-runtime surface. |
 | `include/skippy/activation.h` | Describes activation-frame payloads exchanged between stages. The descriptor carries a typed directory for every tensor crossing a stage frontier. Parts are matched by planner identity rather than model family. |
 | `include/skippy/common.h` | ABI versioning, feature discovery, status codes, and errors. Every other public Skippy header depends on this capability boundary. The ABI is intentionally C-compatible so Rust and other native callers do not depend on private llama.cpp C++ layouts. |
-| `include/skippy/events.h` | Versioned callbacks for model-open and runtime lifecycle progress. Event reporters are optional and operation-scoped. A reporter must remain valid until the corresponding model-open call returns. |
 | `include/skippy/execution.h` | Prefill, decode, verification, activation-frame, and batched execution. |
 | `include/skippy/runtime.h` | Model loading, session lifecycle, and llama.cpp context access. |
 | `include/skippy/sampling.h` | Sampling parameters shared by single-token and batched decode calls. |
 | `include/skippy/speculative_decoding.h` | Native MTP draft results. |
-| `include/skippy/stage_plan.h` | Metadata-only construction and inspection of guarded stage plans. |
 | `include/skippy/state.h` | Moves KV, recurrent, checkpoint, and resident-prefix state. |
 | `include/skippy/tokenization.h` | Token, detokenization, chat-template, and chat-response helpers. |
 
@@ -218,97 +188,6 @@ Releases an error returned through an `out_error` parameter.
 ```cpp
 LLAMA_API void skippy_error_free(
         struct skippy_error * error);
-```
-
-<a class="skippy-api-backlink" href="#skippy-function-index">↩ Back to function index</a>
-
-<a id="skippy-header-events-h"></a>
-### `events.h`
-
-<a id="skippy-fn-skippy-set-runtime-event-reporter"></a>
-#### `skippy_set_runtime_event_reporter`
-
-Installs one process-global runtime-scoped event reporter. Requires SKIPPY_FEATURE_RUNTIME_EVENT_REPORTER. Replaces any previously installed global reporter. The per-call model-open reporter passed to a `*_with_events` entrypoint still takes precedence for SKIPPY_RUNTIME_EVENT_CATEGORY_MODEL_OPEN events during that call; the global reporter receives events published through it by any capability module (backend/device/KV/diagnostic/unload/model-load-v2, added by sibling patches) via the shared internal dispatch path. Returns SKIPPY_STATUS_INVALID_ARGUMENT if `reporter` is null or its `struct_size` is smaller than `sizeof(struct skippy_runtime_event_reporter_v1)`, or if called from a reporter callback. When replacing an existing reporter, waits until every in-flight callback using the previous reporter has returned before installing the replacement.
-
-```cpp
-LLAMA_API enum skippy_status skippy_set_runtime_event_reporter(
-         const struct skippy_runtime_event_reporter_v1 * reporter);
-```
-
-<a id="skippy-fn-skippy-clear-runtime-event-reporter"></a>
-#### `skippy_clear_runtime_event_reporter`
-
-Removes the process-global runtime-scoped event reporter. Returns only after every in-flight callback invocation of the previously installed reporter has returned, so no callback occurs after this call returns. Idempotent: clearing when no reporter is installed is a no-op. When called from a reporter callback, disables future callback admission and returns immediately; the calling callback remains active until it returns normally.
-
-```cpp
-LLAMA_API void skippy_clear_runtime_event_reporter(
-        void);
-```
-
-<a id="skippy-fn-skippy-emit-model-load-event-v2"></a>
-#### `skippy_emit_model_load_event_v2`
-
-Emits SKIPPY_FEATURE_MODEL_LOAD_EVENTS_V2 category MODEL_OPEN events through the global reporter. No-op if no reporter is installed.
-
-```cpp
-LLAMA_API void skippy_emit_model_load_event_v2(
-         skippy_runtime_event_kind kind,
-        uint64_t model_id,
-        uint64_t numeric_summary_0,
-        uint64_t numeric_summary_1,
-        const char * detail_ptr,
-        uint64_t detail_len);
-```
-
-<a id="skippy-fn-skippy-emit-kv-event"></a>
-#### `skippy_emit_kv_event`
-
-Emits SKIPPY_FEATURE_KV_EVENTS category KV events.
-
-```cpp
-LLAMA_API void skippy_emit_kv_event(
-         skippy_runtime_event_kind kind,
-        uint64_t session_id,
-        uint64_t numeric_summary_0,
-        uint64_t numeric_summary_1);
-```
-
-<a id="skippy-fn-skippy-emit-device-event"></a>
-#### `skippy_emit_device_event`
-
-Emits SKIPPY_FEATURE_DEVICE_EVENTS category DEVICE events.
-
-```cpp
-LLAMA_API void skippy_emit_device_event(
-         skippy_runtime_event_kind kind,
-        uint64_t numeric_summary_0,
-        const char * detail_ptr,
-        uint64_t detail_len);
-```
-
-<a id="skippy-fn-skippy-emit-diagnostic-event"></a>
-#### `skippy_emit_diagnostic_event`
-
-Emits SKIPPY_FEATURE_DIAGNOSTIC_EVENTS category DIAGNOSTIC events.
-
-```cpp
-LLAMA_API void skippy_emit_diagnostic_event(
-         skippy_runtime_event_kind kind,
-        skippy_runtime_event_failure_code failure_code,
-        const char * detail_ptr,
-        uint64_t detail_len);
-```
-
-<a id="skippy-fn-skippy-emit-unload-event"></a>
-#### `skippy_emit_unload_event`
-
-Emits SKIPPY_FEATURE_UNLOAD_EVENTS category UNLOAD events.
-
-```cpp
-LLAMA_API void skippy_emit_unload_event(
-         skippy_runtime_event_kind kind,
-        uint64_t model_id,
-        uint64_t numeric_summary_0);
 ```
 
 <a class="skippy-api-backlink" href="#skippy-function-index">↩ Back to function index</a>
@@ -902,150 +781,6 @@ LLAMA_API enum skippy_status skippy_session_free(
 
 <a class="skippy-api-backlink" href="#skippy-function-index">↩ Back to function index</a>
 
-<a id="skippy-header-stage-plan-h"></a>
-### `stage_plan.h`
-
-<a id="skippy-fn-skippy-stage-planner-create-v1"></a>
-#### `skippy_stage_planner_create_v1`
-
-Creates a planner from explicit ordered shards and exact package bindings. All pointed-to inputs are borrowed only for this synchronous call. On success `out_planner` owns an independent metadata-only model. On failure it is set to null and no partial planner is returned.
-
-```cpp
-LLAMA_API enum skippy_status skippy_stage_planner_create_v1(
-         const struct skippy_stage_planner_config_v1 * config,
-        struct skippy_stage_planner ** out_planner,
-        struct skippy_error ** out_error);
-```
-
-<a id="skippy-fn-skippy-stage-planner-free"></a>
-#### `skippy_stage_planner_free`
-
-Releases a metadata-only stage planner.
-
-```cpp
-LLAMA_API void skippy_stage_planner_free(
-        struct skippy_stage_planner * planner);
-```
-
-<a id="skippy-fn-skippy-stage-planner-realize-v1"></a>
-#### `skippy_stage_planner_realize_v1`
-
-Realizes one guarded layer range across every configured profile. The returned immutable plan remains valid independently of the planner and must be released with `skippy_stage_plan_free`. On failure `out_plan` is set to null.
-
-```cpp
-LLAMA_API enum skippy_status skippy_stage_planner_realize_v1(
-         const struct skippy_stage_planner * planner,
-        int32_t layer_start,
-        int32_t layer_end,
-        struct skippy_stage_plan ** out_plan,
-        struct skippy_error ** out_error);
-```
-
-<a id="skippy-fn-skippy-stage-plan-free"></a>
-#### `skippy_stage_plan_free`
-
-Releases an immutable realized stage plan.
-
-```cpp
-LLAMA_API void skippy_stage_plan_free(
-        struct skippy_stage_plan * plan);
-```
-
-<a id="skippy-fn-skippy-stage-plan-describe-v1"></a>
-#### `skippy_stage_plan_describe_v1`
-
-Copies the root descriptor for a realized plan.
-
-```cpp
-LLAMA_API enum skippy_status skippy_stage_plan_describe_v1(
-         const struct skippy_stage_plan * plan,
-        struct skippy_stage_plan_desc_v1 * out_desc,
-        struct skippy_error ** out_error);
-```
-
-<a id="skippy-fn-skippy-stage-plan-profile-at-v1"></a>
-#### `skippy_stage_plan_profile_at_v1`
-
-Copies one profile descriptor by deterministic profile index.
-
-```cpp
-LLAMA_API enum skippy_status skippy_stage_plan_profile_at_v1(
-         const struct skippy_stage_plan * plan,
-        size_t index,
-        struct skippy_stage_plan_profile_desc_v1 * out_desc,
-        struct skippy_error ** out_error);
-```
-
-<a id="skippy-fn-skippy-stage-plan-resident-tensor-at-v1"></a>
-#### `skippy_stage_plan_resident_tensor_at_v1`
-
-Copies one resident package tensor identity by sorted index.
-
-```cpp
-LLAMA_API enum skippy_status skippy_stage_plan_resident_tensor_at_v1(
-         const struct skippy_stage_plan * plan,
-        size_t index,
-        struct skippy_stage_plan_value_desc_v1 * out_desc,
-        struct skippy_error ** out_error);
-```
-
-<a id="skippy-fn-skippy-stage-plan-value-at-v1"></a>
-#### `skippy_stage_plan_value_at_v1`
-
-Copies one activation-frontier or request-input identity.
-
-```cpp
-LLAMA_API enum skippy_status skippy_stage_plan_value_at_v1(
-         const struct skippy_stage_plan * plan,
-        size_t profile_index,
-        enum skippy_stage_plan_value_kind kind,
-        size_t index,
-        struct skippy_stage_plan_value_desc_v1 * out_desc,
-        struct skippy_error ** out_error);
-```
-
-<a id="skippy-fn-skippy-stage-plan-state-at-v1"></a>
-#### `skippy_stage_plan_state_at_v1`
-
-Copies one persistent-state effect by profile and deterministic index.
-
-```cpp
-LLAMA_API enum skippy_status skippy_stage_plan_state_at_v1(
-         const struct skippy_stage_plan * plan,
-        size_t profile_index,
-        size_t index,
-        struct skippy_stage_plan_state_desc_v1 * out_desc,
-        struct skippy_error ** out_error);
-```
-
-<a id="skippy-fn-skippy-stage-plan-string-v1"></a>
-#### `skippy_stage_plan_string_v1`
-
-Resolves a plan-owned string reference. On success `out_data` points into immutable plan storage and remains valid until the plan is freed. The bytes are not NUL-terminated; `out_length` receives their exact length.
-
-```cpp
-LLAMA_API enum skippy_status skippy_stage_plan_string_v1(
-         const struct skippy_stage_plan * plan,
-        struct skippy_stage_plan_string_ref_v1 reference,
-        const char ** out_data,
-        size_t * out_length,
-        struct skippy_error ** out_error);
-```
-
-<a id="skippy-fn-skippy-stage-plan-validate-chain-v1"></a>
-#### `skippy_stage_plan_validate_chain_v1`
-
-Validates that realized plans form one complete compatible chain.
-
-```cpp
-LLAMA_API enum skippy_status skippy_stage_plan_validate_chain_v1(
-         const struct skippy_stage_plan * const * plans,
-        size_t plan_count,
-        struct skippy_error ** out_error);
-```
-
-<a class="skippy-api-backlink" href="#skippy-function-index">↩ Back to function index</a>
-
 <a id="skippy-header-state-h"></a>
 ### `state.h`
 
@@ -1438,12 +1173,10 @@ The headers also define the following enums, structs, opaque handles, and ABI co
 
 - `activation.h`: `skippy_activation_part_desc`, `skippy_activation_boundary_desc`, `skippy_activation_desc`, `SKIPPY_ACTIVATION_FRAME_VERSION = 2`, `SKIPPY_ACTIVATION_BOUNDARY_DESC_VERSION = 2`, `SKIPPY_ACTIVATION_IDENTITY_BYTES = 32`, `SKIPPY_ACTIVATION_MAX_DIMS = 4`, `SKIPPY_ACTIVATION_MAX_PARTS = 16`, `SKIPPY_ACTIVATION_PART_OPTIONAL = (UINT32_C(1) << 0)`
 - `common.h`: `skippy_feature`, `skippy_status`, `skippy_error`, `skippy_abi_version`, `SKIPPY_ABI_VERSION_MAJOR = 0`, `SKIPPY_ABI_VERSION_MINOR = 1`, `SKIPPY_ABI_VERSION_PATCH = 91`, `SKIPPY_FEATURE_RUNTIME_EVENT_REPORTER = ((uint64_t)1 << 31)`, `SKIPPY_FEATURE_MODEL_LOAD_EVENTS_V2 = ((uint64_t)1 << 32)`, `SKIPPY_FEATURE_KV_EVENTS = ((uint64_t)1 << 33)`, `SKIPPY_FEATURE_DEVICE_EVENTS = ((uint64_t)1 << 34)`, `SKIPPY_FEATURE_DIAGNOSTIC_EVENTS = ((uint64_t)1 << 35)`, `SKIPPY_FEATURE_UNLOAD_EVENTS = ((uint64_t)1 << 36)`, `SKIPPY_FEATURE_CACHEGEN_KV_PAGE = (UINT64_C(1) << 39)`
-- `events.h`: `skippy_runtime_event_v1`, `skippy_runtime_event_reporter_v1`, `SKIPPY_RUNTIME_EVENT_V1_ABI_VERSION = 1`
 - `execution.h`: `skippy_token_score_request`, `skippy_iteration_request`
-- `runtime.h`: `skippy_load_mode`, `skippy_mtp_source`, `skippy_model`, `skippy_session`, `skippy_activation_boundary_desc`, `skippy_runtime_config`, `SKIPPY_GLM_DSA_POLICY_PROFILE_NONE = 0`, `SKIPPY_GLM_DSA_POLICY_PROFILE_V1 = 1`, `SKIPPY_GLM_DSA_POLICY_DIRECT_SPARSE_ATTN = (UINT32_C(1) << 0)`, `SKIPPY_GLM_DSA_POLICY_DIRECT_SPARSE_PREFILL = (UINT32_C(1) << 1)`, `SKIPPY_GLM_DSA_POLICY_DISABLE_COMPACT_FLASH_ATTN = (UINT32_C(1) << 2)`, `SKIPPY_GLM_DSA_POLICY_UNPROVEN_LARGE_DIRECT_SPARSE_PREFILL = (UINT32_C(1) << 3)`, `SKIPPY_TRISTATE_AUTO = (-1)`, `SKIPPY_TRISTATE_FALSE = (0)`, `SKIPPY_TRISTATE_TRUE = (1)`
+- `runtime.h`: `skippy_runtime_event_v1`, `skippy_runtime_event_reporter_v1`, `skippy_load_mode`, `skippy_mtp_source`, `skippy_model`, `skippy_session`, `skippy_activation_boundary_desc`, `skippy_runtime_config`, `SKIPPY_RUNTIME_EVENT_V1_ABI_VERSION = 1`, `SKIPPY_GLM_DSA_POLICY_PROFILE_NONE = 0`, `SKIPPY_GLM_DSA_POLICY_PROFILE_V1 = 1`, `SKIPPY_GLM_DSA_POLICY_DIRECT_SPARSE_ATTN = (UINT32_C(1) << 0)`, `SKIPPY_GLM_DSA_POLICY_DIRECT_SPARSE_PREFILL = (UINT32_C(1) << 1)`, `SKIPPY_GLM_DSA_POLICY_DISABLE_COMPACT_FLASH_ATTN = (UINT32_C(1) << 2)`, `SKIPPY_GLM_DSA_POLICY_UNPROVEN_LARGE_DIRECT_SPARSE_PREFILL = (UINT32_C(1) << 3)`, `SKIPPY_TRISTATE_AUTO = (-1)`, `SKIPPY_TRISTATE_FALSE = (0)`, `SKIPPY_TRISTATE_TRUE = (1)`
 - `sampling.h`: `skippy_sampler_type`, `skippy_sampling_config`, `SKIPPY_MAX_LOGIT_BIAS = 256`, `SKIPPY_MAX_SAMPLERS = 16`, `SKIPPY_MAX_DRY_SEQUENCE_BREAKERS = 8`, `SKIPPY_MAX_DRY_SEQUENCE_BREAKER_BYTES = 16`, `SKIPPY_SAMPLING_FLAG_ENABLED = (1u << 0)`, `SKIPPY_SAMPLING_FLAG_IGNORE_EOS = (1u << 1)`, `SKIPPY_SAMPLING_FLAG_LOGPROBS = (1u << 2)`, `SKIPPY_SAMPLING_FLAG_INDEXED_DRAW = (1u << 3)`
 - `speculative_decoding.h`: `skippy_native_mtp_draft`, `SKIPPY_NATIVE_MTP_MAX_DRAFT_TOKENS = 8`
-- `stage_plan.h`: `skippy_stage_planner`, `skippy_stage_plan`, `skippy_stage_plan_string_ref_v1`, `skippy_stage_planner_tensor_v1`, `skippy_stage_planner_profile_v1`, `skippy_stage_planner_config_v1`, `skippy_stage_plan_value_kind`, `skippy_stage_plan_state_kind`, `skippy_stage_plan_state_access`, `skippy_stage_plan_state_residency`, `skippy_stage_plan_desc_v1`, `skippy_stage_plan_profile_desc_v1`, `skippy_stage_plan_value_desc_v1`, `skippy_stage_plan_state_desc_v1`, `SKIPPY_STAGE_PLANNER_CONFIG_V1_ABI_VERSION = 1`, `SKIPPY_STAGE_PLANNER_TENSOR_V1_ABI_VERSION = 1`, `SKIPPY_STAGE_PLANNER_PROFILE_V1_ABI_VERSION = 1`, `SKIPPY_STAGE_PLAN_DESC_V1_ABI_VERSION = 1`, `SKIPPY_STAGE_PLAN_PROFILE_DESC_V1_ABI_VERSION = 1`, `SKIPPY_STAGE_PLAN_VALUE_DESC_V1_ABI_VERSION = 1`, `SKIPPY_STAGE_PLAN_STATE_DESC_V1_ABI_VERSION = 1`, `SKIPPY_STAGE_PLAN_MAX_DIMS = 4`
 - `state.h`: `skippy_memory_cache_capability`, `skippy_kv_page_flag`, `skippy_kv_page_codec`, `skippy_kv_page_component_role`, `skippy_cachegen_record_kind`, `skippy_cachegen_record_v1`, `skippy_kv_page_component_desc`, `skippy_kv_page_desc`, `skippy_checkpoint_part`, `skippy_checkpoint_view`, `SKIPPY_CACHEGEN_RECORD_V1_ABI_VERSION = 1`
 
 Source directory: `include/skippy/`. Regenerate this page after changing any public header or exported function.

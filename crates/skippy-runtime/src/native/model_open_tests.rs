@@ -1,21 +1,16 @@
 use super::{RuntimeConfig, StageModel};
 use anyhow::{Context, Result, ensure};
-use skippy_ffi::{SkippyRuntimeEventReporterV1, SkippyRuntimeEventV1};
 use std::sync::atomic::{AtomicUsize, Ordering};
-
-unsafe extern "C" {
-    fn skippy_set_runtime_event_reporter(
-        reporter: *const SkippyRuntimeEventReporterV1,
-    ) -> skippy_ffi::Status;
-    fn skippy_clear_runtime_event_reporter();
-}
 
 static UNLOADS: AtomicUsize = AtomicUsize::new(0);
 
-unsafe extern "C" fn observe_unload(event: *const SkippyRuntimeEventV1, _: *mut std::ffi::c_void) {
+unsafe extern "C" fn observe_unload(
+    _: *mut std::ffi::c_void,
+    event: *const skippy::RuntimeEventV1,
+) {
     // SAFETY: the native reporter lends the record until its callback returns.
     if let Some(event) = unsafe { event.as_ref() }
-        && event.kind == skippy_ffi::RUNTIME_EVENT_KIND_UNLOAD_COMPLETED
+        && event.kind == skippy::RUNTIME_EVENT_KIND_UNLOAD_COMPLETED
         && event.model_id != 0
     {
         UNLOADS.fetch_add(1, Ordering::Relaxed);
@@ -27,7 +22,7 @@ struct Reporter;
 impl Drop for Reporter {
     fn drop(&mut self) {
         // SAFETY: clearing waits for callbacks before the test ends.
-        unsafe { skippy_clear_runtime_event_reporter() };
+        skippy::clear_runtime_event_callback();
     }
 }
 
@@ -44,18 +39,12 @@ fn rejected_projector_unloads_the_opened_model() -> Result<()> {
         .max()
         .context("fixture has no layers")?
         + 1;
-    let reporter = SkippyRuntimeEventReporterV1 {
-        abi_version: crate::runtime_events::RUNTIME_EVENT_V1_ABI_VERSION,
-        struct_size: std::mem::size_of::<SkippyRuntimeEventReporterV1>() as u32,
-        callback: Some(observe_unload),
-        user_data: std::ptr::null_mut(),
-    };
-    // SAFETY: the reporter layout is current and its callback has static lifetime.
-    let status = unsafe { skippy_set_runtime_event_reporter(&reporter) };
     ensure!(
-        status == skippy_ffi::Status::Ok,
-        "native reporter unavailable"
+        skippy::runtime_events_supported(),
+        "native runtime events unavailable"
     );
+    // SAFETY: `observe_unload` is async-safe, read-only, and cleared before unload checks finish.
+    unsafe { skippy::set_runtime_event_callback(Some(observe_unload), std::ptr::null_mut()) };
     let _reporter = Reporter;
     UNLOADS.store(0, Ordering::Relaxed);
     let config = RuntimeConfig {

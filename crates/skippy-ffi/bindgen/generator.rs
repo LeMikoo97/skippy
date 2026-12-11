@@ -235,7 +235,8 @@ impl BindingGenerator {
                          llama_memory_seq_rm|llama_get_logits_ith|llama_n_ctx|llama_n_batch|\
                          llama_n_ubatch|llama_model_n_embd|llama_model_n_layer|\
                          llama_model_rope_type|llama_set_causal_attn|\
-                         ggml_backend_dev_by_name)$",
+                         llama_set_runtime_event_callback|llama_clear_runtime_event_callback|\
+                         llama_emit_runtime_event_v1|ggml_backend_dev_by_name)$",
                     )
                     .allowlist_type(
                         "^(llama_model_quantize_params|llama_model_kv_override|\

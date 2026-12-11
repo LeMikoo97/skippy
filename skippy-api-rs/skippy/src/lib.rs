@@ -24,6 +24,7 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 use skippy_sys as sys;
 use sys::cxx::UniquePtr;
 
+pub mod events;
 pub mod receipts;
 
 /// A vocabulary token id; layout-compatible with llama's `int32_t`.
@@ -2157,7 +2158,106 @@ impl std::fmt::Display for BorrowedWorkloadError {
     }
 }
 
-pub use skippy_sys::{StageLayerRange, StageProfileFrontier, StageValueBinding};
+pub use events::{
+    RUNTIME_EVENT_CATEGORY_BACKEND, RUNTIME_EVENT_CATEGORY_DEVICE, RUNTIME_EVENT_CATEGORY_DIAGNOSTIC,
+    RUNTIME_EVENT_CATEGORY_KV, RUNTIME_EVENT_CATEGORY_MODEL_OPEN, RUNTIME_EVENT_CATEGORY_SESSION,
+    RUNTIME_EVENT_CATEGORY_UNLOAD, RUNTIME_EVENT_CATEGORY_WARNING, RUNTIME_EVENT_EMITTER_OPEN_THREAD,
+    RUNTIME_EVENT_EMITTER_UNKNOWN, RUNTIME_EVENT_EMITTER_WORKER_THREAD, RUNTIME_EVENT_FAILURE_BACKEND_ERROR,
+    RUNTIME_EVENT_FAILURE_CANCELLED, RUNTIME_EVENT_FAILURE_INTERNAL_ERROR, RUNTIME_EVENT_FAILURE_INVALID_ARGUMENT,
+    RUNTIME_EVENT_FAILURE_IO_ERROR, RUNTIME_EVENT_FAILURE_MODEL_ERROR, RUNTIME_EVENT_FAILURE_NONE,
+    RUNTIME_EVENT_FAILURE_RUNTIME_ERROR, RUNTIME_EVENT_KIND_BACKEND_DEVICE_SELECTED,
+    RUNTIME_EVENT_KIND_DEVICE_BACKEND_INITIALIZED, RUNTIME_EVENT_KIND_DEVICE_DEGRADED,
+    RUNTIME_EVENT_KIND_DEVICE_FALLBACK_ACTIVATED, RUNTIME_EVENT_KIND_DEVICE_LOST,
+    RUNTIME_EVENT_KIND_DEVICE_OUT_OF_MEMORY, RUNTIME_EVENT_KIND_DEVICE_READY, RUNTIME_EVENT_KIND_DEVICE_RECOVERED,
+    RUNTIME_EVENT_KIND_DEVICE_RESOURCE_ALLOCATED, RUNTIME_EVENT_KIND_DEVICE_UNAVAILABLE,
+    RUNTIME_EVENT_KIND_DIAGNOSTIC_FATAL_FAILURE, RUNTIME_EVENT_KIND_DIAGNOSTIC_INVARIANT_VIOLATION,
+    RUNTIME_EVENT_KIND_DIAGNOSTIC_RECOVERABLE_FAILURE, RUNTIME_EVENT_KIND_DIAGNOSTIC_WARNING_CLEARED,
+    RUNTIME_EVENT_KIND_DIAGNOSTIC_WARNING_RAISED, RUNTIME_EVENT_KIND_KV_CONTEXT_APPROACHING_CAPACITY,
+    RUNTIME_EVENT_KIND_KV_CONTEXT_CAPACITY_EXHAUSTED, RUNTIME_EVENT_KIND_KV_INITIALIZED,
+    RUNTIME_EVENT_KIND_KV_PRESSURE_CLEARED, RUNTIME_EVENT_KIND_KV_PRESSURE_CROSSED,
+    RUNTIME_EVENT_KIND_MODEL_LOAD_AUX_COMPONENT_READY, RUNTIME_EVENT_KIND_MODEL_LOAD_MEMORY_ALLOCATED,
+    RUNTIME_EVENT_KIND_MODEL_LOAD_PHASE_CHANGED, RUNTIME_EVENT_KIND_MODEL_LOAD_TENSORS_OFFLOADED,
+    RUNTIME_EVENT_KIND_MODEL_LOAD_TOKENIZER_READY, RUNTIME_EVENT_KIND_MODEL_OPEN_FAILED_HANDLED,
+    RUNTIME_EVENT_KIND_MODEL_OPEN_FINISHED, RUNTIME_EVENT_KIND_MODEL_OPEN_PROGRESS,
+    RUNTIME_EVENT_KIND_MODEL_OPEN_STARTED, RUNTIME_EVENT_KIND_UNLOAD_COMPLETED, RUNTIME_EVENT_KIND_UNLOAD_FAILED,
+    RUNTIME_EVENT_KIND_UNLOAD_FORCED, RUNTIME_EVENT_KIND_UNLOAD_SESSION_DRAINING, RUNTIME_EVENT_KIND_UNLOAD_STARTED,
+    RUNTIME_EVENT_PROGRESS_UNIT_BYTES, RUNTIME_EVENT_PROGRESS_UNIT_ITEMS, RUNTIME_EVENT_PROGRESS_UNIT_NONE,
+    RUNTIME_EVENT_PROGRESS_UNIT_STEPS, RUNTIME_EVENT_PROGRESS_UNIT_TENSORS, RUNTIME_EVENT_V1_ABI_VERSION,
+    RuntimeEventCallback, RuntimeEventInput, RuntimeEventV1, clear_runtime_event_callback, emit_runtime_event,
+    emit_runtime_event_raw, runtime_events_supported, set_runtime_event_callback,
+};
+pub use skippy_sys::{StageLayerRange, StageValueBinding};
+
+/// Persistent-state family recorded on a realized stage profile.
+#[repr(i32)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum StageStateKind {
+    KvKey = 0,
+    KvValue = 1,
+    RecurrentConv = 2,
+    RecurrentSsm = 3,
+    DerivedPersistent = 4,
+}
+
+/// Access direction for one realized persistent-state effect.
+#[repr(i32)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum StageStateAccess {
+    Write = 0,
+    Read = 1,
+}
+
+/// Residency scope for one realized persistent-state effect.
+#[repr(i32)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum StageStateResidency {
+    PerStage = 0,
+    LayerLocal = 1,
+}
+
+/// Persistent-state effect emitted for one profile of a realized stage.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct StageStateEffectRecord {
+    pub identity: String,
+    pub kind: StageStateKind,
+    pub access: StageStateAccess,
+    pub residency: StageStateResidency,
+    pub layer: i32,
+    pub write_ordinal: i64,
+}
+
+/// Activation frontier and realized descriptors for one execution profile of a stage.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
+pub struct StageProfileFrontier {
+    pub profile_id: String,
+    pub graph_identity: String,
+    pub profile_identity: String,
+    pub slice_identity: String,
+    pub source_snapshot_identity: String,
+    pub graph_configuration_id: String,
+    pub backend_id: String,
+    pub n_tokens: u32,
+    pub n_sequences: u32,
+    pub n_outputs: u32,
+    pub n_recurrent_rollback_sequences: u32,
+    pub activation_imports: Vec<StageValueBinding>,
+    pub activation_exports: Vec<StageValueBinding>,
+    pub request_inputs: Vec<StageValueBinding>,
+    pub state_effects: Vec<StageStateEffectRecord>,
+}
+
+/// Parses a native numeric `llama_stage_plan_state_kind` discriminant into [`StageStateKind`].
+#[must_use]
+pub const fn parse_stage_state_kind(value: i32) -> Option<StageStateKind> {
+    match value {
+        0 => Some(StageStateKind::KvKey),
+        1 => Some(StageStateKind::KvValue),
+        2 => Some(StageStateKind::RecurrentConv),
+        3 => Some(StageStateKind::RecurrentSsm),
+        4 => Some(StageStateKind::DerivedPersistent),
+        _ => None,
+    }
+}
 
 /// Exact package tensor binding passed to [`plan_gguf_stages`].
 #[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
@@ -2195,8 +2295,11 @@ pub struct StagePlannerConfig {
 /// Materialized plan for one layer range returned by [`plan_gguf_stages`].
 #[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
 pub struct RealizedStagePlan {
+    pub package_id: String,
+    pub plan_id: String,
     pub layer_start: i32,
     pub layer_end: i32,
+    pub layer_count: i32,
     pub resident_tensor_names: Vec<String>,
     pub execution_contract: String,
     pub profiles: Vec<StageProfileFrontier>,
@@ -2405,17 +2508,92 @@ pub fn plan_gguf_stages(
     };
     let result = sys::plan_gguf_stages(&sys_config, ranges, validate_chain);
     stage_planner_result(result.ok, result.status, &result.error_message)?;
-    Ok(result
+    result
         .plans
         .into_iter()
-        .map(|plan| RealizedStagePlan {
-            layer_start: plan.layer_start,
-            layer_end: plan.layer_end,
-            resident_tensor_names: plan.resident_tensor_names,
-            execution_contract: plan.execution_contract,
-            profiles: plan.profiles,
+        .map(|plan| {
+            let profiles = plan
+                .profiles
+                .into_iter()
+                .map(|profile| {
+                    let state_effects = profile
+                        .state_effects
+                        .into_iter()
+                        .map(|effect| {
+                            let kind = match effect.kind {
+                                sys::StageStateKind::KvKey => StageStateKind::KvKey,
+                                sys::StageStateKind::KvValue => StageStateKind::KvValue,
+                                sys::StageStateKind::RecurrentConv => StageStateKind::RecurrentConv,
+                                sys::StageStateKind::RecurrentSsm => StageStateKind::RecurrentSsm,
+                                sys::StageStateKind::DerivedPersistent => StageStateKind::DerivedPersistent,
+                                other => {
+                                    return Err(StagePlannerError {
+                                        kind: StagePlannerErrorKind::Rejected,
+                                        message: format!("unknown stage state kind {}", other.repr),
+                                    });
+                                }
+                            };
+                            let access = match effect.access {
+                                sys::StageStateAccess::Write => StageStateAccess::Write,
+                                sys::StageStateAccess::Read => StageStateAccess::Read,
+                                other => {
+                                    return Err(StagePlannerError {
+                                        kind: StagePlannerErrorKind::Rejected,
+                                        message: format!("unknown stage state access {}", other.repr),
+                                    });
+                                }
+                            };
+                            let residency = match effect.residency {
+                                sys::StageStateResidency::PerStage => StageStateResidency::PerStage,
+                                sys::StageStateResidency::LayerLocal => StageStateResidency::LayerLocal,
+                                other => {
+                                    return Err(StagePlannerError {
+                                        kind: StagePlannerErrorKind::Rejected,
+                                        message: format!("unknown stage state residency {}", other.repr),
+                                    });
+                                }
+                            };
+                            Ok(StageStateEffectRecord {
+                                identity: effect.identity,
+                                kind,
+                                access,
+                                residency,
+                                layer: effect.layer,
+                                write_ordinal: effect.write_ordinal,
+                            })
+                        })
+                        .collect::<Result<Vec<_>, StagePlannerError>>()?;
+                    Ok(StageProfileFrontier {
+                        profile_id: profile.profile_id,
+                        graph_identity: profile.graph_identity,
+                        profile_identity: profile.profile_identity,
+                        slice_identity: profile.slice_identity,
+                        source_snapshot_identity: profile.source_snapshot_identity,
+                        graph_configuration_id: profile.graph_configuration_id,
+                        backend_id: profile.backend_id,
+                        n_tokens: profile.n_tokens,
+                        n_sequences: profile.n_sequences,
+                        n_outputs: profile.n_outputs,
+                        n_recurrent_rollback_sequences: profile.n_recurrent_rollback_sequences,
+                        activation_imports: profile.activation_imports,
+                        activation_exports: profile.activation_exports,
+                        request_inputs: profile.request_inputs,
+                        state_effects,
+                    })
+                })
+                .collect::<Result<Vec<_>, StagePlannerError>>()?;
+            Ok(RealizedStagePlan {
+                package_id: plan.package_id,
+                plan_id: plan.plan_id,
+                layer_start: plan.layer_start,
+                layer_end: plan.layer_end,
+                layer_count: plan.layer_count,
+                resident_tensor_names: plan.resident_tensor_names,
+                execution_contract: plan.execution_contract,
+                profiles,
+            })
         })
-        .collect())
+        .collect()
 }
 
 // --- Tracing ---

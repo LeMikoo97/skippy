@@ -1,4 +1,4 @@
-From d825879e9ff98e0e50916464d891967a66069682 Mon Sep 17 00:00:00 2001
+From c0b5267353e8121da73805d6c1479bf2b34f9d1e Mon Sep 17 00:00:00 2001
 From: James Dumay <james@generalinference.xyz>
 Date: Tue, 13 Oct 2026 22:06:43 +1100
 Subject: [PATCH] test(skippy): cover live graph and state contracts
@@ -8,22 +8,22 @@ Subject: [PATCH] test(skippy): cover live graph and state contracts
  src/skippy/tests/embedding_input_regression.h |   91 +
  src/skippy/tests/graph_build_inputs.cpp       |  948 +++++++++
  src/skippy/tests/graph_contract_cases.cmake   |  120 ++
- src/skippy/tests/graph_contract_checks.h      |  138 ++
- src/skippy/tests/graph_contract_models.cpp    |  223 +++
+ src/skippy/tests/graph_contract_checks.h      |  136 ++
+ src/skippy/tests/graph_contract_models.cpp    |  212 ++
  .../tests/hardware_application_probe.cpp      |   78 +
- src/skippy/tests/input_capabilities.cpp       |   80 +
+ src/skippy/tests/input_capabilities.cpp       |   79 +
  .../tests/input_leaf_state_regression.h       |   49 +
  src/skippy/tests/live_graph_reference.h       |  194 ++
  src/skippy/tests/log_gate.h                   |  138 ++
  src/skippy/tests/noalloc_graph_planning.cpp   | 1139 +++++++++++
  src/skippy/tests/profile_residency.cpp        |  232 +++
- .../tests/renamed_multishard_planning.cpp     | 1757 +++++++++++++++++
+ .../tests/renamed_multishard_planning.cpp     | 1712 +++++++++++++++++
  .../tests/residual_checkpoint_regression.h    |   52 +
- src/skippy/tests/runtime_events.cpp           |  701 +++++++
+ src/skippy/tests/runtime_events.cpp           |  690 +++++++
  src/skippy/tests/sampling_history.cpp         |  520 +++++
  src/skippy/tests/stage_plan_header.c          |   10 +
  src/skippy/tests/stage_plan_header.cpp        |   13 +
- src/skippy/tests/stage_slice_plan.cpp         | 1200 +++++++++++
+ src/skippy/tests/stage_slice_plan.cpp         | 1200 ++++++++++++
  tests/CMakeLists.txt                          |   34 +
  tests/test-chat-auto-parser.cpp               |   47 +
  tests/test-chat.cpp                           |  188 +-
@@ -41,7 +41,7 @@ Subject: [PATCH] test(skippy): cover live graph and state contracts
  .../test-skippy-recurrent-state-roundtrip.cpp |  160 ++
  tests/test-skippy-sampling-suppress.cpp       |   90 +
  ...st-skippy-verify-checkpoint-retirement.cpp |   26 +
- 37 files changed, 10329 insertions(+), 30 deletions(-)
+ 37 files changed, 10259 insertions(+), 30 deletions(-)
  create mode 100644 src/skippy/tests/cast_destination_regression.h
  create mode 100644 src/skippy/tests/embedding_input_regression.h
  create mode 100644 src/skippy/tests/graph_build_inputs.cpp
@@ -1286,33 +1286,33 @@ index 0000000000000000000000000000000000000000..4ee862411340737eaf63fe9bbd3e3268
 +    FIXTURES_REQUIRED contract-glm53-synthetic TIMEOUT 900)
 diff --git a/src/skippy/tests/graph_contract_checks.h b/src/skippy/tests/graph_contract_checks.h
 new file mode 100644
-index 0000000000000000000000000000000000000000..69844b1f896bf4b4b40cc5202246f195b5668220
+index 0000000000000000000000000000000000000000..eec32117716b7cce8619dcb1864ebbe9432f6ada
 --- /dev/null
 +++ b/src/skippy/tests/graph_contract_checks.h
-@@ -0,0 +1,138 @@
+@@ -0,0 +1,136 @@
 +#pragma once
 +#include <set>
 +#include <stdexcept>
 +#include "../../vendor/nlohmann/json.hpp"
 +
-+static std::string contract_string(const skippy_stage_plan * plan, skippy_stage_plan_string_ref_v1 ref) {
++static std::string contract_string(const llama_stage_plan * plan, llama_stage_plan_string_ref_v1 ref) {
 +    const char * data = nullptr;
 +    size_t length = 0;
-+    if (skippy_stage_plan_string_v1(plan, ref, &data, &length, nullptr) != SKIPPY_STATUS_OK) {
++    if (llama_stage_plan_string_v1(plan, ref, &data, &length, nullptr, 0) != LLAMA_STAGE_PLAN_OK) {
 +        throw std::runtime_error("invalid contract string reference");
 +    }
 +    return std::string(data, length);
 +}
 +
-+static std::set<std::string> contract_parameters(const skippy_stage_plan * plan) {
-+    skippy_stage_plan_desc_v1 desc{};
-+    if (skippy_stage_plan_describe_v1(plan, &desc, nullptr) != SKIPPY_STATUS_OK) {
++static std::set<std::string> contract_parameters(const llama_stage_plan * plan) {
++    llama_stage_plan_desc_v1 desc{};
++    if (llama_stage_plan_describe_v1(plan, &desc, nullptr, 0) != LLAMA_STAGE_PLAN_OK) {
 +        throw std::runtime_error("invalid plan descriptor");
 +    }
 +    std::set<std::string> result;
 +    for (size_t i = 0; i < desc.resident_tensor_count; ++i) {
-+        skippy_stage_plan_value_desc_v1 value{};
-+        if (skippy_stage_plan_resident_tensor_at_v1(plan, i, &value, nullptr) != SKIPPY_STATUS_OK) {
++        llama_stage_plan_value_desc_v1 value{};
++        if (llama_stage_plan_resident_tensor_at_v1(plan, i, &value, nullptr, 0) != LLAMA_STAGE_PLAN_OK) {
 +            throw std::runtime_error("invalid parameter descriptor");
 +        }
 +        if (!result.insert(contract_string(plan, value.identity) + "=" + contract_string(plan, value.binding)).second) {
@@ -1323,38 +1323,38 @@ index 0000000000000000000000000000000000000000..69844b1f896bf4b4b40cc5202246f195
 +    return result;
 +}
 +
-+static void check_state_ownership(const skippy_stage_plan * plan, bool causal = true) {
-+    skippy_stage_plan_desc_v1 desc{};
-+    if (skippy_stage_plan_describe_v1(plan, &desc, nullptr) != SKIPPY_STATUS_OK) {
++static void check_state_ownership(const llama_stage_plan * plan, bool causal = true) {
++    llama_stage_plan_desc_v1 desc{};
++    if (llama_stage_plan_describe_v1(plan, &desc, nullptr, 0) != LLAMA_STAGE_PLAN_OK) {
 +        throw std::runtime_error("invalid state plan descriptor");
 +    }
 +    for (size_t p = 0; p < desc.profile_count; ++p) {
-+        skippy_stage_plan_profile_desc_v1 profile{};
-+        if (skippy_stage_plan_profile_at_v1(plan, p, &profile, nullptr) != SKIPPY_STATUS_OK) {
++        llama_stage_plan_profile_desc_v1 profile{};
++        if (llama_stage_plan_profile_at_v1(plan, p, &profile, nullptr, 0) != LLAMA_STAGE_PLAN_OK) {
 +            throw std::runtime_error("invalid state profile descriptor");
 +        }
 +        if (causal && profile.state_effect_count == 0) { throw std::runtime_error("causal profile lost all state effects"); }
 +        std::set<std::string> reads, writes;
 +        for (size_t i = 0; i < profile.state_effect_count; ++i) {
-+            skippy_stage_plan_state_desc_v1 state{};
-+            if (skippy_stage_plan_state_at_v1(plan, p, i, &state, nullptr) != SKIPPY_STATUS_OK) {
++            llama_stage_plan_state_desc_v1 state{};
++            if (llama_stage_plan_state_at_v1(plan, p, i, &state, nullptr, 0) != LLAMA_STAGE_PLAN_OK) {
 +                throw std::runtime_error("invalid state descriptor");
 +            }
-+            if (state.residency == SKIPPY_STAGE_PLAN_STATE_LAYER_LOCAL &&
++            if (state.residency == LLAMA_STAGE_PLAN_STATE_LAYER_LOCAL &&
 +                (state.layer < desc.layer_start || state.layer >= desc.layer_end)) {
 +                throw std::runtime_error("stage accesses foreign layer-local state");
 +            }
 +            auto identity = contract_string(plan, state.identity);
 +            if (identity.empty()) { throw std::runtime_error("state identity is empty"); }
-+            (state.access == SKIPPY_STAGE_PLAN_STATE_READ ? reads : writes).insert(identity);
++            (state.access == LLAMA_STAGE_PLAN_STATE_READ ? reads : writes).insert(identity);
 +        }
 +        if (causal && (reads.empty() || writes.empty())) { throw std::runtime_error("causal profile lost state reads or writes"); }
 +    }
 +}
 +
-+static void check_mtp_contract(const skippy_stage_plan * plan, int32_t expected_heads) {
-+    skippy_stage_plan_desc_v1 desc{};
-+    if (skippy_stage_plan_describe_v1(plan, &desc, nullptr) != SKIPPY_STATUS_OK) {
++static void check_mtp_contract(const llama_stage_plan * plan, int32_t expected_heads) {
++    llama_stage_plan_desc_v1 desc{};
++    if (llama_stage_plan_describe_v1(plan, &desc, nullptr, 0) != LLAMA_STAGE_PLAN_OK) {
 +        throw std::runtime_error("invalid MTP plan descriptor");
 +    }
 +    const auto contract = nlohmann::json::parse(contract_string(plan, desc.execution_contract));
@@ -1364,8 +1364,8 @@ index 0000000000000000000000000000000000000000..69844b1f896bf4b4b40cc5202246f195
 +    }
 +    std::set<std::string> residents;
 +    for (size_t i = 0; i < desc.resident_tensor_count; ++i) {
-+        skippy_stage_plan_value_desc_v1 value{};
-+        if (skippy_stage_plan_resident_tensor_at_v1(plan, i, &value, nullptr) != SKIPPY_STATUS_OK) {
++        llama_stage_plan_value_desc_v1 value{};
++        if (llama_stage_plan_resident_tensor_at_v1(plan, i, &value, nullptr, 0) != LLAMA_STAGE_PLAN_OK) {
 +            throw std::runtime_error("invalid MTP resident descriptor");
 +        }
 +        residents.insert(contract_string(plan, value.identity));
@@ -1382,20 +1382,20 @@ index 0000000000000000000000000000000000000000..69844b1f896bf4b4b40cc5202246f195
 +    }
 +}
 +
-+static std::set<std::string> contract_states(const skippy_stage_plan * plan) {
-+    skippy_stage_plan_desc_v1 desc{};
-+    if (skippy_stage_plan_describe_v1(plan, &desc, nullptr) != SKIPPY_STATUS_OK) {
++static std::set<std::string> contract_states(const llama_stage_plan * plan) {
++    llama_stage_plan_desc_v1 desc{};
++    if (llama_stage_plan_describe_v1(plan, &desc, nullptr, 0) != LLAMA_STAGE_PLAN_OK) {
 +        throw std::runtime_error("invalid state plan descriptor");
 +    }
 +    std::set<std::string> result;
 +    for (size_t p = 0; p < desc.profile_count; ++p) {
-+        skippy_stage_plan_profile_desc_v1 profile{};
-+        if (skippy_stage_plan_profile_at_v1(plan, p, &profile, nullptr) != SKIPPY_STATUS_OK) {
++        llama_stage_plan_profile_desc_v1 profile{};
++        if (llama_stage_plan_profile_at_v1(plan, p, &profile, nullptr, 0) != LLAMA_STAGE_PLAN_OK) {
 +            throw std::runtime_error("invalid state profile");
 +        }
 +        for (size_t i = 0; i < profile.state_effect_count; ++i) {
-+            skippy_stage_plan_state_desc_v1 state{};
-+            if (skippy_stage_plan_state_at_v1(plan, p, i, &state, nullptr) != SKIPPY_STATUS_OK) {
++            llama_stage_plan_state_desc_v1 state{};
++            if (llama_stage_plan_state_at_v1(plan, p, i, &state, nullptr, 0) != LLAMA_STAGE_PLAN_OK) {
 +                throw std::runtime_error("invalid state effect");
 +            }
 +            result.insert(contract_string(plan, profile.profile_id) + ":" +
@@ -1405,38 +1405,36 @@ index 0000000000000000000000000000000000000000..69844b1f896bf4b4b40cc5202246f195
 +    return result;
 +}
 +
-+static void check_invalid_contract_requests(skippy_stage_planner * planner,
-+        skippy_stage_planner_config_v1 config, int32_t layers) {
++static void check_invalid_contract_requests(llama_stage_planner * planner,
++        llama_stage_planner_config_v1 config, int32_t layers) {
 +    const int32_t ranges[][2] = {{-1, layers}, {0, layers + 1}, {1, 1}, {2, 1}};
 +    for (const auto & range : ranges) {
-+        skippy_stage_plan * invalid = nullptr;
-+        skippy_error * error = nullptr;
-+        const auto status = skippy_stage_planner_realize_v1(planner, range[0], range[1], &invalid, &error);
-+        const bool rejected = status == SKIPPY_STATUS_INVALID_ARGUMENT && invalid == nullptr;
-+        skippy_stage_plan_free(invalid);
-+        skippy_error_free(error);
++        llama_stage_plan * invalid = nullptr;
++        char err[512] = {0};
++        const auto status = llama_stage_planner_realize_v1(planner, range[0], range[1], &invalid, err, sizeof(err));
++        const bool rejected = status == LLAMA_STAGE_PLAN_INVALID_ARGUMENT && invalid == nullptr;
++        llama_stage_plan_free(invalid);
 +        if (!rejected) { throw std::runtime_error("invalid stage range was admitted"); }
 +    }
-+    skippy_stage_planner_profile_v1 invalid_profile{1, sizeof(invalid_profile), "invalid", 1, 1, 2, 0};
++    llama_stage_planner_profile_v1 invalid_profile{1, sizeof(invalid_profile), "invalid", 1, 1, 2, 0};
 +    config.profiles = &invalid_profile;
 +    config.profile_count = 1;
-+    skippy_stage_planner * invalid = nullptr;
-+    skippy_error * error = nullptr;
-+    const auto status = skippy_stage_planner_create_v1(&config, &invalid, &error);
-+    const bool rejected = status == SKIPPY_STATUS_INVALID_ARGUMENT && invalid == nullptr;
-+    skippy_stage_planner_free(invalid);
-+    skippy_error_free(error);
++    llama_stage_planner * invalid = nullptr;
++    char err[512] = {0};
++    const auto status = llama_stage_planner_create_v1(&config, &invalid, err, sizeof(err));
++    const bool rejected = status == LLAMA_STAGE_PLAN_INVALID_ARGUMENT && invalid == nullptr;
++    llama_stage_planner_free(invalid);
 +    if (!rejected) { throw std::runtime_error("impossible output profile was admitted"); }
 +}
 diff --git a/src/skippy/tests/graph_contract_models.cpp b/src/skippy/tests/graph_contract_models.cpp
 new file mode 100644
-index 0000000000000000000000000000000000000000..5dd31d608d3b35896992a24eabb984893505ddd9
+index 0000000000000000000000000000000000000000..2532317e327162e4e6c5f03a93d035a25a56e3b6
 --- /dev/null
 +++ b/src/skippy/tests/graph_contract_models.cpp
-@@ -0,0 +1,223 @@
+@@ -0,0 +1,212 @@
 +#include "ggml.h"
 +#include "gguf.h"
-+#include "skippy/stage_plan.h"
++#include "llama-stage-plan.h"
 +
 +#include <algorithm>
 +#include <cstdio>
@@ -1472,11 +1470,11 @@ index 0000000000000000000000000000000000000000..5dd31d608d3b35896992a24eabb98489
 +    const int32_t layers = gguf_get_val_u32(metadata.get(), gguf_find_key(metadata.get(), layers_key.c_str())) - mtp_layers;
 +    const std::string mode = argc == 3 ? argv[2] : "causal";
 +    const int32_t shared_tail = mode == "shared-kv-18" ? 18 : mode == "shared-kv-22" ? 22 : layers;
-+    std::vector<skippy_stage_planner_tensor_v1> tensors;
++    std::vector<llama_stage_planner_tensor_v1> tensors;
 +    for (int64_t index = 0; index < gguf_get_n_tensors(metadata.get()); ++index) {
 +        const char * name = gguf_get_tensor_name(metadata.get(), index);
 +        const auto * source = ggml_get_tensor(context.get(), name);
-+        skippy_stage_planner_tensor_v1 tensor{};
++        llama_stage_planner_tensor_v1 tensor{};
 +        tensor.abi_version = 1;
 +        tensor.struct_size = sizeof(tensor);
 +        tensor.tensor_id = name;
@@ -1491,48 +1489,44 @@ index 0000000000000000000000000000000000000000..5dd31d608d3b35896992a24eabb98489
 +    std::sort(tensors.begin(), tensors.end(), [](const auto & left, const auto & right) {
 +        return std::string(left.tensor_id) < std::string(right.tensor_id);
 +    });
-+    const skippy_stage_planner_profile_v1 profiles[] = {
-+        {1, sizeof(skippy_stage_planner_profile_v1), "batched-decode", 2, 2, 2, 0},
-+        {1, sizeof(skippy_stage_planner_profile_v1), "decode", 1, 1, 1, 0},
-+        {1, sizeof(skippy_stage_planner_profile_v1), "prefill", 8, 1, 8, 0},
-+        {1, sizeof(skippy_stage_planner_profile_v1), "prefill-last", 8, 1, 1, 0},
++    const llama_stage_planner_profile_v1 profiles[] = {
++        {1, sizeof(llama_stage_planner_profile_v1), "batched-decode", 2, 2, 2, 0},
++        {1, sizeof(llama_stage_planner_profile_v1), "decode", 1, 1, 1, 0},
++        {1, sizeof(llama_stage_planner_profile_v1), "prefill", 8, 1, 8, 0},
++        {1, sizeof(llama_stage_planner_profile_v1), "prefill-last", 8, 1, 1, 0},
 +    };
 +    const char * paths[] = {argv[1]};
 +    const std::string package_id = "sha256:" + std::string(64, 'a');
-+    skippy_stage_planner_config_v1 config{1, sizeof(config), package_id.c_str(),
++    llama_stage_planner_config_v1 config{1, sizeof(config), package_id.c_str(),
 +        paths, 1, tensors.data(), tensors.size(), profiles, 4, "test.graph", "test.cpu"};
-+    skippy_error * error = nullptr;
-+    skippy_stage_planner * planner = nullptr;
-+    auto status = skippy_stage_planner_create_v1(&config, &planner, &error);
-+    std::unique_ptr<skippy_stage_planner, decltype(&skippy_stage_planner_free)> owner(planner, skippy_stage_planner_free);
-+    if (status != SKIPPY_STATUS_OK) {
-+        std::fprintf(stderr, "planner creation failed: %s\n", error ? error->message : "unknown");
-+        skippy_error_free(error);
++    char err[1024] = {0};
++    llama_stage_planner * planner = nullptr;
++    auto status = llama_stage_planner_create_v1(&config, &planner, err, sizeof(err));
++    std::unique_ptr<llama_stage_planner, decltype(&llama_stage_planner_free)> owner(planner, llama_stage_planner_free);
++    if (status != LLAMA_STAGE_PLAN_OK) {
++        std::fprintf(stderr, "planner creation failed: %s\n", err[0] ? err : "unknown");
 +        return 1;
 +    }
 +    check_invalid_contract_requests(planner, config, layers);
 +    if (mode == "encoder-decoder-rejection") {
 +        for (int32_t start = 0; start < layers; ++start) {
-+            skippy_stage_plan * rejected = nullptr;
-+            status = skippy_stage_planner_realize_v1(planner, start, layers, &rejected, &error);
-+            if (status != SKIPPY_STATUS_UNSUPPORTED || rejected != nullptr || error == nullptr ||
-+                    std::string(error->message) != "stage planner does not support encoder-decoder cross-attention") {
-+                skippy_stage_plan_free(rejected);
-+                skippy_error_free(error);
++            llama_stage_plan * rejected = nullptr;
++            err[0] = '\0';
++            status = llama_stage_planner_realize_v1(planner, start, layers, &rejected, err, sizeof(err));
++            if (status != LLAMA_STAGE_PLAN_UNSUPPORTED || rejected != nullptr ||
++                    std::string(err) != "stage planner does not support encoder-decoder cross-attention") {
++                llama_stage_plan_free(rejected);
 +                throw std::runtime_error("encoder-decoder staging must reject before graph construction");
 +            }
-+            skippy_error_free(error);
-+            error = nullptr;
 +        }
 +        return 0;
 +    }
-+    skippy_stage_plan * whole_raw = nullptr;
-+    if (skippy_stage_planner_realize_v1(planner, 0, layers, &whole_raw, &error) != SKIPPY_STATUS_OK) {
-+        std::fprintf(stderr, "whole-model plan failed: %s\n", error ? error->message : "unknown");
-+        skippy_error_free(error);
++    llama_stage_plan * whole_raw = nullptr;
++    if (llama_stage_planner_realize_v1(planner, 0, layers, &whole_raw, err, sizeof(err)) != LLAMA_STAGE_PLAN_OK) {
++        std::fprintf(stderr, "whole-model plan failed: %s\n", err[0] ? err : "unknown");
 +        return 1;
 +    }
-+    std::unique_ptr<skippy_stage_plan, decltype(&skippy_stage_plan_free)> whole(whole_raw, skippy_stage_plan_free);
++    std::unique_ptr<llama_stage_plan, decltype(&llama_stage_plan_free)> whole(whole_raw, llama_stage_plan_free);
 +    const auto all_parameters = contract_parameters(whole.get());
 +    const auto all_states = contract_states(whole.get());
 +    if (mode == "stateless" && !all_states.empty()) {
@@ -1549,30 +1543,30 @@ index 0000000000000000000000000000000000000000..5dd31d608d3b35896992a24eabb98489
 +    for (const auto & cuts : chains) {
 +        const bool forbidden_cut = std::any_of(cuts.begin() + 1, cuts.end() - 1,
 +                [shared_tail](int32_t cut) { return cut > shared_tail; });
-+        std::vector<std::unique_ptr<skippy_stage_plan, decltype(&skippy_stage_plan_free)>> owned;
-+        std::vector<const skippy_stage_plan *> chain;
++        std::vector<std::unique_ptr<llama_stage_plan, decltype(&llama_stage_plan_free)>> owned;
++        std::vector<const llama_stage_plan *> chain;
 +        std::set<std::string> resident_union, state_union;
 +        for (size_t i = 1; i < cuts.size(); ++i) {
-+            skippy_stage_plan * plan = nullptr;
-+            status = skippy_stage_planner_realize_v1(planner, cuts[i-1], cuts[i], &plan, &error);
-+            owned.emplace_back(plan, skippy_stage_plan_free);
-+            if (status != SKIPPY_STATUS_OK) { break; }
-+            skippy_stage_plan_desc_v1 descriptor{};
-+            status = skippy_stage_plan_describe_v1(plan, &descriptor, &error);
-+            if (status != SKIPPY_STATUS_OK) { break; }
++            llama_stage_plan * plan = nullptr;
++            err[0] = '\0';
++            status = llama_stage_planner_realize_v1(planner, cuts[i-1], cuts[i], &plan, err, sizeof(err));
++            owned.emplace_back(plan, llama_stage_plan_free);
++            if (status != LLAMA_STAGE_PLAN_OK) { break; }
++            llama_stage_plan_desc_v1 descriptor{};
++            status = llama_stage_plan_describe_v1(plan, &descriptor, err, sizeof(err));
++            if (status != LLAMA_STAGE_PLAN_OK) { break; }
 +            if (descriptor.profile_count != (mode == "causal-tokens" ? 4u : 8u)) {
 +                std::fprintf(stderr, "expected token and embedding decode/prefill profiles, got %zu\n", size_t(descriptor.profile_count));
 +                return 1;
 +            }
 +            std::vector<std::string> names;
 +            for (size_t profile_index = 0; profile_index < descriptor.profile_count; ++profile_index) {
-+                skippy_stage_plan_profile_desc_v1 profile{};
++                llama_stage_plan_profile_desc_v1 profile{};
 +                const char * name = nullptr;
 +                size_t length = 0;
-+                if (skippy_stage_plan_profile_at_v1(plan, profile_index, &profile, &error) != SKIPPY_STATUS_OK ||
-+                    skippy_stage_plan_string_v1(plan, profile.profile_id, &name, &length, &error) != SKIPPY_STATUS_OK) {
++                if (llama_stage_plan_profile_at_v1(plan, profile_index, &profile, err, sizeof(err)) != LLAMA_STAGE_PLAN_OK ||
++                    llama_stage_plan_string_v1(plan, profile.profile_id, &name, &length, err, sizeof(err)) != LLAMA_STAGE_PLAN_OK) {
 +                    std::fprintf(stderr, "cannot inspect planned profile\n");
-+                    skippy_error_free(error);
 +                    return 1;
 +                }
 +                names.emplace_back(name, length);
@@ -1596,22 +1590,18 @@ index 0000000000000000000000000000000000000000..5dd31d608d3b35896992a24eabb98489
 +            chain.push_back(plan);
 +        }
 +        if (forbidden_cut) {
-+            if (status != SKIPPY_STATUS_UNSUPPORTED || !error ||
-+                std::string(error->message).find("owned outside the requested slice") == std::string::npos) {
++            if (status != LLAMA_STAGE_PLAN_UNSUPPORTED ||
++                std::string(err).find("owned outside the requested slice") == std::string::npos) {
 +                std::fprintf(stderr, "shared-KV cut must reject foreign state ownership\n");
-+                skippy_error_free(error);
 +                return 1;
 +            }
-+            skippy_error_free(error);
-+            error = nullptr;
 +            continue;
 +        }
-+        if (status == SKIPPY_STATUS_OK) {
-+            status = skippy_stage_plan_validate_chain_v1(chain.data(), chain.size(), &error);
++        if (status == LLAMA_STAGE_PLAN_OK) {
++            status = llama_stage_plan_validate_chain_v1(chain.data(), chain.size(), err, sizeof(err));
 +        }
-+        if (status != SKIPPY_STATUS_OK) {
-+            std::fprintf(stderr, "%s split %d: %s\n", arch, cuts[1], error ? error->message : "unknown");
-+            skippy_error_free(error);
++        if (status != LLAMA_STAGE_PLAN_OK) {
++            std::fprintf(stderr, "%s split %d: %s\n", arch, cuts[1], err[0] ? err : "unknown");
 +            return 1;
 +        }
 +        if (state_union != all_states) {
@@ -1623,29 +1613,26 @@ index 0000000000000000000000000000000000000000..5dd31d608d3b35896992a24eabb98489
 +        }
 +        // A missing middle stage must not be accepted as a complete contract.
 +        if (chain.size() == 3) {
-+            const skippy_stage_plan * gap[] = {chain.front(), chain.back()};
-+            if (skippy_stage_plan_validate_chain_v1(gap, 2, &error) == SKIPPY_STATUS_OK) {
++            const llama_stage_plan * gap[] = {chain.front(), chain.back()};
++            if (llama_stage_plan_validate_chain_v1(gap, 2, err, sizeof(err)) == LLAMA_STAGE_PLAN_OK) {
 +                std::fprintf(stderr, "accepted a chain with a missing stage\n");
 +                return 1;
 +            }
-+            skippy_error_free(error);
-+            error = nullptr;
 +        }
 +    }
 +    config.backend_id = "test.other-backend";
-+    skippy_stage_planner * other_raw = nullptr;
-+    if (skippy_stage_planner_create_v1(&config, &other_raw, &error) != SKIPPY_STATUS_OK) { return 1; }
-+    std::unique_ptr<skippy_stage_planner, decltype(&skippy_stage_planner_free)> other(other_raw, skippy_stage_planner_free);
-+    skippy_stage_plan * left_raw = nullptr, * right_raw = nullptr;
-+    if (skippy_stage_planner_realize_v1(planner, 0, layers / 2, &left_raw, &error) != SKIPPY_STATUS_OK ||
-+        skippy_stage_planner_realize_v1(other.get(), layers / 2, layers, &right_raw, &error) != SKIPPY_STATUS_OK) { return 1; }
-+    std::unique_ptr<skippy_stage_plan, decltype(&skippy_stage_plan_free)> left(left_raw, skippy_stage_plan_free), right(right_raw, skippy_stage_plan_free);
-+    const skippy_stage_plan * incompatible[] = {left.get(), right.get()};
-+    if (skippy_stage_plan_validate_chain_v1(incompatible, 2, &error) == SKIPPY_STATUS_OK) {
++    llama_stage_planner * other_raw = nullptr;
++    if (llama_stage_planner_create_v1(&config, &other_raw, err, sizeof(err)) != LLAMA_STAGE_PLAN_OK) { return 1; }
++    std::unique_ptr<llama_stage_planner, decltype(&llama_stage_planner_free)> other(other_raw, llama_stage_planner_free);
++    llama_stage_plan * left_raw = nullptr, * right_raw = nullptr;
++    if (llama_stage_planner_realize_v1(planner, 0, layers / 2, &left_raw, err, sizeof(err)) != LLAMA_STAGE_PLAN_OK ||
++        llama_stage_planner_realize_v1(other.get(), layers / 2, layers, &right_raw, err, sizeof(err)) != LLAMA_STAGE_PLAN_OK) { return 1; }
++    std::unique_ptr<llama_stage_plan, decltype(&llama_stage_plan_free)> left(left_raw, llama_stage_plan_free), right(right_raw, llama_stage_plan_free);
++    const llama_stage_plan * incompatible[] = {left.get(), right.get()};
++    if (llama_stage_plan_validate_chain_v1(incompatible, 2, err, sizeof(err)) == LLAMA_STAGE_PLAN_OK) {
 +        std::fprintf(stderr, "accepted incompatible backend contracts\n");
 +        return 1;
 +    }
-+    skippy_error_free(error);
 +    return 0;
 +}
 +
@@ -1743,15 +1730,15 @@ index 0000000000000000000000000000000000000000..cfc17776b8f58f26654a160d4ee75deb
 +}
 diff --git a/src/skippy/tests/input_capabilities.cpp b/src/skippy/tests/input_capabilities.cpp
 new file mode 100644
-index 0000000000000000000000000000000000000000..e4902c3d26ef99e1618630726bfc4132470ec7fa
+index 0000000000000000000000000000000000000000..94c8f6d7a90ed8fd35742a53d43f1b910a3c53ad
 --- /dev/null
 +++ b/src/skippy/tests/input_capabilities.cpp
-@@ -0,0 +1,80 @@
+@@ -0,0 +1,79 @@
 +#include "ggml.h"
 +#include "log_gate.h"
 +static const skippy::log_gate::installer skippy_log_gate_installer{};
 +#include "gguf.h"
-+#include "skippy/stage_plan.h"
++#include "llama-stage-plan.h"
 +
 +#include <algorithm>
 +#include <cstdio>
@@ -1778,11 +1765,11 @@ index 0000000000000000000000000000000000000000..e4902c3d26ef99e1618630726bfc4132
 +    const auto * arch = gguf_get_val_str(metadata.get(), gguf_find_key(metadata.get(), "general.architecture"));
 +    const std::string layers_key = std::string(arch) + ".block_count";
 +    const int32_t layers = gguf_get_val_u32(metadata.get(), gguf_find_key(metadata.get(), layers_key.c_str()));
-+    std::vector<skippy_stage_planner_tensor_v1> tensors;
++    std::vector<llama_stage_planner_tensor_v1> tensors;
 +    for (int64_t index = 0; index < gguf_get_n_tensors(metadata.get()); ++index) {
 +        const char * name = gguf_get_tensor_name(metadata.get(), index);
 +        const auto * source = ggml_get_tensor(context.get(), name);
-+        skippy_stage_planner_tensor_v1 tensor{};
++        llama_stage_planner_tensor_v1 tensor{};
 +        tensor.abi_version = 1;
 +        tensor.struct_size = sizeof(tensor);
 +        tensor.tensor_id = name;
@@ -1797,27 +1784,26 @@ index 0000000000000000000000000000000000000000..e4902c3d26ef99e1618630726bfc4132
 +    std::sort(tensors.begin(), tensors.end(), [](const auto & left, const auto & right) {
 +        return std::string(left.tensor_id) < std::string(right.tensor_id);
 +    });
-+    const skippy_stage_planner_profile_v1 profile{1, sizeof(profile), "prefill", 8, 1, 8, 0};
++    const llama_stage_planner_profile_v1 profile{1, sizeof(profile), "prefill", 8, 1, 8, 0};
 +    const char * paths[] = {argv[1]};
 +    const std::string package_id = "sha256:" + std::string(64, 'a');
-+    skippy_stage_planner_config_v1 config{1, sizeof(config), package_id.c_str(),
++    llama_stage_planner_config_v1 config{1, sizeof(config), package_id.c_str(),
 +        paths, 1, tensors.data(), tensors.size(), &profile, 1, "test.graph", "test.cpu"};
-+    skippy_error * error = nullptr;
-+    skippy_stage_planner * planner = nullptr;
-+    auto status = skippy_stage_planner_create_v1(&config, &planner, &error);
-+    std::unique_ptr<skippy_stage_planner, decltype(&skippy_stage_planner_free)> owner(planner, skippy_stage_planner_free);
-+    skippy_stage_plan * plan = nullptr;
-+    if (status == SKIPPY_STATUS_OK) {
-+        status = skippy_stage_planner_realize_v1(planner, 0, layers, &plan, &error);
++    char err[1024] = {0};
++    llama_stage_planner * planner = nullptr;
++    auto status = llama_stage_planner_create_v1(&config, &planner, err, sizeof(err));
++    std::unique_ptr<llama_stage_planner, decltype(&llama_stage_planner_free)> owner(planner, llama_stage_planner_free);
++    llama_stage_plan * plan = nullptr;
++    if (status == LLAMA_STAGE_PLAN_OK) {
++        status = llama_stage_planner_realize_v1(planner, 0, layers, &plan, err, sizeof(err));
 +    }
-+    std::unique_ptr<skippy_stage_plan, decltype(&skippy_stage_plan_free)> plan_owner(plan, skippy_stage_plan_free);
-+    skippy_stage_plan_desc_v1 descriptor{};
-+    if (status == SKIPPY_STATUS_OK) {
-+        status = skippy_stage_plan_describe_v1(plan, &descriptor, &error);
++    std::unique_ptr<llama_stage_plan, decltype(&llama_stage_plan_free)> plan_owner(plan, llama_stage_plan_free);
++    llama_stage_plan_desc_v1 descriptor{};
++    if (status == LLAMA_STAGE_PLAN_OK) {
++        status = llama_stage_plan_describe_v1(plan, &descriptor, err, sizeof(err));
 +    }
-+    if (status != SKIPPY_STATUS_OK) {
-+        std::fprintf(stderr, "planning failed: %s\n", error ? error->message : "unknown");
-+        skippy_error_free(error);
++    if (status != LLAMA_STAGE_PLAN_OK) {
++        std::fprintf(stderr, "planning failed: %s\n", err[0] ? err : "unknown");
 +        return 1;
 +    }
 +    const size_t expected = std::strtoul(argv[2], nullptr, 10);
@@ -3373,11 +3359,12 @@ index 0000000000000000000000000000000000000000..7470f33093c372d6ba12826d1f45500d
 +}
 diff --git a/src/skippy/tests/profile_residency.cpp b/src/skippy/tests/profile_residency.cpp
 new file mode 100644
-index 0000000000000000000000000000000000000000..c63f518c6628b7258babf9b077ec36da71367e3a
+index 0000000000000000000000000000000000000000..bff37fbebbe4ce503cd79fecb52de0ae9b898116
 --- /dev/null
 +++ b/src/skippy/tests/profile_residency.cpp
 @@ -0,0 +1,232 @@
 +#include "skippy.h"
++#include "llama-stage-plan.h"
 +#include "log_gate.h"
 +static const skippy::log_gate::installer skippy_log_gate_installer{};
 +#include "skippy/runtime_types.h"
@@ -3398,12 +3385,10 @@ index 0000000000000000000000000000000000000000..c63f518c6628b7258babf9b077ec36da
 +#include <string>
 +#include <vector>
 +
-+static std::string read_string(skippy_stage_plan * plan, skippy_stage_plan_string_ref_v1 ref) {
++static std::string read_string(llama_stage_plan * plan, llama_stage_plan_string_ref_v1 ref) {
 +    const char * value = nullptr;
 +    size_t size = 0;
-+    skippy_error * error = nullptr;
-+    if (skippy_stage_plan_string_v1(plan, ref, &value, &size, &error) != SKIPPY_STATUS_OK) {
-+        skippy_error_free(error);
++    if (llama_stage_plan_string_v1(plan, ref, &value, &size, nullptr, 0) != LLAMA_STAGE_PLAN_OK) {
 +        return {};
 +    }
 +    return std::string(value, size);
@@ -3422,11 +3407,11 @@ index 0000000000000000000000000000000000000000..c63f518c6628b7258babf9b077ec36da
 +    std::unique_ptr<gguf_context, decltype(&gguf_free)> metadata(gguf_init_from_file(path, inspect), gguf_free);
 +    std::unique_ptr<ggml_context, decltype(&ggml_free)> tensors_owner(tensor_context, ggml_free);
 +    if (!metadata || !tensor_context) return 1;
-+    std::vector<skippy_stage_planner_tensor_v1> tensors;
++    std::vector<llama_stage_planner_tensor_v1> tensors;
 +    for (int64_t index = 0; index < gguf_get_n_tensors(metadata.get()); ++index) {
 +        const char * name = gguf_get_tensor_name(metadata.get(), index);
 +        const auto * tensor = ggml_get_tensor(tensor_context, name);
-+        skippy_stage_planner_tensor_v1 descriptor{};
++        llama_stage_planner_tensor_v1 descriptor{};
 +        descriptor.abi_version = 1;
 +        descriptor.struct_size = sizeof(descriptor);
 +        descriptor.tensor_id = name;
@@ -3452,37 +3437,38 @@ index 0000000000000000000000000000000000000000..c63f518c6628b7258babf9b077ec36da
 +    const int32_t layer_count = llama_model_n_layer(model.get());
 +    model.reset();
 +    const uint32_t prefill_capacity = 8;
-+    const skippy_stage_planner_profile_v1 profiles[] = {
-+        {1, sizeof(skippy_stage_planner_profile_v1), "decode", 1, 1, 1, 0},
-+        {1, sizeof(skippy_stage_planner_profile_v1), "prefill", prefill_capacity, 1, prefill_capacity, 0},
++    const llama_stage_planner_profile_v1 profiles[] = {
++        {1, sizeof(llama_stage_planner_profile_v1), "decode", 1, 1, 1, 0},
++        {1, sizeof(llama_stage_planner_profile_v1), "prefill", prefill_capacity, 1, prefill_capacity, 0},
 +    };
 +    const std::string package_id = "sha256:" + std::string(64, 'a');
-+    const skippy_stage_planner_config_v1 pc = {1, sizeof(skippy_stage_planner_config_v1),
++    const llama_stage_planner_config_v1 pc = {1, sizeof(llama_stage_planner_config_v1),
 +        package_id.c_str(), &path, 1, tensors.data(), tensors.size(), profiles, 2, "test", "cpu"};
-+    skippy_error * error = nullptr;
-+    skippy_stage_planner * planner_raw = nullptr;
-+    if (skippy_stage_planner_create_v1(&pc, &planner_raw, &error) != SKIPPY_STATUS_OK) {
-+        fprintf(stderr, "planner: %s\n", error ? error->message : "unknown"); return 3;
++    char plan_err[1024] = {0};
++    llama_stage_planner * planner_raw = nullptr;
++    if (llama_stage_planner_create_v1(&pc, &planner_raw, plan_err, sizeof(plan_err)) != LLAMA_STAGE_PLAN_OK) {
++        fprintf(stderr, "planner: %s\n", plan_err[0] ? plan_err : "unknown"); return 3;
 +    }
-+    std::unique_ptr<skippy_stage_planner, decltype(&skippy_stage_planner_free)> planner(planner_raw, skippy_stage_planner_free);
-+    skippy_stage_plan * plan_raw = nullptr;
-+    if (skippy_stage_planner_realize_v1(planner.get(), 0, layer_count, &plan_raw, &error) != SKIPPY_STATUS_OK) {
-+        fprintf(stderr, "plan: %s\n", error ? error->message : "unknown"); return 4;
++    std::unique_ptr<llama_stage_planner, decltype(&llama_stage_planner_free)> planner(planner_raw, llama_stage_planner_free);
++    llama_stage_plan * plan_raw = nullptr;
++    if (llama_stage_planner_realize_v1(planner.get(), 0, layer_count, &plan_raw, plan_err, sizeof(plan_err)) != LLAMA_STAGE_PLAN_OK) {
++        fprintf(stderr, "plan: %s\n", plan_err[0] ? plan_err : "unknown"); return 4;
 +    }
-+    std::unique_ptr<skippy_stage_plan, decltype(&skippy_stage_plan_free)> plan(plan_raw, skippy_stage_plan_free);
-+    skippy_stage_plan_desc_v1 descriptor{};
-+    if (skippy_stage_plan_describe_v1(plan.get(), &descriptor, &error) != SKIPPY_STATUS_OK) return 5;
++    std::unique_ptr<llama_stage_plan, decltype(&llama_stage_plan_free)> plan(plan_raw, llama_stage_plan_free);
++    llama_stage_plan_desc_v1 descriptor{};
++    if (llama_stage_plan_describe_v1(plan.get(), &descriptor, plan_err, sizeof(plan_err)) != LLAMA_STAGE_PLAN_OK) return 5;
 +    std::string contract = read_string(plan.get(), descriptor.execution_contract);
 +    std::vector<std::string> residents;
 +    for (size_t index = 0; index < descriptor.resident_tensor_count; ++index) {
-+        skippy_stage_plan_value_desc_v1 resident{};
-+        if (skippy_stage_plan_resident_tensor_at_v1(plan.get(), index, &resident, &error) != SKIPPY_STATUS_OK) return 6;
++        llama_stage_plan_value_desc_v1 resident{};
++        if (llama_stage_plan_resident_tensor_at_v1(plan.get(), index, &resident, plan_err, sizeof(plan_err)) != LLAMA_STAGE_PLAN_OK) return 6;
 +        residents.push_back(read_string(plan.get(), resident.identity));
 +    }
 +    std::vector<const char *> names;
 +    for (const auto & name : residents) names.push_back(name.c_str());
 +    // The runtime must own the contract after planner destruction.
 +    plan.reset(); planner.reset();
++    skippy_error * error = nullptr;
 +    skippy_runtime_config config = skippy_runtime_config_default();
 +    config.layer_start = 0;
 +    config.layer_end = layer_count;
@@ -3611,10 +3597,10 @@ index 0000000000000000000000000000000000000000..c63f518c6628b7258babf9b077ec36da
 +}
 diff --git a/src/skippy/tests/renamed_multishard_planning.cpp b/src/skippy/tests/renamed_multishard_planning.cpp
 new file mode 100644
-index 0000000000000000000000000000000000000000..75ddfea4a8169a5681a622227d12e35e286e9edd
+index 0000000000000000000000000000000000000000..90ef1dfbfdfeba00b450b34d1eb7c919e682f082
 --- /dev/null
 +++ b/src/skippy/tests/renamed_multishard_planning.cpp
-@@ -0,0 +1,1757 @@
+@@ -0,0 +1,1712 @@
 +#include "embedding_input_regression.h"
 +#include "log_gate.h"
 +static const skippy::log_gate::installer skippy_log_gate_installer{};
@@ -3640,7 +3626,7 @@ index 0000000000000000000000000000000000000000..75ddfea4a8169a5681a622227d12e35e
 +#include "skippy/package_tensor_binding.h"
 +#include "skippy/runtime.h"
 +#include "skippy/runtime_types.h"
-+#include "skippy/stage_plan.h"
++#include "llama-stage-plan.h"
 +#include "skippy/stage_slice_plan.h"
 +
 +#include <algorithm>
@@ -4561,12 +4547,10 @@ index 0000000000000000000000000000000000000000..75ddfea4a8169a5681a622227d12e35e
 +    return false;
 +}
 +
-+std::string plan_string(const skippy_stage_plan * plan, skippy_stage_plan_string_ref_v1 reference) {
++std::string plan_string(const llama_stage_plan * plan, llama_stage_plan_string_ref_v1 reference) {
 +    const char * data = nullptr;
 +    size_t length = 0;
-+    skippy_error * error = nullptr;
-+    if (skippy_stage_plan_string_v1(plan, reference, &data, &length, &error) != SKIPPY_STATUS_OK) {
-+        skippy_error_free(error);
++    if (llama_stage_plan_string_v1(plan, reference, &data, &length, nullptr, 0) != LLAMA_STAGE_PLAN_OK) {
 +        return {};
 +    }
 +    return std::string(data, length);
@@ -4596,9 +4580,9 @@ index 0000000000000000000000000000000000000000..75ddfea4a8169a5681a622227d12e35e
 +    for (const auto & path : paths) {
 +        shard_paths.push_back(path.c_str());
 +    }
-+    std::vector<skippy_stage_planner_tensor_v1> tensors;
++    std::vector<llama_stage_planner_tensor_v1> tensors;
 +    for (const auto & source : inventory.tensors) {
-+        skippy_stage_planner_tensor_v1 tensor{};
++        llama_stage_planner_tensor_v1 tensor{};
 +        tensor.abi_version = 1;
 +        tensor.struct_size = sizeof(tensor);
 +        tensor.tensor_id = source.tensor_id.c_str();
@@ -4611,133 +4595,121 @@ index 0000000000000000000000000000000000000000..75ddfea4a8169a5681a622227d12e35e
 +        tensor.stored_length = source.stored_length;
 +        tensors.push_back(tensor);
 +    }
-+    const std::vector<skippy_stage_planner_profile_v1> profiles = {
-+        {1, sizeof(skippy_stage_planner_profile_v1), "batched", 8, 2, 8, 0},
-+        {1, sizeof(skippy_stage_planner_profile_v1), "decode", 1, 1, 1, 0},
-+        {1, sizeof(skippy_stage_planner_profile_v1), "prefill", 8, 1, 8, 0},
++    const std::vector<llama_stage_planner_profile_v1> profiles = {
++        {1, sizeof(llama_stage_planner_profile_v1), "batched", 8, 2, 8, 0},
++        {1, sizeof(llama_stage_planner_profile_v1), "decode", 1, 1, 1, 0},
++        {1, sizeof(llama_stage_planner_profile_v1), "prefill", 8, 1, 8, 0},
 +    };
 +    const std::string package_id = "sha256:" + std::string(64, 'a');
 +    const std::string graph_configuration_id = "skippy.test.graph.v1";
 +    const std::string backend_id = "skippy.test.backend";
-+    skippy_stage_planner_config_v1 config = {1, sizeof(skippy_stage_planner_config_v1),
++    llama_stage_planner_config_v1 config = {1, sizeof(llama_stage_planner_config_v1),
 +        package_id.c_str(), shard_paths.data(), shard_paths.size(), tensors.data(), tensors.size(),
 +        profiles.data(), profiles.size(), graph_configuration_id.c_str(), backend_id.c_str()};
-+    skippy_error * error = nullptr;
-+    skippy_stage_planner * planner = nullptr;
-+    if (skippy_stage_planner_create_v1(&config, &planner, &error) != SKIPPY_STATUS_OK || planner == nullptr) {
-+        std::fprintf(stderr, "public stage planner creation failed: %s\n", error == nullptr ? "" : error->message);
-+        skippy_error_free(error);
++    char err[1024] = {0};
++    llama_stage_planner * planner = nullptr;
++    if (llama_stage_planner_create_v1(&config, &planner, err, sizeof(err)) != LLAMA_STAGE_PLAN_OK || planner == nullptr) {
++        std::fprintf(stderr, "public stage planner creation failed: %s\n", err);
 +        return false;
 +    }
-+    std::unique_ptr<skippy_stage_planner, decltype(&skippy_stage_planner_free)> planner_owner(
-+            planner, skippy_stage_planner_free);
-+    skippy_stage_plan * source = nullptr;
-+    skippy_stage_plan * final = nullptr;
++    std::unique_ptr<llama_stage_planner, decltype(&llama_stage_planner_free)> planner_owner(
++            planner, llama_stage_planner_free);
++    llama_stage_plan * source = nullptr;
++    llama_stage_plan * final = nullptr;
 +    for (int32_t cut = 1; cut < layer_count; ++cut) {
-+        skippy_stage_plan * cut_source = nullptr;
-+        skippy_stage_plan * cut_final = nullptr;
-+        if (skippy_stage_planner_realize_v1(planner, 0, cut, &cut_source, &error) != SKIPPY_STATUS_OK ||
-+                skippy_stage_planner_realize_v1(planner, cut, layer_count, &cut_final, &error) != SKIPPY_STATUS_OK) {
-+            std::fprintf(stderr, "public stage realization failed at cut %d: %s\n",
-+                    cut, error == nullptr ? "" : error->message);
-+            skippy_error_free(error);
-+            skippy_stage_plan_free(cut_source);
-+            skippy_stage_plan_free(cut_final);
++        llama_stage_plan * cut_source = nullptr;
++        llama_stage_plan * cut_final = nullptr;
++        if (llama_stage_planner_realize_v1(planner, 0, cut, &cut_source, err, sizeof(err)) != LLAMA_STAGE_PLAN_OK ||
++                llama_stage_planner_realize_v1(planner, cut, layer_count, &cut_final, err, sizeof(err)) != LLAMA_STAGE_PLAN_OK) {
++            std::fprintf(stderr, "public stage realization failed at cut %d: %s\n", cut, err);
++            llama_stage_plan_free(cut_source);
++            llama_stage_plan_free(cut_final);
 +            return false;
 +        }
-+        const skippy_stage_plan * cut_chain[] = {cut_source, cut_final};
-+        if (skippy_stage_plan_validate_chain_v1(cut_chain, 2, &error) != SKIPPY_STATUS_OK) {
-+            std::fprintf(stderr, "public stage chain failed at cut %d: %s\n",
-+                    cut, error == nullptr ? "" : error->message);
-+            skippy_error_free(error);
-+            skippy_stage_plan_free(cut_source);
-+            skippy_stage_plan_free(cut_final);
++        const llama_stage_plan * cut_chain[] = {cut_source, cut_final};
++        if (llama_stage_plan_validate_chain_v1(cut_chain, 2, err, sizeof(err)) != LLAMA_STAGE_PLAN_OK) {
++            std::fprintf(stderr, "public stage chain failed at cut %d: %s\n", cut, err);
++            llama_stage_plan_free(cut_source);
++            llama_stage_plan_free(cut_final);
 +            return false;
 +        }
 +        if (cut == 1) {
 +            source = cut_source;
 +            final = cut_final;
 +        } else {
-+            skippy_stage_plan_free(cut_source);
-+            skippy_stage_plan_free(cut_final);
++            llama_stage_plan_free(cut_source);
++            llama_stage_plan_free(cut_final);
 +        }
 +    }
 +    if (layer_count >= 3) {
-+        skippy_stage_plan * three_source = nullptr;
-+        skippy_stage_plan * three_middle = nullptr;
-+        skippy_stage_plan * three_final = nullptr;
-+        if (skippy_stage_planner_realize_v1(planner, 0, 1, &three_source, &error) != SKIPPY_STATUS_OK ||
-+                skippy_stage_planner_realize_v1(planner, 1, 2, &three_middle, &error) != SKIPPY_STATUS_OK ||
-+                skippy_stage_planner_realize_v1(planner, 2, layer_count, &three_final, &error) != SKIPPY_STATUS_OK) {
-+            std::fprintf(stderr, "public three-stage realization failed: %s\n",
-+                    error == nullptr ? "" : error->message);
-+            skippy_error_free(error);
-+            skippy_stage_plan_free(three_source);
-+            skippy_stage_plan_free(three_middle);
-+            skippy_stage_plan_free(three_final);
++        llama_stage_plan * three_source = nullptr;
++        llama_stage_plan * three_middle = nullptr;
++        llama_stage_plan * three_final = nullptr;
++        if (llama_stage_planner_realize_v1(planner, 0, 1, &three_source, err, sizeof(err)) != LLAMA_STAGE_PLAN_OK ||
++                llama_stage_planner_realize_v1(planner, 1, 2, &three_middle, err, sizeof(err)) != LLAMA_STAGE_PLAN_OK ||
++                llama_stage_planner_realize_v1(planner, 2, layer_count, &three_final, err, sizeof(err)) != LLAMA_STAGE_PLAN_OK) {
++            std::fprintf(stderr, "public three-stage realization failed: %s\n", err);
++            llama_stage_plan_free(three_source);
++            llama_stage_plan_free(three_middle);
++            llama_stage_plan_free(three_final);
 +            return false;
 +        }
-+        const skippy_stage_plan * three_chain[] = {three_source, three_middle, three_final};
-+        const skippy_status three_status = skippy_stage_plan_validate_chain_v1(three_chain, 3, &error);
-+        skippy_stage_plan_free(three_source);
-+        skippy_stage_plan_free(three_middle);
-+        skippy_stage_plan_free(three_final);
-+        if (three_status != SKIPPY_STATUS_OK) {
-+            std::fprintf(stderr, "public three-stage chain failed: %s\n",
-+                    error == nullptr ? "" : error->message);
-+            skippy_error_free(error);
++        const llama_stage_plan * three_chain[] = {three_source, three_middle, three_final};
++        const enum llama_stage_plan_status three_status =
++                llama_stage_plan_validate_chain_v1(three_chain, 3, err, sizeof(err));
++        llama_stage_plan_free(three_source);
++        llama_stage_plan_free(three_middle);
++        llama_stage_plan_free(three_final);
++        if (three_status != LLAMA_STAGE_PLAN_OK) {
++            std::fprintf(stderr, "public three-stage chain failed: %s\n", err);
 +            return false;
 +        }
 +    }
-+    std::unique_ptr<skippy_stage_plan, decltype(&skippy_stage_plan_free)> source_owner(source, skippy_stage_plan_free);
-+    std::unique_ptr<skippy_stage_plan, decltype(&skippy_stage_plan_free)> final_owner(final, skippy_stage_plan_free);
-+    const skippy_stage_plan * chain[] = {source, final};
-+    if (skippy_stage_plan_validate_chain_v1(chain, 2, &error) != SKIPPY_STATUS_OK) {
-+        std::fprintf(stderr, "public stage chain failed: %s\n", error == nullptr ? "" : error->message);
-+        skippy_error_free(error);
++    std::unique_ptr<llama_stage_plan, decltype(&llama_stage_plan_free)> source_owner(source, llama_stage_plan_free);
++    std::unique_ptr<llama_stage_plan, decltype(&llama_stage_plan_free)> final_owner(final, llama_stage_plan_free);
++    const llama_stage_plan * chain[] = {source, final};
++    if (llama_stage_plan_validate_chain_v1(chain, 2, err, sizeof(err)) != LLAMA_STAGE_PLAN_OK) {
++        std::fprintf(stderr, "public stage chain failed: %s\n", err);
 +        return false;
 +    }
-+    skippy_stage_plan_desc_v1 descriptor{};
-+    skippy_stage_plan_desc_v1 final_descriptor{};
-+    skippy_stage_plan_profile_desc_v1 profile{};
-+    skippy_stage_plan_value_desc_v1 resident{};
-+    if (skippy_stage_plan_describe_v1(source, &descriptor, &error) != SKIPPY_STATUS_OK ||
-+        skippy_stage_plan_describe_v1(final, &final_descriptor, &error) != SKIPPY_STATUS_OK ||
++    llama_stage_plan_desc_v1 descriptor{};
++    llama_stage_plan_desc_v1 final_descriptor{};
++    llama_stage_plan_profile_desc_v1 profile{};
++    llama_stage_plan_value_desc_v1 resident{};
++    if (llama_stage_plan_describe_v1(source, &descriptor, err, sizeof(err)) != LLAMA_STAGE_PLAN_OK ||
++        llama_stage_plan_describe_v1(final, &final_descriptor, err, sizeof(err)) != LLAMA_STAGE_PLAN_OK ||
 +        descriptor.abi_version != 1 || descriptor.profile_count != profiles.size() * 2 ||
 +        descriptor.resident_tensor_count == 0 || plan_string(source, descriptor.package_id) != package_id ||
 +        plan_string(source, descriptor.plan_id).compare(0, 15, "skippy-plan:v1:") != 0 ||
-+        skippy_stage_plan_profile_at_v1(source, 0, &profile, &error) != SKIPPY_STATUS_OK ||
++        llama_stage_plan_profile_at_v1(source, 0, &profile, err, sizeof(err)) != LLAMA_STAGE_PLAN_OK ||
 +        plan_string(source, profile.profile_id) != "batched" ||
 +        plan_string(source, profile.graph_configuration_id) != graph_configuration_id ||
 +        plan_string(source, profile.backend_id) != backend_id ||
-+        skippy_stage_plan_resident_tensor_at_v1(source, 0, &resident, &error) != SKIPPY_STATUS_OK ||
++        llama_stage_plan_resident_tensor_at_v1(source, 0, &resident, err, sizeof(err)) != LLAMA_STAGE_PLAN_OK ||
 +        plan_string(source, resident.identity).compare(0, 15, "package.tensor.") != 0) {
 +        std::fprintf(stderr, "public stage descriptors are incomplete\n");
-+        skippy_error_free(error);
 +        return false;
 +    }
-+    skippy_stage_plan_profile_desc_v1 final_profile{};
-+    if (skippy_stage_plan_profile_at_v1(final, 0, &final_profile, &error) != SKIPPY_STATUS_OK ||
++    llama_stage_plan_profile_desc_v1 final_profile{};
++    if (llama_stage_plan_profile_at_v1(final, 0, &final_profile, err, sizeof(err)) != LLAMA_STAGE_PLAN_OK ||
 +            profile.activation_export_count == 0 ||
 +            profile.activation_export_count != final_profile.activation_import_count) {
 +        std::fprintf(stderr, "public stage frontier descriptors are incomplete\n");
-+        skippy_error_free(error);
 +        return false;
 +    }
 +    std::vector<std::pair<std::string, std::string>> stable_frontier;
 +    for (size_t index = 0; index < profile.activation_export_count; ++index) {
-+        skippy_stage_plan_value_desc_v1 exported{};
-+        skippy_stage_plan_value_desc_v1 imported{};
-+        if (skippy_stage_plan_value_at_v1(source, 0, SKIPPY_STAGE_PLAN_VALUE_ACTIVATION_EXPORT,
-+                    index, &exported, &error) != SKIPPY_STATUS_OK ||
-+                skippy_stage_plan_value_at_v1(final, 0, SKIPPY_STAGE_PLAN_VALUE_ACTIVATION_IMPORT,
-+                    index, &imported, &error) != SKIPPY_STATUS_OK ||
++        llama_stage_plan_value_desc_v1 exported{};
++        llama_stage_plan_value_desc_v1 imported{};
++        if (llama_stage_plan_value_at_v1(source, 0, LLAMA_STAGE_PLAN_VALUE_ACTIVATION_EXPORT,
++                    index, &exported, err, sizeof(err)) != LLAMA_STAGE_PLAN_OK ||
++                llama_stage_plan_value_at_v1(final, 0, LLAMA_STAGE_PLAN_VALUE_ACTIVATION_IMPORT,
++                    index, &imported, err, sizeof(err)) != LLAMA_STAGE_PLAN_OK ||
 +                plan_string(source, exported.identity) != plan_string(final, imported.identity) ||
 +                plan_string(source, exported.identity).compare(0, 15, "skippy-port:v1:") != 0 ||
 +                plan_string(source, exported.binding).empty() ||
 +                plan_string(source, exported.binding) != plan_string(final, imported.binding)) {
 +            std::fprintf(stderr, "public stage frontier bindings are incomplete\n");
-+            skippy_error_free(error);
 +            return false;
 +        }
 +        stable_frontier.emplace_back(
@@ -4747,25 +4719,22 @@ index 0000000000000000000000000000000000000000..75ddfea4a8169a5681a622227d12e35e
 +        *runtime_stage = {};
 +        runtime_stage->execution_contract = plan_string(final, final_descriptor.execution_contract);
 +        runtime_stage->source_execution_contract = plan_string(source, descriptor.execution_contract);
-+        skippy_stage_plan * full = nullptr;
-+        if (skippy_stage_planner_realize_v1(planner, 0, layer_count, &full, &error) != SKIPPY_STATUS_OK) {
-+            skippy_error_free(error);
++        llama_stage_plan * full = nullptr;
++        if (llama_stage_planner_realize_v1(planner, 0, layer_count, &full, err, sizeof(err)) != LLAMA_STAGE_PLAN_OK) {
 +            return false;
 +        }
-+        std::unique_ptr<skippy_stage_plan, decltype(&skippy_stage_plan_free)> full_owner(full, skippy_stage_plan_free);
-+        skippy_stage_plan_desc_v1 full_descriptor{};
-+        if (skippy_stage_plan_describe_v1(full, &full_descriptor, &error) != SKIPPY_STATUS_OK) {
-+            skippy_error_free(error);
++        std::unique_ptr<llama_stage_plan, decltype(&llama_stage_plan_free)> full_owner(full, llama_stage_plan_free);
++        llama_stage_plan_desc_v1 full_descriptor{};
++        if (llama_stage_plan_describe_v1(full, &full_descriptor, err, sizeof(err)) != LLAMA_STAGE_PLAN_OK) {
 +            return false;
 +        }
 +        runtime_stage->full_execution_contract = plan_string(full, full_descriptor.execution_contract);
 +        runtime_stage->layer_start = 1;
 +        runtime_stage->layer_end = layer_count;
 +        for (size_t index = 0; index < full_descriptor.resident_tensor_count; ++index) {
-+            skippy_stage_plan_value_desc_v1 resident_value{};
-+            if (skippy_stage_plan_resident_tensor_at_v1(full, index, &resident_value, &error) !=
-+                    SKIPPY_STATUS_OK) {
-+                skippy_error_free(error);
++            llama_stage_plan_value_desc_v1 resident_value{};
++            if (llama_stage_plan_resident_tensor_at_v1(full, index, &resident_value, err, sizeof(err)) !=
++                    LLAMA_STAGE_PLAN_OK) {
 +                return false;
 +            }
 +            const std::string tensor_id = plan_string(full, resident_value.identity);
@@ -4780,10 +4749,9 @@ index 0000000000000000000000000000000000000000..75ddfea4a8169a5681a622227d12e35e
 +            runtime_stage->full_resident_names.push_back(found->native_name);
 +        }
 +        for (size_t index = 0; index < descriptor.resident_tensor_count; ++index) {
-+            skippy_stage_plan_value_desc_v1 resident_value{};
-+            if (skippy_stage_plan_resident_tensor_at_v1(source, index, &resident_value, &error) !=
-+                    SKIPPY_STATUS_OK) {
-+                skippy_error_free(error);
++            llama_stage_plan_value_desc_v1 resident_value{};
++            if (llama_stage_plan_resident_tensor_at_v1(source, index, &resident_value, err, sizeof(err)) !=
++                    LLAMA_STAGE_PLAN_OK) {
 +                return false;
 +            }
 +            const std::string tensor_id = plan_string(source, resident_value.identity);
@@ -4798,10 +4766,9 @@ index 0000000000000000000000000000000000000000..75ddfea4a8169a5681a622227d12e35e
 +            runtime_stage->source_resident_names.push_back(found->native_name);
 +        }
 +        for (size_t index = 0; index < final_descriptor.resident_tensor_count; ++index) {
-+            skippy_stage_plan_value_desc_v1 resident_value{};
-+            if (skippy_stage_plan_resident_tensor_at_v1(final, index, &resident_value, &error) !=
-+                    SKIPPY_STATUS_OK) {
-+                skippy_error_free(error);
++            llama_stage_plan_value_desc_v1 resident_value{};
++            if (llama_stage_plan_resident_tensor_at_v1(final, index, &resident_value, err, sizeof(err)) !=
++                    LLAMA_STAGE_PLAN_OK) {
 +                return false;
 +            }
 +            const std::string tensor_id = plan_string(final, resident_value.identity);
@@ -4816,13 +4783,12 @@ index 0000000000000000000000000000000000000000..75ddfea4a8169a5681a622227d12e35e
 +            runtime_stage->resident_names.push_back(found->native_name);
 +        }
 +        for (size_t index = 0; index < final_profile.activation_import_count; ++index) {
-+            skippy_stage_plan_value_desc_v1 imported{};
-+            skippy_stage_plan_value_desc_v1 exported{};
-+            if (skippy_stage_plan_value_at_v1(final, 0, SKIPPY_STAGE_PLAN_VALUE_ACTIVATION_IMPORT,
-+                        index, &imported, &error) != SKIPPY_STATUS_OK ||
-+                    skippy_stage_plan_value_at_v1(source, 0, SKIPPY_STAGE_PLAN_VALUE_ACTIVATION_EXPORT,
-+                        index, &exported, &error) != SKIPPY_STATUS_OK) {
-+                skippy_error_free(error);
++            llama_stage_plan_value_desc_v1 imported{};
++            llama_stage_plan_value_desc_v1 exported{};
++            if (llama_stage_plan_value_at_v1(final, 0, LLAMA_STAGE_PLAN_VALUE_ACTIVATION_IMPORT,
++                        index, &imported, err, sizeof(err)) != LLAMA_STAGE_PLAN_OK ||
++                    llama_stage_plan_value_at_v1(source, 0, LLAMA_STAGE_PLAN_VALUE_ACTIVATION_EXPORT,
++                        index, &exported, err, sizeof(err)) != LLAMA_STAGE_PLAN_OK) {
 +                return false;
 +            }
 +            runtime_stage->import_identities.push_back(plan_string(final, imported.identity));
@@ -4838,11 +4804,10 @@ index 0000000000000000000000000000000000000000..75ddfea4a8169a5681a622227d12e35e
 +    }
 +    std::sort(expected_profiles.begin(), expected_profiles.end());
 +    for (size_t index = 0; index < descriptor.profile_count; ++index) {
-+        if (skippy_stage_plan_profile_at_v1(source, index, &profile, &error) != SKIPPY_STATUS_OK ||
++        if (llama_stage_plan_profile_at_v1(source, index, &profile, err, sizeof(err)) != LLAMA_STAGE_PLAN_OK ||
 +            plan_string(source, profile.profile_id) != expected_profiles[index] ||
 +            plan_string(source, profile.graph_configuration_id) != graph_configuration_id ||
 +            plan_string(source, profile.backend_id) != backend_id) {
-+            skippy_error_free(error);
 +            return false;
 +        }
 +        if (profile.activation_export_count != stable_frontier.size()) {
@@ -4850,52 +4815,48 @@ index 0000000000000000000000000000000000000000..75ddfea4a8169a5681a622227d12e35e
 +            return false;
 +        }
 +        for (size_t frontier_index = 0; frontier_index < stable_frontier.size(); ++frontier_index) {
-+            skippy_stage_plan_value_desc_v1 exported{};
-+            if (skippy_stage_plan_value_at_v1(source, index,
-+                        SKIPPY_STAGE_PLAN_VALUE_ACTIVATION_EXPORT, frontier_index,
-+                        &exported, &error) != SKIPPY_STATUS_OK ||
++            llama_stage_plan_value_desc_v1 exported{};
++            if (llama_stage_plan_value_at_v1(source, index,
++                        LLAMA_STAGE_PLAN_VALUE_ACTIVATION_EXPORT, frontier_index,
++                        &exported, err, sizeof(err)) != LLAMA_STAGE_PLAN_OK ||
 +                    plan_string(source, exported.identity) != stable_frontier[frontier_index].first ||
 +                    plan_string(source, exported.binding) != stable_frontier[frontier_index].second) {
 +                std::fprintf(stderr, "public stage frontier identity varies across execution profiles\n");
-+                skippy_error_free(error);
 +                return false;
 +            }
 +        }
 +    }
-+    skippy_stage_plan * repeated = nullptr;
-+    if (skippy_stage_planner_realize_v1(planner, 0, 1, &repeated, &error) != SKIPPY_STATUS_OK) {
-+        skippy_error_free(error);
++    llama_stage_plan * repeated = nullptr;
++    if (llama_stage_planner_realize_v1(planner, 0, 1, &repeated, err, sizeof(err)) != LLAMA_STAGE_PLAN_OK) {
 +        return false;
 +    }
-+    std::unique_ptr<skippy_stage_plan, decltype(&skippy_stage_plan_free)> repeated_owner(
-+            repeated, skippy_stage_plan_free);
-+    skippy_stage_plan_desc_v1 repeated_descriptor{};
-+    if (skippy_stage_plan_describe_v1(repeated, &repeated_descriptor, &error) != SKIPPY_STATUS_OK ||
++    std::unique_ptr<llama_stage_plan, decltype(&llama_stage_plan_free)> repeated_owner(
++            repeated, llama_stage_plan_free);
++    llama_stage_plan_desc_v1 repeated_descriptor{};
++    if (llama_stage_plan_describe_v1(repeated, &repeated_descriptor, err, sizeof(err)) != LLAMA_STAGE_PLAN_OK ||
 +            plan_string(source, descriptor.plan_id) != plan_string(repeated, repeated_descriptor.plan_id)) {
-+        skippy_error_free(error);
 +        return false;
 +    }
 +    const std::string original_plan_id = plan_string(source, descriptor.plan_id);
-+    const auto identity_plan_id = [&](const skippy_stage_planner_config_v1 & identity_config) {
-+        skippy_stage_planner * identity_planner = nullptr;
-+        skippy_stage_plan * identity_plan = nullptr;
-+        skippy_stage_plan_desc_v1 identity_descriptor{};
-+        skippy_error * identity_error = nullptr;
-+        if (skippy_stage_planner_create_v1(&identity_config, &identity_planner, &identity_error) != SKIPPY_STATUS_OK ||
++    const auto identity_plan_id = [&](const llama_stage_planner_config_v1 & identity_config) {
++        llama_stage_planner * identity_planner = nullptr;
++        llama_stage_plan * identity_plan = nullptr;
++        llama_stage_plan_desc_v1 identity_descriptor{};
++        char identity_err[512] = {0};
++        if (llama_stage_planner_create_v1(&identity_config, &identity_planner, identity_err, sizeof(identity_err)) != LLAMA_STAGE_PLAN_OK ||
 +                identity_planner == nullptr ||
-+                skippy_stage_planner_realize_v1(identity_planner, 0, 1, &identity_plan, &identity_error) !=
-+                        SKIPPY_STATUS_OK ||
++                llama_stage_planner_realize_v1(identity_planner, 0, 1, &identity_plan, identity_err, sizeof(identity_err)) !=
++                        LLAMA_STAGE_PLAN_OK ||
 +                identity_plan == nullptr ||
-+                skippy_stage_plan_describe_v1(identity_plan, &identity_descriptor, &identity_error) !=
-+                        SKIPPY_STATUS_OK) {
-+            skippy_error_free(identity_error);
-+            skippy_stage_plan_free(identity_plan);
-+            skippy_stage_planner_free(identity_planner);
++                llama_stage_plan_describe_v1(identity_plan, &identity_descriptor, identity_err, sizeof(identity_err)) !=
++                        LLAMA_STAGE_PLAN_OK) {
++            llama_stage_plan_free(identity_plan);
++            llama_stage_planner_free(identity_planner);
 +            return std::string{};
 +        }
 +        const std::string identity = plan_string(identity_plan, identity_descriptor.plan_id);
-+        skippy_stage_plan_free(identity_plan);
-+        skippy_stage_planner_free(identity_planner);
++        llama_stage_plan_free(identity_plan);
++        llama_stage_planner_free(identity_planner);
 +        return identity;
 +    };
 +    auto changed_identity = config;
@@ -4909,72 +4870,52 @@ index 0000000000000000000000000000000000000000..75ddfea4a8169a5681a622227d12e35e
 +            changed_graph_plan_id == changed_backend_plan_id) {
 +        return false;
 +    }
-+    skippy_stage_plan * partial = reinterpret_cast<skippy_stage_plan *>(1);
-+    if (skippy_stage_planner_realize_v1(planner, -1, 1, &partial, &error) == SKIPPY_STATUS_OK || partial != nullptr) {
-+        skippy_error_free(error);
++    llama_stage_plan * partial = reinterpret_cast<llama_stage_plan *>(1);
++    if (llama_stage_planner_realize_v1(planner, -1, 1, &partial, err, sizeof(err)) == LLAMA_STAGE_PLAN_OK || partial != nullptr) {
 +        return false;
 +    }
-+    skippy_error_free(error);
-+    error = nullptr;
-+    const skippy_stage_plan * invalid_chain[] = {source, source};
-+    if (skippy_stage_plan_validate_chain_v1(invalid_chain, 2, &error) == SKIPPY_STATUS_OK) {
-+        skippy_error_free(error);
++    const llama_stage_plan * invalid_chain[] = {source, source};
++    if (llama_stage_plan_validate_chain_v1(invalid_chain, 2, err, sizeof(err)) == LLAMA_STAGE_PLAN_OK) {
 +        return false;
 +    }
-+    skippy_error_free(error);
-+    error = nullptr;
 +    auto malformed = config;
 +    malformed.abi_version = 0;
-+    skippy_stage_planner * partial_planner = reinterpret_cast<skippy_stage_planner *>(1);
-+    if (skippy_stage_planner_create_v1(&malformed, &partial_planner, &error) == SKIPPY_STATUS_OK ||
++    llama_stage_planner * partial_planner = reinterpret_cast<llama_stage_planner *>(1);
++    if (llama_stage_planner_create_v1(&malformed, &partial_planner, err, sizeof(err)) == LLAMA_STAGE_PLAN_OK ||
 +            partial_planner != nullptr) {
-+        skippy_error_free(error);
 +        return false;
 +    }
-+    skippy_error_free(error);
-+    error = nullptr;
 +    malformed = config;
-+    malformed.struct_size = offsetof(skippy_stage_planner_config_v1, graph_configuration_id);
++    malformed.struct_size = offsetof(llama_stage_planner_config_v1, graph_configuration_id);
 +    partial_planner = nullptr;
-+    if (skippy_stage_planner_create_v1(&malformed, &partial_planner, &error) == SKIPPY_STATUS_OK ||
++    if (llama_stage_planner_create_v1(&malformed, &partial_planner, err, sizeof(err)) == LLAMA_STAGE_PLAN_OK ||
 +            partial_planner != nullptr) {
-+        skippy_error_free(error);
 +        return false;
 +    }
-+    skippy_error_free(error);
-+    error = nullptr;
 +    malformed = config;
 +    malformed.graph_configuration_id = "";
 +    partial_planner = nullptr;
-+    if (skippy_stage_planner_create_v1(&malformed, &partial_planner, &error) == SKIPPY_STATUS_OK ||
++    if (llama_stage_planner_create_v1(&malformed, &partial_planner, err, sizeof(err)) == LLAMA_STAGE_PLAN_OK ||
 +            partial_planner != nullptr) {
-+        skippy_error_free(error);
 +        return false;
 +    }
-+    skippy_error_free(error);
-+    error = nullptr;
 +    malformed = config;
 +    malformed.backend_id = nullptr;
 +    partial_planner = nullptr;
-+    if (skippy_stage_planner_create_v1(&malformed, &partial_planner, &error) == SKIPPY_STATUS_OK ||
++    if (llama_stage_planner_create_v1(&malformed, &partial_planner, err, sizeof(err)) == LLAMA_STAGE_PLAN_OK ||
 +            partial_planner != nullptr) {
-+        skippy_error_free(error);
 +        return false;
 +    }
-+    skippy_error_free(error);
-+    error = nullptr;
 +    if (shard_paths.size() > 1) {
 +        auto reversed_paths = shard_paths;
 +        std::reverse(reversed_paths.begin(), reversed_paths.end());
 +        malformed = config;
 +        malformed.shard_paths = reversed_paths.data();
 +        partial_planner = nullptr;
-+        if (skippy_stage_planner_create_v1(&malformed, &partial_planner, &error) == SKIPPY_STATUS_OK ||
++        if (llama_stage_planner_create_v1(&malformed, &partial_planner, err, sizeof(err)) == LLAMA_STAGE_PLAN_OK ||
 +                partial_planner != nullptr) {
-+            skippy_error_free(error);
 +            return false;
 +        }
-+        skippy_error_free(error);
 +    }
 +    return true;
 +}
@@ -5432,10 +5373,10 @@ index 0000000000000000000000000000000000000000..31734bf5660b7b3c6db41785425e6eb2
 +}
 diff --git a/src/skippy/tests/runtime_events.cpp b/src/skippy/tests/runtime_events.cpp
 new file mode 100644
-index 0000000000000000000000000000000000000000..d764514ed16b47c3177cb3641d7686a9de7e05ba
+index 0000000000000000000000000000000000000000..d43acad31bb79360ded0e78c73aab052212c5bec
 --- /dev/null
 +++ b/src/skippy/tests/runtime_events.cpp
-@@ -0,0 +1,701 @@
+@@ -0,0 +1,690 @@
 +#include "skippy.h"
 +#include "log_gate.h"
 +static const skippy::log_gate::installer skippy_log_gate_installer{};
@@ -5509,10 +5450,9 @@ index 0000000000000000000000000000000000000000..d764514ed16b47c3177cb3641d7686a9
 +
 +struct reentrant_capture {
 +    std::atomic<int> callback_count{0};
-+    std::atomic<int> set_status{SKIPPY_STATUS_OK};
 +};
 +
-+void capture_callback(const struct skippy_runtime_event_v1 * event, void * user_data) {
++void capture_callback(void * user_data, const struct llama_runtime_event_v1 * event) {
 +    auto * c = static_cast<capture *>(user_data);
 +    c->last_category.store(event->category);
 +    c->last_kind.store(event->kind);
@@ -5520,7 +5460,33 @@ index 0000000000000000000000000000000000000000..d764514ed16b47c3177cb3641d7686a9
 +    c->count.fetch_add(1);
 +}
 +
-+void production_callback(const struct skippy_runtime_event_v1 * event, void * user_data) {
++void production_llama_callback(void * user_data, const struct llama_runtime_event_v1 * event) {
++    auto * c = static_cast<production_capture *>(user_data);
++    c->last_kind.store(static_cast<int>(event->kind));
++    if (event->category == LLAMA_RUNTIME_EVENT_CATEGORY_MODEL_OPEN &&
++        event->kind >= LLAMA_RUNTIME_EVENT_KIND_MODEL_LOAD_PHASE_CHANGED) {
++        c->model_load_events.fetch_add(1);
++    }
++    if (event->category == LLAMA_RUNTIME_EVENT_CATEGORY_DIAGNOSTIC) {
++        c->diagnostic_events.fetch_add(1);
++    }
++    if (event->kind == LLAMA_RUNTIME_EVENT_KIND_KV_INITIALIZED) {
++        c->kv_initialized_events.fetch_add(1);
++    }
++    if (event->kind == LLAMA_RUNTIME_EVENT_KIND_KV_PRESSURE_CLEARED) {
++        c->kv_cleared_events.fetch_add(1);
++    }
++    if (event->category == LLAMA_RUNTIME_EVENT_CATEGORY_UNLOAD &&
++        event->kind == LLAMA_RUNTIME_EVENT_KIND_UNLOAD_STARTED) {
++        c->unload_started_events.fetch_add(1);
++    }
++    if (event->category == LLAMA_RUNTIME_EVENT_CATEGORY_UNLOAD &&
++        event->kind == LLAMA_RUNTIME_EVENT_KIND_UNLOAD_COMPLETED) {
++        c->unload_completed_events.fetch_add(1);
++    }
++}
++
++void production_skippy_callback(const struct skippy_runtime_event_v1 * event, void * user_data) {
 +    auto * c = static_cast<production_capture *>(user_data);
 +    c->last_kind.store(static_cast<int>(event->kind));
 +    if (event->category == SKIPPY_RUNTIME_EVENT_CATEGORY_MODEL_OPEN &&
@@ -5546,7 +5512,7 @@ index 0000000000000000000000000000000000000000..d764514ed16b47c3177cb3641d7686a9
 +    }
 +}
 +
-+void blocking_callback(const struct skippy_runtime_event_v1 *, void * user_data) {
++void blocking_callback(void * user_data, const struct llama_runtime_event_v1 *) {
 +    auto * c = static_cast<replacement_capture *>(user_data);
 +    c->old_callback_count.fetch_add(1);
 +    c->callback_entered.store(true, std::memory_order_release);
@@ -5555,20 +5521,15 @@ index 0000000000000000000000000000000000000000..d764514ed16b47c3177cb3641d7686a9
 +    }
 +}
 +
-+void replacement_callback(const struct skippy_runtime_event_v1 *, void * user_data) {
++void replacement_callback(void * user_data, const struct llama_runtime_event_v1 *) {
 +    auto * c = static_cast<replacement_capture *>(user_data);
 +    c->replacement_callback_count.fetch_add(1);
 +}
 +
-+void reentrant_lifecycle_callback(const struct skippy_runtime_event_v1 *, void * user_data) {
++void reentrant_lifecycle_callback(void * user_data, const struct llama_runtime_event_v1 *) {
 +    auto * c = static_cast<reentrant_capture *>(user_data);
-+    struct skippy_runtime_event_reporter_v1 replacement{};
-+    replacement.abi_version = SKIPPY_RUNTIME_EVENT_V1_ABI_VERSION;
-+    replacement.struct_size = sizeof(replacement);
-+    replacement.callback = reentrant_lifecycle_callback;
-+    replacement.user_data = user_data;
-+    c->set_status.store(skippy_set_runtime_event_reporter(&replacement));
-+    skippy_clear_runtime_event_reporter();
++    llama_set_runtime_event_callback(reentrant_lifecycle_callback, user_data);
++    llama_clear_runtime_event_callback();
 +    c->callback_count.fetch_add(1);
 +}
 +
@@ -5578,32 +5539,20 @@ index 0000000000000000000000000000000000000000..d764514ed16b47c3177cb3641d7686a9
 +}
 +
 +void install(capture & c) {
-+    struct skippy_runtime_event_reporter_v1 reporter{};
-+    reporter.abi_version = SKIPPY_RUNTIME_EVENT_V1_ABI_VERSION;
-+    reporter.struct_size = sizeof(reporter);
-+    reporter.callback = capture_callback;
-+    reporter.user_data = &c;
-+    CHECK(skippy_set_runtime_event_reporter(&reporter) == SKIPPY_STATUS_OK);
++    llama_set_runtime_event_callback(capture_callback, &c);
 +}
 +
 +void install(production_capture & c) {
-+    struct skippy_runtime_event_reporter_v1 reporter{};
-+    reporter.abi_version = SKIPPY_RUNTIME_EVENT_V1_ABI_VERSION;
-+    reporter.struct_size = sizeof(reporter);
-+    reporter.callback = production_callback;
-+    reporter.user_data = &c;
-+    CHECK(skippy_set_runtime_event_reporter(&reporter) == SKIPPY_STATUS_OK);
++    llama_set_runtime_event_callback(production_llama_callback, &c);
 +}
 +
-+// Exercises the reporter mechanism (install/dispatch/clear/quiescence) via
-+// the shared internal dispatch() seam directly, using the pre-existing
-+// MODEL_OPEN category/kind. No sibling-patch family emit entrypoint is
-+// required for this patch's own tests.
++// Exercises the callback mechanism (install/dispatch/clear/quiescence) via
++// llama_emit_runtime_event_v1 directly.
 +void emit_probe(uint64_t numeric_summary_0 = 0) {
 +    skippy::events::dispatch(
-+        SKIPPY_RUNTIME_EVENT_CATEGORY_MODEL_OPEN,
-+        SKIPPY_RUNTIME_EVENT_KIND_MODEL_OPEN_STARTED,
-+        0, 0, 0, SKIPPY_RUNTIME_EVENT_FAILURE_NONE,
++        LLAMA_RUNTIME_EVENT_CATEGORY_MODEL_OPEN,
++        LLAMA_RUNTIME_EVENT_KIND_MODEL_OPEN_STARTED,
++        0, 0, 0, LLAMA_RUNTIME_EVENT_FAILURE_NONE,
 +        numeric_summary_0, 0, 0, 0, nullptr, 0);
 +}
 +
@@ -5612,27 +5561,28 @@ index 0000000000000000000000000000000000000000..d764514ed16b47c3177cb3641d7686a9
 +    install(c);
 +    emit_probe(7);
 +    CHECK(c.count.load() == 1);
-+    CHECK(c.last_category.load() == SKIPPY_RUNTIME_EVENT_CATEGORY_MODEL_OPEN);
-+    CHECK(c.last_kind.load() == SKIPPY_RUNTIME_EVENT_KIND_MODEL_OPEN_STARTED);
++    CHECK(c.last_category.load() == LLAMA_RUNTIME_EVENT_CATEGORY_MODEL_OPEN);
++    CHECK(c.last_kind.load() == LLAMA_RUNTIME_EVENT_KIND_MODEL_OPEN_STARTED);
 +    CHECK(c.last_numeric_summary_0.load() == 7);
-+    skippy_clear_runtime_event_reporter();
++    llama_clear_runtime_event_callback();
 +    return 0;
 +}
 +
 +int test_malformed_reporter_rejected() {
-+    struct skippy_runtime_event_reporter_v1 reporter{};
-+    reporter.abi_version = SKIPPY_RUNTIME_EVENT_V1_ABI_VERSION;
-+    reporter.struct_size = 1; // smaller than the real struct
-+    reporter.callback = capture_callback;
-+    CHECK(skippy_set_runtime_event_reporter(&reporter) == SKIPPY_STATUS_INVALID_ARGUMENT);
-+    CHECK(skippy_set_runtime_event_reporter(nullptr) == SKIPPY_STATUS_INVALID_ARGUMENT);
++    capture c;
++    install(c);
++    llama_emit_runtime_event_v1(nullptr);
++    CHECK(c.count.load() == 0);
++    llama_set_runtime_event_callback(nullptr, nullptr);
++    emit_probe(3);
++    CHECK(c.count.load() == 0);
 +    return 0;
 +}
 +
 +int test_clear_is_quiescent() {
 +    capture c;
 +    install(c);
-+    skippy_clear_runtime_event_reporter();
++    llama_clear_runtime_event_callback();
 +    // No callback should fire after clear returns.
 +    emit_probe();
 +    CHECK(c.count.load() == 0);
@@ -5641,69 +5591,49 @@ index 0000000000000000000000000000000000000000..d764514ed16b47c3177cb3641d7686a9
 +
 +int test_callback_lifecycle_is_nonblocking() {
 +    reentrant_capture c;
-+    struct skippy_runtime_event_reporter_v1 reporter{};
-+    reporter.abi_version = SKIPPY_RUNTIME_EVENT_V1_ABI_VERSION;
-+    reporter.struct_size = sizeof(reporter);
-+    reporter.callback = reentrant_lifecycle_callback;
-+    reporter.user_data = &c;
-+    CHECK(skippy_set_runtime_event_reporter(&reporter) == SKIPPY_STATUS_OK);
++    llama_set_runtime_event_callback(reentrant_lifecycle_callback, &c);
 +
 +    emit_probe();
-+    CHECK(c.set_status.load() == SKIPPY_STATUS_INVALID_ARGUMENT);
 +    CHECK(c.callback_count.load() == 1);
 +    emit_probe();
 +    CHECK(c.callback_count.load() == 1);
-+    skippy_clear_runtime_event_reporter();
++    llama_clear_runtime_event_callback();
 +    return 0;
 +}
 +
 +int test_struct_size_extension() {
-+    struct skippy_runtime_event_v1 seen{};
-+    struct skippy_runtime_event_reporter_v1 reporter{};
-+    reporter.abi_version = SKIPPY_RUNTIME_EVENT_V1_ABI_VERSION;
-+    reporter.struct_size = sizeof(reporter);
-+    reporter.user_data = &seen;
-+    reporter.callback = [](const struct skippy_runtime_event_v1 * event, void * user_data) {
-+        std::memcpy(user_data, event, sizeof(*event));
-+    };
-+    CHECK(skippy_set_runtime_event_reporter(&reporter) == SKIPPY_STATUS_OK);
++    struct llama_runtime_event_v1 seen{};
++    llama_set_runtime_event_callback(
++        [](void * user_data, const struct llama_runtime_event_v1 * event) {
++            std::memcpy(user_data, event, sizeof(*event));
++        },
++        &seen);
 +
 +    emit_probe();
-+    CHECK(seen.struct_size == sizeof(struct skippy_runtime_event_v1));
-+    CHECK(seen.abi_version == SKIPPY_RUNTIME_EVENT_V1_ABI_VERSION);
++    CHECK(seen.struct_size == sizeof(struct llama_runtime_event_v1));
++    CHECK(seen.abi_version == LLAMA_RUNTIME_EVENT_V1_ABI_VERSION);
 +
-+    skippy_clear_runtime_event_reporter();
++    llama_clear_runtime_event_callback();
 +    return 0;
 +}
 +
 +int test_replacement_waits_for_previous_callback() {
 +    replacement_capture c;
-+    struct skippy_runtime_event_reporter_v1 previous{};
-+    previous.abi_version = SKIPPY_RUNTIME_EVENT_V1_ABI_VERSION;
-+    previous.struct_size = sizeof(previous);
-+    previous.callback = blocking_callback;
-+    previous.user_data = &c;
-+    CHECK(skippy_set_runtime_event_reporter(&previous) == SKIPPY_STATUS_OK);
++    llama_set_runtime_event_callback(blocking_callback, &c);
 +
 +    std::thread callback_thread([] { emit_probe(); });
 +    while (!c.callback_entered.load(std::memory_order_acquire)) {
 +        std::this_thread::yield();
 +    }
 +
-+    struct skippy_runtime_event_reporter_v1 replacement{};
-+    replacement.abi_version = SKIPPY_RUNTIME_EVENT_V1_ABI_VERSION;
-+    replacement.struct_size = sizeof(replacement);
-+    replacement.callback = replacement_callback;
-+    replacement.user_data = &c;
 +    skippy::events::set_lifecycle_admission_hook(mark_lifecycle_admitted, &c);
 +    std::thread replacement_thread([&] {
 +        c.replacement_ready.store(true, std::memory_order_release);
 +        while (!c.allow_replacement.load(std::memory_order_acquire)) {
 +            std::this_thread::yield();
 +        }
-+        c.replacement_succeeded.store(
-+            skippy_set_runtime_event_reporter(&replacement) == SKIPPY_STATUS_OK,
-+            std::memory_order_release);
++        llama_set_runtime_event_callback(replacement_callback, &c);
++        c.replacement_succeeded.store(true, std::memory_order_release);
 +        c.replacement_finished.store(true, std::memory_order_release);
 +    });
 +    while (!c.replacement_ready.load(std::memory_order_acquire)) {
@@ -5729,7 +5659,7 @@ index 0000000000000000000000000000000000000000..d764514ed16b47c3177cb3641d7686a9
 +    emit_probe();
 +    CHECK(c.old_callback_count.load() == 1);
 +    CHECK(c.replacement_callback_count.load() == 1);
-+    skippy_clear_runtime_event_reporter();
++    llama_clear_runtime_event_callback();
 +    return 0;
 +}
 +
@@ -5751,20 +5681,20 @@ index 0000000000000000000000000000000000000000..d764514ed16b47c3177cb3641d7686a9
 +        th.join();
 +    }
 +    CHECK(c.count.load() == n_threads * per_thread);
-+    skippy_clear_runtime_event_reporter();
++    llama_clear_runtime_event_callback();
 +    return 0;
 +}
 +
 +int test_model_load_events_v2_dispatch() {
 +    capture c;
 +    install(c);
-+    skippy_emit_model_load_event_v2(
-+        SKIPPY_RUNTIME_EVENT_KIND_MODEL_LOAD_PHASE_CHANGED, 42, 7, 0, nullptr, 0);
++    skippy::events::emit_model_load_v2(
++        LLAMA_RUNTIME_EVENT_KIND_MODEL_LOAD_PHASE_CHANGED, 42, 7, 0, nullptr, 0);
 +    CHECK(c.count.load() == 1);
-+    CHECK(c.last_category.load() == SKIPPY_RUNTIME_EVENT_CATEGORY_MODEL_OPEN);
-+    CHECK(c.last_kind.load() == SKIPPY_RUNTIME_EVENT_KIND_MODEL_LOAD_PHASE_CHANGED);
++    CHECK(c.last_category.load() == LLAMA_RUNTIME_EVENT_CATEGORY_MODEL_OPEN);
++    CHECK(c.last_kind.load() == LLAMA_RUNTIME_EVENT_KIND_MODEL_LOAD_PHASE_CHANGED);
 +    CHECK(c.last_numeric_summary_0.load() == 7);
-+    skippy_clear_runtime_event_reporter();
++    llama_clear_runtime_event_callback();
 +    return 0;
 +}
 +
@@ -5990,7 +5920,7 @@ index 0000000000000000000000000000000000000000..d764514ed16b47c3177cb3641d7686a9
 +        skippy_error_free(error);
 +        error = nullptr;
 +    }
-+    skippy_clear_runtime_event_reporter();
++    llama_clear_runtime_event_callback();
 +
 +    // The operation-scoped reporter owns model-load-v2 observations. The
 +    // process reporter must not receive a duplicate copy of that family.
@@ -6000,7 +5930,7 @@ index 0000000000000000000000000000000000000000..d764514ed16b47c3177cb3641d7686a9
 +    skippy_runtime_event_reporter_v1 reporter{};
 +    reporter.abi_version = SKIPPY_RUNTIME_EVENT_V1_ABI_VERSION;
 +    reporter.struct_size = sizeof(reporter);
-+    reporter.callback = production_callback;
++    reporter.callback = production_skippy_callback;
 +    reporter.user_data = &operation;
 +    model = nullptr;
 +    CHECK(skippy_model_open_with_events(
@@ -6013,7 +5943,7 @@ index 0000000000000000000000000000000000000000..d764514ed16b47c3177cb3641d7686a9
 +        skippy_error_free(error);
 +        error = nullptr;
 +    }
-+    skippy_clear_runtime_event_reporter();
++    llama_clear_runtime_event_callback();
 +
 +    // A deliberately failed production open emits a structured diagnostic;
 +    // this is a real failure path, not a callable-symbol coverage marker.
@@ -6030,54 +5960,54 @@ index 0000000000000000000000000000000000000000..d764514ed16b47c3177cb3641d7686a9
 +    if (error != nullptr) {
 +        skippy_error_free(error);
 +    }
-+    skippy_clear_runtime_event_reporter();
++    llama_clear_runtime_event_callback();
 +    return 0;
 +}
 +
 +int test_kv_events_dispatch() {
 +    capture c;
 +    install(c);
-+    skippy_emit_kv_event(SKIPPY_RUNTIME_EVENT_KIND_KV_PRESSURE_CROSSED, 5, 9, 0);
++    skippy::events::emit_kv(LLAMA_RUNTIME_EVENT_KIND_KV_PRESSURE_CROSSED, 5, 9, 0);
 +    CHECK(c.count.load() == 1);
-+    CHECK(c.last_category.load() == SKIPPY_RUNTIME_EVENT_CATEGORY_KV);
-+    CHECK(c.last_kind.load() == SKIPPY_RUNTIME_EVENT_KIND_KV_PRESSURE_CROSSED);
++    CHECK(c.last_category.load() == LLAMA_RUNTIME_EVENT_CATEGORY_KV);
++    CHECK(c.last_kind.load() == LLAMA_RUNTIME_EVENT_KIND_KV_PRESSURE_CROSSED);
 +    CHECK(c.last_numeric_summary_0.load() == 9);
-+    skippy_clear_runtime_event_reporter();
++    llama_clear_runtime_event_callback();
 +    return 0;
 +}
 +
 +int test_device_events_dispatch() {
 +    capture c;
 +    install(c);
-+    skippy_emit_device_event(SKIPPY_RUNTIME_EVENT_KIND_DEVICE_READY, 1, "gpu0", 4);
++    skippy::events::emit_device(LLAMA_RUNTIME_EVENT_KIND_DEVICE_READY, 1, "gpu0", 4);
 +    CHECK(c.count.load() == 1);
-+    CHECK(c.last_category.load() == SKIPPY_RUNTIME_EVENT_CATEGORY_DEVICE);
-+    CHECK(c.last_kind.load() == SKIPPY_RUNTIME_EVENT_KIND_DEVICE_READY);
-+    skippy_clear_runtime_event_reporter();
++    CHECK(c.last_category.load() == LLAMA_RUNTIME_EVENT_CATEGORY_DEVICE);
++    CHECK(c.last_kind.load() == LLAMA_RUNTIME_EVENT_KIND_DEVICE_READY);
++    llama_clear_runtime_event_callback();
 +    return 0;
 +}
 +
 +int test_diagnostic_events_dispatch() {
 +    capture c;
 +    install(c);
-+    skippy_emit_diagnostic_event(
-+        SKIPPY_RUNTIME_EVENT_KIND_DIAGNOSTIC_WARNING_RAISED,
-+        SKIPPY_RUNTIME_EVENT_FAILURE_RUNTIME_ERROR, "oom risk", 8);
++    skippy::events::emit_diagnostic(
++        LLAMA_RUNTIME_EVENT_KIND_DIAGNOSTIC_WARNING_RAISED,
++        LLAMA_RUNTIME_EVENT_FAILURE_RUNTIME_ERROR, "oom risk", 8);
 +    CHECK(c.count.load() == 1);
-+    CHECK(c.last_category.load() == SKIPPY_RUNTIME_EVENT_CATEGORY_DIAGNOSTIC);
-+    CHECK(c.last_kind.load() == SKIPPY_RUNTIME_EVENT_KIND_DIAGNOSTIC_WARNING_RAISED);
-+    skippy_clear_runtime_event_reporter();
++    CHECK(c.last_category.load() == LLAMA_RUNTIME_EVENT_CATEGORY_DIAGNOSTIC);
++    CHECK(c.last_kind.load() == LLAMA_RUNTIME_EVENT_KIND_DIAGNOSTIC_WARNING_RAISED);
++    llama_clear_runtime_event_callback();
 +    return 0;
 +}
 +
 +int test_unload_events_dispatch() {
 +    capture c;
 +    install(c);
-+    skippy_emit_unload_event(SKIPPY_RUNTIME_EVENT_KIND_UNLOAD_COMPLETED, 42, 0);
++    skippy::events::emit_unload(LLAMA_RUNTIME_EVENT_KIND_UNLOAD_COMPLETED, 42, 0);
 +    CHECK(c.count.load() == 1);
-+    CHECK(c.last_category.load() == SKIPPY_RUNTIME_EVENT_CATEGORY_UNLOAD);
-+    CHECK(c.last_kind.load() == SKIPPY_RUNTIME_EVENT_KIND_UNLOAD_COMPLETED);
-+    skippy_clear_runtime_event_reporter();
++    CHECK(c.last_category.load() == LLAMA_RUNTIME_EVENT_CATEGORY_UNLOAD);
++    CHECK(c.last_kind.load() == LLAMA_RUNTIME_EVENT_KIND_UNLOAD_COMPLETED);
++    llama_clear_runtime_event_callback();
 +    return 0;
 +}
 +
@@ -6088,26 +6018,26 @@ index 0000000000000000000000000000000000000000..d764514ed16b47c3177cb3641d7686a9
 +    capture c;
 +    install(c);
 +
-+    skippy_emit_kv_event(SKIPPY_RUNTIME_EVENT_KIND_KV_PRESSURE_CROSSED, 5, 9, 0);
-+    CHECK(c.last_category.load() == SKIPPY_RUNTIME_EVENT_CATEGORY_KV);
++    skippy::events::emit_kv(LLAMA_RUNTIME_EVENT_KIND_KV_PRESSURE_CROSSED, 5, 9, 0);
++    CHECK(c.last_category.load() == LLAMA_RUNTIME_EVENT_CATEGORY_KV);
 +
-+    skippy_emit_device_event(SKIPPY_RUNTIME_EVENT_KIND_DEVICE_READY, 1, "gpu0", 4);
-+    CHECK(c.last_category.load() == SKIPPY_RUNTIME_EVENT_CATEGORY_DEVICE);
++    skippy::events::emit_device(LLAMA_RUNTIME_EVENT_KIND_DEVICE_READY, 1, "gpu0", 4);
++    CHECK(c.last_category.load() == LLAMA_RUNTIME_EVENT_CATEGORY_DEVICE);
 +
-+    skippy_emit_diagnostic_event(
-+        SKIPPY_RUNTIME_EVENT_KIND_DIAGNOSTIC_WARNING_RAISED,
-+        SKIPPY_RUNTIME_EVENT_FAILURE_RUNTIME_ERROR, "oom risk", 8);
-+    CHECK(c.last_category.load() == SKIPPY_RUNTIME_EVENT_CATEGORY_DIAGNOSTIC);
++    skippy::events::emit_diagnostic(
++        LLAMA_RUNTIME_EVENT_KIND_DIAGNOSTIC_WARNING_RAISED,
++        LLAMA_RUNTIME_EVENT_FAILURE_RUNTIME_ERROR, "oom risk", 8);
++    CHECK(c.last_category.load() == LLAMA_RUNTIME_EVENT_CATEGORY_DIAGNOSTIC);
 +
-+    skippy_emit_unload_event(SKIPPY_RUNTIME_EVENT_KIND_UNLOAD_COMPLETED, 42, 0);
-+    CHECK(c.last_category.load() == SKIPPY_RUNTIME_EVENT_CATEGORY_UNLOAD);
++    skippy::events::emit_unload(LLAMA_RUNTIME_EVENT_KIND_UNLOAD_COMPLETED, 42, 0);
++    CHECK(c.last_category.load() == LLAMA_RUNTIME_EVENT_CATEGORY_UNLOAD);
 +
-+    skippy_emit_model_load_event_v2(
-+        SKIPPY_RUNTIME_EVENT_KIND_MODEL_LOAD_PHASE_CHANGED, 1, 0, 0, nullptr, 0);
-+    CHECK(c.last_category.load() == SKIPPY_RUNTIME_EVENT_CATEGORY_MODEL_OPEN);
++    skippy::events::emit_model_load_v2(
++        LLAMA_RUNTIME_EVENT_KIND_MODEL_LOAD_PHASE_CHANGED, 1, 0, 0, nullptr, 0);
++    CHECK(c.last_category.load() == LLAMA_RUNTIME_EVENT_CATEGORY_MODEL_OPEN);
 +
 +    CHECK(c.count.load() == 5);
-+    skippy_clear_runtime_event_reporter();
++    llama_clear_runtime_event_callback();
 +    return 0;
 +}
 +
@@ -6665,38 +6595,38 @@ index 0000000000000000000000000000000000000000..b191ecf34eb520294c09efe517676db6
 +}
 diff --git a/src/skippy/tests/stage_plan_header.c b/src/skippy/tests/stage_plan_header.c
 new file mode 100644
-index 0000000000000000000000000000000000000000..2e5a5e1a6926cab5c1d6469ed319d58cc50112b6
+index 0000000000000000000000000000000000000000..95f83e95f36edd169996c22dcac5b157b639e881
 --- /dev/null
 +++ b/src/skippy/tests/stage_plan_header.c
 @@ -0,0 +1,10 @@
-+#include "skippy/stage_plan.h"
++#include "llama-stage-plan.h"
 +
 +int main(void) {
-+    struct skippy_stage_plan_desc_v1 descriptor = {0};
-+    struct skippy_stage_planner_config_v1 config = {0};
++    struct llama_stage_plan_desc_v1 descriptor = {0};
++    struct llama_stage_planner_config_v1 config = {0};
 +    config.graph_configuration_id = "skippy.test.graph.v1";
 +    config.backend_id = "skippy.test.backend";
 +    return sizeof(descriptor) > 0 && config.graph_configuration_id != 0 &&
-+            config.backend_id != 0 && SKIPPY_STAGE_PLAN_DESC_V1_ABI_VERSION == 1 ? 0 : 1;
++            config.backend_id != 0 && LLAMA_STAGE_PLAN_DESC_V1_ABI_VERSION == 1 ? 0 : 1;
 +}
 diff --git a/src/skippy/tests/stage_plan_header.cpp b/src/skippy/tests/stage_plan_header.cpp
 new file mode 100644
-index 0000000000000000000000000000000000000000..beb86aaae57619dba877196b08ddd78b33167e79
+index 0000000000000000000000000000000000000000..92eb5c1bf331a47108b4ea8dbc397af1dfa63f62
 --- /dev/null
 +++ b/src/skippy/tests/stage_plan_header.cpp
 @@ -0,0 +1,13 @@
-+#include "skippy/stage_plan.h"
++#include "llama-stage-plan.h"
 +
 +#include <cstddef>
 +#include <type_traits>
 +
 +int main() {
-+    static_assert(std::is_standard_layout<skippy_stage_planner_config_v1>::value, "C ABI layout required");
-+    static_assert(std::is_standard_layout<skippy_stage_plan_profile_desc_v1>::value, "C ABI layout required");
-+    static_assert(std::is_trivial<skippy_stage_plan_state_desc_v1>::value, "C ABI triviality required");
-+    static_assert(offsetof(skippy_stage_planner_config_v1, graph_configuration_id) >
-+            offsetof(skippy_stage_planner_config_v1, profile_count), "identity fields must be appended");
-+    return SKIPPY_STAGE_PLAN_PROFILE_DESC_V1_ABI_VERSION == 1 ? 0 : 1;
++    static_assert(std::is_standard_layout<llama_stage_planner_config_v1>::value, "C ABI layout required");
++    static_assert(std::is_standard_layout<llama_stage_plan_profile_desc_v1>::value, "C ABI layout required");
++    static_assert(std::is_trivial<llama_stage_plan_state_desc_v1>::value, "C ABI triviality required");
++    static_assert(offsetof(llama_stage_planner_config_v1, graph_configuration_id) >
++            offsetof(llama_stage_planner_config_v1, profile_count), "identity fields must be appended");
++    return LLAMA_STAGE_PLAN_PROFILE_DESC_V1_ABI_VERSION == 1 ? 0 : 1;
 +}
 diff --git a/src/skippy/tests/stage_slice_plan.cpp b/src/skippy/tests/stage_slice_plan.cpp
 new file mode 100644
@@ -7905,7 +7835,7 @@ index 0000000000000000000000000000000000000000..21f659cbd3ba2c14ae0cbf24417334da
 +    return result;
 +}
 diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
-index 46fd38d5f585170bceae9e6a648850dfdfa90fc5..3f6218e13f75152185292df3dfb6b5bb662ddd24 100644
+index 46fd38d5f585170bceae9e6a648850dfdfa90fc5..cee10f0341f1dc1b52af0a553e4b78ffa9c22dd2 100644
 --- a/tests/CMakeLists.txt
 +++ b/tests/CMakeLists.txt
 @@ -181,7 +181,15 @@ set(LLAMA_CONTEXT_TEST_SRC
@@ -7924,7 +7854,7 @@ index 46fd38d5f585170bceae9e6a648850dfdfa90fc5..3f6218e13f75152185292df3dfb6b5bb
      # these tests are disabled on Windows because they use internal functions not exported with LLAMA_API (when building with shared libraries)
      llama_build_and_test(test-unicode.cpp  LABEL behavior  LINK llama)
      llama_build_and_test(test-sampling.cpp  LABEL behavior  LINK llama)
-@@ -263,6 +272,24 @@ set_tests_properties(test-generate-models PROPERTIES
+@@ -263,6 +271,24 @@ set_tests_properties(test-generate-models PROPERTIES
      FIXTURES_SETUP generate-models
  )
  
@@ -7949,7 +7879,7 @@ index 46fd38d5f585170bceae9e6a648850dfdfa90fc5..3f6218e13f75152185292df3dfb6b5bb
  # Target model for test-speculative-rejection-sampling
  set(SPEC_TARGET_DIR "${CMAKE_CURRENT_BINARY_DIR}/test-speculative-models/target")
  file(MAKE_DIRECTORY "${SPEC_TARGET_DIR}")
-@@ -300,6 +327,10 @@ llama_build(test-fusion.cpp)
+@@ -300,6 +326,10 @@ llama_build(test-fusion.cpp)
  llama_build_and_test(test-chat-peg-parser.cpp peg-parser/simple-tokenize.cpp  LABEL behavior)
  llama_build_and_test(test-jinja.cpp  LABEL behavior)
  llama_test(test-jinja  NAME test-jinja-py  ARGS -py  LABEL "python behavior")
@@ -7960,7 +7890,7 @@ index 46fd38d5f585170bceae9e6a648850dfdfa90fc5..3f6218e13f75152185292df3dfb6b5bb
  llama_test_cmd(python3
      NAME test-conversion-fp8
      LABEL "python behavior"
-@@ -315,6 +346,10 @@ llama_test_cmd(python3
+@@ -315,6 +345,10 @@ llama_test_cmd(python3
  llama_build_and_test(test-json-schema.cpp  LABEL behavior)
  llama_build_and_test(test-chat-auto-parser.cpp  LABEL behavior  WORKING_DIRECTORY ${PROJECT_SOURCE_DIR})
  llama_build_and_test(test-chat-template.cpp  LABEL behavior)
@@ -10975,3 +10905,6 @@ index 0000000000000000000000000000000000000000..d09acccb4434eb7fbc05f3bf09a88763
 +    if (skippy_retire_verify_checkpoint_exact(checkpoints, 10, 3)) return 6;
 +    return 0;
 +}
+-- 
+2.54.0 (Apple Git-157)
+

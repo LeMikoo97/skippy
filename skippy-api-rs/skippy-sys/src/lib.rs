@@ -852,6 +852,41 @@ pub mod ffi {
         end: i32,
     }
 
+    #[repr(i32)]
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+    enum StageStateKind {
+        KvKey = 0,
+        KvValue = 1,
+        RecurrentConv = 2,
+        RecurrentSsm = 3,
+        DerivedPersistent = 4,
+    }
+
+    #[repr(i32)]
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+    enum StageStateAccess {
+        Write = 0,
+        Read = 1,
+    }
+
+    #[repr(i32)]
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+    enum StageStateResidency {
+        PerStage = 0,
+        LayerLocal = 1,
+    }
+
+    /// Persistent-state effect emitted for one profile of a realized stage.
+    #[derive(Debug, Clone, PartialEq, Eq, Hash)]
+    struct StageStateEffectRecord {
+        identity: String,
+        kind: StageStateKind,
+        access: StageStateAccess,
+        residency: StageStateResidency,
+        layer: i32,
+        write_ordinal: i64,
+    }
+
     /// Semantic identity and tensor binding of one activation frontier value.
     #[derive(Debug, Clone, PartialEq, Eq, Hash)]
     struct StageValueBinding {
@@ -859,19 +894,34 @@ pub mod ffi {
         binding: String,
     }
 
-    /// Activation frontier for one execution profile of a realized stage.
+    /// Activation frontier and realized descriptors for one execution profile of a stage.
     #[derive(Debug, Clone, PartialEq, Eq, Hash)]
     struct StageProfileFrontier {
         profile_id: String,
+        graph_identity: String,
+        profile_identity: String,
+        slice_identity: String,
+        source_snapshot_identity: String,
+        graph_configuration_id: String,
+        backend_id: String,
+        n_tokens: u32,
+        n_sequences: u32,
+        n_outputs: u32,
+        n_recurrent_rollback_sequences: u32,
         activation_imports: Vec<StageValueBinding>,
         activation_exports: Vec<StageValueBinding>,
+        request_inputs: Vec<StageValueBinding>,
+        state_effects: Vec<StageStateEffectRecord>,
     }
 
     /// One materialized stage plan returned by [`plan_gguf_stages`].
     #[derive(Debug, Clone, PartialEq, Eq)]
     struct RealizedStagePlanRecord {
+        package_id: String,
+        plan_id: String,
         layer_start: i32,
         layer_end: i32,
+        layer_count: i32,
         resident_tensor_names: Vec<String>,
         execution_contract: String,
         profiles: Vec<StageProfileFrontier>,
@@ -1557,6 +1607,7 @@ impl<'a> AsrAbort<'a> {
 
 pub use ffi::*;
 
+pub mod events;
 pub mod receipts;
 
 /// The cxx version these bindings were generated with; `UniquePtr` lives here.

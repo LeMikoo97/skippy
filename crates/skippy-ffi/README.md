@@ -193,8 +193,6 @@ Opaque handles are caller-owned after successful creation:
 | --- | --- | --- |
 | `skippy_model` | `skippy_model_open` | `skippy_model_free` |
 | `skippy_session` | `skippy_session_create` | `skippy_session_free` |
-| `skippy_stage_planner` | `skippy_stage_planner_create_v1` | `skippy_stage_planner_free` |
-| `skippy_stage_plan` | `skippy_stage_planner_realize_v1` | `skippy_stage_plan_free` |
 
 Buffer-writing functions use the usual C ABI sizing pattern: the caller passes a
 pointer, a capacity, and an output byte/count pointer. If the buffer is too
@@ -255,12 +253,12 @@ read it directly:
 | `NATIVE_MTP_N1` | `1 << 25` | Typed, non-frame native MTP draft sideband |
 | `NGRAM_CACHE_DRAFT` | `1 << 26` | Stateful request-local llama.cpp `ngram-cache` proposer |
 | `ACTIVATION_BOUNDARY` | `1 << 29` | Graph activation-boundary negotiation between adjacent stages (main-owned, unrelated to runtime events) |
-| `RUNTIME_EVENT_REPORTER` | `1 << 31` | `skippy_set_runtime_event_reporter`/`skippy_clear_runtime_event_reporter` process-global reporter |
-| `MODEL_LOAD_EVENTS_V2` | `1 << 32` | `skippy_emit_model_load_event_v2` coarse load-phase/memory/tensor/tokenizer facts |
-| `KV_EVENTS` | `1 << 33` | `skippy_emit_kv_event` KV/cache init, pressure, and capacity facts |
-| `DEVICE_EVENTS` | `1 << 34` | `skippy_emit_device_event` backend/device readiness and resource facts |
-| `DIAGNOSTIC_EVENTS` | `1 << 35` | `skippy_emit_diagnostic_event` warning/failure/invariant facts |
-| `UNLOAD_EVENTS` | `1 << 36` | `skippy_emit_unload_event` unload lifecycle facts |
+| `RUNTIME_EVENT_REPORTER` | `1 << 31` | `llama_set_runtime_event_callback`/`llama_clear_runtime_event_callback` process-global reporter (wrapped via `skippy::events`) |
+| `MODEL_LOAD_EVENTS_V2` | `1 << 32` | `llama_emit_runtime_event_v1` coarse load-phase/memory/tensor/tokenizer facts |
+| `KV_EVENTS` | `1 << 33` | `llama_emit_runtime_event_v1` KV/cache init, pressure, and capacity facts |
+| `DEVICE_EVENTS` | `1 << 34` | `llama_emit_runtime_event_v1` backend/device readiness and resource facts |
+| `DIAGNOSTIC_EVENTS` | `1 << 35` | `llama_emit_runtime_event_v1` warning/failure/invariant facts |
+| `UNLOAD_EVENTS` | `1 << 36` | `llama_emit_runtime_event_v1` unload lifecycle facts |
 
 Each of bits 31-36 is probed independently by `skippy-runtime`'s capability
 probe (`probe_capabilities()`): a family whose bit is unset falls back

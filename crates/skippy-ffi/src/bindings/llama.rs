@@ -628,6 +628,56 @@ unsafe extern "C" {
 unsafe extern "C" {
     pub fn llama_log_set(log_callback: ggml_log_callback, user_data: *mut ::std::os::raw::c_void);
 }
+pub type llama_runtime_event_category = u32;
+pub type llama_runtime_event_kind = u32;
+pub type llama_runtime_event_emitter_kind = u32;
+pub type llama_runtime_event_progress_unit = u32;
+pub type llama_runtime_event_failure_code = u32;
+#[repr(C)]
+#[derive(Debug, Copy, Clone, PartialEq)]
+pub struct llama_runtime_event_v1 {
+    pub abi_version: u32,
+    pub struct_size: u32,
+    pub category: llama_runtime_event_category,
+    pub kind: llama_runtime_event_kind,
+    pub emitter: llama_runtime_event_emitter_kind,
+    pub reserved0: u32,
+    pub sequence: u64,
+    pub timestamp_mono_ns: u64,
+    pub model_id: u64,
+    pub stage_id: u64,
+    pub session_id: u64,
+    pub progress_current: u64,
+    pub progress_total: u64,
+    pub progress_unit: llama_runtime_event_progress_unit,
+    pub failure_code: llama_runtime_event_failure_code,
+    pub status: i32,
+    pub reserved1: u32,
+    pub detail_ptr: *const ::std::os::raw::c_char,
+    pub detail_len: u64,
+    pub numeric_summary_0: u64,
+    pub numeric_summary_1: u64,
+    pub numeric_summary_2: u64,
+    pub numeric_summary_3: u64,
+}
+pub type llama_runtime_event_cb = ::std::option::Option<
+    unsafe extern "C" fn(
+        user_data: *mut ::std::os::raw::c_void,
+        event: *const llama_runtime_event_v1,
+    ),
+>;
+unsafe extern "C" {
+    pub fn llama_set_runtime_event_callback(
+        cb: llama_runtime_event_cb,
+        user_data: *mut ::std::os::raw::c_void,
+    );
+}
+unsafe extern "C" {
+    pub fn llama_clear_runtime_event_callback();
+}
+unsafe extern "C" {
+    pub fn llama_emit_runtime_event_v1(event: *const llama_runtime_event_v1);
+}
 #[repr(C)]
 #[derive(Debug, Copy, Clone, PartialEq)]
 pub struct llama_perf_context_data {

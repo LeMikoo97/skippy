@@ -2,72 +2,65 @@
 #include "llama/backend.h"
 
 #include "llama/model_inventory.h"
+#include "skippy/narrow.h"
 
 #include <algorithm>
-#include <deque>
+#include <array>
+#include <cstddef>
+#include <cstdint>
 #include <limits>
 #include <ranges>
-#include <unordered_map>
+#include <span>
+#include <string>
+#include <string_view>
 #include <utility>
+#include <vector>
 
 namespace skippy::llama {
 namespace {
 
-PlanError code_for(enum skippy_status status) noexcept {
+constexpr std::size_t kErrBufSize = 1024;
+
+PlanError code_for(enum llama_stage_plan_status status) noexcept {
     switch (status) {
-    case SKIPPY_STATUS_OK:
-    case SKIPPY_STATUS_IO_ERROR:
-    case SKIPPY_STATUS_MODEL_ERROR:
-    case SKIPPY_STATUS_RUNTIME_ERROR:
-    case SKIPPY_STATUS_ERROR: return PlanError::BackendFailed;
-    case SKIPPY_STATUS_INVALID_ARGUMENT:
-    case SKIPPY_STATUS_UNSUPPORTED:
-    case SKIPPY_STATUS_BUFFER_TOO_SMALL: return PlanError::Rejected;
+    case LLAMA_STAGE_PLAN_OK:
+    case LLAMA_STAGE_PLAN_RUNTIME_ERROR: return PlanError::BackendFailed;
+    case LLAMA_STAGE_PLAN_INVALID_ARGUMENT:
+    case LLAMA_STAGE_PLAN_UNSUPPORTED: return PlanError::Rejected;
     }
     return PlanError::BackendFailed;
 }
 
-/// Owns the native error until it is consumed, so no path leaks it.
-struct ErrorSlot {
-    skippy_error* raw = nullptr;
-
-    ErrorSlot() = default;
-    ErrorSlot(const ErrorSlot&) = delete;
-    ErrorSlot& operator=(const ErrorSlot&) = delete;
-
-    ~ErrorSlot() {
-        if (raw != nullptr) skippy_error_free(raw);
-    }
-};
-
-/// Turns a native status into our value type, consuming the message.
-std::expected<void, PlanFailure> check(enum skippy_status status, ErrorSlot& error) {
-    if (status == SKIPPY_STATUS_OK) return {};
-    PlanFailure failure{.code = code_for(status), .message = {}};
-    if (error.raw != nullptr) {
-        if (error.raw->message != nullptr) failure.message = error.raw->message;
-        skippy_error_free(error.raw);
-        error.raw = nullptr;
-    }
-    return std::unexpected(std::move(failure));
+/// Turns a native status and stack error buffer into our value type.
+std::expected<void, PlanFailure> check(enum llama_stage_plan_status status,
+                                       std::span<const char> err_buf) {
+    if (status == LLAMA_STAGE_PLAN_OK) return {};
+    const auto nul = std::ranges::find(err_buf, '\0');
+    const std::size_t len = std::span<const char>{err_buf.begin(), nul}.size();
+    return std::unexpected(PlanFailure{
+        .code = code_for(status),
+        .message = std::string{err_buf.data(), len},
+    });
 }
 
 /// A borrowed view of a plan string. The native plan storage is immutable for
 /// the plan's lifetime, so the view is valid until the plan is freed — callers
 /// copy into owned storage exactly once, which is what the getter loop on the
 /// other side of the benchmark does too.
-std::expected<std::string_view, PlanFailure> read_view(const skippy_stage_plan& plan,
-                                                       skippy_stage_plan_string_ref_v1 reference) {
-    ErrorSlot error;
+std::expected<std::string_view, PlanFailure> read_view(const llama_stage_plan& plan,
+                                                       llama_stage_plan_string_ref_v1 reference) {
+    std::array<char, kErrBufSize> err_buf{};
+    // NOLINTNEXTLINE(skippy-no-raw-pointer): C ABI out-pointer for string view inside immutable plan
     const char* data = nullptr;
     std::size_t length = 0;
-    const auto status = skippy_stage_plan_string_v1(&plan, reference, &data, &length, &error.raw);
-    if (auto ok = check(status, error); !ok.has_value()) return std::unexpected(ok.error());
+    const auto status = llama_stage_plan_string_v1(&plan, reference, &data, &length, err_buf.data(),
+                                                   err_buf.size());
+    if (auto ok = check(status, err_buf); !ok.has_value()) return std::unexpected(ok.error());
     return std::string_view{data, length};
 }
 
-std::expected<std::string, PlanFailure> read_string(const skippy_stage_plan& plan,
-                                                    skippy_stage_plan_string_ref_v1 reference) {
+std::expected<std::string, PlanFailure> read_string(const llama_stage_plan& plan,
+                                                    llama_stage_plan_string_ref_v1 reference) {
     auto view = read_view(plan, reference);
     if (!view.has_value()) return std::unexpected(view.error());
     return std::string{view->data(), view->size()};
@@ -80,23 +73,24 @@ std::expected<std::string, PlanFailure> read_string(const skippy_stage_plan& pla
 // parse_pooling rejecting out-of-range values is the same pattern.
 std::optional<StateKind> state_kind_of(std::int32_t value) noexcept {
     switch (value) {
-    case SKIPPY_STAGE_PLAN_STATE_KV_KEY: return StateKind::KvKey;
-    case SKIPPY_STAGE_PLAN_STATE_KV_VALUE: return StateKind::KvValue;
-    case SKIPPY_STAGE_PLAN_STATE_RECURRENT_CONV: return StateKind::RecurrentConvolution;
-    case SKIPPY_STAGE_PLAN_STATE_RECURRENT_SSM: return StateKind::RecurrentSsm;
+    case LLAMA_STAGE_PLAN_STATE_KV_KEY: return StateKind::KvKey;
+    case LLAMA_STAGE_PLAN_STATE_KV_VALUE: return StateKind::KvValue;
+    case LLAMA_STAGE_PLAN_STATE_RECURRENT_CONV: return StateKind::RecurrentConvolution;
+    case LLAMA_STAGE_PLAN_STATE_RECURRENT_SSM: return StateKind::RecurrentSsm;
+    case LLAMA_STAGE_PLAN_STATE_DERIVED_PERSISTENT: return StateKind::DerivedPersistent;
     default: return std::nullopt;
     }
 }
 
 std::optional<StateAccess> access_of(std::int32_t value) noexcept {
-    if (value == SKIPPY_STAGE_PLAN_STATE_WRITE) return StateAccess::Write;
-    if (value == SKIPPY_STAGE_PLAN_STATE_READ) return StateAccess::Read;
+    if (value == LLAMA_STAGE_PLAN_STATE_WRITE) return StateAccess::Write;
+    if (value == LLAMA_STAGE_PLAN_STATE_READ) return StateAccess::Read;
     return std::nullopt;
 }
 
 std::optional<StateResidency> residency_of(std::int32_t value) noexcept {
-    if (value == SKIPPY_STAGE_PLAN_STATE_PER_STAGE) return StateResidency::PerStage;
-    if (value == SKIPPY_STAGE_PLAN_STATE_LAYER_LOCAL) return StateResidency::LayerLocal;
+    if (value == LLAMA_STAGE_PLAN_STATE_PER_STAGE) return StateResidency::PerStage;
+    if (value == LLAMA_STAGE_PLAN_STATE_LAYER_LOCAL) return StateResidency::LayerLocal;
     return std::nullopt;
 }
 
@@ -104,9 +98,11 @@ namespace {
 /// Appends bytes to an arena and returns the slice naming them; the twin of
 /// the helper in stage_plan.cpp for the direct-to-plan materialise path.
 ArenaSlice arena_put(std::string& arena, std::string_view bytes) {
+    const auto offset = skippy::narrow<std::uint32_t>(arena.size());
+    const auto length = skippy::narrow<std::uint32_t>(bytes.size());
     const ArenaSlice slice{
-        .offset = static_cast<std::uint32_t>(arena.size()),
-        .length = static_cast<std::uint32_t>(bytes.size()),
+        .offset = offset.value_or(0),
+        .length = length.value_or(0),
     };
     arena.append(bytes);
     return slice;
@@ -114,18 +110,24 @@ ArenaSlice arena_put(std::string& arena, std::string_view bytes) {
 } // namespace
 
 std::expected<void, PlanFailure>
-append_values(const skippy_stage_plan& plan, std::size_t profile_index,
-              skippy_stage_plan_value_kind kind, std::uint64_t count,
+append_values(const llama_stage_plan& plan, std::size_t profile_index,
+              llama_stage_plan_value_kind kind, std::uint64_t count,
               std::vector<FrontierValue>& storage, std::string& arena) {
-    for (const std::size_t index :
-         std::views::iota(std::size_t{0}, static_cast<std::size_t>(count))) {
-        skippy_stage_plan_value_desc_v1 desc{};
-        desc.abi_version = SKIPPY_STAGE_PLAN_VALUE_DESC_V1_ABI_VERSION;
+    const auto bounded_count = skippy::narrow<std::size_t>(count);
+    if (!bounded_count.has_value()) {
+        return std::unexpected(PlanFailure{
+            .code = PlanError::Rejected,
+            .message = "value count exceeds addressable range",
+        });
+    }
+    for (const std::size_t index : std::views::iota(std::size_t{0}, *bounded_count)) {
+        llama_stage_plan_value_desc_v1 desc{};
+        desc.abi_version = LLAMA_STAGE_PLAN_VALUE_DESC_V1_ABI_VERSION;
         desc.struct_size = sizeof(desc);
-        ErrorSlot error;
-        const auto status =
-            skippy_stage_plan_value_at_v1(&plan, profile_index, kind, index, &desc, &error.raw);
-        if (auto ok = check(status, error); !ok.has_value()) return std::unexpected(ok.error());
+        std::array<char, kErrBufSize> err_buf{};
+        const auto status = llama_stage_plan_value_at_v1(&plan, profile_index, kind, index, &desc,
+                                                         err_buf.data(), err_buf.size());
+        if (auto ok = check(status, err_buf); !ok.has_value()) return std::unexpected(ok.error());
 
         auto identity = read_view(plan, desc.identity);
         if (!identity.has_value()) return std::unexpected(identity.error());
@@ -144,19 +146,25 @@ append_values(const skippy_stage_plan& plan, std::size_t profile_index,
 }
 
 // NOLINTBEGIN(bugprone-easily-swappable-parameters): lint card P2-12
-std::expected<void, PlanFailure> append_states(const skippy_stage_plan& plan,
+std::expected<void, PlanFailure> append_states(const llama_stage_plan& plan,
                                                std::size_t profile_index, std::uint64_t count,
                                                std::vector<StateEffect>& storage) {
     // NOLINTEND(bugprone-easily-swappable-parameters)
-    for (const std::size_t index :
-         std::views::iota(std::size_t{0}, static_cast<std::size_t>(count))) {
-        skippy_stage_plan_state_desc_v1 desc{};
-        desc.abi_version = SKIPPY_STAGE_PLAN_STATE_DESC_V1_ABI_VERSION;
+    const auto bounded_count = skippy::narrow<std::size_t>(count);
+    if (!bounded_count.has_value()) {
+        return std::unexpected(PlanFailure{
+            .code = PlanError::Rejected,
+            .message = "state effect count exceeds addressable range",
+        });
+    }
+    for (const std::size_t index : std::views::iota(std::size_t{0}, *bounded_count)) {
+        llama_stage_plan_state_desc_v1 desc{};
+        desc.abi_version = LLAMA_STAGE_PLAN_STATE_DESC_V1_ABI_VERSION;
         desc.struct_size = sizeof(desc);
-        ErrorSlot error;
-        const auto status =
-            skippy_stage_plan_state_at_v1(&plan, profile_index, index, &desc, &error.raw);
-        if (auto ok = check(status, error); !ok.has_value()) return std::unexpected(ok.error());
+        std::array<char, kErrBufSize> err_buf{};
+        const auto status = llama_stage_plan_state_at_v1(&plan, profile_index, index, &desc,
+                                                         err_buf.data(), err_buf.size());
+        if (auto ok = check(status, err_buf); !ok.has_value()) return std::unexpected(ok.error());
 
         const auto kind = state_kind_of(desc.kind);
         const auto access = access_of(desc.access);
@@ -185,22 +193,22 @@ std::expected<void, PlanFailure> append_states(const skippy_stage_plan& plan,
     return {};
 }
 
-std::expected<skippy_stage_plan_desc_v1, PlanFailure> describe(const skippy_stage_plan& plan) {
-    skippy_stage_plan_desc_v1 desc{};
-    desc.abi_version = SKIPPY_STAGE_PLAN_DESC_V1_ABI_VERSION;
+std::expected<llama_stage_plan_desc_v1, PlanFailure> describe(const llama_stage_plan& plan) {
+    llama_stage_plan_desc_v1 desc{};
+    desc.abi_version = LLAMA_STAGE_PLAN_DESC_V1_ABI_VERSION;
     desc.struct_size = sizeof(desc);
-    ErrorSlot error;
-    const auto status = skippy_stage_plan_describe_v1(&plan, &desc, &error.raw);
-    if (auto ok = check(status, error); !ok.has_value()) return std::unexpected(ok.error());
+    std::array<char, kErrBufSize> err_buf{};
+    const auto status = llama_stage_plan_describe_v1(&plan, &desc, err_buf.data(), err_buf.size());
+    if (auto ok = check(status, err_buf); !ok.has_value()) return std::unexpected(ok.error());
     return desc;
 }
 
-std::vector<skippy_stage_planner_tensor_v1> native_tensors(const StagePlannerInputs& inputs) {
-    std::vector<skippy_stage_planner_tensor_v1> tensors;
+std::vector<llama_stage_planner_tensor_v1> native_tensors(const StagePlannerInputs& inputs) {
+    std::vector<llama_stage_planner_tensor_v1> tensors;
     tensors.reserve(inputs.tensors.size());
     for (const PackageTensor& tensor : inputs.tensors) {
-        skippy_stage_planner_tensor_v1 entry{};
-        entry.abi_version = SKIPPY_STAGE_PLANNER_TENSOR_V1_ABI_VERSION;
+        llama_stage_planner_tensor_v1 entry{};
+        entry.abi_version = LLAMA_STAGE_PLANNER_TENSOR_V1_ABI_VERSION;
         entry.struct_size = sizeof(entry);
         entry.tensor_id = tensor.id.value.c_str();
         entry.native_name = tensor.native_name.c_str();
@@ -215,12 +223,12 @@ std::vector<skippy_stage_planner_tensor_v1> native_tensors(const StagePlannerInp
     return tensors;
 }
 
-std::vector<skippy_stage_planner_profile_v1> native_profiles(const StagePlannerInputs& inputs) {
-    std::vector<skippy_stage_planner_profile_v1> profiles;
+std::vector<llama_stage_planner_profile_v1> native_profiles(const StagePlannerInputs& inputs) {
+    std::vector<llama_stage_planner_profile_v1> profiles;
     profiles.reserve(inputs.profiles.size());
     for (const ProfileSpec& profile : inputs.profiles) {
-        skippy_stage_planner_profile_v1 entry{};
-        entry.abi_version = SKIPPY_STAGE_PLANNER_PROFILE_V1_ABI_VERSION;
+        llama_stage_planner_profile_v1 entry{};
+        entry.abi_version = LLAMA_STAGE_PLANNER_PROFILE_V1_ABI_VERSION;
         entry.struct_size = sizeof(entry);
         entry.profile_id = profile.id.value.c_str();
         entry.n_tokens = profile.tokens;
@@ -234,27 +242,30 @@ std::vector<skippy_stage_planner_profile_v1> native_profiles(const StagePlannerI
 
 } // namespace
 
-void StagePlanDeleter::operator()(skippy_stage_plan* plan) const noexcept {
-    if (plan != nullptr) skippy_stage_plan_free(plan);
+// NOLINTNEXTLINE(skippy-no-raw-pointer): C ABI custom deleter for llama_stage_plan*
+void StagePlanDeleter::operator()(llama_stage_plan* plan) const noexcept {
+    if (plan != nullptr) llama_stage_plan_free(plan);
 }
 
-void StagePlannerDeleter::operator()(skippy_stage_planner* planner) const noexcept {
-    if (planner != nullptr) skippy_stage_planner_free(planner);
+// NOLINTNEXTLINE(skippy-no-raw-pointer): C ABI custom deleter for llama_stage_planner*
+void StagePlannerDeleter::operator()(llama_stage_planner* planner) const noexcept {
+    if (planner != nullptr) llama_stage_planner_free(planner);
 }
 
 std::expected<StagePlanner, PlanFailure> StagePlanner::create(const StagePlannerInputs& inputs) {
     return validate_inputs(inputs).and_then([&] -> std::expected<StagePlanner, PlanFailure> {
-        std::vector<std::string> shard_storage = inputs.shard_paths;
+        const std::vector<std::string>& shard_storage = inputs.shard_paths;
+        // NOLINTNEXTLINE(skippy-no-raw-pointer): llama_stage_planner_config_v1 takes const char* const*
         std::vector<const char*> shards;
         shards.reserve(shard_storage.size());
         for (const std::string& path : shard_storage)
             shards.push_back(path.c_str());
 
-        const std::vector<skippy_stage_planner_tensor_v1> tensors = native_tensors(inputs);
-        const std::vector<skippy_stage_planner_profile_v1> profiles = native_profiles(inputs);
+        const std::vector<llama_stage_planner_tensor_v1> tensors = native_tensors(inputs);
+        const std::vector<llama_stage_planner_profile_v1> profiles = native_profiles(inputs);
 
-        skippy_stage_planner_config_v1 config{};
-        config.abi_version = SKIPPY_STAGE_PLANNER_CONFIG_V1_ABI_VERSION;
+        llama_stage_planner_config_v1 config{};
+        config.abi_version = LLAMA_STAGE_PLANNER_CONFIG_V1_ABI_VERSION;
         config.struct_size = sizeof(config);
         config.package_id = inputs.package.value.c_str();
         config.shard_paths = shards.data();
@@ -266,10 +277,12 @@ std::expected<StagePlanner, PlanFailure> StagePlanner::create(const StagePlanner
         config.graph_configuration_id = inputs.graph_configuration.value.c_str();
         config.backend_id = inputs.backend.value.c_str();
 
-        ErrorSlot error;
-        skippy_stage_planner* planner = nullptr;
-        const auto status = skippy_stage_planner_create_v1(&config, &planner, &error.raw);
-        if (auto ok = check(status, error); !ok.has_value()) return std::unexpected(ok.error());
+        std::array<char, kErrBufSize> err_buf{};
+        // NOLINTNEXTLINE(skippy-no-raw-pointer): C ABI out-handle immediately owned by StagePlanner
+        llama_stage_planner* planner = nullptr;
+        const auto status =
+            llama_stage_planner_create_v1(&config, &planner, err_buf.data(), err_buf.size());
+        if (auto ok = check(status, err_buf); !ok.has_value()) return std::unexpected(ok.error());
         if (planner == nullptr) {
             return std::unexpected(PlanFailure{
                 .code = PlanError::BackendFailed,
@@ -289,18 +302,19 @@ std::expected<StagePlanHandle, PlanFailure> StagePlanner::realize(LayerRange ran
             .message = "planner is not loaded",
         });
     }
-    ErrorSlot error;
-    skippy_stage_plan* plan = nullptr;
-    const auto status =
-        skippy_stage_planner_realize_v1(planner_.get(), range.start, range.end, &plan, &error.raw);
-    if (auto ok = check(status, error); !ok.has_value()) return std::unexpected(ok.error());
+    std::array<char, kErrBufSize> err_buf{};
+    // NOLINTNEXTLINE(skippy-no-raw-pointer): C ABI out-handle immediately owned by StagePlanHandle
+    llama_stage_plan* plan = nullptr;
+    const auto status = llama_stage_planner_realize_v1(planner_.get(), range.start, range.end,
+                                                       &plan, err_buf.data(), err_buf.size());
+    if (auto ok = check(status, err_buf); !ok.has_value()) return std::unexpected(ok.error());
     if (plan == nullptr) {
         return std::unexpected(PlanFailure{
             .code = PlanError::BackendFailed,
             .message = "realize was accepted but returned no plan",
         });
     }
-    return StagePlanHandle{std::unique_ptr<skippy_stage_plan, StagePlanDeleter>{plan}};
+    return StagePlanHandle{std::unique_ptr<llama_stage_plan, StagePlanDeleter>{plan}};
 }
 
 std::expected<LayerRange, PlanFailure> StagePlanHandle::range() const {
@@ -315,15 +329,16 @@ std::expected<LayerRange, PlanFailure> StagePlanHandle::range() const {
     return LayerRange{.start = desc->layer_start, .end = desc->layer_end};
 }
 
-std::expected<void, PlanFailure> materialize_profile(const skippy_stage_plan& plan,
+std::expected<void, PlanFailure> materialize_profile(const llama_stage_plan& plan,
                                                      std::size_t index, LayerRange range,
                                                      StagePlan& into) {
-    skippy_stage_plan_profile_desc_v1 desc{};
-    desc.abi_version = SKIPPY_STAGE_PLAN_PROFILE_DESC_V1_ABI_VERSION;
+    llama_stage_plan_profile_desc_v1 desc{};
+    desc.abi_version = LLAMA_STAGE_PLAN_PROFILE_DESC_V1_ABI_VERSION;
     desc.struct_size = sizeof(desc);
-    ErrorSlot error;
-    const auto status = skippy_stage_plan_profile_at_v1(&plan, index, &desc, &error.raw);
-    if (auto ok = check(status, error); !ok.has_value()) return std::unexpected(ok.error());
+    std::array<char, kErrBufSize> err_buf{};
+    const auto status =
+        llama_stage_plan_profile_at_v1(&plan, index, &desc, err_buf.data(), err_buf.size());
+    if (auto ok = check(status, err_buf); !ok.has_value()) return std::unexpected(ok.error());
 
     PlanProfile profile;
     profile.tokens = desc.n_tokens;
@@ -332,7 +347,7 @@ std::expected<void, PlanFailure> materialize_profile(const skippy_stage_plan& pl
     profile.recurrent_rollback_sequences = desc.n_recurrent_rollback_sequences;
     profile.slice_range = range;
 
-    const auto assign = [&](skippy_stage_plan_string_ref_v1 reference, auto& target) {
+    const auto assign = [&](llama_stage_plan_string_ref_v1 reference, auto& target) {
         auto text = read_string(plan, reference);
         if (!text.has_value()) return false;
         target.value = std::move(*text);
@@ -360,25 +375,21 @@ std::expected<void, PlanFailure> materialize_profile(const skippy_stage_plan& pl
     const std::size_t exports = into.activation_exports.size();
     const std::size_t requests = into.request_inputs.size();
     const std::size_t effects = into.state_effects.size();
-    (void)imports;
-    (void)exports;
-    (void)requests;
-    (void)effects;
 
-    if (auto failure = append_values(plan, index, SKIPPY_STAGE_PLAN_VALUE_ACTIVATION_IMPORT,
+    if (auto failure = append_values(plan, index, LLAMA_STAGE_PLAN_VALUE_ACTIVATION_IMPORT,
                                      desc.activation_import_count, into.activation_imports,
                                      into.identity_arena);
         !failure.has_value()) {
         return failure;
     }
-    if (auto failure = append_values(plan, index, SKIPPY_STAGE_PLAN_VALUE_ACTIVATION_EXPORT,
+    if (auto failure = append_values(plan, index, LLAMA_STAGE_PLAN_VALUE_ACTIVATION_EXPORT,
                                      desc.activation_export_count, into.activation_exports,
                                      into.identity_arena);
         !failure.has_value()) {
         return failure;
     }
     if (auto failure =
-            append_values(plan, index, SKIPPY_STAGE_PLAN_VALUE_REQUEST_INPUT,
+            append_values(plan, index, LLAMA_STAGE_PLAN_VALUE_REQUEST_INPUT,
                           desc.request_input_count, into.request_inputs, into.identity_arena);
         !failure.has_value()) {
         return failure;
@@ -391,20 +402,22 @@ std::expected<void, PlanFailure> materialize_profile(const skippy_stage_plan& pl
     // Positions, not spans: a stored span dangles when a later profile's
     // appends grow the flat vectors (StagePlan::append records the same way).
     profile.activation_imports = ValueRange{
-        .offset = static_cast<std::uint32_t>(imports),
-        .count = static_cast<std::uint32_t>(into.activation_imports.size() - imports),
+        .offset = skippy::narrow<std::uint32_t>(imports).value_or(0),
+        .count =
+            skippy::narrow<std::uint32_t>(into.activation_imports.size() - imports).value_or(0),
     };
     profile.activation_exports = ValueRange{
-        .offset = static_cast<std::uint32_t>(exports),
-        .count = static_cast<std::uint32_t>(into.activation_exports.size() - exports),
+        .offset = skippy::narrow<std::uint32_t>(exports).value_or(0),
+        .count =
+            skippy::narrow<std::uint32_t>(into.activation_exports.size() - exports).value_or(0),
     };
     profile.request_inputs = ValueRange{
-        .offset = static_cast<std::uint32_t>(requests),
-        .count = static_cast<std::uint32_t>(into.request_inputs.size() - requests),
+        .offset = skippy::narrow<std::uint32_t>(requests).value_or(0),
+        .count = skippy::narrow<std::uint32_t>(into.request_inputs.size() - requests).value_or(0),
     };
     profile.state_effects = ValueRange{
-        .offset = static_cast<std::uint32_t>(effects),
-        .count = static_cast<std::uint32_t>(into.state_effects.size() - effects),
+        .offset = skippy::narrow<std::uint32_t>(effects).value_or(0),
+        .count = skippy::narrow<std::uint32_t>(into.state_effects.size() - effects).value_or(0),
     };
     into.profiles.push_back(std::move(profile));
     return {};
@@ -453,16 +466,17 @@ std::expected<StagePlan, PlanFailure> StagePlanHandle::materialize() const {
         });
     }
 
-    const auto resident_count = static_cast<std::size_t>(desc->resident_tensor_count);
+    const auto resident_count = static_cast<std::size_t>(
+        desc->resident_tensor_count); // bounded by: <= kMaxResidentIdentities checked above
     plan.resident_identities.reserve(resident_count);
     for (const std::size_t index : std::views::iota(std::size_t{0}, resident_count)) {
-        skippy_stage_plan_value_desc_v1 value{};
-        value.abi_version = SKIPPY_STAGE_PLAN_VALUE_DESC_V1_ABI_VERSION;
+        llama_stage_plan_value_desc_v1 value{};
+        value.abi_version = LLAMA_STAGE_PLAN_VALUE_DESC_V1_ABI_VERSION;
         value.struct_size = sizeof(value);
-        ErrorSlot error;
-        const auto status =
-            skippy_stage_plan_resident_tensor_at_v1(plan_.get(), index, &value, &error.raw);
-        if (auto ok = check(status, error); !ok.has_value()) return std::unexpected(ok.error());
+        std::array<char, kErrBufSize> err_buf{};
+        const auto status = llama_stage_plan_resident_tensor_at_v1(plan_.get(), index, &value,
+                                                                   err_buf.data(), err_buf.size());
+        if (auto ok = check(status, err_buf); !ok.has_value()) return std::unexpected(ok.error());
         auto identity = read_view(*plan_, value.identity);
         if (!identity.has_value()) return std::unexpected(identity.error());
         plan.resident_identities.push_back(TensorSlice{
@@ -470,7 +484,8 @@ std::expected<StagePlan, PlanFailure> StagePlanHandle::materialize() const {
         });
     }
 
-    const auto profile_count = static_cast<std::size_t>(desc->profile_count);
+    const auto profile_count =
+        static_cast<std::size_t>(desc->profile_count); // bounded by: <= kMaxProfiles checked above
     plan.profiles.reserve(profile_count);
     for (const std::size_t index : std::views::iota(std::size_t{0}, profile_count)) {
         if (auto failure = materialize_profile(*plan_, index, plan.range, plan);
@@ -484,6 +499,67 @@ std::expected<StagePlan, PlanFailure> StagePlanHandle::materialize() const {
             PlanFailure{.code = failure.error(), .message = "materialized plan is invalid"});
     }
     return plan;
+}
+
+std::expected<std::vector<StageStateEffectRecord>, PlanFailure>
+StagePlanHandle::state_effects_with_identities(std::size_t profile_index) const {
+    if (plan_ == nullptr) {
+        return std::unexpected(
+            PlanFailure{.code = PlanError::Rejected, .message = "plan is not loaded"});
+    }
+    llama_stage_plan_profile_desc_v1 profile{};
+    profile.abi_version = LLAMA_STAGE_PLAN_PROFILE_DESC_V1_ABI_VERSION;
+    profile.struct_size = sizeof(profile);
+    std::array<char, kErrBufSize> err_buf{};
+    const auto profile_status = llama_stage_plan_profile_at_v1(plan_.get(), profile_index, &profile,
+                                                               err_buf.data(), err_buf.size());
+    if (auto ok = check(profile_status, err_buf); !ok.has_value()) {
+        return std::unexpected(ok.error());
+    }
+    constexpr std::uint64_t kMaxStateEffects = 65536;
+    if (profile.state_effect_count > kMaxStateEffects) {
+        return std::unexpected(PlanFailure{
+            .code = PlanError::Rejected,
+            .message = "profile reports an implausible state effect count",
+        });
+    }
+    const auto count = static_cast<std::size_t>(
+        profile.state_effect_count); // bounded by: <= kMaxStateEffects checked above
+    std::vector<StageStateEffectRecord> effects;
+    effects.reserve(count);
+    for (const std::size_t index : std::views::iota(std::size_t{0}, count)) {
+        llama_stage_plan_state_desc_v1 desc{};
+        desc.abi_version = LLAMA_STAGE_PLAN_STATE_DESC_V1_ABI_VERSION;
+        desc.struct_size = sizeof(desc);
+        std::array<char, kErrBufSize> state_err_buf{};
+        const auto status = llama_stage_plan_state_at_v1(
+            plan_.get(), profile_index, index, &desc, state_err_buf.data(), state_err_buf.size());
+        if (auto ok = check(status, state_err_buf); !ok.has_value()) {
+            return std::unexpected(ok.error());
+        }
+        const auto kind = state_kind_of(desc.kind);
+        const auto access = access_of(desc.access);
+        const auto residency = residency_of(desc.residency);
+        if (!kind || !access || !residency) {
+            return std::unexpected(PlanFailure{
+                .code = PlanError::Rejected,
+                .message = "unknown state descriptor: kind=" + std::to_string(desc.kind) +
+                           " access=" + std::to_string(desc.access) +
+                           " residency=" + std::to_string(desc.residency),
+            });
+        }
+        auto identity = read_string(*plan_, desc.identity);
+        if (!identity.has_value()) return std::unexpected(identity.error());
+        effects.push_back(StageStateEffectRecord{
+            .kind = *kind,
+            .access = *access,
+            .layer = desc.layer,
+            .residency = *residency,
+            .write_ordinal = desc.write_ordinal,
+            .identity = std::move(*identity),
+        });
+    }
+    return effects;
 }
 
 namespace {
@@ -632,7 +708,8 @@ std::expected<PlanLease, PlanFailure> plan_model_stages(LlamaBackend& backend,
 }
 
 std::expected<void, PlanFailure> validate_chain(std::span<const StagePlanHandle> plans) {
-    std::vector<const skippy_stage_plan*> native;
+    // NOLINTNEXTLINE(skippy-no-raw-pointer): llama_stage_plan_validate_chain_v1 takes const llama_stage_plan* const*
+    std::vector<const llama_stage_plan*> native;
     native.reserve(plans.size());
     for (const StagePlanHandle& plan : plans) {
         if (!plan.valid()) {
@@ -643,10 +720,10 @@ std::expected<void, PlanFailure> validate_chain(std::span<const StagePlanHandle>
         }
         native.push_back(plan.native());
     }
-    ErrorSlot error;
-    const auto status =
-        skippy_stage_plan_validate_chain_v1(native.data(), native.size(), &error.raw);
-    return check(status, error);
+    std::array<char, kErrBufSize> err_buf{};
+    const auto status = llama_stage_plan_validate_chain_v1(native.data(), native.size(),
+                                                           err_buf.data(), err_buf.size());
+    return check(status, err_buf);
 }
 
 } // namespace skippy::llama

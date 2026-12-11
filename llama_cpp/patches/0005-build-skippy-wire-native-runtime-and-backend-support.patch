@@ -1,10 +1,10 @@
-From acaf61f0aa1f1248e590427d7aa185ae72886a5c Mon Sep 17 00:00:00 2001
+From ead95122162cf5488d8344fc99f74196869b5458 Mon Sep 17 00:00:00 2001
 From: James Dumay <james@generalinference.xyz>
 Date: Tue, 13 Oct 2026 22:06:42 +1100
 Subject: [PATCH] build(skippy): wire native runtime and backend support
 
 ---
- CMakeLists.txt                             |  17 +
+ CMakeLists.txt                             |  18 +
  common/CMakeLists.txt                      |  40 +-
  common/chat-auto-parser-generator.cpp      |  51 +-
  common/chat-diff-analyzer.cpp              |  10 +-
@@ -35,14 +35,14 @@ Subject: [PATCH] build(skippy): wire native runtime and backend support
  tools/mtmd/mtmd-helper.cpp                 |  47 +-
  tools/mtmd/mtmd-helper.h                   |  29 +
  tools/mtmd/mtmd-subcontext.cpp             |   4 +
- 31 files changed, 3056 insertions(+), 156 deletions(-)
+ 31 files changed, 3057 insertions(+), 156 deletions(-)
  create mode 100644 common/stage-chat.cpp
  create mode 100644 ggml/src/ggml-cuda/cachegen.cu
  create mode 100644 ggml/src/ggml-cuda/cachegen.cuh
  create mode 100644 ggml/src/ggml-metal/kernels/cachegen.metal
 
 diff --git a/CMakeLists.txt b/CMakeLists.txt
-index 93543defd9fd8498ae2b660c8d1b6c7077b1a6b8..190e3f31f4873b55d968704904e7e0f9ed373e66 100644
+index 93543defd9fd8498ae2b660c8d1b6c7077b1a6b8..ecf2f4e140b130983872136b13aaa639607cba95 100644
 --- a/CMakeLists.txt
 +++ b/CMakeLists.txt
 @@ -2,6 +2,18 @@ cmake_minimum_required(VERSION 3.14...3.28) # for add_link_options and implicit
@@ -64,15 +64,16 @@ index 93543defd9fd8498ae2b660c8d1b6c7077b1a6b8..190e3f31f4873b55d968704904e7e0f9
  ### llama.cpp version
  set(LLAMA_VERSION_MAJOR 1)
  set(LLAMA_VERSION_MINOR 1)
-@@ -285,6 +297,7 @@ set(LLAMA_BIN_INSTALL_DIR     ${CMAKE_INSTALL_BINDIR}     CACHE PATH "Location o
+@@ -285,6 +297,8 @@ set(LLAMA_BIN_INSTALL_DIR     ${CMAKE_INSTALL_BINDIR}     CACHE PATH "Location o
  
  set(LLAMA_PUBLIC_HEADERS
      ${CMAKE_CURRENT_SOURCE_DIR}/include/llama.h
++    ${CMAKE_CURRENT_SOURCE_DIR}/include/llama-stage-plan.h
 +    ${CMAKE_CURRENT_SOURCE_DIR}/include/skippy.h
      ${CMAKE_CURRENT_SOURCE_DIR}/include/llama-cpp.h)
  
  set_target_properties(llama
-@@ -292,6 +305,10 @@ set_target_properties(llama
+@@ -292,6 +306,10 @@ set_target_properties(llama
          PUBLIC_HEADER "${LLAMA_PUBLIC_HEADERS}")
  
  install(TARGETS llama LIBRARY PUBLIC_HEADER)
@@ -1288,7 +1289,7 @@ index 1b89a04c42e8056d6450d3266e4f0c1e2a561d2e..85d5c35dc42e95dbed1a489216f28708
 +LLAMA_API bool common_reasoning_budget_force(struct llama_sampler * smpl);
 diff --git a/common/stage-chat.cpp b/common/stage-chat.cpp
 new file mode 100644
-index 0000000000000000000000000000000000000000..c3362e2a7f9a1d233ae734dc0329bd79c560da6b
+index 0000000000000000000000000000000000000000..5a6cf8255013d82e2bf1bed43fba840db2d1d2e5
 --- /dev/null
 +++ b/common/stage-chat.cpp
 @@ -0,0 +1,363 @@
@@ -3306,7 +3307,7 @@ index 0000000000000000000000000000000000000000..728899e4b43bbdd273c6f9b562ecce49
 +    }
 +}
 diff --git a/src/CMakeLists.txt b/src/CMakeLists.txt
-index 426c487411eeead95e75076f936ab4c1e2518e2a..edd4a7a180072c765e56b7fb402f7bc0ee535d21 100644
+index 426c487411eeead95e75076f936ab4c1e2518e2a..3655670a3e9c73b86549d053069ccb49771f4f3d 100644
 --- a/src/CMakeLists.txt
 +++ b/src/CMakeLists.txt
 @@ -1,4 +1,5 @@
@@ -3315,10 +3316,13 @@ index 426c487411eeead95e75076f936ab4c1e2518e2a..edd4a7a180072c765e56b7fb402f7bc0
  
  #
  # libraries
-@@ -47,6 +48,47 @@ set(LLAMA_CORE_SOURCES
+@@ -46,7 +47,49 @@ set(LLAMA_CORE_SOURCES
+ 
  add_library(llama
              ../include/llama.h
++            ../include/llama-stage-plan.h
              ${LLAMA_CORE_SOURCES}
++            llama-events.cpp
 +            skippy/activation.cpp
 +            skippy/activation_layout.cpp
 +            skippy/execution-batch.cpp
@@ -3359,7 +3363,6 @@ index 426c487411eeead95e75076f936ab4c1e2518e2a..edd4a7a180072c765e56b7fb402f7bc0
 +            skippy/state_effects.cpp
 +            skippy/speculative_decoding.cpp
 +            skippy/tokenization.cpp
-+            skippy/events.cpp
              unicode.h
              ${LLAMA_MODELS_SOURCES}
              )
@@ -3368,7 +3371,7 @@ index 426c487411eeead95e75076f936ab4c1e2518e2a..edd4a7a180072c765e56b7fb402f7bc0
  
  # exclude non-model sources from unity build
 -set_source_files_properties(${LLAMA_CORE_SOURCES} ../include/llama.h unicode.h
-+set_source_files_properties(${LLAMA_CORE_SOURCES} ../include/llama.h unicode.h ../common/reasoning-budget.cpp
++set_source_files_properties(${LLAMA_CORE_SOURCES} ../include/llama.h ../include/llama-stage-plan.h unicode.h ../common/reasoning-budget.cpp
 +    ../common/sampling.cpp ../common/sampling-config.cpp ../common/sampling-timing.cpp
 +    ../common/tokenization.cpp ../common/regex-escape.cpp ../common/log-terminal.cpp
 +    ../common/log.cpp ../common/json.cpp
@@ -4168,3 +4171,6 @@ index 640950c5c8324987a1fcbb157477887af66e9845..4ea2217d04bb1d4d5de91cc05b81ac70
          if (config.use_magnitude) {
              cur = ggml_sqrt(ctx0, cur);
          }
+-- 
+2.54.0 (Apple Git-157)
+

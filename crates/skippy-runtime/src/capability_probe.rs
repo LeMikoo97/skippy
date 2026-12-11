@@ -34,34 +34,34 @@ const FAMILIES: &[FamilySpec] = &[
         bit: FEATURE_RUNTIME_EVENT_REPORTER,
         name: "runtime_event_reporter",
         required_symbols: &[
-            native_symbol::SKIPPY_SET_RUNTIME_EVENT_REPORTER,
-            native_symbol::SKIPPY_CLEAR_RUNTIME_EVENT_REPORTER,
+            native_symbol::LLAMA_SET_RUNTIME_EVENT_CALLBACK,
+            native_symbol::LLAMA_CLEAR_RUNTIME_EVENT_CALLBACK,
         ],
     },
     FamilySpec {
         bit: FEATURE_MODEL_LOAD_EVENTS_V2,
         name: "model_load_events_v2",
-        required_symbols: &[native_symbol::SKIPPY_EMIT_MODEL_LOAD_EVENT_V2],
+        required_symbols: &[native_symbol::LLAMA_EMIT_RUNTIME_EVENT_V1],
     },
     FamilySpec {
         bit: FEATURE_KV_EVENTS,
         name: "kv_events",
-        required_symbols: &[native_symbol::SKIPPY_EMIT_KV_EVENT],
+        required_symbols: &[native_symbol::LLAMA_EMIT_RUNTIME_EVENT_V1],
     },
     FamilySpec {
         bit: FEATURE_DEVICE_EVENTS,
         name: "device_events",
-        required_symbols: &[native_symbol::SKIPPY_EMIT_DEVICE_EVENT],
+        required_symbols: &[native_symbol::LLAMA_EMIT_RUNTIME_EVENT_V1],
     },
     FamilySpec {
         bit: FEATURE_DIAGNOSTIC_EVENTS,
         name: "diagnostic_events",
-        required_symbols: &[native_symbol::SKIPPY_EMIT_DIAGNOSTIC_EVENT],
+        required_symbols: &[native_symbol::LLAMA_EMIT_RUNTIME_EVENT_V1],
     },
     FamilySpec {
         bit: FEATURE_UNLOAD_EVENTS,
         name: "unload_events",
-        required_symbols: &[native_symbol::SKIPPY_EMIT_UNLOAD_EVENT],
+        required_symbols: &[native_symbol::LLAMA_EMIT_RUNTIME_EVENT_V1],
     },
 ];
 
@@ -143,8 +143,8 @@ mod tests {
     use super::*;
 
     const RUNTIME_EVENT_REPORTER_SYMBOLS: &[&[u8]] = &[
-        b"skippy_set_runtime_event_reporter\0",
-        b"skippy_clear_runtime_event_reporter\0",
+        b"llama_set_runtime_event_callback\0",
+        b"llama_clear_runtime_event_callback\0",
     ];
 
     #[test]
@@ -279,11 +279,12 @@ mod tests {
 
     #[test]
     fn incomplete_symbols_disable_only_that_family() {
-        let report = build_report(FEATURE_KV_EVENTS | FEATURE_DEVICE_EVENTS, |symbol| {
-            symbol.name() != b"skippy_emit_kv_event\0"
-        });
+        let report = build_report(
+            FEATURE_KV_EVENTS | FEATURE_RUNTIME_EVENT_REPORTER,
+            |symbol| symbol.name() != b"llama_emit_runtime_event_v1\0",
+        );
         assert!(!report.family_confirmed(FEATURE_KV_EVENTS));
-        assert!(report.family_confirmed(FEATURE_DEVICE_EVENTS));
+        assert!(report.family_confirmed(FEATURE_RUNTIME_EVENT_REPORTER));
         assert_eq!(report.health_messages.len(), 1);
         assert!(report.health_messages[0].contains("kv_events"));
     }
@@ -292,7 +293,7 @@ mod tests {
     fn independent_families_probe_independently() {
         let report = build_report(
             FEATURE_RUNTIME_EVENTS | FEATURE_RUNTIME_EVENT_REPORTER | FEATURE_UNLOAD_EVENTS,
-            |symbol| symbol.name() != b"skippy_set_runtime_event_reporter\0",
+            |symbol| symbol.name() != b"llama_set_runtime_event_callback\0",
         );
         assert!(report.family_confirmed(FEATURE_RUNTIME_EVENTS));
         assert!(!report.family_confirmed(FEATURE_RUNTIME_EVENT_REPORTER));

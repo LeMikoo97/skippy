@@ -1,4 +1,9 @@
-pub use skippy::TensorRole;
+pub use skippy::{
+    RealizedStagePlan, RuntimeEventV1, StageLayerRange, StagePlannerConfig, StagePlannerError,
+    StagePlannerErrorKind, StagePlannerProfile, StagePlannerTensor, StageProfileFrontier,
+    StageStateAccess, StageStateEffectRecord, StageStateKind, StageStateResidency,
+    StageValueBinding, parse_stage_state_kind, plan_gguf_stages,
+};
 pub use skippy_ffi::Status;
 
 mod activation;
@@ -99,6 +104,7 @@ pub use runtime_events::{
     RuntimeEventFailureCode, RuntimeEventKind, RuntimeEventProgressUnit, next_operation_id,
 };
 pub use session::{DecodeBatchRequest, StageSession, VerifyRollbackCounts};
+pub use skippy::TensorRole;
 pub use skippy_ffi::LoadMode as RuntimeLoadMode;
 pub use skippy_ffi::MAX_DRY_SEQUENCE_BREAKER_BYTES;
 pub use skippy_ffi::{

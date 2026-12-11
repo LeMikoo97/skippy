@@ -53,11 +53,7 @@ macro_rules! native_symbols {
 native_symbols! {
     SKIPPY_MODEL_OPEN_WITH_EVENTS = skippy_model_open_with_events,
     SKIPPY_MODEL_OPEN_FROM_PARTS_WITH_EVENTS = skippy_model_open_from_parts_with_events,
-    SKIPPY_SET_RUNTIME_EVENT_REPORTER = skippy_set_runtime_event_reporter,
-    SKIPPY_CLEAR_RUNTIME_EVENT_REPORTER = skippy_clear_runtime_event_reporter,
-    SKIPPY_EMIT_MODEL_LOAD_EVENT_V2 = skippy_emit_model_load_event_v2,
-    SKIPPY_EMIT_KV_EVENT = skippy_emit_kv_event,
-    SKIPPY_EMIT_DEVICE_EVENT = skippy_emit_device_event,
-    SKIPPY_EMIT_DIAGNOSTIC_EVENT = skippy_emit_diagnostic_event,
-    SKIPPY_EMIT_UNLOAD_EVENT = skippy_emit_unload_event,
+    LLAMA_SET_RUNTIME_EVENT_CALLBACK = llama_set_runtime_event_callback,
+    LLAMA_CLEAR_RUNTIME_EVENT_CALLBACK = llama_clear_runtime_event_callback,
+    LLAMA_EMIT_RUNTIME_EVENT_V1 = llama_emit_runtime_event_v1,
 }

@@ -11,7 +11,7 @@
 #include "llama/model_inventory.h"
 #include "llama/stage_planner.h"
 
-#include "skippy.h"
+#include "llama-stage-plan.h"
 
 #include <benchmark/benchmark.h>
 
@@ -139,8 +139,8 @@ public:
         // The native side gets the same inputs through the C struct.
         native_tensors_.reserve(inputs.tensors.size());
         for (const auto& tensor : inputs.tensors) {
-            skippy_stage_planner_tensor_v1 entry{};
-            entry.abi_version = SKIPPY_STAGE_PLANNER_TENSOR_V1_ABI_VERSION;
+            llama_stage_planner_tensor_v1 entry{};
+            entry.abi_version = LLAMA_STAGE_PLANNER_TENSOR_V1_ABI_VERSION;
             entry.struct_size = sizeof(entry);
             entry.ggml_type = tensor.ggml_type;
             entry.dimension_count = tensor.dimension_count;
@@ -156,8 +156,8 @@ public:
             native_tensors_[index].native_name = natives_[index].c_str();
         }
 
-        skippy_stage_planner_profile_v1 profile{};
-        profile.abi_version = SKIPPY_STAGE_PLANNER_PROFILE_V1_ABI_VERSION;
+        llama_stage_planner_profile_v1 profile{};
+        profile.abi_version = LLAMA_STAGE_PLANNER_PROFILE_V1_ABI_VERSION;
         profile.struct_size = sizeof(profile);
         profile.profile_id = "decode";
         profile.n_tokens = 512;
@@ -166,8 +166,8 @@ public:
         native_profiles_.push_back(profile);
 
         const char* shard = path.c_str();
-        skippy_stage_planner_config_v1 config{};
-        config.abi_version = SKIPPY_STAGE_PLANNER_CONFIG_V1_ABI_VERSION;
+        llama_stage_planner_config_v1 config{};
+        config.abi_version = LLAMA_STAGE_PLANNER_CONFIG_V1_ABI_VERSION;
         config.struct_size = sizeof(config);
         config.package_id = package_.c_str();
         config.shard_paths = &shard;
@@ -179,23 +179,23 @@ public:
         config.graph_configuration_id = "bench";
         config.backend_id = "metal";
 
-        skippy_error* error = nullptr;
-        ready_ = skippy_stage_planner_create_v1(&config, &native_, &error) == SKIPPY_STATUS_OK;
-        if (!ready_ && error != nullptr) skippy_error_free(error);
+        std::array<char, 1024> err_buf{};
+        ready_ = llama_stage_planner_create_v1(&config, &native_, err_buf.data(), err_buf.size()) ==
+                 LLAMA_STAGE_PLAN_OK;
     }
 
     ~StageHarness() {
         // cached_native_ is a realized plan the harness owns; without the free
         // every cache_plan() run leaks one (i386 review).
-        if (cached_native_ != nullptr) skippy_stage_plan_free(cached_native_);
-        if (native_ != nullptr) skippy_stage_planner_free(native_);
+        if (cached_native_ != nullptr) llama_stage_plan_free(cached_native_);
+        if (native_ != nullptr) llama_stage_planner_free(native_);
     }
     StageHarness(const StageHarness&) = delete;
     StageHarness& operator=(const StageHarness&) = delete;
 
     [[nodiscard]] bool ready() const { return ready_ && api_.has_value(); }
     [[nodiscard]] LayerRange range() const { return range_; }
-    [[nodiscard]] skippy_stage_planner* native() const { return native_; }
+    [[nodiscard]] llama_stage_planner* native() const { return native_; }
     [[nodiscard]] const StagePlanner& api() const { return *api_; }
 
     /// The C consumer's whole materialization loop, including string copies.
@@ -207,8 +207,8 @@ public:
     std::vector<skippy::probe::TensorInfo> tensors_;
     std::vector<std::string> ids_;
     std::vector<std::string> natives_;
-    std::vector<skippy_stage_planner_tensor_v1> native_tensors_;
-    std::vector<skippy_stage_planner_profile_v1> native_profiles_;
+    std::vector<llama_stage_planner_tensor_v1> native_tensors_;
+    std::vector<llama_stage_planner_profile_v1> native_profiles_;
     std::string package_;
     /// Realizes once so materialization can be measured on its own.
     void cache_plan(bool use_api) {
@@ -217,11 +217,9 @@ public:
             if (plan) cached_api_ = std::move(*plan);
             return;
         }
-        skippy_error* error = nullptr;
-        if (skippy_stage_planner_realize_v1(native_, range_.start, range_.end, &cached_native_,
-                                            &error) != SKIPPY_STATUS_OK) {
-            if (error != nullptr) skippy_error_free(error);
-        }
+        std::array<char, 1024> err_buf{};
+        (void)llama_stage_planner_realize_v1(native_, range_.start, range_.end, &cached_native_,
+                                             err_buf.data(), err_buf.size());
     }
 
     /// Realize and free, the only work both sides share.
@@ -230,14 +228,13 @@ public:
             auto plan = api_->realize(range_);
             return plan ? 1 : 0;
         }
-        skippy_stage_plan* plan = nullptr;
-        skippy_error* error = nullptr;
-        if (skippy_stage_planner_realize_v1(native_, range_.start, range_.end, &plan, &error) !=
-            SKIPPY_STATUS_OK) {
-            if (error != nullptr) skippy_error_free(error);
+        llama_stage_plan* plan = nullptr;
+        std::array<char, 1024> err_buf{};
+        if (llama_stage_planner_realize_v1(native_, range_.start, range_.end, &plan, err_buf.data(),
+                                           err_buf.size()) != LLAMA_STAGE_PLAN_OK) {
             return 0;
         }
-        skippy_stage_plan_free(plan);
+        llama_stage_plan_free(plan);
         return 1;
     }
 
@@ -253,7 +250,7 @@ public:
         return materialized ? materialized->observed() : 0;
     }
 
-    std::optional<MaterializedReference> materialize_native_plan(skippy_stage_plan* plan) const;
+    std::optional<MaterializedReference> materialize_native_plan(llama_stage_plan* plan) const;
     [[nodiscard]] bool materialization_agrees() const {
         if (!cached_api_.has_value()) return false;
         auto api = cached_api_->materialize();
@@ -264,41 +261,39 @@ public:
         return std::ranges::equal(native->strings, api_strings) &&
                native->state_effects == api->state_effects.size();
     }
-    [[nodiscard]] skippy_stage_plan* cached_native() const noexcept { return cached_native_; }
+    [[nodiscard]] llama_stage_plan* cached_native() const noexcept { return cached_native_; }
     [[nodiscard]] const std::optional<StagePlanHandle>& cached_api() const noexcept {
         return cached_api_;
     }
 
 public:
-    skippy_stage_planner* native_ = nullptr;
+    llama_stage_planner* native_ = nullptr;
     std::optional<StagePlanner> api_;
-    skippy_stage_plan* cached_native_ = nullptr;
+    llama_stage_plan* cached_native_ = nullptr;
     std::optional<StagePlanHandle> cached_api_;
     bool ready_ = false;
 };
 
 std::optional<MaterializedReference>
-StageHarness::materialize_native_plan(skippy_stage_plan* plan) const {
+StageHarness::materialize_native_plan(llama_stage_plan* plan) const {
     if (plan == nullptr) return std::nullopt;
-    skippy_error* error = nullptr;
-    skippy_stage_plan_desc_v1 desc{};
-    desc.abi_version = SKIPPY_STAGE_PLAN_DESC_V1_ABI_VERSION;
+    std::array<char, 1024> err_buf{};
+    llama_stage_plan_desc_v1 desc{};
+    desc.abi_version = LLAMA_STAGE_PLAN_DESC_V1_ABI_VERSION;
     desc.struct_size = sizeof(desc);
-    if (skippy_stage_plan_describe_v1(plan, &desc, &error) != SKIPPY_STATUS_OK) {
-        if (error != nullptr) skippy_error_free(error);
+    if (llama_stage_plan_describe_v1(plan, &desc, err_buf.data(), err_buf.size()) !=
+        LLAMA_STAGE_PLAN_OK) {
         return std::nullopt;
     }
     // Retain what is read: the facade builds owned values, so a getter loop
     // that throws its strings away would compare unlike work.
     MaterializedReference materialized;
     bool complete = true;
-    const auto read = [&](skippy_stage_plan_string_ref_v1 reference) {
+    const auto read = [&](llama_stage_plan_string_ref_v1 reference) {
         const char* data = nullptr;
         std::size_t length = 0;
-        if (skippy_stage_plan_string_v1(plan, reference, &data, &length, &error) !=
-            SKIPPY_STATUS_OK) {
-            skippy_error_free(error);
-            error = nullptr;
+        if (llama_stage_plan_string_v1(plan, reference, &data, &length, err_buf.data(),
+                                       err_buf.size()) != LLAMA_STAGE_PLAN_OK) {
             complete = false;
             return;
         }
@@ -308,22 +303,21 @@ StageHarness::materialize_native_plan(skippy_stage_plan* plan) const {
     read(desc.plan_id);
     read(desc.execution_contract);
     for (std::size_t resident = 0; resident < desc.resident_tensor_count; ++resident) {
-        skippy_stage_plan_value_desc_v1 value{};
-        value.abi_version = SKIPPY_STAGE_PLAN_VALUE_DESC_V1_ABI_VERSION;
+        llama_stage_plan_value_desc_v1 value{};
+        value.abi_version = LLAMA_STAGE_PLAN_VALUE_DESC_V1_ABI_VERSION;
         value.struct_size = sizeof(value);
-        if (skippy_stage_plan_resident_tensor_at_v1(plan, resident, &value, &error) !=
-            SKIPPY_STATUS_OK) {
-            skippy_error_free(error);
+        if (llama_stage_plan_resident_tensor_at_v1(plan, resident, &value, err_buf.data(),
+                                                   err_buf.size()) != LLAMA_STAGE_PLAN_OK) {
             return std::nullopt;
         }
         read(value.identity);
     }
     for (std::size_t index = 0; index < desc.profile_count; ++index) {
-        skippy_stage_plan_profile_desc_v1 profile{};
-        profile.abi_version = SKIPPY_STAGE_PLAN_PROFILE_DESC_V1_ABI_VERSION;
+        llama_stage_plan_profile_desc_v1 profile{};
+        profile.abi_version = LLAMA_STAGE_PLAN_PROFILE_DESC_V1_ABI_VERSION;
         profile.struct_size = sizeof(profile);
-        if (skippy_stage_plan_profile_at_v1(plan, index, &profile, &error) != SKIPPY_STATUS_OK) {
-            skippy_error_free(error);
+        if (llama_stage_plan_profile_at_v1(plan, index, &profile, err_buf.data(), err_buf.size()) !=
+            LLAMA_STAGE_PLAN_OK) {
             return std::nullopt;
         }
         // The facade materialises the profile's own identities too.
@@ -337,40 +331,32 @@ StageHarness::materialize_native_plan(skippy_stage_plan* plan) const {
         read(profile.graph_configuration_id);
         read(profile.backend_id);
 
-        const auto read_values = [&](skippy_stage_plan_value_kind kind, std::uint64_t count) {
+        const auto read_values = [&](llama_stage_plan_value_kind kind, std::uint64_t count) {
             for (std::size_t slot = 0; slot < count; ++slot) {
-                skippy_stage_plan_value_desc_v1 value{};
-                value.abi_version = SKIPPY_STAGE_PLAN_VALUE_DESC_V1_ABI_VERSION;
+                llama_stage_plan_value_desc_v1 value{};
+                value.abi_version = LLAMA_STAGE_PLAN_VALUE_DESC_V1_ABI_VERSION;
                 value.struct_size = sizeof(value);
-                if (skippy_stage_plan_value_at_v1(plan, index, kind, slot, &value, &error) ==
-                    SKIPPY_STATUS_OK) {
+                if (llama_stage_plan_value_at_v1(plan, index, kind, slot, &value, err_buf.data(),
+                                                 err_buf.size()) == LLAMA_STAGE_PLAN_OK) {
                     read(value.identity);
                     read(value.binding);
-                } else if (error != nullptr) {
-                    skippy_error_free(error);
-                    error = nullptr;
-                    complete = false;
                 } else {
                     complete = false;
                 }
             }
         };
-        read_values(SKIPPY_STAGE_PLAN_VALUE_ACTIVATION_IMPORT, profile.activation_import_count);
-        read_values(SKIPPY_STAGE_PLAN_VALUE_ACTIVATION_EXPORT, profile.activation_export_count);
-        read_values(SKIPPY_STAGE_PLAN_VALUE_REQUEST_INPUT, profile.request_input_count);
+        read_values(LLAMA_STAGE_PLAN_VALUE_ACTIVATION_IMPORT, profile.activation_import_count);
+        read_values(LLAMA_STAGE_PLAN_VALUE_ACTIVATION_EXPORT, profile.activation_export_count);
+        read_values(LLAMA_STAGE_PLAN_VALUE_REQUEST_INPUT, profile.request_input_count);
         // The facade also reads every persistent-state effect, so the getter
         // loop must too or the row compares unlike work.
         for (std::size_t effect = 0; effect < profile.state_effect_count; ++effect) {
-            skippy_stage_plan_state_desc_v1 state{};
-            state.abi_version = SKIPPY_STAGE_PLAN_STATE_DESC_V1_ABI_VERSION;
+            llama_stage_plan_state_desc_v1 state{};
+            state.abi_version = LLAMA_STAGE_PLAN_STATE_DESC_V1_ABI_VERSION;
             state.struct_size = sizeof(state);
-            if (skippy_stage_plan_state_at_v1(plan, index, effect, &state, &error) ==
-                SKIPPY_STATUS_OK) {
+            if (llama_stage_plan_state_at_v1(plan, index, effect, &state, err_buf.data(),
+                                             err_buf.size()) == LLAMA_STAGE_PLAN_OK) {
                 ++materialized.state_effects;
-            } else if (error != nullptr) {
-                skippy_error_free(error);
-                error = nullptr;
-                complete = false;
             } else {
                 complete = false;
             }
@@ -381,20 +367,19 @@ StageHarness::materialize_native_plan(skippy_stage_plan* plan) const {
 }
 
 std::size_t StageHarness::materialize_native() const {
-    skippy_stage_plan* plan = nullptr;
-    skippy_error* error = nullptr;
-    if (skippy_stage_planner_realize_v1(native_, range_.start, range_.end, &plan, &error) !=
-        SKIPPY_STATUS_OK) {
-        if (error != nullptr) skippy_error_free(error);
+    llama_stage_plan* plan = nullptr;
+    std::array<char, 1024> err_buf{};
+    if (llama_stage_planner_realize_v1(native_, range_.start, range_.end, &plan, err_buf.data(),
+                                       err_buf.size()) != LLAMA_STAGE_PLAN_OK) {
         return 0;
     }
 
-    skippy_stage_plan_desc_v1 desc{};
-    desc.abi_version = SKIPPY_STAGE_PLAN_DESC_V1_ABI_VERSION;
+    llama_stage_plan_desc_v1 desc{};
+    desc.abi_version = LLAMA_STAGE_PLAN_DESC_V1_ABI_VERSION;
     desc.struct_size = sizeof(desc);
-    if (skippy_stage_plan_describe_v1(plan, &desc, &error) != SKIPPY_STATUS_OK) {
-        skippy_error_free(error);
-        skippy_stage_plan_free(plan);
+    if (llama_stage_plan_describe_v1(plan, &desc, err_buf.data(), err_buf.size()) !=
+        LLAMA_STAGE_PLAN_OK) {
+        llama_stage_plan_free(plan);
         return 0;
     }
 
@@ -402,12 +387,11 @@ std::size_t StageHarness::materialize_native() const {
     // that throws its strings away would compare unlike work.
     std::size_t total = 0;
     std::vector<std::string> retained;
-    const auto read = [&](skippy_stage_plan_string_ref_v1 reference) {
+    const auto read = [&](llama_stage_plan_string_ref_v1 reference) {
         const char* data = nullptr;
         std::size_t length = 0;
-        if (skippy_stage_plan_string_v1(plan, reference, &data, &length, &error) !=
-            SKIPPY_STATUS_OK) {
-            skippy_error_free(error);
+        if (llama_stage_plan_string_v1(plan, reference, &data, &length, err_buf.data(),
+                                       err_buf.size()) != LLAMA_STAGE_PLAN_OK) {
             return;
         }
         retained.emplace_back(data, length);
@@ -418,23 +402,22 @@ std::size_t StageHarness::materialize_native() const {
     read(desc.execution_contract);
 
     for (std::size_t resident = 0; resident < desc.resident_tensor_count; ++resident) {
-        skippy_stage_plan_value_desc_v1 value{};
-        value.abi_version = SKIPPY_STAGE_PLAN_VALUE_DESC_V1_ABI_VERSION;
+        llama_stage_plan_value_desc_v1 value{};
+        value.abi_version = LLAMA_STAGE_PLAN_VALUE_DESC_V1_ABI_VERSION;
         value.struct_size = sizeof(value);
-        if (skippy_stage_plan_resident_tensor_at_v1(plan, resident, &value, &error) !=
-            SKIPPY_STATUS_OK) {
-            skippy_error_free(error);
+        if (llama_stage_plan_resident_tensor_at_v1(plan, resident, &value, err_buf.data(),
+                                                   err_buf.size()) != LLAMA_STAGE_PLAN_OK) {
             break;
         }
         read(value.identity);
     }
 
     for (std::size_t index = 0; index < desc.profile_count; ++index) {
-        skippy_stage_plan_profile_desc_v1 profile{};
-        profile.abi_version = SKIPPY_STAGE_PLAN_PROFILE_DESC_V1_ABI_VERSION;
+        llama_stage_plan_profile_desc_v1 profile{};
+        profile.abi_version = LLAMA_STAGE_PLAN_PROFILE_DESC_V1_ABI_VERSION;
         profile.struct_size = sizeof(profile);
-        if (skippy_stage_plan_profile_at_v1(plan, index, &profile, &error) != SKIPPY_STATUS_OK) {
-            skippy_error_free(error);
+        if (llama_stage_plan_profile_at_v1(plan, index, &profile, err_buf.data(), err_buf.size()) !=
+            LLAMA_STAGE_PLAN_OK) {
             break;
         }
         // All seven: the facade reads the same identity set per profile, so a
@@ -448,44 +431,41 @@ std::size_t StageHarness::materialize_native() const {
         read(profile.backend_id);
 
         for (std::size_t part = 0; part < profile.activation_import_count; ++part) {
-            skippy_stage_plan_value_desc_v1 value{};
-            value.abi_version = SKIPPY_STAGE_PLAN_VALUE_DESC_V1_ABI_VERSION;
+            llama_stage_plan_value_desc_v1 value{};
+            value.abi_version = LLAMA_STAGE_PLAN_VALUE_DESC_V1_ABI_VERSION;
             value.struct_size = sizeof(value);
-            if (skippy_stage_plan_value_at_v1(plan, index,
-                                              SKIPPY_STAGE_PLAN_VALUE_ACTIVATION_IMPORT, part,
-                                              &value, &error) != SKIPPY_STATUS_OK) {
-                skippy_error_free(error);
+            if (llama_stage_plan_value_at_v1(plan, index, LLAMA_STAGE_PLAN_VALUE_ACTIVATION_IMPORT,
+                                             part, &value, err_buf.data(),
+                                             err_buf.size()) != LLAMA_STAGE_PLAN_OK) {
                 break;
             }
             read(value.identity);
             read(value.binding);
         }
         for (std::size_t part = 0; part < profile.activation_export_count; ++part) {
-            skippy_stage_plan_value_desc_v1 value{};
-            value.abi_version = SKIPPY_STAGE_PLAN_VALUE_DESC_V1_ABI_VERSION;
+            llama_stage_plan_value_desc_v1 value{};
+            value.abi_version = LLAMA_STAGE_PLAN_VALUE_DESC_V1_ABI_VERSION;
             value.struct_size = sizeof(value);
-            if (skippy_stage_plan_value_at_v1(plan, index,
-                                              SKIPPY_STAGE_PLAN_VALUE_ACTIVATION_EXPORT, part,
-                                              &value, &error) != SKIPPY_STATUS_OK) {
-                skippy_error_free(error);
+            if (llama_stage_plan_value_at_v1(plan, index, LLAMA_STAGE_PLAN_VALUE_ACTIVATION_EXPORT,
+                                             part, &value, err_buf.data(),
+                                             err_buf.size()) != LLAMA_STAGE_PLAN_OK) {
                 break;
             }
             read(value.identity);
             read(value.binding);
         }
         for (std::size_t effect = 0; effect < profile.state_effect_count; ++effect) {
-            skippy_stage_plan_state_desc_v1 state{};
-            state.abi_version = SKIPPY_STAGE_PLAN_STATE_DESC_V1_ABI_VERSION;
+            llama_stage_plan_state_desc_v1 state{};
+            state.abi_version = LLAMA_STAGE_PLAN_STATE_DESC_V1_ABI_VERSION;
             state.struct_size = sizeof(state);
-            if (skippy_stage_plan_state_at_v1(plan, index, effect, &state, &error) !=
-                SKIPPY_STATUS_OK) {
-                skippy_error_free(error);
+            if (llama_stage_plan_state_at_v1(plan, index, effect, &state, err_buf.data(),
+                                             err_buf.size()) != LLAMA_STAGE_PLAN_OK) {
                 break;
             }
         }
     }
 
-    skippy_stage_plan_free(plan);
+    llama_stage_plan_free(plan);
     return total;
 }
 
@@ -602,21 +582,21 @@ void validate(benchmark::State& state, bool use_api) {
         return;
     }
 
-    skippy_stage_plan* plans[] = {first.cached_native(), second.cached_native()};
+    llama_stage_plan* plans[] = {first.cached_native(), second.cached_native()};
     {
-        skippy_error* error = nullptr;
-        const auto status = skippy_stage_plan_validate_chain_v1(plans, 2, &error);
-        if (error != nullptr) skippy_error_free(error);
-        if (status != SKIPPY_STATUS_OK) {
+        std::array<char, 1024> err_buf{};
+        const auto status =
+            llama_stage_plan_validate_chain_v1(plans, 2, err_buf.data(), err_buf.size());
+        if (status != LLAMA_STAGE_PLAN_OK) {
             state.SkipWithError("chain validation failed");
             return;
         }
     }
     for (auto _ : state) {
-        skippy_error* error = nullptr;
-        const auto status = skippy_stage_plan_validate_chain_v1(plans, 2, &error);
-        if (error != nullptr) skippy_error_free(error);
-        validated = status == SKIPPY_STATUS_OK ? 1 : 0;
+        std::array<char, 1024> err_buf{};
+        const auto status =
+            llama_stage_plan_validate_chain_v1(plans, 2, err_buf.data(), err_buf.size());
+        validated = status == LLAMA_STAGE_PLAN_OK ? 1 : 0;
         benchmark::DoNotOptimize(&validated);
     }
 }

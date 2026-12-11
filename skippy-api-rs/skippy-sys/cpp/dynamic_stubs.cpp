@@ -27,12 +27,12 @@
 #include "gguf.h"
 #include "laya/laya.h"
 #include "llama-receipt.h"
+#include "llama-stage-plan.h"
 #include "llama.h"
 
 #include "skippy/common.h"
 #include "skippy/execution.h"
 #include "skippy/runtime.h"
-#include "skippy/stage_plan.h"
 #include "skippy/state.h"
 
 #ifdef SKIPPY_HAS_WHISPER
@@ -151,8 +151,10 @@ namespace {
       (tokens, n_tokens))                                                                          \
     X(llama_batch_init, struct llama_batch, (int32_t n_tokens, int32_t embd, int32_t n_seq_max),   \
       (n_tokens, embd, n_seq_max))                                                                 \
+    X(llama_clear_runtime_event_callback, void, (void), ())                                        \
     X(llama_context_default_params, struct llama_context_params, (void), ())                       \
     X(llama_decode, int32_t, (struct llama_context * ctx, struct llama_batch batch), (ctx, batch)) \
+    X(llama_emit_runtime_event_v1, void, (const struct llama_runtime_event_v1* event), (event))    \
     X(llama_encode, int32_t, (struct llama_context * ctx, struct llama_batch batch), (ctx, batch)) \
     X(llama_free, void, (struct llama_context * ctx), (ctx))                                       \
     X(llama_get_embeddings_ith, float*, (struct llama_context * ctx, int32_t i), (ctx, i))         \
@@ -272,6 +274,8 @@ namespace {
     X(llama_sampler_reset, void, (struct llama_sampler * smpl), (smpl))                            \
     X(llama_set_causal_attn, void, (struct llama_context * ctx, bool causal_attn),                 \
       (ctx, causal_attn))                                                                          \
+    X(llama_set_runtime_event_callback, void, (llama_runtime_event_cb cb, void* user_data),        \
+      (cb, user_data))                                                                             \
     X(llama_set_sampler, bool,                                                                     \
       (struct llama_context * ctx, llama_seq_id seq_id, struct llama_sampler * smpl),              \
       (ctx, seq_id, smpl))                                                                         \
@@ -448,46 +452,46 @@ namespace {
     X(skippy_session_reset, enum skippy_status,                                                    \
       (struct skippy_session * session, struct skippy_error * *out_error), (session, out_error))   \
     X(skippy_session_sequence_id, int32_t, (const struct skippy_session* session), (session))      \
-    /* skippy/stage_plan.h */                                                                      \
-    X(skippy_stage_plan_describe_v1, enum skippy_status,                                           \
-      (const struct skippy_stage_plan* plan, struct skippy_stage_plan_desc_v1* out_desc,           \
-       struct skippy_error** out_error),                                                           \
-      (plan, out_desc, out_error))                                                                 \
-    X(skippy_stage_plan_free, void, (struct skippy_stage_plan * plan), (plan))                     \
-    X(skippy_stage_plan_profile_at_v1, enum skippy_status,                                         \
-      (const struct skippy_stage_plan* plan, size_t index,                                         \
-       struct skippy_stage_plan_profile_desc_v1* out_desc, struct skippy_error** out_error),       \
-      (plan, index, out_desc, out_error))                                                          \
-    X(skippy_stage_plan_resident_tensor_at_v1, enum skippy_status,                                 \
-      (const struct skippy_stage_plan* plan, size_t index,                                         \
-       struct skippy_stage_plan_value_desc_v1* out_desc, struct skippy_error** out_error),         \
-      (plan, index, out_desc, out_error))                                                          \
-    X(skippy_stage_plan_state_at_v1, enum skippy_status,                                           \
-      (const struct skippy_stage_plan* plan, size_t profile_index, size_t index,                   \
-       struct skippy_stage_plan_state_desc_v1* out_desc, struct skippy_error** out_error),         \
-      (plan, profile_index, index, out_desc, out_error))                                           \
-    X(skippy_stage_plan_string_v1, enum skippy_status,                                             \
-      (const struct skippy_stage_plan* plan, struct skippy_stage_plan_string_ref_v1 reference,     \
-       const char** out_data, size_t* out_length, struct skippy_error** out_error),                \
-      (plan, reference, out_data, out_length, out_error))                                          \
-    X(skippy_stage_plan_validate_chain_v1, enum skippy_status,                                     \
-      (const struct skippy_stage_plan* const* plans, size_t plan_count,                            \
-       struct skippy_error** out_error),                                                           \
-      (plans, plan_count, out_error))                                                              \
-    X(skippy_stage_plan_value_at_v1, enum skippy_status,                                           \
-      (const struct skippy_stage_plan* plan, size_t profile_index,                                 \
-       enum skippy_stage_plan_value_kind kind, size_t index,                                       \
-       struct skippy_stage_plan_value_desc_v1* out_desc, struct skippy_error** out_error),         \
-      (plan, profile_index, kind, index, out_desc, out_error))                                     \
-    X(skippy_stage_planner_create_v1, enum skippy_status,                                          \
-      (const struct skippy_stage_planner_config_v1* config,                                        \
-       struct skippy_stage_planner** out_planner, struct skippy_error** out_error),                \
-      (config, out_planner, out_error))                                                            \
-    X(skippy_stage_planner_free, void, (struct skippy_stage_planner * planner), (planner))         \
-    X(skippy_stage_planner_realize_v1, enum skippy_status,                                         \
-      (const struct skippy_stage_planner* planner, int32_t layer_start, int32_t layer_end,         \
-       struct skippy_stage_plan** out_plan, struct skippy_error** out_error),                      \
-      (planner, layer_start, layer_end, out_plan, out_error))                                      \
+    /* llama-stage-plan.h */                                                                       \
+    X(llama_stage_plan_describe_v1, enum llama_stage_plan_status,                                  \
+      (const struct llama_stage_plan* plan, struct llama_stage_plan_desc_v1* out_desc,             \
+       char* err_buf, size_t err_cap),                                                             \
+      (plan, out_desc, err_buf, err_cap))                                                          \
+    X(llama_stage_plan_free, void, (struct llama_stage_plan * plan), (plan))                       \
+    X(llama_stage_plan_profile_at_v1, enum llama_stage_plan_status,                                \
+      (const struct llama_stage_plan* plan, size_t index,                                          \
+       struct llama_stage_plan_profile_desc_v1* out_desc, char* err_buf, size_t err_cap),          \
+      (plan, index, out_desc, err_buf, err_cap))                                                   \
+    X(llama_stage_plan_resident_tensor_at_v1, enum llama_stage_plan_status,                        \
+      (const struct llama_stage_plan* plan, size_t index,                                          \
+       struct llama_stage_plan_value_desc_v1* out_desc, char* err_buf, size_t err_cap),            \
+      (plan, index, out_desc, err_buf, err_cap))                                                   \
+    X(llama_stage_plan_state_at_v1, enum llama_stage_plan_status,                                  \
+      (const struct llama_stage_plan* plan, size_t profile_index, size_t index,                    \
+       struct llama_stage_plan_state_desc_v1* out_desc, char* err_buf, size_t err_cap),            \
+      (plan, profile_index, index, out_desc, err_buf, err_cap))                                    \
+    X(llama_stage_plan_string_v1, enum llama_stage_plan_status,                                    \
+      (const struct llama_stage_plan* plan, struct llama_stage_plan_string_ref_v1 reference,       \
+       const char** out_data, size_t* out_length, char* err_buf, size_t err_cap),                  \
+      (plan, reference, out_data, out_length, err_buf, err_cap))                                   \
+    X(llama_stage_plan_validate_chain_v1, enum llama_stage_plan_status,                            \
+      (const struct llama_stage_plan* const* plans, size_t plan_count, char* err_buf,              \
+       size_t err_cap),                                                                            \
+      (plans, plan_count, err_buf, err_cap))                                                       \
+    X(llama_stage_plan_value_at_v1, enum llama_stage_plan_status,                                  \
+      (const struct llama_stage_plan* plan, size_t profile_index,                                  \
+       enum llama_stage_plan_value_kind kind, size_t index,                                        \
+       struct llama_stage_plan_value_desc_v1* out_desc, char* err_buf, size_t err_cap),            \
+      (plan, profile_index, kind, index, out_desc, err_buf, err_cap))                              \
+    X(llama_stage_planner_create_v1, enum llama_stage_plan_status,                                 \
+      (const struct llama_stage_planner_config_v1* config,                                         \
+       struct llama_stage_planner** out_planner, char* err_buf, size_t err_cap),                   \
+      (config, out_planner, err_buf, err_cap))                                                     \
+    X(llama_stage_planner_free, void, (struct llama_stage_planner * planner), (planner))           \
+    X(llama_stage_planner_realize_v1, enum llama_stage_plan_status,                                \
+      (const struct llama_stage_planner* planner, int32_t layer_start, int32_t layer_end,          \
+       struct llama_stage_plan** out_plan, char* err_buf, size_t err_cap),                         \
+      (planner, layer_start, layer_end, out_plan, err_buf, err_cap))                               \
     /* skippy/state.h */                                                                           \
     X(skippy_export_full_state, enum skippy_status,                                                \
       (struct skippy_session * session, int32_t layer_start, int32_t layer_end, void* output,      \
@@ -714,6 +718,8 @@ std::atomic<bool> g_laya_available{false};
 std::atomic<bool> g_diffusion_available{false};
 /// Set by a bind that resolved llama_model_has_causal_attn.
 std::atomic<bool> g_causal_attn_available{false};
+/// Set by a bind that resolved all llama runtime-event entry points.
+std::atomic<bool> g_runtime_events_available{false};
 
 /// The one exit of a stub called before its entry point was bound. Never
 /// returns: a null function pointer is not something to call through.
@@ -841,6 +847,7 @@ extern "C" bool skippy_sys_bind_dynamic_symbols(const void* (*lookup)(const char
         }
         std::fputc('\n', stderr);
         std::fflush(stderr);
+        g_runtime_events_available.store(false, std::memory_order_release);
         return false;
     }
 
@@ -941,6 +948,12 @@ extern "C" bool skippy_sys_bind_dynamic_symbols(const void* (*lookup)(const char
         const_cast<void*>(lookup("llama_trace_current_span_id", ctx)));
     llama_trace_current_span_id_target.store(trace_current_span_resolved,
                                              std::memory_order_release);
+
+    g_runtime_events_available.store(
+        llama_set_runtime_event_callback_target.load(std::memory_order_acquire) != nullptr &&
+            llama_clear_runtime_event_callback_target.load(std::memory_order_acquire) != nullptr &&
+            llama_emit_runtime_event_v1_target.load(std::memory_order_acquire) != nullptr,
+        std::memory_order_release);
     return true;
 }
 
@@ -964,4 +977,9 @@ extern "C" bool skippy_sys_dynamic_diffusion_available() noexcept {
 /// Whether the bound runtime exports `llama_model_has_causal_attn`.
 extern "C" bool skippy_sys_dynamic_causal_attn_available() noexcept {
     return g_causal_attn_available.load(std::memory_order_acquire);
+}
+
+/// Whether the bound runtime exports the `llama_*runtime_event*` hooks.
+extern "C" bool skippy_sys_dynamic_runtime_events_available() noexcept {
+    return g_runtime_events_available.load(std::memory_order_acquire);
 }

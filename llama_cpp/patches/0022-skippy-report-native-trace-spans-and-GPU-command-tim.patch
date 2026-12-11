@@ -1,4 +1,4 @@
-From cc4dbd498b3f34452afbe7f2c0dce9c7b2ed500e Mon Sep 17 00:00:00 2001
+From 1565537adde13bf852769c1742d14bc26d96824d Mon Sep 17 00:00:00 2001
 From: Jared Wyles <jared.wyles@gmail.com>
 Date: Mon, 2 Nov 2026 09:00:00 +1100
 Subject: [PATCH] skippy: report native trace spans and GPU command timing
@@ -74,14 +74,14 @@ Claude-Session: https://claude.ai/code/session_01QA3dWey3RBtBgDz1Tery9Y
  ggml/src/ggml-metal/ggml-metal-timing.cpp | 529 ++++++++++++++++++++++
  ggml/src/ggml-metal/ggml-metal-timing.h   | 102 +++++
  ggml/src/ggml-metal/ggml-metal.cpp        |  10 +
- include/llama.h                           |  30 +
+ include/llama.h                           |  31 ++
  src/CMakeLists.txt                        |   1 +
  src/llama-context.cpp                     |  52 ++-
  src/llama-kv-cache.cpp                    |  10 +
  src/llama-memory-recurrent.cpp            |   8 +
  src/llama-model.cpp                       |   3 +
  src/llama-sampler.cpp                     |   7 +
- src/llama-trace.cpp                       | 122 +++++
+ src/llama-trace.cpp                       | 126 ++++++
  src/llama-vocab.cpp                       |   2 +
  src/llama.cpp                             |   8 +
  src/skippy/activation.cpp                 |   3 +
@@ -91,9 +91,9 @@ Claude-Session: https://claude.ai/code/session_01QA3dWey3RBtBgDz1Tery9Y
  src/skippy/speculative_decoding.cpp       |   2 +
  src/skippy/trace_scope.h                  |  61 +++
  tests/CMakeLists.txt                      |   4 +
- tests/test-skippy-tracing-metal.cpp       | 158 +++++++
- tests/test-skippy-tracing.cpp             | 184 +++++++
- 26 files changed, 1796 insertions(+), 2 deletions(-)
+ tests/test-skippy-tracing-metal.cpp       | 160 +++++++
+ tests/test-skippy-tracing.cpp             | 148 ++++++
+ 26 files changed, 1549 insertions(+), 2 deletions(-)
  create mode 100644 ggml/src/ggml-metal/ggml-metal-timing.cpp
  create mode 100644 ggml/src/ggml-metal/ggml-metal-timing.h
  create mode 100644 src/llama-trace.cpp
@@ -1224,12 +1224,12 @@ index ad75738511e1ea131b394c6953d57b7cafbdeef4..c54e571c84e773c65b6a880628a2a729
          return (void *)ggml_backend_metal_tuning_set_fa_vec_override;
      }
 diff --git a/include/llama.h b/include/llama.h
-index 7a2b918b40eae4a476da4714617eee37a9c2b337..0000000000000000000000000000000000000000 100644
+index b097bd3cf4b3d523096fa96e422156e312847ad9..994b2ef4ad0e7719cc1e28565864f708a932f56d 100644
 --- a/include/llama.h
 +++ b/include/llama.h
-@@ -1713,6 +1713,37 @@ extern "C" {
-     LLAMA_API void llama_log_get(ggml_log_callback * log_callback, void ** user_data);
-     LLAMA_API void llama_log_set(ggml_log_callback   log_callback, void *  user_data);
+@@ -1837,6 +1837,37 @@ extern "C" {
+     LLAMA_API void llama_emit_runtime_event_v1(
+             const struct llama_runtime_event_v1 * event);
  
 +#define LLAMA_TRACE_SPAN_ABI_VERSION 1
 +#define LLAMA_TRACE_SPAN_ID_BIT (UINT64_C(1) << 63)
@@ -1266,10 +1266,11 @@ index 7a2b918b40eae4a476da4714617eee37a9c2b337..00000000000000000000000000000000
      // Performance utils
      //
 diff --git a/src/CMakeLists.txt b/src/CMakeLists.txt
-index 05a9726b3d33de342b8477d624e0ad3469427e87..f470927aa3d95fe04ea6ca9a80c9e6616923dbc2 100644
+index 130d5c249ce43cb676096399f107bd0e034a2e96..9a8826ee38dd36aa47b863e6ecd04d332b612fd2 100644
 --- a/src/CMakeLists.txt
 +++ b/src/CMakeLists.txt
-@@ -63,5 +63,6 @@ add_library(llama
+@@ -64,6 +64,7 @@ add_library(llama
+             skippy/verify_window.cpp
              skippy/abi.cpp
              skippy/block_boundaries.cpp
 +            llama-trace.cpp
@@ -1648,7 +1649,7 @@ index 5c0e32e03749fade7af0bb042bd656e061b9d517..3f4e7a9d64d9b890ec585b45361dc2ce
  
      uint32_t cell_count;
 diff --git a/src/llama-model.cpp b/src/llama-model.cpp
-index 6fb12e12793b8d63e700a15fa48f0c1e9ddd3676..f522436951c2f5d15b97d2d0d268e461c85418a4 100644
+index 3edb978392575f749fb10d6fa8c5a803e44c090e..e95f243da97bdf0bcc6e5c3957d48998294f6b04 100644
 --- a/src/llama-model.cpp
 +++ b/src/llama-model.cpp
 @@ -1,4 +1,5 @@
@@ -1715,346 +1716,9 @@ index d8cd441a55838e9b5b53ecf23a0f2be901787504..e52a94cd385e78ece504140bed8ef07c
          llama_grammar_apply_impl(*ctx->grammar, cur_p);
      }
  }
-diff --git a/src/llama-vocab.cpp b/src/llama-vocab.cpp
-index 674daaa23fd7a78c06705d1e5f79ec2520083a6b..6f168fa5535c55014f8d5103ae37ec6a572f877a 100644
---- a/src/llama-vocab.cpp
-+++ b/src/llama-vocab.cpp
-@@ -1,4 +1,5 @@
- #include "llama-vocab.h"
-+#include "skippy/trace_scope.h"
- 
- #include "ggml.h"
- #include "gguf.h"
-@@ -4834,6 +4835,7 @@ int32_t llama_tokenize(
-                      int32_t   n_tokens_max,
-                         bool   add_special,
-                         bool   parse_special) {
-+    skippy_trace::scope trace("llama.tokenize", "bytes", text_len);
-     return vocab->tokenize(text, text_len, tokens, n_tokens_max, add_special, parse_special);
- }
- 
-diff --git a/src/llama.cpp b/src/llama.cpp
-index 10beaeed437b806f70d4cf4382ef41a5b09334ee..bad9730ba0830c202cce3eb77225131aa8db4812 100644
---- a/src/llama.cpp
-+++ b/src/llama.cpp
-@@ -1,4 +1,5 @@
- #include "llama.h"
-+#include "skippy/trace_scope.h"
- 
- #include "llama-impl.h"
- #include "llama-version.h"
-@@ -317,9 +318,12 @@ static std::pair<int, llama_model *> llama_model_load(struct gguf_context * meta
-         const std::string & fname, std::vector<std::string> & splits, bool ordered_parts, FILE * file, llama_model_params & params,
-         const llama_model_loader_stage_selection * stage_selection) {
-     try {
-+        // reads the GGUF header and tensor index
-+        skippy_trace::scope open_trace("llama.gguf_open");
-         llama_model_loader ml(metadata, set_tensor_data, set_tensor_data_ud, fname, splits, ordered_parts, file, params.load_mode,
-             params.check_tensors, params.no_alloc, params.load_mtp, params.kv_overrides, params.tensor_buft_overrides,
-             stage_selection);
-+        open_trace.end();
- 
-         ml.lazy.mode = params.lazy_mode;
- 
-@@ -346,6 +350,7 @@ static std::pair<int, llama_model *> llama_model_load(struct gguf_context * meta
-         model->hparams.vocab_only = params.vocab_only;
- 
-         try {
-+            skippy_trace::scope trace("llama.load_hparams");
-             model->load_hparams(ml);
-         } catch(const std::exception & e) {
-             throw std::runtime_error("error loading model hyperparameters: " + std::string(e.what()));
-@@ -354,6 +359,7 @@ static std::pair<int, llama_model *> llama_model_load(struct gguf_context * meta
-             throw std::runtime_error("CLIP cannot be used as main model, use it with --mmproj instead");
-         }
-         try {
-+            skippy_trace::scope trace("llama.load_vocab");
-             model->load_vocab(ml);
-         } catch(const std::exception & e) {
-             throw std::runtime_error("error loading model vocabulary: " + std::string(e.what()));
-@@ -367,9 +373,11 @@ static std::pair<int, llama_model *> llama_model_load(struct gguf_context * meta
-             return {0, model_ptr.release()};
-         }
- 
-+        skippy_trace::scope tensors_trace("llama.load_tensors");
-         if (!model->load_tensors(ml)) {
-             return {-2, nullptr};
-         }
-+        tensors_trace.end();
- 
-         return {0, model_ptr.release()};
-     } catch (const std::exception & err) {
-diff --git a/src/skippy/activation.cpp b/src/skippy/activation.cpp
-index 529a36f658429782e706fb63be14d32557c407a5..58a4c399979e8f8b38ecc4e322d872882e1dd37f 100644
---- a/src/skippy/activation.cpp
-+++ b/src/skippy/activation.cpp
-@@ -6,6 +6,7 @@
- #include "skippy/glm_dsa.h"
- #include "skippy-verify-checkpoint.h"
- #include "skippy/verify_window.h"
-+#include "skippy/trace_scope.h"
- 
- #include <mutex>
- #include "gguf.h"
-@@ -467,6 +468,7 @@ enum skippy_status skippy_decode_batch(
-         int32_t glm_dsa_phase_hint,
-         struct skippy_error ** out_error,
-         const skippy_graph_build_inputs * graph_build_inputs) {
-+    skippy_trace::scope prepare_trace("skippy.decode_prepare", "tokens", static_cast<int64_t>(token_count));
-     if (session == nullptr || session->ctx == nullptr || token_count == 0) {
-         skippy_set_error(out_error, SKIPPY_STATUS_INVALID_ARGUMENT, "session and at least one token are required");
-         return SKIPPY_STATUS_INVALID_ARGUMENT;
-@@ -497,6 +499,7 @@ enum skippy_status skippy_decode_batch(
-                 inputs.selection.glm_dsa_phase_hint,
-                 token_count);
-     }
-+    prepare_trace.end();
-     skippy_glm_dsa_op_timing_begin(session, token_count);
-     int32_t rc = 0;
-     const bool decoded = skippy_contain_native_failure(
-diff --git a/src/skippy/execution-batch.cpp b/src/skippy/execution-batch.cpp
-index 40faff815be00b44a316945bcf7d345cb008b9ce..a3154065215415d29def38414375bcb7dcc2ff05 100644
---- a/src/skippy/execution-batch.cpp
-+++ b/src/skippy/execution-batch.cpp
-@@ -6,6 +6,7 @@
- #include "skippy/runtime_types.h"
- #include "skippy/sampling_internal.h"
- #include "skippy/selected_logits.h"
-+#include "skippy/trace_scope.h"
- 
- #include "llama-arch.h"
- #include "llama-context.h"
-@@ -254,6 +255,8 @@ enum skippy_status skippy_iteration_batch_sampled(
-         size_t sampled_output_capacity,
-         size_t * out_sampled_output_count,
-         struct skippy_error ** out_error) {
-+    // validation, output frames, the batched frontier and the llama batch
-+    skippy_trace::scope prepare_trace("skippy.batch_prepare", "requests", static_cast<int64_t>(request_count));
-     if (requests == nullptr || request_count == 0 || out_sampled_output_count == nullptr) {
-         skippy_set_error(out_error, SKIPPY_STATUS_INVALID_ARGUMENT,
-                 "requests, request_count, and out_sampled_output_count are required");
-@@ -448,6 +451,7 @@ enum skippy_status skippy_iteration_batch_sampled(
-         seq_ids.data(),
-         logits.data(),
-     };
-+    prepare_trace.end();
-     int32_t decode_rc = 0;
-     if (!skippy_contain_native_failure(
-                 out_error, [&] { decode_rc = first->ctx->decode(batch, graph_inputs); })) {
-@@ -461,6 +465,8 @@ enum skippy_status skippy_iteration_batch_sampled(
-     skippy_mark_context_work_pending(first->stage_model);
-     skippy_synchronize_context_if_pending(first->stage_model);
- 
-+    // exports, readouts and sampling, request by request
-+    skippy_trace::scope outputs_trace("skippy.batch_outputs", "requests", static_cast<int64_t>(request_count));
-     size_t sampled_index = 0;
-     for (size_t request_index = 0; request_index < request_count; ++request_index) {
-         const auto & request = requests[request_index];
-diff --git a/src/skippy/model_loading.cpp b/src/skippy/model_loading.cpp
-index a4cb5d9755be129c4fa7895c6d4061a6f0632826..5530aa3a1498f37f01d8a5b0add5b1254f5e34f4 100644
---- a/src/skippy/model_loading.cpp
-+++ b/src/skippy/model_loading.cpp
-@@ -21,6 +21,7 @@
- #include "llama-model-loader.h"
- #include "model_load_config_internal.h"
- #include "skippy/graph_identity.h"
-+#include "skippy/trace_scope.h"
- #include "../vendor/nlohmann/json.hpp"
- 
- #include <algorithm>
-@@ -761,7 +762,10 @@ enum skippy_status skippy_finish_model_open(
-     }
- 
-     const skippy_graph_build_inputs graph_build_inputs = skippy_graph_build_inputs_from_config(config);
-+    skippy_trace::scope context_trace("llama.context_init");
-+    context_trace.set_detail("target");
-     stage_model->ctx = llama_init_from_model_with_graph_inputs(model, params, graph_build_inputs);
-+    context_trace.end();
-     if (stage_model->ctx == nullptr) {
-         const char * message = "failed to create llama context";
-         if (event_scope != nullptr) {
-@@ -870,7 +874,10 @@ enum skippy_status skippy_finish_model_open(
-         // MTP consumes raw multirow outputs, without session backend samplers.
-         mtp_params.n_outputs_max_per_seq = 0;
-         mtp_params.embeddings = false;
-+        skippy_trace::scope mtp_trace("llama.context_init");
-+        mtp_trace.set_detail("mtp");
-         stage_model->mtp_ctx = llama_init_from_model_with_graph_inputs(model, mtp_params, graph_build_inputs);
-+        mtp_trace.end();
-         if (stage_model->mtp_ctx != nullptr) {
-             llama_set_embeddings_nextn(stage_model->ctx, true, false);
-             llama_set_embeddings_nextn(stage_model->mtp_ctx, true, false);
-@@ -987,10 +994,12 @@ enum skippy_status skippy_model_open_impl(
-         params.progress_callback_user_data = &event_scope;
-     }
- 
-+    skippy_trace::scope backend_trace("skippy.backend_init");
-     llama_backend_init();
-     if (!ggml_backend_reg_count()) {
-         ggml_backend_load_all();
-     }
-+    backend_trace.end();
-     std::vector<ggml_backend_dev_t> selected_devices;
-     enum skippy_status device_status = skippy_apply_selected_backend_device(config, params, selected_devices, out_error);
-     if (device_status != SKIPPY_STATUS_OK) {
-@@ -1002,8 +1011,10 @@ enum skippy_status skippy_model_open_impl(
-         return device_status;
-     }
-     const auto selection = skippy_loader_selection(config);
-+    skippy_trace::scope load_trace("llama.model_load");
-     llama_model * model = llama_model_load_from_file_with_selection(
-             path, params, skippy_loader_selection_ptr(config, selection));
-+    load_trace.end();
-     if (model == nullptr) {
-         const char * message = "failed to load llama model";
-         event_scope.emit_failure(SKIPPY_STATUS_MODEL_ERROR, message);
-@@ -1079,10 +1090,12 @@ enum skippy_status skippy_model_open_from_parts_impl(
-         params.progress_callback_user_data = &event_scope;
-     }
- 
-+    skippy_trace::scope backend_trace("skippy.backend_init");
-     llama_backend_init();
-     if (!ggml_backend_reg_count()) {
-         ggml_backend_load_all();
-     }
-+    backend_trace.end();
-     std::vector<ggml_backend_dev_t> selected_devices;
-     enum skippy_status device_status = skippy_apply_selected_backend_device(config, params, selected_devices, out_error);
-     if (device_status != SKIPPY_STATUS_OK) {
-@@ -1094,8 +1107,10 @@ enum skippy_status skippy_model_open_from_parts_impl(
-         return device_status;
-     }
-     const auto selection = skippy_loader_selection(config);
-+    skippy_trace::scope load_trace("llama.model_load", "parts", static_cast<int64_t>(path_count));
-     llama_model * model = llama_model_load_from_parts_with_selection(
-             paths, path_count, params, skippy_loader_selection_ptr(config, selection));
-+    load_trace.end();
-     if (model == nullptr) {
-         const char * message = "failed to load llama model from GGUF parts";
-         event_scope.emit_failure(SKIPPY_STATUS_MODEL_ERROR, message);
-@@ -1153,10 +1168,12 @@ enum skippy_status skippy_model_attach_mtp_draft_model(
-         skippy_apply_host_expert_placement(config, model_params, tensor_placement);
-     }
- 
-+    skippy_trace::scope backend_trace("skippy.backend_init");
-     llama_backend_init();
-     if (!ggml_backend_reg_count()) {
-         ggml_backend_load_all();
-     }
-+    backend_trace.end();
-     std::vector<ggml_backend_dev_t> selected_devices;
-     enum skippy_status device_status = skippy_apply_selected_backend_device(config, model_params, selected_devices, out_error);
-     if (device_status != SKIPPY_STATUS_OK) {
-diff --git a/src/skippy/sampling.cpp b/src/skippy/sampling.cpp
-index b688fce731da6af004ad3d6444cd9d679a890324..671ccbb3cc487caff8774de0420d26c5fb43063d 100644
---- a/src/skippy/sampling.cpp
-+++ b/src/skippy/sampling.cpp
-@@ -7,6 +7,7 @@
- #include "../../common/sampling.h"
- #include "skippy/sampling_internal.h"
- #include "skippy/speculative_internal.h"
-+#include "skippy/trace_scope.h"
- 
- #include "llama-impl.h"
- #include "../vendor/nlohmann/json.hpp"
-@@ -575,6 +576,7 @@ llama_token skippy_sample_token_ith(
-         skippy_session * session,
-         const skippy_sampling_config * sampling,
-         int32_t logits_index) {
-+    skippy_trace::scope trace("skippy.sample");
-     if (session == nullptr || session->reset_required || session->ctx == nullptr ||
-             session->stage_model == nullptr || session->stage_model->model == nullptr) {
-         return LLAMA_TOKEN_NULL;
-diff --git a/src/skippy/speculative_decoding.cpp b/src/skippy/speculative_decoding.cpp
-index 7f55c0d88d493f9d9aae9245877dd208bbfcf54e..3fb86667d61e1c68748faa9133a7952ebd4af596 100644
---- a/src/skippy/speculative_decoding.cpp
-+++ b/src/skippy/speculative_decoding.cpp
-@@ -6,6 +6,7 @@
- #include "skippy/runtime_types.h"
- #include "skippy/sampling_internal.h"
- #include "skippy/speculative_internal.h"
-+#include "skippy/trace_scope.h"
- 
- #include "llama-context.h"
- #include "llama-graph.h"
-@@ -191,6 +192,7 @@ enum skippy_status skippy_mtp_sync_target_inputs(
-             token_count == 0) {
-         return skippy_success(out_error);
-     }
-+    skippy_trace::scope trace("skippy.mtp_sync", "tokens", static_cast<int64_t>(token_count));
-     if (token_count > static_cast<size_t>(std::numeric_limits<int32_t>::max())) {
-         skippy_set_error(out_error, SKIPPY_STATUS_INVALID_ARGUMENT, "MTP token_count exceeds int32_t range");
-         return SKIPPY_STATUS_INVALID_ARGUMENT;
-diff --git a/src/skippy/trace_scope.h b/src/skippy/trace_scope.h
-new file mode 100644
-index 0000000000000000000000000000000000000000..b64d9da37e7f08800fee12329d90e6835b7e7d43
---- /dev/null
-+++ b/src/skippy/trace_scope.h
-@@ -0,0 +1,61 @@
-+#pragma once
-+
-+// Native trace spans (llama.h) for Skippy and llama internals. With
-+// no span callback installed a scope costs one atomic load.
-+
-+#include <cstdint>
-+
-+namespace skippy_trace {
-+
-+// A span from construction until end() or destruction, nested under the
-+// scope already open on this thread, else under the thread's trace tag.
-+// Scopes on one thread must end in reverse order of construction.
-+class scope {
-+  public:
-+    explicit scope(const char * name) noexcept;
-+    scope(const char * name, const char * value_name, int64_t value) noexcept;
-+    ~scope() { end(); }
-+
-+    scope(const scope &)             = delete;
-+    scope & operator=(const scope &) = delete;
-+
-+    // `detail` must outlive the scope
-+    void set_detail(const char * detail) noexcept { detail_ = detail; }
-+    void set_value(const char * value_name, int64_t value) noexcept {
-+        value_name_ = value_name;
-+        value_      = value;
-+    }
-+
-+    // ends the span now; later calls and the destructor do nothing
-+    void end() noexcept;
-+
-+  private:
-+    const char * name_;
-+    const char * detail_     = nullptr;
-+    const char * value_name_ = nullptr;
-+    int64_t      value_      = 0;
-+    uint64_t     id_         = 0;
-+    uint64_t     parent_     = 0;
-+    uint64_t     previous_   = 0;
-+    int64_t      start_unix_ns_ = 0;
-+};
-+
-+// What a span begun now on this thread nests under: its open scope, else its
-+// trace tag; 0 when there is neither.
-+uint64_t current_parent() noexcept;
-+
-+// While it lives, spans this thread begins nest under `parent`, so work done
-+// on another thread's behalf joins that thread's trace.
-+class adopt {
-+  public:
-+    explicit adopt(uint64_t parent) noexcept;
-+    ~adopt();
-+
-+    adopt(const adopt &)             = delete;
-+    adopt & operator=(const adopt &) = delete;
-+
-+  private:
-+    uint64_t previous_;
-+};
-+
-+} // namespace skippy_trace
 diff --git a/src/llama-trace.cpp b/src/llama-trace.cpp
 new file mode 100644
-index 0000000000000000000000000000000000000000..9aa48e08c0710174796a9bf7c1303810361a833d
+index 0000000000000000000000000000000000000000..f8c6b92c33609645c9ace51e9dfa402f6d933553
 --- /dev/null
 +++ b/src/llama-trace.cpp
 @@ -0,0 +1,126 @@
@@ -2184,11 +1848,348 @@ index 0000000000000000000000000000000000000000..9aa48e08c0710174796a9bf7c1303810
 +uint64_t llama_trace_current_span_id(void) {
 +    return t_current;
 +}
+diff --git a/src/llama-vocab.cpp b/src/llama-vocab.cpp
+index 674daaa23fd7a78c06705d1e5f79ec2520083a6b..6f168fa5535c55014f8d5103ae37ec6a572f877a 100644
+--- a/src/llama-vocab.cpp
++++ b/src/llama-vocab.cpp
+@@ -1,4 +1,5 @@
+ #include "llama-vocab.h"
++#include "skippy/trace_scope.h"
+ 
+ #include "ggml.h"
+ #include "gguf.h"
+@@ -4834,6 +4835,7 @@ int32_t llama_tokenize(
+                      int32_t   n_tokens_max,
+                         bool   add_special,
+                         bool   parse_special) {
++    skippy_trace::scope trace("llama.tokenize", "bytes", text_len);
+     return vocab->tokenize(text, text_len, tokens, n_tokens_max, add_special, parse_special);
+ }
+ 
+diff --git a/src/llama.cpp b/src/llama.cpp
+index 10beaeed437b806f70d4cf4382ef41a5b09334ee..bad9730ba0830c202cce3eb77225131aa8db4812 100644
+--- a/src/llama.cpp
++++ b/src/llama.cpp
+@@ -1,4 +1,5 @@
+ #include "llama.h"
++#include "skippy/trace_scope.h"
+ 
+ #include "llama-impl.h"
+ #include "llama-version.h"
+@@ -317,9 +318,12 @@ static std::pair<int, llama_model *> llama_model_load(struct gguf_context * meta
+         const std::string & fname, std::vector<std::string> & splits, bool ordered_parts, FILE * file, llama_model_params & params,
+         const llama_model_loader_stage_selection * stage_selection) {
+     try {
++        // reads the GGUF header and tensor index
++        skippy_trace::scope open_trace("llama.gguf_open");
+         llama_model_loader ml(metadata, set_tensor_data, set_tensor_data_ud, fname, splits, ordered_parts, file, params.load_mode,
+             params.check_tensors, params.no_alloc, params.load_mtp, params.kv_overrides, params.tensor_buft_overrides,
+             stage_selection);
++        open_trace.end();
+ 
+         ml.lazy.mode = params.lazy_mode;
+ 
+@@ -346,6 +350,7 @@ static std::pair<int, llama_model *> llama_model_load(struct gguf_context * meta
+         model->hparams.vocab_only = params.vocab_only;
+ 
+         try {
++            skippy_trace::scope trace("llama.load_hparams");
+             model->load_hparams(ml);
+         } catch(const std::exception & e) {
+             throw std::runtime_error("error loading model hyperparameters: " + std::string(e.what()));
+@@ -354,6 +359,7 @@ static std::pair<int, llama_model *> llama_model_load(struct gguf_context * meta
+             throw std::runtime_error("CLIP cannot be used as main model, use it with --mmproj instead");
+         }
+         try {
++            skippy_trace::scope trace("llama.load_vocab");
+             model->load_vocab(ml);
+         } catch(const std::exception & e) {
+             throw std::runtime_error("error loading model vocabulary: " + std::string(e.what()));
+@@ -367,9 +373,11 @@ static std::pair<int, llama_model *> llama_model_load(struct gguf_context * meta
+             return {0, model_ptr.release()};
+         }
+ 
++        skippy_trace::scope tensors_trace("llama.load_tensors");
+         if (!model->load_tensors(ml)) {
+             return {-2, nullptr};
+         }
++        tensors_trace.end();
+ 
+         return {0, model_ptr.release()};
+     } catch (const std::exception & err) {
+diff --git a/src/skippy/activation.cpp b/src/skippy/activation.cpp
+index 529a36f658429782e706fb63be14d32557c407a5..58a4c399979e8f8b38ecc4e322d872882e1dd37f 100644
+--- a/src/skippy/activation.cpp
++++ b/src/skippy/activation.cpp
+@@ -6,6 +6,7 @@
+ #include "skippy/glm_dsa.h"
+ #include "skippy-verify-checkpoint.h"
+ #include "skippy/verify_window.h"
++#include "skippy/trace_scope.h"
+ 
+ #include <mutex>
+ #include "gguf.h"
+@@ -467,6 +468,7 @@ enum skippy_status skippy_decode_batch(
+         int32_t glm_dsa_phase_hint,
+         struct skippy_error ** out_error,
+         const skippy_graph_build_inputs * graph_build_inputs) {
++    skippy_trace::scope prepare_trace("skippy.decode_prepare", "tokens", static_cast<int64_t>(token_count));
+     if (session == nullptr || session->ctx == nullptr || token_count == 0) {
+         skippy_set_error(out_error, SKIPPY_STATUS_INVALID_ARGUMENT, "session and at least one token are required");
+         return SKIPPY_STATUS_INVALID_ARGUMENT;
+@@ -497,6 +499,7 @@ enum skippy_status skippy_decode_batch(
+                 inputs.selection.glm_dsa_phase_hint,
+                 token_count);
+     }
++    prepare_trace.end();
+     skippy_glm_dsa_op_timing_begin(session, token_count);
+     int32_t rc = 0;
+     const bool decoded = skippy_contain_native_failure(
+diff --git a/src/skippy/execution-batch.cpp b/src/skippy/execution-batch.cpp
+index a5820a0793e9a13085b7bc7b228fd65483f4f3c4..7f4f65a4455920628e50429faee7d912f4ed9df9 100644
+--- a/src/skippy/execution-batch.cpp
++++ b/src/skippy/execution-batch.cpp
+@@ -6,6 +6,7 @@
+ #include "skippy/runtime_types.h"
+ #include "skippy/sampling_internal.h"
+ #include "skippy/selected_logits.h"
++#include "skippy/trace_scope.h"
+ 
+ #include "llama-arch.h"
+ #include "llama-context.h"
+@@ -254,6 +255,8 @@ enum skippy_status skippy_iteration_batch_sampled(
+         size_t sampled_output_capacity,
+         size_t * out_sampled_output_count,
+         struct skippy_error ** out_error) {
++    // validation, output frames, the batched frontier and the llama batch
++    skippy_trace::scope prepare_trace("skippy.batch_prepare", "requests", static_cast<int64_t>(request_count));
+     if (requests == nullptr || request_count == 0 || out_sampled_output_count == nullptr) {
+         skippy_set_error(out_error, SKIPPY_STATUS_INVALID_ARGUMENT,
+                 "requests, request_count, and out_sampled_output_count are required");
+@@ -448,6 +451,7 @@ enum skippy_status skippy_iteration_batch_sampled(
+         seq_ids.data(),
+         logits.data(),
+     };
++    prepare_trace.end();
+     int32_t decode_rc = 0;
+     if (!skippy_contain_native_failure(
+                 out_error, [&] { decode_rc = first->ctx->decode(batch, graph_inputs); })) {
+@@ -461,6 +465,8 @@ enum skippy_status skippy_iteration_batch_sampled(
+     skippy_mark_context_work_pending(first->stage_model);
+     skippy_synchronize_context_if_pending(first->stage_model);
+ 
++    // exports, readouts and sampling, request by request
++    skippy_trace::scope outputs_trace("skippy.batch_outputs", "requests", static_cast<int64_t>(request_count));
+     size_t sampled_index = 0;
+     for (size_t request_index = 0; request_index < request_count; ++request_index) {
+         const auto & request = requests[request_index];
+diff --git a/src/skippy/model_loading.cpp b/src/skippy/model_loading.cpp
+index 8b3c101b04dcbbbc7b09748ce30dacbad660ae6d..95d9b0f4eb48d8800bf7d0802ee25077bcf97f1a 100644
+--- a/src/skippy/model_loading.cpp
++++ b/src/skippy/model_loading.cpp
+@@ -21,6 +21,7 @@
+ #include "llama-model-loader.h"
+ #include "model_load_config_internal.h"
+ #include "skippy/graph_identity.h"
++#include "skippy/trace_scope.h"
+ #include "../vendor/nlohmann/json.hpp"
+ 
+ #include <algorithm>
+@@ -762,7 +763,10 @@ enum skippy_status skippy_finish_model_open(
+     }
+ 
+     const skippy_graph_build_inputs graph_build_inputs = skippy_graph_build_inputs_from_config(config);
++    skippy_trace::scope context_trace("llama.context_init");
++    context_trace.set_detail("target");
+     stage_model->ctx = llama_init_from_model_with_graph_inputs(model, params, graph_build_inputs);
++    context_trace.end();
+     if (stage_model->ctx == nullptr) {
+         const char * message = "failed to create llama context";
+         if (event_scope != nullptr) {
+@@ -871,7 +875,10 @@ enum skippy_status skippy_finish_model_open(
+         // MTP consumes raw multirow outputs, without session backend samplers.
+         mtp_params.n_outputs_max_per_seq = 0;
+         mtp_params.embeddings = false;
++        skippy_trace::scope mtp_trace("llama.context_init");
++        mtp_trace.set_detail("mtp");
+         stage_model->mtp_ctx = llama_init_from_model_with_graph_inputs(model, mtp_params, graph_build_inputs);
++        mtp_trace.end();
+         if (stage_model->mtp_ctx != nullptr) {
+             llama_set_embeddings_nextn(stage_model->ctx, true, false);
+             llama_set_embeddings_nextn(stage_model->mtp_ctx, true, false);
+@@ -988,10 +995,12 @@ enum skippy_status skippy_model_open_impl(
+         params.progress_callback_user_data = &event_scope;
+     }
+ 
++    skippy_trace::scope backend_trace("skippy.backend_init");
+     llama_backend_init();
+     if (!ggml_backend_reg_count()) {
+         ggml_backend_load_all();
+     }
++    backend_trace.end();
+     std::vector<ggml_backend_dev_t> selected_devices;
+     enum skippy_status device_status = skippy_apply_selected_backend_device(config, params, selected_devices, out_error);
+     if (device_status != SKIPPY_STATUS_OK) {
+@@ -1003,8 +1012,10 @@ enum skippy_status skippy_model_open_impl(
+         return device_status;
+     }
+     const auto selection = skippy_loader_selection(config);
++    skippy_trace::scope load_trace("llama.model_load");
+     llama_model * model = llama_model_load_from_file_with_selection(
+             path, params, skippy_loader_selection_ptr(config, selection));
++    load_trace.end();
+     if (model == nullptr) {
+         const char * message = "failed to load llama model";
+         event_scope.emit_failure(SKIPPY_STATUS_MODEL_ERROR, message);
+@@ -1080,10 +1091,12 @@ enum skippy_status skippy_model_open_from_parts_impl(
+         params.progress_callback_user_data = &event_scope;
+     }
+ 
++    skippy_trace::scope backend_trace("skippy.backend_init");
+     llama_backend_init();
+     if (!ggml_backend_reg_count()) {
+         ggml_backend_load_all();
+     }
++    backend_trace.end();
+     std::vector<ggml_backend_dev_t> selected_devices;
+     enum skippy_status device_status = skippy_apply_selected_backend_device(config, params, selected_devices, out_error);
+     if (device_status != SKIPPY_STATUS_OK) {
+@@ -1095,8 +1108,10 @@ enum skippy_status skippy_model_open_from_parts_impl(
+         return device_status;
+     }
+     const auto selection = skippy_loader_selection(config);
++    skippy_trace::scope load_trace("llama.model_load", "parts", static_cast<int64_t>(path_count));
+     llama_model * model = llama_model_load_from_parts_with_selection(
+             paths, path_count, params, skippy_loader_selection_ptr(config, selection));
++    load_trace.end();
+     if (model == nullptr) {
+         const char * message = "failed to load llama model from GGUF parts";
+         event_scope.emit_failure(SKIPPY_STATUS_MODEL_ERROR, message);
+@@ -1154,10 +1169,12 @@ enum skippy_status skippy_model_attach_mtp_draft_model(
+         skippy_apply_host_expert_placement(config, model_params, tensor_placement);
+     }
+ 
++    skippy_trace::scope backend_trace("skippy.backend_init");
+     llama_backend_init();
+     if (!ggml_backend_reg_count()) {
+         ggml_backend_load_all();
+     }
++    backend_trace.end();
+     std::vector<ggml_backend_dev_t> selected_devices;
+     enum skippy_status device_status = skippy_apply_selected_backend_device(config, model_params, selected_devices, out_error);
+     if (device_status != SKIPPY_STATUS_OK) {
+diff --git a/src/skippy/sampling.cpp b/src/skippy/sampling.cpp
+index 8350f5ec295e8ac8fdaf43b6cfa5d337e7e82610..d6827ac41d3ba130862d7eb01f0e8de625d32633 100644
+--- a/src/skippy/sampling.cpp
++++ b/src/skippy/sampling.cpp
+@@ -7,6 +7,7 @@
+ #include "../../common/sampling.h"
+ #include "skippy/sampling_internal.h"
+ #include "skippy/speculative_internal.h"
++#include "skippy/trace_scope.h"
+ 
+ #include "llama-impl.h"
+ #include "../vendor/nlohmann/json.hpp"
+@@ -484,6 +485,7 @@ llama_token skippy_sample_token_ith(
+         skippy_session * session,
+         const skippy_sampling_config * sampling,
+         int32_t logits_index) {
++    skippy_trace::scope trace("skippy.sample");
+     if (session == nullptr || session->reset_required || session->ctx == nullptr ||
+             session->stage_model == nullptr || session->stage_model->model == nullptr) {
+         return LLAMA_TOKEN_NULL;
+diff --git a/src/skippy/speculative_decoding.cpp b/src/skippy/speculative_decoding.cpp
+index 7f55c0d88d493f9d9aae9245877dd208bbfcf54e..3fb86667d61e1c68748faa9133a7952ebd4af596 100644
+--- a/src/skippy/speculative_decoding.cpp
++++ b/src/skippy/speculative_decoding.cpp
+@@ -6,6 +6,7 @@
+ #include "skippy/runtime_types.h"
+ #include "skippy/sampling_internal.h"
+ #include "skippy/speculative_internal.h"
++#include "skippy/trace_scope.h"
+ 
+ #include "llama-context.h"
+ #include "llama-graph.h"
+@@ -191,6 +192,7 @@ enum skippy_status skippy_mtp_sync_target_inputs(
+             token_count == 0) {
+         return skippy_success(out_error);
+     }
++    skippy_trace::scope trace("skippy.mtp_sync", "tokens", static_cast<int64_t>(token_count));
+     if (token_count > static_cast<size_t>(std::numeric_limits<int32_t>::max())) {
+         skippy_set_error(out_error, SKIPPY_STATUS_INVALID_ARGUMENT, "MTP token_count exceeds int32_t range");
+         return SKIPPY_STATUS_INVALID_ARGUMENT;
+diff --git a/src/skippy/trace_scope.h b/src/skippy/trace_scope.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..5b5b7eb52423c89b97e0f2c1a430a8e973c1b50a
+--- /dev/null
++++ b/src/skippy/trace_scope.h
+@@ -0,0 +1,61 @@
++#pragma once
++
++// Native trace spans (llama.h) for Skippy and llama internals. With
++// no span callback installed a scope costs one atomic load.
++
++#include <cstdint>
++
++namespace skippy_trace {
++
++// A span from construction until end() or destruction, nested under the
++// scope already open on this thread, else under the thread's trace tag.
++// Scopes on one thread must end in reverse order of construction.
++class scope {
++  public:
++    explicit scope(const char * name) noexcept;
++    scope(const char * name, const char * value_name, int64_t value) noexcept;
++    ~scope() { end(); }
++
++    scope(const scope &)             = delete;
++    scope & operator=(const scope &) = delete;
++
++    // `detail` must outlive the scope
++    void set_detail(const char * detail) noexcept { detail_ = detail; }
++    void set_value(const char * value_name, int64_t value) noexcept {
++        value_name_ = value_name;
++        value_      = value;
++    }
++
++    // ends the span now; later calls and the destructor do nothing
++    void end() noexcept;
++
++  private:
++    const char * name_;
++    const char * detail_     = nullptr;
++    const char * value_name_ = nullptr;
++    int64_t      value_      = 0;
++    uint64_t     id_         = 0;
++    uint64_t     parent_     = 0;
++    uint64_t     previous_   = 0;
++    int64_t      start_unix_ns_ = 0;
++};
++
++// What a span begun now on this thread nests under: its open scope, else its
++// trace tag; 0 when there is neither.
++uint64_t current_parent() noexcept;
++
++// While it lives, spans this thread begins nest under `parent`, so work done
++// on another thread's behalf joins that thread's trace.
++class adopt {
++  public:
++    explicit adopt(uint64_t parent) noexcept;
++    ~adopt();
++
++    adopt(const adopt &)             = delete;
++    adopt & operator=(const adopt &) = delete;
++
++  private:
++    uint64_t previous_;
++};
++
++} // namespace skippy_trace
 diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
-index 2e017268d51396c450c2d12b672f6ea29ff962db..c152c27d5de2d8a5f0ef291a14d7b04254004525 100644
+index 63761acff03c9d0f13a733f6ce8da0a3824ed2a2..91087acb7ab6c6fe8840c3fd9b5f81b02b3e6252 100644
 --- a/tests/CMakeLists.txt
 +++ b/tests/CMakeLists.txt
-@@ -185,6 +185,9 @@ llama_build_and_test(test-skippy-rerank-template.cpp)
+@@ -184,6 +184,9 @@ llama_build(${LLAMA_CONTEXT_TEST_SRC})
  llama_build_and_test(test-skippy-activation-validation.cpp)
  
  if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
@@ -2198,7 +2199,7 @@ index 2e017268d51396c450c2d12b672f6ea29ff962db..c152c27d5de2d8a5f0ef291a14d7b042
      llama_build_and_test(test-skippy-cachegen-import.cpp)
      llama_build_and_test(test-skippy-sampling-suppress.cpp)
      llama_build_and_test(test-skippy-kv-page-export.cpp)
-@@ -350,6 +353,7 @@ llama_build_and_test(test-chat-template.cpp  LABEL behavior)
+@@ -349,6 +352,7 @@ llama_build_and_test(test-chat-template.cpp  LABEL behavior)
  
  if (GGML_METAL)
      llama_build_and_test(test-skippy-cachegen-metal.cpp)
@@ -2208,7 +2209,7 @@ index 2e017268d51396c450c2d12b672f6ea29ff962db..c152c27d5de2d8a5f0ef291a14d7b042
  llama_build(test-chat-analysis.cpp)
 diff --git a/tests/test-skippy-tracing-metal.cpp b/tests/test-skippy-tracing-metal.cpp
 new file mode 100644
-index 0000000000000000000000000000000000000000..365052e0ed4accc3789f38664163f2c90798d943
+index 0000000000000000000000000000000000000000..16e696610bc02513cc08d26103a92b268ee6db59
 --- /dev/null
 +++ b/tests/test-skippy-tracing-metal.cpp
 @@ -0,0 +1,160 @@
@@ -2374,7 +2375,7 @@ index 0000000000000000000000000000000000000000..365052e0ed4accc3789f38664163f2c9
 +}
 diff --git a/tests/test-skippy-tracing.cpp b/tests/test-skippy-tracing.cpp
 new file mode 100644
-index 0000000000000000000000000000000000000000..804c2f7e0405196fc1f2bc665f0471335b90d6ae
+index 0000000000000000000000000000000000000000..59792a239e4ef269d0f777422c4cd2b4da124c67
 --- /dev/null
 +++ b/tests/test-skippy-tracing.cpp
 @@ -0,0 +1,148 @@
@@ -2526,3 +2527,6 @@ index 0000000000000000000000000000000000000000..804c2f7e0405196fc1f2bc665f047133
 +    std::printf("ok\n");
 +    return 0;
 +}
+-- 
+2.54.0 (Apple Git-157)
+

@@ -1,4 +1,4 @@
-From 2c87bc7ed37fc651c97782a8b0312f6a95f56efb Mon Sep 17 00:00:00 2001
+From ddca23c953b9b86d0d9ffd41fdbc941e45a20e85 Mon Sep 17 00:00:00 2001
 From: Mesh-LLM CI <ci@mesh-llm.local>
 Date: Thu, 29 Oct 2026 19:55:52 -0400
 Subject: [PATCH] fix(skippy): take the argmax path for temperature-0 chains
@@ -17,11 +17,11 @@ Subject: [PATCH] fix(skippy): take the argmax path for temperature-0 chains
  create mode 100644 src/skippy/sampling_argmax.h
 
 diff --git a/src/CMakeLists.txt b/src/CMakeLists.txt
-index 01fe7593592853dd7a9163028caaebea04bad025..368522e306dbc7ab19ccef50950e26f90edeae4a 100644
+index a77f3efa017cfd52d0d08321f2bd16b3a52da401..d002a5b610ab6e525f5324ddf1cf9a7a29933d66 100644
 --- a/src/CMakeLists.txt
 +++ b/src/CMakeLists.txt
-@@ -50,6 +50,7 @@ add_library(llama
-             ${LLAMA_CORE_SOURCES}
+@@ -52,6 +52,7 @@ add_library(llama
+             llama-events.cpp
              skippy/activation.cpp
              skippy/activation_layout.cpp
 +            skippy/sampling_argmax.cpp
@@ -106,7 +106,7 @@ index 3c9fc758bdae343a7ae9581a32bb95b436d5de28..2d266fbb71755be7e27aeed0f756f6b0
      skippy_mark_context_synchronized(session->stage_model);
      const auto * candidates = common_sampler_get_candidates(session->sampler, false);
 diff --git a/src/skippy/runtime_types.h b/src/skippy/runtime_types.h
-index f44e874d9f33529cbf4a62b2c2cf6070556d44cf..46e907aa0d03e2b8eeb1cfbaf70e4ab845026390 100644
+index f44523c4cc4b29b7bcacbcff04ca1e370b9e174f..83db68c7338f0dd32404f9c6aee164a77654450a 100644
 --- a/src/skippy/runtime_types.h
 +++ b/src/skippy/runtime_types.h
 @@ -1,6 +1,7 @@
@@ -117,7 +117,7 @@ index f44e874d9f33529cbf4a62b2c2cf6070556d44cf..46e907aa0d03e2b8eeb1cfbaf70e4ab8
  
  #include "../llama-context.h"
  #include "../llama-model.h"
-@@ -165,6 +166,9 @@ struct skippy_session {
+@@ -164,6 +165,9 @@ struct skippy_session {
      bool sampling_backend_verifying = false;
      uint64_t sampling_reuse_hit_count = 0;
      uint64_t sampling_rebuild_count = 0;
@@ -128,10 +128,10 @@ index f44e874d9f33529cbf4a62b2c2cf6070556d44cf..46e907aa0d03e2b8eeb1cfbaf70e4ab8
      bool sampling_config_valid = false;
      std::string chat_sampling_metadata;
 diff --git a/src/skippy/sampling.cpp b/src/skippy/sampling.cpp
-index de5fa6ba5b7eaab955cd2bc4169b38e6830e797f..6a13522711cd8119231df0dad8aa64219ca8e6a7 100644
+index bf83a48cf8b534d764c5c4ce4bb0acf69f04e688..654e48efc6c251311ca2f2fe4b7aef097a4773d0 100644
 --- a/src/skippy/sampling.cpp
 +++ b/src/skippy/sampling.cpp
-@@ -331,6 +331,7 @@ void skippy_clear_chat_sampling(skippy_session * session) {
+@@ -240,6 +240,7 @@ void skippy_clear_chat_sampling(skippy_session * session) {
      session->chat_sampling_metadata.clear();
      session->grammar_generated_start = 0;
      session->sampling_accepted_token_count = 0;
@@ -139,7 +139,7 @@ index de5fa6ba5b7eaab955cd2bc4169b38e6830e797f..6a13522711cd8119231df0dad8aa6421
  }
  
  static bool skippy_sampling_enabled(const skippy_sampling_config * sampling) {
-@@ -454,6 +455,7 @@ static void skippy_store_sampling_config(
+@@ -363,6 +364,7 @@ static void skippy_store_sampling_config(
      session->sampling_config = sampling != nullptr ?
              *sampling : skippy_sampling_config{};
      session->sampling_config_valid = true;
@@ -485,3 +485,6 @@ index b191ecf34eb520294c09efe517676db6d9ab16bb..5ae8e15b4b0bf31f2cd3b15ce96ac8a6
      } else {
          for (const bool full : {false, true}) {
              if (grammar) {
+-- 
+2.54.0 (Apple Git-157)
+

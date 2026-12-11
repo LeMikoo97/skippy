@@ -34,7 +34,6 @@ mod multimodal;
 pub mod native_symbol;
 mod runtime;
 mod sampling;
-mod stage_plan;
 mod state;
 #[cfg(not(feature = "dynamic-runtime"))]
 mod static_bindings;
@@ -113,15 +112,6 @@ pub use sampling::{
     NATIVE_MTP_MAX_DRAFT_TOKENS, NativeMtpDraft, SAMPLING_FLAG_INDEXED_DRAW,
     SAMPLING_FLAG_LOGPROBS, SamplingConfig,
 };
-pub use stage_plan::{
-    STAGE_PLAN_DESC_V1_ABI_VERSION, STAGE_PLAN_MAX_DIMS, STAGE_PLAN_PROFILE_DESC_V1_ABI_VERSION,
-    STAGE_PLAN_STATE_DESC_V1_ABI_VERSION, STAGE_PLAN_VALUE_DESC_V1_ABI_VERSION,
-    STAGE_PLANNER_CONFIG_V1_ABI_VERSION, STAGE_PLANNER_PROFILE_V1_ABI_VERSION,
-    STAGE_PLANNER_TENSOR_V1_ABI_VERSION, StagePlan, StagePlanDescV1, StagePlanProfileDescV1,
-    StagePlanStateAccess, StagePlanStateDescV1, StagePlanStateKind, StagePlanStateResidency,
-    StagePlanStringRefV1, StagePlanValueDescV1, StagePlanValueKind, StagePlanner,
-    StagePlannerConfigV1, StagePlannerProfileV1, StagePlannerTensorV1,
-};
 pub use state::{
     CACHEGEN_RECORD_EXACT, CACHEGEN_RECORD_F16, CACHEGEN_RECORD_F16_TRANSPOSED,
     CACHEGEN_RECORD_F32, CACHEGEN_RECORD_F32_TRANSPOSED, CACHEGEN_RECORD_Q4_0,
@@ -134,10 +124,9 @@ pub use state::{
 #[cfg(not(feature = "dynamic-runtime"))]
 pub use runtime::{
     llama_perf_context_optional, load_native_runtime_libraries, load_native_runtime_library,
-    native_runtime_loaded, skippy_clear_runtime_event_reporter_fn,
-    skippy_decode_step_sampled_mtp_fn, skippy_model_attach_mtp_draft_model_fn,
-    skippy_model_open_from_parts_with_events_fn, skippy_model_open_with_events_fn,
-    skippy_set_runtime_event_reporter_fn,
+    native_runtime_loaded, skippy_decode_step_sampled_mtp_fn,
+    skippy_model_attach_mtp_draft_model_fn, skippy_model_open_from_parts_with_events_fn,
+    skippy_model_open_with_events_fn,
 };
 
 #[cfg(feature = "dynamic-runtime")]
@@ -186,20 +175,12 @@ pub use dynamic::{
     skippy_session_position, skippy_session_reset, skippy_session_resident_prefix_bytes,
     skippy_session_restore_prefix, skippy_session_restore_token_history,
     skippy_session_sample_current, skippy_session_save_prefix, skippy_session_sequence_id,
-    skippy_session_set_position, skippy_session_verify_rollback_counts,
-    skippy_stage_plan_describe_v1, skippy_stage_plan_free, skippy_stage_plan_profile_at_v1,
-    skippy_stage_plan_resident_tensor_at_v1, skippy_stage_plan_state_at_v1,
-    skippy_stage_plan_string_v1, skippy_stage_plan_validate_chain_v1,
-    skippy_stage_plan_value_at_v1, skippy_stage_planner_create_v1, skippy_stage_planner_free,
-    skippy_stage_planner_realize_v1, skippy_trim_session, skippy_verify_tokens,
-    skippy_verify_tokens_frame_sampled,
+    skippy_session_set_position, skippy_session_verify_rollback_counts, skippy_trim_session,
+    skippy_verify_tokens, skippy_verify_tokens_frame_sampled,
 };
 
 #[cfg(feature = "dynamic-runtime")]
-pub use dynamic::{
-    lookup_loaded_symbol, skippy_clear_runtime_event_reporter_fn,
-    skippy_set_runtime_event_reporter_fn, symbol_present,
-};
+pub use dynamic::{lookup_loaded_symbol, symbol_present};
 
 #[cfg(not(feature = "dynamic-runtime"))]
 pub use static_bindings::{
@@ -242,10 +223,6 @@ pub use static_bindings::{
     skippy_session_reset, skippy_session_resident_prefix_bytes, skippy_session_restore_prefix,
     skippy_session_restore_token_history, skippy_session_sample_current,
     skippy_session_save_prefix, skippy_session_sequence_id, skippy_session_set_position,
-    skippy_session_verify_rollback_counts, skippy_stage_plan_describe_v1, skippy_stage_plan_free,
-    skippy_stage_plan_profile_at_v1, skippy_stage_plan_resident_tensor_at_v1,
-    skippy_stage_plan_state_at_v1, skippy_stage_plan_string_v1,
-    skippy_stage_plan_validate_chain_v1, skippy_stage_plan_value_at_v1,
-    skippy_stage_planner_create_v1, skippy_stage_planner_free, skippy_stage_planner_realize_v1,
-    skippy_trim_session, skippy_verify_tokens, skippy_verify_tokens_frame_sampled,
+    skippy_session_verify_rollback_counts, skippy_trim_session, skippy_verify_tokens,
+    skippy_verify_tokens_frame_sampled,
 };

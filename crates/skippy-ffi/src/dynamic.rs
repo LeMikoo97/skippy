@@ -5,10 +5,7 @@ use std::{
 };
 
 use crate::llama_draft::LlamaDraftApi;
-use crate::runtime::{
-    SkippyClearRuntimeEventReporterFn, SkippyModelOpenFromPartsWithEventsFn,
-    SkippyModelOpenWithEventsFn, SkippySetRuntimeEventReporterFn,
-};
+use crate::runtime::{SkippyModelOpenFromPartsWithEventsFn, SkippyModelOpenWithEventsFn};
 use crate::{
     ABI_VERSION_MAJOR, ABI_VERSION_MINOR, ABI_VERSION_PATCH, AbiVersion, ActivationBoundaryDesc,
     ActivationDesc, CacheGenRecordV1, CheckpointView, Error, IterationRequest, KvPageDesc,
@@ -17,9 +14,7 @@ use crate::{
     MtmdHelperDecodeBudget, MtmdHelperGenAudio, MtmdHelperGenAudioInput, MtmdHelperInitOpt,
     MtmdHelperVideo, MtmdInputChunkType, MtmdInputChunks, MtmdInputText, NativeMtpDraft,
     NativeRuntimeLoadError, Opaque, RuntimeConfig, SamplingConfig, Session,
-    SkippyDecodeStepSampledMtpFn, SkippyModelAttachMtpDraftModelFn, StagePlan, StagePlanDescV1,
-    StagePlanProfileDescV1, StagePlanStateDescV1, StagePlanStringRefV1, StagePlanValueDescV1,
-    StagePlanValueKind, StagePlanner, StagePlannerConfigV1, Status, runtime_abi_supported,
+    SkippyDecodeStepSampledMtpFn, SkippyModelAttachMtpDraftModelFn, Status, runtime_abi_supported,
 };
 
 static SYMBOLS: OnceLock<Symbols> = OnceLock::new();
@@ -237,17 +232,6 @@ dynamic_symbols! {
     skippy_session_restore_prefix(session: *mut Session, cache_seq_id: i32, token_ids: *const i32, token_count: usize, out_error: *mut *mut Error) -> Status;
     skippy_session_memory_used_cells(session: *mut Session, out_used_cells: *mut u64, out_error: *mut *mut Error) -> Status;
     skippy_session_drop_sequence(session: *mut Session, seq_id: i32, out_error: *mut *mut Error) -> Status;
-    skippy_stage_planner_create_v1(config: *const StagePlannerConfigV1, out_planner: *mut *mut StagePlanner, out_error: *mut *mut Error) -> Status;
-    skippy_stage_planner_free(planner: *mut StagePlanner);
-    skippy_stage_planner_realize_v1(planner: *const StagePlanner, layer_start: i32, layer_end: i32, out_plan: *mut *mut StagePlan, out_error: *mut *mut Error) -> Status;
-    skippy_stage_plan_free(plan: *mut StagePlan);
-    skippy_stage_plan_describe_v1(plan: *const StagePlan, out_desc: *mut StagePlanDescV1, out_error: *mut *mut Error) -> Status;
-    skippy_stage_plan_profile_at_v1(plan: *const StagePlan, index: usize, out_desc: *mut StagePlanProfileDescV1, out_error: *mut *mut Error) -> Status;
-    skippy_stage_plan_resident_tensor_at_v1(plan: *const StagePlan, index: usize, out_desc: *mut StagePlanValueDescV1, out_error: *mut *mut Error) -> Status;
-    skippy_stage_plan_value_at_v1(plan: *const StagePlan, profile_index: usize, kind: StagePlanValueKind, index: usize, out_desc: *mut StagePlanValueDescV1, out_error: *mut *mut Error) -> Status;
-    skippy_stage_plan_state_at_v1(plan: *const StagePlan, profile_index: usize, index: usize, out_desc: *mut StagePlanStateDescV1, out_error: *mut *mut Error) -> Status;
-    skippy_stage_plan_string_v1(plan: *const StagePlan, reference: StagePlanStringRefV1, out_data: *mut *const c_char, out_length: *mut usize, out_error: *mut *mut Error) -> Status;
-    skippy_stage_plan_validate_chain_v1(plans: *const *const StagePlan, plan_count: usize, out_error: *mut *mut Error) -> Status;
     mtmd_default_marker() -> *const c_char;
     mtmd_helper_log_set(log_callback: LlamaLogCallback, user_data: *mut c_void);
     mtmd_context_params_default() -> MtmdContextParams;
@@ -383,24 +367,6 @@ pub fn symbol_present(name: &[u8]) -> bool {
 pub fn lookup_loaded_symbol(name_with_nul: &[u8]) -> *const c_void {
     SYMBOLS.get().map_or(std::ptr::null(), |symbols| {
         symbols.lookup_address(name_with_nul)
-    })
-}
-
-pub fn skippy_set_runtime_event_reporter_fn() -> Option<SkippySetRuntimeEventReporterFn> {
-    static CACHE: OnceLock<Option<SkippySetRuntimeEventReporterFn>> = OnceLock::new();
-    *CACHE.get_or_init(|| {
-        symbols().lookup_optional::<SkippySetRuntimeEventReporterFn>(
-            b"skippy_set_runtime_event_reporter\0",
-        )
-    })
-}
-
-pub fn skippy_clear_runtime_event_reporter_fn() -> Option<SkippyClearRuntimeEventReporterFn> {
-    static CACHE: OnceLock<Option<SkippyClearRuntimeEventReporterFn>> = OnceLock::new();
-    *CACHE.get_or_init(|| {
-        symbols().lookup_optional::<SkippyClearRuntimeEventReporterFn>(
-            b"skippy_clear_runtime_event_reporter\0",
-        )
     })
 }
 

@@ -142,6 +142,7 @@ enum class StateKind : std::uint8_t {
     KvValue,
     RecurrentConvolution,
     RecurrentSsm,
+    DerivedPersistent,
 };
 
 enum class StateAccess : std::uint8_t {

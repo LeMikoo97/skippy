@@ -12,7 +12,6 @@ pub const SKIPPY_ACTIVATION_BOUNDARY_DESC_VERSION: u32 = 2;
 pub const SKIPPY_ACTIVATION_IDENTITY_BYTES: u32 = 32;
 pub const SKIPPY_ACTIVATION_MAX_DIMS: u32 = 4;
 pub const SKIPPY_ACTIVATION_MAX_PARTS: u32 = 16;
-pub const SKIPPY_RUNTIME_EVENT_V1_ABI_VERSION: u32 = 1;
 pub const SKIPPY_MAX_LOGIT_BIAS: u32 = 256;
 pub const SKIPPY_MAX_SAMPLERS: u32 = 16;
 pub const SKIPPY_MAX_DRY_SEQUENCE_BREAKERS: u32 = 8;
@@ -21,19 +20,12 @@ pub const SKIPPY_SAMPLING_FLAG_ENABLED: u32 = 1;
 pub const SKIPPY_SAMPLING_FLAG_IGNORE_EOS: u32 = 2;
 pub const SKIPPY_SAMPLING_FLAG_LOGPROBS: u32 = 4;
 pub const SKIPPY_SAMPLING_FLAG_INDEXED_DRAW: u32 = 8;
+pub const SKIPPY_RUNTIME_EVENT_V1_ABI_VERSION: u32 = 1;
 pub const SKIPPY_GLM_DSA_POLICY_PROFILE_NONE: u32 = 0;
 pub const SKIPPY_GLM_DSA_POLICY_PROFILE_V1: u32 = 1;
 pub const SKIPPY_TRISTATE_AUTO: i32 = -1;
 pub const SKIPPY_TRISTATE_FALSE: u32 = 0;
 pub const SKIPPY_TRISTATE_TRUE: u32 = 1;
-pub const SKIPPY_STAGE_PLANNER_CONFIG_V1_ABI_VERSION: u32 = 1;
-pub const SKIPPY_STAGE_PLANNER_TENSOR_V1_ABI_VERSION: u32 = 1;
-pub const SKIPPY_STAGE_PLANNER_PROFILE_V1_ABI_VERSION: u32 = 1;
-pub const SKIPPY_STAGE_PLAN_DESC_V1_ABI_VERSION: u32 = 1;
-pub const SKIPPY_STAGE_PLAN_PROFILE_DESC_V1_ABI_VERSION: u32 = 1;
-pub const SKIPPY_STAGE_PLAN_VALUE_DESC_V1_ABI_VERSION: u32 = 1;
-pub const SKIPPY_STAGE_PLAN_STATE_DESC_V1_ABI_VERSION: u32 = 1;
-pub const SKIPPY_STAGE_PLAN_MAX_DIMS: u32 = 4;
 pub const SKIPPY_NATIVE_MTP_MAX_DRAFT_TOKENS: u32 = 8;
 pub const SKIPPY_CACHEGEN_RECORD_V1_ABI_VERSION: u32 = 1;
 #[repr(C)]
@@ -162,174 +154,6 @@ pub struct skippy_activation_desc {
     pub frontier_identity: [u8; 32usize],
     pub parts: [skippy_activation_part_desc; 16usize],
 }
-pub type skippy_runtime_event_category = u32;
-pub const SKIPPY_RUNTIME_EVENT_CATEGORY_MODEL_OPEN: _bindgen_ty_1 = 1;
-pub const SKIPPY_RUNTIME_EVENT_CATEGORY_BACKEND: _bindgen_ty_1 = 2;
-pub const SKIPPY_RUNTIME_EVENT_CATEGORY_SESSION: _bindgen_ty_1 = 3;
-pub const SKIPPY_RUNTIME_EVENT_CATEGORY_KV: _bindgen_ty_1 = 4;
-pub const SKIPPY_RUNTIME_EVENT_CATEGORY_WARNING: _bindgen_ty_1 = 5;
-pub const SKIPPY_RUNTIME_EVENT_CATEGORY_DEVICE: _bindgen_ty_1 = 6;
-pub const SKIPPY_RUNTIME_EVENT_CATEGORY_DIAGNOSTIC: _bindgen_ty_1 = 7;
-pub const SKIPPY_RUNTIME_EVENT_CATEGORY_UNLOAD: _bindgen_ty_1 = 8;
-pub type _bindgen_ty_1 = ::std::os::raw::c_uint;
-pub type skippy_runtime_event_kind = u32;
-pub const SKIPPY_RUNTIME_EVENT_KIND_MODEL_OPEN_STARTED: _bindgen_ty_2 = 1;
-pub const SKIPPY_RUNTIME_EVENT_KIND_MODEL_OPEN_PROGRESS: _bindgen_ty_2 = 2;
-pub const SKIPPY_RUNTIME_EVENT_KIND_BACKEND_DEVICE_SELECTED: _bindgen_ty_2 = 3;
-pub const SKIPPY_RUNTIME_EVENT_KIND_MODEL_OPEN_FINISHED: _bindgen_ty_2 = 4;
-pub const SKIPPY_RUNTIME_EVENT_KIND_MODEL_OPEN_FAILED_HANDLED: _bindgen_ty_2 = 5;
-pub const SKIPPY_RUNTIME_EVENT_KIND_MODEL_LOAD_PHASE_CHANGED: _bindgen_ty_2 = 100;
-pub const SKIPPY_RUNTIME_EVENT_KIND_MODEL_LOAD_MEMORY_ALLOCATED: _bindgen_ty_2 = 101;
-pub const SKIPPY_RUNTIME_EVENT_KIND_MODEL_LOAD_TENSORS_OFFLOADED: _bindgen_ty_2 = 102;
-pub const SKIPPY_RUNTIME_EVENT_KIND_MODEL_LOAD_TOKENIZER_READY: _bindgen_ty_2 = 103;
-pub const SKIPPY_RUNTIME_EVENT_KIND_MODEL_LOAD_AUX_COMPONENT_READY: _bindgen_ty_2 = 104;
-pub const SKIPPY_RUNTIME_EVENT_KIND_KV_INITIALIZED: _bindgen_ty_2 = 200;
-pub const SKIPPY_RUNTIME_EVENT_KIND_KV_PRESSURE_CROSSED: _bindgen_ty_2 = 201;
-pub const SKIPPY_RUNTIME_EVENT_KIND_KV_PRESSURE_CLEARED: _bindgen_ty_2 = 202;
-pub const SKIPPY_RUNTIME_EVENT_KIND_KV_CONTEXT_APPROACHING_CAPACITY: _bindgen_ty_2 = 203;
-pub const SKIPPY_RUNTIME_EVENT_KIND_KV_CONTEXT_CAPACITY_EXHAUSTED: _bindgen_ty_2 = 204;
-pub const SKIPPY_RUNTIME_EVENT_KIND_DEVICE_BACKEND_INITIALIZED: _bindgen_ty_2 = 300;
-pub const SKIPPY_RUNTIME_EVENT_KIND_DEVICE_READY: _bindgen_ty_2 = 301;
-pub const SKIPPY_RUNTIME_EVENT_KIND_DEVICE_DEGRADED: _bindgen_ty_2 = 302;
-pub const SKIPPY_RUNTIME_EVENT_KIND_DEVICE_UNAVAILABLE: _bindgen_ty_2 = 303;
-pub const SKIPPY_RUNTIME_EVENT_KIND_DEVICE_RECOVERED: _bindgen_ty_2 = 304;
-pub const SKIPPY_RUNTIME_EVENT_KIND_DEVICE_LOST: _bindgen_ty_2 = 305;
-pub const SKIPPY_RUNTIME_EVENT_KIND_DEVICE_RESOURCE_ALLOCATED: _bindgen_ty_2 = 306;
-pub const SKIPPY_RUNTIME_EVENT_KIND_DEVICE_OUT_OF_MEMORY: _bindgen_ty_2 = 307;
-pub const SKIPPY_RUNTIME_EVENT_KIND_DEVICE_FALLBACK_ACTIVATED: _bindgen_ty_2 = 308;
-pub const SKIPPY_RUNTIME_EVENT_KIND_DIAGNOSTIC_WARNING_RAISED: _bindgen_ty_2 = 400;
-pub const SKIPPY_RUNTIME_EVENT_KIND_DIAGNOSTIC_WARNING_CLEARED: _bindgen_ty_2 = 401;
-pub const SKIPPY_RUNTIME_EVENT_KIND_DIAGNOSTIC_RECOVERABLE_FAILURE: _bindgen_ty_2 = 402;
-pub const SKIPPY_RUNTIME_EVENT_KIND_DIAGNOSTIC_FATAL_FAILURE: _bindgen_ty_2 = 403;
-pub const SKIPPY_RUNTIME_EVENT_KIND_DIAGNOSTIC_INVARIANT_VIOLATION: _bindgen_ty_2 = 404;
-pub const SKIPPY_RUNTIME_EVENT_KIND_UNLOAD_STARTED: _bindgen_ty_2 = 500;
-pub const SKIPPY_RUNTIME_EVENT_KIND_UNLOAD_COMPLETED: _bindgen_ty_2 = 501;
-pub const SKIPPY_RUNTIME_EVENT_KIND_UNLOAD_FAILED: _bindgen_ty_2 = 502;
-pub const SKIPPY_RUNTIME_EVENT_KIND_UNLOAD_FORCED: _bindgen_ty_2 = 503;
-pub const SKIPPY_RUNTIME_EVENT_KIND_UNLOAD_SESSION_DRAINING: _bindgen_ty_2 = 504;
-pub type _bindgen_ty_2 = ::std::os::raw::c_uint;
-pub type skippy_runtime_event_emitter_kind = u32;
-pub const SKIPPY_RUNTIME_EVENT_EMITTER_UNKNOWN: _bindgen_ty_3 = 0;
-pub const SKIPPY_RUNTIME_EVENT_EMITTER_OPEN_THREAD: _bindgen_ty_3 = 1;
-pub const SKIPPY_RUNTIME_EVENT_EMITTER_WORKER_THREAD: _bindgen_ty_3 = 2;
-pub type _bindgen_ty_3 = ::std::os::raw::c_uint;
-pub type skippy_runtime_event_progress_unit = u32;
-pub const SKIPPY_RUNTIME_EVENT_PROGRESS_UNIT_NONE: _bindgen_ty_4 = 0;
-pub const SKIPPY_RUNTIME_EVENT_PROGRESS_UNIT_BYTES: _bindgen_ty_4 = 1;
-pub const SKIPPY_RUNTIME_EVENT_PROGRESS_UNIT_ITEMS: _bindgen_ty_4 = 2;
-pub const SKIPPY_RUNTIME_EVENT_PROGRESS_UNIT_TENSORS: _bindgen_ty_4 = 3;
-pub const SKIPPY_RUNTIME_EVENT_PROGRESS_UNIT_STEPS: _bindgen_ty_4 = 4;
-pub type _bindgen_ty_4 = ::std::os::raw::c_uint;
-pub type skippy_runtime_event_failure_code = u32;
-pub const SKIPPY_RUNTIME_EVENT_FAILURE_NONE: _bindgen_ty_5 = 0;
-pub const SKIPPY_RUNTIME_EVENT_FAILURE_INVALID_ARGUMENT: _bindgen_ty_5 = 1;
-pub const SKIPPY_RUNTIME_EVENT_FAILURE_IO_ERROR: _bindgen_ty_5 = 2;
-pub const SKIPPY_RUNTIME_EVENT_FAILURE_MODEL_ERROR: _bindgen_ty_5 = 3;
-pub const SKIPPY_RUNTIME_EVENT_FAILURE_RUNTIME_ERROR: _bindgen_ty_5 = 4;
-pub const SKIPPY_RUNTIME_EVENT_FAILURE_BACKEND_ERROR: _bindgen_ty_5 = 5;
-pub const SKIPPY_RUNTIME_EVENT_FAILURE_CANCELLED: _bindgen_ty_5 = 6;
-pub const SKIPPY_RUNTIME_EVENT_FAILURE_INTERNAL_ERROR: _bindgen_ty_5 = 7;
-pub type _bindgen_ty_5 = ::std::os::raw::c_uint;
-#[doc = " @brief Versioned event payload delivered to a runtime event callback."]
-#[repr(C)]
-#[derive(Debug, Copy, Clone, PartialEq)]
-pub struct skippy_runtime_event_v1 {
-    pub abi_version: u32,
-    pub struct_size: u32,
-    pub category: skippy_runtime_event_category,
-    pub kind: skippy_runtime_event_kind,
-    pub emitter: skippy_runtime_event_emitter_kind,
-    pub reserved0: u32,
-    pub sequence: u64,
-    pub timestamp_mono_ns: u64,
-    pub model_id: u64,
-    pub stage_id: u64,
-    pub session_id: u64,
-    pub progress_current: u64,
-    pub progress_total: u64,
-    pub progress_unit: skippy_runtime_event_progress_unit,
-    pub failure_code: skippy_runtime_event_failure_code,
-    pub status: i32,
-    pub reserved1: u32,
-    pub detail_ptr: *const ::std::os::raw::c_char,
-    pub detail_len: u64,
-    pub numeric_summary_0: u64,
-    pub numeric_summary_1: u64,
-    pub numeric_summary_2: u64,
-    pub numeric_summary_3: u64,
-}
-#[doc = " @brief Callback type used by a runtime event reporter."]
-pub type skippy_runtime_event_callback = ::std::option::Option<
-    unsafe extern "C" fn(
-        event: *const skippy_runtime_event_v1,
-        user_data: *mut ::std::os::raw::c_void,
-    ),
->;
-#[doc = " @brief Callback registration passed to model-open-with-events entrypoints."]
-#[repr(C)]
-#[derive(Debug, Copy, Clone, PartialEq)]
-pub struct skippy_runtime_event_reporter_v1 {
-    pub abi_version: u32,
-    pub struct_size: u32,
-    pub callback: skippy_runtime_event_callback,
-    pub user_data: *mut ::std::os::raw::c_void,
-}
-unsafe extern "C" {
-    #[doc = " @brief Installs one process-global runtime-scoped event reporter.\n\n Requires SKIPPY_FEATURE_RUNTIME_EVENT_REPORTER. Replaces any previously\n installed global reporter. The per-call model-open reporter passed to a\n `*_with_events` entrypoint still takes precedence for\n SKIPPY_RUNTIME_EVENT_CATEGORY_MODEL_OPEN events during that call; the\n global reporter receives events published through it by any capability\n module (backend/device/KV/diagnostic/unload/model-load-v2, added by\n sibling patches) via the shared internal dispatch path.\n\n Returns SKIPPY_STATUS_INVALID_ARGUMENT if `reporter` is null or its\n `struct_size` is smaller than `sizeof(struct\n skippy_runtime_event_reporter_v1)`, or if called from a reporter callback.\n When replacing an existing reporter, waits until every in-flight callback\n using the previous reporter has returned before installing the replacement."]
-    pub fn skippy_set_runtime_event_reporter(
-        reporter: *const skippy_runtime_event_reporter_v1,
-    ) -> skippy_status;
-}
-unsafe extern "C" {
-    #[doc = " @brief Removes the process-global runtime-scoped event reporter.\n\n Returns only after every in-flight callback invocation of the previously\n installed reporter has returned, so no callback occurs after this call\n returns. Idempotent: clearing when no reporter is installed is a no-op.\n When called from a reporter callback, disables future callback admission\n and returns immediately; the calling callback remains active until it\n returns normally."]
-    pub fn skippy_clear_runtime_event_reporter();
-}
-unsafe extern "C" {
-    #[doc = " @brief Emits SKIPPY_FEATURE_MODEL_LOAD_EVENTS_V2 category MODEL_OPEN\n events through the global reporter. No-op if no reporter is installed."]
-    pub fn skippy_emit_model_load_event_v2(
-        kind: skippy_runtime_event_kind,
-        model_id: u64,
-        numeric_summary_0: u64,
-        numeric_summary_1: u64,
-        detail_ptr: *const ::std::os::raw::c_char,
-        detail_len: u64,
-    );
-}
-unsafe extern "C" {
-    #[doc = " @brief Emits SKIPPY_FEATURE_KV_EVENTS category KV events."]
-    pub fn skippy_emit_kv_event(
-        kind: skippy_runtime_event_kind,
-        session_id: u64,
-        numeric_summary_0: u64,
-        numeric_summary_1: u64,
-    );
-}
-unsafe extern "C" {
-    #[doc = " @brief Emits SKIPPY_FEATURE_DEVICE_EVENTS category DEVICE events."]
-    pub fn skippy_emit_device_event(
-        kind: skippy_runtime_event_kind,
-        numeric_summary_0: u64,
-        detail_ptr: *const ::std::os::raw::c_char,
-        detail_len: u64,
-    );
-}
-unsafe extern "C" {
-    #[doc = " @brief Emits SKIPPY_FEATURE_DIAGNOSTIC_EVENTS category DIAGNOSTIC events."]
-    pub fn skippy_emit_diagnostic_event(
-        kind: skippy_runtime_event_kind,
-        failure_code: skippy_runtime_event_failure_code,
-        detail_ptr: *const ::std::os::raw::c_char,
-        detail_len: u64,
-    );
-}
-unsafe extern "C" {
-    #[doc = " @brief Emits SKIPPY_FEATURE_UNLOAD_EVENTS category UNLOAD events."]
-    pub fn skippy_emit_unload_event(
-        kind: skippy_runtime_event_kind,
-        model_id: u64,
-        numeric_summary_0: u64,
-    );
-}
 #[repr(u32)]
 #[derive(Debug, Copy, Clone, Hash, PartialEq, Eq)]
 pub enum skippy_sampler_type {
@@ -382,6 +206,118 @@ pub struct skippy_sampling_config {
     pub reasoning_budget_tokens: i32,
     #[doc = " Maximum alternative log-probabilities requested with SKIPPY_SAMPLING_FLAG_LOGPROBS (host-capped at 20)."]
     pub top_logprobs: u32,
+}
+pub type skippy_runtime_event_category = u32;
+pub const SKIPPY_RUNTIME_EVENT_CATEGORY_MODEL_OPEN: _bindgen_ty_6 = 1;
+pub const SKIPPY_RUNTIME_EVENT_CATEGORY_BACKEND: _bindgen_ty_6 = 2;
+pub const SKIPPY_RUNTIME_EVENT_CATEGORY_SESSION: _bindgen_ty_6 = 3;
+pub const SKIPPY_RUNTIME_EVENT_CATEGORY_KV: _bindgen_ty_6 = 4;
+pub const SKIPPY_RUNTIME_EVENT_CATEGORY_WARNING: _bindgen_ty_6 = 5;
+pub const SKIPPY_RUNTIME_EVENT_CATEGORY_DEVICE: _bindgen_ty_6 = 6;
+pub const SKIPPY_RUNTIME_EVENT_CATEGORY_DIAGNOSTIC: _bindgen_ty_6 = 7;
+pub const SKIPPY_RUNTIME_EVENT_CATEGORY_UNLOAD: _bindgen_ty_6 = 8;
+pub type _bindgen_ty_6 = ::std::os::raw::c_uint;
+pub type skippy_runtime_event_kind = u32;
+pub const SKIPPY_RUNTIME_EVENT_KIND_MODEL_OPEN_STARTED: _bindgen_ty_7 = 1;
+pub const SKIPPY_RUNTIME_EVENT_KIND_MODEL_OPEN_PROGRESS: _bindgen_ty_7 = 2;
+pub const SKIPPY_RUNTIME_EVENT_KIND_BACKEND_DEVICE_SELECTED: _bindgen_ty_7 = 3;
+pub const SKIPPY_RUNTIME_EVENT_KIND_MODEL_OPEN_FINISHED: _bindgen_ty_7 = 4;
+pub const SKIPPY_RUNTIME_EVENT_KIND_MODEL_OPEN_FAILED_HANDLED: _bindgen_ty_7 = 5;
+pub const SKIPPY_RUNTIME_EVENT_KIND_MODEL_LOAD_PHASE_CHANGED: _bindgen_ty_7 = 100;
+pub const SKIPPY_RUNTIME_EVENT_KIND_MODEL_LOAD_MEMORY_ALLOCATED: _bindgen_ty_7 = 101;
+pub const SKIPPY_RUNTIME_EVENT_KIND_MODEL_LOAD_TENSORS_OFFLOADED: _bindgen_ty_7 = 102;
+pub const SKIPPY_RUNTIME_EVENT_KIND_MODEL_LOAD_TOKENIZER_READY: _bindgen_ty_7 = 103;
+pub const SKIPPY_RUNTIME_EVENT_KIND_MODEL_LOAD_AUX_COMPONENT_READY: _bindgen_ty_7 = 104;
+pub const SKIPPY_RUNTIME_EVENT_KIND_KV_INITIALIZED: _bindgen_ty_7 = 200;
+pub const SKIPPY_RUNTIME_EVENT_KIND_KV_PRESSURE_CROSSED: _bindgen_ty_7 = 201;
+pub const SKIPPY_RUNTIME_EVENT_KIND_KV_PRESSURE_CLEARED: _bindgen_ty_7 = 202;
+pub const SKIPPY_RUNTIME_EVENT_KIND_KV_CONTEXT_APPROACHING_CAPACITY: _bindgen_ty_7 = 203;
+pub const SKIPPY_RUNTIME_EVENT_KIND_KV_CONTEXT_CAPACITY_EXHAUSTED: _bindgen_ty_7 = 204;
+pub const SKIPPY_RUNTIME_EVENT_KIND_DEVICE_BACKEND_INITIALIZED: _bindgen_ty_7 = 300;
+pub const SKIPPY_RUNTIME_EVENT_KIND_DEVICE_READY: _bindgen_ty_7 = 301;
+pub const SKIPPY_RUNTIME_EVENT_KIND_DEVICE_DEGRADED: _bindgen_ty_7 = 302;
+pub const SKIPPY_RUNTIME_EVENT_KIND_DEVICE_UNAVAILABLE: _bindgen_ty_7 = 303;
+pub const SKIPPY_RUNTIME_EVENT_KIND_DEVICE_RECOVERED: _bindgen_ty_7 = 304;
+pub const SKIPPY_RUNTIME_EVENT_KIND_DEVICE_LOST: _bindgen_ty_7 = 305;
+pub const SKIPPY_RUNTIME_EVENT_KIND_DEVICE_RESOURCE_ALLOCATED: _bindgen_ty_7 = 306;
+pub const SKIPPY_RUNTIME_EVENT_KIND_DEVICE_OUT_OF_MEMORY: _bindgen_ty_7 = 307;
+pub const SKIPPY_RUNTIME_EVENT_KIND_DEVICE_FALLBACK_ACTIVATED: _bindgen_ty_7 = 308;
+pub const SKIPPY_RUNTIME_EVENT_KIND_DIAGNOSTIC_WARNING_RAISED: _bindgen_ty_7 = 400;
+pub const SKIPPY_RUNTIME_EVENT_KIND_DIAGNOSTIC_WARNING_CLEARED: _bindgen_ty_7 = 401;
+pub const SKIPPY_RUNTIME_EVENT_KIND_DIAGNOSTIC_RECOVERABLE_FAILURE: _bindgen_ty_7 = 402;
+pub const SKIPPY_RUNTIME_EVENT_KIND_DIAGNOSTIC_FATAL_FAILURE: _bindgen_ty_7 = 403;
+pub const SKIPPY_RUNTIME_EVENT_KIND_DIAGNOSTIC_INVARIANT_VIOLATION: _bindgen_ty_7 = 404;
+pub const SKIPPY_RUNTIME_EVENT_KIND_UNLOAD_STARTED: _bindgen_ty_7 = 500;
+pub const SKIPPY_RUNTIME_EVENT_KIND_UNLOAD_COMPLETED: _bindgen_ty_7 = 501;
+pub const SKIPPY_RUNTIME_EVENT_KIND_UNLOAD_FAILED: _bindgen_ty_7 = 502;
+pub const SKIPPY_RUNTIME_EVENT_KIND_UNLOAD_FORCED: _bindgen_ty_7 = 503;
+pub const SKIPPY_RUNTIME_EVENT_KIND_UNLOAD_SESSION_DRAINING: _bindgen_ty_7 = 504;
+pub type _bindgen_ty_7 = ::std::os::raw::c_uint;
+pub type skippy_runtime_event_emitter_kind = u32;
+pub const SKIPPY_RUNTIME_EVENT_EMITTER_UNKNOWN: _bindgen_ty_8 = 0;
+pub const SKIPPY_RUNTIME_EVENT_EMITTER_OPEN_THREAD: _bindgen_ty_8 = 1;
+pub const SKIPPY_RUNTIME_EVENT_EMITTER_WORKER_THREAD: _bindgen_ty_8 = 2;
+pub type _bindgen_ty_8 = ::std::os::raw::c_uint;
+pub type skippy_runtime_event_progress_unit = u32;
+pub const SKIPPY_RUNTIME_EVENT_PROGRESS_UNIT_NONE: _bindgen_ty_9 = 0;
+pub const SKIPPY_RUNTIME_EVENT_PROGRESS_UNIT_BYTES: _bindgen_ty_9 = 1;
+pub const SKIPPY_RUNTIME_EVENT_PROGRESS_UNIT_ITEMS: _bindgen_ty_9 = 2;
+pub const SKIPPY_RUNTIME_EVENT_PROGRESS_UNIT_TENSORS: _bindgen_ty_9 = 3;
+pub const SKIPPY_RUNTIME_EVENT_PROGRESS_UNIT_STEPS: _bindgen_ty_9 = 4;
+pub type _bindgen_ty_9 = ::std::os::raw::c_uint;
+pub type skippy_runtime_event_failure_code = u32;
+pub const SKIPPY_RUNTIME_EVENT_FAILURE_NONE: _bindgen_ty_10 = 0;
+pub const SKIPPY_RUNTIME_EVENT_FAILURE_INVALID_ARGUMENT: _bindgen_ty_10 = 1;
+pub const SKIPPY_RUNTIME_EVENT_FAILURE_IO_ERROR: _bindgen_ty_10 = 2;
+pub const SKIPPY_RUNTIME_EVENT_FAILURE_MODEL_ERROR: _bindgen_ty_10 = 3;
+pub const SKIPPY_RUNTIME_EVENT_FAILURE_RUNTIME_ERROR: _bindgen_ty_10 = 4;
+pub const SKIPPY_RUNTIME_EVENT_FAILURE_BACKEND_ERROR: _bindgen_ty_10 = 5;
+pub const SKIPPY_RUNTIME_EVENT_FAILURE_CANCELLED: _bindgen_ty_10 = 6;
+pub const SKIPPY_RUNTIME_EVENT_FAILURE_INTERNAL_ERROR: _bindgen_ty_10 = 7;
+pub type _bindgen_ty_10 = ::std::os::raw::c_uint;
+#[doc = " @brief Versioned event payload delivered to a runtime event callback."]
+#[repr(C)]
+#[derive(Debug, Copy, Clone, PartialEq)]
+pub struct skippy_runtime_event_v1 {
+    pub abi_version: u32,
+    pub struct_size: u32,
+    pub category: skippy_runtime_event_category,
+    pub kind: skippy_runtime_event_kind,
+    pub emitter: skippy_runtime_event_emitter_kind,
+    pub reserved0: u32,
+    pub sequence: u64,
+    pub timestamp_mono_ns: u64,
+    pub model_id: u64,
+    pub stage_id: u64,
+    pub session_id: u64,
+    pub progress_current: u64,
+    pub progress_total: u64,
+    pub progress_unit: skippy_runtime_event_progress_unit,
+    pub failure_code: skippy_runtime_event_failure_code,
+    pub status: i32,
+    pub reserved1: u32,
+    pub detail_ptr: *const ::std::os::raw::c_char,
+    pub detail_len: u64,
+    pub numeric_summary_0: u64,
+    pub numeric_summary_1: u64,
+    pub numeric_summary_2: u64,
+    pub numeric_summary_3: u64,
+}
+#[doc = " @brief Callback type used by a runtime event reporter."]
+pub type skippy_runtime_event_callback = ::std::option::Option<
+    unsafe extern "C" fn(
+        event: *const skippy_runtime_event_v1,
+        user_data: *mut ::std::os::raw::c_void,
+    ),
+>;
+#[doc = " @brief Callback registration passed to model-open-with-events entrypoints."]
+#[repr(C)]
+#[derive(Debug, Copy, Clone, PartialEq)]
+pub struct skippy_runtime_event_reporter_v1 {
+    pub abi_version: u32,
+    pub struct_size: u32,
+    pub callback: skippy_runtime_event_callback,
+    pub user_data: *mut ::std::os::raw::c_void,
 }
 #[repr(u32)]
 #[derive(Debug, Copy, Clone, Hash, PartialEq, Eq)]
@@ -661,252 +597,6 @@ unsafe extern "C" {
     #[doc = " @brief Releases an inference session handle."]
     pub fn skippy_session_free(
         session: *mut skippy_session,
-        out_error: *mut *mut skippy_error,
-    ) -> skippy_status;
-}
-#[repr(C)]
-#[derive(Debug, Copy, Clone)]
-pub struct skippy_stage_planner {
-    _unused: [u8; 0],
-}
-#[repr(C)]
-#[derive(Debug, Copy, Clone)]
-pub struct skippy_stage_plan {
-    _unused: [u8; 0],
-}
-#[doc = " @brief Offset and length of a UTF-8 string owned by a stage plan."]
-#[repr(C)]
-#[derive(Debug, Copy, Clone, PartialEq)]
-pub struct skippy_stage_plan_string_ref_v1 {
-    pub offset: u64,
-    pub length: u64,
-}
-#[doc = " @brief Exact package tensor binding used by metadata planning."]
-#[repr(C)]
-#[derive(Debug, Copy, Clone, PartialEq)]
-pub struct skippy_stage_planner_tensor_v1 {
-    pub abi_version: u32,
-    pub struct_size: u32,
-    pub tensor_id: *const ::std::os::raw::c_char,
-    pub native_name: *const ::std::os::raw::c_char,
-    pub ggml_type: i32,
-    pub dimension_count: u32,
-    pub dimensions: [i64; 4usize],
-    pub split_no: u32,
-    pub reserved: u32,
-    pub data_offset: u64,
-    pub stored_length: u64,
-}
-#[doc = " @brief One requested whole-model execution profile."]
-#[repr(C)]
-#[derive(Debug, Copy, Clone, PartialEq)]
-pub struct skippy_stage_planner_profile_v1 {
-    pub abi_version: u32,
-    pub struct_size: u32,
-    pub profile_id: *const ::std::os::raw::c_char,
-    pub n_tokens: u32,
-    pub n_sequences: u32,
-    pub n_outputs: u32,
-    pub n_recurrent_rollback_sequences: u32,
-}
-#[doc = " @brief Versioned inputs for a metadata-only stage planner.\n\n Graph configuration and backend identities are copied by the planner and\n become part of every guarded profile and plan identity."]
-#[repr(C)]
-#[derive(Debug, Copy, Clone, PartialEq)]
-pub struct skippy_stage_planner_config_v1 {
-    pub abi_version: u32,
-    pub struct_size: u32,
-    pub package_id: *const ::std::os::raw::c_char,
-    pub shard_paths: *const *const ::std::os::raw::c_char,
-    pub shard_count: usize,
-    pub tensors: *const skippy_stage_planner_tensor_v1,
-    pub tensor_count: usize,
-    pub profiles: *const skippy_stage_planner_profile_v1,
-    pub profile_count: usize,
-    pub graph_configuration_id: *const ::std::os::raw::c_char,
-    pub backend_id: *const ::std::os::raw::c_char,
-}
-#[repr(u32)]
-#[doc = " @brief Kind of semantic value enumerated for an execution profile."]
-#[derive(Debug, Copy, Clone, Hash, PartialEq, Eq)]
-pub enum skippy_stage_plan_value_kind {
-    ActivationImport = 0,
-    ActivationExport = 1,
-    RequestInput = 2,
-}
-#[repr(u32)]
-#[doc = " @brief Kind of persistent state accessed by a stage."]
-#[derive(Debug, Copy, Clone, Hash, PartialEq, Eq)]
-pub enum skippy_stage_plan_state_kind {
-    KvKey = 0,
-    KvValue = 1,
-    RecurrentConv = 2,
-    RecurrentSsm = 3,
-    #[doc = " State a graph derives and keeps across steps outside a KV or recurrent\n cache (DeepSeek-V4's compressor and indexer state, say); a stage that\n holds it snapshots its full state."]
-    DerivedPersistent = 4,
-}
-#[repr(u32)]
-#[doc = " @brief Access performed against persistent state."]
-#[derive(Debug, Copy, Clone, Hash, PartialEq, Eq)]
-pub enum skippy_stage_plan_state_access {
-    Read = 0,
-    Write = 1,
-}
-#[repr(u32)]
-#[doc = " @brief Residency policy for persistent state."]
-#[derive(Debug, Copy, Clone, Hash, PartialEq, Eq)]
-pub enum skippy_stage_plan_state_residency {
-    LayerLocal = 0,
-    PerStage = 1,
-}
-#[doc = " @brief Pointer-free summary of one realized guarded stage plan."]
-#[repr(C)]
-#[derive(Debug, Copy, Clone, PartialEq)]
-pub struct skippy_stage_plan_desc_v1 {
-    pub abi_version: u32,
-    pub struct_size: u32,
-    pub package_id: skippy_stage_plan_string_ref_v1,
-    pub plan_id: skippy_stage_plan_string_ref_v1,
-    pub layer_count: i32,
-    pub layer_start: i32,
-    pub layer_end: i32,
-    pub reserved: u32,
-    pub profile_count: u64,
-    pub resident_tensor_count: u64,
-    #[doc = " @brief Opaque native execution dependency contract; carry unchanged to runtime config."]
-    pub execution_contract: skippy_stage_plan_string_ref_v1,
-}
-#[doc = " @brief Pointer-free guard and identity summary for one graph profile."]
-#[repr(C)]
-#[derive(Debug, Copy, Clone, PartialEq)]
-pub struct skippy_stage_plan_profile_desc_v1 {
-    pub abi_version: u32,
-    pub struct_size: u32,
-    pub profile_id: skippy_stage_plan_string_ref_v1,
-    pub graph_identity: skippy_stage_plan_string_ref_v1,
-    pub profile_identity: skippy_stage_plan_string_ref_v1,
-    pub slice_identity: skippy_stage_plan_string_ref_v1,
-    pub source_snapshot_identity: skippy_stage_plan_string_ref_v1,
-    pub graph_configuration_id: skippy_stage_plan_string_ref_v1,
-    pub backend_id: skippy_stage_plan_string_ref_v1,
-    pub n_tokens: u32,
-    pub n_sequences: u32,
-    pub n_outputs: u32,
-    pub n_recurrent_rollback_sequences: u32,
-    pub activation_import_count: u64,
-    pub activation_export_count: u64,
-    pub request_input_count: u64,
-    pub state_effect_count: u64,
-}
-#[doc = " @brief Pointer-free semantic identity for a resident or frontier value."]
-#[repr(C)]
-#[derive(Debug, Copy, Clone, PartialEq)]
-pub struct skippy_stage_plan_value_desc_v1 {
-    pub abi_version: u32,
-    pub struct_size: u32,
-    pub identity: skippy_stage_plan_string_ref_v1,
-    pub binding: skippy_stage_plan_string_ref_v1,
-}
-#[doc = " @brief Pointer-free persistent-state effect descriptor."]
-#[repr(C)]
-#[derive(Debug, Copy, Clone, PartialEq)]
-pub struct skippy_stage_plan_state_desc_v1 {
-    pub abi_version: u32,
-    pub struct_size: u32,
-    pub identity: skippy_stage_plan_string_ref_v1,
-    pub kind: i32,
-    pub access: i32,
-    pub layer: i32,
-    pub residency: i32,
-    pub write_ordinal: i64,
-}
-unsafe extern "C" {
-    #[doc = " @brief Creates a planner from explicit ordered shards and exact package bindings.\n\n All pointed-to inputs are borrowed only for this synchronous call. On\n success `out_planner` owns an independent metadata-only model. On failure it\n is set to null and no partial planner is returned."]
-    pub fn skippy_stage_planner_create_v1(
-        config: *const skippy_stage_planner_config_v1,
-        out_planner: *mut *mut skippy_stage_planner,
-        out_error: *mut *mut skippy_error,
-    ) -> skippy_status;
-}
-unsafe extern "C" {
-    #[doc = " @brief Releases a metadata-only stage planner."]
-    pub fn skippy_stage_planner_free(planner: *mut skippy_stage_planner);
-}
-unsafe extern "C" {
-    #[doc = " @brief Realizes one guarded layer range across every configured profile.\n\n The returned immutable plan remains valid independently of the planner and\n must be released with `skippy_stage_plan_free`. On failure `out_plan` is set\n to null."]
-    pub fn skippy_stage_planner_realize_v1(
-        planner: *const skippy_stage_planner,
-        layer_start: i32,
-        layer_end: i32,
-        out_plan: *mut *mut skippy_stage_plan,
-        out_error: *mut *mut skippy_error,
-    ) -> skippy_status;
-}
-unsafe extern "C" {
-    #[doc = " @brief Releases an immutable realized stage plan."]
-    pub fn skippy_stage_plan_free(plan: *mut skippy_stage_plan);
-}
-unsafe extern "C" {
-    #[doc = " @brief Copies the root descriptor for a realized plan."]
-    pub fn skippy_stage_plan_describe_v1(
-        plan: *const skippy_stage_plan,
-        out_desc: *mut skippy_stage_plan_desc_v1,
-        out_error: *mut *mut skippy_error,
-    ) -> skippy_status;
-}
-unsafe extern "C" {
-    #[doc = " @brief Copies one profile descriptor by deterministic profile index."]
-    pub fn skippy_stage_plan_profile_at_v1(
-        plan: *const skippy_stage_plan,
-        index: usize,
-        out_desc: *mut skippy_stage_plan_profile_desc_v1,
-        out_error: *mut *mut skippy_error,
-    ) -> skippy_status;
-}
-unsafe extern "C" {
-    #[doc = " @brief Copies one resident package tensor identity by sorted index."]
-    pub fn skippy_stage_plan_resident_tensor_at_v1(
-        plan: *const skippy_stage_plan,
-        index: usize,
-        out_desc: *mut skippy_stage_plan_value_desc_v1,
-        out_error: *mut *mut skippy_error,
-    ) -> skippy_status;
-}
-unsafe extern "C" {
-    #[doc = " @brief Copies one activation-frontier or request-input identity."]
-    pub fn skippy_stage_plan_value_at_v1(
-        plan: *const skippy_stage_plan,
-        profile_index: usize,
-        kind: skippy_stage_plan_value_kind,
-        index: usize,
-        out_desc: *mut skippy_stage_plan_value_desc_v1,
-        out_error: *mut *mut skippy_error,
-    ) -> skippy_status;
-}
-unsafe extern "C" {
-    #[doc = " @brief Copies one persistent-state effect by profile and deterministic index."]
-    pub fn skippy_stage_plan_state_at_v1(
-        plan: *const skippy_stage_plan,
-        profile_index: usize,
-        index: usize,
-        out_desc: *mut skippy_stage_plan_state_desc_v1,
-        out_error: *mut *mut skippy_error,
-    ) -> skippy_status;
-}
-unsafe extern "C" {
-    #[doc = " @brief Resolves a plan-owned string reference.\n\n On success `out_data` points into immutable plan storage and remains valid\n until the plan is freed. The bytes are not NUL-terminated; `out_length`\n receives their exact length."]
-    pub fn skippy_stage_plan_string_v1(
-        plan: *const skippy_stage_plan,
-        reference: skippy_stage_plan_string_ref_v1,
-        out_data: *mut *const ::std::os::raw::c_char,
-        out_length: *mut usize,
-        out_error: *mut *mut skippy_error,
-    ) -> skippy_status;
-}
-unsafe extern "C" {
-    #[doc = " @brief Validates that realized plans form one complete compatible chain."]
-    pub fn skippy_stage_plan_validate_chain_v1(
-        plans: *const *const skippy_stage_plan,
-        plan_count: usize,
         out_error: *mut *mut skippy_error,
     ) -> skippy_status;
 }
