@@ -220,6 +220,7 @@ if(SKIPPY_BUILD_LLAMA)
     src/llama/receipts_runtime.cpp
     src/llama/resident_prefix.cpp
     src/llama/kv_pages.cpp
+    src/llama/stage_execution.cpp
     src/llama/verify_window.cpp
     )
   add_library(Skippy::Llama ALIAS skippy_llama)
@@ -476,6 +477,7 @@ if(SKIPPY_API_BUILD_TESTS)
         tests/state_llama_test.cpp
         tests/chat_sampling_llama_test.cpp
         tests/events_llama_test.cpp
+        tests/stage_execution_llama_test.cpp
     )
     target_include_directories(skippy_api_llama_tests PRIVATE
         "${SKIPPY_LLAMA_SOURCE_DIR}/ggml/src")
@@ -686,7 +688,7 @@ if(PROJECT_IS_TOP_LEVEL)
       "${CMAKE_CURRENT_SOURCE_DIR}" "src/llama/*.cpp")
     list(APPEND skippy_guard_tree_cpp ${skippy_guard_llama_cpp})
   else()
-    list(FILTER skippy_guard_tree_cpp EXCLUDE REGEX "^tests/(workloads_test|context_logprobs_test|receipts_llama_test|state_llama_test|chat_sampling_llama_test|events_llama_test)\\.cpp$")
+    list(FILTER skippy_guard_tree_cpp EXCLUDE REGEX "^tests/(workloads_test|context_logprobs_test|receipts_llama_test|state_llama_test|chat_sampling_llama_test|events_llama_test|stage_execution_llama_test)\\.cpp$")
   endif()
   list(APPEND skippy_guard_tree_cpp ${skippy_platform_sources})
   foreach(skippy_guard_file IN LISTS skippy_guard_tree_cpp)

@@ -59,6 +59,7 @@ namespace {
     X(ggml_init, struct ggml_context*, (struct ggml_init_params params), (params))                 \
     X(ggml_log_get, void, (ggml_log_callback * log_callback, void** user_data),                    \
       (log_callback, user_data))                                                                   \
+    X(ggml_nbytes, size_t, (const struct ggml_tensor* tensor), (tensor))                           \
     X(ggml_new_tensor, struct ggml_tensor*,                                                        \
       (struct ggml_context * ctx, enum ggml_type type, int n_dims, const int64_t* ne),             \
       (ctx, type, n_dims, ne))                                                                     \
@@ -97,6 +98,13 @@ namespace {
     X(ggml_backend_reg_get_proc_address, void*, (ggml_backend_reg_t reg, const char* name),        \
       (reg, name))                                                                                 \
     X(ggml_backend_reg_name, const char*, (ggml_backend_reg_t reg), (reg))                         \
+    X(ggml_backend_tensor_get, void,                                                               \
+      (const struct ggml_tensor* tensor, void* data, size_t offset, size_t size),                  \
+      (tensor, data, offset, size))                                                                \
+    X(ggml_backend_tensor_get_2d, void,                                                            \
+      (const struct ggml_tensor* tensor, void* data, size_t offset, size_t size, size_t n_copies,  \
+       size_t stride_tensor, size_t stride_data),                                                  \
+      (tensor, data, offset, size, n_copies, stride_tensor, stride_data))                          \
     /* gguf.h */                                                                                   \
     X(gguf_add_tensor, void, (struct gguf_context * ctx, const struct ggml_tensor* tensor),        \
       (ctx, tensor))                                                                               \
@@ -192,6 +200,8 @@ namespace {
       (model))                                                                                     \
     X(llama_model_has_decoder, bool, (const struct llama_model* model), (model))                   \
     X(llama_model_has_encoder, bool, (const struct llama_model* model), (model))                   \
+    X(llama_model_is_hybrid, bool, (const struct llama_model* model), (model))                     \
+    X(llama_model_is_recurrent, bool, (const struct llama_model* model), (model))                  \
     X(llama_model_load_from_file, struct llama_model*,                                             \
       (const char* path_model, struct llama_model_params params), (path_model, params))            \
     X(llama_model_meta_count, int32_t, (const struct llama_model* model), (model))                 \
@@ -209,6 +219,7 @@ namespace {
     X(llama_model_n_embd_out, int32_t, (const struct llama_model* model), (model))                 \
     X(llama_model_n_layer, int32_t, (const struct llama_model* model), (model))                    \
     X(llama_model_n_params, uint64_t, (const struct llama_model* model), (model))                  \
+    X(llama_model_rope_type, enum llama_rope_type, (const struct llama_model* model), (model))     \
     X(llama_model_size, uint64_t, (const struct llama_model* model), (model))                      \
     X(llama_n_batch, uint32_t, (const struct llama_context* ctx), (ctx))                           \
     X(llama_n_ctx, uint32_t, (const struct llama_context* ctx), (ctx))                             \
