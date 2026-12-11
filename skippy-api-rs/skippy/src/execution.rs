@@ -1885,7 +1885,7 @@ fn reasoning_budget_state_from_sys(state: sys::ReasoningBudgetState) -> Reasonin
     }
 }
 
-fn sampling_policy_to_sys(policy: &SamplingPolicy) -> sys::SamplingPolicyRecord {
+pub(crate) fn sampling_policy_to_sys(policy: &SamplingPolicy) -> sys::SamplingPolicyRecord {
     sys::SamplingPolicyRecord {
         enabled: policy.enabled,
         ignore_eos: policy.ignore_eos,
@@ -2195,7 +2195,7 @@ fn activation_part_desc_from_sys(part: sys::ActivationPartDescRecord) -> Activat
     }
 }
 
-fn activation_frame_desc_to_sys(desc: &ActivationFrameDescriptor) -> sys::ActivationFrameDescRecord {
+pub(crate) fn activation_frame_desc_to_sys(desc: &ActivationFrameDescriptor) -> sys::ActivationFrameDescRecord {
     sys::ActivationFrameDescRecord {
         version: desc.version,
         producer_stage_index: desc.producer_stage_index,
@@ -2209,7 +2209,7 @@ fn activation_frame_desc_to_sys(desc: &ActivationFrameDescriptor) -> sys::Activa
     }
 }
 
-fn activation_frame_desc_from_sys(desc: sys::ActivationFrameDescRecord) -> ActivationFrameDescriptor {
+pub(crate) fn activation_frame_desc_from_sys(desc: sys::ActivationFrameDescRecord) -> ActivationFrameDescriptor {
     ActivationFrameDescriptor {
         version: desc.version,
         producer_stage_index: desc.producer_stage_index,

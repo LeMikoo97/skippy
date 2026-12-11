@@ -1308,6 +1308,510 @@ pub mod ffi {
         error: String,
     }
 
+    // --- Verify Window & Speculative MTP ---
+
+    /// `skippy::VerifyWindowError` plus `Ok`, `OutOfMemory`, and `InternalError`.
+    #[repr(u8)]
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+    enum VerifyWindowStatus {
+        Ok = 0,
+        EmptyWindow,
+        PositionOverflow,
+        DepthExceeded,
+        CheckpointNotFound,
+        TrimPastInPlaceAnchor,
+        MissingSnapshot,
+        RollbackPastStart,
+        OutOfMemory,
+        InternalError,
+    }
+
+    /// Mirrors `skippy::VerifyWindowMode`.
+    #[repr(u8)]
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+    enum VerifyWindowMode {
+        InPlace = 0,
+        Checkpointed = 1,
+    }
+
+    #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+    struct VerifyWindowBoundsRecord {
+        token_start: i32,
+        token_count: usize,
+        token_end: i32,
+    }
+
+    #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+    struct VerifyRollbackEligibilityRecord {
+        is_hybrid_iswa: bool,
+        arch_supports_rollback: bool,
+        n_rs_seq: u32,
+    }
+
+    #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+    struct VerifyCheckpointPoolConfigRecord {
+        max_active: usize,
+        max_pool_depth: usize,
+    }
+
+    #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+    struct VerifyCheckpointInputSpecRecord {
+        token_start: i32,
+        token_count: usize,
+        has_activation: bool,
+    }
+
+    #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+    struct VerifyCheckpointRecordPartsSpecRecord {
+        token_start: i32,
+        token_count: usize,
+        state_offset: usize,
+        has_activation: bool,
+    }
+
+    #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+    struct VerifyCheckpointMetaRecord {
+        valid: bool,
+        has_bounds: bool,
+        bounds: VerifyWindowBoundsRecord,
+        state_offset: usize,
+        state_capacity: usize,
+        has_activation_input: bool,
+    }
+
+    #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+    struct VerifyTrimRequestRecord {
+        current_pos: i32,
+        target: i32,
+    }
+
+    #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+    struct VerifyBeginWindowSpecRecord {
+        current_pos: i32,
+        bounds: VerifyWindowBoundsRecord,
+        eligibility: VerifyRollbackEligibilityRecord,
+    }
+
+    #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+    struct VerifyRetireEligibilitySpecRecord {
+        bounds: VerifyWindowBoundsRecord,
+        eligibility: VerifyRollbackEligibilityRecord,
+    }
+
+    #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+    struct VerifyWindowPlanRecord {
+        mode: VerifyWindowMode,
+        has_settle_window: bool,
+        settle_window: VerifyWindowBoundsRecord,
+    }
+
+    struct VerifyCheckpointCreateResult {
+        status: VerifyWindowStatus,
+        checkpoint: UniquePtr<VerifyCheckpointHandle>,
+        error: String,
+    }
+
+    struct VerifyCheckpointPoolCreateResult {
+        status: VerifyWindowStatus,
+        pool: UniquePtr<VerifyCheckpointPoolHandle>,
+        error: String,
+    }
+
+    struct VerifyWindowLedgerCreateResult {
+        status: VerifyWindowStatus,
+        ledger: UniquePtr<VerifyWindowLedgerHandle>,
+        error: String,
+    }
+
+    #[derive(Debug, Clone)]
+    struct VerifyWindowOpResult {
+        status: VerifyWindowStatus,
+        error: String,
+    }
+
+    #[derive(Debug, Clone)]
+    struct VerifyBoolResult {
+        status: VerifyWindowStatus,
+        value: bool,
+        error: String,
+    }
+
+    #[derive(Debug, Clone)]
+    struct VerifyReplayRangeResult {
+        status: VerifyWindowStatus,
+        offset: usize,
+        len: usize,
+        error: String,
+    }
+
+    #[derive(Debug, Clone)]
+    struct VerifyFindSlotResult {
+        status: VerifyWindowStatus,
+        found: bool,
+        index: usize,
+        meta: VerifyCheckpointMetaRecord,
+        error: String,
+    }
+
+    #[derive(Debug, Clone)]
+    struct VerifyRestoreLookupResult {
+        status: VerifyWindowStatus,
+        found: bool,
+        meta: VerifyCheckpointMetaRecord,
+        error: String,
+    }
+
+    #[derive(Debug, Clone)]
+    struct VerifyWindowPlanResult {
+        status: VerifyWindowStatus,
+        plan: VerifyWindowPlanRecord,
+        error: String,
+    }
+
+    #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+    struct VerifyRetireSpecRecord {
+        token_start: u64,
+        token_count: u64,
+    }
+
+    #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+    struct BorrowedTrimSequenceSpecRecord {
+        seq_id: i32,
+        pos_start: i32,
+    }
+
+    #[derive(Debug, Clone)]
+    struct StagedVerifyRollbackCountsResult {
+        status: StateStatus,
+        counts: SessionVerifyRollbackCounts,
+        error: String,
+    }
+
+    /// `skippy::MtpDraftError` plus `Ok`, `OutOfMemory`, and `InternalError`.
+    #[repr(u8)]
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+    enum MtpDraftStatus {
+        Ok = 0,
+        Unavailable,
+        EmptyProposal,
+        DraftLimitExceeded,
+        InvalidToken,
+        InvalidDuration,
+        InvalidPosition,
+        PositionOverflow,
+        HiddenWidthMismatch,
+        EmptyHiddenRow,
+        InvalidHiddenRowLength,
+        AnchorOutOfRange,
+        InvalidDepthCount,
+        InvalidBatchCount,
+        OutOfMemory,
+        InternalError,
+    }
+
+    /// Mirrors `skippy::MtpChainingMode`.
+    #[repr(u8)]
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+    enum MtpChainingMode {
+        SingleHead = 0,
+        ChainedAdvancing = 1,
+        ChainedSamePosition = 2,
+    }
+
+    /// Mirrors `skippy::MtpSyncAction`.
+    #[repr(u8)]
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+    enum MtpSyncAction {
+        NoOp = 0,
+        PrimePendingHidden = 1,
+        SyncSidecar = 2,
+    }
+
+    /// Mirrors `skippy::MtpPendingDraftDisposition`.
+    #[repr(u8)]
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+    enum MtpPendingDraftDisposition {
+        None = 0,
+        PruneFullWindow = 1,
+        KeepAcceptedFirstPruneTail = 2,
+        PruneRejectedDraft = 3,
+    }
+
+    /// Mirrors `skippy::MtpProposeMode`.
+    #[repr(u8)]
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+    enum MtpProposeMode {
+        Skip = 0,
+        ChainedPrefixRows = 1,
+        SingleRowIterative = 2,
+    }
+
+    /// Mirrors `skippy::MtpTrimDecision`.
+    #[repr(u8)]
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+    enum MtpTrimDecision {
+        ClearAll = 0,
+        KeepPrefix = 1,
+    }
+
+    /// `skippy::llama::MtpErrorCode` plus `Ok`, `Unsupported`, and `InternalError`.
+    #[repr(u8)]
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+    enum MtpErrorCode {
+        Ok = 0,
+        Unsupported,
+        InvalidArgument,
+        HiddenWidthMismatch,
+        HiddenStateUnavailable,
+        DecodeFailed,
+        SamplingFailed,
+        OutOfMemory,
+        InternalError,
+    }
+
+    /// Mirrors `skippy::llama::MtpNextnMaskMode`.
+    #[repr(u8)]
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+    enum MtpNextnMaskMode {
+        Unmasked = 0,
+        MaskedOnly = 1,
+    }
+
+    #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+    struct MtpDraftProposalRecord {
+        version: u32,
+        available: bool,
+        token_count: usize,
+        token_ids: [i32; 8],
+        proposal_compute_us: i64,
+    }
+
+    #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+    struct MtpPendingDraftRecord {
+        pos: i32,
+        token: i32,
+        end_pos: i32,
+    }
+
+    #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+    struct MtpRuntimeCapabilitiesRecord {
+        has_mtp_context: bool,
+        is_terminal_stage: bool,
+        depth: u32,
+        is_inkling_arch: bool,
+        ctx_other_matches_target: bool,
+        has_target_hidden_width: bool,
+        target_hidden_width: i32,
+        has_mtp_hidden_width: bool,
+        mtp_hidden_width: i32,
+        has_target_input_width: bool,
+        target_input_width: i32,
+    }
+
+    #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+    struct MtpSyncDecodeRowRecord {
+        src_index: usize,
+        pos: i32,
+        uses_pending_hidden: bool,
+        target_hidden_row: i32,
+        request_logits: bool,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    struct MtpSyncPlanSpecRecord {
+        capabilities: MtpRuntimeCapabilitiesRecord,
+        token_start: i32,
+        has_input_embeddings: bool,
+        token_count: usize,
+        prefix_valid: bool,
+        has_pending_hidden: bool,
+        next_pos: i32,
+        has_pending_draft: bool,
+        pending_draft: MtpPendingDraftRecord,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    struct MtpSyncPlanRecord {
+        action: MtpSyncAction,
+        chaining_mode: MtpChainingMode,
+        pending_disposition: MtpPendingDraftDisposition,
+        should_prune_memory: bool,
+        prune_from_pos: i32,
+        reprime_prefix: bool,
+        should_decode_sidecar: bool,
+        sync_depth_count: u32,
+        decode_start_pos: i32,
+        result_next_pos: i32,
+        capture_last_row: i32,
+        decode_rows: Vec<MtpSyncDecodeRowRecord>,
+    }
+
+    #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+    struct MtpProposePlanSpecRecord {
+        capabilities: MtpRuntimeCapabilitiesRecord,
+        prefix_valid: bool,
+        has_pending_hidden: bool,
+        pending_hidden_size: usize,
+        predicted_token: i32,
+        max_draft_tokens: usize,
+        resume_pos: i32,
+    }
+
+    #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+    struct MtpProposeAfterRowPlanSpecRecord {
+        base: MtpProposePlanSpecRecord,
+        token_start: i32,
+        anchor_row: usize,
+        verified_end: i32,
+    }
+
+    #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+    struct MtpProposePlanRecord {
+        mode: MtpProposeMode,
+        chaining_mode: MtpChainingMode,
+        draft_limit: usize,
+        shares_target_memory: bool,
+        should_advance_pos: bool,
+        needs_trim_before_propose: bool,
+        resume_pos: i32,
+        initial_proposal_end_pos: i32,
+    }
+
+    #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+    struct MtpPrefixStateInitRecord {
+        hidden_width: i32,
+        initial_pos: i32,
+    }
+
+    #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+    struct MtpApplyTrimSpecRecord {
+        target: i32,
+        single_head: bool,
+        shares_target_memory: bool,
+    }
+
+    #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+    struct MtpNextnRowSliceRecord {
+        row0: i64,
+        n_rows: i64,
+    }
+
+    #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+    struct MtpSyncInputSpecRecord {
+        token_start: i32,
+        token_count: usize,
+    }
+
+    #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+    struct MtpProposeRequestRecord {
+        predicted_token: i32,
+        max_draft_tokens: usize,
+        session_pos: i32,
+    }
+
+    #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+    struct MtpProposeAfterRowRequestRecord {
+        token_start: i32,
+        anchor_row: usize,
+        predicted_token: i32,
+        max_draft_tokens: usize,
+        verified_end: i32,
+    }
+
+    struct MtpPrefixStateCreateResult {
+        status: MtpDraftStatus,
+        state: UniquePtr<MtpPrefixStateHandle>,
+        error: String,
+    }
+
+    #[derive(Debug, Clone)]
+    struct MtpOpResult {
+        status: MtpDraftStatus,
+        error: String,
+    }
+
+    #[derive(Debug, Clone)]
+    struct MtpBoolResult {
+        status: MtpDraftStatus,
+        value: bool,
+        error: String,
+    }
+
+    #[derive(Debug, Clone)]
+    struct MtpIndexResult {
+        status: MtpDraftStatus,
+        index: usize,
+        error: String,
+    }
+
+    #[derive(Debug, Clone)]
+    struct MtpTrimResult {
+        status: MtpDraftStatus,
+        decision: MtpTrimDecision,
+        error: String,
+    }
+
+    #[derive(Debug, Clone)]
+    struct MtpSyncPlanResult {
+        status: MtpDraftStatus,
+        plan: MtpSyncPlanRecord,
+        error: String,
+    }
+
+    #[derive(Debug, Clone)]
+    struct MtpProposePlanResult {
+        status: MtpDraftStatus,
+        plan: MtpProposePlanRecord,
+        error: String,
+    }
+
+    #[derive(Debug, Clone)]
+    struct MtpSliceRangeResult {
+        found: bool,
+        offset: usize,
+        len: usize,
+    }
+
+    struct MtpScratchCreateResult {
+        status: MtpErrorCode,
+        scratch: UniquePtr<MtpScratchHandle>,
+        error: String,
+    }
+
+    #[derive(Debug, Clone)]
+    struct MtpCapabilitiesResult {
+        status: MtpErrorCode,
+        capabilities: MtpRuntimeCapabilitiesRecord,
+        error: String,
+    }
+
+    #[derive(Debug, Clone)]
+    struct MtpNativeOpResult {
+        status: MtpErrorCode,
+        error: String,
+    }
+
+    #[derive(Debug, Clone)]
+    struct MtpNativeBoolResult {
+        status: MtpErrorCode,
+        value: bool,
+        error: String,
+    }
+
+    #[derive(Debug, Clone)]
+    struct MtpNativeTokenResult {
+        status: MtpErrorCode,
+        token: i32,
+        error: String,
+    }
+
+    #[derive(Debug, Clone)]
+    struct MtpNativeDraftResult {
+        status: MtpErrorCode,
+        proposal: MtpDraftProposalRecord,
+        error: String,
+    }
+
     // --- ChatSampler & Stage Execution ---
 
     /// Mirrors `skippy::SamplerKind`.
@@ -1986,6 +2490,25 @@ pub mod ffi {
         ops: Vec<ExportSliceOpRecord>,
     }
 
+    #[derive(Debug, Clone)]
+    struct VerifyFrameRequestRecord {
+        has_sampling: bool,
+        sampling: SamplingPolicyRecord,
+        has_input_desc: bool,
+        input_desc: ActivationFrameDescRecord,
+        output_payload_capacity: usize,
+        max_draft_tokens: usize,
+    }
+
+    #[derive(Debug, Clone)]
+    struct VerifyFrameResult {
+        status: StateStatus,
+        has_output_desc: bool,
+        output_desc: ActivationFrameDescRecord,
+        mtp_draft: MtpDraftProposalRecord,
+        error: String,
+    }
+
     unsafe extern "C++" {
         include!("skippy-sys/cpp/bridge.h");
 
@@ -2070,6 +2593,37 @@ pub mod ffi {
         /// The session's native batch width: the fed-token bound every
         /// readout and embed pays. Read from the session, never configured.
         fn staged_batch_width(self: &Bridge, session: &StagedSession) -> i32;
+
+        fn staged_verify_tokens(
+            self: Pin<&mut Bridge>,
+            session: Pin<&mut StagedSession>,
+            tokens: &[i32],
+            predicted_out: &mut Vec<i32>,
+        ) -> BorrowedStateOpResult;
+
+        fn staged_verify_tokens_frame_sampled(
+            self: Pin<&mut Bridge>,
+            session: Pin<&mut StagedSession>,
+            tokens: &[i32],
+            request: &VerifyFrameRequestRecord,
+            input_payload: &[u8],
+            predicted_out: &mut Vec<i32>,
+            output_payload_out: &mut Vec<u8>,
+        ) -> VerifyFrameResult;
+
+        fn staged_trim_session(
+            self: Pin<&mut Bridge>,
+            session: Pin<&mut StagedSession>,
+            target: i32,
+        ) -> BorrowedStateOpResult;
+
+        fn staged_retire_verify_checkpoint(
+            self: Pin<&mut Bridge>,
+            session: Pin<&mut StagedSession>,
+            spec: VerifyRetireSpecRecord,
+        ) -> BorrowedStateOpResult;
+
+        fn staged_verify_rollback_counts(self: &Bridge, session: &StagedSession) -> StagedVerifyRollbackCountsResult;
 
         /// Reads the model's family from its GGUF architecture.
         fn model_family(self: &Bridge, path: &str) -> ModelFamily;
@@ -2649,6 +3203,10 @@ pub mod ffi {
         fn last_candidates_into(self: &ChatSamplerHandle, out: &mut Vec<TokenCandidateRecord>) -> ChatSamplerOpResult;
 
         /// Move-only reusable flat batch scratch (`skippy::llama::NativeBatchScratch`).
+        ///
+        /// Declared before `VerifyFrameRequestRecord` references `SamplingPolicyRecord` and
+        /// `ActivationFrameDescRecord`.
+        #[allow(dead_code)]
         type NativeBatchScratchHandle;
 
         fn new_native_batch_scratch() -> NativeBatchScratchResult;
@@ -2740,6 +3298,253 @@ pub mod ffi {
             target: &BatchedExportSliceTargetRecord,
             destination_payload: &mut [u8],
         ) -> ExportSliceResult;
+
+        // --- VerifyCheckpointPool, VerifyWindowLedger & MTP ---
+
+        /// Pure-core reusable verify checkpoint buffer (`skippy::VerifyCheckpoint`).
+        type VerifyCheckpointHandle;
+        /// Pure-core verify checkpoint pool (`skippy::VerifyCheckpointPool`).
+        type VerifyCheckpointPoolHandle;
+        /// Pure-core verify window ledger (`skippy::VerifyWindowTracker`).
+        type VerifyWindowLedgerHandle;
+        /// Pure-core MTP sidecar prefix state (`skippy::MtpPrefixState`).
+        type MtpPrefixStateHandle;
+        /// Native MTP scratch buffer (`skippy::llama::MtpScratch`).
+        type MtpScratchHandle;
+
+        type BorrowedMtpTargetHandles = crate::mtp_ffi::BorrowedMtpTargetHandles;
+        type BorrowedMtpDeviceTransferConfig = crate::mtp_ffi::BorrowedMtpDeviceTransferConfig;
+
+        fn new_verify_checkpoint() -> VerifyCheckpointCreateResult;
+        fn record_inputs(
+            self: Pin<&mut VerifyCheckpointHandle>,
+            spec: &VerifyCheckpointInputSpecRecord,
+            token_ids: &[i32],
+            desc_bytes: &[u8],
+            payload: &[u8],
+        ) -> VerifyWindowOpResult;
+        fn assign_state(self: Pin<&mut VerifyCheckpointHandle>, bytes: &[u8]) -> VerifyWindowOpResult;
+        fn set_state_offset(self: Pin<&mut VerifyCheckpointHandle>, offset: usize) -> VerifyWindowOpResult;
+        fn reset_for_reuse(self: Pin<&mut VerifyCheckpointHandle>);
+        fn meta(self: &VerifyCheckpointHandle) -> VerifyCheckpointMetaRecord;
+        fn state(self: &VerifyCheckpointHandle) -> &[u8];
+        fn token_ids(self: &VerifyCheckpointHandle) -> &[i32];
+        fn input_desc_bytes(self: &VerifyCheckpointHandle) -> &[u8];
+        fn input_payload(self: &VerifyCheckpointHandle) -> &[u8];
+        fn replay_token_range(self: &VerifyCheckpointHandle, target: i32) -> VerifyReplayRangeResult;
+
+        fn new_verify_checkpoint_pool() -> VerifyCheckpointPoolCreateResult;
+        fn new_verify_checkpoint_pool_with_limits(
+            config: VerifyCheckpointPoolConfigRecord,
+        ) -> VerifyCheckpointPoolCreateResult;
+        fn acquire(self: Pin<&mut VerifyCheckpointPoolHandle>) -> VerifyCheckpointCreateResult;
+        fn recycle(
+            self: Pin<&mut VerifyCheckpointPoolHandle>,
+            checkpoint: UniquePtr<VerifyCheckpointHandle>,
+        ) -> VerifyWindowOpResult;
+        fn push_checkpoint(
+            self: Pin<&mut VerifyCheckpointPoolHandle>,
+            checkpoint: UniquePtr<VerifyCheckpointHandle>,
+        ) -> VerifyWindowOpResult;
+        fn record_parts(
+            self: Pin<&mut VerifyCheckpointPoolHandle>,
+            spec: &VerifyCheckpointRecordPartsSpecRecord,
+            token_ids: &[i32],
+            state: &[u8],
+            desc_bytes: &[u8],
+            payload: &[u8],
+        ) -> VerifyWindowOpResult;
+        fn retire_exact(
+            self: Pin<&mut VerifyCheckpointPoolHandle>,
+            bounds: VerifyWindowBoundsRecord,
+        ) -> VerifyWindowOpResult;
+        fn find_restore_index(self: &VerifyCheckpointPoolHandle, target: i32) -> VerifyFindSlotResult;
+        fn slot_meta(self: &VerifyCheckpointPoolHandle, index: usize) -> VerifyCheckpointMetaRecord;
+        fn slot_state(self: &VerifyCheckpointPoolHandle, index: usize) -> &[u8];
+        fn slot_token_ids(self: &VerifyCheckpointPoolHandle, index: usize) -> &[i32];
+        fn slot_input_desc_bytes(self: &VerifyCheckpointPoolHandle, index: usize) -> &[u8];
+        fn slot_input_payload(self: &VerifyCheckpointPoolHandle, index: usize) -> &[u8];
+        fn slot_replay_token_range(
+            self: &VerifyCheckpointPoolHandle,
+            index: usize,
+            target: i32,
+        ) -> VerifyReplayRangeResult;
+        fn clear(self: Pin<&mut VerifyCheckpointPoolHandle>);
+        fn active_count(self: &VerifyCheckpointPoolHandle) -> usize;
+        fn pooled_count(self: &VerifyCheckpointPoolHandle) -> usize;
+        fn active_limit(self: &VerifyCheckpointPoolHandle) -> usize;
+        fn pool_depth_limit(self: &VerifyCheckpointPoolHandle) -> usize;
+
+        fn new_verify_window_ledger() -> VerifyWindowLedgerCreateResult;
+        fn begin_window(
+            self: Pin<&mut VerifyWindowLedgerHandle>,
+            spec: &VerifyBeginWindowSpecRecord,
+        ) -> VerifyWindowPlanResult;
+        fn acquire_checkpoint(self: Pin<&mut VerifyWindowLedgerHandle>) -> VerifyCheckpointCreateResult;
+        fn recycle_checkpoint(
+            self: Pin<&mut VerifyWindowLedgerHandle>,
+            checkpoint: UniquePtr<VerifyCheckpointHandle>,
+        ) -> VerifyWindowOpResult;
+        fn record_inplace(
+            self: Pin<&mut VerifyWindowLedgerHandle>,
+            spec: &VerifyCheckpointInputSpecRecord,
+            token_ids: &[i32],
+            desc_bytes: &[u8],
+            payload: &[u8],
+        ) -> VerifyWindowOpResult;
+        fn should_settle_inplace(self: &VerifyWindowLedgerHandle, current_pos: i32) -> VerifyBoolResult;
+        fn settle_inplace_to_checkpoint(
+            self: Pin<&mut VerifyWindowLedgerHandle>,
+            settled: UniquePtr<VerifyCheckpointHandle>,
+        ) -> VerifyWindowOpResult;
+        fn settle_inplace_with_state(self: Pin<&mut VerifyWindowLedgerHandle>, state: &[u8]) -> VerifyWindowOpResult;
+        fn push_checkpoint(
+            self: Pin<&mut VerifyWindowLedgerHandle>,
+            checkpoint: UniquePtr<VerifyCheckpointHandle>,
+        ) -> VerifyWindowOpResult;
+        fn push_checkpoint_parts(
+            self: Pin<&mut VerifyWindowLedgerHandle>,
+            spec: &VerifyCheckpointRecordPartsSpecRecord,
+            token_ids: &[i32],
+            state: &[u8],
+            desc_bytes: &[u8],
+            payload: &[u8],
+        ) -> VerifyWindowOpResult;
+        fn can_trim_to(self: &VerifyWindowLedgerHandle, request: VerifyTrimRequestRecord) -> VerifyWindowOpResult;
+        fn resolve_trim(self: Pin<&mut VerifyWindowLedgerHandle>, current_pos: i32) -> VerifyWindowOpResult;
+        fn find_restore_checkpoint(self: &VerifyWindowLedgerHandle, target: i32) -> VerifyRestoreLookupResult;
+        fn restore_state(self: &VerifyWindowLedgerHandle, target: i32) -> &[u8];
+        fn restore_token_ids(self: &VerifyWindowLedgerHandle, target: i32) -> &[i32];
+        fn restore_input_desc_bytes(self: &VerifyWindowLedgerHandle, target: i32) -> &[u8];
+        fn restore_input_payload(self: &VerifyWindowLedgerHandle, target: i32) -> &[u8];
+        fn restore_replay_token_range(self: &VerifyWindowLedgerHandle, target: i32) -> VerifyReplayRangeResult;
+        fn retire_exact(
+            self: Pin<&mut VerifyWindowLedgerHandle>,
+            spec: &VerifyRetireEligibilitySpecRecord,
+        ) -> VerifyWindowOpResult;
+        fn clear(self: Pin<&mut VerifyWindowLedgerHandle>);
+        fn counters(self: &VerifyWindowLedgerHandle) -> SessionVerifyRollbackCounts;
+        fn active_checkpoint_count(self: &VerifyWindowLedgerHandle) -> usize;
+        fn pooled_checkpoint_count(self: &VerifyWindowLedgerHandle) -> usize;
+        fn has_inplace_window(self: &VerifyWindowLedgerHandle) -> bool;
+        fn inplace_meta(self: &VerifyWindowLedgerHandle) -> VerifyCheckpointMetaRecord;
+        fn inplace_state(self: &VerifyWindowLedgerHandle) -> &[u8];
+        fn inplace_token_ids(self: &VerifyWindowLedgerHandle) -> &[i32];
+        fn inplace_input_desc_bytes(self: &VerifyWindowLedgerHandle) -> &[u8];
+        fn inplace_input_payload(self: &VerifyWindowLedgerHandle) -> &[u8];
+        fn inplace_replay_token_range(self: &VerifyWindowLedgerHandle, target: i32) -> VerifyReplayRangeResult;
+
+        #[allow(clippy::missing_safety_doc)]
+        unsafe fn borrowed_trim_sequence(
+            ctx: *mut BorrowedLlamaContext,
+            spec: BorrowedTrimSequenceSpecRecord,
+        ) -> BorrowedStateOpResult;
+
+        fn new_mtp_prefix_state(init: MtpPrefixStateInitRecord) -> MtpPrefixStateCreateResult;
+        fn hidden_width(self: &MtpPrefixStateHandle) -> i32;
+        fn next_pos(self: &MtpPrefixStateHandle) -> i32;
+        fn prefix_valid(self: &MtpPrefixStateHandle) -> bool;
+        fn has_pending_hidden(self: &MtpPrefixStateHandle) -> bool;
+        fn has_pending_draft(self: &MtpPrefixStateHandle) -> bool;
+        fn pending_draft(self: &MtpPrefixStateHandle) -> MtpPendingDraftRecord;
+        fn recent_hidden_start(self: &MtpPrefixStateHandle) -> i32;
+        fn recent_hidden_rows(self: &MtpPrefixStateHandle) -> usize;
+        fn pending_hidden(self: &MtpPrefixStateHandle) -> &[f32];
+        fn seed_hidden(self: &MtpPrefixStateHandle) -> &[f32];
+        fn has_recent_hidden_at(self: &MtpPrefixStateHandle, pos: i32) -> MtpBoolResult;
+        fn recent_hidden_at(self: &MtpPrefixStateHandle, pos: i32) -> &[f32];
+        fn clear(self: Pin<&mut MtpPrefixStateHandle>, session_pos: i32) -> MtpOpResult;
+        fn set_pending_hidden(self: Pin<&mut MtpPrefixStateHandle>, row: &[f32]) -> MtpOpResult;
+        fn begin_remember_recent_hidden(
+            self: Pin<&mut MtpPrefixStateHandle>,
+            token_start: i32,
+            token_count: usize,
+        ) -> MtpIndexResult;
+        fn append_recent_hidden_row(self: Pin<&mut MtpPrefixStateHandle>, row: &[f32]) -> MtpOpResult;
+        fn abort_remember_recent_hidden(self: Pin<&mut MtpPrefixStateHandle>);
+        fn record_pending_draft(self: Pin<&mut MtpPrefixStateHandle>, draft: MtpPendingDraftRecord) -> MtpOpResult;
+        fn clear_pending_draft(self: Pin<&mut MtpPrefixStateHandle>);
+        fn apply_trim(self: Pin<&mut MtpPrefixStateHandle>, spec: MtpApplyTrimSpecRecord) -> MtpTrimResult;
+        fn complete_prime_sync(self: Pin<&mut MtpPrefixStateHandle>, next_pos: i32) -> MtpOpResult;
+        fn complete_sync(self: Pin<&mut MtpPrefixStateHandle>, next_pos: i32, mark_prefix_valid: bool) -> MtpOpResult;
+        fn invalidate_prefix(self: Pin<&mut MtpPrefixStateHandle>);
+
+        fn plan_mtp_sync(spec: &MtpSyncPlanSpecRecord, token_ids: &[i32]) -> MtpSyncPlanResult;
+        fn plan_mtp_propose(spec: &MtpProposePlanSpecRecord) -> MtpProposePlanResult;
+        fn plan_mtp_propose_after_row(spec: &MtpProposeAfterRowPlanSpecRecord) -> MtpProposePlanResult;
+        fn find_mtp_input_embedding_range(
+            desc: &ActivationFrameDescRecord,
+            payload: &[u8],
+            expected_token_count: usize,
+        ) -> MtpSliceRangeResult;
+        fn mtp_input_embedding_identity() -> [u8; 32];
+
+        fn new_mtp_scratch() -> MtpScratchCreateResult;
+        fn clear(self: Pin<&mut MtpScratchHandle>);
+
+        #[allow(clippy::missing_safety_doc)]
+        unsafe fn inspect_mtp_capabilities(handles: BorrowedMtpTargetHandles) -> MtpCapabilitiesResult;
+        #[allow(clippy::missing_safety_doc)]
+        unsafe fn configure_nextn_embeddings(
+            ctx: *mut BorrowedLlamaContext,
+            enabled: bool,
+            mask_mode: MtpNextnMaskMode,
+        ) -> MtpNativeOpResult;
+        #[allow(clippy::missing_safety_doc)]
+        unsafe fn configure_nextn_device_transfer(config: BorrowedMtpDeviceTransferConfig) -> MtpNativeBoolResult;
+        #[allow(clippy::missing_safety_doc)]
+        unsafe fn read_nextn_embeddings_rows(
+            ctx: *mut BorrowedLlamaContext,
+            slice: MtpNextnRowSliceRecord,
+            out: &mut [f32],
+        ) -> MtpNativeOpResult;
+        #[allow(clippy::missing_safety_doc)]
+        unsafe fn write_nextn_embeddings_rows(
+            ctx: *mut BorrowedLlamaContext,
+            slice: MtpNextnRowSliceRecord,
+            data: &[f32],
+        ) -> MtpNativeOpResult;
+        #[allow(clippy::missing_safety_doc)]
+        unsafe fn greedy_sample_context(
+            model: *const BorrowedLlamaModel,
+            ctx: *mut BorrowedLlamaContext,
+            row_index: i32,
+        ) -> MtpNativeTokenResult;
+        #[allow(clippy::missing_safety_doc)]
+        unsafe fn clear_mtp_state(
+            handles: BorrowedMtpTargetHandles,
+            session_pos: i32,
+            state: Pin<&mut MtpPrefixStateHandle>,
+        ) -> MtpNativeOpResult;
+        #[allow(clippy::missing_safety_doc)]
+        unsafe fn trim_mtp_state(
+            handles: BorrowedMtpTargetHandles,
+            token_count: i32,
+            state: Pin<&mut MtpPrefixStateHandle>,
+        ) -> MtpNativeOpResult;
+        #[allow(clippy::missing_safety_doc)]
+        unsafe fn sync_mtp_target_inputs(
+            handles: BorrowedMtpTargetHandles,
+            input_spec: MtpSyncInputSpecRecord,
+            token_ids: &[i32],
+            input_embeddings: &[f32],
+            state: Pin<&mut MtpPrefixStateHandle>,
+            scratch: Pin<&mut MtpScratchHandle>,
+        ) -> MtpNativeOpResult;
+        #[allow(clippy::missing_safety_doc)]
+        unsafe fn propose_mtp_next_draft(
+            handles: BorrowedMtpTargetHandles,
+            request: MtpProposeRequestRecord,
+            state: Pin<&mut MtpPrefixStateHandle>,
+            scratch: Pin<&mut MtpScratchHandle>,
+        ) -> MtpNativeDraftResult;
+        #[allow(clippy::missing_safety_doc)]
+        unsafe fn propose_mtp_after_row(
+            handles: BorrowedMtpTargetHandles,
+            request: MtpProposeAfterRowRequestRecord,
+            state: Pin<&mut MtpPrefixStateHandle>,
+            scratch: Pin<&mut MtpScratchHandle>,
+        ) -> MtpNativeDraftResult;
     }
 
     // The cancellation poll `transcribe` calls back into. cxx turns the one
@@ -2800,6 +3605,58 @@ unsafe impl Send for ffi::ChatSamplerHandle {}
 // `skippy::llama::NativeBatchScratch` declares itself *not thread-affine; serialise calls*.
 unsafe impl Send for ffi::NativeBatchScratchHandle {}
 
+// `skippy::VerifyCheckpoint` declares itself *not thread-affine; serialise calls*.
+unsafe impl Send for ffi::VerifyCheckpointHandle {}
+
+// `skippy::VerifyCheckpointPool` declares itself *not thread-affine; serialise calls*.
+unsafe impl Send for ffi::VerifyCheckpointPoolHandle {}
+
+// `skippy::VerifyWindowTracker` declares itself *not thread-affine; serialise calls*.
+unsafe impl Send for ffi::VerifyWindowLedgerHandle {}
+
+// `skippy::MtpPrefixState` declares itself *not thread-affine; serialise calls*.
+unsafe impl Send for ffi::MtpPrefixStateHandle {}
+
+// `skippy::llama::MtpScratch` declares itself *not thread-affine; serialise calls*.
+unsafe impl Send for ffi::MtpScratchHandle {}
+
+pub mod mtp_ffi {
+    use crate::ffi::BorrowedLlamaContext;
+
+    /// C-ABI layout matching `skippy::ffi::BorrowedMtpTargetHandles`.
+    #[repr(C)]
+    #[derive(Debug, Clone, Copy)]
+    pub struct BorrowedMtpTargetHandles {
+        pub target_ctx: *mut BorrowedLlamaContext,
+        pub mtp_ctx: *mut BorrowedLlamaContext,
+        pub sequence_id: i32,
+        pub is_terminal_stage: bool,
+    }
+
+    // SAFETY: `BorrowedMtpTargetHandles` matches `skippy::ffi::BorrowedMtpTargetHandles`
+    // in layout and is trivially copyable across FFI for the duration of a synchronous call.
+    unsafe impl cxx::ExternType for BorrowedMtpTargetHandles {
+        type Id = cxx::type_id!("skippy::ffi::BorrowedMtpTargetHandles");
+        type Kind = cxx::kind::Trivial;
+    }
+
+    /// C-ABI layout matching `skippy::ffi::BorrowedMtpDeviceTransferConfig`.
+    #[repr(C)]
+    #[derive(Debug, Clone, Copy)]
+    pub struct BorrowedMtpDeviceTransferConfig {
+        pub target_ctx: *mut BorrowedLlamaContext,
+        pub mtp_ctx: *mut BorrowedLlamaContext,
+        pub enabled: bool,
+    }
+
+    // SAFETY: `BorrowedMtpDeviceTransferConfig` matches `skippy::ffi::BorrowedMtpDeviceTransferConfig`
+    // in layout and is trivially copyable across FFI for the duration of a synchronous call.
+    unsafe impl cxx::ExternType for BorrowedMtpDeviceTransferConfig {
+        type Id = cxx::type_id!("skippy::ffi::BorrowedMtpDeviceTransferConfig");
+        type Kind = cxx::kind::Trivial;
+    }
+}
+
 impl Default for ffi::BackendSamplerStatus {
     fn default() -> Self {
         Self::Detached
@@ -2809,6 +3666,24 @@ impl Default for ffi::BackendSamplerStatus {
 impl Default for ffi::ReasoningBudgetState {
     fn default() -> Self {
         Self::Idle
+    }
+}
+
+impl Default for ffi::VerifyWindowMode {
+    fn default() -> Self {
+        Self::InPlace
+    }
+}
+
+impl Default for ffi::MtpChainingMode {
+    fn default() -> Self {
+        Self::SingleHead
+    }
+}
+
+impl Default for ffi::MtpProposeMode {
+    fn default() -> Self {
+        Self::Skip
     }
 }
 

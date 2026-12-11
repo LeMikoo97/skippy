@@ -269,7 +269,7 @@ impl From<sys::BorrowedKvPageDesc> for KvPageDesc {
     }
 }
 
-fn state_result(status: sys::StateStatus, message: String) -> Result<(), StateError> {
+pub(crate) fn state_result(status: sys::StateStatus, message: String) -> Result<(), StateError> {
     let kind = match status {
         sys::StateStatus::Ok => return Ok(()),
         sys::StateStatus::InvalidArgument => StateErrorKind::InvalidArgument,

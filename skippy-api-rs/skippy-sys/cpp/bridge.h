@@ -14,6 +14,7 @@
 #include "chat_sampling.h"
 #include "laya.h"
 #include "model_package.h"
+#include "mtp_draft.h"
 #include "ngram_cache.h"
 #include "runtime.h"
 #include "sampling_policy.h"
@@ -22,9 +23,11 @@
 #include "stage_execution.h"
 #include "tracing.h"
 #include "types.h"
+#include "verify_window.h"
 
 #include "rust/cxx.h"
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -219,6 +222,73 @@ struct BatchedExportSliceTargetRecord;
 struct ExportSliceOpRecord;
 struct ExportSliceResult;
 
+// --- VerifyCheckpointPool, VerifyWindowLedger & MTP ---
+struct BorrowedStateOpResult;
+enum class VerifyWindowStatus : std::uint8_t;
+enum class VerifyWindowMode : std::uint8_t;
+struct VerifyWindowBoundsRecord;
+struct VerifyRollbackEligibilityRecord;
+struct VerifyCheckpointPoolConfigRecord;
+struct VerifyCheckpointInputSpecRecord;
+struct VerifyCheckpointRecordPartsSpecRecord;
+struct VerifyCheckpointMetaRecord;
+struct VerifyTrimRequestRecord;
+struct VerifyBeginWindowSpecRecord;
+struct VerifyRetireEligibilitySpecRecord;
+struct VerifyWindowPlanRecord;
+struct VerifyCheckpointCreateResult;
+struct VerifyCheckpointPoolCreateResult;
+struct VerifyWindowLedgerCreateResult;
+struct VerifyWindowOpResult;
+struct VerifyBoolResult;
+struct VerifyReplayRangeResult;
+struct VerifyFindSlotResult;
+struct VerifyRestoreLookupResult;
+struct VerifyWindowPlanResult;
+struct VerifyRetireSpecRecord;
+struct BorrowedTrimSequenceSpecRecord;
+struct StagedVerifyRollbackCountsResult;
+struct VerifyFrameRequestRecord;
+struct VerifyFrameResult;
+
+enum class MtpDraftStatus : std::uint8_t;
+enum class MtpChainingMode : std::uint8_t;
+enum class MtpSyncAction : std::uint8_t;
+enum class MtpPendingDraftDisposition : std::uint8_t;
+enum class MtpProposeMode : std::uint8_t;
+enum class MtpTrimDecision : std::uint8_t;
+enum class MtpErrorCode : std::uint8_t;
+enum class MtpNextnMaskMode : std::uint8_t;
+struct MtpDraftProposalRecord;
+struct MtpPendingDraftRecord;
+struct MtpRuntimeCapabilitiesRecord;
+struct MtpSyncDecodeRowRecord;
+struct MtpSyncPlanSpecRecord;
+struct MtpSyncPlanRecord;
+struct MtpProposePlanSpecRecord;
+struct MtpProposeAfterRowPlanSpecRecord;
+struct MtpProposePlanRecord;
+struct MtpPrefixStateInitRecord;
+struct MtpApplyTrimSpecRecord;
+struct MtpNextnRowSliceRecord;
+struct MtpSyncInputSpecRecord;
+struct MtpProposeRequestRecord;
+struct MtpProposeAfterRowRequestRecord;
+struct MtpPrefixStateCreateResult;
+struct MtpOpResult;
+struct MtpBoolResult;
+struct MtpIndexResult;
+struct MtpTrimResult;
+struct MtpSyncPlanResult;
+struct MtpProposePlanResult;
+struct MtpSliceRangeResult;
+struct MtpScratchCreateResult;
+struct MtpCapabilitiesResult;
+struct MtpNativeOpResult;
+struct MtpNativeBoolResult;
+struct MtpNativeTokenResult;
+struct MtpNativeDraftResult;
+
 #if defined(SKIPPY_SYS_CORE_ONLY)
 struct BorrowedLlamaModel {};
 struct BorrowedLlamaContext {};
@@ -321,6 +391,24 @@ public:
     [[nodiscard]] rust::Slice<const std::int32_t> tokens() const noexcept;
     [[nodiscard]] rust::Slice<const std::int32_t> positions() const noexcept;
     [[nodiscard]] rust::Slice<const std::int8_t> logits_flags() const noexcept;
+};
+
+class MtpScratchHandle {
+public:
+    MtpScratchHandle();
+    ~MtpScratchHandle();
+
+    MtpScratchHandle(const MtpScratchHandle&) = delete;
+    MtpScratchHandle& operator=(const MtpScratchHandle&) = delete;
+
+    void clear() noexcept;
+
+    struct Impl;
+    [[nodiscard]] Impl& impl() noexcept { return *impl_; }
+    [[nodiscard]] const Impl& impl() const noexcept { return *impl_; }
+
+private:
+    std::unique_ptr<Impl> impl_;
 };
 #else
 /// Thin owners so the cxx bridge can hold a stage in a UniquePtr.
@@ -484,6 +572,26 @@ public:
 private:
     skippy::llama::LayaModel model_;
 };
+
+/// Move-only reusable MTP scratch buffers (`skippy::llama::MtpScratch`).
+/// Threading: *not thread-affine; serialise calls*.
+class MtpScratchHandle {
+public:
+    MtpScratchHandle();
+    ~MtpScratchHandle();
+
+    MtpScratchHandle(const MtpScratchHandle&) = delete;
+    MtpScratchHandle& operator=(const MtpScratchHandle&) = delete;
+
+    void clear() noexcept;
+
+    struct Impl;
+    [[nodiscard]] Impl& impl() noexcept { return *impl_; }
+    [[nodiscard]] const Impl& impl() const noexcept { return *impl_; }
+
+private:
+    std::unique_ptr<Impl> impl_;
+};
 #endif // SKIPPY_SYS_CORE_ONLY
 
 /// Thin owner so the cxx bridge can hold a pure-core N-gram cache in a UniquePtr.
@@ -559,6 +667,30 @@ public:
     /// The session's native batch width: the fed-token bound every readout
     /// and embed pays. Read from the session, never configured by a caller.
     [[nodiscard]] std::int32_t staged_batch_width(const StagedSession& session) const noexcept;
+
+    /// Verifies proposed tokens on `session`, reusing `predicted_out`'s capacity.
+    [[nodiscard]] BorrowedStateOpResult
+    staged_verify_tokens(StagedSession& session, rust::Slice<const std::int32_t> tokens,
+                         rust::Vec<std::int32_t>& predicted_out) noexcept;
+
+    /// Verifies proposed tokens with sampling, optional activation frame I/O, and optional MTP.
+    [[nodiscard]] VerifyFrameResult staged_verify_tokens_frame_sampled(
+        StagedSession& session, rust::Slice<const std::int32_t> tokens,
+        const VerifyFrameRequestRecord& request, rust::Slice<const std::uint8_t> input_payload,
+        rust::Vec<std::int32_t>& predicted_out,
+        rust::Vec<std::uint8_t>& output_payload_out) noexcept;
+
+    /// Trims `session` back to `target` tokens.
+    [[nodiscard]] BorrowedStateOpResult staged_trim_session(StagedSession& session,
+                                                            std::int32_t target) noexcept;
+
+    /// Retires an exact verify checkpoint window on `session`.
+    [[nodiscard]] BorrowedStateOpResult
+    staged_retire_verify_checkpoint(StagedSession& session, VerifyRetireSpecRecord spec) noexcept;
+
+    /// Returns cumulative verify rollback counts on `session`.
+    [[nodiscard]] StagedVerifyRollbackCountsResult
+    staged_verify_rollback_counts(const StagedSession& session) const noexcept;
 
     /// Plans `ranges` (start/end pairs) and opens one stage per range.
     [[nodiscard]] ChainResult open_chain(rust::Str path,
@@ -1073,5 +1205,255 @@ execute_batch_iteration(const BorrowedLlamaModel* model, BorrowedLlamaContext* c
 copy_batched_export_tensor(const BorrowedGgmlTensor* source_tensor,
                            const BatchedExportSliceTargetRecord& target,
                            rust::Slice<std::uint8_t> destination_payload) noexcept;
+
+// --- VerifyCheckpointPool, VerifyWindowLedger & MTP ---
+
+/// Pure-core reusable verify checkpoint buffer (`skippy::VerifyCheckpoint`).
+/// Threading: *not thread-affine; serialise calls*.
+class VerifyCheckpointHandle {
+public:
+    VerifyCheckpointHandle() noexcept = default;
+    explicit VerifyCheckpointHandle(skippy::VerifyCheckpoint checkpoint) noexcept
+        : checkpoint_(std::move(checkpoint)) {}
+
+    [[nodiscard]] skippy::VerifyCheckpoint& get() noexcept { return checkpoint_; }
+    [[nodiscard]] const skippy::VerifyCheckpoint& get() const noexcept { return checkpoint_; }
+    [[nodiscard]] skippy::VerifyCheckpoint release_owned() noexcept {
+        return std::move(checkpoint_);
+    }
+
+    [[nodiscard]] VerifyWindowOpResult
+    record_inputs(const VerifyCheckpointInputSpecRecord& spec,
+                  rust::Slice<const std::int32_t> token_ids,
+                  rust::Slice<const std::uint8_t> desc_bytes,
+                  rust::Slice<const std::uint8_t> payload) noexcept;
+    [[nodiscard]] VerifyWindowOpResult assign_state(rust::Slice<const std::uint8_t> bytes) noexcept;
+    [[nodiscard]] VerifyWindowOpResult set_state_offset(std::size_t offset) noexcept;
+    void reset_for_reuse() noexcept;
+    [[nodiscard]] VerifyCheckpointMetaRecord meta() const noexcept;
+    [[nodiscard]] rust::Slice<const std::uint8_t> state() const noexcept;
+    [[nodiscard]] rust::Slice<const std::int32_t> token_ids() const noexcept;
+    [[nodiscard]] rust::Slice<const std::uint8_t> input_desc_bytes() const noexcept;
+    [[nodiscard]] rust::Slice<const std::uint8_t> input_payload() const noexcept;
+    [[nodiscard]] VerifyReplayRangeResult replay_token_range(std::int32_t target) const noexcept;
+
+private:
+    skippy::VerifyCheckpoint checkpoint_;
+    std::vector<Token> token_scratch_;
+};
+
+/// Pure-core active verify checkpoint pool (`skippy::VerifyCheckpointPool`).
+/// Threading: *not thread-affine; serialise calls*.
+class VerifyCheckpointPoolHandle {
+public:
+    VerifyCheckpointPoolHandle() noexcept = default;
+    explicit VerifyCheckpointPoolHandle(skippy::VerifyCheckpointPoolLimits limits) noexcept
+        : pool_(limits) {}
+
+    [[nodiscard]] VerifyCheckpointCreateResult acquire() noexcept;
+    [[nodiscard]] VerifyWindowOpResult
+    recycle(std::unique_ptr<VerifyCheckpointHandle> checkpoint) noexcept;
+    [[nodiscard]] VerifyWindowOpResult
+    push_checkpoint(std::unique_ptr<VerifyCheckpointHandle> checkpoint) noexcept;
+    [[nodiscard]] VerifyWindowOpResult
+    record_parts(const VerifyCheckpointRecordPartsSpecRecord& spec,
+                 rust::Slice<const std::int32_t> token_ids, rust::Slice<const std::uint8_t> state,
+                 rust::Slice<const std::uint8_t> desc_bytes,
+                 rust::Slice<const std::uint8_t> payload) noexcept;
+    [[nodiscard]] VerifyWindowOpResult retire_exact(VerifyWindowBoundsRecord bounds) noexcept;
+    [[nodiscard]] VerifyFindSlotResult find_restore_index(std::int32_t target) const noexcept;
+    [[nodiscard]] VerifyCheckpointMetaRecord slot_meta(std::size_t index) const noexcept;
+    [[nodiscard]] rust::Slice<const std::uint8_t> slot_state(std::size_t index) const noexcept;
+    [[nodiscard]] rust::Slice<const std::int32_t> slot_token_ids(std::size_t index) const noexcept;
+    [[nodiscard]] rust::Slice<const std::uint8_t>
+    slot_input_desc_bytes(std::size_t index) const noexcept;
+    [[nodiscard]] rust::Slice<const std::uint8_t>
+    slot_input_payload(std::size_t index) const noexcept;
+    [[nodiscard]] VerifyReplayRangeResult
+    slot_replay_token_range(std::size_t index, std::int32_t target) const noexcept;
+    void clear() noexcept;
+    [[nodiscard]] std::size_t active_count() const noexcept;
+    [[nodiscard]] std::size_t pooled_count() const noexcept;
+    [[nodiscard]] std::size_t active_limit() const noexcept;
+    [[nodiscard]] std::size_t pool_depth_limit() const noexcept;
+
+private:
+    skippy::VerifyCheckpointPool pool_;
+    std::vector<Token> token_scratch_;
+};
+
+/// Pure-core verify window ledger (`skippy::VerifyWindowTracker`).
+/// Threading: *not thread-affine; serialise calls*.
+class VerifyWindowLedgerHandle {
+public:
+    VerifyWindowLedgerHandle() noexcept = default;
+
+    [[nodiscard]] VerifyWindowPlanResult
+    begin_window(const VerifyBeginWindowSpecRecord& spec) noexcept;
+    [[nodiscard]] VerifyCheckpointCreateResult acquire_checkpoint() noexcept;
+    [[nodiscard]] VerifyWindowOpResult
+    recycle_checkpoint(std::unique_ptr<VerifyCheckpointHandle> checkpoint) noexcept;
+    [[nodiscard]] VerifyWindowOpResult
+    record_inplace(const VerifyCheckpointInputSpecRecord& spec,
+                   rust::Slice<const std::int32_t> token_ids,
+                   rust::Slice<const std::uint8_t> desc_bytes,
+                   rust::Slice<const std::uint8_t> payload) noexcept;
+    [[nodiscard]] VerifyBoolResult should_settle_inplace(std::int32_t current_pos) const noexcept;
+    [[nodiscard]] VerifyWindowOpResult
+    settle_inplace_to_checkpoint(std::unique_ptr<VerifyCheckpointHandle> settled) noexcept;
+    [[nodiscard]] VerifyWindowOpResult
+    settle_inplace_with_state(rust::Slice<const std::uint8_t> state) noexcept;
+    [[nodiscard]] VerifyWindowOpResult
+    push_checkpoint(std::unique_ptr<VerifyCheckpointHandle> checkpoint) noexcept;
+    [[nodiscard]] VerifyWindowOpResult
+    push_checkpoint_parts(const VerifyCheckpointRecordPartsSpecRecord& spec,
+                          rust::Slice<const std::int32_t> token_ids,
+                          rust::Slice<const std::uint8_t> state,
+                          rust::Slice<const std::uint8_t> desc_bytes,
+                          rust::Slice<const std::uint8_t> payload) noexcept;
+    [[nodiscard]] VerifyWindowOpResult can_trim_to(VerifyTrimRequestRecord request) const noexcept;
+    [[nodiscard]] VerifyWindowOpResult resolve_trim(std::int32_t current_pos) noexcept;
+    [[nodiscard]] VerifyRestoreLookupResult
+    find_restore_checkpoint(std::int32_t target) const noexcept;
+    [[nodiscard]] rust::Slice<const std::uint8_t> restore_state(std::int32_t target) const noexcept;
+    [[nodiscard]] rust::Slice<const std::int32_t>
+    restore_token_ids(std::int32_t target) const noexcept;
+    [[nodiscard]] rust::Slice<const std::uint8_t>
+    restore_input_desc_bytes(std::int32_t target) const noexcept;
+    [[nodiscard]] rust::Slice<const std::uint8_t>
+    restore_input_payload(std::int32_t target) const noexcept;
+    [[nodiscard]] VerifyReplayRangeResult
+    restore_replay_token_range(std::int32_t target) const noexcept;
+    [[nodiscard]] VerifyWindowOpResult
+    retire_exact(const VerifyRetireEligibilitySpecRecord& spec) noexcept;
+    void clear() noexcept;
+    [[nodiscard]] SessionVerifyRollbackCounts counters() const noexcept;
+    [[nodiscard]] std::size_t active_checkpoint_count() const noexcept;
+    [[nodiscard]] std::size_t pooled_checkpoint_count() const noexcept;
+    [[nodiscard]] bool has_inplace_window() const noexcept;
+    [[nodiscard]] VerifyCheckpointMetaRecord inplace_meta() const noexcept;
+    [[nodiscard]] rust::Slice<const std::uint8_t> inplace_state() const noexcept;
+    [[nodiscard]] rust::Slice<const std::int32_t> inplace_token_ids() const noexcept;
+    [[nodiscard]] rust::Slice<const std::uint8_t> inplace_input_desc_bytes() const noexcept;
+    [[nodiscard]] rust::Slice<const std::uint8_t> inplace_input_payload() const noexcept;
+    [[nodiscard]] VerifyReplayRangeResult
+    inplace_replay_token_range(std::int32_t target) const noexcept;
+
+private:
+    skippy::VerifyWindowTracker tracker_;
+    std::vector<Token> token_scratch_;
+};
+
+/// Pure-core MTP sidecar prefix state (`skippy::MtpPrefixState`).
+/// Threading: *not thread-affine; serialise calls*.
+class MtpPrefixStateHandle {
+public:
+    explicit MtpPrefixStateHandle(skippy::MtpPrefixState state) noexcept
+        : state_(std::move(state)) {}
+
+    [[nodiscard]] skippy::MtpPrefixState& get() noexcept { return state_; }
+    [[nodiscard]] const skippy::MtpPrefixState& get() const noexcept { return state_; }
+
+    [[nodiscard]] std::int32_t hidden_width() const noexcept;
+    [[nodiscard]] std::int32_t next_pos() const noexcept;
+    [[nodiscard]] bool prefix_valid() const noexcept;
+    [[nodiscard]] bool has_pending_hidden() const noexcept;
+    [[nodiscard]] bool has_pending_draft() const noexcept;
+    [[nodiscard]] MtpPendingDraftRecord pending_draft() const noexcept;
+    [[nodiscard]] std::int32_t recent_hidden_start() const noexcept;
+    [[nodiscard]] std::size_t recent_hidden_rows() const noexcept;
+    [[nodiscard]] rust::Slice<const float> pending_hidden() const noexcept;
+    [[nodiscard]] rust::Slice<const float> seed_hidden() const noexcept;
+    [[nodiscard]] MtpBoolResult has_recent_hidden_at(std::int32_t pos) const noexcept;
+    [[nodiscard]] rust::Slice<const float> recent_hidden_at(std::int32_t pos) const noexcept;
+    [[nodiscard]] MtpOpResult clear(std::int32_t session_pos) noexcept;
+    [[nodiscard]] MtpOpResult set_pending_hidden(rust::Slice<const float> row) noexcept;
+    [[nodiscard]] MtpIndexResult begin_remember_recent_hidden(std::int32_t token_start,
+                                                              std::size_t token_count) noexcept;
+    [[nodiscard]] MtpOpResult append_recent_hidden_row(rust::Slice<const float> row) noexcept;
+    void abort_remember_recent_hidden() noexcept;
+    [[nodiscard]] MtpOpResult record_pending_draft(MtpPendingDraftRecord draft) noexcept;
+    void clear_pending_draft() noexcept;
+    [[nodiscard]] MtpTrimResult apply_trim(MtpApplyTrimSpecRecord spec) noexcept;
+    [[nodiscard]] MtpOpResult complete_prime_sync(std::int32_t next_pos) noexcept;
+    [[nodiscard]] MtpOpResult complete_sync(std::int32_t next_pos, bool mark_prefix_valid) noexcept;
+    void invalidate_prefix() noexcept;
+
+private:
+    skippy::MtpPrefixState state_;
+};
+
+/// C-ABI layout matching `skippy_sys::mtp_ffi::BorrowedMtpTargetHandles`.
+struct BorrowedMtpTargetHandles {
+    BorrowedLlamaContext* target_ctx;
+    BorrowedLlamaContext* mtp_ctx;
+    std::int32_t sequence_id;
+    bool is_terminal_stage;
+};
+
+/// C-ABI layout matching `skippy_sys::mtp_ffi::BorrowedMtpDeviceTransferConfig`.
+struct BorrowedMtpDeviceTransferConfig {
+    BorrowedLlamaContext* target_ctx;
+    BorrowedLlamaContext* mtp_ctx;
+    bool enabled;
+};
+
+[[nodiscard]] VerifyCheckpointCreateResult new_verify_checkpoint() noexcept;
+[[nodiscard]] VerifyCheckpointPoolCreateResult new_verify_checkpoint_pool() noexcept;
+[[nodiscard]] VerifyCheckpointPoolCreateResult
+new_verify_checkpoint_pool_with_limits(VerifyCheckpointPoolConfigRecord config) noexcept;
+[[nodiscard]] VerifyWindowLedgerCreateResult new_verify_window_ledger() noexcept;
+[[nodiscard]] BorrowedStateOpResult
+borrowed_trim_sequence(BorrowedLlamaContext* ctx, BorrowedTrimSequenceSpecRecord spec) noexcept;
+
+[[nodiscard]] MtpPrefixStateCreateResult
+new_mtp_prefix_state(MtpPrefixStateInitRecord init) noexcept;
+[[nodiscard]] MtpSyncPlanResult plan_mtp_sync(const MtpSyncPlanSpecRecord& spec,
+                                              rust::Slice<const std::int32_t> token_ids) noexcept;
+[[nodiscard]] MtpProposePlanResult plan_mtp_propose(const MtpProposePlanSpecRecord& spec) noexcept;
+[[nodiscard]] MtpProposePlanResult
+plan_mtp_propose_after_row(const MtpProposeAfterRowPlanSpecRecord& spec) noexcept;
+[[nodiscard]] MtpSliceRangeResult
+find_mtp_input_embedding_range(const ActivationFrameDescRecord& desc,
+                               rust::Slice<const std::uint8_t> payload,
+                               std::size_t expected_token_count) noexcept;
+[[nodiscard]] std::array<std::uint8_t, 32> mtp_input_embedding_identity() noexcept;
+
+[[nodiscard]] MtpScratchCreateResult new_mtp_scratch() noexcept;
+[[nodiscard]] MtpCapabilitiesResult
+inspect_mtp_capabilities(BorrowedMtpTargetHandles handles) noexcept;
+[[nodiscard]] MtpNativeOpResult configure_nextn_embeddings(BorrowedLlamaContext* ctx, bool enabled,
+                                                           MtpNextnMaskMode mask_mode) noexcept;
+[[nodiscard]] MtpNativeBoolResult
+configure_nextn_device_transfer(BorrowedMtpDeviceTransferConfig config) noexcept;
+[[nodiscard]] MtpNativeOpResult read_nextn_embeddings_rows(BorrowedLlamaContext* ctx,
+                                                           MtpNextnRowSliceRecord slice,
+                                                           rust::Slice<float> out) noexcept;
+[[nodiscard]] MtpNativeOpResult write_nextn_embeddings_rows(BorrowedLlamaContext* ctx,
+                                                            MtpNextnRowSliceRecord slice,
+                                                            rust::Slice<const float> data) noexcept;
+[[nodiscard]] MtpNativeTokenResult greedy_sample_context(const BorrowedLlamaModel* model,
+                                                         BorrowedLlamaContext* ctx,
+                                                         std::int32_t row_index) noexcept;
+[[nodiscard]] MtpNativeOpResult clear_mtp_state(BorrowedMtpTargetHandles handles,
+                                                std::int32_t session_pos,
+                                                MtpPrefixStateHandle& state) noexcept;
+[[nodiscard]] MtpNativeOpResult trim_mtp_state(BorrowedMtpTargetHandles handles,
+                                               std::int32_t token_count,
+                                               MtpPrefixStateHandle& state) noexcept;
+[[nodiscard]] MtpNativeOpResult sync_mtp_target_inputs(BorrowedMtpTargetHandles handles,
+                                                       MtpSyncInputSpecRecord input_spec,
+                                                       rust::Slice<const std::int32_t> token_ids,
+                                                       rust::Slice<const float> input_embeddings,
+                                                       MtpPrefixStateHandle& state,
+                                                       MtpScratchHandle& scratch) noexcept;
+[[nodiscard]] MtpNativeDraftResult propose_mtp_next_draft(BorrowedMtpTargetHandles handles,
+                                                          MtpProposeRequestRecord request,
+                                                          MtpPrefixStateHandle& state,
+                                                          MtpScratchHandle& scratch) noexcept;
+[[nodiscard]] MtpNativeDraftResult propose_mtp_after_row(BorrowedMtpTargetHandles handles,
+                                                         MtpProposeAfterRowRequestRecord request,
+                                                         MtpPrefixStateHandle& state,
+                                                         MtpScratchHandle& scratch) noexcept;
 
 } // namespace skippy::ffi

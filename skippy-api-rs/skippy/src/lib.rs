@@ -28,6 +28,7 @@ pub mod events;
 pub mod execution;
 pub mod receipts;
 pub mod state;
+pub mod verify_mtp;
 
 pub use execution::{
     ACTIVATION_BOUNDARY_DESC_VERSION, ACTIVATION_FRAME_VERSION, ACTIVATION_IDENTITY_BYTES, ActivationBlockSpec,
@@ -60,6 +61,23 @@ pub use state::{
     borrowed_export_state_into, borrowed_import_cachegen_kv_page, borrowed_import_checkpoint, borrowed_import_kv_page,
     borrowed_import_recurrent_state, borrowed_import_state, borrowed_kv_page_layout, borrowed_recurrent_state_size,
     borrowed_state_size,
+};
+
+pub use verify_mtp::{
+    MTP_DRAFT_VERSION, MTP_MAX_DRAFT_TOKENS, MTP_RECENT_HIDDEN_ROW_LIMIT, MtpChainingMode, MtpDeviceTransferConfig,
+    MtpDraftError, MtpDraftProposal, MtpDrafter, MtpError, MtpErrorKind, MtpNextnMaskMode, MtpNextnRowSlice,
+    MtpPendingDraft, MtpPendingDraftDisposition, MtpPrefixState, MtpProposeAfterRowRequest, MtpProposeAfterRowSpec,
+    MtpProposeMode, MtpProposePlan, MtpProposeRequest, MtpProposeSpec, MtpRuntimeCapabilities, MtpScratch,
+    MtpSyncAction, MtpSyncDecodeRow, MtpSyncInput, MtpSyncPlan, MtpSyncSpec, MtpTargetHandles, MtpTrimDecision,
+    VERIFY_CHECKPOINT_MAX_ACTIVE, VERIFY_CHECKPOINT_MAX_POOL_DEPTH, VerifyCheckpoint, VerifyCheckpointInputSpec,
+    VerifyCheckpointMeta, VerifyCheckpointPool, VerifyCheckpointPoolConfig, VerifyCheckpointRecordSpec,
+    VerifyCheckpointSlotView, VerifyFrameMetadata, VerifyFrameOutput, VerifyFrameRequest, VerifyInPlaceWindowView,
+    VerifyRollbackEligibility, VerifyWindowBounds, VerifyWindowError, VerifyWindowLedger, VerifyWindowMode,
+    VerifyWindowPlan, VerifyWindowRestoreView, VerifyWindowTracker, borrowed_trim_sequence, clear_mtp_state,
+    configure_nextn_device_transfer, configure_nextn_embeddings, find_mtp_input_embedding_slice, greedy_sample_context,
+    inspect_mtp_capabilities, mtp_input_embedding_identity, plan_mtp_propose, plan_mtp_propose_after_row,
+    plan_mtp_sync, plan_mtp_sync_into, propose_mtp_after_row, propose_mtp_next_draft, read_nextn_embeddings_rows,
+    sync_mtp_target_inputs, trim_mtp_state, write_nextn_embeddings_rows,
 };
 
 /// A vocabulary token id; layout-compatible with llama's `int32_t`.
@@ -868,9 +886,24 @@ impl<'rt> StagedModel<'rt> {
         }
         Ok(StagedSession { model: self, handle: result.session })
     }
+
+    pub(crate) fn runtime(&self) -> &'rt Runtime {
+        self.runtime
+    }
 }
 
 impl StagedSession<'_> {
+    pub(crate) fn runtime(&self) -> &Runtime {
+        self.model.runtime()
+    }
+
+    pub(crate) fn handle(&self) -> &sys::StagedSession {
+        self.handle.as_ref().expect("a StagedSession always holds its handle")
+    }
+
+    pub(crate) fn split_mut(&mut self) -> (&Runtime, std::pin::Pin<&mut sys::StagedSession>) {
+        (self.model.runtime(), self.handle.pin_mut())
+    }
     /// Embeds `tokens` into `output`, which must hold one embedding.
     ///
     /// Returns the number of values written, or the backend's reason: a
@@ -1282,7 +1315,7 @@ pub(crate) fn tokens_slice_from_native(tokens: &[i32]) -> &[Token] {
     unsafe { std::slice::from_raw_parts(tokens.as_ptr().cast::<Token>(), tokens.len()) }
 }
 
-fn tokens_into_native(mut tokens: Vec<Token>) -> Vec<i32> {
+pub(crate) fn tokens_into_native(mut tokens: Vec<Token>) -> Vec<i32> {
     let (ptr, len, capacity) = (tokens.as_mut_ptr(), tokens.len(), tokens.capacity());
     std::mem::forget(tokens);
     // SAFETY: see above; the allocation was made for `capacity` elements of
@@ -1316,6 +1349,19 @@ const _: fn() = || {
     assert_send::<ChatSampler>();
     // `NativeBatchScratch` is *not thread-affine; serialise calls*.
     assert_send::<NativeBatchScratch>();
+    // VerifyWindow and MTP handles are *not thread-affine; serialise calls*.
+    assert_send::<VerifyCheckpoint>();
+    assert_send::<VerifyCheckpointPool>();
+    assert_send::<VerifyWindowLedger>();
+    assert_send::<MtpPrefixState>();
+    assert_send::<MtpScratch>();
+    assert_send::<MtpDrafter>();
+    assert_send::<VerifyFrameOutput>();
+    assert_send::<VerifyFrameMetadata>();
+    assert_send::<MtpDraftProposal>();
+    assert_send::<VerifyWindowError>();
+    assert_send::<MtpDraftError>();
+    assert_send::<MtpError>();
     // `ClefModel` owns one `llama_context`; *not thread-affine; serialise mutating calls*.
     assert_send::<ClefModel>();
     // The owner's thread model is immutable-after-construction (see `AsrModel`).

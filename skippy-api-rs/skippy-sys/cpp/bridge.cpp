@@ -105,6 +105,18 @@ template <> struct boundary_status<ExecutionStatus> {
     static constexpr auto allocation = ExecutionStatus::OutOfMemory;
     static constexpr auto internal = ExecutionStatus::InternalError;
 };
+template <> struct boundary_status<VerifyWindowStatus> {
+    static constexpr auto allocation = VerifyWindowStatus::OutOfMemory;
+    static constexpr auto internal = VerifyWindowStatus::InternalError;
+};
+template <> struct boundary_status<MtpDraftStatus> {
+    static constexpr auto allocation = MtpDraftStatus::OutOfMemory;
+    static constexpr auto internal = MtpDraftStatus::InternalError;
+};
+template <> struct boundary_status<MtpErrorCode> {
+    static constexpr auto allocation = MtpErrorCode::OutOfMemory;
+    static constexpr auto internal = MtpErrorCode::InternalError;
+};
 
 namespace {
 
@@ -168,6 +180,353 @@ std::span<const Token> as_tokens(rust::Slice<const std::int32_t> tokens,
                                  std::vector<Token>& scratch) {
     return detail::tokens_from_native(std::span<const std::int32_t>{tokens.data(), tokens.size()},
                                       scratch);
+}
+
+std::span<const std::byte> as_const_bytes(rust::Slice<const std::uint8_t> bytes) noexcept {
+    return bytes.empty() ? std::span<const std::byte>{}
+                         : std::as_bytes(std::span<const std::uint8_t>{bytes.data(), bytes.size()});
+}
+
+rust::Slice<const std::uint8_t> slice_from_bytes(std::span<const std::byte> bytes) noexcept {
+    if (bytes.empty()) return {};
+    return {reinterpret_cast<const std::uint8_t*>(bytes.data()), bytes.size()};
+}
+
+rust::Slice<const std::int32_t> slice_from_tokens(std::span<const Token> tokens) noexcept {
+    if (tokens.empty()) return {};
+    static_assert(sizeof(Token) == sizeof(std::int32_t) && alignof(Token) == alignof(std::int32_t));
+    return {reinterpret_cast<const std::int32_t*>(tokens.data()), tokens.size()};
+}
+
+rust::Slice<const float> slice_from_floats(std::span<const float> values) noexcept {
+    if (values.empty()) return {};
+    return {values.data(), values.size()};
+}
+
+// --- VerifyWindow & MtpDraft pure helpers ---
+
+constexpr VerifyWindowStatus to_status(skippy::VerifyWindowError error) noexcept {
+    switch (error) {
+    case skippy::VerifyWindowError::EmptyWindow: return VerifyWindowStatus::EmptyWindow;
+    case skippy::VerifyWindowError::PositionOverflow: return VerifyWindowStatus::PositionOverflow;
+    case skippy::VerifyWindowError::DepthExceeded: return VerifyWindowStatus::DepthExceeded;
+    case skippy::VerifyWindowError::CheckpointNotFound:
+        return VerifyWindowStatus::CheckpointNotFound;
+    case skippy::VerifyWindowError::TrimPastInPlaceAnchor:
+        return VerifyWindowStatus::TrimPastInPlaceAnchor;
+    case skippy::VerifyWindowError::MissingSnapshot: return VerifyWindowStatus::MissingSnapshot;
+    case skippy::VerifyWindowError::RollbackPastStart: return VerifyWindowStatus::RollbackPastStart;
+    }
+    return VerifyWindowStatus::InternalError;
+}
+
+constexpr const char* describe_verify_window_error(skippy::VerifyWindowError error) noexcept {
+    switch (error) {
+    case skippy::VerifyWindowError::EmptyWindow: return "verify window must be non-empty";
+    case skippy::VerifyWindowError::PositionOverflow: return "verify window position overflow";
+    case skippy::VerifyWindowError::DepthExceeded:
+        return "verify checkpoint pool or active limit exceeded";
+    case skippy::VerifyWindowError::CheckpointNotFound:
+        return "matching verify checkpoint was not found";
+    case skippy::VerifyWindowError::TrimPastInPlaceAnchor:
+        return "cannot trim past active in-place verify window anchor";
+    case skippy::VerifyWindowError::MissingSnapshot:
+        return "verify checkpoint requires a non-empty state snapshot";
+    case skippy::VerifyWindowError::RollbackPastStart:
+        return "verify checkpoint rollback target or state offset is out of range";
+    }
+    return "unknown verify window error";
+}
+
+template <typename Result>
+Result verify_window_failed(skippy::VerifyWindowError error,
+                            std::string_view message = {}) noexcept {
+    Result result{};
+    result.status = to_status(error);
+    const std::string_view text = message.empty() ? describe_verify_window_error(error) : message;
+    result.error = rust::String::lossy(text.data(), text.size());
+    return result;
+}
+
+constexpr VerifyWindowMode to_ffi_verify_mode(skippy::VerifyWindowMode mode) noexcept {
+    switch (mode) {
+    case skippy::VerifyWindowMode::InPlace: return VerifyWindowMode::InPlace;
+    case skippy::VerifyWindowMode::Checkpointed: return VerifyWindowMode::Checkpointed;
+    }
+    return VerifyWindowMode::Checkpointed;
+}
+
+constexpr VerifyWindowBoundsRecord
+to_ffi_verify_bounds(skippy::VerifyWindowBounds bounds) noexcept {
+    return VerifyWindowBoundsRecord{
+        .token_start = bounds.token_start().value(),
+        .token_count = bounds.token_count(),
+        .token_end = bounds.token_end().value(),
+    };
+}
+
+constexpr VerifyCheckpointMetaRecord
+to_ffi_checkpoint_meta(const skippy::VerifyCheckpoint& cp) noexcept {
+    const auto bounds = cp.bounds();
+    return VerifyCheckpointMetaRecord{
+        .valid = cp.valid(),
+        .has_bounds = bounds.has_value(),
+        .bounds = bounds.has_value() ? to_ffi_verify_bounds(*bounds) : VerifyWindowBoundsRecord{},
+        .state_offset = cp.state_offset(),
+        .state_capacity = cp.state_capacity(),
+        .has_activation_input = cp.has_activation_input(),
+    };
+}
+
+constexpr VerifyCheckpointMetaRecord
+to_ffi_slot_meta(const skippy::VerifyCheckpointSlot& slot) noexcept {
+    const auto bounds = slot.bounds();
+    return VerifyCheckpointMetaRecord{
+        .valid = slot.valid(),
+        .has_bounds = bounds.has_value(),
+        .bounds = bounds.has_value() ? to_ffi_verify_bounds(*bounds) : VerifyWindowBoundsRecord{},
+        .state_offset = slot.state_offset(),
+        .state_capacity = slot.state_capacity(),
+        .has_activation_input = slot.has_activation_input(),
+    };
+}
+
+template <typename Spec>
+std::expected<skippy::VerifyWindowBounds, skippy::VerifyWindowError>
+from_ffi_verify_bounds(const Spec& rec) noexcept {
+    const auto start = skippy::SessionPosition::make(rec.token_start);
+    if (!start) return std::unexpected(skippy::VerifyWindowError::PositionOverflow);
+    return skippy::VerifyWindowBounds::make(skippy::VerifyWindowSpec{
+        .token_start = *start,
+        .token_count = rec.token_count,
+    });
+}
+
+constexpr skippy::VerifyRollbackEligibility
+from_ffi_eligibility(const VerifyRollbackEligibilityRecord& rec) noexcept {
+    return skippy::VerifyRollbackEligibility{
+        .is_hybrid_iswa = rec.is_hybrid_iswa,
+        .arch_supports_rollback = rec.arch_supports_rollback,
+        .n_rs_seq = rec.n_rs_seq,
+    };
+}
+
+VerifyReplayRangeResult replay_range_of(const skippy::VerifyCheckpoint& cp,
+                                        std::int32_t target) noexcept {
+    const auto pos = skippy::SessionPosition::make(target);
+    if (!pos) {
+        return verify_window_failed<VerifyReplayRangeResult>(
+            skippy::VerifyWindowError::RollbackPastStart);
+    }
+    const auto replay = cp.replay_tokens(*pos);
+    if (!replay) {
+        return verify_window_failed<VerifyReplayRangeResult>(replay.error());
+    }
+    if (replay->empty()) {
+        return VerifyReplayRangeResult{
+            .status = VerifyWindowStatus::Ok, .offset = 0U, .len = 0U, .error = {}};
+    }
+    const auto all_tokens = cp.token_ids();
+    const auto offset = skippy::narrow<std::size_t>(replay->data() - all_tokens.data());
+    if (!offset || *offset > all_tokens.size() || replay->size() > all_tokens.size() - *offset) {
+        return verify_window_failed<VerifyReplayRangeResult>(
+            skippy::VerifyWindowError::CheckpointNotFound);
+    }
+    return VerifyReplayRangeResult{
+        .status = VerifyWindowStatus::Ok,
+        .offset = *offset,
+        .len = replay->size(),
+        .error = {},
+    };
+}
+
+constexpr MtpDraftStatus to_status(skippy::MtpDraftError error) noexcept {
+    switch (error) {
+    case skippy::MtpDraftError::Unavailable: return MtpDraftStatus::Unavailable;
+    case skippy::MtpDraftError::EmptyProposal: return MtpDraftStatus::EmptyProposal;
+    case skippy::MtpDraftError::DraftLimitExceeded: return MtpDraftStatus::DraftLimitExceeded;
+    case skippy::MtpDraftError::InvalidToken: return MtpDraftStatus::InvalidToken;
+    case skippy::MtpDraftError::InvalidDuration: return MtpDraftStatus::InvalidDuration;
+    case skippy::MtpDraftError::InvalidPosition: return MtpDraftStatus::InvalidPosition;
+    case skippy::MtpDraftError::PositionOverflow: return MtpDraftStatus::PositionOverflow;
+    case skippy::MtpDraftError::HiddenWidthMismatch: return MtpDraftStatus::HiddenWidthMismatch;
+    case skippy::MtpDraftError::EmptyHiddenRow: return MtpDraftStatus::EmptyHiddenRow;
+    case skippy::MtpDraftError::InvalidHiddenRowLength:
+        return MtpDraftStatus::InvalidHiddenRowLength;
+    case skippy::MtpDraftError::AnchorOutOfRange: return MtpDraftStatus::AnchorOutOfRange;
+    case skippy::MtpDraftError::InvalidDepthCount: return MtpDraftStatus::InvalidDepthCount;
+    case skippy::MtpDraftError::InvalidBatchCount: return MtpDraftStatus::InvalidBatchCount;
+    }
+    return MtpDraftStatus::InternalError;
+}
+
+constexpr const char* describe_mtp_draft_error(skippy::MtpDraftError error) noexcept {
+    switch (error) {
+    case skippy::MtpDraftError::Unavailable: return "MTP drafting is unavailable";
+    case skippy::MtpDraftError::EmptyProposal: return "MTP draft proposal must be non-empty";
+    case skippy::MtpDraftError::DraftLimitExceeded:
+        return "MTP draft proposal exceeds maximum draft token limit";
+    case skippy::MtpDraftError::InvalidToken: return "MTP token id must be non-negative";
+    case skippy::MtpDraftError::InvalidDuration:
+        return "MTP proposal duration must be non-negative";
+    case skippy::MtpDraftError::InvalidPosition: return "MTP session position must be valid";
+    case skippy::MtpDraftError::PositionOverflow: return "MTP session position overflow";
+    case skippy::MtpDraftError::HiddenWidthMismatch:
+        return "MTP hidden width must be positive and match target";
+    case skippy::MtpDraftError::EmptyHiddenRow: return "MTP hidden state row allocation failed";
+    case skippy::MtpDraftError::InvalidHiddenRowLength:
+        return "MTP hidden row length does not match hidden width";
+    case skippy::MtpDraftError::AnchorOutOfRange: return "MTP anchor row is out of range";
+    case skippy::MtpDraftError::InvalidDepthCount: return "MTP NextN head depth is invalid";
+    case skippy::MtpDraftError::InvalidBatchCount:
+        return "MTP batch count is invalid or mismatches token slice";
+    }
+    return "unknown MTP draft error";
+}
+
+template <typename Result>
+Result mtp_draft_failed(skippy::MtpDraftError error, std::string_view message = {}) noexcept {
+    Result result{};
+    result.status = to_status(error);
+    const std::string_view text = message.empty() ? describe_mtp_draft_error(error) : message;
+    result.error = rust::String::lossy(text.data(), text.size());
+    return result;
+}
+
+constexpr MtpChainingMode to_ffi_chaining_mode(skippy::MtpChainingMode mode) noexcept {
+    switch (mode) {
+    case skippy::MtpChainingMode::SingleHead: return MtpChainingMode::SingleHead;
+    case skippy::MtpChainingMode::ChainedAdvancing: return MtpChainingMode::ChainedAdvancing;
+    case skippy::MtpChainingMode::ChainedSamePosition: return MtpChainingMode::ChainedSamePosition;
+    }
+    return MtpChainingMode::SingleHead;
+}
+
+constexpr MtpSyncAction to_ffi_sync_action(skippy::MtpSyncAction action) noexcept {
+    switch (action) {
+    case skippy::MtpSyncAction::NoOp: return MtpSyncAction::NoOp;
+    case skippy::MtpSyncAction::PrimePendingHidden: return MtpSyncAction::PrimePendingHidden;
+    case skippy::MtpSyncAction::SyncSidecar: return MtpSyncAction::SyncSidecar;
+    }
+    return MtpSyncAction::NoOp;
+}
+
+constexpr MtpPendingDraftDisposition
+to_ffi_pending_disposition(skippy::MtpPendingDraftDisposition disp) noexcept {
+    switch (disp) {
+    case skippy::MtpPendingDraftDisposition::None: return MtpPendingDraftDisposition::None;
+    case skippy::MtpPendingDraftDisposition::PruneFullWindow:
+        return MtpPendingDraftDisposition::PruneFullWindow;
+    case skippy::MtpPendingDraftDisposition::KeepAcceptedFirstPruneTail:
+        return MtpPendingDraftDisposition::KeepAcceptedFirstPruneTail;
+    case skippy::MtpPendingDraftDisposition::PruneRejectedDraft:
+        return MtpPendingDraftDisposition::PruneRejectedDraft;
+    }
+    return MtpPendingDraftDisposition::None;
+}
+
+constexpr MtpProposeMode to_ffi_propose_mode(skippy::MtpProposeMode mode) noexcept {
+    switch (mode) {
+    case skippy::MtpProposeMode::Skip: return MtpProposeMode::Skip;
+    case skippy::MtpProposeMode::ChainedPrefixRows: return MtpProposeMode::ChainedPrefixRows;
+    case skippy::MtpProposeMode::SingleRowIterative: return MtpProposeMode::SingleRowIterative;
+    }
+    return MtpProposeMode::Skip;
+}
+
+constexpr MtpTrimDecision to_ffi_trim_decision(skippy::MtpTrimDecision decision) noexcept {
+    switch (decision) {
+    case skippy::MtpTrimDecision::ClearAll: return MtpTrimDecision::ClearAll;
+    case skippy::MtpTrimDecision::KeepPrefix: return MtpTrimDecision::KeepPrefix;
+    }
+    return MtpTrimDecision::ClearAll;
+}
+
+std::expected<skippy::MtpRuntimeCapabilities, skippy::MtpDraftError>
+from_ffi_mtp_capabilities(const MtpRuntimeCapabilitiesRecord& rec) noexcept {
+    const auto depth = skippy::MtpHeadDepth::make(rec.depth);
+    if (!depth) return std::unexpected(depth.error());
+
+    std::optional<skippy::MtpHiddenWidth> target_hidden;
+    if (rec.has_target_hidden_width) {
+        const auto w = skippy::MtpHiddenWidth::make(rec.target_hidden_width);
+        if (!w) return std::unexpected(w.error());
+        target_hidden = *w;
+    }
+    std::optional<skippy::MtpHiddenWidth> mtp_hidden;
+    if (rec.has_mtp_hidden_width) {
+        const auto w = skippy::MtpHiddenWidth::make(rec.mtp_hidden_width);
+        if (!w) return std::unexpected(w.error());
+        mtp_hidden = *w;
+    }
+    std::optional<skippy::MtpHiddenWidth> target_input;
+    if (rec.has_target_input_width) {
+        const auto w = skippy::MtpHiddenWidth::make(rec.target_input_width);
+        if (!w) return std::unexpected(w.error());
+        target_input = *w;
+    }
+    return skippy::MtpRuntimeCapabilities{
+        .has_mtp_context = rec.has_mtp_context,
+        .is_terminal_stage = rec.is_terminal_stage,
+        .depth = *depth,
+        .is_inkling_arch = rec.is_inkling_arch,
+        .ctx_other_matches_target = rec.ctx_other_matches_target,
+        .target_hidden_width = target_hidden,
+        .mtp_hidden_width = mtp_hidden,
+        .target_input_width = target_input,
+    };
+}
+
+std::expected<skippy::MtpPendingDraft, skippy::MtpDraftError>
+from_ffi_pending_draft(const MtpPendingDraftRecord& rec) noexcept {
+    const auto pos = skippy::SessionPosition::make(rec.pos);
+    if (!pos) return std::unexpected(skippy::MtpDraftError::InvalidPosition);
+    const auto end_pos = skippy::SessionPosition::make(rec.end_pos);
+    if (!end_pos) return std::unexpected(skippy::MtpDraftError::InvalidPosition);
+    return skippy::MtpPendingDraft::make(skippy::MtpPendingDraft::Spec{
+        .pos = *pos,
+        .token = skippy::Token{rec.token},
+        .end_pos = *end_pos,
+    });
+}
+
+constexpr MtpPendingDraftRecord
+to_ffi_pending_draft(const skippy::MtpPendingDraft& draft) noexcept {
+    return MtpPendingDraftRecord{
+        .pos = draft.pos().value(),
+        .token = std::to_underlying(draft.token()),
+        .end_pos = draft.end_pos().value(),
+    };
+}
+
+std::expected<skippy::MtpProposeSpec, skippy::MtpDraftError>
+from_ffi_propose_spec(const MtpProposePlanSpecRecord& rec) noexcept {
+    const auto caps = from_ffi_mtp_capabilities(rec.capabilities);
+    if (!caps) return std::unexpected(caps.error());
+    const auto resume_pos = skippy::SessionPosition::make(rec.resume_pos);
+    if (!resume_pos) return std::unexpected(skippy::MtpDraftError::InvalidPosition);
+    return skippy::MtpProposeSpec{
+        .capabilities = *caps,
+        .prefix_valid = rec.prefix_valid,
+        .has_pending_hidden = rec.has_pending_hidden,
+        .pending_hidden_size = rec.pending_hidden_size,
+        .predicted_token = skippy::Token{rec.predicted_token},
+        .max_draft_tokens = rec.max_draft_tokens,
+        .resume_pos = *resume_pos,
+    };
+}
+
+constexpr MtpProposePlanRecord to_ffi_propose_plan(const skippy::MtpProposePlan& plan) noexcept {
+    return MtpProposePlanRecord{
+        .mode = to_ffi_propose_mode(plan.mode()),
+        .chaining_mode = to_ffi_chaining_mode(plan.chaining_mode()),
+        .draft_limit = plan.draft_limit().tokens(),
+        .shares_target_memory = plan.shares_target_memory(),
+        .should_advance_pos = plan.should_advance_pos(),
+        .needs_trim_before_propose = plan.needs_trim_before_propose(),
+        .resume_pos = plan.resume_pos().value(),
+        .initial_proposal_end_pos = plan.initial_proposal_end_pos().value(),
+    };
 }
 
 constexpr NgramStatus to_status(skippy::NgramError error) noexcept {
@@ -1219,6 +1578,93 @@ from_ffi_stage_contract(bool has_contract, const StageExecutionContractRecord& r
     return out;
 }
 
+std::expected<skippy::ActivationIdentity, ConvertedExecutionFailure>
+from_ffi_identity(const std::array<std::uint8_t, 32>& bytes) {
+    const auto id = skippy::ActivationIdentity::from_bytes(std::span{bytes});
+    if (!id) {
+        return std::unexpected(ConvertedExecutionFailure{
+            .status = ExecutionStatus::FrameValidationFailed,
+            .plan_error = StagePlanRejectCode::InvalidActivationLayout,
+            .message = "invalid 32-byte activation identity",
+        });
+    }
+    return *id;
+}
+
+std::expected<skippy::ActivationBlockSpec, ConvertedExecutionFailure>
+from_ffi_block_spec(const ActivationBlockSpecRecord& rec) {
+    const auto spec =
+        skippy::ActivationBlockSpec::make(rec.ggml_type_id, rec.block_size, rec.type_bytes);
+    if (!spec) {
+        return std::unexpected(ConvertedExecutionFailure{
+            .status = ExecutionStatus::FrameValidationFailed,
+            .plan_error = StagePlanRejectCode::InvalidActivationLayout,
+            .message = "activation block_size and type_bytes must be positive",
+        });
+    }
+    return *spec;
+}
+
+std::expected<skippy::ActivationPartDescriptor, ConvertedExecutionFailure>
+from_ffi_part_desc(const ActivationPartDescRecord& rec) {
+    const auto identity = from_ffi_identity(rec.identity);
+    if (!identity) return std::unexpected(identity.error());
+    const auto block = from_ffi_block_spec(rec.block_spec);
+    if (!block) return std::unexpected(block.error());
+    const auto rank = skippy::ActivationPartRank::make(rec.rank);
+    if (!rank) {
+        return std::unexpected(ConvertedExecutionFailure{
+            .status = ExecutionStatus::FrameValidationFailed,
+            .plan_error = StagePlanRejectCode::InvalidActivationLayout,
+            .message = "activation part rank must be in [1, 4]",
+        });
+    }
+    const auto token_axis = skippy::TokenAxis::make(rec.token_axis, *rank);
+    if (!token_axis) {
+        return std::unexpected(ConvertedExecutionFailure{
+            .status = ExecutionStatus::FrameValidationFailed,
+            .plan_error = StagePlanRejectCode::InvalidTokenAxis,
+            .message = "activation part token axis must be in [0, rank)",
+        });
+    }
+    return skippy::ActivationPartDescriptor{
+        .identity = *identity,
+        .block_spec = *block,
+        .rank = *rank,
+        .token_axis = *token_axis,
+        .optional = rec.optional,
+        .dimensions = rec.dimensions,
+        .byte_strides = rec.byte_strides,
+        .payload_offset = rec.payload_offset,
+        .payload_bytes = rec.payload_bytes,
+    };
+}
+
+std::expected<skippy::ActivationFrameDescriptor, ConvertedExecutionFailure>
+from_ffi_frame_desc(const ActivationFrameDescRecord& rec) {
+    const auto frontier = from_ffi_identity(rec.frontier_identity);
+    if (!frontier) return std::unexpected(frontier.error());
+
+    std::vector<skippy::ActivationPartDescriptor> parts;
+    parts.reserve(rec.parts.size());
+    for (const ActivationPartDescRecord& part : rec.parts) {
+        auto parsed = from_ffi_part_desc(part);
+        if (!parsed) return std::unexpected(parsed.error());
+        parts.push_back(*parsed);
+    }
+    return skippy::ActivationFrameDescriptor::from_spec(skippy::ActivationFrameDescriptor::Spec{
+        .version = rec.version,
+        .producer_stage_index = rec.producer_stage_index,
+        .layer_start = rec.layer_start,
+        .layer_end = rec.layer_end,
+        .token_count = rec.token_count,
+        .sequence_count = rec.sequence_count,
+        .frontier_identity = *frontier,
+        .parts = std::move(parts),
+        .payload_bytes = rec.payload_bytes,
+    });
+}
+
 } // namespace
 
 // NOLINTBEGIN(bugprone-easily-swappable-parameters): cxx bridge signature fixed by skippy-sys/src/lib.rs
@@ -1265,6 +1711,971 @@ validate_stage_contract(const StageContractValidationInputsRecord& inputs,
     });
 }
 
+// --- VerifyCheckpointPool, VerifyWindowLedger & MtpPrefixState (pure skippy_core) ---
+
+VerifyCheckpointCreateResult new_verify_checkpoint() noexcept {
+    return guarded<VerifyCheckpointCreateResult>([] {
+        return VerifyCheckpointCreateResult{
+            .status = VerifyWindowStatus::Ok,
+            .checkpoint = std::make_unique<VerifyCheckpointHandle>(),
+            .error = {},
+        };
+    });
+}
+
+// NOLINTBEGIN(bugprone-easily-swappable-parameters): distinct caller slices fixed by cxx bridge signature
+VerifyWindowOpResult VerifyCheckpointHandle::record_inputs(
+    const VerifyCheckpointInputSpecRecord& spec, rust::Slice<const std::int32_t> token_ids,
+    rust::Slice<const std::uint8_t> desc_bytes, rust::Slice<const std::uint8_t> payload) noexcept {
+    // NOLINTEND(bugprone-easily-swappable-parameters)
+    return guarded<VerifyWindowOpResult>([&] {
+        const auto bounds = from_ffi_verify_bounds(spec);
+        if (!bounds) return verify_window_failed<VerifyWindowOpResult>(bounds.error());
+        const auto tok_span =
+            token_ids.empty() ? std::span<const Token>{} : as_tokens(token_ids, token_scratch_);
+        const skippy::VerifyActivationInput activation{
+            .present = spec.has_activation,
+            .desc_bytes = as_const_bytes(desc_bytes),
+            .payload = as_const_bytes(payload),
+        };
+        checkpoint_.record_inputs(*bounds, tok_span, activation);
+        return VerifyWindowOpResult{.status = VerifyWindowStatus::Ok, .error = {}};
+    });
+}
+
+VerifyWindowOpResult
+VerifyCheckpointHandle::assign_state(rust::Slice<const std::uint8_t> bytes) noexcept {
+    return guarded<VerifyWindowOpResult>([&] {
+        checkpoint_.assign_state(as_const_bytes(bytes));
+        return VerifyWindowOpResult{.status = VerifyWindowStatus::Ok, .error = {}};
+    });
+}
+
+VerifyWindowOpResult VerifyCheckpointHandle::set_state_offset(std::size_t offset) noexcept {
+    return guarded<VerifyWindowOpResult>([&] {
+        const auto res = checkpoint_.set_state_offset(offset);
+        if (!res) return verify_window_failed<VerifyWindowOpResult>(res.error());
+        return VerifyWindowOpResult{.status = VerifyWindowStatus::Ok, .error = {}};
+    });
+}
+
+// NOLINTNEXTLINE(skippy-bridge-barrier): delegates to noexcept reset_for_reuse; cannot throw
+void VerifyCheckpointHandle::reset_for_reuse() noexcept { checkpoint_.reset_for_reuse(); }
+
+// NOLINTNEXTLINE(skippy-bridge-barrier): noexcept POD metadata snapshot; cannot throw
+VerifyCheckpointMetaRecord VerifyCheckpointHandle::meta() const noexcept {
+    return to_ffi_checkpoint_meta(checkpoint_);
+}
+
+// NOLINTNEXTLINE(skippy-bridge-barrier): noexcept non-allocating span view; cannot throw
+rust::Slice<const std::uint8_t> VerifyCheckpointHandle::state() const noexcept {
+    return slice_from_bytes(checkpoint_.state());
+}
+
+// NOLINTNEXTLINE(skippy-bridge-barrier): noexcept non-allocating span view; cannot throw
+rust::Slice<const std::int32_t> VerifyCheckpointHandle::token_ids() const noexcept {
+    return slice_from_tokens(checkpoint_.token_ids());
+}
+
+// NOLINTNEXTLINE(skippy-bridge-barrier): noexcept non-allocating span view; cannot throw
+rust::Slice<const std::uint8_t> VerifyCheckpointHandle::input_desc_bytes() const noexcept {
+    return slice_from_bytes(checkpoint_.input_desc_bytes());
+}
+
+// NOLINTNEXTLINE(skippy-bridge-barrier): noexcept non-allocating span view; cannot throw
+rust::Slice<const std::uint8_t> VerifyCheckpointHandle::input_payload() const noexcept {
+    return slice_from_bytes(checkpoint_.input_payload());
+}
+
+VerifyReplayRangeResult
+VerifyCheckpointHandle::replay_token_range(std::int32_t target) const noexcept {
+    return guarded<VerifyReplayRangeResult>([&] { return replay_range_of(checkpoint_, target); });
+}
+
+VerifyCheckpointPoolCreateResult new_verify_checkpoint_pool() noexcept {
+    return guarded<VerifyCheckpointPoolCreateResult>([] {
+        return VerifyCheckpointPoolCreateResult{
+            .status = VerifyWindowStatus::Ok,
+            .pool = std::make_unique<VerifyCheckpointPoolHandle>(),
+            .error = {},
+        };
+    });
+}
+
+VerifyCheckpointPoolCreateResult
+new_verify_checkpoint_pool_with_limits(VerifyCheckpointPoolConfigRecord config) noexcept {
+    return guarded<VerifyCheckpointPoolCreateResult>([&] {
+        const auto limits =
+            skippy::VerifyCheckpointPoolLimits::make(skippy::VerifyCheckpointPoolConfig{
+                .max_active = config.max_active,
+                .max_pool_depth = config.max_pool_depth,
+            });
+        if (!limits) return verify_window_failed<VerifyCheckpointPoolCreateResult>(limits.error());
+        return VerifyCheckpointPoolCreateResult{
+            .status = VerifyWindowStatus::Ok,
+            .pool = std::make_unique<VerifyCheckpointPoolHandle>(*limits),
+            .error = {},
+        };
+    });
+}
+
+VerifyCheckpointCreateResult VerifyCheckpointPoolHandle::acquire() noexcept {
+    return guarded<VerifyCheckpointCreateResult>([&] {
+        return VerifyCheckpointCreateResult{
+            .status = VerifyWindowStatus::Ok,
+            .checkpoint = std::make_unique<VerifyCheckpointHandle>(pool_.acquire()),
+            .error = {},
+        };
+    });
+}
+
+VerifyWindowOpResult
+VerifyCheckpointPoolHandle::recycle(std::unique_ptr<VerifyCheckpointHandle> checkpoint) noexcept {
+    return guarded<VerifyWindowOpResult>([&] {
+        if (!checkpoint) {
+            return verify_window_failed<VerifyWindowOpResult>(
+                skippy::VerifyWindowError::EmptyWindow, "verify checkpoint handle is null");
+        }
+        pool_.recycle(checkpoint->release_owned());
+        return VerifyWindowOpResult{.status = VerifyWindowStatus::Ok, .error = {}};
+    });
+}
+
+VerifyWindowOpResult VerifyCheckpointPoolHandle::push_checkpoint(
+    std::unique_ptr<VerifyCheckpointHandle> checkpoint) noexcept {
+    return guarded<VerifyWindowOpResult>([&] {
+        if (!checkpoint) {
+            return verify_window_failed<VerifyWindowOpResult>(
+                skippy::VerifyWindowError::EmptyWindow, "verify checkpoint handle is null");
+        }
+        skippy::VerifyCheckpoint owned = checkpoint->release_owned();
+        auto slot = skippy::VerifyCheckpointSlot::make(std::move(owned));
+        if (!slot) {
+            return verify_window_failed<VerifyWindowOpResult>(slot.error());
+        }
+        const auto pushed = pool_.push(std::move(*slot));
+        if (!pushed) return verify_window_failed<VerifyWindowOpResult>(pushed.error());
+        return VerifyWindowOpResult{.status = VerifyWindowStatus::Ok, .error = {}};
+    });
+}
+
+// NOLINTBEGIN(bugprone-easily-swappable-parameters): distinct caller slices fixed by cxx bridge signature
+VerifyWindowOpResult VerifyCheckpointPoolHandle::record_parts(
+    const VerifyCheckpointRecordPartsSpecRecord& spec, rust::Slice<const std::int32_t> token_ids,
+    rust::Slice<const std::uint8_t> state, rust::Slice<const std::uint8_t> desc_bytes,
+    rust::Slice<const std::uint8_t> payload) noexcept {
+    // NOLINTEND(bugprone-easily-swappable-parameters)
+    return guarded<VerifyWindowOpResult>([&] {
+        const auto bounds = from_ffi_verify_bounds(spec);
+        if (!bounds) return verify_window_failed<VerifyWindowOpResult>(bounds.error());
+        skippy::VerifyCheckpoint cp = pool_.acquire();
+        const auto tok_span =
+            token_ids.empty() ? std::span<const Token>{} : as_tokens(token_ids, token_scratch_);
+        cp.record_inputs(*bounds, tok_span,
+                         skippy::VerifyActivationInput{
+                             .present = spec.has_activation,
+                             .desc_bytes = as_const_bytes(desc_bytes),
+                             .payload = as_const_bytes(payload),
+                         });
+        if (const auto off = cp.set_state_offset(spec.state_offset); !off) {
+            pool_.recycle(std::move(cp));
+            return verify_window_failed<VerifyWindowOpResult>(off.error());
+        }
+        cp.assign_state(as_const_bytes(state));
+        auto slot = skippy::VerifyCheckpointSlot::make(std::move(cp));
+        if (!slot) {
+            return verify_window_failed<VerifyWindowOpResult>(slot.error());
+        }
+        const auto pushed = pool_.push(std::move(*slot));
+        if (!pushed) return verify_window_failed<VerifyWindowOpResult>(pushed.error());
+        return VerifyWindowOpResult{.status = VerifyWindowStatus::Ok, .error = {}};
+    });
+}
+
+VerifyWindowOpResult
+VerifyCheckpointPoolHandle::retire_exact(VerifyWindowBoundsRecord bounds) noexcept {
+    return guarded<VerifyWindowOpResult>([&] {
+        const auto parsed = from_ffi_verify_bounds(bounds);
+        if (!parsed) return verify_window_failed<VerifyWindowOpResult>(parsed.error());
+        const auto res = pool_.retire_exact(*parsed);
+        if (!res) return verify_window_failed<VerifyWindowOpResult>(res.error());
+        return VerifyWindowOpResult{.status = VerifyWindowStatus::Ok, .error = {}};
+    });
+}
+
+VerifyFindSlotResult
+VerifyCheckpointPoolHandle::find_restore_index(std::int32_t target) const noexcept {
+    return guarded<VerifyFindSlotResult>([&] {
+        const auto pos = skippy::SessionPosition::make(target);
+        if (!pos) {
+            return verify_window_failed<VerifyFindSlotResult>(
+                skippy::VerifyWindowError::RollbackPastStart);
+        }
+        const auto found = pool_.find_restore(*pos);
+        if (!found) {
+            return VerifyFindSlotResult{
+                .status = VerifyWindowStatus::Ok,
+                .found = false,
+                .index = 0U,
+                .meta = VerifyCheckpointMetaRecord{},
+                .error = {},
+            };
+        }
+        const auto slots = pool_.active_slots();
+        const skippy::VerifyCheckpointSlot* const ptr = &found->get();
+        const auto idx = skippy::narrow<std::size_t>(ptr - slots.data());
+        if (!idx || *idx >= slots.size()) {
+            return verify_window_failed<VerifyFindSlotResult>(
+                skippy::VerifyWindowError::CheckpointNotFound);
+        }
+        return VerifyFindSlotResult{
+            .status = VerifyWindowStatus::Ok,
+            .found = true,
+            .index = *idx,
+            .meta = to_ffi_slot_meta(*ptr),
+            .error = {},
+        };
+    });
+}
+
+// NOLINTBEGIN(skippy-bridge-barrier): noexcept bounds-checked metadata and non-allocating span views; cannot throw
+VerifyCheckpointMetaRecord VerifyCheckpointPoolHandle::slot_meta(std::size_t index) const noexcept {
+    const auto slots = pool_.active_slots();
+    if (index >= slots.size()) return VerifyCheckpointMetaRecord{};
+    return to_ffi_slot_meta(slots[index]);
+}
+
+rust::Slice<const std::uint8_t>
+VerifyCheckpointPoolHandle::slot_state(std::size_t index) const noexcept {
+    const auto slots = pool_.active_slots();
+    if (index >= slots.size()) return {};
+    return slice_from_bytes(slots[index].state());
+}
+
+rust::Slice<const std::int32_t>
+VerifyCheckpointPoolHandle::slot_token_ids(std::size_t index) const noexcept {
+    const auto slots = pool_.active_slots();
+    if (index >= slots.size()) return {};
+    return slice_from_tokens(slots[index].token_ids());
+}
+
+rust::Slice<const std::uint8_t>
+VerifyCheckpointPoolHandle::slot_input_desc_bytes(std::size_t index) const noexcept {
+    const auto slots = pool_.active_slots();
+    if (index >= slots.size()) return {};
+    return slice_from_bytes(slots[index].input_desc_bytes());
+}
+
+rust::Slice<const std::uint8_t>
+VerifyCheckpointPoolHandle::slot_input_payload(std::size_t index) const noexcept {
+    const auto slots = pool_.active_slots();
+    if (index >= slots.size()) return {};
+    return slice_from_bytes(slots[index].input_payload());
+}
+// NOLINTEND(skippy-bridge-barrier)
+
+VerifyReplayRangeResult
+VerifyCheckpointPoolHandle::slot_replay_token_range(std::size_t index,
+                                                    std::int32_t target) const noexcept {
+    return guarded<VerifyReplayRangeResult>([&] {
+        const auto slots = pool_.active_slots();
+        if (index >= slots.size()) {
+            return verify_window_failed<VerifyReplayRangeResult>(
+                skippy::VerifyWindowError::CheckpointNotFound);
+        }
+        return replay_range_of(slots[index].checkpoint(), target);
+    });
+}
+
+// NOLINTNEXTLINE(skippy-bridge-barrier): delegates to noexcept clear; cannot throw
+void VerifyCheckpointPoolHandle::clear() noexcept { pool_.clear(); }
+
+// NOLINTNEXTLINE(skippy-bridge-barrier): noexcept scalar getter; cannot throw
+std::size_t VerifyCheckpointPoolHandle::active_count() const noexcept {
+    return pool_.active_count();
+}
+
+// NOLINTNEXTLINE(skippy-bridge-barrier): noexcept scalar getter; cannot throw
+std::size_t VerifyCheckpointPoolHandle::pooled_count() const noexcept {
+    return pool_.pooled_count();
+}
+
+// NOLINTNEXTLINE(skippy-bridge-barrier): noexcept scalar getter; cannot throw
+std::size_t VerifyCheckpointPoolHandle::active_limit() const noexcept {
+    return pool_.active_limit();
+}
+
+// NOLINTNEXTLINE(skippy-bridge-barrier): noexcept scalar getter; cannot throw
+std::size_t VerifyCheckpointPoolHandle::pool_depth_limit() const noexcept {
+    return pool_.pool_depth_limit();
+}
+
+VerifyWindowLedgerCreateResult new_verify_window_ledger() noexcept {
+    return guarded<VerifyWindowLedgerCreateResult>([] {
+        return VerifyWindowLedgerCreateResult{
+            .status = VerifyWindowStatus::Ok,
+            .ledger = std::make_unique<VerifyWindowLedgerHandle>(),
+            .error = {},
+        };
+    });
+}
+
+VerifyWindowPlanResult
+VerifyWindowLedgerHandle::begin_window(const VerifyBeginWindowSpecRecord& spec) noexcept {
+    return guarded<VerifyWindowPlanResult>([&] {
+        const auto pos = skippy::SessionPosition::make(spec.current_pos);
+        if (!pos) {
+            return verify_window_failed<VerifyWindowPlanResult>(
+                skippy::VerifyWindowError::PositionOverflow);
+        }
+        const auto bounds = from_ffi_verify_bounds(spec.bounds);
+        if (!bounds) return verify_window_failed<VerifyWindowPlanResult>(bounds.error());
+        const auto plan =
+            tracker_.begin_window(*pos, *bounds, from_ffi_eligibility(spec.eligibility));
+        if (!plan) return verify_window_failed<VerifyWindowPlanResult>(plan.error());
+        return VerifyWindowPlanResult{
+            .status = VerifyWindowStatus::Ok,
+            .plan =
+                VerifyWindowPlanRecord{
+                    .mode = to_ffi_verify_mode(plan->mode),
+                    .has_settle_window = plan->settle_inplace_window.has_value(),
+                    .settle_window = plan->settle_inplace_window.has_value()
+                                         ? to_ffi_verify_bounds(*plan->settle_inplace_window)
+                                         : VerifyWindowBoundsRecord{},
+                },
+            .error = {},
+        };
+    });
+}
+
+VerifyCheckpointCreateResult VerifyWindowLedgerHandle::acquire_checkpoint() noexcept {
+    return guarded<VerifyCheckpointCreateResult>([&] {
+        return VerifyCheckpointCreateResult{
+            .status = VerifyWindowStatus::Ok,
+            .checkpoint = std::make_unique<VerifyCheckpointHandle>(tracker_.acquire_checkpoint()),
+            .error = {},
+        };
+    });
+}
+
+VerifyWindowOpResult VerifyWindowLedgerHandle::recycle_checkpoint(
+    std::unique_ptr<VerifyCheckpointHandle> checkpoint) noexcept {
+    return guarded<VerifyWindowOpResult>([&] {
+        if (!checkpoint) {
+            return verify_window_failed<VerifyWindowOpResult>(
+                skippy::VerifyWindowError::EmptyWindow, "verify checkpoint handle is null");
+        }
+        tracker_.recycle_checkpoint(checkpoint->release_owned());
+        return VerifyWindowOpResult{.status = VerifyWindowStatus::Ok, .error = {}};
+    });
+}
+
+// NOLINTBEGIN(bugprone-easily-swappable-parameters): distinct caller slices fixed by cxx bridge signature
+VerifyWindowOpResult VerifyWindowLedgerHandle::record_inplace(
+    const VerifyCheckpointInputSpecRecord& spec, rust::Slice<const std::int32_t> token_ids,
+    rust::Slice<const std::uint8_t> desc_bytes, rust::Slice<const std::uint8_t> payload) noexcept {
+    // NOLINTEND(bugprone-easily-swappable-parameters)
+    return guarded<VerifyWindowOpResult>([&] {
+        const auto bounds = from_ffi_verify_bounds(spec);
+        if (!bounds) return verify_window_failed<VerifyWindowOpResult>(bounds.error());
+        const auto tok_span =
+            token_ids.empty() ? std::span<const Token>{} : as_tokens(token_ids, token_scratch_);
+        tracker_.record_inplace(*bounds, tok_span,
+                                skippy::VerifyActivationInput{
+                                    .present = spec.has_activation,
+                                    .desc_bytes = as_const_bytes(desc_bytes),
+                                    .payload = as_const_bytes(payload),
+                                });
+        return VerifyWindowOpResult{.status = VerifyWindowStatus::Ok, .error = {}};
+    });
+}
+
+VerifyBoolResult
+VerifyWindowLedgerHandle::should_settle_inplace(std::int32_t current_pos) const noexcept {
+    return guarded<VerifyBoolResult>([&] {
+        const auto pos = skippy::SessionPosition::make(current_pos);
+        if (!pos) {
+            return verify_window_failed<VerifyBoolResult>(
+                skippy::VerifyWindowError::PositionOverflow);
+        }
+        return VerifyBoolResult{
+            .status = VerifyWindowStatus::Ok,
+            .value = tracker_.should_settle_inplace(*pos),
+            .error = {},
+        };
+    });
+}
+
+VerifyWindowOpResult VerifyWindowLedgerHandle::settle_inplace_to_checkpoint(
+    std::unique_ptr<VerifyCheckpointHandle> settled) noexcept {
+    return guarded<VerifyWindowOpResult>([&] {
+        if (!settled) {
+            return verify_window_failed<VerifyWindowOpResult>(
+                skippy::VerifyWindowError::EmptyWindow, "verify checkpoint handle is null");
+        }
+        const auto res = tracker_.settle_inplace_to_checkpoint(settled->release_owned());
+        if (!res) return verify_window_failed<VerifyWindowOpResult>(res.error());
+        return VerifyWindowOpResult{.status = VerifyWindowStatus::Ok, .error = {}};
+    });
+}
+
+VerifyWindowOpResult VerifyWindowLedgerHandle::settle_inplace_with_state(
+    rust::Slice<const std::uint8_t> state) noexcept {
+    return guarded<VerifyWindowOpResult>([&] {
+        skippy::VerifyCheckpoint settled = tracker_.acquire_checkpoint();
+        settled.assign_state(as_const_bytes(state));
+        const auto res = tracker_.settle_inplace_to_checkpoint(std::move(settled));
+        if (!res) return verify_window_failed<VerifyWindowOpResult>(res.error());
+        return VerifyWindowOpResult{.status = VerifyWindowStatus::Ok, .error = {}};
+    });
+}
+
+VerifyWindowOpResult VerifyWindowLedgerHandle::push_checkpoint(
+    std::unique_ptr<VerifyCheckpointHandle> checkpoint) noexcept {
+    return guarded<VerifyWindowOpResult>([&] {
+        if (!checkpoint) {
+            return verify_window_failed<VerifyWindowOpResult>(
+                skippy::VerifyWindowError::EmptyWindow, "verify checkpoint handle is null");
+        }
+        const auto res = tracker_.push_checkpoint(checkpoint->release_owned());
+        if (!res) return verify_window_failed<VerifyWindowOpResult>(res.error());
+        return VerifyWindowOpResult{.status = VerifyWindowStatus::Ok, .error = {}};
+    });
+}
+
+// NOLINTBEGIN(bugprone-easily-swappable-parameters): distinct caller slices fixed by cxx bridge signature
+VerifyWindowOpResult VerifyWindowLedgerHandle::push_checkpoint_parts(
+    const VerifyCheckpointRecordPartsSpecRecord& spec, rust::Slice<const std::int32_t> token_ids,
+    rust::Slice<const std::uint8_t> state, rust::Slice<const std::uint8_t> desc_bytes,
+    rust::Slice<const std::uint8_t> payload) noexcept {
+    // NOLINTEND(bugprone-easily-swappable-parameters)
+    return guarded<VerifyWindowOpResult>([&] {
+        const auto bounds = from_ffi_verify_bounds(spec);
+        if (!bounds) return verify_window_failed<VerifyWindowOpResult>(bounds.error());
+        skippy::VerifyCheckpoint cp = tracker_.acquire_checkpoint();
+        const auto tok_span =
+            token_ids.empty() ? std::span<const Token>{} : as_tokens(token_ids, token_scratch_);
+        cp.record_inputs(*bounds, tok_span,
+                         skippy::VerifyActivationInput{
+                             .present = spec.has_activation,
+                             .desc_bytes = as_const_bytes(desc_bytes),
+                             .payload = as_const_bytes(payload),
+                         });
+        if (const auto off = cp.set_state_offset(spec.state_offset); !off) {
+            tracker_.recycle_checkpoint(std::move(cp));
+            return verify_window_failed<VerifyWindowOpResult>(off.error());
+        }
+        cp.assign_state(as_const_bytes(state));
+        const auto res = tracker_.push_checkpoint(std::move(cp));
+        if (!res) return verify_window_failed<VerifyWindowOpResult>(res.error());
+        return VerifyWindowOpResult{.status = VerifyWindowStatus::Ok, .error = {}};
+    });
+}
+
+VerifyWindowOpResult
+VerifyWindowLedgerHandle::can_trim_to(VerifyTrimRequestRecord request) const noexcept {
+    return guarded<VerifyWindowOpResult>([&] {
+        const auto current_pos = skippy::SessionPosition::make(request.current_pos);
+        const auto target = skippy::SessionPosition::make(request.target);
+        if (!current_pos || !target) {
+            return verify_window_failed<VerifyWindowOpResult>(
+                skippy::VerifyWindowError::PositionOverflow);
+        }
+        const auto res = tracker_.can_trim_to(skippy::VerifyTrimRequest{
+            .current_pos = *current_pos,
+            .target = *target,
+        });
+        if (!res) return verify_window_failed<VerifyWindowOpResult>(res.error());
+        return VerifyWindowOpResult{.status = VerifyWindowStatus::Ok, .error = {}};
+    });
+}
+
+VerifyWindowOpResult VerifyWindowLedgerHandle::resolve_trim(std::int32_t current_pos) noexcept {
+    return guarded<VerifyWindowOpResult>([&] {
+        const auto pos = skippy::SessionPosition::make(current_pos);
+        if (!pos) {
+            return verify_window_failed<VerifyWindowOpResult>(
+                skippy::VerifyWindowError::PositionOverflow);
+        }
+        tracker_.resolve_trim(*pos);
+        return VerifyWindowOpResult{.status = VerifyWindowStatus::Ok, .error = {}};
+    });
+}
+
+VerifyRestoreLookupResult
+VerifyWindowLedgerHandle::find_restore_checkpoint(std::int32_t target) const noexcept {
+    return guarded<VerifyRestoreLookupResult>([&] {
+        const auto pos = skippy::SessionPosition::make(target);
+        if (!pos) {
+            return verify_window_failed<VerifyRestoreLookupResult>(
+                skippy::VerifyWindowError::RollbackPastStart);
+        }
+        const auto found = tracker_.find_restore_checkpoint(*pos);
+        if (!found) {
+            return VerifyRestoreLookupResult{
+                .status = VerifyWindowStatus::Ok,
+                .found = false,
+                .meta = VerifyCheckpointMetaRecord{},
+                .error = {},
+            };
+        }
+        return VerifyRestoreLookupResult{
+            .status = VerifyWindowStatus::Ok,
+            .found = true,
+            .meta = to_ffi_checkpoint_meta(found->get()),
+            .error = {},
+        };
+    });
+}
+
+// NOLINTBEGIN(skippy-bridge-barrier): noexcept non-allocating lookup views; cannot throw
+rust::Slice<const std::uint8_t>
+VerifyWindowLedgerHandle::restore_state(std::int32_t target) const noexcept {
+    const auto pos = skippy::SessionPosition::make(target);
+    if (!pos) return {};
+    const auto found = tracker_.find_restore_checkpoint(*pos);
+    return found.has_value() ? slice_from_bytes(found->get().state())
+                             : rust::Slice<const std::uint8_t>{};
+}
+
+rust::Slice<const std::int32_t>
+VerifyWindowLedgerHandle::restore_token_ids(std::int32_t target) const noexcept {
+    const auto pos = skippy::SessionPosition::make(target);
+    if (!pos) return {};
+    const auto found = tracker_.find_restore_checkpoint(*pos);
+    return found.has_value() ? slice_from_tokens(found->get().token_ids())
+                             : rust::Slice<const std::int32_t>{};
+}
+
+rust::Slice<const std::uint8_t>
+VerifyWindowLedgerHandle::restore_input_desc_bytes(std::int32_t target) const noexcept {
+    const auto pos = skippy::SessionPosition::make(target);
+    if (!pos) return {};
+    const auto found = tracker_.find_restore_checkpoint(*pos);
+    return found.has_value() ? slice_from_bytes(found->get().input_desc_bytes())
+                             : rust::Slice<const std::uint8_t>{};
+}
+
+rust::Slice<const std::uint8_t>
+VerifyWindowLedgerHandle::restore_input_payload(std::int32_t target) const noexcept {
+    const auto pos = skippy::SessionPosition::make(target);
+    if (!pos) return {};
+    const auto found = tracker_.find_restore_checkpoint(*pos);
+    return found.has_value() ? slice_from_bytes(found->get().input_payload())
+                             : rust::Slice<const std::uint8_t>{};
+}
+// NOLINTEND(skippy-bridge-barrier)
+
+VerifyReplayRangeResult
+VerifyWindowLedgerHandle::restore_replay_token_range(std::int32_t target) const noexcept {
+    return guarded<VerifyReplayRangeResult>([&] {
+        const auto pos = skippy::SessionPosition::make(target);
+        if (!pos) {
+            return verify_window_failed<VerifyReplayRangeResult>(
+                skippy::VerifyWindowError::RollbackPastStart);
+        }
+        const auto found = tracker_.find_restore_checkpoint(*pos);
+        if (!found) {
+            return verify_window_failed<VerifyReplayRangeResult>(
+                skippy::VerifyWindowError::CheckpointNotFound);
+        }
+        return replay_range_of(found->get(), target);
+    });
+}
+
+VerifyWindowOpResult
+VerifyWindowLedgerHandle::retire_exact(const VerifyRetireEligibilitySpecRecord& spec) noexcept {
+    return guarded<VerifyWindowOpResult>([&] {
+        const auto bounds = from_ffi_verify_bounds(spec.bounds);
+        if (!bounds) return verify_window_failed<VerifyWindowOpResult>(bounds.error());
+        const auto res = tracker_.retire_exact(*bounds, from_ffi_eligibility(spec.eligibility));
+        if (!res) return verify_window_failed<VerifyWindowOpResult>(res.error());
+        return VerifyWindowOpResult{.status = VerifyWindowStatus::Ok, .error = {}};
+    });
+}
+
+// NOLINTNEXTLINE(skippy-bridge-barrier): delegates to noexcept clear; cannot throw
+void VerifyWindowLedgerHandle::clear() noexcept { tracker_.clear(); }
+
+// NOLINTNEXTLINE(skippy-bridge-barrier): noexcept POD counter getter; cannot throw
+SessionVerifyRollbackCounts VerifyWindowLedgerHandle::counters() const noexcept {
+    const auto counts = tracker_.counters();
+    return SessionVerifyRollbackCounts{
+        .in_place = counts.in_place,
+        .checkpointed = counts.checkpointed,
+    };
+}
+
+// NOLINTNEXTLINE(skippy-bridge-barrier): noexcept scalar getter; cannot throw
+std::size_t VerifyWindowLedgerHandle::active_checkpoint_count() const noexcept {
+    return tracker_.active_checkpoint_count();
+}
+
+// NOLINTNEXTLINE(skippy-bridge-barrier): noexcept scalar getter; cannot throw
+std::size_t VerifyWindowLedgerHandle::pooled_checkpoint_count() const noexcept {
+    return tracker_.pooled_checkpoint_count();
+}
+
+// NOLINTNEXTLINE(skippy-bridge-barrier): noexcept scalar getter; cannot throw
+bool VerifyWindowLedgerHandle::has_inplace_window() const noexcept {
+    return tracker_.has_inplace_window();
+}
+
+// NOLINTNEXTLINE(skippy-bridge-barrier): noexcept POD metadata snapshot; cannot throw
+VerifyCheckpointMetaRecord VerifyWindowLedgerHandle::inplace_meta() const noexcept {
+    return to_ffi_checkpoint_meta(tracker_.inplace_window());
+}
+
+// NOLINTNEXTLINE(skippy-bridge-barrier): noexcept non-allocating span view; cannot throw
+rust::Slice<const std::uint8_t> VerifyWindowLedgerHandle::inplace_state() const noexcept {
+    return slice_from_bytes(tracker_.inplace_window().state());
+}
+
+// NOLINTNEXTLINE(skippy-bridge-barrier): noexcept non-allocating span view; cannot throw
+rust::Slice<const std::int32_t> VerifyWindowLedgerHandle::inplace_token_ids() const noexcept {
+    return slice_from_tokens(tracker_.inplace_window().token_ids());
+}
+
+// NOLINTBEGIN(skippy-bridge-barrier): noexcept non-allocating span views; cannot throw
+rust::Slice<const std::uint8_t>
+VerifyWindowLedgerHandle::inplace_input_desc_bytes() const noexcept {
+    return slice_from_bytes(tracker_.inplace_window().input_desc_bytes());
+}
+
+rust::Slice<const std::uint8_t> VerifyWindowLedgerHandle::inplace_input_payload() const noexcept {
+    return slice_from_bytes(tracker_.inplace_window().input_payload());
+}
+// NOLINTEND(skippy-bridge-barrier)
+
+VerifyReplayRangeResult
+VerifyWindowLedgerHandle::inplace_replay_token_range(std::int32_t target) const noexcept {
+    return guarded<VerifyReplayRangeResult>(
+        [&] { return replay_range_of(tracker_.inplace_window(), target); });
+}
+
+MtpPrefixStateCreateResult new_mtp_prefix_state(MtpPrefixStateInitRecord init) noexcept {
+    return guarded<MtpPrefixStateCreateResult>([&] {
+        const auto width = skippy::MtpHiddenWidth::make(init.hidden_width);
+        if (!width) return mtp_draft_failed<MtpPrefixStateCreateResult>(width.error());
+        const auto pos = skippy::SessionPosition::make(init.initial_pos);
+        if (!pos) {
+            return mtp_draft_failed<MtpPrefixStateCreateResult>(
+                skippy::MtpDraftError::InvalidPosition);
+        }
+        auto state = skippy::MtpPrefixState::make(*width, *pos);
+        if (!state) return mtp_draft_failed<MtpPrefixStateCreateResult>(state.error());
+        return MtpPrefixStateCreateResult{
+            .status = MtpDraftStatus::Ok,
+            .state = std::make_unique<MtpPrefixStateHandle>(std::move(*state)),
+            .error = {},
+        };
+    });
+}
+
+// NOLINTNEXTLINE(skippy-bridge-barrier): noexcept scalar getter; cannot throw
+std::int32_t MtpPrefixStateHandle::hidden_width() const noexcept {
+    return state_.hidden_width().as_i32();
+}
+
+// NOLINTNEXTLINE(skippy-bridge-barrier): noexcept scalar getter; cannot throw
+std::int32_t MtpPrefixStateHandle::next_pos() const noexcept { return state_.next_pos().value(); }
+
+// NOLINTNEXTLINE(skippy-bridge-barrier): noexcept scalar getter; cannot throw
+bool MtpPrefixStateHandle::prefix_valid() const noexcept { return state_.prefix_valid(); }
+
+// NOLINTNEXTLINE(skippy-bridge-barrier): noexcept scalar getter; cannot throw
+bool MtpPrefixStateHandle::has_pending_hidden() const noexcept {
+    return state_.has_pending_hidden();
+}
+
+// NOLINTNEXTLINE(skippy-bridge-barrier): noexcept scalar getter; cannot throw
+bool MtpPrefixStateHandle::has_pending_draft() const noexcept {
+    return state_.pending_draft().has_value();
+}
+
+// NOLINTNEXTLINE(skippy-bridge-barrier): noexcept POD metadata snapshot; cannot throw
+MtpPendingDraftRecord MtpPrefixStateHandle::pending_draft() const noexcept {
+    const auto draft = state_.pending_draft();
+    return draft.has_value() ? to_ffi_pending_draft(*draft) : MtpPendingDraftRecord{};
+}
+
+// NOLINTNEXTLINE(skippy-bridge-barrier): noexcept scalar getter; cannot throw
+std::int32_t MtpPrefixStateHandle::recent_hidden_start() const noexcept {
+    return state_.recent_hidden_start().value();
+}
+
+// NOLINTNEXTLINE(skippy-bridge-barrier): noexcept scalar getter; cannot throw
+std::size_t MtpPrefixStateHandle::recent_hidden_rows() const noexcept {
+    return state_.recent_hidden_rows();
+}
+
+// NOLINTNEXTLINE(skippy-bridge-barrier): noexcept non-allocating span view; cannot throw
+rust::Slice<const float> MtpPrefixStateHandle::pending_hidden() const noexcept {
+    return slice_from_floats(state_.pending_hidden());
+}
+
+// NOLINTNEXTLINE(skippy-bridge-barrier): noexcept non-allocating span view; cannot throw
+rust::Slice<const float> MtpPrefixStateHandle::seed_hidden() const noexcept {
+    return slice_from_floats(state_.seed_hidden());
+}
+
+MtpBoolResult MtpPrefixStateHandle::has_recent_hidden_at(std::int32_t pos) const noexcept {
+    return guarded<MtpBoolResult>([&] {
+        const auto parsed = skippy::SessionPosition::make(pos);
+        if (!parsed) {
+            return mtp_draft_failed<MtpBoolResult>(skippy::MtpDraftError::InvalidPosition);
+        }
+        return MtpBoolResult{
+            .status = MtpDraftStatus::Ok,
+            .value = state_.recent_hidden_at(*parsed).has_value(),
+            .error = {},
+        };
+    });
+}
+
+// NOLINTNEXTLINE(skippy-bridge-barrier): noexcept non-allocating lookup view; cannot throw
+rust::Slice<const float> MtpPrefixStateHandle::recent_hidden_at(std::int32_t pos) const noexcept {
+    const auto parsed = skippy::SessionPosition::make(pos);
+    if (!parsed) return {};
+    const auto row = state_.recent_hidden_at(*parsed);
+    return row.has_value() ? slice_from_floats(*row) : rust::Slice<const float>{};
+}
+
+MtpOpResult MtpPrefixStateHandle::clear(std::int32_t session_pos) noexcept {
+    return guarded<MtpOpResult>([&] {
+        const auto pos = skippy::SessionPosition::make(session_pos);
+        if (!pos) return mtp_draft_failed<MtpOpResult>(skippy::MtpDraftError::InvalidPosition);
+        state_.clear(*pos);
+        return MtpOpResult{.status = MtpDraftStatus::Ok, .error = {}};
+    });
+}
+
+MtpOpResult MtpPrefixStateHandle::set_pending_hidden(rust::Slice<const float> row) noexcept {
+    return guarded<MtpOpResult>([&] {
+        const std::span<const float> view =
+            row.empty() ? std::span<const float>{} : std::span<const float>{row.data(), row.size()};
+        const auto res = state_.set_pending_hidden(view);
+        if (!res) return mtp_draft_failed<MtpOpResult>(res.error());
+        return MtpOpResult{.status = MtpDraftStatus::Ok, .error = {}};
+    });
+}
+
+// NOLINTBEGIN(bugprone-easily-swappable-parameters): signed token_start and unsigned token_count fixed by cxx bridge signature
+MtpIndexResult
+MtpPrefixStateHandle::begin_remember_recent_hidden(std::int32_t token_start,
+                                                   std::size_t token_count) noexcept {
+    // NOLINTEND(bugprone-easily-swappable-parameters)
+    return guarded<MtpIndexResult>([&] {
+        const auto pos = skippy::SessionPosition::make(token_start);
+        if (!pos) {
+            return mtp_draft_failed<MtpIndexResult>(skippy::MtpDraftError::InvalidPosition);
+        }
+        const auto res = state_.begin_remember_recent_hidden(*pos, token_count);
+        if (!res) return mtp_draft_failed<MtpIndexResult>(res.error());
+        return MtpIndexResult{.status = MtpDraftStatus::Ok, .index = *res, .error = {}};
+    });
+}
+
+MtpOpResult MtpPrefixStateHandle::append_recent_hidden_row(rust::Slice<const float> row) noexcept {
+    return guarded<MtpOpResult>([&] {
+        const std::span<const float> view =
+            row.empty() ? std::span<const float>{} : std::span<const float>{row.data(), row.size()};
+        const auto res = state_.append_recent_hidden_row(view);
+        if (!res) return mtp_draft_failed<MtpOpResult>(res.error());
+        return MtpOpResult{.status = MtpDraftStatus::Ok, .error = {}};
+    });
+}
+
+// NOLINTNEXTLINE(skippy-bridge-barrier): delegates to noexcept abort helper; cannot throw
+void MtpPrefixStateHandle::abort_remember_recent_hidden() noexcept {
+    state_.abort_remember_recent_hidden();
+}
+
+MtpOpResult MtpPrefixStateHandle::record_pending_draft(MtpPendingDraftRecord draft) noexcept {
+    return guarded<MtpOpResult>([&] {
+        const auto parsed = from_ffi_pending_draft(draft);
+        if (!parsed) return mtp_draft_failed<MtpOpResult>(parsed.error());
+        state_.record_pending_draft(*parsed);
+        return MtpOpResult{.status = MtpDraftStatus::Ok, .error = {}};
+    });
+}
+
+// NOLINTNEXTLINE(skippy-bridge-barrier): delegates to noexcept clear; cannot throw
+void MtpPrefixStateHandle::clear_pending_draft() noexcept { state_.clear_pending_draft(); }
+
+MtpTrimResult MtpPrefixStateHandle::apply_trim(MtpApplyTrimSpecRecord spec) noexcept {
+    return guarded<MtpTrimResult>([&] {
+        const auto target = skippy::SessionPosition::make(spec.target);
+        if (!target) {
+            return mtp_draft_failed<MtpTrimResult>(skippy::MtpDraftError::InvalidPosition);
+        }
+        const auto decision =
+            state_.apply_trim(*target, spec.single_head, spec.shares_target_memory);
+        return MtpTrimResult{
+            .status = MtpDraftStatus::Ok,
+            .decision = to_ffi_trim_decision(decision),
+            .error = {},
+        };
+    });
+}
+
+MtpOpResult MtpPrefixStateHandle::complete_prime_sync(std::int32_t next_pos) noexcept {
+    return guarded<MtpOpResult>([&] {
+        const auto pos = skippy::SessionPosition::make(next_pos);
+        if (!pos) return mtp_draft_failed<MtpOpResult>(skippy::MtpDraftError::InvalidPosition);
+        state_.complete_prime_sync(*pos);
+        return MtpOpResult{.status = MtpDraftStatus::Ok, .error = {}};
+    });
+}
+
+MtpOpResult MtpPrefixStateHandle::complete_sync(std::int32_t next_pos,
+                                                bool mark_prefix_valid) noexcept {
+    return guarded<MtpOpResult>([&] {
+        const auto pos = skippy::SessionPosition::make(next_pos);
+        if (!pos) return mtp_draft_failed<MtpOpResult>(skippy::MtpDraftError::InvalidPosition);
+        state_.complete_sync(*pos, mark_prefix_valid);
+        return MtpOpResult{.status = MtpDraftStatus::Ok, .error = {}};
+    });
+}
+
+// NOLINTNEXTLINE(skippy-bridge-barrier): delegates to noexcept flag setter; cannot throw
+void MtpPrefixStateHandle::invalidate_prefix() noexcept { state_.invalidate_prefix(); }
+
+MtpSyncPlanResult plan_mtp_sync(const MtpSyncPlanSpecRecord& spec,
+                                rust::Slice<const std::int32_t> token_ids) noexcept {
+    return guarded<MtpSyncPlanResult>([&] {
+        const auto caps = from_ffi_mtp_capabilities(spec.capabilities);
+        if (!caps) return mtp_draft_failed<MtpSyncPlanResult>(caps.error());
+        const auto token_start = skippy::SessionPosition::make(spec.token_start);
+        const auto next_pos = skippy::SessionPosition::make(spec.next_pos);
+        if (!token_start || !next_pos) {
+            return mtp_draft_failed<MtpSyncPlanResult>(skippy::MtpDraftError::InvalidPosition);
+        }
+        std::optional<skippy::MtpPendingDraft> pending_draft;
+        if (spec.has_pending_draft) {
+            const auto parsed = from_ffi_pending_draft(spec.pending_draft);
+            if (!parsed) return mtp_draft_failed<MtpSyncPlanResult>(parsed.error());
+            pending_draft = *parsed;
+        }
+        std::vector<Token> token_scratch;
+        const std::span<const Token> tok_span =
+            token_ids.empty() ? std::span<const Token>{} : as_tokens(token_ids, token_scratch);
+        const auto plan = skippy::MtpSyncPlan::make(skippy::MtpSyncSpec{
+            .capabilities = *caps,
+            .token_start = *token_start,
+            .token_ids = tok_span,
+            .has_input_embeddings = spec.has_input_embeddings,
+            .token_count = spec.token_count,
+            .prefix_valid = spec.prefix_valid,
+            .has_pending_hidden = spec.has_pending_hidden,
+            .next_pos = *next_pos,
+            .pending_draft = pending_draft,
+        });
+        if (!plan) return mtp_draft_failed<MtpSyncPlanResult>(plan.error());
+
+        MtpSyncPlanRecord rec{};
+        rec.action = to_ffi_sync_action(plan->action());
+        rec.chaining_mode = to_ffi_chaining_mode(plan->chaining_mode());
+        rec.pending_disposition = to_ffi_pending_disposition(plan->pending_disposition());
+        rec.should_prune_memory = plan->should_prune_memory();
+        rec.prune_from_pos = plan->prune_from_pos().value();
+        rec.reprime_prefix = plan->reprime_prefix();
+        rec.should_decode_sidecar = plan->should_decode_sidecar();
+        rec.sync_depth_count = plan->sync_depth_count();
+        rec.decode_start_pos = plan->decode_start_pos().value();
+        rec.result_next_pos = plan->result_next_pos().value();
+        rec.capture_last_row = plan->capture_last_row();
+        const auto rows = plan->decode_rows();
+        rec.decode_rows.reserve(rows.size());
+        std::ranges::transform(rows, std::back_inserter(rec.decode_rows),
+                               [](const skippy::MtpSyncDecodeRow& row) {
+                                   return MtpSyncDecodeRowRecord{
+                                       .src_index = row.src_index,
+                                       .pos = row.pos.value(),
+                                       .uses_pending_hidden = row.uses_pending_hidden,
+                                       .target_hidden_row = row.target_hidden_row,
+                                       .request_logits = row.request_logits,
+                                   };
+                               });
+        return MtpSyncPlanResult{
+            .status = MtpDraftStatus::Ok,
+            .plan = std::move(rec),
+            .error = {},
+        };
+    });
+}
+
+MtpProposePlanResult plan_mtp_propose(const MtpProposePlanSpecRecord& spec) noexcept {
+    return guarded<MtpProposePlanResult>([&] {
+        const auto native_spec = from_ffi_propose_spec(spec);
+        if (!native_spec) return mtp_draft_failed<MtpProposePlanResult>(native_spec.error());
+        const auto plan = skippy::MtpProposePlan::make(*native_spec);
+        if (!plan) return mtp_draft_failed<MtpProposePlanResult>(plan.error());
+        return MtpProposePlanResult{
+            .status = MtpDraftStatus::Ok,
+            .plan = to_ffi_propose_plan(*plan),
+            .error = {},
+        };
+    });
+}
+
+MtpProposePlanResult
+plan_mtp_propose_after_row(const MtpProposeAfterRowPlanSpecRecord& spec) noexcept {
+    return guarded<MtpProposePlanResult>([&] {
+        const auto base = from_ffi_propose_spec(spec.base);
+        if (!base) return mtp_draft_failed<MtpProposePlanResult>(base.error());
+        const auto token_start = skippy::SessionPosition::make(spec.token_start);
+        const auto verified_end = skippy::SessionPosition::make(spec.verified_end);
+        if (!token_start || !verified_end) {
+            return mtp_draft_failed<MtpProposePlanResult>(skippy::MtpDraftError::InvalidPosition);
+        }
+        const auto plan = skippy::MtpProposePlan::make_after_row(skippy::MtpProposeAfterRowSpec{
+            .base = *base,
+            .token_start = *token_start,
+            .anchor_row = spec.anchor_row,
+            .verified_end = *verified_end,
+        });
+        if (!plan) return mtp_draft_failed<MtpProposePlanResult>(plan.error());
+        return MtpProposePlanResult{
+            .status = MtpDraftStatus::Ok,
+            .plan = to_ffi_propose_plan(*plan),
+            .error = {},
+        };
+    });
+}
+
+// NOLINTBEGIN(skippy-bridge-barrier): returns bounded slice offset without throwing on bad allocs
+MtpSliceRangeResult find_mtp_input_embedding_range(const ActivationFrameDescRecord& desc,
+                                                   rust::Slice<const std::uint8_t> payload,
+                                                   std::size_t expected_token_count) noexcept {
+    try {
+        const auto parsed = from_ffi_frame_desc(desc);
+        if (!parsed) return MtpSliceRangeResult{.found = false, .offset = 0U, .len = 0U};
+        const std::span<const std::byte> payload_bytes = as_const_bytes(payload);
+        const auto found =
+            skippy::find_mtp_input_embedding_slice(*parsed, payload_bytes, expected_token_count);
+        if (!found) return MtpSliceRangeResult{.found = false, .offset = 0U, .len = 0U};
+        const auto delta = skippy::narrow<std::size_t>(found->data() - payload_bytes.data());
+        if (!delta || *delta > payload_bytes.size() ||
+            found->size() > payload_bytes.size() - *delta) {
+            return MtpSliceRangeResult{.found = false, .offset = 0U, .len = 0U};
+        }
+        return MtpSliceRangeResult{
+            .found = true,
+            .offset = *delta,
+            .len = found->size(),
+        };
+    } catch (...) {
+        return MtpSliceRangeResult{.found = false, .offset = 0U, .len = 0U};
+    }
+}
+// NOLINTEND(skippy-bridge-barrier)
+
+// NOLINTNEXTLINE(skippy-bridge-barrier): constexpr byte array copy; cannot throw
+std::array<std::uint8_t, 32> mtp_input_embedding_identity() noexcept {
+    return skippy::kMtpInputEmbeddingIdentityBytes;
+}
+
 } // namespace skippy::ffi
 
 #if defined(SKIPPY_SYS_CORE_ONLY)
@@ -1280,6 +2691,20 @@ namespace {
 
 constexpr const char* kCoreOnly = "skippy-sys was built without llama.cpp headers "
                                   "(SKIPPY_SYS_CORE_ONLY): the llama backend is unavailable";
+
+template <typename Result> Result state_core_only() noexcept {
+    Result result{};
+    result.status = StateStatus::Unsupported;
+    result.error = rust::String::lossy(kCoreOnly);
+    return result;
+}
+
+template <typename Result> Result mtp_native_core_only() noexcept {
+    Result result{};
+    result.status = MtpErrorCode::Unsupported;
+    result.error = rust::String::lossy(kCoreOnly);
+    return result;
+}
 
 } // namespace
 
@@ -1345,6 +2770,37 @@ ReadoutResult Bridge::staged_readout(StagedSession& /*session*/,
 
 std::int32_t Bridge::staged_batch_width(const StagedSession& /*session*/) const noexcept {
     return 0;
+}
+
+BorrowedStateOpResult
+Bridge::staged_verify_tokens(StagedSession& /*session*/, rust::Slice<const std::int32_t> /*tokens*/,
+                             rust::Vec<std::int32_t>& /*predicted_out*/) noexcept {
+    return guarded<BorrowedStateOpResult>([] { return state_core_only<BorrowedStateOpResult>(); });
+}
+
+VerifyFrameResult Bridge::staged_verify_tokens_frame_sampled(
+    StagedSession& /*session*/, rust::Slice<const std::int32_t> /*tokens*/,
+    const VerifyFrameRequestRecord& /*request*/, rust::Slice<const std::uint8_t> /*input_payload*/,
+    rust::Vec<std::int32_t>& /*predicted_out*/,
+    rust::Vec<std::uint8_t>& /*output_payload_out*/) noexcept {
+    return guarded<VerifyFrameResult>([] { return state_core_only<VerifyFrameResult>(); });
+}
+
+BorrowedStateOpResult Bridge::staged_trim_session(StagedSession& /*session*/,
+                                                  std::int32_t /*target*/) noexcept {
+    return guarded<BorrowedStateOpResult>([] { return state_core_only<BorrowedStateOpResult>(); });
+}
+
+BorrowedStateOpResult
+Bridge::staged_retire_verify_checkpoint(StagedSession& /*session*/,
+                                        VerifyRetireSpecRecord /*spec*/) noexcept {
+    return guarded<BorrowedStateOpResult>([] { return state_core_only<BorrowedStateOpResult>(); });
+}
+
+StagedVerifyRollbackCountsResult
+Bridge::staged_verify_rollback_counts(const StagedSession& /*session*/) const noexcept {
+    return guarded<StagedVerifyRollbackCountsResult>(
+        [] { return state_core_only<StagedVerifyRollbackCountsResult>(); });
 }
 
 ChainResult Bridge::open_chain(rust::Str /*path*/,
@@ -1807,13 +3263,6 @@ TokenLogprobsResult compute_context_token_logprobs(const BorrowedLlamaModel* /*m
 
 // --- Context Memory Queries, State & KV Pages ---
 
-template <typename Result> Result state_core_only() noexcept {
-    Result result{};
-    result.status = StateStatus::Unsupported;
-    result.error = rust::String::lossy(kCoreOnly);
-    return result;
-}
-
 BorrowedMemoryCapabilitiesResult
 borrowed_context_memory_cache_capabilities(const BorrowedLlamaContext* /*ctx*/) noexcept {
     return guarded<BorrowedMemoryCapabilitiesResult>(
@@ -2179,6 +3628,96 @@ BorrowedStateBytesResult ResidentPrefixCacheHandle::export_resident_recurrent_st
     return guarded<BorrowedStateBytesResult>(
         [] { return state_core_only<BorrowedStateBytesResult>(); });
 }
+
+// --- VerifyWindow & MTP Native (SKIPPY_SYS_CORE_ONLY) ---
+
+BorrowedStateOpResult borrowed_trim_sequence(BorrowedLlamaContext* /*ctx*/,
+                                             BorrowedTrimSequenceSpecRecord /*spec*/) noexcept {
+    return guarded<BorrowedStateOpResult>([] { return state_core_only<BorrowedStateOpResult>(); });
+}
+
+struct MtpScratchHandle::Impl {};
+
+MtpScratchHandle::MtpScratchHandle() = default;
+MtpScratchHandle::~MtpScratchHandle() = default;
+
+// NOLINTNEXTLINE(skippy-bridge-barrier): no-op in SKIPPY_SYS_CORE_ONLY; cannot throw
+void MtpScratchHandle::clear() noexcept {}
+
+MtpScratchCreateResult new_mtp_scratch() noexcept {
+    return guarded<MtpScratchCreateResult>(
+        [] { return mtp_native_core_only<MtpScratchCreateResult>(); });
+}
+
+MtpCapabilitiesResult inspect_mtp_capabilities(BorrowedMtpTargetHandles /*handles*/) noexcept {
+    return guarded<MtpCapabilitiesResult>(
+        [] { return mtp_native_core_only<MtpCapabilitiesResult>(); });
+}
+
+MtpNativeOpResult configure_nextn_embeddings(BorrowedLlamaContext* /*ctx*/, bool /*enabled*/,
+                                             MtpNextnMaskMode /*mask_mode*/) noexcept {
+    return guarded<MtpNativeOpResult>([] { return mtp_native_core_only<MtpNativeOpResult>(); });
+}
+
+MtpNativeBoolResult
+configure_nextn_device_transfer(BorrowedMtpDeviceTransferConfig /*config*/) noexcept {
+    return guarded<MtpNativeBoolResult>([] { return mtp_native_core_only<MtpNativeBoolResult>(); });
+}
+
+MtpNativeOpResult read_nextn_embeddings_rows(BorrowedLlamaContext* /*ctx*/,
+                                             MtpNextnRowSliceRecord /*slice*/,
+                                             rust::Slice<float> /*out*/) noexcept {
+    return guarded<MtpNativeOpResult>([] { return mtp_native_core_only<MtpNativeOpResult>(); });
+}
+
+MtpNativeOpResult write_nextn_embeddings_rows(BorrowedLlamaContext* /*ctx*/,
+                                              MtpNextnRowSliceRecord /*slice*/,
+                                              rust::Slice<const float> /*data*/) noexcept {
+    return guarded<MtpNativeOpResult>([] { return mtp_native_core_only<MtpNativeOpResult>(); });
+}
+
+MtpNativeTokenResult greedy_sample_context(const BorrowedLlamaModel* /*model*/,
+                                           BorrowedLlamaContext* /*ctx*/,
+                                           std::int32_t /*row_index*/) noexcept {
+    return guarded<MtpNativeTokenResult>(
+        [] { return mtp_native_core_only<MtpNativeTokenResult>(); });
+}
+
+MtpNativeOpResult clear_mtp_state(BorrowedMtpTargetHandles /*handles*/,
+                                  std::int32_t /*session_pos*/,
+                                  MtpPrefixStateHandle& /*state*/) noexcept {
+    return guarded<MtpNativeOpResult>([] { return mtp_native_core_only<MtpNativeOpResult>(); });
+}
+
+MtpNativeOpResult trim_mtp_state(BorrowedMtpTargetHandles /*handles*/, std::int32_t /*token_count*/,
+                                 MtpPrefixStateHandle& /*state*/) noexcept {
+    return guarded<MtpNativeOpResult>([] { return mtp_native_core_only<MtpNativeOpResult>(); });
+}
+
+MtpNativeOpResult sync_mtp_target_inputs(BorrowedMtpTargetHandles /*handles*/,
+                                         MtpSyncInputSpecRecord /*input_spec*/,
+                                         rust::Slice<const std::int32_t> /*token_ids*/,
+                                         rust::Slice<const float> /*input_embeddings*/,
+                                         MtpPrefixStateHandle& /*state*/,
+                                         MtpScratchHandle& /*scratch*/) noexcept {
+    return guarded<MtpNativeOpResult>([] { return mtp_native_core_only<MtpNativeOpResult>(); });
+}
+
+MtpNativeDraftResult propose_mtp_next_draft(BorrowedMtpTargetHandles /*handles*/,
+                                            MtpProposeRequestRecord /*request*/,
+                                            MtpPrefixStateHandle& /*state*/,
+                                            MtpScratchHandle& /*scratch*/) noexcept {
+    return guarded<MtpNativeDraftResult>(
+        [] { return mtp_native_core_only<MtpNativeDraftResult>(); });
+}
+
+MtpNativeDraftResult propose_mtp_after_row(BorrowedMtpTargetHandles /*handles*/,
+                                           MtpProposeAfterRowRequestRecord /*request*/,
+                                           MtpPrefixStateHandle& /*state*/,
+                                           MtpScratchHandle& /*scratch*/) noexcept {
+    return guarded<MtpNativeDraftResult>(
+        [] { return mtp_native_core_only<MtpNativeDraftResult>(); });
+}
 } // namespace skippy::ffi
 
 #else // !SKIPPY_SYS_CORE_ONLY
@@ -2193,8 +3732,10 @@ BorrowedStateBytesResult ResidentPrefixCacheHandle::export_resident_recurrent_st
 #include "llama/backend.h"
 #include "llama/causal_readout.h"
 #include "llama/model_inventory.h"
+#include "llama/mtp.h"
 #include "llama/stage_planner.h"
 #include "llama/system_one.h"
+#include "llama/verify_window.h"
 #include "llama/vocab.h"
 #include "llama/workloads.h"
 #include "rerank.h"
@@ -4510,11 +6051,6 @@ constexpr llama_kv_page_desc from_ffi_kv_page_desc(const BorrowedKvPageDesc& src
     };
 }
 
-std::span<const std::byte> as_const_bytes(rust::Slice<const std::uint8_t> bytes) noexcept {
-    return bytes.empty() ? std::span<const std::byte>{}
-                         : std::as_bytes(std::span<const std::uint8_t>{bytes.data(), bytes.size()});
-}
-
 std::span<std::byte> as_writable_bytes(rust::Slice<std::uint8_t> bytes) noexcept {
     return bytes.empty()
                ? std::span<std::byte>{}
@@ -5243,33 +6779,6 @@ from_ffi_step_kind(SingleStepKind kind) {
     });
 }
 
-std::expected<skippy::ActivationIdentity, ConvertedExecutionFailure>
-from_ffi_identity(const std::array<std::uint8_t, 32>& bytes) {
-    const auto id = skippy::ActivationIdentity::from_bytes(std::span{bytes});
-    if (!id) {
-        return std::unexpected(ConvertedExecutionFailure{
-            .status = ExecutionStatus::FrameValidationFailed,
-            .plan_error = StagePlanRejectCode::InvalidActivationLayout,
-            .message = "invalid 32-byte activation identity",
-        });
-    }
-    return *id;
-}
-
-std::expected<skippy::ActivationBlockSpec, ConvertedExecutionFailure>
-from_ffi_block_spec(const ActivationBlockSpecRecord& rec) {
-    const auto spec =
-        skippy::ActivationBlockSpec::make(rec.ggml_type_id, rec.block_size, rec.type_bytes);
-    if (!spec) {
-        return std::unexpected(ConvertedExecutionFailure{
-            .status = ExecutionStatus::FrameValidationFailed,
-            .plan_error = StagePlanRejectCode::InvalidActivationLayout,
-            .message = "activation block_size and type_bytes must be positive",
-        });
-    }
-    return *spec;
-}
-
 std::expected<skippy::ActivationPartSpec, ConvertedExecutionFailure>
 from_ffi_part_spec(const ActivationPartSpecRecord& rec) {
     const auto identity = from_ffi_identity(rec.identity);
@@ -5323,66 +6832,6 @@ from_ffi_boundary(const ActivationBoundaryRecord& rec) {
         });
     }
     return *built;
-}
-
-std::expected<skippy::ActivationPartDescriptor, ConvertedExecutionFailure>
-from_ffi_part_desc(const ActivationPartDescRecord& rec) {
-    const auto identity = from_ffi_identity(rec.identity);
-    if (!identity) return std::unexpected(identity.error());
-    const auto block = from_ffi_block_spec(rec.block_spec);
-    if (!block) return std::unexpected(block.error());
-    const auto rank = skippy::ActivationPartRank::make(rec.rank);
-    if (!rank) {
-        return std::unexpected(ConvertedExecutionFailure{
-            .status = ExecutionStatus::FrameValidationFailed,
-            .plan_error = StagePlanRejectCode::InvalidActivationLayout,
-            .message = "activation part rank must be in [1, 4]",
-        });
-    }
-    const auto token_axis = skippy::TokenAxis::make(rec.token_axis, *rank);
-    if (!token_axis) {
-        return std::unexpected(ConvertedExecutionFailure{
-            .status = ExecutionStatus::FrameValidationFailed,
-            .plan_error = StagePlanRejectCode::InvalidTokenAxis,
-            .message = "activation part token axis must be in [0, rank)",
-        });
-    }
-    return skippy::ActivationPartDescriptor{
-        .identity = *identity,
-        .block_spec = *block,
-        .rank = *rank,
-        .token_axis = *token_axis,
-        .optional = rec.optional,
-        .dimensions = rec.dimensions,
-        .byte_strides = rec.byte_strides,
-        .payload_offset = rec.payload_offset,
-        .payload_bytes = rec.payload_bytes,
-    };
-}
-
-std::expected<skippy::ActivationFrameDescriptor, ConvertedExecutionFailure>
-from_ffi_frame_desc(const ActivationFrameDescRecord& rec) {
-    const auto frontier = from_ffi_identity(rec.frontier_identity);
-    if (!frontier) return std::unexpected(frontier.error());
-
-    std::vector<skippy::ActivationPartDescriptor> parts;
-    parts.reserve(rec.parts.size());
-    for (const ActivationPartDescRecord& part : rec.parts) {
-        auto parsed = from_ffi_part_desc(part);
-        if (!parsed) return std::unexpected(parsed.error());
-        parts.push_back(*parsed);
-    }
-    return skippy::ActivationFrameDescriptor::from_spec(skippy::ActivationFrameDescriptor::Spec{
-        .version = rec.version,
-        .producer_stage_index = rec.producer_stage_index,
-        .layer_start = rec.layer_start,
-        .layer_end = rec.layer_end,
-        .token_count = rec.token_count,
-        .sequence_count = rec.sequence_count,
-        .frontier_identity = *frontier,
-        .parts = std::move(parts),
-        .payload_bytes = rec.payload_bytes,
-    });
 }
 
 std::expected<skippy::ActivationResolvedPart, ConvertedExecutionFailure>
@@ -6437,6 +7886,654 @@ copy_batched_export_tensor(const BorrowedGgmlTensor* source_tensor,
                 };
             });
         return out;
+    });
+}
+
+namespace {
+
+constexpr MtpErrorCode to_status(skippy::llama::MtpErrorCode code) noexcept {
+    switch (code) {
+    case skippy::llama::MtpErrorCode::InvalidArgument: return MtpErrorCode::InvalidArgument;
+    case skippy::llama::MtpErrorCode::HiddenWidthMismatch: return MtpErrorCode::HiddenWidthMismatch;
+    case skippy::llama::MtpErrorCode::HiddenStateUnavailable:
+        return MtpErrorCode::HiddenStateUnavailable;
+    case skippy::llama::MtpErrorCode::DecodeFailed: return MtpErrorCode::DecodeFailed;
+    case skippy::llama::MtpErrorCode::SamplingFailed: return MtpErrorCode::SamplingFailed;
+    case skippy::llama::MtpErrorCode::OutOfMemory: return MtpErrorCode::OutOfMemory;
+    }
+    return MtpErrorCode::InternalError;
+}
+
+template <typename Result>
+Result mtp_native_failed(const skippy::llama::MtpFailure& failure) noexcept {
+    Result result{};
+    result.status = to_status(failure.code);
+    result.error = failure.message.empty() ? rust::String{} : rust::String::lossy(failure.message);
+    return result;
+}
+
+template <typename Result>
+Result mtp_native_failed(MtpErrorCode code, std::string_view message) noexcept {
+    Result result{};
+    result.status = code;
+    result.error =
+        message.empty() ? rust::String{} : rust::String::lossy(message.data(), message.size());
+    return result;
+}
+
+constexpr skippy::llama::MtpTargetHandles
+from_ffi_mtp_handles(BorrowedMtpTargetHandles handles) noexcept {
+    return skippy::llama::MtpTargetHandles{
+        .target_ctx = handles.target_ctx,
+        .mtp_ctx = handles.mtp_ctx,
+        .sequence_id = skippy::SequenceId{handles.sequence_id},
+        .is_terminal_stage = handles.is_terminal_stage,
+    };
+}
+
+constexpr skippy::llama::MtpNextnMaskMode from_ffi_nextn_mask_mode(MtpNextnMaskMode mode) noexcept {
+    switch (mode) {
+    case MtpNextnMaskMode::Unmasked: return skippy::llama::MtpNextnMaskMode::Unmasked;
+    case MtpNextnMaskMode::MaskedOnly: return skippy::llama::MtpNextnMaskMode::MaskedOnly;
+    }
+    return skippy::llama::MtpNextnMaskMode::Unmasked;
+}
+
+constexpr MtpRuntimeCapabilitiesRecord
+to_ffi_mtp_capabilities(const skippy::MtpRuntimeCapabilities& caps) noexcept {
+    return MtpRuntimeCapabilitiesRecord{
+        .has_mtp_context = caps.has_mtp_context,
+        .is_terminal_stage = caps.is_terminal_stage,
+        .depth = caps.depth.count(),
+        .is_inkling_arch = caps.is_inkling_arch,
+        .ctx_other_matches_target = caps.ctx_other_matches_target,
+        .has_target_hidden_width = caps.target_hidden_width.has_value(),
+        .target_hidden_width =
+            caps.target_hidden_width.has_value() ? caps.target_hidden_width->as_i32() : 0,
+        .has_mtp_hidden_width = caps.mtp_hidden_width.has_value(),
+        .mtp_hidden_width = caps.mtp_hidden_width.has_value() ? caps.mtp_hidden_width->as_i32() : 0,
+        .has_target_input_width = caps.target_input_width.has_value(),
+        .target_input_width =
+            caps.target_input_width.has_value() ? caps.target_input_width->as_i32() : 0,
+    };
+}
+
+MtpDraftProposalRecord to_ffi_mtp_proposal(const skippy::MtpDraftProposal& proposal) noexcept {
+    MtpDraftProposalRecord rec{
+        .version = proposal.version(),
+        .available = proposal.available(),
+        .token_count = proposal.token_count(),
+        .token_ids = {},
+        .proposal_compute_us = proposal.proposal_compute_us(),
+    };
+    const std::span<const Token> tokens = proposal.tokens();
+    std::ranges::transform(tokens, rec.token_ids.begin(),
+                           [](Token token) { return std::to_underlying(token); });
+    return rec;
+}
+
+MtpDraftProposalRecord to_ffi_native_mtp_draft(const skippy_native_mtp_draft& draft) noexcept {
+    const auto raw_count = skippy::narrow<std::size_t>(draft.token_count);
+    const std::size_t bounded =
+        raw_count.has_value()
+            ? std::min<std::size_t>(*raw_count, SKIPPY_NATIVE_MTP_MAX_DRAFT_TOKENS)
+            : 0U;
+    MtpDraftProposalRecord rec{
+        .version = draft.version,
+        .available = draft.available,
+        .token_count = bounded,
+        .token_ids = {},
+        .proposal_compute_us = draft.proposal_compute_us,
+    };
+    const auto ids = std::span<const llama_token>{draft.token_ids}.first(bounded);
+    std::ranges::transform(ids, rec.token_ids.begin(),
+                           [](llama_token token) { return static_cast<std::int32_t>(token); });
+    return rec;
+}
+
+std::expected<skippy_sampling_config, skippy::llama::StateFailure>
+to_c_sampling_config(const skippy::SamplingPolicy& policy) {
+    const auto sampler_count = skippy::narrow<std::uint32_t>(policy.samplers.size());
+    if (!sampler_count || *sampler_count > SKIPPY_MAX_SAMPLERS) {
+        return std::unexpected(skippy::llama::StateFailure{
+            .code = skippy::llama::StateErrorCode::InvalidArgument,
+            .message = "sampler chain exceeds SKIPPY_MAX_SAMPLERS",
+        });
+    }
+    const auto breaker_count = skippy::narrow<std::uint32_t>(policy.dry_sequence_breakers.size());
+    if (!breaker_count || *breaker_count > SKIPPY_MAX_DRY_SEQUENCE_BREAKERS) {
+        return std::unexpected(skippy::llama::StateFailure{
+            .code = skippy::llama::StateErrorCode::InvalidArgument,
+            .message = "DRY sequence breakers exceed SKIPPY_MAX_DRY_SEQUENCE_BREAKERS",
+        });
+    }
+    const auto bias_count = skippy::narrow<std::uint32_t>(policy.logit_bias.size());
+    if (!bias_count || *bias_count > SKIPPY_MAX_LOGIT_BIAS) {
+        return std::unexpected(skippy::llama::StateFailure{
+            .code = skippy::llama::StateErrorCode::InvalidArgument,
+            .message = "logit biases exceed SKIPPY_MAX_LOGIT_BIAS",
+        });
+    }
+    const bool breaker_too_long =
+        std::ranges::any_of(policy.dry_sequence_breakers, [](const std::string& breaker) {
+            return breaker.size() > SKIPPY_MAX_DRY_SEQUENCE_BREAKER_BYTES;
+        });
+    if (breaker_too_long) {
+        return std::unexpected(skippy::llama::StateFailure{
+            .code = skippy::llama::StateErrorCode::InvalidArgument,
+            .message = "DRY sequence breaker exceeds 16-byte ABI limit",
+        });
+    }
+
+    skippy_sampling_config cfg{};
+    cfg.version = 1;
+    // NOLINTBEGIN(bugprone-signed-bitwise): C ABI flag macros in skippy/sampling.h shift signed literals
+    cfg.flags = (policy.flags.enabled ? SKIPPY_SAMPLING_FLAG_ENABLED : 0U) |
+                (policy.flags.ignore_eos ? SKIPPY_SAMPLING_FLAG_IGNORE_EOS : 0U) |
+                (policy.flags.record_logprobs ? SKIPPY_SAMPLING_FLAG_LOGPROBS : 0U) |
+                (policy.flags.indexed_draw ? SKIPPY_SAMPLING_FLAG_INDEXED_DRAW : 0U);
+    // NOLINTEND(bugprone-signed-bitwise)
+    cfg.seed = policy.seed;
+    cfg.top_k = policy.top_k;
+    cfg.penalty_last_n = policy.penalty_last_n;
+    cfg.temperature = policy.temperature;
+    cfg.top_p = policy.top_p;
+    cfg.presence_penalty = policy.presence_penalty;
+    cfg.frequency_penalty = policy.frequency_penalty;
+    cfg.repeat_penalty = policy.repeat_penalty;
+    cfg.logit_bias_count = *bias_count;
+    cfg.min_p = policy.min_p;
+    cfg.typical_p = policy.typical_p;
+    cfg.top_nsigma = policy.top_nsigma;
+    cfg.dynatemp_range = policy.dynatemp_range;
+    cfg.dynatemp_exponent = policy.dynatemp_exponent;
+    cfg.dry_multiplier = policy.dry_multiplier;
+    cfg.dry_base = policy.dry_base;
+    cfg.dry_allowed_length = policy.dry_allowed_length;
+    cfg.dry_penalty_last_n = policy.dry_penalty_last_n;
+    cfg.xtc_probability = policy.xtc_probability;
+    cfg.xtc_threshold = policy.xtc_threshold;
+    cfg.mirostat_mode = static_cast<std::int32_t>(std::to_underlying(policy.mirostat_mode));
+    cfg.mirostat_entropy = policy.mirostat_entropy;
+    cfg.mirostat_learning_rate = policy.mirostat_learning_rate;
+    cfg.sampler_count = *sampler_count;
+    std::ranges::transform(policy.samplers, std::begin(cfg.samplers), [](skippy::SamplerKind kind) {
+        const auto raw = skippy::narrow<std::uint32_t>(std::to_underlying(kind));
+        return raw.has_value() ? *raw : 0U;
+    });
+    cfg.ignore_eos = policy.flags.ignore_eos ? 1U : 0U;
+    cfg.dry_sequence_breaker_count = *breaker_count;
+    std::size_t breaker_index = 0;
+    std::ranges::for_each(policy.dry_sequence_breakers, [&](const std::string& breaker) {
+        std::ranges::copy(breaker, cfg.dry_sequence_breakers[breaker_index++]);
+    });
+    std::ranges::transform(
+        policy.logit_bias, std::begin(cfg.logit_bias), [](skippy::LogitBias entry) {
+            return llama_logit_bias{
+                .token = static_cast<llama_token>(std::to_underlying(entry.token)),
+                .bias = entry.bias,
+            };
+        });
+    cfg.reasoning_budget_tokens = policy.reasoning_budget_tokens;
+    cfg.top_logprobs = policy.top_logprobs;
+    return cfg;
+}
+
+std::expected<skippy_activation_desc, skippy::llama::StateFailure>
+to_c_activation_desc(const skippy::ActivationFrameDescriptor& frame) {
+    const auto part_count = skippy::narrow<std::uint32_t>(frame.parts().size());
+    if (!part_count || *part_count > SKIPPY_ACTIVATION_MAX_PARTS) {
+        return std::unexpected(skippy::llama::StateFailure{
+            .code = skippy::llama::StateErrorCode::InvalidArgument,
+            .message = "activation frame exceeds SKIPPY_ACTIVATION_MAX_PARTS",
+        });
+    }
+    skippy_activation_desc desc{};
+    desc.version = frame.version();
+    desc.producer_stage_index = frame.producer_stage_index();
+    desc.layer_start = frame.layer_start();
+    desc.layer_end = frame.layer_end();
+    desc.token_count = frame.token_count();
+    desc.sequence_count = frame.sequence_count();
+    desc.part_count = *part_count;
+    desc.reserved = 0;
+    desc.payload_bytes = frame.payload_bytes();
+    const auto frontier_id = frame.frontier_identity();
+    std::ranges::copy(frontier_id.as_bytes(), std::begin(desc.frontier_identity));
+    std::ranges::transform(
+        frame.parts(), std::begin(desc.parts), [](const skippy::ActivationPartDescriptor& part) {
+            skippy_activation_part_desc out{};
+            std::ranges::copy(part.identity.as_bytes(), std::begin(out.identity));
+            out.ggml_type = part.block_spec.ggml_type_id();
+            out.rank = part.rank.value();
+            out.token_axis = part.token_axis.value();
+            // NOLINTNEXTLINE(bugprone-signed-bitwise): C ABI macro in skippy/activation.h shifts signed int
+            out.flags = part.optional ? SKIPPY_ACTIVATION_PART_OPTIONAL : 0U;
+            std::ranges::copy(part.dimensions, std::begin(out.dimensions));
+            std::ranges::copy(part.byte_strides, std::begin(out.byte_strides));
+            out.payload_offset = part.payload_offset;
+            out.payload_bytes = part.payload_bytes;
+            return out;
+        });
+    return desc;
+}
+
+std::expected<ActivationFrameDescRecord, skippy::llama::StateFailure>
+from_c_activation_desc(const skippy_activation_desc& raw) {
+    if (raw.part_count == 0 || raw.part_count > SKIPPY_ACTIVATION_MAX_PARTS) {
+        return std::unexpected(skippy::llama::StateFailure{
+            .code = skippy::llama::StateErrorCode::RuntimeError,
+            .message = "invalid activation output descriptor part count",
+        });
+    }
+    ActivationFrameDescRecord rec{};
+    rec.version = raw.version;
+    rec.producer_stage_index = raw.producer_stage_index;
+    rec.layer_start = raw.layer_start;
+    rec.layer_end = raw.layer_end;
+    rec.token_count = raw.token_count;
+    rec.sequence_count = raw.sequence_count;
+    std::ranges::copy(raw.frontier_identity, rec.frontier_identity.begin());
+    rec.payload_bytes = raw.payload_bytes;
+    rec.parts.reserve(raw.part_count);
+    const auto raw_parts =
+        std::span<const skippy_activation_part_desc>{raw.parts}.first(raw.part_count);
+    for (const skippy_activation_part_desc& part : raw_parts) {
+        if (part.ggml_type >= static_cast<std::uint32_t>(GGML_TYPE_COUNT)) {
+            return std::unexpected(skippy::llama::StateFailure{
+                .code = skippy::llama::StateErrorCode::RuntimeError,
+                .message = "invalid ggml tensor type in activation descriptor",
+            });
+        }
+        const auto native_type = static_cast<ggml_type>(part.ggml_type);
+        const auto block_size = skippy::narrow<std::uint64_t>(ggml_blck_size(native_type));
+        const auto type_bytes = skippy::narrow<std::uint64_t>(ggml_type_size(native_type));
+        if (!block_size || !type_bytes || *block_size == 0U || *type_bytes == 0U) {
+            return std::unexpected(skippy::llama::StateFailure{
+                .code = skippy::llama::StateErrorCode::RuntimeError,
+                .message = "unsupported ggml tensor block size in activation descriptor",
+            });
+        }
+        ActivationPartDescRecord out_part{};
+        std::ranges::copy(part.identity, out_part.identity.begin());
+        out_part.block_spec = ActivationBlockSpecRecord{
+            .ggml_type_id = part.ggml_type,
+            .block_size = *block_size,
+            .type_bytes = *type_bytes,
+        };
+        out_part.rank = part.rank;
+        out_part.token_axis = part.token_axis;
+        // NOLINTNEXTLINE(bugprone-signed-bitwise): C ABI macro in skippy/activation.h shifts signed int
+        out_part.optional = (part.flags & SKIPPY_ACTIVATION_PART_OPTIONAL) != 0U;
+        std::ranges::copy(part.dimensions, out_part.dimensions.begin());
+        std::ranges::copy(part.byte_strides, out_part.byte_strides.begin());
+        out_part.payload_offset = part.payload_offset;
+        out_part.payload_bytes = part.payload_bytes;
+        rec.parts.push_back(out_part);
+    }
+    return rec;
+}
+
+} // namespace
+
+// --- VerifyWindow & MTP Native (!SKIPPY_SYS_CORE_ONLY) ---
+
+BorrowedStateOpResult
+Bridge::staged_verify_tokens(StagedSession& session, rust::Slice<const std::int32_t> tokens,
+                             rust::Vec<std::int32_t>& predicted_out) noexcept {
+    return guarded<BorrowedStateOpResult>([&] {
+        std::vector<Token> token_scratch;
+        const std::span<const Token> token_span =
+            tokens.empty() ? std::span<const Token>{} : as_tokens(tokens, token_scratch);
+        const auto res = skippy::llama::verify_tokens(session.get(), token_span);
+        if (!res) return state_failed<BorrowedStateOpResult>(res.error());
+        predicted_out.clear();
+        predicted_out.reserve(res->size());
+        std::ranges::transform(*res, std::back_inserter(predicted_out),
+                               [](Token tok) { return std::to_underlying(tok); });
+        return BorrowedStateOpResult{.status = StateStatus::Ok, .error = {}};
+    });
+}
+
+VerifyFrameResult Bridge::staged_verify_tokens_frame_sampled(
+    StagedSession& session, rust::Slice<const std::int32_t> tokens,
+    const VerifyFrameRequestRecord& request, rust::Slice<const std::uint8_t> input_payload,
+    rust::Vec<std::int32_t>& predicted_out, rust::Vec<std::uint8_t>& output_payload_out) noexcept {
+    return guarded<VerifyFrameResult>([&] {
+        std::optional<skippy_sampling_config> c_sampling;
+        if (request.has_sampling) {
+            const auto policy = from_ffi_sampling_policy(request.sampling);
+            if (!policy) {
+                return state_failed<VerifyFrameResult>(
+                    skippy::llama::StateErrorCode::InvalidArgument, policy.error().message);
+            }
+            const auto converted = to_c_sampling_config(*policy);
+            if (!converted) return state_failed<VerifyFrameResult>(converted.error());
+            c_sampling = *converted;
+        }
+
+        std::optional<skippy_activation_desc> c_input_desc;
+        if (request.has_input_desc) {
+            const auto parsed = from_ffi_frame_desc(request.input_desc);
+            if (!parsed) {
+                return state_failed<VerifyFrameResult>(
+                    skippy::llama::StateErrorCode::InvalidArgument, parsed.error().message);
+            }
+            const auto converted = to_c_activation_desc(*parsed);
+            if (!converted) return state_failed<VerifyFrameResult>(converted.error());
+            c_input_desc = *converted;
+        }
+
+        std::vector<Token> token_scratch;
+        const std::span<const Token> token_span =
+            tokens.empty() ? std::span<const Token>{} : as_tokens(tokens, token_scratch);
+        const skippy::llama::VerifyFrameRequest native_req{
+            .tokens = token_span,
+            .sampling = c_sampling ? &*c_sampling : nullptr,
+            .input_desc = c_input_desc ? &*c_input_desc : nullptr,
+            .input_payload = as_const_bytes(input_payload),
+            .output_payload_capacity = request.output_payload_capacity,
+            .max_draft_tokens = request.max_draft_tokens,
+        };
+        const auto res = skippy::llama::verify_tokens_frame_sampled(session.get(), native_req);
+        if (!res) return state_failed<VerifyFrameResult>(res.error());
+
+        VerifyFrameResult out{};
+        out.status = StateStatus::Ok;
+        if (res->output_desc.part_count > 0U && res->output_desc.version != 0U) {
+            auto ffi_desc = from_c_activation_desc(res->output_desc);
+            if (!ffi_desc) return state_failed<VerifyFrameResult>(ffi_desc.error());
+            out.has_output_desc = true;
+            out.output_desc = std::move(*ffi_desc);
+        }
+        out.mtp_draft = to_ffi_native_mtp_draft(res->mtp_draft);
+
+        predicted_out.clear();
+        predicted_out.reserve(res->predicted_tokens.size());
+        std::ranges::transform(res->predicted_tokens, std::back_inserter(predicted_out),
+                               [](Token tok) { return std::to_underlying(tok); });
+        output_payload_out.clear();
+        output_payload_out.reserve(res->output_payload.size());
+        std::ranges::transform(res->output_payload, std::back_inserter(output_payload_out),
+                               [](std::byte byte) { return std::to_integer<std::uint8_t>(byte); });
+        return out;
+    });
+}
+
+BorrowedStateOpResult Bridge::staged_trim_session(StagedSession& session,
+                                                  std::int32_t target) noexcept {
+    return guarded<BorrowedStateOpResult>([&] {
+        const auto pos = skippy::SessionPosition::make(target);
+        if (!pos) {
+            return state_failed<BorrowedStateOpResult>(
+                skippy::llama::StateErrorCode::InvalidArgument,
+                "session trim target must be non-negative");
+        }
+        const auto res = skippy::llama::trim_session(session.get(), *pos);
+        if (!res) return state_failed<BorrowedStateOpResult>(res.error());
+        return BorrowedStateOpResult{.status = StateStatus::Ok, .error = {}};
+    });
+}
+
+BorrowedStateOpResult
+Bridge::staged_retire_verify_checkpoint(StagedSession& session,
+                                        VerifyRetireSpecRecord spec) noexcept {
+    return guarded<BorrowedStateOpResult>([&] {
+        const auto res = skippy::llama::retire_verify_checkpoint(
+            session.get(), skippy::llama::VerifyRetireSpec{
+                               .token_start = spec.token_start,
+                               .token_count = spec.token_count,
+                           });
+        if (!res) return state_failed<BorrowedStateOpResult>(res.error());
+        return BorrowedStateOpResult{.status = StateStatus::Ok, .error = {}};
+    });
+}
+
+StagedVerifyRollbackCountsResult
+Bridge::staged_verify_rollback_counts(const StagedSession& session) const noexcept {
+    return guarded<StagedVerifyRollbackCountsResult>([&] {
+        const auto res = skippy::llama::verify_rollback_counts(session.get());
+        if (!res) return state_failed<StagedVerifyRollbackCountsResult>(res.error());
+        return StagedVerifyRollbackCountsResult{
+            .status = StateStatus::Ok,
+            .counts =
+                SessionVerifyRollbackCounts{
+                    .in_place = res->in_place,
+                    .checkpointed = res->checkpointed,
+                },
+            .error = {},
+        };
+    });
+}
+
+// NOLINTNEXTLINE(skippy-no-raw-pointer): borrowed llama_context validated at native verify boundary
+BorrowedStateOpResult borrowed_trim_sequence(BorrowedLlamaContext* ctx,
+                                             BorrowedTrimSequenceSpecRecord spec) noexcept {
+    return guarded<BorrowedStateOpResult>([&] {
+        const auto res = skippy::llama::borrowed_trim_sequence(ctx, skippy::SequenceId{spec.seq_id},
+                                                               spec.pos_start);
+        if (!res) return state_failed<BorrowedStateOpResult>(res.error());
+        return BorrowedStateOpResult{.status = StateStatus::Ok, .error = {}};
+    });
+}
+
+struct MtpScratchHandle::Impl {
+    skippy::llama::MtpScratch scratch;
+};
+
+MtpScratchHandle::MtpScratchHandle() : impl_(std::make_unique<Impl>()) {}
+MtpScratchHandle::~MtpScratchHandle() = default;
+
+// NOLINTNEXTLINE(skippy-bridge-barrier): delegates to noexcept scratch reset; cannot throw
+void MtpScratchHandle::clear() noexcept {
+    if (impl_) impl_->scratch.clear();
+}
+
+MtpScratchCreateResult new_mtp_scratch() noexcept {
+    return guarded<MtpScratchCreateResult>([] {
+        return MtpScratchCreateResult{
+            .status = MtpErrorCode::Ok,
+            .scratch = std::make_unique<MtpScratchHandle>(),
+            .error = {},
+        };
+    });
+}
+
+MtpCapabilitiesResult inspect_mtp_capabilities(BorrowedMtpTargetHandles handles) noexcept {
+    return guarded<MtpCapabilitiesResult>([&] {
+        const auto res = skippy::llama::inspect_mtp_capabilities(from_ffi_mtp_handles(handles));
+        if (!res) return mtp_native_failed<MtpCapabilitiesResult>(res.error());
+        return MtpCapabilitiesResult{
+            .status = MtpErrorCode::Ok,
+            .capabilities = to_ffi_mtp_capabilities(*res),
+            .error = {},
+        };
+    });
+}
+
+// NOLINTNEXTLINE(skippy-no-raw-pointer): borrowed llama_context validated inside skippy::llama::configure_nextn_embeddings
+MtpNativeOpResult configure_nextn_embeddings(BorrowedLlamaContext* ctx, bool enabled,
+                                             MtpNextnMaskMode mask_mode) noexcept {
+    return guarded<MtpNativeOpResult>([&] {
+        const auto res = skippy::llama::configure_nextn_embeddings(
+            ctx, enabled, from_ffi_nextn_mask_mode(mask_mode));
+        if (!res) return mtp_native_failed<MtpNativeOpResult>(res.error());
+        return MtpNativeOpResult{.status = MtpErrorCode::Ok, .error = {}};
+    });
+}
+
+MtpNativeBoolResult
+configure_nextn_device_transfer(BorrowedMtpDeviceTransferConfig config) noexcept {
+    return guarded<MtpNativeBoolResult>([&] {
+        const auto res =
+            skippy::llama::configure_nextn_device_transfer(skippy::llama::MtpDeviceTransferConfig{
+                .target_ctx = config.target_ctx,
+                .mtp_ctx = config.mtp_ctx,
+                .enabled = config.enabled,
+            });
+        if (!res) return mtp_native_failed<MtpNativeBoolResult>(res.error());
+        return MtpNativeBoolResult{.status = MtpErrorCode::Ok, .value = *res, .error = {}};
+    });
+}
+
+// NOLINTNEXTLINE(skippy-no-raw-pointer): borrowed llama_context validated inside skippy::llama::read_nextn_embeddings_rows
+MtpNativeOpResult read_nextn_embeddings_rows(BorrowedLlamaContext* ctx,
+                                             MtpNextnRowSliceRecord slice,
+                                             rust::Slice<float> out) noexcept {
+    return guarded<MtpNativeOpResult>([&] {
+        const std::span<float> dst =
+            out.empty() ? std::span<float>{} : std::span<float>{out.data(), out.size()};
+        const auto res = skippy::llama::read_nextn_embeddings_rows(
+            ctx, skippy::llama::MtpNextnRowSlice{.row0 = slice.row0, .n_rows = slice.n_rows}, dst);
+        if (!res) return mtp_native_failed<MtpNativeOpResult>(res.error());
+        return MtpNativeOpResult{.status = MtpErrorCode::Ok, .error = {}};
+    });
+}
+
+// NOLINTNEXTLINE(skippy-no-raw-pointer): borrowed llama_context validated inside skippy::llama::write_nextn_embeddings_rows
+MtpNativeOpResult write_nextn_embeddings_rows(BorrowedLlamaContext* ctx,
+                                              MtpNextnRowSliceRecord slice,
+                                              rust::Slice<const float> data) noexcept {
+    return guarded<MtpNativeOpResult>([&] {
+        const std::span<const float> src = data.empty()
+                                               ? std::span<const float>{}
+                                               : std::span<const float>{data.data(), data.size()};
+        const auto res = skippy::llama::write_nextn_embeddings_rows(
+            ctx, skippy::llama::MtpNextnRowSlice{.row0 = slice.row0, .n_rows = slice.n_rows}, src);
+        if (!res) return mtp_native_failed<MtpNativeOpResult>(res.error());
+        return MtpNativeOpResult{.status = MtpErrorCode::Ok, .error = {}};
+    });
+}
+
+// NOLINTNEXTLINE(skippy-no-raw-pointer): borrowed llama handles validated inside skippy::llama::greedy_sample_context
+MtpNativeTokenResult greedy_sample_context(const BorrowedLlamaModel* model,
+                                           BorrowedLlamaContext* ctx,
+                                           std::int32_t row_index) noexcept {
+    return guarded<MtpNativeTokenResult>([&] {
+        const auto res = skippy::llama::greedy_sample_context(model, ctx, row_index);
+        if (!res) return mtp_native_failed<MtpNativeTokenResult>(res.error());
+        return MtpNativeTokenResult{
+            .status = MtpErrorCode::Ok,
+            .token = std::to_underlying(*res),
+            .error = {},
+        };
+    });
+}
+
+MtpNativeOpResult clear_mtp_state(BorrowedMtpTargetHandles handles, std::int32_t session_pos,
+                                  MtpPrefixStateHandle& state) noexcept {
+    return guarded<MtpNativeOpResult>([&] {
+        const auto pos = skippy::SessionPosition::make(session_pos);
+        if (!pos) {
+            return mtp_native_failed<MtpNativeOpResult>(
+                MtpErrorCode::InvalidArgument, "MTP session position must be non-negative");
+        }
+        skippy::llama::clear_mtp_state(from_ffi_mtp_handles(handles), *pos, state.get());
+        return MtpNativeOpResult{.status = MtpErrorCode::Ok, .error = {}};
+    });
+}
+
+MtpNativeOpResult trim_mtp_state(BorrowedMtpTargetHandles handles, std::int32_t token_count,
+                                 MtpPrefixStateHandle& state) noexcept {
+    return guarded<MtpNativeOpResult>([&] {
+        const auto pos = skippy::SessionPosition::make(token_count);
+        if (!pos) {
+            return mtp_native_failed<MtpNativeOpResult>(
+                MtpErrorCode::InvalidArgument, "MTP trim token count must be non-negative");
+        }
+        skippy::llama::trim_mtp_state(from_ffi_mtp_handles(handles), *pos, state.get());
+        return MtpNativeOpResult{.status = MtpErrorCode::Ok, .error = {}};
+    });
+}
+
+MtpNativeOpResult sync_mtp_target_inputs(BorrowedMtpTargetHandles handles,
+                                         MtpSyncInputSpecRecord input_spec,
+                                         rust::Slice<const std::int32_t> token_ids,
+                                         rust::Slice<const float> input_embeddings,
+                                         MtpPrefixStateHandle& state,
+                                         MtpScratchHandle& scratch) noexcept {
+    return guarded<MtpNativeOpResult>([&] {
+        const auto token_start = skippy::SessionPosition::make(input_spec.token_start);
+        if (!token_start) {
+            return mtp_native_failed<MtpNativeOpResult>(
+                MtpErrorCode::InvalidArgument, "MTP sync token_start must be non-negative");
+        }
+        std::vector<Token> token_scratch;
+        const std::span<const Token> tok_span =
+            token_ids.empty() ? std::span<const Token>{} : as_tokens(token_ids, token_scratch);
+        const std::span<const float> emb_span =
+            input_embeddings.empty()
+                ? std::span<const float>{}
+                : std::span<const float>{input_embeddings.data(), input_embeddings.size()};
+        const auto res =
+            skippy::llama::sync_target_inputs(from_ffi_mtp_handles(handles),
+                                              skippy::llama::MtpSyncInput{
+                                                  .token_ids = tok_span,
+                                                  .input_embeddings = emb_span,
+                                                  .token_count = input_spec.token_count,
+                                                  .token_start = *token_start,
+                                              },
+                                              state.get(), scratch.impl().scratch);
+        if (!res) return mtp_native_failed<MtpNativeOpResult>(res.error());
+        return MtpNativeOpResult{.status = MtpErrorCode::Ok, .error = {}};
+    });
+}
+
+MtpNativeDraftResult propose_mtp_next_draft(BorrowedMtpTargetHandles handles,
+                                            MtpProposeRequestRecord request,
+                                            MtpPrefixStateHandle& state,
+                                            MtpScratchHandle& scratch) noexcept {
+    return guarded<MtpNativeDraftResult>([&] {
+        const auto session_pos = skippy::SessionPosition::make(request.session_pos);
+        if (!session_pos) {
+            return mtp_native_failed<MtpNativeDraftResult>(
+                MtpErrorCode::InvalidArgument, "MTP propose session_pos must be non-negative");
+        }
+        const auto res = skippy::llama::propose_next_draft(
+            from_ffi_mtp_handles(handles),
+            skippy::llama::MtpProposeRequest{
+                .predicted_token = skippy::Token{request.predicted_token},
+                .max_draft_tokens = request.max_draft_tokens,
+                .session_pos = *session_pos,
+            },
+            state.get(), scratch.impl().scratch);
+        if (!res) return mtp_native_failed<MtpNativeDraftResult>(res.error());
+        return MtpNativeDraftResult{
+            .status = MtpErrorCode::Ok,
+            .proposal = to_ffi_mtp_proposal(*res),
+            .error = {},
+        };
+    });
+}
+
+MtpNativeDraftResult propose_mtp_after_row(BorrowedMtpTargetHandles handles,
+                                           MtpProposeAfterRowRequestRecord request,
+                                           MtpPrefixStateHandle& state,
+                                           MtpScratchHandle& scratch) noexcept {
+    return guarded<MtpNativeDraftResult>([&] {
+        const auto token_start = skippy::SessionPosition::make(request.token_start);
+        const auto verified_end = skippy::SessionPosition::make(request.verified_end);
+        if (!token_start || !verified_end) {
+            return mtp_native_failed<MtpNativeDraftResult>(
+                MtpErrorCode::InvalidArgument,
+                "MTP propose_after_row positions must be non-negative");
+        }
+        const auto res = skippy::llama::propose_after_row(
+            from_ffi_mtp_handles(handles),
+            skippy::llama::MtpProposeAfterRowRequest{
+                .token_start = *token_start,
+                .anchor_row = request.anchor_row,
+                .predicted_token = skippy::Token{request.predicted_token},
+                .max_draft_tokens = request.max_draft_tokens,
+                .verified_end = *verified_end,
+            },
+            state.get(), scratch.impl().scratch);
+        if (!res) return mtp_native_failed<MtpNativeDraftResult>(res.error());
+        return MtpNativeDraftResult{
+            .status = MtpErrorCode::Ok,
+            .proposal = to_ffi_mtp_proposal(*res),
+            .error = {},
+        };
     });
 }
 } // namespace skippy::ffi

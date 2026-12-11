@@ -1824,3 +1824,370 @@ fn chat_sampler_and_stage_execution_reject_null_and_invalid_inputs() {
         skippy::ExecutionErrorKind::PlanRejected | skippy::ExecutionErrorKind::InvalidArgument
     ));
 }
+
+#[test]
+fn verify_checkpoint_pool_retire_exact_capacity_and_ledger() {
+    assert_eq!(skippy::VerifyWindowBounds::make(0, 0).unwrap_err(), skippy::VerifyWindowError::EmptyWindow);
+    assert_eq!(skippy::VerifyWindowBounds::make(-1, 2).unwrap_err(), skippy::VerifyWindowError::PositionOverflow);
+
+    let invalid_cfg = skippy::VerifyCheckpointPool::with_config(skippy::VerifyCheckpointPoolConfig {
+        max_active: 0,
+        max_pool_depth: 1,
+    })
+    .unwrap_err();
+    assert_eq!(invalid_cfg, skippy::VerifyWindowError::DepthExceeded);
+
+    let mut pool = skippy::VerifyCheckpointPool::with_config(skippy::VerifyCheckpointPoolConfig {
+        max_active: 2,
+        max_pool_depth: 1,
+    })
+    .expect("valid pool config should succeed");
+    assert_eq!((pool.active_limit(), pool.pool_depth_limit()), (2, 1));
+
+    let b0 = skippy::VerifyWindowBounds::make(0, 2).unwrap();
+    let b1 = skippy::VerifyWindowBounds::make(2, 3).unwrap();
+    let b2 = skippy::VerifyWindowBounds::make(5, 2).unwrap();
+
+    // Acquire, populate, record, retire exact, and confirm buffer capacity reuse via pool.
+    let mut cp0 = pool.acquire().unwrap();
+    let initial_state = vec![0xAAu8; 256];
+    cp0.record_inputs(&skippy::VerifyCheckpointInputSpec {
+        bounds: b0,
+        has_activation_input: true,
+        tokens: &[Token(10), Token(11)],
+        desc_bytes: b"desc0",
+        payload: b"pay0",
+    })
+    .unwrap();
+    cp0.assign_state(&initial_state).unwrap();
+    let cap_before = cp0.state_capacity();
+    assert!(cap_before >= 256);
+    pool.record(cp0).unwrap();
+
+    pool.record_parts(&skippy::VerifyCheckpointRecordSpec {
+        bounds: b1,
+        tokens: &[Token(20), Token(21), Token(22)],
+        state: &[1, 2, 3, 4],
+        state_offset: 1,
+        has_activation_input: false,
+        desc_bytes: &[],
+        payload: &[],
+    })
+    .unwrap();
+    assert_eq!(pool.active_count(), 2);
+
+    // Borrowed slot view inspects active state and token replay suffix with zero copies.
+    let slot = pool.find_restore(3).unwrap().expect("target 3 covered by b1");
+    assert_eq!(slot.bounds(), Some(b1));
+    assert_eq!(slot.state(), &[1, 2, 3, 4]);
+    assert_eq!(slot.state_offset(), 1);
+    assert_eq!(slot.token_ids(), &[Token(20), Token(21), Token(22)]);
+    assert_eq!(slot.replay_tokens(3).unwrap(), &[]);
+    assert_eq!(slot.replay_tokens(4).unwrap(), &[Token(21)]);
+    assert_eq!(slot.replay_tokens(2).unwrap_err(), skippy::VerifyWindowError::RollbackPastStart);
+    assert_eq!(pool.active_slots().count(), 2);
+
+    // Pool capacity bound is strictly enforced cleanly using an acquired checkpoint.
+    let mut cp_overflow = pool.acquire().unwrap();
+    cp_overflow
+        .record_inputs(&skippy::VerifyCheckpointInputSpec {
+            bounds: b2,
+            has_activation_input: false,
+            tokens: &[Token(30), Token(31)],
+            desc_bytes: &[],
+            payload: &[],
+        })
+        .unwrap();
+    cp_overflow.assign_state(&[9]).unwrap();
+    assert_eq!(pool.record(cp_overflow).unwrap_err(), skippy::VerifyWindowError::DepthExceeded);
+    assert_eq!(pool.pooled_count(), 1);
+    let _drop_pooled = pool.acquire().unwrap();
+    assert_eq!(pool.pooled_count(), 0);
+
+    // Retire requires exact window bounds match; retiring b0 moves its 256-byte buffer to the pool.
+    let bad_bounds = skippy::VerifyWindowBounds::make(2, 2).unwrap();
+    assert_eq!(pool.retire_exact(bad_bounds).unwrap_err(), skippy::VerifyWindowError::CheckpointNotFound);
+    pool.retire_exact(b0).unwrap();
+    assert_eq!(pool.active_count(), 1);
+    assert_eq!(pool.pooled_count(), 1);
+
+    // Acquiring reuses the retired checkpoint's preallocated capacity.
+    let reused = pool.acquire().unwrap();
+    assert_eq!(reused.state_capacity(), cap_before);
+    pool.recycle(reused).unwrap();
+    pool.clear();
+    assert_eq!(pool.active_count(), 0);
+    assert_eq!(pool.pooled_count(), 1);
+
+    // VerifyWindowLedger tracks in-place windows, settle transitions, and trim guards.
+    let mut ledger = skippy::VerifyWindowLedger::new().unwrap();
+    let eligible =
+        skippy::VerifyRollbackEligibility { is_hybrid_iswa: false, arch_supports_rollback: true, n_rs_seq: 4 };
+    let plan0 = ledger.begin_window(0, b0, eligible).unwrap();
+    assert_eq!(plan0.mode, skippy::VerifyWindowMode::InPlace);
+    assert_eq!(plan0.settle_inplace_window, None);
+    ledger
+        .record_inplace(&skippy::VerifyCheckpointInputSpec {
+            bounds: b0,
+            has_activation_input: false,
+            tokens: &[Token(1), Token(2)],
+            desc_bytes: &[],
+            payload: &[],
+        })
+        .unwrap();
+    assert!(ledger.has_inplace_window());
+    assert_eq!(ledger.can_trim_to(b0.token_end, 0).unwrap_err(), skippy::VerifyWindowError::TrimPastInPlaceAnchor);
+    assert!(!ledger.should_settle_inplace(b0.token_start + 1).unwrap());
+    assert!(ledger.should_settle_inplace(b0.token_end).unwrap());
+    let plan1 = ledger.begin_window(b0.token_end, b1, eligible).unwrap();
+    assert_eq!(plan1.settle_inplace_window, Some(b0));
+    ledger.settle_inplace_with_state(&[7, 8]).unwrap();
+    assert!(!ledger.has_inplace_window());
+    assert_eq!(ledger.active_checkpoint_count(), 1);
+    ledger.retire_exact(b0, eligible).unwrap();
+    assert_eq!(ledger.active_checkpoint_count(), 0);
+    ledger.clear();
+}
+
+#[test]
+fn mtp_prefix_state_retention_planning_and_activation_slice() {
+    assert_eq!(skippy::MtpPrefixState::new(0, 0).unwrap_err(), skippy::MtpDraftError::HiddenWidthMismatch);
+    assert_eq!(skippy::MtpPrefixState::new(4, -1).unwrap_err(), skippy::MtpDraftError::InvalidPosition);
+
+    let mut state = skippy::MtpPrefixState::new(3, 0).unwrap();
+    assert_eq!(state.hidden_width(), 3);
+    assert_eq!(state.next_pos(), 0);
+    assert!(state.prefix_valid());
+
+    // Recent hidden sliding window keeps only the newest MTP_RECENT_HIDDEN_ROW_LIMIT rows.
+    let total_rows = skippy::MTP_RECENT_HIDDEN_ROW_LIMIT + 3;
+    let first_write = state.begin_remember_recent_hidden(0, total_rows).unwrap();
+    assert_eq!(first_write, 3);
+    for idx in first_write..total_rows {
+        let row = [idx as f32, idx as f32 + 0.5, idx as f32 + 1.0];
+        state.append_recent_hidden_row(&row).unwrap();
+    }
+    assert_eq!(state.recent_hidden_rows(), skippy::MTP_RECENT_HIDDEN_ROW_LIMIT);
+    assert_eq!(state.recent_hidden_start(), 3);
+    assert_eq!(state.recent_hidden_at(2).unwrap(), None);
+    assert_eq!(state.recent_hidden_at(3).unwrap(), Some(&[3.0, 3.5, 4.0][..]));
+
+    let last_pos = i32::try_from(total_rows).unwrap();
+    state.set_pending_hidden(&[9.0, 8.0, 7.0]).unwrap();
+    assert_eq!(state.pending_hidden(), &[9.0, 8.0, 7.0]);
+    state
+        .record_pending_draft(skippy::MtpPendingDraft { pos: last_pos, token: Token(42), end_pos: last_pos + 1 })
+        .unwrap();
+    state.complete_sync(last_pos, true).unwrap();
+    assert!(state.prefix_valid());
+
+    // Trimming to a covered single-head prefix retains prefix state cleanly.
+    let keep = state.apply_trim(last_pos - 1, true, false).unwrap();
+    assert_eq!(keep, skippy::MtpTrimDecision::KeepPrefix);
+    assert_eq!(state.next_pos(), last_pos - 1);
+    assert!(state.prefix_valid());
+
+    // Trimming when sidecar shares target KV memory forces a full clear.
+    let clear_all = state.apply_trim(4, true, true).unwrap();
+    assert_eq!(clear_all, skippy::MtpTrimDecision::ClearAll);
+    assert!(!state.prefix_valid());
+    assert!(!state.has_pending_hidden());
+
+    // Pure sync & propose plans + buffer reuse.
+    let caps = skippy::MtpRuntimeCapabilities {
+        has_mtp_context: true,
+        is_terminal_stage: true,
+        depth: 1,
+        is_inkling_arch: false,
+        ctx_other_matches_target: false,
+        target_hidden_width: Some(3),
+        mtp_hidden_width: Some(3),
+        target_input_width: Some(3),
+    };
+    let mut plan = skippy::MtpSyncPlan::default();
+    plan.decode_rows.reserve(8);
+    let cap = plan.decode_rows.capacity();
+    skippy::plan_mtp_sync_into(
+        &skippy::MtpSyncSpec {
+            capabilities: caps,
+            token_start: 0,
+            token_ids: &[Token(5), Token(6)],
+            has_input_embeddings: false,
+            token_count: 2,
+            prefix_valid: false,
+            has_pending_hidden: false,
+            next_pos: 0,
+            pending_draft: None,
+        },
+        &mut plan,
+    )
+    .unwrap();
+    assert_eq!(plan.action, skippy::MtpSyncAction::PrimePendingHidden);
+    assert_eq!(plan.decode_rows.capacity(), cap);
+
+    let propose = skippy::plan_mtp_propose(&skippy::MtpProposeSpec {
+        capabilities: caps,
+        prefix_valid: true,
+        has_pending_hidden: true,
+        pending_hidden_size: 3,
+        predicted_token: Token(7),
+        max_draft_tokens: 4,
+        resume_pos: 5,
+    })
+    .unwrap();
+    assert_eq!(propose.mode, skippy::MtpProposeMode::SingleRowIterative);
+    assert_eq!(propose.draft_limit, 4);
+
+    let after_row = skippy::plan_mtp_propose_after_row(&skippy::MtpProposeAfterRowSpec {
+        base: skippy::MtpProposeSpec {
+            capabilities: caps,
+            prefix_valid: true,
+            has_pending_hidden: true,
+            pending_hidden_size: 3,
+            predicted_token: Token(8),
+            max_draft_tokens: 4,
+            resume_pos: 6,
+        },
+        token_start: 4,
+        anchor_row: 1,
+        verified_end: 6,
+    })
+    .unwrap();
+    assert_eq!(after_row.mode, skippy::MtpProposeMode::SingleRowIterative);
+
+    // Zero-copy activation payload slice matching MTP input embedding identity.
+    let emb_id = skippy::mtp_input_embedding_identity();
+    let payload = [0x11u8; 24];
+    let frame = skippy::ActivationFrameDescriptor {
+        version: skippy::ACTIVATION_FRAME_VERSION,
+        producer_stage_index: 0,
+        layer_start: 0,
+        layer_end: 1,
+        token_count: 2,
+        sequence_count: 1,
+        frontier_identity: [1u8; 32],
+        parts: vec![skippy::ActivationPartDescriptor {
+            identity: emb_id,
+            block_spec: skippy::ActivationBlockSpec { ggml_type_id: 0, block_size: 1, type_bytes: 4 },
+            rank: 2,
+            token_axis: 1,
+            optional: false,
+            dimensions: [3, 2, 1, 1],
+            byte_strides: [4, 12, 24, 24],
+            payload_offset: 0,
+            payload_bytes: 24,
+        }],
+        payload_bytes: 24,
+    };
+    let slice = skippy::find_mtp_input_embedding_slice(&frame, &payload, 2).expect("matching MTP slice");
+    assert_eq!(slice.as_ptr(), payload.as_ptr());
+    assert_eq!(slice.len(), 24);
+    assert!(skippy::find_mtp_input_embedding_slice(&frame, &payload, 3).is_none());
+}
+
+#[test]
+fn native_mtp_and_borrowed_trim_reject_null_and_handle_core_only() {
+    let null_trim = unsafe { skippy::borrowed_trim_sequence(std::ptr::null_mut(), 0, 0) }.unwrap_err();
+    assert!(matches!(null_trim.kind, skippy::StateErrorKind::InvalidArgument | skippy::StateErrorKind::Unsupported));
+
+    let null_handles = skippy::MtpTargetHandles {
+        target_ctx: std::ptr::null_mut(),
+        mtp_ctx: std::ptr::null_mut(),
+        sequence_id: 0,
+        is_terminal_stage: true,
+    };
+    let caps_err = unsafe { skippy::inspect_mtp_capabilities(null_handles) }.unwrap_err();
+    assert!(matches!(caps_err.kind, skippy::MtpErrorKind::InvalidArgument | skippy::MtpErrorKind::Unsupported));
+
+    let emb_cfg_err =
+        unsafe { skippy::configure_nextn_embeddings(std::ptr::null_mut(), true, skippy::MtpNextnMaskMode::Unmasked) }
+            .unwrap_err();
+    assert!(matches!(emb_cfg_err.kind, skippy::MtpErrorKind::InvalidArgument | skippy::MtpErrorKind::Unsupported));
+
+    let xfer_err = unsafe {
+        skippy::configure_nextn_device_transfer(skippy::MtpDeviceTransferConfig {
+            target_ctx: std::ptr::null_mut(),
+            mtp_ctx: std::ptr::null_mut(),
+            enabled: true,
+        })
+    }
+    .unwrap_err();
+    assert!(matches!(xfer_err.kind, skippy::MtpErrorKind::InvalidArgument | skippy::MtpErrorKind::Unsupported));
+
+    let mut read_buf = [0.0f32; 4];
+    let read_err = unsafe {
+        skippy::read_nextn_embeddings_rows(
+            std::ptr::null_mut(),
+            skippy::MtpNextnRowSlice { row0: 0, n_rows: 1 },
+            &mut read_buf,
+        )
+    }
+    .unwrap_err();
+    assert!(matches!(read_err.kind, skippy::MtpErrorKind::InvalidArgument | skippy::MtpErrorKind::Unsupported));
+
+    let write_err = unsafe {
+        skippy::write_nextn_embeddings_rows(
+            std::ptr::null_mut(),
+            skippy::MtpNextnRowSlice { row0: 0, n_rows: 1 },
+            &[1.0f32; 4],
+        )
+    }
+    .unwrap_err();
+    assert!(matches!(write_err.kind, skippy::MtpErrorKind::InvalidArgument | skippy::MtpErrorKind::Unsupported));
+
+    let sample_err = unsafe { skippy::greedy_sample_context(std::ptr::null(), std::ptr::null_mut(), 0) }.unwrap_err();
+    assert!(matches!(sample_err.kind, skippy::MtpErrorKind::InvalidArgument | skippy::MtpErrorKind::Unsupported));
+
+    let scratch_res = skippy::MtpScratch::new();
+    let drafter_res = skippy::MtpDrafter::new(4, 0);
+    match (scratch_res, drafter_res) {
+        (Err(err), Err(d_err)) => {
+            assert_eq!(err.kind, skippy::MtpErrorKind::Unsupported);
+            assert_eq!(d_err.kind, skippy::MtpErrorKind::Unsupported);
+        }
+        (Ok(mut scratch), Ok(mut drafter)) => {
+            let mut state = skippy::MtpPrefixState::new(4, 0).unwrap();
+            let sync_err = unsafe {
+                skippy::sync_mtp_target_inputs(
+                    null_handles,
+                    &skippy::MtpSyncInput {
+                        token_ids: &[Token(1)],
+                        input_embeddings: &[],
+                        token_count: 1,
+                        token_start: 0,
+                    },
+                    &mut state,
+                    &mut scratch,
+                )
+            }
+            .unwrap_err();
+            assert_eq!(sync_err.kind, skippy::MtpErrorKind::InvalidArgument);
+
+            let prop_err = unsafe {
+                drafter.propose(
+                    null_handles,
+                    skippy::MtpProposeRequest { predicted_token: Token(2), max_draft_tokens: 2, session_pos: 1 },
+                )
+            }
+            .unwrap_err();
+            assert_eq!(prop_err.kind, skippy::MtpErrorKind::InvalidArgument);
+
+            let after_err = unsafe {
+                drafter.propose_after_row(
+                    null_handles,
+                    skippy::MtpProposeAfterRowRequest {
+                        token_start: 0,
+                        anchor_row: 0,
+                        predicted_token: Token(2),
+                        max_draft_tokens: 2,
+                        verified_end: 1,
+                    },
+                )
+            }
+            .unwrap_err();
+            assert_eq!(after_err.kind, skippy::MtpErrorKind::InvalidArgument);
+            scratch.clear();
+        }
+        _ => panic!("MtpScratch and MtpDrafter core-only vs native support must match"),
+    }
+}
