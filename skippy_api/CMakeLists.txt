@@ -96,6 +96,8 @@ add_library(skippy_core STATIC
     src/host_experts.cpp
     src/argmax_sampling.cpp
     src/sampling_policy.cpp
+    src/model_load_config.cpp
+    src/chat_sampling.cpp
     src/stage_plan.cpp
     src/execution_contract.cpp
     src/family.cpp
@@ -386,6 +388,8 @@ if(SKIPPY_API_BUILD_TESTS)
       tests/host_experts_test.cpp
       tests/argmax_sampling_test.cpp
       tests/sampling_policy_test.cpp
+      tests/model_load_config_test.cpp
+      tests/chat_sampling_test.cpp
       tests/verify_rollback_test.cpp
       tests/workload_test.cpp
       tests/rerank_template_test.cpp
