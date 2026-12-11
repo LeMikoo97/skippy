@@ -101,18 +101,26 @@ fn bindings_main() {
             println!("cargo:rerun-if-changed={}", header.display());
         }
     }
+    println!(
+        "cargo:rerun-if-changed={}",
+        llama_root.join("common/stage-chat.h").display()
+    );
 
     let llama_root = std::env::var("LLAMA_WORKDIR")
         .map(std::path::PathBuf::from)
         .unwrap_or_else(|_| workspace_root.join(".deps/llama.cpp"));
-    let skippy_header = llama_root.join("include/skippy.h");
-    if !skippy_header.exists() {
-        panic!(
-            "SKIPPY_FFI_BINDGEN={mode} requires the prepared llama.cpp checkout; \
-             run `scripts/prepare-llama.sh pinned` from the workspace root \
-             (missing {})",
-            skippy_header.display()
-        );
+    for required in [
+        llama_root.join("include/llama-stage.h"),
+        llama_root.join("common/stage-chat.h"),
+    ] {
+        if !required.exists() {
+            panic!(
+                "SKIPPY_FFI_BINDGEN={mode} requires the prepared llama.cpp checkout; \
+                 run `scripts/prepare-llama.sh pinned` from the workspace root \
+                 (missing {})",
+                required.display()
+            );
+        }
     }
 
     let generated = generator::BindingGenerator::new(&llama_root)
@@ -173,7 +181,6 @@ fn bindings_main() {
                         .unwrap_or_else(|_| "unknown".to_string()),
                 );
             }
-            check_feature_bridge_coverage(&llama_root, &committed[0].1);
             if std::env::var("SKIPPY_FFI_BINDGEN_SELFTEST").ok().as_deref() == Some("1") {
                 bindings_mutation_probe(&llama_root, &committed);
             }
@@ -204,52 +211,19 @@ fn sorted_headers_under(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
     headers
 }
 
-/// Every cast-form `SKIPPY_FEATURE_*` bit in common.h (values bindgen cannot
-/// translate directly) must have a `skippy_ffi_bridge_feature_*` constant in
-/// the generated bindings. A new macro without a bridge would otherwise pass
-/// the freshness check while silently dropping the bit from the Rust surface.
-fn check_feature_bridge_coverage(llama_root: &std::path::Path, generated_skippy: &str) {
-    let common_h = std::fs::read_to_string(llama_root.join("include/skippy/common.h"))
-        .unwrap_or_else(|error| panic!("cannot read common.h for bridge coverage: {error}"));
-    let mut missing = Vec::new();
-    for line in common_h.lines().map(str::trim) {
-        let Some(rest) = line.strip_prefix("#define SKIPPY_FEATURE_") else {
-            continue;
-        };
-        // Cast-form macros ((uint64_t)1 << N / UINT64_C(1) << N) are the ones
-        // bindgen skips; plain integer macros translate without a bridge.
-        if !rest.contains("((uint64_t)1") && !rest.contains("UINT64_C(1)") {
-            continue;
-        }
-        let name = rest.split_whitespace().next().unwrap_or(rest);
-        let bridge = format!(
-            "pub const skippy_ffi_bridge_feature_{}:",
-            name.to_ascii_lowercase()
-        );
-        if !generated_skippy.contains(&bridge) {
-            missing.push(format!("SKIPPY_FEATURE_{name}"));
-        }
-    }
-    if !missing.is_empty() {
-        panic!(
-            "common.h defines feature bits with no skippy_ffi_bridge_* entry              in bindgen/wrapper/skippy_abi.h: {}. Add a bridge constant for              each so the bit reaches the generated bindings.",
-            missing.join(", ")
-        );
-    }
-}
-
 /// Regression probe: mutating one consumed native struct's field type must
 /// change the generated bindings. This is the property that makes the check
 /// mode above a real pre-runtime layout gate rather than a formatting diff.
 ///
 /// The probe copies the consumed header tree into a temporary overlay,
-/// narrows one field of `skippy_kv_page_desc` (a struct that crosses the FFI
+/// narrows one field of `llama_kv_page_desc` (a struct that crosses the FFI
 /// boundary on every KV-page export/import), and regenerates from the
 /// overlay. The real checkout is never modified.
 fn bindings_mutation_probe(
     llama_root: &std::path::Path,
     committed: &[(std::path::PathBuf, String)],
 ) {
+    let committed_skippy = &committed[0].1;
     let committed_llama = &committed[1].1;
     let overlay =
         std::env::temp_dir().join(format!("skippy-ffi-bindgen-probe-{}", std::process::id()));
@@ -262,6 +236,14 @@ fn bindings_mutation_probe(
         )
         .unwrap_or_else(|error| panic!("mutation probe cannot stage overlay: {error}"));
         copy_dir(&llama_root.join("tools/mtmd"), &overlay.join("tools/mtmd"))
+            .unwrap_or_else(|error| panic!("mutation probe cannot stage overlay: {error}"));
+        std::fs::create_dir_all(overlay.join("common"))
+            .and_then(|_| {
+                std::fs::copy(
+                    llama_root.join("common/stage-chat.h"),
+                    overlay.join("common/stage-chat.h"),
+                )
+            })
             .unwrap_or_else(|error| panic!("mutation probe cannot stage overlay: {error}"));
 
         // Narrow `token_start` from uint64_t to uint32_t: every field after
@@ -295,8 +277,14 @@ fn bindings_mutation_probe(
         assert_ne!(
             probe.llama, *committed_llama,
             "mutation probe: narrowing a consumed native struct field did not \
-             change the generated bindings; check mode is no longer sensitive \
+             change the generated llama bindings; check mode is no longer sensitive \
              to layout drift"
+        );
+        assert_ne!(
+            probe.skippy, *committed_skippy,
+            "mutation probe: narrowing a consumed native struct field did not \
+             change the generated stage/state bindings; check mode is no longer \
+             sensitive to layout drift"
         );
 
         // Prove the probe setup is sound: the untouched checkout regenerates
@@ -307,6 +295,11 @@ fn bindings_mutation_probe(
         assert_eq!(
             restored.llama, *committed_llama,
             "the llama.cpp checkout does not regenerate the committed bindings; \
+             run check mode without the selftest to see the real diff first"
+        );
+        assert_eq!(
+            restored.skippy, *committed_skippy,
+            "the llama.cpp checkout does not regenerate the committed stage bindings; \
              run check mode without the selftest to see the real diff first"
         );
     }));

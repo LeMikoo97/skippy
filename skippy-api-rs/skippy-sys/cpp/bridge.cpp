@@ -174,6 +174,64 @@ Result guarded(Body&& body) noexcept {
     }
 }
 
+// The staged and plan surface reports failure in-band - ok=false plus a
+// message - so guarded<Result> cannot shape it. lossy never throws: it
+// crosses into Rust's from_utf8_lossy, so a message with arbitrary bytes
+// from a hostile file survives instead of vanishing into a dropped catch.
+template <typename Result> Result in_band_failed(const std::string& message) noexcept {
+    Result result{};
+    result.ok = false;
+    result.error = rust::String::lossy(message);
+    return result;
+}
+// The (where, what) spelling keeps the concatenation inside its own catch:
+// a caller in a catch arm of a noexcept function must not allocate inline.
+template <typename Result> Result in_band_failed(const char* where, const char* what) noexcept {
+    try {
+        return in_band_failed<Result>(std::string(where) + ": " + what);
+    } catch (...) {
+        Result bare{};
+        bare.ok = false;
+        return bare;
+    }
+}
+
+// The out-of-memory arm must not allocate: in_band_failed's lossy conversion
+// builds a rust::String, and under bad_alloc that second allocation is a
+// terminate waiting inside noexcept - the run_pass trap. The flag alone is
+// the contract here, so the message stays empty.
+template <typename Result> Result in_band_oom() noexcept {
+    Result result{};
+    result.ok = false;
+    return result;
+}
+
+// The in-band mirror of guarded<>: the result reports failure through
+// ok=false plus a message, so the catch arms write that message instead of
+// a status. Every catch ladder on the staged and chain surface collapses
+// into one call; the prefix names the entry point that failed.
+template <typename Result, std::invocable Body>
+    requires std::same_as<std::invoke_result_t<Body>, Result>
+Result guarded_message(const char* where, Body&& body) noexcept {
+    try {
+        return std::forward<Body>(body)();
+    } catch (const std::bad_alloc&) {
+        return in_band_oom<Result>();
+    } catch (const std::exception& failure) {
+        try {
+            return in_band_failed<Result>(where, failure.what());
+        } catch (...) {
+            return in_band_oom<Result>();
+        }
+    } catch (...) {
+        try {
+            return in_band_failed<Result>(where, "unknown failure");
+        } catch (...) {
+            return in_band_oom<Result>();
+        }
+    }
+}
+
 // A Rust &[i32] is layout-compatible with Token; `scratch` is written only on
 // standard libraries without start_lifetime_as.
 std::span<const Token> as_tokens(rust::Slice<const std::int32_t> tokens,
@@ -2752,6 +2810,30 @@ StagedModelResult Bridge::load_staged_model_verify_rollback(rust::Str /*path*/,
     return {.ok = false, .error = rust::String::lossy(kCoreOnly), .model = nullptr};
 }
 
+StagedModelResult Bridge::open_staged_model(rust::Str /*path*/,
+                                            const StagedOpenConfigRecord& /*config*/) noexcept {
+    return guarded_message<StagedModelResult>("open_staged_model", [] {
+        return StagedModelResult{
+            .ok = false, .error = rust::String::lossy(kCoreOnly), .model = nullptr};
+    });
+}
+
+StagedModelResult
+Bridge::open_staged_model_from_parts(rust::Slice<const rust::String> /*paths*/,
+                                     const StagedOpenConfigRecord& /*config*/) noexcept {
+    return guarded_message<StagedModelResult>("open_staged_model_from_parts", [] {
+        return StagedModelResult{
+            .ok = false, .error = rust::String::lossy(kCoreOnly), .model = nullptr};
+    });
+}
+
+StagedOpResult Bridge::attach_mtp_draft_model(StagedModel& /*model*/, rust::Str /*path*/,
+                                              const StagedOpenConfigRecord& /*config*/) noexcept {
+    return guarded_message<StagedOpResult>("attach_mtp_draft_model", [] {
+        return StagedOpResult{.ok = false, .status = -1, .error = rust::String::lossy(kCoreOnly)};
+    });
+}
+
 StagedSessionResult Bridge::create_staged_session(const StagedModel& /*model*/) noexcept {
     return {.ok = false, .error = rust::String::lossy(kCoreOnly), .session = nullptr};
 }
@@ -3680,51 +3762,6 @@ VerifyWindowHostResult new_verify_window_host() noexcept {
         [] { return state_core_only<VerifyWindowHostResult>(); });
 }
 
-BorrowedStateOpResult
-borrowed_settle_verify_before_decode(BorrowedSkippySession* /*session*/,
-                                     VerifyWindowHostHandle& /*host*/,
-                                     const SessionStateHandle& /*session_state*/) noexcept {
-    return guarded<BorrowedStateOpResult>([] { return state_core_only<BorrowedStateOpResult>(); });
-}
-
-BorrowedStateOpResult borrowed_verify_tokens(BorrowedSkippySession* /*session*/,
-                                             VerifyWindowHostHandle& /*host*/,
-                                             SessionStateHandle& /*session_state*/,
-                                             rust::Slice<const std::int32_t> /*tokens*/,
-                                             rust::Vec<std::int32_t>& /*predicted_out*/) noexcept {
-    return guarded<BorrowedStateOpResult>([] { return state_core_only<BorrowedStateOpResult>(); });
-}
-
-VerifyFrameResult borrowed_verify_tokens_frame_sampled(
-    BorrowedSkippySession* /*session*/, VerifyWindowHostHandle& /*host*/,
-    SessionStateHandle& /*session_state*/, ChatSamplerHandle* /*sampler*/,
-    rust::Slice<const std::int32_t> /*tokens*/, const VerifyFrameRequestRecord& /*request*/,
-    rust::Slice<const std::uint8_t> /*input_payload*/, rust::Vec<std::int32_t>& /*predicted_out*/,
-    rust::Vec<std::uint8_t>& /*output_payload_out*/) noexcept {
-    return guarded<VerifyFrameResult>([] { return state_core_only<VerifyFrameResult>(); });
-}
-
-BorrowedStateOpResult borrowed_trim_session(BorrowedSkippySession* /*session*/,
-                                            VerifyWindowHostHandle& /*host*/,
-                                            SessionStateHandle& /*session_state*/,
-                                            ChatSamplerHandle* /*sampler*/,
-                                            std::int32_t /*target*/) noexcept {
-    return guarded<BorrowedStateOpResult>([] { return state_core_only<BorrowedStateOpResult>(); });
-}
-
-BorrowedStateOpResult borrowed_retire_verify_checkpoint(BorrowedSkippySession* /*session*/,
-                                                        VerifyWindowHostHandle& /*host*/,
-                                                        VerifyRetireSpecRecord /*spec*/) noexcept {
-    return guarded<BorrowedStateOpResult>([] { return state_core_only<BorrowedStateOpResult>(); });
-}
-
-StagedVerifyRollbackCountsResult
-borrowed_verify_rollback_counts(const BorrowedSkippySession* /*session*/,
-                                const VerifyWindowHostHandle& /*host*/) noexcept {
-    return guarded<StagedVerifyRollbackCountsResult>(
-        [] { return state_core_only<StagedVerifyRollbackCountsResult>(); });
-}
-
 BorrowedStateOpResult borrowed_trim_sequence(BorrowedLlamaContext* /*ctx*/,
                                              BorrowedTrimSequenceSpecRecord /*spec*/) noexcept {
     return guarded<BorrowedStateOpResult>([] { return state_core_only<BorrowedStateOpResult>(); });
@@ -3826,6 +3863,108 @@ MtpNativeOpResult configure_external_mtp_capture(BorrowedLlamaContext* /*ctx*/,
 MtpCaptureTakeResult take_external_mtp_embeddings(BorrowedLlamaContext* /*ctx*/) noexcept {
     return guarded<MtpCaptureTakeResult>(
         [] { return mtp_native_core_only<MtpCaptureTakeResult>(); });
+}
+
+// NOLINTNEXTLINE(skippy-bridge-barrier): constant POD in SKIPPY_SYS_CORE_ONLY; cannot throw
+SkippyAbiVersionRecord staged_abi_version() noexcept {
+    return SkippyAbiVersionRecord{.major = 0, .minor = 0, .patch = 0};
+}
+
+// NOLINTNEXTLINE(skippy-bridge-barrier): constant 0 in SKIPPY_SYS_CORE_ONLY; cannot throw
+std::uint64_t staged_abi_fingerprint() noexcept { return 0; }
+
+ChatParseJsonResult parse_chat_response_json(rust::Str /*generated_text*/,
+                                             rust::Str /*metadata_json*/,
+                                             bool /*is_partial*/) noexcept {
+    return guarded_message<ChatParseJsonResult>("parse_chat_response_json", [] {
+        return ChatParseJsonResult{
+            .ok = false, .status = -1, .message_json = {}, .error = rust::String::lossy(kCoreOnly)};
+    });
+}
+
+StagedBoundaryResult staged_model_input_activation_boundary(const StagedModel& /*model*/) noexcept {
+    return guarded_message<StagedBoundaryResult>("staged_model_input_activation_boundary", [] {
+        return StagedBoundaryResult{.ok = false,
+                                    .has_boundary = false,
+                                    .error = rust::String::lossy(kCoreOnly),
+                                    .boundary = {}};
+    });
+}
+
+StagedBoundaryResult
+staged_model_output_activation_boundary(const StagedModel& /*model*/) noexcept {
+    return guarded_message<StagedBoundaryResult>("staged_model_output_activation_boundary", [] {
+        return StagedBoundaryResult{.ok = false,
+                                    .has_boundary = false,
+                                    .error = rust::String::lossy(kCoreOnly),
+                                    .boundary = {}};
+    });
+}
+
+ChatTemplateJsonResult
+staged_model_apply_chat_template_json(const StagedModel& /*model*/,
+                                      const ChatTemplateJsonRequestRecord& /*request*/) noexcept {
+    return guarded_message<ChatTemplateJsonResult>("staged_model_apply_chat_template_json", [] {
+        return ChatTemplateJsonResult{.ok = false,
+                                      .status = -1,
+                                      .prompt = {},
+                                      .metadata_json = {},
+                                      .error = rust::String::lossy(kCoreOnly)};
+    });
+}
+
+// NOLINTNEXTLINE(skippy-bridge-barrier): constant nullptr in SKIPPY_SYS_CORE_ONLY; cannot throw
+const BorrowedLlamaModel* staged_model_llama_model(const StagedModel& /*model*/) noexcept {
+    return nullptr;
+}
+
+// NOLINTNEXTLINE(skippy-bridge-barrier): constant nullptr in SKIPPY_SYS_CORE_ONLY; cannot throw
+BorrowedLlamaContext* staged_model_llama_context(const StagedModel& /*model*/) noexcept {
+    return nullptr;
+}
+
+// NOLINTNEXTLINE(skippy-bridge-barrier): constant 0 in SKIPPY_SYS_CORE_ONLY; cannot throw
+std::int32_t staged_session_position(const StagedSession& /*session*/) noexcept { return 0; }
+
+StagedOpResult staged_session_set_position(StagedSession& /*session*/,
+                                           std::int32_t /*n_past*/) noexcept {
+    return guarded_message<StagedOpResult>("staged_session_set_position", [] {
+        return StagedOpResult{.ok = false, .status = -1, .error = rust::String::lossy(kCoreOnly)};
+    });
+}
+
+// NOLINTNEXTLINE(skippy-bridge-barrier): constant -1 in SKIPPY_SYS_CORE_ONLY; cannot throw
+std::int32_t staged_session_sequence_id(const StagedSession& /*session*/) noexcept { return -1; }
+
+StagedOpResult staged_session_begin_external_decode(StagedSession& /*session*/) noexcept {
+    return guarded_message<StagedOpResult>("staged_session_begin_external_decode", [] {
+        return StagedOpResult{.ok = false, .status = -1, .error = rust::String::lossy(kCoreOnly)};
+    });
+}
+
+StagedOpResult staged_session_end_external_decode(StagedSession& /*session*/) noexcept {
+    return guarded_message<StagedOpResult>("staged_session_end_external_decode", [] {
+        return StagedOpResult{.ok = false, .status = -1, .error = rust::String::lossy(kCoreOnly)};
+    });
+}
+
+StagedOpResult
+staged_session_restore_token_history(StagedSession& /*session*/,
+                                     rust::Slice<const std::int32_t> /*tokens*/) noexcept {
+    return guarded_message<StagedOpResult>("staged_session_restore_token_history", [] {
+        return StagedOpResult{.ok = false, .status = -1, .error = rust::String::lossy(kCoreOnly)};
+    });
+}
+
+StagedOpResult staged_session_reset(StagedSession& /*session*/) noexcept {
+    return guarded_message<StagedOpResult>("staged_session_reset", [] {
+        return StagedOpResult{.ok = false, .status = -1, .error = rust::String::lossy(kCoreOnly)};
+    });
+}
+
+// NOLINTNEXTLINE(skippy-bridge-barrier): constant nullptr in SKIPPY_SYS_CORE_ONLY; cannot throw
+BorrowedLlamaContext* staged_session_llama_context(const StagedSession& /*session*/) noexcept {
+    return nullptr;
 }
 } // namespace skippy::ffi
 
@@ -4003,64 +4142,6 @@ constexpr const char* kDiffusionUnbound =
 bool diffusion_bound() noexcept { return skippy_sys_dynamic_diffusion_available(); }
 bool causal_attn_bound() noexcept { return skippy_sys_dynamic_causal_attn_available(); }
 #endif
-
-// The staged and plan surface reports failure in-band - ok=false plus a
-// message - so guarded<Result> cannot shape it. lossy never throws: it
-// crosses into Rust's from_utf8_lossy, so a message with arbitrary bytes
-// from a hostile file survives instead of vanishing into a dropped catch.
-template <typename Result> Result in_band_failed(const std::string& message) noexcept {
-    Result result{};
-    result.ok = false;
-    result.error = rust::String::lossy(message);
-    return result;
-}
-// The (where, what) spelling keeps the concatenation inside its own catch:
-// a caller in a catch arm of a noexcept function must not allocate inline.
-template <typename Result> Result in_band_failed(const char* where, const char* what) noexcept {
-    try {
-        return in_band_failed<Result>(std::string(where) + ": " + what);
-    } catch (...) {
-        Result bare{};
-        bare.ok = false;
-        return bare;
-    }
-}
-
-// The out-of-memory arm must not allocate: in_band_failed's lossy conversion
-// builds a rust::String, and under bad_alloc that second allocation is a
-// terminate waiting inside noexcept - the run_pass trap. The flag alone is
-// the contract here, so the message stays empty.
-template <typename Result> Result in_band_oom() noexcept {
-    Result result{};
-    result.ok = false;
-    return result;
-}
-
-// The in-band mirror of guarded<>: the result reports failure through
-// ok=false plus a message, so the catch arms write that message instead of
-// a status. Every catch ladder on the staged and chain surface collapses
-// into one call; the prefix names the entry point that failed.
-template <typename Result, std::invocable Body>
-    requires std::same_as<std::invoke_result_t<Body>, Result>
-Result guarded_message(const char* where, Body&& body) noexcept {
-    try {
-        return std::forward<Body>(body)();
-    } catch (const std::bad_alloc&) {
-        return in_band_oom<Result>();
-    } catch (const std::exception& failure) {
-        try {
-            return in_band_failed<Result>(where, failure.what());
-        } catch (...) {
-            return in_band_oom<Result>();
-        }
-    } catch (...) {
-        try {
-            return in_band_failed<Result>(where, "unknown failure");
-        } catch (...) {
-            return in_band_oom<Result>();
-        }
-    }
-}
 
 constexpr NativePooling to_native(skippy::NativePooling pooling) noexcept {
     return static_cast<NativePooling>(std::to_underlying(pooling));
@@ -4402,6 +4483,171 @@ StagedModelResult Bridge::load_staged_model_verify_rollback(rust::Str path, std:
             result.model = std::make_unique<StagedModel>(std::move(*model));
             return result;
         });
+}
+
+namespace {
+
+constexpr skippy::TristateOverride from_ffi_tristate(StagedTristateOverride v) noexcept {
+    switch (v) {
+    case StagedTristateOverride::Auto: return skippy::TristateOverride::Auto;
+    case StagedTristateOverride::ForceFalse: return skippy::TristateOverride::ForceFalse;
+    case StagedTristateOverride::ForceTrue: return skippy::TristateOverride::ForceTrue;
+    }
+    return skippy::TristateOverride::Auto;
+}
+
+constexpr skippy::ModelLoadMode from_ffi_load_mode(StagedModelLoadMode m) noexcept {
+    switch (m) {
+    case StagedModelLoadMode::RuntimeSlice: return skippy::ModelLoadMode::RuntimeSlice;
+    case StagedModelLoadMode::LayerPackage: return skippy::ModelLoadMode::LayerPackage;
+    case StagedModelLoadMode::ArtifactSlice: return skippy::ModelLoadMode::ArtifactSlice;
+    }
+    return skippy::ModelLoadMode::LayerPackage;
+}
+
+constexpr skippy::MtpSourceMode from_ffi_mtp_source(StagedMtpSourceMode m) noexcept {
+    switch (m) {
+    case StagedMtpSourceMode::Disabled: return skippy::MtpSourceMode::Disabled;
+    case StagedMtpSourceMode::Integrated: return skippy::MtpSourceMode::Integrated;
+    case StagedMtpSourceMode::External: return skippy::MtpSourceMode::External;
+    }
+    return skippy::MtpSourceMode::Disabled;
+}
+
+constexpr skippy::ModelSplitMode from_ffi_split_mode(StagedModelSplitMode m) noexcept {
+    switch (m) {
+    case StagedModelSplitMode::Auto: return skippy::ModelSplitMode::Auto;
+    case StagedModelSplitMode::None: return skippy::ModelSplitMode::None;
+    case StagedModelSplitMode::Layer: return skippy::ModelSplitMode::Layer;
+    case StagedModelSplitMode::Row: return skippy::ModelSplitMode::Row;
+    case StagedModelSplitMode::Tensor: return skippy::ModelSplitMode::Tensor;
+    }
+    return skippy::ModelSplitMode::Auto;
+}
+
+std::vector<std::string> copy_rust_strings(const rust::Vec<rust::String>& src) {
+    std::vector<std::string> dst;
+    dst.reserve(src.size());
+    std::ranges::transform(src, std::back_inserter(dst),
+                           [](const rust::String& s) { return std::string(s); });
+    return dst;
+}
+
+skippy::llama::StagedOpenConfig from_ffi_staged_open_config(const StagedOpenConfigRecord& rec) {
+    return skippy::llama::StagedOpenConfig{
+        .stage_index = rec.stage_index,
+        .layer_start = rec.layer_start,
+        .layer_end = rec.layer_end,
+        .ctx_size = rec.ctx_size,
+        .lane_count = rec.lane_count,
+        .n_batch = rec.n_batch,
+        .n_ubatch = rec.n_ubatch,
+        .n_threads = rec.n_threads,
+        .n_threads_batch = rec.n_threads_batch,
+        .n_gpu_layers = rec.n_gpu_layers,
+        .mmap = rec.has_mmap ? std::optional<bool>{rec.mmap} : std::nullopt,
+        .mlock = rec.mlock,
+        .disable_repack = rec.disable_repack,
+        .direct_io = rec.direct_io,
+        .check_tensors = rec.check_tensors,
+        .no_host_buffer = rec.no_host_buffer,
+        .cache_type_k = rec.cache_type_k,
+        .cache_type_v = rec.cache_type_v,
+        .flash_attn_type = rec.flash_attn_type,
+        .load_mode = from_ffi_load_mode(rec.load_mode),
+        .mtp_source = from_ffi_mtp_source(rec.mtp_source),
+        .selected_backend_device = std::string(rec.selected_backend_device),
+        .main_gpu = rec.has_main_gpu ? std::optional<std::int32_t>{rec.main_gpu} : std::nullopt,
+        .split_mode = from_ffi_split_mode(rec.split_mode),
+        .glm_dsa_policy_profile = rec.glm_dsa_policy_profile,
+        .glm_dsa_policy_flags = rec.glm_dsa_policy_flags,
+        .glm_dsa_short_prefill_max_tokens = rec.glm_dsa_short_prefill_max_tokens,
+        .glm_dsa_direct_sparse_decode_max_top_k = rec.glm_dsa_direct_sparse_decode_max_top_k,
+        .glm_dsa_dense_sparse_mask_max_bytes = rec.glm_dsa_dense_sparse_mask_max_bytes,
+        .glm_dsa_compact_flash_min_kv = rec.glm_dsa_compact_flash_min_kv,
+        .kv_offload = from_ffi_tristate(rec.kv_offload),
+        .kv_unified = from_ffi_tristate(rec.kv_unified),
+        .swa_full = from_ffi_tristate(rec.swa_full),
+        .kv_pool_tokens = rec.kv_pool_tokens,
+        .kv_lazy_clear = from_ffi_tristate(rec.kv_lazy_clear),
+        .kv_release_pages = from_ffi_tristate(rec.kv_release_pages),
+        .kv_row_attention = from_ffi_tristate(rec.kv_row_attention),
+        .op_offload = from_ffi_tristate(rec.op_offload),
+        .host_experts =
+            skippy::LayerRange{.start = rec.host_expert_start, .end = rec.host_expert_end},
+        .recurrent_rollback_tokens = rec.recurrent_rollback_tokens,
+        .n_rs_resident = rec.n_rs_resident,
+        .execution_contract = std::string(rec.execution_contract),
+        .resident_identities = copy_rust_strings(rec.resident_identities),
+        .import_identities = copy_rust_strings(rec.import_identities),
+        .import_bindings = copy_rust_strings(rec.import_bindings),
+        .export_identities = copy_rust_strings(rec.export_identities),
+        .export_bindings = copy_rust_strings(rec.export_bindings),
+    };
+}
+
+} // namespace
+
+StagedModelResult Bridge::open_staged_model(rust::Str path,
+                                            const StagedOpenConfigRecord& config) noexcept {
+    return guarded_message<StagedModelResult>("open_staged_model", [&]() -> StagedModelResult {
+        const auto native_cfg = from_ffi_staged_open_config(config);
+        auto model = skippy::llama::StagedModel::open(std::string(path), native_cfg);
+        if (!model) {
+            return StagedModelResult{
+                .ok = false,
+                .error = rust::String::lossy(model.error().message),
+                .model = nullptr,
+            };
+        }
+        return StagedModelResult{
+            .ok = true,
+            .error = {},
+            .model = std::make_unique<StagedModel>(std::move(*model)),
+        };
+    });
+}
+
+StagedModelResult
+Bridge::open_staged_model_from_parts(rust::Slice<const rust::String> paths,
+                                     const StagedOpenConfigRecord& config) noexcept {
+    return guarded_message<StagedModelResult>(
+        "open_staged_model_from_parts", [&]() -> StagedModelResult {
+            std::vector<std::string> native_paths;
+            native_paths.reserve(paths.size());
+            std::ranges::transform(paths, std::back_inserter(native_paths),
+                                   [](const rust::String& s) { return std::string(s); });
+            const auto native_cfg = from_ffi_staged_open_config(config);
+            auto model = skippy::llama::StagedModel::open_from_parts(native_paths, native_cfg);
+            if (!model) {
+                return StagedModelResult{
+                    .ok = false,
+                    .error = rust::String::lossy(model.error().message),
+                    .model = nullptr,
+                };
+            }
+            return StagedModelResult{
+                .ok = true,
+                .error = {},
+                .model = std::make_unique<StagedModel>(std::move(*model)),
+            };
+        });
+}
+
+StagedOpResult Bridge::attach_mtp_draft_model(StagedModel& model, rust::Str path,
+                                              const StagedOpenConfigRecord& config) noexcept {
+    return guarded_message<StagedOpResult>("attach_mtp_draft_model", [&]() -> StagedOpResult {
+        const auto native_cfg = from_ffi_staged_open_config(config);
+        const auto res = model.get().attach_mtp_draft_model(std::string(path), native_cfg);
+        if (!res) {
+            return StagedOpResult{
+                .ok = false,
+                .status = res.error().status,
+                .error = rust::String::lossy(res.error().message),
+            };
+        }
+        return StagedOpResult{.ok = true, .status = 0, .error = {}};
+    });
 }
 
 StagedSessionResult Bridge::create_staged_session(const StagedModel& model) noexcept {
@@ -8439,170 +8685,6 @@ Bridge::staged_verify_rollback_counts(const StagedSession& session,
     });
 }
 
-// NOLINTBEGIN(skippy-no-raw-pointer): borrowed skippy_session and optional ChatSamplerHandle validated at native boundary
-BorrowedStateOpResult
-borrowed_settle_verify_before_decode(BorrowedSkippySession* session, VerifyWindowHostHandle& host,
-                                     const SessionStateHandle& session_state) noexcept {
-    return guarded<BorrowedStateOpResult>([&] {
-        const auto res = skippy::llama::borrowed_settle_verify_before_decode(
-            session, host.impl().host, session_state.get());
-        if (!res) return state_failed<BorrowedStateOpResult>(res.error());
-        return BorrowedStateOpResult{.status = StateStatus::Ok, .error = {}};
-    });
-}
-
-BorrowedStateOpResult borrowed_verify_tokens(BorrowedSkippySession* session,
-                                             VerifyWindowHostHandle& host,
-                                             SessionStateHandle& session_state,
-                                             rust::Slice<const std::int32_t> tokens,
-                                             rust::Vec<std::int32_t>& predicted_out) noexcept {
-    return guarded<BorrowedStateOpResult>([&] {
-        std::vector<Token> token_scratch;
-        const std::span<const Token> token_span =
-            tokens.empty() ? std::span<const Token>{} : as_tokens(tokens, token_scratch);
-        const auto res = skippy::llama::borrowed_verify_tokens(session, host.impl().host,
-                                                               session_state.get(), token_span);
-        if (!res) return state_failed<BorrowedStateOpResult>(res.error());
-        predicted_out.clear();
-        predicted_out.reserve(res->size());
-        std::ranges::transform(*res, std::back_inserter(predicted_out),
-                               [](Token tok) { return std::to_underlying(tok); });
-        return BorrowedStateOpResult{.status = StateStatus::Ok, .error = {}};
-    });
-}
-
-VerifyFrameResult borrowed_verify_tokens_frame_sampled(
-    BorrowedSkippySession* session, VerifyWindowHostHandle& host, SessionStateHandle& session_state,
-    ChatSamplerHandle* sampler, rust::Slice<const std::int32_t> tokens,
-    const VerifyFrameRequestRecord& request, rust::Slice<const std::uint8_t> input_payload,
-    rust::Vec<std::int32_t>& predicted_out, rust::Vec<std::uint8_t>& output_payload_out) noexcept {
-    return guarded<VerifyFrameResult>([&] {
-        std::optional<llama_activation_frame_desc> c_input_desc;
-        if (request.has_input_desc) {
-            const auto parsed = from_ffi_frame_desc(request.input_desc);
-            if (!parsed) {
-                return state_failed<VerifyFrameResult>(
-                    skippy::llama::StateErrorCode::InvalidArgument, parsed.error().message);
-            }
-            const auto converted = to_c_activation_desc(*parsed);
-            if (!converted) return state_failed<VerifyFrameResult>(converted.error());
-            c_input_desc = *converted;
-        }
-        const auto frontier_id =
-            skippy::ActivationIdentity::from_bytes(request.output_frontier_identity);
-        const auto top_lp = from_ffi_top_logprobs(request.has_top_logprobs, request.top_logprobs);
-        if (!top_lp) {
-            return state_failed<VerifyFrameResult>(skippy::llama::StateErrorCode::InvalidArgument,
-                                                   top_lp.error().message);
-        }
-
-        std::vector<Token> token_scratch;
-        const std::span<const Token> token_span =
-            tokens.empty() ? std::span<const Token>{} : as_tokens(tokens, token_scratch);
-        const skippy::llama::VerifyFrameRequest native_req{
-            .tokens = token_span,
-            .sampler = sampler != nullptr ? &sampler->get() : nullptr,
-            .input_desc = c_input_desc ? &*c_input_desc : nullptr,
-            .input_payload = as_const_bytes(input_payload),
-            .emit_activation_frame = request.emit_activation_frame,
-            .is_terminal_stage = request.is_terminal_stage,
-            .max_draft_tokens = request.max_draft_tokens,
-            .stage_range = skippy::LayerRange{.start = request.stage_layer_start,
-                                              .end = request.stage_layer_end},
-            .producer_stage_index = request.producer_stage_index,
-            .output_frontier_identity =
-                frontier_id.has_value() ? *frontier_id : skippy::ActivationIdentity::zero(),
-            .top_logprobs = *top_lp,
-            .record_signal = request.record_signal,
-        };
-        const auto res = skippy::llama::borrowed_verify_tokens_frame_sampled(
-            session, host.impl().host, session_state.get(), native_req);
-        if (!res) return state_failed<VerifyFrameResult>(res.error());
-
-        VerifyFrameResult out{};
-        out.status = StateStatus::Ok;
-        if (res->output_desc.part_count > 0U && res->output_desc.version != 0U) {
-            auto ffi_desc = from_c_activation_desc(res->output_desc);
-            if (!ffi_desc) return state_failed<VerifyFrameResult>(ffi_desc.error());
-            out.has_output_desc = true;
-            out.output_desc = std::move(*ffi_desc);
-        }
-        out.mtp_draft = to_ffi_mtp_proposal(res->mtp_draft);
-        out.sampled_logprobs.reserve(res->sampled_logprobs.size());
-        std::ranges::transform(
-            res->sampled_logprobs, std::back_inserter(out.sampled_logprobs),
-            [](const skippy::TokenLogprobs& lp) { return to_ffi_session_logprobs(lp); });
-        if (res->last_signal.has_value()) {
-            out.has_last_signal = true;
-            out.last_signal = to_ffi(*res->last_signal);
-        }
-
-        predicted_out.clear();
-        predicted_out.reserve(res->predicted_tokens.size());
-        std::ranges::transform(res->predicted_tokens, std::back_inserter(predicted_out),
-                               [](Token tok) { return std::to_underlying(tok); });
-        output_payload_out.clear();
-        output_payload_out.reserve(res->output_payload.size());
-        std::ranges::transform(res->output_payload, std::back_inserter(output_payload_out),
-                               [](std::byte byte) { return std::to_integer<std::uint8_t>(byte); });
-        return out;
-    });
-}
-
-BorrowedStateOpResult borrowed_trim_session(BorrowedSkippySession* session,
-                                            VerifyWindowHostHandle& host,
-                                            SessionStateHandle& session_state,
-                                            ChatSamplerHandle* sampler,
-                                            std::int32_t target) noexcept {
-    return guarded<BorrowedStateOpResult>([&] {
-        const auto pos = skippy::SessionPosition::make(target);
-        if (!pos) {
-            return state_failed<BorrowedStateOpResult>(
-                skippy::llama::StateErrorCode::InvalidArgument,
-                "session trim target must be non-negative");
-        }
-        const auto res = skippy::llama::borrowed_trim_session(
-            session, host.impl().host, session_state.get(), *pos,
-            sampler != nullptr ? &sampler->get() : nullptr);
-        if (!res) return state_failed<BorrowedStateOpResult>(res.error());
-        return BorrowedStateOpResult{.status = StateStatus::Ok, .error = {}};
-    });
-}
-
-BorrowedStateOpResult borrowed_retire_verify_checkpoint(BorrowedSkippySession* session,
-                                                        VerifyWindowHostHandle& host,
-                                                        VerifyRetireSpecRecord spec) noexcept {
-    return guarded<BorrowedStateOpResult>([&] {
-        const auto res =
-            skippy::llama::borrowed_retire_verify_checkpoint(session, host.impl().host,
-                                                             skippy::llama::VerifyRetireSpec{
-                                                                 .token_start = spec.token_start,
-                                                                 .token_count = spec.token_count,
-                                                             });
-        if (!res) return state_failed<BorrowedStateOpResult>(res.error());
-        return BorrowedStateOpResult{.status = StateStatus::Ok, .error = {}};
-    });
-}
-
-StagedVerifyRollbackCountsResult
-borrowed_verify_rollback_counts(const BorrowedSkippySession* session,
-                                const VerifyWindowHostHandle& host) noexcept {
-    return guarded<StagedVerifyRollbackCountsResult>([&] {
-        const auto res = skippy::llama::borrowed_verify_rollback_counts(session, host.impl().host);
-        if (!res) return state_failed<StagedVerifyRollbackCountsResult>(res.error());
-        return StagedVerifyRollbackCountsResult{
-            .status = StateStatus::Ok,
-            .counts =
-                SessionVerifyRollbackCounts{
-                    .in_place = res->in_place,
-                    .checkpointed = res->checkpointed,
-                },
-            .error = {},
-        };
-    });
-}
-// NOLINTEND(skippy-no-raw-pointer)
-
 // NOLINTNEXTLINE(skippy-no-raw-pointer): borrowed llama_context validated at native verify boundary
 BorrowedStateOpResult borrowed_trim_sequence(BorrowedLlamaContext* ctx,
                                              BorrowedTrimSequenceSpecRecord spec) noexcept {
@@ -8612,6 +8694,286 @@ BorrowedStateOpResult borrowed_trim_sequence(BorrowedLlamaContext* ctx,
         if (!res) return state_failed<BorrowedStateOpResult>(res.error());
         return BorrowedStateOpResult{.status = StateStatus::Ok, .error = {}};
     });
+}
+
+namespace {
+
+ActivationPartDescRecord to_ffi_c_part_desc(const llama_activation_part_desc& raw) noexcept {
+    std::array<std::uint8_t, 32> id{};
+    std::ranges::copy(raw.identity, id.begin());
+    const auto gt = static_cast<ggml_type>(raw.ggml_type);
+    const std::uint64_t block_size = skippy::narrow<std::uint64_t>(ggml_blck_size(gt)).value_or(0U);
+    const std::uint64_t type_bytes = skippy::narrow<std::uint64_t>(ggml_type_size(gt)).value_or(0U);
+    std::array<std::int64_t, 4> dims{};
+    std::ranges::copy(raw.dimensions, dims.begin());
+    std::array<std::uint64_t, 4> strides{};
+    std::ranges::copy(raw.byte_strides, strides.begin());
+    constexpr std::uint32_t kOptionalPartFlag = 1U;
+    return ActivationPartDescRecord{
+        .identity = id,
+        .block_spec =
+            ActivationBlockSpecRecord{
+                .ggml_type_id = raw.ggml_type,
+                .block_size = block_size,
+                .type_bytes = type_bytes,
+            },
+        .rank = raw.rank,
+        .token_axis = raw.token_axis,
+        .optional = (raw.flags & kOptionalPartFlag) != 0U,
+        .dimensions = dims,
+        .byte_strides = strides,
+        .payload_offset = raw.payload_offset,
+        .payload_bytes = raw.payload_bytes,
+    };
+}
+
+ActivationBoundaryDescRecord to_ffi_boundary_desc(const llama_activation_boundary_desc& raw) {
+    std::array<std::uint8_t, 32> frontier{};
+    std::ranges::copy(raw.frontier_identity, frontier.begin());
+    const std::size_t count = std::min<std::size_t>(raw.part_count, LLAMA_ACTIVATION_MAX_PARTS);
+    rust::Vec<ActivationPartDescRecord> parts;
+    parts.reserve(count);
+    std::ranges::transform(
+        std::span<const llama_activation_part_desc>{raw.parts, count}, std::back_inserter(parts),
+        [](const llama_activation_part_desc& part) { return to_ffi_c_part_desc(part); });
+    return ActivationBoundaryDescRecord{
+        .version = raw.version,
+        .frontier_identity = frontier,
+        .parts = std::move(parts),
+    };
+}
+
+} // namespace
+
+// NOLINTNEXTLINE(skippy-bridge-barrier): nothrow C-ABI value getter; nothing can throw across it
+SkippyAbiVersionRecord staged_abi_version() noexcept {
+    const struct llama_skippy_abi_version ver = skippy::llama::staged_abi_version();
+    return SkippyAbiVersionRecord{
+        .major = ver.major,
+        .minor = ver.minor,
+        .patch = ver.patch,
+    };
+}
+
+// NOLINTNEXTLINE(skippy-bridge-barrier): nothrow C-ABI scalar getter; nothing can throw across it
+std::uint64_t staged_abi_fingerprint() noexcept { return skippy::llama::staged_abi_fingerprint(); }
+
+ChatParseJsonResult parse_chat_response_json(rust::Str generated_text, rust::Str metadata_json,
+                                             bool is_partial) noexcept {
+    return guarded_message<ChatParseJsonResult>("parse_chat_response_json", [&]() {
+        const auto res = skippy::llama::StagedModel::parse_chat_response_json(
+            as_view(generated_text), as_view(metadata_json), is_partial);
+        if (!res) {
+            return ChatParseJsonResult{
+                .ok = false,
+                .status = res.error().status,
+                .message_json = {},
+                .error = rust::String::lossy(res.error().message),
+            };
+        }
+        return ChatParseJsonResult{
+            .ok = true,
+            .status = 0,
+            .message_json = rust::String::lossy(*res),
+            .error = {},
+        };
+    });
+}
+
+StagedBoundaryResult staged_model_input_activation_boundary(const StagedModel& model) noexcept {
+    return guarded_message<StagedBoundaryResult>("staged_model_input_activation_boundary", [&]() {
+        const auto boundary = model.get().input_activation_boundary();
+        if (!boundary) {
+            return StagedBoundaryResult{
+                .ok = true,
+                .has_boundary = false,
+                .error = {},
+                .boundary = {},
+            };
+        }
+        return StagedBoundaryResult{
+            .ok = true,
+            .has_boundary = true,
+            .error = {},
+            .boundary = to_ffi_boundary_desc(*boundary),
+        };
+    });
+}
+
+StagedBoundaryResult staged_model_output_activation_boundary(const StagedModel& model) noexcept {
+    return guarded_message<StagedBoundaryResult>("staged_model_output_activation_boundary", [&]() {
+        const auto boundary = model.get().output_activation_boundary();
+        if (!boundary) {
+            return StagedBoundaryResult{
+                .ok = true,
+                .has_boundary = false,
+                .error = {},
+                .boundary = {},
+            };
+        }
+        return StagedBoundaryResult{
+            .ok = true,
+            .has_boundary = true,
+            .error = {},
+            .boundary = to_ffi_boundary_desc(*boundary),
+        };
+    });
+}
+
+ChatTemplateJsonResult
+staged_model_apply_chat_template_json(const StagedModel& model,
+                                      const ChatTemplateJsonRequestRecord& request) noexcept {
+    return guarded_message<ChatTemplateJsonResult>("staged_model_apply_chat_template_json", [&]() {
+        const skippy::llama::ChatTemplateJsonRequest native_req{
+            .messages_json = as_view(request.messages_json),
+            .tools_json = request.has_tools_json
+                              ? std::optional<std::string_view>{as_view(request.tools_json)}
+                              : std::nullopt,
+            .tool_choice_json =
+                request.has_tool_choice_json
+                    ? std::optional<std::string_view>{as_view(request.tool_choice_json)}
+                    : std::nullopt,
+            .add_assistant = request.add_assistant,
+            .enable_thinking = request.has_enable_thinking
+                                   ? std::optional<bool>{request.enable_thinking}
+                                   : std::nullopt,
+            .parallel_tool_calls = request.parallel_tool_calls,
+            .reasoning_format_name =
+                request.has_reasoning_format_name
+                    ? std::optional<std::string_view>{as_view(request.reasoning_format_name)}
+                    : std::nullopt,
+            .chat_template_kwargs_json =
+                request.has_chat_template_kwargs_json
+                    ? std::optional<std::string_view>{as_view(request.chat_template_kwargs_json)}
+                    : std::nullopt,
+            .chat_template = request.has_chat_template
+                                 ? std::optional<std::string_view>{as_view(request.chat_template)}
+                                 : std::nullopt,
+            .use_jinja = request.use_jinja,
+            .grammar = request.has_grammar
+                           ? std::optional<std::string_view>{as_view(request.grammar)}
+                           : std::nullopt,
+            .json_schema = request.has_json_schema
+                               ? std::optional<std::string_view>{as_view(request.json_schema)}
+                               : std::nullopt,
+            .skip_chat_parsing = request.skip_chat_parsing,
+        };
+        const auto res = model.get().apply_chat_template_json(native_req);
+        if (!res) {
+            return ChatTemplateJsonResult{
+                .ok = false,
+                .status = res.error().status,
+                .prompt = {},
+                .metadata_json = {},
+                .error = rust::String::lossy(res.error().message),
+            };
+        }
+        return ChatTemplateJsonResult{
+            .ok = true,
+            .status = 0,
+            .prompt = rust::String::lossy(res->prompt),
+            .metadata_json = rust::String::lossy(res->metadata_json),
+            .error = {},
+        };
+    });
+}
+
+// NOLINTNEXTLINE(skippy-bridge-barrier): nothrow non-owning handle accessor; cannot throw
+const BorrowedLlamaModel* staged_model_llama_model(const StagedModel& model) noexcept {
+    return model.get().llama_model();
+}
+
+// NOLINTNEXTLINE(skippy-bridge-barrier): nothrow non-owning handle accessor; cannot throw
+BorrowedLlamaContext* staged_model_llama_context(const StagedModel& model) noexcept {
+    return model.get().llama_context();
+}
+
+// NOLINTNEXTLINE(skippy-bridge-barrier): nothrow accessor; cannot throw
+std::int32_t staged_session_position(const StagedSession& session) noexcept {
+    return session.get().position();
+}
+
+StagedOpResult staged_session_set_position(StagedSession& session, std::int32_t n_past) noexcept {
+    return guarded_message<StagedOpResult>("staged_session_set_position", [&]() {
+        const auto res = session.get().set_position(n_past);
+        if (!res) {
+            return StagedOpResult{
+                .ok = false,
+                .status = res.error().status,
+                .error = rust::String::lossy(res.error().message),
+            };
+        }
+        return StagedOpResult{.ok = true, .status = 0, .error = {}};
+    });
+}
+
+// NOLINTNEXTLINE(skippy-bridge-barrier): nothrow accessor; cannot throw
+std::int32_t staged_session_sequence_id(const StagedSession& session) noexcept {
+    return session.get().sequence_id();
+}
+
+StagedOpResult staged_session_begin_external_decode(StagedSession& session) noexcept {
+    return guarded_message<StagedOpResult>("staged_session_begin_external_decode", [&]() {
+        const auto res = session.get().begin_external_decode();
+        if (!res) {
+            return StagedOpResult{
+                .ok = false,
+                .status = res.error().status,
+                .error = rust::String::lossy(res.error().message),
+            };
+        }
+        return StagedOpResult{.ok = true, .status = 0, .error = {}};
+    });
+}
+
+StagedOpResult staged_session_end_external_decode(StagedSession& session) noexcept {
+    return guarded_message<StagedOpResult>("staged_session_end_external_decode", [&]() {
+        const auto res = session.get().end_external_decode();
+        if (!res) {
+            return StagedOpResult{
+                .ok = false,
+                .status = res.error().status,
+                .error = rust::String::lossy(res.error().message),
+            };
+        }
+        return StagedOpResult{.ok = true, .status = 0, .error = {}};
+    });
+}
+
+StagedOpResult
+staged_session_restore_token_history(StagedSession& session,
+                                     rust::Slice<const std::int32_t> tokens) noexcept {
+    return guarded_message<StagedOpResult>("staged_session_restore_token_history", [&]() {
+        const auto res = session.get().restore_token_history(
+            std::span<const llama_token>{tokens.data(), tokens.size()});
+        if (!res) {
+            return StagedOpResult{
+                .ok = false,
+                .status = res.error().status,
+                .error = rust::String::lossy(res.error().message),
+            };
+        }
+        return StagedOpResult{.ok = true, .status = 0, .error = {}};
+    });
+}
+
+StagedOpResult staged_session_reset(StagedSession& session) noexcept {
+    return guarded_message<StagedOpResult>("staged_session_reset", [&]() {
+        const auto res = session.get().reset();
+        if (!res) {
+            return StagedOpResult{
+                .ok = false,
+                .status = res.error().status,
+                .error = rust::String::lossy(res.error().message),
+            };
+        }
+        return StagedOpResult{.ok = true, .status = 0, .error = {}};
+    });
+}
+
+// NOLINTNEXTLINE(skippy-bridge-barrier): nothrow non-owning handle accessor; cannot throw
+BorrowedLlamaContext* staged_session_llama_context(const StagedSession& session) noexcept {
+    return session.get().llama_context();
 }
 
 struct MtpScratchHandle::Impl {

@@ -1,4 +1,4 @@
-From 176d2fe622a7f8356919f97d84cef14b0dea8add Mon Sep 17 00:00:00 2001
+From 96afd71a09762a52b91f69700692a00c7f2dc89e Mon Sep 17 00:00:00 2001
 From: Daniel Winter <danielwinterw@gmail.com>
 Date: Sun, 27 Sep 2026 21:12:21 +1000
 Subject: [PATCH] models: add Laya decision model support
@@ -34,7 +34,6 @@ Changes from the upstream draft:
 
 Co-authored-by: ZhangYu <zhangyub@uniontech.com>
 ---
- include/skippy/common.h   |    2 +-
  src/CMakeLists.txt        |    3 +-
  src/llama-arch.cpp        |   33 +
  src/llama-arch.h          |   20 +
@@ -44,40 +43,27 @@ Co-authored-by: ZhangYu <zhangyub@uniontech.com>
  tools/laya/laya-cli.cpp   |  670 ++++++++++++++++++
  tools/laya/laya.cpp       | 1356 +++++++++++++++++++++++++++++++++++++
  tools/laya/laya.h         |  156 +++++
- 10 files changed, 2269 insertions(+), 2 deletions(-)
+ 9 files changed, 2268 insertions(+), 1 deletion(-)
  create mode 100644 tools/laya/CMakeLists.txt
  create mode 100644 tools/laya/laya-cli.cpp
  create mode 100644 tools/laya/laya.cpp
  create mode 100644 tools/laya/laya.h
 
-diff --git a/include/skippy/common.h b/include/skippy/common.h
-index 48b47b93c89db971b46b267092a46a64266cf5ec..3fb52f974bb3904f34533cb16bc8c4b8a728d1bc 100644
---- a/include/skippy/common.h
-+++ b/include/skippy/common.h
-@@ -46,7 +46,7 @@ extern "C" {
- 
- #define SKIPPY_ABI_VERSION_MAJOR 0
- #define SKIPPY_ABI_VERSION_MINOR 1
--#define SKIPPY_ABI_VERSION_PATCH 74
-+#define SKIPPY_ABI_VERSION_PATCH 76
- 
- #if defined(_MSC_VER)
- #define SKIPPY_DEPRECATED(message) __declspec(deprecated(message))
 diff --git a/src/CMakeLists.txt b/src/CMakeLists.txt
-index c683fd738c4730dc7a4780a5ccb7b8e73e86b26c..e418505731a6e77b760b5152d7433e9b78857a05 100644
+index b2d358ac04397403a7fc35289ac158dc78409fc8..cbcc324a1e6fb4b95b29d32d24582a878db04df6 100644
 --- a/src/CMakeLists.txt
 +++ b/src/CMakeLists.txt
-@@ -85,6 +85,7 @@ add_library(llama
+@@ -77,6 +77,7 @@ add_library(llama
+             skippy/stage_execution_contract.cpp
              skippy/state_memory.cpp
              skippy/state_effects.cpp
-             skippy/tokenization.cpp
 +            ../tools/laya/laya.cpp
              unicode.h
              ${LLAMA_MODELS_SOURCES}
              )
-@@ -113,7 +114,7 @@ set_source_files_properties(${LLAMA_MODELS_SOURCES}
- 
- configure_file(llama-version.h.in ${CMAKE_CURRENT_BINARY_DIR}/llama-version.h @ONLY)
+@@ -133,7 +134,7 @@ endif()
+ set(LLAMA_SKIPPY_ABI_FINGERPRINT "UINT64_C(0x${_skippy_abi_hex})")
+ configure_file(llama-skippy-abi-fingerprint.h.in ${CMAKE_CURRENT_BINARY_DIR}/llama-skippy-abi-fingerprint.h @ONLY)
  
 -target_include_directories(llama PRIVATE . ../common ${CMAKE_CURRENT_BINARY_DIR})
 +target_include_directories(llama PRIVATE . ../common ../tools/laya ${CMAKE_CURRENT_BINARY_DIR})

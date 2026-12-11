@@ -231,7 +231,7 @@ impl StageModel {
             n_values: values.len(),
             values: values.as_ptr(),
         };
-        let ctx = llama_context(self.inner.raw)?;
+        let ctx = llama_context(&self.inner)?;
         let scratch = self
             .inner
             .receipt_scratch
@@ -278,7 +278,7 @@ impl StageModel {
         if tokens.is_empty() || tokens.len() != positions.len() {
             return Err(anyhow!("an entry evaluation needs a position per token"));
         }
-        let ctx = llama_context(self.inner.raw)?;
+        let ctx = llama_context(&self.inner)?;
         let scratch = self
             .inner
             .receipt_scratch

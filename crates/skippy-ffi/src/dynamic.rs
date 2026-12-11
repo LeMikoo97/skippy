@@ -5,14 +5,12 @@ use std::{
 };
 
 use crate::llama_draft::LlamaDraftApi;
-use crate::runtime::{SkippyModelOpenFromPartsWithEventsFn, SkippyModelOpenWithEventsFn};
 use crate::{
-    ABI_VERSION_MAJOR, ABI_VERSION_MINOR, ABI_VERSION_PATCH, AbiVersion, ActivationBoundaryDesc,
-    Error, LlamaLogCallback, LlamaModelQuantizeParams, LlamaPerfContextFn, Model, MtmdBitmap,
-    MtmdContext, MtmdContextParams, MtmdDecoderPos, MtmdGenAudioInfo, MtmdHelperBitmapWrapper,
-    MtmdHelperDecodeBudget, MtmdHelperGenAudio, MtmdHelperGenAudioInput, MtmdHelperInitOpt,
-    MtmdHelperVideo, MtmdInputChunkType, MtmdInputChunks, MtmdInputText, NativeRuntimeLoadError,
-    Opaque, RuntimeConfig, Session, SkippyModelAttachMtpDraftModelFn, Status,
+    ABI_VERSION_MAJOR, ABI_VERSION_MINOR, ABI_VERSION_PATCH, AbiVersion, LlamaLogCallback,
+    LlamaModelQuantizeParams, LlamaPerfContextFn, MtmdBitmap, MtmdContext, MtmdContextParams,
+    MtmdDecoderPos, MtmdGenAudioInfo, MtmdHelperBitmapWrapper, MtmdHelperDecodeBudget,
+    MtmdHelperGenAudio, MtmdHelperGenAudioInput, MtmdHelperInitOpt, MtmdHelperVideo,
+    MtmdInputChunkType, MtmdInputChunks, MtmdInputText, NativeRuntimeLoadError, Opaque,
     runtime_abi_supported,
 };
 
@@ -72,19 +70,22 @@ fn symbols() -> &'static Symbols {
         .expect("Skippy native runtime library has not been loaded")
 }
 
-type SkippyAbiVersionFn = unsafe extern "C" fn() -> AbiVersion;
+type LlamaSkippyAbiVersionFn = unsafe extern "C" fn() -> AbiVersion;
+type LlamaSkippyAbiFingerprintFn = unsafe extern "C" fn() -> u64;
 
 fn check_runtime_abi(libraries: &[Library]) -> Result<(), NativeRuntimeLoadError> {
     let mut abi_version = None;
     for library in libraries.iter().rev() {
-        if let Ok(symbol) = unsafe { library.get::<SkippyAbiVersionFn>(b"skippy_abi_version\0") } {
+        if let Ok(symbol) =
+            unsafe { library.get::<LlamaSkippyAbiVersionFn>(b"llama_skippy_abi_version\0") }
+        {
             abi_version = Some(unsafe { symbol() });
             break;
         }
     }
     let Some(version) = abi_version else {
         return Err(NativeRuntimeLoadError::Load(
-            "native runtime symbol not found: skippy_abi_version".to_string(),
+            "native runtime symbol not found: llama_skippy_abi_version".to_string(),
         ));
     };
     if !runtime_abi_supported(version) {
@@ -97,6 +98,25 @@ fn check_runtime_abi(libraries: &[Library]) -> Result<(), NativeRuntimeLoadError
             ABI_VERSION_MINOR,
             ABI_VERSION_PATCH,
         )));
+    }
+    let mut abi_fingerprint = None;
+    for library in libraries.iter().rev() {
+        if let Ok(symbol) = unsafe {
+            library.get::<LlamaSkippyAbiFingerprintFn>(b"llama_skippy_abi_fingerprint\0")
+        } {
+            abi_fingerprint = Some(unsafe { symbol() });
+            break;
+        }
+    }
+    let Some(fingerprint) = abi_fingerprint else {
+        return Err(NativeRuntimeLoadError::Load(
+            "native runtime symbol not found: llama_skippy_abi_fingerprint".to_string(),
+        ));
+    };
+    if fingerprint == 0 {
+        return Err(NativeRuntimeLoadError::Load(
+            "native runtime ABI fingerprint is zero".to_string(),
+        ));
     }
     Ok(())
 }
@@ -172,24 +192,8 @@ dynamic_symbols! {
     ggml_log_set(log_callback: LlamaLogCallback, user_data: *mut c_void);
     llama_model_quantize_default_params() -> LlamaModelQuantizeParams;
     llama_model_quantize(fname_inp: *const c_char, fname_out: *const c_char, params: *const LlamaModelQuantizeParams) -> u32;
-    skippy_error_free(error: *mut Error);
-    skippy_model_open(path: *const c_char, config: *const RuntimeConfig, out_model: *mut *mut Model, out_error: *mut *mut Error) -> Status;
-    skippy_model_open_from_parts(paths: *const *const c_char, path_count: usize, config: *const RuntimeConfig, out_model: *mut *mut Model, out_error: *mut *mut Error) -> Status;
-    skippy_model_free(model: *mut Model, out_error: *mut *mut Error) -> Status;
-    skippy_model_llama_model(model: *const Model) -> *const Opaque;
-    skippy_model_llama_context(model: *mut Model) -> *mut Opaque;
-    skippy_model_output_activation_boundary(model: *const Model, out_desc: *mut ActivationBoundaryDesc) -> bool;
-    skippy_model_input_activation_boundary(model: *const Model, out_desc: *mut ActivationBoundaryDesc) -> bool;
-    skippy_session_create(model: *mut Model, out_session: *mut *mut Session, out_error: *mut *mut Error) -> Status;
-    skippy_session_llama_context(session: *mut Session) -> *mut Opaque;
-    skippy_session_position(session: *const Session) -> i32;
-    skippy_session_sequence_id(session: *const Session) -> i32;
-    skippy_session_begin_external_decode(session: *mut Session, out_error: *mut *mut Error) -> Status;
-    skippy_session_end_external_decode(session: *mut Session, out_error: *mut *mut Error) -> Status;
-    skippy_session_set_position(session: *mut Session, n_past: i32, out_error: *mut *mut Error) -> Status;
-    skippy_session_restore_token_history(session: *mut Session, token_ids: *const i32, token_count: usize, out_error: *mut *mut Error) -> Status;
-    skippy_session_reset(session: *mut Session, out_error: *mut *mut Error) -> Status;
-    skippy_session_free(session: *mut Session, out_error: *mut *mut Error) -> Status;
+    llama_skippy_abi_version() -> AbiVersion;
+    llama_skippy_abi_fingerprint() -> u64;
     mtmd_default_marker() -> *const c_char;
     mtmd_helper_log_set(log_callback: LlamaLogCallback, user_data: *mut c_void);
     mtmd_context_params_default() -> MtmdContextParams;
@@ -233,40 +237,6 @@ dynamic_symbols! {
 // Older runtimes may lack these and callers must check availability first.
 // -----------------------------------------------------------------------
 
-type SkippyAbiFeaturesFn = unsafe extern "C" fn() -> u64;
-type SkippyApplyChatTemplateJsonFn = unsafe extern "C" fn(
-    model: *mut Model,
-    messages_json: *const c_char,
-    tools_json: *const c_char,
-    tool_choice_json: *const c_char,
-    add_assistant: bool,
-    override_enable_thinking: bool,
-    enable_thinking: bool,
-    parallel_tool_calls: bool,
-    reasoning_format: *const c_char,
-    chat_template_kwargs: *const c_char,
-    chat_template: *const c_char,
-    use_jinja: bool,
-    grammar: *const c_char,
-    json_schema: *const c_char,
-    skip_chat_parsing: bool,
-    output_text: *mut c_char,
-    output_text_capacity: usize,
-    out_text_bytes: *mut usize,
-    output_metadata_json: *mut c_char,
-    output_metadata_json_capacity: usize,
-    out_metadata_json_bytes: *mut usize,
-    out_error: *mut *mut Error,
-) -> Status;
-type SkippyParseChatResponseJsonFn = unsafe extern "C" fn(
-    generated_text: *const c_char,
-    metadata_json: *const c_char,
-    is_partial: bool,
-    output_message_json: *mut c_char,
-    output_message_json_capacity: usize,
-    out_message_json_bytes: *mut usize,
-    out_error: *mut *mut Error,
-) -> Status;
 pub(crate) type LlamaModelStateFn = unsafe extern "C" fn(model: *const Opaque) -> bool;
 
 impl Symbols {
@@ -326,12 +296,6 @@ pub fn lookup_loaded_symbol(name_with_nul: &[u8]) -> *const c_void {
     SYMBOLS.get().map_or(std::ptr::null(), |symbols| {
         symbols.lookup_address(name_with_nul)
     })
-}
-
-pub fn skippy_abi_features_optional() -> Option<SkippyAbiFeaturesFn> {
-    static CACHE: OnceLock<Option<SkippyAbiFeaturesFn>> = OnceLock::new();
-    *CACHE
-        .get_or_init(|| symbols().lookup_optional::<SkippyAbiFeaturesFn>(b"skippy_abi_features\0"))
 }
 
 /// Graph reuse counters. Optional: a runtime that predates this symbol must
@@ -447,128 +411,4 @@ pub(crate) fn llama_draft_api() -> Option<&'static LlamaDraftApi> {
             })
         })
         .as_ref()
-}
-
-pub fn skippy_model_open_with_events_fn() -> Option<SkippyModelOpenWithEventsFn> {
-    static CACHE: OnceLock<Option<SkippyModelOpenWithEventsFn>> = OnceLock::new();
-    *CACHE.get_or_init(|| {
-        symbols().lookup_optional::<SkippyModelOpenWithEventsFn>(b"skippy_model_open_with_events\0")
-    })
-}
-
-pub fn skippy_model_attach_mtp_draft_model_fn() -> Option<SkippyModelAttachMtpDraftModelFn> {
-    static CACHE: OnceLock<Option<SkippyModelAttachMtpDraftModelFn>> = OnceLock::new();
-    *CACHE.get_or_init(|| {
-        symbols().lookup_optional::<SkippyModelAttachMtpDraftModelFn>(
-            b"skippy_model_attach_mtp_draft_model\0",
-        )
-    })
-}
-
-pub fn skippy_model_open_from_parts_with_events_fn() -> Option<SkippyModelOpenFromPartsWithEventsFn>
-{
-    static CACHE: OnceLock<Option<SkippyModelOpenFromPartsWithEventsFn>> = OnceLock::new();
-    *CACHE.get_or_init(|| {
-        symbols().lookup_optional::<SkippyModelOpenFromPartsWithEventsFn>(
-            b"skippy_model_open_from_parts_with_events\0",
-        )
-    })
-}
-
-fn skippy_apply_chat_template_json_fn() -> Option<SkippyApplyChatTemplateJsonFn> {
-    static CACHE: OnceLock<Option<SkippyApplyChatTemplateJsonFn>> = OnceLock::new();
-    *CACHE.get_or_init(|| {
-        symbols()
-            .lookup_optional::<SkippyApplyChatTemplateJsonFn>(b"skippy_apply_chat_template_json\0")
-    })
-}
-
-fn skippy_parse_chat_response_json_fn() -> Option<SkippyParseChatResponseJsonFn> {
-    static CACHE: OnceLock<Option<SkippyParseChatResponseJsonFn>> = OnceLock::new();
-    *CACHE.get_or_init(|| {
-        symbols()
-            .lookup_optional::<SkippyParseChatResponseJsonFn>(b"skippy_parse_chat_response_json\0")
-    })
-}
-
-#[allow(clippy::missing_safety_doc, clippy::too_many_arguments)]
-pub unsafe fn skippy_apply_chat_template_json(
-    model: *mut Model,
-    messages_json: *const c_char,
-    tools_json: *const c_char,
-    tool_choice_json: *const c_char,
-    add_assistant: bool,
-    override_enable_thinking: bool,
-    enable_thinking: bool,
-    parallel_tool_calls: bool,
-    reasoning_format: *const c_char,
-    chat_template_kwargs: *const c_char,
-    chat_template: *const c_char,
-    use_jinja: bool,
-    grammar: *const c_char,
-    json_schema: *const c_char,
-    skip_chat_parsing: bool,
-    output_text: *mut c_char,
-    output_text_capacity: usize,
-    out_text_bytes: *mut usize,
-    output_metadata_json: *mut c_char,
-    output_metadata_json_capacity: usize,
-    out_metadata_json_bytes: *mut usize,
-    out_error: *mut *mut Error,
-) -> Status {
-    let Some(function) = skippy_apply_chat_template_json_fn() else {
-        return Status::Unsupported;
-    };
-    unsafe {
-        function(
-            model,
-            messages_json,
-            tools_json,
-            tool_choice_json,
-            add_assistant,
-            override_enable_thinking,
-            enable_thinking,
-            parallel_tool_calls,
-            reasoning_format,
-            chat_template_kwargs,
-            chat_template,
-            use_jinja,
-            grammar,
-            json_schema,
-            skip_chat_parsing,
-            output_text,
-            output_text_capacity,
-            out_text_bytes,
-            output_metadata_json,
-            output_metadata_json_capacity,
-            out_metadata_json_bytes,
-            out_error,
-        )
-    }
-}
-
-#[allow(clippy::missing_safety_doc, clippy::too_many_arguments)]
-pub unsafe fn skippy_parse_chat_response_json(
-    generated_text: *const c_char,
-    metadata_json: *const c_char,
-    is_partial: bool,
-    output_message_json: *mut c_char,
-    output_message_json_capacity: usize,
-    out_message_json_bytes: *mut usize,
-    out_error: *mut *mut Error,
-) -> Status {
-    let Some(function) = skippy_parse_chat_response_json_fn() else {
-        return Status::Unsupported;
-    };
-    unsafe {
-        function(
-            generated_text,
-            metadata_json,
-            is_partial,
-            output_message_json,
-            output_message_json_capacity,
-            out_message_json_bytes,
-            out_error,
-        )
-    }
 }

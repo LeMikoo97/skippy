@@ -1,4 +1,4 @@
-From 5aa19130d8cc2aff261570b34c766b4e00d81f5e Mon Sep 17 00:00:00 2001
+From 3d0a000a9018446b6b891b98d035f09d0b6f8e90 Mon Sep 17 00:00:00 2001
 From: Codex <codex@openai.com>
 Date: Sun, 20 Sep 2026 11:19:07 +1000
 Subject: [PATCH] skippy: export llama_diffusion_canvas_length
@@ -10,9 +10,8 @@ Co-authored-by: Michael Neale <14976+michaelneale@users.noreply.github.com>
 Signed-off-by: Michael Neale <14976+michaelneale@users.noreply.github.com>
 ---
  include/llama.h                | 3 +++
- include/skippy/common.h        | 2 +-
  src/models/diffusion-gemma.cpp | 5 +++++
- 3 files changed, 9 insertions(+), 1 deletion(-)
+ 2 files changed, 8 insertions(+)
 
 diff --git a/include/llama.h b/include/llama.h
 index d68caa838a5dc14d871c588e7fc9d914e0431ca6..406dd2b38f7bede769402503129e47065394e40c 100644
@@ -28,19 +27,6 @@ index d68caa838a5dc14d871c588e7fc9d914e0431ca6..406dd2b38f7bede769402503129e4706
      LLAMA_API int32_t llama_model_n_ctx_train  (const struct llama_model * model);
      LLAMA_API int32_t llama_model_n_embd       (const struct llama_model * model);
      LLAMA_API int32_t llama_model_n_embd_inp   (const struct llama_model * model);
-diff --git a/include/skippy/common.h b/include/skippy/common.h
-index 055c5beb3da9a8e5775cb2dad8052f77bafbc585..48b47b93c89db971b46b267092a46a64266cf5ec 100644
---- a/include/skippy/common.h
-+++ b/include/skippy/common.h
-@@ -46,7 +46,7 @@ extern "C" {
- 
- #define SKIPPY_ABI_VERSION_MAJOR 0
- #define SKIPPY_ABI_VERSION_MINOR 1
--#define SKIPPY_ABI_VERSION_PATCH 72
-+#define SKIPPY_ABI_VERSION_PATCH 74
- 
- #if defined(_MSC_VER)
- #define SKIPPY_DEPRECATED(message) __declspec(deprecated(message))
 diff --git a/src/models/diffusion-gemma.cpp b/src/models/diffusion-gemma.cpp
 index 02ba1e47c87f17296dccbe61a16770827e30376b..aa552e055dce3cef8e4c9e0bfb828b8ccbf3bbb1 100644
 --- a/src/models/diffusion-gemma.cpp

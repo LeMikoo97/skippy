@@ -241,6 +241,23 @@ impl ActivationBoundaryDesc {
         Ok(())
     }
 
+    pub(crate) fn from_skippy_boundary(desc: &skippy::ActivationBoundaryDescriptor) -> Result<Self> {
+        if desc.parts.is_empty() || desc.parts.len() > ACTIVATION_MAX_PARTS {
+            bail!("activation boundary part count is invalid");
+        }
+        let mut parts = [ActivationPartDesc::default(); ACTIVATION_MAX_PARTS];
+        for (dst, src) in parts.iter_mut().zip(&desc.parts) {
+            *dst = ActivationPartDesc::from_skippy_descriptor(src);
+        }
+        Ok(Self {
+            version: desc.version,
+            part_count: u32::try_from(desc.parts.len())
+                .context("activation boundary part count exceeds u32")?,
+            frontier_identity: desc.frontier_identity,
+            parts,
+        })
+    }
+
     pub(crate) fn to_skippy(&self) -> Result<skippy::ActivationBoundarySpec> {
         let parts = self
             .parts()?

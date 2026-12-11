@@ -79,8 +79,8 @@ int main(
         return 1;
     }
 
-    const auto info = skippy::llama::borrowed_model_workload_info(
-        skippy_model_llama_model(model->native()), skippy_session_llama_context(session->native()));
+    const auto info =
+        skippy::llama::borrowed_model_workload_info(model->llama_model(), session->llama_context());
     if (!info) {
         std::cerr << "workload info failed: " << info.error().message << "\n";
         return 1;

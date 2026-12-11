@@ -5,21 +5,19 @@
 //! Rust, so one bad id aborted the whole process. Ids can come from API
 //! callers and from peer stages, so they are range-checked here first.
 
+use std::ffi::c_void;
+
 use anyhow::{Result, anyhow, bail};
-use skippy_ffi::Model as RawModel;
 
 /// Number of tokens in the model's vocabulary; valid ids are `0..size`.
-pub(crate) fn vocabulary_size(raw: *mut RawModel) -> Result<usize> {
-    if raw.is_null() {
-        bail!("model is not loaded");
+pub(crate) fn vocabulary_size(staged: &skippy::StagedModel<'static>) -> Result<usize> {
+    let model = staged.llama_model();
+    if model.is_null() {
+        bail!("model has no native llama model");
     }
-    // SAFETY: `raw` is a live Skippy model; the llama model and vocabulary it
-    // returns are owned by it and only read here.
+    // SAFETY: `staged` owns a live native llama model whose vocabulary handle is read-only.
     let size = unsafe {
-        let model: *const skippy_ffi::Opaque = skippy_ffi::skippy_model_llama_model(raw).cast();
-        if model.is_null() {
-            bail!("model has no native llama model");
-        }
+        let model: *const skippy_ffi::Opaque = model.cast::<c_void>().cast();
         let vocab = skippy_ffi::llama_model_get_vocab(model);
         if vocab.is_null() {
             bail!("model has no vocabulary");

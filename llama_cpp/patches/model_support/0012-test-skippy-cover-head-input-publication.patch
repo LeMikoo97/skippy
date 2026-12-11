@@ -1,4 +1,4 @@
-From 1ca77055dfe0e7dc2a323fcb6d6089a9d6bc95f2 Mon Sep 17 00:00:00 2001
+From cc4a011a110c722827bea7947f2c98d693a42d37 Mon Sep 17 00:00:00 2001
 From: Mesh-LLM CI <ci@mesh-llm.local>
 Date: Mon, 9 Nov 2026 09:20:42 +1100
 Subject: [PATCH] test(skippy): cover head-input publication and stage capture
@@ -15,10 +15,10 @@ case runs in native-rollback mode.
  3 files changed, 131 insertions(+), 17 deletions(-)
 
 diff --git a/src/CMakeLists.txt b/src/CMakeLists.txt
-index 1f170272015b195fd1b878254a646efc6ff0b8ce..7f95d8018e32c156a97fdbc790a9966bb88a6164 100644
+index e1be3f8918ea2f1c1e6f90c164e570797cb59de2..1c851bea6912ec9b66eace4dfa1f0912cde6077f 100644
 --- a/src/CMakeLists.txt
 +++ b/src/CMakeLists.txt
-@@ -764,6 +764,19 @@ if (LLAMA_STAGE_BUILD_TESTS)
+@@ -777,6 +777,19 @@ if (LLAMA_STAGE_BUILD_TESTS)
      set_tests_properties(skippy_noalloc_graph_planning_recurrent_rollback PROPERTIES
          FIXTURES_REQUIRED skippy-noalloc-nemotron-h-fixture)
  

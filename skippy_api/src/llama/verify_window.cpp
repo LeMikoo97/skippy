@@ -26,32 +26,6 @@ namespace {
 
 constexpr std::size_t kErrBufBytes = 256;
 
-struct ErrorSlot {
-    skippy_error* raw = nullptr; // NOLINT(skippy-no-raw-pointer): owning cell for the ABI's error
-
-    ErrorSlot() = default;
-    ErrorSlot(const ErrorSlot&) = delete;
-    ErrorSlot& operator=(const ErrorSlot&) = delete;
-
-    ~ErrorSlot() {
-        if (raw != nullptr) skippy_error_free(raw);
-    }
-};
-
-[[nodiscard]] constexpr StateErrorCode map_status(enum skippy_status status) noexcept {
-    switch (status) {
-    case SKIPPY_STATUS_INVALID_ARGUMENT: return StateErrorCode::InvalidArgument;
-    case SKIPPY_STATUS_UNSUPPORTED: return StateErrorCode::Unsupported;
-    case SKIPPY_STATUS_BUFFER_TOO_SMALL: return StateErrorCode::BufferTooSmall;
-    case SKIPPY_STATUS_OK:
-    case SKIPPY_STATUS_ERROR:
-    case SKIPPY_STATUS_IO_ERROR:
-    case SKIPPY_STATUS_MODEL_ERROR:
-    case SKIPPY_STATUS_RUNTIME_ERROR: return StateErrorCode::RuntimeError;
-    }
-    return StateErrorCode::RuntimeError;
-}
-
 [[nodiscard]] constexpr StateErrorCode map_state_status(enum llama_state_status status) noexcept {
     switch (status) {
     case LLAMA_STATE_INVALID_ARGUMENT: return StateErrorCode::InvalidArgument;
@@ -77,11 +51,10 @@ struct ErrorSlot {
     }
 }
 
-[[nodiscard]] std::unexpected<StateFailure> make_skippy_failure(enum skippy_status status,
-                                                                const ErrorSlot& error) noexcept {
-    return fail_with(map_status(status), error.raw != nullptr && error.raw->message != nullptr
-                                             ? error.raw->message
-                                             : "");
+[[nodiscard]] std::unexpected<StateFailure>
+make_staged_failure(const StagedFailure& failure) noexcept {
+    return fail_with(map_state_status(static_cast<enum llama_state_status>(failure.status)),
+                     failure.message);
 }
 
 [[nodiscard]] constexpr std::string_view
@@ -104,7 +77,7 @@ describe_verify_error(skippy::VerifyWindowError err) noexcept {
 
 // NOLINTBEGIN(skippy-no-raw-pointer): borrowed non-owning handles extracted from active StagedSession
 struct SessionTarget {
-    skippy_session* raw = nullptr;
+    StagedSession* session = nullptr;
     llama_context* ctx = nullptr;
     const llama_model* model = nullptr;
     SequenceId seq_id{0};
@@ -112,24 +85,24 @@ struct SessionTarget {
 };
 
 [[nodiscard]] std::expected<SessionTarget, StateFailure>
-extract_session_target(skippy_session* raw) noexcept {
-    if (raw == nullptr) {
+extract_session_target(StagedSession& session) noexcept {
+    if (!session.is_open()) {
         return fail_with(StateErrorCode::InvalidArgument, "an active session is required");
     }
-    llama_context* const ctx = skippy_session_llama_context(raw);
+    llama_context* const ctx = session.llama_context();
     const llama_model* const model = ctx != nullptr ? llama_get_model(ctx) : nullptr;
     if (ctx == nullptr || model == nullptr) {
         return fail_with(StateErrorCode::InvalidArgument, "session has no active llama context");
     }
-    const std::int32_t seq_raw = skippy_session_sequence_id(raw);
-    const std::int32_t pos_raw = skippy_session_position(raw);
+    const std::int32_t seq_raw = session.sequence_id();
+    const std::int32_t pos_raw = session.position();
     const auto pos = SessionPosition::make(pos_raw);
     if (seq_raw < 0 || !pos.has_value()) {
         return fail_with(StateErrorCode::InvalidArgument,
                          "session sequence id or position is invalid");
     }
     return SessionTarget{
-        .raw = raw,
+        .session = &session,
         .ctx = ctx,
         .model = model,
         .seq_id = SequenceId{seq_raw},
@@ -138,16 +111,14 @@ extract_session_target(skippy_session* raw) noexcept {
 }
 
 [[nodiscard]] std::expected<void, StateFailure>
-sync_native_session_position_and_history(skippy_session* raw, SessionPosition target,
+sync_native_session_position_and_history(StagedSession& session, SessionPosition target,
                                          std::span<const Token> history) noexcept {
     const auto target_i32 = skippy::narrow<std::int32_t>(target.as_size());
     if (!target_i32.has_value()) {
         return fail_with(StateErrorCode::InvalidArgument, "session position exceeds int32_t range");
     }
-    ErrorSlot error;
-    const skippy_status pos_status = skippy_session_set_position(raw, *target_i32, &error.raw);
-    if (pos_status != SKIPPY_STATUS_OK) {
-        return make_skippy_failure(pos_status, error);
+    if (const auto pos_res = session.set_position(*target_i32); !pos_res.has_value()) {
+        return make_staged_failure(pos_res.error());
     }
     if (target.as_size() == 0U) {
         return {};
@@ -161,11 +132,9 @@ sync_native_session_position_and_history(skippy_session* raw, SessionPosition ta
         native_tokens.reserve(history.size());
         std::ranges::transform(history, std::back_inserter(native_tokens),
                                [](Token tok) noexcept { return static_cast<llama_token>(tok); });
-        ErrorSlot hist_error;
-        const skippy_status hist_status = skippy_session_restore_token_history(
-            raw, native_tokens.data(), native_tokens.size(), &hist_error.raw);
-        if (hist_status != SKIPPY_STATUS_OK) {
-            return make_skippy_failure(hist_status, hist_error);
+        if (const auto hist_res = session.restore_token_history(native_tokens);
+            !hist_res.has_value()) {
+            return make_staged_failure(hist_res.error());
         }
         return {};
     } catch (const std::bad_alloc&) {
@@ -913,10 +882,9 @@ std::expected<void, StateFailure> borrowed_trim_attention_sequence(llama_context
 }
 // NOLINTEND(skippy-no-raw-pointer)
 
-// NOLINTBEGIN(skippy-no-raw-pointer): borrowed non-owning skippy_session handles
 std::expected<void, StateFailure>
-borrowed_settle_verify_before_decode(skippy_session* session, VerifyWindowHostState& host,
-                                     const skippy::SessionState& session_state) noexcept {
+settle_verify_before_decode(StagedSession& session, VerifyWindowHostState& host,
+                            const skippy::SessionState& session_state) noexcept {
     auto target = extract_session_target(session);
     if (!target.has_value()) return std::unexpected(std::move(target).error());
     if (!llama_memory_needs_verify_checkpoint(target->ctx)) return {};
@@ -925,20 +893,19 @@ borrowed_settle_verify_before_decode(skippy_session* session, VerifyWindowHostSt
 }
 
 std::expected<std::vector<Token>, StateFailure>
-borrowed_verify_tokens(skippy_session* session, VerifyWindowHostState& host,
-                       skippy::SessionState& session_state,
-                       std::span<const Token> tokens) noexcept {
+verify_tokens(StagedSession& session, VerifyWindowHostState& host,
+              skippy::SessionState& session_state, std::span<const Token> tokens) noexcept {
     VerifyFrameRequest req{};
     req.tokens = tokens;
-    auto res = borrowed_verify_tokens_frame_sampled(session, host, session_state, req);
+    auto res = verify_tokens_frame_sampled(session, host, session_state, req);
     if (!res.has_value()) return std::unexpected(std::move(res).error());
     return std::move(res->predicted_tokens);
 }
 
 std::expected<VerifyFrameOutput, StateFailure>
-borrowed_verify_tokens_frame_sampled(skippy_session* session, VerifyWindowHostState& host,
-                                     skippy::SessionState& session_state,
-                                     const VerifyFrameRequest& request) noexcept {
+verify_tokens_frame_sampled(StagedSession& session, VerifyWindowHostState& host,
+                            skippy::SessionState& session_state,
+                            const VerifyFrameRequest& request) noexcept {
     try {
         auto target = extract_session_target(session);
         if (!target.has_value()) return std::unexpected(std::move(target).error());
@@ -991,7 +958,7 @@ borrowed_verify_tokens_frame_sampled(skippy_session* session, VerifyWindowHostSt
             return fail_with(StateErrorCode::RuntimeError, "failed to record verified tokens");
         }
         if (const auto sync = sync_native_session_position_and_history(
-                target->raw, bounds->token_end(), session_state.token_history());
+                *target->session, bounds->token_end(), session_state.token_history());
             !sync.has_value()) {
             return std::unexpected(sync.error());
         }
@@ -1032,11 +999,10 @@ borrowed_verify_tokens_frame_sampled(skippy_session* session, VerifyWindowHostSt
     }
 }
 
-std::expected<void, StateFailure> borrowed_trim_session(skippy_session* session,
-                                                        VerifyWindowHostState& host,
-                                                        skippy::SessionState& session_state,
-                                                        SessionPosition target,
-                                                        ChatSampler* sampler) noexcept {
+std::expected<void, StateFailure> trim_session(StagedSession& session, VerifyWindowHostState& host,
+                                               skippy::SessionState& session_state,
+                                               SessionPosition target,
+                                               ChatSampler* sampler) noexcept {
     try {
         auto session_target = extract_session_target(session);
         if (!session_target.has_value()) return std::unexpected(std::move(session_target).error());
@@ -1067,7 +1033,7 @@ std::expected<void, StateFailure> borrowed_trim_session(skippy_session* session,
             sampler->accept_pending(session_state.token_history());
         }
         if (const auto sync = sync_native_session_position_and_history(
-                session_target->raw, target, session_state.token_history());
+                *session_target->session, target, session_state.token_history());
             !sync.has_value()) {
             return std::unexpected(sync.error());
         }
@@ -1095,9 +1061,9 @@ std::expected<void, StateFailure> borrowed_trim_session(skippy_session* session,
     }
 }
 
-std::expected<void, StateFailure>
-borrowed_retire_verify_checkpoint(skippy_session* session, VerifyWindowHostState& host,
-                                  VerifyRetireSpec spec) noexcept {
+std::expected<void, StateFailure> retire_verify_checkpoint(StagedSession& session,
+                                                           VerifyWindowHostState& host,
+                                                           VerifyRetireSpec spec) noexcept {
     auto session_target = extract_session_target(session);
     if (!session_target.has_value()) return std::unexpected(std::move(session_target).error());
     if (!llama_memory_needs_verify_checkpoint(session_target->ctx)) {
@@ -1130,50 +1096,11 @@ borrowed_retire_verify_checkpoint(skippy_session* session, VerifyWindowHostState
 }
 
 std::expected<VerifyRollbackCounters, StateFailure>
-borrowed_verify_rollback_counts(const skippy_session* session,
-                                const VerifyWindowHostState& host) noexcept {
-    if (session == nullptr) {
+verify_rollback_counts(const StagedSession& session, const VerifyWindowHostState& host) noexcept {
+    if (!session.is_open()) {
         return fail_with(StateErrorCode::InvalidArgument, "an active session is required");
     }
     return host.tracker().counters();
-}
-// NOLINTEND(skippy-no-raw-pointer)
-
-std::expected<void, StateFailure>
-settle_verify_before_decode(StagedSession& session, VerifyWindowHostState& host,
-                            const skippy::SessionState& session_state) noexcept {
-    return borrowed_settle_verify_before_decode(session.native(), host, session_state);
-}
-
-std::expected<std::vector<Token>, StateFailure>
-verify_tokens(StagedSession& session, VerifyWindowHostState& host,
-              skippy::SessionState& session_state, std::span<const Token> tokens) noexcept {
-    return borrowed_verify_tokens(session.native(), host, session_state, tokens);
-}
-
-std::expected<VerifyFrameOutput, StateFailure>
-verify_tokens_frame_sampled(StagedSession& session, VerifyWindowHostState& host,
-                            skippy::SessionState& session_state,
-                            const VerifyFrameRequest& request) noexcept {
-    return borrowed_verify_tokens_frame_sampled(session.native(), host, session_state, request);
-}
-
-std::expected<void, StateFailure> trim_session(StagedSession& session, VerifyWindowHostState& host,
-                                               skippy::SessionState& session_state,
-                                               SessionPosition target,
-                                               ChatSampler* sampler) noexcept {
-    return borrowed_trim_session(session.native(), host, session_state, target, sampler);
-}
-
-std::expected<void, StateFailure> retire_verify_checkpoint(StagedSession& session,
-                                                           VerifyWindowHostState& host,
-                                                           VerifyRetireSpec spec) noexcept {
-    return borrowed_retire_verify_checkpoint(session.native(), host, spec);
-}
-
-std::expected<VerifyRollbackCounters, StateFailure>
-verify_rollback_counts(const StagedSession& session, const VerifyWindowHostState& host) noexcept {
-    return borrowed_verify_rollback_counts(session.native(), host);
 }
 
 } // namespace skippy::llama

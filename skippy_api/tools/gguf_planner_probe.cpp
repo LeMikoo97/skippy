@@ -199,82 +199,20 @@ int main(
             std::cout << "staged open: config rejected (" << static_cast<int>(load.error())
                       << ")\n";
         } else {
-            // The plan borrows its strings from an arena; the loader wants
-            // NUL-terminated C strings, so own() them before converting.
+            // The plan borrows its strings from an arena; own() copies them into
+            // a StageSpec for StagedModel::open (which configures llama-stage.h).
             const auto spec = skippy::llama::own(*load, skippy::VerifyRollback::native_default());
-            auto config = skippy_runtime_config_default();
-            config.stage_index = spec.stage_index;
-            config.layer_start = spec.layers.start;
-            config.layer_end = spec.layers.end;
-            config.ctx_size = 512;
-            config.n_batch = 512;
-            config.n_ubatch = 512;
-            config.n_gpu_layers = 999;
-            config.load_mode = SKIPPY_LOAD_MODE_LAYER_PACKAGE;
-            config.execution_contract = spec.execution_contract.c_str();
-
-            std::vector<const char*> residents;
-            residents.reserve(spec.resident_identities.size());
-            for (const std::string& name : spec.resident_identities) {
-                residents.push_back(
-                    name.c_str()); // NOLINT(performance-inefficient-vector-operation): one of the six hand-rolled c-string loops the upstream skippy_bytes_ref patch deletes (docs/TYPE_DESIGN.md T5 disposition)
-            }
-            config.resident_tensor_names = residents.empty() ? nullptr : residents.data();
-            config.resident_tensor_name_count = residents.size();
-
-            std::vector<const char*> import_ids;
-            import_ids.reserve(spec.import_identities.size());
-            std::vector<const char*> import_bindings;
-            import_bindings.reserve(spec.import_bindings.size());
-            for (const std::string& name : spec.import_identities) {
-                import_ids.push_back(
-                    name.c_str()); // NOLINT(performance-inefficient-vector-operation): one of the six hand-rolled c-string loops the upstream skippy_bytes_ref patch deletes (docs/TYPE_DESIGN.md T5 disposition)
-            }
-            for (const std::string& name : spec.import_bindings) {
-                import_bindings.push_back(
-                    name.c_str()); // NOLINT(performance-inefficient-vector-operation): one of the six hand-rolled c-string loops the upstream skippy_bytes_ref patch deletes (docs/TYPE_DESIGN.md T5 disposition)
-            }
-            config.activation_import_identities = import_ids.empty() ? nullptr : import_ids.data();
-            config.activation_import_identity_count = import_ids.size();
-            config.activation_import_bindings =
-                import_bindings.empty() ? nullptr : import_bindings.data();
-
-            std::vector<const char*> export_ids;
-            export_ids.reserve(spec.export_identities.size());
-            std::vector<const char*> export_bindings;
-            export_bindings.reserve(spec.export_bindings.size());
-            for (const std::string& name : spec.export_identities) {
-                export_ids.push_back(
-                    name.c_str()); // NOLINT(performance-inefficient-vector-operation): one of the six hand-rolled c-string loops the upstream skippy_bytes_ref patch deletes (docs/TYPE_DESIGN.md T5 disposition)
-            }
-            for (const std::string& name : spec.export_bindings) {
-                export_bindings.push_back(
-                    name.c_str()); // NOLINT(performance-inefficient-vector-operation): one of the six hand-rolled c-string loops the upstream skippy_bytes_ref patch deletes (docs/TYPE_DESIGN.md T5 disposition)
-            }
-            config.activation_export_identities = export_ids.empty() ? nullptr : export_ids.data();
-            config.activation_export_identity_count = export_ids.size();
-            config.activation_export_bindings =
-                export_bindings.empty() ? nullptr : export_bindings.data();
-
-            skippy_model* model = nullptr;
-            skippy_error* error = nullptr;
             const auto start_ms = std::chrono::steady_clock::now();
-            const auto status = skippy_model_open(path.c_str(), &config, &model, &error);
+            const auto staged = skippy::llama::StagedModel::open(path, spec);
             const double open_ms = std::chrono::duration<double, std::milli>(
                                        std::chrono::steady_clock::now() - start_ms)
                                        .count();
-            if (status != SKIPPY_STATUS_OK) {
-                std::cout << "staged open: rejected after " << open_ms << " ms: "
-                          << (error != nullptr && error->message != nullptr ? error->message : "?")
-                          << "\n";
-                if (error != nullptr) skippy_error_free(error);
+            if (!staged) {
+                std::cout << "staged open: rejected after " << open_ms
+                          << " ms: " << staged.error().message << "\n";
             } else {
                 std::cout << "staged open: ok in " << open_ms << " ms, layers ["
-                          << config.layer_start << ", " << config.layer_end << ")\n";
-                if (const auto freed = skippy_model_free(model, nullptr);
-                    freed != SKIPPY_STATUS_OK) {
-                    std::cout << "staged free: status " << static_cast<int>(freed) << "\n";
-                }
+                          << staged->layers().start << ", " << staged->layers().end << ")\n";
             }
         }
     }

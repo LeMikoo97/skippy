@@ -31,10 +31,7 @@
 #include "llama-stage.h"
 #include "llama-state.h"
 #include "llama.h"
-
-#include "skippy/activation.h"
-#include "skippy/common.h"
-#include "skippy/runtime.h"
+#include "stage-chat.h"
 
 #ifdef SKIPPY_HAS_WHISPER
 #include "whisper.h"
@@ -86,6 +83,7 @@ namespace {
       (ggml_backend_buffer_type_t buft, size_t size), (buft, size))                                \
     X(ggml_backend_buft_get_device, ggml_backend_dev_t, (ggml_backend_buffer_type_t buft), (buft)) \
     X(ggml_backend_dev_backend_reg, ggml_backend_reg_t, (ggml_backend_dev_t device), (device))     \
+    X(ggml_backend_dev_by_name, ggml_backend_dev_t, (const char* name), (name))                    \
     X(ggml_backend_dev_count, size_t, (void), ())                                                  \
     X(ggml_backend_dev_get, ggml_backend_dev_t, (size_t index), (index))                           \
     X(ggml_backend_dev_get_props, void,                                                            \
@@ -426,14 +424,18 @@ namespace {
       (struct llama_context * ctx, llama_receipt_state_fn on_state, void* user_data,               \
        bool* out_recurrent, char* err_buf, size_t err_cap),                                        \
       (ctx, on_state, user_data, out_recurrent, err_buf, err_cap))                                 \
-    /* skippy/common.h */                                                                          \
-    X(skippy_error_free, void, (struct skippy_error * error), (error))                             \
     /* llama-stage.h */                                                                            \
     X(llama_context_activation_export_at, bool,                                                    \
       (const struct llama_context* ctx, size_t index, struct llama_activation_part_desc* out_part, \
        const struct ggml_tensor** out_tensor),                                                     \
       (ctx, index, out_part, out_tensor))                                                          \
     X(llama_context_activation_export_count, size_t, (const struct llama_context* ctx), (ctx))     \
+    X(llama_context_get_input_activation_boundary, bool,                                           \
+      (const struct llama_context* ctx, struct llama_activation_boundary_desc* out_desc),          \
+      (ctx, out_desc))                                                                             \
+    X(llama_context_get_output_activation_boundary, bool,                                          \
+      (const struct llama_context* ctx, struct llama_activation_boundary_desc* out_desc),          \
+      (ctx, out_desc))                                                                             \
     X(llama_context_mtp_context, struct llama_context*, (const struct llama_context* ctx), (ctx))  \
     X(llama_context_set_external_mtp_capture, void, (struct llama_context * ctx, bool enable),     \
       (ctx, enable))                                                                               \
@@ -449,40 +451,53 @@ namespace {
        uint32_t mtp_n_embd, llama_pos mtp_pos_start, int32_t glm_dsa_phase_hint),                  \
       (ctx, batch, input_frame, input_payload, mtp_tokens, n_mtp_tokens, mtp_embeddings,           \
        mtp_n_embd, mtp_pos_start, glm_dsa_phase_hint))                                             \
+    X(llama_init_from_model_stage, struct llama_context*,                                          \
+      (struct llama_model * model, struct llama_context_params params,                             \
+       const struct llama_stage_graph_config* stage_cfg, char* err_buf, size_t err_cap),           \
+      (model, params, stage_cfg, err_buf, err_cap))                                                \
+    X(llama_model_load_from_file_stage, struct llama_model*,                                       \
+      (const char* path, struct llama_model_params params, int32_t layer_start, int32_t layer_end, \
+       const char* const* resident_tensors, size_t n_resident, int32_t host_expert_start,          \
+       int32_t host_expert_end, char* err_buf, size_t err_cap),                                    \
+      (path, params, layer_start, layer_end, resident_tensors, n_resident, host_expert_start,      \
+       host_expert_end, err_buf, err_cap))                                                         \
+    X(llama_model_load_from_parts_stage, struct llama_model*,                                      \
+      (const char* const* paths, size_t n_paths, struct llama_model_params params,                 \
+       int32_t layer_start, int32_t layer_end, const char* const* resident_tensors,                \
+       size_t n_resident, int32_t host_expert_start, int32_t host_expert_end, char* err_buf,       \
+       size_t err_cap),                                                                            \
+      (paths, n_paths, params, layer_start, layer_end, resident_tensors, n_resident,               \
+       host_expert_start, host_expert_end, err_buf, err_cap))                                      \
     X(llama_model_n_pos_per_embd, int32_t, (const struct llama_model* model), (model))             \
-    /* skippy/runtime.h */                                                                         \
-    X(skippy_model_free, enum skippy_status,                                                       \
-      (struct skippy_model * model, struct skippy_error * *out_error), (model, out_error))         \
-    X(skippy_model_llama_context, struct llama_context*, (struct skippy_model * model), (model))   \
-    X(skippy_model_llama_model, const struct llama_model*, (const struct skippy_model* model),     \
-      (model))                                                                                     \
-    X(skippy_model_open, enum skippy_status,                                                       \
-      (const char* path, const struct skippy_runtime_config* config,                               \
-       struct skippy_model** out_model, struct skippy_error** out_error),                          \
-      (path, config, out_model, out_error))                                                        \
-    X(skippy_model_output_activation_boundary, bool,                                               \
-      (const struct skippy_model* model, struct skippy_activation_boundary_desc* out_desc),        \
-      (model, out_desc))                                                                           \
-    X(skippy_runtime_config_default, struct skippy_runtime_config, (void), ())                     \
-    X(skippy_session_create, enum skippy_status,                                                   \
-      (struct skippy_model * model, struct skippy_session * *out_session,                          \
-       struct skippy_error * *out_error),                                                          \
-      (model, out_session, out_error))                                                             \
-    X(skippy_session_free, enum skippy_status,                                                     \
-      (struct skippy_session * session, struct skippy_error * *out_error), (session, out_error))   \
-    X(skippy_session_llama_context, struct llama_context*, (struct skippy_session * session),      \
-      (session))                                                                                   \
-    X(skippy_session_position, int32_t, (const struct skippy_session* session), (session))         \
-    X(skippy_session_reset, enum skippy_status,                                                    \
-      (struct skippy_session * session, struct skippy_error * *out_error), (session, out_error))   \
-    X(skippy_session_restore_token_history, enum skippy_status,                                    \
-      (struct skippy_session * session, const llama_token* token_ids, size_t token_count,          \
-       struct skippy_error** out_error),                                                           \
-      (session, token_ids, token_count, out_error))                                                \
-    X(skippy_session_sequence_id, int32_t, (const struct skippy_session* session), (session))      \
-    X(skippy_session_set_position, enum skippy_status,                                             \
-      (struct skippy_session * session, int32_t n_past, struct skippy_error** out_error),          \
-      (session, n_past, out_error))                                                                \
+    X(llama_skippy_abi_fingerprint, uint64_t, (void), ())                                          \
+    X(llama_skippy_abi_version, struct llama_skippy_abi_version, (void), ())                       \
+    X(llama_stage_graph_config_default, struct llama_stage_graph_config, (void), ())               \
+    /* common/stage-chat.h */                                                                      \
+    X(llama_chat_json_apply, int32_t,                                                              \
+      (const struct llama_model* model, struct llama_chat_templates_handle* templates_handle,      \
+       const char* messages_json, const char* tools_json, const char* tool_choice_json,            \
+       bool add_assistant, bool override_enable_thinking, bool enable_thinking,                    \
+       bool parallel_tool_calls, const char* reasoning_format_name,                                \
+       const char* chat_template_kwargs_json, const char* chat_template, bool use_jinja,           \
+       const char* grammar, const char* json_schema, bool skip_chat_parsing, char* output_text,    \
+       size_t output_text_capacity, size_t* out_text_bytes, char* output_metadata_json,            \
+       size_t output_metadata_json_capacity, size_t* out_metadata_json_bytes, char* err_buf,       \
+       size_t err_cap),                                                                            \
+      (model, templates_handle, messages_json, tools_json, tool_choice_json, add_assistant,        \
+       override_enable_thinking, enable_thinking, parallel_tool_calls, reasoning_format_name,      \
+       chat_template_kwargs_json, chat_template, use_jinja, grammar, json_schema,                  \
+       skip_chat_parsing, output_text, output_text_capacity, out_text_bytes, output_metadata_json, \
+       output_metadata_json_capacity, out_metadata_json_bytes, err_buf, err_cap))                  \
+    X(llama_chat_json_parse, int32_t,                                                              \
+      (const char* generated_text, const char* metadata_json, bool is_partial,                     \
+       char* output_message_json, size_t output_message_json_capacity,                             \
+       size_t* out_message_json_bytes, char* err_buf, size_t err_cap),                             \
+      (generated_text, metadata_json, is_partial, output_message_json,                             \
+       output_message_json_capacity, out_message_json_bytes, err_buf, err_cap))                    \
+    X(llama_chat_json_templates_free, void, (struct llama_chat_templates_handle * handle),         \
+      (handle))                                                                                    \
+    X(llama_chat_json_templates_init, struct llama_chat_templates_handle*,                         \
+      (const struct llama_model* model), (model))                                                  \
     /* llama-stage-plan.h */                                                                       \
     X(llama_stage_plan_describe_v1, enum llama_stage_plan_status,                                  \
       (const struct llama_stage_plan* plan, struct llama_stage_plan_desc_v1* out_desc,             \
@@ -533,6 +548,8 @@ namespace {
     X(llama_attention_seq_rm, bool,                                                                \
       (struct llama_context * ctx, llama_seq_id seq_id, llama_pos p0, llama_pos p1),               \
       (ctx, seq_id, p0, p1))                                                                       \
+    X(llama_context_apply_kv_memory_config, void,                                                  \
+      (struct llama_context * ctx, const struct llama_kv_memory_config* config), (ctx, config))    \
     X(llama_context_checkpoint_parts, uint32_t, (const struct llama_context* ctx), (ctx))          \
     X(llama_context_kv_unified, bool, (const struct llama_context* ctx), (ctx))                    \
     X(llama_context_memory_cache_capabilities, uint32_t, (const struct llama_context* ctx), (ctx)) \

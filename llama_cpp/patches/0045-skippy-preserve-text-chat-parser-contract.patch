@@ -1,0 +1,175 @@
+From 929c37cac0c98c38197bc7ba174c0f61037f14c9 Mon Sep 17 00:00:00 2001
+From: Skippy CI <ci@skippy.local>
+Date: Wed, 25 Nov 2026 13:04:07 +1100
+Subject: [PATCH] skippy: keep the text chat bridge compatible with token-aware
+ parsers
+
+---
+ common/chat.cpp            | 13 ++++++
+ common/chat.h              |  1 +
+ common/stage-chat.cpp      |  2 +
+ tests/CMakeLists.txt       |  5 +++
+ tests/test-skippy-chat.cpp | 89 ++++++++++++++++++++++++++++++++++++++
+ 5 files changed, 110 insertions(+)
+ create mode 100644 tests/test-skippy-chat.cpp
+
+diff --git a/common/chat.cpp b/common/chat.cpp
+index c144697de6ee5b3485c7a60066bbbbec8bbd9e39..5a44cec445069f962c31b371ff6b7664512b32b9 100644
+--- a/common/chat.cpp
++++ b/common/chat.cpp
+@@ -391,6 +391,19 @@ common_chat_tool_choice common_chat_tool_choice_parse_oaicompat(const common_jso
+     return choice;
+ }
+ 
++common_chat_tool_choice common_chat_tool_choice_parse_oaicompat(const std::string & tool_choice) {
++    if (tool_choice == "auto") {
++        return COMMON_CHAT_TOOL_CHOICE_AUTO;
++    }
++    if (tool_choice == "none") {
++        return COMMON_CHAT_TOOL_CHOICE_NONE;
++    }
++    if (tool_choice == "required") {
++        return COMMON_CHAT_TOOL_CHOICE_REQUIRED;
++    }
++    throw std::invalid_argument("Invalid tool_choice: " + tool_choice);
++}
++
+ bool common_chat_templates_support_enable_thinking(const common_chat_templates * chat_templates) {
+     common_chat_templates_inputs inputs;
+     inputs.reasoning_format = COMMON_REASONING_FORMAT_DEEPSEEK;
+diff --git a/common/chat.h b/common/chat.h
+index c799a04ee0990f452c46923413b5933d89d69011..41875db07e4a7a0b610005d64fce4c4d414fef80 100644
+--- a/common/chat.h
++++ b/common/chat.h
+@@ -486,6 +486,7 @@ const char *            common_reasoning_format_name(common_reasoning_format for
+ common_reasoning_format common_reasoning_format_from_name(const std::string & format);
+ 
+ common_chat_tool_choice common_chat_tool_choice_parse_oaicompat(const common_json & tool_choice, const std::vector<common_chat_tool> & tools);
++common_chat_tool_choice common_chat_tool_choice_parse_oaicompat(const std::string & tool_choice);
+ 
+ bool common_chat_templates_support_enable_thinking(const common_chat_templates * chat_templates);
+ 
+diff --git a/common/stage-chat.cpp b/common/stage-chat.cpp
+index 67175237346503f47aaa238042beab7373a6a64e..3e8984fa94d96740fe215bfa1c75a06a64e4b5f3 100644
+--- a/common/stage-chat.cpp
++++ b/common/stage-chat.cpp
+@@ -267,6 +267,8 @@ LLAMA_STAGE_CHAT_API int32_t llama_chat_json_apply(
+         if (tmpls == nullptr) {
+             throw std::runtime_error("failed to initialize model chat templates");
+         }
++        // This ABI carries text, not sampled token IDs. Keep its parser and grammar text-based.
++        common_chat_templates_set_specials(tmpls, {});
+         common_chat_params params = common_chat_templates_apply(tmpls, inputs);
+         if (grammar != nullptr && grammar[0] != '\0') {
+             params.grammar = grammar;
+diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
+index 76570d0f331fa4b36adb53c79ea23610e1395cff..e605866b60dab57845c1ec9a46b5f1b638ddfc5b 100644
+--- a/tests/CMakeLists.txt
++++ b/tests/CMakeLists.txt
+@@ -349,6 +349,11 @@ llama_test_cmd(python3
+ llama_build_and_test(test-json-schema.cpp  LABEL behavior)
+ llama_build_and_test(test-chat-auto-parser.cpp  LABEL behavior  WORKING_DIRECTORY ${PROJECT_SOURCE_DIR})
+ llama_build_and_test(test-chat-template.cpp  LABEL behavior)
++if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
++    llama_build_and_test(test-skippy-chat.cpp LABEL behavior
++        ARGS "${PROJECT_SOURCE_DIR}/models/templates/Qwen3.5-4B.jinja")
++    target_include_directories(test-skippy-chat PRIVATE ${PROJECT_SOURCE_DIR}/src)
++endif()
+ 
+ if (GGML_METAL)
+     llama_build_and_test(test-skippy-cachegen-metal.cpp)
+diff --git a/tests/test-skippy-chat.cpp b/tests/test-skippy-chat.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..9dc1028e3dbd89f92c3245a8ffb231e8c63ab856
+--- /dev/null
++++ b/tests/test-skippy-chat.cpp
+@@ -0,0 +1,89 @@
++#include "chat.h"
++#include "json.h"
++#include "stage-chat.h"
++#include "llama-model.h"
++
++#include <fstream>
++#include <iostream>
++#include <iterator>
++#include <memory>
++#include <stdexcept>
++#include <vector>
++
++using json = common_json;
++
++static void require(bool value, const std::string & message) {
++    if (!value) {
++        throw std::runtime_error(message);
++    }
++}
++
++static std::string render(
++        const std::string & chat_template,
++        bool thinking,
++        const char * tools = nullptr) {
++    std::vector<char> prompt(1 << 20), metadata(1 << 20);
++    size_t prompt_bytes = 0, metadata_bytes = 0;
++    char err_buf[512] = {};
++    const int32_t status = llama_chat_json_apply(
++        nullptr,
++        nullptr,
++        R"([{"role":"user","content":"What is 17 + 25? Reply with only the integer."}])",
++        tools, nullptr, true, true, thinking, true, "auto", nullptr, chat_template.c_str(), true,
++        nullptr, nullptr, false, prompt.data(), prompt.size(), &prompt_bytes,
++        metadata.data(), metadata.size(), &metadata_bytes, err_buf, sizeof(err_buf));
++    require(status == LLAMA_CHAT_JSON_OK, err_buf[0] != '\0' ? err_buf : "chat apply failed");
++    return std::string(metadata.data(), metadata_bytes);
++}
++
++static json parse(const std::string & text, const std::string & metadata, bool partial = false) {
++    std::vector<char> output(1 << 20);
++    size_t bytes = 0;
++    char err_buf[512] = {};
++    const int32_t status = llama_chat_json_parse(
++        text.c_str(), metadata.c_str(), partial, output.data(), output.size(), &bytes, err_buf, sizeof(err_buf));
++    require(status == LLAMA_CHAT_JSON_OK, err_buf[0] != '\0' ? err_buf : "chat parse failed");
++    return json::parse(std::string(output.data(), bytes));
++}
++
++int main(int argc, char ** argv) {
++    try {
++        require(argc == 2, "expected the local Qwen3.5 template path");
++        std::ifstream file(argv[1]);
++        require(file.good(), "cannot read the local template");
++        const std::string source((std::istreambuf_iterator<char>(file)), {});
++        std::unique_ptr<llama_model> native(llama_model_create(LLM_ARCH_LLAMA, llama_model_default_params()));
++        require(native != nullptr, "cannot create the metadata-only model");
++        std::unique_ptr<llama_chat_templates_handle, decltype(&llama_chat_json_templates_free)> handle(
++            llama_chat_json_templates_init(native.get()), llama_chat_json_templates_free);
++        require(handle != nullptr, "cannot initialize chat templates handle");
++
++        const auto disabled = render(source, false);
++        require(json::parse(disabled).at("generation_prompt").get<std::string>().find("</think>") != std::string::npos,
++                "fixture must include the closed thinking prefix");
++        for (bool partial : {false, true}) {
++            const auto message = parse("42", disabled, partial);
++            require(message.at("content") == "42", "thinking prefix leaked: " + message.dump());
++        }
++        // The template bridge must remain consistent across requests and reasoning modes.
++        const auto enabled = render(source, true);
++        const auto reasoned = parse("17 + 25 = 42.</think>\n\n42", enabled);
++        require(reasoned.at("content") == "42", "reasoned answer lost: " + reasoned.dump());
++        require(reasoned.at("reasoning_content") == "17 + 25 = 42.", "reasoning was not separated");
++        require(parse("42", render(source, false)).at("content") == "42", "cached parser changed behavior");
++
++        const auto tools = render(source, false,
++            R"([{"type":"function","function":{"name":"get_weather","parameters":{"type":"object","properties":{"location":{"type":"string"}},"required":["location"]}}}])");
++        const auto called = parse(
++            "<tool_call>\n<function=get_weather>\n<parameter=location>\nParis\n</parameter>\n</function>\n</tool_call>", tools);
++        require(called.at("tool_calls").size() == 1, "tool call was not parsed: " + called.dump());
++        const auto function = called.at("tool_calls").at(0).at("function");
++        require(function.at("name") == "get_weather", "wrong tool name");
++        require(json::parse(function.at("arguments").get<std::string>()).at("location") == "Paris", "wrong tool arguments");
++        std::cout << "Skippy text chat bridge: content, partial output, reasoning and tools passed\n";
++        return 0;
++    } catch (const std::exception & error) {
++        std::cerr << error.what() << '\n';
++        return 1;
++    }
++}

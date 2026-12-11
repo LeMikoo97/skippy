@@ -13,7 +13,7 @@ use crate::runtime_events::abi_features_bitmask;
 /// specific family, and is reported once rather than disabling anything.
 /// It tracks the highest `FEATURE_*` bit `skippy_ffi` defines, family or
 /// not: a bit this build names is not reserved to a future one.
-const MAX_KNOWN_FEATURE_BIT: u32 = 39;
+const MAX_KNOWN_FEATURE_BIT: u32 = 37;
 
 struct FamilySpec {
     bit: u64,
@@ -26,8 +26,8 @@ const FAMILIES: &[FamilySpec] = &[
         bit: FEATURE_RUNTIME_EVENTS,
         name: "runtime_events",
         required_symbols: &[
-            native_symbol::SKIPPY_MODEL_OPEN_WITH_EVENTS,
-            native_symbol::SKIPPY_MODEL_OPEN_FROM_PARTS_WITH_EVENTS,
+            native_symbol::LLAMA_MODEL_LOAD_FROM_FILE_STAGE,
+            native_symbol::LLAMA_MODEL_LOAD_FROM_PARTS_STAGE,
         ],
     },
     FamilySpec {
@@ -207,55 +207,35 @@ mod tests {
 
     #[test]
     fn max_known_feature_bit_is_the_highest_bit_skippy_ffi_defines() {
-        // The generated bindings are the source of truth for feature bits:
-        // enum members appear as `skippy_feature` discriminants and bits 31+
-        // as `skippy_ffi_bridge_feature_*` u64 constants. Every spelling must
-        // be read, not skipped: a guard that drops a form it does not
-        // recognise stops guarding exactly when a new bit is written
-        // differently.
-        let bindings = std::fs::read_to_string(concat!(
+        // `skippy-ffi/src/abi.rs` is the source of truth for advertised capability
+        // feature bits (`pub const FEATURE_*: u64 = 1 << N;`).
+        let abi_src = std::fs::read_to_string(concat!(
             env!("CARGO_MANIFEST_DIR"),
-            "/../skippy-ffi/src/bindings/skippy.rs"
+            "/../skippy-ffi/src/abi.rs"
         ))
-        .expect("skippy-ffi's generated bindings are in the workspace");
-        let mut highest_bit: Option<u64> = None;
-        let mut in_feature_enum = false;
-        for line in bindings.lines().map(str::trim) {
-            if line.starts_with("pub enum skippy_feature") {
-                in_feature_enum = true;
-                continue;
-            }
-            if in_feature_enum {
-                if line.starts_with('}') {
-                    in_feature_enum = false;
-                    continue;
-                }
-                let value = line
-                    .strip_suffix(',')
-                    .and_then(|variant| variant.split_once(" = "))
-                    .map(|(_, value)| value);
-                let Some(value) = value else {
-                    panic!("cannot read feature enum discriminant from `{line}`");
-                };
-                let value = value.parse::<u64>().unwrap_or_else(|_| {
-                    panic!("cannot read feature enum discriminant from `{line}`")
-                });
-                let bit = 63_u64 - u64::from(value.leading_zeros());
-                highest_bit = Some(highest_bit.unwrap_or(0).max(bit));
-            } else if let Some((_, value)) = line
-                .strip_prefix("pub const skippy_ffi_bridge_feature_")
+        .expect("skippy-ffi's abi module is in the workspace");
+        let mut highest_bit: Option<u32> = None;
+        for line in abi_src.lines().map(str::trim) {
+            if let Some((_, rhs)) = line
+                .strip_prefix("pub const FEATURE_")
                 .and_then(|rest| rest.split_once(": u64 = "))
             {
-                let value = value.strip_suffix(';').unwrap_or(value);
-                let value = value
-                    .parse::<u64>()
-                    .unwrap_or_else(|_| panic!("cannot read bridged feature bit from `{line}`"));
-                let bit = 63_u64 - u64::from(value.leading_zeros());
+                let expr = rhs.strip_suffix(';').unwrap_or(rhs).trim();
+                let bit = if let Some(shift) = expr.strip_prefix("1 << ") {
+                    shift
+                        .trim()
+                        .parse::<u32>()
+                        .unwrap_or_else(|_| panic!("cannot parse feature shift from `{line}`"))
+                } else {
+                    let value = expr
+                        .parse::<u64>()
+                        .unwrap_or_else(|_| panic!("cannot parse feature bit from `{line}`"));
+                    63_u32 - value.leading_zeros()
+                };
                 highest_bit = Some(highest_bit.unwrap_or(0).max(bit));
             }
         }
-        let highest = u32::try_from(highest_bit.expect("skippy-ffi defines feature bits"))
-            .expect("feature bits fit in u32");
+        let highest = highest_bit.expect("skippy-ffi defines feature bits");
         assert_eq!(
             highest, MAX_KNOWN_FEATURE_BIT,
             "a new FEATURE_* bit in skippy-ffi must raise MAX_KNOWN_FEATURE_BIT, \

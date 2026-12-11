@@ -5,6 +5,16 @@
 #![allow(unpredictable_function_pointer_comparisons)]
 pub enum llama_sampler {}
 
+pub const LLAMA_RUNTIME_EVENT_V1_ABI_VERSION: u32 = 1;
+pub const LLAMA_SKIPPY_ABI_VERSION_MAJOR: u32 = 0;
+pub const LLAMA_SKIPPY_ABI_VERSION_MINOR: u32 = 1;
+pub const LLAMA_SKIPPY_ABI_VERSION_PATCH: u32 = 91;
+pub const LLAMA_TRISTATE_AUTO: i32 = -1;
+pub const LLAMA_TRISTATE_FALSE: u32 = 0;
+pub const LLAMA_TRISTATE_TRUE: u32 = 1;
+pub const LLAMA_STAGE_GRAPH_CONFIG_V1_ABI_VERSION: u32 = 1;
+pub const LLAMA_GLM_DSA_POLICY_PROFILE_NONE: u32 = 0;
+pub const LLAMA_GLM_DSA_POLICY_PROFILE_V1: u32 = 1;
 pub const LLAMA_ACTIVATION_FRAME_VERSION: u32 = 2;
 pub const LLAMA_ACTIVATION_BOUNDARY_DESC_VERSION: u32 = 2;
 pub const LLAMA_ACTIVATION_IDENTITY_BYTES: u32 = 32;
@@ -561,6 +571,12 @@ unsafe extern "C" {
     pub fn llama_n_ubatch(ctx: *const llama_context) -> u32;
 }
 unsafe extern "C" {
+    pub fn llama_n_seq_max(ctx: *const llama_context) -> u32;
+}
+unsafe extern "C" {
+    pub fn llama_n_rs_seq(ctx: *const llama_context) -> u32;
+}
+unsafe extern "C" {
     pub fn llama_get_model(ctx: *const llama_context) -> *const llama_model;
 }
 unsafe extern "C" {
@@ -576,7 +592,16 @@ unsafe extern "C" {
     pub fn llama_model_n_embd(model: *const llama_model) -> i32;
 }
 unsafe extern "C" {
+    pub fn llama_model_n_embd_inp(model: *const llama_model) -> i32;
+}
+unsafe extern "C" {
+    pub fn llama_model_n_embd_out(model: *const llama_model) -> i32;
+}
+unsafe extern "C" {
     pub fn llama_model_n_layer(model: *const llama_model) -> i32;
+}
+unsafe extern "C" {
+    pub fn llama_model_n_layer_nextn(model: *const llama_model) -> i32;
 }
 unsafe extern "C" {
     pub fn llama_vocab_n_tokens(vocab: *const llama_vocab) -> i32;
@@ -606,6 +631,9 @@ unsafe extern "C" {
     ) -> u32;
 }
 unsafe extern "C" {
+    pub fn llama_memory_clear(mem: llama_memory_t, data: bool);
+}
+unsafe extern "C" {
     pub fn llama_memory_seq_rm(
         mem: llama_memory_t,
         seq_id: llama_seq_id,
@@ -623,10 +651,19 @@ unsafe extern "C" {
     pub fn llama_set_causal_attn(ctx: *mut llama_context, causal_attn: bool);
 }
 unsafe extern "C" {
+    pub fn llama_synchronize(ctx: *mut llama_context);
+}
+unsafe extern "C" {
     pub fn llama_get_logits_ith(ctx: *mut llama_context, i: i32) -> *mut f32;
 }
 unsafe extern "C" {
     pub fn llama_get_embeddings_ith(ctx: *mut llama_context, i: i32) -> *mut f32;
+}
+unsafe extern "C" {
+    pub fn llama_set_embeddings_nextn(ctx: *mut llama_context, value: bool, masked: bool);
+}
+unsafe extern "C" {
+    pub fn llama_get_embeddings_nextn_ith(ctx: *mut llama_context, i: i32) -> *mut f32;
 }
 unsafe extern "C" {
     pub fn llama_vocab_mask(vocab: *const llama_vocab) -> llama_token;
@@ -635,10 +672,73 @@ unsafe extern "C" {
     pub fn llama_log_set(log_callback: ggml_log_callback, user_data: *mut ::std::os::raw::c_void);
 }
 pub type llama_runtime_event_category = u32;
+pub const LLAMA_RUNTIME_EVENT_CATEGORY_MODEL_OPEN: _bindgen_ty_1 = 1;
+pub const LLAMA_RUNTIME_EVENT_CATEGORY_BACKEND: _bindgen_ty_1 = 2;
+pub const LLAMA_RUNTIME_EVENT_CATEGORY_SESSION: _bindgen_ty_1 = 3;
+pub const LLAMA_RUNTIME_EVENT_CATEGORY_KV: _bindgen_ty_1 = 4;
+pub const LLAMA_RUNTIME_EVENT_CATEGORY_WARNING: _bindgen_ty_1 = 5;
+pub const LLAMA_RUNTIME_EVENT_CATEGORY_DEVICE: _bindgen_ty_1 = 6;
+pub const LLAMA_RUNTIME_EVENT_CATEGORY_DIAGNOSTIC: _bindgen_ty_1 = 7;
+pub const LLAMA_RUNTIME_EVENT_CATEGORY_UNLOAD: _bindgen_ty_1 = 8;
+pub type _bindgen_ty_1 = ::std::os::raw::c_uint;
 pub type llama_runtime_event_kind = u32;
+pub const LLAMA_RUNTIME_EVENT_KIND_MODEL_OPEN_STARTED: _bindgen_ty_2 = 1;
+pub const LLAMA_RUNTIME_EVENT_KIND_MODEL_OPEN_PROGRESS: _bindgen_ty_2 = 2;
+pub const LLAMA_RUNTIME_EVENT_KIND_BACKEND_DEVICE_SELECTED: _bindgen_ty_2 = 3;
+pub const LLAMA_RUNTIME_EVENT_KIND_MODEL_OPEN_FINISHED: _bindgen_ty_2 = 4;
+pub const LLAMA_RUNTIME_EVENT_KIND_MODEL_OPEN_FAILED_HANDLED: _bindgen_ty_2 = 5;
+pub const LLAMA_RUNTIME_EVENT_KIND_MODEL_LOAD_PHASE_CHANGED: _bindgen_ty_2 = 100;
+pub const LLAMA_RUNTIME_EVENT_KIND_MODEL_LOAD_MEMORY_ALLOCATED: _bindgen_ty_2 = 101;
+pub const LLAMA_RUNTIME_EVENT_KIND_MODEL_LOAD_TENSORS_OFFLOADED: _bindgen_ty_2 = 102;
+pub const LLAMA_RUNTIME_EVENT_KIND_MODEL_LOAD_TOKENIZER_READY: _bindgen_ty_2 = 103;
+pub const LLAMA_RUNTIME_EVENT_KIND_MODEL_LOAD_AUX_COMPONENT_READY: _bindgen_ty_2 = 104;
+pub const LLAMA_RUNTIME_EVENT_KIND_KV_INITIALIZED: _bindgen_ty_2 = 200;
+pub const LLAMA_RUNTIME_EVENT_KIND_KV_PRESSURE_CROSSED: _bindgen_ty_2 = 201;
+pub const LLAMA_RUNTIME_EVENT_KIND_KV_PRESSURE_CLEARED: _bindgen_ty_2 = 202;
+pub const LLAMA_RUNTIME_EVENT_KIND_KV_CONTEXT_APPROACHING_CAPACITY: _bindgen_ty_2 = 203;
+pub const LLAMA_RUNTIME_EVENT_KIND_KV_CONTEXT_CAPACITY_EXHAUSTED: _bindgen_ty_2 = 204;
+pub const LLAMA_RUNTIME_EVENT_KIND_DEVICE_BACKEND_INITIALIZED: _bindgen_ty_2 = 300;
+pub const LLAMA_RUNTIME_EVENT_KIND_DEVICE_READY: _bindgen_ty_2 = 301;
+pub const LLAMA_RUNTIME_EVENT_KIND_DEVICE_DEGRADED: _bindgen_ty_2 = 302;
+pub const LLAMA_RUNTIME_EVENT_KIND_DEVICE_UNAVAILABLE: _bindgen_ty_2 = 303;
+pub const LLAMA_RUNTIME_EVENT_KIND_DEVICE_RECOVERED: _bindgen_ty_2 = 304;
+pub const LLAMA_RUNTIME_EVENT_KIND_DEVICE_LOST: _bindgen_ty_2 = 305;
+pub const LLAMA_RUNTIME_EVENT_KIND_DEVICE_RESOURCE_ALLOCATED: _bindgen_ty_2 = 306;
+pub const LLAMA_RUNTIME_EVENT_KIND_DEVICE_OUT_OF_MEMORY: _bindgen_ty_2 = 307;
+pub const LLAMA_RUNTIME_EVENT_KIND_DEVICE_FALLBACK_ACTIVATED: _bindgen_ty_2 = 308;
+pub const LLAMA_RUNTIME_EVENT_KIND_DIAGNOSTIC_WARNING_RAISED: _bindgen_ty_2 = 400;
+pub const LLAMA_RUNTIME_EVENT_KIND_DIAGNOSTIC_WARNING_CLEARED: _bindgen_ty_2 = 401;
+pub const LLAMA_RUNTIME_EVENT_KIND_DIAGNOSTIC_RECOVERABLE_FAILURE: _bindgen_ty_2 = 402;
+pub const LLAMA_RUNTIME_EVENT_KIND_DIAGNOSTIC_FATAL_FAILURE: _bindgen_ty_2 = 403;
+pub const LLAMA_RUNTIME_EVENT_KIND_DIAGNOSTIC_INVARIANT_VIOLATION: _bindgen_ty_2 = 404;
+pub const LLAMA_RUNTIME_EVENT_KIND_UNLOAD_STARTED: _bindgen_ty_2 = 500;
+pub const LLAMA_RUNTIME_EVENT_KIND_UNLOAD_COMPLETED: _bindgen_ty_2 = 501;
+pub const LLAMA_RUNTIME_EVENT_KIND_UNLOAD_FAILED: _bindgen_ty_2 = 502;
+pub const LLAMA_RUNTIME_EVENT_KIND_UNLOAD_FORCED: _bindgen_ty_2 = 503;
+pub const LLAMA_RUNTIME_EVENT_KIND_UNLOAD_SESSION_DRAINING: _bindgen_ty_2 = 504;
+pub type _bindgen_ty_2 = ::std::os::raw::c_uint;
 pub type llama_runtime_event_emitter_kind = u32;
+pub const LLAMA_RUNTIME_EVENT_EMITTER_UNKNOWN: _bindgen_ty_3 = 0;
+pub const LLAMA_RUNTIME_EVENT_EMITTER_OPEN_THREAD: _bindgen_ty_3 = 1;
+pub const LLAMA_RUNTIME_EVENT_EMITTER_WORKER_THREAD: _bindgen_ty_3 = 2;
+pub type _bindgen_ty_3 = ::std::os::raw::c_uint;
 pub type llama_runtime_event_progress_unit = u32;
+pub const LLAMA_RUNTIME_EVENT_PROGRESS_UNIT_NONE: _bindgen_ty_4 = 0;
+pub const LLAMA_RUNTIME_EVENT_PROGRESS_UNIT_BYTES: _bindgen_ty_4 = 1;
+pub const LLAMA_RUNTIME_EVENT_PROGRESS_UNIT_ITEMS: _bindgen_ty_4 = 2;
+pub const LLAMA_RUNTIME_EVENT_PROGRESS_UNIT_TENSORS: _bindgen_ty_4 = 3;
+pub const LLAMA_RUNTIME_EVENT_PROGRESS_UNIT_STEPS: _bindgen_ty_4 = 4;
+pub type _bindgen_ty_4 = ::std::os::raw::c_uint;
 pub type llama_runtime_event_failure_code = u32;
+pub const LLAMA_RUNTIME_EVENT_FAILURE_NONE: _bindgen_ty_5 = 0;
+pub const LLAMA_RUNTIME_EVENT_FAILURE_INVALID_ARGUMENT: _bindgen_ty_5 = 1;
+pub const LLAMA_RUNTIME_EVENT_FAILURE_IO_ERROR: _bindgen_ty_5 = 2;
+pub const LLAMA_RUNTIME_EVENT_FAILURE_MODEL_ERROR: _bindgen_ty_5 = 3;
+pub const LLAMA_RUNTIME_EVENT_FAILURE_RUNTIME_ERROR: _bindgen_ty_5 = 4;
+pub const LLAMA_RUNTIME_EVENT_FAILURE_BACKEND_ERROR: _bindgen_ty_5 = 5;
+pub const LLAMA_RUNTIME_EVENT_FAILURE_CANCELLED: _bindgen_ty_5 = 6;
+pub const LLAMA_RUNTIME_EVENT_FAILURE_INTERNAL_ERROR: _bindgen_ty_5 = 7;
+pub type _bindgen_ty_5 = ::std::os::raw::c_uint;
 #[repr(C)]
 #[derive(Debug, Copy, Clone, PartialEq)]
 pub struct llama_runtime_event_v1 {
@@ -702,6 +802,89 @@ unsafe extern "C" {
 }
 #[repr(C)]
 #[derive(Debug, Copy, Clone, PartialEq)]
+pub struct llama_skippy_abi_version {
+    pub major: u32,
+    pub minor: u32,
+    pub patch: u32,
+}
+#[repr(C)]
+#[derive(Debug, Copy, Clone, PartialEq)]
+pub struct llama_stage_graph_config {
+    pub abi_version: u32,
+    pub struct_size: u32,
+    pub stage_index: i32,
+    pub layer_start: i32,
+    pub layer_end: i32,
+    pub n_rs_resident: u32,
+    pub execution_contract: *const ::std::os::raw::c_char,
+    pub resident_tensor_names: *const *const ::std::os::raw::c_char,
+    pub resident_tensor_name_count: usize,
+    pub activation_import_identities: *const *const ::std::os::raw::c_char,
+    pub activation_import_bindings: *const *const ::std::os::raw::c_char,
+    pub activation_import_count: usize,
+    pub activation_export_identities: *const *const ::std::os::raw::c_char,
+    pub activation_export_bindings: *const *const ::std::os::raw::c_char,
+    pub activation_export_count: usize,
+    pub glm_dsa_policy_profile: i32,
+    pub glm_dsa_policy_flags: u32,
+    pub glm_dsa_short_prefill_max_tokens: i32,
+    pub glm_dsa_direct_sparse_decode_max_top_k: i32,
+    pub glm_dsa_dense_sparse_mask_max_bytes: u64,
+    pub glm_dsa_compact_flash_min_kv: i32,
+    pub kv_row_attention: i32,
+    pub host_expert_layer_start: i32,
+    pub host_expert_layer_end: i32,
+    pub reserved: i32,
+}
+unsafe extern "C" {
+    pub fn llama_skippy_abi_version() -> llama_skippy_abi_version;
+}
+unsafe extern "C" {
+    pub fn llama_skippy_abi_fingerprint() -> u64;
+}
+unsafe extern "C" {
+    pub fn llama_stage_graph_config_default() -> llama_stage_graph_config;
+}
+unsafe extern "C" {
+    pub fn llama_model_load_from_file_stage(
+        path: *const ::std::os::raw::c_char,
+        params: llama_model_params,
+        layer_start: i32,
+        layer_end: i32,
+        resident_tensors: *const *const ::std::os::raw::c_char,
+        n_resident: usize,
+        host_expert_start: i32,
+        host_expert_end: i32,
+        err_buf: *mut ::std::os::raw::c_char,
+        err_cap: usize,
+    ) -> *mut llama_model;
+}
+unsafe extern "C" {
+    pub fn llama_model_load_from_parts_stage(
+        paths: *const *const ::std::os::raw::c_char,
+        n_paths: usize,
+        params: llama_model_params,
+        layer_start: i32,
+        layer_end: i32,
+        resident_tensors: *const *const ::std::os::raw::c_char,
+        n_resident: usize,
+        host_expert_start: i32,
+        host_expert_end: i32,
+        err_buf: *mut ::std::os::raw::c_char,
+        err_cap: usize,
+    ) -> *mut llama_model;
+}
+unsafe extern "C" {
+    pub fn llama_init_from_model_stage(
+        model: *mut llama_model,
+        params: llama_context_params,
+        stage_cfg: *const llama_stage_graph_config,
+        err_buf: *mut ::std::os::raw::c_char,
+        err_cap: usize,
+    ) -> *mut llama_context;
+}
+#[repr(C)]
+#[derive(Debug, Copy, Clone, PartialEq)]
 pub struct llama_activation_part_desc {
     pub identity: [u8; 32usize],
     pub ggml_type: u32,
@@ -720,6 +903,18 @@ pub struct llama_activation_boundary_desc {
     pub part_count: u32,
     pub frontier_identity: [u8; 32usize],
     pub parts: [llama_activation_part_desc; 16usize],
+}
+unsafe extern "C" {
+    pub fn llama_context_get_input_activation_boundary(
+        ctx: *const llama_context,
+        out_desc: *mut llama_activation_boundary_desc,
+    ) -> bool;
+}
+unsafe extern "C" {
+    pub fn llama_context_get_output_activation_boundary(
+        ctx: *const llama_context,
+        out_desc: *mut llama_activation_boundary_desc,
+    ) -> bool;
 }
 #[repr(C)]
 #[derive(Debug, Copy, Clone, PartialEq)]
@@ -882,6 +1077,17 @@ pub struct llama_kv_page_desc {
     pub component_count: u32,
     pub components: [llama_kv_page_component_desc; 2usize],
 }
+#[doc = " @brief Tri-state KV memory configuration applied after context creation."]
+#[repr(C)]
+#[derive(Debug, Copy, Clone, PartialEq)]
+pub struct llama_kv_memory_config {
+    #[doc = " 0 = force eager clear; -1 (auto) or 1 = lazy clear where supported."]
+    pub kv_lazy_clear: i32,
+    #[doc = " 0 = keep pages; -1 (auto) or 1 = release unused pages where supported."]
+    pub kv_release_pages: i32,
+    #[doc = " 0 = ordinary attention; -1 (auto) or 1 = per-owner row lists where supported."]
+    pub kv_row_attention: i32,
+}
 unsafe extern "C" {
     #[doc = " @brief Returns whether the context's memory requires verify-window checkpoints or snapshots."]
     pub fn llama_memory_needs_verify_checkpoint(ctx: *const llama_context) -> bool;
@@ -903,6 +1109,13 @@ unsafe extern "C" {
         err_buf: *mut ::std::os::raw::c_char,
         err_cap: usize,
     ) -> llama_state_status;
+}
+unsafe extern "C" {
+    #[doc = " @brief Applies KV cache lazy-clear and page-release policy to every attention cache owned by `ctx`."]
+    pub fn llama_context_apply_kv_memory_config(
+        ctx: *mut llama_context,
+        config: *const llama_kv_memory_config,
+    );
 }
 #[repr(C)]
 #[derive(Debug, Copy, Clone, PartialEq)]

@@ -8,12 +8,11 @@
 /// the caller's decision, expressed as a compile-time sink: the library never
 /// guesses whether that means pool it, sample it, or drop it.
 
+#include "llama-stage.h"
 #include "llama/prepared_export.h"
 #include "llama/staged.h"
 #include "stage_plan.h"
 #include "stage_sink.h"
-
-#include "skippy.h"
 
 #include <concepts>
 #include <cstddef>

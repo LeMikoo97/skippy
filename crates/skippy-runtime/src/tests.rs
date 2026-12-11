@@ -50,7 +50,7 @@ mod tests {
         };
 
         assert!(
-            error.contains("unknown selected backend device: definitely-not-a-device"),
+            error.contains("selected backend device is unavailable: definitely-not-a-device"),
             "unexpected error: {error}"
         );
     }

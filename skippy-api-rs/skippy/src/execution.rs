@@ -2245,7 +2245,7 @@ fn activation_part_desc_to_sys(part: &ActivationPartDescriptor) -> sys::Activati
     }
 }
 
-fn activation_part_desc_from_sys(part: sys::ActivationPartDescRecord) -> ActivationPartDescriptor {
+pub(crate) fn activation_part_desc_from_sys(part: sys::ActivationPartDescRecord) -> ActivationPartDescriptor {
     ActivationPartDescriptor {
         identity: part.identity,
         block_spec: activation_block_spec_from_sys(part.block_spec),

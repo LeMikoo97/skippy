@@ -63,7 +63,7 @@ std::expected<void, StagedFailure> StageChain::run_stage(std::size_t index,
                                                          const PreparedExport* input,
                                                          std::size_t hint) {
     Stage& stage = stages_[index];
-    if (stage.session.native() == nullptr || stage.model.native() == nullptr) {
+    if (!stage.session.is_open() || !stage.model.is_open()) {
         return std::unexpected(
             StagedFailure{.status = 0, .message = "stage session or model is uninitialized"});
     }
@@ -73,15 +73,15 @@ std::expected<void, StagedFailure> StageChain::run_stage(std::size_t index,
     }
 
     // NOLINTBEGIN(skippy-no-raw-pointer): borrowed non-owning llama.cpp handles extracted from active stage
-    llama_context* const ctx = skippy_session_llama_context(stage.session.native());
-    const llama_model* const model = skippy_model_llama_model(stage.model.native());
+    llama_context* const ctx = stage.session.llama_context();
+    const llama_model* const model = stage.model.llama_model();
     // NOLINTEND(skippy-no-raw-pointer)
     if (ctx == nullptr || model == nullptr) {
         return std::unexpected(
             StagedFailure{.status = 0, .message = "stage llama context or model is unavailable"});
     }
-    const std::int32_t seq_id = skippy_session_sequence_id(stage.session.native());
-    const std::int32_t n_past = skippy_session_position(stage.session.native());
+    const std::int32_t seq_id = stage.session.sequence_id();
+    const std::int32_t n_past = stage.session.position();
     const auto token_count_i32 = skippy::narrow<std::int32_t>(tokens.size());
     const auto token_count_u32 = skippy::narrow<std::uint32_t>(tokens.size());
     if (seq_id < 0 || n_past < 0 || !token_count_i32.has_value() || !token_count_u32.has_value() ||
@@ -129,23 +129,14 @@ std::expected<void, StagedFailure> StageChain::run_stage(std::size_t index,
     }
     llama_synchronize(ctx);
 
-    skippy_error* error = nullptr;
-    const auto pos_status =
-        skippy_session_set_position(stage.session.native(), n_past + *token_count_i32, &error);
-    if (pos_status != SKIPPY_STATUS_OK) {
-        StagedFailure failure{.status = static_cast<int>(pos_status), .message = {}};
-        if (error != nullptr) {
-            if (error->message != nullptr) failure.message = error->message;
-            skippy_error_free(error);
-        }
-        return std::unexpected(failure);
+    if (const auto pos_res = stage.session.set_position(n_past + *token_count_i32); !pos_res) {
+        return std::unexpected(pos_res.error());
     }
 
     (void)stage.out.reserve(hint);
     skippy::ActivationIdentity frontier_id = skippy::ActivationIdentity::zero();
-    skippy_activation_boundary_desc boundary{};
-    if (skippy_model_output_activation_boundary(stage.model.native(), &boundary)) {
-        if (const auto parsed = skippy::ActivationIdentity::from_bytes(boundary.frontier_identity);
+    if (const auto boundary = stage.model.output_activation_boundary(); boundary.has_value()) {
+        if (const auto parsed = skippy::ActivationIdentity::from_bytes(boundary->frontier_identity);
             parsed.has_value()) {
             frontier_id = *parsed;
         }
@@ -168,15 +159,8 @@ std::expected<void, StagedFailure> StageChain::run_stage(std::size_t index,
 std::optional<StagedFailure> StageChain::reset() {
     std::optional<StagedFailure> failure;
     (void)std::ranges::any_of(stages_, [&](Stage& stage) {
-        skippy_error* error = nullptr;
-        const auto status = skippy_session_reset(stage.session.native(), &error);
-        if (status != SKIPPY_STATUS_OK) {
-            StagedFailure err{.status = static_cast<int>(status), .message = {}};
-            if (error != nullptr) {
-                if (error->message != nullptr) err.message = error->message;
-                skippy_error_free(error);
-            }
-            failure = std::move(err);
+        if (const auto res = stage.session.reset(); !res.has_value()) {
+            failure = res.error();
             return true;
         }
         return false;

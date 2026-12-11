@@ -1,4 +1,4 @@
-From 52731cd711fddd18b0581619398a797e46ab1035 Mon Sep 17 00:00:00 2001
+From 97f9c885b67dcd48142d79b04502a7188cddd2fe Mon Sep 17 00:00:00 2001
 From: James Dumay <jameswdumay@gmail.com>
 Date: Mon, 21 Sep 2026 05:48:09 +1000
 Subject: [PATCH] fix(kimi-k3): name residual checkpoint activation ports

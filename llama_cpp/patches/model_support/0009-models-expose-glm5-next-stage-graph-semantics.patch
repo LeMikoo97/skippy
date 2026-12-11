@@ -1,4 +1,4 @@
-From 8902da52ddf592b65bdba168ee01aea72c6769e4 Mon Sep 17 00:00:00 2001
+From 4be5d42fbefca3d4aebf464a60d55897c3c38d72 Mon Sep 17 00:00:00 2001
 From: Mesh-LLM CI <ci@mesh-llm.local>
 Date: Fri, 6 Nov 2026 10:37:22 -0800
 Subject: [PATCH] models: expose glm5-next stage graph semantics
@@ -12,10 +12,10 @@ Subject: [PATCH] models: expose glm5-next stage graph semantics
  5 files changed, 216 insertions(+), 8 deletions(-)
 
 diff --git a/src/CMakeLists.txt b/src/CMakeLists.txt
-index b8eb329b274140c169f98b51a2159aed9709e1e5..1f170272015b195fd1b878254a646efc6ff0b8ce 100644
+index df8d8c5eeb0ae625da4b37424b3e69ae50049809..e1be3f8918ea2f1c1e6f90c164e570797cb59de2 100644
 --- a/src/CMakeLists.txt
 +++ b/src/CMakeLists.txt
-@@ -286,6 +286,17 @@ if (LLAMA_STAGE_BUILD_TESTS)
+@@ -306,6 +306,17 @@ if (LLAMA_STAGE_BUILD_TESTS)
      add_test(NAME skippy_qwen3moe_mtp COMMAND skippy-profile-residency
          "${QWEN3MOE_MTP_FIXTURE_DIR}/dense-mtp.gguf")
      set_tests_properties(skippy_qwen3moe_mtp PROPERTIES FIXTURES_REQUIRED qwen3moe-mtp-model)

@@ -1,4 +1,4 @@
-From 70eef7002eeb90a9b29329a436702b01935a22db Mon Sep 17 00:00:00 2001
+From 7260c2fd0e767014f1e88614fbccd2f925d3ac5a Mon Sep 17 00:00:00 2001
 From: Skippy CI <ci@skippy.local>
 Date: Wed, 25 Nov 2026 07:49:52 +1100
 Subject: [PATCH] inkling: preserve media-aware template routing

@@ -1,4 +1,4 @@
-From 22db4e2227e9e038167f22d076df79e6b1b16780 Mon Sep 17 00:00:00 2001
+From 933770b7f48ab1083b734c29f3a9ca8c4c79b842 Mon Sep 17 00:00:00 2001
 From: Skippy CI <ci@skippy.local>
 Date: Wed, 25 Nov 2026 07:49:52 +1100
 Subject: [PATCH] minimax-m3: load indexer tensors by attention role

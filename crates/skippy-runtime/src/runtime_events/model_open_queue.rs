@@ -13,17 +13,17 @@
 //! the native thread wait.
 
 use std::ffi::c_void;
+#[cfg(test)]
 use std::mem;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use crossbeam_queue::ArrayQueue;
-use skippy_ffi::{
-    SkippyRuntimeEventReporterV1 as RawRuntimeEventReporter,
-    SkippyRuntimeEventV1 as RawRuntimeEvent,
-};
+use skippy_ffi::SkippyRuntimeEventV1 as RawRuntimeEvent;
 
-use super::{NativeEventRecord, OperationId, RUNTIME_EVENT_V1_ABI_VERSION};
+#[cfg(test)]
+use super::RUNTIME_EVENT_V1_ABI_VERSION;
+use super::{NativeEventRecord, OperationId};
 
 /// Most progress records one model open can emit. The native loader reports
 /// progress in per-mille steps and only when the step grows, so an open emits
@@ -159,19 +159,31 @@ pub(super) unsafe extern "C" fn model_open_event_trampoline(
     }));
 }
 
-/// Owns the queue handle and the raw reporter that points at it for the
-/// duration of one `_with_events` native call.
-pub(super) struct ModelOpenEventReporterRegistration {
-    _queue: Arc<ModelOpenEventQueue>,
-    reporter: RawRuntimeEventReporter,
+#[cfg(test)]
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub(super) struct LocalRuntimeEventReporterV1 {
+    pub abi_version: u32,
+    pub struct_size: u32,
+    pub callback: Option<unsafe extern "C" fn(*const RawRuntimeEvent, *mut c_void)>,
+    pub user_data: *mut c_void,
 }
 
+/// Owns the queue handle and the reporter descriptor that points at it for the
+/// duration of one model-open call.
+#[cfg(test)]
+pub(super) struct ModelOpenEventReporterRegistration {
+    _queue: Arc<ModelOpenEventQueue>,
+    reporter: LocalRuntimeEventReporterV1,
+}
+
+#[cfg(test)]
 impl ModelOpenEventReporterRegistration {
     pub(super) fn new(queue: &Arc<ModelOpenEventQueue>) -> Self {
         let queue = Arc::clone(queue);
-        let reporter = RawRuntimeEventReporter {
+        let reporter = LocalRuntimeEventReporterV1 {
             abi_version: RUNTIME_EVENT_V1_ABI_VERSION,
-            struct_size: mem::size_of::<RawRuntimeEventReporter>() as u32,
+            struct_size: mem::size_of::<LocalRuntimeEventReporterV1>() as u32,
             callback: Some(model_open_event_trampoline),
             user_data: Arc::as_ptr(&queue) as *mut c_void,
         };
@@ -181,7 +193,7 @@ impl ModelOpenEventReporterRegistration {
         }
     }
 
-    pub(super) fn reporter_ptr(&self) -> *const RawRuntimeEventReporter {
+    pub(super) fn reporter_ptr(&self) -> *const LocalRuntimeEventReporterV1 {
         &self.reporter
     }
 }

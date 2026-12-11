@@ -66,7 +66,6 @@ pub use dflash::{
     frame_has_dflash_features,
 };
 pub use error::NativeError;
-pub(crate) use error::ensure_ok;
 pub use gguf_writer::{
     ModelInfo, write_gguf_from_parts, write_gguf_from_parts_consuming,
     write_gguf_metadata_from_parts,

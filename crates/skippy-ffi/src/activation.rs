@@ -2,17 +2,17 @@
 
 use crate::bindings;
 
-pub const ACTIVATION_FRAME_VERSION: u32 = bindings::skippy::SKIPPY_ACTIVATION_FRAME_VERSION;
+pub const ACTIVATION_FRAME_VERSION: u32 = bindings::skippy::LLAMA_ACTIVATION_FRAME_VERSION;
 pub const ACTIVATION_BOUNDARY_DESC_VERSION: u32 =
-    bindings::skippy::SKIPPY_ACTIVATION_BOUNDARY_DESC_VERSION;
+    bindings::skippy::LLAMA_ACTIVATION_BOUNDARY_DESC_VERSION;
 pub const ACTIVATION_IDENTITY_BYTES: usize =
-    bindings::skippy::SKIPPY_ACTIVATION_IDENTITY_BYTES as usize;
-pub const ACTIVATION_MAX_DIMS: usize = bindings::skippy::SKIPPY_ACTIVATION_MAX_DIMS as usize;
-pub const ACTIVATION_MAX_PARTS: usize = bindings::skippy::SKIPPY_ACTIVATION_MAX_PARTS as usize;
+    bindings::skippy::LLAMA_ACTIVATION_IDENTITY_BYTES as usize;
+pub const ACTIVATION_MAX_DIMS: usize = bindings::skippy::LLAMA_ACTIVATION_MAX_DIMS as usize;
+pub const ACTIVATION_MAX_PARTS: usize = bindings::skippy::LLAMA_ACTIVATION_MAX_PARTS as usize;
 pub const ACTIVATION_PART_OPTIONAL: u32 =
-    bindings::skippy::skippy_ffi_bridge_activation_part_optional;
+    bindings::skippy::llama_ffi_bridge_activation_part_optional;
 
-pub type ActivationPartDesc = bindings::skippy::skippy_activation_part_desc;
+pub type ActivationPartDesc = bindings::skippy::llama_activation_part_desc;
 
 #[allow(clippy::derivable_impls)]
 impl Default for ActivationPartDesc {
@@ -31,8 +31,8 @@ impl Default for ActivationPartDesc {
     }
 }
 
-pub type ActivationDesc = bindings::skippy::skippy_activation_desc;
-pub type ActivationBoundaryDesc = bindings::skippy::skippy_activation_boundary_desc;
+pub type ActivationDesc = bindings::skippy::llama_activation_frame_desc;
+pub type ActivationBoundaryDesc = bindings::skippy::llama_activation_boundary_desc;
 
 #[allow(clippy::derivable_impls)]
 impl Default for ActivationBoundaryDesc {

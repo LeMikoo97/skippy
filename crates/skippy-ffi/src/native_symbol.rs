@@ -51,8 +51,9 @@ macro_rules! native_symbols {
 }
 
 native_symbols! {
-    SKIPPY_MODEL_OPEN_WITH_EVENTS = skippy_model_open_with_events,
-    SKIPPY_MODEL_OPEN_FROM_PARTS_WITH_EVENTS = skippy_model_open_from_parts_with_events,
+    LLAMA_MODEL_LOAD_FROM_FILE_STAGE = llama_model_load_from_file_stage,
+    LLAMA_MODEL_LOAD_FROM_PARTS_STAGE = llama_model_load_from_parts_stage,
+    LLAMA_INIT_FROM_MODEL_STAGE = llama_init_from_model_stage,
     LLAMA_SET_RUNTIME_EVENT_CALLBACK = llama_set_runtime_event_callback,
     LLAMA_CLEAR_RUNTIME_EVENT_CALLBACK = llama_clear_runtime_event_callback,
     LLAMA_EMIT_RUNTIME_EVENT_V1 = llama_emit_runtime_event_v1,

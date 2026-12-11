@@ -1,21 +1,23 @@
+use std::mem;
 use std::ptr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use crate::Status;
+pub(crate) use skippy_ffi::try_abi_features as abi_features_bitmask;
 use skippy_ffi::{
-    Error as RawError, Model as RawModel, SkippyRuntimeEventReporterV1 as RawRuntimeEventReporter,
-    Status,
-};
-pub(crate) use skippy_ffi::{
-    skippy_model_open_from_parts_with_events_fn as model_open_from_parts_with_events_symbol,
-    skippy_model_open_with_events_fn as model_open_with_events_symbol,
-    try_abi_features as abi_features_bitmask,
+    RUNTIME_EVENT_CATEGORY_MODEL_OPEN, RUNTIME_EVENT_EMITTER_OPEN_THREAD,
+    RUNTIME_EVENT_FAILURE_NONE, RUNTIME_EVENT_FAILURE_RUNTIME_ERROR,
+    RUNTIME_EVENT_KIND_MODEL_OPEN_FAILED_HANDLED, RUNTIME_EVENT_KIND_MODEL_OPEN_FINISHED,
+    RUNTIME_EVENT_KIND_MODEL_OPEN_STARTED, RUNTIME_EVENT_PROGRESS_UNIT_NONE,
+    SkippyRuntimeEventV1 as RawRuntimeEvent,
 };
 
 mod model_open_queue;
 mod native_record;
 mod wire_types;
-use model_open_queue::ModelOpenEventReporterRegistration;
+#[cfg(test)]
+use model_open_queue::{LocalRuntimeEventReporterV1, ModelOpenEventReporterRegistration};
 pub use model_open_queue::{MODEL_OPEN_RECORD_CAPACITY, ModelOpenEventQueue};
 pub use native_record::{INLINE_DETAIL_BYTES, NativeEventRecord, RecordRejection};
 pub use wire_types::{
@@ -40,56 +42,112 @@ pub fn next_operation_id() -> OperationId {
     OperationId(NEXT.fetch_add(1, Ordering::Relaxed))
 }
 
-fn collect_model_open_events<OpenFn>(
+#[cfg(test)]
+pub(crate) fn collect_model_open_events<T, OpenFn>(
     queue: &Arc<ModelOpenEventQueue>,
     open_fn: OpenFn,
-) -> (*mut RawModel, Status, *mut RawError)
+) -> (T, Status)
 where
-    OpenFn:
-        FnOnce(*const RawRuntimeEventReporter, *mut *mut RawModel, *mut *mut RawError) -> Status,
+    OpenFn: FnOnce(*const LocalRuntimeEventReporterV1) -> (T, Status),
 {
     let registration = ModelOpenEventReporterRegistration::new(queue);
-    let mut raw = ptr::null_mut();
-    let mut error = ptr::null_mut();
-    let status = open_fn(registration.reporter_ptr(), &mut raw, &mut error);
-    (raw, status, error)
+    open_fn(registration.reporter_ptr())
 }
 
-/// Takes the `_with_events` path only when a queue is supplied AND the
-/// runtime supports events; otherwise the legacy open runs and the queue
-/// stays empty. The native status/error return is authoritative either way.
-pub(crate) fn run_model_open<OpenFn, OpenWithEventsFn>(
+fn push_model_open_lifecycle_event(
+    queue: &Arc<ModelOpenEventQueue>,
+    kind: u32,
+    sequence: u64,
+    status: Status,
+    failure_code: u32,
+    detail: &[u8],
+) {
+    let raw = RawRuntimeEvent {
+        abi_version: RUNTIME_EVENT_V1_ABI_VERSION,
+        struct_size: mem::size_of::<RawRuntimeEvent>() as u32,
+        category: RUNTIME_EVENT_CATEGORY_MODEL_OPEN,
+        kind,
+        emitter: RUNTIME_EVENT_EMITTER_OPEN_THREAD,
+        reserved0: 0,
+        sequence,
+        timestamp_mono_ns: 0,
+        model_id: 0,
+        stage_id: 0,
+        session_id: 0,
+        progress_current: 0,
+        progress_total: 0,
+        progress_unit: RUNTIME_EVENT_PROGRESS_UNIT_NONE,
+        failure_code,
+        status: status as i32,
+        reserved1: 0,
+        detail_ptr: if detail.is_empty() {
+            ptr::null()
+        } else {
+            detail.as_ptr().cast()
+        },
+        detail_len: detail.len() as u64,
+        numeric_summary_0: 0,
+        numeric_summary_1: 0,
+        numeric_summary_2: 0,
+        numeric_summary_3: 0,
+    };
+    unsafe { queue.deliver_for_test(&raw) };
+}
+
+/// Records lifecycle events on `queue` when supplied and supported, running
+/// `open_fn` either way. The returned result is authoritative.
+pub(crate) fn run_staged_model_open<T, OpenFn>(
     open_fn: OpenFn,
-    open_with_events_fn: OpenWithEventsFn,
     queue: Option<&Arc<ModelOpenEventQueue>>,
     use_event_reporter: bool,
-) -> (*mut RawModel, Status, *mut RawError)
+) -> anyhow::Result<T>
 where
-    OpenFn: FnOnce(*mut *mut RawModel, *mut *mut RawError) -> Status,
-    OpenWithEventsFn:
-        FnOnce(*const RawRuntimeEventReporter, *mut *mut RawModel, *mut *mut RawError) -> Status,
+    OpenFn: FnOnce() -> anyhow::Result<T>,
 {
-    match (queue, use_event_reporter) {
-        (Some(queue), true) => collect_model_open_events(queue, open_with_events_fn),
-        _ => {
-            let mut raw = ptr::null_mut();
-            let mut error = ptr::null_mut();
-            let status = open_fn(&mut raw, &mut error);
-            (raw, status, error)
+    let Some(queue) = queue.filter(|_| use_event_reporter) else {
+        return open_fn();
+    };
+    push_model_open_lifecycle_event(
+        queue,
+        RUNTIME_EVENT_KIND_MODEL_OPEN_STARTED,
+        1,
+        Status::Ok,
+        RUNTIME_EVENT_FAILURE_NONE,
+        b"started",
+    );
+    match open_fn() {
+        Ok(value) => {
+            push_model_open_lifecycle_event(
+                queue,
+                RUNTIME_EVENT_KIND_MODEL_OPEN_FINISHED,
+                2,
+                Status::Ok,
+                RUNTIME_EVENT_FAILURE_NONE,
+                b"finished",
+            );
+            Ok(value)
+        }
+        Err(err) => {
+            let detail = err.to_string();
+            push_model_open_lifecycle_event(
+                queue,
+                RUNTIME_EVENT_KIND_MODEL_OPEN_FAILED_HANDLED,
+                2,
+                Status::RuntimeError,
+                RUNTIME_EVENT_FAILURE_RUNTIME_ERROR,
+                detail.as_bytes(),
+            );
+            Err(err)
         }
     }
 }
 
-// Gates purely on runtime-observable capability (native library loaded,
-// feature bit advertised, `_with_events` symbols resolved) rather than a
-// hardcoded ABI patch window. Exact-compatible loader probing is added by a
-// later task; this function is the seam it extends.
 pub(crate) fn model_open_events_supported() -> bool {
     skippy_ffi::native_runtime_loaded()
         && abi_features_bitmask()
             .is_some_and(|features| (features & skippy_ffi::FEATURE_RUNTIME_EVENTS) != 0)
-        && model_open_with_events_symbol().is_some()
-        && model_open_from_parts_with_events_symbol().is_some()
+        && skippy_ffi::native_symbol::LLAMA_MODEL_LOAD_FROM_FILE_STAGE.present()
+        && skippy_ffi::native_symbol::LLAMA_MODEL_LOAD_FROM_PARTS_STAGE.present()
 }
 
 #[cfg(test)]

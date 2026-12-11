@@ -142,12 +142,12 @@ struct RecorderBinding {
 pub(super) struct InstalledRecorder(Mutex<Option<Box<RecorderBinding>>>);
 
 impl InstalledRecorder {
-    pub(super) fn uninstall(&self, raw: *mut skippy_ffi::Model) {
+    pub(super) fn uninstall(&self, staged: Option<&skippy::StagedModel<'static>>) {
         let old = self.0.lock().unwrap_or_else(PoisonError::into_inner).take();
         if let Some(old) = old {
             old.gate.wait_released();
-            if !raw.is_null() {
-                let ctx = unsafe { skippy_ffi::skippy_model_llama_context(raw) }.cast::<c_void>();
+            if let Some(staged) = staged {
+                let ctx = staged.llama_context();
                 if !ctx.is_null() {
                     let _ =
                         unsafe { skippy::receipts::set_recorder(ctx, None, None, ptr::null_mut()) };
@@ -157,11 +157,12 @@ impl InstalledRecorder {
     }
 }
 
-pub(super) fn llama_context(raw: *mut skippy_ffi::Model) -> Result<*mut c_void> {
-    if raw.is_null() {
-        bail!("receipt operation requires a loaded model");
-    }
-    let ctx = unsafe { skippy_ffi::skippy_model_llama_context(raw) }.cast::<c_void>();
+pub(super) fn llama_context(inner: &StageModelInner) -> Result<*mut c_void> {
+    let staged = inner
+        .staged
+        .as_ref()
+        .ok_or_else(|| anyhow!("receipt operation requires a loaded model"))?;
+    let ctx = staged.llama_context();
     if ctx.is_null() {
         bail!("loaded model has no native llama context");
     }
@@ -502,7 +503,7 @@ pub struct ReceiptReplayer {
 /// exclusively, and a serving stage reaches its model, and decodes on it,
 /// only inside its runtime lock, so holding one means holding that lock.
 pub struct StageIdle<'a> {
-    raw: *mut skippy_ffi::Model,
+    inner_ptr: usize,
     _stage: PhantomData<&'a mut StageModel>,
 }
 
@@ -532,8 +533,8 @@ unsafe extern "C" fn deliver_capture(user_data: *mut c_void, ubatch: *const Rece
 }
 
 impl ReceiptReplayer {
-    pub(super) fn raw(&self) -> *mut skippy_ffi::Model {
-        self.inner.raw
+    pub(super) fn inner(&self) -> &StageModelInner {
+        &self.inner
     }
 
     /// Replays `seq` and calls `on_capture` for every captured step, which
@@ -546,7 +547,7 @@ impl ReceiptReplayer {
         steps: &[ReceiptReplayStepRef<'_>],
         on_capture: &mut dyn FnMut(&ReceiptUbatchView<'_>) -> Result<()>,
     ) -> Result<()> {
-        let ctx = llama_context(self.inner.raw)?;
+        let ctx = llama_context(&self.inner)?;
         let scratch = self
             .inner
             .receipt_scratch
@@ -611,7 +612,7 @@ impl ReceiptReplayer {
 
     /// Fails unless `idle` is this replayer's stage context.
     pub(super) fn check_idle(&self, idle: &StageIdle<'_>) -> Result<()> {
-        if idle.raw != self.inner.raw {
+        if idle.inner_ptr != Arc::as_ptr(&self.inner) as usize {
             bail!("the idle stage context is not the one the replayer reads");
         }
         Ok(())
@@ -633,7 +634,7 @@ impl ReceiptReplayer {
         if cells.len() != pos.len() {
             bail!("a seeded cell needs a position");
         }
-        let ctx = llama_context(self.inner.raw)?;
+        let ctx = llama_context(&self.inner)?;
         let scratch = self
             .inner
             .receipt_scratch
@@ -649,7 +650,7 @@ impl ReceiptReplayer {
     /// in between.
     pub fn seed_state(&self, idle: &StageIdle<'_>, seq: i32, state: &[u8]) -> Result<()> {
         self.check_idle(idle)?;
-        let ctx = llama_context(self.inner.raw)?;
+        let ctx = llama_context(&self.inner)?;
         let scratch = self
             .inner
             .receipt_scratch
@@ -685,7 +686,7 @@ impl ReceiptFlusher {
         let Some(inner) = self.inner.upgrade() else {
             return Ok(());
         };
-        let ctx = llama_context(inner.raw)?;
+        let ctx = llama_context(&inner)?;
         unsafe { skippy::receipts::flush_recorder(ctx) }.map_err(|err| anyhow!("{err}"))
     }
 
@@ -695,7 +696,7 @@ impl ReceiptFlusher {
         let Some(inner) = self.inner.upgrade() else {
             return Ok(());
         };
-        let ctx = llama_context(inner.raw)?;
+        let ctx = llama_context(&inner)?;
         unsafe { skippy::receipts::arm_state(ctx, seq) }.map_err(|err| anyhow!("{err}"))
     }
 }
@@ -777,7 +778,7 @@ impl StageModel {
     /// receipts. Returns whether the model has hybrid memory, whose turns
     /// also report the recurrent state they start from.
     pub fn set_receipt_recorder(&self, sink: Arc<dyn ReceiptRecorderSink>) -> Result<bool> {
-        let ctx = llama_context(self.inner.raw)?;
+        let ctx = llama_context(&self.inner)?;
         let mut slot = self
             .inner
             .receipt_recorder
@@ -823,7 +824,7 @@ impl StageModel {
     /// idle, for as long as the model stays borrowed.
     pub fn idle(&mut self) -> StageIdle<'_> {
         StageIdle {
-            raw: self.inner.raw,
+            inner_ptr: Arc::as_ptr(&self.inner) as usize,
             _stage: PhantomData,
         }
     }

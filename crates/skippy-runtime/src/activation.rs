@@ -143,7 +143,7 @@ impl StageSession {
         positions: &[i32],
         input: Option<&ActivationFrame>,
     ) -> Result<ActivationFrame> {
-        if self.raw.is_null() {
+        if !self.is_active() {
             return Err(anyhow!("an active session is required"));
         }
         self.settle_verify_before_decode()?;
@@ -151,8 +151,7 @@ impl StageSession {
             .model
             .clone()
             .ok_or_else(|| anyhow!("session has no native stage model"))?;
-        let ctx: *mut skippy_ffi::Opaque =
-            unsafe { skippy_ffi::skippy_session_llama_context(self.raw) }.cast();
+        let ctx = self.llama_context_ptr()?;
         let seq_id = self.native_sequence_id()?;
         let role = model_inner.stage_execution_role();
         let requires_activation_input = role.is_filtered_stage && role.stage_range.start > 0;
@@ -260,7 +259,7 @@ impl StageSession {
         sampling: Option<&SamplingConfig>,
         input: Option<&ActivationFrame>,
     ) -> Result<(i32, ActivationFrame)> {
-        if self.raw.is_null() {
+        if !self.is_active() {
             return Err(anyhow!("an active session is required"));
         }
         self.settle_verify_before_decode()?;
@@ -268,8 +267,7 @@ impl StageSession {
             .model
             .clone()
             .ok_or_else(|| anyhow!("session has no native stage model"))?;
-        let ctx: *mut skippy_ffi::Opaque =
-            unsafe { skippy_ffi::skippy_session_llama_context(self.raw) }.cast();
+        let ctx = self.llama_context_ptr()?;
         let seq_id = self.native_sequence_id()?;
         let role = model_inner.stage_execution_role();
         let requires_activation_input = role.is_filtered_stage && role.stage_range.start > 0;
@@ -387,7 +385,7 @@ impl StageSession {
         _output_capacity: usize,
         max_draft_tokens: usize,
     ) -> Result<(i32, Option<NativeMtpDraft>, ActivationFrame)> {
-        if self.raw.is_null() {
+        if !self.is_active() {
             return Err(anyhow!("an active session is required"));
         }
         self.settle_verify_before_decode()?;
@@ -395,8 +393,7 @@ impl StageSession {
             .model
             .clone()
             .ok_or_else(|| anyhow!("session has no native stage model"))?;
-        let ctx: *mut skippy_ffi::Opaque =
-            unsafe { skippy_ffi::skippy_session_llama_context(self.raw) }.cast();
+        let ctx = self.llama_context_ptr()?;
         let seq_id = self.native_sequence_id()?;
         let role = model_inner.stage_execution_role();
         let requires_activation_input = role.is_filtered_stage && role.stage_range.start > 0;
@@ -495,7 +492,7 @@ impl StageSession {
             return Ok(Vec::new());
         }
         for request in requests.iter_mut() {
-            if request.session.raw.is_null() {
+            if !request.session.is_active() {
                 return Err(runtime_native_error(
                     Status::InvalidArgument,
                     "an active session is required",
@@ -511,8 +508,7 @@ impl StageSession {
             .model
             .clone()
             .ok_or_else(|| anyhow!("session has no native stage model"))?;
-        let first_ctx =
-            unsafe { skippy_ffi::skippy_session_llama_context(requests[0].session.raw) };
+        let first_ctx = requests[0].session.llama_context_ptr()?;
         let first_model_ptr = requests[0].session.model_raw;
         let role = first_model.stage_execution_role();
         let target = skippy::BatchExecutionTarget {
@@ -534,8 +530,8 @@ impl StageSession {
         let mut token_vecs = Vec::with_capacity(requests.len());
         for request in requests.iter() {
             seq_ids.push(request.session.native_sequence_id()?);
-            session_ids.push(request.session.raw as usize as u64);
-            let lane_ctx = unsafe { skippy_ffi::skippy_session_llama_context(request.session.raw) };
+            session_ids.push(request.session.session_handle_id());
+            let lane_ctx = request.session.llama_context_ptr()?;
             context_ids.push(lane_ctx as usize as u64);
             model_ids.push(request.session.model_raw as usize as u64);
             parsed_inputs.push(
@@ -727,7 +723,7 @@ impl StageSession {
         wants_frame: bool,
         max_draft_tokens: usize,
     ) -> Result<(Vec<i32>, Option<NativeMtpDraft>, ActivationFrame)> {
-        if self.raw.is_null() {
+        if !self.is_active() {
             return Err(anyhow!("an active session is required"));
         }
         let model_inner = self
@@ -767,16 +763,13 @@ impl StageSession {
         } else {
             None
         };
-        let out = unsafe {
-            skippy::borrowed_verify_tokens_frame_sampled(
-                self.raw.cast(),
-                &mut self.verify_host,
-                &mut self.state,
-                sampler_opt,
-                &req,
-            )
-        }
-        .map_err(state_error)?;
+        let staged = self
+            .staged
+            .as_mut()
+            .ok_or_else(|| anyhow!("an active session is required"))?;
+        let out = staged
+            .verify_tokens_frame_sampled(&mut self.verify_host, &mut self.state, sampler_opt, &req)
+            .map_err(state_error)?;
         self.token_count = self
             .token_count
             .checked_add(u64::try_from(token_ids.len()).context("token count exceeds u64")?)
@@ -808,15 +801,14 @@ impl StageSession {
                 "copy_output_activation_frame requires at least one token"
             ));
         }
-        if self.raw.is_null() {
+        if !self.is_active() {
             return Err(anyhow!("an active session is required"));
         }
         let model_inner = self
             .model
             .clone()
             .ok_or_else(|| anyhow!("session has no native stage model"))?;
-        let ctx: *mut skippy_ffi::Opaque =
-            unsafe { skippy_ffi::skippy_session_llama_context(self.raw) }.cast();
+        let ctx = self.llama_context_ptr()?;
         let frontier_identity = model_inner
             .output_boundary()
             .map_or([0; crate::ACTIVATION_IDENTITY_BYTES], |b| {
@@ -836,12 +828,11 @@ impl StageSession {
     }
 
     pub fn sample_current(&mut self, sampling: Option<&SamplingConfig>) -> Result<i32> {
-        if self.raw.is_null() {
+        if !self.is_active() {
             return Err(anyhow!("an active session is required"));
         }
         self.ensure_sampler_for_step(sampling)?;
-        let ctx: *mut skippy_ffi::Opaque =
-            unsafe { skippy_ffi::skippy_session_llama_context(self.raw) }.cast();
+        let ctx = self.llama_context_ptr()?;
         let skippy_tokens: Vec<skippy::Token> = self
             .token_history
             .iter()

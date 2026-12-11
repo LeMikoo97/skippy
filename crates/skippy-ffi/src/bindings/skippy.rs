@@ -3,21 +3,219 @@
 #![allow(non_camel_case_types)]
 #![allow(non_upper_case_globals)]
 #![allow(unpredictable_function_pointer_comparisons)]
+pub enum llama_sampler {}
 
-pub const SKIPPY_ABI_VERSION_MAJOR: u32 = 0;
-pub const SKIPPY_ABI_VERSION_MINOR: u32 = 1;
-pub const SKIPPY_ABI_VERSION_PATCH: u32 = 91;
-pub const SKIPPY_ACTIVATION_FRAME_VERSION: u32 = 2;
-pub const SKIPPY_ACTIVATION_BOUNDARY_DESC_VERSION: u32 = 2;
-pub const SKIPPY_ACTIVATION_IDENTITY_BYTES: u32 = 32;
-pub const SKIPPY_ACTIVATION_MAX_DIMS: u32 = 4;
-pub const SKIPPY_ACTIVATION_MAX_PARTS: u32 = 16;
-pub const SKIPPY_RUNTIME_EVENT_V1_ABI_VERSION: u32 = 1;
-pub const SKIPPY_GLM_DSA_POLICY_PROFILE_NONE: u32 = 0;
-pub const SKIPPY_GLM_DSA_POLICY_PROFILE_V1: u32 = 1;
-pub const SKIPPY_TRISTATE_AUTO: i32 = -1;
-pub const SKIPPY_TRISTATE_FALSE: u32 = 0;
-pub const SKIPPY_TRISTATE_TRUE: u32 = 1;
+pub const LLAMA_SKIPPY_ABI_VERSION_MAJOR: u32 = 0;
+pub const LLAMA_SKIPPY_ABI_VERSION_MINOR: u32 = 1;
+pub const LLAMA_SKIPPY_ABI_VERSION_PATCH: u32 = 91;
+pub const LLAMA_TRISTATE_AUTO: i32 = -1;
+pub const LLAMA_TRISTATE_FALSE: u32 = 0;
+pub const LLAMA_TRISTATE_TRUE: u32 = 1;
+pub const LLAMA_STAGE_GRAPH_CONFIG_V1_ABI_VERSION: u32 = 1;
+pub const LLAMA_GLM_DSA_POLICY_PROFILE_NONE: u32 = 0;
+pub const LLAMA_GLM_DSA_POLICY_PROFILE_V1: u32 = 1;
+pub const LLAMA_ACTIVATION_FRAME_VERSION: u32 = 2;
+pub const LLAMA_ACTIVATION_BOUNDARY_DESC_VERSION: u32 = 2;
+pub const LLAMA_ACTIVATION_IDENTITY_BYTES: u32 = 32;
+pub const LLAMA_ACTIVATION_MAX_DIMS: u32 = 4;
+pub const LLAMA_ACTIVATION_MAX_PARTS: u32 = 16;
+pub const LLAMA_CACHEGEN_RECORD_V1_ABI_VERSION: u32 = 1;
+pub const LLAMA_STAGE_PLANNER_CONFIG_V1_ABI_VERSION: u32 = 1;
+pub const LLAMA_STAGE_PLANNER_TENSOR_V1_ABI_VERSION: u32 = 1;
+pub const LLAMA_STAGE_PLANNER_PROFILE_V1_ABI_VERSION: u32 = 1;
+pub const LLAMA_STAGE_PLAN_DESC_V1_ABI_VERSION: u32 = 1;
+pub const LLAMA_STAGE_PLAN_PROFILE_DESC_V1_ABI_VERSION: u32 = 1;
+pub const LLAMA_STAGE_PLAN_VALUE_DESC_V1_ABI_VERSION: u32 = 1;
+pub const LLAMA_STAGE_PLAN_STATE_DESC_V1_ABI_VERSION: u32 = 1;
+pub const LLAMA_STAGE_PLAN_MAX_DIMS: u32 = 4;
+#[repr(u32)]
+#[derive(Debug, Copy, Clone, Hash, PartialEq, Eq)]
+pub enum ggml_type {
+    F32 = 0,
+    F16 = 1,
+    Q4_0 = 2,
+    Q4_1 = 3,
+    Q5_0 = 6,
+    Q5_1 = 7,
+    Q8_0 = 8,
+    Q8_1 = 9,
+    Q2K = 10,
+    Q3K = 11,
+    Q4K = 12,
+    Q5K = 13,
+    Q6K = 14,
+    Q8K = 15,
+    IQ2XXS = 16,
+    IQ2XS = 17,
+    IQ3XXS = 18,
+    IQ1S = 19,
+    IQ4NL = 20,
+    IQ3S = 21,
+    IQ2S = 22,
+    IQ4XS = 23,
+    I8 = 24,
+    I16 = 25,
+    I32 = 26,
+    I64 = 27,
+    F64 = 28,
+    IQ1M = 29,
+    Bf16 = 30,
+    TQ1_0 = 34,
+    TQ2_0 = 35,
+    Mxfp4 = 39,
+    Nvfp4 = 40,
+    Q1_0 = 41,
+    Q2_0 = 42,
+    F8E4M3 = 43,
+    Count = 44,
+}
+#[repr(u32)]
+#[derive(Debug, Copy, Clone, Hash, PartialEq, Eq)]
+pub enum ggml_op {
+    None = 0,
+    Dup = 1,
+    Add = 2,
+    AddId = 3,
+    Acc = 4,
+    Sub = 5,
+    Mul = 6,
+    Div = 7,
+    Sqr = 8,
+    Sqrt = 9,
+    Log = 10,
+    Sin = 11,
+    Cos = 12,
+    Sum = 13,
+    SumRows = 14,
+    Cumsum = 15,
+    Mean = 16,
+    Argmax = 17,
+    CountEqual = 18,
+    Repeat = 19,
+    RepeatBack = 20,
+    Concat = 21,
+    SiluBack = 22,
+    Norm = 23,
+    RmsNorm = 24,
+    RmsNormBack = 25,
+    GroupNorm = 26,
+    L2Norm = 27,
+    MulMat = 28,
+    MulMatId = 29,
+    OutProd = 30,
+    Scale = 31,
+    Set = 32,
+    Cpy = 33,
+    Cont = 34,
+    Reshape = 35,
+    View = 36,
+    Permute = 37,
+    Transpose = 38,
+    GetRows = 39,
+    GetRowsBack = 40,
+    SetRows = 41,
+    Diag = 42,
+    SoftMax = 43,
+    SoftMaxBack = 44,
+    Rope = 45,
+    RopeBack = 46,
+    Clamp = 47,
+    ConvTranspose1D = 48,
+    IM2COL = 49,
+    IM2COLBack = 50,
+    IM2COL3D = 51,
+    COL2IM1D = 52,
+    Conv2D = 53,
+    Conv3D = 54,
+    Conv2DDw = 55,
+    ConvTranspose2D = 56,
+    Pool1D = 57,
+    Pool2D = 58,
+    Pool2DBack = 59,
+    Upscale = 60,
+    Pad = 61,
+    PadReflect1D = 62,
+    Roll = 63,
+    Arange = 64,
+    TimestepEmbedding = 65,
+    Argsort = 66,
+    TopK = 67,
+    LeakyRelu = 68,
+    Tri = 69,
+    Fill = 70,
+    FlashAttnExt = 71,
+    FlashAttnBack = 72,
+    SsmConv = 73,
+    SsmConvUpdate = 74,
+    SsmScan = 75,
+    WinPart = 76,
+    WinUnpart = 77,
+    GetRelPos = 78,
+    AddRelPos = 79,
+    RwkvWKV6 = 80,
+    GatedLinearAttn = 81,
+    RwkvWKV7 = 82,
+    SolveTri = 83,
+    GatedDeltaNet = 84,
+    GatedDeltaNetAt = 85,
+    LightningIndexer = 86,
+    DSV4HcComb = 87,
+    DSV4HcPre = 88,
+    DSV4HcPost = 89,
+    TopKMask = 90,
+    Unary = 91,
+    MapCUSTOM1 = 92,
+    MapCUSTOM2 = 93,
+    MapCUSTOM3 = 94,
+    Custom = 95,
+    CrossEntropyLoss = 96,
+    CrossEntropyLossBack = 97,
+    OptStepAdamw = 98,
+    OptStepSgd = 99,
+    Glu = 100,
+    Sleep = 101,
+    SigmoidBack = 102,
+    Count = 103,
+}
+#[repr(C)]
+#[derive(Debug, Copy, Clone, PartialEq)]
+pub struct ggml_tensor {
+    pub type_: ggml_type,
+    pub buffer: *mut ggml_backend_buffer,
+    pub ne: [i64; 4usize],
+    pub nb: [usize; 4usize],
+    pub op: ggml_op,
+    pub op_params: [i32; 16usize],
+    pub flags: i32,
+    pub src: [*mut ggml_tensor; 10usize],
+    pub view_src: *mut ggml_tensor,
+    pub view_offs: usize,
+    pub data: *mut ::std::os::raw::c_void,
+    pub name: [::std::os::raw::c_char; 64usize],
+    pub extra: *mut ::std::os::raw::c_void,
+    pub padding: [::std::os::raw::c_char; 8usize],
+}
+pub type ggml_abort_callback =
+    ::std::option::Option<unsafe extern "C" fn(data: *mut ::std::os::raw::c_void) -> bool>;
+#[repr(C)]
+#[derive(Debug, Copy, Clone)]
+pub struct ggml_backend_buffer_type {
+    _unused: [u8; 0],
+}
+pub type ggml_backend_buffer_type_t = *mut ggml_backend_buffer_type;
+#[repr(C)]
+#[derive(Debug, Copy, Clone)]
+pub struct ggml_backend_device {
+    _unused: [u8; 0],
+}
+pub type ggml_backend_dev_t = *mut ggml_backend_device;
+pub type ggml_backend_sched_eval_callback = ::std::option::Option<
+    unsafe extern "C" fn(
+        t: *mut ggml_tensor,
+        ask: bool,
+        user_data: *mut ::std::os::raw::c_void,
+    ) -> bool,
+>;
 #[repr(C)]
 #[derive(Debug, Copy, Clone)]
 pub struct llama_model {
@@ -28,80 +226,274 @@ pub struct llama_model {
 pub struct llama_context {
     _unused: [u8; 0],
 }
+pub type llama_pos = i32;
 pub type llama_token = i32;
-#[repr(u32)]
+pub type llama_seq_id = i32;
+impl llama_rope_scaling_type {
+    pub const MaxValue: llama_rope_scaling_type = llama_rope_scaling_type::Longrope;
+}
+#[repr(i32)]
 #[derive(Debug, Copy, Clone, Hash, PartialEq, Eq)]
-pub enum skippy_feature {
-    RuntimeSlice = 1,
-    LayerPackage = 2,
-    ArtifactSlice = 4,
-    ModelIntrospection = 8,
-    StateImportExport = 32,
-    TokenizeDetokenize = 64,
-    ActivationFrame = 128,
-    NativeKvPage = 256,
-    SessionReset = 512,
-    BatchVerify = 1024,
-    ChatTemplate = 2048,
-    SamplingConfig = 4096,
-    BatchVerifyFrame = 8192,
-    RecurrentState = 16384,
-    LogitBias = 32768,
-    SessionTrim = 65536,
-    StagePlan = 131072,
-    PackagePartLoad = 262144,
-    ExternalMediaPrefill = 1048576,
-    ChatTemplateTools = 2097152,
-    ChatSamplingGrammar = 4194304,
-    BackendDevices = 8388608,
-    RuntimeEvents = 16777216,
-    NativeMtpN1 = 33554432,
-    NgramCacheDraft = 67108864,
-    MtpMultimodal = 134217728,
-    IterationBatch = 268435456,
-    ActivationBoundary = 536870912,
+pub enum llama_rope_scaling_type {
+    Unspecified = -1,
+    None = 0,
+    Linear = 1,
+    Yarn = 2,
+    Longrope = 3,
+}
+#[repr(i32)]
+#[derive(Debug, Copy, Clone, Hash, PartialEq, Eq)]
+pub enum llama_pooling_type {
+    Unspecified = -1,
+    None = 0,
+    Mean = 1,
+    Cls = 2,
+    Last = 3,
+    Rank = 4,
+}
+#[repr(i32)]
+#[derive(Debug, Copy, Clone, Hash, PartialEq, Eq)]
+pub enum llama_attention_type {
+    Unspecified = -1,
+    Causal = 0,
+    NonCausal = 1,
+}
+#[repr(i32)]
+#[derive(Debug, Copy, Clone, Hash, PartialEq, Eq)]
+pub enum llama_flash_attn_type {
+    Auto = -1,
+    Disabled = 0,
+    Enabled = 1,
 }
 #[repr(u32)]
 #[derive(Debug, Copy, Clone, Hash, PartialEq, Eq)]
-pub enum skippy_status {
-    Ok = 0,
-    Error = 1,
-    InvalidArgument = 2,
-    Unsupported = 3,
-    BufferTooSmall = 4,
-    IoError = 5,
-    ModelError = 6,
-    RuntimeError = 7,
+pub enum llama_split_mode {
+    None = 0,
+    Layer = 1,
+    Row = 2,
+    Tensor = 3,
+}
+#[repr(i32)]
+#[derive(Debug, Copy, Clone, Hash, PartialEq, Eq)]
+pub enum llama_load_mode {
+    Auto = -1,
+    None = 0,
+    Mmap = 1,
+    Mlock = 2,
+    MmapMlock = 3,
+    DirectIo = 4,
+}
+#[repr(u32)]
+#[derive(Debug, Copy, Clone, Hash, PartialEq, Eq)]
+pub enum llama_lazy_mode {
+    Off = 0,
+    Auto = 1,
+    On = 2,
+}
+#[repr(u32)]
+#[derive(Debug, Copy, Clone, Hash, PartialEq, Eq)]
+pub enum llama_context_type {
+    Default = 0,
+    Mtp = 1,
+}
+pub type llama_progress_callback = ::std::option::Option<
+    unsafe extern "C" fn(progress: f32, user_data: *mut ::std::os::raw::c_void) -> bool,
+>;
+#[repr(C)]
+#[derive(Debug, Copy, Clone, PartialEq)]
+pub struct llama_batch {
+    pub n_tokens: i32,
+    pub token: *mut llama_token,
+    pub embd: *mut f32,
+    pub pos: *mut llama_pos,
+    pub n_seq_id: *mut i32,
+    pub seq_id: *mut *mut llama_seq_id,
+    pub logits: *mut i8,
+}
+#[repr(u32)]
+#[derive(Debug, Copy, Clone, Hash, PartialEq, Eq)]
+pub enum llama_model_kv_override_type {
+    Int = 0,
+    Float = 1,
+    Bool = 2,
+    Str = 3,
+}
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub struct llama_model_kv_override {
+    pub tag: llama_model_kv_override_type,
+    pub key: [::std::os::raw::c_char; 128usize],
+    pub __bindgen_anon_1: llama_model_kv_override__bindgen_ty_1,
+}
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub union llama_model_kv_override__bindgen_ty_1 {
+    pub val_i64: i64,
+    pub val_f64: f64,
+    pub val_bool: bool,
+    pub val_str: [::std::os::raw::c_char; 128usize],
 }
 #[repr(C)]
 #[derive(Debug, Copy, Clone, PartialEq)]
-pub struct skippy_error {
-    pub status: skippy_status,
-    pub message: *const ::std::os::raw::c_char,
+pub struct llama_model_tensor_buft_override {
+    pub pattern: *const ::std::os::raw::c_char,
+    pub buft: ggml_backend_buffer_type_t,
 }
 #[repr(C)]
 #[derive(Debug, Copy, Clone, PartialEq)]
-pub struct skippy_abi_version {
+pub struct llama_model_params {
+    pub devices: *mut ggml_backend_dev_t,
+    pub tensor_buft_overrides: *const llama_model_tensor_buft_override,
+    pub n_gpu_layers: i32,
+    pub split_mode: llama_split_mode,
+    pub load_mode: llama_load_mode,
+    pub lazy_mode: llama_lazy_mode,
+    pub main_gpu: i32,
+    pub tensor_split: *const f32,
+    pub progress_callback: llama_progress_callback,
+    pub progress_callback_user_data: *mut ::std::os::raw::c_void,
+    pub kv_overrides: *const llama_model_kv_override,
+    pub vocab_only: bool,
+    pub check_tensors: bool,
+    pub use_extra_bufts: bool,
+    pub no_host: bool,
+    pub no_alloc: bool,
+    pub load_mtp: bool,
+}
+#[repr(C)]
+#[derive(Debug, Copy, Clone, PartialEq)]
+pub struct llama_sampler_seq_config {
+    pub seq_id: llama_seq_id,
+    pub sampler: *mut llama_sampler,
+}
+#[repr(C)]
+#[derive(Debug, Copy, Clone, PartialEq)]
+pub struct llama_context_params {
+    pub n_ctx: u32,
+    pub n_batch: u32,
+    pub n_ubatch: u32,
+    pub n_seq_max: u32,
+    pub n_rs_seq: u32,
+    pub n_outputs_max: u32,
+    pub n_outputs_max_per_seq: u32,
+    pub n_threads: i32,
+    pub n_threads_batch: i32,
+    pub ctx_type: llama_context_type,
+    pub rope_scaling_type: llama_rope_scaling_type,
+    pub pooling_type: llama_pooling_type,
+    pub attention_type: llama_attention_type,
+    pub flash_attn_type: llama_flash_attn_type,
+    pub rope_freq_base: f32,
+    pub rope_freq_scale: f32,
+    pub yarn_ext_factor: f32,
+    pub yarn_attn_factor: f32,
+    pub yarn_beta_fast: f32,
+    pub yarn_beta_slow: f32,
+    pub yarn_orig_ctx: u32,
+    pub cb_eval: ggml_backend_sched_eval_callback,
+    pub cb_eval_user_data: *mut ::std::os::raw::c_void,
+    pub type_k: ggml_type,
+    pub type_v: ggml_type,
+    pub moe_cache_size: usize,
+    pub moe_cache_cpu_share: f32,
+    pub abort_callback: ggml_abort_callback,
+    pub abort_callback_data: *mut ::std::os::raw::c_void,
+    pub embeddings: bool,
+    pub offload_kqv: bool,
+    pub no_perf: bool,
+    pub op_offload: bool,
+    pub swa_full: bool,
+    pub kv_unified: bool,
+    pub samplers: *mut llama_sampler_seq_config,
+    pub n_samplers: usize,
+    pub ctx_other: *mut llama_context,
+}
+#[repr(C)]
+#[derive(Debug, Copy, Clone, PartialEq)]
+pub struct llama_skippy_abi_version {
     pub major: u32,
     pub minor: u32,
     pub patch: u32,
 }
-unsafe extern "C" {
-    #[doc = " @brief Returns the native Skippy ABI version exported by this runtime."]
-    pub fn skippy_abi_version() -> skippy_abi_version;
-}
-unsafe extern "C" {
-    #[doc = " @brief Returns the bitmask of optional capabilities compiled into the runtime."]
-    pub fn skippy_abi_features() -> u64;
-}
-unsafe extern "C" {
-    #[doc = " @brief Releases an error returned through an `out_error` parameter."]
-    pub fn skippy_error_free(error: *mut skippy_error);
-}
-#[doc = " @brief One typed tensor in a stage-frontier frame."]
 #[repr(C)]
 #[derive(Debug, Copy, Clone, PartialEq)]
-pub struct skippy_activation_part_desc {
+pub struct llama_stage_graph_config {
+    pub abi_version: u32,
+    pub struct_size: u32,
+    pub stage_index: i32,
+    pub layer_start: i32,
+    pub layer_end: i32,
+    pub n_rs_resident: u32,
+    pub execution_contract: *const ::std::os::raw::c_char,
+    pub resident_tensor_names: *const *const ::std::os::raw::c_char,
+    pub resident_tensor_name_count: usize,
+    pub activation_import_identities: *const *const ::std::os::raw::c_char,
+    pub activation_import_bindings: *const *const ::std::os::raw::c_char,
+    pub activation_import_count: usize,
+    pub activation_export_identities: *const *const ::std::os::raw::c_char,
+    pub activation_export_bindings: *const *const ::std::os::raw::c_char,
+    pub activation_export_count: usize,
+    pub glm_dsa_policy_profile: i32,
+    pub glm_dsa_policy_flags: u32,
+    pub glm_dsa_short_prefill_max_tokens: i32,
+    pub glm_dsa_direct_sparse_decode_max_top_k: i32,
+    pub glm_dsa_dense_sparse_mask_max_bytes: u64,
+    pub glm_dsa_compact_flash_min_kv: i32,
+    pub kv_row_attention: i32,
+    pub host_expert_layer_start: i32,
+    pub host_expert_layer_end: i32,
+    pub reserved: i32,
+}
+unsafe extern "C" {
+    pub fn llama_skippy_abi_version() -> llama_skippy_abi_version;
+}
+unsafe extern "C" {
+    pub fn llama_skippy_abi_fingerprint() -> u64;
+}
+unsafe extern "C" {
+    pub fn llama_stage_graph_config_default() -> llama_stage_graph_config;
+}
+unsafe extern "C" {
+    pub fn llama_model_load_from_file_stage(
+        path: *const ::std::os::raw::c_char,
+        params: llama_model_params,
+        layer_start: i32,
+        layer_end: i32,
+        resident_tensors: *const *const ::std::os::raw::c_char,
+        n_resident: usize,
+        host_expert_start: i32,
+        host_expert_end: i32,
+        err_buf: *mut ::std::os::raw::c_char,
+        err_cap: usize,
+    ) -> *mut llama_model;
+}
+unsafe extern "C" {
+    pub fn llama_model_load_from_parts_stage(
+        paths: *const *const ::std::os::raw::c_char,
+        n_paths: usize,
+        params: llama_model_params,
+        layer_start: i32,
+        layer_end: i32,
+        resident_tensors: *const *const ::std::os::raw::c_char,
+        n_resident: usize,
+        host_expert_start: i32,
+        host_expert_end: i32,
+        err_buf: *mut ::std::os::raw::c_char,
+        err_cap: usize,
+    ) -> *mut llama_model;
+}
+unsafe extern "C" {
+    pub fn llama_init_from_model_stage(
+        model: *mut llama_model,
+        params: llama_context_params,
+        stage_cfg: *const llama_stage_graph_config,
+        err_buf: *mut ::std::os::raw::c_char,
+        err_cap: usize,
+    ) -> *mut llama_context;
+}
+#[repr(C)]
+#[derive(Debug, Copy, Clone, PartialEq)]
+pub struct llama_activation_part_desc {
     pub identity: [u8; 32usize],
     pub ggml_type: u32,
     pub rank: u32,
@@ -112,19 +504,29 @@ pub struct skippy_activation_part_desc {
     pub payload_offset: u64,
     pub payload_bytes: u64,
 }
-#[doc = " @brief Stable, graph-observed multipart contract at one stage edge."]
 #[repr(C)]
 #[derive(Debug, Copy, Clone, PartialEq)]
-pub struct skippy_activation_boundary_desc {
+pub struct llama_activation_boundary_desc {
     pub version: u32,
     pub part_count: u32,
     pub frontier_identity: [u8; 32usize],
-    pub parts: [skippy_activation_part_desc; 16usize],
+    pub parts: [llama_activation_part_desc; 16usize],
 }
-#[doc = " @brief Metadata for an activation payload passed between staged runtimes."]
+unsafe extern "C" {
+    pub fn llama_context_get_input_activation_boundary(
+        ctx: *const llama_context,
+        out_desc: *mut llama_activation_boundary_desc,
+    ) -> bool;
+}
+unsafe extern "C" {
+    pub fn llama_context_get_output_activation_boundary(
+        ctx: *const llama_context,
+        out_desc: *mut llama_activation_boundary_desc,
+    ) -> bool;
+}
 #[repr(C)]
 #[derive(Debug, Copy, Clone, PartialEq)]
-pub struct skippy_activation_desc {
+pub struct llama_activation_frame_desc {
     pub version: u32,
     pub producer_stage_index: i32,
     pub layer_start: i32,
@@ -135,375 +537,1162 @@ pub struct skippy_activation_desc {
     pub reserved: u32,
     pub payload_bytes: u64,
     pub frontier_identity: [u8; 32usize],
-    pub parts: [skippy_activation_part_desc; 16usize],
+    pub parts: [llama_activation_part_desc; 16usize],
 }
-pub type skippy_runtime_event_category = u32;
-pub const SKIPPY_RUNTIME_EVENT_CATEGORY_MODEL_OPEN: _bindgen_ty_6 = 1;
-pub const SKIPPY_RUNTIME_EVENT_CATEGORY_BACKEND: _bindgen_ty_6 = 2;
-pub const SKIPPY_RUNTIME_EVENT_CATEGORY_SESSION: _bindgen_ty_6 = 3;
-pub const SKIPPY_RUNTIME_EVENT_CATEGORY_KV: _bindgen_ty_6 = 4;
-pub const SKIPPY_RUNTIME_EVENT_CATEGORY_WARNING: _bindgen_ty_6 = 5;
-pub const SKIPPY_RUNTIME_EVENT_CATEGORY_DEVICE: _bindgen_ty_6 = 6;
-pub const SKIPPY_RUNTIME_EVENT_CATEGORY_DIAGNOSTIC: _bindgen_ty_6 = 7;
-pub const SKIPPY_RUNTIME_EVENT_CATEGORY_UNLOAD: _bindgen_ty_6 = 8;
-pub type _bindgen_ty_6 = ::std::os::raw::c_uint;
-pub type skippy_runtime_event_kind = u32;
-pub const SKIPPY_RUNTIME_EVENT_KIND_MODEL_OPEN_STARTED: _bindgen_ty_7 = 1;
-pub const SKIPPY_RUNTIME_EVENT_KIND_MODEL_OPEN_PROGRESS: _bindgen_ty_7 = 2;
-pub const SKIPPY_RUNTIME_EVENT_KIND_BACKEND_DEVICE_SELECTED: _bindgen_ty_7 = 3;
-pub const SKIPPY_RUNTIME_EVENT_KIND_MODEL_OPEN_FINISHED: _bindgen_ty_7 = 4;
-pub const SKIPPY_RUNTIME_EVENT_KIND_MODEL_OPEN_FAILED_HANDLED: _bindgen_ty_7 = 5;
-pub const SKIPPY_RUNTIME_EVENT_KIND_MODEL_LOAD_PHASE_CHANGED: _bindgen_ty_7 = 100;
-pub const SKIPPY_RUNTIME_EVENT_KIND_MODEL_LOAD_MEMORY_ALLOCATED: _bindgen_ty_7 = 101;
-pub const SKIPPY_RUNTIME_EVENT_KIND_MODEL_LOAD_TENSORS_OFFLOADED: _bindgen_ty_7 = 102;
-pub const SKIPPY_RUNTIME_EVENT_KIND_MODEL_LOAD_TOKENIZER_READY: _bindgen_ty_7 = 103;
-pub const SKIPPY_RUNTIME_EVENT_KIND_MODEL_LOAD_AUX_COMPONENT_READY: _bindgen_ty_7 = 104;
-pub const SKIPPY_RUNTIME_EVENT_KIND_KV_INITIALIZED: _bindgen_ty_7 = 200;
-pub const SKIPPY_RUNTIME_EVENT_KIND_KV_PRESSURE_CROSSED: _bindgen_ty_7 = 201;
-pub const SKIPPY_RUNTIME_EVENT_KIND_KV_PRESSURE_CLEARED: _bindgen_ty_7 = 202;
-pub const SKIPPY_RUNTIME_EVENT_KIND_KV_CONTEXT_APPROACHING_CAPACITY: _bindgen_ty_7 = 203;
-pub const SKIPPY_RUNTIME_EVENT_KIND_KV_CONTEXT_CAPACITY_EXHAUSTED: _bindgen_ty_7 = 204;
-pub const SKIPPY_RUNTIME_EVENT_KIND_DEVICE_BACKEND_INITIALIZED: _bindgen_ty_7 = 300;
-pub const SKIPPY_RUNTIME_EVENT_KIND_DEVICE_READY: _bindgen_ty_7 = 301;
-pub const SKIPPY_RUNTIME_EVENT_KIND_DEVICE_DEGRADED: _bindgen_ty_7 = 302;
-pub const SKIPPY_RUNTIME_EVENT_KIND_DEVICE_UNAVAILABLE: _bindgen_ty_7 = 303;
-pub const SKIPPY_RUNTIME_EVENT_KIND_DEVICE_RECOVERED: _bindgen_ty_7 = 304;
-pub const SKIPPY_RUNTIME_EVENT_KIND_DEVICE_LOST: _bindgen_ty_7 = 305;
-pub const SKIPPY_RUNTIME_EVENT_KIND_DEVICE_RESOURCE_ALLOCATED: _bindgen_ty_7 = 306;
-pub const SKIPPY_RUNTIME_EVENT_KIND_DEVICE_OUT_OF_MEMORY: _bindgen_ty_7 = 307;
-pub const SKIPPY_RUNTIME_EVENT_KIND_DEVICE_FALLBACK_ACTIVATED: _bindgen_ty_7 = 308;
-pub const SKIPPY_RUNTIME_EVENT_KIND_DIAGNOSTIC_WARNING_RAISED: _bindgen_ty_7 = 400;
-pub const SKIPPY_RUNTIME_EVENT_KIND_DIAGNOSTIC_WARNING_CLEARED: _bindgen_ty_7 = 401;
-pub const SKIPPY_RUNTIME_EVENT_KIND_DIAGNOSTIC_RECOVERABLE_FAILURE: _bindgen_ty_7 = 402;
-pub const SKIPPY_RUNTIME_EVENT_KIND_DIAGNOSTIC_FATAL_FAILURE: _bindgen_ty_7 = 403;
-pub const SKIPPY_RUNTIME_EVENT_KIND_DIAGNOSTIC_INVARIANT_VIOLATION: _bindgen_ty_7 = 404;
-pub const SKIPPY_RUNTIME_EVENT_KIND_UNLOAD_STARTED: _bindgen_ty_7 = 500;
-pub const SKIPPY_RUNTIME_EVENT_KIND_UNLOAD_COMPLETED: _bindgen_ty_7 = 501;
-pub const SKIPPY_RUNTIME_EVENT_KIND_UNLOAD_FAILED: _bindgen_ty_7 = 502;
-pub const SKIPPY_RUNTIME_EVENT_KIND_UNLOAD_FORCED: _bindgen_ty_7 = 503;
-pub const SKIPPY_RUNTIME_EVENT_KIND_UNLOAD_SESSION_DRAINING: _bindgen_ty_7 = 504;
-pub type _bindgen_ty_7 = ::std::os::raw::c_uint;
-pub type skippy_runtime_event_emitter_kind = u32;
-pub const SKIPPY_RUNTIME_EVENT_EMITTER_UNKNOWN: _bindgen_ty_8 = 0;
-pub const SKIPPY_RUNTIME_EVENT_EMITTER_OPEN_THREAD: _bindgen_ty_8 = 1;
-pub const SKIPPY_RUNTIME_EVENT_EMITTER_WORKER_THREAD: _bindgen_ty_8 = 2;
-pub type _bindgen_ty_8 = ::std::os::raw::c_uint;
-pub type skippy_runtime_event_progress_unit = u32;
-pub const SKIPPY_RUNTIME_EVENT_PROGRESS_UNIT_NONE: _bindgen_ty_9 = 0;
-pub const SKIPPY_RUNTIME_EVENT_PROGRESS_UNIT_BYTES: _bindgen_ty_9 = 1;
-pub const SKIPPY_RUNTIME_EVENT_PROGRESS_UNIT_ITEMS: _bindgen_ty_9 = 2;
-pub const SKIPPY_RUNTIME_EVENT_PROGRESS_UNIT_TENSORS: _bindgen_ty_9 = 3;
-pub const SKIPPY_RUNTIME_EVENT_PROGRESS_UNIT_STEPS: _bindgen_ty_9 = 4;
-pub type _bindgen_ty_9 = ::std::os::raw::c_uint;
-pub type skippy_runtime_event_failure_code = u32;
-pub const SKIPPY_RUNTIME_EVENT_FAILURE_NONE: _bindgen_ty_10 = 0;
-pub const SKIPPY_RUNTIME_EVENT_FAILURE_INVALID_ARGUMENT: _bindgen_ty_10 = 1;
-pub const SKIPPY_RUNTIME_EVENT_FAILURE_IO_ERROR: _bindgen_ty_10 = 2;
-pub const SKIPPY_RUNTIME_EVENT_FAILURE_MODEL_ERROR: _bindgen_ty_10 = 3;
-pub const SKIPPY_RUNTIME_EVENT_FAILURE_RUNTIME_ERROR: _bindgen_ty_10 = 4;
-pub const SKIPPY_RUNTIME_EVENT_FAILURE_BACKEND_ERROR: _bindgen_ty_10 = 5;
-pub const SKIPPY_RUNTIME_EVENT_FAILURE_CANCELLED: _bindgen_ty_10 = 6;
-pub const SKIPPY_RUNTIME_EVENT_FAILURE_INTERNAL_ERROR: _bindgen_ty_10 = 7;
-pub type _bindgen_ty_10 = ::std::os::raw::c_uint;
-#[doc = " @brief Versioned event payload delivered to a runtime event callback."]
+unsafe extern "C" {
+    pub fn llama_decode_stage(
+        ctx: *mut llama_context,
+        batch: llama_batch,
+        input_frame: *const llama_activation_frame_desc,
+        input_payload: *const ::std::os::raw::c_void,
+        mtp_tokens: *const llama_token,
+        n_mtp_tokens: usize,
+        mtp_embeddings: *const f32,
+        mtp_n_embd: u32,
+        mtp_pos_start: llama_pos,
+        glm_dsa_phase_hint: i32,
+    ) -> i32;
+}
+unsafe extern "C" {
+    pub fn llama_context_activation_export_count(ctx: *const llama_context) -> usize;
+}
+unsafe extern "C" {
+    pub fn llama_context_activation_export_at(
+        ctx: *const llama_context,
+        index: usize,
+        out_part: *mut llama_activation_part_desc,
+        out_tensor: *mut *const ggml_tensor,
+    ) -> bool;
+}
+#[repr(u32)]
+#[doc = " @brief Status code returned by fallible llama state C API calls."]
+#[derive(Debug, Copy, Clone, Hash, PartialEq, Eq)]
+pub enum llama_state_status {
+    Ok = 0,
+    InvalidArgument = 1,
+    Unsupported = 2,
+    BufferTooSmall = 3,
+    RuntimeError = 4,
+}
+#[repr(u32)]
+#[doc = " @brief Complete cache representations supported by the context's loaded memory adapters."]
+#[derive(Debug, Copy, Clone, Hash, PartialEq, Eq)]
+pub enum llama_memory_cache_capability {
+    Resident = 1,
+    KvRecurrent = 2,
+    FullState = 4,
+    #[doc = " Resident prefixes restore only their exact saved recurrent checkpoint boundary."]
+    ResidentCheckpoint = 8,
+    #[doc = " Complete resident prefixes contain attention cells in addition to any recurrent state."]
+    ResidentAttention = 16,
+}
+#[repr(u32)]
+#[doc = " @brief Parts of a stage checkpoint."]
+#[derive(Debug, Copy, Clone, Hash, PartialEq, Eq)]
+pub enum llama_checkpoint_part {
+    KvPage = 1,
+    Recurrent = 2,
+}
+#[repr(u32)]
+#[doc = " @brief Layout and position flags carried by a KV page descriptor."]
+#[derive(Debug, Copy, Clone, Hash, PartialEq, Eq)]
+pub enum llama_kv_page_flag {
+    VTransposed = 1,
+    HasKIdx = 2,
+    #[doc = " Secondary position axes equal token_start + row; no position sideband is needed."]
+    CanonicalPositions = 4,
+}
+#[repr(u32)]
+#[doc = " @brief Wire/ABI codec for exported KV pages."]
+#[derive(Debug, Copy, Clone, Hash, PartialEq, Eq)]
+pub enum llama_kv_page_codec {
+    SingleV1 = 1,
+    IswaCompositeV1 = 2,
+}
+#[repr(u32)]
+#[doc = " @brief Role of an independently ranged cache in a composite KV page."]
+#[derive(Debug, Copy, Clone, Hash, PartialEq, Eq)]
+pub enum llama_kv_page_component_role {
+    Base = 1,
+    Swa = 2,
+}
+#[repr(u32)]
+#[doc = " @brief Encoding kind of one validated CacheGen record."]
+#[derive(Debug, Copy, Clone, Hash, PartialEq, Eq)]
+pub enum llama_cachegen_record_kind {
+    F16 = 0,
+    Exact = 1,
+    F16Transposed = 2,
+    F32 = 3,
+    F32Transposed = 4,
+    Q8_0 = 5,
+    Q4_0 = 6,
+}
+#[doc = " @brief Describes one validated CacheGen record and its logical page destination."]
 #[repr(C)]
 #[derive(Debug, Copy, Clone, PartialEq)]
-pub struct skippy_runtime_event_v1 {
+pub struct llama_cachegen_record_v1 {
     pub abi_version: u32,
-    pub struct_size: u32,
-    pub category: skippy_runtime_event_category,
-    pub kind: skippy_runtime_event_kind,
-    pub emitter: skippy_runtime_event_emitter_kind,
+    pub kind: u32,
+    pub element_bytes: u32,
     pub reserved0: u32,
-    pub sequence: u64,
-    pub timestamp_mono_ns: u64,
-    pub model_id: u64,
-    pub stage_id: u64,
-    pub session_id: u64,
-    pub progress_current: u64,
-    pub progress_total: u64,
-    pub progress_unit: skippy_runtime_event_progress_unit,
-    pub failure_code: skippy_runtime_event_failure_code,
-    pub status: i32,
-    pub reserved1: u32,
-    pub detail_ptr: *const ::std::os::raw::c_char,
-    pub detail_len: u64,
-    pub numeric_summary_0: u64,
-    pub numeric_summary_1: u64,
-    pub numeric_summary_2: u64,
-    pub numeric_summary_3: u64,
+    pub output_offset: u64,
+    pub decoded_bytes: u64,
+    pub token_count: u64,
+    pub token_start: u64,
+    pub total_tokens: u64,
+    pub payload: *const ::std::os::raw::c_void,
+    pub payload_bytes: usize,
 }
-#[doc = " @brief Callback type used by a runtime event reporter."]
-pub type skippy_runtime_event_callback = ::std::option::Option<
-    unsafe extern "C" fn(
-        event: *const skippy_runtime_event_v1,
-        user_data: *mut ::std::os::raw::c_void,
-    ),
->;
-#[doc = " @brief Callback registration passed to model-open-with-events entrypoints."]
+#[doc = " @brief Describes one independently ranged cache in a composite KV page."]
 #[repr(C)]
 #[derive(Debug, Copy, Clone, PartialEq)]
-pub struct skippy_runtime_event_reporter_v1 {
-    pub abi_version: u32,
-    pub struct_size: u32,
-    pub callback: skippy_runtime_event_callback,
-    pub user_data: *mut ::std::os::raw::c_void,
+pub struct llama_kv_page_component_desc {
+    pub version: u32,
+    pub role: u32,
+    pub token_start: u64,
+    pub token_count: u64,
+    pub layer_count: u32,
+    pub k_type: u32,
+    pub v_type: u32,
+    pub k_row_bytes: u32,
+    pub v_row_bytes: u32,
+    pub v_element_bytes: u32,
+    pub k_idx_row_bytes: u32,
+    pub payload_offset: u64,
+    pub payload_bytes: u64,
+    pub flags: u64,
 }
-#[repr(u32)]
-#[derive(Debug, Copy, Clone, Hash, PartialEq, Eq)]
-pub enum skippy_load_mode {
-    RuntimeSlice = 0,
-    LayerPackage = 1,
-    ArtifactSlice = 2,
-}
-#[repr(u32)]
-#[doc = " @brief Selects whether a target loads no MTP tensors, integrated MTP tensors, or an external MTP sidecar."]
-#[derive(Debug, Copy, Clone, Hash, PartialEq, Eq)]
-pub enum skippy_mtp_source {
-    Disabled = 0,
-    Integrated = 1,
-    External = 2,
-}
-#[repr(C)]
-#[derive(Debug, Copy, Clone)]
-pub struct skippy_model {
-    _unused: [u8; 0],
-}
-#[repr(C)]
-#[derive(Debug, Copy, Clone)]
-pub struct skippy_session {
-    _unused: [u8; 0],
-}
-#[doc = " @brief Model, stage, memory, cache, device, and family-policy load options."]
+#[doc = " @brief Describes the layout and ownership of an exported KV page payload."]
 #[repr(C)]
 #[derive(Debug, Copy, Clone, PartialEq)]
-pub struct skippy_runtime_config {
-    pub stage_index: i32,
+pub struct llama_kv_page_desc {
+    pub version: u32,
     pub layer_start: i32,
     pub layer_end: i32,
-    pub ctx_size: i32,
-    pub lane_count: i32,
-    pub n_batch: i32,
-    pub n_ubatch: i32,
-    pub n_threads: i32,
-    pub n_threads_batch: i32,
-    pub n_gpu_layers: i32,
-    pub has_mmap_override: bool,
-    pub use_mmap: bool,
-    pub use_mlock: bool,
-    pub cache_type_k: i32,
-    pub cache_type_v: i32,
-    pub flash_attn_type: i32,
-    pub load_mode: skippy_load_mode,
-    pub disable_repack: bool,
-    pub use_mmap_prefetch: bool,
-    pub use_mmap_buffer: bool,
-    pub resident_tensor_names: *const *const ::std::os::raw::c_char,
-    pub resident_tensor_name_count: usize,
-    #[doc = " @brief Planner-produced execution dependency contract for shared residency."]
-    pub execution_contract: *const ::std::os::raw::c_char,
-    pub activation_import_identities: *const *const ::std::os::raw::c_char,
-    pub activation_import_identity_count: usize,
-    pub activation_import_bindings: *const *const ::std::os::raw::c_char,
-    pub activation_export_identities: *const *const ::std::os::raw::c_char,
-    pub activation_export_identity_count: usize,
-    pub activation_export_bindings: *const *const ::std::os::raw::c_char,
-    pub mtp_source: skippy_mtp_source,
-    pub selected_backend_device: *const ::std::os::raw::c_char,
-    pub glm_dsa_policy_profile: i32,
-    pub glm_dsa_policy_flags: u32,
-    pub glm_dsa_short_prefill_max_tokens: i32,
-    pub glm_dsa_direct_sparse_decode_max_top_k: i32,
-    pub glm_dsa_dense_sparse_mask_max_bytes: u64,
-    pub glm_dsa_compact_flash_min_kv: i32,
-    #[doc = " @brief Whether K/V tensors are offloaded to the compute backend (mirrors upstream `offload_kqv`)."]
-    pub kv_offload: i32,
-    #[doc = " @brief Whether the KV cache is unified across sequences/lanes (mirrors upstream `kv_unified`). AUTO enables unified caching at every lane count. Explicit false selects non-unified caching, except recurrent and hybrid models force it true."]
-    pub kv_unified: i32,
-    #[doc = " @brief Whether sliding-window-attention layers use a full, unshifted cache window (mirrors upstream `swa_full`)."]
-    pub swa_full: i32,
-    #[doc = " @brief Cells in the unified KV pool, which the lanes share. 0 reserves `ctx_size` for every lane (`ctx_size` x `lane_count`), so each lane can reach its window whatever the others hold. Any other value is the whole pool: it must hold at least one lane's `ctx_size`, and requires a unified cache."]
-    pub kv_pool_tokens: u32,
-    #[doc = " @brief Whether KV cells are zeroed as the pool's high-water mark advances rather than all at creation. AUTO and TRUE zero lazily wherever the cache layout and its buffers allow; FALSE zeroes the whole pool at creation and keeps every page, as upstream does."]
+    pub token_start: u64,
+    pub token_count: u64,
+    pub layer_count: u32,
+    pub k_type: u32,
+    pub v_type: u32,
+    pub k_row_bytes: u32,
+    pub v_row_bytes: u32,
+    pub v_element_bytes: u32,
+    pub k_idx_row_bytes: u32,
+    pub payload_bytes: u64,
+    pub flags: u64,
+    pub codec: u32,
+    pub component_count: u32,
+    pub components: [llama_kv_page_component_desc; 2usize],
+}
+#[doc = " @brief Tri-state KV memory configuration applied after context creation."]
+#[repr(C)]
+#[derive(Debug, Copy, Clone, PartialEq)]
+pub struct llama_kv_memory_config {
+    #[doc = " 0 = force eager clear; -1 (auto) or 1 = lazy clear where supported."]
     pub kv_lazy_clear: i32,
-    #[doc = " @brief Whether chunks of free KV cells hand their pages back to the kernel. AUTO and TRUE release wherever cells are zeroed lazily and the pool's memory is host-visible; FALSE keeps the pages."]
+    #[doc = " 0 = keep pages; -1 (auto) or 1 = release unused pages where supported."]
     pub kv_release_pages: i32,
-    #[doc = " @brief Whether attention reads a unified pool through per-owner row lists. AUTO and TRUE use row lists wherever the backend supports them; FALSE keeps ordinary attention over the whole pool, to measure one against the other."]
+    #[doc = " 0 = ordinary attention; -1 (auto) or 1 = per-owner row lists where supported."]
     pub kv_row_attention: i32,
-    #[doc = " @brief Threads that sample the requests of one decode wave. 0 uses the calling thread and as many pooled helpers as the wave and the hardware allow; 1 samples every request on the calling thread; any other value caps the calling thread plus helpers."]
-    pub sample_threads: u32,
-    #[doc = " @brief Whether the backend offloads host tensor operations to device (mirrors upstream `op_offload`). SKIPPY_TRISTATE_AUTO preserves llama.cpp's derived default (enabled); FALSE/TRUE force the value."]
-    pub op_offload: i32,
-    #[doc = " @brief Whether model loading bypasses the host buffer, allowing extra buffers to be used (mirrors upstream `no_host`)."]
-    pub no_host_buffer: bool,
-    #[doc = " @brief Whether to validate model tensor data while loading (mirrors upstream `check_tensors`)."]
-    pub check_tensors: bool,
-    #[doc = " @brief Forces direct I/O for model loading (mirrors upstream `LLAMA_LOAD_MODE_DIRECT_IO`), taking precedence over `use_mmap`/`use_mlock` when set."]
-    pub use_direct_io: bool,
-    #[doc = " @brief Whether `main_gpu` below should override llama.cpp's derived GPU index."]
-    pub has_main_gpu_override: bool,
-    #[doc = " @brief Explicit GPU index used for the entire model when `split_mode` resolves to `none`. Ignored unless `has_main_gpu_override` is set, and overridden by `selected_backend_device` when that is also set."]
-    pub main_gpu: i32,
-    #[doc = " @brief How to split the model across multiple GPUs (mirrors upstream `llama_split_mode`). SKIPPY_TRISTATE_AUTO (-1) preserves llama.cpp's derived default; 0=none, 1=layer, 2=row, 3=tensor."]
-    pub split_mode: i32,
-    #[doc = " @brief First absolute block index whose routed-expert tensors (`ffn_{up,down,gate,gate_up}_exps`) load into host memory (the CPU buffer type) instead of accelerator memory. Mirrors upstream `--n-cpu-moe` for a block range."]
-    pub host_expert_layer_start: i32,
-    #[doc = " @brief One past the last such block index. `host_expert_layer_end <= host_expert_layer_start` keeps every routed expert on the accelerator, and a range wider than 4096 blocks is ignored the same way: no supported model approaches that block count, and the bound keeps override construction proportional to the model. Routing and precision are unchanged; only weight placement differs."]
-    pub host_expert_layer_end: i32,
-    #[doc = " @brief Recurrent-state rollback depth (mirrors upstream `n_rs_seq`) for recurrent and hybrid models. 0 disables rollback snapshots; positive values request that depth, bounded to 64. Verifying an N-token speculative input window, including its committed anchor, in place needs at least N; otherwise verification uses a host checkpoint and replay while model computation remains on its selected backend. `SKIPPY_RS_SEQ` overrides the depth, including explicit 0. The native default configuration and a NULL configuration request 2 for legacy C callers."]
-    pub recurrent_rollback_tokens: u32,
 }
 unsafe extern "C" {
-    #[doc = " @brief Returns a C-safe runtime configuration with derived-default controls set to auto and recurrent rollback depth explicitly set to 2. Set recurrent_rollback_tokens to 0 when no speculative rollback snapshots are wanted."]
-    pub fn skippy_runtime_config_default() -> skippy_runtime_config;
+    #[doc = " @brief Returns complete cache representations admitted by the built graph and loaded memory."]
+    pub fn llama_context_memory_cache_capabilities(ctx: *const llama_context) -> u32;
 }
 unsafe extern "C" {
-    #[doc = " @brief Opens a direct GGUF, runtime slice, layer package, or artifact slice."]
-    pub fn skippy_model_open(
-        path: *const ::std::os::raw::c_char,
-        config: *const skippy_runtime_config,
-        out_model: *mut *mut skippy_model,
-        out_error: *mut *mut skippy_error,
-    ) -> skippy_status;
+    #[doc = " @brief Returns the `llama_checkpoint_part` bits a checkpoint of this context carries."]
+    pub fn llama_context_checkpoint_parts(ctx: *const llama_context) -> u32;
 }
 unsafe extern "C" {
-    #[doc = " @brief Opens a model and reports operation-scoped lifecycle events."]
-    pub fn skippy_model_open_with_events(
-        path: *const ::std::os::raw::c_char,
-        config: *const skippy_runtime_config,
-        reporter: *const skippy_runtime_event_reporter_v1,
-        out_model: *mut *mut skippy_model,
-        out_error: *mut *mut skippy_error,
-    ) -> skippy_status;
+    #[doc = " @brief Cells in the context's KV pool, or 0 when `ctx` is null."]
+    pub fn llama_kv_pool_cells(ctx: *const llama_context) -> u32;
 }
 unsafe extern "C" {
-    #[doc = " @brief Attaches a native MTP draft model to an opened target model."]
-    pub fn skippy_model_attach_mtp_draft_model(
-        target_model: *mut skippy_model,
-        path: *const ::std::os::raw::c_char,
-        config: *const skippy_runtime_config,
-        out_error: *mut *mut skippy_error,
-    ) -> skippy_status;
-}
-unsafe extern "C" {
-    #[doc = " @brief Opens an ordered set of GGUF package parts as one model."]
-    pub fn skippy_model_open_from_parts(
-        paths: *const *const ::std::os::raw::c_char,
-        path_count: usize,
-        config: *const skippy_runtime_config,
-        out_model: *mut *mut skippy_model,
-        out_error: *mut *mut skippy_error,
-    ) -> skippy_status;
-}
-unsafe extern "C" {
-    #[doc = " @brief Opens ordered GGUF parts and reports lifecycle events."]
-    pub fn skippy_model_open_from_parts_with_events(
-        paths: *const *const ::std::os::raw::c_char,
-        path_count: usize,
-        config: *const skippy_runtime_config,
-        reporter: *const skippy_runtime_event_reporter_v1,
-        out_model: *mut *mut skippy_model,
-        out_error: *mut *mut skippy_error,
-    ) -> skippy_status;
-}
-unsafe extern "C" {
-    #[doc = " @brief Releases an opened model handle."]
-    pub fn skippy_model_free(
-        model: *mut skippy_model,
-        out_error: *mut *mut skippy_error,
-    ) -> skippy_status;
-}
-unsafe extern "C" {
-    #[doc = " @brief Returns the underlying llama.cpp model for native read-only integrations."]
-    pub fn skippy_model_llama_model(model: *const skippy_model) -> *const llama_model;
-}
-unsafe extern "C" {
-    #[doc = " @brief Returns the underlying llama.cpp context for native integrations."]
-    pub fn skippy_model_llama_context(model: *mut skippy_model) -> *mut llama_context;
-}
-unsafe extern "C" {
-    #[doc = " @brief Reads the configured stage graph's observed output boundary descriptor."]
-    pub fn skippy_model_output_activation_boundary(
-        model: *const skippy_model,
-        out_desc: *mut skippy_activation_boundary_desc,
+    #[doc = " @brief Reports physically occupied attention cells in the context's KV cache."]
+    pub fn llama_memory_used_attention_cells(
+        ctx: *const llama_context,
+        out_cells: *mut u64,
     ) -> bool;
 }
 unsafe extern "C" {
-    #[doc = " @brief Reads the configured stage graph's observed input boundary descriptor."]
-    pub fn skippy_model_input_activation_boundary(
-        model: *const skippy_model,
-        out_desc: *mut skippy_activation_boundary_desc,
+    #[doc = " @brief Returns true when `ctx` uses unified KV memory across sequences."]
+    pub fn llama_context_kv_unified(ctx: *const llama_context) -> bool;
+}
+unsafe extern "C" {
+    #[doc = " @brief Returns true when the context's memory holds attention cache rows."]
+    pub fn llama_memory_has_attention(ctx: *const llama_context) -> bool;
+}
+unsafe extern "C" {
+    #[doc = " @brief Returns true when the context's memory includes a recurrent state adapter."]
+    pub fn llama_memory_has_recurrent(ctx: *const llama_context) -> bool;
+}
+unsafe extern "C" {
+    #[doc = " @brief Copies attention rows from `src_seq_id` to `dst_seq_id` for positions `[p0, p1)`."]
+    pub fn llama_attention_seq_cp(
+        ctx: *mut llama_context,
+        src_seq_id: llama_seq_id,
+        dst_seq_id: llama_seq_id,
+        p0: llama_pos,
+        p1: llama_pos,
+        err_buf: *mut ::std::os::raw::c_char,
+        err_cap: usize,
+    ) -> llama_state_status;
+}
+unsafe extern "C" {
+    #[doc = " @brief Removes attention rows for `seq_id` in `[p0, p1)`; returns false if cells could not be removed."]
+    pub fn llama_attention_seq_rm(
+        ctx: *mut llama_context,
+        seq_id: llama_seq_id,
+        p0: llama_pos,
+        p1: llama_pos,
     ) -> bool;
 }
 unsafe extern "C" {
-    #[doc = " @brief Creates a fresh inference session for an opened model."]
-    pub fn skippy_session_create(
-        model: *mut skippy_model,
-        out_session: *mut *mut skippy_session,
-        out_error: *mut *mut skippy_error,
-    ) -> skippy_status;
+    #[doc = " @brief Returns the maximum position in the attention cache for `seq_id`, or -1 if absent."]
+    pub fn llama_attention_seq_pos_max(
+        ctx: *const llama_context,
+        seq_id: llama_seq_id,
+    ) -> llama_pos;
 }
 unsafe extern "C" {
-    #[doc = " @brief Returns the underlying llama.cpp context for native integrations."]
-    pub fn skippy_session_llama_context(session: *mut skippy_session) -> *mut llama_context;
+    #[doc = " @brief Returns the maximum position in the recurrent cache for `seq_id`, or -1 if absent."]
+    pub fn llama_recurrent_seq_pos_max(
+        ctx: *const llama_context,
+        seq_id: llama_seq_id,
+    ) -> llama_pos;
 }
 unsafe extern "C" {
-    #[doc = " @brief Returns the session's current token position."]
-    pub fn skippy_session_position(session: *const skippy_session) -> i32;
+    #[doc = " @brief Returns the exact byte size of `seq_id`'s recurrent state, or 0 if unavailable/empty."]
+    pub fn llama_recurrent_seq_get_size(ctx: *mut llama_context, seq_id: llama_seq_id) -> usize;
 }
 unsafe extern "C" {
-    #[doc = " @brief Returns the llama.cpp sequence ID claimed by the session."]
-    pub fn skippy_session_sequence_id(session: *const skippy_session) -> i32;
+    #[doc = " @brief Returns the fixed byte size of one recurrent state cell, known before any sequence decodes."]
+    pub fn llama_recurrent_one_cell_size(ctx: *const llama_context) -> usize;
 }
 unsafe extern "C" {
-    #[doc = " @brief Begins a caller-managed external decode section."]
-    pub fn skippy_session_begin_external_decode(
-        session: *mut skippy_session,
-        out_error: *mut *mut skippy_error,
-    ) -> skippy_status;
+    #[doc = " @brief Returns the CUDA page-locked host buffer type matching recurrent tensor storage, or null otherwise."]
+    pub fn llama_context_pinned_host_buft(ctx: *const llama_context) -> ggml_backend_buffer_type_t;
 }
 unsafe extern "C" {
-    #[doc = " @brief Ends a caller-managed external decode section."]
-    pub fn skippy_session_end_external_decode(
-        session: *mut skippy_session,
-        out_error: *mut *mut skippy_error,
-    ) -> skippy_status;
+    #[doc = " @brief Returns the extra recurrent cell count reserved beyond execution lanes for resident sharing."]
+    pub fn llama_context_resident_cell_capacity(ctx: *const llama_context) -> u32;
 }
 unsafe extern "C" {
-    #[doc = " @brief Sets the session token position used by the next execution call."]
-    pub fn skippy_session_set_position(
-        session: *mut skippy_session,
-        n_past: i32,
-        out_error: *mut *mut skippy_error,
-    ) -> skippy_status;
+    #[doc = " @brief Returns true when `src_seq_id` holds a single whole recurrent cell shareable with `dst_seq_id`."]
+    pub fn llama_recurrent_seq_can_share_cell(
+        ctx: *const llama_context,
+        src_seq_id: llama_seq_id,
+        dst_seq_id: llama_seq_id,
+    ) -> bool;
 }
 unsafe extern "C" {
-    #[doc = " @brief Restores token history after importing cached model state.\n The count must equal the imported session position and the IDs must describe\n that prefix. Call before suffix prefill or sampling. Rebuilds sampler/grammar\n history while retaining the current request's chat sampling configuration."]
-    pub fn skippy_session_restore_token_history(
-        session: *mut skippy_session,
-        token_ids: *const llama_token,
-        token_count: usize,
-        out_error: *mut *mut skippy_error,
-    ) -> skippy_status;
+    #[doc = " @brief Shares `src_seq_id`'s recurrent cell with `dst_seq_id`."]
+    pub fn llama_recurrent_seq_cp(
+        ctx: *mut llama_context,
+        src_seq_id: llama_seq_id,
+        dst_seq_id: llama_seq_id,
+        err_buf: *mut ::std::os::raw::c_char,
+        err_cap: usize,
+    ) -> llama_state_status;
 }
 unsafe extern "C" {
-    #[doc = " @brief Clears session state so the session can be reused."]
-    pub fn skippy_session_reset(
-        session: *mut skippy_session,
-        out_error: *mut *mut skippy_error,
-    ) -> skippy_status;
+    #[doc = " @brief Removes recurrent state for `seq_id` in `[p0, p1)`."]
+    pub fn llama_recurrent_seq_rm(
+        ctx: *mut llama_context,
+        seq_id: llama_seq_id,
+        p0: llama_pos,
+        p1: llama_pos,
+    ) -> bool;
 }
 unsafe extern "C" {
-    #[doc = " @brief Releases an inference session handle."]
-    pub fn skippy_session_free(
-        session: *mut skippy_session,
-        out_error: *mut *mut skippy_error,
-    ) -> skippy_status;
+    #[doc = " @brief Exports `seq_id`'s single-cell recurrent state directly into `output` (exact `llama_recurrent_one_cell_size` bytes)."]
+    pub fn llama_recurrent_seq_write_exact(
+        ctx: *mut llama_context,
+        seq_id: llama_seq_id,
+        output: *mut ::std::os::raw::c_void,
+        output_bytes: usize,
+        err_buf: *mut ::std::os::raw::c_char,
+        err_cap: usize,
+    ) -> llama_state_status;
 }
 unsafe extern "C" {
-    #[doc = " @brief Renders OpenAI-style JSON messages through the model chat template."]
-    pub fn skippy_apply_chat_template_json(
-        model: *mut skippy_model,
+    #[doc = " @brief Exports `seq_id`'s recurrent state alone, without attention cells."]
+    pub fn llama_recurrent_seq_get_data(
+        ctx: *mut llama_context,
+        seq_id: llama_seq_id,
+        output: *mut ::std::os::raw::c_void,
+        output_capacity: usize,
+        out_bytes: *mut usize,
+        err_buf: *mut ::std::os::raw::c_char,
+        err_cap: usize,
+    ) -> llama_state_status;
+}
+unsafe extern "C" {
+    #[doc = " @brief Imports recurrent state into `dest_seq_id` after any attention cells it continues from."]
+    pub fn llama_recurrent_seq_set_data(
+        ctx: *mut llama_context,
+        dest_seq_id: llama_seq_id,
+        input: *const ::std::os::raw::c_void,
+        input_bytes: usize,
+        err_buf: *mut ::std::os::raw::c_char,
+        err_cap: usize,
+    ) -> llama_state_status;
+}
+unsafe extern "C" {
+    #[doc = " @brief Exports a token/layer KV page for `seq_id` with an explicit layout descriptor."]
+    pub fn llama_kv_page_export(
+        ctx: *mut llama_context,
+        seq_id: llama_seq_id,
+        layer_start: i32,
+        layer_end: i32,
+        token_start: u64,
+        token_count: u64,
+        out_desc: *mut llama_kv_page_desc,
+        output: *mut ::std::os::raw::c_void,
+        output_capacity: usize,
+        out_bytes: *mut usize,
+        err_buf: *mut ::std::os::raw::c_char,
+        err_cap: usize,
+    ) -> llama_state_status;
+}
+unsafe extern "C" {
+    #[doc = " @brief Imports a described KV page into `seq_id`. Composite pages require a fresh sequence."]
+    pub fn llama_kv_page_import(
+        ctx: *mut llama_context,
+        seq_id: llama_seq_id,
+        desc: *const llama_kv_page_desc,
+        input: *const ::std::os::raw::c_void,
+        input_bytes: usize,
+        err_buf: *mut ::std::os::raw::c_char,
+        err_cap: usize,
+    ) -> llama_state_status;
+}
+unsafe extern "C" {
+    #[doc = " @brief Imports validated CacheGen records directly into resident KV storage for `seq_id`."]
+    pub fn llama_kv_page_import_cachegen_v1(
+        ctx: *mut llama_context,
+        seq_id: llama_seq_id,
+        desc: *const llama_kv_page_desc,
+        records: *const llama_cachegen_record_v1,
+        record_count: usize,
+        err_buf: *mut ::std::os::raw::c_char,
+        err_cap: usize,
+    ) -> llama_state_status;
+}
+unsafe extern "C" {
+    #[doc = " @brief Returns whether the context's memory requires verify-window checkpoints or snapshots."]
+    pub fn llama_memory_needs_verify_checkpoint(ctx: *const llama_context) -> bool;
+}
+unsafe extern "C" {
+    #[doc = " @brief Returns the maximum verify window length the context can roll back in place (0 if unsupported)."]
+    pub fn llama_verify_window_inplace_capacity(ctx: *const llama_context) -> u32;
+}
+unsafe extern "C" {
+    #[doc = " @brief Serializes a recurrent sequence's state after rolling back `rollback_tokens` in place at `snapshot_pos`."]
+    pub fn llama_recurrent_seq_get_rolled_back_data(
+        ctx: *mut llama_context,
+        seq_id: llama_seq_id,
+        rollback_tokens: u32,
+        snapshot_pos: llama_pos,
+        output: *mut ::std::os::raw::c_void,
+        output_capacity: usize,
+        out_bytes: *mut usize,
+        err_buf: *mut ::std::os::raw::c_char,
+        err_cap: usize,
+    ) -> llama_state_status;
+}
+unsafe extern "C" {
+    #[doc = " @brief Applies KV cache lazy-clear and page-release policy to every attention cache owned by `ctx`."]
+    pub fn llama_context_apply_kv_memory_config(
+        ctx: *mut llama_context,
+        config: *const llama_kv_memory_config,
+    );
+}
+#[repr(u32)]
+#[doc = " @brief Status code returned by fallible stage-planning C API calls."]
+#[derive(Debug, Copy, Clone, Hash, PartialEq, Eq)]
+pub enum llama_stage_plan_status {
+    Ok = 0,
+    InvalidArgument = 1,
+    Unsupported = 2,
+    RuntimeError = 3,
+}
+#[repr(C)]
+#[derive(Debug, Copy, Clone)]
+pub struct llama_stage_planner {
+    _unused: [u8; 0],
+}
+#[repr(C)]
+#[derive(Debug, Copy, Clone)]
+pub struct llama_stage_plan {
+    _unused: [u8; 0],
+}
+#[doc = " @brief Offset and length of a UTF-8 string owned by a stage plan."]
+#[repr(C)]
+#[derive(Debug, Copy, Clone, PartialEq)]
+pub struct llama_stage_plan_string_ref_v1 {
+    pub offset: u64,
+    pub length: u64,
+}
+#[doc = " @brief Exact package tensor binding used by metadata planning."]
+#[repr(C)]
+#[derive(Debug, Copy, Clone, PartialEq)]
+pub struct llama_stage_planner_tensor_v1 {
+    pub abi_version: u32,
+    pub struct_size: u32,
+    pub tensor_id: *const ::std::os::raw::c_char,
+    pub native_name: *const ::std::os::raw::c_char,
+    pub ggml_type: i32,
+    pub dimension_count: u32,
+    pub dimensions: [i64; 4usize],
+    pub split_no: u32,
+    pub reserved: u32,
+    pub data_offset: u64,
+    pub stored_length: u64,
+}
+#[doc = " @brief One requested whole-model execution profile."]
+#[repr(C)]
+#[derive(Debug, Copy, Clone, PartialEq)]
+pub struct llama_stage_planner_profile_v1 {
+    pub abi_version: u32,
+    pub struct_size: u32,
+    pub profile_id: *const ::std::os::raw::c_char,
+    pub n_tokens: u32,
+    pub n_sequences: u32,
+    pub n_outputs: u32,
+    pub n_recurrent_rollback_sequences: u32,
+}
+#[doc = " @brief Versioned inputs for a metadata-only stage planner.\n\n Graph configuration and backend identities are copied by the planner and\n become part of every guarded profile and plan identity."]
+#[repr(C)]
+#[derive(Debug, Copy, Clone, PartialEq)]
+pub struct llama_stage_planner_config_v1 {
+    pub abi_version: u32,
+    pub struct_size: u32,
+    pub package_id: *const ::std::os::raw::c_char,
+    pub shard_paths: *const *const ::std::os::raw::c_char,
+    pub shard_count: usize,
+    pub tensors: *const llama_stage_planner_tensor_v1,
+    pub tensor_count: usize,
+    pub profiles: *const llama_stage_planner_profile_v1,
+    pub profile_count: usize,
+    pub graph_configuration_id: *const ::std::os::raw::c_char,
+    pub backend_id: *const ::std::os::raw::c_char,
+}
+#[repr(u32)]
+#[doc = " @brief Kind of semantic value enumerated for an execution profile."]
+#[derive(Debug, Copy, Clone, Hash, PartialEq, Eq)]
+pub enum llama_stage_plan_value_kind {
+    ActivationImport = 0,
+    ActivationExport = 1,
+    RequestInput = 2,
+}
+#[repr(u32)]
+#[doc = " @brief Kind of persistent state accessed by a stage."]
+#[derive(Debug, Copy, Clone, Hash, PartialEq, Eq)]
+pub enum llama_stage_plan_state_kind {
+    KvKey = 0,
+    KvValue = 1,
+    RecurrentConv = 2,
+    RecurrentSsm = 3,
+    #[doc = " State a graph derives and keeps across steps outside a KV or recurrent\n cache (DeepSeek-V4's compressor and indexer state, say); a stage that\n holds it snapshots its full state."]
+    DerivedPersistent = 4,
+}
+#[repr(u32)]
+#[doc = " @brief Access performed against persistent state."]
+#[derive(Debug, Copy, Clone, Hash, PartialEq, Eq)]
+pub enum llama_stage_plan_state_access {
+    Read = 0,
+    Write = 1,
+}
+#[repr(u32)]
+#[doc = " @brief Residency policy for persistent state."]
+#[derive(Debug, Copy, Clone, Hash, PartialEq, Eq)]
+pub enum llama_stage_plan_state_residency {
+    LayerLocal = 0,
+    PerStage = 1,
+}
+#[doc = " @brief Pointer-free summary of one realized guarded stage plan."]
+#[repr(C)]
+#[derive(Debug, Copy, Clone, PartialEq)]
+pub struct llama_stage_plan_desc_v1 {
+    pub abi_version: u32,
+    pub struct_size: u32,
+    pub package_id: llama_stage_plan_string_ref_v1,
+    pub plan_id: llama_stage_plan_string_ref_v1,
+    pub layer_count: i32,
+    pub layer_start: i32,
+    pub layer_end: i32,
+    pub reserved: u32,
+    pub profile_count: u64,
+    pub resident_tensor_count: u64,
+    #[doc = " @brief Opaque native execution dependency contract; carry unchanged to runtime config."]
+    pub execution_contract: llama_stage_plan_string_ref_v1,
+}
+#[doc = " @brief Pointer-free guard and identity summary for one graph profile."]
+#[repr(C)]
+#[derive(Debug, Copy, Clone, PartialEq)]
+pub struct llama_stage_plan_profile_desc_v1 {
+    pub abi_version: u32,
+    pub struct_size: u32,
+    pub profile_id: llama_stage_plan_string_ref_v1,
+    pub graph_identity: llama_stage_plan_string_ref_v1,
+    pub profile_identity: llama_stage_plan_string_ref_v1,
+    pub slice_identity: llama_stage_plan_string_ref_v1,
+    pub source_snapshot_identity: llama_stage_plan_string_ref_v1,
+    pub graph_configuration_id: llama_stage_plan_string_ref_v1,
+    pub backend_id: llama_stage_plan_string_ref_v1,
+    pub n_tokens: u32,
+    pub n_sequences: u32,
+    pub n_outputs: u32,
+    pub n_recurrent_rollback_sequences: u32,
+    pub activation_import_count: u64,
+    pub activation_export_count: u64,
+    pub request_input_count: u64,
+    pub state_effect_count: u64,
+}
+#[doc = " @brief Pointer-free semantic identity for a resident or frontier value."]
+#[repr(C)]
+#[derive(Debug, Copy, Clone, PartialEq)]
+pub struct llama_stage_plan_value_desc_v1 {
+    pub abi_version: u32,
+    pub struct_size: u32,
+    pub identity: llama_stage_plan_string_ref_v1,
+    pub binding: llama_stage_plan_string_ref_v1,
+}
+#[doc = " @brief Pointer-free persistent-state effect descriptor."]
+#[repr(C)]
+#[derive(Debug, Copy, Clone, PartialEq)]
+pub struct llama_stage_plan_state_desc_v1 {
+    pub abi_version: u32,
+    pub struct_size: u32,
+    pub identity: llama_stage_plan_string_ref_v1,
+    pub kind: i32,
+    pub access: i32,
+    pub layer: i32,
+    pub residency: i32,
+    pub write_ordinal: i64,
+}
+unsafe extern "C" {
+    #[doc = " @brief Creates a planner from explicit ordered shards and exact package bindings.\n\n All pointed-to inputs are borrowed only for this synchronous call. On\n success `out_planner` owns an independent metadata-only model. On failure it\n is set to null and no partial planner is returned."]
+    pub fn llama_stage_planner_create_v1(
+        config: *const llama_stage_planner_config_v1,
+        out_planner: *mut *mut llama_stage_planner,
+        err_buf: *mut ::std::os::raw::c_char,
+        err_cap: usize,
+    ) -> llama_stage_plan_status;
+}
+unsafe extern "C" {
+    #[doc = " @brief Releases a metadata-only stage planner."]
+    pub fn llama_stage_planner_free(planner: *mut llama_stage_planner);
+}
+unsafe extern "C" {
+    #[doc = " @brief Realizes one guarded layer range across every configured profile.\n\n The returned immutable plan remains valid independently of the planner and\n must be released with `llama_stage_plan_free`. On failure `out_plan` is set\n to null."]
+    pub fn llama_stage_planner_realize_v1(
+        planner: *const llama_stage_planner,
+        layer_start: i32,
+        layer_end: i32,
+        out_plan: *mut *mut llama_stage_plan,
+        err_buf: *mut ::std::os::raw::c_char,
+        err_cap: usize,
+    ) -> llama_stage_plan_status;
+}
+unsafe extern "C" {
+    #[doc = " @brief Releases an immutable realized stage plan."]
+    pub fn llama_stage_plan_free(plan: *mut llama_stage_plan);
+}
+unsafe extern "C" {
+    #[doc = " @brief Copies the root descriptor for a realized plan."]
+    pub fn llama_stage_plan_describe_v1(
+        plan: *const llama_stage_plan,
+        out_desc: *mut llama_stage_plan_desc_v1,
+        err_buf: *mut ::std::os::raw::c_char,
+        err_cap: usize,
+    ) -> llama_stage_plan_status;
+}
+unsafe extern "C" {
+    #[doc = " @brief Copies one profile descriptor by deterministic profile index."]
+    pub fn llama_stage_plan_profile_at_v1(
+        plan: *const llama_stage_plan,
+        index: usize,
+        out_desc: *mut llama_stage_plan_profile_desc_v1,
+        err_buf: *mut ::std::os::raw::c_char,
+        err_cap: usize,
+    ) -> llama_stage_plan_status;
+}
+unsafe extern "C" {
+    #[doc = " @brief Copies one resident package tensor identity by sorted index."]
+    pub fn llama_stage_plan_resident_tensor_at_v1(
+        plan: *const llama_stage_plan,
+        index: usize,
+        out_desc: *mut llama_stage_plan_value_desc_v1,
+        err_buf: *mut ::std::os::raw::c_char,
+        err_cap: usize,
+    ) -> llama_stage_plan_status;
+}
+unsafe extern "C" {
+    #[doc = " @brief Copies one activation-frontier or request-input identity."]
+    pub fn llama_stage_plan_value_at_v1(
+        plan: *const llama_stage_plan,
+        profile_index: usize,
+        kind: llama_stage_plan_value_kind,
+        index: usize,
+        out_desc: *mut llama_stage_plan_value_desc_v1,
+        err_buf: *mut ::std::os::raw::c_char,
+        err_cap: usize,
+    ) -> llama_stage_plan_status;
+}
+unsafe extern "C" {
+    #[doc = " @brief Copies one persistent-state effect by profile and deterministic index."]
+    pub fn llama_stage_plan_state_at_v1(
+        plan: *const llama_stage_plan,
+        profile_index: usize,
+        index: usize,
+        out_desc: *mut llama_stage_plan_state_desc_v1,
+        err_buf: *mut ::std::os::raw::c_char,
+        err_cap: usize,
+    ) -> llama_stage_plan_status;
+}
+unsafe extern "C" {
+    #[doc = " @brief Resolves a plan-owned string reference.\n\n On success `out_data` points into immutable plan storage and remains valid\n until the plan is freed. The bytes are not NUL-terminated; `out_length`\n receives their exact length."]
+    pub fn llama_stage_plan_string_v1(
+        plan: *const llama_stage_plan,
+        reference: llama_stage_plan_string_ref_v1,
+        out_data: *mut *const ::std::os::raw::c_char,
+        out_length: *mut usize,
+        err_buf: *mut ::std::os::raw::c_char,
+        err_cap: usize,
+    ) -> llama_stage_plan_status;
+}
+unsafe extern "C" {
+    #[doc = " @brief Validates that realized plans form one complete compatible chain."]
+    pub fn llama_stage_plan_validate_chain_v1(
+        plans: *const *const llama_stage_plan,
+        plan_count: usize,
+        err_buf: *mut ::std::os::raw::c_char,
+        err_cap: usize,
+    ) -> llama_stage_plan_status;
+}
+#[repr(u32)]
+#[doc = " @brief Status code returned by fallible receipt C API calls."]
+#[derive(Debug, Copy, Clone, Hash, PartialEq, Eq)]
+pub enum llama_receipt_status {
+    Ok = 0,
+    InvalidArgument = 1,
+    Unsupported = 2,
+    RuntimeError = 3,
+}
+#[repr(u32)]
+#[doc = " @brief A per-layer tensor reported by the recorder, a replay or a glue evaluation."]
+#[derive(Debug, Copy, Clone, Hash, PartialEq, Eq)]
+pub enum llama_receipt_tensor_kind {
+    #[doc = " Residual stream entering the layer; layer == layer_end is the stage output."]
+    Residual = 0,
+    #[doc = " A per-token value entering a token-mixing region."]
+    MixingInput = 1,
+    #[doc = " A row written to a KV cache, as stored and in the cache's type. A glue\n evaluation reports the f32 row before it is stored instead."]
+    MixingStored = 2,
+    #[doc = " A value leaving a token-mixing region."]
+    MixingOutput = 3,
+    #[doc = " Replay and glue evaluation: the input of a weight matmul."]
+    MatmulInput = 4,
+    #[doc = " Replay: the output of a weight matmul."]
+    MatmulOutput = 5,
+    #[doc = " Replay and glue evaluation: the expert of every slot of an expert matmul, I32."]
+    ExpertIds = 6,
+    #[doc = " Replay: the output of a selection (ARGSORT, TOP_K) made by glue, I32."]
+    Selection = 7,
+    #[doc = " Glue evaluation: the scores a selection ranks."]
+    SelectionScores = 8,
+    #[doc = " Replay of a final stage that replays its last layer: the logits of\n the ubatch's output rows, F32, with layer == layer_end."]
+    Logits = 9,
+    #[doc = " The state a recurrent token-mixing op reads before the ubatch, F32.\n Column s is the state of the ubatch's s-th sequence, whose tokens are\n the s-th run of n_tokens / n_cols tokens. A region evaluation takes\n one column: the state before its first position."]
+    MixingState = 10,
+    #[doc = " Region evaluation: the state the op writes back after the tokens,\n F32, with the index of the MIXING_STATE it replaces."]
+    MixingStateOut = 11,
+}
+#[repr(u32)]
+#[doc = " @brief Flags of a reported tensor."]
+#[derive(Debug, Copy, Clone, Hash, PartialEq, Eq)]
+pub enum llama_receipt_tensor_flag {
+    #[doc = " MATMUL_*: the matmul's output reaches a selection before any other\n weight matmul, so an auditor checks all of its rows."]
+    Router = 1,
+}
+#[doc = " @brief One reported tensor, column per token."]
+#[repr(C)]
+#[derive(Debug, Copy, Clone, PartialEq)]
+pub struct llama_receipt_tensor {
+    pub layer: i32,
+    #[doc = " A llama_receipt_tensor_kind."]
+    pub kind: i32,
+    #[doc = " Ordinal among the layer's tensors of this kind, in graph order.\n MATMUL_INPUT, MATMUL_OUTPUT and EXPERT_IDS share their matmul's\n ordinal; SELECTION and SELECTION_SCORES share their selection's."]
+    pub index: i32,
+    #[doc = " ggml type of the values: F32, I32, or the cache type of a stored row."]
+    pub ggml_type: i32,
+    #[doc = " llama_receipt_tensor_flag bits."]
+    pub flags: i32,
+    #[doc = " Elements per column."]
+    pub len: i64,
+    #[doc = " Bytes per column."]
+    pub row_bytes: i64,
+    #[doc = " Number of columns: the ubatch's token count, or its output-row count when\n the layer keeps only output rows (the last layer of a final stage)."]
+    pub n_cols: i64,
+    #[doc = " Column j at `values + j * row_bytes`, or NULL when `digests` is set."]
+    pub values: *const ::std::os::raw::c_void,
+    #[doc = " MATMUL_* and EXPERT_IDS: the weight's tensor name. Otherwise the graph node's name, for diagnostics."]
+    pub name: *const ::std::os::raw::c_char,
+    #[doc = " While serving on a device that can hash: per column, the 32-byte BLAKE3\n hash of its `row_bytes` bytes, computed on the device so the values\n never reach the host. `values` is NULL then. NULL otherwise."]
+    pub digests: *const u8,
+}
+#[repr(u32)]
+#[doc = " @brief Which positions an attention op's queries read."]
+#[derive(Debug, Copy, Clone, Hash, PartialEq, Eq)]
+pub enum llama_receipt_attention_window_kind {
+    #[doc = " Every earlier position, and its own."]
+    Causal = 0,
+    #[doc = " The last `window` positions up to its own."]
+    Sliding = 1,
+    #[doc = " Earlier positions in its own chunk of `window` positions."]
+    Chunked = 2,
+}
+#[doc = " @brief One attention op of a reported layer.\n\n Says which of the layer's committed values the op reads and writes, and\n how it combines them: `output = softmax(scale * q k^T, softcapped, over\n the window) v` per query head, with K and V heads shared by\n `n_head / n_head_kv` query heads. Values are head-major: head h of a\n column is its elements `h * head_dim` to `(h + 1) * head_dim`."]
+#[repr(C)]
+#[derive(Debug, Copy, Clone, PartialEq)]
+pub struct llama_receipt_attention {
+    pub layer: i32,
+    #[doc = " Non-NULL when the attention check cannot follow the op: the reason. Nothing else is set."]
+    pub error: *const ::std::os::raw::c_char,
+    #[doc = " Indices of q among the MIXING_INPUT values, K and V among the MIXING_STORED rows, and the output among the MIXING_OUTPUT values."]
+    pub q_input: i32,
+    pub k_store: i32,
+    pub v_store: i32,
+    pub output: i32,
+    pub n_head: i32,
+    pub n_head_kv: i32,
+    pub head_dim_k: i32,
+    pub head_dim_v: i32,
+    #[doc = " Multiplies q k."]
+    pub scale: f32,
+    #[doc = " Nonzero: a logit x becomes `softcap * tanh(x / softcap)`."]
+    pub softcap: f32,
+    #[doc = " A llama_receipt_attention_window_kind, and its size."]
+    pub window_kind: i32,
+    pub window: i32,
+    #[doc = " Per query head, a logit that only adds to the softmax's denominator, or NULL."]
+    pub sinks: *const f32,
+    #[doc = " Index among the MIXING_INPUT values of a gate that multiplies the\n output, value by value, before it leaves the token-mixing region; or -1.\n `output` is then the gated value."]
+    pub output_gate: i32,
+    #[doc = " Nonzero: before the gate, each head of the output is rotated in chunks\n of this many values, value i of a chunk becoming\n `sum_k output_rotation[i * output_rotation_n + k] * value k` (llama.cpp\n rotates V before a quantized KV cache stores it)."]
+    pub output_rotation_n: i32,
+    pub output_rotation: *const f32,
+    #[doc = " A ggml type the kernel rounds each head of q to before its dot with K,\n or -1: GGML_TYPE_Q8_0 (8-bit blocks of 32 values) for a quantized K\n cache, as the CPU and CUDA kernels do."]
+    pub q_rounding: i32,
+}
+#[doc = " @brief One computed ubatch.\n\n The tensor values and stage input rows of a ubatch reported by the\n recorder stay valid until the callback for the next ubatch returns, or the\n recorder is removed or replaced, so a caller can hash them while the next\n ubatch computes. Every other pointer is valid only during the callback."]
+#[repr(C)]
+#[derive(Debug, Copy, Clone, PartialEq)]
+pub struct llama_receipt_ubatch {
+    #[doc = " Replay step index, or -1 while serving."]
+    pub step: i64,
+    pub n_tokens: i32,
+    #[doc = " Per column: token id, sequence, position, output flag, and KV cell."]
+    pub token: *const i32,
+    pub seq: *const i32,
+    pub pos: *const i32,
+    pub output: *const i8,
+    pub cell: *const u32,
+    #[doc = " KV cells the attention graph covered."]
+    pub n_kv: u32,
+    #[doc = " Stage input rows (a stage after the first), or NULL. Row j at `input + j * input_row_bytes`."]
+    pub input: *const ::std::os::raw::c_void,
+    pub input_row_bytes: i64,
+    #[doc = " ggml type of the input rows."]
+    pub input_type: i32,
+    pub n_tensors: usize,
+    pub tensors: *const llama_receipt_tensor,
+    #[doc = " Non-NULL when the ubatch cannot be receipted: the reason. Nothing else is set."]
+    pub error: *const ::std::os::raw::c_char,
+    #[doc = " Glue evaluation: weights read inside token-mixing regions, which nothing checks."]
+    pub n_unchecked_weights: usize,
+    pub unchecked_weights: *const *const ::std::os::raw::c_char,
+    #[doc = " Replay and glue evaluation: the attention ops of the reported layers."]
+    pub n_attention: usize,
+    pub attention: *const llama_receipt_attention,
+}
+#[repr(u32)]
+#[doc = " @brief KV-cache operations that the recorder reports."]
+#[derive(Debug, Copy, Clone, Hash, PartialEq, Eq)]
+pub enum llama_receipt_memory_op {
+    #[doc = " Every sequence lost all its cells."]
+    Clear = 0,
+    #[doc = " Cells of `seq` (every sequence if -1) in positions [p0, p1) were removed; p1 < 0 means no end."]
+    SeqRm = 1,
+    #[doc = " Cells of `seq` in [p0, p1) were shared with `seq_dst`."]
+    SeqCp = 2,
+    #[doc = " Every sequence except `seq` lost its cells."]
+    SeqKeep = 3,
+    #[doc = " Positions of `seq` in [p0, p1) were shifted or divided."]
+    SeqShift = 4,
+    #[doc = " Cells of `seq` (every sequence if -1) were loaded from saved state or\n from an imported KV page. Reported before the rows are written. The\n cells they go to are not reported, and may be freed cells that an\n earlier turn still reads, so any cell may hold other rows afterwards."]
+    StateRead = 5,
+    #[doc = " Cells moved to close gaps."]
+    Compact = 6,
+}
+#[repr(C)]
+#[derive(Debug, Copy, Clone, PartialEq)]
+pub struct llama_receipt_memory_event {
+    #[doc = " A llama_receipt_memory_op."]
+    pub op: i32,
+    pub seq: i32,
+    pub seq_dst: i32,
+    pub p0: i32,
+    pub p1: i32,
+}
+#[repr(u32)]
+#[derive(Debug, Copy, Clone, Hash, PartialEq, Eq)]
+pub enum llama_receipt_replay_kind {
+    #[doc = " Decode one recorded ubatch."]
+    Decode = 0,
+    #[doc = " Remove positions [p0, p1) of the replayed sequence (p1 < 0: no end)."]
+    SeqRm = 1,
+}
+#[doc = " @brief One replay step. A decode step has the fields of a recorded ubatch."]
+#[repr(C)]
+#[derive(Debug, Copy, Clone, PartialEq)]
+pub struct llama_receipt_replay_step {
+    #[doc = " A llama_receipt_replay_kind."]
+    pub kind: i32,
+    pub n_tokens: i32,
+    pub token: *const i32,
+    pub seq: *const i32,
+    pub pos: *const i32,
+    pub output: *const i8,
+    pub cell: *const u32,
+    pub n_kv: u32,
+    pub input: *const ::std::os::raw::c_void,
+    pub input_row_bytes: i64,
+    pub input_type: i32,
+    #[doc = " SEQ_RM range."]
+    pub p0: i32,
+    pub p1: i32,
+    #[doc = " Nonzero to report this step's tensors through the capture callback."]
+    pub capture: i32,
+}
+#[doc = " @brief A committed value an anchored replay writes into one token's column."]
+#[repr(C)]
+#[derive(Debug, Copy, Clone, PartialEq)]
+pub struct llama_receipt_anchor {
+    #[doc = " The decode step, as an index into the replay's steps."]
+    pub step: usize,
+    #[doc = " The token: its sequence and position in that step."]
+    pub seq: i32,
+    pub pos: i32,
+    pub layer: i32,
+    #[doc = " RESIDUAL, the residual entering `layer`, or MIXING_OUTPUT."]
+    pub kind: i32,
+    pub index: i32,
+    #[doc = " f32 elements of the column."]
+    pub len: i64,
+    pub values: *const f32,
+}
+#[doc = " @brief A value a glue evaluation uses instead of computing it."]
+#[repr(C)]
+#[derive(Debug, Copy, Clone, PartialEq)]
+pub struct llama_receipt_glue_value {
+    #[doc = " MATMUL_OUTPUT, MIXING_OUTPUT or SELECTION."]
+    pub kind: i32,
+    pub index: i32,
+    #[doc = " F32, or I32 for SELECTION."]
+    pub ggml_type: i32,
+    #[doc = " Elements per column. Column j at `values + j * len` elements."]
+    pub len: i64,
+    pub values: *const ::std::os::raw::c_void,
+}
+#[doc = " @brief Opened values of one layer at a few positions."]
+#[repr(C)]
+#[derive(Debug, Copy, Clone, PartialEq)]
+pub struct llama_receipt_glue_request {
+    pub layer: i32,
+    pub n_cols: i32,
+    #[doc = " Per column: the position."]
+    pub pos: *const i32,
+    #[doc = " Residual stream entering the layer. Column j at `residual + j * residual_len`."]
+    pub residual: *const f32,
+    pub residual_len: i64,
+    #[doc = " One value for every weight matmul output, token-mixing output and selection of the layer."]
+    pub n_values: usize,
+    pub values: *const llama_receipt_glue_value,
+}
+#[doc = " @brief Optional input activation boundary for stages after the first (NULL for stage 0)."]
+#[repr(C)]
+#[derive(Debug, Copy, Clone, PartialEq)]
+pub struct llama_receipt_stage_input {
+    pub ggml_type: i32,
+    pub width: i64,
+}
+#[doc = " @brief Opaque handle owning the scratch replay and glue evaluation contexts."]
+#[repr(C)]
+#[derive(Debug, Copy, Clone)]
+pub struct llama_receipt_scratch {
+    _unused: [u8; 0],
+}
+pub type llama_receipt_ubatch_fn = ::std::option::Option<
+    unsafe extern "C" fn(
+        user_data: *mut ::std::os::raw::c_void,
+        ubatch: *const llama_receipt_ubatch,
+    ),
+>;
+pub type llama_receipt_memory_fn = ::std::option::Option<
+    unsafe extern "C" fn(
+        user_data: *mut ::std::os::raw::c_void,
+        event: *const llama_receipt_memory_event,
+    ),
+>;
+pub type llama_receipt_state_fn = ::std::option::Option<
+    unsafe extern "C" fn(
+        user_data: *mut ::std::os::raw::c_void,
+        seq: i32,
+        bytes: *const ::std::os::raw::c_void,
+        n_bytes: usize,
+    ),
+>;
+unsafe extern "C" {
+    #[doc = " @brief Allocates an empty scratch handle for receipt replays and glue evaluations."]
+    pub fn llama_receipt_scratch_new() -> *mut llama_receipt_scratch;
+}
+unsafe extern "C" {
+    #[doc = " @brief Frees a scratch handle and any contexts held inside it."]
+    pub fn llama_receipt_scratch_free(scratch: *mut llama_receipt_scratch);
+}
+unsafe extern "C" {
+    #[doc = " @brief Installs or, with both callbacks NULL, removes the receipt recorder.\n\n The memory callback runs on the thread that changes the KV cache. On a\n device that copies asynchronously, a ubatch's values reach the host while\n later ubatches compute, and the ubatch is reported late: on the decoding\n thread two ubatches later, before the next memory event, or on the thread\n that calls llama_receipt_flush_recorder(). Otherwise each ubatch is\n reported on the decoding thread as soon as it is computed. Reports always\n arrive in the order the ubatches and memory events happened. The recorder\n marks the committed tensors as graph outputs, which keeps them\n alive and may disable some kernel fusions; replay marks the same tensors.\n The stage needs a plain KV cache, unified or with a stream per sequence\n (llama_receipt_kv_streams()), and flash attention, so V rows are stored\n untransposed.\n\n The caller keeps `ctx` idle during the call: nothing decodes on it,\n changes its KV cache, or flushes the recorder, on any thread. The\n decoding thread reads the recorder and the memory callback without a\n lock, so installing, replacing or removing them under it is a data race.\n `user_data` must stay valid until the call that removes or replaces the\n recorder returns.\n\n A context with a receipt capture (the stage context once a recorder is\n installed, and the contexts that replay and evaluate receipts) uses the\n dense-mask attention of a unified KV cache: the attention mask hides the\n cells of other sequences, and the attention op is not given each\n sequence's rows (ggml_flash_attn_ext_rows). The layer classifier, the\n replay and the attention opening do not read those row lists. Both ways\n attend to the same cells; a stage that serves several sequences from a\n unified cache loses the speedup of the row lists. The stage context keeps\n the dense mask after the recorder is removed."]
+    pub fn llama_receipt_set_recorder(
+        ctx: *mut llama_context,
+        on_ubatch: llama_receipt_ubatch_fn,
+        on_memory: llama_receipt_memory_fn,
+        user_data: *mut ::std::os::raw::c_void,
+        err_buf: *mut ::std::os::raw::c_char,
+        err_cap: usize,
+    ) -> llama_receipt_status;
+}
+unsafe extern "C" {
+    #[doc = " @brief Reports the recurrent state each turn of a sequence starts from.\n\n A replay cannot recompute a recurrent layer's state from the turn's own\n ubatches, so for a hybrid model, whose attention layers use a plain KV\n cache and whose other layers keep recurrent state (the gated delta net,\n Mamba), the recorder installed by llama_receipt_set_recorder() calls\n `on_state` on the decoding thread before the first ubatch of each turn,\n after it reports the ubatches before it. `bytes` is null when the state\n cannot be read, and is valid only during the call. A turn starts at a\n sequence's first ubatch, after the sequence is removed whole, and after\n llama_receipt_arm_state(). Sets `*out_recurrent` to whether the model has\n hybrid memory; without it `on_state` is never called. A null `on_state`\n stops the reports."]
+    pub fn llama_receipt_set_state_observer(
+        ctx: *mut llama_context,
+        on_state: llama_receipt_state_fn,
+        user_data: *mut ::std::os::raw::c_void,
+        out_recurrent: *mut bool,
+        err_buf: *mut ::std::os::raw::c_char,
+        err_cap: usize,
+    ) -> llama_receipt_status;
+}
+unsafe extern "C" {
+    #[doc = " @brief Reports the ubatches the recorder still holds back, if any.\n\n Call it before reading what the recorder reported, for example to commit\n a turn: the last ubatches of a turn are otherwise reported only with later\n ubatches or the next memory event. It waits for their values to reach the\n host. Safe to call from any thread, and when no recorder is installed."]
+    pub fn llama_receipt_flush_recorder(
+        ctx: *mut llama_context,
+        err_buf: *mut ::std::os::raw::c_char,
+        err_cap: usize,
+    ) -> llama_receipt_status;
+}
+unsafe extern "C" {
+    #[doc = " @brief Starts a new turn of `seq` for the receipt state observer.\n\n Its next ubatch reports the sequence's recurrent state first. Safe while\n the stage context computes."]
+    pub fn llama_receipt_arm_state(
+        ctx: *mut llama_context,
+        seq: i32,
+        err_buf: *mut ::std::os::raw::c_char,
+        err_cap: usize,
+    ) -> llama_receipt_status;
+}
+unsafe extern "C" {
+    #[doc = " @brief Replays one sequence in `scratch`.\n\n The scratch context is created on first use with `stage_ctx`'s parameters\n and room for the KV cells the steps use, not the stage's whole context.\n It is kept until llama_receipt_release_scratch(), and a later replay that\n needs more cells creates it again. A replay of the sequence\n llama_receipt_seed_replay() seeded last starts from the seeded cells,\n which must cover the cells its steps use; any other starts from an empty\n cache. After every decode step, the columns of sequences other than `seq`\n are removed. A captured step reports, for each of the `n_layers` sorted\n `layers`, the layer's committed tensors, its weight matmuls' inputs,\n outputs and experts, its selections, and the residual leaving it. Every\n step stops computing once those are done, so later layers and the output\n head are skipped and their values are undefined.\n\n `seq` and the sequences of every step must be sequences of `stage_ctx`,\n a step's `n_kv` must fit the replay cache, and a step's input rows must\n have the type and size described by `stage_input`. The call fails with\n LLAMA_RECEIPT_INVALID_ARGUMENT, before any step runs, when a step breaks\n one of these."]
+    pub fn llama_receipt_replay(
+        stage_ctx: *mut llama_context,
+        scratch: *mut llama_receipt_scratch,
+        stage_input: *const llama_receipt_stage_input,
+        seq: i32,
+        layers: *const i32,
+        n_layers: usize,
+        steps: *const llama_receipt_replay_step,
+        n_steps: usize,
+        on_capture: llama_receipt_ubatch_fn,
+        user_data: *mut ::std::os::raw::c_void,
+        err_buf: *mut ::std::os::raw::c_char,
+        err_cap: usize,
+    ) -> llama_receipt_status;
+}
+unsafe extern "C" {
+    #[doc = " @brief Replays like llama_receipt_replay(), reporting only the committed tensors.\n\n A captured step reports, for each of the `layers`, the tensors the\n recorder commits (the residual entering it, its token-mixing values and\n the residual leaving it) and a final stage's logits, and no matmul or\n selection. The recorder marks the same tensors, so a backend fuses the\n layer's ops as it did when serving, and the committed values are\n reproduced bit for bit even where the extra tensors of a full replay\n keep a backend from fusing them."]
+    pub fn llama_receipt_replay_committed(
+        stage_ctx: *mut llama_context,
+        scratch: *mut llama_receipt_scratch,
+        stage_input: *const llama_receipt_stage_input,
+        seq: i32,
+        layers: *const i32,
+        n_layers: usize,
+        steps: *const llama_receipt_replay_step,
+        n_steps: usize,
+        on_capture: llama_receipt_ubatch_fn,
+        user_data: *mut ::std::os::raw::c_void,
+        err_buf: *mut ::std::os::raw::c_char,
+        err_cap: usize,
+    ) -> llama_receipt_status;
+}
+unsafe extern "C" {
+    #[doc = " @brief Replays like llama_receipt_replay(), from committed values at anchored tokens.\n\n As soon as a step computes the residual entering an anchored layer, or one\n of its token-mixing outputs, the anchor's values replace the token's\n column, before anything reads it. The matmuls and selections the replay\n reports for the anchored tokens then follow from the committed values,\n even where this replay computes the layers before them, or the context\n the token-mixing ops read, differently from the turn: a backend fuses\n fewer ops when more tensors are reported. Every anchor's layer must be\n one of `layers`, and its step a decode step."]
+    pub fn llama_receipt_replay_anchored(
+        stage_ctx: *mut llama_context,
+        scratch: *mut llama_receipt_scratch,
+        stage_input: *const llama_receipt_stage_input,
+        seq: i32,
+        layers: *const i32,
+        n_layers: usize,
+        steps: *const llama_receipt_replay_step,
+        n_steps: usize,
+        anchors: *const llama_receipt_anchor,
+        n_anchors: usize,
+        on_capture: llama_receipt_ubatch_fn,
+        user_data: *mut ::std::os::raw::c_void,
+        err_buf: *mut ::std::os::raw::c_char,
+        err_cap: usize,
+    ) -> llama_receipt_status;
+}
+unsafe extern "C" {
+    #[doc = " @brief Seeds the next receipt replay of `seq` with cells of `stage_ctx`.\n\n Copies the K and V rows of `cells` from `stage_ctx`'s KV cache into the\n same cells of `scratch`'s context, which is made to hold `n_cells` cells,\n and marks them there as positions `pos` of `seq`. A turn that continued a\n sequence, or started from a cached prefix, then replays only its own\n ubatches on top of the prefix it attended to. Fails, seeding nothing,\n unless every cell holds position `pos[i]` in `stage_ctx`, or no sequence\n holds it any more; the sequences sharing it there do not matter. A freed\n cell keeps its rows until a ubatch writes it, which the recorder reports,\n so the caller checks its rows from what it recorded. Models with more\n than one position per token cannot seed a freed cell. The caller keeps\n `stage_ctx` idle during the call. The seed lasts until the next replay or\n seeding."]
+    pub fn llama_receipt_seed_replay(
+        stage_ctx: *mut llama_context,
+        scratch: *mut llama_receipt_scratch,
+        seq: i32,
+        cells: *const u32,
+        pos: *const i32,
+        n_seeded: usize,
+        n_cells: u32,
+        err_buf: *mut ::std::os::raw::c_char,
+        err_cap: usize,
+    ) -> llama_receipt_status;
+}
+unsafe extern "C" {
+    #[doc = " @brief Seeds the next receipt replay of `seq` with recurrent state.\n\n Imports `bytes`, a state the observer reported, into `seq` of `scratch`'s\n context, after llama_receipt_seed_replay() seeded its KV cells (possibly\n none). The replay then starts its first ubatch from the state the turn\n started from. The seed lasts until the next replay or seeding."]
+    pub fn llama_receipt_seed_state(
+        stage_ctx: *mut llama_context,
+        scratch: *mut llama_receipt_scratch,
+        seq: i32,
+        bytes: *const ::std::os::raw::c_void,
+        n_bytes: usize,
+        err_buf: *mut ::std::os::raw::c_char,
+        err_cap: usize,
+    ) -> llama_receipt_status;
+}
+unsafe extern "C" {
+    #[doc = " @brief Frees the scratch contexts inside `scratch`.\n\n The next replay or evaluation creates them again. When a replay is running,\n the context is kept and the call still succeeds. Passing NULL is a no-op\n returning LLAMA_RECEIPT_OK."]
+    pub fn llama_receipt_release_scratch(
+        scratch: *mut llama_receipt_scratch,
+        err_buf: *mut ::std::os::raw::c_char,
+        err_cap: usize,
+    ) -> llama_receipt_status;
+}
+unsafe extern "C" {
+    #[doc = " @brief Reads the rows `stage_ctx` stored in some KV cells for one layer.\n\n Calls `on_rows` once with a ubatch of `n_cells` columns, cell j holding\n `cells[j]` of the stream of `seq`, whose tensors are the MIXING_STORED\n rows of `layer`, by index, read from `stage_ctx`'s cache exactly as the\n recorder commits them. The recorder must be installed and `stage_ctx`\n must have computed a ubatch since, so its graph names the layer's cache\n rows. The caller keeps `stage_ctx` idle during the call."]
+    pub fn llama_receipt_read_rows(
+        stage_ctx: *mut llama_context,
+        layer: i32,
+        seq: i32,
+        cells: *const u32,
+        n_cells: usize,
+        on_rows: llama_receipt_ubatch_fn,
+        user_data: *mut ::std::os::raw::c_void,
+        err_buf: *mut ::std::os::raw::c_char,
+        err_cap: usize,
+    ) -> llama_receipt_status;
+}
+unsafe extern "C" {
+    #[doc = " @brief Pins the KV cells a recent turn's opening may still read.\n\n Replaces the pinned cells of `stage_ctx` with `cells`, cell i in stream\n `streams[i]`; none when `n_cells` is 0. While a pinned cell is empty,\n which it is once its sequences free it, `stage_ctx` places ubatches in\n other cells, and uses it only when a ubatch fits nowhere else. A pin\n costs no memory: it keeps the rows of a finished turn readable for its\n challenge window while the cache has room. Safe while `stage_ctx`\n computes: a ubatch is placed with the cells pinned before it or after it."]
+    pub fn llama_receipt_pin_cells(
+        stage_ctx: *mut llama_context,
+        cells: *const u32,
+        streams: *const i32,
+        n_cells: usize,
+        err_buf: *mut ::std::os::raw::c_char,
+        err_cap: usize,
+    ) -> llama_receipt_status;
+}
+unsafe extern "C" {
+    #[doc = " @brief Reports how `stage_ctx`'s KV cache lays out its cells.\n\n Writes the number of streams: 1 for a unified cache, which every\n sequence shares, or one per sequence, stream s holding the cells of\n sequence s. The cells the recorder reports, a replay places, a seed\n copies and a pin holds are indices in the stream of their sequence. A\n `seq_cp` between sequences of different streams copies the source's\n whole stream into the destination's."]
+    pub fn llama_receipt_kv_streams(
+        stage_ctx: *mut llama_context,
+        out_streams: *mut u32,
+        err_buf: *mut ::std::os::raw::c_char,
+        err_cap: usize,
+    ) -> llama_receipt_status;
+}
+unsafe extern "C" {
+    #[doc = " @brief Evaluates the glue of one layer on opened values.\n\n `stage_ctx`'s model must hold `layer`; an auditor loads a stage of that\n layer alone. Each column is computed as its own sequence at its position,\n starting from the opened residual. Every weight matmul, token-mixing\n output and selection takes the given value instead of being computed, so\n the layer's large weights are never read. `on_result` is called once with\n the computed values: weight matmul inputs and experts, token-mixing\n inputs, KV rows before storage, selection scores, the residual leaving\n the layer, and the weights read inside token-mixing regions.\n\n The opened values come from the node being audited, so none is trusted.\n The call fails with LLAMA_RECEIPT_INVALID_ARGUMENT when the request has\n more columns than a context has sequences, a negative position, a\n residual of another width than the layer reads, or a value of a kind,\n type or length the evaluation does not take. A value that does not fit\n the node it replaces, or a SELECTION id that is no row of what the\n selection chooses from, is reported through `on_result` as an error."]
+    pub fn llama_receipt_eval_glue(
+        stage_ctx: *mut llama_context,
+        scratch: *mut llama_receipt_scratch,
+        stage_input: *const llama_receipt_stage_input,
+        request: *const llama_receipt_glue_request,
+        on_result: llama_receipt_ubatch_fn,
+        user_data: *mut ::std::os::raw::c_void,
+        err_buf: *mut ::std::os::raw::c_char,
+        err_cap: usize,
+    ) -> llama_receipt_status;
+}
+unsafe extern "C" {
+    #[doc = " @brief Evaluates the recurrent token mixing of one layer on opened values.\n\n `stage_ctx`'s model must hold `layer`, as for llama_receipt_eval_glue().\n The columns are consecutive positions of one sequence, computed in one\n ubatch. Every MIXING_INPUT of the layer takes the given value, each\n MIXING_STATE the given state (one column), and the weight matmuls compute\n nothing; the token mixing reads no residual, so it may be zeros.\n `on_result` is called once with the MIXING_OUTPUT values the\n token-mixing ops compute from them and the MIXING_STATE_OUT states they\n leave. A layer whose token mixing reads a KV cache, or keeps no\n recurrent state, is refused. The request is checked as for\n llama_receipt_eval_glue(); a region holds at most a context of positions."]
+    pub fn llama_receipt_eval_region(
+        stage_ctx: *mut llama_context,
+        scratch: *mut llama_receipt_scratch,
+        stage_input: *const llama_receipt_stage_input,
+        request: *const llama_receipt_glue_request,
+        on_result: llama_receipt_ubatch_fn,
+        user_data: *mut ::std::os::raw::c_void,
+        err_buf: *mut ::std::os::raw::c_char,
+        err_cap: usize,
+    ) -> llama_receipt_status;
+}
+unsafe extern "C" {
+    #[doc = " @brief Computes the residual entering layer 0 for tokens at positions.\n\n `stage_ctx`'s model must hold layer 0. Each of the `n_cols` columns is\n its own sequence of one token. `on_result` is called once with the\n RESIDUAL tensor of layer 0, a column per token, as the stage computes it\n from the token embedding. A token outside the vocabulary, a negative\n position or more columns than a context has sequences fails the call with\n LLAMA_RECEIPT_INVALID_ARGUMENT."]
+    pub fn llama_receipt_eval_entry(
+        stage_ctx: *mut llama_context,
+        scratch: *mut llama_receipt_scratch,
+        tokens: *const i32,
+        pos: *const i32,
+        n_cols: i32,
+        on_result: llama_receipt_ubatch_fn,
+        user_data: *mut ::std::os::raw::c_void,
+        err_buf: *mut ::std::os::raw::c_char,
+        err_cap: usize,
+    ) -> llama_receipt_status;
+}
+#[repr(u32)]
+#[derive(Debug, Copy, Clone, Hash, PartialEq, Eq)]
+pub enum llama_chat_json_status {
+    Ok = 0,
+    InvalidArgument = 1,
+    Unsupported = 2,
+    BufferTooSmall = 3,
+    Error = 4,
+}
+#[repr(C)]
+#[derive(Debug, Copy, Clone)]
+pub struct llama_chat_templates_handle {
+    _unused: [u8; 0],
+}
+unsafe extern "C" {
+    #[doc = " @brief Initializes a caller-owned cached chat-template handle for `model`."]
+    pub fn llama_chat_json_templates_init(
+        model: *const llama_model,
+    ) -> *mut llama_chat_templates_handle;
+}
+unsafe extern "C" {
+    #[doc = " @brief Releases a chat-template handle created by `llama_chat_json_templates_init`."]
+    pub fn llama_chat_json_templates_free(handle: *mut llama_chat_templates_handle);
+}
+unsafe extern "C" {
+    #[doc = " @brief Renders OpenAI-style JSON messages through the model or override chat template."]
+    pub fn llama_chat_json_apply(
+        model: *const llama_model,
+        templates_handle: *mut llama_chat_templates_handle,
         messages_json: *const ::std::os::raw::c_char,
         tools_json: *const ::std::os::raw::c_char,
         tool_choice_json: *const ::std::os::raw::c_char,
@@ -511,8 +1700,8 @@ unsafe extern "C" {
         override_enable_thinking: bool,
         enable_thinking: bool,
         parallel_tool_calls: bool,
-        reasoning_format: *const ::std::os::raw::c_char,
-        chat_template_kwargs: *const ::std::os::raw::c_char,
+        reasoning_format_name: *const ::std::os::raw::c_char,
+        chat_template_kwargs_json: *const ::std::os::raw::c_char,
         chat_template: *const ::std::os::raw::c_char,
         use_jinja: bool,
         grammar: *const ::std::os::raw::c_char,
@@ -524,26 +1713,30 @@ unsafe extern "C" {
         output_metadata_json: *mut ::std::os::raw::c_char,
         output_metadata_json_capacity: usize,
         out_metadata_json_bytes: *mut usize,
-        out_error: *mut *mut skippy_error,
-    ) -> skippy_status;
+        err_buf: *mut ::std::os::raw::c_char,
+        err_cap: usize,
+    ) -> i32;
 }
 unsafe extern "C" {
-    #[doc = " @brief Parses generated chat text and template metadata into an OpenAI message."]
-    pub fn skippy_parse_chat_response_json(
+    #[doc = " @brief Parses generated chat text and template metadata into an OpenAI message JSON object."]
+    pub fn llama_chat_json_parse(
         generated_text: *const ::std::os::raw::c_char,
         metadata_json: *const ::std::os::raw::c_char,
         is_partial: bool,
         output_message_json: *mut ::std::os::raw::c_char,
         output_message_json_capacity: usize,
         out_message_json_bytes: *mut usize,
-        out_error: *mut *mut skippy_error,
-    ) -> skippy_status;
+        err_buf: *mut ::std::os::raw::c_char,
+        err_cap: usize,
+    ) -> i32;
 }
-pub const skippy_ffi_bridge_feature_runtime_event_reporter: u64 = 2147483648;
-pub const skippy_ffi_bridge_feature_model_load_events_v2: u64 = 4294967296;
-pub const skippy_ffi_bridge_feature_kv_events: u64 = 8589934592;
-pub const skippy_ffi_bridge_feature_device_events: u64 = 17179869184;
-pub const skippy_ffi_bridge_feature_diagnostic_events: u64 = 34359738368;
-pub const skippy_ffi_bridge_feature_unload_events: u64 = 68719476736;
-pub const skippy_ffi_bridge_feature_cachegen_kv_page: u64 = 549755813888;
-pub const skippy_ffi_bridge_activation_part_optional: u32 = 1;
+pub const llama_ffi_bridge_activation_part_optional: u32 = 1;
+pub const llama_ffi_bridge_glm_dsa_policy_direct_sparse_attn: u32 = 1;
+pub const llama_ffi_bridge_glm_dsa_policy_direct_sparse_prefill: u32 = 2;
+pub const llama_ffi_bridge_glm_dsa_policy_disable_compact_flash_attn: u32 = 4;
+pub const llama_ffi_bridge_glm_dsa_policy_unproven_large_direct_sparse_prefill: u32 = 8;
+#[repr(C)]
+#[derive(Debug, Copy, Clone, PartialEq)]
+pub struct ggml_backend_buffer {
+    pub _address: u8,
+}

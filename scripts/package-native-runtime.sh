@@ -244,7 +244,7 @@ skippy_runtime_version() {
     "${SKIPPY_PYTHON:-python3}" "$REPO_ROOT/scripts/native-source.py" package-source-version workspace "$REPO_ROOT/Cargo.toml"
 }
 
-skippy_abi_version() {
+llama_skippy_abi_version() {
     "${SKIPPY_PYTHON:-python3}" "$REPO_ROOT/scripts/native-source.py" package-source-version abi "$REPO_ROOT/crates/skippy-ffi/src/lib.rs"
 }
 
@@ -898,7 +898,7 @@ fi
 
 primary_library="lib/$primary_name"
 runtime_release_version="$(skippy_runtime_version)"
-abi_version="$(skippy_abi_version)"
+abi_version="$(llama_skippy_abi_version)"
 cuda_major=""
 case "$BACKEND" in
     cuda|cuda-blackwell)

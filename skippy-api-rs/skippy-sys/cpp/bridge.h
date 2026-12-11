@@ -41,7 +41,6 @@
 struct ggml_tensor;
 struct llama_model;
 struct llama_context;
-struct skippy_session;
 #include "llama/asr.h"
 #include "llama/chat_sampling.h"
 #include "llama/clef.h"
@@ -79,6 +78,18 @@ struct ChainResult;
 struct ChainRunResult;
 struct ReadoutResult;
 struct StagedEmbedResult;
+enum class StagedTristateOverride : std::uint8_t;
+enum class StagedModelLoadMode : std::uint8_t;
+enum class StagedMtpSourceMode : std::uint8_t;
+enum class StagedModelSplitMode : std::uint8_t;
+struct SkippyAbiVersionRecord;
+struct StagedOpResult;
+struct StagedOpenConfigRecord;
+struct ActivationBoundaryDescRecord;
+struct StagedBoundaryResult;
+struct ChatTemplateJsonRequestRecord;
+struct ChatTemplateJsonResult;
+struct ChatParseJsonResult;
 enum class ModelFamily : ::std::uint8_t;
 struct EncodeResult;
 enum class AsrStatus : std::uint8_t;
@@ -300,7 +311,6 @@ struct MtpCaptureTakeResult;
 struct BorrowedLlamaModel {};
 struct BorrowedLlamaContext {};
 struct BorrowedGgmlTensor {};
-struct BorrowedSkippySession {};
 class StageChainHandle {
 public:
     StageChainHandle() = default;
@@ -484,7 +494,6 @@ private:
 using BorrowedLlamaModel = ::llama_model;
 using BorrowedLlamaContext = ::llama_context;
 using BorrowedGgmlTensor = ::ggml_tensor;
-using BorrowedSkippySession = ::skippy_session;
 
 /// Thin owner so the cxx bridge can hold a `ChatSampler` in a UniquePtr.
 /// Threading: *not thread-affine; serialise calls* per instance.
@@ -699,6 +708,17 @@ public:
     [[nodiscard]] StagedModelResult
     load_staged_model_verify_rollback(rust::Str path, std::uint32_t stages, std::uint32_t index,
                                       std::uint32_t rollback) noexcept;
+
+    [[nodiscard]] StagedModelResult
+    open_staged_model(rust::Str path, const StagedOpenConfigRecord& config) noexcept;
+
+    [[nodiscard]] StagedModelResult
+    open_staged_model_from_parts(rust::Slice<const rust::String> paths,
+                                 const StagedOpenConfigRecord& config) noexcept;
+
+    [[nodiscard]] StagedOpResult
+    attach_mtp_draft_model(StagedModel& model, rust::Str path,
+                           const StagedOpenConfigRecord& config) noexcept;
 
     /// Opens a session on a stage.
     [[nodiscard]] StagedSessionResult create_staged_session(const StagedModel& model) noexcept;
@@ -1460,32 +1480,6 @@ private:
 };
 
 [[nodiscard]] VerifyWindowHostResult new_verify_window_host() noexcept;
-[[nodiscard]] BorrowedStateOpResult
-borrowed_settle_verify_before_decode(BorrowedSkippySession* session, VerifyWindowHostHandle& host,
-                                     const SessionStateHandle& session_state) noexcept;
-[[nodiscard]] BorrowedStateOpResult
-borrowed_verify_tokens(BorrowedSkippySession* session, VerifyWindowHostHandle& host,
-                       SessionStateHandle& session_state, rust::Slice<const std::int32_t> tokens,
-                       rust::Vec<std::int32_t>& predicted_out) noexcept;
-// NOLINTBEGIN(skippy-no-raw-pointer): optional non-owning ChatSamplerHandle borrowed for one call
-[[nodiscard]] VerifyFrameResult borrowed_verify_tokens_frame_sampled(
-    BorrowedSkippySession* session, VerifyWindowHostHandle& host, SessionStateHandle& session_state,
-    ChatSamplerHandle* sampler, rust::Slice<const std::int32_t> tokens,
-    const VerifyFrameRequestRecord& request, rust::Slice<const std::uint8_t> input_payload,
-    rust::Vec<std::int32_t>& predicted_out, rust::Vec<std::uint8_t>& output_payload_out) noexcept;
-// NOLINTEND(skippy-no-raw-pointer)
-// NOLINTNEXTLINE(skippy-no-raw-pointer): optional non-owning ChatSamplerHandle borrowed for one call
-[[nodiscard]] BorrowedStateOpResult borrowed_trim_session(BorrowedSkippySession* session,
-                                                          VerifyWindowHostHandle& host,
-                                                          SessionStateHandle& session_state,
-                                                          ChatSamplerHandle* sampler,
-                                                          std::int32_t target) noexcept;
-[[nodiscard]] BorrowedStateOpResult
-borrowed_retire_verify_checkpoint(BorrowedSkippySession* session, VerifyWindowHostHandle& host,
-                                  VerifyRetireSpecRecord spec) noexcept;
-[[nodiscard]] StagedVerifyRollbackCountsResult
-borrowed_verify_rollback_counts(const BorrowedSkippySession* session,
-                                const VerifyWindowHostHandle& host) noexcept;
 
 [[nodiscard]] VerifyCheckpointCreateResult new_verify_checkpoint() noexcept;
 [[nodiscard]] VerifyCheckpointPoolCreateResult new_verify_checkpoint_pool() noexcept;
@@ -1494,6 +1488,35 @@ new_verify_checkpoint_pool_with_limits(VerifyCheckpointPoolConfigRecord config) 
 [[nodiscard]] VerifyWindowLedgerCreateResult new_verify_window_ledger() noexcept;
 [[nodiscard]] BorrowedStateOpResult
 borrowed_trim_sequence(BorrowedLlamaContext* ctx, BorrowedTrimSequenceSpecRecord spec) noexcept;
+
+[[nodiscard]] SkippyAbiVersionRecord staged_abi_version() noexcept;
+[[nodiscard]] std::uint64_t staged_abi_fingerprint() noexcept;
+[[nodiscard]] ChatParseJsonResult parse_chat_response_json(rust::Str generated_text,
+                                                           rust::Str metadata_json,
+                                                           bool is_partial) noexcept;
+[[nodiscard]] StagedBoundaryResult
+staged_model_input_activation_boundary(const StagedModel& model) noexcept;
+[[nodiscard]] StagedBoundaryResult
+staged_model_output_activation_boundary(const StagedModel& model) noexcept;
+[[nodiscard]] ChatTemplateJsonResult
+staged_model_apply_chat_template_json(const StagedModel& model,
+                                      const ChatTemplateJsonRequestRecord& request) noexcept;
+// NOLINTBEGIN(skippy-no-raw-pointer): borrowed non-owning handles valid while parent model/session lives
+[[nodiscard]] const BorrowedLlamaModel* staged_model_llama_model(const StagedModel& model) noexcept;
+[[nodiscard]] BorrowedLlamaContext* staged_model_llama_context(const StagedModel& model) noexcept;
+[[nodiscard]] std::int32_t staged_session_position(const StagedSession& session) noexcept;
+[[nodiscard]] StagedOpResult staged_session_set_position(StagedSession& session,
+                                                         std::int32_t n_past) noexcept;
+[[nodiscard]] std::int32_t staged_session_sequence_id(const StagedSession& session) noexcept;
+[[nodiscard]] StagedOpResult staged_session_begin_external_decode(StagedSession& session) noexcept;
+[[nodiscard]] StagedOpResult staged_session_end_external_decode(StagedSession& session) noexcept;
+[[nodiscard]] StagedOpResult
+staged_session_restore_token_history(StagedSession& session,
+                                     rust::Slice<const std::int32_t> tokens) noexcept;
+[[nodiscard]] StagedOpResult staged_session_reset(StagedSession& session) noexcept;
+[[nodiscard]] BorrowedLlamaContext*
+staged_session_llama_context(const StagedSession& session) noexcept;
+// NOLINTEND(skippy-no-raw-pointer)
 
 [[nodiscard]] MtpPrefixStateCreateResult
 new_mtp_prefix_state(MtpPrefixStateInitRecord init) noexcept;

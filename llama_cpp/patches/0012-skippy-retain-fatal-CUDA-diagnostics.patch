@@ -1,0 +1,26 @@
+From 9607d0278939adc4eb0922bdb4958a8a45c23e63 Mon Sep 17 00:00:00 2001
+From: Skippy CI <ci@skippy.local>
+Date: Tue, 17 Nov 2026 21:32:09 +1100
+Subject: [PATCH] skippy: retain fatal CUDA diagnostics during quiet device
+ discovery
+
+---
+ ggml/src/ggml-cuda/ggml-cuda.cu | 5 ++++-
+ 1 file changed, 4 insertions(+), 1 deletion(-)
+
+diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
+index 4700191f7754f1975494130141c7244ac2b2dda2..c35b4a1db70556643cdc607d049ac6be78ecc5fc 100644
+--- a/ggml/src/ggml-cuda/ggml-cuda.cu
++++ b/ggml/src/ggml-cuda/ggml-cuda.cu
+@@ -115,7 +115,10 @@ void ggml_cuda_error(const char * stmt, const char * func, const char * file, in
+     GGML_LOG_ERROR("  current device: %d, in function %s at %s:%d\n", id, func, file, line);
+     GGML_LOG_ERROR("  %s\n", stmt);
+     // abort with GGML_ABORT to get a stack trace
+-    GGML_ABORT(GGML_CUDA_NAME " error");
++    // Device discovery can temporarily suppress log callbacks. Fatal failures
++    // must retain their cause in the abort diagnostic regardless of that filter.
++    GGML_ABORT(GGML_CUDA_NAME " error: %s (device %d; %s at %s:%d; %s)",
++            msg, id, func, file, line, stmt);
+ }
+ 
+ // map a (possibly virtual) device id to the physical CUDA device that backs it

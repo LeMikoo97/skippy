@@ -161,34 +161,6 @@ borrowed_trim_attention_sequence(llama_context* ctx, SequenceId seq_id,
                                  llama_pos pos_start) noexcept;
 // NOLINTEND(skippy-no-raw-pointer)
 
-// NOLINTBEGIN(skippy-no-raw-pointer): borrowed non-owning skippy_session handles for direct FFI interop
-[[nodiscard]] std::expected<void, StateFailure>
-borrowed_settle_verify_before_decode(skippy_session* session, VerifyWindowHostState& host,
-                                     const skippy::SessionState& session_state) noexcept;
-
-[[nodiscard]] std::expected<std::vector<Token>, StateFailure>
-borrowed_verify_tokens(skippy_session* session, VerifyWindowHostState& host,
-                       skippy::SessionState& session_state, std::span<const Token> tokens) noexcept;
-
-[[nodiscard]] std::expected<VerifyFrameOutput, StateFailure>
-borrowed_verify_tokens_frame_sampled(skippy_session* session, VerifyWindowHostState& host,
-                                     skippy::SessionState& session_state,
-                                     const VerifyFrameRequest& request) noexcept;
-
-[[nodiscard]] std::expected<void, StateFailure>
-borrowed_trim_session(skippy_session* session, VerifyWindowHostState& host,
-                      skippy::SessionState& session_state, SessionPosition target,
-                      ChatSampler* sampler = nullptr) noexcept;
-
-[[nodiscard]] std::expected<void, StateFailure>
-borrowed_retire_verify_checkpoint(skippy_session* session, VerifyWindowHostState& host,
-                                  VerifyRetireSpec spec) noexcept;
-
-[[nodiscard]] std::expected<VerifyRollbackCounters, StateFailure>
-borrowed_verify_rollback_counts(const skippy_session* session,
-                                const VerifyWindowHostState& host) noexcept;
-// NOLINTEND(skippy-no-raw-pointer)
-
 [[nodiscard]] std::expected<void, StateFailure>
 settle_verify_before_decode(StagedSession& session, VerifyWindowHostState& host,
                             const skippy::SessionState& session_state) noexcept;

@@ -9,7 +9,7 @@ description: Generated reference for the capability-oriented Skippy C ABI.
 
 This reference is generated from the patched llama.cpp public headers. It documents the native C ABI used by Skippy's Rust FFI layer and staged runtime. The ABI is experimental and versioned for lockstep native/Rust builds.
 
-Current generated surface: **5 headers** and **26 exported functions**.
+Current generated surface: **5 headers** and **77 exported functions**.
 
 ## Quick navigation
 
@@ -27,44 +27,105 @@ Current generated surface: **5 headers** and **26 exported functions**.
   </div>
   <div class="skippy-api-index__groups">
     <section class="skippy-api-index__group">
-      <a class="skippy-api-index__group-title" href="#skippy-header-common-h"><code>common.h</code><span>3 functions</span></a>
+      <a class="skippy-api-index__group-title" href="#skippy-header-llama-stage-h"><code>llama-stage.h</code><span>16 functions</span></a>
       <div class="skippy-api-index__functions">
-        <a href="#skippy-fn-skippy-abi-version"><code>skippy_abi_version</code></a>
-        <a href="#skippy-fn-skippy-abi-features"><code>skippy_abi_features</code></a>
-        <a href="#skippy-fn-skippy-error-free"><code>skippy_error_free</code></a>
+        <a href="#skippy-fn-llama-skippy-abi-version"><code>llama_skippy_abi_version</code></a>
+        <a href="#skippy-fn-llama-skippy-abi-fingerprint"><code>llama_skippy_abi_fingerprint</code></a>
+        <a href="#skippy-fn-llama-stage-graph-config-default"><code>llama_stage_graph_config_default</code></a>
+        <a href="#skippy-fn-llama-model-load-from-file-stage"><code>llama_model_load_from_file_stage</code></a>
+        <a href="#skippy-fn-llama-model-load-from-parts-stage"><code>llama_model_load_from_parts_stage</code></a>
+        <a href="#skippy-fn-llama-init-from-model-stage"><code>llama_init_from_model_stage</code></a>
+        <a href="#skippy-fn-llama-context-get-input-activation-boundary"><code>llama_context_get_input_activation_boundary</code></a>
+        <a href="#skippy-fn-llama-context-get-output-activation-boundary"><code>llama_context_get_output_activation_boundary</code></a>
+        <a href="#skippy-fn-llama-decode-stage"><code>llama_decode_stage</code></a>
+        <a href="#skippy-fn-llama-context-activation-export-count"><code>llama_context_activation_export_count</code></a>
+        <a href="#skippy-fn-llama-context-activation-export-at"><code>llama_context_activation_export_at</code></a>
+        <a href="#skippy-fn-llama-model-n-pos-per-embd"><code>llama_model_n_pos_per_embd</code></a>
+        <a href="#skippy-fn-llama-context-set-external-mtp-capture"><code>llama_context_set_external_mtp_capture</code></a>
+        <a href="#skippy-fn-llama-context-take-external-mtp-embeddings"><code>llama_context_take_external_mtp_embeddings</code></a>
+        <a href="#skippy-fn-llama-context-set-mtp-context"><code>llama_context_set_mtp_context</code></a>
+        <a href="#skippy-fn-llama-context-mtp-context"><code>llama_context_mtp_context</code></a>
       </div>
     </section>
     <section class="skippy-api-index__group">
-      <a class="skippy-api-index__group-title" href="#skippy-header-runtime-h"><code>runtime.h</code><span>21 functions</span></a>
+      <a class="skippy-api-index__group-title" href="#skippy-header-llama-state-h"><code>llama-state.h</code><span>28 functions</span></a>
       <div class="skippy-api-index__functions">
-        <a href="#skippy-fn-skippy-runtime-config-default"><code>skippy_runtime_config_default</code></a>
-        <a href="#skippy-fn-skippy-model-open"><code>skippy_model_open</code></a>
-        <a href="#skippy-fn-skippy-model-open-with-events"><code>skippy_model_open_with_events</code></a>
-        <a href="#skippy-fn-skippy-model-attach-mtp-draft-model"><code>skippy_model_attach_mtp_draft_model</code></a>
-        <a href="#skippy-fn-skippy-model-open-from-parts"><code>skippy_model_open_from_parts</code></a>
-        <a href="#skippy-fn-skippy-model-open-from-parts-with-events"><code>skippy_model_open_from_parts_with_events</code></a>
-        <a href="#skippy-fn-skippy-model-free"><code>skippy_model_free</code></a>
-        <a href="#skippy-fn-skippy-model-llama-model"><code>skippy_model_llama_model</code></a>
-        <a href="#skippy-fn-skippy-model-llama-context"><code>skippy_model_llama_context</code></a>
-        <a href="#skippy-fn-skippy-model-output-activation-boundary"><code>skippy_model_output_activation_boundary</code></a>
-        <a href="#skippy-fn-skippy-model-input-activation-boundary"><code>skippy_model_input_activation_boundary</code></a>
-        <a href="#skippy-fn-skippy-session-create"><code>skippy_session_create</code></a>
-        <a href="#skippy-fn-skippy-session-llama-context"><code>skippy_session_llama_context</code></a>
-        <a href="#skippy-fn-skippy-session-position"><code>skippy_session_position</code></a>
-        <a href="#skippy-fn-skippy-session-sequence-id"><code>skippy_session_sequence_id</code></a>
-        <a href="#skippy-fn-skippy-session-begin-external-decode"><code>skippy_session_begin_external_decode</code></a>
-        <a href="#skippy-fn-skippy-session-end-external-decode"><code>skippy_session_end_external_decode</code></a>
-        <a href="#skippy-fn-skippy-session-set-position"><code>skippy_session_set_position</code></a>
-        <a href="#skippy-fn-skippy-session-restore-token-history"><code>skippy_session_restore_token_history</code></a>
-        <a href="#skippy-fn-skippy-session-reset"><code>skippy_session_reset</code></a>
-        <a href="#skippy-fn-skippy-session-free"><code>skippy_session_free</code></a>
+        <a href="#skippy-fn-llama-context-memory-cache-capabilities"><code>llama_context_memory_cache_capabilities</code></a>
+        <a href="#skippy-fn-llama-context-checkpoint-parts"><code>llama_context_checkpoint_parts</code></a>
+        <a href="#skippy-fn-llama-kv-pool-cells"><code>llama_kv_pool_cells</code></a>
+        <a href="#skippy-fn-llama-memory-used-attention-cells"><code>llama_memory_used_attention_cells</code></a>
+        <a href="#skippy-fn-llama-context-kv-unified"><code>llama_context_kv_unified</code></a>
+        <a href="#skippy-fn-llama-memory-has-attention"><code>llama_memory_has_attention</code></a>
+        <a href="#skippy-fn-llama-memory-has-recurrent"><code>llama_memory_has_recurrent</code></a>
+        <a href="#skippy-fn-llama-attention-seq-cp"><code>llama_attention_seq_cp</code></a>
+        <a href="#skippy-fn-llama-attention-seq-rm"><code>llama_attention_seq_rm</code></a>
+        <a href="#skippy-fn-llama-attention-seq-pos-max"><code>llama_attention_seq_pos_max</code></a>
+        <a href="#skippy-fn-llama-recurrent-seq-pos-max"><code>llama_recurrent_seq_pos_max</code></a>
+        <a href="#skippy-fn-llama-recurrent-seq-get-size"><code>llama_recurrent_seq_get_size</code></a>
+        <a href="#skippy-fn-llama-recurrent-one-cell-size"><code>llama_recurrent_one_cell_size</code></a>
+        <a href="#skippy-fn-llama-context-pinned-host-buft"><code>llama_context_pinned_host_buft</code></a>
+        <a href="#skippy-fn-llama-context-resident-cell-capacity"><code>llama_context_resident_cell_capacity</code></a>
+        <a href="#skippy-fn-llama-recurrent-seq-can-share-cell"><code>llama_recurrent_seq_can_share_cell</code></a>
+        <a href="#skippy-fn-llama-recurrent-seq-cp"><code>llama_recurrent_seq_cp</code></a>
+        <a href="#skippy-fn-llama-recurrent-seq-rm"><code>llama_recurrent_seq_rm</code></a>
+        <a href="#skippy-fn-llama-recurrent-seq-write-exact"><code>llama_recurrent_seq_write_exact</code></a>
+        <a href="#skippy-fn-llama-recurrent-seq-get-data"><code>llama_recurrent_seq_get_data</code></a>
+        <a href="#skippy-fn-llama-recurrent-seq-set-data"><code>llama_recurrent_seq_set_data</code></a>
+        <a href="#skippy-fn-llama-kv-page-export"><code>llama_kv_page_export</code></a>
+        <a href="#skippy-fn-llama-kv-page-import"><code>llama_kv_page_import</code></a>
+        <a href="#skippy-fn-llama-kv-page-import-cachegen-v1"><code>llama_kv_page_import_cachegen_v1</code></a>
+        <a href="#skippy-fn-llama-memory-needs-verify-checkpoint"><code>llama_memory_needs_verify_checkpoint</code></a>
+        <a href="#skippy-fn-llama-verify-window-inplace-capacity"><code>llama_verify_window_inplace_capacity</code></a>
+        <a href="#skippy-fn-llama-recurrent-seq-get-rolled-back-data"><code>llama_recurrent_seq_get_rolled_back_data</code></a>
+        <a href="#skippy-fn-llama-context-apply-kv-memory-config"><code>llama_context_apply_kv_memory_config</code></a>
       </div>
     </section>
     <section class="skippy-api-index__group">
-      <a class="skippy-api-index__group-title" href="#skippy-header-tokenization-h"><code>tokenization.h</code><span>2 functions</span></a>
+      <a class="skippy-api-index__group-title" href="#skippy-header-llama-stage-plan-h"><code>llama-stage-plan.h</code><span>11 functions</span></a>
       <div class="skippy-api-index__functions">
-        <a href="#skippy-fn-skippy-apply-chat-template-json"><code>skippy_apply_chat_template_json</code></a>
-        <a href="#skippy-fn-skippy-parse-chat-response-json"><code>skippy_parse_chat_response_json</code></a>
+        <a href="#skippy-fn-llama-stage-planner-create-v1"><code>llama_stage_planner_create_v1</code></a>
+        <a href="#skippy-fn-llama-stage-planner-free"><code>llama_stage_planner_free</code></a>
+        <a href="#skippy-fn-llama-stage-planner-realize-v1"><code>llama_stage_planner_realize_v1</code></a>
+        <a href="#skippy-fn-llama-stage-plan-free"><code>llama_stage_plan_free</code></a>
+        <a href="#skippy-fn-llama-stage-plan-describe-v1"><code>llama_stage_plan_describe_v1</code></a>
+        <a href="#skippy-fn-llama-stage-plan-profile-at-v1"><code>llama_stage_plan_profile_at_v1</code></a>
+        <a href="#skippy-fn-llama-stage-plan-resident-tensor-at-v1"><code>llama_stage_plan_resident_tensor_at_v1</code></a>
+        <a href="#skippy-fn-llama-stage-plan-value-at-v1"><code>llama_stage_plan_value_at_v1</code></a>
+        <a href="#skippy-fn-llama-stage-plan-state-at-v1"><code>llama_stage_plan_state_at_v1</code></a>
+        <a href="#skippy-fn-llama-stage-plan-string-v1"><code>llama_stage_plan_string_v1</code></a>
+        <a href="#skippy-fn-llama-stage-plan-validate-chain-v1"><code>llama_stage_plan_validate_chain_v1</code></a>
+      </div>
+    </section>
+    <section class="skippy-api-index__group">
+      <a class="skippy-api-index__group-title" href="#skippy-header-llama-receipt-h"><code>llama-receipt.h</code><span>18 functions</span></a>
+      <div class="skippy-api-index__functions">
+        <a href="#skippy-fn-llama-receipt-scratch-new"><code>llama_receipt_scratch_new</code></a>
+        <a href="#skippy-fn-llama-receipt-scratch-free"><code>llama_receipt_scratch_free</code></a>
+        <a href="#skippy-fn-llama-receipt-set-recorder"><code>llama_receipt_set_recorder</code></a>
+        <a href="#skippy-fn-llama-receipt-set-state-observer"><code>llama_receipt_set_state_observer</code></a>
+        <a href="#skippy-fn-llama-receipt-flush-recorder"><code>llama_receipt_flush_recorder</code></a>
+        <a href="#skippy-fn-llama-receipt-arm-state"><code>llama_receipt_arm_state</code></a>
+        <a href="#skippy-fn-llama-receipt-replay"><code>llama_receipt_replay</code></a>
+        <a href="#skippy-fn-llama-receipt-replay-committed"><code>llama_receipt_replay_committed</code></a>
+        <a href="#skippy-fn-llama-receipt-replay-anchored"><code>llama_receipt_replay_anchored</code></a>
+        <a href="#skippy-fn-llama-receipt-seed-replay"><code>llama_receipt_seed_replay</code></a>
+        <a href="#skippy-fn-llama-receipt-seed-state"><code>llama_receipt_seed_state</code></a>
+        <a href="#skippy-fn-llama-receipt-release-scratch"><code>llama_receipt_release_scratch</code></a>
+        <a href="#skippy-fn-llama-receipt-read-rows"><code>llama_receipt_read_rows</code></a>
+        <a href="#skippy-fn-llama-receipt-pin-cells"><code>llama_receipt_pin_cells</code></a>
+        <a href="#skippy-fn-llama-receipt-kv-streams"><code>llama_receipt_kv_streams</code></a>
+        <a href="#skippy-fn-llama-receipt-eval-glue"><code>llama_receipt_eval_glue</code></a>
+        <a href="#skippy-fn-llama-receipt-eval-region"><code>llama_receipt_eval_region</code></a>
+        <a href="#skippy-fn-llama-receipt-eval-entry"><code>llama_receipt_eval_entry</code></a>
+      </div>
+    </section>
+    <section class="skippy-api-index__group">
+      <a class="skippy-api-index__group-title" href="#skippy-header-stage-chat-h"><code>stage-chat.h</code><span>4 functions</span></a>
+      <div class="skippy-api-index__functions">
+        <a href="#skippy-fn-llama-chat-json-templates-init"><code>llama_chat_json_templates_init</code></a>
+        <a href="#skippy-fn-llama-chat-json-templates-free"><code>llama_chat_json_templates_free</code></a>
+        <a href="#skippy-fn-llama-chat-json-apply"><code>llama_chat_json_apply</code></a>
+        <a href="#skippy-fn-llama-chat-json-parse"><code>llama_chat_json_parse</code></a>
       </div>
     </section>
   </div>
@@ -73,328 +134,1030 @@ Current generated surface: **5 headers** and **26 exported functions**.
 <a id="skippy-include-map"></a>
 ## Include map
 
-Include the umbrella header for the complete surface:
-
-```cpp
-#include <skippy.h>
-```
-
-Capability consumers can include a narrower header:
+Include the native extension headers directly for each capability:
 
 | Header | Used for |
 |---|---|
-| `include/skippy.h` | Umbrella include for the capability-oriented Skippy C API. Include a narrower header when a consumer only needs one capability. This file exists for consumers that want the complete staged-runtime surface. |
-| `include/skippy/activation.h` | Describes activation-frame payloads exchanged between stages. The descriptor carries a typed directory for every tensor crossing a stage frontier. Parts are matched by planner identity rather than model family. |
-| `include/skippy/common.h` | ABI versioning, feature discovery, status codes, and errors. Every other public Skippy header depends on this capability boundary. The ABI is intentionally C-compatible so Rust and other native callers do not depend on private llama.cpp C++ layouts. |
-| `include/skippy/runtime.h` | Model loading, session lifecycle, and llama.cpp context access. |
-| `include/skippy/tokenization.h` | Token, detokenization, chat-template, and chat-response helpers. |
+| `include/llama-stage.h` | Staged model/context loading, ABI versioning, activation boundaries, stage decode, and external MTP hooks. |
+| `include/llama-state.h` | Context memory capabilities, KV-page export/import, and sequence state hooks. |
+| `include/llama-stage-plan.h` | Metadata-only construction and inspection of guarded stage plans. |
+| `include/llama-receipt.h` | Recording and replay for verifiable inference receipts. A receipt commits, for every layer a stage runs, to the residual stream entering the layer and to the values entering and leaving its token-mixing regions (attention, recurrent state updates), with KV-cache rows as stored. Which ops mix tokens is decided per ggml op from the built graph; a graph with an op outside that table, or one that breaks a receipt guard, is reported as unreceiptable with the reason. While serving, the recorder reports each ubatch: its geometry (tokens, sequences, positions, output rows, KV cells, n_kv), the stage input rows, and the committed tensors of every layer. It also reports every KV-cache operation that changes which cells a sequence holds. To open a challenge, the caller replays the recorded ubatches of one sequence in a scratch context of the same model. Other sequences' columns are replaced by dummy columns at the recorded cells, and the recorded cells and n_kv are forced, so the challenged sequence computes bit for bit what it computed while serving. The replay also reports the inputs and outputs of every weight matmul of the challenged layer. An auditor checks the glue between those values by evaluating the layer itself: llama_receipt_eval_glue() computes one layer on opened values, with every weight matmul and token-mixing output replaced by the opened value. |
+| `common/stage-chat.h` | JSON chat-template application and chat-response parsing C ABI. |
 
 <a id="skippy-abi-conventions"></a>
 ## ABI conventions
 
-- All exported functions use the `skippy_` prefix and return `skippy_status`, except direct discovery values and `void` cleanup functions.
-- Handles are opaque C structs. Successful creators transfer ownership to the caller; the matching `*_free` function releases them.
-- Buffer-writing functions use caller-provided pointers and capacities, returning the required size through an output parameter and `SKIPPY_STATUS_BUFFER_TOO_SMALL` when needed.
-- Errors returned through `struct skippy_error ** out_error` are owned by the caller and must be released with `skippy_error_free`.
-- Check `skippy_abi_version()` and `skippy_abi_features()` before using optional capabilities.
+- All exported extension functions use upstream-prefixed C11/C++17 entry points (`llama_*` / `LLAMA_*`) and return explicit status codes or caller-sized error buffers (`char * err_buf, size_t err_cap`).
+- Handles created by `llama_*` / `llama_stage_plan*` / `llama_receipt*` / `llama_chat_json_templates_init` are freed through their matching upstream `*_free` function.
+- Caller-allocated buffer APIs write required byte counts via output parameters and report `LLAMA_*_BUFFER_TOO_SMALL` when a larger buffer is needed.
+- Dynamic native loaders verify both `llama_skippy_abi_version()` and `llama_skippy_abi_fingerprint()` before binding runtime symbols.
 
 <a id="skippy-exported-functions"></a>
 ## Exported functions
 
-<a id="skippy-header-common-h"></a>
-### `common.h`
+<a id="skippy-header-llama-stage-h"></a>
+### `llama-stage.h`
 
-<a id="skippy-fn-skippy-abi-version"></a>
-#### `skippy_abi_version`
-
-Returns the native Skippy ABI version exported by this runtime.
+<a id="skippy-fn-llama-skippy-abi-version"></a>
+#### `llama_skippy_abi_version`
 
 ```cpp
-LLAMA_API struct skippy_abi_version skippy_abi_version(
+LLAMA_API struct llama_skippy_abi_version llama_skippy_abi_version(
         void);
 ```
 
-<a id="skippy-fn-skippy-abi-features"></a>
-#### `skippy_abi_features`
-
-Returns the bitmask of optional capabilities compiled into the runtime.
+<a id="skippy-fn-llama-skippy-abi-fingerprint"></a>
+#### `llama_skippy_abi_fingerprint`
 
 ```cpp
-LLAMA_API uint64_t skippy_abi_features(
+LLAMA_API uint64_t llama_skippy_abi_fingerprint(
         void);
 ```
 
-<a id="skippy-fn-skippy-error-free"></a>
-#### `skippy_error_free`
-
-Releases an error returned through an `out_error` parameter.
+<a id="skippy-fn-llama-stage-graph-config-default"></a>
+#### `llama_stage_graph_config_default`
 
 ```cpp
-LLAMA_API void skippy_error_free(
-        struct skippy_error * error);
+LLAMA_API struct llama_stage_graph_config llama_stage_graph_config_default(
+        void);
+```
+
+<a id="skippy-fn-llama-model-load-from-file-stage"></a>
+#### `llama_model_load_from_file_stage`
+
+```cpp
+LLAMA_API struct llama_model * llama_model_load_from_file_stage(
+         const char * path,
+        struct llama_model_params params,
+        int32_t layer_start,
+        int32_t layer_end,
+        const char * const * resident_tensors,
+        size_t n_resident,
+        int32_t host_expert_start,
+        int32_t host_expert_end,
+        char * err_buf,
+        size_t err_cap);
+```
+
+<a id="skippy-fn-llama-model-load-from-parts-stage"></a>
+#### `llama_model_load_from_parts_stage`
+
+```cpp
+LLAMA_API struct llama_model * llama_model_load_from_parts_stage(
+         const char * const * paths,
+        size_t n_paths,
+        struct llama_model_params params,
+        int32_t layer_start,
+        int32_t layer_end,
+        const char * const * resident_tensors,
+        size_t n_resident,
+        int32_t host_expert_start,
+        int32_t host_expert_end,
+        char * err_buf,
+        size_t err_cap);
+```
+
+<a id="skippy-fn-llama-init-from-model-stage"></a>
+#### `llama_init_from_model_stage`
+
+```cpp
+LLAMA_API struct llama_context * llama_init_from_model_stage(
+         struct llama_model * model,
+        struct llama_context_params params,
+        const struct llama_stage_graph_config * stage_cfg,
+        char * err_buf,
+        size_t err_cap);
+```
+
+<a id="skippy-fn-llama-context-get-input-activation-boundary"></a>
+#### `llama_context_get_input_activation_boundary`
+
+```cpp
+LLAMA_API bool llama_context_get_input_activation_boundary(
+         const struct llama_context * ctx,
+        struct llama_activation_boundary_desc * out_desc);
+```
+
+<a id="skippy-fn-llama-context-get-output-activation-boundary"></a>
+#### `llama_context_get_output_activation_boundary`
+
+```cpp
+LLAMA_API bool llama_context_get_output_activation_boundary(
+         const struct llama_context * ctx,
+        struct llama_activation_boundary_desc * out_desc);
+```
+
+<a id="skippy-fn-llama-decode-stage"></a>
+#### `llama_decode_stage`
+
+```cpp
+LLAMA_API int32_t llama_decode_stage(
+         struct llama_context * ctx,
+        struct llama_batch batch,
+        const struct llama_activation_frame_desc * input_frame,
+        const void * input_payload,
+        const llama_token * mtp_tokens,
+        size_t n_mtp_tokens,
+        const float * mtp_embeddings,
+        uint32_t mtp_n_embd,
+        llama_pos mtp_pos_start,
+        int32_t glm_dsa_phase_hint);
+```
+
+<a id="skippy-fn-llama-context-activation-export-count"></a>
+#### `llama_context_activation_export_count`
+
+```cpp
+LLAMA_API size_t llama_context_activation_export_count(
+         const struct llama_context * ctx);
+```
+
+<a id="skippy-fn-llama-context-activation-export-at"></a>
+#### `llama_context_activation_export_at`
+
+```cpp
+LLAMA_API bool llama_context_activation_export_at(
+         const struct llama_context * ctx,
+        size_t index,
+        struct llama_activation_part_desc * out_part,
+        const struct ggml_tensor ** out_tensor);
+```
+
+<a id="skippy-fn-llama-model-n-pos-per-embd"></a>
+#### `llama_model_n_pos_per_embd`
+
+```cpp
+LLAMA_API int32_t llama_model_n_pos_per_embd(
+         const struct llama_model * model);
+```
+
+<a id="skippy-fn-llama-context-set-external-mtp-capture"></a>
+#### `llama_context_set_external_mtp_capture`
+
+```cpp
+LLAMA_API void llama_context_set_external_mtp_capture(
+         struct llama_context * ctx,
+        bool enable);
+```
+
+<a id="skippy-fn-llama-context-take-external-mtp-embeddings"></a>
+#### `llama_context_take_external_mtp_embeddings`
+
+```cpp
+LLAMA_API bool llama_context_take_external_mtp_embeddings(
+         struct llama_context * ctx,
+        const float ** out_data,
+        size_t * out_floats);
+```
+
+<a id="skippy-fn-llama-context-set-mtp-context"></a>
+#### `llama_context_set_mtp_context`
+
+```cpp
+LLAMA_API void llama_context_set_mtp_context(
+         struct llama_context * ctx,
+        struct llama_context * mtp_ctx);
+```
+
+<a id="skippy-fn-llama-context-mtp-context"></a>
+#### `llama_context_mtp_context`
+
+```cpp
+LLAMA_API struct llama_context * llama_context_mtp_context(
+         const struct llama_context * ctx);
 ```
 
 <a class="skippy-api-backlink" href="#skippy-function-index">↩ Back to function index</a>
 
-<a id="skippy-header-runtime-h"></a>
-### `runtime.h`
+<a id="skippy-header-llama-state-h"></a>
+### `llama-state.h`
 
-<a id="skippy-fn-skippy-runtime-config-default"></a>
-#### `skippy_runtime_config_default`
+<a id="skippy-fn-llama-context-memory-cache-capabilities"></a>
+#### `llama_context_memory_cache_capabilities`
 
-Returns a C-safe runtime configuration with derived-default controls set to auto and recurrent rollback depth explicitly set to 2. Set recurrent_rollback_tokens to 0 when no speculative rollback snapshots are wanted.
+Returns complete cache representations admitted by the built graph and loaded memory.
 
 ```cpp
-LLAMA_API struct skippy_runtime_config skippy_runtime_config_default(
-        void);
+LLAMA_API uint32_t llama_context_memory_cache_capabilities(
+        const struct llama_context * ctx);
 ```
 
-<a id="skippy-fn-skippy-model-open"></a>
-#### `skippy_model_open`
+<a id="skippy-fn-llama-context-checkpoint-parts"></a>
+#### `llama_context_checkpoint_parts`
 
-Opens a direct GGUF, runtime slice, layer package, or artifact slice.
+Returns the `llama_checkpoint_part` bits a checkpoint of this context carries.
 
 ```cpp
-LLAMA_API enum skippy_status skippy_model_open(
-         const char * path,
-        const struct skippy_runtime_config * config,
-        struct skippy_model ** out_model,
-        struct skippy_error ** out_error);
+LLAMA_API uint32_t llama_context_checkpoint_parts(
+        const struct llama_context * ctx);
 ```
 
-<a id="skippy-fn-skippy-model-open-with-events"></a>
-#### `skippy_model_open_with_events`
+<a id="skippy-fn-llama-kv-pool-cells"></a>
+#### `llama_kv_pool_cells`
 
-Opens a model and reports operation-scoped lifecycle events.
+Cells in the context's KV pool, or 0 when `ctx` is null.
 
 ```cpp
-LLAMA_API enum skippy_status skippy_model_open_with_events(
-         const char * path,
-        const struct skippy_runtime_config * config,
-        const struct skippy_runtime_event_reporter_v1 * reporter,
-        struct skippy_model ** out_model,
-        struct skippy_error ** out_error);
+LLAMA_API uint32_t llama_kv_pool_cells(
+        const struct llama_context * ctx);
 ```
 
-<a id="skippy-fn-skippy-model-attach-mtp-draft-model"></a>
-#### `skippy_model_attach_mtp_draft_model`
+<a id="skippy-fn-llama-memory-used-attention-cells"></a>
+#### `llama_memory_used_attention_cells`
 
-Attaches a native MTP draft model to an opened target model.
+Reports physically occupied attention cells in the context's KV cache.
 
 ```cpp
-LLAMA_API enum skippy_status skippy_model_attach_mtp_draft_model(
-         struct skippy_model * target_model,
-        const char * path,
-        const struct skippy_runtime_config * config,
-        struct skippy_error ** out_error);
+LLAMA_API bool llama_memory_used_attention_cells(
+         const struct llama_context * ctx,
+        uint64_t * out_cells);
 ```
 
-<a id="skippy-fn-skippy-model-open-from-parts"></a>
-#### `skippy_model_open_from_parts`
+<a id="skippy-fn-llama-context-kv-unified"></a>
+#### `llama_context_kv_unified`
 
-Opens an ordered set of GGUF package parts as one model.
+Returns true when `ctx` uses unified KV memory across sequences.
 
 ```cpp
-LLAMA_API enum skippy_status skippy_model_open_from_parts(
-         const char * const * paths,
-        size_t path_count,
-        const struct skippy_runtime_config * config,
-        struct skippy_model ** out_model,
-        struct skippy_error ** out_error);
+LLAMA_API bool llama_context_kv_unified(
+        const struct llama_context * ctx);
 ```
 
-<a id="skippy-fn-skippy-model-open-from-parts-with-events"></a>
-#### `skippy_model_open_from_parts_with_events`
+<a id="skippy-fn-llama-memory-has-attention"></a>
+#### `llama_memory_has_attention`
 
-Opens ordered GGUF parts and reports lifecycle events.
+Returns true when the context's memory holds attention cache rows.
 
 ```cpp
-LLAMA_API enum skippy_status skippy_model_open_from_parts_with_events(
-         const char * const * paths,
-        size_t path_count,
-        const struct skippy_runtime_config * config,
-        const struct skippy_runtime_event_reporter_v1 * reporter,
-        struct skippy_model ** out_model,
-        struct skippy_error ** out_error);
+LLAMA_API bool llama_memory_has_attention(
+        const struct llama_context * ctx);
 ```
 
-<a id="skippy-fn-skippy-model-free"></a>
-#### `skippy_model_free`
+<a id="skippy-fn-llama-memory-has-recurrent"></a>
+#### `llama_memory_has_recurrent`
 
-Releases an opened model handle.
+Returns true when the context's memory includes a recurrent state adapter.
 
 ```cpp
-LLAMA_API enum skippy_status skippy_model_free(
-         struct skippy_model * model,
-        struct skippy_error ** out_error);
+LLAMA_API bool llama_memory_has_recurrent(
+        const struct llama_context * ctx);
 ```
 
-<a id="skippy-fn-skippy-model-llama-model"></a>
-#### `skippy_model_llama_model`
+<a id="skippy-fn-llama-attention-seq-cp"></a>
+#### `llama_attention_seq_cp`
 
-Returns the underlying llama.cpp model for native read-only integrations.
+Copies attention rows from `src_seq_id` to `dst_seq_id` for positions `[p0, p1)`.
 
 ```cpp
-LLAMA_API const struct llama_model * skippy_model_llama_model(
-         const struct skippy_model * model);
+LLAMA_API enum llama_state_status llama_attention_seq_cp(
+         struct llama_context * ctx,
+        llama_seq_id src_seq_id,
+        llama_seq_id dst_seq_id,
+        llama_pos p0,
+        llama_pos p1,
+        char * err_buf,
+        size_t err_cap);
 ```
 
-<a id="skippy-fn-skippy-model-llama-context"></a>
-#### `skippy_model_llama_context`
+<a id="skippy-fn-llama-attention-seq-rm"></a>
+#### `llama_attention_seq_rm`
 
-Returns the underlying llama.cpp context for native integrations.
+Removes attention rows for `seq_id` in `[p0, p1)`; returns false if cells could not be removed.
 
 ```cpp
-LLAMA_API struct llama_context * skippy_model_llama_context(
-         struct skippy_model * model);
+LLAMA_API bool llama_attention_seq_rm(
+         struct llama_context * ctx,
+        llama_seq_id seq_id,
+        llama_pos p0,
+        llama_pos p1);
 ```
 
-<a id="skippy-fn-skippy-model-output-activation-boundary"></a>
-#### `skippy_model_output_activation_boundary`
+<a id="skippy-fn-llama-attention-seq-pos-max"></a>
+#### `llama_attention_seq_pos_max`
 
-Reads the configured stage graph's observed output boundary descriptor.
+Returns the maximum position in the attention cache for `seq_id`, or -1 if absent.
 
 ```cpp
-LLAMA_API bool skippy_model_output_activation_boundary(
-         const struct skippy_model * model,
-        struct skippy_activation_boundary_desc * out_desc);
+LLAMA_API llama_pos llama_attention_seq_pos_max(
+         const struct llama_context * ctx,
+        llama_seq_id seq_id);
 ```
 
-<a id="skippy-fn-skippy-model-input-activation-boundary"></a>
-#### `skippy_model_input_activation_boundary`
+<a id="skippy-fn-llama-recurrent-seq-pos-max"></a>
+#### `llama_recurrent_seq_pos_max`
 
-Reads the configured stage graph's observed input boundary descriptor.
+Returns the maximum position in the recurrent cache for `seq_id`, or -1 if absent.
 
 ```cpp
-LLAMA_API bool skippy_model_input_activation_boundary(
-         const struct skippy_model * model,
-        struct skippy_activation_boundary_desc * out_desc);
+LLAMA_API llama_pos llama_recurrent_seq_pos_max(
+         const struct llama_context * ctx,
+        llama_seq_id seq_id);
 ```
 
-<a id="skippy-fn-skippy-session-create"></a>
-#### `skippy_session_create`
+<a id="skippy-fn-llama-recurrent-seq-get-size"></a>
+#### `llama_recurrent_seq_get_size`
 
-Creates a fresh inference session for an opened model.
+Returns the exact byte size of `seq_id`'s recurrent state, or 0 if unavailable/empty.
 
 ```cpp
-LLAMA_API enum skippy_status skippy_session_create(
-         struct skippy_model * model,
-        struct skippy_session ** out_session,
-        struct skippy_error ** out_error);
+LLAMA_API size_t llama_recurrent_seq_get_size(
+         struct llama_context * ctx,
+        llama_seq_id seq_id);
 ```
 
-<a id="skippy-fn-skippy-session-llama-context"></a>
-#### `skippy_session_llama_context`
+<a id="skippy-fn-llama-recurrent-one-cell-size"></a>
+#### `llama_recurrent_one_cell_size`
 
-Returns the underlying llama.cpp context for native integrations.
+Returns the fixed byte size of one recurrent state cell, known before any sequence decodes.
 
 ```cpp
-LLAMA_API struct llama_context * skippy_session_llama_context(
-         struct skippy_session * session);
+LLAMA_API size_t llama_recurrent_one_cell_size(
+        const struct llama_context * ctx);
 ```
 
-<a id="skippy-fn-skippy-session-position"></a>
-#### `skippy_session_position`
+<a id="skippy-fn-llama-context-pinned-host-buft"></a>
+#### `llama_context_pinned_host_buft`
 
-Returns the session's current token position.
+Returns the CUDA page-locked host buffer type matching recurrent tensor storage, or null otherwise.
 
 ```cpp
-LLAMA_API int32_t skippy_session_position(
-         const struct skippy_session * session);
+LLAMA_API ggml_backend_buffer_type_t llama_context_pinned_host_buft(
+        const struct llama_context * ctx);
 ```
 
-<a id="skippy-fn-skippy-session-sequence-id"></a>
-#### `skippy_session_sequence_id`
+<a id="skippy-fn-llama-context-resident-cell-capacity"></a>
+#### `llama_context_resident_cell_capacity`
 
-Returns the llama.cpp sequence ID claimed by the session.
+Returns the extra recurrent cell count reserved beyond execution lanes for resident sharing.
 
 ```cpp
-LLAMA_API int32_t skippy_session_sequence_id(
-         const struct skippy_session * session);
+LLAMA_API uint32_t llama_context_resident_cell_capacity(
+        const struct llama_context * ctx);
 ```
 
-<a id="skippy-fn-skippy-session-begin-external-decode"></a>
-#### `skippy_session_begin_external_decode`
+<a id="skippy-fn-llama-recurrent-seq-can-share-cell"></a>
+#### `llama_recurrent_seq_can_share_cell`
 
-Begins a caller-managed external decode section.
+Returns true when `src_seq_id` holds a single whole recurrent cell shareable with `dst_seq_id`.
 
 ```cpp
-LLAMA_API enum skippy_status skippy_session_begin_external_decode(
-         struct skippy_session * session,
-        struct skippy_error ** out_error);
+LLAMA_API bool llama_recurrent_seq_can_share_cell(
+         const struct llama_context * ctx,
+        llama_seq_id src_seq_id,
+        llama_seq_id dst_seq_id);
 ```
 
-<a id="skippy-fn-skippy-session-end-external-decode"></a>
-#### `skippy_session_end_external_decode`
+<a id="skippy-fn-llama-recurrent-seq-cp"></a>
+#### `llama_recurrent_seq_cp`
 
-Ends a caller-managed external decode section.
+Shares `src_seq_id`'s recurrent cell with `dst_seq_id`.
 
 ```cpp
-LLAMA_API enum skippy_status skippy_session_end_external_decode(
-         struct skippy_session * session,
-        struct skippy_error ** out_error);
+LLAMA_API enum llama_state_status llama_recurrent_seq_cp(
+         struct llama_context * ctx,
+        llama_seq_id src_seq_id,
+        llama_seq_id dst_seq_id,
+        char * err_buf,
+        size_t err_cap);
 ```
 
-<a id="skippy-fn-skippy-session-set-position"></a>
-#### `skippy_session_set_position`
+<a id="skippy-fn-llama-recurrent-seq-rm"></a>
+#### `llama_recurrent_seq_rm`
 
-Sets the session token position used by the next execution call.
+Removes recurrent state for `seq_id` in `[p0, p1)`.
 
 ```cpp
-LLAMA_API enum skippy_status skippy_session_set_position(
-         struct skippy_session * session,
-        int32_t n_past,
-        struct skippy_error ** out_error);
+LLAMA_API bool llama_recurrent_seq_rm(
+         struct llama_context * ctx,
+        llama_seq_id seq_id,
+        llama_pos p0,
+        llama_pos p1);
 ```
 
-<a id="skippy-fn-skippy-session-restore-token-history"></a>
-#### `skippy_session_restore_token_history`
+<a id="skippy-fn-llama-recurrent-seq-write-exact"></a>
+#### `llama_recurrent_seq_write_exact`
 
-Restores token history after importing cached model state. The count must equal the imported session position and the IDs must describe that prefix. Call before suffix prefill or sampling. Rebuilds sampler/grammar history while retaining the current request's chat sampling configuration.
+Exports `seq_id`'s single-cell recurrent state directly into `output` (exact `llama_recurrent_one_cell_size` bytes).
 
 ```cpp
-LLAMA_API enum skippy_status skippy_session_restore_token_history(
-         struct skippy_session * session,
-        const llama_token * token_ids,
-        size_t token_count,
-        struct skippy_error ** out_error);
+LLAMA_API enum llama_state_status llama_recurrent_seq_write_exact(
+         struct llama_context * ctx,
+        llama_seq_id seq_id,
+        void * output,
+        size_t output_bytes,
+        char * err_buf,
+        size_t err_cap);
 ```
 
-<a id="skippy-fn-skippy-session-reset"></a>
-#### `skippy_session_reset`
+<a id="skippy-fn-llama-recurrent-seq-get-data"></a>
+#### `llama_recurrent_seq_get_data`
 
-Clears session state so the session can be reused.
+Exports `seq_id`'s recurrent state alone, without attention cells.
 
 ```cpp
-LLAMA_API enum skippy_status skippy_session_reset(
-         struct skippy_session * session,
-        struct skippy_error ** out_error);
+LLAMA_API enum llama_state_status llama_recurrent_seq_get_data(
+         struct llama_context * ctx,
+        llama_seq_id seq_id,
+        void * output,
+        size_t output_capacity,
+        size_t * out_bytes,
+        char * err_buf,
+        size_t err_cap);
 ```
 
-<a id="skippy-fn-skippy-session-free"></a>
-#### `skippy_session_free`
+<a id="skippy-fn-llama-recurrent-seq-set-data"></a>
+#### `llama_recurrent_seq_set_data`
 
-Releases an inference session handle.
+Imports recurrent state into `dest_seq_id` after any attention cells it continues from.
 
 ```cpp
-LLAMA_API enum skippy_status skippy_session_free(
-         struct skippy_session * session,
-        struct skippy_error ** out_error);
+LLAMA_API enum llama_state_status llama_recurrent_seq_set_data(
+         struct llama_context * ctx,
+        llama_seq_id dest_seq_id,
+        const void * input,
+        size_t input_bytes,
+        char * err_buf,
+        size_t err_cap);
+```
+
+<a id="skippy-fn-llama-kv-page-export"></a>
+#### `llama_kv_page_export`
+
+Exports a token/layer KV page for `seq_id` with an explicit layout descriptor.
+
+```cpp
+LLAMA_API enum llama_state_status llama_kv_page_export(
+         struct llama_context * ctx,
+        llama_seq_id seq_id,
+        int32_t layer_start,
+        int32_t layer_end,
+        uint64_t token_start,
+        uint64_t token_count,
+        struct llama_kv_page_desc * out_desc,
+        void * output,
+        size_t output_capacity,
+        size_t * out_bytes,
+        char * err_buf,
+        size_t err_cap);
+```
+
+<a id="skippy-fn-llama-kv-page-import"></a>
+#### `llama_kv_page_import`
+
+Imports a described KV page into `seq_id`. Composite pages require a fresh sequence.
+
+```cpp
+LLAMA_API enum llama_state_status llama_kv_page_import(
+         struct llama_context * ctx,
+        llama_seq_id seq_id,
+        const struct llama_kv_page_desc * desc,
+        const void * input,
+        size_t input_bytes,
+        char * err_buf,
+        size_t err_cap);
+```
+
+<a id="skippy-fn-llama-kv-page-import-cachegen-v1"></a>
+#### `llama_kv_page_import_cachegen_v1`
+
+Imports validated CacheGen records directly into resident KV storage for `seq_id`.
+
+```cpp
+LLAMA_API enum llama_state_status llama_kv_page_import_cachegen_v1(
+         struct llama_context * ctx,
+        llama_seq_id seq_id,
+        const struct llama_kv_page_desc * desc,
+        const struct llama_cachegen_record_v1 * records,
+        size_t record_count,
+        char * err_buf,
+        size_t err_cap);
+```
+
+<a id="skippy-fn-llama-memory-needs-verify-checkpoint"></a>
+#### `llama_memory_needs_verify_checkpoint`
+
+Returns whether the context's memory requires verify-window checkpoints or snapshots.
+
+```cpp
+LLAMA_API bool llama_memory_needs_verify_checkpoint(
+         const struct llama_context * ctx);
+```
+
+<a id="skippy-fn-llama-verify-window-inplace-capacity"></a>
+#### `llama_verify_window_inplace_capacity`
+
+Returns the maximum verify window length the context can roll back in place (0 if unsupported).
+
+```cpp
+LLAMA_API uint32_t llama_verify_window_inplace_capacity(
+         const struct llama_context * ctx);
+```
+
+<a id="skippy-fn-llama-recurrent-seq-get-rolled-back-data"></a>
+#### `llama_recurrent_seq_get_rolled_back_data`
+
+Serializes a recurrent sequence's state after rolling back `rollback_tokens` in place at `snapshot_pos`.
+
+```cpp
+LLAMA_API enum llama_state_status llama_recurrent_seq_get_rolled_back_data(
+         struct llama_context * ctx,
+        llama_seq_id seq_id,
+        uint32_t rollback_tokens,
+        llama_pos snapshot_pos,
+        void * output,
+        size_t output_capacity,
+        size_t * out_bytes,
+        char * err_buf,
+        size_t err_cap);
+```
+
+<a id="skippy-fn-llama-context-apply-kv-memory-config"></a>
+#### `llama_context_apply_kv_memory_config`
+
+Applies KV cache lazy-clear and page-release policy to every attention cache owned by `ctx`.
+
+```cpp
+LLAMA_API void llama_context_apply_kv_memory_config(
+         struct llama_context * ctx,
+        const struct llama_kv_memory_config * config);
 ```
 
 <a class="skippy-api-backlink" href="#skippy-function-index">↩ Back to function index</a>
 
-<a id="skippy-header-tokenization-h"></a>
-### `tokenization.h`
+<a id="skippy-header-llama-stage-plan-h"></a>
+### `llama-stage-plan.h`
 
-<a id="skippy-fn-skippy-apply-chat-template-json"></a>
-#### `skippy_apply_chat_template_json`
+<a id="skippy-fn-llama-stage-planner-create-v1"></a>
+#### `llama_stage_planner_create_v1`
 
-Renders OpenAI-style JSON messages through the model chat template.
+Creates a planner from explicit ordered shards and exact package bindings. All pointed-to inputs are borrowed only for this synchronous call. On success `out_planner` owns an independent metadata-only model. On failure it is set to null and no partial planner is returned.
 
 ```cpp
-SKIPPY_COMMON_API enum skippy_status skippy_apply_chat_template_json(
-         struct skippy_model * model,
+LLAMA_API enum llama_stage_plan_status llama_stage_planner_create_v1(
+         const struct llama_stage_planner_config_v1 * config,
+        struct llama_stage_planner ** out_planner,
+        char * err_buf,
+        size_t err_cap);
+```
+
+<a id="skippy-fn-llama-stage-planner-free"></a>
+#### `llama_stage_planner_free`
+
+Releases a metadata-only stage planner.
+
+```cpp
+LLAMA_API void llama_stage_planner_free(
+        struct llama_stage_planner * planner);
+```
+
+<a id="skippy-fn-llama-stage-planner-realize-v1"></a>
+#### `llama_stage_planner_realize_v1`
+
+Realizes one guarded layer range across every configured profile. The returned immutable plan remains valid independently of the planner and must be released with `llama_stage_plan_free`. On failure `out_plan` is set to null.
+
+```cpp
+LLAMA_API enum llama_stage_plan_status llama_stage_planner_realize_v1(
+         const struct llama_stage_planner * planner,
+        int32_t layer_start,
+        int32_t layer_end,
+        struct llama_stage_plan ** out_plan,
+        char * err_buf,
+        size_t err_cap);
+```
+
+<a id="skippy-fn-llama-stage-plan-free"></a>
+#### `llama_stage_plan_free`
+
+Releases an immutable realized stage plan.
+
+```cpp
+LLAMA_API void llama_stage_plan_free(
+        struct llama_stage_plan * plan);
+```
+
+<a id="skippy-fn-llama-stage-plan-describe-v1"></a>
+#### `llama_stage_plan_describe_v1`
+
+Copies the root descriptor for a realized plan.
+
+```cpp
+LLAMA_API enum llama_stage_plan_status llama_stage_plan_describe_v1(
+         const struct llama_stage_plan * plan,
+        struct llama_stage_plan_desc_v1 * out_desc,
+        char * err_buf,
+        size_t err_cap);
+```
+
+<a id="skippy-fn-llama-stage-plan-profile-at-v1"></a>
+#### `llama_stage_plan_profile_at_v1`
+
+Copies one profile descriptor by deterministic profile index.
+
+```cpp
+LLAMA_API enum llama_stage_plan_status llama_stage_plan_profile_at_v1(
+         const struct llama_stage_plan * plan,
+        size_t index,
+        struct llama_stage_plan_profile_desc_v1 * out_desc,
+        char * err_buf,
+        size_t err_cap);
+```
+
+<a id="skippy-fn-llama-stage-plan-resident-tensor-at-v1"></a>
+#### `llama_stage_plan_resident_tensor_at_v1`
+
+Copies one resident package tensor identity by sorted index.
+
+```cpp
+LLAMA_API enum llama_stage_plan_status llama_stage_plan_resident_tensor_at_v1(
+         const struct llama_stage_plan * plan,
+        size_t index,
+        struct llama_stage_plan_value_desc_v1 * out_desc,
+        char * err_buf,
+        size_t err_cap);
+```
+
+<a id="skippy-fn-llama-stage-plan-value-at-v1"></a>
+#### `llama_stage_plan_value_at_v1`
+
+Copies one activation-frontier or request-input identity.
+
+```cpp
+LLAMA_API enum llama_stage_plan_status llama_stage_plan_value_at_v1(
+         const struct llama_stage_plan * plan,
+        size_t profile_index,
+        enum llama_stage_plan_value_kind kind,
+        size_t index,
+        struct llama_stage_plan_value_desc_v1 * out_desc,
+        char * err_buf,
+        size_t err_cap);
+```
+
+<a id="skippy-fn-llama-stage-plan-state-at-v1"></a>
+#### `llama_stage_plan_state_at_v1`
+
+Copies one persistent-state effect by profile and deterministic index.
+
+```cpp
+LLAMA_API enum llama_stage_plan_status llama_stage_plan_state_at_v1(
+         const struct llama_stage_plan * plan,
+        size_t profile_index,
+        size_t index,
+        struct llama_stage_plan_state_desc_v1 * out_desc,
+        char * err_buf,
+        size_t err_cap);
+```
+
+<a id="skippy-fn-llama-stage-plan-string-v1"></a>
+#### `llama_stage_plan_string_v1`
+
+Resolves a plan-owned string reference. On success `out_data` points into immutable plan storage and remains valid until the plan is freed. The bytes are not NUL-terminated; `out_length` receives their exact length.
+
+```cpp
+LLAMA_API enum llama_stage_plan_status llama_stage_plan_string_v1(
+         const struct llama_stage_plan * plan,
+        struct llama_stage_plan_string_ref_v1 reference,
+        const char ** out_data,
+        size_t * out_length,
+        char * err_buf,
+        size_t err_cap);
+```
+
+<a id="skippy-fn-llama-stage-plan-validate-chain-v1"></a>
+#### `llama_stage_plan_validate_chain_v1`
+
+Validates that realized plans form one complete compatible chain.
+
+```cpp
+LLAMA_API enum llama_stage_plan_status llama_stage_plan_validate_chain_v1(
+         const struct llama_stage_plan * const * plans,
+        size_t plan_count,
+        char * err_buf,
+        size_t err_cap);
+```
+
+<a class="skippy-api-backlink" href="#skippy-function-index">↩ Back to function index</a>
+
+<a id="skippy-header-llama-receipt-h"></a>
+### `llama-receipt.h`
+
+<a id="skippy-fn-llama-receipt-scratch-new"></a>
+#### `llama_receipt_scratch_new`
+
+Allocates an empty scratch handle for receipt replays and glue evaluations.
+
+```cpp
+LLAMA_API struct llama_receipt_scratch * llama_receipt_scratch_new(
+        void);
+```
+
+<a id="skippy-fn-llama-receipt-scratch-free"></a>
+#### `llama_receipt_scratch_free`
+
+Frees a scratch handle and any contexts held inside it.
+
+```cpp
+LLAMA_API void llama_receipt_scratch_free(
+        struct llama_receipt_scratch * scratch);
+```
+
+<a id="skippy-fn-llama-receipt-set-recorder"></a>
+#### `llama_receipt_set_recorder`
+
+Installs or, with both callbacks NULL, removes the receipt recorder. The memory callback runs on the thread that changes the KV cache. On a device that copies asynchronously, a ubatch's values reach the host while later ubatches compute, and the ubatch is reported late: on the decoding thread two ubatches later, before the next memory event, or on the thread that calls llama_receipt_flush_recorder(). Otherwise each ubatch is reported on the decoding thread as soon as it is computed. Reports always arrive in the order the ubatches and memory events happened. The recorder marks the committed tensors as graph outputs, which keeps them alive and may disable some kernel fusions; replay marks the same tensors. The stage needs a plain KV cache, unified or with a stream per sequence (llama_receipt_kv_streams()), and flash attention, so V rows are stored untransposed. The caller keeps `ctx` idle during the call: nothing decodes on it, changes its KV cache, or flushes the recorder, on any thread. The decoding thread reads the recorder and the memory callback without a lock, so installing, replacing or removing them under it is a data race. `user_data` must stay valid until the call that removes or replaces the recorder returns. A context with a receipt capture (the stage context once a recorder is installed, and the contexts that replay and evaluate receipts) uses the dense-mask attention of a unified KV cache: the attention mask hides the cells of other sequences, and the attention op is not given each sequence's rows (ggml_flash_attn_ext_rows). The layer classifier, the replay and the attention opening do not read those row lists. Both ways attend to the same cells; a stage that serves several sequences from a unified cache loses the speedup of the row lists. The stage context keeps the dense mask after the recorder is removed.
+
+```cpp
+LLAMA_API enum llama_receipt_status llama_receipt_set_recorder(
+         struct llama_context * ctx,
+        llama_receipt_ubatch_fn on_ubatch,
+        llama_receipt_memory_fn on_memory,
+        void * user_data,
+        char * err_buf,
+        size_t err_cap);
+```
+
+<a id="skippy-fn-llama-receipt-set-state-observer"></a>
+#### `llama_receipt_set_state_observer`
+
+Reports the recurrent state each turn of a sequence starts from. A replay cannot recompute a recurrent layer's state from the turn's own ubatches, so for a hybrid model, whose attention layers use a plain KV cache and whose other layers keep recurrent state (the gated delta net, Mamba), the recorder installed by llama_receipt_set_recorder() calls `on_state` on the decoding thread before the first ubatch of each turn, after it reports the ubatches before it. `bytes` is null when the state cannot be read, and is valid only during the call. A turn starts at a sequence's first ubatch, after the sequence is removed whole, and after llama_receipt_arm_state(). Sets `*out_recurrent` to whether the model has hybrid memory; without it `on_state` is never called. A null `on_state` stops the reports.
+
+```cpp
+LLAMA_API enum llama_receipt_status llama_receipt_set_state_observer(
+         struct llama_context * ctx,
+        llama_receipt_state_fn on_state,
+        void * user_data,
+        bool * out_recurrent,
+        char * err_buf,
+        size_t err_cap);
+```
+
+<a id="skippy-fn-llama-receipt-flush-recorder"></a>
+#### `llama_receipt_flush_recorder`
+
+Reports the ubatches the recorder still holds back, if any. Call it before reading what the recorder reported, for example to commit a turn: the last ubatches of a turn are otherwise reported only with later ubatches or the next memory event. It waits for their values to reach the host. Safe to call from any thread, and when no recorder is installed.
+
+```cpp
+LLAMA_API enum llama_receipt_status llama_receipt_flush_recorder(
+         struct llama_context * ctx,
+        char * err_buf,
+        size_t err_cap);
+```
+
+<a id="skippy-fn-llama-receipt-arm-state"></a>
+#### `llama_receipt_arm_state`
+
+Starts a new turn of `seq` for the receipt state observer. Its next ubatch reports the sequence's recurrent state first. Safe while the stage context computes.
+
+```cpp
+LLAMA_API enum llama_receipt_status llama_receipt_arm_state(
+         struct llama_context * ctx,
+        int32_t seq,
+        char * err_buf,
+        size_t err_cap);
+```
+
+<a id="skippy-fn-llama-receipt-replay"></a>
+#### `llama_receipt_replay`
+
+Replays one sequence in `scratch`. The scratch context is created on first use with `stage_ctx`'s parameters and room for the KV cells the steps use, not the stage's whole context. It is kept until llama_receipt_release_scratch(), and a later replay that needs more cells creates it again. A replay of the sequence llama_receipt_seed_replay() seeded last starts from the seeded cells, which must cover the cells its steps use; any other starts from an empty cache. After every decode step, the columns of sequences other than `seq` are removed. A captured step reports, for each of the `n_layers` sorted `layers`, the layer's committed tensors, its weight matmuls' inputs, outputs and experts, its selections, and the residual leaving it. Every step stops computing once those are done, so later layers and the output head are skipped and their values are undefined. `seq` and the sequences of every step must be sequences of `stage_ctx`, a step's `n_kv` must fit the replay cache, and a step's input rows must have the type and size described by `stage_input`. The call fails with LLAMA_RECEIPT_INVALID_ARGUMENT, before any step runs, when a step breaks one of these.
+
+```cpp
+LLAMA_API enum llama_receipt_status llama_receipt_replay(
+         struct llama_context * stage_ctx,
+        struct llama_receipt_scratch * scratch,
+        const struct llama_receipt_stage_input * stage_input,
+        int32_t seq,
+        const int32_t * layers,
+        size_t n_layers,
+        const struct llama_receipt_replay_step * steps,
+        size_t n_steps,
+        llama_receipt_ubatch_fn on_capture,
+        void * user_data,
+        char * err_buf,
+        size_t err_cap);
+```
+
+<a id="skippy-fn-llama-receipt-replay-committed"></a>
+#### `llama_receipt_replay_committed`
+
+Replays like llama_receipt_replay(), reporting only the committed tensors. A captured step reports, for each of the `layers`, the tensors the recorder commits (the residual entering it, its token-mixing values and the residual leaving it) and a final stage's logits, and no matmul or selection. The recorder marks the same tensors, so a backend fuses the layer's ops as it did when serving, and the committed values are reproduced bit for bit even where the extra tensors of a full replay keep a backend from fusing them.
+
+```cpp
+LLAMA_API enum llama_receipt_status llama_receipt_replay_committed(
+         struct llama_context * stage_ctx,
+        struct llama_receipt_scratch * scratch,
+        const struct llama_receipt_stage_input * stage_input,
+        int32_t seq,
+        const int32_t * layers,
+        size_t n_layers,
+        const struct llama_receipt_replay_step * steps,
+        size_t n_steps,
+        llama_receipt_ubatch_fn on_capture,
+        void * user_data,
+        char * err_buf,
+        size_t err_cap);
+```
+
+<a id="skippy-fn-llama-receipt-replay-anchored"></a>
+#### `llama_receipt_replay_anchored`
+
+Replays like llama_receipt_replay(), from committed values at anchored tokens. As soon as a step computes the residual entering an anchored layer, or one of its token-mixing outputs, the anchor's values replace the token's column, before anything reads it. The matmuls and selections the replay reports for the anchored tokens then follow from the committed values, even where this replay computes the layers before them, or the context the token-mixing ops read, differently from the turn: a backend fuses fewer ops when more tensors are reported. Every anchor's layer must be one of `layers`, and its step a decode step.
+
+```cpp
+LLAMA_API enum llama_receipt_status llama_receipt_replay_anchored(
+         struct llama_context * stage_ctx,
+        struct llama_receipt_scratch * scratch,
+        const struct llama_receipt_stage_input * stage_input,
+        int32_t seq,
+        const int32_t * layers,
+        size_t n_layers,
+        const struct llama_receipt_replay_step * steps,
+        size_t n_steps,
+        const struct llama_receipt_anchor * anchors,
+        size_t n_anchors,
+        llama_receipt_ubatch_fn on_capture,
+        void * user_data,
+        char * err_buf,
+        size_t err_cap);
+```
+
+<a id="skippy-fn-llama-receipt-seed-replay"></a>
+#### `llama_receipt_seed_replay`
+
+Seeds the next receipt replay of `seq` with cells of `stage_ctx`. Copies the K and V rows of `cells` from `stage_ctx`'s KV cache into the same cells of `scratch`'s context, which is made to hold `n_cells` cells, and marks them there as positions `pos` of `seq`. A turn that continued a sequence, or started from a cached prefix, then replays only its own ubatches on top of the prefix it attended to. Fails, seeding nothing, unless every cell holds position `pos[i]` in `stage_ctx`, or no sequence holds it any more; the sequences sharing it there do not matter. A freed cell keeps its rows until a ubatch writes it, which the recorder reports, so the caller checks its rows from what it recorded. Models with more than one position per token cannot seed a freed cell. The caller keeps `stage_ctx` idle during the call. The seed lasts until the next replay or seeding.
+
+```cpp
+LLAMA_API enum llama_receipt_status llama_receipt_seed_replay(
+         struct llama_context * stage_ctx,
+        struct llama_receipt_scratch * scratch,
+        int32_t seq,
+        const uint32_t * cells,
+        const int32_t * pos,
+        size_t n_seeded,
+        uint32_t n_cells,
+        char * err_buf,
+        size_t err_cap);
+```
+
+<a id="skippy-fn-llama-receipt-seed-state"></a>
+#### `llama_receipt_seed_state`
+
+Seeds the next receipt replay of `seq` with recurrent state. Imports `bytes`, a state the observer reported, into `seq` of `scratch`'s context, after llama_receipt_seed_replay() seeded its KV cells (possibly none). The replay then starts its first ubatch from the state the turn started from. The seed lasts until the next replay or seeding.
+
+```cpp
+LLAMA_API enum llama_receipt_status llama_receipt_seed_state(
+         struct llama_context * stage_ctx,
+        struct llama_receipt_scratch * scratch,
+        int32_t seq,
+        const void * bytes,
+        size_t n_bytes,
+        char * err_buf,
+        size_t err_cap);
+```
+
+<a id="skippy-fn-llama-receipt-release-scratch"></a>
+#### `llama_receipt_release_scratch`
+
+Frees the scratch contexts inside `scratch`. The next replay or evaluation creates them again. When a replay is running, the context is kept and the call still succeeds. Passing NULL is a no-op returning LLAMA_RECEIPT_OK.
+
+```cpp
+LLAMA_API enum llama_receipt_status llama_receipt_release_scratch(
+         struct llama_receipt_scratch * scratch,
+        char * err_buf,
+        size_t err_cap);
+```
+
+<a id="skippy-fn-llama-receipt-read-rows"></a>
+#### `llama_receipt_read_rows`
+
+Reads the rows `stage_ctx` stored in some KV cells for one layer. Calls `on_rows` once with a ubatch of `n_cells` columns, cell j holding `cells[j]` of the stream of `seq`, whose tensors are the MIXING_STORED rows of `layer`, by index, read from `stage_ctx`'s cache exactly as the recorder commits them. The recorder must be installed and `stage_ctx` must have computed a ubatch since, so its graph names the layer's cache rows. The caller keeps `stage_ctx` idle during the call.
+
+```cpp
+LLAMA_API enum llama_receipt_status llama_receipt_read_rows(
+         struct llama_context * stage_ctx,
+        int32_t layer,
+        int32_t seq,
+        const uint32_t * cells,
+        size_t n_cells,
+        llama_receipt_ubatch_fn on_rows,
+        void * user_data,
+        char * err_buf,
+        size_t err_cap);
+```
+
+<a id="skippy-fn-llama-receipt-pin-cells"></a>
+#### `llama_receipt_pin_cells`
+
+Pins the KV cells a recent turn's opening may still read. Replaces the pinned cells of `stage_ctx` with `cells`, cell i in stream `streams[i]`; none when `n_cells` is 0. While a pinned cell is empty, which it is once its sequences free it, `stage_ctx` places ubatches in other cells, and uses it only when a ubatch fits nowhere else. A pin costs no memory: it keeps the rows of a finished turn readable for its challenge window while the cache has room. Safe while `stage_ctx` computes: a ubatch is placed with the cells pinned before it or after it.
+
+```cpp
+LLAMA_API enum llama_receipt_status llama_receipt_pin_cells(
+         struct llama_context * stage_ctx,
+        const uint32_t * cells,
+        const int32_t * streams,
+        size_t n_cells,
+        char * err_buf,
+        size_t err_cap);
+```
+
+<a id="skippy-fn-llama-receipt-kv-streams"></a>
+#### `llama_receipt_kv_streams`
+
+Reports how `stage_ctx`'s KV cache lays out its cells. Writes the number of streams: 1 for a unified cache, which every sequence shares, or one per sequence, stream s holding the cells of sequence s. The cells the recorder reports, a replay places, a seed copies and a pin holds are indices in the stream of their sequence. A `seq_cp` between sequences of different streams copies the source's whole stream into the destination's.
+
+```cpp
+LLAMA_API enum llama_receipt_status llama_receipt_kv_streams(
+         struct llama_context * stage_ctx,
+        uint32_t * out_streams,
+        char * err_buf,
+        size_t err_cap);
+```
+
+<a id="skippy-fn-llama-receipt-eval-glue"></a>
+#### `llama_receipt_eval_glue`
+
+Evaluates the glue of one layer on opened values. `stage_ctx`'s model must hold `layer`; an auditor loads a stage of that layer alone. Each column is computed as its own sequence at its position, starting from the opened residual. Every weight matmul, token-mixing output and selection takes the given value instead of being computed, so the layer's large weights are never read. `on_result` is called once with the computed values: weight matmul inputs and experts, token-mixing inputs, KV rows before storage, selection scores, the residual leaving the layer, and the weights read inside token-mixing regions. The opened values come from the node being audited, so none is trusted. The call fails with LLAMA_RECEIPT_INVALID_ARGUMENT when the request has more columns than a context has sequences, a negative position, a residual of another width than the layer reads, or a value of a kind, type or length the evaluation does not take. A value that does not fit the node it replaces, or a SELECTION id that is no row of what the selection chooses from, is reported through `on_result` as an error.
+
+```cpp
+LLAMA_API enum llama_receipt_status llama_receipt_eval_glue(
+         struct llama_context * stage_ctx,
+        struct llama_receipt_scratch * scratch,
+        const struct llama_receipt_stage_input * stage_input,
+        const struct llama_receipt_glue_request * request,
+        llama_receipt_ubatch_fn on_result,
+        void * user_data,
+        char * err_buf,
+        size_t err_cap);
+```
+
+<a id="skippy-fn-llama-receipt-eval-region"></a>
+#### `llama_receipt_eval_region`
+
+Evaluates the recurrent token mixing of one layer on opened values. `stage_ctx`'s model must hold `layer`, as for llama_receipt_eval_glue(). The columns are consecutive positions of one sequence, computed in one ubatch. Every MIXING_INPUT of the layer takes the given value, each MIXING_STATE the given state (one column), and the weight matmuls compute nothing; the token mixing reads no residual, so it may be zeros. `on_result` is called once with the MIXING_OUTPUT values the token-mixing ops compute from them and the MIXING_STATE_OUT states they leave. A layer whose token mixing reads a KV cache, or keeps no recurrent state, is refused. The request is checked as for llama_receipt_eval_glue(); a region holds at most a context of positions.
+
+```cpp
+LLAMA_API enum llama_receipt_status llama_receipt_eval_region(
+         struct llama_context * stage_ctx,
+        struct llama_receipt_scratch * scratch,
+        const struct llama_receipt_stage_input * stage_input,
+        const struct llama_receipt_glue_request * request,
+        llama_receipt_ubatch_fn on_result,
+        void * user_data,
+        char * err_buf,
+        size_t err_cap);
+```
+
+<a id="skippy-fn-llama-receipt-eval-entry"></a>
+#### `llama_receipt_eval_entry`
+
+Computes the residual entering layer 0 for tokens at positions. `stage_ctx`'s model must hold layer 0. Each of the `n_cols` columns is its own sequence of one token. `on_result` is called once with the RESIDUAL tensor of layer 0, a column per token, as the stage computes it from the token embedding. A token outside the vocabulary, a negative position or more columns than a context has sequences fails the call with LLAMA_RECEIPT_INVALID_ARGUMENT.
+
+```cpp
+LLAMA_API enum llama_receipt_status llama_receipt_eval_entry(
+         struct llama_context * stage_ctx,
+        struct llama_receipt_scratch * scratch,
+        const int32_t * tokens,
+        const int32_t * pos,
+        int32_t n_cols,
+        llama_receipt_ubatch_fn on_result,
+        void * user_data,
+        char * err_buf,
+        size_t err_cap);
+```
+
+<a class="skippy-api-backlink" href="#skippy-function-index">↩ Back to function index</a>
+
+<a id="skippy-header-stage-chat-h"></a>
+### `stage-chat.h`
+
+<a id="skippy-fn-llama-chat-json-templates-init"></a>
+#### `llama_chat_json_templates_init`
+
+Initializes a caller-owned cached chat-template handle for `model`.
+
+```cpp
+LLAMA_STAGE_CHAT_API struct llama_chat_templates_handle * llama_chat_json_templates_init(
+         const struct llama_model * model);
+```
+
+<a id="skippy-fn-llama-chat-json-templates-free"></a>
+#### `llama_chat_json_templates_free`
+
+Releases a chat-template handle created by `llama_chat_json_templates_init`.
+
+```cpp
+LLAMA_STAGE_CHAT_API void llama_chat_json_templates_free(
+         struct llama_chat_templates_handle * handle);
+```
+
+<a id="skippy-fn-llama-chat-json-apply"></a>
+#### `llama_chat_json_apply`
+
+Renders OpenAI-style JSON messages through the model or override chat template.
+
+```cpp
+LLAMA_STAGE_CHAT_API int32_t llama_chat_json_apply(
+         const struct llama_model * model,
+        struct llama_chat_templates_handle * templates_handle,
         const char * messages_json,
         const char * tools_json,
         const char * tool_choice_json,
@@ -402,8 +1165,8 @@ SKIPPY_COMMON_API enum skippy_status skippy_apply_chat_template_json(
         bool override_enable_thinking,
         bool enable_thinking,
         bool parallel_tool_calls,
-        const char * reasoning_format,
-        const char * chat_template_kwargs,
+        const char * reasoning_format_name,
+        const char * chat_template_kwargs_json,
         const char * chat_template,
         bool use_jinja,
         const char * grammar,
@@ -415,23 +1178,25 @@ SKIPPY_COMMON_API enum skippy_status skippy_apply_chat_template_json(
         char * output_metadata_json,
         size_t output_metadata_json_capacity,
         size_t * out_metadata_json_bytes,
-        struct skippy_error ** out_error);
+        char * err_buf,
+        size_t err_cap);
 ```
 
-<a id="skippy-fn-skippy-parse-chat-response-json"></a>
-#### `skippy_parse_chat_response_json`
+<a id="skippy-fn-llama-chat-json-parse"></a>
+#### `llama_chat_json_parse`
 
-Parses generated chat text and template metadata into an OpenAI message.
+Parses generated chat text and template metadata into an OpenAI message JSON object.
 
 ```cpp
-SKIPPY_COMMON_API enum skippy_status skippy_parse_chat_response_json(
+LLAMA_STAGE_CHAT_API int32_t llama_chat_json_parse(
          const char * generated_text,
         const char * metadata_json,
         bool is_partial,
         char * output_message_json,
         size_t output_message_json_capacity,
         size_t * out_message_json_bytes,
-        struct skippy_error ** out_error);
+        char * err_buf,
+        size_t err_cap);
 ```
 
 <a class="skippy-api-backlink" href="#skippy-function-index">↩ Back to function index</a>
@@ -441,8 +1206,10 @@ SKIPPY_COMMON_API enum skippy_status skippy_parse_chat_response_json(
 
 The headers also define the following enums, structs, opaque handles, and ABI constants:
 
-- `activation.h`: `skippy_activation_part_desc`, `skippy_activation_boundary_desc`, `skippy_activation_desc`, `SKIPPY_ACTIVATION_FRAME_VERSION = 2`, `SKIPPY_ACTIVATION_BOUNDARY_DESC_VERSION = 2`, `SKIPPY_ACTIVATION_IDENTITY_BYTES = 32`, `SKIPPY_ACTIVATION_MAX_DIMS = 4`, `SKIPPY_ACTIVATION_MAX_PARTS = 16`, `SKIPPY_ACTIVATION_PART_OPTIONAL = (UINT32_C(1) << 0)`
-- `common.h`: `skippy_feature`, `skippy_status`, `skippy_error`, `skippy_abi_version`, `SKIPPY_ABI_VERSION_MAJOR = 0`, `SKIPPY_ABI_VERSION_MINOR = 1`, `SKIPPY_ABI_VERSION_PATCH = 91`, `SKIPPY_FEATURE_RUNTIME_EVENT_REPORTER = ((uint64_t)1 << 31)`, `SKIPPY_FEATURE_MODEL_LOAD_EVENTS_V2 = ((uint64_t)1 << 32)`, `SKIPPY_FEATURE_KV_EVENTS = ((uint64_t)1 << 33)`, `SKIPPY_FEATURE_DEVICE_EVENTS = ((uint64_t)1 << 34)`, `SKIPPY_FEATURE_DIAGNOSTIC_EVENTS = ((uint64_t)1 << 35)`, `SKIPPY_FEATURE_UNLOAD_EVENTS = ((uint64_t)1 << 36)`, `SKIPPY_FEATURE_CACHEGEN_KV_PAGE = (UINT64_C(1) << 39)`
-- `runtime.h`: `skippy_runtime_event_v1`, `skippy_runtime_event_reporter_v1`, `skippy_load_mode`, `skippy_mtp_source`, `skippy_model`, `skippy_session`, `skippy_activation_boundary_desc`, `skippy_runtime_config`, `SKIPPY_RUNTIME_EVENT_V1_ABI_VERSION = 1`, `SKIPPY_GLM_DSA_POLICY_PROFILE_NONE = 0`, `SKIPPY_GLM_DSA_POLICY_PROFILE_V1 = 1`, `SKIPPY_GLM_DSA_POLICY_DIRECT_SPARSE_ATTN = (UINT32_C(1) << 0)`, `SKIPPY_GLM_DSA_POLICY_DIRECT_SPARSE_PREFILL = (UINT32_C(1) << 1)`, `SKIPPY_GLM_DSA_POLICY_DISABLE_COMPACT_FLASH_ATTN = (UINT32_C(1) << 2)`, `SKIPPY_GLM_DSA_POLICY_UNPROVEN_LARGE_DIRECT_SPARSE_PREFILL = (UINT32_C(1) << 3)`, `SKIPPY_TRISTATE_AUTO = (-1)`, `SKIPPY_TRISTATE_FALSE = (0)`, `SKIPPY_TRISTATE_TRUE = (1)`
+- `llama-stage.h`: `llama_skippy_abi_version`, `llama_stage_graph_config`, `llama_activation_part_desc`, `llama_activation_boundary_desc`, `llama_activation_frame_desc`, `LLAMA_SKIPPY_ABI_VERSION_MAJOR = 0`, `LLAMA_SKIPPY_ABI_VERSION_MINOR = 1`, `LLAMA_SKIPPY_ABI_VERSION_PATCH = 91`, `LLAMA_TRISTATE_AUTO = (-1)`, `LLAMA_TRISTATE_FALSE = (0)`, `LLAMA_TRISTATE_TRUE = (1)`, `LLAMA_STAGE_GRAPH_CONFIG_V1_ABI_VERSION = 1`, `LLAMA_GLM_DSA_POLICY_PROFILE_NONE = 0`, `LLAMA_GLM_DSA_POLICY_PROFILE_V1 = 1`, `LLAMA_GLM_DSA_POLICY_DIRECT_SPARSE_ATTN = (UINT32_C(1) << 0)`, `LLAMA_GLM_DSA_POLICY_DIRECT_SPARSE_PREFILL = (UINT32_C(1) << 1)`, `LLAMA_GLM_DSA_POLICY_DISABLE_COMPACT_FLASH_ATTN = (UINT32_C(1) << 2)`, `LLAMA_GLM_DSA_POLICY_UNPROVEN_LARGE_DIRECT_SPARSE_PREFILL = (UINT32_C(1) << 3)`, `LLAMA_ACTIVATION_FRAME_VERSION = 2`, `LLAMA_ACTIVATION_BOUNDARY_DESC_VERSION = 2`, `LLAMA_ACTIVATION_IDENTITY_BYTES = 32`, `LLAMA_ACTIVATION_MAX_DIMS = 4`, `LLAMA_ACTIVATION_MAX_PARTS = 16`, `LLAMA_ACTIVATION_PART_OPTIONAL = (UINT32_C(1) << 0)`
+- `llama-state.h`: `llama_state_status`, `llama_memory_cache_capability`, `llama_checkpoint_part`, `llama_kv_page_flag`, `llama_kv_page_codec`, `llama_kv_page_component_role`, `llama_cachegen_record_kind`, `llama_cachegen_record_v1`, `llama_kv_page_component_desc`, `llama_kv_page_desc`, `llama_kv_memory_config`, `LLAMA_CACHEGEN_RECORD_V1_ABI_VERSION = 1`
+- `llama-stage-plan.h`: `llama_stage_plan_status`, `llama_stage_planner`, `llama_stage_plan`, `llama_stage_plan_string_ref_v1`, `llama_stage_planner_tensor_v1`, `llama_stage_planner_profile_v1`, `llama_stage_planner_config_v1`, `llama_stage_plan_value_kind`, `llama_stage_plan_state_kind`, `llama_stage_plan_state_access`, `llama_stage_plan_state_residency`, `llama_stage_plan_desc_v1`, `llama_stage_plan_profile_desc_v1`, `llama_stage_plan_value_desc_v1`, `llama_stage_plan_state_desc_v1`, `LLAMA_STAGE_PLANNER_CONFIG_V1_ABI_VERSION = 1`, `LLAMA_STAGE_PLANNER_TENSOR_V1_ABI_VERSION = 1`, `LLAMA_STAGE_PLANNER_PROFILE_V1_ABI_VERSION = 1`, `LLAMA_STAGE_PLAN_DESC_V1_ABI_VERSION = 1`, `LLAMA_STAGE_PLAN_PROFILE_DESC_V1_ABI_VERSION = 1`, `LLAMA_STAGE_PLAN_VALUE_DESC_V1_ABI_VERSION = 1`, `LLAMA_STAGE_PLAN_STATE_DESC_V1_ABI_VERSION = 1`, `LLAMA_STAGE_PLAN_MAX_DIMS = 4`
+- `llama-receipt.h`: `llama_receipt_status`, `llama_receipt_tensor_kind`, `llama_receipt_tensor_flag`, `llama_receipt_tensor`, `llama_receipt_attention_window_kind`, `llama_receipt_attention`, `llama_receipt_ubatch`, `llama_receipt_memory_op`, `llama_receipt_memory_event`, `llama_receipt_replay_kind`, `llama_receipt_replay_step`, `llama_receipt_anchor`, `llama_receipt_glue_value`, `llama_receipt_glue_request`, `llama_receipt_stage_input`, `llama_receipt_scratch`
+- `stage-chat.h`: `llama_chat_json_status`, `llama_chat_templates_handle`
 
-Source directory: `include/skippy/`. Regenerate this page after changing any public header or exported function.
+Source headers: `include/llama-{stage,state,stage-plan,receipt}.h` and `common/stage-chat.h`. Regenerate this page after changing any public extension header or exported function.

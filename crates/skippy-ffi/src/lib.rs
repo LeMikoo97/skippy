@@ -8,11 +8,11 @@ pub const ABI_VERSION_MINOR: u32 = 1;
 pub const ABI_VERSION_PATCH: u32 = 91;
 
 // The facade constants are parsed without compiling; tie them to the generated
-// bindings' view of the native ABI version at compile time so a common.h bump
+// bindings' view of the native ABI version at compile time so a header bump
 // without this file fails to build instead of failing at model load.
-const _: () = assert!(ABI_VERSION_MAJOR == bindings::skippy::SKIPPY_ABI_VERSION_MAJOR);
-const _: () = assert!(ABI_VERSION_MINOR == bindings::skippy::SKIPPY_ABI_VERSION_MINOR);
-const _: () = assert!(ABI_VERSION_PATCH == bindings::skippy::SKIPPY_ABI_VERSION_PATCH);
+const _: () = assert!(ABI_VERSION_MAJOR == bindings::skippy::LLAMA_SKIPPY_ABI_VERSION_MAJOR);
+const _: () = assert!(ABI_VERSION_MINOR == bindings::skippy::LLAMA_SKIPPY_ABI_VERSION_MINOR);
+const _: () = assert!(ABI_VERSION_PATCH == bindings::skippy::LLAMA_SKIPPY_ABI_VERSION_PATCH);
 
 // Propagate static native archive changes through Cargo dependency metadata so
 // final binaries are relinked after CMake rebuilds llama.cpp.
@@ -41,17 +41,16 @@ mod static_bindings;
 mod tests;
 
 pub use abi::{
-    AbiVersion, Error, FEATURE_ACTIVATION_BOUNDARY, FEATURE_BACKEND_DEVICES,
-    FEATURE_CACHEGEN_KV_PAGE, FEATURE_DEVICE_EVENTS, FEATURE_DIAGNOSTIC_EVENTS,
-    FEATURE_ITERATION_BATCH, FEATURE_KV_EVENTS, FEATURE_MODEL_LOAD_EVENTS_V2,
-    FEATURE_MTP_MULTIMODAL, FEATURE_NATIVE_MTP_N1, FEATURE_NGRAM_CACHE_DRAFT,
-    FEATURE_RUNTIME_EVENT_REPORTER, FEATURE_RUNTIME_EVENTS, FEATURE_STAGE_PLAN,
-    FEATURE_UNLOAD_EVENTS, LlamaLogCallback, LlamaPerfContextData, LlamaPerfContextFn, LoadMode,
-    Model, MtmdProgressCallback, MtpSource, Opaque, RuntimeConfig, Session,
-    SkippyModelAttachMtpDraftModelFn, SkippyRuntimeEventCallback, SkippyRuntimeEventCategory,
-    SkippyRuntimeEventEmitterKind, SkippyRuntimeEventFailureCode, SkippyRuntimeEventKind,
-    SkippyRuntimeEventProgressUnit, SkippyRuntimeEventReporterV1, SkippyRuntimeEventV1, Status,
-    TRISTATE_AUTO, TRISTATE_FALSE, TRISTATE_TRUE, runtime_abi_supported, status_from_raw,
+    AbiVersion, FEATURE_ACTIVATION_BOUNDARY, FEATURE_BACKEND_DEVICES, FEATURE_CACHEGEN_KV_PAGE,
+    FEATURE_DEVICE_EVENTS, FEATURE_DIAGNOSTIC_EVENTS, FEATURE_ITERATION_BATCH, FEATURE_KV_EVENTS,
+    FEATURE_MODEL_LOAD_EVENTS_V2, FEATURE_MTP_MULTIMODAL, FEATURE_NATIVE_MTP_N1,
+    FEATURE_NGRAM_CACHE_DRAFT, FEATURE_RUNTIME_EVENT_REPORTER, FEATURE_RUNTIME_EVENTS,
+    FEATURE_STAGE_PLAN, FEATURE_UNLOAD_EVENTS, LlamaLogCallback, LlamaPerfContextData,
+    LlamaPerfContextFn, LoadMode, MtmdProgressCallback, MtpSource, Opaque,
+    SkippyRuntimeEventCallback, SkippyRuntimeEventCategory, SkippyRuntimeEventEmitterKind,
+    SkippyRuntimeEventFailureCode, SkippyRuntimeEventKind, SkippyRuntimeEventProgressUnit,
+    SkippyRuntimeEventV1, Status, TRISTATE_AUTO, TRISTATE_FALSE, TRISTATE_TRUE,
+    runtime_abi_supported, status_from_raw,
 };
 pub use abi::{
     RUNTIME_EVENT_CATEGORY_BACKEND, RUNTIME_EVENT_CATEGORY_DEVICE,
@@ -116,19 +115,39 @@ pub use state::{
 #[cfg(not(feature = "dynamic-runtime"))]
 pub use runtime::{
     llama_perf_context_optional, load_native_runtime_libraries, load_native_runtime_library,
-    native_runtime_loaded, skippy_model_attach_mtp_draft_model_fn,
-    skippy_model_open_from_parts_with_events_fn, skippy_model_open_with_events_fn,
+    native_runtime_loaded,
 };
-
-#[cfg(feature = "dynamic-runtime")]
-pub use runtime::skippy_abi_features;
 
 #[cfg(feature = "dynamic-runtime")]
 pub use dynamic::{
     ggml_log_set, llama_get_embeddings_ith, llama_log_set, llama_model_get_vocab,
     llama_model_quantize, llama_model_quantize_default_params, llama_n_batch,
-    llama_perf_context_optional, llama_set_embeddings, llama_vocab_n_tokens,
-    load_native_runtime_libraries, load_native_runtime_library, mtmd_bitmap_free,
+    llama_perf_context_optional, llama_set_embeddings, llama_skippy_abi_fingerprint,
+    llama_skippy_abi_version, llama_vocab_n_tokens, load_native_runtime_libraries,
+    load_native_runtime_library, mtmd_bitmap_free, mtmd_bitmap_get_n_bytes,
+    mtmd_context_params_default, mtmd_decode_use_mrope, mtmd_default_marker, mtmd_free,
+    mtmd_gen_audio_get_info, mtmd_helper_bitmap_init_from_buf, mtmd_helper_eval_chunk_single,
+    mtmd_helper_eval_chunk_single_with_callback, mtmd_helper_eval_chunks,
+    mtmd_helper_gen_audio_free, mtmd_helper_gen_audio_get_output, mtmd_helper_gen_audio_init,
+    mtmd_helper_gen_audio_inp_default, mtmd_helper_gen_audio_reset,
+    mtmd_helper_gen_audio_set_input, mtmd_helper_gen_audio_step_gen,
+    mtmd_helper_gen_audio_step_prompt, mtmd_helper_get_decode_budget, mtmd_helper_get_n_pos,
+    mtmd_helper_get_n_tokens, mtmd_helper_image_get_decoder_pos, mtmd_helper_init_opt_default,
+    mtmd_helper_log_set, mtmd_helper_video_free, mtmd_init_from_file,
+    mtmd_input_chunk_get_n_tokens, mtmd_input_chunk_get_tokens_image,
+    mtmd_input_chunk_get_tokens_text, mtmd_input_chunk_get_type, mtmd_input_chunks_free,
+    mtmd_input_chunks_get, mtmd_input_chunks_init, mtmd_input_chunks_size, mtmd_tokenize,
+    native_runtime_loaded,
+};
+
+#[cfg(feature = "dynamic-runtime")]
+pub use dynamic::{lookup_loaded_symbol, symbol_present};
+
+#[cfg(not(feature = "dynamic-runtime"))]
+pub use static_bindings::{
+    ggml_log_set, llama_get_embeddings_ith, llama_log_set, llama_model_get_vocab,
+    llama_model_quantize, llama_model_quantize_default_params, llama_n_batch, llama_set_embeddings,
+    llama_skippy_abi_fingerprint, llama_skippy_abi_version, llama_vocab_n_tokens, mtmd_bitmap_free,
     mtmd_bitmap_get_n_bytes, mtmd_context_params_default, mtmd_decode_use_mrope,
     mtmd_default_marker, mtmd_free, mtmd_gen_audio_get_info, mtmd_helper_bitmap_init_from_buf,
     mtmd_helper_eval_chunk_single, mtmd_helper_eval_chunk_single_with_callback,
@@ -141,43 +160,4 @@ pub use dynamic::{
     mtmd_input_chunk_get_n_tokens, mtmd_input_chunk_get_tokens_image,
     mtmd_input_chunk_get_tokens_text, mtmd_input_chunk_get_type, mtmd_input_chunks_free,
     mtmd_input_chunks_get, mtmd_input_chunks_init, mtmd_input_chunks_size, mtmd_tokenize,
-    native_runtime_loaded, skippy_abi_features_optional, skippy_apply_chat_template_json,
-    skippy_error_free, skippy_model_attach_mtp_draft_model_fn, skippy_model_free,
-    skippy_model_input_activation_boundary, skippy_model_llama_context, skippy_model_llama_model,
-    skippy_model_open, skippy_model_open_from_parts, skippy_model_open_from_parts_with_events_fn,
-    skippy_model_open_with_events_fn, skippy_model_output_activation_boundary,
-    skippy_parse_chat_response_json, skippy_session_begin_external_decode, skippy_session_create,
-    skippy_session_end_external_decode, skippy_session_free, skippy_session_llama_context,
-    skippy_session_position, skippy_session_reset, skippy_session_restore_token_history,
-    skippy_session_sequence_id, skippy_session_set_position,
-};
-
-#[cfg(feature = "dynamic-runtime")]
-pub use dynamic::{lookup_loaded_symbol, symbol_present};
-
-#[cfg(not(feature = "dynamic-runtime"))]
-pub use static_bindings::{
-    ggml_log_set, llama_get_embeddings_ith, llama_log_set, llama_model_get_vocab,
-    llama_model_quantize, llama_model_quantize_default_params, llama_n_batch, llama_set_embeddings,
-    llama_vocab_n_tokens, mtmd_bitmap_free, mtmd_bitmap_get_n_bytes, mtmd_context_params_default,
-    mtmd_decode_use_mrope, mtmd_default_marker, mtmd_free, mtmd_gen_audio_get_info,
-    mtmd_helper_bitmap_init_from_buf, mtmd_helper_eval_chunk_single,
-    mtmd_helper_eval_chunk_single_with_callback, mtmd_helper_eval_chunks,
-    mtmd_helper_gen_audio_free, mtmd_helper_gen_audio_get_output, mtmd_helper_gen_audio_init,
-    mtmd_helper_gen_audio_inp_default, mtmd_helper_gen_audio_reset,
-    mtmd_helper_gen_audio_set_input, mtmd_helper_gen_audio_step_gen,
-    mtmd_helper_gen_audio_step_prompt, mtmd_helper_get_decode_budget, mtmd_helper_get_n_pos,
-    mtmd_helper_get_n_tokens, mtmd_helper_image_get_decoder_pos, mtmd_helper_init_opt_default,
-    mtmd_helper_log_set, mtmd_helper_video_free, mtmd_init_from_file,
-    mtmd_input_chunk_get_n_tokens, mtmd_input_chunk_get_tokens_image,
-    mtmd_input_chunk_get_tokens_text, mtmd_input_chunk_get_type, mtmd_input_chunks_free,
-    mtmd_input_chunks_get, mtmd_input_chunks_init, mtmd_input_chunks_size, mtmd_tokenize,
-    skippy_abi_features, skippy_apply_chat_template_json, skippy_error_free,
-    skippy_model_attach_mtp_draft_model, skippy_model_free, skippy_model_input_activation_boundary,
-    skippy_model_llama_context, skippy_model_llama_model, skippy_model_open,
-    skippy_model_open_from_parts, skippy_model_output_activation_boundary,
-    skippy_parse_chat_response_json, skippy_session_begin_external_decode, skippy_session_create,
-    skippy_session_end_external_decode, skippy_session_free, skippy_session_llama_context,
-    skippy_session_position, skippy_session_reset, skippy_session_restore_token_history,
-    skippy_session_sequence_id, skippy_session_set_position,
 };

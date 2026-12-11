@@ -1,0 +1,290 @@
+From 21cde3ac8a21437fef9e8a43bcc81f90d7f53d29 Mon Sep 17 00:00:00 2001
+From: Skippy CI <ci@skippy.local>
+Date: Wed, 25 Nov 2026 11:11:17 +1100
+Subject: [PATCH] skippy: preserve loader, sampling and position contracts
+
+---
+ src/llama-context.cpp                 | 13 ++++----
+ src/llama-kv-cache.cpp                | 19 +++++++++++
+ src/llama-model-loader.cpp            |  5 ++-
+ tests/test-batch-alloc.cpp            | 30 +++++++++++++++++
+ tests/test-graph-contract-fixture.h   | 26 +++++++++++++--
+ tests/test-skippy-cachegen-import.cpp | 47 +++++++++++++++++++++++++--
+ 6 files changed, 128 insertions(+), 12 deletions(-)
+
+diff --git a/src/llama-context.cpp b/src/llama-context.cpp
+index d71575b2a4f4185f0743a028da1f3dab016b0b15..72483026a54852ddb3796ae6cdaaa05612f360f9 100644
+--- a/src/llama-context.cpp
++++ b/src/llama-context.cpp
+@@ -2425,11 +2425,6 @@ int llama_context::decode(
+ 
+     GGML_ASSERT((cparams.causal_attn || cparams.n_ubatch >= n_tokens_all) && "non-causal attention requires n_ubatch >= n_tokens");
+ 
+-    if (t_compute_start_us == 0) {
+-        t_compute_start_us = ggml_time_us();
+-    }
+-    n_queued_tokens += n_tokens_all;
+-
+     // TODO: this clear of the buffer can easily be forgotten - need something better
+     // sync first so any in-flight async copies into embd_seq complete before it is freed
+     if (!embd_seq.empty()) {
+@@ -2439,6 +2434,12 @@ int llama_context::decode(
+     output_swaps.clear();
+     embd_batch_idxs.clear();
+ 
++    // Synchronizing the preceding decode must not account this batch's work.
++    if (t_compute_start_us == 0) {
++        t_compute_start_us = ggml_time_us();
++    }
++    n_queued_tokens += n_tokens_all;
++
+     sched_reserve(graph_build_inputs);
+ 
+     bool did_optimize = false;
+@@ -5074,7 +5075,7 @@ llama_context * llama_init_from_model_with_graph_inputs(
+     }
+ 
+     if (params.ctx_type == LLAMA_CONTEXT_TYPE_MTP &&
+-        model->hparams.n_layer_nextn == 0) {
++        (model->hparams.n_layer_nextn == 0 || model->hparams.router_layer >= 0)) {
+         LLAMA_LOG_WARN("%s: context type MTP requested but model doesn't contain MTP layers\n", __func__);
+         return nullptr;
+     }
+diff --git a/src/llama-kv-cache.cpp b/src/llama-kv-cache.cpp
+index 52a2b1f5d7d7bbf6479741b7dc64d093eb502094..6c93c1bd506f7426cd916156766ef536537b03b6 100644
+--- a/src/llama-kv-cache.cpp
++++ b/src/llama-kv-cache.cpp
+@@ -2000,6 +2000,18 @@ bool llama_kv_cache::stage_export_kv_page(
+         return false;
+     }
+ 
++    // Version 1 carries no per-axis position sideband. Admit M-RoPE pages
++    // only when reconstructing every axis from the scalar position is exact.
++    if (hparams.n_pos_per_embd() > 1) {
++        for (const uint32_t idx : cell_idxs) {
++            const auto & ext = cells.ext_get(idx);
++            if (ext.x != cells.pos_get(idx) || ext.y != cells.pos_get(idx)) {
++                error = "native KV pages cannot encode differing secondary positions";
++                return false;
++            }
++        }
++    }
++
+     std::vector<const kv_layer *> selected;
+     selected.reserve(layers.size());
+     uint32_t k_row_bytes = 0;
+@@ -2091,6 +2103,9 @@ bool llama_kv_cache::stage_export_kv_page(
+     out_desc->k_idx_row_bytes = k_idx_row_bytes;
+     out_desc->payload_bytes = payload_bytes;
+     out_desc->flags = v_trans ? LLAMA_KV_PAGE_FLAG_V_TRANSPOSED : 0;
++    if (hparams.n_pos_per_embd() > 1) {
++        out_desc->flags |= LLAMA_KV_PAGE_FLAG_CANONICAL_POSITIONS;
++    }
+     if (k_idx_row_bytes > 0) {
+         out_desc->flags |= LLAMA_KV_PAGE_FLAG_HAS_K_IDX;
+     }
+@@ -2177,6 +2192,10 @@ bool llama_kv_cache::stage_import_kv_page(
+         error = "unsupported native KV page descriptor version";
+         return false;
+     }
++    if (hparams.n_pos_per_embd() > 1 && !(desc.flags & LLAMA_KV_PAGE_FLAG_CANONICAL_POSITIONS)) {
++        error = "native KV page import requires canonical secondary positions";
++        return false;
++    }
+     if (desc.layer_start < 0 ||
+             desc.layer_end <= desc.layer_start ||
+             static_cast<uint32_t>(desc.layer_end) > hparams.n_layer_all ||
+diff --git a/src/llama-model-loader.cpp b/src/llama-model-loader.cpp
+index 783705c0e3533c7284d60c806ddd0f942be37e2d..4da8cde42878f662f3472a84d9cfac374396a7f4 100644
+--- a/src/llama-model-loader.cpp
++++ b/src/llama-model-loader.cpp
+@@ -1788,7 +1788,10 @@ void llama_model_loader::init_mappings(bool prefetch, llama_mlocks * mlock_mmaps
+     // unmap weights that a later context still has to upload.
+     size_data = 0;
+     if (!ctx_map.empty()) {
+-        for (const auto & [_, ctx] : ctx_map) {
++        for (const auto & [key, ctx] : ctx_map) {
++            if (!key.resident) {
++                continue;
++            }
+             for (ggml_tensor * tensor = ggml_get_first_tensor(ctx.get());
+                     tensor != nullptr;
+                     tensor = ggml_get_next_tensor(ctx.get(), tensor)) {
+diff --git a/tests/test-batch-alloc.cpp b/tests/test-batch-alloc.cpp
+index 93f8e4ef5ee64bec5fe9aff304cff8a9a56896bc..2636db5aed57d43b7d856b13a1809ce206d11810 100644
+--- a/tests/test-batch-alloc.cpp
++++ b/tests/test-batch-alloc.cpp
+@@ -926,6 +926,36 @@ static void test_mrope(testing & t) {
+ static void test_compat(testing & t) {
+     llama_vocab vocab;
+ 
++    t.test("mixed_activation_positions_follow_each_sequence", [&](testing & t) {
++        mock_memory mem;
++        mem.ranges[0] = mem.ranges[1] = {0, 9};
++        const llama_pos image_pos[4] = {9, 1, 2, 0};
++        batch_builder bb(2, &mem, 4, 4, /*n_vocab*/100);
++        bb.add_embd(image_pos, {0}, false);
++        bb.add_tok(3, 10, 1, true);
++        llama_batch_allocr allocator(4, true);
++        t.assert_true("activation row may overlap, token sequence starts strictly after cache",
++            allocator.init(bb.b, vocab, false));
++        const auto ubatch = allocator.split_simple(2);
++        t.assert_equal(image_pos[0], ubatch.pos[0]);
++        t.assert_equal(image_pos[1], ubatch.pos[2]);
++        t.assert_equal(image_pos[2], ubatch.pos[4]);
++        bb.b.tokens[1].pos[0] = 9;
++        t.assert_true("plain-token first row remains strict in a mixed batch",
++            !allocator.init(bb.b, vocab, false));
++        bb.b.tokens[1].pos[0] = 10;
++        // Activation imports retain token IDs as sidebands. Their first-row
++        // rule must still use the supplied activation positions.
++        bb.b.tokens[0].id = 5;
++        bb.b.tokens[0].has_embd = false;
++        t.assert_true("token sideband keeps the activation overlap rule",
++            allocator.init(bb.b, vocab, false, true));
++        const auto imported = allocator.split_simple(2);
++        t.assert_equal(image_pos[0], imported.pos[0]);
++        t.assert_equal(image_pos[1], imported.pos[2]);
++        t.assert_equal(image_pos[2], imported.pos[4]);
++    });
++
+     t.test("activation_tokens_keep_mrope_image_positions", [&](testing & t) {
+         mock_memory mem;
+         mem.ranges[0] = {0, 24};
+diff --git a/tests/test-graph-contract-fixture.h b/tests/test-graph-contract-fixture.h
+index 3a520bddaab136148b7734df7cf12f9826322b39..252811ec1bea4a60d618eb7c32fa2a03138ae225 100644
+--- a/tests/test-graph-contract-fixture.h
++++ b/tests/test-graph-contract-fixture.h
+@@ -41,6 +41,10 @@ static int save_graph_contract_fixture(llm_arch arch, const std::string & out, u
+     auto metadata = get_gguf_ctx(arch, moe_mandatory(arch) || arch == LLM_ARCH_NEMOTRON_H_MOE || arch == LLM_ARCH_INKLING || arch == LLM_ARCH_GRANITE_MOE, 0, glm_dsa_indexshare_fixture::DEFAULT,
+             256, 8, false, layers + mtp_layers, arch == LLM_ARCH_QWEN4EXP ? width / 4 : width);
+     kv_writer kv(arch, metadata.get());
++    if (arch == LLM_ARCH_MINIMAX_M3) {
++        // Zero forced-local blocks is still a sparse indexed checkpoint.
++        kv.add_kv(LLM_KV_ATTENTION_INDEXER_LOCAL_BLOCKS, uint32_t(0));
++    }
+     if (arch == LLM_ARCH_BAILINGMOE3) {
+         kv.add_kv(LLM_KV_SWIGLU_CLAMP_EXP, std::vector<float>(layers, 4.0f));
+         kv.add_kv(LLM_KV_SWIGLU_CLAMP_SHEXP, std::vector<float>(layers, 5.0f));
+@@ -108,6 +112,9 @@ static int save_graph_contract_fixture(llm_arch arch, const std::string & out, u
+     params.n_gpu_layers = 0;
+     llama_model_ptr model(llama_model_init_from_user(metadata.get(), [](ggml_tensor *, void *) {}, nullptr, params));
+     if (!model) { throw std::runtime_error("cannot construct synthetic graph contract model"); }
++    if (arch == LLM_ARCH_MINIMAX_M3 && model->hparams.indexer_n_head == 0) {
++        throw std::runtime_error("zero forced-local blocks disabled the MiniMax-M3 indexer");
++    }
+     const uint32_t runtime_width = arch == LLM_ARCH_DEEPSEEK4
+             ? model->hparams.n_embd : model->hparams.n_embd_out();
+     if (model->hparams.n_layer() != layers || (model->hparams.router_layer >= 0 ? 0 : model->hparams.n_layer_nextn) != mtp_layers ||
+@@ -128,8 +135,23 @@ static int save_graph_contract_fixture(llm_arch arch, const std::string & out, u
+     }
+     for (const auto & item : llama_internal_get_tensor_map(model.get())) {
+         if (replaced_qkv.count(item.second->name)) { continue; }
+-        if (gguf_find_tensor(output.get(), item.second->name) < 0) {
+-            gguf_add_tensor(output.get(), item.second);
++        ggml_tensor tensor = *item.second;
++        if (arch == LLM_ARCH_GRANITE_SWITCH) {
++            // Pin the legacy checkpoint layout independently of the builder's
++            // preferred output names, so deleting its fallback fails this test.
++            std::string name = tensor.name;
++            for (const char * projection : {"q", "k", "v"}) {
++                for (const char * part : {"a", "b"}) {
++                    const std::string packed = ".attn_qkv.lora_" + std::string(part) + "_" + projection;
++                    if (name.size() >= packed.size() && name.compare(name.size() - packed.size(), packed.size(), packed) == 0) {
++                        name.replace(name.size() - packed.size(), packed.size(), ".attn_" + std::string(projection) + ".lora_" + part);
++                    }
++                }
++            }
++            ggml_set_name(&tensor, name.c_str());
++        }
++        if (gguf_find_tensor(output.get(), tensor.name) < 0) {
++            gguf_add_tensor(output.get(), &tensor);
+         }
+     }
+     if (arch == LLM_ARCH_MIMO2 && mtp_layers) {
+diff --git a/tests/test-skippy-cachegen-import.cpp b/tests/test-skippy-cachegen-import.cpp
+index c96c3048a9ece7afccd43616d45b522c077c95e0..cc13b578a5e9ddcdd0aefa64aa0d8e079249de22 100644
+--- a/tests/test-skippy-cachegen-import.cpp
++++ b/tests/test-skippy-cachegen-import.cpp
+@@ -143,8 +143,9 @@ std::unique_ptr<llama_kv_cache> make_cache(const llama_model & model, const llam
+ 
+ // Writes n_tokens positions into cells 0..n_tokens-1 so the page exports as a
+ // single contiguous range, which is what stage_export_kv_page requires.
+-bool populate(llama_kv_cache & kv, uint32_t n_tokens) {
+-    std::vector<llama_pos>     pos(n_tokens);
++bool populate(llama_kv_cache & kv, uint32_t n_tokens, bool spatial = false, bool divergent = false) {
++    const uint32_t n_pos = spatial ? 4 : 1;
++    std::vector<llama_pos>     pos(n_tokens * n_pos);
+     std::vector<llama_seq_id>  seq_ids(n_tokens, 0);
+     std::vector<llama_seq_id *> seq_id(n_tokens);
+     std::vector<int32_t>       n_seq_id(n_tokens, 1);
+@@ -153,6 +154,9 @@ bool populate(llama_kv_cache & kv, uint32_t n_tokens) {
+     seq_idx[0] = 0;
+     for (uint32_t i = 0; i < n_tokens; ++i) {
+         pos[i]      = static_cast<llama_pos>(i);
++        for (uint32_t axis = 1; axis < n_pos; ++axis) {
++            pos[axis * n_tokens + i] = static_cast<llama_pos>(i + (divergent && axis == 2 ? 7 : 0));
++        }
+         seq_id[i]   = &seq_ids[i];
+     }
+     llama_ubatch ubatch = {};
+@@ -161,7 +165,7 @@ bool populate(llama_kv_cache & kv, uint32_t n_tokens) {
+     ubatch.n_seq_tokens = n_tokens;
+     ubatch.n_seqs       = 1;
+     ubatch.n_seqs_unq   = 1;
+-    ubatch.n_pos        = 1;
++    ubatch.n_pos        = n_pos;
+     ubatch.pos          = pos.data();
+     ubatch.n_seq_id     = n_seq_id.data();
+     ubatch.seq_id       = seq_id.data();
+@@ -226,6 +230,40 @@ struct import_result {
+     std::string error;
+ };
+ 
++bool multi_axis_pages_require_lossless_positions(const llama_model & model) {
++    auto hparams = make_hparams(false);
++    hparams.rope_type = LLAMA_ROPE_TYPE_MROPE;
++    auto source = make_cache(model, hparams);
++    if (!populate(*source, page_token_count, true)) { return false; }
++    llama_kv_page_desc desc{};
++    std::vector<uint8_t> payload;
++    std::string error;
++    if (!export_page(*source, page_token_count, desc, payload, error) ||
++            !(desc.flags & LLAMA_KV_PAGE_FLAG_CANONICAL_POSITIONS)) { return false; }
++    auto target = make_cache(model, hparams);
++    auto unknown_positions = desc;
++    unknown_positions.flags &= ~uint64_t(LLAMA_KV_PAGE_FLAG_CANONICAL_POSITIONS);
++    if (target->stage_import_kv_page(0, unknown_positions, payload.data(), payload.size(), error) ||
++            error.find("canonical secondary positions") == std::string::npos || target->seq_pos_max(0) != -1) {
++        return false;
++    }
++    bool unsupported = false, invalid = false;
++    if (target->stage_import_cachegen_kv_page(0, unknown_positions, nullptr, 0, 0,
++            error, unsupported, invalid, true) ||
++            error.find("canonical secondary positions") == std::string::npos || target->seq_pos_max(0) != -1) {
++        return false;
++    }
++    if (!target->stage_import_kv_page(0, desc, payload.data(), payload.size(), error)) { return false; }
++    llama_kv_page_desc restored{};
++    std::vector<uint8_t> restored_payload;
++    if (!export_page(*target, page_token_count, restored, restored_payload, error) ||
++            restored.flags != desc.flags || restored_payload != payload) { return false; }
++    auto multimodal = make_cache(model, hparams);
++    if (!populate(*multimodal, page_token_count, true, true)) { return false; }
++    return !export_page(*multimodal, page_token_count, desc, payload, error) &&
++            error.find("differing secondary positions") != std::string::npos;
++}
++
+ import_result import_page(
+         llama_kv_cache &                  kv,
+         const llama_kv_page_desc &       desc,
+@@ -254,6 +292,9 @@ int main() {
+     if (!cachegen_slots_preserve_other_sequences(*model)) {
+         return fail("CacheGen allocation can displace another sequence's SWA cells");
+     }
++    if (!multi_axis_pages_require_lossless_positions(*model)) {
++        return fail("native and CacheGen pages lost multi-axis position semantics");
++    }
+     const llama_hparams mla_hparams = make_hparams(true);
+     std::unique_ptr<llama_kv_cache> mla_kv = make_cache(*model, mla_hparams);
+     if (!populate(*mla_kv, page_token_count)) {

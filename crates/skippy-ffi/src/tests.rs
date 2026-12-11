@@ -21,27 +21,17 @@ const fn version(major: u32, minor: u32, patch: u32) -> AbiVersion {
     }
 }
 
-/// The re-exported feature bits must equal the generated header values: this
-/// is the unit-level drift guard for the value aliases in `abi.rs`.
 #[test]
-fn feature_bits_match_the_generated_header_values() {
-    assert_eq!(
-        crate::FEATURE_STAGE_PLAN,
-        crate::bindings::skippy::skippy_feature::StagePlan as u64
-    );
-    assert_eq!(
-        crate::FEATURE_RUNTIME_EVENTS,
-        crate::bindings::skippy::skippy_feature::RuntimeEvents as u64
-    );
+fn feature_bits_match_expected_positions() {
     assert_eq!(crate::FEATURE_STAGE_PLAN, 1 << 17);
+    assert_eq!(crate::FEATURE_RUNTIME_EVENTS, 1 << 24);
 }
 
-/// The linked native library must advertise the same independent feature bits.
+/// The linked native library must expose runtime event features cleanly.
 #[test]
 #[cfg(not(feature = "dynamic-runtime"))]
 fn native_workload_feature_preserves_runtime_event_features() {
-    // SAFETY: This process-global ABI query takes no pointers or mutable state.
-    let features = unsafe { crate::skippy_abi_features() };
+    let features = crate::abi_features();
     for expected in [
         crate::FEATURE_RUNTIME_EVENT_REPORTER,
         crate::FEATURE_MODEL_LOAD_EVENTS_V2,
@@ -82,12 +72,14 @@ fn rejects_pre_b12780_quantization_layout() {
 #[test]
 #[cfg(not(feature = "dynamic-runtime"))]
 fn linked_native_abi_matches_the_rust_facade() {
-    // SAFETY: The statically linked symbol takes no arguments and owns no
+    // SAFETY: The statically linked symbols take no arguments and own no
     // mutable state.
-    let native = unsafe { crate::bindings::skippy::skippy_abi_version() };
+    let native = unsafe { crate::llama_skippy_abi_version() };
     assert_eq!(native.major, ABI_VERSION_MAJOR);
     assert_eq!(native.minor, ABI_VERSION_MINOR);
     assert_eq!(native.patch, ABI_VERSION_PATCH);
+    let fingerprint = unsafe { crate::llama_skippy_abi_fingerprint() };
+    assert_ne!(fingerprint, 0);
 }
 
 #[test]
@@ -147,28 +139,18 @@ fn native_mtmd_defaults_cross_the_ffi_boundary() {
 
 #[test]
 #[cfg(not(feature = "dynamic-runtime"))]
-fn native_model_open_rejects_checkpoint_paths() {
-    let mut model = std::ptr::null_mut();
-    for path in [c"model.safetensors", c"model.safetensors.index.json", c"."] {
-        let mut error = std::ptr::null_mut();
-        // SAFETY: the paths are NUL-terminated, both outputs are writable, and
-        // a null config selects native defaults. The call retains no pointers.
-        let status = unsafe {
-            crate::skippy_model_open(path.as_ptr(), std::ptr::null(), &mut model, &mut error)
-        };
-        assert_eq!(status, crate::Status::InvalidArgument);
-        assert!(model.is_null());
-        assert!(!error.is_null());
-        // SAFETY: the native call populated the error and owns its message until free.
-        let message = unsafe {
-            let message = std::ffi::CStr::from_ptr((*error).message)
-                .to_string_lossy()
-                .into_owned();
-            crate::skippy_error_free(error);
-            message
-        };
-        assert!(message.contains("published GGUF"), "{message}");
-    }
+fn native_stage_graph_config_default_crosses_the_ffi_boundary() {
+    // SAFETY: the native default-config query allocates nothing and borrows
+    // nothing from the caller.
+    let cfg = unsafe { crate::bindings::skippy::llama_stage_graph_config_default() };
+    assert_eq!(
+        cfg.abi_version,
+        crate::bindings::skippy::LLAMA_STAGE_GRAPH_CONFIG_V1_ABI_VERSION
+    );
+    assert_eq!(
+        cfg.struct_size as usize,
+        std::mem::size_of::<crate::bindings::skippy::llama_stage_graph_config>()
+    );
 }
 
 #[test]

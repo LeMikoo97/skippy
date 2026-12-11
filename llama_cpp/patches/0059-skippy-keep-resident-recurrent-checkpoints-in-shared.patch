@@ -1,0 +1,832 @@
+From 9f9a2e74b43714a497c95e07292fa40fc717ef76 Mon Sep 17 00:00:00 2001
+From: Skippy contributors <ci@skippy.local>
+Date: Sat, 28 Nov 2026 02:34:42 +1100
+Subject: [PATCH] skippy: keep resident recurrent checkpoints in shared
+ recurrent cells
+
+A resident prefix save copied the lane's recurrent state, 50 MiB for
+qwen35-4b, into pinned host memory, and every restore copied it back. In
+a GB10 rate-run trace, 104 saves took a median 1.5 ms, and the 16 that
+grew the pinned pool took about 20 ms each, all under the runtime lock.
+
+Where the recurrent memory has resident cells, a save now shares the
+lane's cell with the cache sequence and a restore shares it with the
+restoring lane, so neither copies the state. The lane's next decode
+moves it to a free cell through the gather every decode runs anyway, and
+the checkpoint's cell is never written. Exporting a checkpoint in a cell
+writes that cell, so cold offload and handoff read the same bytes.
+
+Each checkpoint in a cell holds one of the n_rs_resident cells, which
+always leaves a lane a free cell to move to. With none free, or with a
+rollback pending on the lane, the state is copied to host memory as
+before. A cell counts toward the resident byte budget as the copy it
+replaces, so eviction is unchanged. A lane that shares a cell cannot
+roll back until a decode has moved it to a cell of its own.
+
+Integrated GPUs get four cells per lane by default, since their device
+memory is host memory; each costs a recurrent state and its snapshot
+rows. Other devices, Metal included, get none, as before.
+SKIPPY_RESIDENT_CELLS overrides the count.
+
+skippy_sampling_history_{qwen35,granitehybrid}_resident_cells run the
+resident ownership test with one cell: its checkpoint must be in the
+cell, and a second checkpoint a host copy.
+
+On main's recurrent replay (rs_replay) a cell holds one state and the
+pending inputs of its last ubatch, and a rollback only drops pending
+inputs, so no rollback is ever pending on a lane and a cell is always
+the lane's whole state. A save shares the cell with its inputs still
+pending and the restoring lane replays them on its first decode. A cell
+costs a state and its pending rows there, not snapshot rows. The
+resident ownership test now feeds the last two prefix tokens as a chunk
+of their own, so that it saves, restores and exports a checkpoint with
+inputs pending; its cold reference takes the same chunks, since the
+pages are compared byte for byte and a backend may round a chunk of 126
+then 2 differently from one of 128.
+
+On this queue the host copy does not use old patch 0049's pinned host
+pool, which the train leaves out. It comes from the fixed-size checkpoint
+pool of patches 0064-0066: a save takes a buffer of the size measured at
+load, a drop gives it back, and a checkpoint in a cell counts that same
+size against the resident budget. The checkpoint's recurrent part is a
+variant of nothing (no recurrent memory), a pool buffer or a cell.
+---
+ include/llama-state.h                    |  40 +-
+ src/CMakeLists.txt                       |  14 +-
+ src/llama-state.cpp                      |  73 +++
+ src/skippy/tests/recurrent_retention.cpp | 588 +++++++++++++++++++++++
+ 4 files changed, 708 insertions(+), 7 deletions(-)
+ create mode 100644 src/skippy/tests/recurrent_retention.cpp
+
+diff --git a/include/llama-state.h b/include/llama-state.h
+index dc4d1bb49891735143164062e43eff5ffb2edcfb..d457b16bce369fb25f3ddadfa9a58453540f9c20 100644
+--- a/include/llama-state.h
++++ b/include/llama-state.h
+@@ -129,6 +129,16 @@ struct llama_kv_page_desc {
+     struct llama_kv_page_component_desc components[2];
+ };
+ 
++/** @brief Tri-state KV memory configuration applied after context creation. */
++struct llama_kv_memory_config {
++    /** 0 = force eager clear; -1 (auto) or 1 = lazy clear where supported. */
++    int32_t kv_lazy_clear;
++    /** 0 = keep pages; -1 (auto) or 1 = release unused pages where supported. */
++    int32_t kv_release_pages;
++    /** 0 = ordinary attention; -1 (auto) or 1 = per-owner row lists where supported. */
++    int32_t kv_row_attention;
++};
++
+ /** @brief Returns complete cache representations admitted by the built graph and loaded memory. */
+ LLAMA_API uint32_t llama_context_memory_cache_capabilities(const struct llama_context * ctx);
+ 
+@@ -190,6 +200,30 @@ LLAMA_API size_t llama_recurrent_one_cell_size(const struct llama_context * ctx)
+ /** @brief Returns the CUDA page-locked host buffer type matching recurrent tensor storage, or null otherwise. */
+ LLAMA_API ggml_backend_buffer_type_t llama_context_pinned_host_buft(const struct llama_context * ctx);
+ 
++/** @brief Returns the extra recurrent cell count reserved beyond execution lanes for resident sharing. */
++LLAMA_API uint32_t llama_context_resident_cell_capacity(const struct llama_context * ctx);
++
++/** @brief Returns true when `src_seq_id` holds a single whole recurrent cell shareable with `dst_seq_id`. */
++LLAMA_API bool llama_recurrent_seq_can_share_cell(
++        const struct llama_context * ctx,
++        llama_seq_id src_seq_id,
++        llama_seq_id dst_seq_id);
++
++/** @brief Shares `src_seq_id`'s recurrent cell with `dst_seq_id`. */
++LLAMA_API enum llama_state_status llama_recurrent_seq_cp(
++        struct llama_context * ctx,
++        llama_seq_id src_seq_id,
++        llama_seq_id dst_seq_id,
++        char * err_buf,
++        size_t err_cap);
++
++/** @brief Removes recurrent state for `seq_id` in `[p0, p1)`. */
++LLAMA_API bool llama_recurrent_seq_rm(
++        struct llama_context * ctx,
++        llama_seq_id seq_id,
++        llama_pos p0,
++        llama_pos p1);
++
+ /** @brief Exports `seq_id`'s single-cell recurrent state directly into `output` (exact `llama_recurrent_one_cell_size` bytes). */
+ LLAMA_API enum llama_state_status llama_recurrent_seq_write_exact(
+         struct llama_context * ctx,
+@@ -273,12 +307,6 @@ LLAMA_API enum llama_state_status llama_recurrent_seq_get_rolled_back_data(
+         char * err_buf,
+         size_t err_cap);
+ 
+-struct llama_kv_memory_config {
+-    int32_t kv_lazy_clear;
+-    int32_t kv_release_pages;
+-    int32_t kv_row_attention;
+-};
+-
+ /** @brief Applies KV cache lazy-clear and page-release policy to every attention cache owned by `ctx`. */
+ LLAMA_API void llama_context_apply_kv_memory_config(
+         struct llama_context * ctx,
+diff --git a/src/CMakeLists.txt b/src/CMakeLists.txt
+index c731c5cdb6f9739ebe69df45be81cc7af20fad72..0f31747ee2d610924566883c8c46d8a684a241d2 100644
+--- a/src/CMakeLists.txt
++++ b/src/CMakeLists.txt
+@@ -425,11 +425,23 @@ if (LLAMA_STAGE_BUILD_TESTS)
+     set_tests_properties(skippy_generate_gemma_fixture PROPERTIES
+         FIXTURES_SETUP skippy-model-loader-fixtures)
+ 
++    add_executable(skippy-recurrent-retention skippy/tests/recurrent_retention.cpp)
++    target_include_directories(skippy-recurrent-retention PRIVATE .)
++    target_compile_features(skippy-recurrent-retention PRIVATE cxx_std_17)
++    target_link_libraries(skippy-recurrent-retention PRIVATE llama)
++    add_test(NAME skippy_recurrent_retention_gemma
++        COMMAND skippy-recurrent-retention "${SKIPPY_MODEL_FIXTURE_DIR}/gemma-dense.gguf")
++    set_tests_properties(skippy_recurrent_retention_gemma PROPERTIES
++        FIXTURES_REQUIRED skippy-model-loader-fixtures ENVIRONMENT "SKIPPY_RS_SEQ=")
+     add_test(NAME skippy_recurrent_retention_qwen35
+         COMMAND skippy-recurrent-retention "${SKIPPY_MODEL_FIXTURE_DIR}/qwen35-dense.gguf")
+     set_tests_properties(skippy_recurrent_retention_qwen35 PROPERTIES
+         FIXTURES_REQUIRED skippy-noalloc-qwen35-fixture ENVIRONMENT "SKIPPY_RS_SEQ=")
+-    set_property(TEST skippy_recurrent_retention_gemma skippy_recurrent_retention_qwen35 PROPERTY RESOURCE_LOCK skippy_recurrent_retention)
++    add_test(NAME skippy_recurrent_retention_qwen35_resident_cells
++        COMMAND skippy-recurrent-retention "${SKIPPY_MODEL_FIXTURE_DIR}/qwen35-dense.gguf")
++    set_tests_properties(skippy_recurrent_retention_qwen35_resident_cells PROPERTIES
++        FIXTURES_REQUIRED skippy-noalloc-qwen35-fixture ENVIRONMENT "SKIPPY_RS_SEQ=;SKIPPY_RESIDENT_CELLS=1")
++    set_property(TEST skippy_recurrent_retention_gemma skippy_recurrent_retention_qwen35 skippy_recurrent_retention_qwen35_resident_cells PROPERTY RESOURCE_LOCK skippy_recurrent_retention)
+ 
+     add_test(
+         NAME skippy_generate_qwen3_fixture
+diff --git a/src/llama-state.cpp b/src/llama-state.cpp
+index 92b0693e56ee865d49238c71a8eb0f5edb960584..eda4a7a46759ff5e000d0ecc49d737a9d3b777ed 100644
+--- a/src/llama-state.cpp
++++ b/src/llama-state.cpp
+@@ -601,6 +601,79 @@ ggml_backend_buffer_type_t llama_context_pinned_host_buft(const struct llama_con
+     return ggml_backend_dev_host_buffer_type(device);
+ }
+ 
++uint32_t llama_context_resident_cell_capacity(const struct llama_context * ctx) {
++    if (ctx == nullptr || skippy_memory_recurrent_adapter(ctx->get_memory()) == nullptr) {
++        return 0;
++    }
++    return ctx->get_cparams().n_rs_resident;
++}
++
++bool llama_recurrent_seq_can_share_cell(
++        const struct llama_context * ctx,
++        llama_seq_id src_seq_id,
++        llama_seq_id dst_seq_id) {
++    if (ctx == nullptr || src_seq_id < 0 || dst_seq_id < 0) {
++        return false;
++    }
++    const auto * recurrent = skippy_memory_recurrent_adapter(ctx->get_memory());
++    if (recurrent == nullptr) {
++        return false;
++    }
++    const size_t src = static_cast<size_t>(src_seq_id);
++    const size_t dst = static_cast<size_t>(dst_seq_id);
++    return src < recurrent->tails.size() && recurrent->tails[src] >= 0 &&
++           src < recurrent->rs_idx.size() && recurrent->rs_idx[src] == 0 &&
++           dst < recurrent->tails.size();
++}
++
++enum llama_state_status llama_recurrent_seq_cp(
++        struct llama_context * ctx,
++        llama_seq_id src_seq_id,
++        llama_seq_id dst_seq_id,
++        char * err_buf,
++        size_t err_cap) {
++    clear_error(err_buf, err_cap);
++    if (ctx == nullptr || src_seq_id < 0 || dst_seq_id < 0) {
++        set_error(err_buf, err_cap, "context and non-negative sequence ids are required");
++        return LLAMA_STATE_INVALID_ARGUMENT;
++    }
++    try {
++        auto * recurrent = skippy_memory_recurrent_adapter(ctx->get_memory());
++        if (recurrent == nullptr) {
++            set_error(err_buf, err_cap, "runtime has no recurrent memory");
++            return LLAMA_STATE_UNSUPPORTED;
++        }
++        if (static_cast<size_t>(src_seq_id) >= recurrent->tails.size() ||
++                static_cast<size_t>(dst_seq_id) >= recurrent->tails.size() ||
++                recurrent->tails[static_cast<size_t>(src_seq_id)] < 0) {
++            set_error(err_buf, err_cap, "recurrent sequence id is out of range or empty");
++            return LLAMA_STATE_INVALID_ARGUMENT;
++        }
++        ctx->synchronize();
++        recurrent->seq_cp(src_seq_id, dst_seq_id, -1, -1);
++        return LLAMA_STATE_OK;
++    } catch (const std::exception & err) {
++        set_error(err_buf, err_cap, err.what());
++        return LLAMA_STATE_RUNTIME_ERROR;
++    }
++}
++
++bool llama_recurrent_seq_rm(
++        struct llama_context * ctx,
++        llama_seq_id seq_id,
++        llama_pos p0,
++        llama_pos p1) {
++    if (ctx == nullptr || seq_id < 0) {
++        return false;
++    }
++    auto * recurrent = skippy_memory_recurrent_adapter(ctx->get_memory());
++    if (recurrent == nullptr || static_cast<size_t>(seq_id) >= recurrent->tails.size()) {
++        return false;
++    }
++    ctx->synchronize();
++    return recurrent->seq_rm(seq_id, p0, p1);
++}
++
+ enum llama_state_status llama_recurrent_seq_write_exact(
+         struct llama_context * ctx,
+         llama_seq_id seq_id,
+diff --git a/src/skippy/tests/recurrent_retention.cpp b/src/skippy/tests/recurrent_retention.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..9af43fe074484641a61379dca388f47be2efa4c9
+--- /dev/null
++++ b/src/skippy/tests/recurrent_retention.cpp
+@@ -0,0 +1,588 @@
++// Explicit snapshot retention must preserve outputs and cache continuation.
++#include "llama.h"
++#include "llama-stage.h"
++#include "llama-state.h"
++#include "../state_memory.h"
++#include "llama-context.h"
++#include "llama-memory-recurrent.h"
++#include "llama-model.h"
++#include "ggml-cpu.h"
++#include <algorithm>
++#include <array>
++#include <cmath>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <numeric>
++#include <string>
++#include <vector>
++
++#define CHECK(condition) do { if (!(condition)) { \
++    std::fprintf(stderr, "CHECK failed: %s at %s:%d\n", #condition, __FILE__, __LINE__); \
++    std::exit(1); } } while (0)
++
++namespace {
++constexpr size_t teacher_steps = 32;
++constexpr float logit_limit = 1e-6f;
++const std::vector<llama_token> prefix = {1, 7, 3, 9, 4, 12, 5, 2};
++using Trace = std::vector<std::vector<float>>;
++const char * test_backend = "CPU";
++bool test_gpu = false;
++
++struct StageConfig {
++    llama_model_params mp;
++    llama_context_params cp;
++    uint32_t lane_count = 2;
++};
++
++struct Model {
++    llama_model * model = nullptr;
++    llama_context * ctx = nullptr;
++    uint32_t lane_count = 2;
++    std::vector<bool> lanes;
++
++    Model(llama_model * m, llama_context * c, uint32_t lc)
++        : model(m), ctx(c), lane_count(lc), lanes(lc, false) {}
++    Model(const Model &) = delete;
++    Model(Model && other) noexcept
++        : model(other.model), ctx(other.ctx), lane_count(other.lane_count), lanes(std::move(other.lanes)) {
++        other.model = nullptr;
++        other.ctx = nullptr;
++    }
++    ~Model() {
++        if (ctx) llama_free(ctx);
++        if (model) llama_model_free(model);
++    }
++
++    llama_seq_id acquire_lane() {
++        for (uint32_t i = 0; i < lane_count; ++i) {
++            if (!lanes[i]) {
++                lanes[i] = true;
++                return static_cast<llama_seq_id>(i);
++            }
++        }
++        std::fprintf(stderr, "no free lane available\n");
++        std::exit(1);
++    }
++
++    void release_lane(llama_seq_id seq_id) {
++        if (ctx != nullptr) {
++            llama_synchronize(ctx);
++            llama_memory_seq_rm(llama_get_memory(ctx), seq_id, -1, -1);
++        }
++        if (seq_id >= 0 && static_cast<uint32_t>(seq_id) < lane_count) {
++            lanes[seq_id] = false;
++        }
++    }
++};
++
++struct Session {
++    Model * owner = nullptr;
++    llama_context * ctx = nullptr;
++    const llama_model * model = nullptr;
++    llama_seq_id seq_id = 0;
++    int32_t n_past = 0;
++    bool active = false;
++
++    explicit Session(Model & m)
++        : owner(&m), ctx(m.ctx), model(m.model), seq_id(m.acquire_lane()), active(true) {}
++    Session(const Session &) = delete;
++    void reset() {
++        llama_synchronize(ctx);
++        CHECK(llama_memory_seq_rm(llama_get_memory(ctx), seq_id, -1, -1));
++        n_past = 0;
++    }
++    void release() {
++        if (active && owner != nullptr) {
++            owner->release_lane(seq_id);
++            active = false;
++        }
++    }
++    ~Session() { release(); }
++};
++
++StageConfig config_for(uint32_t retention) {
++    StageConfig cfg{};
++    cfg.mp = llama_model_default_params();
++    cfg.mp.n_gpu_layers = test_gpu ? 99 : 0;
++    cfg.cp = llama_context_default_params();
++    cfg.lane_count = 2;
++    cfg.cp.n_ctx = 256 * cfg.lane_count;
++    cfg.cp.n_batch = 32;
++    cfg.cp.n_ubatch = 32;
++    cfg.cp.n_seq_max = std::max<uint32_t>(cfg.cp.n_seq_max, cfg.lane_count * 2);
++    cfg.cp.kv_unified = true;
++    cfg.cp.n_rs_seq = retention;
++    return cfg;
++}
++
++Model open(const char * path, const StageConfig * config) {
++    const StageConfig fallback = config_for(2);
++    const StageConfig & effective = config ? *config : fallback;
++    llama_model_params mp = effective.mp;
++    ggml_backend_dev_t selected[2] = {nullptr, nullptr};
++    if (std::strcmp(test_backend, "CPU") != 0 && std::strcmp(test_backend, "CPU0") != 0) {
++        selected[0] = ggml_backend_dev_by_name(test_backend);
++        CHECK(selected[0] != nullptr);
++        mp.devices = selected;
++    }
++    char err[512] = {};
++    llama_model * model = llama_model_load_from_file_stage(
++            path, mp, -1, -1, nullptr, 0, -1, -1, err, sizeof(err));
++    if (!model) {
++        std::fprintf(stderr, "model load failed: %s\n", err[0] ? err : "unknown");
++        std::exit(1);
++    }
++    llama_context_params cp = effective.cp;
++    cp.n_ctx = 256 * effective.lane_count;
++    cp.n_seq_max = std::max<uint32_t>(cp.n_seq_max, std::max<uint32_t>(2, effective.lane_count * 2));
++    llama_stage_graph_config stage_cfg = llama_stage_graph_config_default();
++    if (!model->devices.empty() && std::all_of(model->devices.begin(), model->devices.end(),
++            [](const auto & d) { return ggml_backend_dev_type(d.dev) == GGML_BACKEND_DEVICE_TYPE_IGPU; })) {
++        stage_cfg.n_rs_resident = 4 * effective.lane_count;
++    }
++    if (const char * env = std::getenv("SKIPPY_RESIDENT_CELLS")) {
++        if (env[0] != '\0') {
++            stage_cfg.n_rs_resident = static_cast<uint32_t>(std::strtoul(env, nullptr, 10));
++        }
++    }
++    llama_context * ctx = llama_init_from_model_stage(model, cp, &stage_cfg, err, sizeof(err));
++    if (!ctx) {
++        std::fprintf(stderr, "context init failed: %s\n", err[0] ? err : "unknown");
++        std::exit(1);
++    }
++    if (test_gpu) {
++        auto * memory = skippy_memory_recurrent_adapter(ctx->get_memory());
++        CHECK(memory != nullptr);
++        size_t device_tensors = 0;
++        for (auto * tensor : memory->r_l) {
++            if (!tensor) { continue; }
++            CHECK(tensor->buffer != nullptr);
++            const auto type = ggml_backend_dev_type(ggml_backend_buft_get_device(
++                    ggml_backend_buffer_get_type(tensor->buffer)));
++            CHECK(type == GGML_BACKEND_DEVICE_TYPE_GPU || type == GGML_BACKEND_DEVICE_TYPE_IGPU);
++            ++device_tensors;
++        }
++        CHECK(device_tensors > 0);
++        std::fprintf(stderr, "GPU_STATE tensors=%zu device=%s\n", device_tensors, test_backend);
++    }
++    return Model(model, ctx, effective.lane_count);
++}
++
++bool recurrent(const Model & model) {
++    return skippy_memory_recurrent_adapter(model.ctx->get_memory()) != nullptr;
++}
++
++void check_retention(const Model & model, uint32_t requested) {
++    auto * memory = skippy_memory_recurrent_adapter(model.ctx->get_memory());
++    if (!memory) {
++        CHECK(model.ctx->get_cparams().n_rs_seq == 0);
++        return;
++    }
++    CHECK(model.ctx->get_cparams().n_rs_seq == requested);
++    CHECK(memory->n_rs_seq == requested);
++    size_t tensors = 0;
++    for (auto * tensor : memory->r_l) {
++        if (!tensor) { continue; }
++        // rs_replay defers the commit into widened pending rows, so it keeps
++        // a single row group instead of (1 + requested) snapshot planes
++        const int64_t groups = memory->rs_replay ? 1 : 1 + requested;
++        CHECK(tensor->ne[1] == static_cast<int64_t>(memory->size) * groups);
++        ++tensors;
++    }
++    CHECK(tensors > 0);
++    std::fprintf(stderr, "RETENTION depth=%u row_groups=%u tensors=%zu\n",
++            memory->n_rs_seq, memory->rs_replay ? 1u : 1u + memory->n_rs_seq, tensors);
++}
++
++void prefill(Session * session, const std::vector<llama_token> & tokens) {
++    llama_batch batch = llama_batch_init(static_cast<int32_t>(tokens.size()), 0, 1);
++    batch.n_tokens = static_cast<int32_t>(tokens.size());
++    for (size_t i = 0; i < tokens.size(); ++i) {
++        batch.token[i] = tokens[i];
++        batch.pos[i] = session->n_past + static_cast<llama_pos>(i);
++        batch.n_seq_id[i] = 1;
++        batch.seq_id[i][0] = session->seq_id;
++        batch.logits[i] = 0;
++    }
++    const int32_t rc = llama_decode_stage(
++            session->ctx, batch, nullptr, nullptr, tokens.data(), tokens.size(),
++            nullptr, 0, 0, 1);
++    llama_batch_free(batch);
++    CHECK(rc == 0);
++    session->n_past += static_cast<int32_t>(tokens.size());
++}
++
++std::vector<float> decode_logits(Session * session, llama_token token) {
++    llama_batch batch = llama_batch_init(1, 0, 1);
++    batch.n_tokens = 1;
++    batch.token[0] = token;
++    batch.pos[0] = session->n_past;
++    batch.n_seq_id[0] = 1;
++    batch.seq_id[0][0] = session->seq_id;
++    batch.logits[0] = 1;
++    const int32_t rc = llama_decode_stage(
++            session->ctx, batch, nullptr, nullptr, &token, 1,
++            nullptr, 0, 0, 2);
++    llama_batch_free(batch);
++    CHECK(rc == 0);
++    session->n_past += 1;
++    const int32_t vocabulary = llama_vocab_n_tokens(llama_model_get_vocab(session->model));
++    const float * logits = llama_get_logits_ith(session->ctx, -1);
++    CHECK(logits != nullptr);
++    const llama_token predicted = static_cast<llama_token>(
++            std::max_element(logits, logits + vocabulary) - logits);
++    CHECK(predicted >= 0 && predicted < vocabulary);
++    return std::vector<float>(logits, logits + vocabulary);
++}
++
++Trace teacher_trace(Session * session) {
++    Trace result;
++    for (size_t step = 0; step < teacher_steps; ++step) {
++        result.push_back(decode_logits(session, static_cast<llama_token>(1 + (step * 7) % 23)));
++    }
++    return result;
++}
++
++void compare(const Trace & reference, const Trace & candidate, const char * label) {
++    CHECK(reference.size() == teacher_steps && candidate.size() == reference.size());
++    float maximum = 0;
++    for (size_t step = 0; step < reference.size(); ++step) {
++        CHECK(reference[step].size() == candidate[step].size());
++        for (size_t token = 0; token < reference[step].size(); ++token) {
++            CHECK(std::isfinite(reference[step][token]) && std::isfinite(candidate[step][token]));
++            maximum = std::max(maximum, std::fabs(reference[step][token] - candidate[step][token]));
++        }
++    }
++    std::fprintf(stderr, "FULL_VOCAB label=%s steps=%zu max_abs=%.9g limit=%.9g\n",
++            label, reference.size(), maximum, logit_limit);
++    CHECK(maximum <= logit_limit);
++}
++
++struct Snapshot {
++    llama_kv_page_desc page{};
++    std::vector<uint8_t> kv;
++    std::vector<uint8_t> state;
++
++    explicit Snapshot(Session * session) {
++        const int32_t layers = llama_model_n_layer(session->model);
++        size_t bytes = 0;
++        char err_buf[256] = {};
++        auto status = llama_kv_page_export(session->ctx, session->seq_id, 0, layers, 0, session->n_past,
++                &page, nullptr, 0, &bytes, err_buf, sizeof(err_buf));
++        CHECK(status == LLAMA_STATE_BUFFER_TOO_SMALL);
++        CHECK(bytes > 0);
++        kv.resize(bytes);
++        status = llama_kv_page_export(session->ctx, session->seq_id, 0, layers, 0, session->n_past,
++                &page, kv.data(), kv.size(), &bytes, err_buf, sizeof(err_buf));
++        CHECK(status == LLAMA_STATE_OK);
++        bytes = 0;
++        status = llama_recurrent_seq_get_data(
++                session->ctx, session->seq_id, nullptr, 0, &bytes, err_buf, sizeof(err_buf));
++        CHECK(status == LLAMA_STATE_BUFFER_TOO_SMALL || status == LLAMA_STATE_OK);
++        state.resize(bytes);
++        if (bytes) {
++            status = llama_recurrent_seq_get_data(
++                    session->ctx, session->seq_id, state.data(), state.size(), &bytes, err_buf, sizeof(err_buf));
++            CHECK(status == LLAMA_STATE_OK);
++        }
++    }
++
++    void restore(Session * session) const {
++        char err_buf[256] = {};
++        CHECK(llama_kv_page_import(
++                session->ctx, session->seq_id, &page, kv.data(), kv.size(), err_buf, sizeof(err_buf))
++                == LLAMA_STATE_OK);
++        if (!state.empty()) {
++            CHECK(llama_recurrent_seq_set_data(
++                    session->ctx, session->seq_id, state.data(), state.size(), err_buf, sizeof(err_buf))
++                    == LLAMA_STATE_OK);
++        }
++        session->n_past = static_cast<int32_t>(prefix.size());
++    }
++};
++
++void same_snapshot(const Snapshot & before, const Snapshot & after) {
++    CHECK(before.kv == after.kv);
++    CHECK(before.state == after.state);
++}
++
++void fresh_context_restore(const char * path, const StageConfig & config,
++        const Snapshot & saved, const Trace & reference) {
++    auto fresh = open(path, &config);
++    Session restored(fresh);
++    saved.restore(&restored);
++    same_snapshot(saved, Snapshot(&restored));
++    compare(reference, teacher_trace(&restored), "fresh-context-import");
++}
++
++Trace cache_continuation(Model & model, const char * path,
++        const StageConfig & config) {
++    Session source(model);
++    Session parked(model);
++    prefill(&source, prefix);
++    prefill(&parked, {3, 4, 6});
++    const Snapshot parked_before(&parked);
++    const Snapshot saved(&source);
++    CHECK(!recurrent(model) || !saved.state.empty());
++    const int32_t cache_id = static_cast<int32_t>(model.lane_count * 2);
++    char err_buf[256] = {};
++    if (llama_memory_has_attention(source.ctx)) {
++        CHECK(llama_attention_seq_cp(source.ctx, source.seq_id, cache_id, 0,
++                static_cast<llama_pos>(prefix.size()), err_buf, sizeof(err_buf)) == LLAMA_STATE_OK);
++    }
++    const bool share_recurrent = llama_context_resident_cell_capacity(source.ctx) > 0 &&
++            llama_recurrent_seq_can_share_cell(source.ctx, source.seq_id, cache_id);
++    if (share_recurrent) {
++        CHECK(llama_recurrent_seq_cp(source.ctx, source.seq_id, cache_id,
++                err_buf, sizeof(err_buf)) == LLAMA_STATE_OK);
++        const size_t cell_bytes = llama_recurrent_one_cell_size(source.ctx);
++        CHECK(cell_bytes == saved.state.size());
++        std::vector<uint8_t> shared_export(cell_bytes);
++        CHECK(llama_recurrent_seq_write_exact(source.ctx, cache_id, shared_export.data(),
++                shared_export.size(), err_buf, sizeof(err_buf)) == LLAMA_STATE_OK);
++        CHECK(shared_export == saved.state);
++    }
++    const Trace reference = teacher_trace(&source);
++    source.release();
++    Session restored(model);
++    if (llama_memory_has_attention(restored.ctx)) {
++        CHECK(llama_attention_seq_cp(restored.ctx, cache_id, restored.seq_id, 0,
++                static_cast<llama_pos>(prefix.size()), err_buf, sizeof(err_buf)) == LLAMA_STATE_OK);
++    }
++    if (share_recurrent) {
++        CHECK(llama_recurrent_seq_cp(restored.ctx, cache_id, restored.seq_id,
++                err_buf, sizeof(err_buf)) == LLAMA_STATE_OK);
++    } else if (!saved.state.empty()) {
++        CHECK(llama_recurrent_seq_set_data(restored.ctx, restored.seq_id,
++                saved.state.data(), saved.state.size(), err_buf, sizeof(err_buf)) == LLAMA_STATE_OK);
++    }
++    restored.n_past = static_cast<int32_t>(prefix.size());
++    same_snapshot(saved, Snapshot(&restored));
++    compare(reference, teacher_trace(&restored), "resident-restore");
++    same_snapshot(parked_before, Snapshot(&parked));
++    if (llama_memory_has_attention(restored.ctx)) {
++        CHECK(llama_attention_seq_rm(restored.ctx, cache_id, -1, -1));
++    }
++    if (share_recurrent) {
++        CHECK(llama_recurrent_seq_rm(restored.ctx, cache_id, -1, -1));
++    }
++    restored.release();
++    Session imported(model);
++    saved.restore(&imported);
++    same_snapshot(saved, Snapshot(&imported));
++    compare(reference, teacher_trace(&imported), "component-import");
++    same_snapshot(parked_before, Snapshot(&parked));
++    imported.reset();
++    CHECK(imported.n_past == 0);
++    prefill(&imported, prefix);
++    compare(reference, teacher_trace(&imported), "reset");
++    fresh_context_restore(path, config, saved, reference);
++    return reference;
++}
++
++void cross_mode_restore(Model & source_model, Model & target_model) {
++    auto * source_memory = skippy_memory_recurrent_adapter(source_model.ctx->get_memory());
++    auto * target_memory = skippy_memory_recurrent_adapter(target_model.ctx->get_memory());
++    // rs_replay widened the recurrent rows and added per-cell pending counts,
++    // so recurrent state saved under one layout cannot import into the other
++    if ((source_memory == nullptr) != (target_memory == nullptr) ||
++            (source_memory != nullptr && source_memory->rs_replay != target_memory->rs_replay)) {
++        std::fprintf(stderr, "CROSS_MODE layouts differ, skipped\n");
++        return;
++    }
++    Session source(source_model);
++    prefill(&source, prefix);
++    const Snapshot saved(&source);
++    const Trace reference = teacher_trace(&source);
++    Session restored(target_model);
++    saved.restore(&restored);
++    same_snapshot(saved, Snapshot(&restored));
++    compare(reference, teacher_trace(&restored), "cross-mode-current-state-import");
++}
++
++constexpr size_t mixed_lanes = 3;
++
++// What each sequence decodes in one batch, then how many of those tokens it rejects.
++struct MixedStep {
++    std::array<uint32_t, mixed_lanes> take;
++    std::array<uint32_t, mixed_lanes> reject;
++};
++const std::array<MixedStep, 4> mixed_steps = {{
++    {{8, 3, 1}, {0, 2, 0}}, // a prompt chunk, a draft window and a decode: three groups
++    {{3, 1, 3}, {2, 0, 1}}, // two windows in one group; the decode replays the token its window kept
++    {{1, 2, 2}, {0, 1, 0}}, // a group whose sequences replay different counts
++    {{1, 1, 1}, {0, 0, 0}}, // an equal ubatch replays what the grouped ones left pending
++}};
++
++void count_ubatch(const llama_trace_span * span, void * count) {
++    if (std::strcmp(span->name, "llama.process_ubatch") == 0) {
++        ++*static_cast<size_t *>(count);
++    }
++}
++
++// One batch with take[seq] tokens of each listed sequence; a row per token, in batch order.
++Trace decode_rows(const Model & model, const std::vector<llama_seq_id> & seqs,
++        const std::array<llama_pos, mixed_lanes> & past, const std::array<uint32_t, mixed_lanes> & take) {
++    std::vector<llama_seq_id> seq_values;
++    std::vector<llama_pos> positions;
++    for (const auto seq : seqs) {
++        seq_values.insert(seq_values.end(), take[seq], seq);
++        positions.resize(seq_values.size());
++        std::iota(positions.end() - take[seq], positions.end(), past[seq]);
++    }
++    const size_t rows = seq_values.size();
++    std::vector<llama_token> tokens(rows);
++    std::transform(seq_values.begin(), seq_values.end(), positions.begin(), tokens.begin(),
++            [](llama_seq_id seq, llama_pos pos) { return static_cast<llama_token>(1 + (seq * 11 + pos * 7) % 23); });
++    std::vector<llama_seq_id *> seq_ids(rows);
++    std::transform(seq_values.begin(), seq_values.end(), seq_ids.begin(), [](llama_seq_id & seq) { return &seq; });
++    std::vector<int32_t> n_seq_id(rows, 1);
++    std::vector<int8_t> outputs(rows, 1);
++    const llama_batch batch = {
++        static_cast<int32_t>(rows), tokens.data(), nullptr, positions.data(), n_seq_id.data(), seq_ids.data(), outputs.data(),
++    };
++    CHECK(model.ctx->decode(batch) == 0);
++    const int32_t vocabulary = llama_vocab_n_tokens(llama_model_get_vocab(model.model));
++    Trace result(rows);
++    for (size_t row = 0; row < rows; ++row) {
++        const float * logits = llama_get_logits_ith(model.ctx, static_cast<int32_t>(row));
++        CHECK(logits != nullptr);
++        result[row].assign(logits, logits + vocabulary);
++    }
++    return result;
++}
++
++// A batch of other rows takes other kernels than a batch of one sequence on some GPU backends,
++// so this compares as live_graph_reference.h compares logits across graph shapes: 1e-5 relative.
++constexpr float batch_shape_limit = 1e-5f;
++
++float row_difference(const std::vector<float> & reference, const std::vector<float> & candidate) {
++    CHECK(reference.size() == candidate.size());
++    return std::transform_reduce(reference.begin(), reference.end(), candidate.begin(), 0.0f,
++            [](float a, float b) { return std::max(a, b); },
++            [](float a, float b) {
++                CHECK(std::isfinite(a) && std::isfinite(b));
++                return std::fabs(a - b) / (1 + std::fabs(a));
++            });
++}
++
++void set_grouped_replay_environment(const char * value) {
++#if defined(_WIN32)
++    _putenv_s("LLAMA_GROUPED_UBATCH_REPLAY", value != nullptr ? value : "");
++#else
++    if (value != nullptr) {
++        setenv("LLAMA_GROUPED_UBATCH_REPLAY", value, 1);
++    } else {
++        unsetenv("LLAMA_GROUPED_UBATCH_REPLAY");
++    }
++#endif
++}
++
++// A grouped ubatch gives every sequence its own rollback window, as if it had the ubatch to
++// itself. The reference decodes the same tokens one sequence per batch: the rows, the rollbacks
++// each memory accepts and what the next step replays must all match. With rs_replay the steps
++// group only when LLAMA_GROUPED_UBATCH_REPLAY is set, and split as before when it is not.
++void mixed_steps_match_apart(const char * path, uint32_t retention, bool grouped_replay) {
++    auto config = config_for(retention);
++    config.lane_count = mixed_lanes;
++    set_grouped_replay_environment(grouped_replay ? "1" : nullptr);
++    auto together = open(path, &config);
++    set_grouped_replay_environment(nullptr);
++    const bool grouped = !recurrent(together) || retention == 0 || grouped_replay;
++    auto apart = open(path, &config);
++    const std::vector<llama_seq_id> seqs = {0, 1, 2};
++    const std::array<uint32_t, mixed_lanes> prefix_take = {5, 6, 7};
++    std::array<llama_pos, mixed_lanes> past{};
++    for (const auto seq : seqs) {
++        decode_rows(together, {seq}, past, prefix_take);
++        decode_rows(apart, {seq}, past, prefix_take);
++        past[seq] = static_cast<llama_pos>(prefix_take[seq]);
++    }
++    size_t ubatches = 0;
++    llama_set_trace_span_callback(count_ubatch, &ubatches);
++    float maximum = 0;
++    for (const auto & step : mixed_steps) {
++        ubatches = 0;
++        const Trace mixed = decode_rows(together, seqs, past, step.take);
++        // equal splits would pass the comparison below without ever grouping
++        const bool equal_step = std::all_of(step.take.begin(), step.take.end(),
++                [&](uint32_t take) { return take == step.take.front(); });
++        CHECK(grouped || equal_step ? ubatches == 1 : ubatches > 1);
++        Trace reference;
++        for (const auto seq : seqs) {
++            const Trace rows = decode_rows(apart, {seq}, past, step.take);
++            reference.insert(reference.end(), rows.begin(), rows.end());
++        }
++        CHECK(reference.size() == mixed.size());
++        maximum = std::transform_reduce(reference.begin(), reference.end(), mixed.begin(), maximum,
++                [](float a, float b) { return std::max(a, b); }, row_difference);
++        for (const auto seq : seqs) {
++            past[seq] += static_cast<llama_pos>(step.take[seq]);
++            if (step.reject[seq] == 0) { continue; }
++            const llama_pos kept = past[seq] - static_cast<llama_pos>(step.reject[seq]);
++            const bool rejected = llama_memory_seq_rm(llama_get_memory(together.ctx), seq, kept, -1);
++            CHECK(rejected == llama_memory_seq_rm(llama_get_memory(apart.ctx), seq, kept, -1));
++            CHECK(rejected == (retention > 0 || !recurrent(together)));
++            if (rejected) { past[seq] = kept; }
++        }
++    }
++    llama_set_trace_span_callback(nullptr, nullptr);
++    std::fprintf(stderr, "MIXED_STEPS retention=%u grouped=%d steps=%zu max_rel=%.9g limit=%.9g\n",
++            retention, grouped ? 1 : 0, mixed_steps.size(), maximum, batch_shape_limit);
++    CHECK(maximum <= batch_shape_limit);
++}
++
++void defaults(const char * path) {
++    CHECK(llama_context_default_params().n_rs_seq == 0);
++    {
++        auto config = config_for(2);
++        auto model = open(path, &config);
++        check_retention(model, 2);
++    }
++    {
++        auto model = open(path, nullptr);
++        check_retention(model, 2);
++    }
++    {
++        auto config = config_for(1);
++        auto model = open(path, &config);
++        check_retention(model, 1);
++    }
++}
++} // namespace
++
++int main(int argc, char ** argv) {
++    CHECK(argc == 2 || (argc == 3 && std::string(argv[2]) == "gpu"));
++    test_gpu = argc == 3;
++    if (!test_gpu) {
++        // Keep portable correctness strictly CPU-only, including NULL config.
++        ggml_backend_register(ggml_backend_cpu_reg());
++    }
++    llama_backend_init();
++    if (test_gpu) {
++        auto * device = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_GPU);
++        if (!device) { device = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_IGPU); }
++        CHECK(device != nullptr);
++        test_backend = ggml_backend_dev_name(device);
++    }
++    std::fprintf(stderr, "TEST_BACKEND name=%s gpu=%d\n", test_backend, test_gpu);
++    const char * override_depth = std::getenv("SKIPPY_RS_SEQ");
++    CHECK(override_depth == nullptr || override_depth[0] == '\0');
++    defaults(argv[1]);
++    auto off_config = config_for(0);
++    auto retained_config = config_for(2);
++    auto off = open(argv[1], &off_config);
++    auto retained = open(argv[1], &retained_config);
++    check_retention(off, 0);
++    check_retention(retained, 2);
++    compare(cache_continuation(off, argv[1], off_config),
++            cache_continuation(retained, argv[1], retained_config), "zero-versus-two");
++    cross_mode_restore(off, retained);
++    cross_mode_restore(retained, off);
++    mixed_steps_match_apart(argv[1], 0, false);
++    mixed_steps_match_apart(argv[1], 2, false);
++    mixed_steps_match_apart(argv[1], 2, true);
++    std::fprintf(stderr, "RECURRENT_RETENTION defaults=2 explicit_off=0 positive=1 teacher_steps=32 PASS\n");
++    return 0;
++}

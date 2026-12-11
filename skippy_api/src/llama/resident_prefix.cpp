@@ -2,7 +2,6 @@
 
 #include "llama/kv_pages.h"
 #include "skippy/narrow.h"
-#include "skippy/runtime.h"
 
 #include <algorithm>
 #include <array>
@@ -143,11 +142,11 @@ validate_resident_context_and_seq(const llama_context* ctx, LaneBound lane_count
 }
 
 [[nodiscard]] std::expected<std::uint64_t, StateFailure>
-memory_used_cells_raw(skippy_session* session) noexcept {
-    if (session == nullptr) {
+memory_used_cells_raw(StagedSession& session) noexcept {
+    if (!session.is_open()) {
         return fail_invalid("an active session is required");
     }
-    const llama_context* const ctx = skippy_session_llama_context(session);
+    const llama_context* const ctx = session.llama_context();
     if (ctx == nullptr) {
         return fail_invalid("an active session is required");
     }
@@ -621,30 +620,27 @@ context_memory_used_attention_cells(const llama_context* ctx) noexcept {
 // NOLINTEND(skippy-no-raw-pointer)
 
 std::uint32_t memory_cache_capabilities(const StagedModel& model) noexcept {
-    // NOLINTNEXTLINE(skippy-no-raw-pointer): borrowed llama_context handle owned by skippy_model
-    const llama_context* const ctx =
-        model.native() != nullptr ? skippy_model_llama_context(model.native()) : nullptr;
+    // NOLINTNEXTLINE(skippy-no-raw-pointer): borrowed llama_context handle owned by StagedModel
+    const llama_context* const ctx = model.is_open() ? model.llama_context() : nullptr;
     const auto caps = context_memory_cache_capabilities(ctx);
     return caps.has_value() ? caps->raw_bits() : 0U;
 }
 
 std::uint32_t kv_pool_cells(const StagedModel& model) noexcept {
-    // NOLINTNEXTLINE(skippy-no-raw-pointer): borrowed llama_context handle owned by skippy_model
-    const llama_context* const ctx =
-        model.native() != nullptr ? skippy_model_llama_context(model.native()) : nullptr;
+    // NOLINTNEXTLINE(skippy-no-raw-pointer): borrowed llama_context handle owned by StagedModel
+    const llama_context* const ctx = model.is_open() ? model.llama_context() : nullptr;
     return context_kv_pool_cells(ctx);
 }
 
 std::uint32_t checkpoint_parts(const StagedModel& model) noexcept {
-    // NOLINTNEXTLINE(skippy-no-raw-pointer): borrowed llama_context handle owned by skippy_model
-    const llama_context* const ctx =
-        model.native() != nullptr ? skippy_model_llama_context(model.native()) : nullptr;
+    // NOLINTNEXTLINE(skippy-no-raw-pointer): borrowed llama_context handle owned by StagedModel
+    const llama_context* const ctx = model.is_open() ? model.llama_context() : nullptr;
     const auto parts = context_checkpoint_parts(ctx);
     return parts.has_value() ? parts->raw_bits() : 0U;
 }
 
 std::expected<std::uint64_t, StateFailure> memory_used_cells(StagedSession& session) noexcept {
-    return memory_used_cells_raw(session.native());
+    return memory_used_cells_raw(session);
 }
 
 } // namespace skippy::llama

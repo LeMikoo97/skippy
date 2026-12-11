@@ -5,9 +5,9 @@ use crate::dynamic;
 #[cfg(not(feature = "dynamic-runtime"))]
 use crate::static_bindings;
 
-use crate::{Error, Model, Opaque, RuntimeConfig, SkippyRuntimeEventReporterV1, Status};
+use crate::Opaque;
 #[cfg(not(feature = "dynamic-runtime"))]
-use crate::{LlamaPerfContextData, LlamaPerfContextFn, SkippyModelAttachMtpDraftModelFn};
+use crate::{LlamaPerfContextData, LlamaPerfContextFn};
 
 #[cfg(not(feature = "dynamic-runtime"))]
 /// Mark the statically linked native runtime as already available.
@@ -60,24 +60,39 @@ impl std::fmt::Display for NativeRuntimeLoadError {
 
 impl std::error::Error for NativeRuntimeLoadError {}
 
-#[cfg(feature = "dynamic-runtime")]
-/// Returns the skippy ABI feature bitmask.
-/// Requires the native runtime to be loaded first (checked by caller).
-pub fn skippy_abi_features() -> u64 {
-    try_abi_features().expect("skippy_abi_features not available in loaded runtime")
-}
-
-/// Returns the Skippy ABI feature bitmask when the loaded dynamic runtime
-/// exports feature probing.
-#[cfg(feature = "dynamic-runtime")]
+/// Probes native ABI capabilities exposed by the loaded runtime via
+/// `llama_*` symbols. Returns `None` in dynamic mode before a runtime is loaded.
 pub fn try_abi_features() -> Option<u64> {
-    dynamic::skippy_abi_features_optional().map(|features| unsafe { features() })
+    #[cfg(feature = "dynamic-runtime")]
+    if !dynamic::native_runtime_loaded() {
+        return None;
+    }
+    let mut mask = crate::FEATURE_STAGE_PLAN
+        | crate::FEATURE_BACKEND_DEVICES
+        | crate::FEATURE_NATIVE_MTP_N1
+        | crate::FEATURE_NGRAM_CACHE_DRAFT
+        | crate::FEATURE_MTP_MULTIMODAL
+        | crate::FEATURE_ITERATION_BATCH
+        | crate::FEATURE_ACTIVATION_BOUNDARY
+        | crate::FEATURE_CACHEGEN_KV_PAGE;
+    if crate::native_symbol::LLAMA_SET_RUNTIME_EVENT_CALLBACK.present()
+        && crate::native_symbol::LLAMA_CLEAR_RUNTIME_EVENT_CALLBACK.present()
+    {
+        mask |= crate::FEATURE_RUNTIME_EVENTS | crate::FEATURE_RUNTIME_EVENT_REPORTER;
+    }
+    if crate::native_symbol::LLAMA_EMIT_RUNTIME_EVENT_V1.present() {
+        mask |= crate::FEATURE_MODEL_LOAD_EVENTS_V2
+            | crate::FEATURE_KV_EVENTS
+            | crate::FEATURE_DEVICE_EVENTS
+            | crate::FEATURE_DIAGNOSTIC_EVENTS
+            | crate::FEATURE_UNLOAD_EVENTS;
+    }
+    Some(mask)
 }
 
-/// Returns the active Skippy ABI feature bitmask through a safe Rust wrapper.
-#[cfg(feature = "dynamic-runtime")]
+/// Returns the active native ABI capability bitmask.
 pub fn abi_features() -> u64 {
-    skippy_abi_features()
+    try_abi_features().expect("native runtime library must be loaded before probing abi_features")
 }
 
 /// Reports whether the loaded model uses recurrent state when the native
@@ -188,57 +203,6 @@ pub unsafe fn llama_model_is_diffusion(model: *const Opaque) -> Option<bool> {
     {
         Some(unsafe { static_bindings::llama_model_is_diffusion(model.cast()) })
     }
-}
-
-/// Returns the statically linked Skippy ABI feature bitmask.
-#[cfg(not(feature = "dynamic-runtime"))]
-pub fn try_abi_features() -> Option<u64> {
-    // SAFETY: the statically linked ABI exposes this nullary query with no
-    // caller-owned pointers or lifetime requirements.
-    Some(unsafe { static_bindings::skippy_abi_features() })
-}
-
-/// Returns the statically linked Skippy ABI feature bitmask.
-#[cfg(not(feature = "dynamic-runtime"))]
-pub fn abi_features() -> u64 {
-    // SAFETY: the statically linked ABI exposes this nullary query with no
-    // caller-owned pointers or lifetime requirements.
-    unsafe { static_bindings::skippy_abi_features() }
-}
-
-#[cfg(not(feature = "dynamic-runtime"))]
-pub fn skippy_model_attach_mtp_draft_model_fn() -> Option<SkippyModelAttachMtpDraftModelFn> {
-    Some(static_bindings::skippy_model_attach_mtp_draft_model)
-}
-
-pub(crate) type SkippyModelOpenWithEventsFn = unsafe extern "C" fn(
-    path: *const c_char,
-    config: *const RuntimeConfig,
-    reporter: *const SkippyRuntimeEventReporterV1,
-    out_model: *mut *mut Model,
-    out_error: *mut *mut Error,
-) -> Status;
-
-pub(crate) type SkippyModelOpenFromPartsWithEventsFn = unsafe extern "C" fn(
-    paths: *const *const c_char,
-    path_count: usize,
-    config: *const RuntimeConfig,
-    reporter: *const SkippyRuntimeEventReporterV1,
-    out_model: *mut *mut Model,
-    out_error: *mut *mut Error,
-) -> Status;
-
-// Static archives use the pinned ABI and may be linked without exporting
-// their symbols. Reference the functions directly so the linker retains them.
-#[cfg(not(feature = "dynamic-runtime"))]
-pub fn skippy_model_open_with_events_fn() -> Option<SkippyModelOpenWithEventsFn> {
-    Some(static_bindings::skippy_model_open_with_events)
-}
-
-#[cfg(not(feature = "dynamic-runtime"))]
-pub fn skippy_model_open_from_parts_with_events_fn() -> Option<SkippyModelOpenFromPartsWithEventsFn>
-{
-    Some(static_bindings::skippy_model_open_from_parts_with_events)
 }
 
 /// Graph reuse counters for a statically linked native runtime.

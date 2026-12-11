@@ -1,29 +1,17 @@
-From 92f0edc8b4deb49fef76a42fbdda73362fb8f229 Mon Sep 17 00:00:00 2001
+From 4223419f23f74a7a854cc5cde2b969a51d456046 Mon Sep 17 00:00:00 2001
 From: James Dumay <james@generalinference.xyz>
 Date: Tue, 13 Oct 2026 22:06:42 +1100
 Subject: [PATCH] feat(skippy): define graph-derived native ABI
 
 ---
- include/llama-stage-plan.h    | 277 +++++++++++++++++++++++++
- include/llama-stage.h         |  99 +++++++++++++++++++++++++++
- include/llama-state.h         | 242 ++++++++++++++++++++++
- include/llama.h               | 124 +++++++++++
- include/skippy.h              |  19 ++
- include/skippy/activation.h   |  66 ++++++
- include/skippy/common.h       | 143 +++++++++++++
- include/skippy/model_source.h |  84 ++++++++
- include/skippy/runtime.h      | 377 ++++++++++++++++++++++++++++++++++
- include/skippy/tokenization.h |  54 +++++
- 10 files changed, 1478 insertions(+)
+ include/llama-stage-plan.h | 277 +++++++++++++++++++++++++++++++++++++
+ include/llama-stage.h      | 199 ++++++++++++++++++++++++++
+ include/llama-state.h      | 253 +++++++++++++++++++++++++++++++++
+ include/llama.h            | 124 +++++++++++++++++
+ 4 files changed, 853 insertions(+)
  create mode 100644 include/llama-stage-plan.h
  create mode 100644 include/llama-stage.h
  create mode 100644 include/llama-state.h
- create mode 100644 include/skippy.h
- create mode 100644 include/skippy/activation.h
- create mode 100644 include/skippy/common.h
- create mode 100644 include/skippy/model_source.h
- create mode 100644 include/skippy/runtime.h
- create mode 100644 include/skippy/tokenization.h
 
 diff --git a/include/llama-stage-plan.h b/include/llama-stage-plan.h
 new file mode 100644
@@ -310,10 +298,10 @@ index 0000000000000000000000000000000000000000..9e9396d9caf8bbb340f9adfb20b8d0d0
 +#endif // LLAMA_STAGE_PLAN_H
 diff --git a/include/llama-stage.h b/include/llama-stage.h
 new file mode 100644
-index 0000000000000000000000000000000000000000..c4b0d800e7308a3afa9c4cb165ad2ba84d8c96bc
+index 0000000000000000000000000000000000000000..13e0d8fa7bab47278c85f9d7a1b721804e14d49f
 --- /dev/null
 +++ b/include/llama-stage.h
-@@ -0,0 +1,99 @@
+@@ -0,0 +1,199 @@
 +#ifndef LLAMA_STAGE_H
 +#define LLAMA_STAGE_H
 +
@@ -327,6 +315,26 @@ index 0000000000000000000000000000000000000000..c4b0d800e7308a3afa9c4cb165ad2ba8
 +extern "C" {
 +#endif
 +
++#define LLAMA_SKIPPY_ABI_VERSION_MAJOR 0
++#define LLAMA_SKIPPY_ABI_VERSION_MINOR 1
++#define LLAMA_SKIPPY_ABI_VERSION_PATCH 91
++
++#ifndef LLAMA_TRISTATE_AUTO
++#define LLAMA_TRISTATE_AUTO  (-1)
++#define LLAMA_TRISTATE_FALSE (0)
++#define LLAMA_TRISTATE_TRUE  (1)
++#endif
++
++#define LLAMA_STAGE_GRAPH_CONFIG_V1_ABI_VERSION 1
++
++#define LLAMA_GLM_DSA_POLICY_PROFILE_NONE 0
++#define LLAMA_GLM_DSA_POLICY_PROFILE_V1   1
++
++#define LLAMA_GLM_DSA_POLICY_DIRECT_SPARSE_ATTN                   (UINT32_C(1) << 0)
++#define LLAMA_GLM_DSA_POLICY_DIRECT_SPARSE_PREFILL                (UINT32_C(1) << 1)
++#define LLAMA_GLM_DSA_POLICY_DISABLE_COMPACT_FLASH_ATTN           (UINT32_C(1) << 2)
++#define LLAMA_GLM_DSA_POLICY_UNPROVEN_LARGE_DIRECT_SPARSE_PREFILL (UINT32_C(1) << 3)
++
 +#define LLAMA_ACTIVATION_FRAME_VERSION 2
 +#define LLAMA_ACTIVATION_BOUNDARY_DESC_VERSION 2
 +#define LLAMA_ACTIVATION_IDENTITY_BYTES 32
@@ -334,6 +342,78 @@ index 0000000000000000000000000000000000000000..c4b0d800e7308a3afa9c4cb165ad2ba8
 +#define LLAMA_ACTIVATION_MAX_PARTS 16
 +
 +#define LLAMA_ACTIVATION_PART_OPTIONAL (UINT32_C(1) << 0)
++
++struct llama_skippy_abi_version {
++    uint32_t major;
++    uint32_t minor;
++    uint32_t patch;
++};
++
++struct llama_stage_graph_config {
++    uint32_t abi_version;
++    uint32_t struct_size;
++    int32_t  stage_index;
++    int32_t  layer_start;
++    int32_t  layer_end;
++    uint32_t n_rs_resident;
++    const char * execution_contract;
++    const char * const * resident_tensor_names;
++    size_t   resident_tensor_name_count;
++    const char * const * activation_import_identities;
++    const char * const * activation_import_bindings;
++    size_t   activation_import_count;
++    const char * const * activation_export_identities;
++    const char * const * activation_export_bindings;
++    size_t   activation_export_count;
++    int32_t  glm_dsa_policy_profile;
++    uint32_t glm_dsa_policy_flags;
++    int32_t  glm_dsa_short_prefill_max_tokens;
++    int32_t  glm_dsa_direct_sparse_decode_max_top_k;
++    uint64_t glm_dsa_dense_sparse_mask_max_bytes;
++    int32_t  glm_dsa_compact_flash_min_kv;
++    int32_t  kv_row_attention;
++    int32_t  host_expert_layer_start;
++    int32_t  host_expert_layer_end;
++    int32_t  reserved;
++};
++
++LLAMA_API struct llama_skippy_abi_version llama_skippy_abi_version(void);
++
++LLAMA_API uint64_t llama_skippy_abi_fingerprint(void);
++
++LLAMA_API struct llama_stage_graph_config llama_stage_graph_config_default(void);
++
++LLAMA_API struct llama_model * llama_model_load_from_file_stage(
++        const char * path,
++        struct llama_model_params params,
++        int32_t layer_start,
++        int32_t layer_end,
++        const char * const * resident_tensors,
++        size_t n_resident,
++        int32_t host_expert_start,
++        int32_t host_expert_end,
++        char * err_buf,
++        size_t err_cap);
++
++LLAMA_API struct llama_model * llama_model_load_from_parts_stage(
++        const char * const * paths,
++        size_t n_paths,
++        struct llama_model_params params,
++        int32_t layer_start,
++        int32_t layer_end,
++        const char * const * resident_tensors,
++        size_t n_resident,
++        int32_t host_expert_start,
++        int32_t host_expert_end,
++        char * err_buf,
++        size_t err_cap);
++
++LLAMA_API struct llama_context * llama_init_from_model_stage(
++        struct llama_model * model,
++        struct llama_context_params params,
++        const struct llama_stage_graph_config * stage_cfg,
++        char * err_buf,
++        size_t err_cap);
 +
 +struct llama_activation_part_desc {
 +    uint8_t identity[LLAMA_ACTIVATION_IDENTITY_BYTES];
@@ -353,6 +433,14 @@ index 0000000000000000000000000000000000000000..c4b0d800e7308a3afa9c4cb165ad2ba8
 +    uint8_t frontier_identity[LLAMA_ACTIVATION_IDENTITY_BYTES];
 +    struct llama_activation_part_desc parts[LLAMA_ACTIVATION_MAX_PARTS];
 +};
++
++LLAMA_API bool llama_context_get_input_activation_boundary(
++        const struct llama_context * ctx,
++        struct llama_activation_boundary_desc * out_desc);
++
++LLAMA_API bool llama_context_get_output_activation_boundary(
++        const struct llama_context * ctx,
++        struct llama_activation_boundary_desc * out_desc);
 +
 +struct llama_activation_frame_desc {
 +    uint32_t version;
@@ -415,10 +503,10 @@ index 0000000000000000000000000000000000000000..c4b0d800e7308a3afa9c4cb165ad2ba8
 +#endif // LLAMA_STAGE_H
 diff --git a/include/llama-state.h b/include/llama-state.h
 new file mode 100644
-index 0000000000000000000000000000000000000000..383b79168736880826b620d84a8940518759cb6d
+index 0000000000000000000000000000000000000000..a9bf14b7a346be7e457d39d45099ac7c174b6981
 --- /dev/null
 +++ b/include/llama-state.h
-@@ -0,0 +1,242 @@
+@@ -0,0 +1,253 @@
 +#ifndef LLAMA_STATE_H
 +#define LLAMA_STATE_H
 +
@@ -656,6 +744,17 @@ index 0000000000000000000000000000000000000000..383b79168736880826b620d84a894051
 +        char * err_buf,
 +        size_t err_cap);
 +
++struct llama_kv_memory_config {
++    int32_t kv_lazy_clear;
++    int32_t kv_release_pages;
++    int32_t kv_row_attention;
++};
++
++/** @brief Applies KV cache lazy-clear and page-release policy to every attention cache owned by `ctx`. */
++LLAMA_API void llama_context_apply_kv_memory_config(
++        struct llama_context * ctx,
++        const struct llama_kv_memory_config * config);
++
 +#ifdef __cplusplus
 +}
 +#endif
@@ -796,782 +895,3 @@ index 9cc17a82b529098c8849f3f023f22818bf3d64eb..ff573065f727bc3ec5666e3893dc44c6
      //
      // Performance utils
      //
-diff --git a/include/skippy.h b/include/skippy.h
-new file mode 100644
-index 0000000000000000000000000000000000000000..b740fd0006a003dec6dc8aec51466dbf31c7ef45
---- /dev/null
-+++ b/include/skippy.h
-@@ -0,0 +1,19 @@
-+#ifndef SKIPPY_H
-+#define SKIPPY_H
-+
-+/**
-+ * @file skippy.h
-+ * @brief Umbrella include for the capability-oriented Skippy C API.
-+ *
-+ * Include a narrower header when a consumer only needs one capability. This
-+ * file exists for consumers that want the complete staged-runtime surface.
-+ */
-+
-+// Public umbrella for the capability-oriented Skippy C API.
-+#include "skippy/common.h"
-+#include "skippy/runtime.h"
-+#include "skippy/model_source.h"
-+#include "skippy/activation.h"
-+#include "skippy/tokenization.h"
-+
-+#endif // SKIPPY_H
-diff --git a/include/skippy/activation.h b/include/skippy/activation.h
-new file mode 100644
-index 0000000000000000000000000000000000000000..673c1d81cafffd797ac6a63b34e0f48e4ed8d927
---- /dev/null
-+++ b/include/skippy/activation.h
-@@ -0,0 +1,66 @@
-+#ifndef SKIPPY_ACTIVATION_H
-+#define SKIPPY_ACTIVATION_H
-+
-+/**
-+ * @file skippy/activation.h
-+ * @brief Describes activation-frame payloads exchanged between stages.
-+ *
-+ * The descriptor carries a typed directory for every tensor crossing a stage
-+ * frontier. Parts are matched by planner identity rather than model family.
-+ */
-+
-+#include "common.h"
-+
-+#ifdef __cplusplus
-+extern "C" {
-+#endif
-+
-+#define SKIPPY_ACTIVATION_FRAME_VERSION 2
-+#define SKIPPY_ACTIVATION_BOUNDARY_DESC_VERSION 2
-+#define SKIPPY_ACTIVATION_IDENTITY_BYTES 32
-+#define SKIPPY_ACTIVATION_MAX_DIMS 4
-+#define SKIPPY_ACTIVATION_MAX_PARTS 16
-+
-+#define SKIPPY_ACTIVATION_PART_OPTIONAL (UINT32_C(1) << 0)
-+
-+/** @brief One typed tensor in a stage-frontier frame. */
-+struct skippy_activation_part_desc {
-+    uint8_t identity[SKIPPY_ACTIVATION_IDENTITY_BYTES];
-+    uint32_t ggml_type;
-+    uint32_t rank;
-+    int32_t token_axis;
-+    uint32_t flags;
-+    int64_t dimensions[SKIPPY_ACTIVATION_MAX_DIMS];
-+    uint64_t byte_strides[SKIPPY_ACTIVATION_MAX_DIMS];
-+    uint64_t payload_offset;
-+    uint64_t payload_bytes;
-+};
-+
-+/** @brief Stable, graph-observed multipart contract at one stage edge. */
-+struct skippy_activation_boundary_desc {
-+    uint32_t version;
-+    uint32_t part_count;
-+    uint8_t frontier_identity[SKIPPY_ACTIVATION_IDENTITY_BYTES];
-+    struct skippy_activation_part_desc parts[SKIPPY_ACTIVATION_MAX_PARTS];
-+};
-+
-+/** @brief Metadata for an activation payload passed between staged runtimes. */
-+struct skippy_activation_desc {
-+    uint32_t version;
-+    int32_t producer_stage_index;
-+    int32_t layer_start;
-+    int32_t layer_end;
-+    uint32_t token_count;
-+    uint32_t sequence_count;
-+    uint32_t part_count;
-+    uint32_t reserved;
-+    uint64_t payload_bytes;
-+    uint8_t frontier_identity[SKIPPY_ACTIVATION_IDENTITY_BYTES];
-+    struct skippy_activation_part_desc parts[SKIPPY_ACTIVATION_MAX_PARTS];
-+};
-+
-+#ifdef __cplusplus
-+}
-+#endif
-+
-+#endif // SKIPPY_ACTIVATION_H
-diff --git a/include/skippy/common.h b/include/skippy/common.h
-new file mode 100644
-index 0000000000000000000000000000000000000000..c6294e7111ae2c25023fae4ccf19fdf2c77f32d2
---- /dev/null
-+++ b/include/skippy/common.h
-@@ -0,0 +1,143 @@
-+#ifndef SKIPPY_COMMON_H
-+#define SKIPPY_COMMON_H
-+
-+/**
-+ * @file skippy/common.h
-+ * @brief ABI versioning, feature discovery, status codes, and errors.
-+ *
-+ * Every other public Skippy header depends on this capability boundary. The
-+ * ABI is intentionally C-compatible so Rust and other native callers do not
-+ * depend on private llama.cpp C++ layouts.
-+ */
-+
-+#include "../llama.h"
-+#include "stdbool.h"
-+#include "stddef.h"
-+#include "stdint.h"
-+
-+#if defined(LLAMA_SHARED) && defined(_WIN32) && !defined(__MINGW32__)
-+#    ifdef SKIPPY_COMMON_BUILD
-+#        define SKIPPY_COMMON_API __declspec(dllexport)
-+#    else
-+#        define SKIPPY_COMMON_API __declspec(dllimport)
-+#    endif
-+#elif defined(LLAMA_SHARED)
-+#    define SKIPPY_COMMON_API __attribute__((visibility("default")))
-+#else
-+#    define SKIPPY_COMMON_API
-+#endif
-+
-+#ifdef __cplusplus
-+extern "C" {
-+#endif
-+
-+// Experimental ABI for layer-range staged inference.
-+//
-+// This header is intentionally a capability boundary. It exposes opaque handles
-+// and plain C structs so Rust orchestration code can use llama.cpp model
-+// execution, tokenization, GGUF metadata, and GGUF writing without depending on
-+// private C++ layouts.
-+//
-+// Stability note:
-+// - ABI version 0 is experimental.
-+// - Callers must feature-probe before use.
-+// - Names, structs, and ownership rules may change until cross-family staged
-+//   runtime validation has completed.
-+
-+#define SKIPPY_ABI_VERSION_MAJOR 0
-+#define SKIPPY_ABI_VERSION_MINOR 1
-+#define SKIPPY_ABI_VERSION_PATCH 68
-+
-+#if defined(_MSC_VER)
-+#define SKIPPY_DEPRECATED(message) __declspec(deprecated(message))
-+#elif defined(__GNUC__) || defined(__clang__)
-+#define SKIPPY_DEPRECATED(message) __attribute__((deprecated(message)))
-+#else
-+#define SKIPPY_DEPRECATED(message)
-+#endif
-+
-+enum skippy_feature {
-+    SKIPPY_FEATURE_RUNTIME_SLICE          = 1 << 0,
-+    SKIPPY_FEATURE_LAYER_PACKAGE          = 1 << 1,
-+    SKIPPY_FEATURE_ARTIFACT_SLICE         = 1 << 2,
-+    SKIPPY_FEATURE_MODEL_INTROSPECTION    = 1 << 3,
-+    SKIPPY_FEATURE_STATE_IMPORT_EXPORT    = 1 << 5,
-+    SKIPPY_FEATURE_TOKENIZE_DETOKENIZE    = 1 << 6,
-+    SKIPPY_FEATURE_ACTIVATION_FRAME       = 1 << 7,
-+    SKIPPY_FEATURE_NATIVE_KV_PAGE         = 1 << 8,
-+    SKIPPY_FEATURE_SESSION_RESET          = 1 << 9,
-+    SKIPPY_FEATURE_BATCH_VERIFY           = 1 << 10,
-+    SKIPPY_FEATURE_CHAT_TEMPLATE          = 1 << 11,
-+    SKIPPY_FEATURE_SAMPLING_CONFIG        = 1 << 12,
-+    SKIPPY_FEATURE_BATCH_VERIFY_FRAME     = 1 << 13,
-+    SKIPPY_FEATURE_RECURRENT_STATE        = 1 << 14,
-+    SKIPPY_FEATURE_LOGIT_BIAS             = 1 << 15,
-+    SKIPPY_FEATURE_SESSION_TRIM           = 1 << 16,
-+    SKIPPY_FEATURE_STAGE_PLAN             = 1 << 17,
-+    SKIPPY_FEATURE_PACKAGE_PART_LOAD      = 1 << 18,
-+    SKIPPY_FEATURE_EXTERNAL_MEDIA_PREFILL = 1 << 20,
-+    SKIPPY_FEATURE_CHAT_TEMPLATE_TOOLS    = 1 << 21,
-+    SKIPPY_FEATURE_CHAT_SAMPLING_GRAMMAR  = 1 << 22,
-+    SKIPPY_FEATURE_BACKEND_DEVICES        = 1 << 23,
-+    SKIPPY_FEATURE_RUNTIME_EVENTS         = 1 << 24,
-+    SKIPPY_FEATURE_NATIVE_MTP_N1          = 1 << 25,
-+    SKIPPY_FEATURE_NGRAM_CACHE_DRAFT      = 1 << 26,
-+    SKIPPY_FEATURE_MTP_MULTIMODAL         = 1 << 27,
-+    SKIPPY_FEATURE_ITERATION_BATCH        = 1 << 28,
-+    SKIPPY_FEATURE_ACTIVATION_BOUNDARY     = 1 << 29,
-+    SKIPPY_FEATURE_MODEL_SOURCE            = 1 << 30,
-+};
-+
-+// Feature bit 31 is declared as a `uint64_t` constant, not an `enum
-+// skippy_feature` member: later bits in this same numbering space (32-36,
-+// added by sibling capability patches) exceed the range a C11 `enum`'s
-+// underlying type is portably guaranteed to hold (ISO C11 6.7.2.2p4 only
-+// requires the type to represent `int`-range values). Bit 31 is kept
-+// consistent with those siblings rather than split across two declaration
-+// styles. `skippy_abi_features()` already returns `uint64_t`, so callers
-+// combine these with the enum bits identically either way.
-+#define SKIPPY_FEATURE_RUNTIME_EVENT_REPORTER ((uint64_t)1 << 31)
-+#define SKIPPY_FEATURE_MODEL_LOAD_EVENTS_V2   ((uint64_t)1 << 32)
-+#define SKIPPY_FEATURE_KV_EVENTS              ((uint64_t)1 << 33)
-+#define SKIPPY_FEATURE_DEVICE_EVENTS          ((uint64_t)1 << 34)
-+#define SKIPPY_FEATURE_DIAGNOSTIC_EVENTS      ((uint64_t)1 << 35)
-+#define SKIPPY_FEATURE_UNLOAD_EVENTS          ((uint64_t)1 << 36)
-+
-+#define SKIPPY_FEATURE_CACHEGEN_KV_PAGE       (UINT64_C(1) << 39)
-+
-+enum skippy_status {
-+    SKIPPY_STATUS_OK                      = 0,
-+    SKIPPY_STATUS_ERROR                   = 1,
-+    SKIPPY_STATUS_INVALID_ARGUMENT        = 2,
-+    SKIPPY_STATUS_UNSUPPORTED             = 3,
-+    SKIPPY_STATUS_BUFFER_TOO_SMALL        = 4,
-+    SKIPPY_STATUS_IO_ERROR                = 5,
-+    SKIPPY_STATUS_MODEL_ERROR             = 6,
-+    SKIPPY_STATUS_RUNTIME_ERROR           = 7,
-+};
-+
-+struct skippy_error {
-+    enum skippy_status status;
-+    const char * message;
-+};
-+
-+struct skippy_abi_version {
-+    uint32_t major;
-+    uint32_t minor;
-+    uint32_t patch;
-+};
-+
-+/** @brief Returns the native Skippy ABI version exported by this runtime. */
-+LLAMA_API struct skippy_abi_version skippy_abi_version(void);
-+
-+/** @brief Returns the bitmask of optional capabilities compiled into the runtime. */
-+LLAMA_API uint64_t skippy_abi_features(void);
-+
-+/** @brief Releases an error returned through an `out_error` parameter. */
-+LLAMA_API void skippy_error_free(struct skippy_error * error);
-+
-+#ifdef __cplusplus
-+}
-+#endif
-+
-+#endif // SKIPPY_COMMON_H
-diff --git a/include/skippy/model_source.h b/include/skippy/model_source.h
-new file mode 100644
-index 0000000000000000000000000000000000000000..5d77f4804b3a34f9ccb7057d82846060c587ef37
---- /dev/null
-+++ b/include/skippy/model_source.h
-@@ -0,0 +1,84 @@
-+#ifndef SKIPPY_MODEL_SOURCE_H
-+#define SKIPPY_MODEL_SOURCE_H
-+
-+/**
-+ * @file skippy/model_source.h
-+ * @brief Callback-backed model construction and load-time quantization.
-+ */
-+
-+#include "common.h"
-+
-+#ifdef __cplusplus
-+extern "C" {
-+#endif
-+
-+struct skippy_model;
-+struct skippy_runtime_config;
-+
-+#define SKIPPY_MODEL_TENSOR_SOURCE_V1_ABI_VERSION 1
-+
-+/** @brief Supplies one canonical model tensor as F32 values during model construction.
-+ *
-+ * The callback is invoked synchronously and serially while
-+ * `skippy_model_open_from_source` is active. `tensor_name` and `destination`
-+ * are borrowed only for the callback duration; implementations must write
-+ * exactly `element_count` values and must not retain either pointer. On
-+ * failure, `out_message` may receive a borrowed NUL-terminated message that
-+ * remains valid until `skippy_model_open_from_source` returns.
-+ */
-+typedef enum skippy_status (*skippy_model_read_tensor_f32_callback)(
-+        const char * tensor_name,
-+        float * destination,
-+        size_t element_count,
-+        const char ** out_message,
-+        void * user_data);
-+
-+/** @brief One tensor's importance weights for low-bit quantization.
-+ *
-+ * `tensor_name` identifies the canonical llama.cpp tensor. `values` contains
-+ * exactly the weights expected by llama.cpp for that tensor. Both buffers are
-+ * borrowed for the synchronous model-open call and are never retained.
-+ */
-+struct skippy_model_imatrix_entry_v1 {
-+    const char * tensor_name;
-+    const float * values;
-+    size_t value_count;
-+};
-+
-+/** @brief Versioned callback source for direct checkpoint loading.
-+ *
-+ * The source and `user_data` are borrowed for the synchronous duration of
-+ * `skippy_model_open_from_source` and are never retained by the model.
-+ */
-+struct skippy_model_tensor_source_v1 {
-+    uint32_t abi_version;
-+    uint32_t struct_size;
-+    skippy_model_read_tensor_f32_callback read_tensor_f32;
-+    void * user_data;
-+    const struct skippy_model_imatrix_entry_v1 * imatrix;
-+    size_t imatrix_count;
-+};
-+
-+/** @brief Opens a model from metadata-only GGUF and callback-supplied tensor values.
-+ *
-+ * `metadata_gguf`, `source`, and `source->user_data` must remain valid for
-+ * this synchronous call and are not retained; tensor callbacks execute
-+ * synchronously before the function returns. `quantization_ftype` is a
-+ * llama_ftype value, or -1 to preserve the tensor types declared by
-+ * `metadata_gguf`. On success, `out_model` owns the resulting model and must
-+ * be released with `skippy_model_free`.
-+ */
-+LLAMA_API enum skippy_status skippy_model_open_from_source(
-+        const void * metadata_gguf,
-+        size_t metadata_gguf_size,
-+        const struct skippy_model_tensor_source_v1 * source,
-+        int32_t quantization_ftype,
-+        const struct skippy_runtime_config * config,
-+        struct skippy_model ** out_model,
-+        struct skippy_error ** out_error);
-+
-+#ifdef __cplusplus
-+}
-+#endif
-+
-+#endif // SKIPPY_MODEL_SOURCE_H
-diff --git a/include/skippy/runtime.h b/include/skippy/runtime.h
-new file mode 100644
-index 0000000000000000000000000000000000000000..92be7aee239fb43be6c1c09b79f4684c144d9a54
---- /dev/null
-+++ b/include/skippy/runtime.h
-@@ -0,0 +1,377 @@
-+#ifndef SKIPPY_RUNTIME_H
-+#define SKIPPY_RUNTIME_H
-+
-+/**
-+ * @file skippy/runtime.h
-+ * @brief Model loading, session lifecycle, and llama.cpp context access.
-+ */
-+
-+#include "common.h"
-+
-+#ifdef __cplusplus
-+extern "C" {
-+#endif
-+
-+#define SKIPPY_RUNTIME_EVENT_V1_ABI_VERSION 1
-+
-+typedef uint32_t skippy_runtime_event_category;
-+enum {
-+    SKIPPY_RUNTIME_EVENT_CATEGORY_MODEL_OPEN = 1,
-+    SKIPPY_RUNTIME_EVENT_CATEGORY_BACKEND    = 2,
-+    SKIPPY_RUNTIME_EVENT_CATEGORY_SESSION    = 3,
-+    SKIPPY_RUNTIME_EVENT_CATEGORY_KV         = 4,
-+    SKIPPY_RUNTIME_EVENT_CATEGORY_WARNING    = 5,
-+    SKIPPY_RUNTIME_EVENT_CATEGORY_DEVICE     = 6,
-+    SKIPPY_RUNTIME_EVENT_CATEGORY_DIAGNOSTIC = 7,
-+    SKIPPY_RUNTIME_EVENT_CATEGORY_UNLOAD     = 8,
-+};
-+
-+typedef uint32_t skippy_runtime_event_kind;
-+enum {
-+    SKIPPY_RUNTIME_EVENT_KIND_MODEL_OPEN_STARTED       = 1,
-+    SKIPPY_RUNTIME_EVENT_KIND_MODEL_OPEN_PROGRESS      = 2,
-+    SKIPPY_RUNTIME_EVENT_KIND_BACKEND_DEVICE_SELECTED  = 3,
-+    SKIPPY_RUNTIME_EVENT_KIND_MODEL_OPEN_FINISHED      = 4,
-+    SKIPPY_RUNTIME_EVENT_KIND_MODEL_OPEN_FAILED_HANDLED = 5,
-+
-+    SKIPPY_RUNTIME_EVENT_KIND_MODEL_LOAD_PHASE_CHANGED       = 100,
-+    SKIPPY_RUNTIME_EVENT_KIND_MODEL_LOAD_MEMORY_ALLOCATED    = 101,
-+    SKIPPY_RUNTIME_EVENT_KIND_MODEL_LOAD_TENSORS_OFFLOADED   = 102,
-+    SKIPPY_RUNTIME_EVENT_KIND_MODEL_LOAD_TOKENIZER_READY     = 103,
-+    SKIPPY_RUNTIME_EVENT_KIND_MODEL_LOAD_AUX_COMPONENT_READY = 104,
-+
-+    SKIPPY_RUNTIME_EVENT_KIND_KV_INITIALIZED                  = 200,
-+    SKIPPY_RUNTIME_EVENT_KIND_KV_PRESSURE_CROSSED             = 201,
-+    SKIPPY_RUNTIME_EVENT_KIND_KV_PRESSURE_CLEARED             = 202,
-+    SKIPPY_RUNTIME_EVENT_KIND_KV_CONTEXT_APPROACHING_CAPACITY = 203,
-+    SKIPPY_RUNTIME_EVENT_KIND_KV_CONTEXT_CAPACITY_EXHAUSTED   = 204,
-+
-+    SKIPPY_RUNTIME_EVENT_KIND_DEVICE_BACKEND_INITIALIZED = 300,
-+    SKIPPY_RUNTIME_EVENT_KIND_DEVICE_READY               = 301,
-+    SKIPPY_RUNTIME_EVENT_KIND_DEVICE_DEGRADED            = 302,
-+    SKIPPY_RUNTIME_EVENT_KIND_DEVICE_UNAVAILABLE         = 303,
-+    SKIPPY_RUNTIME_EVENT_KIND_DEVICE_RECOVERED           = 304,
-+    SKIPPY_RUNTIME_EVENT_KIND_DEVICE_LOST                = 305,
-+    SKIPPY_RUNTIME_EVENT_KIND_DEVICE_RESOURCE_ALLOCATED  = 306,
-+    SKIPPY_RUNTIME_EVENT_KIND_DEVICE_OUT_OF_MEMORY       = 307,
-+    SKIPPY_RUNTIME_EVENT_KIND_DEVICE_FALLBACK_ACTIVATED  = 308,
-+
-+    SKIPPY_RUNTIME_EVENT_KIND_DIAGNOSTIC_WARNING_RAISED      = 400,
-+    SKIPPY_RUNTIME_EVENT_KIND_DIAGNOSTIC_WARNING_CLEARED     = 401,
-+    SKIPPY_RUNTIME_EVENT_KIND_DIAGNOSTIC_RECOVERABLE_FAILURE = 402,
-+    SKIPPY_RUNTIME_EVENT_KIND_DIAGNOSTIC_FATAL_FAILURE       = 403,
-+    SKIPPY_RUNTIME_EVENT_KIND_DIAGNOSTIC_INVARIANT_VIOLATION = 404,
-+
-+    SKIPPY_RUNTIME_EVENT_KIND_UNLOAD_STARTED          = 500,
-+    SKIPPY_RUNTIME_EVENT_KIND_UNLOAD_COMPLETED        = 501,
-+    SKIPPY_RUNTIME_EVENT_KIND_UNLOAD_FAILED           = 502,
-+    SKIPPY_RUNTIME_EVENT_KIND_UNLOAD_FORCED           = 503,
-+    SKIPPY_RUNTIME_EVENT_KIND_UNLOAD_SESSION_DRAINING = 504,
-+};
-+
-+typedef uint32_t skippy_runtime_event_emitter_kind;
-+enum {
-+    SKIPPY_RUNTIME_EVENT_EMITTER_UNKNOWN       = 0,
-+    SKIPPY_RUNTIME_EVENT_EMITTER_OPEN_THREAD   = 1,
-+    SKIPPY_RUNTIME_EVENT_EMITTER_WORKER_THREAD = 2,
-+};
-+
-+typedef uint32_t skippy_runtime_event_progress_unit;
-+enum {
-+    SKIPPY_RUNTIME_EVENT_PROGRESS_UNIT_NONE    = 0,
-+    SKIPPY_RUNTIME_EVENT_PROGRESS_UNIT_BYTES   = 1,
-+    SKIPPY_RUNTIME_EVENT_PROGRESS_UNIT_ITEMS   = 2,
-+    SKIPPY_RUNTIME_EVENT_PROGRESS_UNIT_TENSORS = 3,
-+    SKIPPY_RUNTIME_EVENT_PROGRESS_UNIT_STEPS   = 4,
-+};
-+
-+typedef uint32_t skippy_runtime_event_failure_code;
-+enum {
-+    SKIPPY_RUNTIME_EVENT_FAILURE_NONE             = 0,
-+    SKIPPY_RUNTIME_EVENT_FAILURE_INVALID_ARGUMENT = 1,
-+    SKIPPY_RUNTIME_EVENT_FAILURE_IO_ERROR         = 2,
-+    SKIPPY_RUNTIME_EVENT_FAILURE_MODEL_ERROR      = 3,
-+    SKIPPY_RUNTIME_EVENT_FAILURE_RUNTIME_ERROR    = 4,
-+    SKIPPY_RUNTIME_EVENT_FAILURE_BACKEND_ERROR    = 5,
-+    SKIPPY_RUNTIME_EVENT_FAILURE_CANCELLED        = 6,
-+    SKIPPY_RUNTIME_EVENT_FAILURE_INTERNAL_ERROR   = 7,
-+};
-+
-+/** @brief Versioned event payload delivered to a runtime event callback. */
-+struct skippy_runtime_event_v1 {
-+    uint32_t abi_version;
-+    uint32_t struct_size;
-+    skippy_runtime_event_category category;
-+    skippy_runtime_event_kind kind;
-+    skippy_runtime_event_emitter_kind emitter;
-+    uint32_t reserved0;
-+    uint64_t sequence;
-+    uint64_t timestamp_mono_ns;
-+    uint64_t model_id;
-+    uint64_t stage_id;
-+    uint64_t session_id;
-+    uint64_t progress_current;
-+    uint64_t progress_total;
-+    skippy_runtime_event_progress_unit progress_unit;
-+    skippy_runtime_event_failure_code failure_code;
-+    int32_t status;
-+    uint32_t reserved1;
-+    const char * detail_ptr;
-+    uint64_t detail_len;
-+
-+    uint64_t numeric_summary_0;
-+    uint64_t numeric_summary_1;
-+    uint64_t numeric_summary_2;
-+    uint64_t numeric_summary_3;
-+};
-+
-+/** @brief Callback type used by a runtime event reporter. */
-+typedef void (*skippy_runtime_event_callback)(
-+        const struct skippy_runtime_event_v1 * event,
-+        void * user_data);
-+
-+/** @brief Callback registration passed to model-open-with-events entrypoints. */
-+struct skippy_runtime_event_reporter_v1 {
-+    uint32_t abi_version;
-+    uint32_t struct_size;
-+    skippy_runtime_event_callback callback;
-+    void * user_data;
-+};
-+
-+enum skippy_load_mode {
-+    SKIPPY_LOAD_MODE_RUNTIME_SLICE        = 0,
-+    SKIPPY_LOAD_MODE_LAYER_PACKAGE        = 1,
-+    SKIPPY_LOAD_MODE_ARTIFACT_SLICE       = 2,
-+};
-+
-+/** @brief Selects whether a target loads no MTP tensors, integrated MTP tensors, or an external MTP sidecar. */
-+enum skippy_mtp_source {
-+    SKIPPY_MTP_SOURCE_DISABLED   = 0,
-+    SKIPPY_MTP_SOURCE_INTEGRATED = 1,
-+    SKIPPY_MTP_SOURCE_EXTERNAL   = 2,
-+};
-+
-+#define SKIPPY_GLM_DSA_POLICY_PROFILE_NONE     0
-+#define SKIPPY_GLM_DSA_POLICY_PROFILE_V1       1
-+
-+#define SKIPPY_GLM_DSA_POLICY_DIRECT_SPARSE_ATTN                  (UINT32_C(1) << 0)
-+#define SKIPPY_GLM_DSA_POLICY_DIRECT_SPARSE_PREFILL               (UINT32_C(1) << 1)
-+#define SKIPPY_GLM_DSA_POLICY_DISABLE_COMPACT_FLASH_ATTN          (UINT32_C(1) << 2)
-+#define SKIPPY_GLM_DSA_POLICY_UNPROVEN_LARGE_DIRECT_SPARSE_PREFILL (UINT32_C(1) << 3)
-+
-+struct skippy_model;
-+struct skippy_session;
-+struct skippy_activation_boundary_desc;
-+
-+/** @brief Model, stage, memory, cache, device, and family-policy load options. */
-+struct skippy_runtime_config {
-+    int32_t stage_index;
-+    int32_t layer_start;
-+    int32_t layer_end;
-+    int32_t ctx_size;
-+    int32_t lane_count;
-+    int32_t n_batch;
-+    int32_t n_ubatch;
-+    int32_t n_threads;
-+    int32_t n_threads_batch;
-+    int32_t n_gpu_layers;
-+    bool has_mmap_override;
-+    bool use_mmap;
-+    bool use_mlock;
-+    // Cache types: 0 selects F32, a positive value selects that ggml type,
-+    // and a negative value keeps llama.cpp's derived default.
-+    int32_t cache_type_k;
-+    int32_t cache_type_v;
-+    int32_t flash_attn_type;
-+
-+    enum skippy_load_mode load_mode;
-+
-+    bool disable_repack;
-+    bool use_mmap_prefetch;
-+    bool use_mmap_buffer;
-+    // Exact tensor closure for a graph-admitted stage. An empty closure means
-+    // an unsplit full-model load; there is no range-based loader fallback.
-+    const char * const * resident_tensor_names;
-+    size_t resident_tensor_name_count;
-+    /** @brief Planner-produced execution dependency contract for shared residency. */
-+    const char * execution_contract;
-+    const char * const * activation_import_identities;
-+    size_t activation_import_identity_count;
-+    const char * const * activation_import_bindings;
-+    const char * const * activation_export_identities;
-+    size_t activation_export_identity_count;
-+    const char * const * activation_export_bindings;
-+    enum skippy_mtp_source mtp_source;
-+
-+    // Optional ggml backend device name, for example "CUDA0", "MTL0",
-+    // "Vulkan1", or "CPU". When set, skippy loads the model only on that
-+    // backend device instead of relying on llama.cpp default device ordering.
-+    const char * selected_backend_device;
-+
-+    // Optional GLM-DSA execution policy resolved from package generation
-+    // metadata. Zero values preserve llama.cpp built-in/env behavior.
-+    int32_t  glm_dsa_policy_profile;
-+    uint32_t glm_dsa_policy_flags;
-+    int32_t  glm_dsa_short_prefill_max_tokens;
-+    int32_t  glm_dsa_direct_sparse_decode_max_top_k;
-+    uint64_t glm_dsa_dense_sparse_mask_max_bytes;
-+    int32_t  glm_dsa_compact_flash_min_kv;
-+
-+    // Tri-state KV/session controls resolved from `model_fit` config.
-+    /** @brief Whether K/V tensors are offloaded to the compute backend (mirrors upstream `offload_kqv`). */
-+    int32_t kv_offload;
-+    /** @brief Whether the KV cache is unified across sequences/lanes (mirrors upstream `kv_unified`). AUTO derives the setting from lane count; recurrent and hybrid models force it true. */
-+    int32_t kv_unified;
-+    /** @brief Whether sliding-window-attention layers use a full, unshifted cache window (mirrors upstream `swa_full`). */
-+    int32_t swa_full;
-+
-+    // Model-load and context-creation controls resolved from `hardware`
-+    // config.
-+    /** @brief Whether the backend offloads host tensor operations to device (mirrors upstream `op_offload`). SKIPPY_TRISTATE_AUTO preserves llama.cpp's derived default (enabled); FALSE/TRUE force the value. */
-+    int32_t op_offload;
-+    /** @brief Whether model loading bypasses the host buffer, allowing extra buffers to be used (mirrors upstream `no_host`). */
-+    bool no_host_buffer;
-+    /** @brief Whether to validate model tensor data while loading (mirrors upstream `check_tensors`). */
-+    bool check_tensors;
-+    /** @brief Forces direct I/O for model loading (mirrors upstream `LLAMA_LOAD_MODE_DIRECT_IO`), taking precedence over `use_mmap`/`use_mlock` when set. */
-+    bool use_direct_io;
-+    /** @brief Whether `main_gpu` below should override llama.cpp's derived GPU index. */
-+    bool has_main_gpu_override;
-+    /** @brief Explicit GPU index used for the entire model when `split_mode` resolves to `none`. Ignored unless `has_main_gpu_override` is set, and overridden by `selected_backend_device` when that is also set. */
-+    int32_t main_gpu;
-+    /** @brief How to split the model across multiple GPUs (mirrors upstream `llama_split_mode`). SKIPPY_TRISTATE_AUTO (-1) preserves llama.cpp's derived default; 0=none, 1=layer, 2=row, 3=tensor. */
-+    int32_t split_mode;
-+};
-+
-+/** @brief Returns a C-safe runtime configuration with all derived-default controls set to auto. */
-+LLAMA_API struct skippy_runtime_config skippy_runtime_config_default(void);
-+
-+/** @brief Sentinel for `skippy_runtime_config` tri-state fields: keep the derived default. */
-+#define SKIPPY_TRISTATE_AUTO  (-1)
-+/** @brief Sentinel for `skippy_runtime_config` tri-state fields: force false. */
-+#define SKIPPY_TRISTATE_FALSE (0)
-+/** @brief Sentinel for `skippy_runtime_config` tri-state fields: force true. */
-+#define SKIPPY_TRISTATE_TRUE  (1)
-+
-+/** @brief Opens a direct GGUF, runtime slice, layer package, or artifact slice. */
-+LLAMA_API enum skippy_status skippy_model_open(
-+        const char * path,
-+        const struct skippy_runtime_config * config,
-+        struct skippy_model ** out_model,
-+        struct skippy_error ** out_error);
-+
-+/** @brief Opens a model and reports operation-scoped lifecycle events. */
-+LLAMA_API enum skippy_status skippy_model_open_with_events(
-+        const char * path,
-+        const struct skippy_runtime_config * config,
-+        const struct skippy_runtime_event_reporter_v1 * reporter,
-+        struct skippy_model ** out_model,
-+        struct skippy_error ** out_error);
-+
-+/** @brief Attaches a native MTP draft model to an opened target model. */
-+LLAMA_API enum skippy_status skippy_model_attach_mtp_draft_model(
-+        struct skippy_model * target_model,
-+        const char * path,
-+        const struct skippy_runtime_config * config,
-+        struct skippy_error ** out_error);
-+
-+/** @brief Opens an ordered set of GGUF package parts as one model. */
-+LLAMA_API enum skippy_status skippy_model_open_from_parts(
-+        const char * const * paths,
-+        size_t path_count,
-+        const struct skippy_runtime_config * config,
-+        struct skippy_model ** out_model,
-+        struct skippy_error ** out_error);
-+
-+/** @brief Opens ordered GGUF parts and reports lifecycle events. */
-+LLAMA_API enum skippy_status skippy_model_open_from_parts_with_events(
-+        const char * const * paths,
-+        size_t path_count,
-+        const struct skippy_runtime_config * config,
-+        const struct skippy_runtime_event_reporter_v1 * reporter,
-+        struct skippy_model ** out_model,
-+        struct skippy_error ** out_error);
-+
-+/** @brief Releases an opened model handle. */
-+LLAMA_API enum skippy_status skippy_model_free(
-+        struct skippy_model * model,
-+        struct skippy_error ** out_error);
-+
-+/** @brief Returns the underlying llama.cpp model for native read-only integrations. */
-+LLAMA_API const struct llama_model * skippy_model_llama_model(
-+        const struct skippy_model * model);
-+
-+/** @brief Returns the underlying llama.cpp context for native integrations. */
-+LLAMA_API struct llama_context * skippy_model_llama_context(
-+        struct skippy_model * model);
-+
-+/** @brief Reads the configured stage graph's observed output boundary descriptor. */
-+LLAMA_API bool skippy_model_output_activation_boundary(
-+        const struct skippy_model * model,
-+        struct skippy_activation_boundary_desc * out_desc);
-+
-+/** @brief Reads the configured stage graph's observed input boundary descriptor. */
-+LLAMA_API bool skippy_model_input_activation_boundary(
-+        const struct skippy_model * model,
-+        struct skippy_activation_boundary_desc * out_desc);
-+
-+/** @brief Creates a fresh inference session for an opened model. */
-+LLAMA_API enum skippy_status skippy_session_create(
-+        struct skippy_model * model,
-+        struct skippy_session ** out_session,
-+        struct skippy_error ** out_error);
-+
-+/** @brief Returns the underlying llama.cpp context for native integrations. */
-+LLAMA_API struct llama_context * skippy_session_llama_context(
-+        struct skippy_session * session);
-+
-+/** @brief Returns the session's current token position. */
-+LLAMA_API int32_t skippy_session_position(
-+        const struct skippy_session * session);
-+
-+/** @brief Returns the llama.cpp sequence ID claimed by the session. */
-+LLAMA_API int32_t skippy_session_sequence_id(
-+        const struct skippy_session * session);
-+
-+/** @brief Begins a caller-managed external decode section. */
-+LLAMA_API enum skippy_status skippy_session_begin_external_decode(
-+        struct skippy_session * session,
-+        struct skippy_error ** out_error);
-+
-+/** @brief Ends a caller-managed external decode section. */
-+LLAMA_API enum skippy_status skippy_session_end_external_decode(
-+        struct skippy_session * session,
-+        struct skippy_error ** out_error);
-+
-+/** @brief Sets the session token position used by the next execution call. */
-+LLAMA_API enum skippy_status skippy_session_set_position(
-+        struct skippy_session * session,
-+        int32_t n_past,
-+        struct skippy_error ** out_error);
-+
-+/** @brief Restores token history after importing cached model state.
-+ * The count must equal the imported session position and the IDs must describe
-+ * that prefix. Call before suffix prefill or sampling. Rebuilds sampler/grammar
-+ * history while retaining the current request's chat sampling configuration.
-+ */
-+LLAMA_API enum skippy_status skippy_session_restore_token_history(
-+        struct skippy_session * session,
-+        const llama_token * token_ids,
-+        size_t token_count,
-+        struct skippy_error ** out_error);
-+
-+/** @brief Clears session state so the session can be reused. */
-+LLAMA_API enum skippy_status skippy_session_reset(
-+        struct skippy_session * session,
-+        struct skippy_error ** out_error);
-+
-+/** @brief Releases an inference session handle. */
-+LLAMA_API enum skippy_status skippy_session_free(
-+        struct skippy_session * session,
-+        struct skippy_error ** out_error);
-+
-+#ifdef __cplusplus
-+}
-+#endif
-+
-+#endif // SKIPPY_RUNTIME_H
-diff --git a/include/skippy/tokenization.h b/include/skippy/tokenization.h
-new file mode 100644
-index 0000000000000000000000000000000000000000..55f36d245a1270421eb04966c1e7c6da081d5210
---- /dev/null
-+++ b/include/skippy/tokenization.h
-@@ -0,0 +1,54 @@
-+#ifndef SKIPPY_TOKENIZATION_H
-+#define SKIPPY_TOKENIZATION_H
-+
-+/**
-+ * @file skippy/tokenization.h
-+ * @brief Token, detokenization, chat-template, and chat-response helpers.
-+ */
-+
-+#include "runtime.h"
-+
-+#ifdef __cplusplus
-+extern "C" {
-+#endif
-+
-+/** @brief Renders OpenAI-style JSON messages through the model chat template. */
-+SKIPPY_COMMON_API enum skippy_status skippy_apply_chat_template_json(
-+        struct skippy_model * model,
-+        const char * messages_json,
-+        const char * tools_json,
-+        const char * tool_choice_json,
-+        bool add_assistant,
-+        bool override_enable_thinking,
-+        bool enable_thinking,
-+        bool parallel_tool_calls,
-+        const char * reasoning_format,
-+        const char * chat_template_kwargs,
-+        const char * chat_template,
-+        bool use_jinja,
-+        const char * grammar,
-+        const char * json_schema,
-+        bool skip_chat_parsing,
-+        char * output_text,
-+        size_t output_text_capacity,
-+        size_t * out_text_bytes,
-+        char * output_metadata_json,
-+        size_t output_metadata_json_capacity,
-+        size_t * out_metadata_json_bytes,
-+        struct skippy_error ** out_error);
-+
-+/** @brief Parses generated chat text and template metadata into an OpenAI message. */
-+SKIPPY_COMMON_API enum skippy_status skippy_parse_chat_response_json(
-+        const char * generated_text,
-+        const char * metadata_json,
-+        bool is_partial,
-+        char * output_message_json,
-+        size_t output_message_json_capacity,
-+        size_t * out_message_json_bytes,
-+        struct skippy_error ** out_error);
-+
-+#ifdef __cplusplus
-+}
-+#endif
-+
-+#endif // SKIPPY_TOKENIZATION_H

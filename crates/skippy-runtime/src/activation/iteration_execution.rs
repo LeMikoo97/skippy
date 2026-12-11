@@ -190,7 +190,7 @@ impl StageSession {
             ));
         }
         for request in requests.iter_mut() {
-            if request.session.raw.is_null() {
+            if !request.session.is_active() {
                 return Err(runtime_native_error(
                     Status::InvalidArgument,
                     "an active session is required",
@@ -204,8 +204,7 @@ impl StageSession {
         let first_model = requests[0].session.model.clone().ok_or_else(|| {
             runtime_native_error(Status::InvalidArgument, "session has no native stage model")
         })?;
-        let first_ctx =
-            unsafe { skippy_ffi::skippy_session_llama_context(requests[0].session.raw) };
+        let first_ctx = requests[0].session.llama_context_ptr()?;
         let first_model_ptr = requests[0].session.model_raw;
         let role = first_model.stage_execution_role();
         let target = skippy::BatchExecutionTarget {
@@ -232,8 +231,8 @@ impl StageSession {
             .collect::<Vec<_>>();
         for (idx, request) in requests.iter().enumerate() {
             seq_ids.push(request.session.native_sequence_id()?);
-            session_ids.push(request.session.raw as usize as u64);
-            let lane_ctx = unsafe { skippy_ffi::skippy_session_llama_context(request.session.raw) };
+            session_ids.push(request.session.session_handle_id());
+            let lane_ctx = request.session.llama_context_ptr()?;
             context_ids.push(lane_ctx as usize as u64);
             model_ids.push(request.session.model_raw as usize as u64);
             parsed_inputs.push(

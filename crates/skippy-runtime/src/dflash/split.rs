@@ -755,12 +755,8 @@ impl StageModel {
         }
         let api = skippy_ffi::llama_draft::llama_draft_api()
             .ok_or_else(|| anyhow!("native runtime does not export the draft-context API"))?;
-        let probe = self.create_session()?;
-        let target_ctx: *mut Opaque =
-            unsafe { skippy_ffi::skippy_session_llama_context(probe.raw) }.cast();
-        if target_ctx.is_null() {
-            bail!("target session has no llama context");
-        }
+        let mut probe = self.create_session()?;
+        let target_ctx = probe.llama_context_ptr()?;
         let target_model = unsafe { (api.get_model)(target_ctx) };
         let n_embd = usize::try_from(unsafe { (api.model_n_embd)(target_model) })
             .ok()
@@ -784,7 +780,7 @@ impl StageModel {
             encoding,
         };
         if !layers.is_empty() {
-            super::refresh_target_program(&probe)?;
+            super::refresh_target_program(&mut probe)?;
         }
         drop(probe);
         self.install_dflash_capture(Arc::new(Mutex::new(capture)))?;

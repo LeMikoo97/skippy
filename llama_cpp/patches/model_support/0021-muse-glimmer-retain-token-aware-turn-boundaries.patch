@@ -1,4 +1,4 @@
-From 3144bc3ec8dad650a760c00f3a72b594c31b3574 Mon Sep 17 00:00:00 2001
+From 2bec4cf69844a95d1a065bf5ec6b69055aa34680 Mon Sep 17 00:00:00 2001
 From: Skippy CI <ci@skippy.local>
 Date: Wed, 25 Nov 2026 08:04:02 +1100
 Subject: [PATCH] muse-glimmer: retain token-aware continuation and turn

@@ -10,31 +10,24 @@ use std::ffi::{c_char, c_void};
 
 use crate::bindings;
 
-// Feature bits. Enum members come from `enum skippy_feature`; bits 31+ are
-// `uint64_t` constants in the header. Keep the historical short names: the
-// capability probe and family gating consume them by name.
-pub const FEATURE_STAGE_PLAN: u64 = bindings::skippy::skippy_feature::StagePlan as u64;
-pub const FEATURE_BACKEND_DEVICES: u64 = bindings::skippy::skippy_feature::BackendDevices as u64;
-pub const FEATURE_RUNTIME_EVENTS: u64 = bindings::skippy::skippy_feature::RuntimeEvents as u64;
-pub const FEATURE_NATIVE_MTP_N1: u64 = bindings::skippy::skippy_feature::NativeMtpN1 as u64;
-pub const FEATURE_NGRAM_CACHE_DRAFT: u64 = bindings::skippy::skippy_feature::NgramCacheDraft as u64;
-pub const FEATURE_MTP_MULTIMODAL: u64 = bindings::skippy::skippy_feature::MtpMultimodal as u64;
-pub const FEATURE_ITERATION_BATCH: u64 = bindings::skippy::skippy_feature::IterationBatch as u64;
-pub const FEATURE_ACTIVATION_BOUNDARY: u64 =
-    bindings::skippy::skippy_feature::ActivationBoundary as u64;
-pub const FEATURE_RUNTIME_EVENT_REPORTER: u64 =
-    bindings::skippy::skippy_ffi_bridge_feature_runtime_event_reporter;
-pub const FEATURE_MODEL_LOAD_EVENTS_V2: u64 =
-    bindings::skippy::skippy_ffi_bridge_feature_model_load_events_v2;
-pub const FEATURE_KV_EVENTS: u64 = bindings::skippy::skippy_ffi_bridge_feature_kv_events;
-pub const FEATURE_DEVICE_EVENTS: u64 = bindings::skippy::skippy_ffi_bridge_feature_device_events;
-pub const FEATURE_DIAGNOSTIC_EVENTS: u64 =
-    bindings::skippy::skippy_ffi_bridge_feature_diagnostic_events;
-pub const FEATURE_UNLOAD_EVENTS: u64 = bindings::skippy::skippy_ffi_bridge_feature_unload_events;
-pub const FEATURE_CACHEGEN_KV_PAGE: u64 =
-    bindings::skippy::skippy_ffi_bridge_feature_cachegen_kv_page;
+// Capability probe bits tracked by `skippy-runtime::capability_probe`.
+pub const FEATURE_STAGE_PLAN: u64 = 1 << 17;
+pub const FEATURE_BACKEND_DEVICES: u64 = 1 << 23;
+pub const FEATURE_RUNTIME_EVENTS: u64 = 1 << 24;
+pub const FEATURE_NATIVE_MTP_N1: u64 = 1 << 25;
+pub const FEATURE_NGRAM_CACHE_DRAFT: u64 = 1 << 26;
+pub const FEATURE_MTP_MULTIMODAL: u64 = 1 << 27;
+pub const FEATURE_ITERATION_BATCH: u64 = 1 << 28;
+pub const FEATURE_ACTIVATION_BOUNDARY: u64 = 1 << 29;
+pub const FEATURE_RUNTIME_EVENT_REPORTER: u64 = 1 << 31;
+pub const FEATURE_MODEL_LOAD_EVENTS_V2: u64 = 1 << 32;
+pub const FEATURE_KV_EVENTS: u64 = 1 << 33;
+pub const FEATURE_DEVICE_EVENTS: u64 = 1 << 34;
+pub const FEATURE_DIAGNOSTIC_EVENTS: u64 = 1 << 35;
+pub const FEATURE_UNLOAD_EVENTS: u64 = 1 << 36;
+pub const FEATURE_CACHEGEN_KV_PAGE: u64 = 1 << 37;
 
-pub type AbiVersion = bindings::skippy::skippy_abi_version;
+pub type AbiVersion = bindings::skippy::llama_skippy_abi_version;
 
 /// Whether a native runtime reporting `version` can back this binary's ABI
 /// bindings. Required symbol signatures and by-value struct layouts may change
@@ -48,94 +41,95 @@ pub const fn runtime_abi_supported(version: AbiVersion) -> bool {
 /// Log callback shared by llama.cpp, ggml, and mtmd logging entrypoints.
 pub type LlamaLogCallback = bindings::llama::ggml_log_callback;
 pub type MtmdProgressCallback = bindings::mtmd::mtmd_progress_callback;
-pub type SkippyRuntimeEventCallback = bindings::skippy::skippy_runtime_event_callback;
+pub type SkippyRuntimeEventCallback = bindings::llama::llama_runtime_event_cb;
 
-// Runtime-event family discriminants. The native headers model these as
-// anonymous `uint32_t` enumerations; the generated constants are re-exported
-// under their C names so event construction reads exactly like the header.
-pub use bindings::skippy::{
-    SKIPPY_RUNTIME_EVENT_CATEGORY_BACKEND as RUNTIME_EVENT_CATEGORY_BACKEND,
-    SKIPPY_RUNTIME_EVENT_CATEGORY_DEVICE as RUNTIME_EVENT_CATEGORY_DEVICE,
-    SKIPPY_RUNTIME_EVENT_CATEGORY_DIAGNOSTIC as RUNTIME_EVENT_CATEGORY_DIAGNOSTIC,
-    SKIPPY_RUNTIME_EVENT_CATEGORY_KV as RUNTIME_EVENT_CATEGORY_KV,
-    SKIPPY_RUNTIME_EVENT_CATEGORY_MODEL_OPEN as RUNTIME_EVENT_CATEGORY_MODEL_OPEN,
-    SKIPPY_RUNTIME_EVENT_CATEGORY_SESSION as RUNTIME_EVENT_CATEGORY_SESSION,
-    SKIPPY_RUNTIME_EVENT_CATEGORY_UNLOAD as RUNTIME_EVENT_CATEGORY_UNLOAD,
-    SKIPPY_RUNTIME_EVENT_CATEGORY_WARNING as RUNTIME_EVENT_CATEGORY_WARNING,
-    SKIPPY_RUNTIME_EVENT_EMITTER_OPEN_THREAD as RUNTIME_EVENT_EMITTER_OPEN_THREAD,
-    SKIPPY_RUNTIME_EVENT_EMITTER_UNKNOWN as RUNTIME_EVENT_EMITTER_UNKNOWN,
-    SKIPPY_RUNTIME_EVENT_EMITTER_WORKER_THREAD as RUNTIME_EVENT_EMITTER_WORKER_THREAD,
-    SKIPPY_RUNTIME_EVENT_FAILURE_BACKEND_ERROR as RUNTIME_EVENT_FAILURE_BACKEND_ERROR,
-    SKIPPY_RUNTIME_EVENT_FAILURE_CANCELLED as RUNTIME_EVENT_FAILURE_CANCELLED,
-    SKIPPY_RUNTIME_EVENT_FAILURE_INTERNAL_ERROR as RUNTIME_EVENT_FAILURE_INTERNAL_ERROR,
-    SKIPPY_RUNTIME_EVENT_FAILURE_INVALID_ARGUMENT as RUNTIME_EVENT_FAILURE_INVALID_ARGUMENT,
-    SKIPPY_RUNTIME_EVENT_FAILURE_IO_ERROR as RUNTIME_EVENT_FAILURE_IO_ERROR,
-    SKIPPY_RUNTIME_EVENT_FAILURE_MODEL_ERROR as RUNTIME_EVENT_FAILURE_MODEL_ERROR,
-    SKIPPY_RUNTIME_EVENT_FAILURE_NONE as RUNTIME_EVENT_FAILURE_NONE,
-    SKIPPY_RUNTIME_EVENT_FAILURE_RUNTIME_ERROR as RUNTIME_EVENT_FAILURE_RUNTIME_ERROR,
-    SKIPPY_RUNTIME_EVENT_KIND_BACKEND_DEVICE_SELECTED as RUNTIME_EVENT_KIND_BACKEND_DEVICE_SELECTED,
-    SKIPPY_RUNTIME_EVENT_KIND_DEVICE_BACKEND_INITIALIZED as RUNTIME_EVENT_KIND_DEVICE_BACKEND_INITIALIZED,
-    SKIPPY_RUNTIME_EVENT_KIND_DEVICE_DEGRADED as RUNTIME_EVENT_KIND_DEVICE_DEGRADED,
-    SKIPPY_RUNTIME_EVENT_KIND_DEVICE_FALLBACK_ACTIVATED as RUNTIME_EVENT_KIND_DEVICE_FALLBACK_ACTIVATED,
-    SKIPPY_RUNTIME_EVENT_KIND_DEVICE_LOST as RUNTIME_EVENT_KIND_DEVICE_LOST,
-    SKIPPY_RUNTIME_EVENT_KIND_DEVICE_OUT_OF_MEMORY as RUNTIME_EVENT_KIND_DEVICE_OUT_OF_MEMORY,
-    SKIPPY_RUNTIME_EVENT_KIND_DEVICE_READY as RUNTIME_EVENT_KIND_DEVICE_READY,
-    SKIPPY_RUNTIME_EVENT_KIND_DEVICE_RECOVERED as RUNTIME_EVENT_KIND_DEVICE_RECOVERED,
-    SKIPPY_RUNTIME_EVENT_KIND_DEVICE_RESOURCE_ALLOCATED as RUNTIME_EVENT_KIND_DEVICE_RESOURCE_ALLOCATED,
-    SKIPPY_RUNTIME_EVENT_KIND_DEVICE_UNAVAILABLE as RUNTIME_EVENT_KIND_DEVICE_UNAVAILABLE,
-    SKIPPY_RUNTIME_EVENT_KIND_DIAGNOSTIC_FATAL_FAILURE as RUNTIME_EVENT_KIND_DIAGNOSTIC_FATAL_FAILURE,
-    SKIPPY_RUNTIME_EVENT_KIND_DIAGNOSTIC_INVARIANT_VIOLATION as RUNTIME_EVENT_KIND_DIAGNOSTIC_INVARIANT_VIOLATION,
-    SKIPPY_RUNTIME_EVENT_KIND_DIAGNOSTIC_RECOVERABLE_FAILURE as RUNTIME_EVENT_KIND_DIAGNOSTIC_RECOVERABLE_FAILURE,
-    SKIPPY_RUNTIME_EVENT_KIND_DIAGNOSTIC_WARNING_CLEARED as RUNTIME_EVENT_KIND_DIAGNOSTIC_WARNING_CLEARED,
-    SKIPPY_RUNTIME_EVENT_KIND_DIAGNOSTIC_WARNING_RAISED as RUNTIME_EVENT_KIND_DIAGNOSTIC_WARNING_RAISED,
-    SKIPPY_RUNTIME_EVENT_KIND_KV_CONTEXT_APPROACHING_CAPACITY as RUNTIME_EVENT_KIND_KV_CONTEXT_APPROACHING_CAPACITY,
-    SKIPPY_RUNTIME_EVENT_KIND_KV_CONTEXT_CAPACITY_EXHAUSTED as RUNTIME_EVENT_KIND_KV_CONTEXT_CAPACITY_EXHAUSTED,
-    SKIPPY_RUNTIME_EVENT_KIND_KV_INITIALIZED as RUNTIME_EVENT_KIND_KV_INITIALIZED,
-    SKIPPY_RUNTIME_EVENT_KIND_KV_PRESSURE_CLEARED as RUNTIME_EVENT_KIND_KV_PRESSURE_CLEARED,
-    SKIPPY_RUNTIME_EVENT_KIND_KV_PRESSURE_CROSSED as RUNTIME_EVENT_KIND_KV_PRESSURE_CROSSED,
-    SKIPPY_RUNTIME_EVENT_KIND_MODEL_LOAD_AUX_COMPONENT_READY as RUNTIME_EVENT_KIND_MODEL_LOAD_AUX_COMPONENT_READY,
-    SKIPPY_RUNTIME_EVENT_KIND_MODEL_LOAD_MEMORY_ALLOCATED as RUNTIME_EVENT_KIND_MODEL_LOAD_MEMORY_ALLOCATED,
-    SKIPPY_RUNTIME_EVENT_KIND_MODEL_LOAD_PHASE_CHANGED as RUNTIME_EVENT_KIND_MODEL_LOAD_PHASE_CHANGED,
-    SKIPPY_RUNTIME_EVENT_KIND_MODEL_LOAD_TENSORS_OFFLOADED as RUNTIME_EVENT_KIND_MODEL_LOAD_TENSORS_OFFLOADED,
-    SKIPPY_RUNTIME_EVENT_KIND_MODEL_LOAD_TOKENIZER_READY as RUNTIME_EVENT_KIND_MODEL_LOAD_TOKENIZER_READY,
-    SKIPPY_RUNTIME_EVENT_KIND_MODEL_OPEN_FAILED_HANDLED as RUNTIME_EVENT_KIND_MODEL_OPEN_FAILED_HANDLED,
-    SKIPPY_RUNTIME_EVENT_KIND_MODEL_OPEN_FINISHED as RUNTIME_EVENT_KIND_MODEL_OPEN_FINISHED,
-    SKIPPY_RUNTIME_EVENT_KIND_MODEL_OPEN_PROGRESS as RUNTIME_EVENT_KIND_MODEL_OPEN_PROGRESS,
-    SKIPPY_RUNTIME_EVENT_KIND_MODEL_OPEN_STARTED as RUNTIME_EVENT_KIND_MODEL_OPEN_STARTED,
-    SKIPPY_RUNTIME_EVENT_KIND_UNLOAD_COMPLETED as RUNTIME_EVENT_KIND_UNLOAD_COMPLETED,
-    SKIPPY_RUNTIME_EVENT_KIND_UNLOAD_FAILED as RUNTIME_EVENT_KIND_UNLOAD_FAILED,
-    SKIPPY_RUNTIME_EVENT_KIND_UNLOAD_FORCED as RUNTIME_EVENT_KIND_UNLOAD_FORCED,
-    SKIPPY_RUNTIME_EVENT_KIND_UNLOAD_SESSION_DRAINING as RUNTIME_EVENT_KIND_UNLOAD_SESSION_DRAINING,
-    SKIPPY_RUNTIME_EVENT_KIND_UNLOAD_STARTED as RUNTIME_EVENT_KIND_UNLOAD_STARTED,
-    SKIPPY_RUNTIME_EVENT_PROGRESS_UNIT_BYTES as RUNTIME_EVENT_PROGRESS_UNIT_BYTES,
-    SKIPPY_RUNTIME_EVENT_PROGRESS_UNIT_ITEMS as RUNTIME_EVENT_PROGRESS_UNIT_ITEMS,
-    SKIPPY_RUNTIME_EVENT_PROGRESS_UNIT_NONE as RUNTIME_EVENT_PROGRESS_UNIT_NONE,
-    SKIPPY_RUNTIME_EVENT_PROGRESS_UNIT_STEPS as RUNTIME_EVENT_PROGRESS_UNIT_STEPS,
-    SKIPPY_RUNTIME_EVENT_PROGRESS_UNIT_TENSORS as RUNTIME_EVENT_PROGRESS_UNIT_TENSORS,
+// Runtime-event family discriminants from `include/llama.h`.
+pub use bindings::llama::{
+    LLAMA_RUNTIME_EVENT_CATEGORY_BACKEND as RUNTIME_EVENT_CATEGORY_BACKEND,
+    LLAMA_RUNTIME_EVENT_CATEGORY_DEVICE as RUNTIME_EVENT_CATEGORY_DEVICE,
+    LLAMA_RUNTIME_EVENT_CATEGORY_DIAGNOSTIC as RUNTIME_EVENT_CATEGORY_DIAGNOSTIC,
+    LLAMA_RUNTIME_EVENT_CATEGORY_KV as RUNTIME_EVENT_CATEGORY_KV,
+    LLAMA_RUNTIME_EVENT_CATEGORY_MODEL_OPEN as RUNTIME_EVENT_CATEGORY_MODEL_OPEN,
+    LLAMA_RUNTIME_EVENT_CATEGORY_SESSION as RUNTIME_EVENT_CATEGORY_SESSION,
+    LLAMA_RUNTIME_EVENT_CATEGORY_UNLOAD as RUNTIME_EVENT_CATEGORY_UNLOAD,
+    LLAMA_RUNTIME_EVENT_CATEGORY_WARNING as RUNTIME_EVENT_CATEGORY_WARNING,
+    LLAMA_RUNTIME_EVENT_EMITTER_OPEN_THREAD as RUNTIME_EVENT_EMITTER_OPEN_THREAD,
+    LLAMA_RUNTIME_EVENT_EMITTER_UNKNOWN as RUNTIME_EVENT_EMITTER_UNKNOWN,
+    LLAMA_RUNTIME_EVENT_EMITTER_WORKER_THREAD as RUNTIME_EVENT_EMITTER_WORKER_THREAD,
+    LLAMA_RUNTIME_EVENT_FAILURE_BACKEND_ERROR as RUNTIME_EVENT_FAILURE_BACKEND_ERROR,
+    LLAMA_RUNTIME_EVENT_FAILURE_CANCELLED as RUNTIME_EVENT_FAILURE_CANCELLED,
+    LLAMA_RUNTIME_EVENT_FAILURE_INTERNAL_ERROR as RUNTIME_EVENT_FAILURE_INTERNAL_ERROR,
+    LLAMA_RUNTIME_EVENT_FAILURE_INVALID_ARGUMENT as RUNTIME_EVENT_FAILURE_INVALID_ARGUMENT,
+    LLAMA_RUNTIME_EVENT_FAILURE_IO_ERROR as RUNTIME_EVENT_FAILURE_IO_ERROR,
+    LLAMA_RUNTIME_EVENT_FAILURE_MODEL_ERROR as RUNTIME_EVENT_FAILURE_MODEL_ERROR,
+    LLAMA_RUNTIME_EVENT_FAILURE_NONE as RUNTIME_EVENT_FAILURE_NONE,
+    LLAMA_RUNTIME_EVENT_FAILURE_RUNTIME_ERROR as RUNTIME_EVENT_FAILURE_RUNTIME_ERROR,
+    LLAMA_RUNTIME_EVENT_KIND_BACKEND_DEVICE_SELECTED as RUNTIME_EVENT_KIND_BACKEND_DEVICE_SELECTED,
+    LLAMA_RUNTIME_EVENT_KIND_DEVICE_BACKEND_INITIALIZED as RUNTIME_EVENT_KIND_DEVICE_BACKEND_INITIALIZED,
+    LLAMA_RUNTIME_EVENT_KIND_DEVICE_DEGRADED as RUNTIME_EVENT_KIND_DEVICE_DEGRADED,
+    LLAMA_RUNTIME_EVENT_KIND_DEVICE_FALLBACK_ACTIVATED as RUNTIME_EVENT_KIND_DEVICE_FALLBACK_ACTIVATED,
+    LLAMA_RUNTIME_EVENT_KIND_DEVICE_LOST as RUNTIME_EVENT_KIND_DEVICE_LOST,
+    LLAMA_RUNTIME_EVENT_KIND_DEVICE_OUT_OF_MEMORY as RUNTIME_EVENT_KIND_DEVICE_OUT_OF_MEMORY,
+    LLAMA_RUNTIME_EVENT_KIND_DEVICE_READY as RUNTIME_EVENT_KIND_DEVICE_READY,
+    LLAMA_RUNTIME_EVENT_KIND_DEVICE_RECOVERED as RUNTIME_EVENT_KIND_DEVICE_RECOVERED,
+    LLAMA_RUNTIME_EVENT_KIND_DEVICE_RESOURCE_ALLOCATED as RUNTIME_EVENT_KIND_DEVICE_RESOURCE_ALLOCATED,
+    LLAMA_RUNTIME_EVENT_KIND_DEVICE_UNAVAILABLE as RUNTIME_EVENT_KIND_DEVICE_UNAVAILABLE,
+    LLAMA_RUNTIME_EVENT_KIND_DIAGNOSTIC_FATAL_FAILURE as RUNTIME_EVENT_KIND_DIAGNOSTIC_FATAL_FAILURE,
+    LLAMA_RUNTIME_EVENT_KIND_DIAGNOSTIC_INVARIANT_VIOLATION as RUNTIME_EVENT_KIND_DIAGNOSTIC_INVARIANT_VIOLATION,
+    LLAMA_RUNTIME_EVENT_KIND_DIAGNOSTIC_RECOVERABLE_FAILURE as RUNTIME_EVENT_KIND_DIAGNOSTIC_RECOVERABLE_FAILURE,
+    LLAMA_RUNTIME_EVENT_KIND_DIAGNOSTIC_WARNING_CLEARED as RUNTIME_EVENT_KIND_DIAGNOSTIC_WARNING_CLEARED,
+    LLAMA_RUNTIME_EVENT_KIND_DIAGNOSTIC_WARNING_RAISED as RUNTIME_EVENT_KIND_DIAGNOSTIC_WARNING_RAISED,
+    LLAMA_RUNTIME_EVENT_KIND_KV_CONTEXT_APPROACHING_CAPACITY as RUNTIME_EVENT_KIND_KV_CONTEXT_APPROACHING_CAPACITY,
+    LLAMA_RUNTIME_EVENT_KIND_KV_CONTEXT_CAPACITY_EXHAUSTED as RUNTIME_EVENT_KIND_KV_CONTEXT_CAPACITY_EXHAUSTED,
+    LLAMA_RUNTIME_EVENT_KIND_KV_INITIALIZED as RUNTIME_EVENT_KIND_KV_INITIALIZED,
+    LLAMA_RUNTIME_EVENT_KIND_KV_PRESSURE_CLEARED as RUNTIME_EVENT_KIND_KV_PRESSURE_CLEARED,
+    LLAMA_RUNTIME_EVENT_KIND_KV_PRESSURE_CROSSED as RUNTIME_EVENT_KIND_KV_PRESSURE_CROSSED,
+    LLAMA_RUNTIME_EVENT_KIND_MODEL_LOAD_AUX_COMPONENT_READY as RUNTIME_EVENT_KIND_MODEL_LOAD_AUX_COMPONENT_READY,
+    LLAMA_RUNTIME_EVENT_KIND_MODEL_LOAD_MEMORY_ALLOCATED as RUNTIME_EVENT_KIND_MODEL_LOAD_MEMORY_ALLOCATED,
+    LLAMA_RUNTIME_EVENT_KIND_MODEL_LOAD_PHASE_CHANGED as RUNTIME_EVENT_KIND_MODEL_LOAD_PHASE_CHANGED,
+    LLAMA_RUNTIME_EVENT_KIND_MODEL_LOAD_TENSORS_OFFLOADED as RUNTIME_EVENT_KIND_MODEL_LOAD_TENSORS_OFFLOADED,
+    LLAMA_RUNTIME_EVENT_KIND_MODEL_LOAD_TOKENIZER_READY as RUNTIME_EVENT_KIND_MODEL_LOAD_TOKENIZER_READY,
+    LLAMA_RUNTIME_EVENT_KIND_MODEL_OPEN_FAILED_HANDLED as RUNTIME_EVENT_KIND_MODEL_OPEN_FAILED_HANDLED,
+    LLAMA_RUNTIME_EVENT_KIND_MODEL_OPEN_FINISHED as RUNTIME_EVENT_KIND_MODEL_OPEN_FINISHED,
+    LLAMA_RUNTIME_EVENT_KIND_MODEL_OPEN_PROGRESS as RUNTIME_EVENT_KIND_MODEL_OPEN_PROGRESS,
+    LLAMA_RUNTIME_EVENT_KIND_MODEL_OPEN_STARTED as RUNTIME_EVENT_KIND_MODEL_OPEN_STARTED,
+    LLAMA_RUNTIME_EVENT_KIND_UNLOAD_COMPLETED as RUNTIME_EVENT_KIND_UNLOAD_COMPLETED,
+    LLAMA_RUNTIME_EVENT_KIND_UNLOAD_FAILED as RUNTIME_EVENT_KIND_UNLOAD_FAILED,
+    LLAMA_RUNTIME_EVENT_KIND_UNLOAD_FORCED as RUNTIME_EVENT_KIND_UNLOAD_FORCED,
+    LLAMA_RUNTIME_EVENT_KIND_UNLOAD_SESSION_DRAINING as RUNTIME_EVENT_KIND_UNLOAD_SESSION_DRAINING,
+    LLAMA_RUNTIME_EVENT_KIND_UNLOAD_STARTED as RUNTIME_EVENT_KIND_UNLOAD_STARTED,
+    LLAMA_RUNTIME_EVENT_PROGRESS_UNIT_BYTES as RUNTIME_EVENT_PROGRESS_UNIT_BYTES,
+    LLAMA_RUNTIME_EVENT_PROGRESS_UNIT_ITEMS as RUNTIME_EVENT_PROGRESS_UNIT_ITEMS,
+    LLAMA_RUNTIME_EVENT_PROGRESS_UNIT_NONE as RUNTIME_EVENT_PROGRESS_UNIT_NONE,
+    LLAMA_RUNTIME_EVENT_PROGRESS_UNIT_STEPS as RUNTIME_EVENT_PROGRESS_UNIT_STEPS,
+    LLAMA_RUNTIME_EVENT_PROGRESS_UNIT_TENSORS as RUNTIME_EVENT_PROGRESS_UNIT_TENSORS,
 };
 
 /// Numeric aliases for the runtime-event family discriminants above.
-pub type SkippyRuntimeEventCategory = bindings::skippy::skippy_runtime_event_category;
-pub type SkippyRuntimeEventKind = bindings::skippy::skippy_runtime_event_kind;
-pub type SkippyRuntimeEventEmitterKind = bindings::skippy::skippy_runtime_event_emitter_kind;
-pub type SkippyRuntimeEventProgressUnit = bindings::skippy::skippy_runtime_event_progress_unit;
-pub type SkippyRuntimeEventFailureCode = bindings::skippy::skippy_runtime_event_failure_code;
+pub type SkippyRuntimeEventCategory = bindings::llama::llama_runtime_event_category;
+pub type SkippyRuntimeEventKind = bindings::llama::llama_runtime_event_kind;
+pub type SkippyRuntimeEventEmitterKind = bindings::llama::llama_runtime_event_emitter_kind;
+pub type SkippyRuntimeEventProgressUnit = bindings::llama::llama_runtime_event_progress_unit;
+pub type SkippyRuntimeEventFailureCode = bindings::llama::llama_runtime_event_failure_code;
 
-/// Versioned event payload delivered to a runtime event callback. The
-/// append-only `numeric_summary_*` extension is advertised by `struct_size`;
-/// callers read it only when `struct_size` covers it.
-pub type SkippyRuntimeEventV1 = bindings::skippy::skippy_runtime_event_v1;
-pub type SkippyRuntimeEventReporterV1 = bindings::skippy::skippy_runtime_event_reporter_v1;
+/// Versioned event payload delivered to a runtime event callback (`llama_runtime_event_v1`).
+pub type SkippyRuntimeEventV1 = bindings::llama::llama_runtime_event_v1;
 
-pub type Status = bindings::skippy::skippy_status;
+/// Status classification used across `skippy-runtime` error reporting.
+#[repr(i32)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Status {
+    Ok = 0,
+    Error = 1,
+    InvalidArgument = 2,
+    Unsupported = 3,
+    BufferTooSmall = 4,
+    IoError = 5,
+    ModelError = 6,
+    RuntimeError = 7,
+}
 
-/// Decode a raw status code from the wire. The runtime-event ABI stores
-/// `status` as a plain `int32_t`, so values outside the declared
-/// discriminants can arrive from a future or mismatched runtime;
-/// materializing one as `Status` behind a reference would be undefined
-/// behavior. Returns `None` for unknown codes. The match is exhaustive over
-/// the generated enum, so a new native discriminant fails to compile here
-/// until this decoder learns it.
+/// Decode a raw status code from the runtime-event wire (`int32_t`).
 pub fn status_from_raw(raw: i32) -> Option<Status> {
     match raw {
         value if value == Status::Ok as i32 => Some(Status::Ok),
@@ -149,44 +143,31 @@ pub fn status_from_raw(raw: i32) -> Option<Status> {
         _ => None,
     }
 }
-pub type LoadMode = bindings::skippy::skippy_load_mode;
 
-#[allow(clippy::derivable_impls)]
-impl Default for LoadMode {
-    fn default() -> Self {
-        Self::RuntimeSlice
-    }
+#[repr(u32)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum LoadMode {
+    #[default]
+    RuntimeSlice = 0,
+    LayerPackage = 1,
+    ArtifactSlice = 2,
 }
 
-pub type MtpSource = bindings::skippy::skippy_mtp_source;
-
-#[allow(clippy::derivable_impls)]
-impl Default for MtpSource {
-    fn default() -> Self {
-        Self::Disabled
-    }
+#[repr(u32)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum MtpSource {
+    #[default]
+    Disabled = 0,
+    Integrated = 1,
+    External = 2,
 }
 
-pub type Error = bindings::skippy::skippy_error;
-pub type RuntimeConfig = bindings::skippy::skippy_runtime_config;
-
-pub type Model = bindings::skippy::skippy_model;
-pub type Session = bindings::skippy::skippy_session;
-
-pub type SkippyModelAttachMtpDraftModelFn = unsafe extern "C" fn(
-    target_model: *mut Model,
-    path: *const c_char,
-    config: *const RuntimeConfig,
-    out_error: *mut *mut Error,
-) -> Status;
-
-/// Untyped native pointers borrowed across the ABI boundary.
 /// Sentinel for `RuntimeConfig` tri-state fields: keep the native derived default.
-pub const TRISTATE_AUTO: i32 = bindings::skippy::SKIPPY_TRISTATE_AUTO;
+pub const TRISTATE_AUTO: i32 = bindings::skippy::LLAMA_TRISTATE_AUTO;
 /// Sentinel for `RuntimeConfig` tri-state fields: force false.
-pub const TRISTATE_FALSE: i32 = bindings::skippy::SKIPPY_TRISTATE_FALSE as i32;
+pub const TRISTATE_FALSE: i32 = bindings::skippy::LLAMA_TRISTATE_FALSE as i32;
 /// Sentinel for `RuntimeConfig` tri-state fields: force true.
-pub const TRISTATE_TRUE: i32 = bindings::skippy::SKIPPY_TRISTATE_TRUE as i32;
+pub const TRISTATE_TRUE: i32 = bindings::skippy::LLAMA_TRISTATE_TRUE as i32;
 
 /// Untyped native pointers borrowed across the ABI boundary.
 pub type Opaque = c_void;

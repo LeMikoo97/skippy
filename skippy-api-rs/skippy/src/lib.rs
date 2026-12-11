@@ -74,14 +74,12 @@ pub use verify_mtp::{
     VerifyCheckpointMeta, VerifyCheckpointPool, VerifyCheckpointPoolConfig, VerifyCheckpointRecordSpec,
     VerifyCheckpointSlotView, VerifyFrameMetadata, VerifyFrameOutput, VerifyFrameRequest, VerifyInPlaceWindowView,
     VerifyRollbackEligibility, VerifyWindowBounds, VerifyWindowError, VerifyWindowHost, VerifyWindowLedger,
-    VerifyWindowMode, VerifyWindowPlan, VerifyWindowRestoreView, VerifyWindowTracker,
-    borrowed_retire_verify_checkpoint, borrowed_settle_verify_before_decode, borrowed_trim_sequence,
-    borrowed_trim_session, borrowed_verify_rollback_counts, borrowed_verify_tokens,
-    borrowed_verify_tokens_frame_sampled, clear_mtp_state, companion_mtp_context, configure_external_mtp_capture,
-    configure_nextn_device_transfer, configure_nextn_embeddings, find_mtp_input_embedding_slice, greedy_sample_context,
-    inspect_mtp_capabilities, mtp_input_embedding_identity, plan_mtp_propose, plan_mtp_propose_after_row,
-    plan_mtp_sync, plan_mtp_sync_into, propose_mtp_after_row, propose_mtp_next_draft, read_nextn_embeddings_rows,
-    sync_mtp_target_inputs, take_external_mtp_embeddings, trim_mtp_state, write_nextn_embeddings_rows,
+    VerifyWindowMode, VerifyWindowPlan, VerifyWindowRestoreView, VerifyWindowTracker, borrowed_trim_sequence,
+    clear_mtp_state, companion_mtp_context, configure_external_mtp_capture, configure_nextn_device_transfer,
+    configure_nextn_embeddings, find_mtp_input_embedding_slice, greedy_sample_context, inspect_mtp_capabilities,
+    mtp_input_embedding_identity, plan_mtp_propose, plan_mtp_propose_after_row, plan_mtp_sync, plan_mtp_sync_into,
+    propose_mtp_after_row, propose_mtp_next_draft, read_nextn_embeddings_rows, sync_mtp_target_inputs,
+    take_external_mtp_embeddings, trim_mtp_state, write_nextn_embeddings_rows,
 };
 
 /// A vocabulary token id; layout-compatible with llama's `int32_t`.
@@ -660,6 +658,30 @@ impl Runtime {
         if result.ok { Ok(()) } else { Err(ChainError::Invalid(result.error)) }
     }
 
+    /// Opens a staged or unsplit model with a full [`StagedOpenConfig`].
+    pub fn open_staged_model(&self, path: &str, config: &StagedOpenConfig) -> Result<StagedModel<'_>, StageError> {
+        let sys_cfg = config.to_sys();
+        let result = self.lock().pin_mut().open_staged_model(path, &sys_cfg);
+        if !result.ok || result.model.is_null() {
+            return Err(StageError::Rejected(result.error));
+        }
+        Ok(StagedModel { runtime: self, handle: result.model })
+    }
+
+    /// Opens a split GGUF model from `paths` with a full [`StagedOpenConfig`].
+    pub fn open_staged_model_from_parts(
+        &self,
+        paths: &[String],
+        config: &StagedOpenConfig,
+    ) -> Result<StagedModel<'_>, StageError> {
+        let sys_cfg = config.to_sys();
+        let result = self.lock().pin_mut().open_staged_model_from_parts(paths, &sys_cfg);
+        if !result.ok || result.model.is_null() {
+            return Err(StageError::Rejected(result.error));
+        }
+        Ok(StagedModel { runtime: self, handle: result.model })
+    }
+
     pub fn load_model(&self, path: &str) -> Result<Model<'_>, RuntimeError> {
         let result = self.lock().pin_mut().load_model(path);
         model_result(&result)?;
@@ -866,6 +888,221 @@ impl AsrModel {
     }
 }
 
+/// Native ABI version returned by `llama_skippy_abi_version()`.
+pub use skippy_sys::SkippyAbiVersionRecord as SkippyAbiVersion;
+pub use skippy_sys::{StagedModelLoadMode, StagedModelSplitMode, StagedMtpSourceMode, StagedTristateOverride};
+
+/// Native ABI version reported by `llama_skippy_abi_version()`.
+#[must_use]
+pub fn abi_version() -> SkippyAbiVersion {
+    sys::staged_abi_version()
+}
+
+/// Native ABI structural fingerprint reported by `llama_skippy_abi_fingerprint()`.
+#[must_use]
+pub fn abi_fingerprint() -> u64 {
+    sys::staged_abi_fingerprint()
+}
+
+/// Full configuration for opening a [`StagedModel`] or attaching an external MTP draft.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StagedOpenConfig {
+    pub stage_index: i32,
+    pub layer_start: i32,
+    pub layer_end: i32,
+    pub ctx_size: u32,
+    pub lane_count: u32,
+    pub n_batch: u32,
+    pub n_ubatch: u32,
+    pub n_threads: i32,
+    pub n_threads_batch: i32,
+    pub n_gpu_layers: i32,
+    pub mmap: Option<bool>,
+    pub mlock: bool,
+    pub disable_repack: bool,
+    pub direct_io: bool,
+    pub check_tensors: bool,
+    pub no_host_buffer: bool,
+    pub cache_type_k: i32,
+    pub cache_type_v: i32,
+    pub flash_attn_type: i32,
+    pub load_mode: StagedModelLoadMode,
+    pub mtp_source: StagedMtpSourceMode,
+    pub selected_backend_device: String,
+    pub main_gpu: Option<i32>,
+    pub split_mode: StagedModelSplitMode,
+    pub glm_dsa_policy_profile: u32,
+    pub glm_dsa_policy_flags: u32,
+    pub glm_dsa_short_prefill_max_tokens: u32,
+    pub glm_dsa_direct_sparse_decode_max_top_k: u32,
+    pub glm_dsa_dense_sparse_mask_max_bytes: u64,
+    pub glm_dsa_compact_flash_min_kv: u32,
+    pub kv_offload: StagedTristateOverride,
+    pub kv_unified: StagedTristateOverride,
+    pub swa_full: StagedTristateOverride,
+    pub kv_pool_tokens: u32,
+    pub kv_lazy_clear: StagedTristateOverride,
+    pub kv_release_pages: StagedTristateOverride,
+    pub kv_row_attention: StagedTristateOverride,
+    pub op_offload: StagedTristateOverride,
+    pub host_expert_start: i32,
+    pub host_expert_end: i32,
+    pub recurrent_rollback_tokens: u32,
+    pub n_rs_resident: u32,
+    pub execution_contract: String,
+    pub resident_identities: Vec<String>,
+    pub import_identities: Vec<String>,
+    pub import_bindings: Vec<String>,
+    pub export_identities: Vec<String>,
+    pub export_bindings: Vec<String>,
+}
+
+impl Default for StagedOpenConfig {
+    fn default() -> Self {
+        Self {
+            stage_index: 0,
+            layer_start: 0,
+            layer_end: 0,
+            ctx_size: 512,
+            lane_count: 1,
+            n_batch: 512,
+            n_ubatch: 512,
+            n_threads: 0,
+            n_threads_batch: 0,
+            n_gpu_layers: 999,
+            mmap: None,
+            mlock: false,
+            disable_repack: false,
+            direct_io: false,
+            check_tensors: false,
+            no_host_buffer: false,
+            cache_type_k: 1, // GGML_TYPE_F16
+            cache_type_v: 1,
+            flash_attn_type: -1, // LLAMA_FLASH_ATTN_TYPE_AUTO
+            load_mode: StagedModelLoadMode::LayerPackage,
+            mtp_source: StagedMtpSourceMode::Disabled,
+            selected_backend_device: String::new(),
+            main_gpu: None,
+            split_mode: StagedModelSplitMode::Auto,
+            glm_dsa_policy_profile: 0,
+            glm_dsa_policy_flags: 0,
+            glm_dsa_short_prefill_max_tokens: 0,
+            glm_dsa_direct_sparse_decode_max_top_k: 0,
+            glm_dsa_dense_sparse_mask_max_bytes: 0,
+            glm_dsa_compact_flash_min_kv: 0,
+            kv_offload: StagedTristateOverride::Auto,
+            kv_unified: StagedTristateOverride::Auto,
+            swa_full: StagedTristateOverride::Auto,
+            kv_pool_tokens: 0,
+            kv_lazy_clear: StagedTristateOverride::Auto,
+            kv_release_pages: StagedTristateOverride::Auto,
+            kv_row_attention: StagedTristateOverride::Auto,
+            op_offload: StagedTristateOverride::Auto,
+            host_expert_start: 0,
+            host_expert_end: 0,
+            recurrent_rollback_tokens: 2,
+            n_rs_resident: 0,
+            execution_contract: String::new(),
+            resident_identities: Vec::new(),
+            import_identities: Vec::new(),
+            import_bindings: Vec::new(),
+            export_identities: Vec::new(),
+            export_bindings: Vec::new(),
+        }
+    }
+}
+
+impl StagedOpenConfig {
+    fn to_sys(&self) -> sys::StagedOpenConfigRecord {
+        sys::StagedOpenConfigRecord {
+            stage_index: self.stage_index,
+            layer_start: self.layer_start,
+            layer_end: self.layer_end,
+            ctx_size: self.ctx_size,
+            lane_count: self.lane_count,
+            n_batch: self.n_batch,
+            n_ubatch: self.n_ubatch,
+            n_threads: self.n_threads,
+            n_threads_batch: self.n_threads_batch,
+            n_gpu_layers: self.n_gpu_layers,
+            has_mmap: self.mmap.is_some(),
+            mmap: self.mmap.unwrap_or(false),
+            mlock: self.mlock,
+            disable_repack: self.disable_repack,
+            direct_io: self.direct_io,
+            check_tensors: self.check_tensors,
+            no_host_buffer: self.no_host_buffer,
+            cache_type_k: self.cache_type_k,
+            cache_type_v: self.cache_type_v,
+            flash_attn_type: self.flash_attn_type,
+            load_mode: self.load_mode,
+            mtp_source: self.mtp_source,
+            selected_backend_device: self.selected_backend_device.clone(),
+            has_main_gpu: self.main_gpu.is_some(),
+            main_gpu: self.main_gpu.unwrap_or(0),
+            split_mode: self.split_mode,
+            glm_dsa_policy_profile: self.glm_dsa_policy_profile,
+            glm_dsa_policy_flags: self.glm_dsa_policy_flags,
+            glm_dsa_short_prefill_max_tokens: self.glm_dsa_short_prefill_max_tokens,
+            glm_dsa_direct_sparse_decode_max_top_k: self.glm_dsa_direct_sparse_decode_max_top_k,
+            glm_dsa_dense_sparse_mask_max_bytes: self.glm_dsa_dense_sparse_mask_max_bytes,
+            glm_dsa_compact_flash_min_kv: self.glm_dsa_compact_flash_min_kv,
+            kv_offload: self.kv_offload,
+            kv_unified: self.kv_unified,
+            swa_full: self.swa_full,
+            kv_pool_tokens: self.kv_pool_tokens,
+            kv_lazy_clear: self.kv_lazy_clear,
+            kv_release_pages: self.kv_release_pages,
+            kv_row_attention: self.kv_row_attention,
+            op_offload: self.op_offload,
+            host_expert_start: self.host_expert_start,
+            host_expert_end: self.host_expert_end,
+            recurrent_rollback_tokens: self.recurrent_rollback_tokens,
+            n_rs_resident: self.n_rs_resident,
+            execution_contract: self.execution_contract.clone(),
+            resident_identities: self.resident_identities.clone(),
+            import_identities: self.import_identities.clone(),
+            import_bindings: self.import_bindings.clone(),
+            export_identities: self.export_identities.clone(),
+            export_bindings: self.export_bindings.clone(),
+        }
+    }
+}
+
+/// Activation boundary descriptor returned by [`StagedModel::input_activation_boundary`] and
+/// [`StagedModel::output_activation_boundary`].
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct ActivationBoundaryDescriptor {
+    pub version: u32,
+    pub frontier_identity: [u8; 32],
+    pub parts: Vec<ActivationPartDescriptor>,
+}
+
+/// Request parameters for [`StagedModel::apply_chat_template_json`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChatTemplateJsonRequest<'a> {
+    pub messages_json: &'a str,
+    pub tools_json: Option<&'a str>,
+    pub tool_choice_json: Option<&'a str>,
+    pub add_assistant: bool,
+    pub enable_thinking: Option<bool>,
+    pub parallel_tool_calls: bool,
+    pub reasoning_format_name: Option<&'a str>,
+    pub chat_template_kwargs_json: Option<&'a str>,
+    pub chat_template: Option<&'a str>,
+    pub use_jinja: bool,
+    pub grammar: Option<&'a str>,
+    pub json_schema: Option<&'a str>,
+    pub skip_chat_parsing: bool,
+}
+
+/// Rendered prompt and parser metadata JSON returned by [`StagedModel::apply_chat_template_json`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChatTemplateJsonOutput {
+    pub prompt: String,
+    pub metadata_json: String,
+}
+
 /// A stage of a split model, opened as its own model.
 ///
 /// A stage is a real model: it owns native resources and must outlive every
@@ -891,6 +1128,97 @@ impl<'rt> StagedModel<'rt> {
         Ok(StagedSession { model: self, handle: result.session })
     }
 
+    /// Attaches an external `LLAMA_CONTEXT_TYPE_MTP` draft model + context to this model.
+    pub fn attach_mtp_draft_model(&mut self, path: &str, config: &StagedOpenConfig) -> Result<(), StageError> {
+        let sys_cfg = config.to_sys();
+        let result = self.runtime.lock().pin_mut().attach_mtp_draft_model(self.handle.pin_mut(), path, &sys_cfg);
+        if result.ok { Ok(()) } else { Err(StageError::Rejected(result.error)) }
+    }
+
+    /// Returns this stage's declared input activation boundary descriptor, if any.
+    pub fn input_activation_boundary(&self) -> Result<Option<ActivationBoundaryDescriptor>, StageError> {
+        let res = sys::staged_model_input_activation_boundary(&self.handle);
+        if !res.ok {
+            return Err(StageError::Rejected(res.error));
+        }
+        Ok(res.has_boundary.then(|| ActivationBoundaryDescriptor {
+            version: res.boundary.version,
+            frontier_identity: res.boundary.frontier_identity,
+            parts: res.boundary.parts.into_iter().map(execution::activation_part_desc_from_sys).collect(),
+        }))
+    }
+
+    /// Returns this stage's declared output activation boundary descriptor, if any.
+    pub fn output_activation_boundary(&self) -> Result<Option<ActivationBoundaryDescriptor>, StageError> {
+        let res = sys::staged_model_output_activation_boundary(&self.handle);
+        if !res.ok {
+            return Err(StageError::Rejected(res.error));
+        }
+        Ok(res.has_boundary.then(|| ActivationBoundaryDescriptor {
+            version: res.boundary.version,
+            frontier_identity: res.boundary.frontier_identity,
+            parts: res.boundary.parts.into_iter().map(execution::activation_part_desc_from_sys).collect(),
+        }))
+    }
+
+    /// Applies the model's chat template and returns the rendered prompt plus parser metadata JSON.
+    pub fn apply_chat_template_json(
+        &self,
+        request: &ChatTemplateJsonRequest<'_>,
+    ) -> Result<ChatTemplateJsonOutput, StageError> {
+        let sys_req = sys::ChatTemplateJsonRequestRecord {
+            messages_json: request.messages_json.to_owned(),
+            has_tools_json: request.tools_json.is_some(),
+            tools_json: request.tools_json.unwrap_or_default().to_owned(),
+            has_tool_choice_json: request.tool_choice_json.is_some(),
+            tool_choice_json: request.tool_choice_json.unwrap_or_default().to_owned(),
+            add_assistant: request.add_assistant,
+            has_enable_thinking: request.enable_thinking.is_some(),
+            enable_thinking: request.enable_thinking.unwrap_or(false),
+            parallel_tool_calls: request.parallel_tool_calls,
+            has_reasoning_format_name: request.reasoning_format_name.is_some(),
+            reasoning_format_name: request.reasoning_format_name.unwrap_or_default().to_owned(),
+            has_chat_template_kwargs_json: request.chat_template_kwargs_json.is_some(),
+            chat_template_kwargs_json: request.chat_template_kwargs_json.unwrap_or_default().to_owned(),
+            has_chat_template: request.chat_template.is_some(),
+            chat_template: request.chat_template.unwrap_or_default().to_owned(),
+            use_jinja: request.use_jinja,
+            has_grammar: request.grammar.is_some(),
+            grammar: request.grammar.unwrap_or_default().to_owned(),
+            has_json_schema: request.json_schema.is_some(),
+            json_schema: request.json_schema.unwrap_or_default().to_owned(),
+            skip_chat_parsing: request.skip_chat_parsing,
+        };
+        let res = sys::staged_model_apply_chat_template_json(&self.handle, &sys_req);
+        if res.ok {
+            Ok(ChatTemplateJsonOutput { prompt: res.prompt, metadata_json: res.metadata_json })
+        } else {
+            Err(StageError::Rejected(res.error))
+        }
+    }
+
+    /// Parses generated chat completion output using metadata JSON produced by `apply_chat_template_json`.
+    pub fn parse_chat_response_json(
+        generated_text: &str,
+        metadata_json: &str,
+        is_partial: bool,
+    ) -> Result<String, StageError> {
+        let res = sys::parse_chat_response_json(generated_text, metadata_json, is_partial);
+        if res.ok { Ok(res.message_json) } else { Err(StageError::Rejected(res.error)) }
+    }
+
+    /// Non-owning pointer to the underlying `llama_model`, valid while `self` lives.
+    #[must_use]
+    pub fn llama_model(&self) -> *const std::ffi::c_void {
+        sys::staged_model_llama_model(&self.handle).cast()
+    }
+
+    /// Non-owning pointer to the underlying `llama_context`, valid while `self` lives.
+    #[must_use]
+    pub fn llama_context(&self) -> *mut std::ffi::c_void {
+        sys::staged_model_llama_context(&self.handle).cast()
+    }
+
     pub(crate) fn runtime(&self) -> &'rt Runtime {
         self.runtime
     }
@@ -907,6 +1235,54 @@ impl StagedSession<'_> {
 
     pub(crate) fn split_mut(&mut self) -> (&Runtime, std::pin::Pin<&mut sys::StagedSession>) {
         (self.model.runtime(), self.handle.pin_mut())
+    }
+
+    /// Current KV/token position on this session.
+    #[must_use]
+    pub fn position(&self) -> i32 {
+        sys::staged_session_position(self.handle())
+    }
+
+    /// Sets the tracked KV/token position on this session.
+    pub fn set_position(&mut self, n_past: i32) -> Result<(), StageError> {
+        let res = sys::staged_session_set_position(self.handle.pin_mut(), n_past);
+        if res.ok { Ok(()) } else { Err(StageError::Rejected(res.error)) }
+    }
+
+    /// Sequence ID leased to this session.
+    #[must_use]
+    pub fn sequence_id(&self) -> i32 {
+        sys::staged_session_sequence_id(self.handle())
+    }
+
+    /// Begins an external decode critical section on this session's sequence.
+    pub fn begin_external_decode(&mut self) -> Result<(), StageError> {
+        let res = sys::staged_session_begin_external_decode(self.handle.pin_mut());
+        if res.ok { Ok(()) } else { Err(StageError::Rejected(res.error)) }
+    }
+
+    /// Ends an external decode critical section on this session's sequence.
+    pub fn end_external_decode(&mut self) -> Result<(), StageError> {
+        let res = sys::staged_session_end_external_decode(self.handle.pin_mut());
+        if res.ok { Ok(()) } else { Err(StageError::Rejected(res.error)) }
+    }
+
+    /// Restores recorded token history after KV checkpoint import or external decode.
+    pub fn restore_token_history(&mut self, tokens: &[Token]) -> Result<(), StageError> {
+        let res = sys::staged_session_restore_token_history(self.handle.pin_mut(), tokens_as_native(tokens));
+        if res.ok { Ok(()) } else { Err(StageError::Rejected(res.error)) }
+    }
+
+    /// Clears recorded tokens and KV state so the session can be re-fed from position zero.
+    pub fn reset(&mut self) -> Result<(), StageError> {
+        let res = sys::staged_session_reset(self.handle.pin_mut());
+        if res.ok { Ok(()) } else { Err(StageError::Rejected(res.error)) }
+    }
+
+    /// Non-owning pointer to the parent stage's `llama_context`, valid while the parent stage lives.
+    #[must_use]
+    pub fn llama_context(&self) -> *mut std::ffi::c_void {
+        sys::staged_session_llama_context(self.handle()).cast()
     }
     /// Embeds `tokens` into `output`, which must hold one embedding.
     ///

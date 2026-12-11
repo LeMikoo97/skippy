@@ -1,9 +1,9 @@
 #include "llama/causal_readout.h"
 
 #include "llama-stage.h"
+#include "llama-state.h"
 #include "llama/stage_execution.h"
 #include "skippy/narrow.h"
-#include "skippy/runtime.h"
 
 #include <algorithm>
 #include <cstddef>
@@ -16,22 +16,8 @@
 namespace skippy::llama {
 namespace {
 
-/// Owns the native error until the call's scope ends, so no path leaks it —
-/// not even the message copy into `ReadoutFailure` throwing `std::bad_alloc`.
-struct ErrorSlot {
-    skippy_error* raw = nullptr; // NOLINT(skippy-no-raw-pointer): owning cell for the ABI's error
-
-    ErrorSlot() = default;
-    ErrorSlot(const ErrorSlot&) = delete;
-    ErrorSlot& operator=(const ErrorSlot&) = delete;
-
-    ~ErrorSlot() {
-        if (raw != nullptr) skippy_error_free(raw);
-    }
-};
-
-[[nodiscard]] constexpr int status_code(const enum skippy_status status) noexcept {
-    return static_cast<int>(status); // bounded by: enumerators are 0..7
+[[nodiscard]] constexpr int status_code(const enum llama_state_status status) noexcept {
+    return static_cast<int>(status);
 }
 
 } // namespace
@@ -43,16 +29,16 @@ bool supports_causal_readout(const llama_model* model) noexcept {
 }
 
 bool supports_causal_readout(const StagedModel& model) noexcept {
-    return supports_causal_readout(skippy_model_llama_model(model.native()));
+    return supports_causal_readout(model.llama_model());
 }
 
 std::expected<void, ReadoutFailure> read_selected_log_probs(StagedSession& session,
                                                             std::span<const skippy::Token> tokens,
                                                             std::span<const skippy::Token> selected,
                                                             std::span<float> out_scores) {
-    constexpr int kInvalidArgument = status_code(SKIPPY_STATUS_INVALID_ARGUMENT);
-    constexpr int kUnsupported = status_code(SKIPPY_STATUS_UNSUPPORTED);
-    constexpr int kRuntimeError = status_code(SKIPPY_STATUS_RUNTIME_ERROR);
+    constexpr int kInvalidArgument = status_code(LLAMA_STATE_INVALID_ARGUMENT);
+    constexpr int kUnsupported = status_code(LLAMA_STATE_UNSUPPORTED);
+    constexpr int kRuntimeError = status_code(LLAMA_STATE_RUNTIME_ERROR);
     if (tokens.empty()) {
         return std::unexpected(ReadoutFailure{
             .status = kInvalidArgument,
@@ -66,7 +52,7 @@ std::expected<void, ReadoutFailure> read_selected_log_probs(StagedSession& sessi
             .message = "selected readout exceeds its bound or the output is undersized",
         });
     }
-    if (session.native() == nullptr) {
+    if (!session.is_open()) {
         return std::unexpected(ReadoutFailure{
             .status = kInvalidArgument,
             .message = "an active session is required for causal readout",
@@ -86,7 +72,7 @@ std::expected<void, ReadoutFailure> read_selected_log_probs(StagedSession& sessi
     }
 
     // NOLINTBEGIN(skippy-no-raw-pointer): borrowed non-owning llama.cpp handles extracted from active session
-    llama_context* const ctx = skippy_session_llama_context(session.native());
+    llama_context* const ctx = session.llama_context();
     const llama_model* const model = ctx != nullptr ? llama_get_model(ctx) : nullptr;
     if (ctx == nullptr || model == nullptr) {
         return std::unexpected(ReadoutFailure{
@@ -108,8 +94,8 @@ std::expected<void, ReadoutFailure> read_selected_log_probs(StagedSession& sessi
             .message = "model vocabulary is unavailable for causal readout",
         });
     }
-    const std::int32_t seq_id = skippy_session_sequence_id(session.native());
-    const std::int32_t n_past = skippy_session_position(session.native());
+    const std::int32_t seq_id = session.sequence_id();
+    const std::int32_t n_past = session.position();
     if (seq_id < 0 || n_past < 0) {
         return std::unexpected(ReadoutFailure{
             .status = kInvalidArgument,
@@ -161,14 +147,11 @@ std::expected<void, ReadoutFailure> read_selected_log_probs(StagedSession& sessi
     }
     llama_synchronize(ctx);
 
-    ErrorSlot error;
-    const skippy_status pos_status =
-        skippy_session_set_position(session.native(), n_past + *token_count_i32, &error.raw);
-    if (pos_status != SKIPPY_STATUS_OK) {
+    if (const auto pos_res = session.set_position(n_past + *token_count_i32);
+        !pos_res.has_value()) {
         return std::unexpected(ReadoutFailure{
-            .status = status_code(pos_status),
-            .message =
-                error.raw != nullptr && error.raw->message != nullptr ? error.raw->message : "",
+            .status = pos_res.error().status,
+            .message = pos_res.error().message,
         });
     }
 

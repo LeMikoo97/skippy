@@ -234,6 +234,165 @@ pub mod ffi {
         error: String,
     }
 
+    #[repr(u8)]
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+    enum StagedTristateOverride {
+        Auto = 0,
+        ForceFalse = 1,
+        ForceTrue = 2,
+    }
+
+    #[repr(u8)]
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+    enum StagedModelLoadMode {
+        RuntimeSlice = 0,
+        LayerPackage = 1,
+        ArtifactSlice = 2,
+    }
+
+    #[repr(u8)]
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+    enum StagedMtpSourceMode {
+        Disabled = 0,
+        Integrated = 1,
+        External = 2,
+    }
+
+    #[repr(u8)]
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+    enum StagedModelSplitMode {
+        Auto = 0,
+        None = 1,
+        Layer = 2,
+        Row = 3,
+        Tensor = 4,
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+    struct SkippyAbiVersionRecord {
+        major: u32,
+        minor: u32,
+        patch: u32,
+    }
+
+    #[derive(Debug, Clone)]
+    struct StagedOpResult {
+        ok: bool,
+        status: i32,
+        error: String,
+    }
+
+    #[derive(Debug, Clone)]
+    struct StagedOpenConfigRecord {
+        stage_index: i32,
+        layer_start: i32,
+        layer_end: i32,
+        ctx_size: u32,
+        lane_count: u32,
+        n_batch: u32,
+        n_ubatch: u32,
+        n_threads: i32,
+        n_threads_batch: i32,
+        n_gpu_layers: i32,
+        has_mmap: bool,
+        mmap: bool,
+        mlock: bool,
+        disable_repack: bool,
+        direct_io: bool,
+        check_tensors: bool,
+        no_host_buffer: bool,
+        cache_type_k: i32,
+        cache_type_v: i32,
+        flash_attn_type: i32,
+        load_mode: StagedModelLoadMode,
+        mtp_source: StagedMtpSourceMode,
+        selected_backend_device: String,
+        has_main_gpu: bool,
+        main_gpu: i32,
+        split_mode: StagedModelSplitMode,
+        glm_dsa_policy_profile: u32,
+        glm_dsa_policy_flags: u32,
+        glm_dsa_short_prefill_max_tokens: u32,
+        glm_dsa_direct_sparse_decode_max_top_k: u32,
+        glm_dsa_dense_sparse_mask_max_bytes: u64,
+        glm_dsa_compact_flash_min_kv: u32,
+        kv_offload: StagedTristateOverride,
+        kv_unified: StagedTristateOverride,
+        swa_full: StagedTristateOverride,
+        kv_pool_tokens: u32,
+        kv_lazy_clear: StagedTristateOverride,
+        kv_release_pages: StagedTristateOverride,
+        kv_row_attention: StagedTristateOverride,
+        op_offload: StagedTristateOverride,
+        host_expert_start: i32,
+        host_expert_end: i32,
+        recurrent_rollback_tokens: u32,
+        n_rs_resident: u32,
+        execution_contract: String,
+        resident_identities: Vec<String>,
+        import_identities: Vec<String>,
+        import_bindings: Vec<String>,
+        export_identities: Vec<String>,
+        export_bindings: Vec<String>,
+    }
+
+    #[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
+    struct ActivationBoundaryDescRecord {
+        version: u32,
+        frontier_identity: [u8; 32],
+        parts: Vec<ActivationPartDescRecord>,
+    }
+
+    #[derive(Debug, Clone)]
+    struct StagedBoundaryResult {
+        ok: bool,
+        has_boundary: bool,
+        error: String,
+        boundary: ActivationBoundaryDescRecord,
+    }
+
+    #[derive(Debug, Clone)]
+    struct ChatTemplateJsonRequestRecord {
+        messages_json: String,
+        has_tools_json: bool,
+        tools_json: String,
+        has_tool_choice_json: bool,
+        tool_choice_json: String,
+        add_assistant: bool,
+        has_enable_thinking: bool,
+        enable_thinking: bool,
+        parallel_tool_calls: bool,
+        has_reasoning_format_name: bool,
+        reasoning_format_name: String,
+        has_chat_template_kwargs_json: bool,
+        chat_template_kwargs_json: String,
+        has_chat_template: bool,
+        chat_template: String,
+        use_jinja: bool,
+        has_grammar: bool,
+        grammar: String,
+        has_json_schema: bool,
+        json_schema: String,
+        skip_chat_parsing: bool,
+    }
+
+    #[derive(Debug, Clone)]
+    struct ChatTemplateJsonResult {
+        ok: bool,
+        status: i32,
+        prompt: String,
+        metadata_json: String,
+        error: String,
+    }
+
+    #[derive(Debug, Clone)]
+    struct ChatParseJsonResult {
+        ok: bool,
+        status: i32,
+        message_json: String,
+        error: String,
+    }
+
     #[derive(Debug, Clone)]
     struct RerankBatchResult {
         status: WorkloadStatus,
@@ -2621,6 +2780,24 @@ pub mod ffi {
             rollback: u32,
         ) -> StagedModelResult;
 
+        /// Opens a staged or unsplit model with a full native `StagedOpenConfig`.
+        fn open_staged_model(self: Pin<&mut Bridge>, path: &str, config: &StagedOpenConfigRecord) -> StagedModelResult;
+
+        /// Opens a split GGUF staged model from `paths` with a full native `StagedOpenConfig`.
+        fn open_staged_model_from_parts(
+            self: Pin<&mut Bridge>,
+            paths: &[String],
+            config: &StagedOpenConfigRecord,
+        ) -> StagedModelResult;
+
+        /// Attaches an external `LLAMA_CONTEXT_TYPE_MTP` draft model + context to `model`.
+        fn attach_mtp_draft_model(
+            self: Pin<&mut Bridge>,
+            model: Pin<&mut StagedModel>,
+            path: &str,
+            config: &StagedOpenConfigRecord,
+        ) -> StagedOpResult;
+
         /// Opens a session on a stage.
         fn create_staged_session(self: Pin<&mut Bridge>, model: &StagedModel) -> StagedSessionResult;
 
@@ -2716,58 +2893,6 @@ pub mod ffi {
         fn staged_verify_rollback_counts(
             self: &Bridge,
             session: &StagedSession,
-            host: &VerifyWindowHostHandle,
-        ) -> StagedVerifyRollbackCountsResult;
-
-        #[allow(clippy::missing_safety_doc)]
-        unsafe fn borrowed_settle_verify_before_decode(
-            session: *mut BorrowedSkippySession,
-            host: Pin<&mut VerifyWindowHostHandle>,
-            session_state: &SessionStateHandle,
-        ) -> BorrowedStateOpResult;
-
-        #[allow(clippy::missing_safety_doc)]
-        unsafe fn borrowed_verify_tokens(
-            session: *mut BorrowedSkippySession,
-            host: Pin<&mut VerifyWindowHostHandle>,
-            session_state: Pin<&mut SessionStateHandle>,
-            tokens: &[i32],
-            predicted_out: &mut Vec<i32>,
-        ) -> BorrowedStateOpResult;
-
-        #[allow(clippy::missing_safety_doc)]
-        #[allow(clippy::too_many_arguments)]
-        unsafe fn borrowed_verify_tokens_frame_sampled(
-            session: *mut BorrowedSkippySession,
-            host: Pin<&mut VerifyWindowHostHandle>,
-            session_state: Pin<&mut SessionStateHandle>,
-            sampler: *mut ChatSamplerHandle,
-            tokens: &[i32],
-            request: &VerifyFrameRequestRecord,
-            input_payload: &[u8],
-            predicted_out: &mut Vec<i32>,
-            output_payload_out: &mut Vec<u8>,
-        ) -> VerifyFrameResult;
-
-        #[allow(clippy::missing_safety_doc)]
-        unsafe fn borrowed_trim_session(
-            session: *mut BorrowedSkippySession,
-            host: Pin<&mut VerifyWindowHostHandle>,
-            session_state: Pin<&mut SessionStateHandle>,
-            sampler: *mut ChatSamplerHandle,
-            target: i32,
-        ) -> BorrowedStateOpResult;
-
-        #[allow(clippy::missing_safety_doc)]
-        unsafe fn borrowed_retire_verify_checkpoint(
-            session: *mut BorrowedSkippySession,
-            host: Pin<&mut VerifyWindowHostHandle>,
-            spec: VerifyRetireSpecRecord,
-        ) -> BorrowedStateOpResult;
-
-        #[allow(clippy::missing_safety_doc)]
-        unsafe fn borrowed_verify_rollback_counts(
-            session: *const BorrowedSkippySession,
             host: &VerifyWindowHostHandle,
         ) -> StagedVerifyRollbackCountsResult;
 
@@ -2872,8 +2997,6 @@ pub mod ffi {
         type BorrowedLlamaModel;
         /// Opaque borrowed `::llama_context` pointer target.
         type BorrowedLlamaContext;
-        /// Opaque borrowed `::skippy_session` pointer target.
-        type BorrowedSkippySession;
 
         /// Computes distribution uncertainty and top-2 token signal from a borrowed
         /// native `llama_model*` and `llama_context*` at `logits_index`.
@@ -3593,6 +3716,27 @@ pub mod ffi {
             ctx: *mut BorrowedLlamaContext,
             spec: BorrowedTrimSequenceSpecRecord,
         ) -> BorrowedStateOpResult;
+
+        fn staged_abi_version() -> SkippyAbiVersionRecord;
+        fn staged_abi_fingerprint() -> u64;
+        fn parse_chat_response_json(generated_text: &str, metadata_json: &str, is_partial: bool)
+        -> ChatParseJsonResult;
+        fn staged_model_input_activation_boundary(model: &StagedModel) -> StagedBoundaryResult;
+        fn staged_model_output_activation_boundary(model: &StagedModel) -> StagedBoundaryResult;
+        fn staged_model_apply_chat_template_json(
+            model: &StagedModel,
+            request: &ChatTemplateJsonRequestRecord,
+        ) -> ChatTemplateJsonResult;
+        fn staged_model_llama_model(model: &StagedModel) -> *const BorrowedLlamaModel;
+        fn staged_model_llama_context(model: &StagedModel) -> *mut BorrowedLlamaContext;
+        fn staged_session_position(session: &StagedSession) -> i32;
+        fn staged_session_set_position(session: Pin<&mut StagedSession>, n_past: i32) -> StagedOpResult;
+        fn staged_session_sequence_id(session: &StagedSession) -> i32;
+        fn staged_session_begin_external_decode(session: Pin<&mut StagedSession>) -> StagedOpResult;
+        fn staged_session_end_external_decode(session: Pin<&mut StagedSession>) -> StagedOpResult;
+        fn staged_session_restore_token_history(session: Pin<&mut StagedSession>, tokens: &[i32]) -> StagedOpResult;
+        fn staged_session_reset(session: Pin<&mut StagedSession>) -> StagedOpResult;
+        fn staged_session_llama_context(session: &StagedSession) -> *mut BorrowedLlamaContext;
 
         fn new_mtp_prefix_state(init: MtpPrefixStateInitRecord) -> MtpPrefixStateCreateResult;
         fn hidden_width(self: &MtpPrefixStateHandle) -> i32;

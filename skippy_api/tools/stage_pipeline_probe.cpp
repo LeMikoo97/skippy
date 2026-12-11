@@ -20,11 +20,10 @@
 #include "llama/model_inventory.h"
 #include "llama/stage_execution.h"
 #include "llama/stage_planner.h"
+#include "llama/staged.h"
 #include "llama/vocab.h"
 #include "probe_arguments.h"
 #include "stage_load.h"
-
-#include "skippy.h"
 
 #include <algorithm>
 #include <chrono>
@@ -33,6 +32,7 @@
 #include <iostream>
 #include <iterator>
 #include <numeric>
+#include <optional>
 #include <ranges>
 #include <string>
 #include <utility>
@@ -47,50 +47,14 @@ double millis(Clock::time_point start) {
     return std::chrono::duration<double, std::milli>(Clock::now() - start).count();
 }
 
-struct OwnedStrings {
-    std::vector<std::string> storage;
-    std::vector<const char*> pointers;
-
-    void add(const std::string_view value) { storage.emplace_back(value); }
-    void seal() {
-        pointers.clear();
-        pointers.reserve(storage.size());
-        for (const std::string& value : storage)
-            pointers.push_back(value.c_str());
-    }
-};
-
 struct Stage {
     skippy::LayerRange range;
     skippy::llama::StagePlanHandle plan;
-    skippy_model* model = nullptr;
-    skippy_session* session = nullptr;
+    std::optional<skippy::llama::StagedModel> model;
+    std::optional<skippy::llama::StagedSession> session;
     llama_activation_frame_desc output_desc{};
     std::vector<std::uint8_t> output;
-
-    Stage() = default;
-    Stage(const Stage&) = delete;
-    Stage& operator=(const Stage&) = delete;
-    Stage(Stage&& other) noexcept
-        : range(other.range), plan(std::move(other.plan)),
-          model(std::exchange(other.model, nullptr)),
-          session(std::exchange(other.session, nullptr)), output_desc(other.output_desc),
-          output(std::move(other.output)) {}
-    Stage& operator=(Stage&&) = delete;
-    ~Stage() {
-        if (session != nullptr) skippy_session_free(session, nullptr);
-        if (model != nullptr) skippy_model_free(model, nullptr);
-    }
 };
-
-std::string message_of(enum skippy_status status, skippy_error* error) {
-    std::string text = "status " + std::to_string(static_cast<int>(status));
-    if (error != nullptr) {
-        if (error->message != nullptr) text += ": " + std::string(error->message);
-        skippy_error_free(error);
-    }
-    return text;
-}
 
 /// Opens one stage: planner -> plan -> loader config -> model -> session.
 bool open_stage(skippy::llama::StagePlanner& planner, const std::string& path,
@@ -114,67 +78,28 @@ bool open_stage(skippy::llama::StagePlanner& planner, const std::string& path,
         std::cerr << "stage load config rejected\n";
         return false;
     }
+    load->stage_index = stage_index;
 
-    OwnedStrings residents;
-    for (const std::string_view name : load->resident_identities)
-        residents.add(name);
-    residents.seal();
-    OwnedStrings imports;
-    OwnedStrings import_bindings;
-    for (const std::string_view name : load->activation_import_identities)
-        imports.add(name);
-    for (const std::string_view name : load->activation_import_bindings)
-        import_bindings.add(name);
-    imports.seal();
-    import_bindings.seal();
-    OwnedStrings exports;
-    OwnedStrings export_bindings;
-    for (const std::string_view name : load->activation_export_identities)
-        exports.add(name);
-    for (const std::string_view name : load->activation_export_bindings)
-        export_bindings.add(name);
-    exports.seal();
-    export_bindings.seal();
-
-    auto config = skippy_runtime_config_default();
-    config.stage_index = stage_index;
-    config.layer_start = range.start;
-    config.layer_end = range.end;
-    config.ctx_size = 512;
-    config.n_batch = 512;
-    config.n_ubatch = 512;
-    config.n_gpu_layers = 999;
-    config.load_mode = SKIPPY_LOAD_MODE_LAYER_PACKAGE;
-    config.execution_contract = load->execution_contract.data();
-    config.resident_tensor_names = residents.pointers.data();
-    config.resident_tensor_name_count = residents.pointers.size();
-    config.activation_import_identities =
-        imports.pointers.empty() ? nullptr : imports.pointers.data();
-    config.activation_import_identity_count = imports.pointers.size();
-    config.activation_import_bindings =
-        import_bindings.pointers.empty() ? nullptr : import_bindings.pointers.data();
-    config.activation_export_identities =
-        exports.pointers.empty() ? nullptr : exports.pointers.data();
-    config.activation_export_identity_count = exports.pointers.size();
-    config.activation_export_bindings =
-        export_bindings.pointers.empty() ? nullptr : export_bindings.pointers.data();
-
-    skippy_error* error = nullptr;
-    if (skippy_model_open(path.c_str(), &config, &stage.model, &error) != SKIPPY_STATUS_OK) {
-        std::cerr << "open [" << range.start << "," << range.end
-                  << "): " << message_of(SKIPPY_STATUS_ERROR, error) << "\n";
+    const auto spec = skippy::llama::own(*load, skippy::VerifyRollback::native_default());
+    auto opened = skippy::llama::StagedModel::open(path, spec);
+    if (!opened) {
+        std::cerr << "open [" << range.start << "," << range.end << "): " << opened.error().message
+                  << "\n";
         return false;
     }
-    if (skippy_session_create(stage.model, &stage.session, &error) != SKIPPY_STATUS_OK) {
-        std::cerr << "session [" << range.start << "," << range.end
-                  << "): " << message_of(SKIPPY_STATUS_ERROR, error) << "\n";
+    stage.model.emplace(std::move(*opened));
+    auto sess = stage.model->create_session();
+    if (!sess) {
+        std::cerr << "session [" << range.start << "," << range.end << "): " << sess.error().message
+                  << "\n";
         return false;
     }
+    stage.session.emplace(std::move(*sess));
     return true;
 }
 
 /// Prefills one stage, growing the output buffer when the runtime asks.
-std::size_t boundary_bytes(const skippy_activation_boundary_desc& boundary) {
+std::size_t boundary_bytes(const llama_activation_boundary_desc& boundary) {
     std::size_t total = 0;
     for (std::uint32_t index = 0; index < boundary.part_count; ++index) {
         total = std::max<std::size_t>(total, boundary.parts[index].payload_offset +
@@ -185,17 +110,20 @@ std::size_t boundary_bytes(const skippy_activation_boundary_desc& boundary) {
 
 bool run_stage(Stage& stage, const std::vector<llama_token>& tokens,
                const llama_activation_frame_desc* input_desc, const std::uint8_t* input) {
-    skippy_activation_boundary_desc boundary{};
-    std::size_t needed = 0;
-    if (skippy_model_output_activation_boundary(stage.model, &boundary)) {
-        needed = boundary_bytes(boundary);
+    if (!stage.model.has_value() || !stage.session.has_value()) {
+        std::cerr << "prefill [" << stage.range.start << "," << stage.range.end
+                  << "): stage is not open\n";
+        return false;
     }
-    std::cout << "  boundary: parts=" << boundary.part_count << " bytes=" << needed << "\n";
+    const auto boundary = stage.model->output_activation_boundary();
+    const std::size_t needed = boundary ? boundary_bytes(*boundary) : 0U;
+    std::cout << "  boundary: parts=" << (boundary ? boundary->part_count : 0U)
+              << " bytes=" << needed << "\n";
 
-    llama_context* const ctx = skippy_session_llama_context(stage.session);
-    const llama_model* const model = skippy_model_llama_model(stage.model);
-    const std::int32_t seq_id = skippy_session_sequence_id(stage.session);
-    const std::int32_t n_past = skippy_session_position(stage.session);
+    llama_context* const ctx = stage.session->llama_context();
+    const llama_model* const model = stage.model->llama_model();
+    const std::int32_t seq_id = stage.session->sequence_id();
+    const std::int32_t n_past = stage.session->position();
     const auto pos_dims = skippy::llama::PosPerEmbedding::from_model(model);
     if (ctx == nullptr || model == nullptr || seq_id < 0 || n_past < 0 || !pos_dims.has_value()) {
         std::cerr << "prefill [" << stage.range.start << "," << stage.range.end
@@ -239,19 +167,20 @@ bool run_stage(Stage& stage, const std::vector<llama_token>& tokens,
     }
     llama_synchronize(ctx);
 
-    skippy_error* error = nullptr;
-    if (const auto pos_status = skippy_session_set_position(
-            stage.session, n_past + static_cast<std::int32_t>(tokens.size()), &error);
-        pos_status != SKIPPY_STATUS_OK) {
+    if (const auto pos_res =
+            stage.session->set_position(n_past + static_cast<std::int32_t>(tokens.size()));
+        !pos_res) {
         std::cerr << "prefill [" << stage.range.start << "," << stage.range.end
-                  << "): " << message_of(pos_status, error) << "\n";
+                  << "): " << pos_res.error().message << "\n";
         return false;
     }
 
     skippy::ActivationIdentity frontier_id = skippy::ActivationIdentity::zero();
-    if (const auto parsed = skippy::ActivationIdentity::from_bytes(boundary.frontier_identity);
-        parsed.has_value()) {
-        frontier_id = *parsed;
+    if (boundary.has_value()) {
+        if (const auto parsed = skippy::ActivationIdentity::from_bytes(boundary->frontier_identity);
+            parsed.has_value()) {
+            frontier_id = *parsed;
+        }
     }
     std::vector<std::byte> payload;
     const auto exported = skippy::llama::read_context_activation_frame(
@@ -325,11 +254,11 @@ std::expected<void, std::string> verify_boundary(skippy::llama::StagePlanner& pl
 
 } // namespace
 
-std::expected<std::vector<llama_token>, std::string> tokenize(skippy_model* model,
-                                                              const std::string& text) {
+std::expected<std::vector<llama_token>, std::string>
+tokenize(const skippy::llama::StagedModel& model, const std::string& text) {
     constexpr std::size_t kMaxProbeTokens = 65536;
-    auto result = skippy::llama::vocab_tokenize_bounded(skippy_model_llama_model(model), text, true,
-                                                        kMaxProbeTokens);
+    auto result =
+        skippy::llama::vocab_tokenize_bounded(model.llama_model(), text, true, kMaxProbeTokens);
     if (!result) return std::unexpected(result.error().message);
     if (!*result) return std::unexpected("prompt exceeded max probe token limit");
     std::vector<llama_token> tokens;
@@ -353,10 +282,13 @@ std::expected<llama_token, std::string> predict_chain(std::vector<Stage>& stages
 
     for (std::size_t stage_idx = 0; stage_idx < stages.size(); ++stage_idx) {
         Stage& stage = stages[stage_idx];
-        llama_context* const ctx = skippy_session_llama_context(stage.session);
-        const llama_model* const model = skippy_model_llama_model(stage.model);
-        const std::int32_t seq_id = skippy_session_sequence_id(stage.session);
-        const std::int32_t n_past = skippy_session_position(stage.session);
+        if (!stage.model.has_value() || !stage.session.has_value()) {
+            return std::unexpected("stage is not open during decode");
+        }
+        llama_context* const ctx = stage.session->llama_context();
+        const llama_model* const model = stage.model->llama_model();
+        const std::int32_t seq_id = stage.session->sequence_id();
+        const std::int32_t n_past = stage.session->position();
         const auto pos_dims = skippy::llama::PosPerEmbedding::from_model(model);
         if (ctx == nullptr || model == nullptr || seq_id < 0 || n_past < 0 ||
             !pos_dims.has_value()) {
@@ -392,10 +324,8 @@ std::expected<llama_token, std::string> predict_chain(std::vector<Stage>& stages
         }
         llama_synchronize(ctx);
 
-        skippy_error* error = nullptr;
-        if (const auto pos_status = skippy_session_set_position(stage.session, n_past + 1, &error);
-            pos_status != SKIPPY_STATUS_OK) {
-            return std::unexpected(message_of(pos_status, error));
+        if (const auto pos_res = stage.session->set_position(n_past + 1); !pos_res) {
+            return std::unexpected(pos_res.error().message);
         }
 
         if (is_last) {
@@ -405,10 +335,9 @@ std::expected<llama_token, std::string> predict_chain(std::vector<Stage>& stages
         }
 
         skippy::ActivationIdentity frontier_id = skippy::ActivationIdentity::zero();
-        skippy_activation_boundary_desc boundary{};
-        if (skippy_model_output_activation_boundary(stage.model, &boundary)) {
+        if (const auto boundary = stage.model->output_activation_boundary(); boundary.has_value()) {
             if (const auto parsed =
-                    skippy::ActivationIdentity::from_bytes(boundary.frontier_identity);
+                    skippy::ActivationIdentity::from_bytes(boundary->frontier_identity);
                 parsed.has_value()) {
                 frontier_id = *parsed;
             }
@@ -542,7 +471,14 @@ int main(
         }
     }
 
-    const auto tokens = tokenize(stages.front().model, text);
+    if (stages.empty()) {
+        return 1;
+    }
+    const auto& first_model_opt = stages.front().model;
+    if (!first_model_opt.has_value()) {
+        return 1;
+    }
+    const auto tokens = tokenize(*first_model_opt, text);
     if (!tokens) {
         std::cerr << "tokenize: " << tokens.error() << "\n";
         return 1;
@@ -599,20 +535,23 @@ int main(
     // each path its own prediction back, so the paths stay comparable exactly
     // as long as they keep agreeing; the run fails at the first divergence.
     Stage full;
-    auto full_config = skippy_runtime_config_default();
+    skippy::llama::StagedOpenConfig full_config;
     full_config.ctx_size = 512;
     full_config.n_batch = 512;
     full_config.n_ubatch = 512;
     full_config.n_gpu_layers = 999;
-    skippy_error* error = nullptr;
-    if (skippy_model_open(path.c_str(), &full_config, &full.model, &error) != SKIPPY_STATUS_OK) {
-        std::cerr << "full open: " << message_of(SKIPPY_STATUS_ERROR, error) << "\n";
+    auto full_model = skippy::llama::StagedModel::open(path, full_config);
+    if (!full_model) {
+        std::cerr << "full open: " << full_model.error().message << "\n";
         return 1;
     }
-    if (skippy_session_create(full.model, &full.session, &error) != SKIPPY_STATUS_OK) {
-        std::cerr << "full session: " << message_of(SKIPPY_STATUS_ERROR, error) << "\n";
+    full.model.emplace(std::move(*full_model));
+    auto full_sess = full.model->create_session();
+    if (!full_sess) {
+        std::cerr << "full session: " << full_sess.error().message << "\n";
         return 1;
     }
+    full.session.emplace(std::move(*full_sess));
     if (!run_stage(full, context, nullptr, nullptr)) return 1;
     std::vector<Stage> one;
     one.reserve(1);

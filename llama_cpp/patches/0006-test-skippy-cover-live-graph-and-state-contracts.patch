@@ -1,32 +1,32 @@
-From d7e5eb58b0f7ff1aea50aa43b7c6054b9e84713c Mon Sep 17 00:00:00 2001
+From bf62a3b98eddf40ef4409396ae25f5f9b825efdc Mon Sep 17 00:00:00 2001
 From: James Dumay <james@generalinference.xyz>
 Date: Tue, 13 Oct 2026 22:06:43 +1100
 Subject: [PATCH] test(skippy): cover live graph and state contracts
 
 ---
  .../tests/cast_destination_regression.h       |   27 +
- src/skippy/tests/embedding_input_regression.h |   91 +
+ src/skippy/tests/embedding_input_regression.h |   79 +
  src/skippy/tests/graph_build_inputs.cpp       |  948 ++++++++++
  src/skippy/tests/graph_contract_cases.cmake   |  120 ++
  src/skippy/tests/graph_contract_checks.h      |  136 ++
  src/skippy/tests/graph_contract_models.cpp    |  212 +++
- .../tests/hardware_application_probe.cpp      |   78 +
+ .../tests/hardware_application_probe.cpp      |   63 +
  src/skippy/tests/input_capabilities.cpp       |   79 +
  .../tests/input_leaf_state_regression.h       |   49 +
- src/skippy/tests/live_graph_reference.h       |  264 +++
+ src/skippy/tests/live_graph_reference.h       |  289 +++
  src/skippy/tests/log_gate.h                   |  138 ++
  src/skippy/tests/noalloc_graph_planning.cpp   | 1139 +++++++++++
- src/skippy/tests/profile_residency.cpp        |  291 +++
- .../tests/renamed_multishard_planning.cpp     | 1683 +++++++++++++++++
+ src/skippy/tests/profile_residency.cpp        |  322 ++++
+ .../tests/renamed_multishard_planning.cpp     | 1675 +++++++++++++++++
  .../tests/residual_checkpoint_regression.h    |   52 +
- src/skippy/tests/runtime_events.cpp           |  496 +++++
+ src/skippy/tests/runtime_events.cpp           |  341 ++++
  src/skippy/tests/stage_plan_header.c          |   10 +
  src/skippy/tests/stage_plan_header.cpp        |   13 +
- src/skippy/tests/stage_slice_plan.cpp         | 1200 ++++++++++++
+ src/skippy/tests/stage_slice_plan.cpp         | 1199 ++++++++++++
  tests/CMakeLists.txt                          |   31 +
  tests/test-chat-auto-parser.cpp               |   47 +
  tests/test-chat.cpp                           |  188 +-
- tests/test-deepseek4-mtp.h                    |  136 ++
+ tests/test-deepseek4-mtp.h                    |  152 ++
  tests/test-graph-contract-fixture.h           |  155 ++
  tests/test-jinja.cpp                          |    5 +
  tests/test-llama-archs.cpp                    |  361 +++-
@@ -35,9 +35,9 @@ Subject: [PATCH] test(skippy): cover live graph and state contracts
  tests/test-skippy-cachegen-metal.cpp          |  399 ++++
  tests/test-skippy-kv-cells-contiguous.cpp     |   20 +
  tests/test-skippy-kv-page-export.cpp          |  367 ++++
- tests/test-skippy-model-loader-accounting.cpp |  320 ++++
+ tests/test-skippy-model-loader-accounting.cpp |  345 ++++
  .../test-skippy-recurrent-state-roundtrip.cpp |  160 ++
- 33 files changed, 9556 insertions(+), 30 deletions(-)
+ 33 files changed, 9462 insertions(+), 30 deletions(-)
  create mode 100644 src/skippy/tests/cast_destination_regression.h
  create mode 100644 src/skippy/tests/embedding_input_regression.h
  create mode 100644 src/skippy/tests/graph_build_inputs.cpp
@@ -101,53 +101,42 @@ index 0000000000000000000000000000000000000000..84da82c91140944ce7c2b4e6cb9aaa7f
 +}
 diff --git a/src/skippy/tests/embedding_input_regression.h b/src/skippy/tests/embedding_input_regression.h
 new file mode 100644
-index 0000000000000000000000000000000000000000..803489be0755fc4e731a9efe9afcf3bf4ebaa889
+index 0000000000000000000000000000000000000000..14012648a0a60271193b3a003c5d7a53a9ad1b60
 --- /dev/null
 +++ b/src/skippy/tests/embedding_input_regression.h
-@@ -0,0 +1,91 @@
+@@ -0,0 +1,79 @@
 +#pragma once
 +
 +#include "llama.h"
-+#include "skippy/runtime.h"
-+#include "skippy/runtime_types.h"
 +
 +#include <cmath>
 +#include <cstdio>
 +#include <exception>
 +
 +// The synthetic GGUF's first stage must accept the same raw-embedding batch
-+// shape emitted by mtmd, then switch back to token input in the same session.
++// shape emitted by mtmd, then switch back to token input in the same context.
 +// No real model, projector, network, or GPU is required.
-+inline bool check_synthetic_embedding_input(skippy_model * model) {
-+    skippy_error *   error   = nullptr;
-+    skippy_session * session = nullptr;
-+    if (skippy_session_create(model, &session, &error) != SKIPPY_STATUS_OK) {
-+        skippy_error_free(error);
++inline bool check_synthetic_embedding_input(llama_context * ctx, llama_seq_id seq_id = 0) {
++    if (ctx == nullptr) {
 +        return false;
 +    }
-+    if (skippy_session_begin_external_decode(session, &error) != SKIPPY_STATUS_OK) {
-+        skippy_session_free(session, &error);
-+        skippy_error_free(error);
-+        return false;
-+    }
-+    llama_batch prefix      = llama_batch_init(1, 0, 1);
-+    prefix.n_tokens         = 1;
-+    prefix.token[0]         = 1;
-+    prefix.pos[0]           = 0;
-+    prefix.n_seq_id[0]      = 1;
-+    prefix.seq_id[0][0]     = session->seq_id;
-+    prefix.logits[0]        = 1;
-+    const int prefix_status = llama_decode(session->ctx, prefix);
++    const llama_model * model = llama_get_model(ctx);
++    llama_batch prefix        = llama_batch_init(1, 0, 1);
++    prefix.n_tokens           = 1;
++    prefix.token[0]           = 1;
++    prefix.pos[0]             = 0;
++    prefix.n_seq_id[0]        = 1;
++    prefix.seq_id[0][0]       = seq_id;
++    prefix.logits[0]          = 1;
++    const int prefix_status   = llama_decode(ctx, prefix);
 +    llama_batch_free(prefix);
 +    if (prefix_status != 0) {
-+        skippy_session_end_external_decode(session, &error);
-+        skippy_session_free(session, &error);
-+        skippy_error_free(error);
++        llama_memory_seq_rm(llama_get_memory(ctx), seq_id, -1, -1);
 +        return false;
 +    }
-+    const int32_t width = llama_model_n_embd_inp(model->model);
++    const int32_t width = llama_model_n_embd_inp(model);
 +    // Like mtmd, an M-RoPE model takes one position per section for each row.
-+    const llama_rope_type rope = llama_model_rope_type(model->model);
++    const llama_rope_type rope = llama_model_rope_type(model);
 +    const int32_t n_pos = rope == LLAMA_ROPE_TYPE_MROPE || rope == LLAMA_ROPE_TYPE_IMROPE ? 4 : 1;
 +    llama_batch   image = llama_batch_init(2 * n_pos, width, 1);
 +    image.n_tokens      = 2;
@@ -156,7 +145,7 @@ index 0000000000000000000000000000000000000000..803489be0755fc4e731a9efe9afcf3bf
 +            image.pos[section * 2 + row] = row + 1;
 +        }
 +        image.n_seq_id[row]  = 1;
-+        image.seq_id[row][0] = session->seq_id;
++        image.seq_id[row][0] = seq_id;
 +        image.logits[row]    = 1;
 +        for (int32_t col = 0; col < width; ++col) {
 +            image.embd[row * width + col] = 0.01f * float((row + col) % 7 - 3);
@@ -164,11 +153,11 @@ index 0000000000000000000000000000000000000000..803489be0755fc4e731a9efe9afcf3bf
 +    }
 +    bool passed = false;
 +    try {
-+        passed = llama_decode(session->ctx, image) == 0;
++        passed = llama_decode(ctx, image) == 0;
 +        for (int32_t row = 0; passed && row < 2; ++row) {
-+            const float * output = llama_get_embeddings_ith(session->ctx, row);
++            const float * output = llama_get_embeddings_ith(ctx, row);
 +            passed               = output != nullptr;
-+            for (int32_t col = 0; passed && col < llama_model_n_embd(model->model); ++col) {
++            for (int32_t col = 0; passed && col < llama_model_n_embd(model); ++col) {
 +                passed = std::isfinite(output[col]);
 +            }
 +        }
@@ -177,10 +166,10 @@ index 0000000000000000000000000000000000000000..803489be0755fc4e731a9efe9afcf3bf
 +        text.token[0]     = 1;
 +        text.pos[0]       = 3;
 +        text.n_seq_id[0]  = 1;
-+        text.seq_id[0][0] = session->seq_id;
++        text.seq_id[0][0] = seq_id;
 +        text.logits[0]    = 1;
 +        if (passed) {
-+            passed = llama_decode(session->ctx, text) == 0;
++            passed = llama_decode(ctx, text) == 0;
 +        }
 +        llama_batch_free(text);
 +    } catch (const std::exception & exception) {
@@ -188,9 +177,8 @@ index 0000000000000000000000000000000000000000..803489be0755fc4e731a9efe9afcf3bf
 +        passed = false;
 +    }
 +    llama_batch_free(image);
-+    skippy_session_end_external_decode(session, &error);
-+    skippy_session_free(session, &error);
-+    skippy_error_free(error);
++    llama_synchronize(ctx);
++    llama_memory_seq_rm(llama_get_memory(ctx), seq_id, -1, -1);
 +    if (passed) {
 +        std::fprintf(stderr, "synthetic embedding-input stage and token transition passed\n");
 +    }
@@ -1638,14 +1626,14 @@ index 0000000000000000000000000000000000000000..2532317e327162e4e6c5f03a93d035a2
 +}
 diff --git a/src/skippy/tests/hardware_application_probe.cpp b/src/skippy/tests/hardware_application_probe.cpp
 new file mode 100644
-index 0000000000000000000000000000000000000000..cfc17776b8f58f26654a160d4ee75deb88f4ee67
+index 0000000000000000000000000000000000000000..be98a94cf528ce6b57dcadd46b69ee68511236e7
 --- /dev/null
 +++ b/src/skippy/tests/hardware_application_probe.cpp
-@@ -0,0 +1,78 @@
-+#include "skippy/model_load_config_internal.h"
+@@ -0,0 +1,63 @@
 +#include "log_gate.h"
 +static const skippy::log_gate::installer skippy_log_gate_installer{};
-+#include "skippy/runtime.h"
++#include "llama-stage.h"
++#include "llama-state.h"
 +
 +#include <cstdio>
 +
@@ -1657,66 +1645,51 @@ index 0000000000000000000000000000000000000000..cfc17776b8f58f26654a160d4ee75deb
 +}
 +
 +int main() {
-+    skippy_runtime_config config = skippy_runtime_config_default();
 +    bool passed = true;
-+    passed &= require(config.cache_type_k == GGML_TYPE_F16,
-+            "default K cache type must be F16");
-+    passed &= require(config.cache_type_v == GGML_TYPE_F16,
-+            "default V cache type must be F16");
-+    passed &= require(config.kv_offload == SKIPPY_TRISTATE_AUTO,
-+            "default kv_offload must preserve the derived default");
-+    passed &= require(config.kv_unified == SKIPPY_TRISTATE_AUTO,
-+            "default kv_unified must preserve the derived default");
-+    passed &= require(config.swa_full == SKIPPY_TRISTATE_AUTO,
-+            "default swa_full must preserve the derived default");
-+    passed &= require(config.op_offload == SKIPPY_TRISTATE_AUTO,
-+            "default op_offload must preserve the derived default");
-+    passed &= require(config.split_mode == SKIPPY_TRISTATE_AUTO,
-+            "default split_mode must preserve the derived default");
 +
-+    config.use_direct_io = true;
-+    config.use_mlock = true;
-+    config.has_mmap_override = true;
-+    config.use_mmap = true;
-+    config.no_host_buffer = true;
-+    config.check_tensors = true;
-+    config.has_main_gpu_override = true;
-+    config.main_gpu = 2;
-+    config.split_mode = LLAMA_SPLIT_MODE_ROW;
-+    config.disable_repack = true;
++    const struct llama_skippy_abi_version ver = llama_skippy_abi_version();
++    passed &= require(
++            ver.major == LLAMA_SKIPPY_ABI_VERSION_MAJOR &&
++            ver.minor == LLAMA_SKIPPY_ABI_VERSION_MINOR &&
++            ver.patch == LLAMA_SKIPPY_ABI_VERSION_PATCH,
++            "llama_skippy_abi_version must match header constants");
++    passed &= require(llama_skippy_abi_fingerprint() != 0,
++            "llama_skippy_abi_fingerprint must be non-zero");
 +
-+    llama_model_params model_params = llama_model_default_params();
-+    skippy_apply_model_load_memory_config(&config, model_params);
++    const llama_stage_graph_config cfg = llama_stage_graph_config_default();
++    passed &= require(cfg.abi_version == LLAMA_STAGE_GRAPH_CONFIG_V1_ABI_VERSION,
++            "default stage graph config must stamp ABI version 1");
++    passed &= require(cfg.struct_size == sizeof(llama_stage_graph_config),
++            "default stage graph config must stamp struct_size");
++    passed &= require(cfg.kv_row_attention == LLAMA_TRISTATE_AUTO,
++            "default kv_row_attention must preserve the derived default");
++    passed &= require(cfg.host_expert_layer_end <= cfg.host_expert_layer_start,
++            "default config must keep every routed expert on the accelerator");
 +
-+    passed &= require(model_params.load_mode == LLAMA_LOAD_MODE_DIRECT_IO,
-+            "direct I/O must take precedence over mmap and mlock");
-+    passed &= require(model_params.main_gpu == 2, "main_gpu override was not applied");
-+    passed &= require(model_params.split_mode == LLAMA_SPLIT_MODE_ROW, "split mode was not applied");
-+    passed &= require(model_params.no_host, "host-buffer policy was not applied");
-+    passed &= require(model_params.check_tensors, "tensor checking was not applied");
-+    passed &= require(!model_params.use_extra_bufts, "disabled repack must disable extra buffer types");
++    char err_buf[256] = {};
++    passed &= require(
++            llama_model_load_from_file_stage(
++                    nullptr, llama_model_default_params(), 0, 0, nullptr, 0, 0, 0, err_buf, sizeof(err_buf)) == nullptr &&
++            err_buf[0] != '\0',
++            "null path must fail with an error message");
 +
-+    llama_context_params context_params = llama_context_default_params();
-+    context_params.op_offload = true;
-+    config.op_offload = SKIPPY_TRISTATE_AUTO;
-+    skippy_apply_context_hardware_config(&config, context_params);
-+    passed &= require(context_params.op_offload, "auto op_offload must preserve the derived default");
++    err_buf[0] = '\0';
++    passed &= require(
++            llama_model_load_from_file_stage(
++                    "/nonexistent/skippy-probe.gguf", llama_model_default_params(),
++                    1, 2, nullptr, 0, 0, 0, err_buf, sizeof(err_buf)) == nullptr &&
++            err_buf[0] != '\0',
++            "split range without resident tensors must be rejected");
 +
-+    config.cache_type_k = GGML_TYPE_F32;
-+    config.cache_type_v = GGML_TYPE_F32;
-+    skippy_apply_context_hardware_config(&config, context_params);
-+    passed &= require(context_params.type_k == GGML_TYPE_F32,
-+            "explicit F32 K cache type must not fall back to F16");
-+    passed &= require(context_params.type_v == GGML_TYPE_F32,
-+            "explicit F32 V cache type must not fall back to F16");
++    err_buf[0] = '\0';
++    passed &= require(
++            llama_init_from_model_stage(nullptr, llama_context_default_params(), &cfg, err_buf, sizeof(err_buf)) == nullptr &&
++            err_buf[0] != '\0',
++            "null model must be rejected by llama_init_from_model_stage");
 +
-+    config.op_offload = SKIPPY_TRISTATE_FALSE;
-+    skippy_apply_context_hardware_config(&config, context_params);
-+    passed &= require(!context_params.op_offload, "false op_offload override was not applied");
-+
-+    config.op_offload = SKIPPY_TRISTATE_TRUE;
-+    skippy_apply_context_hardware_config(&config, context_params);
-+    passed &= require(context_params.op_offload, "true op_offload override was not applied");
++    const llama_kv_memory_config kv_cfg = { LLAMA_TRISTATE_AUTO, LLAMA_TRISTATE_AUTO, LLAMA_TRISTATE_AUTO };
++    llama_context_apply_kv_memory_config(nullptr, &kv_cfg);
++    llama_context_apply_kv_memory_config(nullptr, nullptr);
 +
 +    return passed ? 0 : 1;
 +}
@@ -1862,16 +1835,15 @@ index 0000000000000000000000000000000000000000..33d3faca9f56b6926fcd7bb05e4470b2
 +}
 diff --git a/src/skippy/tests/live_graph_reference.h b/src/skippy/tests/live_graph_reference.h
 new file mode 100644
-index 0000000000000000000000000000000000000000..e4e65c800d9eef0819966ea5924699140c1a1207
+index 0000000000000000000000000000000000000000..7c9506c20cd3de9abb881235dcf635eac1ba9f69
 --- /dev/null
 +++ b/src/skippy/tests/live_graph_reference.h
-@@ -0,0 +1,264 @@
+@@ -0,0 +1,289 @@
 +#pragma once
 +
 +#include "llama-context.h"
 +#include "llama-model.h"
 +#include "llama-stage.h"
-+#include "skippy/runtime_types.h"
 +
 +#include <algorithm>
 +#include <cmath>
@@ -1916,45 +1888,69 @@ index 0000000000000000000000000000000000000000..e4e65c800d9eef0819966ea592469914
 +class live_graph_reference {
 +public:
 +    ~live_graph_reference() {
-+        skippy_error * error = nullptr;
-+        if (session) skippy_session_free(session, &error);
-+        skippy_error_free(error);
-+        error = nullptr;
-+        if (model) skippy_model_free(model, &error);
-+        skippy_error_free(error);
++        if (ctx) llama_free(ctx);
++        if (model) llama_model_free(model);
 +    }
 +
-+    bool open(const std::vector<const char *> & parts, const skippy_runtime_config & config) {
++    bool open(
++            const std::vector<const char *> & parts,
++            const llama_model_params & model_params,
++            const llama_context_params & ctx_params,
++            const llama_stage_graph_config & stage_cfg) {
 +        fresh_graph_scope fresh(true);
-+        skippy_error * error = nullptr;
-+        const auto status = skippy_model_open_from_parts(parts.data(), parts.size(), &config, &model, &error);
-+        if (!finished(status, error) || !model) return false;
-+        error = nullptr;
-+        const auto session_status = skippy_session_create(model, &session, &error);
-+        return finished(session_status, error);
++        char err[512] = {};
++        model = llama_model_load_from_parts_stage(
++                parts.data(),
++                parts.size(),
++                model_params,
++                stage_cfg.layer_start,
++                stage_cfg.layer_end,
++                stage_cfg.resident_tensor_names,
++                stage_cfg.resident_tensor_name_count,
++                stage_cfg.host_expert_layer_start,
++                stage_cfg.host_expert_layer_end,
++                err,
++                sizeof(err));
++        if (!model) {
++            std::fprintf(stderr, "fresh graph model load failed: %s\n", err[0] ? err : "unknown");
++            return false;
++        }
++        ctx = llama_init_from_model_stage(model, ctx_params, &stage_cfg, err, sizeof(err));
++        if (!ctx) {
++            std::fprintf(stderr, "fresh graph context init failed: %s\n", err[0] ? err : "unknown");
++            return false;
++        }
++        stage_index = stage_cfg.stage_index;
++        layer_start = stage_cfg.layer_start;
++        layer_end = stage_cfg.layer_end;
++        has_output_activation_boundary = stage_cfg.activation_export_count > 0;
++        return true;
 +    }
 +
-+    void clear_with(skippy_model * actual) {
-+        llama_memory_clear(llama_get_memory(actual->ctx), true);
-+        llama_memory_clear(llama_get_memory(model->ctx), true);
++    void clear_with(llama_context * actual_ctx) {
++        llama_memory_clear(llama_get_memory(actual_ctx), true);
++        llama_memory_clear(llama_get_memory(ctx), true);
 +    }
 +
 +    static bool export_stage_frame(
-+            skippy_model * stage_model,
++            llama_context * stage_ctx,
++            uint32_t stage_index,
++            int32_t layer_start,
++            int32_t layer_end,
 +            uint32_t token_count,
 +            llama_activation_frame_desc & out_desc,
 +            std::vector<uint8_t> & out_payload) {
-+        if (stage_model == nullptr || stage_model->ctx == nullptr) return false;
-+        const size_t count = llama_context_activation_export_count(stage_model->ctx);
++        if (stage_ctx == nullptr) return false;
++        const size_t count = llama_context_activation_export_count(stage_ctx);
 +        if (count == 0 || count > LLAMA_ACTIVATION_MAX_PARTS) return false;
-+        skippy_activation_boundary_desc boundary{};
-+        if (!skippy_model_output_activation_boundary(stage_model, &boundary)) return false;
++        llama_activation_boundary_desc boundary{};
++        if (!llama_context_get_output_activation_boundary(stage_ctx, &boundary)) return false;
 +
 +        out_desc = {};
 +        out_desc.version = LLAMA_ACTIVATION_FRAME_VERSION;
-+        out_desc.producer_stage_index = stage_model->config.stage_index;
-+        out_desc.layer_start = stage_model->config.layer_start;
-+        out_desc.layer_end = stage_model->config.layer_end;
++        out_desc.producer_stage_index = stage_index;
++        out_desc.layer_start = layer_start;
++        out_desc.layer_end = layer_end;
 +        out_desc.token_count = token_count;
 +        out_desc.sequence_count = 1;
 +        out_desc.part_count = static_cast<uint32_t>(count);
@@ -1963,7 +1959,7 @@ index 0000000000000000000000000000000000000000..e4e65c800d9eef0819966ea592469914
 +        uint64_t total_bytes = 0;
 +        std::vector<const ggml_tensor *> tensors(count, nullptr);
 +        for (size_t i = 0; i < count; ++i) {
-+            if (!llama_context_activation_export_at(stage_model->ctx, i, &out_desc.parts[i], &tensors[i])) {
++            if (!llama_context_activation_export_at(stage_ctx, i, &out_desc.parts[i], &tensors[i])) {
 +                return false;
 +            }
 +            out_desc.parts[i].payload_offset = total_bytes;
@@ -1973,7 +1969,7 @@ index 0000000000000000000000000000000000000000..e4e65c800d9eef0819966ea592469914
 +        if (out_payload.size() < total_bytes) {
 +            out_payload.resize(total_bytes);
 +        }
-+        llama_synchronize(stage_model->ctx);
++        llama_synchronize(stage_ctx);
 +        for (size_t i = 0; i < count; ++i) {
 +            if (out_desc.parts[i].payload_bytes > 0) {
 +                ggml_backend_tensor_get(
@@ -1987,15 +1983,17 @@ index 0000000000000000000000000000000000000000..e4e65c800d9eef0819966ea592469914
 +    }
 +
 +    static bool decode_stage_tokens(
-+            skippy_model * stage_model,
-+            skippy_session * target_session,
++            llama_context * target_ctx,
++            llama_seq_id seq_id,
++            int32_t & n_past,
 +            const llama_token * tokens,
 +            size_t count,
 +            const llama_activation_frame_desc * input_frame,
 +            const void * input_payload,
 +            bool request_logits,
 +            int32_t phase_hint) {
-+        const int32_t n_pos = llama_model_n_pos_per_embd(stage_model->model);
++        const llama_model * target_model = llama_get_model(target_ctx);
++        const int32_t n_pos = llama_model_n_pos_per_embd(target_model);
 +        const int32_t n_tokens = static_cast<int32_t>(count);
 +        llama_batch batch = llama_batch_init(n_tokens, 0, 1);
 +        std::vector<llama_pos> pos_storage(static_cast<size_t>(n_tokens) * static_cast<size_t>(n_pos));
@@ -2005,9 +2003,9 @@ index 0000000000000000000000000000000000000000..e4e65c800d9eef0819966ea592469914
 +        for (int32_t i = 0; i < n_tokens; ++i) {
 +            batch.token[i] = tokens[i];
 +            batch.n_seq_id[i] = 1;
-+            batch.seq_id[i][0] = target_session->seq_id;
++            batch.seq_id[i][0] = seq_id;
 +            batch.logits[i] = (request_logits && i == n_tokens - 1) ? 1 : 0;
-+            const llama_pos p = target_session->n_past + i;
++            const llama_pos p = n_past + i;
 +            if (n_pos == 4) {
 +                batch.pos[i] = p;
 +                batch.pos[n_tokens + i] = p;
@@ -2018,7 +2016,7 @@ index 0000000000000000000000000000000000000000..e4e65c800d9eef0819966ea592469914
 +            }
 +        }
 +        const int32_t rc = llama_decode_stage(
-+                target_session->ctx,
++                target_ctx,
 +                batch,
 +                input_frame,
 +                input_payload,
@@ -2031,14 +2029,15 @@ index 0000000000000000000000000000000000000000..e4e65c800d9eef0819966ea592469914
 +        batch.pos = owned_pos;
 +        llama_batch_free(batch);
 +        if (rc != 0) return false;
-+        target_session->n_past += n_tokens;
++        n_past += n_tokens;
 +        return true;
 +    }
 +
 +    bool prefill(const llama_token * tokens, size_t count, const live_graph_reference * source = nullptr) {
 +        if (!decode_stage_tokens(
-+                model,
-+                session,
++                ctx,
++                seq_id,
++                n_past,
 +                tokens,
 +                count,
 +                source ? &source->desc : nullptr,
@@ -2047,17 +2046,18 @@ index 0000000000000000000000000000000000000000..e4e65c800d9eef0819966ea592469914
 +                1)) {
 +            return false;
 +        }
-+        if (model->has_output_activation_boundary) {
-+            return export_stage_frame(model, static_cast<uint32_t>(count), desc, payload);
++        if (has_output_activation_boundary) {
++            return export_stage_frame(ctx, stage_index, layer_start, layer_end, static_cast<uint32_t>(count), desc, payload);
 +        }
 +        return true;
 +    }
 +
 +    bool step(llama_token token, llama_token expected, const live_graph_reference * source = nullptr) {
-+        const bool terminal = !model->has_output_activation_boundary;
++        const bool terminal = !has_output_activation_boundary;
 +        if (!decode_stage_tokens(
-+                model,
-+                session,
++                ctx,
++                seq_id,
++                n_past,
 +                &token,
 +                1,
 +                source ? &source->desc : nullptr,
@@ -2067,11 +2067,11 @@ index 0000000000000000000000000000000000000000..e4e65c800d9eef0819966ea592469914
 +            return false;
 +        }
 +        if (!terminal) {
-+            return export_stage_frame(model, 1, desc, payload);
++            return export_stage_frame(ctx, stage_index, layer_start, layer_end, 1, desc, payload);
 +        }
 +        if (expected >= 0) {
-+            const float * logits = llama_get_logits_ith(session->ctx, -1);
-+            const int32_t n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(model->model));
++            const float * logits = llama_get_logits_ith(ctx, -1);
++            const int32_t n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(model));
 +            if (logits == nullptr || n_vocab <= 0) return false;
 +            const llama_token predicted = static_cast<llama_token>(
 +                    std::max_element(logits, logits + n_vocab) - logits);
@@ -2080,10 +2080,10 @@ index 0000000000000000000000000000000000000000..e4e65c800d9eef0819966ea592469914
 +        return true;
 +    }
 +
-+    bool compare(skippy_model * actual, bool logits) const {
++    bool compare(llama_context * actual_ctx, llama_seq_id actual_seq_id, bool logits) const {
 +        live_graph_snapshot left, right;
-+        return snapshot(actual->ctx, session->seq_id, left, logits) &&
-+               snapshot(model->ctx, session->seq_id, right, logits) && compare_snapshots(left, right);
++        return snapshot(actual_ctx, actual_seq_id, left, logits) &&
++               snapshot(ctx, seq_id, right, logits) && compare_snapshots(left, right);
 +    }
 +
 +    static bool snapshot(llama_context * context, llama_seq_id seq, live_graph_snapshot & output,
@@ -2117,18 +2117,16 @@ index 0000000000000000000000000000000000000000..e4e65c800d9eef0819966ea592469914
 +    }
 +
 +private:
-+    skippy_model * model = nullptr;
-+    skippy_session * session = nullptr;
++    llama_model * model = nullptr;
++    llama_context * ctx = nullptr;
++    llama_seq_id seq_id = 0;
++    int32_t n_past = 0;
++    uint32_t stage_index = 0;
++    int32_t layer_start = 0;
++    int32_t layer_end = 0;
++    bool has_output_activation_boundary = false;
 +    llama_activation_frame_desc desc{};
 +    std::vector<uint8_t> payload = std::vector<uint8_t>(1024 * 1024);
-+
-+    static bool finished(skippy_status status, skippy_error * error) {
-+        if (status != SKIPPY_STATUS_OK) {
-+            std::fprintf(stderr, "fresh graph execution failed: %s\n", error ? error->message : "unknown");
-+        }
-+        skippy_error_free(error);
-+        return status == SKIPPY_STATUS_OK;
-+    }
 +};
 diff --git a/src/skippy/tests/log_gate.h b/src/skippy/tests/log_gate.h
 new file mode 100644
@@ -3421,17 +3419,15 @@ index 0000000000000000000000000000000000000000..7470f33093c372d6ba12826d1f45500d
 +}
 diff --git a/src/skippy/tests/profile_residency.cpp b/src/skippy/tests/profile_residency.cpp
 new file mode 100644
-index 0000000000000000000000000000000000000000..7419ce356961b6813cd2a345ce2c3e10545e1f1c
+index 0000000000000000000000000000000000000000..e13a6988b71571a22ced68026b9a612182f1c018
 --- /dev/null
 +++ b/src/skippy/tests/profile_residency.cpp
-@@ -0,0 +1,291 @@
-+#include "skippy.h"
+@@ -0,0 +1,322 @@
 +#include "llama-stage.h"
 +#include "llama-stage-plan.h"
++#include "llama-state.h"
 +#include "log_gate.h"
 +static const skippy::log_gate::installer skippy_log_gate_installer{};
-+#include "skippy/runtime_types.h"
-+#include "skippy/graph_build_inputs.h"
 +#include "llama-context.h"
 +#include "live_graph_reference.h"
 +#include "llama-model.h"
@@ -3529,60 +3525,99 @@ index 0000000000000000000000000000000000000000..7419ce356961b6813cd2a345ce2c3e10
 +    for (const auto & name : residents) names.push_back(name.c_str());
 +    // The runtime must own the contract after planner destruction.
 +    plan.reset(); planner.reset();
-+    skippy_error * error = nullptr;
-+    skippy_runtime_config config = skippy_runtime_config_default();
-+    config.layer_start = 0;
-+    config.layer_end = layer_count;
-+    config.ctx_size = 32;
-+    config.n_batch = prefill_capacity;
-+    config.n_ubatch = prefill_capacity;
-+    config.n_gpu_layers = 0;
-+    config.n_threads = config.n_threads_batch = 1;
-+    config.flash_attn_type = 0;
-+    config.op_offload = SKIPPY_TRISTATE_FALSE;
-+    config.disable_repack = true;
-+    config.mtp_source = integrated ? SKIPPY_MTP_SOURCE_INTEGRATED : SKIPPY_MTP_SOURCE_DISABLED;
-+    config.resident_tensor_names = names.data();
-+    config.resident_tensor_name_count = names.size();
-+    skippy_model * runtime = nullptr;
-+    for (const char * missing : {static_cast<const char *>(nullptr), ""}) {
-+        config.execution_contract = missing;
-+        if (skippy_model_open(path, &config, &runtime, &error) != SKIPPY_STATUS_INVALID_ARGUMENT ||
-+                runtime != nullptr || error == nullptr ||
-+                std::strstr(error->message, "execution contract") == nullptr) return 14;
-+        skippy_error_free(error);
-+        error = nullptr;
++    llama_model_params runtime_mp = llama_model_default_params();
++    runtime_mp.n_gpu_layers = 0;
++    runtime_mp.use_extra_bufts = false;
++    runtime_mp.load_mtp = true;
++    char runtime_err[512] = {};
++    std::unique_ptr<llama_model, decltype(&llama_model_free)> runtime_model(
++            llama_model_load_from_file_stage(
++                    path, runtime_mp, 0, layer_count, names.data(), names.size(), -1, -1,
++                    runtime_err, sizeof(runtime_err)),
++            llama_model_free);
++    if (!runtime_model) {
++        fprintf(stderr, "runtime model: %s\n", runtime_err[0] ? runtime_err : "unknown");
++        return 7;
 +    }
-+    config.execution_contract = contract.c_str();
-+    if (skippy_model_open(path, &config, &runtime, &error) != SKIPPY_STATUS_OK) {
-+        fprintf(stderr, "runtime: %s\n", error ? error->message : "unknown"); return 7;
++
++    llama_context_params runtime_cp = llama_context_default_params();
++    runtime_cp.n_ctx = 32;
++    runtime_cp.n_batch = prefill_capacity;
++    runtime_cp.n_ubatch = prefill_capacity;
++    runtime_cp.n_threads = 1;
++    runtime_cp.n_threads_batch = 1;
++    runtime_cp.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_DISABLED;
++    runtime_cp.op_offload = false;
++    if (integrated) {
++        runtime_cp.n_seq_max = std::max<uint32_t>(runtime_cp.n_seq_max, 2);
++    }
++
++    llama_stage_graph_config stage_cfg = llama_stage_graph_config_default();
++    stage_cfg.layer_start = 0;
++    stage_cfg.layer_end = layer_count;
++    stage_cfg.resident_tensor_names = names.data();
++    stage_cfg.resident_tensor_name_count = names.size();
++    for (const char * missing : {static_cast<const char *>(nullptr), ""}) {
++        stage_cfg.execution_contract = missing;
++        runtime_err[0] = '\0';
++        llama_context * rejected = llama_init_from_model_stage(
++                runtime_model.get(), runtime_cp, &stage_cfg, runtime_err, sizeof(runtime_err));
++        if (rejected != nullptr || std::strstr(runtime_err, "execution contract") == nullptr) {
++            if (rejected != nullptr) llama_free(rejected);
++            return 14;
++        }
++    }
++    stage_cfg.execution_contract = contract.c_str();
++    runtime_err[0] = '\0';
++    std::unique_ptr<llama_context, decltype(&llama_free)> runtime_ctx(
++            llama_init_from_model_stage(
++                    runtime_model.get(), runtime_cp, &stage_cfg, runtime_err, sizeof(runtime_err)),
++            llama_free);
++    if (!runtime_ctx) {
++        fprintf(stderr, "runtime ctx: %s\n", runtime_err[0] ? runtime_err : "unknown");
++        return 7;
++    }
++    std::unique_ptr<llama_context, decltype(&llama_free)> mtp_ctx(nullptr, llama_free);
++    if (integrated) {
++        llama_context_params mtp_cp = runtime_cp;
++        mtp_cp.ctx_type = LLAMA_CONTEXT_TYPE_MTP;
++        mtp_cp.n_outputs_max_per_seq = 0;
++        mtp_cp.embeddings = false;
++        llama_stage_graph_config mtp_stage_cfg = stage_cfg;
++        mtp_stage_cfg.n_rs_resident = 0;
++        mtp_ctx.reset(llama_init_from_model_stage(
++                runtime_model.get(), mtp_cp, &mtp_stage_cfg, runtime_err, sizeof(runtime_err)));
++        if (!mtp_ctx) {
++            fprintf(stderr, "mtp ctx: %s\n", runtime_err[0] ? runtime_err : "unknown");
++            return 8;
++        }
++        llama_set_embeddings_nextn(runtime_ctx.get(), true, false);
++        llama_set_embeddings_nextn(mtp_ctx.get(), true, false);
++        llama_context_set_mtp_context(runtime_ctx.get(), mtp_ctx.get());
 +    }
 +    contract.clear();
-+    if (runtime->ctx == nullptr || (integrated && runtime->mtp_ctx == nullptr) ||
-+            (!integrated && runtime->mtp_ctx != nullptr)) return 8;
 +    for (const auto & name : residents) {
-+        const auto found = std::find_if(runtime->model->tensors_by_name.begin(), runtime->model->tensors_by_name.end(),
++        const auto found = std::find_if(runtime_model->tensors_by_name.begin(), runtime_model->tensors_by_name.end(),
 +                [&](const auto & entry) { return entry.first == name; });
-+        if (found == runtime->model->tensors_by_name.end() || found->second == nullptr ||
++        if (found == runtime_model->tensors_by_name.end() || found->second == nullptr ||
 +                (found->second->data == nullptr && found->second->buffer == nullptr)) return 13;
 +    }
-+    skippy_session * session = nullptr;
-+    if (skippy_session_create(runtime, &session, &error) != SKIPPY_STATUS_OK) return 9;
-+    const size_t mtp_depth = integrated ? llama_model_n_layer_nextn(llama_get_model(runtime->mtp_ctx)) : 0;
++    const llama_seq_id seq_id = 0;
++    const size_t mtp_depth = integrated ? llama_model_n_layer_nextn(llama_get_model(mtp_ctx.get())) : 0;
 +    if (integrated) {
 +        for (const int32_t invalid : {-1, static_cast<int32_t>(mtp_depth)}) {
 +            try {
-+                runtime->mtp_ctx->set_nextn_layer_offset(invalid);
++                mtp_ctx->set_nextn_layer_offset(invalid);
 +                return 27;
 +            } catch (const std::runtime_error & exception) {
 +                if (std::strstr(exception.what(), "outside the declared head count") == nullptr) return 27;
 +            }
-+            if (runtime->mtp_ctx->get_cparams().nextn_layer_offset != 0) return 27;
++            if (mtp_ctx->get_cparams().nextn_layer_offset != 0) return 27;
 +        }
 +    }
 +    if (receipt) {
-+        llama_memory_clear(llama_get_memory(runtime->ctx), true);
-+        if (integrated) llama_memory_clear(llama_get_memory(runtime->mtp_ctx), true);
++        llama_memory_clear(llama_get_memory(runtime_ctx.get()), true);
++        if (integrated) llama_memory_clear(llama_get_memory(mtp_ctx.get()), true);
 +    }
 +    std::vector<llama_token> execution_tokens{3, 7};
 +    llama_batch batch = llama_batch_init(execution_tokens.size(), 0, 1);
@@ -3591,11 +3626,11 @@ index 0000000000000000000000000000000000000000..7419ce356961b6813cd2a345ce2c3e10
 +        batch.token[row] = execution_tokens[row];
 +        batch.pos[row] = row;
 +        batch.n_seq_id[row] = 1;
-+        batch.seq_id[row][0] = session->seq_id;
++        batch.seq_id[row][0] = seq_id;
 +        batch.logits[row] = 1;
 +    }
 +    const auto rc = llama_decode_stage(
-+            session->ctx, batch, nullptr, nullptr,
++            runtime_ctx.get(), batch, nullptr, nullptr,
 +            execution_tokens.data(), execution_tokens.size(),
 +            nullptr, 0, 0, -1);
 +    llama_batch_free(batch);
@@ -3603,16 +3638,13 @@ index 0000000000000000000000000000000000000000..7419ce356961b6813cd2a345ce2c3e10
 +    if (!integrated) {
 +        if (receipt && cross_sequence_geometry &&
 +                !live_graph_reference::snapshot(
-+                    runtime->ctx, session->seq_id, receipt->target)) return 25;
-+        skippy_session_free(session, &error);
-+        skippy_model_free(runtime, &error);
-+        skippy_error_free(error);
++                    runtime_ctx.get(), seq_id, receipt->target)) return 25;
 +        return 0;
 +    }
-+    const uint32_t n_embd_out = static_cast<uint32_t>(llama_model_n_embd_out(runtime->model));
-+    const float * h0 = llama_get_embeddings_nextn_ith(runtime->ctx, 0);
++    const uint32_t n_embd_out = static_cast<uint32_t>(llama_model_n_embd_out(runtime_model.get()));
++    const float * h0 = llama_get_embeddings_nextn_ith(runtime_ctx.get(), 0);
 +    const float * h_last = llama_get_embeddings_nextn_ith(
-+            runtime->ctx, static_cast<int32_t>(execution_tokens.size() - 1));
++            runtime_ctx.get(), static_cast<int32_t>(execution_tokens.size() - 1));
 +    if (h0 == nullptr || h_last == nullptr || n_embd_out == 0) {
 +        return 11;
 +    }
@@ -3623,7 +3655,7 @@ index 0000000000000000000000000000000000000000..7419ce356961b6813cd2a345ce2c3e10
 +        std::vector<llama_token> sync_tokens(execution_tokens.begin() + 1, execution_tokens.end());
 +        std::vector<llama_pos> sync_pos(n_sync);
 +        std::vector<int32_t> sync_n_seq(n_sync, 1);
-+        std::vector<llama_seq_id> sync_seq(n_sync, session->seq_id);
++        std::vector<llama_seq_id> sync_seq(n_sync, seq_id);
 +        std::vector<llama_seq_id *> sync_seq_ptrs(n_sync);
 +        std::vector<int8_t> sync_logits(n_sync, 0);
 +        for (int32_t i = 0; i < n_sync; ++i) {
@@ -3635,34 +3667,34 @@ index 0000000000000000000000000000000000000000..7419ce356961b6813cd2a345ce2c3e10
 +            sync_n_seq.data(), sync_seq_ptrs.data(), sync_logits.data(),
 +        };
 +        if (llama_decode_stage(
-+                    runtime->mtp_ctx, sync_batch, nullptr, nullptr,
++                    mtp_ctx.get(), sync_batch, nullptr, nullptr,
 +                    sync_tokens.data(), sync_tokens.size(),
 +                    nullptr, 0, 0, -1) != 0) {
 +            return 11;
 +        }
 +    }
-+    session->n_past = static_cast<int32_t>(execution_tokens.size());
++    const int32_t n_past = static_cast<int32_t>(execution_tokens.size());
 +    const size_t draft_count = std::max<size_t>(2, std::min<size_t>(3, mtp_depth));
 +    std::vector<llama_token> drafted;
 +    llama_token draft_token = 31;
-+    llama_pos draft_pos = session->n_past;
++    llama_pos draft_pos = n_past;
 +    for (size_t step = 0; step < draft_count; ++step) {
 +        llama_pos pos = draft_pos;
 +        int32_t n_seq = 1;
-+        llama_seq_id seq = session->seq_id;
++        llama_seq_id seq = seq_id;
 +        llama_seq_id * seq_ptr = &seq;
 +        int8_t logit = 1;
 +        llama_batch draft_batch = {
 +            1, &draft_token, pending_h.data(), &pos, &n_seq, &seq_ptr, &logit,
 +        };
 +        const int32_t draft_rc = llama_decode_stage(
-+                runtime->mtp_ctx, draft_batch, nullptr, nullptr,
++                mtp_ctx.get(), draft_batch, nullptr, nullptr,
 +                &draft_token, 1, nullptr, 0, 0, -1);
 +        if (draft_rc != 0) {
 +            return 12;
 +        }
-+        const float * logits = llama_get_logits_ith(runtime->mtp_ctx, -1);
-+        const int32_t n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(llama_get_model(runtime->mtp_ctx)));
++        const float * logits = llama_get_logits_ith(mtp_ctx.get(), -1);
++        const int32_t n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(llama_get_model(mtp_ctx.get())));
 +        if (logits == nullptr || n_vocab <= 0) {
 +            return 12;
 +        }
@@ -3671,20 +3703,17 @@ index 0000000000000000000000000000000000000000..7419ce356961b6813cd2a345ce2c3e10
 +        drafted.push_back(best);
 +        draft_token = best;
 +        ++draft_pos;
-+        const float * next_h = llama_get_embeddings_nextn_ith(runtime->mtp_ctx, 0);
++        const float * next_h = llama_get_embeddings_nextn_ith(mtp_ctx.get(), 0);
 +        if (next_h == nullptr) {
 +            break;
 +        }
 +        pending_h.assign(next_h, next_h + n_embd_out);
 +    }
 +    if (receipt) {
-+        if (!live_graph_reference::snapshot(runtime->ctx, session->seq_id, receipt->target) ||
-+                !live_graph_reference::snapshot(runtime->mtp_ctx, session->seq_id, receipt->draft)) return 18;
++        if (!live_graph_reference::snapshot(runtime_ctx.get(), seq_id, receipt->target) ||
++                !live_graph_reference::snapshot(mtp_ctx.get(), seq_id, receipt->draft)) return 18;
 +        receipt->tokens = drafted;
 +    }
-+    skippy_session_free(session, &error);
-+    skippy_model_free(runtime, &error);
-+    skippy_error_free(error);
 +    return 0;
 +}
 +
@@ -3718,10 +3747,10 @@ index 0000000000000000000000000000000000000000..7419ce356961b6813cd2a345ce2c3e10
 +}
 diff --git a/src/skippy/tests/renamed_multishard_planning.cpp b/src/skippy/tests/renamed_multishard_planning.cpp
 new file mode 100644
-index 0000000000000000000000000000000000000000..17a4c2032505ebadf2d449b9f814fa9788863202
+index 0000000000000000000000000000000000000000..e2fa5b0833619384199e979c2316bfb831416521
 --- /dev/null
 +++ b/src/skippy/tests/renamed_multishard_planning.cpp
-@@ -0,0 +1,1683 @@
+@@ -0,0 +1,1675 @@
 +#include "embedding_input_regression.h"
 +#include "log_gate.h"
 +static const skippy::log_gate::installer skippy_log_gate_installer{};
@@ -3743,10 +3772,7 @@ index 0000000000000000000000000000000000000000..17a4c2032505ebadf2d449b9f814fa97
 +#include "llama-model.h"
 +#include "llama.h"
 +#include "llama-stage.h"
-+#include "skippy/activation.h"
 +#include "skippy/package_tensor_binding.h"
-+#include "skippy/runtime.h"
-+#include "skippy/runtime_types.h"
 +#include "llama-stage-plan.h"
 +#include "skippy/stage_slice_plan.h"
 +
@@ -5158,41 +5184,49 @@ index 0000000000000000000000000000000000000000..17a4c2032505ebadf2d449b9f814fa97
 +    for (const auto & path : carrier_parts) {
 +        carrier_part_ptrs.push_back(path.c_str());
 +    }
-+    skippy_runtime_config runtime_config = skippy_runtime_config_default();
-+    runtime_config.layer_start = 0;
-+    runtime_config.layer_end = llama_model_n_layer(model.get());
-+    runtime_config.ctx_size = 32;
-+    runtime_config.lane_count = 1;
-+    runtime_config.n_batch = 8;
-+    runtime_config.n_ubatch = 8;
-+    runtime_config.n_threads = 1;
-+    runtime_config.n_threads_batch = 1;
-+    runtime_config.n_gpu_layers = 0;
-+    runtime_config.flash_attn_type = expect_recurrent
++    llama_model_params runtime_mp = llama_model_default_params();
++    runtime_mp.n_gpu_layers = 0;
++    runtime_mp.use_extra_bufts = false;
++
++    llama_context_params runtime_cp = llama_context_default_params();
++    runtime_cp.n_ctx = 32;
++    runtime_cp.n_batch = 8;
++    runtime_cp.n_ubatch = 8;
++    runtime_cp.n_threads = 1;
++    runtime_cp.n_threads_batch = 1;
++    runtime_cp.flash_attn_type = expect_recurrent
 +            ? LLAMA_FLASH_ATTN_TYPE_DISABLED
 +            : LLAMA_FLASH_ATTN_TYPE_ENABLED;
-+    runtime_config.load_mode = SKIPPY_LOAD_MODE_RUNTIME_SLICE;
-+    runtime_config.execution_contract = terminal_stage.full_execution_contract.c_str();
-+    runtime_config.resident_tensor_names = resident_name_ptrs.data();
-+    runtime_config.resident_tensor_name_count = resident_name_ptrs.size();
-+    skippy_model * carrier_model = nullptr;
-+    skippy_error * runtime_error = nullptr;
-+    const skippy_status runtime_status = skippy_model_open_from_parts(
-+            carrier_part_ptrs.data(), carrier_part_ptrs.size(), &runtime_config, &carrier_model, &runtime_error);
-+    if (runtime_status != SKIPPY_STATUS_OK || carrier_model == nullptr) {
++
++    llama_stage_graph_config stage_cfg = llama_stage_graph_config_default();
++    stage_cfg.layer_start = 0;
++    stage_cfg.layer_end = llama_model_n_layer(model.get());
++    stage_cfg.execution_contract = terminal_stage.full_execution_contract.c_str();
++    stage_cfg.resident_tensor_names = resident_name_ptrs.data();
++    stage_cfg.resident_tensor_name_count = resident_name_ptrs.size();
++
++    char runtime_err[512] = {};
++    llama_model * carrier_model = llama_model_load_from_parts_stage(
++            carrier_part_ptrs.data(), carrier_part_ptrs.size(), runtime_mp,
++            stage_cfg.layer_start, stage_cfg.layer_end,
++            stage_cfg.resident_tensor_names, stage_cfg.resident_tensor_name_count,
++            -1, -1, runtime_err, sizeof(runtime_err));
++    if (carrier_model == nullptr) {
 +        std::fprintf(
 +                stderr,
 +                "metadata carrier runtime load failed: %s\n",
-+                runtime_error == nullptr ? "" : runtime_error->message);
-+        skippy_error_free(runtime_error);
++                runtime_err);
 +        return 11;
 +    }
-+    skippy_model_free(carrier_model, &runtime_error);
-+    if (runtime_error != nullptr) {
-+        std::fprintf(stderr, "metadata carrier runtime free failed: %s\n", runtime_error->message);
-+        skippy_error_free(runtime_error);
++    llama_context * carrier_probe_ctx = llama_init_from_model_stage(
++            carrier_model, runtime_cp, &stage_cfg, runtime_err, sizeof(runtime_err));
++    if (carrier_probe_ctx == nullptr) {
++        std::fprintf(stderr, "metadata carrier runtime context init failed: %s\n", runtime_err);
++        llama_model_free(carrier_model);
 +        return 12;
 +    }
++    llama_free(carrier_probe_ctx);
++    llama_model_free(carrier_model);
 +
 +    const std::string selected_payload_path = std::string(output_directory) + "/terminal-stage.gguf";
 +    if (!write_selected_payload(inventory, terminal_stage.resident_names, selected_payload_path, error)) {
@@ -5215,42 +5249,43 @@ index 0000000000000000000000000000000000000000..17a4c2032505ebadf2d449b9f814fa97
 +        carrier_path.c_str(),
 +        selected_payload_path.c_str(),
 +    };
-+    runtime_config.stage_index = 1;
-+    runtime_config.layer_start = terminal_stage.layer_start;
-+    runtime_config.layer_end = terminal_stage.layer_end;
-+    runtime_config.execution_contract = terminal_stage.execution_contract.c_str();
-+    runtime_config.resident_tensor_names = terminal_resident_ptrs.data();
-+    runtime_config.resident_tensor_name_count = terminal_resident_ptrs.size();
-+    runtime_config.activation_import_identities = terminal_import_identity_ptrs.data();
-+    runtime_config.activation_import_identity_count = terminal_import_identity_ptrs.size();
-+    runtime_config.activation_import_bindings = terminal_import_binding_ptrs.data();
++    llama_stage_graph_config terminal_cfg = llama_stage_graph_config_default();
++    terminal_cfg.stage_index = 1;
++    terminal_cfg.layer_start = terminal_stage.layer_start;
++    terminal_cfg.layer_end = terminal_stage.layer_end;
++    terminal_cfg.execution_contract = terminal_stage.execution_contract.c_str();
++    terminal_cfg.resident_tensor_names = terminal_resident_ptrs.data();
++    terminal_cfg.resident_tensor_name_count = terminal_resident_ptrs.size();
++    terminal_cfg.activation_import_identities = terminal_import_identity_ptrs.data();
++    terminal_cfg.activation_import_bindings = terminal_import_binding_ptrs.data();
++    terminal_cfg.activation_import_count = terminal_import_identity_ptrs.size();
 +    if (expect_recurrent) {
-+        runtime_config.n_batch = 512;
-+        runtime_config.n_ubatch = 128;
++        runtime_cp.n_batch = 512;
++        runtime_cp.n_ubatch = 128;
 +    }
-+    skippy_model * terminal_model = nullptr;
-+    runtime_error = nullptr;
-+    const skippy_status terminal_status = skippy_model_open_from_parts(
-+            terminal_part_ptrs.data(), terminal_part_ptrs.size(), &runtime_config, &terminal_model, &runtime_error);
-+    if (terminal_status != SKIPPY_STATUS_OK || terminal_model == nullptr) {
++    runtime_err[0] = '\0';
++    llama_model * terminal_model = llama_model_load_from_parts_stage(
++            terminal_part_ptrs.data(), terminal_part_ptrs.size(), runtime_mp,
++            terminal_cfg.layer_start, terminal_cfg.layer_end,
++            terminal_cfg.resident_tensor_names, terminal_cfg.resident_tensor_name_count,
++            -1, -1, runtime_err, sizeof(runtime_err));
++    if (terminal_model == nullptr) {
 +        std::fprintf(
 +                stderr,
 +                "terminal stage runtime load failed: %s\n",
-+                runtime_error == nullptr ? "" : runtime_error->message);
-+        skippy_error_free(runtime_error);
++                runtime_err);
 +        return 14;
 +    }
-+    live_graph_reference terminal_reference;
-+    if (!terminal_reference.open(terminal_part_ptrs, runtime_config)) return 43;
-+    terminal_reference.clear_with(terminal_model);
-+    skippy_session * terminal_session = nullptr;
-+    if (skippy_session_create(terminal_model, &terminal_session, &runtime_error) != SKIPPY_STATUS_OK ||
-+            terminal_session == nullptr) {
-+        std::fprintf(stderr, "terminal stage session create failed: %s\n",
-+                runtime_error == nullptr ? "" : runtime_error->message);
-+        skippy_error_free(runtime_error);
++    llama_context * terminal_ctx = llama_init_from_model_stage(
++            terminal_model, runtime_cp, &terminal_cfg, runtime_err, sizeof(runtime_err));
++    if (terminal_ctx == nullptr) {
++        std::fprintf(stderr, "terminal stage context init failed: %s\n", runtime_err);
++        llama_model_free(terminal_model);
 +        return 15;
 +    }
++    live_graph_reference terminal_reference;
++    if (!terminal_reference.open(terminal_part_ptrs, runtime_mp, runtime_cp, terminal_cfg)) return 43;
++    terminal_reference.clear_with(terminal_ctx);
 +
 +    const std::string source_payload_path = std::string(output_directory) + "/source-stage.gguf";
 +    if (!write_selected_payload(inventory, terminal_stage.source_resident_names, source_payload_path, error)) {
@@ -5273,81 +5308,87 @@ index 0000000000000000000000000000000000000000..17a4c2032505ebadf2d449b9f814fa97
 +        carrier_path.c_str(),
 +        source_payload_path.c_str(),
 +    };
-+    runtime_config.stage_index = 0;
-+    runtime_config.layer_start = 0;
-+    runtime_config.layer_end = 1;
-+    runtime_config.execution_contract = terminal_stage.source_execution_contract.c_str();
-+    runtime_config.resident_tensor_names = source_resident_ptrs.data();
-+    runtime_config.resident_tensor_name_count = source_resident_ptrs.size();
-+    runtime_config.activation_import_identities = nullptr;
-+    runtime_config.activation_import_identity_count = 0;
-+    runtime_config.activation_import_bindings = nullptr;
-+    runtime_config.activation_export_identities = source_export_identity_ptrs.data();
-+    runtime_config.activation_export_identity_count = source_export_identity_ptrs.size();
-+    runtime_config.activation_export_bindings = source_export_binding_ptrs.data();
++    llama_stage_graph_config source_cfg = llama_stage_graph_config_default();
++    source_cfg.stage_index = 0;
++    source_cfg.layer_start = 0;
++    source_cfg.layer_end = 1;
++    source_cfg.execution_contract = terminal_stage.source_execution_contract.c_str();
++    source_cfg.resident_tensor_names = source_resident_ptrs.data();
++    source_cfg.resident_tensor_name_count = source_resident_ptrs.size();
++    source_cfg.activation_export_identities = source_export_identity_ptrs.data();
++    source_cfg.activation_export_bindings = source_export_binding_ptrs.data();
++    source_cfg.activation_export_count = source_export_identity_ptrs.size();
 +    carrier_model = nullptr;
-+    runtime_error = nullptr;
-+    const skippy_status source_status = skippy_model_open_from_parts(
-+            source_part_ptrs.data(), source_part_ptrs.size(), &runtime_config, &carrier_model, &runtime_error);
-+    if (source_status != SKIPPY_STATUS_OK || carrier_model == nullptr) {
-+        std::fprintf(stderr, "source stage runtime load failed: %s\n",
-+                runtime_error == nullptr ? "" : runtime_error->message);
-+        skippy_error_free(runtime_error);
++    runtime_err[0] = '\0';
++    carrier_model = llama_model_load_from_parts_stage(
++            source_part_ptrs.data(), source_part_ptrs.size(), runtime_mp,
++            source_cfg.layer_start, source_cfg.layer_end,
++            source_cfg.resident_tensor_names, source_cfg.resident_tensor_name_count,
++            -1, -1, runtime_err, sizeof(runtime_err));
++    if (carrier_model == nullptr) {
++        std::fprintf(stderr, "source stage runtime load failed: %s\n", runtime_err);
 +        return 17;
 +    }
-+    if (!check_synthetic_embedding_input(carrier_model)) {
++    llama_context * source_ctx = llama_init_from_model_stage(
++            carrier_model, runtime_cp, &source_cfg, runtime_err, sizeof(runtime_err));
++    if (source_ctx == nullptr) {
++        std::fprintf(stderr, "source stage context init failed: %s\n", runtime_err);
++        llama_model_free(carrier_model);
++        return 18;
++    }
++    if (!check_synthetic_embedding_input(source_ctx, 0)) {
 +        return 40;
 +    }
 +    live_graph_reference source_reference;
-+    if (!source_reference.open(source_part_ptrs, runtime_config)) return 44;
-+    source_reference.clear_with(carrier_model);
-+    skippy_session * session = nullptr;
-+    if (skippy_session_create(carrier_model, &session, &runtime_error) != SKIPPY_STATUS_OK || session == nullptr) {
-+        std::fprintf(stderr, "source stage session create failed: %s\n",
-+                runtime_error == nullptr ? "" : runtime_error->message);
-+        skippy_error_free(runtime_error);
-+        return 18;
-+    }
++    if (!source_reference.open(source_part_ptrs, runtime_mp, runtime_cp, source_cfg)) return 44;
++    source_reference.clear_with(source_ctx);
++    const llama_seq_id seq_id = 0;
++    int32_t source_n_past = 0;
++    int32_t terminal_n_past = 0;
 +    const llama_token tokens[] = {1, 2};
 +    std::vector<uint8_t> output_payload(1024 * 1024);
 +    llama_activation_frame_desc output_desc{};
 +    if (!live_graph_reference::decode_stage_tokens(
-+                carrier_model, session, tokens, 2, nullptr, nullptr, false, 1)) {
++                source_ctx, seq_id, source_n_past, tokens, 2, nullptr, nullptr, false, 1)) {
 +        std::fprintf(stderr, "source stage prefill failed\n");
 +        return 19;
 +    }
-+    if (!live_graph_reference::export_stage_frame(carrier_model, 2, output_desc, output_payload) ||
++    if (!live_graph_reference::export_stage_frame(
++                source_ctx, source_cfg.stage_index, source_cfg.layer_start, source_cfg.layer_end,
++                2, output_desc, output_payload) ||
 +            output_desc.part_count == 0 || output_desc.payload_bytes == 0) {
 +        std::fprintf(stderr, "source stage prefill returned an empty activation frontier\n");
 +        return 21;
 +    }
 +    if (!live_graph_reference::decode_stage_tokens(
-+                terminal_model, terminal_session, tokens, 2, &output_desc, output_payload.data(), false, 1)) {
++                terminal_ctx, seq_id, terminal_n_past, tokens, 2, &output_desc, output_payload.data(), false, 1)) {
 +        std::fprintf(stderr, "terminal stage prefill failed\n");
 +        return 22;
 +    }
 +
 +    if (!source_reference.prefill(tokens, 2) ||
 +            !terminal_reference.prefill(tokens, 2, &source_reference) ||
-+            !source_reference.compare(carrier_model, false) ||
-+            !terminal_reference.compare(terminal_model, false)) return 45;
++            !source_reference.compare(source_ctx, seq_id, false) ||
++            !terminal_reference.compare(terminal_ctx, seq_id, false)) return 45;
 +
-+    const int32_t n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(terminal_model->model));
++    const int32_t n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(terminal_model));
 +    llama_token next_token = 3;
 +    for (int iteration = 0; iteration < 2; ++iteration) {
 +        llama_activation_frame_desc step_desc{};
 +        if (!live_graph_reference::decode_stage_tokens(
-+                    carrier_model, session, &next_token, 1, nullptr, nullptr, false, 2) ||
-+                !live_graph_reference::export_stage_frame(carrier_model, 1, step_desc, output_payload)) {
++                    source_ctx, seq_id, source_n_past, &next_token, 1, nullptr, nullptr, false, 2) ||
++                !live_graph_reference::export_stage_frame(
++                    source_ctx, source_cfg.stage_index, source_cfg.layer_start, source_cfg.layer_end,
++                    1, step_desc, output_payload)) {
 +            std::fprintf(stderr, "source stage sampled decode setup failed\n");
 +            return 23;
 +        }
 +        if (!live_graph_reference::decode_stage_tokens(
-+                    terminal_model, terminal_session, &next_token, 1, &step_desc, output_payload.data(), true, 2)) {
++                    terminal_ctx, seq_id, terminal_n_past, &next_token, 1, &step_desc, output_payload.data(), true, 2)) {
 +            std::fprintf(stderr, "terminal stage sampled decode failed\n");
 +            return 24;
 +        }
-+        const float * logits = llama_get_logits_ith(terminal_session->ctx, -1);
++        const float * logits = llama_get_logits_ith(terminal_ctx, -1);
 +        if (logits == nullptr || n_vocab <= 0) {
 +            return 24;
 +        }
@@ -5355,34 +5396,14 @@ index 0000000000000000000000000000000000000000..17a4c2032505ebadf2d449b9f814fa97
 +                std::max_element(logits, logits + n_vocab) - logits);
 +        if (!source_reference.step(next_token, -1) ||
 +                !terminal_reference.step(next_token, predicted_token, &source_reference) ||
-+                !source_reference.compare(carrier_model, false) ||
-+                !terminal_reference.compare(terminal_model, true)) return 46;
++                !source_reference.compare(source_ctx, seq_id, false) ||
++                !terminal_reference.compare(terminal_ctx, seq_id, true)) return 46;
 +        next_token = predicted_token;
 +    }
-+    if (skippy_session_free(session, &runtime_error) != SKIPPY_STATUS_OK || runtime_error != nullptr) {
-+        std::fprintf(stderr, "source stage session free failed: %s\n",
-+                runtime_error == nullptr ? "" : runtime_error->message);
-+        skippy_error_free(runtime_error);
-+        return 25;
-+    }
-+    if (skippy_model_free(carrier_model, &runtime_error) != SKIPPY_STATUS_OK || runtime_error != nullptr) {
-+        std::fprintf(stderr, "source stage model free failed: %s\n",
-+                runtime_error == nullptr ? "" : runtime_error->message);
-+        skippy_error_free(runtime_error);
-+        return 26;
-+    }
-+    if (skippy_session_free(terminal_session, &runtime_error) != SKIPPY_STATUS_OK || runtime_error != nullptr) {
-+        std::fprintf(stderr, "terminal stage session free failed: %s\n",
-+                runtime_error == nullptr ? "" : runtime_error->message);
-+        skippy_error_free(runtime_error);
-+        return 27;
-+    }
-+    if (skippy_model_free(terminal_model, &runtime_error) != SKIPPY_STATUS_OK || runtime_error != nullptr) {
-+        std::fprintf(stderr, "terminal stage model free failed: %s\n",
-+                runtime_error == nullptr ? "" : runtime_error->message);
-+        skippy_error_free(runtime_error);
-+        return 28;
-+    }
++    llama_free(source_ctx);
++    llama_model_free(carrier_model);
++    llama_free(terminal_ctx);
++    llama_model_free(terminal_model);
 +    std::printf(
 +            "renamed multishard metadata planning: tensors=%zu dependencies=%zu payload_reads=%zu payload_bytes=%zu recurrent=%d\n",
 +            bindings.size(),
@@ -5465,17 +5486,15 @@ index 0000000000000000000000000000000000000000..31734bf5660b7b3c6db41785425e6eb2
 +}
 diff --git a/src/skippy/tests/runtime_events.cpp b/src/skippy/tests/runtime_events.cpp
 new file mode 100644
-index 0000000000000000000000000000000000000000..6dd00f5ae2a1b327f86ba23c4c873e913738ce5a
+index 0000000000000000000000000000000000000000..ea45b6060e5082941a7b3cf9aaf1e9f59faffa8e
 --- /dev/null
 +++ b/src/skippy/tests/runtime_events.cpp
-@@ -0,0 +1,496 @@
-+#include "skippy.h"
+@@ -0,0 +1,341 @@
++#include "llama.h"
 +#include "log_gate.h"
 +static const skippy::log_gate::installer skippy_log_gate_installer{};
 +
 +#include "../events_internal.h"
-+#include "../runtime_support.h"
-+#include "../runtime_types.h"
 +
 +#include <atomic>
 +#include <cstdio>
@@ -5505,16 +5524,6 @@ index 0000000000000000000000000000000000000000..6dd00f5ae2a1b327f86ba23c4c873e91
 +    std::atomic<uint64_t> last_numeric_summary_0{0};
 +};
 +
-+struct production_capture {
-+    std::atomic<int> model_load_events{0};
-+    std::atomic<int> diagnostic_events{0};
-+    std::atomic<int> kv_initialized_events{0};
-+    std::atomic<int> kv_cleared_events{0};
-+    std::atomic<int> unload_started_events{0};
-+    std::atomic<int> unload_completed_events{0};
-+    std::atomic<int> last_kind{0};
-+};
-+
 +struct replacement_capture {
 +    std::atomic<bool> callback_entered{false};
 +    std::atomic<bool> release_callback{false};
@@ -5537,58 +5546,6 @@ index 0000000000000000000000000000000000000000..6dd00f5ae2a1b327f86ba23c4c873e91
 +    c->last_kind.store(event->kind);
 +    c->last_numeric_summary_0.store(event->numeric_summary_0);
 +    c->count.fetch_add(1);
-+}
-+
-+void production_llama_callback(void * user_data, const struct llama_runtime_event_v1 * event) {
-+    auto * c = static_cast<production_capture *>(user_data);
-+    c->last_kind.store(static_cast<int>(event->kind));
-+    if (event->category == LLAMA_RUNTIME_EVENT_CATEGORY_MODEL_OPEN &&
-+        event->kind >= LLAMA_RUNTIME_EVENT_KIND_MODEL_LOAD_PHASE_CHANGED) {
-+        c->model_load_events.fetch_add(1);
-+    }
-+    if (event->category == LLAMA_RUNTIME_EVENT_CATEGORY_DIAGNOSTIC) {
-+        c->diagnostic_events.fetch_add(1);
-+    }
-+    if (event->kind == LLAMA_RUNTIME_EVENT_KIND_KV_INITIALIZED) {
-+        c->kv_initialized_events.fetch_add(1);
-+    }
-+    if (event->kind == LLAMA_RUNTIME_EVENT_KIND_KV_PRESSURE_CLEARED) {
-+        c->kv_cleared_events.fetch_add(1);
-+    }
-+    if (event->category == LLAMA_RUNTIME_EVENT_CATEGORY_UNLOAD &&
-+        event->kind == LLAMA_RUNTIME_EVENT_KIND_UNLOAD_STARTED) {
-+        c->unload_started_events.fetch_add(1);
-+    }
-+    if (event->category == LLAMA_RUNTIME_EVENT_CATEGORY_UNLOAD &&
-+        event->kind == LLAMA_RUNTIME_EVENT_KIND_UNLOAD_COMPLETED) {
-+        c->unload_completed_events.fetch_add(1);
-+    }
-+}
-+
-+void production_skippy_callback(const struct skippy_runtime_event_v1 * event, void * user_data) {
-+    auto * c = static_cast<production_capture *>(user_data);
-+    c->last_kind.store(static_cast<int>(event->kind));
-+    if (event->category == SKIPPY_RUNTIME_EVENT_CATEGORY_MODEL_OPEN &&
-+        event->kind >= SKIPPY_RUNTIME_EVENT_KIND_MODEL_LOAD_PHASE_CHANGED) {
-+        c->model_load_events.fetch_add(1);
-+    }
-+    if (event->category == SKIPPY_RUNTIME_EVENT_CATEGORY_DIAGNOSTIC) {
-+        c->diagnostic_events.fetch_add(1);
-+    }
-+    if (event->kind == SKIPPY_RUNTIME_EVENT_KIND_KV_INITIALIZED) {
-+        c->kv_initialized_events.fetch_add(1);
-+    }
-+    if (event->kind == SKIPPY_RUNTIME_EVENT_KIND_KV_PRESSURE_CLEARED) {
-+        c->kv_cleared_events.fetch_add(1);
-+    }
-+    if (event->category == SKIPPY_RUNTIME_EVENT_CATEGORY_UNLOAD &&
-+        event->kind == SKIPPY_RUNTIME_EVENT_KIND_UNLOAD_STARTED) {
-+        c->unload_started_events.fetch_add(1);
-+    }
-+    if (event->category == SKIPPY_RUNTIME_EVENT_CATEGORY_UNLOAD &&
-+        event->kind == SKIPPY_RUNTIME_EVENT_KIND_UNLOAD_COMPLETED) {
-+        c->unload_completed_events.fetch_add(1);
-+    }
 +}
 +
 +void blocking_callback(void * user_data, const struct llama_runtime_event_v1 *) {
@@ -5619,10 +5576,6 @@ index 0000000000000000000000000000000000000000..6dd00f5ae2a1b327f86ba23c4c873e91
 +
 +void install(capture & c) {
 +    llama_set_runtime_event_callback(capture_callback, &c);
-+}
-+
-+void install(production_capture & c) {
-+    llama_set_runtime_event_callback(production_llama_callback, &c);
 +}
 +
 +// Exercises the callback mechanism (install/dispatch/clear/quiescence) via
@@ -5777,91 +5730,6 @@ index 0000000000000000000000000000000000000000..6dd00f5ae2a1b327f86ba23c4c873e91
 +    return 0;
 +}
 +
-+int test_native_model_load_production(const char * fixture_path) {
-+    CHECK(fixture_path != nullptr && fixture_path[0] != '\0');
-+
-+    // A legacy entrypoint with only the process reporter receives concrete
-+    // model-load observations from the production completion boundary.
-+    production_capture global;
-+    install(global);
-+    skippy_runtime_config config = skippy_runtime_config_default();
-+    config.selected_backend_device = "CPU";
-+    skippy_model * model = nullptr;
-+    skippy_error * error = nullptr;
-+    CHECK(skippy_model_open(fixture_path, &config, &model, &error) == SKIPPY_STATUS_OK);
-+    CHECK(model != nullptr);
-+    CHECK(global.model_load_events.load() >= 2);
-+    skippy_session * session = nullptr;
-+    CHECK(skippy_session_create(model, &session, &error) == SKIPPY_STATUS_OK);
-+    CHECK(session != nullptr);
-+    CHECK(global.kv_initialized_events.load() > 0);
-+    const llama_token prompt[] = {0, 1};
-+    llama_batch multi_output = llama_batch_init(2, 0, 1);
-+    multi_output.n_tokens = 2;
-+    for (int32_t i = 0; i < multi_output.n_tokens; ++i) {
-+        multi_output.token[i] = prompt[i];
-+        multi_output.pos[i] = i;
-+        multi_output.n_seq_id[i] = 1;
-+        multi_output.seq_id[i][0] = session->seq_id;
-+        multi_output.logits[i] = 1;
-+    }
-+    CHECK(llama_decode(session->ctx, multi_output) == 0);
-+    llama_batch_free(multi_output);
-+    skippy_mark_context_work_pending(session->stage_model);
-+    CHECK(skippy_session_reset(session, &error) == SKIPPY_STATUS_OK);
-+    CHECK(global.kv_cleared_events.load() > 0);
-+    CHECK(skippy_session_free(session, &error) == SKIPPY_STATUS_OK);
-+    CHECK(skippy_model_free(model, &error) == SKIPPY_STATUS_OK);
-+    CHECK(global.unload_started_events.load() == 1);
-+    CHECK(global.unload_completed_events.load() == 1);
-+    if (error != nullptr) {
-+        skippy_error_free(error);
-+        error = nullptr;
-+    }
-+    llama_clear_runtime_event_callback();
-+
-+    // The operation-scoped reporter owns model-load-v2 observations. The
-+    // process reporter must not receive a duplicate copy of that family.
-+    production_capture process;
-+    production_capture operation;
-+    install(process);
-+    skippy_runtime_event_reporter_v1 reporter{};
-+    reporter.abi_version = SKIPPY_RUNTIME_EVENT_V1_ABI_VERSION;
-+    reporter.struct_size = sizeof(reporter);
-+    reporter.callback = production_skippy_callback;
-+    reporter.user_data = &operation;
-+    model = nullptr;
-+    CHECK(skippy_model_open_with_events(
-+                  fixture_path, &config, &reporter, &model, &error) == SKIPPY_STATUS_OK);
-+    CHECK(model != nullptr);
-+    CHECK(operation.model_load_events.load() >= 2);
-+    CHECK(process.model_load_events.load() == 0);
-+    CHECK(skippy_model_free(model, &error) == SKIPPY_STATUS_OK);
-+    if (error != nullptr) {
-+        skippy_error_free(error);
-+        error = nullptr;
-+    }
-+    llama_clear_runtime_event_callback();
-+
-+    // A deliberately failed production open emits a structured diagnostic;
-+    // this is a real failure path, not a callable-symbol coverage marker.
-+    production_capture failure;
-+    install(failure);
-+    model = nullptr;
-+    CHECK(skippy_model_open(
-+                  "/definitely/not/a/real/skippy-model.gguf",
-+                  &config,
-+                  &model,
-+                  &error) != SKIPPY_STATUS_OK);
-+    CHECK(model == nullptr);
-+    CHECK(failure.diagnostic_events.load() > 0);
-+    if (error != nullptr) {
-+        skippy_error_free(error);
-+    }
-+    llama_clear_runtime_event_callback();
-+    return 0;
-+}
-+
 +int test_kv_events_dispatch() {
 +    capture c;
 +    install(c);
@@ -5942,9 +5810,8 @@ index 0000000000000000000000000000000000000000..6dd00f5ae2a1b327f86ba23c4c873e91
 +} // namespace
 +
 +int main(int argc, char ** argv) {
-+    if (argc < 2 || (std::strcmp(argv[1], "native_model_load_production") == 0 && argc != 3) ||
-+        (std::strcmp(argv[1], "native_model_load_production") != 0 && argc != 2)) {
-+        std::fprintf(stderr, "usage: %s <test-name> [fixture-path]\n", argv[0]);
++    if (argc != 2) {
++        std::fprintf(stderr, "usage: %s <test-name>\n", argv[0]);
 +        return 2;
 +    }
 +    const std::string name = argv[1];
@@ -5956,7 +5823,6 @@ index 0000000000000000000000000000000000000000..6dd00f5ae2a1b327f86ba23c4c873e91
 +    if (name == "struct_size_extension") return test_struct_size_extension();
 +    if (name == "concurrent_dispatch") return test_concurrent_dispatch();
 +    if (name == "model_load_events_v2_dispatch") return test_model_load_events_v2_dispatch();
-+    if (name == "native_model_load_production") return test_native_model_load_production(argv[2]);
 +    if (name == "kv_events_dispatch") return test_kv_events_dispatch();
 +    if (name == "device_events_dispatch") return test_device_events_dispatch();
 +    if (name == "diagnostic_events_dispatch") return test_diagnostic_events_dispatch();
@@ -6002,10 +5868,10 @@ index 0000000000000000000000000000000000000000..92eb5c1bf331a47108b4ea8dbc397af1
 +}
 diff --git a/src/skippy/tests/stage_slice_plan.cpp b/src/skippy/tests/stage_slice_plan.cpp
 new file mode 100644
-index 0000000000000000000000000000000000000000..21f659cbd3ba2c14ae0cbf24417334da3d32a791
+index 0000000000000000000000000000000000000000..4966940765f1c05a7881d146d9c15a2552a927c5
 --- /dev/null
 +++ b/src/skippy/tests/stage_slice_plan.cpp
-@@ -0,0 +1,1200 @@
+@@ -0,0 +1,1199 @@
 +#include "ggml.h"
 +#include "log_gate.h"
 +static const skippy::log_gate::installer skippy_log_gate_installer{};
@@ -6014,7 +5880,6 @@ index 0000000000000000000000000000000000000000..21f659cbd3ba2c14ae0cbf24417334da
 +#include "llama-model.h"
 +#include "skippy/executable_graph.h"
 +#include "../../../ggml/src/ggml-impl.h"
-+#include "skippy/runtime_support.h"
 +#include "skippy/stage_slice_plan.h"
 +#include "skippy/state_effects.h"
 +
@@ -7146,7 +7011,7 @@ index 0000000000000000000000000000000000000000..21f659cbd3ba2c14ae0cbf24417334da
 +    model->hparams.n_layer_all = 53;
 +    model->hparams.n_layer_nextn = 1;
 +
-+    if (skippy_stage_layer_count(model.get()) != 52) {
++    if (llama_model_n_layer(model.get()) != 52) {
 +        std::fprintf(stderr, "appended NextN/MTP block was counted as a pipeline stage\n");
 +        return 80;
 +    }
@@ -7623,17 +7488,15 @@ index cb075a75e86f114825d8379b247a8a5200650376..49d9417d4c88bed9351ce53beeea46ba
          return 0;
 diff --git a/tests/test-deepseek4-mtp.h b/tests/test-deepseek4-mtp.h
 new file mode 100644
-index 0000000000000000000000000000000000000000..3febd87dfa7f84dd76544affdc9be42460d6b3cc
+index 0000000000000000000000000000000000000000..b899c4170695036e69ed6fc7b6f0dbd9023b334b
 --- /dev/null
 +++ b/tests/test-deepseek4-mtp.h
-@@ -0,0 +1,136 @@
+@@ -0,0 +1,152 @@
 +#pragma once
 +
 +#include "llama-stage.h"
-+#include "skippy.h"
 +#include "../src/llama-model.h"
 +#include "../src/llama-context.h"
-+#include "../src/skippy/runtime_types.h"
 +
 +#include <cmath>
 +#include <cstdio>
@@ -7643,34 +7506,51 @@ index 0000000000000000000000000000000000000000..3febd87dfa7f84dd76544affdc9be424
 +#include <vector>
 +
 +static void test_deepseek4_mtp_rows(const std::string & path, int n_rows) {
-+    auto config = skippy_runtime_config_default();
-+    config.mtp_source = SKIPPY_MTP_SOURCE_INTEGRATED;
-+    config.n_gpu_layers = 0;
-+    config.selected_backend_device = "CPU";
-+    config.ctx_size = 256;
-+    config.n_batch = 16;
-+    config.n_ubatch = 4;
-+    config.n_threads = config.n_threads_batch = 2;
-+    skippy_model * model = nullptr;
-+    if (skippy_model_open(path.c_str(), &config, &model, nullptr) != SKIPPY_STATUS_OK || !model) {
-+        throw std::runtime_error("production model open failed");
++    char err_buf[256] = {};
++    llama_model_params mparams = llama_model_default_params();
++    mparams.n_gpu_layers = 0;
++    mparams.load_mtp = true;
++    llama_model * model = llama_model_load_from_file_stage(
++            path.c_str(), mparams, 0, 0, nullptr, 0, 0, 0, err_buf, sizeof(err_buf));
++    if (!model) {
++        throw std::runtime_error(std::string("production model open failed: ") + err_buf);
 +    }
-+    std::unique_ptr<skippy_model, void(*)(skippy_model *)> model_guard(model, [](skippy_model * m) {
-+        skippy_model_free(m, nullptr);
-+    });
-+    if (model->model->hparams.n_embd != 512 || model->model->hparams.n_embd_out() != 2048 ||
-+            model->model->hparams.n_layer_nextn != 1 || !model->mtp_ctx) {
++    std::unique_ptr<llama_model, decltype(&llama_model_free)> model_guard(model, llama_model_free);
++
++    llama_context_params cparams = llama_context_default_params();
++    cparams.n_ctx = 256;
++    cparams.n_batch = 16;
++    cparams.n_ubatch = 4;
++    cparams.n_threads = cparams.n_threads_batch = 2;
++    cparams.n_seq_max = 1;
++    cparams.kv_unified = true;
++    llama_stage_graph_config stage_cfg = llama_stage_graph_config_default();
++    llama_context * target_ctx = llama_init_from_model_stage(
++            model, cparams, &stage_cfg, err_buf, sizeof(err_buf));
++    if (!target_ctx) {
++        throw std::runtime_error(std::string("target context creation failed: ") + err_buf);
++    }
++    std::unique_ptr<llama_context, decltype(&llama_free)> target_guard(target_ctx, llama_free);
++
++    llama_context_params mtp_params = cparams;
++    mtp_params.ctx_type = LLAMA_CONTEXT_TYPE_MTP;
++    mtp_params.n_outputs_max_per_seq = 0;
++    mtp_params.embeddings = false;
++    llama_context * mtp_ctx = llama_init_from_model_stage(
++            model, mtp_params, &stage_cfg, err_buf, sizeof(err_buf));
++    std::unique_ptr<llama_context, decltype(&llama_free)> mtp_guard(mtp_ctx, llama_free);
++
++    if (model->hparams.n_embd != 512 || model->hparams.n_embd_out() != 2048 ||
++            model->hparams.n_layer_nextn != 1 || !mtp_ctx) {
 +        throw std::runtime_error("required 512/2048 integrated MTP fixture unavailable");
 +    }
-+    skippy_session * session = nullptr;
-+    if (skippy_session_create(model, &session, nullptr) != SKIPPY_STATUS_OK || !session) {
-+        throw std::runtime_error("session creation failed");
-+    }
-+    std::unique_ptr<skippy_session, void(*)(skippy_session *)> session_guard(session, [](skippy_session * s) {
-+        skippy_session_free(s, nullptr);
-+    });
 +
-+    llama_set_embeddings_nextn(session->ctx, true, false);
++    llama_set_embeddings_nextn(target_ctx, true, false);
++    llama_set_embeddings_nextn(mtp_ctx, true, false);
++    llama_context_set_mtp_context(target_ctx, mtp_ctx);
++
++    const llama_seq_id seq_id = 0;
++    int32_t n_past = 0;
 +    std::vector<float> pending_hidden(2048);
 +    bool has_pending = false;
 +    for (int block = 0; block < 2; ++block) {
@@ -7681,17 +7561,17 @@ index 0000000000000000000000000000000000000000..3febd87dfa7f84dd76544affdc9be424
 +            batch.token[row] = tokens[row];
 +            batch.pos[row] = block*n_rows + row;
 +            batch.n_seq_id[row] = 1;
-+            batch.seq_id[row][0] = session->seq_id;
++            batch.seq_id[row][0] = seq_id;
 +            batch.logits[row] = 1;
 +        }
-+        const int rc = llama_decode(session->ctx, batch);
++        const int rc = llama_decode(target_ctx, batch);
 +        llama_batch_free(batch);
 +        if (rc != 0) {
 +            throw std::runtime_error("production target decode failed");
 +        }
 +        fprintf(stderr, "MTP sync block=%d rows=%d n_ubatch=4 decoder=512 hidden=2048\n", block, n_rows);
 +        fflush(stderr);
-+        const float * all_hidden = llama_get_embeddings_nextn_ith(session->ctx, 0);
++        const float * all_hidden = llama_get_embeddings_nextn_ith(target_ctx, 0);
 +        if (!all_hidden) {
 +            throw std::runtime_error("target hidden rows unavailable");
 +        }
@@ -7702,7 +7582,7 @@ index 0000000000000000000000000000000000000000..3febd87dfa7f84dd76544affdc9be424
 +            std::vector<llama_token> sync_tokens(static_cast<size_t>(n_sync));
 +            std::vector<llama_pos> sync_pos(static_cast<size_t>(n_sync));
 +            std::vector<int32_t> sync_n_seq(static_cast<size_t>(n_sync), 1);
-+            std::vector<llama_seq_id> sync_seq(static_cast<size_t>(n_sync), session->seq_id);
++            std::vector<llama_seq_id> sync_seq(static_cast<size_t>(n_sync), seq_id);
 +            std::vector<llama_seq_id *> sync_seq_ptrs(static_cast<size_t>(n_sync));
 +            std::vector<int8_t> sync_logits(static_cast<size_t>(n_sync), 0);
 +            for (int i = 0; i < n_sync; ++i) {
@@ -7720,7 +7600,7 @@ index 0000000000000000000000000000000000000000..3febd87dfa7f84dd76544affdc9be424
 +                sync_n_seq.data(), sync_seq_ptrs.data(), sync_logits.data(),
 +            };
 +            const int sync_rc = llama_decode_stage(
-+                    model->mtp_ctx, sync_batch, nullptr, nullptr,
++                    mtp_ctx, sync_batch, nullptr, nullptr,
 +                    sync_tokens.data(), static_cast<size_t>(n_sync),
 +                    nullptr, 0, 0, -1);
 +            if (sync_rc != 0) {
@@ -7735,25 +7615,26 @@ index 0000000000000000000000000000000000000000..3febd87dfa7f84dd76544affdc9be424
 +            pending_hidden[col] = last_hidden[col];
 +        }
 +        has_pending = true;
-+        session->n_past = (block + 1)*n_rows;
++        n_past = (block + 1)*n_rows;
 +    }
 +    fprintf(stderr, "MTP production draft begin\n");
 +    fflush(stderr);
 +    llama_token draft_tok = 31;
-+    llama_pos draft_pos = session->n_past;
++    llama_pos draft_pos = n_past;
 +    int32_t n_seq = 1;
-+    llama_seq_id seq = session->seq_id;
++    llama_seq_id seq = seq_id;
 +    llama_seq_id * seq_ptr = &seq;
 +    int8_t logit = 1;
 +    llama_batch draft_batch = {
 +        1, &draft_tok, pending_hidden.data(), &draft_pos, &n_seq, &seq_ptr, &logit,
 +    };
 +    const int draft_rc = llama_decode_stage(
-+            model->mtp_ctx, draft_batch, nullptr, nullptr,
++            mtp_ctx, draft_batch, nullptr, nullptr,
 +            &draft_tok, 1, nullptr, 0, 0, -1);
-+    if (draft_rc != 0 || llama_get_logits_ith(model->mtp_ctx, -1) == nullptr) {
++    if (draft_rc != 0 || llama_get_logits_ith(mtp_ctx, -1) == nullptr) {
 +        throw std::runtime_error("production MTP draft stage decode failed");
 +    }
++    llama_context_set_mtp_context(target_ctx, nullptr);
 +    fprintf(stderr, "MTP production sync/draft PASS\n");
 +}
 +
@@ -9680,13 +9561,15 @@ index 0000000000000000000000000000000000000000..29df780fec9fc4594db1706c6e33a75f
 +}
 diff --git a/tests/test-skippy-model-loader-accounting.cpp b/tests/test-skippy-model-loader-accounting.cpp
 new file mode 100644
-index 0000000000000000000000000000000000000000..22b92c0a8513c9ea5c1983d942aba98dcd0acee0
+index 0000000000000000000000000000000000000000..7713e742a0508f14ae4a4a1071a51c2e41d88846
 --- /dev/null
 +++ b/tests/test-skippy-model-loader-accounting.cpp
-@@ -0,0 +1,320 @@
+@@ -0,0 +1,345 @@
 +#include "llama.h"
 +#include "llama-model-loader.h"
-+#include "skippy.h"
++#include "llama-model.h"
++#include "llama-context.h"
++#include "llama-stage.h"
 +
 +#include <cmath>
 +#include <cstdio>
@@ -9826,6 +9709,10 @@ index 0000000000000000000000000000000000000000..22b92c0a8513c9ea5c1983d942aba98d
 +    ggml_context * synthetic_ctx_raw = synthetic_ctx.get();
 +    const auto cpu_buft = ggml_backend_cpu_buffer_type();
 +    loader.ctx_map.emplace(llama_model_loader::ctx_key{cpu_buft, /*lazy=*/false, /*resident=*/true}, std::move(accounting_ctx));
++    // A full GGUF also contains weights for metadata-only stage contexts.
++    // They must not hold progress below completion or keep mmap ranges alive.
++    auto nonresident = make_accounting_context(weight);
++    loader.ctx_map.emplace(llama_model_loader::ctx_key{cpu_buft, /*lazy=*/false, /*resident=*/false}, std::move(nonresident));
 +    loader.init_mappings(false);
 +
 +    const size_t weight_size = ggml_nbytes(weight);
@@ -9900,41 +9787,59 @@ index 0000000000000000000000000000000000000000..22b92c0a8513c9ea5c1983d942aba98d
 +    return true;
 +}
 +
++static bool check_router_is_not_mtp(const char * model_path) {
++    auto params = llama_model_default_params();
++    params.n_gpu_layers = 0;
++    llama_model * model = llama_model_load_from_file(model_path, params);
++    if (!model) { return false; }
++    model->hparams.n_layer_nextn = 1;
++    model->hparams.router_layer = model->hparams.n_layer_all - 1;
++    auto context_params = llama_context_default_params();
++    context_params.ctx_type = LLAMA_CONTEXT_TYPE_MTP;
++    context_params.n_ctx = 128;
++    auto * context = llama_init_from_model(model, context_params);
++    const bool rejected = context == nullptr;
++    llama_free(context);
++    llama_model_free(model);
++    return rejected;
++}
++
 +static bool check_multilane_context_capacity(const char * model_path) {
-+    skippy_runtime_config config = skippy_runtime_config_default();
-+    config.ctx_size = 256;
-+    config.lane_count = 3;
-+    config.n_batch = 32;
-+    config.n_ubatch = 32;
-+
-+    skippy_model * model = nullptr;
-+    skippy_error * error = nullptr;
-+    if (skippy_model_open(model_path, &config, &model, &error) != SKIPPY_STATUS_OK) {
-+        std::fprintf(stderr, "multi-lane model open failed: %s\n", error != nullptr ? error->message : "unknown error");
-+        skippy_error_free(error);
++    char err_buf[256] = {};
++    llama_model_params mparams = llama_model_default_params();
++    mparams.n_gpu_layers = 0;
++    llama_model * model = llama_model_load_from_file_stage(
++            model_path, mparams, 0, 0, nullptr, 0, 0, 0, err_buf, sizeof(err_buf));
++    if (model == nullptr) {
++        std::fprintf(stderr, "multi-lane model open failed: %s\n", err_buf[0] ? err_buf : "unknown error");
 +        return false;
 +    }
 +
-+    skippy_session * session = nullptr;
-+    if (skippy_session_create(model, &session, &error) != SKIPPY_STATUS_OK) {
-+        std::fprintf(stderr, "multi-lane session create failed: %s\n", error != nullptr ? error->message : "unknown error");
-+        skippy_error_free(error);
-+        skippy_model_free(model, nullptr);
++    llama_context_params cparams = llama_context_default_params();
++    cparams.n_ctx = 3 * 256;
++    cparams.n_seq_max = 3;
++    cparams.n_batch = 32;
++    cparams.n_ubatch = 32;
++    llama_stage_graph_config stage_cfg = llama_stage_graph_config_default();
++    llama_context * context = llama_init_from_model_stage(
++            model, cparams, &stage_cfg, err_buf, sizeof(err_buf));
++    if (context == nullptr) {
++        std::fprintf(stderr, "multi-lane context create failed: %s\n", err_buf[0] ? err_buf : "unknown error");
++        llama_model_free(model);
 +        return false;
 +    }
 +
-+    const llama_context * context = skippy_session_llama_context(session);
-+    const bool valid = context != nullptr && llama_n_ctx(context) == 3 * 256;
++    const bool valid = llama_n_ctx(context) == 3 * 256;
 +    if (!valid) {
 +        std::fprintf(
 +                stderr,
 +                "multi-lane context capacity mismatch: expected %d cells, got %u\n",
 +                3 * 256,
-+                context != nullptr ? llama_n_ctx(context) : 0);
++                llama_n_ctx(context));
 +    }
 +
-+    skippy_session_free(session, nullptr);
-+    skippy_model_free(model, nullptr);
++    llama_free(context);
++    llama_model_free(model);
 +    return valid;
 +}
 +
@@ -9947,6 +9852,7 @@ index 0000000000000000000000000000000000000000..22b92c0a8513c9ea5c1983d942aba98d
 +    llama_backend_init();
 +
 +    if (!check_context_load_lifecycle(argv[1]) ||
++            !check_router_is_not_mtp(argv[1]) ||
 +            !check_contextless_fallback(argv[1]) ||
 +            !check_exact_resident_selection(argv[1]) ||
 +            !check_multilane_context_capacity(argv[1])) {

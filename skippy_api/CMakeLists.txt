@@ -183,9 +183,13 @@ if(SKIPPY_BUILD_LLAMA)
   # against the headers only and this tree builds no llama.cpp archive, so the
   # process takes llama.cpp from exactly one closure, the one skippy-ffi links.
   if(NOT SKIPPY_PREBUILT_LLAMA AND NOT TARGET llama)
+    set(LLAMA_BUILD_COMMON ON CACHE BOOL "" FORCE)
+    set(LLAMA_BUILD_TOOLS OFF CACHE BOOL "" FORCE)
     set(LLAMA_BUILD_TESTS OFF CACHE BOOL "" FORCE)
     set(LLAMA_BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
     set(LLAMA_BUILD_SERVER OFF CACHE BOOL "" FORCE)
+    set(LLAMA_OPENSSL OFF CACHE BOOL "" FORCE)
+    set(LLAMA_LLGUIDANCE OFF CACHE BOOL "" FORCE)
     set(GGML_CPU_KLEIDIAI OFF CACHE BOOL "" FORCE)
 
     add_subdirectory(
@@ -239,7 +243,7 @@ if(SKIPPY_BUILD_LLAMA)
         "${SKIPPY_LLAMA_SOURCE_DIR}/ggml/include")
     target_link_libraries(skippy_llama PUBLIC Skippy::Core)
   else()
-    target_link_libraries(skippy_llama PUBLIC Skippy::Core llama)
+    target_link_libraries(skippy_llama PUBLIC Skippy::Core llama llama-common)
   endif()
 
   # Speech recognition: whisper.cpp built on this build's ggml targets rather
@@ -330,7 +334,7 @@ if(SKIPPY_BUILD_LLAMA)
   option(SKIPPY_USE_EXTERNAL_JINJA
     "Reuse Jinja symbols from an external llama common library instead of compiling them into skippy_llama"
     OFF)
-  if(NOT SKIPPY_USE_EXTERNAL_JINJA)
+  if(NOT SKIPPY_USE_EXTERNAL_JINJA AND NOT TARGET llama-common)
     add_library(skippy_clef_jinja OBJECT
       "${SKIPPY_LLAMA_SOURCE_DIR}/common/json.cpp"
       "${SKIPPY_LLAMA_SOURCE_DIR}/common/unicode.cpp"
@@ -570,7 +574,6 @@ option(SKIPPY_API_BUILD_FFI_BENCHMARKS
     target_include_directories(skippy_api_ffi_benchmarks PRIVATE
         "${SKIPPY_LLAMA_SOURCE_DIR}/include"
         "${SKIPPY_LLAMA_SOURCE_DIR}/common"
-        "${SKIPPY_LLAMA_SOURCE_DIR}/src/skippy"
       )
     target_link_libraries(skippy_api_ffi_benchmarks
         PRIVATE Skippy::Api benchmark::benchmark

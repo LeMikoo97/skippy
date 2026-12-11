@@ -185,7 +185,7 @@ impl ReceiptReplayer {
         cells: &[u32],
     ) -> Result<Vec<ReceiptStoredRows>> {
         self.check_idle(idle)?;
-        let ctx = llama_context(self.raw())?;
+        let ctx = llama_context(self.inner())?;
         let mut state = RowsState { result: None };
         unsafe {
             skippy::receipts::read_rows(
@@ -215,7 +215,7 @@ impl ReceiptReplayer {
         if streams.len() != cells.len() {
             bail!("a pinned cell needs its stream");
         }
-        let ctx = llama_context(self.raw())?;
+        let ctx = llama_context(self.inner())?;
         let streams_i32 = streams
             .iter()
             .map(|&stream| i32::try_from(stream))
@@ -227,7 +227,7 @@ impl ReceiptReplayer {
     /// The streams of the stage context's KV cache: 1 for a unified cache,
     /// else one per sequence, stream s holding the cells of sequence s.
     pub fn kv_streams(&self) -> Result<u32> {
-        let ctx = llama_context(self.raw())?;
+        let ctx = llama_context(self.inner())?;
         unsafe { skippy::receipts::kv_streams(ctx) }.map_err(|err| anyhow!("{err}"))
     }
 }

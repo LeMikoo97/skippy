@@ -116,9 +116,12 @@ fn main() {
             cmake
                 .define("SKIPPY_BUILD_LLAMA", "ON")
                 .define("SKIPPY_LLAMA_SOURCE_DIR", llama)
+                .define("SKIPPY_USE_EXTERNAL_JINJA", "ON")
                 .define("GGML_BACKEND_DL", "OFF")
-                .define("LLAMA_BUILD_COMMON", "OFF")
+                .define("LLAMA_BUILD_COMMON", "ON")
                 .define("LLAMA_BUILD_TOOLS", "OFF")
+                .define("LLAMA_OPENSSL", "OFF")
+                .define("LLAMA_LLGUIDANCE", "OFF")
                 .define("LLAMA_CURL", "OFF")
                 .define("GGML_CPU_KLEIDIAI", "OFF");
             "skippy_llama"
@@ -159,6 +162,8 @@ fn main() {
         if whisper.is_some() {
             link(&libraries, "whisper");
         }
+        link(&libraries, "llama-common");
+        link(&libraries, "llama-common-base");
         link(&libraries, "llama");
         libraries.keys().filter(|name| name.starts_with("ggml")).for_each(|name| link(&libraries, name));
         link_system_dependencies(&build_root, &libraries);
@@ -186,7 +191,7 @@ fn main() {
         bridge.define("NOMINMAX", None);
     }
     if let Some(llama) = &llama {
-        bridge.include(llama.join("include")).include(llama.join("ggml/include"));
+        bridge.include(llama.join("include")).include(llama.join("ggml/include")).include(llama.join("common"));
     }
     match (&llama, mode) {
         (Some(llama), LinkMode::DynamicLoader) => {

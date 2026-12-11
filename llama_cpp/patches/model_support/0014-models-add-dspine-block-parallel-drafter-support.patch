@@ -1,4 +1,4 @@
-From 073239c57a1d973c136bc72a2fa06559e4035972 Mon Sep 17 00:00:00 2001
+From 8dd2e4f553b4e9f9cc94a9a26188de231ffaa73c Mon Sep 17 00:00:00 2001
 From: AjHomelab <31621065+Ajay9o9@users.noreply.github.com>
 Date: Mon, 9 Nov 2026 07:03:22 +1100
 Subject: [PATCH] dflash : add DSpine draft model support

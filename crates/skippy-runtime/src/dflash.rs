@@ -33,7 +33,7 @@ use skippy_ffi::llama_draft::{
 };
 
 use crate::path_cstring::path_to_cstring;
-use crate::{RuntimeConfig, StageModel, StageSession, ensure_ok, write_native_log_note};
+use crate::{RuntimeConfig, StageModel, StageSession, write_native_log_note};
 
 use context::{DraftContext, IngestPlan};
 use draft_batch::{DraftBatch, target_feature_row};
@@ -1564,7 +1564,7 @@ impl StageModel {
         options: &DFlashDraftOptions,
         config: &RuntimeConfig,
     ) -> Result<DFlashDraftInfo> {
-        if self.raw_model().is_null() {
+        if !self.has_native_model() {
             bail!("cannot attach a DFlash draft to a null model");
         }
         if self.dflash_draft().is_some() {
@@ -1572,12 +1572,8 @@ impl StageModel {
         }
         // Every lane shares one target context; a scratch session exposes it
         // and refreshes any installed stage program for layer capture.
-        let probe = self.create_session()?;
-        let target_ctx: *mut Opaque =
-            unsafe { skippy_ffi::skippy_session_llama_context(probe.raw) }.cast();
-        if target_ctx.is_null() {
-            bail!("target session has no llama context");
-        }
+        let mut probe = self.create_session()?;
+        let target_ctx = probe.llama_context_ptr()?;
         let draft = DFlashDraft::open(
             target_ctx,
             path.as_ref(),
@@ -1586,7 +1582,7 @@ impl StageModel {
             config,
         )?;
         let info = draft.info().clone();
-        refresh_target_program(&probe)?;
+        refresh_target_program(&mut probe)?;
         drop(probe);
         self.install_dflash_draft(Arc::new(Mutex::new(draft)))?;
         Ok(info)
@@ -1601,14 +1597,9 @@ impl StageModel {
 
 /// Reinstalls a stage program after layer capture changed the target's
 /// computation; a no-op for targets without an installed program.
-fn refresh_target_program(session: &StageSession) -> Result<()> {
-    let mut error = ptr::null_mut();
-    let status =
-        unsafe { skippy_ffi::skippy_session_begin_external_decode(session.raw, &mut error) };
-    ensure_ok(status, error)?;
-    let mut error = ptr::null_mut();
-    let status = unsafe { skippy_ffi::skippy_session_end_external_decode(session.raw, &mut error) };
-    ensure_ok(status, error)
+fn refresh_target_program(session: &mut StageSession) -> Result<()> {
+    session.begin_external_decode()?;
+    session.end_external_decode()
 }
 
 #[cfg(test)]

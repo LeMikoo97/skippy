@@ -1,5 +1,4 @@
 use crate::native_timing::timed;
-use std::ptr;
 
 use anyhow::{Context, Result, bail, ensure};
 use skippy::{CacheGenRecordKind, CacheGenRecordV1};
@@ -8,7 +7,7 @@ use skippy_cache::cachegen::archive::{
     decode_page, encode_page, validate_archive,
 };
 
-use crate::error::ensure_ok;
+use crate::error::stage_error;
 use crate::session::StageSession;
 use crate::{
     CheckpointShape, GGML_TYPE_F16, GGML_TYPE_F32, GGML_TYPE_Q4_0, GGML_TYPE_Q8_0,
@@ -272,12 +271,11 @@ impl StageSession {
         let imported_pos = timed("llama_state_seq_set_data_ext", || unsafe {
             skippy::borrowed_import_state(ctx, seq_id, layer_start, layer_end, false, input)
         })?;
-        let current_pos = unsafe { skippy_ffi::skippy_session_position(self.raw) }.max(0);
+        let current_pos = self.staged()?.position().max(0);
         let next_pos = current_pos.max(i32::try_from(imported_pos).unwrap_or(i32::MAX));
-        let mut error = ptr::null_mut();
-        let status =
-            unsafe { skippy_ffi::skippy_session_set_position(self.raw, next_pos, &mut error) };
-        ensure_ok(status, error)?;
+        self.staged_mut()?
+            .set_position(next_pos)
+            .map_err(stage_error)?;
         self.signal_history.clear();
         // Imported target state has no matching draft features.
         self.dflash_after_replace();
@@ -313,12 +311,11 @@ impl StageSession {
         let imported_pos = timed("llama_state_seq_set_data_ext", || unsafe {
             skippy::borrowed_import_state(ctx, seq_id, layer_start, layer_end, true, input)
         })?;
-        let current_pos = unsafe { skippy_ffi::skippy_session_position(self.raw) }.max(0);
+        let current_pos = self.staged()?.position().max(0);
         let next_pos = current_pos.max(i32::try_from(imported_pos).unwrap_or(i32::MAX));
-        let mut error = ptr::null_mut();
-        let status =
-            unsafe { skippy_ffi::skippy_session_set_position(self.raw, next_pos, &mut error) };
-        ensure_ok(status, error)?;
+        self.staged_mut()?
+            .set_position(next_pos)
+            .map_err(stage_error)?;
         self.signal_history.clear();
         // Imported target state has no matching draft features.
         self.dflash_after_replace();
@@ -397,7 +394,7 @@ impl StageSession {
     pub fn import_kv_page(&mut self, desc: &RuntimeKvPageDesc, payload: &[u8]) -> Result<()> {
         desc.validate_payload(payload.len())?;
         let (ctx, seq_id) = self.borrowed_llama_context()?;
-        let current_pos = unsafe { skippy_ffi::skippy_session_position(self.raw) };
+        let current_pos = self.staged()?.position();
         if desc.codec == skippy::KV_PAGE_CODEC_ISWA_COMPOSITE_V1
             && (self.token_count != 0 || current_pos != 0)
         {
@@ -413,10 +410,9 @@ impl StageSession {
         let next_pos = current_pos
             .max(0)
             .max(i32::try_from(updated).unwrap_or(i32::MAX));
-        let mut error = ptr::null_mut();
-        let status =
-            unsafe { skippy_ffi::skippy_session_set_position(self.raw, next_pos, &mut error) };
-        ensure_ok(status, error)?;
+        self.staged_mut()?
+            .set_position(next_pos)
+            .map_err(stage_error)?;
         self.token_count = updated;
         self.truncate_histories(updated);
         self.sync_state_position(updated);
@@ -433,7 +429,7 @@ impl StageSession {
         let raw_len = usize::try_from(desc.payload_bytes)?;
         desc.validate_payload(raw_len)?;
         let (ctx, seq_id) = self.borrowed_llama_context()?;
-        let current_pos = unsafe { skippy_ffi::skippy_session_position(self.raw) };
+        let current_pos = self.staged()?.position();
         if desc.codec == skippy::KV_PAGE_CODEC_ISWA_COMPOSITE_V1
             && (self.token_count != 0 || current_pos != 0)
         {
@@ -457,10 +453,9 @@ impl StageSession {
         let next_pos = current_pos
             .max(0)
             .max(i32::try_from(updated).unwrap_or(i32::MAX));
-        let mut error = ptr::null_mut();
-        let status =
-            unsafe { skippy_ffi::skippy_session_set_position(self.raw, next_pos, &mut error) };
-        ensure_ok(status, error)?;
+        self.staged_mut()?
+            .set_position(next_pos)
+            .map_err(stage_error)?;
         self.token_count = updated;
         self.truncate_histories(updated);
         self.sync_state_position(updated);
@@ -483,12 +478,10 @@ impl StageSession {
             skippy::borrowed_import_recurrent_state(ctx, seq_id, input)
         });
         if let Err(error) = result {
-            if !self.raw.is_null()
+            if let Some(staged) = self.staged.as_mut()
                 && apply_recurrent_import_error(error.kind, &mut self.token_count)
             {
-                let _ = unsafe {
-                    skippy_ffi::skippy_session_set_position(self.raw, 0, ptr::null_mut())
-                };
+                let _ = staged.set_position(0);
                 self.clear_histories();
                 self.dflash_after_replace();
             }
@@ -525,7 +518,7 @@ impl StageSession {
             desc.validate_payload(payload.len())?;
         }
         let (ctx, seq_id) = self.borrowed_llama_context()?;
-        let session_pos = unsafe { skippy_ffi::skippy_session_position(self.raw) };
+        let session_pos = self.staged()?.position();
         if session_pos != 0 {
             bail!("a checkpoint is imported into a fresh session");
         }
@@ -536,8 +529,8 @@ impl StageSession {
         };
         let state = parts.state();
         let rollback = |session: &mut Self| {
-            if !session.raw.is_null() {
-                let _ = unsafe { skippy_ffi::skippy_session_reset(session.raw, ptr::null_mut()) };
+            if let Some(staged) = session.staged.as_mut() {
+                let _ = staged.reset();
                 let position = session.native_position();
                 sync_token_count_after_checkpoint_error(&mut session.token_count, position);
                 if session.token_count == 0 {
@@ -559,24 +552,20 @@ impl StageSession {
             return Err(error.into());
         }
         let next_pos = i32::try_from(token_count).context("checkpoint token count exceeds i32")?;
-        let mut error = ptr::null_mut();
-        let pos_status =
-            unsafe { skippy_ffi::skippy_session_set_position(self.raw, next_pos, &mut error) };
-        if let Err(err) = ensure_ok(pos_status, error) {
+        if let Err(err) = self
+            .staged_mut()
+            .and_then(|staged| staged.set_position(next_pos).map_err(stage_error))
+        {
             rollback(self);
             return Err(err);
         }
         if !tokens.is_empty() {
-            let mut hist_error = ptr::null_mut();
-            let hist_status = unsafe {
-                skippy_ffi::skippy_session_restore_token_history(
-                    self.raw,
-                    tokens.as_ptr(),
-                    tokens.len(),
-                    &mut hist_error,
-                )
-            };
-            if let Err(err) = ensure_ok(hist_status, hist_error) {
+            let skippy_tokens: Vec<skippy::Token> =
+                tokens.iter().copied().map(skippy::Token).collect();
+            if let Err(err) = self
+                .staged_mut()
+                .and_then(|staged| staged.restore_token_history(&skippy_tokens).map_err(stage_error))
+            {
                 rollback(self);
                 return Err(err);
             }

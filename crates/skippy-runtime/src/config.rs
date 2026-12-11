@@ -1,12 +1,11 @@
-use std::ffi::CString;
 use std::num::NonZeroU32;
-use std::ptr;
 
 use anyhow::{Context, Result, anyhow};
-use skippy_ffi::{
-    LoadMode, MtpSource as RawMtpSource, RuntimeConfig as RawRuntimeConfig, TRISTATE_AUTO,
-    TRISTATE_FALSE, TRISTATE_TRUE,
+use skippy::{
+    StagedModelLoadMode, StagedModelSplitMode, StagedMtpSourceMode, StagedOpenConfig,
+    StagedTristateOverride,
 };
+use skippy_ffi::LoadMode;
 
 mod host_expert_layers;
 pub use host_expert_layers::HostExpertLayers;
@@ -42,11 +41,11 @@ pub enum MtpSource {
 }
 
 impl MtpSource {
-    const fn as_raw(self) -> RawMtpSource {
+    const fn to_staged(self) -> StagedMtpSourceMode {
         match self {
-            Self::Disabled => RawMtpSource::Disabled,
-            Self::Integrated => RawMtpSource::Integrated,
-            Self::External => RawMtpSource::External,
+            Self::Disabled => StagedMtpSourceMode::Disabled,
+            Self::Integrated => StagedMtpSourceMode::Integrated,
+            Self::External => StagedMtpSourceMode::External,
         }
     }
 }
@@ -64,13 +63,13 @@ pub enum SplitMode {
 }
 
 impl SplitMode {
-    const fn as_raw(self) -> i32 {
+    const fn to_staged(self) -> StagedModelSplitMode {
         match self {
-            Self::Auto => TRISTATE_AUTO,
-            Self::None => 0,
-            Self::Layer => 1,
-            Self::Row => 2,
-            Self::Tensor => 3,
+            Self::Auto => StagedModelSplitMode::Auto,
+            Self::None => StagedModelSplitMode::None,
+            Self::Layer => StagedModelSplitMode::Layer,
+            Self::Row => StagedModelSplitMode::Row,
+            Self::Tensor => StagedModelSplitMode::Tensor,
         }
     }
 }
@@ -179,31 +178,34 @@ pub enum GlmDsaPolicy {
     V1,
 }
 
-fn tristate(value: Option<bool>) -> i32 {
+const fn tristate(value: Option<bool>) -> StagedTristateOverride {
     match value {
-        None => TRISTATE_AUTO,
-        Some(false) => TRISTATE_FALSE,
-        Some(true) => TRISTATE_TRUE,
+        None => StagedTristateOverride::Auto,
+        Some(false) => StagedTristateOverride::ForceFalse,
+        Some(true) => StagedTristateOverride::ForceTrue,
     }
 }
 
-fn c_string_list(values: &[String], label: &str) -> Result<Vec<CString>> {
+const fn load_mode_to_staged(mode: LoadMode) -> StagedModelLoadMode {
+    match mode {
+        LoadMode::RuntimeSlice => StagedModelLoadMode::RuntimeSlice,
+        LoadMode::LayerPackage => StagedModelLoadMode::LayerPackage,
+        LoadMode::ArtifactSlice => StagedModelLoadMode::ArtifactSlice,
+    }
+}
+
+fn validate_string_list(values: &[String], label: &str) -> Result<Vec<String>> {
     values
         .iter()
         .map(|value| {
             anyhow::ensure!(!value.is_empty(), "{label} must not be empty");
-            CString::new(value.as_bytes())
-                .with_context(|| format!("{label} contains an interior NUL byte"))
+            anyhow::ensure!(
+                !value.as_bytes().contains(&0),
+                "{label} contains an interior NUL byte"
+            );
+            Ok(value.clone())
         })
         .collect()
-}
-
-fn slice_ptr<T>(values: &[T]) -> *const T {
-    if values.is_empty() {
-        ptr::null()
-    } else {
-        values.as_ptr()
-    }
 }
 
 impl RuntimeConfig {
@@ -254,7 +256,7 @@ impl RuntimeConfig {
         Ok(())
     }
 
-    pub(crate) fn as_raw(&self) -> Result<RawRuntimeConfigParts> {
+    pub(crate) fn to_staged_open_config(&self) -> Result<StagedOpenConfig> {
         self.validate().map_err(anyhow::Error::msg)?;
         let mmap = self.mmap.or_else(|| {
             (self.has_stage_plan() && self.load_mode == LoadMode::RuntimeSlice).then_some(false)
@@ -263,193 +265,134 @@ impl RuntimeConfig {
             .n_batch
             .unwrap_or_else(|| default_n_batch_for_lane_count(self.lane_count));
         let n_ubatch = self.n_ubatch.unwrap_or(LLAMA_SERVER_DEFAULT_N_UBATCH);
-        let selected_backend_device = self
-            .selected_backend_device
-            .as_ref()
-            .map(|device| {
-                CString::new(device.as_bytes())
-                    .context("selected_backend_device contains an interior NUL byte")
-            })
-            .transpose()?;
-        let selected_backend_device_ptr = selected_backend_device
-            .as_ref()
-            .map(|device| device.as_ptr())
-            .unwrap_or(ptr::null());
-        let resident_tensor_names = self
-            .resident_tensor_names
-            .iter()
-            .map(|name| {
-                anyhow::ensure!(!name.is_empty(), "resident tensor name must not be empty");
-                CString::new(name.as_bytes())
-                    .context("resident tensor name contains an interior NUL byte")
-            })
-            .collect::<Result<Vec<_>>>()?;
+        let selected_backend_device = match self.selected_backend_device.as_ref() {
+            Some(device) => {
+                anyhow::ensure!(
+                    !device.as_bytes().contains(&0),
+                    "selected_backend_device contains an interior NUL byte"
+                );
+                device.clone()
+            }
+            None => String::new(),
+        };
+        let resident_identities =
+            validate_string_list(&self.resident_tensor_names, "resident tensor name")?;
         anyhow::ensure!(
-            resident_tensor_names
+            resident_identities
                 .windows(2)
                 .all(|window| window[0].as_bytes() < window[1].as_bytes()),
             "resident tensor names must be strictly sorted and unique"
         );
-        let resident_tensor_name_ptrs = resident_tensor_names
-            .iter()
-            .map(|name| name.as_ptr())
-            .collect::<Vec<_>>();
-        let resident_tensor_names_ptr = if resident_tensor_name_ptrs.is_empty() {
-            ptr::null()
-        } else {
-            resident_tensor_name_ptrs.as_ptr()
-        };
-        let activation_import_identities = c_string_list(
+        let import_identities = validate_string_list(
             &self.activation_import_identities,
             "activation import identity",
         )?;
-        let activation_import_identity_ptrs = activation_import_identities
-            .iter()
-            .map(|identity| identity.as_ptr())
-            .collect::<Vec<_>>();
         anyhow::ensure!(
             self.activation_import_bindings.len() == self.activation_import_identities.len(),
             "activation import bindings must match activation import identities"
         );
-        let activation_import_bindings = c_string_list(
-            &self.activation_import_bindings,
-            "activation import binding",
-        )?;
-        let activation_import_binding_ptrs = activation_import_bindings
-            .iter()
-            .map(|binding| binding.as_ptr())
-            .collect::<Vec<_>>();
-        let activation_export_identities = c_string_list(
+        let import_bindings =
+            validate_string_list(&self.activation_import_bindings, "activation import binding")?;
+        let export_identities = validate_string_list(
             &self.activation_export_identities,
             "activation export identity",
         )?;
-        let activation_export_identity_ptrs = activation_export_identities
-            .iter()
-            .map(|identity| identity.as_ptr())
-            .collect::<Vec<_>>();
         anyhow::ensure!(
             self.activation_export_bindings.len() == self.activation_export_identities.len(),
             "activation export bindings must match activation export identities"
         );
-        let activation_export_bindings = c_string_list(
-            &self.activation_export_bindings,
-            "activation export binding",
-        )?;
-        let activation_export_binding_ptrs = activation_export_bindings
-            .iter()
-            .map(|binding| binding.as_ptr())
-            .collect::<Vec<_>>();
-        let execution_contract = CString::new(self.execution_contract.as_str())?;
-        Ok(RawRuntimeConfigParts {
-            raw: RawRuntimeConfig {
-                stage_index: i32::try_from(self.stage_index).context("stage_index exceeds i32")?,
-                layer_start: i32::try_from(self.layer_start).context("layer_start exceeds i32")?,
-                layer_end: i32::try_from(self.layer_end).context("layer_end exceeds i32")?,
-                ctx_size: i32::try_from(self.ctx_size).context("ctx_size exceeds i32")?,
-                lane_count: i32::try_from(self.lane_count).context("lane_count exceeds i32")?,
-                n_batch: i32::try_from(n_batch).context("n_batch exceeds i32")?,
-                n_ubatch: i32::try_from(n_ubatch).context("n_ubatch exceeds i32")?,
-                n_threads: self
-                    .n_threads
-                    .map(i32::try_from)
-                    .transpose()
-                    .context("n_threads exceeds i32")?
-                    .unwrap_or(0),
-                n_threads_batch: self
-                    .n_threads_batch
-                    .or(self.n_threads)
-                    .map(i32::try_from)
-                    .transpose()
-                    .context("n_threads_batch exceeds i32")?
-                    .unwrap_or(0),
-                n_gpu_layers: self.n_gpu_layers,
-                has_mmap_override: mmap.is_some(),
-                use_mmap: mmap.unwrap_or(false),
-                use_mlock: self.mlock,
-                cache_type_k: i32::try_from(self.cache_type_k)
-                    .context("cache_type_k exceeds i32")?,
-                cache_type_v: i32::try_from(self.cache_type_v)
-                    .context("cache_type_v exceeds i32")?,
-                flash_attn_type: self.flash_attn_type as i32,
-                load_mode: self.load_mode,
-                disable_repack: !self.repack,
-                use_mmap_prefetch: false,
-                use_mmap_buffer: false,
-                resident_tensor_names: resident_tensor_names_ptr,
-                resident_tensor_name_count: resident_tensor_name_ptrs.len(),
-                execution_contract: execution_contract.as_ptr(),
-                activation_import_identities: slice_ptr(&activation_import_identity_ptrs),
-                activation_import_identity_count: activation_import_identity_ptrs.len(),
-                activation_import_bindings: slice_ptr(&activation_import_binding_ptrs),
-                activation_export_identities: slice_ptr(&activation_export_identity_ptrs),
-                activation_export_identity_count: activation_export_identity_ptrs.len(),
-                activation_export_bindings: slice_ptr(&activation_export_binding_ptrs),
-                mtp_source: self.mtp_source.as_raw(),
-                selected_backend_device: selected_backend_device_ptr,
-                glm_dsa_policy_profile: match self.glm_dsa_policy {
-                    GlmDsaPolicy::Auto => 0,
-                    GlmDsaPolicy::V1 => 1,
-                },
-                glm_dsa_policy_flags: 0,
-                glm_dsa_short_prefill_max_tokens: match self.glm_dsa_policy {
-                    GlmDsaPolicy::Auto => 0,
-                    GlmDsaPolicy::V1 => 2048,
-                },
-                glm_dsa_direct_sparse_decode_max_top_k: 0,
-                glm_dsa_dense_sparse_mask_max_bytes: match self.glm_dsa_policy {
-                    GlmDsaPolicy::Auto => 0,
-                    GlmDsaPolicy::V1 => 512 * 1024 * 1024,
-                },
-                glm_dsa_compact_flash_min_kv: match self.glm_dsa_policy {
-                    GlmDsaPolicy::Auto => 0,
-                    GlmDsaPolicy::V1 => 1,
-                },
-                kv_offload: tristate(self.kv_offload),
-                kv_unified: tristate(self.kv_unified),
-                swa_full: tristate(self.swa_full),
-                kv_pool_tokens: self.kv_pool_tokens.map_or(0, NonZeroU32::get),
-                kv_lazy_clear: tristate(self.kv_lazy_clear),
-                kv_release_pages: tristate(self.kv_release_pages),
-                kv_row_attention: tristate(self.kv_row_attention),
-                sample_threads: self.sample_threads.map_or(0, NonZeroU32::get),
-                op_offload: tristate(self.op_offload),
-                no_host_buffer: self.no_host_buffer,
-                check_tensors: self.check_tensors,
-                use_direct_io: self.direct_io,
-                has_main_gpu_override: self.main_gpu.is_some(),
-                main_gpu: self
-                    .main_gpu
-                    .map(i32::try_from)
-                    .transpose()
-                    .context("main_gpu exceeds i32")?
-                    .unwrap_or(0),
-                split_mode: self.split_mode.as_raw(),
-                host_expert_layer_start: self
-                    .host_expert_layers
-                    .map(|layers| i32::try_from(layers.start))
-                    .transpose()
-                    .context("host_expert_layers.start exceeds i32")?
-                    .unwrap_or(0),
-                host_expert_layer_end: self
-                    .host_expert_layers
-                    .map(|layers| i32::try_from(layers.end))
-                    .transpose()
-                    .context("host_expert_layers.end exceeds i32")?
-                    .unwrap_or(0),
-                recurrent_rollback_tokens: self.recurrent_rollback_tokens,
+        let export_bindings =
+            validate_string_list(&self.activation_export_bindings, "activation export binding")?;
+        anyhow::ensure!(
+            !self.execution_contract.as_bytes().contains(&0),
+            "execution_contract contains an interior NUL byte"
+        );
+        Ok(StagedOpenConfig {
+            stage_index: i32::try_from(self.stage_index).context("stage_index exceeds i32")?,
+            layer_start: i32::try_from(self.layer_start).context("layer_start exceeds i32")?,
+            layer_end: i32::try_from(self.layer_end).context("layer_end exceeds i32")?,
+            ctx_size: self.ctx_size,
+            lane_count: self.lane_count,
+            n_batch,
+            n_ubatch,
+            n_threads: self
+                .n_threads
+                .map(i32::try_from)
+                .transpose()
+                .context("n_threads exceeds i32")?
+                .unwrap_or(0),
+            n_threads_batch: self
+                .n_threads_batch
+                .or(self.n_threads)
+                .map(i32::try_from)
+                .transpose()
+                .context("n_threads_batch exceeds i32")?
+                .unwrap_or(0),
+            n_gpu_layers: self.n_gpu_layers,
+            mmap,
+            mlock: self.mlock,
+            disable_repack: !self.repack,
+            direct_io: self.direct_io,
+            check_tensors: self.check_tensors,
+            no_host_buffer: self.no_host_buffer,
+            cache_type_k: i32::try_from(self.cache_type_k).context("cache_type_k exceeds i32")?,
+            cache_type_v: i32::try_from(self.cache_type_v).context("cache_type_v exceeds i32")?,
+            flash_attn_type: self.flash_attn_type as i32,
+            load_mode: load_mode_to_staged(self.load_mode),
+            mtp_source: self.mtp_source.to_staged(),
+            selected_backend_device,
+            main_gpu: self
+                .main_gpu
+                .map(i32::try_from)
+                .transpose()
+                .context("main_gpu exceeds i32")?,
+            split_mode: self.split_mode.to_staged(),
+            glm_dsa_policy_profile: match self.glm_dsa_policy {
+                GlmDsaPolicy::Auto => 0,
+                GlmDsaPolicy::V1 => 1,
             },
-            _selected_backend_device: selected_backend_device,
-            _resident_tensor_names: resident_tensor_names,
-            _execution_contract: execution_contract,
-            _resident_tensor_name_ptrs: resident_tensor_name_ptrs,
-            _activation_import_identities: activation_import_identities,
-            _activation_import_identity_ptrs: activation_import_identity_ptrs,
-            _activation_import_bindings: activation_import_bindings,
-            _activation_import_binding_ptrs: activation_import_binding_ptrs,
-            _activation_export_identities: activation_export_identities,
-            _activation_export_identity_ptrs: activation_export_identity_ptrs,
-            _activation_export_bindings: activation_export_bindings,
-            _activation_export_binding_ptrs: activation_export_binding_ptrs,
+            glm_dsa_policy_flags: 0,
+            glm_dsa_short_prefill_max_tokens: match self.glm_dsa_policy {
+                GlmDsaPolicy::Auto => 0,
+                GlmDsaPolicy::V1 => 2048,
+            },
+            glm_dsa_direct_sparse_decode_max_top_k: 0,
+            glm_dsa_dense_sparse_mask_max_bytes: match self.glm_dsa_policy {
+                GlmDsaPolicy::Auto => 0,
+                GlmDsaPolicy::V1 => 512 * 1024 * 1024,
+            },
+            glm_dsa_compact_flash_min_kv: match self.glm_dsa_policy {
+                GlmDsaPolicy::Auto => 0,
+                GlmDsaPolicy::V1 => 1,
+            },
+            kv_offload: tristate(self.kv_offload),
+            kv_unified: tristate(self.kv_unified),
+            swa_full: tristate(self.swa_full),
+            kv_pool_tokens: self.kv_pool_tokens.map_or(0, NonZeroU32::get),
+            kv_lazy_clear: tristate(self.kv_lazy_clear),
+            kv_release_pages: tristate(self.kv_release_pages),
+            kv_row_attention: tristate(self.kv_row_attention),
+            op_offload: tristate(self.op_offload),
+            host_expert_start: self
+                .host_expert_layers
+                .map(|layers| i32::try_from(layers.start))
+                .transpose()
+                .context("host_expert_layers.start exceeds i32")?
+                .unwrap_or(0),
+            host_expert_end: self
+                .host_expert_layers
+                .map(|layers| i32::try_from(layers.end))
+                .transpose()
+                .context("host_expert_layers.end exceeds i32")?
+                .unwrap_or(0),
+            recurrent_rollback_tokens: self.recurrent_rollback_tokens,
+            n_rs_resident: 0,
+            execution_contract: self.execution_contract.clone(),
+            resident_identities,
+            import_identities,
+            import_bindings,
+            export_identities,
+            export_bindings,
         })
     }
 
@@ -514,23 +457,6 @@ impl RuntimeConfig {
 /// Unified KV is always enabled; the per-lane batch distinction is removed.
 pub(crate) fn default_n_batch_for_lane_count(_lane_count: u32) -> u32 {
     SKIPPY_UNIFIED_KV_DEFAULT_N_BATCH
-}
-
-#[derive(Debug)]
-pub(crate) struct RawRuntimeConfigParts {
-    pub(crate) raw: RawRuntimeConfig,
-    _selected_backend_device: Option<CString>,
-    _resident_tensor_names: Vec<CString>,
-    _execution_contract: CString,
-    _resident_tensor_name_ptrs: Vec<*const std::ffi::c_char>,
-    _activation_import_identities: Vec<CString>,
-    _activation_import_identity_ptrs: Vec<*const std::ffi::c_char>,
-    _activation_import_bindings: Vec<CString>,
-    _activation_import_binding_ptrs: Vec<*const std::ffi::c_char>,
-    _activation_export_identities: Vec<CString>,
-    _activation_export_identity_ptrs: Vec<*const std::ffi::c_char>,
-    _activation_export_bindings: Vec<CString>,
-    _activation_export_binding_ptrs: Vec<*const std::ffi::c_char>,
 }
 
 impl Default for RuntimeConfig {
@@ -608,12 +534,10 @@ mod tests {
                 recurrent_rollback_tokens: depth,
                 ..super::RuntimeConfig::default()
             };
-            assert_eq!(config.as_raw()?.raw.recurrent_rollback_tokens, depth);
+            assert_eq!(config.to_staged_open_config()?.recurrent_rollback_tokens, depth);
         }
         Ok(())
     }
-
-    use std::ffi::CStr;
 
     use super::*;
 
@@ -701,22 +625,20 @@ mod tests {
             mlock: true,
             ..RuntimeConfig::default()
         };
-        let forced_raw = forced_config.as_raw()?;
+        let forced = forced_config.to_staged_open_config()?;
 
-        assert!(forced_raw.raw.has_mmap_override);
-        assert!(!forced_raw.raw.use_mmap);
-        assert!(forced_raw.raw.use_mlock);
+        assert_eq!(forced.mmap, Some(false));
+        assert!(forced.mlock);
 
         let auto_config = RuntimeConfig {
             mmap: None,
             mlock: false,
             ..RuntimeConfig::default()
         };
-        let auto_raw = auto_config.as_raw()?;
+        let auto = auto_config.to_staged_open_config()?;
 
-        assert!(!auto_raw.raw.has_mmap_override);
-        assert!(!auto_raw.raw.use_mmap);
-        assert!(!auto_raw.raw.use_mlock);
+        assert_eq!(auto.mmap, None);
+        assert!(!auto.mlock);
 
         Ok(())
     }
@@ -728,66 +650,45 @@ mod tests {
             resident_tensor_names: vec!["output.weight".into()],
             ..RuntimeConfig::default()
         }
-        .as_raw()?
-        .raw;
+        .to_staged_open_config()?;
         let explicitly_enabled = RuntimeConfig {
             mmap: Some(true),
             resident_tensor_names: vec!["output.weight".into()],
             ..RuntimeConfig::default()
         }
-        .as_raw()?
-        .raw;
+        .to_staged_open_config()?;
 
-        assert!(admitted.has_mmap_override);
-        assert!(!admitted.use_mmap);
-        assert!(explicitly_enabled.has_mmap_override);
-        assert!(explicitly_enabled.use_mmap);
+        assert_eq!(admitted.mmap, Some(false));
+        assert_eq!(explicitly_enabled.mmap, Some(true));
 
         let materialized = RuntimeConfig {
             mmap: None,
             load_mode: LoadMode::LayerPackage,
             ..RuntimeConfig::default()
         }
-        .as_raw()?
-        .raw;
-        assert!(!materialized.has_mmap_override);
+        .to_staged_open_config()?;
+        assert_eq!(materialized.mmap, None);
 
         Ok(())
     }
 
     #[test]
     fn runtime_config_raw_preserves_exact_resident_tensor_names() -> anyhow::Result<()> {
-        let parts = RuntimeConfig {
+        let cfg = RuntimeConfig {
             resident_tensor_names: vec!["blk.0.attn.weight".into(), "output.weight".into()],
             execution_contract: "planner-owned-contract".into(),
             ..RuntimeConfig::default()
         }
-        .as_raw()?;
+        .to_staged_open_config()?;
 
+        assert_eq!(cfg.execution_contract, "planner-owned-contract");
         assert_eq!(
-            unsafe { CStr::from_ptr(parts.raw.execution_contract) }.to_str()?,
-            "planner-owned-contract"
-        );
-        assert_eq!(parts.raw.resident_tensor_name_count, 2);
-        assert!(!parts.raw.resident_tensor_names.is_null());
-        let names = unsafe {
-            std::slice::from_raw_parts(
-                parts.raw.resident_tensor_names,
-                parts.raw.resident_tensor_name_count,
-            )
-        };
-        assert_eq!(
-            unsafe { CStr::from_ptr(names[0]) }.to_str()?,
-            "blk.0.attn.weight"
-        );
-        assert_eq!(
-            unsafe { CStr::from_ptr(names[1]) }.to_str()?,
-            "output.weight"
+            cfg.resident_identities,
+            vec!["blk.0.attn.weight".to_string(), "output.weight".to_string()]
         );
 
-        let empty = RuntimeConfig::default().as_raw()?;
-        assert_eq!(empty.raw.resident_tensor_name_count, 0);
-        assert!(empty.raw.resident_tensor_names.is_null());
+        let empty = RuntimeConfig::default().to_staged_open_config()?;
+        assert!(empty.resident_identities.is_empty());
         Ok(())
     }
 
@@ -802,7 +703,7 @@ mod tests {
                 resident_tensor_names: names,
                 ..RuntimeConfig::default()
             }
-            .as_raw()
+            .to_staged_open_config()
             .expect_err("noncanonical resident tensor names must fail");
             assert!(error.to_string().contains("resident tensor name"));
         }
@@ -835,14 +736,12 @@ mod tests {
             repack: true,
             ..RuntimeConfig::default()
         }
-        .as_raw()?
-        .raw;
+        .to_staged_open_config()?;
         let repack_disabled = RuntimeConfig {
             repack: false,
             ..RuntimeConfig::default()
         }
-        .as_raw()?
-        .raw;
+        .to_staged_open_config()?;
 
         assert!(!repack_enabled.disable_repack);
         assert!(repack_disabled.disable_repack);
@@ -856,8 +755,8 @@ mod tests {
 
     #[test]
     fn runtime_config_raw_defaults_op_offload_to_auto() -> anyhow::Result<()> {
-        let raw = RuntimeConfig::default().as_raw()?.raw;
-        assert_eq!(raw.op_offload, skippy_ffi::TRISTATE_AUTO);
+        let cfg = RuntimeConfig::default().to_staged_open_config()?;
+        assert_eq!(cfg.op_offload, StagedTristateOverride::Auto);
         Ok(())
     }
 
@@ -867,17 +766,15 @@ mod tests {
             op_offload: Some(true),
             ..RuntimeConfig::default()
         }
-        .as_raw()?
-        .raw;
+        .to_staged_open_config()?;
         let disabled = RuntimeConfig {
             op_offload: Some(false),
             ..RuntimeConfig::default()
         }
-        .as_raw()?
-        .raw;
+        .to_staged_open_config()?;
 
-        assert_eq!(enabled.op_offload, skippy_ffi::TRISTATE_TRUE);
-        assert_eq!(disabled.op_offload, skippy_ffi::TRISTATE_FALSE);
+        assert_eq!(enabled.op_offload, StagedTristateOverride::ForceTrue);
+        assert_eq!(disabled.op_offload, StagedTristateOverride::ForceFalse);
         assert_ne!(enabled.op_offload, disabled.op_offload);
         Ok(())
     }
@@ -888,14 +785,12 @@ mod tests {
             no_host_buffer: true,
             ..RuntimeConfig::default()
         }
-        .as_raw()?
-        .raw;
+        .to_staged_open_config()?;
         let disabled = RuntimeConfig {
             no_host_buffer: false,
             ..RuntimeConfig::default()
         }
-        .as_raw()?
-        .raw;
+        .to_staged_open_config()?;
 
         assert!(enabled.no_host_buffer);
         assert!(!disabled.no_host_buffer);
@@ -909,14 +804,12 @@ mod tests {
             check_tensors: true,
             ..RuntimeConfig::default()
         }
-        .as_raw()?
-        .raw;
+        .to_staged_open_config()?;
         let disabled = RuntimeConfig {
             check_tensors: false,
             ..RuntimeConfig::default()
         }
-        .as_raw()?
-        .raw;
+        .to_staged_open_config()?;
 
         assert!(enabled.check_tensors);
         assert!(!disabled.check_tensors);
@@ -930,18 +823,16 @@ mod tests {
             direct_io: true,
             ..RuntimeConfig::default()
         }
-        .as_raw()?
-        .raw;
+        .to_staged_open_config()?;
         let disabled = RuntimeConfig {
             direct_io: false,
             ..RuntimeConfig::default()
         }
-        .as_raw()?
-        .raw;
+        .to_staged_open_config()?;
 
-        assert!(enabled.use_direct_io);
-        assert!(!disabled.use_direct_io);
-        assert_ne!(enabled.use_direct_io, disabled.use_direct_io);
+        assert!(enabled.direct_io);
+        assert!(!disabled.direct_io);
+        assert_ne!(enabled.direct_io, disabled.direct_io);
         Ok(())
     }
 
@@ -951,19 +842,16 @@ mod tests {
             main_gpu: Some(2),
             ..RuntimeConfig::default()
         }
-        .as_raw()?
-        .raw;
+        .to_staged_open_config()?;
         let unset = RuntimeConfig {
             main_gpu: None,
             ..RuntimeConfig::default()
         }
-        .as_raw()?
-        .raw;
+        .to_staged_open_config()?;
 
-        assert!(forced.has_main_gpu_override);
-        assert_eq!(forced.main_gpu, 2);
-        assert!(!unset.has_main_gpu_override);
-        assert_ne!(forced.has_main_gpu_override, unset.has_main_gpu_override);
+        assert_eq!(forced.main_gpu, Some(2));
+        assert_eq!(unset.main_gpu, None);
+        assert_ne!(forced.main_gpu, unset.main_gpu);
         Ok(())
     }
 
@@ -973,41 +861,33 @@ mod tests {
             split_mode: SplitMode::Auto,
             ..RuntimeConfig::default()
         }
-        .as_raw()?
-        .raw;
+        .to_staged_open_config()?;
         let none = RuntimeConfig {
             split_mode: SplitMode::None,
             ..RuntimeConfig::default()
         }
-        .as_raw()?
-        .raw;
+        .to_staged_open_config()?;
         let layer = RuntimeConfig {
             split_mode: SplitMode::Layer,
             ..RuntimeConfig::default()
         }
-        .as_raw()?
-        .raw;
+        .to_staged_open_config()?;
         let row = RuntimeConfig {
             split_mode: SplitMode::Row,
             ..RuntimeConfig::default()
         }
-        .as_raw()?
-        .raw;
+        .to_staged_open_config()?;
         let tensor = RuntimeConfig {
             split_mode: SplitMode::Tensor,
             ..RuntimeConfig::default()
         }
-        .as_raw()?
-        .raw;
+        .to_staged_open_config()?;
 
-        assert_eq!(auto.split_mode, skippy_ffi::TRISTATE_AUTO);
-        assert_eq!(none.split_mode, 0);
-        assert_eq!(layer.split_mode, 1);
-        assert_eq!(row.split_mode, 2);
-        assert_eq!(tensor.split_mode, 3);
-        assert_ne!(none.split_mode, layer.split_mode);
-        assert_ne!(layer.split_mode, row.split_mode);
-        assert_ne!(row.split_mode, tensor.split_mode);
+        assert_eq!(auto.split_mode, StagedModelSplitMode::Auto);
+        assert_eq!(none.split_mode, StagedModelSplitMode::None);
+        assert_eq!(layer.split_mode, StagedModelSplitMode::Layer);
+        assert_eq!(row.split_mode, StagedModelSplitMode::Row);
+        assert_eq!(tensor.split_mode, StagedModelSplitMode::Tensor);
         Ok(())
     }
 
@@ -1026,28 +906,24 @@ mod tests {
             ..RuntimeConfig::default()
         };
 
-        let raw = config.as_raw()?;
-        let device =
-            unsafe { std::ffi::CStr::from_ptr(raw.raw.selected_backend_device).to_string_lossy() };
+        let cfg = config.to_staged_open_config()?;
 
-        assert_eq!(device, "MTL0");
+        assert_eq!(cfg.selected_backend_device, "MTL0");
         Ok(())
     }
 
     #[test]
     fn runtime_config_raw_defaults_glm_dsa_controls_to_disabled() -> anyhow::Result<()> {
-        let raw = RuntimeConfig::default().as_raw()?.raw;
+        let cfg = RuntimeConfig::default().to_staged_open_config()?;
 
-        assert!(!raw.use_mmap_prefetch);
-        assert!(!raw.use_mmap_buffer);
-        assert_eq!(raw.glm_dsa_policy_profile, 0);
-        assert_eq!(raw.glm_dsa_policy_flags, 0);
-        assert_eq!(raw.glm_dsa_short_prefill_max_tokens, 0);
-        assert_eq!(raw.glm_dsa_direct_sparse_decode_max_top_k, 0);
-        assert_eq!(raw.glm_dsa_dense_sparse_mask_max_bytes, 0);
-        assert_eq!(raw.glm_dsa_compact_flash_min_kv, 0);
-        assert_eq!(raw.mtp_source, RawMtpSource::Disabled);
-        assert!(raw.selected_backend_device.is_null());
+        assert_eq!(cfg.glm_dsa_policy_profile, 0);
+        assert_eq!(cfg.glm_dsa_policy_flags, 0);
+        assert_eq!(cfg.glm_dsa_short_prefill_max_tokens, 0);
+        assert_eq!(cfg.glm_dsa_direct_sparse_decode_max_top_k, 0);
+        assert_eq!(cfg.glm_dsa_dense_sparse_mask_max_bytes, 0);
+        assert_eq!(cfg.glm_dsa_compact_flash_min_kv, 0);
+        assert_eq!(cfg.mtp_source, StagedMtpSourceMode::Disabled);
+        assert!(cfg.selected_backend_device.is_empty());
         Ok(())
     }
 
@@ -1058,35 +934,31 @@ mod tests {
             ..RuntimeConfig::default()
         };
 
-        let raw = config.as_raw()?;
+        let cfg = config.to_staged_open_config()?;
 
-        assert_eq!(raw.raw.glm_dsa_policy_profile, 1);
-        assert_eq!(raw.raw.glm_dsa_policy_flags, 0);
-        assert_eq!(raw.raw.glm_dsa_short_prefill_max_tokens, 2048);
-        assert_eq!(raw.raw.glm_dsa_direct_sparse_decode_max_top_k, 0);
-        assert_eq!(
-            raw.raw.glm_dsa_dense_sparse_mask_max_bytes,
-            512 * 1024 * 1024
-        );
-        assert_eq!(raw.raw.glm_dsa_compact_flash_min_kv, 1);
+        assert_eq!(cfg.glm_dsa_policy_profile, 1);
+        assert_eq!(cfg.glm_dsa_policy_flags, 0);
+        assert_eq!(cfg.glm_dsa_short_prefill_max_tokens, 2048);
+        assert_eq!(cfg.glm_dsa_direct_sparse_decode_max_top_k, 0);
+        assert_eq!(cfg.glm_dsa_dense_sparse_mask_max_bytes, 512 * 1024 * 1024);
+        assert_eq!(cfg.glm_dsa_compact_flash_min_kv, 1);
         Ok(())
     }
 
     #[test]
     fn runtime_config_raw_preserves_explicit_mtp_source() -> anyhow::Result<()> {
         for (source, expected) in [
-            (MtpSource::Disabled, RawMtpSource::Disabled),
-            (MtpSource::Integrated, RawMtpSource::Integrated),
-            (MtpSource::External, RawMtpSource::External),
+            (MtpSource::Disabled, StagedMtpSourceMode::Disabled),
+            (MtpSource::Integrated, StagedMtpSourceMode::Integrated),
+            (MtpSource::External, StagedMtpSourceMode::External),
         ] {
-            let raw = RuntimeConfig {
+            let cfg = RuntimeConfig {
                 mtp_source: source,
                 ..RuntimeConfig::default()
             }
-            .as_raw()?
-            .raw;
+            .to_staged_open_config()?;
 
-            assert_eq!(raw.mtp_source, expected);
+            assert_eq!(cfg.mtp_source, expected);
         }
         Ok(())
     }
@@ -1100,10 +972,10 @@ mod tests {
             ..RuntimeConfig::default()
         };
 
-        let raw = config.as_raw()?;
+        let cfg = config.to_staged_open_config()?;
 
-        assert_eq!(raw.raw.n_batch, SKIPPY_UNIFIED_KV_DEFAULT_N_BATCH as i32);
-        assert_eq!(raw.raw.n_ubatch, LLAMA_SERVER_DEFAULT_N_UBATCH as i32);
+        assert_eq!(cfg.n_batch, SKIPPY_UNIFIED_KV_DEFAULT_N_BATCH);
+        assert_eq!(cfg.n_ubatch, LLAMA_SERVER_DEFAULT_N_UBATCH);
         Ok(())
     }
 
@@ -1116,10 +988,10 @@ mod tests {
             ..RuntimeConfig::default()
         };
 
-        let raw = config.as_raw()?;
+        let cfg = config.to_staged_open_config()?;
 
-        assert_eq!(raw.raw.n_batch, SKIPPY_UNIFIED_KV_DEFAULT_N_BATCH as i32);
-        assert_eq!(raw.raw.n_ubatch, LLAMA_SERVER_DEFAULT_N_UBATCH as i32);
+        assert_eq!(cfg.n_batch, SKIPPY_UNIFIED_KV_DEFAULT_N_BATCH);
+        assert_eq!(cfg.n_ubatch, LLAMA_SERVER_DEFAULT_N_UBATCH);
         Ok(())
     }
 
@@ -1132,10 +1004,10 @@ mod tests {
             ..RuntimeConfig::default()
         };
 
-        let raw = config.as_raw()?;
+        let cfg = config.to_staged_open_config()?;
 
-        assert_eq!(raw.raw.n_batch, 2048);
-        assert_eq!(raw.raw.n_ubatch, 256);
+        assert_eq!(cfg.n_batch, 2048);
+        assert_eq!(cfg.n_ubatch, 256);
         Ok(())
     }
 
@@ -1149,27 +1021,28 @@ mod tests {
             ..RuntimeConfig::default()
         };
 
-        let raw = config.as_raw()?;
+        let cfg = config.to_staged_open_config()?;
 
-        assert_eq!(raw.raw.n_batch, SKIPPY_UNIFIED_KV_DEFAULT_N_BATCH as i32);
-        assert_eq!(raw.raw.n_ubatch, LLAMA_SERVER_DEFAULT_N_UBATCH as i32);
-        assert_eq!(raw.raw.n_threads, 12);
-        assert_eq!(raw.raw.n_threads_batch, 6);
+        assert_eq!(cfg.n_batch, SKIPPY_UNIFIED_KV_DEFAULT_N_BATCH);
+        assert_eq!(cfg.n_ubatch, LLAMA_SERVER_DEFAULT_N_UBATCH);
+        assert_eq!(cfg.n_threads, 12);
+        assert_eq!(cfg.n_threads_batch, 6);
         Ok(())
     }
 
     #[test]
     fn runtime_config_raw_preserves_kv_auto_by_default() -> anyhow::Result<()> {
-        let raw = RuntimeConfig::default().as_raw()?.raw;
+        let default_cfg = RuntimeConfig::default();
+        assert_eq!(default_cfg.sample_threads, None);
+        let cfg = default_cfg.to_staged_open_config()?;
 
-        assert_eq!(raw.kv_offload, skippy_ffi::TRISTATE_AUTO);
-        assert_eq!(raw.kv_unified, skippy_ffi::TRISTATE_AUTO);
-        assert_eq!(raw.swa_full, skippy_ffi::TRISTATE_AUTO);
-        assert_eq!(raw.kv_pool_tokens, 0);
-        assert_eq!(raw.kv_lazy_clear, skippy_ffi::TRISTATE_AUTO);
-        assert_eq!(raw.kv_release_pages, skippy_ffi::TRISTATE_AUTO);
-        assert_eq!(raw.kv_row_attention, skippy_ffi::TRISTATE_AUTO);
-        assert_eq!(raw.sample_threads, 0);
+        assert_eq!(cfg.kv_offload, StagedTristateOverride::Auto);
+        assert_eq!(cfg.kv_unified, StagedTristateOverride::Auto);
+        assert_eq!(cfg.swa_full, StagedTristateOverride::Auto);
+        assert_eq!(cfg.kv_pool_tokens, 0);
+        assert_eq!(cfg.kv_lazy_clear, StagedTristateOverride::Auto);
+        assert_eq!(cfg.kv_release_pages, StagedTristateOverride::Auto);
+        assert_eq!(cfg.kv_row_attention, StagedTristateOverride::Auto);
         Ok(())
     }
 
@@ -1177,22 +1050,21 @@ mod tests {
     /// configured: a shared pool by its cell count, each switch as a tristate.
     #[test]
     fn runtime_config_raw_carries_kv_memory_settings() -> anyhow::Result<()> {
-        let raw = RuntimeConfig {
+        let runtime_cfg = RuntimeConfig {
             kv_pool_tokens: NonZeroU32::new(32_768),
             kv_lazy_clear: Some(false),
             kv_release_pages: Some(false),
             kv_row_attention: Some(true),
             sample_threads: NonZeroU32::new(6),
             ..RuntimeConfig::default()
-        }
-        .as_raw()?
-        .raw;
+        };
+        assert_eq!(runtime_cfg.sample_threads, NonZeroU32::new(6));
+        let cfg = runtime_cfg.to_staged_open_config()?;
 
-        assert_eq!(raw.kv_pool_tokens, 32_768);
-        assert_eq!(raw.kv_lazy_clear, skippy_ffi::TRISTATE_FALSE);
-        assert_eq!(raw.kv_release_pages, skippy_ffi::TRISTATE_FALSE);
-        assert_eq!(raw.kv_row_attention, skippy_ffi::TRISTATE_TRUE);
-        assert_eq!(raw.sample_threads, 6);
+        assert_eq!(cfg.kv_pool_tokens, 32_768);
+        assert_eq!(cfg.kv_lazy_clear, StagedTristateOverride::ForceFalse);
+        assert_eq!(cfg.kv_release_pages, StagedTristateOverride::ForceFalse);
+        assert_eq!(cfg.kv_row_attention, StagedTristateOverride::ForceTrue);
         Ok(())
     }
 
@@ -1202,17 +1074,15 @@ mod tests {
             kv_offload: Some(true),
             ..RuntimeConfig::default()
         }
-        .as_raw()?
-        .raw;
+        .to_staged_open_config()?;
         let disabled = RuntimeConfig {
             kv_offload: Some(false),
             ..RuntimeConfig::default()
         }
-        .as_raw()?
-        .raw;
+        .to_staged_open_config()?;
 
-        assert_eq!(enabled.kv_offload, skippy_ffi::TRISTATE_TRUE);
-        assert_eq!(disabled.kv_offload, skippy_ffi::TRISTATE_FALSE);
+        assert_eq!(enabled.kv_offload, StagedTristateOverride::ForceTrue);
+        assert_eq!(disabled.kv_offload, StagedTristateOverride::ForceFalse);
         assert_ne!(enabled.kv_offload, disabled.kv_offload);
         Ok(())
     }
@@ -1223,17 +1093,15 @@ mod tests {
             kv_unified: Some(true),
             ..RuntimeConfig::default()
         }
-        .as_raw()?
-        .raw;
+        .to_staged_open_config()?;
         let disabled = RuntimeConfig {
             kv_unified: Some(false),
             ..RuntimeConfig::default()
         }
-        .as_raw()?
-        .raw;
+        .to_staged_open_config()?;
 
-        assert_eq!(enabled.kv_unified, skippy_ffi::TRISTATE_TRUE);
-        assert_eq!(disabled.kv_unified, skippy_ffi::TRISTATE_FALSE);
+        assert_eq!(enabled.kv_unified, StagedTristateOverride::ForceTrue);
+        assert_eq!(disabled.kv_unified, StagedTristateOverride::ForceFalse);
         Ok(())
     }
 
@@ -1243,17 +1111,15 @@ mod tests {
             swa_full: Some(true),
             ..RuntimeConfig::default()
         }
-        .as_raw()?
-        .raw;
+        .to_staged_open_config()?;
         let disabled = RuntimeConfig {
             swa_full: Some(false),
             ..RuntimeConfig::default()
         }
-        .as_raw()?
-        .raw;
+        .to_staged_open_config()?;
 
-        assert_eq!(enabled.swa_full, skippy_ffi::TRISTATE_TRUE);
-        assert_eq!(disabled.swa_full, skippy_ffi::TRISTATE_FALSE);
+        assert_eq!(enabled.swa_full, StagedTristateOverride::ForceTrue);
+        assert_eq!(disabled.swa_full, StagedTristateOverride::ForceFalse);
         assert_ne!(enabled.swa_full, disabled.swa_full);
         Ok(())
     }
