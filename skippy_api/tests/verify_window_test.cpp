@@ -24,10 +24,15 @@
 
 namespace {
 
+using skippy::retire_verify_checkpoint_exact;
 using skippy::SessionPosition;
 using skippy::Token;
 using skippy::VerifyActivationInput;
 using skippy::VerifyCheckpoint;
+using skippy::VerifyCheckpointPool;
+using skippy::VerifyCheckpointPoolConfig;
+using skippy::VerifyCheckpointPoolLimits;
+using skippy::VerifyCheckpointSlot;
 using skippy::VerifyRollbackCounters;
 using skippy::VerifyRollbackEligibility;
 using skippy::VerifyTrimRequest;
@@ -46,12 +51,32 @@ static_assert(!std::is_constructible_v<VerifyWindowBounds, SessionPosition, std:
 static_assert(std::is_trivially_copyable_v<VerifyWindowBounds>);
 static_assert(std::is_trivially_copyable_v<VerifyRollbackEligibility>);
 
+static_assert(!std::is_default_constructible_v<VerifyCheckpointPoolLimits>);
+static_assert(!std::is_constructible_v<VerifyCheckpointPoolLimits, VerifyCheckpointPoolConfig>);
+static_assert(!std::is_constructible_v<VerifyCheckpointPoolLimits, std::size_t, std::size_t>);
+static_assert(std::is_trivially_copyable_v<VerifyCheckpointPoolLimits>);
+
 static_assert(std::is_nothrow_default_constructible_v<VerifyCheckpoint>);
 static_assert(!std::is_copy_constructible_v<VerifyCheckpoint>);
 static_assert(!std::is_copy_assignable_v<VerifyCheckpoint>);
 static_assert(std::is_nothrow_move_constructible_v<VerifyCheckpoint>);
 static_assert(std::is_nothrow_move_assignable_v<VerifyCheckpoint>);
 static_assert(std::is_nothrow_destructible_v<VerifyCheckpoint>);
+
+static_assert(!std::is_default_constructible_v<VerifyCheckpointSlot>);
+static_assert(!std::is_constructible_v<VerifyCheckpointSlot, VerifyCheckpoint>);
+static_assert(!std::is_copy_constructible_v<VerifyCheckpointSlot>);
+static_assert(!std::is_copy_assignable_v<VerifyCheckpointSlot>);
+static_assert(std::is_nothrow_move_constructible_v<VerifyCheckpointSlot>);
+static_assert(std::is_nothrow_move_assignable_v<VerifyCheckpointSlot>);
+static_assert(std::is_nothrow_destructible_v<VerifyCheckpointSlot>);
+
+static_assert(std::is_nothrow_default_constructible_v<VerifyCheckpointPool>);
+static_assert(!std::is_copy_constructible_v<VerifyCheckpointPool>);
+static_assert(!std::is_copy_assignable_v<VerifyCheckpointPool>);
+static_assert(std::is_nothrow_move_constructible_v<VerifyCheckpointPool>);
+static_assert(std::is_nothrow_move_assignable_v<VerifyCheckpointPool>);
+static_assert(std::is_nothrow_destructible_v<VerifyCheckpointPool>);
 
 static_assert(std::is_nothrow_default_constructible_v<VerifyWindowTracker>);
 static_assert(!std::is_copy_constructible_v<VerifyWindowTracker>);
@@ -73,6 +98,20 @@ concept InputPayloadOfLvalue = requires(const T& cp) { cp.input_payload(); };
 template <typename T>
 concept InputPayloadOfTemporary = requires(T cp) { std::move(cp).input_payload(); };
 template <typename T>
+concept SlotCheckpointOfLvalue = requires(const T& slot) { slot.checkpoint(); };
+template <typename T>
+concept SlotCheckpointOfTemporary = requires(T slot) { std::move(slot).checkpoint(); };
+template <typename T>
+concept ActiveSlotsOfLvalue = requires(const T& pool) { pool.active_slots(); };
+template <typename T>
+concept ActiveSlotsOfTemporary = requires(T pool) { std::move(pool).active_slots(); };
+template <typename T>
+concept PoolFindRestoreOfLvalue =
+    requires(const T& pool, SessionPosition target) { pool.find_restore(target); };
+template <typename T>
+concept PoolFindRestoreOfTemporary =
+    requires(T pool, SessionPosition target) { std::move(pool).find_restore(target); };
+template <typename T>
 concept FindRestoreOfLvalue =
     requires(const T& tr, SessionPosition target) { tr.find_restore_checkpoint(target); };
 template <typename T>
@@ -85,6 +124,18 @@ static_assert(TokenIdsOfLvalue<VerifyCheckpoint>);
 static_assert(!TokenIdsOfTemporary<VerifyCheckpoint>);
 static_assert(InputPayloadOfLvalue<VerifyCheckpoint>);
 static_assert(!InputPayloadOfTemporary<VerifyCheckpoint>);
+static_assert(StateOfLvalue<VerifyCheckpointSlot>);
+static_assert(!StateOfTemporary<VerifyCheckpointSlot>);
+static_assert(TokenIdsOfLvalue<VerifyCheckpointSlot>);
+static_assert(!TokenIdsOfTemporary<VerifyCheckpointSlot>);
+static_assert(InputPayloadOfLvalue<VerifyCheckpointSlot>);
+static_assert(!InputPayloadOfTemporary<VerifyCheckpointSlot>);
+static_assert(SlotCheckpointOfLvalue<VerifyCheckpointSlot>);
+static_assert(!SlotCheckpointOfTemporary<VerifyCheckpointSlot>);
+static_assert(ActiveSlotsOfLvalue<VerifyCheckpointPool>);
+static_assert(!ActiveSlotsOfTemporary<VerifyCheckpointPool>);
+static_assert(PoolFindRestoreOfLvalue<VerifyCheckpointPool>);
+static_assert(!PoolFindRestoreOfTemporary<VerifyCheckpointPool>);
 static_assert(FindRestoreOfLvalue<VerifyWindowTracker>);
 static_assert(!FindRestoreOfTemporary<VerifyWindowTracker>);
 
@@ -442,6 +493,166 @@ RC_GTEST_PROP(VerifyWindowProperty, TrackerMatchesReferenceCountersAndInvariants
         RC_ASSERT(tracker.pooled_checkpoint_count() <= VerifyWindowTracker::kMaxPooledCheckpoints);
         prev_counters = now;
     });
+}
+
+VerifyCheckpointSlot make_slot(std::int32_t start, std::span<const Token> tokens,
+                               std::size_t state_bytes = 64, std::size_t state_offset = 0) {
+    std::vector<std::byte> state(state_bytes, std::byte{0x5A});
+    auto slot = VerifyCheckpointSlot::make_from_parts(make_bounds(start, tokens.size()), tokens,
+                                                      state, state_offset);
+    if (!slot.has_value()) std::abort();
+    return std::move(*slot);
+}
+
+TEST(VerifyCheckpointSlotTest, EnforcesLimitsAndSlotInvariants) {
+    struct LimitCase {
+        VerifyCheckpointPoolConfig cfg;
+        bool valid;
+    };
+    constexpr std::array<LimitCase, 6> kLimitCases{{
+        {{.max_active = 0, .max_pool_depth = 2}, false},
+        {{.max_active = 65, .max_pool_depth = 2}, false},
+        {{.max_active = 64, .max_pool_depth = 3}, false},
+        {{.max_active = 64, .max_pool_depth = 0}, true},
+        {{.max_active = 1, .max_pool_depth = 1}, true},
+        {{.max_active = 64, .max_pool_depth = 2}, true},
+    }};
+    std::ranges::for_each(kLimitCases, [](const LimitCase& c) {
+        const auto made = VerifyCheckpointPoolLimits::make(c.cfg);
+        EXPECT_EQ(made.has_value(), c.valid);
+        if (!made.has_value()) {
+            EXPECT_EQ(made.error(), VerifyWindowError::DepthExceeded);
+        }
+    });
+
+    VerifyCheckpoint empty_cp;
+    EXPECT_EQ(VerifyCheckpointSlot::make(std::move(empty_cp)).error(),
+              VerifyWindowError::EmptyWindow);
+
+    const std::array<Token, 2> two_tokens{Token{1}, Token{2}};
+    VerifyCheckpoint no_state;
+    no_state.record_inputs(make_bounds(0, 2), two_tokens);
+    EXPECT_EQ(VerifyCheckpointSlot::make(std::move(no_state)).error(),
+              VerifyWindowError::MissingSnapshot);
+
+    const std::array<Token, 1> one_token{Token{9}};
+    const std::array<std::byte, 8> state{std::byte{1}};
+    EXPECT_EQ(
+        VerifyCheckpointSlot::make_from_parts(make_bounds(0, 1), one_token, state, 1U).error(),
+        VerifyWindowError::RollbackPastStart);
+    EXPECT_EQ(
+        VerifyCheckpointSlot::make_from_parts(make_bounds(0, 2), two_tokens, state, 2U).error(),
+        VerifyWindowError::RollbackPastStart);
+
+    auto valid_slot =
+        VerifyCheckpointSlot::make_from_parts(make_bounds(4, 2), two_tokens, state, 1U);
+    ASSERT_TRUE(valid_slot.has_value());
+    EXPECT_TRUE(valid_slot->valid());
+    EXPECT_EQ(valid_slot->bounds(), make_bounds(4, 2));
+    EXPECT_EQ(valid_slot->state_offset(), 1U);
+    EXPECT_THAT(valid_slot->token_ids(), ElementsAre(Token{1}, Token{2}));
+    EXPECT_THAT(valid_slot->state(),
+                ElementsAre(std::byte{1}, std::byte{0}, std::byte{0}, std::byte{0}, std::byte{0},
+                            std::byte{0}, std::byte{0}, std::byte{0}));
+
+    VerifyCheckpoint released = valid_slot->release();
+    EXPECT_FALSE(valid_slot->valid());
+    EXPECT_FALSE(valid_slot->bounds().has_value());
+    EXPECT_TRUE(released.valid());
+}
+
+TEST(VerifyCheckpointPoolTest, EnforcesActiveCap64AndPoolDepth2WithBufferReuse) {
+    VerifyCheckpointPool pool;
+    EXPECT_EQ(pool.active_limit(), 64U);
+    EXPECT_EQ(pool.pool_depth_limit(), 2U);
+    const std::array<Token, 2> two_tokens{Token{1}, Token{2}};
+
+    std::ranges::for_each(
+        std::views::iota(std::size_t{0}, VerifyCheckpointPool::kMaxActiveCheckpoints),
+        [&](std::size_t idx) {
+            const auto start = static_cast<std::int32_t>(idx * 2U);
+            ASSERT_TRUE(pool.push(make_slot(start, two_tokens, 64)).has_value());
+        });
+    EXPECT_EQ(pool.active_count(), 64U);
+    EXPECT_EQ(pool.pooled_count(), 0U);
+
+    // Pushing past capacity fails with DepthExceeded and recycles the rejected slot's buffer.
+    const auto overflow = pool.push(make_slot(128, two_tokens, 512));
+    ASSERT_FALSE(overflow.has_value());
+    EXPECT_EQ(overflow.error(), VerifyWindowError::DepthExceeded);
+    EXPECT_EQ(pool.active_count(), 64U);
+    EXPECT_EQ(pool.pooled_count(), 1U);
+
+    // Retiring three active slots fills the pool to depth 2 and drops the third.
+    ASSERT_TRUE(pool.retire_exact(make_bounds(0, 2)).has_value());
+    ASSERT_TRUE(pool.retire_exact(make_bounds(2, 2)).has_value());
+    ASSERT_TRUE(pool.retire_exact(make_bounds(4, 2)).has_value());
+    EXPECT_EQ(pool.active_count(), 61U);
+    EXPECT_EQ(pool.pooled_count(), 2U);
+
+    VerifyCheckpoint reused = pool.acquire();
+    EXPECT_EQ(pool.pooled_count(), 1U);
+    EXPECT_FALSE(reused.valid());
+    EXPECT_THAT(reused.state(), IsEmpty());
+    EXPECT_GE(reused.state_capacity(), 64U);
+
+    pool.clear();
+    EXPECT_EQ(pool.active_count(), 0U);
+    EXPECT_EQ(pool.pooled_count(), 2U);
+}
+
+TEST(VerifyCheckpointPoolTest, ExactOutOfOrderDuplicateAndInvalidRetirement) {
+    const std::array<Token, 4> four_tokens{Token{1}, Token{2}, Token{3}, Token{4}};
+
+    // 129 sequential add+retire cycles keep the active vector empty and reuse pooled buffers.
+    VerifyCheckpointPool pool;
+    std::ranges::for_each(std::views::iota(0, 129), [&](int window) {
+        VerifyCheckpoint cp = pool.acquire();
+        const VerifyWindowBounds b = make_bounds(window * 4, 4);
+        cp.record_inputs(b, four_tokens);
+        std::ranges::fill(cp.resize_state(128), std::byte{0x33});
+        auto slot = VerifyCheckpointSlot::make(std::move(cp));
+        ASSERT_TRUE(slot.has_value());
+        ASSERT_TRUE(pool.push(std::move(*slot)).has_value());
+        ASSERT_TRUE(pool.retire_exact(b).has_value());
+        EXPECT_EQ(pool.active_count(), 0U);
+        EXPECT_EQ(pool.pooled_count(), 1U);
+    });
+
+    // Out-of-order retirement removes the middle slot and preserves remaining order.
+    ASSERT_TRUE(pool.push(make_slot(10, four_tokens)).has_value());
+    ASSERT_TRUE(pool.push(make_slot(14, four_tokens)).has_value());
+    ASSERT_TRUE(pool.push(make_slot(18, four_tokens)).has_value());
+
+    ASSERT_TRUE(pool.retire_exact(make_bounds(14, 4)).has_value());
+    ASSERT_EQ(pool.active_slots().size(), 2U);
+    EXPECT_EQ(pool.active_slots()[0].bounds(), make_bounds(10, 4));
+    EXPECT_EQ(pool.active_slots()[1].bounds(), make_bounds(18, 4));
+
+    // Duplicate retirement and mismatched bounds fail with CheckpointNotFound.
+    EXPECT_EQ(pool.retire_exact(make_bounds(14, 4)).error(), VerifyWindowError::CheckpointNotFound);
+    EXPECT_EQ(pool.retire_exact(make_bounds(10, 3)).error(), VerifyWindowError::CheckpointNotFound);
+    EXPECT_EQ(pool.retire_exact(make_bounds(11, 4)).error(), VerifyWindowError::CheckpointNotFound);
+
+    // Invalid (released/empty) entries inside a raw vector are skipped rather than matched.
+    std::vector<VerifyCheckpointSlot> raw_slots;
+    raw_slots.push_back(make_slot(20, four_tokens));
+    raw_slots.push_back(make_slot(24, four_tokens));
+    (void)raw_slots[0].release();
+    EXPECT_EQ(retire_verify_checkpoint_exact(raw_slots, make_bounds(20, 4)).error(),
+              VerifyWindowError::CheckpointNotFound);
+    auto retired = retire_verify_checkpoint_exact(raw_slots, make_bounds(24, 4));
+    ASSERT_TRUE(retired.has_value());
+    EXPECT_EQ(retired->bounds(), make_bounds(24, 4));
+    EXPECT_EQ(raw_slots.size(), 1U);
+
+    // Invalid bounds cannot be formed to retire an empty or overflowing window.
+    EXPECT_EQ(VerifyWindowBounds::make({.token_start = pos(10), .token_count = 0}).error(),
+              VerifyWindowError::EmptyWindow);
+    EXPECT_EQ(VerifyWindowBounds::make(
+                  {.token_start = pos(std::numeric_limits<std::int32_t>::max()), .token_count = 1})
+                  .error(),
+              VerifyWindowError::PositionOverflow);
 }
 
 } // namespace

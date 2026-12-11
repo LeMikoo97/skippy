@@ -12,6 +12,8 @@
 //   VerifyWindowSpec         a value
 //   VerifyWindowBounds       a value: non-empty window [token_start, token_end) fitting
 //                            SessionPosition, proven by make()
+//   VerifyCheckpointPoolConfig / VerifyCheckpointPoolLimits
+//                            values: validated active limit <= 64 and pool depth <= 2
 //   VerifyRollbackEligibility a value: architectural and sequence-snapshot eligibility
 //   VerifyActivationInput    a value + non-owning spans over caller activation input
 //   VerifyTrimRequest        a value: named (current_pos, target) pair for trim checks
@@ -19,13 +21,19 @@
 //   VerifyCheckpoint         move-only owner of `state_`, `token_ids_`, `input_desc_bytes_`,
 //                            and `input_payload_`; borrows nothing. Borrow accessors return
 //                            spans into owned storage, valid until the next mutating call.
+//   VerifyCheckpointSlot     move-only validated active checkpoint slot owning a non-empty
+//                            `VerifyCheckpoint` (`bounds()` and `state()` valid by make());
+//                            borrow accessors are `&`-qualified and deleted on `const&&`.
+//   VerifyCheckpointPool     move-only owner of active `VerifyCheckpointSlot` entries (limit
+//                            <= 64) and retired `VerifyCheckpoint` reuse buffers (depth <= 2);
+//                            `active_slots()` and `find_restore()` borrow `*this`.
 //   VerifyWindowTracker      move-only owner of `inplace_`, `checkpoints_`, and `pool_`;
 //                            borrows nothing. `find_restore_checkpoint()` and `inplace_window()`
 //                            return borrows into owned storage, valid until the next mutating call.
 //
-// Threading: `VerifyCheckpoint` and `VerifyWindowTracker` are *not thread-affine;
-// serialise calls*: each may move to another thread, and its owner serialises
-// every call on it.
+// Threading: `VerifyCheckpoint`, `VerifyCheckpointSlot`, `VerifyCheckpointPool`, and
+// `VerifyWindowTracker` are *not thread-affine; serialise calls*: each may move to
+// another thread, and its owner serialises every call on it.
 //
 // Nothing here depends on llama.cpp.
 
@@ -251,6 +259,235 @@ static_assert(!std::is_copy_assignable_v<VerifyCheckpoint>);
 static_assert(std::is_nothrow_move_constructible_v<VerifyCheckpoint>);
 static_assert(std::is_nothrow_move_assignable_v<VerifyCheckpoint>);
 static_assert(std::is_nothrow_destructible_v<VerifyCheckpoint>);
+
+/// Named capacity bounds for `VerifyCheckpointPoolLimits::make`.
+struct VerifyCheckpointPoolConfig {
+    std::size_t max_active = 64;
+    std::size_t max_pool_depth = 2;
+
+    friend constexpr bool operator==(const VerifyCheckpointPoolConfig&,
+                                     const VerifyCheckpointPoolConfig&) = default;
+};
+
+static_assert(std::is_trivially_copyable_v<VerifyCheckpointPoolConfig>);
+
+/// Validated active retention (`[1, 64]`) and reuse-pool depth (`<= 2`) bounds.
+class VerifyCheckpointPoolLimits {
+public:
+    static constexpr std::size_t kMaxActiveCheckpoints = 64;
+    static constexpr std::size_t kMaxPoolDepth = 2;
+
+    [[nodiscard]] static constexpr VerifyCheckpointPoolLimits standard() noexcept {
+        return VerifyCheckpointPoolLimits{kMaxActiveCheckpoints, kMaxPoolDepth};
+    }
+
+    [[nodiscard]] static constexpr std::expected<VerifyCheckpointPoolLimits, VerifyWindowError>
+    make(VerifyCheckpointPoolConfig config) noexcept {
+        if (config.max_active == 0U || config.max_active > kMaxActiveCheckpoints ||
+            config.max_pool_depth > kMaxPoolDepth) {
+            return std::unexpected(VerifyWindowError::DepthExceeded);
+        }
+        return VerifyCheckpointPoolLimits{config.max_active, config.max_pool_depth};
+    }
+
+    [[nodiscard]] constexpr std::size_t max_active() const noexcept { return max_active_; }
+    [[nodiscard]] constexpr std::size_t max_pool_depth() const noexcept { return max_pool_depth_; }
+
+    friend constexpr bool operator==(VerifyCheckpointPoolLimits,
+                                     VerifyCheckpointPoolLimits) = default;
+
+private:
+    // NOLINTNEXTLINE(bugprone-easily-swappable-parameters): private constructor called only by standard()/make()
+    constexpr VerifyCheckpointPoolLimits(std::size_t max_active,
+                                         std::size_t max_pool_depth) noexcept
+        : max_active_{max_active}, max_pool_depth_{max_pool_depth} {}
+
+    std::size_t max_active_;
+    std::size_t max_pool_depth_;
+};
+
+static_assert(!std::is_default_constructible_v<VerifyCheckpointPoolLimits>);
+static_assert(!std::is_constructible_v<VerifyCheckpointPoolLimits, VerifyCheckpointPoolConfig>);
+static_assert(!std::is_constructible_v<VerifyCheckpointPoolLimits, std::size_t, std::size_t>);
+static_assert(std::is_trivially_copyable_v<VerifyCheckpointPoolLimits>);
+
+/// Move-only validated active checkpoint slot holding non-empty window bounds and
+/// snapshot state. Borrow accessors are `&`-qualified and deleted on `const&&`.
+class VerifyCheckpointSlot {
+public:
+    static constexpr std::size_t kMaxStateOffset = 1;
+
+    /// Validates `checkpoint` (`valid()`, non-empty `bounds()`, non-empty `state()`, and
+    /// `state_offset()` strictly inside the window and `<= 1`).
+    [[nodiscard]] static std::expected<VerifyCheckpointSlot, VerifyWindowError>
+    make(VerifyCheckpoint checkpoint) noexcept;
+
+    /// Builds and validates a slot directly from bounds, tokens, state, offset, and activation.
+    [[nodiscard]] static std::expected<VerifyCheckpointSlot, VerifyWindowError>
+    make_from_parts(VerifyWindowBounds bounds, std::span<const Token> token_ids,
+                    std::span<const std::byte> state, std::size_t state_offset = 0,
+                    VerifyActivationInput activation = {});
+
+    VerifyCheckpointSlot(const VerifyCheckpointSlot&) = delete;
+    VerifyCheckpointSlot& operator=(const VerifyCheckpointSlot&) = delete;
+    VerifyCheckpointSlot(VerifyCheckpointSlot&& other) noexcept;
+    VerifyCheckpointSlot& operator=(VerifyCheckpointSlot&& other) noexcept;
+    ~VerifyCheckpointSlot() = default;
+
+    [[nodiscard]] bool valid() const noexcept { return checkpoint_.valid() && bounds_.has_value(); }
+    [[nodiscard]] std::optional<VerifyWindowBounds> bounds() const noexcept { return bounds_; }
+    [[nodiscard]] std::size_t state_offset() const noexcept { return checkpoint_.state_offset(); }
+    [[nodiscard]] std::size_t state_capacity() const noexcept {
+        return checkpoint_.state_capacity();
+    }
+    [[nodiscard]] bool has_activation_input() const noexcept {
+        return checkpoint_.has_activation_input();
+    }
+
+    /// View into `checkpoint_`.
+    [[nodiscard]] const VerifyCheckpoint& checkpoint() const& noexcept { return checkpoint_; }
+    [[nodiscard]] const VerifyCheckpoint& checkpoint() const&& SKIPPY_DELETE(
+        "a temporary checkpoint slot cannot hand out a reference to its checkpoint; name the slot "
+        "first");
+
+    /// View into `checkpoint_.state()`.
+    [[nodiscard]] std::span<const std::byte> state() const& noexcept { return checkpoint_.state(); }
+    [[nodiscard]] std::span<const std::byte> state() const&& SKIPPY_DELETE(
+        "a temporary checkpoint slot cannot hand out the state it borrows; name the slot first");
+
+    /// View into `checkpoint_.token_ids()`.
+    [[nodiscard]] std::span<const Token> token_ids() const& noexcept {
+        return checkpoint_.token_ids();
+    }
+    [[nodiscard]] std::span<const Token> token_ids() const&& SKIPPY_DELETE(
+        "a temporary checkpoint slot cannot hand out the token ids it borrows; name the slot "
+        "first");
+
+    /// View into `checkpoint_.input_desc_bytes()`.
+    [[nodiscard]] std::span<const std::byte> input_desc_bytes() const& noexcept {
+        return checkpoint_.input_desc_bytes();
+    }
+    [[nodiscard]] std::span<const std::byte> input_desc_bytes() const&& SKIPPY_DELETE(
+        "a temporary checkpoint slot cannot hand out the activation descriptor it borrows; name "
+        "the slot first");
+
+    /// View into `checkpoint_.input_payload()`.
+    [[nodiscard]] std::span<const std::byte> input_payload() const& noexcept {
+        return checkpoint_.input_payload();
+    }
+    [[nodiscard]] std::span<const std::byte> input_payload() const&& SKIPPY_DELETE(
+        "a temporary checkpoint slot cannot hand out the activation payload it borrows; name the "
+        "slot first");
+
+    /// Returns accepted replay tokens after `token_start + state_offset` up to `target`.
+    [[nodiscard]] std::expected<std::span<const Token>, VerifyWindowError>
+    replay_tokens(SessionPosition target) const& noexcept {
+        return checkpoint_.replay_tokens(target);
+    }
+    [[nodiscard]] std::expected<std::span<const Token>, VerifyWindowError>
+    replay_tokens(SessionPosition target) const&& SKIPPY_DELETE(
+        "a temporary checkpoint slot cannot hand out replay tokens it borrows; name the slot "
+        "first");
+
+    /// Moves out the underlying `VerifyCheckpoint` for recycling, leaving this slot invalid.
+    [[nodiscard]] VerifyCheckpoint release() noexcept;
+
+private:
+    VerifyCheckpointSlot(VerifyWindowBounds bounds, VerifyCheckpoint checkpoint) noexcept
+        : bounds_{bounds}, checkpoint_{std::move(checkpoint)} {}
+
+    std::optional<VerifyWindowBounds> bounds_;
+    VerifyCheckpoint checkpoint_;
+};
+
+static_assert(!std::is_default_constructible_v<VerifyCheckpointSlot>);
+static_assert(!std::is_constructible_v<VerifyCheckpointSlot, VerifyCheckpoint>);
+static_assert(!std::is_copy_constructible_v<VerifyCheckpointSlot>);
+static_assert(!std::is_copy_assignable_v<VerifyCheckpointSlot>);
+static_assert(std::is_nothrow_move_constructible_v<VerifyCheckpointSlot>);
+static_assert(std::is_nothrow_move_assignable_v<VerifyCheckpointSlot>);
+static_assert(std::is_nothrow_destructible_v<VerifyCheckpointSlot>);
+
+/// Removes the first valid checkpoint in `checkpoints` matching `bounds` exactly and returns it
+/// for buffer reuse, preserving the relative order of remaining entries.
+[[nodiscard]] std::expected<VerifyCheckpointSlot, VerifyWindowError>
+retire_verify_checkpoint_exact(std::vector<VerifyCheckpointSlot>& checkpoints,
+                               VerifyWindowBounds bounds) noexcept;
+
+/// Removes the first valid checkpoint in `checkpoints` matching `bounds` exactly and returns it
+/// for buffer reuse, preserving the relative order of remaining entries.
+[[nodiscard]] std::expected<VerifyCheckpoint, VerifyWindowError>
+retire_verify_checkpoint_exact(std::vector<VerifyCheckpoint>& checkpoints,
+                               VerifyWindowBounds bounds) noexcept;
+
+/// Move-only manager of active verify checkpoints (up to 64) and retired reusable checkpoint
+/// buffers (up to depth 2).
+class VerifyCheckpointPool {
+public:
+    static constexpr std::size_t kMaxActiveCheckpoints =
+        VerifyCheckpointPoolLimits::kMaxActiveCheckpoints;
+    static constexpr std::size_t kMaxPoolDepth = VerifyCheckpointPoolLimits::kMaxPoolDepth;
+
+    VerifyCheckpointPool() noexcept = default;
+    explicit VerifyCheckpointPool(VerifyCheckpointPoolLimits limits) noexcept : limits_{limits} {}
+    VerifyCheckpointPool(const VerifyCheckpointPool&) = delete;
+    VerifyCheckpointPool& operator=(const VerifyCheckpointPool&) = delete;
+    VerifyCheckpointPool(VerifyCheckpointPool&& other) noexcept;
+    VerifyCheckpointPool& operator=(VerifyCheckpointPool&& other) noexcept;
+    ~VerifyCheckpointPool() = default;
+
+    /// Takes a recycled checkpoint buffer from the reuse pool, or an empty one if none remain.
+    [[nodiscard]] VerifyCheckpoint acquire() noexcept;
+
+    /// Resets `checkpoint` and retains it in the reuse pool while `pooled_count() <
+    /// pool_depth_limit()`.
+    void recycle(VerifyCheckpoint checkpoint) noexcept;
+
+    /// Pushes a validated slot into active retention while `active_count() < active_limit()`.
+    /// On rejection (`EmptyWindow` or `DepthExceeded`), recycles any valid buffer.
+    [[nodiscard]] std::expected<void, VerifyWindowError> push(VerifyCheckpointSlot slot);
+
+    /// Retires the active checkpoint matching `bounds` exactly and recycles its buffer.
+    [[nodiscard]] std::expected<void, VerifyWindowError>
+    retire_exact(VerifyWindowBounds bounds) noexcept;
+
+    /// Searches active slots newest-first for one covering `target` in
+    /// `[token_start + state_offset, token_end)`.
+    [[nodiscard]] std::optional<std::reference_wrapper<const VerifyCheckpointSlot>>
+    find_restore(SessionPosition target) const& noexcept;
+    [[nodiscard]] std::optional<std::reference_wrapper<const VerifyCheckpointSlot>>
+    find_restore(SessionPosition target) const&& SKIPPY_DELETE(
+        "a temporary checkpoint pool cannot hand out a slot reference it borrows; name the pool "
+        "first");
+
+    /// View into `active_`.
+    [[nodiscard]] std::span<const VerifyCheckpointSlot> active_slots() const& noexcept {
+        return active_;
+    }
+    [[nodiscard]] std::span<const VerifyCheckpointSlot> active_slots() const&& SKIPPY_DELETE(
+        "a temporary checkpoint pool cannot hand out active slots it borrows; name the pool first");
+
+    /// Clears all active slots, recycling up to `pool_depth_limit()` buffers into the reuse pool.
+    void clear() noexcept;
+
+    [[nodiscard]] std::size_t active_count() const noexcept { return active_.size(); }
+    [[nodiscard]] std::size_t pooled_count() const noexcept { return pooled_count_; }
+    [[nodiscard]] std::size_t active_limit() const noexcept { return limits_.max_active(); }
+    [[nodiscard]] std::size_t pool_depth_limit() const noexcept { return limits_.max_pool_depth(); }
+
+private:
+    VerifyCheckpointPoolLimits limits_{VerifyCheckpointPoolLimits::standard()};
+    std::vector<VerifyCheckpointSlot> active_;
+    std::array<VerifyCheckpoint, kMaxPoolDepth> pool_;
+    std::size_t pooled_count_ = 0;
+};
+
+static_assert(std::is_nothrow_default_constructible_v<VerifyCheckpointPool>);
+static_assert(!std::is_copy_constructible_v<VerifyCheckpointPool>);
+static_assert(!std::is_copy_assignable_v<VerifyCheckpointPool>);
+static_assert(std::is_nothrow_move_constructible_v<VerifyCheckpointPool>);
+static_assert(std::is_nothrow_move_assignable_v<VerifyCheckpointPool>);
+static_assert(std::is_nothrow_destructible_v<VerifyCheckpointPool>);
 
 /// Move-only tracker for speculative verify-window checkpoints, in-place rollback
 /// windows, and pooled reusable checkpoint buffers.

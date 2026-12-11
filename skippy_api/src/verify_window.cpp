@@ -119,6 +119,172 @@ VerifyCheckpoint::replay_tokens(SessionPosition target) const& noexcept {
     return std::span<const Token>{token_ids_}.subspan(state_offset_, accepted_count);
 }
 
+VerifyCheckpointSlot::VerifyCheckpointSlot(VerifyCheckpointSlot&& other) noexcept
+    : bounds_(std::exchange(other.bounds_, std::nullopt)),
+      checkpoint_(std::move(other.checkpoint_)) {}
+
+VerifyCheckpointSlot& VerifyCheckpointSlot::operator=(VerifyCheckpointSlot&& other) noexcept {
+    if (this == &other) return *this;
+    bounds_ = std::exchange(other.bounds_, std::nullopt);
+    checkpoint_ = std::move(other.checkpoint_);
+    return *this;
+}
+
+std::expected<VerifyCheckpointSlot, VerifyWindowError>
+VerifyCheckpointSlot::make(VerifyCheckpoint checkpoint) noexcept {
+    const std::optional<VerifyWindowBounds> bounds = checkpoint.bounds();
+    if (!checkpoint.valid() || !bounds.has_value()) {
+        return std::unexpected(VerifyWindowError::EmptyWindow);
+    }
+    if (checkpoint.state().empty()) {
+        return std::unexpected(VerifyWindowError::MissingSnapshot);
+    }
+    if (checkpoint.state_offset() > kMaxStateOffset ||
+        checkpoint.state_offset() >= bounds->token_count()) {
+        return std::unexpected(VerifyWindowError::RollbackPastStart);
+    }
+    return VerifyCheckpointSlot{*bounds, std::move(checkpoint)};
+}
+
+std::expected<VerifyCheckpointSlot, VerifyWindowError>
+VerifyCheckpointSlot::make_from_parts(VerifyWindowBounds bounds, std::span<const Token> token_ids,
+                                      std::span<const std::byte> state, std::size_t state_offset,
+                                      VerifyActivationInput activation) {
+    if (state.empty()) {
+        return std::unexpected(VerifyWindowError::MissingSnapshot);
+    }
+    if (state_offset > kMaxStateOffset || state_offset >= bounds.token_count()) {
+        return std::unexpected(VerifyWindowError::RollbackPastStart);
+    }
+    VerifyCheckpoint checkpoint;
+    checkpoint.record_inputs(bounds, token_ids, activation);
+    if (const auto offset_ok = checkpoint.set_state_offset(state_offset); !offset_ok.has_value()) {
+        return std::unexpected(offset_ok.error());
+    }
+    checkpoint.assign_state(state);
+    return VerifyCheckpointSlot{bounds, std::move(checkpoint)};
+}
+
+VerifyCheckpoint VerifyCheckpointSlot::release() noexcept {
+    bounds_.reset();
+    return std::move(checkpoint_);
+}
+
+std::expected<VerifyCheckpointSlot, VerifyWindowError>
+retire_verify_checkpoint_exact(std::vector<VerifyCheckpointSlot>& checkpoints,
+                               VerifyWindowBounds bounds) noexcept {
+    const auto it =
+        std::ranges::find_if(checkpoints, [bounds](const VerifyCheckpointSlot& slot) noexcept {
+            return slot.valid() && slot.bounds() == bounds;
+        });
+    if (it == checkpoints.end()) {
+        return std::unexpected(VerifyWindowError::CheckpointNotFound);
+    }
+    VerifyCheckpointSlot retired = std::move(*it);
+    checkpoints.erase(it);
+    return retired;
+}
+
+std::expected<VerifyCheckpoint, VerifyWindowError>
+retire_verify_checkpoint_exact(std::vector<VerifyCheckpoint>& checkpoints,
+                               VerifyWindowBounds bounds) noexcept {
+    const auto it =
+        std::ranges::find_if(checkpoints, [bounds](const VerifyCheckpoint& checkpoint) noexcept {
+            return checkpoint.valid() && checkpoint.bounds() == bounds;
+        });
+    if (it == checkpoints.end()) {
+        return std::unexpected(VerifyWindowError::CheckpointNotFound);
+    }
+    VerifyCheckpoint retired = std::move(*it);
+    checkpoints.erase(it);
+    return retired;
+}
+
+VerifyCheckpointPool::VerifyCheckpointPool(VerifyCheckpointPool&& other) noexcept
+    : limits_(std::exchange(other.limits_, VerifyCheckpointPoolLimits::standard())),
+      active_(std::exchange(other.active_, {})), pool_(std::move(other.pool_)),
+      pooled_count_(std::exchange(other.pooled_count_, 0U)) {}
+
+VerifyCheckpointPool& VerifyCheckpointPool::operator=(VerifyCheckpointPool&& other) noexcept {
+    if (this == &other) return *this;
+    limits_ = std::exchange(other.limits_, VerifyCheckpointPoolLimits::standard());
+    active_ = std::exchange(other.active_, {});
+    pool_ = std::move(other.pool_);
+    pooled_count_ = std::exchange(other.pooled_count_, 0U);
+    return *this;
+}
+
+VerifyCheckpoint VerifyCheckpointPool::acquire() noexcept {
+    if (pooled_count_ == 0U) {
+        return VerifyCheckpoint{};
+    }
+    --pooled_count_;
+    return std::move(pool_[pooled_count_]);
+}
+
+void VerifyCheckpointPool::recycle(VerifyCheckpoint checkpoint) noexcept {
+    checkpoint.reset_for_reuse();
+    if (pooled_count_ >= limits_.max_pool_depth()) {
+        return;
+    }
+    pool_[pooled_count_] = std::move(checkpoint);
+    ++pooled_count_;
+}
+
+std::expected<void, VerifyWindowError> VerifyCheckpointPool::push(VerifyCheckpointSlot slot) {
+    if (!slot.valid()) {
+        recycle(slot.release());
+        return std::unexpected(VerifyWindowError::EmptyWindow);
+    }
+    if (active_.size() >= limits_.max_active()) {
+        recycle(slot.release());
+        return std::unexpected(VerifyWindowError::DepthExceeded);
+    }
+    active_.push_back(std::move(slot));
+    return {};
+}
+
+std::expected<void, VerifyWindowError>
+VerifyCheckpointPool::retire_exact(VerifyWindowBounds bounds) noexcept {
+    auto retired = retire_verify_checkpoint_exact(active_, bounds);
+    if (!retired.has_value()) {
+        return std::unexpected(retired.error());
+    }
+    recycle(retired->release());
+    return {};
+}
+
+std::optional<std::reference_wrapper<const VerifyCheckpointSlot>>
+VerifyCheckpointPool::find_restore(SessionPosition target) const& noexcept {
+    const auto it = std::ranges::find_if(
+        active_.rbegin(), active_.rend(), [target](const VerifyCheckpointSlot& slot) noexcept {
+            if (!slot.valid()) return false;
+            const std::optional<VerifyWindowBounds> bounds = slot.bounds();
+            if (!bounds.has_value()) return false;
+            const std::size_t state_start = bounds->token_start().as_size() + slot.state_offset();
+            const std::size_t target_pos = target.as_size();
+            return target_pos >= state_start && target_pos < bounds->token_end().as_size();
+        });
+    if (it == active_.rend()) {
+        return std::nullopt;
+    }
+    return std::cref(*it);
+}
+
+void VerifyCheckpointPool::clear() noexcept {
+    const std::size_t max_depth = limits_.max_pool_depth();
+    std::ranges::for_each(active_, [&pool = pool_, &pooled_count = pooled_count_,
+                                    max_depth](VerifyCheckpointSlot& slot) noexcept {
+        VerifyCheckpoint released = slot.release();
+        released.reset_for_reuse();
+        if (pooled_count < max_depth) {
+            pool[pooled_count] = std::move(released);
+            ++pooled_count;
+        }
+    });
+    active_.clear();
+}
+
 VerifyWindowTracker::VerifyWindowTracker(VerifyWindowTracker&& other) noexcept
     : inplace_(std::move(other.inplace_)), checkpoints_(std::exchange(other.checkpoints_, {})),
       pool_(std::move(other.pool_)), pooled_count_(std::exchange(other.pooled_count_, 0U)),
@@ -313,14 +479,8 @@ VerifyWindowTracker::retire_exact(VerifyWindowBounds bounds,
         ++counters_.in_place;
         return {};
     }
-    const auto it =
-        std::ranges::find_if(checkpoints_, [bounds](const VerifyCheckpoint& checkpoint) noexcept {
-            return checkpoint.valid() && checkpoint.bounds() == bounds;
-        });
-    if (it != checkpoints_.end()) {
-        VerifyCheckpoint retired = std::move(*it);
-        checkpoints_.erase(it);
-        recycle_checkpoint(std::move(retired));
+    if (auto retired = retire_verify_checkpoint_exact(checkpoints_, bounds); retired.has_value()) {
+        recycle_checkpoint(std::move(*retired));
         return {};
     }
     if (eligibility.allows_in_place(bounds.token_count())) {
