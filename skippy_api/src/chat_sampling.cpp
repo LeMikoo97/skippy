@@ -1,6 +1,7 @@
 #include "chat_sampling.h"
 
 #include <algorithm>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <expected>
@@ -78,6 +79,16 @@ validate_policy_inputs(const SamplingPolicy& policy) {
     if (!std::ranges::all_of(*resolved_samplers, is_valid_sampler_kind)) {
         return std::unexpected(ChatSamplingError::UnknownSamplerKind);
     }
+    if (policy.flags.enabled && !is_greedy_equivalent(policy)) {
+        const float effective_repeat = policy.repeat_penalty == 0.0F ? 1.0F : policy.repeat_penalty;
+        if (!std::isfinite(effective_repeat) || effective_repeat <= 0.0F ||
+            !std::isfinite(1.0F / effective_repeat)) {
+            return std::unexpected(ChatSamplingError::InvalidPenaltyValue);
+        }
+        if (!std::isfinite(policy.frequency_penalty) || !std::isfinite(policy.presence_penalty)) {
+            return std::unexpected(ChatSamplingError::InvalidPenaltyValue);
+        }
+    }
     return ValidatedPolicyInputs{
         .mirostat = *mirostat,
         .effective_samplers = *resolved_samplers,
@@ -94,6 +105,9 @@ struct ChatMetadataValidationInputs {
 validate_chat_metadata(const ChatSamplingMetadataSpec& metadata,
                        ChatMetadataValidationInputs inputs) {
     const bool has_grammar = !metadata.grammar.empty();
+    if (has_grammar && metadata.grammar_root.empty()) {
+        return std::unexpected(ChatSamplingError::EmptyGrammarRoot);
+    }
     if (has_grammar && inputs.effective_ignore_eos) {
         return std::unexpected(ChatSamplingError::GrammarWithIgnoreEos);
     }

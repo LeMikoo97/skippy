@@ -57,6 +57,8 @@ enum class ChatSamplingError : std::uint8_t {
     TooManyDryBreakers,
     DryBreakerTooLong,
     EmptyChatMetadata,
+    EmptyGrammarRoot,
+    InvalidPenaltyValue,
 };
 
 enum class BackendSamplerStatus : std::uint8_t {
@@ -147,7 +149,9 @@ struct GrammarTriggerSpec {
 
 struct ChatSamplingMetadataSpec {
     std::string grammar;
+    std::string grammar_root{"root"};
     bool grammar_lazy = false;
+    bool prefill_grammar = true;
     std::string generation_prompt;
     std::vector<GrammarTriggerSpec> triggers;
     bool supports_thinking = false;
@@ -191,6 +195,9 @@ struct NormalizedSamplingSpec {
     bool has_reasoning_budget = false;
     bool grammar_lazy = false;
 };
+
+static_assert(std::is_nothrow_move_constructible_v<NormalizedSamplingSpec>);
+static_assert(std::is_nothrow_move_assignable_v<NormalizedSamplingSpec>);
 
 /// Validates and normalizes a plain `SamplingPolicy` (no chat metadata).
 [[nodiscard]] std::expected<NormalizedSamplingSpec, ChatSamplingError>
@@ -247,6 +254,7 @@ public:
     }
 
     constexpr void begin_verifying() noexcept { verifying_ = true; }
+    constexpr void clear_verifying() noexcept { verifying_ = false; }
     constexpr void mark_row_valid() noexcept { row_invalid_ = false; }
     constexpr void mark_row_invalid() noexcept { row_invalid_ = true; }
 
@@ -256,6 +264,11 @@ public:
 
     [[nodiscard]] constexpr bool can_reset_reusable(bool detach_on_reset) const noexcept {
         return !detach_on_reset && status_ != BackendSamplerStatus::Retired;
+    }
+
+    constexpr void reset_for_new_turn() noexcept {
+        verifying_ = false;
+        row_invalid_ = false;
     }
 
     constexpr void reset_for_new_session() noexcept {

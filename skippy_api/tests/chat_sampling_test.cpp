@@ -257,13 +257,42 @@ TEST(ChatSamplingTest, RejectsInvalidPoliciesAndMetadataCombinations) {
                   std::unexpected(ChatSamplingError::DryBreakerTooLong));
     }
 
-    // Unknown grammar trigger kind in metadata
+    // Unknown grammar trigger kind in metadata & empty grammar root
     {
         ChatSamplingMetadataSpec meta{};
         meta.triggers.push_back(GrammarTriggerSpec{
             .kind = static_cast<GrammarTriggerKind>(42), .value = "x", .token = Token{-1}});
         EXPECT_EQ(skippy::validate_chat_sampling_plan(base, meta, true),
                   std::unexpected(ChatSamplingError::UnknownGrammarTriggerKind));
+
+        ChatSamplingMetadataSpec empty_root{};
+        empty_root.grammar = R"(root ::= "a")";
+        empty_root.grammar_root.clear();
+        EXPECT_EQ(skippy::validate_chat_sampling_plan(base, empty_root, true),
+                  std::unexpected(ChatSamplingError::EmptyGrammarRoot));
+    }
+
+    // Invalid non-finite or non-positive penalties
+    {
+        SamplingPolicy p = base;
+        p.temperature = 0.8F;
+        p.repeat_penalty = -1.0F;
+        EXPECT_EQ(skippy::validate_sampling_plan(p),
+                  std::unexpected(ChatSamplingError::InvalidPenaltyValue));
+
+        p.repeat_penalty = std::numeric_limits<float>::infinity();
+        EXPECT_EQ(skippy::validate_sampling_plan(p),
+                  std::unexpected(ChatSamplingError::InvalidPenaltyValue));
+
+        p.repeat_penalty = 1.0F;
+        p.frequency_penalty = std::numeric_limits<float>::quiet_NaN();
+        EXPECT_EQ(skippy::validate_sampling_plan(p),
+                  std::unexpected(ChatSamplingError::InvalidPenaltyValue));
+
+        p.frequency_penalty = 0.0F;
+        p.presence_penalty = -std::numeric_limits<float>::infinity();
+        EXPECT_EQ(skippy::validate_sampling_plan(p),
+                  std::unexpected(ChatSamplingError::InvalidPenaltyValue));
     }
 }
 
@@ -333,11 +362,23 @@ TEST(ChatSamplingTest, BackendSamplerStateEnforcesOneShotRetirementAndRowValidit
     EXPECT_TRUE(state.can_attach(eligible));
     EXPECT_TRUE(state.can_reset_reusable(false));
 
-    // Verifying blocks attachment even while Detached
+    // Verifying blocks attachment even while Detached; clear_verifying and reset_for_new_turn
+    // restore eligibility while preserving Attached/Retired status.
     state.begin_verifying();
     EXPECT_FALSE(state.can_attach(eligible));
     state.mark_attached();
     EXPECT_EQ(state.status(), BackendSamplerStatus::Detached);
+    state.clear_verifying();
+    EXPECT_FALSE(state.verifying());
+    EXPECT_TRUE(state.can_attach(eligible));
+
+    state.mark_attached();
+    state.begin_verifying();
+    state.mark_row_invalid();
+    state.reset_for_new_turn();
+    EXPECT_EQ(state.status(), BackendSamplerStatus::Attached);
+    EXPECT_FALSE(state.verifying());
+    EXPECT_FALSE(state.row_invalid());
 
     state.record_reuse_hit();
     state.record_rebuild();
