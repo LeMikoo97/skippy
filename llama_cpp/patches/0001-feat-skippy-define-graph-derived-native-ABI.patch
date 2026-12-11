@@ -1,34 +1,28 @@
-From f48e3ba5b7d510eb23e358317ee90e4d66b0448a Mon Sep 17 00:00:00 2001
+From 92f0edc8b4deb49fef76a42fbdda73362fb8f229 Mon Sep 17 00:00:00 2001
 From: James Dumay <james@generalinference.xyz>
 Date: Tue, 13 Oct 2026 22:06:42 +1100
 Subject: [PATCH] feat(skippy): define graph-derived native ABI
 
 ---
- include/llama-stage-plan.h            | 277 ++++++++++++++++++
- include/llama-state.h                 | 222 +++++++++++++++
- include/llama.h                       | 124 ++++++++
- include/skippy.h                      |  23 ++
- include/skippy/activation.h           |  66 +++++
- include/skippy/common.h               | 143 ++++++++++
- include/skippy/execution.h            | 264 +++++++++++++++++
- include/skippy/model_source.h         |  84 ++++++
- include/skippy/runtime.h              | 393 ++++++++++++++++++++++++++
- include/skippy/sampling.h             |  76 +++++
- include/skippy/speculative_decoding.h |  30 ++
- include/skippy/state.h                | 113 ++++++++
- include/skippy/tokenization.h         |  54 ++++
- 13 files changed, 1869 insertions(+)
+ include/llama-stage-plan.h    | 277 +++++++++++++++++++++++++
+ include/llama-stage.h         |  99 +++++++++++++++++++++++++++
+ include/llama-state.h         | 242 ++++++++++++++++++++++
+ include/llama.h               | 124 +++++++++++
+ include/skippy.h              |  19 ++
+ include/skippy/activation.h   |  66 ++++++
+ include/skippy/common.h       | 143 +++++++++++++
+ include/skippy/model_source.h |  84 ++++++++
+ include/skippy/runtime.h      | 377 ++++++++++++++++++++++++++++++++++
+ include/skippy/tokenization.h |  54 +++++
+ 10 files changed, 1478 insertions(+)
  create mode 100644 include/llama-stage-plan.h
+ create mode 100644 include/llama-stage.h
  create mode 100644 include/llama-state.h
  create mode 100644 include/skippy.h
  create mode 100644 include/skippy/activation.h
  create mode 100644 include/skippy/common.h
- create mode 100644 include/skippy/execution.h
  create mode 100644 include/skippy/model_source.h
  create mode 100644 include/skippy/runtime.h
- create mode 100644 include/skippy/sampling.h
- create mode 100644 include/skippy/speculative_decoding.h
- create mode 100644 include/skippy/state.h
  create mode 100644 include/skippy/tokenization.h
 
 diff --git a/include/llama-stage-plan.h b/include/llama-stage-plan.h
@@ -314,12 +308,117 @@ index 0000000000000000000000000000000000000000..9e9396d9caf8bbb340f9adfb20b8d0d0
 +#endif
 +
 +#endif // LLAMA_STAGE_PLAN_H
+diff --git a/include/llama-stage.h b/include/llama-stage.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..c4b0d800e7308a3afa9c4cb165ad2ba84d8c96bc
+--- /dev/null
++++ b/include/llama-stage.h
+@@ -0,0 +1,99 @@
++#ifndef LLAMA_STAGE_H
++#define LLAMA_STAGE_H
++
++#include "llama.h"
++
++#include <stdbool.h>
++#include <stddef.h>
++#include <stdint.h>
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++#define LLAMA_ACTIVATION_FRAME_VERSION 2
++#define LLAMA_ACTIVATION_BOUNDARY_DESC_VERSION 2
++#define LLAMA_ACTIVATION_IDENTITY_BYTES 32
++#define LLAMA_ACTIVATION_MAX_DIMS 4
++#define LLAMA_ACTIVATION_MAX_PARTS 16
++
++#define LLAMA_ACTIVATION_PART_OPTIONAL (UINT32_C(1) << 0)
++
++struct llama_activation_part_desc {
++    uint8_t identity[LLAMA_ACTIVATION_IDENTITY_BYTES];
++    uint32_t ggml_type;
++    uint32_t rank;
++    int32_t token_axis;
++    uint32_t flags;
++    int64_t dimensions[LLAMA_ACTIVATION_MAX_DIMS];
++    uint64_t byte_strides[LLAMA_ACTIVATION_MAX_DIMS];
++    uint64_t payload_offset;
++    uint64_t payload_bytes;
++};
++
++struct llama_activation_boundary_desc {
++    uint32_t version;
++    uint32_t part_count;
++    uint8_t frontier_identity[LLAMA_ACTIVATION_IDENTITY_BYTES];
++    struct llama_activation_part_desc parts[LLAMA_ACTIVATION_MAX_PARTS];
++};
++
++struct llama_activation_frame_desc {
++    uint32_t version;
++    int32_t producer_stage_index;
++    int32_t layer_start;
++    int32_t layer_end;
++    uint32_t token_count;
++    uint32_t sequence_count;
++    uint32_t part_count;
++    uint32_t reserved;
++    uint64_t payload_bytes;
++    uint8_t frontier_identity[LLAMA_ACTIVATION_IDENTITY_BYTES];
++    struct llama_activation_part_desc parts[LLAMA_ACTIVATION_MAX_PARTS];
++};
++
++LLAMA_API int32_t llama_decode_stage(
++        struct llama_context * ctx,
++        struct llama_batch batch,
++        const struct llama_activation_frame_desc * input_frame,
++        const void * input_payload,
++        const llama_token * mtp_tokens,
++        size_t n_mtp_tokens,
++        const float * mtp_embeddings,
++        uint32_t mtp_n_embd,
++        llama_pos mtp_pos_start,
++        int32_t glm_dsa_phase_hint);
++
++LLAMA_API size_t llama_context_activation_export_count(
++        const struct llama_context * ctx);
++
++LLAMA_API bool llama_context_activation_export_at(
++        const struct llama_context * ctx,
++        size_t index,
++        struct llama_activation_part_desc * out_part,
++        const struct ggml_tensor ** out_tensor);
++
++LLAMA_API int32_t llama_model_n_pos_per_embd(
++        const struct llama_model * model);
++
++LLAMA_API void llama_context_set_external_mtp_capture(
++        struct llama_context * ctx,
++        bool enable);
++
++LLAMA_API bool llama_context_take_external_mtp_embeddings(
++        struct llama_context * ctx,
++        const float ** out_data,
++        size_t * out_floats);
++
++LLAMA_API void llama_context_set_mtp_context(
++        struct llama_context * ctx,
++        struct llama_context * mtp_ctx);
++
++LLAMA_API struct llama_context * llama_context_mtp_context(
++        const struct llama_context * ctx);
++
++#ifdef __cplusplus
++}
++#endif
++
++#endif // LLAMA_STAGE_H
 diff --git a/include/llama-state.h b/include/llama-state.h
 new file mode 100644
-index 0000000000000000000000000000000000000000..13321835bd86d827825a3f1350ed3d1efd3e83b3
+index 0000000000000000000000000000000000000000..383b79168736880826b620d84a8940518759cb6d
 --- /dev/null
 +++ b/include/llama-state.h
-@@ -0,0 +1,222 @@
+@@ -0,0 +1,242 @@
 +#ifndef LLAMA_STATE_H
 +#define LLAMA_STATE_H
 +
@@ -537,6 +636,26 @@ index 0000000000000000000000000000000000000000..13321835bd86d827825a3f1350ed3d1e
 +        char * err_buf,
 +        size_t err_cap);
 +
++/** @brief Returns whether the context's memory requires verify-window checkpoints or snapshots. */
++LLAMA_API bool llama_memory_needs_verify_checkpoint(
++        const struct llama_context * ctx);
++
++/** @brief Returns the maximum verify window length the context can roll back in place (0 if unsupported). */
++LLAMA_API uint32_t llama_verify_window_inplace_capacity(
++        const struct llama_context * ctx);
++
++/** @brief Serializes a recurrent sequence's state after rolling back `rollback_tokens` in place at `snapshot_pos`. */
++LLAMA_API enum llama_state_status llama_recurrent_seq_get_rolled_back_data(
++        struct llama_context * ctx,
++        llama_seq_id seq_id,
++        uint32_t rollback_tokens,
++        llama_pos snapshot_pos,
++        void * output,
++        size_t output_capacity,
++        size_t * out_bytes,
++        char * err_buf,
++        size_t err_cap);
++
 +#ifdef __cplusplus
 +}
 +#endif
@@ -679,10 +798,10 @@ index 9cc17a82b529098c8849f3f023f22818bf3d64eb..ff573065f727bc3ec5666e3893dc44c6
      //
 diff --git a/include/skippy.h b/include/skippy.h
 new file mode 100644
-index 0000000000000000000000000000000000000000..c414ca27359a335e808fb38ca6ac842d5948fe9d
+index 0000000000000000000000000000000000000000..b740fd0006a003dec6dc8aec51466dbf31c7ef45
 --- /dev/null
 +++ b/include/skippy.h
-@@ -0,0 +1,23 @@
+@@ -0,0 +1,19 @@
 +#ifndef SKIPPY_H
 +#define SKIPPY_H
 +
@@ -699,10 +818,6 @@ index 0000000000000000000000000000000000000000..c414ca27359a335e808fb38ca6ac842d
 +#include "skippy/runtime.h"
 +#include "skippy/model_source.h"
 +#include "skippy/activation.h"
-+#include "skippy/sampling.h"
-+#include "skippy/speculative_decoding.h"
-+#include "skippy/execution.h"
-+#include "skippy/state.h"
 +#include "skippy/tokenization.h"
 +
 +#endif // SKIPPY_H
@@ -927,276 +1042,6 @@ index 0000000000000000000000000000000000000000..c6294e7111ae2c25023fae4ccf19fdf2
 +#endif
 +
 +#endif // SKIPPY_COMMON_H
-diff --git a/include/skippy/execution.h b/include/skippy/execution.h
-new file mode 100644
-index 0000000000000000000000000000000000000000..7098677d8bf27a333c7438dc4895d1859fc8eab4
---- /dev/null
-+++ b/include/skippy/execution.h
-@@ -0,0 +1,264 @@
-+#ifndef SKIPPY_EXECUTION_H
-+#define SKIPPY_EXECUTION_H
-+
-+/**
-+ * @file skippy/execution.h
-+ * @brief Prefill, decode, verification, activation-frame, and batched execution.
-+ */
-+
-+#include "activation.h"
-+#include "runtime.h"
-+#include "sampling.h"
-+#include "speculative_decoding.h"
-+
-+#ifdef __cplusplus
-+extern "C" {
-+#endif
-+
-+/** @brief Prefills tokens and emits a raw activation payload for the next stage. */
-+LLAMA_API enum skippy_status skippy_prefill_chunk(
-+        struct skippy_session * session,
-+        const llama_token * token_ids,
-+        size_t token_count,
-+        const void * input_activations,
-+        size_t input_activation_bytes,
-+        void * output_activations,
-+        size_t output_activation_capacity,
-+        size_t * out_output_activation_bytes,
-+        struct skippy_error ** out_error);
-+
-+/** @brief Verifies a proposed token sequence and returns accepted output tokens. */
-+LLAMA_API enum skippy_status skippy_verify_tokens(
-+        struct skippy_session * session,
-+        const llama_token * token_ids,
-+        size_t token_count,
-+        llama_token * output_tokens,
-+        size_t output_token_capacity,
-+        size_t * out_token_count,
-+        struct skippy_error ** out_error);
-+
-+/** @brief Decodes and samples one token using raw activation buffers. */
-+LLAMA_API enum skippy_status skippy_decode_step_sampled(
-+        struct skippy_session * session,
-+        llama_token token_id,
-+        const struct skippy_sampling_config * sampling,
-+        const void * input_activation,
-+        size_t input_activation_bytes,
-+        void * output_activation,
-+        size_t output_activation_capacity,
-+        size_t * out_output_activation_bytes,
-+        llama_token * out_predicted_token,
-+        struct skippy_error ** out_error);
-+
-+/** @brief Decodes one token and returns a native MTP draft proposal. */
-+LLAMA_API enum skippy_status skippy_decode_step_sampled_mtp(
-+        struct skippy_session * session,
-+        llama_token token_id,
-+        const struct skippy_sampling_config * sampling,
-+        llama_token * out_predicted_token,
-+        size_t max_draft_tokens,
-+        struct skippy_native_mtp_draft * out_mtp_draft,
-+        struct skippy_error ** out_error);
-+
-+/**
-+ * @brief Describes one variable-length request in a mixed scheduler iteration.
-+ *
-+ * `positions` contains `token_count * n_pos_per_embd` entries when supplied.
-+ * A null positions pointer derives contiguous positions from the session. The
-+ * activation frame, when required by a downstream stage, must describe exactly
-+ * `token_count` tokens. `sample_last` requests logits and sampling only for the
-+ * final token in this request.
-+ */
-+struct skippy_iteration_request {
-+        struct skippy_session * session;
-+        const llama_token * token_ids;
-+        size_t token_count;
-+        const llama_pos * positions;
-+        size_t position_count;
-+        const struct skippy_sampling_config * sampling;
-+        const struct skippy_activation_desc * input_desc;
-+        const void * input_payload;
-+        bool sample_last;
-+};
-+
-+/**
-+ * @brief Executes mixed prefill chunks and decode tokens in one model iteration.
-+ *
-+ * Requests may have different token counts. Activation outputs are request-major.
-+ * Sampled outputs are compact and explicitly map back to the request indexes
-+ * whose final rows requested logits. GLM-DSA inputs in one iteration must use
-+ * the same sideband width and stream count.
-+ */
-+LLAMA_API enum skippy_status skippy_iteration_batch_sampled(
-+        const struct skippy_iteration_request * requests,
-+        size_t request_count,
-+        struct skippy_activation_desc * output_descs,
-+        void * const * output_payloads,
-+        const size_t * output_payload_capacities,
-+        size_t * out_output_payload_bytes,
-+        size_t * out_sampled_request_indexes,
-+        llama_token * out_predicted_tokens,
-+        size_t sampled_output_capacity,
-+        size_t * out_sampled_output_count,
-+        struct skippy_error ** out_error);
-+
-+/**
-+ * @brief Samples one predicted token for each session in a request batch.
-+ * @deprecated Use `skippy_iteration_batch_sampled`; this legacy serving entrypoint
-+ * cannot express mixed prefill and decode work.
-+ */
-+LLAMA_API SKIPPY_DEPRECATED("use skippy_iteration_batch_sampled")
-+enum skippy_status skippy_decode_batch_sampled(
-+        struct skippy_session * const * sessions,
-+        const llama_token * token_ids,
-+        const struct skippy_sampling_config * const * sampling,
-+        size_t request_count,
-+        llama_token * out_predicted_tokens,
-+        size_t predicted_token_capacity,
-+        struct skippy_error ** out_error);
-+
-+/** @brief Prefills tokens using a described activation frame. */
-+LLAMA_API enum skippy_status skippy_prefill_chunk_frame(
-+        struct skippy_session * session,
-+        const llama_token * token_ids,
-+        size_t token_count,
-+        const struct skippy_activation_desc * input_desc,
-+        const void * input_payload,
-+        struct skippy_activation_desc * output_desc,
-+        void * output_payload,
-+        size_t output_payload_capacity,
-+        size_t * out_output_payload_bytes,
-+        struct skippy_error ** out_error);
-+
-+/** @brief Prefills an activation frame and samples the final-stage token. */
-+LLAMA_API enum skippy_status skippy_prefill_chunk_frame_sampled(
-+        struct skippy_session * session,
-+        const llama_token * token_ids,
-+        size_t token_count,
-+        const struct skippy_sampling_config * sampling,
-+        const struct skippy_activation_desc * input_desc,
-+        const void * input_payload,
-+        struct skippy_activation_desc * output_desc,
-+        void * output_payload,
-+        size_t output_payload_capacity,
-+        size_t * out_output_payload_bytes,
-+        llama_token * out_predicted_token,
-+        struct skippy_error ** out_error);
-+
-+/** @brief Prefills a positioned token chunk using activation-frame I/O. */
-+LLAMA_API enum skippy_status skippy_prefill_chunk_frame_with_positions(
-+        struct skippy_session * session,
-+        const llama_token * token_ids,
-+        size_t token_count,
-+        const llama_pos * positions,
-+        size_t position_count,
-+        const struct skippy_activation_desc * input_desc,
-+        const void * input_payload,
-+        struct skippy_activation_desc * output_desc,
-+        void * output_payload,
-+        size_t output_payload_capacity,
-+        size_t * out_output_payload_bytes,
-+        struct skippy_error ** out_error);
-+
-+/** @brief Prefills positioned tokens, then samples with activation-frame I/O. */
-+LLAMA_API enum skippy_status skippy_prefill_chunk_frame_sampled_with_positions(
-+        struct skippy_session * session,
-+        const llama_token * token_ids,
-+        size_t token_count,
-+        const llama_pos * positions,
-+        size_t position_count,
-+        const struct skippy_sampling_config * sampling,
-+        const struct skippy_activation_desc * input_desc,
-+        const void * input_payload,
-+        struct skippy_activation_desc * output_desc,
-+        void * output_payload,
-+        size_t output_payload_capacity,
-+        size_t * out_output_payload_bytes,
-+        llama_token * out_predicted_token,
-+        struct skippy_error ** out_error);
-+
-+/** @brief Decodes and samples one token using activation-frame I/O. */
-+LLAMA_API enum skippy_status skippy_decode_step_frame_sampled(
-+        struct skippy_session * session,
-+        llama_token token_id,
-+        const struct skippy_sampling_config * sampling,
-+        const struct skippy_activation_desc * input_desc,
-+        const void * input_payload,
-+        struct skippy_activation_desc * output_desc,
-+        void * output_payload,
-+        size_t output_payload_capacity,
-+        size_t * out_output_payload_bytes,
-+        llama_token * out_predicted_token,
-+        struct skippy_error ** out_error);
-+
-+/** @brief Decodes one framed token and returns a native MTP draft proposal. */
-+LLAMA_API enum skippy_status skippy_decode_step_frame_sampled_mtp(
-+        struct skippy_session * session,
-+        llama_token token_id,
-+        const struct skippy_sampling_config * sampling,
-+        const struct skippy_activation_desc * input_desc,
-+        const void * input_payload,
-+        struct skippy_activation_desc * output_desc,
-+        void * output_payload,
-+        size_t output_payload_capacity,
-+        size_t * out_output_payload_bytes,
-+        llama_token * out_predicted_token,
-+        size_t max_draft_tokens,
-+        struct skippy_native_mtp_draft * out_mtp_draft,
-+        struct skippy_error ** out_error);
-+
-+/**
-+ * @brief Runs framed sampled decode for multiple sessions in one batch.
-+ * @deprecated Use `skippy_iteration_batch_sampled`; this legacy serving entrypoint
-+ * is restricted to one token per request.
-+ */
-+LLAMA_API SKIPPY_DEPRECATED("use skippy_iteration_batch_sampled")
-+enum skippy_status skippy_decode_step_frame_batch_sampled(
-+        struct skippy_session * const * sessions,
-+        const llama_token * token_ids,
-+        const struct skippy_sampling_config * const * sampling,
-+        const struct skippy_activation_desc * const * input_descs,
-+        const void * const * input_payloads,
-+        struct skippy_activation_desc * output_descs,
-+        void * const * output_payloads,
-+        const size_t * output_payload_capacities,
-+        size_t * out_output_payload_bytes,
-+        llama_token * out_predicted_tokens,
-+        size_t predicted_token_capacity,
-+        size_t request_count,
-+        struct skippy_error ** out_error);
-+
-+/** @brief Verifies proposed tokens with framed activations and optional MTP drafting. */
-+LLAMA_API enum skippy_status skippy_verify_tokens_frame_sampled(
-+        struct skippy_session * session,
-+        const llama_token * token_ids,
-+        size_t token_count,
-+        const struct skippy_sampling_config * sampling,
-+        const struct skippy_activation_desc * input_desc,
-+        const void * input_payload,
-+        struct skippy_activation_desc * output_desc,
-+        void * output_payload,
-+        size_t output_payload_capacity,
-+        size_t * out_output_payload_bytes,
-+        llama_token * output_tokens,
-+        size_t output_token_capacity,
-+        size_t * out_token_count,
-+        size_t max_draft_tokens,
-+        struct skippy_native_mtp_draft * out_mtp_draft,
-+        struct skippy_error ** out_error);
-+
-+/** @brief Copies the session's pending output activation into a caller buffer. */
-+LLAMA_API enum skippy_status skippy_session_copy_output_activation_frame(
-+        struct skippy_session * session,
-+        size_t token_count,
-+        struct skippy_activation_desc * output_desc,
-+        void * output_payload,
-+        size_t output_payload_capacity,
-+        size_t * out_output_payload_bytes,
-+        struct skippy_error ** out_error);
-+
-+#ifdef __cplusplus
-+}
-+#endif
-+
-+#endif // SKIPPY_EXECUTION_H
 diff --git a/include/skippy/model_source.h b/include/skippy/model_source.h
 new file mode 100644
 index 0000000000000000000000000000000000000000..5d77f4804b3a34f9ccb7057d82846060c587ef37
@@ -1289,10 +1134,10 @@ index 0000000000000000000000000000000000000000..5d77f4804b3a34f9ccb7057d82846060
 +#endif // SKIPPY_MODEL_SOURCE_H
 diff --git a/include/skippy/runtime.h b/include/skippy/runtime.h
 new file mode 100644
-index 0000000000000000000000000000000000000000..fa06142f5201cac6d5888d459e5e839d11ca549b
+index 0000000000000000000000000000000000000000..92be7aee239fb43be6c1c09b79f4684c144d9a54
 --- /dev/null
 +++ b/include/skippy/runtime.h
-@@ -0,0 +1,393 @@
+@@ -0,0 +1,377 @@
 +#ifndef SKIPPY_RUNTIME_H
 +#define SKIPPY_RUNTIME_H
 +
@@ -1302,7 +1147,6 @@ index 0000000000000000000000000000000000000000..fa06142f5201cac6d5888d459e5e839d
 + */
 +
 +#include "common.h"
-+#include "sampling.h"
 +
 +#ifdef __cplusplus
 +extern "C" {
@@ -1656,21 +1500,6 @@ index 0000000000000000000000000000000000000000..fa06142f5201cac6d5888d459e5e839d
 +        size_t token_count,
 +        struct skippy_error ** out_error);
 +
-+/** @brief Samples the current logits using the supplied sampling configuration. */
-+LLAMA_API enum skippy_status skippy_session_sample_current(
-+        struct skippy_session * session,
-+        const struct skippy_sampling_config * sampling,
-+        llama_token * out_predicted_token,
-+        struct skippy_error ** out_error);
-+
-+/** @brief Configures template-derived grammar and sampling metadata for a session. */
-+LLAMA_API enum skippy_status skippy_session_configure_chat_sampling(
-+        struct skippy_session * session,
-+        const struct skippy_sampling_config * sampling,
-+        const char * metadata_json,
-+        uint64_t prompt_token_count,
-+        struct skippy_error ** out_error);
-+
 +/** @brief Clears session state so the session can be reused. */
 +LLAMA_API enum skippy_status skippy_session_reset(
 +        struct skippy_session * session,
@@ -1686,243 +1515,6 @@ index 0000000000000000000000000000000000000000..fa06142f5201cac6d5888d459e5e839d
 +#endif
 +
 +#endif // SKIPPY_RUNTIME_H
-diff --git a/include/skippy/sampling.h b/include/skippy/sampling.h
-new file mode 100644
-index 0000000000000000000000000000000000000000..1b42f32c0c68b206273cdb4d992bad2419b6e6be
---- /dev/null
-+++ b/include/skippy/sampling.h
-@@ -0,0 +1,76 @@
-+#ifndef SKIPPY_SAMPLING_H
-+#define SKIPPY_SAMPLING_H
-+
-+/**
-+ * @file skippy/sampling.h
-+ * @brief Sampling parameters shared by single-token and batched decode calls.
-+ */
-+
-+#include "common.h"
-+
-+#ifdef __cplusplus
-+extern "C" {
-+#endif
-+
-+#define SKIPPY_MAX_LOGIT_BIAS 256
-+#define SKIPPY_MAX_SAMPLERS 16
-+#define SKIPPY_MAX_DRY_SEQUENCE_BREAKERS 8
-+#define SKIPPY_MAX_DRY_SEQUENCE_BREAKER_BYTES 16
-+#define SKIPPY_SAMPLING_FLAG_ENABLED (1u << 0)
-+#define SKIPPY_SAMPLING_FLAG_IGNORE_EOS (1u << 1)
-+
-+enum skippy_sampler_type {
-+    SKIPPY_SAMPLER_PENALTIES = 1,
-+    SKIPPY_SAMPLER_DRY = 2,
-+    SKIPPY_SAMPLER_TOP_N_SIGMA = 3,
-+    SKIPPY_SAMPLER_TOP_K = 4,
-+    SKIPPY_SAMPLER_TYPICAL_P = 5,
-+    SKIPPY_SAMPLER_TOP_P = 6,
-+    SKIPPY_SAMPLER_MIN_P = 7,
-+    SKIPPY_SAMPLER_XTC = 8,
-+    SKIPPY_SAMPLER_TEMPERATURE = 9,
-+};
-+
-+
-+/** @brief Versioned sampling configuration consumed by Skippy decode entrypoints. */
-+struct skippy_sampling_config {
-+    uint32_t version;
-+    uint32_t flags;
-+    uint32_t seed;
-+    int32_t top_k;
-+    int32_t penalty_last_n;
-+    float temperature;
-+    float top_p;
-+    float presence_penalty;
-+    float frequency_penalty;
-+    float repeat_penalty;
-+    uint32_t logit_bias_count;
-+    float min_p;
-+    float typical_p;
-+    float top_nsigma;
-+    float dynatemp_range;
-+    float dynatemp_exponent;
-+    float dry_multiplier;
-+    float dry_base;
-+    int32_t dry_allowed_length;
-+    int32_t dry_penalty_last_n;
-+    float xtc_probability;
-+    float xtc_threshold;
-+    int32_t mirostat_mode;
-+    float mirostat_entropy;
-+    float mirostat_learning_rate;
-+    uint32_t sampler_count;
-+    uint32_t samplers[SKIPPY_MAX_SAMPLERS];
-+    uint32_t ignore_eos;
-+    uint32_t dry_sequence_breaker_count;
-+    char dry_sequence_breakers[SKIPPY_MAX_DRY_SEQUENCE_BREAKERS][SKIPPY_MAX_DRY_SEQUENCE_BREAKER_BYTES];
-+    llama_logit_bias logit_bias[SKIPPY_MAX_LOGIT_BIAS];
-+    /** -1 disables enforcement; 0 closes reasoning immediately; positive values cap reasoning tokens. */
-+    int32_t reasoning_budget_tokens;
-+};
-+
-+#ifdef __cplusplus
-+}
-+#endif
-+
-+#endif // SKIPPY_SAMPLING_H
-diff --git a/include/skippy/speculative_decoding.h b/include/skippy/speculative_decoding.h
-new file mode 100644
-index 0000000000000000000000000000000000000000..5b97db776a187154c9cb325b95c491e8c890be95
---- /dev/null
-+++ b/include/skippy/speculative_decoding.h
-@@ -0,0 +1,30 @@
-+#ifndef SKIPPY_SPECULATIVE_DECODING_H
-+#define SKIPPY_SPECULATIVE_DECODING_H
-+
-+/**
-+ * @file skippy/speculative_decoding.h
-+ * @brief Native MTP draft results.
-+ */
-+
-+#include "common.h"
-+
-+#ifdef __cplusplus
-+extern "C" {
-+#endif
-+
-+#define SKIPPY_NATIVE_MTP_MAX_DRAFT_TOKENS 8
-+
-+/** @brief A bounded native MTP proposal returned alongside target decoding. */
-+struct skippy_native_mtp_draft {
-+    uint32_t version;
-+    bool available;
-+    int32_t token_count;
-+    llama_token token_ids[SKIPPY_NATIVE_MTP_MAX_DRAFT_TOKENS];
-+    int64_t proposal_compute_us;
-+};
-+
-+#ifdef __cplusplus
-+}
-+#endif
-+
-+#endif // SKIPPY_SPECULATIVE_DECODING_H
-diff --git a/include/skippy/state.h b/include/skippy/state.h
-new file mode 100644
-index 0000000000000000000000000000000000000000..b294337b1cef6904c91bf5659d7ef8f4208ffa3b
---- /dev/null
-+++ b/include/skippy/state.h
-@@ -0,0 +1,113 @@
-+#ifndef SKIPPY_STATE_H
-+#define SKIPPY_STATE_H
-+
-+/**
-+ * @file skippy/state.h
-+ * @brief Moves KV, recurrent, checkpoint, and resident-prefix state.
-+ */
-+
-+#include "runtime.h"
-+
-+#ifdef __cplusplus
-+extern "C" {
-+#endif
-+
-+enum skippy_kv_page_flag {
-+    SKIPPY_KV_PAGE_FLAG_V_TRANSPOSED      = 1 << 0,
-+    SKIPPY_KV_PAGE_FLAG_HAS_K_IDX         = 1 << 1,
-+};
-+
-+enum skippy_kv_page_codec {
-+    SKIPPY_KV_PAGE_CODEC_SINGLE_V1         = 1,
-+    SKIPPY_KV_PAGE_CODEC_ISWA_COMPOSITE_V1 = 2,
-+};
-+
-+enum skippy_kv_page_component_role {
-+    SKIPPY_KV_PAGE_COMPONENT_BASE = 1,
-+    SKIPPY_KV_PAGE_COMPONENT_SWA  = 2,
-+};
-+
-+#define SKIPPY_CACHEGEN_RECORD_V1_ABI_VERSION 1
-+
-+enum skippy_cachegen_record_kind {
-+    SKIPPY_CACHEGEN_RECORD_F16            = 0,
-+    SKIPPY_CACHEGEN_RECORD_EXACT          = 1,
-+    SKIPPY_CACHEGEN_RECORD_F16_TRANSPOSED = 2,
-+    SKIPPY_CACHEGEN_RECORD_F32            = 3,
-+    SKIPPY_CACHEGEN_RECORD_F32_TRANSPOSED = 4,
-+    SKIPPY_CACHEGEN_RECORD_Q8_0           = 5,
-+    SKIPPY_CACHEGEN_RECORD_Q4_0           = 6,
-+};
-+
-+/** @brief Describes one validated CacheGen record and its logical page destination. */
-+struct skippy_cachegen_record_v1 {
-+    uint32_t abi_version;
-+    uint32_t kind;
-+    uint32_t element_bytes;
-+    uint32_t reserved0;
-+    uint64_t output_offset;
-+    uint64_t decoded_bytes;
-+    uint64_t token_count;
-+    uint64_t token_start;
-+    uint64_t total_tokens;
-+    const void * payload;
-+    size_t payload_bytes;
-+};
-+
-+/** @brief Describes one independently ranged cache in a composite KV page. */
-+struct skippy_kv_page_component_desc {
-+    uint32_t version;
-+    uint32_t role;
-+    uint64_t token_start;
-+    uint64_t token_count;
-+    uint32_t layer_count;
-+    uint32_t k_type;
-+    uint32_t v_type;
-+    uint32_t k_row_bytes;
-+    uint32_t v_row_bytes;
-+    uint32_t v_element_bytes;
-+    uint32_t k_idx_row_bytes;
-+    uint64_t payload_offset;
-+    uint64_t payload_bytes;
-+    uint64_t flags;
-+};
-+
-+/** @brief Describes the layout and ownership of an exported KV page payload. */
-+struct skippy_kv_page_desc {
-+    uint32_t version;
-+    int32_t layer_start;
-+    int32_t layer_end;
-+    uint64_t token_start;
-+    uint64_t token_count;
-+    uint32_t layer_count;
-+    uint32_t k_type;
-+    uint32_t v_type;
-+    uint32_t k_row_bytes;
-+    uint32_t v_row_bytes;
-+    uint32_t v_element_bytes;
-+    uint32_t k_idx_row_bytes;
-+    uint64_t payload_bytes;
-+    uint64_t flags;
-+    uint32_t codec;
-+    uint32_t component_count;
-+    struct skippy_kv_page_component_desc components[2];
-+};
-+
-+/** @brief Trims the session's token history and associated state. */
-+LLAMA_API enum skippy_status skippy_trim_session(
-+        struct skippy_session * session,
-+        uint64_t token_count,
-+        struct skippy_error ** out_error);
-+
-+/** @brief Retires a verified checkpoint after its tokens are accepted. */
-+LLAMA_API enum skippy_status skippy_retire_verify_checkpoint(
-+        struct skippy_session * session,
-+        uint64_t token_start,
-+        uint64_t token_count,
-+        struct skippy_error ** out_error);
-+
-+#ifdef __cplusplus
-+}
-+#endif
-+
-+#endif // SKIPPY_STATE_H
 diff --git a/include/skippy/tokenization.h b/include/skippy/tokenization.h
 new file mode 100644
 index 0000000000000000000000000000000000000000..55f36d245a1270421eb04966c1e7c6da081d5210

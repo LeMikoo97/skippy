@@ -1528,21 +1528,9 @@ impl StageSession {
     /// A session without native state whose DFlash draft is already gone,
     /// for tests of split DFlash bookkeeping above the runtime.
     pub fn detached_dflash_for_test() -> Self {
-        Self {
-            raw: ptr::null_mut(),
-            model_raw: ptr::null(),
-            model: None,
-            token_count: 0,
-            borrowed_prefix_tokens: None,
-            terminal_stage: true,
-            full_model_only: true,
-            batched_activation_exports: true,
-            dflash: Some(DFlashSessionLink::detached(0)),
-            dflash_split: None,
-            signal_history: Vec::new(),
-            token_history: Vec::new(),
-            state: skippy::SessionState::new().expect("dflash test session state"),
-        }
+        let mut session = Self::detached_with(0, true, true, true);
+        session.dflash = Some(DFlashSessionLink::detached(0));
+        session
     }
 
     /// The earlier stages' feature rows waiting for this session's next
@@ -1664,21 +1652,9 @@ mod tests {
     }
 
     fn drafting_session() -> StageSession {
-        StageSession {
-            raw: ptr::null_mut(),
-            model_raw: ptr::null(),
-            model: None,
-            token_count: 0,
-            borrowed_prefix_tokens: None,
-            terminal_stage: true,
-            full_model_only: true,
-            batched_activation_exports: true,
-            dflash: Some(DFlashSessionLink::detached(0)),
-            dflash_split: None,
-            signal_history: Vec::new(),
-            token_history: Vec::new(),
-            state: skippy::SessionState::new().expect("dflash test session state"),
-        }
+        let mut session = StageSession::detached_with(0, true, true, true);
+        session.dflash = Some(DFlashSessionLink::detached(0));
+        session
     }
 
     #[test]

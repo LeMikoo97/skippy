@@ -512,7 +512,8 @@ TEST(StageExecutionLlamaTest, RejectsNullHandlesInvalidGeometryAndContractMismat
     ASSERT_FALSE(bad_frame.error().plan_status.has_value());
     EXPECT_EQ(bad_frame.error().plan_status.error(), StageExecutionError::InvalidActivationLayout);
 
-    const auto unsupported_frame =
+    // Downstream filtered stage with valid frame passes through llama_decode_stage.
+    const auto with_frame =
         skippy::llama::execute_single_step(filtered_ctx,
                                            {.kind = SingleStepKind::Prefill,
                                             .tokens = two_tokens,
@@ -527,8 +528,8 @@ TEST(StageExecutionLlamaTest, RejectsNullHandlesInvalidGeometryAndContractMismat
                                                     .input_payload = frame_payload,
                                                 }},
                                            state, scratch);
-    ASSERT_FALSE(unsupported_frame.has_value());
-    EXPECT_EQ(unsupported_frame.error().code, NativeExecutionError::Unsupported);
+    ASSERT_TRUE(with_frame.has_value()) << with_frame.error().message;
+    EXPECT_EQ(with_frame->plan().input_source, skippy::StageInputSource::ActivationFrame);
 }
 
 TEST(StageExecutionLlamaTest, SingleStepPrefillDecodeAndVerifyComposeSamplerLogprobsSignals) {

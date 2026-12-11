@@ -181,23 +181,13 @@ session_n_past_i32(const skippy::SessionState& state) noexcept {
     return static_cast<llama_seq_id>(seq_id);
 }
 
-[[nodiscard]] std::int32_t decode_native_batch(
-    // NOLINTNEXTLINE(skippy-no-raw-pointer): borrowed non-owning llama_context pointer for llama_decode
-    llama_context* ctx, llama_batch batch) {
-#ifdef __clang__
-#pragma clang diagnostic push
-#pragma clang diagnostic ignored "-Wdeprecated-declarations"
-#elifdef __GNUC__
-#pragma GCC diagnostic push
-#pragma GCC diagnostic ignored "-Wdeprecated-declarations"
-#endif
-    const std::int32_t rc = llama_decode(ctx, batch);
-#ifdef __clang__
-#pragma clang diagnostic pop
-#elifdef __GNUC__
-#pragma GCC diagnostic pop
-#endif
-    return rc;
+[[nodiscard]] constexpr std::int32_t glm_dsa_phase_hint_for(skippy::SingleStepKind kind) noexcept {
+    switch (kind) {
+    case skippy::SingleStepKind::Prefill: return 1;
+    case skippy::SingleStepKind::Decode: return 2;
+    case skippy::SingleStepKind::Verify: return 3;
+    }
+    return 0;
 }
 
 // NOLINTBEGIN(skippy-no-raw-pointer): borrowed non-owning llama_context and ChatSampler handles validated at boundary
@@ -232,27 +222,9 @@ validate_sequence_bounds(const NativeStageCapabilities& caps, skippy::SequenceId
 }
 
 [[nodiscard]] std::expected<void, NativeExecutionFailure>
-run_checked_decode(llama_context* ctx, llama_batch batch, std::size_t token_count) noexcept {
-    std::int32_t decode_rc = 0;
-    try {
-        decode_rc = decode_native_batch(ctx, batch);
-    } catch (const std::bad_alloc&) {
-        return std::unexpected(NativeExecutionFailure::out_of_memory());
-    } catch (const std::exception& err) {
-        return fail_from_exception(NativeExecutionError::DecodeFailed, "llama_decode threw", err);
-    } catch (...) {
-        return fail_with(NativeExecutionError::DecodeFailed, "llama_decode threw");
-    }
-    if (decode_rc != 0) {
-        try {
-            return fail_with(NativeExecutionError::DecodeFailed,
-                             "llama_decode failed with status " + std::to_string(decode_rc) +
-                                 " for " + std::to_string(token_count) + " tokens");
-        } catch (...) {
-            return std::unexpected(NativeExecutionFailure::out_of_memory());
-        }
-    }
-    return {};
+run_checked_decode(llama_context* ctx, llama_batch batch, std::size_t token_count,
+                   const StageDecodeInputs& inputs = {}) noexcept {
+    return decode_stage_checked(ctx, batch, inputs, token_count);
 }
 
 struct SampleSlotTarget {
@@ -710,10 +682,10 @@ PosPerEmbedding::from_model(const llama_model* model) noexcept {
     if (model == nullptr) {
         return std::unexpected(NativeExecutionError::InvalidArgument);
     }
-    const enum llama_rope_type rope = llama_model_rope_type(model);
-    const std::int32_t dims = (rope == LLAMA_ROPE_TYPE_MROPE || rope == LLAMA_ROPE_TYPE_IMROPE)
-                                  ? skippy::kMRopePosPerEmbedding
-                                  : skippy::kDefaultPosPerEmbedding;
+    const std::int32_t dims = llama_model_n_pos_per_embd(model);
+    if (dims <= 0) {
+        return std::unexpected(NativeExecutionError::InvalidArgument);
+    }
     return PosPerEmbedding{dims};
 }
 // NOLINTEND(skippy-no-raw-pointer)
@@ -1082,10 +1054,6 @@ plan_and_check_single_step(const SingleStepExecutionContext& target,
     if (auto cap_ok = validate_step_batch_capacity(caps, planned); !cap_ok.has_value()) {
         return std::unexpected(std::move(cap_ok).error());
     }
-    if (planned.input_source == skippy::StageInputSource::ActivationFrame) {
-        return fail_with(NativeExecutionError::Unsupported,
-                         "activation-frame stage input requires native graph frontier injection");
-    }
     if (planned.sample_output_token && request.sampler == nullptr) {
         return fail_with(NativeExecutionError::InvalidArgument,
                          "a ChatSampler is required when sampling an output token");
@@ -1150,6 +1118,8 @@ finalize_single_step_outputs(const SingleStepExecutionContext& target,
         .predicted_token = std::nullopt,
         .logprobs = std::nullopt,
         .signal = std::nullopt,
+        .output_frame = std::nullopt,
+        .output_payload = {},
     };
 
     if (result_state.plan.sample_output_token) {
@@ -1377,12 +1347,66 @@ collect_legacy_lane_results(const LegacyBatchExecutionTarget& target, const llam
     });
 }
 
-} // namespace
+[[nodiscard]] std::expected<SingleStepExecutionResult, NativeExecutionFailure>
+append_single_step_output_frame(const SingleStepExecutionContext& target, std::size_t token_count,
+                                SingleStepExecutionResult finalized) noexcept {
+    if (!finalized.plan().emits_activation_frame && !finalized.plan().output_frame.has_value()) {
+        return finalized;
+    }
+    const auto token_u32 = skippy::narrow<std::uint32_t>(token_count);
+    if (!token_u32.has_value()) {
+        return fail_with(NativeExecutionError::ExportCopyFailed,
+                         "single-step export token count overflows uint32_t");
+    }
+    try {
+        llama_activation_frame_desc native_out_desc{};
+        std::vector<std::byte> native_out_payload;
+        const auto frontier_id = finalized.plan().output_frame.has_value()
+                                     ? finalized.plan().output_frame->frontier_identity()
+                                     : skippy::ActivationIdentity::zero();
+        const ActivationFrameReadoutSpec export_spec{
+            .producer_stage_index = finalized.plan().output_frame.has_value()
+                                        ? finalized.plan().output_frame->producer_stage_index()
+                                        : -1,
+            .layer_range = target.role.stage_range,
+            .token_count = *token_u32,
+            .sequence_count = 1U,
+            .frontier_identity = frontier_id,
+        };
+        if (auto exported = read_context_activation_frame(target.ctx, export_spec, native_out_desc,
+                                                          native_out_payload);
+            !exported.has_value()) {
+            return std::unexpected(std::move(exported).error());
+        }
+        if (native_out_desc.part_count > 0U) {
+            auto parsed_desc = from_native_activation_frame_desc(native_out_desc);
+            if (!parsed_desc.has_value()) return std::unexpected(std::move(parsed_desc).error());
+            SingleStepExecutionResult::State updated{
+                .plan = finalized.plan(),
+                .predicted_token = finalized.predicted_token(),
+                .logprobs = finalized.logprobs(),
+                .signal = finalized.signal(),
+                .output_frame = std::move(*parsed_desc),
+                .output_payload = std::move(native_out_payload),
+            };
+            return SingleStepExecutionResult{std::move(updated)};
+        }
+        return finalized;
+    } catch (const std::bad_alloc&) {
+        return std::unexpected(NativeExecutionFailure::out_of_memory());
+    } catch (const std::exception& err) {
+        return fail_from_exception(NativeExecutionError::ExportCopyFailed,
+                                   "failed to export single-step activation frame", err);
+    } catch (...) {
+        return fail_with(NativeExecutionError::ExportCopyFailed,
+                         "failed to export single-step activation frame");
+    }
+}
 
-std::expected<SingleStepExecutionResult, NativeExecutionFailure>
-execute_single_step(const SingleStepExecutionContext& target,
-                    const SingleStepExecutionRequest& request, skippy::SessionState& session_state,
-                    NativeBatchScratch& scratch) noexcept {
+[[nodiscard]] std::expected<SingleStepExecutionResult, NativeExecutionFailure>
+execute_single_step_impl(const SingleStepExecutionContext& target,
+                         const SingleStepExecutionRequest& request,
+                         skippy::SessionState& session_state, NativeBatchScratch& scratch) {
     auto caps = inspect_stage_capabilities(target.model, target.ctx);
     if (!caps.has_value()) return std::unexpected(std::move(caps).error());
 
@@ -1395,7 +1419,7 @@ execute_single_step(const SingleStepExecutionContext& target,
     if (!planned.has_value()) return std::unexpected(std::move(planned).error());
 
     // NOLINTNEXTLINE(skippy-no-raw-pointer): borrowed non-owning llama_vocab handle from C ABI
-    const llama_vocab* const vocab = model_vocab(target.model);
+    const auto* const vocab = model_vocab(target.model);
     if ((planned->sample_output_token || request.top_logprobs.has_value() ||
          request.record_signal) &&
         (vocab == nullptr || caps->readout.vocabulary_size <= 0)) {
@@ -1428,13 +1452,35 @@ execute_single_step(const SingleStepExecutionContext& target,
         return std::unexpected(std::move(prep_ok).error());
     }
 
-    if (auto decoded =
-            run_checked_decode(target.ctx, scratch.native_batch(), planned->token_count.count());
+    std::optional<llama_activation_frame_desc> native_input_desc;
+    const void* native_input_payload = nullptr;
+    if (request.activation_input.has_value() && request.activation_input->input_desc.has_value()) {
+        auto converted =
+            to_native_activation_frame_desc(request.activation_input->input_desc->get());
+        if (!converted.has_value()) return std::unexpected(std::move(converted).error());
+        native_input_desc.emplace(*converted);
+        native_input_payload = request.activation_input->input_payload.empty()
+                                   ? nullptr
+                                   : request.activation_input->input_payload.data();
+    }
+
+    const StageDecodeInputs decode_inputs{
+        .input_frame = native_input_desc.has_value() ? &(*native_input_desc) : nullptr,
+        .input_payload = native_input_payload,
+        .mtp_tokens = {},
+        .mtp_embeddings = {},
+        .glm_dsa_phase_hint = glm_dsa_phase_hint_for(request.kind),
+    };
+    if (auto decoded = run_checked_decode(target.ctx, scratch.native_batch(),
+                                          planned->token_count.count(), decode_inputs);
         !decoded.has_value()) {
         return std::unexpected(std::move(decoded).error());
     }
 
-    if (planned->request_logits) llama_synchronize(target.ctx);
+    if (planned->request_logits || planned->emits_activation_frame ||
+        planned->output_frame.has_value()) {
+        llama_synchronize(target.ctx);
+    }
 
     if (auto rec_ok = record_single_step_decoded(request, session_state); !rec_ok.has_value()) {
         return std::unexpected(std::move(rec_ok).error());
@@ -1445,8 +1491,312 @@ execute_single_step(const SingleStepExecutionContext& target,
         return fail_with(NativeExecutionError::DecodeFailed, "invalid terminal batch row index");
     }
 
-    return finalize_single_step_outputs(target, request, std::move(*planned), vocab, *last_row,
-                                        session_state);
+    auto finalized = finalize_single_step_outputs(target, request, std::move(*planned), vocab,
+                                                  *last_row, session_state);
+    if (!finalized.has_value()) return finalized;
+
+    return append_single_step_output_frame(target, request.tokens.size(), std::move(*finalized));
+}
+
+struct MergedBatchFrontier {
+    llama_activation_frame_desc desc{};
+    std::vector<std::byte> payload;
+    bool present = false;
+};
+
+[[nodiscard]] std::expected<MergedBatchFrontier, NativeExecutionFailure>
+build_merged_batch_frontier(const BatchExecutionTarget& target,
+                            const skippy::BatchIterationPlan& plan,
+                            std::span<const NativeIterationItem> items) noexcept {
+    try {
+        MergedBatchFrontier out{};
+        if (plan.frontier_parts().empty()) return out;
+        if (plan.frontier_parts().size() > LLAMA_ACTIVATION_MAX_PARTS) {
+            return fail_with(NativeExecutionError::FrameValidationFailed,
+                             "merged batch frontier exceeds LLAMA_ACTIVATION_MAX_PARTS");
+        }
+        const auto total_tokens_u32 = skippy::narrow<std::uint32_t>(plan.total_tokens());
+        const auto seq_count_u32 = skippy::narrow<std::uint32_t>(items.size());
+        if (!total_tokens_u32.has_value() || !seq_count_u32.has_value()) {
+            return fail_with(NativeExecutionError::FrameValidationFailed,
+                             "merged batch token or sequence count overflows uint32_t");
+        }
+        out.desc.version = LLAMA_ACTIVATION_FRAME_VERSION;
+        out.desc.producer_stage_index = -1;
+        out.desc.layer_start = target.role.stage_range.start;
+        out.desc.layer_end = target.role.stage_range.end;
+        out.desc.token_count = *total_tokens_u32;
+        out.desc.sequence_count = *seq_count_u32;
+        out.desc.part_count = static_cast<std::uint32_t>(plan.frontier_parts().size());
+        if (target.input_boundary.has_value()) {
+            const auto frontier_id = target.input_boundary->get().frontier_identity();
+            std::ranges::copy(frontier_id.as_bytes(), out.desc.frontier_identity);
+        }
+
+        std::size_t total_payload_bytes = 0;
+        std::expected<void, NativeExecutionFailure> offset_ok{};
+        (void)std::ranges::find_if(
+            std::views::iota(std::size_t{0}, plan.frontier_parts().size()),
+            [&](std::size_t part_idx) noexcept {
+                const skippy::BatchFrontierPartPlan& part = plan.frontier_parts()[part_idx];
+                llama_activation_part_desc& dst_part = out.desc.parts[part_idx];
+                std::ranges::copy(part.identity.as_bytes(), dst_part.identity);
+                dst_part.ggml_type = part.block_spec.ggml_type_id();
+                dst_part.rank = part.rank.as_u32();
+                dst_part.token_axis = part.token_axis.as_i32();
+                dst_part.flags = 0;
+                std::ranges::copy(part.combined_dimensions, dst_part.dimensions);
+                std::ranges::copy(part.byte_strides, dst_part.byte_strides);
+                dst_part.payload_offset = static_cast<std::uint64_t>(total_payload_bytes);
+                dst_part.payload_bytes = static_cast<std::uint64_t>(part.total_payload_bytes);
+                const auto next_total =
+                    skippy::checked_add<std::size_t>(total_payload_bytes, part.total_payload_bytes);
+                if (!next_total.has_value()) {
+                    offset_ok = fail_with(NativeExecutionError::FrameValidationFailed,
+                                          "merged batch frontier payload size overflows size_t");
+                    return true;
+                }
+                total_payload_bytes = *next_total;
+                return false;
+            });
+        if (!offset_ok.has_value()) return std::unexpected(std::move(offset_ok).error());
+        out.desc.payload_bytes = static_cast<std::uint64_t>(total_payload_bytes);
+
+        out.payload.resize(total_payload_bytes);
+
+        std::expected<void, NativeExecutionFailure> copy_ok{};
+        (void)std::ranges::find_if(
+            std::views::iota(std::size_t{0}, plan.frontier_parts().size()),
+            [&](std::size_t part_idx) noexcept {
+                const skippy::BatchFrontierPartPlan& part = plan.frontier_parts()[part_idx];
+                const auto base_dst =
+                    static_cast<std::size_t>(out.desc.parts[part_idx].payload_offset);
+                return std::ranges::any_of(part.copy_slices, [&](const skippy::
+                                                                     BatchFrontierCopySlice&
+                                                                         slice) noexcept {
+                    const std::span<const std::uint8_t> src_payload =
+                        items[slice.request_index].input_payload;
+                    const auto src_end = skippy::checked_add<std::size_t>(slice.source_offset_bytes,
+                                                                          slice.copy_bytes);
+                    const auto dst_offset =
+                        skippy::checked_add<std::size_t>(base_dst, slice.destination_offset_bytes);
+                    const auto dst_end =
+                        dst_offset.has_value()
+                            ? skippy::checked_add<std::size_t>(*dst_offset, slice.copy_bytes)
+                            : std::nullopt;
+                    const auto dst_diff = dst_offset.has_value()
+                                              ? skippy::narrow<std::ptrdiff_t>(*dst_offset)
+                                              : std::nullopt;
+                    if (!src_end.has_value() || *src_end > src_payload.size() ||
+                        !dst_end.has_value() || *dst_end > out.payload.size() ||
+                        !dst_diff.has_value()) {
+                        copy_ok = fail_with(
+                            NativeExecutionError::FrameValidationFailed,
+                            "merged frontier copy slice exceeds request or batch buffer bounds");
+                        return true;
+                    }
+                    const auto src_bytes = std::as_bytes(
+                        src_payload.subspan(slice.source_offset_bytes, slice.copy_bytes));
+                    std::ranges::copy(src_bytes, std::next(out.payload.begin(), *dst_diff));
+                    return false;
+                });
+            });
+        if (!copy_ok.has_value()) return std::unexpected(std::move(copy_ok).error());
+        out.present = true;
+        return out;
+    } catch (const std::bad_alloc&) {
+        return std::unexpected(NativeExecutionFailure::out_of_memory());
+    } catch (const std::exception& err) {
+        return fail_from_exception(NativeExecutionError::FrameValidationFailed,
+                                   "merged batch frontier build failed", err);
+    } catch (...) {
+        return fail_with(NativeExecutionError::FrameValidationFailed,
+                         "merged batch frontier build failed");
+    }
+}
+
+[[nodiscard]] std::expected<std::vector<std::vector<std::byte>>, NativeExecutionFailure>
+export_batch_iteration_frames(const BatchExecutionTarget& target,
+                              const skippy::BatchIterationPlan& plan,
+                              std::span<const NativeIterationItem> items) noexcept {
+    std::vector<std::vector<std::byte>> output_payloads;
+    if (plan.planned_outputs().empty()) return output_payloads;
+    const std::size_t export_count = llama_context_activation_export_count(target.ctx);
+    if (export_count == 0U) return output_payloads;
+
+    try {
+        std::vector<std::pair<llama_activation_part_desc, const ggml_tensor*>> live_exports;
+        live_exports.reserve(export_count);
+        std::expected<void, NativeExecutionFailure> export_ok{};
+        (void)std::ranges::find_if(
+            std::views::iota(std::size_t{0}, export_count), [&](std::size_t idx) {
+                llama_activation_part_desc native_part{};
+                const ggml_tensor* src_tensor = nullptr;
+                if (!llama_context_activation_export_at(target.ctx, idx, &native_part,
+                                                        &src_tensor) ||
+                    src_tensor == nullptr) {
+                    export_ok = fail_with(NativeExecutionError::ExportCopyFailed,
+                                          "live activation export tensor is unavailable");
+                    return true;
+                }
+                live_exports.emplace_back(native_part, src_tensor);
+                return false;
+            });
+        if (!export_ok.has_value()) return std::unexpected(std::move(export_ok).error());
+
+        output_payloads.resize(plan.planned_outputs().size());
+        std::expected<void, NativeExecutionFailure> slice_ok{};
+        (void)std::ranges::find_if(
+            std::views::iota(std::size_t{0}, plan.planned_outputs().size()),
+            [&](std::size_t req_idx) {
+                const skippy::ActivationFrameDescriptor& out_desc = plan.planned_outputs()[req_idx];
+                const auto bytes = skippy::narrow<std::size_t>(out_desc.payload_bytes());
+                if (!bytes.has_value()) {
+                    slice_ok = fail_with(NativeExecutionError::ExportCopyFailed,
+                                         "planned output payload size overflows size_t");
+                    return true;
+                }
+                output_payloads[req_idx].resize(*bytes);
+                return std::ranges::any_of(
+                    out_desc.parts(), [&](const skippy::ActivationPartDescriptor& dst_part) {
+                        const auto found =
+                            std::ranges::find_if(live_exports, [&](const auto& entry) noexcept {
+                                return std::ranges::equal(entry.first.identity,
+                                                          dst_part.identity.as_bytes());
+                            });
+                        if (found == live_exports.end()) {
+                            if (dst_part.optional) return false;
+                            slice_ok =
+                                fail_with(NativeExecutionError::ExportCopyFailed,
+                                          "missing required live export part in batch context");
+                            return true;
+                        }
+                        auto copied = copy_batched_export_tensor(BatchedExportSliceTarget{
+                            .source_tensor = found->second,
+                            .destination_part = dst_part,
+                            .batch_total_tokens = plan.total_tokens(),
+                            .request_token_offset = plan.token_offsets()[req_idx],
+                            .request_token_count = items[req_idx].tokens.size(),
+                            .destination_payload = output_payloads[req_idx],
+                        });
+                        if (!copied.has_value()) {
+                            slice_ok = std::unexpected(std::move(copied).error());
+                            return true;
+                        }
+                        return false;
+                    });
+            });
+        if (!slice_ok.has_value()) return std::unexpected(std::move(slice_ok).error());
+        return output_payloads;
+    } catch (const std::bad_alloc&) {
+        return std::unexpected(NativeExecutionFailure::out_of_memory());
+    } catch (const std::exception& err) {
+        return fail_from_exception(NativeExecutionError::ExportCopyFailed,
+                                   "failed to export batch iteration frames", err);
+    } catch (...) {
+        return fail_with(NativeExecutionError::ExportCopyFailed,
+                         "failed to export batch iteration frames");
+    }
+}
+
+[[nodiscard]] std::expected<BatchIterationResult, NativeExecutionFailure>
+sample_and_finalize_batch_iteration(const BatchExecutionTarget& target,
+                                    const NativeStageCapabilities& caps,
+                                    skippy::BatchIterationPlan plan,
+                                    std::span<const NativeIterationItem> items) {
+    std::vector<std::optional<skippy::TokenSignal>> signals(items.size());
+    if (auto readout_ok = run_batch_readouts(target, caps, items, plan, signals);
+        !readout_ok.has_value()) {
+        return std::unexpected(std::move(readout_ok).error());
+    }
+
+    const std::span<const std::size_t> sampled_req_indices = plan.sampled_request_indices();
+    const std::span<const std::int32_t> sampled_rows = plan.sampled_batch_rows();
+    // NOLINTNEXTLINE(skippy-no-raw-pointer): borrowed non-owning llama_vocab handle from C ABI
+    const auto* const vocab = model_vocab(target.model);
+    if (!sampled_req_indices.empty() && (vocab == nullptr || caps.readout.vocabulary_size <= 0)) {
+        return fail_with(NativeExecutionError::InvalidArgument,
+                         "model vocabulary is unavailable for batch sampling");
+    }
+
+    std::vector<SampleSlotTarget> sample_targets;
+    sample_targets.reserve(sampled_req_indices.size());
+    std::expected<void, NativeExecutionFailure> target_ok{};
+    (void)std::ranges::find_if(std::views::iota(std::size_t{0}, sampled_req_indices.size()),
+                               [&](std::size_t slot) {
+                                   const std::size_t req_idx = sampled_req_indices[slot];
+                                   const auto row = NativeBatchRow::make(sampled_rows[slot]);
+                                   if (!row.has_value()) {
+                                       target_ok = fail_with(NativeExecutionError::SamplingFailed,
+                                                             "sampled batch row index is negative");
+                                       return true;
+                                   }
+                                   const NativeIterationItem& item = items[req_idx];
+                                   sample_targets.push_back(SampleSlotTarget{
+                                       .model = target.model,
+                                       .vocab = vocab,
+                                       .ctx = target.ctx,
+                                       .request_index = req_idx,
+                                       .row = *row,
+                                       .top_logprobs = item.top_logprobs,
+                                       .record_signal = item.record_signal,
+                                       .session_state = item.session_state,
+                                       .sampler = item.sampler,
+                                   });
+                                   return false;
+                               });
+    if (!target_ok.has_value()) return std::unexpected(std::move(target_ok).error());
+
+    auto outcomes = sample_slots_across_executor(sample_targets, target.sample_threads);
+    if (!outcomes.has_value()) return std::unexpected(std::move(outcomes).error());
+
+    std::vector<skippy::Token> predicted_tokens;
+    std::vector<std::optional<skippy::TokenLogprobs>> sampled_logprobs;
+    predicted_tokens.reserve(outcomes->size());
+    sampled_logprobs.reserve(outcomes->size());
+
+    std::ranges::for_each(std::views::iota(std::size_t{0}, outcomes->size()),
+                          [&](std::size_t slot) {
+                              const SampleSlotValue& item = (*outcomes)[slot];
+                              predicted_tokens.push_back(item.predicted_token);
+                              sampled_logprobs.push_back(item.logprobs);
+                              if (item.signal.has_value()) {
+                                  signals[sample_targets[slot].request_index] = item.signal;
+                              }
+                          });
+
+    auto output_payloads = export_batch_iteration_frames(target, plan, items);
+    if (!output_payloads.has_value()) {
+        return std::unexpected(std::move(output_payloads).error());
+    }
+
+    return BatchIterationResult{BatchIterationResult::State{
+        .plan = std::move(plan),
+        .sampled_request_indices =
+            std::vector<std::size_t>(sampled_req_indices.begin(), sampled_req_indices.end()),
+        .predicted_tokens = std::move(predicted_tokens),
+        .sampled_logprobs = std::move(sampled_logprobs),
+        .signals = std::move(signals),
+        .output_payloads = std::move(*output_payloads),
+    }};
+}
+
+} // namespace
+
+std::expected<SingleStepExecutionResult, NativeExecutionFailure>
+execute_single_step(const SingleStepExecutionContext& target,
+                    const SingleStepExecutionRequest& request, skippy::SessionState& session_state,
+                    NativeBatchScratch& scratch) noexcept {
+    try {
+        return execute_single_step_impl(target, request, session_state, scratch);
+    } catch (const std::bad_alloc&) {
+        return std::unexpected(NativeExecutionFailure::out_of_memory());
+    } catch (const std::exception& err) {
+        return fail_from_exception(NativeExecutionError::DecodeFailed,
+                                   "single-step execution failed", err);
+    } catch (...) {
+        return fail_with(NativeExecutionError::DecodeFailed, "single-step execution failed");
+    }
 }
 
 std::expected<std::vector<LegacyBatchLaneResult>, NativeExecutionFailure>
@@ -1510,8 +1860,13 @@ execute_legacy_decode_batch(const LegacyBatchExecutionTarget& target,
     if (auto prep_ok = scratch.prepare_legacy_batch(planned); !prep_ok.has_value()) {
         return std::unexpected(std::move(prep_ok).error());
     }
-    if (auto decoded =
-            run_checked_decode(target.ctx, scratch.native_batch(), planned.request_count());
+    const StageDecodeInputs decode_inputs{
+        .mtp_tokens = {},
+        .mtp_embeddings = {},
+        .glm_dsa_phase_hint = 2,
+    };
+    if (auto decoded = run_checked_decode(target.ctx, scratch.native_batch(),
+                                          planned.request_count(), decode_inputs);
         !decoded.has_value()) {
         return std::unexpected(std::move(decoded).error());
     }
@@ -1528,115 +1883,54 @@ std::expected<BatchIterationResult, NativeExecutionFailure>
 execute_batch_iteration(const BatchExecutionTarget& target,
                         std::span<const NativeIterationItem> items,
                         NativeBatchScratch& scratch) noexcept {
-    auto caps = inspect_stage_capabilities(target.model, target.ctx);
-    if (!caps.has_value()) return std::unexpected(std::move(caps).error());
-
-    if (auto items_ok = validate_batch_items_preconditions(*caps, target, items);
-        !items_ok.has_value()) {
-        return std::unexpected(std::move(items_ok).error());
-    }
-
-    auto plan = build_iteration_plan(*caps, target, items);
-    if (!plan.has_value()) return std::unexpected(std::move(plan).error());
-
-    if (plan->total_tokens() > std::size_t{caps->n_batch}) {
-        return fail_with(NativeExecutionError::BatchCapacityExceeded,
-                         "iteration batch total tokens exceed context n_batch");
-    }
-    if (!plan->frontier_parts().empty()) {
-        return fail_with(NativeExecutionError::Unsupported,
-                         "activation-frame stage input requires native graph frontier injection");
-    }
-
-    if (auto retire_ok = retire_samplers_before_batch_decode(target, items, *plan);
-        !retire_ok.has_value()) {
-        return std::unexpected(std::move(retire_ok).error());
-    }
-    if (auto prep_ok = scratch.prepare_iteration(*plan); !prep_ok.has_value()) {
-        return std::unexpected(std::move(prep_ok).error());
-    }
-    if (auto decoded = run_checked_decode(target.ctx, scratch.native_batch(), plan->total_tokens());
-        !decoded.has_value()) {
-        return std::unexpected(std::move(decoded).error());
-    }
-
-    llama_synchronize(target.ctx);
-
-    if (auto rec_ok = record_batch_decoded_items(items); !rec_ok.has_value()) {
-        return std::unexpected(std::move(rec_ok).error());
-    }
-
     try {
-        std::vector<std::optional<skippy::TokenSignal>> signals(items.size());
-        if (auto readout_ok = run_batch_readouts(target, *caps, items, *plan, signals);
-            !readout_ok.has_value()) {
-            return std::unexpected(std::move(readout_ok).error());
+        auto caps = inspect_stage_capabilities(target.model, target.ctx);
+        if (!caps.has_value()) return std::unexpected(std::move(caps).error());
+
+        if (auto items_ok = validate_batch_items_preconditions(*caps, target, items);
+            !items_ok.has_value()) {
+            return std::unexpected(std::move(items_ok).error());
         }
 
-        const std::span<const std::size_t> sampled_req_indices = plan->sampled_request_indices();
-        const std::span<const std::int32_t> sampled_rows = plan->sampled_batch_rows();
-        // NOLINTNEXTLINE(skippy-no-raw-pointer): borrowed non-owning llama_vocab handle from C ABI
-        const llama_vocab* const vocab = model_vocab(target.model);
-        if (!sampled_req_indices.empty() &&
-            (vocab == nullptr || caps->readout.vocabulary_size <= 0)) {
-            return fail_with(NativeExecutionError::InvalidArgument,
-                             "model vocabulary is unavailable for batch sampling");
+        auto plan = build_iteration_plan(*caps, target, items);
+        if (!plan.has_value()) return std::unexpected(std::move(plan).error());
+
+        if (plan->total_tokens() > std::size_t{caps->n_batch}) {
+            return fail_with(NativeExecutionError::BatchCapacityExceeded,
+                             "iteration batch total tokens exceed context n_batch");
         }
 
-        std::vector<SampleSlotTarget> sample_targets;
-        sample_targets.reserve(sampled_req_indices.size());
-        std::expected<void, NativeExecutionFailure> target_ok{};
-        (void)std::ranges::find_if(
-            std::views::iota(std::size_t{0}, sampled_req_indices.size()), [&](std::size_t slot) {
-                const std::size_t req_idx = sampled_req_indices[slot];
-                const auto row = NativeBatchRow::make(sampled_rows[slot]);
-                if (!row.has_value()) {
-                    target_ok = fail_with(NativeExecutionError::SamplingFailed,
-                                          "sampled batch row index is negative");
-                    return true;
-                }
-                const NativeIterationItem& item = items[req_idx];
-                sample_targets.push_back(SampleSlotTarget{
-                    .model = target.model,
-                    .vocab = vocab,
-                    .ctx = target.ctx,
-                    .request_index = req_idx,
-                    .row = *row,
-                    .top_logprobs = item.top_logprobs,
-                    .record_signal = item.record_signal,
-                    .session_state = item.session_state,
-                    .sampler = item.sampler,
-                });
-                return false;
-            });
-        if (!target_ok.has_value()) return std::unexpected(std::move(target_ok).error());
+        auto merged = build_merged_batch_frontier(target, *plan, items);
+        if (!merged.has_value()) return std::unexpected(std::move(merged).error());
 
-        auto outcomes = sample_slots_across_executor(sample_targets, target.sample_threads);
-        if (!outcomes.has_value()) return std::unexpected(std::move(outcomes).error());
+        if (auto retire_ok = retire_samplers_before_batch_decode(target, items, *plan);
+            !retire_ok.has_value()) {
+            return std::unexpected(std::move(retire_ok).error());
+        }
+        if (auto prep_ok = scratch.prepare_iteration(*plan); !prep_ok.has_value()) {
+            return std::unexpected(std::move(prep_ok).error());
+        }
+        const StageDecodeInputs decode_inputs{
+            .input_frame = merged->present ? &merged->desc : nullptr,
+            .input_payload =
+                merged->present && !merged->payload.empty() ? merged->payload.data() : nullptr,
+            .mtp_tokens = {},
+            .mtp_embeddings = {},
+            .glm_dsa_phase_hint = 0,
+        };
+        if (auto decoded = run_checked_decode(target.ctx, scratch.native_batch(),
+                                              plan->total_tokens(), decode_inputs);
+            !decoded.has_value()) {
+            return std::unexpected(std::move(decoded).error());
+        }
 
-        std::vector<skippy::Token> predicted_tokens;
-        std::vector<std::optional<skippy::TokenLogprobs>> sampled_logprobs;
-        predicted_tokens.reserve(outcomes->size());
-        sampled_logprobs.reserve(outcomes->size());
+        llama_synchronize(target.ctx);
 
-        std::ranges::for_each(std::views::iota(std::size_t{0}, outcomes->size()),
-                              [&](std::size_t slot) {
-                                  const SampleSlotValue& item = (*outcomes)[slot];
-                                  predicted_tokens.push_back(item.predicted_token);
-                                  sampled_logprobs.push_back(item.logprobs);
-                                  if (item.signal.has_value()) {
-                                      signals[sample_targets[slot].request_index] = item.signal;
-                                  }
-                              });
+        if (auto rec_ok = record_batch_decoded_items(items); !rec_ok.has_value()) {
+            return std::unexpected(std::move(rec_ok).error());
+        }
 
-        return BatchIterationResult{BatchIterationResult::State{
-            .plan = std::move(*plan),
-            .sampled_request_indices =
-                std::vector<std::size_t>(sampled_req_indices.begin(), sampled_req_indices.end()),
-            .predicted_tokens = std::move(predicted_tokens),
-            .sampled_logprobs = std::move(sampled_logprobs),
-            .signals = std::move(signals),
-        }};
+        return sample_and_finalize_batch_iteration(target, *caps, std::move(*plan), items);
     } catch (const std::bad_alloc&) {
         return std::unexpected(NativeExecutionFailure::out_of_memory());
     } catch (const std::exception& err) {
@@ -1707,5 +2001,307 @@ copy_batched_export_tensor(const BatchedExportSliceTarget& target) noexcept {
                          "batched export tensor copy failed");
     }
 }
+
+std::expected<llama_activation_frame_desc, NativeExecutionFailure>
+to_native_activation_frame_desc(const skippy::ActivationFrameDescriptor& src) noexcept {
+    if (src.parts().size() > LLAMA_ACTIVATION_MAX_PARTS) {
+        return fail_with(NativeExecutionError::FrameValidationFailed,
+                         "activation frame exceeds LLAMA_ACTIVATION_MAX_PARTS");
+    }
+    llama_activation_frame_desc dst{};
+    dst.version = src.version();
+    dst.producer_stage_index = src.producer_stage_index();
+    dst.layer_start = src.layer_start();
+    dst.layer_end = src.layer_end();
+    dst.token_count = src.token_count();
+    dst.sequence_count = src.sequence_count();
+    dst.part_count =
+        static_cast<std::uint32_t>(src.parts().size()); // bounded by: <= LLAMA_ACTIVATION_MAX_PARTS
+    dst.reserved = 0U;
+    dst.payload_bytes = src.payload_bytes();
+    const auto frontier_id = src.frontier_identity();
+    std::ranges::copy(frontier_id.as_bytes(), dst.frontier_identity);
+
+    std::ranges::for_each(std::views::iota(std::size_t{0}, src.parts().size()),
+                          [&](std::size_t idx) noexcept {
+                              const skippy::ActivationPartDescriptor& part = src.parts()[idx];
+                              llama_activation_part_desc& out_part = dst.parts[idx];
+                              std::ranges::copy(part.identity.as_bytes(), out_part.identity);
+                              out_part.ggml_type = part.block_spec.ggml_type_id();
+                              out_part.rank = part.rank.as_u32();
+                              out_part.token_axis = part.token_axis.as_i32();
+                              constexpr std::uint32_t kOptionalPartFlag = 1U;
+                              out_part.flags = part.optional ? kOptionalPartFlag : 0U;
+                              std::ranges::copy(part.dimensions, out_part.dimensions);
+                              std::ranges::copy(part.byte_strides, out_part.byte_strides);
+                              out_part.payload_offset = part.payload_offset;
+                              out_part.payload_bytes = part.payload_bytes;
+                          });
+    return dst;
+}
+
+std::expected<skippy::ActivationFrameDescriptor, NativeExecutionFailure>
+from_native_activation_frame_desc(const llama_activation_frame_desc& src) noexcept {
+    if (src.version != LLAMA_ACTIVATION_FRAME_VERSION ||
+        src.part_count > LLAMA_ACTIVATION_MAX_PARTS) {
+        return fail_with(NativeExecutionError::FrameValidationFailed,
+                         "native activation frame descriptor version or part_count is invalid");
+    }
+    const auto frontier_id = skippy::ActivationIdentity::from_bytes(src.frontier_identity);
+    if (!frontier_id.has_value()) {
+        return fail_with(NativeExecutionError::FrameValidationFailed,
+                         "native activation frame frontier identity is invalid");
+    }
+
+    try {
+        std::vector<skippy::ActivationPartDescriptor> parts;
+        parts.reserve(src.part_count);
+        std::expected<void, NativeExecutionFailure> part_ok{};
+        (void)std::ranges::find_if(
+            std::views::iota(std::uint32_t{0}, src.part_count), [&](std::uint32_t idx) {
+                const llama_activation_part_desc& part = src.parts[idx];
+                const auto id = skippy::ActivationIdentity::from_bytes(part.identity);
+                const auto rank = skippy::ActivationPartRank::make(part.rank);
+                if (!id.has_value() || !rank.has_value()) {
+                    part_ok = fail_with(NativeExecutionError::FrameValidationFailed,
+                                        "native activation part identity or rank is invalid");
+                    return true;
+                }
+                const auto token_axis = skippy::TokenAxis::make(part.token_axis, *rank);
+                if (!token_axis.has_value()) {
+                    part_ok = fail_with(NativeExecutionError::FrameValidationFailed,
+                                        "native activation part token axis is invalid");
+                    return true;
+                }
+                const auto gt = static_cast<ggml_type>(part.ggml_type);
+                const auto block_size = skippy::narrow<std::uint64_t>(ggml_blck_size(gt));
+                const auto type_bytes = skippy::narrow<std::uint64_t>(ggml_type_size(gt));
+                const auto block_spec =
+                    (block_size.has_value() && type_bytes.has_value())
+                        ? skippy::ActivationBlockSpec::make(part.ggml_type, *block_size,
+                                                            *type_bytes)
+                        : std::unexpected(skippy::ActivationLayoutError::InvalidBlockSpec);
+                if (!block_spec.has_value()) {
+                    part_ok = fail_with(NativeExecutionError::FrameValidationFailed,
+                                        "native activation part ggml type is invalid");
+                    return true;
+                }
+                constexpr std::uint32_t kOptionalPartFlag = 1U;
+                skippy::ActivationPartDescriptor dst{
+                    .identity = *id,
+                    .block_spec = *block_spec,
+                    .rank = *rank,
+                    .token_axis = *token_axis,
+                    .optional = (part.flags & kOptionalPartFlag) != 0U,
+                    .dimensions = {},
+                    .byte_strides = {},
+                    .payload_offset = part.payload_offset,
+                    .payload_bytes = part.payload_bytes,
+                };
+                std::ranges::copy(part.dimensions, dst.dimensions.begin());
+                std::ranges::copy(part.byte_strides, dst.byte_strides.begin());
+                parts.push_back(dst);
+                return false;
+            });
+        if (!part_ok.has_value()) return std::unexpected(std::move(part_ok).error());
+
+        return skippy::ActivationFrameDescriptor::from_spec({
+            .version = src.version,
+            .producer_stage_index = src.producer_stage_index,
+            .layer_start = src.layer_start,
+            .layer_end = src.layer_end,
+            .token_count = src.token_count,
+            .sequence_count = src.sequence_count,
+            .frontier_identity = *frontier_id,
+            .parts = std::move(parts),
+            .payload_bytes = src.payload_bytes,
+        });
+    } catch (const std::bad_alloc&) {
+        return std::unexpected(NativeExecutionFailure::out_of_memory());
+    } catch (const std::exception& err) {
+        return fail_from_exception(NativeExecutionError::FrameValidationFailed,
+                                   "failed to parse native activation frame", err);
+    } catch (...) {
+        return fail_with(NativeExecutionError::FrameValidationFailed,
+                         "failed to parse native activation frame");
+    }
+}
+
+// NOLINTBEGIN(skippy-no-raw-pointer): borrowed non-owning llama_context handle
+std::expected<void, NativeExecutionFailure> decode_stage_checked(llama_context* ctx,
+                                                                 llama_batch batch,
+                                                                 const StageDecodeInputs& inputs,
+                                                                 std::size_t token_count) noexcept {
+    if (ctx == nullptr) {
+        return fail_with(NativeExecutionError::InvalidArgument, "llama context is required");
+    }
+    std::int32_t decode_rc = 0;
+    try {
+        decode_rc = llama_decode_stage(
+            ctx, batch, inputs.input_frame, inputs.input_payload,
+            inputs.mtp_tokens.empty() ? nullptr : inputs.mtp_tokens.data(),
+            inputs.mtp_tokens.size(),
+            inputs.mtp_embeddings.empty() ? nullptr : inputs.mtp_embeddings.data(),
+            inputs.mtp_n_embd, inputs.mtp_pos_start, inputs.glm_dsa_phase_hint);
+    } catch (const std::bad_alloc&) {
+        return std::unexpected(NativeExecutionFailure::out_of_memory());
+    } catch (const std::exception& err) {
+        return fail_from_exception(NativeExecutionError::DecodeFailed, "llama_decode_stage threw",
+                                   err);
+    } catch (...) {
+        return fail_with(NativeExecutionError::DecodeFailed, "llama_decode_stage threw");
+    }
+    if (decode_rc != 0) {
+        try {
+            return fail_with(NativeExecutionError::DecodeFailed,
+                             "llama_decode_stage failed with status " + std::to_string(decode_rc) +
+                                 " for " + std::to_string(token_count) + " tokens");
+        } catch (...) {
+            return std::unexpected(NativeExecutionFailure::out_of_memory());
+        }
+    }
+    return {};
+}
+
+namespace {
+
+template <typename ReserveFn>
+[[nodiscard]] std::expected<void, NativeExecutionFailure>
+read_context_activation_frame_impl(const llama_context* ctx, const ActivationFrameReadoutSpec& spec,
+                                   llama_activation_frame_desc& out_desc,
+                                   ReserveFn&& reserve_bytes) noexcept {
+    if (ctx == nullptr) {
+        return fail_with(NativeExecutionError::InvalidArgument, "llama context is required");
+    }
+
+    try {
+        out_desc = {};
+        out_desc.version = LLAMA_ACTIVATION_FRAME_VERSION;
+        out_desc.producer_stage_index = spec.producer_stage_index;
+        out_desc.layer_start = spec.layer_range.start;
+        out_desc.layer_end = spec.layer_range.end;
+        out_desc.token_count = spec.token_count;
+        out_desc.sequence_count = spec.sequence_count;
+        std::ranges::copy(spec.frontier_identity.as_bytes(), out_desc.frontier_identity);
+
+        const std::size_t export_count = llama_context_activation_export_count(ctx);
+        if (export_count == 0U) {
+            reserve_bytes(std::size_t{0});
+            return {};
+        }
+        if (export_count > LLAMA_ACTIVATION_MAX_PARTS) {
+            return fail_with(NativeExecutionError::ExportCopyFailed,
+                             "live context exports exceed LLAMA_ACTIVATION_MAX_PARTS");
+        }
+        out_desc.part_count =
+            static_cast<std::uint32_t>(export_count); // bounded by: <= LLAMA_ACTIVATION_MAX_PARTS
+
+        std::array<const ggml_tensor*, LLAMA_ACTIVATION_MAX_PARTS> tensors{};
+        std::size_t total_bytes = 0U;
+        std::expected<void, NativeExecutionFailure> collect_ok{};
+        (void)std::ranges::find_if(
+            std::views::iota(std::size_t{0}, export_count), [&](std::size_t idx) {
+                llama_activation_part_desc& part = out_desc.parts[idx];
+                const ggml_tensor* tensor = nullptr;
+                if (!llama_context_activation_export_at(ctx, idx, &part, &tensor) ||
+                    tensor == nullptr) {
+                    collect_ok = fail_with(NativeExecutionError::ExportCopyFailed,
+                                           "live activation export descriptor is unavailable");
+                    return true;
+                }
+                const auto part_bytes = skippy::narrow<std::size_t>(part.payload_bytes);
+                if (!part_bytes.has_value()) {
+                    collect_ok = fail_with(NativeExecutionError::ExportCopyFailed,
+                                           "activation export part payload exceeds size_t");
+                    return true;
+                }
+                part.payload_offset = static_cast<std::uint64_t>(total_bytes);
+                const auto next_total = skippy::checked_add<std::size_t>(total_bytes, *part_bytes);
+                if (!next_total.has_value()) {
+                    collect_ok = fail_with(NativeExecutionError::ExportCopyFailed,
+                                           "activation export frame payload overflows size_t");
+                    return true;
+                }
+                total_bytes = *next_total;
+                tensors[idx] = tensor;
+                return false;
+            });
+        if (!collect_ok.has_value()) return std::unexpected(std::move(collect_ok).error());
+
+        out_desc.payload_bytes = static_cast<std::uint64_t>(total_bytes);
+        const std::span<std::byte> dst_span = reserve_bytes(total_bytes);
+        if (dst_span.size() < total_bytes) {
+            return fail_with(NativeExecutionError::ExportCopyFailed,
+                             "activation export destination buffer is smaller than required");
+        }
+
+        const auto parsed_desc = from_native_activation_frame_desc(out_desc);
+        if (!parsed_desc.has_value()) {
+            return std::unexpected(parsed_desc.error());
+        }
+
+        std::expected<void, NativeExecutionFailure> copy_ok{};
+        (void)std::ranges::find_if(
+            std::views::iota(std::size_t{0}, export_count), [&](std::size_t idx) {
+                const skippy::ActivationPartDescriptor& dst_part = parsed_desc->parts()[idx];
+                if (dst_part.payload_bytes == 0U) return false;
+                const ggml_tensor* const tensor = tensors[idx];
+                const std::size_t axis = dst_part.token_axis.as_index();
+                const auto total_tokens = skippy::narrow<std::size_t>(tensor->ne[axis]);
+                if (!total_tokens.has_value() || *total_tokens == 0U) {
+                    copy_ok = fail_with(NativeExecutionError::ExportCopyFailed,
+                                        "live export tensor token axis extent is invalid");
+                    return true;
+                }
+                auto copied = copy_batched_export_tensor(BatchedExportSliceTarget{
+                    .source_tensor = tensor,
+                    .destination_part = dst_part,
+                    .batch_total_tokens = *total_tokens,
+                    .request_token_offset = 0U,
+                    .request_token_count = *total_tokens,
+                    .destination_payload = dst_span,
+                });
+                if (!copied.has_value()) {
+                    copy_ok = std::unexpected(std::move(copied).error());
+                    return true;
+                }
+                return false;
+            });
+        return copy_ok;
+    } catch (const std::bad_alloc&) {
+        return std::unexpected(NativeExecutionFailure::out_of_memory());
+    } catch (const std::exception& err) {
+        return fail_from_exception(NativeExecutionError::ExportCopyFailed,
+                                   "failed to read context activation frame", err);
+    } catch (...) {
+        return fail_with(NativeExecutionError::ExportCopyFailed,
+                         "failed to read context activation frame");
+    }
+}
+
+} // namespace
+
+std::expected<void, NativeExecutionFailure>
+read_context_activation_frame(const llama_context* ctx, const ActivationFrameReadoutSpec& spec,
+                              llama_activation_frame_desc& out_desc,
+                              std::vector<std::byte>& out_payload) noexcept {
+    return read_context_activation_frame_impl(ctx, spec, out_desc,
+                                              [&](std::size_t needed) -> std::span<std::byte> {
+                                                  out_payload.resize(needed);
+                                                  return out_payload;
+                                              });
+}
+
+std::expected<void, NativeExecutionFailure>
+read_context_activation_frame_into(const llama_context* ctx, const ActivationFrameReadoutSpec& spec,
+                                   PreparedExport& out_export) noexcept {
+    return read_context_activation_frame_impl(
+        ctx, spec, out_export.desc, [&](std::size_t needed) -> std::span<std::byte> {
+            const std::span<std::byte> span = out_export.reserve(needed);
+            out_export.set_written(needed);
+            return span;
+        });
+}
+// NOLINTEND(skippy-no-raw-pointer)
 
 } // namespace skippy::llama

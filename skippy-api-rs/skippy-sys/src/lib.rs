@@ -2359,6 +2359,9 @@ pub mod ffi {
         logprobs: SessionTokenLogprobsRecord,
         has_signal: bool,
         signal: TokenSignalRecord,
+        has_output_frame: bool,
+        output_frame: ActivationFrameDescRecord,
+        output_payload: Vec<u8>,
     }
 
     #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -2452,6 +2455,11 @@ pub mod ffi {
     }
 
     #[derive(Debug, Clone)]
+    struct BatchIterationPayloadRecord {
+        bytes: Vec<u8>,
+    }
+
+    #[derive(Debug, Clone)]
     struct BatchIterationResultRecord {
         status: ExecutionStatus,
         plan_error: StagePlanRejectCode,
@@ -2461,6 +2469,7 @@ pub mod ffi {
         predicted_tokens: Vec<i32>,
         sampled_logprobs: Vec<BatchIterationOptLogprobsRecord>,
         signals: Vec<BatchIterationOptSignalRecord>,
+        output_payloads: Vec<BatchIterationPayloadRecord>,
     }
 
     #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
@@ -2490,14 +2499,53 @@ pub mod ffi {
         ops: Vec<ExportSliceOpRecord>,
     }
 
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+    struct ActivationFrameReadoutSpecRecord {
+        producer_stage_index: i32,
+        layer_start: i32,
+        layer_end: i32,
+        token_count: u32,
+        sequence_count: u32,
+        frontier_identity: [u8; 32],
+    }
+
+    #[derive(Debug, Clone)]
+    struct ActivationFrameReadoutResult {
+        status: ExecutionStatus,
+        plan_error: StagePlanRejectCode,
+        error: String,
+        has_frame: bool,
+        desc: ActivationFrameDescRecord,
+        payload: Vec<u8>,
+    }
+
+    struct VerifyWindowHostResult {
+        status: StateStatus,
+        host: UniquePtr<VerifyWindowHostHandle>,
+        error: String,
+    }
+
+    #[derive(Debug, Clone)]
+    struct MtpCaptureTakeResult {
+        status: MtpErrorCode,
+        data: Vec<f32>,
+        error: String,
+    }
+
     #[derive(Debug, Clone)]
     struct VerifyFrameRequestRecord {
-        has_sampling: bool,
-        sampling: SamplingPolicyRecord,
         has_input_desc: bool,
         input_desc: ActivationFrameDescRecord,
-        output_payload_capacity: usize,
+        emit_activation_frame: bool,
+        is_terminal_stage: bool,
         max_draft_tokens: usize,
+        stage_layer_start: i32,
+        stage_layer_end: i32,
+        producer_stage_index: i32,
+        output_frontier_identity: [u8; 32],
+        has_top_logprobs: bool,
+        top_logprobs: u32,
+        record_signal: bool,
     }
 
     #[derive(Debug, Clone)]
@@ -2506,6 +2554,9 @@ pub mod ffi {
         has_output_desc: bool,
         output_desc: ActivationFrameDescRecord,
         mtp_draft: MtpDraftProposalRecord,
+        sampled_logprobs: Vec<SessionTokenLogprobsRecord>,
+        has_last_signal: bool,
+        last_signal: TokenSignalRecord,
         error: String,
     }
 
@@ -2594,16 +2645,50 @@ pub mod ffi {
         /// readout and embed pays. Read from the session, never configured.
         fn staged_batch_width(self: &Bridge, session: &StagedSession) -> i32;
 
+        /// Host-owned verify window checkpoints, scratch batch, and MTP prefix state.
+        type VerifyWindowHostHandle;
+
+        fn new_verify_window_host() -> VerifyWindowHostResult;
+        fn reset(self: Pin<&mut VerifyWindowHostHandle>);
+        #[allow(clippy::missing_safety_doc)]
+        unsafe fn sync_mtp_target_inputs(
+            self: Pin<&mut VerifyWindowHostHandle>,
+            handles: BorrowedMtpTargetHandles,
+            input_spec: MtpSyncInputSpecRecord,
+            token_ids: &[i32],
+            input_embeddings: &[f32],
+        ) -> MtpNativeOpResult;
+        #[allow(clippy::missing_safety_doc)]
+        unsafe fn propose_mtp_next_draft(
+            self: Pin<&mut VerifyWindowHostHandle>,
+            handles: BorrowedMtpTargetHandles,
+            request: MtpProposeRequestRecord,
+        ) -> MtpNativeDraftResult;
+
+        fn staged_settle_verify_before_decode(
+            self: Pin<&mut Bridge>,
+            session: Pin<&mut StagedSession>,
+            host: Pin<&mut VerifyWindowHostHandle>,
+            session_state: &SessionStateHandle,
+        ) -> BorrowedStateOpResult;
+
         fn staged_verify_tokens(
             self: Pin<&mut Bridge>,
             session: Pin<&mut StagedSession>,
+            host: Pin<&mut VerifyWindowHostHandle>,
+            session_state: Pin<&mut SessionStateHandle>,
             tokens: &[i32],
             predicted_out: &mut Vec<i32>,
         ) -> BorrowedStateOpResult;
 
-        fn staged_verify_tokens_frame_sampled(
+        #[allow(clippy::missing_safety_doc)]
+        #[allow(clippy::too_many_arguments)]
+        unsafe fn staged_verify_tokens_frame_sampled(
             self: Pin<&mut Bridge>,
             session: Pin<&mut StagedSession>,
+            host: Pin<&mut VerifyWindowHostHandle>,
+            session_state: Pin<&mut SessionStateHandle>,
+            sampler: *mut ChatSamplerHandle,
             tokens: &[i32],
             request: &VerifyFrameRequestRecord,
             input_payload: &[u8],
@@ -2611,19 +2696,80 @@ pub mod ffi {
             output_payload_out: &mut Vec<u8>,
         ) -> VerifyFrameResult;
 
-        fn staged_trim_session(
+        #[allow(clippy::missing_safety_doc)]
+        unsafe fn staged_trim_session(
             self: Pin<&mut Bridge>,
             session: Pin<&mut StagedSession>,
+            host: Pin<&mut VerifyWindowHostHandle>,
+            session_state: Pin<&mut SessionStateHandle>,
+            sampler: *mut ChatSamplerHandle,
             target: i32,
         ) -> BorrowedStateOpResult;
 
         fn staged_retire_verify_checkpoint(
             self: Pin<&mut Bridge>,
             session: Pin<&mut StagedSession>,
+            host: Pin<&mut VerifyWindowHostHandle>,
             spec: VerifyRetireSpecRecord,
         ) -> BorrowedStateOpResult;
 
-        fn staged_verify_rollback_counts(self: &Bridge, session: &StagedSession) -> StagedVerifyRollbackCountsResult;
+        fn staged_verify_rollback_counts(
+            self: &Bridge,
+            session: &StagedSession,
+            host: &VerifyWindowHostHandle,
+        ) -> StagedVerifyRollbackCountsResult;
+
+        #[allow(clippy::missing_safety_doc)]
+        unsafe fn borrowed_settle_verify_before_decode(
+            session: *mut BorrowedSkippySession,
+            host: Pin<&mut VerifyWindowHostHandle>,
+            session_state: &SessionStateHandle,
+        ) -> BorrowedStateOpResult;
+
+        #[allow(clippy::missing_safety_doc)]
+        unsafe fn borrowed_verify_tokens(
+            session: *mut BorrowedSkippySession,
+            host: Pin<&mut VerifyWindowHostHandle>,
+            session_state: Pin<&mut SessionStateHandle>,
+            tokens: &[i32],
+            predicted_out: &mut Vec<i32>,
+        ) -> BorrowedStateOpResult;
+
+        #[allow(clippy::missing_safety_doc)]
+        #[allow(clippy::too_many_arguments)]
+        unsafe fn borrowed_verify_tokens_frame_sampled(
+            session: *mut BorrowedSkippySession,
+            host: Pin<&mut VerifyWindowHostHandle>,
+            session_state: Pin<&mut SessionStateHandle>,
+            sampler: *mut ChatSamplerHandle,
+            tokens: &[i32],
+            request: &VerifyFrameRequestRecord,
+            input_payload: &[u8],
+            predicted_out: &mut Vec<i32>,
+            output_payload_out: &mut Vec<u8>,
+        ) -> VerifyFrameResult;
+
+        #[allow(clippy::missing_safety_doc)]
+        unsafe fn borrowed_trim_session(
+            session: *mut BorrowedSkippySession,
+            host: Pin<&mut VerifyWindowHostHandle>,
+            session_state: Pin<&mut SessionStateHandle>,
+            sampler: *mut ChatSamplerHandle,
+            target: i32,
+        ) -> BorrowedStateOpResult;
+
+        #[allow(clippy::missing_safety_doc)]
+        unsafe fn borrowed_retire_verify_checkpoint(
+            session: *mut BorrowedSkippySession,
+            host: Pin<&mut VerifyWindowHostHandle>,
+            spec: VerifyRetireSpecRecord,
+        ) -> BorrowedStateOpResult;
+
+        #[allow(clippy::missing_safety_doc)]
+        unsafe fn borrowed_verify_rollback_counts(
+            session: *const BorrowedSkippySession,
+            host: &VerifyWindowHostHandle,
+        ) -> StagedVerifyRollbackCountsResult;
 
         /// Reads the model's family from its GGUF architecture.
         fn model_family(self: &Bridge, path: &str) -> ModelFamily;
@@ -2726,6 +2872,8 @@ pub mod ffi {
         type BorrowedLlamaModel;
         /// Opaque borrowed `::llama_context` pointer target.
         type BorrowedLlamaContext;
+        /// Opaque borrowed `::skippy_session` pointer target.
+        type BorrowedSkippySession;
 
         /// Computes distribution uncertainty and top-2 token signal from a borrowed
         /// native `llama_model*` and `llama_context*` at `logits_index`.
@@ -3299,6 +3447,12 @@ pub mod ffi {
             destination_payload: &mut [u8],
         ) -> ExportSliceResult;
 
+        #[allow(clippy::missing_safety_doc)]
+        unsafe fn read_context_activation_frame(
+            ctx: *const BorrowedLlamaContext,
+            spec: &ActivationFrameReadoutSpecRecord,
+        ) -> ActivationFrameReadoutResult;
+
         // --- VerifyCheckpointPool, VerifyWindowLedger & MTP ---
 
         /// Pure-core reusable verify checkpoint buffer (`skippy::VerifyCheckpoint`).
@@ -3545,6 +3699,15 @@ pub mod ffi {
             state: Pin<&mut MtpPrefixStateHandle>,
             scratch: Pin<&mut MtpScratchHandle>,
         ) -> MtpNativeDraftResult;
+
+        #[allow(clippy::missing_safety_doc)]
+        unsafe fn companion_mtp_context(ctx: *const BorrowedLlamaContext) -> *mut BorrowedLlamaContext;
+
+        #[allow(clippy::missing_safety_doc)]
+        unsafe fn configure_external_mtp_capture(ctx: *mut BorrowedLlamaContext, enable: bool) -> MtpNativeOpResult;
+
+        #[allow(clippy::missing_safety_doc)]
+        unsafe fn take_external_mtp_embeddings(ctx: *mut BorrowedLlamaContext) -> MtpCaptureTakeResult;
     }
 
     // The cancellation poll `transcribe` calls back into. cxx turns the one
@@ -3619,6 +3782,9 @@ unsafe impl Send for ffi::MtpPrefixStateHandle {}
 
 // `skippy::llama::MtpScratch` declares itself *not thread-affine; serialise calls*.
 unsafe impl Send for ffi::MtpScratchHandle {}
+
+// `skippy::llama::VerifyWindowHostState` declares itself *not thread-affine; serialise calls*.
+unsafe impl Send for ffi::VerifyWindowHostHandle {}
 
 pub mod mtp_ffi {
     use crate::ffi::BorrowedLlamaContext;

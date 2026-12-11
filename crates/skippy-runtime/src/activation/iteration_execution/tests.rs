@@ -4,21 +4,7 @@ use super::*;
 /// Serial decode accepts an explicit decode phase with a matching live position.
 #[test]
 fn serial_decode_accepts_explicit_phase_and_matching_position() {
-    let mut session = StageSession {
-        raw: ptr::null_mut(),
-        model_raw: ptr::null(),
-        model: None,
-        token_count: 4,
-        borrowed_prefix_tokens: None,
-        terminal_stage: true,
-        full_model_only: true,
-        batched_activation_exports: true,
-        dflash: None,
-        dflash_split: None,
-        signal_history: Vec::new(),
-        token_history: Vec::new(),
-        state: skippy::SessionState::new().expect("test session state"),
-    };
+    let mut session = StageSession::detached_with(4, true, true, true);
     let request = IterationBatchRequest {
         session: &mut session,
         token_ids: &[7],
@@ -36,21 +22,7 @@ fn serial_decode_accepts_explicit_phase_and_matching_position() {
 #[test]
 fn serial_decode_accepts_framed_origin_for_recurrent_downstream_stage() {
     for positions in [&[][..], &[0][..]] {
-        let mut session = StageSession {
-            raw: ptr::null_mut(),
-            model_raw: ptr::null(),
-            model: None,
-            token_count: 0,
-            borrowed_prefix_tokens: None,
-            terminal_stage: true,
-            full_model_only: true,
-            batched_activation_exports: true,
-            dflash: None,
-            dflash_split: None,
-            signal_history: Vec::new(),
-            token_history: Vec::new(),
-            state: skippy::SessionState::new().expect("test session state"),
-        };
+        let mut session = StageSession::detached_with(0, true, true, true);
         let frame = ActivationFrame {
             desc: activation_desc(1),
             payload: vec![1],
@@ -78,21 +50,7 @@ fn serial_decode_rejects_invalid_decode_shapes() {
         (4, &[7][..], &[3][..], true),
         (4, &[7][..], &[][..], false),
     ] {
-        let mut session = StageSession {
-            raw: ptr::null_mut(),
-            model_raw: ptr::null(),
-            model: None,
-            token_count: session_tokens,
-            borrowed_prefix_tokens: None,
-            terminal_stage: true,
-            full_model_only: true,
-            batched_activation_exports: true,
-            dflash: None,
-            dflash_split: None,
-            signal_history: Vec::new(),
-            token_history: Vec::new(),
-            state: skippy::SessionState::new().expect("test session state"),
-        };
+        let mut session = StageSession::detached_with(session_tokens, true, true, true);
         let request = IterationBatchRequest {
             session: &mut session,
             token_ids,
@@ -110,21 +68,7 @@ fn serial_decode_rejects_invalid_decode_shapes() {
 /// A single-token prefill tail retains prefill semantics.
 #[test]
 fn one_token_prefill_tail_is_explicitly_not_decode() {
-    let mut session = StageSession {
-        raw: ptr::null_mut(),
-        model_raw: ptr::null(),
-        model: None,
-        token_count: 4,
-        borrowed_prefix_tokens: None,
-        terminal_stage: true,
-        full_model_only: true,
-        batched_activation_exports: true,
-        dflash: None,
-        dflash_split: None,
-        signal_history: Vec::new(),
-        token_history: Vec::new(),
-        state: skippy::SessionState::new().expect("test session state"),
-    };
+    let mut session = StageSession::detached_with(4, true, true, true);
     let request = IterationBatchRequest {
         session: &mut session,
         token_ids: &[7],
@@ -140,21 +84,7 @@ fn one_token_prefill_tail_is_explicitly_not_decode() {
 /// Intermediate stages do not fabricate sampled-token outputs.
 #[test]
 fn serial_iteration_omits_samples_for_intermediate_stages() {
-    let mut session = StageSession {
-        raw: ptr::null_mut(),
-        model_raw: ptr::null(),
-        model: None,
-        token_count: 4,
-        borrowed_prefix_tokens: None,
-        terminal_stage: false,
-        full_model_only: false,
-        batched_activation_exports: true,
-        dflash: None,
-        dflash_split: None,
-        signal_history: Vec::new(),
-        token_history: Vec::new(),
-        state: skippy::SessionState::new().expect("test session state"),
-    };
+    let mut session = StageSession::detached_with(4, false, false, true);
     let request = IterationBatchRequest {
         session: &mut session,
         token_ids: &[7],
@@ -190,21 +120,12 @@ fn iteration_samples_reject_duplicate_or_out_of_range_indexes() {
 
 /// Open a small native session for iteration-batch regression fixtures.
 fn batch_session(terminal_stage: bool, batched_activation_exports: bool) -> StageSession {
-    StageSession {
-        raw: ptr::null_mut(),
-        model_raw: ptr::null(),
-        model: None,
-        token_count: 0,
-        borrowed_prefix_tokens: None,
+    StageSession::detached_with(
+        0,
         terminal_stage,
-        full_model_only: terminal_stage,
+        terminal_stage,
         batched_activation_exports,
-        dflash: None,
-        dflash_split: None,
-        signal_history: Vec::new(),
-        token_history: Vec::new(),
-        state: skippy::SessionState::new().expect("test session state"),
-    }
+    )
 }
 
 /// Construct one decode request with explicit sampling and phase metadata.

@@ -25,7 +25,11 @@ FAILED=0
 # The umbrella (include/skippy.h) aggregates every capability header, so it
 # is the header most likely to break from a per-capability change; it must
 # be checked alongside include/skippy/*.h, not skipped.
-for header in "$UMBRELLA_HEADER" "$HEADER_DIR"/*.h; do
+for header in \
+    "$LLAMA_WORKDIR/include/llama-stage.h" \
+    "$LLAMA_WORKDIR/include/llama-state.h" \
+    "$UMBRELLA_HEADER" \
+    "$HEADER_DIR"/*.h; do
   rel="${header#"$LLAMA_WORKDIR"/include/}"
 
   if ! "$CC_BIN" -std=c11 -Wall -Wextra -Werror \

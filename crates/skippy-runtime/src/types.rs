@@ -1,13 +1,9 @@
-use std::ffi::c_char;
-
 use anyhow::{Context, Result, anyhow, bail};
 use skippy::TensorRole;
 use skippy_ffi::{
     ACTIVATION_MAX_PARTS, ActivationBoundaryDesc as RawActivationBoundaryDesc,
-    ActivationDesc as RawActivationDesc, ActivationPartDesc as RawActivationPartDesc,
-    KvPageComponentDesc as RawKvPageComponentDesc, KvPageDesc as RawKvPageDesc,
-    LogitBias as RawLogitBias, MAX_DRY_SEQUENCE_BREAKER_BYTES, MAX_DRY_SEQUENCE_BREAKERS,
-    MAX_SAMPLERS, SamplingConfig as RawSamplingConfig,
+    ActivationPartDesc as RawActivationPartDesc, KvPageComponentDesc as RawKvPageComponentDesc,
+    KvPageDesc as RawKvPageDesc,
 };
 
 pub const MAX_LOGIT_BIAS: usize = 256;
@@ -114,22 +110,59 @@ impl From<RawActivationPartDesc> for ActivationPartDesc {
 }
 
 impl ActivationPartDesc {
-    fn as_raw(self) -> RawActivationPartDesc {
-        RawActivationPartDesc {
+    pub fn is_optional(self) -> bool {
+        self.flags & skippy_ffi::ACTIVATION_PART_OPTIONAL != 0
+    }
+
+    pub(crate) fn to_skippy_spec(self) -> Result<skippy::ActivationPartSpec> {
+        Ok(skippy::ActivationPartSpec {
             identity: self.identity,
-            ggml_type: self.ggml_type,
+            block_spec: skippy::ActivationBlockSpec {
+                ggml_type_id: self.ggml_type,
+                block_size: 1,
+                type_bytes: ggml_type_bytes(self.ggml_type)?,
+            },
             rank: self.rank,
             token_axis: self.token_axis,
-            flags: self.flags,
+            optional: self.is_optional(),
+            dimensions: self.dimensions,
+        })
+    }
+
+    pub(crate) fn to_skippy_descriptor(self) -> Result<skippy::ActivationPartDescriptor> {
+        Ok(skippy::ActivationPartDescriptor {
+            identity: self.identity,
+            block_spec: skippy::ActivationBlockSpec {
+                ggml_type_id: self.ggml_type,
+                block_size: 1,
+                type_bytes: ggml_type_bytes(self.ggml_type)?,
+            },
+            rank: self.rank,
+            token_axis: self.token_axis,
+            optional: self.is_optional(),
             dimensions: self.dimensions,
             byte_strides: self.byte_strides,
             payload_offset: self.payload_offset,
             payload_bytes: self.payload_bytes,
-        }
+        })
     }
 
-    pub fn is_optional(self) -> bool {
-        self.flags & skippy_ffi::ACTIVATION_PART_OPTIONAL != 0
+    pub(crate) fn from_skippy_descriptor(desc: &skippy::ActivationPartDescriptor) -> Self {
+        Self {
+            identity: desc.identity,
+            ggml_type: desc.block_spec.ggml_type_id,
+            rank: desc.rank,
+            token_axis: desc.token_axis,
+            flags: if desc.optional {
+                skippy_ffi::ACTIVATION_PART_OPTIONAL
+            } else {
+                0
+            },
+            dimensions: desc.dimensions,
+            byte_strides: desc.byte_strides,
+            payload_offset: desc.payload_offset,
+            payload_bytes: desc.payload_bytes,
+        }
     }
 }
 
@@ -206,6 +239,20 @@ impl ActivationBoundaryDesc {
             ggml_type_bytes(part.ggml_type)?;
         }
         Ok(())
+    }
+
+    pub(crate) fn to_skippy(&self) -> Result<skippy::ActivationBoundarySpec> {
+        let parts = self
+            .parts()?
+            .iter()
+            .copied()
+            .map(ActivationPartDesc::to_skippy_spec)
+            .collect::<Result<Vec<_>>>()?;
+        Ok(skippy::ActivationBoundarySpec {
+            version: self.version,
+            frontier_identity: self.frontier_identity,
+            parts,
+        })
     }
 
     pub fn payload_bytes_hint(self, edge: &str, token_count: u32) -> Result<Option<u64>> {
@@ -297,53 +344,58 @@ impl ActivationDesc {
         Ok(&self.parts[..count])
     }
 
-    pub(crate) fn as_raw(&self) -> RawActivationDesc {
-        RawActivationDesc {
+    pub(crate) fn to_skippy(&self) -> Result<skippy::ActivationFrameDescriptor> {
+        let parts = self
+            .parts()?
+            .iter()
+            .copied()
+            .map(ActivationPartDesc::to_skippy_descriptor)
+            .collect::<Result<Vec<_>>>()?;
+        Ok(skippy::ActivationFrameDescriptor {
             version: self.version,
             producer_stage_index: self.producer_stage_index,
             layer_start: self.layer_start,
             layer_end: self.layer_end,
             token_count: self.token_count,
             sequence_count: self.sequence_count,
-            part_count: self.part_count,
-            reserved: 0,
-            payload_bytes: self.payload_bytes,
             frontier_identity: self.frontier_identity,
-            parts: self.parts.map(ActivationPartDesc::as_raw),
+            parts,
+            payload_bytes: self.payload_bytes,
+        })
+    }
+
+    pub(crate) fn from_skippy(desc: &skippy::ActivationFrameDescriptor) -> Result<Self> {
+        if desc.parts.len() > ACTIVATION_MAX_PARTS {
+            bail!(
+                "activation frame part count {} exceeds maximum {}",
+                desc.parts.len(),
+                ACTIVATION_MAX_PARTS
+            );
         }
+        let mut parts = [ActivationPartDesc::default(); ACTIVATION_MAX_PARTS];
+        for (dst, src) in parts.iter_mut().zip(&desc.parts) {
+            *dst = ActivationPartDesc::from_skippy_descriptor(src);
+        }
+        let part_count =
+            u32::try_from(desc.parts.len()).context("activation part count exceeds u32")?;
+        Ok(Self {
+            version: desc.version,
+            producer_stage_index: desc.producer_stage_index,
+            layer_start: desc.layer_start,
+            layer_end: desc.layer_end,
+            token_count: desc.token_count,
+            sequence_count: desc.sequence_count,
+            part_count,
+            payload_bytes: desc.payload_bytes,
+            frontier_identity: desc.frontier_identity,
+            parts,
+        })
     }
 }
 
-impl From<RawActivationDesc> for ActivationDesc {
-    fn from(raw: RawActivationDesc) -> Self {
-        Self {
-            version: raw.version,
-            producer_stage_index: raw.producer_stage_index,
-            layer_start: raw.layer_start,
-            layer_end: raw.layer_end,
-            token_count: raw.token_count,
-            sequence_count: raw.sequence_count,
-            part_count: raw.part_count,
-            payload_bytes: raw.payload_bytes,
-            frontier_identity: raw.frontier_identity,
-            parts: raw.parts.map(ActivationPartDesc::from),
-        }
-    }
-}
-
-pub(crate) fn empty_raw_activation_desc() -> RawActivationDesc {
-    RawActivationDesc {
-        version: 0,
-        producer_stage_index: -1,
-        layer_start: 0,
-        layer_end: 0,
-        token_count: 0,
-        sequence_count: 0,
-        part_count: 0,
-        reserved: 0,
-        payload_bytes: 0,
-        frontier_identity: [0; skippy_ffi::ACTIVATION_IDENTITY_BYTES],
-        parts: [RawActivationPartDesc::default(); ACTIVATION_MAX_PARTS],
+impl From<skippy::ActivationFrameDescriptor> for ActivationDesc {
+    fn from(desc: skippy::ActivationFrameDescriptor) -> Self {
+        Self::from_skippy(&desc).expect("skippy ActivationFrameDescriptor exceeds runtime part cap")
     }
 }
 
@@ -890,7 +942,7 @@ impl SamplingConfig {
             .resolve_for_output(max_output_tokens as usize);
     }
 
-    pub(crate) fn as_raw(&self) -> Result<RawSamplingConfig> {
+    pub(crate) fn to_sampling_policy(&self) -> Result<skippy::SamplingPolicy> {
         if self.penalty_last_n < -1 || self.dry.penalty_last_n < -1 {
             return Err(anyhow!(
                 "sampling penalty windows must be greater than or equal to -1"
@@ -899,10 +951,10 @@ impl SamplingConfig {
         if self.logit_bias.len() > MAX_LOGIT_BIAS {
             return Err(anyhow!("sampling logit_bias exceeds the native limit"));
         }
-        if self.samplers.len() > MAX_SAMPLERS {
+        if self.samplers.len() > skippy::MAX_SAMPLERS {
             return Err(anyhow!("sampling sampler order exceeds the native limit"));
         }
-        if self.dry.sequence_breakers.len() > MAX_DRY_SEQUENCE_BREAKERS {
+        if self.dry.sequence_breakers.len() > skippy::MAX_DRY_SEQUENCE_BREAKERS {
             return Err(anyhow!(
                 "sampling DRY sequence breakers exceed the native count limit"
             ));
@@ -911,7 +963,7 @@ impl SamplingConfig {
             .dry
             .sequence_breakers
             .iter()
-            .any(|value| value.len() >= MAX_DRY_SEQUENCE_BREAKER_BYTES)
+            .any(|value| value.len() >= skippy::MAX_DRY_SEQUENCE_BREAKER_BYTES)
         {
             return Err(anyhow!(
                 "sampling DRY sequence breaker exceeds the native byte limit"
@@ -926,45 +978,33 @@ impl SamplingConfig {
                 crate::MAX_TOP_LOGPROBS
             ));
         }
-        let mut logit_bias = [RawLogitBias {
-            token: 0,
-            bias: 0.0,
-        }; MAX_LOGIT_BIAS];
-        for (target, source) in logit_bias.iter_mut().zip(&self.logit_bias) {
-            *target = RawLogitBias {
-                token: source.token_id,
-                bias: source.bias,
-            };
-        }
-        let mut samplers = [0_u32; MAX_SAMPLERS];
-        for (target, source) in samplers.iter_mut().zip(&self.samplers) {
-            *target = sampler_id(source)
-                .ok_or_else(|| anyhow!("sampling sampler order contains {source:?}"))?;
-        }
-        let mut dry_sequence_breakers =
-            [[0_u8; MAX_DRY_SEQUENCE_BREAKER_BYTES]; MAX_DRY_SEQUENCE_BREAKERS];
-        for (target, source) in dry_sequence_breakers
-            .iter_mut()
-            .zip(self.dry.sequence_breakers.iter())
-        {
-            let bytes = source.as_bytes();
-            let length = bytes.len();
-            target[..length].copy_from_slice(&bytes[..length]);
-        }
-        Ok(RawSamplingConfig {
-            version: 4,
-            flags: u32::from(self.enabled)
-                | (u32::from(self.ignore_eos) << 1)
-                | if self.top_logprobs.is_some() {
-                    skippy_ffi::SAMPLING_FLAG_LOGPROBS
-                } else {
-                    0
-                }
-                | if self.indexed_draw {
-                    skippy_ffi::SAMPLING_FLAG_INDEXED_DRAW
-                } else {
-                    0
-                },
+        let mirostat_mode = match self.mirostat_mode {
+            0 => skippy::MirostatMode::Disabled,
+            1 => skippy::MirostatMode::V1,
+            2 => skippy::MirostatMode::V2,
+            other => return Err(anyhow!("sampling mirostat_mode {other} is invalid")),
+        };
+        let samplers = self
+            .samplers
+            .iter()
+            .map(|name| {
+                sampler_kind(name)
+                    .ok_or_else(|| anyhow!("sampling sampler order contains {name:?}"))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let logit_bias = self
+            .logit_bias
+            .iter()
+            .map(|entry| skippy::LogitBias {
+                token: skippy::Token(entry.token_id),
+                bias: entry.bias,
+            })
+            .collect();
+        Ok(skippy::SamplingPolicy {
+            enabled: self.enabled,
+            ignore_eos: self.ignore_eos,
+            record_logprobs: self.top_logprobs.is_some(),
+            indexed_draw: self.indexed_draw,
             seed: self.seed,
             top_k: self.top_k,
             penalty_last_n: penalty_window(self.penalty_last_n),
@@ -973,7 +1013,6 @@ impl SamplingConfig {
             presence_penalty: self.presence_penalty,
             frequency_penalty: self.frequency_penalty,
             repeat_penalty: self.repeat_penalty,
-            logit_bias_count: self.logit_bias.len() as u32,
             min_p: self.min_p,
             typical_p: self.typical_p,
             top_nsigma: self.top_nsigma,
@@ -985,32 +1024,29 @@ impl SamplingConfig {
             dry_penalty_last_n: penalty_window(self.dry.penalty_last_n),
             xtc_probability: self.xtc.probability,
             xtc_threshold: self.xtc.threshold,
-            mirostat_mode: self.mirostat_mode,
+            mirostat_mode,
             mirostat_entropy: self.mirostat_entropy,
             mirostat_learning_rate: self.mirostat_learning_rate,
-            sampler_count: self.samplers.len() as u32,
-            samplers,
-            ignore_eos: u32::from(self.ignore_eos),
-            dry_sequence_breaker_count: self.dry.sequence_breakers.len() as u32,
-            dry_sequence_breakers: dry_sequence_breakers.map(|row| row.map(|byte| byte as c_char)),
-            logit_bias,
             reasoning_budget_tokens: self.reasoning_budget.native_tokens()?,
             top_logprobs: self.top_logprobs.unwrap_or(0),
+            samplers,
+            dry_sequence_breakers: self.dry.sequence_breakers.clone(),
+            logit_bias,
         })
     }
 }
 
-fn sampler_id(name: &str) -> Option<u32> {
+fn sampler_kind(name: &str) -> Option<skippy::SamplerKind> {
     match name {
-        "penalties" => Some(1),
-        "dry" => Some(2),
-        "top_n_sigma" => Some(3),
-        "top_k" => Some(4),
-        "typical_p" | "typ_p" => Some(5),
-        "top_p" => Some(6),
-        "min_p" => Some(7),
-        "xtc" => Some(8),
-        "temperature" | "temp" => Some(9),
+        "penalties" => Some(skippy::SamplerKind::Penalties),
+        "dry" => Some(skippy::SamplerKind::Dry),
+        "top_n_sigma" => Some(skippy::SamplerKind::TopNSigma),
+        "top_k" => Some(skippy::SamplerKind::TopK),
+        "typical_p" | "typ_p" => Some(skippy::SamplerKind::TypicalP),
+        "top_p" => Some(skippy::SamplerKind::TopP),
+        "min_p" => Some(skippy::SamplerKind::MinP),
+        "xtc" => Some(skippy::SamplerKind::Xtc),
+        "temperature" | "temp" => Some(skippy::SamplerKind::Temperature),
         _ => None,
     }
 }
@@ -1378,7 +1414,7 @@ mod kv_page_descriptor_tests {
             ..SamplingConfig::default()
         };
 
-        assert!(sampling.as_raw().is_ok());
+        assert!(sampling.to_sampling_policy().is_ok());
     }
 
     #[test]
@@ -1392,14 +1428,17 @@ mod kv_page_descriptor_tests {
                 ..SamplingConfig::default()
             };
 
-            assert!(sampling.as_raw().is_err(), "breaker={breaker:?}");
+            assert!(
+                sampling.to_sampling_policy().is_err(),
+                "breaker={breaker:?}"
+            );
         }
     }
 
     #[test]
     fn sampling_raw_resolves_penalty_windows_for_llama_cpp() {
         for (window, expected) in [(-1, DEFAULT_PENALTY_LAST_N), (0, 0), (128, 128)] {
-            let raw = SamplingConfig {
+            let policy = SamplingConfig {
                 penalty_last_n: window,
                 dry: DrySamplingConfig {
                     penalty_last_n: window,
@@ -1407,10 +1446,10 @@ mod kv_page_descriptor_tests {
                 },
                 ..SamplingConfig::default()
             }
-            .as_raw()
+            .to_sampling_policy()
             .unwrap();
-            assert_eq!(raw.penalty_last_n, expected, "window={window}");
-            assert_eq!(raw.dry_penalty_last_n, expected, "window={window}");
+            assert_eq!(policy.penalty_last_n, expected, "window={window}");
+            assert_eq!(policy.dry_penalty_last_n, expected, "window={window}");
         }
     }
 
@@ -1428,8 +1467,8 @@ mod kv_page_descriptor_tests {
             ..SamplingConfig::default()
         };
 
-        assert!(penalties.as_raw().is_err());
-        assert!(dry.as_raw().is_err());
+        assert!(penalties.to_sampling_policy().is_err());
+        assert!(dry.to_sampling_policy().is_err());
     }
 
     #[test]
@@ -1439,7 +1478,7 @@ mod kv_page_descriptor_tests {
             ..SamplingConfig::default()
         };
 
-        assert!(sampling.as_raw().is_err());
+        assert!(sampling.to_sampling_policy().is_err());
     }
 
     #[test]
@@ -1527,13 +1566,13 @@ mod kv_page_descriptor_tests {
             (ReasoningBudget::Resolved(0), 0),
             (ReasoningBudget::Resolved(1_024), 1_024),
         ] {
-            let raw = SamplingConfig {
+            let policy = SamplingConfig {
                 reasoning_budget: budget,
                 ..SamplingConfig::default()
             }
-            .as_raw()
+            .to_sampling_policy()
             .unwrap();
-            assert_eq!(raw.reasoning_budget_tokens, expected);
+            assert_eq!(policy.reasoning_budget_tokens, expected);
         }
     }
 }

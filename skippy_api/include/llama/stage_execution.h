@@ -40,9 +40,11 @@
 #include "../types.h"
 #include "ggml-backend.h"
 #include "ggml.h"
+#include "llama-stage.h"
 #include "llama.h"
 #include "llama/chat_sampling.h"
 #include "llama/logprobs.h"
+#include "llama/prepared_export.h"
 #include "llama/signals.h"
 #include "skippy/narrow.h"
 #include "skippy/poison.h"
@@ -352,6 +354,8 @@ public:
         std::optional<skippy::Token> predicted_token = std::nullopt;
         std::optional<skippy::TokenLogprobs> logprobs = std::nullopt;
         std::optional<skippy::TokenSignal> signal = std::nullopt;
+        std::optional<skippy::ActivationFrameDescriptor> output_frame = std::nullopt;
+        std::vector<std::byte> output_payload;
     };
 
     explicit SingleStepExecutionResult(State state) noexcept : state_(std::move(state)) {}
@@ -379,6 +383,20 @@ public:
     [[nodiscard]] std::optional<skippy::TokenSignal> signal() const noexcept {
         return state_.signal;
     }
+
+    [[nodiscard]] const std::optional<skippy::ActivationFrameDescriptor>&
+    output_frame() const& noexcept {
+        return state_.output_frame;
+    }
+    [[nodiscard]] const std::optional<skippy::ActivationFrameDescriptor>&
+    output_frame() const&& SKIPPY_DELETE(
+        "a temporary SingleStepExecutionResult cannot hand out a reference to its output frame");
+
+    [[nodiscard]] std::span<const std::byte> output_payload() const& noexcept {
+        return state_.output_payload;
+    }
+    [[nodiscard]] std::span<const std::byte> output_payload() const&& SKIPPY_DELETE(
+        "a temporary SingleStepExecutionResult cannot hand out its output payload");
 
 private:
     State state_;
@@ -468,6 +486,7 @@ public:
         std::vector<skippy::Token> predicted_tokens;
         std::vector<std::optional<skippy::TokenLogprobs>> sampled_logprobs;
         std::vector<std::optional<skippy::TokenSignal>> signals;
+        std::vector<std::vector<std::byte>> output_payloads;
     };
 
     explicit BatchIterationResult(State state) noexcept : state_(std::move(state)) {}
@@ -513,6 +532,13 @@ public:
     [[nodiscard]] std::span<const std::optional<skippy::TokenSignal>>
     signals() const&& SKIPPY_DELETE(
         "a temporary BatchIterationResult cannot hand out signals it borrows");
+
+    /// View into per-request exported payloads when the stage emitted activation frames.
+    [[nodiscard]] std::span<const std::vector<std::byte>> output_payloads() const& noexcept {
+        return state_.output_payloads;
+    }
+    [[nodiscard]] std::span<const std::vector<std::byte>> output_payloads() const&& SKIPPY_DELETE(
+        "a temporary BatchIterationResult cannot hand out output payloads it borrows");
 
 private:
     State state_;
@@ -561,6 +587,49 @@ execute_legacy_decode_batch(const LegacyBatchExecutionTarget& target,
 execute_batch_iteration(const BatchExecutionTarget& target,
                         std::span<const NativeIterationItem> items,
                         NativeBatchScratch& scratch) noexcept;
+
+/// Metadata attached when serializing live context activation exports into a frame descriptor.
+struct ActivationFrameReadoutSpec {
+    std::int32_t producer_stage_index = -1;
+    skippy::LayerRange layer_range{};
+    std::uint32_t token_count = 0;
+    std::uint32_t sequence_count = 1;
+    skippy::ActivationIdentity frontier_identity = skippy::ActivationIdentity::zero();
+};
+
+/// Optional inputs forwarded into `llama_decode_stage`.
+// NOLINTBEGIN(skippy-no-raw-pointer): borrowed non-owning ABI descriptors/arrays for one decode call
+struct StageDecodeInputs {
+    const llama_activation_frame_desc* input_frame = nullptr;
+    const void* input_payload = nullptr;
+    std::span<const llama_token> mtp_tokens;
+    std::span<const float> mtp_embeddings;
+    std::uint32_t mtp_n_embd = 0;
+    llama_pos mtp_pos_start = 0;
+    std::int32_t glm_dsa_phase_hint = -1;
+};
+// NOLINTEND(skippy-no-raw-pointer)
+
+[[nodiscard]] std::expected<llama_activation_frame_desc, NativeExecutionFailure>
+to_native_activation_frame_desc(const skippy::ActivationFrameDescriptor& src) noexcept;
+
+[[nodiscard]] std::expected<skippy::ActivationFrameDescriptor, NativeExecutionFailure>
+from_native_activation_frame_desc(const llama_activation_frame_desc& src) noexcept;
+
+// NOLINTBEGIN(skippy-no-raw-pointer): borrowed non-owning llama_context handle
+[[nodiscard]] std::expected<void, NativeExecutionFailure>
+decode_stage_checked(llama_context* ctx, llama_batch batch, const StageDecodeInputs& inputs,
+                     std::size_t token_count) noexcept;
+
+[[nodiscard]] std::expected<void, NativeExecutionFailure>
+read_context_activation_frame(const llama_context* ctx, const ActivationFrameReadoutSpec& spec,
+                              llama_activation_frame_desc& out_desc,
+                              std::vector<std::byte>& out_payload) noexcept;
+
+[[nodiscard]] std::expected<void, NativeExecutionFailure>
+read_context_activation_frame_into(const llama_context* ctx, const ActivationFrameReadoutSpec& spec,
+                                   PreparedExport& out_export) noexcept;
+// NOLINTEND(skippy-no-raw-pointer)
 
 [[nodiscard]] std::expected<skippy::ExportSlicePlan, NativeExecutionFailure>
 copy_batched_export_tensor(const BatchedExportSliceTarget& target) noexcept;

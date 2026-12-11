@@ -204,10 +204,10 @@ TEST(StateLlamaTest, KvPagesAndSequenceStateRejectInvalidSessionsAndBorrowedArgs
     StagedSession empty_session;
     const StateRangeSpec range{.layer_start = 0, .layer_end = 1};
     const KvPageQuerySpec query{.layers = range, .token_start = 0, .token_count = 2};
-    const skippy_kv_page_desc page_desc{};
-    skippy_kv_page_desc out_desc{};
+    const llama_kv_page_desc page_desc{};
+    llama_kv_page_desc out_desc{};
     std::array<std::byte, 16> payload{};
-    const std::array<skippy_cachegen_record_v1, 1> records{};
+    const std::array<llama_cachegen_record_v1, 1> records{};
     const CheckpointImportSpec checkpoint{};
 
     expect_invalid(skippy::llama::export_state(empty_session, range));
@@ -324,22 +324,31 @@ TEST(StateLlamaTest, KvPagesAndSequenceStateRejectInvalidSessionsAndBorrowedArgs
 
 TEST(StateLlamaTest, VerifyWindowRejectsInvalidSessionsAndBorrowedArgs) {
     StagedSession empty_session;
+    skippy::llama::VerifyWindowHostState host;
+    skippy::SessionState session_state;
     const std::array<Token, 2> tokens{Token{1}, Token{2}};
     const VerifyFrameRequest request{.tokens = tokens};
     const auto pos = SessionPosition::make(1);
     ASSERT_TRUE(pos.has_value());
     const VerifyRetireSpec retire{.token_start = 0, .token_count = 2};
 
-    expect_invalid(skippy::llama::verify_tokens(empty_session, tokens));
-    expect_invalid(skippy::llama::verify_tokens_frame_sampled(empty_session, request));
-    expect_invalid(skippy::llama::trim_session(empty_session, *pos));
-    expect_invalid(skippy::llama::retire_verify_checkpoint(empty_session, retire));
-    expect_invalid(skippy::llama::verify_rollback_counts(empty_session));
+    expect_invalid(skippy::llama::verify_tokens(empty_session, host, session_state, tokens));
+    expect_invalid(
+        skippy::llama::verify_tokens_frame_sampled(empty_session, host, session_state, request));
+    expect_invalid(skippy::llama::trim_session(empty_session, host, session_state, *pos));
+    expect_invalid(skippy::llama::retire_verify_checkpoint(empty_session, host, retire));
+    expect_invalid(skippy::llama::verify_rollback_counts(empty_session, host));
 
     alignas(64) std::array<std::byte, 64> dummy_storage{};
     auto* fake_ctx = reinterpret_cast<llama_context*>(dummy_storage.data());
     expect_invalid(skippy::llama::borrowed_trim_sequence(nullptr, SequenceId{0}, 0));
     expect_invalid(skippy::llama::borrowed_trim_sequence(fake_ctx, SequenceId{-1}, 0));
+    expect_invalid(
+        skippy::llama::export_recurrent_seq_rolled_back_data(nullptr, SequenceId{0}, 1, 0));
+    expect_invalid(
+        skippy::llama::export_recurrent_seq_rolled_back_data(fake_ctx, SequenceId{-1}, 1, 0));
+    EXPECT_FALSE(skippy::llama::memory_needs_verify_checkpoint(nullptr));
+    EXPECT_EQ(skippy::llama::verify_window_inplace_capacity(nullptr), 0U);
 }
 
 } // namespace

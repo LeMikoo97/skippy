@@ -132,6 +132,7 @@ public:
     }
 
     [[nodiscard]] constexpr std::uint32_t value() const noexcept { return rank_; }
+    [[nodiscard]] constexpr std::uint32_t as_u32() const noexcept { return rank_; }
     [[nodiscard]] constexpr std::size_t as_index() const noexcept {
         return static_cast<std::size_t>(rank_);
     }
@@ -160,6 +161,7 @@ public:
     }
 
     [[nodiscard]] constexpr std::int32_t value() const noexcept { return axis_; }
+    [[nodiscard]] constexpr std::int32_t as_i32() const noexcept { return axis_; }
     [[nodiscard]] constexpr std::size_t as_index() const noexcept {
         return static_cast<std::size_t>(axis_); // bounded by: make() ensures 0 <= axis_ < rank
     }

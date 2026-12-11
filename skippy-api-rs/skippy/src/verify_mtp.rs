@@ -16,13 +16,13 @@ use skippy_sys as sys;
 use sys::cxx::UniquePtr;
 
 use crate::execution::{
-    ActivationFrameDescriptor, SamplingPolicy, activation_frame_desc_from_sys, activation_frame_desc_to_sys,
-    sampling_policy_to_sys,
+    ActivationFrameDescriptor, ChatSampler, activation_frame_desc_from_sys, activation_frame_desc_to_sys,
+    session_logprobs_from_sys,
 };
 use crate::state::{StateError, state_result};
 use crate::{
-    StagedSession, Token, VerifyRollbackCounts, tokens_as_native, tokens_from_native, tokens_into_native,
-    tokens_slice_from_native,
+    SessionState, StagedSession, Token, TokenLogprobs, TokenSignal, VerifyRollbackCounts, token_signal_from_sys,
+    tokens_as_native, tokens_from_native, tokens_into_native, tokens_slice_from_native,
 };
 
 /// Maximum speculative tokens returned per native MTP draft proposal (`skippy::kMtpMaxDraftTokens`).
@@ -2130,65 +2130,227 @@ pub unsafe fn propose_mtp_after_row(
 // Native llama/verify_window Operations on StagedSession & Borrowed Context
 // ---------------------------------------------------------------------------
 
-/// Request for [`StagedSession::verify_tokens_frame_sampled`] and
-/// [`StagedSession::verify_tokens_frame_sampled_into`].
+/// Host-owned verify window checkpoints, batch scratch, and optional MTP prefix state
+/// (`skippy::llama::VerifyWindowHostState`).
+///
+/// Retains zero `llama_context*` pointers across calls. Not thread-affine (`Send`), not `Sync`.
+pub struct VerifyWindowHost {
+    handle: UniquePtr<sys::VerifyWindowHostHandle>,
+}
+
+impl fmt::Debug for VerifyWindowHost {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.debug_struct("VerifyWindowHost").finish_non_exhaustive()
+    }
+}
+
+impl VerifyWindowHost {
+    pub fn new() -> Result<Self, StateError> {
+        let res = sys::new_verify_window_host();
+        state_result(res.status, res.error)?;
+        Ok(Self { handle: res.host })
+    }
+
+    pub fn reset(&mut self) {
+        self.handle.pin_mut().reset();
+    }
+
+    /// Syncs target tokens/embeddings and hidden rows into the host-owned MTP prefix state.
+    ///
+    /// # Safety
+    ///
+    /// Non-null context pointers in `handles` must point to valid `llama_context` objects with
+    /// exclusive access for the duration of this call.
+    pub unsafe fn sync_mtp_target_inputs(
+        &mut self,
+        handles: MtpTargetHandles,
+        input: &MtpSyncInput<'_>,
+    ) -> Result<(), MtpError> {
+        let input_spec = sys::MtpSyncInputSpecRecord { token_count: input.token_count, token_start: input.token_start };
+        let res = unsafe {
+            self.handle.pin_mut().sync_mtp_target_inputs(
+                handles.to_sys(),
+                input_spec,
+                tokens_as_native(input.token_ids),
+                input.input_embeddings,
+            )
+        };
+        mtp_native_result(res.status, res.error)
+    }
+
+    /// Proposes speculative draft tokens using the host-owned MTP prefix state and scratch.
+    ///
+    /// # Safety
+    ///
+    /// Non-null context pointers in `handles` must point to valid `llama_context` objects with
+    /// exclusive access for the duration of this call.
+    pub unsafe fn propose_mtp_next_draft(
+        &mut self,
+        handles: MtpTargetHandles,
+        request: MtpProposeRequest,
+    ) -> Result<MtpDraftProposal, MtpError> {
+        let res = unsafe { self.handle.pin_mut().propose_mtp_next_draft(handles.to_sys(), request.into()) };
+        mtp_native_result(res.status, res.error)?;
+        Ok(res.proposal.into())
+    }
+
+    pub(crate) fn handle(&self) -> &sys::VerifyWindowHostHandle {
+        &self.handle
+    }
+
+    pub(crate) fn handle_mut(&mut self) -> Pin<&mut sys::VerifyWindowHostHandle> {
+        self.handle.pin_mut()
+    }
+}
+
+/// Request for speculative verify-window execution with optional activation frame I/O and MTP drafting.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct VerifyFrameRequest<'a> {
     pub tokens: &'a [Token],
-    pub sampling: Option<&'a SamplingPolicy>,
     pub input_desc: Option<&'a ActivationFrameDescriptor>,
     pub input_payload: &'a [u8],
-    pub output_payload_capacity: usize,
+    pub emit_activation_frame: bool,
+    pub is_terminal_stage: bool,
     pub max_draft_tokens: usize,
+    pub stage_layer_start: i32,
+    pub stage_layer_end: i32,
+    pub producer_stage_index: i32,
+    pub output_frontier_identity: [u8; 32],
+    pub top_logprobs: Option<u32>,
+    pub record_signal: bool,
 }
 
-/// Owned outputs from [`StagedSession::verify_tokens_frame_sampled`].
+/// Owned outputs from `verify_tokens_frame_sampled`.
 #[derive(Debug, Clone)]
 pub struct VerifyFrameOutput {
     pub predicted_tokens: Vec<Token>,
     pub output_desc: Option<ActivationFrameDescriptor>,
     pub output_payload: Vec<u8>,
     pub mtp_draft: MtpDraftProposal,
+    pub sampled_logprobs: Vec<TokenLogprobs>,
+    pub last_signal: Option<TokenSignal>,
 }
 
-/// Metadata returned by [`StagedSession::verify_tokens_frame_sampled_into`] after writing into
+/// Metadata returned by `verify_tokens_frame_sampled_into` after writing into
 /// caller-owned token and activation payload buffers.
 #[derive(Debug, Clone)]
 pub struct VerifyFrameMetadata {
     pub output_desc: Option<ActivationFrameDescriptor>,
     pub mtp_draft: MtpDraftProposal,
+    pub sampled_logprobs: Vec<TokenLogprobs>,
+    pub last_signal: Option<TokenSignal>,
+}
+
+fn verify_frame_request_to_sys(request: &VerifyFrameRequest<'_>) -> sys::VerifyFrameRequestRecord {
+    sys::VerifyFrameRequestRecord {
+        has_input_desc: request.input_desc.is_some(),
+        input_desc: request
+            .input_desc
+            .map(activation_frame_desc_to_sys)
+            .unwrap_or_else(empty_activation_frame_desc_record),
+        emit_activation_frame: request.emit_activation_frame,
+        is_terminal_stage: request.is_terminal_stage,
+        max_draft_tokens: request.max_draft_tokens,
+        stage_layer_start: request.stage_layer_start,
+        stage_layer_end: request.stage_layer_end,
+        producer_stage_index: request.producer_stage_index,
+        output_frontier_identity: request.output_frontier_identity,
+        has_top_logprobs: request.top_logprobs.is_some(),
+        top_logprobs: request.top_logprobs.unwrap_or(0),
+        record_signal: request.record_signal,
+    }
+}
+
+fn verify_frame_meta_from_sys(res: sys::VerifyFrameResult) -> Result<VerifyFrameMetadata, StateError> {
+    let has_output_desc = res.has_output_desc;
+    let output_desc = res.output_desc;
+    let mtp_draft = res.mtp_draft;
+    let sampled_logprobs = res.sampled_logprobs;
+    let has_last_signal = res.has_last_signal;
+    let last_signal = res.last_signal;
+    state_result(res.status, res.error)?;
+    Ok(VerifyFrameMetadata {
+        output_desc: has_output_desc.then(|| activation_frame_desc_from_sys(output_desc)),
+        mtp_draft: mtp_draft.into(),
+        sampled_logprobs: sampled_logprobs.into_iter().map(session_logprobs_from_sys).collect(),
+        last_signal: has_last_signal.then(|| token_signal_from_sys(last_signal)),
+    })
 }
 
 impl StagedSession<'_> {
+    /// Settles an active in-place verify window before a subsequent decode overwrites snapshots.
+    pub fn settle_verify_before_decode(
+        &mut self,
+        host: &mut VerifyWindowHost,
+        session_state: &SessionState,
+    ) -> Result<(), StateError> {
+        let (runtime, handle) = self.split_mut();
+        let res = runtime.lock().pin_mut().staged_settle_verify_before_decode(
+            handle,
+            host.handle_mut(),
+            session_state.handle(),
+        );
+        state_result(res.status, res.error)
+    }
+
     /// Verifies `tokens` on this staged session, returning predicted next tokens per position.
-    pub fn verify_tokens(&mut self, tokens: &[Token]) -> Result<Vec<Token>, StateError> {
+    pub fn verify_tokens(
+        &mut self,
+        host: &mut VerifyWindowHost,
+        session_state: &mut SessionState,
+        tokens: &[Token],
+    ) -> Result<Vec<Token>, StateError> {
         let mut predicted = Vec::with_capacity(tokens.len());
-        self.verify_tokens_into(tokens, &mut predicted)?;
+        self.verify_tokens_into(host, session_state, tokens, &mut predicted)?;
         Ok(predicted)
     }
 
     /// Verifies `tokens`, reusing `predicted_out`'s buffer capacity across calls.
-    pub fn verify_tokens_into(&mut self, tokens: &[Token], predicted_out: &mut Vec<Token>) -> Result<(), StateError> {
+    pub fn verify_tokens_into(
+        &mut self,
+        host: &mut VerifyWindowHost,
+        session_state: &mut SessionState,
+        tokens: &[Token],
+        predicted_out: &mut Vec<Token>,
+    ) -> Result<(), StateError> {
         let mut native_out = tokens_into_native(std::mem::take(predicted_out));
         let (runtime, handle) = self.split_mut();
-        let res = runtime.lock().pin_mut().staged_verify_tokens(handle, tokens_as_native(tokens), &mut native_out);
+        let res = runtime.lock().pin_mut().staged_verify_tokens(
+            handle,
+            host.handle_mut(),
+            session_state.handle_mut(),
+            tokens_as_native(tokens),
+            &mut native_out,
+        );
         *predicted_out = tokens_from_native(native_out);
         state_result(res.status, res.error)
     }
 
-    /// Verifies `request.tokens` with optional sampling, activation frame I/O, and native MTP drafting.
+    /// Verifies `request.tokens` with optional sampler, activation frame I/O, and native MTP drafting.
     pub fn verify_tokens_frame_sampled(
         &mut self,
+        host: &mut VerifyWindowHost,
+        session_state: &mut SessionState,
+        sampler: Option<&mut ChatSampler>,
         request: &VerifyFrameRequest<'_>,
     ) -> Result<VerifyFrameOutput, StateError> {
         let mut predicted = Vec::with_capacity(request.tokens.len());
-        let mut output_payload = Vec::with_capacity(request.output_payload_capacity);
-        let meta = self.verify_tokens_frame_sampled_into(request, &mut predicted, &mut output_payload)?;
+        let mut output_payload = Vec::new();
+        let meta = self.verify_tokens_frame_sampled_into(
+            host,
+            session_state,
+            sampler,
+            request,
+            &mut predicted,
+            &mut output_payload,
+        )?;
         Ok(VerifyFrameOutput {
             predicted_tokens: predicted,
             output_desc: meta.output_desc,
             output_payload,
             mtp_draft: meta.mtp_draft,
+            sampled_logprobs: meta.sampled_logprobs,
+            last_signal: meta.last_signal,
         })
     }
 
@@ -2196,65 +2358,254 @@ impl StagedSession<'_> {
     /// `output_payload_out` buffers to reuse capacity.
     pub fn verify_tokens_frame_sampled_into(
         &mut self,
+        host: &mut VerifyWindowHost,
+        session_state: &mut SessionState,
+        sampler: Option<&mut ChatSampler>,
         request: &VerifyFrameRequest<'_>,
         predicted_out: &mut Vec<Token>,
         output_payload_out: &mut Vec<u8>,
     ) -> Result<VerifyFrameMetadata, StateError> {
-        let sys_request = sys::VerifyFrameRequestRecord {
-            has_sampling: request.sampling.is_some(),
-            sampling: request
-                .sampling
-                .map(sampling_policy_to_sys)
-                .unwrap_or_else(|| sampling_policy_to_sys(&SamplingPolicy::default())),
-            has_input_desc: request.input_desc.is_some(),
-            input_desc: request
-                .input_desc
-                .map(activation_frame_desc_to_sys)
-                .unwrap_or_else(empty_activation_frame_desc_record),
-            output_payload_capacity: request.output_payload_capacity,
-            max_draft_tokens: request.max_draft_tokens,
-        };
+        let sys_request = verify_frame_request_to_sys(request);
+        let sampler_ptr = sampler.map_or(std::ptr::null_mut(), |s| s.as_sys_mut_ptr());
         let mut native_predicted = tokens_into_native(std::mem::take(predicted_out));
         let (runtime, handle) = self.split_mut();
-        let res = runtime.lock().pin_mut().staged_verify_tokens_frame_sampled(
-            handle,
-            tokens_as_native(request.tokens),
-            &sys_request,
-            request.input_payload,
-            &mut native_predicted,
-            output_payload_out,
-        );
+        let res = unsafe {
+            runtime.lock().pin_mut().staged_verify_tokens_frame_sampled(
+                handle,
+                host.handle_mut(),
+                session_state.handle_mut(),
+                sampler_ptr,
+                tokens_as_native(request.tokens),
+                &sys_request,
+                request.input_payload,
+                &mut native_predicted,
+                output_payload_out,
+            )
+        };
         *predicted_out = tokens_from_native(native_predicted);
-        state_result(res.status, res.error)?;
-        Ok(VerifyFrameMetadata {
-            output_desc: res.has_output_desc.then(|| activation_frame_desc_from_sys(res.output_desc)),
-            mtp_draft: res.mtp_draft.into(),
-        })
+        verify_frame_meta_from_sys(res)
     }
 
     /// Trims session state back to `target` tokens.
-    pub fn trim(&mut self, target: i32) -> Result<(), StateError> {
+    pub fn trim(
+        &mut self,
+        host: &mut VerifyWindowHost,
+        session_state: &mut SessionState,
+        sampler: Option<&mut ChatSampler>,
+        target: i32,
+    ) -> Result<(), StateError> {
+        let sampler_ptr = sampler.map_or(std::ptr::null_mut(), |s| s.as_sys_mut_ptr());
         let (runtime, handle) = self.split_mut();
-        let res = runtime.lock().pin_mut().staged_trim_session(handle, target);
+        let res = unsafe {
+            runtime.lock().pin_mut().staged_trim_session(
+                handle,
+                host.handle_mut(),
+                session_state.handle_mut(),
+                sampler_ptr,
+                target,
+            )
+        };
         state_result(res.status, res.error)
     }
 
     /// Retires the verify checkpoint matching exact window `[token_start, token_start + token_count)`.
-    pub fn retire_verify_checkpoint(&mut self, token_start: u64, token_count: u64) -> Result<(), StateError> {
+    pub fn retire_verify_checkpoint(
+        &mut self,
+        host: &mut VerifyWindowHost,
+        token_start: u64,
+        token_count: u64,
+    ) -> Result<(), StateError> {
         let (runtime, handle) = self.split_mut();
-        let res = runtime
-            .lock()
-            .pin_mut()
-            .staged_retire_verify_checkpoint(handle, sys::VerifyRetireSpecRecord { token_start, token_count });
+        let res = runtime.lock().pin_mut().staged_retire_verify_checkpoint(
+            handle,
+            host.handle_mut(),
+            sys::VerifyRetireSpecRecord { token_start, token_count },
+        );
         state_result(res.status, res.error)
     }
 
     /// Returns cumulative verify rollback counts (in-place vs checkpointed) on this staged session.
-    pub fn verify_rollback_counts(&self) -> Result<VerifyRollbackCounts, StateError> {
-        let res = self.runtime().lock().staged_verify_rollback_counts(self.handle());
+    pub fn verify_rollback_counts(&self, host: &VerifyWindowHost) -> Result<VerifyRollbackCounts, StateError> {
+        let res = self.runtime().lock().staged_verify_rollback_counts(self.handle(), host.handle());
         state_result(res.status, res.error)?;
         Ok(VerifyRollbackCounts { in_place: res.counts.in_place, checkpointed: res.counts.checkpointed })
     }
+}
+
+/// Settles any active in-place verify window before a subsequent decode on a borrowed `skippy_session*`.
+///
+/// # Safety
+///
+/// `session` must be null or point to a valid `skippy_session` for the duration of this call.
+pub unsafe fn borrowed_settle_verify_before_decode(
+    session: *mut c_void,
+    host: &mut VerifyWindowHost,
+    session_state: &SessionState,
+) -> Result<(), StateError> {
+    let res = unsafe {
+        sys::borrowed_settle_verify_before_decode(
+            session.cast::<sys::BorrowedSkippySession>(),
+            host.handle_mut(),
+            session_state.handle(),
+        )
+    };
+    state_result(res.status, res.error)
+}
+
+/// Verifies `tokens` on a borrowed `skippy_session*`.
+///
+/// # Safety
+///
+/// `session` must be null or point to a valid `skippy_session` for the duration of this call.
+pub unsafe fn borrowed_verify_tokens(
+    session: *mut c_void,
+    host: &mut VerifyWindowHost,
+    session_state: &mut SessionState,
+    tokens: &[Token],
+) -> Result<Vec<Token>, StateError> {
+    let mut native_out = Vec::with_capacity(tokens.len());
+    let res = unsafe {
+        sys::borrowed_verify_tokens(
+            session.cast::<sys::BorrowedSkippySession>(),
+            host.handle_mut(),
+            session_state.handle_mut(),
+            tokens_as_native(tokens),
+            &mut native_out,
+        )
+    };
+    state_result(res.status, res.error)?;
+    Ok(tokens_from_native(native_out))
+}
+
+/// Runs framed sampled speculative verification + optional MTP drafting on a borrowed `skippy_session*`.
+///
+/// # Safety
+///
+/// `session` must be null or point to a valid `skippy_session` for the duration of this call.
+pub unsafe fn borrowed_verify_tokens_frame_sampled(
+    session: *mut c_void,
+    host: &mut VerifyWindowHost,
+    session_state: &mut SessionState,
+    sampler: Option<&mut ChatSampler>,
+    request: &VerifyFrameRequest<'_>,
+) -> Result<VerifyFrameOutput, StateError> {
+    let sys_request = verify_frame_request_to_sys(request);
+    let sampler_ptr = sampler.map_or(std::ptr::null_mut(), |s| s.as_sys_mut_ptr());
+    let mut native_predicted = Vec::with_capacity(request.tokens.len());
+    let mut output_payload = Vec::new();
+    let res = unsafe {
+        sys::borrowed_verify_tokens_frame_sampled(
+            session.cast::<sys::BorrowedSkippySession>(),
+            host.handle_mut(),
+            session_state.handle_mut(),
+            sampler_ptr,
+            tokens_as_native(request.tokens),
+            &sys_request,
+            request.input_payload,
+            &mut native_predicted,
+            &mut output_payload,
+        )
+    };
+    let meta = verify_frame_meta_from_sys(res)?;
+    Ok(VerifyFrameOutput {
+        predicted_tokens: tokens_from_native(native_predicted),
+        output_desc: meta.output_desc,
+        output_payload,
+        mtp_draft: meta.mtp_draft,
+        sampled_logprobs: meta.sampled_logprobs,
+        last_signal: meta.last_signal,
+    })
+}
+
+/// Trims a borrowed `skippy_session*`, sampler, and MTP prefix state back to `target` tokens.
+///
+/// # Safety
+///
+/// `session` must be null or point to a valid `skippy_session` for the duration of this call.
+pub unsafe fn borrowed_trim_session(
+    session: *mut c_void,
+    host: &mut VerifyWindowHost,
+    session_state: &mut SessionState,
+    sampler: Option<&mut ChatSampler>,
+    target: i32,
+) -> Result<(), StateError> {
+    let sampler_ptr = sampler.map_or(std::ptr::null_mut(), |s| s.as_sys_mut_ptr());
+    let res = unsafe {
+        sys::borrowed_trim_session(
+            session.cast::<sys::BorrowedSkippySession>(),
+            host.handle_mut(),
+            session_state.handle_mut(),
+            sampler_ptr,
+            target,
+        )
+    };
+    state_result(res.status, res.error)
+}
+
+/// Retires an exact verify checkpoint window on a borrowed `skippy_session*`.
+///
+/// # Safety
+///
+/// `session` must be null or point to a valid `skippy_session` for the duration of this call.
+pub unsafe fn borrowed_retire_verify_checkpoint(
+    session: *mut c_void,
+    host: &mut VerifyWindowHost,
+    token_start: u64,
+    token_count: u64,
+) -> Result<(), StateError> {
+    let res = unsafe {
+        sys::borrowed_retire_verify_checkpoint(
+            session.cast::<sys::BorrowedSkippySession>(),
+            host.handle_mut(),
+            sys::VerifyRetireSpecRecord { token_start, token_count },
+        )
+    };
+    state_result(res.status, res.error)
+}
+
+/// Returns cumulative verify rollback counts on a borrowed `skippy_session*`.
+///
+/// # Safety
+///
+/// `session` must be null or point to a valid `skippy_session` for the duration of this call.
+pub unsafe fn borrowed_verify_rollback_counts(
+    session: *const c_void,
+    host: &VerifyWindowHost,
+) -> Result<VerifyRollbackCounts, StateError> {
+    let res =
+        unsafe { sys::borrowed_verify_rollback_counts(session.cast::<sys::BorrowedSkippySession>(), host.handle()) };
+    state_result(res.status, res.error)?;
+    Ok(VerifyRollbackCounts { in_place: res.counts.in_place, checkpointed: res.counts.checkpointed })
+}
+
+/// Returns the non-owning companion MTP sidecar `llama_context*` attached to `ctx`, if any.
+///
+/// # Safety
+///
+/// `ctx` must either be null or point to a valid `llama_context` for the duration of this call.
+pub unsafe fn companion_mtp_context(ctx: *const c_void) -> *mut c_void {
+    unsafe { sys::companion_mtp_context(ctx.cast::<sys::BorrowedLlamaContext>()).cast() }
+}
+
+/// Enables or disables external MTP embedding capture on `ctx`.
+///
+/// # Safety
+///
+/// `ctx` must either be null or point to a valid `llama_context` for the duration of this call.
+pub unsafe fn configure_external_mtp_capture(ctx: *mut c_void, enable: bool) -> Result<(), MtpError> {
+    let res = unsafe { sys::configure_external_mtp_capture(ctx.cast::<sys::BorrowedLlamaContext>(), enable) };
+    mtp_native_result(res.status, res.error)
+}
+
+/// Takes any external MTP embeddings captured during the previous decode on `ctx`.
+///
+/// # Safety
+///
+/// `ctx` must either be null or point to a valid `llama_context` for the duration of this call.
+pub unsafe fn take_external_mtp_embeddings(ctx: *mut c_void) -> Result<Option<Vec<f32>>, MtpError> {
+    let res = unsafe { sys::take_external_mtp_embeddings(ctx.cast::<sys::BorrowedLlamaContext>()) };
+    mtp_native_result(res.status, res.error)?;
+    Ok((!res.data.is_empty()).then_some(res.data))
 }
 
 fn empty_activation_frame_desc_record() -> sys::ActivationFrameDescRecord {

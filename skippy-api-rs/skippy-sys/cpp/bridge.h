@@ -41,6 +41,7 @@
 struct ggml_tensor;
 struct llama_model;
 struct llama_context;
+struct skippy_session;
 #include "llama/asr.h"
 #include "llama/chat_sampling.h"
 #include "llama/clef.h"
@@ -217,10 +218,13 @@ struct BatchFrontierPartPlanRecord;
 struct BatchIterationPlanRecord;
 struct BatchIterationOptLogprobsRecord;
 struct BatchIterationOptSignalRecord;
+struct BatchIterationPayloadRecord;
 struct BatchIterationResultRecord;
 struct BatchedExportSliceTargetRecord;
 struct ExportSliceOpRecord;
 struct ExportSliceResult;
+struct ActivationFrameReadoutSpecRecord;
+struct ActivationFrameReadoutResult;
 
 // --- VerifyCheckpointPool, VerifyWindowLedger & MTP ---
 struct BorrowedStateOpResult;
@@ -248,8 +252,10 @@ struct VerifyWindowPlanResult;
 struct VerifyRetireSpecRecord;
 struct BorrowedTrimSequenceSpecRecord;
 struct StagedVerifyRollbackCountsResult;
+struct VerifyWindowHostResult;
 struct VerifyFrameRequestRecord;
 struct VerifyFrameResult;
+class SessionStateHandle;
 
 enum class MtpDraftStatus : std::uint8_t;
 enum class MtpChainingMode : std::uint8_t;
@@ -288,11 +294,13 @@ struct MtpNativeOpResult;
 struct MtpNativeBoolResult;
 struct MtpNativeTokenResult;
 struct MtpNativeDraftResult;
+struct MtpCaptureTakeResult;
 
 #if defined(SKIPPY_SYS_CORE_ONLY)
 struct BorrowedLlamaModel {};
 struct BorrowedLlamaContext {};
 struct BorrowedGgmlTensor {};
+struct BorrowedSkippySession {};
 class StageChainHandle {
 public:
     StageChainHandle() = default;
@@ -476,6 +484,7 @@ private:
 using BorrowedLlamaModel = ::llama_model;
 using BorrowedLlamaContext = ::llama_context;
 using BorrowedGgmlTensor = ::ggml_tensor;
+using BorrowedSkippySession = ::skippy_session;
 
 /// Thin owner so the cxx bridge can hold a `ChatSampler` in a UniquePtr.
 /// Threading: *not thread-affine; serialise calls* per instance.
@@ -594,6 +603,48 @@ private:
 };
 #endif // SKIPPY_SYS_CORE_ONLY
 
+/// C-ABI layout matching `skippy_sys::mtp_ffi::BorrowedMtpTargetHandles`.
+struct BorrowedMtpTargetHandles {
+    BorrowedLlamaContext* target_ctx;
+    BorrowedLlamaContext* mtp_ctx;
+    std::int32_t sequence_id;
+    bool is_terminal_stage;
+};
+
+/// C-ABI layout matching `skippy_sys::mtp_ffi::BorrowedMtpDeviceTransferConfig`.
+struct BorrowedMtpDeviceTransferConfig {
+    BorrowedLlamaContext* target_ctx;
+    BorrowedLlamaContext* mtp_ctx;
+    bool enabled;
+};
+
+/// Move-only host-owned state for speculative verification checkpoints and MTP prefix sync.
+/// Threading: *not thread-affine; serialise calls*.
+class VerifyWindowHostHandle {
+public:
+    VerifyWindowHostHandle();
+    ~VerifyWindowHostHandle();
+
+    VerifyWindowHostHandle(const VerifyWindowHostHandle&) = delete;
+    VerifyWindowHostHandle& operator=(const VerifyWindowHostHandle&) = delete;
+
+    void reset() noexcept;
+    [[nodiscard]] MtpNativeOpResult
+    sync_mtp_target_inputs(BorrowedMtpTargetHandles handles, MtpSyncInputSpecRecord input_spec,
+                           rust::Slice<const std::int32_t> token_ids,
+                           rust::Slice<const float> input_embeddings) noexcept;
+    [[nodiscard]] MtpNativeDraftResult
+    propose_mtp_next_draft(BorrowedMtpTargetHandles handles,
+                           MtpProposeRequestRecord request) noexcept;
+
+    struct Impl;
+    [[nodiscard]] Impl& impl() noexcept { return *impl_; }
+    [[nodiscard]] const Impl& impl() const noexcept { return *impl_; }
+
+private:
+    std::unique_ptr<Impl> impl_;
+};
+
 /// Thin owner so the cxx bridge can hold a pure-core N-gram cache in a UniquePtr.
 /// Threading: *not thread-affine; serialise calls* (matches `skippy::NgramCache`).
 class NgramCacheHandle {
@@ -668,29 +719,44 @@ public:
     /// and embed pays. Read from the session, never configured by a caller.
     [[nodiscard]] std::int32_t staged_batch_width(const StagedSession& session) const noexcept;
 
+    /// Settles an active in-place verify window before a subsequent decode overwrites snapshots.
+    [[nodiscard]] BorrowedStateOpResult
+    staged_settle_verify_before_decode(StagedSession& session, VerifyWindowHostHandle& host,
+                                       const SessionStateHandle& session_state) noexcept;
+
     /// Verifies proposed tokens on `session`, reusing `predicted_out`'s capacity.
     [[nodiscard]] BorrowedStateOpResult
-    staged_verify_tokens(StagedSession& session, rust::Slice<const std::int32_t> tokens,
+    staged_verify_tokens(StagedSession& session, VerifyWindowHostHandle& host,
+                         SessionStateHandle& session_state, rust::Slice<const std::int32_t> tokens,
                          rust::Vec<std::int32_t>& predicted_out) noexcept;
 
-    /// Verifies proposed tokens with sampling, optional activation frame I/O, and optional MTP.
+    /// Verifies proposed tokens with optional `ChatSampler`, activation frame I/O, and MTP.
+    // NOLINTBEGIN(skippy-no-raw-pointer): optional non-owning ChatSamplerHandle borrowed for one call
     [[nodiscard]] VerifyFrameResult staged_verify_tokens_frame_sampled(
-        StagedSession& session, rust::Slice<const std::int32_t> tokens,
+        StagedSession& session, VerifyWindowHostHandle& host, SessionStateHandle& session_state,
+        ChatSamplerHandle* sampler, rust::Slice<const std::int32_t> tokens,
         const VerifyFrameRequestRecord& request, rust::Slice<const std::uint8_t> input_payload,
         rust::Vec<std::int32_t>& predicted_out,
         rust::Vec<std::uint8_t>& output_payload_out) noexcept;
+    // NOLINTEND(skippy-no-raw-pointer)
 
     /// Trims `session` back to `target` tokens.
+    // NOLINTNEXTLINE(skippy-no-raw-pointer): optional non-owning ChatSamplerHandle borrowed for one call
     [[nodiscard]] BorrowedStateOpResult staged_trim_session(StagedSession& session,
+                                                            VerifyWindowHostHandle& host,
+                                                            SessionStateHandle& session_state,
+                                                            ChatSamplerHandle* sampler,
                                                             std::int32_t target) noexcept;
 
     /// Retires an exact verify checkpoint window on `session`.
     [[nodiscard]] BorrowedStateOpResult
-    staged_retire_verify_checkpoint(StagedSession& session, VerifyRetireSpecRecord spec) noexcept;
+    staged_retire_verify_checkpoint(StagedSession& session, VerifyWindowHostHandle& host,
+                                    VerifyRetireSpecRecord spec) noexcept;
 
     /// Returns cumulative verify rollback counts on `session`.
     [[nodiscard]] StagedVerifyRollbackCountsResult
-    staged_verify_rollback_counts(const StagedSession& session) const noexcept;
+    staged_verify_rollback_counts(const StagedSession& session,
+                                  const VerifyWindowHostHandle& host) const noexcept;
 
     /// Plans `ranges` (start/end pairs) and opens one stage per range.
     [[nodiscard]] ChainResult open_chain(rust::Str path,
@@ -1037,6 +1103,13 @@ public:
     [[nodiscard]] SessionStateOpResult
     restore_token_history(rust::Slice<const std::int32_t> tokens) noexcept;
     void reset() noexcept;
+    [[nodiscard]] MtpNativeOpResult
+    sync_mtp_target_inputs(BorrowedMtpTargetHandles handles, MtpSyncInputSpecRecord input_spec,
+                           rust::Slice<const std::int32_t> token_ids,
+                           rust::Slice<const float> input_embeddings) noexcept;
+    [[nodiscard]] MtpNativeDraftResult
+    propose_mtp_next_draft(BorrowedMtpTargetHandles handles,
+                           MtpProposeRequestRecord request) noexcept;
     void clear_for_non_chat_workload() noexcept;
 
     [[nodiscard]] skippy::SessionState& get() noexcept { return state_; }
@@ -1205,6 +1278,9 @@ execute_batch_iteration(const BorrowedLlamaModel* model, BorrowedLlamaContext* c
 copy_batched_export_tensor(const BorrowedGgmlTensor* source_tensor,
                            const BatchedExportSliceTargetRecord& target,
                            rust::Slice<std::uint8_t> destination_payload) noexcept;
+[[nodiscard]] ActivationFrameReadoutResult
+read_context_activation_frame(const BorrowedLlamaContext* ctx,
+                              const ActivationFrameReadoutSpecRecord& spec) noexcept;
 
 // --- VerifyCheckpointPool, VerifyWindowLedger & MTP ---
 
@@ -1383,20 +1459,33 @@ private:
     skippy::MtpPrefixState state_;
 };
 
-/// C-ABI layout matching `skippy_sys::mtp_ffi::BorrowedMtpTargetHandles`.
-struct BorrowedMtpTargetHandles {
-    BorrowedLlamaContext* target_ctx;
-    BorrowedLlamaContext* mtp_ctx;
-    std::int32_t sequence_id;
-    bool is_terminal_stage;
-};
-
-/// C-ABI layout matching `skippy_sys::mtp_ffi::BorrowedMtpDeviceTransferConfig`.
-struct BorrowedMtpDeviceTransferConfig {
-    BorrowedLlamaContext* target_ctx;
-    BorrowedLlamaContext* mtp_ctx;
-    bool enabled;
-};
+[[nodiscard]] VerifyWindowHostResult new_verify_window_host() noexcept;
+[[nodiscard]] BorrowedStateOpResult
+borrowed_settle_verify_before_decode(BorrowedSkippySession* session, VerifyWindowHostHandle& host,
+                                     const SessionStateHandle& session_state) noexcept;
+[[nodiscard]] BorrowedStateOpResult
+borrowed_verify_tokens(BorrowedSkippySession* session, VerifyWindowHostHandle& host,
+                       SessionStateHandle& session_state, rust::Slice<const std::int32_t> tokens,
+                       rust::Vec<std::int32_t>& predicted_out) noexcept;
+// NOLINTBEGIN(skippy-no-raw-pointer): optional non-owning ChatSamplerHandle borrowed for one call
+[[nodiscard]] VerifyFrameResult borrowed_verify_tokens_frame_sampled(
+    BorrowedSkippySession* session, VerifyWindowHostHandle& host, SessionStateHandle& session_state,
+    ChatSamplerHandle* sampler, rust::Slice<const std::int32_t> tokens,
+    const VerifyFrameRequestRecord& request, rust::Slice<const std::uint8_t> input_payload,
+    rust::Vec<std::int32_t>& predicted_out, rust::Vec<std::uint8_t>& output_payload_out) noexcept;
+// NOLINTEND(skippy-no-raw-pointer)
+// NOLINTNEXTLINE(skippy-no-raw-pointer): optional non-owning ChatSamplerHandle borrowed for one call
+[[nodiscard]] BorrowedStateOpResult borrowed_trim_session(BorrowedSkippySession* session,
+                                                          VerifyWindowHostHandle& host,
+                                                          SessionStateHandle& session_state,
+                                                          ChatSamplerHandle* sampler,
+                                                          std::int32_t target) noexcept;
+[[nodiscard]] BorrowedStateOpResult
+borrowed_retire_verify_checkpoint(BorrowedSkippySession* session, VerifyWindowHostHandle& host,
+                                  VerifyRetireSpecRecord spec) noexcept;
+[[nodiscard]] StagedVerifyRollbackCountsResult
+borrowed_verify_rollback_counts(const BorrowedSkippySession* session,
+                                const VerifyWindowHostHandle& host) noexcept;
 
 [[nodiscard]] VerifyCheckpointCreateResult new_verify_checkpoint() noexcept;
 [[nodiscard]] VerifyCheckpointPoolCreateResult new_verify_checkpoint_pool() noexcept;
@@ -1455,5 +1544,9 @@ configure_nextn_device_transfer(BorrowedMtpDeviceTransferConfig config) noexcept
                                                          MtpProposeAfterRowRequestRecord request,
                                                          MtpPrefixStateHandle& state,
                                                          MtpScratchHandle& scratch) noexcept;
+[[nodiscard]] BorrowedLlamaContext* companion_mtp_context(const BorrowedLlamaContext* ctx) noexcept;
+[[nodiscard]] MtpNativeOpResult configure_external_mtp_capture(BorrowedLlamaContext* ctx,
+                                                               bool enable) noexcept;
+[[nodiscard]] MtpCaptureTakeResult take_external_mtp_embeddings(BorrowedLlamaContext* ctx) noexcept;
 
 } // namespace skippy::ffi

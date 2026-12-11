@@ -786,21 +786,7 @@ mod tests {
 
     #[test]
     fn import_checkpoint_into_occupied_session_preserves_token_count() {
-        let mut session = crate::session::StageSession {
-            raw: std::ptr::null_mut(),
-            model_raw: std::ptr::null(),
-            model: None,
-            token_count: 11,
-            borrowed_prefix_tokens: None,
-            terminal_stage: true,
-            full_model_only: true,
-            batched_activation_exports: true,
-            dflash: None,
-            dflash_split: None,
-            signal_history: Vec::new(),
-            token_history: Vec::new(),
-            state: skippy::SessionState::new().expect("kv_pages test session state"),
-        };
+        let mut session = crate::session::StageSession::detached_with(11, true, true, true);
         let parts = CheckpointParts::fit(CheckpointShape::Recurrent, None, b"state")
             .expect("valid recurrent checkpoint parts");
         let error = session

@@ -1,4 +1,4 @@
-From 3d689cc45ee0d99fb59b4d61ca28272bb74b756f Mon Sep 17 00:00:00 2001
+From 176d2fe622a7f8356919f97d84cef14b0dea8add Mon Sep 17 00:00:00 2001
 From: Daniel Winter <danielwinterw@gmail.com>
 Date: Sun, 27 Sep 2026 21:12:21 +1000
 Subject: [PATCH] models: add Laya decision model support
@@ -64,18 +64,18 @@ index 48b47b93c89db971b46b267092a46a64266cf5ec..3fb52f974bb3904f34533cb16bc8c4b8
  #if defined(_MSC_VER)
  #define SKIPPY_DEPRECATED(message) __declspec(deprecated(message))
 diff --git a/src/CMakeLists.txt b/src/CMakeLists.txt
-index 9d2984ecdd228aa5f86b3928ed2cc57a9bc07bc4..88f2f84663d0b3581e9faf8b9d72265b821a6c43 100644
+index c683fd738c4730dc7a4780a5ccb7b8e73e86b26c..e418505731a6e77b760b5152d7433e9b78857a05 100644
 --- a/src/CMakeLists.txt
 +++ b/src/CMakeLists.txt
-@@ -100,6 +100,7 @@ add_library(llama
+@@ -85,6 +85,7 @@ add_library(llama
+             skippy/state_memory.cpp
              skippy/state_effects.cpp
-             skippy/speculative_decoding.cpp
              skippy/tokenization.cpp
 +            ../tools/laya/laya.cpp
              unicode.h
              ${LLAMA_MODELS_SOURCES}
              )
-@@ -128,7 +129,7 @@ set_source_files_properties(${LLAMA_MODELS_SOURCES}
+@@ -113,7 +114,7 @@ set_source_files_properties(${LLAMA_MODELS_SOURCES}
  
  configure_file(llama-version.h.in ${CMAKE_CURRENT_BINARY_DIR}/llama-version.h @ONLY)
  
@@ -2474,6 +2474,3 @@ index 0000000000000000000000000000000000000000..f3e21a96d1f6e97463f03c0c42b51651
 +}
 +#endif
 +
--- 
-2.54.0 (Apple Git-157)
-

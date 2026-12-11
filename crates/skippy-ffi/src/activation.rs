@@ -46,4 +46,4 @@ impl Default for ActivationBoundaryDesc {
     }
 }
 
-pub type LogitBias = bindings::skippy::llama_logit_bias;
+pub type LogitBias = bindings::llama::llama_logit_bias;

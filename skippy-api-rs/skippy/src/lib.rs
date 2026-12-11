@@ -32,22 +32,23 @@ pub mod verify_mtp;
 
 pub use execution::{
     ACTIVATION_BOUNDARY_DESC_VERSION, ACTIVATION_FRAME_VERSION, ACTIVATION_IDENTITY_BYTES, ActivationBlockSpec,
-    ActivationBoundarySpec, ActivationFrameDescriptor, ActivationInputValidationRequest, ActivationPartDescriptor,
-    ActivationPartSpec, ActivationResolvedPart, BackendSamplerStatus, BatchCausalReadout, BatchExecutionTarget,
-    BatchFrontierCopySlice, BatchFrontierPartPlan, BatchIterationPlan, BatchIterationResult, BatchStageEnvironment,
-    BatchedExportSliceTarget, CausalReadoutCapabilities, ChatSampler, ChatSamplerConfig, ChatSamplerError,
-    ChatSamplerErrorKind, ChatSamplerMetadata, ChatSamplingMetadataSpec, DEFAULT_SAMPLING_SEED, ExecutionError,
-    ExecutionErrorKind, ExecutionPhaseHint, ExecutionProfileKind, ExecutionProfileSelection, ExportSliceOp,
-    ExportSlicePlan, ExportSliceTransferKind, GrammarTriggerKind, GrammarTriggerSpec, LegacyBatchExecutionTarget,
-    LegacyBatchLaneResult, LogitBias, MAX_ACTIVATION_DIMS, MAX_ACTIVATION_PARTS, MAX_DRY_SEQUENCE_BREAKER_BYTES,
-    MAX_DRY_SEQUENCE_BREAKERS, MAX_LOGIT_BIAS, MAX_SAMPLERS, MirostatMode, NativeBatchLane, NativeBatchScratch,
-    NativeIterationItem, NativeStageCapabilities, OutputFramePlanRequest, ReasoningBudgetState,
-    STAGE_EXECUTION_CONTRACT_VERSION, SampleThreadCap, SamplerKind, SamplingPolicy, SingleBatchSpec,
-    SingleStepExecutionContext, SingleStepExecutionRequest, SingleStepExecutionResult, SingleStepKind, SingleStepPlan,
-    StageContractAuxiliarySpec, StageDependencyCheckInputs, StageEnvironmentSpec, StageExecutionContract,
-    StageExecutionError, StageExecutionRole, StageInputSource, TokenCandidate, build_batch_stage_environment,
-    copy_batched_export_tensor, execute_batch_iteration, execute_legacy_decode_batch, execute_legacy_decode_batch_into,
-    execute_single_step, inspect_stage_capabilities, validate_stage_contract,
+    ActivationBoundarySpec, ActivationFrameDescriptor, ActivationFrameReadoutSpec, ActivationInputValidationRequest,
+    ActivationPartDescriptor, ActivationPartSpec, ActivationResolvedPart, BackendSamplerStatus, BatchCausalReadout,
+    BatchExecutionTarget, BatchFrontierCopySlice, BatchFrontierPartPlan, BatchIterationPlan, BatchIterationResult,
+    BatchStageEnvironment, BatchedExportSliceTarget, CausalReadoutCapabilities, ChatSampler, ChatSamplerConfig,
+    ChatSamplerError, ChatSamplerErrorKind, ChatSamplerMetadata, ChatSamplingMetadataSpec, DEFAULT_SAMPLING_SEED,
+    ExecutionError, ExecutionErrorKind, ExecutionPhaseHint, ExecutionProfileKind, ExecutionProfileSelection,
+    ExportSliceOp, ExportSlicePlan, ExportSliceTransferKind, GrammarTriggerKind, GrammarTriggerSpec,
+    LegacyBatchExecutionTarget, LegacyBatchLaneResult, LogitBias, MAX_ACTIVATION_DIMS, MAX_ACTIVATION_PARTS,
+    MAX_DRY_SEQUENCE_BREAKER_BYTES, MAX_DRY_SEQUENCE_BREAKERS, MAX_LOGIT_BIAS, MAX_SAMPLERS, MirostatMode,
+    NativeBatchLane, NativeBatchScratch, NativeIterationItem, NativeStageCapabilities, OutputFramePlanRequest,
+    ReasoningBudgetState, STAGE_EXECUTION_CONTRACT_VERSION, SampleThreadCap, SamplerKind, SamplingPolicy,
+    SingleBatchSpec, SingleStepExecutionContext, SingleStepExecutionRequest, SingleStepExecutionResult, SingleStepKind,
+    SingleStepPlan, StageContractAuxiliarySpec, StageDependencyCheckInputs, StageEnvironmentSpec,
+    StageExecutionContract, StageExecutionError, StageExecutionRole, StageInputSource, TokenCandidate,
+    build_batch_stage_environment, copy_batched_export_tensor, execute_batch_iteration, execute_legacy_decode_batch,
+    execute_legacy_decode_batch_into, execute_single_step, inspect_stage_capabilities, read_context_activation_frame,
+    validate_stage_contract,
 };
 
 pub use state::{
@@ -72,12 +73,15 @@ pub use verify_mtp::{
     VERIFY_CHECKPOINT_MAX_ACTIVE, VERIFY_CHECKPOINT_MAX_POOL_DEPTH, VerifyCheckpoint, VerifyCheckpointInputSpec,
     VerifyCheckpointMeta, VerifyCheckpointPool, VerifyCheckpointPoolConfig, VerifyCheckpointRecordSpec,
     VerifyCheckpointSlotView, VerifyFrameMetadata, VerifyFrameOutput, VerifyFrameRequest, VerifyInPlaceWindowView,
-    VerifyRollbackEligibility, VerifyWindowBounds, VerifyWindowError, VerifyWindowLedger, VerifyWindowMode,
-    VerifyWindowPlan, VerifyWindowRestoreView, VerifyWindowTracker, borrowed_trim_sequence, clear_mtp_state,
+    VerifyRollbackEligibility, VerifyWindowBounds, VerifyWindowError, VerifyWindowHost, VerifyWindowLedger,
+    VerifyWindowMode, VerifyWindowPlan, VerifyWindowRestoreView, VerifyWindowTracker,
+    borrowed_retire_verify_checkpoint, borrowed_settle_verify_before_decode, borrowed_trim_sequence,
+    borrowed_trim_session, borrowed_verify_rollback_counts, borrowed_verify_tokens,
+    borrowed_verify_tokens_frame_sampled, clear_mtp_state, companion_mtp_context, configure_external_mtp_capture,
     configure_nextn_device_transfer, configure_nextn_embeddings, find_mtp_input_embedding_slice, greedy_sample_context,
     inspect_mtp_capabilities, mtp_input_embedding_identity, plan_mtp_propose, plan_mtp_propose_after_row,
     plan_mtp_sync, plan_mtp_sync_into, propose_mtp_after_row, propose_mtp_next_draft, read_nextn_embeddings_rows,
-    sync_mtp_target_inputs, trim_mtp_state, write_nextn_embeddings_rows,
+    sync_mtp_target_inputs, take_external_mtp_embeddings, trim_mtp_state, write_nextn_embeddings_rows,
 };
 
 /// A vocabulary token id; layout-compatible with llama's `int32_t`.
@@ -1352,6 +1356,7 @@ const _: fn() = || {
     // VerifyWindow and MTP handles are *not thread-affine; serialise calls*.
     assert_send::<VerifyCheckpoint>();
     assert_send::<VerifyCheckpointPool>();
+    assert_send::<VerifyWindowHost>();
     assert_send::<VerifyWindowLedger>();
     assert_send::<MtpPrefixState>();
     assert_send::<MtpScratch>();

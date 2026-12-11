@@ -156,10 +156,16 @@ pub(crate) struct StageModelInner {
     resident_prefixes: Option<std::sync::Mutex<skippy::ResidentPrefixCache>>,
     raw: *mut RawModel,
     source_gguf: Option<PathBuf>,
+    stage_index: i32,
+    stage_range: skippy::StageLayerRange,
+    kv_unified: bool,
+    sample_threads: u32,
     terminal_stage: bool,
     lane_count: u32,
     has_stage_plan: bool,
     full_model_only: bool,
+    input_boundary: Option<skippy::ActivationBoundarySpec>,
+    output_boundary: Option<skippy::ActivationBoundarySpec>,
     workload_info: Option<WorkloadInfo>,
     capability: Option<LoadedModelCapability>,
     /// External DFlash draft that borrows this model's context. Freed before
@@ -240,10 +246,16 @@ impl StageModel {
                 resident_prefixes: None,
                 raw: std::ptr::null_mut(),
                 source_gguf: None,
+                stage_index: 0,
+                stage_range: skippy::StageLayerRange { start: 0, end: 1 },
+                kv_unified: true,
+                sample_threads: 0,
                 terminal_stage: true,
                 lane_count: 1,
                 has_stage_plan: false,
                 full_model_only: true,
+                input_boundary: None,
+                output_boundary: None,
                 workload_info: None,
                 capability: None,
                 dflash: None,
@@ -365,6 +377,18 @@ impl StageModel {
         }
         let capability = loaded_model_capability(raw);
         let full_model_only = !config.has_stage_plan() && config.layer_start == 0;
+        let stage_index = i32::try_from(config.stage_index).context("stage_index exceeds i32")?;
+        let stage_range = skippy::StageLayerRange {
+            start: i32::try_from(config.layer_start).context("layer_start exceeds i32")?,
+            end: i32::try_from(config.layer_end).context("layer_end exceeds i32")?,
+        };
+        let kv_unified = config.kv_unified.unwrap_or(true)
+            || capability.as_ref().is_some_and(|cap| {
+                matches!(
+                    cap.state_kind,
+                    ModelStateKind::Recurrent | ModelStateKind::Hybrid
+                )
+            });
         let receipt_stage_input = compute_receipt_stage_input(raw, config);
         // Own the native model before projector loading can fail; otherwise a
         // rejected projector leaks the model's host and accelerator allocations.
@@ -373,10 +397,16 @@ impl StageModel {
                 resident_prefixes: None,
                 raw,
                 source_gguf,
+                stage_index,
+                stage_range,
+                kv_unified,
+                sample_threads: config.sample_threads.map_or(0, std::num::NonZeroU32::get),
                 terminal_stage: config.is_terminal_stage(),
                 lane_count: config.lane_count.max(1),
                 has_stage_plan: config.has_stage_plan(),
                 full_model_only,
+                input_boundary: None,
+                output_boundary: None,
                 workload_info: None,
                 capability,
                 dflash: None,
@@ -405,10 +435,22 @@ impl StageModel {
                 .map_err(|error| anyhow!("{error}"))?,
             ))
         };
+        let input_boundary = model
+            .input_activation_boundary()
+            .as_ref()
+            .map(ActivationBoundaryDesc::to_skippy)
+            .transpose()?;
+        let output_boundary = model
+            .output_activation_boundary()
+            .as_ref()
+            .map(ActivationBoundaryDesc::to_skippy)
+            .transpose()?;
         let inner = Arc::get_mut(&mut model.inner).expect("unique StageModelInner during open");
         inner.workload_info = Some(workload_info);
         inner.receipt_scratch = receipt_scratch;
         inner.resident_prefixes = resident_prefixes;
+        inner.input_boundary = input_boundary;
+        inner.output_boundary = output_boundary;
         Ok(model)
     }
 
@@ -701,6 +743,8 @@ impl StageModel {
         let model_raw: *const skippy_ffi::Opaque =
             unsafe { skippy_ffi::skippy_model_llama_model(self.inner.raw) }.cast();
         let state = skippy::SessionState::new().map_err(|error| anyhow!("{error}"))?;
+        let scratch = skippy::NativeBatchScratch::new().map_err(crate::error::execution_error)?;
+        let verify_host = skippy::VerifyWindowHost::new().map_err(crate::error::state_error)?;
         let mut session = StageSession {
             raw,
             model_raw,
@@ -715,6 +759,12 @@ impl StageModel {
             signal_history: Vec::new(),
             token_history: Vec::new(),
             state,
+            sampler: None,
+            sampler_metadata_json: None,
+            sampler_policy: None,
+            chat_sampler_configured: false,
+            scratch,
+            verify_host,
         };
         self.link_session_dflash(&mut session)?;
         Ok(session)
@@ -1095,6 +1145,39 @@ impl StageModelInner {
         let model: *const skippy_ffi::Opaque =
             unsafe { skippy_ffi::skippy_model_llama_model(self.raw) }.cast();
         unsafe { skippy::model_supports_causal_readout(model.cast()) }
+    }
+
+    pub(crate) fn stage_index(&self) -> i32 {
+        self.stage_index
+    }
+
+    pub(crate) fn stage_range(&self) -> skippy::StageLayerRange {
+        self.stage_range
+    }
+
+    pub(crate) fn kv_unified(&self) -> bool {
+        self.kv_unified
+    }
+
+    pub(crate) fn sample_threads(&self) -> skippy::SampleThreadCap {
+        skippy::SampleThreadCap::from_raw(self.sample_threads)
+    }
+
+    pub(crate) fn input_boundary(&self) -> Option<&skippy::ActivationBoundarySpec> {
+        self.input_boundary.as_ref()
+    }
+
+    pub(crate) fn output_boundary(&self) -> Option<&skippy::ActivationBoundarySpec> {
+        self.output_boundary.as_ref()
+    }
+
+    pub(crate) fn stage_execution_role(&self) -> skippy::StageExecutionRole {
+        skippy::StageExecutionRole {
+            stage_range: self.stage_range,
+            is_filtered_stage: !self.full_model_only,
+            is_terminal_stage: self.terminal_stage,
+            emits_activation_frame: self.output_boundary.is_some(),
+        }
     }
 }
 

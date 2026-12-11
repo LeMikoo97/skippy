@@ -129,110 +129,6 @@ private:
     std::span<const llama_token> view_;
 };
 
-[[nodiscard]] constexpr llama_kv_page_component_desc
-to_llama_component(const skippy_kv_page_component_desc& src) noexcept {
-    llama_kv_page_component_desc dst{};
-    dst.version = src.version;
-    dst.role = src.role;
-    dst.token_start = src.token_start;
-    dst.token_count = src.token_count;
-    dst.layer_count = src.layer_count;
-    dst.k_type = src.k_type;
-    dst.v_type = src.v_type;
-    dst.k_row_bytes = src.k_row_bytes;
-    dst.v_row_bytes = src.v_row_bytes;
-    dst.v_element_bytes = src.v_element_bytes;
-    dst.k_idx_row_bytes = src.k_idx_row_bytes;
-    dst.payload_offset = src.payload_offset;
-    dst.payload_bytes = src.payload_bytes;
-    dst.flags = src.flags;
-    return dst;
-}
-
-[[nodiscard]] constexpr skippy_kv_page_component_desc
-from_llama_component(const llama_kv_page_component_desc& src) noexcept {
-    skippy_kv_page_component_desc dst{};
-    dst.version = src.version;
-    dst.role = src.role;
-    dst.token_start = src.token_start;
-    dst.token_count = src.token_count;
-    dst.layer_count = src.layer_count;
-    dst.k_type = src.k_type;
-    dst.v_type = src.v_type;
-    dst.k_row_bytes = src.k_row_bytes;
-    dst.v_row_bytes = src.v_row_bytes;
-    dst.v_element_bytes = src.v_element_bytes;
-    dst.k_idx_row_bytes = src.k_idx_row_bytes;
-    dst.payload_offset = src.payload_offset;
-    dst.payload_bytes = src.payload_bytes;
-    dst.flags = src.flags;
-    return dst;
-}
-
-[[nodiscard]] constexpr llama_kv_page_desc to_llama_desc(const skippy_kv_page_desc& src) noexcept {
-    llama_kv_page_desc dst{};
-    dst.version = src.version;
-    dst.layer_start = src.layer_start;
-    dst.layer_end = src.layer_end;
-    dst.token_start = src.token_start;
-    dst.token_count = src.token_count;
-    dst.layer_count = src.layer_count;
-    dst.k_type = src.k_type;
-    dst.v_type = src.v_type;
-    dst.k_row_bytes = src.k_row_bytes;
-    dst.v_row_bytes = src.v_row_bytes;
-    dst.v_element_bytes = src.v_element_bytes;
-    dst.k_idx_row_bytes = src.k_idx_row_bytes;
-    dst.payload_bytes = src.payload_bytes;
-    dst.flags = src.flags;
-    dst.codec = src.codec;
-    dst.component_count = src.component_count;
-    dst.components[0] = to_llama_component(src.components[0]);
-    dst.components[1] = to_llama_component(src.components[1]);
-    return dst;
-}
-
-[[nodiscard]] constexpr skippy_kv_page_desc
-from_llama_desc(const llama_kv_page_desc& src) noexcept {
-    skippy_kv_page_desc dst{};
-    dst.version = src.version;
-    dst.layer_start = src.layer_start;
-    dst.layer_end = src.layer_end;
-    dst.token_start = src.token_start;
-    dst.token_count = src.token_count;
-    dst.layer_count = src.layer_count;
-    dst.k_type = src.k_type;
-    dst.v_type = src.v_type;
-    dst.k_row_bytes = src.k_row_bytes;
-    dst.v_row_bytes = src.v_row_bytes;
-    dst.v_element_bytes = src.v_element_bytes;
-    dst.k_idx_row_bytes = src.k_idx_row_bytes;
-    dst.payload_bytes = src.payload_bytes;
-    dst.flags = src.flags;
-    dst.codec = src.codec;
-    dst.component_count = src.component_count;
-    dst.components[0] = from_llama_component(src.components[0]);
-    dst.components[1] = from_llama_component(src.components[1]);
-    return dst;
-}
-
-[[nodiscard]] constexpr llama_cachegen_record_v1
-to_llama_cachegen_record(const skippy_cachegen_record_v1& src) noexcept {
-    llama_cachegen_record_v1 dst{};
-    dst.abi_version = src.abi_version;
-    dst.kind = src.kind;
-    dst.element_bytes = src.element_bytes;
-    dst.reserved0 = src.reserved0;
-    dst.output_offset = src.output_offset;
-    dst.decoded_bytes = src.decoded_bytes;
-    dst.token_count = src.token_count;
-    dst.token_start = src.token_start;
-    dst.total_tokens = src.total_tokens;
-    dst.payload = src.payload;
-    dst.payload_bytes = src.payload_bytes;
-    return dst;
-}
-
 [[nodiscard]] constexpr KvPageComponentSpec
 to_component_spec(const llama_kv_page_component_desc& src) noexcept {
     return KvPageComponentSpec{
@@ -600,16 +496,14 @@ export_kv_page_raw(skippy_session* session, const KvPageQuerySpec& query) noexce
     }
     try {
         KvPageExport out{};
-        out.desc = from_llama_desc(*layout);
+        out.desc = *layout;
         if (*needed == 0U) {
             return out;
         }
         out.payload.resize(*needed);
-        llama_kv_page_desc final_desc{};
-        auto written = borrowed_export_kv_page_into(target->first, target->second, query,
-                                                    final_desc, out.payload);
+        auto written = borrowed_export_kv_page_into(target->first, target->second, query, out.desc,
+                                                    out.payload);
         if (!written) return std::unexpected(std::move(written).error());
-        out.desc = from_llama_desc(final_desc);
         out.payload.resize(std::min(*written, out.payload.size()));
         return out;
     } catch (const std::bad_alloc&) {
@@ -620,7 +514,7 @@ export_kv_page_raw(skippy_session* session, const KvPageQuerySpec& query) noexce
 }
 
 [[nodiscard]] std::expected<void, StateFailure>
-import_kv_page_raw(skippy_session* session, const skippy_kv_page_desc& desc,
+import_kv_page_raw(skippy_session* session, const llama_kv_page_desc& desc,
                    std::span<const std::byte> payload) noexcept {
     auto target = session_context_and_seq(session);
     if (!target) return std::unexpected(std::move(target).error());
@@ -628,9 +522,7 @@ import_kv_page_raw(skippy_session* session, const skippy_kv_page_desc& desc,
     if (!session_pos.has_value()) {
         return fail_with(StateErrorCode::InvalidArgument, "session position is invalid");
     }
-    const llama_kv_page_desc llama_desc = to_llama_desc(desc);
-    auto res =
-        borrowed_import_kv_page(target->first, target->second, *session_pos, llama_desc, payload);
+    auto res = borrowed_import_kv_page(target->first, target->second, *session_pos, desc, payload);
     if (!res) return std::unexpected(std::move(res).error());
     return update_session_position(
         session,
@@ -639,32 +531,21 @@ import_kv_page_raw(skippy_session* session, const skippy_kv_page_desc& desc,
 }
 
 [[nodiscard]] std::expected<void, StateFailure>
-import_cachegen_kv_page_raw(skippy_session* session, const skippy_kv_page_desc& desc,
-                            std::span<const skippy_cachegen_record_v1> records) noexcept {
+import_cachegen_kv_page_raw(skippy_session* session, const llama_kv_page_desc& desc,
+                            std::span<const llama_cachegen_record_v1> records) noexcept {
     auto target = session_context_and_seq(session);
     if (!target) return std::unexpected(std::move(target).error());
     const auto session_pos = SessionPosition::make(skippy_session_position(session));
     if (!session_pos.has_value()) {
         return fail_with(StateErrorCode::InvalidArgument, "session position is invalid");
     }
-    try {
-        std::vector<llama_cachegen_record_v1> native_records;
-        native_records.reserve(records.size());
-        std::ranges::transform(records, std::back_inserter(native_records),
-                               to_llama_cachegen_record);
-        const llama_kv_page_desc llama_desc = to_llama_desc(desc);
-        auto res = borrowed_import_cachegen_kv_page(target->first, target->second, *session_pos,
-                                                    llama_desc, native_records);
-        if (!res) return std::unexpected(std::move(res).error());
-        return update_session_position(
-            session,
-            updated_position_after_kv_import(
-                *session_pos, KvTokenBounds{.start = desc.token_start, .count = desc.token_count}));
-    } catch (const std::bad_alloc&) {
-        return std::unexpected(StateFailure{.code = StateErrorCode::OutOfMemory, .message = {}});
-    } catch (...) {
-        return std::unexpected(StateFailure{.code = StateErrorCode::RuntimeError, .message = {}});
-    }
+    auto res = borrowed_import_cachegen_kv_page(target->first, target->second, *session_pos, desc,
+                                                records);
+    if (!res) return std::unexpected(std::move(res).error());
+    return update_session_position(
+        session,
+        updated_position_after_kv_import(
+            *session_pos, KvTokenBounds{.start = desc.token_start, .count = desc.token_count}));
 }
 
 [[nodiscard]] constexpr std::string_view describe_checkpoint_parts(bool has_page,
@@ -695,11 +576,8 @@ import_checkpoint_raw(skippy_session* session, const CheckpointImportSpec& spec)
         return fail_with(StateErrorCode::InvalidArgument,
                          "checkpoint token history length must match token_count when provided");
     }
-    const std::optional<llama_kv_page_desc> llama_page =
-        spec.page != nullptr ? std::optional<llama_kv_page_desc>{to_llama_desc(*spec.page)}
-                             : std::nullopt;
     const BorrowedCheckpointImportSpec borrowed_spec{
-        .page = llama_page.has_value() ? &(*llama_page) : nullptr,
+        .page = spec.page,
         .page_payload = spec.page_payload,
         .recurrent_state = spec.recurrent_state,
         .token_count = spec.token_count,
@@ -786,27 +664,22 @@ std::expected<KvPageExport, StateFailure> export_kv_page(StagedSession& session,
 
 std::expected<std::size_t, StateFailure> export_kv_page_into(StagedSession& session,
                                                              const KvPageQuerySpec& query,
-                                                             skippy_kv_page_desc& out_desc,
+                                                             llama_kv_page_desc& out_desc,
                                                              std::span<std::byte> output) noexcept {
     auto target = session_context_and_seq(session.native());
     if (!target) return std::unexpected(std::move(target).error());
-    llama_kv_page_desc llama_desc{};
-    auto written =
-        borrowed_export_kv_page_into(target->first, target->second, query, llama_desc, output);
-    if (!written) return std::unexpected(std::move(written).error());
-    out_desc = from_llama_desc(llama_desc);
-    return *written;
+    return borrowed_export_kv_page_into(target->first, target->second, query, out_desc, output);
 }
 
 std::expected<void, StateFailure> import_kv_page(StagedSession& session,
-                                                 const skippy_kv_page_desc& desc,
+                                                 const llama_kv_page_desc& desc,
                                                  std::span<const std::byte> payload) noexcept {
     return import_kv_page_raw(session.native(), desc, payload);
 }
 
 std::expected<void, StateFailure>
-import_cachegen_kv_page(StagedSession& session, const skippy_kv_page_desc& desc,
-                        std::span<const skippy_cachegen_record_v1> records) noexcept {
+import_cachegen_kv_page(StagedSession& session, const llama_kv_page_desc& desc,
+                        std::span<const llama_cachegen_record_v1> records) noexcept {
     return import_cachegen_kv_page_raw(session.native(), desc, records);
 }
 

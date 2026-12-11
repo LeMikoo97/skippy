@@ -848,7 +848,8 @@ mod tests {
             ignore_eos: true,
             ..SamplingConfig::default()
         };
-        assert_eq!(sampling.as_raw().unwrap().flags & 0b11, 0b11);
+        let policy = sampling.to_sampling_policy().unwrap();
+        assert!(policy.enabled && policy.ignore_eos);
     }
 
     #[test]

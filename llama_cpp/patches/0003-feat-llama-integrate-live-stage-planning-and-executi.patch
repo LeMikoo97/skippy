@@ -1,4 +1,4 @@
-From 43c9762e85d6d137e850e86d1ae3ee0d59413aa8 Mon Sep 17 00:00:00 2001
+From 08158e297b6aa8b30c1fbb54b0336cf4f2dc48c4 Mon Sep 17 00:00:00 2001
 From: James Dumay <james@generalinference.xyz>
 Date: Tue, 13 Oct 2026 22:06:42 +1100
 Subject: [PATCH] feat(llama): integrate live stage planning and execution
@@ -23,8 +23,8 @@ those bounds cover their current allowances and parity/reservation tests pass.
  include/llama.h                |    7 +
  src/llama-arch.cpp             |   22 +
  src/llama-arch.h               |    2 +
- src/llama-context.cpp          |  562 +++++++++--
- src/llama-context.h            |   99 +-
+ src/llama-context.cpp          |  601 +++++++++--
+ src/llama-context.h            |  105 +-
  src/llama-ext.h                |    6 +
  src/llama-graph.h              |    6 +
  src/llama-hparams.cpp          |   15 +
@@ -43,10 +43,9 @@ those bounds cover their current allowances and parity/reservation tests pass.
  src/llama-model.cpp            |  165 ++-
  src/llama-model.h              |   22 +-
  src/llama-quant.cpp            |   12 +-
+ src/llama-state.cpp            |  112 +++
  src/llama.cpp                  |   91 +-
- src/skippy-verify-checkpoint.h |   24 +
- 25 files changed, 3080 insertions(+), 329 deletions(-)
- create mode 100644 src/skippy-verify-checkpoint.h
+ 25 files changed, 3214 insertions(+), 328 deletions(-)
 
 diff --git a/include/llama.h b/include/llama.h
 index ff573065f727bc3ec5666e3893dc44c6a9b877aa..c137222455997cec2ed66be1b9dadcadd1ac9587 100644
@@ -137,7 +136,7 @@ index 305aae22aa5554c08b926f2327d64f2dd1e5421d..b36f0fb7f402c117213a18912bc50e1c
      LLM_KV_ATTENTION_INDEXER_LOCAL_BLOCKS,
      LLM_KV_ATTENTION_INDEXER_TYPES,
 diff --git a/src/llama-context.cpp b/src/llama-context.cpp
-index 545347cd7a5775ed6e81badc30e0c47a43279228..bc3311d98e6c48cfb0af72fd55397c9959909c5b 100644
+index 545347cd7a5775ed6e81badc30e0c47a43279228..acffdd912cb8d0c795d6ed6cab7c6f07933d4bfa 100644
 --- a/src/llama-context.cpp
 +++ b/src/llama-context.cpp
 @@ -13,10 +13,16 @@
@@ -1168,7 +1167,7 @@ index 545347cd7a5775ed6e81badc30e0c47a43279228..bc3311d98e6c48cfb0af72fd55397c99
  }
  
  // llama adapter API
-@@ -5061,13 +5435,25 @@ size_t llama_state_seq_load_file(llama_context * ctx, const char * filepath, lla
+@@ -5061,17 +5435,79 @@ size_t llama_state_seq_load_file(llama_context * ctx, const char * filepath, lla
  // compat: llama_batch -> llama_batch_ext -> encode/decode
  
  int llama_context::encode(const llama_batch & batch_inp) {
@@ -1198,24 +1197,75 @@ index 545347cd7a5775ed6e81badc30e0c47a43279228..bc3311d98e6c48cfb0af72fd55397c99
  }
  
  ///
-@@ -5086,7 +5472,11 @@ int32_t llama_encode(
- int32_t llama_decode(
+ 
++void llama_context::set_external_mtp_capture(bool enable) {
++    external_mtp_capture_enabled = enable;
++    if (!enable) {
++        external_mtp_embeddings_ready = false;
++        external_mtp_embeddings.clear();
++    }
++}
++
++bool llama_context::take_external_mtp_embeddings(const float ** out_data, size_t * out_floats) {
++    if (!external_mtp_embeddings_ready) {
++        if (out_data != nullptr) {
++            *out_data = nullptr;
++        }
++        if (out_floats != nullptr) {
++            *out_floats = 0;
++        }
++        return false;
++    }
++    external_mtp_embeddings_ready = false;
++    if (out_data != nullptr) {
++        *out_data = external_mtp_embeddings.data();
++    }
++    if (out_floats != nullptr) {
++        *out_floats = external_mtp_embeddings.size();
++    }
++    return true;
++}
++
++void llama_context::set_mtp_context(llama_context * mtp_ctx) {
++    companion_mtp_ctx = mtp_ctx;
++}
++
++llama_context * llama_context::get_mtp_context() const {
++    return companion_mtp_ctx;
++}
++
++void llama_context::capture_external_mtp_embeddings(const llama_batch & batch) {
++    if (!external_mtp_capture_enabled) {
++        return;
++    }
++    external_mtp_embeddings_ready = false;
++    external_mtp_embeddings.clear();
++    if (batch.embd != nullptr && batch.n_tokens > 0 && model.hparams.n_embd > 0) {
++        const size_t n_floats =
++                static_cast<size_t>(batch.n_tokens) * static_cast<size_t>(model.hparams.n_embd);
++        external_mtp_embeddings.assign(batch.embd, batch.embd + n_floats);
++        external_mtp_embeddings_ready = true;
++    }
++}
++
+ int32_t llama_encode(
          llama_context * ctx,
            llama_batch   batch) {
--    const int ret = ctx->decode(batch);
-+    const skippy_graph_build_inputs graph_build_inputs = skippy_external_decode_build_inputs(ctx);
-+    const int ret = ctx->decode(batch, graph_build_inputs);
+@@ -5087,6 +5523,9 @@ int32_t llama_decode(
+         llama_context * ctx,
+           llama_batch   batch) {
+     const int ret = ctx->decode(batch);
 +    if (ret == 0) {
-+        (void) skippy_external_decode_observe(ctx, batch);
++        ctx->capture_external_mtp_embeddings(batch);
 +    }
      if (ret != 0 && ret != 1) {
          LLAMA_LOG_ERROR("%s: failed to decode, ret = %d\n", __func__, ret);
      }
 diff --git a/src/llama-context.h b/src/llama-context.h
-index 3e3921c7df283783b44b82d81ce06cc4d0f8282b..f685a624ccaf5e6a5771ef9a268ff0ac796a5fa2 100644
+index 3e3921c7df283783b44b82d81ce06cc4d0f8282b..e0595f145f10713063064d16a9258e3603ab4446 100644
 --- a/src/llama-context.h
 +++ b/src/llama-context.h
-@@ -14,15 +14,38 @@
+@@ -14,15 +14,36 @@
  
  #include <array>
  #include <map>
@@ -1244,8 +1294,6 @@ index 3e3921c7df283783b44b82d81ce06cc4d0f8282b..f685a624ccaf5e6a5771ef9a268ff0ac
 +        const llama_hparams & hparams, llm_arch arch, llama_context_type ctx_type,
 +        bool has_embeddings);
 +
-+int skippy_external_decode_observe(llama_context * ctx, const llama_batch & batch);
-+skippy_graph_build_inputs skippy_external_decode_build_inputs(llama_context * ctx);
 +llama_context * llama_init_from_model_with_graph_inputs(
 +        llama_model * model,
 +        llama_context_params params,
@@ -1254,7 +1302,7 @@ index 3e3921c7df283783b44b82d81ce06cc4d0f8282b..f685a624ccaf5e6a5771ef9a268ff0ac
  // "memory" as in abstract memory for the context
  struct llama_memory_i;
  struct llama_memory_context_i;
-@@ -46,7 +69,8 @@ struct llama_context {
+@@ -46,7 +67,8 @@ struct llama_context {
      // init scheduler and compute buffers, reserve worst-case graphs
      llama_context(
              const llama_model & model,
@@ -1264,7 +1312,7 @@ index 3e3921c7df283783b44b82d81ce06cc4d0f8282b..f685a624ccaf5e6a5771ef9a268ff0ac
  
      ~llama_context();
  
-@@ -57,11 +81,14 @@ struct llama_context {
+@@ -57,11 +79,14 @@ struct llama_context {
      //   - changing attention type
      //   - etc.
      void sched_reserve();
@@ -1279,7 +1327,7 @@ index 3e3921c7df283783b44b82d81ce06cc4d0f8282b..f685a624ccaf5e6a5771ef9a268ff0ac
  
      ggml_backend_sched_t get_sched() const;
  
-@@ -69,6 +96,7 @@ struct llama_context {
+@@ -69,6 +94,7 @@ struct llama_context {
      uint32_t n_ctx_seq() const;
      uint32_t n_batch()   const;
      uint32_t n_ubatch()  const;
@@ -1287,7 +1335,7 @@ index 3e3921c7df283783b44b82d81ce06cc4d0f8282b..f685a624ccaf5e6a5771ef9a268ff0ac
      uint32_t n_seq_max() const;
  
      uint32_t n_threads()       const;
-@@ -78,6 +106,7 @@ struct llama_context {
+@@ -78,6 +104,7 @@ struct llama_context {
  
      // return true if the memory was updated
      bool memory_update(bool optimize);
@@ -1295,7 +1343,7 @@ index 3e3921c7df283783b44b82d81ce06cc4d0f8282b..f685a624ccaf5e6a5771ef9a268ff0ac
  
      enum llama_pooling_type pooling_type() const;
  
-@@ -158,14 +187,19 @@ struct llama_context {
+@@ -158,14 +185,19 @@ struct llama_context {
                  const llama_ubatch & ubatch,
                      llm_graph_type   gtype,
              llama_memory_context_i * mctx,
@@ -1316,7 +1364,7 @@ index 3e3921c7df283783b44b82d81ce06cc4d0f8282b..f685a624ccaf5e6a5771ef9a268ff0ac
  
      //
      // state save/load
-@@ -275,13 +309,34 @@ public:
+@@ -275,13 +307,40 @@ public:
  
      // can reuse the llm_graph_result instance of the context (for example to update a memory module)
      llm_graph_result * get_gf_res_reserve() const;
@@ -1350,10 +1398,16 @@ index 3e3921c7df283783b44b82d81ce06cc4d0f8282b..f685a624ccaf5e6a5771ef9a268ff0ac
 +    bool get_input_activation_boundary(enum ggml_type & type, uint64_t & elements_per_token, uint64_t & bytes_per_token) const;
 +    bool get_activation_frontier(std::vector<skippy_activation_port_shape> & parts) const;
 +    bool get_input_activation_frontier(std::vector<skippy_activation_port_shape> & parts) const;
++
++    void set_external_mtp_capture(bool enable);
++    bool take_external_mtp_embeddings(const float ** out_data, size_t * out_floats);
++    void capture_external_mtp_embeddings(const llama_batch & batch);
++    void set_mtp_context(llama_context * mtp_ctx);
++    llama_context * get_mtp_context() const;
  
      bool set_sampler(llama_seq_id seq_id, llama_sampler * sampler);
  
-@@ -292,7 +347,8 @@ private:
+@@ -292,7 +349,8 @@ private:
                          llm_graph_result * res,
                        const llama_ubatch & ubatch,
              const llama_memory_context_i * mctx,
@@ -1363,7 +1417,7 @@ index 3e3921c7df283783b44b82d81ce06cc4d0f8282b..f685a624ccaf5e6a5771ef9a268ff0ac
  
      llm_graph_cb graph_get_cb() const;
  
-@@ -321,7 +377,10 @@ private:
+@@ -321,7 +379,10 @@ private:
  
      // disable auto fused ops (Flash Attention, Gated Delta Net) whose op lands on a device
      // that differs from the layer it belongs to (usually due to missing backend support)
@@ -1375,7 +1429,7 @@ index 3e3921c7df283783b44b82d81ce06cc4d0f8282b..f685a624ccaf5e6a5771ef9a268ff0ac
  
      // TODO: read/write lora adapters and cvec
      size_t state_write_data(llama_io_write_i & io);
-@@ -338,6 +397,10 @@ private:
+@@ -338,6 +399,10 @@ private:
  
      llama_cparams cparams;
  
@@ -1386,7 +1440,7 @@ index 3e3921c7df283783b44b82d81ce06cc4d0f8282b..f685a624ccaf5e6a5771ef9a268ff0ac
      llama_adapter_cvec_ptr  cvec;
      llama_adapter_loras_ptr loras;
  
-@@ -406,6 +469,7 @@ private:
+@@ -406,6 +471,7 @@ private:
      sched_params sched_params_cur;
  
      bool sched_need_reserve = true;
@@ -1394,7 +1448,7 @@ index 3e3921c7df283783b44b82d81ce06cc4d0f8282b..f685a624ccaf5e6a5771ef9a268ff0ac
  
      // whether the reserve graph has a logits tensor, set in sched_reserve()
      // true until then, because the first output_reserve() runs before any graph is reserved
-@@ -453,9 +517,32 @@ private:
+@@ -453,9 +519,32 @@ private:
      // Separate arenas give batches with and without outputs distinct CUDA graph cache keys.
      std::array<llm_graph_result_ptr, 2> gf_res_prev;
      llm_graph_result_ptr gf_res_reserve;
@@ -1426,6 +1480,18 @@ index 3e3921c7df283783b44b82d81ce06cc4d0f8282b..f685a624ccaf5e6a5771ef9a268ff0ac
 +
      // host buffer for the model output (logits and embeddings)
      ggml_backend_buffer_ptr buf_output;
+ 
+@@ -494,6 +585,11 @@ private:
+     // env: LLAMA_GRAPH_REUSE_DISABLE
+     bool graph_reuse_disable = false;
+ 
++    bool external_mtp_capture_enabled = false;
++    bool external_mtp_embeddings_ready = false;
++    std::vector<float> external_mtp_embeddings;
++    llama_context * companion_mtp_ctx = nullptr;
++
+     // true after the prism.hadamard coverage check passes on a reserved graph
+     bool hadamard_verified = false;
  
 diff --git a/src/llama-ext.h b/src/llama-ext.h
 index a77b2f40948a287b9d839f8c1cdc6dd0ed950561..e5f2e6c919019ad07667c8cd6b54b993a5ea2d54 100644
@@ -5169,6 +5235,139 @@ index 38eb0d588ba80fdacb5b3bfa86a4ae388bed0f2c..7dc9cf36a28af65765cf6af1d9580413
      qs->has_tied_embeddings = true;
  
      // build metadata from tensor names
+diff --git a/src/llama-state.cpp b/src/llama-state.cpp
+index 3c887fc9b5c8f3f6c43d963144db9eacd86b8b46..3fcbf66e082631bcad473bde42f75766f6a38f17 100644
+--- a/src/llama-state.cpp
++++ b/src/llama-state.cpp
+@@ -1,5 +1,6 @@
+ #include "llama-state.h"
+ 
++#include "llama-arch.h"
+ #include "llama-context.h"
+ #include "llama-impl.h"
+ #include "llama-io.h"
+@@ -9,6 +10,7 @@
+ #include "llama-memory-hybrid-idx.h"
+ #include "llama-memory-hybrid-iswa.h"
+ #include "llama-memory-recurrent.h"
++#include "llama-model.h"
+ #include "skippy/state_memory.h"
+ 
+ #include "ggml-backend.h"
+@@ -685,3 +687,113 @@ enum llama_state_status llama_kv_page_import_cachegen_v1(
+     ctx->synchronize();
+     return LLAMA_STATE_OK;
+ }
++
++bool llama_memory_needs_verify_checkpoint(const struct llama_context * ctx) {
++    if (ctx == nullptr) {
++        return false;
++    }
++    const llama_memory_t memory = ctx->get_memory();
++    return dynamic_cast<const llama_memory_hybrid *>(memory) != nullptr ||
++           dynamic_cast<const llama_memory_hybrid_iswa *>(memory) != nullptr ||
++           dynamic_cast<const llama_memory_recurrent *>(memory) != nullptr;
++}
++
++uint32_t llama_verify_window_inplace_capacity(const struct llama_context * ctx) {
++    if (ctx == nullptr) {
++        return 0;
++    }
++    if (dynamic_cast<const llama_memory_hybrid_iswa *>(ctx->get_memory()) != nullptr) {
++        return 0;
++    }
++    if (!llm_arch_supports_rs_rollback(ctx->get_model().arch)) {
++        return 0;
++    }
++    return ctx->get_cparams().n_rs_seq;
++}
++
++enum llama_state_status llama_recurrent_seq_get_rolled_back_data(
++        struct llama_context * ctx,
++        llama_seq_id seq_id,
++        uint32_t rollback_tokens,
++        llama_pos snapshot_pos,
++        void * output,
++        size_t output_capacity,
++        size_t * out_bytes,
++        char * err_buf,
++        size_t err_cap) {
++    clear_error(err_buf, err_cap);
++    if (out_bytes != nullptr) {
++        *out_bytes = 0;
++    }
++    if (ctx == nullptr || out_bytes == nullptr || seq_id < 0) {
++        set_error(err_buf, err_cap, "context, non-negative sequence id, and byte count output are required");
++        return LLAMA_STATE_INVALID_ARGUMENT;
++    }
++    try {
++        auto * recurrent = skippy_memory_recurrent_adapter(ctx->get_memory());
++        if (recurrent == nullptr) {
++            set_error(err_buf, err_cap, "runtime has no recurrent memory");
++            return LLAMA_STATE_UNSUPPORTED;
++        }
++        const size_t seq = static_cast<size_t>(seq_id);
++        if (rollback_tokens == 0 ||
++                recurrent->n_rs_seq == 0 ||
++                rollback_tokens > recurrent->n_rs_seq ||
++                seq >= recurrent->tails.size() ||
++                seq >= recurrent->rs_idx.size()) {
++            set_error(err_buf, err_cap, "verify-window rollback snapshot is unavailable");
++            return LLAMA_STATE_RUNTIME_ERROR;
++        }
++        const int32_t tail_id = recurrent->tails[seq];
++        if (tail_id < 0 || recurrent->rs_idx[seq] != 0) {
++            set_error(err_buf, err_cap, "verify-window rollback snapshot is unavailable");
++            return LLAMA_STATE_RUNTIME_ERROR;
++        }
++        llama_memory_recurrent::mem_cell & tail = recurrent->cells[static_cast<size_t>(tail_id)];
++        if (recurrent->rs_replay && rollback_tokens > tail.rs_pend) {
++            set_error(err_buf, err_cap, "verify-window rollback snapshot is unavailable");
++            return LLAMA_STATE_RUNTIME_ERROR;
++        }
++
++        ctx->synchronize();
++
++        struct rollback_guard {
++            llama_memory_recurrent & rec;
++            llama_memory_recurrent::mem_cell & cell;
++            size_t seq_idx;
++            llama_pos saved_pos;
++            uint32_t saved_pend;
++            ~rollback_guard() {
++                cell.pos = saved_pos;
++                if (rec.rs_replay) {
++                    cell.rs_pend = saved_pend;
++                } else {
++                    rec.rs_idx[seq_idx] = 0;
++                }
++            }
++        } guard{*recurrent, tail, seq, tail.pos, tail.rs_pend};
++
++        tail.pos = snapshot_pos;
++        if (recurrent->rs_replay) {
++            tail.rs_pend = guard.saved_pend - rollback_tokens;
++        } else {
++            recurrent->rs_idx[seq] = rollback_tokens;
++        }
++
++        recurrent_buffer_writer measure;
++        recurrent->state_write(measure, seq_id, LLAMA_STATE_SEQ_FLAGS_NONE);
++        *out_bytes = measure.n_bytes();
++        if (output == nullptr || output_capacity < *out_bytes) {
++            set_error(err_buf, err_cap, "recurrent output buffer is too small");
++            return LLAMA_STATE_BUFFER_TOO_SMALL;
++        }
++        auto writer = llama_io_write_host_create(static_cast<uint8_t *>(output), output_capacity);
++        recurrent->state_write(*writer, seq_id, LLAMA_STATE_SEQ_FLAGS_NONE);
++        *out_bytes = writer->n_bytes();
++        writer.reset();
++        return LLAMA_STATE_OK;
++    } catch (const std::exception & err) {
++        set_error(err_buf, err_cap, err.what());
++        return LLAMA_STATE_RUNTIME_ERROR;
++    }
++}
 diff --git a/src/llama.cpp b/src/llama.cpp
 index cee6a7dc4428efc1146b075d1cb118de22ef1b58..10beaeed437b806f70d4cf4382ef41a5b09334ee 100644
 --- a/src/llama.cpp
@@ -5318,36 +5517,3 @@ index cee6a7dc4428efc1146b075d1cb118de22ef1b58..10beaeed437b806f70d4cf4382ef41a5
      return s.c_str();
  }
 -
-diff --git a/src/skippy-verify-checkpoint.h b/src/skippy-verify-checkpoint.h
-new file mode 100644
-index 0000000000000000000000000000000000000000..8793000c101ace2fa78b5ae4356c4bed9393fcb9
---- /dev/null
-+++ b/src/skippy-verify-checkpoint.h
-@@ -0,0 +1,24 @@
-+#pragma once
-+
-+#include <algorithm>
-+#include <cstdint>
-+#include <vector>
-+
-+template<typename T>
-+bool skippy_retire_verify_checkpoint_exact(
-+        std::vector<T> & checkpoints,
-+        uint64_t token_start,
-+        uint64_t token_count) {
-+    const auto it = std::find_if(
-+            checkpoints.begin(), checkpoints.end(),
-+            [token_start, token_count](const T & checkpoint) {
-+                return checkpoint.valid &&
-+                       static_cast<uint64_t>(checkpoint.token_start) == token_start &&
-+                       checkpoint.token_count == token_count;
-+            });
-+    if (it == checkpoints.end()) {
-+        return false;
-+    }
-+    checkpoints.erase(it);
-+    return true;
-+}
--- 
-2.54.0 (Apple Git-157)
-

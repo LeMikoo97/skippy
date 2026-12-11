@@ -1,10 +1,10 @@
 #pragma once
 
 // Native KV-page, checkpoint, and session state export/import wrappers over
-// `skippy/state.h` and `llama.h`.
+// `llama-state.h` and `llama.h`.
 //
 // Ownership:
-//   CheckpointImportSpec   borrows caller-owned `skippy_kv_page_desc*` (optional)
+//   CheckpointImportSpec   borrows caller-owned `llama_kv_page_desc*` (optional)
 //                          and spans for the duration of `import_checkpoint()` only
 //   All functions borrow `StagedSession`, `llama_context*`, descriptors, and byte/record
 //   spans for the duration of the call only and retain no pointers.
@@ -19,7 +19,6 @@
 #include "llama/resident_prefix.h"
 #include "llama/staged.h"
 #include "session_state.h"
-#include "skippy/state.h"
 #include "types.h"
 
 #include <cstddef>
@@ -32,7 +31,7 @@ namespace skippy::llama {
 /// Borrowed stage checkpoint parts validated and imported by `import_checkpoint()`.
 struct CheckpointImportSpec {
     // NOLINTNEXTLINE(skippy-no-raw-pointer): optional non-owning native C ABI descriptor view
-    const skippy_kv_page_desc* page = nullptr;
+    const llama_kv_page_desc* page = nullptr;
     std::span<const std::byte> page_payload;
     std::span<const std::byte> recurrent_state;
     std::uint64_t token_count = 0;
@@ -73,15 +72,15 @@ export_kv_page(StagedSession& session, const KvPageQuerySpec& query) noexcept;
 
 [[nodiscard]] std::expected<std::size_t, StateFailure>
 export_kv_page_into(StagedSession& session, const KvPageQuerySpec& query,
-                    skippy_kv_page_desc& out_desc, std::span<std::byte> output) noexcept;
+                    llama_kv_page_desc& out_desc, std::span<std::byte> output) noexcept;
 
 [[nodiscard]] std::expected<void, StateFailure>
-import_kv_page(StagedSession& session, const skippy_kv_page_desc& desc,
+import_kv_page(StagedSession& session, const llama_kv_page_desc& desc,
                std::span<const std::byte> payload) noexcept;
 
 [[nodiscard]] std::expected<void, StateFailure>
-import_cachegen_kv_page(StagedSession& session, const skippy_kv_page_desc& desc,
-                        std::span<const skippy_cachegen_record_v1> records) noexcept;
+import_cachegen_kv_page(StagedSession& session, const llama_kv_page_desc& desc,
+                        std::span<const llama_cachegen_record_v1> records) noexcept;
 
 [[nodiscard]] std::expected<void, StateFailure>
 import_checkpoint(StagedSession& session, const CheckpointImportSpec& spec) noexcept;

@@ -231,7 +231,16 @@ impl BindingGenerator {
                          llama_model_meta_val_str|llama_log_set|ggml_log_set|\
                          llama_model_default_params|llama_context_default_params|\
                          llama_model_load_from_file|llama_model_free|llama_init_from_model|\
-                         llama_free|llama_decode|llama_get_model|llama_get_memory|\
+                         llama_free|llama_decode|llama_decode_stage|\
+                         llama_context_activation_export_count|\
+                         llama_context_activation_export_at|llama_model_n_pos_per_embd|\
+                         llama_context_set_external_mtp_capture|\
+                         llama_context_take_external_mtp_embeddings|\
+                         llama_context_set_mtp_context|llama_context_mtp_context|\
+                         llama_memory_needs_verify_checkpoint|\
+                         llama_verify_window_inplace_capacity|\
+                         llama_recurrent_seq_get_rolled_back_data|\
+                         llama_get_model|llama_get_memory|\
                          llama_memory_seq_rm|llama_get_logits_ith|llama_n_ctx|llama_n_batch|\
                          llama_n_ubatch|llama_model_n_embd|llama_model_n_layer|\
                          llama_model_rope_type|llama_set_causal_attn|\
@@ -246,10 +255,15 @@ impl BindingGenerator {
                          llama_logit_bias|llama_vocab|llama_model|llama_context|ggml_type|\
                          ggml_log_callback|ggml_backend_dev_t|ggml_backend_device|\
                          llama_batch|llama_model_params|llama_context_params|\
+                         llama_activation_part_desc|llama_activation_boundary_desc|\
+                         llama_activation_frame_desc|llama_state_status|\
+                         llama_kv_page_codec|llama_kv_page_flag|llama_kv_page_component_role|\
+                         llama_kv_page_component_desc|llama_kv_page_desc|\
+                         llama_cachegen_record_kind|llama_cachegen_record_v1|\
                          llama_progress_callback|ggml_sched_eval_callback|\
                          ggml_abort_callback)$",
                     )
-                    .allowlist_var("^LLAMA_FTYPE_.*")
+                    .allowlist_var("^LLAMA_FTYPE_.*|^LLAMA_ACTIVATION_.*|^LLAMA_CACHEGEN_.*")
             },
         )?;
         let mtmd = self.generate_one(

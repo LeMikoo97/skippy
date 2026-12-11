@@ -1,0 +1,49 @@
+From 2407714cde9e8db483e6aa6140a32b770546845a Mon Sep 17 00:00:00 2001
+From: IvGolovach <20299097+IvGolovach@users.noreply.github.com>
+Date: Fri, 23 Oct 2026 12:00:00 -0700
+Subject: [PATCH] feat(skippy): read selected token scores in causal batches
+
+Keep full vocabulary logits on the terminal worker and read bounded
+conditional log probabilities before another iteration can replace them.
+Readouts do not invoke samplers or advance generation history.
+---
+ include/llama.h     | 6 ++++++
+ src/llama-model.cpp | 8 ++++++++
+ 2 files changed, 14 insertions(+)
+
+diff --git a/include/llama.h b/include/llama.h
+index c137222455997cec2ed66be1b9dadcadd1ac9587..b097bd3cf4b3d523096fa96e422156e312847ad9 100644
+--- a/include/llama.h
++++ b/include/llama.h
+@@ -681,6 +681,12 @@ extern "C" {
+     // Returns true if the model contains a decoder that requires llama_decode() call
+     LLAMA_API bool llama_model_has_decoder(const struct llama_model * model);
+ 
++    // Returns true if the model uses causal attention
++    LLAMA_API bool llama_model_has_causal_attn(const struct llama_model * model);
++
++    // Returns true if the model has a classifier head without a vocabulary output head
++    LLAMA_API bool llama_model_has_classifier_head(const struct llama_model * model);
++
+     // For encoder-decoder models, this function returns id of the token that must be provided
+     // to the decoder to start generating output sequence. For other models, it returns -1.
+     LLAMA_API llama_token llama_model_decoder_start_token(const struct llama_model * model);
+diff --git a/src/llama-model.cpp b/src/llama-model.cpp
+index 6fb12e12793b8d63e700a15fa48f0c1e9ddd3676..3edb978392575f749fb10d6fa8c5a803e44c090e 100644
+--- a/src/llama-model.cpp
++++ b/src/llama-model.cpp
+@@ -4225,6 +4225,14 @@ bool llama_model_has_decoder(const llama_model * model) {
+     }
+ }
+ 
++bool llama_model_has_causal_attn(const llama_model * model) {
++    return model != nullptr && model->hparams.causal_attn;
++}
++
++bool llama_model_has_classifier_head(const llama_model * model) {
++    return model != nullptr && (model->cls != nullptr || model->cls_out != nullptr) && model->output == nullptr;
++}
++
+ llama_token llama_model_decoder_start_token(const llama_model * model) {
+     return model->hparams.dec_start_token_id;
+ }

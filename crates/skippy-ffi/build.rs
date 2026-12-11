@@ -250,7 +250,7 @@ fn bindings_mutation_probe(
     llama_root: &std::path::Path,
     committed: &[(std::path::PathBuf, String)],
 ) {
-    let committed_skippy = &committed[0].1;
+    let committed_llama = &committed[1].1;
     let overlay =
         std::env::temp_dir().join(format!("skippy-ffi-bindgen-probe-{}", std::process::id()));
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -265,10 +265,10 @@ fn bindings_mutation_probe(
             .unwrap_or_else(|error| panic!("mutation probe cannot stage overlay: {error}"));
 
         // Narrow `token_start` from uint64_t to uint32_t: every field after
-        // it in `skippy_kv_page_desc` shifts, so the generated layout must
+        // it in `llama_kv_page_desc` shifts, so the generated layout must
         // change. If this anchor drifts, retarget the probe at a field
         // skippy-ffi actually consumes.
-        let state_header = overlay.join("include/skippy/state.h");
+        let state_header = overlay.join("include/llama-state.h");
         let original = std::fs::read_to_string(&state_header).unwrap_or_else(|error| {
             panic!(
                 "mutation probe cannot read {}: {error}",
@@ -293,7 +293,7 @@ fn bindings_mutation_probe(
             .generate()
             .unwrap_or_else(|error| panic!("mutation probe generation failed: {error}"));
         assert_ne!(
-            probe.skippy, *committed_skippy,
+            probe.llama, *committed_llama,
             "mutation probe: narrowing a consumed native struct field did not \
              change the generated bindings; check mode is no longer sensitive \
              to layout drift"
@@ -305,7 +305,7 @@ fn bindings_mutation_probe(
             .generate()
             .unwrap_or_else(|error| panic!("mutation probe restore check failed: {error}"));
         assert_eq!(
-            restored.skippy, *committed_skippy,
+            restored.llama, *committed_llama,
             "the llama.cpp checkout does not regenerate the committed bindings; \
              run check mode without the selftest to see the real diff first"
         );

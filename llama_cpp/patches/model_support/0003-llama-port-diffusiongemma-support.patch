@@ -1,4 +1,4 @@
-From bcee647d93d9fe000f3972ff056b8525bcd4bdab Mon Sep 17 00:00:00 2001
+From bf9420ea12f8621776ceb49e7391365af7087438 Mon Sep 17 00:00:00 2001
 From: Daniel Han <danielhanchen@gmail.com>
 Date: Fri, 6 Nov 2026 10:33:32 -0800
 Subject: [PATCH] llama: port DiffusionGemma support
@@ -2309,7 +2309,7 @@ index bd8b33e9371587c54801e3b1a14b1a2120400f1c..18485449f0c3a02e522645c2263311ca
  }
  
 diff --git a/include/llama.h b/include/llama.h
-index 7a2b918b40eae4a476da4714617eee37a9c2b337..4e88136c4cbc1ccc57f06f66435a2eb4bd14ad1c 100644
+index 994b2ef4ad0e7719cc1e28565864f708a932f56d..d68caa838a5dc14d871c588e7fc9d914e0431ca6 100644
 --- a/include/llama.h
 +++ b/include/llama.h
 @@ -603,6 +603,55 @@ extern "C" {
@@ -2463,7 +2463,7 @@ index f89d2c95a568732185a08dc2de9fd5a243db9c5e..dcf8d90d860fc69a27b68ef1da0e7bd0
      LLM_TENSOR_PER_LAYER_TOKEN_EMBD, // gemma3n
      LLM_TENSOR_PER_LAYER_MODEL_PROJ, // gemma3n
 diff --git a/src/llama-model.cpp b/src/llama-model.cpp
-index 360a24e3a8d6c241e012a9217013b54ea94b2587..4f21a9895d723b3157c61b9e4dc32a686bd34239 100644
+index a8a21cd954c6b5b186ddb33560ddc52021800dab..52e620a33740b25d3aab827ff45357f71fc54ad8 100644
 --- a/src/llama-model.cpp
 +++ b/src/llama-model.cpp
 @@ -171,6 +171,8 @@ static llama_model * llama_model_mapping(llm_arch arch, const llama_model_params

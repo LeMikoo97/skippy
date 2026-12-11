@@ -1,0 +1,135 @@
+From f5b95fd09242ced326fc5233e504a62e3b4400fd Mon Sep 17 00:00:00 2001
+From: Skippy contributors <ci@skippy.local>
+Date: Mon, 23 Nov 2026 13:51:35 +1100
+Subject: [PATCH] Skip clearing reclaimed KV chunks fully overwritten by raw
+ import
+
+---
+ src/llama-kv-cache.cpp | 49 +++++++++++++++++++++++++++++++++---------
+ src/llama-kv-cache.h   |  6 +++---
+ 2 files changed, 42 insertions(+), 13 deletions(-)
+
+diff --git a/src/llama-kv-cache.cpp b/src/llama-kv-cache.cpp
+index c566ca22dde210cbcb4adba2711f7e916740bad7..8585790de603a172d319c7ff2abe493949e2781a 100644
+--- a/src/llama-kv-cache.cpp
++++ b/src/llama-kv-cache.cpp
+@@ -645,7 +645,7 @@ void llama_kv_cache::release_free_chunks(uint32_t stream) {
+     trace.set_value("bytes", (int64_t) bytes);
+ }
+ 
+-void llama_kv_cache::reclaim_chunks(uint32_t stream, const std::vector<uint32_t> & idxs) {
++void llama_kv_cache::reclaim_chunks(uint32_t stream, const std::vector<uint32_t> & idxs, bool overwrites_full_rows) {
+     if (!release_pages) {
+         return;
+     }
+@@ -660,18 +660,35 @@ void llama_kv_cache::reclaim_chunks(uint32_t stream, const std::vector<uint32_t>
+     if (chunks.empty()) {
+         return;
+     }
+-    // a released chunk comes back as a fresh one: announced to the kernel,
+-    // then zeroed from the CPU so its pages exist before the GPU writes them
++    // Track distinct cells so that any holes in the import still require clearing.
++    static_assert(kv_chunk_cells == 64);
++    std::vector<uint64_t> overwrite_masks;
++    if (overwrites_full_rows) {
++        overwrite_masks.resize(get_size()/kv_chunk_cells, 0);
++        for (const uint32_t idx : idxs) {
++            const auto chunk = idx/kv_chunk_cells;
++            if (chunk < overwrite_masks.size()) {
++                overwrite_masks[chunk] |= uint64_t{1} << (idx % kv_chunk_cells);
++            }
++        }
++    }
++
++    // Announce page reuse even for a full overwrite. Raw import then writes
++    // every byte itself. Other callers and partial chunks still need the clear.
+     skippy_trace::scope trace("llama.kv_reclaim_cells");
+     size_t bytes = 0;
+-    std::for_each(chunks.begin(), chunks.end(), [&](uint32_t chunk) {
++    for (const uint32_t chunk : chunks) {
+         chunk_released[base + chunk] = false;
++        const bool fully_overwritten = overwrites_full_rows &&
++            overwrite_masks[chunk] == std::numeric_limits<uint64_t>::max();
+         for_each_chunk_range(stream, chunk, chunk + 1, [&](ggml_tensor * t, size_t offset, size_t size) {
+             skippy_kv_advise_pages((char *) t->data + offset, size, skippy_kv_reuse_advice);
+-            ggml_backend_tensor_memset(t, 0, offset, size);
+-            bytes += size;
++            if (!fully_overwritten) {
++                ggml_backend_tensor_memset(t, 0, offset, size);
++                bytes += size;
++            }
+         });
+-    });
++    }
+     trace.set_value("bytes", (int64_t) bytes);
+ }
+ 
+@@ -1521,7 +1538,7 @@ llama_kv_cache::slot_info llama_kv_cache::find_slot(const llama_ubatch & ubatch,
+     return res;
+ }
+ 
+-void llama_kv_cache::apply_ubatch(const slot_info & sinfo, const llama_ubatch & ubatch) {
++void llama_kv_cache::apply_ubatch(const slot_info & sinfo, const llama_ubatch & ubatch, bool overwrites_full_rows) {
+     // TODO: refactor [TAG_KV_CACHE_SHARE_CELLS]
+     if (other) {
+         return;
+@@ -1544,7 +1561,7 @@ void llama_kv_cache::apply_ubatch(const slot_info & sinfo, const llama_ubatch &
+         if (top != idxs.end()) {
+             clear_cells_through(*top);
+         }
+-        reclaim_chunks(sinfo.strm[s], idxs);
++        reclaim_chunks(sinfo.strm[s], idxs, overwrites_full_rows);
+     }
+ 
+     for (uint32_t s = 0; s < sinfo.n_stream(); ++s) {
+@@ -2317,7 +2334,19 @@ bool llama_kv_cache::stage_import_kv_page(
+         error = "failed to allocate KV cache cells for imported page";
+         return false;
+     }
+-    apply_ubatch(sinfo, ubatch);
++    // The optimization requires a synchronous write of every cache tensor
++    // and every byte of its selected rows. Partial layers or padded layouts
++    // keep the usual reclaim clear.
++    const auto writes_full_row = [](const ggml_tensor * t, size_t row_bytes) {
++        return t == nullptr ? row_bytes == 0 : row_bytes != 0 && t->nb[1] == row_bytes;
++    };
++    const bool overwrites_full_rows = !v_trans && selected.size() == layers.size() &&
++        std::all_of(selected.begin(), selected.end(), [&](const kv_layer * layer) {
++            return writes_full_row(layer->k, desc.k_row_bytes) &&
++                   writes_full_row(layer->v, desc.v_row_bytes) &&
++                   writes_full_row(layer->k_idx, desc.k_idx_row_bytes);
++        });
++    apply_ubatch(sinfo, ubatch, overwrites_full_rows);
+ 
+     const auto cell_runs = llama_kv_cache_cell_runs(sinfo.idxs[0]);
+     const char * src = static_cast<const char *>(input);
+diff --git a/src/llama-kv-cache.h b/src/llama-kv-cache.h
+index 36f597c88f41ce4721b1e19eec4bcf673addd02b..4ab8ca7a9ebb8bd2ed0caf69d5cb3f77b2c663bd 100644
+--- a/src/llama-kv-cache.h
++++ b/src/llama-kv-cache.h
+@@ -304,7 +304,7 @@ public:
+     // A chunk whose cells are all free again hands its pages back to the
+     // kernel, so the pool's resident memory follows the cells in use rather
+     // than the high-water mark. A released chunk is zeroed again before a
+-    // ubatch writes into it, as a chunk above the mark is. Indexed
++    // ubatch writes into it unless raw import overwrites it completely. Indexed
+     // [stream][chunk]; only host-visible buffers take part.
+     bool release_pages = false;
+     std::vector<bool> chunk_released;
+@@ -312,14 +312,14 @@ public:
+     void set_page_release(bool enabled);
+     void release_free_chunks();
+     void release_free_chunks(uint32_t stream);
+-    void reclaim_chunks(uint32_t stream, const std::vector<uint32_t> & idxs);
++    void reclaim_chunks(uint32_t stream, const std::vector<uint32_t> & idxs, bool overwrites_full_rows = false);
+     void reclaim_compaction_targets(const std::vector<compaction_move> & moves);
+     // the byte range of chunks [chunk0, chunk1) of `stream` in each cache tensor
+     void for_each_chunk_range(uint32_t stream, uint32_t chunk0, uint32_t chunk1,
+             const std::function<void(ggml_tensor *, size_t, size_t)> & fn) const;
+ 
+     // emplace the ubatch context into slot: [sinfo.idxs[0...ubatch.n_tokens - 1]]
+-    void apply_ubatch(const slot_info & sinfo, const llama_ubatch & ubatch);
++    void apply_ubatch(const slot_info & sinfo, const llama_ubatch & ubatch, bool overwrites_full_rows = false);
+ 
+     // move used cells toward the beginning of each stream and copy the backing KV rows
+     std::vector<compaction_move> compact_cells();

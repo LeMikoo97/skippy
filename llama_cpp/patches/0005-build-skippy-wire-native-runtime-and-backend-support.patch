@@ -1,10 +1,10 @@
-From c1416d0035e8b846ceb008293c4e034339e8187b Mon Sep 17 00:00:00 2001
+From f40a1300a8e5535ff27e447e45f0c610519a26ca Mon Sep 17 00:00:00 2001
 From: James Dumay <james@generalinference.xyz>
 Date: Tue, 13 Oct 2026 22:06:42 +1100
 Subject: [PATCH] build(skippy): wire native runtime and backend support
 
 ---
- CMakeLists.txt                             |  19 +
+ CMakeLists.txt                             |  20 +
  common/CMakeLists.txt                      |  40 +-
  common/chat-auto-parser-generator.cpp      |  51 +-
  common/chat-diff-analyzer.cpp              |  10 +-
@@ -13,36 +13,36 @@ Subject: [PATCH] build(skippy): wire native runtime and backend support
  common/chat.cpp                            |  36 +-
  common/chat.h                              |   6 +-
  common/ngram-cache.cpp                     |  11 +-
- common/peg-parser.cpp                      | 395 ++++++++++++
+ common/peg-parser.cpp                      | 395 +++++++++++++
  common/peg-parser.h                        |   8 +
  common/reasoning-budget.cpp                | 142 +++--
  common/reasoning-budget.h                  |  16 +-
- common/stage-chat.cpp                      | 363 +++++++++++
+ common/stage-chat.cpp                      | 363 ++++++++++++
  ggml/cmake/common.cmake                    |   9 +-
  ggml/include/ggml-backend.h                |  27 +
  ggml/src/ggml-backend.cpp                  |  25 +-
- ggml/src/ggml-cuda/cachegen.cu             | 223 +++++++
+ ggml/src/ggml-cuda/cachegen.cu             | 223 ++++++++
  ggml/src/ggml-cuda/cachegen.cuh            |  27 +
  ggml/src/ggml-cuda/ggml-cuda.cu            | 344 ++++++++++-
  ggml/src/ggml-cuda/vendors/hip.h           |   6 +
  ggml/src/ggml-metal/CMakeLists.txt         |   1 +
  ggml/src/ggml-metal/ggml-metal-device.h    |   7 +
- ggml/src/ggml-metal/ggml-metal-device.m    | 482 ++++++++++++++-
+ ggml/src/ggml-metal/ggml-metal-device.m    | 482 +++++++++++++++-
  ggml/src/ggml-metal/ggml-metal.cpp         |   3 +
- ggml/src/ggml-metal/kernels/cachegen.metal | 195 ++++++
- src/CMakeLists.txt                         | 672 ++++++++++++++++++++-
+ ggml/src/ggml-metal/kernels/cachegen.metal | 195 +++++++
+ src/CMakeLists.txt                         | 637 ++++++++++++++++++++-
  tools/mtmd/mtmd-audio.h                    |   1 +
  tools/mtmd/mtmd-helper.cpp                 |  47 +-
  tools/mtmd/mtmd-helper.h                   |  29 +
  tools/mtmd/mtmd-subcontext.cpp             |   4 +
- 31 files changed, 3060 insertions(+), 156 deletions(-)
+ 31 files changed, 3026 insertions(+), 156 deletions(-)
  create mode 100644 common/stage-chat.cpp
  create mode 100644 ggml/src/ggml-cuda/cachegen.cu
  create mode 100644 ggml/src/ggml-cuda/cachegen.cuh
  create mode 100644 ggml/src/ggml-metal/kernels/cachegen.metal
 
 diff --git a/CMakeLists.txt b/CMakeLists.txt
-index 93543defd9fd8498ae2b660c8d1b6c7077b1a6b8..36bc345eb29f9cbda57509f3775367e0f4c5acb2 100644
+index 93543defd9fd8498ae2b660c8d1b6c7077b1a6b8..5506b142e729b4349ed4c717af6b5f8a0a6bc4fd 100644
 --- a/CMakeLists.txt
 +++ b/CMakeLists.txt
 @@ -2,6 +2,18 @@ cmake_minimum_required(VERSION 3.14...3.28) # for add_link_options and implicit
@@ -64,17 +64,18 @@ index 93543defd9fd8498ae2b660c8d1b6c7077b1a6b8..36bc345eb29f9cbda57509f3775367e0
  ### llama.cpp version
  set(LLAMA_VERSION_MAJOR 1)
  set(LLAMA_VERSION_MINOR 1)
-@@ -285,6 +297,9 @@ set(LLAMA_BIN_INSTALL_DIR     ${CMAKE_INSTALL_BINDIR}     CACHE PATH "Location o
+@@ -285,6 +297,10 @@ set(LLAMA_BIN_INSTALL_DIR     ${CMAKE_INSTALL_BINDIR}     CACHE PATH "Location o
  
  set(LLAMA_PUBLIC_HEADERS
      ${CMAKE_CURRENT_SOURCE_DIR}/include/llama.h
++    ${CMAKE_CURRENT_SOURCE_DIR}/include/llama-stage.h
 +    ${CMAKE_CURRENT_SOURCE_DIR}/include/llama-stage-plan.h
 +    ${CMAKE_CURRENT_SOURCE_DIR}/include/llama-state.h
 +    ${CMAKE_CURRENT_SOURCE_DIR}/include/skippy.h
      ${CMAKE_CURRENT_SOURCE_DIR}/include/llama-cpp.h)
  
  set_target_properties(llama
-@@ -292,6 +307,10 @@ set_target_properties(llama
+@@ -292,6 +308,10 @@ set_target_properties(llama
          PUBLIC_HEADER "${LLAMA_PUBLIC_HEADERS}")
  
  install(TARGETS llama LIBRARY PUBLIC_HEADER)
@@ -3308,7 +3309,7 @@ index 0000000000000000000000000000000000000000..728899e4b43bbdd273c6f9b562ecce49
 +    }
 +}
 diff --git a/src/CMakeLists.txt b/src/CMakeLists.txt
-index 426c487411eeead95e75076f936ab4c1e2518e2a..bbaa9c70df259071303afdfac87ab64829398a55 100644
+index 426c487411eeead95e75076f936ab4c1e2518e2a..d6ff912ecbff39ba42a1fa70d12970522b1bccbc 100644
 --- a/src/CMakeLists.txt
 +++ b/src/CMakeLists.txt
 @@ -1,4 +1,5 @@
@@ -3317,25 +3318,22 @@ index 426c487411eeead95e75076f936ab4c1e2518e2a..bbaa9c70df259071303afdfac87ab648
  
  #
  # libraries
-@@ -46,7 +47,51 @@ set(LLAMA_CORE_SOURCES
+@@ -46,7 +47,42 @@ set(LLAMA_CORE_SOURCES
  
  add_library(llama
              ../include/llama.h
++            ../include/llama-stage.h
 +            ../include/llama-stage-plan.h
 +            ../include/llama-state.h
              ${LLAMA_CORE_SOURCES}
 +            llama-events.cpp
++            llama-stage.cpp
 +            llama-state.cpp
-+            skippy/activation.cpp
-+            skippy/activation_layout.cpp
-+            skippy/execution-batch.cpp
-+            skippy/execution-single.cpp
 +            skippy/model_load_config.cpp
 +            skippy/model_lifecycle.cpp
 +            skippy/model_loading.cpp
 +            skippy/model_source.cpp
 +            skippy/session.cpp
-+            skippy/verification.cpp
 +            skippy/abi.cpp
 +            skippy/block_boundaries.cpp
 +            skippy/glm_dsa.cpp
@@ -3353,28 +3351,22 @@ index 426c487411eeead95e75076f936ab4c1e2518e2a..bbaa9c70df259071303afdfac87ab648
 +            ../common/log.cpp
 +            ../common/json.cpp
 +            ../common/llguidance.cpp
-+            skippy/sampling.cpp
-+            skippy/sampling_config.cpp
-+            skippy/chat_sampling.cpp
-+            skippy/sampling_vocab.cpp
 +            skippy/stage_slice_plan.cpp
 +            skippy/stage_plan.cpp
 +            skippy/stage_realization.cpp
 +            skippy/stage_execution_contract.cpp
-+            skippy/state.cpp
 +            skippy/state_memory.cpp
 +            skippy/state_effects.cpp
-+            skippy/speculative_decoding.cpp
 +            skippy/tokenization.cpp
              unicode.h
              ${LLAMA_MODELS_SOURCES}
              )
-@@ -60,20 +105,641 @@ set_target_properties(llama PROPERTIES
+@@ -60,20 +96,615 @@ set_target_properties(llama PROPERTIES
  )
  
  # exclude non-model sources from unity build
 -set_source_files_properties(${LLAMA_CORE_SOURCES} ../include/llama.h unicode.h
-+set_source_files_properties(${LLAMA_CORE_SOURCES} ../include/llama.h ../include/llama-stage-plan.h ../include/llama-state.h llama-state.cpp unicode.h ../common/reasoning-budget.cpp
++set_source_files_properties(${LLAMA_CORE_SOURCES} ../include/llama.h ../include/llama-stage.h ../include/llama-stage-plan.h ../include/llama-state.h llama-stage.cpp llama-state.cpp unicode.h ../common/reasoning-budget.cpp
 +    ../common/sampling.cpp ../common/sampling-config.cpp ../common/sampling-timing.cpp
 +    ../common/tokenization.cpp ../common/regex-escape.cpp ../common/log-terminal.cpp
 +    ../common/log.cpp ../common/json.cpp
@@ -3678,32 +3670,6 @@ index 426c487411eeead95e75076f936ab4c1e2518e2a..bbaa9c70df259071303afdfac87ab648
 +            --out "${SKIPPY_MODEL_FIXTURE_DIR}")
 +    set_tests_properties(skippy_generate_gemma_fixture PROPERTIES
 +        FIXTURES_SETUP skippy-model-loader-fixtures)
-+
-+    add_executable(skippy-sampling-history skippy/tests/sampling_history.cpp)
-+    target_include_directories(skippy-sampling-history PRIVATE .)
-+    target_compile_features(skippy-sampling-history PRIVATE cxx_std_17)
-+    target_link_libraries(skippy-sampling-history PRIVATE llama)
-+    function(add_skippy_sampling_history_tests family fixture state)
-+        foreach(mode grammar penalty)
-+            add_test(NAME skippy_sampling_history_${family}_${mode}
-+                COMMAND skippy-sampling-history
-+                    "${SKIPPY_MODEL_FIXTURE_DIR}/${family}-dense.gguf" ${mode} ${state})
-+            set_tests_properties(skippy_sampling_history_${family}_${mode} PROPERTIES
-+                FIXTURES_REQUIRED ${fixture})
-+        endforeach()
-+    endfunction()
-+    add_skippy_sampling_history_tests(gemma skippy-model-loader-fixtures dense)
-+    add_skippy_sampling_history_tests(qwen35 skippy-noalloc-qwen35-fixture recurrent)
-+    add_skippy_sampling_history_tests(granitehybrid skippy-noalloc-granite-hybrid-fixture recurrent)
-+
-+    function(add_skippy_sampling_history_state_tests family fixture state)
-+        add_test(NAME skippy_sampling_history_${family}_state
-+            COMMAND skippy-sampling-history
-+                "${SKIPPY_MODEL_FIXTURE_DIR}/${family}-dense.gguf" state ${state})
-+        set_tests_properties(skippy_sampling_history_${family}_state PROPERTIES
-+            FIXTURES_REQUIRED ${fixture})
-+    endfunction()
-+    add_skippy_sampling_history_state_tests(granitehybrid skippy-noalloc-granite-hybrid-fixture recurrent)
 +
 +    add_test(
 +        NAME skippy_generate_qwen3_fixture
@@ -4174,6 +4140,3 @@ index 640950c5c8324987a1fcbb157477887af66e9845..4ea2217d04bb1d4d5de91cc05b81ac70
          if (config.use_magnitude) {
              cur = ggml_sqrt(ctx0, cur);
          }
--- 
-2.54.0 (Apple Git-157)
-

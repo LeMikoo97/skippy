@@ -9,7 +9,7 @@ description: Generated reference for the capability-oriented Skippy C ABI.
 
 This reference is generated from the patched llama.cpp public headers. It documents the native C ABI used by Skippy's Rust FFI layer and staged runtime. The ABI is experimental and versioned for lockstep native/Rust builds.
 
-Current generated surface: **9 headers** and **46 exported functions**.
+Current generated surface: **5 headers** and **26 exported functions**.
 
 ## Quick navigation
 
@@ -35,27 +35,7 @@ Current generated surface: **9 headers** and **46 exported functions**.
       </div>
     </section>
     <section class="skippy-api-index__group">
-      <a class="skippy-api-index__group-title" href="#skippy-header-execution-h"><code>execution.h</code><span>15 functions</span></a>
-      <div class="skippy-api-index__functions">
-        <a href="#skippy-fn-skippy-prefill-chunk"><code>skippy_prefill_chunk</code></a>
-        <a href="#skippy-fn-skippy-verify-tokens"><code>skippy_verify_tokens</code></a>
-        <a href="#skippy-fn-skippy-decode-step-sampled"><code>skippy_decode_step_sampled</code></a>
-        <a href="#skippy-fn-skippy-decode-step-sampled-mtp"><code>skippy_decode_step_sampled_mtp</code></a>
-        <a href="#skippy-fn-skippy-iteration-batch-sampled"><code>skippy_iteration_batch_sampled</code></a>
-        <a href="#skippy-fn-skippy-decode-batch-sampled"><code>skippy_decode_batch_sampled</code></a>
-        <a href="#skippy-fn-skippy-prefill-chunk-frame"><code>skippy_prefill_chunk_frame</code></a>
-        <a href="#skippy-fn-skippy-prefill-chunk-frame-sampled"><code>skippy_prefill_chunk_frame_sampled</code></a>
-        <a href="#skippy-fn-skippy-prefill-chunk-frame-with-positions"><code>skippy_prefill_chunk_frame_with_positions</code></a>
-        <a href="#skippy-fn-skippy-prefill-chunk-frame-sampled-with-positions"><code>skippy_prefill_chunk_frame_sampled_with_positions</code></a>
-        <a href="#skippy-fn-skippy-decode-step-frame-sampled"><code>skippy_decode_step_frame_sampled</code></a>
-        <a href="#skippy-fn-skippy-decode-step-frame-sampled-mtp"><code>skippy_decode_step_frame_sampled_mtp</code></a>
-        <a href="#skippy-fn-skippy-decode-step-frame-batch-sampled"><code>skippy_decode_step_frame_batch_sampled</code></a>
-        <a href="#skippy-fn-skippy-verify-tokens-frame-sampled"><code>skippy_verify_tokens_frame_sampled</code></a>
-        <a href="#skippy-fn-skippy-session-copy-output-activation-frame"><code>skippy_session_copy_output_activation_frame</code></a>
-      </div>
-    </section>
-    <section class="skippy-api-index__group">
-      <a class="skippy-api-index__group-title" href="#skippy-header-runtime-h"><code>runtime.h</code><span>23 functions</span></a>
+      <a class="skippy-api-index__group-title" href="#skippy-header-runtime-h"><code>runtime.h</code><span>21 functions</span></a>
       <div class="skippy-api-index__functions">
         <a href="#skippy-fn-skippy-runtime-config-default"><code>skippy_runtime_config_default</code></a>
         <a href="#skippy-fn-skippy-model-open"><code>skippy_model_open</code></a>
@@ -76,18 +56,8 @@ Current generated surface: **9 headers** and **46 exported functions**.
         <a href="#skippy-fn-skippy-session-end-external-decode"><code>skippy_session_end_external_decode</code></a>
         <a href="#skippy-fn-skippy-session-set-position"><code>skippy_session_set_position</code></a>
         <a href="#skippy-fn-skippy-session-restore-token-history"><code>skippy_session_restore_token_history</code></a>
-        <a href="#skippy-fn-skippy-session-sample-current"><code>skippy_session_sample_current</code></a>
-        <a href="#skippy-fn-skippy-session-configure-chat-sampling"><code>skippy_session_configure_chat_sampling</code></a>
         <a href="#skippy-fn-skippy-session-reset"><code>skippy_session_reset</code></a>
         <a href="#skippy-fn-skippy-session-free"><code>skippy_session_free</code></a>
-      </div>
-    </section>
-    <section class="skippy-api-index__group">
-      <a class="skippy-api-index__group-title" href="#skippy-header-state-h"><code>state.h</code><span>3 functions</span></a>
-      <div class="skippy-api-index__functions">
-        <a href="#skippy-fn-skippy-trim-session"><code>skippy_trim_session</code></a>
-        <a href="#skippy-fn-skippy-retire-verify-checkpoint"><code>skippy_retire_verify_checkpoint</code></a>
-        <a href="#skippy-fn-skippy-session-verify-rollback-counts"><code>skippy_session_verify_rollback_counts</code></a>
       </div>
     </section>
     <section class="skippy-api-index__group">
@@ -116,11 +86,7 @@ Capability consumers can include a narrower header:
 | `include/skippy.h` | Umbrella include for the capability-oriented Skippy C API. Include a narrower header when a consumer only needs one capability. This file exists for consumers that want the complete staged-runtime surface. |
 | `include/skippy/activation.h` | Describes activation-frame payloads exchanged between stages. The descriptor carries a typed directory for every tensor crossing a stage frontier. Parts are matched by planner identity rather than model family. |
 | `include/skippy/common.h` | ABI versioning, feature discovery, status codes, and errors. Every other public Skippy header depends on this capability boundary. The ABI is intentionally C-compatible so Rust and other native callers do not depend on private llama.cpp C++ layouts. |
-| `include/skippy/execution.h` | Prefill, decode, verification, activation-frame, and batched execution. |
 | `include/skippy/runtime.h` | Model loading, session lifecycle, and llama.cpp context access. |
-| `include/skippy/sampling.h` | Sampling parameters shared by single-token and batched decode calls. |
-| `include/skippy/speculative_decoding.h` | Native MTP draft results. |
-| `include/skippy/state.h` | Moves KV, recurrent, checkpoint, and resident-prefix state. |
 | `include/skippy/tokenization.h` | Token, detokenization, chat-template, and chat-response helpers. |
 
 <a id="skippy-abi-conventions"></a>
@@ -166,305 +132,6 @@ Releases an error returned through an `out_error` parameter.
 ```cpp
 LLAMA_API void skippy_error_free(
         struct skippy_error * error);
-```
-
-<a class="skippy-api-backlink" href="#skippy-function-index">↩ Back to function index</a>
-
-<a id="skippy-header-execution-h"></a>
-### `execution.h`
-
-<a id="skippy-fn-skippy-prefill-chunk"></a>
-#### `skippy_prefill_chunk`
-
-Prefills tokens and emits a raw activation payload for the next stage.
-
-```cpp
-LLAMA_API enum skippy_status skippy_prefill_chunk(
-         struct skippy_session * session,
-        const llama_token * token_ids,
-        size_t token_count,
-        const void * input_activations,
-        size_t input_activation_bytes,
-        void * output_activations,
-        size_t output_activation_capacity,
-        size_t * out_output_activation_bytes,
-        struct skippy_error ** out_error);
-```
-
-<a id="skippy-fn-skippy-verify-tokens"></a>
-#### `skippy_verify_tokens`
-
-Verifies a proposed token sequence and returns accepted output tokens.
-
-```cpp
-LLAMA_API enum skippy_status skippy_verify_tokens(
-         struct skippy_session * session,
-        const llama_token * token_ids,
-        size_t token_count,
-        llama_token * output_tokens,
-        size_t output_token_capacity,
-        size_t * out_token_count,
-        struct skippy_error ** out_error);
-```
-
-<a id="skippy-fn-skippy-decode-step-sampled"></a>
-#### `skippy_decode_step_sampled`
-
-Decodes and samples one token using raw activation buffers.
-
-```cpp
-LLAMA_API enum skippy_status skippy_decode_step_sampled(
-         struct skippy_session * session,
-        llama_token token_id,
-        const struct skippy_sampling_config * sampling,
-        const void * input_activation,
-        size_t input_activation_bytes,
-        void * output_activation,
-        size_t output_activation_capacity,
-        size_t * out_output_activation_bytes,
-        llama_token * out_predicted_token,
-        struct skippy_error ** out_error);
-```
-
-<a id="skippy-fn-skippy-decode-step-sampled-mtp"></a>
-#### `skippy_decode_step_sampled_mtp`
-
-Decodes one token and returns a native MTP draft proposal.
-
-```cpp
-LLAMA_API enum skippy_status skippy_decode_step_sampled_mtp(
-         struct skippy_session * session,
-        llama_token token_id,
-        const struct skippy_sampling_config * sampling,
-        llama_token * out_predicted_token,
-        size_t max_draft_tokens,
-        struct skippy_native_mtp_draft * out_mtp_draft,
-        struct skippy_error ** out_error);
-```
-
-<a id="skippy-fn-skippy-iteration-batch-sampled"></a>
-#### `skippy_iteration_batch_sampled`
-
-Executes mixed prefill chunks and decode tokens in one model iteration. Requests may have different token counts. Activation outputs are request-major. Sampled outputs are compact and explicitly map back to the request indexes whose final rows requested logits. GLM-DSA inputs in one iteration must use the same sideband width and stream count.
-
-```cpp
-LLAMA_API enum skippy_status skippy_iteration_batch_sampled(
-         const struct skippy_iteration_request * requests,
-        size_t request_count,
-        struct skippy_activation_desc * output_descs,
-        void * const * output_payloads,
-        const size_t * output_payload_capacities,
-        size_t * out_output_payload_bytes,
-        size_t * out_sampled_request_indexes,
-        llama_token * out_predicted_tokens,
-        size_t sampled_output_capacity,
-        size_t * out_sampled_output_count,
-        struct skippy_error ** out_error);
-```
-
-<a id="skippy-fn-skippy-decode-batch-sampled"></a>
-#### `skippy_decode_batch_sampled`
-
-Samples one predicted token for each session in a request batch.
-
-```cpp
-LLAMA_API SKIPPY_DEPRECATED(
-        "use skippy_iteration_batch_sampled") enum skippy_status skippy_decode_batch_sampled( struct skippy_session * const * sessions,
-        const llama_token * token_ids,
-        const struct skippy_sampling_config * const * sampling,
-        size_t request_count,
-        llama_token * out_predicted_tokens,
-        size_t predicted_token_capacity,
-        struct skippy_error ** out_error);
-```
-
-<a id="skippy-fn-skippy-prefill-chunk-frame"></a>
-#### `skippy_prefill_chunk_frame`
-
-Prefills tokens using a described activation frame.
-
-```cpp
-LLAMA_API enum skippy_status skippy_prefill_chunk_frame(
-         struct skippy_session * session,
-        const llama_token * token_ids,
-        size_t token_count,
-        const struct skippy_activation_desc * input_desc,
-        const void * input_payload,
-        struct skippy_activation_desc * output_desc,
-        void * output_payload,
-        size_t output_payload_capacity,
-        size_t * out_output_payload_bytes,
-        struct skippy_error ** out_error);
-```
-
-<a id="skippy-fn-skippy-prefill-chunk-frame-sampled"></a>
-#### `skippy_prefill_chunk_frame_sampled`
-
-Prefills an activation frame and samples the final-stage token.
-
-```cpp
-LLAMA_API enum skippy_status skippy_prefill_chunk_frame_sampled(
-         struct skippy_session * session,
-        const llama_token * token_ids,
-        size_t token_count,
-        const struct skippy_sampling_config * sampling,
-        const struct skippy_activation_desc * input_desc,
-        const void * input_payload,
-        struct skippy_activation_desc * output_desc,
-        void * output_payload,
-        size_t output_payload_capacity,
-        size_t * out_output_payload_bytes,
-        llama_token * out_predicted_token,
-        struct skippy_error ** out_error);
-```
-
-<a id="skippy-fn-skippy-prefill-chunk-frame-with-positions"></a>
-#### `skippy_prefill_chunk_frame_with_positions`
-
-Prefills a positioned token chunk using activation-frame I/O.
-
-```cpp
-LLAMA_API enum skippy_status skippy_prefill_chunk_frame_with_positions(
-         struct skippy_session * session,
-        const llama_token * token_ids,
-        size_t token_count,
-        const llama_pos * positions,
-        size_t position_count,
-        const struct skippy_activation_desc * input_desc,
-        const void * input_payload,
-        struct skippy_activation_desc * output_desc,
-        void * output_payload,
-        size_t output_payload_capacity,
-        size_t * out_output_payload_bytes,
-        struct skippy_error ** out_error);
-```
-
-<a id="skippy-fn-skippy-prefill-chunk-frame-sampled-with-positions"></a>
-#### `skippy_prefill_chunk_frame_sampled_with_positions`
-
-Prefills positioned tokens, then samples with activation-frame I/O.
-
-```cpp
-LLAMA_API enum skippy_status skippy_prefill_chunk_frame_sampled_with_positions(
-         struct skippy_session * session,
-        const llama_token * token_ids,
-        size_t token_count,
-        const llama_pos * positions,
-        size_t position_count,
-        const struct skippy_sampling_config * sampling,
-        const struct skippy_activation_desc * input_desc,
-        const void * input_payload,
-        struct skippy_activation_desc * output_desc,
-        void * output_payload,
-        size_t output_payload_capacity,
-        size_t * out_output_payload_bytes,
-        llama_token * out_predicted_token,
-        struct skippy_error ** out_error);
-```
-
-<a id="skippy-fn-skippy-decode-step-frame-sampled"></a>
-#### `skippy_decode_step_frame_sampled`
-
-Decodes and samples one token using activation-frame I/O.
-
-```cpp
-LLAMA_API enum skippy_status skippy_decode_step_frame_sampled(
-         struct skippy_session * session,
-        llama_token token_id,
-        const struct skippy_sampling_config * sampling,
-        const struct skippy_activation_desc * input_desc,
-        const void * input_payload,
-        struct skippy_activation_desc * output_desc,
-        void * output_payload,
-        size_t output_payload_capacity,
-        size_t * out_output_payload_bytes,
-        llama_token * out_predicted_token,
-        struct skippy_error ** out_error);
-```
-
-<a id="skippy-fn-skippy-decode-step-frame-sampled-mtp"></a>
-#### `skippy_decode_step_frame_sampled_mtp`
-
-Decodes one framed token and returns a native MTP draft proposal.
-
-```cpp
-LLAMA_API enum skippy_status skippy_decode_step_frame_sampled_mtp(
-         struct skippy_session * session,
-        llama_token token_id,
-        const struct skippy_sampling_config * sampling,
-        const struct skippy_activation_desc * input_desc,
-        const void * input_payload,
-        struct skippy_activation_desc * output_desc,
-        void * output_payload,
-        size_t output_payload_capacity,
-        size_t * out_output_payload_bytes,
-        llama_token * out_predicted_token,
-        size_t max_draft_tokens,
-        struct skippy_native_mtp_draft * out_mtp_draft,
-        struct skippy_error ** out_error);
-```
-
-<a id="skippy-fn-skippy-decode-step-frame-batch-sampled"></a>
-#### `skippy_decode_step_frame_batch_sampled`
-
-Runs framed sampled decode for multiple sessions in one batch.
-
-```cpp
-LLAMA_API SKIPPY_DEPRECATED(
-        "use skippy_iteration_batch_sampled") enum skippy_status skippy_decode_step_frame_batch_sampled( struct skippy_session * const * sessions,
-        const llama_token * token_ids,
-        const struct skippy_sampling_config * const * sampling,
-        const struct skippy_activation_desc * const * input_descs,
-        const void * const * input_payloads,
-        struct skippy_activation_desc * output_descs,
-        void * const * output_payloads,
-        const size_t * output_payload_capacities,
-        size_t * out_output_payload_bytes,
-        llama_token * out_predicted_tokens,
-        size_t predicted_token_capacity,
-        size_t request_count,
-        struct skippy_error ** out_error);
-```
-
-<a id="skippy-fn-skippy-verify-tokens-frame-sampled"></a>
-#### `skippy_verify_tokens_frame_sampled`
-
-Verifies proposed tokens with framed activations and optional MTP drafting.
-
-```cpp
-LLAMA_API enum skippy_status skippy_verify_tokens_frame_sampled(
-         struct skippy_session * session,
-        const llama_token * token_ids,
-        size_t token_count,
-        const struct skippy_sampling_config * sampling,
-        const struct skippy_activation_desc * input_desc,
-        const void * input_payload,
-        struct skippy_activation_desc * output_desc,
-        void * output_payload,
-        size_t output_payload_capacity,
-        size_t * out_output_payload_bytes,
-        llama_token * output_tokens,
-        size_t output_token_capacity,
-        size_t * out_token_count,
-        size_t max_draft_tokens,
-        struct skippy_native_mtp_draft * out_mtp_draft,
-        struct skippy_error ** out_error);
-```
-
-<a id="skippy-fn-skippy-session-copy-output-activation-frame"></a>
-#### `skippy_session_copy_output_activation_frame`
-
-Copies the session's pending output activation into a caller buffer.
-
-```cpp
-LLAMA_API enum skippy_status skippy_session_copy_output_activation_frame(
-         struct skippy_session * session,
-        size_t token_count,
-        struct skippy_activation_desc * output_desc,
-        void * output_payload,
-        size_t output_payload_capacity,
-        size_t * out_output_payload_bytes,
-        struct skippy_error ** out_error);
 ```
 
 <a class="skippy-api-backlink" href="#skippy-function-index">↩ Back to function index</a>
@@ -693,33 +360,6 @@ LLAMA_API enum skippy_status skippy_session_restore_token_history(
         struct skippy_error ** out_error);
 ```
 
-<a id="skippy-fn-skippy-session-sample-current"></a>
-#### `skippy_session_sample_current`
-
-Samples the current logits using the supplied sampling configuration.
-
-```cpp
-LLAMA_API enum skippy_status skippy_session_sample_current(
-         struct skippy_session * session,
-        const struct skippy_sampling_config * sampling,
-        llama_token * out_predicted_token,
-        struct skippy_error ** out_error);
-```
-
-<a id="skippy-fn-skippy-session-configure-chat-sampling"></a>
-#### `skippy_session_configure_chat_sampling`
-
-Configures template-derived grammar and sampling metadata for a session.
-
-```cpp
-LLAMA_API enum skippy_status skippy_session_configure_chat_sampling(
-         struct skippy_session * session,
-        const struct skippy_sampling_config * sampling,
-        const char * metadata_json,
-        uint64_t prompt_token_count,
-        struct skippy_error ** out_error);
-```
-
 <a id="skippy-fn-skippy-session-reset"></a>
 #### `skippy_session_reset`
 
@@ -739,49 +379,6 @@ Releases an inference session handle.
 ```cpp
 LLAMA_API enum skippy_status skippy_session_free(
          struct skippy_session * session,
-        struct skippy_error ** out_error);
-```
-
-<a class="skippy-api-backlink" href="#skippy-function-index">↩ Back to function index</a>
-
-<a id="skippy-header-state-h"></a>
-### `state.h`
-
-<a id="skippy-fn-skippy-trim-session"></a>
-#### `skippy_trim_session`
-
-Trims the session's token history and associated state.
-
-```cpp
-LLAMA_API enum skippy_status skippy_trim_session(
-         struct skippy_session * session,
-        uint64_t token_count,
-        struct skippy_error ** out_error);
-```
-
-<a id="skippy-fn-skippy-retire-verify-checkpoint"></a>
-#### `skippy_retire_verify_checkpoint`
-
-Retires a verified checkpoint after its tokens are accepted.
-
-```cpp
-LLAMA_API enum skippy_status skippy_retire_verify_checkpoint(
-         struct skippy_session * session,
-        uint64_t token_start,
-        uint64_t token_count,
-        struct skippy_error ** out_error);
-```
-
-<a id="skippy-fn-skippy-session-verify-rollback-counts"></a>
-#### `skippy_session_verify_rollback_counts`
-
-Reports how this session's verify windows were held for rollback since it was created or last reset: in place through the recurrent rollback snapshots, or in a host checkpoint. A window counts once its storage is final, so both counts only grow: a checkpointed window when it opens, an in-place window when it is retired or trimmed. A window first held in place and later checkpointed because another decode landed on it counts as checkpointed.
-
-```cpp
-LLAMA_API enum skippy_status skippy_session_verify_rollback_counts(
-         const struct skippy_session * session,
-        uint64_t * out_in_place,
-        uint64_t * out_checkpointed,
         struct skippy_error ** out_error);
 ```
 
@@ -846,10 +443,6 @@ The headers also define the following enums, structs, opaque handles, and ABI co
 
 - `activation.h`: `skippy_activation_part_desc`, `skippy_activation_boundary_desc`, `skippy_activation_desc`, `SKIPPY_ACTIVATION_FRAME_VERSION = 2`, `SKIPPY_ACTIVATION_BOUNDARY_DESC_VERSION = 2`, `SKIPPY_ACTIVATION_IDENTITY_BYTES = 32`, `SKIPPY_ACTIVATION_MAX_DIMS = 4`, `SKIPPY_ACTIVATION_MAX_PARTS = 16`, `SKIPPY_ACTIVATION_PART_OPTIONAL = (UINT32_C(1) << 0)`
 - `common.h`: `skippy_feature`, `skippy_status`, `skippy_error`, `skippy_abi_version`, `SKIPPY_ABI_VERSION_MAJOR = 0`, `SKIPPY_ABI_VERSION_MINOR = 1`, `SKIPPY_ABI_VERSION_PATCH = 91`, `SKIPPY_FEATURE_RUNTIME_EVENT_REPORTER = ((uint64_t)1 << 31)`, `SKIPPY_FEATURE_MODEL_LOAD_EVENTS_V2 = ((uint64_t)1 << 32)`, `SKIPPY_FEATURE_KV_EVENTS = ((uint64_t)1 << 33)`, `SKIPPY_FEATURE_DEVICE_EVENTS = ((uint64_t)1 << 34)`, `SKIPPY_FEATURE_DIAGNOSTIC_EVENTS = ((uint64_t)1 << 35)`, `SKIPPY_FEATURE_UNLOAD_EVENTS = ((uint64_t)1 << 36)`, `SKIPPY_FEATURE_CACHEGEN_KV_PAGE = (UINT64_C(1) << 39)`
-- `execution.h`: `skippy_token_score_request`, `skippy_iteration_request`
 - `runtime.h`: `skippy_runtime_event_v1`, `skippy_runtime_event_reporter_v1`, `skippy_load_mode`, `skippy_mtp_source`, `skippy_model`, `skippy_session`, `skippy_activation_boundary_desc`, `skippy_runtime_config`, `SKIPPY_RUNTIME_EVENT_V1_ABI_VERSION = 1`, `SKIPPY_GLM_DSA_POLICY_PROFILE_NONE = 0`, `SKIPPY_GLM_DSA_POLICY_PROFILE_V1 = 1`, `SKIPPY_GLM_DSA_POLICY_DIRECT_SPARSE_ATTN = (UINT32_C(1) << 0)`, `SKIPPY_GLM_DSA_POLICY_DIRECT_SPARSE_PREFILL = (UINT32_C(1) << 1)`, `SKIPPY_GLM_DSA_POLICY_DISABLE_COMPACT_FLASH_ATTN = (UINT32_C(1) << 2)`, `SKIPPY_GLM_DSA_POLICY_UNPROVEN_LARGE_DIRECT_SPARSE_PREFILL = (UINT32_C(1) << 3)`, `SKIPPY_TRISTATE_AUTO = (-1)`, `SKIPPY_TRISTATE_FALSE = (0)`, `SKIPPY_TRISTATE_TRUE = (1)`
-- `sampling.h`: `skippy_sampler_type`, `skippy_sampling_config`, `SKIPPY_MAX_LOGIT_BIAS = 256`, `SKIPPY_MAX_SAMPLERS = 16`, `SKIPPY_MAX_DRY_SEQUENCE_BREAKERS = 8`, `SKIPPY_MAX_DRY_SEQUENCE_BREAKER_BYTES = 16`, `SKIPPY_SAMPLING_FLAG_ENABLED = (1u << 0)`, `SKIPPY_SAMPLING_FLAG_IGNORE_EOS = (1u << 1)`, `SKIPPY_SAMPLING_FLAG_LOGPROBS = (1u << 2)`, `SKIPPY_SAMPLING_FLAG_INDEXED_DRAW = (1u << 3)`
-- `speculative_decoding.h`: `skippy_native_mtp_draft`, `SKIPPY_NATIVE_MTP_MAX_DRAFT_TOKENS = 8`
-- `state.h`: `skippy_kv_page_flag`, `skippy_kv_page_codec`, `skippy_kv_page_component_role`, `skippy_cachegen_record_kind`, `skippy_cachegen_record_v1`, `skippy_kv_page_component_desc`, `skippy_kv_page_desc`, `SKIPPY_CACHEGEN_RECORD_V1_ABI_VERSION = 1`
 
 Source directory: `include/skippy/`. Regenerate this page after changing any public header or exported function.

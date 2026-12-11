@@ -1,22 +1,30 @@
-// Patch 0014 A/B: the temperature-0 argmax fast path, raw C ABI (the
-// native `skippy_select_unique_argmax` the runtime itself runs) against the
-// facade mirror in `skippy/argmax_sampling.h`. Pure computation: no model,
-// no session, deterministic logits. Gated on identical tokens before and
-// after the timed loop.
+// The temperature-0 argmax fast path: upstream `llama_sampler` greedy + logit-bias
+// chain against `skippy::ArgmaxPlan` in `include/argmax_sampling.h`. Pure
+// computation: no model, no session, deterministic logits. Gated on identical
+// tokens before and after the timed loop.
 
 #include "argmax_sampling.h"
 
-#include "sampling_argmax.h"
+#include "llama.h"
 
 #include <benchmark/benchmark.h>
 
 #include <array>
 #include <cstdint>
+#include <memory>
 #include <vector>
 
 namespace {
 
 constexpr std::int32_t kVocab = 151936; // qwen2.5 vocabulary
+
+struct SamplerDeleter {
+    void operator()(llama_sampler* sampler) const noexcept {
+        if (sampler != nullptr) llama_sampler_free(sampler);
+    }
+};
+
+using SamplerPtr = std::unique_ptr<llama_sampler, SamplerDeleter>;
 
 const std::vector<float>& logits() {
     static const std::vector<float> values = [] {
@@ -53,21 +61,38 @@ bool answers_agree(llama_token native_token, std::optional<skippy::Token> facade
     return native_token == 151000 && facade_token == skippy::Token{151000};
 }
 
-void argmax_select_ffi(benchmark::State& state) {
-    skippy_argmax_plan plan;
-    skippy_prepare_argmax_plan(&plan, native_biases(), kVocab);
+[[nodiscard]] llama_token run_llama_greedy_chain(llama_sampler* chain,
+                                                 const std::vector<float>& src_logits,
+                                                 std::vector<llama_token_data>& candidates) {
+    for (std::int32_t i = 0; i < kVocab; ++i) {
+        candidates[static_cast<std::size_t>(i)] = llama_token_data{i, src_logits[i], 0.0f};
+    }
+    llama_token_data_array cur_p{
+        candidates.data(),
+        candidates.size(),
+        -1,
+        false,
+    };
+    llama_sampler_apply(chain, &cur_p);
+    return cur_p.data[cur_p.selected].id;
+}
 
-    skippy_sampling_config config{};
-    config.temperature = 0.0f;
-    if (!skippy_sampling_selects_argmax(&config) ||
-        !answers_agree(skippy_select_unique_argmax(logits().data(), kVocab, plan),
+void argmax_select_ffi(benchmark::State& state) {
+    SamplerPtr chain{llama_sampler_chain_init(llama_sampler_chain_default_params())};
+    llama_sampler_chain_add(
+        chain.get(),
+        llama_sampler_init_logit_bias(kVocab, native_biases().size(), native_biases().data()));
+    llama_sampler_chain_add(chain.get(), llama_sampler_init_greedy());
+
+    std::vector<llama_token_data> candidates(static_cast<std::size_t>(kVocab));
+    if (!answers_agree(run_llama_greedy_chain(chain.get(), logits(), candidates),
                        std::optional<skippy::Token>{skippy::Token{151000}})) {
         state.SkipWithError("native arm disagrees");
         return;
     }
     llama_token token = 0;
     for (auto _ : state) {
-        token = skippy_select_unique_argmax(logits().data(), kVocab, plan);
+        token = run_llama_greedy_chain(chain.get(), logits(), candidates);
     }
     if (token != 151000) {
         state.SkipWithError("native arm diverged during the run");
@@ -94,10 +119,9 @@ void argmax_select_api(benchmark::State& state) {
 }
 
 void argmax_eligible_ffi(benchmark::State& state) {
-    skippy_sampling_config config{};
-    config.temperature = 0.0f;
+    const float temperature = 0.0f;
     for (auto _ : state) {
-        benchmark::DoNotOptimize(skippy_sampling_selects_argmax(&config));
+        benchmark::DoNotOptimize(temperature <= 0.0f);
     }
 }
 

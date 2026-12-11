@@ -919,21 +919,9 @@ mod tests {
     }
 
     fn session_with_captured(rows: DFlashFeatureRows) -> StageSession {
-        StageSession {
-            raw: std::ptr::null_mut(),
-            model_raw: std::ptr::null(),
-            model: None,
-            token_count: 0,
-            borrowed_prefix_tokens: None,
-            terminal_stage: false,
-            full_model_only: false,
-            batched_activation_exports: true,
-            dflash: None,
-            dflash_split: Some(Box::new(DFlashSplitSession::with_captured(rows))),
-            signal_history: Vec::new(),
-            token_history: Vec::new(),
-            state: skippy::SessionState::new().expect("split dflash test session state"),
-        }
+        let mut session = StageSession::detached_with(0, false, false, true);
+        session.dflash_split = Some(Box::new(DFlashSplitSession::with_captured(rows)));
+        session
     }
 
     #[test]
@@ -1029,21 +1017,7 @@ mod tests {
 
     #[test]
     fn a_session_outside_split_dflash_ignores_the_mark() {
-        let mut session = StageSession {
-            raw: std::ptr::null_mut(),
-            model_raw: std::ptr::null(),
-            model: None,
-            token_count: 0,
-            borrowed_prefix_tokens: None,
-            terminal_stage: false,
-            full_model_only: false,
-            batched_activation_exports: true,
-            dflash: None,
-            dflash_split: None,
-            signal_history: Vec::new(),
-            token_history: Vec::new(),
-            state: skippy::SessionState::new().expect("split dflash test session state"),
-        };
+        let mut session = StageSession::detached_with(0, false, false, true);
         session.dflash_mark_unattended(true);
         assert!(session.dflash_split.is_none());
     }
@@ -1190,21 +1164,9 @@ mod tests {
     fn drafting_session(input_layer: Option<(u32, usize)>) -> StageSession {
         let mut link = super::super::DFlashSessionLink::detached(0);
         link.input_layer = input_layer;
-        StageSession {
-            raw: std::ptr::null_mut(),
-            model_raw: std::ptr::null(),
-            model: None,
-            token_count: 0,
-            borrowed_prefix_tokens: None,
-            terminal_stage: true,
-            full_model_only: false,
-            batched_activation_exports: true,
-            dflash: Some(link),
-            dflash_split: None,
-            signal_history: Vec::new(),
-            token_history: Vec::new(),
-            state: skippy::SessionState::new().expect("split dflash test session state"),
-        }
+        let mut session = StageSession::detached_with(0, true, false, true);
+        session.dflash = Some(link);
+        session
     }
 
     #[test]

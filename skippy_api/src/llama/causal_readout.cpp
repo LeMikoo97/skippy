@@ -1,22 +1,20 @@
 #include "llama/causal_readout.h"
 
-#include "skippy/execution.h"
+#include "llama-stage.h"
+#include "llama/stage_execution.h"
+#include "skippy/narrow.h"
 #include "skippy/runtime.h"
 
 #include <algorithm>
-#include <array>
 #include <cstddef>
-#include <iterator>
+#include <cstdint>
+#include <limits>
 #include <span>
 #include <string>
-#include <vector>
+#include <utility>
 
 namespace skippy::llama {
 namespace {
-
-/// Fed runs up to this length stay on the stack; the session batch width
-/// bounds them far below a secondary thread's stack.
-constexpr std::size_t kFedStackTokens = 512;
 
 /// Owns the native error until the call's scope ends, so no path leaks it —
 /// not even the message copy into `ReadoutFailure` throwing `std::bad_alloc`.
@@ -31,10 +29,6 @@ struct ErrorSlot {
         if (raw != nullptr) skippy_error_free(raw);
     }
 };
-
-[[nodiscard]] llama_token native(const skippy::Token token) noexcept {
-    return static_cast<llama_token>(token);
-}
 
 [[nodiscard]] constexpr int status_code(const enum skippy_status status) noexcept {
     return static_cast<int>(status); // bounded by: enumerators are 0..7
@@ -57,11 +51,25 @@ std::expected<void, ReadoutFailure> read_selected_log_probs(StagedSession& sessi
                                                             std::span<const skippy::Token> selected,
                                                             std::span<float> out_scores) {
     constexpr int kInvalidArgument = status_code(SKIPPY_STATUS_INVALID_ARGUMENT);
+    constexpr int kUnsupported = status_code(SKIPPY_STATUS_UNSUPPORTED);
+    constexpr int kRuntimeError = status_code(SKIPPY_STATUS_RUNTIME_ERROR);
+    if (tokens.empty()) {
+        return std::unexpected(ReadoutFailure{
+            .status = kInvalidArgument,
+            .message = "causal readout requires at least one fed token",
+        });
+    }
     if (selected.empty() || out_scores.size() < selected.size() ||
         selected.size() > skippy::detail::max_selected_tokens) {
         return std::unexpected(ReadoutFailure{
             .status = kInvalidArgument,
             .message = "selected readout exceeds its bound or the output is undersized",
+        });
+    }
+    if (session.native() == nullptr) {
+        return std::unexpected(ReadoutFailure{
+            .status = kInvalidArgument,
+            .message = "an active session is required for causal readout",
         });
     }
     // The session owns its batch width: it is read from the native session,
@@ -76,50 +84,109 @@ std::expected<void, ReadoutFailure> read_selected_log_probs(StagedSession& sessi
                        std::to_string(tokens.size()) + " > " + std::to_string(batch_width) + ")",
         });
     }
-    // The native ABI speaks int32 tokens; convert once, here, at the boundary.
-    // The selection always fits its bound; a fed run longer than the stack
-    // buffer is the one case that allocates.
-    std::array<llama_token, kFedStackTokens> fed_stack{};
-    std::vector<llama_token> fed_heap;
-    std::span<llama_token> fed;
-    if (tokens.size() > fed_stack.size()) {
-        fed_heap.reserve(tokens.size());
-        std::ranges::transform(tokens, std::back_inserter(fed_heap), native);
-        fed = fed_heap;
-    } else {
-        std::ranges::transform(tokens, fed_stack.begin(), native);
-        fed = std::span<llama_token>{fed_stack}.first(tokens.size());
-    }
-    std::array<llama_token, skippy::detail::max_selected_tokens> ids_buf{};
-    std::ranges::transform(selected, ids_buf.begin(), native);
 
-    skippy_token_score_request score{
-        .token_ids = ids_buf.data(),
-        .token_count = selected.size(),
-        .out_log_probabilities = out_scores.data(),
-    };
-    skippy_iteration_request request{
-        .session = session.native(),
-        .token_ids = fed.data(),
-        .token_count = fed.size(),
-        .positions = nullptr,
-        .position_count = 0,
-        .sampling = nullptr,
-        .input_desc = nullptr,
-        .input_payload = nullptr,
-        .sample_last = false,
-        .readout = &score,
-    };
-    size_t sampled_count = 0;
-    ErrorSlot error;
-    const skippy_status status =
-        skippy_iteration_batch_sampled(&request, 1, nullptr, nullptr, nullptr, nullptr, nullptr,
-                                       nullptr, 0, &sampled_count, &error.raw);
-    if (status != SKIPPY_STATUS_OK) {
+    // NOLINTBEGIN(skippy-no-raw-pointer): borrowed non-owning llama.cpp handles extracted from active session
+    llama_context* const ctx = skippy_session_llama_context(session.native());
+    const llama_model* const model = ctx != nullptr ? llama_get_model(ctx) : nullptr;
+    if (ctx == nullptr || model == nullptr) {
         return std::unexpected(ReadoutFailure{
-            .status = status_code(status),
+            .status = kInvalidArgument,
+            .message = "session has no active llama context or model",
+        });
+    }
+    if (!supports_causal_readout(model)) {
+        return std::unexpected(ReadoutFailure{
+            .status = kUnsupported,
+            .message = "model does not support causal token-probability readouts",
+        });
+    }
+    const llama_vocab* const vocab = llama_model_get_vocab(model);
+    const std::int32_t n_vocab = vocab != nullptr ? llama_vocab_n_tokens(vocab) : 0;
+    if (n_vocab <= 0) {
+        return std::unexpected(ReadoutFailure{
+            .status = kRuntimeError,
+            .message = "model vocabulary is unavailable for causal readout",
+        });
+    }
+    const std::int32_t seq_id = skippy_session_sequence_id(session.native());
+    const std::int32_t n_past = skippy_session_position(session.native());
+    if (seq_id < 0 || n_past < 0) {
+        return std::unexpected(ReadoutFailure{
+            .status = kInvalidArgument,
+            .message = "session sequence id or position is invalid",
+        });
+    }
+    const auto token_count_i32 = skippy::narrow<std::int32_t>(tokens.size());
+    if (!token_count_i32.has_value() ||
+        *token_count_i32 > std::numeric_limits<std::int32_t>::max() - n_past) {
+        return std::unexpected(ReadoutFailure{
+            .status = kInvalidArgument,
+            .message = "causal readout token count overflows session position",
+        });
+    }
+
+    const auto pos_per_embd = PosPerEmbedding::from_model(model);
+    if (!pos_per_embd.has_value()) {
+        return std::unexpected(ReadoutFailure{
+            .status = kRuntimeError,
+            .message = "model position dimensions are unavailable",
+        });
+    }
+
+    NativeBatchScratch scratch;
+    if (const auto prep = scratch.prepare_single(NativeBatchScratch::SingleBatchSpec{
+            .tokens = tokens,
+            .positions = {},
+            .pos_per_embd = *pos_per_embd,
+            .sequence_id = skippy::SequenceId{seq_id},
+            .session_n_past = n_past,
+            .request_logits = true,
+            .logits_all = false,
+        });
+        !prep.has_value()) {
+        return std::unexpected(ReadoutFailure{
+            .status = kInvalidArgument,
+            .message = prep.error().message,
+        });
+    }
+
+    const StageDecodeInputs decode_inputs{};
+    if (const auto decoded =
+            decode_stage_checked(ctx, scratch.native_batch(), decode_inputs, tokens.size());
+        !decoded.has_value()) {
+        return std::unexpected(ReadoutFailure{
+            .status = kRuntimeError,
+            .message = decoded.error().message,
+        });
+    }
+    llama_synchronize(ctx);
+
+    ErrorSlot error;
+    const skippy_status pos_status =
+        skippy_session_set_position(session.native(), n_past + *token_count_i32, &error.raw);
+    if (pos_status != SKIPPY_STATUS_OK) {
+        return std::unexpected(ReadoutFailure{
+            .status = status_code(pos_status),
             .message =
                 error.raw != nullptr && error.raw->message != nullptr ? error.raw->message : "",
+        });
+    }
+
+    const float* const logits = llama_get_logits_ith(ctx, *token_count_i32 - 1);
+    if (logits == nullptr) {
+        return std::unexpected(ReadoutFailure{
+            .status = kRuntimeError,
+            .message = "causal readout logits row is unavailable",
+        });
+    }
+    const std::span<const float> logits_span{
+        logits, static_cast<std::size_t>(n_vocab)}; // bounded by: n_vocab > 0 checked above
+    // NOLINTEND(skippy-no-raw-pointer)
+
+    if (!skippy::detail::selected_log_probabilities(logits_span, selected, out_scores)) {
+        return std::unexpected(ReadoutFailure{
+            .status = kInvalidArgument,
+            .message = "selected causal readout rejected out-of-range tokens or non-finite logits",
         });
     }
     return {};

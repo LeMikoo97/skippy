@@ -984,15 +984,28 @@ std::expected<void, MtpFailure> sync_target_inputs(const MtpTargetHandles& handl
     if (!caps->available()) {
         return {};
     }
+    MtpSyncInput effective_input = input;
+    if (effective_input.token_ids.empty() && effective_input.input_embeddings.empty() &&
+        handles.target_ctx != nullptr) {
+        // NOLINTBEGIN(skippy-no-raw-pointer): temporary non-owning view owned by target_ctx until call completes
+        const float* ext_data = nullptr;
+        std::size_t ext_floats = 0;
+        if (llama_context_take_external_mtp_embeddings(handles.target_ctx, &ext_data,
+                                                       &ext_floats) &&
+            ext_data != nullptr && ext_floats > 0U) {
+            effective_input.input_embeddings = std::span<const float>{ext_data, ext_floats};
+        }
+        // NOLINTEND(skippy-no-raw-pointer)
+    }
     std::expected<skippy::MtpSyncPlan, skippy::MtpDraftError> plan_res =
         std::unexpected(skippy::MtpDraftError::Unavailable);
     try {
         plan_res = skippy::MtpSyncPlan::make(skippy::MtpSyncSpec{
             .capabilities = *caps,
-            .token_start = input.token_start,
-            .token_ids = input.token_ids,
-            .has_input_embeddings = !input.input_embeddings.empty(),
-            .token_count = input.token_count,
+            .token_start = effective_input.token_start,
+            .token_ids = effective_input.token_ids,
+            .has_input_embeddings = !effective_input.input_embeddings.empty(),
+            .token_count = effective_input.token_count,
             .prefix_valid = state.prefix_valid(),
             .has_pending_hidden = state.has_pending_hidden(),
             .next_pos = state.next_pos(),
@@ -1015,8 +1028,8 @@ std::expected<void, MtpFailure> sync_target_inputs(const MtpTargetHandles& handl
                          "MTP prefix state hidden width does not match model");
     }
     if (plan.action() == skippy::MtpSyncAction::PrimePendingHidden) {
-        if (auto cap = capture_last_and_recent(handles.target_ctx, input.token_count,
-                                               input.token_start, state);
+        if (auto cap = capture_last_and_recent(handles.target_ctx, effective_input.token_count,
+                                               effective_input.token_start, state);
             !cap.has_value()) {
             return std::unexpected(std::move(cap).error());
         }
@@ -1031,15 +1044,15 @@ std::expected<void, MtpFailure> sync_target_inputs(const MtpTargetHandles& handl
     state.clear_pending_draft();
 
     if (plan.should_decode_sidecar()) {
-        if (auto sync_res = detail::MtpEngine::execute_sidecar_sync(handles, *caps, input, plan,
-                                                                    state, scratch);
+        if (auto sync_res = detail::MtpEngine::execute_sidecar_sync(handles, *caps, effective_input,
+                                                                    plan, state, scratch);
             !sync_res.has_value()) {
             return std::unexpected(std::move(sync_res).error());
         }
     }
 
-    if (auto cap = capture_last_and_recent(handles.target_ctx, input.token_count, input.token_start,
-                                           state);
+    if (auto cap = capture_last_and_recent(handles.target_ctx, effective_input.token_count,
+                                           effective_input.token_start, state);
         !cap.has_value()) {
         return std::unexpected(std::move(cap).error());
     }
@@ -1132,5 +1145,41 @@ propose_after_row(const MtpTargetHandles& handles, const MtpProposeAfterRowReque
                               },
                               state, scratch);
 }
+
+// NOLINTBEGIN(skippy-no-raw-pointer): borrowed non-owning llama_context handles
+llama_context* companion_mtp_context(const llama_context* target_ctx) noexcept {
+    return llama_context_mtp_context(target_ctx);
+}
+
+std::expected<void, MtpFailure> configure_external_mtp_capture(llama_context* ctx,
+                                                               bool enabled) noexcept {
+    if (ctx == nullptr) {
+        return fail_with(MtpErrorCode::InvalidArgument, "llama_context is required");
+    }
+    llama_context_set_external_mtp_capture(ctx, enabled);
+    return {};
+}
+
+std::expected<std::vector<float>, MtpFailure>
+take_external_mtp_embeddings(llama_context* ctx) noexcept {
+    if (ctx == nullptr) {
+        return fail_with(MtpErrorCode::InvalidArgument, "llama_context is required");
+    }
+    const float* data = nullptr;
+    std::size_t floats = 0;
+    if (!llama_context_take_external_mtp_embeddings(ctx, &data, &floats) || data == nullptr ||
+        floats == 0U) {
+        return std::vector<float>{};
+    }
+    try {
+        return std::vector<float>(data, data + floats);
+    } catch (const std::bad_alloc&) {
+        return std::unexpected(MtpFailure::out_of_memory());
+    } catch (...) {
+        return fail_with(MtpErrorCode::HiddenStateUnavailable,
+                         "failed to copy external MTP embeddings");
+    }
+}
+// NOLINTEND(skippy-no-raw-pointer)
 
 } // namespace skippy::llama

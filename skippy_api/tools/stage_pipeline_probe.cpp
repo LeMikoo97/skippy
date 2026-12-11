@@ -16,7 +16,9 @@
  * sample; K matching tokens is composition holding under feedback.
  */
 
+#include "llama-stage.h"
 #include "llama/model_inventory.h"
+#include "llama/stage_execution.h"
 #include "llama/stage_planner.h"
 #include "llama/vocab.h"
 #include "probe_arguments.h"
@@ -63,7 +65,7 @@ struct Stage {
     skippy::llama::StagePlanHandle plan;
     skippy_model* model = nullptr;
     skippy_session* session = nullptr;
-    skippy_activation_desc output_desc{};
+    llama_activation_frame_desc output_desc{};
     std::vector<std::uint8_t> output;
 
     Stage() = default;
@@ -182,7 +184,7 @@ std::size_t boundary_bytes(const skippy_activation_boundary_desc& boundary) {
 }
 
 bool run_stage(Stage& stage, const std::vector<llama_token>& tokens,
-               const skippy_activation_desc* input_desc, const std::uint8_t* input) {
+               const llama_activation_frame_desc* input_desc, const std::uint8_t* input) {
     skippy_activation_boundary_desc boundary{};
     std::size_t needed = 0;
     if (skippy_model_output_activation_boundary(stage.model, &boundary)) {
@@ -190,26 +192,88 @@ bool run_stage(Stage& stage, const std::vector<llama_token>& tokens,
     }
     std::cout << "  boundary: parts=" << boundary.part_count << " bytes=" << needed << "\n";
 
-    for (int attempt = 0; attempt < 3; ++attempt) {
-        stage.output.resize(needed == 0 ? (1U << 20U) : needed);
-        skippy_error* error = nullptr;
-        const auto status = skippy_prefill_chunk_frame(
-            stage.session, tokens.data(), tokens.size(), input_desc, input, &stage.output_desc,
-            stage.output.data(), stage.output.size(), &needed, &error);
-        if (status == SKIPPY_STATUS_OK) {
-            stage.output.resize(needed);
-            return true;
-        }
-        if (status == SKIPPY_STATUS_BUFFER_TOO_SMALL && needed > 0) {
-            if (error != nullptr) skippy_error_free(error);
-            continue;
-        }
+    llama_context* const ctx = skippy_session_llama_context(stage.session);
+    const llama_model* const model = skippy_model_llama_model(stage.model);
+    const std::int32_t seq_id = skippy_session_sequence_id(stage.session);
+    const std::int32_t n_past = skippy_session_position(stage.session);
+    const auto pos_dims = skippy::llama::PosPerEmbedding::from_model(model);
+    if (ctx == nullptr || model == nullptr || seq_id < 0 || n_past < 0 || !pos_dims.has_value()) {
         std::cerr << "prefill [" << stage.range.start << "," << stage.range.end
-                  << "): " << message_of(status, error) << "\n";
+                  << "): invalid stage session handle\n";
         return false;
     }
-    std::cerr << "prefill: buffer sizing did not converge\n";
-    return false;
+
+    std::vector<skippy::Token> typed_tokens;
+    typed_tokens.reserve(tokens.size());
+    std::ranges::transform(tokens, std::back_inserter(typed_tokens),
+                           [](llama_token tok) noexcept { return skippy::Token{tok}; });
+    skippy::llama::NativeBatchScratch scratch;
+    if (const auto prep = scratch.prepare_single(skippy::llama::NativeBatchScratch::SingleBatchSpec{
+            .tokens = typed_tokens,
+            .positions = {},
+            .pos_per_embd = *pos_dims,
+            .sequence_id = skippy::SequenceId{seq_id},
+            .session_n_past = n_past,
+            .request_logits = false,
+            .logits_all = false,
+        });
+        !prep.has_value()) {
+        std::cerr << "prefill [" << stage.range.start << "," << stage.range.end
+                  << "): " << prep.error().message << "\n";
+        return false;
+    }
+
+    if (const auto decoded = skippy::llama::decode_stage_checked(ctx, scratch.native_batch(),
+                                                                 skippy::llama::StageDecodeInputs{
+                                                                     .input_frame = input_desc,
+                                                                     .input_payload = input,
+                                                                     .mtp_tokens = {},
+                                                                     .mtp_embeddings = {},
+                                                                     .glm_dsa_phase_hint = 1,
+                                                                 },
+                                                                 tokens.size());
+        !decoded.has_value()) {
+        std::cerr << "prefill [" << stage.range.start << "," << stage.range.end
+                  << "): " << decoded.error().message << "\n";
+        return false;
+    }
+    llama_synchronize(ctx);
+
+    skippy_error* error = nullptr;
+    if (const auto pos_status = skippy_session_set_position(
+            stage.session, n_past + static_cast<std::int32_t>(tokens.size()), &error);
+        pos_status != SKIPPY_STATUS_OK) {
+        std::cerr << "prefill [" << stage.range.start << "," << stage.range.end
+                  << "): " << message_of(pos_status, error) << "\n";
+        return false;
+    }
+
+    skippy::ActivationIdentity frontier_id = skippy::ActivationIdentity::zero();
+    if (const auto parsed = skippy::ActivationIdentity::from_bytes(boundary.frontier_identity);
+        parsed.has_value()) {
+        frontier_id = *parsed;
+    }
+    std::vector<std::byte> payload;
+    const auto exported = skippy::llama::read_context_activation_frame(
+        ctx,
+        skippy::llama::ActivationFrameReadoutSpec{
+            .producer_stage_index = -1,
+            .layer_range = stage.range,
+            .token_count = static_cast<std::uint32_t>(tokens.size()),
+            .sequence_count = 1U,
+            .frontier_identity = frontier_id,
+        },
+        stage.output_desc, payload);
+    if (!exported.has_value()) {
+        std::cerr << "prefill [" << stage.range.start << "," << stage.range.end
+                  << "): " << exported.error().message << "\n";
+        return false;
+    }
+    stage.output.resize(payload.size());
+    if (!payload.empty()) {
+        std::memcpy(stage.output.data(), payload.data(), payload.size());
+    }
+    return true;
 }
 
 std::size_t payload_size(const Stage& stage) { return stage.output.size(); }
@@ -275,60 +339,98 @@ std::expected<std::vector<llama_token>, std::string> tokenize(skippy_model* mode
     return tokens;
 }
 
-skippy_sampling_config greedy_sampling() {
-    skippy_sampling_config sampling{};
-    sampling.version = 1;
-    sampling.flags =
-        SKIPPY_SAMPLING_FLAG_ENABLED; // NOLINT(bugprone-signed-bitwise): the C ABI declares flags as int and the macro is that ABI
-    sampling.seed = 0;
-    sampling.temperature = 1.0F;
-    sampling.top_k = 1;
-    sampling.top_p = 1.0F;
-    sampling.sampler_count = 1;
-    sampling.samplers[0] = SKIPPY_SAMPLER_TOP_K;
-    return sampling;
-}
-
 /// Decodes one token through every stage, carrying the activation forward.
 ///
 /// A non-first slice needs the upstream activation on every call, prefill or
 /// decode, because the runtime keeps no incoming frame between calls.
 std::expected<llama_token, std::string> predict_chain(std::vector<Stage>& stages, llama_token next,
                                                       std::vector<std::uint8_t>* terminal_frame) {
-    const auto sampling = greedy_sampling();
-    const skippy_activation_desc* input_desc = nullptr;
+    const llama_activation_frame_desc* input_desc = nullptr;
     const void* input = nullptr;
     std::vector<std::uint8_t> carried;
     llama_token predicted = -1;
+    const std::array<skippy::Token, 1> step_tokens{skippy::Token{next}};
 
-    for (Stage& stage : stages) {
-        // Size the decode frame from the stage's own activation boundary and
-        // retry on BUFFER_TOO_SMALL, exactly like the prefill path: a fixed
-        // 1 MiB guess fails misleadingly on a larger frame.
-        std::size_t needed = 0;
+    for (std::size_t stage_idx = 0; stage_idx < stages.size(); ++stage_idx) {
+        Stage& stage = stages[stage_idx];
+        llama_context* const ctx = skippy_session_llama_context(stage.session);
+        const llama_model* const model = skippy_model_llama_model(stage.model);
+        const std::int32_t seq_id = skippy_session_sequence_id(stage.session);
+        const std::int32_t n_past = skippy_session_position(stage.session);
+        const auto pos_dims = skippy::llama::PosPerEmbedding::from_model(model);
+        if (ctx == nullptr || model == nullptr || seq_id < 0 || n_past < 0 ||
+            !pos_dims.has_value()) {
+            return std::unexpected("invalid stage session handle during decode");
+        }
+        const bool is_last = (stage_idx + 1U == stages.size());
+        skippy::llama::NativeBatchScratch scratch;
+        if (const auto prep =
+                scratch.prepare_single(skippy::llama::NativeBatchScratch::SingleBatchSpec{
+                    .tokens = step_tokens,
+                    .positions = {},
+                    .pos_per_embd = *pos_dims,
+                    .sequence_id = skippy::SequenceId{seq_id},
+                    .session_n_past = n_past,
+                    .request_logits = is_last,
+                    .logits_all = false,
+                });
+            !prep.has_value()) {
+            return std::unexpected(prep.error().message);
+        }
+        if (const auto decoded =
+                skippy::llama::decode_stage_checked(ctx, scratch.native_batch(),
+                                                    skippy::llama::StageDecodeInputs{
+                                                        .input_frame = input_desc,
+                                                        .input_payload = input,
+                                                        .mtp_tokens = {},
+                                                        .mtp_embeddings = {},
+                                                        .glm_dsa_phase_hint = 2,
+                                                    },
+                                                    1U);
+            !decoded.has_value()) {
+            return std::unexpected(decoded.error().message);
+        }
+        llama_synchronize(ctx);
+
+        skippy_error* error = nullptr;
+        if (const auto pos_status = skippy_session_set_position(stage.session, n_past + 1, &error);
+            pos_status != SKIPPY_STATUS_OK) {
+            return std::unexpected(message_of(pos_status, error));
+        }
+
+        if (is_last) {
+            llama_sampler* const greedy = llama_sampler_init_greedy();
+            predicted = llama_sampler_sample(greedy, ctx, 0);
+            llama_sampler_free(greedy);
+        }
+
+        skippy::ActivationIdentity frontier_id = skippy::ActivationIdentity::zero();
         skippy_activation_boundary_desc boundary{};
         if (skippy_model_output_activation_boundary(stage.model, &boundary)) {
-            needed = boundary_bytes(boundary);
+            if (const auto parsed =
+                    skippy::ActivationIdentity::from_bytes(boundary.frontier_identity);
+                parsed.has_value()) {
+                frontier_id = *parsed;
+            }
         }
-        std::vector<std::uint8_t> output(needed == 0 ? (1U << 20U) : needed);
-        std::size_t bytes = 0;
-        skippy_error* error = nullptr;
-        const auto status = skippy_decode_step_frame_sampled(
-            stage.session, next, &sampling, input_desc, input, &stage.output_desc, output.data(),
-            output.size(), &bytes, &predicted, &error);
-        if (status == SKIPPY_STATUS_BUFFER_TOO_SMALL && bytes > 0) {
-            if (error != nullptr) skippy_error_free(error);
-            output.resize(bytes);
-            skippy_error* retry = nullptr;
-            const auto again = skippy_decode_step_frame_sampled(
-                stage.session, next, &sampling, input_desc, input, &stage.output_desc,
-                output.data(), output.size(), &bytes, &predicted, &retry);
-            if (again != SKIPPY_STATUS_OK) return std::unexpected(message_of(again, retry));
-        } else if (status != SKIPPY_STATUS_OK) {
-            return std::unexpected(message_of(status, error));
+        std::vector<std::byte> payload;
+        const auto exported = skippy::llama::read_context_activation_frame(
+            ctx,
+            skippy::llama::ActivationFrameReadoutSpec{
+                .producer_stage_index = static_cast<std::int32_t>(stage_idx),
+                .layer_range = stage.range,
+                .token_count = 1U,
+                .sequence_count = 1U,
+                .frontier_identity = frontier_id,
+            },
+            stage.output_desc, payload);
+        if (!exported.has_value()) {
+            return std::unexpected(exported.error().message);
         }
-        output.resize(bytes);
-        carried = std::move(output);
+        carried.resize(payload.size());
+        if (!payload.empty()) {
+            std::memcpy(carried.data(), payload.data(), payload.size());
+        }
         input_desc = &stage.output_desc;
         input = carried.data();
     }
@@ -458,7 +560,7 @@ int main(
     const std::vector<llama_token> context(tokens->begin(), tokens->end() - 1);
     const llama_token next = tokens->back();
 
-    const skippy_activation_desc* input_desc = nullptr;
+    const llama_activation_frame_desc* input_desc = nullptr;
     const std::uint8_t* input = nullptr;
     std::vector<std::uint8_t> carried;
     for (int index = 0; index < stage_count; ++index) {

@@ -1,16 +1,15 @@
 use crate::native_timing::native_call;
-use std::ffi::CString;
 use std::ptr;
 use std::sync::Arc;
 
 use anyhow::{Context, Result, anyhow};
-use skippy_ffi::{
-    NativeMtpDraft as RawNativeMtpDraft, SamplingConfig as RawSamplingConfig, Session as RawSession,
-};
+use skippy_ffi::Session as RawSession;
 
-use crate::chat_sampling_metadata::chat_sampling_metadata_for_native;
+use crate::chat_sampling_metadata::{
+    chat_sampling_metadata_for_native, parse_chat_sampling_metadata,
+};
 use crate::dflash::DecodedRows;
-use crate::error::ensure_ok;
+use crate::error::{chat_sampler_error, ensure_ok, execution_error, mtp_error, state_error};
 use crate::{GenerationSignalWindow, NativeMtpDraft, SamplingConfig, TokenLogprobs, TokenSignal};
 
 /// Graph reuse counters read from the native context.
@@ -53,6 +52,12 @@ pub struct StageSession {
     pub(crate) signal_history: Vec<skippy::TokenSignal>,
     pub(crate) token_history: Vec<i32>,
     pub(crate) state: skippy::SessionState,
+    pub(crate) sampler: Option<skippy::ChatSampler>,
+    pub(crate) sampler_metadata_json: Option<String>,
+    pub(crate) sampler_policy: Option<skippy::SamplingPolicy>,
+    pub(crate) chat_sampler_configured: bool,
+    pub(crate) scratch: skippy::NativeBatchScratch,
+    pub(crate) verify_host: skippy::VerifyWindowHost,
 }
 
 pub struct DecodeBatchRequest<'a> {
@@ -78,9 +83,34 @@ fn validate_native_sequence_id(sequence_id: i32) -> Result<i32> {
 unsafe impl Send for StageSession {}
 
 impl StageSession {
-    pub(crate) fn record_decoded_tokens(&mut self, token_ids: &[i32]) {
-        self.token_history.extend_from_slice(token_ids);
-        let _ = self.state.record_decoded_tokens(token_ids);
+    #[allow(dead_code)]
+    pub(crate) fn detached_with(
+        token_count: u64,
+        terminal_stage: bool,
+        full_model_only: bool,
+        batched_activation_exports: bool,
+    ) -> Self {
+        Self {
+            raw: ptr::null_mut(),
+            model_raw: ptr::null(),
+            model: None,
+            token_count,
+            borrowed_prefix_tokens: None,
+            terminal_stage,
+            full_model_only,
+            batched_activation_exports,
+            dflash: None,
+            dflash_split: None,
+            signal_history: Vec::new(),
+            token_history: Vec::new(),
+            state: skippy::SessionState::new().expect("detached session state"),
+            sampler: None,
+            sampler_metadata_json: None,
+            sampler_policy: None,
+            chat_sampler_configured: false,
+            scratch: skippy::NativeBatchScratch::new().expect("detached batch scratch"),
+            verify_host: skippy::VerifyWindowHost::new().expect("detached verify host"),
+        }
     }
 
     pub(crate) fn sync_state_position(&mut self, token_count: u64) {
@@ -216,12 +246,195 @@ impl StageSession {
         usize::try_from(n_batch).context("session batch size exceeds usize")
     }
 
+    pub(crate) fn retire_and_clear_sampler(&mut self) {
+        if let Some(mut sampler) = self.sampler.take() {
+            if !self.raw.is_null() {
+                let ctx: *mut skippy_ffi::Opaque =
+                    unsafe { skippy_ffi::skippy_session_llama_context(self.raw) }.cast();
+                if !ctx.is_null()
+                    && let Ok(seq_id) = self.native_sequence_id()
+                {
+                    let _ = unsafe { sampler.retire_from_context(ctx.cast(), seq_id) };
+                }
+            }
+        }
+        self.sampler_metadata_json = None;
+        self.sampler_policy = None;
+        self.chat_sampler_configured = false;
+    }
+
+    pub(crate) fn sync_native_session_position(&mut self, token_count: u64) -> Result<()> {
+        let n_past = i32::try_from(token_count).context("session position exceeds i32")?;
+        let mut error = ptr::null_mut();
+        let status =
+            unsafe { native_call!(skippy_session_set_position(self.raw, n_past, &mut error)) };
+        ensure_ok(status, error)
+    }
+
+    pub(crate) fn settle_verify_before_decode(&mut self) -> Result<()> {
+        if self.raw.is_null() {
+            return Ok(());
+        }
+        unsafe {
+            skippy::borrowed_settle_verify_before_decode(
+                self.raw.cast(),
+                &mut self.verify_host,
+                &self.state,
+            )
+        }
+        .map_err(state_error)
+    }
+
+    pub(crate) fn prepare_sampler_for_step(
+        &mut self,
+        sampling: Option<&SamplingConfig>,
+    ) -> Result<bool> {
+        let Some(cfg) = sampling else {
+            return Ok(self.chat_sampler_configured && self.sampler.is_some());
+        };
+        let policy = cfg.to_sampling_policy()?;
+        if let Some(sampler) = self.sampler.as_mut() {
+            if self.sampler_policy.as_ref() == Some(&policy) {
+                return Ok(true);
+            }
+            if sampler
+                .try_reuse(&policy, self.chat_sampler_configured, self.token_count)
+                .map_err(chat_sampler_error)?
+            {
+                self.sampler_policy = Some(policy);
+                return Ok(true);
+            }
+            let chat_metadata = if self.chat_sampler_configured {
+                self.sampler_metadata_json
+                    .as_deref()
+                    .map(parse_chat_sampling_metadata)
+                    .transpose()?
+                    .flatten()
+            } else {
+                None
+            };
+            let sampler_cfg = skippy::ChatSamplerConfig {
+                policy: policy.clone(),
+                chat_metadata,
+                configure_reasoning: true,
+            };
+            unsafe { sampler.reconfigure(self.model_raw.cast(), &sampler_cfg) }
+                .map_err(chat_sampler_error)?;
+            sampler.reset(self.token_count);
+            self.sampler_policy = Some(policy);
+            return Ok(true);
+        }
+        let sampler_cfg = skippy::ChatSamplerConfig {
+            policy: policy.clone(),
+            chat_metadata: None,
+            configure_reasoning: true,
+        };
+        let mut sampler =
+            unsafe { skippy::ChatSampler::create(self.model_raw.cast(), &sampler_cfg) }
+                .map_err(chat_sampler_error)?;
+        sampler.reset(self.token_count);
+        self.sampler = Some(sampler);
+        self.sampler_policy = Some(policy);
+        Ok(true)
+    }
+
+    pub(crate) fn ensure_sampler_for_step(
+        &mut self,
+        sampling: Option<&SamplingConfig>,
+    ) -> Result<()> {
+        if self.prepare_sampler_for_step(sampling)? {
+            return Ok(());
+        }
+        let default_cfg = SamplingConfig::default();
+        self.prepare_sampler_for_step(Some(&default_cfg))?;
+        Ok(())
+    }
+
+    pub(crate) fn prepare_mtp_capture_for_step(
+        &self,
+        ctx: *mut std::ffi::c_void,
+        requires_activation_input: bool,
+    ) -> *mut std::ffi::c_void {
+        if !self.terminal_stage || ctx.is_null() {
+            return ptr::null_mut();
+        }
+        let mtp_ctx = unsafe { skippy::companion_mtp_context(ctx) };
+        if !mtp_ctx.is_null() && requires_activation_input {
+            let _ = unsafe { skippy::configure_external_mtp_capture(ctx, true) };
+        }
+        mtp_ctx
+    }
+
+    pub(crate) fn sync_and_propose_mtp_after_step(
+        &mut self,
+        ctx: *mut std::ffi::c_void,
+        mtp_ctx: *mut std::ffi::c_void,
+        seq_id: i32,
+        requires_activation_input: bool,
+        tokens: &[skippy::Token],
+        prev_token_count: u64,
+        new_token_count: u64,
+        predicted_token: Option<skippy::Token>,
+        max_draft_tokens: usize,
+    ) -> Result<Option<NativeMtpDraft>> {
+        if mtp_ctx.is_null() || !self.terminal_stage {
+            return Ok(None);
+        }
+        let captured = if requires_activation_input {
+            let taken = unsafe { skippy::take_external_mtp_embeddings(ctx) }.map_err(mtp_error)?;
+            unsafe { skippy::configure_external_mtp_capture(ctx, false) }.map_err(mtp_error)?;
+            taken
+        } else {
+            None
+        };
+        let handles = skippy::MtpTargetHandles {
+            target_ctx: ctx,
+            mtp_ctx,
+            sequence_id: seq_id,
+            is_terminal_stage: self.terminal_stage,
+        };
+        let token_start = i32::try_from(prev_token_count).context("MTP token_start exceeds i32")?;
+        let sync_tokens = if captured.is_some() { &[][..] } else { tokens };
+        let sync_input = skippy::MtpSyncInput {
+            token_ids: sync_tokens,
+            input_embeddings: captured.as_deref().unwrap_or(&[]),
+            token_count: tokens.len(),
+            token_start,
+        };
+        unsafe {
+            self.verify_host
+                .sync_mtp_target_inputs(handles, &sync_input)
+        }
+        .map_err(mtp_error)?;
+        let bounded_draft = max_draft_tokens.min(NativeMtpDraft::MAX_TOKENS);
+        if bounded_draft == 0 {
+            return Ok(None);
+        }
+        let Some(predicted_token) = predicted_token else {
+            return Ok(None);
+        };
+        let session_pos = i32::try_from(new_token_count).context("MTP session_pos exceeds i32")?;
+        let proposal = unsafe {
+            self.verify_host.propose_mtp_next_draft(
+                handles,
+                skippy::MtpProposeRequest {
+                    predicted_token,
+                    max_draft_tokens: bounded_draft,
+                    session_pos,
+                },
+            )
+        }
+        .map_err(mtp_error)?;
+        Ok(NativeMtpDraft::from_proposal(&proposal))
+    }
+
     pub fn reset(&mut self) -> Result<()> {
         // Only a detached test session has no native state; there is nothing
         // to reset, and its owner discards the lane instead.
         if self.raw.is_null() {
             return Err(anyhow!("session has no native state to reset"));
         }
+        self.retire_and_clear_sampler();
         let mut error = ptr::null_mut();
         let status = unsafe { native_call!(skippy_session_reset(self.raw, &mut error)) };
         ensure_ok(status, error)?;
@@ -233,6 +446,7 @@ impl StageSession {
             self.token_history.clear();
         }
         self.state.reset();
+        self.verify_host.reset();
         self.dflash_after_replace();
         Ok(())
     }
@@ -249,17 +463,6 @@ impl StageSession {
             return Err(anyhow!("non-chat workloads currently require a full model"));
         }
         self.reset()?;
-        let mut error = ptr::null_mut();
-        let status = unsafe {
-            native_call!(skippy_session_configure_chat_sampling(
-                self.raw,
-                ptr::null(),
-                c"".as_ptr(),
-                0,
-                &mut error,
-            ))
-        };
-        ensure_ok(status, error)?;
         let ctx: *mut skippy_ffi::Opaque =
             unsafe { skippy_ffi::skippy_session_llama_context(self.raw) }.cast();
         let seq_id = self.native_sequence_id()?;
@@ -352,81 +555,80 @@ impl StageSession {
         prompt_token_count: u64,
         sampling: Option<&SamplingConfig>,
     ) -> Result<()> {
-        let raw_sampling = sampling.map(SamplingConfig::as_raw).transpose()?;
-        let budget_tokens = raw_sampling
-            .as_ref()
-            .map(|sampling| sampling.reasoning_budget_tokens);
-        let metadata_json = chat_sampling_metadata_for_native(metadata_json, budget_tokens);
-        let metadata_json = CString::new(metadata_json.as_ref())
-            .context("chat sampling metadata contains an interior NUL byte")?;
-        let sampling_ptr = raw_sampling
-            .as_ref()
-            .map_or(ptr::null(), |sampling| sampling as *const RawSamplingConfig);
-        let mut error = ptr::null_mut();
-        let status = unsafe {
-            native_call!(skippy_session_configure_chat_sampling(
-                self.raw,
-                sampling_ptr,
-                metadata_json.as_ptr(),
-                prompt_token_count,
-                &mut error,
-            ))
+        if self.raw.is_null() {
+            return Err(anyhow!("an active session is required"));
+        }
+        let policy = match sampling {
+            Some(cfg) => cfg.to_sampling_policy()?,
+            None => SamplingConfig::default().to_sampling_policy()?,
         };
-        ensure_ok(status, error)
+        let budget_tokens = sampling.map(|_| policy.reasoning_budget_tokens);
+        let metadata_json = chat_sampling_metadata_for_native(metadata_json, budget_tokens);
+        let chat_metadata = parse_chat_sampling_metadata(metadata_json.as_ref())?;
+        if self.model_raw.is_null() {
+            return Err(anyhow!("session has no native model"));
+        }
+        let sampler_cfg = skippy::ChatSamplerConfig {
+            policy: policy.clone(),
+            chat_metadata,
+            configure_reasoning: sampling.is_some(),
+        };
+        if let Some(sampler) = self.sampler.as_mut() {
+            unsafe { sampler.reconfigure(self.model_raw.cast(), &sampler_cfg) }
+                .map_err(chat_sampler_error)?;
+            sampler.reset(prompt_token_count);
+        } else {
+            let mut sampler =
+                unsafe { skippy::ChatSampler::create(self.model_raw.cast(), &sampler_cfg) }
+                    .map_err(chat_sampler_error)?;
+            sampler.reset(prompt_token_count);
+            self.sampler = Some(sampler);
+        }
+        self.sampler_metadata_json = Some(metadata_json.into_owned());
+        self.sampler_policy = Some(policy);
+        self.chat_sampler_configured = true;
+        Ok(())
     }
 
     /// Retires the exact recovery checkpoint for a fully accepted verify window.
     pub fn retire_verify_checkpoint(&mut self, token_start: u64, token_count: u64) -> Result<()> {
-        let mut error = ptr::null_mut();
-        let status = unsafe {
-            native_call!(skippy_retire_verify_checkpoint(
-                self.raw,
+        unsafe {
+            skippy::borrowed_retire_verify_checkpoint(
+                self.raw.cast(),
+                &mut self.verify_host,
                 token_start,
                 token_count,
-                &mut error,
-            ))
-        };
-        ensure_ok(status, error)
+            )
+        }
+        .map_err(state_error)
     }
 
     /// How this session's verify windows were held for rollback since it was
     /// created or last reset.
     pub fn verify_rollback_counts(&self) -> Result<VerifyRollbackCounts> {
-        let mut counts = VerifyRollbackCounts::default();
-        let mut error = ptr::null_mut();
-        let status = unsafe {
-            skippy_ffi::skippy_session_verify_rollback_counts(
-                self.raw,
-                &mut counts.in_place,
-                &mut counts.checkpointed,
-                &mut error,
-            )
-        };
-        ensure_ok(status, error)?;
-        Ok(counts)
+        let counts =
+            unsafe { skippy::borrowed_verify_rollback_counts(self.raw.cast(), &self.verify_host) }
+                .map_err(state_error)?;
+        Ok(VerifyRollbackCounts {
+            in_place: counts.in_place,
+            checkpointed: counts.checkpointed,
+        })
     }
 
     pub fn trim_session(&mut self, token_count: u64) -> Result<()> {
-        let previous_token_count = self.token_count;
-        let mut error = ptr::null_mut();
-        let status =
-            unsafe { native_call!(skippy_trim_session(self.raw, token_count, &mut error)) };
-        ensure_ok(status, error)?;
+        let target = i32::try_from(token_count).context("session token count exceeds i32")?;
+        unsafe {
+            skippy::borrowed_trim_session(
+                self.raw.cast(),
+                &mut self.verify_host,
+                &mut self.state,
+                self.sampler.as_mut(),
+                target,
+            )
+        }
+        .map_err(state_error)?;
         self.token_count = token_count;
         self.truncate_histories(token_count);
-        if let Ok(target) = i32::try_from(token_count) {
-            if let Ok(previous) = i32::try_from(previous_token_count)
-                && self.state.position() < previous
-            {
-                let _ = self.state.set_position(previous);
-            }
-            if self.state.trim(target).is_err() {
-                let _ = self.state.set_position(target);
-                if token_count < previous_token_count {
-                    let _ = self.state.take_token_logprobs(usize::MAX);
-                }
-            }
-        }
         self.dflash_after_rewind();
         Ok(())
     }
@@ -495,10 +697,12 @@ impl StageSession {
             })
         };
         let reset_on_error = |session: &mut Self| {
+            session.retire_and_clear_sampler();
             let _ = unsafe { skippy_ffi::skippy_session_reset(session.raw, ptr::null_mut()) };
             session.token_count = 0;
             session.clear_histories();
             session.state.reset();
+            session.verify_host.reset();
             session.dflash_after_replace();
         };
         if let Err(error) = restored {
@@ -573,27 +777,70 @@ impl StageSession {
     }
 
     pub fn prefill_chunk(&mut self, token_ids: &[i32]) -> Result<()> {
-        let mut output_bytes = 0usize;
-        let mut error = ptr::null_mut();
-        let status = unsafe {
-            native_call!(skippy_prefill_chunk(
-                self.raw,
-                token_ids.as_ptr(),
-                token_ids.len(),
-                ptr::null(),
-                0,
-                ptr::null_mut(),
-                0,
-                &mut output_bytes,
-                &mut error,
-            ))
+        if self.raw.is_null() {
+            return Err(anyhow!("an active session is required"));
+        }
+        self.settle_verify_before_decode()?;
+        let model_inner = self
+            .model
+            .clone()
+            .ok_or_else(|| anyhow!("session has no native stage model"))?;
+        let ctx: *mut skippy_ffi::Opaque =
+            unsafe { skippy_ffi::skippy_session_llama_context(self.raw) }.cast();
+        let seq_id = self.native_sequence_id()?;
+        let role = model_inner.stage_execution_role();
+        let requires_activation_input = role.is_filtered_stage && role.stage_range.start > 0;
+        let skippy_tokens: Vec<skippy::Token> =
+            token_ids.iter().copied().map(skippy::Token).collect();
+        let prev_token_count = self.token_count;
+        let mtp_ctx = self.prepare_mtp_capture_for_step(ctx.cast(), requires_activation_input);
+        let exec_ctx = skippy::SingleStepExecutionContext {
+            model: self.model_raw.cast(),
+            ctx: ctx.cast(),
+            sequence_id: seq_id,
+            role,
+            contract: None,
+            profile: skippy::ExecutionProfileSelection::default(),
+            resident_tensor_names: &[],
+            realized_parameters: &[],
         };
-        ensure_ok(status, error)?;
-        self.token_count = self
-            .token_count
+        let mut req = skippy::SingleStepExecutionRequest {
+            kind: skippy::SingleStepKind::Prefill,
+            tokens: &skippy_tokens,
+            positions: &[],
+            request_logits: false,
+            want_predicted_token: false,
+            requested_mtp_draft_tokens: 0,
+            top_logprobs: None,
+            record_signal: false,
+            activation_input: None,
+            activation_output: None,
+            sampler: None,
+        };
+        let result = unsafe {
+            skippy::execute_single_step(&exec_ctx, &mut req, &mut self.state, &mut self.scratch)
+        };
+        if result.is_err() && !mtp_ctx.is_null() && requires_activation_input {
+            let _ = unsafe { skippy::configure_external_mtp_capture(ctx.cast(), false) };
+        }
+        result.map_err(execution_error)?;
+        let new_token_count = prev_token_count
             .checked_add(u64::try_from(token_ids.len()).context("token count exceeds u64")?)
             .context("session token count overflow")?;
-        self.record_decoded_tokens(token_ids);
+        self.token_count = new_token_count;
+        self.token_history.extend_from_slice(token_ids);
+        self.sync_native_session_position(new_token_count)?;
+        self.sync_and_propose_mtp_after_step(
+            ctx.cast(),
+            mtp_ctx,
+            seq_id,
+            requires_activation_input,
+            &skippy_tokens,
+            prev_token_count,
+            new_token_count,
+            None,
+            0,
+        )?;
         self.dflash_after_prefill(DecodedRows::trailing(0, token_ids.len()));
         Ok(())
     }
@@ -618,36 +865,8 @@ impl StageSession {
         token_id: i32,
         sampling: Option<&SamplingConfig>,
     ) -> Result<i32> {
-        let mut output_bytes = 0usize;
-        let mut predicted_token = 0_i32;
-        let mut error = ptr::null_mut();
-        let raw_sampling = sampling.map(SamplingConfig::as_raw).transpose()?;
-        let sampling_ptr = raw_sampling
-            .as_ref()
-            .map_or(ptr::null(), |sampling| sampling as *const RawSamplingConfig);
-        let status = unsafe {
-            native_call!(skippy_decode_step_sampled(
-                self.raw,
-                token_id,
-                sampling_ptr,
-                ptr::null(),
-                0,
-                ptr::null_mut(),
-                0,
-                &mut output_bytes,
-                &mut predicted_token,
-                &mut error,
-            ))
-        };
-        ensure_ok(status, error)?;
-        self.token_count = self
-            .token_count
-            .checked_add(1)
-            .context("session token count overflow")?;
-        self.record_decoded_tokens(&[token_id]);
-        self.record_sampled_logprobs(predicted_token, -1, sampling);
-        self.dflash_after_decode(DecodedRows::trailing(0, 1));
-        Ok(predicted_token)
+        let (predicted, _) = self.decode_step_sampled_mtp(token_id, sampling, 0)?;
+        Ok(predicted)
     }
 
     pub fn decode_step_sampled_mtp(
@@ -656,96 +875,161 @@ impl StageSession {
         sampling: Option<&SamplingConfig>,
         max_draft_tokens: usize,
     ) -> Result<(i32, Option<NativeMtpDraft>)> {
-        if skippy_ffi::skippy_decode_step_sampled_mtp_fn().is_none() {
-            let (predicted, draft, _) =
-                self.decode_step_frame_sampled_mtp(token_id, sampling, None, 0, max_draft_tokens)?;
-            return Ok((predicted, draft));
+        if self.raw.is_null() {
+            return Err(anyhow!("an active session is required"));
         }
-
-        let mut predicted_token = 0_i32;
-        let mut mtp_draft = RawNativeMtpDraft::default();
-        let mut error = ptr::null_mut();
-        let raw_sampling = sampling.map(SamplingConfig::as_raw).transpose()?;
-        let sampling_ptr = raw_sampling
-            .as_ref()
-            .map_or(ptr::null(), |sampling| sampling as *const RawSamplingConfig);
-        let status = unsafe {
-            native_call!(skippy_decode_step_sampled_mtp(
-                self.raw,
-                token_id,
-                sampling_ptr,
-                &mut predicted_token,
-                max_draft_tokens.min(skippy_ffi::NATIVE_MTP_MAX_DRAFT_TOKENS),
-                &mut mtp_draft,
-                &mut error,
-            ))
+        self.settle_verify_before_decode()?;
+        let model_inner = self
+            .model
+            .clone()
+            .ok_or_else(|| anyhow!("session has no native stage model"))?;
+        let ctx: *mut skippy_ffi::Opaque =
+            unsafe { skippy_ffi::skippy_session_llama_context(self.raw) }.cast();
+        let seq_id = self.native_sequence_id()?;
+        let role = model_inner.stage_execution_role();
+        let requires_activation_input = role.is_filtered_stage && role.stage_range.start > 0;
+        if self.terminal_stage {
+            self.ensure_sampler_for_step(sampling)?;
+        }
+        let use_sampler = self.terminal_stage;
+        let skippy_tokens = [skippy::Token(token_id)];
+        let prev_token_count = self.token_count;
+        let bounded_draft = max_draft_tokens.min(NativeMtpDraft::MAX_TOKENS);
+        let mtp_ctx = self.prepare_mtp_capture_for_step(ctx.cast(), requires_activation_input);
+        let exec_ctx = skippy::SingleStepExecutionContext {
+            model: self.model_raw.cast(),
+            ctx: ctx.cast(),
+            sequence_id: seq_id,
+            role,
+            contract: None,
+            profile: skippy::ExecutionProfileSelection::default(),
+            resident_tensor_names: &[],
+            realized_parameters: &[],
         };
-        ensure_ok(status, error)?;
-        self.token_count = self
-            .token_count
+        let mut req = skippy::SingleStepExecutionRequest {
+            kind: skippy::SingleStepKind::Decode,
+            tokens: &skippy_tokens,
+            positions: &[],
+            request_logits: self.terminal_stage,
+            want_predicted_token: self.terminal_stage,
+            requested_mtp_draft_tokens: bounded_draft,
+            top_logprobs: sampling.and_then(|s| s.top_logprobs),
+            record_signal: false,
+            activation_input: None,
+            activation_output: None,
+            sampler: if use_sampler {
+                self.sampler.as_mut()
+            } else {
+                None
+            },
+        };
+        let result = unsafe {
+            skippy::execute_single_step(&exec_ctx, &mut req, &mut self.state, &mut self.scratch)
+        };
+        if result.is_err() && !mtp_ctx.is_null() && requires_activation_input {
+            let _ = unsafe { skippy::configure_external_mtp_capture(ctx.cast(), false) };
+        }
+        let result = result.map_err(execution_error)?;
+        let predicted_token = result.predicted_token().unwrap_or(skippy::Token(0));
+        let new_token_count = prev_token_count
             .checked_add(1)
             .context("session token count overflow")?;
-        self.record_decoded_tokens(&[token_id]);
-        self.record_sampled_logprobs(predicted_token, -1, sampling);
+        self.token_count = new_token_count;
+        self.token_history.push(token_id);
+        self.sync_native_session_position(new_token_count)?;
+        let mtp_draft = self.sync_and_propose_mtp_after_step(
+            ctx.cast(),
+            mtp_ctx,
+            seq_id,
+            requires_activation_input,
+            &skippy_tokens,
+            prev_token_count,
+            new_token_count,
+            Some(predicted_token),
+            bounded_draft,
+        )?;
         self.dflash_after_decode(DecodedRows::trailing(0, 1));
-        Ok((predicted_token, NativeMtpDraft::from_raw(mtp_draft)))
+        Ok((predicted_token.0, mtp_draft))
     }
 
     pub fn decode_batch_sampled(requests: &mut [DecodeBatchRequest<'_>]) -> Result<Vec<i32>> {
         if requests.is_empty() {
             return Ok(Vec::new());
         }
-
-        let sessions = requests
-            .iter_mut()
-            .map(|request| request.session.raw)
-            .collect::<Vec<_>>();
-        let token_ids = requests
-            .iter()
-            .map(|request| request.token_id)
-            .collect::<Vec<_>>();
-        let raw_sampling = requests
-            .iter()
-            .map(|request| request.sampling.map(SamplingConfig::as_raw).transpose())
-            .collect::<Result<Vec<_>>>()?;
-        let sampling = raw_sampling
-            .iter()
-            .map(|sampling| {
-                sampling
-                    .as_ref()
-                    .map_or(ptr::null(), |sampling| sampling as *const RawSamplingConfig)
-            })
-            .collect::<Vec<_>>();
-        let mut predicted_tokens = vec![0_i32; requests.len()];
-        let mut error = ptr::null_mut();
-        let status = unsafe {
-            native_call!(skippy_decode_batch_sampled(
-                sessions.as_ptr(),
-                token_ids.as_ptr(),
-                sampling.as_ptr(),
-                requests.len(),
-                predicted_tokens.as_mut_ptr(),
-                predicted_tokens.len(),
-                &mut error,
-            ))
+        for request in requests.iter_mut() {
+            if request.session.raw.is_null() {
+                return Err(anyhow!("an active session is required"));
+            }
+            request.session.settle_verify_before_decode()?;
+            request.session.ensure_sampler_for_step(request.sampling)?;
+        }
+        let first_model = requests[0]
+            .session
+            .model
+            .clone()
+            .ok_or_else(|| anyhow!("session has no native stage model"))?;
+        let first_ctx =
+            unsafe { skippy_ffi::skippy_session_llama_context(requests[0].session.raw) };
+        let first_model_ptr = requests[0].session.model_raw;
+        let expected_context_id = first_ctx as usize as u64;
+        let expected_stage_model_id = first_model_ptr as usize as u64;
+        let target = skippy::LegacyBatchExecutionTarget {
+            model: first_model_ptr.cast(),
+            ctx: first_ctx.cast(),
+            role: first_model.stage_execution_role(),
+            expected_context_id,
+            expected_stage_model_id,
+            sample_threads: first_model.sample_threads(),
         };
-        ensure_ok(status, error)?;
-        for (row, request) in requests.iter_mut().enumerate() {
-            request.session.token_count = request
+        let mut seq_ids = Vec::with_capacity(requests.len());
+        let mut session_ids = Vec::with_capacity(requests.len());
+        let mut context_ids = Vec::with_capacity(requests.len());
+        let mut model_ids = Vec::with_capacity(requests.len());
+        for request in requests.iter() {
+            seq_ids.push(request.session.native_sequence_id()?);
+            session_ids.push(request.session.raw as usize as u64);
+            let lane_ctx = unsafe { skippy_ffi::skippy_session_llama_context(request.session.raw) };
+            context_ids.push(lane_ctx as usize as u64);
+            model_ids.push(request.session.model_raw as usize as u64);
+        }
+        let mut scratch = skippy::NativeBatchScratch::new().map_err(execution_error)?;
+        let mut lanes = Vec::with_capacity(requests.len());
+        for (idx, request) in requests.iter_mut().enumerate() {
+            let sampler = request
+                .session
+                .sampler
+                .as_mut()
+                .ok_or_else(|| anyhow!("session sampler missing for decode batch"))?;
+            lanes.push(skippy::NativeBatchLane {
+                session_handle_id: session_ids[idx],
+                context_id: context_ids[idx],
+                stage_model_id: model_ids[idx],
+                sequence_id: seq_ids[idx],
+                token_id: skippy::Token(request.token_id),
+                top_logprobs: request.sampling.and_then(|s| s.top_logprobs),
+                record_signal: false,
+                session_state: &mut request.session.state,
+                sampler,
+            });
+        }
+        let results =
+            unsafe { skippy::execute_legacy_decode_batch(&target, &mut lanes, &mut scratch) }
+                .map_err(execution_error)?;
+        drop(lanes);
+        let mut predicted_tokens = Vec::with_capacity(results.len());
+        for (row, (request, lane_res)) in requests.iter_mut().zip(results).enumerate() {
+            let new_count = request
                 .session
                 .token_count
                 .checked_add(1)
                 .context("session token count overflow")?;
-            request.session.record_decoded_tokens(&[request.token_id]);
-            let logits_index = i32::try_from(row).context("decode batch row exceeds i32")?;
-            request.session.record_sampled_logprobs(
-                predicted_tokens[row],
-                logits_index,
-                request.sampling,
-            );
+            request.session.token_count = new_count;
+            request.session.token_history.push(request.token_id);
+            request.session.sync_native_session_position(new_count)?;
             request
                 .session
                 .dflash_after_decode(DecodedRows::trailing(row, 1));
+            predicted_tokens.push(lane_res.predicted_token.0);
         }
         Ok(predicted_tokens)
     }
@@ -801,29 +1085,24 @@ impl StageSession {
         if token_ids.is_empty() {
             return Ok(Vec::new());
         }
-        let mut predicted = vec![0_i32; token_ids.len()];
-        let mut output_count = 0usize;
-        let mut error = ptr::null_mut();
-        let status = unsafe {
-            native_call!(skippy_verify_tokens(
-                self.raw,
-                token_ids.as_ptr(),
-                token_ids.len(),
-                predicted.as_mut_ptr(),
-                predicted.len(),
-                &mut output_count,
-                &mut error,
-            ))
-        };
-        ensure_ok(status, error)?;
+        let skippy_tokens: Vec<skippy::Token> =
+            token_ids.iter().copied().map(skippy::Token).collect();
+        let predicted = unsafe {
+            skippy::borrowed_verify_tokens(
+                self.raw.cast(),
+                &mut self.verify_host,
+                &mut self.state,
+                &skippy_tokens,
+            )
+        }
+        .map_err(state_error)?;
         self.token_count = self
             .token_count
             .checked_add(u64::try_from(token_ids.len()).context("token count exceeds u64")?)
             .context("session token count overflow")?;
-        self.record_decoded_tokens(token_ids);
+        self.token_history.extend_from_slice(token_ids);
         self.dflash_after_decode(DecodedRows::trailing(0, token_ids.len()));
-        predicted.truncate(output_count);
-        Ok(predicted)
+        Ok(predicted.into_iter().map(|token| token.0).collect())
     }
 
     pub fn verify_tokens_sampled(
@@ -855,6 +1134,7 @@ impl StageSession {
 
 impl Drop for StageSession {
     fn drop(&mut self) {
+        self.retire_and_clear_sampler();
         if !self.raw.is_null() {
             unsafe {
                 let _ = native_call!(skippy_session_free(self.raw, ptr::null_mut()));

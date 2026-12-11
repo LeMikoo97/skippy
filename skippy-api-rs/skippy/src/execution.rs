@@ -1083,6 +1083,8 @@ pub struct SingleStepExecutionResult {
     predicted_token: Option<Token>,
     logprobs: Option<TokenLogprobs>,
     signal: Option<TokenSignal>,
+    output_frame: Option<ActivationFrameDescriptor>,
+    output_payload: Vec<u8>,
 }
 
 impl SingleStepExecutionResult {
@@ -1100,6 +1102,18 @@ impl SingleStepExecutionResult {
 
     pub fn signal(&self) -> Option<TokenSignal> {
         self.signal
+    }
+
+    pub fn output_frame(&self) -> Option<&ActivationFrameDescriptor> {
+        self.output_frame.as_ref()
+    }
+
+    pub fn output_payload(&self) -> &[u8] {
+        &self.output_payload
+    }
+
+    pub fn into_output(self) -> (Option<ActivationFrameDescriptor>, Vec<u8>) {
+        (self.output_frame, self.output_payload)
     }
 }
 
@@ -1282,6 +1296,7 @@ pub struct BatchIterationResult {
     predicted_tokens: Vec<Token>,
     sampled_logprobs: Vec<Option<TokenLogprobs>>,
     signals: Vec<Option<TokenSignal>>,
+    output_payloads: Vec<Vec<u8>>,
 }
 
 impl BatchIterationResult {
@@ -1303,6 +1318,14 @@ impl BatchIterationResult {
 
     pub fn signals(&self) -> &[Option<TokenSignal>] {
         &self.signals
+    }
+
+    pub fn output_payloads(&self) -> &[Vec<u8>] {
+        &self.output_payloads
+    }
+
+    pub fn take_output_payloads(&mut self) -> Vec<Vec<u8>> {
+        std::mem::take(&mut self.output_payloads)
     }
 }
 
@@ -1543,6 +1566,8 @@ pub unsafe fn execute_single_step(
         predicted_token: res.has_predicted_token.then_some(Token(res.predicted_token)),
         logprobs: res.has_logprobs.then(|| session_logprobs_from_sys(res.logprobs)),
         signal: res.has_signal.then(|| token_signal_from_sys(res.signal)),
+        output_frame: res.has_output_frame.then(|| activation_frame_desc_from_sys(res.output_frame)),
+        output_payload: res.output_payload,
     })
 }
 
@@ -1778,6 +1803,7 @@ pub unsafe fn execute_batch_iteration(
     let sampled_logprobs =
         res.sampled_logprobs.into_iter().map(|opt| opt.present.then(|| session_logprobs_from_sys(opt.entry))).collect();
     let signals = res.signals.into_iter().map(|opt| opt.present.then(|| token_signal_from_sys(opt.signal))).collect();
+    let output_payloads = res.output_payloads.into_iter().map(|p| p.bytes).collect();
 
     Ok(BatchIterationResult {
         plan,
@@ -1785,6 +1811,7 @@ pub unsafe fn execute_batch_iteration(
         predicted_tokens,
         sampled_logprobs,
         signals,
+        output_payloads,
     })
 }
 
@@ -1830,6 +1857,43 @@ pub unsafe fn copy_batched_export_tensor(
             })
             .collect(),
     })
+}
+
+/// Metadata attached when reading live context activation exports into an [`ActivationFrameDescriptor`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct ActivationFrameReadoutSpec {
+    pub producer_stage_index: i32,
+    pub layer_start: i32,
+    pub layer_end: i32,
+    pub token_count: u32,
+    pub sequence_count: u32,
+    pub frontier_identity: [u8; 32],
+}
+
+/// Reads live activation export tensors from `ctx` into an owned descriptor and packed payload.
+///
+/// # Safety
+///
+/// `ctx` must either be null (rejected cleanly) or point to a valid `llama_context` for the
+/// duration of the call.
+pub unsafe fn read_context_activation_frame(
+    ctx: *const c_void,
+    spec: &ActivationFrameReadoutSpec,
+) -> Result<Option<(ActivationFrameDescriptor, Vec<u8>)>, ExecutionError> {
+    let sys_spec = sys::ActivationFrameReadoutSpecRecord {
+        producer_stage_index: spec.producer_stage_index,
+        layer_start: spec.layer_start,
+        layer_end: spec.layer_end,
+        token_count: spec.token_count,
+        sequence_count: spec.sequence_count,
+        frontier_identity: spec.frontier_identity,
+    };
+    let res = unsafe { sys::read_context_activation_frame(ctx.cast::<sys::BorrowedLlamaContext>(), &sys_spec) };
+    execution_result(res.status, res.plan_error, res.error)?;
+    if !res.has_frame {
+        return Ok(None);
+    }
+    Ok(Some((activation_frame_desc_from_sys(res.desc), res.payload)))
 }
 
 // --- Conversions ---
@@ -2232,7 +2296,7 @@ fn activation_resolved_part_to_sys(part: &ActivationResolvedPart) -> sys::Activa
     }
 }
 
-fn session_logprobs_from_sys(record: sys::SessionTokenLogprobsRecord) -> TokenLogprobs {
+pub(crate) fn session_logprobs_from_sys(record: sys::SessionTokenLogprobsRecord) -> TokenLogprobs {
     TokenLogprobs {
         token: Token(record.token),
         logprob: record.logprob,

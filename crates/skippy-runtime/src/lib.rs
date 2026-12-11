@@ -105,8 +105,8 @@ pub use runtime_events::{
 };
 pub use session::{DecodeBatchRequest, StageSession, VerifyRollbackCounts};
 pub use skippy::TensorRole;
+pub use skippy::{MAX_DRY_SEQUENCE_BREAKER_BYTES, MTP_MAX_DRAFT_TOKENS};
 pub use skippy_ffi::LoadMode as RuntimeLoadMode;
-pub use skippy_ffi::MAX_DRY_SEQUENCE_BREAKER_BYTES;
 pub use skippy_ffi::{
     ACTIVATION_FRAME_VERSION, ACTIVATION_IDENTITY_BYTES, ACTIVATION_MAX_DIMS, ACTIVATION_MAX_PARTS,
     ACTIVATION_PART_OPTIONAL,

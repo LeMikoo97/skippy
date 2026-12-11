@@ -43,9 +43,9 @@ pub(super) fn infer_native_mtp_generation(
             "--native-mtp-draft-depth needs a source with exactly one NextN block (`{key} = 1`)"
         );
         ensure!(
-            (1..=skippy_ffi::NATIVE_MTP_MAX_DRAFT_TOKENS as u32).contains(&draft_depth),
+            (1..=skippy_runtime::MTP_MAX_DRAFT_TOKENS as u32).contains(&draft_depth),
             "--native-mtp-draft-depth must be between 1 and {}",
-            skippy_ffi::NATIVE_MTP_MAX_DRAFT_TOKENS
+            skippy_runtime::MTP_MAX_DRAFT_TOKENS
         );
     }
     match depth {

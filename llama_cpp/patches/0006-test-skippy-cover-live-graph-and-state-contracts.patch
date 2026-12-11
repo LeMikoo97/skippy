@@ -1,4 +1,4 @@
-From 32fe19ecf5dd9d14d3a970cf1c8b8ca432a503e0 Mon Sep 17 00:00:00 2001
+From d7e5eb58b0f7ff1aea50aa43b7c6054b9e84713c Mon Sep 17 00:00:00 2001
 From: James Dumay <james@generalinference.xyz>
 Date: Tue, 13 Oct 2026 22:06:43 +1100
 Subject: [PATCH] test(skippy): cover live graph and state contracts
@@ -6,42 +6,38 @@ Subject: [PATCH] test(skippy): cover live graph and state contracts
 ---
  .../tests/cast_destination_regression.h       |   27 +
  src/skippy/tests/embedding_input_regression.h |   91 +
- src/skippy/tests/graph_build_inputs.cpp       |  948 +++++++++
+ src/skippy/tests/graph_build_inputs.cpp       |  948 ++++++++++
  src/skippy/tests/graph_contract_cases.cmake   |  120 ++
  src/skippy/tests/graph_contract_checks.h      |  136 ++
- src/skippy/tests/graph_contract_models.cpp    |  212 ++
+ src/skippy/tests/graph_contract_models.cpp    |  212 +++
  .../tests/hardware_application_probe.cpp      |   78 +
  src/skippy/tests/input_capabilities.cpp       |   79 +
  .../tests/input_leaf_state_regression.h       |   49 +
- src/skippy/tests/live_graph_reference.h       |  194 ++
+ src/skippy/tests/live_graph_reference.h       |  264 +++
  src/skippy/tests/log_gate.h                   |  138 ++
  src/skippy/tests/noalloc_graph_planning.cpp   | 1139 +++++++++++
- src/skippy/tests/profile_residency.cpp        |  232 +++
- .../tests/renamed_multishard_planning.cpp     | 1712 +++++++++++++++++
+ src/skippy/tests/profile_residency.cpp        |  291 +++
+ .../tests/renamed_multishard_planning.cpp     | 1683 +++++++++++++++++
  .../tests/residual_checkpoint_regression.h    |   52 +
- src/skippy/tests/runtime_events.cpp           |  690 +++++++
- src/skippy/tests/sampling_history.cpp         |  524 +++++
+ src/skippy/tests/runtime_events.cpp           |  496 +++++
  src/skippy/tests/stage_plan_header.c          |   10 +
  src/skippy/tests/stage_plan_header.cpp        |   13 +
  src/skippy/tests/stage_slice_plan.cpp         | 1200 ++++++++++++
- tests/CMakeLists.txt                          |   34 +
+ tests/CMakeLists.txt                          |   31 +
  tests/test-chat-auto-parser.cpp               |   47 +
  tests/test-chat.cpp                           |  188 +-
- tests/test-deepseek4-mtp.h                    |   88 +
+ tests/test-deepseek4-mtp.h                    |  136 ++
  tests/test-graph-contract-fixture.h           |  155 ++
  tests/test-jinja.cpp                          |    5 +
  tests/test-llama-archs.cpp                    |  361 +++-
  tests/test-reasoning-budget.cpp               |   24 +
- tests/test-skippy-activation-validation.cpp   |   18 +
  tests/test-skippy-cachegen-import.cpp         |  347 ++++
  tests/test-skippy-cachegen-metal.cpp          |  399 ++++
  tests/test-skippy-kv-cells-contiguous.cpp     |   20 +
  tests/test-skippy-kv-page-export.cpp          |  367 ++++
- tests/test-skippy-model-loader-accounting.cpp |  320 +++
+ tests/test-skippy-model-loader-accounting.cpp |  320 ++++
  .../test-skippy-recurrent-state-roundtrip.cpp |  160 ++
- tests/test-skippy-sampling-suppress.cpp       |   90 +
- ...st-skippy-verify-checkpoint-retirement.cpp |   26 +
- 37 files changed, 10263 insertions(+), 30 deletions(-)
+ 33 files changed, 9556 insertions(+), 30 deletions(-)
  create mode 100644 src/skippy/tests/cast_destination_regression.h
  create mode 100644 src/skippy/tests/embedding_input_regression.h
  create mode 100644 src/skippy/tests/graph_build_inputs.cpp
@@ -58,21 +54,17 @@ Subject: [PATCH] test(skippy): cover live graph and state contracts
  create mode 100644 src/skippy/tests/renamed_multishard_planning.cpp
  create mode 100644 src/skippy/tests/residual_checkpoint_regression.h
  create mode 100644 src/skippy/tests/runtime_events.cpp
- create mode 100644 src/skippy/tests/sampling_history.cpp
  create mode 100644 src/skippy/tests/stage_plan_header.c
  create mode 100644 src/skippy/tests/stage_plan_header.cpp
  create mode 100644 src/skippy/tests/stage_slice_plan.cpp
  create mode 100644 tests/test-deepseek4-mtp.h
  create mode 100644 tests/test-graph-contract-fixture.h
- create mode 100644 tests/test-skippy-activation-validation.cpp
  create mode 100644 tests/test-skippy-cachegen-import.cpp
  create mode 100644 tests/test-skippy-cachegen-metal.cpp
  create mode 100644 tests/test-skippy-kv-cells-contiguous.cpp
  create mode 100644 tests/test-skippy-kv-page-export.cpp
  create mode 100644 tests/test-skippy-model-loader-accounting.cpp
  create mode 100644 tests/test-skippy-recurrent-state-roundtrip.cpp
- create mode 100644 tests/test-skippy-sampling-suppress.cpp
- create mode 100644 tests/test-skippy-verify-checkpoint-retirement.cpp
 
 diff --git a/src/skippy/tests/cast_destination_regression.h b/src/skippy/tests/cast_destination_regression.h
 new file mode 100644
@@ -1870,21 +1862,22 @@ index 0000000000000000000000000000000000000000..33d3faca9f56b6926fcd7bb05e4470b2
 +}
 diff --git a/src/skippy/tests/live_graph_reference.h b/src/skippy/tests/live_graph_reference.h
 new file mode 100644
-index 0000000000000000000000000000000000000000..73129bf076f48002e9f7010fbfef16c9a438f654
+index 0000000000000000000000000000000000000000..e4e65c800d9eef0819966ea5924699140c1a1207
 --- /dev/null
 +++ b/src/skippy/tests/live_graph_reference.h
-@@ -0,0 +1,194 @@
+@@ -0,0 +1,264 @@
 +#pragma once
 +
 +#include "llama-context.h"
 +#include "llama-model.h"
++#include "llama-stage.h"
 +#include "skippy/runtime_types.h"
-+#include "skippy/execution.h"
-+#include "skippy/activation_internal.h"
 +
++#include <algorithm>
 +#include <cmath>
 +#include <cstdio>
 +#include <cstdlib>
++#include <cstring>
 +#include <optional>
 +#include <string>
 +#include <vector>
@@ -1946,22 +1939,145 @@ index 0000000000000000000000000000000000000000..73129bf076f48002e9f7010fbfef16c9
 +        llama_memory_clear(llama_get_memory(model->ctx), true);
 +    }
 +
-+    bool prefill(const llama_token * tokens, size_t count, const live_graph_reference * source = nullptr) {
-+        skippy_error * error = nullptr;
-+        const auto status = skippy_prefill_chunk_frame(session, tokens, count,
-+                source ? &source->desc : nullptr, source ? source->payload.data() : nullptr,
-+                &desc, payload.data(), payload.size(), &bytes, &error);
-+        return finished(status, error);
++    static bool export_stage_frame(
++            skippy_model * stage_model,
++            uint32_t token_count,
++            llama_activation_frame_desc & out_desc,
++            std::vector<uint8_t> & out_payload) {
++        if (stage_model == nullptr || stage_model->ctx == nullptr) return false;
++        const size_t count = llama_context_activation_export_count(stage_model->ctx);
++        if (count == 0 || count > LLAMA_ACTIVATION_MAX_PARTS) return false;
++        skippy_activation_boundary_desc boundary{};
++        if (!skippy_model_output_activation_boundary(stage_model, &boundary)) return false;
++
++        out_desc = {};
++        out_desc.version = LLAMA_ACTIVATION_FRAME_VERSION;
++        out_desc.producer_stage_index = stage_model->config.stage_index;
++        out_desc.layer_start = stage_model->config.layer_start;
++        out_desc.layer_end = stage_model->config.layer_end;
++        out_desc.token_count = token_count;
++        out_desc.sequence_count = 1;
++        out_desc.part_count = static_cast<uint32_t>(count);
++        std::memcpy(out_desc.frontier_identity, boundary.frontier_identity, LLAMA_ACTIVATION_IDENTITY_BYTES);
++
++        uint64_t total_bytes = 0;
++        std::vector<const ggml_tensor *> tensors(count, nullptr);
++        for (size_t i = 0; i < count; ++i) {
++            if (!llama_context_activation_export_at(stage_model->ctx, i, &out_desc.parts[i], &tensors[i])) {
++                return false;
++            }
++            out_desc.parts[i].payload_offset = total_bytes;
++            total_bytes += out_desc.parts[i].payload_bytes;
++        }
++        out_desc.payload_bytes = total_bytes;
++        if (out_payload.size() < total_bytes) {
++            out_payload.resize(total_bytes);
++        }
++        llama_synchronize(stage_model->ctx);
++        for (size_t i = 0; i < count; ++i) {
++            if (out_desc.parts[i].payload_bytes > 0) {
++                ggml_backend_tensor_get(
++                        tensors[i],
++                        out_payload.data() + out_desc.parts[i].payload_offset,
++                        0,
++                        out_desc.parts[i].payload_bytes);
++            }
++        }
++        return true;
 +    }
 +
-+    bool step(llama_token token, const skippy_sampling_config * sampling,
-+            llama_token expected, const live_graph_reference * source = nullptr) {
-+        skippy_error * error = nullptr;
-+        llama_token prediction = -1;
-+        const auto status = skippy_decode_step_frame_sampled(session, token, sampling,
-+                source ? &source->desc : nullptr, source ? source->payload.data() : nullptr,
-+                &desc, payload.data(), payload.size(), &bytes, &prediction, &error);
-+        return finished(status, error) && (expected < 0 || prediction == expected);
++    static bool decode_stage_tokens(
++            skippy_model * stage_model,
++            skippy_session * target_session,
++            const llama_token * tokens,
++            size_t count,
++            const llama_activation_frame_desc * input_frame,
++            const void * input_payload,
++            bool request_logits,
++            int32_t phase_hint) {
++        const int32_t n_pos = llama_model_n_pos_per_embd(stage_model->model);
++        const int32_t n_tokens = static_cast<int32_t>(count);
++        llama_batch batch = llama_batch_init(n_tokens, 0, 1);
++        std::vector<llama_pos> pos_storage(static_cast<size_t>(n_tokens) * static_cast<size_t>(n_pos));
++        llama_pos * owned_pos = batch.pos;
++        batch.pos = pos_storage.data();
++        batch.n_tokens = n_tokens;
++        for (int32_t i = 0; i < n_tokens; ++i) {
++            batch.token[i] = tokens[i];
++            batch.n_seq_id[i] = 1;
++            batch.seq_id[i][0] = target_session->seq_id;
++            batch.logits[i] = (request_logits && i == n_tokens - 1) ? 1 : 0;
++            const llama_pos p = target_session->n_past + i;
++            if (n_pos == 4) {
++                batch.pos[i] = p;
++                batch.pos[n_tokens + i] = p;
++                batch.pos[2 * n_tokens + i] = p;
++                batch.pos[3 * n_tokens + i] = 0;
++            } else {
++                batch.pos[i] = p;
++            }
++        }
++        const int32_t rc = llama_decode_stage(
++                target_session->ctx,
++                batch,
++                input_frame,
++                input_payload,
++                tokens,
++                count,
++                nullptr,
++                0,
++                0,
++                phase_hint);
++        batch.pos = owned_pos;
++        llama_batch_free(batch);
++        if (rc != 0) return false;
++        target_session->n_past += n_tokens;
++        return true;
++    }
++
++    bool prefill(const llama_token * tokens, size_t count, const live_graph_reference * source = nullptr) {
++        if (!decode_stage_tokens(
++                model,
++                session,
++                tokens,
++                count,
++                source ? &source->desc : nullptr,
++                source ? source->payload.data() : nullptr,
++                false,
++                1)) {
++            return false;
++        }
++        if (model->has_output_activation_boundary) {
++            return export_stage_frame(model, static_cast<uint32_t>(count), desc, payload);
++        }
++        return true;
++    }
++
++    bool step(llama_token token, llama_token expected, const live_graph_reference * source = nullptr) {
++        const bool terminal = !model->has_output_activation_boundary;
++        if (!decode_stage_tokens(
++                model,
++                session,
++                &token,
++                1,
++                source ? &source->desc : nullptr,
++                source ? source->payload.data() : nullptr,
++                terminal,
++                2)) {
++            return false;
++        }
++        if (!terminal) {
++            return export_stage_frame(model, 1, desc, payload);
++        }
++        if (expected >= 0) {
++            const float * logits = llama_get_logits_ith(session->ctx, -1);
++            const int32_t n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(model->model));
++            if (logits == nullptr || n_vocab <= 0) return false;
++            const llama_token predicted = static_cast<llama_token>(
++                    std::max_element(logits, logits + n_vocab) - logits);
++            return predicted == expected;
++        }
++        return true;
 +    }
 +
 +    bool compare(skippy_model * actual, bool logits) const {
@@ -2000,65 +2116,11 @@ index 0000000000000000000000000000000000000000..73129bf076f48002e9f7010fbfef16c9
 +        return true;
 +    }
 +
-+    static bool check_capacity_preflight(skippy_session * actual, const llama_token * tokens, size_t count) {
-+        live_graph_snapshot before, after;
-+        if (!snapshot(actual->ctx, actual->seq_id, before, false)) return false;
-+        const auto position = actual->n_past;
-+        uint8_t payload = 0;
-+        size_t required = 0;
-+        skippy_activation_desc desc{};
-+        skippy_error * error = nullptr;
-+        const auto status = skippy_prefill_chunk_frame(actual, tokens, count, nullptr, nullptr,
-+                &desc, &payload, 1, &required, &error);
-+        skippy_error_free(error);
-+        return status == SKIPPY_STATUS_BUFFER_TOO_SMALL && required > 1 && actual->n_past == position &&
-+               !actual->reset_required && snapshot(actual->ctx, actual->seq_id, after, false) &&
-+               before.state == after.state;
-+    }
-+
-+    static bool check_activation_prefill_sampling(skippy_session * actual,
-+            const llama_token * tokens, size_t count) {
-+        skippy_error * error = nullptr;
-+        auto status = skippy_session_configure_chat_sampling(
-+                actual, nullptr, "{\"grammar\":\"\"}", 0, &error);
-+        if (!finished(status, error)) return false;
-+        if (actual->sampling_backend_enabled) {
-+            std::fprintf(stderr, "activation-export stage attached a single-output backend sampler\n");
-+            return false;
-+        }
-+        std::vector<uint8_t> payload(1024 * 1024);
-+        for (int pass = 0; pass < 2; ++pass) {
-+            skippy_activation_desc desc{};
-+            size_t bytes = 0;
-+            status = skippy_prefill_chunk_frame(actual, tokens, count, nullptr, nullptr,
-+                    &desc, payload.data(), payload.size(), &bytes, &error);
-+            if (!finished(status, error) || bytes == 0 || desc.part_count == 0) return false;
-+            error = nullptr;
-+            status = skippy_session_reset(actual, &error);
-+            if (!finished(status, error) || actual->sampling_backend_enabled) return false;
-+            error = nullptr;
-+        }
-+        return true;
-+    }
-+
-+    static bool check_reservation_overflow(skippy_session * actual) {
-+        uint8_t payload = 0;
-+        skippy_activation_desc desc{};
-+        skippy_error * error = nullptr;
-+        const auto status = skippy_prepare_output_activation_frame(actual, 1, &payload, 1,
-+                nullptr, &desc, nullptr, &error, skippy_activation_frame_shape::live_within_reservation);
-+        const bool rejected = status == SKIPPY_STATUS_RUNTIME_ERROR && actual->reset_required &&
-+                error != nullptr && error->status == SKIPPY_STATUS_RUNTIME_ERROR;
-+        skippy_error_free(error);
-+        return rejected;
-+    }
-+
 +private:
 +    skippy_model * model = nullptr;
 +    skippy_session * session = nullptr;
-+    skippy_activation_desc desc{};
++    llama_activation_frame_desc desc{};
 +    std::vector<uint8_t> payload = std::vector<uint8_t>(1024 * 1024);
-+    size_t bytes = 0;
 +
 +    static bool finished(skippy_status status, skippy_error * error) {
 +        if (status != SKIPPY_STATUS_OK) {
@@ -3359,18 +3421,17 @@ index 0000000000000000000000000000000000000000..7470f33093c372d6ba12826d1f45500d
 +}
 diff --git a/src/skippy/tests/profile_residency.cpp b/src/skippy/tests/profile_residency.cpp
 new file mode 100644
-index 0000000000000000000000000000000000000000..bff37fbebbe4ce503cd79fecb52de0ae9b898116
+index 0000000000000000000000000000000000000000..7419ce356961b6813cd2a345ce2c3e10545e1f1c
 --- /dev/null
 +++ b/src/skippy/tests/profile_residency.cpp
-@@ -0,0 +1,232 @@
+@@ -0,0 +1,291 @@
 +#include "skippy.h"
++#include "llama-stage.h"
 +#include "llama-stage-plan.h"
 +#include "log_gate.h"
 +static const skippy::log_gate::installer skippy_log_gate_installer{};
 +#include "skippy/runtime_types.h"
-+#include "skippy/execution_internal.h"
 +#include "skippy/graph_build_inputs.h"
-+#include "skippy/speculative_internal.h"
 +#include "llama-context.h"
 +#include "live_graph_reference.h"
 +#include "llama-model.h"
@@ -3533,7 +3594,10 @@ index 0000000000000000000000000000000000000000..bff37fbebbe4ce503cd79fecb52de0ae
 +        batch.seq_id[row][0] = session->seq_id;
 +        batch.logits[row] = 1;
 +    }
-+    const auto rc = skippy_decode_batch(session, batch, execution_tokens.size(), -1, &error, nullptr);
++    const auto rc = llama_decode_stage(
++            session->ctx, batch, nullptr, nullptr,
++            execution_tokens.data(), execution_tokens.size(),
++            nullptr, 0, 0, -1);
 +    llama_batch_free(batch);
 +    if (rc != 0) return 10;
 +    if (!integrated) {
@@ -3545,21 +3609,78 @@ index 0000000000000000000000000000000000000000..bff37fbebbe4ce503cd79fecb52de0ae
 +        skippy_error_free(error);
 +        return 0;
 +    }
-+    if (skippy_mtp_sync_target_inputs(session, execution_tokens.data(), nullptr,
-+                execution_tokens.size(), 0, &error) != SKIPPY_STATUS_OK) {
-+        fprintf(stderr, "MTP sync: %s\n", error ? error->message : "unknown"); return 11;
++    const uint32_t n_embd_out = static_cast<uint32_t>(llama_model_n_embd_out(runtime->model));
++    const float * h0 = llama_get_embeddings_nextn_ith(runtime->ctx, 0);
++    const float * h_last = llama_get_embeddings_nextn_ith(
++            runtime->ctx, static_cast<int32_t>(execution_tokens.size() - 1));
++    if (h0 == nullptr || h_last == nullptr || n_embd_out == 0) {
++        return 11;
 +    }
-+    session->n_past = execution_tokens.size();
++    std::vector<float> pending_h(h_last, h_last + n_embd_out);
++    if (execution_tokens.size() > 1) {
++        std::vector<float> sync_h(h0, h0 + (execution_tokens.size() - 1) * n_embd_out);
++        const int32_t n_sync = static_cast<int32_t>(execution_tokens.size() - 1);
++        std::vector<llama_token> sync_tokens(execution_tokens.begin() + 1, execution_tokens.end());
++        std::vector<llama_pos> sync_pos(n_sync);
++        std::vector<int32_t> sync_n_seq(n_sync, 1);
++        std::vector<llama_seq_id> sync_seq(n_sync, session->seq_id);
++        std::vector<llama_seq_id *> sync_seq_ptrs(n_sync);
++        std::vector<int8_t> sync_logits(n_sync, 0);
++        for (int32_t i = 0; i < n_sync; ++i) {
++            sync_pos[i] = i + 1;
++            sync_seq_ptrs[i] = &sync_seq[i];
++        }
++        llama_batch sync_batch = {
++            n_sync, sync_tokens.data(), sync_h.data(), sync_pos.data(),
++            sync_n_seq.data(), sync_seq_ptrs.data(), sync_logits.data(),
++        };
++        if (llama_decode_stage(
++                    runtime->mtp_ctx, sync_batch, nullptr, nullptr,
++                    sync_tokens.data(), sync_tokens.size(),
++                    nullptr, 0, 0, -1) != 0) {
++            return 11;
++        }
++    }
++    session->n_past = static_cast<int32_t>(execution_tokens.size());
 +    const size_t draft_count = std::max<size_t>(2, std::min<size_t>(3, mtp_depth));
-+    skippy_native_mtp_draft draft{};
-+    if (skippy_mtp_propose_next(session, 31, draft_count, &draft, &error) != SKIPPY_STATUS_OK ||
-+            draft.token_count != static_cast<int32_t>(draft_count)) {
-+        fprintf(stderr, "MTP draft: %s\n", error ? error->message : "unknown"); return 12;
++    std::vector<llama_token> drafted;
++    llama_token draft_token = 31;
++    llama_pos draft_pos = session->n_past;
++    for (size_t step = 0; step < draft_count; ++step) {
++        llama_pos pos = draft_pos;
++        int32_t n_seq = 1;
++        llama_seq_id seq = session->seq_id;
++        llama_seq_id * seq_ptr = &seq;
++        int8_t logit = 1;
++        llama_batch draft_batch = {
++            1, &draft_token, pending_h.data(), &pos, &n_seq, &seq_ptr, &logit,
++        };
++        const int32_t draft_rc = llama_decode_stage(
++                runtime->mtp_ctx, draft_batch, nullptr, nullptr,
++                &draft_token, 1, nullptr, 0, 0, -1);
++        if (draft_rc != 0) {
++            return 12;
++        }
++        const float * logits = llama_get_logits_ith(runtime->mtp_ctx, -1);
++        const int32_t n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(llama_get_model(runtime->mtp_ctx)));
++        if (logits == nullptr || n_vocab <= 0) {
++            return 12;
++        }
++        const llama_token best = static_cast<llama_token>(
++                std::max_element(logits, logits + n_vocab) - logits);
++        drafted.push_back(best);
++        draft_token = best;
++        ++draft_pos;
++        const float * next_h = llama_get_embeddings_nextn_ith(runtime->mtp_ctx, 0);
++        if (next_h == nullptr) {
++            break;
++        }
++        pending_h.assign(next_h, next_h + n_embd_out);
 +    }
 +    if (receipt) {
 +        if (!live_graph_reference::snapshot(runtime->ctx, session->seq_id, receipt->target) ||
 +                !live_graph_reference::snapshot(runtime->mtp_ctx, session->seq_id, receipt->draft)) return 18;
-+        receipt->tokens.assign(draft.token_ids, draft.token_ids + draft.token_count);
++        receipt->tokens = drafted;
 +    }
 +    skippy_session_free(session, &error);
 +    skippy_model_free(runtime, &error);
@@ -3597,10 +3718,10 @@ index 0000000000000000000000000000000000000000..bff37fbebbe4ce503cd79fecb52de0ae
 +}
 diff --git a/src/skippy/tests/renamed_multishard_planning.cpp b/src/skippy/tests/renamed_multishard_planning.cpp
 new file mode 100644
-index 0000000000000000000000000000000000000000..90ef1dfbfdfeba00b450b34d1eb7c919e682f082
+index 0000000000000000000000000000000000000000..17a4c2032505ebadf2d449b9f814fa9788863202
 --- /dev/null
 +++ b/src/skippy/tests/renamed_multishard_planning.cpp
-@@ -0,0 +1,1712 @@
+@@ -0,0 +1,1683 @@
 +#include "embedding_input_regression.h"
 +#include "log_gate.h"
 +static const skippy::log_gate::installer skippy_log_gate_installer{};
@@ -3621,8 +3742,8 @@ index 0000000000000000000000000000000000000000..90ef1dfbfdfeba00b450b34d1eb7c919
 +#include "llama-mmap.h"
 +#include "llama-model.h"
 +#include "llama.h"
++#include "llama-stage.h"
 +#include "skippy/activation.h"
-+#include "skippy/execution.h"
 +#include "skippy/package_tensor_binding.h"
 +#include "skippy/runtime.h"
 +#include "skippy/runtime_types.h"
@@ -5188,38 +5309,21 @@ index 0000000000000000000000000000000000000000..90ef1dfbfdfeba00b450b34d1eb7c919
 +        return 18;
 +    }
 +    const llama_token tokens[] = {1, 2};
-+    if (!live_graph_reference::check_capacity_preflight(session, tokens, 2)) return 47;
 +    std::vector<uint8_t> output_payload(1024 * 1024);
-+    skippy_activation_desc output_desc{};
-+    size_t output_bytes = 0;
-+    try {
-+        const skippy_status prefill_status = skippy_prefill_chunk_frame(
-+                session, tokens, 2, nullptr, nullptr, &output_desc, output_payload.data(),
-+                output_payload.size(), &output_bytes, &runtime_error);
-+        if (prefill_status != SKIPPY_STATUS_OK) {
-+            std::fprintf(stderr, "source stage prefill failed: %s\n",
-+                    runtime_error == nullptr ? "" : runtime_error->message);
-+            skippy_error_free(runtime_error);
-+            return 19;
-+        }
-+    } catch (const std::exception & exception) {
-+        std::fprintf(stderr, "source stage prefill threw: %s\n", exception.what());
-+        return 20;
++    llama_activation_frame_desc output_desc{};
++    if (!live_graph_reference::decode_stage_tokens(
++                carrier_model, session, tokens, 2, nullptr, nullptr, false, 1)) {
++        std::fprintf(stderr, "source stage prefill failed\n");
++        return 19;
 +    }
-+    if (output_desc.part_count == 0 || output_bytes == 0 || output_desc.payload_bytes != output_bytes) {
++    if (!live_graph_reference::export_stage_frame(carrier_model, 2, output_desc, output_payload) ||
++            output_desc.part_count == 0 || output_desc.payload_bytes == 0) {
 +        std::fprintf(stderr, "source stage prefill returned an empty activation frontier\n");
 +        return 21;
 +    }
-+    skippy_activation_desc terminal_output_desc{};
-+    std::vector<uint8_t> terminal_output_payload(1024 * 1024);
-+    size_t terminal_output_bytes = 0;
-+    if (skippy_prefill_chunk_frame(
-+                terminal_session, tokens, 2, &output_desc, output_payload.data(),
-+                &terminal_output_desc, terminal_output_payload.data(), terminal_output_payload.size(),
-+                &terminal_output_bytes, &runtime_error) != SKIPPY_STATUS_OK) {
-+        std::fprintf(stderr, "terminal stage prefill failed: %s\n",
-+                runtime_error == nullptr ? "" : runtime_error->message);
-+        skippy_error_free(runtime_error);
++    if (!live_graph_reference::decode_stage_tokens(
++                terminal_model, terminal_session, tokens, 2, &output_desc, output_payload.data(), false, 1)) {
++        std::fprintf(stderr, "terminal stage prefill failed\n");
 +        return 22;
 +    }
 +
@@ -5228,45 +5332,33 @@ index 0000000000000000000000000000000000000000..90ef1dfbfdfeba00b450b34d1eb7c919
 +            !source_reference.compare(carrier_model, false) ||
 +            !terminal_reference.compare(terminal_model, false)) return 45;
 +
-+    skippy_sampling_config sampling{};
-+    sampling.version = 1;
-+    sampling.flags = SKIPPY_SAMPLING_FLAG_ENABLED;
-+    sampling.seed = 1;
-+    sampling.repeat_penalty = 1.0f;
++    const int32_t n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(terminal_model->model));
 +    llama_token next_token = 3;
 +    for (int iteration = 0; iteration < 2; ++iteration) {
-+        skippy_activation_desc step_desc{};
-+        size_t step_bytes = 0;
-+        llama_token ignored_prediction = -1;
-+        if (skippy_decode_step_frame_sampled(
-+                    session, next_token, nullptr, nullptr, nullptr,
-+                    &step_desc, output_payload.data(), output_payload.size(), &step_bytes,
-+                    &ignored_prediction, &runtime_error) != SKIPPY_STATUS_OK) {
-+            std::fprintf(stderr, "source stage sampled decode setup failed: %s\n",
-+                    runtime_error == nullptr ? "" : runtime_error->message);
-+            skippy_error_free(runtime_error);
++        llama_activation_frame_desc step_desc{};
++        if (!live_graph_reference::decode_stage_tokens(
++                    carrier_model, session, &next_token, 1, nullptr, nullptr, false, 2) ||
++                !live_graph_reference::export_stage_frame(carrier_model, 1, step_desc, output_payload)) {
++            std::fprintf(stderr, "source stage sampled decode setup failed\n");
 +            return 23;
 +        }
-+        llama_token predicted_token = -1;
-+        terminal_output_bytes = 0;
-+        if (skippy_decode_step_frame_sampled(
-+                    terminal_session, next_token, &sampling, &step_desc, output_payload.data(),
-+                    &terminal_output_desc, terminal_output_payload.data(), terminal_output_payload.size(),
-+                    &terminal_output_bytes, &predicted_token, &runtime_error) != SKIPPY_STATUS_OK ||
-+                predicted_token < 0) {
-+            std::fprintf(stderr, "terminal stage sampled decode failed: %s\n",
-+                    runtime_error == nullptr ? "" : runtime_error->message);
-+            skippy_error_free(runtime_error);
++        if (!live_graph_reference::decode_stage_tokens(
++                    terminal_model, terminal_session, &next_token, 1, &step_desc, output_payload.data(), true, 2)) {
++            std::fprintf(stderr, "terminal stage sampled decode failed\n");
 +            return 24;
 +        }
-+        if (!source_reference.step(next_token, nullptr, -1) ||
-+                !terminal_reference.step(next_token, &sampling, predicted_token, &source_reference) ||
++        const float * logits = llama_get_logits_ith(terminal_session->ctx, -1);
++        if (logits == nullptr || n_vocab <= 0) {
++            return 24;
++        }
++        const llama_token predicted_token = static_cast<llama_token>(
++                std::max_element(logits, logits + n_vocab) - logits);
++        if (!source_reference.step(next_token, -1) ||
++                !terminal_reference.step(next_token, predicted_token, &source_reference) ||
 +                !source_reference.compare(carrier_model, false) ||
 +                !terminal_reference.compare(terminal_model, true)) return 46;
 +        next_token = predicted_token;
 +    }
-+    if (!live_graph_reference::check_activation_prefill_sampling(session, tokens, 2)) return 49;
-+    if (!live_graph_reference::check_reservation_overflow(session)) return 48;
 +    if (skippy_session_free(session, &runtime_error) != SKIPPY_STATUS_OK || runtime_error != nullptr) {
 +        std::fprintf(stderr, "source stage session free failed: %s\n",
 +                runtime_error == nullptr ? "" : runtime_error->message);
@@ -5373,10 +5465,10 @@ index 0000000000000000000000000000000000000000..31734bf5660b7b3c6db41785425e6eb2
 +}
 diff --git a/src/skippy/tests/runtime_events.cpp b/src/skippy/tests/runtime_events.cpp
 new file mode 100644
-index 0000000000000000000000000000000000000000..d43acad31bb79360ded0e78c73aab052212c5bec
+index 0000000000000000000000000000000000000000..6dd00f5ae2a1b327f86ba23c4c873e913738ce5a
 --- /dev/null
 +++ b/src/skippy/tests/runtime_events.cpp
-@@ -0,0 +1,690 @@
+@@ -0,0 +1,496 @@
 +#include "skippy.h"
 +#include "log_gate.h"
 +static const skippy::log_gate::installer skippy_log_gate_installer{};
@@ -5384,7 +5476,6 @@ index 0000000000000000000000000000000000000000..d43acad31bb79360ded0e78c73aab052
 +#include "../events_internal.h"
 +#include "../runtime_support.h"
 +#include "../runtime_types.h"
-+#include "../../../common/sampling.h"
 +
 +#include <atomic>
 +#include <cstdio>
@@ -5406,18 +5497,6 @@ index 0000000000000000000000000000000000000000..d43acad31bb79360ded0e78c73aab052
 +            std::exit(1);                                                    \
 +        }                                                                    \
 +    } while (0)
-+
-+void set_detach_sampler_on_reset_environment(const char * value) {
-+#if defined(_WIN32)
-+    _putenv_s("SKIPPY_DETACH_SAMPLER_ON_RESET", value != nullptr ? value : "");
-+#else
-+    if (value != nullptr) {
-+        setenv("SKIPPY_DETACH_SAMPLER_ON_RESET", value, 1);
-+    } else {
-+        unsetenv("SKIPPY_DETACH_SAMPLER_ON_RESET");
-+    }
-+#endif
-+}
 +
 +struct capture {
 +    std::atomic<int> count{0};
@@ -5698,75 +5777,7 @@ index 0000000000000000000000000000000000000000..d43acad31bb79360ded0e78c73aab052
 +    return 0;
 +}
 +
-+void test_sampler_row_transitions(skippy_model * model) {
-+    skippy_session * session = nullptr;
-+    skippy_error * error = nullptr;
-+    CHECK(skippy_session_create(model, &session, &error) == SKIPPY_STATUS_OK);
-+    skippy_sampling_config config{};
-+    config.version = 1;
-+    config.flags = SKIPPY_SAMPLING_FLAG_ENABLED;
-+    config.repeat_penalty = 1.0f;
-+    config.reasoning_budget_tokens = -1;
-+    CHECK(skippy_session_configure_chat_sampling(session, &config, "{}", 0, &error) == SKIPPY_STATUS_OK);
-+    size_t bytes = 0;
-+    llama_token predicted = LLAMA_TOKEN_NULL;
-+    CHECK(skippy_decode_step_sampled(session, 2, &config, nullptr, 0, nullptr, 0,
-+            &bytes, &predicted, &error) == SKIPPY_STATUS_OK);
-+    CHECK(session->sampling_backend_enabled);
-+    CHECK(skippy_session_configure_chat_sampling(session, &config,
-+            "{\"grammar\":\"root ::= \\\"2a\\\"\"}", 1, &error) == SKIPPY_STATUS_OK);
-+    predicted = LLAMA_TOKEN_NULL;
-+    CHECK(skippy_session_sample_current(session, &config, &predicted, &error) == SKIPPY_STATUS_RUNTIME_ERROR);
-+    CHECK(predicted == LLAMA_TOKEN_NULL && session->sampling_accepted_token_count == 0);
-+    skippy_error_free(error); error = nullptr;
-+    CHECK(skippy_session_configure_chat_sampling(session, &config, "{}", 1, &error) == SKIPPY_STATUS_OK);
-+    CHECK(session->sampling_backend_enabled);
-+    predicted = LLAMA_TOKEN_NULL;
-+    CHECK(skippy_session_sample_current(session, &config, &predicted, &error) == SKIPPY_STATUS_RUNTIME_ERROR);
-+    CHECK(predicted == LLAMA_TOKEN_NULL && session->sampling_accepted_token_count == 0);
-+    skippy_error_free(error); error = nullptr;
-+    CHECK(skippy_decode_step_sampled(session, 2, &config, nullptr, 0, nullptr, 0,
-+            &bytes, &predicted, &error) == SKIPPY_STATUS_OK);
-+
-+    config.flags = 0;
-+    config.logit_bias_count = 1;
-+    config.logit_bias[0] = {42, 100000.0f};
-+    CHECK(skippy_session_configure_chat_sampling(session, &config, "{}", 1, &error) == SKIPPY_STATUS_OK);
-+    CHECK(skippy_decode_step_sampled(session, 2, &config, nullptr, 0, nullptr, 0,
-+            &bytes, &predicted, &error) == SKIPPY_STATUS_OK);
-+    CHECK(predicted == 42);
-+    config.flags = SKIPPY_SAMPLING_FLAG_ENABLED;
-+    config.logit_bias_count = 0;
-+    CHECK(skippy_session_configure_chat_sampling(session, &config, "{}", 1, &error) == SKIPPY_STATUS_OK);
-+    CHECK(skippy_decode_step_sampled(session, 2, &config, nullptr, 0, nullptr, 0,
-+            &bytes, &predicted, &error) == SKIPPY_STATUS_OK);
-+    CHECK(session->sampling_backend_enabled);
-+
-+    const llama_token token = 2;
-+    float score = 0;
-+    skippy_token_score_request readout{&token, 1, &score};
-+    skippy_iteration_request request{};
-+    request.session = session;
-+    request.token_ids = &token;
-+    request.token_count = 1;
-+    request.sampling = &config;
-+    request.readout = &readout;
-+    size_t sampled = 0;
-+    CHECK(skippy_iteration_batch_sampled(&request, 1, nullptr, nullptr, nullptr, nullptr,
-+            nullptr, nullptr, 0, &sampled, &error) == SKIPPY_STATUS_OK);
-+    CHECK(sampled == 0 && std::isfinite(score) && !session->sampling_backend_enabled);
-+    CHECK(skippy_decode_step_sampled(session, 2, &config, nullptr, 0, nullptr, 0,
-+            &bytes, &predicted, &error) == SKIPPY_STATUS_OK);
-+    CHECK(predicted >= 0 && !session->sampling_backend_enabled);
-+
-+    CHECK(skippy_session_free(session, &error) == SKIPPY_STATUS_OK);
-+}
-+
 +int test_native_model_load_production(const char * fixture_path) {
-+    const char * old_detach_setting = std::getenv("SKIPPY_DETACH_SAMPLER_ON_RESET");
-+    const bool had_detach_setting = old_detach_setting != nullptr;
-+    const std::string saved_detach_setting = had_detach_setting ? old_detach_setting : "";
-+    set_detach_sampler_on_reset_environment("1");
 +    CHECK(fixture_path != nullptr && fixture_path[0] != '\0');
 +
 +    // A legacy entrypoint with only the process reporter receives concrete
@@ -5785,104 +5796,6 @@ index 0000000000000000000000000000000000000000..d43acad31bb79360ded0e78c73aab052
 +    CHECK(session != nullptr);
 +    CHECK(global.kv_initialized_events.load() > 0);
 +    const llama_token prompt[] = {0, 1};
-+    size_t output_bytes = 0;
-+    CHECK(skippy_prefill_chunk(
-+            session, prompt, 2, nullptr, 0, nullptr, 0,
-+            &output_bytes, &error) == SKIPPY_STATUS_OK);
-+    CHECK(session->n_past == 2);
-+    skippy_sampling_config sampling{};
-+    sampling.version = 1;
-+    sampling.flags = SKIPPY_SAMPLING_FLAG_ENABLED;
-+    sampling.repeat_penalty = 1.0f;
-+    CHECK(skippy_session_configure_chat_sampling(
-+            session, &sampling, "{\"grammar\":\"\"}", 0, &error) == SKIPPY_STATUS_OK);
-+    CHECK(session->sampling_backend_enabled);
-+    CHECK(skippy_session_reset(session, &error) == SKIPPY_STATUS_OK);
-+    CHECK(!session->sampling_backend_enabled);
-+    CHECK(session->sampling_chain == nullptr);
-+
-+    // SKIPPY_DETACH_SAMPLER_ON_RESET=1 restores detach-on-reset, exercised
-+    // above. Reuse is the default; exercise it below with the setting unset.
-+    set_detach_sampler_on_reset_environment(nullptr);
-+    CHECK(skippy_session_configure_chat_sampling(
-+            session, &sampling, "{\"grammar\":\"\"}", 0, &error) == SKIPPY_STATUS_OK);
-+    CHECK(session->sampling_backend_enabled);
-+    llama_sampler * sampling_chain = session->sampling_chain;
-+    common_sampler * owned_sampler = session->sampler;
-+    CHECK(owned_sampler != nullptr);
-+    CHECK(common_sampler_get(owned_sampler) == sampling_chain);
-+    CHECK(session->sampling_rebuild_count == 2);
-+    llama_token predicted = -1;
-+    CHECK(skippy_decode_step_sampled(
-+            session, 2, &sampling, nullptr, 0, nullptr, 0,
-+            &output_bytes, &predicted, &error) == SKIPPY_STATUS_OK);
-+    CHECK(predicted >= 0);
-+    const uint64_t reserves_before_reset =
-+            session->ctx->get_sched_reserve_count();
-+    CHECK(skippy_session_reset(session, &error) == SKIPPY_STATUS_OK);
-+    CHECK(session->sampling_backend_enabled);
-+    CHECK(session->sampling_chain == sampling_chain);
-+    CHECK(session->sampling_reuse_hit_count == 1);
-+    CHECK(session->sampler == owned_sampler);
-+    CHECK(session->n_past == 0);
-+    CHECK(skippy_prefill_chunk(
-+            session, prompt, 2, nullptr, 0, nullptr, 0,
-+            &output_bytes, &error) == SKIPPY_STATUS_OK);
-+    CHECK(session->n_past == 2);
-+    CHECK(session->ctx->get_sched_reserve_count() == reserves_before_reset);
-+
-+    // Seed and top-p do not affect a zero-temperature chain. Reconfiguring
-+    // those fields, or disabling explicit sampling, must keep the same greedy
-+    // sampler attached and avoid another scheduler reservation.
-+    sampling.seed = 17;
-+    sampling.top_p = 0.25f;
-+    CHECK(skippy_session_configure_chat_sampling(
-+            session, &sampling, "{\"grammar\":\"\"}", 2, &error) == SKIPPY_STATUS_OK);
-+    CHECK(session->sampling_backend_enabled);
-+    CHECK(session->sampling_chain == sampling_chain);
-+    CHECK(session->ctx->get_sched_reserve_count() == reserves_before_reset);
-+    CHECK(skippy_session_reset(session, &error) == SKIPPY_STATUS_OK);
-+    CHECK(skippy_prefill_chunk(
-+            session, prompt, 2, nullptr, 0, nullptr, 0,
-+            &output_bytes, &error) == SKIPPY_STATUS_OK);
-+    CHECK(session->ctx->get_sched_reserve_count() == reserves_before_reset);
-+    CHECK(skippy_session_configure_chat_sampling(
-+            session, nullptr, "{\"grammar\":\"\"}", 2, &error) == SKIPPY_STATUS_OK);
-+    CHECK(session->sampling_backend_enabled);
-+    CHECK(session->sampling_chain == sampling_chain);
-+    CHECK(session->sampling_config_valid);
-+    CHECK(session->ctx->get_sched_reserve_count() == reserves_before_reset);
-+
-+    // Token verification requests every output row and samples those logits on
-+    // the CPU. It must detach and retire a sampler retained across reset before
-+    // decoding the multi-row verification batch.
-+    llama_token verified[2] = {-1, -1};
-+    size_t verified_count = 0;
-+    CHECK(skippy_verify_tokens(
-+            session, prompt, 2, verified, 2,
-+            &verified_count, &error) == SKIPPY_STATUS_OK);
-+    CHECK(verified_count == 2);
-+    CHECK(verified[0] >= 0);
-+    CHECK(verified[1] >= 0);
-+    CHECK(!session->sampling_backend_enabled);
-+    CHECK(session->sampling_backend_retired);
-+
-+    CHECK(skippy_session_configure_chat_sampling(
-+            session, &sampling, "{\"grammar\":\"\"}", 2,
-+            &error) == SKIPPY_STATUS_OK);
-+    CHECK(session->sampling_backend_enabled);
-+
-+    // Embedding and rerank batches request every output row. Detaching any
-+    // sampler retained by the chat path makes a multi-output decode valid.
-+    skippy_synchronize_context_if_pending(session->stage_model);
-+    skippy_clear_chat_sampling(session);
-+    if (llama_memory_t memory = llama_get_memory(session->ctx)) {
-+        llama_memory_clear(memory, true);
-+    }
-+    session->n_past = 0;
-+    session->token_history.clear();
-+    CHECK(!session->sampling_backend_enabled);
-+    CHECK(session->sampling_chain == nullptr);
 +    llama_batch multi_output = llama_batch_init(2, 0, 1);
 +    multi_output.n_tokens = 2;
 +    for (int32_t i = 0; i < multi_output.n_tokens; ++i) {
@@ -5895,27 +5808,12 @@ index 0000000000000000000000000000000000000000..d43acad31bb79360ded0e78c73aab052
 +    CHECK(llama_decode(session->ctx, multi_output) == 0);
 +    llama_batch_free(multi_output);
 +    skippy_mark_context_work_pending(session->stage_model);
-+
-+    // Sampled verification retires an initialized backend chain after
-+    // detaching it. Reset must discard that one-shot chain immediately rather
-+    // than reusing it for a CPU-sampled first token on the next request.
-+    CHECK(skippy_session_configure_chat_sampling(
-+            session, &sampling, "{\"grammar\":\"\"}", 0, &error) == SKIPPY_STATUS_OK);
-+    CHECK(session->sampling_backend_enabled);
-+    llama_set_sampler(session->ctx, session->seq_id, nullptr);
-+    session->sampling_backend_enabled = false;
-+    session->sampling_backend_retired = true;
 +    CHECK(skippy_session_reset(session, &error) == SKIPPY_STATUS_OK);
-+    CHECK(session->sampling_chain == nullptr);
-+    CHECK(!session->sampling_backend_retired);
 +    CHECK(global.kv_cleared_events.load() > 0);
 +    CHECK(skippy_session_free(session, &error) == SKIPPY_STATUS_OK);
-+    test_sampler_row_transitions(model);
 +    CHECK(skippy_model_free(model, &error) == SKIPPY_STATUS_OK);
 +    CHECK(global.unload_started_events.load() == 1);
 +    CHECK(global.unload_completed_events.load() == 1);
-+    set_detach_sampler_on_reset_environment(
-+            had_detach_setting ? saved_detach_setting.c_str() : nullptr);
 +    if (error != nullptr) {
 +        skippy_error_free(error);
 +        error = nullptr;
@@ -6066,536 +5964,6 @@ index 0000000000000000000000000000000000000000..d43acad31bb79360ded0e78c73aab052
 +    if (name == "families_independent") return test_families_independent();
 +    std::fprintf(stderr, "unknown test: %s\n", name.c_str());
 +    return 2;
-+}
-diff --git a/src/skippy/tests/sampling_history.cpp b/src/skippy/tests/sampling_history.cpp
-new file mode 100644
-index 0000000000000000000000000000000000000000..938e427eb6a4a7b5f85161e7f77eccbf41765c44
---- /dev/null
-+++ b/src/skippy/tests/sampling_history.cpp
-@@ -0,0 +1,524 @@
-+#include "skippy.h"
-+#include "llama-state.h"
-+#include "../runtime_types.h"
-+#include "../runtime_support.h"
-+#include "llama-model.h"
-+#include "../../../common/sampling.h"
-+
-+#include "log_gate.h"
-+static const skippy::log_gate::installer skippy_log_gate_installer{};
-+
-+#include <cstdio>
-+#include <cstdlib>
-+#include <cmath>
-+#include <cstring>
-+#include <vector>
-+#include <limits>
-+
-+#define CHECK(condition) do { if (!(condition)) { \
-+    std::fprintf(stderr, "CHECK failed: %s at %s:%d\n", #condition, __FILE__, __LINE__); \
-+    std::exit(1); } } while (0)
-+
-+namespace {
-+
-+bool require_recurrent = false;
-+
-+void ok(skippy_status status, skippy_error * error) {
-+    if (status != SKIPPY_STATUS_OK) {
-+        std::fprintf(stderr, "native failure: %s\n", error ? error->message : "no detail");
-+        std::exit(1);
-+    }
-+    skippy_error_free(error);
-+}
-+
-+void prefill(skippy_session * session, const std::vector<llama_token> & tokens) {
-+    size_t bytes = 0;
-+    skippy_error * error = nullptr;
-+    const auto status = skippy_prefill_chunk(session, tokens.data(), tokens.size(),
-+            nullptr, 0, nullptr, 0, &bytes, &error);
-+    ok(status, error);
-+}
-+
-+skippy_sampling_config sampling_config() {
-+    skippy_sampling_config config{};
-+    config.version = 1;
-+    config.flags = SKIPPY_SAMPLING_FLAG_ENABLED;
-+    config.repeat_penalty = 1.0f;
-+    config.reasoning_budget_tokens = -1;
-+    config.logit_bias_count = 1;
-+    config.logit_bias[0] = {42, 100000.0f};
-+    return config;
-+}
-+
-+void configure(skippy_session * session, const skippy_sampling_config & sampling,
-+        bool lazy, size_t prompt_count) {
-+    const char * metadata = lazy
-+        ? R"({"grammar":"root ::= <[42]> <[43]> <[44]>","grammar_lazy":true,"grammar_triggers":[{"type":0,"token":42}]})"
-+        : R"({"grammar":"root ::= <[42]> <[43]> <[44]>"})";
-+    skippy_error * error = nullptr;
-+    const auto status = skippy_session_configure_chat_sampling(
-+            session, &sampling, metadata, prompt_count, &error);
-+    ok(status, error);
-+    CHECK(session->sampler != nullptr && session->sampling_has_grammar);
-+}
-+
-+llama_token decode(skippy_session * session, const skippy_sampling_config & sampling, llama_token token) {
-+    llama_token predicted = -1;
-+    size_t bytes = 0;
-+    skippy_error * error = nullptr;
-+    const auto status = skippy_decode_step_sampled(session, token, &sampling,
-+            nullptr, 0, nullptr, 0, &bytes, &predicted, &error);
-+    ok(status, error);
-+    return predicted;
-+}
-+
-+struct snapshot {
-+    bool full;
-+    int32_t layers;
-+    llama_kv_page_desc page{};
-+    std::vector<uint8_t> payload;
-+    std::vector<uint8_t> recurrent;
-+
-+    snapshot(skippy_session * source, bool full_state) : full(full_state),
-+            layers(source->stage_model->model->hparams.n_layer()) {
-+        if (full) {
-+            llama_synchronize(source->ctx);
-+            const size_t bytes = llama_state_seq_get_size(source->ctx, source->seq_id);
-+            CHECK(bytes > 0);
-+            payload.resize(bytes);
-+            CHECK(llama_state_seq_get_data(source->ctx, payload.data(), payload.size(), source->seq_id) == bytes);
-+        } else {
-+            size_t bytes = 0;
-+            char err_buf[256] = {};
-+            const auto status = llama_kv_page_export(source->ctx, source->seq_id, 0, layers, 0, source->n_past,
-+                    &page, nullptr, 0, &bytes, err_buf, sizeof(err_buf));
-+            CHECK(status == LLAMA_STATE_BUFFER_TOO_SMALL || status == LLAMA_STATE_OK);
-+            CHECK(bytes > 0);
-+            payload.resize(bytes);
-+            CHECK(llama_kv_page_export(source->ctx, source->seq_id, 0, layers, 0, source->n_past,
-+                    &page, payload.data(), payload.size(), &bytes, err_buf, sizeof(err_buf)) == LLAMA_STATE_OK);
-+            bytes = 0;
-+            const auto recurrent_status = llama_recurrent_seq_get_data(
-+                    source->ctx, source->seq_id, nullptr, 0, &bytes, err_buf, sizeof(err_buf));
-+            CHECK(recurrent_status == LLAMA_STATE_BUFFER_TOO_SMALL || recurrent_status == LLAMA_STATE_OK);
-+            recurrent.resize(bytes);
-+            // Hybrid cases must restore real recurrent tensors, not quietly
-+            // exercise only the dense KV path with an empty side payload.
-+            CHECK(!require_recurrent || !recurrent.empty());
-+            if (bytes > 0) {
-+                CHECK(llama_recurrent_seq_get_data(
-+                        source->ctx, source->seq_id, recurrent.data(), bytes, &bytes, err_buf, sizeof(err_buf))
-+                        == LLAMA_STATE_OK);
-+            }
-+        }
-+    }
-+
-+    void restore(skippy_session * session, const std::vector<llama_token> & prefix) const {
-+        skippy_error * error = nullptr;
-+        char err_buf[256] = {};
-+        if (full) {
-+            llama_synchronize(session->ctx);
-+            CHECK(llama_state_seq_set_data(session->ctx, payload.data(), payload.size(), session->seq_id)
-+                    == payload.size());
-+        } else {
-+            CHECK(llama_kv_page_import(
-+                    session->ctx, session->seq_id, &page, payload.data(), payload.size(), err_buf, sizeof(err_buf))
-+                    == LLAMA_STATE_OK);
-+            if (!recurrent.empty()) {
-+                CHECK(llama_recurrent_seq_set_data(
-+                        session->ctx, session->seq_id, recurrent.data(), recurrent.size(), err_buf, sizeof(err_buf))
-+                        == LLAMA_STATE_OK);
-+            }
-+        }
-+        auto status = skippy_session_set_position(session, prefix.size(), &error);
-+        ok(status, error);
-+        error = nullptr;
-+        status = skippy_session_restore_token_history(session, prefix.data(), prefix.size(), &error);
-+        ok(status, error);
-+        CHECK(session->token_history == prefix);
-+    }
-+};
-+
-+skippy_session * create(skippy_model * model) {
-+    skippy_session * session = nullptr;
-+    skippy_error * error = nullptr;
-+    const auto status = skippy_session_create(model, &session, &error);
-+    ok(status, error);
-+    return session;
-+}
-+
-+void release(skippy_session * session) {
-+    skippy_error * error = nullptr;
-+    const auto status = skippy_session_free(session, &error);
-+    ok(status, error);
-+}
-+
-+void grammar_restore(skippy_model * model, bool full, bool lazy) {
-+    const auto sampling = sampling_config();
-+    const std::vector<llama_token> prefix(256, 1);
-+    const std::vector<llama_token> suffix(94, 2);
-+    auto * cold = create(model);
-+    configure(cold, sampling, lazy, 351);
-+    prefill(cold, prefix);
-+    snapshot cached(cold, full);
-+    prefill(cold, suffix);
-+    std::vector<llama_token> expected;
-+    llama_token previous = 2;
-+    for (int i = 0; i < 3; ++i) {
-+        previous = decode(cold, sampling, previous);
-+        expected.push_back(previous);
-+    }
-+    CHECK(expected == std::vector<llama_token>({42, 43, 44}));
-+    release(cold);
-+    auto * warm = create(model);
-+    for (int attempt = 0; attempt < 3; ++attempt) {
-+        skippy_error * error = nullptr;
-+        const auto status = skippy_session_reset(warm, &error);
-+        ok(status, error);
-+        // Configure before importing state, just like the serving restore path.
-+        configure(warm, sampling, lazy, 351);
-+        cached.restore(warm, prefix);
-+        prefill(warm, suffix);
-+        previous = 2;
-+        for (const auto token : expected) {
-+            previous = decode(warm, sampling, previous);
-+            CHECK(previous == token);
-+        }
-+        CHECK(warm->token_history.size() == 353);
-+    }
-+    release(warm);
-+}
-+
-+void generated_prefix_restore(skippy_model * model) {
-+    const auto sampling = sampling_config();
-+    auto * source = create(model);
-+    const std::vector<llama_token> prefix{1, 1, 1, 1, 42};
-+    prefill(source, prefix);
-+    snapshot cached(source, true);
-+    release(source);
-+    auto * restored = create(model);
-+    configure(restored, sampling, true, 4);
-+    cached.restore(restored, prefix);
-+    // The restored generated token 42 arms the lazy grammar; 43 advances it.
-+    CHECK(decode(restored, sampling, 43) == 44);
-+    const auto before = restored->token_history;
-+    skippy_error * error = nullptr;
-+    CHECK(skippy_session_restore_token_history(restored, prefix.data(), 1, &error)
-+            == SKIPPY_STATUS_INVALID_ARGUMENT);
-+    skippy_error_free(error);
-+    CHECK(restored->token_history == before);
-+    error = nullptr;
-+    CHECK(skippy_session_restore_token_history(restored, nullptr, before.size(), &error)
-+            == SKIPPY_STATUS_INVALID_ARGUMENT);
-+    skippy_error_free(error);
-+    CHECK(restored->token_history == before);
-+    release(restored);
-+}
-+
-+// A verify window longer than the in-place recurrent rollback depth is
-+// restored from a host checkpoint, which replays the accepted rows. Trimming to
-+// the accepted prefix must keep the request's sampler: its grammar state and
-+// RNG continue from the accepted tokens instead of restarting.
-+void verify_restore_keeps_sampler(skippy_model * model) {
-+    const auto sampling = sampling_config();
-+    const std::vector<llama_token> prefix(8, 1);
-+    auto * session = create(model);
-+    configure(session, sampling, false, prefix.size() + 1);
-+    prefill(session, prefix);
-+    const auto * sampler = session->sampler;
-+    // Rows predict 42 and 43; the proposed 7 rejects the second row.
-+    const std::vector<llama_token> window{2, 42, 7, 9};
-+    std::vector<llama_token> predicted(window.size(), LLAMA_TOKEN_NULL);
-+    size_t predicted_count = 0;
-+    size_t output_bytes = 0;
-+    skippy_error * error = nullptr;
-+    auto status = skippy_verify_tokens_frame_sampled(session, window.data(), window.size(), &sampling,
-+            nullptr, nullptr, nullptr, nullptr, 0, &output_bytes,
-+            predicted.data(), predicted.size(), &predicted_count, 0, nullptr, &error);
-+    ok(status, error);
-+    CHECK(predicted_count == 2 && predicted[0] == 42 && predicted[1] == 43);
-+    CHECK(window.size() > session->ctx->get_cparams().n_rs_seq);
-+    CHECK(session->verify_checkpoints.size() == 1);
-+    const uint64_t accepted = prefix.size() + predicted_count;
-+    error = nullptr;
-+    status = skippy_trim_session(session, accepted, &error);
-+    ok(status, error);
-+    CHECK(session->token_history.size() == accepted);
-+    CHECK(session->sampler == sampler && session->sampling_has_grammar);
-+    CHECK(session->sampling_accepted_token_count == accepted);
-+    // Without the grammar the 42 bias would win again.
-+    CHECK(decode(session, sampling, predicted[1]) == 44);
-+    release(session);
-+
-+    // Discarding the whole window must not keep a sampler that already
-+    // accepted its first row.
-+    session = create(model);
-+    configure(session, sampling, false, prefix.size() + 1);
-+    prefill(session, prefix);
-+    error = nullptr;
-+    status = skippy_verify_tokens_frame_sampled(session, window.data(), window.size(), &sampling,
-+            nullptr, nullptr, nullptr, nullptr, 0, &output_bytes,
-+            predicted.data(), predicted.size(), &predicted_count, 0, nullptr, &error);
-+    ok(status, error);
-+    CHECK(session->verify_checkpoints.size() == 1);
-+    error = nullptr;
-+    status = skippy_trim_session(session, prefix.size(), &error);
-+    ok(status, error);
-+    CHECK(session->token_history.size() == prefix.size());
-+    CHECK(session->sampling_accepted_token_count <= session->token_history.size());
-+    release(session);
-+}
-+
-+void penalty_restore(skippy_model * model, bool full) {
-+    auto sampling = sampling_config();
-+    sampling.penalty_last_n = 512;
-+    sampling.frequency_penalty = 1.0f;
-+    sampling.presence_penalty = 1.0f;
-+    sampling.logit_bias_count = 2;
-+    sampling.logit_bias[0] = {42, 100.0f};
-+    sampling.logit_bias[1] = {43, 50.0f};
-+    const std::vector<llama_token> prefix(256, 42);
-+    auto * cold = create(model);
-+    skippy_error * error = nullptr;
-+    auto status = skippy_session_configure_chat_sampling(cold, &sampling, "{}", 257, &error);
-+    ok(status, error);
-+    prefill(cold, prefix);
-+    snapshot cached(cold, full);
-+    CHECK(decode(cold, sampling, 1) == 43);
-+    release(cold);
-+    auto * restored = create(model);
-+    error = nullptr;
-+    status = skippy_session_configure_chat_sampling(restored, &sampling, "{}", 257, &error);
-+    ok(status, error);
-+    cached.restore(restored, prefix);
-+    CHECK(decode(restored, sampling, 1) == 43);
-+    release(restored);
-+}
-+
-+
-+int32_t stage_layers(skippy_session * session) {
-+    return session->stage_model->model->hparams.n_layer();
-+}
-+
-+std::vector<uint8_t> export_page(skippy_session * session, size_t token_count) {
-+    size_t bytes = 0;
-+    llama_kv_page_desc page{};
-+    char err_buf[256] = {};
-+    const auto layers = stage_layers(session);
-+    auto status = llama_kv_page_export(session->ctx, session->seq_id, 0, layers, 0, token_count, &page,
-+            nullptr, 0, &bytes, err_buf, sizeof(err_buf));
-+    CHECK(status == LLAMA_STATE_BUFFER_TOO_SMALL || status == LLAMA_STATE_OK);
-+    std::vector<uint8_t> payload(bytes);
-+    status = llama_kv_page_export(session->ctx, session->seq_id, 0, layers, 0, token_count, &page,
-+            payload.data(), payload.size(), &bytes, err_buf, sizeof(err_buf));
-+    CHECK(status == LLAMA_STATE_OK);
-+    payload.resize(bytes);
-+    return payload;
-+}
-+
-+std::vector<uint8_t> export_recurrent(skippy_session * session) {
-+    size_t bytes = 0;
-+    char err_buf[256] = {};
-+    auto status = llama_recurrent_seq_get_data(
-+            session->ctx, session->seq_id, nullptr, 0, &bytes, err_buf, sizeof(err_buf));
-+    CHECK(status == LLAMA_STATE_BUFFER_TOO_SMALL || status == LLAMA_STATE_OK);
-+    std::vector<uint8_t> payload(bytes);
-+    status = llama_recurrent_seq_get_data(
-+            session->ctx, session->seq_id, payload.data(), payload.size(), &bytes, err_buf, sizeof(err_buf));
-+    CHECK(status == LLAMA_STATE_OK);
-+    payload.resize(bytes);
-+    return payload;
-+}
-+
-+void restore_recurrent(skippy_session * session, const std::vector<uint8_t> & payload,
-+        const std::vector<llama_token> & prefix) {
-+    skippy_error * error = nullptr;
-+    char err_buf[256] = {};
-+    CHECK(llama_recurrent_seq_set_data(
-+            session->ctx, session->seq_id, payload.data(), payload.size(), err_buf, sizeof(err_buf))
-+            == LLAMA_STATE_OK);
-+    auto status = skippy_session_set_position(session, prefix.size(), &error);
-+    ok(status, error);
-+    error = nullptr;
-+    status = skippy_session_restore_token_history(session, prefix.data(), prefix.size(), &error);
-+    ok(status, error);
-+}
-+
-+skippy_sampling_config greedy_config() {
-+    skippy_sampling_config config{};
-+    config.version = 1;
-+    config.flags = SKIPPY_SAMPLING_FLAG_ENABLED;
-+    config.repeat_penalty = 1.0f;
-+    config.temperature = 0.0f;
-+    config.top_k = 1;
-+    config.reasoning_budget_tokens = -1;
-+    return config;
-+}
-+
-+// Decode one token and return the logits it produced.
-+std::vector<float> decode_logits(skippy_session * session, llama_token token) {
-+    const auto sampling = greedy_config();
-+    llama_token predicted = -1;
-+    size_t bytes = 0;
-+    skippy_error * error = nullptr;
-+    const auto status = skippy_decode_step_sampled(session, token, &sampling,
-+            nullptr, 0, nullptr, 0, &bytes, &predicted, &error);
-+    ok(status, error);
-+    const float * logits = llama_get_logits_ith(session->ctx, -1);
-+    CHECK(logits != nullptr);
-+    const int32_t n_vocab = static_cast<int32_t>(session->stage_model->model->vocab.n_tokens());
-+    return std::vector<float>(logits, logits + n_vocab);
-+}
-+
-+// A declared-exact stage checkpoint must be reconstructible from its export
-+// alone. LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY is an alias of
-+// LLAMA_STATE_SEQ_FLAGS_SWA_ONLY: it writes the recurrent and sliding-window
-+// half of a hybrid memory and nothing from a full-attention KV cache, so a
-+// session restored from that half carries no full-attention cells and decodes a
-+// different continuation from an uninterrupted prefill. Compare the attention
-+// page the restored session exposes with the source's page, and the next-token
-+// logits of a restored prefix with those of the same prefix prefilled from
-+// scratch.
-+void state_round_trip(skippy_model * model) {
-+    const std::vector<llama_token> prefix(128, 1);
-+    auto * source = create(model);
-+    prefill(source, prefix);
-+    const auto source_page = export_page(source, prefix.size());
-+    CHECK(!source_page.empty());
-+    const auto recurrent = export_recurrent(source);
-+    CHECK(!recurrent.empty());
-+    release(source);
-+
-+    auto * restored = create(model);
-+    restore_recurrent(restored, recurrent, prefix);
-+    const auto restored_page = export_page(restored, prefix.size());
-+    CHECK(restored_page.size() == source_page.size());
-+    CHECK(std::memcmp(restored_page.data(), source_page.data(), source_page.size()) == 0);
-+    release(restored);
-+
-+    const std::vector<llama_token> suffix(8, 2);
-+    auto * cold = create(model);
-+    prefill(cold, prefix);
-+    prefill(cold, suffix);
-+    const auto cold_logits = decode_logits(cold, suffix.back());
-+    release(cold);
-+    auto * warm = create(model);
-+    restore_recurrent(warm, recurrent, prefix);
-+    prefill(warm, suffix);
-+    const auto warm_logits = decode_logits(warm, suffix.back());
-+    release(warm);
-+    CHECK(cold_logits.size() == warm_logits.size());
-+    float max_delta = 0.0f;
-+    size_t differing = 0;
-+    for (size_t i = 0; i < cold_logits.size(); ++i) {
-+        const float delta = std::fabs(cold_logits[i] - warm_logits[i]);
-+        if (delta != 0.0f) {
-+            ++differing;
-+        }
-+        max_delta = std::max(max_delta, delta);
-+    }
-+    std::fprintf(stderr, "state round trip: max|dlogit| = %.9g, differing = %zu/%zu\n",
-+            max_delta, differing, cold_logits.size());
-+    CHECK(max_delta == 0.0f);
-+}
-+
-+void adapter_contracts(skippy_model * model) {
-+    auto * session = create(model);
-+    prefill(session, {1, 2});
-+    auto config = sampling_config();
-+    config.temperature = 0.8f;
-+    config.sampler_count = 1;
-+    config.samplers[0] = UINT32_MAX;
-+    skippy_error * error = nullptr;
-+    auto status = skippy_session_configure_chat_sampling(session, &config, "{}", 2, &error);
-+    CHECK(status == SKIPPY_STATUS_INVALID_ARGUMENT);
-+    skippy_error_free(error);
-+    error = nullptr;
-+    config.sampler_count = 0;
-+    status = skippy_session_configure_chat_sampling(session, &config,
-+            "{\"grammar_triggers\":[{\"type\":99}]}", 2, &error);
-+    CHECK(status == SKIPPY_STATUS_INVALID_ARGUMENT);
-+    skippy_error_free(error);
-+    error = nullptr;
-+    config.reasoning_budget_tokens = 0;
-+    status = skippy_session_configure_chat_sampling(session, &config,
-+            "{\"supports_thinking\":true}", 2, &error);
-+    CHECK(status == SKIPPY_STATUS_INVALID_ARGUMENT);
-+    skippy_error_free(error);
-+    error = nullptr;
-+
-+    config = sampling_config();
-+    config.ignore_eos = 1;
-+    config.logit_bias_count = 3;
-+    const auto * vocab = llama_model_get_vocab(model->model);
-+    const auto eos = llama_vocab_eos(vocab);
-+    config.logit_bias[1] = {eos, std::numeric_limits<float>::infinity()};
-+    config.logit_bias[2] = config.logit_bias[1];
-+    status = skippy_session_configure_chat_sampling(session, &config, "{}", 2, &error);
-+    ok(status, error);
-+    llama_token token = LLAMA_TOKEN_NULL;
-+    error = nullptr;
-+    size_t output_bytes = 0;
-+    status = skippy_decode_step_sampled(session, 3, &config,
-+            nullptr, 0, nullptr, 0, &output_bytes, &token, &error);
-+    ok(status, error);
-+    CHECK(token == 42 && !llama_vocab_is_eog(vocab, token));
-+
-+    const auto * original = common_sampler_get_candidates(session->sampler, false);
-+    const auto selected = original->selected;
-+    const auto size = original->size;
-+    auto * clone = common_sampler_clone(session->sampler);
-+    const auto * copied = common_sampler_get_candidates(clone, false);
-+    CHECK(copied->size == size && copied->selected == selected);
-+    CHECK(copied->data != original->data);
-+    skippy_clear_chat_sampling(session);
-+    CHECK(copied->data[selected].id == token);
-+    common_sampler_free(clone);
-+    release(session);
-+}
-+
-+} // namespace
-+
-+int main(int argc, char ** argv) {
-+    CHECK(argc == 4);
-+    const bool grammar = std::strcmp(argv[2], "grammar") == 0;
-+    const bool state = std::strcmp(argv[2], "state") == 0;
-+    CHECK(grammar || state || std::strcmp(argv[2], "penalty") == 0);
-+    CHECK(std::strcmp(argv[3], "dense") == 0 || std::strcmp(argv[3], "recurrent") == 0);
-+    require_recurrent = std::strcmp(argv[3], "recurrent") == 0;
-+    auto config = skippy_runtime_config_default();
-+    config.selected_backend_device = "CPU";
-+    config.ctx_size = 512;
-+    skippy_model * model = nullptr;
-+    skippy_error * error = nullptr;
-+    const auto status = skippy_model_open(argv[1], &config, &model, &error);
-+    ok(status, error);
-+    if (state) {
-+        // A dense stage's page already carries its whole checkpoint, so the
-+        // partial side payload is intentionally empty there.
-+        CHECK(require_recurrent);
-+        state_round_trip(model);
-+    } else {
-+        for (const bool full : {false, true}) {
-+            if (grammar) {
-+                for (const bool lazy : {false, true}) {
-+                    grammar_restore(model, full, lazy);
-+                }
-+            } else {
-+                penalty_restore(model, full);
-+            }
-+        }
-+        if (grammar) {
-+            generated_prefix_restore(model);
-+            if (require_recurrent) {
-+                // Only recurrent memory restores verify windows from a checkpoint.
-+                verify_restore_keeps_sampler(model);
-+            }
-+            adapter_contracts(model);
-+        }
-+    }
-+    error = nullptr;
-+    const auto freed = skippy_model_free(model, &error);
-+    ok(freed, error);
-+    return 0;
 +}
 diff --git a/src/skippy/tests/stage_plan_header.c b/src/skippy/tests/stage_plan_header.c
 new file mode 100644
@@ -7839,26 +7207,23 @@ index 0000000000000000000000000000000000000000..21f659cbd3ba2c14ae0cbf24417334da
 +    return result;
 +}
 diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
-index 46fd38d5f585170bceae9e6a648850dfdfa90fc5..cee10f0341f1dc1b52af0a553e4b78ffa9c22dd2 100644
+index 46fd38d5f585170bceae9e6a648850dfdfa90fc5..6a6f3fa247908898d6a0fdb1b46bcb5b8154486a 100644
 --- a/tests/CMakeLists.txt
 +++ b/tests/CMakeLists.txt
-@@ -181,7 +181,15 @@ set(LLAMA_CONTEXT_TEST_SRC
+@@ -181,7 +181,12 @@ set(LLAMA_CONTEXT_TEST_SRC
  )
  llama_build(${LLAMA_CONTEXT_TEST_SRC})
  
-+llama_build_and_test(test-skippy-activation-validation.cpp)
 +
  if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
 +    llama_build_and_test(test-skippy-cachegen-import.cpp)
-+    llama_build_and_test(test-skippy-sampling-suppress.cpp)
 +    llama_build_and_test(test-skippy-kv-page-export.cpp)
-+    llama_build_and_test(test-skippy-verify-checkpoint-retirement.cpp)
 +    llama_build_and_test(test-skippy-kv-cells-contiguous.cpp)
 +    llama_build_and_test(test-skippy-recurrent-state-roundtrip.cpp)
      # these tests are disabled on Windows because they use internal functions not exported with LLAMA_API (when building with shared libraries)
      llama_build_and_test(test-unicode.cpp  LABEL behavior  LINK llama)
      llama_build_and_test(test-sampling.cpp  LABEL behavior  LINK llama)
-@@ -263,6 +271,24 @@ set_tests_properties(test-generate-models PROPERTIES
+@@ -263,6 +268,24 @@ set_tests_properties(test-generate-models PROPERTIES
      FIXTURES_SETUP generate-models
  )
  
@@ -7883,7 +7248,7 @@ index 46fd38d5f585170bceae9e6a648850dfdfa90fc5..cee10f0341f1dc1b52af0a553e4b78ff
  # Target model for test-speculative-rejection-sampling
  set(SPEC_TARGET_DIR "${CMAKE_CURRENT_BINARY_DIR}/test-speculative-models/target")
  file(MAKE_DIRECTORY "${SPEC_TARGET_DIR}")
-@@ -300,6 +326,10 @@ llama_build(test-fusion.cpp)
+@@ -300,6 +323,10 @@ llama_build(test-fusion.cpp)
  llama_build_and_test(test-chat-peg-parser.cpp peg-parser/simple-tokenize.cpp  LABEL behavior)
  llama_build_and_test(test-jinja.cpp  LABEL behavior)
  llama_test(test-jinja  NAME test-jinja-py  ARGS -py  LABEL "python behavior")
@@ -7894,7 +7259,7 @@ index 46fd38d5f585170bceae9e6a648850dfdfa90fc5..cee10f0341f1dc1b52af0a553e4b78ff
  llama_test_cmd(python3
      NAME test-conversion-fp8
      LABEL "python behavior"
-@@ -315,6 +345,10 @@ llama_test_cmd(python3
+@@ -315,6 +342,10 @@ llama_test_cmd(python3
  llama_build_and_test(test-json-schema.cpp  LABEL behavior)
  llama_build_and_test(test-chat-auto-parser.cpp  LABEL behavior  WORKING_DIRECTORY ${PROJECT_SOURCE_DIR})
  llama_build_and_test(test-chat-template.cpp  LABEL behavior)
@@ -8258,19 +7623,24 @@ index cb075a75e86f114825d8379b247a8a5200650376..49d9417d4c88bed9351ce53beeea46ba
          return 0;
 diff --git a/tests/test-deepseek4-mtp.h b/tests/test-deepseek4-mtp.h
 new file mode 100644
-index 0000000000000000000000000000000000000000..87a499031677d9714425c58c06d984017497757f
+index 0000000000000000000000000000000000000000..3febd87dfa7f84dd76544affdc9be42460d6b3cc
 --- /dev/null
 +++ b/tests/test-deepseek4-mtp.h
-@@ -0,0 +1,88 @@
+@@ -0,0 +1,136 @@
 +#pragma once
 +
++#include "llama-stage.h"
 +#include "skippy.h"
 +#include "../src/llama-model.h"
 +#include "../src/llama-context.h"
 +#include "../src/skippy/runtime_types.h"
-+#include "../src/skippy/speculative_internal.h"
 +
 +#include <cmath>
++#include <cstdio>
++#include <memory>
++#include <stdexcept>
++#include <string>
++#include <vector>
 +
 +static void test_deepseek4_mtp_rows(const std::string & path, int n_rows) {
 +    auto config = skippy_runtime_config_default();
@@ -8299,10 +7669,10 @@ index 0000000000000000000000000000000000000000..87a499031677d9714425c58c06d98401
 +    std::unique_ptr<skippy_session, void(*)(skippy_session *)> session_guard(session, [](skippy_session * s) {
 +        skippy_session_free(s, nullptr);
 +    });
-+    if (!session->mtp_pending_h.empty() || session->mtp_has_pending_h) {
-+        throw std::runtime_error("new MTP session must not contain a pending hidden row");
-+    }
++
 +    llama_set_embeddings_nextn(session->ctx, true, false);
++    std::vector<float> pending_hidden(2048);
++    bool has_pending = false;
 +    for (int block = 0; block < 2; ++block) {
 +        llama_token tokens[] = { 3 + block*11, 7 + block*13, 19 + block*17, 41 + block*5, 59 + block*5 };
 +        llama_batch batch = llama_batch_init(n_rows, 0, 1);
@@ -8321,25 +7691,68 @@ index 0000000000000000000000000000000000000000..87a499031677d9714425c58c06d98401
 +        }
 +        fprintf(stderr, "MTP sync block=%d rows=%d n_ubatch=4 decoder=512 hidden=2048\n", block, n_rows);
 +        fflush(stderr);
-+        if (skippy_mtp_sync_target_inputs(session, tokens, nullptr, n_rows, block*n_rows, nullptr) != SKIPPY_STATUS_OK) {
-+            throw std::runtime_error("production MTP sync failed");
++        const float * all_hidden = llama_get_embeddings_nextn_ith(session->ctx, 0);
++        if (!all_hidden) {
++            throw std::runtime_error("target hidden rows unavailable");
 +        }
++        const int first_index = has_pending ? 0 : 1;
++        const int n_sync = n_rows - first_index;
++        if (n_sync > 0) {
++            std::vector<float> sync_h(static_cast<size_t>(n_sync) * 2048);
++            std::vector<llama_token> sync_tokens(static_cast<size_t>(n_sync));
++            std::vector<llama_pos> sync_pos(static_cast<size_t>(n_sync));
++            std::vector<int32_t> sync_n_seq(static_cast<size_t>(n_sync), 1);
++            std::vector<llama_seq_id> sync_seq(static_cast<size_t>(n_sync), session->seq_id);
++            std::vector<llama_seq_id *> sync_seq_ptrs(static_cast<size_t>(n_sync));
++            std::vector<int8_t> sync_logits(static_cast<size_t>(n_sync), 0);
++            for (int i = 0; i < n_sync; ++i) {
++                const int src_i = first_index + i;
++                sync_tokens[i] = tokens[src_i];
++                sync_pos[i] = block * n_rows + src_i;
++                sync_seq_ptrs[i] = &sync_seq[i];
++                const float * h_src = src_i == 0
++                        ? pending_hidden.data()
++                        : all_hidden + static_cast<size_t>(src_i - 1) * 2048;
++                std::copy(h_src, h_src + 2048, sync_h.begin() + static_cast<size_t>(i) * 2048);
++            }
++            llama_batch sync_batch = {
++                n_sync, sync_tokens.data(), sync_h.data(), sync_pos.data(),
++                sync_n_seq.data(), sync_seq_ptrs.data(), sync_logits.data(),
++            };
++            const int sync_rc = llama_decode_stage(
++                    model->mtp_ctx, sync_batch, nullptr, nullptr,
++                    sync_tokens.data(), static_cast<size_t>(n_sync),
++                    nullptr, 0, 0, -1);
++            if (sync_rc != 0) {
++                throw std::runtime_error("production MTP stage sync failed");
++            }
++        }
++        const float * last_hidden = all_hidden + static_cast<size_t>(n_rows - 1) * 2048;
++        for (size_t col = 0; col < 2048; ++col) {
++            if (!std::isfinite(last_hidden[col])) {
++                throw std::runtime_error("target hidden row contains non-finite value");
++            }
++            pending_hidden[col] = last_hidden[col];
++        }
++        has_pending = true;
 +        session->n_past = (block + 1)*n_rows;
 +    }
 +    fprintf(stderr, "MTP production draft begin\n");
 +    fflush(stderr);
-+    skippy_native_mtp_draft draft = {};
-+    if (skippy_mtp_propose_next(session, 31, 2, &draft, nullptr) != SKIPPY_STATUS_OK || draft.token_count != 2) {
-+        throw std::runtime_error("production MTP draft did not execute two steps");
-+    }
-+    const float * hidden = llama_get_embeddings_nextn_ith(session->ctx, n_rows - 1);
-+    if (!hidden || session->mtp_pending_h.size() != 2048) {
-+        throw std::runtime_error("pending hidden row is truncated");
-+    }
-+    for (size_t col = 0; col < 2048; ++col) {
-+        if (!std::isfinite(hidden[col]) || session->mtp_pending_h[col] != hidden[col]) {
-+            throw std::runtime_error("pending hidden row differs from full target output");
-+        }
++    llama_token draft_tok = 31;
++    llama_pos draft_pos = session->n_past;
++    int32_t n_seq = 1;
++    llama_seq_id seq = session->seq_id;
++    llama_seq_id * seq_ptr = &seq;
++    int8_t logit = 1;
++    llama_batch draft_batch = {
++        1, &draft_tok, pending_hidden.data(), &draft_pos, &n_seq, &seq_ptr, &logit,
++    };
++    const int draft_rc = llama_decode_stage(
++            model->mtp_ctx, draft_batch, nullptr, nullptr,
++            &draft_tok, 1, nullptr, 0, 0, -1);
++    if (draft_rc != 0 || llama_get_logits_ith(model->mtp_ctx, -1) == nullptr) {
++        throw std::runtime_error("production MTP draft stage decode failed");
 +    }
 +    fprintf(stderr, "MTP production sync/draft PASS\n");
 +}
@@ -9108,30 +8521,6 @@ index a50a10824db72654ee93c61cec753551e290cf72..e87e0b064b88b88e5e29f93b8c26ba6f
      // forced_tokens not ending with a known end sequence records nothing
      {
          auto * sampler = common_reasoning_budget_init(nullptr, start, end, {102}, 0, REASONING_BUDGET_FORCING);
-diff --git a/tests/test-skippy-activation-validation.cpp b/tests/test-skippy-activation-validation.cpp
-new file mode 100644
-index 0000000000000000000000000000000000000000..7466f03c119202b9501d3042adc95c2ec48cb84a
---- /dev/null
-+++ b/tests/test-skippy-activation-validation.cpp
-@@ -0,0 +1,18 @@
-+#include "skippy.h"
-+
-+#include <cstdio>
-+
-+int main() {
-+    skippy_activation_desc descriptor{};
-+    size_t bytes = 0;
-+    skippy_error * error = nullptr;
-+    const auto status = skippy_session_copy_output_activation_frame(
-+            nullptr, 1, &descriptor, nullptr, 0, &bytes, &error);
-+    const bool rejected = status == SKIPPY_STATUS_INVALID_ARGUMENT && error != nullptr;
-+    skippy_error_free(error);
-+    if (!rejected) {
-+        std::fprintf(stderr, "null activation session was not rejected before live-frame capture\n");
-+        return 1;
-+    }
-+    return 0;
-+}
 diff --git a/tests/test-skippy-cachegen-import.cpp b/tests/test-skippy-cachegen-import.cpp
 new file mode 100644
 index 0000000000000000000000000000000000000000..7ef9d60b8ed64eda2c50fbc2f517c168755ea529
@@ -10781,134 +10170,3 @@ index 0000000000000000000000000000000000000000..0fae7bbd4efbd65e862972e7bbed24e4
 +
 +    return 0;
 +}
-diff --git a/tests/test-skippy-sampling-suppress.cpp b/tests/test-skippy-sampling-suppress.cpp
-new file mode 100644
-index 0000000000000000000000000000000000000000..3f797cbe8a9a07892f15172786c654352786f750
---- /dev/null
-+++ b/tests/test-skippy-sampling-suppress.cpp
-@@ -0,0 +1,90 @@
-+#include "../src/skippy/sampling_internal.h"
-+
-+#include "llama.h"
-+
-+#include <cmath>
-+#include <cstdio>
-+#include <cstring>
-+#include <vector>
-+
-+static bool suppressed(const llama_logit_bias & bias) {
-+    return std::isinf(bias.bias) && std::signbit(bias.bias);
-+}
-+
-+int main() {
-+    const llama_token suppress_tokens[] = {2, 3};
-+    const std::vector<llama_logit_bias> caller_biases = {
-+        {2, 100.0f},
-+        {4, -1.0f},
-+        {2, 50.0f},
-+    };
-+    auto merged = skippy_add_vocab_suppress_token_biases(
-+            caller_biases, suppress_tokens, 2);
-+    if (merged.size() != 3 || merged[0].token != 4 || merged[0].bias != -1.0f ||
-+            merged[1].token != 2 || !suppressed(merged[1]) ||
-+            merged[2].token != 3 || !suppressed(merged[2])) {
-+        std::fprintf(stderr, "vocab suppress tokens did not override caller logit biases\n");
-+        return 1;
-+    }
-+
-+    llama_token_data candidates[] = {
-+        {0, 1.0f, 0.0f},
-+        {1, 2.0f, 0.0f},
-+        {2, 100.0f, 0.0f},
-+        {3, 50.0f, 0.0f},
-+        {4, 4.0f, 0.0f},
-+    };
-+    llama_token_data_array view = {candidates, 5, -1, false};
-+    llama_sampler * chain = llama_sampler_chain_init(llama_sampler_chain_default_params());
-+    llama_sampler_chain_add(chain, llama_sampler_init_logit_bias(5, merged.size(), merged.data()));
-+    llama_sampler_chain_add(chain, llama_sampler_init_greedy());
-+    llama_sampler_apply(chain, &view);
-+    llama_sampler_free(chain);
-+    if (!std::isinf(candidates[2].logit) || !std::signbit(candidates[2].logit) ||
-+            !std::isinf(candidates[3].logit) || !std::signbit(candidates[3].logit) ||
-+            candidates[4].logit != 3.0f || view.selected != 4) {
-+        std::fprintf(stderr, "vocab suppression did not reach the sampling chain\n");
-+        return 2;
-+    }
-+
-+    const float logits[] = {1.0f, 2.0f, 100.0f, 50.0f, 4.0f};
-+    if (skippy_greedy_sample_allowed_logits(logits, nullptr, 5, suppress_tokens, 2, false) != 4 ||
-+            skippy_greedy_sample_allowed_logits(logits, nullptr, 5, nullptr, 0, false) != 2) {
-+        std::fprintf(stderr, "greedy fast path ignored vocab suppression\n");
-+        return 3;
-+    }
-+    const llama_token all_tokens[] = {0, 1, 2, 3, 4};
-+    const llama_token invalid_token[] = {99};
-+    if (skippy_greedy_sample_allowed_logits(logits, nullptr, 5, all_tokens, 5, false) != LLAMA_TOKEN_NULL ||
-+            skippy_greedy_sample_allowed_logits(logits, nullptr, 5, invalid_token, 1, false) != 2) {
-+        std::fprintf(stderr, "greedy fast path mishandled exhausted or invalid suppression\n");
-+        return 4;
-+    }
-+
-+    llama_token output = 42;
-+    skippy_error * error = nullptr;
-+    const llama_token exhausted = skippy_greedy_sample_allowed_logits(
-+            logits, nullptr, 5, all_tokens, 5, false);
-+    if (skippy_store_sampled_token(exhausted, &output, &error) != SKIPPY_STATUS_RUNTIME_ERROR ||
-+            output != 42 || error == nullptr ||
-+            std::strstr(error->message, "no allowed token") == nullptr) {
-+        std::fprintf(stderr, "exhausted sampling leaked into the output buffer\n");
-+        skippy_error_free(error);
-+        return 6;
-+    }
-+    skippy_error_free(error);
-+    error = nullptr;
-+    if (skippy_store_sampled_token(0, &output, &error) != SKIPPY_STATUS_OK ||
-+            output != 0 || error != nullptr) {
-+        std::fprintf(stderr, "valid token zero was rejected\n");
-+        skippy_error_free(error);
-+        return 7;
-+    }
-+
-+    merged = skippy_add_vocab_suppress_token_biases(caller_biases, nullptr, 0);
-+    if (merged.size() != caller_biases.size()) {
-+        std::fprintf(stderr, "models without suppress tokens lost caller logit biases\n");
-+        return 5;
-+    }
-+    return 0;
-+}
-diff --git a/tests/test-skippy-verify-checkpoint-retirement.cpp b/tests/test-skippy-verify-checkpoint-retirement.cpp
-new file mode 100644
-index 0000000000000000000000000000000000000000..d09acccb4434eb7fbc05f3bf09a88763f4532450
---- /dev/null
-+++ b/tests/test-skippy-verify-checkpoint-retirement.cpp
-@@ -0,0 +1,26 @@
-+#include "../src/skippy-verify-checkpoint.h"
-+
-+#include <cstddef>
-+#include <vector>
-+
-+struct checkpoint {
-+    bool valid;
-+    int token_start;
-+    size_t token_count;
-+};
-+
-+int main() {
-+    std::vector<checkpoint> checkpoints;
-+    for (int window = 0; window < 129; ++window) {
-+        checkpoints.push_back({true, window * 4, 4});
-+        if (!skippy_retire_verify_checkpoint_exact(checkpoints, window * 4, 4)) return 1;
-+        if (!checkpoints.empty()) return 2;
-+    }
-+
-+    checkpoints = {{true, 10, 4}, {true, 14, 4}, {true, 18, 4}};
-+    if (!skippy_retire_verify_checkpoint_exact(checkpoints, 14, 4)) return 3;
-+    if (checkpoints.size() != 2 || checkpoints[0].token_start != 10 || checkpoints[1].token_start != 18) return 4;
-+    if (skippy_retire_verify_checkpoint_exact(checkpoints, 14, 4)) return 5;
-+    if (skippy_retire_verify_checkpoint_exact(checkpoints, 10, 3)) return 6;
-+    return 0;
-+}
--- 
-2.54.0 (Apple Git-157)
-

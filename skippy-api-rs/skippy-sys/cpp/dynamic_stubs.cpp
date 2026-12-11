@@ -28,13 +28,13 @@
 #include "laya/laya.h"
 #include "llama-receipt.h"
 #include "llama-stage-plan.h"
+#include "llama-stage.h"
 #include "llama-state.h"
 #include "llama.h"
 
+#include "skippy/activation.h"
 #include "skippy/common.h"
-#include "skippy/execution.h"
 #include "skippy/runtime.h"
-#include "skippy/state.h"
 
 #ifdef SKIPPY_HAS_WHISPER
 #include "whisper.h"
@@ -428,43 +428,28 @@ namespace {
       (ctx, on_state, user_data, out_recurrent, err_buf, err_cap))                                 \
     /* skippy/common.h */                                                                          \
     X(skippy_error_free, void, (struct skippy_error * error), (error))                             \
-    /* skippy/execution.h */                                                                       \
-    X(skippy_iteration_batch_sampled, enum skippy_status,                                          \
-      (const struct skippy_iteration_request* requests, size_t request_count,                      \
-       struct skippy_activation_desc* output_descs, void* const* output_payloads,                  \
-       const size_t* output_payload_capacities, size_t* out_output_payload_bytes,                  \
-       size_t* out_sampled_request_indexes, llama_token* out_predicted_tokens,                     \
-       size_t sampled_output_capacity, size_t* out_sampled_output_count,                           \
-       struct skippy_error** out_error),                                                           \
-      (requests, request_count, output_descs, output_payloads, output_payload_capacities,          \
-       out_output_payload_bytes, out_sampled_request_indexes, out_predicted_tokens,                \
-       sampled_output_capacity, out_sampled_output_count, out_error))                              \
-    X(skippy_prefill_chunk_frame, enum skippy_status,                                              \
-      (struct skippy_session * session, const llama_token* token_ids, size_t token_count,          \
-       const struct skippy_activation_desc* input_desc, const void* input_payload,                 \
-       struct skippy_activation_desc* output_desc, void* output_payload,                           \
-       size_t output_payload_capacity, size_t* out_output_payload_bytes,                           \
-       struct skippy_error** out_error),                                                           \
-      (session, token_ids, token_count, input_desc, input_payload, output_desc, output_payload,    \
-       output_payload_capacity, out_output_payload_bytes, out_error))                              \
-    X(skippy_verify_tokens, enum skippy_status,                                                    \
-      (struct skippy_session * session, const llama_token* token_ids, size_t token_count,          \
-       llama_token* output_tokens, size_t output_token_capacity, size_t* out_token_count,          \
-       struct skippy_error** out_error),                                                           \
-      (session, token_ids, token_count, output_tokens, output_token_capacity, out_token_count,     \
-       out_error))                                                                                 \
-    X(skippy_verify_tokens_frame_sampled, enum skippy_status,                                      \
-      (struct skippy_session * session, const llama_token* token_ids, size_t token_count,          \
-       const struct skippy_sampling_config* sampling,                                              \
-       const struct skippy_activation_desc* input_desc, const void* input_payload,                 \
-       struct skippy_activation_desc* output_desc, void* output_payload,                           \
-       size_t output_payload_capacity, size_t* out_output_payload_bytes,                           \
-       llama_token* output_tokens, size_t output_token_capacity, size_t* out_token_count,          \
-       size_t max_draft_tokens, struct skippy_native_mtp_draft* out_mtp_draft,                     \
-       struct skippy_error** out_error),                                                           \
-      (session, token_ids, token_count, sampling, input_desc, input_payload, output_desc,          \
-       output_payload, output_payload_capacity, out_output_payload_bytes, output_tokens,           \
-       output_token_capacity, out_token_count, max_draft_tokens, out_mtp_draft, out_error))        \
+    /* llama-stage.h */                                                                            \
+    X(llama_context_activation_export_at, bool,                                                    \
+      (const struct llama_context* ctx, size_t index, struct llama_activation_part_desc* out_part, \
+       const struct ggml_tensor** out_tensor),                                                     \
+      (ctx, index, out_part, out_tensor))                                                          \
+    X(llama_context_activation_export_count, size_t, (const struct llama_context* ctx), (ctx))     \
+    X(llama_context_mtp_context, struct llama_context*, (const struct llama_context* ctx), (ctx))  \
+    X(llama_context_set_external_mtp_capture, void, (struct llama_context * ctx, bool enable),     \
+      (ctx, enable))                                                                               \
+    X(llama_context_set_mtp_context, void,                                                         \
+      (struct llama_context * ctx, struct llama_context * mtp_ctx), (ctx, mtp_ctx))                \
+    X(llama_context_take_external_mtp_embeddings, bool,                                            \
+      (struct llama_context * ctx, const float** out_data, size_t* out_floats),                    \
+      (ctx, out_data, out_floats))                                                                 \
+    X(llama_decode_stage, int32_t,                                                                 \
+      (struct llama_context * ctx, struct llama_batch batch,                                       \
+       const struct llama_activation_frame_desc* input_frame, const void* input_payload,           \
+       const llama_token* mtp_tokens, size_t n_mtp_tokens, const float* mtp_embeddings,            \
+       uint32_t mtp_n_embd, llama_pos mtp_pos_start, int32_t glm_dsa_phase_hint),                  \
+      (ctx, batch, input_frame, input_payload, mtp_tokens, n_mtp_tokens, mtp_embeddings,           \
+       mtp_n_embd, mtp_pos_start, glm_dsa_phase_hint))                                             \
+    X(llama_model_n_pos_per_embd, int32_t, (const struct llama_model* model), (model))             \
     /* skippy/runtime.h */                                                                         \
     X(skippy_model_free, enum skippy_status,                                                       \
       (struct skippy_model * model, struct skippy_error * *out_error), (model, out_error))         \
@@ -475,6 +460,9 @@ namespace {
       (const char* path, const struct skippy_runtime_config* config,                               \
        struct skippy_model** out_model, struct skippy_error** out_error),                          \
       (path, config, out_model, out_error))                                                        \
+    X(skippy_model_output_activation_boundary, bool,                                               \
+      (const struct skippy_model* model, struct skippy_activation_boundary_desc* out_desc),        \
+      (model, out_desc))                                                                           \
     X(skippy_runtime_config_default, struct skippy_runtime_config, (void), ())                     \
     X(skippy_session_create, enum skippy_status,                                                   \
       (struct skippy_model * model, struct skippy_session * *out_session,                          \
@@ -569,6 +557,7 @@ namespace {
     X(llama_kv_pool_cells, uint32_t, (const struct llama_context* ctx), (ctx))                     \
     X(llama_memory_has_attention, bool, (const struct llama_context* ctx), (ctx))                  \
     X(llama_memory_has_recurrent, bool, (const struct llama_context* ctx), (ctx))                  \
+    X(llama_memory_needs_verify_checkpoint, bool, (const struct llama_context* ctx), (ctx))        \
     X(llama_memory_used_attention_cells, bool,                                                     \
       (const struct llama_context* ctx, uint64_t* out_cells), (ctx, out_cells))                    \
     X(llama_recurrent_one_cell_size, size_t, (const struct llama_context* ctx), (ctx))             \
@@ -583,6 +572,12 @@ namespace {
       (struct llama_context * ctx, llama_seq_id seq_id, void* output, size_t output_capacity,      \
        size_t* out_bytes, char* err_buf, size_t err_cap),                                          \
       (ctx, seq_id, output, output_capacity, out_bytes, err_buf, err_cap))                         \
+    X(llama_recurrent_seq_get_rolled_back_data, enum llama_state_status,                           \
+      (struct llama_context * ctx, llama_seq_id seq_id, uint32_t rollback_tokens,                  \
+       llama_pos snapshot_pos, void* output, size_t output_capacity, size_t* out_bytes,            \
+       char* err_buf, size_t err_cap),                                                             \
+      (ctx, seq_id, rollback_tokens, snapshot_pos, output, output_capacity, out_bytes, err_buf,    \
+       err_cap))                                                                                   \
     X(llama_recurrent_seq_get_size, size_t, (struct llama_context * ctx, llama_seq_id seq_id),     \
       (ctx, seq_id))                                                                               \
     X(llama_recurrent_seq_pos_max, llama_pos,                                                      \
@@ -598,18 +593,7 @@ namespace {
       (struct llama_context * ctx, llama_seq_id seq_id, void* output, size_t output_bytes,         \
        char* err_buf, size_t err_cap),                                                             \
       (ctx, seq_id, output, output_bytes, err_buf, err_cap))                                       \
-    /* skippy/state.h */                                                                           \
-    X(skippy_retire_verify_checkpoint, enum skippy_status,                                         \
-      (struct skippy_session * session, uint64_t token_start, uint64_t token_count,                \
-       struct skippy_error** out_error),                                                           \
-      (session, token_start, token_count, out_error))                                              \
-    X(skippy_session_verify_rollback_counts, enum skippy_status,                                   \
-      (const struct skippy_session* session, uint64_t* out_in_place, uint64_t* out_checkpointed,   \
-       struct skippy_error** out_error),                                                           \
-      (session, out_in_place, out_checkpointed, out_error))                                        \
-    X(skippy_trim_session, enum skippy_status,                                                     \
-      (struct skippy_session * session, uint64_t token_count, struct skippy_error** out_error),    \
-      (session, token_count, out_error))
+    X(llama_verify_window_inplace_capacity, uint32_t, (const struct llama_context* ctx), (ctx))
 
 #ifdef SKIPPY_HAS_WHISPER
 // The speech recognition half of skippy_llama, optional in a bound runtime:

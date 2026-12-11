@@ -23,6 +23,7 @@
 #include "../session_state.h"
 #include "../types.h"
 #include "ggml.h"
+#include "llama-stage.h"
 #include "llama.h"
 
 #include <cstddef>
@@ -196,6 +197,17 @@ propose_next_draft(const MtpTargetHandles& handles, const MtpProposeRequest& req
 [[nodiscard]] std::expected<skippy::MtpDraftProposal, MtpFailure>
 propose_after_row(const MtpTargetHandles& handles, const MtpProposeAfterRowRequest& request,
                   skippy::MtpPrefixState& state, MtpScratch& scratch) noexcept;
+
+/// Returns the non-owning companion MTP sidecar context attached to `target_ctx`, if any.
+[[nodiscard]] llama_context* companion_mtp_context(const llama_context* target_ctx) noexcept;
+
+/// Enables or disables external embedding-input MTP capture during `llama_decode_stage`.
+[[nodiscard]] std::expected<void, MtpFailure> configure_external_mtp_capture(llama_context* ctx,
+                                                                             bool enabled) noexcept;
+
+/// Moves out the latest captured external MTP embeddings from `ctx` (empty if unavailable).
+[[nodiscard]] std::expected<std::vector<float>, MtpFailure>
+take_external_mtp_embeddings(llama_context* ctx) noexcept;
 // NOLINTEND(skippy-no-raw-pointer)
 
 } // namespace skippy::llama

@@ -1,4 +1,4 @@
-From 6347ed148720c54f01b497d6cce9f637408ba2d1 Mon Sep 17 00:00:00 2001
+From 49cb41658413fab197f79118cb5b3ac7d493bb7b Mon Sep 17 00:00:00 2001
 From: James Dumay <james@generalinference.xyz>
 Date: Tue, 13 Oct 2026 22:06:42 +1100
 Subject: [PATCH] feat(models): expose stage-independent graph semantics
@@ -47,7 +47,7 @@ Subject: [PATCH] feat(models): expose stage-independent graph semantics
  40 files changed, 2053 insertions(+), 343 deletions(-)
 
 diff --git a/src/llama-context.cpp b/src/llama-context.cpp
-index bc3311d98e6c48cfb0af72fd55397c9959909c5b..52dfe91c75de4526f662d73b692346d23423fdf0 100644
+index acffdd912cb8d0c795d6ed6cab7c6f07933d4bfa..56c587de7b87e525a23b132d2ae567f3eda59585 100644
 --- a/src/llama-context.cpp
 +++ b/src/llama-context.cpp
 @@ -724,7 +724,7 @@ void llama_context::resolve_fused_ops(
@@ -112,10 +112,10 @@ index bc3311d98e6c48cfb0af72fd55397c9959909c5b..52dfe91c75de4526f662d73b692346d2
          /*.computation_generation=*/ computation_generation,
          /*.n_outputs   =*/ n_outputs,
 diff --git a/src/llama-context.h b/src/llama-context.h
-index 668065b39d7fc434d5fbc08fad9c9d4f2fbc61b0..c26fdd61584b9ae677f530871d7b0a401bf25da7 100644
+index e0595f145f10713063064d16a9258e3603ab4446..c25dd5355de8a8024b6b7add3265b5a13316910e 100644
 --- a/src/llama-context.h
 +++ b/src/llama-context.h
-@@ -331,7 +331,8 @@ public:
+@@ -329,7 +329,8 @@ public:
                                  bool                              split_only         = false,
                                  size_t *                          sizes              = nullptr,
                                  const skippy_graph_build_inputs & graph_build_inputs = {},
@@ -2650,7 +2650,7 @@ index c7488ff29cd14c4cf7df3cebcd42ca0086d8ed9c..60ae9769df9cedf980d5f759045e631a
      ggml_tensor * build_rwkv_token_shift_load(
          llm_graph_input_rs * inp,
 diff --git a/src/llama-kv-cache.cpp b/src/llama-kv-cache.cpp
-index 9c49fc71690ce9bbc51fa577dd7c8229e5884611..8d1e65c6d13dda36a1ca3312400b556face77afc 100644
+index cd770e13101b6dc9b5b8f7cb3748e46a51f954f1..2837f7bc2773be914e33fe91fa48875ae040dca7 100644
 --- a/src/llama-kv-cache.cpp
 +++ b/src/llama-kv-cache.cpp
 @@ -3449,24 +3449,6 @@ void llama_kv_cache::set_input_pos_rel_flat(ggml_tensor * dst, const llama_ubatc
@@ -2679,7 +2679,7 @@ index 9c49fc71690ce9bbc51fa577dd7c8229e5884611..8d1e65c6d13dda36a1ca3312400b556f
      // M-RoPE needs the 2D position, the PLE / Engram n-gram hashes need the token id
      return hparams.n_pos_per_embd() > 1 || hparams.ple_n_heads > 0;
 diff --git a/src/llama-kv-cache.h b/src/llama-kv-cache.h
-index bc29bfd608e724630ebbf5edc44a439a1cd3968e..0d683ec3e0630c7e3f353837686216752ab7ee71 100644
+index 00155dd43b9e968e79e10b2e89d0065e1250a956..c380a3dcc98e654cb0f542c30add3d049db8bb40 100644
 --- a/src/llama-kv-cache.h
 +++ b/src/llama-kv-cache.h
 @@ -310,6 +310,10 @@ public:

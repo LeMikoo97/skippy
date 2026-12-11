@@ -22,6 +22,7 @@
 #include "llama/causal_readout.h"
 #include "llama/model_inventory.h"
 #include "llama/stage_chain.h"
+#include "llama/stage_execution.h"
 #include "llama/vocab.h"
 #include "llama/workloads.h"
 #include "logprobs.h"
@@ -33,9 +34,9 @@
 #include "types.h"
 #include "verify_rollback.h"
 
+#include "llama-stage.h"
 #include "llama.h"
 #include "skippy.h"
-#include "skippy/execution.h"
 #include "skippy/runtime.h"
 
 #include <algorithm>
@@ -1042,16 +1043,11 @@ public:
     /// buffers were sized at warmup, so a BUFFER_TOO_SMALL here is a setup
     /// miss, not a state to retry in the timed loop.
     [[nodiscard]] bool prefill(std::span<const llama_token> tokens, std::string& error) {
-        const skippy_activation_desc* input_desc = nullptr;
+        const llama_activation_frame_desc* input_desc = nullptr;
         const std::uint8_t* input = nullptr;
-        for (Stage& stage : stages_) {
-            std::size_t needed = 0;
-            skippy_error* failure = nullptr;
-            const auto status = skippy_prefill_chunk_frame(
-                stage.session, tokens.data(), tokens.size(), input_desc, input, &stage.out_desc,
-                stage.out.data(), stage.out.size(), &needed, &failure);
-            if (status != SKIPPY_STATUS_OK) {
-                error = describe(status, failure);
+        for (std::size_t index = 0; index < stages_.size(); ++index) {
+            Stage& stage = stages_[index];
+            if (!run_stage_once(stage, index, ranges_[index], tokens, input_desc, input, error)) {
                 return false;
             }
             input_desc = &stage.out_desc;
@@ -1087,26 +1083,12 @@ public:
     /// Sizes every stage's export buffer with one warmup prefill, so the
     /// timed loop never reallocates.
     [[nodiscard]] bool warm(std::span<const llama_token> tokens, std::string& error) {
-        const skippy_activation_desc* input_desc = nullptr;
+        const llama_activation_frame_desc* input_desc = nullptr;
         const std::uint8_t* input = nullptr;
-        for (Stage& stage : stages_) {
-            std::size_t needed = stage.out.size();
-            for (int attempt = 0; attempt < 3; ++attempt) {
-                if (stage.out.size() < needed) stage.out.resize(needed);
-                needed = 0;
-                skippy_error* failure = nullptr;
-                const auto status = skippy_prefill_chunk_frame(
-                    stage.session, tokens.data(), tokens.size(), input_desc, input, &stage.out_desc,
-                    stage.out.data(), stage.out.size(), &needed, &failure);
-                if (status == SKIPPY_STATUS_OK) {
-                    stage.out.resize(needed);
-                    break;
-                }
-                if (status != SKIPPY_STATUS_BUFFER_TOO_SMALL || needed == 0) {
-                    error = describe(status, failure);
-                    return false;
-                }
-                if (failure != nullptr) skippy_error_free(failure);
+        for (std::size_t index = 0; index < stages_.size(); ++index) {
+            Stage& stage = stages_[index];
+            if (!run_stage_once(stage, index, ranges_[index], tokens, input_desc, input, error)) {
+                return false;
             }
             input_desc = &stage.out_desc;
             input = stage.out.data();
@@ -1118,9 +1100,95 @@ private:
     struct Stage {
         skippy_model* model = nullptr;
         skippy_session* session = nullptr;
-        skippy_activation_desc out_desc{};
+        llama_activation_frame_desc out_desc{};
         std::vector<std::uint8_t> out;
     };
+
+    [[nodiscard]] static bool run_stage_once(Stage& stage, std::size_t stage_index,
+                                             skippy::LayerRange range,
+                                             std::span<const llama_token> tokens,
+                                             const llama_activation_frame_desc* input_desc,
+                                             const std::uint8_t* input, std::string& error) {
+        llama_context* const ctx = skippy_session_llama_context(stage.session);
+        const llama_model* const model = skippy_model_llama_model(stage.model);
+        const std::int32_t seq_id = skippy_session_sequence_id(stage.session);
+        const std::int32_t n_past = skippy_session_position(stage.session);
+        const auto pos_dims = skippy::llama::PosPerEmbedding::from_model(model);
+        if (ctx == nullptr || model == nullptr || seq_id < 0 || n_past < 0 ||
+            !pos_dims.has_value()) {
+            error = "invalid stage session handle";
+            return false;
+        }
+        std::vector<skippy::Token> typed_tokens;
+        typed_tokens.reserve(tokens.size());
+        for (const llama_token t : tokens) {
+            typed_tokens.push_back(skippy::Token{t});
+        }
+        skippy::llama::NativeBatchScratch scratch;
+        if (const auto prep =
+                scratch.prepare_single(skippy::llama::NativeBatchScratch::SingleBatchSpec{
+                    .tokens = typed_tokens,
+                    .positions = {},
+                    .pos_per_embd = *pos_dims,
+                    .sequence_id = skippy::SequenceId{seq_id},
+                    .session_n_past = n_past,
+                    .request_logits = false,
+                    .logits_all = false,
+                });
+            !prep.has_value()) {
+            error = prep.error().message;
+            return false;
+        }
+        if (const auto decoded =
+                skippy::llama::decode_stage_checked(ctx, scratch.native_batch(),
+                                                    skippy::llama::StageDecodeInputs{
+                                                        .input_frame = input_desc,
+                                                        .input_payload = input,
+                                                        .glm_dsa_phase_hint = 1,
+                                                    },
+                                                    tokens.size());
+            !decoded.has_value()) {
+            error = decoded.error().message;
+            return false;
+        }
+        llama_synchronize(ctx);
+        skippy_error* pos_err = nullptr;
+        if (skippy_session_set_position(stage.session,
+                                        n_past + static_cast<std::int32_t>(tokens.size()),
+                                        &pos_err) != SKIPPY_STATUS_OK) {
+            error = describe(SKIPPY_STATUS_ERROR, pos_err);
+            return false;
+        }
+        skippy::ActivationIdentity frontier_id = skippy::ActivationIdentity::zero();
+        skippy_activation_boundary_desc boundary{};
+        if (skippy_model_output_activation_boundary(stage.model, &boundary)) {
+            if (const auto parsed =
+                    skippy::ActivationIdentity::from_bytes(boundary.frontier_identity);
+                parsed.has_value()) {
+                frontier_id = *parsed;
+            }
+        }
+        std::vector<std::byte> payload;
+        const auto exp = skippy::llama::read_context_activation_frame(
+            ctx,
+            skippy::llama::ActivationFrameReadoutSpec{
+                .producer_stage_index = static_cast<std::int32_t>(stage_index),
+                .layer_range = range,
+                .token_count = static_cast<std::uint32_t>(tokens.size()),
+                .sequence_count = 1U,
+                .frontier_identity = frontier_id,
+            },
+            stage.out_desc, payload);
+        if (!exp.has_value()) {
+            error = exp.error().message;
+            return false;
+        }
+        stage.out.resize(payload.size());
+        if (!payload.empty()) {
+            std::memcpy(stage.out.data(), payload.data(), payload.size());
+        }
+        return true;
+    }
 
     void release() {
         for (Stage& stage : stages_) {
@@ -1290,12 +1358,11 @@ void stage_chain_api(benchmark::State& state) { stage_chain_body(state, false); 
 // ---------------------------------------------------------------------------
 // causal_scores: bounded, unsampled selected-token log-probs (patch 0011).
 //
-// FFI is the direct C ABI — skippy_iteration_batch_sampled with a token score
-// request, the cheapest correct reference. API is the facade's
-// read_selected_log_probs. Both sides open through the same planned
-// layer-package config and reset + read the same window each iteration, so
-// what is left in the difference is the boundary itself. The pair refuses to
-// time unless both sides produce byte-identical scores.
+// FFI is the direct C ABI — stage decode + selected-log-prob readout, the
+// cheapest correct reference. API is the facade's read_selected_log_probs. Both sides open through
+// the same planned layer-package config and reset + read the same window each iteration, so what is
+// left in the difference is the boundary itself. The pair refuses to time unless both sides produce
+// byte-identical scores.
 // ---------------------------------------------------------------------------
 
 class CausalReadoutBench {
@@ -1371,35 +1438,59 @@ public:
         return true;
     }
 
-    /// One readout on the raw C ABI: reset, feed `fed`, read the selection.
+    /// One readout directly over llama C ABI: reset, feed `fed`, compute selected logprobs.
     [[nodiscard]] bool read_ffi(std::size_t fed_count, std::string& error) {
         skippy_error* failure = nullptr;
         if (skippy_session_reset(ffi_session_, &failure) != SKIPPY_STATUS_OK) {
             error = describe(SKIPPY_STATUS_ERROR, failure);
             return false;
         }
-        skippy_token_score_request score{
-            /*token_ids=*/reinterpret_cast<const llama_token*>(selected_.data()),
-            /*token_count=*/selected_.size(),
-            /*out_log_probabilities=*/ffi_scores_.data(),
-        };
-        skippy_iteration_request request{
-            /*session=*/ffi_session_,
-            /*token_ids=*/reinterpret_cast<const llama_token*>(fed_.data()),
-            /*token_count=*/fed_count,
-            /*positions=*/nullptr,
-            /*position_count=*/0,
-            /*sampling=*/nullptr,
-            /*input_desc=*/nullptr,
-            /*input_payload=*/nullptr,
-            /*sample_last=*/false,
-            /*readout=*/&score,
-        };
-        std::size_t sampled = 0;
-        failure = nullptr;
-        if (skippy_iteration_batch_sampled(&request, 1, nullptr, nullptr, nullptr, nullptr, nullptr,
-                                           nullptr, 0, &sampled, &failure) != SKIPPY_STATUS_OK) {
+        llama_context* const ctx = skippy_session_llama_context(ffi_session_);
+        const llama_model* const model = ctx != nullptr ? llama_get_model(ctx) : nullptr;
+        const llama_vocab* const vocab = model != nullptr ? llama_model_get_vocab(model) : nullptr;
+        const std::int32_t n_vocab = vocab != nullptr ? llama_vocab_n_tokens(vocab) : 0;
+        if (ctx == nullptr || n_vocab <= 0 || fed_count == 0U) {
+            error = "invalid session state for direct FFI readout";
+            return false;
+        }
+        const auto pos_per_embd = skippy::llama::PosPerEmbedding::from_model(model);
+        if (!pos_per_embd) {
+            error = "invalid pos_per_embd";
+            return false;
+        }
+        const auto prepared = ffi_scratch_.prepare_single(
+            {.tokens = std::span<const skippy::Token>{fed_}.first(fed_count),
+             .positions = {},
+             .pos_per_embd = *pos_per_embd,
+             .sequence_id = skippy::SequenceId{skippy_session_sequence_id(ffi_session_)},
+             .session_n_past = 0,
+             .request_logits = true,
+             .logits_all = false});
+        if (!prepared) {
+            error = prepared.error().message;
+            return false;
+        }
+        if (llama_decode_stage(ctx, ffi_scratch_.native_batch(), nullptr, nullptr, nullptr, 0,
+                               nullptr, 0, 0, 1) != 0) {
+            error = "llama_decode_stage failed";
+            return false;
+        }
+        llama_synchronize(ctx);
+        if (skippy_session_set_position(ffi_session_, static_cast<std::int32_t>(fed_count),
+                                        &failure) != SKIPPY_STATUS_OK) {
             error = describe(SKIPPY_STATUS_ERROR, failure);
+            return false;
+        }
+        const float* const logits =
+            llama_get_logits_ith(ctx, static_cast<std::int32_t>(fed_count) - 1);
+        if (logits == nullptr) {
+            error = "logits row unavailable";
+            return false;
+        }
+        if (!skippy::detail::selected_log_probabilities(
+                std::span<const float>{logits, static_cast<std::size_t>(n_vocab)}, selected_,
+                std::span<float>{ffi_scores_.data(), selected_.size()})) {
+            error = "selected_log_probabilities failed";
             return false;
         }
         return true;
@@ -1463,6 +1554,7 @@ private:
     std::vector<skippy::Token> selected_;
     std::array<float, skippy::detail::max_selected_tokens> ffi_scores_{};
     std::array<float, skippy::detail::max_selected_tokens> api_scores_{};
+    skippy::llama::NativeBatchScratch ffi_scratch_;
 };
 
 /// Shared setup + agreement gate, then the timed reset+read loop per side.
@@ -1785,28 +1877,52 @@ private:
             error = describe(SKIPPY_STATUS_ERROR, failure);
             return false;
         }
-        skippy_token_score_request score{
-            .token_ids = reinterpret_cast<const llama_token*>(selected_.data()),
-            .token_count = selected_.size(),
-            .out_log_probabilities = out.data(),
-        };
-        skippy_iteration_request request{
-            .session = session,
-            .token_ids = reinterpret_cast<const llama_token*>(fed_.data()),
-            .token_count = fed_count,
-            .positions = nullptr,
-            .position_count = 0,
-            .sampling = nullptr,
-            .input_desc = nullptr,
-            .input_payload = nullptr,
-            .sample_last = false,
-            .readout = &score,
-        };
-        std::size_t sampled = 0;
-        failure = nullptr;
-        if (skippy_iteration_batch_sampled(&request, 1, nullptr, nullptr, nullptr, nullptr, nullptr,
-                                           nullptr, 0, &sampled, &failure) != SKIPPY_STATUS_OK) {
+        llama_context* const ctx = skippy_session_llama_context(session);
+        const llama_model* const model = ctx != nullptr ? llama_get_model(ctx) : nullptr;
+        const llama_vocab* const vocab = model != nullptr ? llama_model_get_vocab(model) : nullptr;
+        const std::int32_t n_vocab = vocab != nullptr ? llama_vocab_n_tokens(vocab) : 0;
+        if (ctx == nullptr || n_vocab <= 0 || fed_count == 0U) {
+            error = "invalid session state for raw readout";
+            return false;
+        }
+        const auto pos_per_embd = skippy::llama::PosPerEmbedding::from_model(model);
+        if (!pos_per_embd) {
+            error = "invalid pos_per_embd";
+            return false;
+        }
+        const auto prepared = ffi_scratch_.prepare_single(
+            {.tokens = std::span<const skippy::Token>{fed_}.first(fed_count),
+             .positions = {},
+             .pos_per_embd = *pos_per_embd,
+             .sequence_id = skippy::SequenceId{skippy_session_sequence_id(session)},
+             .session_n_past = 0,
+             .request_logits = true,
+             .logits_all = false});
+        if (!prepared) {
+            error = prepared.error().message;
+            return false;
+        }
+        if (llama_decode_stage(ctx, ffi_scratch_.native_batch(), nullptr, nullptr, nullptr, 0,
+                               nullptr, 0, 0, 1) != 0) {
+            error = "llama_decode_stage failed";
+            return false;
+        }
+        llama_synchronize(ctx);
+        if (skippy_session_set_position(session, static_cast<std::int32_t>(fed_count), &failure) !=
+            SKIPPY_STATUS_OK) {
             error = describe(SKIPPY_STATUS_ERROR, failure);
+            return false;
+        }
+        const float* const logits =
+            llama_get_logits_ith(ctx, static_cast<std::int32_t>(fed_count) - 1);
+        if (logits == nullptr) {
+            error = "logits row unavailable";
+            return false;
+        }
+        if (!skippy::detail::selected_log_probabilities(
+                std::span<const float>{logits, static_cast<std::size_t>(n_vocab)}, selected_,
+                std::span<float>{out.data(), selected_.size()})) {
+            error = "selected_log_probabilities failed";
             return false;
         }
         return true;
@@ -1850,6 +1966,7 @@ private:
     static constexpr std::size_t kMaxTokens = 4096;
     static constexpr std::size_t kMinTokens = 64;
     static constexpr std::size_t kFedWindow = 64;
+    skippy::llama::NativeBatchScratch ffi_scratch_;
 
     std::string path_;
     std::vector<skippy::LayerRange> ranges_;

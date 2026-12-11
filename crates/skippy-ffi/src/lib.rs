@@ -33,7 +33,6 @@ mod model;
 mod multimodal;
 pub mod native_symbol;
 mod runtime;
-mod sampling;
 mod state;
 #[cfg(not(feature = "dynamic-runtime"))]
 mod static_bindings;
@@ -47,13 +46,12 @@ pub use abi::{
     FEATURE_ITERATION_BATCH, FEATURE_KV_EVENTS, FEATURE_MODEL_LOAD_EVENTS_V2,
     FEATURE_MTP_MULTIMODAL, FEATURE_NATIVE_MTP_N1, FEATURE_NGRAM_CACHE_DRAFT,
     FEATURE_RUNTIME_EVENT_REPORTER, FEATURE_RUNTIME_EVENTS, FEATURE_STAGE_PLAN,
-    FEATURE_UNLOAD_EVENTS, IterationRequest, LlamaLogCallback, LlamaPerfContextData,
-    LlamaPerfContextFn, LoadMode, Model, MtmdProgressCallback, MtpSource, Opaque, RuntimeConfig,
-    Session, SkippyDecodeStepSampledMtpFn, SkippyModelAttachMtpDraftModelFn,
-    SkippyRuntimeEventCallback, SkippyRuntimeEventCategory, SkippyRuntimeEventEmitterKind,
-    SkippyRuntimeEventFailureCode, SkippyRuntimeEventKind, SkippyRuntimeEventProgressUnit,
-    SkippyRuntimeEventReporterV1, SkippyRuntimeEventV1, Status, TRISTATE_AUTO, TRISTATE_FALSE,
-    TRISTATE_TRUE, TokenScoreRequest, runtime_abi_supported, status_from_raw,
+    FEATURE_UNLOAD_EVENTS, LlamaLogCallback, LlamaPerfContextData, LlamaPerfContextFn, LoadMode,
+    Model, MtmdProgressCallback, MtpSource, Opaque, RuntimeConfig, Session,
+    SkippyModelAttachMtpDraftModelFn, SkippyRuntimeEventCallback, SkippyRuntimeEventCategory,
+    SkippyRuntimeEventEmitterKind, SkippyRuntimeEventFailureCode, SkippyRuntimeEventKind,
+    SkippyRuntimeEventProgressUnit, SkippyRuntimeEventReporterV1, SkippyRuntimeEventV1, Status,
+    TRISTATE_AUTO, TRISTATE_FALSE, TRISTATE_TRUE, runtime_abi_supported, status_from_raw,
 };
 pub use abi::{
     RUNTIME_EVENT_CATEGORY_BACKEND, RUNTIME_EVENT_CATEGORY_DEVICE,
@@ -107,11 +105,6 @@ pub use runtime::{
     NativeRuntimeLoadError, abi_features, llama_model_is_diffusion, llama_model_is_hybrid,
     llama_model_is_recurrent, llama_model_meta_val_str, try_abi_features,
 };
-pub use sampling::{
-    MAX_DRY_SEQUENCE_BREAKER_BYTES, MAX_DRY_SEQUENCE_BREAKERS, MAX_SAMPLERS,
-    NATIVE_MTP_MAX_DRAFT_TOKENS, NativeMtpDraft, SAMPLING_FLAG_INDEXED_DRAW,
-    SAMPLING_FLAG_LOGPROBS, SamplingConfig,
-};
 pub use state::{
     CACHEGEN_RECORD_EXACT, CACHEGEN_RECORD_F16, CACHEGEN_RECORD_F16_TRANSPOSED,
     CACHEGEN_RECORD_F32, CACHEGEN_RECORD_F32_TRANSPOSED, CACHEGEN_RECORD_Q4_0,
@@ -123,9 +116,8 @@ pub use state::{
 #[cfg(not(feature = "dynamic-runtime"))]
 pub use runtime::{
     llama_perf_context_optional, load_native_runtime_libraries, load_native_runtime_library,
-    native_runtime_loaded, skippy_decode_step_sampled_mtp_fn,
-    skippy_model_attach_mtp_draft_model_fn, skippy_model_open_from_parts_with_events_fn,
-    skippy_model_open_with_events_fn,
+    native_runtime_loaded, skippy_model_attach_mtp_draft_model_fn,
+    skippy_model_open_from_parts_with_events_fn, skippy_model_open_with_events_fn,
 };
 
 #[cfg(feature = "dynamic-runtime")]
@@ -150,23 +142,14 @@ pub use dynamic::{
     mtmd_input_chunk_get_tokens_text, mtmd_input_chunk_get_type, mtmd_input_chunks_free,
     mtmd_input_chunks_get, mtmd_input_chunks_init, mtmd_input_chunks_size, mtmd_tokenize,
     native_runtime_loaded, skippy_abi_features_optional, skippy_apply_chat_template_json,
-    skippy_decode_batch_sampled, skippy_decode_step_frame_batch_sampled,
-    skippy_decode_step_frame_sampled, skippy_decode_step_frame_sampled_mtp,
-    skippy_decode_step_sampled, skippy_decode_step_sampled_mtp, skippy_decode_step_sampled_mtp_fn,
-    skippy_error_free, skippy_iteration_batch_sampled, skippy_model_attach_mtp_draft_model_fn,
-    skippy_model_free, skippy_model_input_activation_boundary, skippy_model_llama_context,
-    skippy_model_llama_model, skippy_model_open, skippy_model_open_from_parts,
-    skippy_model_open_from_parts_with_events_fn, skippy_model_open_with_events_fn,
-    skippy_model_output_activation_boundary, skippy_parse_chat_response_json, skippy_prefill_chunk,
-    skippy_prefill_chunk_frame, skippy_prefill_chunk_frame_sampled,
-    skippy_prefill_chunk_frame_sampled_with_positions, skippy_prefill_chunk_frame_with_positions,
-    skippy_retire_verify_checkpoint, skippy_session_begin_external_decode,
-    skippy_session_configure_chat_sampling, skippy_session_copy_output_activation_frame,
-    skippy_session_create, skippy_session_end_external_decode, skippy_session_free,
-    skippy_session_llama_context, skippy_session_position, skippy_session_reset,
-    skippy_session_restore_token_history, skippy_session_sample_current,
-    skippy_session_sequence_id, skippy_session_set_position, skippy_session_verify_rollback_counts,
-    skippy_trim_session, skippy_verify_tokens, skippy_verify_tokens_frame_sampled,
+    skippy_error_free, skippy_model_attach_mtp_draft_model_fn, skippy_model_free,
+    skippy_model_input_activation_boundary, skippy_model_llama_context, skippy_model_llama_model,
+    skippy_model_open, skippy_model_open_from_parts, skippy_model_open_from_parts_with_events_fn,
+    skippy_model_open_with_events_fn, skippy_model_output_activation_boundary,
+    skippy_parse_chat_response_json, skippy_session_begin_external_decode, skippy_session_create,
+    skippy_session_end_external_decode, skippy_session_free, skippy_session_llama_context,
+    skippy_session_position, skippy_session_reset, skippy_session_restore_token_history,
+    skippy_session_sequence_id, skippy_session_set_position,
 };
 
 #[cfg(feature = "dynamic-runtime")]
@@ -189,21 +172,12 @@ pub use static_bindings::{
     mtmd_input_chunk_get_n_tokens, mtmd_input_chunk_get_tokens_image,
     mtmd_input_chunk_get_tokens_text, mtmd_input_chunk_get_type, mtmd_input_chunks_free,
     mtmd_input_chunks_get, mtmd_input_chunks_init, mtmd_input_chunks_size, mtmd_tokenize,
-    skippy_abi_features, skippy_apply_chat_template_json, skippy_decode_batch_sampled,
-    skippy_decode_step_frame_batch_sampled, skippy_decode_step_frame_sampled,
-    skippy_decode_step_frame_sampled_mtp, skippy_decode_step_sampled,
-    skippy_decode_step_sampled_mtp, skippy_error_free, skippy_iteration_batch_sampled,
+    skippy_abi_features, skippy_apply_chat_template_json, skippy_error_free,
     skippy_model_attach_mtp_draft_model, skippy_model_free, skippy_model_input_activation_boundary,
     skippy_model_llama_context, skippy_model_llama_model, skippy_model_open,
     skippy_model_open_from_parts, skippy_model_output_activation_boundary,
-    skippy_parse_chat_response_json, skippy_prefill_chunk, skippy_prefill_chunk_frame,
-    skippy_prefill_chunk_frame_sampled, skippy_prefill_chunk_frame_sampled_with_positions,
-    skippy_prefill_chunk_frame_with_positions, skippy_retire_verify_checkpoint,
-    skippy_session_begin_external_decode, skippy_session_configure_chat_sampling,
-    skippy_session_copy_output_activation_frame, skippy_session_create,
+    skippy_parse_chat_response_json, skippy_session_begin_external_decode, skippy_session_create,
     skippy_session_end_external_decode, skippy_session_free, skippy_session_llama_context,
     skippy_session_position, skippy_session_reset, skippy_session_restore_token_history,
-    skippy_session_sample_current, skippy_session_sequence_id, skippy_session_set_position,
-    skippy_session_verify_rollback_counts, skippy_trim_session, skippy_verify_tokens,
-    skippy_verify_tokens_frame_sampled,
+    skippy_session_sequence_id, skippy_session_set_position,
 };

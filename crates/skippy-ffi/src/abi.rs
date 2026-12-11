@@ -8,7 +8,7 @@
 
 use std::ffi::{c_char, c_void};
 
-use crate::{NativeMtpDraft, SamplingConfig, bindings};
+use crate::bindings;
 
 // Feature bits. Enum members come from `enum skippy_feature`; bits 31+ are
 // `uint64_t` constants in the header. Keep the historical short names: the
@@ -34,8 +34,6 @@ pub const FEATURE_UNLOAD_EVENTS: u64 = bindings::skippy::skippy_ffi_bridge_featu
 pub const FEATURE_CACHEGEN_KV_PAGE: u64 =
     bindings::skippy::skippy_ffi_bridge_feature_cachegen_kv_page;
 
-pub type IterationRequest = bindings::skippy::skippy_iteration_request;
-pub type TokenScoreRequest = bindings::skippy::skippy_token_score_request;
 pub type AbiVersion = bindings::skippy::skippy_abi_version;
 
 /// Whether a native runtime reporting `version` can back this binary's ABI
@@ -179,16 +177,6 @@ pub type SkippyModelAttachMtpDraftModelFn = unsafe extern "C" fn(
     target_model: *mut Model,
     path: *const c_char,
     config: *const RuntimeConfig,
-    out_error: *mut *mut Error,
-) -> Status;
-
-pub type SkippyDecodeStepSampledMtpFn = unsafe extern "C" fn(
-    session: *mut Session,
-    token_id: i32,
-    sampling: *const SamplingConfig,
-    out_predicted_token: *mut i32,
-    max_draft_tokens: usize,
-    out_mtp_draft: *mut NativeMtpDraft,
     out_error: *mut *mut Error,
 ) -> Status;
 

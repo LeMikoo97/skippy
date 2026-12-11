@@ -5,6 +5,12 @@
 #![allow(unpredictable_function_pointer_comparisons)]
 pub enum llama_sampler {}
 
+pub const LLAMA_ACTIVATION_FRAME_VERSION: u32 = 2;
+pub const LLAMA_ACTIVATION_BOUNDARY_DESC_VERSION: u32 = 2;
+pub const LLAMA_ACTIVATION_IDENTITY_BYTES: u32 = 32;
+pub const LLAMA_ACTIVATION_MAX_DIMS: u32 = 4;
+pub const LLAMA_ACTIVATION_MAX_PARTS: u32 = 16;
+pub const LLAMA_CACHEGEN_RECORD_V1_ABI_VERSION: u32 = 1;
 #[repr(u32)]
 #[derive(Debug, Copy, Clone, Hash, PartialEq, Eq)]
 pub enum ggml_type {
@@ -693,6 +699,210 @@ pub struct llama_perf_context_data {
 }
 unsafe extern "C" {
     pub fn llama_perf_context(ctx: *const llama_context) -> llama_perf_context_data;
+}
+#[repr(C)]
+#[derive(Debug, Copy, Clone, PartialEq)]
+pub struct llama_activation_part_desc {
+    pub identity: [u8; 32usize],
+    pub ggml_type: u32,
+    pub rank: u32,
+    pub token_axis: i32,
+    pub flags: u32,
+    pub dimensions: [i64; 4usize],
+    pub byte_strides: [u64; 4usize],
+    pub payload_offset: u64,
+    pub payload_bytes: u64,
+}
+#[repr(C)]
+#[derive(Debug, Copy, Clone, PartialEq)]
+pub struct llama_activation_boundary_desc {
+    pub version: u32,
+    pub part_count: u32,
+    pub frontier_identity: [u8; 32usize],
+    pub parts: [llama_activation_part_desc; 16usize],
+}
+#[repr(C)]
+#[derive(Debug, Copy, Clone, PartialEq)]
+pub struct llama_activation_frame_desc {
+    pub version: u32,
+    pub producer_stage_index: i32,
+    pub layer_start: i32,
+    pub layer_end: i32,
+    pub token_count: u32,
+    pub sequence_count: u32,
+    pub part_count: u32,
+    pub reserved: u32,
+    pub payload_bytes: u64,
+    pub frontier_identity: [u8; 32usize],
+    pub parts: [llama_activation_part_desc; 16usize],
+}
+unsafe extern "C" {
+    pub fn llama_decode_stage(
+        ctx: *mut llama_context,
+        batch: llama_batch,
+        input_frame: *const llama_activation_frame_desc,
+        input_payload: *const ::std::os::raw::c_void,
+        mtp_tokens: *const llama_token,
+        n_mtp_tokens: usize,
+        mtp_embeddings: *const f32,
+        mtp_n_embd: u32,
+        mtp_pos_start: llama_pos,
+        glm_dsa_phase_hint: i32,
+    ) -> i32;
+}
+unsafe extern "C" {
+    pub fn llama_context_activation_export_count(ctx: *const llama_context) -> usize;
+}
+unsafe extern "C" {
+    pub fn llama_context_activation_export_at(
+        ctx: *const llama_context,
+        index: usize,
+        out_part: *mut llama_activation_part_desc,
+        out_tensor: *mut *const ggml_tensor,
+    ) -> bool;
+}
+unsafe extern "C" {
+    pub fn llama_model_n_pos_per_embd(model: *const llama_model) -> i32;
+}
+unsafe extern "C" {
+    pub fn llama_context_set_external_mtp_capture(ctx: *mut llama_context, enable: bool);
+}
+unsafe extern "C" {
+    pub fn llama_context_take_external_mtp_embeddings(
+        ctx: *mut llama_context,
+        out_data: *mut *const f32,
+        out_floats: *mut usize,
+    ) -> bool;
+}
+unsafe extern "C" {
+    pub fn llama_context_set_mtp_context(ctx: *mut llama_context, mtp_ctx: *mut llama_context);
+}
+unsafe extern "C" {
+    pub fn llama_context_mtp_context(ctx: *const llama_context) -> *mut llama_context;
+}
+#[repr(u32)]
+#[doc = " @brief Status code returned by fallible llama state C API calls."]
+#[derive(Debug, Copy, Clone, Hash, PartialEq, Eq)]
+pub enum llama_state_status {
+    Ok = 0,
+    InvalidArgument = 1,
+    Unsupported = 2,
+    BufferTooSmall = 3,
+    RuntimeError = 4,
+}
+#[repr(u32)]
+#[doc = " @brief Layout and position flags carried by a KV page descriptor."]
+#[derive(Debug, Copy, Clone, Hash, PartialEq, Eq)]
+pub enum llama_kv_page_flag {
+    VTransposed = 1,
+    HasKIdx = 2,
+    #[doc = " Secondary position axes equal token_start + row; no position sideband is needed."]
+    CanonicalPositions = 4,
+}
+#[repr(u32)]
+#[doc = " @brief Wire/ABI codec for exported KV pages."]
+#[derive(Debug, Copy, Clone, Hash, PartialEq, Eq)]
+pub enum llama_kv_page_codec {
+    SingleV1 = 1,
+    IswaCompositeV1 = 2,
+}
+#[repr(u32)]
+#[doc = " @brief Role of an independently ranged cache in a composite KV page."]
+#[derive(Debug, Copy, Clone, Hash, PartialEq, Eq)]
+pub enum llama_kv_page_component_role {
+    Base = 1,
+    Swa = 2,
+}
+#[repr(u32)]
+#[doc = " @brief Encoding kind of one validated CacheGen record."]
+#[derive(Debug, Copy, Clone, Hash, PartialEq, Eq)]
+pub enum llama_cachegen_record_kind {
+    F16 = 0,
+    Exact = 1,
+    F16Transposed = 2,
+    F32 = 3,
+    F32Transposed = 4,
+    Q8_0 = 5,
+    Q4_0 = 6,
+}
+#[doc = " @brief Describes one validated CacheGen record and its logical page destination."]
+#[repr(C)]
+#[derive(Debug, Copy, Clone, PartialEq)]
+pub struct llama_cachegen_record_v1 {
+    pub abi_version: u32,
+    pub kind: u32,
+    pub element_bytes: u32,
+    pub reserved0: u32,
+    pub output_offset: u64,
+    pub decoded_bytes: u64,
+    pub token_count: u64,
+    pub token_start: u64,
+    pub total_tokens: u64,
+    pub payload: *const ::std::os::raw::c_void,
+    pub payload_bytes: usize,
+}
+#[doc = " @brief Describes one independently ranged cache in a composite KV page."]
+#[repr(C)]
+#[derive(Debug, Copy, Clone, PartialEq)]
+pub struct llama_kv_page_component_desc {
+    pub version: u32,
+    pub role: u32,
+    pub token_start: u64,
+    pub token_count: u64,
+    pub layer_count: u32,
+    pub k_type: u32,
+    pub v_type: u32,
+    pub k_row_bytes: u32,
+    pub v_row_bytes: u32,
+    pub v_element_bytes: u32,
+    pub k_idx_row_bytes: u32,
+    pub payload_offset: u64,
+    pub payload_bytes: u64,
+    pub flags: u64,
+}
+#[doc = " @brief Describes the layout and ownership of an exported KV page payload."]
+#[repr(C)]
+#[derive(Debug, Copy, Clone, PartialEq)]
+pub struct llama_kv_page_desc {
+    pub version: u32,
+    pub layer_start: i32,
+    pub layer_end: i32,
+    pub token_start: u64,
+    pub token_count: u64,
+    pub layer_count: u32,
+    pub k_type: u32,
+    pub v_type: u32,
+    pub k_row_bytes: u32,
+    pub v_row_bytes: u32,
+    pub v_element_bytes: u32,
+    pub k_idx_row_bytes: u32,
+    pub payload_bytes: u64,
+    pub flags: u64,
+    pub codec: u32,
+    pub component_count: u32,
+    pub components: [llama_kv_page_component_desc; 2usize],
+}
+unsafe extern "C" {
+    #[doc = " @brief Returns whether the context's memory requires verify-window checkpoints or snapshots."]
+    pub fn llama_memory_needs_verify_checkpoint(ctx: *const llama_context) -> bool;
+}
+unsafe extern "C" {
+    #[doc = " @brief Returns the maximum verify window length the context can roll back in place (0 if unsupported)."]
+    pub fn llama_verify_window_inplace_capacity(ctx: *const llama_context) -> u32;
+}
+unsafe extern "C" {
+    #[doc = " @brief Serializes a recurrent sequence's state after rolling back `rollback_tokens` in place at `snapshot_pos`."]
+    pub fn llama_recurrent_seq_get_rolled_back_data(
+        ctx: *mut llama_context,
+        seq_id: llama_seq_id,
+        rollback_tokens: u32,
+        snapshot_pos: llama_pos,
+        output: *mut ::std::os::raw::c_void,
+        output_capacity: usize,
+        out_bytes: *mut usize,
+        err_buf: *mut ::std::os::raw::c_char,
+        err_cap: usize,
+    ) -> llama_state_status;
 }
 #[repr(C)]
 #[derive(Debug, Copy, Clone, PartialEq)]

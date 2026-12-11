@@ -33,7 +33,6 @@
 #include "llama/staged.h"
 #include "session_state.h"
 #include "skippy/poison.h"
-#include "skippy/state.h"
 #include "types.h"
 
 #include <compare>
@@ -196,7 +195,7 @@ struct KvPageQuerySpec {
 
 /// Owned KV-page descriptor and payload bytes returned by two-phase export.
 struct KvPageExport {
-    skippy_kv_page_desc desc{};
+    llama_kv_page_desc desc{};
     std::vector<std::byte> payload;
 };
 

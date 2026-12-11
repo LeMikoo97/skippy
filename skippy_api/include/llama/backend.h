@@ -153,12 +153,12 @@ public:
         return workload_.output_dimensions;
     }
     // Returned span borrows the context until the next decode or encode.
-    [[nodiscard]] std::expected<detail::NativeEmbeddingView, WorkloadFailure>
+    [[nodiscard]] std::expected<skippy::detail::NativeEmbeddingView, WorkloadFailure>
     embed(std::span<const Token> tokens);
 
     // Batched workloads: every input is one sequence of the same decode, and
     // the returned rows are contiguous (row s starts at s * dimensions).
-    [[nodiscard]] std::expected<detail::NativeEmbeddingView, WorkloadFailure>
+    [[nodiscard]] std::expected<skippy::detail::NativeEmbeddingView, WorkloadFailure>
     embed_many(std::span<const std::span<const Token>> inputs);
     [[nodiscard]] std::expected<std::span<const float>, WorkloadFailure>
     score_many(std::span<const std::span<const Token>> inputs);

@@ -7,10 +7,7 @@ use crate::static_bindings;
 
 use crate::{Error, Model, Opaque, RuntimeConfig, SkippyRuntimeEventReporterV1, Status};
 #[cfg(not(feature = "dynamic-runtime"))]
-use crate::{
-    LlamaPerfContextData, LlamaPerfContextFn, SkippyDecodeStepSampledMtpFn,
-    SkippyModelAttachMtpDraftModelFn,
-};
+use crate::{LlamaPerfContextData, LlamaPerfContextFn, SkippyModelAttachMtpDraftModelFn};
 
 #[cfg(not(feature = "dynamic-runtime"))]
 /// Mark the statically linked native runtime as already available.
@@ -212,11 +209,6 @@ pub fn abi_features() -> u64 {
 #[cfg(not(feature = "dynamic-runtime"))]
 pub fn skippy_model_attach_mtp_draft_model_fn() -> Option<SkippyModelAttachMtpDraftModelFn> {
     Some(static_bindings::skippy_model_attach_mtp_draft_model)
-}
-
-#[cfg(not(feature = "dynamic-runtime"))]
-pub fn skippy_decode_step_sampled_mtp_fn() -> Option<SkippyDecodeStepSampledMtpFn> {
-    Some(static_bindings::skippy_decode_step_sampled_mtp)
 }
 
 pub(crate) type SkippyModelOpenWithEventsFn = unsafe extern "C" fn(

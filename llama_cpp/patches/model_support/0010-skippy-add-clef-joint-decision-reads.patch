@@ -1,0 +1,64 @@
+From 4a3ddc3b4b7f327041eac4ef331a8fd59908522a Mon Sep 17 00:00:00 2001
+From: Michael Neale <14976+michaelneale@users.noreply.github.com>
+Date: Thu, 29 Oct 2026 17:27:44 +1100
+Subject: [PATCH] skippy: add clef joint decision reads
+
+Export enum llama_decision_order and llama_batch_ext_set_decision_order in the extern "C" section of include/llama.h so skippy_api drives Clef decision reads directly without a skippy/clef.* C ABI.
+---
+ include/llama.h | 17 +++++++++++++++++
+ src/llama-ext.h | 14 --------------
+ 2 files changed, 17 insertions(+), 14 deletions(-)
+
+diff --git a/include/llama.h b/include/llama.h
+index 406dd2b38f7bede769402503129e47065394e40c..3a5ccc2b6c67989520bc37ab71fa9d9844bf641f 100644
+--- a/include/llama.h
++++ b/include/llama.h
+@@ -1169,6 +1169,23 @@ extern "C" {
+                                                int32_t   idx,
+                                        const llama_pos * pos);
+ 
++    // Marks the entries that a decision head (clef, vllm-decision2) reads, the default is 0
++    // See https://github.com/ggml-org/llama.cpp/pull/29831 for details
++    // A run of entries with the same value is one span, spans must be separated by entries with value 0
++    // An option belongs to the last question before it
++    enum llama_decision_order {
++        LLAMA_DECISION_ORDER_NONE            = 0, // not read by the head
++        LLAMA_DECISION_ORDER_QUESTION_NOUL   = 1, // text of a question
++        LLAMA_DECISION_ORDER_QUESTION_CHOICE = 2,
++        LLAMA_DECISION_ORDER_QUESTION_SCORE  = 3,
++        LLAMA_DECISION_ORDER_OPTION          = 4, // text of an option
++    };
++    // The embeddings output has one value per entry: row i is the score of option i
++    LLAMA_API bool llama_batch_ext_set_decision_order(
++                                struct llama_batch_ext * batch,
++                                               int32_t   idx,
++                             enum llama_decision_order   order);
++
+     // TODO: implement get_embeddings() and get_logits() for llama_batch_ext
+ 
+     // Return values are the same as llama_decode()
+diff --git a/src/llama-ext.h b/src/llama-ext.h
+index f9c4b0c65f5a937fc555318978103c7818199e44..2ac7f6350896af8d9ca3b1e51319dde54ef8d742 100644
+--- a/src/llama-ext.h
++++ b/src/llama-ext.h
+@@ -131,20 +131,6 @@ LLAMA_API std::vector<ggml_backend_buffer_t> llama_memory_get_buffers(const llam
+ // Useful for testing purposes.
+ LLAMA_API void llama_model_set_attn_rot(struct llama_model * model, bool value);
+ 
+-// Marks the entries that a decision head (clef, vllm-decision2) reads, the default is 0
+-// See https://github.com/ggml-org/llama.cpp/pull/29831 for details
+-// A run of entries with the same value is one span, spans must be separated by entries with value 0
+-// An option belongs to the last question before it
+-enum llama_decision_order {
+-    LLAMA_DECISION_ORDER_NONE            = 0, // not read by the head
+-    LLAMA_DECISION_ORDER_QUESTION_NOUL   = 1, // text of a question
+-    LLAMA_DECISION_ORDER_QUESTION_CHOICE = 2,
+-    LLAMA_DECISION_ORDER_QUESTION_SCORE  = 3,
+-    LLAMA_DECISION_ORDER_OPTION          = 4, // text of an option
+-};
+-// The embeddings output has one value per entry: row i is the score of option i
+-LLAMA_API bool llama_batch_ext_set_decision_order(struct llama_batch_ext * batch, int32_t idx, enum llama_decision_order order);
+-
+ // Questions packed after a shared state in one sequence, contexts without memory only
+ // 0 (default) is the state, k > 0 the k-th question; full attention layers hide other questions from a question
+ LLAMA_API bool llama_batch_ext_set_decision_group(struct llama_batch_ext * batch, int32_t idx, int32_t group);
