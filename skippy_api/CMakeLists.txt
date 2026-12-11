@@ -115,6 +115,8 @@ add_library(skippy_core STATIC
     src/receipts_replay.cpp
     src/receipts_values.cpp
     src/session_state.cpp
+    src/kv_page.cpp
+    src/verify_window.cpp
     src/system_one.cpp
     src/receipts_digest.cpp
     src/tracing.cpp
@@ -417,6 +419,8 @@ if(SKIPPY_API_BUILD_TESTS)
       tests/receipts_replay_test.cpp
       tests/receipts_values_test.cpp
       tests/session_state_test.cpp
+      tests/kv_page_test.cpp
+      tests/verify_window_test.cpp
       tests/vocab_test.cpp
       tests/system_one_test.cpp
       tests/receipts_digest_test.cpp
