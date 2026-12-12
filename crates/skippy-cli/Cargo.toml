@@ -18,29 +18,29 @@ dynamic-native-runtime = ["skippy-serving/dynamic-native-runtime", "skippy-api/d
 tracy = ["skippy-serving/tracy"]
 
 [dependencies]
-skippy-gpu-bench = { path = "../skippy-gpu-bench", version = "0.80.0" }
+skippy-gpu-bench = { path = "../skippy-gpu-bench", version = "0.80.15" }
 tempfile = "3"
 anyhow.workspace = true
 axum = "0.8"
 dirs = "7"
 hex = "0.4"
 clap.workspace = true
-skippy-analytics = { path = "../skippy-analytics", version = "0.80.0" }
-skippy-api = { path = "../skippy-api", version = "0.80.0", features = ["onnx"] }
-skippy-cache = { path = "../skippy-cache", version = "0.80.0" }
-skippy-commands = { path = "../skippy-commands", version = "0.80.0" }
-skippy-receipt-audit = { path = "../skippy-receipt-audit", version = "0.80.0" }
-skippy-model-hf = { path = "../skippy-model-hf", version = "0.80.0" }
-skippy-model-artifact = { path = "../skippy-model-artifact", version = "0.80.0" }
-skippy-onnx = { path = "../skippy-onnx", version = "0.80.0" }
-skippy-inference-api = { path = "../skippy-inference-api", version = "0.80.0" }
-skippy-config = { path = "../skippy-config", version = "0.80.0" }
-skippy-coordinator = { path = "../skippy-coordinator", version = "0.80.0" }
-skippy-events = { path = "../skippy-events", version = "0.80.0" }
-skippy-protocol = { path = "../skippy-protocol", version = "0.80.0" }
-skippy-runtime-install = { path = "../skippy-runtime-install", version = "0.80.0" }
-skippy-runtime = { path = "../skippy-runtime", version = "0.80.0" }
-skippy-serving = { path = "../skippy-serving", version = "0.80.0" }
+skippy-analytics = { path = "../skippy-analytics", version = "0.80.15" }
+skippy-api = { path = "../skippy-api", version = "0.80.15", features = ["onnx"] }
+skippy-cache = { path = "../skippy-cache", version = "0.80.15" }
+skippy-commands = { path = "../skippy-commands", version = "0.80.15" }
+skippy-receipt-audit = { path = "../skippy-receipt-audit", version = "0.80.15" }
+skippy-model-hf = { path = "../skippy-model-hf", version = "0.80.15" }
+skippy-model-artifact = { path = "../skippy-model-artifact", version = "0.80.15" }
+skippy-onnx = { path = "../skippy-onnx", version = "0.80.15" }
+skippy-inference-api = { path = "../skippy-inference-api", version = "0.80.15" }
+skippy-config = { path = "../skippy-config", version = "0.80.15" }
+skippy-coordinator = { path = "../skippy-coordinator", version = "0.80.15" }
+skippy-events = { path = "../skippy-events", version = "0.80.15" }
+skippy-protocol = { path = "../skippy-protocol", version = "0.80.15" }
+skippy-runtime-install = { path = "../skippy-runtime-install", version = "0.80.15" }
+skippy-runtime = { path = "../skippy-runtime", version = "0.80.15" }
+skippy-serving = { path = "../skippy-serving", version = "0.80.15" }
 reqwest = { version = "0.13", default-features = false, features = ["json", "rustls"] }
 serde.workspace = true
 serde_json.workspace = true
@@ -49,8 +49,8 @@ tokio = { version = "1", features = ["io-util", "macros", "net", "process", "rt-
 uuid = { version = "1", features = ["v4"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
-skippy-api = { path = "../skippy-api", version = "0.80.0", features = ["onnx-coreml"] }
+skippy-api = { path = "../skippy-api", version = "0.80.15", features = ["onnx-coreml"] }
 
 [dev-dependencies]
-skippy-native-runtime = { path = "../skippy-native-runtime", version = "0.80.0" }
+skippy-native-runtime = { path = "../skippy-native-runtime", version = "0.80.15" }
 serde_json.workspace = true

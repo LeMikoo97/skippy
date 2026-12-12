@@ -21,10 +21,10 @@ dirs = "7"
 reqwest = { version = "0.13", default-features = false, features = ["json", "rustls"] }
 serde = { version = "1", features = ["derive"] }
 serde_json.workspace = true
-skippy-hardware-profile = { path = "../skippy-hardware-profile", version = "0.80.0" }
-skippy-native-runtime = { path = "../skippy-native-runtime", version = "0.80.0" }
-skippy-runtime = { path = "../skippy-runtime", version = "0.80.0" }
-skippy-serving = { path = "../skippy-serving", version = "0.80.0" }
+skippy-hardware-profile = { path = "../skippy-hardware-profile", version = "0.80.15" }
+skippy-native-runtime = { path = "../skippy-native-runtime", version = "0.80.15" }
+skippy-runtime = { path = "../skippy-runtime", version = "0.80.15" }
+skippy-serving = { path = "../skippy-serving", version = "0.80.15" }
 tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "macros"] }
 tracing = "0.1"
 uuid = { version = "1", features = ["v4"] }

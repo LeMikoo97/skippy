@@ -28,15 +28,15 @@ pdfium-render = { version = "0.9", default-features = false, features = ["pdfium
 rayon = "1.12"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-skippy-model-artifact = { path = "../skippy-model-artifact", version = "0.80.0" }
-skippy-inference-api = { path = "../skippy-inference-api", version = "0.80.0" }
+skippy-model-artifact = { path = "../skippy-model-artifact", version = "0.80.15" }
+skippy-inference-api = { path = "../skippy-inference-api", version = "0.80.15" }
 tempfile = "3"
 unicode-width = "0.2"
 tokenizers = { version = "0.22.2", default-features = false, features = ["onig"] }
 tokio = { version = "1", features = ["fs", "io-util", "macros", "net", "rt", "sync", "time"] }
 tokio-stream = { version = "0.1", features = ["sync"] }
 tracing = "0.1"
-onnx-protobuf = { package = "skippy-onnx-protobuf", path = "../skippy-onnx-protobuf", version = "0.80.0", optional = true }
+onnx-protobuf = { package = "skippy-onnx-protobuf", path = "../skippy-onnx-protobuf", version = "0.80.15", optional = true }
 # Keep the ONNX protobuf runtime on a patched release.
 protobuf = { version = "=3.7.2", optional = true }
 half = { version = "2", optional = true }
