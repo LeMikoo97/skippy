@@ -1,0 +1,8 @@
+# Inherit skippy_api core rules; boundary isolation permits ggml/gguf in src/laya/.
+InheritParentConfig: true
+Checks: >
+  skippy-no-lock-across-native-call,
+  skippy-const-native-mutation,
+  skippy-no-alloc-in-oom-handler,
+  skippy-span-buffer-extent
+HeaderFilterRegex: '.*/skippy_api/(include|src)/.*'

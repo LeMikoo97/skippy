@@ -1,7 +1,7 @@
 #include "llama/laya.h"
 
 #include "ggml-backend.h"
-#include "laya/laya.h"
+#include "laya_c.h"
 #include "skippy/narrow.h"
 
 #include <algorithm>
@@ -17,8 +17,13 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <type_traits>
 #include <utility>
 #include <vector>
+
+static_assert(std::is_standard_layout_v<laya_batch> && std::is_trivially_copyable_v<laya_batch>);
+static_assert(std::is_standard_layout_v<laya_c_hparams> &&
+              std::is_trivially_copyable_v<laya_c_hparams>);
 
 namespace skippy::llama {
 

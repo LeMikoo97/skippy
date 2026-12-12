@@ -2,6 +2,7 @@
 // question-type conversion, host scratch sizing, and greedy multi-pass
 // packing with per-pass token, position, sequence, and marker layouts.
 #include "laya.h"
+#include "laya_c.h"
 
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
@@ -21,6 +22,10 @@
 #include <type_traits>
 #include <utility>
 #include <vector>
+
+static_assert(std::is_standard_layout_v<laya_batch> && std::is_trivially_copyable_v<laya_batch>);
+static_assert(std::is_standard_layout_v<laya_c_hparams> &&
+              std::is_trivially_copyable_v<laya_c_hparams>);
 
 namespace {
 

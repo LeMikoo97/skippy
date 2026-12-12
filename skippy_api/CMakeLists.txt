@@ -199,6 +199,28 @@ if(SKIPPY_BUILD_LLAMA)
         )
   endif()
 
+  add_library(skippy_laya STATIC
+    src/laya/laya.cpp
+  )
+  add_library(Skippy::Laya ALIAS skippy_laya)
+  target_compile_features(skippy_laya PRIVATE cxx_std_23)
+  set_target_properties(skippy_laya PROPERTIES POSITION_INDEPENDENT_CODE ON)
+  target_compile_options(skippy_laya PRIVATE -Wall -Wextra -Wpedantic -Werror)
+  target_include_directories(skippy_laya
+    PUBLIC
+      $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+      $<INSTALL_INTERFACE:include>
+    PRIVATE
+      "${CMAKE_CURRENT_SOURCE_DIR}/src/laya"
+  )
+  if(SKIPPY_PREBUILT_LLAMA)
+    target_include_directories(skippy_laya SYSTEM PRIVATE
+      "${SKIPPY_LLAMA_SOURCE_DIR}/ggml/include"
+    )
+  else()
+    target_link_libraries(skippy_laya PRIVATE ggml)
+  endif()
+
   add_library(skippy_llama STATIC
     src/llama/backend.cpp
     src/llama/causal_readout.cpp
@@ -241,9 +263,9 @@ if(SKIPPY_BUILD_LLAMA)
     target_include_directories(skippy_llama PUBLIC
         "${SKIPPY_LLAMA_SOURCE_DIR}/include"
         "${SKIPPY_LLAMA_SOURCE_DIR}/ggml/include")
-    target_link_libraries(skippy_llama PUBLIC Skippy::Core)
+    target_link_libraries(skippy_llama PUBLIC Skippy::Core Skippy::Laya)
   else()
-    target_link_libraries(skippy_llama PUBLIC Skippy::Core llama llama-common)
+    target_link_libraries(skippy_llama PUBLIC Skippy::Core llama llama-common Skippy::Laya)
   endif()
 
   # Speech recognition: whisper.cpp built on this build's ggml targets rather
@@ -304,8 +326,6 @@ if(SKIPPY_BUILD_LLAMA)
   # Clef Jinja unit separate from unity builds too.
   target_include_directories(skippy_llama SYSTEM PRIVATE
     "${SKIPPY_LLAMA_SOURCE_DIR}/common"
-    "${SKIPPY_LLAMA_SOURCE_DIR}/tools"
-    "${SKIPPY_LLAMA_SOURCE_DIR}/tools/laya"
     "${SKIPPY_LLAMA_SOURCE_DIR}/vendor"
   )
   set_source_files_properties(src/llama/asr.cpp src/llama/clef.cpp PROPERTIES SKIP_UNITY_BUILD_INCLUSION ON)
@@ -664,7 +684,7 @@ endif()
 # orphans), never silent.
 if(PROJECT_IS_TOP_LEVEL)
   set(skippy_guard_targets
-    skippy_core skippy_llama skippy_api_tests skippy_api_llama_tests
+    skippy_core skippy_laya skippy_llama skippy_api_tests skippy_api_llama_tests
     fuzz_inventory fuzz_arena_slice fuzz_stage_plan_chain
     skippy_api_benchmarks skippy_api_ffi_benchmarks skippy_flash_attn_rows_perf
     skippy_api_planner_probe skippy_api_stage_pipeline_probe
@@ -704,10 +724,10 @@ if(PROJECT_IS_TOP_LEVEL)
   # the fuzz tree builds core-only and must not see them as orphans. The
   # platform seam is selected above: only the file this build compiled joins
   # the list, so the other OS's implementation is not an orphan either.
-  list(FILTER skippy_guard_tree_cpp EXCLUDE REGEX "^src/(llama|platform)/")
+  list(FILTER skippy_guard_tree_cpp EXCLUDE REGEX "^src/(llama|laya|platform)/")
   if(SKIPPY_BUILD_LLAMA)
     file(GLOB_RECURSE skippy_guard_llama_cpp CONFIGURE_DEPENDS RELATIVE
-      "${CMAKE_CURRENT_SOURCE_DIR}" "src/llama/*.cpp")
+      "${CMAKE_CURRENT_SOURCE_DIR}" "src/llama/*.cpp" "src/laya/*.cpp")
     list(APPEND skippy_guard_tree_cpp ${skippy_guard_llama_cpp})
   else()
     list(FILTER skippy_guard_tree_cpp EXCLUDE REGEX "^tests/(workloads_test|context_logprobs_test|receipts_llama_test|state_llama_test|chat_sampling_llama_test|events_llama_test|stage_execution_llama_test|mtp_llama_test)\\.cpp$")

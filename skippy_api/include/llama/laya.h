@@ -1,8 +1,9 @@
 #pragma once
 
 // Llama-backed Laya decision model: opens a standalone Laya GGUF via the
-// tools/laya C ABI, warms and reports memory, tokenises with the bundled
-// mmBERT Metaspace+BPE vocabulary, and evaluates packed decision reads.
+// standalone ggml laya_c C ABI (include/laya_c.h), warms and reports memory,
+// tokenises with the bundled mmBERT Metaspace+BPE vocabulary, and evaluates
+// packed decision reads.
 //
 // Ownership: `LayaModel` is a move-only single owner of its `laya_model`
 // (`laya_c_model_free`) and `laya_context` (`laya_c_free`); `context_` is

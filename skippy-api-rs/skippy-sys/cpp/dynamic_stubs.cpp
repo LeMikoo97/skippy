@@ -22,10 +22,10 @@
 // skippy_llama, when it found a whisper.cpp checkout: the table then exists
 // exactly when the archive references whisper entry points.
 
+#include "ggml-alloc.h"
 #include "ggml-backend.h"
 #include "ggml.h"
 #include "gguf.h"
-#include "laya/laya.h"
 #include "llama-receipt.h"
 #include "llama-stage-plan.h"
 #include "llama-stage.h"
@@ -50,28 +50,133 @@ namespace {
 // skippy_llama references, by declaring header then name.
 #define SKIPPY_SYS_ENTRY_POINTS(X)                                                                 \
     /* ggml.h */                                                                                   \
+    X(ggml_add, struct ggml_tensor*,                                                               \
+      (struct ggml_context * ctx, struct ggml_tensor * a, struct ggml_tensor * b), (ctx, a, b))    \
+    X(ggml_argsort, struct ggml_tensor*,                                                           \
+      (struct ggml_context * ctx, struct ggml_tensor * a, enum ggml_sort_order order),             \
+      (ctx, a, order))                                                                             \
     X(ggml_blck_size, int64_t, (enum ggml_type type), (type))                                      \
+    X(ggml_build_forward_expand, void, (struct ggml_cgraph * cgraph, struct ggml_tensor * tensor), \
+      (cgraph, tensor))                                                                            \
+    X(ggml_cast, struct ggml_tensor*,                                                              \
+      (struct ggml_context * ctx, struct ggml_tensor * a, enum ggml_type type), (ctx, a, type))    \
+    X(ggml_clamp, struct ggml_tensor*,                                                             \
+      (struct ggml_context * ctx, struct ggml_tensor * a, float min, float max),                   \
+      (ctx, a, min, max))                                                                          \
+    X(ggml_concat, struct ggml_tensor*,                                                            \
+      (struct ggml_context * ctx, struct ggml_tensor * a, struct ggml_tensor * b, int dim),        \
+      (ctx, a, b, dim))                                                                            \
+    X(ggml_cont, struct ggml_tensor*, (struct ggml_context * ctx, struct ggml_tensor * a),         \
+      (ctx, a))                                                                                    \
+    X(ggml_cont_2d, struct ggml_tensor*,                                                           \
+      (struct ggml_context * ctx, struct ggml_tensor * a, int64_t ne0, int64_t ne1),               \
+      (ctx, a, ne0, ne1))                                                                          \
+    X(ggml_cpy, struct ggml_tensor*,                                                               \
+      (struct ggml_context * ctx, struct ggml_tensor * a, struct ggml_tensor * b), (ctx, a, b))    \
+    X(ggml_div, struct ggml_tensor*,                                                               \
+      (struct ggml_context * ctx, struct ggml_tensor * a, struct ggml_tensor * b), (ctx, a, b))    \
+    X(ggml_dup_tensor, struct ggml_tensor*,                                                        \
+      (struct ggml_context * ctx, const struct ggml_tensor* src), (ctx, src))                      \
     X(ggml_free, void, (struct ggml_context * ctx), (ctx))                                         \
+    X(ggml_geglu_erf, struct ggml_tensor*, (struct ggml_context * ctx, struct ggml_tensor * a),    \
+      (ctx, a))                                                                                    \
+    X(ggml_gelu_erf, struct ggml_tensor*, (struct ggml_context * ctx, struct ggml_tensor * a),     \
+      (ctx, a))                                                                                    \
+    X(ggml_get_first_tensor, struct ggml_tensor*, (const struct ggml_context* ctx), (ctx))         \
+    X(ggml_get_next_tensor, struct ggml_tensor*,                                                   \
+      (const struct ggml_context* ctx, struct ggml_tensor* tensor), (ctx, tensor))                 \
+    X(ggml_get_rows, struct ggml_tensor*,                                                          \
+      (struct ggml_context * ctx, struct ggml_tensor * a, struct ggml_tensor * b), (ctx, a, b))    \
+    X(ggml_get_tensor, struct ggml_tensor*, (struct ggml_context * ctx, const char* name),         \
+      (ctx, name))                                                                                 \
     X(ggml_get_type_traits, const struct ggml_type_traits*, (enum ggml_type type), (type))         \
     X(ggml_init, struct ggml_context*, (struct ggml_init_params params), (params))                 \
+    X(ggml_log, struct ggml_tensor*, (struct ggml_context * ctx, struct ggml_tensor * a),          \
+      (ctx, a))                                                                                    \
     X(ggml_log_get, void, (ggml_log_callback * log_callback, void** user_data),                    \
       (log_callback, user_data))                                                                   \
+    X(ggml_mul, struct ggml_tensor*,                                                               \
+      (struct ggml_context * ctx, struct ggml_tensor * a, struct ggml_tensor * b), (ctx, a, b))    \
+    X(ggml_mul_mat, struct ggml_tensor*,                                                           \
+      (struct ggml_context * ctx, struct ggml_tensor * a, struct ggml_tensor * b), (ctx, a, b))    \
     X(ggml_nbytes, size_t, (const struct ggml_tensor* tensor), (tensor))                           \
+    X(ggml_neg, struct ggml_tensor*, (struct ggml_context * ctx, struct ggml_tensor * a),          \
+      (ctx, a))                                                                                    \
+    X(ggml_nelements, int64_t, (const struct ggml_tensor* tensor), (tensor))                       \
+    X(ggml_new_graph_custom, struct ggml_cgraph*,                                                  \
+      (struct ggml_context * ctx, size_t size, bool grads), (ctx, size, grads))                    \
     X(ggml_new_tensor, struct ggml_tensor*,                                                        \
       (struct ggml_context * ctx, enum ggml_type type, int n_dims, const int64_t* ne),             \
       (ctx, type, n_dims, ne))                                                                     \
+    X(ggml_new_tensor_1d, struct ggml_tensor*,                                                     \
+      (struct ggml_context * ctx, enum ggml_type type, int64_t ne0), (ctx, type, ne0))             \
+    X(ggml_new_tensor_2d, struct ggml_tensor*,                                                     \
+      (struct ggml_context * ctx, enum ggml_type type, int64_t ne0, int64_t ne1),                  \
+      (ctx, type, ne0, ne1))                                                                       \
+    X(ggml_norm, struct ggml_tensor*,                                                              \
+      (struct ggml_context * ctx, struct ggml_tensor * a, float eps), (ctx, a, eps))               \
+    X(ggml_permute, struct ggml_tensor*,                                                           \
+      (struct ggml_context * ctx, struct ggml_tensor * a, int axis0, int axis1, int axis2,         \
+       int axis3),                                                                                 \
+      (ctx, a, axis0, axis1, axis2, axis3))                                                        \
+    X(ggml_prec_set_acc, bool, (struct ggml_tensor * a, enum ggml_prec prec), (a, prec))           \
     X(ggml_quantize_chunk, size_t,                                                                 \
       (enum ggml_type type, const float* src, void* dst, int64_t start, int64_t nrows,             \
        int64_t n_per_row, const float* imatrix),                                                   \
       (type, src, dst, start, nrows, n_per_row, imatrix))                                          \
     X(ggml_quantize_requires_imatrix, bool, (enum ggml_type type), (type))                         \
+    X(ggml_relu, struct ggml_tensor*, (struct ggml_context * ctx, struct ggml_tensor * a),         \
+      (ctx, a))                                                                                    \
+    X(ggml_reshape_2d, struct ggml_tensor*,                                                        \
+      (struct ggml_context * ctx, struct ggml_tensor * a, int64_t ne0, int64_t ne1),               \
+      (ctx, a, ne0, ne1))                                                                          \
+    X(ggml_reshape_3d, struct ggml_tensor*,                                                        \
+      (struct ggml_context * ctx, struct ggml_tensor * a, int64_t ne0, int64_t ne1, int64_t ne2),  \
+      (ctx, a, ne0, ne1, ne2))                                                                     \
+    X(ggml_reshape_4d, struct ggml_tensor*,                                                        \
+      (struct ggml_context * ctx, struct ggml_tensor * a, int64_t ne0, int64_t ne1, int64_t ne2,   \
+       int64_t ne3),                                                                               \
+      (ctx, a, ne0, ne1, ne2, ne3))                                                                \
+    X(ggml_rope_ext, struct ggml_tensor*,                                                          \
+      (struct ggml_context * ctx, struct ggml_tensor * a, struct ggml_tensor * b,                  \
+       struct ggml_tensor * c, int n_dims, int mode, int n_ctx_orig, float freq_base,              \
+       float freq_scale, float ext_factor, float attn_factor, float beta_fast, float beta_slow),   \
+      (ctx, a, b, c, n_dims, mode, n_ctx_orig, freq_base, freq_scale, ext_factor, attn_factor,     \
+       beta_fast, beta_slow))                                                                      \
     X(ggml_row_size, size_t, (enum ggml_type type, int64_t ne), (type, ne))                        \
+    X(ggml_scale, struct ggml_tensor*,                                                             \
+      (struct ggml_context * ctx, struct ggml_tensor * a, float s), (ctx, a, s))                   \
+    X(ggml_scale_bias, struct ggml_tensor*,                                                        \
+      (struct ggml_context * ctx, struct ggml_tensor * a, float s, float b), (ctx, a, s, b))       \
+    X(ggml_set_input, void, (struct ggml_tensor * tensor), (tensor))                               \
     X(ggml_set_name, struct ggml_tensor*, (struct ggml_tensor * tensor, const char* name),         \
       (tensor, name))                                                                              \
+    X(ggml_soft_max, struct ggml_tensor*, (struct ggml_context * ctx, struct ggml_tensor * a),     \
+      (ctx, a))                                                                                    \
+    X(ggml_soft_max_ext, struct ggml_tensor*,                                                      \
+      (struct ggml_context * ctx, struct ggml_tensor * a, struct ggml_tensor * mask, float scale,  \
+       float max_bias),                                                                            \
+      (ctx, a, mask, scale, max_bias))                                                             \
+    X(ggml_sub, struct ggml_tensor*,                                                               \
+      (struct ggml_context * ctx, struct ggml_tensor * a, struct ggml_tensor * b), (ctx, a, b))    \
+    X(ggml_sum_rows, struct ggml_tensor*, (struct ggml_context * ctx, struct ggml_tensor * a),     \
+      (ctx, a))                                                                                    \
     X(ggml_tensor_overhead, size_t, (void), ())                                                    \
     X(ggml_time_us, int64_t, (void), ())                                                           \
+    X(ggml_transpose, struct ggml_tensor*, (struct ggml_context * ctx, struct ggml_tensor * a),    \
+      (ctx, a))                                                                                    \
     X(ggml_type_name, const char*, (enum ggml_type type), (type))                                  \
     X(ggml_type_size, size_t, (enum ggml_type type), (type))                                       \
+    X(ggml_view_1d, struct ggml_tensor*,                                                           \
+      (struct ggml_context * ctx, struct ggml_tensor * a, int64_t ne0, size_t offset),             \
+      (ctx, a, ne0, offset))                                                                       \
+    X(ggml_view_2d, struct ggml_tensor*,                                                           \
+      (struct ggml_context * ctx, struct ggml_tensor * a, int64_t ne0, int64_t ne1, size_t nb1,    \
+       size_t offset),                                                                             \
+      (ctx, a, ne0, ne1, nb1, offset))                                                             \
+    /* ggml-alloc.h */                                                                             \
+    X(ggml_backend_alloc_ctx_tensors_from_buft, struct ggml_backend_buffer*,                       \
+      (struct ggml_context * ctx, ggml_backend_buffer_type_t buft), (ctx, buft))                   \
     /* ggml-backend.h */                                                                           \
     X(ggml_backend_buffer_free, void, (ggml_backend_buffer_t buffer), (buffer))                    \
     X(ggml_backend_buffer_get_base, void*, (ggml_backend_buffer_t buffer), (buffer))               \
@@ -79,9 +184,12 @@ namespace {
     X(ggml_backend_buffer_get_type, ggml_backend_buffer_type_t, (ggml_backend_buffer_t buffer),    \
       (buffer))                                                                                    \
     X(ggml_backend_buffer_is_host, bool, (ggml_backend_buffer_t buffer), (buffer))                 \
+    X(ggml_backend_buffer_set_usage, void,                                                         \
+      (ggml_backend_buffer_t buffer, enum ggml_backend_buffer_usage usage), (buffer, usage))       \
     X(ggml_backend_buft_alloc_buffer, ggml_backend_buffer_t,                                       \
       (ggml_backend_buffer_type_t buft, size_t size), (buft, size))                                \
     X(ggml_backend_buft_get_device, ggml_backend_dev_t, (ggml_backend_buffer_type_t buft), (buft)) \
+    X(ggml_backend_buft_is_host, bool, (ggml_backend_buffer_type_t buft), (buft))                  \
     X(ggml_backend_dev_backend_reg, ggml_backend_reg_t, (ggml_backend_dev_t device), (device))     \
     X(ggml_backend_dev_by_name, ggml_backend_dev_t, (const char* name), (name))                    \
     X(ggml_backend_dev_by_type, ggml_backend_dev_t, (enum ggml_backend_dev_type type), (type))     \
@@ -89,15 +197,34 @@ namespace {
     X(ggml_backend_dev_get, ggml_backend_dev_t, (size_t index), (index))                           \
     X(ggml_backend_dev_get_props, void,                                                            \
       (ggml_backend_dev_t device, struct ggml_backend_dev_props * props), (device, props))         \
+    X(ggml_backend_dev_init, ggml_backend_t, (ggml_backend_dev_t device, const char* params),      \
+      (device, params))                                                                            \
     X(ggml_backend_dev_name, const char*, (ggml_backend_dev_t device), (device))                   \
     X(ggml_backend_dev_type, enum ggml_backend_dev_type, (ggml_backend_dev_t device), (device))    \
+    X(ggml_backend_free, void, (ggml_backend_t backend), (backend))                                \
+    X(ggml_backend_get_default_buffer_type, ggml_backend_buffer_type_t, (ggml_backend_t backend),  \
+      (backend))                                                                                   \
     X(ggml_backend_get_device, ggml_backend_dev_t, (ggml_backend_t backend), (backend))            \
+    X(ggml_backend_init_by_type, ggml_backend_t,                                                   \
+      (enum ggml_backend_dev_type type, const char* params), (type, params))                       \
     X(ggml_backend_load_all, void, (void), ())                                                     \
     X(ggml_backend_reg_count, size_t, (void), ())                                                  \
     X(ggml_backend_reg_get, ggml_backend_reg_t, (size_t index), (index))                           \
     X(ggml_backend_reg_get_proc_address, void*, (ggml_backend_reg_t reg, const char* name),        \
       (reg, name))                                                                                 \
     X(ggml_backend_reg_name, const char*, (ggml_backend_reg_t reg), (reg))                         \
+    X(ggml_backend_sched_alloc_graph, bool,                                                        \
+      (ggml_backend_sched_t sched, struct ggml_cgraph * graph), (sched, graph))                    \
+    X(ggml_backend_sched_free, void, (ggml_backend_sched_t sched), (sched))                        \
+    X(ggml_backend_sched_get_buffer_size, size_t,                                                  \
+      (ggml_backend_sched_t sched, ggml_backend_t backend), (sched, backend))                      \
+    X(ggml_backend_sched_graph_compute, enum ggml_status,                                          \
+      (ggml_backend_sched_t sched, struct ggml_cgraph * graph), (sched, graph))                    \
+    X(ggml_backend_sched_new, ggml_backend_sched_t,                                                \
+      (ggml_backend_t * backends, ggml_backend_buffer_type_t * bufts, int n_backends,              \
+       size_t graph_size, bool parallel, bool op_offload),                                         \
+      (backends, bufts, n_backends, graph_size, parallel, op_offload))                             \
+    X(ggml_backend_sched_reset, void, (ggml_backend_sched_t sched), (sched))                       \
     X(ggml_backend_tensor_get, void,                                                               \
       (const struct ggml_tensor* tensor, void* data, size_t offset, size_t size),                  \
       (tensor, data, offset, size))                                                                \
@@ -105,12 +232,22 @@ namespace {
       (const struct ggml_tensor* tensor, void* data, size_t offset, size_t size, size_t n_copies,  \
        size_t stride_tensor, size_t stride_data),                                                  \
       (tensor, data, offset, size, n_copies, stride_tensor, stride_data))                          \
+    X(ggml_backend_tensor_set, void,                                                               \
+      (struct ggml_tensor * tensor, const void* data, size_t offset, size_t size),                 \
+      (tensor, data, offset, size))                                                                \
     /* gguf.h */                                                                                   \
     X(gguf_add_tensor, void, (struct gguf_context * ctx, const struct ggml_tensor* tensor),        \
       (ctx, tensor))                                                                               \
     X(gguf_find_key, int64_t, (const struct gguf_context* ctx, const char* key), (ctx, key))       \
     X(gguf_free, void, (struct gguf_context * ctx), (ctx))                                         \
     X(gguf_get_alignment, size_t, (const struct gguf_context* ctx), (ctx))                         \
+    X(gguf_get_arr_data, const void*, (const struct gguf_context* ctx, int64_t key_id),            \
+      (ctx, key_id))                                                                               \
+    X(gguf_get_arr_n, size_t, (const struct gguf_context* ctx, int64_t key_id), (ctx, key_id))     \
+    X(gguf_get_arr_str, const char*, (const struct gguf_context* ctx, int64_t key_id, size_t i),   \
+      (ctx, key_id, i))                                                                            \
+    X(gguf_get_arr_type, enum gguf_type, (const struct gguf_context* ctx, int64_t key_id),         \
+      (ctx, key_id))                                                                               \
     X(gguf_get_data_offset, size_t, (const struct gguf_context* ctx), (ctx))                       \
     X(gguf_get_kv_type, enum gguf_type, (const struct gguf_context* ctx, int64_t key_id),          \
       (ctx, key_id))                                                                               \
@@ -125,7 +262,11 @@ namespace {
       (ctx, tensor_id))                                                                            \
     X(gguf_get_tensor_type, enum ggml_type, (const struct gguf_context* ctx, int64_t tensor_id),   \
       (ctx, tensor_id))                                                                            \
+    X(gguf_get_val_f32, float, (const struct gguf_context* ctx, int64_t key_id), (ctx, key_id))    \
+    X(gguf_get_val_str, const char*, (const struct gguf_context* ctx, int64_t key_id),             \
+      (ctx, key_id))                                                                               \
     X(gguf_get_val_u16, uint16_t, (const struct gguf_context* ctx, int64_t key_id), (ctx, key_id)) \
+    X(gguf_get_val_u32, uint32_t, (const struct gguf_context* ctx, int64_t key_id), (ctx, key_id)) \
     X(gguf_init_empty, struct gguf_context*, (void), ())                                           \
     X(gguf_init_from_file, struct gguf_context*,                                                   \
       (const char* fname, struct gguf_init_params params), (fname, params))                        \
@@ -658,35 +799,10 @@ namespace {
 #define SKIPPY_SYS_WHISPER_ENTRY_POINTS(X)
 #endif
 
-// The Laya decision-model runtime (tools/laya/laya.cpp) is optional in a bound
-// runtime bundle: every laya_c_* entry point libskippy_llama.a references, or
-// none of it.
-#define SKIPPY_SYS_LAYA_ENTRY_POINTS(X)                                                            \
-    X(laya_c_context_compute_bytes, size_t, (const struct laya_context* ctx), (ctx))               \
-    X(laya_c_encode, int32_t,                                                                      \
-      (struct laya_context * ctx, const struct laya_batch* batch, float* out_logits,               \
-       size_t logits_cap, float* out_act_logits, size_t act_logits_cap, char* err_buf,             \
-       size_t err_cap),                                                                            \
-      (ctx, batch, out_logits, logits_cap, out_act_logits, act_logits_cap, err_buf, err_cap))      \
-    X(laya_c_free, void, (struct laya_context * ctx), (ctx))                                       \
-    X(laya_c_init, int32_t,                                                                        \
-      (const struct laya_model* model, int32_t n_threads, struct laya_context** out_ctx,           \
-       char* err_buf, size_t err_cap),                                                             \
-      (model, n_threads, out_ctx, err_buf, err_cap))                                               \
-    X(laya_c_model_free, void, (struct laya_model * model), (model))                               \
-    X(laya_c_model_hparams, int32_t,                                                               \
-      (const struct laya_model* model, struct laya_c_hparams* out_hp), (model, out_hp))            \
-    X(laya_c_model_load_from_file, int32_t,                                                        \
-      (const char* fname, const char* device, struct laya_model** out_model, char* err_buf,        \
-       size_t err_cap),                                                                            \
-      (fname, device, out_model, err_buf, err_cap))                                                \
-    X(laya_c_model_on_accelerator, bool, (const struct laya_model* model), (model))                \
-    X(laya_c_model_weights_bytes, size_t, (const struct laya_model* model), (model))               \
-    X(laya_c_tokenize, int32_t,                                                                    \
-      (const struct laya_model* model, const char* text, size_t text_len, int32_t* out_tokens,     \
-       size_t capacity, size_t* out_count, char* err_buf, size_t err_cap),                         \
-      (model, text, text_len, out_tokens, capacity, out_count, err_buf, err_cap))
-
+// Laya (skippy_laya) is statically compiled into skippy-sys and calls ggml/gguf
+// directly through the bound dynamic runtime, so it becomes available as soon as
+// the mandatory ggml/gguf entry points in SKIPPY_SYS_ENTRY_POINTS succeed.
+//
 // DiffusionGemma system-one entry points are optional in an external bound
 // runtime: every llama_diffusion_* entry point or none of it.
 #define SKIPPY_SYS_DIFFUSION_ENTRY_POINTS(X)                                                       \
@@ -701,7 +817,6 @@ namespace {
 #define SKIPPY_SYS_COUNT(name, result, parameters, arguments) +1
 constexpr std::size_t kEntryPointCount = 0 SKIPPY_SYS_ENTRY_POINTS(SKIPPY_SYS_COUNT);
 constexpr std::size_t kWhisperEntryPointCount = 0 SKIPPY_SYS_WHISPER_ENTRY_POINTS(SKIPPY_SYS_COUNT);
-constexpr std::size_t kLayaEntryPointCount = 0 SKIPPY_SYS_LAYA_ENTRY_POINTS(SKIPPY_SYS_COUNT);
 constexpr std::size_t kDiffusionEntryPointCount =
     0 SKIPPY_SYS_DIFFUSION_ENTRY_POINTS(SKIPPY_SYS_COUNT);
 
@@ -710,7 +825,6 @@ constexpr std::size_t kDiffusionEntryPointCount =
     std::atomic<name##_fn> name##_target{nullptr};
 SKIPPY_SYS_ENTRY_POINTS(SKIPPY_SYS_TARGET)
 SKIPPY_SYS_WHISPER_ENTRY_POINTS(SKIPPY_SYS_TARGET)
-SKIPPY_SYS_LAYA_ENTRY_POINTS(SKIPPY_SYS_TARGET)
 SKIPPY_SYS_DIFFUSION_ENTRY_POINTS(SKIPPY_SYS_TARGET)
 
 using ggml_backend_set_buffer_event_callback_fn =
@@ -767,7 +881,6 @@ std::atomic<bool> g_runtime_events_available{false};
 // namespace would take away.
 SKIPPY_SYS_ENTRY_POINTS(SKIPPY_SYS_STUB)
 SKIPPY_SYS_WHISPER_ENTRY_POINTS(SKIPPY_SYS_STUB)
-SKIPPY_SYS_LAYA_ENTRY_POINTS(SKIPPY_SYS_STUB)
 SKIPPY_SYS_DIFFUSION_ENTRY_POINTS(SKIPPY_SYS_STUB)
 
 extern "C" void
@@ -849,6 +962,7 @@ extern "C" bool skippy_sys_bind_dynamic_symbols(const void* (*lookup)(const char
         }
         std::fputc('\n', stderr);
         std::fflush(stderr);
+        g_laya_available.store(false, std::memory_order_release);
         g_runtime_events_available.store(false, std::memory_order_release);
         return false;
     }
@@ -862,6 +976,7 @@ extern "C" bool skippy_sys_bind_dynamic_symbols(const void* (*lookup)(const char
                      static_cast<unsigned long long>(runtime_fingerprint),
                      static_cast<unsigned long long>(SKIPPY_EXPECTED_ABI_FINGERPRINT));
         std::fflush(stderr);
+        g_laya_available.store(false, std::memory_order_release);
         g_runtime_events_available.store(false, std::memory_order_release);
         return false;
     }
@@ -871,6 +986,7 @@ extern "C" bool skippy_sys_bind_dynamic_symbols(const void* (*lookup)(const char
     name##_target.store(name##_resolved, std::memory_order_release);
     SKIPPY_SYS_ENTRY_POINTS(SKIPPY_SYS_STORE)
     ggml_abort_target.store(ggml_abort_resolved, std::memory_order_release);
+    g_laya_available.store(true, std::memory_order_release);
 
     // whisper.cpp binds all or nothing as well, but nothing is not a failure:
     // a runtime bundle built without speech recognition exports none of it.
@@ -896,24 +1012,6 @@ extern "C" bool skippy_sys_bind_dynamic_symbols(const void* (*lookup)(const char
     // Published after the pointers it speaks for; the acquire in
     // skippy_sys_dynamic_whisper_available orders it before their reads.
     g_whisper_available.store(whisper_complete, std::memory_order_release);
-
-#define SKIPPY_SYS_LAYA_RESOLVE(name, result, parameters, arguments)                               \
-    const name##_fn name##_resolved =                                                              \
-        reinterpret_cast<name##_fn>(const_cast<void*>(lookup(#name, ctx)));
-    SKIPPY_SYS_LAYA_ENTRY_POINTS(SKIPPY_SYS_LAYA_RESOLVE)
-
-    std::size_t laya_missing_count = 0;
-#define SKIPPY_SYS_LAYA_NOTE_MISSING(name, result, parameters, arguments)                          \
-    if (name##_resolved == nullptr) {                                                              \
-        ++laya_missing_count;                                                                      \
-    }
-    SKIPPY_SYS_LAYA_ENTRY_POINTS(SKIPPY_SYS_LAYA_NOTE_MISSING)
-    const bool laya_complete = kLayaEntryPointCount != 0 && laya_missing_count == 0;
-
-#define SKIPPY_SYS_LAYA_STORE(name, result, parameters, arguments)                                 \
-    name##_target.store(laya_complete ? name##_resolved : nullptr, std::memory_order_release);
-    SKIPPY_SYS_LAYA_ENTRY_POINTS(SKIPPY_SYS_LAYA_STORE)
-    g_laya_available.store(laya_complete, std::memory_order_release);
 
 #define SKIPPY_SYS_DIFFUSION_RESOLVE(name, result, parameters, arguments)                          \
     const name##_fn name##_resolved =                                                              \

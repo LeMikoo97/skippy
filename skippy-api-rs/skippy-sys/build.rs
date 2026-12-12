@@ -164,6 +164,7 @@ fn main() {
     let libraries = find_libraries(&build_root, &llama, &whisper, mode);
     if llama.is_some() {
         link(&libraries, "skippy_llama");
+        link(&libraries, "skippy_laya");
     }
     link(&libraries, "skippy_core");
     if mode == LinkMode::Standalone {
@@ -207,12 +208,8 @@ fn main() {
         bridge.define("SKIPPY_EXPECTED_ABI_FINGERPRINT", Some(format!("UINT64_C(0x{fp:016x})").as_str()));
     }
     match (&llama, mode) {
-        (Some(llama), LinkMode::DynamicLoader) => {
-            bridge
-                .file("cpp/dynamic_stubs.cpp")
-                .define("SKIPPY_SYS_DYNAMIC_LOADER", "1")
-                .include(llama.join("tools"))
-                .include(llama.join("tools/laya"));
+        (Some(_llama), LinkMode::DynamicLoader) => {
+            bridge.file("cpp/dynamic_stubs.cpp").define("SKIPPY_SYS_DYNAMIC_LOADER", "1");
             if let Some(whisper) = &whisper {
                 // The whisper stubs are declared by the same header
                 // libskippy_llama.a was compiled with, like the rest of the table.
@@ -340,6 +337,7 @@ fn find_libraries(
     let mut required: Vec<&str> = vec!["skippy_core"];
     if llama.is_some() {
         required.push("skippy_llama");
+        required.push("skippy_laya");
     }
     if mode == LinkMode::Standalone {
         required.push("llama");
