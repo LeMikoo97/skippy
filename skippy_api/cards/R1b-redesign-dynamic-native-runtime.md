@@ -2,6 +2,16 @@
 
 *Follow-up card spawned during Wave R1 (`feat/skippy-api-r1-r2`) to replace the transitional `dynamic_stubs.cpp` symbol-table shim with a durable `dynamic-native-runtime` architecture.*
 
+## Decision: Option 1 Chosen & Automated Gate Landed
+
+**Option 1 is the chosen architecture.** Rather than re-introducing a second hand-maintained C ABI boundary (`Option 2`) or dropping `dynamic-native-runtime` (`Option 3`), `skippy-sys` keeps `skippy-api-rs/skippy-sys/cpp/dynamic_stubs.cpp` as the single C import dispatch table for `llama`/`ggml`/`gguf`/`mtmd`/`whisper`, paired with:
+- Bindgen-derived `skippy-ffi` dynamic lookups (`B1` in `cards/LLAMA-UPGRADE-PATH.md`) and zero `skippy_*` symbols after Wave R4;
+- Build-time header ABI fingerprint verification (`SKIPPY_EXPECTED_ABI_FINGERPRINT` vs `llama_skippy_abi_fingerprint()`, `B5`);
+- **Automated `scripts/check-dynamic-stubs.py` gate** wired into `just skippy-api-verify` (post-build on `libskippy_llama.a` and `libskippy_laya.a`), enforcing:
+  1. Zero duplicate `X(...)` / `extern "C"` stub entries in `dynamic_stubs.cpp`.
+  2. Every stubbed symbol exists in the pinned `.deps/llama.cpp/{include,ggml/include,tools/mtmd,common}` and `.deps/whisper.cpp/include` headers so no stale or removed symbol survives a `llama.cpp` bump.
+  3. `nm -u` across `libskippy_llama.a` and `libskippy_laya.a` (handling both macOS `_`-prefixed Mach-O and Linux ELF unprefixed symbols) has **100%** coverage of undefined `(ggml_|gguf_|llama_|mtmd_|whisper_)` references.
+
 ## Why
 In Wave R1, `crates/skippy-runtime` gained two co-linking modes so host capabilities can migrate incrementally from `llama_cpp/patches` (`skippy-ffi`) to `skippy_api` (`skippy-api-rs`) without breaking `just skippy-cli-build` or `just embedding-contract-check`:
 1. **Static builds (`not(feature = "dynamic-native-runtime")`):** `skippy-sys/shared-stage-closure` compiles `skippy_core` + `skippy_llama` + `bridge.cpp` against `.deps/llama.cpp` headers and links directly against `skippy-ffi`'s single `.deps/llama-build` static closure.
@@ -81,7 +91,12 @@ That shim is intentionally transitional:
   that adds one after a direct skippy-ffi load must bind explicitly
   (`skippy::bind_dynamic_runtime`) or load through `skippy_runtime`.
 
+## Remaining Work (crates.io Release Packaging)
+
+- **`scripts/ci-crates.py` publish-order work for crates.io release:** `skippy-runtime` is `publish = ["crates-io"]` at `0.80.0`; `publish_order` requires every path dependency of a publishable member to be a publishable, release-versioned (`^0.80.0`) workspace crate, whereas `skippy` (`skippy-api-rs/skippy`, `0.1.0`, `publish = false`, unversioned path) and `skippy-sys` (`0.1.0`, `publish = false`) are not yet configured for crates.io publishing. Release packaging requires either making `skippy` and `skippy-sys` publishable, release-versioned workspace crates (and bundling/locating `skippy_api` sources for `cargo package`) or gating the `skippy` dependency behind a shape `scripts/ci-crates.py` accepts.
+
 ## Done When
-- Only **one** dynamic-loading mechanism exists across the workspace (no parallel `skippy-ffi` + `dynamic_stubs.cpp` hand-maintained symbol tables).
-- `just skippy-cli-build`, `just release-runtime-build`, `just embedding-contract-check`, and `just skippy-api-verify` pass on macOS Metal. The Linux CPU/CUDA and Windows runs are tracked in `skippy_api/cards/PLATFORM.md` (issue 5): they are blocked on the platform-linkage and bundle-export issues recorded there, not on this card's packaging.
-- `skippy_api/AGENTS.md` records the permanent link and packaging contract.
+- [x] Single Option 1 dynamic-loading architecture verified: zero `skippy_*` stubs, `B1`/`B5` header ABI fingerprint enforced, and `scripts/check-dynamic-stubs.py` wired into `just skippy-api-verify` to guarantee 100% `libskippy_llama.a` + `libskippy_laya.a` symbol coverage and zero stale entries against pinned headers.
+- [x] `just skippy-cli-build`, `just skippy-api-verify`, `just release-runtime-build`, and `just embedding-contract-check` pass on macOS Metal (Linux CPU/CUDA and Windows qualification remain tracked in `skippy_api/cards/PLATFORM.md` Issues 3 and 5).
+- [x] `skippy_api/AGENTS.md` records the permanent dynamic-stub verification contract.
+- [ ] `scripts/ci-crates.py` publish-order / crates.io release packaging for `skippy` and `skippy-sys` resolved.

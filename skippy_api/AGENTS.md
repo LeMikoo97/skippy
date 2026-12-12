@@ -261,19 +261,31 @@ have your context, and this file is the only thing that survives it.
     `skippy_sys`'s rlib before `skippy_ffi`'s because `crates/skippy-runtime/src/lib.rs`
     resolves `skippy_ffi` before `skippy`; keep that order, since a single-pass
     linker (GNU ld) needs the dependent first.
-  - `dynamic-loader` links no llama.cpp at all. `skippy-api-rs/skippy-sys/cpp/dynamic_stubs.cpp` defines
-    every entry point `libskippy_llama.a` leaves undefined (its table is
-    `nm -u libskippy_llama.a | grep -E '_?(ggml_|llama_|skippy_)'`, 61 today) as
-    an `extern "C"` stub behind an `std::atomic` function pointer, and
+  - `dynamic-loader` links no llama.cpp at all (`R1b` Option 1).
+    `skippy-api-rs/skippy-sys/cpp/dynamic_stubs.cpp` defines every
+    `(ggml_|gguf_|llama_|mtmd_|whisper_)` entry point `libskippy_llama.a` and
+    `libskippy_laya.a` leave undefined (zero `skippy_*` symbols remain) as an
+    `extern "C"` stub behind an `std::atomic` function pointer, and
     `skippy_runtime::load_native_runtime_librar*` binds them right after
-    skippy-ffi loads a bundle (`skippy_ffi::lookup_loaded_symbol`), failing the
-    load when the bundle lacks one. An unbound stub names itself on stderr and
-    aborts; it never calls through null. A build without a prepared llama.cpp
-    checkout (`git archive`, `scripts/embedding-consumer.py`) compiles the
-    bridge with `SKIPPY_SYS_CORE_ONLY` (core only, every workload a typed
+    skippy-ffi loads a bundle (`skippy_ffi::lookup_loaded_symbol`), verifying
+    exact header ABI parity via `SKIPPY_EXPECTED_ABI_FINGERPRINT`
+    (`llama_skippy_abi_fingerprint()`) and failing the load when the bundle
+    lacks a mandatory symbol or mismatches. An unbound stub names itself on
+    stderr and aborts; it never calls through null. A build without a prepared
+    llama.cpp checkout (`git archive`, `scripts/embedding-consumer.py`) compiles
+    the bridge with `SKIPPY_SYS_CORE_ONLY` (core only, every workload a typed
     failure) instead of failing. When Cargo unifies both features,
-    `dynamic-loader` wins. Adding a `skippy_llama` call to a new llama.cpp or
-    skippy entry point means adding its row to that table.
+    `dynamic-loader` wins.
+    **Permanent dynamic-stub verification contract:** `uv run
+    scripts/check-dynamic-stubs.py` (invoked by `just skippy-api-verify` with
+    `--build-dir` and `--require-archives`) verifies (1) zero duplicate entries
+    in `skippy-api-rs/skippy-sys/cpp/dynamic_stubs.cpp`, (2) every stubbed symbol
+    exists in the pinned `.deps/llama.cpp` / `.deps/whisper.cpp` headers so no
+    stale entry survives a native bump, and (3) `nm -u` across
+    `libskippy_llama.a` and `libskippy_laya.a` has 100% coverage of undefined
+    `(ggml_|gguf_|llama_|mtmd_|whisper_)` references. Adding a `skippy_llama` or
+    `skippy_laya` call to a new native entry point requires adding its `X(...)`
+    row to `dynamic_stubs.cpp`; `just skippy-api-verify` fails loudly otherwise.
 
 ## Never modify llama.cpp from here
 

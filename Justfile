@@ -392,6 +392,7 @@ skippy-api-verify embed_model="" rerank_model="":
       -DSKIPPY_API_BUILD_PLANNER_PROBE=ON \
       -DSKIPPY_LINK_COMPILE_COMMANDS=OFF
     cmake --build "$build_dir" --parallel
+    uv run scripts/check-dynamic-stubs.py --build-dir "$build_dir" --require-archives
     ctest --test-dir "$build_dir" --output-on-failure --no-tests=error --stop-on-failure
     just skippy-api-asan
     cargo fmt --manifest-path skippy-api-rs/Cargo.toml --all --check
