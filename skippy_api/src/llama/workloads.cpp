@@ -5,6 +5,7 @@
 #include "llama/decode_checked.h"
 #include "llama/quiesced_context.h"
 #include "normalize.h"
+#include "range_collect.h"
 #include "rerank_template.h"
 #include "skippy/narrow.h"
 
@@ -255,8 +256,8 @@ tokenize_rerank_prompt(const llama_vocab* vocab, const std::string& prompt) {
         return fail(BorrowedWorkloadErrorCode::ModelError, "failed to tokenize rerank input");
     }
     native_tokens.resize(*actual);
-    return native_tokens | std::views::transform([](llama_token id) { return Token{id}; }) |
-           std::ranges::to<std::vector>();
+    return skippy::to_vector(native_tokens |
+                             std::views::transform([](llama_token id) { return Token{id}; }));
 }
 
 // NOLINTEND(skippy-no-raw-pointer)

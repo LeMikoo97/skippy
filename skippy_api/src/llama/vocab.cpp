@@ -1,5 +1,6 @@
 #include "llama/vocab.h"
 
+#include "range_collect.h"
 #include "skippy/narrow.h"
 
 #include <algorithm>
@@ -100,9 +101,8 @@ std::expected<std::optional<std::vector<Token>>, VocabFailure> vocab_tokenize_bo
         return std::optional<std::vector<Token>>{std::nullopt};
     }
     native_tokens.resize(*count);
-    return std::optional<std::vector<Token>>{
-        native_tokens | std::views::transform([](llama_token id) { return Token{id}; }) |
-        std::ranges::to<std::vector>()};
+    return std::optional<std::vector<Token>>{skippy::to_vector(
+        native_tokens | std::views::transform([](llama_token id) { return Token{id}; }))};
 }
 
 std::expected<std::vector<std::uint8_t>, VocabFailure> vocab_detokenize_bytes(

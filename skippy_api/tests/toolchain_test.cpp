@@ -21,3 +21,13 @@ TEST(Toolchain, SkippyDeleteFallbackCanGo) {
     GTEST_SKIP() << "no C++26 deleted-function reasons in this language mode; fallback stays";
 #endif
 }
+
+TEST(Toolchain, RangesToFallbackCanGo) {
+#if defined(__cpp_lib_ranges_to_container) && __cpp_lib_ranges_to_container >= 202202L
+    // This stdlib could drop skippy::to_vector / skippy::to_string; the project
+    // floor (Ubuntu 24.04 GCC 13 libstdc++) still needs the fallback.
+    GTEST_SUCCEED() << "stdlib has std::ranges::to; fallback goes when GCC 13 floor rises";
+#else
+    GTEST_SKIP() << "stdlib lacks std::ranges::to; range_collect.h fallback stays";
+#endif
+}

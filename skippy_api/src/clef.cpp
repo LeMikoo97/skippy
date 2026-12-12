@@ -1,4 +1,5 @@
 #include "clef.h"
+#include "range_collect.h"
 
 #include <algorithm>
 #include <cstddef>
@@ -36,10 +37,10 @@ struct Segment {
 // nothing for an empty prompt, hence the first arm.
 [[nodiscard]] std::vector<std::string_view> split_pieces(std::string_view rendered) {
     if (rendered.empty()) return {std::string_view{}};
-    return std::views::split(rendered, kClefSep) | std::views::transform([](const auto& piece) {
-               return std::string_view{piece.begin(), piece.end()};
-           }) |
-           std::ranges::to<std::vector>();
+    return skippy::to_vector(std::views::split(rendered, kClefSep) |
+                             std::views::transform([](const auto& piece) {
+                                 return std::string_view{piece.begin(), piece.end()};
+                             }));
 }
 
 [[nodiscard]] Segment strip_mark(std::string_view piece) {
@@ -65,8 +66,8 @@ struct Segment {
 } // namespace
 
 std::string clef_escape_marker(std::string_view input) {
-    return input | std::views::split(kClefMarker) | std::views::join_with(kClefMarkerEscaped) |
-           std::ranges::to<std::string>();
+    return skippy::to_string(input | std::views::split(kClefMarker) |
+                             std::views::join_with(kClefMarkerEscaped));
 }
 
 std::expected<ClefOrder, ClefFailure> clef_parse_question_order(std::string_view type_name) {
@@ -83,7 +84,7 @@ std::expected<std::vector<ClefPiece>, ClefFailure>
 clef_split_rendered_prompt(std::string_view rendered, std::span<const ClefOrder> question_orders,
                            std::size_t expected_options) {
     const std::vector<Segment> segments =
-        split_pieces(rendered) | std::views::transform(strip_mark) | std::ranges::to<std::vector>();
+        skippy::to_vector(split_pieces(rendered) | std::views::transform(strip_mark));
 
     // The marks must account for the whole request: every requested order is
     // taken by one question, which also bounds order_of's reads, and the
@@ -95,13 +96,12 @@ clef_split_rendered_prompt(std::string_view rendered, std::span<const ClefOrder>
     if (!questions_accounted || !options_accounted) return std::unexpected(unexpected_layout());
 
     std::size_t i_question = 0;
-    return segments | std::views::transform([&](const Segment& segment) {
-               return ClefPiece{
-                   .text = std::string{segment.text},
-                   .order = order_of(segment, question_orders, i_question),
-               };
-           }) |
-           std::ranges::to<std::vector>();
+    return skippy::to_vector(segments | std::views::transform([&](const Segment& segment) {
+                                 return ClefPiece{
+                                     .text = std::string{segment.text},
+                                     .order = order_of(segment, question_orders, i_question),
+                                 };
+                             }));
 }
 
 } // namespace skippy

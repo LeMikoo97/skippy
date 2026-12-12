@@ -1,4 +1,5 @@
 #include "system_one.h"
+#include "range_collect.h"
 
 #include <algorithm>
 #include <cmath>
@@ -96,13 +97,13 @@ SystemOneReadPlan::make(std::size_t canvas_token_count, std::span<const Token> l
         return std::unexpected(invalid_arg("system-one label ranges must not overlap"));
     }
 
-    auto ranges = slots | std::views::transform([](const SystemOneSlot& slot) noexcept {
-                      return LabelRange{
-                          .offset = slot.label_token_offset,
-                          .count = slot.label_token_count,
-                      };
-                  }) |
-                  std::ranges::to<std::vector>();
+    auto ranges =
+        skippy::to_vector(slots | std::views::transform([](const SystemOneSlot& slot) noexcept {
+                              return LabelRange{
+                                  .offset = slot.label_token_offset,
+                                  .count = slot.label_token_count,
+                              };
+                          }));
     std::ranges::sort(ranges, {}, &LabelRange::offset);
 
     std::size_t cursor = 0;

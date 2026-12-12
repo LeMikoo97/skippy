@@ -8,6 +8,7 @@
 #include "json.h"
 #include "llama/context_capacity.h"
 #include "llama/quiesced_context.h"
+#include "range_collect.h"
 #include "skippy/narrow.h"
 
 #include <algorithm>
@@ -283,8 +284,8 @@ std::expected<std::vector<Token>, ClefFailure> tokenize_piece(const llama_vocab&
         return fail(ClefErrorCode::RuntimeError, "failed to tokenize clef piece");
     }
     native_tokens.resize(*token_count);
-    return native_tokens | std::views::transform([](llama_token id) { return Token{id}; }) |
-           std::ranges::to<std::vector>();
+    return skippy::to_vector(native_tokens |
+                             std::views::transform([](llama_token id) { return Token{id}; }));
 }
 
 std::expected<float, ClefFailure> read_option_score(llama_context& context,

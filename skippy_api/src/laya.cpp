@@ -1,4 +1,5 @@
 #include "laya.h"
+#include "range_collect.h"
 
 #include <algorithm>
 #include <cstddef>
@@ -165,10 +166,10 @@ laya_plan_read_passes(const LayaSequenceBudget& budget, std::span<const std::int
         }
     }
 
-    return group_passes(sequences, max_len) | std::views::transform([&](const PassRange& range) {
-               return pack_pass(range, inputs, sequences);
-           }) |
-           std::ranges::to<std::vector>();
+    return skippy::to_vector(group_passes(sequences, max_len) |
+                             std::views::transform([&](const PassRange& range) {
+                                 return pack_pass(range, inputs, sequences);
+                             }));
 }
 
 } // namespace skippy

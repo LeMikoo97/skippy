@@ -2,6 +2,7 @@
 
 #include "ggml.h"
 #include "gguf.h"
+#include "range_collect.h"
 #include "skippy/narrow.h"
 
 #include <algorithm>
@@ -451,17 +452,17 @@ ModelPackageInfo::open(const std::filesystem::path& path) {
         return std::unexpected(std::move(source.error()));
     }
 
-    auto infos = source->tensors | std::views::transform([](const ParsedTensorMeta& meta) {
-                     return PackageTensorInfo{
-                         .name = meta.name,
-                         .layer_index = meta.layer_index,
-                         .role = meta.role,
-                         .ggml_type = meta.raw_type,
-                         .byte_size = meta.byte_size,
-                         .element_count = meta.element_count,
-                     };
-                 }) |
-                 std::ranges::to<std::vector>();
+    auto infos =
+        skippy::to_vector(source->tensors | std::views::transform([](const ParsedTensorMeta& meta) {
+                              return PackageTensorInfo{
+                                  .name = meta.name,
+                                  .layer_index = meta.layer_index,
+                                  .role = meta.role,
+                                  .ggml_type = meta.raw_type,
+                                  .byte_size = meta.byte_size,
+                                  .element_count = meta.element_count,
+                              };
+                          }));
 
     return ModelPackageInfo{std::move(source->ctx), std::move(infos)};
 }

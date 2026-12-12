@@ -1,6 +1,7 @@
 #include "llama/chat_sampling.h"
 
 #include "llama/quiesced_context.h"
+#include "range_collect.h"
 #include "skippy/narrow.h"
 
 #include <algorithm>
@@ -268,9 +269,8 @@ tokenize_text(const llama_vocab& vocab, std::string_view text) {
         return fail(ChatSamplerError::InitFailed, "llama_tokenize returned negative token count");
     }
     tokens.resize(*count);
-    return tokens |
-           std::views::transform([](llama_token id) noexcept { return skippy::Token{id}; }) |
-           std::ranges::to<std::vector>();
+    return skippy::to_vector(
+        tokens | std::views::transform([](llama_token id) noexcept { return skippy::Token{id}; }));
 }
 
 [[nodiscard]] std::vector<std::uint64_t> build_utf8_complete_bits(const llama_vocab& vocab,
@@ -642,10 +642,9 @@ build_grammar_sampler(const llama_vocab& vocab, const skippy::ChatSamplingMetada
     }
 
     // NOLINTBEGIN(skippy-no-raw-pointer): C ABI string array for llama_sampler_init_grammar_lazy_patterns
-    auto trigger_patterns_c =
+    auto trigger_patterns_c = skippy::to_vector(
         trigger_patterns |
-        std::views::transform([](const std::string& pattern) noexcept { return pattern.c_str(); }) |
-        std::ranges::to<std::vector>();
+        std::views::transform([](const std::string& pattern) noexcept { return pattern.c_str(); }));
 
     LlamaSamplerPtr grammar{llama_sampler_init_grammar_lazy_patterns(
         &vocab, metadata.grammar.c_str(), metadata.grammar_root.c_str(),
@@ -750,9 +749,9 @@ append_stage(LlamaSamplerPtr& chain, LlamaSamplerPtr stage, std::string_view sta
     if (suppressed == nullptr || count <= 0) return {};
     const auto n = skippy::narrow<std::size_t>(count);
     if (!n) return {};
-    return std::span<const llama_token>{suppressed, *n} |
-           std::views::transform([](llama_token id) noexcept { return skippy::Token{id}; }) |
-           std::ranges::to<std::vector>();
+    return skippy::to_vector(
+        std::span<const llama_token>{suppressed, *n} |
+        std::views::transform([](llama_token id) noexcept { return skippy::Token{id}; }));
 }
 
 [[nodiscard]] std::vector<skippy::Token> read_eog_tokens(const llama_vocab& vocab,
@@ -778,10 +777,9 @@ append_one_sampler_kind(LlamaSamplerPtr& chain, const llama_vocab& vocab, std::i
                             "penalties");
     case skippy::SamplerKind::dry: {
         // NOLINTBEGIN(skippy-no-raw-pointer): C ABI string array for llama_sampler_init_dry
-        auto breakers_c =
+        auto breakers_c = skippy::to_vector(
             spec.dry_sequence_breakers |
-            std::views::transform([](const std::string& s) noexcept { return s.c_str(); }) |
-            std::ranges::to<std::vector>();
+            std::views::transform([](const std::string& s) noexcept { return s.c_str(); }));
         return append_stage(
             chain,
             LlamaSamplerPtr{llama_sampler_init_dry(&vocab, spec.dry_multiplier, spec.dry_base,
@@ -891,14 +889,13 @@ append_merged_logit_biases(LlamaSamplerPtr& chain, const llama_vocab& vocab, std
 
     if (merged_biases.empty()) return merged_biases;
 
-    const auto native_biases = merged_biases |
-                               std::views::transform([](const skippy::LogitBias& entry) noexcept {
-                                   return llama_logit_bias{
-                                       .token = std::to_underlying(entry.token),
-                                       .bias = entry.bias,
-                                   };
-                               }) |
-                               std::ranges::to<std::vector>();
+    const auto native_biases = skippy::to_vector(
+        merged_biases | std::views::transform([](const skippy::LogitBias& entry) noexcept {
+            return llama_logit_bias{
+                .token = std::to_underlying(entry.token),
+                .bias = entry.bias,
+            };
+        }));
     const auto n_biases = skippy::narrow<std::int32_t>(native_biases.size());
     if (!n_biases) {
         return fail(ChatSamplerError::InvalidArgument, "merged logit_bias count overflows int32");

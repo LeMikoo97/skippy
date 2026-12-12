@@ -2,6 +2,7 @@
 // a question type names one decision order, and a rendered prompt splits back
 // into the pieces the head reads, each with its order.
 #include "clef.h"
+#include "range_collect.h"
 
 #include <gtest/gtest.h>
 
@@ -30,15 +31,14 @@ using skippy::kClefSep;
 using Piece = std::pair<std::string, ClefOrder>;
 
 std::vector<Piece> pieces_of(const std::vector<ClefPiece>& pieces) {
-    return pieces | std::views::transform([](const ClefPiece& piece) {
-               return Piece{piece.text, piece.order};
-           }) |
-           std::ranges::to<std::vector>();
+    return skippy::to_vector(pieces | std::views::transform([](const ClefPiece& piece) {
+                                 return Piece{piece.text, piece.order};
+                             }));
 }
 
 // The prompt the template renders from these pieces, in order.
 std::string join(std::initializer_list<std::string_view> pieces) {
-    return pieces | std::views::join_with(kClefSep) | std::ranges::to<std::string>();
+    return skippy::to_string(pieces | std::views::join_with(kClefSep));
 }
 
 void expect_layout_failure(const std::expected<std::vector<ClefPiece>, ClefFailure>& result) {
@@ -198,9 +198,8 @@ RC_GTEST_PROP(ClefSplit, EscapedPiecesSplitBackOutTextAndUnmarked,
               (std::vector<std::string> texts)) {
     RC_PRE(!texts.empty());
     const auto escaped =
-        texts | std::views::transform(skippy::clef_escape_marker) | std::ranges::to<std::vector>();
-    const std::string rendered =
-        escaped | std::views::join_with(kClefSep) | std::ranges::to<std::string>();
+        skippy::to_vector(texts | std::views::transform(skippy::clef_escape_marker));
+    const std::string rendered = skippy::to_string(escaped | std::views::join_with(kClefSep));
 
     const auto pieces = skippy::clef_split_rendered_prompt(rendered, {}, 0);
 
