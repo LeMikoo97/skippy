@@ -28,6 +28,7 @@ pub const LLAMA_STAGE_PLAN_PROFILE_DESC_V1_ABI_VERSION: u32 = 1;
 pub const LLAMA_STAGE_PLAN_VALUE_DESC_V1_ABI_VERSION: u32 = 1;
 pub const LLAMA_STAGE_PLAN_STATE_DESC_V1_ABI_VERSION: u32 = 1;
 pub const LLAMA_STAGE_PLAN_MAX_DIMS: u32 = 4;
+pub const LLAMA_RECEIPT_STRUCT_ABI_VERSION: u32 = 1;
 #[repr(u32)]
 #[derive(Debug, Copy, Clone, Hash, PartialEq, Eq)]
 pub enum ggml_type {
@@ -1241,6 +1242,8 @@ pub enum llama_receipt_tensor_flag {
 #[repr(C)]
 #[derive(Debug, Copy, Clone, PartialEq)]
 pub struct llama_receipt_tensor {
+    pub abi_version: u32,
+    pub struct_size: u32,
     pub layer: i32,
     #[doc = " A llama_receipt_tensor_kind."]
     pub kind: i32,
@@ -1278,6 +1281,8 @@ pub enum llama_receipt_attention_window_kind {
 #[repr(C)]
 #[derive(Debug, Copy, Clone, PartialEq)]
 pub struct llama_receipt_attention {
+    pub abi_version: u32,
+    pub struct_size: u32,
     pub layer: i32,
     #[doc = " Non-NULL when the attention check cannot follow the op: the reason. Nothing else is set."]
     pub error: *const ::std::os::raw::c_char,
@@ -1311,6 +1316,8 @@ pub struct llama_receipt_attention {
 #[repr(C)]
 #[derive(Debug, Copy, Clone, PartialEq)]
 pub struct llama_receipt_ubatch {
+    pub abi_version: u32,
+    pub struct_size: u32,
     #[doc = " Replay step index, or -1 while serving."]
     pub step: i64,
     pub n_tokens: i32,
@@ -1360,6 +1367,8 @@ pub enum llama_receipt_memory_op {
 #[repr(C)]
 #[derive(Debug, Copy, Clone, PartialEq)]
 pub struct llama_receipt_memory_event {
+    pub abi_version: u32,
+    pub struct_size: u32,
     #[doc = " A llama_receipt_memory_op."]
     pub op: i32,
     pub seq: i32,
@@ -1379,6 +1388,8 @@ pub enum llama_receipt_replay_kind {
 #[repr(C)]
 #[derive(Debug, Copy, Clone, PartialEq)]
 pub struct llama_receipt_replay_step {
+    pub abi_version: u32,
+    pub struct_size: u32,
     #[doc = " A llama_receipt_replay_kind."]
     pub kind: i32,
     pub n_tokens: i32,
@@ -1401,6 +1412,8 @@ pub struct llama_receipt_replay_step {
 #[repr(C)]
 #[derive(Debug, Copy, Clone, PartialEq)]
 pub struct llama_receipt_anchor {
+    pub abi_version: u32,
+    pub struct_size: u32,
     #[doc = " The decode step, as an index into the replay's steps."]
     pub step: usize,
     #[doc = " The token: its sequence and position in that step."]
@@ -1418,6 +1431,8 @@ pub struct llama_receipt_anchor {
 #[repr(C)]
 #[derive(Debug, Copy, Clone, PartialEq)]
 pub struct llama_receipt_glue_value {
+    pub abi_version: u32,
+    pub struct_size: u32,
     #[doc = " MATMUL_OUTPUT, MIXING_OUTPUT or SELECTION."]
     pub kind: i32,
     pub index: i32,
@@ -1431,6 +1446,8 @@ pub struct llama_receipt_glue_value {
 #[repr(C)]
 #[derive(Debug, Copy, Clone, PartialEq)]
 pub struct llama_receipt_glue_request {
+    pub abi_version: u32,
+    pub struct_size: u32,
     pub layer: i32,
     pub n_cols: i32,
     #[doc = " Per column: the position."]
@@ -1446,6 +1463,8 @@ pub struct llama_receipt_glue_request {
 #[repr(C)]
 #[derive(Debug, Copy, Clone, PartialEq)]
 pub struct llama_receipt_stage_input {
+    pub abi_version: u32,
+    pub struct_size: u32,
     pub ggml_type: i32,
     pub width: i64,
 }

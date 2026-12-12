@@ -671,6 +671,15 @@ TEST(StateWireHeaderTest, RoundTripAndHeaderValidation) {
     bad_abi[8] ^= std::byte{0x01};
     EXPECT_EQ(skippy::parse_state_wire_payload(bad_abi, kExpected).error(),
               skippy::StateWireError::AbiTagMismatch);
+
+    constexpr std::uint64_t kTagA = skippy::compose_state_wire_abi_tag(0x10002ULL, 0xABCDULL);
+    constexpr std::uint64_t kTagB = skippy::compose_state_wire_abi_tag(0x10002ULL, 0xABCEULL);
+    constexpr std::uint64_t kTagC = skippy::compose_state_wire_abi_tag(0x10003ULL, 0xABCDULL);
+    static_assert(kTagA == skippy::compose_state_wire_abi_tag(0x10002ULL, 0xABCDULL));
+    static_assert(kTagA != kTagB);
+    static_assert(kTagA != kTagC);
+    EXPECT_NE(kTagA, kTagB);
+    EXPECT_NE(kTagA, kTagC);
 }
 
 } // namespace

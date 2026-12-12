@@ -45,6 +45,7 @@ Addresses all 2 Blocking, 7 Important, and Minor 2/3/4 findings from `Pro Wave R
 
 ## Minor Findings
 
+- **M-1 (`skippy_api/include/state_wire.h`, `skippy_api/src/llama/kv_pages.cpp`, `skippy_api/tests/kv_page_test.cpp`, `skippy_api/tests/state_llama_test.cpp`):** Mixed `llama_skippy_abi_fingerprint()` with the `LLAMA_SKIPPY_ABI_VERSION_{MAJOR,MINOR,PATCH}` tuple via `skippy::compose_state_wire_abi_tag` in `kv_pages.cpp` so any `llama.cpp` header ABI drift automatically invalidates stale state wire blobs even if the version tuple stays unchanged.
 - **M-2 (`skippy_api/include/llama/quiesced_context.h`, `skippy_api/src/llama/kv_pages.cpp`):** Removed the redundant `llama_synchronize` inside `quiesced_memory_clear` (annotated with `// NOLINTNEXTLINE(skippy-preceded-by): QuiescedContext typestate proves llama_synchronize ran in quiesce()`), and refactored `borrowed_state_size` / `borrowed_export_state_into` / `borrowed_export_state` around shared `quiesced_state_size_bytes` and `quiesced_export_state_into` helpers so `borrowed_export_state` synchronises once with a single `QuiescedContext`.
 - **M-3 (`skippy_api/src/chat_parser_registry.cpp`):** Replaced the two-pass `match_template` + `parse` in `ChatParserRegistry::parse_for_template` with a single-pass `std::ranges::find_if` invoking `it->parse(request)` directly without copying `ChatFormatId`.
 - **M-4 (`0066` — `include/llama-model-plugin.h`):** Documented that `llama_model_plugin_quant_role_fn` receives `LLAMA_FTYPE_ALL_F32` (and `requested_type = tensor->type`) during eligibility checks.

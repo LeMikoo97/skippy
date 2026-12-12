@@ -7,7 +7,8 @@ use std::ptr;
 
 use anyhow::{Result, anyhow};
 use skippy::receipts::{
-    RECEIPT_TENSOR_MIXING_STATE, ReceiptGlueRequest, ReceiptGlueValue, ReceiptUbatch,
+    RECEIPT_STRUCT_ABI_VERSION, RECEIPT_TENSOR_MIXING_STATE, ReceiptGlueRequest, ReceiptGlueValue,
+    ReceiptUbatch,
 };
 
 use super::StageModel;
@@ -214,6 +215,8 @@ impl StageModel {
                     ));
                 }
                 Ok(ReceiptGlueValue {
+                    abi_version: RECEIPT_STRUCT_ABI_VERSION,
+                    struct_size: std::mem::size_of::<ReceiptGlueValue>() as u32,
                     kind: input.kind,
                     index: i32::try_from(input.index)?,
                     ggml_type,
@@ -223,6 +226,8 @@ impl StageModel {
             })
             .collect::<Result<Vec<_>>>()?;
         let raw = ReceiptGlueRequest {
+            abi_version: RECEIPT_STRUCT_ABI_VERSION,
+            struct_size: std::mem::size_of::<ReceiptGlueRequest>() as u32,
             layer: i32::try_from(request.layer)?,
             n_cols: i32::try_from(n_cols)?,
             pos: request.positions.as_ptr(),

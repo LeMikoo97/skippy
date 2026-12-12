@@ -82,29 +82,29 @@ ABI 0.1.78 -> 0.1.91.
  ggml/src/ggml-cuda/receipt-digest.cu         |  377 +++++++
  ggml/src/ggml-cuda/receipt-digest.cuh        |   46 +
  ggml/src/ggml-metal/ggml-metal.cpp           |    8 +
- include/llama-receipt.h                      |  727 ++++++++++++
+ include/llama-receipt.h                      |  747 +++++++++++++
  src/CMakeLists.txt                           |   22 +-
- src/llama-context.cpp                        |   61 ++
+ src/llama-context.cpp                        |   61 +
  src/llama-context.h                          |    9 +
  src/llama-graph.cpp                          |   21 +
  src/llama-graph.h                            |   12 +
  src/llama-kv-cache.cpp                       |  250 ++++-
  src/llama-kv-cache.h                         |   53 +-
  src/llama-kv-cells.h                         |   10 +-
- src/llama-receipts/receipts.cpp              |  839 ++++++++++++++
+ src/llama-receipts/receipts.cpp              |  872 +++++++++++++++
  src/llama-receipts/receipts_attention.cpp    |  215 ++++
  src/llama-receipts/receipts_attention.h      |   72 ++
  src/llama-receipts/receipts_digest.cpp       |  150 +++
  src/llama-receipts/receipts_draw.cpp         |  179 +++
  src/llama-receipts/receipts_draw.h           |   33 +
- src/llama-receipts/receipts_glue.cpp         |  461 ++++++++
- src/llama-receipts/receipts_graph.cpp        |  816 ++++++++++++++
- src/llama-receipts/receipts_internal.h       |  453 ++++++++
- src/llama-receipts/receipts_layers.cpp       |  610 +++++++++++
+ src/llama-receipts/receipts_glue.cpp         |  498 +++++++++
+ src/llama-receipts/receipts_graph.cpp        |  823 ++++++++++++++
+ src/llama-receipts/receipts_internal.h       |  459 ++++++++
+ src/llama-receipts/receipts_layers.cpp       |  610 ++++++++++
  src/llama-receipts/receipts_layers.h         |  162 +++
  src/llama-receipts/receipts_mixing_state.cpp |  162 +++
  src/llama-receipts/receipts_mixing_state.h   |   34 +
- src/llama-receipts/receipts_readback.cpp     | 1036 ++++++++++++++++++
+ src/llama-receipts/receipts_readback.cpp     | 1044 ++++++++++++++++++
  src/llama-receipts/receipts_scratch.h        |   49 +
  src/llama-receipts/receipts_state.cpp        |  274 +++++
  src/llama-receipts/receipts_storage.h        |   23 +
@@ -114,7 +114,7 @@ ABI 0.1.78 -> 0.1.91.
  src/llama-stage/stage_realization.cpp        |    1 +
  tests/test-skippy-kv-page-export.cpp         |   68 ++
  tests/test-skippy-kv-place-together.cpp      |   29 +
- 37 files changed, 7887 insertions(+), 9 deletions(-)
+ 37 files changed, 7998 insertions(+), 9 deletions(-)
  create mode 100644 ggml/src/ggml-cuda/receipt-digest.cu
  create mode 100644 ggml/src/ggml-cuda/receipt-digest.cuh
  create mode 100644 include/llama-receipt.h
@@ -630,10 +630,10 @@ index c54e571c8..449980b74 100644
      }
 diff --git a/include/llama-receipt.h b/include/llama-receipt.h
 new file mode 100644
-index 000000000..c02b83b0e
+index 000000000..c3b45f080
 --- /dev/null
 +++ b/include/llama-receipt.h
-@@ -0,0 +1,727 @@
+@@ -0,0 +1,747 @@
 +#ifndef LLAMA_RECEIPT_H
 +#define LLAMA_RECEIPT_H
 +
@@ -674,6 +674,8 @@ index 000000000..c02b83b0e
 +#ifdef __cplusplus
 +extern "C" {
 +#endif
++
++#define LLAMA_RECEIPT_STRUCT_ABI_VERSION 1u
 +
 +/** @brief Status code returned by fallible receipt C API calls. */
 +enum llama_receipt_status {
@@ -736,6 +738,8 @@ index 000000000..c02b83b0e
 +
 +/** @brief One reported tensor, column per token. */
 +struct llama_receipt_tensor {
++    uint32_t abi_version;
++    uint32_t struct_size;
 +    int32_t layer;
 +    /** A llama_receipt_tensor_kind. */
 +    int32_t kind;
@@ -790,6 +794,8 @@ index 000000000..c02b83b0e
 + * column is its elements `h * head_dim` to `(h + 1) * head_dim`.
 + */
 +struct llama_receipt_attention {
++    uint32_t abi_version;
++    uint32_t struct_size;
 +    int32_t layer;
 +    /** Non-NULL when the attention check cannot follow the op: the reason. Nothing else is set. */
 +    const char * error;
@@ -842,6 +848,8 @@ index 000000000..c02b83b0e
 + * ubatch computes. Every other pointer is valid only during the callback.
 + */
 +struct llama_receipt_ubatch {
++    uint32_t abi_version;
++    uint32_t struct_size;
 +    /** Replay step index, or -1 while serving. */
 +    int64_t step;
 +    int32_t n_tokens;
@@ -894,6 +902,8 @@ index 000000000..c02b83b0e
 +};
 +
 +struct llama_receipt_memory_event {
++    uint32_t abi_version;
++    uint32_t struct_size;
 +    /** A llama_receipt_memory_op. */
 +    int32_t op;
 +    int32_t seq;
@@ -911,6 +921,8 @@ index 000000000..c02b83b0e
 +
 +/** @brief One replay step. A decode step has the fields of a recorded ubatch. */
 +struct llama_receipt_replay_step {
++    uint32_t abi_version;
++    uint32_t struct_size;
 +    /** A llama_receipt_replay_kind. */
 +    int32_t kind;
 +    int32_t n_tokens;
@@ -932,6 +944,8 @@ index 000000000..c02b83b0e
 +
 +/** @brief A committed value an anchored replay writes into one token's column. */
 +struct llama_receipt_anchor {
++    uint32_t abi_version;
++    uint32_t struct_size;
 +    /** The decode step, as an index into the replay's steps. */
 +    size_t step;
 +    /** The token: its sequence and position in that step. */
@@ -948,6 +962,8 @@ index 000000000..c02b83b0e
 +
 +/** @brief A value a glue evaluation uses instead of computing it. */
 +struct llama_receipt_glue_value {
++    uint32_t abi_version;
++    uint32_t struct_size;
 +    /** MATMUL_OUTPUT, MIXING_OUTPUT or SELECTION. */
 +    int32_t kind;
 +    int32_t index;
@@ -960,6 +976,8 @@ index 000000000..c02b83b0e
 +
 +/** @brief Opened values of one layer at a few positions. */
 +struct llama_receipt_glue_request {
++    uint32_t abi_version;
++    uint32_t struct_size;
 +    int32_t layer;
 +    int32_t n_cols;
 +    /** Per column: the position. */
@@ -974,6 +992,8 @@ index 000000000..c02b83b0e
 +
 +/** @brief Optional input activation boundary for stages after the first (NULL for stage 0). */
 +struct llama_receipt_stage_input {
++    uint32_t abi_version;
++    uint32_t struct_size;
 +    int32_t ggml_type;
 +    int64_t width;
 +};
@@ -1362,10 +1382,10 @@ index 000000000..c02b83b0e
 +
 +#endif // LLAMA_RECEIPT_H
 diff --git a/src/CMakeLists.txt b/src/CMakeLists.txt
-index 8386bf213..44ba9b339 100644
+index a0c560da5..f61606e20 100644
 --- a/src/CMakeLists.txt
 +++ b/src/CMakeLists.txt
-@@ -47,6 +47,7 @@ set(LLAMA_CORE_SOURCES
+@@ -48,6 +48,7 @@ set(LLAMA_CORE_SOURCES
  
  add_library(llama
              ../include/llama.h
@@ -1373,7 +1393,7 @@ index 8386bf213..44ba9b339 100644
              ../include/llama-stage.h
              ../include/llama-stage-plan.h
              ../include/llama-state.h
-@@ -71,6 +72,17 @@ add_library(llama
+@@ -73,6 +74,17 @@ add_library(llama
              ../common/log.cpp
              ../common/json.cpp
              ../common/llguidance.cpp
@@ -1391,7 +1411,7 @@ index 8386bf213..44ba9b339 100644
              llama-stage/stage_slice_plan.cpp
              llama-stage/stage_plan.cpp
              llama-stage/stage_realization.cpp
-@@ -91,7 +103,7 @@ set_target_properties(llama PROPERTIES
+@@ -92,7 +104,7 @@ set_target_properties(llama PROPERTIES
  )
  
  # exclude non-model sources from unity build
@@ -1400,7 +1420,7 @@ index 8386bf213..44ba9b339 100644
      ../common/sampling.cpp ../common/sampling-config.cpp ../common/sampling-timing.cpp
      ../common/tokenization.cpp ../common/regex-escape.cpp ../common/log-terminal.cpp
      ../common/log.cpp ../common/json.cpp
-@@ -104,6 +116,14 @@ set_source_files_properties(${LLAMA_CORE_SOURCES} ../include/llama.h ../include/
+@@ -105,6 +117,14 @@ set_source_files_properties(${LLAMA_CORE_SOURCES} ../include/llama.h ../include/
  set_source_files_properties(${LLAMA_MODELS_SOURCES}
      PROPERTIES SKIP_UNITY_BUILD_INCLUSION ON)
  
@@ -1416,7 +1436,7 @@ index 8386bf213..44ba9b339 100644
  
  set(LLAMA_SKIPPY_ABI_HEADERS
 diff --git a/src/llama-context.cpp b/src/llama-context.cpp
-index 0eddbc2a0..1144f734f 100644
+index e598811d5..ff9c20165 100644
 --- a/src/llama-context.cpp
 +++ b/src/llama-context.cpp
 @@ -15,6 +15,7 @@
@@ -1435,7 +1455,7 @@ index 0eddbc2a0..1144f734f 100644
      graph_build_inputs(graph_build_inputs),
      cvec(std::make_unique<llama_adapter_cvec>()),
      loras(std::make_unique<llama_adapter_loras>()),
-@@ -1092,6 +1094,10 @@ const llama_cparams & llama_context::get_cparams() const {
+@@ -1107,6 +1109,10 @@ const llama_cparams & llama_context::get_cparams() const {
      return cparams;
  }
  
@@ -1446,7 +1466,7 @@ index 0eddbc2a0..1144f734f 100644
  const skippy_graph_build_inputs & llama_context::get_graph_build_inputs() const {
      return graph_build_inputs;
  }
-@@ -1505,6 +1511,25 @@ void llama_context::set_n_threads(int32_t n_threads, int32_t n_threads_batch) {
+@@ -1520,6 +1526,25 @@ void llama_context::set_n_threads(int32_t n_threads, int32_t n_threads_batch) {
      cparams.n_threads_batch = n_threads_batch;
  }
  
@@ -1472,7 +1492,7 @@ index 0eddbc2a0..1144f734f 100644
  void llama_context::set_abort_callback(bool (*abort_callback)(void * data), void * abort_callback_data) {
      LLAMA_LOG_DEBUG("%s: call\n", __func__);
  
-@@ -2014,6 +2039,26 @@ llm_graph_result * llama_context::process_ubatch(
+@@ -2029,6 +2054,26 @@ llm_graph_result * llama_context::process_ubatch(
              return nullptr;
          }
  
@@ -1499,7 +1519,7 @@ index 0eddbc2a0..1144f734f 100644
          skippy_trace::scope alloc_trace("llama.graph_alloc");
          if (!ggml_backend_sched_alloc_graph(sched.get(), gf)) {
              LLAMA_LOG_ERROR("%s: failed to allocate graph\n", __func__);
-@@ -2036,6 +2081,10 @@ llm_graph_result * llama_context::process_ubatch(
+@@ -2051,6 +2096,10 @@ llm_graph_result * llama_context::process_ubatch(
          //LLAMA_LOG_INFO("graph set inputs time: %.3f ms\n", (ggml_time_us() - t_start_us)/1000.0);
      }
  
@@ -1510,7 +1530,7 @@ index 0eddbc2a0..1144f734f 100644
      // submits the graph; the device may still be running it on return
      skippy_trace::scope compute_trace("llama.graph_compute", "nodes", ggml_graph_n_nodes(res->get_gf()));
      const auto status = graph_compute(res->get_gf(), ubatch.n_tokens > 1);
-@@ -2046,6 +2095,10 @@ llm_graph_result * llama_context::process_ubatch(
+@@ -2061,6 +2110,10 @@ llm_graph_result * llama_context::process_ubatch(
          return nullptr;
      }
  
@@ -1521,7 +1541,7 @@ index 0eddbc2a0..1144f734f 100644
      ret = GGML_STATUS_SUCCESS;
  
      return res;
-@@ -2455,6 +2508,10 @@ int llama_context::decode(
+@@ -2470,6 +2523,10 @@ int llama_context::decode(
      // handle any pending shifts/copies
      memory_update(false, graph_build_inputs);
  
@@ -1532,7 +1552,7 @@ index 0eddbc2a0..1144f734f 100644
      llama_memory_context_ptr mctx;
  
      // finds cells for the batch and splits it into ubatches
-@@ -3372,6 +3429,10 @@ ggml_cgraph * llama_context::graph_reserve(uint32_t                          n_t
+@@ -3387,6 +3444,10 @@ ggml_cgraph * llama_context::graph_reserve(uint32_t                          n_t
      res->reset();
  
      auto * gf = model.build_graph(gparams);
@@ -1592,7 +1612,7 @@ index 4aa6fa4a9..92f52e32d 100644
  
      // pointers and buffer types used for the compute buffer of each backend
 diff --git a/src/llama-graph.cpp b/src/llama-graph.cpp
-index c32fcdde2..8d502e907 100644
+index 16d1d5599..2884a3eb2 100644
 --- a/src/llama-graph.cpp
 +++ b/src/llama-graph.cpp
 @@ -1782,6 +1782,7 @@ void llm_graph_result::reset() {
@@ -2234,10 +2254,10 @@ index d30090efd..6f3463d58 100644
              llama_seq_id          seq;
 diff --git a/src/llama-receipts/receipts.cpp b/src/llama-receipts/receipts.cpp
 new file mode 100644
-index 000000000..2c70daee7
+index 000000000..0fa88943b
 --- /dev/null
 +++ b/src/llama-receipts/receipts.cpp
-@@ -0,0 +1,839 @@
+@@ -0,0 +1,872 @@
 +#include "llama-receipt.h"
 +
 +#include "receipts_internal.h"
@@ -2289,6 +2309,7 @@ index 000000000..2c70daee7
 +        ggml_type & type,
 +        int64_t & width) {
 +    if (stage_input == nullptr ||
++            !skippy_receipt_valid_wire_header(*stage_input) ||
 +            stage_ctx.get_graph_build_inputs().activation_import_identities.size() != 1 ||
 +            stage_input->ggml_type < 0 || stage_input->ggml_type >= GGML_TYPE_COUNT ||
 +            stage_input->width <= 0) {
@@ -2538,8 +2559,8 @@ index 000000000..2c70daee7
 +    for (size_t i = 0; i < n_anchors; ++i) {
 +        const auto & a = anchors[i];
 +        const bool kind = a.kind == LLAMA_RECEIPT_TENSOR_RESIDUAL || a.kind == LLAMA_RECEIPT_TENSOR_MIXING_OUTPUT;
-+        if (!kind || a.values == nullptr || a.len <= 0 || a.step >= n_steps ||
-+                steps[a.step].kind != LLAMA_RECEIPT_REPLAY_DECODE ||
++        if (!skippy_receipt_valid_wire_header(a) || !kind || a.values == nullptr || a.len <= 0 ||
++                a.step >= n_steps || steps[a.step].kind != LLAMA_RECEIPT_REPLAY_DECODE ||
 +                !std::binary_search(layers.begin(), layers.end(), a.layer)) {
 +            return false;
 +        }
@@ -2563,6 +2584,26 @@ index 000000000..2c70daee7
 +        void * user_data,
 +        char * err_buf,
 +        size_t err_cap) {
++    if (stage_input != nullptr && !skippy_receipt_valid_wire_header(*stage_input)) {
++        return llama_receipt_fail(err_buf, err_cap, LLAMA_RECEIPT_INVALID_ARGUMENT,
++                "invalid stage_input ABI version or struct_size");
++    }
++    if (steps != nullptr) {
++        for (size_t i = 0; i < n_steps; ++i) {
++            if (!skippy_receipt_valid_wire_header(steps[i])) {
++                return llama_receipt_fail(err_buf, err_cap, LLAMA_RECEIPT_INVALID_ARGUMENT,
++                        "invalid replay step ABI version or struct_size");
++            }
++        }
++    }
++    if (anchors != nullptr) {
++        for (size_t i = 0; i < n_anchors; ++i) {
++            if (!skippy_receipt_valid_wire_header(anchors[i])) {
++                return llama_receipt_fail(err_buf, err_cap, LLAMA_RECEIPT_INVALID_ARGUMENT,
++                        "invalid anchor ABI version or struct_size");
++            }
++        }
++    }
 +    if (stage_ctx == nullptr || scratch == nullptr || (steps == nullptr && n_steps > 0) || on_capture == nullptr ||
 +            layers == nullptr || n_layers == 0) {
 +        return llama_receipt_fail(err_buf, err_cap, LLAMA_RECEIPT_INVALID_ARGUMENT,
@@ -2707,7 +2748,15 @@ index 000000000..2c70daee7
 +    std::weak_ptr<skippy_receipt_capture> reports = capture;
 +    kv->receipt_memory_observer = [on_memory, user_data, reports](
 +            int32_t op, llama_seq_id seq, llama_seq_id seq_dst, llama_pos p0, llama_pos p1) {
-+        const llama_receipt_memory_event event = {op, seq, seq_dst, p0, p1};
++        const llama_receipt_memory_event event = {
++            LLAMA_RECEIPT_STRUCT_ABI_VERSION,
++            static_cast<uint32_t>(sizeof(llama_receipt_memory_event)),
++            op,
++            seq,
++            seq_dst,
++            p0,
++            p1,
++        };
 +        // the ubatches before the event are reported first
 +        if (auto recorder = reports.lock()) {
 +            skippy_receipt_flush(*recorder);
@@ -2964,6 +3013,8 @@ index 000000000..2c70daee7
 +        for (size_t s = 0; s < stores.size(); ++s) {
 +            const auto & rows = stores[s];
 +            llama_receipt_tensor tensor = {};
++            tensor.abi_version = LLAMA_RECEIPT_STRUCT_ABI_VERSION;
++            tensor.struct_size = static_cast<uint32_t>(sizeof(tensor));
 +            tensor.layer = layer;
 +            tensor.kind = LLAMA_RECEIPT_TENSOR_MIXING_STORED;
 +            tensor.index = rows.index;
@@ -2982,6 +3033,8 @@ index 000000000..2c70daee7
 +        return LLAMA_RECEIPT_RUNTIME_ERROR;
 +    }
 +    llama_receipt_ubatch report = {};
++    report.abi_version = LLAMA_RECEIPT_STRUCT_ABI_VERSION;
++    report.struct_size = static_cast<uint32_t>(sizeof(report));
 +    report.step = -1;
 +    report.n_tokens = static_cast<int32_t>(n_cells);
 +    report.token = zeros.data();
@@ -3758,10 +3811,10 @@ index 000000000..ce84702f7
 +void skippy_receipt_draw_set_index(llama_sampler * chain, uint64_t index);
 diff --git a/src/llama-receipts/receipts_glue.cpp b/src/llama-receipts/receipts_glue.cpp
 new file mode 100644
-index 000000000..393dcc8a0
+index 000000000..99c96633b
 --- /dev/null
 +++ b/src/llama-receipts/receipts_glue.cpp
-@@ -0,0 +1,461 @@
+@@ -0,0 +1,498 @@
 +// Evaluations an auditor runs in the glue context of a stage context: one
 +// layer's glue on opened values, the residual entering layer 0, and the
 +// recurrent token mixing of one layer.
@@ -3901,6 +3954,9 @@ index 000000000..393dcc8a0
 +    }
 +    for (size_t i = 0; i < request.n_values; ++i) {
 +        const llama_receipt_glue_value & v = request.values[i];
++        if (!skippy_receipt_valid_wire_header(v)) {
++            return "opened value " + std::to_string(i) + " has invalid ABI version or struct_size";
++        }
 +        const bool glue = v.kind == LLAMA_RECEIPT_TENSOR_MATMUL_OUTPUT || v.kind == LLAMA_RECEIPT_TENSOR_MIXING_OUTPUT ||
 +                          v.kind == LLAMA_RECEIPT_TENSOR_SELECTION;
 +        const bool region = v.kind == LLAMA_RECEIPT_TENSOR_MIXING_INPUT || v.kind == LLAMA_RECEIPT_TENSOR_MIXING_STATE;
@@ -4163,6 +4219,23 @@ index 000000000..393dcc8a0
 +        void * user_data,
 +        char * err_buf,
 +        size_t err_cap) {
++    if (stage_input != nullptr && !skippy_receipt_valid_wire_header(*stage_input)) {
++        return llama_receipt_fail(err_buf, err_cap, LLAMA_RECEIPT_INVALID_ARGUMENT,
++                "invalid stage_input ABI version or struct_size");
++    }
++    if (request != nullptr && !skippy_receipt_valid_wire_header(*request)) {
++        return llama_receipt_fail(err_buf, err_cap, LLAMA_RECEIPT_INVALID_ARGUMENT,
++                "invalid glue request ABI version or struct_size");
++    }
++    if (request != nullptr && request->values != nullptr) {
++        for (size_t i = 0; i < request->n_values; ++i) {
++            if (!skippy_receipt_valid_wire_header(request->values[i])) {
++                const std::string msg =
++                        "opened value " + std::to_string(i) + " has invalid ABI version or struct_size";
++                return llama_receipt_fail(err_buf, err_cap, LLAMA_RECEIPT_INVALID_ARGUMENT, msg.c_str());
++            }
++        }
++    }
 +    if (stage_ctx == nullptr || scratch == nullptr || on_result == nullptr) {
 +        return llama_receipt_fail(err_buf, err_cap, LLAMA_RECEIPT_INVALID_ARGUMENT,
 +                "stage context, scratch, a glue request and a result callback are required");
@@ -4185,6 +4258,23 @@ index 000000000..393dcc8a0
 +        void * user_data,
 +        char * err_buf,
 +        size_t err_cap) {
++    if (stage_input != nullptr && !skippy_receipt_valid_wire_header(*stage_input)) {
++        return llama_receipt_fail(err_buf, err_cap, LLAMA_RECEIPT_INVALID_ARGUMENT,
++                "invalid stage_input ABI version or struct_size");
++    }
++    if (request != nullptr && !skippy_receipt_valid_wire_header(*request)) {
++        return llama_receipt_fail(err_buf, err_cap, LLAMA_RECEIPT_INVALID_ARGUMENT,
++                "invalid region request ABI version or struct_size");
++    }
++    if (request != nullptr && request->values != nullptr) {
++        for (size_t i = 0; i < request->n_values; ++i) {
++            if (!skippy_receipt_valid_wire_header(request->values[i])) {
++                const std::string msg =
++                        "opened value " + std::to_string(i) + " has invalid ABI version or struct_size";
++                return llama_receipt_fail(err_buf, err_cap, LLAMA_RECEIPT_INVALID_ARGUMENT, msg.c_str());
++            }
++        }
++    }
 +    if (stage_ctx == nullptr || scratch == nullptr || on_result == nullptr) {
 +        return llama_receipt_fail(err_buf, err_cap, LLAMA_RECEIPT_INVALID_ARGUMENT,
 +                "stage context, scratch, a region request and a result callback are required");
@@ -4225,10 +4315,10 @@ index 000000000..393dcc8a0
 +}
 diff --git a/src/llama-receipts/receipts_graph.cpp b/src/llama-receipts/receipts_graph.cpp
 new file mode 100644
-index 000000000..85f7de2b2
+index 000000000..26b6289a6
 --- /dev/null
 +++ b/src/llama-receipts/receipts_graph.cpp
-@@ -0,0 +1,816 @@
+@@ -0,0 +1,823 @@
 +// Receipt tensors of a built graph: which ones a recorder, replay or glue
 +// evaluation reports. Reading them back is in receipts_readback.cpp.
 +
@@ -4899,7 +4989,14 @@ index 000000000..85f7de2b2
 +std::string fill_substitutes(const skippy_receipt_capture & capture, const llama_receipt_glue_request & request,
 +        substitute_roots & roots) {
 +    const llama_receipt_glue_value residual = {
-+        LLAMA_RECEIPT_TENSOR_RESIDUAL, 0, GGML_TYPE_F32, request.residual_len, request.residual};
++        LLAMA_RECEIPT_STRUCT_ABI_VERSION,
++        static_cast<uint32_t>(sizeof(llama_receipt_glue_value)),
++        LLAMA_RECEIPT_TENSOR_RESIDUAL,
++        0,
++        GGML_TYPE_F32,
++        request.residual_len,
++        request.residual,
++    };
 +    for (size_t i = 0; i < request.n_values; ++i) {
 +        const auto & v = request.values[i];
 +        const bool used = std::any_of(capture.substitutes.begin(), capture.substitutes.end(),
@@ -5047,10 +5144,10 @@ index 000000000..85f7de2b2
 +}
 diff --git a/src/llama-receipts/receipts_internal.h b/src/llama-receipts/receipts_internal.h
 new file mode 100644
-index 000000000..34339fd51
+index 000000000..1a5e11426
 --- /dev/null
 +++ b/src/llama-receipts/receipts_internal.h
-@@ -0,0 +1,453 @@
+@@ -0,0 +1,459 @@
 +#pragma once
 +
 +#include "receipts_attention.h"
@@ -5383,6 +5480,12 @@ index 000000000..34339fd51
 +                "native graph execution failure without a diagnostic");
 +        return false;
 +    }
++}
++
++template <typename T>
++inline bool skippy_receipt_valid_wire_header(const T & value) noexcept {
++    return value.abi_version == LLAMA_RECEIPT_STRUCT_ABI_VERSION &&
++           value.struct_size == static_cast<uint32_t>(sizeof(T));
 +}
 +
 +// Section `section` of the positions of a text token at position `p`. A
@@ -6498,10 +6601,10 @@ index 000000000..01d8a995f
 +        std::vector<skippy_receipt_state> & states);
 diff --git a/src/llama-receipts/receipts_readback.cpp b/src/llama-receipts/receipts_readback.cpp
 new file mode 100644
-index 000000000..f014d82ed
+index 000000000..0f4c4d287
 --- /dev/null
 +++ b/src/llama-receipts/receipts_readback.cpp
-@@ -0,0 +1,1036 @@
+@@ -0,0 +1,1044 @@
 +// Reading a computed ubatch's receipt tensors back to the host, and reporting
 +// them.
 +//
@@ -6800,6 +6903,8 @@ index 000000000..f014d82ed
 +
 +void report_error(skippy_receipt_capture & capture, const std::string & message) {
 +    llama_receipt_ubatch report = {};
++    report.abi_version = LLAMA_RECEIPT_STRUCT_ABI_VERSION;
++    report.struct_size = static_cast<uint32_t>(sizeof(report));
 +    report.step = capture.step;
 +    report.error = message.c_str();
 +    capture.on_ubatch(capture.user_data, &report);
@@ -6999,6 +7104,8 @@ index 000000000..f014d82ed
 +    }
 +    for (auto & op : capture.attention) {
 +        llama_receipt_attention report = {};
++        report.abi_version = LLAMA_RECEIPT_STRUCT_ABI_VERSION;
++        report.struct_size = static_cast<uint32_t>(sizeof(report));
 +        report.layer = op.layer;
 +        if (!op.error.empty()) {
 +            report.error = op.error.c_str();
@@ -7062,6 +7169,8 @@ index 000000000..f014d82ed
 +    for (size_t i = 0; i < rec.tensors.size(); ++i) {
 +        const skippy_receipt_layout & layout = rec.tensors[i];
 +        llama_receipt_tensor tensor = {};
++        tensor.abi_version = LLAMA_RECEIPT_STRUCT_ABI_VERSION;
++        tensor.struct_size = static_cast<uint32_t>(sizeof(tensor));
 +        tensor.layer = layout.layer;
 +        tensor.kind = layout.kind;
 +        tensor.index = layout.index;
@@ -7105,6 +7214,8 @@ index 000000000..f014d82ed
 +    const std::vector<llama_receipt_attention> attention = attention_reports(capture);
 +
 +    llama_receipt_ubatch report = {};
++    report.abi_version = LLAMA_RECEIPT_STRUCT_ABI_VERSION;
++    report.struct_size = static_cast<uint32_t>(sizeof(report));
 +    report.step = rec.step;
 +    report.n_tokens = static_cast<int32_t>(rec.n_tokens);
 +    report.token = rec.token.data();

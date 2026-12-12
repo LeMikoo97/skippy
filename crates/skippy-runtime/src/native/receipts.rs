@@ -9,8 +9,8 @@ use std::sync::{Arc, Condvar, Mutex, PoisonError, Weak};
 
 use anyhow::{Result, anyhow, bail};
 use skippy::receipts::{
-    RECEIPT_REPLAY_DECODE, RECEIPT_REPLAY_SEQ_RM, ReceiptAnchor, ReceiptReplayStep, ReceiptTensor,
-    ReceiptUbatch, ReceiptUbatchFn,
+    RECEIPT_REPLAY_DECODE, RECEIPT_REPLAY_SEQ_RM, RECEIPT_STRUCT_ABI_VERSION, ReceiptAnchor,
+    ReceiptReplayStep, ReceiptTensor, ReceiptUbatch, ReceiptUbatchFn,
 };
 
 use super::{StageModel, StageModelInner};
@@ -285,6 +285,11 @@ pub(super) unsafe fn tensor_views<'a>(
     };
     let mut tensors = Vec::with_capacity(raw.len());
     for t in raw {
+        if t.abi_version != RECEIPT_STRUCT_ABI_VERSION
+            || t.struct_size != std::mem::size_of::<ReceiptTensor>() as u32
+        {
+            return Err("receipt tensor ABI version or struct_size mismatch".to_string());
+        }
         let (Ok(layer), Ok(index), Ok(len), Ok(row_bytes), Ok(n_cols)) = (
             u32::try_from(t.layer),
             u32::try_from(t.index),
@@ -345,6 +350,11 @@ unsafe fn columns<'a, T>(pointer: *const T, n: usize, what: &str) -> Result<&'a 
 /// Builds a safe view of a native ubatch; `Err` carries the native reason
 /// the ubatch cannot be receipted.
 unsafe fn view<'a>(u: &'a ReceiptUbatch) -> Result<ReceiptUbatchView<'a>, String> {
+    if u.abi_version != RECEIPT_STRUCT_ABI_VERSION
+        || u.struct_size != std::mem::size_of::<ReceiptUbatch>() as u32
+    {
+        return Err("receipt ubatch ABI version or struct_size mismatch".to_string());
+    }
     if !u.error.is_null() {
         return Err(unsafe { CStr::from_ptr(u.error) }
             .to_string_lossy()
@@ -424,6 +434,16 @@ unsafe extern "C" fn deliver_memory(user_data: *mut c_void, event: *const Receip
     }
     // SAFETY: as in deliver_ubatch.
     let (binding, event) = unsafe { (&*user_data.cast::<RecorderBinding>(), &*event) };
+    if event.abi_version != RECEIPT_STRUCT_ABI_VERSION
+        || event.struct_size != std::mem::size_of::<ReceiptMemoryEvent>() as u32
+    {
+        deliver(binding, "a KV-cache event", || {
+            binding
+                .sink
+                .unreceiptable("receipt memory event ABI version or struct_size mismatch");
+        });
+        return;
+    }
     deliver(binding, "a KV-cache event", || binding.sink.memory(event));
 }
 
@@ -703,6 +723,8 @@ impl ReceiptFlusher {
 
 fn raw_anchor(anchor: &ReceiptAnchorRef<'_>) -> Result<ReceiptAnchor> {
     Ok(ReceiptAnchor {
+        abi_version: RECEIPT_STRUCT_ABI_VERSION,
+        struct_size: std::mem::size_of::<ReceiptAnchor>() as u32,
         step: anchor.step,
         seq: anchor.seq,
         pos: anchor.pos,
@@ -738,6 +760,8 @@ fn raw_step(step: &ReceiptReplayStepRef<'_>) -> Result<ReceiptReplayStep> {
                 (rows.as_ptr().cast::<c_void>(), row, t)
             });
             ReceiptReplayStep {
+                abi_version: RECEIPT_STRUCT_ABI_VERSION,
+                struct_size: std::mem::size_of::<ReceiptReplayStep>() as u32,
                 kind: RECEIPT_REPLAY_DECODE,
                 n_tokens: i32::try_from(n)?,
                 token: token.as_ptr(),
@@ -755,6 +779,8 @@ fn raw_step(step: &ReceiptReplayStepRef<'_>) -> Result<ReceiptReplayStep> {
             }
         }
         ReceiptReplayStepRef::SeqRm { p0, p1 } => ReceiptReplayStep {
+            abi_version: RECEIPT_STRUCT_ABI_VERSION,
+            struct_size: std::mem::size_of::<ReceiptReplayStep>() as u32,
             kind: RECEIPT_REPLAY_SEQ_RM,
             n_tokens: 0,
             token: ptr::null(),
@@ -891,6 +917,8 @@ mod tests {
         };
         let user_data = ptr::from_ref(&binding).cast_mut().cast::<c_void>();
         let event = ReceiptMemoryEvent {
+            abi_version: RECEIPT_STRUCT_ABI_VERSION,
+            struct_size: std::mem::size_of::<ReceiptMemoryEvent>() as u32,
             op: 1,
             seq: 0,
             seq_dst: -1,
@@ -901,6 +929,12 @@ mod tests {
         assert_eq!(sink.0.load(Ordering::SeqCst), 1);
         unsafe { deliver_state(user_data, 0, ptr::null(), 0) };
         assert_eq!(sink.0.load(Ordering::SeqCst), 2);
+        let bad_event = ReceiptMemoryEvent {
+            abi_version: 0,
+            ..event
+        };
+        unsafe { deliver_memory(user_data, &bad_event) };
+        assert_eq!(sink.0.load(Ordering::SeqCst), 3);
     }
 
     // The native side may report a ubatch of no tokens with null columns,
@@ -909,6 +943,12 @@ mod tests {
     fn a_ubatch_view_takes_no_slice_of_a_null_column() {
         // SAFETY: an all-zero ubatch is one of no tokens, tensors or error.
         let mut ubatch: ReceiptUbatch = unsafe { std::mem::zeroed() };
+        let bad_header = unsafe { view(&ubatch) }
+            .err()
+            .expect("zeroed ABI header must fail");
+        assert!(bad_header.contains("ABI"), "{bad_header}");
+        ubatch.abi_version = RECEIPT_STRUCT_ABI_VERSION;
+        ubatch.struct_size = std::mem::size_of::<ReceiptUbatch>() as u32;
         ubatch.step = -1;
         let empty = unsafe { view(&ubatch) }.expect("an empty ubatch");
         assert!(empty.token.is_empty() && empty.cell.is_empty() && empty.input.is_none());

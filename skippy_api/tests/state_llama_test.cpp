@@ -8,6 +8,7 @@
 #include "ggml-cpu.h"
 #include "gguf.h"
 #include "llama-cpp.h"
+#include "llama-stage.h"
 
 #include <gtest/gtest.h>
 
@@ -444,6 +445,26 @@ TEST(StateLlamaTest, SequenceStateWireRoundTripAndMismatchRejection) {
     EXPECT_EQ(exported->size(), *wire_size);
     EXPECT_TRUE(std::ranges::equal(std::span<const std::byte>{*exported}.first<4>(),
                                    skippy::kStateWireMagic));
+
+    // S5: Verify the wire ABI tag mixes llama_skippy_abi_fingerprint() with the
+    // version tuple so header ABI drift invalidates stale blobs.
+    constexpr std::uint64_t kVersionTag =
+        (static_cast<std::uint64_t>(LLAMA_SKIPPY_ABI_VERSION_MAJOR) << 32U) |
+        (static_cast<std::uint64_t>(LLAMA_SKIPPY_ABI_VERSION_MINOR) << 16U) |
+        static_cast<std::uint64_t>(LLAMA_SKIPPY_ABI_VERSION_PATCH);
+    const std::uint64_t expected_abi_tag =
+        skippy::compose_state_wire_abi_tag(kVersionTag, llama_skippy_abi_fingerprint());
+    EXPECT_TRUE(
+        skippy::parse_state_wire_payload(
+            *exported, skippy::StateWireHeader{.schema_version = skippy::kStateWireSchemaVersion,
+                                               .abi_tag = expected_abi_tag})
+            .has_value());
+    EXPECT_EQ(
+        skippy::parse_state_wire_payload(
+            *exported, skippy::StateWireHeader{.schema_version = skippy::kStateWireSchemaVersion,
+                                               .abi_tag = kVersionTag})
+            .error(),
+        skippy::StateWireError::AbiTagMismatch);
 
     // Quiesce + clear, then restore via borrowed_import_state and export_llama_sequence_state.
     skippy::llama::quiesced_memory_clear(skippy::llama::quiesce(*ctx), true);

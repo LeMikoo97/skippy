@@ -63,6 +63,9 @@ const _: () = {
 
     // Execution-receipt constants (`include/llama-receipt.h` vs `skippy::receipts`)
     assert!(
+        skippy_receipts::RECEIPT_STRUCT_ABI_VERSION == native::LLAMA_RECEIPT_STRUCT_ABI_VERSION
+    );
+    assert!(
         skippy_receipts::RECEIPT_TENSOR_RESIDUAL
             == native::llama_receipt_tensor_kind::Residual as i32
     );

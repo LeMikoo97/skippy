@@ -8,7 +8,8 @@ use std::ptr;
 
 use anyhow::{Result, anyhow, bail};
 use skippy::receipts::{
-    RECEIPT_ATTENTION_CAUSAL, RECEIPT_ATTENTION_CHUNKED, RECEIPT_ATTENTION_SLIDING, ReceiptUbatch,
+    RECEIPT_ATTENTION_CAUSAL, RECEIPT_ATTENTION_CHUNKED, RECEIPT_ATTENTION_SLIDING,
+    RECEIPT_STRUCT_ABI_VERSION, ReceiptUbatch,
 };
 
 use super::receipts::{ReceiptReplayer, StageIdle, llama_context, tensor_views};
@@ -77,6 +78,11 @@ pub(super) unsafe fn attention_ops(u: &ReceiptUbatch) -> Result<Vec<ReceiptAtten
 unsafe fn attention_op(
     a: &skippy::receipts::ReceiptAttention,
 ) -> Result<ReceiptAttentionOp, String> {
+    if a.abi_version != RECEIPT_STRUCT_ABI_VERSION
+        || a.struct_size != std::mem::size_of::<skippy::receipts::ReceiptAttention>() as u32
+    {
+        return Err("receipt attention op ABI version or struct_size mismatch".to_string());
+    }
     let layer = u32::try_from(a.layer).map_err(|_| "an attention op of no layer".to_string())?;
     if !a.error.is_null() {
         let reason = unsafe { CStr::from_ptr(a.error) }

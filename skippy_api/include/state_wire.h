@@ -101,6 +101,17 @@ constexpr void write_le_u64(std::span<std::byte, 8> dst, std::uint64_t value) no
 
 } // namespace detail
 
+/// Mixes a build-time native ABI fingerprint into a base version tag so header
+/// ABI drift invalidates persisted state wire blobs even when the version tuple
+/// stays unchanged.
+[[nodiscard]] constexpr std::uint64_t
+compose_state_wire_abi_tag(std::uint64_t version_tag, std::uint64_t abi_fingerprint) noexcept {
+    std::uint64_t z = version_tag ^ (abi_fingerprint + 0x9E37'79B9'7F4A'7C15ULL);
+    z = (z ^ (z >> 30U)) * 0xBF58'476D'1CE4'E5B9ULL;
+    z = (z ^ (z >> 27U)) * 0x94D0'49BB'1331'11EBULL;
+    return z ^ (z >> 31U);
+}
+
 /// Encodes `header` in little-endian wire order into the 16-byte prefix `dst`.
 constexpr void encode_state_wire_header(StateWireHeader header,
                                         std::span<std::byte, kStateWireHeaderBytes> dst) noexcept {

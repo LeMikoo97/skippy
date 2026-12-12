@@ -235,7 +235,7 @@ impl BindingGenerator {
                     .allowlist_var(
                         "^(LLAMA_SKIPPY_ABI_.*|LLAMA_TRISTATE_.*|LLAMA_STAGE_.*|\
                          LLAMA_GLM_DSA_POLICY_.*|LLAMA_ACTIVATION_.*|\
-                         LLAMA_CACHEGEN_.*|llama_ffi_bridge_.*)$",
+                         LLAMA_CACHEGEN_.*|LLAMA_RECEIPT_.*|llama_ffi_bridge_.*)$",
                     )
             },
         )?;

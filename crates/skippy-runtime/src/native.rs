@@ -1215,6 +1215,8 @@ fn compute_receipt_stage_input(
     }
     let ggml_type = i32::try_from(part.block_spec.ggml_type_id).ok()?;
     Some(skippy::receipts::ReceiptStageInput {
+        abi_version: skippy::receipts::RECEIPT_STRUCT_ABI_VERSION,
+        struct_size: std::mem::size_of::<skippy::receipts::ReceiptStageInput>() as u32,
         ggml_type,
         width: part.dimensions[0],
     })

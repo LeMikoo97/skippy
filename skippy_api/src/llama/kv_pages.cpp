@@ -26,15 +26,16 @@ namespace {
 
 constexpr std::size_t kStackTokens = 512;
 constexpr std::size_t kNativeErrorCap = 512;
-inline constexpr std::uint64_t kStateWireAbiTag =
+inline constexpr std::uint64_t kStateWireVersionTag =
     (static_cast<std::uint64_t>(LLAMA_SKIPPY_ABI_VERSION_MAJOR) << 32U) |
     (static_cast<std::uint64_t>(LLAMA_SKIPPY_ABI_VERSION_MINOR) << 16U) |
     static_cast<std::uint64_t>(LLAMA_SKIPPY_ABI_VERSION_PATCH);
 
-[[nodiscard]] constexpr StateWireHeader current_state_wire_header() noexcept {
+[[nodiscard]] StateWireHeader current_state_wire_header() noexcept {
     return StateWireHeader{
         .schema_version = skippy::kStateWireSchemaVersion,
-        .abi_tag = kStateWireAbiTag,
+        .abi_tag = skippy::compose_state_wire_abi_tag(kStateWireVersionTag,
+                                                      llama_skippy_abi_fingerprint()),
     };
 }
 

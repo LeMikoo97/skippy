@@ -13,83 +13,99 @@
 #include "llama/receipts.h"
 #include "llama/receipts_runtime.h"
 
-static_assert(sizeof(llama_receipt_memory_event) == 20U);
+static_assert(LLAMA_RECEIPT_STRUCT_ABI_VERSION == 1U);
+
+static_assert(sizeof(llama_receipt_memory_event) == 28U);
 static_assert(alignof(llama_receipt_memory_event) == 4U);
-static_assert(offsetof(llama_receipt_memory_event, op) == 0U);
-static_assert(offsetof(llama_receipt_memory_event, seq) == 4U);
-static_assert(offsetof(llama_receipt_memory_event, seq_dst) == 8U);
-static_assert(offsetof(llama_receipt_memory_event, p0) == 12U);
-static_assert(offsetof(llama_receipt_memory_event, p1) == 16U);
+static_assert(offsetof(llama_receipt_memory_event, abi_version) == 0U);
+static_assert(offsetof(llama_receipt_memory_event, struct_size) == 4U);
+static_assert(offsetof(llama_receipt_memory_event, op) == 8U);
+static_assert(offsetof(llama_receipt_memory_event, seq) == 12U);
+static_assert(offsetof(llama_receipt_memory_event, seq_dst) == 16U);
+static_assert(offsetof(llama_receipt_memory_event, p0) == 20U);
+static_assert(offsetof(llama_receipt_memory_event, p1) == 24U);
 
-static_assert(sizeof(llama_receipt_stage_input) == 16U);
+static_assert(sizeof(llama_receipt_stage_input) == 24U);
 static_assert(alignof(llama_receipt_stage_input) == 8U);
-static_assert(offsetof(llama_receipt_stage_input, ggml_type) == 0U);
-static_assert(offsetof(llama_receipt_stage_input, width) == 8U);
+static_assert(offsetof(llama_receipt_stage_input, abi_version) == 0U);
+static_assert(offsetof(llama_receipt_stage_input, struct_size) == 4U);
+static_assert(offsetof(llama_receipt_stage_input, ggml_type) == 8U);
+static_assert(offsetof(llama_receipt_stage_input, width) == 16U);
 
-static_assert(sizeof(llama_receipt_tensor) == 72U);
+static_assert(sizeof(llama_receipt_tensor) == 80U);
 static_assert(alignof(llama_receipt_tensor) == 8U);
-static_assert(offsetof(llama_receipt_tensor, layer) == 0U);
-static_assert(offsetof(llama_receipt_tensor, kind) == 4U);
-static_assert(offsetof(llama_receipt_tensor, index) == 8U);
-static_assert(offsetof(llama_receipt_tensor, ggml_type) == 12U);
-static_assert(offsetof(llama_receipt_tensor, flags) == 16U);
-static_assert(offsetof(llama_receipt_tensor, len) == 24U);
-static_assert(offsetof(llama_receipt_tensor, row_bytes) == 32U);
-static_assert(offsetof(llama_receipt_tensor, n_cols) == 40U);
-static_assert(offsetof(llama_receipt_tensor, values) == 48U);
-static_assert(offsetof(llama_receipt_tensor, name) == 56U);
-static_assert(offsetof(llama_receipt_tensor, digests) == 64U);
+static_assert(offsetof(llama_receipt_tensor, abi_version) == 0U);
+static_assert(offsetof(llama_receipt_tensor, struct_size) == 4U);
+static_assert(offsetof(llama_receipt_tensor, layer) == 8U);
+static_assert(offsetof(llama_receipt_tensor, kind) == 12U);
+static_assert(offsetof(llama_receipt_tensor, index) == 16U);
+static_assert(offsetof(llama_receipt_tensor, ggml_type) == 20U);
+static_assert(offsetof(llama_receipt_tensor, flags) == 24U);
+static_assert(offsetof(llama_receipt_tensor, len) == 32U);
+static_assert(offsetof(llama_receipt_tensor, row_bytes) == 40U);
+static_assert(offsetof(llama_receipt_tensor, n_cols) == 48U);
+static_assert(offsetof(llama_receipt_tensor, values) == 56U);
+static_assert(offsetof(llama_receipt_tensor, name) == 64U);
+static_assert(offsetof(llama_receipt_tensor, digests) == 72U);
 
-static_assert(sizeof(llama_receipt_glue_value) == 32U);
+static_assert(sizeof(llama_receipt_glue_value) == 40U);
 static_assert(alignof(llama_receipt_glue_value) == 8U);
-static_assert(offsetof(llama_receipt_glue_value, kind) == 0U);
-static_assert(offsetof(llama_receipt_glue_value, index) == 4U);
-static_assert(offsetof(llama_receipt_glue_value, ggml_type) == 8U);
-static_assert(offsetof(llama_receipt_glue_value, len) == 16U);
-static_assert(offsetof(llama_receipt_glue_value, values) == 24U);
+static_assert(offsetof(llama_receipt_glue_value, abi_version) == 0U);
+static_assert(offsetof(llama_receipt_glue_value, struct_size) == 4U);
+static_assert(offsetof(llama_receipt_glue_value, kind) == 8U);
+static_assert(offsetof(llama_receipt_glue_value, index) == 12U);
+static_assert(offsetof(llama_receipt_glue_value, ggml_type) == 16U);
+static_assert(offsetof(llama_receipt_glue_value, len) == 24U);
+static_assert(offsetof(llama_receipt_glue_value, values) == 32U);
 
-static_assert(sizeof(llama_receipt_glue_request) == 48U);
+static_assert(sizeof(llama_receipt_glue_request) == 56U);
 static_assert(alignof(llama_receipt_glue_request) == 8U);
-static_assert(offsetof(llama_receipt_glue_request, layer) == 0U);
-static_assert(offsetof(llama_receipt_glue_request, n_cols) == 4U);
-static_assert(offsetof(llama_receipt_glue_request, pos) == 8U);
-static_assert(offsetof(llama_receipt_glue_request, residual) == 16U);
-static_assert(offsetof(llama_receipt_glue_request, residual_len) == 24U);
-static_assert(offsetof(llama_receipt_glue_request, n_values) == 32U);
-static_assert(offsetof(llama_receipt_glue_request, values) == 40U);
+static_assert(offsetof(llama_receipt_glue_request, abi_version) == 0U);
+static_assert(offsetof(llama_receipt_glue_request, struct_size) == 4U);
+static_assert(offsetof(llama_receipt_glue_request, layer) == 8U);
+static_assert(offsetof(llama_receipt_glue_request, n_cols) == 12U);
+static_assert(offsetof(llama_receipt_glue_request, pos) == 16U);
+static_assert(offsetof(llama_receipt_glue_request, residual) == 24U);
+static_assert(offsetof(llama_receipt_glue_request, residual_len) == 32U);
+static_assert(offsetof(llama_receipt_glue_request, n_values) == 40U);
+static_assert(offsetof(llama_receipt_glue_request, values) == 48U);
 
-static_assert(sizeof(llama_receipt_anchor) == 48U);
+static_assert(sizeof(llama_receipt_anchor) == 56U);
 static_assert(alignof(llama_receipt_anchor) == 8U);
-static_assert(offsetof(llama_receipt_anchor, step) == 0U);
-static_assert(offsetof(llama_receipt_anchor, seq) == 8U);
-static_assert(offsetof(llama_receipt_anchor, pos) == 12U);
-static_assert(offsetof(llama_receipt_anchor, layer) == 16U);
-static_assert(offsetof(llama_receipt_anchor, kind) == 20U);
-static_assert(offsetof(llama_receipt_anchor, index) == 24U);
-static_assert(offsetof(llama_receipt_anchor, len) == 32U);
-static_assert(offsetof(llama_receipt_anchor, values) == 40U);
+static_assert(offsetof(llama_receipt_anchor, abi_version) == 0U);
+static_assert(offsetof(llama_receipt_anchor, struct_size) == 4U);
+static_assert(offsetof(llama_receipt_anchor, step) == 8U);
+static_assert(offsetof(llama_receipt_anchor, seq) == 16U);
+static_assert(offsetof(llama_receipt_anchor, pos) == 20U);
+static_assert(offsetof(llama_receipt_anchor, layer) == 24U);
+static_assert(offsetof(llama_receipt_anchor, kind) == 28U);
+static_assert(offsetof(llama_receipt_anchor, index) == 32U);
+static_assert(offsetof(llama_receipt_anchor, len) == 40U);
+static_assert(offsetof(llama_receipt_anchor, values) == 48U);
 
-static_assert(sizeof(llama_receipt_attention) == 96U);
+static_assert(sizeof(llama_receipt_attention) == 104U);
 static_assert(alignof(llama_receipt_attention) == 8U);
-static_assert(offsetof(llama_receipt_attention, layer) == 0U);
-static_assert(offsetof(llama_receipt_attention, error) == 8U);
-static_assert(offsetof(llama_receipt_attention, q_input) == 16U);
-static_assert(offsetof(llama_receipt_attention, k_store) == 20U);
-static_assert(offsetof(llama_receipt_attention, v_store) == 24U);
-static_assert(offsetof(llama_receipt_attention, output) == 28U);
-static_assert(offsetof(llama_receipt_attention, n_head) == 32U);
-static_assert(offsetof(llama_receipt_attention, n_head_kv) == 36U);
-static_assert(offsetof(llama_receipt_attention, head_dim_k) == 40U);
-static_assert(offsetof(llama_receipt_attention, head_dim_v) == 44U);
-static_assert(offsetof(llama_receipt_attention, scale) == 48U);
-static_assert(offsetof(llama_receipt_attention, softcap) == 52U);
-static_assert(offsetof(llama_receipt_attention, window_kind) == 56U);
-static_assert(offsetof(llama_receipt_attention, window) == 60U);
-static_assert(offsetof(llama_receipt_attention, sinks) == 64U);
-static_assert(offsetof(llama_receipt_attention, output_gate) == 72U);
-static_assert(offsetof(llama_receipt_attention, output_rotation_n) == 76U);
-static_assert(offsetof(llama_receipt_attention, output_rotation) == 80U);
-static_assert(offsetof(llama_receipt_attention, q_rounding) == 88U);
+static_assert(offsetof(llama_receipt_attention, abi_version) == 0U);
+static_assert(offsetof(llama_receipt_attention, struct_size) == 4U);
+static_assert(offsetof(llama_receipt_attention, layer) == 8U);
+static_assert(offsetof(llama_receipt_attention, error) == 16U);
+static_assert(offsetof(llama_receipt_attention, q_input) == 24U);
+static_assert(offsetof(llama_receipt_attention, k_store) == 28U);
+static_assert(offsetof(llama_receipt_attention, v_store) == 32U);
+static_assert(offsetof(llama_receipt_attention, output) == 36U);
+static_assert(offsetof(llama_receipt_attention, n_head) == 40U);
+static_assert(offsetof(llama_receipt_attention, n_head_kv) == 44U);
+static_assert(offsetof(llama_receipt_attention, head_dim_k) == 48U);
+static_assert(offsetof(llama_receipt_attention, head_dim_v) == 52U);
+static_assert(offsetof(llama_receipt_attention, scale) == 56U);
+static_assert(offsetof(llama_receipt_attention, softcap) == 60U);
+static_assert(offsetof(llama_receipt_attention, window_kind) == 64U);
+static_assert(offsetof(llama_receipt_attention, window) == 68U);
+static_assert(offsetof(llama_receipt_attention, sinks) == 72U);
+static_assert(offsetof(llama_receipt_attention, output_gate) == 80U);
+static_assert(offsetof(llama_receipt_attention, output_rotation_n) == 84U);
+static_assert(offsetof(llama_receipt_attention, output_rotation) == 88U);
+static_assert(offsetof(llama_receipt_attention, q_rounding) == 96U);
 
 static_assert(LLAMA_RECEIPT_OK == 0);
 static_assert(LLAMA_RECEIPT_INVALID_ARGUMENT == 1);
@@ -121,43 +137,47 @@ static_assert(LLAMA_RECEIPT_MEMORY_COMPACT == 6);
 static_assert(LLAMA_RECEIPT_REPLAY_DECODE == 0);
 static_assert(LLAMA_RECEIPT_REPLAY_SEQ_RM == 1);
 
-static_assert(sizeof(llama_receipt_ubatch) == 144U);
+static_assert(sizeof(llama_receipt_ubatch) == 152U);
 static_assert(alignof(llama_receipt_ubatch) == 8U);
-static_assert(offsetof(llama_receipt_ubatch, step) == 0U);
-static_assert(offsetof(llama_receipt_ubatch, n_tokens) == 8U);
-static_assert(offsetof(llama_receipt_ubatch, token) == 16U);
-static_assert(offsetof(llama_receipt_ubatch, seq) == 24U);
-static_assert(offsetof(llama_receipt_ubatch, pos) == 32U);
-static_assert(offsetof(llama_receipt_ubatch, output) == 40U);
-static_assert(offsetof(llama_receipt_ubatch, cell) == 48U);
-static_assert(offsetof(llama_receipt_ubatch, n_kv) == 56U);
-static_assert(offsetof(llama_receipt_ubatch, input) == 64U);
-static_assert(offsetof(llama_receipt_ubatch, input_row_bytes) == 72U);
-static_assert(offsetof(llama_receipt_ubatch, input_type) == 80U);
-static_assert(offsetof(llama_receipt_ubatch, n_tensors) == 88U);
-static_assert(offsetof(llama_receipt_ubatch, tensors) == 96U);
-static_assert(offsetof(llama_receipt_ubatch, error) == 104U);
-static_assert(offsetof(llama_receipt_ubatch, n_unchecked_weights) == 112U);
-static_assert(offsetof(llama_receipt_ubatch, unchecked_weights) == 120U);
-static_assert(offsetof(llama_receipt_ubatch, n_attention) == 128U);
-static_assert(offsetof(llama_receipt_ubatch, attention) == 136U);
+static_assert(offsetof(llama_receipt_ubatch, abi_version) == 0U);
+static_assert(offsetof(llama_receipt_ubatch, struct_size) == 4U);
+static_assert(offsetof(llama_receipt_ubatch, step) == 8U);
+static_assert(offsetof(llama_receipt_ubatch, n_tokens) == 16U);
+static_assert(offsetof(llama_receipt_ubatch, token) == 24U);
+static_assert(offsetof(llama_receipt_ubatch, seq) == 32U);
+static_assert(offsetof(llama_receipt_ubatch, pos) == 40U);
+static_assert(offsetof(llama_receipt_ubatch, output) == 48U);
+static_assert(offsetof(llama_receipt_ubatch, cell) == 56U);
+static_assert(offsetof(llama_receipt_ubatch, n_kv) == 64U);
+static_assert(offsetof(llama_receipt_ubatch, input) == 72U);
+static_assert(offsetof(llama_receipt_ubatch, input_row_bytes) == 80U);
+static_assert(offsetof(llama_receipt_ubatch, input_type) == 88U);
+static_assert(offsetof(llama_receipt_ubatch, n_tensors) == 96U);
+static_assert(offsetof(llama_receipt_ubatch, tensors) == 104U);
+static_assert(offsetof(llama_receipt_ubatch, error) == 112U);
+static_assert(offsetof(llama_receipt_ubatch, n_unchecked_weights) == 120U);
+static_assert(offsetof(llama_receipt_ubatch, unchecked_weights) == 128U);
+static_assert(offsetof(llama_receipt_ubatch, n_attention) == 136U);
+static_assert(offsetof(llama_receipt_ubatch, attention) == 144U);
 
-static_assert(sizeof(llama_receipt_replay_step) == 88U);
+static_assert(sizeof(llama_receipt_replay_step) == 96U);
 static_assert(alignof(llama_receipt_replay_step) == 8U);
-static_assert(offsetof(llama_receipt_replay_step, kind) == 0U);
-static_assert(offsetof(llama_receipt_replay_step, n_tokens) == 4U);
-static_assert(offsetof(llama_receipt_replay_step, token) == 8U);
-static_assert(offsetof(llama_receipt_replay_step, seq) == 16U);
-static_assert(offsetof(llama_receipt_replay_step, pos) == 24U);
-static_assert(offsetof(llama_receipt_replay_step, output) == 32U);
-static_assert(offsetof(llama_receipt_replay_step, cell) == 40U);
-static_assert(offsetof(llama_receipt_replay_step, n_kv) == 48U);
-static_assert(offsetof(llama_receipt_replay_step, input) == 56U);
-static_assert(offsetof(llama_receipt_replay_step, input_row_bytes) == 64U);
-static_assert(offsetof(llama_receipt_replay_step, input_type) == 72U);
-static_assert(offsetof(llama_receipt_replay_step, p0) == 76U);
-static_assert(offsetof(llama_receipt_replay_step, p1) == 80U);
-static_assert(offsetof(llama_receipt_replay_step, capture) == 84U);
+static_assert(offsetof(llama_receipt_replay_step, abi_version) == 0U);
+static_assert(offsetof(llama_receipt_replay_step, struct_size) == 4U);
+static_assert(offsetof(llama_receipt_replay_step, kind) == 8U);
+static_assert(offsetof(llama_receipt_replay_step, n_tokens) == 12U);
+static_assert(offsetof(llama_receipt_replay_step, token) == 16U);
+static_assert(offsetof(llama_receipt_replay_step, seq) == 24U);
+static_assert(offsetof(llama_receipt_replay_step, pos) == 32U);
+static_assert(offsetof(llama_receipt_replay_step, output) == 40U);
+static_assert(offsetof(llama_receipt_replay_step, cell) == 48U);
+static_assert(offsetof(llama_receipt_replay_step, n_kv) == 56U);
+static_assert(offsetof(llama_receipt_replay_step, input) == 64U);
+static_assert(offsetof(llama_receipt_replay_step, input_row_bytes) == 72U);
+static_assert(offsetof(llama_receipt_replay_step, input_type) == 80U);
+static_assert(offsetof(llama_receipt_replay_step, p0) == 84U);
+static_assert(offsetof(llama_receipt_replay_step, p1) == 88U);
+static_assert(offsetof(llama_receipt_replay_step, capture) == 92U);
 #else
 struct llama_context;
 struct llama_receipt_ubatch;
@@ -228,6 +248,12 @@ finish_void(const std::expected<void, skippy::llama::ReceiptNativeFailure>& resu
     }
     clear_err(err_buf, err_cap);
     return kReceiptOk;
+}
+
+template <typename T>
+[[nodiscard]] constexpr bool valid_receipt_wire_header(const T& value) noexcept {
+    return value.abi_version == LLAMA_RECEIPT_STRUCT_ABI_VERSION &&
+           value.struct_size == static_cast<std::uint32_t>(sizeof(T));
 }
 
 // NOLINTBEGIN(skippy-no-raw-pointer): C FFI slice boundary validates non-null before forming std::span
@@ -402,6 +428,21 @@ extern "C" std::int32_t skippy_sys_receipt_replay(
 #if defined(SKIPPY_SYS_CORE_ONLY)
     return fail_core_only(err_buf, err_cap);
 #else
+    if (stage_input != nullptr && !valid_receipt_wire_header(*stage_input)) {
+        write_err(err_buf, err_cap, "invalid stage_input ABI version or struct_size");
+        return kReceiptInvalidArgument;
+    }
+    const auto steps_span =
+        make_span(steps, n_steps, "steps pointer is required", err_buf, err_cap);
+    if (!steps_span) {
+        return kReceiptInvalidArgument;
+    }
+    if (!std::ranges::all_of(*steps_span, [](const llama_receipt_replay_step& step) noexcept {
+            return valid_receipt_wire_header(step);
+        })) {
+        write_err(err_buf, err_cap, "invalid replay step ABI version or struct_size");
+        return kReceiptInvalidArgument;
+    }
     if (scratch == nullptr) {
         write_err(err_buf, err_cap, "receipt scratch is required");
         return kReceiptInvalidArgument;
@@ -409,11 +450,6 @@ extern "C" std::int32_t skippy_sys_receipt_replay(
     const auto layers_span =
         make_span(layers, n_layers, "layers pointer is required", err_buf, err_cap);
     if (!layers_span) {
-        return kReceiptInvalidArgument;
-    }
-    const auto steps_span =
-        make_span(steps, n_steps, "steps pointer is required", err_buf, err_cap);
-    if (!steps_span) {
         return kReceiptInvalidArgument;
     }
     const std::optional<llama_receipt_stage_input> opt_input =
@@ -436,6 +472,21 @@ extern "C" std::int32_t skippy_sys_receipt_replay_committed(
 #if defined(SKIPPY_SYS_CORE_ONLY)
     return fail_core_only(err_buf, err_cap);
 #else
+    if (stage_input != nullptr && !valid_receipt_wire_header(*stage_input)) {
+        write_err(err_buf, err_cap, "invalid stage_input ABI version or struct_size");
+        return kReceiptInvalidArgument;
+    }
+    const auto steps_span =
+        make_span(steps, n_steps, "steps pointer is required", err_buf, err_cap);
+    if (!steps_span) {
+        return kReceiptInvalidArgument;
+    }
+    if (!std::ranges::all_of(*steps_span, [](const llama_receipt_replay_step& step) noexcept {
+            return valid_receipt_wire_header(step);
+        })) {
+        write_err(err_buf, err_cap, "invalid replay step ABI version or struct_size");
+        return kReceiptInvalidArgument;
+    }
     if (scratch == nullptr) {
         write_err(err_buf, err_cap, "receipt scratch is required");
         return kReceiptInvalidArgument;
@@ -443,11 +494,6 @@ extern "C" std::int32_t skippy_sys_receipt_replay_committed(
     const auto layers_span =
         make_span(layers, n_layers, "layers pointer is required", err_buf, err_cap);
     if (!layers_span) {
-        return kReceiptInvalidArgument;
-    }
-    const auto steps_span =
-        make_span(steps, n_steps, "steps pointer is required", err_buf, err_cap);
-    if (!steps_span) {
         return kReceiptInvalidArgument;
     }
     const std::optional<llama_receipt_stage_input> opt_input =
@@ -473,13 +519,8 @@ extern "C" std::int32_t skippy_sys_receipt_replay_anchored(
 #if defined(SKIPPY_SYS_CORE_ONLY)
     return fail_core_only(err_buf, err_cap);
 #else
-    if (scratch == nullptr) {
-        write_err(err_buf, err_cap, "receipt scratch is required");
-        return kReceiptInvalidArgument;
-    }
-    const auto layers_span =
-        make_span(layers, n_layers, "layers pointer is required", err_buf, err_cap);
-    if (!layers_span) {
+    if (stage_input != nullptr && !valid_receipt_wire_header(*stage_input)) {
+        write_err(err_buf, err_cap, "invalid stage_input ABI version or struct_size");
         return kReceiptInvalidArgument;
     }
     const auto steps_span =
@@ -487,9 +528,30 @@ extern "C" std::int32_t skippy_sys_receipt_replay_anchored(
     if (!steps_span) {
         return kReceiptInvalidArgument;
     }
+    if (!std::ranges::all_of(*steps_span, [](const llama_receipt_replay_step& step) noexcept {
+            return valid_receipt_wire_header(step);
+        })) {
+        write_err(err_buf, err_cap, "invalid replay step ABI version or struct_size");
+        return kReceiptInvalidArgument;
+    }
     const auto anchors_span =
         make_span(anchors, n_anchors, "anchors pointer is required", err_buf, err_cap);
     if (!anchors_span) {
+        return kReceiptInvalidArgument;
+    }
+    if (!std::ranges::all_of(*anchors_span, [](const llama_receipt_anchor& anchor) noexcept {
+            return valid_receipt_wire_header(anchor);
+        })) {
+        write_err(err_buf, err_cap, "invalid anchor ABI version or struct_size");
+        return kReceiptInvalidArgument;
+    }
+    if (scratch == nullptr) {
+        write_err(err_buf, err_cap, "receipt scratch is required");
+        return kReceiptInvalidArgument;
+    }
+    const auto layers_span =
+        make_span(layers, n_layers, "layers pointer is required", err_buf, err_cap);
+    if (!layers_span) {
         return kReceiptInvalidArgument;
     }
     const std::optional<llama_receipt_stage_input> opt_input =
@@ -638,6 +700,29 @@ extern "C" std::int32_t skippy_sys_receipt_eval_glue(
 #if defined(SKIPPY_SYS_CORE_ONLY)
     return fail_core_only(err_buf, err_cap);
 #else
+    if (stage_input != nullptr && !valid_receipt_wire_header(*stage_input)) {
+        write_err(err_buf, err_cap, "invalid stage_input ABI version or struct_size");
+        return kReceiptInvalidArgument;
+    }
+    if (request == nullptr) {
+        write_err(err_buf, err_cap, "a glue request is required");
+        return kReceiptInvalidArgument;
+    }
+    if (!valid_receipt_wire_header(*request)) {
+        write_err(err_buf, err_cap, "invalid glue request ABI version or struct_size");
+        return kReceiptInvalidArgument;
+    }
+    const auto values_span = make_span(request->values, request->n_values,
+                                       "glue values pointer is required", err_buf, err_cap);
+    if (!values_span) {
+        return kReceiptInvalidArgument;
+    }
+    if (!std::ranges::all_of(*values_span, [](const llama_receipt_glue_value& value) noexcept {
+            return valid_receipt_wire_header(value);
+        })) {
+        write_err(err_buf, err_cap, "invalid glue value ABI version or struct_size");
+        return kReceiptInvalidArgument;
+    }
     if (scratch == nullptr) {
         write_err(err_buf, err_cap, "receipt scratch is required");
         return kReceiptInvalidArgument;
@@ -660,6 +745,29 @@ extern "C" std::int32_t skippy_sys_receipt_eval_region(
 #if defined(SKIPPY_SYS_CORE_ONLY)
     return fail_core_only(err_buf, err_cap);
 #else
+    if (stage_input != nullptr && !valid_receipt_wire_header(*stage_input)) {
+        write_err(err_buf, err_cap, "invalid stage_input ABI version or struct_size");
+        return kReceiptInvalidArgument;
+    }
+    if (request == nullptr) {
+        write_err(err_buf, err_cap, "a region request is required");
+        return kReceiptInvalidArgument;
+    }
+    if (!valid_receipt_wire_header(*request)) {
+        write_err(err_buf, err_cap, "invalid region request ABI version or struct_size");
+        return kReceiptInvalidArgument;
+    }
+    const auto values_span = make_span(request->values, request->n_values,
+                                       "region values pointer is required", err_buf, err_cap);
+    if (!values_span) {
+        return kReceiptInvalidArgument;
+    }
+    if (!std::ranges::all_of(*values_span, [](const llama_receipt_glue_value& value) noexcept {
+            return valid_receipt_wire_header(value);
+        })) {
+        write_err(err_buf, err_cap, "invalid glue value ABI version or struct_size");
+        return kReceiptInvalidArgument;
+    }
     if (scratch == nullptr) {
         write_err(err_buf, err_cap, "receipt scratch is required");
         return kReceiptInvalidArgument;

@@ -1225,15 +1225,16 @@ fn session_state_logprobs_fifo_rollbacks_reset_and_non_chat_clear() {
 #[test]
 fn receipts_runtime_source_and_stored_row_error_work_and_null_ctx_is_rejected() {
     use skippy::receipts::{
-        ReceiptErrorKind, ReceiptGlueRequest, ReceiptMemoryEvent, ReceiptReplayStep, ReceiptScratch, arm_state,
-        eval_entry, eval_glue, eval_region, flush_recorder, kv_streams, pin_cells, read_rows, receipt_runtime_source,
-        receipt_stored_row_error, replay, replay_anchored, replay_committed, seed_replay, seed_state, set_recorder,
-        set_state_observer,
+        RECEIPT_REPLAY_SEQ_RM, RECEIPT_STRUCT_ABI_VERSION, RECEIPT_TENSOR_MATMUL_OUTPUT, ReceiptAnchor,
+        ReceiptErrorKind, ReceiptGlueRequest, ReceiptGlueValue, ReceiptMemoryEvent, ReceiptReplayStep, ReceiptScratch,
+        ReceiptStageInput, arm_state, eval_entry, eval_glue, eval_region, flush_recorder, kv_streams, pin_cells,
+        read_rows, receipt_runtime_source, receipt_stored_row_error, replay, replay_anchored, replay_committed,
+        seed_replay, seed_state, set_recorder, set_state_observer,
     };
 
     fn assert_send_sync<T: Send + Sync>() {}
     assert_send_sync::<ReceiptScratch>();
-    assert_eq!(std::mem::size_of::<ReceiptMemoryEvent>(), 20);
+    assert_eq!(std::mem::size_of::<ReceiptMemoryEvent>(), 28);
 
     let source = receipt_runtime_source();
     assert!(!source.is_empty());
@@ -1317,6 +1318,8 @@ fn receipts_runtime_source_and_stored_row_error_work_and_null_ctx_is_rejected() 
                 &scratch,
                 None,
                 &ReceiptGlueRequest {
+                    abi_version: RECEIPT_STRUCT_ABI_VERSION,
+                    struct_size: std::mem::size_of::<ReceiptGlueRequest>() as u32,
                     layer: 0,
                     n_cols: 0,
                     pos: std::ptr::null(),
@@ -1336,6 +1339,8 @@ fn receipts_runtime_source_and_stored_row_error_work_and_null_ctx_is_rejected() 
                 &scratch,
                 None,
                 &ReceiptGlueRequest {
+                    abi_version: RECEIPT_STRUCT_ABI_VERSION,
+                    struct_size: std::mem::size_of::<ReceiptGlueRequest>() as u32,
                     layer: 0,
                     n_cols: 0,
                     pos: std::ptr::null(),
@@ -1353,6 +1358,170 @@ fn receipts_runtime_source_and_stored_row_error_work_and_null_ctx_is_rejected() 
     ] {
         assert_eq!(err.kind, ReceiptErrorKind::InvalidArgument);
         assert!(!err.message.is_empty());
+    }
+
+    let valid_stage_input = ReceiptStageInput {
+        abi_version: RECEIPT_STRUCT_ABI_VERSION,
+        struct_size: std::mem::size_of::<ReceiptStageInput>() as u32,
+        ggml_type: 0,
+        width: 16,
+    };
+    let bad_ver_stage_input = ReceiptStageInput { abi_version: RECEIPT_STRUCT_ABI_VERSION + 1, ..valid_stage_input };
+    let bad_size_stage_input = ReceiptStageInput { struct_size: 4, ..valid_stage_input };
+
+    let valid_step = ReceiptReplayStep {
+        abi_version: RECEIPT_STRUCT_ABI_VERSION,
+        struct_size: std::mem::size_of::<ReceiptReplayStep>() as u32,
+        kind: RECEIPT_REPLAY_SEQ_RM,
+        n_tokens: 0,
+        token: std::ptr::null(),
+        seq: std::ptr::null(),
+        pos: std::ptr::null(),
+        output: std::ptr::null(),
+        cell: std::ptr::null(),
+        n_kv: 0,
+        input: std::ptr::null(),
+        input_row_bytes: 0,
+        input_type: 0,
+        p0: 0,
+        p1: -1,
+        capture: 0,
+    };
+    let bad_ver_step = ReceiptReplayStep { abi_version: 0, ..valid_step };
+    let bad_size_step = ReceiptReplayStep { struct_size: 8, ..valid_step };
+
+    let valid_anchor = ReceiptAnchor {
+        abi_version: RECEIPT_STRUCT_ABI_VERSION,
+        struct_size: std::mem::size_of::<ReceiptAnchor>() as u32,
+        step: 0,
+        seq: 0,
+        pos: 0,
+        layer: 0,
+        kind: 0,
+        index: 0,
+        len: 0,
+        values: std::ptr::null(),
+    };
+    let bad_ver_anchor = ReceiptAnchor { abi_version: 99, ..valid_anchor };
+    let bad_size_anchor = ReceiptAnchor { struct_size: 8, ..valid_anchor };
+
+    let valid_val = ReceiptGlueValue {
+        abi_version: RECEIPT_STRUCT_ABI_VERSION,
+        struct_size: std::mem::size_of::<ReceiptGlueValue>() as u32,
+        kind: RECEIPT_TENSOR_MATMUL_OUTPUT,
+        index: 0,
+        ggml_type: 0,
+        len: 0,
+        values: std::ptr::null(),
+    };
+    let bad_ver_val = ReceiptGlueValue { abi_version: 0, ..valid_val };
+    let bad_size_val = ReceiptGlueValue { struct_size: 4, ..valid_val };
+
+    let valid_req = ReceiptGlueRequest {
+        abi_version: RECEIPT_STRUCT_ABI_VERSION,
+        struct_size: std::mem::size_of::<ReceiptGlueRequest>() as u32,
+        layer: 0,
+        n_cols: 0,
+        pos: std::ptr::null(),
+        residual: std::ptr::null(),
+        residual_len: 0,
+        n_values: 0,
+        values: std::ptr::null(),
+    };
+    let bad_ver_req = ReceiptGlueRequest { abi_version: 0, ..valid_req };
+    let bad_size_req = ReceiptGlueRequest { struct_size: 4, ..valid_req };
+    let bad_val_ver_req = ReceiptGlueRequest { n_values: 1, values: &bad_ver_val, ..valid_req };
+    let bad_val_size_req = ReceiptGlueRequest { n_values: 1, values: &bad_size_val, ..valid_req };
+
+    for err in [
+        unsafe {
+            replay(std::ptr::null_mut(), &scratch, Some(bad_ver_stage_input), 0, &[], &[], None, std::ptr::null_mut())
+        }
+        .unwrap_err(),
+        unsafe {
+            replay_committed(
+                std::ptr::null_mut(),
+                &scratch,
+                Some(bad_size_stage_input),
+                0,
+                &[],
+                &[],
+                None,
+                std::ptr::null_mut(),
+            )
+        }
+        .unwrap_err(),
+        unsafe {
+            replay(
+                std::ptr::null_mut(),
+                &scratch,
+                Some(valid_stage_input),
+                0,
+                &[],
+                &[bad_ver_step],
+                None,
+                std::ptr::null_mut(),
+            )
+        }
+        .unwrap_err(),
+        unsafe {
+            replay_committed(std::ptr::null_mut(), &scratch, None, 0, &[], &[bad_size_step], None, std::ptr::null_mut())
+        }
+        .unwrap_err(),
+        unsafe {
+            replay_anchored(
+                std::ptr::null_mut(),
+                &scratch,
+                None,
+                0,
+                &[],
+                &[valid_step],
+                &[bad_ver_anchor],
+                None,
+                std::ptr::null_mut(),
+            )
+        }
+        .unwrap_err(),
+        unsafe {
+            replay_anchored(
+                std::ptr::null_mut(),
+                &scratch,
+                None,
+                0,
+                &[],
+                &[valid_step],
+                &[bad_size_anchor],
+                None,
+                std::ptr::null_mut(),
+            )
+        }
+        .unwrap_err(),
+        unsafe {
+            eval_glue(std::ptr::null_mut(), &scratch, Some(bad_ver_stage_input), &valid_req, None, std::ptr::null_mut())
+        }
+        .unwrap_err(),
+        unsafe {
+            eval_region(
+                std::ptr::null_mut(),
+                &scratch,
+                Some(bad_size_stage_input),
+                &valid_req,
+                None,
+                std::ptr::null_mut(),
+            )
+        }
+        .unwrap_err(),
+        unsafe { eval_glue(std::ptr::null_mut(), &scratch, None, &bad_ver_req, None, std::ptr::null_mut()) }
+            .unwrap_err(),
+        unsafe { eval_region(std::ptr::null_mut(), &scratch, None, &bad_size_req, None, std::ptr::null_mut()) }
+            .unwrap_err(),
+        unsafe { eval_glue(std::ptr::null_mut(), &scratch, None, &bad_val_ver_req, None, std::ptr::null_mut()) }
+            .unwrap_err(),
+        unsafe { eval_region(std::ptr::null_mut(), &scratch, None, &bad_val_size_req, None, std::ptr::null_mut()) }
+            .unwrap_err(),
+    ] {
+        assert_eq!(err.kind, ReceiptErrorKind::InvalidArgument);
+        assert!(err.message.contains("ABI"), "unexpected error: {}", err.message);
     }
 }
 

@@ -405,9 +405,17 @@ TEST(ReceiptsLlamaTest, ReceiptRuntimeRejectsNullContextAndInvalidArgumentsWithM
     expect_invalid(skippy::llama::arm_state(nullptr, 0));
 
     const std::array<std::int32_t, 1> layers{0};
-    const std::array<llama_receipt_replay_step, 1> steps{
-        llama_receipt_replay_step{.kind = LLAMA_RECEIPT_REPLAY_SEQ_RM, .p0 = 0, .p1 = -1}};
-    const std::array<llama_receipt_anchor, 1> anchors{llama_receipt_anchor{}};
+    const std::array<llama_receipt_replay_step, 1> steps{llama_receipt_replay_step{
+        .abi_version = LLAMA_RECEIPT_STRUCT_ABI_VERSION,
+        .struct_size = static_cast<std::uint32_t>(sizeof(llama_receipt_replay_step)),
+        .kind = LLAMA_RECEIPT_REPLAY_SEQ_RM,
+        .p0 = 0,
+        .p1 = -1,
+    }};
+    const std::array<llama_receipt_anchor, 1> anchors{llama_receipt_anchor{
+        .abi_version = LLAMA_RECEIPT_STRUCT_ABI_VERSION,
+        .struct_size = static_cast<std::uint32_t>(sizeof(llama_receipt_anchor)),
+    }};
 
     expect_invalid(skippy::llama::replay(nullptr, *scratch, std::nullopt, 0, layers, steps,
                                          noop_ubatch, nullptr));
@@ -430,7 +438,10 @@ TEST(ReceiptsLlamaTest, ReceiptRuntimeRejectsNullContextAndInvalidArgumentsWithM
     expect_invalid(skippy::llama::pin_cells(nullptr, cells, streams2));
     expect_invalid(skippy::llama::kv_streams(nullptr));
 
-    const llama_receipt_glue_request glue_req{};
+    const llama_receipt_glue_request glue_req{
+        .abi_version = LLAMA_RECEIPT_STRUCT_ABI_VERSION,
+        .struct_size = static_cast<std::uint32_t>(sizeof(llama_receipt_glue_request)),
+    };
     expect_invalid(
         skippy::llama::eval_glue(nullptr, *scratch, std::nullopt, nullptr, noop_ubatch, nullptr));
     expect_invalid(
@@ -446,6 +457,126 @@ TEST(ReceiptsLlamaTest, ReceiptRuntimeRejectsNullContextAndInvalidArgumentsWithM
         skippy::llama::eval_entry(nullptr, *scratch, tokens, pos1, noop_ubatch, nullptr));
     expect_invalid(
         skippy::llama::eval_entry(nullptr, *scratch, tokens, pos2, noop_ubatch, nullptr));
+}
+
+TEST(ReceiptsLlamaTest, ReceiptRuntimeRejectsBadAbiVersionAndStructSizeWithoutCrashing) {
+    auto scratch = skippy::llama::ReceiptScratch::create();
+    ASSERT_TRUE(scratch.has_value());
+
+    const auto expect_abi_rejected = [](const auto& result) {
+        ASSERT_FALSE(result.has_value());
+        EXPECT_EQ(result.error().code, ReceiptNativeErrorCode::InvalidArgument);
+        EXPECT_NE(result.error().message.find("ABI version or struct_size"), std::string::npos)
+            << result.error().message;
+    };
+
+    const std::array<std::int32_t, 1> layers{0};
+    const llama_receipt_stage_input valid_stage_input{
+        .abi_version = LLAMA_RECEIPT_STRUCT_ABI_VERSION,
+        .struct_size = static_cast<std::uint32_t>(sizeof(llama_receipt_stage_input)),
+        .ggml_type = GGML_TYPE_F32,
+        .width = 16,
+    };
+    const llama_receipt_stage_input bad_ver_stage_input{
+        .abi_version = LLAMA_RECEIPT_STRUCT_ABI_VERSION + 1U,
+        .struct_size = valid_stage_input.struct_size,
+        .ggml_type = GGML_TYPE_F32,
+        .width = 16,
+    };
+    const llama_receipt_stage_input bad_size_stage_input{
+        .abi_version = LLAMA_RECEIPT_STRUCT_ABI_VERSION,
+        .struct_size = 4U,
+        .ggml_type = GGML_TYPE_F32,
+        .width = 16,
+    };
+
+    const llama_receipt_replay_step valid_step{
+        .abi_version = LLAMA_RECEIPT_STRUCT_ABI_VERSION,
+        .struct_size = static_cast<std::uint32_t>(sizeof(llama_receipt_replay_step)),
+        .kind = LLAMA_RECEIPT_REPLAY_SEQ_RM,
+        .p0 = 0,
+        .p1 = -1,
+    };
+    const std::array<llama_receipt_replay_step, 1> bad_ver_steps{llama_receipt_replay_step{
+        .abi_version = 0U,
+        .struct_size = valid_step.struct_size,
+        .kind = LLAMA_RECEIPT_REPLAY_SEQ_RM,
+    }};
+    const std::array<llama_receipt_replay_step, 1> bad_size_steps{llama_receipt_replay_step{
+        .abi_version = LLAMA_RECEIPT_STRUCT_ABI_VERSION,
+        .struct_size = 8U,
+        .kind = LLAMA_RECEIPT_REPLAY_SEQ_RM,
+    }};
+    const std::array<llama_receipt_replay_step, 1> valid_steps{valid_step};
+    const std::array<llama_receipt_anchor, 1> bad_ver_anchors{llama_receipt_anchor{
+        .abi_version = 99U,
+        .struct_size = static_cast<std::uint32_t>(sizeof(llama_receipt_anchor)),
+    }};
+    const std::array<llama_receipt_anchor, 1> bad_size_anchors{llama_receipt_anchor{
+        .abi_version = LLAMA_RECEIPT_STRUCT_ABI_VERSION,
+        .struct_size = 4U,
+    }};
+
+    expect_abi_rejected(skippy::llama::replay(nullptr, *scratch, bad_ver_stage_input, 0, layers,
+                                              valid_steps, noop_ubatch, nullptr));
+    expect_abi_rejected(skippy::llama::replay_committed(nullptr, *scratch, bad_size_stage_input, 0,
+                                                        layers, valid_steps, noop_ubatch, nullptr));
+    expect_abi_rejected(skippy::llama::replay(nullptr, *scratch, valid_stage_input, 0, layers,
+                                              bad_ver_steps, noop_ubatch, nullptr));
+    expect_abi_rejected(skippy::llama::replay_committed(nullptr, *scratch, std::nullopt, 0, layers,
+                                                        bad_size_steps, noop_ubatch, nullptr));
+    expect_abi_rejected(skippy::llama::replay_anchored(nullptr, *scratch, std::nullopt, 0, layers,
+                                                       valid_steps, bad_ver_anchors, noop_ubatch,
+                                                       nullptr));
+    expect_abi_rejected(skippy::llama::replay_anchored(nullptr, *scratch, std::nullopt, 0, layers,
+                                                       valid_steps, bad_size_anchors, noop_ubatch,
+                                                       nullptr));
+
+    const llama_receipt_glue_value bad_ver_val{
+        .abi_version = 0U,
+        .struct_size = static_cast<std::uint32_t>(sizeof(llama_receipt_glue_value)),
+    };
+    const llama_receipt_glue_value bad_size_val{
+        .abi_version = LLAMA_RECEIPT_STRUCT_ABI_VERSION,
+        .struct_size = 4U,
+    };
+    const llama_receipt_glue_request bad_ver_req{
+        .abi_version = 0U,
+        .struct_size = static_cast<std::uint32_t>(sizeof(llama_receipt_glue_request)),
+    };
+    const llama_receipt_glue_request bad_size_req{
+        .abi_version = LLAMA_RECEIPT_STRUCT_ABI_VERSION,
+        .struct_size = 4U,
+    };
+    const llama_receipt_glue_request valid_req{
+        .abi_version = LLAMA_RECEIPT_STRUCT_ABI_VERSION,
+        .struct_size = static_cast<std::uint32_t>(sizeof(llama_receipt_glue_request)),
+    };
+    const llama_receipt_glue_request bad_val_ver_req{
+        .abi_version = LLAMA_RECEIPT_STRUCT_ABI_VERSION,
+        .struct_size = static_cast<std::uint32_t>(sizeof(llama_receipt_glue_request)),
+        .n_values = 1U,
+        .values = &bad_ver_val,
+    };
+    const llama_receipt_glue_request bad_val_size_req{
+        .abi_version = LLAMA_RECEIPT_STRUCT_ABI_VERSION,
+        .struct_size = static_cast<std::uint32_t>(sizeof(llama_receipt_glue_request)),
+        .n_values = 1U,
+        .values = &bad_size_val,
+    };
+
+    expect_abi_rejected(skippy::llama::eval_glue(nullptr, *scratch, bad_ver_stage_input, &valid_req,
+                                                 noop_ubatch, nullptr));
+    expect_abi_rejected(skippy::llama::eval_region(nullptr, *scratch, bad_size_stage_input,
+                                                   &valid_req, noop_ubatch, nullptr));
+    expect_abi_rejected(skippy::llama::eval_glue(nullptr, *scratch, std::nullopt, &bad_ver_req,
+                                                 noop_ubatch, nullptr));
+    expect_abi_rejected(skippy::llama::eval_region(nullptr, *scratch, std::nullopt, &bad_size_req,
+                                                   noop_ubatch, nullptr));
+    expect_abi_rejected(skippy::llama::eval_glue(nullptr, *scratch, std::nullopt, &bad_val_ver_req,
+                                                 noop_ubatch, nullptr));
+    expect_abi_rejected(skippy::llama::eval_region(nullptr, *scratch, std::nullopt,
+                                                   &bad_val_size_req, noop_ubatch, nullptr));
 }
 
 } // namespace
