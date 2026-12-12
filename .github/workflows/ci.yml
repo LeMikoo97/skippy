@@ -466,7 +466,6 @@ jobs:
           download-scope: quality-container
           build-paths: |
             target/debug
-            skippy-api-rs/target/debug
       - uses: ./.github/actions/sccache
         with:
           scope: quality-${{ runner.os }}-${{ runner.arch }}-${{ env.SKIPPY_TOOLCHAIN_CACHE_KEY }}

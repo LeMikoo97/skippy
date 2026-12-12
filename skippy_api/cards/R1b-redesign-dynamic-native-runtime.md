@@ -44,13 +44,13 @@ That shim is intentionally transitional:
   `skippy_llama` against prepared llama.cpp headers without `add_subdirectory`.
 - `skippy-api-rs/skippy-sys`: features `shared-stage-closure` (link only
   `skippy_llama` + `skippy_core`; llama.cpp comes from skippy-ffi's closure) and
-  `dynamic-loader` (link no llama.cpp; `cpp/dynamic_stubs.cpp` defines the 61
+  `dynamic-loader` (link no llama.cpp; `cpp/dynamic_stubs.cpp` defines the
   entry points `libskippy_llama.a` leaves undefined behind atomic function
   pointers; without a prepared checkout the bridge is `SKIPPY_SYS_CORE_ONLY`).
-  Both package manifests carry literal `version`/`edition`/`rust-version`/
-  `publish`: Cargo resolves a path dependency's `*.workspace = true` against
-  the *depending* workspace root, so the nested workspace here cannot be
-  inherited from once the root workspace depends on it.
+  Both `skippy-sys` and `skippy` now sit in the root Cargo workspace
+  (`Cargo.toml` `[workspace].members`) with `version.workspace = true` (`0.80.0`)
+  and `publish = []`, and `crates/skippy-runtime/Cargo.toml` pins
+  `version = "0.80.0"`.
 - `crates/skippy-ffi`: `lookup_loaded_symbol` (untyped address, last library
   first). `crates/skippy-runtime`: depends on `skippy`, wraps
   `load_native_runtime_librar*` to bind after load, and
@@ -93,7 +93,7 @@ That shim is intentionally transitional:
 
 ## Remaining Work (crates.io Release Packaging)
 
-- **`scripts/ci-crates.py` publish-order work for crates.io release:** `skippy-runtime` is `publish = ["crates-io"]` at `0.80.0`; `publish_order` requires every path dependency of a publishable member to be a publishable, release-versioned (`^0.80.0`) workspace crate, whereas `skippy` (`skippy-api-rs/skippy`, `0.1.0`, `publish = false`, unversioned path) and `skippy-sys` (`0.1.0`, `publish = false`) are not yet configured for crates.io publishing. Release packaging requires either making `skippy` and `skippy-sys` publishable, release-versioned workspace crates (and bundling/locating `skippy_api` sources for `cargo package`) or gating the `skippy` dependency behind a shape `scripts/ci-crates.py` accepts.
+- **`scripts/ci-crates.py` publish-order work for crates.io release:** `skippy-runtime` is `publish = ["crates-io"]` at `0.80.0`; `publish_order` requires every path dependency of a publishable member to be a publishable (`publish = ["crates-io"]`), release-versioned (`^0.80.0`) workspace crate. The root-workspace move has landed (`skippy` and `skippy-sys` sit in the root workspace at `version.workspace = true` = `0.80.0` with `crates/skippy-runtime/Cargo.toml` pinning `version = "0.80.0"`), with `publish = []` explicitly set until ready to publish; flipping `publish = []` to `publish = ["crates-io"]` is a 1-line change per manifest once crates.io name ownership and `cargo package` source bundling for `skippy_api` are resolved.
 
 ## Done When
 - [x] Single Option 1 dynamic-loading architecture verified: zero `skippy_*` stubs, `B1`/`B5` header ABI fingerprint enforced, and `scripts/check-dynamic-stubs.py` wired into `just skippy-api-verify` to guarantee 100% `libskippy_llama.a` + `libskippy_laya.a` symbol coverage and zero stale entries against pinned headers.

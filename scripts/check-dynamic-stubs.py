@@ -139,7 +139,7 @@ def discover_artifacts(repo_root: Path, build_dirs: list[Path]) -> tuple[list[Pa
     if build_dirs:
         search_roots.extend(build_dirs)
     else:
-        for rel in ("target/skippy-api-verify", "target/skippy-api-build", "skippy-api-rs/target"):
+        for rel in ("target/skippy-api-verify", "target/skippy-api-build", "target/check", "target/debug"):
             candidate = repo_root / rel
             if candidate.exists():
                 search_roots.append(candidate)

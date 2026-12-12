@@ -1,12 +1,12 @@
 [package]
 name = "skippy"
 description = "Embedding, rerank and encoder workloads over llama.cpp, via skippy_api"
-# Literal for the same reason as skippy-sys: the root Skippy workspace loads
-# this crate as a path dependency of skippy-runtime.
-version = "0.1.0"
-edition = "2024"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
 rust-version = "1.88"
-publish = false
+publish = []
 
 [features]
 default = []
@@ -17,7 +17,7 @@ shared-stage-closure = ["skippy-sys/shared-stage-closure"]
 dynamic-loader = ["skippy-sys/dynamic-loader"]
 
 [dependencies]
-skippy-sys = { path = "../skippy-sys" }
+skippy-sys = { path = "../skippy-sys", version = "0.80.0" }
 thiserror = "2"
 
 [dev-dependencies]

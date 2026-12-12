@@ -102,7 +102,6 @@ layer-job-helper-release-build:
 
 format:
     @cargo fmt --all
-    @cargo fmt --manifest-path skippy-api-rs/Cargo.toml --all
 
 embedding-contract-check:
     @cargo fmt -p skippy-api -p skippy-inference-api -p skippy-serving --check
@@ -128,12 +127,11 @@ embedding-consumer-qualify *args:
 lint: llama-prepare
     @cargo fmt --all --check
     @cargo clippy --workspace --all-targets -- -D warnings
-    @cargo fmt --manifest-path skippy-api-rs/Cargo.toml --all --check
-    @cargo clippy --manifest-path skippy-api-rs/Cargo.toml --workspace --all-targets -- -D warnings
+    @cargo clippy --locked -p skippy -p skippy-sys --all-targets -- -D warnings
 
 test: skippy-api-test
     @cargo test --workspace --no-default-features
-    @cargo test --manifest-path skippy-api-rs/Cargo.toml --workspace
+    @cargo test --locked -p skippy -p skippy-sys
 
 llama-prepare:
     @scripts/prepare-llama.sh pinned
@@ -261,10 +259,10 @@ skippy-llama-api-tidy *CHECKS="":
       printf '%s\n' "plugin failed to load in $tidy: $plugin" >&2
       exit 1
     fi
-    cxxbridge_dir="$(find skippy-api-rs/target -maxdepth 3 -path '*/cxxbridge' -type d 2>/dev/null | sort | head -1 || true)"
+    cxxbridge_dir="$(find target -maxdepth 3 -path '*/cxxbridge' -type d 2>/dev/null | sort | head -1 || true)"
     if [[ -z "$cxxbridge_dir" ]]; then
-      cargo check --manifest-path skippy-api-rs/Cargo.toml --locked
-      cxxbridge_dir="$(find skippy-api-rs/target -maxdepth 3 -path '*/cxxbridge' -type d | sort | head -1)"
+      cargo check --locked -p skippy -p skippy-sys
+      cxxbridge_dir="$(find target -maxdepth 3 -path '*/cxxbridge' -type d | sort | head -1)"
     fi
     load_args=(--load="$plugin")
     checks="${1:-}"
@@ -395,13 +393,13 @@ skippy-api-verify embed_model="" rerank_model="":
     uv run scripts/check-dynamic-stubs.py --build-dir "$build_dir" --require-archives
     ctest --test-dir "$build_dir" --output-on-failure --no-tests=error --stop-on-failure
     just skippy-api-asan
-    cargo fmt --manifest-path skippy-api-rs/Cargo.toml --all --check
-    cargo clippy --manifest-path skippy-api-rs/Cargo.toml --locked --all-targets -- -D warnings
-    cargo check --manifest-path skippy-api-rs/Cargo.toml --locked --features skippy-sys/dynamic-loader
-    uv run scripts/check-dynamic-stubs.py --build-dir skippy-api-rs/target --require-archives
+    cargo fmt -p skippy -p skippy-sys -- --check
+    cargo clippy --locked -p skippy -p skippy-sys --all-targets -- -D warnings
+    cargo check --locked -p skippy --features skippy-sys/dynamic-loader
+    uv run scripts/check-dynamic-stubs.py --build-dir target --require-archives
     if [[ -n "{{embed_model}}" ]]; then export SKIPPY_TEST_MODEL="{{embed_model}}"; fi
     if [[ -n "{{rerank_model}}" ]]; then export SKIPPY_TEST_RERANKER="{{rerank_model}}"; fi
-    cargo test --manifest-path skippy-api-rs/Cargo.toml --locked
+    cargo test --locked -p skippy -p skippy-sys
 
 [positional-arguments]
 skippy-llama-api-ffi-bench model="" *args:
