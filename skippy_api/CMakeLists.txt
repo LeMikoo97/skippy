@@ -76,8 +76,9 @@ endif()
 
 
 # The platform seam (cards/PLATFORM.md): the OS is selected here, never by an
-# #ifdef in a shared source. One file per platform implements
-# src/platform/logit_tile.h; exactly one of them joins skippy_core.
+# #ifdef in a shared source. One file per platform implements each seam header
+# (src/platform/logit_tile.h, src/platform/cpu_topology.h,
+# src/platform/file_mapping.h); exactly one of each joins skippy_core.
 set(skippy_platform_sources
     src/platform/portable_logit_tile.cpp
 )
@@ -96,6 +97,13 @@ elseif(WIN32)
     COMPILE_DEFINITIONS "NOMINMAX;WIN32_LEAN_AND_MEAN")
 else()
   list(APPEND skippy_platform_sources src/platform/portable_cpu_topology.cpp)
+endif()
+if(WIN32)
+  list(APPEND skippy_platform_sources src/platform/windows_file_mapping.cpp)
+  set_source_files_properties(src/platform/windows_file_mapping.cpp PROPERTIES
+    COMPILE_DEFINITIONS "NOMINMAX;WIN32_LEAN_AND_MEAN")
+else()
+  list(APPEND skippy_platform_sources src/platform/posix_file_mapping.cpp)
 endif()
 
 find_package(Threads REQUIRED)

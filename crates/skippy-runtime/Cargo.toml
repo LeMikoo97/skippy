@@ -22,6 +22,11 @@ test-support = []
 crossbeam-queue.workspace = true
 anyhow.workspace = true
 hex = "0.4"
+# Single-pass GNU `ld` archive link-order invariant (skippy_api/cards/PLATFORM.md Issue 3):
+# dependent archive precedes its dependency across rlibs (`skippy_sys` before `skippy_ffi`).
+# `crates/skippy-runtime/src/lib.rs` resolves `skippy-ffi` before `skippy`, and rustc emits
+# rlibs in reverse dependency-load order, so `libskippy_llama.a` precedes `libllama.a`/`libggml*.a`.
+# Keep `skippy-ffi` declared before `skippy` here and in `src/lib.rs`.
 skippy-ffi = { path = "../skippy-ffi", version = "0.80.0", default-features = false  }
 # No version: skippy_api is private to this workspace (skippy_api/cards/R1b-redesign-dynamic-native-runtime.md).
 skippy = { path = "../../skippy-api-rs/skippy", default-features = false, features = ["shared-stage-closure"] }

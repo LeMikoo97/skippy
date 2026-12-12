@@ -91,52 +91,40 @@ skippy-api-rs/Cargo.toml --locked` (66 tests) after `skippy-sys` rebuilt
 Each issue names where it lives, how it fails, the contract a fix must keep,
 and when it is done. Nothing below was executed on the platform it concerns.
 
-### Issue 1 — POSIX-only `probe::Mapping` blocks `skippy_llama` on Windows
+### Issue 1 — POSIX-only `probe::Mapping` blocks `skippy_llama` on Windows *(source cut landed; Windows CI compile pending)*
 
-- **Where.** `skippy_api/include/llama/model_inventory.h:35-38` includes
+- **Where.** Originally `skippy_api/include/llama/model_inventory.h` included
   `<fcntl.h>`, `<sys/mman.h>`, `<sys/stat.h>` and `<unistd.h>`
-  unconditionally; `Mapping` (`:82-138`) calls `::open` (`:86`), `::fstat`
-  (`:89`), `::mmap` (`:92`) and `::munmap` (`:113`, `:120`). Every
-  translation unit that includes the header compiles it: `src/llama/*.cpp`,
-  `tests/inventory_parser_test.cpp` and the tools.
-- **Failure mode.** None of the four headers exists in the Windows SDK, so
-  `skippy_llama` — and the mocked test target — fails at configure/compile
-  time on Windows. Linux and macOS are unaffected. This is the last reason
-  the façade cannot be configured on Windows at all.
-- **Design contract.** Cut `Mapping` along the same seam: a new header under
-  `src/platform/` (proposed name `file_mapping.h`; it does not exist yet)
-  declaring a read-only whole-file mapping
-  with today's observable behaviour — `valid()`, `data()`, `size()`,
-  move-only with the `adopt` hand-off — and two implementation files chosen by
-  CMake. `posix_file_mapping.cpp` keeps `::open`/`::fstat`/`::mmap`/`::munmap`
-  verbatim; `windows_file_mapping.cpp` opens with
-  `CreateFileW(path.c_str(), …)` (no `FILE_FLAG_BACKUP_SEMANTICS`, so a
-  directory fails the open and stays invalid), reads the size with
-  `GetFileInformationByHandleEx`, maps with
-  `CreateFileMappingW(PAGE_READONLY)` + `MapViewOfFile(FILE_MAP_READ)` and
-  releases with `UnmapViewOfFile` + `CloseHandle`. The path it receives is the
-  `const std::filesystem::path&` that T12 (`skippy_api/docs/TYPE_DESIGN.md`)
-  gives every façade path API — converted from UTF-8 `char8_t` once in
-  `skippy-api-rs/skippy-sys/cpp/bridge.cpp` — so its native `wchar_t` is
-  already UTF-16 and `CreateFileW(path.c_str(), …)` and
-  `std::filesystem::file_size(path)` work directly, without a leaf helper.
-  Two behaviours are pinned
-  by existing tests and must survive the cut: a zero-byte file is a valid
-  mapping (`valid() && size() == 0 && data() == nullptr`,
-  `sha256_of` digests it as the empty digest), and a directory is rejected
-  (`skippy_api/fuzz/corpus/fuzz_inventory/seed_crash_directory`, replayed by
-  `just skippy-api-asan`). The implementation file joins `skippy_core` — the
-  mocked tests link only `Skippy::Core` and a file mapping has no llama
-  dependency — and the orphan guard lists the selected file as it does for
-  `logit_tile`.
-- **Done when.** `skippy_api` configures and builds with
-  `-DSKIPPY_BUILD_LLAMA=ON` on Windows (MSVC and clang-cl) and Linux;
-  `InventoryParser.*`, `Sha256MatchesReferenceDigests` and the directory seed
-  behave identically on all three OSes;
-  `rg -n '#include <(fcntl|sys/)' skippy_api/include skippy_api/src` hits
-  only the POSIX implementation file (proposed `posix_file_mapping.cpp`,
-  under `src/platform/`); and the `rg` gate above still
-  returns 0 hits.
+  unconditionally for `Mapping`.
+- **Source cut landed.** Extracted `skippy::platform::FileMapping` into
+  `skippy_api/src/platform/file_mapping.h` with build-selected implementations:
+  - `skippy_api/src/platform/posix_file_mapping.cpp`: `::open` (with `EINTR`
+    retry), `::fstat` (rejecting non-regular files / directories / negative sizes
+    and `size > SIZE_MAX`), `::mmap`, `::munmap`, zero `#ifdef`.
+  - `skippy_api/src/platform/windows_file_mapping.cpp`:
+    `CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
+    OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr)` (no
+    `FILE_FLAG_BACKUP_SEMANTICS`, so directories fail), `GetFileInformationByHandleEx`,
+    `CreateFileMappingW(PAGE_READONLY)`, `MapViewOfFile(FILE_MAP_READ)`,
+    `UnmapViewOfFile`, `CloseHandle` with RAII handle guards on every error path,
+    valid zero-byte mapping without calling `CreateFileMappingW`, zero `#ifdef`.
+  - `skippy_api/include/llama/model_inventory.h` aliases `Mapping =
+    skippy::platform::FileMapping` and removes `<fcntl.h>`, `<sys/mman.h>`,
+    `<sys/stat.h>`, `<unistd.h>`.
+  - `skippy_api/CMakeLists.txt` selects `windows_file_mapping.cpp` (with
+    `NOMINMAX;WIN32_LEAN_AND_MEAN`) under `if(WIN32)` and `posix_file_mapping.cpp`
+    under `else()` into `skippy_core`, covered by the orphan guard.
+- **Preserved behaviour.** A zero-byte regular file stays a valid mapping
+  (`valid() && size() == 0 && bytes().empty()`, digested as the empty SHA-256
+  digest), and a directory is rejected (`seed_crash_directory` in ASan fuzz
+  replay).
+- **Done when (remaining: Windows CI compile & test).** `skippy_api` configures
+  and builds with `-DSKIPPY_BUILD_LLAMA=ON` on Windows (MSVC and clang-cl) and
+  Linux; `InventoryParser.*`, `Sha256MatchesReferenceDigests` and the directory
+  seed pass on all three OSes;
+  `rg -n '#include <(fcntl|sys/|unistd)' skippy_api/include skippy_api/src` hits
+  only `src/platform/{apple_cpu_topology,posix_file_mapping}.cpp`; and the
+  `#if.*(__APPLE__|_WIN32|__linux__)` gate stays at 0 hits.
 
 ### Issue 2 — Non-Apple SIMD `logit_tile` backend (today: scalar `std::exp`)
 
@@ -172,17 +160,21 @@ and when it is done. Nothing below was executed on the platform it concerns.
   backend's licence is in the third-party notices; and `src/platform/` still
   carries no OS `#ifdef`.
 
-### Issue 3 — Linux single-pass GNU `ld` archive link order
+### Issue 3 — Linux single-pass GNU `ld` archive link order *(invariant comments landed; Linux GNU `ld` CI link pending)*
 
 *Migrated from `cards/R1b-redesign-dynamic-native-runtime.md` ("Link order is
 an implicit invariant").*
 
-- **Where.** `crates/skippy-runtime/Cargo.toml:25` lists `skippy-ffi` before
-  `:27` `skippy`; `skippy-api-rs/skippy-sys/build.rs:146-156` orders the
-  archives inside the `skippy_sys` rlib (`skippy_llama`, `skippy_core`, then
-  `whisper`, `llama`, `ggml*` in Standalone mode);
-  `crates/skippy-ffi/build/native_link.rs:197-207` orders skippy-ffi's
-  (`llama`, `whisper`, `ggml`).
+- **Where.** `crates/skippy-runtime/Cargo.toml` lists `skippy-ffi` before
+  `skippy`; `skippy-api-rs/skippy-sys/build.rs` orders the archives inside the
+  `skippy_sys` rlib (`skippy_llama`, `skippy_laya`, `skippy_core`, then
+  `whisper`, `llama-common`, `llama-common-base`, `llama`, `ggml*` in Standalone
+  mode); `crates/skippy-ffi/build/native_link.rs` orders `skippy-ffi`'s
+  (`llama`, `whisper`, `ggml*`).
+- **Status.** Invariant comments naming the single-pass GNU `ld` rule
+  (dependent archive precedes its dependencies within each rlib and across rlibs)
+  are landed in `crates/skippy-runtime/Cargo.toml` and
+  `skippy-api-rs/skippy-sys/build.rs`.
 - **Failure mode.** Static archives travel inside rlibs and rustc emits the
   rlibs in reverse load order of the crate graph. In the static
   `shared-stage-closure` build, `libskippy_llama.a` (in `skippy_sys`'s rlib)
@@ -195,69 +187,24 @@ an implicit invariant").*
   `llama_model_load_from_file` and the rest, while `ld64`, `lld` and `mold`
   keep linking and hide the regression. Unverified: this checkout builds on
   macOS only.
-- **Design contract.** The invariant is "the dependent archive precedes its
-  dependency on the link line, within each rlib and across rlibs". Keep the
-  `Cargo.toml` order, keep `build.rs`'s `skippy_llama → whisper → llama →
-  ggml*` order, and comment both where the order lives (not in
-  `skippy_api/AGENTS.md` alone). Any hardening belongs in the build: either a
-  Linux CI link with `SKIPPY_LD=ld` (not `mold`) so the regression fails a
-  job rather than a user, or `-Wl,--start-group … --end-group` around the
-  native archives emitted from `build.rs` on `CARGO_CFG_TARGET_OS != "macos"`
-  (ld64's equivalent is `-force_load`, already what patch 0009 relies on) —
-  never a linker flag in C++.
+- **Design contract.** Keep the `Cargo.toml` order, keep `build.rs`'s
+  `skippy_llama -> skippy_laya -> skippy_core -> whisper -> llama-common ->
+  llama-common-base -> llama -> ggml*` order, and enforce on Linux CI with
+  `SKIPPY_LD=ld` (not `mold`) so any regression fails a job rather than a user.
 - **Done when.** `just skippy-cli-build` (static, `shared-stage-closure`)
-  links on Linux with GNU `ld` as the linker in the Linux CI job;
-  `crates/skippy-runtime/tests/single_closure_smoke.rs` passes there; the two `Cargo.toml` lines
-  and `build.rs:146-156` carry the comment naming the invariant; and that CI
-  job is the gate that fails if the order is changed.
+  links on Linux with GNU `ld` as the linker in the Linux CI job and
+  `crates/skippy-runtime/tests/single_closure_smoke.rs` passes there.
 
-### Issue 4 — Linux ELF and Windows PE `WHOLE_ARCHIVE` Whisper bundle export parity
+### Issue 4 — Linux ELF and Windows PE `WHOLE_ARCHIVE` Whisper bundle export parity *(superseded by `R5-2`)*
 
-- **Where.** `llama_cpp/patches/model_support/0009-skippy-add-whisper-speech-recognition.patch:55-61`:
-  a shared `llama` target links whisper through
-  `$<IF:$<BOOL:${BUILD_SHARED_LIBS}>,$<LINK_LIBRARY:WHOLE_ARCHIVE,whisper>,whisper>`
-  because no member of `llama` references whisper and a linker taking only
-  what is needed would export no `whisper_*` entry point.
-  `crates/skippy-ffi/build/native_link.rs:197-207` links the static closure;
-  `skippy-api-rs/skippy-sys/build.rs:183-189` compiles `dynamic_stubs.cpp`,
-  which binds the `whisper_*` stubs from the bundle after load (optional: a
-  runtime without speech recognition binds none and `asr_supported()` stays
-  false).
-- **Failure mode.** macOS is verified: the dynamic Metal bundle
-  `.deps/llama-build/build-stage-abi-dynamic-metal-8669fb89dccd/bin/libllama.dylib`
-  exports `137` `_whisper_*` symbols (`nm -gU … | rg -c ' _whisper_'`; 246
-  `_llama_*` beside them) because `ld64` honours `-force_load`. Linux:
-  `WHOLE_ARCHIVE` becomes `-Wl,--whole-archive libwhisper.a
-  -Wl,--no-whole-archive` under GNU `ld`/`lld`/`mold` — plausible, unverified
-  — and ELF visibility is a second hazard: `.deps/whisper.cpp/include/whisper.h:19-30`
-  makes `WHISPER_API` empty unless `WHISPER_SHARED` is defined, and the patch
-  builds whisper `STATIC` (`BUILD_SHARED_LIBS OFF`), so the exports exist only
-  through default visibility; a bundle built `-fvisibility=hidden` would
-  export none. Windows has the same `WHISPER_API` problem with no default
-  visibility to fall back on: `/WHOLEARCHIVE:whisper.lib` puts the members in
-  `llama.dll` but nothing marks them `__declspec(dllexport)`, so
-  `skippy::bind_dynamic_runtime` fails to bind `whisper_init_from_file_with_params_no_state`
-  and the load is refused.
-- **Design contract.** Whatever the OS, the bundle exports the complete
-  `whisper_*` C ABI that `dynamic_stubs.cpp` names — the same set macOS
-  exports today. On Linux: confirm default visibility reaches the whisper
-  members (or set `CMAKE_CXX_VISIBILITY_PRESET default` / `WHISPER_SHARED`-style
-  visibility attributes on the whisper target in the patch). On Windows: an
-  explicit export mechanism in the patch — a generated `.def` from the stub
-  table, `CMAKE_WINDOWS_EXPORT_ALL_SYMBOLS` on the shared `llama` target, or
-  `/EXPORT:` directives — because static members carry no dllexport. The
-  export list stays the single source of truth on both sides:
-  `dynamic_stubs.cpp`'s `X(whisper_…)` rows. This is `llama_cpp/patches`
-  work (AGENTS.md: never modify llama.cpp from the façade), landed as its own
-  patch or an update to 0009 with its ABI note.
-- **Done when.** `libllama.so` (Linux CPU and CUDA) and `llama.dll` (Windows)
-  built by `scripts/package-native-runtime.sh` / `scripts/build-windows.ps1`
-  each export at least the 137 `whisper_*` symbols
-  (`nm -D --defined-only libllama.so | rg -c ' whisper_'`;
-  `dumpbin /exports llama.dll | rg -c whisper_`); a CI check counts them on
-  every OS; `skippy::bind_dynamic_runtime` binds every optional whisper stub
-  and `asr_supported()` is true after load on all three; and the ASR
-  end-to-end tests pass against each bundle.
+- **Status.** Superseded by `R5-2` (`d31a0516`, out-of-tree `libwhisper` onto
+  `ggml`). `llama_cpp/patches/model_support/0008-skippy-add-whisper-speech-recognition.patch`
+  is deleted; `whisper.cpp` is no longer linked into `libllama` via
+  `WHOLE_ARCHIVE` and instead builds out-of-tree as its own sibling shared/static
+  library (`libwhisper.{dylib,so}` / `whisper.dll` in dynamic runtime bundles,
+  linked directly in `crates/skippy-ffi/build/native_link.rs` for static builds).
+  Cross-OS runtime bundle verification for `libwhisper` stays tracked under
+  Issue 5's multi-OS CI matrix.
 
 ### Issue 5 — Non-Apple standalone GPU/OpenMP system-library linkage and the multi-OS CI matrix
 

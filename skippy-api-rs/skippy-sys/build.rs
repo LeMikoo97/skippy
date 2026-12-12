@@ -161,6 +161,10 @@ fn main() {
     }
     let build_root = cmake.build_target(build_target).build().join("build");
 
+    // Single-pass GNU `ld` archive link-order invariant (skippy_api/cards/PLATFORM.md Issue 3):
+    // within this rlib and across rlibs (`skippy_sys` before `skippy_ffi` in
+    // `shared-stage-closure`), every dependent archive precedes its dependencies:
+    //   skippy_llama -> skippy_laya -> skippy_core -> whisper -> llama-common -> llama-common-base -> llama -> ggml*
     let libraries = find_libraries(&build_root, &llama, &whisper, mode);
     if llama.is_some() {
         link(&libraries, "skippy_llama");
@@ -168,8 +172,7 @@ fn main() {
     }
     link(&libraries, "skippy_core");
     if mode == LinkMode::Standalone {
-        // skippy_llama's dependencies in the order a single-pass linker needs:
-        // each archive follows the one that references it.
+        // Dependent-before-dependency order for GNU `ld` single-pass archive resolution.
         if whisper.is_some() {
             link(&libraries, "whisper");
         }

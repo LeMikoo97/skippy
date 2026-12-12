@@ -10,6 +10,7 @@
 /// defined once in src/llama/model_inventory.cpp against ggml, so the
 /// mocked tests can link a stub and stay native-free.
 
+#include "../../src/platform/file_mapping.h"
 #include "atomic_shared.h"
 #include "skippy/narrow.h"
 
@@ -33,11 +34,6 @@
 #include <unordered_map>
 #include <utility>
 #include <vector>
-
-#include <fcntl.h>
-#include <sys/mman.h>
-#include <sys/stat.h>
-#include <unistd.h>
 
 namespace skippy::probe {
 
@@ -81,72 +77,7 @@ struct TensorInfo {
 
 /// Owns a read-only mapping of the whole file. Only the pages the parser
 /// touches fault in, so mapping a multi-gigabyte shard costs the header.
-class Mapping {
-public:
-    Mapping() = default;
-    explicit Mapping(const std::string& path) {
-        const int fd = ::open(path.c_str(), O_RDONLY);
-        if (fd < 0) return;
-        struct stat status{};
-        const bool stated = ::fstat(fd, &status) == 0;
-        if (stated && status.st_size > 0) {
-            const auto mapped_size = skippy::narrow<std::size_t>(status.st_size);
-            if (!mapped_size) {
-                ::close(fd);
-                return;
-            }
-            size_ = *mapped_size;
-            data_ = ::mmap(nullptr, size_, PROT_READ, MAP_PRIVATE, fd, 0);
-            if (data_ == MAP_FAILED) {
-                // A failed mapping is no mapping: a directory stats with a
-                // size but cannot be mapped, and leaving size_ set made the
-                // object look like a live window onto nothing — how a digest
-                // came to hash a null pointer.
-                data_ = nullptr;
-                size_ = 0;
-                ::close(fd);
-                return;
-            }
-            mapped_ = true;
-        } else if (stated) {
-            // A zero-byte file opened and statted fine: it maps nothing and
-            // is valid, so an empty file digests as the empty digest rather
-            // than failing as unmappable.
-            mapped_ = true;
-        }
-        ::close(fd);
-    }
-    ~Mapping() {
-        if (data_ != nullptr) ::munmap(data_, size_);
-    }
-    Mapping(const Mapping&) = delete;
-    Mapping& operator=(const Mapping&) = delete;
-    Mapping(Mapping&& other) noexcept { adopt(other); }
-    Mapping& operator=(Mapping&& other) noexcept {
-        if (this != &other) {
-            if (data_ != nullptr) ::munmap(data_, size_);
-            adopt(other);
-        }
-        return *this;
-    }
-    [[nodiscard]] bool valid() const { return mapped_; }
-    [[nodiscard]] std::span<const std::uint8_t> bytes() const noexcept {
-        if (data_ == nullptr || size_ == 0U) return {};
-        return std::span<const std::uint8_t>{static_cast<const std::uint8_t*>(data_), size_};
-    }
-    [[nodiscard]] std::size_t size() const { return size_; }
-
-private:
-    void adopt(Mapping& other) {
-        data_ = std::exchange(other.data_, nullptr);
-        size_ = std::exchange(other.size_, std::size_t{0});
-        mapped_ = std::exchange(other.mapped_, false);
-    }
-    // NOLINTNEXTLINE(skippy-no-raw-pointer): POSIX mmap/munmap owning cell
-    void* data_ = nullptr;
-    std::size_t size_ = 0;
-    bool mapped_ = false;
-};
+using Mapping = skippy::platform::FileMapping;
 
 /// A bounds-checked cursor over the mapped bytes. Every operation is one
 /// comparison and a slice advance: no stream machinery, no per-field
@@ -195,7 +126,7 @@ public:
     }
 
 private:
-    std::span<const std::uint8_t> bytes_;
+    std::span<const std::byte> bytes_;
     std::size_t offset_ = 0;
 };
 
@@ -512,7 +443,7 @@ inline std::expected<std::string, std::string> sha256_of(const std::string& path
     // fuzz_inventory's directory seed).
     const Mapping mapping(path);
     if (!mapping.valid()) return std::unexpected("cannot open " + path);
-    const std::span<const std::uint8_t> bytes = mapping.bytes();
+    const std::span<const std::byte> bytes = mapping.bytes();
     const std::size_t size = bytes.size();
     static constexpr std::array<std::uint32_t, 64> k = {
         0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
@@ -533,14 +464,14 @@ inline std::expected<std::string, std::string> sha256_of(const std::string& path
     const auto rotr = [](std::uint32_t value, unsigned bits) {
         return (value >> bits) | (value << (32U - bits));
     };
-    const auto compress = [&](std::span<const std::uint8_t, 64> block) {
+    const auto compress = [&](std::span<const std::byte, 64> block) {
         std::array<std::uint32_t, 64> w{};
         for (const auto index : std::views::iota(std::size_t{0}, std::size_t{16})) {
             const std::size_t base = index * 4;
-            w[index] = (static_cast<std::uint32_t>(block[base]) << 24U) |
-                       (static_cast<std::uint32_t>(block[base + 1]) << 16U) |
-                       (static_cast<std::uint32_t>(block[base + 2]) << 8U) |
-                       static_cast<std::uint32_t>(block[base + 3]);
+            w[index] = (std::to_integer<std::uint32_t>(block[base]) << 24U) |
+                       (std::to_integer<std::uint32_t>(block[base + 1]) << 16U) |
+                       (std::to_integer<std::uint32_t>(block[base + 2]) << 8U) |
+                       std::to_integer<std::uint32_t>(block[base + 3]);
         }
         for (const auto index : std::views::iota(std::size_t{16}, std::size_t{64})) {
             const auto s0 =
@@ -582,18 +513,18 @@ inline std::expected<std::string, std::string> sha256_of(const std::string& path
         compress(bytes.subspan(block_idx * 64U, 64U).first<64>());
     }
     const std::size_t tail = size - whole;
-    std::array<std::uint8_t, 128> last{};
+    std::array<std::byte, 128> last{};
     std::ranges::copy(bytes.subspan(whole, tail), last.begin());
-    last[tail] = 0x80U;
+    last[tail] = std::byte{0x80U};
     const std::size_t padded = tail < 56U ? 64U : 128U;
     const std::uint64_t bit_length = static_cast<std::uint64_t>(size) * 8U;
     for (const auto index : std::views::iota(std::size_t{0}, std::size_t{8})) {
         const auto byte_bits = (bit_length >> (56U - (index * 8U))) & 0xffU;
         last[padded - 8U + index] =
-            static_cast<std::uint8_t>(byte_bits); // bounded by: byte_bits <= 0xffU
+            static_cast<std::byte>(byte_bits); // bounded by: byte_bits <= 0xffU
     }
     for (const auto block_idx : std::views::iota(std::size_t{0}, padded / 64U)) {
-        compress(std::span<const std::uint8_t>{last}.subspan(block_idx * 64U, 64U).first<64>());
+        compress(std::span<const std::byte>{last}.subspan(block_idx * 64U, 64U).first<64>());
     }
     static constexpr std::string_view kHex = "0123456789abcdef";
     std::string digest = "sha256:";
