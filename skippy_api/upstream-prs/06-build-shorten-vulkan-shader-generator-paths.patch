@@ -1,0 +1,26 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Jared Wyles <jared.wyles@gmail.com>
+Date: Sat, 12 Dec 2026 14:11:11 +1100
+Subject: [PATCH] build: shorten Vulkan shader-generator build paths
+
+Set BINARY_DIR to ${CMAKE_BINARY_DIR}/vulkan-shaders-gen-build on the
+vulkan-shaders-gen ExternalProject so MSVC compiler checks remain below
+MAX_PATH for normal checkout paths.
+---
+ ggml/src/ggml-vulkan/CMakeLists.txt | 3 +++
+ 1 file changed, 3 insertions(+)
+
+diff --git a/ggml/src/ggml-vulkan/CMakeLists.txt b/ggml/src/ggml-vulkan/CMakeLists.txt
+index d8fa6ef40..84b236a5c 100644
+--- a/ggml/src/ggml-vulkan/CMakeLists.txt
++++ b/ggml/src/ggml-vulkan/CMakeLists.txt
+@@ -199,6 +199,9 @@ if (Vulkan_FOUND)
+     ExternalProject_Add(
+         vulkan-shaders-gen
+         SOURCE_DIR ${CMAKE_CURRENT_SOURCE_DIR}/vulkan-shaders
++        # Keep MSVC compiler checks below MAX_PATH for normal checkout paths.
++        # ExternalProject's default <name>-prefix/src/<name>-build is too deep.
++        BINARY_DIR ${CMAKE_BINARY_DIR}/vulkan-shaders-gen-build
+         CMAKE_ARGS -DCMAKE_INSTALL_PREFIX=${CMAKE_BINARY_DIR}/$<CONFIG>
+                    -DCMAKE_INSTALL_BINDIR=.
+                    -DCMAKE_BUILD_TYPE=$<CONFIG>
