@@ -35,6 +35,7 @@ jobs:
       base: ${{ steps.admit.outputs.base }}
       source: ${{ steps.admit.outputs.source }}
       prerelease: ${{ steps.admit.outputs.prerelease }}
+      release_notes_base: ${{ steps.admit.outputs.release_notes_base }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -52,6 +53,15 @@ jobs:
             exit 0
           fi
           just release-candidate stage "$tag"
+          release_notes_base="$(git tag --list 'v*' | just release-notes-base "$tag")"
+          if [[ -n "$release_notes_base" ]]; then
+            echo "GitHub release notes will compare $release_notes_base...$tag."
+          else
+            echo 'No earlier stable release tag; GitHub release notes have no explicit comparison base.'
+          fi
+          {
+            echo "release_notes_base=$release_notes_base"
+          } >> "$GITHUB_OUTPUT"
   validation:
     needs: admission
     if: needs.admission.outputs.tag != ''
@@ -201,8 +211,19 @@ jobs:
           RELEASE_TAG: ${{ needs.admission.outputs.tag }}
           SOURCE_SHA: ${{ needs.admission.outputs.source }}
           PRERELEASE: ${{ needs.admission.outputs.prerelease }}
+          RELEASE_NOTES_BASE: ${{ needs.admission.outputs.release_notes_base }}
         run: |
-          gh release create "$RELEASE_TAG" --verify-tag --draft --prerelease="$PRERELEASE" --title "Skippy $RELEASE_TAG" --notes "Skippy source: $SOURCE_SHA"
+          # GitHub-generated notes give the release one flat "What's Changed"
+          # list from the last stable tag; the release_notes job regroups it
+          # right after publication.
+          if [[ -n "$RELEASE_NOTES_BASE" ]]; then
+            gh release create "$RELEASE_TAG" --verify-tag --draft --prerelease="$PRERELEASE" \
+              --title "Skippy $RELEASE_TAG" --notes "Skippy source: $SOURCE_SHA" \
+              --generate-notes --notes-start-tag "$RELEASE_NOTES_BASE"
+          else
+            gh release create "$RELEASE_TAG" --verify-tag --draft --prerelease="$PRERELEASE" \
+              --title "Skippy $RELEASE_TAG" --notes "Skippy source: $SOURCE_SHA"
+          fi
       - name: Read immutable draft asset identities
         if: steps.existing.outputs.published != 'true'
         env:
@@ -241,14 +262,67 @@ jobs:
           PACKAGE_ONLY: ${{ needs.verify.outputs.package_only }}
           PRERELEASE: ${{ needs.admission.outputs.prerelease }}
         run: |
-          notes="Skippy source: $SOURCE_SHA"
-          if [[ -n "$ARTIFACT_ONLY" ]]; then
-            notes+=$'\n\n'"Build and archive checks only. Inference qualification is pending for $ARTIFACT_ONLY."
+          # Publish from the draft body, which already carries the GitHub-
+          # generated "What's Changed" list the release_notes job regroups.
+          # Only the pending-qualification paragraphs are appended, and only
+          # when a rerun has not written them yet.
+          body_file="$RUNNER_TEMP/release-body.md"
+          gh release view "$RELEASE_TAG" --json body -q .body > "$body_file"
+          if ! grep -Fq "Skippy source: $SOURCE_SHA" "$body_file"; then
+            printf 'Skippy source: %s\n' "$SOURCE_SHA" | cat - "$body_file" > "$body_file.tmp"
+            mv "$body_file.tmp" "$body_file"
           fi
-          if [[ -n "$PACKAGE_ONLY" ]]; then
-            notes+=$'\n\n'"Package verification only for $PACKAGE_ONLY."
+          if [[ -n "$ARTIFACT_ONLY" ]] && ! grep -Fq "Inference qualification is pending for $ARTIFACT_ONLY" "$body_file"; then
+            printf '\n\nBuild and archive checks only. Inference qualification is pending for %s.\n' "$ARTIFACT_ONLY" >> "$body_file"
           fi
-          gh release edit "$RELEASE_TAG" --draft=false --prerelease="$PRERELEASE" --notes "$notes"
+          if [[ -n "$PACKAGE_ONLY" ]] && ! grep -Fq "Package verification only for $PACKAGE_ONLY" "$body_file"; then
+            printf '\n\nPackage verification only for %s.\n' "$PACKAGE_ONLY" >> "$body_file"
+          fi
+          gh release edit "$RELEASE_TAG" --draft=false --prerelease="$PRERELEASE" --notes-file "$body_file"
+  release_notes:
+    name: Regroup release notes
+    needs: [admission, publish]
+    # Stable releases only: release-candidate notes are regenerated for the
+    # final release from the same stable base, so regrouping one is discarded.
+    if: ${{ !inputs.canary && needs.admission.outputs.prerelease != 'true' && needs.admission.outputs.release_notes_base != '' }}
+    runs-on: ${{ vars.SKIPPY_DEPOT_RUNNERS_ENABLED == 'true' && 'depot-ubuntu-24.04-4' || 'ubuntu-24.04' }}
+    timeout-minutes: 45
+    permissions:
+      contents: write
+      # The link pass reads pull requests to recover entries GitHub credited
+      # only to the roll-up that carried them in.
+      pull-requests: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.admission.outputs.source }}
+          persist-credentials: false
+          # The deterministic pass classifies entries from the commit range
+          # between the comparison base and this tag.
+          fetch-depth: 0
+          fetch-tags: true
+      - name: Regroup published release notes
+        id: regroup
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ needs.admission.outputs.tag }}
+          RELEASE_NOTES_BASE: ${{ needs.admission.outputs.release_notes_base }}
+          # Explicit, reviewable approval for this job to edit the release it
+          # just published. The script grants no implicit CI bypass.
+          RELEASE_NOTES_APPROVED: "true"
+          # Unset until a runner provides the agent CLI and credentials; the
+          # deterministic pass publishes on its own until then.
+          AGENT_MODEL: ${{ vars.SKIPPY_RELEASE_NOTES_AGENT_MODEL }}
+          RELEASE_NOTES_WORKDIR: ${{ runner.temp }}/release-notes
+        run: scripts/release-notes-generate.sh
+      - name: Upload release-notes evidence
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-notes-${{ needs.admission.outputs.tag }}
+          path: ${{ runner.temp }}/release-notes
+          retention-days: 90
+          if-no-files-found: warn
   publish_crates:
     needs: [admission, publish]
     if: ${{ !inputs.canary && needs.admission.outputs.prerelease != 'true' && vars.SKIPPY_PUBLISH_CRATES == 'true' }}

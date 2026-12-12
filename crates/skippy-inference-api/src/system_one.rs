@@ -7,6 +7,11 @@ use serde_json::{Map, Number, Value};
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct SystemOneRequest {
     pub state: SystemOneJson,
+    /// The model to answer with. An omitted or empty model means the model
+    /// the backend serves (see [`crate::InferenceBackend::served_model_id`]):
+    /// the Strands Decider server defaults this field, and its clients and
+    /// published examples may leave it out.
+    #[serde(default)]
     pub model: String,
     pub questions: BTreeMap<String, SystemOneQuestion>,
     #[serde(default)]
@@ -411,5 +416,49 @@ mod tests {
             criteria.to_sorted_values().keys().collect::<Vec<_>>(),
             vec!["alpha", "zeta"]
         );
+    }
+
+    #[test]
+    fn a_strands_decider_request_may_omit_the_model() {
+        // The Strands Decider server defaults `model` ("strands-decider-
+        // latest"), and its published examples omit the field. An omitted
+        // model parses as empty and means "the model this server serves".
+        let request: SystemOneRequest = serde_json::from_value(serde_json::json!({
+            "state": "Help! My payouts have been failing for 3 days! ",
+            "questions": {
+                "is_urgent": {"type": "noul", "instructions": "Does this convey urgency?"}
+            }
+        }))
+        .expect("the Strands Decider request shape must parse");
+        assert_eq!(request.model, "");
+        assert!(matches!(
+            request.questions.get("is_urgent"),
+            Some(SystemOneQuestion::Noul { .. })
+        ));
+    }
+
+    #[test]
+    fn structured_state_and_null_choice_criteria_parse() {
+        // Strands `Content` allows structured state and bare option labels
+        // (null criteria), which must parse like their string forms.
+        let request: SystemOneRequest = serde_json::from_value(serde_json::json!({
+            "state": {"account": "acct_17", "days_failing": 3},
+            "model": "strands-decider-latest",
+            "questions": {
+                "which_team": {
+                    "type": "choice",
+                    "instructions": "Which team should handle this?",
+                    "criteria": {"billing": null, "sales": null}
+                }
+            }
+        }))
+        .expect("structured state and null criteria must parse");
+        assert_eq!(request.model, "strands-decider-latest");
+        let Some(SystemOneQuestion::Choice { criteria, .. }) = request.questions.get("which_team")
+        else {
+            panic!("expected a choice question");
+        };
+        assert_eq!(criteria.len(), 2);
+        assert_eq!(criteria.iter().next().unwrap().1, &SystemOneJson::Null);
     }
 }

@@ -1,5 +1,5 @@
 {
-  "full_patch_sha256": "8f5d4f3f1ced7892c747e30ab0dec05324d6e9a8ee552e2db565a1ddc6ab591c",
+  "full_patch_sha256": "ae1e3ac6c58d902b6d1a6f7a6de1290a321d269136c9c6911a199f00fdcbadee",
   "generator_version": "0.5.0",
   "schema_version": 1,
   "shards": [
@@ -821,7 +821,7 @@
     {
       "families": [],
       "file": "0081-family-unmapped.patch",
-      "sha256": "5bef349e8a96cd01ccc917e5f1b7905f0d42c4805e99bc68c5e6965a4d4145ae",
+      "sha256": "675232071c73e49e12741a3e90c39451a6bd7334b135e350b136d86f739ba217",
       "sources": [
         "src/models/arctic.cpp",
         "src/models/baichuan.cpp",
@@ -855,6 +855,7 @@
         "src/models/hunyuan-moe.cpp",
         "src/models/hy-v4-flash.cpp",
         "src/models/hy-v4.cpp",
+        "src/models/inkling2-loop.cpp",
         "src/models/inkling2.cpp",
         "src/models/k2-horizon.cpp",
         "src/models/kimi-k31.cpp",

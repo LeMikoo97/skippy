@@ -9,7 +9,9 @@ impl From<ChatCompletionRequest> for GenerationRequest {
     fn from(value: ChatCompletionRequest) -> Self {
         Self {
             model: value.model,
-            messages: value.messages,
+            // Absent `messages` fails validation before conversion; an owned
+            // request always names its messages (possibly an empty list).
+            messages: value.messages.unwrap_or_default(),
             stream: value.stream,
             max_tokens: value.max_tokens,
             max_completion_tokens: value.max_completion_tokens,
@@ -44,7 +46,7 @@ impl From<GenerationRequest> for ChatCompletionRequest {
     fn from(value: GenerationRequest) -> Self {
         Self {
             model: value.model,
-            messages: value.messages,
+            messages: Some(value.messages),
             stream: value.stream,
             max_tokens: value.max_tokens,
             max_completion_tokens: value.max_completion_tokens,
@@ -89,6 +91,8 @@ impl From<GeneratedMessage> for AssistantMessage {
         Self {
             role: value.role,
             content: value.content,
+            refusal: None,
+            annotations: Vec::new(),
             reasoning_content: value.reasoning_content,
             tool_calls: value.tool_calls,
         }
@@ -140,8 +144,12 @@ impl From<GenerationResponse> for ChatCompletionResponse {
             object: "chat.completion",
             created: value.created,
             model: value.model,
+            // Only the default tier is served; OpenAI echoes the resolved
+            // tier on every chat response.
+            service_tier: "default",
             choices: value.choices.into_iter().map(Into::into).collect(),
-            usage: value.usage,
+            // OpenAI always emits the usage-detail objects on chat responses.
+            usage: value.usage.with_chat_details(),
             timings: value.timings,
             receipt: value.receipt,
             capsule_marker: value.capsule_marker,
@@ -166,6 +174,7 @@ impl From<GenerationDelta> for ChatCompletionDelta {
         Self {
             role: value.role,
             content: value.content,
+            refusal: None,
             reasoning_content: value.reasoning_content,
             tool_calls: value.tool_calls,
         }
@@ -210,13 +219,21 @@ impl From<ChatCompletionChunk> for GenerationEvent {
 
 impl From<GenerationEvent> for ChatCompletionChunk {
     fn from(value: GenerationEvent) -> Self {
+        // A chunk that carries usage emits the key; data chunks leave the
+        // flag to the router, which raises it for `include_usage` so data
+        // chunks carry `"usage": null` like OpenAI.
+        let emit_usage = value.usage.is_some();
         Self {
             id: value.id,
             object: "chat.completion.chunk",
             created: value.created,
             model: value.model,
+            // Only the default tier is served; OpenAI echoes the resolved
+            // tier on every chunk.
+            service_tier: "default",
             choices: value.choices.into_iter().map(Into::into).collect(),
             usage: value.usage,
+            emit_usage,
             timings: value.timings,
             receipt: value.receipt,
         }

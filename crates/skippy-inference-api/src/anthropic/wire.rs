@@ -96,6 +96,7 @@ impl MessagesWireStream {
                     delta: ChatCompletionDelta {
                         role: choice["delta"]["role"].as_str().map(|_| "assistant"),
                         content: choice["delta"]["content"].as_str().map(str::to_owned),
+                        refusal: choice["delta"].get("refusal").cloned(),
                         reasoning_content: None,
                         tool_calls: choice["delta"].get("tool_calls").cloned(),
                     },

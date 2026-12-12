@@ -926,6 +926,7 @@ mod tests {
             batched_activation_exports: true,
             dflash: None,
             dflash_split: Some(Box::new(DFlashSplitSession::with_captured(rows))),
+            _model_owner: None,
         }
     }
 
@@ -1029,6 +1030,7 @@ mod tests {
             batched_activation_exports: true,
             dflash: None,
             dflash_split: None,
+            _model_owner: None,
         };
         session.dflash_mark_unattended(true);
         assert!(session.dflash_split.is_none());
@@ -1183,6 +1185,7 @@ mod tests {
             batched_activation_exports: true,
             dflash: Some(link),
             dflash_split: None,
+            _model_owner: None,
         }
     }
 

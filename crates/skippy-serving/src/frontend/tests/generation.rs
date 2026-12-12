@@ -507,7 +507,7 @@ fn explicit_max_tokens_clamps_to_remaining_context() {
     // `max_tokens` is a ceiling, not a reservation. A client asking for more
     // than fits gets the remaining context and stops at `length`, matching the
     // server-picked default path. Only a prompt that overflows on its own is
-    // an error. See issue #1350.
+    // an error.
     let limit = GenerationTokenLimit::from_request(Some(4), 999);
     assert_eq!(limit.resolve(4, 8).unwrap(), 4);
     assert_eq!(limit.resolve(5, 8).unwrap(), 3);

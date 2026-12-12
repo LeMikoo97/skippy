@@ -1,6 +1,14 @@
 use super::*;
 use tempfile::TempDir;
 
+/// Keeps child processes from starting while this test may hold a lock file
+/// open (see [`CHILD_SPAWN`]).
+fn no_child_spawn() -> std::sync::RwLockReadGuard<'static, ()> {
+    CHILD_SPAWN
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 /// Read and persist in one step, the way an ordinary successful run does.
 fn record(dir: &Path, current: &str) -> VersionTransition {
     let pending = begin(dir, current);
@@ -11,6 +19,7 @@ fn record(dir: &Path, current: &str) -> VersionTransition {
 
 #[test]
 fn first_sighting_is_fresh_and_records_a_baseline() {
+    let _no_child_spawn = no_child_spawn();
     let dir = TempDir::new().expect("tempdir");
     assert_eq!(record(dir.path(), "0.77.0"), VersionTransition::Fresh);
     assert!(dir.path().join(VERSION_FILE).exists());
@@ -18,6 +27,7 @@ fn first_sighting_is_fresh_and_records_a_baseline() {
 
 #[test]
 fn an_unchanged_version_reports_unchanged() {
+    let _no_child_spawn = no_child_spawn();
     let dir = TempDir::new().expect("tempdir");
     record(dir.path(), "0.77.0");
     assert_eq!(record(dir.path(), "0.77.0"), VersionTransition::Unchanged);
@@ -25,6 +35,7 @@ fn an_unchanged_version_reports_unchanged() {
 
 #[test]
 fn an_upgrade_reports_the_version_it_came_from() {
+    let _no_child_spawn = no_child_spawn();
     let dir = TempDir::new().expect("tempdir");
     record(dir.path(), "0.76.2");
     assert_eq!(
@@ -37,6 +48,7 @@ fn an_upgrade_reports_the_version_it_came_from() {
 
 #[test]
 fn an_upgrade_is_reported_once_not_on_every_later_run() {
+    let _no_child_spawn = no_child_spawn();
     let dir = TempDir::new().expect("tempdir");
     record(dir.path(), "0.76.2");
     record(dir.path(), "0.77.0");
@@ -47,6 +59,7 @@ fn an_upgrade_is_reported_once_not_on_every_later_run() {
 /// exactly the thing worth seeing, so it is not special-cased away.
 #[test]
 fn a_downgrade_reports_like_any_other_change() {
+    let _no_child_spawn = no_child_spawn();
     let dir = TempDir::new().expect("tempdir");
     record(dir.path(), "0.77.0");
     assert_eq!(
@@ -59,6 +72,7 @@ fn a_downgrade_reports_like_any_other_change() {
 
 #[test]
 fn surrounding_whitespace_is_not_a_version_change() {
+    let _no_child_spawn = no_child_spawn();
     let dir = TempDir::new().expect("tempdir");
     fs::write(dir.path().join(VERSION_FILE), "  0.77.0  \n").expect("seed");
     assert_eq!(record(dir.path(), "0.77.0"), VersionTransition::Unchanged);
@@ -66,6 +80,7 @@ fn surrounding_whitespace_is_not_a_version_change() {
 
 #[test]
 fn an_empty_record_is_treated_as_no_record() {
+    let _no_child_spawn = no_child_spawn();
     let dir = TempDir::new().expect("tempdir");
     fs::write(dir.path().join(VERSION_FILE), "\n").expect("seed");
     assert_eq!(record(dir.path(), "0.77.0"), VersionTransition::Fresh);
@@ -73,6 +88,7 @@ fn an_empty_record_is_treated_as_no_record() {
 
 #[test]
 fn creates_the_state_directory_when_missing() {
+    let _no_child_spawn = no_child_spawn();
     let dir = TempDir::new().expect("tempdir");
     let nested = dir.path().join("missing").join("state");
     assert_eq!(record(&nested, "0.77.0"), VersionTransition::Fresh);
@@ -87,6 +103,7 @@ fn creates_the_state_directory_when_missing() {
 /// workstation.
 #[test]
 fn an_unwritable_state_path_never_reports_a_change() {
+    let _no_child_spawn = no_child_spawn();
     let dir = TempDir::new().expect("tempdir");
     let blocked = dir.path().join("blocked");
     fs::write(&blocked, "not a directory").expect("seed");
@@ -100,6 +117,7 @@ fn an_unwritable_state_path_never_reports_a_change() {
 #[cfg(unix)]
 #[test]
 fn an_unwritable_directory_never_reports_a_change() {
+    let _no_child_spawn = no_child_spawn();
     use std::os::unix::fs::PermissionsExt;
 
     let dir = TempDir::new().expect("tempdir");
@@ -129,6 +147,7 @@ fn an_unwritable_directory_never_reports_a_change() {
 #[cfg(unix)]
 #[test]
 fn an_unreadable_record_is_not_overwritten() {
+    let _no_child_spawn = no_child_spawn();
     use std::os::unix::fs::PermissionsExt;
 
     let dir = TempDir::new().expect("tempdir");
@@ -161,6 +180,7 @@ fn an_unreadable_record_is_not_overwritten() {
 /// A successful commit says so, so the caller knows it may report.
 #[test]
 fn a_successful_commit_reports_success() {
+    let _no_child_spawn = no_child_spawn();
     let dir = TempDir::new().expect("tempdir");
     assert!(begin(dir.path(), "0.77.0").commit());
 }
@@ -169,6 +189,7 @@ fn a_successful_commit_reports_success() {
 /// returns false: there is no transition to report.
 #[test]
 fn committing_an_unchanged_version_is_not_a_transition() {
+    let _no_child_spawn = no_child_spawn();
     let dir = TempDir::new().expect("tempdir");
     begin(dir.path(), "0.77.0").commit();
 
@@ -185,6 +206,7 @@ fn committing_an_unchanged_version_is_not_a_transition() {
 /// every user, root included.
 #[test]
 fn a_failed_commit_does_not_report_and_leaves_the_old_record() {
+    let _no_child_spawn = no_child_spawn();
     let dir = TempDir::new().expect("tempdir");
     assert!(begin(dir.path(), "0.76.2").commit());
     fs::create_dir(dir.path().join(VERSION_TEMP_FILE)).expect("block the staged write");
@@ -213,6 +235,7 @@ fn a_failed_commit_does_not_report_and_leaves_the_old_record() {
 /// each emitting the same `install_updated`.
 #[test]
 fn only_one_holder_of_the_lock_sees_the_transition() {
+    let _no_child_spawn = no_child_spawn();
     let dir = TempDir::new().expect("tempdir");
     assert!(begin(dir.path(), "0.76.2").commit());
 
@@ -239,6 +262,7 @@ fn only_one_holder_of_the_lock_sees_the_transition() {
 /// `init` cannot wedge every later run out of reporting.
 #[test]
 fn dropping_without_committing_releases_the_lock() {
+    let _no_child_spawn = no_child_spawn();
     let dir = TempDir::new().expect("tempdir");
     assert!(begin(dir.path(), "0.76.2").commit());
 

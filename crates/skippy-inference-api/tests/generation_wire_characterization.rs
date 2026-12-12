@@ -1,9 +1,11 @@
-//! HTTP characterization captured on main before the #2232 boundary migration.
+//! HTTP characterization captured on main before the generation boundary migration.
 //! Keep the golden file unchanged while migrating backend implementations.
 //! Independent upstream fixes are recorded in fixtures/README.md.
-//! Frontend-generated IDs/timestamps and validated random Responses padding are
+//! Frontend-generated IDs/timestamps and validated random Responses/chat padding are
 //! normalized; scripted backend IDs, tool IDs, payloads, errors, other optional
-//! fields and SSE ordering remain exact.
+//! fields and SSE ordering remain exact. Chat chunks are always padded by default
+//! (chat has no per-event eligibility gate); mid-stream chat error events and
+//! non-chat routes carry no padding.
 
 use skippy_inference_api::generation::{
     GeneratedMessage, GenerationChoice, GenerationEvent, GenerationEventStream, GenerationRequest,
@@ -241,6 +243,14 @@ fn chat_cases() -> Vec<Case> {
                 script,
             }
         })
+        .chain(std::iter::once(Case {
+            // `messages` absent entirely: OpenAI answers
+            // `missing_required_parameter`, distinct from `empty_array`.
+            name: "missing-messages",
+            path: "/v1/chat/completions",
+            body: json!({"model":"fixture-model"}),
+            script: "plain",
+        }))
         .collect()
 }
 
@@ -408,7 +418,30 @@ fn normalize_responses_padding(data: &str, value: &mut Value) {
     }
 }
 
-fn wire_body(body: &str) -> Value {
+// Chat route padding: every chunk event is padded by default (no eligibility
+// gate like Responses has); mid-stream error events are sent unpadded.
+fn normalize_chat_padding(data: &str, value: &mut Value) {
+    if value.get("error").is_some() {
+        assert!(
+            value.get("obfuscation").is_none(),
+            "chat error events must not carry padding"
+        );
+        return;
+    }
+    let padding = value["obfuscation"]
+        .as_str()
+        .expect("default chat chunk must carry padding");
+    assert!((1..=256).contains(&padding.len()));
+    assert!(
+        padding
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+    );
+    assert_eq!(data.len() % 256, 0, "raw chat chunk payload is padded");
+    value.as_object_mut().unwrap().remove("obfuscation");
+}
+
+fn wire_body(body: &str, path: &str) -> Value {
     if let Ok(mut value) = serde_json::from_str::<Value>(body) {
         normalize(&mut value);
         return value;
@@ -424,7 +457,11 @@ fn wire_body(body: &str) -> Value {
                             if let Some(data) = line.strip_prefix("data: ")
                                 && let Ok(mut value) = serde_json::from_str::<Value>(data)
                             {
-                                normalize_responses_padding(data, &mut value);
+                                if path == "/v1/chat/completions" {
+                                    normalize_chat_padding(data, &mut value);
+                                } else {
+                                    normalize_responses_padding(data, &mut value);
+                                }
                                 normalize(&mut value);
                                 return json!({"data":value});
                             }
@@ -467,7 +504,7 @@ async fn characterize(case: Case) -> Value {
         .collect();
     let bytes = response.into_body().collect().await.unwrap().to_bytes();
     json!({"name":case.name,"status":status,"headers":headers,
-        "body":wire_body(std::str::from_utf8(&bytes).unwrap()),"backend":*backend.requests.lock().unwrap()})
+        "body":wire_body(std::str::from_utf8(&bytes).unwrap(), case.path),"backend":*backend.requests.lock().unwrap()})
 }
 
 #[tokio::test]

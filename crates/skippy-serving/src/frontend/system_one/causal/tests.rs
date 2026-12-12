@@ -74,7 +74,7 @@ fn out_of_order_completions_keep_answer_order_and_account_for_cache_preparation(
         cached_tokens: 2,
         cache_preparation_tokens: 4,
     };
-    let response = decision_response(request, &plan, results, preparation).unwrap();
+    let response = decision_response(request, &plan, results, preparation, None).unwrap();
     assert_eq!(response.usage.input_tokens, 15);
     assert_eq!(response.usage.cached_tokens, 5);
     assert_eq!(response.usage.output_tokens, 0);
@@ -162,7 +162,14 @@ fn malformed_or_duplicate_backend_results_fail_closed() {
             _ => results[1].0.candidate = Some(usize::MAX),
         }
         assert!(
-            decision_response(request, &plan, results, DecisionReadoutUsage::default()).is_err(),
+            decision_response(
+                request,
+                &plan,
+                results,
+                DecisionReadoutUsage::default(),
+                None
+            )
+            .is_err(),
             "defect {defect}"
         );
     }
@@ -188,4 +195,174 @@ fn context_admission_includes_teacher_forced_inputs_but_no_generated_token() {
     // The final prompt row supplies all single-token scores without decoding.
     assert!(validate_context(&plan, 3).is_ok());
     assert!(validate_context(&plan, 2).is_err());
+}
+
+/// Calibration scales per-kind log-probability scores before normalization and
+/// declares calibrated semantics; uncalibrated kinds in the same request keep
+/// their native semantics.
+#[test]
+fn calibration_temperature_scales_scores_and_labels_semantics() {
+    let (request, plan) = fixture();
+    let jobs = decision_jobs(&plan);
+    let results = vec![
+        (jobs[0].clone(), result(&[-1.0, -2.0])),
+        (jobs[1].clone(), result(&[-0.5])),
+        (jobs[2].clone(), result(&[-3.0])),
+    ];
+    let calibration: DecisionCalibration = serde_json::from_value(serde_json::json!({
+        "schema_version": "1",
+        "kinds": {"choice": 2.0}
+    }))
+    .unwrap();
+    let response = decision_response(
+        request,
+        &plan,
+        results,
+        DecisionReadoutUsage::default(),
+        Some(&calibration),
+    )
+    .unwrap();
+
+    // T=2 on scores [-1, -2]: softmax(-0.5, -1) puts 0.622 on A versus 0.731
+    // uncalibrated, and the evidence keeps the raw (unscaled) log-probabilities.
+    let serde_json::Value::Object(answers) = serde_json::to_value(response.answers).unwrap() else {
+        panic!("answers must be an object");
+    };
+    let p_a = answers["first"]["probabilities"]["A"].as_f64().unwrap();
+    assert!(
+        (p_a - 0.6224593).abs() < 1e-5,
+        "T=2 should put softmax(-0.5, -1) = 0.6225 on A, got {p_a}"
+    );
+    assert_eq!(
+        response.readouts["first"].probability_semantics,
+        CALIBRATED_SEMANTICS
+    );
+    assert_eq!(
+        response.readouts["first"].candidate_log_probabilities,
+        vec![-1.0, -2.0]
+    );
+    // Every question here is a choice question, so all carry calibrated semantics.
+    assert_eq!(
+        response.readouts["second"].probability_semantics,
+        CALIBRATED_SEMANTICS
+    );
+}
+
+/// A calibration table may carry any positive temperature: a tiny one gives the
+/// raw winner all of the mass instead of failing the request.
+#[test]
+fn tiny_calibration_temperature_keeps_the_raw_winner() {
+    let (request, plan) = fixture();
+    let jobs = decision_jobs(&plan);
+    let results = vec![
+        (jobs[0].clone(), result(&[-1.0, -2.0])),
+        (jobs[1].clone(), result(&[-0.5])),
+        (jobs[2].clone(), result(&[-3.0])),
+    ];
+    let calibration: DecisionCalibration = serde_json::from_value(serde_json::json!({
+        "schema_version": "1",
+        "kinds": {"choice": 1e-308}
+    }))
+    .unwrap();
+    let response = decision_response(
+        request,
+        &plan,
+        results,
+        DecisionReadoutUsage::default(),
+        Some(&calibration),
+    )
+    .unwrap();
+    let serde_json::Value::Object(answers) = serde_json::to_value(response.answers).unwrap() else {
+        panic!("answers must be an object");
+    };
+    assert_eq!(answers["first"]["choice"], "A");
+    assert_eq!(answers["second"]["choice"], "C");
+    assert_eq!(
+        answers["first"]["probabilities"]["A"].as_f64().unwrap(),
+        1.0
+    );
+    assert_eq!(
+        answers["first"]["probabilities"]["B"].as_f64().unwrap(),
+        0.0
+    );
+}
+
+/// Raw scores that round to the same f32 probability under calibration still
+/// select the candidate the raw scores favor, whichever position it is in.
+#[test]
+fn calibration_rounding_does_not_change_the_selected_answer() {
+    let near_tie = [-1.0, -1.0000001192092896];
+    for scores in [near_tie, [-1.0000001192092896, -1.0], [-2.0, -1.0]] {
+        let calibration: DecisionCalibration = serde_json::from_value(serde_json::json!({
+            "schema_version": "1",
+            "kinds": {"choice": 2.0}
+        }))
+        .unwrap();
+        let probabilities =
+            calibrated_probabilities(&scores, calibration.temperature("choice")).unwrap();
+        let winner = scores
+            .iter()
+            .rposition(|score| *score == scores.iter().copied().fold(f64::NEG_INFINITY, f64::max))
+            .unwrap();
+        let selected = probabilities
+            .iter()
+            .enumerate()
+            .max_by(|left, right| left.1.total_cmp(right.1))
+            .map(|(index, _)| index)
+            .unwrap();
+        assert_eq!(selected, winner, "scores {scores:?}");
+        assert!((probabilities.iter().sum::<f32>() - 1.0).abs() < 1e-6);
+    }
+}
+
+/// The uncalibrated path keeps the raw winner too. Scores that round to the
+/// same f32 probability would otherwise tie, and the frontend gives a tie to
+/// the last candidate, so switching calibration on or off could change the
+/// answer.
+#[test]
+fn uncalibrated_rounding_tie_keeps_the_raw_winner() {
+    for (scores, expected) in [
+        ([-1.0, -1.00000001], "A"),
+        ([-1.00000001, -1.0], "B"),
+        ([-1.0, -1.0], "B"),
+    ] {
+        let rounded = normalize_candidate_scores(&scores).unwrap();
+        assert_eq!(
+            rounded[0], rounded[1],
+            "the case must round to a tie: {rounded:?}"
+        );
+        for temperature in [1.0, 2.0] {
+            let (request, plan) = fixture();
+            let jobs = decision_jobs(&plan);
+            let results = vec![
+                (jobs[0].clone(), result(&scores)),
+                (jobs[1].clone(), result(&[-0.5])),
+                (jobs[2].clone(), result(&[-3.0])),
+            ];
+            let calibration: Option<DecisionCalibration> = (temperature != 1.0).then(|| {
+                serde_json::from_value(serde_json::json!({
+                    "schema_version": "1",
+                    "kinds": {"choice": temperature}
+                }))
+                .unwrap()
+            });
+            let response = decision_response(
+                request,
+                &plan,
+                results,
+                DecisionReadoutUsage::default(),
+                calibration.as_ref(),
+            )
+            .unwrap();
+            let serde_json::Value::Object(answers) =
+                serde_json::to_value(response.answers).unwrap()
+            else {
+                panic!("answers must be an object");
+            };
+            assert_eq!(
+                answers["first"]["choice"], expected,
+                "scores {scores:?} at temperature {temperature}"
+            );
+        }
+    }
 }

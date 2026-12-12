@@ -31,6 +31,10 @@ impl DecisionModelBackend {
 
 #[async_trait]
 impl InferenceBackend for DecisionModelBackend {
+    fn served_model_id(&self) -> Option<&str> {
+        Some(&self.model_id)
+    }
+
     async fn models(&self) -> InferenceResult<Vec<ModelObject>> {
         Ok(vec![
             ModelObject::new(self.model_id.clone())
@@ -194,6 +198,37 @@ mod tests {
         .await;
         assert_eq!(status, StatusCode::OK, "{body}");
         assert_eq!(body["model"], "openjev-latest");
+    }
+
+    #[tokio::test]
+    async fn a_strands_decider_alias_is_accepted() {
+        // Strands Decider clients may hard-code their reference server's
+        // default model name; like the Jev aliases it names the served model.
+        let (status, body) = post(
+            Arc::new(FakeModel::default()),
+            "/systemone",
+            json!({"model": "strands-decider-latest", "state": "s", "questions": {"q": {"type": "noul"}}}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["model"], "strands-decider-latest");
+    }
+
+    #[tokio::test]
+    async fn an_omitted_model_resolves_to_the_served_model() {
+        // The Strands Decider server defaults `model`, and its published
+        // examples omit it. The frontend resolves the omission to this
+        // backend's served identity, so validation passes and the response
+        // echoes the served name.
+        let (status, body) = post_raw(
+            Arc::new(FakeModel::default()),
+            "/systemone",
+            r#"{"state":"s","questions":{"q":{"type":"noul","instructions":"Urgent?"}}}"#
+                .to_string(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["model"], "laya-test");
     }
 
     #[tokio::test]

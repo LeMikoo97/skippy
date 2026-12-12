@@ -4,8 +4,8 @@ mod dynamic_library;
 // Keep these constants in the facade: packaging and SDK tooling reads this file
 // without compiling the crate to determine native-runtime compatibility.
 pub const ABI_VERSION_MAJOR: u32 = 0;
-pub const ABI_VERSION_MINOR: u32 = 1;
-pub const ABI_VERSION_PATCH: u32 = 92;
+pub const ABI_VERSION_MINOR: u32 = 2;
+pub const ABI_VERSION_PATCH: u32 = 0;
 
 // The facade constants are parsed without compiling; tie them to the generated
 // bindings' view of the native ABI version at compile time so a common.h bump
@@ -121,8 +121,9 @@ pub use multimodal::{
 };
 pub use receipts::*;
 pub use runtime::{
-    NativeRuntimeLoadError, abi_features, llama_model_is_diffusion, llama_model_is_hybrid,
-    llama_model_is_recurrent, llama_model_meta_val_str, try_abi_features,
+    LlamaLoraAdapter, LlamaModelNEmbdFn, NativeRuntimeLoadError, abi_features,
+    llama_model_is_diffusion, llama_model_is_hybrid, llama_model_is_recurrent,
+    llama_model_meta_val_str, llama_model_n_embd_fn, try_abi_features,
 };
 pub use sampling::{
     GenerationSignalWindow, LogprobEntry, MAX_DRY_SEQUENCE_BREAKER_BYTES,
@@ -219,7 +220,8 @@ pub use dynamic::{
     skippy_session_begin_external_decode, skippy_session_configure_chat_sampling,
     skippy_session_copy_output_activation_frame, skippy_session_copy_resident_recurrent_range,
     skippy_session_create, skippy_session_create_from_resident_prefix,
-    skippy_session_drop_sequence, skippy_session_embed, skippy_session_encode_prompt,
+    skippy_session_drop_sequence, skippy_session_embed, skippy_session_embed_batch,
+    skippy_session_embed_batch_capacity, skippy_session_encode_prompt,
     skippy_session_end_external_decode, skippy_session_export_resident_kv_component,
     skippy_session_export_resident_kv_page, skippy_session_export_resident_recurrent_state,
     skippy_session_free, skippy_session_last_token_signal, skippy_session_llama_context,
@@ -302,7 +304,8 @@ pub use static_bindings::{
     skippy_session_begin_external_decode, skippy_session_configure_chat_sampling,
     skippy_session_copy_output_activation_frame, skippy_session_copy_resident_recurrent_range,
     skippy_session_create, skippy_session_create_from_resident_prefix,
-    skippy_session_drop_sequence, skippy_session_embed, skippy_session_encode_prompt,
+    skippy_session_drop_sequence, skippy_session_embed, skippy_session_embed_batch,
+    skippy_session_embed_batch_capacity, skippy_session_encode_prompt,
     skippy_session_end_external_decode, skippy_session_export_resident_kv_component,
     skippy_session_export_resident_kv_page, skippy_session_export_resident_recurrent_state,
     skippy_session_free, skippy_session_last_token_signal, skippy_session_llama_context,

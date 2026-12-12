@@ -1,4 +1,5 @@
 use super::*;
+use crate::common::ReasoningEffort;
 use crate::generation::{GenerationDelta, GenerationEvent, GenerationEventChoice};
 use serde_json::json;
 use std::collections::BTreeMap;

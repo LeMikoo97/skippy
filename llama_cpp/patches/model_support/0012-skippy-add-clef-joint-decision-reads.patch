@@ -12,8 +12,8 @@ in one micro-batch, as the upstream server does for clef.
  include/skippy/common.h |   4 +-
  src/CMakeLists.txt      |  20 ++
  src/skippy/abi.cpp      |   1 +
- src/skippy/clef.cpp     | 517 ++++++++++++++++++++++++++++++++++++++++
- 6 files changed, 686 insertions(+), 1 deletion(-)
+ src/skippy/clef.cpp     | 522 ++++++++++++++++++++++++++++++++++++++++
+ 6 files changed, 691 insertions(+), 1 deletion(-)
  create mode 100644 include/skippy/clef.h
  create mode 100644 src/skippy/clef.cpp
 
@@ -253,10 +253,10 @@ index ec369088b9395c5105d5356fd7b39a420c221bea..c772a376619df8ac204f51dd61eb59cc
  #endif
 diff --git a/src/skippy/clef.cpp b/src/skippy/clef.cpp
 new file mode 100644
-index 0000000000000000000000000000000000000000..6ccd39221b8fc6c211c26a4090bf5b0a63a0d603
+index 0000000000000000000000000000000000000000..254872758d420cae1910898b17ba051592c72262
 --- /dev/null
 +++ b/src/skippy/clef.cpp
-@@ -0,0 +1,517 @@
+@@ -0,0 +1,522 @@
 +#include "skippy/clef.h"
 +
 +#include "skippy/errors.h"
@@ -310,8 +310,8 @@ index 0000000000000000000000000000000000000000..6ccd39221b8fc6c211c26a4090bf5b0a
 +    // key suffix after "<arch>.decision." -> string value, in GGUF order
 +    std::vector<std::pair<std::string, std::string>> decision_metadata;
 +    int32_t n_ctx = 0;
-+    // one context and one output buffer serve every read
-+    std::mutex lane;
++    // one context and one output buffer serve every read; the plan entry point is const
++    mutable std::mutex lane;
 +
 +    ~skippy_clef_model() {
 +        if (ctx != nullptr) {
@@ -688,6 +688,9 @@ index 0000000000000000000000000000000000000000..6ccd39221b8fc6c211c26a4090bf5b0a
 +                ((out_tokens == nullptr || out_orders == nullptr) && capacity != 0)) {
 +            return clef_fail(out_error, SKIPPY_STATUS_INVALID_ARGUMENT, "invalid clef plan arguments");
 +        }
++        // the plan renders the shared template and tokenizes against the shared vocabulary,
++        // so the lane covers the whole request and not only the compute
++        std::lock_guard<std::mutex> guard(model->lane);
 +        clef_plan plan;
 +        try {
 +            plan = plan_request(*model, std::string(request_json, request_len));
@@ -721,6 +724,9 @@ index 0000000000000000000000000000000000000000..6ccd39221b8fc6c211c26a4090bf5b0a
 +                (out_scores == nullptr && capacity != 0)) {
 +            return clef_fail(out_error, SKIPPY_STATUS_INVALID_ARGUMENT, "invalid clef read arguments");
 +        }
++        // the plan renders the shared template and tokenizes against the shared vocabulary,
++        // so the lane covers the whole request and not only the compute
++        std::lock_guard<std::mutex> guard(model->lane);
 +        clef_plan plan;
 +        try {
 +            plan = plan_request(*model, std::string(request_json, request_len));
@@ -739,7 +745,6 @@ index 0000000000000000000000000000000000000000..6ccd39221b8fc6c211c26a4090bf5b0a
 +                    std::to_string(model->n_ctx));
 +        }
 +
-+        std::lock_guard<std::mutex> guard(model->lane);
 +        llama_memory_t mem = llama_get_memory(model->ctx);
 +        if (mem != nullptr) {
 +            llama_memory_clear(mem, true);

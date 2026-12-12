@@ -2,6 +2,7 @@
 
 use serde_json::{Map, Value};
 
+use crate::common::{LEGACY_REASONING_BUDGET_FIELDS, ReasoningEffort, THINKING_BOOLEAN_ALIASES};
 use crate::errors::InferenceError;
 
 const MAX_METADATA_KEYS: usize = 16;
@@ -269,10 +270,30 @@ fn text(object: &Map<String, Value>) -> Result<(), InferenceError> {
     Ok(())
 }
 
-fn reasoning(object: &Map<String, Value>) -> Result<(), InferenceError> {
+pub(super) fn reasoning(object: &Map<String, Value>) -> Result<(), InferenceError> {
+    for field in ["reasoning_effort", "thinking"]
+        .into_iter()
+        .chain(THINKING_BOOLEAN_ALIASES.iter().copied())
+        .chain(LEGACY_REASONING_BUDGET_FIELDS)
+    {
+        if object.get(field).is_some_and(|value| !value.is_null()) {
+            return Err(InferenceError::invalid_request(format!(
+                "{field} is not a Responses reasoning control; use reasoning.effort"
+            ))
+            .with_param(field));
+        }
+    }
     let Some(reasoning) = nullable_object(object, "reasoning")? else {
         return Ok(());
     };
+    for field in ["enabled", "max_tokens", "exclude"] {
+        if reasoning.contains_key(field) {
+            let field = format!("reasoning.{field}");
+            return Err(
+                InferenceError::unsupported(format!("{field} is not supported")).with_param(field),
+            );
+        }
+    }
     optional_reasoning_effort(reasoning)?;
     match reasoning.get("summary") {
         None | Some(Value::Null) => Ok(()),
@@ -295,10 +316,9 @@ fn optional_reasoning_effort(reasoning: &Map<String, Value>) -> Result<(), Infer
     match reasoning.get("effort") {
         None | Some(Value::Null) => Ok(()),
         Some(Value::String(effort))
-            if matches!(
-                effort.as_str(),
-                "none" | "low" | "medium" | "high" | "xhigh"
-            ) =>
+            if ReasoningEffort::OPEN_RESPONSES
+                .into_iter()
+                .any(|allowed| allowed.as_str() == effort) =>
         {
             Ok(())
         }

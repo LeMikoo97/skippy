@@ -515,7 +515,7 @@ pub fn start_openai_backend(
     bind_addr: SocketAddr,
     backend: Arc<dyn InferenceBackend>,
 ) -> EmbeddedServerHandle {
-    spawn_openai_backend(bind_addr, skippy_inference_api::router_for(backend))
+    start_inference_router(bind_addr, skippy_inference_api::router_for(backend))
 }
 
 pub fn start_openai_backend_with_tokenizer(
@@ -523,10 +523,11 @@ pub fn start_openai_backend_with_tokenizer(
     backend: Arc<dyn InferenceBackend>,
     tokenizer: TokenizerCapability,
 ) -> EmbeddedServerHandle {
-    spawn_openai_backend(bind_addr, openai_backend_router(backend, tokenizer))
+    start_inference_router(bind_addr, openai_backend_router(backend, tokenizer))
 }
 
-fn spawn_openai_backend(bind_addr: SocketAddr, router: Router) -> EmbeddedServerHandle {
+/// Serve an assembled inference router with Skippy's listener readiness and shutdown handle.
+pub fn start_inference_router(bind_addr: SocketAddr, router: Router) -> EmbeddedServerHandle {
     let status = Arc::new(Mutex::new(ServerHandleState {
         name: "openai-backend",
         bind_addr,
@@ -586,7 +587,7 @@ pub fn start_openai_backend_with_lifecycle_observer(
     backend: Arc<dyn InferenceBackend>,
     lifecycle_observer: Option<Arc<dyn InferenceLifecycleObserver>>,
 ) -> EmbeddedServerHandle {
-    spawn_openai_backend(
+    start_inference_router(
         bind_addr,
         openai_backend_router_with_lifecycle_observer(backend, lifecycle_observer),
     )
@@ -621,7 +622,7 @@ pub fn start_openai_backend_with_routes(
     let router = openai_backend_router_with_lifecycle_observer(backend, lifecycle_observer)
         .merge(tokenizer_http_router(tokenizer))
         .merge(routes);
-    spawn_openai_backend(bind_addr, router)
+    start_inference_router(bind_addr, router)
 }
 
 fn openai_backend_router_with_lifecycle_observer(

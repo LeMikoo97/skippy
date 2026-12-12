@@ -777,3 +777,42 @@ fn translated_cached_usage_preserves_prompt_token_accounting() {
         json!({"input_tokens":8,"cache_read_input_tokens":12,"output_tokens":5})
     );
 }
+
+#[tokio::test]
+async fn count_tokens_accepts_manual_thinking_without_an_output_limit() {
+    let (status, body) = post_json(
+        "/v1/messages/count_tokens",
+        json!({
+            "model":MODEL_ID, "messages":[{"role":"user","content":"hello"}],
+            "thinking":{"type":"enabled","budget_tokens":1024,"display":"omitted"}
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["input_tokens"], 42);
+}
+
+#[tokio::test]
+async fn omitted_thinking_keeps_raw_reasoning_out_of_messages_streams() {
+    let backend = RecordingBackend::default();
+    let mut reasoning = GenerationEvent::delta(MODEL_ID, "");
+    reasoning.choices[0].delta.reasoning_content = Some("private trace".into());
+    backend.queue_stream(vec![
+        Ok(reasoning),
+        Ok(GenerationEvent::delta(MODEL_ID, "answer")),
+    ]);
+    let (status, wire) = post_stream_with(
+        "/v1/messages",
+        json!({
+            "model":MODEL_ID, "messages":[{"role":"user","content":"hello"}],
+            "max_tokens":2048,"stream":true,
+            "thinking":{"type":"enabled","budget_tokens":1024,"display":"omitted"}
+        }),
+        app_with(backend),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{wire}");
+    assert!(wire.contains("answer"), "{wire}");
+    assert!(!wire.contains("private trace"), "{wire}");
+    assert!(wire.contains("event: message_stop"), "{wire}");
+}

@@ -34,7 +34,7 @@ Use snake_case option names in TOML, under the section shown below. CLI-only
 `version = 1` is optional and identifies the current file format.
 
 Paths in the file are relative to its directory. Model repository references
-stay intact. Explicit relative paths and bare `.gguf` filenames resolve from
+stay intact. Explicit relative paths and bare `.gguf` or `.onnx` filenames resolve from
 the settings file. The CLI keeps paths relative to the
 working directory. `runtime_bundle` accepts an array of directories.
 
@@ -114,6 +114,69 @@ backend capability checks and package request profiles can resolve later.
 The `options` map includes CLI defaults; `null` marks an automatic or omitted
 operator value whose resolved behavior is represented by the stage/frontend or
 selected after loading. `overrides` contains only explicitly supplied settings.
+
+## Serve a Whisper speech model
+
+A whisper.cpp model file (`ggml-*.bin`) is detected by its header and served
+as speech recognition instead of text generation. Select it with a `model`
+Hugging Face reference or a local `model_path`; `speech_device` and
+`speech_lanes` live under `[media]`.
+
+```toml
+version = 1
+
+[model]
+model = "ggerganov/whisper.cpp:ggml-large-v3-turbo-q5_0.bin"
+# or: model_path = "/models/ggml-large-v3-turbo-q5_0.bin"
+
+[media]
+speech_device = "auto"
+speech_lanes = 2
+```
+
+```sh
+skippy serve --settings whisper.toml
+curl -sS http://127.0.0.1:9337/v1/audio/transcriptions \
+  -F model=ggml-large-v3-turbo-q5_0.bin -F file=@recording.wav
+```
+
+The served model ID defaults to the file name; set `model_id` under `[api]`
+to change it. `speech_device` is `auto` (the first GPU when one exists),
+`cpu`, or a ggml backend device name such as `MTL0`. The model serves
+`/v1/audio/transcriptions`, `/v1/audio/translations`, and live transcription
+over `/v1/realtime`, and refuses every other surface. Generation controls
+(`ctx_size`, `n_gpu_layers`, `mmproj`, `gpu_id`) and split stages do not apply;
+`--print-effective-config` reports the workload as `speech-recognition`.
+
+## Serve ONNX models
+
+Use the same model source and settings precedence as other local models.
+A local ONNX source can be a bundle directory or its primary graph. For
+Hugging Face, `:onnx` selects a supported bundle and `:onnx-int8` selects an
+available quantized bundle. Keep the publisher's filenames for multi-graph
+bundles and external tensor data.
+
+```toml
+version = 1
+
+[model]
+model_path = "models/whisper"
+
+[execution]
+onnx_device = "auto"
+threads = 4
+
+[media]
+onnx_request_defaults = { language = "en" }
+```
+
+See the [HTTP API reference](../docs-site/content/http-api.mdx) for model discovery
+and task endpoints.
+
+For an Indra bundle with the optional math graphs, set
+`[media].onnx_math = true`. `[media].onnx_pdfium_library` selects the PDF
+decoder library. In `[[models]]`, put per-model options in
+`[models.settings]`.
 
 ## Serve multiple local models
 
@@ -472,6 +535,12 @@ known size. Use them without `--prompt` or `--stage-transport`.
 | `--jinja` | `jinja` | Use the Jinja template engine |
 | `--skip-chat-parsing` | `skip_chat_parsing` | Skip structured chat-output parsing |
 
+For Responses clients, `GET /v1/models` reports the selected chat template's
+observed effort choices in `thinking.efforts`. If the template has a binary
+control and advertises `["none", "high"]`, use `reasoning.effort: "none"`
+for Off and `reasoning.effort: "high"` for On in `POST /v1/responses`.
+Use the model's advertised values when it has additional effort levels.
+
 ### [speculative]
 
 | CLI flag | TOML key | Purpose |
@@ -517,6 +586,8 @@ known size. Use them without `--prompt` or `--stage-transport`.
 | `--image-max-tokens` | `image_max_tokens` | Maximum image token budget |
 | `--media-batch-max-tokens` | `media_batch_max_tokens` | Maximum media processing batch token count |
 | `--mmproj` | `mmproj` | See `skippy serve --help` for values and defaults. |
+| `--speech-device` | `speech_device` | ggml backend device for a Whisper speech model: `auto`, `cpu`, or a backend name such as `MTL0`. Defaults to `auto`. |
+| `--speech-lanes` | `speech_lanes` | Maximum concurrent transcriptions for a Whisper speech model. Defaults to 2. |
 
 ### [api]
 

@@ -236,6 +236,8 @@ dynamic_symbols! {
     skippy_session_sample_current(session: *mut Session, sampling: *const SamplingConfig, out_predicted_token: *mut i32, out_error: *mut *mut Error) -> Status;
     skippy_session_configure_chat_sampling(session: *mut Session, sampling: *const SamplingConfig, metadata_json: *const c_char, prompt_token_count: u64, out_error: *mut *mut Error) -> Status;
     skippy_session_embed(session: *mut Session, token_ids: *const i32, token_count: usize, output: *mut f32, output_capacity: usize, out_dimensions: *mut usize, out_error: *mut *mut Error) -> Status;
+    skippy_session_embed_batch_capacity(session: *mut Session, out_max_inputs: *mut usize, out_max_tokens: *mut usize, out_error: *mut *mut Error) -> Status;
+    skippy_session_embed_batch(session: *mut Session, token_ids: *const i32, token_counts: *const usize, input_count: usize, output: *mut f32, output_capacity: usize, out_dimensions: *mut usize, out_vectors: *mut usize, out_error: *mut *mut Error) -> Status;
     skippy_session_rerank(session: *mut Session, query: *const c_char, document: *const c_char, out_score: *mut f32, out_token_count: *mut usize, out_error: *mut *mut Error) -> Status;
     skippy_session_encode_prompt(session: *mut Session, token_ids: *const i32, token_count: usize, out_decoder_start_token: *mut i32, out_error: *mut *mut Error) -> Status;
     skippy_session_reset(session: *mut Session, out_error: *mut *mut Error) -> Status;
@@ -514,6 +516,40 @@ pub(crate) fn llama_model_is_diffusion_fn() -> Option<LlamaModelStateFn> {
     static CACHE: OnceLock<Option<LlamaModelStateFn>> = OnceLock::new();
     *CACHE.get_or_init(|| {
         symbols().lookup_optional::<LlamaModelStateFn>(b"llama_model_is_diffusion\0")
+    })
+}
+
+pub(crate) fn llama_model_n_embd_fn() -> Option<crate::LlamaModelNEmbdFn> {
+    static CACHE: OnceLock<Option<crate::LlamaModelNEmbdFn>> = OnceLock::new();
+    *CACHE.get_or_init(|| {
+        symbols().lookup_optional::<crate::LlamaModelNEmbdFn>(b"llama_model_n_embd\0")
+    })
+}
+
+type LlamaAdapterInitFn =
+    unsafe extern "C" fn(model: *const Opaque, path: *const c_char) -> *mut Opaque;
+type LlamaAdapterFreeFn = unsafe extern "C" fn(adapter: *mut Opaque);
+type LlamaSetAdaptersFn = unsafe extern "C" fn(
+    ctx: *mut Opaque,
+    adapters: *mut *mut Opaque,
+    adapter_count: usize,
+    scales: *mut f32,
+) -> c_int;
+
+/// Returns the complete llama.cpp LoRA API only when all required symbols are
+/// exported. Older compatible runtimes remain loadable; BigHead reports a
+/// clear error if an adapter is requested from one of them.
+pub(crate) fn llama_lora_adapter_api_optional()
+-> Option<(LlamaAdapterInitFn, LlamaAdapterFreeFn, LlamaSetAdaptersFn)> {
+    static CACHE: OnceLock<Option<(LlamaAdapterInitFn, LlamaAdapterFreeFn, LlamaSetAdaptersFn)>> =
+        OnceLock::new();
+    *CACHE.get_or_init(|| {
+        let symbols = symbols();
+        Some((
+            symbols.lookup_optional(b"llama_adapter_lora_init\0")?,
+            symbols.lookup_optional(b"llama_adapter_lora_free\0")?,
+            symbols.lookup_optional(b"llama_set_adapters_lora\0")?,
+        ))
     })
 }
 

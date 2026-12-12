@@ -264,7 +264,7 @@ fn embedded_openai_backend_with_state_kind(
     }
     // Admission is measured against the loaded runtime, not the configured
     // `lane_count`: an encoder-decoder model serves one lane however many the
-    // stage config asks for (#1954).
+    // stage config asks for.
     let admission_lane_count = generation_admission_lane_count(&args.runtime);
     ensure_generation_concurrency_fits_lanes(
         args.generation_concurrency,
@@ -463,6 +463,29 @@ fn embedded_openai_backend_with_state_kind(
             args.telemetry.clone(),
         )?,
     };
+    let decision_calibration = args
+        .config
+        .model_path
+        .as_deref()
+        .or(args.config.materialized_path.as_deref())
+        .and_then(|path| {
+            skippy_runtime::decision::calibration::discover_beside_model(std::path::Path::new(path))
+        })
+        .map(|path| {
+            let calibration =
+                skippy_runtime::decision::calibration::DecisionCalibration::load(&path);
+            if let Ok(Some(calibration)) = calibration.as_ref() {
+                let mut attrs = lifecycle_attrs(&args.config);
+                attrs.insert("active".to_string(), calibration.is_active().into());
+                args.telemetry
+                    .emit("stage.decision_calibration_loaded", attrs);
+            }
+            calibration
+        })
+        .transpose()
+        .context("load decision calibration beside model")?
+        .flatten()
+        .map(std::sync::Arc::new);
     let model = LoadedModel::from_runtime(&args.runtime);
     let stage_backend = Arc::new(StageOpenAiBackend {
         runtime: args.runtime,
@@ -529,6 +552,7 @@ fn embedded_openai_backend_with_state_kind(
         linear_proposal_ingress: args.linear_proposal_ingress,
         kv,
         iteration_scheduler,
+        decision_calibration,
     });
     let backend: Arc<dyn InferenceBackend> = stage_backend.clone();
     let openai_guardrails = args

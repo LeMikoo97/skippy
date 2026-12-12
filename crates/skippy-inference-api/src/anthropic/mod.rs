@@ -15,6 +15,7 @@
 
 mod normalize;
 mod protocol;
+mod reasoning;
 mod routes;
 mod translate;
 mod wire;

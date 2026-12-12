@@ -116,3 +116,38 @@ async fn independent_models_share_a_listener_and_embedder() {
     stop.send(()).unwrap();
     task.await.unwrap().unwrap();
 }
+
+#[tokio::test]
+async fn task_models_are_discoverable_without_entering_the_generation_listing() {
+    let mut entries = entries();
+    entries[1].0.task = Some(skippy_inference_api::ModelTask::TextEmbedding);
+    let server = MultiModelServer::from_backends(entries, None).unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let (stop, stopped) = tokio::sync::oneshot::channel();
+    let task = tokio::spawn(server.serve(listener, async move {
+        let _ = stopped.await;
+    }));
+    let client = reqwest::Client::new();
+    for (path, expected) in [("/v1/models", 1), ("/skippy/v1/models", 2)] {
+        let models: serde_json::Value = client
+            .get(format!("http://{address}{path}"))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let data = models["data"].as_array().unwrap();
+        assert_eq!(data.len(), expected);
+        assert_eq!(data[0]["id"], "one");
+        if expected == 2 {
+            assert_eq!(data[1]["id"], "two");
+            assert_eq!(data[1]["task"], "text_embedding");
+        }
+    }
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+}

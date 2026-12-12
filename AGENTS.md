@@ -16,6 +16,16 @@ until it exits successfully. Never silence new warnings without a documented
 reason. Do not introduce generic utility modules or functions above configured
 Clippy limits. Extract separable responsibilities from oversized files.
 
+Comments and test names describe what the code is, not how it came to be.
+Keep reviewer handles, review rounds, pointers to planning or review documents
+that are not in the repository, and accounts of what a fixed bug "used to" do
+out of source; that history belongs in the PR description. State the reason in
+the comment itself, and link an issue only when a reader needs what it contains,
+such as a contract or a recorded measurement. Name the repository unless it
+is this one, as `Mesh-LLM/mesh-llm#2112` does. A comment should still make
+sense in a fresh checkout a year from now, with no access to the PR or its
+discussion.
+
 Keep `llama_cpp/upstream.txt` and the ordered core, model-support, and generated
 patch queues authoritative. ABI declarations, Rust bindings/version constants,
 generated documentation, and native source-recipe identities must remain consistent.
@@ -34,6 +44,17 @@ The standard JY job account is accepted; no separate account migration is requir
 Fork PRs may enter native execution after maintainer workflow approval through
 the protected approved-fork controller; other untrusted work remains isolated.
 See the CI skill for admission and cleanup requirements.
+
+Write commit subjects in Conventional Commits v1.0.0
+(`fix(serving): clamp prefill chunks to the admitted batch`). The repository
+squash-merges, so the pull request title becomes the release entry and its
+type decides the release-notes section; the `Check commit convention` CI job
+enforces the title. Add a `Release-Notes: <Section>` trailer in the PR body
+when the type cannot express the section, or `BREAKING CHANGE: <what>` for a
+breaking change. `just check-commits` validates a range before you push. Run
+`just hooks-install` once per clone so commits are
+checked locally before CI sees them; see
+`.agents/skills/release-notes/SKILL.md`.
 
 Default tests are offline and use isolated temporary state. Model and hardware
 qualification is explicit and cannot pass through missing-fixture/device skips.

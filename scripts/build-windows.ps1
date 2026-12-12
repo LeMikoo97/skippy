@@ -10,6 +10,25 @@ param(
 $ErrorActionPreference = "Stop"
 $repoRoot = [System.IO.Path]::GetFullPath((Join-Path $PSScriptRoot ".."))
 
+# Git cannot activate a committed hook on clone, so development builds opt the
+# clone in. CI sets none of this; a developer's existing core.hooksPath stands.
+function Enable-RepoGitHooks {
+    if ($env:CI) { return }
+    try {
+        $current = & git -C $repoRoot config --get core.hooksPath 2>$null
+        if ($LASTEXITCODE -eq 0 -and $current) { return }
+        & git -C $repoRoot config core.hooksPath scripts/hooks 2>$null
+        if ($LASTEXITCODE -eq 0) {
+            Write-Host "enabled repository git hooks (core.hooksPath=scripts/hooks); commit messages are now checked locally"
+        }
+    } catch {
+        # A missing or unusual git installation must never fail a build.
+    }
+    $global:LASTEXITCODE = 0
+}
+
+Enable-RepoGitHooks
+
 function Resolve-CommandPath {
     param([string]$Name)
 

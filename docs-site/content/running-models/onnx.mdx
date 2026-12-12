@@ -1,0 +1,130 @@
+---
+title: ONNX models
+description: Serve ONNX bundles through Skippy with automatic Apple Neural Engine selection.
+---
+
+# ONNX models
+
+Skippy serves ONNX bundles for transcription, text embeddings, document OCR,
+image and text similarity, depth estimation, and image classification. Use
+ONNX when you want to run these tasks locally through the same listener and
+model settings as your other Skippy models.
+
+## Serve an ONNX model
+
+Run one example at a time on the default port. Run the request in a second
+terminal. Use your own WAV, image, or scan where the example references a file.
+
+### Whisper transcription
+
+```console
+skippy serve --model onnx-community/whisper-tiny@ff4177021cc41f7db950912b73ea4fdf7d01d8e7:onnx --model-id whisper
+curl -fsS http://127.0.0.1:9337/v1/audio/transcriptions \
+  -F model=whisper -F language=en -F file=@recording.wav
+```
+
+[Hugging Face model files](https://huggingface.co/onnx-community/whisper-tiny/tree/ff4177021cc41f7db950912b73ea4fdf7d01d8e7)
+
+### MiniLM text embeddings
+
+```console
+skippy serve --model Xenova/all-MiniLM-L6-v2@751bff37182d3f1213fa05d7196b954e230abad9:onnx --model-id minilm
+curl -fsS http://127.0.0.1:9337/v1/embeddings \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"minilm","input":["A short sentence.","A second sentence."]}'
+```
+
+[Hugging Face model files](https://huggingface.co/Xenova/all-MiniLM-L6-v2/tree/751bff37182d3f1213fa05d7196b954e230abad9)
+
+### Indra document OCR
+
+```console
+skippy serve --model datalab-to/indra-ocr@bd02167fdf2005a19962cc15188f8496a2c87d3b:onnx --model-id indra
+curl -fsS http://127.0.0.1:9337/skippy/v1/documents/ocr \
+  -F model=indra -F file=@scan.png
+```
+
+[Hugging Face model files](https://huggingface.co/datalab-to/indra-ocr/tree/bd02167fdf2005a19962cc15188f8496a2c87d3b)
+
+### CLIP image and text similarity
+
+```console
+skippy serve --model Xenova/clip-vit-base-patch32@6b7c523703ae26e39be4b03774966f8571c7f523:onnx --model-id clip
+curl -fsS http://127.0.0.1:9337/skippy/v1/images/similarity \
+  -F model=clip -F file=@image.jpg -F 'labels=["a cat","a dog"]' -F top_k=2
+```
+
+[Hugging Face model files](https://huggingface.co/Xenova/clip-vit-base-patch32/tree/6b7c523703ae26e39be4b03774966f8571c7f523)
+
+### Depth Anything depth estimation
+
+```console
+skippy serve --model onnx-community/depth-anything-v2-small-ONNX@c3b67641fd837b2368757101311e5d21e511441e:onnx --model-id depth
+curl -fsS http://127.0.0.1:9337/skippy/v1/images/depth \
+  -H 'Accept: image/png' -F model=depth -F file=@image.jpg -o depth.png
+```
+
+[Hugging Face model files](https://huggingface.co/onnx-community/depth-anything-v2-small-ONNX/tree/c3b67641fd837b2368757101311e5d21e511441e)
+
+### MobileNetV2 image classification
+
+```console
+skippy serve --model onnxmodelzoo/mobilenetv2-12@23a2a25eaaa6fcd61865414c8a1acf13dda66b7a:onnx --model-id mobilenet
+curl -fsS http://127.0.0.1:9337/skippy/v1/images/classify \
+  -F model=mobilenet -F file=@image.jpg -F top_k=5
+```
+
+[Hugging Face model files](https://huggingface.co/onnxmodelzoo/mobilenetv2-12/tree/23a2a25eaaa6fcd61865414c8a1acf13dda66b7a)
+
+Clients can list served IDs and find the endpoint for each task in the
+[HTTP API reference](/http-api/#discover-served-models). Rust hosts can load the
+same bundles in process. [Embedding guide](/embedding/#run-minilm-and-whisper-inside-a-rust-app).
+
+## How Skippy loads an ONNX model
+
+Use `skippy models search whisper-tiny --onnx` to find complete bundles that
+Skippy can serve. Pass a result's revision and graph reference to `skippy serve
+--model`, `skippy models show`, or `skippy models download`.
+
+Skippy resolves a Hugging Face reference to a revision and fetches the
+graphs, configuration, tokenizer, and external tensor files the task needs.
+The original graph names and file layout are preserved in the shared cache.
+Use the same reference with `skippy models download` to cache the bundle
+before serving. `skippy models show`, `skippy models installed`, and
+`skippy models delete` inspect, list, and remove bundles in that cache.
+
+Pass `--model-path` to serve a bundle directory or its primary graph directly.
+On a managed listener, use `skippy manage load` with the same local path.
+
+ONNX uses `auto` device selection by default. Skippy selects ANE on an Apple
+silicon Mac when its ONNX Runtime build can use the Core ML execution
+provider. It selects CPU on other hosts or when the provider is unavailable.
+ONNX Runtime can fall back to CPU for graphs, shapes, or requests that the ANE
+path cannot handle. Whisper's automatic language selection uses CPU fallback.
+
+Set `--onnx-device cpu` to run on CPU. Use `--onnx-device ane` to require the
+ANE backend to be available at startup. To check which device Skippy selected,
+add `--print-effective-config` to your serving command. It reports the requested
+policy and the resolved device. Graph placement is determined during execution.
+
+## Troubleshoot
+
+| Symptom | What to check |
+| --- | --- |
+| Skippy reports an incomplete ONNX bundle | Keep the publisher's file names and layout, including a decoder graph, tokenizer, or external tensor files when required. Use the bundle directory or primary graph as the local path. |
+| Skippy cannot select a remote variant | Use `:onnx` for the default bundle or `:onnx-int8` for a published quantized layout. You can also select the exact primary graph path. |
+| A request returns an unsupported operation | Use the endpoint for the model's task and check the model ID with `GET /skippy/v1/models`. Whisper accepts WAV uploads and returns text or JSON. |
+| Explicit ANE selection fails | Use an Apple silicon Mac with the Core ML execution provider available, or select `auto` or `cpu`. |
+| Image OCR works and PDF input fails | Install Pdfium and provide its dynamic library path with `--onnx-pdfium-library`. |
+
+## Setting reference
+
+| CLI option | TOML key | Default |
+| --- | --- | --- |
+| `--onnx-device` | `[execution].onnx_device` | `auto`. Also accepts `cpu` and `ane`. |
+| `--threads` | `[execution].threads` | Four CPU threads. |
+| `--onnx-math` | `[media].onnx_math` | Off. Requires the optional Indra math graphs. |
+| `--onnx-request-defaults` | `[media].onnx_request_defaults` | The task's built-in defaults. Pass a JSON object on the CLI or an inline table in TOML. |
+| `--onnx-pdfium-library` | `[media].onnx_pdfium_library` | Uses `ONNX_PDFIUM_LIBRARY` if supplied. |
+
+[CLI reference](/cli/#serve) · [Serving option reference](/configuration/reference/)

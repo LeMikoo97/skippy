@@ -1,4 +1,4 @@
-# Types that make the PR #2481 bug classes unrepresentable
+# Types that make the Mesh-LLM/mesh-llm#2481 bug classes unrepresentable
 
 ```yaml
 for: skippy_api (C++23), skippy-api-rs bridge

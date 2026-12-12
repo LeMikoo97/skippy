@@ -271,7 +271,7 @@ pub(crate) async fn messages_count_tokens(
     let class = crate::InferenceRequestClass::from_headers(&headers);
     let session = agent_session_from_header(&state.config, &headers)?;
     let backend_context = request_context(&context, class, session.is_some(), false);
-    let mut chat = messages_request_to_generation(request.into_messages())?;
+    let mut chat = super::translate::count_request_to_generation(request)?;
     chat.set_agent_session(session);
     chat.validate()?;
     let count = call_backend_with_context(

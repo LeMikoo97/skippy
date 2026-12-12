@@ -207,6 +207,25 @@ class ProductContract(unittest.TestCase):
         if kwargs.get("overrides", {}).get("SKIPPY_NATIVE_RUNTIME_ARCHIVE", "1") != "0":
             ci_artifacts.archive(native, native.with_suffix(".tar.gz"))
 
+    def test_host_build_keeps_onnxruntime_cache_on_the_runner_volume(self):
+        runner_temp = self.root / "runner-temp"
+        executable = Path("target/release/skippy")
+        executable.parent.mkdir(parents=True)
+        executable.write_bytes(b"CLI")
+
+        with patch.dict(os.environ, {"RUNNER_TEMP": str(runner_temp)}):
+            self.product.build_host(HOST)
+
+        build = self.command.call_args_list[0]
+        self.assertEqual(build.args[0], ["just", "skippy-cli-release-build"])
+        self.assertEqual(build.kwargs["overrides"], {
+            "ORT_CACHE_DIR": str(runner_temp / "ort-cache"),
+        })
+
+    def test_host_build_uses_default_onnxruntime_cache_outside_actions(self):
+        with patch.dict(os.environ, {"RUNNER_TEMP": ""}):
+            self.assertEqual(self.product.onnxruntime_cache_overrides(), {})
+
     def test_runtime_passes_directly_into_a_verifiable_final_archive(self):
         self.product.build_runtime(HOST, RUNTIME)
         ci_artifacts.verify(self.runtime_input, "runtime", HOST["target"], RUNTIME["id"])

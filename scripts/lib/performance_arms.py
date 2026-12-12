@@ -166,9 +166,9 @@ def split_server_args(built, help_text, stage_path, server, *, worker=False, kv_
     if worker:
         args.append("--worker-only")
     applied, missing = {"stage_transport": "binary", "worker_only": worker}, []
-    wanted = [("--generation-concurrency", lanes)]
+    wanted = []
     if not worker:
-        wanted.append(("--speculative-strategy", "disabled"))
+        wanted += [("--generation-concurrency", lanes), ("--speculative-strategy", "disabled")]
     if pool is not None:
         wanted.append(("--kv-pool-tokens", pool))
     wanted.append(("--debug", None))

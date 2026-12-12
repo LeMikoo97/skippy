@@ -56,9 +56,6 @@ pub(super) fn validate_request(request: &AnthropicMessagesRequest) -> Result<(),
             }
         }
     }
-    if let Some(thinking) = request.extra.get("thinking") {
-        validate_thinking(thinking)?;
-    }
     if let Some(context_management) = request.extra.get("context_management") {
         validate_context_management(context_management)?;
     }
@@ -183,61 +180,6 @@ fn validate_cache_control(value: &Value, location: &str) -> Result<(), Inference
         return Err(InferenceError::invalid_request(format!(
             "{location}.cache_control.ttl must be a string"
         )));
-    }
-    Ok(())
-}
-
-fn validate_thinking(value: &Value) -> Result<(), InferenceError> {
-    let object = value
-        .as_object()
-        .ok_or_else(|| InferenceError::invalid_request("thinking must be an object"))?;
-    let kind = object.get("type").and_then(Value::as_str).ok_or_else(|| {
-        InferenceError::invalid_request(
-            "thinking.type must be `adaptive`, `enabled`, or `disabled`",
-        )
-    })?;
-    match kind {
-        "adaptive" => {
-            reject_json_fields(object, &["type", "display"], "thinking")?;
-            if let Some(display) = object.get("display").and_then(Value::as_str)
-                && display != "omitted"
-                && display != "summarized"
-            {
-                return Err(InferenceError::invalid_request(
-                    "thinking.display must be `omitted` or `summarized`",
-                ));
-            }
-            if object
-                .get("display")
-                .is_some_and(|display| !display.is_string())
-            {
-                return Err(InferenceError::invalid_request(
-                    "thinking.display must be a string",
-                ));
-            }
-        }
-        "enabled" => {
-            reject_json_fields(object, &["type", "budget_tokens"], "thinking")?;
-            let budget = object
-                .get("budget_tokens")
-                .and_then(Value::as_u64)
-                .ok_or_else(|| {
-                    InferenceError::invalid_request(
-                        "thinking.budget_tokens must be a positive integer",
-                    )
-                })?;
-            if budget == 0 || budget > u32::MAX as u64 {
-                return Err(InferenceError::invalid_request(
-                    "thinking.budget_tokens must be a positive integer",
-                ));
-            }
-        }
-        "disabled" => reject_json_fields(object, &["type"], "thinking")?,
-        _ => {
-            return Err(InferenceError::invalid_request(
-                "thinking.type must be `adaptive`, `enabled`, or `disabled`",
-            ));
-        }
     }
     Ok(())
 }

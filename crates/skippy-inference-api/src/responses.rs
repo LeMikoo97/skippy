@@ -22,6 +22,8 @@ mod tools;
 mod truncation_tests;
 mod turn;
 
+pub(crate) use stream::obfuscation::pad_to_profile;
+
 pub use compaction::install_compaction_key;
 pub use continuation::ResponseContinuation;
 pub use execution::{ResponsesSessionExecutor, ResponsesTurnEventStream};
@@ -176,6 +178,7 @@ pub fn request_body_requires_json_normalization(path: &str, body: &[u8]) -> bool
     body_text.contains("\"max_completion_tokens\"")
         || body_text.contains("\"max_output_tokens\"")
         || body_text.contains("\"reasoning\"")
+        || body_text.contains("\"thinking\"")
         || body_text.contains("\"reasoning_effort\"")
         || body_text.contains("\"thinking_budget\"")
         || body_text.contains("\"chat_template_kwargs\"")
@@ -226,6 +229,8 @@ fn normalize_openai_compat_request_with_policy(
         // Validate the raw Responses shape before translation removes fields
         // such as `instructions` or turns `input` into Chat messages.
         request_validation::validate_request_fields(object)?;
+    } else if path_only == "/v1/responses/compact" {
+        request_validation::reasoning(object)?;
     }
 
     changed |= if path_only == "/v1/responses" {
@@ -258,10 +263,10 @@ fn normalize_openai_compat_request_with_policy(
             ResponseAdapterMode::OpenAiResponsesJson
         };
     }
-    if matches!(
-        path_only,
-        "/v1/chat/completions" | "/v1/responses" | "/v1/responses/compact"
-    ) {
+    if matches!(path_only, "/v1/responses" | "/v1/responses/compact") {
+        changed |= request_translation::translate_reasoning(object);
+    } else if path_only == "/v1/chat/completions" {
+        crate::chat::validate_chat_thinking(object.get("thinking"))?;
         changed |= normalize_reasoning_compat_fields(object)?;
     }
 
@@ -1092,7 +1097,7 @@ mod tests {
     }
 
     #[test]
-    fn normalize_chat_template_kwargs_wins_over_reasoning_effort() {
+    fn normalize_chat_effort_wins_over_template_kwargs() {
         let mut body = json!({
             "model": "direct-model",
             "messages": [{"role": "user", "content": "hello"}],
@@ -1103,29 +1108,23 @@ mod tests {
         let normalized = normalize_openai_compat_request("/v1/chat/completions", &mut body)
             .expect("chat request should normalize");
 
-        assert!(!normalized.changed);
+        assert!(normalized.changed);
         assert_eq!(
             body["chat_template_kwargs"],
-            json!({"enable_thinking": false, "custom": "kept"})
+            json!({"enable_thinking": true, "reasoning_effort": "low", "custom": "kept"})
         );
     }
 
     #[test]
-    fn normalize_chat_reasoning_enabled_false_wins_over_nested_effort() {
+    fn normalize_chat_rejects_anthropic_thinking() {
         let mut body = json!({
             "model": "direct-model",
             "messages": [{"role": "user", "content": "hello"}],
-            "reasoning": {"enabled": false, "effort": "low"}
+            "thinking": {"type": "disabled"}
         });
 
-        let normalized = normalize_openai_compat_request("/v1/chat/completions", &mut body)
-            .expect("chat request should normalize");
-
-        assert!(normalized.changed);
-        assert_eq!(
-            body["chat_template_kwargs"]["enable_thinking"],
-            json!(false)
-        );
+        let error = normalize_openai_compat_request("/v1/chat/completions", &mut body).unwrap_err();
+        assert_eq!(error.body().error.param.as_deref(), Some("thinking"));
     }
 
     #[test]

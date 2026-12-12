@@ -9,12 +9,13 @@ use std::collections::BTreeMap;
 use serde_json::{Value, json};
 
 use crate::anthropic::protocol::{
-    AnthropicContentBlock, AnthropicDelta, AnthropicMessageContent, AnthropicMessageDelta,
-    AnthropicMessageStart, AnthropicMessagesRequest, AnthropicMessagesResponse,
-    AnthropicMessagesStreamEvent, AnthropicResponseBlock, AnthropicSystemPrompt, AnthropicUsage,
+    AnthropicContentBlock, AnthropicCountTokensRequest, AnthropicDelta, AnthropicMessageContent,
+    AnthropicMessageDelta, AnthropicMessageStart, AnthropicMessagesRequest,
+    AnthropicMessagesResponse, AnthropicMessagesStreamEvent, AnthropicResponseBlock,
+    AnthropicSystemPrompt, AnthropicUsage,
 };
+use crate::common::PromptCacheRetention;
 use crate::common::{FinishReason, Usage};
-use crate::common::{PromptCacheRetention, ReasoningConfig, ReasoningEffort};
 use crate::errors::InferenceError;
 use crate::generation::{
     GenerationEvent, GenerationMessage, GenerationRequest, GenerationResponse, MessageContent,
@@ -23,7 +24,8 @@ use crate::generation::{
 
 /// Anthropic stop reasons. `refusal` maps from the OpenAI content-filter
 /// finish reason; the `error` stop reason is produced only by in-band
-/// streaming failures, matching the shape-honest failure semantics of #1905.
+/// streaming failures, matching the shape-honest failure semantics of
+/// Mesh-LLM/mesh-llm#1905.
 pub const STOP_REASON_END_TURN: &str = "end_turn";
 pub const STOP_REASON_MAX_TOKENS: &str = "max_tokens";
 pub const STOP_REASON_TOOL_USE: &str = "tool_use";
@@ -31,7 +33,21 @@ pub const STOP_REASON_REFUSAL: &str = "refusal";
 
 /// Translate a Messages request directly into generation input.
 pub fn messages_request_to_generation(
+    request: AnthropicMessagesRequest,
+) -> Result<GenerationRequest, InferenceError> {
+    let max_tokens = request.max_tokens;
+    translate_request(request, Some(max_tokens))
+}
+
+pub(super) fn count_request_to_generation(
+    request: AnthropicCountTokensRequest,
+) -> Result<GenerationRequest, InferenceError> {
+    translate_request(request.into_messages(), None)
+}
+
+fn translate_request(
     mut request: AnthropicMessagesRequest,
+    thinking_budget_limit: Option<u32>,
 ) -> Result<GenerationRequest, InferenceError> {
     if request.model.trim().is_empty() {
         return Err(InferenceError::invalid_request("model is required"));
@@ -53,24 +69,11 @@ pub fn messages_request_to_generation(
         .and_then(Value::as_bool)
         .map(|disabled| !disabled);
     let output_config = request.extra.remove("output_config").unwrap_or(json!({}));
-    let mut reasoning_effort = output_config
-        .get("effort")
-        .cloned()
-        .map(serde_json::from_value)
-        .transpose()
-        .map_err(|_| InferenceError::invalid_request("unsupported output_config.effort"))?;
-    let reasoning = request
-        .extra
-        .remove("thinking")
-        .map(|thinking| reasoning_from_thinking(&thinking))
-        .transpose()?;
-    if reasoning_effort.is_none()
-        && reasoning
-            .as_ref()
-            .is_some_and(|reasoning| reasoning.enabled == Some(true))
-    {
-        reasoning_effort = Some(ReasoningEffort::High);
-    }
+    let (reasoning, reasoning_effort) = super::reasoning::translate_thinking(
+        request.extra.remove("thinking"),
+        output_config.get("effort"),
+        thinking_budget_limit,
+    )?;
     request.extra.remove("context_management");
     let response_format = match output_config.get("format") {
         None => None,
@@ -178,29 +181,6 @@ pub fn messages_request_to_generation(
         }),
         extra: request.extra,
         request_class: Default::default(),
-    })
-}
-
-fn reasoning_from_thinking(value: &Value) -> Result<ReasoningConfig, InferenceError> {
-    let kind = value["type"]
-        .as_str()
-        .ok_or_else(|| InferenceError::invalid_request("thinking.type is required"))?;
-    Ok(match kind {
-        "adaptive" => ReasoningConfig {
-            enabled: Some(true),
-            ..Default::default()
-        },
-        "enabled" => ReasoningConfig {
-            enabled: Some(true),
-            max_tokens: value["budget_tokens"].as_u64().map(|budget| budget as u32),
-            ..Default::default()
-        },
-        "disabled" => ReasoningConfig {
-            enabled: Some(false),
-            effort: Some(ReasoningEffort::None),
-            ..Default::default()
-        },
-        _ => return Err(InferenceError::invalid_request("unsupported thinking.type")),
     })
 }
 

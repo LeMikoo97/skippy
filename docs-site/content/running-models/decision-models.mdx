@@ -87,8 +87,8 @@ its own `instructions` and an optional `name`.
 | `score` | `instructions` and 2 to 10 ordered `levels` | Expected zero-based level index and the probability of each level. Each level has a distinct `label` and an optional `description`. |
 
 The prompt supports `choice` and `predicate` questions. Use the API to submit
-score questions or several questions together. Clients using the System One
-request format can use `POST /v1/systemone`.
+score questions or several questions together. The HTTP API also documents the
+[System One request format](/http-api/#decisions).
 
 ## Serving limits
 

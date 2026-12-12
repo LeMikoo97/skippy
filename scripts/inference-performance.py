@@ -164,7 +164,32 @@ def _is_formation(entry_or_id):
     return isinstance(entry_or_id, str) and entry_or_id.startswith("frm_")
 
 
-def cancel(pilot, ledger, observed=None):
+def _resolve_formation(pilot, identifier, formation, evidence=None):
+    if evidence is not None:
+        write_json(evidence / f"{identifier}-formation.json", formation)
+    members = formation.get("members") or []
+    jobs_by_role = {}
+    for member in members:
+        job_id = member.get("job_id")
+        if job_id:
+            member_job = pilot.api("GET", f"/v1/jobs/{resource_id(job_id)}")
+            if evidence is not None:
+                write_json(evidence / f"{job_id}-job.json", member_job)
+            jobs_by_role[member.get("role")] = member_job
+    leader_job = jobs_by_role.get("leader")
+    worker_job = jobs_by_role.get("worker")
+    ok = (formation.get("status") == "succeeded"
+          and leader_job is not None and leader_job.get("status") == "succeeded"
+          and worker_job is not None and worker_job.get("status") == "succeeded")
+    return {
+        "id": identifier, "kind": "formation",
+        "status": "succeeded" if ok else formation.get("status", "failed"),
+        "formation": formation, "leader_job": leader_job, "worker_job": worker_job,
+        "runs": (leader_job or {}).get("runs") or [],
+    }
+
+
+def cancel(pilot, ledger, observed=None, evidence=None):
     failures = []
     entries = read_json(ledger)
     for entry in entries:
@@ -182,7 +207,10 @@ def cancel(pilot, ledger, observed=None):
             resource = pilot.api("GET", f"{route}/{resource_id(identifier)}")
             if resource.get("status") in TERMINAL:
                 if observed is not None:
-                    observed[identifier] = resource
+                    observed[identifier] = (
+                        _resolve_formation(pilot, identifier, resource, evidence)
+                        if is_formation else resource
+                    )
             else:
                 pilot.api("POST", f"{route}/{identifier}/cancel")
         except CONTROLLER_ERRORS as error:
@@ -199,24 +227,7 @@ def wait(pilot, identifier, evidence, deadline, *, kind="job"):
             members = formation.get("members") or []
             if formation.get("status") in TERMINAL and (
                     not members or all(member.get("status") in TERMINAL for member in members)):
-                jobs_by_role = {}
-                for member in members:
-                    job_id = member.get("job_id")
-                    if job_id:
-                        member_job = pilot.api("GET", f"/v1/jobs/{resource_id(job_id)}")
-                        write_json(evidence / f"{job_id}-job.json", member_job)
-                        jobs_by_role[member.get("role")] = member_job
-                leader_job = jobs_by_role.get("leader")
-                worker_job = jobs_by_role.get("worker")
-                ok = (formation.get("status") == "succeeded"
-                      and leader_job is not None and leader_job.get("status") == "succeeded"
-                      and worker_job is not None and worker_job.get("status") == "succeeded")
-                return {
-                    "id": identifier, "kind": "formation",
-                    "status": "succeeded" if ok else formation.get("status", "failed"),
-                    "formation": formation, "leader_job": leader_job, "worker_job": worker_job,
-                    "runs": (leader_job or {}).get("runs") or [],
-                }
+                return _resolve_formation(pilot, identifier, formation, evidence)
             time.sleep(30)
         raise RuntimeError(f"{identifier} did not finish before the controller deadline")
     while time.monotonic() < deadline:
@@ -341,16 +352,17 @@ def dispatch(evidence):
     except (Exception, KeyboardInterrupt) as error:
         observed = {}
         try:
-            cancel(pilot, ledger, observed=observed)
+            cancel(pilot, ledger, observed=observed, evidence=evidence)
         except CONTROLLER_ERRORS as cleanup:
             print(f"Cancellation incomplete: {cleanup}", file=sys.stderr)
         for identifier, job in observed.items():
             if identifier not in finished_by_id:
                 finished_by_id[identifier] = job
-                try:
-                    write_json(evidence / f"{identifier}-job.json", job)
-                except CONTROLLER_ERRORS as cleanup:
-                    print(f"Could not write {identifier}-job.json: {cleanup}", file=sys.stderr)
+                if job.get("kind") != "formation":
+                    try:
+                        write_json(evidence / f"{identifier}-job.json", job)
+                    except CONTROLLER_ERRORS as cleanup:
+                        print(f"Could not write {identifier}-job.json: {cleanup}", file=sys.stderr)
         # Reconcile any job IDs recovered into the ledger during cancel().
         if ledger.is_file():
             try:
@@ -430,13 +442,28 @@ def native_plan():
     return plan
 
 
+def _require_model_memory(plan, entry, host, key):
+    available = entry["free_memory"](host)
+    required = sum(file["size"] for file in fixture(key)["files"]) + entry["reserve_gib"] * 1024**3
+    if available < required:
+        raise ValueError(
+            f"{key}: insufficient {plan['backend']} free memory for weights and reserve "
+            f"(available {available / 1024**3:.1f} GiB, required {required / 1024**3:.1f} GiB)"
+        )
+
+
 def toolcheck():
-    """The backend's tool check, before any build spends an hour on a host without its tools."""
-    check = BACKENDS[native_plan()["backend"]]["tool_check"]
+    """The backend's tool check and memory check, before any build spends an hour on an unsuitable host."""
+    plan = native_plan()
+    entry = BACKENDS[plan["backend"]]
+    check = entry["tool_check"]
     if callable(check):
         check()
     else:
         command(check, timeout=120, capture_stdout=True)
+    host = entry["facts"]()
+    for key in plan["models"]:
+        _require_model_memory(plan, entry, host, key)
 
 
 def build_arm(label):
@@ -599,9 +626,7 @@ def prepare_model(key):
     record = None if worker else read_json(artifacts() / RECORD)
     host = read_json(HOST_FACTS) if worker else record["host"]
     inputs = fixture(key)
-    available = entry["free_memory"](host)
-    if available < sum(file["size"] for file in inputs["files"]) + entry["reserve_gib"] * 1024**3:
-        raise ValueError(f"{key}: insufficient {plan['backend']} free memory for weights and reserve")
+    _require_model_memory(plan, entry, host, key)
     model = admit_model(key, inputs)
     # the plan was checked against trained_context; verify weights against gguf_context_length when pinned
     expected_context = inputs.get("gguf_context_length", inputs["trained_context"])

@@ -53,8 +53,10 @@
             "content": []
           },
           "message": {
+            "annotations": [],
             "content": "answer",
             "reasoning_content": "reason",
+            "refusal": null,
             "role": "assistant"
           }
         }
@@ -63,12 +65,23 @@
       "id": "scripted-generation",
       "model": "fixture-model",
       "object": "chat.completion",
+      "service_tier": "default",
       "timings": {
         "decode_ms": 12.5
       },
       "usage": {
         "completion_tokens": 7,
+        "completion_tokens_details": {
+          "accepted_prediction_tokens": 0,
+          "audio_tokens": 0,
+          "reasoning_tokens": 0,
+          "rejected_prediction_tokens": 0
+        },
         "prompt_tokens": 21,
+        "prompt_tokens_details": {
+          "audio_tokens": 0,
+          "cached_tokens": 0
+        },
         "total_tokens": 28
       }
     },
@@ -132,16 +145,20 @@
             "choices": [
               {
                 "delta": {
+                  "content": "",
+                  "refusal": null,
                   "role": "assistant"
                 },
                 "finish_reason": null,
-                "index": 0
+                "index": 0,
+                "logprobs": null
               }
             ],
             "created": "<frontend-time>",
             "id": "<chatcmpl-frontend-id>",
             "model": "fixture-model",
-            "object": "chat.completion.chunk"
+            "object": "chat.completion.chunk",
+            "service_tier": "default"
           }
         }
       ],
@@ -155,13 +172,15 @@
                   "reasoning_content": "reason"
                 },
                 "finish_reason": null,
-                "index": 0
+                "index": 0,
+                "logprobs": null
               }
             ],
-            "created": 42,
-            "id": "scripted-generation",
+            "created": "<frontend-time>",
+            "id": "<chatcmpl-frontend-id>",
             "model": "fixture-model",
-            "object": "chat.completion.chunk"
+            "object": "chat.completion.chunk",
+            "service_tier": "default"
           }
         }
       ],
@@ -174,13 +193,15 @@
                   "content": "swer"
                 },
                 "finish_reason": null,
-                "index": 0
+                "index": 0,
+                "logprobs": null
               }
             ],
-            "created": 42,
-            "id": "scripted-generation",
+            "created": "<frontend-time>",
+            "id": "<chatcmpl-frontend-id>",
             "model": "fixture-model",
-            "object": "chat.completion.chunk"
+            "object": "chat.completion.chunk",
+            "service_tier": "default"
           }
         }
       ],
@@ -191,13 +212,15 @@
               {
                 "delta": {},
                 "finish_reason": "stop",
-                "index": 0
+                "index": 0,
+                "logprobs": null
               }
             ],
-            "created": 42,
-            "id": "scripted-generation",
+            "created": "<frontend-time>",
+            "id": "<chatcmpl-frontend-id>",
             "model": "fixture-model",
-            "object": "chat.completion.chunk"
+            "object": "chat.completion.chunk",
+            "service_tier": "default"
           }
         }
       ],
@@ -268,16 +291,21 @@
             "choices": [
               {
                 "delta": {
+                  "content": "",
+                  "refusal": null,
                   "role": "assistant"
                 },
                 "finish_reason": null,
-                "index": 0
+                "index": 0,
+                "logprobs": null
               }
             ],
             "created": "<frontend-time>",
             "id": "<chatcmpl-frontend-id>",
             "model": "fixture-model",
-            "object": "chat.completion.chunk"
+            "object": "chat.completion.chunk",
+            "service_tier": "default",
+            "usage": null
           }
         }
       ],
@@ -291,13 +319,16 @@
                   "reasoning_content": "reason"
                 },
                 "finish_reason": null,
-                "index": 0
+                "index": 0,
+                "logprobs": null
               }
             ],
-            "created": 42,
-            "id": "scripted-generation",
+            "created": "<frontend-time>",
+            "id": "<chatcmpl-frontend-id>",
             "model": "fixture-model",
-            "object": "chat.completion.chunk"
+            "object": "chat.completion.chunk",
+            "service_tier": "default",
+            "usage": null
           }
         }
       ],
@@ -310,13 +341,16 @@
                   "content": "swer"
                 },
                 "finish_reason": null,
-                "index": 0
+                "index": 0,
+                "logprobs": null
               }
             ],
-            "created": 42,
-            "id": "scripted-generation",
+            "created": "<frontend-time>",
+            "id": "<chatcmpl-frontend-id>",
             "model": "fixture-model",
-            "object": "chat.completion.chunk"
+            "object": "chat.completion.chunk",
+            "service_tier": "default",
+            "usage": null
           }
         }
       ],
@@ -327,13 +361,16 @@
               {
                 "delta": {},
                 "finish_reason": "stop",
-                "index": 0
+                "index": 0,
+                "logprobs": null
               }
             ],
-            "created": 42,
-            "id": "scripted-generation",
+            "created": "<frontend-time>",
+            "id": "<chatcmpl-frontend-id>",
             "model": "fixture-model",
-            "object": "chat.completion.chunk"
+            "object": "chat.completion.chunk",
+            "service_tier": "default",
+            "usage": null
           }
         }
       ],
@@ -341,13 +378,24 @@
         {
           "data": {
             "choices": [],
-            "created": 42,
-            "id": "scripted-generation",
+            "created": "<frontend-time>",
+            "id": "<chatcmpl-frontend-id>",
             "model": "fixture-model",
             "object": "chat.completion.chunk",
+            "service_tier": "default",
             "usage": {
               "completion_tokens": 7,
+              "completion_tokens_details": {
+                "accepted_prediction_tokens": 0,
+                "audio_tokens": 0,
+                "reasoning_tokens": 0,
+                "rejected_prediction_tokens": 0
+              },
               "prompt_tokens": 21,
+              "prompt_tokens_details": {
+                "audio_tokens": 0,
+                "cached_tokens": 0
+              },
               "total_tokens": 28
             }
           }
@@ -420,8 +468,10 @@
             "content": []
           },
           "message": {
+            "annotations": [],
             "content": null,
             "reasoning_content": "reason",
+            "refusal": null,
             "role": "assistant",
             "tool_calls": [
               {
@@ -448,12 +498,23 @@
       "id": "scripted-generation",
       "model": "fixture-model",
       "object": "chat.completion",
+      "service_tier": "default",
       "timings": {
         "decode_ms": 12.5
       },
       "usage": {
         "completion_tokens": 7,
+        "completion_tokens_details": {
+          "accepted_prediction_tokens": 0,
+          "audio_tokens": 0,
+          "reasoning_tokens": 0,
+          "rejected_prediction_tokens": 0
+        },
         "prompt_tokens": 21,
+        "prompt_tokens_details": {
+          "audio_tokens": 0,
+          "cached_tokens": 0
+        },
         "total_tokens": 28
       }
     },
@@ -517,16 +578,20 @@
             "choices": [
               {
                 "delta": {
+                  "content": "",
+                  "refusal": null,
                   "role": "assistant"
                 },
                 "finish_reason": null,
-                "index": 0
+                "index": 0,
+                "logprobs": null
               }
             ],
             "created": "<frontend-time>",
             "id": "<chatcmpl-frontend-id>",
             "model": "fixture-model",
-            "object": "chat.completion.chunk"
+            "object": "chat.completion.chunk",
+            "service_tier": "default"
           }
         }
       ],
@@ -559,13 +624,15 @@
                   ]
                 },
                 "finish_reason": null,
-                "index": 0
+                "index": 0,
+                "logprobs": null
               }
             ],
-            "created": 42,
-            "id": "scripted-generation",
+            "created": "<frontend-time>",
+            "id": "<chatcmpl-frontend-id>",
             "model": "fixture-model",
-            "object": "chat.completion.chunk"
+            "object": "chat.completion.chunk",
+            "service_tier": "default"
           }
         }
       ],
@@ -591,13 +658,15 @@
                   ]
                 },
                 "finish_reason": null,
-                "index": 0
+                "index": 0,
+                "logprobs": null
               }
             ],
-            "created": 42,
-            "id": "scripted-generation",
+            "created": "<frontend-time>",
+            "id": "<chatcmpl-frontend-id>",
             "model": "fixture-model",
-            "object": "chat.completion.chunk"
+            "object": "chat.completion.chunk",
+            "service_tier": "default"
           }
         }
       ],
@@ -608,13 +677,15 @@
               {
                 "delta": {},
                 "finish_reason": "tool_calls",
-                "index": 0
+                "index": 0,
+                "logprobs": null
               }
             ],
-            "created": 42,
-            "id": "scripted-generation",
+            "created": "<frontend-time>",
+            "id": "<chatcmpl-frontend-id>",
             "model": "fixture-model",
-            "object": "chat.completion.chunk"
+            "object": "chat.completion.chunk",
+            "service_tier": "default"
           }
         }
       ],
@@ -805,16 +876,20 @@
             "choices": [
               {
                 "delta": {
+                  "content": "",
+                  "refusal": null,
                   "role": "assistant"
                 },
                 "finish_reason": null,
-                "index": 0
+                "index": 0,
+                "logprobs": null
               }
             ],
             "created": "<frontend-time>",
             "id": "<chatcmpl-frontend-id>",
             "model": "fixture-model",
-            "object": "chat.completion.chunk"
+            "object": "chat.completion.chunk",
+            "service_tier": "default"
           }
         }
       ],
@@ -828,13 +903,15 @@
                   "reasoning_content": "reason"
                 },
                 "finish_reason": null,
-                "index": 0
+                "index": 0,
+                "logprobs": null
               }
             ],
-            "created": 42,
-            "id": "scripted-generation",
+            "created": "<frontend-time>",
+            "id": "<chatcmpl-frontend-id>",
             "model": "fixture-model",
-            "object": "chat.completion.chunk"
+            "object": "chat.completion.chunk",
+            "service_tier": "default"
           }
         }
       ],
@@ -859,13 +936,15 @@
                   "content": "swer"
                 },
                 "finish_reason": null,
-                "index": 0
+                "index": 0,
+                "logprobs": null
               }
             ],
-            "created": 42,
-            "id": "scripted-generation",
+            "created": "<frontend-time>",
+            "id": "<chatcmpl-frontend-id>",
             "model": "fixture-model",
-            "object": "chat.completion.chunk"
+            "object": "chat.completion.chunk",
+            "service_tier": "default"
           }
         }
       ],
@@ -876,13 +955,15 @@
               {
                 "delta": {},
                 "finish_reason": "stop",
-                "index": 0
+                "index": 0,
+                "logprobs": null
               }
             ],
-            "created": 42,
-            "id": "scripted-generation",
+            "created": "<frontend-time>",
+            "id": "<chatcmpl-frontend-id>",
             "model": "fixture-model",
-            "object": "chat.completion.chunk"
+            "object": "chat.completion.chunk",
+            "service_tier": "default"
           }
         }
       ],
@@ -957,8 +1038,10 @@
             "content": []
           },
           "message": {
+            "annotations": [],
             "content": "answer",
             "reasoning_content": "reason",
+            "refusal": null,
             "role": "assistant"
           }
         }
@@ -967,12 +1050,23 @@
       "id": "scripted-generation",
       "model": "fixture-model",
       "object": "chat.completion",
+      "service_tier": "default",
       "timings": {
         "decode_ms": 12.5
       },
       "usage": {
         "completion_tokens": 7,
+        "completion_tokens_details": {
+          "accepted_prediction_tokens": 0,
+          "audio_tokens": 0,
+          "reasoning_tokens": 0,
+          "rejected_prediction_tokens": 0
+        },
         "prompt_tokens": 21,
+        "prompt_tokens_details": {
+          "audio_tokens": 0,
+          "cached_tokens": 0
+        },
         "total_tokens": 28
       }
     },
@@ -1042,8 +1136,10 @@
             "content": []
           },
           "message": {
+            "annotations": [],
             "content": "answer",
             "reasoning_content": "reason",
+            "refusal": null,
             "role": "assistant"
           }
         }
@@ -1052,12 +1148,23 @@
       "id": "scripted-generation",
       "model": "fixture-model",
       "object": "chat.completion",
+      "service_tier": "default",
       "timings": {
         "decode_ms": 12.5
       },
       "usage": {
         "completion_tokens": 7,
+        "completion_tokens_details": {
+          "accepted_prediction_tokens": 0,
+          "audio_tokens": 0,
+          "reasoning_tokens": 0,
+          "rejected_prediction_tokens": 0
+        },
         "prompt_tokens": 21,
+        "prompt_tokens_details": {
+          "audio_tokens": 0,
+          "cached_tokens": 0
+        },
         "total_tokens": 28
       }
     },
@@ -1138,8 +1245,10 @@
             "content": []
           },
           "message": {
+            "annotations": [],
             "content": "answer",
             "reasoning_content": "reason",
+            "refusal": null,
             "role": "assistant"
           }
         }
@@ -1148,12 +1257,23 @@
       "id": "scripted-generation",
       "model": "fixture-model",
       "object": "chat.completion",
+      "service_tier": "default",
       "timings": {
         "decode_ms": 12.5
       },
       "usage": {
         "completion_tokens": 7,
+        "completion_tokens_details": {
+          "accepted_prediction_tokens": 0,
+          "audio_tokens": 0,
+          "reasoning_tokens": 0,
+          "rejected_prediction_tokens": 0
+        },
         "prompt_tokens": 21,
+        "prompt_tokens_details": {
+          "audio_tokens": 0,
+          "cached_tokens": 0
+        },
         "total_tokens": 28
       }
     },
@@ -1235,8 +1355,10 @@
             "content": []
           },
           "message": {
+            "annotations": [],
             "content": "answer",
             "reasoning_content": "reason",
+            "refusal": null,
             "role": "assistant"
           }
         }
@@ -1245,12 +1367,23 @@
       "id": "scripted-generation",
       "model": "fixture-model",
       "object": "chat.completion",
+      "service_tier": "default",
       "timings": {
         "decode_ms": 12.5
       },
       "usage": {
         "completion_tokens": 7,
+        "completion_tokens_details": {
+          "accepted_prediction_tokens": 0,
+          "audio_tokens": 0,
+          "reasoning_tokens": 0,
+          "rejected_prediction_tokens": 0
+        },
         "prompt_tokens": 21,
+        "prompt_tokens_details": {
+          "audio_tokens": 0,
+          "cached_tokens": 0
+        },
         "total_tokens": 28
       }
     },
@@ -1333,8 +1466,10 @@
             "content": []
           },
           "message": {
+            "annotations": [],
             "content": "answer",
             "reasoning_content": "reason",
+            "refusal": null,
             "role": "assistant"
           }
         }
@@ -1343,12 +1478,23 @@
       "id": "scripted-generation",
       "model": "fixture-model",
       "object": "chat.completion",
+      "service_tier": "default",
       "timings": {
         "decode_ms": 12.5
       },
       "usage": {
         "completion_tokens": 7,
+        "completion_tokens_details": {
+          "accepted_prediction_tokens": 0,
+          "audio_tokens": 0,
+          "reasoning_tokens": 0,
+          "rejected_prediction_tokens": 0
+        },
         "prompt_tokens": 21,
+        "prompt_tokens_details": {
+          "audio_tokens": 0,
+          "cached_tokens": 0
+        },
         "total_tokens": 28
       }
     },
@@ -1364,9 +1510,9 @@
     "backend": [],
     "body": {
       "error": {
-        "code": "invalid_value",
-        "message": "messages is required",
-        "param": null,
+        "code": "empty_array",
+        "message": "Invalid messages: empty array. Expected an array with minimum length 1, but got an empty array instead.",
+        "param": "messages",
         "type": "invalid_request_error"
       }
     },
@@ -1451,13 +1597,145 @@
     "status": 400
   },
   {
-    "backend": [],
+    "backend": [
+      {
+        "context": {
+          "cancelled": false,
+          "observe_usage": false,
+          "request_id": "11111111-2222-4333-8444-555555555555",
+          "trusted_session": true
+        },
+        "request": {
+          "frequency_penalty": null,
+          "logit_bias": null,
+          "logprobs": null,
+          "max_completion_tokens": null,
+          "max_tokens": null,
+          "mesh_internal_agent_session_id": "fixture-session",
+          "mesh_internal_agent_session_source": "x-agent-session",
+          "messages": [
+            {
+              "content": "hello",
+              "role": "user"
+            }
+          ],
+          "model": "fixture-model",
+          "n": 2,
+          "parallel_tool_calls": null,
+          "presence_penalty": null,
+          "prompt_cache_key": null,
+          "prompt_cache_retention": null,
+          "reasoning": null,
+          "reasoning_effort": null,
+          "response_format": null,
+          "seed": null,
+          "stop": null,
+          "stream": false,
+          "stream_options": null,
+          "temperature": null,
+          "tool_choice": null,
+          "tools": null,
+          "top_logprobs": null,
+          "top_p": null,
+          "user": null
+        }
+      },
+      {
+        "context": {
+          "cancelled": false,
+          "observe_usage": false,
+          "request_id": "11111111-2222-4333-8444-555555555555",
+          "trusted_session": true
+        },
+        "request": {
+          "frequency_penalty": null,
+          "logit_bias": null,
+          "logprobs": null,
+          "max_completion_tokens": null,
+          "max_tokens": null,
+          "mesh_internal_agent_session_id": "fixture-session",
+          "mesh_internal_agent_session_source": "x-agent-session",
+          "messages": [
+            {
+              "content": "hello",
+              "role": "user"
+            }
+          ],
+          "model": "fixture-model",
+          "n": 2,
+          "parallel_tool_calls": null,
+          "presence_penalty": null,
+          "prompt_cache_key": null,
+          "prompt_cache_retention": null,
+          "reasoning": null,
+          "reasoning_effort": null,
+          "response_format": null,
+          "seed": null,
+          "stop": null,
+          "stream": false,
+          "stream_options": null,
+          "temperature": null,
+          "tool_choice": null,
+          "tools": null,
+          "top_logprobs": null,
+          "top_p": null,
+          "user": null
+        }
+      }
+    ],
     "body": {
-      "error": {
-        "code": "unsupported_model_feature",
-        "message": "n > 1 is parsed but multiple choices are not yet implemented",
-        "param": null,
-        "type": "invalid_request_error"
+      "choices": [
+        {
+          "finish_reason": "stop",
+          "index": 0,
+          "logprobs": {
+            "content": []
+          },
+          "message": {
+            "annotations": [],
+            "content": "answer",
+            "reasoning_content": "reason",
+            "refusal": null,
+            "role": "assistant"
+          }
+        },
+        {
+          "finish_reason": "stop",
+          "index": 1,
+          "logprobs": {
+            "content": []
+          },
+          "message": {
+            "annotations": [],
+            "content": "answer",
+            "reasoning_content": "reason",
+            "refusal": null,
+            "role": "assistant"
+          }
+        }
+      ],
+      "created": 42,
+      "id": "scripted-generation",
+      "model": "fixture-model",
+      "object": "chat.completion",
+      "service_tier": "default",
+      "timings": {
+        "decode_ms": 12.5
+      },
+      "usage": {
+        "completion_tokens": 14,
+        "completion_tokens_details": {
+          "accepted_prediction_tokens": 0,
+          "audio_tokens": 0,
+          "reasoning_tokens": 0,
+          "rejected_prediction_tokens": 0
+        },
+        "prompt_tokens": 21,
+        "prompt_tokens_details": {
+          "audio_tokens": 0,
+          "cached_tokens": 0
+        },
+        "total_tokens": 35
       }
     },
     "headers": {
@@ -1466,7 +1744,7 @@
       "x-request-id": "11111111-2222-4333-8444-555555555555"
     },
     "name": "many-choices",
-    "status": 400
+    "status": 200
   },
   {
     "backend": [],
@@ -1484,6 +1762,24 @@
       "x-request-id": "11111111-2222-4333-8444-555555555555"
     },
     "name": "logprobs-without-flag",
+    "status": 400
+  },
+  {
+    "backend": [],
+    "body": {
+      "error": {
+        "code": "missing_required_parameter",
+        "message": "Missing required parameter: 'messages'.",
+        "param": "messages",
+        "type": "invalid_request_error"
+      }
+    },
+    "headers": {
+      "content-type": "application/json",
+      "x-capsule-client-nonce": "11111111-2222-4333-8444-555555555555",
+      "x-request-id": "11111111-2222-4333-8444-555555555555"
+    },
+    "name": "missing-messages",
     "status": 400
   },
   {
@@ -3045,9 +3341,6 @@
             "type": "response.completed"
           }
         }
-      ],
-      [
-        "data: [DONE]"
       ]
     ],
     "headers": {
@@ -3242,7 +3535,7 @@
     "backend": [],
     "body": {
       "error": {
-        "message": "invalid JSON request body: Failed to deserialize the JSON body into the target type: missing field `max_tokens` at line 1 column 72",
+        "message": "invalid request body: missing field `max_tokens`",
         "type": "invalid_request_error"
       },
       "type": "error"

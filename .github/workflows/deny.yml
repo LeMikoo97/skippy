@@ -1,0 +1,27 @@
+name: Dependency advisories
+
+on:
+  pull_request:
+    paths: ["**/Cargo.toml", "**/Cargo.lock", "deny.toml", ".github/workflows/deny.yml"]
+  push:
+    branches: [main]
+  schedule:
+    - cron: "17 5 * * *"
+
+permissions:
+  contents: read
+
+jobs:
+  deny:
+    name: Dependency advisories
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # Third-party actions aren't used elsewhere in this repo, so build the tool.
+      - run: cargo install cargo-deny --locked --version 0.22.3
+      - run: |
+          cargo deny check advisories
+          cargo deny --manifest-path skippy-api-rs/Cargo.toml --config deny.toml check advisories

@@ -220,6 +220,9 @@ def rocm_free(host):
 
 # The unified reserve, shared system memory for everything beside the weights.
 RESERVE_GIB = 16
+# macOS caps Metal's recommendedMaxWorkingSetSize below total system_gib, so JY's system_gib
+# selector needs OS headroom above weights + RESERVE_GIB to avoid 24/48 GiB Macs that fail admission.
+METAL_SELECTOR_HEADROOM_GIB = 12
 
 BACKENDS = {
     "metal": {
@@ -227,6 +230,7 @@ BACKENDS = {
         "selector": {"os": {"family": "macos"}, "accelerator": {"backend": "metal"}},
         "memory_key": "system_gib",
         "reserve_gib": RESERVE_GIB,
+        "selector_headroom_gib": METAL_SELECTOR_HEADROOM_GIB,
         "pin_required": False,
         "skippy_env": {"LLAMA_STAGE_BACKEND": "metal", "LLAMA_STAGE_LINK_MODE": "static"},
         "reference_cmake": ["-DGGML_METAL=ON"],

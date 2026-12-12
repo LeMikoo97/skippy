@@ -61,11 +61,28 @@ impl MultiModelServer {
         definitions: Vec<LocalModelDefinition>,
         http_policy: Option<Arc<dyn HttpExchangePolicy>>,
     ) -> Result<Self> {
+        Self::load_with_backends(definitions, Vec::new(), http_policy)
+    }
+
+    /// Load native models and compose them with other local task backends.
+    pub fn load_with_backends(
+        definitions: Vec<LocalModelDefinition>,
+        mut entries: Vec<(ModelObject, BackendLease)>,
+        http_policy: Option<Arc<dyn HttpExchangePolicy>>,
+    ) -> Result<Self> {
         let mut ids = std::collections::BTreeSet::new();
+        for (model, _) in &entries {
+            ModelId::new(&model.id)?;
+            ensure!(
+                ids.insert(model.id.clone()),
+                "duplicate served model ID {:?}",
+                model.id
+            );
+        }
         for definition in &definitions {
             ModelId::new(&definition.id)?;
             ensure!(
-                ids.insert(&definition.id),
+                ids.insert(definition.id.clone()),
                 "duplicate served model ID {:?}",
                 definition.id
             );
@@ -79,7 +96,7 @@ impl MultiModelServer {
             );
         }
 
-        let mut entries = Vec::with_capacity(definitions.len());
+        entries.reserve(definitions.len());
         for LocalModelDefinition { id, mut request } in definitions {
             request.openai.model_id = Some(id.clone());
             let served = request

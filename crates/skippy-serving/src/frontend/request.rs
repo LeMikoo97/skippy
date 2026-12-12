@@ -1110,13 +1110,10 @@ pub(super) fn chat_template_options(
             .is_none_or(Value::is_null),
         reasoning_format: Some(request_reasoning_format(request, defaults)?),
         enable_thinking: resolved_enable_thinking(reasoning.enable_thinking, defaults),
-        chat_template_kwargs: merged_chat_template_kwargs(
-            defaults,
-            &reasoning.chat_template_kwargs,
-        )?
-        .map(|kwargs| serialize_bounded_native_parser_json("chat_template_kwargs", &kwargs))
-        .transpose()
-        .map_err(|error| InferenceError::invalid_request(error.to_string()))?,
+        chat_template_kwargs: merged_chat_template_kwargs(defaults, &reasoning)?
+            .map(|kwargs| serialize_bounded_native_parser_json("chat_template_kwargs", &kwargs))
+            .transpose()
+            .map_err(|error| InferenceError::invalid_request(error.to_string()))?,
         chat_template: chat_template(request, defaults)?,
         use_jinja: optional_bool_extra(&request.extra, "jinja")?.unwrap_or(true),
         grammar,
@@ -1160,13 +1157,10 @@ pub(crate) fn thinking_probe_options(
         add_assistant: true,
         enable_thinking: resolved_enable_thinking(normalized.enable_thinking, defaults),
         reasoning_format: Some(chat_reasoning_format(defaults.reasoning_format)),
-        chat_template_kwargs: merged_chat_template_kwargs(
-            defaults,
-            &normalized.chat_template_kwargs,
-        )?
-        .map(|kwargs| serialize_bounded_native_parser_json("chat_template_kwargs", &kwargs))
-        .transpose()
-        .map_err(|error| InferenceError::invalid_request(error.to_string()))?,
+        chat_template_kwargs: merged_chat_template_kwargs(defaults, &normalized)?
+            .map(|kwargs| serialize_bounded_native_parser_json("chat_template_kwargs", &kwargs))
+            .transpose()
+            .map_err(|error| InferenceError::invalid_request(error.to_string()))?,
         tools_json: None,
         tool_choice_json: None,
         parallel_tool_calls: true,
@@ -1180,7 +1174,7 @@ pub(crate) fn thinking_probe_options(
 
 fn merged_chat_template_kwargs(
     defaults: &EmbeddedOpenAiRequestDefaults,
-    request: &std::collections::BTreeMap<String, Value>,
+    reasoning: &skippy_inference_api::ReasoningTemplateOptions,
 ) -> InferenceResult<Option<std::collections::BTreeMap<String, Value>>> {
     let mut merged = defaults
         .chat_template_kwargs
@@ -1217,7 +1211,14 @@ fn merged_chat_template_kwargs(
             EmbeddedReasoningBudget::Auto | EmbeddedReasoningBudget::Unrestricted => {}
         }
     }
-    merged.extend(request.clone());
+    merged.extend(reasoning.chat_template_kwargs.clone());
+    if let Some(enabled) = reasoning.enable_thinking {
+        for alias in skippy_inference_api::THINKING_BOOLEAN_ALIASES {
+            if let Some(value) = merged.get_mut(*alias) {
+                *value = Value::Bool(enabled);
+            }
+        }
+    }
     Ok((!merged.is_empty()).then_some(merged))
 }
 
@@ -1250,6 +1251,21 @@ fn request_reasoning_budget(
     if normalized.enable_thinking == Some(false) {
         return Ok(Some(ReasoningBudget::Explicit(0)));
     }
+    if let Some(max_tokens) = request
+        .reasoning
+        .as_ref()
+        .and_then(|reasoning| reasoning.max_tokens)
+    {
+        return Ok(Some(ReasoningBudget::Explicit(max_tokens)));
+    }
+    if let Some(effort) = request.reasoning_effort.or_else(|| {
+        request
+            .reasoning
+            .as_ref()
+            .and_then(|reasoning| reasoning.effort)
+    }) {
+        return Ok(Some(reasoning_effort_budget(effort)));
+    }
     for field in [
         "reasoning_budget_tokens",
         "thinking_budget_tokens",
@@ -1266,20 +1282,7 @@ fn request_reasoning_budget(
             };
         }
     }
-    if let Some(max_tokens) = request
-        .reasoning
-        .as_ref()
-        .and_then(|reasoning| reasoning.max_tokens)
-    {
-        return Ok(Some(ReasoningBudget::Explicit(max_tokens)));
-    }
-    let effort = request.reasoning_effort.or_else(|| {
-        request
-            .reasoning
-            .as_ref()
-            .and_then(|reasoning| reasoning.effort)
-    });
-    Ok(effort.map(reasoning_effort_budget))
+    Ok(None)
 }
 
 fn reasoning_effort_budget(effort: skippy_inference_api::ReasoningEffort) -> ReasoningBudget {

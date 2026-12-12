@@ -250,4 +250,7 @@ pub use skippy_serving::readiness;
 
 pub mod managed;
 pub mod multi_model;
+#[cfg(feature = "onnx")]
+pub mod onnx;
+pub use skippy_serving::{SpeechRecognitionBackend, SpeechTranscriber};
 pub mod residency;

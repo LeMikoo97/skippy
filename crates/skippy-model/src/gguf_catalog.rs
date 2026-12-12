@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
 use std::io::{BufReader, Read, Seek};
 use std::path::Path;
@@ -48,12 +48,12 @@ pub struct GgufTensor {
 }
 
 pub fn read_gguf_catalog(path: impl AsRef<Path>) -> Result<GgufCatalog> {
-    read_gguf_catalog_with_mode(path.as_ref(), true, true)
+    read_gguf_catalog_with_mode(path.as_ref(), true, true).map(catalog_only)
 }
 
 /// Read a descriptor-only GGUF whose tensor payloads intentionally start at EOF.
 pub fn read_gguf_metadata_catalog(path: impl AsRef<Path>) -> Result<GgufCatalog> {
-    read_gguf_catalog_with_mode(path.as_ref(), false, true)
+    read_gguf_catalog_with_mode(path.as_ref(), false, true).map(catalog_only)
 }
 
 /// Read the tensor directory while skipping unrelated metadata values.
@@ -63,14 +63,28 @@ pub fn read_gguf_metadata_catalog(path: impl AsRef<Path>) -> Result<GgufCatalog>
 /// descriptors, so this path accepts those files without weakening full catalog
 /// parsing for manifest callers.
 pub fn read_gguf_tensor_catalog(path: impl AsRef<Path>) -> Result<GgufCatalog> {
+    read_gguf_catalog_with_mode(path.as_ref(), true, false).map(catalog_only)
+}
+
+/// Read like [`read_gguf_tensor_catalog`], and also return every metadata key name.
+///
+/// For a caller that only needs to know which keys a file carries, such as a
+/// reader deciding whether its own keys are present before it decodes any value.
+pub fn read_gguf_tensor_catalog_keys(
+    path: impl AsRef<Path>,
+) -> Result<(GgufCatalog, BTreeSet<String>)> {
     read_gguf_catalog_with_mode(path.as_ref(), true, false)
+}
+
+fn catalog_only((catalog, _keys): (GgufCatalog, BTreeSet<String>)) -> GgufCatalog {
+    catalog
 }
 
 fn read_gguf_catalog_with_mode(
     path: &Path,
     require_tensor_payloads: bool,
     collect_metadata: bool,
-) -> Result<GgufCatalog> {
+) -> Result<(GgufCatalog, BTreeSet<String>)> {
     let file = File::open(path).with_context(|| format!("open GGUF catalog {}", path.display()))?;
     let artifact_bytes = file
         .metadata()
@@ -181,14 +195,17 @@ fn read_gguf_catalog_with_mode(
         }
     }
 
-    Ok(GgufCatalog {
-        version,
-        artifact_bytes,
-        alignment,
-        data_start,
-        metadata,
-        tensors,
-    })
+    Ok((
+        GgufCatalog {
+            version,
+            artifact_bytes,
+            alignment,
+            data_start,
+            metadata,
+            tensors,
+        },
+        metadata_keys,
+    ))
 }
 
 struct CatalogReader {
@@ -553,6 +570,33 @@ mod tests {
         assert!(read_gguf_catalog(&path).is_err());
 
         fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn tensor_catalog_keys_reports_every_metadata_name() {
+        let path = temp_path("tensor-catalog-keys");
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(GGUF_MAGIC);
+        bytes.extend_from_slice(&3_u32.to_le_bytes());
+        bytes.extend_from_slice(&0_u64.to_le_bytes());
+        bytes.extend_from_slice(&2_u64.to_le_bytes());
+        write_string(&mut bytes, GGUF_GENERAL_ALIGNMENT);
+        bytes.extend_from_slice(&GGUF_TYPE_UINT32.to_le_bytes());
+        bytes.extend_from_slice(&32_u32.to_le_bytes());
+        write_string(&mut bytes, "model.gate_lower_bound");
+        bytes.extend_from_slice(&GGUF_TYPE_FLOAT32.to_le_bytes());
+        bytes.extend_from_slice(&f32::NEG_INFINITY.to_le_bytes());
+        fs::write(&path, &bytes).unwrap();
+
+        let (catalog, keys) = read_gguf_tensor_catalog_keys(&path).unwrap();
+        fs::remove_file(path).unwrap();
+        assert_eq!(keys.len(), 2);
+        assert!(keys.contains("model.gate_lower_bound"));
+        assert_eq!(
+            catalog.metadata.len(),
+            1,
+            "values other than alignment are skipped"
+        );
     }
 
     #[test]

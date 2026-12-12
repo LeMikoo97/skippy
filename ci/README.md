@@ -768,8 +768,9 @@ gate against the candidate's plan. Full CI and release validation use the
 workflow and roster from the same protected revision.
 
 1. Each platform's CPU job builds and verifies its CLI once using
-   `just ci-host`. Inference PR jobs build their two CLIs locally because they
-   do not run the CPU package jobs.
+   `just ci-host`. The build places ONNX Runtime's downloaded binaries under
+   `RUNNER_TEMP` on Actions, on the same runner volume as the build. Inference
+   PR jobs build their two CLIs locally because they do not run the CPU package jobs.
 2. Each selected job calls `just ci-runtime` to retain the source-bound
    runtime directory and file receipt. `just ci-package` combines it with the
    shared CLI and compresses the final product. Smoke runs against the extracted
@@ -802,6 +803,16 @@ GitHub Actions. For a rehearsal, run `just release vX.Y.Z true`. The canary stag
 temporary candidate and runs the full package, device, inference and docs
 matrix. It leaves `main`, version tags, GitHub releases and deployed docs
 untouched.
+
+Stable releases draft with GitHub-generated notes against the newest stable tag
+(`release_notes_base`, selected in admission) and the **release_notes** job
+regroups the flat `## What's Changed` list into Keep a Changelog sections after
+publication. Its gates never change the set of referenced pull requests or the
+` by @<author>` credit. Pull request titles must satisfy Conventional Commits
+because the repository squash-merges and the title becomes the commit subject
+the classifier reads: the `Check commit convention` job in CI enforces the
+title, `just check-commits` validates a local range, and `just hooks-install`
+enables the local hook. See `.agents/skills/release-notes/SKILL.md`.
 
 The workflow creates one version commit from the dispatched main SHA. The
 commit updates workspace crate versions, internal path dependency pins and

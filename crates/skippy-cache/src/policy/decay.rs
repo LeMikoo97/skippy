@@ -1,4 +1,4 @@
-//! Exponential decay of reuse statistics (#1650 first slice).
+//! Exponential decay of reuse statistics.
 
 /// Decay tunables. `factor` is the per-observation retention weight applied to
 /// past history: 0.9 keeps 90% of each entry's accumulated ratio weight per

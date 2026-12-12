@@ -37,15 +37,16 @@ def _endpoint(host, port):
     return f"[{address}]:{port}" if address.version == 6 else f"{address}:{port}"
 
 
-def prepare_split_plan(binary, model, coordinate, context, plan_dir, worker):
+def prepare_split_plan(binary, model, coordinate, context, plan_dir, worker, lanes=1):
     """Run `skippy plan-split` for the reserved pair and verify its admission manifest."""
     leader, follower = split_peers()
     shutil.rmtree(plan_dir, ignore_errors=True)
-    plan_dir.mkdir(parents=True, exist_ok=True)
+    plan_dir.parent.mkdir(parents=True, exist_ok=True)
     command([
         str(binary), "plan-split", "--model-path", str(model), "--model-id", coordinate,
         "--worker", _endpoint(leader["host"], 9400), "--worker", _endpoint(follower["host"], 9401),
-        "--ctx-size", str(context), "--n-gpu-layers", "999", "--output-dir", str(plan_dir),
+        "--ctx-size", str(context), "--lanes", str(lanes), "--n-gpu-layers", "999",
+        "--output-dir", str(plan_dir),
     ], timeout=900)
     admissions_sha256 = split_admissions_digest(read_json(plan_dir / "admissions.json"))
     return plan_dir / ("stage-1.json" if worker else "stage-0.json"), admissions_sha256
@@ -88,7 +89,7 @@ def measure_split(built, help_text, model, inputs, key, index, server, shape, ou
             with PeerControl.from_environment(harness_sha, key, step_id) as peer:
                 peer.phase = "preparing"
                 stage_path, admissions_sha256 = prepare_split_plan(
-                    built["binary"], model, coordinate, context, plan_dir, worker)
+                    built["binary"], model, coordinate, context, plan_dir, worker, lanes=server["lanes"])
                 args, applied, missing = split_server_args(
                     built, help_text, stage_path, server, worker=worker, kv_cache_dir=kv_cache_dir)
                 overrides = None
@@ -104,6 +105,9 @@ def measure_split(built, help_text, model, inputs, key, index, server, shape, ou
                         try:
                             peer.worker_ready(process, read_json(stage_path))
                             peer.await_peer("complete", process, seconds=18000)
+                            if getattr(peer, "peer_phase", None) == "aborted":
+                                peer.acknowledge()
+                                return samples
                             offload(log, prefixes)
                             peer.acknowledge()
                             peer.save(output)
@@ -137,11 +141,14 @@ def measure_split(built, help_text, model, inputs, key, index, server, shape, ou
                     except Exception as error:
                         segment_error = error
                     finally:
-                        # Release the worker cleanly on a diagnostic trace failure so it never hangs.
-                        if segment_error is None or (index is None and process.poll() is None):
+                        # Release the worker cleanly on a diagnostic trace failure even if the leader exited.
+                        if segment_error is None or index is None:
                             try:
-                                peer.complete(process)
-                                peer.save(output)
+                                if segment_error is None:
+                                    peer.complete(process)
+                                    peer.save(output)
+                                else:
+                                    peer.complete(None, phase="aborted")
                             except Exception:
                                 if segment_error is None:
                                     stop(process)

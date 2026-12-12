@@ -13,8 +13,21 @@ from .ci_process import command
 from .inference_checks import verify_corpus
 from .inference_inputs import downloaded_path, safe_relative
 
+ROOT = Path(__file__).resolve().parents[2]
+AIPERF_IN = ROOT / "ci/aiperf-requirements.in"
+
+
+def _pinned_aiperf_version():
+    for line in AIPERF_IN.read_text(encoding="utf-8").splitlines():
+        match = re.fullmatch(r"aiperf==([0-9]+(?:\.[0-9]+)*)", line.strip())
+        if match:
+            return match.group(1)
+    raise ValueError(f"missing pinned aiperf==<version> in {AIPERF_IN}")
+
+
+AIPERF_VERSION = _pinned_aiperf_version()
 AIPERF = ["uv", "tool", "run", "--python", "3.12", "--constraints", "ci/aiperf-requirements.lock",
-          "--from", "aiperf==0.13.0", "aiperf", "profile"]
+          "--from", f"aiperf=={AIPERF_VERSION}", "aiperf", "profile"]
 # A conversation point replays recorded conversations, each turn sent with the turns before it,
 # instead of generated prompts. `bound` is what ends it: AgentX paces its turns from the traces'
 # own gaps, so it runs for a time; ShareGPT sends each turn once the last is answered, so it runs
@@ -277,7 +290,7 @@ def run_point(endpoint, point, coordinate, tokenizer_path, warmup, directory: Pa
     # cut-short per-request exports.
     if "requests" in point:
         verify_fixed_count_coverage(directory, point)
-    # AIPerf 0.13.0 writes the summary at the artifact root and each phase under
+    # AIPerf writes the summary at the artifact root and each phase under
     # phases/, so a recursive search sees three exports; the summary is the file
     # this point's numbers come from.
     export = directory / "profile_export_aiperf.json"

@@ -1,4 +1,4 @@
-//! The benefit-per-exclusive-byte score (#1650 first slice).
+//! The benefit-per-exclusive-byte score.
 
 use crate::policy::{CostSample, EntryKey, PolicyConfig, PolicyEntry, SharedSegmentLedger};
 

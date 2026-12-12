@@ -20,7 +20,12 @@ from lib.release_version import bump, parse_tag
 
 
 SCRIPTS = Path(__file__).resolve().parents[1]
+REPO_ROOT = SCRIPTS.parent
 TAG = "v0.81.0-rc.1"
+# cargo promotes nested path dependencies of members to implicit members in every
+# dependency kind; only non-dev dependencies join a published crate's own graph.
+DEPENDENCY_GROUPS = ("dependencies", "build-dependencies", "dev-dependencies")
+PUBLISHED_DEPENDENCY_GROUPS = ("dependencies", "build-dependencies")
 
 
 def release_script(name="ci-release"):
@@ -78,6 +83,79 @@ class CrateReleaseContract(unittest.TestCase):
         with patch.object(self.release.time, "time", return_value=1795607991):
             self.assertEqual(self.release.retry_delay(log), 10)
         self.assertIsNone(self.release.retry_delay("401 Unauthorized"))
+
+
+class WorkspacePublishContract(unittest.TestCase):
+    """The crates.io release plan needs every workspace crate to state its publish intent."""
+
+    def setUp(self):
+        self.root = self.manifest(REPO_ROOT)
+        self.version = self.root["workspace"]["package"]["version"]
+
+    @staticmethod
+    def manifest(directory):
+        return tomllib.loads((directory / "Cargo.toml").read_text())
+
+    def dependencies(self, manifest, groups):
+        for scope in (manifest, *manifest.get("target", {}).values()):
+            for group in groups:
+                yield from scope.get(group, {}).items()
+
+    def nested_members(self, directory):
+        """Path dependencies inside the repository are implicit cargo workspace members."""
+        for _, dependency in self.dependencies(self.manifest(directory), DEPENDENCY_GROUPS):
+            if not isinstance(dependency, dict) or "path" not in dependency:
+                continue
+            target = (directory / dependency["path"]).resolve()
+            if REPO_ROOT in target.parents and (target / "Cargo.toml").is_file():
+                yield target
+
+    def members(self):
+        workspace = self.root["workspace"]
+        excluded = {path.resolve() for pattern in workspace.get("exclude", [])
+                    for path in REPO_ROOT.glob(pattern)}
+        members = {path.resolve() for pattern in workspace["members"]
+                   for path in REPO_ROOT.glob(pattern) if (path / "Cargo.toml").is_file()} - excluded
+        while True:
+            implicit = {target for member in members for target in self.nested_members(member)}
+            implicit -= members | excluded
+            if not implicit:
+                return members
+            members |= implicit
+
+    def requirement(self, key, dependency):
+        if "version" in dependency:
+            return dependency["version"]
+        inherited = self.root["workspace"].get("dependencies", {}).get(key, {})
+        if dependency.get("workspace") and isinstance(inherited, dict):
+            return inherited.get("version")
+        return None
+
+    def test_every_workspace_crate_selects_crates_io_or_disables_publishing(self):
+        for member in sorted(self.members()):
+            publish = self.manifest(member)["package"].get("publish")
+            self.assertTrue(publish is False or publish == ["crates-io"],
+                            f"{member / 'Cargo.toml'} must set publish = [\"crates-io\"] or publish = false")
+
+    def test_publishable_crates_depend_on_publishable_release_versions(self):
+        members = self.members()
+        for member in sorted(members):
+            manifest = self.manifest(member)
+            if manifest["package"].get("publish") != ["crates-io"]:
+                continue
+            for key, dependency in self.dependencies(manifest, PUBLISHED_DEPENDENCY_GROUPS):
+                if not isinstance(dependency, dict) or "path" not in dependency:
+                    continue
+                target = (member / dependency["path"]).resolve()
+                publishes = (target in members
+                             and self.manifest(target)["package"].get("publish") == ["crates-io"])
+                # cargo normalizes a bare workspace version to the caret requirement.
+                versions = {self.version, f"^{self.version}", f"={self.version}"}
+                self.assertTrue(
+                    publishes and self.requirement(key, dependency) in versions,
+                    f"{member / 'Cargo.toml'} needs a publishable, release-versioned {key} "
+                    f"at {dependency['path']}",
+                )
 
 
 class WindowsRuntimeArtifactContract(unittest.TestCase):

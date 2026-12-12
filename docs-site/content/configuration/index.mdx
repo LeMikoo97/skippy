@@ -85,7 +85,7 @@ stops and Skippy releases any models already opened. From a second terminal,
 list the served IDs and send a chat request to each model.
 
 ```sh
-curl -fsS http://127.0.0.1:9337/v1/models
+curl -fsS http://127.0.0.1:9337/skippy/v1/models
 
 for model in small large; do
   curl -fsS http://127.0.0.1:9337/v1/chat/completions \

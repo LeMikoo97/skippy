@@ -9,7 +9,7 @@ from pathlib import Path
 from .ci_artifacts import digest, read_json
 from .inference_inputs import fixture
 from .performance_backends import BACKENDS
-from .performance_load import DATASETS, dataset, request_rate
+from .performance_load import AIPERF_VERSION, DATASETS, dataset, request_rate
 
 ROOT = Path(__file__).resolve().parents[2]
 SCENARIO = ROOT / "ci/inference-performance.json"
@@ -422,7 +422,7 @@ def _campaign_runtime_and_harness(harness, arm_list, keys, rounds, shape, trace,
         "command": job_command(job_steps(arm_list, keys, rounds, shape["servers"], trace, backend)),
     }
     harness_spec = {
-        "name": "custom", "version": "aiperf-0.13.0", "trace": request_trace,
+        "name": "custom", "version": f"aiperf-{AIPERF_VERSION}", "trace": request_trace,
         "seed": 42, "warmup_requests": shape["warmup_requests"],
         "concurrency": sorted({point["concurrency"] for point in points}),
         **{name: value for name, value in bounds.items() if value},
@@ -440,8 +440,12 @@ def job_spec(harness, arm_list, keys, rounds, node, label, *, trace=False, backe
     largest = max(sum(file["size"] for file in fixture(key)["files"]) for key in keys)
     if entry["selector"]:
         selector = {key: value for key, value in entry["selector"].items() if key != "memory"}
-        selector["memory"] = {entry["memory_key"]: {"min": math.ceil(largest / 1024**3) + entry["reserve_gib"]},
-                              **entry["selector"].get("memory", {})}
+        selector["memory"] = {
+            entry["memory_key"]: {
+                "min": math.ceil(largest / 1024**3) + entry["reserve_gib"] + entry.get("selector_headroom_gib", 0),
+            },
+            **entry["selector"].get("memory", {}),
+        }
         target = {"executor": "lab", "num_nodes": 1, "selector": selector}
     else:
         # An entry with no selector targets its pinned node bare: the selector's

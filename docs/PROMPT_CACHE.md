@@ -180,3 +180,58 @@ Use uninterrupted continuations as the correctness reference for restored and
 forked state, and compare cache reuse and timings against vanilla llama on the
 same model, prompt tokens, output limits, and concurrency. Report actual native
 and Rust binary provenance with the results.
+
+## Restored output and batch shape
+
+A restored request continues from the state that the run which filled the
+cache left at that token. A resident restore shares the attention cells and
+copies the recurrent checkpoint, so it recomputes and converts nothing. Its
+next logits equal those of an uninterrupted continuation that runs the same
+batches. They do not equal a fresh full prefill of the same prompt, and that
+gap is not a restore defect.
+
+`skippy-recurrent-retention` is the state-exactness check. A resident restore
+must match an uninterrupted continuation within an absolute logit tolerance
+of `1e-6` across the whole vocabulary, and so must an import that lands the
+state in the same cells. On Inkling 2 Mini (200058 tokens) both differences
+are zero on CPU and Metal. State that lands in another placement is judged
+against recomputing the same tokens there, because the two are equal:
+importing a checkpoint into an empty context gives the same logits as
+prefilling the same tokens into an equally empty context, and overwriting
+every attention cell a session does not own with a large finite value
+changes none of its logits.
+
+The gap comes from batching. A cache-off request prefills the whole prompt
+as one request. On a cache-on server the same conversation arrived as
+several requests, and each prefilled only its suffix from restored state.
+Other microbatch row counts and other cached-cell spans round the same
+arithmetic differently. On Inkling 2 Mini, recomputing a prefix in a
+context that holds the state elsewhere moved logits by up to 1.24 on CPU
+and 1.3e-3 on Metal over 32 steps.
+
+The model turns that into token changes because many greedy steps sit
+between `<|content_thinking|>` and `<|content_text|>` with a small logprob
+margin. Through `skippy serve` on Apple M5 Max with Metal, greedy, 48
+generated tokens per request:
+
+- Cache off, only `--microbatch-size` changed: 4 to 5 of 15 prompts of 810
+  to 842 tokens produced different tokens at sizes 32, 64, 128 and 256
+  against the default 512. None differed at 1024 or 2048.
+- Default settings: a restored request differed from the same prompt
+  computed in full for 32 of 96 branch prompts. Computing those prompts in
+  full at microbatch 256 instead of 512 differed for 25, and 19 of the 25
+  were among the 32.
+- Up to the first differing token, the chosen token's logprob moved by a
+  median of 0.49 nats (maximum 1.74) for restored against full, and 0.52
+  (maximum 1.68) for the microbatch change alone.
+- One cold prompt on three fresh servers with the cache off and three with
+  it on produced identical tokens every time, so the differences are
+  systematic, not run-to-run noise.
+
+Judge cache-on against cache-off output on this family over many prompts and
+by logprob margin, not by token equality. A token flip alone is not a
+restore failure. A restore that changes an uninterrupted continuation fails
+`skippy-recurrent-retention`, which CTest runs on synthetic gemma, qwen35
+and `inkling2` fixtures. The fixture generator cannot yet write a runnable
+`inkling2_loop` model, the architecture of Inkling 2 Mini, so that geometry
+is checked by running the harness on the real GGUF.

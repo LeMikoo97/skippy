@@ -9,7 +9,7 @@ description: Generated reference for the capability-oriented Skippy C ABI.
 
 This reference is generated from the patched llama.cpp public headers. It documents the native C ABI used by Skippy's Rust FFI layer and staged runtime. The ABI is experimental and versioned for lockstep native/Rust builds.
 
-Current generated surface: **22 headers** and **161 exported functions**.
+Current generated surface: **22 headers** and **163 exported functions**.
 
 ## Quick navigation
 
@@ -274,10 +274,12 @@ Current generated surface: **22 headers** and **161 exported functions**.
       </div>
     </section>
     <section class="skippy-api-index__group">
-      <a class="skippy-api-index__group-title" href="#skippy-header-workloads-h"><code>workloads.h</code><span>4 functions</span></a>
+      <a class="skippy-api-index__group-title" href="#skippy-header-workloads-h"><code>workloads.h</code><span>6 functions</span></a>
       <div class="skippy-api-index__functions">
         <a href="#skippy-fn-skippy-model-workload-info-v1"><code>skippy_model_workload_info_v1</code></a>
         <a href="#skippy-fn-skippy-session-embed"><code>skippy_session_embed</code></a>
+        <a href="#skippy-fn-skippy-session-embed-batch-capacity"><code>skippy_session_embed_batch_capacity</code></a>
+        <a href="#skippy-fn-skippy-session-embed-batch"><code>skippy_session_embed_batch</code></a>
         <a href="#skippy-fn-skippy-session-rerank"><code>skippy_session_rerank</code></a>
         <a href="#skippy-fn-skippy-session-encode-prompt"><code>skippy_session_encode_prompt</code></a>
       </div>
@@ -2622,6 +2624,37 @@ LLAMA_API enum skippy_status skippy_session_embed(
         struct skippy_error ** out_error);
 ```
 
+<a id="skippy-fn-skippy-session-embed-batch-capacity"></a>
+#### `skippy_session_embed_batch_capacity`
+
+Reports how many inputs one packed embedding decode accepts. A caller splits a request into calls that satisfy both limits. max_inputs is the number of sequence IDs a lane may pack into one decode; max_tokens is the largest token sum across those inputs.
+
+```cpp
+LLAMA_API enum skippy_status skippy_session_embed_batch_capacity(
+        struct skippy_session * session,
+        size_t * out_max_inputs,
+        size_t * out_max_tokens,
+        struct skippy_error ** out_error);
+```
+
+<a id="skippy-fn-skippy-session-embed-batch"></a>
+#### `skippy_session_embed_batch`
+
+Computes one normalized embedding per tokenized input in one decode. token_ids holds the concatenated inputs and token_counts holds their lengths, both in input order. Each input gets its own sequence ID and starts at position zero, so no input sees another input's tokens. The context is cleared before the decode and holds no state afterwards. On success out_vectors equals input_count, and output holds input_count contiguous rows of out_dimensions floats in input order. The call must satisfy skippy_session_embed_batch_capacity.
+
+```cpp
+LLAMA_API enum skippy_status skippy_session_embed_batch(
+        struct skippy_session * session,
+        const llama_token * token_ids,
+        const size_t * token_counts,
+        size_t input_count,
+        float * output,
+        size_t output_capacity,
+        size_t * out_dimensions,
+        size_t * out_vectors,
+        struct skippy_error ** out_error);
+```
+
 <a id="skippy-fn-skippy-session-rerank"></a>
 #### `skippy_session_rerank`
 
@@ -2661,7 +2694,7 @@ The headers also define the following enums, structs, opaque handles, and ABI co
 - `activation.h`: `skippy_activation_part_desc`, `skippy_activation_boundary_desc`, `skippy_activation_desc`, `SKIPPY_ACTIVATION_FRAME_VERSION = 2`, `SKIPPY_ACTIVATION_BOUNDARY_DESC_VERSION = 2`, `SKIPPY_ACTIVATION_IDENTITY_BYTES = 32`, `SKIPPY_ACTIVATION_MAX_DIMS = 4`, `SKIPPY_ACTIVATION_MAX_PARTS = 16`, `SKIPPY_ACTIVATION_PART_OPTIONAL = (UINT32_C(1) << 0)`
 - `asr.h`: `skippy_asr_model`, `skippy_asr_result`, `skippy_asr_info_v1`, `skippy_asr_transcribe_params_v1`, `skippy_asr_segment_v1`, `SKIPPY_ASR_INFO_V1_ABI_VERSION = 1`, `SKIPPY_ASR_TRANSCRIBE_PARAMS_V1_ABI_VERSION = 1`, `SKIPPY_ASR_SEGMENT_V1_ABI_VERSION = 1`, `SKIPPY_ASR_SAMPLE_RATE = 16000`, `SKIPPY_ASR_MAX_SAMPLES = (SKIPPY_ASR_SAMPLE_RATE * 60 * 30)`
 - `clef.h`: `skippy_clef_model`, `skippy_clef_order`, `skippy_clef_info_v1`, `SKIPPY_CLEF_INFO_V1_ABI_VERSION = 1`
-- `common.h`: `skippy_feature`, `skippy_status`, `skippy_error`, `skippy_abi_version`, `SKIPPY_ABI_VERSION_MAJOR = 0`, `SKIPPY_ABI_VERSION_MINOR = 1`, `SKIPPY_ABI_VERSION_PATCH = 92`, `SKIPPY_FEATURE_RUNTIME_EVENT_REPORTER = ((uint64_t)1 << 31)`, `SKIPPY_FEATURE_MODEL_LOAD_EVENTS_V2 = ((uint64_t)1 << 32)`, `SKIPPY_FEATURE_KV_EVENTS = ((uint64_t)1 << 33)`, `SKIPPY_FEATURE_DEVICE_EVENTS = ((uint64_t)1 << 34)`, `SKIPPY_FEATURE_DIAGNOSTIC_EVENTS = ((uint64_t)1 << 35)`, `SKIPPY_FEATURE_NATIVE_TRACING = (UINT64_C(1) << 43)`, `SKIPPY_FEATURE_UNLOAD_EVENTS = ((uint64_t)1 << 36)`, `SKIPPY_FEATURE_NON_CHAT_WORKLOADS = ((uint64_t)1 << 37)`, `SKIPPY_FEATURE_SYSTEM_ONE = ((uint64_t)1 << 38)`, `SKIPPY_FEATURE_CACHEGEN_KV_PAGE = (UINT64_C(1) << 39)`, `SKIPPY_FEATURE_LAYA_DECISIONS = (UINT64_C(1) << 40)`, `SKIPPY_FEATURE_SPEECH_RECOGNITION = (UINT64_C(1) << 41)`, `SKIPPY_FEATURE_CLEF_DECISIONS = (UINT64_C(1) << 42)`
+- `common.h`: `skippy_feature`, `skippy_status`, `skippy_error`, `skippy_abi_version`, `SKIPPY_ABI_VERSION_MAJOR = 0`, `SKIPPY_ABI_VERSION_MINOR = 2`, `SKIPPY_ABI_VERSION_PATCH = 0`, `SKIPPY_FEATURE_RUNTIME_EVENT_REPORTER = ((uint64_t)1 << 31)`, `SKIPPY_FEATURE_MODEL_LOAD_EVENTS_V2 = ((uint64_t)1 << 32)`, `SKIPPY_FEATURE_KV_EVENTS = ((uint64_t)1 << 33)`, `SKIPPY_FEATURE_DEVICE_EVENTS = ((uint64_t)1 << 34)`, `SKIPPY_FEATURE_DIAGNOSTIC_EVENTS = ((uint64_t)1 << 35)`, `SKIPPY_FEATURE_NATIVE_TRACING = (UINT64_C(1) << 43)`, `SKIPPY_FEATURE_UNLOAD_EVENTS = ((uint64_t)1 << 36)`, `SKIPPY_FEATURE_NON_CHAT_WORKLOADS = ((uint64_t)1 << 37)`, `SKIPPY_FEATURE_SYSTEM_ONE = ((uint64_t)1 << 38)`, `SKIPPY_FEATURE_CACHEGEN_KV_PAGE = (UINT64_C(1) << 39)`, `SKIPPY_FEATURE_LAYA_DECISIONS = (UINT64_C(1) << 40)`, `SKIPPY_FEATURE_SPEECH_RECOGNITION = (UINT64_C(1) << 41)`, `SKIPPY_FEATURE_CLEF_DECISIONS = (UINT64_C(1) << 42)`
 - `devices.h`: `skippy_backend_device_type`, `skippy_backend_device_cap`, `skippy_backend_device`
 - `events.h`: `skippy_runtime_event_v1`, `skippy_runtime_event_reporter_v1`, `SKIPPY_RUNTIME_EVENT_V1_ABI_VERSION = 1`
 - `execution.h`: `skippy_token_score_request`, `skippy_iteration_request`

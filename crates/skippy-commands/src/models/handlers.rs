@@ -35,6 +35,7 @@ use super::formatters::{
 
 pub async fn run_model_search(
     query: &[String],
+    filter: SearchArtifactFilter,
     catalog_only: bool,
     limit: usize,
     sort: ModelSearchSort,
@@ -42,7 +43,6 @@ pub async fn run_model_search(
 ) -> Result<()> {
     let formatter = search_formatter(json_output);
     let query = query.join(" ");
-    let filter = SearchArtifactFilter::Gguf;
     let search_sort = map_search_sort(sort);
 
     if catalog_only {
@@ -269,12 +269,13 @@ pub async fn run_model_show(model_ref: &str, json_output: bool) -> Result<()> {
             detail_started.elapsed().as_secs_f32()
         )?;
     }
-    let is_gguf = model_kind_code(details.kind) == "gguf";
-    let variants = if is_gguf {
+    let kind = model_kind_code(details.kind);
+    let variants = if matches!(kind, "gguf" | "onnx") {
+        let kind = kind.to_ascii_uppercase();
         let variants_started = Instant::now();
         if interactive {
             let mut err = crate::models::output::console_err();
-            writeln!(err, "🔎 Fetching GGUF variants from Hugging Face...")?;
+            writeln!(err, "🔎 Resolving {kind} variants...")?;
         }
         let variants_progress = DeterminateProgressLine::new("🔎");
         let variants = show_model_variants_with_progress(&details.exact_ref, |progress| {
@@ -304,7 +305,7 @@ pub async fn run_model_show(model_ref: &str, json_output: bool) -> Result<()> {
                 let mut err = crate::models::output::console_err();
                 writeln!(
                     err,
-                    "✅ Fetched {} GGUF variants ({:.1}s)",
+                    "✅ Found {} {kind} variants ({:.1}s)",
                     variants.len(),
                     variants_started.elapsed().as_secs_f32()
                 )?;
@@ -313,7 +314,7 @@ pub async fn run_model_show(model_ref: &str, json_output: bool) -> Result<()> {
             let mut err = crate::models::output::console_err();
             writeln!(
                 err,
-                "✅ No GGUF variants for this ref ({:.1}s)",
+                "✅ No {kind} variants for this ref ({:.1}s)",
                 variants_started.elapsed().as_secs_f32()
             )?;
         }

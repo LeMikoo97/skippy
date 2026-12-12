@@ -961,6 +961,7 @@ mod tests {
             batched_activation_exports: true,
             dflash: None,
             dflash_split: None,
+            _model_owner: None,
         };
         let parts = CheckpointParts::fit(CheckpointShape::Recurrent, None, b"state")
             .expect("valid recurrent checkpoint parts");

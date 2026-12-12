@@ -76,6 +76,7 @@ pub struct InferenceRequestContext {
     trusted_agent_session: bool,
     execution_scope: Option<crate::InferenceExecutionScope>,
     execution_lease: Option<Arc<dyn crate::InferenceExecutionLease>>,
+    backend_lease: Option<crate::model_dispatch::BackendLease>,
     receipt: Option<crate::receipts::ReceiptRequest>,
     request_class: crate::InferenceRequestClass,
 }
@@ -179,6 +180,11 @@ impl InferenceRequestContext {
         self.cancellation.clone()
     }
 
+    pub(crate) fn with_backend_lease(mut self, lease: crate::model_dispatch::BackendLease) -> Self {
+        self.backend_lease = Some(lease);
+        self
+    }
+
     pub fn cancel(&self) {
         self.cancellation.cancel();
     }
@@ -199,6 +205,7 @@ impl Default for InferenceRequestContext {
             trusted_agent_session: false,
             execution_scope: None,
             execution_lease: None,
+            backend_lease: None,
             receipt: None,
             request_class: crate::InferenceRequestClass::default(),
         }
@@ -211,6 +218,19 @@ pub trait InferenceBackend: Send + Sync + 'static {
     fn http_exchange_policy(&self) -> Option<Arc<dyn crate::http_exchange::HttpExchangePolicy>> {
         None
     }
+
+    /// The identity of the one model this backend serves, when it serves one.
+    ///
+    /// The frontend resolves a System One request that omits `model` to this
+    /// identity: Strands Decider and other Jev-shape clients may leave the
+    /// field out, and an omitted model means "the model this server serves".
+    /// A backend without a single served model leaves the default `None`, and
+    /// an omitted model then reaches it unchanged. Transparent wrappers
+    /// delegate this to the backend they wrap.
+    fn served_model_id(&self) -> Option<&str> {
+        None
+    }
+
     async fn models(&self) -> InferenceResult<Vec<ModelObject>>;
 
     /// Effective token capacity for a single loaded model, when known.

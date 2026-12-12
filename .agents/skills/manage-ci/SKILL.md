@@ -103,6 +103,10 @@ contract; no downstream product's workflow topology applies here.
   Only the publisher can promote the verified commit and create its tag together.
   It cannot move an existing tag or publish an incomplete
   artifact matrix. Canary runs leave main, tags, and publication untouched.
+  Stable publications draft with GitHub-generated notes from the newest stable
+  base, and the release_notes job regroups them into Keep a Changelog sections
+  without ever changing the referenced pull-request set; see
+  `.agents/skills/release-notes/SKILL.md`.
 - `.github/workflows/llama-upgrade.yml` keeps control on protected main, prepares
   an immutable candidate and runs existing full CI. It runs nightly at 20:17
   Australia/Sydney (including daylight saving) and on manual dispatch. Resolve

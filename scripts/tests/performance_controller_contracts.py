@@ -316,7 +316,7 @@ class ControllerTests(unittest.TestCase):
             {"spec": {}, "label": "node_a"}]})
         pilot = Mock(); pilot.api.return_value = {"id": "job_a"}
 
-        def corrupt_ledger(_pilot, ledger, observed=None):
+        def corrupt_ledger(_pilot, ledger, observed=None, **_kw):
             ledger.write_text("{not valid json", encoding="utf-8")
             raise OSError("cancel failed")
 
@@ -381,6 +381,59 @@ class ControllerTests(unittest.TestCase):
 
         cancel(RunningPilot(), ledger)
         self.assertEqual(running_calls, [("GET", "/v1/formations/frm_999"), ("POST", "/v1/formations/frm_999/cancel")])
+
+    def test_cancel_recovery_resolves_terminal_formation_members_and_preserves_poll_error(self):
+        dispatch = self.functions["dispatch"]
+        write_json(self.root / "plan.json", {
+            "pull_requests": {},
+            "jobs": [
+                {"kind": "formation", "label": "frm-1", "leader": "s1", "worker": "s2", "spec": {"executor": "lab"}},
+                {"kind": "formation", "label": "frm-2", "leader": "s3", "worker": "s4", "spec": {"executor": "lab"}},
+            ],
+        })
+
+        class RecoveryPilot:
+            def api(self, method, path, body=None):
+                if method == "POST" and path == "/v1/formations":
+                    return {"id": f"frm_{len(api_ids) + 1}", "status": "starting"}
+                if method == "GET" and path == "/v1/formations/frm_1":
+                    return {"id": "frm_1", "status": "running"}
+                if method == "POST" and path == "/v1/formations/frm_1/cancel":
+                    return {"status": "cancelled"}
+                if method == "GET" and path == "/v1/formations/frm_2":
+                    return {"id": "frm_2", "status": "failed", "members": [
+                        {"role": "leader", "job_id": "job_l2", "status": "failed"},
+                        {"role": "worker", "job_id": "job_w2", "status": "cancelled"},
+                    ]}
+                if method == "GET" and path == "/v1/jobs/job_l2":
+                    return {"id": "job_l2", "status": "failed", "runs": [{"id": "run_l2"}]}
+                if method == "GET" and path == "/v1/jobs/job_w2":
+                    return {"id": "job_w2", "status": "cancelled", "runs": [{"id": "run_w2"}]}
+                raise AssertionError(f"unexpected {method} {path}")
+
+        api_ids = []
+        pilot = RecoveryPilot()
+        orig_api = pilot.api
+
+        def tracked_api(method, path, body=None):
+            res = orig_api(method, path, body)
+            if method == "POST" and path == "/v1/formations":
+                api_ids.append(res["id"])
+            return res
+
+        pilot.api = tracked_api
+        kept = []
+        with patch.dict(dispatch.__globals__, Pilot=lambda: pilot,
+                        wait=Mock(side_effect=OSError("poll lost on frm_1")),
+                        keep_logs=lambda p, rid, lbl, ev, exports=True: kept.append((rid, lbl, exports))):
+            with self.assertRaisesRegex(OSError, "poll lost on frm_1"):
+                dispatch(self.root)
+        self.assertEqual(kept, [("run_l2", "frm-2", True), ("run_w2", "frm-2-worker", False)])
+        self.assertTrue((self.root / "frm_2-formation.json").is_file())
+        self.assertFalse((self.root / "frm_2-job.json").exists())
+        summary = (self.root / "summary.md").read_text()
+        self.assertIn("poll lost on frm_1", summary)
+        self.assertIn("frm-2: failed", summary)
 
 
 if __name__ == "__main__":

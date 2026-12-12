@@ -1,0 +1,68 @@
+From 5304f59a80897f60bc96e2d82777e7f951187617 Mon Sep 17 00:00:00 2001
+From: Skippy contributors <ci@skippy.local>
+Date: Sun, 6 Dec 2026 21:32:25 +1100
+Subject: [PATCH] fix(llama): exclude BigHead tensors from tensor counts
+
+BigHead tensors travel in the model GGUF, but Skippy reads them and
+llama.cpp never creates them. Accept split declarations that count all
+registered tensors as well as declarations that count only the model's
+tensors. Keep the created-tensor check scoped to model tensors.
+---
+ src/llama-model-loader.cpp | 25 +++++++++++++++++++++----
+ 1 file changed, 21 insertions(+), 4 deletions(-)
+
+diff --git a/src/llama-model-loader.cpp b/src/llama-model-loader.cpp
+index 4da8cde..a9fac4e 100644
+--- a/src/llama-model-loader.cpp
++++ b/src/llama-model-loader.cpp
+@@ -537,6 +537,11 @@ namespace GGUFMeta {
+     template bool llama_model_loader::get_key_or_arr<std::array<uint32_t, 512>>(enum llm_kv kid, std::array<uint32_t, 512> & result, uint32_t n, bool required);
+     template bool llama_model_loader::get_key_or_arr<std::array<float,    512>>(enum llm_kv kid, std::array<float,    512> & result, uint32_t n, bool required);
+ 
++// Tensors under this prefix ride in the GGUF for Skippy, which reads them
++// itself. llama.cpp never creates them, so model tensor counts skip them.
++static bool is_skippy_sidecar_tensor(const std::string & name) {
++    return name.compare(0, 8, "bighead.") == 0;
++}
+ 
+ llama_model_loader::llama_model_loader(
+         struct gguf_context * meta,
+@@ -821,11 +826,20 @@ llama_model_loader::llama_model_loader(
+         if (n_split > 1 || has_extras) {
+             int declared_tensors = gguf_get_n_tensors(metadata);
+             get_key(llm_kv(LLM_KV_SPLIT_TENSORS_COUNT), declared_tensors, n_split > 1 && !has_extras);
+-            if (declared_tensors != (int) weights_map.size()) {
++            const size_t n_model_tensors = static_cast<size_t>(std::count_if(
++                    weights_map.begin(),
++                    weights_map.end(),
++                    [](const auto & entry) { return !is_skippy_sidecar_tensor(entry.first); }));
++            // Split writers may count Skippy-owned tensors in the declared total.
++            if (declared_tensors != static_cast<int>(weights_map.size()) &&
++                    declared_tensors != static_cast<int>(n_model_tensors)) {
+                 if (n_split > 1 && !has_extras) {
+-                    throw std::runtime_error(format("corrupted model: %d tensors expected but %zu found", declared_tensors, weights_map.size()));
++                    throw std::runtime_error(format(
++                            "corrupted model: %d tensors expected but %zu found (%zu model tensors)",
++                            declared_tensors, weights_map.size(), n_model_tensors));
+                 }
+-                LLAMA_LOG_INFO("%s: using %zu registered tensors instead of %d declared tensors\n", __func__, weights_map.size(), declared_tensors);
++                LLAMA_LOG_INFO("%s: using %zu registered tensors instead of %d declared tensors\n",
++                        __func__, weights_map.size(), declared_tensors);
+             }
+         }
+         if (files.size() > 1) {
+@@ -874,7 +888,10 @@ llama_model_loader::llama_model_loader(
+     }
+ 
+     n_kv      = gguf_get_n_kv(metadata);
+-    n_tensors = weights_map.size();
++    n_tensors = static_cast<int>(std::count_if(
++            weights_map.begin(),
++            weights_map.end(),
++            [](const auto & entry) { return !is_skippy_sidecar_tensor(entry.first); }));
+ 
+     if (has_stage_selection) {
+         for (const std::string & name : stage_selection.resident_tensor_names) {
+-- 
+2.56.0
+

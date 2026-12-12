@@ -416,6 +416,9 @@ impl InferenceBackend for HookedInferenceBackend {
             .http_exchange_policy()
             .or_else(|| self.backend.http_exchange_policy())
     }
+    fn served_model_id(&self) -> Option<&str> {
+        self.backend.served_model_id()
+    }
     async fn count_chat_tokens(&self, request: GenerationRequest) -> InferenceResult<u32> {
         self.backend.count_chat_tokens(request).await
     }

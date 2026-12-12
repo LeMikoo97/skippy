@@ -16,7 +16,7 @@ use super::{
 };
 
 /// Rejects `declared` additional frame bytes against the per-frame budget
-/// before any allocation, tracking the running declared frame size (#2218).
+/// before any allocation, tracking the running declared frame size.
 fn admit_frame_bytes(
     frame_budget: &Option<usize>,
     frame_used: &mut usize,
@@ -493,7 +493,7 @@ pub fn read_stage_message_for_codec_policy(
 }
 
 /// Decodes one wire message while enforcing a per-frame wire-byte budget on
-/// every declared length before any frame buffer is committed (#2218).
+/// every declared length before any frame buffer is committed.
 ///
 /// The transport layer passes the documented stage frame budget
 /// (`crate::MAX_STAGE_FRAME_BYTES`); a frame whose declared payload lengths

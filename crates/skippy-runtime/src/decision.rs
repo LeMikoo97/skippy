@@ -10,6 +10,13 @@ use std::num::NonZeroUsize;
 
 use serde_json::{Map, Number, Value};
 
+pub mod bighead;
+mod bighead_choice;
+pub mod bighead_gguf;
+pub mod bighead_hidden;
+mod bighead_score;
+pub mod bighead_serve;
+pub mod calibration;
 pub mod causal;
 mod clef;
 mod diffusion;
