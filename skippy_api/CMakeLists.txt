@@ -522,7 +522,9 @@ if(SKIPPY_API_BUILD_TESTS)
     )
     target_include_directories(skippy_api_llama_tests PRIVATE
         "${SKIPPY_LLAMA_SOURCE_DIR}/ggml/src")
-    target_compile_options(skippy_api_llama_tests PRIVATE -Wall -Wextra -Wpedantic -Werror)
+    target_compile_options(skippy_api_llama_tests PRIVATE
+        -Wall -Wextra -Wpedantic -Werror
+        $<$<CXX_COMPILER_ID:GNU>:-Wno-missing-field-initializers>)
     target_link_libraries(skippy_api_llama_tests
         PRIVATE
             Skippy::Api
