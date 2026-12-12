@@ -615,9 +615,13 @@ namespace {
       (paths, n_paths, params, layer_start, layer_end, resident_tensors, n_resident,               \
        host_expert_start, host_expert_end, err_buf, err_cap))                                      \
     X(llama_model_n_pos_per_embd, int32_t, (const struct llama_model* model), (model))             \
+    X(llama_output_reader_enter, const struct llama_context*, (const struct llama_context* ctx),   \
+      (ctx))                                                                                       \
+    X(llama_output_reader_leave, void, (const struct llama_context* previous), (previous))         \
     X(llama_skippy_abi_fingerprint, uint64_t, (void), ())                                          \
     X(llama_skippy_abi_version, struct llama_skippy_abi_version, (void), ())                       \
     X(llama_stage_graph_config_default, struct llama_stage_graph_config, (void), ())               \
+    X(llama_synchronize_outputs, void, (struct llama_context * ctx), (ctx))                        \
     /* common/stage-chat.h */                                                                      \
     X(llama_chat_json_apply, int32_t,                                                              \
       (const struct llama_model* model, struct llama_chat_templates_handle* templates_handle,      \

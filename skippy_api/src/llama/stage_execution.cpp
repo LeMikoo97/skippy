@@ -298,6 +298,23 @@ using SampleSlotOutcome = std::expected<SampleSlotValue, NativeExecutionFailure>
     }
 }
 
+// NOLINTBEGIN(skippy-no-raw-pointer): RAII wrapper around C ABI thread-local reader token
+class ScopedOutputReader {
+public:
+    explicit ScopedOutputReader(const llama_context& ctx) noexcept
+        : previous_(llama_output_reader_enter(&ctx)) {}
+    ~ScopedOutputReader() noexcept { llama_output_reader_leave(previous_); }
+
+    ScopedOutputReader(const ScopedOutputReader&) = delete;
+    ScopedOutputReader& operator=(const ScopedOutputReader&) = delete;
+    ScopedOutputReader(ScopedOutputReader&&) = delete;
+    ScopedOutputReader& operator=(ScopedOutputReader&&) = delete;
+
+private:
+    const llama_context* previous_ = nullptr;
+};
+// NOLINTEND(skippy-no-raw-pointer)
+
 [[nodiscard]] std::expected<std::vector<SampleSlotValue>, NativeExecutionFailure>
 sample_slots_across_executor(std::span<const SampleSlotTarget> targets,
                              SampleThreadCap thread_cap) noexcept {
@@ -326,6 +343,7 @@ sample_slots_across_executor(std::span<const SampleSlotTarget> targets,
                                                             concurrent_it.end()};
         if (concurrent_slots.size() < 2U || thread_cap.is_inline()) {
             std::ranges::for_each(concurrent_slots, [&](std::size_t slot_idx) {
+                const ScopedOutputReader output_reader{*targets[slot_idx].ctx};
                 outcomes[slot_idx] = execute_sample_slot(targets[slot_idx]);
             });
         } else {
@@ -334,6 +352,7 @@ sample_slots_across_executor(std::span<const SampleSlotTarget> targets,
                     executor.run(concurrent_slots.size(),
                                  [&](std::size_t offset, bool /*on_helper*/) {
                                      const std::size_t slot_idx = concurrent_slots[offset];
+                                     const ScopedOutputReader output_reader{*targets[slot_idx].ctx};
                                      outcomes[slot_idx] = execute_sample_slot(targets[slot_idx]);
                                  });
                 });
@@ -1878,7 +1897,7 @@ execute_legacy_decode_batch(const LegacyBatchExecutionTarget& target,
         return std::unexpected(std::move(decoded).error());
     }
 
-    llama_synchronize(target.ctx);
+    llama_synchronize_outputs(target.ctx);
 
     if (auto rec_ok = record_legacy_lane_decoded(lanes); !rec_ok.has_value()) {
         return std::unexpected(std::move(rec_ok).error());
@@ -1931,7 +1950,7 @@ execute_batch_iteration(const BatchExecutionTarget& target,
             return std::unexpected(std::move(decoded).error());
         }
 
-        llama_synchronize(target.ctx);
+        llama_synchronize_outputs(target.ctx);
 
         if (auto rec_ok = record_batch_decoded_items(items); !rec_ok.has_value()) {
             return std::unexpected(std::move(rec_ok).error());
