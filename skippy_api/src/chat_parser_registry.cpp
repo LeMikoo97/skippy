@@ -101,12 +101,15 @@ ChatParserRegistry::parse(const ChatFormatId& format_id, const ChatParseRequest&
 std::expected<ChatParsedMessage, ChatParserFailure>
 ChatParserRegistry::parse_for_template(std::string_view template_source,
                                        const ChatParseRequest& request) const {
-    const auto matched = match_template(template_source);
-    if (!matched.has_value()) {
+    const auto it =
+        std::ranges::find_if(handlers_, [template_source](const ChatParserHandler& entry) {
+            return entry.matches_template && entry.matches_template(template_source);
+        });
+    if (it == handlers_.end()) {
         return fail(ChatParserError::NoMatchingTemplate,
                     "no registered chat parser matched template source");
     }
-    return parse(*matched, request);
+    return it->parse(request);
 }
 
 } // namespace skippy

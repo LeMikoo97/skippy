@@ -79,7 +79,13 @@ fn link_main() {
         println!("cargo:rustc-link-lib=dylib=mtmd");
         println!("cargo:rustc-link-lib=dylib=llama-common");
         println!("cargo:rustc-link-lib=dylib=llama");
-        if dynamic_whisper_present(lib_dir.as_deref().ok().map(std::path::Path::new), &build_dir) {
+        if let Some(whisper_dir) = dynamic_whisper_dir(
+            lib_dir.as_deref().ok().map(std::path::Path::new),
+            &build_dir,
+        ) {
+            if lib_dir.as_deref().ok().map(std::path::Path::new) != Some(whisper_dir.as_path()) {
+                println!("cargo:rustc-link-search=native={}", whisper_dir.display());
+            }
             println!("cargo:rustc-link-lib=dylib=whisper");
         }
         // skippy-ffi calls ggml directly (ggml_log_set, ggml_backend_dev_by_name);
@@ -606,7 +612,10 @@ fn static_archive_exists(
     build_dir.join(unix_archive).exists() || build_dir.join(msvc_archive).exists()
 }
 
-fn dynamic_whisper_present(lib_dir: Option<&std::path::Path>, build_dir: &std::path::Path) -> bool {
+fn dynamic_whisper_dir(
+    lib_dir: Option<&std::path::Path>,
+    build_dir: &std::path::Path,
+) -> Option<std::path::PathBuf> {
     const NAMES: &[&str] = &[
         "libwhisper.dylib",
         "libwhisper.so",
@@ -618,13 +627,11 @@ fn dynamic_whisper_present(lib_dir: Option<&std::path::Path>, build_dir: &std::p
     if let Some(dir) = lib_dir
         && NAMES.iter().any(|name| dir.join(name).exists())
     {
-        return true;
+        return Some(dir.to_path_buf());
     }
-    let whisper_bin = build_dir.join("whisper/bin");
-    let whisper_src = build_dir.join("whisper/src");
-    NAMES
-        .iter()
-        .any(|name| whisper_bin.join(name).exists() || whisper_src.join(name).exists())
+    [build_dir.join("whisper/bin"), build_dir.join("whisper/src")]
+        .into_iter()
+        .find(|dir| NAMES.iter().any(|name| dir.join(name).exists()))
 }
 
 /// Reject unverified archive directories instead of assuming all backends are off.

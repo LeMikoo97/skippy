@@ -52,8 +52,6 @@ static_assert(std::is_standard_layout_v<laya_c_hparams> &&
 // a scorer and an action head.
 // ======================================================================
 
-// NOLINTBEGIN(skippy-no-raw-pointer): internal ggml tensor and backend handle graph model
-
 struct laya_encoder_layer {
     ggml_tensor* attn_norm = nullptr; // layer 0 is identity (may be null)
     ggml_tensor* wqkv = nullptr;
@@ -1255,14 +1253,21 @@ int32_t laya_c_encode(struct laya_context* ctx, const struct laya_batch* batch, 
                       size_t logits_cap, float* out_act_logits, size_t act_logits_cap,
                       char* err_buf, size_t err_cap) {
     laya_c_clear_err(err_buf, err_cap);
-    if (ctx == nullptr || ctx->model == nullptr || batch == nullptr || batch->n_tokens <= 0 ||
-        batch->n_seqs <= 0 || out_logits == nullptr || out_act_logits == nullptr) {
+    if (batch == nullptr || batch->n_tokens <= 0 || batch->n_seqs <= 0 ||
+        batch->tokens == nullptr || batch->positions == nullptr || batch->seq_id == nullptr ||
+        batch->qtype == nullptr || batch->marker_pos == nullptr || batch->marker_mask == nullptr ||
+        batch->seq_start == nullptr || out_logits == nullptr || ctx == nullptr ||
+        ctx->model == nullptr) {
         laya_c_write_err(err_buf, err_cap, "invalid laya encode arguments");
         return -1;
     }
     try {
         const auto n_seqs = static_cast<size_t>(batch->n_seqs);
         const auto n_act = static_cast<size_t>(std::max<int32_t>(0, ctx->model->hparams.n_act));
+        if (n_act > 0 && out_act_logits == nullptr) {
+            laya_c_write_err(err_buf, err_cap, "invalid laya encode arguments");
+            return -1;
+        }
         if (logits_cap / LAYA_MAX_MARKERS < n_seqs ||
             (n_act > 0 && act_logits_cap / n_act < n_seqs)) {
             laya_c_write_err(err_buf, err_cap, "laya output buffers are too small");
@@ -1292,5 +1297,3 @@ int32_t laya_c_encode(struct laya_context* ctx, const struct laya_batch* batch, 
 }
 
 } // extern "C"
-
-// NOLINTEND(skippy-no-raw-pointer)

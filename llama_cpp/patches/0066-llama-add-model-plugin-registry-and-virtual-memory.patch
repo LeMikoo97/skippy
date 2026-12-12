@@ -1,30 +1,30 @@
-From e45cd86643cd4fba4519368a80ac80934c17f3ac Mon Sep 17 00:00:00 2001
+From b9e9e2d0b7bce05e642d473a9881949386959cdf Mon Sep 17 00:00:00 2001
 From: Skippy CI <ci@skippy.local>
 Date: Sat, 12 Dec 2026 10:50:19 +1100
 Subject: [PATCH] llama: add model plugin registry and virtual memory
 
 ---
- include/llama-model-plugin.h      |  87 +++++
+ include/llama-model-plugin.h      |  91 ++++
  src/CMakeLists.txt                |   2 +
- src/llama-arch.cpp                | 100 +++++-
+ src/llama-arch.cpp                | 126 +++++-
  src/llama-arch.h                  |  10 +
- src/llama-context.cpp             |  49 ++-
+ src/llama-context.cpp             |  49 +-
  src/llama-graph.cpp               |  18 +-
- src/llama-model-loader.cpp        | 143 ++++++---
+ src/llama-model-loader.cpp        | 143 ++++--
  src/llama-model-loader.h          |  10 +
- src/llama-model-plugin-internal.h |  21 ++
- src/llama-model-plugin.cpp        | 193 +++++++++++
+ src/llama-model-plugin-internal.h |  27 ++
+ src/llama-model-plugin.cpp        | 225 ++++++++++
  src/llama-model-saver.cpp         |   5 +-
- src/llama-model.cpp               | 114 ++++++-
+ src/llama-model.cpp               | 126 +++++-
  src/llama-model.h                 |  16 +-
- src/llama-quant.cpp               |  35 +-
+ src/llama-quant.cpp               |  42 +-
  src/llama-state.cpp               |   6 +-
- src/llama-vocab.cpp               |  30 ++
+ src/llama-vocab.cpp               |  38 ++
  src/llama-vocab.h                 |   2 +
  src/llama.cpp                     |   4 +-
  tests/CMakeLists.txt              |   2 +
- tests/test-model-plugin.cpp       | 510 ++++++++++++++++++++++++++++++
- 20 files changed, 1273 insertions(+), 84 deletions(-)
+ tests/test-model-plugin.cpp       | 711 ++++++++++++++++++++++++++++++
+ 20 files changed, 1566 insertions(+), 87 deletions(-)
  create mode 100644 include/llama-model-plugin.h
  create mode 100644 src/llama-model-plugin-internal.h
  create mode 100644 src/llama-model-plugin.cpp
@@ -32,10 +32,10 @@ Subject: [PATCH] llama: add model plugin registry and virtual memory
 
 diff --git a/include/llama-model-plugin.h b/include/llama-model-plugin.h
 new file mode 100644
-index 000000000..c0f919d0b
+index 000000000..a8799f717
 --- /dev/null
 +++ b/include/llama-model-plugin.h
-@@ -0,0 +1,87 @@
+@@ -0,0 +1,91 @@
 +#ifndef LLAMA_MODEL_PLUGIN_H
 +#define LLAMA_MODEL_PLUGIN_H
 +
@@ -78,6 +78,9 @@ index 000000000..c0f919d0b
 +typedef struct llama_model * (*llama_model_plugin_create_fn)(
 +        const struct llama_model_params * params);
 +
++// Called both during quantization eligibility checks (with ftype = LLAMA_FTYPE_ALL_F32
++// and requested_type = tensor->type) and during target type selection (with the
++// requested output ftype and candidate ggml_type).
 +typedef enum llama_model_quant_role (*llama_model_plugin_quant_role_fn)(
 +        const struct llama_model * model,
 +        const char               * tensor_name,
@@ -98,12 +101,13 @@ index 000000000..c0f919d0b
 +
 +LLAMA_API bool llama_register_model_plugin(const struct llama_model_plugin_desc * desc);
 +LLAMA_API bool llama_unregister_model_plugin(const char * arch_name);
-+LLAMA_API const struct llama_model_plugin_desc * llama_find_model_plugin(const char * arch_name);
++LLAMA_API bool llama_find_model_plugin(const char * arch_name, struct llama_model_plugin_desc * out);
 +
 +struct llama_vocab_pre_desc {
 +    uint32_t             abi_version;
 +    size_t               struct_size;
 +    const char         * pre_name;
++    bool                 override_builtin;
 +    const char * const * regex_exprs;
 +    size_t               n_regex_exprs;
 +    bool                 byte_encode;
@@ -144,14 +148,14 @@ index 5b6e80d43..c01ee996b 100644
              llama-state.cpp
              llama-stage/block_boundaries.cpp
 diff --git a/src/llama-arch.cpp b/src/llama-arch.cpp
-index d3b460666..b71e9ea36 100644
+index d3b460666..6fbddaf0b 100644
 --- a/src/llama-arch.cpp
 +++ b/src/llama-arch.cpp
 @@ -2,6 +2,7 @@
  
  #include "llama-ext.h"
  #include "llama-impl.h"
-+#include "llama-model-plugin.h"
++#include "llama-model-plugin-internal.h"
  
  #include <map>
  #include <vector>
@@ -175,144 +179,170 @@ index d3b460666..b71e9ea36 100644
      return LLM_TENSOR_INFOS.at(tensor);
  }
  
-+static const llama_model_plugin_desc * llama_find_model_plugin_override(llm_arch arch) {
++static bool llama_find_model_plugin_override(
++        llm_arch arch, llama_model_plugin_desc & out, std::string & out_arch_name) {
 +    if (arch == LLM_ARCH_UNKNOWN) {
-+        return nullptr;
++        return false;
 +    }
-+    const auto * plugin = llama_find_model_plugin(llm_arch_name(arch));
-+    if (plugin != nullptr && plugin->override_builtin) {
-+        return plugin;
-+    }
-+    return nullptr;
++    return llama_copy_model_plugin(llm_arch_name(arch), out, out_arch_name) && out.override_builtin;
 +}
 +
-+static const llama_model_plugin_desc * llama_find_model_plugin_effective(const char * arch_name, llm_arch arch) {
++static bool llama_find_model_plugin_effective(
++        const char * arch_name, llm_arch arch, llama_model_plugin_desc & out, std::string & out_arch_name) {
 +    if (arch_name != nullptr && arch_name[0] != '\0') {
-+        const auto * plugin = llama_find_model_plugin(arch_name);
-+        if (plugin != nullptr && (plugin->override_builtin || arch == LLM_ARCH_UNKNOWN)) {
-+            return plugin;
++        if (llama_copy_model_plugin(arch_name, out, out_arch_name) &&
++                (out.override_builtin || arch == LLM_ARCH_UNKNOWN)) {
++            return true;
 +        }
 +    }
-+    return llama_find_model_plugin_override(arch);
++    return llama_find_model_plugin_override(arch, out, out_arch_name);
 +}
 +
  bool llm_arch_is_recurrent(const llm_arch & arch) {
-+    if (const auto * plugin = llama_find_model_plugin_override(arch)) {
-+        return plugin->caps.is_recurrent;
++    llama_model_plugin_desc plugin = {};
++    std::string plugin_arch;
++    if (llama_find_model_plugin_override(arch, plugin, plugin_arch)) {
++        return plugin.caps.is_recurrent;
 +    }
      switch (arch) {
          case LLM_ARCH_MAMBA:
          case LLM_ARCH_MAMBA2:
-@@ -1507,6 +1538,9 @@ bool llm_arch_is_recurrent(const llm_arch & arch) {
+@@ -1507,6 +1538,11 @@ bool llm_arch_is_recurrent(const llm_arch & arch) {
  }
  
  bool llm_arch_is_hybrid(const llm_arch & arch) {
-+    if (const auto * plugin = llama_find_model_plugin_override(arch)) {
-+        return plugin->caps.is_hybrid;
++    llama_model_plugin_desc plugin = {};
++    std::string plugin_arch;
++    if (llama_find_model_plugin_override(arch, plugin, plugin_arch)) {
++        return plugin.caps.is_hybrid;
 +    }
      switch (arch) {
          case LLM_ARCH_JAMBA:
          case LLM_ARCH_FALCON_H1:
-@@ -1543,6 +1577,9 @@ bool llm_arch_is_hybrid(const llm_arch & arch) {
+@@ -1543,6 +1579,11 @@ bool llm_arch_is_hybrid(const llm_arch & arch) {
  }
  
  bool llm_arch_is_diffusion(const llm_arch & arch) {
-+    if (const auto * plugin = llama_find_model_plugin_override(arch)) {
-+        return plugin->caps.is_diffusion;
++    llama_model_plugin_desc plugin = {};
++    std::string plugin_arch;
++    if (llama_find_model_plugin_override(arch, plugin, plugin_arch)) {
++        return plugin.caps.is_diffusion;
 +    }
      switch (arch) {
          case LLM_ARCH_DREAM:
          case LLM_ARCH_LLADA:
-@@ -1555,6 +1592,9 @@ bool llm_arch_is_diffusion(const llm_arch & arch) {
+@@ -1555,6 +1596,11 @@ bool llm_arch_is_diffusion(const llm_arch & arch) {
  }
  
  bool llm_arch_supports_rs_rollback(const llm_arch & arch) {
-+    if (const auto * plugin = llama_find_model_plugin_override(arch)) {
-+        return plugin->caps.supports_rs_rollback;
++    llama_model_plugin_desc plugin = {};
++    std::string plugin_arch;
++    if (llama_find_model_plugin_override(arch, plugin, plugin_arch)) {
++        return plugin.caps.supports_rs_rollback;
 +    }
      switch (arch) {
          case LLM_ARCH_KIMI_K3:
          case LLM_ARCH_KIMI_K31:
-@@ -1582,6 +1622,9 @@ bool llm_arch_supports_rs_rollback(const llm_arch & arch) {
+@@ -1582,6 +1628,11 @@ bool llm_arch_supports_rs_rollback(const llm_arch & arch) {
  
  // these models pick weights, routing or input meaning per ubatch based on token vs embd input
  bool llm_arch_supports_mixed_batch(const llm_arch & arch) {
-+    if (const auto * plugin = llama_find_model_plugin_override(arch)) {
-+        return plugin->caps.supports_mixed_batch;
++    llama_model_plugin_desc plugin = {};
++    std::string plugin_arch;
++    if (llama_find_model_plugin_override(arch, plugin, plugin_arch)) {
++        return plugin.caps.supports_mixed_batch;
 +    }
      switch (arch) {
          case LLM_ARCH_COGVLM:
          case LLM_ARCH_DEEPSEEK4:
-@@ -1600,6 +1643,9 @@ bool llm_arch_supports_mixed_batch(const llm_arch & arch) {
+@@ -1600,6 +1651,11 @@ bool llm_arch_supports_mixed_batch(const llm_arch & arch) {
  }
  
  bool llm_arch_supports_sm_tensor(const llm_arch & arch) {
-+    if (const auto * plugin = llama_find_model_plugin_override(arch)) {
-+        return plugin->caps.supports_sm_tensor;
++    llama_model_plugin_desc plugin = {};
++    std::string plugin_arch;
++    if (llama_find_model_plugin_override(arch, plugin, plugin_arch)) {
++        return plugin.caps.supports_sm_tensor;
 +    }
      switch (arch) {
          case LLM_ARCH_CLOVER_MOE:
          case LLM_ARCH_ZAYA1:
-@@ -1665,6 +1711,9 @@ bool llm_arch_mmid_down_bf16(const llm_arch & arch) {
+@@ -1665,6 +1721,11 @@ bool llm_arch_mmid_down_bf16(const llm_arch & arch) {
  }
  
  bool llama_arch_supports_save(llm_arch arch) {
-+    if (const auto * plugin = llama_find_model_plugin_override(arch)) {
-+        return plugin->caps.supports_save;
++    llama_model_plugin_desc plugin = {};
++    std::string plugin_arch;
++    if (llama_find_model_plugin_override(arch, plugin, plugin_arch)) {
++        return plugin.caps.supports_save;
 +    }
      switch (arch) {
          case LLM_ARCH_SENSENOVA_U1:
          case LLM_ARCH_GEMMA3N:
-@@ -1704,3 +1753,52 @@ bool llama_arch_supports_sm_tensor(llm_arch arch) {
+@@ -1704,3 +1765,66 @@ bool llama_arch_supports_sm_tensor(llm_arch arch) {
  bool llama_arch_supports_mixed_batch(llm_arch arch) {
      return llm_arch_supports_mixed_batch(arch);
  }
 +
 +bool llm_arch_is_recurrent(const char * arch_name, llm_arch arch) {
-+    if (const auto * plugin = llama_find_model_plugin_effective(arch_name, arch)) {
-+        return plugin->caps.is_recurrent;
++    llama_model_plugin_desc plugin = {};
++    std::string plugin_arch;
++    if (llama_find_model_plugin_effective(arch_name, arch, plugin, plugin_arch)) {
++        return plugin.caps.is_recurrent;
 +    }
 +    return llm_arch_is_recurrent(arch);
 +}
 +
 +bool llm_arch_is_hybrid(const char * arch_name, llm_arch arch) {
-+    if (const auto * plugin = llama_find_model_plugin_effective(arch_name, arch)) {
-+        return plugin->caps.is_hybrid;
++    llama_model_plugin_desc plugin = {};
++    std::string plugin_arch;
++    if (llama_find_model_plugin_effective(arch_name, arch, plugin, plugin_arch)) {
++        return plugin.caps.is_hybrid;
 +    }
 +    return llm_arch_is_hybrid(arch);
 +}
 +
 +bool llm_arch_is_diffusion(const char * arch_name, llm_arch arch) {
-+    if (const auto * plugin = llama_find_model_plugin_effective(arch_name, arch)) {
-+        return plugin->caps.is_diffusion;
++    llama_model_plugin_desc plugin = {};
++    std::string plugin_arch;
++    if (llama_find_model_plugin_effective(arch_name, arch, plugin, plugin_arch)) {
++        return plugin.caps.is_diffusion;
 +    }
 +    return llm_arch_is_diffusion(arch);
 +}
 +
 +bool llm_arch_supports_sm_tensor(const char * arch_name, llm_arch arch) {
-+    if (const auto * plugin = llama_find_model_plugin_effective(arch_name, arch)) {
-+        return plugin->caps.supports_sm_tensor;
++    llama_model_plugin_desc plugin = {};
++    std::string plugin_arch;
++    if (llama_find_model_plugin_effective(arch_name, arch, plugin, plugin_arch)) {
++        return plugin.caps.supports_sm_tensor;
 +    }
 +    return llm_arch_supports_sm_tensor(arch);
 +}
 +
 +bool llm_arch_supports_rs_rollback(const char * arch_name, llm_arch arch) {
-+    if (const auto * plugin = llama_find_model_plugin_effective(arch_name, arch)) {
-+        return plugin->caps.supports_rs_rollback;
++    llama_model_plugin_desc plugin = {};
++    std::string plugin_arch;
++    if (llama_find_model_plugin_effective(arch_name, arch, plugin, plugin_arch)) {
++        return plugin.caps.supports_rs_rollback;
 +    }
 +    return llm_arch_supports_rs_rollback(arch);
 +}
 +
 +bool llm_arch_supports_mixed_batch(const char * arch_name, llm_arch arch) {
-+    if (const auto * plugin = llama_find_model_plugin_effective(arch_name, arch)) {
-+        return plugin->caps.supports_mixed_batch;
++    llama_model_plugin_desc plugin = {};
++    std::string plugin_arch;
++    if (llama_find_model_plugin_effective(arch_name, arch, plugin, plugin_arch)) {
++        return plugin.caps.supports_mixed_batch;
 +    }
 +    return llm_arch_supports_mixed_batch(arch);
 +}
 +
 +bool llama_arch_supports_save(const char * arch_name, llm_arch arch) {
-+    if (const auto * plugin = llama_find_model_plugin_effective(arch_name, arch)) {
-+        return plugin->caps.supports_save;
++    llama_model_plugin_desc plugin = {};
++    std::string plugin_arch;
++    if (llama_find_model_plugin_effective(arch_name, arch, plugin, plugin_arch)) {
++        return plugin.caps.supports_save;
 +    }
 +    return llama_arch_supports_save(arch);
 +}
@@ -808,10 +838,10 @@ index fc1b0e7a5..2e806ad26 100644
      void init_mappings(bool prefetch = true, llama_mlocks * mlock_mmaps = nullptr);
 diff --git a/src/llama-model-plugin-internal.h b/src/llama-model-plugin-internal.h
 new file mode 100644
-index 000000000..28083ea17
+index 000000000..b7b624219
 --- /dev/null
 +++ b/src/llama-model-plugin-internal.h
-@@ -0,0 +1,21 @@
+@@ -0,0 +1,27 @@
 +#pragma once
 +
 +#include "llama-model-plugin.h"
@@ -821,6 +851,7 @@ index 000000000..28083ea17
 +
 +struct llama_vocab_pre_resolved {
 +    std::vector<std::string> regex_exprs;
++    bool override_builtin   = false;
 +    bool byte_encode        = true;
 +    bool clean_spaces       = true;
 +    bool ignore_merges      = false;
@@ -830,15 +861,20 @@ index 000000000..28083ea17
 +    bool clear_special_bos  = false;
 +};
 +
++bool llama_copy_model_plugin(
++        const char * arch_name,
++        llama_model_plugin_desc & out,
++        std::string & out_arch_name);
++
 +bool llama_vocab_lookup_registered_pre_tokenizer(
 +        const std::string & pre_name,
 +        llama_vocab_pre_resolved & out);
 diff --git a/src/llama-model-plugin.cpp b/src/llama-model-plugin.cpp
 new file mode 100644
-index 000000000..8487d408c
+index 000000000..4ddb2aef1
 --- /dev/null
 +++ b/src/llama-model-plugin.cpp
-@@ -0,0 +1,193 @@
+@@ -0,0 +1,225 @@
 +#include "llama-model-plugin.h"
 +#include "llama-model-plugin-internal.h"
 +
@@ -865,6 +901,9 @@ index 000000000..8487d408c
 +struct plugin_registry_state {
 +    std::shared_mutex mutex;
 +    std::unordered_map<std::string, std::unique_ptr<registered_model_plugin>> models;
++    // Retired entries stay alive for process lifetime so out->arch_name from
++    // llama_find_model_plugin remains valid across concurrent unregister calls.
++    std::vector<std::unique_ptr<registered_model_plugin>> tombstones;
 +    std::unordered_map<std::string, registered_vocab_pre> pre_tokenizers;
 +};
 +
@@ -936,12 +975,18 @@ index 000000000..8487d408c
 +    auto & state = registry_state();
 +    std::unique_lock<std::shared_mutex> lock(state.mutex);
 +
-+    return state.models.erase(arch_name) > 0;
++    const auto it = state.models.find(arch_name);
++    if (it == state.models.end()) {
++        return false;
++    }
++    state.tombstones.push_back(std::move(it->second));
++    state.models.erase(it);
++    return true;
 +}
 +
-+const struct llama_model_plugin_desc * llama_find_model_plugin(const char * arch_name) {
-+    if (arch_name == nullptr || arch_name[0] == '\0') {
-+        return nullptr;
++bool llama_find_model_plugin(const char * arch_name, struct llama_model_plugin_desc * out) {
++    if (arch_name == nullptr || arch_name[0] == '\0' || out == nullptr) {
++        return false;
 +    }
 +
 +    auto & state = registry_state();
@@ -949,9 +994,31 @@ index 000000000..8487d408c
 +
 +    const auto it = state.models.find(arch_name);
 +    if (it == state.models.end()) {
-+        return nullptr;
++        return false;
 +    }
-+    return &it->second->desc;
++    *out = it->second->desc;
++    return true;
++}
++
++bool llama_copy_model_plugin(
++        const char * arch_name,
++        llama_model_plugin_desc & out,
++        std::string & out_arch_name) {
++    if (arch_name == nullptr || arch_name[0] == '\0') {
++        return false;
++    }
++
++    auto & state = registry_state();
++    std::shared_lock<std::shared_mutex> lock(state.mutex);
++
++    const auto it = state.models.find(arch_name);
++    if (it == state.models.end()) {
++        return false;
++    }
++    out_arch_name = it->second->arch_name;
++    out = it->second->desc;
++    out.arch_name = out_arch_name.c_str();
++    return true;
 +}
 +
 +bool llama_vocab_register_pre_tokenizer(const struct llama_vocab_pre_desc * desc) {
@@ -991,6 +1058,7 @@ index 000000000..8487d408c
 +    registered_vocab_pre entry;
 +    entry.pre_name = key;
 +    entry.resolved.regex_exprs        = std::move(regexes);
++    entry.resolved.override_builtin   = desc->override_builtin;
 +    entry.resolved.byte_encode        = desc->byte_encode;
 +    entry.resolved.clean_spaces       = desc->clean_spaces;
 +    entry.resolved.ignore_merges      = desc->ignore_merges;
@@ -1049,34 +1117,37 @@ index 7a02ef1a9..9cae4c84e 100644
  
  llama_model_saver::~llama_model_saver() {
 diff --git a/src/llama-model.cpp b/src/llama-model.cpp
-index 30b59419c..877cbe71c 100644
+index 30b59419c..9e2c4f5b0 100644
 --- a/src/llama-model.cpp
 +++ b/src/llama-model.cpp
 @@ -22,6 +22,7 @@
  #include "llama-memory-recurrent.h"
  
  #include "llama.h"
-+#include "llama-model-plugin.h"
++#include "llama-model-plugin-internal.h"
  #include "models/models.h"
  
  #include "ggml.h"
-@@ -413,7 +414,28 @@ static llama_model * llama_model_mapping(llm_arch arch, const llama_model_params
+@@ -413,7 +414,31 @@ static llama_model * llama_model_mapping(llm_arch arch, const llama_model_params
  
  }
  
 -llama_model * llama_model_create(llm_arch arch, const llama_model_params & params) {
 +llama_model * llama_model_create(const char * arch_name, llm_arch arch, const llama_model_params & params) {
-+    const llama_model_plugin_desc * plugin =
-+        (arch_name != nullptr && arch_name[0] != '\0') ? llama_find_model_plugin(arch_name) : nullptr;
++    llama_model_plugin_desc plugin = {};
++    std::string plugin_arch_name;
++    const bool has_plugin =
++        (arch_name != nullptr && arch_name[0] != '\0') &&
++        llama_copy_model_plugin(arch_name, plugin, plugin_arch_name);
 +
-+    if (plugin != nullptr && (plugin->override_builtin || arch == LLM_ARCH_UNKNOWN)) {
-+        llama_model * model = plugin->create_model(&params);
++    if (has_plugin && (plugin.override_builtin || arch == LLM_ARCH_UNKNOWN)) {
++        llama_model * model = plugin.create_model(&params);
 +        if (model == nullptr) {
 +            throw std::runtime_error(std::string("plugin create_model returned null for architecture '") + arch_name + "'");
 +        }
 +        model->arch = arch;
-+        model->set_plugin_desc(plugin, arch_name);
-+        if (params.split_mode == LLAMA_SPLIT_MODE_TENSOR && !plugin->caps.supports_sm_tensor) {
++        model->set_plugin_desc(&plugin, arch_name);
++        if (params.split_mode == LLAMA_SPLIT_MODE_TENSOR && !plugin.caps.supports_sm_tensor) {
 +            delete model;
 +            throw std::runtime_error(std::string("LLAMA_SPLIT_MODE_TENSOR not implemented for architecture '") + arch_name + "'");
 +        }
@@ -1090,7 +1161,7 @@ index 30b59419c..877cbe71c 100644
      llama_model * model = llama_model_mapping(arch, params);
  
      if (model != nullptr) {
-@@ -426,13 +448,12 @@ llama_model * llama_model_create(llm_arch arch, const llama_model_params & param
+@@ -426,13 +451,12 @@ llama_model * llama_model_create(llm_arch arch, const llama_model_params & param
      return model;
  }
  
@@ -1109,7 +1180,7 @@ index 30b59419c..877cbe71c 100644
  }
  
  struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const struct ggml_tensor * tensor, void * userdata) {
-@@ -1449,6 +1470,9 @@ struct llama_model::impl {
+@@ -1449,6 +1473,9 @@ struct llama_model::impl {
      size_t n_bytes = 0;
  
      std::string desc_str;
@@ -1119,7 +1190,7 @@ index 30b59419c..877cbe71c 100644
  
      llama_ftype ftype = LLAMA_FTYPE_ALL_F32;
  
-@@ -1681,7 +1705,8 @@ void llama_model_base::load_hparams(llama_model_loader & ml) {
+@@ -1681,7 +1708,8 @@ void llama_model_base::load_hparams(llama_model_loader & ml) {
      std::fill(hparams.rope_sections.begin(), hparams.rope_sections.end(), 0);
      std::fill(hparams.rope_pattern.begin(),  hparams.rope_pattern.end(), 1);
      std::fill(hparams.is_swa_impl.begin(),   hparams.is_swa_impl.end(), 0);
@@ -1129,7 +1200,7 @@ index 30b59419c..877cbe71c 100644
      std::fill(hparams.is_indexer_full_impl.begin(), hparams.is_indexer_full_impl.end(), 0);
      std::iota(hparams.kv_source_impl.begin(), hparams.kv_source_impl.end(), 0);
      std::fill(hparams.indexer_types.begin(), hparams.indexer_types.end(), -1);
-@@ -1813,7 +1838,7 @@ void llama_model_base::load_hparams(llama_model_loader & ml) {
+@@ -1813,7 +1841,7 @@ void llama_model_base::load_hparams(llama_model_loader & ml) {
  }
  
  void llama_model_base::load_vocab(llama_model_loader & ml) {
@@ -1138,7 +1209,7 @@ index 30b59419c..877cbe71c 100644
  
      vocab.load(ml, kv);
  }
-@@ -2621,7 +2646,27 @@ ggml_tensor * llama_model_base::create_tensor(llama_model_loader & ml, const LLM
+@@ -2621,7 +2649,27 @@ ggml_tensor * llama_model_base::create_tensor(llama_model_loader & ml, const LLM
      return t;
  }
  
@@ -1166,7 +1237,7 @@ index 30b59419c..877cbe71c 100644
      return llm_arch_name(arch);
  }
  
-@@ -3483,7 +3528,13 @@ llama_memory_i * llama_model::create_memory(
+@@ -3483,7 +3531,13 @@ llama_memory_i * llama_model::create_memory(
                  const bool mtp_on_hybrid_nemotron =
                      params.ctx_type == LLAMA_CONTEXT_TYPE_MTP && arch == LLM_ARCH_NEMOTRON_H_MOE;
  
@@ -1181,7 +1252,7 @@ index 30b59419c..877cbe71c 100644
                      res = new llama_memory_recurrent(
                              *this,
                              params.no_alloc,
-@@ -3495,7 +3546,7 @@ llama_memory_i * llama_model::create_memory(
+@@ -3495,7 +3549,7 @@ llama_memory_i * llama_model::create_memory(
                              cparams.n_rs_seq,
                              false,
                              skippy_select_stage_memory(nullptr, params.ctx_type, stage_selection, hparams.n_layer()));
@@ -1190,7 +1261,7 @@ index 30b59419c..877cbe71c 100644
                      // The main difference between hybrid architectures is the
                      // layer filters, so pick the right one here
                      llama_memory_hybrid::layer_filter_cb filter_attn = nullptr;
-@@ -3878,6 +3929,9 @@ const char * llama_model_decision_label(const struct llama_model * model, uint32
+@@ -3878,6 +3932,9 @@ const char * llama_model_decision_label(const struct llama_model * model, uint32
  }
  
  llama_rope_type llama_model_rope_type(const llama_model * model) {
@@ -1200,7 +1271,7 @@ index 30b59419c..877cbe71c 100644
      switch (model->arch) {
          // these models do not use RoPE
          case LLM_ARCH_CLIP:
-@@ -4189,8 +4243,10 @@ uint64_t llama_model_size(const llama_model * model) {
+@@ -4189,8 +4246,10 @@ uint64_t llama_model_size(const llama_model * model) {
  }
  
  const char * llama_model_chat_template(const llama_model * model, const char * name) {
@@ -1213,7 +1284,7 @@ index 30b59419c..877cbe71c 100644
      const auto & it = model->gguf_kv.find(key);
      if (it == model->gguf_kv.end()) {
          // one-off fix for very popular models (so we are not flooded with issues)
-@@ -4212,6 +4268,9 @@ uint64_t llama_model_n_params(const llama_model * model) {
+@@ -4212,6 +4271,9 @@ uint64_t llama_model_n_params(const llama_model * model) {
  }
  
  bool llama_model_has_encoder(const llama_model * model) {
@@ -1223,7 +1294,7 @@ index 30b59419c..877cbe71c 100644
      switch (model->arch) {
          case LLM_ARCH_T5:
          case LLM_ARCH_T5ENCODER:
-@@ -4222,6 +4281,9 @@ bool llama_model_has_encoder(const llama_model * model) {
+@@ -4222,6 +4284,9 @@ bool llama_model_has_encoder(const llama_model * model) {
  }
  
  bool llama_model_has_decoder(const llama_model * model) {
@@ -1233,31 +1304,40 @@ index 30b59419c..877cbe71c 100644
      switch (model->arch) {
          case LLM_ARCH_T5ENCODER: return false;
          default:                 return true;
-@@ -4241,14 +4303,23 @@ llama_token llama_model_decoder_start_token(const llama_model * model) {
+@@ -4241,14 +4306,32 @@ llama_token llama_model_decoder_start_token(const llama_model * model) {
  }
  
  bool llama_model_is_recurrent(const llama_model * model) {
-+    if (model != nullptr && model->plugin_desc != nullptr) {
++    if (model == nullptr) {
++        return false;
++    }
++    if (model->plugin_desc != nullptr) {
 +        return model->plugin_desc->caps.is_recurrent;
 +    }
      return llm_arch_is_recurrent(model->arch);
  }
  
  bool llama_model_is_hybrid(const llama_model * model) {
-+    if (model != nullptr && model->plugin_desc != nullptr) {
++    if (model == nullptr) {
++        return false;
++    }
++    if (model->plugin_desc != nullptr) {
 +        return model->plugin_desc->caps.is_hybrid;
 +    }
      return llm_arch_is_hybrid(model->arch);
  }
  
  bool llama_model_is_diffusion(const llama_model * model) {
-+    if (model != nullptr && model->plugin_desc != nullptr) {
++    if (model == nullptr) {
++        return false;
++    }
++    if (model->plugin_desc != nullptr) {
 +        return model->plugin_desc->caps.is_diffusion;
 +    }
      return llm_arch_is_diffusion(model->arch);
  }
  
-@@ -4293,6 +4364,23 @@ ggml_tensor * llama_model_base::create_tensor(const LLM_TN_IMPL & tn, const std:
+@@ -4293,6 +4376,23 @@ ggml_tensor * llama_model_base::create_tensor(const LLM_TN_IMPL & tn, const std:
      return create_tensor(*ml, tn, ne, flags);
  }
  
@@ -1337,7 +1417,7 @@ index 1c36f2835..6c8d38e2d 100644
      void create_tensor_gate_up_exps(llama_layer & layer, int bid, int64_t n_embd_,
                  int64_t n_ff_, int64_t n_expert_, int flags);
 diff --git a/src/llama-quant.cpp b/src/llama-quant.cpp
-index 7dc9cf36a..fcaa06c1a 100644
+index 7dc9cf36a..6a04ad5b4 100644
 --- a/src/llama-quant.cpp
 +++ b/src/llama-quant.cpp
 @@ -285,13 +285,22 @@ static void llama_tensor_dequantize_impl(ggml_type type,
@@ -1403,6 +1483,17 @@ index 7dc9cf36a..fcaa06c1a 100644
      };
  
      // DJB2 hashing algorithm
+@@ -3231,8 +3254,8 @@ static void llama_model_quantize_impl(const std::string & fname_inp, const std::
+     auto mparams = llama_model_default_params();
+     std::unique_ptr<llama_model> model_ptr(llama_model_create(ml, mparams));
+ 
+-    auto * model = dynamic_cast<llama_model_base *>(model_ptr.get());
+-    if (model == nullptr) {
++    llama_model * model = model_ptr.get();
++    if (model->plugin_desc == nullptr && dynamic_cast<llama_model_base *>(model) == nullptr) {
+         GGML_ABORT("fatal error: model does not implement llama_model_base");
+     }
+ 
 @@ -3406,7 +3429,7 @@ static void llama_model_quantize_impl(const std::string & fname_inp, const std::
          if (!ctx_outs[i_split]) { ctx_outs[i_split].reset(gguf_init_empty()); }
          gguf_add_tensor(ctx_outs[i_split].get(), tensor);
@@ -1412,16 +1503,19 @@ index 7dc9cf36a..fcaa06c1a 100644
  
          if (metadata[i].allows_quantization) { metadata[i].target_type = llama_tensor_get_type(qs, params, tensor, default_type, metadata[i]); }
          else { metadata[i].target_type = tensor->type; }
-@@ -3822,7 +3845,7 @@ void llama_quant_free(const quantize_state_impl * qs) {
+@@ -3821,8 +3844,9 @@ void llama_quant_free(const quantize_state_impl * qs) {
+ 
  llama_model * llama_quant_model_from_metadata(const llama_quant_model_desc * desc) {
      struct llama_model_params mparams = llama_model_default_params();
-     const auto arch = llm_arch_from_string(desc->architecture);
+-    const auto arch = llm_arch_from_string(desc->architecture);
 -    auto * model = llama_model_create(arch, mparams);
-+    auto * model = llama_model_create(desc->architecture, arch, mparams);
++    const char * arch_str = (desc != nullptr && desc->architecture != nullptr) ? desc->architecture : "";
++    const auto arch = llm_arch_from_string(arch_str);
++    auto * model = llama_model_create(arch_str, arch, mparams);
      model->arch = arch;
  
      // infer llm_type: only LLM_TYPE_70B matters for quantization logic
-@@ -3845,7 +3868,7 @@ llama_model * llama_quant_model_from_metadata(const llama_quant_model_desc * des
+@@ -3845,7 +3869,7 @@ llama_model * llama_quant_model_from_metadata(const llama_quant_model_desc * des
  }
  
  bool llama_quant_tensor_allows_quantization(const quantize_state_impl * qs, const ggml_tensor * tensor) {
@@ -1448,7 +1542,7 @@ index 5a3223acf..90db43bf4 100644
      }
      return ctx->get_cparams().n_rs_seq;
 diff --git a/src/llama-vocab.cpp b/src/llama-vocab.cpp
-index 1d4c0d172..d105ee76c 100644
+index 1d4c0d172..8f94c2698 100644
 --- a/src/llama-vocab.cpp
 +++ b/src/llama-vocab.cpp
 @@ -5,6 +5,7 @@
@@ -1479,28 +1573,50 @@ index 1d4c0d172..d105ee76c 100644
  
      int max_token_len = 0; // used for optimizing longest token search
  
-@@ -2464,6 +2471,20 @@ void llama_vocab::impl::load(llama_model_loader & ml, const LLM_KV & kv) {
+@@ -2455,6 +2462,24 @@ void llama_vocab::impl::load(llama_model_loader & ml, const LLM_KV & kv) {
+             add_space_prefix = false;
+             escape_whitespaces = false;
+             clean_spaces = true;
++            llama_vocab_pre_resolved custom_pre;
++            const bool has_custom_pre =
++                !tokenizer_pre.empty() &&
++                llama_vocab_lookup_registered_pre_tokenizer(tokenizer_pre, custom_pre);
++            auto apply_custom_pre = [&](llama_vocab_pre_resolved && resolved) {
++                pre_type               = LLAMA_VOCAB_PRE_TYPE_DEFAULT;
++                has_custom_pre_regexes = true;
++                custom_pre_regex_exprs = std::move(resolved.regex_exprs);
++                custom_pre_byte_encode = resolved.byte_encode;
++                clean_spaces           = resolved.clean_spaces;
++                ignore_merges          = resolved.ignore_merges;
++                add_bos                = resolved.add_bos;
++                add_space_prefix       = resolved.add_space_prefix;
++                escape_whitespaces     = resolved.escape_whitespaces;
++                if (resolved.clear_special_bos) {
++                    special_bos_id = LLAMA_TOKEN_NULL;
++                }
++            };
+             if (tokenizer_pre.empty()) {
+                 LLAMA_LOG_WARN("%s: missing pre-tokenizer type, using: 'default'\n", __func__);
+                 LLAMA_LOG_WARN("%s:                                             \n", __func__);
+@@ -2464,6 +2489,8 @@ void llama_vocab::impl::load(llama_model_loader & ml, const LLM_KV & kv) {
                  LLAMA_LOG_WARN("%s: ************************************        \n", __func__);
                  LLAMA_LOG_WARN("%s:                                             \n", __func__);
                  pre_type = LLAMA_VOCAB_PRE_TYPE_DEFAULT;
-+            } else if (llama_vocab_pre_resolved custom_pre;
-+                       llama_vocab_lookup_registered_pre_tokenizer(tokenizer_pre, custom_pre)) {
-+                pre_type               = LLAMA_VOCAB_PRE_TYPE_DEFAULT;
-+                has_custom_pre_regexes = true;
-+                custom_pre_regex_exprs = std::move(custom_pre.regex_exprs);
-+                custom_pre_byte_encode = custom_pre.byte_encode;
-+                clean_spaces           = custom_pre.clean_spaces;
-+                ignore_merges          = custom_pre.ignore_merges;
-+                add_bos                = custom_pre.add_bos;
-+                add_space_prefix       = custom_pre.add_space_prefix;
-+                escape_whitespaces     = custom_pre.escape_whitespaces;
-+                if (custom_pre.clear_special_bos) {
-+                    special_bos_id = LLAMA_TOKEN_NULL;
-+                }
++            } else if (has_custom_pre && custom_pre.override_builtin) {
++                apply_custom_pre(std::move(custom_pre));
              } else if (tokenizer_pre == "flint") {
                  pre_type = LLAMA_VOCAB_PRE_TYPE_FLINT;
                  clean_spaces = false;
-@@ -4385,6 +4406,15 @@ enum llama_vocab_pre_type llama_vocab::get_pre_type() const {
+@@ -2779,6 +2806,8 @@ void llama_vocab::impl::load(llama_model_loader & ml, const LLM_KV & kv) {
+                 tokenizer_pre == "zonos3") {
+                 pre_type = LLAMA_VOCAB_PRE_TYPE_ZONOS3;
+                 clean_spaces = false;
++            } else if (has_custom_pre) {
++                apply_custom_pre(std::move(custom_pre));
+             } else {
+                 throw std::runtime_error(format("unknown pre-tokenizer type: '%s'", tokenizer_pre.c_str()));
+             }
+@@ -4385,6 +4414,15 @@ enum llama_vocab_pre_type llama_vocab::get_pre_type() const {
      return pimpl->pre_type;
  }
  
@@ -1559,11 +1675,12 @@ index 92dcb137f..5ac8865b3 100644
      target_link_libraries(test-chat PRIVATE server-context)
 diff --git a/tests/test-model-plugin.cpp b/tests/test-model-plugin.cpp
 new file mode 100644
-index 000000000..16a51bb45
+index 000000000..48507e261
 --- /dev/null
 +++ b/tests/test-model-plugin.cpp
-@@ -0,0 +1,510 @@
+@@ -0,0 +1,711 @@
 +#include "llama-model-plugin.h"
++#include "llama-model-plugin-internal.h"
 +
 +#include "ggml-backend.h"
 +#include "ggml.h"
@@ -1580,7 +1697,9 @@ index 000000000..16a51bb45
 +#include <cstdio>
 +#include <cstring>
 +#include <memory>
++#include <stdexcept>
 +#include <string>
++#include <thread>
 +#include <vector>
 +
 +static int g_failures = 0;
@@ -1783,11 +1902,33 @@ index 000000000..16a51bb45
 +
 +    CHECK(llama_register_model_plugin(&valid));
 +    plugin_unreg_guard guard{"validation-arch"};
-+    CHECK(llama_find_model_plugin("validation-arch") != nullptr);
++    llama_model_plugin_desc found = {};
++    CHECK(llama_find_model_plugin("validation-arch", &found));
++    CHECK(found.arch_name != nullptr && std::strcmp(found.arch_name, "validation-arch") == 0);
++    CHECK(!llama_find_model_plugin("validation-arch", nullptr));
 +    CHECK(!llama_register_model_plugin(&valid)); // duplicate rejected
 +    CHECK(llama_unregister_model_plugin("validation-arch"));
 +    CHECK(!llama_unregister_model_plugin("validation-arch"));
-+    CHECK(llama_find_model_plugin("validation-arch") == nullptr);
++    CHECK(!llama_find_model_plugin("validation-arch", &found));
++    // Tombstone keeps found.arch_name readable after unregister
++    CHECK(found.arch_name != nullptr && std::strcmp(found.arch_name, "validation-arch") == 0);
++
++    // Null model capability checks and null quant architecture guard
++    CHECK(!llama_model_is_recurrent(nullptr));
++    CHECK(!llama_model_is_hybrid(nullptr));
++    CHECK(!llama_model_is_diffusion(nullptr));
++    {
++        llama_quant_model_desc bad_desc = {};
++        bad_desc.architecture = nullptr;
++        bad_desc.n_layer = 1;
++        bool threw = false;
++        try {
++            (void) llama_quant_model_from_metadata(&bad_desc);
++        } catch (const std::runtime_error &) {
++            threw = true;
++        }
++        CHECK(threw);
++    }
 +
 +    // Pre-tokenizer descriptor validation
 +    static const char * const kPatterns[] = {"[^:]+|:"};
@@ -1795,6 +1936,7 @@ index 000000000..16a51bb45
 +        /*.abi_version       =*/ LLAMA_VOCAB_PRE_ABI_VERSION,
 +        /*.struct_size       =*/ sizeof(llama_vocab_pre_desc),
 +        /*.pre_name          =*/ "validation-pre",
++        /*.override_builtin  =*/ false,
 +        /*.regex_exprs       =*/ kPatterns,
 +        /*.n_regex_exprs     =*/ 1,
 +        /*.byte_encode       =*/ true,
@@ -1860,7 +2002,8 @@ index 000000000..16a51bb45
 +        CHECK(g_override_factory_calls.load(std::memory_order_relaxed) == 0);
 +        CHECK(!llama_model_is_hybrid(m.get()));
 +    }
-+    CHECK(llama_find_model_plugin("llama") == nullptr);
++    llama_model_plugin_desc found = {};
++    CHECK(!llama_find_model_plugin("llama", &found));
 +
 +    auto with_override = no_override;
 +    with_override.override_builtin = true;
@@ -1874,7 +2017,178 @@ index 000000000..16a51bb45
 +        CHECK(llama_model_is_hybrid(m.get()));
 +        CHECK(llama_model_rope_type(m.get()) == LLAMA_ROPE_TYPE_NEOX);
 +    }
-+    CHECK(llama_find_model_plugin("llama") == nullptr);
++    CHECK(!llama_find_model_plugin("llama", &found));
++}
++
++static void test_concurrent_lookup_and_unregister() {
++    auto caps = llama_model_capabilities_default();
++    caps.is_hybrid = true;
++
++    llama_model_plugin_desc custom = {
++        /*.abi_version      =*/ LLAMA_MODEL_PLUGIN_ABI_VERSION,
++        /*.struct_size      =*/ sizeof(llama_model_plugin_desc),
++        /*.arch_name        =*/ "concurrent-arch",
++        /*.override_builtin =*/ false,
++        /*.caps             =*/ caps,
++        /*.create_model     =*/ create_synthetic_model,
++        /*.quant_role       =*/ nullptr,
++    };
++
++    std::atomic<bool> stop{false};
++    std::vector<std::thread> readers;
++    for (int t = 0; t < 4; ++t) {
++        readers.emplace_back([&]() {
++            while (!stop.load(std::memory_order_relaxed)) {
++                llama_model_plugin_desc desc = {};
++                if (llama_find_model_plugin("concurrent-arch", &desc)) {
++                    CHECK(desc.arch_name != nullptr && std::strcmp(desc.arch_name, "concurrent-arch") == 0);
++                }
++                llama_model_plugin_desc copy = {};
++                std::string copy_arch;
++                if (llama_copy_model_plugin("concurrent-arch", copy, copy_arch)) {
++                    CHECK(copy.arch_name == copy_arch.c_str());
++                    CHECK(copy_arch == "concurrent-arch");
++                }
++                (void) llm_arch_is_hybrid("concurrent-arch", LLM_ARCH_UNKNOWN);
++            }
++        });
++    }
++
++    for (int i = 0; i < 500; ++i) {
++        CHECK(llama_register_model_plugin(&custom));
++        CHECK(llama_unregister_model_plugin("concurrent-arch"));
++    }
++    stop.store(true, std::memory_order_relaxed);
++    for (auto & r : readers) {
++        r.join();
++    }
++}
++
++static void test_vocab_override_builtin_precedence() {
++    static const char * const kSplitApostropheRegex[] = {
++        "[^']+|'",
++    };
++    auto build_gpt2_pre_model = []() -> llama_model * {
++        struct gguf_context * gguf = gguf_init_empty();
++        if (gguf == nullptr) {
++            return nullptr;
++        }
++        const uint32_t n_embd = 8;
++        const uint32_t n_head = 2;
++        const uint32_t n_layer = 1;
++        const uint32_t n_ctx = 32;
++
++        gguf_set_val_str(gguf, "general.architecture", "llama");
++        gguf_set_val_str(gguf, "general.name", "vocab-override-test");
++        gguf_set_val_u32(gguf, "llama.context_length", n_ctx);
++        gguf_set_val_u32(gguf, "llama.embedding_length", n_embd);
++        gguf_set_val_u32(gguf, "llama.block_count", n_layer);
++        gguf_set_val_u32(gguf, "llama.attention.head_count", n_head);
++        gguf_set_val_u32(gguf, "llama.attention.head_count_kv", n_head);
++
++        const char * tokens[] = {"<unk>", "<s>", "</s>", "foo", "'", "s", "'s"};
++        const int32_t tok_types[] = {3, 3, 3, 1, 1, 1, 1};
++        const char * merges[] = {"f o", "fo o", "' s"};
++        gguf_set_val_str(gguf, "tokenizer.ggml.model", "gpt2");
++        gguf_set_val_str(gguf, "tokenizer.ggml.pre", "gpt-2");
++        gguf_set_arr_str(gguf, "tokenizer.ggml.tokens", tokens, 7);
++        gguf_set_arr_data(gguf, "tokenizer.ggml.token_type", GGUF_TYPE_INT32, tok_types, 7);
++        gguf_set_arr_str(gguf, "tokenizer.ggml.merges", merges, 3);
++        gguf_set_val_u32(gguf, "tokenizer.ggml.unknown_token_id", 0);
++        gguf_set_val_u32(gguf, "tokenizer.ggml.bos_token_id", 1);
++        gguf_set_val_u32(gguf, "tokenizer.ggml.eos_token_id", 2);
++
++        struct ggml_init_params gp = { ggml_tensor_overhead() * 16, nullptr, true };
++        ggml_context * tctx = ggml_init(gp);
++        auto add_t = [&](const char * name, int64_t ne0, int64_t ne1) {
++            ggml_tensor * t = ne1 > 0
++                ? ggml_new_tensor_2d(tctx, GGML_TYPE_F32, ne0, ne1)
++                : ggml_new_tensor_1d(tctx, GGML_TYPE_F32, ne0);
++            ggml_set_name(t, name);
++            gguf_add_tensor(gguf, t);
++        };
++        add_t("token_embd.weight", n_embd, 7);
++        add_t("output_norm.weight", n_embd, 0);
++        add_t("blk.0.attn_norm.weight", n_embd, 0);
++        add_t("blk.0.attn_q.weight", n_embd, n_embd);
++        add_t("blk.0.attn_k.weight", n_embd, n_embd);
++        add_t("blk.0.attn_v.weight", n_embd, n_embd);
++        add_t("blk.0.attn_output.weight", n_embd, n_embd);
++        add_t("blk.0.ffn_norm.weight", n_embd, 0);
++        add_t("blk.0.ffn_gate.weight", n_embd, n_embd);
++        add_t("blk.0.ffn_up.weight", n_embd, n_embd);
++        add_t("blk.0.ffn_down.weight", n_embd, n_embd);
++
++        llama_model_params mparams = llama_model_default_params();
++        mparams.n_gpu_layers = 0;
++        mparams.vocab_only = true;
++        llama_model * model = llama_model_init_from_user(gguf, fill_synthetic_tensors, nullptr, mparams);
++        ggml_free(tctx);
++        gguf_free(gguf);
++        return model;
++    };
++
++    llama_vocab_pre_desc pre_no_override = {
++        /*.abi_version       =*/ LLAMA_VOCAB_PRE_ABI_VERSION,
++        /*.struct_size       =*/ sizeof(llama_vocab_pre_desc),
++        /*.pre_name          =*/ "gpt-2",
++        /*.override_builtin  =*/ false,
++        /*.regex_exprs       =*/ kSplitApostropheRegex,
++        /*.n_regex_exprs     =*/ 1,
++        /*.byte_encode       =*/ true,
++        /*.clean_spaces      =*/ false,
++        /*.ignore_merges     =*/ false,
++        /*.add_bos           =*/ false,
++        /*.add_space_prefix  =*/ false,
++        /*.escape_whitespaces=*/ false,
++        /*.clear_special_bos =*/ false,
++    };
++
++    CHECK(llama_vocab_register_pre_tokenizer(&pre_no_override));
++    {
++        pre_unreg_guard guard{"gpt-2"};
++        std::unique_ptr<llama_model> m(build_gpt2_pre_model());
++        CHECK(m != nullptr);
++        if (m != nullptr) {
++            const llama_vocab * vocab = llama_model_get_vocab(m.get());
++            std::vector<std::string> rx;
++            bool be = false;
++            CHECK(vocab->get_pre_type() == LLAMA_VOCAB_PRE_TYPE_GPT2);
++            CHECK(!vocab->get_custom_pre_regexes(rx, be));
++            std::vector<llama_token> tok_out(16);
++            const int32_t n_tok = llama_tokenize(
++                vocab, "foo's", 5, tok_out.data(), (int32_t) tok_out.size(), false, false);
++            CHECK(n_tok == 2);
++            if (n_tok == 2) {
++                CHECK(tok_out[0] == 3);
++                CHECK(tok_out[1] == 6);
++            }
++        }
++    }
++
++    auto pre_with_override = pre_no_override;
++    pre_with_override.override_builtin = true;
++    CHECK(llama_vocab_register_pre_tokenizer(&pre_with_override));
++    {
++        pre_unreg_guard guard{"gpt-2"};
++        std::unique_ptr<llama_model> m(build_gpt2_pre_model());
++        CHECK(m != nullptr);
++        if (m != nullptr) {
++            const llama_vocab * vocab = llama_model_get_vocab(m.get());
++            std::vector<std::string> rx;
++            bool be = false;
++            CHECK(vocab->get_custom_pre_regexes(rx, be));
++            std::vector<llama_token> tok_out(16);
++            const int32_t n_tok = llama_tokenize(
++                vocab, "foo's", 5, tok_out.data(), (int32_t) tok_out.size(), false, false);
++            CHECK(n_tok == 3);
++            if (n_tok == 3) {
++                CHECK(tok_out[0] == 3);
++                CHECK(tok_out[1] == 4);
++                CHECK(tok_out[2] == 5);
++            }
++        }
++    }
 +}
 +
 +static void test_synthetic_plugin_end_to_end() {
@@ -1885,6 +2199,7 @@ index 000000000..16a51bb45
 +        /*.abi_version       =*/ LLAMA_VOCAB_PRE_ABI_VERSION,
 +        /*.struct_size       =*/ sizeof(llama_vocab_pre_desc),
 +        /*.pre_name          =*/ "synthetic-plugin-pre",
++        /*.override_builtin  =*/ false,
 +        /*.regex_exprs       =*/ kColonSplitRegex,
 +        /*.n_regex_exprs     =*/ 1,
 +        /*.byte_encode       =*/ true,
@@ -2064,6 +2379,8 @@ index 000000000..16a51bb45
 +
 +    test_registration_validation();
 +    test_override_builtin_precedence();
++    test_concurrent_lookup_and_unregister();
++    test_vocab_override_builtin_precedence();
 +    test_synthetic_plugin_end_to_end();
 +
 +    llama_backend_free();

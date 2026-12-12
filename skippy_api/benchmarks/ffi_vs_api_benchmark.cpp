@@ -21,6 +21,7 @@
 #include "llama/batch.h"
 #include "llama/causal_readout.h"
 #include "llama/model_inventory.h"
+#include "llama/quiesced_context.h"
 #include "llama/stage_chain.h"
 #include "llama/stage_execution.h"
 #include "llama/vocab.h"
@@ -1040,9 +1041,11 @@ public:
     /// position zero instead of overflowing the context window.
     [[nodiscard]] bool reset(std::string& error) {
         for (Stage& stage : stages_) {
-            llama_synchronize(stage.session);
-            llama_memory_t memory = llama_get_memory(stage.session);
-            if (memory == nullptr || !llama_memory_seq_rm(memory, 0, -1, -1)) {
+            if (stage.session == nullptr ||
+                !skippy::llama::quiesced_memory_seq_rm(
+                    skippy::llama::quiesce(*stage.session),
+                    skippy::SequenceTarget::one(skippy::ValidSequenceId::zero()),
+                    skippy::PositionRange::all())) {
                 error = "failed to clear stage KV memory";
                 return false;
             }
@@ -1853,16 +1856,17 @@ private:
 
     [[nodiscard]] bool read_raw(const llama_model* model, llama_context* ctx, std::size_t fed_count,
                                 Scores& out, std::string& error) {
-        llama_synchronize(ctx);
-        llama_memory_t memory = llama_get_memory(ctx);
-        if (memory == nullptr || !llama_memory_seq_rm(memory, 0, -1, -1)) {
-            error = "failed to clear KV memory";
-            return false;
-        }
         const llama_vocab* const vocab = model != nullptr ? llama_model_get_vocab(model) : nullptr;
         const std::int32_t n_vocab = vocab != nullptr ? llama_vocab_n_tokens(vocab) : 0;
         if (ctx == nullptr || n_vocab <= 0 || fed_count == 0U) {
             error = "invalid session state for raw readout";
+            return false;
+        }
+        if (!skippy::llama::quiesced_memory_seq_rm(
+                skippy::llama::quiesce(*ctx),
+                skippy::SequenceTarget::one(skippy::ValidSequenceId::zero()),
+                skippy::PositionRange::all())) {
+            error = "failed to clear KV memory";
             return false;
         }
         const auto pos_per_embd = skippy::llama::PosPerEmbedding::from_model(model);

@@ -697,9 +697,11 @@ std::expected<void, StateFailure> import_checkpoint(StagedSession& session,
 
 // NOLINTBEGIN(skippy-no-raw-pointer): borrowed non-owning llama_context handle for external/staged lanes
 
-std::expected<std::size_t, StateFailure> borrowed_state_size(llama_context* ctx, SequenceId seq_id,
-                                                             StateRangeSpec range,
-                                                             bool full_state) noexcept {
+namespace {
+
+std::expected<std::pair<ValidSequenceId, llama_state_seq_flags>, StateFailure>
+validate_borrowed_state_args(llama_context* ctx, SequenceId seq_id, StateRangeSpec range,
+                             bool full_state) noexcept {
     if (ctx == nullptr) {
         return fail_with(StateErrorCode::InvalidArgument, "llama context is required");
     }
@@ -712,67 +714,83 @@ std::expected<std::size_t, StateFailure> borrowed_state_size(llama_context* ctx,
     }
     auto flags = resolve_state_flags(ctx, full_state);
     if (!flags) return std::unexpected(std::move(flags).error());
-    const QuiescedContext quiesced = quiesce(*ctx);
-    const std::size_t native_bytes =
-        llama_state_seq_get_size_ext(&quiesced.native(), valid_seq->raw(), *flags);
-    if (native_bytes == 0U) {
-        return std::size_t{0};
-    }
-    if (native_bytes > std::numeric_limits<std::size_t>::max() - skippy::kStateWireHeaderBytes) {
-        return fail_with(StateErrorCode::InvalidArgument, "sequence state size overflows");
-    }
-    return skippy::kStateWireHeaderBytes + native_bytes;
+    return std::pair<ValidSequenceId, llama_state_seq_flags>{*valid_seq, *flags};
 }
 
 std::expected<std::size_t, StateFailure>
-borrowed_export_state_into(llama_context* ctx, SequenceId seq_id, StateRangeSpec range,
-                           bool full_state, std::span<std::byte> output) noexcept {
-    if (ctx == nullptr) {
-        return fail_with(StateErrorCode::InvalidArgument, "llama context is required");
-    }
-    const auto valid_seq = skippy::ValidSequenceId::parse(seq_id);
-    if (!valid_seq) {
-        return fail_with(StateErrorCode::InvalidArgument, "sequence id must be non-negative");
-    }
-    if (auto valid = validate_state_range(range); !valid) {
-        return std::unexpected(std::move(valid).error());
-    }
-    auto flags = resolve_state_flags(ctx, full_state);
-    if (!flags) return std::unexpected(std::move(flags).error());
-    const QuiescedContext quiesced = quiesce(*ctx);
-    const std::size_t native_required =
-        llama_state_seq_get_size_ext(&quiesced.native(), valid_seq->raw(), *flags);
-    if (native_required == 0U) {
+quiesced_state_size_bytes(const QuiescedContext& quiesced, ValidSequenceId valid_seq,
+                          llama_state_seq_flags flags, std::size_t& out_native_bytes) noexcept {
+    out_native_bytes = llama_state_seq_get_size_ext(&quiesced.native(), valid_seq.raw(), flags);
+    if (out_native_bytes == 0U) {
         return std::size_t{0};
     }
-    if (native_required > std::numeric_limits<std::size_t>::max() - skippy::kStateWireHeaderBytes) {
+    if (out_native_bytes >
+        std::numeric_limits<std::size_t>::max() - skippy::kStateWireHeaderBytes) {
         return fail_with(StateErrorCode::InvalidArgument, "sequence state size overflows");
     }
-    const std::size_t total_required = skippy::kStateWireHeaderBytes + native_required;
-    if (output.size() < total_required) {
+    return skippy::kStateWireHeaderBytes + out_native_bytes;
+}
+
+std::expected<std::size_t, StateFailure>
+quiesced_export_state_into(const QuiescedContext& quiesced, ValidSequenceId valid_seq,
+                           llama_state_seq_flags flags, std::span<std::byte> output) noexcept {
+    std::size_t native_required = 0;
+    auto total_required = quiesced_state_size_bytes(quiesced, valid_seq, flags, native_required);
+    if (!total_required) return std::unexpected(std::move(total_required).error());
+    if (*total_required == 0U) {
+        return std::size_t{0};
+    }
+    if (output.size() < *total_required) {
         return fail_with(StateErrorCode::BufferTooSmall, "state output buffer is too small");
     }
     skippy::encode_state_wire_header(current_state_wire_header(),
                                      output.first<skippy::kStateWireHeaderBytes>());
     const std::size_t written = quiesced_state_seq_get_data(
-        quiesced, output.subspan(skippy::kStateWireHeaderBytes), *valid_seq, *flags);
+        quiesced, output.subspan(skippy::kStateWireHeaderBytes), valid_seq, flags);
     if (written != native_required) {
         return fail_with(StateErrorCode::RuntimeError, "failed to export sequence state");
     }
     return skippy::kStateWireHeaderBytes + written;
 }
 
+} // namespace
+
+std::expected<std::size_t, StateFailure> borrowed_state_size(llama_context* ctx, SequenceId seq_id,
+                                                             StateRangeSpec range,
+                                                             bool full_state) noexcept {
+    auto validated = validate_borrowed_state_args(ctx, seq_id, range, full_state);
+    if (!validated) return std::unexpected(std::move(validated).error());
+    const QuiescedContext quiesced = quiesce(*ctx);
+    std::size_t native_bytes = 0;
+    return quiesced_state_size_bytes(quiesced, validated->first, validated->second, native_bytes);
+}
+
+std::expected<std::size_t, StateFailure>
+borrowed_export_state_into(llama_context* ctx, SequenceId seq_id, StateRangeSpec range,
+                           bool full_state, std::span<std::byte> output) noexcept {
+    auto validated = validate_borrowed_state_args(ctx, seq_id, range, full_state);
+    if (!validated) return std::unexpected(std::move(validated).error());
+    const QuiescedContext quiesced = quiesce(*ctx);
+    return quiesced_export_state_into(quiesced, validated->first, validated->second, output);
+}
+
 std::expected<std::vector<std::byte>, StateFailure>
 borrowed_export_state(llama_context* ctx, SequenceId seq_id, StateRangeSpec range,
                       bool full_state) noexcept {
-    auto required = borrowed_state_size(ctx, seq_id, range, full_state);
+    auto validated = validate_borrowed_state_args(ctx, seq_id, range, full_state);
+    if (!validated) return std::unexpected(std::move(validated).error());
+    const QuiescedContext quiesced = quiesce(*ctx);
+    std::size_t native_bytes = 0;
+    auto required =
+        quiesced_state_size_bytes(quiesced, validated->first, validated->second, native_bytes);
     if (!required) return std::unexpected(std::move(required).error());
     if (*required == 0U) {
         return std::vector<std::byte>{};
     }
     try {
         std::vector<std::byte> out(*required);
-        auto written = borrowed_export_state_into(ctx, seq_id, range, full_state, out);
+        auto written =
+            quiesced_export_state_into(quiesced, validated->first, validated->second, out);
         if (!written) return std::unexpected(std::move(written).error());
         out.resize(std::min(*written, out.size()));
         return out;

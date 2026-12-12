@@ -62,7 +62,7 @@ static_assert(!std::is_constructible_v<QuiescedContext, llama_context&>);
 /// Clears all memory buffers attached to a quiesced context (`llama_memory_clear`).
 inline void quiesced_memory_clear(const QuiescedContext& quiesced, bool data) noexcept {
     if (llama_get_memory(&quiesced.native()) != nullptr) {
-        llama_synchronize(&quiesced.native());
+        // NOLINTNEXTLINE(skippy-preceded-by): QuiescedContext typestate proves llama_synchronize ran in quiesce()
         llama_memory_clear(llama_get_memory(&quiesced.native()), data);
     }
 }
@@ -107,7 +107,9 @@ quiesced_diffusion_device_sample(const QuiescedContext& quiesced, const llama_mo
                                  std::span<const float> uniforms, std::span<int> argmax,
                                  std::span<float> entropy, std::span<int> sampled,
                                  float inv_temp) noexcept {
-    (void)quiesced;
+    if (llama_get_model(&quiesced.native()) != &model) {
+        return false;
+    }
     if (uniforms.empty() || argmax.size() != uniforms.size() || entropy.size() != uniforms.size() ||
         sampled.size() != uniforms.size()) {
         return false;

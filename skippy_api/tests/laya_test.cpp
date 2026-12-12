@@ -523,4 +523,72 @@ RC_GTEST_PROP(LayaPlanReadPasses, PreservesGreedyPackingAndMarkerInvariants, ())
     RC_ASSERT(expected_seq == sequences.size());
 }
 
+#ifdef SKIPPY_HAS_LAYA
+TEST(LayaCEncode, RejectsNullInteriorBatchPointersWithoutCrashing) {
+    std::array<std::int32_t, 2> tokens{1, 2};
+    std::array<std::int32_t, 2> positions{0, 1};
+    std::array<std::int32_t, 2> seq_id{0, 0};
+    std::array<std::int32_t, 2> qtype{0, 0};
+    std::array<std::int32_t, kLayaMaxMarkers> marker_pos{};
+    std::array<std::int32_t, kLayaMaxMarkers> marker_mask{};
+    std::array<std::int32_t, 1> seq_start{0};
+    std::array<float, kLayaMaxMarkers> out_logits{};
+    std::array<float, 2> out_act_logits{};
+
+    const auto make_valid_batch = [&]() {
+        return laya_batch{
+            .n_tokens = 2,
+            .n_seqs = 1,
+            .tokens = tokens.data(),
+            .positions = positions.data(),
+            .seq_id = seq_id.data(),
+            .qtype = qtype.data(),
+            .marker_pos = marker_pos.data(),
+            .marker_mask = marker_mask.data(),
+            .seq_start = seq_start.data(),
+        };
+    };
+
+    using Mutator = void (*)(laya_batch&);
+    const std::array<Mutator, 7> null_field_mutators{
+        [](laya_batch& b) { b.tokens = nullptr; },
+        [](laya_batch& b) { b.positions = nullptr; },
+        [](laya_batch& b) { b.seq_id = nullptr; },
+        [](laya_batch& b) { b.qtype = nullptr; },
+        [](laya_batch& b) { b.marker_pos = nullptr; },
+        [](laya_batch& b) { b.marker_mask = nullptr; },
+        [](laya_batch& b) { b.seq_start = nullptr; },
+    };
+
+    for (const Mutator mutate : null_field_mutators) {
+        laya_batch batch = make_valid_batch();
+        mutate(batch);
+        std::array<char, 128> err{};
+        EXPECT_EQ(laya_c_encode(nullptr, &batch, out_logits.data(), out_logits.size(),
+                                out_act_logits.data(), out_act_logits.size(), err.data(),
+                                err.size()),
+                  -1);
+        EXPECT_NE(err[0], '\0');
+    }
+
+    {
+        const laya_batch batch = make_valid_batch();
+        std::array<char, 128> err{};
+        EXPECT_EQ(laya_c_encode(nullptr, &batch, nullptr, out_logits.size(), out_act_logits.data(),
+                                out_act_logits.size(), err.data(), err.size()),
+                  -1);
+        EXPECT_NE(err[0], '\0');
+    }
+
+    {
+        std::array<char, 128> err{};
+        EXPECT_EQ(laya_c_encode(nullptr, nullptr, out_logits.data(), out_logits.size(),
+                                out_act_logits.data(), out_act_logits.size(), err.data(),
+                                err.size()),
+                  -1);
+        EXPECT_NE(err[0], '\0');
+    }
+}
+#endif
+
 } // namespace

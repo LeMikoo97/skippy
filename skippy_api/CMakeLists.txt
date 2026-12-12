@@ -500,6 +500,8 @@ if(SKIPPY_API_BUILD_TESTS)
   gtest_discover_tests(skippy_api_tests)
 
   if(SKIPPY_BUILD_LLAMA)
+    target_compile_definitions(skippy_api_tests PRIVATE SKIPPY_HAS_LAYA=1)
+    target_link_libraries(skippy_api_tests PRIVATE Skippy::Laya)
     add_executable(skippy_api_llama_tests
         tests/workloads_test.cpp
         tests/context_logprobs_test.cpp

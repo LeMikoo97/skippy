@@ -1,4 +1,6 @@
 # Inherit skippy_api core rules; boundary isolation permits ggml/gguf in src/laya/.
+# `src/laya/laya.cpp` is the isolated ggml/gguf graph builder and C-ABI shim
+# where `ggml_tensor*` SSA nodes and C handle pointers are intrinsic.
 InheritParentConfig: true
 Checks: >
   skippy-no-lock-across-native-call,
@@ -6,3 +8,6 @@ Checks: >
   skippy-no-alloc-in-oom-handler,
   skippy-span-buffer-extent
 HeaderFilterRegex: '.*/skippy_api/(include|src)/.*'
+
+CheckOptions:
+  skippy-no-raw-pointer.AllowedFiles: 'src/laya/laya\.cpp$'

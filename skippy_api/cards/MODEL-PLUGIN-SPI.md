@@ -15,7 +15,7 @@ Retaining custom/proprietary model families and parser workarounds inside `llama
 | Tier | Boundary / Registry | Keying | What It Eliminates from Fork Patches | Current Status |
 |---|---|---|---|---|
 | **Tier 0** | `ggml` + `gguf` direct (standalone library/target) | Separate entrypoint / C API | Whole model family (`src/models/*`, `tools/*`, CMake coupling into `libllama`) | Ready for `whisper.cpp`, `laya`; evaluated below for `diffusion-gemma` |
-| **Tier 1** | `llama_model_plugin_v1` (`include/llama-model-plugin.h`) | `general.architecture` string | `enum llm_arch` edits, 15 `switch (arch)` dispatch sites, shared `llama_hparams` / `LLM_TENSOR_*` fields, `generated/*.patch` shards | Implemented in `0066` + verified via `test-model-plugin` |
+| **Tier 1** | `llama_model_plugin_v1` (`include/llama-model-plugin.h`) | `general.architecture` string | `enum llm_arch` edits, 13 of 15 `switch (arch)` dispatch sites, shared `llama_hparams` / `LLM_TENSOR_*` fields, `generated/*.patch` shards | Implemented in `0066` + verified via `test-model-plugin` |
 | **Tier 2a** | `llama_vocab_register_pre_tokenizer` (`include/llama-model-plugin.h`) | `tokenizer.ggml.pre` string | `enum llm_vocab_pre_type` edits & hardcoded branches in `src/llama-vocab.cpp` | Implemented in `0066` + verified via `test-model-plugin` |
 | **Tier 2b** | `skippy::ChatParserRegistry` (`skippy_api/include/chat_parser_registry.h`) | `ChatFormatId` / template matcher | Custom template/output parsers in `llama.cpp/common/chat.cpp` | Implemented in `skippy_api` + ASan tested |
 | **Tier 3** | `mtmd_projector_plugin_v1` *(conditional)* | `clip.projector_type` (`KEY_PROJ_TYPE`) | `PROJECTOR_TYPE_INKLING*` branches across `tools/mtmd/*` | Conditional on Monday (`inkling` v1 retention) |
@@ -52,19 +52,19 @@ Models that do not share KV cache management, batch scheduling, or Transformer b
 2. **Compile-time C++ inheritance fails loudly:** Out-of-tree subclasses of `llama_model_base` (via `llama_model_plugin_desc::create_model`) inherit `llama_model::load_hparams`, `load_tensors`, `create_memory`, and `build_graph`, so any upstream signature or `hparams` change turns into an immediate compiler error when rebuilding `skippy_models/` on a bump, while adding **0** indirection overhead at inference time.
 3. **ABI fingerprint isolation:** `include/llama-model-plugin.h` is intentionally **excluded** from `LLAMA_SKIPPY_ABI_HEADERS` in `src/CMakeLists.txt` (which feeds `llama_skippy_abi_fingerprint()` and Rust `bindgen` pins in `skippy-sys` / `skippy-ffi`), keeping the Rust host runtime decoupled from `llama.cpp` model-plugin registration internals.
 
-### Registry, Precedence & 15 `switch (arch)` Sites Replaced
+### Registry, Precedence & 13 Plugin-Wired `switch (arch)` Sites
 
-Defined in `include/llama-model-plugin.h` and `src/llama-model-plugin.{h,cpp}` (`llama-model-plugin-internal.h` for internal lookup helpers):
+Defined in `include/llama-model-plugin.h` and `src/llama-model-plugin.{h,cpp}` (`src/llama-model-plugin-internal.h` for internal snapshot lookup helpers):
 
-- **Versioned descriptor (`llama_model_plugin_desc`):** Carries `abi_version` (`LLAMA_MODEL_PLUGIN_ABI_VERSION == 1u`), `struct_size` (`sizeof(llama_model_plugin_desc)`), `arch_name` (`general.architecture` string), `override_builtin`, `struct llama_model_capabilities caps`, `create_model` factory (`llama_model * (*)(const llama_model_params *)`), and optional `quant_role` callback (`enum llama_model_quant_role`).
-- **Thread-safe registry & test isolation:** `llama_register_model_plugin`, `llama_unregister_model_plugin`, and `llama_find_model_plugin` validate `abi_version`, exact `struct_size`, non-empty `arch_name`, and non-null `create_model`, rejecting duplicates.
+- **Versioned descriptor (`llama_model_plugin_desc`):** Carries `abi_version` (`LLAMA_MODEL_PLUGIN_ABI_VERSION == 1u`), `struct_size` (`sizeof(llama_model_plugin_desc)`), `arch_name` (`general.architecture` string), `override_builtin`, `struct llama_model_capabilities caps`, `create_model` factory (`llama_model * (*)(const llama_model_params *)`), and optional `quant_role` callback (`enum llama_model_quant_role`, receiving `LLAMA_FTYPE_ALL_F32` during eligibility checks).
+- **Thread-safe registry & UAF-free lookup:** `llama_register_model_plugin`, `llama_unregister_model_plugin`, and `llama_find_model_plugin(arch_name, out)` validate `abi_version`, exact `struct_size`, non-empty `arch_name`, and non-null `create_model`, rejecting duplicates. Unregistered entries retire into a process-lifetime tombstone vector so `out->arch_name` remains valid across concurrent unregistration.
 - **`override_builtin` precedence:**
   - During `llama_model_mapping` (`src/llama-model.cpp`), an out-of-tree plugin whose `arch_name` matches a built-in architecture only replaces the built-in `llama_model` factory and capability dispatch when `override_builtin == true`; otherwise built-in architectures retain precedence.
-  - Internal lookup (`llama_find_model_plugin_effective(arch_name, arch)` and `llama_find_model_plugin_override(arch)`) ensures `llama-arch.cpp` capability queries respect `override_builtin` consistently even where only `llm_arch` is passed.
-- **15 `switch (arch)` sites wired to plugins:**
-  - `8` in `src/llama-arch.cpp` (lines `1601, 1618, 1658, 1674, 1704, 1725, 1779, 1794`: `llm_arch_is_recurrent`, `llm_arch_is_hybrid`, `llm_arch_is_diffusion`, `llm_arch_supports_rs_rollback`, `llm_arch_supports_mixed_batch`, `llm_arch_supports_sm_tensor`, `llm_arch_mmid_down_bf16`, `llama_arch_supports_save`).
-  - `6` in `src/llama-model.cpp` (lines `48, 2347, 3170, 3957, 4299, 4312`: `llama_model_mapping`, `prism.hadamard` quantisation constraint check, `llama_model::create_memory`, `llama_model_rope_type`, `llama_model_has_encoder`, `llama_model_has_decoder`).
-  - `1` in `src/llama-context.cpp` (line `994`: single-sequence worst-case reserve heuristic, plus `reserve_single_seq_worst_case` and `wants_mtp_ctx_other` checks).
+  - Internal snapshot lookup (`llama_copy_model_plugin` via `llama_find_model_plugin_effective` and `llama_find_model_plugin_override` in `src/llama-arch.cpp`) copies the descriptor and `arch_name` under `shared_lock` and respects `override_builtin` consistently even where only `llm_arch` is passed.
+- **13 `switch (arch)` sites wired to plugins (of 15 total across `llama-arch.cpp`, `llama-model.cpp`, and `llama-context.cpp`):**
+  - `7` wired in `src/llama-arch.cpp` (`llm_arch_is_recurrent`, `llm_arch_is_hybrid`, `llm_arch_is_diffusion`, `llm_arch_supports_rs_rollback`, `llm_arch_supports_mixed_batch`, `llm_arch_supports_sm_tensor`, `llama_arch_supports_save`). `llm_arch_mmid_down_bf16` is intentionally not plugin-wired yet.
+  - `5` wired in `src/llama-model.cpp` (`llama_model_mapping` via `llama_model_create`, `llama_model::create_memory`, `llama_model_rope_type`, `llama_model_has_encoder`, `llama_model_has_decoder`). The `prism.hadamard` quantisation check is intentionally not plugin-wired yet.
+  - `1` wired in `src/llama-context.cpp` (single-sequence worst-case reserve heuristic, plus `reserve_single_seq_worst_case` and `wants_mtp_ctx_other` checks).
 - **Virtual `llama_model::create_memory(...)`:** Made `virtual` on `llama_model`, keeping the existing built-in `switch (arch)` as the base fallback while letting plugins return custom `llama_memory_i *` (or `nullptr` for non-KV architectures).
 - **Plugin-private `Hparams` + `LayerTensors` via string-keyed APIs:**
   - Subclasses of `llama_model_base` store family-specific fields privately on the derived `llama_model` and layer structs, reading metadata via string-keyed `llama_model_loader::get_key<T>(const std::string &, ...)` / `get_arr<T>(const std::string &, ...)` (explicitly instantiated in `src/llama-model-loader.cpp` for `libllama` shared-library linkage) and allocating weights via string-keyed `llama_model_loader::create_tensor(..., const std::string & tensor_name, llm_tensor_layer, ggml_op, bid, ...)`.
@@ -81,8 +81,8 @@ Defined in `include/llama-model-plugin.h` and `src/llama-model-plugin.{h,cpp}` (
 
 Custom models frequently require a bespoke BPE regex pre-tokenisation list and flags (`byte_encode`, `clean_spaces`, `ignore_merges`, `add_bos`, `add_space_prefix`, `escape_whitespaces`, `clear_special_bos`).
 
-- `llama_vocab_pre_desc` (`LLAMA_VOCAB_PRE_ABI_VERSION == 1u`) registers a named `pre_name` via `llama_vocab_register_pre_tokenizer` / `llama_vocab_unregister_pre_tokenizer`.
-- `src/llama-vocab.cpp` checks `llama_vocab_lookup_registered_pre_tokenizer(tokenizer_pre, ...)` **before** built-in `tokenizer_pre` branches, bypassing `enum llm_vocab_pre_type` additions cleanly while keeping custom regexes isolated per vocab instance.
+- `llama_vocab_pre_desc` (`LLAMA_VOCAB_PRE_ABI_VERSION == 1u`, carrying `override_builtin`) registers a named `pre_name` via `llama_vocab_register_pre_tokenizer` / `llama_vocab_unregister_pre_tokenizer`.
+- `src/llama-vocab.cpp` checks `llama_vocab_lookup_registered_pre_tokenizer(tokenizer_pre, ...)` before built-in `tokenizer_pre` branches when `override_builtin == true`, and otherwise falls back to registered pre-tokenisers after built-in branches, bypassing `enum llm_vocab_pre_type` additions cleanly while keeping custom regexes isolated per vocab instance.
 
 ### Tier 2b: `skippy::ChatParserRegistry` (Host Side, Outside `common/chat.cpp`)
 
