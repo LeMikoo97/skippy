@@ -356,9 +356,12 @@ impl StageSession {
             return Ok(self.chat_sampler_configured && self.sampler.is_some());
         };
         let policy = cfg.to_sampling_policy()?;
+        let allow_backend_attach = cfg.enabled;
         if self.sampler.is_some() {
             if self.sampler_policy.as_ref() == Some(&policy) {
-                self.try_attach_sampler_to_context();
+                if allow_backend_attach {
+                    self.try_attach_sampler_to_context();
+                }
                 return Ok(true);
             }
             let reused = self
@@ -369,7 +372,9 @@ impl StageSession {
                 .map_err(chat_sampler_error)?;
             if reused {
                 self.sampler_policy = Some(policy);
-                self.try_attach_sampler_to_context();
+                if allow_backend_attach {
+                    self.try_attach_sampler_to_context();
+                }
                 return Ok(true);
             }
             let chat_metadata = if self.chat_sampler_configured {
@@ -395,7 +400,9 @@ impl StageSession {
                 sampler.mark_verifying();
             }
             self.sampler_policy = Some(policy);
-            self.try_attach_sampler_to_context();
+            if allow_backend_attach {
+                self.try_attach_sampler_to_context();
+            }
             return Ok(true);
         }
         let sampler_cfg = skippy::ChatSamplerConfig {
@@ -409,7 +416,9 @@ impl StageSession {
         sampler.reset(self.token_count);
         self.sampler = Some(sampler);
         self.sampler_policy = Some(policy);
-        self.try_attach_sampler_to_context();
+        if allow_backend_attach {
+            self.try_attach_sampler_to_context();
+        }
         Ok(true)
     }
 
