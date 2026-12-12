@@ -167,8 +167,8 @@ TEST(AsrLanguage, AnEnglishOnlyModelNeitherTranslatesNorHearsAnotherLanguage) {
     EXPECT_EQ(skippy::resolve_asr_language("auto", false, false), std::string("auto"));
     EXPECT_EQ(skippy::resolve_asr_language("en", false, false), std::string("en"));
 
-    for (const auto [language, translate] : {std::pair{"", true}, std::pair{"en", true},
-                                             std::pair{"de", false}, std::pair{"de", true}}) {
+    for (const auto& [language, translate] : {std::pair{"", true}, std::pair{"en", true},
+                                              std::pair{"de", false}, std::pair{"de", true}}) {
         const auto failure = skippy::resolve_asr_language(language, translate, false);
         ASSERT_FALSE(failure.has_value()) << language << " translate=" << translate;
         EXPECT_EQ(failure.error().kind, AsrErrorKind::InvalidArgument);

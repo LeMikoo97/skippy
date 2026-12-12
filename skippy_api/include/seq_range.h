@@ -57,29 +57,26 @@ struct AllSequences {
 class SequenceTarget {
 public:
     [[nodiscard]] static constexpr SequenceTarget one(ValidSequenceId seq) noexcept {
-        return SequenceTarget{seq};
+        return SequenceTarget{std::optional<ValidSequenceId>{seq}};
     }
 
     [[nodiscard]] static constexpr SequenceTarget all() noexcept {
-        return SequenceTarget{AllSequences{}};
+        return SequenceTarget{std::nullopt};
     }
 
-    [[nodiscard]] constexpr bool is_all() const noexcept {
-        return std::holds_alternative<AllSequences>(value_);
-    }
+    [[nodiscard]] constexpr bool is_all() const noexcept { return !value_.has_value(); }
 
     [[nodiscard]] constexpr std::optional<ValidSequenceId> sequence() const noexcept {
-        if (is_all()) return std::nullopt;
-        return *std::get_if<ValidSequenceId>(&value_);
+        return value_;
     }
 
     friend constexpr bool operator==(SequenceTarget, SequenceTarget) = default;
 
 private:
-    explicit constexpr SequenceTarget(std::variant<ValidSequenceId, AllSequences> value) noexcept
+    explicit constexpr SequenceTarget(std::optional<ValidSequenceId> value) noexcept
         : value_(value) {}
 
-    std::variant<ValidSequenceId, AllSequences> value_;
+    std::optional<ValidSequenceId> value_;
 };
 
 static_assert(!std::is_default_constructible_v<SequenceTarget>);
