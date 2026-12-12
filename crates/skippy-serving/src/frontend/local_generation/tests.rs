@@ -969,6 +969,128 @@ fn unreadable_logprobs_fail_the_request() {
 }
 
 #[test]
+fn decode_headroom_evicts_idle_prefixes_without_recording_prompt_end_checkpoint() {
+    use crate::frontend::local_generation::token_generation::KvRecordResult;
+    use crate::kv_integration::RadixResidentEntry;
+    use skippy_runtime::{MemoryCacheCapabilities, ModelStateKind};
+
+    let config = StageConfig {
+        run_id: "tight-pool-headroom-only".to_string(),
+        topology_id: "tight-pool-headroom-only".to_string(),
+        model_id: "tight-pool-headroom-only".to_string(),
+        ctx_size: 512,
+        lane_count: 1,
+        layer_end: 2,
+        n_batch: Some(64),
+        n_ubatch: Some(64),
+        kv_cache: Some(StageKvCacheConfig {
+            mode: StageKvCacheMode::LookupRecord,
+            max_entries: 32,
+            max_bytes: 0,
+            l2_max_bytes: 0,
+            l1_checkpoint_max_bytes: None,
+            min_tokens: 1,
+            shared_prefix_stride_tokens: 32,
+            shared_prefix_record_limit: 32,
+            exact_max_bytes: None,
+            codec: skippy_protocol::StageKvCacheCodec::Native,
+            prefill_admission: Default::default(),
+            retention: Default::default(),
+        }),
+        ..StageConfig::default()
+    };
+    let kv = Arc::new(
+        KvStageIntegration::from_loaded_model(
+            &config,
+            Some(ModelStateKind::Hybrid),
+            Some(MemoryCacheCapabilities {
+                resident: true,
+                resident_checkpoint: true,
+                resident_attention: true,
+                kv_recurrent: true,
+                full_state: true,
+            }),
+            None,
+        )
+        .unwrap()
+        .expect("hybrid resident prefix cache enabled"),
+    );
+    let seq_id = kv.resident_sequences.lock().unwrap().allocate().unwrap();
+    kv.radix
+        .lock()
+        .unwrap()
+        .insert_resident(
+            "stage",
+            &[1; 480],
+            480,
+            RadixResidentEntry {
+                page_id: "idle-prefix".into(),
+                seq_id,
+                token_count: 480,
+                recompute_cost: 480,
+                retention_priority: 0,
+            },
+        )
+        .unwrap();
+
+    let mut runtime_state = RuntimeState::new_modelless_with_capacity_for_test(1, 512);
+    runtime_state.modelless_batch_size_for_test = Some(64);
+    let runtime = Arc::new(Mutex::new(runtime_state));
+    let telemetry = Telemetry::new(None, 1, config.clone(), TelemetryLevel::Off);
+    let iteration_scheduler =
+        IterationScheduler::new(runtime.clone(), &config, 1, true, None, telemetry.clone())
+            .unwrap();
+    let runtime_lane_admission = runtime.lock().unwrap().lane_admission();
+    let model = LoadedModel::from_runtime(&runtime);
+    let backend = StageOpenAiBackend {
+        runtime,
+        model,
+        runtime_lane_admission,
+        workload: Default::default(),
+        config,
+        telemetry,
+        model_id: "tight-pool-headroom-only".to_string(),
+        default_max_tokens: 16,
+        request_defaults: EmbeddedOpenAiRequestDefaults::default().into(),
+        thinking: None,
+        ctx_size: 512,
+        mode: InferenceBackendMode::LocalRuntime,
+        draft: None,
+        speculative_window: 0,
+        adaptive_speculative_window: false,
+        ngram_max: 0,
+        speculative: SpeculativeDecodeConfig::default(),
+        speculation_governor: None,
+        runahead_governor: None,
+        generation_limit: Arc::new(GenerationConcurrencyController::fixed(1)),
+        generation_queue_depth: Arc::new(AtomicUsize::new(0)),
+        generation_queue_limit: 1,
+        generation_admission_timeout: Duration::from_secs(10),
+        generation_service_estimator: Arc::new(crate::frontend::GenerationServiceEstimator::new(1)),
+        generation_session_locks: Arc::new(Mutex::new(std::collections::BTreeMap::new())),
+        generation_token_budget: Arc::new(GenerationTokenBudget::new(512)),
+        hook_policy: None,
+        generation_receipt: None,
+        generation_lifecycle: None,
+        linear_proposal_ingress: None,
+        kv: Some(kv.clone()),
+        iteration_scheduler,
+        decision_calibration: None,
+    };
+
+    let mut record = KvRecordResult::default();
+    let decode_headroom_pending = backend.enqueue_decode_headroom("tight-session", &mut record);
+    assert!(!decode_headroom_pending);
+    assert_eq!(record.resident_enqueued_checkpoints, 0);
+    assert_eq!(record.proactive_eviction_status, "enqueued");
+    backend
+        .iteration_scheduler
+        .execute_runtime("drain-headroom", |_| Ok(()))
+        .unwrap();
+    assert_eq!(kv.radix.lock().unwrap().stats().resident_entries, 0);
+}
+
+#[test]
 fn saturated_command_queue_defers_decode_headroom_eviction_to_first_decode_on_tight_pool() {
     use crate::frontend::iteration_scheduler::iteration_work::IterationWork;
     use crate::frontend::local_generation::token_generation::{DecodeState, KvRecordResult};
