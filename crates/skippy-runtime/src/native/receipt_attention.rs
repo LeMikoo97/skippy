@@ -163,6 +163,7 @@ unsafe extern "C" fn deliver_rows(user_data: *mut c_void, ubatch: *const Receipt
     let (state, u) = unsafe { (&mut *user_data.cast::<RowsState>(), &*ubatch) };
     // unwinding out of a callback the native side called would abort
     let rows = catch_unwind(AssertUnwindSafe(|| {
+        super::receipts::validate_ubatch_header(u)?;
         unsafe { tensor_views(u) }.map(|tensors| {
             tensors
                 .into_iter()

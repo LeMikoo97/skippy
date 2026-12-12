@@ -347,14 +347,19 @@ unsafe fn columns<'a, T>(pointer: *const T, n: usize, what: &str) -> Result<&'a 
     Ok(unsafe { std::slice::from_raw_parts(pointer, n) })
 }
 
-/// Builds a safe view of a native ubatch; `Err` carries the native reason
-/// the ubatch cannot be receipted.
-unsafe fn view<'a>(u: &'a ReceiptUbatch) -> Result<ReceiptUbatchView<'a>, String> {
+pub(super) fn validate_ubatch_header(u: &ReceiptUbatch) -> Result<(), String> {
     if u.abi_version != RECEIPT_STRUCT_ABI_VERSION
         || u.struct_size != std::mem::size_of::<ReceiptUbatch>() as u32
     {
         return Err("receipt ubatch ABI version or struct_size mismatch".to_string());
     }
+    Ok(())
+}
+
+/// Builds a safe view of a native ubatch; `Err` carries the native reason
+/// the ubatch cannot be receipted.
+unsafe fn view<'a>(u: &'a ReceiptUbatch) -> Result<ReceiptUbatchView<'a>, String> {
+    validate_ubatch_header(u)?;
     if !u.error.is_null() {
         return Err(unsafe { CStr::from_ptr(u.error) }
             .to_string_lossy()

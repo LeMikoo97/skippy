@@ -259,10 +259,20 @@ skippy-llama-api-tidy *CHECKS="":
       printf '%s\n' "plugin failed to load in $tidy: $plugin" >&2
       exit 1
     fi
-    cxxbridge_dir="$(find target -maxdepth 3 -path '*/cxxbridge' -type d 2>/dev/null | sort | head -1 || true)"
+    cargo_target="${CARGO_TARGET_DIR:-target}"
+    find_cxxbridge() {
+      local hit
+      hit="$(find "$cargo_target" -path '*/cxxbridge/include' -type d -exec ls -td {} + 2>/dev/null | head -1 || true)"
+      if [[ -n "$hit" ]]; then
+        printf '%s\n' "$hit"
+        return
+      fi
+      find "$cargo_target" -maxdepth 3 -path '*/cxxbridge' -type d -exec ls -td {} + 2>/dev/null | head -1 || true
+    }
+    cxxbridge_dir="$(find_cxxbridge)"
     if [[ -z "$cxxbridge_dir" ]]; then
       cargo check --locked -p skippy -p skippy-sys
-      cxxbridge_dir="$(find target -maxdepth 3 -path '*/cxxbridge' -type d | sort | head -1)"
+      cxxbridge_dir="$(find_cxxbridge)"
     fi
     load_args=(--load="$plugin")
     checks="${1:-}"
@@ -396,7 +406,7 @@ skippy-api-verify embed_model="" rerank_model="":
     cargo fmt -p skippy -p skippy-sys -- --check
     cargo clippy --locked -p skippy -p skippy-sys --all-targets -- -D warnings
     cargo check --locked -p skippy --features skippy-sys/dynamic-loader
-    uv run scripts/check-dynamic-stubs.py --build-dir target --require-archives
+    uv run scripts/check-dynamic-stubs.py --build-dir "${CARGO_TARGET_DIR:-target}" --require-archives
     if [[ -n "{{embed_model}}" ]]; then export SKIPPY_TEST_MODEL="{{embed_model}}"; fi
     if [[ -n "{{rerank_model}}" ]]; then export SKIPPY_TEST_RERANKER="{{rerank_model}}"; fi
     cargo test --locked -p skippy -p skippy-sys

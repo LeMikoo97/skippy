@@ -92,6 +92,7 @@ unsafe extern "C" fn deliver_glue(user_data: *mut c_void, ubatch: *const Receipt
 }
 
 unsafe fn collect(u: &ReceiptUbatch) -> std::result::Result<ReceiptGlueResult, String> {
+    super::receipts::validate_ubatch_header(u)?;
     if !u.error.is_null() {
         return Err(unsafe { CStr::from_ptr(u.error) }
             .to_string_lossy()

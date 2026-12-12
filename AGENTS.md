@@ -1,7 +1,7 @@
 # Skippy contributor instructions
 
-This private repository owns Skippy. Rust packages live under `crates/`;
-the separate Rust facade workspace lives under `skippy-api-rs/`, and the C++
+This private repository owns Skippy. Rust packages live under `crates/` and
+`skippy-api-rs/` (unified in the root Cargo workspace), and the C++
 facade lives under `skippy_api/`.
 
 Use Just for all builds. Prefer shell for CI orchestration and simple checks;

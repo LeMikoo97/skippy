@@ -117,7 +117,14 @@ def check_headers(
 
 
 def _select_build_dirs(root: Path) -> list[Path]:
-    """Select the build directory for a target root (newest only when nested)."""
+    """Select the build directory for a target root (newest only when nested).
+
+    When scanning a Cargo target root that contains both plain CMake build dirs
+    (e.g. target/skippy-api-verify) and Cargo skippy-sys OUT_DIR builds, prefer
+    the newest skippy-sys dynamic-loader build directory carrying dynamic_stubs
+    and bridge object files so cached dynamic-loader artifacts are never
+    shadowed by newer Standalone or standalone-CMake builds.
+    """
     if not root.exists():
         return []
     if any((root / name).is_file() for name in ARCHIVE_NAMES):
@@ -129,7 +136,16 @@ def _select_build_dirs(root: Path) -> list[Path]:
     if not candidates:
         return [root]
 
-    newest = max(candidates, key=lambda p: (p.stat().st_mtime_ns, str(p)))
+    dynamic_sys = [
+        p
+        for p in candidates
+        if p.parent.name == "build"
+        and p.parent.parent.name == "out"
+        and p.parent.parent.parent.name.startswith("skippy-sys-")
+        and any(p.parent.parent.rglob("*dynamic_stubs*.o"))
+    ]
+    pool = dynamic_sys if dynamic_sys else candidates
+    newest = max(pool, key=lambda p: (p.stat().st_mtime_ns, str(p)))
     return [newest.parent]
 
 
