@@ -12,6 +12,7 @@
 #include <expected>
 #include <filesystem>
 #include <iterator>
+#include <limits>
 #include <mutex>
 #include <ranges>
 #include <span>
