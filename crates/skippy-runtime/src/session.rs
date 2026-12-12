@@ -308,6 +308,32 @@ impl StageSession {
         self.chat_sampler_configured = false;
     }
 
+    fn try_attach_sampler_to_context(&mut self) {
+        let (Some(staged), Some(sampler)) = (self.staged.as_ref(), self.sampler.as_mut()) else {
+            return;
+        };
+        let ctx = staged.llama_context();
+        let seq_id = staged.sequence_id();
+        if !ctx.is_null() && seq_id >= 0 {
+            let _ = unsafe { sampler.attach_to_context(ctx, seq_id) };
+        }
+    }
+
+    fn retire_sampler_before_reconfigure(&mut self) -> bool {
+        let Some(sampler) = self.sampler.as_mut() else {
+            return false;
+        };
+        let was_verifying = sampler.metadata().backend_verifying;
+        if let Some(staged) = self.staged.as_ref() {
+            let ctx = staged.llama_context();
+            let seq_id = staged.sequence_id();
+            if !ctx.is_null() && seq_id >= 0 {
+                let _ = unsafe { sampler.retire_from_context(ctx, seq_id) };
+            }
+        }
+        was_verifying
+    }
+
     pub(crate) fn sync_native_session_position(&mut self, token_count: u64) -> Result<()> {
         let n_past = i32::try_from(token_count).context("session position exceeds i32")?;
         self.staged_mut()?.set_position(n_past).map_err(stage_error)
@@ -330,15 +356,20 @@ impl StageSession {
             return Ok(self.chat_sampler_configured && self.sampler.is_some());
         };
         let policy = cfg.to_sampling_policy()?;
-        if let Some(sampler) = self.sampler.as_mut() {
+        if self.sampler.is_some() {
             if self.sampler_policy.as_ref() == Some(&policy) {
+                self.try_attach_sampler_to_context();
                 return Ok(true);
             }
-            if sampler
+            let reused = self
+                .sampler
+                .as_mut()
+                .expect("sampler present")
                 .try_reuse(&policy, self.chat_sampler_configured, self.token_count)
-                .map_err(chat_sampler_error)?
-            {
+                .map_err(chat_sampler_error)?;
+            if reused {
                 self.sampler_policy = Some(policy);
+                self.try_attach_sampler_to_context();
                 return Ok(true);
             }
             let chat_metadata = if self.chat_sampler_configured {
@@ -355,10 +386,16 @@ impl StageSession {
                 chat_metadata,
                 configure_reasoning: true,
             };
+            let was_verifying = self.retire_sampler_before_reconfigure();
+            let sampler = self.sampler.as_mut().expect("sampler present");
             unsafe { sampler.reconfigure(self.model_raw.cast(), &sampler_cfg) }
                 .map_err(chat_sampler_error)?;
             sampler.reset(self.token_count);
+            if was_verifying {
+                sampler.mark_verifying();
+            }
             self.sampler_policy = Some(policy);
+            self.try_attach_sampler_to_context();
             return Ok(true);
         }
         let sampler_cfg = skippy::ChatSamplerConfig {
@@ -372,6 +409,7 @@ impl StageSession {
         sampler.reset(self.token_count);
         self.sampler = Some(sampler);
         self.sampler_policy = Some(policy);
+        self.try_attach_sampler_to_context();
         Ok(true)
     }
 
@@ -601,25 +639,41 @@ impl StageSession {
         if self.model_raw.is_null() {
             return Err(anyhow!("session has no native model"));
         }
-        let sampler_cfg = skippy::ChatSamplerConfig {
-            policy: policy.clone(),
-            chat_metadata,
-            configure_reasoning: sampling.is_some(),
-        };
-        if let Some(sampler) = self.sampler.as_mut() {
-            unsafe { sampler.reconfigure(self.model_raw.cast(), &sampler_cfg) }
-                .map_err(chat_sampler_error)?;
-            sampler.reset(prompt_token_count);
-        } else {
-            let mut sampler =
-                unsafe { skippy::ChatSampler::create(self.model_raw.cast(), &sampler_cfg) }
+        let mut reused = false;
+        if chat_metadata.is_none() {
+            if let Some(sampler) = self.sampler.as_mut() {
+                reused = sampler
+                    .try_reuse(&policy, false, prompt_token_count)
                     .map_err(chat_sampler_error)?;
-            sampler.reset(prompt_token_count);
-            self.sampler = Some(sampler);
+            }
+        }
+        if !reused {
+            let sampler_cfg = skippy::ChatSamplerConfig {
+                policy: policy.clone(),
+                chat_metadata,
+                configure_reasoning: sampling.is_some(),
+            };
+            if self.sampler.is_some() {
+                let was_verifying = self.retire_sampler_before_reconfigure();
+                let sampler = self.sampler.as_mut().expect("sampler present");
+                unsafe { sampler.reconfigure(self.model_raw.cast(), &sampler_cfg) }
+                    .map_err(chat_sampler_error)?;
+                sampler.reset(prompt_token_count);
+                if was_verifying {
+                    sampler.mark_verifying();
+                }
+            } else {
+                let mut sampler =
+                    unsafe { skippy::ChatSampler::create(self.model_raw.cast(), &sampler_cfg) }
+                        .map_err(chat_sampler_error)?;
+                sampler.reset(prompt_token_count);
+                self.sampler = Some(sampler);
+            }
         }
         self.sampler_metadata_json = Some(metadata_json.into_owned());
         self.sampler_policy = Some(policy);
         self.chat_sampler_configured = true;
+        self.try_attach_sampler_to_context();
         Ok(())
     }
 
