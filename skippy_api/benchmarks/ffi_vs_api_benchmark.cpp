@@ -1119,6 +1119,8 @@ private:
                                                     skippy::llama::StageDecodeInputs{
                                                         .input_frame = input_desc,
                                                         .input_payload = input,
+                                                        .mtp_tokens = {},
+                                                        .mtp_embeddings = {},
                                                         .glm_dsa_phase_hint = 1,
                                                     },
                                                     tokens.size());

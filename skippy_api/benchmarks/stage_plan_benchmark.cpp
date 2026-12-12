@@ -199,10 +199,6 @@ public:
     [[nodiscard]] llama_stage_planner* native() const { return native_; }
     [[nodiscard]] const StagePlanner& api() const { return *api_; }
 
-    /// The C consumer's whole materialization loop, including string copies.
-    [[nodiscard]] std::size_t materialize_native() const;
-    [[nodiscard]] std::size_t materialize_api() const;
-
 public:
     LayerRange range_;
     std::vector<skippy::probe::TensorInfo> tensors_;
@@ -365,124 +361,6 @@ StageHarness::materialize_native_plan(llama_stage_plan* plan) const {
     }
     if (!complete) return std::nullopt;
     return materialized;
-}
-
-std::size_t StageHarness::materialize_native() const {
-    llama_stage_plan* plan = nullptr;
-    std::array<char, 1024> err_buf{};
-    if (llama_stage_planner_realize_v1(native_, range_.start, range_.end, &plan, err_buf.data(),
-                                       err_buf.size()) != LLAMA_STAGE_PLAN_OK) {
-        return 0;
-    }
-
-    llama_stage_plan_desc_v1 desc{};
-    desc.abi_version = LLAMA_STAGE_PLAN_DESC_V1_ABI_VERSION;
-    desc.struct_size = sizeof(desc);
-    if (llama_stage_plan_describe_v1(plan, &desc, err_buf.data(), err_buf.size()) !=
-        LLAMA_STAGE_PLAN_OK) {
-        llama_stage_plan_free(plan);
-        return 0;
-    }
-
-    // Retain what is read: the facade builds owned values, so a getter loop
-    // that throws its strings away would compare unlike work.
-    std::size_t total = 0;
-    std::vector<std::string> retained;
-    const auto read = [&](llama_stage_plan_string_ref_v1 reference) {
-        const char* data = nullptr;
-        std::size_t length = 0;
-        if (llama_stage_plan_string_v1(plan, reference, &data, &length, err_buf.data(),
-                                       err_buf.size()) != LLAMA_STAGE_PLAN_OK) {
-            return;
-        }
-        retained.emplace_back(data, length);
-        total += length;
-    };
-    read(desc.package_id);
-    read(desc.plan_id);
-    read(desc.execution_contract);
-
-    for (std::size_t resident = 0; resident < desc.resident_tensor_count; ++resident) {
-        llama_stage_plan_value_desc_v1 value{};
-        value.abi_version = LLAMA_STAGE_PLAN_VALUE_DESC_V1_ABI_VERSION;
-        value.struct_size = sizeof(value);
-        if (llama_stage_plan_resident_tensor_at_v1(plan, resident, &value, err_buf.data(),
-                                                   err_buf.size()) != LLAMA_STAGE_PLAN_OK) {
-            break;
-        }
-        read(value.identity);
-    }
-
-    for (std::size_t index = 0; index < desc.profile_count; ++index) {
-        llama_stage_plan_profile_desc_v1 profile{};
-        profile.abi_version = LLAMA_STAGE_PLAN_PROFILE_DESC_V1_ABI_VERSION;
-        profile.struct_size = sizeof(profile);
-        if (llama_stage_plan_profile_at_v1(plan, index, &profile, err_buf.data(), err_buf.size()) !=
-            LLAMA_STAGE_PLAN_OK) {
-            break;
-        }
-        // All seven: the facade reads the same identity set per profile, so a
-        // loop that skipped three would compare unlike work.
-        read(profile.profile_id);
-        read(profile.graph_identity);
-        read(profile.profile_identity);
-        read(profile.slice_identity);
-        read(profile.source_snapshot_identity);
-        read(profile.graph_configuration_id);
-        read(profile.backend_id);
-
-        for (std::size_t part = 0; part < profile.activation_import_count; ++part) {
-            llama_stage_plan_value_desc_v1 value{};
-            value.abi_version = LLAMA_STAGE_PLAN_VALUE_DESC_V1_ABI_VERSION;
-            value.struct_size = sizeof(value);
-            if (llama_stage_plan_value_at_v1(plan, index, LLAMA_STAGE_PLAN_VALUE_ACTIVATION_IMPORT,
-                                             part, &value, err_buf.data(),
-                                             err_buf.size()) != LLAMA_STAGE_PLAN_OK) {
-                break;
-            }
-            read(value.identity);
-            read(value.binding);
-        }
-        for (std::size_t part = 0; part < profile.activation_export_count; ++part) {
-            llama_stage_plan_value_desc_v1 value{};
-            value.abi_version = LLAMA_STAGE_PLAN_VALUE_DESC_V1_ABI_VERSION;
-            value.struct_size = sizeof(value);
-            if (llama_stage_plan_value_at_v1(plan, index, LLAMA_STAGE_PLAN_VALUE_ACTIVATION_EXPORT,
-                                             part, &value, err_buf.data(),
-                                             err_buf.size()) != LLAMA_STAGE_PLAN_OK) {
-                break;
-            }
-            read(value.identity);
-            read(value.binding);
-        }
-        for (std::size_t effect = 0; effect < profile.state_effect_count; ++effect) {
-            llama_stage_plan_state_desc_v1 state{};
-            state.abi_version = LLAMA_STAGE_PLAN_STATE_DESC_V1_ABI_VERSION;
-            state.struct_size = sizeof(state);
-            if (llama_stage_plan_state_at_v1(plan, index, effect, &state, err_buf.data(),
-                                             err_buf.size()) != LLAMA_STAGE_PLAN_OK) {
-                break;
-            }
-        }
-    }
-
-    llama_stage_plan_free(plan);
-    return total;
-}
-
-std::size_t StageHarness::materialize_api() const {
-    auto plan = api().realize(range_);
-    if (!plan) return 0;
-    auto materialized = plan->materialize();
-    if (!materialized) return 0;
-    std::size_t total = materialized->execution_contract.size();
-    total += materialized->resident_identities.size();
-    for (const auto& profile : materialized->profiles) {
-        total += materialized->activation_imports_of(profile).size() +
-                 materialized->activation_exports_of(profile).size() +
-                 materialized->state_effects_of(profile).size();
-    }
-    return total;
 }
 
 } // namespace
