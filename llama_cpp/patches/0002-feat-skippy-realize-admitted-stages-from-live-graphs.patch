@@ -7923,7 +7923,7 @@ new file mode 100644
 index 0000000000000000000000000000000000000000..60a27669fb6a2ef80651e41bc79de1da494a43a8
 --- /dev/null
 +++ b/src/skippy/model_loading.cpp
-@@ -0,0 +1,1189 @@
+@@ -0,0 +1,1198 @@
 +#include "skippy.h"
 +#include "skippy/errors.h"
 +#include "skippy/environment.h"
@@ -8633,6 +8633,15 @@ index 0000000000000000000000000000000000000000..60a27669fb6a2ef80651e41bc79de1da
 +            skippy_runtime_has_stage_plan(config) && !skippy_runtime_is_terminal_stage(config);
 +    params.embeddings = embedding_workload || activation_export_stage;
 +    if (embedding_workload) {
++        // OpenAI documents 8192 tokens per embedding input, and llama.cpp
++        // admits an input only when the whole input fits one logical batch.
++        // Reserve that much batch whenever the context allows it, so a full
++        // documented input is served without an operator override; a larger
++        // configured batch still wins, and ctx_size bounds the reservation.
++        constexpr uint32_t kEmbeddingInputTokens = 8192;
++        params.n_batch = std::max<uint32_t>(
++                params.n_batch,
++                std::min<uint32_t>(context_size_per_lane, kEmbeddingInputTokens));
 +        // Non-causal embedding graphs must fit their logical batch in one
 +        // physical batch, matching llama-embedding's runtime contract.
 +        params.n_ubatch = params.n_batch;

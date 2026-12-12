@@ -392,7 +392,8 @@ fn file_value(name: &str, value: Value, directory: &Path) -> Result<Value> {
         if !path.is_absolute()
             && (path.starts_with(".")
                 || path.starts_with("..")
-                || (path.file_name() == Some(path.as_os_str()) && text.ends_with(".gguf"))
+                || (path.file_name() == Some(path.as_os_str())
+                    && (text.ends_with(".gguf") || text.ends_with(".onnx")))
                 || relative.exists())
         {
             return Ok(Value::String(relative.to_string_lossy().into_owned()));
@@ -424,6 +425,7 @@ fn is_path(name: &str) -> bool {
         name,
         "config"
             | "model-path"
+            | "onnx-pdfium-library"
             | "mmproj"
             | "topology"
             | "speculative-config"
@@ -480,8 +482,13 @@ pub fn section(name: &str) -> &'static str {
     }
     match name {
         "ctx-size" => "kv",
-        "n-gpu-layers" | "gpu-id" => "execution",
-        "mmproj" => "media",
+        "n-gpu-layers" | "gpu-id" | "onnx-device" => "execution",
+        "mmproj"
+        | "onnx-math"
+        | "onnx-request-defaults"
+        | "onnx-pdfium-library"
+        | "speech-device"
+        | "speech-lanes" => "media",
         "on-demand" | "idle-evict-secs" | "residency-budget-bytes" => "execution",
         "bind-addr" | "model-id" | "default-max-tokens" | "guardrails" | "prompt" => "api",
         "config"

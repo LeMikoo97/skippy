@@ -52,6 +52,35 @@ when existing assets have matching GitHub SHA-256 identities. Reruns upload only
 missing assets; they cannot overwrite a published release or move a tag. A
 conflicting draft is an error requiring investigation. Preserve diagnostics.
 
+### Release notes
+
+The draft carries GitHub-generated release notes against the newest stable tag
+before the release (`release_notes_base`, selected in admission), so the body
+contains one flat `## What's Changed` list plus the `Skippy source:` line. After
+publication, the **release_notes** job regroups that list into
+[Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/) sections with the
+focused scripts under `scripts/` and `.agents/skills/release-notes/SKILL.md`:
+
+- the link pass pairs commits with their pull requests and recovers entries
+  GitHub credited only to a roll-up (it can only add entries);
+- the deterministic pass classifies by the pull request title's Conventional
+  Commits type (`feat` → Added, `fix` → Fixed, `ci` → Internal, …), with a
+  `Release-Notes: <Section>` trailer as the override;
+- an optional agent review pass (`SKIPPY_RELEASE_NOTES_AGENT_MODEL`
+  repository variable) reclassifies what commit metadata cannot place;
+  every failure keeps the deterministic notes.
+
+Every gate preserves the set of referenced pull requests and the
+` by @<author>` credit verbatim; evidence lands in the `release-notes-<tag>`
+artifact. Stable releases only: prerelease notes are regenerated for the final
+release from the same stable base. Write pull request titles in Conventional
+Commits so the classifier can place them -- the `Check commit convention` CI
+job enforces the title. Reformat an older release by hand with
+`scripts/release-notes-generate.sh` (see the release-notes skill):
+`DRY_RUN=true` only renders the candidate into the work directory and never
+edits the release; applying it requires a second run without `DRY_RUN` and
+with `RELEASE_NOTES_APPROVED=true` after setting that run's variables.
+
 Stable releases and stable canaries compile the crates.io packages against the
 verified Linux x64 CPU runtime without publication credentials. Run
 `just release-crates plan` to see the packages declared for crates.io and their

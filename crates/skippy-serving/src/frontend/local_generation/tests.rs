@@ -15,7 +15,7 @@ use crate::frontend::generation::{
 use crate::frontend::iteration_scheduler::IterationScheduler;
 use crate::frontend::local_generation::{
     include_undelivered_samples, linear_proposal_allowed, native_mtp_dispatch_counts_for_test,
-    post_decode_checkpoint_tokens, prompt_fits_single_prefill_sample,
+    post_decode_checkpoint_tokens,
 };
 use crate::frontend::{
     EmbeddedOpenAiRequestDefaults, GenerationAbort, GenerationCommit, GenerationReceipt,
@@ -173,23 +173,8 @@ fn wait_for_receipts(sink: &RecordingReceiptSink, expected: usize) {
     panic!("timed out waiting for {expected} generation receipts");
 }
 
-#[test]
-fn single_prefill_sample_requires_prompt_to_fit_session_batch() {
-    assert!(!prompt_fits_single_prefill_sample(0, 2048));
-    assert!(!prompt_fits_single_prefill_sample(1, 2048));
-    assert!(prompt_fits_single_prefill_sample(2048, 2048));
-    assert!(!prompt_fits_single_prefill_sample(2049, 2048));
-}
-
-#[test]
-fn local_generation_signal_window_uses_configured_value() {
-    let config = StageConfig {
-        run_id: "signal-window-test".to_string(),
-        topology_id: "signal-window-test".to_string(),
-        model_id: "signal-window-test".to_string(),
-        generation_signal_window: Some(37),
-        ..StageConfig::default()
-    };
+/// A one-lane backend over a modelless runtime and a real scheduler worker.
+fn modelless_backend(config: StageConfig) -> StageOpenAiBackend {
     let runtime = Arc::new(Mutex::new(RuntimeState::new_modelless_for_test(1)));
     let telemetry = Telemetry::new(None, 1, config.clone(), TelemetryLevel::Off);
     let iteration_scheduler =
@@ -197,14 +182,15 @@ fn local_generation_signal_window_uses_configured_value() {
             .unwrap();
     let runtime_lane_admission = runtime.lock().unwrap().lane_admission();
     let model = LoadedModel::from_runtime(&runtime);
-    let backend = StageOpenAiBackend {
+    let model_id = config.model_id.clone();
+    StageOpenAiBackend {
         runtime,
         model,
         runtime_lane_admission,
         workload: Default::default(),
         config,
         telemetry,
-        model_id: "signal-window-test".to_string(),
+        model_id,
         default_max_tokens: 1,
         request_defaults: EmbeddedOpenAiRequestDefaults::default().into(),
         thinking: None,
@@ -230,9 +216,120 @@ fn local_generation_signal_window_uses_configured_value() {
         linear_proposal_ingress: None,
         kv: None,
         iteration_scheduler,
-    };
+        decision_calibration: None,
+    }
+}
+
+#[test]
+fn local_generation_signal_window_uses_configured_value() {
+    let backend = modelless_backend(StageConfig {
+        run_id: "signal-window-test".to_string(),
+        topology_id: "signal-window-test".to_string(),
+        model_id: "signal-window-test".to_string(),
+        generation_signal_window: Some(37),
+        ..StageConfig::default()
+    });
 
     assert_eq!(backend.generation_signal_window_tokens(), 37);
+}
+
+#[test]
+fn a_session_is_given_back_when_its_request_ends_behind_a_full_command_queue() {
+    let backend = modelless_backend(StageConfig {
+        run_id: "full-queue-cleanup".to_string(),
+        topology_id: "full-queue-cleanup".to_string(),
+        model_id: "full-queue-cleanup".to_string(),
+        ..StageConfig::default()
+    });
+    backend
+        .runtime
+        .lock()
+        .unwrap()
+        .track_session_tokens_for_test("ended", 16);
+    let ids = InferenceGenerationIds::new_with_trust(
+        InferenceCacheHints::default(),
+        Some("ended"),
+        true,
+        None,
+    );
+    // Hold the worker inside one runtime operation and fill the command queue
+    // behind it, as prompts that finish prefill together do.
+    let (started_tx, started) = std::sync::mpsc::channel();
+    let (release_tx, release) = std::sync::mpsc::channel::<()>();
+    backend
+        .iteration_scheduler
+        .execute_runtime_detached("hold-worker", move |_| {
+            started_tx.send(()).unwrap();
+            let _ = release.recv();
+        })
+        .unwrap();
+    started.recv().unwrap();
+    while backend
+        .iteration_scheduler
+        .execute_runtime_detached("fill-queue", |_| {})
+        .is_ok()
+    {}
+
+    let cleanup = {
+        let backend = backend.clone();
+        thread::spawn(move || backend.cleanup_local_generation_session("ended", &ids))
+    };
+    thread::sleep(Duration::from_millis(50));
+    assert!(!cleanup.is_finished(), "cleanup gave up on a full queue");
+    release_tx.send(()).unwrap();
+    cleanup.join().unwrap();
+    assert_eq!(
+        backend
+            .runtime
+            .lock()
+            .unwrap()
+            .session_stats()
+            .tracked_token_counts,
+        0
+    );
+}
+
+#[test]
+fn the_scheduler_worker_is_refused_rather_than_waiting_on_its_own_full_queue() {
+    let backend = modelless_backend(StageConfig {
+        run_id: "worker-full-queue".to_string(),
+        topology_id: "worker-full-queue".to_string(),
+        model_id: "worker-full-queue".to_string(),
+        ..StageConfig::default()
+    });
+    let scheduler = backend.iteration_scheduler.clone();
+    let (started_tx, started) = std::sync::mpsc::channel();
+    let (release_tx, release) = std::sync::mpsc::channel::<()>();
+    let (outcome_tx, outcome) = std::sync::mpsc::channel();
+    // Only the worker takes commands off the queue, so work it queues behind a
+    // full queue could never get room.
+    backend
+        .iteration_scheduler
+        .execute_runtime_detached("worker-queues-work", move |_| {
+            started_tx.send(()).unwrap();
+            let _ = release.recv();
+            let queued = scheduler
+                .execute_runtime("queued-from-the-worker", |_| Ok(()))
+                .map(|_| ())
+                .map_err(|error| error.to_string());
+            outcome_tx.send(queued).unwrap();
+        })
+        .unwrap();
+    started.recv().unwrap();
+    while backend
+        .iteration_scheduler
+        .execute_runtime_detached("fill-queue", |_| {})
+        .is_ok()
+    {}
+    release_tx.send(()).unwrap();
+    let Ok(queued) = outcome.recv_timeout(Duration::from_secs(5)) else {
+        // The worker is stuck waiting on itself; dropping the backend would
+        // wait for it too.
+        std::mem::forget(backend);
+        panic!("the worker waited for room only it can make");
+    };
+    let error = queued.unwrap_err();
+    assert!(error.contains("generation queue is full"), "{error}");
 }
 
 #[test]
@@ -751,6 +848,7 @@ fn local_generation_eventually_delivers_receipts_and_cleanup_survives_sink_error
         linear_proposal_ingress: None,
         kv: None,
         iteration_scheduler,
+        decision_calibration: None,
     };
     let sampling = SamplingConfig::default();
     // A multi-token prompt takes the whole-prompt prefill path. Keep this
@@ -868,4 +966,256 @@ fn unreadable_logprobs_fail_the_request() {
         ..readable
     };
     assert!(ensure_readable_logprobs(&[unreadable_alternative]).is_err());
+}
+
+#[test]
+fn saturated_command_queue_defers_decode_headroom_eviction_to_first_decode_on_tight_pool() {
+    use crate::frontend::iteration_scheduler::iteration_work::IterationWork;
+    use crate::frontend::local_generation::token_generation::{DecodeState, KvRecordResult};
+    use crate::kv_integration::RadixResidentEntry;
+    use skippy_runtime::{MemoryCacheCapabilities, ModelStateKind};
+
+    let config = StageConfig {
+        run_id: "tight-pool-headroom".to_string(),
+        topology_id: "tight-pool-headroom".to_string(),
+        model_id: "tight-pool-headroom".to_string(),
+        ctx_size: 512,
+        lane_count: 1,
+        layer_end: 2,
+        n_batch: Some(64),
+        n_ubatch: Some(64),
+        kv_cache: Some(StageKvCacheConfig {
+            mode: StageKvCacheMode::LookupRecord,
+            max_entries: 32,
+            max_bytes: 0,
+            l2_max_bytes: 0,
+            l1_checkpoint_max_bytes: None,
+            min_tokens: 1,
+            shared_prefix_stride_tokens: 32,
+            shared_prefix_record_limit: 32,
+            exact_max_bytes: None,
+            codec: skippy_protocol::StageKvCacheCodec::Native,
+            prefill_admission: Default::default(),
+            retention: Default::default(),
+        }),
+        ..StageConfig::default()
+    };
+    let kv = Arc::new(
+        KvStageIntegration::from_loaded_model(
+            &config,
+            Some(ModelStateKind::Hybrid),
+            Some(MemoryCacheCapabilities {
+                resident: true,
+                resident_checkpoint: true,
+                resident_attention: true,
+                kv_recurrent: true,
+                full_state: true,
+            }),
+            None,
+        )
+        .unwrap()
+        .expect("hybrid resident prefix cache enabled"),
+    );
+    // Populate an idle resident prefix occupying 480 of the 512 cells so a
+    // 64-token decode batch requires eviction before native decode starts.
+    let seq_id = kv.resident_sequences.lock().unwrap().allocate().unwrap();
+    kv.radix
+        .lock()
+        .unwrap()
+        .insert_resident(
+            "stage",
+            &[1; 480],
+            480,
+            RadixResidentEntry {
+                page_id: "idle-prefix".into(),
+                seq_id,
+                token_count: 480,
+                recompute_cost: 480,
+                retention_priority: 0,
+            },
+        )
+        .unwrap();
+    let stats_before = kv.radix.lock().unwrap().stats();
+    assert_eq!(stats_before.resident_entries, 1);
+    assert_eq!(stats_before.resident_tokens, 480);
+
+    let mut runtime_state = RuntimeState::new_modelless_with_capacity_for_test(1, 512);
+    runtime_state.modelless_batch_size_for_test = Some(64);
+    let runtime = Arc::new(Mutex::new(runtime_state));
+    let telemetry = Telemetry::new(None, 1, config.clone(), TelemetryLevel::Off);
+    let iteration_scheduler =
+        IterationScheduler::new(runtime.clone(), &config, 1, true, None, telemetry.clone())
+            .unwrap();
+    let runtime_lane_admission = runtime.lock().unwrap().lane_admission();
+    let model = LoadedModel::from_runtime(&runtime);
+    let backend = StageOpenAiBackend {
+        runtime,
+        model,
+        runtime_lane_admission,
+        workload: Default::default(),
+        config,
+        telemetry,
+        model_id: "tight-pool-headroom".to_string(),
+        default_max_tokens: 16,
+        request_defaults: EmbeddedOpenAiRequestDefaults::default().into(),
+        thinking: None,
+        ctx_size: 512,
+        mode: InferenceBackendMode::LocalRuntime,
+        draft: None,
+        speculative_window: 0,
+        adaptive_speculative_window: false,
+        ngram_max: 0,
+        speculative: SpeculativeDecodeConfig::default(),
+        speculation_governor: None,
+        runahead_governor: None,
+        generation_limit: Arc::new(GenerationConcurrencyController::fixed(1)),
+        generation_queue_depth: Arc::new(AtomicUsize::new(0)),
+        generation_queue_limit: 1,
+        generation_admission_timeout: Duration::from_secs(10),
+        generation_service_estimator: Arc::new(crate::frontend::GenerationServiceEstimator::new(1)),
+        generation_session_locks: Arc::new(Mutex::new(std::collections::BTreeMap::new())),
+        generation_token_budget: Arc::new(GenerationTokenBudget::new(512)),
+        hook_policy: None,
+        generation_receipt: None,
+        generation_lifecycle: None,
+        linear_proposal_ingress: None,
+        kv: Some(kv.clone()),
+        iteration_scheduler,
+        decision_calibration: None,
+    };
+
+    // Hold the scheduler worker and fill its command queue completely.
+    let (started_tx, started) = std::sync::mpsc::channel();
+    let (release_tx, release) = std::sync::mpsc::channel::<()>();
+    backend
+        .iteration_scheduler
+        .execute_runtime_detached("hold-worker", move |_| {
+            started_tx.send(()).unwrap();
+            let _ = release.recv();
+        })
+        .unwrap();
+    started.recv().unwrap();
+    while backend
+        .iteration_scheduler
+        .execute_runtime_detached("fill-queue", |_| {})
+        .is_ok()
+    {}
+
+    let ids = InferenceGenerationIds::new_with_trust(
+        InferenceCacheHints::default(),
+        Some("tight-session"),
+        true,
+        None,
+    );
+    let mut record = KvRecordResult::default();
+    let decode_headroom_pending = backend.enqueue_final_exact_state_and_headroom(
+        "tight-session",
+        &ids,
+        vec![2; 32],
+        &mut record,
+    );
+    assert!(
+        decode_headroom_pending,
+        "full command queue must defer decode headroom instead of dropping it"
+    );
+    assert_eq!(record.resident_enqueued_checkpoints, 0);
+    assert_eq!(record.proactive_eviction_status, "deferred_to_decode");
+    assert_eq!(
+        kv.radix.lock().unwrap().stats().resident_entries,
+        1,
+        "eviction has not run while the queue is blocked"
+    );
+
+    // Drain the command queue, simulating a slot freeing before first decode.
+    release_tx.send(()).unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while backend
+        .iteration_scheduler
+        .execute_runtime("drain-after-saturation", |_| Ok(()))
+        .is_err()
+    {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "timed out waiting for scheduler worker to drain saturated queue"
+        );
+        thread::sleep(Duration::from_millis(1));
+    }
+    assert_eq!(
+        kv.radix.lock().unwrap().stats().resident_entries,
+        1,
+        "detached prompt-end operation was skipped so idle prefix is still resident"
+    );
+
+    // Attach the pending headroom operation to the first decode command.
+    let mut state = DecodeState {
+        decoded_tokens: 1,
+        current: 42,
+        generated_token_ids: vec![42],
+        stopped: false,
+        runtime_lock_wait_ms: 0.0,
+        runtime_lock_wait_max_ms: 0.0,
+        runtime_lock_hold_ms: 0.0,
+        runtime_lock_hold_max_ms: 0.0,
+        runtime_lock_acquires: 0,
+        runtime_sessions_before: None,
+        runtime_sessions_after: None,
+        hook_request: None,
+        hook_runtime: None,
+        generation_hooks_active: false,
+        linear_proposal_max_tokens: 0,
+        linear_context_tokens: None,
+        pending_linear_proposal_tokens: Vec::new(),
+        emit_token_debug: false,
+        native_mtp_options: crate::frontend::NativeMtpDecodeOptions::from_config(
+            &SpeculativeDecodeConfig::default(),
+        ),
+        native_mtp: crate::frontend::NativeMtpVerifier::default(),
+        native_mtp_span_admitted: false,
+        post_prefill_hook_checked: false,
+        last_mid_generation_hook_at: None,
+        direct_iteration_channel: None,
+        decode_headroom_pending,
+        dflash: None,
+    };
+    let before_decode = backend
+        .take_pending_decode_headroom("tight-session", &mut state)
+        .expect("pending decode headroom must be attached to the first decode step");
+    assert!(
+        !state.decode_headroom_pending,
+        "taking pending headroom clears the flag so later steps do not re-run it"
+    );
+
+    // On a modelless runtime, `before_execute` runs under the worker's runtime
+    // lock before `iteration_batch_scored` attempts native session lookup.
+    // A second hook verifies eviction already freed the tight pool before any
+    // native decode work begins.
+    let freed_before_decode = Arc::new(AtomicBool::new(false));
+    let freed_check = Arc::clone(&freed_before_decode);
+    let kv_check = Arc::clone(&kv);
+    let channel = backend.iteration_scheduler.direct_iteration_channel();
+    let _ = backend
+        .iteration_scheduler
+        .execute_iteration_on_with_before_execute(
+            &channel,
+            "tight-session",
+            &[42],
+            &[],
+            None,
+            true,
+            IterationWork::Generation,
+            None,
+            None,
+            Some(Box::new(move |runtime| {
+                before_decode(runtime)?;
+                if kv_check.radix.lock().unwrap().stats().resident_entries == 0 {
+                    freed_check.store(true, Ordering::Release);
+                }
+                Ok(())
+            })),
+        );
+    assert!(
+        freed_before_decode.load(Ordering::Acquire),
+        "first decode operation must evict idle resident prefixes on a tight KV pool"
+    );
+    assert_eq!(kv.radix.lock().unwrap().stats().resident_entries, 0);
 }

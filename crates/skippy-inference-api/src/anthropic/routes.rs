@@ -18,7 +18,7 @@ use std::sync::{Arc, Mutex};
 use crate::anthropic::protocol::{AnthropicError, AnthropicMessagesStreamEvent};
 use crate::anthropic::translate::{
     MessagesStreamAssembler, message_start_event, messages_request_to_generation,
-    messages_response_from_generation, translate_stream_error_body,
+    messages_response_with_thinking, translate_stream_error_body,
 };
 use crate::backend_lifecycle::call_backend_with_context;
 use crate::errors::InferenceError;
@@ -62,6 +62,8 @@ pub(crate) async fn messages(
     >,
 ) -> Result<Response, AnthropicRejection> {
     let Json(request) = json_payload(payload)?;
+    let emit_thinking = request_displays_thinking(request.extra.get("thinking"));
+    let class = crate::InferenceRequestClass::from_headers(&headers);
     let header_session = agent_session_from_header(&state.config, &headers)?;
     let trusted_agent_session = header_session.is_some();
     let mut generation_request = messages_request_to_generation(request)?;
@@ -69,19 +71,49 @@ pub(crate) async fn messages(
     generation_request.validate()?;
 
     if generation_request.stream {
-        streaming_messages(&state, context, generation_request, trusted_agent_session).await
+        streaming_messages(
+            &state,
+            context,
+            generation_request,
+            class,
+            trusted_agent_session,
+            emit_thinking,
+        )
+        .await
     } else {
-        non_streaming_messages(&state, context, generation_request, trusted_agent_session).await
+        non_streaming_messages(
+            &state,
+            context,
+            generation_request,
+            class,
+            trusted_agent_session,
+            emit_thinking,
+        )
+        .await
     }
+}
+
+/// Enabled or adaptive thinking returns its text unless display is `omitted`,
+/// matching the reference API's full-text display for this model class.
+fn request_displays_thinking(thinking: Option<&Value>) -> bool {
+    let Some(thinking) = thinking else {
+        return false;
+    };
+    matches!(
+        thinking.get("type").and_then(Value::as_str),
+        Some("enabled" | "adaptive")
+    ) && thinking.get("display").and_then(Value::as_str) != Some("omitted")
 }
 
 async fn non_streaming_messages(
     state: &FrontendState,
     context: InferenceLifecycleContext,
     request: crate::generation::GenerationRequest,
+    class: crate::InferenceRequestClass,
     trusted_agent_session: bool,
+    emit_thinking: bool,
 ) -> Result<Response, AnthropicRejection> {
-    let backend_context = request_context(&context, trusted_agent_session, false);
+    let backend_context = request_context(&context, class, trusted_agent_session, false);
     let response = call_backend_with_context(
         state.config.lifecycle_observer.clone(),
         &context,
@@ -99,7 +131,7 @@ async fn non_streaming_messages(
         InferenceBackendOperation::Messages,
         &response.usage,
     );
-    let translated = messages_response_from_generation(&response)?;
+    let translated = messages_response_with_thinking(&response, emit_thinking)?;
     let mut http_response = crate::router::json_response_with_usage(translated, &response.usage);
     if let Some(marker) = response.capsule_marker {
         http_response
@@ -113,11 +145,13 @@ async fn streaming_messages(
     state: &FrontendState,
     context: InferenceLifecycleContext,
     request: crate::generation::GenerationRequest,
+    class: crate::InferenceRequestClass,
     trusted_agent_session: bool,
+    emit_thinking: bool,
 ) -> Result<Response, AnthropicRejection> {
     let model = request.model.clone();
     let request_id: RequestId = context.request_id;
-    let backend_context = request_context(&context, trusted_agent_session, true);
+    let backend_context = request_context(&context, class, trusted_agent_session, true);
     let cancellation = backend_context.cancellation_token();
     let stream = call_backend_with_context(
         state.config.lifecycle_observer.clone(),
@@ -141,7 +175,9 @@ async fn streaming_messages(
         )))
     });
 
-    let assembler = Arc::new(Mutex::new(MessagesStreamAssembler::new()));
+    let assembler = Arc::new(Mutex::new(MessagesStreamAssembler::with_thinking(
+        emit_thinking,
+    )));
     let assembler_lifecycle = lifecycle.clone();
     let scan_assembler = Arc::clone(&assembler);
     let body_events = stream.scan(false, move |failed: &mut bool, item| {
@@ -251,9 +287,10 @@ pub(crate) async fn messages_count_tokens(
     >,
 ) -> Result<Json<Value>, AnthropicRejection> {
     let Json(request) = json_payload(payload)?;
+    let class = crate::InferenceRequestClass::from_headers(&headers);
     let session = agent_session_from_header(&state.config, &headers)?;
-    let backend_context = request_context(&context, session.is_some(), false);
-    let mut chat = messages_request_to_generation(request.into_messages())?;
+    let backend_context = request_context(&context, class, session.is_some(), false);
+    let mut chat = super::translate::count_request_to_generation(request)?;
     chat.set_agent_session(session);
     chat.validate()?;
     let count = call_backend_with_context(

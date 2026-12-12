@@ -1,12 +1,13 @@
 //! Does a growing prefix append to the exported KV page, or re-lay it out?
 //!
-//! Issue #1576 §13.4 gates the disk tier at 1.2x write amplification: physical
-//! bytes written must stay close to the newly committed unique payload bytes.
-//! The L3 store cuts content-addressed segments at fixed byte offsets, so that
-//! gate holds only if turn N+1's payload keeps turn N's bytes at the same
-//! offsets. If the runtime lays the page out layer-major, every layer block
-//! after the first shifts as tokens are added, every downstream segment
-//! re-digests, and each turn rewrites the whole prefix.
+//! Mesh-LLM/mesh-llm#1576 §13.4 gates the disk tier at 1.2x write
+//! amplification: physical bytes written must stay close to the newly
+//! committed unique payload bytes. The L3 store cuts content-addressed
+//! segments at fixed byte offsets, so that gate holds only if turn N+1's
+//! payload keeps turn N's bytes at the same offsets. If the runtime lays the
+//! page out layer-major, every layer block after the first shifts as tokens
+//! are added, every downstream segment re-digests, and each turn rewrites the
+//! whole prefix.
 //!
 //! This runner answers that empirically before the on-disk format is fixed: it
 //! grows one session a turn at a time, exports the full page after each turn,

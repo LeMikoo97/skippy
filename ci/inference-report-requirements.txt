@@ -1,3 +1,2 @@
-matplotlib==3.10.8
-# Matplotlib 3.10 uses datetime conversions deprecated in NumPy 2.5.
-numpy==2.2.6
+matplotlib==3.11.2
+numpy==2.5.5

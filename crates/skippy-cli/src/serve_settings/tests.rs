@@ -865,7 +865,7 @@ fn checkpoint_ram_budget_does_not_require_disk() {
         "missing.gguf",
         "--prefix-cache",
         "on",
-        "--prefix-cache-ram",
+        "--prefix-cache-checkpoint-ram",
         "1GiB",
     ])
     .unwrap()
@@ -880,9 +880,10 @@ fn checkpoint_ram_budget_does_not_require_disk() {
         .validate_cache_dependencies(&stage)
         .unwrap();
     assert_eq!(
-        stage.kv_cache.as_ref().unwrap().l2_max_bytes,
-        1024 * 1024 * 1024
+        stage.kv_cache.as_ref().unwrap().l1_checkpoint_max_bytes,
+        std::num::NonZeroU64::new(1024 * 1024 * 1024)
     );
+    assert_eq!(stage.kv_cache.as_ref().unwrap().l2_max_bytes, 0);
     let tuning = args
         .public
         .settings
@@ -1240,6 +1241,58 @@ fn shared_prefill_tokens_need_an_adaptive_chunk() {
             "{flags:?}: {error:#}"
         );
     }
+}
+
+#[test]
+fn speech_settings_parse_from_files_and_environment() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("serve.toml");
+    std::fs::write(
+        &path,
+        "[media]\nspeech_device = \"MTL0\"\nspeech_lanes = 3\n",
+    )
+    .unwrap();
+    let parse = |argv: &[&str]| -> Result<Cli> { parse_test(argv) };
+    let from_file = parse(&["skippy", "serve", "--settings", path.to_str().unwrap()])
+        .unwrap()
+        .command;
+    let Command::Serve(args) = from_file else {
+        panic!()
+    };
+    assert_eq!(args.public.speech_device.as_deref(), Some("MTL0"));
+    assert_eq!(args.public.speech_lanes, Some(3));
+
+    // The CLI overrides the file.
+    let overridden = parse(&[
+        "skippy",
+        "serve",
+        "--settings",
+        path.to_str().unwrap(),
+        "--speech-lanes",
+        "5",
+    ])
+    .unwrap()
+    .command;
+    let Command::Serve(args) = overridden else {
+        panic!()
+    };
+    assert_eq!(args.public.speech_device.as_deref(), Some("MTL0"));
+    assert_eq!(args.public.speech_lanes, Some(5));
+
+    // The environment reaches the same fields.
+    let from_environment = crate::serve_settings::parse_with_environment(
+        ["skippy", "serve"]
+            .into_iter()
+            .map(std::ffi::OsString::from),
+        |name| (name == "SKIPPY_SERVE_SPEECH_DEVICE").then(|| "CUDA0".to_owned()),
+    )
+    .unwrap()
+    .command;
+    let Command::Serve(args) = from_environment else {
+        panic!()
+    };
+    assert_eq!(args.public.speech_device.as_deref(), Some("CUDA0"));
+    assert_eq!(args.public.speech_lanes, None);
 }
 
 #[test]

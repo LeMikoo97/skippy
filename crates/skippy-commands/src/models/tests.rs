@@ -106,6 +106,7 @@ async fn installed_model_tables_and_json_keep_the_same_fields() {
     use super::formatters::{InstalledRow, models_formatter};
     let root = tempfile::tempdir().unwrap();
     let mut row = InstalledRow {
+        format: skippy_model_artifact::ModelFormat::Gguf,
         name: "Demo Q4_K_M".into(),
         model_ref: "org/Demo-GGUF:Q4_K_M".into(),
         show_command: Some("embedding-host models show org/Demo-GGUF:Q4_K_M".into()),

@@ -48,7 +48,7 @@ that wrap (`tests/inventory_parser_test.cpp`,
 `RejectsDimensionsWhoseProductWrapsToZero`), so the planner never sees the
 shape. Action item: when the pin moves, re-run the sweep below and confirm the
 gguf layer rejects the wrap corpus; if it still parses, keep our guard and
-consider re-reporting to #27203 with the wrap-to-zero repro.
+consider re-reporting to ggml-org/llama.cpp#27203 with the wrap-to-zero repro.
 
 ## API gaps that force façade-side duplication
 

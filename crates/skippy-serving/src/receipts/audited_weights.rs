@@ -156,14 +156,20 @@ mod tests {
         assert_eq!(reason(&tied, BackendFamily::Cuda, false), None);
         let why = reason(&tied, BackendFamily::Cuda, true).unwrap();
         assert!(why.contains("(token_embd.weight)"), "{why}");
-        // a CUDA stage holding a Q4_K output head is refused (block_sums head)
+        // a CUDA or ROCm stage holding a Q4_K output head is refused (block_sums head)
         let q4k_head = [
             tensor("blk.0.attn_q.weight", Some(0), Q4_K),
             tensor("output.weight", None, Q4_K),
         ];
         assert_eq!(reason(&q4k_head, BackendFamily::Cuda, false), None);
         assert!(reason(&q4k_head, BackendFamily::Cuda, true).is_some());
+        assert_eq!(reason(&q4k_head, BackendFamily::Rocm, false), None);
+        assert!(reason(&q4k_head, BackendFamily::Rocm, true).is_some());
         assert_eq!(reason(&q4k_head, BackendFamily::Cpu, true), None);
+        // Q2_K is refused on ROCm (MMA block sums have no profile)
+        let q2k = [tensor("blk.0.attn_q.weight", Some(0), 10)];
+        assert!(reason(&q2k, BackendFamily::Rocm, false).is_some());
+        assert_eq!(reason(&q2k, BackendFamily::Cuda, false), None);
     }
 
     #[test]

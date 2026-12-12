@@ -6,8 +6,17 @@
 //! question — and returns one probability distribution per question, so a
 //! caller never needs to know which kind of model it holds.
 
+use std::num::NonZeroUsize;
+
 use serde_json::{Map, Number, Value};
 
+pub mod bighead;
+mod bighead_choice;
+pub mod bighead_gguf;
+pub mod bighead_hidden;
+mod bighead_score;
+pub mod bighead_serve;
+pub mod calibration;
 pub mod causal;
 mod clef;
 mod diffusion;
@@ -223,6 +232,11 @@ impl From<anyhow::Error> for DecisionError {
 /// A model that answers typed System One questions.
 pub trait DecisionModel {
     fn decide(&self, request: &DecisionRequest) -> Result<DecisionOutput, DecisionError>;
+
+    /// Maximum rendered tokens accepted by this loaded model, when known.
+    fn context_window_tokens(&self) -> Option<NonZeroUsize> {
+        None
+    }
 }
 
 /// Checks that a backend returned one well-sized distribution per question.

@@ -58,6 +58,9 @@ context/cache capacity, concurrency and an operating-system reserve. Nominal
 parameter counts are not memory budgets. Admit the measured footprint before
 executing; insufficient capacity must queue or fail. There is no passing skip.
 
+Comparisons between commits are a separate workflow with its own rules: see
+[`INFERENCE_PERFORMANCE.md`](INFERENCE_PERFORMANCE.md).
+
 ## Evidence and checks
 
 Correctness, scored answer quality and serving performance are separate gates.
@@ -118,7 +121,7 @@ for the largest model), then requires positive GPU offload evidence and scores t
 repeats through the serving endpoint. These are a small regression set, not a
 comprehensive capability benchmark or an independent numerical implementation.
 
-Performance uses AIPerf 0.13.0 on Python 3.12, seed 42, concurrency one and the
+Performance uses AIPerf 0.14.0 on Python 3.12, seed 42, concurrency one and the
 2026-06-21 256k trace variant admitted in `inference-corpus.json`. The upstream loader resolves
 main; qualification checks it against the pin before and after replay and retains
 both responses, failing if upstream moves. This guards the upstream resolution;

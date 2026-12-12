@@ -113,6 +113,11 @@ pub(in crate::frontend) struct StageOpenAiBackend {
     pub(in crate::frontend) linear_proposal_ingress: Option<LinearProposalIngressConfig>,
     pub(in crate::frontend) kv: Option<Arc<KvStageIntegration>>,
     pub(in crate::frontend) iteration_scheduler: IterationScheduler,
+    /// Per-question-kind decision calibration (temperature scaling) discovered
+    /// beside the model artifact. `None` serves the backend's native
+    /// uncalibrated probabilities.
+    pub(in crate::frontend) decision_calibration:
+        Option<std::sync::Arc<skippy_runtime::decision::calibration::DecisionCalibration>>,
 }
 
 #[derive(Clone)]
@@ -452,6 +457,8 @@ pub(in crate::frontend) struct GeneratedText {
     pub(in crate::frontend) split_prefix_cache: Option<SplitPrefixCacheStats>,
     pub(in crate::frontend) text: String,
     pub(in crate::frontend) finish_reason: FinishReason,
+    /// The request stop sequence that ended generation, when one did.
+    pub(in crate::frontend) stop_sequence: Option<String>,
     pub(in crate::frontend) detokenize_ms: f64,
     pub(in crate::frontend) text_emit_ms: f64,
     pub(in crate::frontend) eog_check_ms: f64,

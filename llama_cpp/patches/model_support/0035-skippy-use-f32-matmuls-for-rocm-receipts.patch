@@ -1,0 +1,65 @@
+From f4f40e95815941391419fbd0a1f919e73fa93699 Mon Sep 17 00:00:00 2001
+From: Skippy CI <ci@skippy.local>
+Date: Thu, 3 Dec 2026 18:04:37 -0600
+Subject: [PATCH] skippy: request f32 matmuls for ROCm receipts
+
+ROCm hipBLAS fallback for quantized weights (such as Q6_K at
+batch > 256 on RDNA3/3.5) accumulates in f16 by default, causing
+honest long-prompt audits to exceed the 1e-3 column tolerance.
+
+Requesting GGML_PREC_F32 for ROCm receipt graphs leaves MMVQ and
+MMQ untouched while switching the hipBLAS fallback to f32
+accumulation, and keeps f32 attention enabled on ROCm.
+---
+ src/skippy/receipts_graph.cpp  | 20 +++++++++++++++-----
+ src/skippy/receipts_internal.h |  2 +-
+ 2 files changed, 16 insertions(+), 6 deletions(-)
+
+diff --git a/src/skippy/receipts_graph.cpp b/src/skippy/receipts_graph.cpp
+index 928c24c5988167914cf4721f8fee863dcb755fc4..8af3fdc34e02d467d7c4bab65ca7a6c2475106e4 100644
+--- a/src/skippy/receipts_graph.cpp
++++ b/src/skippy/receipts_graph.cpp
+@@ -802,15 +802,25 @@ bool skippy_receipt_eval(ggml_tensor * t, bool ask, void * user_data) {
+ }
+ 
+ 
++namespace {
++bool model_uses_backend(const llama_model * model, const char * reg_name) {
++    return std::any_of(model->devices.begin(), model->devices.end(), [reg_name](const llama_device & device) {
++        ggml_backend_reg_t reg = device.dev == nullptr ? nullptr : ggml_backend_dev_backend_reg(device.dev);
++        return reg != nullptr && std::strcmp(ggml_backend_reg_name(reg), reg_name) == 0;
++    });
++}
++} // namespace
++
+ bool skippy_receipt_needs_f32_attention(const llama_model * model) {
+     // a Vulkan device reads the same request and would switch its attention
+     // pipeline, which no receipt was measured with
+-    return !skippy_receipt_needs_f32_matmuls(model);
++    return !model_uses_backend(model, "Vulkan");
+ }
+ 
+ bool skippy_receipt_needs_f32_matmuls(const llama_model * model) {
+-    return std::any_of(model->devices.begin(), model->devices.end(), [](const llama_device & device) {
+-        ggml_backend_reg_t reg = device.dev == nullptr ? nullptr : ggml_backend_dev_backend_reg(device.dev);
+-        return reg != nullptr && std::strcmp(ggml_backend_reg_name(reg), "Vulkan") == 0;
+-    });
++    // Vulkan accumulates quantized products in f16 by default. ROCm's
++    // hipBLAS fallback (for example Q6_K at batch > 256 on RDNA3/3.5) also
++    // accumulates in f16 unless GGML_PREC_F32 is requested, while MMVQ and
++    // MMQ ignore GGML_PREC_F32.
++    return model_uses_backend(model, "Vulkan") || model_uses_backend(model, "ROCm");
+ }
+diff --git a/src/skippy/receipts_internal.h b/src/skippy/receipts_internal.h
+index 3b659e27f85a3e34150b585f24094807831cb4da..fd1bd8bcb2dc15f95da040155623801b196f4b91 100644
+--- a/src/skippy/receipts_internal.h
++++ b/src/skippy/receipts_internal.h
+@@ -320,7 +320,7 @@ bool skippy_receipt_stage_input(const skippy_model & model, ggml_type & type, in
+ bool skippy_receipt_mark_graph(skippy_receipt_capture & capture, llm_graph_result & res, int64_t n_tokens, int64_t n_seqs);
+ 
+ // Whether a model runs on a backend whose matrix products receipts must
+-// force to accumulate in f32 (Vulkan).
++// force to accumulate in f32 (Vulkan, and ROCm's hipBLAS fallback).
+ bool skippy_receipt_needs_f32_matmuls(const llama_model * model);
+ // Whether a recorder on `model` asks its attention ops for f32 accumulation.
+ bool skippy_receipt_needs_f32_attention(const llama_model * model);

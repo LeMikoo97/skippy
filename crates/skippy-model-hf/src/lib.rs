@@ -131,15 +131,39 @@ impl HfModelRepository {
         artifact: &ResolvedModelArtifact,
         progress: Option<hf_hub::progress::Progress>,
     ) -> Result<Vec<PathBuf>> {
-        for file in &artifact.files {
-            anyhow::ensure!(
-                Path::new(&file.path)
-                    .extension()
-                    .is_some_and(|ext| ext == "gguf"),
-                "expected a GGUF artifact file: {}. {}",
-                file.path,
-                skippy_model_ref::SAFETENSORS_SERVING_GUIDANCE
-            );
+        use skippy_model_artifact::{ModelFormat, onnx::OnnxBundle};
+        match artifact.format {
+            ModelFormat::Gguf => {
+                for file in &artifact.files {
+                    anyhow::ensure!(
+                        Path::new(&file.path)
+                            .extension()
+                            .is_some_and(|ext| ext == "gguf"),
+                        "expected a GGUF artifact file: {}. {}",
+                        file.path,
+                        skippy_model_ref::SAFETENSORS_SERVING_GUIDANCE
+                    );
+                }
+            }
+            ModelFormat::SpeechGgml => {
+                for file in &artifact.files {
+                    anyhow::ensure!(
+                        Path::new(&file.path)
+                            .extension()
+                            .is_some_and(|ext| ext == "bin"),
+                        "expected a BIN artifact file: {}. whisper.cpp speech model files use the .bin extension",
+                        file.path
+                    );
+                }
+            }
+            ModelFormat::Onnx => {
+                let complete = OnnxBundle::resolve(&artifact.files, Some(&artifact.primary_file));
+                anyhow::ensure!(
+                    complete.is_some_and(|(_, files)| files.len() == artifact.files.len()),
+                    "invalid or incomplete ONNX bundle: {}",
+                    artifact.canonical_ref
+                );
+            }
         }
         let mut paths = Vec::with_capacity(artifact.files.len());
         for file in &artifact.files {

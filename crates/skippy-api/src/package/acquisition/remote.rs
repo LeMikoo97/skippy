@@ -330,14 +330,19 @@ impl PackageAcquisition {
     ) -> Result<(String, Vec<PathBuf>, Option<PathBuf>)> {
         let local_ref = self.resolve_hf_package_to_local(package_ref, 0, 0, false, false)?;
         let package_dir = PathBuf::from(&local_ref);
-        let manifest_path = package_dir.join("model-package.json");
-        let manifest_bytes = fs::read(&manifest_path)
-            .with_context(|| format!("read package-v2 manifest {}", manifest_path.display()))?;
-        let manifest: PackageManifestV2 =
-            serde_json::from_slice(&manifest_bytes).context("parse package-v2 manifest")?;
-        let manifest =
-            skippy_model::package_carrier::resolve_package_carrier_from_dir(manifest, &package_dir)
-                .context("resolve package-v2 metadata carrier")?;
+        let manifest = crate::materialization::read_local_package_manifest(&package_dir)?;
+        self.resolve_package_v2_stage_in_dir(package_ref, package_dir, &manifest, admission)
+    }
+
+    /// Resolve a stage admission against a package already resolved to
+    /// `package_dir`, downloading and verifying what it needs.
+    fn resolve_package_v2_stage_in_dir(
+        &self,
+        package_ref: &str,
+        package_dir: PathBuf,
+        manifest: &PackageManifestV2,
+        admission: &PackageV2StageAdmissionDescriptor,
+    ) -> Result<(String, Vec<PathBuf>, Option<PathBuf>)> {
         let resolved = manifest
             .resolve_stage_admission(admission)
             .context("resolve exact package-v2 stage admission")?;
@@ -384,6 +389,14 @@ impl PackageAcquisition {
                     Ok(())
                 })?;
             }
+            // Every required artifact has now passed verification: either the
+            // check above found none missing, or they were downloaded and all
+            // verified again. Hashing them a second time would only re-read them.
+            return Ok(crate::materialization::verified_stage_parts(
+                &package_dir,
+                manifest,
+                &resolved,
+            ));
         }
         crate::materialization::resolve_local_package_stage(&package_dir, admission)
     }
@@ -414,17 +427,8 @@ impl PackageAcquisition {
         package_ref: &str,
     ) -> Result<(PathBuf, Vec<PathBuf>, Option<PathBuf>)> {
         let local_ref = self.resolve_hf_package_to_local(package_ref, 0, 0, false, false)?;
-        let manifest_path = Path::new(&local_ref).join("model-package.json");
-        let manifest: PackageManifestV2 =
-            serde_json::from_slice(&fs::read(&manifest_path).with_context(|| {
-                format!("read package-v2 manifest {}", manifest_path.display())
-            })?)
-            .context("parse package-v2 manifest")?;
-        let manifest = skippy_model::package_carrier::resolve_package_carrier_from_dir(
-            manifest,
-            Path::new(&local_ref),
-        )
-        .context("resolve package-v2 metadata carrier")?;
+        let package_dir = PathBuf::from(&local_ref);
+        let manifest = crate::materialization::read_local_package_manifest(&package_dir)?;
         let mut sidecars = manifest.sidecars.clone();
         sidecars.sort();
         let admission = PackageV2StageAdmissionDescriptor {
@@ -443,9 +447,13 @@ impl PackageAcquisition {
                 .collect(),
             sidecars,
         };
-        let (_, model_parts, projector) =
-            self.resolve_package_v2_stage_to_local(package_ref, &admission)?;
-        Ok((PathBuf::from(local_ref), model_parts, projector))
+        let (_, model_parts, projector) = self.resolve_package_v2_stage_in_dir(
+            package_ref,
+            package_dir.clone(),
+            &manifest,
+            &admission,
+        )?;
+        Ok((package_dir, model_parts, projector))
     }
 }
 

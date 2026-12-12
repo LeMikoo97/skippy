@@ -11,6 +11,7 @@ use serde_json::Value;
 
 #[cfg(test)]
 use super::active_span::SpanLevel;
+use super::mooncake_hash::{PrefixBlockDigest, PrefixBlockHasher};
 use super::trace_context::{Frame, SpanContext, SpanEvent};
 
 /// Whether the operation a span measured failed. Unset unless it did: OTel
@@ -92,6 +93,17 @@ impl OpenSpan {
     }
 }
 
+/// One completed text generation handed to sinks that export Mooncake traces.
+#[derive(Clone, Debug)]
+pub(crate) struct MooncakeRequestRecord {
+    pub(crate) arrival_unix_nanos: u64,
+    pub(crate) input_length: u32,
+    pub(crate) output_length: u32,
+    pub(crate) hash_digests: Vec<PrefixBlockDigest>,
+    pub(crate) session_id: Option<String>,
+    pub(crate) model_id: String,
+}
+
 pub(crate) trait TraceSink: Send + Sync {
     /// A span begins now, on this thread. What is returned comes back to
     /// `end_span`.
@@ -118,6 +130,19 @@ pub(crate) trait TraceSink: Send + Sync {
     /// Whether events are also wanted folded into their span's record, the
     /// OTLP shape; a sink that keeps its own line per event says no.
     fn folds_events_into_spans(&self) -> bool;
+
+    /// Prefix block hasher when this sink exports Mooncake traces. Returning
+    /// `None` lets the generation path skip prompt hashing completely.
+    fn mooncake_hasher(&self) -> Option<&PrefixBlockHasher> {
+        None
+    }
+
+    /// Observe a request's arrival timestamp before admission so out-of-order
+    /// completions can still be anchored to the earliest arrival.
+    fn observe_mooncake_arrival(&self, _arrival_unix_nanos: u64) {}
+
+    /// Record one completed text generation for Mooncake trace export.
+    fn record_mooncake_request(&self, _record: &MooncakeRequestRecord) {}
 
     /// Block until what was queued has left the process, or `timeout` passes.
     fn flush(&self, timeout: Duration);

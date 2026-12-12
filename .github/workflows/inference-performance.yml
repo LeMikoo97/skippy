@@ -1,0 +1,138 @@
+name: Inference qualification (performance)
+on:
+  workflow_dispatch:
+    inputs:
+      candidate:
+        description: Ref or SHA on main to measure, pr:N for the head of an open pull request from this repository, or branch:NAME for a branch's head.
+        type: string
+        default: main
+      baseline:
+        description: Ref or SHA on main, pr:N or branch:NAME, to compare against. The candidate again gives an A/A noise run.
+        type: string
+        required: true
+      reference:
+        description: Add llama.cpp's own server at the candidate's llama_cpp/upstream.txt pin.
+        type: boolean
+        default: true
+      backend:
+        description: The backend every job runs on, from the table in scripts/lib/performance_backends.py.
+        type: choice
+        options: [metal, cuda, cuda-x86, rocm]
+        default: metal
+      models:
+        description: Comma-separated ci/inference-artifacts.json model ids.
+        type: string
+        default: qwen35-4b
+      nodes:
+        description: Comma-separated nodes of that backend, one job each. Empty runs one job on any host that fits, where the backend allows it.
+        type: string
+        default: ''
+      servers:
+        description: Comma-separated ci/inference-performance.json server ids. Empty runs the scenario's default servers.
+        type: string
+        default: ''
+      rounds:
+        description: Rounds per arm; the arm order rotates every round.
+        type: number
+        default: 3
+      trace:
+        description: After the rounds, one diagnostic pass of the candidate with debug telemetry, kept out of the comparison.
+        type: boolean
+        default: false
+      split:
+        description: Run two-Spark pipeline-split JY formations (requires backend=cuda, reference=false, and leader:worker pairs in nodes).
+        type: boolean
+        default: false
+  workflow_call:
+    inputs:
+      candidate:
+        type: string
+        default: main
+      baseline:
+        type: string
+        required: true
+      reference:
+        type: boolean
+        default: true
+      backend:
+        type: string
+        default: metal
+      models:
+        type: string
+        default: qwen35-4b
+      nodes:
+        type: string
+        default: ''
+      servers:
+        type: string
+        default: ''
+      rounds:
+        type: number
+        default: 3
+      trace:
+        type: boolean
+        default: false
+      split:
+        type: boolean
+        default: false
+      label:
+        description: Names this call's evidence artifact, so several calls in one run keep theirs apart.
+        type: string
+        default: ''
+    secrets:
+      JIANYANG_INFERENCE_SSH_KEY:
+        required: true
+permissions:
+  contents: read
+concurrency:
+  # A comparison holds whole machines for hours; never cancel one for another.
+  group: inference-performance-${{ inputs.candidate }}-${{ inputs.baseline }}-${{ inputs.nodes }}
+  cancel-in-progress: false
+  queue: max
+jobs:
+  measure:
+    runs-on: ${{ vars.SKIPPY_DEPOT_RUNNERS_ENABLED == 'true' && 'depot-ubuntu-24.04-4' || 'ubuntu-24.04' }}
+    timeout-minutes: 360
+    env:
+      EVIDENCE: target/ci-evidence/inference-performance
+    steps:
+      # Controller and harness source always come from protected main; the arms are
+      # admitted from main or an open same-repository PR authored by a collaborator.
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+        with:
+          ref: main
+          persist-credentials: false
+      - uses: ./.github/actions/setup
+      - name: Admit the arms and plan the jobs
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CANDIDATE: ${{ inputs.candidate }}
+          BASELINE: ${{ inputs.baseline }}
+          REFERENCE: ${{ inputs.reference }}
+          BACKEND: ${{ inputs.backend }}
+          MODELS: ${{ inputs.models }}
+          NODES: ${{ inputs.nodes }}
+          SERVERS: ${{ inputs.servers }}
+          ROUNDS: ${{ inputs.rounds }}
+          TRACE: ${{ inputs.trace }}
+          SPLIT: ${{ inputs.split }}
+        run: just inference-performance-admit "$EVIDENCE"
+      - name: Measure every arm on each host
+        env:
+          JIANYANG_INFERENCE_SSH_KEY: ${{ secrets.JIANYANG_INFERENCE_SSH_KEY }}
+        run: just inference-performance-dispatch "$EVIDENCE"
+      - name: Cancel outstanding JY jobs
+        if: cancelled() || failure()
+        env:
+          JIANYANG_INFERENCE_SSH_KEY: ${{ secrets.JIANYANG_INFERENCE_SSH_KEY }}
+        run: |
+          if test -f "$EVIDENCE/jobs.json"; then
+            just inference-performance-cancel "$EVIDENCE/jobs.json"
+          fi
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: always()
+        with:
+          name: inference-performance-${{ inputs.label && format('{0}-', inputs.label) || '' }}${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ env.EVIDENCE }}
+          if-no-files-found: error
+          retention-days: 30

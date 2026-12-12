@@ -65,7 +65,10 @@ impl CompletionRequest {
 
     pub fn validate(&self) -> Result<(), InferenceError> {
         if self.model.trim().is_empty() {
-            return Err(InferenceError::invalid_request("model is required"));
+            return Err(
+                InferenceError::invalid_request("you must provide a model parameter")
+                    .without_code(),
+            );
         }
         if matches!(self.max_tokens, Some(0)) {
             return Err(InferenceError::invalid_request(
@@ -77,10 +80,32 @@ impl CompletionRequest {
                 "n must be greater than zero",
             ));
         }
-        if self.n.is_some_and(|n| n > 1) || self.best_of.is_some_and(|best_of| best_of > 1) {
+        if self
+            .n
+            .is_some_and(|n| n > crate::generation::validation::MAX_CHOICES)
+        {
+            return Err(InferenceError::invalid_request(format!(
+                "Invalid value for 'n': must be between 1 and {}.",
+                crate::generation::validation::MAX_CHOICES
+            ))
+            .with_param("n"));
+        }
+        if self.best_of.is_some_and(|best_of| best_of > 1) {
             return Err(InferenceError::unsupported(
-                "multiple choices are parsed but not yet implemented",
+                "multiple scored best_of candidates are not implemented; use n for multiple choices",
             ));
+        }
+        crate::generation::validation::validate_sampling_params(
+            self.temperature,
+            self.top_p,
+            self.presence_penalty,
+            self.frequency_penalty,
+        )?;
+        if let Some(stream_options) = self.stream_options.as_ref() {
+            crate::generation::validation::validate_stream_options(
+                self.stream,
+                Some(stream_options),
+            )?;
         }
         if self
             .suffix
@@ -97,7 +122,9 @@ impl CompletionRequest {
             ));
         }
         if self.prompt.is_empty() {
-            return Err(InferenceError::invalid_request("prompt is required"));
+            return Err(InferenceError::invalid_request("prompt is required")
+                .with_code("missing_required_parameter")
+                .with_param("prompt"));
         }
         Ok(())
     }
@@ -145,6 +172,29 @@ impl CompletionPrompt {
             CompletionPrompt::Tokens(values) => values.is_empty(),
             CompletionPrompt::ManyTokens(values) => values.iter().all(Vec::is_empty),
             CompletionPrompt::Other(_) => true,
+        }
+    }
+
+    /// The individual prompts this request fans out over, in request order:
+    /// one per string (or token array) in the array forms, one overall for
+    /// the scalar forms. OpenAI assigns choice indexes prompt-major, so a
+    /// caller that iterates this list and crosses it with `n` reproduces
+    /// OpenAI's index layout.
+    pub fn prompts(&self) -> Vec<CompletionPrompt> {
+        match self {
+            CompletionPrompt::Text(_)
+            | CompletionPrompt::Tokens(_)
+            | CompletionPrompt::Other(_) => {
+                vec![self.clone()]
+            }
+            CompletionPrompt::ManyText(values) => {
+                values.iter().cloned().map(CompletionPrompt::Text).collect()
+            }
+            CompletionPrompt::ManyTokens(values) => values
+                .iter()
+                .cloned()
+                .map(CompletionPrompt::Tokens)
+                .collect(),
         }
     }
 }

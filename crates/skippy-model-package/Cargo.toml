@@ -14,7 +14,7 @@ sha2.workspace = true
 
 [dependencies]
 tokenizers = { version = "=0.23.2", default-features = false, features = ["fancy-regex"] }
-base64 = "0.22.1"
+base64 = "0.23"
 clap.workspace = true
 anyhow.workspace = true
 bytes = "1"

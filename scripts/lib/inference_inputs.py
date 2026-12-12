@@ -10,6 +10,7 @@ from pathlib import Path
 
 from .ci_artifacts import digest, read_json, write_json
 from .ci_process import capture, command
+from .inference_cache import min_free_bytes, model_max_bytes, prune_cache, touch
 
 BINARIES = {"skippy": "cli_sha256", "skippy-correctness": "correctness_sha256"}
 INPUT_MANIFESTS = {
@@ -42,7 +43,7 @@ def check_executables(directory, identity, sha):
 def record(output, sha):
     identity = read_json(BUILD_IDENTITY)
     check_executables(DEBUG_DIR, identity, sha)
-    identity.update(input_hashes(), harness="aiperf-0.13.0-python-3.12")
+    identity.update(input_hashes(), harness="aiperf-0.14.0-python-3.12")
     write_json(output / "provenance.json", identity)
 
 
@@ -64,7 +65,7 @@ def identity(sha):
     return {
         "stack_commit": sha, "native_upstream": Path("llama_cpp/upstream.txt").read_text().strip(),
         "native_tree": capture(["git", "-C", ".deps/llama.cpp", "rev-parse", "HEAD^{tree}"]).strip(),
-        "native_abi": abi, "harness": "aiperf-0.13.0-python-3.12",
+        "native_abi": abi, "harness": "aiperf-0.14.0-python-3.12",
         "cuda_compiler": capture([compiler, "--version"]), **input_hashes(),
         **{field: digest(DEBUG_DIR / name) for name, field in BINARIES.items()},
     }
@@ -82,6 +83,14 @@ def fixture(key):
     value = fixtures[key]
     if not re.fullmatch(r"[0-9a-f]{40}", value["revision"]) or not value["files"]:
         raise ValueError("unpinned fixture")
+    # what the model was trained for, so a plan can refuse a point it cannot serve before any build;
+    # admission checks it against the GGUF
+    if type(value.get("trained_context")) is not int or value["trained_context"] < 1:
+        raise ValueError(f"{key} needs its trained_context pinned")
+    if "gguf_context_length" in value and (
+        type(value["gguf_context_length"]) is not int or value["gguf_context_length"] < 1
+    ):
+        raise ValueError(f"{key} needs a positive integer gguf_context_length")
     names = set()
     for file in value["files"]:
         name = safe_relative(file["path"]).name
@@ -132,14 +141,24 @@ def admit(key, model):
     local = Path(os.environ["HOME"]) / ".cache/skippy/inference-models"
     for directory in (destination, local):
         directory.mkdir(parents=True, exist_ok=True)
+    active_shards = {row["sha256"] for row in model["files"]}
+    max_bytes = model_max_bytes()
+    free_floor = min_free_bytes()
     paths = []
     for row in model["files"]:
         cached = local / row["sha256"]
         target = destination / Path(row["path"]).name
         with lock(cached.with_suffix(".lock")):
             if cached.is_file() and valid_model(cached, row):
+                touch(cached)
                 print(f'Verified local model cache HIT: {row["path"]}', flush=True)
             else:
+                prune_cache(
+                    local,
+                    keep=active_shards,
+                    max_bytes=max(0, max_bytes - row["size"]),
+                    min_free_bytes=free_floor + row["size"],
+                )
                 print(f'Admitting {model["repo"]}@{model["revision"]}: {row["path"]}', flush=True)
                 with tempfile.TemporaryDirectory(dir=local) as tmp:
                     staged = Path(tmp) / "model"
@@ -149,6 +168,8 @@ def admit(key, model):
                     with staged.open("rb+") as stream:
                         os.fsync(stream.fileno())
                     staged.replace(cached)
+                touch(cached)
             stage(cached, target)
         paths.append(target.resolve(strict=True))
+    prune_cache(local, keep=active_shards, max_bytes=max_bytes, min_free_bytes=free_floor)
     return paths[0]

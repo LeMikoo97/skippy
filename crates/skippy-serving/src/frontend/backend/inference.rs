@@ -3,6 +3,10 @@ use super::*;
 
 #[async_trait]
 impl InferenceBackend for StageOpenAiBackend {
+    fn served_model_id(&self) -> Option<&str> {
+        Some(&self.model_id)
+    }
+
     fn http_exchange_policy(
         &self,
     ) -> Option<Arc<dyn skippy_inference_api::http_exchange::HttpExchangePolicy>> {
@@ -15,14 +19,32 @@ impl InferenceBackend for StageOpenAiBackend {
     }
 
     async fn models(&self) -> InferenceResult<Vec<ModelObject>> {
-        Ok(vec![
-            ModelObject::new(self.model_id.clone()).with_thinking(self.thinking.clone()),
-        ])
+        let mut model = ModelObject::new(self.model_id.clone())
+            .with_thinking(self.thinking.clone())
+            .with_context_window_tokens(self.context_window_tokens());
+        if let Some(metadata) = embedding_model_metadata(self) {
+            model = model.with_metadata(metadata);
+        }
+        Ok(vec![model])
+    }
+
+    fn context_window_tokens(&self) -> Option<std::num::NonZeroUsize> {
+        std::num::NonZeroUsize::new(self.ctx_size)
     }
 
     /// Serve System One requests through the backend's selected execution path.
     async fn system_one(&self, request: SystemOneRequest) -> InferenceResult<SystemOneResponse> {
-        self.serve_system_one(request).await
+        self.serve_system_one(request, Default::default()).await
+    }
+
+    /// Serve System One at the request's tier and in its cache partition.
+    async fn system_one_with_context(
+        &self,
+        request: SystemOneRequest,
+        context: InferenceRequestContext,
+    ) -> InferenceResult<SystemOneResponse> {
+        self.serve_system_one(request, context.request_class())
+            .await
     }
 
     async fn chat_completion(
@@ -37,9 +59,10 @@ impl InferenceBackend for StageOpenAiBackend {
     /// Keep the scope through prompt preparation, native request IDs and cache selection.
     async fn chat_completion_with_context(
         &self,
-        request: GenerationRequest,
+        mut request: GenerationRequest,
         context: InferenceRequestContext,
     ) -> InferenceResult<GenerationResponse> {
+        request.request_class = context.request_class();
         let ids = generation_ids(
             InferenceCacheHints::from_chat_request(&request),
             request.agent_session(),
@@ -198,9 +221,10 @@ impl InferenceBackend for StageOpenAiBackend {
     /// Retain the context in the native worker while producing bounded response events.
     async fn chat_completion_stream(
         &self,
-        request: GenerationRequest,
+        mut request: GenerationRequest,
         context: InferenceRequestContext,
     ) -> InferenceResult<GenerationEventStream> {
+        request.request_class = context.request_class();
         let ids = generation_ids(
             InferenceCacheHints::from_chat_request(&request),
             request.agent_session(),
@@ -495,26 +519,28 @@ impl InferenceBackend for StageOpenAiBackend {
     ) -> InferenceResult<EmbeddingResponse> {
         self.ensure_model(&request.model)?;
         let info = self.ensure_local_workload(ModelWorkload::Embedding)?;
-        let expected_dimensions = non_chat::embedding_output_dimensions(info.output_dimensions)?;
-        if request
-            .dimensions
-            .is_some_and(|requested| requested != expected_dimensions)
-        {
-            return Err(InferenceError::unsupported(format!(
-                "model exposes {expected_dimensions} embedding dimensions; dimensionality reduction is not supported"
-            )));
-        }
+        let native_width = non_chat::embedding_output_dimensions(info.output_dimensions)?;
+        let supports_mrl = lock_runtime(&self.runtime)
+            .model
+            .reader()
+            .embedding_supports_mrl();
+        let output_dimensions = skippy_inference_api::resolve_embedding_dimensions(
+            request.dimensions,
+            native_width,
+            supports_mrl,
+        )?;
 
         let model = request.model.clone();
         let encoding_format = request.encoding_format.clone();
         let backend = self.clone();
-        let token_inputs = run_blocking_generation_worker((), context.clone(), move |_| {
-            backend.prepare_embedding_inputs(request)
-        })
-        .await
-        .map_err(|error| {
-            InferenceError::backend(format!("embedding tokenization task failed: {error}"))
-        })??;
+        let (token_inputs, batched) =
+            run_blocking_generation_worker((), context.clone(), move |_| {
+                backend.prepare_embedding_inputs(request)
+            })
+            .await
+            .map_err(|error| {
+                InferenceError::backend(format!("embedding tokenization task failed: {error}"))
+            })??;
         let prompt_tokens = token_inputs.iter().map(Vec::len).sum::<usize>();
         let max_input_tokens = token_inputs.iter().map(Vec::len).max().unwrap_or_default();
         let ids = generation_ids(InferenceCacheHints::default(), None, &context);
@@ -525,13 +551,55 @@ impl InferenceBackend for StageOpenAiBackend {
                 ids,
                 max_input_tokens,
                 move |runtime, session_id| {
-                    non_chat::collect_workload_batch(
-                        token_inputs.iter().enumerate(),
+                    // Validate the whole batch against the session's packed
+                    // decode capacity before the first decode, so a request
+                    // that will be refused never embeds and then discards
+                    // earlier inputs.
+                    let input_limit =
+                        runtime
+                            .admit_session_batch_size(session_id)
+                            .map_err(|error| {
+                                InferenceError::backend(format!(
+                                    "read embedding batch capacity: {error:#}"
+                                ))
+                            })?;
+                    non_chat::validate_embedding_token_capacity(
+                        &token_inputs,
+                        input_limit,
+                        batched,
+                    )?;
+                    let (max_inputs, pack_tokens) =
+                        runtime.embed_batch_limits(session_id).map_err(|error| {
+                            InferenceError::backend(format!(
+                                "read packed embedding capacity: {error:#}"
+                            ))
+                        })?;
+                    non_chat::collect_packed_embeddings(
+                        &token_inputs,
+                        max_inputs,
+                        pack_tokens,
                         &cancellation,
-                        |(index, tokens)| {
-                            runtime
-                                .embed(session_id, tokens, expected_dimensions)
-                                .map(|values| Embedding { values, index })
+                        &mut |work| {
+                            // Decode natively at the model width, then shorten
+                            // each vector the way an MRL model does, so a packed
+                            // batch and a lone input answer identically.
+                            let values = match work {
+                                non_chat::EmbeddingRun::Pack(pack) => {
+                                    runtime.embed_batch(session_id, pack, native_width)?
+                                }
+                                non_chat::EmbeddingRun::Single(tokens) => {
+                                    vec![runtime.embed(session_id, tokens, native_width)?]
+                                }
+                            };
+                            Ok(values
+                                .into_iter()
+                                .map(|values| {
+                                    skippy_inference_api::truncate_and_renormalize(
+                                        values,
+                                        output_dimensions,
+                                    )
+                                })
+                                .collect())
                         },
                     )
                 },
@@ -682,4 +750,22 @@ impl InferenceBackend for StageOpenAiBackend {
     ) -> InferenceResult<AudioTranscriptionResponse> {
         self.audio_to_text(request, true, context).await
     }
+}
+
+/// Advertise the embedding width and whether it can be shortened, so a client
+/// need not discover either by sending a request that may be refused.
+fn embedding_model_metadata(
+    backend: &StageOpenAiBackend,
+) -> Option<skippy_inference_api::ModelMetadata> {
+    let runtime = lock_runtime(&backend.runtime);
+    let info = runtime.workload_info().ok()?;
+    if info.kind != ModelWorkload::Embedding {
+        return None;
+    }
+    Some(skippy_inference_api::ModelMetadata {
+        workload_class: Some("embedding".to_string()),
+        embedding_dimensions: Some(info.output_dimensions),
+        supports_embedding_dimensions: runtime.model.reader().embedding_supports_mrl(),
+        ..skippy_inference_api::ModelMetadata::default()
+    })
 }

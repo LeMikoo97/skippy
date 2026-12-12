@@ -70,6 +70,8 @@ const FAMILIES: &[FamilySpec] = &[
         required_symbols: &[
             native_symbol::SKIPPY_MODEL_WORKLOAD_INFO_V1,
             native_symbol::SKIPPY_SESSION_EMBED,
+            native_symbol::SKIPPY_SESSION_EMBED_BATCH,
+            native_symbol::SKIPPY_SESSION_EMBED_BATCH_CAPACITY,
             native_symbol::SKIPPY_SESSION_RERANK,
             native_symbol::SKIPPY_SESSION_ENCODE_PROMPT,
         ],
@@ -207,6 +209,8 @@ mod tests {
     const WORKLOAD_SYMBOLS: &[&[u8]] = &[
         b"skippy_model_workload_info_v1\0",
         b"skippy_session_embed\0",
+        b"skippy_session_embed_batch\0",
+        b"skippy_session_embed_batch_capacity\0",
         b"skippy_session_rerank\0",
         b"skippy_session_encode_prompt\0",
     ];

@@ -53,6 +53,7 @@ impl FamilyPolicy {
             max_entries: bounded_entries,
             max_bytes,
             l2_max_bytes: 0,
+            l1_checkpoint_max_bytes: None,
             codec: skippy_protocol::StageKvCacheCodec::Native,
             min_tokens,
             shared_prefix_stride_tokens: 128,
@@ -74,6 +75,18 @@ fn derive_shared_prefix_record_limit(max_entries: usize) -> u64 {
     )
 }
 
+fn stage_kv_pool_cells(config: &StageConfig) -> u64 {
+    let per_lane = u64::from(config.ctx_size.max(1));
+    let lanes = u64::from(config.lane_count.max(1));
+    config
+        .kv_pool_tokens
+        .map_or_else(
+            || per_lane.saturating_mul(lanes),
+            |pool| u64::from(pool.get()),
+        )
+        .max(per_lane)
+}
+
 fn derive_max_entries_from_kv_cells(
     config: &StageConfig,
     min_tokens: u64,
@@ -82,9 +95,8 @@ fn derive_max_entries_from_kv_cells(
     if min_tokens == 0 {
         return policy_default;
     }
-    let n_ctx = u64::from(config.ctx_size.max(1));
-    let cache_budget_cells = n_ctx / 2;
-    let kv_capped = (cache_budget_cells / min_tokens) as usize;
+    let cache_budget_cells = stage_kv_pool_cells(config) / 2;
+    let kv_capped = usize::try_from(cache_budget_cells / min_tokens).unwrap_or(usize::MAX);
     kv_capped.clamp(1, policy_default)
 }
 
@@ -267,6 +279,23 @@ mod tests {
             estimate_stage_cache_max_bytes(&config, &meta),
             Some(827_392)
         );
+    }
+
+    #[test]
+    fn max_entries_scales_with_kv_pool_cells() {
+        let mut config = StageConfig {
+            ctx_size: 8192,
+            lane_count: 1,
+            kv_pool_tokens: None,
+            ..stage_config()
+        };
+        assert_eq!(derive_max_entries_from_kv_cells(&config, 256, 512), 16);
+        config.lane_count = 4;
+        assert_eq!(derive_max_entries_from_kv_cells(&config, 256, 512), 64);
+        config.kv_pool_tokens = std::num::NonZeroU32::new(16384);
+        assert_eq!(derive_max_entries_from_kv_cells(&config, 256, 512), 32);
+        config.kv_pool_tokens = std::num::NonZeroU32::new(4096);
+        assert_eq!(derive_max_entries_from_kv_cells(&config, 256, 512), 16);
     }
 
     #[test]

@@ -41,7 +41,7 @@ pub(in crate::frontend) enum GenerationStreamEvent {
     ToolCalls(Value),
     Usage(Usage, Option<BTreeMap<String, Value>>),
     /// The last event, with the turn's receipt when the request asked for one.
-    Done(FinishReason, Option<Value>),
+    Done(FinishReason, Option<Value>, Option<String>),
 }
 
 /// Tracks what has already been sent for one streaming chat completion, and
@@ -264,6 +264,7 @@ pub(in crate::frontend) fn generation_event_to_inference_event(
                 },
                 logprobs: None,
                 finish_reason: None,
+                stop_sequence: None,
             }],
             usage: None,
             timings: None,
@@ -283,6 +284,7 @@ pub(in crate::frontend) fn generation_event_to_inference_event(
                 },
                 logprobs: None,
                 finish_reason: None,
+                stop_sequence: None,
             }],
             usage: None,
             timings: None,
@@ -293,8 +295,13 @@ pub(in crate::frontend) fn generation_event_to_inference_event(
             usage,
             timings,
         )),
-        GenerationStreamEvent::Done(reason, receipt) => {
-            Ok(GenerationEvent::done_with_reason(model.to_string(), reason).with_receipt(receipt))
+        GenerationStreamEvent::Done(reason, receipt, stop_sequence) => {
+            let mut event =
+                GenerationEvent::done_with_reason(model.to_string(), reason).with_receipt(receipt);
+            if let Some(choice) = event.choices.first_mut() {
+                choice.stop_sequence = stop_sequence;
+            }
+            Ok(event)
         }
     }
 }
@@ -314,10 +321,21 @@ pub(in crate::frontend) fn generation_event_to_completion_chunk(
             usage,
             timings,
         )),
-        GenerationStreamEvent::Done(reason, receipt) => {
+        GenerationStreamEvent::Done(reason, receipt, _) => {
             Ok(CompletionChunk::done_with_reason(model.to_string(), reason).with_receipt(receipt))
         }
     }
+}
+
+/// Index of the stop value that occurs earliest in `text`, as `trim_at_stop` cuts.
+fn first_stop(text: &str, stop_values: &[&str]) -> Option<usize> {
+    stop_values
+        .iter()
+        .enumerate()
+        .filter(|(_, stop)| !stop.is_empty())
+        .filter_map(|(index, stop)| text.find(stop).map(|position| (position, index)))
+        .min()
+        .map(|(_, index)| index)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -370,6 +388,10 @@ where
     /// Set once a token returned `Stop`. Later tokens are refused, so text
     /// trimmed at a stop sequence cannot come back and counts stay exact.
     stopped: bool,
+    /// Leading `stop_values` that came from the request; later entries are
+    /// template stops and are never reported as a matched stop sequence.
+    reported_stop_count: usize,
+    matched_stop: Option<String>,
 }
 
 impl<'a, F> TextGenerationCollector<'a, F>
@@ -415,6 +437,8 @@ where
             ignore_eos: false,
             emitted_tokens: Vec::new(),
             stopped: false,
+            reported_stop_count: 0,
+            matched_stop: None,
         })
     }
 
@@ -424,6 +448,13 @@ where
     /// requests; native requests are unaffected.
     pub(in crate::frontend) fn with_emulation_stop(mut self, emulation_active: bool) -> Self {
         self.emulation_active = emulation_active;
+        self
+    }
+
+    /// Report a match of one of the first `count` stop values (the request's
+    /// own stop sequences) in the generated output.
+    pub(in crate::frontend) fn with_reported_stops(mut self, count: usize) -> Self {
+        self.reported_stop_count = count;
         self
     }
 
@@ -484,6 +515,9 @@ where
         );
         self.stop_searched_len = self.text.len();
         if stop_found {
+            self.matched_stop = first_stop(&self.text, &self.stop_values)
+                .filter(|index| *index < self.reported_stop_count)
+                .map(|index| self.stop_values[index].to_string());
             self.text = trim_at_stop(&self.text, &self.stop_values).to_string();
             self.emit_safe_delta(true)?;
             self.finish_reason = finish_reason_for_generation(false);
@@ -554,6 +588,7 @@ where
             split_prefix_cache: cache_stats.split_prefix_cache,
             text: self.text,
             finish_reason: self.finish_reason,
+            stop_sequence: self.matched_stop,
             detokenize_ms: self.metrics.detokenize_ms,
             text_emit_ms: self.metrics.text_emit_ms,
             eog_check_ms: self.metrics.eog_check_ms,
@@ -655,6 +690,29 @@ mod tests {
         assert_eq!(collector.completion_tokens, 2);
         assert_eq!(collector.emitted_tokens, vec![1, 2]);
         assert_eq!(late, TokenControl::Stop);
+    }
+
+    #[test]
+    fn only_request_stop_sequences_are_reported_as_matched() {
+        let mut collector =
+            TextGenerationCollector::without_model(vec!["3", "<|im_end|>"], |_| Ok(()))
+                .unwrap()
+                .with_reported_stops(1);
+        assert_eq!(
+            collector.push_piece(1, b"1 2 3").unwrap(),
+            TokenControl::Stop
+        );
+        assert_eq!(collector.matched_stop.as_deref(), Some("3"));
+
+        let mut collector =
+            TextGenerationCollector::without_model(vec!["3", "<|im_end|>"], |_| Ok(()))
+                .unwrap()
+                .with_reported_stops(1);
+        assert_eq!(
+            collector.push_piece(1, b"hi<|im_end|>").unwrap(),
+            TokenControl::Stop
+        );
+        assert_eq!(collector.matched_stop, None, "template stops end the turn");
     }
 
     #[test]

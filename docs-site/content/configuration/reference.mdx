@@ -17,9 +17,8 @@ controls supported by a measurement or deployment requirement.
 
 | TOML key | Purpose |
 | --- | --- |
-| `model` | Select a catalog ID, Hugging Face GGUF or layer package, or a local GGUF path |
-| `model_path` | Select a local GGUF path explicitly |
-| `mmproj` | Select a multimodal projector |
+| `model` | Select a catalog ID, Hugging Face reference, or a local model path |
+| `model_path` | Select a local GGUF, ONNX bundle, or whisper.cpp speech model explicitly |
 | `mmap`, `mlock` | Control model weight mapping and page locking |
 
 ## `[[models]]`
@@ -30,7 +29,7 @@ Set `version = 1` and choose exactly one source per entry.
 | TOML key | Purpose |
 | --- | --- |
 | `model` | Resolve a model using the same rules as `[model].model` and `--model` |
-| `model_path` | Open a local GGUF path explicitly. Replaces the previous `path` key. |
+| `model_path` | Open a local GGUF or ONNX bundle explicitly. Replaces the previous `path` key. |
 | `id` | Override the public model ID. Defaults to the model reference or local filename stem. IDs must be unique. |
 | `settings` | Override per-model controls from `[defaults]` |
 
@@ -57,8 +56,9 @@ on runtime allocations.
 | `device` | Select a backend device reported by `skippy doctor` |
 | `n_gpu_layers` | Control GPU layer placement |
 | `gpu_id` | Pin a local model to a stable GPU ID. Requires GPU offload and conflicts with `device` and prepared stage configs. |
+| `onnx_device` | Select `auto` (default), `cpu`, or `ane` for a local ONNX bundle. Auto selects ANE on Apple silicon with Core ML available and CPU otherwise. |
 | `threads`, `threads_batch` | Set CPU threads for generation and prompt processing |
-| `batch_size`, `microbatch_size` | Set native batch token limits. Local preparation defaults to 2048 and 512, respectively. |
+| `batch_size`, `microbatch_size` | Set native batch token limits. Local preparation defaults to 2048 and 512, respectively. An embedding or rerank stage reserves `min(ctx_size, 8192)` tokens of batch so a full OpenAI-length embedding input is admitted in one pass, and honors a larger `batch_size`; set `ctx_size` to bound that reservation. |
 | `split_mode`, `main_gpu` | Configure supported multi-GPU placement |
 | `on_demand` | Defer native loading until the first inference request. Defaults to `false` (eager loading). |
 | `idle_evict_secs` | Release the model after 1–86,400 idle seconds. Omit to disable idle eviction. |
@@ -91,7 +91,8 @@ The environment overrides are `SKIPPY_SERVE_ON_DEMAND`,
 | `prefix_cache` | Select `auto`, `on`, `off`, or `record` |
 | `prefix_cache_budget` | Set the resident retention target |
 | `prefix_cache_max_entries`, `prefix_cache_min_tokens` | Bound retained entries and minimum useful prefixes |
-| `prefix_cache_ram` | Bound native recurrent-checkpoint RAM; serialized runtimes use an optional tier above disk |
+| `prefix_cache_ram` | Set the L2 host-RAM budget for disk fills |
+| `prefix_cache_checkpoint_ram` | Set the L1 recurrent-checkpoint RAM budget, which defaults to 1 GiB |
 | `prefix_cache_retention_tokens` | Bound attention cells retained after requests finish. Defaults to 16,384 tokens. Use `0` to release all finished-request cells or `unbounded` to retain as much as the shared pool allows. |
 | `prefill_admission` | Select `cooperative` (default) or `serialized` suffix prefill |
 | `kv_cache_disk`, `kv_cache_disk_dir` | Set the disk cache budget and location. The default is `off`. The `auto` budget is capped at 64 GiB. |
@@ -110,7 +111,7 @@ The environment overrides are `SKIPPY_SERVE_ON_DEMAND`,
 | `batch_wait_sessions` | Select `runtime` (default), where a batch waits for every session the runtime holds, or `direct`, where it waits only for prompts in their chunked prefill and requests generating tokens, so a queued or finished session never holds it up |
 | `batch_prefill_chunk` | Select `microbatch` (default), where each step takes one `microbatch_size` chunk of a prompt, or `adaptive`, where a prompt takes up to `batch_size` tokens a step while no other request is generating tokens, and `batch_prefill_shared_tokens` less one token for each request that is |
 | `batch_prefill_shared_tokens` | Set the tokens of an adaptive step shared with requests generating tokens, theirs included. Defaults to `microbatch_size`. Requires `batch_prefill_chunk = "adaptive"` and at most one `batch_size` step (capped at 2048); a larger value is refused at startup |
-| `batch_checkpoint_align` | Select `stride` (default), where a prompt's shared-prefix checkpoint sits one cache stride before its tail, or `microbatch`, where it moves down to a `microbatch_size` boundary so the prefill reaches it without a short extra step |
+| `batch_checkpoint_align` | Select `microbatch` (default), where a prompt's shared-prefix checkpoint moves down to a `microbatch_size` boundary so the prefill reaches it without a short extra step, or `stride`, where it sits one cache stride before its tail |
 | `batch_decode_window_us`, `batch_prefill_window_per_token_us` | Tune batch gathering latency |
 | `prefill_coalesce_max_ms` | Cap the total batching wait for a prefill wave. Use `0` to skip the wait. |
 | `sample_threads` | Select pooled sampling (0), inline sampling (1), or a thread cap |
@@ -153,7 +154,22 @@ explicit draft or speculative plan takes precedence.
 ## `[media]`
 
 `mmproj` selects the optional multimodal projector GGUF. This section also
-controls request-side media limits.
+controls request-side media limits and Whisper speech recognition:
+`speech_device` picks the ggml backend device for a Whisper model (`auto` by
+default, `cpu`, or a backend name such as `MTL0`), and `speech_lanes` bounds
+concurrent transcriptions (default 2). Both apply only when the served model is
+a whisper.cpp `ggml-*.bin` file.
+
+| TOML key | Purpose |
+| --- | --- |
+| `mmproj` | Select a multimodal projector |
+| `speech_device` | Pick the ggml backend device for a Whisper model (`auto`, `cpu`, or a backend name such as `MTL0`) |
+| `speech_lanes` | Bound concurrent transcriptions for a Whisper model (default 2) |
+| `onnx_math` | Enable optional Indra math recognition. Defaults to `false`. |
+| `onnx_request_defaults` | Set task defaults for an ONNX model, such as `{ language = "en" }` for Whisper. |
+| `onnx_pdfium_library` | Select the Pdfium dynamic library for PDF input. |
+
+[ONNX usage and task reference](/running-models/onnx/)
 
 ## `[api]`
 
@@ -174,6 +190,12 @@ and tensor closure remain owned by the generated stage plan.
 Native runtime bundle roots, cache location, release selection, and selection
 policy.
 
+| Environment variable | Purpose |
+| --- | --- |
+| `SKIPPY_EMBEDDING_MRL=1` | Declare that the loaded embedding model was trained with Matryoshka Representation Learning, so `POST /v1/embeddings` may return a shorter, renormalized vector. Absent, a model declares this itself with GGUF metadata `skippy.embedding.mrl = true`. |
+
+[Embedding dimensions](/http-api/#dimensions)
+
 ## `[diagnostics]`
 
 Human/JSON output, debug logs, metrics export, and telemetry level.
@@ -189,6 +211,44 @@ bounds every native load, including reloads after eviction. In that mode,
 | `SKIPPY_TELEMETRY_OTLP_METRICS_FILE` | OTLP/JSON metrics export requests appended to a file |
 | `SKIPPY_TELEMETRY_METRICS_INTERVAL_MS` | Resource metrics sampling interval. Defaults to 250 ms with a minimum of 20 ms. |
 | `SKIPPY_TELEMETRY_TRACY=1` | Enable a local Tracy sink in a build with Tracy support. Recording starts when a profiler connects. |
+| `SKIPPY_TELEMETRY_MOONCAKE_FILE` | Privacy-preserving Mooncake JSONL request trace (`timestamp`, `input_length`, `output_length`, `hash_ids`) appended to a file. Runs at `summary` level (no debug/per-token overhead). |
+| `SKIPPY_TELEMETRY_MOONCAKE_BLOCK_SIZE` | Token block size for Mooncake `hash_ids`. Defaults to `512` (Mooncake FAST'25 / AIPerf default). |
+| `SKIPPY_TELEMETRY_MOONCAKE_INCLUDE_SESSION_ID=1` | Include the hashed `session_id` field on trusted sessions in the Mooncake trace. |
+
+### Capturing a replayable trace for bug reports
+
+When reporting a serving stall, latency regression, OOM, or prefix-cache issue,
+you can capture a privacy-preserving Mooncake trace without sharing any prompt
+or completion text:
+
+1. Start Skippy with `SKIPPY_TELEMETRY_MOONCAKE_FILE` set (alongside the same
+   model and serving flags you use in production):
+
+   ```sh
+   SKIPPY_TELEMETRY_MOONCAKE_FILE=./skippy-repro.mooncake.jsonl \
+     skippy serve --model <model> [your serving flags]
+   ```
+
+   If your workload relies on short shared prefixes (under 512 tokens), also
+   set `SKIPPY_TELEMETRY_MOONCAKE_BLOCK_SIZE=128` (and note the block size in
+   your report).
+
+2. Run the workload until the issue reproduces, then stop `skippy serve` cleanly
+   with `SIGINT` (`Ctrl-C`) or `SIGTERM` so the final buffered lines flush.
+
+3. Attach `skippy-repro.mooncake.jsonl` along with:
+   - the output of `skippy --version` and your `skippy serve` command line (or
+     `skippy serve --print-effective-config`), and
+   - the hardware/backend (`skippy doctor`).
+
+**What is in the file:** one JSON object per completed request containing only
+relative arrival time (`timestamp` in ms), token counts (`input_length`,
+`output_length`), and opaque integer `hash_ids` derived from per-process keyed
+BLAKE3 prefix block hashes. No prompt text, token IDs, or model outputs are
+written. Under concurrent load, lines appear in completion order; sort by
+arrival timestamp (`jq -sc 'sort_by(.timestamp)[]' skippy-repro.mooncake.jsonl`)
+before fixed-schedule replay (such as NVIDIA AIPerf `--custom-dataset-type
+mooncake_trace --fixed-schedule`).
 
 ## `[network]`
 

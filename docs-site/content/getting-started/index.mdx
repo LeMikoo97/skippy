@@ -65,8 +65,8 @@ requests. The default public address is `http://127.0.0.1:9337`.
 curl http://127.0.0.1:9337/v1/models
 ```
 
-A successful response confirms that the server is ready and exposes the model
-identifier clients must send in inference requests.
+Use the model ID from the response to send your first request. For task models
+and other discovery options, see [Discover served models](/http-api/#discover-served-models).
 
 ## Command reference
 
@@ -78,6 +78,5 @@ identifier clients must send in inference requests.
 | List installed runtimes | `skippy runtime list` |
 | Install a compatible runtime | `skippy runtime install` |
 | Start serving | `skippy serve --model MODEL` |
-| Inspect served models | `GET /v1/models` |
 
 Next: [make an inference request](/getting-started/first-request/).

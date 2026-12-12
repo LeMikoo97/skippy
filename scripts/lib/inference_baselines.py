@@ -8,6 +8,7 @@ from .inference_nightly_metrics import metric_value
 
 TOLERANCE = Decimal("0.05")
 DIRECTION = {
+    "ttft_ms_p50": -1, "itl_ms_p50": -1,
     "prefill_tok_s": 1, "decode_tok_s": 1, "output_tok_s": 1,
     "ttft_p95_ms": -1, "itl_p95_ms": -1,
 }
@@ -32,10 +33,10 @@ def baseline_index(baselines):
     return result
 
 
-def classify(metric, measured, saved):
+def classify(metric, measured, saved, *, tolerance=TOLERANCE):
     current, baseline = Decimal(str(measured)), Decimal(str(saved))
     signed = DIRECTION[metric] * (current - baseline)
-    budget = baseline * TOLERANCE
+    budget = baseline * tolerance
     if signed < -budget:
         return "regressed"
     if signed > budget:

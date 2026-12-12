@@ -238,6 +238,10 @@ pub(in crate::frontend) fn generation_response_from_generated_text(
                 },
                 logprobs: chat_logprobs(output),
                 finish_reason: Some(finish_reason),
+                stop_sequence: output
+                    .stop_sequence
+                    .clone()
+                    .filter(|_| finish_reason == FinishReason::Stop),
             }],
             output.usage(),
             output.timings(),
@@ -255,6 +259,7 @@ pub(in crate::frontend) fn generation_response_from_generated_text(
     .with_receipt(output.receipt.clone());
     if let Some(choice) = response.choices.first_mut() {
         choice.logprobs = chat_logprobs(output);
+        choice.stop_sequence = output.stop_sequence.clone();
     }
     response
 }

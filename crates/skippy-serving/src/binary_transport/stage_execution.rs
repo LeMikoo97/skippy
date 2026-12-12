@@ -451,7 +451,7 @@ pub(in crate::binary_transport) fn binary_message_base(
         topology_id: config.topology_id.clone(),
         model_id: Some(config.model_id.clone()),
         tokenizer_id: None,
-        chat_template_id: None,
+        chat_template_id: crate::stage_request_class::stage_cache_namespace(config, message.state),
         seq: Some(message.state.seq_id.max(0) as u64),
     }
 }
@@ -1165,6 +1165,7 @@ pub(in crate::binary_transport) fn prefix_cache_test_config() -> StageConfig {
             max_entries: 8,
             max_bytes: 0,
             l2_max_bytes: 0,
+            l1_checkpoint_max_bytes: None,
             codec: skippy_protocol::StageKvCacheCodec::Native,
             min_tokens: 256,
             shared_prefix_stride_tokens: 128,

@@ -1,4 +1,5 @@
 use std::{
+    num::NonZeroUsize,
     pin::Pin,
     sync::{
         Arc, OnceLock,
@@ -75,7 +76,9 @@ pub struct InferenceRequestContext {
     trusted_agent_session: bool,
     execution_scope: Option<crate::InferenceExecutionScope>,
     execution_lease: Option<Arc<dyn crate::InferenceExecutionLease>>,
+    backend_lease: Option<crate::model_dispatch::BackendLease>,
     receipt: Option<crate::receipts::ReceiptRequest>,
+    request_class: crate::InferenceRequestClass,
 }
 
 impl InferenceRequestContext {
@@ -146,6 +149,18 @@ impl InferenceRequestContext {
         self.receipt
     }
 
+    /// Set the tier and cache partition a trusted front end assigned to this
+    /// request. Without it a request is `local` and unpartitioned.
+    pub fn with_request_class(mut self, class: crate::InferenceRequestClass) -> Self {
+        self.request_class = class;
+        self
+    }
+
+    /// Return the request's tier and cache partition.
+    pub fn request_class(&self) -> crate::InferenceRequestClass {
+        self.request_class
+    }
+
     /// Return the frontend request identifier when the caller supplied one.
     pub fn request_id(&self) -> Option<RequestId> {
         self.request_id
@@ -163,6 +178,11 @@ impl InferenceRequestContext {
 
     pub fn cancellation_token(&self) -> CancellationToken {
         self.cancellation.clone()
+    }
+
+    pub(crate) fn with_backend_lease(mut self, lease: crate::model_dispatch::BackendLease) -> Self {
+        self.backend_lease = Some(lease);
+        self
     }
 
     pub fn cancel(&self) {
@@ -185,7 +205,9 @@ impl Default for InferenceRequestContext {
             trusted_agent_session: false,
             execution_scope: None,
             execution_lease: None,
+            backend_lease: None,
             receipt: None,
+            request_class: crate::InferenceRequestClass::default(),
         }
     }
 }
@@ -196,7 +218,25 @@ pub trait InferenceBackend: Send + Sync + 'static {
     fn http_exchange_policy(&self) -> Option<Arc<dyn crate::http_exchange::HttpExchangePolicy>> {
         None
     }
+
+    /// The identity of the one model this backend serves, when it serves one.
+    ///
+    /// The frontend resolves a System One request that omits `model` to this
+    /// identity: Strands Decider and other Jev-shape clients may leave the
+    /// field out, and an omitted model means "the model this server serves".
+    /// A backend without a single served model leaves the default `None`, and
+    /// an omitted model then reaches it unchanged. Transparent wrappers
+    /// delegate this to the backend they wrap.
+    fn served_model_id(&self) -> Option<&str> {
+        None
+    }
+
     async fn models(&self) -> InferenceResult<Vec<ModelObject>>;
+
+    /// Effective token capacity for a single loaded model, when known.
+    fn context_window_tokens(&self) -> Option<NonZeroUsize> {
+        None
+    }
 
     /// Count the model-rendered chat prompt without generating or running hooks.
     async fn count_chat_tokens(&self, _request: GenerationRequest) -> InferenceResult<u32> {
@@ -252,6 +292,16 @@ pub trait InferenceBackend: Send + Sync + 'static {
         Err(InferenceError::unsupported(
             "/v1/systemone is not supported by this backend",
         ))
+    }
+
+    /// Serve System One with the request's tier and isolation. The default
+    /// ignores the context for backends without tiered caches.
+    async fn system_one_with_context(
+        &self,
+        request: SystemOneRequest,
+        _context: InferenceRequestContext,
+    ) -> InferenceResult<SystemOneResponse> {
+        self.system_one(request).await
     }
 
     /// Embed text or token batches. The default rejects unsupported backends.

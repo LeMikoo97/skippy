@@ -46,16 +46,18 @@ impl StageOpenAiBackend {
 
     fn validate_system_one_request(&self, request: &SystemOneRequest) -> InferenceResult<()> {
         validate_request_fields(request, &self.model_id)?;
-        match &self.mode {
-            InferenceBackendMode::LocalRuntime => Ok(()),
-            InferenceBackendMode::EmbeddedStageZero { config, .. }
-                if config.downstream.is_none() =>
-            {
-                Ok(())
-            }
-            InferenceBackendMode::EmbeddedStageZero { .. } => Err(InferenceError::unsupported(
+        if !self.has_complete_system_one_model() {
+            return Err(InferenceError::unsupported(
                 "System One reads currently require a complete model on one Skippy worker",
-            )),
+            ));
+        }
+        Ok(())
+    }
+
+    fn has_complete_system_one_model(&self) -> bool {
+        match &self.mode {
+            InferenceBackendMode::LocalRuntime => true,
+            InferenceBackendMode::EmbeddedStageZero { config, .. } => config.downstream.is_none(),
         }
     }
 }
@@ -75,7 +77,16 @@ fn run_on_model(
 /// Checks the request fields every System One backend shares: the model name
 /// or a Jev alias, a non-empty question set, and the one-read text-only subset.
 fn validate_request_fields(request: &SystemOneRequest, model_id: &str) -> InferenceResult<()> {
-    const ALIASES: &[&str] = &["openjev-latest", "openjev-0.1", "jev-latest", "jev-preview"];
+    // Names Strands/Jev clients may carry for "the model you serve": the
+    // frontend resolves an omitted model to the served identity, and these
+    // aliases cover clients that hard-code their reference server's name.
+    const ALIASES: &[&str] = &[
+        "openjev-latest",
+        "openjev-0.1",
+        "jev-latest",
+        "jev-preview",
+        "strands-decider-latest",
+    ];
     if request.model != model_id && !ALIASES.contains(&request.model.as_str()) {
         return Err(InferenceError::invalid_request(format!(
             "model {:?} is not loaded; use {:?} or openjev-latest",

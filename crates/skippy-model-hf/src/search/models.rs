@@ -4,8 +4,10 @@ use crate::details::{
     merge_capabilities, remote_hf_size_label_with_api,
 };
 use crate::remote_catalog;
-use skippy_model_artifact::capabilities::ModelCapabilities;
 use skippy_model_artifact::selection::file_preference_score;
+use skippy_model_artifact::{
+    ModelArtifactFile, capabilities::ModelCapabilities, onnx::OnnxBundle, sizes::format_size_bytes,
+};
 use skippy_model_ref::quant_selector_from_gguf_file;
 
 pub use crate::search::{ArtifactFilter as SearchArtifactFilter, Sort as SearchSort};
@@ -85,7 +87,7 @@ pub async fn search_huggingface(
     for _ in 0..SEARCH_CONCURRENCY.min(total.max(1)) {
         if let Some((index, repo)) = pending.next() {
             let api = api.clone();
-            join_set.spawn(async move { (index, build_search_hit(api, repo).await) });
+            join_set.spawn(async move { (index, build_search_hit(api, repo, filter).await) });
         }
     }
 
@@ -100,7 +102,7 @@ pub async fn search_huggingface(
         }
         if let Some((next_index, repo)) = pending.next() {
             let api = api.clone();
-            join_set.spawn(async move { (next_index, build_search_hit(api, repo).await) });
+            join_set.spawn(async move { (next_index, build_search_hit(api, repo, filter).await) });
         }
     }
 
@@ -124,7 +126,14 @@ fn inspected_hit(
     }
 }
 
-async fn build_search_hit(api: hf_hub::HFClient, repo: ModelInfo) -> Result<Option<SearchHit>> {
+async fn build_search_hit(
+    api: hf_hub::HFClient,
+    repo: ModelInfo,
+    filter: SearchArtifactFilter,
+) -> Result<Option<SearchHit>> {
+    if filter == SearchArtifactFilter::Onnx {
+        return Ok(build_onnx_search_hit(&api, repo).await);
+    }
     let repo_downloads = repo.downloads;
     let repo_likes = repo.likes;
     let detail = repo;
@@ -177,6 +186,59 @@ async fn build_search_hit(api: hf_hub::HFClient, repo: ModelInfo) -> Result<Opti
         catalog,
         capabilities,
     }))
+}
+
+async fn build_onnx_search_hit(api: &hf_hub::HFClient, repo: ModelInfo) -> Option<SearchHit> {
+    let siblings = repo
+        .siblings?
+        .into_iter()
+        .map(|file| ModelArtifactFile {
+            path: file.rfilename,
+            size_bytes: file.size,
+            sha256: None,
+        })
+        .collect::<Vec<_>>();
+    let bundles = OnnxBundle::resolve_all(&siblings);
+    let (bundle, files) = bundles.first()?;
+    let mut bytes = files
+        .iter()
+        .try_fold(0u64, |total, file| total.checked_add(file.size_bytes?));
+    if bytes.is_none()
+        && let Some((owner, name)) = repo.id.split_once('/')
+        && let Ok(entries) = api
+            .model(owner, name)
+            .get_paths_info()
+            .revision(repo.sha.as_deref().unwrap_or("main").to_owned())
+            .paths(files.iter().map(|file| file.path.clone()).collect())
+            .send()
+            .await
+    {
+        let sizes = entries
+            .into_iter()
+            .filter_map(|entry| match entry {
+                hf_hub::repository::RepoTreeEntry::File { path, size, .. } => Some((path, size)),
+                _ => None,
+            })
+            .collect::<std::collections::HashMap<_, _>>();
+        bytes = files.iter().try_fold(0u64, |total, file| {
+            total.checked_add(*sizes.get(&file.path)?)
+        });
+    }
+    Some(SearchHit {
+        exact_ref: skippy_model_ref::format_model_ref(
+            &repo.id,
+            repo.sha.as_deref(),
+            Some(bundle.primary()),
+        ),
+        repo_id: repo.id,
+        kind: "ONNX",
+        variant_count: Some(bundles.len()),
+        size_label: bytes.map(format_size_bytes),
+        downloads: repo.downloads,
+        likes: repo.likes,
+        catalog: None,
+        capabilities: ModelCapabilities::default(),
+    })
 }
 
 fn apply_local_search_sort(hits: &mut [SearchHit], sort: SearchSort) {

@@ -31,7 +31,7 @@ impl KvStageIntegration {
             stage_index: config.stage_index,
             layer_start: config.layer_start,
             layer_end: config.layer_end,
-            prefix_hash: self.bind_model_content(prefix.prefix_hash.clone()),
+            prefix_hash: prefix.prefix_hash,
             session_id: base.session_id.clone(),
             token_start,
             token_count: prefix.token_count,
@@ -48,20 +48,9 @@ impl KvStageIntegration {
         };
         PrefillKvIdentity {
             identity,
-            page_id: self.bind_model_content(prefix.page_id),
-            namespace: self.bind_model_content(prefix_namespace_hash(
-                config,
-                token_start,
-                base.chat_template_id.as_deref(),
-            )),
+            page_id: prefix.page_id,
+            namespace: prefix_namespace_hash(config, token_start, base.chat_template_id.as_deref()),
             token_ids: token_ids.to_vec(),
-        }
-    }
-
-    fn bind_model_content(&self, identity: String) -> String {
-        match self.loaded_model_content.as_ref() {
-            Some(proof) => proof.bind(&identity),
-            None => identity,
         }
     }
 
@@ -155,24 +144,30 @@ impl KvStageIntegration {
     }
 
     pub(crate) fn exact_shared_checkpoint_token_count(&self, token_count: u64) -> Option<u64> {
-        if token_count <= self.checkpoint_policy.min_tokens {
+        // Skip mid-prefill shared splits when the checkpoint would sit below
+        // twice `min_tokens`: a 1-microbatch prompt (e.g. 524 tokens at
+        // min_tokens=256) otherwise splits into two prefill passes and exports
+        // an extra recurrent state just short of its prompt-end checkpoint.
+        let min_shared = self.checkpoint_policy.min_tokens.saturating_mul(2);
+        if token_count <= min_shared {
             return None;
         }
         let stride = self.checkpoint_policy.stride_tokens.max(1);
         let near_tail = token_count.saturating_sub(token_count % stride);
-        let checkpoint = near_tail
-            .saturating_sub(stride)
-            .max(self.checkpoint_policy.min_tokens);
-        let checkpoint = self.aligned_shared_checkpoint(checkpoint);
+        let checkpoint = near_tail.saturating_sub(stride);
+        if checkpoint < min_shared {
+            return None;
+        }
+        let checkpoint = self.aligned_shared_checkpoint(checkpoint, min_shared);
         (checkpoint > 0 && checkpoint < token_count).then_some(checkpoint)
     }
 
     /// `checkpoint` moved down to the alignment grid, so a prefill reaches it
-    /// in whole microbatches; unchanged where that would fall below the
-    /// shortest prefix the cache records.
-    fn aligned_shared_checkpoint(&self, checkpoint: u64) -> u64 {
+    /// in whole microbatches; unchanged where that would fall below
+    /// `min_shared`.
+    fn aligned_shared_checkpoint(&self, checkpoint: u64, min_shared: u64) -> u64 {
         let aligned = checkpoint - checkpoint % self.shared_checkpoint_align.get();
-        if aligned > 0 && aligned >= self.checkpoint_policy.min_tokens {
+        if aligned > 0 && aligned >= min_shared {
             aligned
         } else {
             checkpoint
@@ -274,6 +269,7 @@ mod tests {
                 max_entries: 8,
                 max_bytes: 0,
                 l2_max_bytes: 0,
+                l1_checkpoint_max_bytes: None,
                 codec: skippy_protocol::StageKvCacheCodec::Native,
                 min_tokens: 64,
                 shared_prefix_stride_tokens: 32,
@@ -380,7 +376,7 @@ mod tests {
                 ctx_size: 8192,
                 n_ubatch: Some(512),
                 batch: skippy_protocol::BatchConfig {
-                    checkpoint_align: Some(align),
+                    checkpoint_align: align,
                     ..Default::default()
                 },
                 kv_cache: Some(StageKvCacheConfig {
@@ -396,13 +392,14 @@ mod tests {
                 .exact_shared_checkpoint_token_count(4619)
         };
         assert_eq!(
-            shared_checkpoint(skippy_protocol::CheckpointAlign::Stride),
+            shared_checkpoint(Some(skippy_protocol::CheckpointAlign::Stride)),
             Some(4480)
         );
         assert_eq!(
-            shared_checkpoint(skippy_protocol::CheckpointAlign::Microbatch),
+            shared_checkpoint(Some(skippy_protocol::CheckpointAlign::Microbatch)),
             Some(4096)
         );
+        assert_eq!(shared_checkpoint(None), Some(4096));
     }
 
     #[test]
@@ -487,6 +484,7 @@ mod tests {
             .as_mut()
             .unwrap()
             .shared_prefix_stride_tokens = 128;
+        config.batch.checkpoint_align = Some(skippy_protocol::CheckpointAlign::Stride);
         let kv =
             KvStageIntegration::from_test_state(&config, skippy_runtime::ModelStateKind::Recurrent)
                 .unwrap()
@@ -498,6 +496,22 @@ mod tests {
         assert!(kv.exact_state_record_token_count_allowed(200, 200));
         assert!(!kv.full_exact_state_writes_through_l3(970));
         assert!(kv.full_exact_state_writes_through_l3(200));
+        assert_eq!(kv.exact_shared_checkpoint_token_count(523), None);
+        assert_eq!(kv.exact_shared_checkpoint_token_count(640), Some(512));
+        // Alignment below `2 * min_tokens` must not round down below `min_shared`.
+        let mut aligned_config = config.clone();
+        aligned_config.n_ubatch = Some(384);
+        aligned_config.batch.checkpoint_align = Some(skippy_protocol::CheckpointAlign::Microbatch);
+        let aligned_kv = KvStageIntegration::from_test_state(
+            &aligned_config,
+            skippy_runtime::ModelStateKind::Recurrent,
+        )
+        .unwrap()
+        .expect("cache enabled");
+        assert_eq!(
+            aligned_kv.exact_shared_checkpoint_token_count(640),
+            Some(512)
+        );
         let long_tokens = (0..970).collect::<Vec<_>>();
         let short_tokens = (0..200).collect::<Vec<_>>();
         assert_eq!(kv.durable_exact_lookup_token_ids(&long_tokens).len(), 768);

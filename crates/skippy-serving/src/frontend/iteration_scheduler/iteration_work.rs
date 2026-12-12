@@ -34,6 +34,7 @@ pub(crate) enum IterationWork {
 impl IterationWork {
     /// The work of an iteration that is all of it: a prefill is a whole
     /// prompt, beginning now.
+    #[cfg(test)]
     pub(crate) fn unchunked(phase: IterationBatchPhase) -> Self {
         match phase {
             IterationBatchPhase::Prefill => Self::Prompt(PromptStart::next()),

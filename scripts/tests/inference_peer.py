@@ -57,6 +57,21 @@ class PeerTests(unittest.TestCase):
         self.assertEqual(proof["peer"], self.leader.proof()["local"])
         self.assertTrue(proof["completion_acknowledged"])
 
+    def test_aborted_completion_releases_worker_without_live_leader_process(self):
+        self.ready()
+        exited_leader = Mock(poll=Mock(return_value=1))
+        def worker():
+            self.worker.await_peer("complete", self.process, seconds=3)
+            self.worker.acknowledge()
+            return self.worker.peer_phase
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            finished = pool.submit(worker)
+            self.leader.complete(None, seconds=3, phase="aborted")
+            self.assertEqual(finished.result(timeout=4), "aborted")
+        self.assertTrue(self.leader.ack.is_set())
+        self.assertFalse(self.leader.completed)
+        self.assertEqual(exited_leader.poll(), 1)
+
     def test_live_listener_from_another_formation_source_or_model_is_rejected(self):
         self.worker.phase = "ready"
         original = dict(self.worker.identity)

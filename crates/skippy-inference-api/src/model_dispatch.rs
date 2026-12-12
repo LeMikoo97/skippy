@@ -26,7 +26,14 @@ use crate::{
 #[derive(Clone)]
 pub struct BackendLease {
     backend: Arc<dyn InferenceBackend>,
+    extensions: axum::http::Extensions,
     _owner: Arc<dyn Any + Send + Sync>,
+}
+
+impl std::fmt::Debug for BackendLease {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BackendLease").finish_non_exhaustive()
+    }
 }
 
 impl BackendLease {
@@ -34,11 +41,31 @@ impl BackendLease {
         Self {
             backend,
             _owner: owner,
+            extensions: axum::http::Extensions::new(),
         }
     }
 
     pub fn backend(&self) -> &Arc<dyn InferenceBackend> {
         &self.backend
+    }
+
+    /// Attach task data to the same lifetime as the loaded backend.
+    pub fn with_extension<T: Clone + Send + Sync + 'static>(mut self, value: T) -> Self {
+        self.extensions.insert(value);
+        self
+    }
+
+    pub fn extension<T: Send + Sync + 'static>(&self) -> Option<&T> {
+        self.extensions.get::<T>()
+    }
+
+    /// Wrap an existing backend in an admission lease while preserving its task data.
+    pub fn with_owner(&self, owner: Arc<dyn Any + Send + Sync>) -> Self {
+        Self {
+            backend: self.backend.clone(),
+            _owner: owner,
+            extensions: self.extensions.clone(),
+        }
     }
 }
 
@@ -146,6 +173,15 @@ impl<L: ModelLookup> InferenceBackend for ModelDispatcher<L> {
     }
 
     async fn system_one(&self, request: SystemOneRequest) -> InferenceResult<SystemOneResponse> {
+        // A Strands Decider or Jev-shape client may omit `model`; a registry
+        // serving exactly one ready model resolves the omission to it. With
+        // several ready models the omission stands and `acquire` rejects it.
+        let mut request = request;
+        if request.model.is_empty()
+            && let [only] = self.0.ready_models().await?.as_slice()
+        {
+            request.model = only.id.clone();
+        }
         let lease = self.0.acquire(&request.model, None).await?;
         lease.backend.system_one(request).await
     }
@@ -156,7 +192,10 @@ impl<L: ModelLookup> InferenceBackend for ModelDispatcher<L> {
         context: InferenceRequestContext,
     ) -> InferenceResult<EmbeddingResponse> {
         let lease = self.0.acquire(&request.model, Some(&context)).await?;
-        lease.backend.embeddings(request, context).await
+        lease
+            .backend
+            .embeddings(request, context.with_backend_lease(lease.clone()))
+            .await
     }
 
     async fn rerank(
@@ -183,7 +222,10 @@ impl<L: ModelLookup> InferenceBackend for ModelDispatcher<L> {
         context: InferenceRequestContext,
     ) -> InferenceResult<AudioTranscriptionResponse> {
         let lease = self.0.acquire(&request.model, Some(&context)).await?;
-        lease.backend.audio_transcription(request, context).await
+        lease
+            .backend
+            .audio_transcription(request, context.with_backend_lease(lease.clone()))
+            .await
     }
 
     async fn audio_translation(
@@ -262,5 +304,145 @@ fn retain_realtime(
     RealtimeTranscriptionSession {
         input,
         output: receiver,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Mutex;
+
+    use crate::{
+        InferenceError, SystemOneUsage,
+        system_one::{SystemOneJson, SystemOneQuestion},
+    };
+
+    use super::*;
+
+    fn system_one_request(model: &str) -> SystemOneRequest {
+        SystemOneRequest {
+            state: SystemOneJson::Null,
+            model: model.to_string(),
+            questions: [(
+                "q".to_string(),
+                SystemOneQuestion::Noul {
+                    instructions: None,
+                    criteria: None,
+                },
+            )]
+            .into(),
+            images: None,
+            steps: None,
+            samples: None,
+            think: None,
+            sequential: None,
+        }
+    }
+
+    #[derive(Default)]
+    struct RecordingSystemOneBackend {
+        seen: Mutex<Vec<String>>,
+    }
+
+    #[async_trait]
+    impl InferenceBackend for RecordingSystemOneBackend {
+        async fn models(&self) -> InferenceResult<Vec<ModelObject>> {
+            Ok(vec![ModelObject::new("served-model")])
+        }
+
+        async fn system_one(
+            &self,
+            request: SystemOneRequest,
+        ) -> InferenceResult<SystemOneResponse> {
+            self.seen.lock().unwrap().push(request.model.clone());
+            Ok(SystemOneResponse {
+                model: request.model,
+                answers: Default::default(),
+                readouts: Default::default(),
+                readout_usage: None,
+                usage: SystemOneUsage {
+                    input_tokens: 1,
+                    output_tokens: 0,
+                    cached_tokens: 0,
+                },
+            })
+        }
+
+        async fn chat_completion(
+            &self,
+            _request: GenerationRequest,
+        ) -> InferenceResult<GenerationResponse> {
+            unreachable!("System One dispatch tests do not chat")
+        }
+
+        async fn chat_completion_stream(
+            &self,
+            _request: GenerationRequest,
+            _context: InferenceRequestContext,
+        ) -> InferenceResult<GenerationEventStream> {
+            unreachable!("System One dispatch tests do not chat")
+        }
+    }
+
+    struct FixedRegistry {
+        ids: Vec<String>,
+        backend: Arc<RecordingSystemOneBackend>,
+    }
+
+    impl ModelLookup for FixedRegistry {
+        async fn ready_models(&self) -> InferenceResult<Vec<ModelObject>> {
+            Ok(self
+                .ids
+                .iter()
+                .map(|id| ModelObject::new(id.clone()))
+                .collect())
+        }
+
+        async fn acquire(
+            &self,
+            id: &str,
+            _context: Option<&InferenceRequestContext>,
+        ) -> InferenceResult<BackendLease> {
+            if !self.ids.iter().any(|known| known == id) {
+                return Err(InferenceError::model_not_found(id));
+            }
+            Ok(BackendLease::new(self.backend.clone(), Arc::new(())))
+        }
+    }
+
+    /// A Strands Decider or Jev-shape client may omit `model`; a registry
+    /// serving exactly one ready model resolves the omission to it before
+    /// dispatch, so the request validates against the served identity.
+    #[tokio::test]
+    async fn a_single_ready_model_resolves_an_omitted_system_one_model() {
+        let backend = Arc::new(RecordingSystemOneBackend::default());
+        let dispatcher = ModelDispatcher(FixedRegistry {
+            ids: vec!["served-model".to_string()],
+            backend: backend.clone(),
+        });
+        let response = dispatcher
+            .system_one(system_one_request(""))
+            .await
+            .expect("the omission resolves to the single ready model");
+        assert_eq!(response.model, "served-model");
+        assert_eq!(
+            *backend.seen.lock().unwrap(),
+            vec!["served-model".to_string()]
+        );
+    }
+
+    /// With several ready models the omission is ambiguous: it must stand and
+    /// be rejected by dispatch rather than silently pick a model.
+    #[tokio::test]
+    async fn several_ready_models_leave_an_omitted_model_unresolved() {
+        let backend = Arc::new(RecordingSystemOneBackend::default());
+        let dispatcher = ModelDispatcher(FixedRegistry {
+            ids: vec!["first".to_string(), "second".to_string()],
+            backend: backend.clone(),
+        });
+        dispatcher
+            .system_one(system_one_request(""))
+            .await
+            .unwrap_err();
+        assert!(backend.seen.lock().unwrap().is_empty());
     }
 }

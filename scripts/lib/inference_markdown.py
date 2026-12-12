@@ -19,6 +19,8 @@ METRICS = {
     "prefill_tok_s": ("Prefill throughput", "tok/s"),
     "decode_tok_s": ("Decode throughput", "tok/s"),
     "output_tok_s": ("Output throughput", "tok/s"),
+    "ttft_ms_p50": ("Time to first token (p50)", "ms"),
+    "itl_ms_p50": ("Time between tokens (p50)", "ms"),
     "ttft_p95_ms": ("Time to first token (p95)", "ms"),
     "itl_p95_ms": ("Time between tokens (p95)", "ms"),
     "requests": ("Requests", ""),

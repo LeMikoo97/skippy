@@ -29,6 +29,7 @@ class PeerControl:
         self.expected["role"] = "worker" if identity["role"] == "leader" else "leader"
         self.host, self.peer_url, self.port = host, peer_url, port
         self.peer = None
+        self.peer_phase = None
         self.phase = "starting"
         self.ack = threading.Event()
         self.completed = False
@@ -81,7 +82,7 @@ class PeerControl:
                         raise ValueError("invalid acknowledgement size")
                     identity = json.loads(self.rfile.read(size))
                     valid = (self.path == "/ack" and control.identity["role"] == "leader"
-                             and control.phase == "complete" and control.peer is not None
+                             and control.phase in {"complete", "aborted"} and control.peer is not None
                              and identity == control.peer)
                     self.respond(200 if valid else 409)
                     if valid:
@@ -134,8 +135,10 @@ class PeerControl:
                 raise RuntimeError("split inference server exited; inspect server.log")
             try:
                 value = self.request()
-                if phase is None or value.get("phase") == phase:
+                remote_phase = value.get("phase")
+                if phase is None or remote_phase == phase or (phase == "complete" and remote_phase == "aborted"):
                     self.peer = value["identity"]
+                    self.peer_phase = remote_phase
                     return
                 last = "peer has not reached " + phase
             except (OSError, ValueError, URLError) as error:
@@ -164,21 +167,21 @@ class PeerControl:
             time.sleep(min(1, max(0, deadline - time.monotonic())))
         raise RuntimeError("split worker does not own its bound listener; inspect server.log")
 
-    def complete(self, process, *, seconds=60):
+    def complete(self, process=None, *, seconds=60, phase="complete"):
         if self.peer is None:
             raise ValueError("split completion requires a verified peer attempt")
-        self.phase = "complete"
+        self.phase = phase
         deadline = time.monotonic() + seconds
         while time.monotonic() < deadline:
-            if process.poll() is not None:
+            if process is not None and process.poll() is not None:
                 raise RuntimeError("split leader exited before completion acknowledgement")
             if self.ack.wait(timeout=min(1, deadline - time.monotonic())):
-                self.completed = True
+                self.completed = phase == "complete"
                 return
         raise RuntimeError("split worker completion acknowledgement timed out")
 
     def acknowledge(self):
-        if self.request("/ack", self.identity).get("phase") != "complete":
+        if self.request("/ack", self.identity).get("phase") not in {"complete", "aborted"}:
             raise ValueError("split leader has not completed qualification")
         self.completed = True
 

@@ -17,9 +17,12 @@ latest run must contain successful plan, summary and every PR matrix job selecte
 by the protected inference ladder. Each job's latest execution governs, including
 successful jobs inherited by partial reruns; a green workflow with skipped jobs
 does not count. Results bind to the current PR head; older runs
-and attempts cannot override newer results. It includes additional automatic PR
-workflows and independent checks/statuses, rather than requiring their names
-in branch protection. The aggregate reads native PR trigger paths for CI,
+and attempts cannot override newer results. GitHub Actions job checks from
+superseded producer runs are ignored even if no replacement job used the same
+name. Inference retries leave the gate pending while the retry is in progress
+or the protected qualification status records an infrastructure retry. It
+includes additional automatic PR workflows and independent checks/statuses,
+rather than requiring their names in branch protection. The aggregate reads native PR trigger paths for CI,
 documentation and images
 from protected workflows, and the inference route from protected
 `.github/path-filters.yml`. Missing matching producers keep it pending even
@@ -58,7 +61,7 @@ PRs can qualify against base commits that predate the helper.
 | Route | Selected work |
 | --- | --- |
 | `automation` | Hosted offline Python, Node and shell contracts, including report/publication tests. No Rust setup, native source, compiler image or model inputs. |
-| `code` | Quality canary: formatting, Clippy, FFI, Rust and C++ tests, after automation passes. |
+| `code` | Quality canary: formatting, Clippy, FFI, Rust and C++ tests, after automation passes. It also runs a pinned cargo-machete unused-dependency scan before it builds, so a dead dependency fails in about a minute. |
 | `packages` | Linux ARM64 CUDA 13 and macOS ARM64 Metal builds and packaged inference on real devices, after automation and any applicable source checks pass. |
 | `inference` | Qualification on each matching PR head, selected from its complete paginated file list by the protected controller. |
 
@@ -161,7 +164,9 @@ are excluded.
 Main pushes keep conservative source checks with the short CI profile, including
 when the latest push changes only automation. Inference, packaging or native
 changes select the same ARM64 CUDA 13 and Metal device smokes on the exact
-merged SHA; native changes additionally select Graph Contracts. Main-only
+merged SHA; native changes additionally select Graph Contracts and the Windows
+x64 CPU archive build, so a patch that only MSVC rejects fails on the merge push
+instead of at the next nightly, release or llama.cpp upgrade. Main-only
 `packaging` and `native` filters extend the PR package route without changing PR
 admission. Main still treats qualification execution/configuration as smoke
 inputs; the narrower package route applies to PRs.
@@ -307,6 +312,12 @@ write access to this Hugging Face dataset. Only the publisher step receives
 the token. Public receipts contain aggregate results, source and workload
 identities, and verdicts. Native logs, lab receipts, and native access
 credentials stay in their existing systems.
+
+`inference-performance.yml` is manual/reusable and compares protected-main commits or admitted same-repository PR heads
+on one host of a chosen backend at a time; it reports into the run summary and gates nothing
+(see [`INFERENCE_PERFORMANCE.md`](INFERENCE_PERFORMANCE.md)). `inference-performance-nightly.yml`
+runs it every night for main against the commit its last successful run measured, one lane per
+pinned node.
 
 Scheduled, manual and reusable full/candidate validation bypass path selection.
 Tagged releases retain their explicit triggers; llama upgrades run each evening
@@ -659,7 +670,7 @@ Jobs that initialize the shared compiler cache send Cargo and CMake C/C++
 compilation through sccache. Pushes, scheduled runs, and manual runs on protected
 `main` warm the GitHub compiler cache when they build the triggering commit. PRs
 and other builds can read compatible entries. The job log shows the access mode.
-sccache 0.19.0 counts writes skipped in read-only mode as write errors. Quality
+sccache can count writes skipped in read-only mode as write errors. Quality
 canary records cumulative statistics after lint and again after tests, including
 JSON counters in its evidence artifact.
 
@@ -677,8 +688,8 @@ still requires absent `target/llama-upgrade/native`,
 `target/llama-upgrade/cargo` and evidence directories, builds independently and
 executes the full qualification battery; those directories are never cached.
 
-The hosted setup action installs full-SHA-pinned Just 1.58.0. The documentation
-job additionally selects Node.js 22.23.0. Both hosted and native runners restore
+The hosted setup action installs full-SHA-pinned Just 1.59.0. The documentation
+job additionally selects Node.js 22.23.5. Both hosted and native runners restore
 Cargo dependencies, debug artifacts and bounded
 sccache compiler results using the shared cache action. Rust follows
 `rust-toolchain.toml`. Build agents must already provide Git, CMake, Ninja, a
@@ -759,8 +770,9 @@ gate against the candidate's plan. Full CI and release validation use the
 workflow and roster from the same protected revision.
 
 1. Each platform's CPU job builds and verifies its CLI once using
-   `just ci-host`. Inference PR jobs build their two CLIs locally because they
-   do not run the CPU package jobs.
+   `just ci-host`. The build places ONNX Runtime's downloaded binaries under
+   `RUNNER_TEMP` on Actions, on the same runner volume as the build. Inference
+   PR jobs build their two CLIs locally because they do not run the CPU package jobs.
 2. Each selected job calls `just ci-runtime` to retain the source-bound
    runtime directory and file receipt. `just ci-package` combines it with the
    shared CLI and compresses the final product. Smoke runs against the extracted
@@ -793,6 +805,16 @@ GitHub Actions. For a rehearsal, run `just release vX.Y.Z true`. The canary stag
 temporary candidate and runs the full package, device, inference and docs
 matrix. It leaves `main`, version tags, GitHub releases and deployed docs
 untouched.
+
+Stable releases draft with GitHub-generated notes against the newest stable tag
+(`release_notes_base`, selected in admission) and the **release_notes** job
+regroups the flat `## What's Changed` list into Keep a Changelog sections after
+publication. Its gates never change the set of referenced pull requests or the
+` by @<author>` credit. Pull request titles must satisfy Conventional Commits
+because the repository squash-merges and the title becomes the commit subject
+the classifier reads: the `Check commit convention` job in CI enforces the
+title, `just check-commits` validates a local range, and `just hooks-install`
+enables the local hook. See `.agents/skills/release-notes/SKILL.md`.
 
 The workflow creates one version commit from the dispatched main SHA. The
 commit updates workspace crate versions, internal path dependency pins and
@@ -950,14 +972,26 @@ native source-recipe identity used by embedding consumers. Split planning uses
 actual stage graphs, required tensors, activation boundaries and backend
 compatibility. There is no family certification or experimental bypass.
 
+New and continued upgrade PRs include the published llama.cpp release tag and
+short upstream commit in their title, for example
+`Upgrade llama.cpp to v1.1.1 (1579b0254527)`. The description links that release
+and retains the full upstream and qualified candidate SHAs. The publisher matches
+published release tags to the exact qualified commit, peeling annotated tags;
+it does not label an older candidate with the newest release. Explicit commits
+without a matching published release are labeled `unreleased commit`.
+Metadata lookup failures stop publication before any push or PR edit.
+
 On the JY workflow jobs, the default repair command is
 `goose run --with-builtin developer --text`, with the diagnostic
 prompt appended as one argument. The preparation step and both CI repair rounds
-set `GOOSE_MODEL=glm-5.3` and `GOOSE_THINKING_EFFORT=high` in the step environment
-so they take precedence over runner defaults. The JY runner provides Goose and
-provider authentication. Its gateway grant must include `glm-5.3`. The repair
-controller sets `output_config.effort` in the job-scoped Z.AI gateway profile so
-Goose passes the selected effort to the Anthropic-compatible endpoint.
+set `GOOSE_PROVIDER=custom_llama-upgrade`, `GOOSE_MODEL=z-ai/glm-5.3` and
+`GOOSE_THINKING_EFFORT=high` in the step environment so they take precedence
+over runner defaults. JY supplies Goose and the job-scoped profile for its
+`llama-upgrade` model provider, configured with an OpenAI-compatible OpenRouter
+endpoint. The repair controller sets model-specific `reasoning.effort=high`
+in `config/custom_providers/custom_llama-upgrade.json`. Dynamic JY profiles
+receive an entry for the selected model; a static profile missing it fails
+before launching Goose. Provider credentials remain in JY.
 `GOOSE_MODE=auto` keeps repair noninteractive and session naming is disabled.
 The repository variable `SKIPPY_UPGRADE_REPAIR_COMMAND` may override the command
 with a JSON argv array.

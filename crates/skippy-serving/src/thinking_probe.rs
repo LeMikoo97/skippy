@@ -7,19 +7,13 @@
 //! Every render goes through the same normalization and default resolution a real
 //! request does (see [`crate::frontend::thinking_probe_options`]), so the summary
 //! describes the effective request path rather than raw renderer kwargs. In
-//! particular an effort is probed as thinking-on-plus-effort, which is what a
-//! client's `reasoning_effort` actually resolves to.
+//! particular a positive reasoning effort enables thinking, and `none` disables it.
 //!
 //! What the summary can and cannot say:
 //!
-//! * `toggle: observed` means turning thinking on versus off changed the rendered
-//!   prompt. It is not evidence that the model obeyed the control.
-//! * `toggle: not_observed` means both renders succeeded but matched;
-//!   `unknown` means a comparison could not be made. Neither means thinking is off.
 //! * `reasoning_parser` reports native parser support independently of controls.
-//! * `efforts` lists only the values that changed the prompt relative to a plain
-//!   thinking-on render, and only the bounded set that was tried. Every other
-//!   effort value, budget semantic, or control name stays unreported.
+//! * `efforts` lists Open Responses values with an observed render difference.
+//!   Models with a single enabled mode can advertise Off and On through effort.
 //!
 //! The summary belongs to a (artifact, selected template, renderer) triple, so a
 //! request- or server-level template override needs its own probe. The wire shape
@@ -33,7 +27,7 @@ use crate::runtime_state::RuntimeState;
 use crate::runtime_state::panic_recovery::lock_runtime;
 use skippy_inference_api::ReasoningConfig;
 use skippy_inference_api::ReasoningEffort;
-use skippy_inference_api::thinking::{ThinkingControls, ThinkingToggle};
+use skippy_inference_api::thinking::ThinkingControls;
 use skippy_runtime::ChatTemplateJsonOptions;
 use skippy_runtime::ChatTemplateJsonResult;
 use skippy_runtime::StageModelReader;
@@ -46,22 +40,6 @@ use std::sync::Mutex;
 /// that a template may not support, so that the only variable between renders is
 /// the reasoning ask under test.
 const PROBE_MESSAGES_JSON: &str = r#"[{"role":"user","content":"Answer 2 + 2."}]"#;
-
-/// Effort values the probe exercises, in the order they are reported.
-///
-/// Try every effort accepted by the client request path. A value whose render
-/// matches plain thinking-on is still omitted, even if a model card names it.
-/// `none` is an effort ask with thinking off; this matters for templates whose
-/// mode switch is `reasoning_effort=none` rather than `enable_thinking=false`.
-const PROBE_EFFORTS: [ReasoningEffort; 7] = [
-    ReasoningEffort::None,
-    ReasoningEffort::Minimal,
-    ReasoningEffort::Low,
-    ReasoningEffort::Medium,
-    ReasoningEffort::High,
-    ReasoningEffort::Xhigh,
-    ReasoningEffort::Max,
-];
 
 /// Renders a chat template. Implemented by the native runtime in production and
 /// by an in-memory template in tests.
@@ -119,9 +97,7 @@ impl ThinkingProbeInputs<'_> {
 enum ProbeCase {
     /// The client asks for nothing, so the deployment default decides.
     Default,
-    /// `reasoning.enabled = false`.
-    Off,
-    /// `reasoning.enabled = true`.
+    /// Reference render with thinking enabled and no effort applied.
     On,
     /// `reasoning_effort = <value>`.
     Effort(ReasoningEffort),
@@ -131,7 +107,6 @@ impl ProbeCase {
     fn name(self) -> &'static str {
         match self {
             Self::Default => "default",
-            Self::Off => "off",
             Self::On => "on",
             Self::Effort(effort) => effort.as_str(),
         }
@@ -141,7 +116,6 @@ impl ProbeCase {
     fn ask(self) -> (Option<ReasoningConfig>, Option<ReasoningEffort>) {
         match self {
             Self::Default => (None, None),
-            Self::Off => (Some(reasoning_enabled(false)), None),
             Self::On => (Some(reasoning_enabled(true)), None),
             Self::Effort(effort) => (None, Some(effort)),
         }
@@ -159,8 +133,12 @@ fn reasoning_enabled(enabled: bool) -> ReasoningConfig {
 }
 
 fn probe_cases() -> Vec<ProbeCase> {
-    let mut cases = vec![ProbeCase::Default, ProbeCase::Off, ProbeCase::On];
-    cases.extend(PROBE_EFFORTS.into_iter().map(ProbeCase::Effort));
+    let mut cases = vec![ProbeCase::Default, ProbeCase::On];
+    cases.extend(
+        ReasoningEffort::OPEN_RESPONSES
+            .into_iter()
+            .map(ProbeCase::Effort),
+    );
     cases
 }
 
@@ -220,19 +198,12 @@ pub fn run_thinking_probe(
 
 /// Turns the rendered prompts into the client-facing control summary.
 ///
-/// Only positive, observed effects are advertised: a case that failed to render,
-/// or that matched its reference render, contributes nothing.
+/// Prefer distinct effort levels. If the model only distinguishes disabled
+/// reasoning from enabled reasoning, advertise one proven enabled effort.
 fn summarize_controls(observations: &[(ProbeCase, ProbeRender)]) -> ThinkingControls {
     let hash = |case: ProbeCase| match find_render(observations, case) {
         Some(ProbeRender::Rendered { prompt_sha256, .. }) => Some(prompt_sha256.as_str()),
         _ => None,
-    };
-    let on = hash(ProbeCase::On);
-    let off = hash(ProbeCase::Off);
-    let toggle = match (on, off) {
-        (Some(on), Some(off)) if on != off => ThinkingToggle::Observed,
-        (Some(_), Some(_)) => ThinkingToggle::NotObserved,
-        _ => ThinkingToggle::Unknown,
     };
     let reasoning_parser = match find_render(observations, ProbeCase::Default) {
         Some(ProbeRender::Rendered {
@@ -240,17 +211,35 @@ fn summarize_controls(observations: &[(ProbeCase, ProbeRender)]) -> ThinkingCont
         }) => *reasoning_parser,
         _ => None,
     };
-    let efforts = on
-        .map(|on| {
-            PROBE_EFFORTS
-                .into_iter()
-                .filter(|effort| hash(ProbeCase::Effort(*effort)).is_some_and(|hash| hash != on))
-                .map(|effort| effort.as_str().to_string())
-                .collect()
+    let baseline = hash(ProbeCase::On).or_else(|| hash(ProbeCase::Default));
+    let off = hash(ProbeCase::Effort(ReasoningEffort::None));
+    let enabled = ReasoningEffort::OPEN_RESPONSES
+        .into_iter()
+        .filter(|effort| *effort != ReasoningEffort::None)
+        .filter_map(|effort| {
+            let render = hash(ProbeCase::Effort(effort))?;
+            (Some(render) != off).then_some((effort, render))
         })
-        .unwrap_or_default();
+        .collect::<Vec<_>>();
+    let mut efforts = enabled
+        .iter()
+        .filter(|(_, render)| baseline.is_some_and(|baseline| *render != baseline))
+        .map(|(effort, _)| *effort)
+        .collect::<Vec<_>>();
+    if off.is_some() && !enabled.is_empty() {
+        let single_enabled_mode = enabled.windows(2).all(|pair| pair[0].1 == pair[1].1);
+        if single_enabled_mode {
+            let on = enabled
+                .iter()
+                .find(|(effort, _)| *effort == ReasoningEffort::High)
+                .unwrap_or(&enabled[0]);
+            efforts = vec![on.0];
+        }
+    }
+    if off.is_some_and(|off| !enabled.is_empty() || baseline.is_some_and(|on| off != on)) {
+        efforts.insert(0, ReasoningEffort::None);
+    }
     ThinkingControls {
-        toggle,
         reasoning_parser,
         efforts,
     }
@@ -315,13 +304,18 @@ pub fn emit_probe_status(report: &ThinkingProbeReport) -> std::io::Result<()> {
         .join(" ");
     skippy_events::diagnostics::emit(skippy_events::diagnostics::ServingDiagnostic::Status {
         message: format!(
-            "skippy thinking probe: model_id={} template={} renderer={} toggle={:?} reasoning_parser={:?} efforts=[{}] cases: {cases}",
+            "skippy thinking probe: model_id={} template={} renderer={} reasoning_parser={:?} efforts=[{}] cases: {cases}",
             report.fingerprint.model_id,
             report.fingerprint.template,
             report.fingerprint.renderer,
-            report.controls.toggle,
             report.controls.reasoning_parser,
-            report.controls.efforts.join(","),
+            report
+                .controls
+                .efforts
+                .iter()
+                .map(|effort| effort.as_str())
+                .collect::<Vec<_>>()
+                .join(","),
         ),
     })
 }
@@ -364,6 +358,7 @@ fn sha256_hex(bytes: &[u8]) -> String {
 mod tests {
     use super::*;
     use crate::frontend::EmbeddedReasoningBudget;
+    use skippy_inference_api::ReasoningEffort::{High, Low, Medium, None as Off, Xhigh};
     use std::sync::Mutex;
 
     fn fixture_render(prompt: String) -> Result<ChatTemplateJsonResult, String> {
@@ -374,7 +369,7 @@ mod tests {
     }
 
     #[test]
-    fn reasoning_parser_support_does_not_imply_an_observed_toggle() {
+    fn reasoning_parser_support_does_not_imply_effort_controls() {
         struct ReasoningWithoutControls;
         impl ChatTemplateProbeRenderer for ReasoningWithoutControls {
             fn render(
@@ -390,7 +385,7 @@ mod tests {
         }
         let defaults = defaults();
         let report = run_thinking_probe(&ReasoningWithoutControls, &inputs(&defaults));
-        assert_eq!(report.controls().toggle, ThinkingToggle::NotObserved);
+        assert!(report.controls().efforts.is_empty());
         assert_eq!(report.controls().reasoning_parser, Some(true));
     }
 
@@ -537,7 +532,6 @@ mod tests {
         assert_eq!(
             *report.controls(),
             ThinkingControls {
-                toggle: ThinkingToggle::NotObserved,
                 reasoning_parser: None,
                 efforts: vec![],
             }
@@ -545,62 +539,77 @@ mod tests {
     }
 
     #[test]
-    fn a_control_aware_template_offers_the_toggle_and_every_distinguished_effort() {
+    fn a_control_aware_template_offers_every_distinguished_responses_effort() {
         let defaults = defaults();
         let report = run_thinking_probe(&ControlAwareTemplate, &inputs(&defaults));
         assert_eq!(
             *report.controls(),
             ThinkingControls {
-                toggle: ThinkingToggle::Observed,
                 reasoning_parser: None,
-                efforts: vec![
-                    "none".to_string(),
-                    "minimal".to_string(),
-                    "low".to_string(),
-                    "medium".to_string(),
-                    "high".to_string(),
-                    "xhigh".to_string(),
-                    "max".to_string(),
-                ],
+                efforts: vec![Off, Low, Medium, High, Xhigh],
             }
         );
+    }
+
+    #[test]
+    fn a_binary_template_offers_none_and_high() {
+        struct BinaryTemplate;
+        impl ChatTemplateProbeRenderer for BinaryTemplate {
+            fn render(
+                &self,
+                messages_json: &str,
+                options: ChatTemplateJsonOptions,
+            ) -> Result<ChatTemplateJsonResult, String> {
+                fixture_render(format!("{:?}:{messages_json}", options.enable_thinking))
+            }
+        }
+        let defaults = defaults();
+        let report = run_thinking_probe(&BinaryTemplate, &inputs(&defaults));
+        assert_eq!(report.controls().efforts, [Off, High]);
+    }
+
+    #[test]
+    fn a_distinct_off_render_is_offered_when_enabled_efforts_fail() {
+        struct OffOnlyEffortTemplate;
+
+        impl ChatTemplateProbeRenderer for OffOnlyEffortTemplate {
+            fn render(
+                &self,
+                messages_json: &str,
+                options: ChatTemplateJsonOptions,
+            ) -> Result<ChatTemplateJsonResult, String> {
+                match kwargs(&options)["reasoning_effort"].as_str() {
+                    Some("none") => fixture_render(format!("off:{messages_json}")),
+                    None => fixture_render(format!("on:{messages_json}")),
+                    Some(effort) => Err(format!("unsupported effort: {effort}")),
+                }
+            }
+        }
+
+        let defaults = defaults();
+        let report = run_thinking_probe(&OffOnlyEffortTemplate, &inputs(&defaults));
+        assert_eq!(report.controls().efforts, [Off]);
     }
 
     #[test]
     fn an_effort_only_template_offers_effort_without_a_toggle() {
         let defaults = defaults();
         let report = run_thinking_probe(&EffortOnlyTemplate, &inputs(&defaults));
-        assert_eq!(report.controls().toggle, ThinkingToggle::NotObserved);
-        assert_eq!(
-            report.controls().efforts,
-            vec![
-                "none".to_string(),
-                "minimal".to_string(),
-                "low".to_string(),
-                "medium".to_string(),
-                "high".to_string(),
-                "xhigh".to_string(),
-                "max".to_string(),
-            ]
-        );
+        assert_eq!(report.controls().efforts, [Off, Low, Medium, High, Xhigh]);
     }
 
     #[test]
     fn effort_only_none_high_modes_are_offered_without_a_generic_toggle() {
         let defaults = defaults();
         let report = run_thinking_probe(&NoneHighTemplate, &inputs(&defaults));
-        assert_eq!(report.controls().toggle, ThinkingToggle::NotObserved);
-        assert_eq!(report.controls().efforts, vec!["none", "high"]);
+        assert_eq!(report.controls().efforts, [Off, High]);
     }
 
     #[test]
     fn an_effort_that_renders_like_a_plain_thinking_on_request_is_not_offered() {
         let defaults = defaults();
         let report = run_thinking_probe(&PartialEffortTemplate, &inputs(&defaults));
-        assert_eq!(
-            report.controls().efforts,
-            vec!["none", "minimal", "low", "high", "xhigh", "max"]
-        );
+        assert_eq!(report.controls().efforts, [Off, Low, High, Xhigh]);
     }
 
     #[test]
@@ -610,7 +619,6 @@ mod tests {
         assert_eq!(
             *report.controls(),
             ThinkingControls {
-                toggle: ThinkingToggle::Unknown,
                 reasoning_parser: None,
                 efforts: vec![],
             }
@@ -651,7 +659,7 @@ mod tests {
         run_thinking_probe(&recorder, &inputs(&defaults));
         let recorded = recorder.0.lock().expect("recording lock poisoned").clone();
 
-        let effort_case = &recorded[5];
+        let effort_case = &recorded[3];
         assert_eq!(
             effort_case.enable_thinking,
             Some(true),
@@ -662,12 +670,12 @@ mod tests {
         // Deployment defaults are part of the effective path for every case.
         assert_eq!(effort_kwargs["deployment"], "x");
         assert_eq!(effort_kwargs["thinking_budget"], 1024);
-        let none_case = &recorded[3];
+        let none_case = &recorded[2];
         assert_eq!(none_case.enable_thinking, Some(false));
         assert_eq!(kwargs(none_case)["reasoning_effort"], "none");
-        let max_case = &recorded[9];
-        assert_eq!(max_case.enable_thinking, Some(true));
-        assert_eq!(kwargs(max_case)["reasoning_effort"], "max");
+        let xhigh_case = &recorded[6];
+        assert_eq!(xhigh_case.enable_thinking, Some(true));
+        assert_eq!(kwargs(xhigh_case)["reasoning_effort"], "xhigh");
         // A deployment budget is part of the effective path: it turns a silent
         // request's thinking on, exactly as serving would.
         assert_eq!(recorded[0].enable_thinking, Some(true));

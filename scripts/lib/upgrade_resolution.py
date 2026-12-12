@@ -100,3 +100,36 @@ def latest():
     if ref not in refs and peeled not in refs:
         raise ValueError("published release tag has no immutable Git target")
     return refs.get(peeled) or refs[ref]
+
+
+def release_for_commit(upstream):
+    """Find a published release whose Git tag peels to this exact qualified SHA."""
+    validate_sha(upstream)
+    advertised = command(["git", "ls-remote", "--tags", "https://github.com/ggml-org/llama.cpp.git"],
+                         capture_stdout=True, timeout=600, limit=8 * 1024 * 1024)
+    refs = {}
+    for line in advertised.splitlines():
+        oid, name = line.split()
+        refs[name] = validate_sha(oid)
+    matching = {name.removeprefix("refs/tags/") for name, oid in refs.items()
+                if name.startswith("refs/tags/") and not name.endswith("^{}")
+                and (refs.get(name + "^{}") or oid) == upstream}
+    if not matching:
+        return None
+    tags = sorted(matching)
+    fields = " ".join(f"release{index}: release(tagName: {json.dumps(tag)}) "
+                      "{ tagName isDraft publishedAt }" for index, tag in enumerate(tags))
+    query = 'query { repository(owner: "ggml-org", name: "llama.cpp") { ' + fields + ' } }'
+    result = json.loads(gh("api", "graphql", "-f", "query=" + query))
+    if result.get("errors"):
+        raise ValueError("could not verify published upstream release metadata")
+    found = []
+    for index, tag in enumerate(tags):
+        release = result["data"]["repository"][f"release{index}"]
+        if release is None:
+            continue
+        if release["tagName"] != tag:
+            raise ValueError("published release tag differs from requested identity")
+        if release["isDraft"] is False and release["publishedAt"]:
+            found.append((release["publishedAt"], tag))
+    return max(found)[1] if found else None

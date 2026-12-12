@@ -95,9 +95,9 @@ pub(super) fn next_connection_session_id() -> u64 {
 /// keeps draining the queue.
 ///
 /// Every frame the reader accepts is bounded by the documented
-/// `MAX_STAGE_FRAME_BYTES` budget on its declared lengths before allocation
-/// (#2218), so a single peer cannot commit more than one frame's worth of
-/// userspace buffer on top of this backlog ceiling.
+/// `MAX_STAGE_FRAME_BYTES` budget on its declared lengths before
+/// allocation, so a single peer cannot commit more than one frame's worth
+/// of userspace buffer on top of this backlog ceiling.
 pub(super) const INBOUND_LOOKAHEAD_MESSAGES: usize =
     2 * skippy_protocol::MAX_VERIFY_WINDOW_PIPELINE_DEPTH;
 
@@ -124,7 +124,7 @@ pub(super) const INBOUND_LOOKAHEAD_BYTES: usize = 32 * 1024 * 1024;
 /// actually in flight: a peer can send a frame prefix and then stall, which
 /// leaves the reader inside `read_exact` past the readable check, and on
 /// Windows shutting down a *cloned* handle does not interrupt a read pending
-/// on a different one (#1538). Since `Drop` joins the thread, that would hang
+/// on a different one. Since `Drop` joins the thread, that would hang
 /// the dropping handler rather than merely leak a thread.
 pub(super) struct InboundMessageReader {
     receiver: Option<mpsc::Receiver<io::Result<StageWireMessage>>>,
@@ -199,7 +199,7 @@ pub(super) fn spawn_message_reader(
             }
             // Wait for readability under a short timeout so an idle reader
             // observes shutdown instead of parking in a read that a socket
-            // shutdown cannot interrupt on Windows (#1538). This only covers
+            // shutdown cannot interrupt on Windows. This only covers
             // an idle socket; a peer that sends a frame prefix and stalls
             // leaves the read below blocked mid-frame, which is why `Drop`
             // shuts down this exact handle.
@@ -228,8 +228,8 @@ pub(super) fn spawn_message_reader(
                 frame_deadline: Instant::now() + worker_control.idle_deadlines.frame_decode,
             };
             // The declared frame lengths are checked against the documented
-            // frame budget before the reader commits a same-size buffer
-            // (#2218); the queue ceilings below still bound the backlog.
+            // frame budget before the reader commits a same-size buffer;
+            // the queue ceilings below still bound the backlog.
             match read_stage_message_for_codec_policy_with_frame_budget(
                 &mut source,
                 activation_width,
@@ -464,7 +464,7 @@ mod tests {
     /// prefix and then stalls, so the reader is past the readable check and
     /// blocked inside `read_exact` waiting for the rest of the frame. Only a
     /// shutdown of the handle the read is pending on releases it, which is
-    /// why the reader thread and `Drop` share one `TcpStream` (#1538).
+    /// why the reader thread and `Drop` share one `TcpStream`.
     #[test]
     fn dropping_the_reader_completes_while_a_read_is_stalled_mid_frame() {
         let (mut peer, upstream) = connected_pair();
@@ -543,7 +543,7 @@ mod tests {
         drop(peer);
     }
 
-    /// #2218: a peer that declares a frame past the documented
+    /// A peer that declares a frame past the documented
     /// `MAX_STAGE_FRAME_BYTES` budget must be rejected on the declared length
     /// before the reader commits a same-size buffer.
     #[test]

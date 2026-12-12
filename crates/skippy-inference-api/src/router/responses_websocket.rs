@@ -457,9 +457,13 @@ async fn run_turn(
     if let Some(observer) = &admission.observer {
         observer.response_status(StatusCode::OK.as_u16());
     }
+    let class = exchange
+        .as_ref()
+        .map(|(headers, _)| crate::InferenceRequestClass::from_headers(headers))
+        .unwrap_or_default();
     admission
         .scope(async move {
-            let mut execution = match executor.start(prepared, context).await {
+            let mut execution = match executor.start(prepared, context, class).await {
                 Ok(execution) => execution,
                 Err(error) => {
                     session.evict_referenced(previous_response_id.as_deref());

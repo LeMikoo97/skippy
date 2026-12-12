@@ -93,6 +93,9 @@ async fn download_model_with_policy(
     let mut downloaded =
         download_primary_model(cache, model_ref, sha256, size_bytes, use_catalog, progress).await?;
     let artifact = &downloaded.report["artifact"];
+    if artifact["format"] == "onnx" {
+        return Ok(downloaded);
+    }
     let catalog = skippy_model_hf::remote_catalog::find_model_exact(model_ref).or_else(|| {
         let repo = artifact["source_repo"].as_str()?;
         let revision = artifact["source_revision"].as_str();

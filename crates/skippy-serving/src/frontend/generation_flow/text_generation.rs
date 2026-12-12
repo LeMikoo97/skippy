@@ -4,7 +4,8 @@ use crate::frontend::generation::{
     PreparedGenerationPrompt, PreparedTextPrompt, StageOpenAiBackend, TextGenerationCollector,
     emulation_generation_active, gen_ai_attrs,
 };
-use crate::frontend::util::{generation_stop_values, openai_backend_error};
+use crate::frontend::util::{generation_stop_values, openai_backend_error, reported_stop_count};
+use crate::telemetry::sink::MooncakeRequestRecord;
 use serde_json::{Value, json};
 use skippy_inference_api::{InferenceError, InferenceResult, generation::GenerationRequest};
 use skippy_runtime::{ModelWorkload, SamplingConfig};
@@ -62,6 +63,8 @@ impl StageOpenAiBackend {
         on_text_chunk: impl FnMut(&str) -> InferenceResult<()>,
     ) -> InferenceResult<GeneratedText> {
         let generation_timer = PhaseTimer::start();
+        self.telemetry
+            .observe_mooncake_arrival(ids.request_arrival_unix_nanos);
         if cancellation.is_some_and(skippy_inference_api::CancellationToken::is_cancelled) {
             return Err(InferenceError::backend("request cancelled"));
         }
@@ -110,6 +113,7 @@ impl StageOpenAiBackend {
             }
             let mut collector =
                 TextGenerationCollector::new(self.model_reader(), stop_values, on_text_chunk)?
+                    .with_reported_stops(reported_stop_count(stop))
                     .with_ignore_eos(sampling.ignore_eos);
             let cache_stats = self.generate_encoder_decoder_tokens(
                 &prompt_token_ids,
@@ -120,7 +124,9 @@ impl StageOpenAiBackend {
                 &ids,
                 |token| collector.push_token(token),
             )?;
-            return collector.finish(prompt_token_ids.len(), cache_stats);
+            let output = collector.finish(prompt_token_ids.len(), cache_stats)?;
+            self.record_mooncake_generation(&prompt_token_ids, &output, &ids);
+            return Ok(output);
         }
         if workload != ModelWorkload::CausalGeneration {
             return Err(InferenceError::unsupported(format!(
@@ -218,6 +224,7 @@ impl StageOpenAiBackend {
         let emulation_active = emulation_generation_active(hook_request.as_ref(), &prompt);
         let mut collector =
             TextGenerationCollector::new(self.model_reader(), stop_values, on_text_chunk)?
+                .with_reported_stops(reported_stop_count(stop))
                 .with_emulation_stop(emulation_active)
                 .with_ignore_eos(sampling.ignore_eos);
         // The gate's verdict, applied once for this request rather than looked
@@ -365,6 +372,7 @@ impl StageOpenAiBackend {
         };
 
         let mut output = collector.finish(prompt_token_ids.len(), cache_stats)?;
+        self.record_mooncake_generation(&prompt_token_ids, &output, &ids);
         // Offset from this span's start, so a reader can place it absolutely.
         let first_token_ms = first_token_at.map(|at| {
             at.duration_since(generation_timer.start_instant)
@@ -394,6 +402,28 @@ impl StageOpenAiBackend {
             ));
         }
         Ok(output)
+    }
+
+    /// Emit one privacy-preserving Mooncake trace row when a Mooncake sink is
+    /// configured. Does zero work when disabled.
+    fn record_mooncake_generation(
+        &self,
+        prompt_token_ids: &[i32],
+        output: &GeneratedText,
+        ids: &InferenceGenerationIds,
+    ) {
+        let Some(hasher) = self.telemetry.mooncake_hasher() else {
+            return;
+        };
+        let record = MooncakeRequestRecord {
+            arrival_unix_nanos: ids.request_arrival_unix_nanos,
+            input_length: output.prompt_tokens,
+            output_length: output.completion_tokens,
+            hash_digests: hasher.hash_tokens(prompt_token_ids),
+            session_id: ids.agent_session_trusted.then(|| ids.session_id_string()),
+            model_id: self.model_id.clone(),
+        };
+        self.telemetry.record_mooncake_request(&record);
     }
 
     /// What `stage.openai_generation_summary` reports: Skippy's own counts

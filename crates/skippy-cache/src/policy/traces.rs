@@ -1,4 +1,4 @@
-//! Deterministic synthetic traces for policy comparison (#1650 first slice).
+//! Deterministic synthetic traces for policy comparison.
 //! Seeded xorshift so every run replays identically.
 
 pub struct Rng(u64);

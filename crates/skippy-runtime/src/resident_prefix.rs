@@ -1,9 +1,9 @@
 //! Export cache-owned prefixes only at explicit cold/offload boundaries.
 use crate::error::{ensure_ok, free_error};
 use crate::native_timing::native_call;
-use crate::{RuntimeKvPage, RuntimeKvPageDesc, Status, session::StageSession};
+use crate::{KvPageComponentRole, RuntimeKvPage, RuntimeKvPageDesc, Status, session::StageSession};
 use anyhow::{Result, ensure};
-use std::ptr;
+use std::{ops::Range, ptr};
 
 impl StageSession {
     pub fn resident_kv_page_desc(
@@ -12,6 +12,19 @@ impl StageSession {
         layers: (i32, i32),
         tokens: u64,
     ) -> Result<RuntimeKvPageDesc> {
+        self.resident_kv_range_desc(sequence, layers, 0..tokens)
+    }
+
+    pub fn resident_kv_range_desc(
+        &mut self,
+        sequence: i32,
+        layers: (i32, i32),
+        tokens: Range<u64>,
+    ) -> Result<RuntimeKvPageDesc> {
+        let count = tokens
+            .end
+            .checked_sub(tokens.start)
+            .ok_or_else(|| anyhow::anyhow!("resident KV token range is reversed"))?;
         let mut desc = skippy_ffi::KvPageDesc::default();
         let mut bytes = 0;
         let mut error = ptr::null_mut();
@@ -22,8 +35,8 @@ impl StageSession {
                 sequence,
                 layers.0,
                 layers.1,
-                0,
-                tokens,
+                tokens.start,
+                count,
                 &mut desc,
                 ptr::null_mut(),
                 0,
@@ -46,25 +59,68 @@ impl StageSession {
         tokens: u64,
         bytes: usize,
     ) -> Result<RuntimeKvPage> {
+        self.export_resident_kv_range(sequence, layers, 0..tokens, bytes)
+    }
+
+    pub fn export_resident_kv_range(
+        &mut self,
+        sequence: i32,
+        layers: (i32, i32),
+        tokens: Range<u64>,
+        bytes: usize,
+    ) -> Result<RuntimeKvPage> {
+        self.export_resident_attention_range(sequence, layers, tokens, bytes, None)
+    }
+
+    /// Export a saved token range either from the whole native page or from
+    /// one explicitly selected sliding-window component.
+    pub fn export_resident_attention_range(
+        &mut self,
+        sequence: i32,
+        layers: (i32, i32),
+        tokens: Range<u64>,
+        bytes: usize,
+        component: Option<KvPageComponentRole>,
+    ) -> Result<RuntimeKvPage> {
+        let count = tokens
+            .end
+            .checked_sub(tokens.start)
+            .ok_or_else(|| anyhow::anyhow!("resident KV token range is reversed"))?;
         let mut desc = skippy_ffi::KvPageDesc::default();
         let mut payload = vec![0; bytes];
         let mut written = 0;
         let mut error = ptr::null_mut();
         // SAFETY: The session is live and the output allocation has the advertised capacity.
         let status = unsafe {
-            native_call!(skippy_session_export_resident_kv_page(
-                self.raw,
-                sequence,
-                layers.0,
-                layers.1,
-                0,
-                tokens,
-                &mut desc,
-                payload.as_mut_ptr().cast(),
-                payload.len(),
-                &mut written,
-                &mut error,
-            ))
+            match component {
+                None => native_call!(skippy_session_export_resident_kv_page(
+                    self.raw,
+                    sequence,
+                    layers.0,
+                    layers.1,
+                    tokens.start,
+                    count,
+                    &mut desc,
+                    payload.as_mut_ptr().cast(),
+                    payload.len(),
+                    &mut written,
+                    &mut error,
+                )),
+                Some(role) => native_call!(skippy_session_export_resident_kv_component(
+                    self.raw,
+                    sequence,
+                    role,
+                    layers.0,
+                    layers.1,
+                    tokens.start,
+                    count,
+                    &mut desc,
+                    payload.as_mut_ptr().cast(),
+                    payload.len(),
+                    &mut written,
+                    &mut error,
+                )),
+            }
         };
         ensure_ok(status, error)?;
         ensure!(
@@ -94,6 +150,27 @@ impl StageSession {
         };
         check_export_size(status, error)?;
         Ok(bytes)
+    }
+
+    pub fn copy_resident_recurrent_range(
+        &mut self,
+        sequence: i32,
+        offset: usize,
+        output: &mut [u8],
+    ) -> Result<()> {
+        let mut error = ptr::null_mut();
+        // SAFETY: The session is live and the mutable slice is writable for its entire length.
+        let status = unsafe {
+            native_call!(skippy_session_copy_resident_recurrent_range(
+                self.raw,
+                sequence,
+                offset,
+                output.as_mut_ptr().cast(),
+                output.len(),
+                &mut error,
+            ))
+        };
+        ensure_ok(status, error)
     }
 
     pub fn export_resident_recurrent_state(

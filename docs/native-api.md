@@ -9,7 +9,7 @@ description: Generated reference for the capability-oriented Skippy C ABI.
 
 This reference is generated from the patched llama.cpp public headers. It documents the native C ABI used by Skippy's Rust FFI layer and staged runtime. The ABI is experimental and versioned for lockstep native/Rust builds.
 
-Current generated surface: **22 headers** and **156 exported functions**.
+Current generated surface: **22 headers** and **163 exported functions**.
 
 ## Quick navigation
 
@@ -216,7 +216,7 @@ Current generated surface: **22 headers** and **156 exported functions**.
       </div>
     </section>
     <section class="skippy-api-index__group">
-      <a class="skippy-api-index__group-title" href="#skippy-header-state-h"><code>state.h</code><span>22 functions</span></a>
+      <a class="skippy-api-index__group-title" href="#skippy-header-state-h"><code>state.h</code><span>27 functions</span></a>
       <div class="skippy-api-index__functions">
         <a href="#skippy-fn-skippy-model-memory-cache-capabilities"><code>skippy_model_memory_cache_capabilities</code></a>
         <a href="#skippy-fn-skippy-model-kv-pool-cells"><code>skippy_model_kv_pool_cells</code></a>
@@ -227,16 +227,21 @@ Current generated surface: **22 headers** and **156 exported functions**.
         <a href="#skippy-fn-skippy-export-recurrent-state"><code>skippy_export_recurrent_state</code></a>
         <a href="#skippy-fn-skippy-import-full-state"><code>skippy_import_full_state</code></a>
         <a href="#skippy-fn-skippy-import-recurrent-state"><code>skippy_import_recurrent_state</code></a>
+        <a href="#skippy-fn-skippy-model-checkpoint-parts"><code>skippy_model_checkpoint_parts</code></a>
+        <a href="#skippy-fn-skippy-import-checkpoint"><code>skippy_import_checkpoint</code></a>
         <a href="#skippy-fn-skippy-trim-session"><code>skippy_trim_session</code></a>
         <a href="#skippy-fn-skippy-retire-verify-checkpoint"><code>skippy_retire_verify_checkpoint</code></a>
         <a href="#skippy-fn-skippy-session-verify-rollback-counts"><code>skippy_session_verify_rollback_counts</code></a>
         <a href="#skippy-fn-skippy-export-kv-page"><code>skippy_export_kv_page</code></a>
         <a href="#skippy-fn-skippy-import-kv-page"><code>skippy_import_kv_page</code></a>
+        <a href="#skippy-fn-skippy-import-kv-page-chunks"><code>skippy_import_kv_page_chunks</code></a>
         <a href="#skippy-fn-skippy-import-cachegen-kv-page-v1"><code>skippy_import_cachegen_kv_page_v1</code></a>
         <a href="#skippy-fn-skippy-session-save-prefix"><code>skippy_session_save_prefix</code></a>
         <a href="#skippy-fn-skippy-session-restore-prefix"><code>skippy_session_restore_prefix</code></a>
         <a href="#skippy-fn-skippy-session-export-resident-kv-page"><code>skippy_session_export_resident_kv_page</code></a>
+        <a href="#skippy-fn-skippy-session-export-resident-kv-component"><code>skippy_session_export_resident_kv_component</code></a>
         <a href="#skippy-fn-skippy-session-export-resident-recurrent-state"><code>skippy_session_export_resident_recurrent_state</code></a>
+        <a href="#skippy-fn-skippy-session-copy-resident-recurrent-range"><code>skippy_session_copy_resident_recurrent_range</code></a>
         <a href="#skippy-fn-skippy-session-resident-prefix-bytes"><code>skippy_session_resident_prefix_bytes</code></a>
         <a href="#skippy-fn-skippy-session-memory-used-cells"><code>skippy_session_memory_used_cells</code></a>
         <a href="#skippy-fn-skippy-session-drop-sequence"><code>skippy_session_drop_sequence</code></a>
@@ -269,10 +274,12 @@ Current generated surface: **22 headers** and **156 exported functions**.
       </div>
     </section>
     <section class="skippy-api-index__group">
-      <a class="skippy-api-index__group-title" href="#skippy-header-workloads-h"><code>workloads.h</code><span>4 functions</span></a>
+      <a class="skippy-api-index__group-title" href="#skippy-header-workloads-h"><code>workloads.h</code><span>6 functions</span></a>
       <div class="skippy-api-index__functions">
         <a href="#skippy-fn-skippy-model-workload-info-v1"><code>skippy_model_workload_info_v1</code></a>
         <a href="#skippy-fn-skippy-session-embed"><code>skippy_session_embed</code></a>
+        <a href="#skippy-fn-skippy-session-embed-batch-capacity"><code>skippy_session_embed_batch_capacity</code></a>
+        <a href="#skippy-fn-skippy-session-embed-batch"><code>skippy_session_embed_batch</code></a>
         <a href="#skippy-fn-skippy-session-rerank"><code>skippy_session_rerank</code></a>
         <a href="#skippy-fn-skippy-session-encode-prompt"><code>skippy_session_encode_prompt</code></a>
       </div>
@@ -2106,7 +2113,7 @@ LLAMA_API enum skippy_status skippy_export_full_state(
 <a id="skippy-fn-skippy-export-recurrent-state"></a>
 #### `skippy_export_recurrent_state`
 
-Exports only recurrent memory; attention pages are exported independently.
+Exports the session's recurrent state alone, without its attention cells. It checkpoints a stage by itself only when skippy_model_checkpoint_parts names no KV page part; skippy_export_full_state exports the whole sequence.
 
 ```cpp
 LLAMA_API enum skippy_status skippy_export_recurrent_state(
@@ -2135,13 +2142,35 @@ LLAMA_API enum skippy_status skippy_import_full_state(
 <a id="skippy-fn-skippy-import-recurrent-state"></a>
 #### `skippy_import_recurrent_state`
 
-Imports recurrent-only state into a session.
+Imports recurrent state after the attention cells it continues from. When the stage holds attention layers, the session's attention cells must already end where the state does: import the KV page first. A state that ends elsewhere is refused, and the sequence is left empty.
 
 ```cpp
 LLAMA_API enum skippy_status skippy_import_recurrent_state(
          struct skippy_session * session,
         const void * input,
         size_t input_bytes,
+        struct skippy_error ** out_error);
+```
+
+<a id="skippy-fn-skippy-model-checkpoint-parts"></a>
+#### `skippy_model_checkpoint_parts`
+
+Returns the skippy_checkpoint_part bits a checkpoint of this stage carries. The parts follow the stage's layers rather than its model family: a hybrid model's stage holding no attention layers is checkpointed by its recurrent state alone. Zero means only full state checkpoints the stage.
+
+```cpp
+LLAMA_API uint32_t skippy_model_checkpoint_parts(
+        const struct skippy_model * model);
+```
+
+<a id="skippy-fn-skippy-import-checkpoint"></a>
+#### `skippy_import_checkpoint`
+
+Imports a checkpoint into a fresh session whole, or leaves the session empty. The checkpoint must carry exactly the parts the stage needs, and its KV page must end at token_count. The page goes in first, then the recurrent state, the position and the token history; any failure empties the sequence again.
+
+```cpp
+LLAMA_API enum skippy_status skippy_import_checkpoint(
+         struct skippy_session * session,
+        const struct skippy_checkpoint_view * checkpoint,
         struct skippy_error ** out_error);
 ```
 
@@ -2216,6 +2245,20 @@ LLAMA_API enum skippy_status skippy_import_kv_page(
         struct skippy_error ** out_error);
 ```
 
+<a id="skippy-fn-skippy-import-kv-page-chunks"></a>
+#### `skippy_import_kv_page_chunks`
+
+Imports a single raw KV page from non-empty chunks in wire order. The ranges must remain readable until return and together cover exactly desc->payload_bytes. Unsupported layouts or backends leave the session untouched, so the caller can retry with a contiguous payload.
+
+```cpp
+LLAMA_API enum skippy_status skippy_import_kv_page_chunks(
+         struct skippy_session * session,
+        const struct skippy_kv_page_desc * desc,
+        const struct skippy_kv_page_chunk * chunks,
+        size_t chunk_count,
+        struct skippy_error ** out_error);
+```
+
 <a id="skippy-fn-skippy-import-cachegen-kv-page-v1"></a>
 #### `skippy_import_cachegen_kv_page_v1`
 
@@ -2277,6 +2320,27 @@ LLAMA_API enum skippy_status skippy_session_export_resident_kv_page(
         struct skippy_error ** out_error);
 ```
 
+<a id="skippy-fn-skippy-session-export-resident-kv-component"></a>
+#### `skippy_session_export_resident_kv_component`
+
+Exports an absolute token range from one resident sliding-window page component. The selected range must still be resident in that component. The returned descriptor is a single page, with no component offset.
+
+```cpp
+LLAMA_API enum skippy_status skippy_session_export_resident_kv_component(
+         struct skippy_session * session,
+        int32_t cache_seq_id,
+        enum skippy_kv_page_component_role role,
+        int32_t layer_start,
+        int32_t layer_end,
+        uint64_t token_start,
+        uint64_t token_count,
+        struct skippy_kv_page_desc * out_desc,
+        void * output,
+        size_t output_capacity,
+        size_t * out_bytes,
+        struct skippy_error ** out_error);
+```
+
 <a id="skippy-fn-skippy-session-export-resident-recurrent-state"></a>
 #### `skippy_session_export_resident_recurrent_state`
 
@@ -2289,6 +2353,21 @@ LLAMA_API enum skippy_status skippy_session_export_resident_recurrent_state(
         void * output,
         size_t output_capacity,
         size_t * out_bytes,
+        struct skippy_error ** out_error);
+```
+
+<a id="skippy-fn-skippy-session-copy-resident-recurrent-range"></a>
+#### `skippy_session_copy_resident_recurrent_range`
+
+Copies exactly `bytes` starting at `offset` in a cache-owned recurrent checkpoint.
+
+```cpp
+LLAMA_API enum skippy_status skippy_session_copy_resident_recurrent_range(
+         struct skippy_session * session,
+        int32_t cache_seq_id,
+        size_t offset,
+        void * output,
+        size_t bytes,
         struct skippy_error ** out_error);
 ```
 
@@ -2545,6 +2624,37 @@ LLAMA_API enum skippy_status skippy_session_embed(
         struct skippy_error ** out_error);
 ```
 
+<a id="skippy-fn-skippy-session-embed-batch-capacity"></a>
+#### `skippy_session_embed_batch_capacity`
+
+Reports how many inputs one packed embedding decode accepts. A caller splits a request into calls that satisfy both limits. max_inputs is the number of sequence IDs a lane may pack into one decode; max_tokens is the largest token sum across those inputs.
+
+```cpp
+LLAMA_API enum skippy_status skippy_session_embed_batch_capacity(
+        struct skippy_session * session,
+        size_t * out_max_inputs,
+        size_t * out_max_tokens,
+        struct skippy_error ** out_error);
+```
+
+<a id="skippy-fn-skippy-session-embed-batch"></a>
+#### `skippy_session_embed_batch`
+
+Computes one normalized embedding per tokenized input in one decode. token_ids holds the concatenated inputs and token_counts holds their lengths, both in input order. Each input gets its own sequence ID and starts at position zero, so no input sees another input's tokens. The context is cleared before the decode and holds no state afterwards. On success out_vectors equals input_count, and output holds input_count contiguous rows of out_dimensions floats in input order. The call must satisfy skippy_session_embed_batch_capacity.
+
+```cpp
+LLAMA_API enum skippy_status skippy_session_embed_batch(
+        struct skippy_session * session,
+        const llama_token * token_ids,
+        const size_t * token_counts,
+        size_t input_count,
+        float * output,
+        size_t output_capacity,
+        size_t * out_dimensions,
+        size_t * out_vectors,
+        struct skippy_error ** out_error);
+```
+
 <a id="skippy-fn-skippy-session-rerank"></a>
 #### `skippy_session_rerank`
 
@@ -2584,7 +2694,7 @@ The headers also define the following enums, structs, opaque handles, and ABI co
 - `activation.h`: `skippy_activation_part_desc`, `skippy_activation_boundary_desc`, `skippy_activation_desc`, `SKIPPY_ACTIVATION_FRAME_VERSION = 2`, `SKIPPY_ACTIVATION_BOUNDARY_DESC_VERSION = 2`, `SKIPPY_ACTIVATION_IDENTITY_BYTES = 32`, `SKIPPY_ACTIVATION_MAX_DIMS = 4`, `SKIPPY_ACTIVATION_MAX_PARTS = 16`, `SKIPPY_ACTIVATION_PART_OPTIONAL = (UINT32_C(1) << 0)`
 - `asr.h`: `skippy_asr_model`, `skippy_asr_result`, `skippy_asr_info_v1`, `skippy_asr_transcribe_params_v1`, `skippy_asr_segment_v1`, `SKIPPY_ASR_INFO_V1_ABI_VERSION = 1`, `SKIPPY_ASR_TRANSCRIBE_PARAMS_V1_ABI_VERSION = 1`, `SKIPPY_ASR_SEGMENT_V1_ABI_VERSION = 1`, `SKIPPY_ASR_SAMPLE_RATE = 16000`, `SKIPPY_ASR_MAX_SAMPLES = (SKIPPY_ASR_SAMPLE_RATE * 60 * 30)`
 - `clef.h`: `skippy_clef_model`, `skippy_clef_order`, `skippy_clef_info_v1`, `SKIPPY_CLEF_INFO_V1_ABI_VERSION = 1`
-- `common.h`: `skippy_feature`, `skippy_status`, `skippy_error`, `skippy_abi_version`, `SKIPPY_ABI_VERSION_MAJOR = 0`, `SKIPPY_ABI_VERSION_MINOR = 1`, `SKIPPY_ABI_VERSION_PATCH = 110`, `SKIPPY_FEATURE_RUNTIME_EVENT_REPORTER = ((uint64_t)1 << 31)`, `SKIPPY_FEATURE_MODEL_LOAD_EVENTS_V2 = ((uint64_t)1 << 32)`, `SKIPPY_FEATURE_KV_EVENTS = ((uint64_t)1 << 33)`, `SKIPPY_FEATURE_DEVICE_EVENTS = ((uint64_t)1 << 34)`, `SKIPPY_FEATURE_DIAGNOSTIC_EVENTS = ((uint64_t)1 << 35)`, `SKIPPY_FEATURE_NATIVE_TRACING = (UINT64_C(1) << 43)`, `SKIPPY_FEATURE_UNLOAD_EVENTS = ((uint64_t)1 << 36)`, `SKIPPY_FEATURE_NON_CHAT_WORKLOADS = ((uint64_t)1 << 37)`, `SKIPPY_FEATURE_SYSTEM_ONE = ((uint64_t)1 << 38)`, `SKIPPY_FEATURE_CACHEGEN_KV_PAGE = (UINT64_C(1) << 39)`, `SKIPPY_FEATURE_LAYA_DECISIONS = (UINT64_C(1) << 40)`, `SKIPPY_FEATURE_SPEECH_RECOGNITION = (UINT64_C(1) << 41)`, `SKIPPY_FEATURE_CLEF_DECISIONS = (UINT64_C(1) << 42)`, `SKIPPY_FEATURE_TURBO4_KV = (UINT64_C(1) << 44)`
+- `common.h`: `skippy_feature`, `skippy_status`, `skippy_error`, `skippy_abi_version`, `SKIPPY_ABI_VERSION_MAJOR = 0`, `SKIPPY_ABI_VERSION_MINOR = 2`, `SKIPPY_ABI_VERSION_PATCH = 1`, `SKIPPY_FEATURE_RUNTIME_EVENT_REPORTER = ((uint64_t)1 << 31)`, `SKIPPY_FEATURE_MODEL_LOAD_EVENTS_V2 = ((uint64_t)1 << 32)`, `SKIPPY_FEATURE_KV_EVENTS = ((uint64_t)1 << 33)`, `SKIPPY_FEATURE_DEVICE_EVENTS = ((uint64_t)1 << 34)`, `SKIPPY_FEATURE_DIAGNOSTIC_EVENTS = ((uint64_t)1 << 35)`, `SKIPPY_FEATURE_NATIVE_TRACING = (UINT64_C(1) << 43)`, `SKIPPY_FEATURE_UNLOAD_EVENTS = ((uint64_t)1 << 36)`, `SKIPPY_FEATURE_NON_CHAT_WORKLOADS = ((uint64_t)1 << 37)`, `SKIPPY_FEATURE_SYSTEM_ONE = ((uint64_t)1 << 38)`, `SKIPPY_FEATURE_CACHEGEN_KV_PAGE = (UINT64_C(1) << 39)`, `SKIPPY_FEATURE_LAYA_DECISIONS = (UINT64_C(1) << 40)`, `SKIPPY_FEATURE_SPEECH_RECOGNITION = (UINT64_C(1) << 41)`, `SKIPPY_FEATURE_CLEF_DECISIONS = (UINT64_C(1) << 42)`, `SKIPPY_FEATURE_TURBO4_KV = (UINT64_C(1) << 44)`
 - `devices.h`: `skippy_backend_device_type`, `skippy_backend_device_cap`, `skippy_backend_device`
 - `events.h`: `skippy_runtime_event_v1`, `skippy_runtime_event_reporter_v1`, `SKIPPY_RUNTIME_EVENT_V1_ABI_VERSION = 1`
 - `execution.h`: `skippy_token_score_request`, `skippy_iteration_request`
@@ -2597,7 +2707,7 @@ The headers also define the following enums, structs, opaque handles, and ABI co
 - `signals.h`: `skippy_token_signal`, `skippy_generation_signal_window`
 - `speculative_decoding.h`: `skippy_ngram_cache`, `skippy_native_mtp_draft`, `SKIPPY_NATIVE_MTP_MAX_DRAFT_TOKENS = 8`
 - `stage_plan.h`: `skippy_stage_planner`, `skippy_stage_plan`, `skippy_stage_plan_string_ref_v1`, `skippy_stage_planner_tensor_v1`, `skippy_stage_planner_profile_v1`, `skippy_stage_planner_config_v1`, `skippy_stage_plan_value_kind`, `skippy_stage_plan_state_kind`, `skippy_stage_plan_state_access`, `skippy_stage_plan_state_residency`, `skippy_stage_plan_desc_v1`, `skippy_stage_plan_profile_desc_v1`, `skippy_stage_plan_value_desc_v1`, `skippy_stage_plan_state_desc_v1`, `SKIPPY_STAGE_PLANNER_CONFIG_V1_ABI_VERSION = 1`, `SKIPPY_STAGE_PLANNER_TENSOR_V1_ABI_VERSION = 1`, `SKIPPY_STAGE_PLANNER_PROFILE_V1_ABI_VERSION = 1`, `SKIPPY_STAGE_PLAN_DESC_V1_ABI_VERSION = 1`, `SKIPPY_STAGE_PLAN_PROFILE_DESC_V1_ABI_VERSION = 1`, `SKIPPY_STAGE_PLAN_VALUE_DESC_V1_ABI_VERSION = 1`, `SKIPPY_STAGE_PLAN_STATE_DESC_V1_ABI_VERSION = 1`, `SKIPPY_STAGE_PLAN_MAX_DIMS = 4`
-- `state.h`: `skippy_memory_cache_capability`, `skippy_kv_page_flag`, `skippy_kv_page_codec`, `skippy_kv_page_component_role`, `skippy_cachegen_record_kind`, `skippy_cachegen_record_v1`, `skippy_kv_page_component_desc`, `skippy_kv_page_desc`, `SKIPPY_CACHEGEN_RECORD_V1_ABI_VERSION = 1`
+- `state.h`: `skippy_memory_cache_capability`, `skippy_kv_page_flag`, `skippy_kv_page_codec`, `skippy_kv_page_component_role`, `skippy_cachegen_record_kind`, `skippy_cachegen_record_v1`, `skippy_kv_page_component_desc`, `skippy_kv_page_desc`, `skippy_checkpoint_part`, `skippy_checkpoint_view`, `skippy_kv_page_chunk`, `SKIPPY_CACHEGEN_RECORD_V1_ABI_VERSION = 1`
 - `system_one.h`: `skippy_model`, `skippy_system_one_slot`
 - `tracing.h`: `skippy_native_span_v1`, `skippy_gpu_command_timing_v1`, `SKIPPY_NATIVE_SPAN_V1_ABI_VERSION = 1`, `SKIPPY_NATIVE_SPAN_ID_BIT = (UINT64_C(1) << 63)`, `SKIPPY_GPU_COMMAND_TIMING_V1_ABI_VERSION = 1`
 - `workloads.h`: `skippy_model`, `skippy_session`, `skippy_workload_kind`, `skippy_workload_pooling`, `skippy_workload_info_v1`, `SKIPPY_WORKLOAD_INFO_V1_ABI_VERSION = 1`

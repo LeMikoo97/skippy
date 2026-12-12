@@ -16,6 +16,7 @@ fn config(capacity: u32) -> StageConfig {
             max_entries: 32,
             max_bytes: 0,
             l2_max_bytes: 0,
+            l1_checkpoint_max_bytes: None,
             min_tokens: 1,
             shared_prefix_stride_tokens: 32,
             shared_prefix_record_limit: 32,
@@ -58,6 +59,7 @@ fn prefill_keeps_a_healthy_resident_cache() -> Result<()> {
             seq_id,
             token_count: 64,
             recompute_cost: 64,
+            retention_priority: skippy_inference_api::InferenceRequestTier::Local.priority(),
         },
     )?;
     let mut runtime =

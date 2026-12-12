@@ -41,6 +41,13 @@ fn discovery_preserves_startup_precedence_and_search_response_fields() {
                     serde_json::json!([])
                 } else if request.contains("OfflineName") {
                     serde_json::json!([{"id": "owner/OfflineName"}])
+                } else if request.contains("filter=onnx") {
+                    serde_json::json!([
+                        {"id":"owner/IncompleteClip", "siblings":[{"rfilename":"onnx/vision_model.onnx"}]},
+                        {"id":"owner/CompleteMobile", "sha":"fixture-sha", "siblings":[
+                            {"rfilename":"mobilenetv2-12.onnx", "size":15_000_000u64}
+                        ]}
+                    ])
                 } else {
                     serde_json::json!([
                         {"id":"owner/Model-7B", "downloads":42, "likes":7, "siblings":[{"rfilename":"Model-Q4_K_M.gguf", "size":4_000_000_000u64}]},
@@ -100,6 +107,7 @@ fn discovery_child() {
             let _catalog = remote_catalog::set_catalog_entries_for_test(Vec::new());
             check_startup(Path::new(&root)).await;
             check_search().await;
+            check_onnx_search().await;
         });
 }
 
@@ -286,4 +294,33 @@ async fn check_search() {
     .unwrap();
     assert_eq!(results.len(), 1);
     assert_eq!(results[0].repo_id, "owner/Model-13B");
+}
+
+async fn check_onnx_search() {
+    let results = search::search_huggingface(
+        "fixture",
+        1,
+        search::ArtifactFilter::Onnx,
+        search::Sort::Trending,
+        &mut Observer::default(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(results.len(), 1);
+    assert_eq!(
+        results[0].exact_ref,
+        "owner/CompleteMobile@fixture-sha:mobilenetv2-12.onnx"
+    );
+    let payload = search::projection::search_huggingface_json_payload(
+        "fixture",
+        search::ArtifactFilter::Onnx,
+        search::Sort::Trending,
+        &results,
+        10_000_000_000,
+    );
+    assert_eq!(payload["filter"], "onnx");
+    assert_eq!(payload["results"][0]["type"], "onnx");
+    assert_eq!(payload["results"][0]["variant_count"], 1);
+    assert_eq!(payload["results"][0]["size"], "15MB");
+    assert_eq!(payload["results"][0]["capabilities"]["text"], false);
 }

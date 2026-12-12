@@ -26,26 +26,18 @@ use super::cache_payload::{durable_cache_payload, effective_cache_payload};
 
 pub(super) mod durable_spill;
 mod exact_state_limits;
+mod exact_state_retention;
 mod resident_policy;
 mod runtime_identity;
 use durable_spill::{
     DurableRecordTarget, PendingDurableSpill, spill_exact_record_to_l3, start_durable_spill_worker,
 };
 use exact_state_limits::exact_state_byte_limits;
+use exact_state_retention::enforce_exact_state_limits;
 
 // Recurrent and hybrid payloads share the native n_ctx cell pool across
 // sequence lanes, so their exact-state catalog must remain deliberately small.
 const RECURRENT_CACHE_MAX_ENTRIES: usize = 16;
-
-// Exact-state snapshots are indivisible and carry architecture-specific state
-// (recurrent and convolution buffers) that `estimate_stage_cache_max_bytes`
-// cannot see, because that estimate is derived from attention KV metadata
-// alone. A single snapshot therefore routinely exceeds the soft cap. Keep this
-// many snapshots (subject to the configured entry limit) before the soft cap
-// evicts anything: falling to one entry
-// turns the catalog into a single-entry cache, where two concurrent sessions
-// on the same stage evict each other on every request.
-const EXACT_STATE_MIN_RETAINED_ENTRIES: usize = 4;
 
 // Operator override for the limit above, in bytes, for workers whose memory
 // headroom does not match the attention-derived estimate. The last indivisible
@@ -76,7 +68,6 @@ impl KvStageIntegration {
             config,
             model_state_kind,
             memory_cache,
-            None,
             || l3_manager_from_env(config),
             observer,
         )
@@ -96,7 +87,6 @@ impl KvStageIntegration {
             config,
             model_state_kind,
             memory_cache,
-            None,
             || Ok(manager),
             observer,
         )
@@ -106,9 +96,6 @@ impl KvStageIntegration {
         config: &StageConfig,
         model_state_kind: Option<ModelStateKind>,
         memory_cache: Option<skippy_runtime::MemoryCacheCapabilities>,
-        loaded_model_content: Option<
-            Arc<crate::runtime_state::model_content::VerifiedModelContent>,
-        >,
         manager: impl FnOnce() -> Result<Option<L3CacheManager>>,
         observer: Option<Arc<dyn KvLifecycleObserver>>,
     ) -> Result<Option<Self>> {
@@ -142,7 +129,10 @@ impl KvStageIntegration {
         };
         let payload_selection_reason = "loaded_graph_and_memory";
         let dense_without_recurrent = admitted.resident && !admitted.resident_checkpoint;
-        let l3_manager = if loaded_model_content.is_some() {
+        // Model resolution and package admission own content verification.
+        // Reuse their identity instead of reopening model files in the cache.
+        let l3_manager = if config.source_model_sha256.is_some() || config.manifest_sha256.is_some()
+        {
             manager()?
         } else {
             None
@@ -163,9 +153,7 @@ impl KvStageIntegration {
             .and_then(|_| durable_cache_payload(admitted));
         let l3 = l3_manager
             .zip(durable_payload)
-            .map(|(manager, payload)| {
-                l3_tier_for_manager(config, payload, manager, loaded_model_content.as_deref())
-            })
+            .map(|(manager, payload)| l3_tier_for_manager(config, payload, manager))
             .transpose()?;
         let l2 = l3
             .as_ref()
@@ -175,10 +163,7 @@ impl KvStageIntegration {
                 super::l2_serving::StageL2::new(
                     cache_config.l2_max_bytes,
                     numerical_model_identity_for_stage(config),
-                    bind_model_content(
-                        loaded_model_content.as_deref(),
-                        exact_state_identity_for_stage(config, l3_payload_kind(payload)),
-                    ),
+                    exact_state_identity_for_stage(config, l3_payload_kind(payload)),
                 )
             });
         // Complete exporters are admitted by the native graph and memory; state
@@ -310,6 +295,21 @@ impl KvStageIntegration {
                         worker_observer.as_ref(),
                         pending,
                         |pending| {
+                            if admitted.resident
+                                && let (Some(l2), Some(digest)) =
+                                    (worker_l2.as_ref(), pending.l2_promotion_digest.as_deref())
+                            {
+                                // The native resident prefix already owns L1.
+                                // Publish only the bounded host-RAM mirror.
+                                let _ = l2.promote(
+                                    &pending.namespace,
+                                    &pending.token_ids,
+                                    digest,
+                                    &pending.payload,
+                                    &pending.extra,
+                                );
+                                return Ok(());
+                            }
                             // The serving worker owns only L1/L2 publication.
                             // Durable I/O runs on its own bounded fail-open
                             // worker so an early page spill cannot head-of-line
@@ -366,7 +366,6 @@ impl KvStageIntegration {
             durable_spill_tx,
         ));
         let integration = Self {
-            loaded_model_content,
             mode,
             payload,
             payload_selection_reason,
@@ -522,12 +521,8 @@ fn l3_tier_for_manager(
     config: &StageConfig,
     payload: StagePrefixCachePayload,
     manager: L3CacheManager,
-    content: Option<&crate::runtime_state::model_content::VerifiedModelContent>,
 ) -> Result<Arc<L3Tier>> {
-    let identity = bind_model_content(
-        content,
-        exact_state_identity_for_stage(config, l3_payload_kind(payload)),
-    );
+    let identity = exact_state_identity_for_stage(config, l3_payload_kind(payload));
     let model_identity = numerical_model_identity_for_stage(config);
     let root = manager.root().display().to_string();
     let tier = manager.tier_for_model(model_identity, identity, L3_SEGMENT_BYTES);
@@ -561,16 +556,6 @@ fn l3_tier_for_manager(
     Ok(Arc::new(tier))
 }
 
-fn bind_model_content(
-    content: Option<&crate::runtime_state::model_content::VerifiedModelContent>,
-    identity: String,
-) -> String {
-    match content {
-        Some(proof) => proof.bind(&identity),
-        None => identity,
-    }
-}
-
 fn l3_payload_kind(payload: StagePrefixCachePayload) -> &'static str {
     match payload {
         StagePrefixCachePayload::KvRecurrent => "kv-recurrent",
@@ -589,13 +574,19 @@ fn l3_payload_kind(payload: StagePrefixCachePayload) -> &'static str {
 /// run after the first — measured at 8x on an M4 mini. Cutting per run into
 /// fixed token windows writes only the new rows.
 ///
-/// Returns `None` when the layout is not one this mapping can state exactly;
-/// the store then falls back to fixed-size cutting, which is correct but not
-/// cheap.
-fn kv_page_geometry(desc: &RuntimeKvPageDesc, payload_bytes: u64) -> Option<PayloadGeometry> {
-    // A composite (ISWA) page is two independently-shaped components; its
-    // geometry is not this single-run description.
-    if desc.component_count != 0 || desc.token_count == 0 || desc.layer_count == 0 {
+/// Falls back to fixed-size segments for layouts without contiguous token rows.
+/// In particular, windowing each transposed V column separately creates hundreds
+/// of thousands of segment records for a short checkpoint. Fixed-size packing
+/// bounds that metadata and preserves the native bytes and restore descriptor.
+pub(super) fn kv_page_geometry(
+    desc: &RuntimeKvPageDesc,
+    payload_bytes: u64,
+) -> Option<PayloadGeometry> {
+    if desc.component_count != 0
+        || desc.flags & skippy_runtime::KV_PAGE_FLAG_V_TRANSPOSED != 0
+        || desc.token_count == 0
+        || desc.layer_count == 0
+    {
         return None;
     }
     let rows = desc.token_count;
@@ -613,35 +604,7 @@ fn kv_page_geometry(desc: &RuntimeKvPageDesc, payload_bytes: u64) -> Option<Payl
             column: 0,
         });
     }
-    let transposed = desc.flags & skippy_runtime::KV_PAGE_FLAG_V_TRANSPOSED != 0;
-    if transposed {
-        // Transposed V is stored column-major, but each column is still one
-        // contiguous run of one element per token, so it windows the same way.
-        // The column count is not in the descriptor; derive it from the bytes
-        // the K and indexer runs do not claim.
-        let element_bytes = u64::from(desc.v_element_bytes);
-        let k_idx_stride = u64::from(desc.k_idx_row_bytes);
-        let claimed = u64::from(layers)
-            .checked_mul(rows)?
-            .checked_mul(k_stride.checked_add(k_idx_stride)?)?;
-        let v_bytes = payload_bytes.checked_sub(claimed)?;
-        let per_layer = v_bytes.checked_div(u64::from(layers))?;
-        let column_bytes = rows.checked_mul(element_bytes)?;
-        if element_bytes == 0 || column_bytes == 0 || per_layer % column_bytes != 0 {
-            return None;
-        }
-        let columns = u32::try_from(per_layer / column_bytes).ok()?;
-        for layer in 0..layers {
-            for column in 0..columns {
-                blocks.push(GeometryBlock {
-                    stride: element_bytes,
-                    kind: GeometryKind::Value,
-                    layer,
-                    column,
-                });
-            }
-        }
-    } else if desc.v_row_bytes > 0 {
+    if desc.v_row_bytes > 0 {
         for layer in 0..layers {
             blocks.push(GeometryBlock {
                 stride: u64::from(desc.v_row_bytes),
@@ -752,6 +715,7 @@ fn store_exact_radix_record_with_codec(
         payload,
         extra,
         namespace,
+        retention_priority,
         token_ids,
         l3_fill_claim: _,
         write_through_l3,
@@ -782,7 +746,8 @@ fn store_exact_radix_record_with_codec(
                 payload.clone(),
                 extra.clone(),
                 write_through_l3,
-            ),
+            )
+            .with_retention_priority(retention_priority),
         );
         match insert_result {
             Err(error) => Err(error),
@@ -790,8 +755,24 @@ fn store_exact_radix_record_with_codec(
                 if let Some(replaced) = replaced {
                     released.push(replaced.payload);
                 }
+                // Count pressure follows use, not prefix position: a
+                // checkpoint that a longer retained checkpoint extends is
+                // often the branch point sibling conversations still match,
+                // so the coldest entry leaves first. Superseded reclaim
+                // ahead of recency belongs to the hard byte pass in
+                // `exact_state_retention`.
                 while radix.stats().recurrent_entries > max_entries {
-                    let Some(evicted) = radix.evict_lru_recurrent() else {
+                    let Some(victim_retention) =
+                        radix.recurrent_victim_retention(RadixExactEntry::retention_priority)
+                    else {
+                        break;
+                    };
+                    if victim_retention > retention_priority {
+                        break;
+                    }
+                    let Some(evicted) =
+                        radix.evict_recurrent_by_retention(RadixExactEntry::retention_priority)
+                    else {
                         break;
                     };
                     released.push(evicted.value.payload);
@@ -816,22 +797,7 @@ fn store_exact_radix_record_with_codec(
             payload.release_from(&mut blobs)?;
         }
     }
-    // Exact snapshots are indivisible, and the soft cap is estimated from
-    // attention KV metadata that cannot include architecture-specific
-    // recurrent state, so one snapshot can legitimately exceed it. Hold a small
-    // working set past the soft cap (never more than the configured entry
-    // limit) so concurrent sessions on a stage stop evicting each other, then
-    // apply the hard limit so that allowance stays bounded apart from one
-    // indivisible snapshot. Neither pass evicts the last entry: a snapshot that
-    // self-evicts disables exact prefix caching for the stage entirely, which
-    // is the regression this retention policy exists to prevent.
-    evict_exact_entries_over(
-        radix,
-        blobs,
-        limits.soft_bytes,
-        EXACT_STATE_MIN_RETAINED_ENTRIES.min(max_entries),
-    )?;
-    evict_exact_entries_over(radix, blobs, limits.hard_bytes, 1)?;
+    enforce_exact_state_limits(radix, blobs, limits, max_entries, logical_bytes)?;
     #[cfg(test)]
     crate::frontend::capture_trace::log_stored_identity(&namespace, &token_ids);
 
@@ -845,7 +811,7 @@ fn store_exact_radix_record_with_codec(
     let durable_spill = write_through_l3.then_some(PendingDurableSpill {
         page_id,
         native_raw: false,
-        payload,
+        payload: payload.into(),
         extra,
         namespace,
         token_ids,
@@ -907,50 +873,6 @@ fn cachegen_descriptor_is_qualified(desc: &RuntimeKvPageDesc) -> bool {
     )
 }
 
-/// Evicts least-recently-used exact entries while the catalog holds more than
-/// `limit_bytes`, never dropping below `min_retained_entries`. A zero limit
-/// means the catalog has no byte ceiling and nothing is evicted.
-fn evict_exact_entries_over(
-    radix: &Mutex<UnifiedRadixCache<super::RadixResidentEntry, RadixExactEntry>>,
-    blobs: &Mutex<CacheBlobStore>,
-    limit_bytes: u64,
-    min_retained_entries: usize,
-) -> Result<()> {
-    if limit_bytes == 0 {
-        return Ok(());
-    }
-    let floor = min_retained_entries.max(1);
-    loop {
-        let over_bytes = blobs
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .physical_bytes()
-            > limit_bytes;
-        let above_floor = radix
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .stats()
-            .recurrent_entries
-            > floor;
-        if !over_bytes || !above_floor {
-            break;
-        }
-        let evicted = radix
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .evict_lru_recurrent();
-        let Some(evicted) = evicted else {
-            break;
-        };
-        evicted.value.payload.release_from(
-            &mut blobs
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner),
-        )?;
-    }
-    Ok(())
-}
-
 /// Either kill-switch variable resolving to `off` disables the cache, so an
 /// explicit `SKIPPY_KV_CACHE=on` cannot mask `SKIPPY_PREFIX_CACHE=off`.
 fn cache_disabled_by_env(kv_cache: Option<&str>, prefix_cache: Option<&str>) -> bool {
@@ -966,7 +888,7 @@ fn shared_checkpoint_align(config: &StageConfig) -> NonZeroU64 {
     match config
         .batch
         .checkpoint_align
-        .unwrap_or(CheckpointAlign::Stride)
+        .unwrap_or(CheckpointAlign::Microbatch)
     {
         CheckpointAlign::Stride => NonZeroU64::MIN,
         CheckpointAlign::Microbatch => NonZeroU64::new(u64::from(
@@ -1022,6 +944,7 @@ pub(super) fn effective_cache_config(config: &StageConfig) -> Option<StageKvCach
         max_entries,
         max_bytes,
         l2_max_bytes: 0,
+        l1_checkpoint_max_bytes: None,
         codec: skippy_protocol::StageKvCacheCodec::Native,
         min_tokens,
         shared_prefix_stride_tokens,
@@ -1050,12 +973,14 @@ mod tests {
 
     mod cache_admission;
     mod durable_spill;
+    mod exact_state_retention;
     mod runtime_admission;
 
     fn limits(soft_bytes: u64, hard_bytes: u64) -> ExactStateByteLimits {
         ExactStateByteLimits {
             soft_bytes,
             hard_bytes,
+            hard_is_explicit: false,
         }
     }
 
@@ -1098,6 +1023,7 @@ mod tests {
             payload: skippy_cache::ExactStatePayload::full_state(bytes.to_vec()),
             extra: super::super::ExactStateExtra::default(),
             namespace: "model".to_string(),
+            retention_priority: 0,
             token_ids: tokens.to_vec(),
             l3_fill_claim: None,
             write_through_l3: true,
@@ -1150,6 +1076,7 @@ mod tests {
                 kv_desc: Some(desc),
             },
             namespace: "model".to_string(),
+            retention_priority: 0,
             token_ids: tokens.to_vec(),
             l3_fill_claim: None,
             write_through_l3: true,
@@ -1487,23 +1414,17 @@ mod tests {
     }
 
     #[test]
-    fn kv_page_geometry_windows_transposed_value_columns() {
-        // Transposed V is column-major, but each column is one contiguous run
-        // of one element per token, so it windows like any other run.
-        let mut desc = kv_desc(2, 256, 1024, 0);
+    fn kv_page_geometry_uses_fixed_size_packing_for_transposed_values() {
+        let mut desc = kv_desc(48, 533, 1024, 0);
         desc.flags = skippy_runtime::KV_PAGE_FLAG_V_TRANSPOSED;
         desc.v_element_bytes = 2;
-        let columns = 512u64;
-        let payload = desc.payload_bytes + u64::from(desc.layer_count) * columns * 256 * 2;
-        let geometry = kv_page_geometry(&desc, payload).expect("transposed page");
+        let value_columns = 512_u64;
+        desc.payload_bytes += u64::from(desc.layer_count)
+            * desc.token_count
+            * value_columns
+            * u64::from(desc.v_element_bytes);
 
-        let value_blocks = geometry
-            .blocks
-            .iter()
-            .filter(|block| block.kind == GeometryKind::Value)
-            .count();
-        assert_eq!(value_blocks as u64, u64::from(desc.layer_count) * columns);
-        assert!(geometry.matches(payload));
+        assert!(kv_page_geometry(&desc, desc.payload_bytes).is_none());
     }
 
     #[test]
@@ -1572,15 +1493,21 @@ mod tests {
     }
 
     #[test]
-    fn exact_working_set_is_bounded_by_the_hard_ceiling() {
+    fn exact_working_set_is_bounded_by_the_retention_floor_not_the_ceiling() {
         let radix = Mutex::new(UnifiedRadixCache::new());
         let blobs = Mutex::new(CacheBlobStore::new(4));
         let budget = StorageBudget::new();
 
+        // Six sessions' snapshots against byte limits smaller than one
+        // snapshot, as happens when the attention-derived estimate cannot see
+        // hybrid recurrent state.
         for (page_id, tokens, bytes) in [
-            ("first", [1, 2], b"aaaabbbb"),
-            ("second", [1, 3], b"ccccdddd"),
-            ("third", [1, 4], b"eeeeffff"),
+            ("s1", [1, 2], b"aaaabbbb"),
+            ("s2", [1, 3], b"ccccdddd"),
+            ("s3", [1, 4], b"eeeeffff"),
+            ("s4", [1, 5], b"gggghhhh"),
+            ("s5", [1, 6], b"iiiijjjj"),
+            ("s6", [1, 7], b"kkkkllll"),
         ] {
             store_exact_radix_record(
                 &radix,
@@ -1594,14 +1521,21 @@ mod tests {
             .unwrap();
         }
 
-        // The retention floor yields to the ceiling, leaving the most recent
-        // snapshot rather than an unbounded working set.
+        // The ceiling still bounds the working set above the retention floor:
+        // the two least-recently-used snapshots go. At the floor the ceiling
+        // yields, because collapsing to a single entry made concurrent
+        // sessions evict each other on every request.
         let mut radix = radix.lock().unwrap();
-        assert_eq!(radix.stats().recurrent_entries, 1);
+        assert_eq!(radix.stats().recurrent_entries, 4);
         assert!(radix.lookup_recurrent("model", &[1, 2]).is_none());
         assert!(radix.lookup_recurrent("model", &[1, 3]).is_none());
-        assert!(radix.lookup_recurrent("model", &[1, 4]).is_some());
-        assert_eq!(blobs.lock().unwrap().physical_bytes(), 8);
+        for tokens in [[1, 4], [1, 5], [1, 6], [1, 7]] {
+            assert!(
+                radix.lookup_recurrent("model", &tokens).is_some(),
+                "the retention floor must keep the newest four sessions"
+            );
+        }
+        assert_eq!(blobs.lock().unwrap().physical_bytes(), 32);
     }
 
     #[test]
@@ -1689,6 +1623,7 @@ mod tests {
             max_entries: 512,
             max_bytes: 0,
             l2_max_bytes: 0,
+            l1_checkpoint_max_bytes: None,
             codec: skippy_protocol::StageKvCacheCodec::Native,
             min_tokens: 1,
             shared_prefix_stride_tokens: 1,
@@ -1724,6 +1659,7 @@ mod reserved_admission_harness {
                 max_entries: 8,
                 max_bytes: 0,
                 l2_max_bytes: 0,
+                l1_checkpoint_max_bytes: None,
                 codec: skippy_protocol::StageKvCacheCodec::Native,
                 min_tokens: 1,
                 shared_prefix_stride_tokens: 1,
@@ -1777,6 +1713,7 @@ mod reserved_admission_harness {
             payload: ExactStatePayload::full_state(vec![1, 2, 3]),
             extra: ExactStateExtra::default(),
             namespace: NAMESPACE.to_string(),
+            retention_priority: 0,
             token_ids,
             l3_fill_claim: None,
             write_through_l3: true,

@@ -9,6 +9,8 @@
 //! GGUF's calibration (`<arch>.decision.temperature.*`, `score_bias.*`) and
 //! hands the distributions back in request order.
 
+use std::num::NonZeroUsize;
+
 use serde_json::{Value, json};
 
 use super::{
@@ -18,6 +20,10 @@ use super::{
 use crate::{Status, clef::ClefModel, error::NativeError};
 
 impl DecisionModel for ClefModel {
+    fn context_window_tokens(&self) -> Option<NonZeroUsize> {
+        NonZeroUsize::new(self.info().context_tokens)
+    }
+
     fn decide(&self, request: &DecisionRequest) -> Result<DecisionOutput, DecisionError> {
         let questions = request
             .questions

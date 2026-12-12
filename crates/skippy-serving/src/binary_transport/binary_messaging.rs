@@ -65,15 +65,15 @@ use self::session_tracker::ConnectionSessionOwnership;
 /// the downstream DOWNSTREAM_SHUTDOWN_POLL cadence in stage_execution.
 const WORKER_SHUTDOWN_POLL: Duration = Duration::from_millis(100);
 /// How long an accepted peer may stay silent before the connection worker
-/// gives up waiting for its first message (#2218).
+/// gives up waiting for its first message.
 const STAGE_HANDSHAKE_DEADLINE: Duration = Duration::from_secs(30);
 
 /// Waits for the connection's first message to become readable.
 ///
 /// The worker passes `STAGE_HANDSHAKE_DEADLINE` so a silent peer cannot hold
-/// the dedicated worker thread and its tracked socket past the deadline
-/// (#2218). Returns `Ok(false)` when the server is shutting down and
-/// `Err(TimedOut)` when the handshake deadline expires.
+/// the dedicated worker thread and its tracked socket past the deadline.
+/// Returns `Ok(false)` when the server is shutting down and `Err(TimedOut)`
+/// when the handshake deadline expires.
 fn wait_for_first_message(
     control: &ConnectionWorkerControl,
     stream: &TcpStream,
@@ -82,9 +82,9 @@ fn wait_for_first_message(
     control.wait_for_readable(stream, Some(deadline))
 }
 
-/// Admits connection worker threads against the process-wide connection cap
-/// (#2218): a single admitted peer must not be able to spawn unbounded
-/// worker threads by accepting and stalling connections.
+/// Admits connection worker threads against the process-wide connection
+/// cap: a single admitted peer must not be able to spawn unbounded worker
+/// threads by accepting and stalling connections.
 #[derive(Default)]
 struct ConnectionAdmission {
     live: usize,
@@ -281,7 +281,7 @@ impl ConnectionWorkerControl {
     /// shutdown is requested instead. Peeks under a short read timeout so no
     /// message bytes are consumed and the worker never sits in an
     /// uninterruptible blocking read: `TcpStream::shutdown` on a tracked
-    /// clone does not unblock an in-flight `read` on Windows (#1538).
+    /// clone does not unblock an in-flight `read` on Windows.
     ///
     /// Darwin quirk: when a blocking socket has `SO_RCVTIMEO` set, an expired
     /// timeout surfaces from `peek` as `EINVAL` (os error 22), not
@@ -525,7 +525,6 @@ fn run_binary_stage(
     });
     // In-flight admission is bounded by the lanes the runtime actually serves.
     // The native encoder-decoder clamp can hold that below `config.lane_count`
-    // (#1954).
     let max_inflight = max_inflight
         .min(usize::try_from(lock_runtime(&runtime).lane_count()).unwrap_or(usize::MAX));
     if let Some(receipts) = receipts {
@@ -644,8 +643,8 @@ fn run_binary_stage(
         output_activation_width,
     );
 
-    // #2218: each accepted connection gets a dedicated worker thread plus a
-    // reader thread; admit them against a bounded permit so one peer cannot
+    // Each accepted connection gets a dedicated worker thread plus a reader
+    // thread; admit them against a bounded permit so one peer cannot
     // exhaust the process. Covers the main and the prediction-return
     // connections of every in-flight request, plus headroom.
     let connection_limit = 2 * max_inflight.max(1) + 8;
@@ -1098,9 +1097,9 @@ mod shutdown_tests {
         workers.shutdown().unwrap();
     }
 
-    /// #2218: a silent peer must not hold the first-message wait past the
-    /// handshake deadline; the wait must release the connection with an error
-    /// so the worker thread and its tracked socket are released.
+    /// A silent peer must not hold the first-message wait past the handshake
+    /// deadline; the wait must release the connection with an error so the
+    /// worker thread and its tracked socket are released.
     #[test]
     fn first_message_wait_releases_a_silent_peer_at_the_deadline() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -1171,7 +1170,7 @@ mod shutdown_tests {
         worker.join().unwrap();
     }
 
-    /// #2218: connections beyond the cap must not spawn more worker threads;
+    /// Connections beyond the cap must not spawn more worker threads;
     /// reaping a finished worker frees its permit.
     #[test]
     fn connection_admission_rejects_connections_beyond_the_cap() {

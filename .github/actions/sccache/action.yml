@@ -11,7 +11,7 @@ runs:
   using: composite
   steps:
     - name: Export Actions cache settings
-      uses: actions/github-script@ed597411d8f924073f98dfc5c65a23a2325f34cd # v8.0.0
+      uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
       env:
         USE_DEPOT_CACHE: ${{ startsWith(runner.name, 'depot-') }}
       with:
@@ -30,7 +30,7 @@ runs:
         USE_DEPOT_CACHE: ${{ startsWith(runner.name, 'depot-') }}
       run: |
         set -euo pipefail
-        version=0.19.0
+        version=0.20.1
         executable=sccache
         temp_dir="$RUNNER_TEMP"
         if [[ "$RUNNER_OS" == Windows ]]; then
@@ -42,23 +42,23 @@ runs:
           case "$RUNNER_OS/$RUNNER_ARCH" in
             Linux/X64)
               target=x86_64-unknown-linux-musl
-              checksum=aa73c7270c997894038c0d8f0d297865f57569e1687883322bc431713d4bb9dd
+              checksum=c9f6c5a3ae84d9da0956b28c357a365827bda33f3383647fc0b67484c74a5ea9
               ;;
             Linux/ARM64)
               target=aarch64-unknown-linux-musl
-              checksum=3e47fc4a71b1ddd1b4294a0de9d34498922fdf41e3cd0bda5df3954e3d6deb9d
+              checksum=505324daad5fcbb1a3cab5d57d26ef42baf4d10b236df7de93a008196f1f2230
               ;;
             macOS/ARM64)
               target=aarch64-apple-darwin
-              checksum=a35a0b7d622618774bc1bb8102d72562dfb21e619f88b153b370d7f89bc286af
+              checksum=d2658c9a24bab25a24fdc1917cb5b614b7c20a4ce8f363e5303d37b7e699d5ec
               ;;
             Windows/X64)
               target=x86_64-pc-windows-msvc
-              checksum=130e4f8eb672e76590e9993c2ab890c4763b88238577bb11d8062158c7698353
+              checksum=d96117e04c04449151a84818596356df7887026809f6fb988817ff76460d1073
               ;;
             Windows/ARM64)
               target=aarch64-pc-windows-msvc
-              checksum=a680e8e6058b033cd6ff56d56b2219ca13f1c1a45f50fb3b04f4ed80851f5c2b
+              checksum=5c6ccc53c310bbcfaf5909f1ca77ea0b8fe237c4c6c553ae342a7c88e23170c2
               ;;
             *)
               echo "sccache $version is not provisioned for $RUNNER_OS/$RUNNER_ARCH" >&2

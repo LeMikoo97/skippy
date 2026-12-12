@@ -253,6 +253,50 @@ test('latest run and attempt govern reruns; old cancellations do not poison new 
   assert.equal((await evaluate({ runs })).state, 'failure');
 });
 
+test('cancelled GitHub Actions jobs from a superseded producer cannot poison its replacement', async () => {
+  const current = run('inference.yml', 3, { check_suite_id: 30 });
+  const oldUrl = 'https://github.com/Mesh-LLM/skippy/actions/runs/2';
+  const oldRun = run('inference.yml', 2, { check_suite_id: 20, conclusion: 'cancelled', html_url: oldUrl });
+  const runs = [run('ci.yml'), oldRun, current];
+  const oldJob = { id: 12, name: 'Publish nightly qualification', status: 'completed', conclusion: 'cancelled',
+    app: { slug: 'github-actions' }, check_suite: { id: 20 } };
+  const oldStatus = { context: 'Inference qualification', creator: { login: 'github-actions[bot]' },
+    state: 'failure', target_url: oldUrl };
+  assert.equal((await evaluate({ runs, checks: [oldJob], statuses: [oldStatus] })).state, 'success');
+  assert.equal((await evaluate({ runs, statuses: [{ ...oldStatus, creator: { login: 'external' } }] })).state, 'failure');
+  assert.equal((await evaluate({ runs, checks: [{ ...oldJob, check_suite: { id: 30 } }] })).state, 'failure');
+  assert.equal((await evaluate({ runs, checks: [{ ...oldJob, app: { slug: 'external' } }] })).state, 'failure');
+  assert.equal((await evaluate({ runs, checks: [{ ...oldJob, check_suite: { id: 90 } }] })).state, 'failure');
+});
+
+test('inference retries stay pending despite inherited failures', async () => {
+  const url = 'https://github.com/Mesh-LLM/skippy/actions/runs/2';
+  const current = run('inference.yml', 2, { check_suite_id: 20, html_url: url, run_attempt: 2,
+    status: 'in_progress', conclusion: null, run_started_at: '2026-12-03T21:49:56Z' });
+  const runs = [run('ci.yml'), current];
+  const status = { context: 'Inference qualification', creator: { login: 'github-actions[bot]' },
+    target_url: url, state: 'failure' };
+  const check = { id: 5, name: 'qualification (qwen3-coder-30b-a3b-split)', status: 'completed',
+    conclusion: 'failure', app: { slug: 'github-actions' }, check_suite: { id: 20 } };
+  assert.equal((await evaluate({ runs, checks: [check], statuses: [status] })).state, 'pending');
+  const independent = { name: 'Dependency scan', status: 'completed', conclusion: 'failure' };
+  assert.equal((await evaluate({ runs, checks: [check, independent], statuses: [status] })).state, 'failure');
+
+  current.status = 'completed';
+  current.conclusion = 'failure';
+  assert.equal((await evaluate({ runs, statuses: [status] })).state, 'failure');
+  const retry = { ...status, state: 'pending', created_at: '2026-12-03T22:05:00Z' };
+  assert.equal((await evaluate({ runs, checks: [check], statuses: [retry] })).state, 'pending');
+  assert.equal((await evaluate({ runs, statuses: [{ ...retry, target_url: url + '0' }] })).state, 'failure');
+  assert.equal((await evaluate({ runs, statuses: [{ ...retry, creator: { login: 'someone' } }] })).state, 'failure');
+  assert.equal((await evaluate({ runs, statuses: [{ ...retry, created_at: '2026-12-03T08:37:25Z' }] })).state, 'failure');
+
+  current.run_attempt = 3;
+  assert.equal((await evaluate({ runs, statuses: [retry] })).state, 'failure');
+  current.conclusion = 'success';
+  assert.equal((await evaluate({ runs, statuses: [{ ...status, state: 'success' }] })).state, 'success');
+});
+
 test('other sources, other PRs, different triggers and the controller do not satisfy missing work', async () => {
   for (const extra of [{ head_sha: '2'.repeat(40) }, { pull_requests: [{ number: 53 }] }, { event: 'push' }, { event: 'pull_request' }]) {
     assert.equal((await evaluate({ runs: [run('ci.yml'), run('inference.yml', 2, extra)] })).state, 'pending');

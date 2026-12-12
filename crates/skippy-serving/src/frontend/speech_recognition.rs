@@ -170,7 +170,10 @@ fn response(transcription: Transcription) -> AudioTranscriptionResponse {
 #[async_trait]
 impl InferenceBackend for SpeechRecognitionBackend {
     async fn models(&self) -> InferenceResult<Vec<ModelObject>> {
-        Ok(vec![ModelObject::new(self.model_id.clone())])
+        Ok(vec![
+            ModelObject::new(self.model_id.clone())
+                .with_task(skippy_inference_api::ModelTask::Transcription),
+        ])
     }
 
     async fn audio_transcription(
@@ -875,6 +878,31 @@ mod tests {
             )
             .await;
         assert!(refused.is_err());
+    }
+
+    #[tokio::test]
+    async fn whisper_appears_in_skippy_discovery_only() {
+        let router = skippy_inference_api::router_for(Arc::new(SpeechRecognitionBackend::new(
+            "custom-alias",
+            Arc::new(FakeModel::default()),
+            1,
+        )));
+        for path in ["/skippy/v1/models", "/v1/models"] {
+            let response = router
+                .clone()
+                .oneshot(Request::get(path).body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            let bytes = to_bytes(response.into_body(), 1 << 20).await.unwrap();
+            let listing: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            if path.starts_with("/skippy") {
+                assert_eq!(listing["data"][0]["id"], "custom-alias");
+                assert_eq!(listing["data"][0]["task"], "transcription");
+            } else {
+                assert_eq!(listing["data"], serde_json::json!([]));
+            }
+        }
     }
 
     #[tokio::test]

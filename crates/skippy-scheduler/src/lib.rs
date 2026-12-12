@@ -9,11 +9,13 @@ mod capacity;
 mod config;
 mod engine;
 mod sequence;
+pub mod step_plan;
 mod telemetry;
 
 pub use cache_policy::{
-    CacheAffinity, CacheAwareCandidate, StageCacheAffinity, order_cache_aware_candidates,
-    order_cache_aware_candidates_with_anchor, select_cache_aware_candidate,
+    CacheAffinity, CacheAwareCandidate, PRIORITY_AGING_TURNS, PriorityPassovers,
+    StageCacheAffinity, order_cache_aware_candidates, order_cache_aware_candidates_with_anchor,
+    select_cache_aware_candidate,
 };
 pub use capacity::{
     CapacityDemand, CapacityPlan, ComponentCapacitySnapshot, EvictableCacheEntry,

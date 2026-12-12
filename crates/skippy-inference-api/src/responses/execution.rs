@@ -54,11 +54,12 @@ impl ResponsesSessionExecutor {
         &self,
         prepared: PreparedResponsesTurn,
         lifecycle_context: InferenceLifecycleContext,
+        class: crate::InferenceRequestClass,
     ) -> Result<ResponsesTurnEventStream, InferenceError> {
         let (turn, request, trusted_agent_session, previous_response_id) =
             prepared.into_execution_parts();
         let backend_context =
-            crate::router::request_context(&lifecycle_context, trusted_agent_session, true);
+            crate::router::request_context(&lifecycle_context, class, trusted_agent_session, true);
         let cancellation = backend_context.cancellation_token();
         let mut start_cancellation = CancelBackendStartOnDrop::new(cancellation.clone());
         let stream = call_backend_with_context(

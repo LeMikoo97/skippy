@@ -78,6 +78,13 @@ When a model fails to fit, first reduce context or concurrency, choose a smaller
 quantization, or select a smaller model. Use [pipeline parallelism](/pipeline-parallelism/)
 when the verified model must be divided across explicit workers.
 
+## ONNX on the Apple Neural Engine
+
+ONNX bundles use a separate execution path. Skippy defaults to ANE on Apple
+silicon when the ONNX Runtime Core ML provider is available, and to CPU
+otherwise. The ONNX path can fall back to CPU during inference.
+[ONNX model setup and device controls](/running-models/onnx/)
+
 ## Hardware and runtime reference
 
 | Goal | Control |
@@ -89,6 +96,7 @@ when the verified model must be divided across explicit workers.
 | Install the recommended runtime | `skippy runtime install` |
 | Install a named backend | `skippy runtime install BACKEND` |
 | Select devices | `--device` |
+| Select an ONNX device policy | `--onnx-device auto`, `--onnx-device cpu`, or `--onnx-device ane` |
 | Pin a local model to a stable GPU ID | `--gpu-id`, `[execution].gpu_id`, or `SKIPPY_SERVE_GPU_ID` |
 | Control GPU layer placement | `--n-gpu-layers` |
 | Set live KV precision | `--kv-cache-type-k`, `--kv-cache-type-v` |

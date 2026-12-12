@@ -241,7 +241,6 @@ fn drop_inactive(queue: &mut VecDeque<DirectIteration>) {
         .collect();
 }
 
-/// Align every retained request with its session's current token position.
 /// The longest session once the batch has run, which is what its deepest
 /// attention addressed. Positions cannot say: a prefill chunk leaves them
 /// empty and continues its session.
@@ -253,17 +252,21 @@ fn deepest_context(runtime: &RuntimeState, requests: &[Runnable]) -> u64 {
         .unwrap_or(0)
 }
 
+/// Align every retained request with its session's current token position,
+/// running any attached pre-execution hook first under the same runtime lock.
 fn align_requests(runtime: &mut RuntimeState, batch: Vec<DirectIteration>) -> Vec<Runnable> {
     batch
         .into_iter()
-        .filter_map(|request| {
-            let alignment =
-                request
-                    .ensure_active()
-                    .and_then(|()| match request.target_token_count {
-                        Some(target) => align_request(runtime, &request, target),
-                        None => Ok(None),
-                    });
+        .filter_map(|mut request| {
+            let alignment = request.ensure_active().and_then(|()| {
+                if let Some(before_execute) = request.before_execute.take() {
+                    before_execute(runtime)?;
+                }
+                match request.target_token_count {
+                    Some(target) => align_request(runtime, &request, target),
+                    None => Ok(None),
+                }
+            });
             match alignment {
                 Ok(alignment) => Some((request, alignment)),
                 Err(error) => {

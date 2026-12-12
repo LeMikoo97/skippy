@@ -46,8 +46,9 @@ impl IterationScheduler {
         let mut enqueue_error = None;
         for request in wave {
             let (sender, receiver) = std_mpsc::sync_channel(1);
-            let result = self.enqueue_command(SchedulerCommand::ExecuteIteration(Box::new(
-                DirectIteration {
+            let cancellation = request.cancellation.clone();
+            let result = self.enqueue_command(
+                SchedulerCommand::ExecuteIteration(Box::new(DirectIteration {
                     session_id: request.session_id.to_owned(),
                     target_token_count: Some(request.position),
                     token_ids: request.tokens.to_vec(),
@@ -59,10 +60,15 @@ impl IterationScheduler {
                     work: IterationWork::Prompt(request.prompt),
                     deadline: None,
                     cancellation: request.cancellation,
+                    before_execute: None,
                     enqueued_at: Instant::now(),
                     reply: sender.into(),
+                })),
+                WhenQueueFull::Wait {
+                    deadline: None,
+                    cancellation: cancellation.as_ref(),
                 },
-            )));
+            );
             if let Err(error) = result {
                 enqueue_error = Some(error);
                 break;

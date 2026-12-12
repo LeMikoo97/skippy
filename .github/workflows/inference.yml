@@ -57,14 +57,14 @@ jobs:
         run: |
           echo "The calling controller or schedule pre-selected qualification."
           echo "required=true" >> "$GITHUB_OUTPUT"
-      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         if: github.event_name == 'pull_request_target'
         with:
           ref: main
           persist-credentials: false
       - id: paths
         if: github.event_name == 'pull_request_target'
-        uses: actions/github-script@ed597411d8f924073f98dfc5c65a23a2325f34cd # v8.0.0
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
         with:
           script: |
             await require('./.github/scripts/inference-pr-route.cjs')({ github, context, core });
@@ -86,7 +86,7 @@ jobs:
     steps:
       # Credentialed controller source always comes from protected main.
       # Candidate source is never checked out or executed by this workflow.
-      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.event_name == 'schedule' && github.sha || 'main' }}
           persist-credentials: false
@@ -121,7 +121,7 @@ jobs:
     env:
       EVIDENCE: target/ci-evidence/inference-${{ matrix.id }}
     steps:
-      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.event_name == 'schedule' && github.sha || 'main' }}
           persist-credentials: false
@@ -145,7 +145,7 @@ jobs:
           if test -f "$EVIDENCE/jobs.json"; then
             just inference-cancel "$EVIDENCE/jobs.json"
           fi
-      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
           name: inference-${{ matrix.id }}-${{ github.run_id }}-${{ github.run_attempt }}
@@ -166,14 +166,14 @@ jobs:
       contents: read
       actions: read
     steps:
-      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.sha }}
           persist-credentials: false
       - uses: ./.github/actions/setup
         with:
           cache: 'false'
-      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         continue-on-error: true
         with:
           pattern: inference-*-${{ github.run_id }}-${{ github.run_attempt }}
@@ -207,19 +207,19 @@ jobs:
       statuses: write
     steps:
       # Protected classification code only; candidate source is never read.
-      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.event_name == 'schedule' && github.sha || 'main' }}
           persist-credentials: false
           sparse-checkout: .github/scripts
       - name: Collect leg outcomes when available
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         continue-on-error: true
         with:
           pattern: inference-*-${{ github.run_id }}-${{ github.run_attempt }}
           path: target/inference-outcomes
       - name: Publish the source-bound qualification result
-        uses: actions/github-script@ed597411d8f924073f98dfc5c65a23a2325f34cd # v8.0.0
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
         env:
           GH_TOKEN: ${{ github.token }}
           SOURCE_SHA: ${{ needs.plan.outputs.source || github.event.pull_request.head.sha || github.event.workflow_run.head_sha || github.sha }}
@@ -276,12 +276,12 @@ jobs:
       actions: read
       pull-requests: write
     steps:
-      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: main
           persist-credentials: false
       - name: Collect controller receipts when available
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         continue-on-error: true
         with:
           pattern: inference-*-${{ github.run_id }}-${{ github.run_attempt }}
