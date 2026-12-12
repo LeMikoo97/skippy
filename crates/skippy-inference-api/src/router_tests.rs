@@ -333,6 +333,7 @@ impl InferenceBackend for GuardrailRescueBackend {
                 },
                 logprobs: None,
                 finish_reason: Some(FinishReason::ToolCalls),
+                stop_sequence: None,
             }],
             usage: Usage::new(3, 2),
             timings: None,
@@ -689,6 +690,7 @@ impl InferenceBackend for FakeBackend {
                         }]
                     })),
                     finish_reason: Some(FinishReason::ToolCalls),
+                    stop_sequence: None,
                 }],
                 usage: Usage::new(3, 2),
                 timings: None,
@@ -753,6 +755,7 @@ impl InferenceBackend for FakeBackend {
                             }]
                         })),
                         finish_reason: None,
+                        stop_sequence: None,
                     }],
                     usage: None,
                     timings: None,

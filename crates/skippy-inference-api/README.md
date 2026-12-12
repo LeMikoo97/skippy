@@ -145,10 +145,13 @@ the thinking configuration for the prompt and has no output limit.
 
 The Responses endpoint can emit raw reasoning in typed reasoning items, and
 Chat Completions exposes it through the Skippy `reasoning_content` extension.
-The Messages adapter omits thinking text by default and honors explicit
-`display: "omitted"` while still allowing generation to think. Messages
-does not emit signed thinking blocks and does not support the `between_tools`
-mode. Explicit requests for summaries return an error on both Messages and
+With `thinking` type `enabled` or `adaptive`, Messages returns the model's
+reasoning as a leading `thinking` block (streamed as `thinking_delta` then
+`signature_delta`). Skippy has no verifiable signature, so `signature` is an
+empty string; echoed thinking blocks are accepted and left out of the prompt.
+Explicit `display: "omitted"`, a disabled or absent `thinking`, and the
+OpenAI-upstream wire adapter return no thinking block. Messages does not support
+the `between_tools` mode. Explicit requests for summaries return an error on both Messages and
 Responses.
 
 For Responses clients using a flat `reasoning_effort` or a legacy top-level
@@ -171,6 +174,7 @@ existing callers. Send flat `reasoning_effort` in new Chat Completions clients.
 | `POST /v1/responses/compact` | Supported subset | Produces process-local, model-bound encrypted compaction items for a later Responses request. |
 | `POST /v1/messages` | Supported | Translates Anthropic Messages requests through the shared generation backend and returns Anthropic JSON or SSE. |
 | `POST /v1/messages/count_tokens` | Supported | Uses the shared backend token counting operation. |
+| `GET /v1/models/{id}` | Supported | One model object, or 404. Both model routes use the Anthropic shape (`type`, `display_name`, `created_at`, `has_more`) when the request carries `anthropic-version`; the Anthropic list also honours `limit` (1–1000, default 20), `after_id` and `before_id`. |
 | `POST /v1/decisions` | Backend-gated | Scores text against predicate, choice, and score questions through the selected model's `system_one` operation. |
 | `POST /v1/systemone` (canonical; legacy alias `POST /systemone`) | Backend-gated | Dispatches to the backend's `system_one` operation; the default implementation reports unsupported. |
 | `POST /v1/embeddings` | Supported | String and token inputs, float or base64 vectors, usage accounting. Runtime support is model-gated. |

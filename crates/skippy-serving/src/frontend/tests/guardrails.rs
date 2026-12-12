@@ -57,6 +57,7 @@ impl InferenceBackend for StructuredGuardrailRecordingBackend {
                 },
                 logprobs: None,
                 finish_reason: Some(FinishReason::ToolCalls),
+                stop_sequence: None,
             }],
             Usage::new(1, 1),
             None,

@@ -13,6 +13,7 @@ const targets = JSON.parse(readFileSync(join(__dirname, '../../ci/targets.json')
 const rows = targets.runtimes.filter(row => row.enabled !== false && targets.enabled_hosts.includes(row.host));
 const packageJobs = rows.map(row => `package_${row.id.replaceAll('-', '_')}`);
 const prPackages = ['package_darwin_aarch64_metal', 'package_linux_aarch64_cuda13'];
+const nativePackages = ['package_windows_x86_64_cpu'];
 const windowsSmokes = ['smoke_windows_cuda', 'smoke_windows_rocm'];
 const releaseSmokes = ['release_smoke_linux_x86_64_cuda12', 'release_smoke_linux_aarch64_cuda12', 'release_smoke_linux_x86_64_cuda13'];
 
@@ -24,7 +25,7 @@ function results({ automation = true, code = true, packages = false, native = fa
   if (code) required.push('quality');
   if (full) required.push('native_contracts', 'smoke_linux_x86_64_vulkan_nvidia', 'smoke_linux_x86_64_vulkan_amd', ...packageJobs, ...windowsSmokes);
   else if (packages) required.push(...prPackages);
-  if (native) required.push('native_contracts');
+  if (native) required.push('native_contracts', ...nativePackages);
   if (release) required.push(...releaseSmokes);
   const needs = Object.fromEntries(declared.map(job => [job, { result: required.includes(job) ? 'success' : 'skipped' }]));
   needs.changes.outputs = { automation: String(automation), code: String(code), packages: String(packages), native: String(native) };
@@ -255,10 +256,10 @@ test('ARM64 owns routine CUDA device smoke and x64 retains exact release device 
   assert.match(release, /download-package: 'true'/);
 });
 
-test('targeted main validation requires device smokes and selected Graph Contracts', () => {
+test('targeted main validation requires device smokes, Graph Contracts and the Windows x64 CPU build', () => {
   const needs = results({ packages: true, native: true });
   assert.doesNotThrow(() => gate(needs));
-  for (const job of ['quality', 'native_contracts', ...prPackages]) {
+  for (const job of ['quality', 'native_contracts', ...prPackages, ...nativePackages]) {
     for (const result of ['skipped', 'failure', 'cancelled', undefined]) {
       const failed = structuredClone(needs);
       if (result === undefined) delete failed[job];
@@ -276,6 +277,18 @@ test('targeted main validation requires device smokes and selected Graph Contrac
   assert.equal(selected(needs), true);
   assert.equal(selected(results()), false);
   assert.equal(selected(results({ full: true })), true);
+  for (const job of nativePackages) {
+    const body = workflow.split(`\n  ${job}:\n`)[1].split(/\n  \w+:\n/)[0];
+    assert.match(body, /needs: \[plan, quality, changes\]/);
+    const packageSelected = new Function('needs', `return (${body.match(/^    if: (.+)$/m)[1]});`);
+    assert.equal(packageSelected(needs), true, job);
+    assert.equal(packageSelected(results({ packages: true })), false, job);
+    assert.equal(packageSelected(results()), false, job);
+    assert.equal(packageSelected(results({ full: true })), true, job);
+    const unexpected = results({ packages: true });
+    unexpected[job].result = 'success';
+    assert.throws(() => gate(unexpected), new RegExp(`${job} must be skipped`));
+  }
 });
 
 test('missing, skipped, failed and cancelled required work cannot pass full CI', () => {

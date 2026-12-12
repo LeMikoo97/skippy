@@ -305,6 +305,54 @@ fn tool_choice_tool_requires_name() {
     assert!(error.to_string().contains("tool_choice.name"));
 }
 
+fn translate_error(value: serde_json::Value) -> String {
+    messages_request_to_generation(serde_json::from_value(value).expect("parses"))
+        .expect_err("request rejected")
+        .to_string()
+}
+
+#[test]
+fn forced_tool_choice_must_target_a_declared_tool() {
+    let weather = json!([{"name": "get_weather", "input_schema": {"type": "object"}}]);
+    let without_tools = translate_error(json!({
+        "model": "m", "max_tokens": 4,
+        "messages": [{"role": "user", "content": "x"}],
+        "tool_choice": {"type": "any"}
+    }));
+    assert!(without_tools.contains("requires tools"), "{without_tools}");
+    let unknown = translate_error(json!({
+        "model": "m", "max_tokens": 4,
+        "messages": [{"role": "user", "content": "x"}],
+        "tools": weather,
+        "tool_choice": {"type": "tool", "name": "nope"}
+    }));
+    assert!(unknown.contains("does not match any tool"), "{unknown}");
+    chat_request_from(json!({
+        "model": "m", "max_tokens": 4,
+        "messages": [{"role": "user", "content": "x"}],
+        "tools": weather,
+        "tool_choice": {"type": "tool", "name": "get_weather"}
+    }));
+}
+
+#[test]
+fn temperature_above_one_is_rejected() {
+    let error = translate_error(json!({
+        "model": "m", "max_tokens": 4, "temperature": 1.5,
+        "messages": [{"role": "user", "content": "x"}]
+    }));
+    assert!(error.contains("between 0 and 1"), "{error}");
+}
+
+#[test]
+fn usage_always_reports_both_cache_counters() {
+    let value = serde_json::to_value(message_start_event("id", "m")).expect("serializes");
+    let message = &value["message"];
+    assert_eq!(message["stop_reason"], json!(null));
+    assert_eq!(message["usage"]["cache_creation_input_tokens"], json!(0));
+    assert_eq!(message["usage"]["cache_read_input_tokens"], json!(0));
+}
+
 #[test]
 fn empty_messages_rejected() {
     let result = messages_request_to_generation(
@@ -343,6 +391,7 @@ fn response_translates_to_content_blocks_and_stop_reason() {
             },
             logprobs: None,
             finish_reason: Some(FinishReason::Stop),
+            stop_sequence: None,
         }],
         Usage::new(11, 3),
         None,
@@ -385,6 +434,7 @@ fn tool_call_response_becomes_tool_use_block() {
             },
             logprobs: None,
             finish_reason: Some(FinishReason::ToolCalls),
+            stop_sequence: None,
         }],
         Usage::new(11, 3),
         None,
@@ -416,6 +466,7 @@ fn delta_chunk(content: Option<&str>, tool_calls: Option<serde_json::Value>) -> 
             },
             logprobs: None,
             finish_reason: None,
+            stop_sequence: None,
         }],
         usage: None,
         timings: None,
@@ -425,7 +476,7 @@ fn delta_chunk(content: Option<&str>, tool_calls: Option<serde_json::Value>) -> 
 
 #[test]
 fn assembler_streams_text_blocks_in_order() {
-    let mut assembler = MessagesStreamAssembler::new();
+    let mut assembler = MessagesStreamAssembler::default();
     let mut events = assembler.absorb(&delta_chunk(Some("Hel"), None));
     events.extend(assembler.absorb(&delta_chunk(Some("lo"), None)));
     assert_eq!(events.len(), 3, "block start + two deltas");
@@ -454,7 +505,7 @@ fn assembler_streams_text_blocks_in_order() {
 
 #[test]
 fn assembler_streams_tool_json_and_reports_usage() {
-    let mut assembler = MessagesStreamAssembler::new();
+    let mut assembler = MessagesStreamAssembler::default();
     let mut events = Vec::new();
     events.extend(assembler.absorb(&delta_chunk(
         None,
@@ -628,4 +679,133 @@ fn text_documents_become_text_and_bad_documents_are_rejected() {
             "{document}"
         );
     }
+}
+
+fn reasoning_chunk(thinking: &str) -> GenerationEvent {
+    let mut event = delta_chunk(None, None);
+    event.choices[0].delta.reasoning_content = Some(thinking.to_string());
+    event
+}
+
+fn event_kinds(events: &[AnthropicMessagesStreamEvent]) -> Vec<String> {
+    events
+        .iter()
+        .map(|event| {
+            let value = serde_json::to_value(event).expect("serializes");
+            let detail = value["content_block"]["type"]
+                .as_str()
+                .or(value["delta"]["type"].as_str())
+                .unwrap_or_default()
+                .to_string();
+            format!("{}:{detail}", value["type"].as_str().unwrap_or_default())
+        })
+        .collect()
+}
+
+#[test]
+fn assembler_streams_thinking_before_text_when_requested() {
+    let mut assembler = MessagesStreamAssembler::with_thinking(true);
+    let mut events = assembler.absorb(&reasoning_chunk("Let me add."));
+    events.extend(assembler.absorb(&delta_chunk(Some("391"), None)));
+    events.extend(assembler.finish(Some(FinishReason::Stop)));
+    assert_eq!(
+        event_kinds(&events),
+        [
+            "content_block_start:thinking",
+            "content_block_delta:thinking_delta",
+            "content_block_delta:signature_delta",
+            "content_block_stop:",
+            "content_block_start:text",
+            "content_block_delta:text_delta",
+            "content_block_stop:",
+            "message_delta:",
+            "message_stop:",
+        ]
+    );
+    let value = serde_json::to_value(&events[4]).expect("serializes");
+    assert_eq!(value["index"], json!(1), "text follows the thinking block");
+}
+
+#[test]
+fn assembler_reopens_text_after_reasoning_follows_text() {
+    let mut assembler = MessagesStreamAssembler::with_thinking(true);
+    let mut events = assembler.absorb(&delta_chunk(Some("before"), None));
+    events.extend(assembler.absorb(&reasoning_chunk("between")));
+    events.extend(assembler.absorb(&delta_chunk(Some("after"), None)));
+    events.extend(assembler.finish(Some(FinishReason::Stop)));
+    assert_eq!(
+        event_kinds(&events),
+        [
+            "content_block_start:text",
+            "content_block_delta:text_delta",
+            "content_block_stop:",
+            "content_block_start:thinking",
+            "content_block_delta:thinking_delta",
+            "content_block_delta:signature_delta",
+            "content_block_stop:",
+            "content_block_start:text",
+            "content_block_delta:text_delta",
+            "content_block_stop:",
+            "message_delta:",
+            "message_stop:",
+        ],
+        "text stops before reasoning and reopens with its own index"
+    );
+    let indices: Vec<u64> = events
+        .iter()
+        .filter_map(|event| {
+            let value = serde_json::to_value(event).expect("serializes");
+            match value["type"].as_str() {
+                Some("content_block_start") => Some(value["index"].as_u64().expect("index")),
+                _ => None,
+            }
+        })
+        .collect();
+    assert_eq!(indices, [0, 1, 2]);
+}
+
+#[test]
+fn assembler_drops_thinking_unless_requested() {
+    let mut assembler = MessagesStreamAssembler::default();
+    let mut events = assembler.absorb(&reasoning_chunk("hidden"));
+    events.extend(assembler.absorb(&delta_chunk(Some("391"), None)));
+    assert_eq!(
+        event_kinds(&events),
+        ["content_block_start:text", "content_block_delta:text_delta"]
+    );
+}
+
+#[test]
+fn assembler_reports_matched_stop_sequence() {
+    let mut assembler = MessagesStreamAssembler::default();
+    let mut done = delta_chunk(Some("1 2 "), None);
+    done.choices[0].finish_reason = Some(FinishReason::Stop);
+    done.choices[0].stop_sequence = Some("3".to_string());
+    assembler.absorb(&done);
+    let events = assembler.finish(None);
+    let delta = events
+        .iter()
+        .find_map(|event| match event {
+            AnthropicMessagesStreamEvent::MessageDelta { delta, .. } => Some(delta),
+            _ => None,
+        })
+        .expect("message_delta");
+    assert_eq!(delta.stop_reason, Some(STOP_REASON_STOP_SEQUENCE));
+    assert_eq!(delta.stop_sequence, Some(json!("3")));
+}
+
+#[test]
+fn response_reports_stop_sequence_and_thinking() {
+    let mut response = GenerationResponse::new("m", "1 2 ", Usage::new(3, 4));
+    response.choices[0].stop_sequence = Some("3".to_string());
+    response.choices[0].message.reasoning_content = Some("count".to_string());
+    let hidden = messages_response_from_generation(&response).expect("translates");
+    assert_eq!(hidden.stop_reason, Some(STOP_REASON_STOP_SEQUENCE));
+    assert_eq!(hidden.stop_sequence, Some(json!("3")));
+    assert_eq!(hidden.content.len(), 1, "thinking omitted by default");
+    let shown = messages_response_with_thinking(&response, true).expect("translates");
+    assert!(matches!(
+        &shown.content[0],
+        AnthropicResponseBlock::Thinking { thinking, .. } if thinking == "count"
+    ));
 }

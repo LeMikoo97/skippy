@@ -4,7 +4,7 @@ use crate::frontend::generation::{
     PreparedGenerationPrompt, PreparedTextPrompt, StageOpenAiBackend, TextGenerationCollector,
     emulation_generation_active, gen_ai_attrs,
 };
-use crate::frontend::util::{generation_stop_values, openai_backend_error};
+use crate::frontend::util::{generation_stop_values, openai_backend_error, reported_stop_count};
 use crate::telemetry::sink::MooncakeRequestRecord;
 use serde_json::{Value, json};
 use skippy_inference_api::{InferenceError, InferenceResult, generation::GenerationRequest};
@@ -113,6 +113,7 @@ impl StageOpenAiBackend {
             }
             let mut collector =
                 TextGenerationCollector::new(self.model_reader(), stop_values, on_text_chunk)?
+                    .with_reported_stops(reported_stop_count(stop))
                     .with_ignore_eos(sampling.ignore_eos);
             let cache_stats = self.generate_encoder_decoder_tokens(
                 &prompt_token_ids,
@@ -223,6 +224,7 @@ impl StageOpenAiBackend {
         let emulation_active = emulation_generation_active(hook_request.as_ref(), &prompt);
         let mut collector =
             TextGenerationCollector::new(self.model_reader(), stop_values, on_text_chunk)?
+                .with_reported_stops(reported_stop_count(stop))
                 .with_emulation_stop(emulation_active)
                 .with_ignore_eos(sampling.ignore_eos);
         // The gate's verdict, applied once for this request rather than looked

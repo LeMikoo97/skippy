@@ -164,7 +164,9 @@ are excluded.
 Main pushes keep conservative source checks with the short CI profile, including
 when the latest push changes only automation. Inference, packaging or native
 changes select the same ARM64 CUDA 13 and Metal device smokes on the exact
-merged SHA; native changes additionally select Graph Contracts. Main-only
+merged SHA; native changes additionally select Graph Contracts and the Windows
+x64 CPU archive build, so a patch that only MSVC rejects fails on the merge push
+instead of at the next nightly, release or llama.cpp upgrade. Main-only
 `packaging` and `native` filters extend the PR package route without changing PR
 admission. Main still treats qualification execution/configuration as smoke
 inputs; the narrower package route applies to PRs.

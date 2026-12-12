@@ -1,6 +1,7 @@
 //! Reject unsupported protocol semantics before routing or generation.
 use super::protocol::{
-    AnthropicContentBlock, AnthropicMessageContent, AnthropicMessagesRequest, AnthropicSystemPrompt,
+    AnthropicContentBlock, AnthropicMessageContent, AnthropicMessagesRequest,
+    AnthropicSystemPrompt, AnthropicToolChoice, AnthropicToolDefinition,
 };
 use crate::InferenceError;
 use serde_json::Value;
@@ -86,7 +87,16 @@ pub(super) fn validate_request(request: &AnthropicMessagesRequest) -> Result<(),
             }
         }
     }
+    if request
+        .temperature
+        .is_some_and(|value| !(0.0..=1.0).contains(&value))
+    {
+        return Err(InferenceError::invalid_request(
+            "temperature must be between 0 and 1",
+        ));
+    }
     if let Some(choice) = &request.tool_choice {
+        validate_tool_choice_target(choice, request.tools.as_deref())?;
         reject_fields(&choice.extra, &["disable_parallel_tool_use"], "tool_choice")?;
         if choice
             .extra
@@ -137,6 +147,32 @@ pub(super) fn validate_request(request: &AnthropicMessagesRequest) -> Result<(),
                 }
             }
         }
+    }
+    Ok(())
+}
+
+fn validate_tool_choice_target(
+    choice: &AnthropicToolChoice,
+    tools: Option<&[AnthropicToolDefinition]>,
+) -> Result<(), InferenceError> {
+    // A nameless `tool` choice is reported by translation with its own message.
+    let named = choice.kind == "tool" && choice.name.is_some();
+    if choice.kind != "any" && !named {
+        return Ok(());
+    }
+    let tools = tools.unwrap_or_default();
+    if tools.is_empty() {
+        return Err(InferenceError::invalid_request(format!(
+            "tool_choice.type `{}` requires tools",
+            choice.kind
+        )));
+    }
+    if let Some(name) = choice.name.as_deref().filter(|_| named)
+        && !tools.iter().any(|tool| tool.name == name)
+    {
+        return Err(InferenceError::invalid_request(format!(
+            "tool_choice.name `{name}` does not match any tool"
+        )));
     }
     Ok(())
 }

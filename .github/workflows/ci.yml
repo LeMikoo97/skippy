@@ -914,8 +914,8 @@ jobs:
           candidate-sha: ${{ inputs.candidate_sha }}
   package_windows_x86_64_cpu:
     name: Build and verify archive · Windows x64 CPU
-    needs: [plan, quality]
-    if: needs.plan.outputs.profile == 'full'
+    needs: [plan, quality, changes]
+    if: needs.plan.outputs.profile == 'full' || needs.changes.outputs.native == 'true'
     runs-on: windows-2022
     timeout-minutes: 240
     env:
@@ -1235,6 +1235,8 @@ jobs:
             if (release && !full) throw new Error('Release validation requires full CI');
 
             const prPackages = ['package_darwin_aarch64_metal', 'package_linux_aarch64_cuda13'];
+            const nativePackages = ['package_windows_x86_64_cpu'];
+            const native = paths.native === 'true';
             const releaseSmokes = ['release_smoke_linux_x86_64_cuda12', 'release_smoke_linux_aarch64_cuda12', 'release_smoke_linux_x86_64_cuda13'];
             const packageJobs = Object.keys(needs).filter(job => job.startsWith('package_'));
             if (selected) {
@@ -1257,10 +1259,12 @@ jobs:
             requireResult('automation', automation);
             requireResult('plan', selected);
             requireResult('quality', code);
-            requireResult('native_contracts', full || paths.native === 'true');
+            requireResult('native_contracts', full || native);
             requireResult('smoke_linux_x86_64_vulkan_nvidia', full);
             requireResult('smoke_linux_x86_64_vulkan_amd', full);
-            for (const job of prPackages) if (!packageJobs.includes(job)) throw new Error(`Missing package job ${job}`);
-            for (const job of packageJobs) requireResult(job, full || (packages && prPackages.includes(job)));
+            for (const job of [...prPackages, ...nativePackages]) if (!packageJobs.includes(job)) throw new Error(`Missing package job ${job}`);
+            for (const job of packageJobs) {
+              requireResult(job, full || (packages && prPackages.includes(job)) || (native && nativePackages.includes(job)));
+            }
             for (const job of releaseSmokes) requireResult(job, release);
             for (const job of ['smoke_windows_cuda', 'smoke_windows_rocm']) requireResult(job, full);

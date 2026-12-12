@@ -75,6 +75,7 @@ impl GenerationResponse {
                 },
                 logprobs: None,
                 finish_reason: Some(finish_reason),
+                stop_sequence: None,
             }],
             usage,
             timings: None,
@@ -126,6 +127,8 @@ pub struct GenerationChoice {
 
     pub logprobs: Option<Value>,
     pub finish_reason: Option<FinishReason>,
+    /// The caller-supplied stop sequence that ended generation, when one did.
+    pub stop_sequence: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -168,6 +171,7 @@ impl GenerationEvent {
                 },
                 logprobs: None,
                 finish_reason: None,
+                stop_sequence: None,
             }],
             usage: None,
             timings: None,
@@ -190,6 +194,7 @@ impl GenerationEvent {
                 },
                 logprobs: None,
                 finish_reason: None,
+                stop_sequence: None,
             }],
             usage: None,
             timings: None,
@@ -216,6 +221,7 @@ impl GenerationEvent {
                 },
                 logprobs: None,
                 finish_reason: Some(finish_reason),
+                stop_sequence: None,
             }],
             usage: None,
             timings: None,
@@ -254,6 +260,8 @@ pub struct GenerationEventChoice {
 
     pub logprobs: Option<Value>,
     pub finish_reason: Option<FinishReason>,
+    /// The caller-supplied stop sequence that ended generation, when one did.
+    pub stop_sequence: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

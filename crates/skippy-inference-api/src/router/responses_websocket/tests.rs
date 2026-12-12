@@ -90,6 +90,7 @@ impl InferenceBackend for SocketBackend {
                             },
                             logprobs: None,
                             finish_reason: None,
+                            stop_sequence: None,
                         }],
                         usage: None,
                         timings: None,

@@ -427,6 +427,32 @@ class PreparedReleaseContract(unittest.TestCase):
             self.release.verify(self.root)
 
 
+class DraftProvenanceContract(unittest.TestCase):
+    def setUp(self):
+        self.release = release_script()
+        self.source = "a" * 40
+        self.line = f"Skippy source: {self.source}"
+        self.notes = "\n## What's Changed\n* thing by @user in https://github.com/o/r/pull/1"
+
+    def test_exact_and_generated_note_bodies_are_admitted(self):
+        self.assertTrue(self.release.carries_source(self.line, self.source))
+        self.assertTrue(self.release.carries_source(self.line + self.notes, self.source))
+
+    def test_bodies_without_the_opening_source_line_are_rejected(self):
+        cases = (
+            f"Skippy source: {'b' * 40}",
+            self.line + " " + self.notes,
+            "preamble\n" + self.line,
+            self.line + " ",
+            self.line + "\r" + self.notes,
+            "",
+            None,
+        )
+        for body in cases:
+            with self.subTest(body=body):
+                self.assertFalse(self.release.carries_source(body, self.source))
+
+
 class ReleaseContract(unittest.TestCase):
     def run_command(self, *args, check=True):
         return subprocess.run(args, cwd=self.root, env=self.env, check=check,

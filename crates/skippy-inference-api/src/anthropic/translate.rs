@@ -30,6 +30,11 @@ pub const STOP_REASON_END_TURN: &str = "end_turn";
 pub const STOP_REASON_MAX_TOKENS: &str = "max_tokens";
 pub const STOP_REASON_TOOL_USE: &str = "tool_use";
 pub const STOP_REASON_REFUSAL: &str = "refusal";
+pub const STOP_REASON_STOP_SEQUENCE: &str = "stop_sequence";
+/// Skippy has no verifiable thinking signature. Returned thinking blocks carry
+/// this marker so clients that echo them back keep a well-formed history; the
+/// request translator drops prior thinking blocks from the prompt either way.
+pub const UNSIGNED_THINKING_SIGNATURE: &str = "";
 
 /// Translate a Messages request directly into generation input.
 pub fn messages_request_to_generation(
@@ -636,9 +641,19 @@ fn translate_tool_choice(
     }
 }
 
-/// Build the non-streaming Messages response from a generation result.
+/// Build the non-streaming Messages response from a generation result,
+/// omitting any thinking text.
 pub fn messages_response_from_generation(
     response: &GenerationResponse,
+) -> Result<AnthropicMessagesResponse, InferenceError> {
+    messages_response_with_thinking(response, false)
+}
+
+/// Build the non-streaming Messages response; `emit_thinking` returns the
+/// generation's reasoning as a leading `thinking` block.
+pub fn messages_response_with_thinking(
+    response: &GenerationResponse,
+    emit_thinking: bool,
 ) -> Result<AnthropicMessagesResponse, InferenceError> {
     let Some(choice) = response.choices.first() else {
         return Err(InferenceError::internal(
@@ -647,6 +662,15 @@ pub fn messages_response_from_generation(
     };
     let message = &choice.message;
     let mut content = Vec::new();
+    if let Some(thinking) = message.reasoning_content.as_deref()
+        && emit_thinking
+        && !thinking.is_empty()
+    {
+        content.push(AnthropicResponseBlock::Thinking {
+            thinking: thinking.to_string(),
+            signature: UNSIGNED_THINKING_SIGNATURE.to_string(),
+        });
+    }
     if let Some(text) = message.content.as_deref()
         && !text.is_empty()
     {
@@ -672,8 +696,11 @@ pub fn messages_response_from_generation(
         role: "assistant",
         model: response.model.clone(),
         content,
-        stop_reason: Some(stop_reason_from_finish(choice.finish_reason)),
-        stop_sequence: None,
+        stop_reason: Some(stop_reason(
+            choice.finish_reason,
+            choice.stop_sequence.as_deref(),
+        )),
+        stop_sequence: stop_sequence_value(choice.finish_reason, choice.stop_sequence.as_deref()),
         usage: anthropic_usage(&response.usage),
     })
 }
@@ -724,6 +751,21 @@ fn tool_use_blocks(tool_calls: &[Value]) -> Result<Vec<AnthropicResponseBlock>, 
     Ok(blocks)
 }
 
+/// Anthropic `stop_reason`, distinguishing a request stop sequence from a natural end.
+fn stop_reason(finish: Option<FinishReason>, stop_sequence: Option<&str>) -> &'static str {
+    if stop_sequence_value(finish, stop_sequence).is_some() {
+        return STOP_REASON_STOP_SEQUENCE;
+    }
+    stop_reason_from_finish(finish)
+}
+
+fn stop_sequence_value(finish: Option<FinishReason>, stop_sequence: Option<&str>) -> Option<Value> {
+    match (finish, stop_sequence) {
+        (Some(FinishReason::Stop) | None, Some(sequence)) => Some(json!(sequence)),
+        _ => None,
+    }
+}
+
 pub fn stop_reason_from_finish(finish: Option<FinishReason>) -> &'static str {
     match finish {
         Some(FinishReason::Stop) | None => STOP_REASON_END_TURN,
@@ -739,7 +781,8 @@ fn anthropic_usage(usage: &Usage) -> AnthropicUsage {
         .as_ref()
         .map(|details| details.cached_tokens.min(usage.prompt_tokens));
     AnthropicUsage {
-        cache_read_input_tokens: cached,
+        cache_creation_input_tokens: 0,
+        cache_read_input_tokens: cached.unwrap_or(0),
         input_tokens: usage.prompt_tokens.saturating_sub(cached.unwrap_or(0)),
         output_tokens: usage.completion_tokens,
     }
@@ -758,7 +801,8 @@ pub fn message_start_event(id: &str, model: &str) -> AnthropicMessagesStreamEven
             stop_reason: None,
             stop_sequence: None,
             usage: AnthropicUsage {
-                cache_read_input_tokens: None,
+                cache_creation_input_tokens: 0,
+                cache_read_input_tokens: 0,
                 input_tokens: 0,
                 output_tokens: 0,
             },
@@ -808,14 +852,15 @@ pub fn content_block_stop(index: usize) -> AnthropicMessagesStreamEvent {
     AnthropicMessagesStreamEvent::ContentBlockStop { index }
 }
 
-pub fn message_delta_event(
+fn message_delta_with_stop(
     stop_reason: Option<&'static str>,
+    stop_sequence: Option<Value>,
     usage: &Usage,
 ) -> AnthropicMessagesStreamEvent {
     AnthropicMessagesStreamEvent::MessageDelta {
         delta: AnthropicMessageDelta {
             stop_reason,
-            stop_sequence: None,
+            stop_sequence,
         },
         usage: anthropic_usage(usage),
     }
@@ -862,6 +907,10 @@ struct ToolStreamBlock {
 
 #[derive(Debug, Default)]
 pub struct MessagesStreamAssembler {
+    emit_thinking: bool,
+    thinking_block_open: bool,
+    thinking_index: usize,
+    stop_sequence: Option<String>,
     text_block_open: bool,
     text_index: usize,
     next_index: usize,
@@ -872,8 +921,54 @@ pub struct MessagesStreamAssembler {
 }
 
 impl MessagesStreamAssembler {
-    pub fn new() -> Self {
-        Self::default()
+    /// Stream generation reasoning as `thinking` blocks instead of dropping it.
+    pub fn with_thinking(emit_thinking: bool) -> Self {
+        Self {
+            emit_thinking,
+            ..Self::default()
+        }
+    }
+
+    fn absorb_thinking(&mut self, thinking: &str, events: &mut Vec<AnthropicMessagesStreamEvent>) {
+        if !self.thinking_block_open {
+            // Reasoning can follow emitted text. Close that block first so the
+            // thinking block gets its own index and later text opens a new
+            // block instead of appending to a block that already stopped.
+            if self.text_block_open {
+                events.push(content_block_stop(self.text_index));
+                self.text_block_open = false;
+            }
+            self.thinking_index = self.next_index;
+            self.next_index += 1;
+            events.push(AnthropicMessagesStreamEvent::ContentBlockStart {
+                index: self.thinking_index,
+                content_block: AnthropicResponseBlock::Thinking {
+                    thinking: String::new(),
+                    signature: String::new(),
+                },
+            });
+            self.thinking_block_open = true;
+        }
+        events.push(AnthropicMessagesStreamEvent::ContentBlockDelta {
+            index: self.thinking_index,
+            delta: AnthropicDelta::Thinking {
+                thinking: thinking.to_string(),
+            },
+        });
+    }
+
+    fn close_thinking(&mut self, events: &mut Vec<AnthropicMessagesStreamEvent>) {
+        if !self.thinking_block_open {
+            return;
+        }
+        self.thinking_block_open = false;
+        events.push(AnthropicMessagesStreamEvent::ContentBlockDelta {
+            index: self.thinking_index,
+            delta: AnthropicDelta::Signature {
+                signature: UNSIGNED_THINKING_SIGNATURE.to_string(),
+            },
+        });
+        events.push(content_block_stop(self.thinking_index));
     }
 
     pub fn fail(&mut self) {
@@ -894,12 +989,24 @@ impl MessagesStreamAssembler {
         if let Some(reason) = choice.finish_reason {
             self.finish_reason = Some(reason);
         }
+        if choice.stop_sequence.is_some() {
+            self.stop_sequence.clone_from(&choice.stop_sequence);
+        }
+        if let Some(thinking) = choice
+            .delta
+            .reasoning_content
+            .as_deref()
+            .filter(|thinking| self.emit_thinking && !thinking.is_empty())
+        {
+            self.absorb_thinking(thinking, &mut events);
+        }
         if let Some(text) = choice
             .delta
             .content
             .as_deref()
             .filter(|text| !text.is_empty())
         {
+            self.close_thinking(&mut events);
             if !self.text_block_open {
                 self.text_index = self.next_index;
                 self.next_index += 1;
@@ -918,6 +1025,7 @@ impl MessagesStreamAssembler {
 
     fn absorb_tool(&mut self, fragment: &Value, events: &mut Vec<AnthropicMessagesStreamEvent>) {
         let index = fragment.get("index").and_then(Value::as_u64).unwrap_or(0) as usize;
+        self.close_thinking(events);
         if self.text_block_open {
             events.push(content_block_stop(self.text_index));
             self.text_block_open = false;
@@ -960,6 +1068,7 @@ impl MessagesStreamAssembler {
         }
         self.finished = true;
         let mut events = Vec::new();
+        self.close_thinking(&mut events);
         if self.text_block_open {
             events.push(content_block_stop(self.text_index));
         }
@@ -971,9 +1080,11 @@ impl MessagesStreamAssembler {
             }
             events.push(content_block_stop(tool.wire_index));
         }
-        let stop_reason = stop_reason_from_finish(finish_reason.or(self.finish_reason));
-        events.push(message_delta_event(
-            Some(stop_reason),
+        let finish = finish_reason.or(self.finish_reason);
+        let stop_sequence = self.stop_sequence.as_deref();
+        events.push(message_delta_with_stop(
+            Some(stop_reason(finish, stop_sequence)),
+            stop_sequence_value(finish, stop_sequence),
             &self.last_usage.clone().unwrap_or_default(),
         ));
         events.push(AnthropicMessagesStreamEvent::MessageStop {});

@@ -929,6 +929,7 @@ mod tests {
                     },
                     logprobs: None,
                     finish_reason: Some(FinishReason::ToolCalls),
+                    stop_sequence: None,
                 }],
                 usage: Usage::new(6, 3),
                 timings: None,

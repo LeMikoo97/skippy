@@ -55,7 +55,7 @@ pub fn unauditable(receipt: &Receipt, weights: &WeightFile, runtime: &str) -> Op
         let Some(family) = BackendFamily::of(&stage.backend) else {
             return Some(format!(
                 "stage {} ran on backend {}, whose rounding no profile models: an audit \
-                 covers CPU and CUDA stages",
+                 covers CPU, CUDA and ROCm stages",
                 stage.stage_index, stage.backend
             ));
         };
@@ -89,7 +89,7 @@ pub fn unauditable(receipt: &Receipt, weights: &WeightFile, runtime: &str) -> Op
     let Some(family) = BackendFamily::of(&last_stage.backend) else {
         return Some(format!(
             "stage {} ran on backend {}, whose rounding no profile models: an audit \
-             covers CPU and CUDA stages",
+             covers CPU, CUDA and ROCm stages",
             last_stage.stage_index, last_stage.backend
         ));
     };
@@ -165,6 +165,10 @@ mod tests {
         let weights = weights(GGML_Q8_0, GGML_Q8_0);
         let bound = receipt("CUDA0", Some(RUNTIME));
         assert_eq!(unauditable(&bound, &weights, RUNTIME), None);
+        assert_eq!(
+            unauditable(&receipt("ROCm0", Some(RUNTIME)), &weights, RUNTIME),
+            None
+        );
         assert_eq!(unauditable(&receipt("CPU", None), &weights, RUNTIME), None);
     }
 
@@ -176,7 +180,7 @@ mod tests {
         // a backend without measured rounding profiles: an honest Vulkan
         // node fails audits, so its receipts are not audited, also when a
         // node built before Vulkan lost its profiles still issues them
-        for backend in ["ROCm0", "Metal", "Vulkan0", "Vulkan1"] {
+        for backend in ["Metal", "Vulkan0", "Vulkan1"] {
             let reason = unauditable(&receipt(backend, None), &covered, RUNTIME).unwrap();
             assert!(
                 reason.contains(backend) && reason.contains("no profile models"),
@@ -186,6 +190,12 @@ mod tests {
         let q4_1 = weights(GGML_Q4_1, GGML_F32);
         let reason = unauditable(&receipt("CUDA0", None), &q4_1, RUNTIME).unwrap();
         assert!(reason.contains("blk.0.attn_q.weight"), "{reason}");
+        let q2_k = weights(crate::ggml_types::GGML_Q2_K, GGML_F32);
+        let reason = unauditable(&receipt("ROCm0", None), &q2_k, RUNTIME).unwrap();
+        assert!(
+            reason.contains("q2_K weights (blk.0.attn_q.weight) on Rocm"),
+            "{reason}"
+        );
         let head = weights(GGML_Q8_0, 19);
         assert!(unauditable(&receipt("CPU", None), &head, RUNTIME).is_some());
     }

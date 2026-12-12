@@ -41,7 +41,8 @@ contract; no downstream product's workflow topology applies here.
   Keep shared Windows/build inputs conservative until platform validation replaces
   the coverage being removed. Main pushes retain conservative source
   checks. Inference, packaging and native main changes select both device
-  smokes; native changes additionally select Graph Contracts. Compare main
+  smokes; native changes additionally select Graph Contracts and the Windows
+  x64 CPU archive, so MSVC-only breaks fail on the merge push. Compare main
   changes since a verified successful ancestor main-push CI run so coalesced
   and failed pushes cannot hide untested inputs. If previous coverage cannot
   be verified, require both device smokes and Graph Contracts. The protected

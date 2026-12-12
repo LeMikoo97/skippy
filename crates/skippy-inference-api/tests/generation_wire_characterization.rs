@@ -68,6 +68,7 @@ impl ScriptedBackend {
                 },
                 logprobs: Some(json!({"content":[]})),
                 finish_reason: Some(if tools { FinishReason::ToolCalls } else { FinishReason::Stop }),
+                stop_sequence: None,
             }], Usage::new(21, 7), Some(BTreeMap::from([("decode_ms".into(), json!(12.5))])),
         ))
     }
