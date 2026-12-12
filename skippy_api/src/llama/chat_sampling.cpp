@@ -770,12 +770,18 @@ append_one_sampler_kind(LlamaSamplerPtr& chain, const llama_vocab& vocab, std::i
                         const skippy::NormalizedSamplingSpec& spec, skippy::SamplerKind kind) {
     switch (kind) {
     case skippy::SamplerKind::penalties:
+        if (spec.penalty_last_n == 0 ||
+            (spec.repeat_penalty == 1.0F && spec.frequency_penalty == 0.0F &&
+             spec.presence_penalty == 0.0F)) {
+            return {};
+        }
         return append_stage(chain,
                             LlamaSamplerPtr{llama_sampler_init_penalties(
                                 n_vocab, spec.penalty_last_n, spec.repeat_penalty,
                                 spec.frequency_penalty, spec.presence_penalty)},
                             "penalties");
     case skippy::SamplerKind::dry: {
+        if (spec.dry_multiplier == 0.0F) return {};
         // NOLINTBEGIN(skippy-no-raw-pointer): C ABI string array for llama_sampler_init_dry
         auto breakers_c = skippy::to_vector(
             spec.dry_sequence_breakers |
@@ -790,25 +796,32 @@ append_one_sampler_kind(LlamaSamplerPtr& chain, const llama_vocab& vocab, std::i
         // NOLINTEND(skippy-no-raw-pointer)
     }
     case skippy::SamplerKind::top_n_sigma:
+        if (spec.top_nsigma < 0.0F) return {};
         return append_stage(chain, LlamaSamplerPtr{llama_sampler_init_top_n_sigma(spec.top_nsigma)},
                             "top_n_sigma");
     case skippy::SamplerKind::top_k:
+        if (spec.top_k <= 0) return {};
         return append_stage(chain, LlamaSamplerPtr{llama_sampler_init_top_k(spec.top_k)}, "top_k");
     case skippy::SamplerKind::typical_p:
+        if (spec.typical_p >= 1.0F) return {};
         return append_stage(chain, LlamaSamplerPtr{llama_sampler_init_typical(spec.typical_p, 0)},
                             "typical_p");
     case skippy::SamplerKind::top_p:
+        if (spec.top_p >= 1.0F) return {};
         return append_stage(chain, LlamaSamplerPtr{llama_sampler_init_top_p(spec.top_p, 0)},
                             "top_p");
     case skippy::SamplerKind::min_p:
+        if (spec.min_p <= 0.0F) return {};
         return append_stage(chain, LlamaSamplerPtr{llama_sampler_init_min_p(spec.min_p, 0)},
                             "min_p");
     case skippy::SamplerKind::xtc:
+        if (spec.xtc_probability <= 0.0F || spec.xtc_threshold > 0.5F) return {};
         return append_stage(chain,
                             LlamaSamplerPtr{llama_sampler_init_xtc(
                                 spec.xtc_probability, spec.xtc_threshold, 0, spec.seed)},
                             "xtc");
     case skippy::SamplerKind::temperature:
+        if (spec.temperature == 1.0F && spec.dynatemp_range <= 0.0F) return {};
         return append_stage(chain,
                             LlamaSamplerPtr{llama_sampler_init_temp_ext(
                                 spec.temperature, spec.dynatemp_range, spec.dynatemp_exponent)},
@@ -917,52 +930,77 @@ struct SampledBuffers {
     const float* raw_logits = nullptr;
 };
 
-[[nodiscard]] bool populate_candidates(const llama_vocab& vocab, llama_context& ctx,
-                                       std::int32_t logits_index, const SampledBuffers& buffers,
-                                       std::vector<llama_token_data>& candidates) {
+struct PopulateResult {
+    bool populated = false;
+    bool viable = false;
+};
+
+[[nodiscard]] PopulateResult populate_candidates(const llama_vocab& vocab, llama_context& ctx,
+                                                 std::int32_t logits_index,
+                                                 const SampledBuffers& buffers,
+                                                 std::vector<llama_token_data>& candidates) {
+    constexpr float kNegInf = -std::numeric_limits<float>::infinity();
     if (buffers.backend_probs != nullptr) {
         const std::uint32_t count = llama_get_sampled_probs_count_ith(&ctx, logits_index);
         const llama_token* const ids = llama_get_sampled_candidates_ith(&ctx, logits_index);
-        if (count == 0 || ids == nullptr || buffers.backend_logits == nullptr) return false;
+        if (count == 0 || ids == nullptr || buffers.backend_logits == nullptr) return {};
         candidates.resize(count);
+        bool any_finite = false;
+        bool all_safe = true;
         std::ranges::for_each(std::views::iota(std::uint32_t{0}, count), [&](std::uint32_t i) {
+            const float logit = buffers.backend_logits[i];
+            const bool finite = std::isfinite(logit);
+            any_finite = any_finite || finite;
+            all_safe = all_safe && (finite || logit == kNegInf);
             candidates[i] = llama_token_data{
                 .id = ids[i],
-                .logit = buffers.backend_logits[i],
+                .logit = logit,
                 .p = buffers.backend_probs[i],
             };
         });
-        return true;
+        return {.populated = true, .viable = all_safe && any_finite};
     }
     if (buffers.backend_logits != nullptr) {
         const std::uint32_t count = llama_get_sampled_logits_count_ith(&ctx, logits_index);
         const llama_token* const ids = llama_get_sampled_candidates_ith(&ctx, logits_index);
-        if (count == 0 || ids == nullptr) return false;
+        if (count == 0 || ids == nullptr) return {};
         candidates.resize(count);
+        bool any_finite = false;
+        bool all_safe = true;
         std::ranges::for_each(std::views::iota(std::uint32_t{0}, count), [&](std::uint32_t i) {
+            const float logit = buffers.backend_logits[i];
+            const bool finite = std::isfinite(logit);
+            any_finite = any_finite || finite;
+            all_safe = all_safe && (finite || logit == kNegInf);
             candidates[i] = llama_token_data{
                 .id = ids[i],
-                .logit = buffers.backend_logits[i],
+                .logit = logit,
                 .p = 0.0F,
             };
         });
-        return true;
+        return {.populated = true, .viable = all_safe && any_finite};
     }
     const std::int32_t n_vocab = llama_vocab_n_tokens(&vocab);
-    if (n_vocab <= 0 || buffers.raw_logits == nullptr) return false;
+    if (n_vocab <= 0 || buffers.raw_logits == nullptr) return {};
     const auto vocab_size = skippy::narrow<std::size_t>(n_vocab);
-    if (!vocab_size) return false;
+    if (!vocab_size) return {};
     candidates.resize(*vocab_size);
     const std::span<const float> logits_span{buffers.raw_logits, *vocab_size};
+    bool any_finite = false;
+    bool all_safe = true;
     std::ranges::for_each(std::views::iota(std::int32_t{0}, n_vocab), [&](llama_token tok) {
         const auto idx = static_cast<std::size_t>(tok); // bounded by: tok in [0, n_vocab)
+        const float logit = logits_span[idx];
+        const bool finite = std::isfinite(logit);
+        any_finite = any_finite || finite;
+        all_safe = all_safe && (finite || logit == kNegInf);
         candidates[idx] = llama_token_data{
             .id = tok,
-            .logit = logits_span[idx],
+            .logit = logit,
             .p = 0.0F,
         };
     });
-    return true;
+    return {.populated = true, .viable = all_safe && any_finite};
 }
 // NOLINTEND(skippy-no-raw-pointer)
 
@@ -1012,11 +1050,11 @@ try_argmax_fast_path(const llama_vocab& vocab, const skippy::ArgmaxPlan& plan,
 
 [[nodiscard]] std::expected<void, ChatSamplerFailure>
 apply_chain_stages(llama_sampler* chain, llama_token_data_array& cur_p) {
-    if (!has_viable_candidate(cur_p)) {
+    if (cur_p.data == nullptr || cur_p.size == 0) {
         return fail(ChatSamplerError::Exhausted, "all candidate tokens were masked or non-finite");
     }
     const auto stage_count = skippy::narrow<std::size_t>(llama_sampler_chain_n(chain));
-    if (!stage_count) {
+    if (!stage_count || *stage_count == 0) {
         return fail(ChatSamplerError::SamplingFailed, "invalid sampler chain stage count");
     }
     const bool viable =
@@ -1027,8 +1065,11 @@ apply_chain_stages(llama_sampler* chain, llama_token_data_array& cur_p) {
             if (stage == nullptr || stage->iface == nullptr || stage->iface->apply == nullptr) {
                 return true;
             }
+            if (idx + 1U == *stage_count && !has_viable_candidate(cur_p)) {
+                return false;
+            }
             llama_sampler_apply(stage, &cur_p);
-            return has_viable_candidate(cur_p);
+            return cur_p.size > 0;
         });
     if (!viable) {
         return fail(ChatSamplerError::Exhausted, "all candidate tokens were masked or non-finite");
@@ -1082,9 +1123,15 @@ apply_chain_and_grammar(SamplerHandles handles, const llama_vocab& vocab, llama_
             return chosen;
         }
 
-        if (!populate_candidates(vocab, ctx, logits_index, buffers, candidates)) {
+        const PopulateResult repop =
+            populate_candidates(vocab, ctx, logits_index, buffers, candidates);
+        if (!repop.populated) {
             return fail(ChatSamplerError::Exhausted,
                         "no candidate logits available for grammar resampling");
+        }
+        if (!repop.viable) {
+            return fail(ChatSamplerError::Exhausted,
+                        "all candidate tokens were masked or non-finite");
         }
         cur_p = llama_token_data_array{
             .data = candidates.data(),
@@ -1244,7 +1291,7 @@ ChatSampler::ChatSampler(InitState&& state) noexcept
       spec_(std::move(state.spec)), argmax_plan_(std::move(state.argmax_plan)),
       prefill_tokens_(std::move(state.prefill_tokens)), argmax_eligible_(state.argmax_eligible),
       has_chat_metadata_(state.has_chat_metadata), indexed_draw_(state.indexed_draw),
-      prefill_grammar_(state.prefill_grammar) {}
+      prefill_grammar_(state.prefill_grammar), has_non_finite_bias_(state.has_non_finite_bias) {}
 
 ChatSampler::ChatSampler(ChatSampler&& other) noexcept
     : chain_(std::move(other.chain_)), grammar_(std::move(other.grammar_)),
@@ -1258,7 +1305,8 @@ ChatSampler::ChatSampler(ChatSampler&& other) noexcept
       argmax_eligible_(std::exchange(other.argmax_eligible_, false)),
       has_chat_metadata_(std::exchange(other.has_chat_metadata_, false)),
       indexed_draw_(std::exchange(other.indexed_draw_, false)),
-      prefill_grammar_(std::exchange(other.prefill_grammar_, false)) {}
+      prefill_grammar_(std::exchange(other.prefill_grammar_, false)),
+      has_non_finite_bias_(std::exchange(other.has_non_finite_bias_, false)) {}
 
 ChatSampler& ChatSampler::operator=(ChatSampler&& other) noexcept {
     if (this == &other) return *this;
@@ -1277,6 +1325,7 @@ ChatSampler& ChatSampler::operator=(ChatSampler&& other) noexcept {
     has_chat_metadata_ = std::exchange(other.has_chat_metadata_, false);
     indexed_draw_ = std::exchange(other.indexed_draw_, false);
     prefill_grammar_ = std::exchange(other.prefill_grammar_, false);
+    has_non_finite_bias_ = std::exchange(other.has_non_finite_bias_, false);
     return *this;
 }
 
@@ -1324,6 +1373,12 @@ ChatSampler::create(const llama_vocab& vocab, const ChatSamplerConfig& config) {
         append_sampling_selector_stages(chain, vocab, n_vocab, config.policy, spec, indexed_draw);
     if (!argmax_eligible) return std::unexpected(argmax_eligible.error());
 
+    const bool has_non_finite_bias =
+        std::ranges::any_of(*merged_biases, [](const skippy::LogitBias& entry) noexcept {
+            return !std::isfinite(entry.bias) &&
+                   entry.bias != -std::numeric_limits<float>::infinity();
+        });
+
     skippy::ArgmaxPlan argmax_plan;
     if (*argmax_eligible) {
         argmax_plan = skippy::ArgmaxPlan{*merged_biases, n_vocab};
@@ -1341,6 +1396,7 @@ ChatSampler::create(const llama_vocab& vocab, const ChatSamplerConfig& config) {
         .has_chat_metadata = config.chat_metadata.has_value(),
         .indexed_draw = indexed_draw,
         .prefill_grammar = constraints->prefill_grammar,
+        .has_non_finite_bias = has_non_finite_bias,
     }};
 }
 
@@ -1527,8 +1583,16 @@ std::expected<skippy::Token, ChatSamplerFailure> ChatSampler::sample_ith(const l
         }
     }
 
-    if (!populate_candidates(vocab, ctx, logits_index, buffers, candidates_)) {
+    if (has_non_finite_bias_) {
+        return fail(ChatSamplerError::Exhausted, "logit bias contains +inf or NaN");
+    }
+
+    const PopulateResult pop = populate_candidates(vocab, ctx, logits_index, buffers, candidates_);
+    if (!pop.populated) {
         return fail(ChatSamplerError::Exhausted, "no candidate logits available for sampling");
+    }
+    if (!pop.viable) {
+        return fail(ChatSamplerError::Exhausted, "all candidate tokens were masked or non-finite");
     }
 
     set_indexed_draw_index(draw_index);

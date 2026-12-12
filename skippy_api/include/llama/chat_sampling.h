@@ -246,6 +246,7 @@ private:
         bool has_chat_metadata = false;
         bool indexed_draw = false;
         bool prefill_grammar = false;
+        bool has_non_finite_bias = false;
     };
 
     explicit ChatSampler(InitState&& state) noexcept;
@@ -270,6 +271,7 @@ private:
     bool has_chat_metadata_ = false;
     bool indexed_draw_ = false;
     bool prefill_grammar_ = false;
+    bool has_non_finite_bias_ = false;
 };
 
 static_assert(!std::is_default_constructible_v<ChatSampler>);
