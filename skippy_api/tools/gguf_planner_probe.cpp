@@ -24,11 +24,13 @@
 #include <fstream>
 #include <functional>
 #include <iostream>
+#include <ranges>
 #include <string>
 #include <vector>
 
 #include "llama/model_inventory.h"
 #include "probe_arguments.h"
+#include "skippy/narrow.h"
 
 namespace {
 
@@ -43,8 +45,8 @@ template <typename F> double milliseconds(F&& work) {
 
 double microseconds(std::size_t iterations, const std::function<void()>& work) {
     const auto start = std::chrono::steady_clock::now();
-    for (std::size_t index = 0; index < iterations; ++index)
-        work();
+    std::ranges::for_each(std::views::iota(std::size_t{0}, iterations),
+                          [&](const std::size_t) { work(); });
     const auto stop = std::chrono::steady_clock::now();
     return std::chrono::duration<double, std::micro>(stop - start).count() /
            static_cast<double>(iterations);
@@ -98,7 +100,12 @@ int main(
         skippy::PackageTensor tensor;
         tensor.id = skippy::TensorId{info.name};
         tensor.native_name = info.name;
-        tensor.ggml_type = static_cast<std::int32_t>(info.type);
+        const auto ggml_type = skippy::narrow<std::int32_t>(info.type);
+        if (!ggml_type) {
+            std::cerr << "gguf: tensor ggml_type overflows int32_t: " << info.name << "\n";
+            return 2;
+        }
+        tensor.ggml_type = *ggml_type;
         tensor.dimension_count = info.dimension_count;
         tensor.dimensions = info.dimensions;
         tensor.data_offset = info.offset;
@@ -221,7 +228,7 @@ int main(
     // inventory, identity and realize; the second is a cache hit.
     {
         const auto start = std::chrono::steady_clock::now();
-        static skippy::llama::LlamaBackend probe_backend;
+        skippy::llama::LlamaBackend probe_backend;
         auto first_lease = probe_backend.plan_model_stages(
             path, std::array<skippy::LayerRange, 1>{
                       skippy::LayerRange{.start = 0, .end = static_cast<std::int32_t>(layers)},

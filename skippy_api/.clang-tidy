@@ -52,9 +52,10 @@ Checks: >
   -performance-enum-size,
   -readability-convert-member-functions-to-static
 HeaderFilterRegex: '.*/skippy_api/(include|src)/.*'
-WarningsAsErrors: '*,-skippy-explicit-narrowing,-skippy-no-raw-loops,-skippy-single-call-site,-skippy-no-process-wide-state,-skippy-const-native-mutation,-skippy-no-raw-pointer,-skippy-no-failure-optional'
+WarningsAsErrors: '*'
 
 CheckOptions:
   bugprone-easily-swappable-parameters.MinimumLength: 2
   readability-redundant-member-init.IgnoreBaseInCopyConstructors: true
-  skippy-no-process-wide-state.AllowedInFunctions: 'skippy::detail::next_generation'
+  # `memoised_file_result` caches immutable content-addressed file metadata/digests by file stamp.
+  skippy-no-process-wide-state.AllowedInFunctions: 'skippy::detail::next_generation;skippy::probe::memoised_file_result'

@@ -15,6 +15,7 @@ namespace skippy::llama {
 namespace {
 
 /// Says nothing: a device query is silent, as the staged runtime's was.
+// NOLINTNEXTLINE(skippy-no-raw-pointer): llama_log_set requires ggml_log_callback C ABI signature
 void silent_log_callback(enum ggml_log_level /*level*/, const char* /*text*/, void* /*user_data*/) {
 }
 

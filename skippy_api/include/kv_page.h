@@ -156,8 +156,7 @@ public:
     [[nodiscard]] constexpr std::int32_t end() const noexcept { return bounds_.end; }
     [[nodiscard]] constexpr bool empty() const noexcept { return bounds_.start == bounds_.end; }
     [[nodiscard]] constexpr std::uint32_t count() const noexcept {
-        // bounded by: make() enforces 0 <= bounds_.start <= bounds_.end <= INT32_MAX
-        return static_cast<std::uint32_t>(bounds_.end - bounds_.start);
+        return skippy::narrow<std::uint32_t>(bounds_.end - bounds_.start).value_or(0U);
     }
 
     friend constexpr bool operator==(KvLayerRange, KvLayerRange) = default;

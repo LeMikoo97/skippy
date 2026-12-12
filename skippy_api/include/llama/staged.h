@@ -118,16 +118,20 @@ public:
     ChatTemplates& operator=(const ChatTemplates&) = delete;
     ~ChatTemplates() noexcept = default;
 
-    // NOLINTNEXTLINE(skippy-no-raw-pointer): borrowed llama_model at creation boundary
     [[nodiscard]] static std::expected<ChatTemplates, StagedFailure>
-    create(const llama_model* model) noexcept;
+    create(const llama_model*
+               model // NOLINT(skippy-no-raw-pointer): borrowed llama_model at creation boundary
+           ) noexcept;
 
-    // NOLINTNEXTLINE(skippy-no-raw-pointer): borrowed llama_model when applying template overrides
+    [[nodiscard]] std::expected<ChatTemplateJsonOutput, StagedFailure> apply(
+        const llama_model*
+            model, // NOLINT(skippy-no-raw-pointer): borrowed llama_model when applying template overrides
+        const ChatTemplateJsonRequest& request) & noexcept;
     [[nodiscard]] std::expected<ChatTemplateJsonOutput, StagedFailure>
-    apply(const llama_model* model, const ChatTemplateJsonRequest& request) const& noexcept;
-    [[nodiscard]] std::expected<ChatTemplateJsonOutput, StagedFailure>
-    apply(const llama_model*, const ChatTemplateJsonRequest&) const&& SKIPPY_DELETE(
-        "a temporary ChatTemplates cannot apply templates");
+        apply(const llama_model* /*unused*/
+              , // NOLINT(skippy-no-raw-pointer): deleted rvalue overload matching apply() signature
+              const ChatTemplateJsonRequest&) &&
+        SKIPPY_DELETE("a temporary ChatTemplates cannot apply templates");
 
     // NOLINTNEXTLINE(bugprone-easily-swappable-parameters): distinct chat payload fields (generated_text, metadata_json)
     [[nodiscard]] static std::expected<std::string, StagedFailure>
@@ -298,14 +302,15 @@ private:
     [[nodiscard]] static std::expected<StagedModel, StagedFailure> finish_open(
         std::unique_ptr<struct llama_model, StagedLlamaModelDeleter> model,
         const StagedOpenConfig& config, std::optional<LayerRange> host_placement,
-        void* event_scope_opaque =
-            nullptr); // NOLINT(skippy-no-raw-pointer): internal opaque StagedOpenEventScope* during open
+        // NOLINTNEXTLINE(skippy-no-raw-pointer): internal opaque StagedOpenEventScope* during open
+        void* event_scope_opaque = nullptr);
 
     std::unique_ptr<struct llama_model, StagedLlamaModelDeleter> model_;
     std::unique_ptr<struct llama_context, StagedLlamaContextDeleter> ctx_;
     std::unique_ptr<struct llama_model, StagedLlamaModelDeleter> mtp_model_;
     std::unique_ptr<struct llama_context, StagedLlamaContextDeleter> mtp_ctx_;
-    ChatTemplates chat_templates_;
+    // Synchronised internally via libllama's handle mutex across shared model reads.
+    mutable ChatTemplates chat_templates_;
     // Shared with StagedSession (via weak_ptr) so moving StagedModel keeps the
     // atomic lane pool address stable for in-flight sessions.
     std::shared_ptr<StagedLanePool> lanes_;

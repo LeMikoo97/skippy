@@ -165,7 +165,7 @@ public:
 
     // RerankSession
     [[nodiscard]] RerankPromptFormat rerank_prompt_format() const noexcept {
-        return rerank_prompt_ != nullptr ? rerank_prompt_->view() : RerankPromptFormat{};
+        return rerank_prompt_;
     }
     // Returned span borrows session scratch until the next tokenize().
     [[nodiscard]] std::expected<std::span<const Token>, WorkloadFailure>
@@ -195,7 +195,7 @@ private:
     LlamaModel& model_;
     const llama_vocab& vocab_;
     WorkloadInfo workload_;
-    const RerankPromptSource* rerank_prompt_;
+    RerankPromptFormat rerank_prompt_;
     std::optional<Token> decoder_start_;
     std::uint32_t batch_limit_;
     EmbeddingBatchPtr batch_;

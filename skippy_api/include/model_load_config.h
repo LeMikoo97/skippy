@@ -425,8 +425,9 @@ resolve_fallback_thread_count(std::uint32_t hardware_concurrency) noexcept {
     if (hardware_concurrency == 0U) return 4;
     const std::uint32_t selected =
         hardware_concurrency <= 4U ? hardware_concurrency : hardware_concurrency / 2U;
-    return static_cast<std::int32_t>(
-        selected); // bounded by: selected <= UINT32_MAX / 2 == INT32_MAX
+    const auto count =
+        static_cast<std::int32_t>(selected); // bounded by: selected <= UINT32_MAX / 2 == INT32_MAX
+    return count;
 }
 
 /// Host physical CPU core count (performance cores on Apple Silicon), falling

@@ -1,6 +1,7 @@
 #include "llama/workloads.h"
 
 #include "llama/batch_limit.h"
+#include "llama/classifier_head.h"
 #include "llama/decode_checked.h"
 #include "llama/quiesced_context.h"
 #include "normalize.h"
@@ -128,7 +129,7 @@ validate_batch_tokens(const llama_context* ctx, std::span<const Token> token_ids
         return fail(BorrowedWorkloadErrorCode::InvalidArgument, "at least one token is required");
     }
     const auto count = skippy::narrow<std::int32_t>(token_ids.size());
-    if (!count || token_ids.size() > std::size_t{llama_n_batch(ctx)}) {
+    if (!count || token_ids.size() > std::size_t{BatchLimit{*ctx}.batch()}) {
         return fail(BorrowedWorkloadErrorCode::InvalidArgument,
                     "token count exceeds the model batch capacity");
     }
@@ -274,10 +275,10 @@ borrowed_model_workload_info(const llama_model* model, const llama_context* ctx)
     const std::int32_t raw_embd_out = llama_model_n_embd_out(model);
     const std::size_t embedding_dimensions =
         raw_embd_out > 0 ? skippy::narrow<std::size_t>(raw_embd_out).value_or(0) : 0;
+    const auto classifier_head = ClassifierHead::detect(
+        *model, llama_model_has_classifier_head(model) || pooling == LLAMA_POOLING_TYPE_RANK);
     const std::size_t classifier_outputs =
-        (llama_model_has_classifier_head(model) || pooling == LLAMA_POOLING_TYPE_RANK)
-            ? std::size_t{llama_model_n_cls_out(model)}
-            : 0;
+        classifier_head ? std::size_t{classifier_head->outputs()} : 0;
 
     const auto native_pooling = to_native_pooling(pooling);
     if (!native_pooling.has_value()) {
@@ -320,7 +321,8 @@ borrowed_session_embed(const llama_model* model, llama_context* ctx, llama_seq_i
     const auto embedding = decode_embedding_batch(ctx, seq_id, token_ids);
     if (!embedding) return std::unexpected(embedding.error());
 
-    skippy::detail::normalize_embedding(*embedding, output.data(), *dimensions);
+    skippy::detail::normalize_embedding(std::span<const float>{*embedding, *dimensions},
+                                        output.first(*dimensions));
     return *dimensions;
 }
 

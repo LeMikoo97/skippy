@@ -1455,20 +1455,18 @@ execute_single_step_impl(const SingleStepExecutionContext& target,
     }
 
     std::optional<llama_activation_frame_desc> native_input_desc;
-    const void* native_input_payload = nullptr;
+    std::span<const std::byte> native_input_payload;
     if (request.activation_input.has_value() && request.activation_input->input_desc.has_value()) {
         auto converted =
             to_native_activation_frame_desc(request.activation_input->input_desc->get());
         if (!converted.has_value()) return std::unexpected(std::move(converted).error());
         native_input_desc.emplace(*converted);
-        native_input_payload = request.activation_input->input_payload.empty()
-                                   ? nullptr
-                                   : request.activation_input->input_payload.data();
+        native_input_payload = std::as_bytes(request.activation_input->input_payload);
     }
 
     const StageDecodeInputs decode_inputs{
         .input_frame = native_input_desc.has_value() ? &(*native_input_desc) : nullptr,
-        .input_payload = native_input_payload,
+        .input_payload = native_input_payload.empty() ? nullptr : native_input_payload.data(),
         .mtp_tokens = {},
         .mtp_embeddings = {},
         .glm_dsa_phase_hint = glm_dsa_phase_hint_for(request.kind),
@@ -1529,7 +1527,12 @@ build_merged_batch_frontier(const BatchExecutionTarget& target,
         out.desc.layer_end = target.role.stage_range.end;
         out.desc.token_count = *total_tokens_u32;
         out.desc.sequence_count = *seq_count_u32;
-        out.desc.part_count = static_cast<std::uint32_t>(plan.frontier_parts().size());
+        const auto part_count_u32 = skippy::narrow<std::uint32_t>(plan.frontier_parts().size());
+        if (!part_count_u32.has_value()) {
+            return fail_with(NativeExecutionError::FrameValidationFailed,
+                             "merged batch frontier part count overflows uint32_t");
+        }
+        out.desc.part_count = *part_count_u32;
         if (target.input_boundary.has_value()) {
             const auto frontier_id = target.input_boundary->get().frontier_identity();
             std::ranges::copy(frontier_id.as_bytes(), out.desc.frontier_identity);
@@ -1633,6 +1636,7 @@ export_batch_iteration_frames(const BatchExecutionTarget& target,
         (void)std::ranges::find_if(
             std::views::iota(std::size_t{0}, export_count), [&](std::size_t idx) {
                 llama_activation_part_desc native_part{};
+                // NOLINTNEXTLINE(skippy-no-raw-pointer): llama_context_activation_export_at C ABI out-pointer
                 const ggml_tensor* src_tensor = nullptr;
                 if (!llama_context_activation_export_at(target.ctx, idx, &native_part,
                                                         &src_tensor) ||
@@ -2194,6 +2198,11 @@ append_external_mtp_part(const ExternalMtpPartSpec& spec,
                          "activation export frame payload overflows size_t");
     }
 
+    const auto embd_u64 = skippy::narrow<std::uint64_t>(spec.n_embd);
+    if (!embd_u64.has_value()) {
+        return fail_with(NativeExecutionError::ExportCopyFailed,
+                         "external MTP embedding width is negative");
+    }
     std::ranges::copy(skippy::kMtpInputEmbeddingIdentityBytes, mtp_part.identity);
     mtp_part.ggml_type = static_cast<std::uint32_t>(GGML_TYPE_F32);
     mtp_part.rank = 2U;
@@ -2205,7 +2214,7 @@ append_external_mtp_part(const ExternalMtpPartSpec& spec,
     mtp_part.dimensions[2] = 1;
     mtp_part.dimensions[3] = 1;
     mtp_part.byte_strides[0] = sizeof(float);
-    mtp_part.byte_strides[1] = static_cast<std::uint64_t>(spec.n_embd) * sizeof(float);
+    mtp_part.byte_strides[1] = *embd_u64 * sizeof(float);
     mtp_part.byte_strides[2] = 0U;
     mtp_part.byte_strides[3] = 0U;
     mtp_part.payload_offset = static_cast<std::uint64_t>(spec.total_bytes);
@@ -2217,16 +2226,28 @@ append_external_mtp_part(const ExternalMtpPartSpec& spec,
     };
 }
 
-[[nodiscard]] bool take_valid_inkling_external_mtp(llama_context* ctx, std::uint32_t token_count,
-                                                   const float*& out_data, std::size_t& out_floats,
-                                                   std::int32_t& out_n_embd) noexcept {
+struct ExternalMtpTakeResult {
+    std::span<const float> data;
+    std::int32_t n_embd = 0;
+};
+
+[[nodiscard]] std::optional<ExternalMtpTakeResult>
+take_valid_inkling_external_mtp(llama_context* ctx, std::uint32_t token_count) noexcept {
     const llama_model* const model = llama_get_model(ctx);
-    out_n_embd = model != nullptr ? llama_model_n_embd(model) : 0;
-    return model != nullptr && model_is_inkling(model) &&
-           llama_context_take_external_mtp_embeddings(ctx, &out_data, &out_floats) &&
-           out_data != nullptr && out_floats > 0U && token_count > 0U && out_n_embd > 0 &&
-           out_floats ==
-               static_cast<std::size_t>(out_n_embd) * static_cast<std::size_t>(token_count);
+    const std::int32_t out_n_embd = model != nullptr ? llama_model_n_embd(model) : 0;
+    const auto embd_size = skippy::narrow<std::size_t>(out_n_embd);
+    const float* out_data = nullptr;
+    std::size_t out_floats = 0U;
+    if (model == nullptr || !model_is_inkling(model) ||
+        !llama_context_take_external_mtp_embeddings(ctx, &out_data, &out_floats) ||
+        out_data == nullptr || out_floats == 0U || token_count == 0U || !embd_size.has_value() ||
+        out_floats != *embd_size * std::size_t{token_count}) {
+        return std::nullopt;
+    }
+    return ExternalMtpTakeResult{
+        .data = std::span<const float>{out_data, out_floats},
+        .n_embd = out_n_embd,
+    };
 }
 
 [[nodiscard]] std::expected<std::size_t, NativeExecutionFailure> collect_context_activation_exports(
@@ -2285,13 +2306,9 @@ read_context_activation_frame_impl(llama_context* ctx, const ActivationFrameRead
         std::ranges::copy(spec.frontier_identity.as_bytes(), out_desc.frontier_identity);
 
         const std::size_t export_count = llama_context_activation_export_count(ctx);
-        const float* ext_mtp_data = nullptr;
-        std::size_t ext_mtp_floats = 0;
-        std::int32_t n_embd = 0;
-        const bool want_ext_mtp = take_valid_inkling_external_mtp(
-            ctx, spec.token_count, ext_mtp_data, ext_mtp_floats, n_embd);
+        const auto ext_mtp = take_valid_inkling_external_mtp(ctx, spec.token_count);
 
-        const std::size_t total_parts = export_count + (want_ext_mtp ? 1U : 0U);
+        const std::size_t total_parts = export_count + (ext_mtp.has_value() ? 1U : 0U);
         if (total_parts == 0U) {
             reserve_bytes(std::size_t{0});
             return {};
@@ -2313,12 +2330,12 @@ read_context_activation_frame_impl(llama_context* ctx, const ActivationFrameRead
 
         std::size_t ext_mtp_offset = 0U;
         std::size_t ext_mtp_bytes = 0U;
-        if (want_ext_mtp) {
+        if (ext_mtp.has_value()) {
             const auto part_res = append_external_mtp_part(
                 ExternalMtpPartSpec{
-                    .n_embd = n_embd,
+                    .n_embd = ext_mtp->n_embd,
                     .token_count = spec.token_count,
-                    .ext_mtp_floats = ext_mtp_floats,
+                    .ext_mtp_floats = ext_mtp->data.size(),
                     .total_bytes = total_bytes,
                 },
                 out_desc.parts[export_count]);
@@ -2370,9 +2387,9 @@ read_context_activation_frame_impl(llama_context* ctx, const ActivationFrameRead
                 return false;
             });
         if (!copy_ok.has_value()) return copy_ok;
-        if (want_ext_mtp && ext_mtp_bytes > 0U) {
-            std::memcpy(dst_span.subspan(ext_mtp_offset, ext_mtp_bytes).data(), ext_mtp_data,
-                        ext_mtp_bytes);
+        if (ext_mtp.has_value() && ext_mtp_bytes > 0U) {
+            std::memcpy(dst_span.subspan(ext_mtp_offset, ext_mtp_bytes).data(),
+                        ext_mtp->data.data(), ext_mtp_bytes);
         }
         return {};
     } catch (const std::bad_alloc&) {

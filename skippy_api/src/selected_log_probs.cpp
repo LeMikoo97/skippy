@@ -4,6 +4,7 @@
 #include <array>
 #include <cmath>
 #include <limits>
+#include <optional>
 
 namespace skippy::detail {
 
@@ -52,16 +53,22 @@ bool selected_log_probabilities(std::span<const float> logits, std::span<const T
         sum += std::exp(static_cast<double>(logit) - maximum);
     }
     const double normalizer = std::log(sum);
-    std::array<float, max_selected_tokens> scores;
-    for (std::size_t index = 0; index < selected.size(); ++index) {
-        const auto token = static_cast<std::int32_t>(selected[index]);
-        if (token < 0 || static_cast<std::size_t>(token) >= logits.size()) return false;
+    std::array<float, max_selected_tokens> scores{};
+    const auto out_scores = std::span{scores}.first(selected.size());
+    bool ok = true;
+    std::ranges::transform(selected, out_scores.begin(), [&](const Token selected_token) noexcept {
+        const auto token = static_cast<std::int32_t>(selected_token);
+        if (token < 0 || static_cast<std::size_t>(token) >= logits.size()) {
+            ok = false;
+            return 0.0F;
+        }
         const double value = (static_cast<double>(logits[token]) - maximum) - normalizer;
-        scores[index] = static_cast<float>(value);
-        if (!std::isfinite(scores[index])) return false;
-    }
-    for (std::size_t index = 0; index < selected.size(); ++index)
-        output[index] = scores[index];
+        const auto score = static_cast<float>(value);
+        if (!std::isfinite(score)) ok = false;
+        return score;
+    });
+    if (!ok) return false;
+    std::ranges::copy(out_scores, output.begin());
     return true;
 }
 

@@ -23,17 +23,21 @@
 #include "llama/staged.h"
 #include "llama/vocab.h"
 #include "probe_arguments.h"
+#include "skippy/narrow.h"
 #include "stage_load.h"
 
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <functional>
 #include <iostream>
 #include <iterator>
 #include <numeric>
 #include <optional>
 #include <ranges>
+#include <span>
 #include <string>
 #include <utility>
 #include <vector>
@@ -101,7 +105,7 @@ bool open_stage(skippy::llama::StagePlanner& planner, const std::string& path,
 /// Prefills one stage, growing the output buffer when the runtime asks.
 std::size_t boundary_bytes(const llama_activation_boundary_desc& boundary) {
     std::size_t total = 0;
-    for (std::uint32_t index = 0; index < boundary.part_count; ++index) {
+    for (const std::uint32_t index : std::views::iota(std::uint32_t{0}, boundary.part_count)) {
         total = std::max<std::size_t>(total, boundary.parts[index].payload_offset +
                                                  boundary.parts[index].payload_bytes);
     }
@@ -109,7 +113,8 @@ std::size_t boundary_bytes(const llama_activation_boundary_desc& boundary) {
 }
 
 bool run_stage(Stage& stage, const std::vector<llama_token>& tokens,
-               const llama_activation_frame_desc* input_desc, const std::uint8_t* input) {
+               std::optional<std::reference_wrapper<const llama_activation_frame_desc>> input_desc,
+               std::span<const std::uint8_t> input) {
     if (!stage.model.has_value() || !stage.session.has_value()) {
         std::cerr << "prefill [" << stage.range.start << "," << stage.range.end
                   << "): stage is not open\n";
@@ -120,8 +125,10 @@ bool run_stage(Stage& stage, const std::vector<llama_token>& tokens,
     std::cout << "  boundary: parts=" << (boundary ? boundary->part_count : 0U)
               << " bytes=" << needed << "\n";
 
+    // NOLINTBEGIN(skippy-no-raw-pointer): borrowed non-owning llama.cpp handles in probe
     llama_context* const ctx = stage.session->llama_context();
     const llama_model* const model = stage.model->llama_model();
+    // NOLINTEND(skippy-no-raw-pointer)
     const std::int32_t seq_id = stage.session->sequence_id();
     const std::int32_t n_past = stage.session->position();
     const auto pos_dims = skippy::llama::PosPerEmbedding::from_model(model);
@@ -151,15 +158,16 @@ bool run_stage(Stage& stage, const std::vector<llama_token>& tokens,
         return false;
     }
 
-    if (const auto decoded = skippy::llama::decode_stage_checked(ctx, scratch.native_batch(),
-                                                                 skippy::llama::StageDecodeInputs{
-                                                                     .input_frame = input_desc,
-                                                                     .input_payload = input,
-                                                                     .mtp_tokens = {},
-                                                                     .mtp_embeddings = {},
-                                                                     .glm_dsa_phase_hint = 1,
-                                                                 },
-                                                                 tokens.size());
+    if (const auto decoded = skippy::llama::decode_stage_checked(
+            ctx, scratch.native_batch(),
+            skippy::llama::StageDecodeInputs{
+                .input_frame = input_desc ? &input_desc->get() : nullptr,
+                .input_payload = input.empty() ? nullptr : input.data(),
+                .mtp_tokens = {},
+                .mtp_embeddings = {},
+                .glm_dsa_phase_hint = 1,
+            },
+            tokens.size());
         !decoded.has_value()) {
         std::cerr << "prefill [" << stage.range.start << "," << stage.range.end
                   << "): " << decoded.error().message << "\n";
@@ -167,9 +175,14 @@ bool run_stage(Stage& stage, const std::vector<llama_token>& tokens,
     }
     llama_synchronize(ctx);
 
-    if (const auto pos_res =
-            stage.session->set_position(n_past + static_cast<std::int32_t>(tokens.size()));
-        !pos_res) {
+    const auto token_i32 = skippy::narrow<std::int32_t>(tokens.size());
+    const auto token_u32 = skippy::narrow<std::uint32_t>(tokens.size());
+    if (!token_i32 || !token_u32) {
+        std::cerr << "prefill [" << stage.range.start << "," << stage.range.end
+                  << "): token count overflows native bounds\n";
+        return false;
+    }
+    if (const auto pos_res = stage.session->set_position(n_past + *token_i32); !pos_res) {
         std::cerr << "prefill [" << stage.range.start << "," << stage.range.end
                   << "): " << pos_res.error().message << "\n";
         return false;
@@ -183,16 +196,16 @@ bool run_stage(Stage& stage, const std::vector<llama_token>& tokens,
         }
     }
     std::vector<std::byte> payload;
-    const auto exported = skippy::llama::read_context_activation_frame(
-        ctx,
-        skippy::llama::ActivationFrameReadoutSpec{
-            .producer_stage_index = -1,
-            .layer_range = stage.range,
-            .token_count = static_cast<std::uint32_t>(tokens.size()),
-            .sequence_count = 1U,
-            .frontier_identity = frontier_id,
-        },
-        stage.output_desc, payload);
+    const auto exported =
+        skippy::llama::read_context_activation_frame(ctx,
+                                                     skippy::llama::ActivationFrameReadoutSpec{
+                                                         .producer_stage_index = -1,
+                                                         .layer_range = stage.range,
+                                                         .token_count = *token_u32,
+                                                         .sequence_count = 1U,
+                                                         .frontier_identity = frontier_id,
+                                                     },
+                                                     stage.output_desc, payload);
     if (!exported.has_value()) {
         std::cerr << "prefill [" << stage.range.start << "," << stage.range.end
                   << "): " << exported.error().message << "\n";
@@ -212,13 +225,16 @@ std::string compare(const std::vector<std::uint8_t>& left, const std::vector<std
         return "size " + std::to_string(left.size()) + " != " + std::to_string(right.size());
     }
     if (left.empty()) return "both payloads are empty";
-    auto* lhs = reinterpret_cast<float*>(const_cast<std::uint8_t*>(left.data()));
-    auto* rhs = reinterpret_cast<float*>(const_cast<std::uint8_t*>(right.data()));
     const std::size_t count = left.size() / sizeof(float);
     double worst = 0.0;
-    for (std::size_t index = 0; index < count; ++index) {
-        worst = std::max(
-            worst, std::abs(static_cast<double>(lhs[index]) - static_cast<double>(rhs[index])));
+    for (const std::size_t index : std::views::iota(std::size_t{0}, count)) {
+        float l = 0.0F;
+        float r = 0.0F;
+        std::memcpy(&l, std::span<const std::uint8_t>{left}.subspan(index * sizeof(float)).data(),
+                    sizeof(float));
+        std::memcpy(&r, std::span<const std::uint8_t>{right}.subspan(index * sizeof(float)).data(),
+                    sizeof(float));
+        worst = std::max(worst, std::abs(static_cast<double>(l) - static_cast<double>(r)));
     }
     return "max abs difference " + std::to_string(worst) + " over " + std::to_string(count) +
            " floats";
@@ -237,7 +253,7 @@ std::expected<void, std::string> verify_boundary(skippy::llama::StagePlanner& pl
                     reference)) {
         return std::unexpected("could not open the independent boundary prefix");
     }
-    if (!run_stage(reference, context, nullptr, nullptr)) {
+    if (!run_stage(reference, context, std::nullopt, {})) {
         return std::unexpected("could not prefill the independent boundary prefix");
     }
     if (reference.output.empty()) {
@@ -272,21 +288,54 @@ tokenize(const skippy::llama::StagedModel& model, const std::string& text) {
 ///
 /// A non-first slice needs the upstream activation on every call, prefill or
 /// decode, because the runtime keeps no incoming frame between calls.
-std::expected<llama_token, std::string> predict_chain(std::vector<Stage>& stages, llama_token next,
-                                                      std::vector<std::uint8_t>* terminal_frame) {
-    const llama_activation_frame_desc* input_desc = nullptr;
-    const void* input = nullptr;
+std::expected<void, std::string> read_step_export(Stage& stage, llama_context& ctx,
+                                                  std::size_t stage_idx,
+                                                  std::vector<std::uint8_t>& carried) {
+    if (!stage.model.has_value()) {
+        return std::unexpected("stage model is not open during decode");
+    }
+    skippy::ActivationIdentity frontier_id = skippy::ActivationIdentity::zero();
+    if (const auto boundary = stage.model->output_activation_boundary(); boundary.has_value()) {
+        if (const auto parsed = skippy::ActivationIdentity::from_bytes(boundary->frontier_identity);
+            parsed.has_value()) {
+            frontier_id = *parsed;
+        }
+    }
+    std::vector<std::byte> payload;
+    const auto stage_i32 = skippy::narrow<std::int32_t>(stage_idx).value_or(-1);
+    const auto exported =
+        skippy::llama::read_context_activation_frame(&ctx,
+                                                     skippy::llama::ActivationFrameReadoutSpec{
+                                                         .producer_stage_index = stage_i32,
+                                                         .layer_range = stage.range,
+                                                         .token_count = 1U,
+                                                         .sequence_count = 1U,
+                                                         .frontier_identity = frontier_id,
+                                                     },
+                                                     stage.output_desc, payload);
+    if (!exported.has_value()) return std::unexpected(exported.error().message);
+    carried.resize(payload.size());
+    if (!payload.empty()) std::memcpy(carried.data(), payload.data(), payload.size());
+    return {};
+}
+
+std::expected<llama_token, std::string>
+predict_chain(std::vector<Stage>& stages, llama_token next,
+              std::optional<std::reference_wrapper<std::vector<std::uint8_t>>> terminal_frame) {
+    std::optional<llama_activation_frame_desc> input_desc;
     std::vector<std::uint8_t> carried;
     llama_token predicted = -1;
     const std::array<skippy::Token, 1> step_tokens{skippy::Token{next}};
 
-    for (std::size_t stage_idx = 0; stage_idx < stages.size(); ++stage_idx) {
+    for (const std::size_t stage_idx : std::views::iota(std::size_t{0}, stages.size())) {
         Stage& stage = stages[stage_idx];
         if (!stage.model.has_value() || !stage.session.has_value()) {
             return std::unexpected("stage is not open during decode");
         }
+        // NOLINTBEGIN(skippy-no-raw-pointer): borrowed non-owning llama.cpp handles in probe
         llama_context* const ctx = stage.session->llama_context();
         const llama_model* const model = stage.model->llama_model();
+        // NOLINTEND(skippy-no-raw-pointer)
         const std::int32_t seq_id = stage.session->sequence_id();
         const std::int32_t n_past = stage.session->position();
         const auto pos_dims = skippy::llama::PosPerEmbedding::from_model(model);
@@ -309,16 +358,16 @@ std::expected<llama_token, std::string> predict_chain(std::vector<Stage>& stages
             !prep.has_value()) {
             return std::unexpected(prep.error().message);
         }
-        if (const auto decoded =
-                skippy::llama::decode_stage_checked(ctx, scratch.native_batch(),
-                                                    skippy::llama::StageDecodeInputs{
-                                                        .input_frame = input_desc,
-                                                        .input_payload = input,
-                                                        .mtp_tokens = {},
-                                                        .mtp_embeddings = {},
-                                                        .glm_dsa_phase_hint = 2,
-                                                    },
-                                                    1U);
+        if (const auto decoded = skippy::llama::decode_stage_checked(
+                ctx, scratch.native_batch(),
+                skippy::llama::StageDecodeInputs{
+                    .input_frame = input_desc.has_value() ? &(*input_desc) : nullptr,
+                    .input_payload = carried.empty() ? nullptr : carried.data(),
+                    .mtp_tokens = {},
+                    .mtp_embeddings = {},
+                    .glm_dsa_phase_hint = 2,
+                },
+                1U);
             !decoded.has_value()) {
             return std::unexpected(decoded.error().message);
         }
@@ -329,41 +378,19 @@ std::expected<llama_token, std::string> predict_chain(std::vector<Stage>& stages
         }
 
         if (is_last) {
+            // NOLINTNEXTLINE(skippy-no-raw-pointer): llama_sampler C handle freed immediately below
             llama_sampler* const greedy = llama_sampler_init_greedy();
             predicted = llama_sampler_sample(greedy, ctx, 0);
             llama_sampler_free(greedy);
         }
 
-        skippy::ActivationIdentity frontier_id = skippy::ActivationIdentity::zero();
-        if (const auto boundary = stage.model->output_activation_boundary(); boundary.has_value()) {
-            if (const auto parsed =
-                    skippy::ActivationIdentity::from_bytes(boundary->frontier_identity);
-                parsed.has_value()) {
-                frontier_id = *parsed;
-            }
+        if (const auto export_ok = read_step_export(stage, *ctx, stage_idx, carried);
+            !export_ok.has_value()) {
+            return std::unexpected(export_ok.error());
         }
-        std::vector<std::byte> payload;
-        const auto exported = skippy::llama::read_context_activation_frame(
-            ctx,
-            skippy::llama::ActivationFrameReadoutSpec{
-                .producer_stage_index = static_cast<std::int32_t>(stage_idx),
-                .layer_range = stage.range,
-                .token_count = 1U,
-                .sequence_count = 1U,
-                .frontier_identity = frontier_id,
-            },
-            stage.output_desc, payload);
-        if (!exported.has_value()) {
-            return std::unexpected(exported.error().message);
-        }
-        carried.resize(payload.size());
-        if (!payload.empty()) {
-            std::memcpy(carried.data(), payload.data(), payload.size());
-        }
-        input_desc = &stage.output_desc;
-        input = carried.data();
+        input_desc = stage.output_desc;
     }
-    if (terminal_frame != nullptr) *terminal_frame = std::move(carried);
+    if (terminal_frame.has_value()) terminal_frame->get() = std::move(carried);
     return predicted;
 }
 
@@ -372,7 +399,7 @@ std::vector<skippy::LayerRange> partition(std::int32_t layers, int count) {
     const std::int32_t base = layers / count;
     const std::int32_t remainder = layers % count;
     std::int32_t start = 0;
-    for (int index = 0; index < count; ++index) {
+    for (const int index : std::views::iota(0, count)) {
         const std::int32_t width = base + (index < remainder ? 1 : 0);
         ranges.push_back(skippy::LayerRange{.start = start, .end = start + width});
         start += width;
@@ -431,7 +458,12 @@ int main(
         skippy::PackageTensor tensor;
         tensor.id = skippy::TensorId{info.name};
         tensor.native_name = info.name;
-        tensor.ggml_type = static_cast<std::int32_t>(info.type);
+        const auto ggml_type = skippy::narrow<std::int32_t>(info.type);
+        if (!ggml_type) {
+            std::cerr << "gguf: tensor ggml_type overflows int32_t: " << info.name << "\n";
+            return 2;
+        }
+        tensor.ggml_type = *ggml_type;
         tensor.dimension_count = info.dimension_count;
         tensor.dimensions = info.dimensions;
         tensor.data_offset = info.offset;
@@ -462,11 +494,13 @@ int main(
         return 1;
     }
 
+    const auto stage_count_size = skippy::narrow<std::size_t>(stage_count);
+    if (!stage_count_size) return 2;
     const std::vector<skippy::LayerRange> ranges = partition(layers, stage_count);
-    std::vector<Stage> stages(static_cast<std::size_t>(stage_count));
-    for (int index = 0; index < stage_count; ++index) {
-        if (!open_stage(*planner, path, ranges[static_cast<std::size_t>(index)], index,
-                        stages[static_cast<std::size_t>(index)])) {
+    std::vector<Stage> stages(*stage_count_size);
+    for (const std::size_t index : std::views::iota(std::size_t{0}, *stage_count_size)) {
+        const auto index_i32 = skippy::narrow<std::int32_t>(index);
+        if (!index_i32 || !open_stage(*planner, path, ranges[index], *index_i32, stages[index])) {
             return 1;
         }
     }
@@ -496,24 +530,22 @@ int main(
     const std::vector<llama_token> context(tokens->begin(), tokens->end() - 1);
     const llama_token next = tokens->back();
 
-    const llama_activation_frame_desc* input_desc = nullptr;
-    const std::uint8_t* input = nullptr;
+    std::optional<std::reference_wrapper<const llama_activation_frame_desc>> input_desc;
     std::vector<std::uint8_t> carried;
-    for (int index = 0; index < stage_count; ++index) {
-        Stage& stage = stages[static_cast<std::size_t>(index)];
+    for (const std::size_t index : std::views::iota(std::size_t{0}, *stage_count_size)) {
+        Stage& stage = stages[index];
         const auto start = Clock::now();
-        if (!run_stage(stage, context, input_desc, input)) return 1;
+        if (!run_stage(stage, context, input_desc, carried)) return 1;
         std::cout << "stage " << index << " [" << stage.range.start << ", " << stage.range.end
                   << "): " << payload_size(stage) << " bytes in " << millis(start) << " ms\n";
-        if (index + 1 < stage_count) {
+        if (index + 1U < *stage_count_size) {
             if (auto witness = verify_boundary(*planner, path, stage, context); !witness) {
                 std::cerr << "stage " << index << " boundary: " << witness.error() << "\n";
                 return 1;
             }
         }
         carried = stage.output;
-        input_desc = &stage.output_desc;
-        input = carried.data();
+        input_desc = std::cref(stage.output_desc);
     }
 
     if (stage_count == 1) return 0;
@@ -523,7 +555,7 @@ int main(
     Stage monolithic;
     if (!open_stage(*planner, path, skippy::LayerRange{.start = 0, .end = layers}, 0, monolithic))
         return 1;
-    if (!run_stage(monolithic, context, nullptr, nullptr)) return 1;
+    if (!run_stage(monolithic, context, std::nullopt, {})) return 1;
     std::cout << "single stage: " << payload_size(monolithic) << " bytes\n";
     std::cout << "chain vs single: " << compare(stages.back().output, monolithic.output) << "\n";
     if (stages.back().output != monolithic.output) {
@@ -552,7 +584,7 @@ int main(
         return 1;
     }
     full.session.emplace(std::move(*full_sess));
-    if (!run_stage(full, context, nullptr, nullptr)) return 1;
+    if (!run_stage(full, context, std::nullopt, {})) return 1;
     std::vector<Stage> one;
     one.reserve(1);
     one.emplace_back(std::move(full));
@@ -562,15 +594,15 @@ int main(
     std::vector<llama_token> chain_continuation;
     std::vector<llama_token> full_continuation;
     bool diverged = false;
-    for (int step = 0; step < steps; ++step) {
+    for (const int step : std::views::iota(0, steps)) {
         std::vector<std::uint8_t> chain_frame;
         std::vector<std::uint8_t> full_frame;
-        const auto chain_token = predict_chain(stages, chain_feed, &chain_frame);
+        const auto chain_token = predict_chain(stages, chain_feed, std::ref(chain_frame));
         if (!chain_token) {
             std::cerr << "chain predict: " << chain_token.error() << "\n";
             return 1;
         }
-        const auto full_token = predict_chain(one, full_feed, &full_frame);
+        const auto full_token = predict_chain(one, full_feed, std::ref(full_frame));
         if (!full_token) {
             std::cerr << "full predict: " << full_token.error() << "\n";
             return 1;

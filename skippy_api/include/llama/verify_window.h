@@ -37,6 +37,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <expected>
+#include <functional>
 #include <optional>
 #include <span>
 #include <type_traits>
@@ -177,7 +178,7 @@ verify_tokens_frame_sampled(StagedSession& session, VerifyWindowHostState& host,
 [[nodiscard]] std::expected<void, StateFailure>
 trim_session(StagedSession& session, VerifyWindowHostState& host,
              skippy::SessionState& session_state, SessionPosition target,
-             ChatSampler* sampler = nullptr) noexcept;
+             std::optional<std::reference_wrapper<ChatSampler>> sampler = std::nullopt) noexcept;
 
 [[nodiscard]] std::expected<void, StateFailure>
 retire_verify_checkpoint(StagedSession& session, VerifyWindowHostState& host,

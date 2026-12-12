@@ -58,10 +58,10 @@ std::expected<StageChain, StagedFailure> StageChain::open(const std::string& pat
     return chain;
 }
 
-std::expected<void, StagedFailure> StageChain::run_stage(std::size_t index,
-                                                         std::span<const llama_token> tokens,
-                                                         const PreparedExport* input,
-                                                         std::size_t hint) {
+std::expected<void, StagedFailure>
+StageChain::run_stage(std::size_t index, std::span<const llama_token> tokens,
+                      std::optional<std::reference_wrapper<const PreparedExport>> input,
+                      std::size_t hint) {
     Stage& stage = stages_[index];
     if (!stage.session.is_open() || !stage.model.is_open()) {
         return std::unexpected(
@@ -116,8 +116,8 @@ std::expected<void, StagedFailure> StageChain::run_stage(std::size_t index,
     }
 
     const StageDecodeInputs decode_inputs{
-        .input_frame = input == nullptr ? nullptr : &input->desc,
-        .input_payload = input == nullptr ? nullptr : input->written().data(),
+        .input_frame = input ? &input->get().desc : nullptr,
+        .input_payload = input ? input->get().written().data() : nullptr,
         .mtp_tokens = {},
         .mtp_embeddings = {},
         .glm_dsa_phase_hint = 1,
@@ -156,16 +156,16 @@ std::expected<void, StagedFailure> StageChain::run_stage(std::size_t index,
     return {};
 }
 
-std::optional<StagedFailure> StageChain::reset() {
-    std::optional<StagedFailure> failure;
+std::expected<void, StagedFailure> StageChain::reset() {
+    std::expected<void, StagedFailure> outcome{};
     (void)std::ranges::any_of(stages_, [&](Stage& stage) {
-        if (const auto res = stage.session.reset(); !res.has_value()) {
-            failure = res.error();
+        if (auto res = stage.session.reset(); !res.has_value()) {
+            outcome = std::unexpected(std::move(res).error());
             return true;
         }
         return false;
     });
-    return failure;
+    return outcome;
 }
 
 } // namespace skippy::llama

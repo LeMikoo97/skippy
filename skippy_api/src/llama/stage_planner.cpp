@@ -594,7 +594,8 @@ configs_from(const std::vector<std::shared_ptr<const StagePlan>>& plans) {
             return std::unexpected(PlanFailure{.code = config.error(), .message = {}});
         }
         // Bounded by the stage-count check above; this is the native ABI width.
-        config->stage_index = static_cast<std::int32_t>(configs.size());
+        config->stage_index =
+            static_cast<std::int32_t>(configs.size()); // bounded by: plans.size() <= INT32_MAX
         configs.push_back(std::move(*config));
     }
     return configs;
@@ -653,10 +654,17 @@ std::expected<PlanLease, PlanFailure> plan_model_stages(LlamaBackend& backend,
     inputs.shard_paths = {path};
     inputs.tensors.reserve(inventory->size());
     for (const probe::TensorInfo& info : *inventory) {
+        const auto ggml_type = skippy::narrow<std::int32_t>(info.type);
+        if (!ggml_type.has_value()) {
+            return std::unexpected(PlanFailure{
+                .code = PlanError::Rejected,
+                .message = "tensor ggml_type overflows int32_t",
+            });
+        }
         inputs.tensors.push_back(PackageTensor{
             .id = TensorId{info.name},
             .native_name = info.name,
-            .ggml_type = static_cast<std::int32_t>(info.type),
+            .ggml_type = *ggml_type,
             .dimension_count = info.dimension_count,
             .dimensions = info.dimensions,
             .split_no = 0,

@@ -63,7 +63,7 @@ These items close every known **compiles-cleanly / fails-silently** hole across 
 - [x] **`S4` — Canary GGUF metadata key assumptions:** Cross-check `model_pooling_type` (`backend.cpp:98`) and `ClassifierHead::detect` (`classifier_head.h:27`) against loaded `llama_model` fields on real GGUF fixtures in CI.
 - [x] **`S5` — Versioned state wire header:** Prefix `llama_state_seq_{get,set}_data_ext` blobs (`kv_pages.cpp:845,871,920,1134,1170`) with a Skippy wire header carrying pin/schema version + golden round-trip fixture test.
 - [x] **`S6` — `QuiescedContext` typestate:** Introduce a `QuiescedContext` typestate token returned only by `quiesce(llama_context&)` and required by memory-clear, `llama_state_seq_get_data_ext`, `llama_kv_page_export`, `llama_diffusion_device_sample`, and `llama_set_sampler(..., nullptr)` wrappers; ban raw calls via `skippy-single-call-site`.
-- [ ] **`S7` — Promote `WarningsAsErrors: '*'` & fix `DiffusionResetGuard`:** Burn down findings from the 7 demoted custom checks in `skippy_api/.clang-tidy:55` and promote `WarningsAsErrors: '*'`; ~~restore `causal_attn` in `DiffusionResetGuard` (`system_one.cpp:26-45,322`)~~ *(done in R4-Final; `WarningsAsErrors: '*'` remains open)*.
+- [x] **`S7` — Promote `WarningsAsErrors: '*'` & fix `DiffusionResetGuard`:** Burn down findings from the 7 demoted custom checks in `skippy_api/.clang-tidy:55` and promote `WarningsAsErrors: '*'`; ~~restore `causal_attn` in `DiffusionResetGuard` (`system_one.cpp:26-45,322`)~~ *(done in R4-Final; `WarningsAsErrors: '*'` promoted)*.
 
 ---
 

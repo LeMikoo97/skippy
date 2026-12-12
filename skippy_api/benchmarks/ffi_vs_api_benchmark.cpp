@@ -652,7 +652,7 @@ template <bool UseFfi> void Normalize(benchmark::State& state) {
         if constexpr (UseFfi) {
             normalize_legacy(source.data(), output.data(), dimensions);
         } else {
-            skippy::detail::normalize_embedding(source.data(), output.data(), dimensions);
+            skippy::detail::normalize_embedding(source, std::span<float>{output}.first(dimensions));
         }
         benchmark::DoNotOptimize(output.data());
         benchmark::ClobberMemory();
@@ -1318,8 +1318,8 @@ void stage_chain_body(benchmark::State& state, bool use_ffi) {
     } else {
         skippy::DiscardSink discard;
         for (auto _ : state) {
-            if (auto failure = chain->reset(); failure.has_value()) {
-                state.SkipWithError(failure->message.c_str());
+            if (auto result = chain->reset(); !result.has_value()) {
+                state.SkipWithError(result.error().message.c_str());
                 return;
             }
             if (auto failure = chain->prefill(tokens, discard); !failure.has_value()) {

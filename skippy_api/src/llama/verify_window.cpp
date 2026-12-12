@@ -27,15 +27,19 @@ namespace {
 
 constexpr std::size_t kErrBufBytes = 256;
 
-[[nodiscard]] constexpr StateErrorCode map_state_status(enum llama_state_status status) noexcept {
+[[nodiscard]] constexpr StateErrorCode map_state_status_code(int status) noexcept {
     switch (status) {
     case LLAMA_STATE_INVALID_ARGUMENT: return StateErrorCode::InvalidArgument;
     case LLAMA_STATE_UNSUPPORTED: return StateErrorCode::Unsupported;
     case LLAMA_STATE_BUFFER_TOO_SMALL: return StateErrorCode::BufferTooSmall;
     case LLAMA_STATE_OK:
-    case LLAMA_STATE_RUNTIME_ERROR: return StateErrorCode::RuntimeError;
+    case LLAMA_STATE_RUNTIME_ERROR:
+    default: return StateErrorCode::RuntimeError;
     }
-    return StateErrorCode::RuntimeError;
+}
+
+[[nodiscard]] constexpr StateErrorCode map_state_status(enum llama_state_status status) noexcept {
+    return map_state_status_code(status);
 }
 
 [[nodiscard]] std::unexpected<StateFailure> fail_with(StateErrorCode code,
@@ -54,8 +58,7 @@ constexpr std::size_t kErrBufBytes = 256;
 
 [[nodiscard]] std::unexpected<StateFailure>
 make_staged_failure(const StagedFailure& failure) noexcept {
-    return fail_with(map_state_status(static_cast<enum llama_state_status>(failure.status)),
-                     failure.message);
+    return fail_with(map_state_status_code(failure.status), failure.message);
 }
 
 [[nodiscard]] constexpr std::string_view
@@ -276,7 +279,8 @@ compute_replay_slice_layout(const llama_activation_frame_desc& src, std::size_t 
                                       "verify checkpoint activation part rank/axis is invalid");
                 return true;
             }
-            const auto axis = static_cast<std::size_t>(in_part.token_axis);
+            const auto axis =
+                static_cast<std::size_t>(in_part.token_axis); // bounded by: 0 <= token_axis < rank
             const auto inner = skippy::narrow<std::size_t>(in_part.byte_strides[axis]);
             const auto in_bytes = skippy::narrow<std::size_t>(in_part.payload_bytes);
             if (!inner.has_value() || *inner == 0U || !in_bytes.has_value()) {
@@ -298,19 +302,28 @@ compute_replay_slice_layout(const llama_activation_frame_desc& src, std::size_t 
                 out_bytes.has_value()
                     ? skippy::checked_add<std::size_t>(total_dst_bytes, *out_bytes)
                     : std::nullopt;
-            if (!out_bytes.has_value() || !next_total.has_value()) {
+            const auto replay_i64 = skippy::narrow<std::int64_t>(replay_count);
+            if (!out_bytes.has_value() || !next_total.has_value() || !replay_i64.has_value()) {
                 layout_ok = fail_with(StateErrorCode::InvalidArgument,
                                       "verify checkpoint activation slice size overflows");
                 return true;
             }
-            out_part.dimensions[axis] = static_cast<std::int64_t>(replay_count);
-            std::ranges::for_each(
-                std::views::iota(static_cast<std::uint32_t>(axis + 1U), in_part.rank),
-                [&](std::uint32_t d) noexcept {
-                    out_part.byte_strides[d] =
-                        out_part.byte_strides[d - 1U] *
-                        static_cast<std::uint64_t>(out_part.dimensions[d - 1U]);
+            out_part.dimensions[axis] = *replay_i64;
+            const auto next_dim =
+                static_cast<std::uint32_t>(axis + 1U); // bounded by: axis < rank <= 4
+            (void)std::ranges::find_if(
+                std::views::iota(next_dim, in_part.rank), [&](std::uint32_t d) noexcept {
+                    const auto prev_dim =
+                        skippy::narrow<std::uint64_t>(out_part.dimensions[d - 1U]);
+                    if (!prev_dim.has_value()) {
+                        layout_ok = fail_with(StateErrorCode::InvalidArgument,
+                                              "verify checkpoint activation dimension is negative");
+                        return true;
+                    }
+                    out_part.byte_strides[d] = out_part.byte_strides[d - 1U] * *prev_dim;
+                    return false;
                 });
+            if (!layout_ok.has_value()) return true;
             out_part.payload_offset = static_cast<std::uint64_t>(total_dst_bytes);
             out_part.payload_bytes = static_cast<std::uint64_t>(*out_bytes);
             total_dst_bytes = *next_total;
@@ -331,7 +344,13 @@ copy_replay_slice_payload(const llama_activation_frame_desc& src,
         std::views::iota(std::uint32_t{0}, dst.part_count), [&](std::uint32_t p) noexcept {
             const llama_activation_part_desc& in_part = src.parts[p];
             const llama_activation_part_desc& out_part = dst.parts[p];
-            const auto axis = static_cast<std::size_t>(in_part.token_axis);
+            const auto axis_opt = skippy::narrow<std::size_t>(in_part.token_axis);
+            if (!axis_opt.has_value()) {
+                copy_ok = fail_with(StateErrorCode::InvalidArgument,
+                                    "verify checkpoint activation part axis is invalid");
+                return true;
+            }
+            const std::size_t axis = *axis_opt;
             const auto inner = static_cast<std::size_t>(in_part.byte_strides[axis]);
             const std::size_t src_plane = inner * src_tokens;
             const std::size_t dst_plane = inner * replay_count;
@@ -790,9 +809,12 @@ replay_checkpoint_tokens(const SessionTarget& session_target, VerifyWindowHostSt
 restore_verify_checkpoint_and_replay(const SessionTarget& session_target,
                                      VerifyWindowHostState& host, SessionPosition target) noexcept {
     try {
+        const auto target_pos = skippy::narrow<llama_pos>(target.as_size());
+        if (!target_pos.has_value()) {
+            return fail_with(StateErrorCode::InvalidArgument, "trim position overflows llama_pos");
+        }
         if (!llama_memory_needs_verify_checkpoint(session_target.ctx)) {
-            return borrowed_trim_sequence(session_target.ctx, session_target.seq_id,
-                                          static_cast<llama_pos>(target.as_size()));
+            return borrowed_trim_sequence(session_target.ctx, session_target.seq_id, *target_pos);
         }
         const auto can_trim = host.tracker().can_trim_to(
             skippy::VerifyTrimRequest{.current_pos = session_target.position, .target = target});
@@ -802,8 +824,7 @@ restore_verify_checkpoint_and_replay(const SessionTarget& session_target,
         const auto checkpoint = host.tracker().find_restore_checkpoint(target);
         if (!checkpoint.has_value()) {
             if (const auto trimmed =
-                    borrowed_trim_sequence(session_target.ctx, session_target.seq_id,
-                                           static_cast<llama_pos>(target.as_size()));
+                    borrowed_trim_sequence(session_target.ctx, session_target.seq_id, *target_pos);
                 !trimmed.has_value()) {
                 return trimmed;
             }
@@ -1086,15 +1107,17 @@ verify_tokens_frame_sampled(StagedSession& session, VerifyWindowHostState& host,
             return fail_with(StateErrorCode::RuntimeError,
                              "model position dimensions are unavailable");
         }
-        const auto n_past = static_cast<std::int32_t>(
-            target->position.as_size()); // bounded by: SessionPosition <= INT32_MAX
+        const auto n_past = skippy::narrow<std::int32_t>(target->position.as_size());
+        if (!n_past.has_value()) {
+            return fail_with(StateErrorCode::InvalidArgument, "session position overflows int32_t");
+        }
         if (const auto prep =
                 host.batch_scratch().prepare_single(NativeBatchScratch::SingleBatchSpec{
                     .tokens = request.tokens,
                     .positions = {},
                     .pos_per_embd = *pos_per_embd,
                     .sequence_id = target->seq_id,
-                    .session_n_past = n_past,
+                    .session_n_past = *n_past,
                     .request_logits = request.is_terminal_stage,
                     .logits_all = request.is_terminal_stage,
                 });
@@ -1143,10 +1166,15 @@ verify_tokens_frame_sampled(StagedSession& session, VerifyWindowHostState& host,
         }
 
         if (request.emit_activation_frame) {
+            const auto token_count_u32 = skippy::narrow<std::uint32_t>(request.tokens.size());
+            if (!token_count_u32.has_value()) {
+                return fail_with(StateErrorCode::InvalidArgument,
+                                 "request token count overflows uint32_t");
+            }
             const ActivationFrameReadoutSpec export_spec{
                 .producer_stage_index = request.producer_stage_index,
                 .layer_range = request.stage_range,
-                .token_count = static_cast<std::uint32_t>(request.tokens.size()),
+                .token_count = *token_count_u32,
                 .sequence_count = 1U,
                 .frontier_identity = request.output_frontier_identity,
             };
@@ -1167,10 +1195,10 @@ verify_tokens_frame_sampled(StagedSession& session, VerifyWindowHostState& host,
     }
 }
 
-std::expected<void, StateFailure> trim_session(StagedSession& session, VerifyWindowHostState& host,
-                                               skippy::SessionState& session_state,
-                                               SessionPosition target,
-                                               ChatSampler* sampler) noexcept {
+std::expected<void, StateFailure>
+trim_session(StagedSession& session, VerifyWindowHostState& host,
+             skippy::SessionState& session_state, SessionPosition target,
+             std::optional<std::reference_wrapper<ChatSampler>> sampler) noexcept {
     try {
         auto session_target = extract_session_target(session);
         if (!session_target.has_value()) return std::unexpected(std::move(session_target).error());
@@ -1195,10 +1223,10 @@ std::expected<void, StateFailure> trim_session(StagedSession& session, VerifyWin
             return fail_with(StateErrorCode::InvalidArgument,
                              "failed to trim session state to target");
         }
-        if (sampler != nullptr && sampler->accepted_count() > target.as_size()) {
-            const auto gen_start = sampler->generated_start();
-            sampler->reset(gen_start);
-            sampler->accept_pending(session_state.token_history());
+        if (sampler.has_value() && sampler->get().accepted_count() > target.as_size()) {
+            const auto gen_start = sampler->get().generated_start();
+            sampler->get().reset(gen_start);
+            sampler->get().accept_pending(session_state.token_history());
         }
         if (const auto sync = sync_native_session_position_and_history(
                 *session_target->session, target, session_state.token_history());

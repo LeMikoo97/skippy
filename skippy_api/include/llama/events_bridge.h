@@ -81,9 +81,11 @@ public:
     bus() const&& SKIPPY_DELETE("RuntimeEventHost::bus borrows the host; name the owner first");
 
 private:
-    // NOLINTNEXTLINE(skippy-no-raw-pointer): llama_runtime_event_cb C ABI signature (user_data first, event second)
-    static void forward_runtime_event(void* user_data,
-                                      const llama_runtime_event_v1* event) noexcept;
+    static void forward_runtime_event(
+        void* user_data, // NOLINT(skippy-no-raw-pointer): llama_runtime_event_cb C ABI signature
+        const llama_runtime_event_v1*
+            event // NOLINT(skippy-no-raw-pointer): llama_runtime_event_cb C ABI signature
+        ) noexcept;
 
     // `bus_` is declared before `enabled_` so ~RuntimeEventHost() disables the
     // native callback and quiesces in-flight calls before `bus_` tears down.

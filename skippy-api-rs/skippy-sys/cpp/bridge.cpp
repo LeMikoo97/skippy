@@ -8756,9 +8756,9 @@ BorrowedStateOpResult Bridge::staged_trim_session(StagedSession& session,
                 skippy::llama::StateErrorCode::InvalidArgument,
                 "session trim target must be non-negative");
         }
-        const auto res =
-            skippy::llama::trim_session(session.get(), host.impl().host, session_state.get(), *pos,
-                                        sampler != nullptr ? &sampler->get() : nullptr);
+        const auto res = skippy::llama::trim_session(
+            session.get(), host.impl().host, session_state.get(), *pos,
+            sampler != nullptr ? std::optional{std::ref(sampler->get())} : std::nullopt);
         if (!res) return state_failed<BorrowedStateOpResult>(res.error());
         return BorrowedStateOpResult{.status = StateStatus::Ok, .error = {}};
     });

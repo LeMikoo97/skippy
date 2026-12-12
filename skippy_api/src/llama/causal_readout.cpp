@@ -17,7 +17,7 @@ namespace skippy::llama {
 namespace {
 
 [[nodiscard]] constexpr int status_code(const enum llama_state_status status) noexcept {
-    return static_cast<int>(status);
+    return skippy::narrow<int>(std::to_underlying(status)).value_or(-1);
 }
 
 } // namespace

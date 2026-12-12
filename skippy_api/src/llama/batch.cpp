@@ -1,6 +1,7 @@
 #include "llama/batch.h"
 
 #include "batch.h"
+#include "skippy/narrow.h"
 
 #include <cstdint>
 #include <new>
@@ -39,14 +40,14 @@ make_embedding_batch(std::span<const Token> tokens, SequenceId sequence) {
     if (tokens.empty()) {
         return std::unexpected(WorkloadFailure::code_only(WorkloadError::EmptyInput));
     }
-    if (tokens.size() > detail::max_batch_tokens) {
+    const auto count = skippy::narrow<std::int32_t>(tokens.size());
+    if (!count || tokens.size() > detail::max_batch_tokens) {
         return std::unexpected(WorkloadFailure::code_only(WorkloadError::TooManyTokens));
     }
-    return allocate_embedding_batch(static_cast<std::int32_t>(tokens.size()))
-        .transform([&](EmbeddingBatchPtr batch) {
-            detail::fill_embedding_batch(*batch, tokens, sequence);
-            return batch;
-        });
+    return allocate_embedding_batch(*count).transform([&](EmbeddingBatchPtr batch) {
+        detail::fill_embedding_batch(*batch, tokens, sequence);
+        return batch;
+    });
 }
 
 } // namespace skippy::llama

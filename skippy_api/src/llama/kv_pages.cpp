@@ -38,16 +38,20 @@ inline constexpr std::uint64_t kStateWireAbiTag =
     };
 }
 
-[[nodiscard]] constexpr StateErrorCode
-map_llama_state_status(enum llama_state_status status) noexcept {
+[[nodiscard]] constexpr StateErrorCode map_llama_state_status_code(int status) noexcept {
     switch (status) {
     case LLAMA_STATE_INVALID_ARGUMENT: return StateErrorCode::InvalidArgument;
     case LLAMA_STATE_UNSUPPORTED: return StateErrorCode::Unsupported;
     case LLAMA_STATE_BUFFER_TOO_SMALL: return StateErrorCode::BufferTooSmall;
     case LLAMA_STATE_OK:
-    case LLAMA_STATE_RUNTIME_ERROR: return StateErrorCode::RuntimeError;
+    case LLAMA_STATE_RUNTIME_ERROR:
+    default: return StateErrorCode::RuntimeError;
     }
-    return StateErrorCode::RuntimeError;
+}
+
+[[nodiscard]] constexpr StateErrorCode
+map_llama_state_status(enum llama_state_status status) noexcept {
+    return map_llama_state_status_code(status);
 }
 
 [[nodiscard]] std::unexpected<StateFailure> fail_with(StateErrorCode code,
@@ -66,8 +70,7 @@ map_llama_state_status(enum llama_state_status status) noexcept {
 
 [[nodiscard]] std::unexpected<StateFailure>
 make_staged_failure(const StagedFailure& failure) noexcept {
-    return fail_with(map_llama_state_status(static_cast<enum llama_state_status>(failure.status)),
-                     failure.message);
+    return fail_with(map_llama_state_status_code(failure.status), failure.message);
 }
 
 [[nodiscard]] std::unexpected<StateFailure>

@@ -22,6 +22,7 @@
 #include <cstdint>
 #include <expected>
 #include <optional>
+#include <ranges>
 #include <span>
 #include <string>
 #include <string_view>
@@ -121,11 +122,11 @@ split_layers(std::int32_t layers, std::uint32_t stage_count) {
     const std::int32_t base = layers / count;
     const std::int32_t remainder = layers % count;
     std::int32_t start = 0;
-    for (std::int32_t index = 0; index < count; ++index) {
+    std::ranges::for_each(std::views::iota(std::int32_t{0}, count), [&](std::int32_t index) {
         const std::int32_t width = base + (index < remainder ? 1 : 0);
         ranges.push_back(LayerRange{.start = start, .end = start + width});
         start += width;
-    }
+    });
     return ranges;
 }
 

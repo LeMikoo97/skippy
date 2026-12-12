@@ -3,6 +3,7 @@
 #include "ggml-backend.h"
 #include "host_experts.h"
 #include "llama/batch_limit.h"
+#include "llama/context_capacity.h"
 #include "llama/events_bridge.h"
 #include "llama/quiesced_context.h"
 #include "llama/workloads.h"
@@ -13,11 +14,10 @@
 #include <array>
 #include <atomic>
 #include <bit>
-#include <cerrno>
+#include <charconv>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
-#include <cstdlib>
 #include <cstring>
 #include <iterator>
 #include <limits>
@@ -34,11 +34,11 @@ constexpr std::size_t kDefaultChatMetadataCap = 512;
 constexpr std::size_t kDefaultChatParseCap = 1024;
 
 [[nodiscard]] constexpr int state_status(enum llama_state_status status) noexcept {
-    return static_cast<int>(status);
+    return skippy::narrow<int>(std::to_underlying(status)).value_or(-1);
 }
 
 [[nodiscard]] constexpr int chat_status(enum llama_chat_json_status status) noexcept {
-    return static_cast<int>(status);
+    return skippy::narrow<int>(std::to_underlying(status)).value_or(-1);
 }
 
 [[nodiscard]] std::unexpected<StagedFailure> fail_staged(int status,
@@ -183,19 +183,20 @@ validate_stage_plan(const StagedOpenConfig& config) {
 // NOLINTEND(skippy-no-raw-pointer)
 
 [[nodiscard]] std::optional<enum llama_pooling_type>
-parse_pooling_meta(const char* value) noexcept {
-    if (value == nullptr || *value == '\0') return std::nullopt;
-    char* end = nullptr;
-    errno = 0;
-    const long parsed = std::strtol(value, &end, 10);
-    if (errno != 0 || end == value || *end != '\0') return std::nullopt;
+parse_pooling_meta(std::string_view value) noexcept {
+    if (value.empty()) return std::nullopt;
+    int parsed = 0;
+    const auto [ptr, ec] = std::from_chars(value.data(), value.data() + value.size(), parsed);
+    if (ec != std::errc{} || ptr != value.data() + value.size()) return std::nullopt;
     switch (parsed) {
     case LLAMA_POOLING_TYPE_UNSPECIFIED:
     case LLAMA_POOLING_TYPE_NONE:
     case LLAMA_POOLING_TYPE_MEAN:
     case LLAMA_POOLING_TYPE_CLS:
     case LLAMA_POOLING_TYPE_LAST:
-    case LLAMA_POOLING_TYPE_RANK: return static_cast<enum llama_pooling_type>(parsed);
+    case LLAMA_POOLING_TYPE_RANK:
+        return static_cast<enum llama_pooling_type>(
+            parsed); // bounded by: validated switch over llama_pooling_type enumerators
     default: return std::nullopt;
     }
 }
@@ -212,7 +213,8 @@ parse_pooling_meta(const char* value) noexcept {
     if (llama_model_meta_val_str(model, key.c_str(), val.data(), val.size()) < 0) {
         return LLAMA_POOLING_TYPE_UNSPECIFIED;
     }
-    return parse_pooling_meta(val.data()).value_or(LLAMA_POOLING_TYPE_UNSPECIFIED);
+    return parse_pooling_meta(std::string_view{val.data()})
+        .value_or(LLAMA_POOLING_TYPE_UNSPECIFIED);
 }
 
 struct ModelCapabilities {
@@ -362,10 +364,12 @@ build_stage_graph_config(const StagedOpenConfig& config, std::optional<LayerRang
 // NOLINTBEGIN(skippy-no-raw-pointer): llama_model and llama_context C API boundary
 void apply_context_hardware_params(const StagedOpenConfig& config, llama_context_params& params) {
     if (config.cache_type_k >= 0) {
-        params.type_k = static_cast<enum ggml_type>(config.cache_type_k);
+        const auto type_k = config.cache_type_k;
+        params.type_k = static_cast<enum ggml_type>(type_k); // bounded by: type_k >= 0
     }
     if (config.cache_type_v >= 0) {
-        params.type_v = static_cast<enum ggml_type>(config.cache_type_v);
+        const auto type_v = config.cache_type_v;
+        params.type_v = static_cast<enum ggml_type>(type_v); // bounded by: type_v >= 0
     }
     if (config.op_offload != TristateOverride::Auto) {
         params.op_offload = config.op_offload == TristateOverride::ForceTrue;
@@ -441,9 +445,10 @@ create_integrated_mtp_context(struct llama_model* model, struct llama_context* m
 }
 
 [[nodiscard]] std::uint64_t steady_now_ns() noexcept {
-    return static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
-                                          std::chrono::steady_clock::now().time_since_epoch())
-                                          .count());
+    const auto elapsed_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                std::chrono::steady_clock::now().time_since_epoch())
+                                .count();
+    return skippy::narrow<std::uint64_t>(elapsed_ns).value_or(0U);
 }
 
 [[nodiscard]] EventFailureCode failure_code_of_status(int status) noexcept {
@@ -463,7 +468,7 @@ class StagedOpenEventScope {
 public:
     explicit StagedOpenEventScope(const StagedOpenConfig& config) noexcept
         : callback_(config.runtime_event_callback), user_data_(config.runtime_event_user_data),
-          stage_id_(config.stage_index >= 0 ? static_cast<std::uint64_t>(config.stage_index) : 0U),
+          stage_id_(skippy::narrow<std::uint64_t>(config.stage_index).value_or(0U)),
           chained_progress_cb_(config.progress_callback),
           chained_progress_user_data_(config.progress_callback_user_data) {}
 
@@ -502,7 +507,8 @@ public:
     void emit_progress(float progress) noexcept {
         if (!enabled()) return;
         const float clamped = std::clamp(progress, 0.0F, 1.0F);
-        const auto scaled = static_cast<std::uint64_t>(std::llround(clamped * 1000.0F));
+        const auto scaled =
+            skippy::narrow<std::uint64_t>(std::llround(clamped * 1000.0F)).value_or(0U);
         std::uint64_t prev = last_progress_step_.load(std::memory_order_relaxed);
         const bool advanced = std::ranges::any_of(std::views::iota(0, 64), [&](int) noexcept {
             if (scaled <= prev) return false;
@@ -682,7 +688,7 @@ void emit_staged_model_open_observations(const llama_model* model, const llama_c
         static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(model));
     const llama_vocab* const vocab = llama_model_get_vocab(model);
     const std::uint64_t n_vocab =
-        vocab != nullptr ? static_cast<std::uint64_t>(std::max(llama_vocab_n_tokens(vocab), 0))
+        vocab != nullptr ? skippy::narrow<std::uint64_t>(llama_vocab_n_tokens(vocab)).value_or(0U)
                          : 0U;
     const auto emit_load = [&](EventKind kind, std::uint64_t s0, std::uint64_t s1,
                                std::string_view detail) noexcept {
@@ -715,7 +721,7 @@ void emit_staged_model_open_observations(const llama_model* model, const llama_c
         event_scope->set_model_id(native_model_id);
         event_scope->emit_backend_selected(observable_backend_device_name(config));
     }
-    emit_load(EventKind::ModelLoadPhaseChanged, static_cast<std::uint64_t>(std::max(n_layer, 0)),
+    emit_load(EventKind::ModelLoadPhaseChanged, skippy::narrow<std::uint64_t>(n_layer).value_or(0U),
               0U, "execution context ready");
     emit_load(EventKind::ModelLoadTokenizerReady, n_vocab, 0U, "tokenizer ready");
     if (mtp_ctx != nullptr) {
@@ -825,8 +831,7 @@ ChatTemplates::create(const llama_model* model) noexcept {
 }
 
 std::expected<ChatTemplateJsonOutput, StagedFailure>
-ChatTemplates::apply(const llama_model* model,
-                     const ChatTemplateJsonRequest& request) const& noexcept {
+ChatTemplates::apply(const llama_model* model, const ChatTemplateJsonRequest& request) & noexcept {
     try {
         const std::string messages{request.messages_json};
         const std::optional<std::string> tools =
@@ -955,7 +960,7 @@ std::optional<llama_seq_id> StagedLanePool::claim() noexcept {
         const std::size_t word = lane / 64U;
         const std::uint64_t bit = std::uint64_t{1} << (lane % 64U);
         if ((allocated_[word].fetch_or(bit, std::memory_order_acquire) & bit) == 0U) {
-            claimed = static_cast<llama_seq_id>(lane);
+            claimed = static_cast<llama_seq_id>(lane); // bounded by: lane < lane_count_ <= 128
             return true;
         }
         return false;
@@ -965,7 +970,7 @@ std::optional<llama_seq_id> StagedLanePool::claim() noexcept {
 
 void StagedLanePool::release(llama_seq_id seq_id) noexcept {
     if (seq_id < 0 || std::cmp_greater_equal(seq_id, lane_count_)) return;
-    const auto lane = static_cast<std::uint32_t>(seq_id);
+    const auto lane = static_cast<std::uint32_t>(seq_id); // bounded by: 0 <= seq_id < lane_count_
     const std::size_t word = lane / 64U;
     const std::uint64_t bit = std::uint64_t{1} << (lane % 64U);
     allocated_[word].fetch_and(~bit, std::memory_order_release);
@@ -1195,7 +1200,7 @@ StagedModel::attach_mtp_draft_model(const std::string& path, const StagedOpenCon
     llama_context_params cparams = llama_context_default_params();
     cparams.ctx_type = LLAMA_CONTEXT_TYPE_MTP;
     cparams.ctx_other = ctx_.get();
-    cparams.n_ctx = llama_n_ctx(ctx_.get());
+    cparams.n_ctx = ContextCapacity{*ctx_}.total_ctx_tokens();
     cparams.n_batch = config.n_batch > 0U ? config.n_batch : capacity->first;
     cparams.n_ubatch = config.n_ubatch;
     cparams.n_threads = config.n_threads > 0 ? config.n_threads : skippy::physical_core_count();
