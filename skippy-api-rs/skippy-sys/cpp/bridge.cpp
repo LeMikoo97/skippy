@@ -6068,6 +6068,7 @@ constexpr StageStateKind to_stage_state_kind(skippy::StateKind kind) noexcept {
     case skippy::StateKind::RecurrentSsm: return StageStateKind::RecurrentSsm;
     case skippy::StateKind::DerivedPersistent: return StageStateKind::DerivedPersistent;
     }
+    std::unreachable();
 }
 
 constexpr StageStateAccess to_stage_state_access(skippy::StateAccess access) noexcept {
@@ -6075,6 +6076,7 @@ constexpr StageStateAccess to_stage_state_access(skippy::StateAccess access) noe
     case skippy::StateAccess::Write: return StageStateAccess::Write;
     case skippy::StateAccess::Read: return StageStateAccess::Read;
     }
+    std::unreachable();
 }
 
 constexpr StageStateResidency to_stage_state_residency(skippy::StateResidency residency) noexcept {
@@ -6082,6 +6084,7 @@ constexpr StageStateResidency to_stage_state_residency(skippy::StateResidency re
     case skippy::StateResidency::PerStage: return StageStateResidency::PerStage;
     case skippy::StateResidency::LayerLocal: return StageStateResidency::LayerLocal;
     }
+    std::unreachable();
 }
 
 static_assert(static_cast<std::int32_t>(StageStateKind::KvKey) == LLAMA_STAGE_PLAN_STATE_KV_KEY);
