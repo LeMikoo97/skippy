@@ -29,11 +29,13 @@
 //!                         skippy_core alone and the bridge answers every workload with a
 //!                         typed failure (SKIPPY_SYS_CORE_ONLY) instead of failing the build.
 //!
-//! whisper.cpp travels with llama.cpp in every mode: built and linked beside it in the
-//! default one, left to skippy-ffi's closure in `shared-stage-closure`, and bound with the
-//! rest of the runtime in `dynamic-loader`, where the whisper entry points are optional:
-//! a runtime built without speech recognition binds none of them, `asr_supported()`
-//! stays false, and no ASR call reaches an unbound stub.
+//! whisper.cpp travels beside llama.cpp on the shared ggml closure in every mode:
+//! built and linked as a sibling archive in the default one, left to skippy-ffi's
+//! closure in `shared-stage-closure`, and bound with the rest of the runtime bundle
+//! (sibling `libwhisper.{dylib,so}` / `whisper.dll`) in `dynamic-loader`, where the
+//! whisper entry points are optional: a runtime built without speech recognition
+//! ships none of them, `asr_supported()` stays false, and no ASR call reaches an
+//! unbound stub.
 
 use std::collections::BTreeMap;
 use std::env;

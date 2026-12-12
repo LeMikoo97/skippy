@@ -1,6 +1,6 @@
 # `llama_cpp/patches` Retirement Ledger
 
-Snapshot after `R4-Final + R5-0/R5-1`: **65** core patches (`llama_cpp/patches/*.patch`) + **22** `model_support` patches (`llama_cpp/patches/model_support/*.patch`) = **87 hand-maintained patches total** (zero unclassified; `94 -> 87` via `0013`/`0033`/`0050` folded into `0006`, `0046` folded into `0041`->`0038`, `ms/0015` folded into `0003`, `0022` moved to `skippy_api/benchmarks/flash_attn_rows_perf.cpp`, and `0065` deleted), **0** `skippy_*` bindings in `crates/skippy-ffi/src/bindings/`, and **0** files under `include/skippy*` or `src/skippy*` (all surviving internals relocated to `src/llama-trace-scope.h`, `src/llama-kv-rows-trace.{h,cpp}`, `src/llama-receipts/`, `src/llama-stage/`, and `tests/stage/`).
+Snapshot after `R5-2`: **65** core patches (`llama_cpp/patches/*.patch`) + **21** `model_support` patches (`llama_cpp/patches/model_support/*.patch`) = **86 hand-maintained patches total** (zero unclassified; `87 -> 86` via `ms/0008` Whisper CMake deleted in `R5-2`), **0** `skippy_*` bindings in `crates/skippy-ffi/src/bindings/`, and **0** files under `include/skippy*` or `src/skippy*` (all surviving internals relocated to `src/llama-trace-scope.h`, `src/llama-kv-rows-trace.{h,cpp}`, `src/llama-receipts/`, `src/llama-stage/`, and `tests/stage/`).
 
 Target end-state reached for the C ABI surface: `include/skippy/*` and `src/skippy/*` are completely removed from `llama_cpp/patches/`, replaced by upstream-prefixed C11/C++17 entry points in `include/llama-{stage,state,stage-plan,receipt}.h` and `common/stage-chat.h`, leaving `skippy_api` and `skippy-api-rs` as the sole C++23/Rust host runtime over upstream `llama.cpp`.
 
@@ -9,17 +9,17 @@ Target end-state reached for the C ABI surface: `include/skippy/*` and `src/skip
 | Bucket | Core | `model_support` | Total | Disposition |
 |---|---:|---:|---:|---|
 | `RETIRE-FULL` | 0 | 0 | **0** | Touches only `include/skippy/*`, `src/skippy/*`, build/tests — all retired/relocated |
-| `RETIRE-HOST-HALF` | 21 | 8 | **29** | Thin C ABI / host hook kept (`include/llama-*.h`, `common/stage-chat.h`); host logic in `skippy_api` |
+| `RETIRE-HOST-HALF` | 21 | 7 | **28** | Thin C ABI / host hook kept (`include/llama-*.h`, `common/stage-chat.h`); host logic in `skippy_api` |
 | `KEEP-LLAMA-INTERNAL` | 39 | 14 | **53** | Pure `llama`/`ggml`/Metal/CUDA/model-family/stage internals — stays in `llama_cpp/patches/` |
 | `UPSTREAM-FIX` | 5 | 0 | **5** | Standalone upstream `llama.cpp` fixes — stays until upstreamed |
-| **Total** | **65** | **22** | **87** | Zero unclassified |
+| **Total** | **65** | **21** | **86** | Zero unclassified |
 
 ## Ordered Retirement Waves
 
 | Wave | Scope | Patches Retired / Shrunk | Prerequisite |
 |---|---|---|---|
 | **R1** | Single-closure link seam (`skippy-api-rs` ↔ `skippy-ffi`) + `dynamic-loader` shim + rebase `origin/port/mesh-2907-facade-contracts` (`argmax_sampling.h`, `selected_log_probs.h`, `host_experts.h`, `llama/causal_readout.h`, `verify_rollback.h`) | Cutover seam (follow-up: `cards/R1b-redesign-dynamic-native-runtime.md`) | Wave 0 (`Justfile` + `.clang-tidy`) |
-| **R2** | Pilot: Whisper ASR wrapper (`model_support/0008` ex-`0009`) | Shrink `ms/0008` to build-only CMake; delete `skippy_asr_*` C ABI. **Done** (R2-B): `crates/skippy-runtime/src/speech_recognition.rs` calls `skippy-api-rs`, and `skippy-ffi` carries 147 bindings | Wave 0 + R1 (Phase B cutover) |
+| **R2** | Pilot: Whisper ASR wrapper (deleted `ms/0008` in `R5-2`) | **Done (`R2-B` + `R5-2`)**: `ms/0008` completely deleted (`whisper.cpp` built out-of-tree against `ggml` in `scripts/build-llama.sh`, packaged as sibling `libwhisper` in `package-native-runtime.sh`, 0 `WHOLE_ARCHIVE` inside `llama.cpp`); host wrapper in `skippy_api` (`asr.{h,cpp}`) & `skippy-api-rs` | `speech_recognition.rs` (via `skippy`) | Wave 0 + R1 (Phase B cutover) |
 | **R3a** | Argmax + selected logits (`0013` deleted, `0008` ex-`0010`) | **Done (`R4-2D` + `R4-ExecVerify`)**: deleted `0013` (`skippy_sampling_argmax`), stripped `0008` (ex-`0010`) (`argmax_sampling.h`, `selected_log_probs.h` covered; `llama_model_has_causal_attn` exported in `include/llama.h` & `src/llama-model.cpp`) | R1 |
 | **R3b** | Per-token logprobs (`model_support/0009` deleted) | **Done (R4-3B-D + `R4-ExecVerify`)**: `include/logprobs.h` + `include/logit_math.h` + `src/llama/logprobs.cpp` (`skippy_api` / `skippy-api-rs`); `skippy_session_take_token_logprobs`, `include/skippy/logprobs.h`, and `src/skippy/logprobs.cpp` retired in R4-3B-D; `model_support/0009` completely deleted in `R4-ExecVerify` | R1 + `logit_math` |
 | **R3c** | System One & Clef (`ms/0004`, deleted `ms/0005`, `ms/0010` ex-`0011`/`0012`) | **Done (R3-D Clef, R4-2D System One)**: shrunk `ms/0010` (ex-`0012`) to `llama_batch_ext_set_decision_order`; deleted `ms/0005` & shrunk `ms/0004` to `llama_diffusion_canvas_length`; retired `skippy_clef_*` (6), `skippy_system_one_*` (2), `FEATURE_CLEF_DECISIONS`, and `FEATURE_SYSTEM_ONE` (`native.rs` cut over to `skippy-api-rs`) | R1 |
@@ -30,6 +30,10 @@ Target end-state reached for the C ABI surface: `include/skippy/*` and `src/skip
 | **R4 Slice 4** | `speculative_decoding.cpp`, `verification.cpp`, resident prefix/checkpoint, verify window (`0007`/`0008`/`0015`/`0043` deleted, `0016` ex-`0020`, `0031` ex-`0035`, `0057` ex-`0064`, `0063` ex-`0070`) | **Done (4B-1 + 4B-2 + `R4-ExecVerify`)**: 4B-1 retired 13 memory/state/KV-page/CacheGen bindings (`68 -> 55`); 4B-2 retired 9 resident-prefix/checkpoint bindings (`55 -> 46`) and deleted 4 patches; `R4-ExecVerify` retired `include/skippy/speculative_decoding.h`, `src/skippy/{speculative_decoding,verification,state}.cpp`, and the 7 MTP/verify/trim bindings (`skippy_decode_step_sampled_mtp`, `skippy_decode_step_frame_sampled_mtp`, `skippy_verify_tokens`, `skippy_verify_tokens_frame_sampled`, `skippy_trim_session`, `skippy_retire_verify_checkpoint`, `skippy_session_verify_rollback_counts`), added `llama_{memory_needs_verify_checkpoint,verify_window_inplace_capacity,recurrent_seq_get_rolled_back_data}` (`llama-state.h`) and `llama_context_{set_,}mtp_context`, `llama_context_{set_external_mtp_capture,take_external_mtp_embeddings}` (`llama-stage.h`), deleted 8 patches (`107 -> 99`), and cut `skippy_api`, `skippy-api-rs`, and `crates/skippy-runtime` over (`46 -> 26` bindings) | R1 |
 | **R4 Slice 5** | Receipt recorder/replay host half (`model_support/0024`, ex-`0025`/`0026`) | **Done (R4-5A + R4-5B)**: pure receipt core in `skippy_api/{include,src}/receipts_*`, native wrapper in `include/llama/receipts{,_runtime}.h` + `src/llama/receipts{,_runtime}.cpp`, and Rust bridge in `skippy-api-rs` (`skippy::receipts`); `ms/0024` decoupled onto `include/llama-receipt.h`; all 18 `skippy_*receipt*` bindings retired (`+1` temporary `skippy_model_llama_context` retiring in Wave 2 `3C-3`) | R1 |
 | **R5+ (Post-R4)** | Path to version-bump `llama.cpp` upgrades (`cards/LLAMA-UPGRADE-PATH.md`, `cards/KEEP-INTERNAL-REDUCTION.md`, `cards/RECEIPT-AUDITING-PLUGIN.md`, `cards/R1b-redesign-dynamic-native-runtime.md`, `UPSTREAM.md`) | **Ready**: all `0` `skippy_*` bindings retired in `R4-3C-3`; next: close ABI/type/semantic guards, evict movable-out patches (`R5-1`..`R5-3`), upstream non-proprietary PRs (`R5-4`), squash subsystems (`R5-5`), and build uniform receipt-auditing plugin | Wave R4 (**0** `skippy_*` bindings) |
+
+### Patches Deleted in `R5-2` (`1`: `87 -> 86`)
+
+1. `model_support/0008-skippy-add-whisper-speech-recognition.patch` (externalised `whisper.cpp` out-of-tree against `ggml` in `scripts/build-llama.sh` and `package-native-runtime.sh`, removing `SKIPPY_WHISPER_SOURCE_DIR` and `WHOLE_ARCHIVE` from `src/CMakeLists.txt`; remaining `ms/0009..0022` renumbered to `ms/0008..0021`)
 
 ### Patches Deleted / Folded in `R4-Final + R5-0/R5-1` (`7`: `94 -> 87`)
 
@@ -132,7 +136,7 @@ After `R4-Final + R5-0/R5-1`, **65** core patches + **22** `model_support` patch
 | `0064-ggml-metal-ssm_conv_update-storing-its-next-states-i.patch` | `KEEP-LLAMA-INTERNAL` | — (ex-`0074`; `ggml-metal: ssm_conv_update, storing its next states in the`) | — |
 | `0065-llama-take-a-decode-s-conv-step-in-one-ssm_conv_upda.patch` | `KEEP-LLAMA-INTERNAL` | — (ex-`0075`; `llama: take a decode's conv step in one ssm_conv_update`) | — |
 
-## `model_support` Patches (`llama_cpp/patches/model_support/*.patch` — 22)
+## `model_support` Patches (`llama_cpp/patches/model_support/*.patch` — 21)
 
 | Patch | Bucket | `skippy_api` Destination / Notes | Live Rust Callers (`crates/skippy-runtime`) |
 |---|---|---|---|
@@ -143,21 +147,20 @@ After `R4-Final + R5-0/R5-1`, **65** core patches + **22** `model_support` patch
 | `0005-models-add-laya-decision-model-support.patch` | `RETIRE-HOST-HALF` | **Host half retired (R4-1D)**: keeps `tools/laya/laya.{h,cpp}` with `extern "C" LLAMA_API laya_c_*`. Destination: `skippy_api` (`laya.{h,cpp}`) & `skippy-api-rs` | `laya.rs` (via `skippy`) |
 | `0006-fix-muse-glimmer-parse-implicit-reasoning-continuati.patch` | `KEEP-LLAMA-INTERNAL` | — (`fix(muse-glimmer)`: parse implicit reasoning continuations) | — |
 | `0007-models-add-qwen3-moe-native-mtp.patch` | `KEEP-LLAMA-INTERNAL` | — (`models`: add Qwen3-MoE native MTP) | — |
-| `0008-skippy-add-whisper-speech-recognition.patch` | `RETIRE-HOST-HALF` | **Host half retired (R2-B)**: keeps `SKIPPY_WHISPER_SOURCE_DIR` CMake hook. Destination: `skippy_api` (`asr.{h,cpp}`) & `skippy-api-rs` | `speech_recognition.rs` (via `skippy`) |
-| `0009-models-expose-glm5-next-stage-graph-semantics.patch` | `RETIRE-HOST-HALF` | `include/llama/` (host wrapper) | `native.rs` |
-| `0010-skippy-add-clef-joint-decision-reads.patch` | `RETIRE-HOST-HALF` | **Host half retired (R3-D)**: keeps `enum llama_decision_order` + `llama_batch_ext_set_decision_order` in `include/llama.h`. Destination: `skippy_api` (`clef.{h,cpp}`) & `skippy-api-rs` | `clef.rs` (via `skippy`) |
-| `0011-models-expose-metis16-delegated-pass-layers.patch` | `KEEP-LLAMA-INTERNAL` | — (`models`: expose Metis16 delegated pass layers) | — |
-| `0012-test-skippy-cover-head-input-publication.patch` | `KEEP-LLAMA-INTERNAL` | `tests/stage/graph_build_inputs.cpp`, `tests/stage/graph_contract_cases.cmake` | — |
-| `0013-models-add-laguna-dflash-drafts.patch` | `RETIRE-HOST-HALF` | `include/verify_rollback.h` | `dflash.rs` |
-| `0014-models-add-dspine-block-parallel-drafter-support.patch` | `KEEP-LLAMA-INTERNAL` | — (`dflash`: add DSpine draft model support) | — |
-| `0015-models-shape-dflash-inkling2-zonos3-builders-for-stage-proof.patch` | `KEEP-LLAMA-INTERNAL` | — (`models`: shape dflash inkling2 zonos3 builders for stage) | — |
-| `0016-gemma4-register-shared-kv-pruning-inputs.patch` | `KEEP-LLAMA-INTERNAL` | — (`gemma4`: register request inputs for shared KV pruning) | — |
-| `0017-minimax-m3-load-indexer-tensors-by-attention-role.patch` | `KEEP-LLAMA-INTERNAL` | — (`minimax-m3`: load indexer tensors by attention role) | — |
-| `0018-inkling-preserve-media-aware-template-routing.patch` | `KEEP-LLAMA-INTERNAL` | — (`inkling`: preserve media-aware template routing) | — |
-| `0019-dspine-populate-the-graph-owned-lattice-stash.patch` | `KEEP-LLAMA-INTERNAL` | — (`dspine`: populate the graph-owned lattice stash) | — |
-| `0020-muse-glimmer-retain-token-aware-turn-boundaries.patch` | `KEEP-LLAMA-INTERNAL` | — (`muse-glimmer`: retain token-aware continuation and turn) | — |
-| `0021-models-preserve-checkpoint-layouts-and-head-scales.patch` | `KEEP-LLAMA-INTERNAL` | — (`models`: preserve checkpoint layouts and head scales) | — |
-| `0022-skippy-add-receipt-recorder-and-replay.patch` | `RETIRE-HOST-HALF` | **Host half retired (R4-5B / `R4-3C-3`)** (ex-`0024`): decoupled onto `include/llama-receipt.h`; host half moved to `skippy_api` (`receipts_*`, `llama/receipts{,_runtime}`) & `skippy-api-rs` (`skippy::receipts`) | `native/receipts*.rs` (via `skippy::receipts` + `StagedModel::llama_context()`) |
+| `0008-models-expose-glm5-next-stage-graph-semantics.patch` | `RETIRE-HOST-HALF` | `include/llama/` (ex-`0009`; host wrapper) | `native.rs` |
+| `0009-skippy-add-clef-joint-decision-reads.patch` | `RETIRE-HOST-HALF` | **Host half retired (R3-D)** (ex-`0010`): keeps `enum llama_decision_order` + `llama_batch_ext_set_decision_order` in `include/llama.h`. Destination: `skippy_api` (`clef.{h,cpp}`) & `skippy-api-rs` | `clef.rs` (via `skippy`) |
+| `0010-models-expose-metis16-delegated-pass-layers.patch` | `KEEP-LLAMA-INTERNAL` | — (ex-`0011`; `models`: expose Metis16 delegated pass layers) | — |
+| `0011-test-skippy-cover-head-input-publication.patch` | `KEEP-LLAMA-INTERNAL` | `tests/stage/graph_build_inputs.cpp`, `tests/stage/graph_contract_cases.cmake` (ex-`0012`) | — |
+| `0012-models-add-laguna-dflash-drafts.patch` | `RETIRE-HOST-HALF` | `include/verify_rollback.h` (ex-`0013`) | `dflash.rs` |
+| `0013-models-add-dspine-block-parallel-drafter-support.patch` | `KEEP-LLAMA-INTERNAL` | — (ex-`0014`; `dflash`: add DSpine draft model support) | — |
+| `0014-models-shape-dflash-inkling2-zonos3-builders-for-stage-proof.patch` | `KEEP-LLAMA-INTERNAL` | — (ex-`0015`; `models`: shape dflash inkling2 zonos3 builders for stage) | — |
+| `0015-gemma4-register-shared-kv-pruning-inputs.patch` | `KEEP-LLAMA-INTERNAL` | — (ex-`0016`; `gemma4`: register request inputs for shared KV pruning) | — |
+| `0016-minimax-m3-load-indexer-tensors-by-attention-role.patch` | `KEEP-LLAMA-INTERNAL` | — (ex-`0017`; `minimax-m3`: load indexer tensors by attention role) | — |
+| `0017-inkling-preserve-media-aware-template-routing.patch` | `KEEP-LLAMA-INTERNAL` | — (ex-`0018`; `inkling`: preserve media-aware template routing) | — |
+| `0018-dspine-populate-the-graph-owned-lattice-stash.patch` | `KEEP-LLAMA-INTERNAL` | — (ex-`0019`; `dspine`: populate the graph-owned lattice stash) | — |
+| `0019-muse-glimmer-retain-token-aware-turn-boundaries.patch` | `KEEP-LLAMA-INTERNAL` | — (ex-`0020`; `muse-glimmer`: retain token-aware continuation and turn) | — |
+| `0020-models-preserve-checkpoint-layouts-and-head-scales.patch` | `KEEP-LLAMA-INTERNAL` | — (ex-`0021`; `models`: preserve checkpoint layouts and head scales) | — |
+| `0021-skippy-add-receipt-recorder-and-replay.patch` | `RETIRE-HOST-HALF` | **Host half retired (R4-5B / `R4-3C-3`)** (ex-`0022`/`0024`): decoupled onto `include/llama-receipt.h`; host half moved to `skippy_api` (`receipts_*`, `llama/receipts{,_runtime}`) & `skippy-api-rs` (`skippy::receipts`) | `native/receipts*.rs` (via `skippy::receipts` + `StagedModel::llama_context()`) |
 
 ## `skippy-ffi` Symbol Coverage (`0` `skippy_*` bindings)
 

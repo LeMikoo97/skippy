@@ -31,6 +31,7 @@ OUT_DIR="$REPO_ROOT/dist/native-runtimes"
 BACKEND="${LLAMA_STAGE_BACKEND:-${SKIPPY_LLAMA_BACKEND:-cpu}}"
 TARGET_TRIPLE="${SKIPPY_NATIVE_RUNTIME_TARGET:-}"
 LLAMA_WORKDIR="${LLAMA_WORKDIR:-$REPO_ROOT/.deps/llama.cpp}"
+WHISPER_WORKDIR="${WHISPER_WORKDIR:-$REPO_ROOT/.deps/whisper.cpp}"
 
 usage() {
     cat >&2 <<'EOF'
@@ -798,6 +799,10 @@ license_paths=()
 mkdir -p "$stage_dir/licenses"
 cp "$LLAMA_WORKDIR/LICENSE" "$stage_dir/licenses/llama.cpp-LICENSE"
 license_paths+=("licenses/llama.cpp-LICENSE")
+if [[ -f "$WHISPER_WORKDIR/LICENSE" ]] && printf '%s\n' "${runtime_libraries[@]}" | grep -qE '(^|/)(lib)?whisper\.(dylib|so(\..*)?|dll)$'; then
+    cp "$WHISPER_WORKDIR/LICENSE" "$stage_dir/licenses/whisper.cpp-LICENSE"
+    license_paths+=("licenses/whisper.cpp-LICENSE")
+fi
 
 library_paths=()
 for library in "${runtime_libraries[@]}"; do

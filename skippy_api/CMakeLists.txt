@@ -164,9 +164,9 @@ if(SKIPPY_BUILD_LLAMA)
   #TODO, lets figure this out properly, aso I can just add_subdir
   set(SKIPPY_LLAMA_SOURCE_DIR "" CACHE PATH
         "Path to the prepared llama.cpp source checkout")
-  # Declared before llama.cpp is added: a path supplied here lets that tree
-  # build whisper.cpp and fold it into its own library, and the speech
-  # recognition block below then only links the `whisper` target it finds.
+  # Speech recognition source checkout; skippy_api builds whisper.cpp as a
+  # sibling archive against this tree's ggml targets in standalone mode, and
+  # compiles against its headers in prebuilt/dynamic modes.
   set(SKIPPY_WHISPER_SOURCE_DIR "" CACHE PATH
         "Path to the whisper.cpp source checkout that speech recognition is built from; OFF disables it")
 
@@ -264,8 +264,9 @@ if(SKIPPY_BUILD_LLAMA)
     endif()
     # A prebuilt build compiles against the headers only, like llama.cpp's: the
     # archive comes from the closure that links llama.cpp (skippy-ffi's
-    # native_link.rs links libwhisper.a, a dynamic bundle exports whisper_*),
-    # so building or linking whisper.cpp here would carry it twice.
+    # native_link.rs links libwhisper.a, a dynamic bundle ships sibling
+    # libwhisper.{dylib,so} / whisper.dll), so building or linking whisper.cpp
+    # here would carry it twice.
     if(NOT SKIPPY_PREBUILT_LLAMA)
       if(NOT TARGET whisper)
         # Satisfy whisper.cpp's find_package(ggml) with the in-tree targets. The
