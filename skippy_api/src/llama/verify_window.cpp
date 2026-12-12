@@ -1,6 +1,7 @@
 #include "llama/verify_window.h"
 
 #include "llama/logprobs.h"
+#include "llama/quiesced_context.h"
 #include "llama/signals.h"
 #include "skippy/narrow.h"
 
@@ -1001,16 +1002,19 @@ std::expected<void, StateFailure> borrowed_trim_sequence(llama_context* ctx, Seq
     if (ctx == nullptr) {
         return fail_with(StateErrorCode::InvalidArgument, "llama context is required");
     }
-    const std::int32_t raw_seq = std::to_underlying(seq_id);
-    if (raw_seq < 0) {
+    const auto valid_seq = skippy::ValidSequenceId::parse(seq_id);
+    if (!valid_seq) {
         return fail_with(StateErrorCode::InvalidArgument, "sequence id must be non-negative");
     }
-    llama_memory_t memory = llama_get_memory(ctx);
-    if (memory == nullptr) {
+    const auto start_pos = skippy::TokenPosition::parse(pos_start);
+    if (!start_pos) {
+        return fail_with(StateErrorCode::InvalidArgument, "position start must be non-negative");
+    }
+    if (llama_get_memory(ctx) == nullptr) {
         return fail_with(StateErrorCode::RuntimeError, "runtime memory is unavailable");
     }
-    llama_synchronize(ctx);
-    if (!llama_memory_seq_rm(memory, raw_seq, pos_start, -1)) {
+    if (!quiesced_memory_seq_rm(quiesce(*ctx), skippy::SequenceTarget::one(*valid_seq),
+                                skippy::PositionRange::from(*start_pos))) {
         return fail_with(StateErrorCode::RuntimeError, "failed to trim llama sequence memory");
     }
     return {};
@@ -1019,12 +1023,15 @@ std::expected<void, StateFailure> borrowed_trim_sequence(llama_context* ctx, Seq
 std::expected<void, StateFailure> borrowed_trim_attention_sequence(llama_context* ctx,
                                                                    SequenceId seq_id,
                                                                    llama_pos pos_start) noexcept {
-    if (ctx == nullptr || std::to_underlying(seq_id) < 0) {
-        return fail_with(StateErrorCode::InvalidArgument,
-                         "llama context and non-negative sequence id are required");
+    const auto valid_seq = skippy::ValidSequenceId::parse(seq_id);
+    const auto start_pos = skippy::TokenPosition::parse(pos_start);
+    if (ctx == nullptr || !valid_seq || !start_pos) {
+        return fail_with(
+            StateErrorCode::InvalidArgument,
+            "llama context, non-negative sequence id, and start position are required");
     }
-    llama_synchronize(ctx);
-    if (!llama_attention_seq_rm(ctx, std::to_underlying(seq_id), pos_start, -1)) {
+    if (!quiesced_attention_seq_rm(quiesce(*ctx), skippy::SequenceTarget::one(*valid_seq),
+                                   skippy::PositionRange::from(*start_pos))) {
         return fail_with(StateErrorCode::RuntimeError,
                          "failed to trim llama attention sequence memory");
     }

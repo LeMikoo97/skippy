@@ -2,6 +2,7 @@
 
 #include "llama/batch_limit.h"
 #include "llama/decode_checked.h"
+#include "llama/quiesced_context.h"
 #include "normalize.h"
 #include "rerank_template.h"
 #include "skippy/narrow.h"
@@ -116,9 +117,8 @@ private:
 }
 
 void clear_context_memory(llama_context* ctx) noexcept {
-    if (llama_memory_t memory = llama_get_memory(ctx)) {
-        llama_synchronize(ctx);
-        llama_memory_clear(memory, true);
+    if (ctx != nullptr) {
+        quiesced_memory_clear(quiesce(*ctx), true);
     }
 }
 

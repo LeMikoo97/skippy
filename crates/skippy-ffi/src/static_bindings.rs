@@ -192,13 +192,7 @@ pub unsafe fn mtmd_helper_get_decode_budget(
 /// The callback must satisfy the usual FFI callback contract for the loaded
 /// runtime's logging entrypoints.
 pub unsafe fn mtmd_helper_log_set(log_callback: LlamaLogCallback, user_data: *mut c_void) {
-    // The llama and mtmd translation units each carry their own copy of
-    // `ggml_log_callback` (and its `ggml_log_level` parameter enum). Both are
-    // ABI-identical: the enum is `repr(u32)` over the same C enumeration, and
-    // `Option<extern "C" fn>` is FFI-safe. Adapt the facade's callback type
-    // to the mtmd copy for this call.
-    let adapted: mtmd::ggml_log_callback = unsafe { std::mem::transmute(log_callback) };
-    unsafe { mtmd::mtmd_helper_log_set(adapted, user_data) }
+    unsafe { mtmd::mtmd_helper_log_set(log_callback, user_data) }
 }
 
 /// # Safety
@@ -403,19 +397,8 @@ pub unsafe extern "C" fn llama_model_dflash_selector_top_k(model: *const Opaque)
     unsafe { llama::llama_model_dflash_selector_top_k(model.cast()) }
 }
 
-// `src/llama-ext.h` is a C++ staging header, so its entry points keep C++
-// linkage and are bound by their decorated names: Itanium for GCC, Clang and
-// MinGW, MSVC for MSVC-ABI Windows. Both decorations encode the parameter
-// types, so parameter changes fail to link. Itanium names omit the return type;
-// keep it synchronized with the upstream declaration separately.
-#[cfg(not(target_env = "msvc"))]
-unsafe extern "C" {
-    #[link_name = "_Z25llama_layer_inp_publishedP13llama_contextj"]
-    pub fn llama_layer_inp_published(ctx: *mut Opaque, lid: u32) -> bool;
-}
-
-#[cfg(target_env = "msvc")]
-unsafe extern "C" {
-    #[link_name = "?llama_layer_inp_published@@YA_NPEAUllama_context@@I@Z"]
-    pub fn llama_layer_inp_published(ctx: *mut Opaque, lid: u32) -> bool;
+/// # Safety
+/// `ctx` must be a live upstream llama context owned by this runtime.
+pub unsafe extern "C" fn llama_layer_inp_published(ctx: *mut Opaque, lid: u32) -> bool {
+    unsafe { llama::llama_layer_inp_published(ctx.cast(), lid) }
 }

@@ -368,7 +368,7 @@ index 000000000..7e3fb4698
 +
 +        // PREFILL: forward the prompt only, no SC, writing each layer's K,V to the store (logits unused,
 +        // request just the last row so n_outputs > 0).
-+        llama_diffusion_set_phase(model, /*PKV_PREFILL=*/1, P, /*off=*/0);  // single-shot: whole prompt at once
++        llama_diffusion_set_phase(model, LLAMA_DIFFUSION_PHASE_PREFILL, P, /*off=*/0);  // single-shot: whole prompt at once
 +        llama_diffusion_set_sc(model, nullptr, /*use_sc=*/0.0f, /*temp_inv=*/1.0f, /*enabled=*/false);
 +        {
 +            llama_batch pre = llama_batch_init(P, 0, 1);
@@ -385,7 +385,7 @@ index 000000000..7e3fb4698
 +        }
 +
 +        // DECODE: forward the canvas only (P..P+C-1), reading the cached prompt K,V (SC enabled if given)
-+        llama_diffusion_set_phase(model, /*PKV_DECODE=*/2, P, 0);
++        llama_diffusion_set_phase(model, LLAMA_DIFFUSION_PHASE_DECODE, P, 0);
 +        if (prev_path) {
 +            llama_diffusion_set_sc(model, prev_logits.data(), /*use_sc=*/1.0f, /*temp_inv=*/1.0f, /*enabled=*/true);
 +            fprintf(stderr, "self-conditioning ENABLED from %s\n", prev_path);
@@ -408,7 +408,7 @@ index 000000000..7e3fb4698
 +            }
 +            llama_batch_free(dec);
 +        }
-+        llama_diffusion_set_phase(model, /*PKV_UNIFIED=*/0, 0, 0);
++        llama_diffusion_set_phase(model, LLAMA_DIFFUSION_PHASE_UNIFIED, 0, 0);
 +    }
 +    fclose(out);
 +    fprintf(stderr, "wrote %d x %d float32 logits to %s\n", C, n_vocab, out_path);
@@ -579,7 +579,7 @@ index 000000000..8a430b504
 +                if (cur_prompt[i] != req[hdr + i]) new_block = true;
 +            }
 +            if (new_block) {
-+                llama_diffusion_set_phase(model, /*PKV_PREFILL=*/1, P, /*off=*/0);  // single-shot prefill
++                llama_diffusion_set_phase(model, LLAMA_DIFFUSION_PHASE_PREFILL, P, /*off=*/0);  // single-shot prefill
 +                llama_diffusion_set_sc(model, sc_cache.data(), 0.0f, 1.0f, false); // prompt has no SC
 +                batch.n_tokens = P;
 +                for (int i = 0; i < P; ++i) {
@@ -598,7 +598,7 @@ index 000000000..8a430b504
 +                cur_prompt.assign(req.begin() + hdr, req.begin() + hdr + P);
 +            }
 +            // DECODE: forward the canvas only (pos P..P+C-1), reading the cached prompt K,V.
-+            llama_diffusion_set_phase(model, /*PKV_DECODE=*/2, P, 0);
++            llama_diffusion_set_phase(model, LLAMA_DIFFUSION_PHASE_DECODE, P, 0);
 +            llama_diffusion_set_sc(model, sc_cache.data(), use_sc ? 1.0f : 0.0f,
 +                                   use_sc ? 1.0f / prev_temp : 1.0f, true);
 +            batch.n_tokens = C;
@@ -1821,7 +1821,7 @@ index 0ff57d953..cf5c0e149 100644
 +    // single-exit cleanup: free the host batch and leave the model in the unified, SC-off state
 +    auto finish = [&]() {
 +        llama_diffusion_set_sc(model, nullptr, 0.0f, 1.0f, false);
-+        llama_diffusion_set_phase(model, /*PKV_UNIFIED=*/0, 0, 0);
++        llama_diffusion_set_phase(model, LLAMA_DIFFUSION_PHASE_UNIFIED, 0, 0);
 +        llama_batch_free(batch);
 +    };
 +
@@ -1838,7 +1838,7 @@ index 0ff57d953..cf5c0e149 100644
 +        bool prefill_ok = true;
 +        for (int32_t s = 0; s < n_input && prefill_ok; s += U) {
 +            const int32_t u = std::min(U, n_input - s);
-+            llama_diffusion_set_phase(model, /*PKV_PREFILL=*/1, n_input, /*off=*/s);
++            llama_diffusion_set_phase(model, LLAMA_DIFFUSION_PHASE_PREFILL, n_input, /*off=*/s);
 +            batch.n_tokens = u;
 +            for (int32_t i = 0; i < u; i++) {
 +                batch.token[i]     = input_tokens[s + i];
@@ -1871,7 +1871,7 @@ index 0ff57d953..cf5c0e149 100644
 +        const float   temp_inv = 1.0f / t;
 +
 +        if (params.kv_cache) {
-+            llama_diffusion_set_phase(model, /*PKV_DECODE=*/2, n_input, 0);
++            llama_diffusion_set_phase(model, LLAMA_DIFFUSION_PHASE_DECODE, n_input, 0);
 +            batch.n_tokens = C;
 +            for (int32_t i = 0; i < C; i++) {
 +                batch.token[i]     = current_canvas[i];
@@ -2312,7 +2312,7 @@ diff --git a/include/llama.h b/include/llama.h
 index 994b2ef4a..d68caa838 100644
 --- a/include/llama.h
 +++ b/include/llama.h
-@@ -603,6 +603,55 @@ extern "C" {
+@@ -603,6 +603,59 @@ extern "C" {
      LLAMA_API const struct llama_vocab * llama_model_get_vocab(const struct llama_model * model);
      LLAMA_API enum llama_rope_type       llama_model_rope_type(const struct llama_model * model);
  
@@ -2349,15 +2349,19 @@ index 994b2ef4a..d68caa838 100644
 +                             float     inv_temp);
 +
 +    // DiffusionGemma prompt KV caching: select the forward phase for the next llama_decode (P = block
-+    // prompt length, used to size the store; no-op otherwise).  0 = UNIFIED (no-cache [prompt|canvas]),
-+    // 1 = PREFILL (forward the prompt chunk starting at off, writing the K,V store causally),  2 = DECODE
-+    // (forward the canvas, read the cached prompt K,V).  off is the chunk's global start (PREFILL only;
-+    // pass 0 for an unchunked single-shot prefill).
++    // prompt length, used to size the store; no-op otherwise).  off is the chunk's global start
++    // (PREFILL only; pass 0 for an unchunked single-shot prefill).
++    enum llama_diffusion_phase {
++        LLAMA_DIFFUSION_PHASE_UNIFIED = 0,
++        LLAMA_DIFFUSION_PHASE_PREFILL = 1,
++        LLAMA_DIFFUSION_PHASE_DECODE  = 2,
++    };
++
 +    LLAMA_API void llama_diffusion_set_phase(
-+            struct llama_model * model,
-+                           int   phase,
-+                       int32_t   P,
-+                       int32_t   off);
++                  struct llama_model * model,
++          enum llama_diffusion_phase   phase,
++                             int32_t   P,
++                             int32_t   off);
 +
 +    // DiffusionGemma prompt-KV store bytes per prompt token (0 for other models). Pass use_f16 = whether
 +    // flash attention is enabled (the store is F16 under FA, F32 otherwise). Sizes context against the store.
@@ -2521,7 +2525,7 @@ new file mode 100644
 index 000000000..02ba1e47c
 --- /dev/null
 +++ b/src/models/diffusion-gemma.cpp
-@@ -0,0 +1,850 @@
+@@ -0,0 +1,865 @@
 +#include "models.h"
 +#include "gemma4-common.h"
 +
@@ -3363,12 +3367,27 @@ index 000000000..02ba1e47c
 +// Public API: select the prompt-KV-caching phase for the next llama_decode (no-op otherwise). UNIFIED =
 +// no-cache forward; PREFILL writes the prompt K,V store chunk at off (P = whole-prompt length, sizes the
 +// store); DECODE reads it. The store itself is allocated lazily from the PREFILL graph (type follows FA).
-+void llama_diffusion_set_phase(struct llama_model * model, int phase, int32_t P, int32_t off) {
++void llama_diffusion_set_phase(struct llama_model * model, enum llama_diffusion_phase phase, int32_t P, int32_t off) {
 +    auto * dm = dynamic_cast<llama_model_diffusion_gemma *>(model);
 +    if (!dm) {
 +        return;
 +    }
-+    dm->pkv_phase       = (llama_model_diffusion_gemma::pkv_phase_t) phase;
++    static_assert((int) LLAMA_DIFFUSION_PHASE_UNIFIED == (int) llama_model_diffusion_gemma::PKV_UNIFIED);
++    static_assert((int) LLAMA_DIFFUSION_PHASE_PREFILL == (int) llama_model_diffusion_gemma::PKV_PREFILL);
++    static_assert((int) LLAMA_DIFFUSION_PHASE_DECODE  == (int) llama_model_diffusion_gemma::PKV_DECODE);
++    switch (phase) {
++        case LLAMA_DIFFUSION_PHASE_UNIFIED:
++            dm->pkv_phase = llama_model_diffusion_gemma::PKV_UNIFIED;
++            break;
++        case LLAMA_DIFFUSION_PHASE_PREFILL:
++            dm->pkv_phase = llama_model_diffusion_gemma::PKV_PREFILL;
++            break;
++        case LLAMA_DIFFUSION_PHASE_DECODE:
++            dm->pkv_phase = llama_model_diffusion_gemma::PKV_DECODE;
++            break;
++        default:
++            GGML_ABORT("invalid llama_diffusion_phase: %d", (int) phase);
++    }
 +    dm->pkv_P           = P;
 +    dm->pkv_prefill_off = off;   // PREFILL chunk start; ignored by UNIFIED/DECODE
 +}

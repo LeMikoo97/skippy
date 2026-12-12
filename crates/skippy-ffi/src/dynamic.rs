@@ -4,7 +4,10 @@ use std::{
     sync::OnceLock,
 };
 
-use crate::llama_draft::LlamaDraftApi;
+use crate::llama_draft::{
+    LlamaBatch, LlamaContextParams, LlamaDraftApi, LlamaModelParams, LlamaPos, LlamaSeqId,
+    LlamaToken,
+};
 use crate::{
     ABI_VERSION_MAJOR, ABI_VERSION_MINOR, ABI_VERSION_PATCH, AbiVersion, LlamaLogCallback,
     LlamaModelQuantizeParams, LlamaPerfContextFn, MtmdBitmap, MtmdContext, MtmdContextParams,
@@ -70,19 +73,41 @@ fn symbols() -> &'static Symbols {
         .expect("Skippy native runtime library has not been loaded")
 }
 
-type LlamaSkippyAbiVersionFn = unsafe extern "C" fn() -> AbiVersion;
-type LlamaSkippyAbiFingerprintFn = unsafe extern "C" fn() -> u64;
-
-fn check_runtime_abi(libraries: &[Library]) -> Result<(), NativeRuntimeLoadError> {
-    let mut abi_version = None;
+fn lookup_from_libraries<Sym>(libraries: &[Library], name: &[u8]) -> Option<Sym>
+where
+    Sym: Copy + 'static,
+{
     for library in libraries.iter().rev() {
-        if let Ok(symbol) =
-            unsafe { library.get::<LlamaSkippyAbiVersionFn>(b"llama_skippy_abi_version\0") }
-        {
-            abi_version = Some(unsafe { symbol() });
-            break;
+        if let Ok(symbol) = unsafe { library.get::<Sym>(name) } {
+            return Some(*symbol);
         }
     }
+    None
+}
+
+macro_rules! load_checked_symbol {
+    ($libraries:expr, $ns:ident :: $name:ident ($($arg_ty:ty),* $(,)?) $(-> $ret:ty)?) => {{
+        const _: () = {
+            #[allow(dead_code)]
+            fn _verify_sig<const CHECK: usize>() {
+                $crate::abi_sig::verify_native_fn_ty!(
+                    unsafe extern "C" fn($($arg_ty),*) $(-> $ret)?,
+                    $crate::bindings::$ns::$name,
+                    $(($arg_ty))*
+                );
+            }
+        };
+        lookup_from_libraries::<unsafe extern "C" fn($($arg_ty),*) $(-> $ret)?>(
+            $libraries,
+            concat!(stringify!($name), "\0").as_bytes(),
+        )
+    }};
+}
+
+fn check_runtime_abi(libraries: &[Library]) -> Result<(), NativeRuntimeLoadError> {
+    let abi_version =
+        load_checked_symbol!(libraries, skippy::llama_skippy_abi_version() -> AbiVersion)
+            .map(|symbol| unsafe { symbol() });
     let Some(version) = abi_version else {
         return Err(NativeRuntimeLoadError::Load(
             "native runtime symbol not found: llama_skippy_abi_version".to_string(),
@@ -99,15 +124,9 @@ fn check_runtime_abi(libraries: &[Library]) -> Result<(), NativeRuntimeLoadError
             ABI_VERSION_PATCH,
         )));
     }
-    let mut abi_fingerprint = None;
-    for library in libraries.iter().rev() {
-        if let Ok(symbol) =
-            unsafe { library.get::<LlamaSkippyAbiFingerprintFn>(b"llama_skippy_abi_fingerprint\0") }
-        {
-            abi_fingerprint = Some(unsafe { symbol() });
-            break;
-        }
-    }
+    let abi_fingerprint =
+        load_checked_symbol!(libraries, skippy::llama_skippy_abi_fingerprint() -> u64)
+            .map(|symbol| unsafe { symbol() });
     let Some(fingerprint) = abi_fingerprint else {
         return Err(NativeRuntimeLoadError::Load(
             "native runtime symbol not found: llama_skippy_abi_fingerprint".to_string(),
@@ -128,7 +147,7 @@ fn check_runtime_abi(libraries: &[Library]) -> Result<(), NativeRuntimeLoadError
 }
 
 macro_rules! dynamic_symbols {
-    ($($name:ident($($arg:ident: $arg_ty:ty),* $(,)?) $(-> $ret:ty)?;)+) => {
+    ($($ns:ident :: $name:ident($($arg:ident: $arg_ty:ty),* $(,)?) $(-> $ret:ty)?;)+) => {
         #[allow(non_snake_case)]
         struct Symbols {
             _libraries: Vec<Library>,
@@ -154,23 +173,13 @@ macro_rules! dynamic_symbols {
                 }
                 check_runtime_abi(&libraries)?;
                 $(
-                    let mut $name = None;
-                    for library in libraries.iter().rev() {
-                        if let Ok(symbol) = unsafe {
-                            library.get::<unsafe extern "C" fn($($arg_ty),*) $(-> $ret)?>(
-                                concat!(stringify!($name), "\0").as_bytes(),
-                            )
-                        } {
-                            $name = Some(*symbol);
-                            break;
-                        }
-                    };
-                    let $name = $name.ok_or_else(|| {
-                        NativeRuntimeLoadError::Load(format!(
-                            "native runtime symbol not found: {}",
-                            stringify!($name),
-                        ))
-                    })?;
+                    let $name = load_checked_symbol!(&libraries, $ns::$name($($arg_ty),*) $(-> $ret)?)
+                        .ok_or_else(|| {
+                            NativeRuntimeLoadError::Load(format!(
+                                "native runtime symbol not found: {}",
+                                stringify!($name),
+                            ))
+                        })?;
                 )+
                 Ok(Self {
                     _libraries: libraries,
@@ -189,53 +198,53 @@ macro_rules! dynamic_symbols {
 }
 
 dynamic_symbols! {
-    llama_get_embeddings_ith(ctx: *mut Opaque, index: i32) -> *mut f32;
-    llama_n_batch(ctx: *const Opaque) -> u32;
-    llama_set_embeddings(ctx: *mut Opaque, embeddings: bool);
-    llama_model_get_vocab(model: *const Opaque) -> *const Opaque;
-    llama_vocab_n_tokens(vocab: *const Opaque) -> i32;
-    llama_log_set(log_callback: LlamaLogCallback, user_data: *mut c_void);
-    ggml_log_set(log_callback: LlamaLogCallback, user_data: *mut c_void);
-    llama_model_quantize_default_params() -> LlamaModelQuantizeParams;
-    llama_model_quantize(fname_inp: *const c_char, fname_out: *const c_char, params: *const LlamaModelQuantizeParams) -> u32;
-    llama_skippy_abi_version() -> AbiVersion;
-    llama_skippy_abi_fingerprint() -> u64;
-    mtmd_default_marker() -> *const c_char;
-    mtmd_helper_log_set(log_callback: LlamaLogCallback, user_data: *mut c_void);
-    mtmd_context_params_default() -> MtmdContextParams;
-    mtmd_gen_audio_get_info(ctx: *const MtmdContext) -> MtmdGenAudioInfo;
-    mtmd_helper_gen_audio_init(lctx: *mut Opaque, mctx: *mut MtmdContext) -> *mut MtmdHelperGenAudio;
-    mtmd_helper_gen_audio_inp_default() -> MtmdHelperGenAudioInput;
-    mtmd_helper_gen_audio_free(ctx: *mut MtmdHelperGenAudio);
-    mtmd_helper_gen_audio_reset(ctx: *mut MtmdHelperGenAudio);
-    mtmd_helper_gen_audio_set_input(ctx: *mut MtmdHelperGenAudio, input: *const MtmdHelperGenAudioInput) -> i32;
-    mtmd_helper_gen_audio_step_prompt(ctx: *mut MtmdHelperGenAudio, n_batch: i32) -> i32;
-    mtmd_helper_gen_audio_step_gen(ctx: *mut MtmdHelperGenAudio, sampled: i32, h_state_in: *const f32, h_state_out: *mut *const f32, out_stop: *mut bool) -> i32;
-    mtmd_helper_gen_audio_get_output(ctx: *mut MtmdHelperGenAudio, out_sample_rate: *mut i32, out_data: *mut *const c_char, out_data_len: *mut usize, out_n_samples: *mut i64) -> i32;
-    mtmd_init_from_file(mmproj_fname: *const c_char, text_model: *const Opaque, ctx_params: MtmdContextParams) -> *mut MtmdContext;
-    mtmd_free(ctx: *mut MtmdContext);
-    mtmd_helper_init_opt_default() -> MtmdHelperInitOpt;
-    mtmd_helper_bitmap_init_from_buf(ctx: *mut MtmdContext, buf: *const u8, len: usize, placeholder: bool, opt: MtmdHelperInitOpt) -> MtmdHelperBitmapWrapper;
-    mtmd_helper_video_free(video: *mut MtmdHelperVideo);
-    mtmd_bitmap_free(bitmap: *mut MtmdBitmap);
-    mtmd_bitmap_get_n_bytes(bitmap: *const MtmdBitmap) -> usize;
-    mtmd_input_chunks_init() -> *mut MtmdInputChunks;
-    mtmd_input_chunks_free(chunks: *mut MtmdInputChunks);
-    mtmd_tokenize(ctx: *mut MtmdContext, output: *mut MtmdInputChunks, text: *const MtmdInputText, bitmaps: *const *const MtmdBitmap, n_bitmaps: usize) -> c_int;
-    mtmd_helper_get_n_tokens(chunks: *const MtmdInputChunks) -> usize;
-    mtmd_helper_get_n_pos(chunks: *const MtmdInputChunks) -> i32;
-    mtmd_input_chunks_size(chunks: *const MtmdInputChunks) -> usize;
-    mtmd_input_chunks_get(chunks: *const MtmdInputChunks, index: usize) -> *const Opaque;
-    mtmd_decode_use_mrope(ctx: *const MtmdContext) -> bool;
-    mtmd_input_chunk_get_type(chunk: *const Opaque) -> MtmdInputChunkType;
-    mtmd_input_chunk_get_n_tokens(chunk: *const Opaque) -> usize;
-    mtmd_input_chunk_get_tokens_text(chunk: *const Opaque, out_count: *mut usize) -> *const i32;
-    mtmd_input_chunk_get_tokens_image(chunk: *const Opaque) -> *const Opaque;
-    mtmd_helper_image_get_decoder_pos(image: *const Opaque, pos_0: i32, out_pos: *mut MtmdDecoderPos);
-    mtmd_helper_eval_chunks(ctx: *mut MtmdContext, lctx: *mut Opaque, chunks: *const MtmdInputChunks, n_past: i32, seq_id: i32, n_batch: i32, logits_last: bool, new_n_past: *mut i32) -> c_int;
-    mtmd_helper_eval_chunk_single(ctx: *mut MtmdContext, lctx: *mut Opaque, chunk: *const Opaque, n_past: i32, seq_id: i32, n_batch: i32, logits_last: bool, new_n_past: *mut i32) -> c_int;
-    mtmd_helper_eval_chunk_single_with_callback(ctx: *mut MtmdContext, lctx: *mut Opaque, chunk: *const Opaque, n_past: i32, seq_id: i32, n_batch: i32, logits_last: bool, new_n_past: *mut i32, callback: Option<unsafe extern "C" fn(i32, *mut c_void) -> c_int>, user_data: *mut c_void) -> c_int;
-    mtmd_helper_get_decode_budget(mmproj_fname: *const c_char, ctx_params: MtmdContextParams) -> MtmdHelperDecodeBudget;
+    llama::llama_get_embeddings_ith(ctx: *mut Opaque, index: i32) -> *mut f32;
+    llama::llama_n_batch(ctx: *const Opaque) -> u32;
+    llama::llama_set_embeddings(ctx: *mut Opaque, embeddings: bool);
+    llama::llama_model_get_vocab(model: *const Opaque) -> *const Opaque;
+    llama::llama_vocab_n_tokens(vocab: *const Opaque) -> i32;
+    llama::llama_log_set(log_callback: LlamaLogCallback, user_data: *mut c_void);
+    llama::ggml_log_set(log_callback: LlamaLogCallback, user_data: *mut c_void);
+    llama::llama_model_quantize_default_params() -> LlamaModelQuantizeParams;
+    llama::llama_model_quantize(fname_inp: *const c_char, fname_out: *const c_char, params: *const LlamaModelQuantizeParams) -> u32;
+    skippy::llama_skippy_abi_version() -> AbiVersion;
+    skippy::llama_skippy_abi_fingerprint() -> u64;
+    mtmd::mtmd_default_marker() -> *const c_char;
+    mtmd::mtmd_helper_log_set(log_callback: LlamaLogCallback, user_data: *mut c_void);
+    mtmd::mtmd_context_params_default() -> MtmdContextParams;
+    mtmd::mtmd_gen_audio_get_info(ctx: *const MtmdContext) -> MtmdGenAudioInfo;
+    mtmd::mtmd_helper_gen_audio_init(lctx: *mut Opaque, mctx: *mut MtmdContext) -> *mut MtmdHelperGenAudio;
+    mtmd::mtmd_helper_gen_audio_inp_default() -> MtmdHelperGenAudioInput;
+    mtmd::mtmd_helper_gen_audio_free(ctx: *mut MtmdHelperGenAudio);
+    mtmd::mtmd_helper_gen_audio_reset(ctx: *mut MtmdHelperGenAudio);
+    mtmd::mtmd_helper_gen_audio_set_input(ctx: *mut MtmdHelperGenAudio, input: *const MtmdHelperGenAudioInput) -> i32;
+    mtmd::mtmd_helper_gen_audio_step_prompt(ctx: *mut MtmdHelperGenAudio, n_batch: i32) -> i32;
+    mtmd::mtmd_helper_gen_audio_step_gen(ctx: *mut MtmdHelperGenAudio, sampled: i32, h_state_in: *const f32, h_state_out: *mut *const f32, out_stop: *mut bool) -> i32;
+    mtmd::mtmd_helper_gen_audio_get_output(ctx: *mut MtmdHelperGenAudio, out_sample_rate: *mut i32, out_data: *mut *const c_char, out_data_len: *mut usize, out_n_samples: *mut i64) -> i32;
+    mtmd::mtmd_init_from_file(mmproj_fname: *const c_char, text_model: *const Opaque, ctx_params: MtmdContextParams) -> *mut MtmdContext;
+    mtmd::mtmd_free(ctx: *mut MtmdContext);
+    mtmd::mtmd_helper_init_opt_default() -> MtmdHelperInitOpt;
+    mtmd::mtmd_helper_bitmap_init_from_buf(ctx: *const MtmdContext, buf: *const u8, len: usize, placeholder: bool, opt: MtmdHelperInitOpt) -> MtmdHelperBitmapWrapper;
+    mtmd::mtmd_helper_video_free(video: *mut MtmdHelperVideo);
+    mtmd::mtmd_bitmap_free(bitmap: *mut MtmdBitmap);
+    mtmd::mtmd_bitmap_get_n_bytes(bitmap: *const MtmdBitmap) -> usize;
+    mtmd::mtmd_input_chunks_init() -> *mut MtmdInputChunks;
+    mtmd::mtmd_input_chunks_free(chunks: *mut MtmdInputChunks);
+    mtmd::mtmd_tokenize(ctx: *const MtmdContext, output: *mut MtmdInputChunks, text: *const MtmdInputText, bitmaps: *const *const MtmdBitmap, n_bitmaps: usize) -> c_int;
+    mtmd::mtmd_helper_get_n_tokens(chunks: *const MtmdInputChunks) -> usize;
+    mtmd::mtmd_helper_get_n_pos(chunks: *const MtmdInputChunks) -> i32;
+    mtmd::mtmd_input_chunks_size(chunks: *const MtmdInputChunks) -> usize;
+    mtmd::mtmd_input_chunks_get(chunks: *const MtmdInputChunks, index: usize) -> *const Opaque;
+    mtmd::mtmd_decode_use_mrope(ctx: *const MtmdContext) -> bool;
+    mtmd::mtmd_input_chunk_get_type(chunk: *const Opaque) -> MtmdInputChunkType;
+    mtmd::mtmd_input_chunk_get_n_tokens(chunk: *const Opaque) -> usize;
+    mtmd::mtmd_input_chunk_get_tokens_text(chunk: *const Opaque, out_count: *mut usize) -> *const i32;
+    mtmd::mtmd_input_chunk_get_tokens_image(chunk: *const Opaque) -> *const Opaque;
+    mtmd::mtmd_helper_image_get_decoder_pos(image: *const Opaque, pos_0: i32, out_pos: *mut MtmdDecoderPos);
+    mtmd::mtmd_helper_eval_chunks(ctx: *mut MtmdContext, lctx: *mut Opaque, chunks: *const MtmdInputChunks, n_past: i32, seq_id: i32, n_batch: i32, logits_last: bool, new_n_past: *mut i32) -> c_int;
+    mtmd::mtmd_helper_eval_chunk_single(ctx: *mut MtmdContext, lctx: *mut Opaque, chunk: *const Opaque, n_past: i32, seq_id: i32, n_batch: i32, logits_last: bool, new_n_past: *mut i32) -> c_int;
+    mtmd::mtmd_helper_eval_chunk_single_with_callback(ctx: *mut MtmdContext, lctx: *mut Opaque, chunk: *const Opaque, n_past: i32, seq_id: i32, n_batch: i32, logits_last: bool, new_n_past: *mut i32, callback: Option<unsafe extern "C" fn(i32, *mut c_void) -> c_int>, user_data: *mut c_void) -> c_int;
+    mtmd::mtmd_helper_get_decode_budget(mmproj_fname: *const c_char, ctx_params: MtmdContextParams) -> MtmdHelperDecodeBudget;
 }
 
 // -----------------------------------------------------------------------
@@ -243,19 +252,12 @@ dynamic_symbols! {
 // Older runtimes may lack these and callers must check availability first.
 // -----------------------------------------------------------------------
 
-pub(crate) type LlamaModelStateFn = unsafe extern "C" fn(model: *const Opaque) -> bool;
-
 impl Symbols {
     fn lookup_optional<Sym>(&self, name: &[u8]) -> Option<Sym>
     where
         Sym: Copy + 'static,
     {
-        for library in self._libraries.iter().rev() {
-            if let Ok(sym) = unsafe { library.get::<Sym>(name) } {
-                return Some(*sym);
-            }
-        }
-        None
+        lookup_from_libraries(&self._libraries, name)
     }
 
     /// Whether `name` resolves in any loaded library, without binding a
@@ -307,114 +309,66 @@ pub fn lookup_loaded_symbol(name_with_nul: &[u8]) -> *const c_void {
 /// Graph reuse counters. Optional: a runtime that predates this symbol must
 /// still load, since the counters are telemetry and never a correctness input.
 pub fn llama_perf_context_optional() -> Option<LlamaPerfContextFn> {
+    const _: () = {
+        #[allow(dead_code)]
+        fn _verify_sig<const CHECK: usize>() {
+            crate::abi_sig::verify_native_fn_ty!(
+                LlamaPerfContextFn,
+                crate::bindings::llama::llama_perf_context,
+                (*const Opaque)
+            );
+        }
+    };
     static CACHE: OnceLock<Option<LlamaPerfContextFn>> = OnceLock::new();
     *CACHE.get_or_init(|| symbols().lookup_optional::<LlamaPerfContextFn>(b"llama_perf_context\0"))
 }
 
-pub(crate) fn llama_model_is_recurrent_fn() -> Option<LlamaModelStateFn> {
-    static CACHE: OnceLock<Option<LlamaModelStateFn>> = OnceLock::new();
-    *CACHE.get_or_init(|| {
-        symbols().lookup_optional::<LlamaModelStateFn>(b"llama_model_is_recurrent\0")
-    })
+macro_rules! optional_checked_fns {
+    ($(
+        $getter:ident => $ns:ident :: $name:ident ($($arg_ty:ty),* $(,)?) $(-> $ret:ty)?;
+    )+) => {
+        $(
+            pub(crate) fn $getter() -> Option<unsafe extern "C" fn($($arg_ty),*) $(-> $ret)?> {
+                static CACHE: OnceLock<Option<unsafe extern "C" fn($($arg_ty),*) $(-> $ret)?>> =
+                    OnceLock::new();
+                *CACHE.get_or_init(|| {
+                    load_checked_symbol!(&symbols()._libraries, $ns::$name($($arg_ty),*) $(-> $ret)?)
+                })
+            }
+        )+
+    };
 }
 
-pub(crate) fn llama_model_is_hybrid_fn() -> Option<LlamaModelStateFn> {
-    static CACHE: OnceLock<Option<LlamaModelStateFn>> = OnceLock::new();
-    *CACHE
-        .get_or_init(|| symbols().lookup_optional::<LlamaModelStateFn>(b"llama_model_is_hybrid\0"))
+optional_checked_fns! {
+    llama_model_is_recurrent_fn => llama::llama_model_is_recurrent(*const Opaque) -> bool;
+    llama_model_is_hybrid_fn => llama::llama_model_is_hybrid(*const Opaque) -> bool;
+    llama_model_is_diffusion_fn => llama::llama_model_is_diffusion(*const Opaque) -> bool;
+    llama_model_meta_val_str_fn => llama::llama_model_meta_val_str(*const Opaque, *const c_char, *mut c_char, usize) -> c_int;
 }
 
-pub(crate) fn llama_model_is_diffusion_fn() -> Option<LlamaModelStateFn> {
-    static CACHE: OnceLock<Option<LlamaModelStateFn>> = OnceLock::new();
-    *CACHE.get_or_init(|| {
-        symbols().lookup_optional::<LlamaModelStateFn>(b"llama_model_is_diffusion\0")
-    })
+macro_rules! load_llama_draft_api {
+    ($(
+        $(#[$meta:meta])*
+        $field:ident => $native:ident($($arg:ident: $arg_ty:ty),* $(,)?) $(-> $ret:ty)?;
+    )+) => {
+        /// Upstream draft-context entry points. Optional as a set: a runtime that does
+        /// not export every one of them cannot host an external draft context.
+        pub(crate) fn llama_draft_api() -> Option<&'static LlamaDraftApi> {
+            static CACHE: OnceLock<Option<LlamaDraftApi>> = OnceLock::new();
+            CACHE
+                .get_or_init(|| {
+                    let symbols = symbols();
+                    Some(LlamaDraftApi {
+                        $(
+                            $field: symbols.lookup_optional::<unsafe extern "C" fn($($arg_ty),*) $(-> $ret)?>(
+                                concat!(stringify!($native), "\0").as_bytes(),
+                            )?,
+                        )+
+                    })
+                })
+                .as_ref()
+        }
+    };
 }
 
-type LlamaModelMetaValStrFn = unsafe extern "C" fn(
-    model: *const Opaque,
-    key: *const c_char,
-    buf: *mut c_char,
-    buf_size: usize,
-) -> c_int;
-
-pub(crate) fn llama_model_meta_val_str_fn() -> Option<LlamaModelMetaValStrFn> {
-    static CACHE: OnceLock<Option<LlamaModelMetaValStrFn>> = OnceLock::new();
-    *CACHE.get_or_init(|| {
-        symbols().lookup_optional::<LlamaModelMetaValStrFn>(b"llama_model_meta_val_str\0")
-    })
-}
-
-/// A `src/llama-ext.h` entry point. These keep C++ linkage, so they resolve by
-/// their decorated name: Itanium for GCC, Clang and MinGW builds, MSVC for
-/// MSVC-ABI Windows builds. Both decorations encode the parameter types, so a
-/// parameter change fails lookup. Itanium names omit the return type, so check
-/// it against the upstream declaration separately. Entry points
-/// that upstream promotes into `include/llama.h` gain C linkage and resolve by
-/// their undecorated names, like the rest of the surface above.
-struct CppEntryPoint {
-    itanium: &'static [u8],
-    msvc: &'static [u8],
-}
-
-impl Symbols {
-    fn lookup_cpp<Sym>(&self, entry: CppEntryPoint) -> Option<Sym>
-    where
-        Sym: Copy + 'static,
-    {
-        self.lookup_optional(entry.itanium)
-            .or_else(|| self.lookup_optional(entry.msvc))
-    }
-}
-
-/// Upstream draft-context entry points. Optional as a set: a runtime that does
-/// not export every one of them cannot host an external draft context.
-pub(crate) fn llama_draft_api() -> Option<&'static LlamaDraftApi> {
-    static CACHE: OnceLock<Option<LlamaDraftApi>> = OnceLock::new();
-    CACHE
-        .get_or_init(|| {
-            let symbols = symbols();
-            Some(LlamaDraftApi {
-                model_default_params: symbols.lookup_optional(b"llama_model_default_params\0")?,
-                context_default_params: symbols
-                    .lookup_optional(b"llama_context_default_params\0")?,
-                model_load_from_file: symbols.lookup_optional(b"llama_model_load_from_file\0")?,
-                model_free: symbols.lookup_optional(b"llama_model_free\0")?,
-                init_from_model: symbols.lookup_optional(b"llama_init_from_model\0")?,
-                free: symbols.lookup_optional(b"llama_free\0")?,
-                decode: symbols.lookup_optional(b"llama_decode\0")?,
-                get_model: symbols.lookup_optional(b"llama_get_model\0")?,
-                get_memory: symbols.lookup_optional(b"llama_get_memory\0")?,
-                memory_seq_rm: symbols.lookup_optional(b"llama_memory_seq_rm\0")?,
-                get_logits_ith: symbols.lookup_optional(b"llama_get_logits_ith\0")?,
-                n_ctx: symbols.lookup_optional(b"llama_n_ctx\0")?,
-                n_batch: symbols.lookup_optional(b"llama_n_batch\0")?,
-                n_ubatch: symbols.lookup_optional(b"llama_n_ubatch\0")?,
-                model_n_embd: symbols.lookup_optional(b"llama_model_n_embd\0")?,
-                model_n_layer: symbols.lookup_optional(b"llama_model_n_layer\0")?,
-                model_rope_type: symbols.lookup_optional(b"llama_model_rope_type\0")?,
-                model_get_vocab: symbols.lookup_optional(b"llama_model_get_vocab\0")?,
-                vocab_n_tokens: symbols.lookup_optional(b"llama_vocab_n_tokens\0")?,
-                vocab_mask: symbols.lookup_optional(b"llama_vocab_mask\0")?,
-                set_causal_attn: symbols.lookup_optional(b"llama_set_causal_attn\0")?,
-                set_embeddings_nextn: symbols.lookup_optional(b"llama_set_embeddings_nextn\0")?,
-                get_embeddings_nextn: symbols.lookup_optional(b"llama_get_embeddings_nextn\0")?,
-                set_embeddings_layer_inp: symbols
-                    .lookup_optional(b"llama_set_embeddings_layer_inp\0")?,
-                get_embeddings_layer_inp: symbols
-                    .lookup_optional(b"llama_get_embeddings_layer_inp\0")?,
-                layer_inp_published: symbols.lookup_cpp(CppEntryPoint {
-                    itanium: b"_Z25llama_layer_inp_publishedP13llama_contextj\0",
-                    msvc: b"?llama_layer_inp_published@@YA_NPEAUllama_context@@I@Z\0",
-                })?,
-                model_target_layer_ids: symbols
-                    .lookup_optional(b"llama_model_target_layer_ids\0")?,
-                model_target_layer_ids_n: symbols
-                    .lookup_optional(b"llama_model_target_layer_ids_n\0")?,
-                model_dflash_selector_top_k: symbols
-                    .lookup_optional(b"llama_model_dflash_selector_top_k\0")?,
-                backend_dev_by_name: symbols.lookup_optional(b"ggml_backend_dev_by_name\0")?,
-            })
-        })
-        .as_ref()
-}
+crate::llama_draft::for_each_llama_draft_entry!(load_llama_draft_api);

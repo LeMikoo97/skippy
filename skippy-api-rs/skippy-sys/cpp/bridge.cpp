@@ -6083,6 +6083,16 @@ constexpr StageStateResidency to_stage_state_residency(skippy::StateResidency re
     }
 }
 
+static_assert(static_cast<std::int32_t>(StageStateKind::KvKey) == LLAMA_STAGE_PLAN_STATE_KV_KEY);
+static_assert(static_cast<std::int32_t>(StageStateKind::KvValue) ==
+              LLAMA_STAGE_PLAN_STATE_KV_VALUE);
+static_assert(static_cast<std::int32_t>(StageStateKind::RecurrentConv) ==
+              LLAMA_STAGE_PLAN_STATE_RECURRENT_CONV);
+static_assert(static_cast<std::int32_t>(StageStateKind::RecurrentSsm) ==
+              LLAMA_STAGE_PLAN_STATE_RECURRENT_SSM);
+static_assert(static_cast<std::int32_t>(StageStateKind::DerivedPersistent) ==
+              LLAMA_STAGE_PLAN_STATE_DERIVED_PERSISTENT);
+
 std::expected<RealizedStagePlanRecord, skippy::PlanFailure>
 to_ffi_plan(const skippy::StagePlan& plan, const skippy::llama::StagePlanHandle& handle) {
     RealizedStagePlanRecord record{};
@@ -6490,6 +6500,24 @@ from_ffi_cachegen_record(const BorrowedCacheGenRecordV1& src) noexcept {
         .payload_bytes = src.payload_bytes,
     };
 }
+
+static_assert(LLAMA_KV_PAGE_CODEC_SINGLE_V1 == 1U);
+static_assert(LLAMA_KV_PAGE_CODEC_ISWA_COMPOSITE_V1 == 2U);
+static_assert(LLAMA_KV_PAGE_COMPONENT_BASE == 1U);
+static_assert(LLAMA_KV_PAGE_COMPONENT_SWA == 2U);
+static_assert(LLAMA_KV_PAGE_FLAG_V_TRANSPOSED == (1ULL << 0U));
+static_assert(LLAMA_KV_PAGE_FLAG_HAS_K_IDX == (1ULL << 1U));
+static_assert(LLAMA_KV_PAGE_FLAG_CANONICAL_POSITIONS == (1ULL << 2U));
+static_assert(LLAMA_CACHEGEN_RECORD_V1_ABI_VERSION == 1U);
+static_assert(LLAMA_CACHEGEN_RECORD_F16 == 0U);
+static_assert(LLAMA_CACHEGEN_RECORD_EXACT == 1U);
+static_assert(LLAMA_CACHEGEN_RECORD_F16_TRANSPOSED == 2U);
+static_assert(LLAMA_CACHEGEN_RECORD_F32 == 3U);
+static_assert(LLAMA_CACHEGEN_RECORD_F32_TRANSPOSED == 4U);
+static_assert(LLAMA_CACHEGEN_RECORD_Q8_0 == 5U);
+static_assert(LLAMA_CACHEGEN_RECORD_Q4_0 == 6U);
+static_assert(LLAMA_CHECKPOINT_PART_KV_PAGE == 1);
+static_assert(LLAMA_CHECKPOINT_PART_RECURRENT == 2);
 
 } // namespace
 

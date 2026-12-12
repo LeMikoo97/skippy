@@ -211,9 +211,7 @@ pub unsafe fn llama_model_is_diffusion(model: *const Opaque) -> Option<bool> {
 /// at link time or the build fails, so the counters are always available.
 #[cfg(not(feature = "dynamic-runtime"))]
 pub fn llama_perf_context_optional() -> Option<LlamaPerfContextFn> {
-    // The generated declaration names `*const llama_context`; the facade
-    // keeps the historical `*mut Opaque` signature, so adapt at the boundary.
-    unsafe extern "C" fn perf_context_shim(ctx: *mut Opaque) -> LlamaPerfContextData {
+    unsafe extern "C" fn perf_context_shim(ctx: *const Opaque) -> LlamaPerfContextData {
         unsafe { static_bindings::llama_perf_context(ctx.cast()) }
     }
     Some(perf_context_shim)

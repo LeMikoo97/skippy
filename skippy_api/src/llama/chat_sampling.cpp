@@ -1,5 +1,6 @@
 #include "llama/chat_sampling.h"
 
+#include "llama/quiesced_context.h"
 #include "skippy/narrow.h"
 
 #include <algorithm>
@@ -341,6 +342,9 @@ void indexed_draw_free(llama_sampler* smpl) noexcept {
         smpl->ctx = nullptr;
     }
 }
+
+static_assert(sizeof(llama_sampler_i) == 12U * sizeof(void (*)(llama_sampler*)),
+              "llama_sampler_i vtable size drifted; audit sampler adapter structs");
 
 constexpr llama_sampler_i kIndexedDrawIface = {
     .name = indexed_draw_name,
@@ -1356,7 +1360,8 @@ bool ChatSampler::attach_to_context(llama_context& ctx, llama_seq_id seq_id) noe
             spec_.greedy_equivalent && !spec_.ignore_eos && spec_.logit_bias.empty(),
     };
     if (!backend_state_.can_attach(eligibility)) return false;
-    if (!llama_set_sampler(&ctx, seq_id, chain_.get())) return false;
+    const auto valid_seq = skippy::ValidSequenceId::parse(seq_id);
+    if (!valid_seq || !attach_context_sampler(ctx, *valid_seq, *chain_)) return false;
     backend_state_.mark_attached();
     attached_seq_id_ = seq_id;
     return true;
@@ -1368,14 +1373,18 @@ std::expected<void, ChatSamplerFailure> ChatSampler::retire_from_context(llama_c
     if (!chain_) {
         return fail(ChatSamplerError::InvalidArgument, "chat sampler has no active chain");
     }
+    const auto valid_seq = skippy::ValidSequenceId::parse(seq_id);
+    if (!valid_seq) {
+        return fail(ChatSamplerError::InvalidArgument, "sequence id must be non-negative");
+    }
     try {
-        llama_synchronize(&ctx);
+        const QuiescedContext quiesced = quiesce(ctx);
         LlamaSamplerPtr replacement{llama_sampler_clone(chain_.get())};
         if (!replacement) {
             return fail(ChatSamplerError::BackendAttachFailed,
                         "failed to clone sampler chain while retiring backend sampler");
         }
-        if (!llama_set_sampler(&ctx, seq_id, nullptr)) {
+        if (!detach_context_sampler(quiesced, *valid_seq)) {
             return fail(ChatSamplerError::BackendAttachFailed,
                         "failed to detach backend sampler from context");
         }

@@ -1,9 +1,13 @@
 #include "llama/kv_pages.h"
+#include "llama/quiesced_context.h"
 #include "llama/resident_prefix.h"
 #include "llama/verify_window.h"
+#include "state_wire.h"
 
 #include "ggml-backend-impl.h"
 #include "ggml-cpu.h"
+#include "gguf.h"
+#include "llama-cpp.h"
 
 #include <gtest/gtest.h>
 
@@ -13,10 +17,14 @@
 #include <cstddef>
 #include <cstdint>
 #include <limits>
+#include <memory>
+#include <ranges>
 #include <span>
+#include <string_view>
 #include <tuple>
 #include <type_traits>
 #include <utility>
+#include <vector>
 
 namespace {
 
@@ -343,12 +351,148 @@ TEST(StateLlamaTest, VerifyWindowRejectsInvalidSessionsAndBorrowedArgs) {
     auto* fake_ctx = reinterpret_cast<llama_context*>(dummy_storage.data());
     expect_invalid(skippy::llama::borrowed_trim_sequence(nullptr, SequenceId{0}, 0));
     expect_invalid(skippy::llama::borrowed_trim_sequence(fake_ctx, SequenceId{-1}, 0));
+    expect_invalid(skippy::llama::borrowed_trim_sequence(fake_ctx, SequenceId{0}, -1));
     expect_invalid(
         skippy::llama::export_recurrent_seq_rolled_back_data(nullptr, SequenceId{0}, 1, 0));
     expect_invalid(
         skippy::llama::export_recurrent_seq_rolled_back_data(fake_ctx, SequenceId{-1}, 1, 0));
     EXPECT_FALSE(skippy::llama::memory_needs_verify_checkpoint(nullptr));
     EXPECT_EQ(skippy::llama::verify_window_inplace_capacity(nullptr), 0U);
+}
+
+namespace {
+
+struct StateGgufDeleter {
+    void operator()(gguf_context* ctx) const noexcept {
+        if (ctx != nullptr) gguf_free(ctx);
+    }
+};
+
+using StateGgufPtr = std::unique_ptr<gguf_context, StateGgufDeleter>;
+
+void fill_state_tensor(ggml_tensor* tensor, void* /*userdata*/) {
+    const std::size_t n_elem = static_cast<std::size_t>(ggml_nelements(tensor));
+    std::vector<float> values(n_elem, 0.01F);
+    ggml_backend_tensor_set(tensor, values.data(), 0, ggml_nbytes(tensor));
+}
+
+} // namespace
+
+TEST(StateLlamaTest, SequenceStateWireRoundTripAndMismatchRejection) {
+    llama_backend_init();
+
+    std::array<const char*, 4> tokens{"<unk>", "<s>", "</s>", "a"};
+    const std::array<std::int32_t, 4> token_types{2, 3, 3, 1};
+    const std::array<float, 4> scores{};
+
+    StateGgufPtr meta{gguf_init_empty()};
+    gguf_set_val_str(meta.get(), "general.architecture", "llama");
+    gguf_set_val_u32(meta.get(), "llama.vocab_size", 4U);
+    gguf_set_val_u32(meta.get(), "llama.context_length", 32U);
+    gguf_set_val_u32(meta.get(), "llama.embedding_length", 16U);
+    gguf_set_val_u32(meta.get(), "llama.feed_forward_length", 32U);
+    gguf_set_val_u32(meta.get(), "llama.block_count", 1U);
+    gguf_set_val_u32(meta.get(), "llama.attention.head_count", 1U);
+    gguf_set_val_u32(meta.get(), "llama.attention.head_count_kv", 1U);
+    gguf_set_val_f32(meta.get(), "llama.attention.layer_norm_rms_epsilon", 1e-5F);
+    gguf_set_val_str(meta.get(), "tokenizer.ggml.model", "llama");
+    gguf_set_arr_str(meta.get(), "tokenizer.ggml.tokens", tokens.data(), tokens.size());
+    gguf_set_arr_data(meta.get(), "tokenizer.ggml.token_type", GGUF_TYPE_INT32, token_types.data(),
+                      token_types.size());
+    gguf_set_arr_data(meta.get(), "tokenizer.ggml.scores", GGUF_TYPE_FLOAT32, scores.data(),
+                      scores.size());
+    gguf_set_val_u32(meta.get(), "tokenizer.ggml.bos_token_id", 1U);
+    gguf_set_val_u32(meta.get(), "tokenizer.ggml.eos_token_id", 2U);
+    gguf_set_val_u32(meta.get(), "tokenizer.ggml.unknown_token_id", 0U);
+
+    llama_model_params mparams = llama_model_default_params();
+    std::array<ggml_backend_dev_t, 1> devs{nullptr};
+    mparams.devices = devs.data();
+    mparams.n_gpu_layers = 0;
+
+    llama_model_ptr model{
+        llama_model_init_from_user(meta.get(), fill_state_tensor, nullptr, mparams)};
+    ASSERT_NE(model, nullptr);
+
+    llama_context_params cparams = llama_context_default_params();
+    cparams.n_ctx = 32U;
+    cparams.n_batch = 16U;
+    cparams.n_ubatch = 16U;
+    cparams.n_threads = 1;
+    cparams.n_threads_batch = 1;
+    llama_context_ptr ctx{llama_init_from_model(model.get(), cparams)};
+    ASSERT_NE(ctx, nullptr);
+
+    llama_batch_ext_ptr batch{llama_batch_ext_init(ctx.get())};
+    ASSERT_NE(batch, nullptr);
+    const std::int32_t idx = llama_batch_ext_add_token(batch.get(), 0, 1);
+    ASSERT_GE(idx, 0);
+    const llama_pos p0 = 0;
+    ASSERT_TRUE(llama_batch_ext_set_pos(batch.get(), idx, &p0));
+    ASSERT_TRUE(llama_batch_ext_set_output_logits(batch.get(), idx, true));
+    ASSERT_EQ(llama_process(ctx.get(), LLAMA_PROCESS_TYPE_DECODE, batch.get()), 0);
+
+    const StateRangeSpec range{.layer_start = 0, .layer_end = 1};
+    const auto wire_size =
+        skippy::llama::borrowed_state_size(ctx.get(), SequenceId{0}, range, true);
+    ASSERT_TRUE(wire_size.has_value()) << wire_size.error().message;
+    ASSERT_GT(*wire_size, skippy::kStateWireHeaderBytes);
+
+    const auto exported =
+        skippy::llama::borrowed_export_state(ctx.get(), SequenceId{0}, range, true);
+    ASSERT_TRUE(exported.has_value()) << exported.error().message;
+    EXPECT_EQ(exported->size(), *wire_size);
+    EXPECT_TRUE(std::ranges::equal(std::span<const std::byte>{*exported}.first<4>(),
+                                   skippy::kStateWireMagic));
+
+    // Quiesce + clear, then restore via borrowed_import_state and export_llama_sequence_state.
+    skippy::llama::quiesced_memory_clear(skippy::llama::quiesce(*ctx), true);
+    const auto imported_pos =
+        skippy::llama::borrowed_import_state(ctx.get(), SequenceId{0}, range, *exported, true);
+    ASSERT_TRUE(imported_pos.has_value()) << imported_pos.error().message;
+    EXPECT_EQ(*imported_pos, 1U);
+
+    const auto seq_exported = skippy::llama::export_llama_sequence_state(ctx.get(), 0, false);
+    ASSERT_TRUE(seq_exported.has_value()) << seq_exported.error().message;
+    EXPECT_EQ(seq_exported->size(), exported->size());
+    skippy::llama::quiesced_memory_clear(skippy::llama::quiesce(*ctx), true);
+    const auto seq_imported =
+        skippy::llama::import_llama_sequence_state(ctx.get(), 0, *seq_exported, false);
+    ASSERT_TRUE(seq_imported.has_value()) << seq_imported.error().message;
+
+    // Reject corrupted magic, schema version mismatch, ABI tag mismatch, and truncated blobs.
+    auto bad_magic = *exported;
+    bad_magic[0] = std::byte{'X'};
+    expect_invalid(
+        skippy::llama::borrowed_import_state(ctx.get(), SequenceId{0}, range, bad_magic, true));
+    expect_invalid(skippy::llama::import_llama_sequence_state(ctx.get(), 0, bad_magic, false));
+
+    auto bad_version = *exported;
+    bad_version[4] = static_cast<std::byte>(std::to_integer<std::uint8_t>(bad_version[4]) + 1U);
+    expect_invalid(
+        skippy::llama::borrowed_import_state(ctx.get(), SequenceId{0}, range, bad_version, true));
+    expect_invalid(skippy::llama::import_llama_sequence_state(ctx.get(), 0, bad_version, false));
+
+    auto bad_abi = *exported;
+    bad_abi[8] ^= std::byte{0x01};
+    expect_invalid(
+        skippy::llama::borrowed_import_state(ctx.get(), SequenceId{0}, range, bad_abi, true));
+
+    expect_invalid(skippy::llama::borrowed_import_state(
+        ctx.get(), SequenceId{0}, range,
+        std::span<const std::byte>{*exported}.first(skippy::kStateWireHeaderBytes), true));
+
+    // C2: Reject out-of-range ggml types on KV page descriptors before native import.
+    llama_kv_page_desc bad_type_desc{};
+    bad_type_desc.codec = LLAMA_KV_PAGE_CODEC_SINGLE_V1;
+    bad_type_desc.version = 1U;
+    bad_type_desc.layer_start = 0;
+    bad_type_desc.layer_end = 1;
+    bad_type_desc.token_count = 1;
+    bad_type_desc.layer_count = 1;
+    bad_type_desc.k_type = 0xFFFF'FFFFU;
+    expect_invalid(skippy::llama::borrowed_import_kv_page(
+        ctx.get(), SequenceId{0}, SessionPosition::zero(), bad_type_desc, bad_magic));
 }
 
 } // namespace

@@ -37,7 +37,7 @@ public:
         }
         if (model_ != nullptr) {
             llama_diffusion_set_sc(model_, nullptr, 0.0F, 1.0F, false);
-            llama_diffusion_set_phase(model_, 0, 0, 0);
+            llama_diffusion_set_phase(model_, to_native(DiffusionPhase::Unified), 0, 0);
         }
     }
 
@@ -200,7 +200,8 @@ prefill_prompt_chunks(llama_model* model, llama_context* ctx, llama_seq_id seq_i
             return fail(SystemOneErrorCode::InvalidArgument,
                         "prompt chunk offset or count exceeds int32_t range");
         }
-        llama_diffusion_set_phase(model, 1, prepared.prompt_count, *offset_i32);
+        llama_diffusion_set_phase(model, to_native(DiffusionPhase::Prefill), prepared.prompt_count,
+                                  *offset_i32);
         batch.n_tokens = *chunk_i32;
         for (const std::size_t idx : std::views::iota(std::size_t{0}, chunk_count)) {
             const auto pos = skippy::narrow<llama_pos>(prompt_offset + idx);
@@ -225,7 +226,7 @@ prefill_prompt_chunks(llama_model* model, llama_context* ctx, llama_seq_id seq_i
 [[nodiscard]] std::expected<void, SystemOneFailure>
 run_canvas_read(llama_model* model, llama_context* ctx, llama_seq_id seq_id, llama_batch& batch,
                 const PreparedSystemOneRead& prepared, std::span<const Token> canvas_tokens) {
-    llama_diffusion_set_phase(model, 2, prepared.prompt_count, 0);
+    llama_diffusion_set_phase(model, to_native(DiffusionPhase::Decode), prepared.prompt_count, 0);
     batch.n_tokens = prepared.canvas_count;
     const auto prompt_offset = skippy::narrow<std::size_t>(prepared.prompt_count);
     if (!prompt_offset) {

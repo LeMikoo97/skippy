@@ -1,6 +1,7 @@
 #include "llama/resident_prefix.h"
 
 #include "llama/kv_pages.h"
+#include "llama/quiesced_context.h"
 #include "skippy/narrow.h"
 
 #include <algorithm>
@@ -155,11 +156,15 @@ memory_used_cells_raw(StagedSession& session) noexcept {
 
 void clear_sequence_components(llama_context* ctx, llama_seq_id seq_id, bool has_attention,
                                bool has_recurrent) noexcept {
+    const auto valid_seq = skippy::ValidSequenceId::parse(seq_id);
+    if (ctx == nullptr || !valid_seq) return;
+    const QuiescedContext quiesced = quiesce(*ctx);
+    const auto target = skippy::SequenceTarget::one(*valid_seq);
     if (has_attention) {
-        (void)llama_attention_seq_rm(ctx, seq_id, -1, -1);
+        (void)quiesced_attention_seq_rm(quiesced, target, skippy::PositionRange::all());
     }
     if (has_recurrent) {
-        (void)llama_recurrent_seq_rm(ctx, seq_id, -1, -1);
+        (void)quiesced_recurrent_seq_rm(quiesced, target, skippy::PositionRange::all());
     }
 }
 
@@ -410,9 +415,15 @@ ResidentPrefixCache::restore_prefix(llama_context* ctx, SequenceId dst_seq_id,
         return fail_invalid("resident prefix identity or exact recurrent boundary does not match");
     }
 
-    llama_synchronize(ctx);
-    if ((has_attention && !llama_attention_seq_rm(ctx, raw_dst, -1, -1)) ||
-        (has_recurrent && !llama_recurrent_seq_rm(ctx, raw_dst, -1, -1))) {
+    const auto valid_dst = skippy::ValidSequenceId::parse(raw_dst);
+    const QuiescedContext quiesced = quiesce(*ctx);
+    const auto dst_target =
+        valid_dst ? std::optional{skippy::SequenceTarget::one(*valid_dst)} : std::nullopt;
+    if (!dst_target ||
+        (has_attention &&
+         !quiesced_attention_seq_rm(quiesced, *dst_target, skippy::PositionRange::all())) ||
+        (has_recurrent &&
+         !quiesced_recurrent_seq_rm(quiesced, *dst_target, skippy::PositionRange::all()))) {
         clear_sequence_components(ctx, raw_dst, has_attention, false);
         return fail_with(StateErrorCode::RuntimeError,
                          "failed to clear execution lane for resident prefix");
@@ -446,15 +457,21 @@ ResidentPrefixCache::drop_sequence(llama_context* ctx, std::int32_t cache_seq_id
     if (!cache_id) {
         return std::unexpected(std::move(cache_id).error());
     }
-    llama_synchronize(ctx);
-    if (llama_memory_has_attention(ctx) && !llama_attention_seq_rm(ctx, cache_seq_id, -1, -1)) {
+    const auto valid_cache = skippy::ValidSequenceId::parse(cache_seq_id);
+    if (!valid_cache) {
+        return fail_invalid("resident prefix sequence id must be non-negative");
+    }
+    const QuiescedContext quiesced = quiesce(*ctx);
+    const auto cache_target = skippy::SequenceTarget::one(*valid_cache);
+    if (llama_memory_has_attention(ctx) &&
+        !quiesced_attention_seq_rm(quiesced, cache_target, skippy::PositionRange::all())) {
         return fail_with(StateErrorCode::RuntimeError, "failed to drop resident attention prefix");
     }
     if (!table_.has(*cache_id)) {
         return {};
     }
     if (table_.resident_cell_of(*cache_id).has_value() && llama_memory_has_recurrent(ctx)) {
-        (void)llama_recurrent_seq_rm(ctx, cache_seq_id, -1, -1);
+        (void)quiesced_recurrent_seq_rm(quiesced, cache_target, skippy::PositionRange::all());
     }
     if (const auto dropped = table_.drop(*cache_id); !dropped) {
         return map_pool_error(dropped.error());

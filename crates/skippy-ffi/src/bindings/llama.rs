@@ -681,6 +681,9 @@ unsafe extern "C" {
     pub fn llama_set_embeddings_layer_inp(ctx: *mut llama_context, lid: u32, value: bool);
 }
 unsafe extern "C" {
+    pub fn llama_layer_inp_published(ctx: *mut llama_context, lid: u32) -> bool;
+}
+unsafe extern "C" {
     pub fn llama_get_embeddings_layer_inp(ctx: *mut llama_context, lid: u32) -> *mut f32;
 }
 unsafe extern "C" {

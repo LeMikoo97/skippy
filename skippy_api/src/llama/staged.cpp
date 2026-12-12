@@ -4,6 +4,7 @@
 #include "host_experts.h"
 #include "llama/batch_limit.h"
 #include "llama/events_bridge.h"
+#include "llama/quiesced_context.h"
 #include "llama/workloads.h"
 #include "skippy/narrow.h"
 #include "stage-chat.h"
@@ -1319,12 +1320,13 @@ std::expected<void, StagedFailure> StagedSession::reset() noexcept {
     if (!is_open()) {
         return fail_invalid("session is required");
     }
-    llama_synchronize(ctx_);
-    llama_memory_t memory = llama_get_memory(ctx_);
-    if (memory == nullptr) {
+    const QuiescedContext quiesced = quiesce(*ctx_);
+    if (llama_get_memory(ctx_) == nullptr) {
         return fail_runtime("runtime memory is unavailable");
     }
-    if (!llama_memory_seq_rm(memory, seq_id_, -1, -1)) {
+    const auto valid_seq = skippy::ValidSequenceId::parse(seq_id_);
+    if (!valid_seq || !quiesced_memory_seq_rm(quiesced, skippy::SequenceTarget::one(*valid_seq),
+                                              skippy::PositionRange::all())) {
         return fail_runtime("failed to reset execution lane");
     }
     position_ = 0;

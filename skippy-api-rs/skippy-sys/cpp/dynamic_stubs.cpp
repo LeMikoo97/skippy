@@ -808,7 +808,8 @@ namespace {
 #define SKIPPY_SYS_DIFFUSION_ENTRY_POINTS(X)                                                       \
     X(llama_diffusion_canvas_length, int32_t, (const struct llama_model* model), (model))          \
     X(llama_diffusion_set_phase, void,                                                             \
-      (struct llama_model * model, int phase, int32_t P, int32_t off), (model, phase, P, off))     \
+      (struct llama_model * model, enum llama_diffusion_phase phase, int32_t P, int32_t off),      \
+      (model, phase, P, off))                                                                      \
     X(llama_diffusion_set_sc, void,                                                                \
       (struct llama_model * model, const float* sc_logits, float use_sc, float temp_inv,           \
        bool enabled),                                                                              \

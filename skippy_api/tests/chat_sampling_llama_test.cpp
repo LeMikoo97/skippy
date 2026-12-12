@@ -943,4 +943,74 @@ TEST(ChatSamplingLlamaTest, ChatSamplerReasoningBudgetEndToEndAndLazyGrammar) {
     }
 }
 
+TEST(ChatSamplingLlamaTest, DegenerateLogitsNanInfAllNegativeDoNotUb) {
+    const SyntheticModel fixture = make_synthetic_model();
+    ASSERT_NE(fixture.ctx, nullptr);
+    ASSERT_NE(fixture.vocab, nullptr);
+    ASSERT_GT(fixture.n_vocab, 8);
+
+    decode_single_token(*fixture.ctx, 1, 0);
+    float* const raw_logits = llama_get_logits_ith(fixture.ctx.get(), 0);
+    ASSERT_NE(raw_logits, nullptr);
+    const std::span<float> logits{raw_logits, static_cast<std::size_t>(fixture.n_vocab)};
+
+    ChatSamplerConfig greedy_cfg{};
+    greedy_cfg.policy.flags.enabled = true;
+    greedy_cfg.policy.temperature = 0.0F;
+    auto greedy = ChatSampler::create(*fixture.vocab, greedy_cfg);
+    ASSERT_TRUE(greedy.has_value()) << greedy.error().message;
+
+    ChatSamplerConfig stoch_cfg{};
+    stoch_cfg.policy.flags.enabled = true;
+    stoch_cfg.policy.seed = 42U;
+    stoch_cfg.policy.temperature = 0.8F;
+    stoch_cfg.policy.top_k = 4;
+    stoch_cfg.policy.top_p = 0.9F;
+    stoch_cfg.policy.min_p = 0.05F;
+    stoch_cfg.policy.samplers = {SamplerKind::top_k, SamplerKind::top_p, SamplerKind::min_p,
+                                 SamplerKind::temperature};
+    auto stoch = ChatSampler::create(*fixture.vocab, stoch_cfg);
+    ASSERT_TRUE(stoch.has_value()) << stoch.error().message;
+
+    const auto check_sample_in_bounds = [&](const auto& result) {
+        if (result.has_value()) {
+            const std::int32_t raw = std::to_underlying(*result);
+            EXPECT_GE(raw, 0);
+            EXPECT_LT(raw, fixture.n_vocab);
+        }
+    };
+
+    // 1. All-negative logits: greedy picks the least-negative token.
+    std::ranges::fill(logits, -10.0F);
+    logits[6] = -1.0F;
+    const auto neg_greedy = greedy->sample_ith(*fixture.vocab, *fixture.ctx, 0, 0);
+    ASSERT_TRUE(neg_greedy.has_value()) << neg_greedy.error().message;
+    EXPECT_EQ(*neg_greedy, Token{6});
+    check_sample_in_bounds(stoch->sample_ith(*fixture.vocab, *fixture.ctx, 0, 0));
+
+    // 2. Partial NaN + finite peak.
+    std::ranges::fill(logits, 0.0F);
+    logits[3] = std::numeric_limits<float>::quiet_NaN();
+    logits[7] = 2.5F;
+    check_sample_in_bounds(greedy->sample_ith(*fixture.vocab, *fixture.ctx, 0, 1));
+    check_sample_in_bounds(stoch->sample_ith(*fixture.vocab, *fixture.ctx, 0, 1));
+
+    // 3. All NaN logits.
+    std::ranges::fill(logits, std::numeric_limits<float>::quiet_NaN());
+    check_sample_in_bounds(greedy->sample_ith(*fixture.vocab, *fixture.ctx, 0, 2));
+    check_sample_in_bounds(stoch->sample_ith(*fixture.vocab, *fixture.ctx, 0, 2));
+
+    // 4. +inf and -inf mixed logits.
+    std::ranges::fill(logits, 0.0F);
+    logits[4] = std::numeric_limits<float>::infinity();
+    logits[5] = -std::numeric_limits<float>::infinity();
+    check_sample_in_bounds(greedy->sample_ith(*fixture.vocab, *fixture.ctx, 0, 3));
+    check_sample_in_bounds(stoch->sample_ith(*fixture.vocab, *fixture.ctx, 0, 3));
+
+    // 5. All -inf logits.
+    std::ranges::fill(logits, -std::numeric_limits<float>::infinity());
+    check_sample_in_bounds(greedy->sample_ith(*fixture.vocab, *fixture.ctx, 0, 4));
+    check_sample_in_bounds(stoch->sample_ith(*fixture.vocab, *fixture.ctx, 0, 4));
+}
+
 } // namespace

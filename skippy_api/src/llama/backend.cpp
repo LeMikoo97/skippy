@@ -3,6 +3,7 @@
 #include "workload_profile.h"
 
 #include "llama/decode_checked.h"
+#include "llama/quiesced_context.h"
 #include "llama/stage_planner.h"
 
 #include "batch.h"
@@ -293,9 +294,8 @@ LlamaSession::process_sequences(std::span<const std::span<const Token>> inputs) 
     // llama_decode returns before the backend finishes; the embeddings getters
     // synchronise, llama_memory_clear does not. Clearing in-flight memory is a
     // race on every GPU backend, so quiesce first - a no-op when idle.
-    if (llama_memory_t memory = llama_get_memory(context_.get())) {
-        llama_synchronize(context_.get());
-        llama_memory_clear(memory, true);
+    if (context_ != nullptr) {
+        quiesced_memory_clear(quiesce(*context_), true);
     }
     if (auto passed = run_pass(Pass::Decode); !passed) {
         return std::unexpected(
@@ -410,9 +410,8 @@ std::expected<void, WorkloadFailure> LlamaSession::process_tokens(std::span<cons
     detail::fill_embedding_batch(*batch_, tokens, sequence_);
 
     // Same contract as process_sequences: quiesce before clearing memory.
-    if (llama_memory_t memory = llama_get_memory(context_.get())) {
-        llama_synchronize(context_.get());
-        llama_memory_clear(memory, true);
+    if (context_ != nullptr) {
+        quiesced_memory_clear(quiesce(*context_), true);
     }
     if (auto passed = run_pass(pass); !passed) {
         return pass == Pass::Decode

@@ -4,11 +4,27 @@ Date: Thu, 29 Oct 2026 19:55:52 -0400
 Subject: [PATCH] skippy: report published layer inputs including head input
 
 ---
+ include/llama.h       |  5 +++++
  src/llama-context.cpp | 46 +++++++++++++++++++++++++++++++++++++-
  src/llama-context.h   |  7 ++++++
- src/llama-ext.h       | 52 +++++++++++++++++++++++++++++++++++++++++++
- 3 files changed, 104 insertions(+), 1 deletion(-)
+ src/llama-ext.h       | 47 +++++++++++++++++++++++++++++++++++++++
+ 4 files changed, 104 insertions(+), 1 deletion(-)
 
+diff --git a/include/llama.h b/include/llama.h
+index b097bd3cf..b097bd3cf 100644
+--- a/include/llama.h
++++ b/include/llama.h
+@@ -1214,5 +1214,10 @@ extern "C" {
+     // Set whether the context outputs the input embeddings of a specific layer
+     LLAMA_API void llama_set_embeddings_layer_inp(struct llama_context * ctx, uint32_t lid, bool value);
+ 
++    // Whether the model's graph publishes the input of layer lid (lid == n_layer: the
++    // last layer's output) when it is captured. Builds the graph once, without
++    // running it; capturing a layer the graph does not publish aborts the decode.
++    LLAMA_API bool llama_layer_inp_published(struct llama_context * ctx, uint32_t lid);
++
+     // Get the input embeddings of a specific layer, mirroring llama_get_embeddings()
+     LLAMA_API float * llama_get_embeddings_layer_inp(struct llama_context * ctx, uint32_t lid);
 diff --git a/src/llama-context.cpp b/src/llama-context.cpp
 index 4c4bb5458..243f67180 100644
 --- a/src/llama-context.cpp
@@ -132,7 +148,7 @@ diff --git a/src/llama-ext.h b/src/llama-ext.h
 index e5f2e6c91..f9c4b0c65 100644
 --- a/src/llama-ext.h
 +++ b/src/llama-ext.h
-@@ -152,6 +152,58 @@ LLAMA_API bool llama_batch_ext_set_decision_group(struct llama_batch_ext * batch
+@@ -152,6 +152,53 @@ LLAMA_API bool llama_batch_ext_set_decision_group(struct llama_batch_ext * batch
  // Label of option i of a decision model ("<arch>.decision.labels"), nullptr past the last one
  LLAMA_API const char * llama_model_decision_label(const struct llama_model * model, uint32_t i);
  
@@ -145,11 +161,6 @@ index e5f2e6c91..f9c4b0c65 100644
 +
 +// Set whether the context outputs the input embeddings of a specific layer
 +LLAMA_API void llama_set_embeddings_layer_inp(struct llama_context * ctx, uint32_t lid, bool value);
-+
-+// Whether the model's graph publishes the input of layer lid (lid == n_layer: the
-+// last layer's output) when it is captured. Builds the graph once, without
-+// running it; capturing a layer the graph does not publish aborts the decode.
-+LLAMA_API bool llama_layer_inp_published(struct llama_context * ctx, uint32_t lid);
 +
 +// mirrors:
 +// LLAMA_API float * llama_get_embeddings(struct llama_context * ctx);

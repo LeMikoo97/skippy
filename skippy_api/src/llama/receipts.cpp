@@ -1,5 +1,6 @@
 #include "llama/receipts.h"
 
+#include "llama/sized_type.h"
 #include "skippy/narrow.h"
 
 #include <algorithm>
@@ -57,7 +58,9 @@ conversion_of(enum ggml_type type) noexcept {
 [[nodiscard]] std::expected<ReceiptStoredRowError, ReceiptNativeFailure>
 measure_stored_row_error_impl(std::int32_t ggml_type_id, std::span<const std::byte> stored,
                               std::span<const float> computed) {
-    if (ggml_type_id < 0 || ggml_type_id >= GGML_TYPE_COUNT || computed.empty()) {
+    const auto type_wire = skippy::narrow<std::uint32_t>(ggml_type_id);
+    if (!type_wire.has_value() || *type_wire >= static_cast<std::uint32_t>(GGML_TYPE_COUNT) ||
+        computed.empty()) {
         return std::unexpected(ReceiptNativeFailure{
             .code = ReceiptNativeErrorCode::InvalidArgument,
             .message = "a cache type, both rows and the outputs are required",
@@ -71,12 +74,16 @@ measure_stored_row_error_impl(std::int32_t ggml_type_id, std::span<const std::by
         });
     }
 
-    const auto type =
-        static_cast<enum ggml_type>(ggml_type_id); // bounded by: checked 0 <= id < GGML_TYPE_COUNT
+    const auto sized_type = SizedGgmlType::parse(*type_wire);
+    const enum ggml_type type =
+        sized_type.has_value()
+            ? sized_type->native()
+            : static_cast<enum ggml_type>(*type_wire); // bounded by: *type_wire < GGML_TYPE_COUNT
     const struct ggml_type_traits* const traits = ggml_get_type_traits(type);
-    const std::int64_t blck = ggml_blck_size(type);
-    const std::size_t type_size = ggml_type_size(type);
-    if (traits == nullptr || (type != GGML_TYPE_F32 && traits->to_float == nullptr) ||
+    const std::int64_t blck = sized_type.has_value() ? sized_type->block() : 0;
+    const std::size_t type_size = sized_type.has_value() ? sized_type->element() : 0U;
+    if (!sized_type.has_value() || traits == nullptr ||
+        (type != GGML_TYPE_F32 && traits->to_float == nullptr) ||
         ggml_quantize_requires_imatrix(type) || blck <= 0 || type_size == 0 || *n % blck != 0) {
         const char* const raw_name = ggml_type_name(type);
         const std::string_view type_name = raw_name != nullptr ? raw_name : "unknown";

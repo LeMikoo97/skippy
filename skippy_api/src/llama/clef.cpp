@@ -7,6 +7,7 @@
 #include "jinja/value.h"
 #include "json.h"
 #include "llama/context_capacity.h"
+#include "llama/quiesced_context.h"
 #include "skippy/narrow.h"
 
 #include <algorithm>
@@ -484,9 +485,8 @@ std::expected<std::vector<float>, ClefFailure> ClefModel::read(std::string_view 
                         " tokens exceeds the context of " + std::to_string(info_.context_tokens));
     }
 
-    if (llama_memory_t memory = llama_get_memory(context_.get())) {
-        llama_synchronize(context_.get());
-        llama_memory_clear(memory, true);
+    if (context_ != nullptr) {
+        quiesced_memory_clear(quiesce(*context_), true);
     }
 
     llama_batch_ext_ptr batch{llama_batch_ext_init(context_.get())};

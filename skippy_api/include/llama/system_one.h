@@ -12,11 +12,33 @@
 #include "llama.h"
 
 #include <cstddef>
+#include <cstdint>
 #include <expected>
 #include <span>
+#include <utility>
 #include <vector>
 
 namespace skippy::llama {
+
+/// Typed forward phase for DiffusionGemma prompt-KV caching.
+enum class DiffusionPhase : std::uint8_t {
+    Unified = LLAMA_DIFFUSION_PHASE_UNIFIED,
+    Prefill = LLAMA_DIFFUSION_PHASE_PREFILL,
+    Decode = LLAMA_DIFFUSION_PHASE_DECODE,
+};
+
+[[nodiscard]] constexpr llama_diffusion_phase to_native(DiffusionPhase phase) noexcept {
+    switch (phase) {
+    case DiffusionPhase::Unified: return LLAMA_DIFFUSION_PHASE_UNIFIED;
+    case DiffusionPhase::Prefill: return LLAMA_DIFFUSION_PHASE_PREFILL;
+    case DiffusionPhase::Decode: return LLAMA_DIFFUSION_PHASE_DECODE;
+    }
+    std::unreachable();
+}
+
+static_assert(std::to_underlying(DiffusionPhase::Unified) == 0);
+static_assert(std::to_underlying(DiffusionPhase::Prefill) == 1);
+static_assert(std::to_underlying(DiffusionPhase::Decode) == 2);
 
 // NOLINTBEGIN(skippy-no-raw-pointer): borrowed non-owning llama_model/llama_context pointers from FFI caller
 

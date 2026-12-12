@@ -6,6 +6,7 @@ pub use skippy::{
 };
 pub use skippy_ffi::Status;
 
+mod abi_parity;
 mod activation;
 mod capability_probe;
 mod chat_sampling_metadata;

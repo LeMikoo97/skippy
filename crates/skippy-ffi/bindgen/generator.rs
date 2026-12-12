@@ -273,6 +273,7 @@ impl BindingGenerator {
                          llama_model_n_embd_out|llama_set_embeddings_nextn|\
                          llama_get_embeddings_nextn|llama_get_embeddings_nextn_ith|\
                          llama_set_embeddings_layer_inp|llama_get_embeddings_layer_inp|\
+                         llama_layer_inp_published|\
                          llama_model_target_layer_ids|llama_model_target_layer_ids_n|\
                          llama_model_dflash_selector_top_k|\
                          llama_memory_seq_rm|llama_get_logits_ith|llama_n_ctx|llama_n_batch|\
@@ -316,6 +317,10 @@ impl BindingGenerator {
             ],
             |builder| {
                 builder
+                    .blocklist_type("^(ggml_log_level|ggml_log_callback)$")
+                    .raw_line(
+                        "pub use crate::bindings::llama::{ggml_log_callback, ggml_log_level};",
+                    )
                     .allowlist_function("mtmd_.*")
                     .allowlist_type("mtmd_.*")
                     .allowlist_var("MTMD_.*")

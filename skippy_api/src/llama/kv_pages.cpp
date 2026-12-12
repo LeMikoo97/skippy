@@ -1,6 +1,10 @@
 #include "llama/kv_pages.h"
 
+#include "llama-stage.h"
+#include "llama/quiesced_context.h"
+#include "llama/sized_type.h"
 #include "skippy/narrow.h"
+#include "state_wire.h"
 
 #include <algorithm>
 #include <array>
@@ -22,6 +26,17 @@ namespace {
 
 constexpr std::size_t kStackTokens = 512;
 constexpr std::size_t kNativeErrorCap = 512;
+inline constexpr std::uint64_t kStateWireAbiTag =
+    (static_cast<std::uint64_t>(LLAMA_SKIPPY_ABI_VERSION_MAJOR) << 32U) |
+    (static_cast<std::uint64_t>(LLAMA_SKIPPY_ABI_VERSION_MINOR) << 16U) |
+    static_cast<std::uint64_t>(LLAMA_SKIPPY_ABI_VERSION_PATCH);
+
+[[nodiscard]] constexpr StateWireHeader current_state_wire_header() noexcept {
+    return StateWireHeader{
+        .schema_version = skippy::kStateWireSchemaVersion,
+        .abi_tag = kStateWireAbiTag,
+    };
+}
 
 [[nodiscard]] constexpr StateErrorCode
 map_llama_state_status(enum llama_state_status status) noexcept {
@@ -241,8 +256,31 @@ validate_legacy_import_descriptor(const llama_kv_page_desc& desc, std::size_t pa
 }
 
 [[nodiscard]] std::expected<void, StateFailure>
+validate_descriptor_ggml_types(const llama_kv_page_desc& desc) noexcept {
+    const auto valid_pair = [](std::uint32_t k_type, std::uint32_t v_type) noexcept -> bool {
+        return SizedGgmlType::parse(k_type).has_value() && SizedGgmlType::parse(v_type).has_value();
+    };
+    if (desc.codec == LLAMA_KV_PAGE_CODEC_ISWA_COMPOSITE_V1) {
+        if (!valid_pair(desc.components[0].k_type, desc.components[0].v_type) ||
+            !valid_pair(desc.components[1].k_type, desc.components[1].v_type)) {
+            return fail_with(StateErrorCode::InvalidArgument,
+                             "unsupported or out-of-range KV page component ggml type");
+        }
+        return {};
+    }
+    if (!valid_pair(desc.k_type, desc.v_type)) {
+        return fail_with(StateErrorCode::InvalidArgument,
+                         "unsupported or out-of-range KV page ggml type");
+    }
+    return {};
+}
+
+[[nodiscard]] std::expected<void, StateFailure>
 validate_import_descriptor(const llama_kv_page_desc& desc, std::size_t payload_bytes,
                            SessionPosition session_position, bool check_payload_bytes) noexcept {
+    if (auto types = validate_descriptor_ggml_types(desc); !types) {
+        return types;
+    }
     if (desc.codec == LLAMA_KV_PAGE_CODEC_ISWA_COMPOSITE_V1) {
         return validate_iswa_import_descriptor(desc, payload_bytes, session_position,
                                                check_payload_bytes);
@@ -662,8 +700,8 @@ std::expected<std::size_t, StateFailure> borrowed_state_size(llama_context* ctx,
     if (ctx == nullptr) {
         return fail_with(StateErrorCode::InvalidArgument, "llama context is required");
     }
-    const std::int32_t raw_seq = std::to_underlying(seq_id);
-    if (raw_seq < 0) {
+    const auto valid_seq = skippy::ValidSequenceId::parse(seq_id);
+    if (!valid_seq) {
         return fail_with(StateErrorCode::InvalidArgument, "sequence id must be non-negative");
     }
     if (auto valid = validate_state_range(range); !valid) {
@@ -671,8 +709,16 @@ std::expected<std::size_t, StateFailure> borrowed_state_size(llama_context* ctx,
     }
     auto flags = resolve_state_flags(ctx, full_state);
     if (!flags) return std::unexpected(std::move(flags).error());
-    llama_synchronize(ctx);
-    return llama_state_seq_get_size_ext(ctx, raw_seq, *flags);
+    const QuiescedContext quiesced = quiesce(*ctx);
+    const std::size_t native_bytes =
+        llama_state_seq_get_size_ext(&quiesced.native(), valid_seq->raw(), *flags);
+    if (native_bytes == 0U) {
+        return std::size_t{0};
+    }
+    if (native_bytes > std::numeric_limits<std::size_t>::max() - skippy::kStateWireHeaderBytes) {
+        return fail_with(StateErrorCode::InvalidArgument, "sequence state size overflows");
+    }
+    return skippy::kStateWireHeaderBytes + native_bytes;
 }
 
 std::expected<std::size_t, StateFailure>
@@ -681,8 +727,8 @@ borrowed_export_state_into(llama_context* ctx, SequenceId seq_id, StateRangeSpec
     if (ctx == nullptr) {
         return fail_with(StateErrorCode::InvalidArgument, "llama context is required");
     }
-    const std::int32_t raw_seq = std::to_underlying(seq_id);
-    if (raw_seq < 0) {
+    const auto valid_seq = skippy::ValidSequenceId::parse(seq_id);
+    if (!valid_seq) {
         return fail_with(StateErrorCode::InvalidArgument, "sequence id must be non-negative");
     }
     if (auto valid = validate_state_range(range); !valid) {
@@ -690,20 +736,27 @@ borrowed_export_state_into(llama_context* ctx, SequenceId seq_id, StateRangeSpec
     }
     auto flags = resolve_state_flags(ctx, full_state);
     if (!flags) return std::unexpected(std::move(flags).error());
-    llama_synchronize(ctx);
-    const std::size_t required = llama_state_seq_get_size_ext(ctx, raw_seq, *flags);
-    if (required == 0U) {
+    const QuiescedContext quiesced = quiesce(*ctx);
+    const std::size_t native_required =
+        llama_state_seq_get_size_ext(&quiesced.native(), valid_seq->raw(), *flags);
+    if (native_required == 0U) {
         return std::size_t{0};
     }
-    if (output.size() < required) {
+    if (native_required > std::numeric_limits<std::size_t>::max() - skippy::kStateWireHeaderBytes) {
+        return fail_with(StateErrorCode::InvalidArgument, "sequence state size overflows");
+    }
+    const std::size_t total_required = skippy::kStateWireHeaderBytes + native_required;
+    if (output.size() < total_required) {
         return fail_with(StateErrorCode::BufferTooSmall, "state output buffer is too small");
     }
-    const std::size_t written = llama_state_seq_get_data_ext(
-        ctx, reinterpret_cast<std::uint8_t*>(output.data()), output.size(), raw_seq, *flags);
-    if (written != required) {
+    skippy::encode_state_wire_header(current_state_wire_header(),
+                                     output.first<skippy::kStateWireHeaderBytes>());
+    const std::size_t written = quiesced_state_seq_get_data(
+        quiesced, output.subspan(skippy::kStateWireHeaderBytes), *valid_seq, *flags);
+    if (written != native_required) {
         return fail_with(StateErrorCode::RuntimeError, "failed to export sequence state");
     }
-    return written;
+    return skippy::kStateWireHeaderBytes + written;
 }
 
 std::expected<std::vector<std::byte>, StateFailure>
@@ -733,8 +786,8 @@ borrowed_import_state(llama_context* ctx, SequenceId seq_id, StateRangeSpec rang
     if (ctx == nullptr) {
         return fail_with(StateErrorCode::InvalidArgument, "llama context is required");
     }
-    const std::int32_t raw_seq = std::to_underlying(seq_id);
-    if (raw_seq < 0) {
+    const auto valid_seq = skippy::ValidSequenceId::parse(seq_id);
+    if (!valid_seq) {
         return fail_with(StateErrorCode::InvalidArgument, "sequence id must be non-negative");
     }
     if (auto valid = validate_state_range(range); !valid) {
@@ -743,17 +796,23 @@ borrowed_import_state(llama_context* ctx, SequenceId seq_id, StateRangeSpec rang
     if (payload.empty()) {
         return fail_with(StateErrorCode::InvalidArgument, "sequence state payload is required");
     }
+    const auto raw_payload = skippy::parse_state_wire_payload(payload, current_state_wire_header());
+    if (!raw_payload) {
+        return fail_with(StateErrorCode::InvalidArgument,
+                         skippy::describe_state_wire_error(raw_payload.error()));
+    }
     auto flags = resolve_state_flags(ctx, full_state);
     if (!flags) return std::unexpected(std::move(flags).error());
     llama_synchronize(ctx);
-    const std::size_t read =
-        llama_state_seq_set_data_ext(ctx, reinterpret_cast<const std::uint8_t*>(payload.data()),
-                                     payload.size(), raw_seq, *flags);
-    if (read == 0U || read != payload.size()) {
+    const std::size_t read = llama_state_seq_set_data_ext(
+        ctx, reinterpret_cast<const std::uint8_t*>(raw_payload->data()), raw_payload->size(),
+        valid_seq->raw(), *flags);
+    if (read == 0U || read != raw_payload->size()) {
         return fail_with(StateErrorCode::RuntimeError, "failed to import sequence state");
     }
     llama_synchronize(ctx);
-    return imported_sequence_position(ctx, raw_seq, *flags == LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
+    return imported_sequence_position(ctx, valid_seq->raw(),
+                                      *flags == LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
 }
 
 std::expected<std::size_t, StateFailure> borrowed_recurrent_state_size(llama_context* ctx,
@@ -844,8 +903,8 @@ borrowed_kv_page_layout(llama_context* ctx, SequenceId seq_id,
     if (ctx == nullptr) {
         return fail_with(StateErrorCode::InvalidArgument, "llama context is required");
     }
-    const std::int32_t raw_seq = std::to_underlying(seq_id);
-    if (raw_seq < 0) {
+    const auto valid_seq = skippy::ValidSequenceId::parse(seq_id);
+    if (!valid_seq) {
         return fail_with(StateErrorCode::InvalidArgument, "sequence id must be non-negative");
     }
     if (auto valid = validate_kv_query(query); !valid) {
@@ -854,9 +913,15 @@ borrowed_kv_page_layout(llama_context* ctx, SequenceId seq_id,
     llama_kv_page_desc desc{};
     std::size_t needed = 0;
     std::array<char, kNativeErrorCap> err_buf{};
-    const enum llama_state_status status = llama_kv_page_export(
-        ctx, raw_seq, query.layers.layer_start, query.layers.layer_end, query.token_start,
-        query.token_count, &desc, nullptr, 0, &needed, err_buf.data(), err_buf.size());
+    const QuiescedContext quiesced = quiesce(*ctx);
+    const QuiescedKvPageSlice slice{
+        .layer_start = query.layers.layer_start,
+        .layer_end = query.layers.layer_end,
+        .token_start = query.token_start,
+        .token_count = query.token_count,
+    };
+    const enum llama_state_status status =
+        quiesced_kv_page_export(quiesced, *valid_seq, slice, desc, {}, needed, err_buf);
     if (status != LLAMA_STATE_OK && status != LLAMA_STATE_BUFFER_TOO_SMALL) {
         return make_llama_state_failure(status, err_buf, "failed to query KV page layout");
     }
@@ -870,8 +935,8 @@ borrowed_export_kv_page_into(llama_context* ctx, SequenceId seq_id, const KvPage
     if (ctx == nullptr) {
         return fail_with(StateErrorCode::InvalidArgument, "llama context is required");
     }
-    const std::int32_t raw_seq = std::to_underlying(seq_id);
-    if (raw_seq < 0) {
+    const auto valid_seq = skippy::ValidSequenceId::parse(seq_id);
+    if (!valid_seq) {
         return fail_with(StateErrorCode::InvalidArgument, "sequence id must be non-negative");
     }
     if (auto valid = validate_kv_query(query); !valid) {
@@ -879,13 +944,15 @@ borrowed_export_kv_page_into(llama_context* ctx, SequenceId seq_id, const KvPage
     }
     std::size_t written = 0;
     std::array<char, kNativeErrorCap> err_buf{};
-    std::byte dummy{};
-    void* const out_ptr =
-        output.empty() ? static_cast<void*>(&dummy) : static_cast<void*>(output.data());
+    const QuiescedContext quiesced = quiesce(*ctx);
+    const QuiescedKvPageSlice slice{
+        .layer_start = query.layers.layer_start,
+        .layer_end = query.layers.layer_end,
+        .token_start = query.token_start,
+        .token_count = query.token_count,
+    };
     const enum llama_state_status status =
-        llama_kv_page_export(ctx, raw_seq, query.layers.layer_start, query.layers.layer_end,
-                             query.token_start, query.token_count, &out_desc, out_ptr,
-                             output.size(), &written, err_buf.data(), err_buf.size());
+        quiesced_kv_page_export(quiesced, *valid_seq, slice, out_desc, output, written, err_buf);
     if (status != LLAMA_STATE_OK) {
         return make_llama_state_failure(status, err_buf, "failed to export KV page");
     }
@@ -1011,8 +1078,8 @@ borrowed_import_checkpoint(llama_context* ctx, SequenceId seq_id, SessionPositio
     if (ctx == nullptr) {
         return fail_with(StateErrorCode::InvalidArgument, "llama context is required");
     }
-    const std::int32_t raw_seq = std::to_underlying(seq_id);
-    if (raw_seq < 0) {
+    const auto valid_seq = skippy::ValidSequenceId::parse(seq_id);
+    if (!valid_seq) {
         return fail_with(StateErrorCode::InvalidArgument, "sequence id must be non-negative");
     }
     if (auto valid = validate_checkpoint_import_spec(ctx, session_position, spec); !valid) {
@@ -1025,17 +1092,20 @@ borrowed_import_checkpoint(llama_context* ctx, SequenceId seq_id, SessionPositio
         auto page_res =
             borrowed_import_kv_page(ctx, seq_id, session_position, *spec.page, spec.page_payload);
         if (!page_res) {
-            (void)llama_attention_seq_rm(ctx, raw_seq, -1, -1);
+            (void)quiesced_attention_seq_rm(quiesce(*ctx), skippy::SequenceTarget::one(*valid_seq),
+                                            skippy::PositionRange::all());
             return std::unexpected(std::move(page_res).error());
         }
     }
     if (!spec.recurrent_state.empty()) {
         auto rec_res = borrowed_import_recurrent_state(ctx, seq_id, spec.recurrent_state);
         if (!rec_res) {
+            const QuiescedContext quiesced = quiesce(*ctx);
+            const auto target = skippy::SequenceTarget::one(*valid_seq);
             if (spec.page != nullptr) {
-                (void)llama_attention_seq_rm(ctx, raw_seq, -1, -1);
+                (void)quiesced_attention_seq_rm(quiesced, target, skippy::PositionRange::all());
             }
-            (void)llama_recurrent_seq_rm(ctx, raw_seq, -1, -1);
+            (void)quiesced_recurrent_seq_rm(quiesced, target, skippy::PositionRange::all());
             return std::unexpected(std::move(rec_res).error());
         }
     }
@@ -1047,21 +1117,30 @@ export_llama_sequence_state(llama_context* ctx, llama_seq_id seq_id, bool partia
     if (ctx == nullptr) {
         return fail_with(StateErrorCode::InvalidArgument, "llama context is required");
     }
-    if (seq_id < 0) {
+    const auto valid_seq = skippy::ValidSequenceId::parse(seq_id);
+    if (!valid_seq) {
         return fail_with(StateErrorCode::InvalidArgument, "sequence id must be non-negative");
     }
     try {
-        llama_synchronize(ctx);
+        const QuiescedContext quiesced = quiesce(*ctx);
         const llama_state_seq_flags flags =
             partial_only ? LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY : LLAMA_STATE_SEQ_FLAGS_NONE;
-        const std::size_t required = llama_state_seq_get_size_ext(ctx, seq_id, flags);
-        if (required == 0U) {
+        const std::size_t native_required =
+            llama_state_seq_get_size_ext(&quiesced.native(), valid_seq->raw(), flags);
+        if (native_required == 0U) {
             return std::vector<std::byte>{};
         }
-        std::vector<std::byte> out(required);
-        const std::size_t written = llama_state_seq_get_data_ext(
-            ctx, reinterpret_cast<std::uint8_t*>(out.data()), out.size(), seq_id, flags);
-        if (written != required) {
+        if (native_required >
+            std::numeric_limits<std::size_t>::max() - skippy::kStateWireHeaderBytes) {
+            return fail_with(StateErrorCode::InvalidArgument, "sequence state size overflows");
+        }
+        std::vector<std::byte> out(skippy::kStateWireHeaderBytes + native_required);
+        const std::span<std::byte> out_span{out};
+        skippy::encode_state_wire_header(current_state_wire_header(),
+                                         out_span.first<skippy::kStateWireHeaderBytes>());
+        const std::size_t written = quiesced_state_seq_get_data(
+            quiesced, out_span.subspan(skippy::kStateWireHeaderBytes), *valid_seq, flags);
+        if (written != native_required) {
             return fail_with(StateErrorCode::RuntimeError, "failed to export llama sequence state");
         }
         return out;
@@ -1079,20 +1158,26 @@ std::expected<void, StateFailure> import_llama_sequence_state(llama_context* ctx
     if (ctx == nullptr) {
         return fail_with(StateErrorCode::InvalidArgument, "llama context is required");
     }
-    if (seq_id < 0) {
+    const auto valid_seq = skippy::ValidSequenceId::parse(seq_id);
+    if (!valid_seq) {
         return fail_with(StateErrorCode::InvalidArgument, "sequence id must be non-negative");
     }
     if (payload.empty()) {
         return fail_with(StateErrorCode::InvalidArgument, "sequence state payload is required");
     }
+    const auto raw_payload = skippy::parse_state_wire_payload(payload, current_state_wire_header());
+    if (!raw_payload) {
+        return fail_with(StateErrorCode::InvalidArgument,
+                         skippy::describe_state_wire_error(raw_payload.error()));
+    }
     try {
         llama_synchronize(ctx);
         const llama_state_seq_flags flags =
             partial_only ? LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY : LLAMA_STATE_SEQ_FLAGS_NONE;
-        const std::size_t read =
-            llama_state_seq_set_data_ext(ctx, reinterpret_cast<const std::uint8_t*>(payload.data()),
-                                         payload.size(), seq_id, flags);
-        if (read == 0U || read != payload.size()) {
+        const std::size_t read = llama_state_seq_set_data_ext(
+            ctx, reinterpret_cast<const std::uint8_t*>(raw_payload->data()), raw_payload->size(),
+            valid_seq->raw(), flags);
+        if (read == 0U || read != raw_payload->size()) {
             return fail_with(StateErrorCode::RuntimeError, "failed to import llama sequence state");
         }
         return {};
@@ -1114,5 +1199,26 @@ static_assert(sizeof(llama_kv_page_desc) == 248U);
 static_assert(offsetof(llama_kv_page_desc, token_start) == 16U);
 static_assert(offsetof(llama_kv_page_desc, payload_bytes) == 64U);
 static_assert(offsetof(llama_kv_page_desc, components) == 88U);
+
+static_assert(std::to_underlying(KvPageCodec::SingleV1) == LLAMA_KV_PAGE_CODEC_SINGLE_V1);
+static_assert(std::to_underlying(KvPageCodec::IswaCompositeV1) ==
+              LLAMA_KV_PAGE_CODEC_ISWA_COMPOSITE_V1);
+static_assert(std::to_underlying(KvPageComponentRole::Base) == LLAMA_KV_PAGE_COMPONENT_BASE);
+static_assert(std::to_underlying(KvPageComponentRole::Swa) == LLAMA_KV_PAGE_COMPONENT_SWA);
+static_assert(std::to_underlying(KvPageFlagBit::VTransposed) == LLAMA_KV_PAGE_FLAG_V_TRANSPOSED);
+static_assert(std::to_underlying(KvPageFlagBit::HasKIdx) == LLAMA_KV_PAGE_FLAG_HAS_K_IDX);
+static_assert(std::to_underlying(KvPageFlagBit::CanonicalPositions) ==
+              LLAMA_KV_PAGE_FLAG_CANONICAL_POSITIONS);
+static_assert(std::to_underlying(CacheGenRecordKind::F16) == LLAMA_CACHEGEN_RECORD_F16);
+static_assert(std::to_underlying(CacheGenRecordKind::Exact) == LLAMA_CACHEGEN_RECORD_EXACT);
+static_assert(std::to_underlying(CacheGenRecordKind::F16Transposed) ==
+              LLAMA_CACHEGEN_RECORD_F16_TRANSPOSED);
+static_assert(std::to_underlying(CacheGenRecordKind::F32) == LLAMA_CACHEGEN_RECORD_F32);
+static_assert(std::to_underlying(CacheGenRecordKind::F32Transposed) ==
+              LLAMA_CACHEGEN_RECORD_F32_TRANSPOSED);
+static_assert(std::to_underlying(CacheGenRecordKind::Q8_0) == LLAMA_CACHEGEN_RECORD_Q8_0);
+static_assert(std::to_underlying(CacheGenRecordKind::Q4_0) == LLAMA_CACHEGEN_RECORD_Q4_0);
+static_assert(LLAMA_CHECKPOINT_PART_KV_PAGE == 1);
+static_assert(LLAMA_CHECKPOINT_PART_RECURRENT == 2);
 
 } // namespace skippy::llama

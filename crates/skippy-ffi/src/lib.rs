@@ -43,6 +43,7 @@ pub const EXPECTED_ABI_FINGERPRINT: u64 =
 pub mod bindings;
 
 mod abi;
+mod abi_sig;
 mod activation;
 #[cfg(feature = "dynamic-runtime")]
 mod dynamic;

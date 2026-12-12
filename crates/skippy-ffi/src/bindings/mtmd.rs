@@ -3,6 +3,7 @@
 #![allow(non_camel_case_types)]
 #![allow(non_upper_case_globals)]
 #![allow(unpredictable_function_pointer_comparisons)]
+pub use crate::bindings::llama::{ggml_log_callback, ggml_log_level};
 
 #[repr(u32)]
 #[derive(Debug, Copy, Clone, Hash, PartialEq, Eq)]
@@ -153,16 +154,6 @@ pub enum ggml_op {
     SigmoidBack = 102,
     Count = 103,
 }
-#[repr(u32)]
-#[derive(Debug, Copy, Clone, Hash, PartialEq, Eq)]
-pub enum ggml_log_level {
-    None = 0,
-    Debug = 1,
-    Info = 2,
-    Warn = 3,
-    Error = 4,
-    Cont = 5,
-}
 #[repr(C)]
 #[derive(Debug, Copy, Clone, PartialEq)]
 pub struct ggml_tensor {
@@ -181,13 +172,6 @@ pub struct ggml_tensor {
     pub extra: *mut ::std::os::raw::c_void,
     pub padding: [::std::os::raw::c_char; 8usize],
 }
-pub type ggml_log_callback = ::std::option::Option<
-    unsafe extern "C" fn(
-        level: ggml_log_level,
-        text: *const ::std::os::raw::c_char,
-        user_data: *mut ::std::os::raw::c_void,
-    ),
->;
 #[repr(C)]
 #[derive(Debug, Copy, Clone)]
 pub struct ggml_backend_device {

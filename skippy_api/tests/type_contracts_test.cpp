@@ -10,10 +10,12 @@
 
 #include "export_buffer.h"
 #include "plan_store.h"
+#include "seq_range.h"
 #include "skippy/failure.h"
 #include "skippy/geometry.h"
 #include "skippy/narrow.h"
 #include "skippy/wire.h"
+#include "state_wire.h"
 #include "types.h"
 #include "workload_error.h"
 
@@ -111,3 +113,27 @@ static_assert(!NativePassCode<skippy::WorkloadError::EmptyInput>);
 static_assert(!NativePassCode<skippy::WorkloadError::InvalidSession>);
 static_assert(
     skippy::WorkloadFailure::code_only(skippy::WorkloadError::EmptyInput).message.empty());
+
+// ---- C3: ValidSequenceId / TokenPosition / SequenceTarget / PositionRange --
+
+static_assert(!skippy::ValidSequenceId::parse(-1).has_value());
+static_assert(skippy::ValidSequenceId::parse(0).has_value());
+static_assert(skippy::ValidSequenceId::parse(skippy::SequenceId{-1}) == std::nullopt);
+static_assert(skippy::SequenceTarget::all().is_all());
+static_assert(skippy::SequenceTarget::one(skippy::ValidSequenceId::zero()).sequence() ==
+              skippy::ValidSequenceId::zero());
+static_assert(!skippy::TokenPosition::parse(-1).has_value());
+static_assert(skippy::TokenPosition::parse(5).has_value());
+static_assert(!skippy::PositionRange::between(*skippy::TokenPosition::parse(5),
+                                              *skippy::TokenPosition::parse(4))
+                   .has_value());
+static_assert(skippy::PositionRange::between(*skippy::TokenPosition::parse(4),
+                                             *skippy::TokenPosition::parse(5))
+                  .has_value());
+
+// ---- S5: StateWireHeader layout pins ---------------------------------------
+
+static_assert(skippy::kStateWireHeaderBytes == 16U);
+static_assert(skippy::kStateWireSchemaVersion == 1U);
+static_assert(skippy::kStateWireMagic[0] == std::byte{'S'});
+static_assert(skippy::kStateWireMagic[3] == std::byte{'T'});

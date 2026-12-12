@@ -1,6 +1,7 @@
 #include "kv_page.h"
 
 #include "session_state.h"
+#include "state_wire.h"
 #include "types.h"
 
 #include <gmock/gmock.h>
@@ -627,6 +628,49 @@ RC_GTEST_PROP(KvPageProperty, CompositeSplitAndRangeBoundsHold, ()) {
     RC_ASSERT(proj0.has_value());
     RC_ASSERT(proj1.has_value());
     RC_ASSERT(proj0->token_range().end() == proj1->token_range().end());
+}
+
+TEST(StateWireHeaderTest, RoundTripAndHeaderValidation) {
+    constexpr skippy::StateWireHeader kExpected{
+        .schema_version = skippy::kStateWireSchemaVersion,
+        .abi_tag = 0x0000'0001'0000'005BULL,
+    };
+    const std::array<std::byte, 4> body{std::byte{0xDE}, std::byte{0xAD}, std::byte{0xBE},
+                                        std::byte{0xEF}};
+    std::array<std::byte, skippy::kStateWireHeaderBytes + body.size()> wire{};
+    skippy::encode_state_wire_header(
+        kExpected, std::span<std::byte>{wire}.first<skippy::kStateWireHeaderBytes>());
+    std::ranges::copy(body,
+                      std::span<std::byte>{wire}.subspan(skippy::kStateWireHeaderBytes).begin());
+
+    const auto parsed = skippy::parse_state_wire_payload(wire, kExpected);
+    ASSERT_TRUE(parsed.has_value());
+    EXPECT_TRUE(std::ranges::equal(*parsed, body));
+
+    EXPECT_EQ(
+        skippy::parse_state_wire_payload(
+            std::span<const std::byte>{wire}.first(skippy::kStateWireHeaderBytes - 1U), kExpected)
+            .error(),
+        skippy::StateWireError::TruncatedHeader);
+    EXPECT_EQ(skippy::parse_state_wire_payload(
+                  std::span<const std::byte>{wire}.first(skippy::kStateWireHeaderBytes), kExpected)
+                  .error(),
+              skippy::StateWireError::EmptyStatePayload);
+
+    auto bad_magic = wire;
+    bad_magic[0] = std::byte{'X'};
+    EXPECT_EQ(skippy::parse_state_wire_payload(bad_magic, kExpected).error(),
+              skippy::StateWireError::InvalidMagic);
+
+    auto bad_version = wire;
+    bad_version[4] = static_cast<std::byte>(std::to_integer<std::uint8_t>(bad_version[4]) + 1U);
+    EXPECT_EQ(skippy::parse_state_wire_payload(bad_version, kExpected).error(),
+              skippy::StateWireError::SchemaVersionMismatch);
+
+    auto bad_abi = wire;
+    bad_abi[8] ^= std::byte{0x01};
+    EXPECT_EQ(skippy::parse_state_wire_payload(bad_abi, kExpected).error(),
+              skippy::StateWireError::AbiTagMismatch);
 }
 
 } // namespace

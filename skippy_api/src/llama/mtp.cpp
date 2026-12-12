@@ -1,6 +1,7 @@
 #include "llama/mtp.h"
 
 #include "argmax_sampling.h"
+#include "llama/quiesced_context.h"
 #include "skippy/narrow.h"
 
 #include <algorithm>
@@ -120,12 +121,18 @@ private:
     skippy::MtpHeadDepth depth_;
 };
 
-void remove_sequence_range(llama_context* ctx, llama_seq_id seq_id, llama_pos pos_start) noexcept {
+void remove_sequence_range(llama_context* ctx, skippy::SequenceTarget seq,
+                           skippy::PositionRange range) noexcept {
     if (ctx == nullptr) return;
-    llama_memory_t memory = llama_get_memory(ctx);
-    if (memory == nullptr) return;
-    llama_synchronize(ctx);
-    (void)llama_memory_seq_rm(memory, seq_id, pos_start, -1);
+    (void)quiesced_memory_seq_rm(quiesce(*ctx), seq, range);
+}
+
+void remove_sequence_from(llama_context* ctx, SequenceId seq_id, llama_pos pos_start) noexcept {
+    const auto valid_seq = skippy::ValidSequenceId::parse(seq_id);
+    const auto start_pos = skippy::TokenPosition::parse(pos_start);
+    if (!valid_seq || !start_pos) return;
+    remove_sequence_range(ctx, skippy::SequenceTarget::one(*valid_seq),
+                          skippy::PositionRange::from(*start_pos));
 }
 
 [[nodiscard]] std::expected<void, MtpFailure>
@@ -537,7 +544,8 @@ struct MtpEngine {
         (void)std::ranges::any_of(
             std::views::iota(std::uint32_t{0}, plan.sync_depth_count()), [&](std::uint32_t depth) {
                 if (chains_heads) {
-                    remove_sequence_range(handles.mtp_ctx, seq_id, to_i32(plan.decode_start_pos()));
+                    remove_sequence_from(handles.mtp_ctx, handles.sequence_id,
+                                         to_i32(plan.decode_start_pos()));
                     depth_scope.select(depth);
                 }
                 if (llama_process(handles.mtp_ctx, LLAMA_PROCESS_TYPE_DECODE, batch.get()) != 0) {
@@ -629,7 +637,7 @@ struct MtpEngine {
                                             "failed to build chained MTP proposal batch");
                     return true;
                 }
-                remove_sequence_range(handles.mtp_ctx, target.seq_id, target.resume_pos);
+                remove_sequence_from(handles.mtp_ctx, SequenceId{target.seq_id}, target.resume_pos);
                 depth_scope.select(depth);
                 const std::int64_t t_start_us = ggml_time_us();
                 const std::int32_t rc =
@@ -699,7 +707,7 @@ struct MtpEngine {
         NextnDepthScope depth_scope{handles.mtp_ctx, caps.depth};
         auto cur_token = static_cast<llama_token>(request.predicted_token);
         llama_pos cur_pos = to_i32(plan.resume_pos());
-        remove_sequence_range(handles.mtp_ctx, seq_id, cur_pos);
+        remove_sequence_from(handles.mtp_ctx, handles.sequence_id, cur_pos);
         std::int64_t elapsed_us = 0;
         std::expected<void, MtpFailure> step_status{};
 
@@ -956,9 +964,11 @@ bool model_is_inkling(const llama_model* model) noexcept { return read_inkling_a
 void clear_mtp_state(const MtpTargetHandles& handles, skippy::SessionPosition session_pos,
                      skippy::MtpPrefixState& state) noexcept {
     state.clear(session_pos);
-    if (handles.mtp_ctx != nullptr && handles.is_terminal_stage &&
-        std::to_underlying(handles.sequence_id) >= 0) {
-        remove_sequence_range(handles.mtp_ctx, std::to_underlying(handles.sequence_id), -1);
+    if (handles.mtp_ctx != nullptr && handles.is_terminal_stage) {
+        if (const auto valid_seq = skippy::ValidSequenceId::parse(handles.sequence_id)) {
+            remove_sequence_range(handles.mtp_ctx, skippy::SequenceTarget::one(*valid_seq),
+                                  skippy::PositionRange::all());
+        }
     }
 }
 
@@ -974,12 +984,14 @@ void trim_mtp_state(const MtpTargetHandles& handles, skippy::SessionPosition tok
     if (state.apply_trim(token_count, single_head, shares_target_memory) ==
         skippy::MtpTrimDecision::ClearAll) {
         if (handles.mtp_ctx != nullptr && handles.is_terminal_stage) {
-            remove_sequence_range(handles.mtp_ctx, std::to_underlying(handles.sequence_id), -1);
+            if (const auto valid_seq = skippy::ValidSequenceId::parse(handles.sequence_id)) {
+                remove_sequence_range(handles.mtp_ctx, skippy::SequenceTarget::one(*valid_seq),
+                                      skippy::PositionRange::all());
+            }
         }
         return;
     }
-    remove_sequence_range(handles.mtp_ctx, std::to_underlying(handles.sequence_id),
-                          to_i32(token_count));
+    remove_sequence_from(handles.mtp_ctx, handles.sequence_id, to_i32(token_count));
 }
 
 std::expected<void, MtpFailure> sync_target_inputs(const MtpTargetHandles& handles,
@@ -1047,8 +1059,7 @@ std::expected<void, MtpFailure> sync_target_inputs(const MtpTargetHandles& handl
     }
 
     if (plan.should_prune_memory()) {
-        remove_sequence_range(handles.mtp_ctx, std::to_underlying(handles.sequence_id),
-                              to_i32(plan.prune_from_pos()));
+        remove_sequence_from(handles.mtp_ctx, handles.sequence_id, to_i32(plan.prune_from_pos()));
     }
     state.clear_pending_draft();
 
