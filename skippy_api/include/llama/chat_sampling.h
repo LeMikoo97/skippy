@@ -242,6 +242,8 @@ private:
         skippy::NormalizedSamplingSpec spec;
         skippy::ArgmaxPlan argmax_plan;
         std::vector<llama_token> prefill_tokens;
+        std::vector<llama_token> biased_tokens;
+        std::size_t top_k_prefix = 0;
         bool argmax_eligible = false;
         bool has_chat_metadata = false;
         bool indexed_draw = false;
@@ -263,7 +265,10 @@ private:
     skippy::NormalizedSamplingSpec spec_;
     skippy::ArgmaxPlan argmax_plan_;
     std::vector<llama_token> prefill_tokens_;
+    std::vector<llama_token> biased_tokens_;
+    std::vector<llama_token> kept_scratch_;
     std::vector<llama_token_data> candidates_;
+    std::size_t top_k_prefix_ = 0;
     std::optional<llama_seq_id> attached_seq_id_;
     skippy::BackendSamplerState backend_state_;
     skippy::SamplerHistoryCursor history_cursor_;

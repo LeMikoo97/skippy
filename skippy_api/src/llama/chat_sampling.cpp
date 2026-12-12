@@ -935,10 +935,116 @@ struct PopulateResult {
     bool viable = false;
 };
 
-[[nodiscard]] PopulateResult populate_candidates(const llama_vocab& vocab, llama_context& ctx,
-                                                 std::int32_t logits_index,
-                                                 const SampledBuffers& buffers,
-                                                 std::vector<llama_token_data>& candidates) {
+struct TopKPrefixSpec {
+    std::int32_t top_k = 0;
+    std::size_t n_biased = 0;
+    std::size_t n_vocab = 0;
+};
+
+[[nodiscard]] std::size_t compute_top_k_prefix(const llama_sampler* chain,
+                                               const TopKPrefixSpec& spec) noexcept {
+    if (chain == nullptr || spec.top_k <= 0) return 0U;
+    const auto top_k_u = skippy::narrow<std::size_t>(spec.top_k);
+    if (!top_k_u) return 0U;
+    const auto stage_count = skippy::narrow<std::size_t>(llama_sampler_chain_n(chain));
+    if (!stage_count || *stage_count == 0U) return 0U;
+
+    const auto stage_name = [&](std::size_t idx) noexcept -> std::string_view {
+        const auto stage_idx = skippy::narrow<std::int32_t>(idx);
+        if (!stage_idx) return {};
+        const llama_sampler* const stage =
+            llama_sampler_chain_get(const_cast<llama_sampler*>(chain), *stage_idx);
+        if (stage == nullptr) return {};
+        const char* const raw_name = llama_sampler_name(stage);
+        return raw_name != nullptr ? std::string_view{raw_name} : std::string_view{};
+    };
+
+    const auto indices = std::views::iota(std::size_t{0}, *stage_count);
+    const auto first = std::ranges::find_if(indices, [&](std::size_t idx) noexcept {
+        const std::string_view name = stage_name(idx);
+        return !name.empty() && !name.starts_with('?') && name != "logit-bias";
+    });
+    if (first == indices.end() || stage_name(*first) != "top-k") return 0U;
+
+    const auto prefix = skippy::checked_add<std::size_t>(*top_k_u, spec.n_biased);
+    if (!prefix || *prefix >= spec.n_vocab) return 0U;
+    return *prefix;
+}
+
+[[nodiscard]] PopulateResult populate_top_candidates(std::span<const float> logits_span,
+                                                     std::size_t keep,
+                                                     std::span<const llama_token> biased,
+                                                     std::vector<llama_token_data>& out,
+                                                     std::vector<llama_token>& kept_scratch) {
+    constexpr float kMaxFinite = std::numeric_limits<float>::max();
+    constexpr float kNegInf = -std::numeric_limits<float>::infinity();
+    constexpr std::size_t kChunk = 64U;
+    const auto larger = [](const llama_token_data& a, const llama_token_data& b) noexcept {
+        return a.logit > b.logit;
+    };
+
+    out.clear();
+    out.reserve(keep + biased.size());
+    const std::size_t n_chunks = (logits_span.size() + kChunk - 1U) / kChunk;
+    const bool has_bad =
+        std::ranges::any_of(std::views::iota(std::size_t{0}, n_chunks), [&](std::size_t chunk_idx) {
+            const std::size_t start = chunk_idx * kChunk;
+            const std::size_t end = std::min(logits_span.size(), start + kChunk);
+            const auto chunk_span = logits_span.subspan(start, end - start);
+            const bool full = out.size() == keep;
+            const float floor = full ? out.front().logit : kNegInf;
+            std::size_t beats = 0U;
+            std::size_t bad = 0U;
+            std::ranges::for_each(chunk_span, [&](float v) noexcept {
+                beats += static_cast<std::size_t>(v > floor);
+                bad += static_cast<std::size_t>(!(v <= kMaxFinite));
+            });
+            if (bad > 0U) return true;
+            if (!full || beats > 0U) {
+                std::ranges::for_each(std::views::iota(start, end), [&](std::size_t idx) {
+                    const float logit = logits_span[idx];
+                    const auto id =
+                        static_cast<llama_token>(idx); // bounded by: idx < n_vocab <= INT32_MAX
+                    if (out.size() < keep) {
+                        out.push_back(llama_token_data{.id = id, .logit = logit, .p = 0.0F});
+                        std::ranges::push_heap(out, larger);
+                    } else if (logit > out.front().logit) {
+                        std::ranges::pop_heap(out, larger);
+                        out.back() = llama_token_data{.id = id, .logit = logit, .p = 0.0F};
+                        std::ranges::push_heap(out, larger);
+                    }
+                });
+            }
+            return false;
+        });
+    if (has_bad) {
+        return {.populated = true, .viable = false};
+    }
+
+    if (!biased.empty()) {
+        kept_scratch.clear();
+        kept_scratch.reserve(out.size());
+        std::ranges::transform(out, std::back_inserter(kept_scratch),
+                               [](const llama_token_data& d) noexcept { return d.id; });
+        std::ranges::sort(kept_scratch);
+        std::ranges::for_each(biased, [&](llama_token id) {
+            const auto idx = skippy::narrow<std::size_t>(id);
+            if (idx && *idx < logits_span.size() && !std::ranges::binary_search(kept_scratch, id)) {
+                out.push_back(llama_token_data{.id = id, .logit = logits_span[*idx], .p = 0.0F});
+            }
+        });
+    }
+
+    const bool any_finite = std::ranges::any_of(
+        out, [](const llama_token_data& d) noexcept { return std::isfinite(d.logit); });
+    return {.populated = true, .viable = any_finite};
+}
+
+[[nodiscard]] PopulateResult
+populate_candidates(const llama_vocab& vocab, llama_context& ctx, std::int32_t logits_index,
+                    const SampledBuffers& buffers, std::vector<llama_token_data>& candidates,
+                    std::size_t top_k_prefix = 0U, std::span<const llama_token> biased_tokens = {},
+                    std::vector<llama_token>* kept_scratch = nullptr) {
     constexpr float kNegInf = -std::numeric_limits<float>::infinity();
     if (buffers.backend_probs != nullptr) {
         const std::uint32_t count = llama_get_sampled_probs_count_ith(&ctx, logits_index);
@@ -984,8 +1090,12 @@ struct PopulateResult {
     if (n_vocab <= 0 || buffers.raw_logits == nullptr) return {};
     const auto vocab_size = skippy::narrow<std::size_t>(n_vocab);
     if (!vocab_size) return {};
-    candidates.resize(*vocab_size);
     const std::span<const float> logits_span{buffers.raw_logits, *vocab_size};
+    if (top_k_prefix > 0U && top_k_prefix < *vocab_size && kept_scratch != nullptr) {
+        return populate_top_candidates(logits_span, top_k_prefix, biased_tokens, candidates,
+                                       *kept_scratch);
+    }
+    candidates.resize(*vocab_size);
     bool any_finite = false;
     bool all_safe = true;
     std::ranges::for_each(std::views::iota(std::int32_t{0}, n_vocab), [&](llama_token tok) {
@@ -1289,16 +1399,21 @@ ChatSampler::ChatSampler(InitState&& state) noexcept
     : chain_(std::move(state.chain)), grammar_(std::move(state.grammar)),
       reasoning_budget_(std::move(state.reasoning_budget)), policy_(std::move(state.policy)),
       spec_(std::move(state.spec)), argmax_plan_(std::move(state.argmax_plan)),
-      prefill_tokens_(std::move(state.prefill_tokens)), argmax_eligible_(state.argmax_eligible),
-      has_chat_metadata_(state.has_chat_metadata), indexed_draw_(state.indexed_draw),
-      prefill_grammar_(state.prefill_grammar), has_non_finite_bias_(state.has_non_finite_bias) {}
+      prefill_tokens_(std::move(state.prefill_tokens)),
+      biased_tokens_(std::move(state.biased_tokens)), top_k_prefix_(state.top_k_prefix),
+      argmax_eligible_(state.argmax_eligible), has_chat_metadata_(state.has_chat_metadata),
+      indexed_draw_(state.indexed_draw), prefill_grammar_(state.prefill_grammar),
+      has_non_finite_bias_(state.has_non_finite_bias) {}
 
 ChatSampler::ChatSampler(ChatSampler&& other) noexcept
     : chain_(std::move(other.chain_)), grammar_(std::move(other.grammar_)),
       reasoning_budget_(std::move(other.reasoning_budget_)), policy_(std::move(other.policy_)),
       spec_(std::exchange(other.spec_, skippy::NormalizedSamplingSpec{})),
       argmax_plan_(std::move(other.argmax_plan_)),
-      prefill_tokens_(std::move(other.prefill_tokens_)), candidates_(std::move(other.candidates_)),
+      prefill_tokens_(std::move(other.prefill_tokens_)),
+      biased_tokens_(std::move(other.biased_tokens_)),
+      kept_scratch_(std::move(other.kept_scratch_)), candidates_(std::move(other.candidates_)),
+      top_k_prefix_(std::exchange(other.top_k_prefix_, 0U)),
       attached_seq_id_(std::exchange(other.attached_seq_id_, std::nullopt)),
       backend_state_(std::exchange(other.backend_state_, skippy::BackendSamplerState{})),
       history_cursor_(std::exchange(other.history_cursor_, skippy::SamplerHistoryCursor{})),
@@ -1317,7 +1432,10 @@ ChatSampler& ChatSampler::operator=(ChatSampler&& other) noexcept {
     spec_ = std::exchange(other.spec_, skippy::NormalizedSamplingSpec{});
     argmax_plan_ = std::move(other.argmax_plan_);
     prefill_tokens_ = std::move(other.prefill_tokens_);
+    biased_tokens_ = std::move(other.biased_tokens_);
+    kept_scratch_ = std::move(other.kept_scratch_);
     candidates_ = std::move(other.candidates_);
+    top_k_prefix_ = std::exchange(other.top_k_prefix_, 0U);
     attached_seq_id_ = std::exchange(other.attached_seq_id_, std::nullopt);
     backend_state_ = std::exchange(other.backend_state_, skippy::BackendSamplerState{});
     history_cursor_ = std::exchange(other.history_cursor_, skippy::SamplerHistoryCursor{});
@@ -1379,6 +1497,24 @@ ChatSampler::create(const llama_vocab& vocab, const ChatSamplerConfig& config) {
                    entry.bias != -std::numeric_limits<float>::infinity();
         });
 
+    auto biased_tokens = skippy::to_vector(
+        *merged_biases | std::views::transform([](const skippy::LogitBias& entry) noexcept {
+            return std::to_underlying(entry.token);
+        }));
+    std::ranges::sort(biased_tokens);
+    const bool biased_unique = std::ranges::adjacent_find(biased_tokens) == biased_tokens.end();
+    const bool whole_vocab =
+        spec.has_grammar || spec.has_reasoning_budget || spec.record_logprobs || !biased_unique;
+    const auto vocab_size = skippy::narrow<std::size_t>(n_vocab);
+    const std::size_t top_k_prefix =
+        (whole_vocab || !vocab_size)
+            ? 0U
+            : compute_top_k_prefix(chain.get(), TopKPrefixSpec{
+                                                    .top_k = spec.top_k,
+                                                    .n_biased = biased_tokens.size(),
+                                                    .n_vocab = *vocab_size,
+                                                });
+
     skippy::ArgmaxPlan argmax_plan;
     if (*argmax_eligible) {
         argmax_plan = skippy::ArgmaxPlan{*merged_biases, n_vocab};
@@ -1392,6 +1528,8 @@ ChatSampler::create(const llama_vocab& vocab, const ChatSamplerConfig& config) {
         .spec = std::move(spec),
         .argmax_plan = std::move(argmax_plan),
         .prefill_tokens = std::move(constraints->prefill_tokens),
+        .biased_tokens = std::move(biased_tokens),
+        .top_k_prefix = top_k_prefix,
         .argmax_eligible = *argmax_eligible,
         .has_chat_metadata = config.chat_metadata.has_value(),
         .indexed_draw = indexed_draw,
@@ -1587,7 +1725,8 @@ std::expected<skippy::Token, ChatSamplerFailure> ChatSampler::sample_ith(const l
         return fail(ChatSamplerError::Exhausted, "logit bias contains +inf or NaN");
     }
 
-    const PopulateResult pop = populate_candidates(vocab, ctx, logits_index, buffers, candidates_);
+    const PopulateResult pop = populate_candidates(vocab, ctx, logits_index, buffers, candidates_,
+                                                   top_k_prefix_, biased_tokens_, &kept_scratch_);
     if (!pop.populated) {
         return fail(ChatSamplerError::Exhausted, "no candidate logits available for sampling");
     }

@@ -1013,4 +1013,62 @@ TEST(ChatSamplingLlamaTest, DegenerateLogitsNanInfAllNegativeDoNotUb) {
     check_sample_in_bounds(stoch->sample_ith(*fixture.vocab, *fixture.ctx, 0, 4));
 }
 
+TEST(ChatSamplingLlamaTest, TopKPrefixPreFilterMatchesFullVocabAndRejectsNonFinite) {
+    SyntheticModel fixture = make_synthetic_model();
+    ASSERT_NE(fixture.vocab, nullptr);
+    ASSERT_NE(fixture.ctx, nullptr);
+    ASSERT_GE(fixture.n_vocab, 16);
+
+    decode_single_token(*fixture.ctx, 1, 0);
+    float* const raw = llama_get_logits_ith(fixture.ctx.get(), 0);
+    ASSERT_NE(raw, nullptr);
+    const std::span<float> logits{raw, static_cast<std::size_t>(fixture.n_vocab)};
+
+    // Distinct descending peaks at known token ids so top-k pre-filter exercises heap + biased
+    // merge.
+    std::ranges::fill(logits, -5.0F);
+    logits[2] = 6.0F;
+    logits[5] = 5.5F;
+    logits[9] = 5.0F;
+    logits[12] = 4.5F;
+
+    ChatSamplerConfig cfg{};
+    cfg.policy.flags.enabled = true;
+    cfg.policy.flags.ignore_eos = true;
+    cfg.policy.seed = 42U;
+    cfg.policy.temperature = 0.7F;
+    cfg.policy.top_k = 4;
+    cfg.policy.top_p = 0.95F;
+    cfg.policy.min_p = 0.05F;
+    cfg.policy.samplers = {SamplerKind::top_k, SamplerKind::top_p, SamplerKind::min_p,
+                           SamplerKind::temperature};
+
+    auto prefiltered = ChatSampler::create(*fixture.vocab, cfg);
+    ASSERT_TRUE(prefiltered.has_value()) << prefiltered.error().message;
+
+    // Setting record_logprobs forces the whole-vocab path while running the identical chain.
+    ChatSamplerConfig full_cfg = cfg;
+    full_cfg.policy.flags.record_logprobs = true;
+    auto full_vocab = ChatSampler::create(*fixture.vocab, full_cfg);
+    ASSERT_TRUE(full_vocab.has_value()) << full_vocab.error().message;
+
+    const auto tok_fast = prefiltered->sample_ith(*fixture.vocab, *fixture.ctx, 0, 0);
+    const auto tok_full = full_vocab->sample_ith(*fixture.vocab, *fixture.ctx, 0, 0);
+    ASSERT_TRUE(tok_fast.has_value()) << tok_fast.error().message;
+    ASSERT_TRUE(tok_full.has_value()) << tok_full.error().message;
+    EXPECT_EQ(*tok_fast, *tok_full);
+    EXPECT_LT(prefiltered->last_candidates().size(), static_cast<std::size_t>(fixture.n_vocab));
+
+    // Partial NaN or +inf anywhere in the vocab must still fail cleanly with Exhausted.
+    logits[fixture.n_vocab - 1] = std::numeric_limits<float>::quiet_NaN();
+    const auto nan_res = prefiltered->sample_ith(*fixture.vocab, *fixture.ctx, 0, 1);
+    ASSERT_FALSE(nan_res.has_value());
+    EXPECT_EQ(nan_res.error().code, ChatSamplerError::Exhausted);
+
+    logits[fixture.n_vocab - 1] = std::numeric_limits<float>::infinity();
+    const auto inf_res = prefiltered->sample_ith(*fixture.vocab, *fixture.ctx, 0, 2);
+    ASSERT_FALSE(inf_res.has_value());
+    EXPECT_EQ(inf_res.error().code, ChatSamplerError::Exhausted);
+}
+
 } // namespace

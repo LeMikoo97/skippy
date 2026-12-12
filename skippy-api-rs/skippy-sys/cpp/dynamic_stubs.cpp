@@ -442,6 +442,7 @@ namespace {
       (p, min_keep))                                                                               \
     X(llama_sampler_init_xtc, struct llama_sampler*,                                               \
       (float p, float t, size_t min_keep, uint32_t seed), (p, t, min_keep, seed))                  \
+    X(llama_sampler_name, const char*, (const struct llama_sampler* smpl), (smpl))                 \
     X(llama_sampler_reset, void, (struct llama_sampler * smpl), (smpl))                            \
     X(llama_set_causal_attn, void, (struct llama_context * ctx, bool causal_attn),                 \
       (ctx, causal_attn))                                                                          \
