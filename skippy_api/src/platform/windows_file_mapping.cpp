@@ -16,6 +16,7 @@ struct HandleGuard {
             ::CloseHandle(handle);
         }
     }
+    // NOLINTNEXTLINE(skippy-no-raw-pointer): Win32 HANDLE parameter
     explicit HandleGuard(HANDLE h) noexcept : handle(h) {}
     HandleGuard(const HandleGuard&) = delete;
     HandleGuard& operator=(const HandleGuard&) = delete;
@@ -52,9 +53,11 @@ bool FileMapping::open(const std::filesystem::path& path) noexcept {
     if (path.empty()) return false;
 
     // Deliberately omit FILE_FLAG_BACKUP_SEMANTICS so opening a directory fails.
-    const HandleGuard file{::CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
-                                         OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr)};
+    const HandleGuard file{::CreateFileW(path.c_str(), GENERIC_READ,
+                                         FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                         nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr)};
     if (!file.valid()) return false;
+    if (::GetFileType(file.handle) != FILE_TYPE_DISK) return false;
 
     FILE_STANDARD_INFO info{};
     if (::GetFileInformationByHandleEx(file.handle, FileStandardInfo, &info, sizeof(info)) ==

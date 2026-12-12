@@ -397,6 +397,8 @@ skippy-api-verify embed_model="" rerank_model="":
     just skippy-api-asan
     cargo fmt --manifest-path skippy-api-rs/Cargo.toml --all --check
     cargo clippy --manifest-path skippy-api-rs/Cargo.toml --locked --all-targets -- -D warnings
+    cargo check --manifest-path skippy-api-rs/Cargo.toml --locked --features skippy-sys/dynamic-loader
+    uv run scripts/check-dynamic-stubs.py --build-dir skippy-api-rs/target --require-archives
     if [[ -n "{{embed_model}}" ]]; then export SKIPPY_TEST_MODEL="{{embed_model}}"; fi
     if [[ -n "{{rerank_model}}" ]]; then export SKIPPY_TEST_RERANKER="{{rerank_model}}"; fi
     cargo test --manifest-path skippy-api-rs/Cargo.toml --locked

@@ -52,7 +52,7 @@ bool FileMapping::open(const std::filesystem::path& path) noexcept {
     int raw_fd = -1;
     // NOLINTNEXTLINE(skippy-no-raw-loops): POSIX open() EINTR retry loop
     do {
-        raw_fd = ::open(path.c_str(), O_RDONLY);
+        raw_fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
     } while (raw_fd < 0 && errno == EINTR);
     const FdGuard fd{raw_fd};
     if (fd.fd < 0) return false;

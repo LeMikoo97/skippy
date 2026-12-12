@@ -98,19 +98,22 @@ and when it is done. Nothing below was executed on the platform it concerns.
   unconditionally for `Mapping`.
 - **Source cut landed.** Extracted `skippy::platform::FileMapping` into
   `skippy_api/src/platform/file_mapping.h` with build-selected implementations:
-  - `skippy_api/src/platform/posix_file_mapping.cpp`: `::open` (with `EINTR`
+  - `skippy_api/src/platform/posix_file_mapping.cpp`: `::open` (`O_RDONLY | O_CLOEXEC`, with `EINTR`
     retry), `::fstat` (rejecting non-regular files / directories / negative sizes
     and `size > SIZE_MAX`), `::mmap`, `::munmap`, zero `#ifdef`.
   - `skippy_api/src/platform/windows_file_mapping.cpp`:
-    `CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
-    OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr)` (no
-    `FILE_FLAG_BACKUP_SEMANTICS`, so directories fail), `GetFileInformationByHandleEx`,
+    `CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+    nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr)` (no
+    `FILE_FLAG_BACKUP_SEMANTICS`, so directories fail), `GetFileType(file.handle) == FILE_TYPE_DISK`
+    (rejecting named pipes and non-disk files before the zero-byte fast path),
+    `GetFileInformationByHandleEx`,
     `CreateFileMappingW(PAGE_READONLY)`, `MapViewOfFile(FILE_MAP_READ)`,
     `UnmapViewOfFile`, `CloseHandle` with RAII handle guards on every error path,
     valid zero-byte mapping without calling `CreateFileMappingW`, zero `#ifdef`.
   - `skippy_api/include/llama/model_inventory.h` aliases `Mapping =
-    skippy::platform::FileMapping` and removes `<fcntl.h>`, `<sys/mman.h>`,
-    `<sys/stat.h>`, `<unistd.h>`.
+    skippy::platform::FileMapping`, converts UTF-8 `std::string` paths via
+    `utf8_to_path()` (`std::u8string` / `char8_t`), and removes `<fcntl.h>`,
+    `<sys/mman.h>`, `<sys/stat.h>`, `<unistd.h>`.
   - `skippy_api/CMakeLists.txt` selects `windows_file_mapping.cpp` (with
     `NOMINMAX;WIN32_LEAN_AND_MEAN`) under `if(WIN32)` and `posix_file_mapping.cpp`
     under `else()` into `skippy_core`, covered by the orphan guard.
@@ -248,22 +251,21 @@ multi-OS qualification).*
 ### Issue 6 — Windows narrow `const char*` path boundary into upstream `llama.cpp` / `whisper.cpp`
 
 - **Where.** `skippy_api/src/llama/backend.cpp:530`
-  (`llama_model_load_from_file(config.path.c_str(), params)`),
+  (`llama_model_load_from_file(config.path.c_str(), params)`) and
   `skippy_api/src/llama/asr.cpp:352`
-  (`whisper_init_from_file_with_params_no_state(model_path.c_str(), params)`),
-  and `skippy_api/include/llama/model_inventory.h:86` (`::open(path.c_str())`,
-  Issue 1). Per T12 (`skippy_api/docs/TYPE_DESIGN.md`) the façade's path APIs
-  take `const std::filesystem::path&`, converted from UTF-8 `char8_t` once in
-  `skippy-api-rs/skippy-sys/cpp/bridge.cpp`, so `std::filesystem::file_size(path)`
-  and `CreateFileW(path.c_str(), …)` (issue 1) work over `wchar_t` directly;
-  the native loaders keep taking narrow bytes.
+  (`whisper_init_from_file_with_params_no_state(model_path.c_str(), params)`).
+  Per T12 (`skippy_api/docs/TYPE_DESIGN.md`) the façade's path APIs take
+  `const std::filesystem::path&`, converted from UTF-8 `char8_t` once in
+  `skippy-api-rs/skippy-sys/cpp/bridge.cpp` (and in
+  `skippy_api/include/llama/model_inventory.h` via `utf8_to_path()`), so
+  `std::filesystem::file_size(path)` and `CreateFileW(path.c_str(), …)` (Issue 1)
+  work over `wchar_t` directly; the native loaders keep taking narrow bytes.
 - **Failure mode.** On Windows the CRT decodes a narrow path in the ANSI code
-  page unless the process opts into UTF-8. The inventory would then parse a
-  non-ASCII model path (a `std::filesystem::path` under T12, once Issue 1
-  lands) while
-  the loader fails to open the same file — an inconsistent failure that
-  surfaces as a model-load error with a path the user can see is right.
-  Unobservable on macOS and Linux (UTF-8 everywhere).
+  page unless the process opts into UTF-8. The inventory parses a non-ASCII
+  model path (decoded via `utf8_to_path()` / `std::filesystem::path` and
+  `CreateFileW` from Issue 1) while the loader could fail to open the same
+  file — an inconsistent failure that surfaces as a model-load error with a path
+  the user can see is right. Unobservable on macOS and Linux (UTF-8 everywhere).
 - **What the pinned sources already do (read, not executed).** llama.cpp's
   loader opens through `ggml_fopen` (`.deps/llama.cpp/ggml/src/ggml.c:616`),
   which converts the UTF-8 name with `ggml_mbstowcs` and calls `_wfopen`

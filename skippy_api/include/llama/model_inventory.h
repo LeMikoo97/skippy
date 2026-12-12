@@ -37,12 +37,23 @@
 
 namespace skippy::probe {
 
+/// Converts a UTF-8 byte sequence to a `std::filesystem::path` via
+/// `std::u8string` so Windows decodes UTF-8 instead of `CP_ACP`.
+[[nodiscard]] inline std::filesystem::path utf8_to_path(std::string_view utf8) {
+    std::u8string u8;
+    u8.reserve(utf8.size());
+    std::ranges::transform(utf8, std::back_inserter(u8),
+                           [](char ch) noexcept { return std::bit_cast<char8_t>(ch); });
+    return std::filesystem::path{u8};
+}
+
 /// Identity of a file version: a plan is only reusable while these hold.
 inline std::string file_stamp(const std::string& path) {
+    const std::filesystem::path fs_path = utf8_to_path(path);
     std::error_code error;
-    const auto size = std::filesystem::file_size(path, error);
+    const auto size = std::filesystem::file_size(fs_path, error);
     if (error) return path;
-    const auto modified = std::filesystem::last_write_time(path, error);
+    const auto modified = std::filesystem::last_write_time(fs_path, error);
     const auto bytes = std::to_string(static_cast<std::uintmax_t>(size));
     if (error) return path + ":" + bytes;
     const auto ticks = skippy::narrow<std::int64_t>(modified.time_since_epoch().count());
@@ -385,7 +396,7 @@ inline std::expected<std::vector<TensorInfo>, std::string> read_tensors(Reader& 
 }
 
 inline std::expected<std::vector<TensorInfo>, std::string> read_inventory(const std::string& path) {
-    const Mapping mapping(path);
+    const Mapping mapping(utf8_to_path(path));
     if (!mapping.valid()) return std::unexpected("cannot open " + path);
     Reader reader(mapping);
 
@@ -441,7 +452,7 @@ inline std::expected<std::string, std::string> sha256_of(const std::string& path
     // an unchecked mapping. read_inventory checks validity and rejects early;
     // this used to hash whatever the mapping held, null included (pinned by
     // fuzz_inventory's directory seed).
-    const Mapping mapping(path);
+    const Mapping mapping(utf8_to_path(path));
     if (!mapping.valid()) return std::unexpected("cannot open " + path);
     const std::span<const std::byte> bytes = mapping.bytes();
     const std::size_t size = bytes.size();
@@ -539,7 +550,7 @@ inline std::expected<std::string, std::string> sha256_of(const std::string& path
 
 /// Reads `general.architecture`, the one metadata value the facade types.
 inline std::expected<std::string, std::string> model_architecture(const std::string& path) {
-    const Mapping mapping(path);
+    const Mapping mapping(utf8_to_path(path));
     if (!mapping.valid()) return std::unexpected("cannot open " + path);
     Reader reader(mapping);
 
