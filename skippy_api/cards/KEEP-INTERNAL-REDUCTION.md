@@ -1,6 +1,6 @@
 # REDUCTION CARD — Minimising `KEEP-LLAMA-INTERNAL` & Post-Wave-R4 Patches (Wave R5)
 
-*Spawned during Wave R4 (`feat/skippy-api-r1-r2`, audited at `decf9a0a`). Companion to `cards/LLAMA-UPGRADE-PATH.md` and `UPSTREAM.md`. Exhaustively classifies every patch remaining in `llama_cpp/patches/` after Wave R4 retires `include/skippy/*` and `src/skippy/*`, and orders Wave R5 reduction cards without silently trading away performance, memory efficiency, security, or stability.*
+*Spawned during Wave R4 (`feat/skippy-api-r1-r2`, audited at `decf9a0a`). Companion to `cards/LLAMA-UPGRADE-PATH.md`, `cards/MODEL-PLUGIN-SPI.md`, and `UPSTREAM.md`. Exhaustively classifies every patch remaining in `llama_cpp/patches/` after Wave R4 retires `include/skippy/*` and `src/skippy/*`, and orders Wave R5 reduction cards without silently trading away performance, memory efficiency, security, or stability.*
 
 ## Source-of-Truth Discrepancies Caught at `decf9a0a`
 
