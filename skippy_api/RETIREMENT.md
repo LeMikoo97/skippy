@@ -1,6 +1,6 @@
 # `llama_cpp/patches` Retirement Ledger
 
-Snapshot after `R5-2`: **65** core patches (`llama_cpp/patches/*.patch`) + **21** `model_support` patches (`llama_cpp/patches/model_support/*.patch`) = **86 hand-maintained patches total** (zero unclassified; `87 -> 86` via `ms/0008` Whisper CMake deleted in `R5-2`), **0** `skippy_*` bindings in `crates/skippy-ffi/src/bindings/`, and **0** files under `include/skippy*` or `src/skippy*` (all surviving internals relocated to `src/llama-trace-scope.h`, `src/llama-kv-rows-trace.{h,cpp}`, `src/llama-receipts/`, `src/llama-stage/`, and `tests/stage/`).
+Snapshot after `R5-5`: **20** core patches (`llama_cpp/patches/*.patch`, squashed from **66** in `R5-5` with byte-identical `.deps/llama.cpp` `HEAD^{tree}` `8c8856212c43c7a515c40812609e8052b5c21510`) + **21** `model_support` patches (`llama_cpp/patches/model_support/*.patch`) = **41 hand-maintained patches total** (zero unclassified; `87 -> 41` via `R5-5` core squash after `0066` added in `R5-Wave1` and `ms/0008` Whisper CMake deleted in `R5-2`), **0** `skippy_*` bindings in `crates/skippy-ffi/src/bindings/`, and **0** files under `include/skippy*` or `src/skippy*` (all surviving internals relocated to `src/llama-trace-scope.h`, `src/llama-kv-rows-trace.{h,cpp}`, `src/llama-receipts/`, `src/llama-stage/`, and `tests/stage/`).
 
 Target end-state reached for the C ABI surface: `include/skippy/*` and `src/skippy/*` are completely removed from `llama_cpp/patches/`, replaced by upstream-prefixed C11/C++17 entry points in `include/llama-{stage,state,stage-plan,receipt}.h` and `common/stage-chat.h`, leaving `skippy_api` and `skippy-api-rs` as the sole C++23/Rust host runtime over upstream `llama.cpp`.
 
@@ -9,10 +9,10 @@ Target end-state reached for the C ABI surface: `include/skippy/*` and `src/skip
 | Bucket | Core | `model_support` | Total | Disposition |
 |---|---:|---:|---:|---|
 | `RETIRE-FULL` | 0 | 0 | **0** | Touches only `include/skippy/*`, `src/skippy/*`, build/tests — all retired/relocated |
-| `RETIRE-HOST-HALF` | 21 | 7 | **28** | Thin C ABI / host hook kept (`include/llama-*.h`, `common/stage-chat.h`); host logic in `skippy_api` |
-| `KEEP-LLAMA-INTERNAL` | 39 | 14 | **53** | Pure `llama`/`ggml`/Metal/CUDA/model-family/stage internals — stays in `llama_cpp/patches/` |
+| `RETIRE-HOST-HALF` | 6 | 7 | **13** | Thin C ABI / host hook kept (`include/llama-*.h`, `common/stage-chat.h`); host logic in `skippy_api` |
+| `KEEP-LLAMA-INTERNAL` | 9 | 14 | **23** | Pure `llama`/`ggml`/Metal/CUDA/model-family/stage internals — stays in `llama_cpp/patches/` |
 | `UPSTREAM-FIX` | 5 | 0 | **5** | Standalone upstream `llama.cpp` fixes — stays until upstreamed |
-| **Total** | **65** | **21** | **86** | Zero unclassified |
+| **Total** | **20** | **21** | **41** | Zero unclassified |
 
 ## Ordered Retirement Waves
 
@@ -30,6 +30,33 @@ Target end-state reached for the C ABI surface: `include/skippy/*` and `src/skip
 | **R4 Slice 4** | `speculative_decoding.cpp`, `verification.cpp`, resident prefix/checkpoint, verify window (`0007`/`0008`/`0015`/`0043` deleted, `0016` ex-`0020`, `0031` ex-`0035`, `0057` ex-`0064`, `0063` ex-`0070`) | **Done (4B-1 + 4B-2 + `R4-ExecVerify`)**: 4B-1 retired 13 memory/state/KV-page/CacheGen bindings (`68 -> 55`); 4B-2 retired 9 resident-prefix/checkpoint bindings (`55 -> 46`) and deleted 4 patches; `R4-ExecVerify` retired `include/skippy/speculative_decoding.h`, `src/skippy/{speculative_decoding,verification,state}.cpp`, and the 7 MTP/verify/trim bindings (`skippy_decode_step_sampled_mtp`, `skippy_decode_step_frame_sampled_mtp`, `skippy_verify_tokens`, `skippy_verify_tokens_frame_sampled`, `skippy_trim_session`, `skippy_retire_verify_checkpoint`, `skippy_session_verify_rollback_counts`), added `llama_{memory_needs_verify_checkpoint,verify_window_inplace_capacity,recurrent_seq_get_rolled_back_data}` (`llama-state.h`) and `llama_context_{set_,}mtp_context`, `llama_context_{set_external_mtp_capture,take_external_mtp_embeddings}` (`llama-stage.h`), deleted 8 patches (`107 -> 99`), and cut `skippy_api`, `skippy-api-rs`, and `crates/skippy-runtime` over (`46 -> 26` bindings) | R1 |
 | **R4 Slice 5** | Receipt recorder/replay host half (`model_support/0024`, ex-`0025`/`0026`) | **Done (R4-5A + R4-5B)**: pure receipt core in `skippy_api/{include,src}/receipts_*`, native wrapper in `include/llama/receipts{,_runtime}.h` + `src/llama/receipts{,_runtime}.cpp`, and Rust bridge in `skippy-api-rs` (`skippy::receipts`); `ms/0024` decoupled onto `include/llama-receipt.h`; all 18 `skippy_*receipt*` bindings retired (`+1` temporary `skippy_model_llama_context` retiring in Wave 2 `3C-3`) | R1 |
 | **R5+ (Post-R4)** | Path to version-bump `llama.cpp` upgrades (`cards/LLAMA-UPGRADE-PATH.md`, `cards/KEEP-INTERNAL-REDUCTION.md`, `cards/RECEIPT-AUDITING-PLUGIN.md`, `cards/R1b-redesign-dynamic-native-runtime.md`, `UPSTREAM.md`) | **Ready**: all `0` `skippy_*` bindings retired in `R4-3C-3`; next: close ABI/type/semantic guards, evict movable-out patches (`R5-1`..`R5-3`), upstream non-proprietary PRs (`R5-4`), squash subsystems (`R5-5`), and build uniform receipt-auditing plugin | Wave R4 (**0** `skippy_*` bindings) |
+
+### Core Subsystem Squash (`R5-5`: `66 -> 20` core patches)
+
+Consolidated the 66 core patches (`0001`–`0066`, including `0066` added in `R5-Wave1`) into **20** patches (**9** atomic subsystem patches + **11** standalone upstream/SPI patches kept individually so each can be dropped with a single `rm`), with byte-identical `.deps/llama.cpp` `HEAD^{tree}` (`8c8856212c43c7a515c40812609e8052b5c21510`) and **0 fuzz / 0 3-way** across all core patches:
+
+| New Core Patch | Subsystem / Role | Old Core Patches Consolidated |
+|---|---|---|
+| `0001-feat-skippy-define-live-stage-slicing-ABI-planning-e.patch` | `S1a`: Live stage-slicing ABI, planning, execution, & contracts | `0001`–`0006`, `0008`, `0011`, `0033`, `0035`, `0040` |
+| `0002-server-use-a-secure-RNG-for-generated-IDs.patch` | Standalone (`UPSTREAM-FIX`) | `0007` |
+| `0003-grammar-match-literal-lazy-triggers-without-regex.patch` | Standalone (`UPSTREAM-FIX`) | `0009` |
+| `0004-skippy-retain-fatal-CUDA-diagnostics-during-quiet-de.patch` | Standalone (`KEEP-LLAMA-INTERNAL`) | `0012` |
+| `0005-ggml-metal-let-GGML_METAL_CAPTURE_DIR-choose-where-a.patch` | Standalone (`KEEP-LLAMA-INTERNAL`) | `0020` |
+| `0006-cuda-retain-device-initialization-without-optional-N.patch` | Standalone (`UPSTREAM-FIX`) | `0034` |
+| `0007-skippy-report-native-trace-spans-GPU-command-timing-.patch` | `S4`: Native trace spans, GPU command timing, & concurrent batch sampling | `0014`, `0015`, `0023`, `0045`, `0050`, `0051` |
+| `0008-ggml-metal-classify-empty-command-buffers-as-other-w.patch` | Standalone (`KEEP-LLAMA-INTERNAL`) | `0031` |
+| `0009-llama-chunk-unified-KV-pool-zero-lazily-reclaim-page.patch` | `S3a`: Chunked unified KV pool, lazy zeroing, page reclaim, & batch placement | `0018`, `0024`–`0027`, `0029` |
+| `0010-ggml-metal-accelerate-aligned-row-list-flash-attenti.patch` | `S3b`: Metal & CPU row-list flash attention & tests | `0016`, `0017`, `0019`, `0021`, `0022`, `0028`, `0030` |
+| `0011-skippy-restore-resident-state-CacheGen-import-compos.patch` | `S2`: Native state, CacheGen import, composite occupancy, & chat bridge | `0013`, `0032`, `0036`, `0038`, `0039`, `0042`, `0048` |
+| `0012-lora-retain-the-primal-activation-for-adapter-deltas.patch` | Standalone (`KEEP-LLAMA-INTERNAL`) | `0037` |
+| `0013-skippy-preserve-graph-LoRA-expert-scale-loader-and-m.patch` | `S1b`: Graph LoRA, expert-scale, loader, & multi-axis position contracts | `0041`, `0043`, `0044`, `0047` |
+| `0014-build-shorten-Vulkan-shader-generator-build-paths.patch` | Standalone (`UPSTREAM-FIX`) | `0046` |
+| `0015-llama-grow-top_p-s-sorted-prefix-in-steps.patch` | Standalone (`UPSTREAM-FIX`) | `0049` |
+| `0016-llama-support-mixed-prompt-decode-ubatches-and-recur.patch` | `S5a`: Mixed prefill+decode ubatch & recurrent state sharing/rollback | `0010`, `0052`–`0054`, `0058`–`0060` |
+| `0017-ggml-support-gated-delta-net-snapshots-at-chosen-tok.patch` | `S5b`: Gated Delta Net token snapshots | `0055`, `0056`, `0057` |
+| `0018-ggml-metal-convolve-a-decode-s-rows-in-full-threadgr.patch` | Standalone (`KEEP-LLAMA-INTERNAL`) | `0061` |
+| `0019-ggml-fuse-conv-step-and-next-state-store-into-ssm_co.patch` | `S5c`: Fused `ggml_ssm_conv_update` | `0062`–`0065` |
+| `0020-llama-add-model-plugin-registry-and-virtual-memory.patch` | Standalone (`KEEP-LLAMA-INTERNAL`) | `0066` |
 
 ### Patches Deleted in `R5-2` (`1`: `87 -> 86`)
 
@@ -64,77 +91,32 @@ Target end-state reached for the C ABI surface: `include/skippy/*` and `src/skip
 7. Core `0043-test-skippy-restore-hybrid-checkpoint-components.patch` (covered by `skippy_api` `state_llama_test`)
 8. `model_support/0009-skippy-record-per-token-logprobs-while-sampling.patch` (remaining `SKIPPY_SAMPLING_FLAG_LOGPROBS` / `top_logprobs` / host-logit retention obsolete once sampling moved to `skippy_api`)
 
-## Core Patches (`llama_cpp/patches/*.patch` — 65)
+## Core Patches (`llama_cpp/patches/*.patch` — 20)
 
-After `R4-Final + R5-0/R5-1`, **65** core patches + **22** `model_support` patches = **87** hand-maintained patches remain on disk (`llama_cpp/patches/` and `llama_cpp/patches/model_support/`), with zero `include/skippy*` headers, zero `src/skippy*` files, and zero `skippy_*` C ABI bindings.
+After `R5-5`, **20** core patches + **21** `model_support` patches = **41** hand-maintained patches remain on disk (`llama_cpp/patches/` and `llama_cpp/patches/model_support/`), with zero `include/skippy*` headers, zero `src/skippy*` files, and zero `skippy_*` C ABI bindings.
 
 | Patch | Bucket | `skippy_api` Destination / Notes | Live Rust Callers (`crates/skippy-runtime`) |
 |---|---|---|---|
-| `0001-feat-skippy-define-graph-derived-native-ABI.patch` | `RETIRE-HOST-HALF` | `include/llama-{stage,state}.h` (`llama_skippy_abi_{version,fingerprint}`, `llama_stage_graph_config*`, `llama_model_load_from_{file,parts}_stage`, `llama_init_from_model_stage`, `llama_context_get_{input,output}_activation_boundary`, `llama_kv_memory_config`, `llama_context_apply_kv_memory_config`, `llama_decode_stage`, `llama_context_activation_export_{count,at}`, `llama_model_n_pos_per_embd`, `llama_context_{set_,}mtp_context`, `llama_context_{set_external_mtp_capture,take_external_mtp_embeddings}`) | `skippy-api-rs` / `skippy-runtime` (zero `skippy_*` bindings) |
-| `0002-feat-skippy-realize-admitted-stages-from-live-graphs.patch` | `RETIRE-HOST-HALF` | `src/llama-stage.cpp` (`include/llama-stage.h` C API implementation; `include/skippy*` and `src/skippy*` completely removed) | `skippy-api-rs` / `skippy-runtime` |
-| `0003-feat-llama-integrate-live-stage-planning-and-executi.patch` | `KEEP-LLAMA-INTERNAL` | — (`feat(llama)`: live stage planning, `llama_decode_stage`, external MTP capture, `mtp_context` pointer on `llama_context`, activation export views) (folded `ms/0015`) | — |
-| `0004-feat-models-expose-stage-independent-graph-semantics.patch` | `RETIRE-HOST-HALF` | `include/llama/staged.h` (`llama.cpp` graph-build inputs & stage boundary metadata) | `native.rs` |
-| `0005-build-skippy-wire-native-runtime-and-backend-support.patch` | `KEEP-LLAMA-INTERNAL` | — (`build(skippy)`: CMake targets; `common/stage-chat.{h,cpp}` exposes `llama_chat_json_*`; `src/skippy*` completely removed) | — |
-| `0006-test-skippy-cover-live-graph-and-state-contracts.patch` | `KEEP-LLAMA-INTERNAL` | `tests/stage/*`, `tests/test-skippy-*` (folded `0013`, `0033`, `0050`) | — |
-| `0007-server-use-a-secure-RNG-for-generated-IDs.patch` | `UPSTREAM-FIX` | — (`server: use a secure RNG for generated IDs`) | — |
-| `0008-feat-skippy-read-selected-token-scores-in-causal-bat.patch` | `RETIRE-HOST-HALF` | `include/selected_log_probs.h`, `include/llama/causal_readout.h` (exports `llama_model_has_causal_attn` and `llama_model_has_classifier_head`) | `activation/iteration_execution.rs` (via `skippy`) |
-| `0009-grammar-match-literal-lazy-triggers-without-regex.patch` | `UPSTREAM-FIX` | — (`grammar: match literal lazy triggers without regex`) | — |
-| `0010-skippy-size-recurrent-rollback-for-speculative-verif.patch` | `RETIRE-HOST-HALF` | `include/verify_rollback.h`, `include/llama-state.h` (ex-`0011`; recurrent rollback sizing & `llama_recurrent_seq_get_rolled_back_data`) | `session.rs`, `activation.rs` (via `skippy::VerifyWindowHost`) |
-| `0011-skippy-report-which-layer-inputs-a-graph-publishes.patch` | `KEEP-LLAMA-INTERNAL` | — (ex-`0012`; `skippy: report published layer inputs including head input`) | — |
-| `0012-skippy-retain-fatal-CUDA-diagnostics.patch` | `KEEP-LLAMA-INTERNAL` | — (ex-`0013`; `skippy: retain fatal CUDA diagnostics during quiet device`) | — |
-| `0013-skippy-restore-resident-prefixes-as-shared-cells-plu.patch` | `RETIRE-HOST-HALF` | **Host half retired (R4-4B-2)** (ex-`0016`): decoupled onto `include/llama-state.h`, `skippy::llama::ResidentPrefixCache`, and `skippy::state` | `native.rs`, `session.rs`, `resident_prefix.rs`, `kv_pages.rs` |
-| `0014-skippy-report-native-trace-spans-and-GPU-command-tim.patch` | `KEEP-LLAMA-INTERNAL` | `include/llama/tracing.h` (ex-`0018`; `llama_trace_span` + `src/llama-trace.cpp` hooked by `BackendTracingHost`) | `native_tracing.rs` (via `skippy::TraceCollector`) |
-| `0015-skippy-sample-a-batch-s-requests-concurrently.patch` | `RETIRE-HOST-HALF` | `include/sampling.h`, `include/task_pool.h` (ex-`0019`; remaining llama/common sampling context helpers) | `activation.rs` (via `skippy`) |
-| `0016-skippy-trace-K-V-row-list-runs.patch` | `KEEP-LLAMA-INTERNAL` | `include/llama/tracing.h` (ex-`0020`; uses `src/llama-trace.cpp`) | `native_tracing.rs` (via `skippy::TraceCollector`) |
-| `0017-ggml-metal-read-consecutive-row-list-blocks-like-den.patch` | `KEEP-LLAMA-INTERNAL` | — (ex-`0021`; `ggml-metal: read consecutive row-list blocks like dense`) | — |
-| `0018-llama-keep-a-sequence-s-unified-pool-cells-in-chunks.patch` | `KEEP-LLAMA-INTERNAL` | — (ex-`0022`; `llama: keep a sequence's unified-pool cells in chunks`) | — |
-| `0019-ggml-metal-compile-a-gather-free-row-list-attention-.patch` | `KEEP-LLAMA-INTERNAL` | — (ex-`0023`; `ggml-metal: compile a gather-free row-list attention variant`) | — |
-| `0020-ggml-metal-let-GGML_METAL_CAPTURE_DIR-choose-where-a.patch` | `KEEP-LLAMA-INTERNAL` | — (ex-`0024`; `ggml-metal: let GGML_METAL_CAPTURE_DIR choose where a capture`) | — |
-| `0021-llama-ggml-metal-start-every-row-list-run-on-an-atte.patch` | `KEEP-LLAMA-INTERNAL` | — (ex-`0026`; `llama, ggml-metal: start every row-list run on an attention`) | — |
-| `0022-ggml-metal-GGML_METAL_ROWS_DEBUG-counts-the-row-atte.patch` | `KEEP-LLAMA-INTERNAL` | — (ex-`0027`; `ggml-metal: GGML_METAL_ROWS_DEBUG counts the row-attention`) | — |
-| `0023-ggml-skippy-report-every-backend-buffer-s-life-as-a-.patch` | `KEEP-LLAMA-INTERNAL` | `include/llama/tracing.h` (ex-`0028`; `ggml_backend_buffer_event` hooked by `BackendTracingHost`) | `native_tracing.rs` (via `skippy::TraceCollector`) |
-| `0024-llama-zero-KV-pool-cells-as-the-high-water-mark-adva.patch` | `KEEP-LLAMA-INTERNAL` | — (ex-`0029`; `llama: zero KV pool cells as the high-water mark advances`) | — |
-| `0025-llama-give-the-pages-of-freed-KV-chunks-back-to-the-.patch` | `KEEP-LLAMA-INTERNAL` | — (ex-`0030`; `llama: give the pages of freed KV chunks back to the kernel`) | — |
-| `0026-skippy-size-the-unified-KV-pool-and-choose-its-memor.patch` | `RETIRE-HOST-HALF` | `include/llama/resident_prefix.h` (ex-`0031`) | `native.rs` |
-| `0027-llama-place-each-request-s-share-of-a-batch-together.patch` | `KEEP-LLAMA-INTERNAL` | — (ex-`0032`; `llama: place each request's share of a batch together`) | — |
-| `0028-tests-check-row-list-attention-over-the-lists-a-unif.patch` | `KEEP-LLAMA-INTERNAL` | — (ex-`0033`; `tests: check row-list attention over the lists a unified KV`) | — |
-| `0029-llama-reclaim-released-chunks-before-compaction-copi.patch` | `KEEP-LLAMA-INTERNAL` | — (ex-`0034`; `llama: reclaim released chunks before compaction copies rows`) | — |
-| `0030-ggml-metal-check-every-row-list-entry-before-reading.patch` | `KEEP-LLAMA-INTERNAL` | — (ex-`0035`; `ggml-metal: check every row-list entry before reading a block`) | — |
-| `0031-ggml-metal-classify-empty-command-buffers-as-other-work.patch` | `KEEP-LLAMA-INTERNAL` | — (ex-`0038`; `ggml-metal: classify empty command buffers as other work`) | — |
-| `0032-skip-clearing-fully-overwritten-kv-import-chunks.patch` | `RETIRE-HOST-HALF` | `include/llama/` (ex-`0039`; host wrapper) | `kv_pages.rs` |
-| `0033-test-align-fused-operation-diagnostics-with-upstream.patch` | `KEEP-LLAMA-INTERNAL` | `tests/stage/*` / `src/llama-stage/` (ex-`0040`; host wrapper) | — |
-| `0034-cuda-initialize-devices-without-optional-nvml-headers.patch` | `UPSTREAM-FIX` | — (ex-`0041`; `cuda: retain device initialization without optional NVML`) | — |
-| `0035-skippy-track-upstream-in-place-state-fill-effects.patch` | `KEEP-LLAMA-INTERNAL` | `tests/stage/*` / `src/llama-stage/` (ex-`0042`; host wrapper) | — |
-| `0036-sampling-begin-each-logical-batch-transaction.patch` | `RETIRE-HOST-HALF` | `include/llama/` (ex-`0043`; host wrapper) | — |
-| `0037-lora-retain-the-primal-activation-for-adapter-deltas.patch` | `KEEP-LLAMA-INTERNAL` | — (ex-`0044`; `lora: retain the primal activation for adapter deltas`) | — |
-| `0038-cachegen-import-only-into-empty-kv-cells.patch` | `KEEP-LLAMA-INTERNAL` | — (folded `0046`; `cachegen: import only into empty KV cells`) | — |
-| `0039-cache-restore-composite-attention-occupancy-reporting.patch` | `KEEP-LLAMA-INTERNAL` | — (ex-`0046`; pure `src/llama-state.cpp` composite-attention occupancy reporting; 0 `skippy` hunks) | — |
-| `0040-test-expect-fill-in-recurrent-planning-proofs.patch` | `KEEP-LLAMA-INTERNAL` | `tests/stage/*` / `src/llama-stage/` (ex-`0047`; host wrapper) | — |
-| `0041-skippy-preserve-loader-progress-and-position-contracts.patch` | `RETIRE-HOST-HALF` | `include/llama/{staged,model_graph}.h` (ex-`0048`; thin host hook) | `native.rs` |
-| `0042-skippy-preserve-text-chat-parser-contract.patch` | `KEEP-LLAMA-INTERNAL` | — (ex-`0049`; `skippy: keep the text chat bridge compatible with token-aware`) | — |
-| `0043-graph-preserve-registered-expert-scales.patch` | `RETIRE-HOST-HALF` | `include/llama/{staged,model_graph}.h` (ex-`0051`; thin host hook) | `native.rs` |
-| `0044-graph-share-moe-routing-with-scaled-projections.patch` | `RETIRE-HOST-HALF` | `include/llama/{staged,model_graph}.h` (ex-`0052`; thin host hook) | `native.rs` |
-| `0045-metal-trace-chunked-graph-submission.patch` | `KEEP-LLAMA-INTERNAL` | — (ex-`0053`; `metal: trace command buffers in chunked graph submission`) | — |
-| `0046-build-shorten-vulkan-shader-generator-paths.patch` | `UPSTREAM-FIX` | — (ex-`0055`; `build: shorten Vulkan shader-generator build paths`) | — |
-| `0047-graph-preserve-lora-and-scaled-expert-projections.patch` | `RETIRE-HOST-HALF` | `include/llama/{staged,model_graph}.h` (ex-`0056`; thin host hook) | `native.rs` |
-| `0048-skippy-pool-fixed-size-resident-checkpoint-buffers.patch` | `RETIRE-HOST-HALF` | **Host half retired (R4-4B-2)** (ex-`0057`): shrunk to `llama_context_pinned_host_buft`, `llama_recurrent_one_cell_size`, and `llama_recurrent_seq_write_exact` in `include/llama-state.h` & `src/llama-state.cpp`; `CheckpointPool` lives in `skippy_api` | `native.rs`, `session.rs` (via `skippy::ResidentPrefixCache`) |
-| `0049-llama-grow-top-p-s-sorted-prefix-in-steps.patch` | `UPSTREAM-FIX` | — (ex-`0058`; `llama: grow top_p's sorted prefix in steps`) | — |
-| `0050-ggml-cuda-report-each-graph-compute-s-GPU-time-as-co.patch` | `KEEP-LLAMA-INTERNAL` | — (ex-`0059`; `ggml-cuda: report each graph compute's GPU time as command`) | — |
-| `0051-ggml-cuda-report-copies-allocations-and-BLAS-setup-a.patch` | `KEEP-LLAMA-INTERNAL` | `include/llama/tracing.h` (ex-`0060`) | `native_tracing.rs` (via `skippy::TraceCollector`) |
-| `0052-llama-run-a-prompt-chunk-and-decodes-in-one-ubatch.patch` | `RETIRE-HOST-HALF` | `include/llama/{staged,model_graph}.h` (ex-`0061`; thin host hook) | `session.rs`, `activation.rs` |
-| `0053-llama-let-recurrent-memory-hold-states-for-sequences.patch` | `RETIRE-HOST-HALF` | `include/llama/{staged,model_graph}.h` (ex-`0062`; thin host hook) | `session.rs`, `kv_pages.rs` |
-| `0054-skippy-keep-resident-recurrent-checkpoints-in-shared.patch` | `RETIRE-HOST-HALF` | **Host half retired (R4-4B-2)** (ex-`0063`): shrunk to `llama_context_resident_cell_capacity`, `llama_recurrent_seq_{can_share_cell,cp,rm}`, `llama_attention_seq_{cp,rm}`, `llama_context_kv_unified`, and `llama_memory_has_attention` in `include/llama-state.h` & `src/llama-state.cpp`; `ResidentCellBudget` lives in `skippy_api` | `native.rs`, `session.rs` (via `skippy::ResidentPrefixCache`) |
-| `0055-ggml-gated-delta-net-snapshots-at-chosen-tokens.patch` | `KEEP-LLAMA-INTERNAL` | — (ex-`0064`; `ggml: gated delta net snapshots at chosen tokens`) | — |
-| `0056-ggml-cuda-gated-delta-net-snapshots-at-chosen-tokens.patch` | `KEEP-LLAMA-INTERNAL` | — (ex-`0065`; `ggml-cuda: gated delta net snapshots at chosen tokens`) | — |
-| `0057-ggml-metal-gated-delta-net-snapshots-at-chosen-token.patch` | `KEEP-LLAMA-INTERNAL` | — (ex-`0066`; `ggml-metal: gated delta net snapshots at chosen tokens`) | — |
-| `0058-llama-copy-requested-recurrent-states-out-of-the-pas.patch` | `RETIRE-HOST-HALF` | `include/llama/{staged,model_graph}.h` (ex-`0067`; thin host hook) | `session.rs`, `activation.rs` |
-| `0059-llama-read-a-steady-decode-s-recurrent-states-where-.patch` | `RETIRE-HOST-HALF` | `include/llama/{staged,model_graph}.h` (ex-`0068`; thin host hook) | `session.rs`, `activation.rs` |
-| `0060-llama-read-a-steady-decode-s-conv-states-where-they-.patch` | `RETIRE-HOST-HALF` | `include/llama/{staged,model_graph}.h` (ex-`0070`; thin host hook) | `session.rs`, `activation.rs` |
-| `0061-ggml-metal-convolve-a-decode-s-rows-in-full-threadgr.patch` | `KEEP-LLAMA-INTERNAL` | — (ex-`0071`; `ggml-metal: convolve a decode's rows in full threadgroups`) | — |
-| `0062-ggml-ssm_conv_update-a-conv-step-that-also-returns-t.patch` | `KEEP-LLAMA-INTERNAL` | — (ex-`0072`; `ggml: ssm_conv_update, a conv step that also returns the next`) | — |
-| `0063-ggml-cuda-ssm_conv_update-storing-its-next-states-in.patch` | `KEEP-LLAMA-INTERNAL` | — (ex-`0073`; `ggml-cuda: ssm_conv_update, storing its next states in the`) | — |
-| `0064-ggml-metal-ssm_conv_update-storing-its-next-states-i.patch` | `KEEP-LLAMA-INTERNAL` | — (ex-`0074`; `ggml-metal: ssm_conv_update, storing its next states in the`) | — |
-| `0065-llama-take-a-decode-s-conv-step-in-one-ssm_conv_upda.patch` | `KEEP-LLAMA-INTERNAL` | — (ex-`0075`; `llama: take a decode's conv step in one ssm_conv_update`) | — |
+| `0001-feat-skippy-define-live-stage-slicing-ABI-planning-e.patch` | `RETIRE-HOST-HALF` | `S1a` (ex-`0001`–`0006`, `0008`, `0011`, `0033`, `0035`, `0040`): `include/llama-{stage,stage-plan,state}.h`, `include/llama/staged.h`, `include/selected_log_probs.h`, `include/llama/causal_readout.h`, `common/stage-chat.{h,cpp}`, `src/llama-stage*`, `tests/stage/*` | `skippy-api-rs` / `skippy-runtime`, `native.rs`, `activation/iteration_execution.rs` |
+| `0002-server-use-a-secure-RNG-for-generated-IDs.patch` | `UPSTREAM-FIX` | — (ex-`0007`: `server: use a secure RNG for generated IDs`) | — |
+| `0003-grammar-match-literal-lazy-triggers-without-regex.patch` | `UPSTREAM-FIX` | — (ex-`0009`: `grammar: match literal lazy triggers without regex`) | — |
+| `0004-skippy-retain-fatal-CUDA-diagnostics-during-quiet-de.patch` | `KEEP-LLAMA-INTERNAL` | — (ex-`0012`: `skippy: retain fatal CUDA diagnostics during quiet device discovery`) | — |
+| `0005-ggml-metal-let-GGML_METAL_CAPTURE_DIR-choose-where-a.patch` | `KEEP-LLAMA-INTERNAL` | — (ex-`0020`: `ggml-metal: let GGML_METAL_CAPTURE_DIR choose where a capture is written`) | — |
+| `0006-cuda-retain-device-initialization-without-optional-N.patch` | `UPSTREAM-FIX` | — (ex-`0034`: `cuda: retain device initialization without optional NVML headers`) | — |
+| `0007-skippy-report-native-trace-spans-GPU-command-timing-.patch` | `RETIRE-HOST-HALF` | `S4` (ex-`0014`, `0015`, `0023`, `0045`, `0050`, `0051`): `include/llama/tracing.h`, `include/sampling.h`, `include/task_pool.h`, `src/llama-trace*`, Metal & CUDA command timing | `native_tracing.rs` (via `skippy::TraceCollector`), `activation.rs` |
+| `0008-ggml-metal-classify-empty-command-buffers-as-other-w.patch` | `KEEP-LLAMA-INTERNAL` | — (ex-`0031`: `ggml-metal: classify empty command buffers as other work`) | — |
+| `0009-llama-chunk-unified-KV-pool-zero-lazily-reclaim-page.patch` | `RETIRE-HOST-HALF` | `S3a` (ex-`0018`, `0024`–`0027`, `0029`): `include/llama/resident_prefix.h`, chunked unified KV pool, lazy zeroing, kernel page release, batch cell placement, chunk reclamation | `native.rs` |
+| `0010-ggml-metal-accelerate-aligned-row-list-flash-attenti.patch` | `KEEP-LLAMA-INTERNAL` | `S3b` (ex-`0016`, `0017`, `0019`, `0021`, `0022`, `0028`, `0030`): `include/llama/tracing.h`, `src/llama-kv-rows-trace.*`, Metal gather-free aligned row-list FA & tests | `native_tracing.rs` (via `skippy::TraceCollector`) |
+| `0011-skippy-restore-resident-state-CacheGen-import-compos.patch` | `RETIRE-HOST-HALF` | `S2` (ex-`0013`, `0032`, `0036`, `0038`, `0039`, `0042`, `0048`): `include/llama-state.h`, `src/llama-state.cpp`, CacheGen empty-cell import, composite attention occupancy, text chat bridge, `CheckpointPool` hooks | `native.rs`, `session.rs`, `resident_prefix.rs`, `kv_pages.rs` |
+| `0012-lora-retain-the-primal-activation-for-adapter-deltas.patch` | `KEEP-LLAMA-INTERNAL` | — (ex-`0037`: `lora: retain the primal activation for adapter deltas`) | — |
+| `0013-skippy-preserve-graph-LoRA-expert-scale-loader-and-m.patch` | `RETIRE-HOST-HALF` | `S1b` (ex-`0041`, `0043`, `0044`, `0047`): `include/llama/{staged,model_graph}.h`, loader/multi-axis position contracts, explicit expert scales, shared MoE routing, LoRA layouts | `native.rs` |
+| `0014-build-shorten-Vulkan-shader-generator-build-paths.patch` | `UPSTREAM-FIX` | — (ex-`0046`: `build: shorten Vulkan shader-generator build paths`) | — |
+| `0015-llama-grow-top_p-s-sorted-prefix-in-steps.patch` | `UPSTREAM-FIX` | — (ex-`0049`: `llama: grow top_p's sorted prefix in steps`) | — |
+| `0016-llama-support-mixed-prompt-decode-ubatches-and-recur.patch` | `RETIRE-HOST-HALF` | `S5a` (ex-`0010`, `0052`–`0054`, `0058`–`0060`): `include/verify_rollback.h`, `include/llama-state.h`, `include/llama/{staged,model_graph}.h`, mixed prefill+decode ubatch, recurrent state sharing/rollback | `session.rs`, `activation.rs`, `kv_pages.rs`, `native.rs` |
+| `0017-ggml-support-gated-delta-net-snapshots-at-chosen-tok.patch` | `KEEP-LLAMA-INTERNAL` | `S5b` (ex-`0055`, `0056`, `0057`): `ggml_gated_delta_net_at` op, CPU/CUDA/Metal kernels & tests | — |
+| `0018-ggml-metal-convolve-a-decode-s-rows-in-full-threadgr.patch` | `KEEP-LLAMA-INTERNAL` | — (ex-`0061`: `ggml-metal: convolve a decode's rows in full threadgroups`) | — |
+| `0019-ggml-fuse-conv-step-and-next-state-store-into-ssm_co.patch` | `KEEP-LLAMA-INTERNAL` | `S5c` (ex-`0062`–`0065`): `ggml_ssm_conv_update` op, CPU/CUDA/Metal kernels & decode integration | — |
+| `0020-llama-add-model-plugin-registry-and-virtual-memory.patch` | `KEEP-LLAMA-INTERNAL` | — (ex-`0066`: `llama: add model plugin registry and virtual memory` SPI & virtual memory tests) | — |
 
 ## `model_support` Patches (`llama_cpp/patches/model_support/*.patch` — 21)
 

@@ -1,0 +1,32 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Jared Wyles <jared.wyles@gmail.com>
+Date: Sun, 8 Nov 2026 11:03:23 +1100
+Subject: [PATCH] ggml-metal: let GGML_METAL_CAPTURE_DIR choose where a capture
+ is written
+
+A capture embeds every buffer the graph references, weights included,
+so a 30B model's trace is tens of GB; /tmp is not always the disk with
+that much room.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01QA3dWey3RBtBgDz1Tery9Y
+---
+ ggml/src/ggml-metal/ggml-metal-context.m | 5 ++++-
+ 1 file changed, 4 insertions(+), 1 deletion(-)
+
+diff --git a/ggml/src/ggml-metal/ggml-metal-context.m b/ggml/src/ggml-metal/ggml-metal-context.m
+index b35067724..892840566 100644
+--- a/ggml/src/ggml-metal/ggml-metal-context.m
++++ b/ggml/src/ggml-metal/ggml-metal-context.m
+@@ -531,7 +531,10 @@ enum ggml_status ggml_metal_graph_compute(ggml_metal_t ctx, struct ggml_cgraph *
+             }
+ 
+             if (!ctx->capture_started) {
+-                NSString * path = [NSString stringWithFormat:@"/tmp/perf-metal-%d.gputrace", getpid()];
++                // GGML_METAL_CAPTURE_DIR picks the directory: a capture embeds every buffer the
++                // graph touches, weights included, so it may need more space than /tmp offers
++                const char * dir = getenv("GGML_METAL_CAPTURE_DIR");
++                NSString * path = [NSString stringWithFormat:@"%s/perf-metal-%d.gputrace", dir && *dir ? dir : "/tmp", getpid()];
+ 
+                 GGML_LOG_WARN("%s: capturing graph in %s\n", __func__, [path UTF8String]);
+ 

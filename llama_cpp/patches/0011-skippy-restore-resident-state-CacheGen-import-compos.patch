@@ -1,0 +1,920 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Skippy CI <ci@skippy.local>
+Date: Sat, 12 Dec 2026 14:13:15 +1100
+Subject: [PATCH] skippy: restore resident state, CacheGen import, composite
+ occupancy, and chat bridge
+
+Consolidates resident prefix restoration, empty-cell CacheGen import and
+reclaimed chunk skip-clear, logical batch sampling transactions, composite
+attention occupancy reporting, token-aware text chat bridge compatibility,
+and fixed-size resident checkpoint buffer pooling (consolidates old 0013,
+0032, 0036, 0038, 0039, 0042, 0048).
+---
+ common/chat.cpp                       |  13 ++
+ common/chat.h                         |   1 +
+ common/stage-chat.cpp                 |   2 +
+ ggml/src/ggml-cuda/batch-copy.cu      |   6 +
+ include/llama-state.h                 |  38 +++++
+ src/llama-context.cpp                 |  10 ++
+ src/llama-io.h                        |   6 +
+ src/llama-kv-cache.cpp                |  57 +++++--
+ src/llama-kv-cache.h                  |   8 +-
+ src/llama-memory-recurrent.cpp        |  16 ++
+ src/llama-memory-recurrent.h          |   3 +
+ src/llama-stage/state_memory.cpp      |  14 +-
+ src/llama-state.cpp                   | 222 +++++++++++++++++++++++++-
+ tests/CMakeLists.txt                  |   5 +
+ tests/test-skippy-cachegen-import.cpp |  37 ++++-
+ tests/test-skippy-chat.cpp            |  89 +++++++++++
+ 16 files changed, 499 insertions(+), 28 deletions(-)
+ create mode 100644 tests/test-skippy-chat.cpp
+
+diff --git a/common/chat.cpp b/common/chat.cpp
+index c144697de..5a44cec44 100644
+--- a/common/chat.cpp
++++ b/common/chat.cpp
+@@ -391,6 +391,19 @@ common_chat_tool_choice common_chat_tool_choice_parse_oaicompat(const common_jso
+     return choice;
+ }
+ 
++common_chat_tool_choice common_chat_tool_choice_parse_oaicompat(const std::string & tool_choice) {
++    if (tool_choice == "auto") {
++        return COMMON_CHAT_TOOL_CHOICE_AUTO;
++    }
++    if (tool_choice == "none") {
++        return COMMON_CHAT_TOOL_CHOICE_NONE;
++    }
++    if (tool_choice == "required") {
++        return COMMON_CHAT_TOOL_CHOICE_REQUIRED;
++    }
++    throw std::invalid_argument("Invalid tool_choice: " + tool_choice);
++}
++
+ bool common_chat_templates_support_enable_thinking(const common_chat_templates * chat_templates) {
+     common_chat_templates_inputs inputs;
+     inputs.reasoning_format = COMMON_REASONING_FORMAT_DEEPSEEK;
+diff --git a/common/chat.h b/common/chat.h
+index c799a04ee..41875db07 100644
+--- a/common/chat.h
++++ b/common/chat.h
+@@ -486,6 +486,7 @@ const char *            common_reasoning_format_name(common_reasoning_format for
+ common_reasoning_format common_reasoning_format_from_name(const std::string & format);
+ 
+ common_chat_tool_choice common_chat_tool_choice_parse_oaicompat(const common_json & tool_choice, const std::vector<common_chat_tool> & tools);
++common_chat_tool_choice common_chat_tool_choice_parse_oaicompat(const std::string & tool_choice);
+ 
+ bool common_chat_templates_support_enable_thinking(const common_chat_templates * chat_templates);
+ 
+diff --git a/common/stage-chat.cpp b/common/stage-chat.cpp
+index 671752373..3e8984fa9 100644
+--- a/common/stage-chat.cpp
++++ b/common/stage-chat.cpp
+@@ -267,6 +267,8 @@ LLAMA_STAGE_CHAT_API int32_t llama_chat_json_apply(
+         if (tmpls == nullptr) {
+             throw std::runtime_error("failed to initialize model chat templates");
+         }
++        // This ABI carries text, not sampled token IDs. Keep its parser and grammar text-based.
++        common_chat_templates_set_specials(tmpls, {});
+         common_chat_params params = common_chat_templates_apply(tmpls, inputs);
+         if (grammar != nullptr && grammar[0] != '\0') {
+             params.grammar = grammar;
+diff --git a/ggml/src/ggml-cuda/batch-copy.cu b/ggml/src/ggml-cuda/batch-copy.cu
+index 65166caab..87d88349a 100644
+--- a/ggml/src/ggml-cuda/batch-copy.cu
++++ b/ggml/src/ggml-cuda/batch-copy.cu
+@@ -146,6 +146,12 @@ static bool ggml_cuda_copy_tensor_n(int device, cudaMemcpyKind direction,
+             return false;
+         }
+     }
++    // Memory its owner page-locked, such as a host buffer, already copies at full speed by DMA; registering it again would fail.
++    cudaPointerAttributes attributes;
++    if (cudaPointerGetAttributes(&attributes, (const void *) begin) == cudaSuccess && attributes.type == cudaMemoryTypeHost) {
++        return false;
++    }
++    (void) cudaGetLastError();
+     // Limit gaps in the CPU span without underflow when sources overlap.
+     if (end - begin > payload_bytes && end - begin - payload_bytes > payload_bytes) {
+         return false;
+diff --git a/include/llama-state.h b/include/llama-state.h
+index a9bf14b7a..dc4d1bb49 100644
+--- a/include/llama-state.h
++++ b/include/llama-state.h
+@@ -143,9 +143,32 @@ LLAMA_API bool llama_memory_used_attention_cells(
+         const struct llama_context * ctx,
+         uint64_t * out_cells);
+ 
++/** @brief Returns true when `ctx` uses unified KV memory across sequences. */
++LLAMA_API bool llama_context_kv_unified(const struct llama_context * ctx);
++
++/** @brief Returns true when the context's memory holds attention cache rows. */
++LLAMA_API bool llama_memory_has_attention(const struct llama_context * ctx);
++
+ /** @brief Returns true when the context's memory includes a recurrent state adapter. */
+ LLAMA_API bool llama_memory_has_recurrent(const struct llama_context * ctx);
+ 
++/** @brief Copies attention rows from `src_seq_id` to `dst_seq_id` for positions `[p0, p1)`. */
++LLAMA_API enum llama_state_status llama_attention_seq_cp(
++        struct llama_context * ctx,
++        llama_seq_id src_seq_id,
++        llama_seq_id dst_seq_id,
++        llama_pos p0,
++        llama_pos p1,
++        char * err_buf,
++        size_t err_cap);
++
++/** @brief Removes attention rows for `seq_id` in `[p0, p1)`; returns false if cells could not be removed. */
++LLAMA_API bool llama_attention_seq_rm(
++        struct llama_context * ctx,
++        llama_seq_id seq_id,
++        llama_pos p0,
++        llama_pos p1);
++
+ /** @brief Returns the maximum position in the attention cache for `seq_id`, or -1 if absent. */
+ LLAMA_API llama_pos llama_attention_seq_pos_max(
+         const struct llama_context * ctx,
+@@ -161,6 +184,21 @@ LLAMA_API size_t llama_recurrent_seq_get_size(
+         struct llama_context * ctx,
+         llama_seq_id seq_id);
+ 
++/** @brief Returns the fixed byte size of one recurrent state cell, known before any sequence decodes. */
++LLAMA_API size_t llama_recurrent_one_cell_size(const struct llama_context * ctx);
++
++/** @brief Returns the CUDA page-locked host buffer type matching recurrent tensor storage, or null otherwise. */
++LLAMA_API ggml_backend_buffer_type_t llama_context_pinned_host_buft(const struct llama_context * ctx);
++
++/** @brief Exports `seq_id`'s single-cell recurrent state directly into `output` (exact `llama_recurrent_one_cell_size` bytes). */
++LLAMA_API enum llama_state_status llama_recurrent_seq_write_exact(
++        struct llama_context * ctx,
++        llama_seq_id seq_id,
++        void * output,
++        size_t output_bytes,
++        char * err_buf,
++        size_t err_cap);
++
+ /** @brief Exports `seq_id`'s recurrent state alone, without attention cells. */
+ LLAMA_API enum llama_state_status llama_recurrent_seq_get_data(
+         struct llama_context * ctx,
+diff --git a/src/llama-context.cpp b/src/llama-context.cpp
+index 34fdb9116..7878414e1 100644
+--- a/src/llama-context.cpp
++++ b/src/llama-context.cpp
+@@ -2502,6 +2502,12 @@ int llama_context::decode(
+     };
+     output_trace.end();
+ 
++    // Each logical batch starts from committed sampling state; rejected draws
++    // from the preceding transaction must not advance this batch's RNG.
++    for (const auto & entry : sampling.samplers) {
++        llama_sampler_backend_begin(entry.second);
++    }
++
+     int64_t n_outputs_prev = 0;
+     int64_t n_tokens_prev  = 0;
+ 
+@@ -3843,6 +3849,10 @@ private:
+     std::vector<write_info> winfos;
+ };
+ 
++std::unique_ptr<llama_io_write_i> llama_io_write_host_create(uint8_t * dst, size_t size) {
++    return std::make_unique<llama_io_write_host>(dst, size);
++}
++
+ class llama_io_read_host : public llama_io_read_i {
+ public:
+     llama_io_read_host(const uint8_t * p, size_t len) : ptr(p), base_ptr(p), buf_size(len) {}
+diff --git a/src/llama-io.h b/src/llama-io.h
+index 0aca73310..72aa58718 100644
+--- a/src/llama-io.h
++++ b/src/llama-io.h
+@@ -2,6 +2,7 @@
+ 
+ #include <cstddef>
+ #include <cstdint>
++#include <memory>
+ #include <string>
+ 
+ struct ggml_tensor;
+@@ -36,3 +37,8 @@ public:
+ 
+     void read_string(std::string & str);
+ };
++
++// Uses the same host serializer as llama_state_seq_get_data_ext. The caller
++// owns the fixed-size destination and source tensors until writer destruction,
++// which completes the deferred tensor reads before returning.
++std::unique_ptr<llama_io_write_i> llama_io_write_host_create(uint8_t * dst, size_t size);
+diff --git a/src/llama-kv-cache.cpp b/src/llama-kv-cache.cpp
+index 28fa882ff..c253df893 100644
+--- a/src/llama-kv-cache.cpp
++++ b/src/llama-kv-cache.cpp
+@@ -645,7 +645,7 @@ void llama_kv_cache::release_free_chunks(uint32_t stream) {
+     trace.set_value("bytes", (int64_t) bytes);
+ }
+ 
+-void llama_kv_cache::reclaim_chunks(uint32_t stream, const std::vector<uint32_t> & idxs) {
++void llama_kv_cache::reclaim_chunks(uint32_t stream, const std::vector<uint32_t> & idxs, bool overwrites_full_rows) {
+     if (!release_pages) {
+         return;
+     }
+@@ -660,18 +660,35 @@ void llama_kv_cache::reclaim_chunks(uint32_t stream, const std::vector<uint32_t>
+     if (chunks.empty()) {
+         return;
+     }
+-    // a released chunk comes back as a fresh one: announced to the kernel,
+-    // then zeroed from the CPU so its pages exist before the GPU writes them
++    // Track distinct cells so that any holes in the import still require clearing.
++    static_assert(kv_chunk_cells == 64);
++    std::vector<uint64_t> overwrite_masks;
++    if (overwrites_full_rows) {
++        overwrite_masks.resize(get_size()/kv_chunk_cells, 0);
++        for (const uint32_t idx : idxs) {
++            const auto chunk = idx/kv_chunk_cells;
++            if (chunk < overwrite_masks.size()) {
++                overwrite_masks[chunk] |= uint64_t{1} << (idx % kv_chunk_cells);
++            }
++        }
++    }
++
++    // Announce page reuse even for a full overwrite. Raw import then writes
++    // every byte itself. Other callers and partial chunks still need the clear.
+     skippy_trace::scope trace("llama.kv_reclaim_cells");
+     size_t bytes = 0;
+-    std::for_each(chunks.begin(), chunks.end(), [&](uint32_t chunk) {
++    for (const uint32_t chunk : chunks) {
+         chunk_released[base + chunk] = false;
++        const bool fully_overwritten = overwrites_full_rows &&
++            overwrite_masks[chunk] == std::numeric_limits<uint64_t>::max();
+         for_each_chunk_range(stream, chunk, chunk + 1, [&](ggml_tensor * t, size_t offset, size_t size) {
+             skippy_kv_advise_pages((char *) t->data + offset, size, skippy_kv_reuse_advice);
+-            ggml_backend_tensor_memset(t, 0, offset, size);
+-            bytes += size;
++            if (!fully_overwritten) {
++                ggml_backend_tensor_memset(t, 0, offset, size);
++                bytes += size;
++            }
+         });
+-    });
++    }
+     trace.set_value("bytes", (int64_t) bytes);
+ }
+ 
+@@ -1281,7 +1298,7 @@ std::vector<uint32_t> llama_kv_cache::find_chunked_cells(
+     return cells.place_together(token_seqs, head_cur, kv_chunk_cells);
+ }
+ 
+-llama_kv_cache::slot_info llama_kv_cache::find_slot(const llama_ubatch & ubatch, bool cont) const {
++llama_kv_cache::slot_info llama_kv_cache::find_slot(const llama_ubatch & ubatch, bool cont, bool empty_only) const {
+ 
+     if (debug > 0) {
+         for (uint32_t s = 0; s < ubatch.n_seqs_unq; ++s) {
+@@ -1468,7 +1485,7 @@ llama_kv_cache::slot_info llama_kv_cache::find_slot(const llama_ubatch & ubatch,
+                 //                always insert in the cell with minimum pos
+                 bool can_use = cells.is_empty(idx);
+ 
+-                if (!can_use && cells.seq_count(idx) == 1) {
++                if (!empty_only && !can_use && cells.seq_count(idx) == 1) {
+                     const llama_pos pos_cell = cells.pos_get(idx);
+ 
+                     // (disabled) causal mask
+@@ -1521,7 +1538,7 @@ llama_kv_cache::slot_info llama_kv_cache::find_slot(const llama_ubatch & ubatch,
+     return res;
+ }
+ 
+-void llama_kv_cache::apply_ubatch(const slot_info & sinfo, const llama_ubatch & ubatch) {
++void llama_kv_cache::apply_ubatch(const slot_info & sinfo, const llama_ubatch & ubatch, bool overwrites_full_rows) {
+     // TODO: refactor [TAG_KV_CACHE_SHARE_CELLS]
+     if (other) {
+         return;
+@@ -1544,7 +1561,7 @@ void llama_kv_cache::apply_ubatch(const slot_info & sinfo, const llama_ubatch &
+         if (top != idxs.end()) {
+             clear_cells_through(*top);
+         }
+-        reclaim_chunks(sinfo.strm[s], idxs);
++        reclaim_chunks(sinfo.strm[s], idxs, overwrites_full_rows);
+     }
+ 
+     for (uint32_t s = 0; s < sinfo.n_stream(); ++s) {
+@@ -2317,7 +2334,19 @@ bool llama_kv_cache::stage_import_kv_page(
+         error = "failed to allocate KV cache cells for imported page";
+         return false;
+     }
+-    apply_ubatch(sinfo, ubatch);
++    // The optimization requires a synchronous write of every cache tensor
++    // and every byte of its selected rows. Partial layers or padded layouts
++    // keep the usual reclaim clear.
++    const auto writes_full_row = [](const ggml_tensor * t, size_t row_bytes) {
++        return t == nullptr ? row_bytes == 0 : row_bytes != 0 && t->nb[1] == row_bytes;
++    };
++    const bool overwrites_full_rows = !v_trans && selected.size() == layers.size() &&
++        std::all_of(selected.begin(), selected.end(), [&](const kv_layer * layer) {
++            return writes_full_row(layer->k, desc.k_row_bytes) &&
++                   writes_full_row(layer->v, desc.v_row_bytes) &&
++                   writes_full_row(layer->k_idx, desc.k_idx_row_bytes);
++        });
++    apply_ubatch(sinfo, ubatch, overwrites_full_rows);
+ 
+     const auto cell_runs = llama_kv_cache_cell_runs(sinfo.idxs[0]);
+     const char * src = static_cast<const char *>(input);
+@@ -2746,7 +2775,9 @@ bool llama_kv_cache::stage_import_cachegen_kv_page(llama_seq_id
+     ubatch.data         = std::move(udata);
+ 
+     const uint32_t  head_before = v_heads[strm];
+-    const slot_info sinfo       = find_slot(ubatch, false);
++    // Import rollback removes only this session's new cells. Never displace
++    // another owner's SWA cells or overwrite their payload during decode.
++    const slot_info sinfo       = find_slot(ubatch, false, true);
+     if (sinfo.empty()) {
+         error = "failed to allocate KV cache cells for CacheGen page";
+         return false;
+diff --git a/src/llama-kv-cache.h b/src/llama-kv-cache.h
+index 36f597c88..41bf50a35 100644
+--- a/src/llama-kv-cache.h
++++ b/src/llama-kv-cache.h
+@@ -274,7 +274,7 @@ public:
+     // find a slot of kv cells that can hold the ubatch
+     // if cont == true, then the slot must be continuous
+     // return empty slot_info on failure
+-    slot_info find_slot(const llama_ubatch & ubatch, bool cont) const;
++    slot_info find_slot(const llama_ubatch & ubatch, bool cont, bool empty_only = false) const;
+ 
+     // cells a sequence claims at a time in the unified pool; a multiple of the
+     // row-attention kernels' 32-row block
+@@ -304,7 +304,7 @@ public:
+     // A chunk whose cells are all free again hands its pages back to the
+     // kernel, so the pool's resident memory follows the cells in use rather
+     // than the high-water mark. A released chunk is zeroed again before a
+-    // ubatch writes into it, as a chunk above the mark is. Indexed
++    // ubatch writes into it unless raw import overwrites it completely. Indexed
+     // [stream][chunk]; only host-visible buffers take part.
+     bool release_pages = false;
+     std::vector<bool> chunk_released;
+@@ -312,14 +312,14 @@ public:
+     void set_page_release(bool enabled);
+     void release_free_chunks();
+     void release_free_chunks(uint32_t stream);
+-    void reclaim_chunks(uint32_t stream, const std::vector<uint32_t> & idxs);
++    void reclaim_chunks(uint32_t stream, const std::vector<uint32_t> & idxs, bool overwrites_full_rows = false);
+     void reclaim_compaction_targets(const std::vector<compaction_move> & moves);
+     // the byte range of chunks [chunk0, chunk1) of `stream` in each cache tensor
+     void for_each_chunk_range(uint32_t stream, uint32_t chunk0, uint32_t chunk1,
+             const std::function<void(ggml_tensor *, size_t, size_t)> & fn) const;
+ 
+     // emplace the ubatch context into slot: [sinfo.idxs[0...ubatch.n_tokens - 1]]
+-    void apply_ubatch(const slot_info & sinfo, const llama_ubatch & ubatch);
++    void apply_ubatch(const slot_info & sinfo, const llama_ubatch & ubatch, bool overwrites_full_rows = false);
+ 
+     // move used cells toward the beginning of each stream and copy the backing KV rows
+     std::vector<compaction_move> compact_cells();
+diff --git a/src/llama-memory-recurrent.cpp b/src/llama-memory-recurrent.cpp
+index 39fcede6b..8f7b5866f 100644
+--- a/src/llama-memory-recurrent.cpp
++++ b/src/llama-memory-recurrent.cpp
+@@ -985,6 +985,22 @@ void llama_memory_recurrent::state_write(llama_io_write_i & io, llama_seq_id seq
+     state_write_data(io, cell_ranges_data);
+ }
+ 
++size_t llama_memory_recurrent::state_write_size_one_cell() const {
++    class counter final : public llama_io_write_i {
++    public:
++        void write(const void *, size_t size) override { bytes += size; }
++        void write_tensor(ggml_tensor *, size_t, size_t size) override { bytes += size; }
++        size_t n_bytes() override { return bytes; }
++    private:
++        size_t bytes = 0;
++    } io;
++    const uint32_t cell_count = 1;
++    io.write(&cell_count, sizeof(cell_count));
++    state_write_meta(io, {{0, 1}}, 0);
++    state_write_data(io, {{0, 1}});
++    return io.n_bytes();
++}
++
+ void llama_memory_recurrent::state_read(llama_io_read_i & io, llama_seq_id seq_id, llama_state_seq_flags flags) {
+     skippy_trace::scope trace("llama.recurrent_state_read", "seq", seq_id);
+     GGML_UNUSED(flags);
+diff --git a/src/llama-memory-recurrent.h b/src/llama-memory-recurrent.h
+index 956abcd06..e5e495513 100644
+--- a/src/llama-memory-recurrent.h
++++ b/src/llama-memory-recurrent.h
+@@ -66,6 +66,9 @@ public:
+     // state write/load
+ 
+     void state_write(llama_io_write_i & io, llama_seq_id seq_id = -1, llama_state_seq_flags flags = 0) const override;
++    // What state_write writes for one sequence, which holds a single cell once
++    // it has decoded. Known before any sequence has.
++    size_t state_write_size_one_cell() const;
+     void state_read (llama_io_read_i  & io, llama_seq_id seq_id = -1, llama_state_seq_flags flags = 0) override;
+ 
+     uint32_t head = 0; // the location where the batch will be placed in the cache (see find_slot())
+diff --git a/src/llama-stage/state_memory.cpp b/src/llama-stage/state_memory.cpp
+index d3a037ebc..10e6e8812 100644
+--- a/src/llama-stage/state_memory.cpp
++++ b/src/llama-stage/state_memory.cpp
+@@ -3,12 +3,17 @@
+ #include "llama-kv-cache.h"
+ #include "llama-kv-cache-iswa.h"
+ #include "llama-kv-cache-dsa.h"
++#include "llama-kv-cache-dsa-iswa.h"
++#include "llama-kv-cache-dsv4.h"
++#include "llama-kv-cache-msa.h"
+ #include "llama-memory-hybrid.h"
+ #include "llama-memory-hybrid-iswa.h"
+ #include "llama-memory-recurrent.h"
+ #include "llama-graph.h"
+ #include "llama-stage/state_effects.h"
++#include <algorithm>
+ #include <typeinfo>
++#include <vector>
+ 
+ llama_kv_cache * skippy_memory_kv_adapter(llama_memory_t memory) {
+     if (auto * hybrid = dynamic_cast<llama_memory_hybrid *>(memory)) {
+@@ -55,16 +60,16 @@ uint32_t skippy_memory_cache_capabilities(llama_memory_t memory) {
+     // coverage merely from a successful dynamic_cast or a nonempty export.
+     const auto & type = typeid(*memory);
+     if (type == typeid(llama_kv_cache) || type == typeid(llama_kv_cache_iswa)) {
+-        return LLAMA_MEMORY_CACHE_RESIDENT | LLAMA_MEMORY_CACHE_KV_RECURRENT | LLAMA_MEMORY_CACHE_FULL_STATE;
++        return LLAMA_MEMORY_CACHE_RESIDENT | LLAMA_MEMORY_CACHE_RESIDENT_ATTENTION | LLAMA_MEMORY_CACHE_KV_RECURRENT | LLAMA_MEMORY_CACHE_FULL_STATE;
+     }
+     if (type == typeid(llama_memory_recurrent)) {
+         return skippy_memory_recurrent_adapter(memory)
+-                ? LLAMA_MEMORY_CACHE_KV_RECURRENT | LLAMA_MEMORY_CACHE_FULL_STATE : LLAMA_MEMORY_CACHE_FULL_STATE;
++                ? LLAMA_MEMORY_CACHE_RESIDENT | LLAMA_MEMORY_CACHE_RESIDENT_CHECKPOINT | LLAMA_MEMORY_CACHE_KV_RECURRENT | LLAMA_MEMORY_CACHE_FULL_STATE : LLAMA_MEMORY_CACHE_FULL_STATE;
+     }
+     if (type == typeid(llama_memory_hybrid) || type == typeid(llama_memory_hybrid_iswa)) {
+         return skippy_memory_recurrent_adapter(memory) &&
+                 (skippy_memory_kv_adapter(memory) || skippy_memory_iswa_adapter(memory))
+-                ? LLAMA_MEMORY_CACHE_KV_RECURRENT | LLAMA_MEMORY_CACHE_FULL_STATE : LLAMA_MEMORY_CACHE_FULL_STATE;
++                ? LLAMA_MEMORY_CACHE_RESIDENT | LLAMA_MEMORY_CACHE_RESIDENT_ATTENTION | LLAMA_MEMORY_CACHE_RESIDENT_CHECKPOINT | LLAMA_MEMORY_CACHE_KV_RECURRENT | LLAMA_MEMORY_CACHE_FULL_STATE : LLAMA_MEMORY_CACHE_FULL_STATE;
+     }
+     // DSA/MSA memories include an indexer tier. Until a real-model resident
+     // save/restore proves that tier survives, use complete state snapshots.
+@@ -88,7 +93,7 @@ uint32_t skippy_graph_cache_capabilities(const llm_graph_result & result) {
+     }
+     // A phase with no persistent effects adds no cache restrictions. It must
+     // not be confused with failed graph admission or unexported context state.
+-    uint32_t supported = LLAMA_MEMORY_CACHE_RESIDENT | LLAMA_MEMORY_CACHE_KV_RECURRENT |
++    uint32_t supported = LLAMA_MEMORY_CACHE_RESIDENT | LLAMA_MEMORY_CACHE_RESIDENT_ATTENTION | LLAMA_MEMORY_CACHE_RESIDENT_CHECKPOINT | LLAMA_MEMORY_CACHE_KV_RECURRENT |
+             LLAMA_MEMORY_CACHE_FULL_STATE;
+     for (const auto & effect : effects) {
+         switch (effect.kind) {
+@@ -97,7 +102,6 @@ uint32_t skippy_graph_cache_capabilities(const llm_graph_result & result) {
+                 break;
+             case skippy_state_kind::recurrent_conv:
+             case skippy_state_kind::recurrent_ssm:
+-                supported &= ~LLAMA_MEMORY_CACHE_RESIDENT;
+                 break;
+             case skippy_state_kind::derived_persistent:
+                 supported &= LLAMA_MEMORY_CACHE_FULL_STATE;
+diff --git a/src/llama-state.cpp b/src/llama-state.cpp
+index c8ed85876..ab430f8cf 100644
+--- a/src/llama-state.cpp
++++ b/src/llama-state.cpp
+@@ -5,7 +5,11 @@
+ #include "llama-impl.h"
+ #include "llama-io.h"
+ #include "llama-kv-cache.h"
++#include "llama-kv-cache-dsa.h"
++#include "llama-kv-cache-dsa-iswa.h"
++#include "llama-kv-cache-dsv4.h"
+ #include "llama-kv-cache-iswa.h"
++#include "llama-kv-cache-msa.h"
+ #include "llama-memory-hybrid.h"
+ #include "llama-memory-hybrid-idx.h"
+ #include "llama-memory-hybrid-iswa.h"
+@@ -45,6 +49,44 @@ void set_error(char * err_buf, size_t err_cap, const char * message) {
+     err_buf[len] = '\0';
+ }
+ 
++llama_kv_cache * memory_kv_adapter(llama_memory_t memory) {
++    if (auto * hybrid = dynamic_cast<llama_memory_hybrid *>(memory)) {
++        return hybrid->get_mem_attn();
++    }
++    if (auto * kv = dynamic_cast<llama_kv_cache *>(memory)) {
++        return kv;
++    }
++    if (auto * dsa = dynamic_cast<llama_kv_cache_dsa *>(memory)) {
++        return dsa->get_mla();
++    }
++    return nullptr;
++}
++
++std::vector<llama_kv_cache *> memory_attention_caches(llama_memory_t memory) {
++    if (auto * dsa = dynamic_cast<llama_kv_cache_dsa *>(memory)) {
++        return { dsa->get_mla(), dsa->get_lid() };
++    }
++    if (auto * dsa_iswa = dynamic_cast<llama_kv_cache_dsa_iswa *>(memory)) {
++        auto * dsa = dsa_iswa->get_dsa();
++        return { dsa ? dsa->get_mla() : nullptr, dsa ? dsa->get_lid() : nullptr, dsa_iswa->get_swa() };
++    }
++    if (auto * msa = dynamic_cast<llama_kv_cache_msa *>(memory)) {
++        return { msa->get_base(), msa->get_idx() };
++    }
++    if (auto * dsv4 = dynamic_cast<llama_kv_cache_dsv4 *>(memory)) {
++        auto * raw = dsv4->get_raw();
++        return { raw ? raw->get_base() : nullptr, raw ? raw->get_swa() : nullptr,
++                 dsv4->get_csa(), dsv4->get_hca(), dsv4->get_lid() };
++    }
++    if (auto * iswa = skippy_memory_iswa_adapter(memory)) {
++        return { iswa->get_base(), iswa->get_swa() };
++    }
++    if (auto * kv = memory_kv_adapter(memory)) {
++        return { kv };
++    }
++    return {};
++}
++
+ llama_memory_t attention_memory(llama_memory_t memory) {
+     if (auto * hybrid = dynamic_cast<llama_memory_hybrid *>(memory)) {
+         return hybrid->get_mem_attn();
+@@ -71,6 +113,47 @@ bool used_attention_cells(llama_memory_t memory, uint64_t * cells) {
+         *cells = 0;
+         return true;
+     }
++    if (auto * dsa = dynamic_cast<llama_kv_cache_dsa *>(memory)) {
++        const auto * mla = dsa->get_mla();
++        const auto * lid = dsa->get_lid();
++        *cells = std::max(
++            mla != nullptr ? static_cast<uint64_t>(mla->get_used_cells()) : uint64_t{0},
++            lid != nullptr ? static_cast<uint64_t>(lid->get_used_cells()) : uint64_t{0});
++        return true;
++    }
++    if (auto * dsa_iswa = dynamic_cast<llama_kv_cache_dsa_iswa *>(memory)) {
++        uint64_t dsa_cells = 0;
++        if (!used_attention_cells(dsa_iswa->get_dsa(), &dsa_cells)) {
++            return false;
++        }
++        const auto * swa = dsa_iswa->get_swa();
++        *cells = std::max(dsa_cells, swa != nullptr ? static_cast<uint64_t>(swa->get_used_cells()) : uint64_t{0});
++        return true;
++    }
++    if (auto * msa = dynamic_cast<llama_kv_cache_msa *>(memory)) {
++        const auto * base = msa->get_base();
++        const auto * idx = msa->get_idx();
++        *cells = std::max(
++            base != nullptr ? static_cast<uint64_t>(base->get_used_cells()) : uint64_t{0},
++            idx != nullptr ? static_cast<uint64_t>(idx->get_used_cells()) : uint64_t{0});
++        return true;
++    }
++    if (auto * dsv4 = dynamic_cast<llama_kv_cache_dsv4 *>(memory)) {
++        uint64_t raw_cells = 0;
++        if (!used_attention_cells(dsv4->get_raw(), &raw_cells)) {
++            return false;
++        }
++        const auto * csa = dsv4->get_csa();
++        const auto * hca = dsv4->get_hca();
++        const auto * lid = dsv4->get_lid();
++        *cells = std::max({
++            raw_cells,
++            csa != nullptr ? static_cast<uint64_t>(csa->get_used_cells()) : uint64_t{0},
++            hca != nullptr ? static_cast<uint64_t>(hca->get_used_cells()) : uint64_t{0},
++            lid != nullptr ? static_cast<uint64_t>(lid->get_used_cells()) : uint64_t{0},
++        });
++        return true;
++    }
+     if (auto * kv = dynamic_cast<llama_kv_cache *>(memory)) {
+         *cells = kv->get_used_cells();
+         return true;
+@@ -335,10 +418,68 @@ bool llama_memory_used_attention_cells(
+     return used_attention_cells(attention_memory(ctx->get_memory()), out_cells);
+ }
+ 
++bool llama_context_kv_unified(const struct llama_context * ctx) {
++    return ctx != nullptr && ctx->get_cparams().kv_unified;
++}
++
++bool llama_memory_has_attention(const struct llama_context * ctx) {
++    return ctx != nullptr && holds_attention_rows(ctx->get_memory());
++}
++
+ bool llama_memory_has_recurrent(const struct llama_context * ctx) {
+     return ctx != nullptr && skippy_memory_recurrent_adapter(ctx->get_memory()) != nullptr;
+ }
+ 
++enum llama_state_status llama_attention_seq_cp(
++        struct llama_context * ctx,
++        llama_seq_id src_seq_id,
++        llama_seq_id dst_seq_id,
++        llama_pos p0,
++        llama_pos p1,
++        char * err_buf,
++        size_t err_cap) {
++    clear_error(err_buf, err_cap);
++    if (ctx == nullptr || src_seq_id < 0 || dst_seq_id < 0 ||
++            src_seq_id >= LLAMA_MAX_SEQ || dst_seq_id >= LLAMA_MAX_SEQ) {
++        set_error(err_buf, err_cap, "context and valid sequence ids are required");
++        return LLAMA_STATE_INVALID_ARGUMENT;
++    }
++    llama_memory_t memory = ctx->get_memory();
++    llama_memory_t attention = attention_memory(memory);
++    if (attention == nullptr || !holds_attention_rows(memory)) {
++        set_error(err_buf, err_cap, "runtime has no attention memory");
++        return LLAMA_STATE_UNSUPPORTED;
++    }
++    try {
++        ctx->synchronize();
++        attention->seq_cp(src_seq_id, dst_seq_id, p0, p1);
++        return LLAMA_STATE_OK;
++    } catch (const std::exception & err) {
++        set_error(err_buf, err_cap, err.what());
++        return LLAMA_STATE_RUNTIME_ERROR;
++    }
++}
++
++bool llama_attention_seq_rm(
++        struct llama_context * ctx,
++        llama_seq_id seq_id,
++        llama_pos p0,
++        llama_pos p1) {
++    if (ctx == nullptr || seq_id < 0 || seq_id >= LLAMA_MAX_SEQ) {
++        return false;
++    }
++    llama_memory_t memory = ctx->get_memory();
++    llama_memory_t attention = attention_memory(memory);
++    if (attention == nullptr || !holds_attention_rows(memory)) {
++        return false;
++    }
++    ctx->synchronize();
++    if (auto * hybrid_idx = dynamic_cast<llama_memory_hybrid_idx *>(memory)) {
++        return hybrid_idx->seq_rm_kv(seq_id, p0, p1);
++    }
++    return attention->seq_rm(seq_id, p0, p1);
++}
++
+ llama_pos llama_attention_seq_pos_max(
+         const struct llama_context * ctx,
+         llama_seq_id seq_id) {
+@@ -408,9 +549,10 @@ enum llama_state_status llama_recurrent_seq_get_data(
+             set_error(err_buf, err_cap, "recurrent output buffer is too small");
+             return LLAMA_STATE_BUFFER_TOO_SMALL;
+         }
+-        recurrent_buffer_writer writer(output, output_capacity);
+-        recurrent->state_write(writer, seq_id, LLAMA_STATE_SEQ_FLAGS_NONE);
+-        *out_bytes = writer.n_bytes();
++        auto writer = llama_io_write_host_create(static_cast<uint8_t *>(output), output_capacity);
++        recurrent->state_write(*writer, seq_id, LLAMA_STATE_SEQ_FLAGS_NONE);
++        *out_bytes = writer->n_bytes();
++        writer.reset();
+         return LLAMA_STATE_OK;
+     } catch (const std::exception & err) {
+         set_error(err_buf, err_cap, err.what());
+@@ -443,6 +585,80 @@ void llama_context_apply_kv_memory_config(
+     });
+ }
+ 
++size_t llama_recurrent_one_cell_size(const struct llama_context * ctx) {
++    if (ctx == nullptr) {
++        return 0;
++    }
++    const auto * recurrent = skippy_memory_recurrent_adapter(ctx->get_memory());
++    return recurrent != nullptr ? recurrent->state_write_size_one_cell() : 0;
++}
++
++ggml_backend_buffer_type_t llama_context_pinned_host_buft(const struct llama_context * ctx) {
++    if (ctx == nullptr) {
++        return nullptr;
++    }
++    const auto * recurrent = skippy_memory_recurrent_adapter(ctx->get_memory());
++    if (recurrent == nullptr) {
++        return nullptr;
++    }
++    const auto state = std::find_if(recurrent->s_l.begin(), recurrent->s_l.end(),
++            [](const ggml_tensor * tensor) { return tensor != nullptr && tensor->buffer != nullptr; });
++    if (state == recurrent->s_l.end()) {
++        return nullptr;
++    }
++    auto * device = ggml_backend_buft_get_device(ggml_backend_buffer_get_type((*state)->buffer));
++    if (device == nullptr || std::strcmp(ggml_backend_reg_name(ggml_backend_dev_backend_reg(device)), "CUDA") != 0) {
++        return nullptr;
++    }
++    return ggml_backend_dev_host_buffer_type(device);
++}
++
++enum llama_state_status llama_recurrent_seq_write_exact(
++        struct llama_context * ctx,
++        llama_seq_id seq_id,
++        void * output,
++        size_t output_bytes,
++        char * err_buf,
++        size_t err_cap) {
++    clear_error(err_buf, err_cap);
++    if (ctx == nullptr || output == nullptr || seq_id < 0 || output_bytes == 0) {
++        set_error(err_buf, err_cap, "context, non-negative sequence id, and output buffer are required");
++        return LLAMA_STATE_INVALID_ARGUMENT;
++    }
++    try {
++        auto * recurrent = skippy_memory_recurrent_adapter(ctx->get_memory());
++        if (recurrent == nullptr) {
++            set_error(err_buf, err_cap, "runtime has no recurrent memory");
++            return LLAMA_STATE_UNSUPPORTED;
++        }
++        const size_t expected = recurrent->state_write_size_one_cell();
++        if (output_bytes < expected) {
++            set_error(err_buf, err_cap, "recurrent checkpoint output buffer is too small");
++            return LLAMA_STATE_BUFFER_TOO_SMALL;
++        }
++        if (output_bytes != expected) {
++            set_error(err_buf, err_cap, "recurrent checkpoint buffer size must match fixed cell size");
++            return LLAMA_STATE_INVALID_ARGUMENT;
++        }
++        ctx->synchronize();
++        if (recurrent->seq_pos_max(seq_id) < 0) {
++            set_error(err_buf, err_cap, "sequence has no recurrent state");
++            return LLAMA_STATE_INVALID_ARGUMENT;
++        }
++        auto writer = llama_io_write_host_create(static_cast<uint8_t *>(output), output_bytes);
++        recurrent->state_write(*writer, seq_id, LLAMA_STATE_SEQ_FLAGS_NONE);
++        if (writer->n_bytes() != expected) {
++            set_error(err_buf, err_cap, "recurrent checkpoint size did not match fixed cell size");
++            return LLAMA_STATE_RUNTIME_ERROR;
++        }
++        writer.reset();
++        return LLAMA_STATE_OK;
++    } catch (const std::exception & err) {
++        set_error(err_buf, err_cap, err.what());
++        return LLAMA_STATE_RUNTIME_ERROR;
++    }
++}
++
+ enum llama_state_status llama_recurrent_seq_set_data(
+         struct llama_context * ctx,
+         llama_seq_id dest_seq_id,
+diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
+index de66e142c..25a174fe0 100644
+--- a/tests/CMakeLists.txt
++++ b/tests/CMakeLists.txt
+@@ -349,6 +349,11 @@ llama_test_cmd(python3
+ llama_build_and_test(test-json-schema.cpp  LABEL behavior)
+ llama_build_and_test(test-chat-auto-parser.cpp  LABEL behavior  WORKING_DIRECTORY ${PROJECT_SOURCE_DIR})
+ llama_build_and_test(test-chat-template.cpp  LABEL behavior)
++if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
++    llama_build_and_test(test-skippy-chat.cpp LABEL behavior
++        ARGS "${PROJECT_SOURCE_DIR}/models/templates/Qwen3.5-4B.jinja")
++    target_include_directories(test-skippy-chat PRIVATE ${PROJECT_SOURCE_DIR}/src)
++endif()
+ 
+ if (GGML_METAL)
+     llama_build_and_test(test-skippy-cachegen-metal.cpp)
+diff --git a/tests/test-skippy-cachegen-import.cpp b/tests/test-skippy-cachegen-import.cpp
+index 7ef9d60b8..6013e61fd 100644
+--- a/tests/test-skippy-cachegen-import.cpp
++++ b/tests/test-skippy-cachegen-import.cpp
+@@ -121,7 +121,7 @@ llama_hparams make_hparams(bool mla) {
+     return hparams;
+ }
+ 
+-std::unique_ptr<llama_kv_cache> make_cache(const llama_model & model, const llama_hparams & hparams) {
++std::unique_ptr<llama_kv_cache> make_cache(const llama_model & model, const llama_hparams & hparams, uint32_t n_swa = 0) {
+     return std::unique_ptr<llama_kv_cache>(new llama_kv_cache(
+             model,
+             false,
+@@ -133,8 +133,8 @@ std::unique_ptr<llama_kv_cache> make_cache(const llama_model & model, const llam
+             true,
+             kv_capacity,
+             1,
+-            0,
+-            LLAMA_SWA_TYPE_NONE,
++            n_swa,
++            n_swa ? LLAMA_SWA_TYPE_STANDARD : LLAMA_SWA_TYPE_NONE,
+             nullptr,
+             [](int32_t il) { return il == 0; },
+             {},
+@@ -181,6 +181,34 @@ bool populate(llama_kv_cache & kv, uint32_t n_tokens) {
+     return kv.seq_pos_min(0) == 0 && kv.seq_pos_max(0) == static_cast<llama_pos>(n_tokens) - 1;
+ }
+ 
++// A CacheGen decoder can fail after allocation. Only empty cells are safe:
++// an SWA-reusable cell still belongs to another sequence until overwritten.
++bool cachegen_slots_preserve_other_sequences(const llama_model & model) {
++    const llama_hparams hparams = make_hparams(false);
++    auto kv = make_cache(model, hparams, 16);
++    if (!populate(*kv, kv_capacity)) { return false; }
++    llama_pos pos = kv_capacity;
++    llama_seq_id seq = 1;
++    llama_seq_id * seq_ptr = &seq;
++    int32_t n_seq_id = 1;
++    llama_ubatch ubatch = {};
++    ubatch.b_equal_seqs = true;
++    ubatch.n_tokens = ubatch.n_seq_tokens = ubatch.n_seqs = ubatch.n_seqs_unq = ubatch.n_pos = 1;
++    ubatch.pos = &pos;
++    ubatch.n_seq_id = &n_seq_id;
++    ubatch.seq_id = &seq_ptr;
++    ubatch.seq_id_unq = &seq;
++    if (kv->find_slot(ubatch, false).empty() || !kv->find_slot(ubatch, false, true).empty() ||
++            kv->seq_pos_min(0) != 0 || kv->seq_pos_max(0) != kv_capacity - 1) {
++        return false;
++    }
++    // A genuinely free cell remains admissible without disturbing its owner.
++    if (!kv->seq_rm(0, 0, 1)) { return false; }
++    const auto slot = kv->find_slot(ubatch, false, true);
++    return !slot.empty() && slot.idxs[0].size() == 1 && slot.idxs[0][0] == 0 &&
++            kv->seq_pos_min(0) == 1 && kv->seq_pos_max(0) == kv_capacity - 1;
++}
++
+ bool export_page(llama_kv_cache & kv, uint32_t tokens, llama_kv_page_desc & desc,
+         std::vector<uint8_t> & payload, std::string & error) {
+     size_t bytes = 0;
+@@ -224,6 +252,9 @@ int main() {
+         return fail("failed to create test model");
+     }
+ 
++    if (!cachegen_slots_preserve_other_sequences(*model)) {
++        return fail("CacheGen allocation can displace another sequence's SWA cells");
++    }
+     const llama_hparams mla_hparams = make_hparams(true);
+     std::unique_ptr<llama_kv_cache> mla_kv = make_cache(*model, mla_hparams);
+     if (!populate(*mla_kv, page_token_count)) {
+diff --git a/tests/test-skippy-chat.cpp b/tests/test-skippy-chat.cpp
+new file mode 100644
+index 000000000..9dc1028e3
+--- /dev/null
++++ b/tests/test-skippy-chat.cpp
+@@ -0,0 +1,89 @@
++#include "chat.h"
++#include "json.h"
++#include "stage-chat.h"
++#include "llama-model.h"
++
++#include <fstream>
++#include <iostream>
++#include <iterator>
++#include <memory>
++#include <stdexcept>
++#include <vector>
++
++using json = common_json;
++
++static void require(bool value, const std::string & message) {
++    if (!value) {
++        throw std::runtime_error(message);
++    }
++}
++
++static std::string render(
++        const std::string & chat_template,
++        bool thinking,
++        const char * tools = nullptr) {
++    std::vector<char> prompt(1 << 20), metadata(1 << 20);
++    size_t prompt_bytes = 0, metadata_bytes = 0;
++    char err_buf[512] = {};
++    const int32_t status = llama_chat_json_apply(
++        nullptr,
++        nullptr,
++        R"([{"role":"user","content":"What is 17 + 25? Reply with only the integer."}])",
++        tools, nullptr, true, true, thinking, true, "auto", nullptr, chat_template.c_str(), true,
++        nullptr, nullptr, false, prompt.data(), prompt.size(), &prompt_bytes,
++        metadata.data(), metadata.size(), &metadata_bytes, err_buf, sizeof(err_buf));
++    require(status == LLAMA_CHAT_JSON_OK, err_buf[0] != '\0' ? err_buf : "chat apply failed");
++    return std::string(metadata.data(), metadata_bytes);
++}
++
++static json parse(const std::string & text, const std::string & metadata, bool partial = false) {
++    std::vector<char> output(1 << 20);
++    size_t bytes = 0;
++    char err_buf[512] = {};
++    const int32_t status = llama_chat_json_parse(
++        text.c_str(), metadata.c_str(), partial, output.data(), output.size(), &bytes, err_buf, sizeof(err_buf));
++    require(status == LLAMA_CHAT_JSON_OK, err_buf[0] != '\0' ? err_buf : "chat parse failed");
++    return json::parse(std::string(output.data(), bytes));
++}
++
++int main(int argc, char ** argv) {
++    try {
++        require(argc == 2, "expected the local Qwen3.5 template path");
++        std::ifstream file(argv[1]);
++        require(file.good(), "cannot read the local template");
++        const std::string source((std::istreambuf_iterator<char>(file)), {});
++        std::unique_ptr<llama_model> native(llama_model_create(LLM_ARCH_LLAMA, llama_model_default_params()));
++        require(native != nullptr, "cannot create the metadata-only model");
++        std::unique_ptr<llama_chat_templates_handle, decltype(&llama_chat_json_templates_free)> handle(
++            llama_chat_json_templates_init(native.get()), llama_chat_json_templates_free);
++        require(handle != nullptr, "cannot initialize chat templates handle");
++
++        const auto disabled = render(source, false);
++        require(json::parse(disabled).at("generation_prompt").get<std::string>().find("</think>") != std::string::npos,
++                "fixture must include the closed thinking prefix");
++        for (bool partial : {false, true}) {
++            const auto message = parse("42", disabled, partial);
++            require(message.at("content") == "42", "thinking prefix leaked: " + message.dump());
++        }
++        // The template bridge must remain consistent across requests and reasoning modes.
++        const auto enabled = render(source, true);
++        const auto reasoned = parse("17 + 25 = 42.</think>\n\n42", enabled);
++        require(reasoned.at("content") == "42", "reasoned answer lost: " + reasoned.dump());
++        require(reasoned.at("reasoning_content") == "17 + 25 = 42.", "reasoning was not separated");
++        require(parse("42", render(source, false)).at("content") == "42", "cached parser changed behavior");
++
++        const auto tools = render(source, false,
++            R"([{"type":"function","function":{"name":"get_weather","parameters":{"type":"object","properties":{"location":{"type":"string"}},"required":["location"]}}}])");
++        const auto called = parse(
++            "<tool_call>\n<function=get_weather>\n<parameter=location>\nParis\n</parameter>\n</function>\n</tool_call>", tools);
++        require(called.at("tool_calls").size() == 1, "tool call was not parsed: " + called.dump());
++        const auto function = called.at("tool_calls").at(0).at("function");
++        require(function.at("name") == "get_weather", "wrong tool name");
++        require(json::parse(function.at("arguments").get<std::string>()).at("location") == "Paris", "wrong tool arguments");
++        std::cout << "Skippy text chat bridge: content, partial output, reasoning and tools passed\n";
++        return 0;
++    } catch (const std::exception & error) {
++        std::cerr << error.what() << '\n';
++        return 1;
++    }
++}
