@@ -1286,20 +1286,24 @@ impl StageOpenAiBackend {
                     } else {
                         output.finish_reason
                     };
-                    if should_emit_stream_usage(include_usage, &context)
-                        && sender
-                            .send_terminal(Ok(GenerationStreamEvent::Usage(
-                                output.usage(),
-                                output.timings(),
-                            )))
-                            .is_err()
-                    {
-                        return;
-                    }
+                    let stop_sequence = output
+                        .stop_sequence
+                        .take()
+                        .filter(|_| finish_reason == skippy_inference_api::FinishReason::Stop);
+                    // OpenAI order: the finish chunk lands before the usage
+                    // chunk, so a client sees the terminal data event, then
+                    // usage, then the protocol's own end-of-stream.
                     let _ = sender.send_terminal(Ok(GenerationStreamEvent::Done(
                         finish_reason,
                         output.receipt.take(),
+                        stop_sequence,
                     )));
+                    if should_emit_stream_usage(include_usage, &context) {
+                        let _ = sender.send_terminal(Ok(GenerationStreamEvent::Usage(
+                            output.usage(),
+                            output.timings(),
+                        )));
+                    }
                 }
                 Err(error) => {
                     backend.observe_generation_failed();

@@ -15,6 +15,7 @@ use std::net::TcpStream;
 use std::sync::Arc;
 
 use crate::binary_transport::stage_execution::input_activation_frame;
+use crate::binary_transport::work_admission::FrameAdmission;
 use crate::binary_transport::{
     WireCondition, forwarded_stage_message, write_stage_message_conditioned,
 };
@@ -24,6 +25,7 @@ use crate::frontend::iteration_scheduler::readout::ReadoutIteration;
 
 pub(super) struct ReadoutStage<'a> {
     pub config: &'a StageConfig,
+    pub admission: &'a FrameAdmission,
     pub topology: Option<&'a StageTopology>,
     pub scheduler: &'a IterationScheduler,
     pub downstream: Option<&'a mut TcpStream>,
@@ -54,6 +56,7 @@ impl ReadoutStage<'_> {
             "readout downstream is unavailable"
         );
         let position = u64::try_from(message.pos_start).context("negative readout position")?;
+        let reservation = self.admission.reserve(message.tokens.len())?;
         let input = input_activation_frame(self.config, self.topology, message)?;
         let mut outcomes = self
             .scheduler
@@ -65,6 +68,7 @@ impl ReadoutStage<'_> {
                 tokens: &message.tokens,
                 selected_tokens: &message.readout_tokens,
                 input,
+                reservation,
                 cancellation: None,
             }])
             .map_err(|error| anyhow::anyhow!("decision readout: {error}"))?;
@@ -250,8 +254,10 @@ mod tests {
         );
         let scheduler =
             IterationScheduler::new(runtime, &config, 1, true, None, telemetry.clone())?;
+        let session = Arc::new(crate::stage_session::StageSession::new(65));
         let mut stage = ReadoutStage {
             config: &config,
+            admission: &FrameAdmission::Prefill(session.clone()),
             topology: None,
             scheduler: &scheduler,
             downstream: None,
@@ -291,6 +297,7 @@ mod tests {
         let continuation = stage.execute(&mut message, "readout-record", Default::default())?;
         assert_eq!(continuation.stats.kv_recorded_pages, 0);
         assert_eq!(continuation.stats.kv_record_stage_mask, 0);
+        assert_eq!(session.close().prefill, 65);
         Ok(())
     }
 

@@ -8,13 +8,15 @@
 #include <cstdint>
 #include <span>
 
+// NOLINTNEXTLINE(skippy-no-raw-pointer): libFuzzer C entry point ABI
 extern "C" int LLVMFuzzerTestOneInput(const std::uint8_t* data, std::size_t size) {
-    if (size < 16U) return 0;
-    const auto word = [&data](std::size_t at) {
-        return static_cast<std::uint32_t>(data[at]) |
-               (static_cast<std::uint32_t>(data[at + 1]) << 8U) |
-               (static_cast<std::uint32_t>(data[at + 2]) << 16U) |
-               (static_cast<std::uint32_t>(data[at + 3]) << 24U);
+    const std::span<const std::uint8_t> bytes{data, size};
+    if (bytes.size() < 16U) return 0;
+    const auto word = [&bytes](std::size_t at) {
+        return static_cast<std::uint32_t>(bytes[at]) |
+               (static_cast<std::uint32_t>(bytes[at + 1]) << 8U) |
+               (static_cast<std::uint32_t>(bytes[at + 2]) << 16U) |
+               (static_cast<std::uint32_t>(bytes[at + 3]) << 24U);
     };
     const auto arena_length = word(0U) % 257U;
     const auto value_count = word(4U) % 65U;

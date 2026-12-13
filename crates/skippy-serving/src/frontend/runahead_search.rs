@@ -400,9 +400,10 @@ mod tests {
     #[test]
     fn it_finds_the_optimum_of_the_measured_curve() {
         // THE REAL RATES, not invented ones. Median server decode tok/s from
-        // the 25ms sweep in #2112: fixed depth, then three, six and twelve
-        // verify windows. The margin has to be small enough to resolve a 9.8%
-        // win and large enough to reject a 5% one in the wrong direction.
+        // the 25ms sweep in Mesh-LLM/mesh-llm#2112: fixed depth, then three,
+        // six and twelve verify windows. The margin has to be small enough to
+        // resolve a 9.8% win and large enough to reject a 5% one in the wrong
+        // direction.
         //
         // Writing this test with a made-up 60 tok/s rate for the winning rung
         // hid a real bug: the margin inherited from `speculation_gate` was

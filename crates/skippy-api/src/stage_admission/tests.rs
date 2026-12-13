@@ -479,21 +479,19 @@ fn rejects_changed_execution_contract_with_unchanged_plan_identity() {
 
 #[test]
 fn graph_state_requires_consistent_profiles_and_rejects_derived_state() {
-    use skippy_ffi::{StagePlanStateAccess, StagePlanStateKind, StagePlanStateResidency};
+    use skippy_runtime::{StageStateAccess, StageStateKind, StageStateResidency};
     let effect = |kind| RealizedStageStateEffect {
         identity: "state".into(),
         kind,
-        access: StagePlanStateAccess::Write,
-        residency: StagePlanStateResidency::LayerLocal,
+        access: StageStateAccess::Write,
+        residency: StageStateResidency::LayerLocal,
         layer: 0,
         write_ordinal: 0,
     };
     let mut decode = planned_profile("decode");
-    decode.state_effects.push(effect(StagePlanStateKind::KvKey));
+    decode.state_effects.push(effect(StageStateKind::KvKey));
     let mut prefill = planned_profile("prefill");
-    prefill
-        .state_effects
-        .push(effect(StagePlanStateKind::KvValue));
+    prefill.state_effects.push(effect(StageStateKind::KvValue));
     assert_eq!(
         super::kv_graph_state([
             decode.state_effects.as_slice(),
@@ -503,7 +501,7 @@ fn graph_state_requires_consistent_profiles_and_rejects_derived_state() {
     );
     prefill
         .state_effects
-        .push(effect(StagePlanStateKind::RecurrentSsm));
+        .push(effect(StageStateKind::RecurrentSsm));
     assert_eq!(
         super::kv_graph_state([
             decode.state_effects.as_slice(),
@@ -513,7 +511,7 @@ fn graph_state_requires_consistent_profiles_and_rejects_derived_state() {
     );
     decode
         .state_effects
-        .push(effect(StagePlanStateKind::RecurrentConv));
+        .push(effect(StageStateKind::RecurrentConv));
     assert_eq!(
         super::kv_graph_state([
             decode.state_effects.as_slice(),
@@ -525,7 +523,7 @@ fn graph_state_requires_consistent_profiles_and_rejects_derived_state() {
     // which the native planner reports as kind 4, needs full snapshots,
     // whatever else the profile touches.
     let derived = super::native::state_effect_kind(4).unwrap();
-    assert_eq!(derived, StagePlanStateKind::DerivedPersistent);
+    assert_eq!(derived, StageStateKind::DerivedPersistent);
     decode.state_effects.push(effect(derived));
     assert_eq!(
         super::kv_graph_state([
@@ -545,7 +543,7 @@ fn graph_state_requires_consistent_profiles_and_rejects_derived_state() {
 
 #[test]
 fn package_metadata_vetoes_a_dense_graph_with_recurrent_state() {
-    use skippy_ffi::{StagePlanStateAccess, StagePlanStateKind, StagePlanStateResidency};
+    use skippy_runtime::{StageStateAccess, StageStateKind, StageStateResidency};
     let mut manifest = manifest();
     manifest.model_metadata.insert(
         "model.attention.recurrent_layers".into(),
@@ -554,9 +552,9 @@ fn package_metadata_vetoes_a_dense_graph_with_recurrent_state() {
     let mut profile = realized_profile("decode");
     profile.state_effects.push(RealizedStageStateEffect {
         identity: "kv-key".into(),
-        kind: StagePlanStateKind::KvKey,
-        access: StagePlanStateAccess::Write,
-        residency: StagePlanStateResidency::LayerLocal,
+        kind: StageStateKind::KvKey,
+        access: StageStateAccess::Write,
+        residency: StageStateResidency::LayerLocal,
         layer: 0,
         write_ordinal: 0,
     });

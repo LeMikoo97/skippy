@@ -369,7 +369,7 @@ impl RuntimeState {
             // parallel with the cells the cache layer itself pins, and
             // the pool runs out of contiguous space — producing
             // `decode: failed to find a memory slot` under repeated
-            // tool-using agent traffic (#652). Cross-request prefix
+            // tool-using agent traffic. Cross-request prefix
             // reuse is still done by the cache layer (by `page_id`); we
             // just stop double-claiming cells on the lane side.
             self.session_resident_prefixes.remove(session_id);

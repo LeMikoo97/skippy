@@ -1,14 +1,13 @@
-use crate::native_timing::native_call;
-use std::ptr;
+use crate::native_timing::timed;
 
-use anyhow::{Result, bail, ensure};
+use anyhow::{Context, Result, bail, ensure};
+use skippy::{CacheGenRecordKind, CacheGenRecordV1};
 use skippy_cache::cachegen::archive::{
     CacheGenArchive, ComponentLayout, PageLayout, RecordKind, ValidatedArchive, ValueType,
     decode_page, encode_page, validate_archive,
 };
-use skippy_ffi::{CacheGenRecordV1, KvPageChunk, KvPageDesc as RawKvPageDesc};
 
-use crate::error::{ensure_ok, free_error};
+use crate::error::stage_error;
 use crate::session::StageSession;
 use crate::{
     CheckpointShape, GGML_TYPE_F16, GGML_TYPE_F32, GGML_TYPE_Q4_0, GGML_TYPE_Q8_0,
@@ -178,81 +177,49 @@ fn cachegen_value_type(value: u32) -> Result<ValueType> {
     }
 }
 
-fn cachegen_records(validated: &ValidatedArchive<'_>) -> Result<Vec<CacheGenRecordV1>> {
+fn cachegen_records<'a>(validated: &'a ValidatedArchive<'a>) -> Result<Vec<CacheGenRecordV1<'a>>> {
     validated
         .records
         .iter()
         .map(|record| {
             Ok(CacheGenRecordV1 {
-                abi_version: skippy_ffi::CACHEGEN_RECORD_V1_ABI_VERSION,
+                abi_version: skippy::CACHEGEN_RECORD_V1_ABI_VERSION,
                 kind: match record.kind {
-                    RecordKind::CacheGen => skippy_ffi::CACHEGEN_RECORD_F16,
-                    RecordKind::Exact => skippy_ffi::CACHEGEN_RECORD_EXACT,
-                    RecordKind::CacheGenTransposed => skippy_ffi::CACHEGEN_RECORD_F16_TRANSPOSED,
-                    RecordKind::CacheGenF32 => skippy_ffi::CACHEGEN_RECORD_F32,
-                    RecordKind::CacheGenF32Transposed => skippy_ffi::CACHEGEN_RECORD_F32_TRANSPOSED,
-                    RecordKind::CacheGenQ8_0 => skippy_ffi::CACHEGEN_RECORD_Q8_0,
-                    RecordKind::CacheGenQ4_0 => skippy_ffi::CACHEGEN_RECORD_Q4_0,
+                    RecordKind::CacheGen => CacheGenRecordKind::F16,
+                    RecordKind::Exact => CacheGenRecordKind::Exact,
+                    RecordKind::CacheGenTransposed => CacheGenRecordKind::F16Transposed,
+                    RecordKind::CacheGenF32 => CacheGenRecordKind::F32,
+                    RecordKind::CacheGenF32Transposed => CacheGenRecordKind::F32Transposed,
+                    RecordKind::CacheGenQ8_0 => CacheGenRecordKind::Q8_0,
+                    RecordKind::CacheGenQ4_0 => CacheGenRecordKind::Q4_0,
                 },
                 element_bytes: record.element_bytes as u32,
-                reserved0: 0,
                 output_offset: record.output_offset as u64,
                 decoded_bytes: record.decoded_len as u64,
                 token_count: record.token_count as u64,
                 token_start: record.token_start as u64,
                 total_tokens: record.total_tokens as u64,
-                payload: record.payload.as_ptr().cast(),
-                payload_bytes: record.payload.len(),
+                payload: record.payload,
             })
         })
         .collect()
 }
-use crate::{RuntimeKvPage, RuntimeKvPageDesc, Status};
-
-/// A size query passes no output buffer, so the native call reports the
-/// required byte count with either `Ok` or `BufferTooSmall`.
-fn size_query_result(status: Status, error: *mut skippy_ffi::Error, bytes: usize) -> Result<u64> {
-    if status != Status::BufferTooSmall && status != Status::Ok {
-        ensure_ok(status, error)?;
-    } else {
-        free_error(error);
-    }
-    Ok(bytes as u64)
-}
+use crate::{RuntimeKvPage, RuntimeKvPageDesc};
 
 impl StageSession {
     /// Bytes [`Self::export_full_state`] would allocate, without copying state.
     pub fn full_state_size(&mut self, layer_start: i32, layer_end: i32) -> Result<u64> {
-        let mut bytes = 0usize;
-        let mut error = ptr::null_mut();
-        let status = unsafe {
-            skippy_ffi::skippy_export_full_state(
-                self.raw,
-                layer_start,
-                layer_end,
-                ptr::null_mut(),
-                0,
-                &mut bytes,
-                &mut error,
-            )
-        };
-        size_query_result(status, error, bytes)
+        let (ctx, seq_id) = self.borrowed_llama_context()?;
+        let bytes =
+            unsafe { skippy::borrowed_state_size(ctx, seq_id, layer_start, layer_end, true) }?;
+        Ok(u64::try_from(bytes)?)
     }
 
     /// Bytes [`Self::export_recurrent_state`] would allocate, without copying state.
     pub fn recurrent_state_size(&mut self) -> Result<u64> {
-        let mut bytes = 0usize;
-        let mut error = ptr::null_mut();
-        let status = unsafe {
-            skippy_ffi::skippy_export_recurrent_state(
-                self.raw,
-                ptr::null_mut(),
-                0,
-                &mut bytes,
-                &mut error,
-            )
-        };
-        size_query_result(status, error, bytes)
+        let (ctx, seq_id) = self.borrowed_llama_context()?;
+        let bytes = unsafe { skippy::borrowed_recurrent_state_size(ctx, seq_id) }?;
+        Ok(u64::try_from(bytes)?)
     }
 
     /// Bytes [`Self::export_kv_page`] would allocate, without copying state.
@@ -263,13 +230,13 @@ impl StageSession {
         token_start: u64,
         token_count: u64,
     ) -> Result<u64> {
-        self.kv_page_size_query(layer_start, layer_end, token_start, token_count)
-            .map(|(bytes, _)| bytes)
+        self.kv_page_layout(layer_start, layer_end, token_start, token_count)
+            .map(|desc| desc.payload_bytes)
     }
 
     /// The layout [`Self::export_kv_page`] would describe, without copying
     /// state. A memory with a sliding-window cache reports
-    /// [`skippy_ffi::KV_PAGE_CODEC_ISWA_COMPOSITE_V1`].
+    /// [`skippy::KV_PAGE_CODEC_ISWA_COMPOSITE_V1`].
     pub fn kv_page_layout(
         &mut self,
         layer_start: i32,
@@ -277,89 +244,39 @@ impl StageSession {
         token_start: u64,
         token_count: u64,
     ) -> Result<RuntimeKvPageDesc> {
-        self.kv_page_size_query(layer_start, layer_end, token_start, token_count)
-            .map(|(_, desc)| desc.into())
-    }
-
-    fn kv_page_size_query(
-        &mut self,
-        layer_start: i32,
-        layer_end: i32,
-        token_start: u64,
-        token_count: u64,
-    ) -> Result<(u64, RawKvPageDesc)> {
-        let mut desc = RawKvPageDesc::default();
-        let mut bytes = 0usize;
-        let mut error = ptr::null_mut();
-        let status = unsafe {
-            skippy_ffi::skippy_export_kv_page(
-                self.raw,
+        let (ctx, seq_id) = self.borrowed_llama_context()?;
+        let desc = unsafe {
+            skippy::borrowed_kv_page_layout(
+                ctx,
+                seq_id,
                 layer_start,
                 layer_end,
                 token_start,
                 token_count,
-                &mut desc,
-                ptr::null_mut(),
-                0,
-                &mut bytes,
-                &mut error,
             )
-        };
-        size_query_result(status, error, bytes).map(|bytes| (bytes, desc))
+        }?;
+        Ok(desc.into())
     }
 
     pub fn export_state(&mut self, layer_start: i32, layer_end: i32) -> Result<Vec<u8>> {
-        let mut bytes = 0usize;
-        let mut error = ptr::null_mut();
-        let status = unsafe {
-            native_call!(skippy_export_state(
-                self.raw,
-                layer_start,
-                layer_end,
-                ptr::null_mut(),
-                0,
-                &mut bytes,
-                &mut error,
-            ))
-        };
-        if status != Status::BufferTooSmall && status != Status::Ok {
-            ensure_ok(status, error)?;
-        } else {
-            free_error(error);
-        }
-
-        let mut payload = vec![0_u8; bytes];
-        let mut written = 0usize;
-        let mut error = ptr::null_mut();
-        let status = unsafe {
-            native_call!(skippy_export_state(
-                self.raw,
-                layer_start,
-                layer_end,
-                payload.as_mut_ptr().cast(),
-                payload.len(),
-                &mut written,
-                &mut error,
-            ))
-        };
-        ensure_ok(status, error)?;
-        payload.truncate(written);
+        let (ctx, seq_id) = self.borrowed_llama_context()?;
+        let payload = timed("llama_state_seq_get_data_ext", || unsafe {
+            skippy::borrowed_export_state(ctx, seq_id, layer_start, layer_end, false)
+        })?;
         Ok(payload)
     }
 
     pub fn import_state(&mut self, layer_start: i32, layer_end: i32, input: &[u8]) -> Result<()> {
-        let mut error = ptr::null_mut();
-        let status = unsafe {
-            native_call!(skippy_import_state(
-                self.raw,
-                layer_start,
-                layer_end,
-                input.as_ptr().cast(),
-                input.len(),
-                &mut error,
-            ))
-        };
-        ensure_ok(status, error)?;
+        let (ctx, seq_id) = self.borrowed_llama_context()?;
+        let imported_pos = timed("llama_state_seq_set_data_ext", || unsafe {
+            skippy::borrowed_import_state(ctx, seq_id, layer_start, layer_end, false, input)
+        })?;
+        let current_pos = self.staged()?.position().max(0);
+        let next_pos = current_pos.max(i32::try_from(imported_pos).unwrap_or(i32::MAX));
+        self.staged_mut()?
+            .set_position(next_pos)
+            .map_err(stage_error)?;
+        self.signal_history.clear();
         // Imported target state has no matching draft features.
         self.dflash_after_replace();
         Ok(())
@@ -377,41 +294,10 @@ impl StageSession {
     }
 
     pub fn export_full_state(&mut self, layer_start: i32, layer_end: i32) -> Result<Vec<u8>> {
-        let mut bytes = 0usize;
-        let mut error = ptr::null_mut();
-        let status = unsafe {
-            native_call!(skippy_export_full_state(
-                self.raw,
-                layer_start,
-                layer_end,
-                ptr::null_mut(),
-                0,
-                &mut bytes,
-                &mut error,
-            ))
-        };
-        if status != Status::BufferTooSmall && status != Status::Ok {
-            ensure_ok(status, error)?;
-        } else {
-            free_error(error);
-        }
-
-        let mut payload = vec![0_u8; bytes];
-        let mut written = 0usize;
-        let mut error = ptr::null_mut();
-        let status = unsafe {
-            native_call!(skippy_export_full_state(
-                self.raw,
-                layer_start,
-                layer_end,
-                payload.as_mut_ptr().cast(),
-                payload.len(),
-                &mut written,
-                &mut error,
-            ))
-        };
-        ensure_ok(status, error)?;
-        payload.truncate(written);
+        let (ctx, seq_id) = self.borrowed_llama_context()?;
+        let payload = timed("llama_state_seq_get_data_ext", || unsafe {
+            skippy::borrowed_export_state(ctx, seq_id, layer_start, layer_end, true)
+        })?;
         Ok(payload)
     }
 
@@ -421,18 +307,16 @@ impl StageSession {
         layer_end: i32,
         input: &[u8],
     ) -> Result<()> {
-        let mut error = ptr::null_mut();
-        let status = unsafe {
-            native_call!(skippy_import_full_state(
-                self.raw,
-                layer_start,
-                layer_end,
-                input.as_ptr().cast(),
-                input.len(),
-                &mut error,
-            ))
-        };
-        ensure_ok(status, error)?;
+        let (ctx, seq_id) = self.borrowed_llama_context()?;
+        let imported_pos = timed("llama_state_seq_set_data_ext", || unsafe {
+            skippy::borrowed_import_state(ctx, seq_id, layer_start, layer_end, true, input)
+        })?;
+        let current_pos = self.staged()?.position().max(0);
+        let next_pos = current_pos.max(i32::try_from(imported_pos).unwrap_or(i32::MAX));
+        self.staged_mut()?
+            .set_position(next_pos)
+            .map_err(stage_error)?;
+        self.signal_history.clear();
         // Imported target state has no matching draft features.
         self.dflash_after_replace();
         Ok(())
@@ -448,6 +332,8 @@ impl StageSession {
         self.import_full_state(layer_start, layer_end, input)?;
         let native_position = self.native_position()?;
         self.token_count = native_position;
+        self.truncate_histories(native_position);
+        self.sync_state_position(native_position);
         validate_imported_full_state_position(token_count, native_position)?;
         Ok(())
     }
@@ -459,48 +345,17 @@ impl StageSession {
         token_start: u64,
         token_count: u64,
     ) -> Result<RuntimeKvPage> {
-        let mut desc = RawKvPageDesc::default();
-        let mut bytes = 0usize;
-        let mut error = ptr::null_mut();
-        let status = unsafe {
-            native_call!(skippy_export_kv_page(
-                self.raw,
+        let (ctx, seq_id) = self.borrowed_llama_context()?;
+        let (desc, payload) = timed("llama_kv_page_export", || unsafe {
+            skippy::borrowed_export_kv_page(
+                ctx,
+                seq_id,
                 layer_start,
                 layer_end,
                 token_start,
                 token_count,
-                &mut desc,
-                ptr::null_mut(),
-                0,
-                &mut bytes,
-                &mut error,
-            ))
-        };
-        if status != Status::BufferTooSmall && status != Status::Ok {
-            ensure_ok(status, error)?;
-        } else {
-            free_error(error);
-        }
-
-        let mut payload = vec![0_u8; bytes];
-        let mut written = 0usize;
-        let mut error = ptr::null_mut();
-        let status = unsafe {
-            native_call!(skippy_export_kv_page(
-                self.raw,
-                layer_start,
-                layer_end,
-                token_start,
-                token_count,
-                &mut desc,
-                payload.as_mut_ptr().cast(),
-                payload.len(),
-                &mut written,
-                &mut error,
-            ))
-        };
-        ensure_ok(status, error)?;
-        payload.truncate(written);
+            )
+        })?;
         Ok(RuntimeKvPage {
             desc: desc.into(),
             payload,
@@ -515,24 +370,18 @@ impl StageSession {
         token_count: u64,
         output: &mut [u8],
     ) -> Result<RuntimeKvPageDesc> {
-        let mut desc = RawKvPageDesc::default();
-        let mut written = 0usize;
-        let mut error = ptr::null_mut();
-        let status = unsafe {
-            native_call!(skippy_export_kv_page(
-                self.raw,
+        let (ctx, seq_id) = self.borrowed_llama_context()?;
+        let (desc, written) = timed("llama_kv_page_export", || unsafe {
+            skippy::borrowed_export_kv_page_into(
+                ctx,
+                seq_id,
                 layer_start,
                 layer_end,
                 token_start,
                 token_count,
-                &mut desc,
-                output.as_mut_ptr().cast(),
-                output.len(),
-                &mut written,
-                &mut error,
-            ))
-        };
-        ensure_ok(status, error)?;
+                output,
+            )
+        })?;
         if written != output.len() {
             anyhow::bail!(
                 "KV page export wrote {written} bytes into {} byte output buffer",
@@ -544,23 +393,18 @@ impl StageSession {
 
     pub fn import_kv_page(&mut self, desc: &RuntimeKvPageDesc, payload: &[u8]) -> Result<()> {
         desc.validate_payload(payload.len())?;
-        if desc.codec == skippy_ffi::KV_PAGE_CODEC_ISWA_COMPOSITE_V1 && self.token_count != 0 {
+        let (ctx, seq_id) = self.borrowed_llama_context()?;
+        let current_pos = self.staged()?.position();
+        if desc.codec == skippy::KV_PAGE_CODEC_ISWA_COMPOSITE_V1
+            && (self.token_count != 0 || current_pos != 0)
+        {
             anyhow::bail!("composite ISWA KV page import requires a fresh session");
         }
-        let raw = desc.as_raw();
-        let mut error = ptr::null_mut();
-        let status = unsafe {
-            native_call!(skippy_import_kv_page(
-                self.raw,
-                &raw,
-                payload.as_ptr().cast(),
-                payload.len(),
-                &mut error,
-            ))
-        };
-        ensure_ok(status, error)?;
-        self.finish_kv_page_import(desc);
-        Ok(())
+        let native_desc = desc.as_skippy();
+        timed("llama_kv_page_import", || unsafe {
+            skippy::borrowed_import_kv_page(ctx, seq_id, current_pos, &native_desc, payload)
+        })?;
+        self.finish_kv_page_import(desc, current_pos)
     }
 
     /// Imports a raw page from borrowed chunks. Returns false when this
@@ -579,43 +423,53 @@ impl StageSession {
             bytes = bytes
                 .checked_add(chunk.len())
                 .ok_or_else(|| anyhow::anyhow!("KV page chunk lengths overflow"))?;
-            raw_chunks.push(KvPageChunk {
-                data: chunk.as_ptr().cast(),
-                bytes: chunk.len(),
-            });
+            raw_chunks.push(chunk);
         }
         desc.validate_payload(bytes)?;
         if raw_chunks.len() < 2 {
             return Ok(false);
         }
-        let raw = desc.as_raw();
-        let mut error = ptr::null_mut();
-        // SAFETY: the slices and descriptor array stay alive for the call.
-        // The native importer synchronously copies the bytes into KV storage.
-        let status = unsafe {
-            native_call!(skippy_import_kv_page_chunks(
-                self.raw,
-                &raw,
-                raw_chunks.as_ptr(),
-                raw_chunks.len(),
-                &mut error,
-            ))
-        };
-        if status == crate::Status::Unsupported {
-            free_error(error);
-            return Ok(false);
+        let (ctx, seq_id) = self.borrowed_llama_context()?;
+        let current_pos = self.staged()?.position();
+        if desc.codec == skippy::KV_PAGE_CODEC_ISWA_COMPOSITE_V1
+            && (self.token_count != 0 || current_pos != 0)
+        {
+            anyhow::bail!("composite ISWA KV page import requires a fresh session");
         }
-        ensure_ok(status, error)?;
-        self.finish_kv_page_import(desc);
+        let native_desc = desc.as_skippy();
+        match timed("llama_kv_page_import_chunks", || unsafe {
+            skippy::borrowed_import_kv_page_chunks(
+                ctx,
+                seq_id,
+                current_pos,
+                &native_desc,
+                &raw_chunks,
+            )
+        }) {
+            Ok(()) => {}
+            Err(error) if error.kind == skippy::StateErrorKind::Unsupported => return Ok(false),
+            Err(error) => return Err(anyhow::Error::from(error)),
+        }
+        self.finish_kv_page_import(desc, current_pos)?;
         Ok(true)
     }
 
-    fn finish_kv_page_import(&mut self, desc: &RuntimeKvPageDesc) {
-        self.token_count = self
+    fn finish_kv_page_import(&mut self, desc: &RuntimeKvPageDesc, current_pos: i32) -> Result<()> {
+        let updated = self
             .token_count
             .max(desc.token_start.saturating_add(desc.token_count));
+        let next_pos = current_pos
+            .max(0)
+            .max(i32::try_from(updated).unwrap_or(i32::MAX));
+        self.staged_mut()?
+            .set_position(next_pos)
+            .map_err(stage_error)?;
+        self.token_count = updated;
+        self.truncate_histories(updated);
+        self.sync_state_position(updated);
         // Imported target state has no matching draft features.
         self.dflash_after_replace();
+        Ok(())
     }
 
     pub fn import_cachegen_kv_page(
@@ -625,78 +479,52 @@ impl StageSession {
     ) -> Result<()> {
         let raw_len = usize::try_from(desc.payload_bytes)?;
         desc.validate_payload(raw_len)?;
-        if desc.codec == skippy_ffi::KV_PAGE_CODEC_ISWA_COMPOSITE_V1 && self.token_count != 0 {
+        let (ctx, seq_id) = self.borrowed_llama_context()?;
+        let current_pos = self.staged()?.position();
+        if desc.codec == skippy::KV_PAGE_CODEC_ISWA_COMPOSITE_V1
+            && (self.token_count != 0 || current_pos != 0)
+        {
             anyhow::bail!("composite ISWA CacheGen page import requires a fresh session");
         }
         let validated = validate_archive(archive, raw_len)?;
         let records = cachegen_records(&validated)?;
-        let raw = desc.as_raw();
-        let mut error = ptr::null_mut();
-        let status = unsafe {
-            native_call!(skippy_import_cachegen_kv_page_v1(
-                self.raw,
-                &raw,
-                records.as_ptr(),
-                records.len(),
-                &mut error,
-            ))
-        };
-        ensure_ok(status, error)?;
-        self.finish_kv_page_import(desc);
-        Ok(())
+        let native_desc = desc.as_skippy();
+        timed("llama_kv_page_import_cachegen_v1", || unsafe {
+            skippy::borrowed_import_cachegen_kv_page(
+                ctx,
+                seq_id,
+                current_pos,
+                &native_desc,
+                &records,
+            )
+        })?;
+        self.finish_kv_page_import(desc, current_pos)
     }
 
     pub fn export_recurrent_state(&mut self) -> Result<Vec<u8>> {
-        let mut bytes = 0usize;
-        let mut error = ptr::null_mut();
-        let status = unsafe {
-            native_call!(skippy_export_recurrent_state(
-                self.raw,
-                ptr::null_mut(),
-                0,
-                &mut bytes,
-                &mut error,
-            ))
-        };
-        if status != Status::BufferTooSmall && status != Status::Ok {
-            ensure_ok(status, error)?;
-        } else {
-            free_error(error);
-        }
-
-        let mut payload = vec![0_u8; bytes];
-        let mut written = 0usize;
-        let mut error = ptr::null_mut();
-        let status = unsafe {
-            native_call!(skippy_export_recurrent_state(
-                self.raw,
-                payload.as_mut_ptr().cast(),
-                payload.len(),
-                &mut written,
-                &mut error,
-            ))
-        };
-        ensure_ok(status, error)?;
-        payload.truncate(written);
+        let (ctx, seq_id) = self.borrowed_llama_context()?;
+        let payload = timed("llama_recurrent_seq_get_data", || unsafe {
+            skippy::borrowed_export_recurrent_state(ctx, seq_id)
+        })?;
         Ok(payload)
     }
 
     pub fn import_recurrent_state(&mut self, input: &[u8]) -> Result<()> {
-        let mut error = ptr::null_mut();
-        let status = unsafe {
-            native_call!(skippy_import_recurrent_state(
-                self.raw,
-                input.as_ptr().cast(),
-                input.len(),
-                &mut error,
-            ))
-        };
-        if let Err(error) = ensure_ok(status, error) {
-            if !self.raw.is_null() && apply_recurrent_import_error(status, &mut self.token_count) {
+        let (ctx, seq_id) = self.borrowed_llama_context()?;
+        let result = timed("llama_recurrent_seq_set_data", || unsafe {
+            skippy::borrowed_import_recurrent_state(ctx, seq_id, input)
+        });
+        if let Err(error) = result {
+            if let Some(staged) = self.staged.as_mut()
+                && apply_recurrent_import_error(error.kind, &mut self.token_count)
+            {
+                let _ = staged.set_position(0);
+                self.clear_histories();
                 self.dflash_after_replace();
             }
-            return Err(error);
+            return Err(error.into());
         }
+        self.signal_history.clear();
         // Imported target state has no matching draft features.
         self.dflash_after_replace();
         Ok(())
@@ -726,37 +554,69 @@ impl StageSession {
         if let Some((desc, payload)) = page {
             desc.validate_payload(payload.len())?;
         }
-        let raw_desc = page.map(|(desc, _)| desc.as_raw());
-        let state = parts.state();
-        let view = skippy_ffi::CheckpointView {
-            page: raw_desc.as_ref().map_or(ptr::null(), ptr::from_ref),
-            page_payload: page.map_or(ptr::null(), |(_, payload)| payload.as_ptr().cast()),
-            page_payload_bytes: page.map_or(0, |(_, payload)| payload.len()),
-            recurrent: if state.is_empty() {
-                ptr::null()
-            } else {
-                state.as_ptr().cast()
-            },
-            recurrent_bytes: state.len(),
-            token_count,
-            tokens: if tokens.is_empty() {
-                ptr::null()
-            } else {
-                tokens.as_ptr()
-            },
+        let (ctx, seq_id) = self.borrowed_llama_context()?;
+        let session_pos = self.staged()?.position();
+        if session_pos != 0 {
+            bail!("a checkpoint is imported into a fresh session");
+        }
+        let native_desc = page.map(|(desc, _)| desc.as_skippy());
+        let native_page = match (&native_desc, page) {
+            (Some(desc), Some((_, payload))) => Some((desc, payload)),
+            _ => None,
         };
-        let mut error = ptr::null_mut();
-        // SAFETY: every pointer in the view borrows from `parts`, `raw_desc`
-        // or `tokens`, all of which outlive the call; native code copies them.
-        let status = unsafe { native_call!(skippy_import_checkpoint(self.raw, &view, &mut error)) };
-        if let Err(error) = ensure_ok(status, error) {
-            if !self.raw.is_null() {
-                let position = self.native_position();
-                sync_token_count_after_checkpoint_error(&mut self.token_count, position);
+        let state = parts.state();
+        let rollback = |session: &mut Self| {
+            if let Some(staged) = session.staged.as_mut() {
+                let _ = staged.reset();
+                let position = session.native_position();
+                sync_token_count_after_checkpoint_error(&mut session.token_count, position);
+                if session.token_count == 0 {
+                    session.clear_histories();
+                }
             }
-            return Err(error);
+        };
+        if let Err(error) = timed("borrowed_import_checkpoint", || unsafe {
+            skippy::borrowed_import_checkpoint(
+                ctx,
+                seq_id,
+                session_pos,
+                native_page,
+                state,
+                token_count,
+            )
+        }) {
+            rollback(self);
+            return Err(error.into());
+        }
+        let next_pos = i32::try_from(token_count).context("checkpoint token count exceeds i32")?;
+        if let Err(err) = self
+            .staged_mut()
+            .and_then(|staged| staged.set_position(next_pos).map_err(stage_error))
+        {
+            rollback(self);
+            return Err(err);
+        }
+        if !tokens.is_empty() {
+            let skippy_tokens = skippy::Token::from_i32_slice(tokens);
+            if let Err(err) = self.staged_mut().and_then(|staged| {
+                staged
+                    .restore_token_history(skippy_tokens)
+                    .map_err(stage_error)
+            }) {
+                rollback(self);
+                return Err(err);
+            }
         }
         self.token_count = token_count;
+        self.signal_history.clear();
+        self.token_history.clear();
+        if !tokens.is_empty() {
+            self.token_history.extend_from_slice(tokens);
+            let _ = self.state.restore_prefix(tokens);
+        } else {
+            self.sync_state_position(token_count);
+            let _ = self.state.take_token_logprobs(usize::MAX);
+        }
         // Imported target state has no matching draft features.
         self.dflash_after_replace();
         Ok(())
@@ -772,12 +632,12 @@ impl StageSession {
     }
 }
 
-/// Native `skippy_import_recurrent_state` clears the sequence and resets
-/// `n_past` to 0 on the attention/recurrent position mismatch branch, which is
-/// the only `InvalidArgument` failure reachable with a live session and slice.
-/// Other errors (`Unsupported`, `RuntimeError`) leave prior session state intact.
-fn apply_recurrent_import_error(status: skippy_ffi::Status, token_count: &mut u64) -> bool {
-    if status == skippy_ffi::Status::InvalidArgument {
+/// Native `llama_recurrent_seq_set_data` returns `InvalidArgument` on the
+/// attention/recurrent position mismatch branch after clearing the sequence,
+/// so we reset `n_past` to 0 to stay in sync. Other errors (`Unsupported`,
+/// `RuntimeError`) leave prior session state intact.
+fn apply_recurrent_import_error(kind: skippy::StateErrorKind, token_count: &mut u64) -> bool {
+    if kind == skippy::StateErrorKind::InvalidArgument {
         *token_count = 0;
         return true;
     }
@@ -785,7 +645,7 @@ fn apply_recurrent_import_error(status: skippy_ffi::Status, token_count: &mut u6
 }
 
 /// Synchronize Rust's cached `token_count` with the native position after a
-/// failed `skippy_import_checkpoint` call: preserve an occupied session's
+/// failed `import_checkpoint` call: preserve an occupied session's
 /// untouched position, and reset to 0 when native rollback emptied the session.
 fn sync_token_count_after_checkpoint_error(token_count: &mut u64, native_position: Result<u64>) {
     if let Ok(position) = native_position {
@@ -806,7 +666,7 @@ mod tests {
     use skippy_cache::cachegen::archive::{Record, RecordKind, ValidatedArchive};
 
     use super::{
-        CheckpointParts, apply_recurrent_import_error, cachegen_records,
+        CacheGenRecordKind, CheckpointParts, apply_recurrent_import_error, cachegen_records,
         sync_token_count_after_checkpoint_error, validate_imported_full_state_position,
     };
     use crate::{CheckpointShape, RuntimeKvPageDesc};
@@ -865,16 +725,14 @@ mod tests {
         assert_eq!(records.len(), 1);
         let record = records[0];
         assert_eq!(record.abi_version, 1);
-        assert_eq!(record.kind, skippy_ffi::CACHEGEN_RECORD_F16_TRANSPOSED);
+        assert_eq!(record.kind, CacheGenRecordKind::F16Transposed);
         assert_eq!(record.element_bytes, 2);
-        assert_eq!(record.reserved0, 0);
         assert_eq!(record.output_offset, 8);
         assert_eq!(record.decoded_bytes, 8);
         assert_eq!(record.token_count, 2);
         assert_eq!(record.token_start, 3);
         assert_eq!(record.total_tokens, 5);
-        assert_eq!(record.payload, payload.as_ptr().cast());
-        assert_eq!(record.payload_bytes, payload.len());
+        assert_eq!(record.payload, &payload);
     }
 
     #[test]
@@ -895,7 +753,7 @@ mod tests {
         };
 
         let records = cachegen_records(&validated).expect("Q8_0 records map to the native ABI");
-        assert_eq!(records[0].kind, skippy_ffi::CACHEGEN_RECORD_Q8_0);
+        assert_eq!(records[0].kind, CacheGenRecordKind::Q8_0);
         assert_eq!(records[0].element_bytes, 34);
 
         let validated = ValidatedArchive {
@@ -912,7 +770,7 @@ mod tests {
             }],
         };
         let records = cachegen_records(&validated).expect("Q4_0 records map to the native ABI");
-        assert_eq!(records[0].kind, skippy_ffi::CACHEGEN_RECORD_Q4_0);
+        assert_eq!(records[0].kind, CacheGenRecordKind::Q4_0);
         assert_eq!(records[0].element_bytes, 18);
     }
 
@@ -934,7 +792,7 @@ mod tests {
         };
 
         let records = cachegen_records(&validated).expect("F32 records map to the native ABI");
-        assert_eq!(records[0].kind, skippy_ffi::CACHEGEN_RECORD_F32_TRANSPOSED);
+        assert_eq!(records[0].kind, CacheGenRecordKind::F32Transposed);
         assert_eq!(records[0].element_bytes, 4);
     }
 
@@ -954,15 +812,7 @@ mod tests {
 
     #[test]
     fn import_checkpoint_into_occupied_session_preserves_token_count() {
-        let mut session = crate::session::StageSession {
-            raw: std::ptr::null_mut(),
-            token_count: 11,
-            terminal_stage: true,
-            batched_activation_exports: true,
-            dflash: None,
-            dflash_split: None,
-            _model_owner: None,
-        };
+        let mut session = crate::session::StageSession::detached_with(11, true, true, true);
         let parts = CheckpointParts::fit(CheckpointShape::Recurrent, None, b"state")
             .expect("valid recurrent checkpoint parts");
         let error = session
@@ -996,19 +846,19 @@ mod tests {
     fn recurrent_import_error_clears_state_only_on_mismatch_rollback() {
         let mut token_count = 64;
         assert!(!apply_recurrent_import_error(
-            skippy_ffi::Status::Unsupported,
+            skippy::StateErrorKind::Unsupported,
             &mut token_count
         ));
         assert_eq!(token_count, 64);
 
         assert!(!apply_recurrent_import_error(
-            skippy_ffi::Status::RuntimeError,
+            skippy::StateErrorKind::RuntimeError,
             &mut token_count
         ));
         assert_eq!(token_count, 64);
 
         assert!(apply_recurrent_import_error(
-            skippy_ffi::Status::InvalidArgument,
+            skippy::StateErrorKind::InvalidArgument,
             &mut token_count
         ));
         assert_eq!(token_count, 0);

@@ -75,26 +75,23 @@ mod tests {
 
     #[test]
     fn spans_are_named_after_the_native_symbol() {
-        assert_eq!(
-            span_name("skippy_iteration_batch_sampled"),
-            "native.skippy_iteration_batch_sampled"
-        );
+        assert_eq!(span_name("skippy_model_open"), "native.skippy_model_open");
     }
 
     #[test]
     fn a_call_span_takes_the_id_its_gpu_work_is_tagged_with() {
         let (telemetry, rx) = Telemetry::captured(capture_stage_config(), TelemetryLevel::Debug);
         let observer = NativeCallSpans(telemetry);
-        let tag = observer.begin("skippy_iteration_batch_sampled");
+        let tag = observer.begin("skippy_model_open");
         observer.observe(NativeCall {
-            symbol: "skippy_iteration_batch_sampled",
+            symbol: "skippy_model_open",
             id: tag,
             start_unix_nanos: 10,
             end_unix_nanos: 20,
         });
 
         let span = rx.try_recv().expect("native span captured");
-        assert_eq!(span.event, "native.skippy_iteration_batch_sampled");
+        assert_eq!(span.event, "native.skippy_model_open");
         let (context, _) = span.span.expect("an exported span");
         assert_eq!(u64::from_be_bytes(context.span_id), tag);
     }

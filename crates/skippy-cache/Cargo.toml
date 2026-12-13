@@ -33,7 +33,7 @@ windows-sys = { version = "0.101", features = [
 ] }
 
 [features]
-# Evidence-only CubeCL spike (#1652): nothing in the library links CubeCL
+# Evidence-only CubeCL spike: nothing in the library links CubeCL
 # unless this feature is on. The example is excluded from default builds.
 cachegen-spike = ["dep:cubecl", "cubecl/cpu", "cubecl/wgpu"]
 

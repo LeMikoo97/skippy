@@ -2,7 +2,7 @@
 
 use crate::bindings;
 
-pub type KvPageComponentDesc = bindings::skippy::skippy_kv_page_component_desc;
+pub type KvPageComponentDesc = bindings::llama::llama_kv_page_component_desc;
 
 #[allow(clippy::derivable_impls)]
 impl Default for KvPageComponentDesc {
@@ -26,39 +26,32 @@ impl Default for KvPageComponentDesc {
     }
 }
 
-pub const KV_PAGE_CODEC_SINGLE_V1: u32 = bindings::skippy::skippy_kv_page_codec::SingleV1 as u32;
+pub const KV_PAGE_CODEC_SINGLE_V1: u32 = bindings::llama::llama_kv_page_codec::SingleV1 as u32;
 pub const KV_PAGE_CODEC_ISWA_COMPOSITE_V1: u32 =
-    bindings::skippy::skippy_kv_page_codec::IswaCompositeV1 as u32;
+    bindings::llama::llama_kv_page_codec::IswaCompositeV1 as u32;
 
-pub const KV_PAGE_FLAG_V_TRANSPOSED: u64 =
-    bindings::skippy::skippy_kv_page_flag::VTransposed as u64;
-pub const KV_PAGE_FLAG_HAS_K_IDX: u64 = bindings::skippy::skippy_kv_page_flag::HasKIdx as u64;
+pub const KV_PAGE_FLAG_V_TRANSPOSED: u64 = bindings::llama::llama_kv_page_flag::VTransposed as u64;
+pub const KV_PAGE_FLAG_HAS_K_IDX: u64 = bindings::llama::llama_kv_page_flag::HasKIdx as u64;
 pub const KV_PAGE_FLAG_CANONICAL_POSITIONS: u64 =
-    bindings::skippy::skippy_kv_page_flag::CanonicalPositions as u64;
+    bindings::llama::llama_kv_page_flag::CanonicalPositions as u64;
 
 pub const CACHEGEN_RECORD_V1_ABI_VERSION: u32 =
-    bindings::skippy::SKIPPY_CACHEGEN_RECORD_V1_ABI_VERSION;
-pub const CACHEGEN_RECORD_F16: u32 = bindings::skippy::skippy_cachegen_record_kind::F16 as u32;
-pub const CACHEGEN_RECORD_EXACT: u32 = bindings::skippy::skippy_cachegen_record_kind::Exact as u32;
+    bindings::llama::LLAMA_CACHEGEN_RECORD_V1_ABI_VERSION;
+pub const CACHEGEN_RECORD_F16: u32 = bindings::llama::llama_cachegen_record_kind::F16 as u32;
+pub const CACHEGEN_RECORD_EXACT: u32 = bindings::llama::llama_cachegen_record_kind::Exact as u32;
 pub const CACHEGEN_RECORD_F16_TRANSPOSED: u32 =
-    bindings::skippy::skippy_cachegen_record_kind::F16Transposed as u32;
-pub const CACHEGEN_RECORD_F32: u32 = bindings::skippy::skippy_cachegen_record_kind::F32 as u32;
+    bindings::llama::llama_cachegen_record_kind::F16Transposed as u32;
+pub const CACHEGEN_RECORD_F32: u32 = bindings::llama::llama_cachegen_record_kind::F32 as u32;
 pub const CACHEGEN_RECORD_F32_TRANSPOSED: u32 =
-    bindings::skippy::skippy_cachegen_record_kind::F32Transposed as u32;
-pub const CACHEGEN_RECORD_Q8_0: u32 = bindings::skippy::skippy_cachegen_record_kind::Q8_0 as u32;
-pub const CACHEGEN_RECORD_Q4_0: u32 = bindings::skippy::skippy_cachegen_record_kind::Q4_0 as u32;
+    bindings::llama::llama_cachegen_record_kind::F32Transposed as u32;
+pub const CACHEGEN_RECORD_Q8_0: u32 = bindings::llama::llama_cachegen_record_kind::Q8_0 as u32;
+pub const CACHEGEN_RECORD_Q4_0: u32 = bindings::llama::llama_cachegen_record_kind::Q4_0 as u32;
 
-pub type CacheGenRecordV1 = bindings::skippy::skippy_cachegen_record_v1;
+pub type CacheGenRecordV1 = bindings::llama::llama_cachegen_record_v1;
 
-pub const CHECKPOINT_PART_KV_PAGE: u32 = bindings::skippy::skippy_checkpoint_part::KvPage as u32;
-pub const CHECKPOINT_PART_RECURRENT: u32 =
-    bindings::skippy::skippy_checkpoint_part::Recurrent as u32;
-
-pub type CheckpointView = bindings::skippy::skippy_checkpoint_view;
-
-pub type KvPageComponentRole = bindings::skippy::skippy_kv_page_component_role;
-pub type KvPageDesc = bindings::skippy::skippy_kv_page_desc;
-pub type KvPageChunk = bindings::skippy::skippy_kv_page_chunk;
+pub type KvPageComponentRole = bindings::llama::llama_kv_page_component_role;
+pub type KvPageDesc = bindings::llama::llama_kv_page_desc;
+pub type KvPageChunk = bindings::llama::llama_kv_page_chunk;
 
 #[allow(clippy::derivable_impls)]
 impl Default for KvPageDesc {

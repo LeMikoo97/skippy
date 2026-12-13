@@ -182,8 +182,39 @@ pub struct StreamOptions {
 }
 
 impl StreamOptions {
+    /// The `stream_options` members this frontend accepts. `include_usage` is
+    /// the typed field; OpenAI's `include_obfuscation` rides in `extra` and is
+    /// read by [`Self::include_obfuscation`].
+    pub(crate) const KNOWN_MEMBERS: [&str; 1] = ["include_obfuscation"];
+
     pub fn include_usage(&self) -> bool {
         self.include_usage.unwrap_or(false)
+    }
+
+    /// OpenAI's `stream_options.include_obfuscation` transport control
+    /// (default on, matching OpenAI). Kept in `extra` so the backend request
+    /// keeps the caller's spelling and defaults stay absent on the wire.
+    pub fn include_obfuscation(&self) -> bool {
+        self.extra
+            .get("include_obfuscation")
+            .and_then(Value::as_bool)
+            .unwrap_or(true)
+    }
+
+    /// Reject members this frontend does not implement, mirroring OpenAI's
+    /// `unknown_parameter` code for unrecognized `stream_options` members.
+    pub(crate) fn validate_members(&self) -> Result<(), InferenceError> {
+        for member in self.extra.keys() {
+            if !Self::KNOWN_MEMBERS.contains(&member.as_str()) {
+                let dotted = format!("stream_options.{member}");
+                return Err(InferenceError::invalid_request(format!(
+                    "Unrecognized request argument supplied: {dotted}"
+                ))
+                .with_code("unknown_parameter")
+                .with_param(dotted));
+            }
+        }
+        Ok(())
     }
 }
 
@@ -359,6 +390,8 @@ pub struct Usage {
     pub total_tokens: u32,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub prompt_tokens_details: Option<PromptTokensDetails>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub completion_tokens_details: Option<CompletionTokensDetails>,
 }
 
 impl Usage {
@@ -368,18 +401,71 @@ impl Usage {
             completion_tokens,
             total_tokens: prompt_tokens.saturating_add(completion_tokens),
             prompt_tokens_details: None,
+            completion_tokens_details: None,
         }
     }
 
     pub fn with_cached_tokens(mut self, cached_tokens: u32) -> Self {
-        self.prompt_tokens_details = Some(PromptTokensDetails { cached_tokens });
+        self.prompt_tokens_details = Some(PromptTokensDetails {
+            cached_tokens,
+            audio_tokens: 0,
+        });
         self
+    }
+
+    /// Fill the OpenAI Chat Completions usage-detail objects. `prompt_tokens`
+    /// stays the first fan-out choice's count (OpenAI counts each prompt
+    /// once), so callers merging multi-choice usage update completion tokens
+    /// before calling this.
+    ///
+    /// Only the chat/completions HTTP paths set these details; the embeddings
+    /// endpoint shares [`Usage`] and its OpenAI usage object carries none of
+    /// them, so embeddings callers keep the details `None` (omitted).
+    pub fn with_chat_details(mut self) -> Self {
+        let cached_tokens = self
+            .prompt_tokens_details
+            .as_ref()
+            .map(|details| details.cached_tokens)
+            .unwrap_or(0);
+        self.prompt_tokens_details = Some(PromptTokensDetails {
+            cached_tokens,
+            audio_tokens: 0,
+        });
+        self.completion_tokens_details = Some(CompletionTokensDetails {
+            reasoning_tokens: 0,
+            audio_tokens: 0,
+            accepted_prediction_tokens: 0,
+            rejected_prediction_tokens: 0,
+        });
+        self
+    }
+
+    /// Merge one fan-out choice's usage into an aggregate: the prompt is
+    /// counted once (kept from the first choice), completion tokens sum.
+    pub(crate) fn merge_choice_usage(&mut self, choice: &Usage) {
+        self.completion_tokens = self
+            .completion_tokens
+            .saturating_add(choice.completion_tokens);
+        self.total_tokens = self.prompt_tokens.saturating_add(self.completion_tokens);
     }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
 pub struct PromptTokensDetails {
     pub cached_tokens: u32,
+    pub audio_tokens: u32,
+}
+
+/// OpenAI's `usage.completion_tokens_details` object on Chat Completions.
+/// This backend folds reasoning tokens into `completion_tokens`, so every
+/// field is reported as zero rather than omitted (OpenAI always emits the
+/// object on chat responses).
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+pub struct CompletionTokensDetails {
+    pub reasoning_tokens: u32,
+    pub audio_tokens: u32,
+    pub accepted_prediction_tokens: u32,
+    pub rejected_prediction_tokens: u32,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]

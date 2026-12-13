@@ -29,6 +29,7 @@ use crate::kv_integration::KvStageIntegration;
 use crate::listener::bind_serve_listener;
 use crate::runtime_state::RuntimeState;
 use crate::runtime_state::loaded_model_state_kind;
+use crate::stage_coordinator::StageCoordinator;
 use crate::telemetry::Telemetry;
 use crate::telemetry::active_span::{ActiveSpan, SpanLevel};
 use crate::telemetry::lifecycle_attrs;
@@ -236,18 +237,33 @@ pub fn embedded_openai_backend(args: EmbeddedOpenAiArgs) -> Result<EmbeddedOpenA
     embedded_openai_backend_with_scheduler(args, None)
 }
 
+impl EmbeddedOpenAiArgs {
+    /// Construct a split backend requiring per-attempt stage authorization.
+    pub fn into_backend_with_stage_coordinator(
+        self,
+        coordinator: Arc<dyn StageCoordinator>,
+    ) -> Result<EmbeddedOpenAiBackend> {
+        if self.config.downstream.is_none() {
+            bail!("stage coordination requires a split model");
+        }
+        let state_kind = loaded_model_state_kind(Some(&self.runtime));
+        embedded_openai_backend_with_state_kind(self, None, state_kind, Some(coordinator))
+    }
+}
+
 fn embedded_openai_backend_with_scheduler(
     args: EmbeddedOpenAiArgs,
     iteration_scheduler: Option<IterationScheduler>,
 ) -> Result<EmbeddedOpenAiBackend> {
     let state_kind = loaded_model_state_kind(Some(&args.runtime));
-    embedded_openai_backend_with_state_kind(args, iteration_scheduler, state_kind)
+    embedded_openai_backend_with_state_kind(args, iteration_scheduler, state_kind, None)
 }
 
 fn embedded_openai_backend_with_state_kind(
     mut args: EmbeddedOpenAiArgs,
     iteration_scheduler: Option<IterationScheduler>,
     state_kind: Option<skippy_runtime::ModelStateKind>,
+    stage_coordinator: Option<Arc<dyn StageCoordinator>>,
 ) -> Result<EmbeddedOpenAiBackend> {
     // Startup work (prewarm, cache wiring, scheduler start) nests here.
     let setup = ActiveSpan::start(
@@ -264,7 +280,7 @@ fn embedded_openai_backend_with_state_kind(
     }
     // Admission is measured against the loaded runtime, not the configured
     // `lane_count`: an encoder-decoder model serves one lane however many the
-    // stage config asks for (#1954).
+    // stage config asks for.
     let admission_lane_count = generation_admission_lane_count(&args.runtime);
     ensure_generation_concurrency_fits_lanes(
         args.generation_concurrency,
@@ -384,6 +400,7 @@ fn embedded_openai_backend_with_state_kind(
         .context("create embedded OpenAI persistent downstream lanes")?;
         let prefill_reply_credit_limit = args.reply_credit_limit.unwrap_or(3);
         InferenceBackendMode::EmbeddedStageZero {
+            stage_coordinator,
             config: args.config.clone(),
             prefill_chunk_policy,
             activation_width: args.activation_width,
@@ -828,7 +845,7 @@ mod tests {
             args.speculative.native_mtp.max_draft_tokens = 3;
             args.speculative.native_mtp.min_draft_tokens = 2;
             let binding =
-                super::embedded_openai_backend_with_state_kind(args, None, Some(state_kind))
+                super::embedded_openai_backend_with_state_kind(args, None, Some(state_kind), None)
                     .expect("create backend with recurrent model state");
             let plan = &binding.stage_backend.speculative.native_mtp;
             assert!(plan.enabled);

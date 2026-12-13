@@ -19,7 +19,6 @@ use std::ops::Range;
 
 use super::DecisionError;
 use super::bighead_serve::{ANSWER_MARKER, HiddenStateProvider, RenderedQuestion};
-use crate::native;
 use crate::{StageModel, StageSession};
 
 /// Token indices of the hidden states one question reads.
@@ -254,24 +253,19 @@ impl<'a> LlamaHiddenStateProvider<'a> {
                 "BigHead hidden-state session was not created from the given model"
             )));
         }
-        // SAFETY: the borrowed session owns its raw handle until this provider
+        // SAFETY: the borrowed session owns its staged handle until this provider
         // is dropped; the lifetime ties the context to that borrow.
-        let context: *mut skippy_ffi::Opaque =
-            unsafe { skippy_ffi::skippy_session_llama_context(session.raw).cast() };
-        if context.is_null() {
-            return Err(DecisionError::Backend(anyhow::anyhow!(
-                "session did not expose a llama context for BigHead hidden states"
-            )));
-        }
-        // SAFETY: `model` is borrowed and alive; skippy_model_llama_model only
-        // reads the wrapper's inner pointer.
-        let llama_model: *const skippy_ffi::Opaque =
-            unsafe { skippy_ffi::skippy_model_llama_model(model.raw_model()).cast() };
-        if llama_model.is_null() {
-            return Err(DecisionError::Backend(anyhow::anyhow!(
+        let (ctx, _) = session
+            .borrowed_llama_context()
+            .map_err(DecisionError::Backend)?;
+        let context: *mut skippy_ffi::Opaque = ctx.cast();
+        // SAFETY: `model` is borrowed and alive; raw_llama_model reads its
+        // immutable native llama_model pointer.
+        let llama_model: *const skippy_ffi::Opaque = model.raw_llama_model().ok_or_else(|| {
+            DecisionError::Backend(anyhow::anyhow!(
                 "model did not expose a llama model for BigHead hidden states"
-            )));
-        }
+            ))
+        })?;
         // SAFETY: `llama_model` is non-null and owned by the borrowed model.
         let n_embd_fn = skippy_ffi::llama_model_n_embd_fn().ok_or_else(|| {
             DecisionError::Backend(anyhow::anyhow!(
@@ -334,9 +328,10 @@ impl HiddenStateProvider for LlamaHiddenStateProvider<'_> {
         };
 
         let model = self.model;
-        let raw_model = model.raw_model();
         let tokenize = |text: &str, add_special: bool| {
-            native::tokenize(raw_model, text, add_special).map_err(DecisionError::Backend)
+            model
+                .tokenize(text, add_special)
+                .map_err(DecisionError::Backend)
         };
         let source = LlamaEmbeddingsSource {
             context: self.context,

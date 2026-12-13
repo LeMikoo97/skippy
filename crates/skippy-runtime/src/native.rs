@@ -1,18 +1,18 @@
-use crate::native_timing::native_call;
-use std::ffi::CString;
+use crate::native_timing::timed;
 use std::path::{Path, PathBuf};
 use std::ptr;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
 
 use anyhow::{Context, Result, anyhow};
-use skippy_ffi::{LlamaLoraAdapter, Model as RawModel};
+use skippy_ffi::LlamaLoraAdapter;
 
 use crate::decision::bighead_gguf::load_bighead_backend_from_parts;
 use crate::decision::bighead_hidden::LlamaHiddenStateProvider;
 use crate::decision::bighead_serve::BigHeadModel;
 use crate::decision::bighead_serve::{HiddenStateProvider, RenderedQuestion};
 use crate::dflash::{DFlashSplitSession, SharedDFlashCapture, SharedDFlashDraft};
-use crate::error::{ensure_ok, free_error};
+use crate::error::stage_error;
 use crate::logging::{clear_last_native_error, with_last_native_error, write_native_log_note};
 use crate::media::MediaProjector;
 use crate::path_cstring::path_to_cstring;
@@ -39,7 +39,7 @@ pub use receipts::{
 use crate::{
     ActivationBoundaryDesc, ChatReasoningFormat, ChatTemplateJsonOptions, ChatTemplateJsonResult,
     ChatTemplateMessage, ChatTemplateOptions, LoadedModelCapability, ModelOpenEventQueue,
-    ModelStateKind, RuntimeConfig, Status,
+    ModelStateKind, RuntimeConfig,
 };
 
 #[cfg(all(test, not(feature = "dynamic-native-runtime")))]
@@ -74,42 +74,76 @@ pub struct WorkloadInfo {
     pub full_model_only: bool,
 }
 
-impl TryFrom<skippy_ffi::WorkloadInfoV1> for WorkloadInfo {
+impl TryFrom<skippy::WorkloadInfo> for WorkloadInfo {
     type Error = anyhow::Error;
 
-    /// Validate the native descriptor layout and translate supported workload and pooling values.
-    fn try_from(raw: skippy_ffi::WorkloadInfoV1) -> Result<Self> {
-        if raw.abi_version != skippy_ffi::WORKLOAD_INFO_V1_ABI_VERSION
-            || raw.struct_size != std::mem::size_of::<skippy_ffi::WorkloadInfoV1>() as u32
-        {
-            return Err(anyhow!(
-                "native workload descriptor uses an incompatible ABI"
-            ));
-        }
-        let kind = match raw.kind {
-            skippy_ffi::WorkloadKind::CausalGeneration => ModelWorkload::CausalGeneration,
-            skippy_ffi::WorkloadKind::Embedding => ModelWorkload::Embedding,
-            skippy_ffi::WorkloadKind::Rerank => ModelWorkload::Rerank,
-            skippy_ffi::WorkloadKind::EncoderDecoder => ModelWorkload::EncoderDecoder,
+    /// Translate the facade's workload descriptor and validate pooling and width bounds.
+    fn try_from(info: skippy::WorkloadInfo) -> Result<Self> {
+        let kind = match info.kind {
+            skippy::WorkloadKind::CausalGeneration => ModelWorkload::CausalGeneration,
+            skippy::WorkloadKind::Embedding => ModelWorkload::Embedding,
+            skippy::WorkloadKind::Rerank => ModelWorkload::Rerank,
+            skippy::WorkloadKind::EncoderDecoder => ModelWorkload::EncoderDecoder,
         };
-        let pooling = match raw.pooling {
-            skippy_ffi::WorkloadPooling::Unspecified => PoolingType::Unspecified,
-            skippy_ffi::WorkloadPooling::None => PoolingType::None,
-            skippy_ffi::WorkloadPooling::Mean => PoolingType::Mean,
-            skippy_ffi::WorkloadPooling::Cls => PoolingType::Cls,
-            skippy_ffi::WorkloadPooling::Last => PoolingType::Last,
-            skippy_ffi::WorkloadPooling::Rank => PoolingType::Rank,
+        let pooling = match info.pooling {
+            skippy::NativePooling::Unspecified => PoolingType::Unspecified,
+            skippy::NativePooling::None => PoolingType::None,
+            skippy::NativePooling::Mean => PoolingType::Mean,
+            skippy::NativePooling::Cls => PoolingType::Cls,
+            skippy::NativePooling::Last => PoolingType::Last,
+            skippy::NativePooling::Rank => PoolingType::Rank,
+            skippy::NativePooling::Other(other) => {
+                return Err(anyhow!("unsupported native pooling mode {other}"));
+            }
         };
+        let output_dimensions = u32::try_from(info.output_dimensions)
+            .context("native workload output dimensions exceed u32")?;
+        let classifier_outputs = u32::try_from(info.classifier_outputs)
+            .context("native workload classifier outputs exceed u32")?;
         Ok(Self {
             kind,
             pooling,
-            output_dimensions: raw.output_dimensions,
-            classifier_outputs: raw.classifier_outputs,
-            has_encoder: raw.has_encoder,
-            has_decoder: raw.has_decoder,
-            full_model_only: raw.full_model_only,
+            output_dimensions,
+            classifier_outputs,
+            has_encoder: info.has_encoder,
+            has_decoder: info.has_decoder,
+            full_model_only: true,
         })
     }
+}
+
+fn skippy_runtime() -> Result<&'static skippy::Runtime> {
+    static RUNTIME: OnceLock<std::result::Result<skippy::Runtime, String>> = OnceLock::new();
+    match RUNTIME.get_or_init(|| skippy::Runtime::new().map_err(|err| err.to_string())) {
+        Ok(runtime) => Ok(runtime),
+        Err(msg) => Err(anyhow!("failed to initialize skippy runtime: {msg}")),
+    }
+}
+
+fn next_session_id() -> u64 {
+    static NEXT_SESSION_ID: AtomicU64 = AtomicU64::new(1);
+    NEXT_SESSION_ID.fetch_add(1, Ordering::Relaxed)
+}
+
+fn path_to_utf8_string(path: &Path, label: &str) -> Result<String> {
+    let text = path
+        .to_str()
+        .ok_or_else(|| anyhow!("{label} is not valid UTF-8"))?;
+    anyhow::ensure!(
+        !text.as_bytes().contains(&0),
+        "{label} contains an interior NUL byte"
+    );
+    Ok(text.to_owned())
+}
+
+fn probe_workload_info(staged: &skippy::StagedModel<'static>) -> Result<WorkloadInfo> {
+    let session = staged.create_session().map_err(stage_error)?;
+    let llama_model = staged.llama_model();
+    let llama_ctx = session.llama_context();
+    let info =
+        unsafe { skippy::borrowed_model_workload_info(llama_model.cast(), llama_ctx.cast()) }
+            .map_err(|err| anyhow!("{err}"))?;
+    WorkloadInfo::try_from(info)
 }
 
 pub struct StageModel {
@@ -124,9 +158,22 @@ pub struct SystemOneReadSlot {
 }
 
 pub(crate) struct StageModelInner {
-    raw: *mut RawModel,
+    // Dropped before `staged` so native pinned checkpoint buffers and KV cells are
+    // released while the model's llama_context is still valid.
+    resident_prefixes: Option<std::sync::Mutex<skippy::ResidentPrefixCache>>,
     source_gguf: Option<PathBuf>,
+    stage_index: i32,
+    stage_range: skippy::StageLayerRange,
+    kv_unified: bool,
+    sample_threads: u32,
     terminal_stage: bool,
+    lane_count: u32,
+    has_stage_plan: bool,
+    full_model_only: bool,
+    pub(crate) is_inkling: bool,
+    input_boundary: Option<skippy::ActivationBoundarySpec>,
+    output_boundary: Option<skippy::ActivationBoundarySpec>,
+    workload_info: Option<WorkloadInfo>,
     capability: Option<LoadedModelCapability>,
     /// Optional pointer-head artifact embedded in this model's GGUF.
     bighead: Option<BigHeadModel>,
@@ -138,6 +185,9 @@ pub(crate) struct StageModelInner {
     /// Target-layer capture for a split DFlash draft on a later stage.
     dflash_capture: Option<SharedDFlashCapture>,
     receipt_recorder: receipts::InstalledRecorder,
+    receipt_scratch: Option<skippy::receipts::ReceiptScratch>,
+    receipt_stage_input: Option<skippy::receipts::ReceiptStageInput>,
+    staged: Option<skippy::StagedModel<'static>>,
 }
 
 /// A read-only model handle for vocabulary operations that do not touch a
@@ -153,8 +203,9 @@ pub struct StageModelReader {
 unsafe impl Send for StageModelInner {}
 unsafe impl Sync for StageModelInner {}
 
-// The experimental C ABI owns synchronization internally for model/session use.
-// Rust stage-server access is additionally serialized behind a Mutex.
+// `StageModelInner` holds a staged native model handle whose internal
+// chat-template cache is synchronized by `llama_chat_templates_handle::mutex`;
+// per-session inference contexts remain externally serialized by `StageSession`.
 unsafe impl Send for StageModel {}
 
 fn classify_model_state(recurrent: bool, hybrid: bool, diffusion: bool) -> ModelStateKind {
@@ -178,11 +229,9 @@ fn opened_gguf_parts(model: &StageModel, primary: PathBuf) -> Result<Vec<PathBuf
         return Ok(vec![primary]);
     }
     // SAFETY: the StageModel owns the opened native model.
-    let llama_model: *const skippy_ffi::Opaque =
-        unsafe { skippy_ffi::skippy_model_llama_model(model.raw_model()) }.cast();
-    if llama_model.is_null() {
+    let Some(llama_model) = model.raw_llama_model() else {
         return Ok(vec![primary]);
-    }
+    };
     // SAFETY: the checked pointer is valid for the lifetime of model.
     let split_count = unsafe { skippy_ffi::llama_model_meta_val_str(llama_model, "split.count") }
         .and_then(|value| value.parse::<u16>().ok());
@@ -210,9 +259,11 @@ fn install_bighead_for_parts(model: &mut StageModel, paths: &[impl AsRef<Path>])
     }
     let bighead_lora = if bighead.is_some() && adapter_path.is_file() {
         let adapter_path_c = path_to_cstring(&adapter_path, "BigHead LoRA adapter path")?;
-        // SAFETY: the raw model belongs to `model`, and the adapter is loaded
-        // for that exact model before it is shared with serving sessions.
-        let llama_model = unsafe { skippy_ffi::skippy_model_llama_model(model.raw_model()).cast() };
+        // SAFETY: `model` owns `staged`, and the adapter is loaded for that
+        // exact llama_model before the model is shared with serving sessions.
+        let llama_model = model
+            .raw_llama_model()
+            .context("model has no native llama model for BigHead LoRA adapter")?;
         Some(
             unsafe { LlamaLoraAdapter::load(llama_model, &adapter_path_c) }
                 .map_err(|error| anyhow!("load BigHead LoRA adapter: {error}"))?,
@@ -245,17 +296,23 @@ fn capability_from_state_probes(
     })
 }
 
-fn loaded_model_capability(raw: *mut RawModel) -> Option<LoadedModelCapability> {
-    let model: *const skippy_ffi::Opaque =
-        unsafe { skippy_ffi::skippy_model_llama_model(raw) }.cast();
+fn loaded_model_capability(staged: &skippy::StagedModel<'static>) -> Option<LoadedModelCapability> {
+    let model: *const skippy_ffi::Opaque = staged.llama_model().cast();
     if model.is_null() {
         return None;
     }
+    let ctx = staged.llama_context();
+    let cache_bits = if ctx.is_null() {
+        0
+    } else {
+        unsafe { skippy::borrowed_context_memory_cache_capabilities(ctx.cast()) }
+            .map_or(0, |caps| caps.raw_bits)
+    };
     capability_from_state_probes(
         unsafe { skippy_ffi::llama_model_is_recurrent(model) },
         unsafe { skippy_ffi::llama_model_is_hybrid(model) },
         unsafe { skippy_ffi::llama_model_is_diffusion(model) },
-        unsafe { skippy_ffi::skippy_model_memory_cache_capabilities(raw) },
+        cache_bits,
     )
 }
 
@@ -263,15 +320,29 @@ impl StageModel {
     pub fn new_dummy() -> Self {
         Self {
             inner: Arc::new(StageModelInner {
-                raw: std::ptr::null_mut(),
+                resident_prefixes: None,
                 source_gguf: None,
+                stage_index: 0,
+                stage_range: skippy::StageLayerRange { start: 0, end: 1 },
+                kv_unified: true,
+                sample_threads: 0,
                 terminal_stage: true,
+                lane_count: 1,
+                has_stage_plan: false,
+                full_model_only: true,
+                is_inkling: false,
+                input_boundary: None,
+                output_boundary: None,
+                workload_info: None,
                 capability: None,
                 bighead: None,
                 bighead_lora: None,
                 dflash: None,
                 dflash_capture: None,
                 receipt_recorder: Default::default(),
+                receipt_scratch: None,
+                receipt_stage_input: None,
+                staged: None,
             }),
             media: None,
         }
@@ -282,14 +353,20 @@ impl StageModel {
     /// native-side load decisions must skip the dummy, since there is no
     /// native contract to mirror.
     pub fn has_native_model(&self) -> bool {
-        !self.inner.raw.is_null()
+        self.inner.staged.is_some()
     }
 
     /// Cells in the native KV pool, the capacity admission shares among the
     /// lanes. The dummy model has no pool.
     pub fn kv_pool_cells(&self) -> Option<u32> {
-        self.has_native_model()
-            .then(|| unsafe { skippy_ffi::skippy_model_kv_pool_cells(self.inner.raw) })
+        self.inner.staged.as_ref().map(|staged| {
+            let ctx = staged.llama_context();
+            if ctx.is_null() {
+                0
+            } else {
+                unsafe { skippy::borrowed_context_kv_pool_cells(ctx.cast()) }.unwrap_or(0)
+            }
+        })
     }
 
     /// Keeps freed recurrent checkpoint buffers for later saves, up to
@@ -299,19 +376,11 @@ impl StageModel {
         if !self.has_native_model() {
             return Ok(0);
         }
-        let mut reserved = 0;
-        let mut error = ptr::null_mut();
-        // SAFETY: The model is live and both output pointers are valid for this call.
-        let status = unsafe {
-            native_call!(skippy_model_reserve_resident_checkpoints(
-                self.inner.raw,
-                max_bytes,
-                &mut reserved,
-                &mut error,
-            ))
-        };
-        ensure_ok(status, error)?;
-        Ok(reserved)
+        let mut cache = self.inner.lock_resident_prefixes()?;
+        timed("ResidentPrefixCache::reserve_checkpoints", || {
+            cache.reserve_checkpoints(max_bytes)
+        })
+        .map_err(anyhow::Error::from)
     }
 
     /// Whether decision requests can use the model's embedded trained head.
@@ -329,7 +398,7 @@ impl StageModel {
 
     pub(crate) fn owns_session(&self, session: &StageSession) -> bool {
         session
-            ._model_owner
+            .model
             .as_ref()
             .is_some_and(|owner| Arc::ptr_eq(owner, &self.inner))
     }
@@ -357,46 +426,47 @@ impl StageModel {
     /// The parts an exact checkpoint of this stage carries, or `None` when
     /// only full state checkpoints it, and for the dummy model.
     pub fn checkpoint_shape(&self) -> Option<crate::CheckpointShape> {
-        self.has_native_model()
-            .then(|| unsafe { skippy_ffi::skippy_model_checkpoint_parts(self.inner.raw) })
-            .and_then(crate::CheckpointShape::from_native_parts)
+        let ctx = self.inner.staged.as_ref()?.llama_context();
+        if ctx.is_null() {
+            return None;
+        }
+        unsafe { skippy::borrowed_context_checkpoint_parts(ctx.cast()) }
+            .ok()
+            .and_then(crate::CheckpointShape::from_part_mask)
     }
 
     pub fn output_activation_boundary(&self) -> Option<ActivationBoundaryDesc> {
-        let mut raw = skippy_ffi::ActivationBoundaryDesc::default();
-        let present = unsafe {
-            skippy_ffi::skippy_model_output_activation_boundary(self.inner.raw, &mut raw)
-        };
-        present.then(|| raw.into())
+        self.inner
+            .staged
+            .as_ref()?
+            .output_activation_boundary()
+            .ok()
+            .flatten()
+            .and_then(|desc| ActivationBoundaryDesc::from_skippy_boundary(&desc).ok())
     }
 
     pub fn input_activation_boundary(&self) -> Option<ActivationBoundaryDesc> {
-        let mut raw = skippy_ffi::ActivationBoundaryDesc::default();
-        let present =
-            unsafe { skippy_ffi::skippy_model_input_activation_boundary(self.inner.raw, &mut raw) };
-        present.then(|| raw.into())
+        self.inner
+            .staged
+            .as_ref()?
+            .input_activation_boundary()
+            .ok()
+            .flatten()
+            .and_then(|desc| ActivationBoundaryDesc::from_skippy_boundary(&desc).ok())
     }
 
-    /// Read the loaded model's ABI-validated workload, pooling, and output dimensions.
+    /// Return the loaded model's cached workload, pooling, and output dimensions.
     pub fn workload_info(&self) -> Result<WorkloadInfo> {
-        let mut raw = skippy_ffi::WorkloadInfoV1::default();
-        let mut error = ptr::null_mut();
-        let status = unsafe {
-            skippy_ffi::skippy_model_workload_info_v1(self.inner.raw, &mut raw, &mut error)
-        };
-        ensure_ok(status, error)?;
-        raw.try_into()
+        self.inner
+            .workload_info
+            .ok_or_else(|| anyhow!("an opened native model is required"))
     }
 
     /// The model's `<arch>.block_count`, the layer count llama.cpp counts
     /// `n_gpu_layers` against, also on a stage that loads only some of the
     /// layers. `None` when the model does not name one.
     pub fn block_count(&self) -> Option<u32> {
-        if self.inner.raw.is_null() {
-            return None;
-        }
-        let model: *const skippy_ffi::Opaque =
-            unsafe { skippy_ffi::skippy_model_llama_model(self.inner.raw) }.cast();
+        let model: *const skippy_ffi::Opaque = self.inner.staged.as_ref()?.llama_model().cast();
         if model.is_null() {
             return None;
         }
@@ -411,40 +481,105 @@ impl StageModel {
     /// A loaded causal graph can read next-token scores without sampling.
     /// This is independent of whether this worker owns the terminal head.
     pub fn supports_causal_readout(&self) -> bool {
-        unsafe { skippy_ffi::skippy_model_supports_causal_readout(self.inner.raw) }
+        self.inner.supports_causal_readout()
     }
 
-    fn from_opened_raw(
-        raw: *mut RawModel,
+    fn from_opened_staged(
+        staged: skippy::StagedModel<'static>,
         source_gguf: Option<PathBuf>,
         config: &RuntimeConfig,
-        null_handle_message: &'static str,
     ) -> Result<Self> {
-        if raw.is_null() {
-            return Err(anyhow!(null_handle_message));
+        let capability = loaded_model_capability(&staged);
+        let full_model_only = !config.has_stage_plan() && config.layer_start == 0;
+        let stage_index = i32::try_from(config.stage_index).context("stage_index exceeds i32")?;
+        let stage_range = skippy::StageLayerRange {
+            start: i32::try_from(config.layer_start).context("layer_start exceeds i32")?,
+            end: i32::try_from(config.layer_end).context("layer_end exceeds i32")?,
+        };
+        let kv_unified = config.kv_unified.unwrap_or(true)
+            || capability.as_ref().is_some_and(|cap| {
+                matches!(
+                    cap.state_kind,
+                    ModelStateKind::Recurrent | ModelStateKind::Hybrid
+                )
+            });
+        let receipt_stage_input = compute_receipt_stage_input(&staged, config);
+        let workload_info = probe_workload_info(&staged)?;
+        let is_inkling = unsafe {
+            skippy_ffi::llama_model_meta_val_str(
+                staged.llama_model().cast(),
+                "general.architecture",
+            )
         }
-        let capability = loaded_model_capability(raw);
+        .as_deref()
+            == Some("inkling");
+        let receipt_scratch = skippy::receipts::ReceiptScratch::new().ok();
+        let ctx = staged.llama_context();
+        let resident_prefixes = if ctx.is_null() {
+            None
+        } else {
+            Some(std::sync::Mutex::new(
+                unsafe {
+                    skippy::ResidentPrefixCache::create(ctx.cast(), config.lane_count.max(1))
+                }
+                .map_err(|error| anyhow!("{error}"))?,
+            ))
+        };
         // Own the native model before projector loading can fail; otherwise a
         // rejected projector leaks the model's host and accelerator allocations.
         let mut model = Self {
             inner: Arc::new(StageModelInner {
-                raw,
+                resident_prefixes,
                 source_gguf,
+                stage_index,
+                stage_range,
+                kv_unified,
+                sample_threads: config.sample_threads.map_or(0, std::num::NonZeroU32::get),
                 terminal_stage: config.is_terminal_stage(),
+                lane_count: config.lane_count.max(1),
+                has_stage_plan: config.has_stage_plan(),
+                full_model_only,
+                is_inkling,
+                input_boundary: None,
+                output_boundary: None,
+                workload_info: Some(workload_info),
                 capability,
                 bighead: None,
                 bighead_lora: None,
                 dflash: None,
                 dflash_capture: None,
                 receipt_recorder: Default::default(),
+                receipt_scratch,
+                receipt_stage_input,
+                staged: Some(staged),
             }),
             media: None,
         };
         model.media = config
             .projector_path
             .as_deref()
-            .map(|projector_path| MediaProjector::open(projector_path, raw, config))
+            .map(|projector_path| {
+                let staged = model
+                    .inner
+                    .staged
+                    .as_ref()
+                    .ok_or_else(|| anyhow!("model handle is missing during projector load"))?;
+                MediaProjector::open(projector_path, staged, config)
+            })
             .transpose()?;
+        let input_boundary = model
+            .input_activation_boundary()
+            .as_ref()
+            .map(ActivationBoundaryDesc::to_skippy)
+            .transpose()?;
+        let output_boundary = model
+            .output_activation_boundary()
+            .as_ref()
+            .map(ActivationBoundaryDesc::to_skippy)
+            .transpose()?;
+        let inner = Arc::get_mut(&mut model.inner).expect("unique StageModelInner during open");
+        inner.input_boundary = input_boundary;
+        inner.output_boundary = output_boundary;
         Ok(model)
     }
 
@@ -461,84 +596,39 @@ impl StageModel {
         skippy_model_ref::validate_gguf_model_path(path).map_err(anyhow::Error::msg)?;
         let source_gguf = std::path::absolute(path)?;
         let use_events = event_queue.is_some() && runtime_events::model_open_events_supported();
-        let begin_label = if use_events {
-            "skippy_model_open_with_events begin"
-        } else {
-            "skippy_model_open begin"
-        };
-        let end_label = if use_events {
-            "skippy_model_open_with_events returned"
-        } else {
-            "skippy_model_open returned"
-        };
-        let null_handle_message = if use_events {
-            "skippy_model_open_with_events returned a null handle"
-        } else {
-            "skippy_model_open returned a null handle"
-        };
+        let begin_label = "llama_model_load_from_file_stage begin";
+        let end_label = "llama_model_load_from_file_stage returned";
         write_native_log_note(format!(
             "{begin_label} path={} {}",
             path.display(),
             config.native_log_summary()
         ));
         clear_last_native_error();
-        let path = path_to_cstring(&source_gguf, "model path")?;
-        let raw_config = config.as_raw()?;
-        #[cfg(not(test))]
-        let (raw, status, error) = runtime_events::run_model_open(
-            |out_model, out_error| unsafe {
-                native_call!(skippy_model_open(
-                    path.as_ptr(),
-                    &raw_config.raw,
-                    out_model,
-                    out_error
-                ))
-            },
-            |reporter, out_model, out_error| unsafe {
-                let open_with_events_symbol = runtime_events::model_open_with_events_symbol()
-                    .expect("runtime-event symbol availability checked before use");
-                crate::native_timing::timed("skippy_model_open_with_events", || {
-                    open_with_events_symbol(
-                        path.as_ptr(),
-                        &raw_config.raw,
-                        reporter,
-                        out_model,
-                        out_error,
+        let path_str = path_to_utf8_string(&source_gguf, "model path")?;
+        let staged_config = config.to_staged_open_config()?;
+        let runtime = skippy_runtime()?;
+        let open_result = timed("llama_model_load_from_file_stage", || match event_queue {
+            Some(queue) if use_events => runtime_events::collect_native_model_open_events(
+                queue,
+                |callback, user_data| unsafe {
+                    runtime.open_staged_model_with_events(
+                        &path_str,
+                        &staged_config,
+                        callback,
+                        user_data,
                     )
-                })
-            },
-            event_queue,
-            use_events,
-        );
-        #[cfg(test)]
-        let (raw, status, error) = {
-            debug_assert!(event_queue.is_none());
-            runtime_events::run_model_open(
-                |out_model, out_error| unsafe {
-                    native_call!(skippy_model_open(
-                        path.as_ptr(),
-                        &raw_config.raw,
-                        out_model,
-                        out_error,
-                    ))
                 },
-                |_reporter, _out_model, _out_error| {
-                    unreachable!("test builds do not link _with_events model-open symbols")
-                },
-                None,
-                false,
-            )
-        };
-        let open_result = ensure_ok(status, error).map_err(with_last_native_error);
+            ),
+            _ => runtime.open_staged_model(&path_str, &staged_config),
+        })
+        .map_err(stage_error)
+        .map_err(with_last_native_error);
         match &open_result {
-            Ok(()) => write_native_log_note(format!("{end_label} status={status:?}")),
-            Err(cause) => {
-                write_native_log_note(format!("{end_label} status={status:?} error={cause:#}"))
-            }
+            Ok(_) => write_native_log_note(format!("{end_label} ok")),
+            Err(cause) => write_native_log_note(format!("{end_label} error={cause:#}")),
         }
-        open_result?;
-        let mut model =
-            Self::from_opened_raw(raw, Some(source_gguf.clone()), config, null_handle_message)?;
+        let staged = open_result?;
+        let mut model = Self::from_opened_staged(staged, Some(source_gguf.clone()), config)?;
         let parts = opened_gguf_parts(&model, source_gguf)?;
         install_bighead_for_parts(&mut model, &parts)?;
         Ok(model)
@@ -561,21 +651,8 @@ impl StageModel {
             .map(|path| std::path::absolute(path.as_ref()))
             .collect::<std::io::Result<Vec<_>>>()?;
         let use_events = event_queue.is_some() && runtime_events::model_open_events_supported();
-        let begin_label = if use_events {
-            "skippy_model_open_from_parts_with_events begin"
-        } else {
-            "skippy_model_open_from_parts begin"
-        };
-        let end_label = if use_events {
-            "skippy_model_open_from_parts_with_events returned"
-        } else {
-            "skippy_model_open_from_parts returned"
-        };
-        let null_handle_message = if use_events {
-            "skippy_model_open_from_parts_with_events returned a null handle"
-        } else {
-            "skippy_model_open_from_parts returned a null handle"
-        };
+        let begin_label = "llama_model_load_from_parts_stage begin";
+        let end_label = "llama_model_load_from_parts_stage returned";
         let path_list = paths
             .iter()
             .map(|path| path.as_ref().display().to_string())
@@ -586,73 +663,35 @@ impl StageModel {
             path_list,
             config.native_log_summary()
         ));
-        let paths = absolute_paths
+        let part_paths = paths
             .iter()
-            .map(|path| path_to_cstring(path, "part path"))
+            .map(|path| path_to_utf8_string(path.as_ref(), "part path"))
             .collect::<Result<Vec<_>>>()?;
-        let path_ptrs = paths.iter().map(|path| path.as_ptr()).collect::<Vec<_>>();
-        let raw_config = config.as_raw()?;
+        let staged_config = config.to_staged_open_config()?;
+        let runtime = skippy_runtime()?;
         clear_last_native_error();
-        #[cfg(not(test))]
-        let (raw, status, error) = runtime_events::run_model_open(
-            |out_model, out_error| unsafe {
-                native_call!(skippy_model_open_from_parts(
-                    path_ptrs.as_ptr(),
-                    path_ptrs.len(),
-                    &raw_config.raw,
-                    out_model,
-                    out_error,
-                ))
-            },
-            |reporter, out_model, out_error| unsafe {
-                let open_from_parts_with_events_symbol =
-                    runtime_events::model_open_from_parts_with_events_symbol()
-                        .expect("runtime-event symbol availability checked before use");
-                crate::native_timing::timed("skippy_model_open_from_parts_with_events", || {
-                    open_from_parts_with_events_symbol(
-                        path_ptrs.as_ptr(),
-                        path_ptrs.len(),
-                        &raw_config.raw,
-                        reporter,
-                        out_model,
-                        out_error,
-                    )
-                })
-            },
-            event_queue,
-            use_events,
-        );
-        #[cfg(test)]
-        let (raw, status, error) = {
-            debug_assert!(event_queue.is_none());
-            runtime_events::run_model_open(
-                |out_model, out_error| unsafe {
-                    native_call!(skippy_model_open_from_parts(
-                        path_ptrs.as_ptr(),
-                        path_ptrs.len(),
-                        &raw_config.raw,
-                        out_model,
-                        out_error,
-                    ))
-                },
-                |_reporter, _out_model, _out_error| {
-                    unreachable!(
-                        "test builds do not link _with_events model-open-from-parts symbols"
+        let open_result = timed("llama_model_load_from_parts_stage", || match event_queue {
+            Some(queue) if use_events => runtime_events::collect_native_model_open_events(
+                queue,
+                |callback, user_data| unsafe {
+                    runtime.open_staged_model_from_parts_with_events(
+                        &part_paths,
+                        &staged_config,
+                        callback,
+                        user_data,
                     )
                 },
-                None,
-                false,
-            )
-        };
-        let open_result = ensure_ok(status, error).map_err(with_last_native_error);
+            ),
+            _ => runtime.open_staged_model_from_parts(&part_paths, &staged_config),
+        })
+        .map_err(stage_error)
+        .map_err(with_last_native_error);
         match &open_result {
-            Ok(()) => write_native_log_note(format!("{end_label} status={status:?}")),
-            Err(cause) => {
-                write_native_log_note(format!("{end_label} status={status:?} error={cause:#}"))
-            }
+            Ok(_) => write_native_log_note(format!("{end_label} ok")),
+            Err(cause) => write_native_log_note(format!("{end_label} error={cause:#}")),
         }
-        open_result?;
-        let mut model = Self::from_opened_raw(raw, None, config, null_handle_message)?;
+        let staged = open_result?;
+        let mut model = Self::from_opened_staged(staged, None, config)?;
         install_bighead_for_parts(&mut model, &absolute_paths)?;
         Ok(model)
     }
@@ -673,13 +712,6 @@ impl StageModel {
         config: &RuntimeConfig,
         event_queue: &Arc<ModelOpenEventQueue>,
     ) -> Result<Self> {
-        #[cfg(test)]
-        {
-            let _ = event_queue;
-            Self::open_path_with_optional_event_queue(path, config, None)
-        }
-
-        #[cfg(not(test))]
         Self::open_path_with_optional_event_queue(path, config, Some(event_queue))
     }
 
@@ -693,13 +725,6 @@ impl StageModel {
         config: &RuntimeConfig,
         event_queue: &Arc<ModelOpenEventQueue>,
     ) -> Result<Self> {
-        #[cfg(test)]
-        {
-            let _ = event_queue;
-            Self::open_parts_with_optional_event_queue(paths, config, None)
-        }
-
-        #[cfg(not(test))]
         Self::open_parts_with_optional_event_queue(paths, config, Some(event_queue))
     }
 
@@ -711,47 +736,68 @@ impl StageModel {
         let inner = Arc::get_mut(&mut self.inner).ok_or_else(|| {
             anyhow!("cannot attach MTP draft model while model readers are active")
         })?;
-        if inner.raw.is_null() {
-            return Err(anyhow!("cannot attach MTP draft model to a null model"));
-        }
-        let attach_symbol = skippy_ffi::skippy_model_attach_mtp_draft_model_fn()
-            .ok_or_else(|| anyhow!("native runtime does not support external MTP draft models"))?;
+        let staged = inner
+            .staged
+            .as_mut()
+            .ok_or_else(|| anyhow!("cannot attach MTP draft model to a null model"))?;
         let path = path.as_ref();
         write_native_log_note(format!(
-            "skippy_model_attach_mtp_draft_model begin path={} {}",
+            "attach_mtp_draft_model begin path={} {}",
             path.display(),
             config.native_log_summary()
         ));
-        let path = path_to_cstring(path, "MTP draft model path")?;
-        let raw_config = config.as_raw()?;
-        let mut error = ptr::null_mut();
-        let status =
-            unsafe { attach_symbol(inner.raw, path.as_ptr(), &raw_config.raw, &mut error) };
+        let path_str = path_to_utf8_string(path, "MTP draft model path")?;
+        let staged_config = config.to_staged_open_config()?;
+        let res = staged
+            .attach_mtp_draft_model(&path_str, &staged_config)
+            .map_err(stage_error);
         write_native_log_note(format!(
-            "skippy_model_attach_mtp_draft_model returned status={status:?}"
+            "attach_mtp_draft_model returned ok={}",
+            res.is_ok()
         ));
-        ensure_ok(status, error)
+        res
     }
 
     pub fn create_session(&self) -> Result<StageSession> {
-        write_native_log_note("skippy_session_create begin");
-        let mut raw = ptr::null_mut();
-        let mut error = ptr::null_mut();
-        let status =
-            unsafe { native_call!(skippy_session_create(self.inner.raw, &mut raw, &mut error)) };
-        write_native_log_note(format!("skippy_session_create returned status={status:?}"));
-        ensure_ok(status, error)?;
-        if raw.is_null() {
-            return Err(anyhow!("skippy_session_create returned a null handle"));
-        }
+        let staged_model = self
+            .inner
+            .staged
+            .as_ref()
+            .ok_or_else(|| anyhow!("cannot create session on a null model"))?;
+        write_native_log_note("staged_session_create begin");
+        // SAFETY: `StageSession` holds `Arc<StageModelInner>` whose `staged`
+        // field drops after `StageSession::staged`, and `attach_mtp_draft_model`
+        // requires exclusive `Arc::get_mut` access.
+        let staged_model_ref: &'static skippy::StagedModel<'static> =
+            unsafe { &*(ptr::from_ref(staged_model) as *const skippy::StagedModel<'static>) };
+        let staged_session = staged_model_ref.create_session().map_err(stage_error)?;
+        write_native_log_note("staged_session_create returned ok");
+        let model_raw: *const skippy_ffi::Opaque = staged_model.llama_model().cast();
+        let state = skippy::SessionState::new().map_err(|error| anyhow!("{error}"))?;
+        let scratch = skippy::NativeBatchScratch::new().map_err(crate::error::execution_error)?;
+        let verify_host = skippy::VerifyWindowHost::new().map_err(crate::error::state_error)?;
         let mut session = StageSession {
-            raw,
+            staged: Some(staged_session),
+            session_id: next_session_id(),
+            model_raw,
+            model: Some(Arc::clone(&self.inner)),
             token_count: 0,
+            borrowed_prefix_tokens: None,
             terminal_stage: self.inner.terminal_stage,
+            full_model_only: self.inner.full_model_only,
             batched_activation_exports: self.supports_batched_activation_exports(),
             dflash: None,
             dflash_split: None,
-            _model_owner: Some(Arc::clone(&self.inner)),
+            signal_history: Vec::new(),
+            token_history: Vec::new(),
+            state,
+            sampler: None,
+            sampler_metadata_json: None,
+            sampler_policy: None,
+            chat_sampler_configured: false,
+            scratch: Some(scratch),
+            mtp_embd_scratch: Vec::new(),
+            verify_host,
         };
         self.link_session_dflash(&mut session)?;
         Ok(session)
@@ -762,34 +808,17 @@ impl StageModel {
         cache_seq_id: i32,
         token_ids: &[i32],
     ) -> Result<StageSession> {
-        let mut raw = ptr::null_mut();
-        let mut error = ptr::null_mut();
-        let status = unsafe {
-            native_call!(skippy_session_create_from_resident_prefix(
-                self.inner.raw,
-                cache_seq_id,
-                token_ids.as_ptr(),
-                token_ids.len(),
-                &mut raw,
-                &mut error,
-            ))
-        };
-        ensure_ok(status, error)?;
-        if raw.is_null() {
-            return Err(anyhow!(
-                "skippy_session_create_from_resident_prefix returned a null handle"
-            ));
-        }
-        let mut session = StageSession {
-            raw,
-            token_count: u64::try_from(token_ids.len()).context("token count exceeds u64")?,
-            terminal_stage: self.inner.terminal_stage,
-            batched_activation_exports: self.supports_batched_activation_exports(),
-            dflash: None,
-            dflash_split: None,
-            _model_owner: Some(Arc::clone(&self.inner)),
-        };
-        self.link_session_dflash(&mut session)?;
+        let mut session = self.create_session()?;
+        session.restore_prefix(cache_seq_id, token_ids)?;
+        let prefix_len =
+            i32::try_from(token_ids.len()).context("resident prefix token count exceeds i32")?;
+        let mut state = skippy::SessionState::from_borrowed_prefix(prefix_len)
+            .map_err(|error| anyhow!("{error}"))?;
+        state
+            .restore_token_history(token_ids)
+            .map_err(|error| anyhow!("{error}"))?;
+        session.borrowed_prefix_tokens = Some(token_ids.len());
+        session.state = state;
         Ok(session)
     }
 
@@ -815,8 +844,9 @@ impl StageModel {
         Ok(())
     }
 
-    pub(crate) fn raw_model(&self) -> *mut RawModel {
-        self.inner.raw
+    pub(crate) fn raw_llama_model(&self) -> Option<*const skippy_ffi::Opaque> {
+        let model = self.inner.staged.as_ref()?.llama_model();
+        (!model.is_null()).then_some(model.cast())
     }
 
     pub(crate) fn bighead_backend(&self) -> Option<&BigHeadModel> {
@@ -827,10 +857,15 @@ impl StageModel {
         let Some(adapter) = &self.inner.bighead_lora else {
             return Ok(());
         };
+        let context = session.llama_context_ptr()?;
+        if context.is_null() {
+            return Err(anyhow!(
+                "session did not expose a llama context for BigHead LoRA adapter"
+            ));
+        }
         // SAFETY: `session` is created from this model and exclusively borrowed
         // while the BigHead hidden-state provider captures its context.
-        let context = unsafe { skippy_ffi::skippy_session_llama_context(session.raw) };
-        unsafe { adapter.apply(context.cast(), 1.0) }
+        unsafe { adapter.apply(context, 1.0) }
             .map_err(|error| anyhow!("apply BigHead LoRA adapter: {error}"))
     }
 
@@ -841,18 +876,17 @@ impl StageModel {
         let Some(adapter) = &self.inner.bighead_lora else {
             return Ok(());
         };
-        // SAFETY: `session` is created from this model and exclusively borrowed
-        // by the BigHead hidden-state provider until it has dropped.
-        let context = unsafe { skippy_ffi::skippy_session_llama_context(session.raw) };
+        let context = session.llama_context_ptr()?;
         if context.is_null() {
             return Err(anyhow!(
                 "BigHead session lost its llama context before the adapter was cleared"
             ));
         }
-        unsafe { adapter.clear(context.cast()) }
+        // SAFETY: `session` is created from this model and exclusively borrowed
+        // by the BigHead hidden-state provider until it has dropped.
+        unsafe { adapter.clear(context) }
             .map_err(|error| anyhow!("clear BigHead LoRA adapter: {error}"))
     }
-
     pub(crate) fn dflash_draft(&self) -> Option<&SharedDFlashDraft> {
         self.inner.dflash.as_ref()
     }
@@ -869,7 +903,7 @@ impl StageModel {
     }
 
     pub fn tokenize(&self, text: &str, add_special: bool) -> Result<Vec<i32>> {
-        tokenize(self.inner.raw, text, add_special)
+        tokenize(self.inner.staged.as_ref(), text, add_special)
     }
 
     /// Scores caller-declared labels at fixed positions in a DiffusionGemma
@@ -880,10 +914,18 @@ impl StageModel {
         canvas_tokens: &[i32],
         slots: &[SystemOneReadSlot],
     ) -> Result<Vec<Vec<f32>>> {
-        if skippy_ffi::try_abi_features()
-            .is_none_or(|features| features & skippy_ffi::FEATURE_SYSTEM_ONE == 0)
-        {
-            return Err(anyhow!("native runtime does not support System One reads"));
+        let staged = self
+            .inner
+            .staged
+            .as_ref()
+            .ok_or_else(|| anyhow!("model handle does not resolve"))?;
+        if self.inner.has_stage_plan {
+            return Err(anyhow!("system-one reads require a complete unsplit model"));
+        }
+        if self.inner.lane_count != 1 {
+            return Err(anyhow!(
+                "system-one reads currently require exactly one runtime execution lane"
+            ));
         }
 
         let label_count = slots
@@ -897,38 +939,34 @@ impl StageModel {
         for slot in slots {
             let label_token_offset = labels.len();
             labels.extend_from_slice(&slot.label_token_ids);
-            raw_slots.push(skippy_ffi::SystemOneSlot {
+            raw_slots.push(skippy::SystemOneSlot {
                 canvas_position: slot.canvas_position,
                 label_token_offset,
                 label_token_count: slot.label_token_ids.len(),
             });
         }
 
-        let mut probabilities = vec![0.0_f32; labels.len()];
-        let mut output_count = 0usize;
-        let mut error = ptr::null_mut();
-        let status = unsafe {
-            native_call!(skippy_system_one_read(
-                self.inner.raw,
-                prompt_tokens.as_ptr(),
-                prompt_tokens.len(),
-                canvas_tokens.as_ptr(),
-                canvas_tokens.len(),
-                labels.as_ptr(),
-                labels.len(),
-                raw_slots.as_ptr(),
-                raw_slots.len(),
-                probabilities.as_mut_ptr(),
-                probabilities.len(),
-                &mut output_count,
-                &mut error,
-            ))
-        };
-        ensure_ok(status, error)?;
-        if output_count != probabilities.len() {
+        let session = self.create_session()?;
+        let seq_id = session.native_sequence_id()?;
+        let llama_model = staged.llama_model().cast_mut();
+        let ctx = session.llama_context_ptr()?;
+        let probabilities = unsafe {
+            skippy::system_one_read(
+                llama_model.cast(),
+                ctx.cast(),
+                seq_id,
+                prompt_tokens,
+                canvas_tokens,
+                &labels,
+                &raw_slots,
+            )
+        }
+        .map_err(|err| anyhow!("{err}"))?;
+        if probabilities.len() != labels.len() {
             return Err(anyhow!(
-                "native System One read returned {output_count} probabilities for {} labels",
-                probabilities.len()
+                "native System One read returned {} probabilities for {} labels",
+                probabilities.len(),
+                labels.len()
             ));
         }
 
@@ -946,22 +984,14 @@ impl StageModel {
 
     /// Returns the fixed answer-canvas length encoded by a DiffusionGemma model.
     pub fn system_one_canvas_length(&self) -> Result<usize> {
-        if skippy_ffi::try_abi_features()
-            .is_none_or(|features| features & skippy_ffi::FEATURE_SYSTEM_ONE == 0)
-        {
-            return Err(anyhow!("native runtime does not support System One reads"));
-        }
-
-        let mut canvas_token_count = 0usize;
-        let mut error = ptr::null_mut();
-        let status = unsafe {
-            native_call!(skippy_system_one_canvas_length(
-                self.inner.raw,
-                &mut canvas_token_count,
-                &mut error,
-            ))
-        };
-        ensure_ok(status, error)?;
+        let staged = self
+            .inner
+            .staged
+            .as_ref()
+            .ok_or_else(|| anyhow!("model handle does not resolve"))?;
+        let llama_model = staged.llama_model();
+        let canvas_token_count = unsafe { skippy::system_one_canvas_length(llama_model.cast()) }
+            .map_err(|err| anyhow!("{err}"))?;
         if canvas_token_count == 0 {
             return Err(anyhow!(
                 "native System One canvas length must be greater than zero"
@@ -981,7 +1011,7 @@ impl StageModel {
         add_special: bool,
         max_tokens: usize,
     ) -> Result<Option<Vec<i32>>> {
-        tokenize_bounded(self.inner.raw, text, add_special, max_tokens)
+        tokenize_bounded(self.inner.staged.as_ref(), text, add_special, max_tokens)
     }
 
     pub fn detokenize(&self, tokens: &[i32]) -> Result<String> {
@@ -989,11 +1019,11 @@ impl StageModel {
     }
 
     pub fn detokenize_bytes(&self, tokens: &[i32]) -> Result<Vec<u8>> {
-        detokenize_bytes(self.inner.raw, tokens)
+        detokenize_bytes(self.inner.staged.as_ref(), tokens)
     }
 
     pub fn token_is_eog(&self, token: i32) -> Result<bool> {
-        token_is_eog(self.inner.raw, token)
+        token_is_eog(self.inner.staged.as_ref(), token)
     }
 
     pub fn reader(&self) -> StageModelReader {
@@ -1013,7 +1043,7 @@ impl StageModel {
     /// native microbatch, so it is only sound while the whole iteration is one
     /// microbatch. This branch rejects `kv_unified = false` in
     /// `RuntimeConfig::validate`, and native model loading always enables the
-    /// shared KV pool. #2238 permits non-unified KV only when a multi-lane
+    /// shared KV pool. Non-unified KV is permitted only when a multi-lane
     /// activation-exporting stage is rejected at model open; a single lane
     /// cannot batch requests. Recurrent and hybrid memory, including the
     /// qwen4exp indexer, splits an all-output batch by sequence (`split_seq`),
@@ -1079,7 +1109,7 @@ impl StageModel {
         messages_json: &str,
         options: ChatTemplateJsonOptions,
     ) -> Result<ChatTemplateJsonResult> {
-        apply_chat_template_json(self.inner.raw, messages_json, options)
+        apply_chat_template_json(self.inner.staged.as_ref(), messages_json, options)
     }
 
     pub fn parse_chat_response_json(
@@ -1097,61 +1127,14 @@ fn parse_chat_response_json_native(
     metadata_json: &str,
     is_partial: bool,
 ) -> Result<String> {
-    let initial_capacity =
-        optimistic_chat_parse_capacity(generated_text.len(), metadata_json.len());
-    let generated_text =
-        CString::new(generated_text).context("generated text contains an interior NUL byte")?;
-    let metadata_json = CString::new(metadata_json)
-        .context("chat template metadata contains an interior NUL byte")?;
-
-    let mut output = vec![0_u8; initial_capacity];
-    let mut bytes = output.len();
-    let mut error = ptr::null_mut();
-    let status = unsafe {
-        native_call!(skippy_parse_chat_response_json(
-            generated_text.as_ptr(),
-            metadata_json.as_ptr(),
-            is_partial,
-            output.as_mut_ptr().cast(),
-            output.len(),
-            &mut bytes,
-            &mut error,
-        ))
-    };
-    if status == Status::Ok {
-        ensure_ok(status, error)?;
-        output.truncate(bytes);
-        return String::from_utf8(output).context("parsed chat response is not valid UTF-8");
-    }
-    if status != Status::BufferTooSmall {
-        ensure_ok(status, error)?;
-    }
-    free_error(error);
-
-    output.resize(bytes.max(1), 0);
-    let mut error = ptr::null_mut();
-    let status = unsafe {
-        native_call!(skippy_parse_chat_response_json(
-            generated_text.as_ptr(),
-            metadata_json.as_ptr(),
-            is_partial,
-            output.as_mut_ptr().cast(),
-            output.len(),
-            &mut bytes,
-            &mut error,
-        ))
-    };
-    ensure_ok(status, error)?;
-    output.truncate(bytes);
-    String::from_utf8(output).context("parsed chat response is not valid UTF-8")
+    skippy::StagedModel::parse_chat_response_json(generated_text, metadata_json, is_partial)
+        .map_err(stage_error)
 }
 
+#[cfg(test)]
 const OPTIMISTIC_OUTPUT_HEADROOM: usize = 4 * 1024;
 
-fn optimistic_token_capacity(text_bytes: usize, max_tokens: usize) -> usize {
-    text_bytes.div_ceil(2).saturating_add(8).min(max_tokens)
-}
-
+#[cfg(test)]
 fn optimistic_chat_prompt_capacity(
     messages_bytes: usize,
     tools_bytes: usize,
@@ -1163,6 +1146,7 @@ fn optimistic_chat_prompt_capacity(
         .saturating_add(OPTIMISTIC_OUTPUT_HEADROOM)
 }
 
+#[cfg(test)]
 fn optimistic_chat_metadata_capacity(tools_bytes: usize, kwargs_bytes: usize) -> usize {
     tools_bytes
         .saturating_mul(2)
@@ -1170,28 +1154,98 @@ fn optimistic_chat_metadata_capacity(tools_bytes: usize, kwargs_bytes: usize) ->
         .saturating_add(OPTIMISTIC_OUTPUT_HEADROOM)
 }
 
+#[cfg(test)]
 fn optimistic_chat_parse_capacity(generated_bytes: usize, metadata_bytes: usize) -> usize {
     generated_bytes
         .saturating_add(metadata_bytes)
         .saturating_add(OPTIMISTIC_OUTPUT_HEADROOM)
 }
 
-fn chat_template_json_result(prompt: Vec<u8>, metadata: Vec<u8>) -> Result<ChatTemplateJsonResult> {
-    Ok(ChatTemplateJsonResult {
-        prompt: String::from_utf8(prompt).context("chat template output is not valid UTF-8")?,
-        metadata_json: String::from_utf8(metadata)
-            .context("chat template metadata is not valid UTF-8")?,
-    })
+impl StageModelInner {
+    fn supports_causal_readout(&self) -> bool {
+        let Some(staged) = self.staged.as_ref() else {
+            return false;
+        };
+        let model = staged.llama_model();
+        unsafe { skippy::model_supports_causal_readout(model.cast()) }
+    }
+
+    pub(crate) fn stage_index(&self) -> i32 {
+        self.stage_index
+    }
+
+    pub(crate) fn stage_range(&self) -> skippy::StageLayerRange {
+        self.stage_range
+    }
+
+    pub(crate) fn kv_unified(&self) -> bool {
+        self.kv_unified
+    }
+
+    pub(crate) fn lane_count(&self) -> u32 {
+        self.lane_count
+    }
+
+    pub(crate) fn sample_threads(&self) -> skippy::SampleThreadCap {
+        skippy::SampleThreadCap::from_raw(self.sample_threads)
+    }
+
+    pub(crate) fn input_boundary(&self) -> Option<&skippy::ActivationBoundarySpec> {
+        self.input_boundary.as_ref()
+    }
+
+    pub(crate) fn output_boundary(&self) -> Option<&skippy::ActivationBoundarySpec> {
+        self.output_boundary.as_ref()
+    }
+
+    pub(crate) fn stage_execution_role(&self) -> skippy::StageExecutionRole {
+        skippy::StageExecutionRole {
+            stage_range: self.stage_range,
+            is_filtered_stage: !self.full_model_only,
+            is_terminal_stage: self.terminal_stage,
+            emits_activation_frame: self.output_boundary.is_some(),
+        }
+    }
 }
 
 impl StageModelReader {
     /// Whether the immutable loaded model supports causal selected-token scores.
     pub fn supports_causal_readout(&self) -> bool {
-        unsafe { skippy_ffi::skippy_model_supports_causal_readout(self.inner.raw) }
+        self.inner.supports_causal_readout()
+    }
+
+    /// Number of tokens in the model vocabulary; valid ids are `0..size`.
+    ///
+    /// Callers that accept caller-supplied token ids use this to refuse ids the
+    /// native token lookup cannot index instead of passing them to a decode.
+    pub fn vocabulary_size(&self) -> Result<usize> {
+        let staged = self
+            .inner
+            .staged
+            .as_ref()
+            .ok_or_else(|| anyhow!("model is not loaded"))?;
+        vocabulary_size(staged)
+    }
+
+    /// Whether this model may return shortened embeddings.
+    ///
+    /// A shorter vector is only meaningful for a model trained with Matryoshka
+    /// Representation Learning. That fact is not part of llama.cpp's model
+    /// schema, so a model declares it in GGUF metadata as
+    /// `skippy.embedding.mrl = true`, or an operator enables it for the process
+    /// with `SKIPPY_EMBEDDING_MRL=1`.
+    pub fn embedding_supports_mrl(&self) -> bool {
+        static ENV_OVERRIDE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ENV_OVERRIDE.get_or_init(|| {
+            matches!(
+                std::env::var("SKIPPY_EMBEDDING_MRL").as_deref(),
+                Ok("1" | "true" | "TRUE" | "yes" | "YES")
+            )
+        }) || gguf_flag(self.inner.staged.as_ref(), "skippy.embedding.mrl").unwrap_or(false)
     }
 
     pub fn tokenize(&self, text: &str, add_special: bool) -> Result<Vec<i32>> {
-        tokenize(self.inner.raw, text, add_special)
+        tokenize(self.inner.staged.as_ref(), text, add_special)
     }
 
     /// Tokenize without allocating a token buffer larger than `max_tokens`;
@@ -1202,7 +1256,7 @@ impl StageModelReader {
         add_special: bool,
         max_tokens: usize,
     ) -> Result<Option<Vec<i32>>> {
-        tokenize_bounded(self.inner.raw, text, add_special, max_tokens)
+        tokenize_bounded(self.inner.staged.as_ref(), text, add_special, max_tokens)
     }
 
     pub fn apply_chat_template_json(
@@ -1210,7 +1264,7 @@ impl StageModelReader {
         messages_json: &str,
         options: ChatTemplateJsonOptions,
     ) -> Result<ChatTemplateJsonResult> {
-        apply_chat_template_json(self.inner.raw, messages_json, options)
+        apply_chat_template_json(self.inner.staged.as_ref(), messages_json, options)
     }
 
     pub fn parse_chat_response_json(
@@ -1223,262 +1277,128 @@ impl StageModelReader {
     }
 
     pub fn detokenize_bytes(&self, tokens: &[i32]) -> Result<Vec<u8>> {
-        detokenize_bytes(self.inner.raw, tokens)
+        detokenize_bytes(self.inner.staged.as_ref(), tokens)
     }
 
     pub fn token_is_eog(&self, token: i32) -> Result<bool> {
-        token_is_eog(self.inner.raw, token)
+        token_is_eog(self.inner.staged.as_ref(), token)
     }
 }
 
-fn detokenize_bytes(raw: *mut RawModel, tokens: &[i32]) -> Result<Vec<u8>> {
-    ensure_in_vocabulary(tokens, vocabulary_size(raw)?)?;
-    let mut bytes = 0usize;
-    let mut error = ptr::null_mut();
-    let status = unsafe {
-        skippy_ffi::skippy_detokenize(
-            raw,
-            tokens.as_ptr(),
-            tokens.len(),
-            ptr::null_mut(),
-            0,
-            &mut bytes,
-            &mut error,
-        )
-    };
-    if status != Status::BufferTooSmall && status != Status::Ok {
-        ensure_ok(status, error)?;
-    } else {
-        free_error(error);
+/// Read a boolean-valued GGUF metadata key. `None` when the model or the key
+/// is absent, or the value is not a recognized boolean.
+fn gguf_flag(staged: Option<&skippy::StagedModel<'static>>, key: &str) -> Option<bool> {
+    let model = staged?.llama_model();
+    if model.is_null() {
+        return None;
     }
-
-    let mut output = vec![0_u8; bytes.max(1)];
-    let mut error = ptr::null_mut();
-    let status = unsafe {
-        skippy_ffi::skippy_detokenize(
-            raw,
-            tokens.as_ptr(),
-            tokens.len(),
-            output.as_mut_ptr().cast(),
-            output.len(),
-            &mut bytes,
-            &mut error,
-        )
-    };
-    ensure_ok(status, error)?;
-    output.truncate(bytes);
-    Ok(output)
+    let model: *const skippy_ffi::Opaque = model.cast();
+    // SAFETY: `model` is the live llama model owned by `staged`.
+    unsafe { skippy_ffi::llama_model_meta_val_str(model, key) }.and_then(|value| {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "1" | "true" | "yes" => Some(true),
+            "0" | "false" | "no" => Some(false),
+            _ => None,
+        }
+    })
 }
 
-fn token_is_eog(raw: *mut RawModel, token: i32) -> Result<bool> {
-    let mut is_eog = false;
-    let mut error = ptr::null_mut();
-    let status = unsafe { skippy_ffi::skippy_token_is_eog(raw, token, &mut is_eog, &mut error) };
-    ensure_ok(status, error)?;
-    Ok(is_eog)
+fn detokenize_bytes(
+    staged: Option<&skippy::StagedModel<'static>>,
+    tokens: &[i32],
+) -> Result<Vec<u8>> {
+    let staged = staged.ok_or_else(|| anyhow!("model is not loaded"))?;
+    ensure_in_vocabulary(tokens, vocabulary_size(staged)?)?;
+    let model = staged.llama_model();
+    if model.is_null() {
+        anyhow::bail!("model has no native llama model");
+    }
+    unsafe { skippy::vocab_detokenize_bytes(model.cast(), tokens) }.map_err(anyhow::Error::from)
 }
 
-pub(crate) fn tokenize(raw: *mut RawModel, text: &str, add_special: bool) -> Result<Vec<i32>> {
-    tokenize_bounded(raw, text, add_special, usize::MAX)?
+fn token_is_eog(staged: Option<&skippy::StagedModel<'static>>, token: i32) -> Result<bool> {
+    let staged = staged.ok_or_else(|| anyhow!("model is not loaded"))?;
+    let model = staged.llama_model();
+    if model.is_null() {
+        anyhow::bail!("model has no native llama model");
+    }
+    unsafe { skippy::vocab_token_is_eog(model.cast(), token) }.map_err(anyhow::Error::from)
+}
+
+fn tokenize(
+    staged: Option<&skippy::StagedModel<'static>>,
+    text: &str,
+    add_special: bool,
+) -> Result<Vec<i32>> {
+    tokenize_bounded(staged, text, add_special, usize::MAX)?
         .ok_or_else(|| anyhow!("tokenizer output exceeds the requested limit"))
 }
 
 fn tokenize_bounded(
-    raw: *mut RawModel,
+    staged: Option<&skippy::StagedModel<'static>>,
     text: &str,
     add_special: bool,
     max_tokens: usize,
 ) -> Result<Option<Vec<i32>>> {
-    let initial_capacity = optimistic_token_capacity(text.len(), max_tokens);
-    let text = CString::new(text).context("text contains an interior NUL byte")?;
-    let mut tokens = vec![0_i32; initial_capacity];
-    let mut count = 0usize;
-    let mut error = ptr::null_mut();
-    let status = unsafe {
-        native_call!(skippy_tokenize(
-            raw,
-            text.as_ptr(),
-            add_special,
-            tokens.as_mut_ptr(),
-            tokens.len(),
-            &mut count,
-            &mut error,
-        ))
-    };
-    if status == Status::Ok {
-        ensure_ok(status, error)?;
-        tokens.truncate(count);
-        return Ok(Some(tokens));
+    if text.as_bytes().contains(&0) {
+        anyhow::bail!("text contains an interior NUL byte");
     }
-    if status != Status::BufferTooSmall {
-        ensure_ok(status, error)?;
+    let staged = staged.ok_or_else(|| anyhow!("model is not loaded"))?;
+    let model = staged.llama_model();
+    if model.is_null() {
+        anyhow::bail!("model has no native llama model");
     }
-    free_error(error);
-
-    if count > max_tokens {
-        return Ok(None);
-    }
-
-    tokens.resize(count, 0);
-    let mut error = ptr::null_mut();
-    let status = unsafe {
-        native_call!(skippy_tokenize(
-            raw,
-            text.as_ptr(),
-            add_special,
-            tokens.as_mut_ptr(),
-            tokens.len(),
-            &mut count,
-            &mut error,
-        ))
-    };
-    if status == Status::BufferTooSmall {
-        free_error(error);
-        return Ok(None);
-    }
-    ensure_ok(status, error)?;
-    tokens.truncate(count);
-    Ok(Some(tokens))
+    timed("skippy::vocab_tokenize_bounded", || {
+        unsafe { skippy::vocab_tokenize_bounded(model.cast(), text, add_special, max_tokens) }
+            .map_err(anyhow::Error::from)
+    })
 }
 
 fn apply_chat_template_json(
-    raw: *mut RawModel,
+    staged: Option<&skippy::StagedModel<'static>>,
     messages_json: &str,
     options: ChatTemplateJsonOptions,
 ) -> Result<ChatTemplateJsonResult> {
-    let prompt_capacity = optimistic_chat_prompt_capacity(
-        messages_json.len(),
-        options.tools_json.as_deref().map_or(0, str::len),
-        options.chat_template_kwargs.as_deref().map_or(0, str::len),
-    );
-    let metadata_capacity = optimistic_chat_metadata_capacity(
-        options.tools_json.as_deref().map_or(0, str::len),
-        options.chat_template_kwargs.as_deref().map_or(0, str::len),
-    );
-    let messages_json =
-        CString::new(messages_json).context("messages JSON contains an interior NUL byte")?;
-    let tools_json = options
-        .tools_json
-        .as_deref()
-        .map(CString::new)
-        .transpose()
-        .context("tools JSON contains an interior NUL byte")?;
-    let tool_choice_json = options
-        .tool_choice_json
-        .as_deref()
-        .map(CString::new)
-        .transpose()
-        .context("tool choice JSON contains an interior NUL byte")?;
-    let tools_ptr = tools_json
-        .as_ref()
-        .map(|value| value.as_ptr())
-        .unwrap_or(ptr::null());
-    let tool_choice_ptr = tool_choice_json
-        .as_ref()
-        .map(|value| value.as_ptr())
-        .unwrap_or(ptr::null());
-    let reasoning_format = options
+    let staged = staged.ok_or_else(|| anyhow!("model is not loaded"))?;
+    let reasoning_format_name = options
         .reasoning_format
-        .map(ChatReasoningFormat::parser_name)
-        .map(CString::new)
-        .transpose()
-        .context("reasoning format contains an interior NUL byte")?;
-    let reasoning_format_ptr = reasoning_format
-        .as_ref()
-        .map(|value| value.as_ptr())
-        .unwrap_or(ptr::null());
-    let chat_template_kwargs = options
-        .chat_template_kwargs
-        .as_deref()
-        .map(CString::new)
-        .transpose()
-        .context("chat template kwargs contain an interior NUL byte")?;
-    let chat_template_kwargs_ptr = chat_template_kwargs
-        .as_ref()
-        .map(|value| value.as_ptr())
-        .unwrap_or(ptr::null());
-    let chat_template = optional_c_string(options.chat_template.as_deref(), "chat template")?;
-    let grammar = optional_c_string(options.grammar.as_deref(), "grammar")?;
-    let json_schema = optional_c_string(options.json_schema.as_deref(), "JSON schema")?;
-    let chat_template_ptr = optional_c_string_ptr(&chat_template);
-    let grammar_ptr = optional_c_string_ptr(&grammar);
-    let json_schema_ptr = optional_c_string_ptr(&json_schema);
-
-    let mut prompt = vec![0_u8; prompt_capacity];
-    let mut metadata = vec![0_u8; metadata_capacity];
-    let mut prompt_bytes = prompt.len();
-    let mut metadata_bytes = metadata.len();
-    let mut error = ptr::null_mut();
-    let status = unsafe {
-        native_call!(skippy_apply_chat_template_json(
-            raw,
-            messages_json.as_ptr(),
-            tools_ptr,
-            tool_choice_ptr,
-            options.add_assistant,
-            options.enable_thinking.is_some(),
-            options.enable_thinking.unwrap_or(true),
-            options.parallel_tool_calls,
-            reasoning_format_ptr,
-            chat_template_kwargs_ptr,
-            chat_template_ptr,
-            options.use_jinja,
-            grammar_ptr,
-            json_schema_ptr,
-            options.skip_chat_parsing,
-            prompt.as_mut_ptr().cast(),
-            prompt.len(),
-            &mut prompt_bytes,
-            metadata.as_mut_ptr().cast(),
-            metadata.len(),
-            &mut metadata_bytes,
-            &mut error,
-        ))
+        .map(ChatReasoningFormat::parser_name);
+    let request = skippy::ChatTemplateJsonRequest {
+        messages_json,
+        tools_json: options.tools_json.as_deref(),
+        tool_choice_json: options.tool_choice_json.as_deref(),
+        add_assistant: options.add_assistant,
+        enable_thinking: options.enable_thinking,
+        parallel_tool_calls: options.parallel_tool_calls,
+        reasoning_format_name,
+        chat_template_kwargs_json: options.chat_template_kwargs.as_deref(),
+        chat_template: options.chat_template.as_deref(),
+        use_jinja: options.use_jinja,
+        grammar: options.grammar.as_deref(),
+        json_schema: options.json_schema.as_deref(),
+        skip_chat_parsing: options.skip_chat_parsing,
     };
-    if status == Status::Ok {
-        ensure_ok(status, error)?;
-        prompt.truncate(prompt_bytes);
-        metadata.truncate(metadata_bytes);
-        return chat_template_json_result(prompt, metadata);
-    }
-    if status != Status::BufferTooSmall {
-        ensure_ok(status, error)?;
-    }
-    free_error(error);
+    let output = staged
+        .apply_chat_template_json(&request)
+        .map_err(stage_error)?;
+    Ok(ChatTemplateJsonResult {
+        prompt: output.prompt,
+        metadata_json: output.metadata_json,
+    })
+}
 
-    prompt.resize(prompt_bytes.max(1), 0);
-    metadata.resize(metadata_bytes.max(1), 0);
-    let mut error = ptr::null_mut();
-    let status = unsafe {
-        native_call!(skippy_apply_chat_template_json(
-            raw,
-            messages_json.as_ptr(),
-            tools_ptr,
-            tool_choice_ptr,
-            options.add_assistant,
-            options.enable_thinking.is_some(),
-            options.enable_thinking.unwrap_or(true),
-            options.parallel_tool_calls,
-            reasoning_format_ptr,
-            chat_template_kwargs_ptr,
-            chat_template_ptr,
-            options.use_jinja,
-            grammar_ptr,
-            json_schema_ptr,
-            options.skip_chat_parsing,
-            prompt.as_mut_ptr().cast(),
-            prompt.len(),
-            &mut prompt_bytes,
-            metadata.as_mut_ptr().cast(),
-            metadata.len(),
-            &mut metadata_bytes,
-            &mut error,
-        ))
-    };
-    ensure_ok(status, error)?;
-    prompt.truncate(prompt_bytes);
-    metadata.truncate(metadata_bytes);
-    chat_template_json_result(prompt, metadata)
+impl StageModelInner {
+    pub(crate) fn lock_resident_prefixes(
+        &self,
+    ) -> Result<std::sync::MutexGuard<'_, skippy::ResidentPrefixCache>> {
+        let mutex = self
+            .resident_prefixes
+            .as_ref()
+            .ok_or_else(|| anyhow!("active model resident prefix cache is unavailable"))?;
+        Ok(mutex
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner))
+    }
 }
 
 impl Drop for StageModelInner {
@@ -1489,26 +1409,43 @@ impl Drop for StageModelInner {
         // llama.cpp adapters are associated with their base model and must be
         // freed while it is still live.
         drop(self.bighead_lora.take());
-        if !self.raw.is_null() {
-            unsafe {
-                let _ = native_call!(skippy_model_free(self.raw, ptr::null_mut()));
-            }
-        }
+        // Release pinned host checkpoint buffers while llama_context is alive.
+        self.resident_prefixes.take();
+        // Uninstall any active receipt recorder (waiting on ReleaseGate if held)
+        // and drop the replay scratch (whose context borrows the llama_model)
+        // before freeing the native model.
+        self.receipt_recorder.uninstall(self.staged.as_ref());
+        self.receipt_scratch.take();
+        self.staged.take();
     }
 }
 
-fn optional_c_string(value: Option<&str>, field: &str) -> Result<Option<CString>> {
-    value
-        .map(CString::new)
-        .transpose()
-        .with_context(|| format!("{field} contains an interior NUL byte"))
-}
-
-fn optional_c_string_ptr(value: &Option<CString>) -> *const std::ffi::c_char {
-    value
-        .as_ref()
-        .map(|value| value.as_ptr())
-        .unwrap_or(ptr::null())
+fn compute_receipt_stage_input(
+    staged: &skippy::StagedModel<'static>,
+    config: &RuntimeConfig,
+) -> Option<skippy::receipts::ReceiptStageInput> {
+    if config.activation_import_identities.len() != 1 {
+        return None;
+    }
+    let boundary = staged.input_activation_boundary().ok().flatten()?;
+    if boundary.parts.len() != 1 {
+        return None;
+    }
+    let part = &boundary.parts[0];
+    if part.block_spec.ggml_type_id >= skippy_ffi::GgmlType::Count as u32
+        || part.rank != 2
+        || part.token_axis != 1
+        || part.dimensions[0] <= 0
+    {
+        return None;
+    }
+    let ggml_type = i32::try_from(part.block_spec.ggml_type_id).ok()?;
+    Some(skippy::receipts::ReceiptStageInput {
+        abi_version: skippy::receipts::RECEIPT_STRUCT_ABI_VERSION,
+        struct_size: std::mem::size_of::<skippy::receipts::ReceiptStageInput>() as u32,
+        ggml_type,
+        width: part.dimensions[0],
+    })
 }
 
 impl Drop for StageModel {
@@ -1522,37 +1459,33 @@ mod output_capacity_tests {
     use super::{
         ModelStateKind, ModelWorkload, OPTIMISTIC_OUTPUT_HEADROOM, PoolingType, WorkloadInfo,
         capability_from_state_probes, classify_model_state, optimistic_chat_metadata_capacity,
-        optimistic_chat_parse_capacity, optimistic_chat_prompt_capacity, optimistic_token_capacity,
+        optimistic_chat_parse_capacity, optimistic_chat_prompt_capacity,
     };
 
     #[test]
-    /// Cover all supported native workload and pooling discriminants.
+    /// Cover all supported facade workload and pooling discriminants.
     fn workload_descriptor_converts_all_native_classes_and_pooling_modes() {
         let cases = [
             (
-                skippy_ffi::WorkloadKind::CausalGeneration,
+                skippy::WorkloadKind::CausalGeneration,
                 ModelWorkload::CausalGeneration,
             ),
+            (skippy::WorkloadKind::Embedding, ModelWorkload::Embedding),
+            (skippy::WorkloadKind::Rerank, ModelWorkload::Rerank),
             (
-                skippy_ffi::WorkloadKind::Embedding,
-                ModelWorkload::Embedding,
-            ),
-            (skippy_ffi::WorkloadKind::Rerank, ModelWorkload::Rerank),
-            (
-                skippy_ffi::WorkloadKind::EncoderDecoder,
+                skippy::WorkloadKind::EncoderDecoder,
                 ModelWorkload::EncoderDecoder,
             ),
         ];
         for (raw_kind, expected_kind) in cases {
-            let converted = WorkloadInfo::try_from(skippy_ffi::WorkloadInfoV1 {
+            let converted = WorkloadInfo::try_from(skippy::WorkloadInfo {
                 kind: raw_kind,
-                pooling: skippy_ffi::WorkloadPooling::Mean,
+                pooling: skippy::NativePooling::Mean,
+                embedding_pooling: Some(skippy::Pooling::Mean),
                 output_dimensions: 768,
                 classifier_outputs: 2,
                 has_encoder: true,
                 has_decoder: false,
-                full_model_only: true,
-                ..Default::default()
             })
             .expect("valid workload descriptor");
 
@@ -1567,19 +1500,31 @@ mod output_capacity_tests {
     }
 
     #[test]
-    /// Reject incompatible native descriptor versions and sizes.
-    fn workload_descriptor_rejects_incompatible_layout_versions() {
-        let invalid_version = skippy_ffi::WorkloadInfoV1 {
-            abi_version: skippy_ffi::WORKLOAD_INFO_V1_ABI_VERSION + 1,
-            ..Default::default()
+    /// Reject unknown pooling modes or output counts that overflow u32.
+    fn workload_descriptor_rejects_unsupported_pooling_or_width_overflow() {
+        let unsupported_pooling = skippy::WorkloadInfo {
+            kind: skippy::WorkloadKind::Embedding,
+            pooling: skippy::NativePooling::Other(42),
+            embedding_pooling: None,
+            output_dimensions: 768,
+            classifier_outputs: 0,
+            has_encoder: false,
+            has_decoder: false,
         };
-        assert!(WorkloadInfo::try_from(invalid_version).is_err());
+        assert!(WorkloadInfo::try_from(unsupported_pooling).is_err());
 
-        let invalid_size = skippy_ffi::WorkloadInfoV1 {
-            struct_size: 0,
-            ..Default::default()
-        };
-        assert!(WorkloadInfo::try_from(invalid_size).is_err());
+        if usize::BITS > 32 {
+            let overflow_dimensions = skippy::WorkloadInfo {
+                kind: skippy::WorkloadKind::Embedding,
+                pooling: skippy::NativePooling::Mean,
+                embedding_pooling: Some(skippy::Pooling::Mean),
+                output_dimensions: usize::MAX,
+                classifier_outputs: 0,
+                has_encoder: false,
+                has_decoder: false,
+            };
+            assert!(WorkloadInfo::try_from(overflow_dimensions).is_err());
+        }
     }
 
     #[test]
@@ -1629,13 +1574,6 @@ mod output_capacity_tests {
             assert_eq!(capability.cache_capabilities.kv_recurrent, kv_recurrent);
             assert_eq!(capability.cache_capabilities.full_state, full_state);
         }
-    }
-
-    #[test]
-    fn token_capacity_is_optimistic_but_never_exceeds_bound() {
-        assert_eq!(optimistic_token_capacity(1_000, usize::MAX), 508);
-        assert_eq!(optimistic_token_capacity(1_000, 100), 100);
-        assert_eq!(optimistic_token_capacity(0, 0), 0);
     }
 
     #[test]

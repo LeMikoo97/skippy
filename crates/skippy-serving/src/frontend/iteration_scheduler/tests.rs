@@ -21,6 +21,7 @@ pub(super) fn direct_iteration(session_id: &str, token_count: usize) -> DirectIt
         deadline: None,
         cancellation: None,
         before_execute: None,
+        reservation: None,
         enqueued_at: Instant::now(),
         reply: reply.into(),
     }
@@ -1337,6 +1338,12 @@ fn direct_iterations_in_a_panicking_batch_get_an_error() {
     });
 
     let mut request = direct_iteration(PANICKING_DIRECT_SESSION, 1);
+    let session = Arc::new(crate::stage_session::StageSession::new(1));
+    request.reservation = Some(
+        session
+            .reserve(crate::stage_session::StageWork::Prefill(1))
+            .unwrap(),
+    );
     let (reply, result) = std_mpsc::sync_channel(1);
     let waiter_reply = reply.clone();
     request.reply = reply.into();
@@ -1347,6 +1354,7 @@ fn direct_iterations_in_a_panicking_batch_get_an_error() {
         .recv_timeout(Duration::from_secs(5))
         .expect("a request in a panicking batch must get an answer");
     assert!(outcome.is_err());
+    assert_eq!(session.close(), crate::stage_session::StageUsage::default());
     drop(waiter_reply);
 
     commands.send(SchedulerCommand::Shutdown).unwrap();

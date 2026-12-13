@@ -26,6 +26,7 @@ use crate::kv_integration::KvStageIntegration;
 use crate::kv_integration::proactive_eviction_attrs;
 use crate::kv_integration::proactive_eviction_error_kind;
 use crate::runtime_state::panic_recovery::lock_runtime;
+use crate::stage_session::StageWork;
 use anyhow::Context;
 use serde_json::Value;
 use serde_json::json;
@@ -854,6 +855,7 @@ impl StageOpenAiBackend {
                 self.drop_embedded_split_restore(request, session_key, downstream);
                 continue;
             }
+            request.execution.ensure_cached_admission()?;
             let replay = replay_tokens[..replay_len].to_vec();
             let mut attrs = self.openai_attrs(request.ids);
             attrs.insert(
@@ -953,6 +955,7 @@ impl StageOpenAiBackend {
             self.drop_embedded_split_restore(request, session_key, downstream);
             return Ok(None);
         }
+        request.execution.ensure_cached_admission()?;
         let mut attrs = self.openai_attrs(request.ids);
         attrs.insert(
             "skippy.kv.decision".to_string(),
@@ -1035,6 +1038,7 @@ impl StageOpenAiBackend {
         let native_mtp_enabled = request.native_mtp_enabled;
         let native_mtp_max_tokens = request.speculative.native_mtp.max_draft_tokens;
         let scheduler_decode_message = decode_message.clone();
+        let step = request.execution.reserve(StageWork::Decode(1))?;
         let outcome = self.iteration_scheduler.execute_runtime_timed(
             "embedded-fused-prefix-decode",
             move |runtime| {
@@ -1091,6 +1095,7 @@ impl StageOpenAiBackend {
         let Some((restored_token_count, output)) = outcome.value else {
             return Ok(None);
         };
+        step.complete();
         reply_stats.kv_lookup_hits += 1;
         reply_stats.kv_imported_pages += 1;
         reply_stats.kv_imported_tokens += restored_token_count as i64;
@@ -1132,6 +1137,7 @@ impl StageOpenAiBackend {
             downstream,
             request.prediction_return.as_ref(),
             &[WireReplyKind::PredictedToken, WireReplyKind::Ack],
+            request.cancellation,
         )?;
         let downstream_wait_ms = wait_timer.elapsed_ms();
         let downstream_missed = downstream_reply.kind != WireReplyKind::PredictedToken

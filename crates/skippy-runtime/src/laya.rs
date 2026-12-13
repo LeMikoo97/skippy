@@ -1,12 +1,10 @@
-use crate::native_timing::native_call;
 use std::path::Path;
-use std::ptr;
+use std::sync::{Mutex, PoisonError};
 
 use anyhow::{Context, Result, anyhow};
 
-use crate::error::ensure_ok;
 use crate::logging::write_native_log_note;
-use crate::path_cstring::path_to_cstring;
+use crate::native_timing::timed;
 
 /// Question types the Laya decision head distinguishes, in native order.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -25,6 +23,14 @@ impl LayaQuestionType {
             Self::Noul => 2,
         }
     }
+
+    fn as_native(self) -> skippy::LayaQuestionType {
+        match self {
+            Self::Choice => skippy::LayaQuestionType::Choice,
+            Self::Score => skippy::LayaQuestionType::Score,
+            Self::Noul => skippy::LayaQuestionType::Noul,
+        }
+    }
 }
 
 /// Sequence budgets and special tokens a Laya GGUF was converted with.
@@ -41,7 +47,44 @@ pub struct LayaModelInfo {
     pub layer_count: u32,
     pub parameter_count: u64,
     /// Per-qtype softmax temperature; `0.0` when the GGUF carries none.
-    pub temperature: [f32; skippy_ffi::LAYA_QTYPE_COUNT],
+    pub temperature: [f32; skippy::LAYA_QTYPE_COUNT],
+}
+
+impl TryFrom<&skippy::LayaModelInfo> for LayaModelInfo {
+    type Error = anyhow::Error;
+
+    fn try_from(info: &skippy::LayaModelInfo) -> Result<Self> {
+        let positive = |value: usize, name: &str| {
+            if value == 0 {
+                Err(anyhow!("Laya model reports an invalid {name}: {value}"))
+            } else {
+                Ok(value)
+            }
+        };
+        let max_len = positive(info.max_len, "max_len")?;
+        let head_max_len = positive(info.head_max_len, "head_max_len").and_then(|head| {
+            if head > max_len {
+                Err(anyhow!(
+                    "Laya model's head budget {head} exceeds max_len {max_len}"
+                ))
+            } else {
+                Ok(head)
+            }
+        })?;
+        Ok(Self {
+            max_len,
+            head_max_len,
+            max_markers: positive(info.max_markers, "marker capacity")?,
+            action_classes: positive(info.action_classes, "action class count")?,
+            cls_token_id: info.cls_token_id,
+            sep_token_id: info.sep_token_id,
+            mask_token_id: info.mask_token_id,
+            embedding_size: info.embedding_size,
+            layer_count: info.layer_count,
+            parameter_count: info.parameter_count,
+            temperature: info.temperature,
+        })
+    }
 }
 
 /// Measured memory of a loaded Laya model at its largest read.
@@ -86,14 +129,9 @@ pub(crate) struct LayaReadOutput {
 /// Laya does not load through `skippy_model_open`: it owns its GGUF,
 /// tokenizer, and execution context, and it only serves decision reads.
 pub struct LayaModel {
-    raw: *mut skippy_ffi::LayaModel,
+    inner: Mutex<skippy::LayaModel>,
     info: LayaModelInfo,
 }
-
-// The native handle serializes reads internally and the tokenizer is immutable
-// after loading.
-unsafe impl Send for LayaModel {}
-unsafe impl Sync for LayaModel {}
 
 impl LayaModel {
     /// Opens a Laya GGUF. `device` is `None` for the CPU backend, `"auto"` for
@@ -102,144 +140,55 @@ impl LayaModel {
         ensure_laya_supported()?;
         let path = path.as_ref();
         write_native_log_note(format!(
-            "skippy_laya_model_open begin path={}",
+            "skippy::LayaModel::open begin path={}",
             path.display()
         ));
-        let c_path = path_to_cstring(path, "Laya model path")?;
         let threads = i32::try_from(threads.max(1)).unwrap_or(i32::MAX);
-        let c_device = device
-            .map(|device| {
-                std::ffi::CString::new(device).context("Laya device name contains a NUL byte")
-            })
-            .transpose()?;
-        let mut raw = ptr::null_mut();
-        let mut error = ptr::null_mut();
-        let status = unsafe {
-            native_call!(skippy_laya_model_open(
-                c_path.as_ptr(),
-                threads,
-                c_device
-                    .as_ref()
-                    .map_or(ptr::null(), |device| device.as_ptr()),
-                &mut raw,
-                &mut error,
-            ))
-        };
-        ensure_ok(status, error).with_context(|| format!("open Laya model {}", path.display()))?;
-        if raw.is_null() {
-            return Err(anyhow!("skippy_laya_model_open returned a null handle"));
-        }
-        let mut model = Self {
-            raw,
-            info: LayaModelInfo {
-                max_len: 0,
-                head_max_len: 0,
-                max_markers: 0,
-                action_classes: 0,
-                cls_token_id: 0,
-                sep_token_id: 0,
-                mask_token_id: 0,
-                embedding_size: 0,
-                layer_count: 0,
-                parameter_count: 0,
-                temperature: [0.0; skippy_ffi::LAYA_QTYPE_COUNT],
-            },
-        };
-        model.info = model.query_info()?;
+        let inner = timed("skippy::laya_model_open", || {
+            skippy::LayaModel::open(path, threads, device)
+        })
+        .with_context(|| format!("open Laya model {}", path.display()))?;
+        let info = LayaModelInfo::try_from(inner.info())?;
         write_native_log_note(format!(
-            "skippy_laya_model_open returned layers={} max_len={}",
-            model.info.layer_count, model.info.max_len
+            "skippy::LayaModel::open returned layers={} max_len={}",
+            info.layer_count, info.max_len
         ));
-        Ok(model)
+        Ok(Self {
+            inner: Mutex::new(inner),
+            info,
+        })
     }
 
     pub fn info(&self) -> &LayaModelInfo {
         &self.info
     }
 
-    fn query_info(&self) -> Result<LayaModelInfo> {
-        let mut raw = skippy_ffi::LayaInfoV1::default();
-        let mut error = ptr::null_mut();
-        let status =
-            unsafe { skippy_ffi::skippy_laya_model_info_v1(self.raw, &mut raw, &mut error) };
-        ensure_ok(status, error)?;
-        let positive = |value: i32, name: &str| {
-            usize::try_from(value)
-                .ok()
-                .filter(|value| *value > 0)
-                .ok_or_else(|| anyhow!("Laya model reports an invalid {name}: {value}"))
-        };
-        Ok(LayaModelInfo {
-            max_len: positive(raw.max_len, "max_len")?,
-            head_max_len: positive(raw.head_max_len, "head_max_len").and_then(|head| {
-                // Native open enforces this too; a smaller sequence than
-                // its head would cut option markers.
-                if head > usize::try_from(raw.max_len).unwrap_or(0) {
-                    Err(anyhow!(
-                        "Laya model's head budget {head} exceeds max_len {}",
-                        raw.max_len
-                    ))
-                } else {
-                    Ok(head)
-                }
-            })?,
-            max_markers: positive(raw.max_markers, "marker capacity")?,
-            action_classes: positive(raw.n_act, "action class count")?,
-            cls_token_id: raw.cls_token_id,
-            sep_token_id: raw.sep_token_id,
-            mask_token_id: raw.mask_token_id,
-            embedding_size: u32::try_from(raw.n_embd).unwrap_or(0),
-            layer_count: u32::try_from(raw.n_layer).unwrap_or(0),
-            parameter_count: u64::try_from(raw.parameter_count).unwrap_or(0),
-            temperature: raw.temperature,
-        })
-    }
-
     /// Measures the model's memory at its largest read. The first call runs one
     /// full-length warm-up read so the scheduler reserves its largest buffers.
     pub fn memory(&self) -> Result<LayaMemory> {
-        let mut raw = skippy_ffi::LayaMemoryV1::default();
-        let mut error = ptr::null_mut();
-        let status =
-            unsafe { skippy_ffi::skippy_laya_model_memory_v1(self.raw, &mut raw, &mut error) };
-        ensure_ok(status, error)?;
+        let measured = timed("skippy::laya_model_memory", || {
+            self.inner
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .memory()
+        })?;
         Ok(LayaMemory {
-            weights_bytes: raw.weights_bytes,
-            compute_bytes: raw.compute_bytes,
-            host_scratch_bytes: raw.host_scratch_bytes,
-            on_accelerator: raw.on_accelerator,
+            weights_bytes: measured.weights_bytes,
+            compute_bytes: measured.compute_bytes,
+            host_scratch_bytes: measured.host_scratch_bytes,
+            on_accelerator: measured.on_accelerator,
         })
     }
 
     /// Tokenizes text without special tokens using the model's own tokenizer.
     pub fn tokenize(&self, text: &str) -> Result<Vec<i32>> {
-        // The tokenizer maps each space to U+2581 (three bytes) and prefixes
-        // one, and every BPE token covers at least one byte of that text, so
-        // this capacity always suffices; a larger reported count is an error,
-        // never a reason to grow the buffer.
-        let capacity = text.len().saturating_mul(3).saturating_add(8);
-        let mut tokens = vec![0_i32; capacity];
-        let mut count = 0usize;
-        let mut error = ptr::null_mut();
-        let status = unsafe {
-            native_call!(skippy_laya_tokenize(
-                self.raw,
-                text.as_ptr().cast(),
-                text.len(),
-                tokens.as_mut_ptr(),
-                tokens.len(),
-                &mut count,
-                &mut error,
-            ))
-        };
-        ensure_ok(status, error).with_context(|| {
-            format!(
-                "Laya tokenizer produced {count} tokens for {} bytes",
-                text.len()
-            )
-        })?;
-        tokens.truncate(count);
-        Ok(tokens)
+        timed("skippy::laya_tokenize", || {
+            self.inner
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .tokenize(text)
+        })
+        .map_err(anyhow::Error::from)
     }
 
     /// Runs one decision read over every question sequence.
@@ -258,10 +207,10 @@ impl LayaModel {
                     sequence.markers.len()
                 ));
             }
-            raw_sequences.push(skippy_ffi::LayaSequence {
+            raw_sequences.push(skippy::LayaSequence {
                 token_offset: tokens.len(),
                 token_count: sequence.tokens.len(),
-                qtype: sequence.question_type.index() as i32,
+                qtype: sequence.question_type.as_native(),
                 marker_offset: markers.len(),
                 marker_count: sequence.markers.len(),
             });
@@ -271,27 +220,12 @@ impl LayaModel {
             }
         }
 
-        let action_classes = self.info.action_classes;
-        let mut logits = vec![0.0_f32; sequences.len() * max_markers];
-        let mut act_logits = vec![0.0_f32; sequences.len() * action_classes];
-        let mut error = ptr::null_mut();
-        let status = unsafe {
-            native_call!(skippy_laya_read(
-                self.raw,
-                tokens.as_ptr(),
-                tokens.len(),
-                markers.as_ptr(),
-                markers.len(),
-                raw_sequences.as_ptr(),
-                raw_sequences.len(),
-                logits.as_mut_ptr(),
-                logits.len(),
-                act_logits.as_mut_ptr(),
-                act_logits.len(),
-                &mut error,
-            ))
-        };
-        ensure_ok(status, error)?;
+        let output = timed("skippy::laya_read", || {
+            self.inner
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .read(&tokens, &markers, &raw_sequences)
+        })?;
 
         Ok(sequences
             .iter()
@@ -299,25 +233,15 @@ impl LayaModel {
             .map(|(index, sequence)| {
                 let row = index * max_markers;
                 LayaReadOutput {
-                    logits: logits[row..row + sequence.markers.len()].to_vec(),
+                    logits: output.logits[row..row + sequence.markers.len()].to_vec(),
                 }
             })
             .collect())
     }
 }
 
-impl Drop for LayaModel {
-    fn drop(&mut self) {
-        if !self.raw.is_null() {
-            unsafe { native_call!(skippy_laya_model_free(self.raw)) };
-        }
-    }
-}
-
 fn ensure_laya_supported() -> Result<()> {
-    if skippy_ffi::try_abi_features()
-        .is_none_or(|features| features & skippy_ffi::FEATURE_LAYA_DECISIONS == 0)
-    {
+    if !skippy::laya_supported() {
         return Err(anyhow!(
             "native runtime does not support Laya decision reads"
         ));

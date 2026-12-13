@@ -10,10 +10,11 @@ namespace clang::tidy::skippy {
 
 BoundaryIsolationCheck::BoundaryIsolationCheck(StringRef Name, ClangTidyContext* Context)
     : ClangTidyCheck(Name, Context),
-      AllowedDirectories_(Options
-                              .get("AllowedDirectories",
-                                   "src/llama/;include/llama/;/tools/;/benchmarks/;skippy-sys/cpp/")
-                              .str()),
+      AllowedDirectories_(
+          Options
+              .get("AllowedDirectories",
+                   "src/llama/;include/llama/;src/laya/;/tools/;/benchmarks/;skippy-sys/cpp/")
+              .str()),
       NativeRegex_(Options.get("NativeRegex", "(^|::)(llama_|ggml_|skippy_)").str()),
       NativeHeaderRegex_(
           Options

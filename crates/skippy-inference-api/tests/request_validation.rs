@@ -4,8 +4,12 @@ use skippy_inference_api::{chat::ChatCompletionRequest, generation::GenerationRe
 #[test]
 fn wire_and_generation_validation_preserve_field_errors() {
     let cases = [
-        ("model", json!(" "), "model is required"),
-        ("messages", json!([]), "messages is required"),
+        ("model", json!(" "), "you must provide a model parameter"),
+        (
+            "messages",
+            json!([]),
+            "Invalid messages: empty array. Expected an array with minimum length 1, but got an empty array instead.",
+        ),
         (
             "max_tokens",
             json!(0),
@@ -17,11 +21,6 @@ fn wire_and_generation_validation_preserve_field_errors() {
             "max_tokens must be greater than zero",
         ),
         ("n", json!(0), "n must be greater than zero"),
-        (
-            "n",
-            json!(2),
-            "n > 1 is parsed but multiple choices are not yet implemented",
-        ),
         (
             "top_logprobs",
             json!(2),
@@ -65,6 +64,25 @@ fn wire_and_generation_validation_preserve_field_errors() {
             "{field}"
         );
     }
+}
+
+#[test]
+fn missing_messages_is_a_required_parameter_but_empty_messages_is_an_empty_array() {
+    // The wire request knows whether the caller named `messages` at all; the
+    // owned request cannot, so the route validates the wire request first.
+    let wire: ChatCompletionRequest = serde_json::from_value(json!({"model":"model"})).unwrap();
+    let error = wire.validate().unwrap_err();
+    assert_eq!(error.message(), "Missing required parameter: 'messages'.");
+    let body = serde_json::to_value(error.body()).unwrap();
+    assert_eq!(body["error"]["code"], "missing_required_parameter");
+    assert_eq!(body["error"]["param"], "messages");
+
+    let wire: ChatCompletionRequest =
+        serde_json::from_value(json!({"model":"model","messages":[]})).unwrap();
+    let error = wire.validate().unwrap_err();
+    let body = serde_json::to_value(error.body()).unwrap();
+    assert_eq!(body["error"]["code"], "empty_array");
+    assert_eq!(body["error"]["param"], "messages");
 }
 
 #[test]

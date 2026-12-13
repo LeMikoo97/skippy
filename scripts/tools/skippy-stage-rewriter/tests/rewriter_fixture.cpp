@@ -3,12 +3,14 @@
 #include "llvm/Support/Program.h"
 
 #include <algorithm>
+#include <cctype>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
 #include <iterator>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace fs = std::filesystem;
@@ -282,6 +284,47 @@ int main(int argc, char **argv) {
             "delegated visits exit ordinal count (three terminals plus the continue)");
     require(delegatedVisitsSource.find("end_block(cur, visit);") == std::string::npos,
             "delegated visits unshifted terminal exit ordinal");
+    // Tallies cannot prove placement: a generator that emitted all three
+    // begin markers ahead of the first domain, or every exit marker at one
+    // loop, would keep the counts above intact while annotating the wrong
+    // boundaries. Each domain's begin marker must be adjacent to that
+    // domain's own snapshot, and every exit marker must end a path: either
+    // the loop tail or the statement before a `continue`.
+    const std::string beginMarker = "begin_block(cur, visit);";
+    const std::string snapshot = "t_layer_inp[visit++] = cur;";
+    const auto trailing = [&delegatedVisitsSource](size_t at) {
+      size_t next = at;
+      while (next < delegatedVisitsSource.size() &&
+             std::isspace(static_cast<unsigned char>(delegatedVisitsSource[next]))) {
+        ++next;
+      }
+      return std::string_view(delegatedVisitsSource).substr(next);
+    };
+    size_t snapshots = 0;
+    for (size_t at = delegatedVisitsSource.find(snapshot); at != std::string::npos;
+         at = delegatedVisitsSource.find(snapshot, at + snapshot.size())) {
+      snapshots += 1;
+      const size_t begin = delegatedVisitsSource.rfind(beginMarker, at);
+      require(begin != std::string::npos, "delegated visits domain without a begin marker");
+      const size_t between = begin + beginMarker.size();
+      require(std::all_of(delegatedVisitsSource.begin() + between,
+                          delegatedVisitsSource.begin() + at,
+                          [](char character) {
+                            return std::isspace(static_cast<unsigned char>(character));
+                          }),
+              "delegated visits begin marker is not adjacent to its domain snapshot");
+    }
+    require(snapshots == 3, "delegated visits snapshot count");
+    const std::string exitMarker = "end_block(cur, visit - 1);";
+    size_t exits = 0;
+    for (size_t at = delegatedVisitsSource.find(exitMarker); at != std::string::npos;
+         at = delegatedVisitsSource.find(exitMarker, at + exitMarker.size())) {
+      exits += 1;
+      const auto rest = trailing(at + exitMarker.size());
+      require(rest.rfind("continue;", 0) == 0 || rest.rfind("}", 0) == 0,
+              "delegated visits exit marker does not end its path");
+    }
+    require(exits == 4, "delegated visits exit marker count");
     auto delegatedVisitsSecond = invoke(tool, root, temp / "delegated-visits-second.json", "delegated-visits.cpp");
     require(text(builder(delegatedVisitsSecond), "verdict") == "already_transformed" &&
                 editKinds(builder(delegatedVisitsSecond)).empty(), "delegated visits second pass must have zero edits");
@@ -298,6 +341,85 @@ int main(int argc, char **argv) {
     // domains would ship the builder with silent holes in its boundaries.
     check(tool, root, temp, "delegated-visits-computed.cpp", "unsupported_shape", {},
           "cannot prove the delegated visit counter for layer domains: model.core_start + model.n_layer_core");
+    // The visit-count proof has to hold on the mismatch path itself. A
+    // comparison that only reports the mismatch, a counter that survives
+    // constructions as a function-local static, and a mismatch branch that
+    // falls through all leave the count unproven, so the plan refuses
+    // rather than ship a graph with missing layer slots.
+    for (const char *name : {"delegated-visits-diagnostic.cpp",
+                             "delegated-visits-static.cpp",
+                             "delegated-visits-shadow.cpp",
+                             "delegated-visits-branch.cpp"}) {
+      check(tool, root, temp, name, "unsupported_shape", {},
+            "cannot prove the delegated visit counter for layer domains: model.core_start + model.n_layer_core");
+    }
+    // A layer domain the plan cannot annotate at all - an unbraced loop that
+    // walks the per-layer tensor array has no body to hold a marker pair -
+    // refuses the whole builder, and the refusal names every domain it could
+    // not prove.
+    check(tool, root, temp, "delegated-visits-unbraced.cpp", "unsupported_shape", {},
+          "cannot prove the delegated visit counter for layer domains: model.core_end, model.core_start + model.n_layer_core");
+    // An unreachable carrier write is not rebind evidence: the domains still
+    // chain, the intervention proof finds nothing, and the visit counter
+    // refuses exactly like the self-assigning variant next to it.
+    check(tool, root, temp, "delegated-rebound-dead.cpp", "unsupported_shape", {},
+          "cannot prove the delegated visit counter for layer domains: model.n_layers_per_stack");
+    // The equality must decide the completed count: a check inside a domain
+    // loop orders a prefix of the visit space, so it is not proof even though
+    // its mismatch branch aborts.
+    check(tool, root, temp, "delegated-visits-early.cpp", "unsupported_shape", {},
+          "cannot prove the delegated visit counter for layer domains: model.core_start + model.n_layer_core");
+    // The counter's completion point is defined by the writes the constructor
+    // itself performs. A helper defined after the constructor contributes
+    // writes with larger source offsets that still execute inside the domain
+    // loop the comparison follows, so ordering by offsets across functions
+    // would read that legitimate claim as a prefix check. The upstream assert
+    // reaches its comparison through a single-iteration do/while, which is
+    // not a loop either.
+    for (const char *name : {"delegated-visits-helper-after.cpp",
+                             "delegated-visits-assert-macro.cpp"}) {
+      auto report = invoke(tool, root, temp / (std::string(name) + ".json"), name);
+      const auto &record = builder(report);
+      require(text(record, "verdict") == "transformable" &&
+                  editKinds(record).size() == 7 &&
+                  contains(array(object(field(record, "proof")), "scope_evidence"), "visit_equals_n_layer"),
+              std::string(name) + ": delegated visit proof rejected");
+      std::cout << "PASS " << name << '\n';
+    }
+    // A rebuild of a local that shares the carried activation's name leaves
+    // the outer activation untouched, and a counter declared at loop-body
+    // level captures the terminal marker. Neither can stand in for the real
+    // binding.
+    check(tool, root, temp, "delegated-visits-arm-shadow.cpp", "unsupported_shape", {},
+          "cannot prove the delegated visit counter for layer domains: model.core_start + model.n_layer_core");
+    check(tool, root, temp, "delegated-visits-body-shadow.cpp", "unsupported_shape", {},
+          "cannot prove the delegated visit counter for layer domains: model.core_start + model.n_layer_core");
+    // Current output must stay current: the ordinary layer-loop generator
+    // emits its begin marker at body entry, ahead of the declarations the body
+    // opens with, and the delegated generator emits it before the snapshot.
+    // Both placements are accepted, so a second pass reports no edits.
+    check(tool, root, temp, "delegated-visits-annotated-prelude.cpp",
+          "already_transformed");
+    // A generator that dropped one exit marker still holds the terminal
+    // markers, so presence alone would call the file done: the missing
+    // `end_block` before a `continue` must refuse as a partial annotation.
+    fs::copy_file(root / "src/models/delegated-visits.cpp",
+                  root / "src/models/delegated-visits-missing-exit.cpp");
+    invoke(tool, root, temp / "delegated-visits-missing-exit-applied.json",
+           "delegated-visits-missing-exit.cpp", true);
+    const auto markerMissing = root / "src/models/delegated-visits-missing-exit.cpp";
+    const std::string emitted = read(markerMissing);
+    const std::string continued = "      end_block(cur, visit - 1);\n      continue;";
+    require(emitted.find(continued) != std::string::npos,
+            "missing-exit fixture is not the fully annotated form");
+    {
+      std::ofstream output(markerMissing);
+      require(output.good(), "cannot rewrite " + markerMissing.string());
+      output << emitted.substr(0, emitted.find(continued)) << "      continue;"
+             << emitted.substr(emitted.find(continued) + continued.size());
+    }
+    check(tool, root, temp, "delegated-visits-missing-exit.cpp", "unsupported_shape", {},
+          "partial block-boundary annotation");
     check(tool, root, temp, "delegated-opaque.cpp", "unsupported_shape", {}, "no layer block loop");
     check(tool, root, temp, "filter-only.cpp", "unsupported_shape", {}, "legacy model-local stage filter is not supported");
     check(tool, root, temp, "two-loops.cpp", "unsupported_shape", {}, "multiple equally ranked layer block loops");

@@ -16,7 +16,8 @@ namespace clang::tidy::skippy {
 /// link happening to fail.
 ///
 /// Options:
-///   AllowedDirectories (default "src/llama/;include/llama/;/tools/;/benchmarks/;skippy-sys/cpp/")
+///   AllowedDirectories (default
+///   "src/llama/;include/llama/;src/laya/;/tools/;/benchmarks/;skippy-sys/cpp/")
 ///     path fragments; a file whose presumed path contains one is boundary code.
 ///   NativeRegex (default "(^|::)(llama_|ggml_|skippy_)") qualified names of
 ///     native free functions and native record types.

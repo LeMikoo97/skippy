@@ -43,6 +43,7 @@ use crate::frontend::{
         prefill_chunk_end, representative_prefill_compute_sample, send_prefill_frames,
     },
 };
+use crate::stage_session::StageWork;
 use crate::telemetry::now_unix_nanos;
 use lifecycle::{
     DirectPredictionReturnPath, EmbeddedDecodeSummary, PipelinedCompositeWindow,
@@ -242,8 +243,14 @@ impl StageOpenAiBackend {
                     } else {
                         prefill_stage0_cache_misses += usize::from(pos_start == 0);
                     }
+                    let step = request
+                        .execution
+                        .reserve(StageWork::Prefill(chunk.len() as u64))?;
                     let output = match output.take() {
-                        Some(output) => output,
+                        Some(output) => {
+                            step.forward_cached();
+                            output
+                        }
                         None => {
                             self.evict_embedded_stage0_resident_prefix(
                                 &session_key,
@@ -282,6 +289,7 @@ impl StageOpenAiBackend {
                                     Ok((sessions_before, sessions_after, output))
                                 },
                             )?;
+                            step.complete();
                             let (sessions_before, sessions_after, output) = outcome.value;
                             prefill_runtime_lock_wait_ms += outcome.runtime_lock_wait_ms;
                             prefill_runtime_lock_wait_max_ms =
@@ -1977,17 +1985,21 @@ impl StageOpenAiBackend {
                     message
                 };
                 let stage0_timer = PhaseTimer::start();
-                let batch_outcome = self.iteration_scheduler.execute_frame_iteration(
-                    &session_key,
-                    u64::try_from(message.pos_start).map_err(|_| {
-                        InferenceError::backend("negative authoritative decode position")
-                    })?,
-                    &[current],
-                    &[],
-                    request.sampling.enabled.then_some(request.sampling),
-                    None,
-                    true,
-                )?;
+                let step = request.execution.reserve(StageWork::Decode(1))?;
+                let batch_outcome = step.run_batched(|reservation| {
+                    self.iteration_scheduler.execute_frame_iteration(
+                        &session_key,
+                        u64::try_from(message.pos_start).map_err(|_| {
+                            InferenceError::backend("negative authoritative decode position")
+                        })?,
+                        &[current],
+                        &[],
+                        request.sampling.enabled.then_some(request.sampling),
+                        None,
+                        true,
+                        reservation,
+                    )
+                })?;
                 if let Some(align) = batch_outcome.session_alignment {
                     let mut attrs = self.openai_attrs(request.ids);
                     attrs.insert(
@@ -2050,6 +2062,7 @@ impl StageOpenAiBackend {
                     downstream,
                     request.prediction_return.as_ref(),
                     WireReplyKind::PredictedToken,
+                    request.cancellation,
                 )?;
                 request.observe_reply_stats(&reply.stats);
                 let downstream_wait_ms = wait_timer.elapsed_ms();

@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/*", "tools/process-supervision"]
+members = ["crates/*", "tools/process-supervision", "skippy-api-rs/skippy-sys", "skippy-api-rs/skippy"]
 default-members = ["crates/skippy-cli"]
 resolver = "2"
 

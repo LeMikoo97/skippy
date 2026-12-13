@@ -5,15 +5,16 @@ use serde_json::{Value, json};
 use super::ServeSettings;
 
 impl ServeSettings {
-    pub fn report(
+    /// Operator values with CLI defaults filled in, plus their sources.
+    fn resolved_options(
         &self,
-        stage: &skippy_protocol::StageConfig,
-        frontend: Option<&skippy_api::serving::InferenceOptions>,
-        tuning: &skippy_serving::settings::ServingTuning,
-    ) -> serde_json::Value {
+    ) -> (
+        serde_json::Map<String, Value>,
+        std::collections::BTreeMap<String, String>,
+    ) {
         let command = super::command();
         let mut sources = self.sources.clone();
-        let mut options = self.values.clone();
+        let mut options = serde_json::Map::new();
         for argument in command
             .get_arguments()
             .chain(command.find_subcommand("serve").unwrap().get_arguments())
@@ -22,9 +23,9 @@ impl ServeSettings {
                 continue;
             };
             sources
-                .entry(name.into())
+                .entry(name.to_owned())
                 .or_insert_with(|| "automatic/default".into());
-            options.entry(name.into()).or_insert_with(|| {
+            options.entry(name.to_owned()).or_insert_with(|| {
                 argument
                     .get_default_values()
                     .first()
@@ -36,6 +37,49 @@ impl ServeSettings {
                     .unwrap_or(Value::Null)
             });
         }
+        // Explicit values win over the argument defaults.
+        for (name, value) in &self.values {
+            options.insert(name.clone(), value.clone());
+        }
+        (options, sources)
+    }
+
+    /// Report resolved settings for a workload without a stage configuration,
+    /// such as a Whisper speech-recognition model.
+    pub fn speech_report(
+        &self,
+        speech: &crate::speech::SpeechModel,
+        bind_addr: std::net::SocketAddr,
+    ) -> serde_json::Value {
+        let (options, sources) = self.resolved_options();
+        json!({
+            "schema_version": 1,
+            "resolution_phase": "before-model-load",
+            "workload": "speech-recognition",
+            "speech": {
+                "model_id": speech.model_id,
+                "model_path": speech.path,
+                "device": speech.device,
+                "lanes": speech.lanes,
+            },
+            "bind_addr": bind_addr.to_string(),
+            "options": options,
+            "overrides": self.values,
+            "sources": sources,
+            "constraints": {
+                "surfaces": "/v1/audio/transcriptions and /v1/audio/translations only",
+                "lanes": "each concurrent transcription holds its own decoder state",
+            },
+        })
+    }
+
+    pub fn report(
+        &self,
+        stage: &skippy_protocol::StageConfig,
+        frontend: Option<&skippy_api::serving::InferenceOptions>,
+        tuning: &skippy_serving::settings::ServingTuning,
+    ) -> serde_json::Value {
+        let (options, sources) = self.resolved_options();
         let compaction = tuning
             .guardrails
             .as_ref()

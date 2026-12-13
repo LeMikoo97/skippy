@@ -77,7 +77,8 @@ curl -fsS http://127.0.0.1:9337/skippy/v1/images/classify \
 [Hugging Face model files](https://huggingface.co/onnxmodelzoo/mobilenetv2-12/tree/23a2a25eaaa6fcd61865414c8a1acf13dda66b7a)
 
 Clients can list served IDs and find the endpoint for each task in the
-[HTTP API reference](/http-api/#discover-served-models).
+[HTTP API reference](/http-api/#discover-served-models). Rust hosts can load the
+same bundles in process. [Embedding guide](/embedding/#run-minilm-and-whisper-inside-a-rust-app).
 
 ## How Skippy loads an ONNX model
 

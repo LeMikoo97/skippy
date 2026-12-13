@@ -162,6 +162,7 @@ impl DirectReply {
                         cancellation,
                         before_execute: None,
                         enqueued_at: Instant::now(),
+                        reservation: None,
                         reply: Self::stream(
                             sender,
                             DirectDecodeContinuation {

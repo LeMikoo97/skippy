@@ -59,6 +59,7 @@ fn restore_prefill_decode_route(
 #[allow(clippy::too_many_arguments)]
 pub(super) fn handle_binary_restore_prefill_decode_control(
     config: &StageConfig,
+    admission: &super::work_admission::FrameAdmission,
     topology: Option<&StageTopology>,
     iteration_scheduler: &IterationScheduler,
     kv: Option<&Arc<KvStageIntegration>>,
@@ -141,6 +142,8 @@ pub(super) fn handle_binary_restore_prefill_decode_control(
         return Ok(());
     }
 
+    // Only a cache hit executes the single remaining decode step.
+    let reservation = admission.reserve(1)?;
     let input = input_activation_frame(config, topology, &mut message)?;
     let decode_message = restore_prefill_decode_as_decode_message(&message, current_token);
     let compute_started = Instant::now();
@@ -198,6 +201,9 @@ pub(super) fn handle_binary_restore_prefill_decode_control(
         })
         .map_err(|error| anyhow::anyhow!(format!("{error:#}")))
         .context("execute scheduler-owned restore-decode stage message")?;
+    if let Some(reservation) = reservation {
+        reservation.complete();
+    }
     let runtime_lock_wait_ms = outcome.runtime_lock_wait_ms;
     let runtime_lock_hold_ms = outcome.runtime_lock_hold_ms;
     let (predicted_token, output, proactive_eviction) = outcome.value;

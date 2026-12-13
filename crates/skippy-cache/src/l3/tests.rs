@@ -948,7 +948,7 @@ fn future_version_raw_manifest_is_refused_before_assembly() {
     );
 }
 
-/// Rewrites the on-disk manifest as a v3 (#1750) build wrote it: payload-level
+/// Rewrites the on-disk manifest as a v3 build wrote it: payload-level
 /// codec identity only, no per-segment identity.
 fn rewrite_on_disk_as_v3(store: &HandoffSegmentStore, digest: &str) {
     let path = store.manifest_path(digest);

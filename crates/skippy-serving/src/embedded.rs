@@ -641,6 +641,14 @@ fn openai_backend_router_with_lifecycle_observer(
 }
 
 pub fn start_binary_stage(options: BinaryStageOptions) -> EmbeddedServerHandle {
+    start_binary_stage_with_sessions(options, None)
+}
+
+/// Require an admitted attempt on every compute frame when a registry is supplied.
+pub fn start_binary_stage_with_sessions(
+    options: BinaryStageOptions,
+    sessions: Option<Arc<dyn crate::stage_session::StageSessions>>,
+) -> EmbeddedServerHandle {
     let bind_addr = options.bind_addr;
     let status = Arc::new(Mutex::new(ServerHandleState {
         name: "binary-stage",
@@ -663,6 +671,7 @@ pub fn start_binary_stage(options: BinaryStageOptions) -> EmbeddedServerHandle {
         let result = runtime.block_on(
             crate::binary_transport::serve_binary_stage_with_shutdown_and_boundary_observer(
                 options,
+                sessions,
                 async move {
                     let _ = shutdown_rx.await;
                 },

@@ -96,9 +96,9 @@ pub struct RealizedStageProfile {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct RealizedStageStateEffect {
     pub identity: String,
-    pub kind: skippy_ffi::StagePlanStateKind,
-    pub access: skippy_ffi::StagePlanStateAccess,
-    pub residency: skippy_ffi::StagePlanStateResidency,
+    pub kind: skippy_runtime::StageStateKind,
+    pub access: skippy_runtime::StageStateAccess,
+    pub residency: skippy_runtime::StageStateResidency,
     pub layer: i32,
     pub write_ordinal: i64,
 }
@@ -200,7 +200,7 @@ fn kv_graph_state<'a>(
     profiles: impl IntoIterator<Item = &'a [RealizedStageStateEffect]>,
 ) -> &'static str {
     fn profile_state(effects: &[RealizedStageStateEffect]) -> &'static str {
-        use skippy_ffi::StagePlanStateKind as Kind;
+        use skippy_runtime::StageStateKind as Kind;
         let mut kv = false;
         let mut recurrent = false;
         let mut derived = false;
@@ -417,7 +417,7 @@ impl std::error::Error for StagePlanAdmissionError {}
 
 /// Open a package-v2 manifest and realize an exact native plan for every
 /// requested stage. The native plan objects remain alive until the complete
-/// chain passes `skippy_stage_plan_validate_chain_v1`.
+/// chain passes `plan_gguf_stages(..., validate_chain = true)`.
 pub fn realize_native_stage_chain(
     package_dir: &Path,
     ranges: &[(u32, u32)],

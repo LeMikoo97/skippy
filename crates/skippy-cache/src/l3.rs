@@ -67,8 +67,8 @@ pub const MANIFEST_VERSION: u32 = 4;
 /// written at this version.
 pub const LEGACY_MANIFEST_VERSION: u32 = 2;
 
-/// The payload-level-codec manifest format (#1750): codec identity is carried
-/// once on the payload and every segment is implicitly that codec. Read for
+/// The payload-level-codec manifest format: codec identity is carried once on
+/// the payload and every segment is implicitly that codec. Read for
 /// compatibility, never written. New manifests stamp identity per segment.
 pub const LEGACY_PAYLOAD_CODEC_MANIFEST_VERSION: u32 = 3;
 
@@ -2208,7 +2208,7 @@ fn decode_manifest(payload_digest: &str, bytes: &[u8]) -> Result<HandoffManifest
             require_v4_segment_identities(&manifest)?;
         }
         LEGACY_PAYLOAD_CODEC_MANIFEST_VERSION => {
-            // #1750 format: codec identity is carried once at the payload
+            // Payload-level codec format: codec identity is carried once at the payload
             // level and every segment implicitly is that codec. The payload
             // codec is required there (a stripped one is rejected, same as
             // current), and no per-segment identity exists to normalize —

@@ -115,6 +115,39 @@ The `options` map includes CLI defaults; `null` marks an automatic or omitted
 operator value whose resolved behavior is represented by the stage/frontend or
 selected after loading. `overrides` contains only explicitly supplied settings.
 
+## Serve a Whisper speech model
+
+A whisper.cpp model file (`ggml-*.bin`) is detected by its header and served
+as speech recognition instead of text generation. Select it with a `model`
+Hugging Face reference or a local `model_path`; `speech_device` and
+`speech_lanes` live under `[media]`.
+
+```toml
+version = 1
+
+[model]
+model = "ggerganov/whisper.cpp:ggml-large-v3-turbo-q5_0.bin"
+# or: model_path = "/models/ggml-large-v3-turbo-q5_0.bin"
+
+[media]
+speech_device = "auto"
+speech_lanes = 2
+```
+
+```sh
+skippy serve --settings whisper.toml
+curl -sS http://127.0.0.1:9337/v1/audio/transcriptions \
+  -F model=ggml-large-v3-turbo-q5_0.bin -F file=@recording.wav
+```
+
+The served model ID defaults to the file name; set `model_id` under `[api]`
+to change it. `speech_device` is `auto` (the first GPU when one exists),
+`cpu`, or a ggml backend device name such as `MTL0`. The model serves
+`/v1/audio/transcriptions`, `/v1/audio/translations`, and live transcription
+over `/v1/realtime`, and refuses every other surface. Generation controls
+(`ctx_size`, `n_gpu_layers`, `mmproj`, `gpu_id`) and split stages do not apply;
+`--print-effective-config` reports the workload as `speech-recognition`.
+
 ## Serve ONNX models
 
 Use the same model source and settings precedence as other local models.
@@ -559,6 +592,8 @@ Use the model's advertised values when it has additional effort levels.
 | `--image-max-tokens` | `image_max_tokens` | Maximum image token budget |
 | `--media-batch-max-tokens` | `media_batch_max_tokens` | Maximum media processing batch token count |
 | `--mmproj` | `mmproj` | See `skippy serve --help` for values and defaults. |
+| `--speech-device` | `speech_device` | ggml backend device for a Whisper speech model: `auto`, `cpu`, or a backend name such as `MTL0`. Defaults to `auto`. |
+| `--speech-lanes` | `speech_lanes` | Maximum concurrent transcriptions for a Whisper speech model. Defaults to 2. |
 
 ### [api]
 

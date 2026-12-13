@@ -6,20 +6,24 @@ description: Reference for Skippy model discovery, inference, streaming, and HTT
 # HTTP API
 
 The examples use Skippy's default local listener at `http://127.0.0.1:9337`.
-See the [ONNX model guide](/running-models/onnx/) for commands that start the
-models used below.
+Use the [LLM serving guide](/running-models/#choose-a-model-source) for text
+generation, the [native Whisper example](/embedding/#embed-native-whisper) to
+mount a speech backend, and the [ONNX model guide](/running-models/onnx/) for
+task model serving.
 
 ## Discover served models
 
-`GET /skippy/v1/models` returns models available on the listener, including
-ONNX and Whisper. In managed serving, a model appears when ready and drops out
-when draining starts. Use a returned `id` as the `model` in an inference request.
+`GET /skippy/v1/models` returns the LLMs, native Whisper models, and
+ONNX models available on the listener. In managed serving, a model appears
+when ready and drops out when draining starts. Use a returned `id` as the
+`model` in an inference request.
 
 ```console
 curl -fsS http://127.0.0.1:9337/skippy/v1/models
 ```
 
-Example `200 OK` response from a listener serving a chat model and two task models.
+Example `200 OK` response from an embedded listener serving an LLM, native
+Whisper, and an ONNX embedding model.
 
 ```json
 {
@@ -30,6 +34,13 @@ Example `200 OK` response from a listener serving a chat model and two task mode
       "object": "model",
       "created": 1796446800,
       "owned_by": "skippy-runtime"
+    },
+    {
+      "id": "whisper-native",
+      "object": "model",
+      "created": 1796446800,
+      "owned_by": "skippy-runtime",
+      "task": "transcription"
     },
     {
       "id": "minilm",
@@ -43,20 +54,6 @@ Example `200 OK` response from a listener serving a chat model and two task mode
         "operations": ["embedding"],
         "input_modalities": ["text"],
         "output_modalities": ["embedding"]
-      }
-    },
-    {
-      "id": "whisper",
-      "object": "model",
-      "created": 1796446800,
-      "owned_by": "skippy-onnx",
-      "task": "transcription",
-      "metadata": {
-        "workload_class": "transcription",
-        "artifact_format": "onnx",
-        "operations": ["transcription"],
-        "input_modalities": ["audio"],
-        "output_modalities": ["text"]
       }
     }
   ]
@@ -78,9 +75,21 @@ ONNX models report `artifact_format: "onnx"` and these task facts:
 | `text_embedding` | `embedding` | `embedding` | text → embedding |
 | `image_classification` | `image_classification` | `image_classification` | image → labels |
 
-For `text_embedding` and `transcription`, see [Embed text](#embed-text) and
-[Transcribe audio](#transcribe-audio). The [document and image table](#documents-and-images)
+For `transcription` and `text_embedding`, see [Transcribe audio](#transcribe-audio)
+and [Embed text](#embed-text). The [document and image table](#documents-and-images)
 maps the other task names to their endpoints.
+
+To retrieve one model by id, call `GET /v1/models/{id}`:
+
+```console
+curl -fsS http://127.0.0.1:9337/v1/models/chat
+```
+
+A `200 OK` returns the single model object (`"object": "model"`). An unknown id
+returns `404` with the standard error envelope and `"code": "model_not_found"`.
+The path matches ids that contain `/`, so `org/repo:Q4_K_M` is retrievable as
+`GET /v1/models/org/repo:Q4_K_M`. Task models (embeddings, transcription) stay
+hidden behind the `/skippy/v1/models` listing exactly as before.
 
 ## Health and readiness
 
@@ -125,6 +134,39 @@ Chat text is in `choices[0].message.content`. Text completion output is in
 `choices[0].text`. Streaming chat chunks carry changes in `choices[0].delta`.
 Use `curl -N` to print SSE as events arrive. Set
 `stream_options.include_usage` to receive usage in a final chunk.
+
+### Multiple choices and prompt arrays
+
+Set `n` to request several choices for one Chat Completions request, or send an
+array of prompts to Completions. Skippy answers each choice sequentially on the
+same stream or response object.
+
+```console
+curl -fsS http://127.0.0.1:9337/v1/chat/completions \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"chat","messages":[{"role":"user","content":"Reply with OK."}],"n":2}'
+```
+
+The response carries two indexed `choices`. Usage reports `prompt_tokens`
+once and sums `completion_tokens` over the choices. On a streamed request,
+the role chunk repeats once per choice before its deltas, every chunk keeps
+its choice `index`, and one aggregated usage chunk closes the stream when
+`stream_options.include_usage` is set. `n` accepts 1 through 128. Completions
+assigns array choices prompt-major: for a two-prompt array with `n: 2`, the
+indexes are 0, 1 (first prompt) and 2, 3 (second prompt).
+
+### Streaming shape details
+
+Chat SSE matches the OpenAI stream shape. Every chunk carries the same `id`
+and `created` across the whole stream, each choice carries a `logprobs` field
+(null unless logprobs were requested), and `service_tier` is always
+`"default"`. With `stream_options.include_usage`, every chunk carries
+`"usage": null` and the final chunk carries the usage totals; without it the
+`usage` key is absent. The finish chunk arrives before the usage chunk, and
+the stream ends with `data: [DONE]`. Responses SSE has no `[DONE]` sentinel,
+matching OpenAI. Chat chunk payloads are padded to a 256-byte obfuscation
+profile by default; `stream_options.include_obfuscation: false` disables the
+padding. `stream_options` rejects unknown members and requires `stream: true`.
 
 ### Responses and compaction
 
@@ -185,42 +227,19 @@ curl -fsS http://127.0.0.1:9337/v1/rerank \
 The response has `id`, `results`, and `usage`. Each result has the original
 zero-based `index` and a `relevance_score`, with highest-scoring results first.
 
-## Embed text
-
-`POST /v1/embeddings` takes a string or an array of strings for a
-`text_embedding` model. Each response entry contains an `index` matching its
-input position and an `embedding` vector.
-This example uses `jq` to display the vector length.
-
-```console
-curl -fsS http://127.0.0.1:9337/v1/embeddings \
-  -H 'Content-Type: application/json' \
-  -d '{"model":"minilm","input":"A short sentence."}' |
-  jq '{model, data: [.data[] | {index, dimensions: (.embedding | length)}]}'
-```
-
-Example response after projection.
-
-```json
-{
-  "model": "minilm",
-  "data": [{ "index": 0, "dimensions": 384 }]
-}
-```
-
 ## Audio
 
 ### Transcribe audio
 
 `POST /v1/audio/transcriptions` accepts a multipart `model` and `file` for a
 `transcription` model. Optional fields include `language`, `prompt`,
-`temperature`, and `response_format`, depending on the backend. ONNX Whisper
-accepts WAV and returns `json` (default) or `text`. Native speech recognition
-can also return timed formats.
+`temperature`, and `response_format`, depending on the backend. Native Whisper
+supports timed formats. ONNX Whisper accepts WAV and returns `json` (default)
+or `text`. Use the ID of the speech model on your listener.
 
 ```console
 curl -fsS http://127.0.0.1:9337/v1/audio/transcriptions \
-  -F model=whisper -F language=en -F file=@recording.wav
+  -F model=whisper-native -F language=en -F file=@recording.wav
 ```
 
 Example `200 OK` response.
@@ -271,6 +290,117 @@ After `session.updated`, send `input_audio_buffer.append` frames with base64
 little-endian mono PCM16 in `audio`. End the turn with
 `{"type":"input_audio_buffer.commit"}`. Read incremental `delta` events and the
 final `transcript` from `conversation.item.input_audio_transcription.completed`.
+
+## Embed text
+
+`POST /v1/embeddings` takes a string or an array of strings for a
+`text_embedding` model. Each response entry contains an `index` matching its
+input position and an `embedding` vector.
+This example uses `jq` to display the vector length.
+
+```console
+curl -fsS http://127.0.0.1:9337/v1/embeddings \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"minilm","input":"A short sentence."}' |
+  jq '{model, data: [.data[] | {index, dimensions: (.embedding | length)}]}'
+```
+
+Example response after projection.
+
+```json
+{
+  "model": "minilm",
+  "data": [{ "index": 0, "dimensions": 384 }]
+}
+```
+
+### Accepted input
+
+`input` takes any of the four OpenAI shapes:
+
+| Shape | Example | Inputs |
+| --- | --- | --- |
+| string | `"a sentence"` | 1 |
+| array of strings | `["first", "second"]` | one per string |
+| array of integers | `[101, 2023, 2001]` | 1, already tokenized |
+| array of token arrays | `[[101, 2023], [2001]]` | one per array |
+
+Token input is embedded exactly as given: Skippy does not add or remove special
+tokens, so the caller controls the boundaries. Every input must contain at least
+one token, and every token id must be inside the model vocabulary.
+
+### Limits and refusals
+
+Skippy enforces the OpenAI request bounds and reports each as a `400` that names
+the member to fix, in the same shape as OpenAI:
+
+| Bound | Limit |
+| --- | --- |
+| Inputs per request | 2048 |
+| Tokens summed over all inputs | 300,000 |
+| Tokens in one input | 8,192, or the stage's decode batch when that is smaller (reported in the error) |
+
+A refusal reads `Invalid 'input[1]': ...` and sets `param` to `input[1]`, so an
+SDK can point at the member. A request over the summed token cap carries
+`code: "max_tokens_per_request"`. `encoding_format` accepts `float` (default)
+and `base64`.
+
+An embedding stage reserves decode batch room for a full documented input, so a
+single input up to `min(ctx_size, 8192)` tokens is admitted without any batch
+configuration. A larger `n_batch` raises that reservation, but the per-input
+limit still stops at OpenAI's documented 8192 tokens, and a smaller `ctx_size`
+bounds it. An input longer than the limit is refused rather than silently
+truncated.
+
+### Dimensions
+
+`dimensions` asks for a shorter vector. OpenAI returns one only for a model
+trained with Matryoshka Representation Learning (MRL), so Skippy requires the
+model to declare that training before it shortens anything. A declaring model
+returns the leading `dimensions` components, renormalized to unit length.
+
+```console
+curl -fsS http://127.0.0.1:9337/v1/embeddings \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"nomic-embed","input":"A short sentence.","dimensions":256}' |
+  jq '.data[0].embedding | length'
+```
+
+Illustrative output: `256`.
+
+| Request | Result |
+| --- | --- |
+| `dimensions` equals the model width | The native vector, unchanged |
+| `dimensions` below the width, model declares MRL | Truncated and renormalized vector |
+| `dimensions` below the width, model does not declare MRL | `400`, `param: "dimensions"` |
+| `dimensions` above the width, or `0` | `400`, `param: "dimensions"` |
+
+A model declares MRL in its GGUF metadata as `skippy.embedding.mrl = true`, or
+an operator sets `SKIPPY_EMBEDDING_MRL=1` for the process. Without a
+declaration, shortening is refused rather than approximated, because truncating
+a vector that was not trained for it changes similarity rankings. The ONNX
+adapter does not declare MRL and keeps its graph width.
+
+`GET /v1/models` reports the native width in `metadata.embedding_dimensions` and
+sets `metadata.supports_embedding_dimensions` for a model that may be
+shortened, so a client can discover the capability without a probe request.
+
+### Batched decoding
+
+Skippy tokenizes the whole request first, then decodes several inputs in one
+native decode. A pack holds at most `256 / lanes` inputs (256 for a single lane)
+and at most 2,048 tokens. The token bound is a throughput choice, not a capacity
+limit: an input longer than 2,048 tokens decodes alone, and `usage.prompt_tokens`
+always reports the request's exact token count.
+
+Packing does not change any vector. Each input of a pack decodes under its own
+sequence id starting at position zero, and pooling runs per sequence, so a
+packed input returns the same vector as the same input sent alone.
+
+An embedding stage therefore runs a unified KV cache: one attention pool holds
+the sequence ids a pack needs, and a configuration that forces a split cache is
+refused at load. The pool is sized by `ctx_size`, not by the number of inputs, so
+batching does not multiply KV memory.
 
 ## Documents and images
 
@@ -379,3 +509,28 @@ Inference errors use the selected API's JSON error envelope. For a streaming
 request, also handle the protocol's error or failure event after the response
 has started. The local `skippy manage` commands use a separate Unix socket
 for loading, draining, and unloading models.
+
+### Validation errors
+
+Field validation follows the OpenAI envelopes. Common rejections:
+
+| Trigger | Status | `code` | `param` |
+| --- | --- | --- | --- |
+| Missing or blank `model` | `400` | (absent) | (absent) |
+| Missing `messages` | `400` | `missing_required_parameter` | `messages` |
+| Empty `messages` array | `400` | `empty_array` | `messages` |
+| `temperature` outside 0–2 | `400` | `decimal_above_max_value` / `decimal_below_min_value` | `temperature` |
+| `top_p` outside 0–1 | `400` | `decimal_above_max_value` / `decimal_below_min_value` | `top_p` |
+| `presence_penalty` / `frequency_penalty` outside -2–2 | `400` | `decimal_above_max_value` / `decimal_below_min_value` | the field |
+| `stream_options` without `stream: true` | `400` | (absent) | `stream_options` |
+| Unknown `stream_options` member | `400` | `unknown_parameter` | `stream_options.<member>` |
+| `metadata` with explicit `store: false` | `400` | (absent) | `metadata` |
+| `n` above 128 | `400` | (absent) | `n` |
+| Malformed JSON body | `400` | (absent) | (absent) |
+| Unknown model id | `404` | `model_not_found` | (absent) |
+
+Requests carrying `metadata` must leave `store` absent (or `true`); Skippy has
+no completion store, so an explicit `store: false` with `metadata` is rejected
+the same way OpenAI rejects it. Unknown top-level fields (for example
+`top_k`, `min_p`, `grammar`, `thinking`) are accepted as Skippy extensions and
+forwarded to the runtime.

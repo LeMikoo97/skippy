@@ -330,7 +330,10 @@ pub(super) fn bound_request(
 
 /// Commits the fixture's turn as a receipt bound to [`client`], and
 /// returns it with a challenge of `layers` that carries the client's proof.
+/// The receipt names the runtime the turn ran on, which a dynamic build reads
+/// from the loaded native runtime.
 pub(super) fn bound_turn(stage0: &StageReceipts, id: &str, layers: &[u32]) -> (Receipt, Challenge) {
+    skippy_runtime::test_support::require_native_runtime();
     let client = client();
     let receipt = stage0
         .finish_turn(
@@ -538,6 +541,7 @@ fn a_commit_of_another_turn_gets_no_receipt() {
 
 #[test]
 fn a_bound_receipt_is_signed_and_names_the_client() {
+    skippy_runtime::test_support::require_native_runtime();
     let Chain { stage0, .. } = chain();
     let client = client();
     let receipt = stage0
@@ -1008,6 +1012,8 @@ fn dropping_the_stage_drops_its_receipts() {
     assert!(recorder.upgrade().is_none(), "the recorder state is gone");
     // the model may still report, into nothing
     sink.memory(&ReceiptMemoryEvent {
+        abi_version: 1,
+        struct_size: std::mem::size_of::<ReceiptMemoryEvent>() as u32,
         op: 0,
         seq: -1,
         seq_dst: -1,

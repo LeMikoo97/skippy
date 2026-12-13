@@ -7,8 +7,8 @@
 //!
 //! Three translation units are generated, one per ABI owner:
 //!
-//! - `skippy.rs` from the patched llama.cpp checkout's public `skippy.h`
-//!   umbrella (Skippy's own versioned native-runtime C ABI).
+//! - `skippy.rs` from `bindgen/wrapper/skippy_abi.h` (Skippy's patched
+//!   `llama-{stage,state,stage-plan,receipt}.h` + `common/stage-chat.h` C ABI).
 //! - `llama.rs` from the pinned upstream `llama.h` surface Skippy consumes
 //!   directly (log hooks, quantization, vocabulary probes, embeddings,
 //!   metadata reads, graph-reuse counters).
@@ -43,16 +43,6 @@ struct EnumRenamer;
 /// Explicit `(enum name, C variant) -> Rust variant` overrides for spellings
 /// that are not derivable mechanically. Keep this table small and reviewable.
 const VARIANT_RENAMES: &[(&str, &str, &str)] = &[
-    (
-        "skippy_backend_device_type",
-        "SKIPPY_BACKEND_DEVICE_TYPE_IGPU",
-        "IGpu",
-    ),
-    (
-        "skippy_activation_dtype",
-        "SKIPPY_ACTIVATION_DTYPE_BF16",
-        "Bf16",
-    ),
     (
         "ggml_backend_dev_type",
         "GGML_BACKEND_DEVICE_TYPE_IGPU",
@@ -200,13 +190,53 @@ impl BindingGenerator {
             &[
                 self.llama_root.join("include"),
                 self.llama_root.join("ggml/include"),
+                self.llama_root.join("common"),
             ],
             |builder| {
                 builder
-                    .allowlist_function("skippy_.*")
-                    .allowlist_type("skippy_.*")
-                    .allowlist_var("SKIPPY_.*")
-                    .allowlist_var("skippy_ffi_bridge_.*")
+                    .blocklist_type("llama_sampler")
+                    .blocklist_type("^llama_sampler_(i|data|context_t)$")
+                    .blocklist_type("^llama_token_data(_array)?$")
+                    .blocklist_type("^(ggml_context|ggml_cgraph)$")
+                    .raw_line("pub enum llama_sampler {}")
+                    .allowlist_function(
+                        "^(llama_skippy_abi_.*|llama_stage_.*|\
+                         llama_model_load_from_(file|parts)_stage|\
+                         llama_init_from_model_stage|\
+                         llama_context_get_(input|output)_activation_boundary|\
+                         llama_decode_stage|llama_context_activation_.*|\
+                         llama_model_n_pos_per_embd|\
+                         llama_context_set_external_mtp_capture|\
+                         llama_context_take_external_mtp_embeddings|\
+                         llama_context_set_mtp_context|llama_context_mtp_context|\
+                         llama_context_memory_cache_capabilities|\
+                         llama_context_checkpoint_parts|llama_kv_pool_cells|\
+                         llama_memory_used_attention_cells|llama_context_kv_unified|\
+                         llama_memory_has_attention|llama_memory_has_recurrent|\
+                         llama_attention_.*|llama_recurrent_.*|\
+                         llama_context_resident_cell_capacity|\
+                         llama_context_pinned_host_buft|llama_kv_page_.*|\
+                         llama_memory_needs_verify_checkpoint|\
+                         llama_verify_window_inplace_capacity|\
+                         llama_context_apply_kv_memory_config|\
+                         llama_receipt_.*|llama_chat_json_.*)$",
+                    )
+                    .allowlist_type(
+                        "^(llama_skippy_abi_version|llama_stage_.*|\
+                         llama_activation_.*|llama_state_status|\
+                         llama_memory_cache_capability|llama_checkpoint_part|\
+                         llama_kv_page_.*|llama_cachegen_.*|llama_kv_memory_config|\
+                         llama_receipt_.*|llama_chat_json_status|\
+                         llama_chat_templates_handle|llama_model|llama_context|\
+                         llama_batch|llama_model_params|llama_context_params|\
+                         llama_token|llama_pos|llama_seq_id|ggml_type|\
+                         ggml_backend_buffer_type_t|ggml_backend_dev_t)$",
+                    )
+                    .allowlist_var(
+                        "^(LLAMA_SKIPPY_ABI_.*|LLAMA_TRISTATE_.*|LLAMA_STAGE_.*|\
+                         LLAMA_GLM_DSA_POLICY_.*|LLAMA_ACTIVATION_.*|\
+                         LLAMA_CACHEGEN_.*|LLAMA_RECEIPT_.*|llama_ffi_bridge_.*)$",
+                    )
             },
         )?;
         let llama = self.generate_one(
@@ -236,12 +266,22 @@ impl BindingGenerator {
                          llama_model_meta_val_str|llama_log_set|ggml_log_set|\
                          llama_model_default_params|llama_context_default_params|\
                          llama_model_load_from_file|llama_model_free|llama_init_from_model|\
-                         llama_free|llama_decode|llama_get_model|llama_get_memory|\
+                         llama_free|llama_decode|\
+                         llama_get_model|llama_get_memory|\
+                         llama_synchronize|llama_memory_clear|llama_n_seq_max|llama_n_rs_seq|\
+                         llama_model_n_layer_nextn|llama_model_n_embd_inp|\
+                         llama_model_n_embd_out|llama_set_embeddings_nextn|\
+                         llama_get_embeddings_nextn|llama_get_embeddings_nextn_ith|\
+                         llama_set_embeddings_layer_inp|llama_get_embeddings_layer_inp|\
+                         llama_layer_inp_published|\
+                         llama_model_target_layer_ids|llama_model_target_layer_ids_n|\
+                         llama_model_dflash_selector_top_k|\
                          llama_memory_seq_rm|llama_get_logits_ith|llama_n_ctx|llama_n_batch|\
                          llama_n_ubatch|llama_model_n_embd|llama_model_n_layer|\
                          llama_model_rope_type|llama_set_causal_attn|\
-                         llama_adapter_lora_init|llama_adapter_lora_free|\
-                         llama_set_adapters_lora|\
+                         llama_set_runtime_event_callback|llama_clear_runtime_event_callback|\
+                         llama_emit_runtime_event_v1|llama_adapter_lora_init|\
+                         llama_adapter_lora_free|llama_set_adapters_lora|\
                          ggml_backend_dev_by_name)$",
                     )
                     .allowlist_type(
@@ -252,10 +292,22 @@ impl BindingGenerator {
                          llama_logit_bias|llama_vocab|llama_model|llama_context|ggml_type|\
                          ggml_log_callback|ggml_backend_dev_t|ggml_backend_device|\
                          llama_batch|llama_model_params|llama_context_params|\
+                         llama_skippy_abi_version|llama_stage_graph_config|\
+                         llama_kv_memory_config|\
+                         llama_activation_part_desc|llama_activation_boundary_desc|\
+                         llama_activation_frame_desc|llama_state_status|\
+                         llama_kv_page_codec|llama_kv_page_flag|llama_kv_page_component_role|\
+                         llama_kv_page_component_desc|llama_kv_page_desc|llama_kv_page_chunk|\
+                         llama_cachegen_record_kind|llama_cachegen_record_v1|\
                          llama_progress_callback|ggml_sched_eval_callback|\
                          ggml_abort_callback)$",
                     )
-                    .allowlist_var("^LLAMA_FTYPE_.*")
+                    .allowlist_var(
+                        "^LLAMA_FTYPE_.*|^LLAMA_ACTIVATION_.*|^LLAMA_CACHEGEN_.*|\
+                         ^LLAMA_SKIPPY_ABI_.*|^LLAMA_TRISTATE_.*|\
+                         ^LLAMA_STAGE_GRAPH_CONFIG_.*|^LLAMA_GLM_DSA_POLICY_.*|\
+                         ^LLAMA_RUNTIME_EVENT_.*",
+                    )
             },
         )?;
         let mtmd = self.generate_one(
@@ -267,6 +319,10 @@ impl BindingGenerator {
             ],
             |builder| {
                 builder
+                    .blocklist_type("^(ggml_log_level|ggml_log_callback)$")
+                    .raw_line(
+                        "pub use crate::bindings::llama::{ggml_log_callback, ggml_log_level};",
+                    )
                     .allowlist_function("mtmd_.*")
                     .allowlist_type("mtmd_.*")
                     .allowlist_var("MTMD_.*")
@@ -307,7 +363,7 @@ impl BindingGenerator {
             // the plain integer type the surrounding typedefs (e.g.
             // `skippy_runtime_event_category = u32`) expect. Parenthesized
             // alternation does not match here; keep the flat `|`-form.
-            .rustified_enum("llama_.*|ggml_.*|mtmd_.*|skippy_.*")
+            .rustified_enum("llama_.*|ggml_.*|mtmd_.*")
             // Deterministic, reviewable output: no target-specific layout
             // tests in committed files (cross-platform consumers compile the
             // same bindings), no bitfield or layout-trick noise.

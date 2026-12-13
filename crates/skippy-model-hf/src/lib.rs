@@ -145,6 +145,17 @@ impl HfModelRepository {
                     );
                 }
             }
+            ModelFormat::SpeechGgml => {
+                for file in &artifact.files {
+                    anyhow::ensure!(
+                        Path::new(&file.path)
+                            .extension()
+                            .is_some_and(|ext| ext == "bin"),
+                        "expected a BIN artifact file: {}. whisper.cpp speech model files use the .bin extension",
+                        file.path
+                    );
+                }
+            }
             ModelFormat::Onnx => {
                 let complete = OnnxBundle::resolve(&artifact.files, Some(&artifact.primary_file));
                 anyhow::ensure!(

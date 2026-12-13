@@ -5,6 +5,7 @@ export default {
   "pipeline-parallelism": "Pipeline Parallelism",
   "kv-caching": "KV Caching",
   "http-api": "HTTP API",
+  embedding: "Embedding Skippy",
   cli: "CLI Reference",
   configuration: "Configuration Reference",
   contributing: "Contributing",

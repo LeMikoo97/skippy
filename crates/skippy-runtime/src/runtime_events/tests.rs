@@ -15,9 +15,9 @@ use skippy_ffi::{
 };
 
 use super::{
-    ModelOpenEventQueue, OperationId, RuntimeEvent, RuntimeEventCategory, RuntimeEventEmitterKind,
-    RuntimeEventFailureCode, RuntimeEventKind, RuntimeEventProgressUnit, Status,
-    collect_model_open_events, run_model_open,
+    LocalRuntimeEventReporterV1, ModelOpenEventQueue, OperationId, RuntimeEvent,
+    RuntimeEventCategory, RuntimeEventEmitterKind, RuntimeEventFailureCode, RuntimeEventKind,
+    RuntimeEventProgressUnit, Status, collect_model_open_events, run_staged_model_open,
 };
 
 const TEST_OPERATION_ID: OperationId = OperationId(1);
@@ -71,57 +71,19 @@ fn make_raw_runtime_event(
     }
 }
 
-fn collect_runtime_events_for_test<OpenFn>(
-    open_fn: OpenFn,
-) -> (
-    *mut skippy_ffi::Model,
-    Status,
-    *mut skippy_ffi::Error,
-    Vec<RuntimeEvent>,
-)
+fn collect_runtime_events_for_test<OpenFn>(open_fn: OpenFn) -> (usize, Status, Vec<RuntimeEvent>)
 where
-    OpenFn: FnOnce(
-        *const skippy_ffi::SkippyRuntimeEventReporterV1,
-        *mut *mut skippy_ffi::Model,
-        *mut *mut skippy_ffi::Error,
-    ) -> Status,
+    OpenFn: FnOnce(*const LocalRuntimeEventReporterV1) -> (usize, Status),
 {
     let queue = ModelOpenEventQueue::new(TEST_OPERATION_ID);
-    let (raw, status, error) = collect_model_open_events(&queue, open_fn);
-    (raw, status, error, drain_events(&queue))
+    let (handle, status) = collect_model_open_events(&queue, open_fn);
+    (handle, status, drain_events(&queue))
 }
 
 fn drain_events(queue: &ModelOpenEventQueue) -> Vec<RuntimeEvent> {
     let mut records = Vec::new();
     queue.drain(&mut records, usize::MAX);
     records.iter().map(|record| record.to_event()).collect()
-}
-
-fn legacy_open_counting(
-    calls: &Arc<AtomicUsize>,
-) -> impl FnOnce(*mut *mut skippy_ffi::Model, *mut *mut skippy_ffi::Error) -> Status {
-    let calls = Arc::clone(calls);
-    move |out_model, _out_error| {
-        calls.fetch_add(1, Ordering::SeqCst);
-        unsafe {
-            *out_model = ptr::NonNull::<skippy_ffi::Model>::dangling().as_ptr();
-        }
-        Status::Ok
-    }
-}
-
-fn events_open_counting(
-    calls: &Arc<AtomicUsize>,
-) -> impl FnOnce(
-    *const skippy_ffi::SkippyRuntimeEventReporterV1,
-    *mut *mut skippy_ffi::Model,
-    *mut *mut skippy_ffi::Error,
-) -> Status {
-    let calls = Arc::clone(calls);
-    move |_reporter, _out_model, _out_error| {
-        calls.fetch_add(1, Ordering::SeqCst);
-        Status::Ok
-    }
 }
 
 #[test]
@@ -231,81 +193,69 @@ pub(crate) fn assert_model_open_events_success() {
     let backend_detail = b"Metal-0".to_vec();
     let progress_detail = b"progress".to_vec();
     let finished_detail = b"finished".to_vec();
-    let (raw, status, error, events) =
-        collect_runtime_events_for_test(|reporter, out_model, _out_error| {
-            let callback = unsafe { (*reporter).callback.expect("callback") };
-            unsafe {
-                callback(ptr::null(), (*reporter).user_data);
-            }
+    let (handle, status, events) = collect_runtime_events_for_test(|reporter| {
+        let callback = unsafe { (*reporter).callback.expect("callback") };
+        unsafe {
+            callback(ptr::null(), (*reporter).user_data);
+        }
 
-            let mut too_small = make_raw_runtime_event(
-                RUNTIME_EVENT_KIND_MODEL_OPEN_STARTED,
-                0,
-                Status::Ok,
-                b"ignored",
-            );
-            // Must be short of the BASE (pre-extension) layout to be
-            // genuinely rejected: a struct_size that covers the base 19
-            // fields but not the appended numeric_summary_* extension is
-            // now a valid short-prefix event (see
-            // runtime_event_from_raw_ptr_omits_extension_fields_for_a_short_prefix_struct_size),
-            // not a malformed one.
-            too_small.struct_size =
-                std::mem::offset_of!(RawRuntimeEvent, numeric_summary_0) as u32 - 1;
-            unsafe {
-                callback(&too_small, (*reporter).user_data);
-            }
+        let mut too_small = make_raw_runtime_event(
+            RUNTIME_EVENT_KIND_MODEL_OPEN_STARTED,
+            0,
+            Status::Ok,
+            b"ignored",
+        );
+        too_small.struct_size = std::mem::offset_of!(RawRuntimeEvent, numeric_summary_0) as u32 - 1;
+        unsafe {
+            callback(&too_small, (*reporter).user_data);
+        }
 
-            let started = make_raw_runtime_event(
-                RUNTIME_EVENT_KIND_MODEL_OPEN_STARTED,
-                1,
-                Status::Ok,
-                &started_detail,
-            );
-            unsafe {
-                callback(&started, (*reporter).user_data);
-            }
-            started_detail.fill(b'x');
+        let started = make_raw_runtime_event(
+            RUNTIME_EVENT_KIND_MODEL_OPEN_STARTED,
+            1,
+            Status::Ok,
+            &started_detail,
+        );
+        unsafe {
+            callback(&started, (*reporter).user_data);
+        }
+        started_detail.fill(b'x');
 
-            let backend_selected = make_raw_runtime_event(
-                RUNTIME_EVENT_KIND_BACKEND_DEVICE_SELECTED,
-                2,
-                Status::Ok,
-                &backend_detail,
-            );
-            unsafe {
-                callback(&backend_selected, (*reporter).user_data);
-            }
+        let backend_selected = make_raw_runtime_event(
+            RUNTIME_EVENT_KIND_BACKEND_DEVICE_SELECTED,
+            2,
+            Status::Ok,
+            &backend_detail,
+        );
+        unsafe {
+            callback(&backend_selected, (*reporter).user_data);
+        }
 
-            let progress = make_raw_runtime_event(
-                RUNTIME_EVENT_KIND_MODEL_OPEN_PROGRESS,
-                3,
-                Status::Ok,
-                &progress_detail,
-            );
-            unsafe {
-                callback(&progress, (*reporter).user_data);
-            }
+        let progress = make_raw_runtime_event(
+            RUNTIME_EVENT_KIND_MODEL_OPEN_PROGRESS,
+            3,
+            Status::Ok,
+            &progress_detail,
+        );
+        unsafe {
+            callback(&progress, (*reporter).user_data);
+        }
 
-            let finished = make_raw_runtime_event(
-                RUNTIME_EVENT_KIND_MODEL_OPEN_FINISHED,
-                4,
-                Status::Ok,
-                &finished_detail,
-            );
-            unsafe {
-                callback(&finished, (*reporter).user_data);
-            }
+        let finished = make_raw_runtime_event(
+            RUNTIME_EVENT_KIND_MODEL_OPEN_FINISHED,
+            4,
+            Status::Ok,
+            &finished_detail,
+        );
+        unsafe {
+            callback(&finished, (*reporter).user_data);
+        }
 
-            unsafe {
-                *out_model = ptr::NonNull::<skippy_ffi::Model>::dangling().as_ptr();
-            }
-            Status::Ok
-        });
+        (42, Status::Ok)
+    });
 
     assert_eq!(status, Status::Ok);
-    assert!(error.is_null());
-    assert_eq!(raw, ptr::NonNull::<skippy_ffi::Model>::dangling().as_ptr());
+    assert_eq!(handle, 42);
     assert_eq!(events.len(), 4);
     assert_eq!(
         events
@@ -339,41 +289,39 @@ pub(crate) fn assert_model_open_events_success() {
 
 pub(crate) fn assert_model_open_events_handled_failure() {
     let failure_detail = b"failed to load llama model from GGUF parts".to_vec();
-    let (_raw, status, error, events) =
-        collect_runtime_events_for_test(|reporter, _out_model, _out_error| {
-            let callback = unsafe { (*reporter).callback.expect("callback") };
-            let started = make_raw_runtime_event(
-                RUNTIME_EVENT_KIND_MODEL_OPEN_STARTED,
-                1,
-                Status::Ok,
-                b"started",
-            );
-            unsafe {
-                callback(&started, (*reporter).user_data);
-            }
-            let progress = make_raw_runtime_event(
-                RUNTIME_EVENT_KIND_MODEL_OPEN_PROGRESS,
-                2,
-                Status::Ok,
-                b"progress",
-            );
-            unsafe {
-                callback(&progress, (*reporter).user_data);
-            }
-            let failure = make_raw_runtime_event(
-                RUNTIME_EVENT_KIND_MODEL_OPEN_FAILED_HANDLED,
-                3,
-                Status::ModelError,
-                &failure_detail,
-            );
-            unsafe {
-                callback(&failure, (*reporter).user_data);
-            }
-            Status::ModelError
-        });
+    let (_handle, status, events) = collect_runtime_events_for_test(|reporter| {
+        let callback = unsafe { (*reporter).callback.expect("callback") };
+        let started = make_raw_runtime_event(
+            RUNTIME_EVENT_KIND_MODEL_OPEN_STARTED,
+            1,
+            Status::Ok,
+            b"started",
+        );
+        unsafe {
+            callback(&started, (*reporter).user_data);
+        }
+        let progress = make_raw_runtime_event(
+            RUNTIME_EVENT_KIND_MODEL_OPEN_PROGRESS,
+            2,
+            Status::Ok,
+            b"progress",
+        );
+        unsafe {
+            callback(&progress, (*reporter).user_data);
+        }
+        let failure = make_raw_runtime_event(
+            RUNTIME_EVENT_KIND_MODEL_OPEN_FAILED_HANDLED,
+            3,
+            Status::ModelError,
+            &failure_detail,
+        );
+        unsafe {
+            callback(&failure, (*reporter).user_data);
+        }
+        (0, Status::ModelError)
+    });
 
     assert_eq!(status, Status::ModelError);
-    assert!(error.is_null());
     assert_eq!(events.len(), 3);
     assert_eq!(
         events
@@ -402,32 +350,30 @@ pub(crate) fn assert_model_open_events_handled_failure() {
 }
 
 pub(crate) fn assert_model_open_events_missing_terminal_callback_uses_return() {
-    let (raw, status, error, events) =
-        collect_runtime_events_for_test(|reporter, _out_model, _out_error| {
-            let callback = unsafe { (*reporter).callback.expect("callback") };
-            let started = make_raw_runtime_event(
-                RUNTIME_EVENT_KIND_MODEL_OPEN_STARTED,
-                1,
-                Status::Ok,
-                b"started",
-            );
-            unsafe {
-                callback(&started, (*reporter).user_data);
-            }
-            let progress = make_raw_runtime_event(
-                RUNTIME_EVENT_KIND_MODEL_OPEN_PROGRESS,
-                2,
-                Status::Ok,
-                b"progress",
-            );
-            unsafe {
-                callback(&progress, (*reporter).user_data);
-            }
-            Status::RuntimeError
-        });
+    let (handle, status, events) = collect_runtime_events_for_test(|reporter| {
+        let callback = unsafe { (*reporter).callback.expect("callback") };
+        let started = make_raw_runtime_event(
+            RUNTIME_EVENT_KIND_MODEL_OPEN_STARTED,
+            1,
+            Status::Ok,
+            b"started",
+        );
+        unsafe {
+            callback(&started, (*reporter).user_data);
+        }
+        let progress = make_raw_runtime_event(
+            RUNTIME_EVENT_KIND_MODEL_OPEN_PROGRESS,
+            2,
+            Status::Ok,
+            b"progress",
+        );
+        unsafe {
+            callback(&progress, (*reporter).user_data);
+        }
+        (0, Status::RuntimeError)
+    });
 
-    assert!(raw.is_null());
-    assert!(error.is_null());
+    assert_eq!(handle, 0);
     assert_eq!(status, Status::RuntimeError);
     assert_eq!(events.len(), 2);
     assert_eq!(
@@ -442,40 +388,35 @@ pub(crate) fn assert_model_open_events_missing_terminal_callback_uses_return() {
 pub(crate) fn assert_model_open_events_forwarded_before_open_returns() {
     let queue = ModelOpenEventQueue::new(TEST_OPERATION_ID);
     let open_queue = Arc::clone(&queue);
-    let (raw, status, error) =
-        collect_model_open_events(&queue, |reporter, out_model, _out_error| {
-            let callback = unsafe { (*reporter).callback.expect("callback") };
-            let started = make_raw_runtime_event(
-                RUNTIME_EVENT_KIND_MODEL_OPEN_STARTED,
-                1,
-                Status::Ok,
-                b"started",
-            );
-            unsafe {
-                callback(&started, (*reporter).user_data);
-            }
-            assert_eq!(open_queue.len(), 1);
+    let (handle, status) = collect_model_open_events(&queue, |reporter| {
+        let callback = unsafe { (*reporter).callback.expect("callback") };
+        let started = make_raw_runtime_event(
+            RUNTIME_EVENT_KIND_MODEL_OPEN_STARTED,
+            1,
+            Status::Ok,
+            b"started",
+        );
+        unsafe {
+            callback(&started, (*reporter).user_data);
+        }
+        assert_eq!(open_queue.len(), 1);
 
-            let finished = make_raw_runtime_event(
-                RUNTIME_EVENT_KIND_MODEL_OPEN_FINISHED,
-                2,
-                Status::Ok,
-                b"finished",
-            );
-            unsafe {
-                callback(&finished, (*reporter).user_data);
-            }
-            assert_eq!(open_queue.len(), 2);
+        let finished = make_raw_runtime_event(
+            RUNTIME_EVENT_KIND_MODEL_OPEN_FINISHED,
+            2,
+            Status::Ok,
+            b"finished",
+        );
+        unsafe {
+            callback(&finished, (*reporter).user_data);
+        }
+        assert_eq!(open_queue.len(), 2);
 
-            unsafe {
-                *out_model = ptr::NonNull::<skippy_ffi::Model>::dangling().as_ptr();
-            }
-            Status::Ok
-        });
+        (99, Status::Ok)
+    });
 
     assert_eq!(status, Status::Ok);
-    assert!(error.is_null());
-    assert_eq!(raw, ptr::NonNull::<skippy_ffi::Model>::dangling().as_ptr());
+    assert_eq!(handle, 99);
     assert_eq!(
         drain_events(&queue)
             .iter()
@@ -486,59 +427,68 @@ pub(crate) fn assert_model_open_events_forwarded_before_open_returns() {
 }
 
 pub(crate) fn assert_model_open_events_feature_missing_falls_back() {
-    let legacy_calls = Arc::new(AtomicUsize::new(0));
-    let event_path_calls = Arc::new(AtomicUsize::new(0));
-
-    let (raw, status, error) = run_model_open(
-        legacy_open_counting(&legacy_calls),
-        events_open_counting(&event_path_calls),
+    let calls = Arc::new(AtomicUsize::new(0));
+    let value = run_staged_model_open(
+        || {
+            calls.fetch_add(1, Ordering::SeqCst);
+            Ok(42usize)
+        },
         None,
         false,
-    );
+    )
+    .expect("open succeeds");
 
-    assert_eq!(status, Status::Ok);
-    assert!(error.is_null());
-    assert_eq!(raw, ptr::NonNull::<skippy_ffi::Model>::dangling().as_ptr());
-    assert_eq!(legacy_calls.load(Ordering::SeqCst), 1);
-    assert_eq!(event_path_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(value, 42);
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
 }
 
 #[test]
 fn queue_supplied_but_events_unsupported_takes_legacy_path_and_queue_stays_empty() {
-    let legacy_calls = Arc::new(AtomicUsize::new(0));
-    let event_path_calls = Arc::new(AtomicUsize::new(0));
+    let calls = Arc::new(AtomicUsize::new(0));
     let queue = ModelOpenEventQueue::new(TEST_OPERATION_ID);
 
-    let (raw, status, error) = run_model_open(
-        legacy_open_counting(&legacy_calls),
-        events_open_counting(&event_path_calls),
+    let value = run_staged_model_open(
+        || {
+            calls.fetch_add(1, Ordering::SeqCst);
+            Ok(42usize)
+        },
         Some(&queue),
         false,
-    );
+    )
+    .expect("open succeeds");
 
-    assert_eq!(status, Status::Ok);
-    assert!(error.is_null());
-    assert_eq!(raw, ptr::NonNull::<skippy_ffi::Model>::dangling().as_ptr());
-    assert_eq!(legacy_calls.load(Ordering::SeqCst), 1);
-    assert_eq!(event_path_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(value, 42);
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
     assert!(queue.is_empty());
     assert_eq!(queue.dropped(), 0);
     assert_eq!(queue.rejected(), 0);
 }
 
 #[test]
-fn queue_supplied_and_events_supported_takes_event_path() {
-    let legacy_calls = Arc::new(AtomicUsize::new(0));
-    let event_path_calls = Arc::new(AtomicUsize::new(0));
+fn queue_supplied_and_events_supported_emits_lifecycle_events() {
+    let calls = Arc::new(AtomicUsize::new(0));
     let queue = ModelOpenEventQueue::new(TEST_OPERATION_ID);
 
-    let _ = run_model_open(
-        legacy_open_counting(&legacy_calls),
-        events_open_counting(&event_path_calls),
+    let value = run_staged_model_open(
+        || {
+            calls.fetch_add(1, Ordering::SeqCst);
+            Ok(42usize)
+        },
         Some(&queue),
         true,
-    );
+    )
+    .expect("open succeeds");
 
-    assert_eq!(legacy_calls.load(Ordering::SeqCst), 0);
-    assert_eq!(event_path_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(value, 42);
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        drain_events(&queue)
+            .iter()
+            .map(|event| event.kind)
+            .collect::<Vec<_>>(),
+        vec![
+            RuntimeEventKind::ModelOpenStarted,
+            RuntimeEventKind::ModelOpenFinished,
+        ]
+    );
 }

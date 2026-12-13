@@ -13,6 +13,7 @@
 //!   and chat template. Backends without counting support return an explicit error.
 //! - Errors use the Anthropic envelope (`{"type":"error","error":{...}}`).
 
+pub(crate) mod models;
 mod normalize;
 mod protocol;
 mod reasoning;
@@ -28,7 +29,8 @@ pub use protocol::{
 };
 pub(crate) use routes::{AnthropicRejection, messages, messages_count_tokens};
 pub use translate::{
-    messages_request_to_generation, messages_response_from_generation, translate_stream_error_body,
+    messages_request_to_generation, messages_response_from_generation,
+    messages_response_with_thinking, translate_stream_error_body,
 };
 
 pub use normalize::normalize_messages_request;

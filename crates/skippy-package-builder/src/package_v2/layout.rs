@@ -7,8 +7,7 @@
 use std::collections::BTreeMap;
 
 use anyhow::Result;
-use skippy_ffi::TensorRole;
-use skippy_runtime::TensorInfo;
+use skippy_runtime::{TensorInfo, TensorRole};
 
 /// Default per-artifact payload ceiling for HF Jobs split packages. The HF
 /// Jobs kubelet evicts pods above 50G of container-local ephemeral storage, so
@@ -68,7 +67,6 @@ pub(crate) fn plan_artifacts_with_budget(
             | TensorRole::FinalNorm
             | TensorRole::Output
             | TensorRole::Metadata
-            | TensorRole::Tokenizer
             | TensorRole::Unknown => common.push(tensor.name.clone()),
         }
     }

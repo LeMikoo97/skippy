@@ -161,6 +161,13 @@ impl InferenceError {
         self
     }
 
+    /// Clear the machine-readable `code`, matching OpenAI errors that carry
+    /// only `message`/`type`/`param` (e.g. missing-model, malformed JSON).
+    pub fn without_code(mut self) -> Self {
+        self.code = None;
+        self
+    }
+
     pub fn with_param(mut self, param: impl Into<String>) -> Self {
         self.param = Some(param.into());
         self

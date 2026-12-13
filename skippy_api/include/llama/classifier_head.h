@@ -37,6 +37,14 @@ public:
         return ClassifierHead{*width};
     }
 
+    /// Reads the native classifier width (`llama_model_n_cls_out`) only after the
+    /// caller proves head presence (`cls.output.weight` or rank pooling).
+    [[nodiscard]] static std::optional<ClassifierHead> detect(const llama_model& model,
+                                                              bool has_head_or_rank) noexcept {
+        if (!has_head_or_rank) return std::nullopt;
+        return ClassifierHead{llama_model_n_cls_out(&model)};
+    }
+
     [[nodiscard]] constexpr std::uint32_t outputs() const noexcept { return outputs_; }
 
 private:

@@ -4,7 +4,8 @@ use futures_util::{StreamExt, stream};
 use skippy_inference_api::system_one::SystemOneQuestion;
 use skippy_inference_api::system_one::{DecisionReadout, DecisionReadoutUsage};
 use skippy_inference_api::{
-    CancellationToken, InferenceError, InferenceResult, SystemOneRequest, SystemOneResponse,
+    CancellationToken, InferenceError, InferenceRequestContext, InferenceResult, SystemOneRequest,
+    SystemOneResponse,
 };
 use skippy_runtime::DecisionOutput;
 use skippy_runtime::decision::calibration::DecisionCalibration;
@@ -33,7 +34,7 @@ fn question_kind<'a>(
 use crate::frontend::StageOpenAiBackend;
 use crate::frontend::generation::{
     GenerationAdmissionScheduling, GenerationAdmissionWork, InferenceCacheHints,
-    InferenceGenerationIds,
+    InferenceGenerationIds, generation_ids,
 };
 use crate::frontend::util::openai_backend_error;
 
@@ -77,12 +78,28 @@ impl From<InferenceError> for ReadoutFailure {
     }
 }
 
-struct CancelOnDrop(CancellationToken);
-impl Drop for CancelOnDrop {
+struct CancelOnDrop<'a>(Option<&'a InferenceRequestContext>);
+impl CancelOnDrop<'_> {
+    fn disarm(mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for CancelOnDrop<'_> {
     /// Cancel outstanding readout work when its frontend owner is dropped.
     fn drop(&mut self) {
-        self.0.cancel();
+        if let Some(context) = self.0 {
+            context.cancel();
+        }
     }
+}
+
+/// Admission and a local iteration may both finish after the caller disconnects.
+fn ensure_readout_active(cancellation: &CancellationToken) -> InferenceResult<()> {
+    if cancellation.is_cancelled() {
+        return Err(InferenceError::cancelled("decision request cancelled"));
+    }
+    Ok(())
 }
 
 impl StageOpenAiBackend {
@@ -90,8 +107,10 @@ impl StageOpenAiBackend {
     pub(in crate::frontend) async fn serve_system_one(
         &self,
         request: SystemOneRequest,
-        class: skippy_inference_api::InferenceRequestClass,
+        context: &InferenceRequestContext,
     ) -> InferenceResult<SystemOneResponse> {
+        let cancellation = context.cancellation_token();
+        ensure_readout_active(&cancellation)?;
         super::validate_request_fields(&request, &self.model_id)?;
         let decision = super::decision_request(&request)?;
         let scheduler = self.iteration_scheduler.clone();
@@ -127,6 +146,7 @@ impl StageOpenAiBackend {
             }))
             .await
             .map_err(|error| openai_backend_error(error.into()))??;
+        ensure_readout_active(&cancellation)?;
         let Some(plan) = plan else {
             let backend = self.clone();
             return tokio::task::spawn_blocking(crate::telemetry::trace_context::propagate(
@@ -136,8 +156,8 @@ impl StageOpenAiBackend {
             .map_err(|error| openai_backend_error(error.into()))?;
         };
         validate_context(&plan, self.ctx_size)?;
-        let guard = CancelOnDrop(CancellationToken::new());
-        let preparation = self.warm_decision_prefixes(&plan, &guard.0, class).await?;
+        let guard = CancelOnDrop(Some(context));
+        let preparation = self.warm_decision_prefixes(&plan, context).await?;
         let jobs = decision_jobs(&plan);
         let mut executor = self.clone();
         if !preparation.reuse_cache {
@@ -145,7 +165,11 @@ impl StageOpenAiBackend {
             // This affects only this request, not the shared backend or other users.
             executor.kv = None;
         }
-        let results = executor.run_readout_jobs(jobs, &guard.0, class).await?;
+        let results = executor.run_readout_jobs(jobs, context).await?;
+        // No blocking jobs remain. Returning the response must not cancel
+        // the caller's request context.
+        guard.disarm();
+        ensure_readout_active(&cancellation)?;
         decision_response(
             request,
             &plan,
@@ -159,12 +183,11 @@ impl StageOpenAiBackend {
     async fn run_readout_jobs(
         &self,
         jobs: Vec<ReadoutJob>,
-        cancellation: &CancellationToken,
-        class: skippy_inference_api::InferenceRequestClass,
+        context: &InferenceRequestContext,
     ) -> InferenceResult<Vec<(ReadoutJob, ReadoutResult)>> {
         let width = self.generation_limit.current_limit().clamp(1, 64);
         let mut running = stream::iter(jobs.into_iter().map(|job| async move {
-            let result = self.run_readout_job(job.clone(), cancellation, class).await;
+            let result = self.run_readout_job(job.clone(), context).await;
             (job, result)
         }))
         .buffer_unordered(width);
@@ -175,7 +198,7 @@ impl StageOpenAiBackend {
                 Ok(result) => completed.push((job, result)),
                 Err(error) => {
                     failure.get_or_insert(*error.error);
-                    cancellation.cancel();
+                    context.cancel();
                 }
             }
         }
@@ -186,37 +209,43 @@ impl StageOpenAiBackend {
     async fn run_readout_job(
         &self,
         job: ReadoutJob,
-        cancellation: &CancellationToken,
-        class: skippy_inference_api::InferenceRequestClass,
+        context: &InferenceRequestContext,
     ) -> Result<ReadoutResult, ReadoutFailure> {
         job.validate()?;
-        let ids = InferenceGenerationIds::new_with_trust(
-            InferenceCacheHints::default(),
-            None,
-            false,
-            None,
-        )
-        .with_request_class(class);
+        let ids = readout_ids(context)?;
         let continuation = job.candidates.iter().map(Vec::len).max().unwrap_or(0);
         let work =
             GenerationAdmissionWork::new(job.prompt.len() + continuation.saturating_sub(1), 0);
         let permit = self
             .acquire_generation_admission(
                 &ids,
-                cancellation,
+                &context.cancellation_token(),
                 work,
                 GenerationAdmissionScheduling::default(),
             )
             .await?;
         let backend = self.clone();
-        let cancellation = cancellation.clone();
+        // The blocking worker retains any execution lease even if its
+        // asynchronous owner disappears while a stage is running.
+        let context = context.clone();
         tokio::task::spawn_blocking(crate::telemetry::trace_context::propagate(move || {
             let _permit = permit;
-            sequence::execute(&backend, &job, &ids, &cancellation)
+            sequence::execute(&backend, &job, &ids, &context.cancellation_token())
         }))
         .await
         .map_err(|error| ReadoutFailure::from(openai_backend_error(error.into())))?
     }
+}
+
+/// Keep the frontend identity and scope, but give each warmup and candidate
+/// a distinct pair of wire IDs for its own stage attempt.
+fn readout_ids(context: &InferenceRequestContext) -> InferenceResult<InferenceGenerationIds> {
+    ensure_readout_active(&context.cancellation_token())?;
+    Ok(generation_ids(
+        InferenceCacheHints::default(),
+        None,
+        context,
+    ))
 }
 
 /// Construct a prefill-only job that records a reusable prefix without scoring.

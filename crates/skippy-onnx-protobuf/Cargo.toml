@@ -1,0 +1,16 @@
+[package]
+name = "skippy-onnx-protobuf"
+version.workspace = true
+edition = "2021"
+license = "MPL-2.0"
+description = "ONNX protocol buffers messages: Skippy's pinned fork of onnx-protobuf 0.2.3"
+repository.workspace = true
+readme = "readme.md"
+publish = ["crates-io"]
+exclude = ["tests/*"]
+
+[dependencies]
+protobuf = "=3.7.2"
+
+[build-dependencies]
+protobuf-codegen = "=3.7.2"

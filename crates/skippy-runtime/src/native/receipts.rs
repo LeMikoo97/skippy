@@ -8,12 +8,14 @@ use std::ptr;
 use std::sync::{Arc, Condvar, Mutex, PoisonError, Weak};
 
 use anyhow::{Result, anyhow, bail};
-use skippy_ffi::{ReceiptAnchor, ReceiptReplayStep, ReceiptTensor, ReceiptUbatch};
+use skippy::receipts::{
+    RECEIPT_REPLAY_DECODE, RECEIPT_REPLAY_SEQ_RM, RECEIPT_STRUCT_ABI_VERSION, ReceiptAnchor,
+    ReceiptReplayStep, ReceiptTensor, ReceiptUbatch, ReceiptUbatchFn,
+};
 
 use super::{StageModel, StageModelInner};
 
-use crate::error::ensure_ok;
-pub use skippy_ffi::ReceiptMemoryEvent;
+pub use skippy::receipts::ReceiptMemoryEvent;
 
 /// One reported tensor, column per token (or per output row).
 #[derive(Clone, Copy)]
@@ -139,6 +141,34 @@ struct RecorderBinding {
 #[derive(Default)]
 pub(super) struct InstalledRecorder(Mutex<Option<Box<RecorderBinding>>>);
 
+impl InstalledRecorder {
+    pub(super) fn uninstall(&self, staged: Option<&skippy::StagedModel<'static>>) {
+        let old = self.0.lock().unwrap_or_else(PoisonError::into_inner).take();
+        if let Some(old) = old {
+            old.gate.wait_released();
+            if let Some(staged) = staged {
+                let ctx = staged.llama_context();
+                if !ctx.is_null() {
+                    let _ =
+                        unsafe { skippy::receipts::set_recorder(ctx, None, None, ptr::null_mut()) };
+                }
+            }
+        }
+    }
+}
+
+pub(super) fn llama_context(inner: &StageModelInner) -> Result<*mut c_void> {
+    let staged = inner
+        .staged
+        .as_ref()
+        .ok_or_else(|| anyhow!("receipt operation requires a loaded model"))?;
+    let ctx = staged.llama_context();
+    if ctx.is_null() {
+        bail!("loaded model has no native llama context");
+    }
+    Ok(ctx)
+}
+
 struct RecordedTensor {
     layer: u32,
     kind: i32,
@@ -255,6 +285,11 @@ pub(super) unsafe fn tensor_views<'a>(
     };
     let mut tensors = Vec::with_capacity(raw.len());
     for t in raw {
+        if t.abi_version != RECEIPT_STRUCT_ABI_VERSION
+            || t.struct_size != std::mem::size_of::<ReceiptTensor>() as u32
+        {
+            return Err("receipt tensor ABI version or struct_size mismatch".to_string());
+        }
         let (Ok(layer), Ok(index), Ok(len), Ok(row_bytes), Ok(n_cols)) = (
             u32::try_from(t.layer),
             u32::try_from(t.index),
@@ -312,9 +347,19 @@ unsafe fn columns<'a, T>(pointer: *const T, n: usize, what: &str) -> Result<&'a 
     Ok(unsafe { std::slice::from_raw_parts(pointer, n) })
 }
 
+pub(super) fn validate_ubatch_header(u: &ReceiptUbatch) -> Result<(), String> {
+    if u.abi_version != RECEIPT_STRUCT_ABI_VERSION
+        || u.struct_size != std::mem::size_of::<ReceiptUbatch>() as u32
+    {
+        return Err("receipt ubatch ABI version or struct_size mismatch".to_string());
+    }
+    Ok(())
+}
+
 /// Builds a safe view of a native ubatch; `Err` carries the native reason
 /// the ubatch cannot be receipted.
 unsafe fn view<'a>(u: &'a ReceiptUbatch) -> Result<ReceiptUbatchView<'a>, String> {
+    validate_ubatch_header(u)?;
     if !u.error.is_null() {
         return Err(unsafe { CStr::from_ptr(u.error) }
             .to_string_lossy()
@@ -394,6 +439,16 @@ unsafe extern "C" fn deliver_memory(user_data: *mut c_void, event: *const Receip
     }
     // SAFETY: as in deliver_ubatch.
     let (binding, event) = unsafe { (&*user_data.cast::<RecorderBinding>(), &*event) };
+    if event.abi_version != RECEIPT_STRUCT_ABI_VERSION
+        || event.struct_size != std::mem::size_of::<ReceiptMemoryEvent>() as u32
+    {
+        deliver(binding, "a KV-cache event", || {
+            binding
+                .sink
+                .unreceiptable("receipt memory event ABI version or struct_size mismatch");
+        });
+        return;
+    }
     deliver(binding, "a KV-cache event", || binding.sink.memory(event));
 }
 
@@ -473,7 +528,7 @@ pub struct ReceiptReplayer {
 /// exclusively, and a serving stage reaches its model, and decodes on it,
 /// only inside its runtime lock, so holding one means holding that lock.
 pub struct StageIdle<'a> {
-    raw: *mut skippy_ffi::Model,
+    inner_ptr: usize,
     _stage: PhantomData<&'a mut StageModel>,
 }
 
@@ -503,8 +558,8 @@ unsafe extern "C" fn deliver_capture(user_data: *mut c_void, ubatch: *const Rece
 }
 
 impl ReceiptReplayer {
-    pub(super) fn raw(&self) -> *mut skippy_ffi::Model {
-        self.inner.raw
+    pub(super) fn inner(&self) -> &StageModelInner {
+        &self.inner
     }
 
     /// Replays `seq` and calls `on_capture` for every captured step, which
@@ -517,6 +572,12 @@ impl ReceiptReplayer {
         steps: &[ReceiptReplayStepRef<'_>],
         on_capture: &mut dyn FnMut(&ReceiptUbatchView<'_>) -> Result<()>,
     ) -> Result<()> {
+        let ctx = llama_context(&self.inner)?;
+        let scratch = self
+            .inner
+            .receipt_scratch
+            .as_ref()
+            .ok_or_else(|| anyhow!("receipt scratch is unavailable"))?;
         let raw_steps = steps.iter().map(raw_step).collect::<Result<Vec<_>>>()?;
         let layers = layers
             .iter()
@@ -526,48 +587,57 @@ impl ReceiptReplayer {
             on_capture,
             error: None,
         };
-        let mut error = ptr::null_mut();
         let user_data = ptr::from_mut(&mut state).cast::<c_void>();
-        let (model, steps) = (self.inner.raw, raw_steps.as_ptr());
-        let (n_layers, n_steps, layers) = (layers.len(), raw_steps.len(), layers.as_ptr());
-        let on_capture: skippy_ffi::ReceiptUbatchFn = Some(deliver_capture);
+        let on_capture: ReceiptUbatchFn = Some(deliver_capture);
         let status = match scope {
             ReceiptReplayScope::Full => unsafe {
-                skippy_ffi::skippy_model_replay_receipt(
-                    model, seq, layers, n_layers, steps, n_steps, on_capture, user_data, &mut error,
+                skippy::receipts::replay(
+                    ctx,
+                    scratch,
+                    self.inner.receipt_stage_input,
+                    seq,
+                    &layers,
+                    &raw_steps,
+                    on_capture,
+                    user_data,
                 )
             },
             ReceiptReplayScope::Committed => unsafe {
-                skippy_ffi::skippy_model_replay_receipt_committed(
-                    model, seq, layers, n_layers, steps, n_steps, on_capture, user_data, &mut error,
+                skippy::receipts::replay_committed(
+                    ctx,
+                    scratch,
+                    self.inner.receipt_stage_input,
+                    seq,
+                    &layers,
+                    &raw_steps,
+                    on_capture,
+                    user_data,
                 )
             },
             ReceiptReplayScope::Anchored(anchors) => {
                 let anchors = anchors.iter().map(raw_anchor).collect::<Result<Vec<_>>>()?;
                 unsafe {
-                    skippy_ffi::skippy_model_replay_receipt_anchored(
-                        model,
+                    skippy::receipts::replay_anchored(
+                        ctx,
+                        scratch,
+                        self.inner.receipt_stage_input,
                         seq,
-                        layers,
-                        n_layers,
-                        steps,
-                        n_steps,
-                        anchors.as_ptr(),
-                        anchors.len(),
+                        &layers,
+                        &raw_steps,
+                        &anchors,
                         on_capture,
                         user_data,
-                        &mut error,
                     )
                 }
             }
         };
-        ensure_ok(status, error)?;
+        status.map_err(|err| anyhow!("{err}"))?;
         state.error.map_or(Ok(()), Err)
     }
 
     /// Fails unless `idle` is this replayer's stage context.
     pub(super) fn check_idle(&self, idle: &StageIdle<'_>) -> Result<()> {
-        if idle.raw != self.inner.raw {
+        if idle.inner_ptr != Arc::as_ptr(&self.inner) as usize {
             bail!("the idle stage context is not the one the replayer reads");
         }
         Ok(())
@@ -589,19 +659,14 @@ impl ReceiptReplayer {
         if cells.len() != pos.len() {
             bail!("a seeded cell needs a position");
         }
-        let mut error = ptr::null_mut();
-        let status = unsafe {
-            skippy_ffi::skippy_model_seed_receipt_replay(
-                self.inner.raw,
-                seq,
-                cells.as_ptr(),
-                pos.as_ptr(),
-                cells.len(),
-                n_cells,
-                &mut error,
-            )
-        };
-        ensure_ok(status, error)
+        let ctx = llama_context(&self.inner)?;
+        let scratch = self
+            .inner
+            .receipt_scratch
+            .as_ref()
+            .ok_or_else(|| anyhow!("receipt scratch is unavailable"))?;
+        unsafe { skippy::receipts::seed_replay(ctx, scratch, seq, cells, pos, n_cells) }
+            .map_err(|err| anyhow!("{err}"))
     }
 
     /// Imports the recurrent state a turn started from into `seq` of the
@@ -610,26 +675,23 @@ impl ReceiptReplayer {
     /// in between.
     pub fn seed_state(&self, idle: &StageIdle<'_>, seq: i32, state: &[u8]) -> Result<()> {
         self.check_idle(idle)?;
-        let mut error = ptr::null_mut();
-        let status = unsafe {
-            skippy_ffi::skippy_model_seed_receipt_state(
-                self.inner.raw,
-                seq,
-                state.as_ptr().cast::<c_void>(),
-                state.len(),
-                &mut error,
-            )
-        };
-        ensure_ok(status, error)
+        let ctx = llama_context(&self.inner)?;
+        let scratch = self
+            .inner
+            .receipt_scratch
+            .as_ref()
+            .ok_or_else(|| anyhow!("receipt scratch is unavailable"))?;
+        unsafe { skippy::receipts::seed_state(ctx, scratch, seq, state) }
+            .map_err(|err| anyhow!("{err}"))
     }
 
     /// Frees the scratch context; the next replay creates it again. A
     /// running replay keeps it.
     pub fn release_scratch(&self) -> Result<()> {
-        let mut error = ptr::null_mut();
-        let status =
-            unsafe { skippy_ffi::skippy_model_release_receipt_scratch(self.inner.raw, &mut error) };
-        ensure_ok(status, error)
+        if let Some(scratch) = self.inner.receipt_scratch.as_ref() {
+            scratch.release().map_err(|err| anyhow!("{err}"))?;
+        }
+        Ok(())
     }
 }
 
@@ -649,10 +711,8 @@ impl ReceiptFlusher {
         let Some(inner) = self.inner.upgrade() else {
             return Ok(());
         };
-        let mut error = ptr::null_mut();
-        let status =
-            unsafe { skippy_ffi::skippy_model_flush_receipt_recorder(inner.raw, &mut error) };
-        ensure_ok(status, error)
+        let ctx = llama_context(&inner)?;
+        unsafe { skippy::receipts::flush_recorder(ctx) }.map_err(|err| anyhow!("{err}"))
     }
 
     /// Starts a new turn of `seq`: on a model with hybrid memory, its next
@@ -661,15 +721,15 @@ impl ReceiptFlusher {
         let Some(inner) = self.inner.upgrade() else {
             return Ok(());
         };
-        let mut error = ptr::null_mut();
-        let status =
-            unsafe { skippy_ffi::skippy_model_arm_receipt_state(inner.raw, seq, &mut error) };
-        ensure_ok(status, error)
+        let ctx = llama_context(&inner)?;
+        unsafe { skippy::receipts::arm_state(ctx, seq) }.map_err(|err| anyhow!("{err}"))
     }
 }
 
 fn raw_anchor(anchor: &ReceiptAnchorRef<'_>) -> Result<ReceiptAnchor> {
     Ok(ReceiptAnchor {
+        abi_version: RECEIPT_STRUCT_ABI_VERSION,
+        struct_size: std::mem::size_of::<ReceiptAnchor>() as u32,
         step: anchor.step,
         seq: anchor.seq,
         pos: anchor.pos,
@@ -705,7 +765,9 @@ fn raw_step(step: &ReceiptReplayStepRef<'_>) -> Result<ReceiptReplayStep> {
                 (rows.as_ptr().cast::<c_void>(), row, t)
             });
             ReceiptReplayStep {
-                kind: skippy_ffi::RECEIPT_REPLAY_DECODE,
+                abi_version: RECEIPT_STRUCT_ABI_VERSION,
+                struct_size: std::mem::size_of::<ReceiptReplayStep>() as u32,
+                kind: RECEIPT_REPLAY_DECODE,
                 n_tokens: i32::try_from(n)?,
                 token: token.as_ptr(),
                 seq: seq.as_ptr(),
@@ -722,7 +784,9 @@ fn raw_step(step: &ReceiptReplayStepRef<'_>) -> Result<ReceiptReplayStep> {
             }
         }
         ReceiptReplayStepRef::SeqRm { p0, p1 } => ReceiptReplayStep {
-            kind: skippy_ffi::RECEIPT_REPLAY_SEQ_RM,
+            abi_version: RECEIPT_STRUCT_ABI_VERSION,
+            struct_size: std::mem::size_of::<ReceiptReplayStep>() as u32,
+            kind: RECEIPT_REPLAY_SEQ_RM,
             n_tokens: 0,
             token: ptr::null(),
             seq: ptr::null(),
@@ -745,9 +809,7 @@ impl StageModel {
     /// receipts. Returns whether the model has hybrid memory, whose turns
     /// also report the recurrent state they start from.
     pub fn set_receipt_recorder(&self, sink: Arc<dyn ReceiptRecorderSink>) -> Result<bool> {
-        if self.inner.raw.is_null() {
-            return Err(anyhow!("receipt recorder needs a loaded model"));
-        }
+        let ctx = llama_context(&self.inner)?;
         let mut slot = self
             .inner
             .receipt_recorder
@@ -766,52 +828,34 @@ impl StageModel {
         let user_data = ptr::from_ref::<RecorderBinding>(&*boxed)
             .cast_mut()
             .cast::<c_void>();
-        let mut error = ptr::null_mut();
-        let status = unsafe {
-            skippy_ffi::skippy_model_set_receipt_recorder(
-                self.inner.raw,
+        unsafe {
+            skippy::receipts::set_recorder(
+                ctx,
                 Some(deliver_ubatch),
                 Some(deliver_memory),
                 user_data,
-                &mut error,
             )
-        };
-        ensure_ok(status, error)?;
-        let mut recurrent = false;
-        let status = unsafe {
-            skippy_ffi::skippy_model_set_receipt_state_observer(
-                self.inner.raw,
-                Some(deliver_state),
-                user_data,
-                &mut recurrent,
-                &mut error,
-            )
-        };
-        if let Err(err) = ensure_ok(status, error) {
-            let mut rollback_error = ptr::null_mut();
-            let _ = unsafe {
-                skippy_ffi::skippy_model_set_receipt_recorder(
-                    self.inner.raw,
-                    None,
-                    None,
-                    ptr::null_mut(),
-                    &mut rollback_error,
-                )
-            };
-            if !rollback_error.is_null() {
-                unsafe { skippy_ffi::skippy_error_free(rollback_error) };
-            }
-            return Err(err);
         }
-        *slot = Some(boxed);
-        Ok(recurrent)
+        .map_err(|err| anyhow!("{err}"))?;
+        let state_res =
+            unsafe { skippy::receipts::set_state_observer(ctx, Some(deliver_state), user_data) };
+        match state_res {
+            Ok(recurrent) => {
+                *slot = Some(boxed);
+                Ok(recurrent)
+            }
+            Err(err) => {
+                let _ = unsafe { skippy::receipts::set_recorder(ctx, None, None, ptr::null_mut()) };
+                Err(anyhow!("{err}"))
+            }
+        }
     }
 
     /// Proof for a [`ReceiptReplayer`] that this model's stage context is
     /// idle, for as long as the model stays borrowed.
     pub fn idle(&mut self) -> StageIdle<'_> {
         StageIdle {
-            raw: self.inner.raw,
+            inner_ptr: Arc::as_ptr(&self.inner) as usize,
             _stage: PhantomData,
         }
     }
@@ -835,13 +879,7 @@ impl StageModel {
 /// The llama.cpp commit and patch queue the native runtime was built from,
 /// as its receipts name them, or `unknown`.
 pub fn receipt_runtime_source() -> String {
-    let source = unsafe { skippy_ffi::skippy_receipt_runtime_source() };
-    if source.is_null() {
-        return "unknown".to_owned();
-    }
-    unsafe { CStr::from_ptr(source) }
-        .to_string_lossy()
-        .into_owned()
+    skippy::receipts::receipt_runtime_source()
 }
 
 #[cfg(test)]
@@ -884,6 +922,8 @@ mod tests {
         };
         let user_data = ptr::from_ref(&binding).cast_mut().cast::<c_void>();
         let event = ReceiptMemoryEvent {
+            abi_version: RECEIPT_STRUCT_ABI_VERSION,
+            struct_size: std::mem::size_of::<ReceiptMemoryEvent>() as u32,
             op: 1,
             seq: 0,
             seq_dst: -1,
@@ -894,6 +934,12 @@ mod tests {
         assert_eq!(sink.0.load(Ordering::SeqCst), 1);
         unsafe { deliver_state(user_data, 0, ptr::null(), 0) };
         assert_eq!(sink.0.load(Ordering::SeqCst), 2);
+        let bad_event = ReceiptMemoryEvent {
+            abi_version: 0,
+            ..event
+        };
+        unsafe { deliver_memory(user_data, &bad_event) };
+        assert_eq!(sink.0.load(Ordering::SeqCst), 3);
     }
 
     // The native side may report a ubatch of no tokens with null columns,
@@ -902,6 +948,12 @@ mod tests {
     fn a_ubatch_view_takes_no_slice_of_a_null_column() {
         // SAFETY: an all-zero ubatch is one of no tokens, tensors or error.
         let mut ubatch: ReceiptUbatch = unsafe { std::mem::zeroed() };
+        let bad_header = unsafe { view(&ubatch) }
+            .err()
+            .expect("zeroed ABI header must fail");
+        assert!(bad_header.contains("ABI"), "{bad_header}");
+        ubatch.abi_version = RECEIPT_STRUCT_ABI_VERSION;
+        ubatch.struct_size = std::mem::size_of::<ReceiptUbatch>() as u32;
         ubatch.step = -1;
         let empty = unsafe { view(&ubatch) }.expect("an empty ubatch");
         assert!(empty.token.is_empty() && empty.cell.is_empty() && empty.input.is_none());

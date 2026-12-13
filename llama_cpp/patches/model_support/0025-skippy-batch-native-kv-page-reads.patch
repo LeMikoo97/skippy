@@ -1,0 +1,107 @@
+From f08be7adc507c4c68a314301fd665c5b052e6f0a Mon Sep 17 00:00:00 2001
+From: Skippy CI <ci@skippy.local>
+Date: Sun, 13 Dec 2026 13:08:37 +1100
+Subject: [PATCH] skippy: batch native KV page reads
+
+---
+ src/llama-kv-cache.cpp | 39 ++++++++++++++++++++++++++++++---------
+ src/llama-state.cpp    |  6 +++++-
+ 2 files changed, 35 insertions(+), 10 deletions(-)
+
+diff --git a/src/llama-kv-cache.cpp b/src/llama-kv-cache.cpp
+index a036d4f8c..3a73fcd2f 100644
+--- a/src/llama-kv-cache.cpp
++++ b/src/llama-kv-cache.cpp
+@@ -2324,13 +2324,36 @@ bool llama_kv_cache::stage_export_kv_page(
+     }
+ 
+     const auto cell_runs = llama_kv_cache_cell_runs(cell_idxs);
+-    char * dst = static_cast<char *>(output);
++    // Each span writes directly into its original place in the K, V, index
++    // layout. Submit bounded batches so CUDA can share a transfer fence.
++    constexpr size_t batch_capacity = 256;
++    std::array<const ggml_tensor *, batch_capacity> tensors;
++    std::array<size_t, batch_capacity> offsets;
++    std::array<size_t, batch_capacity> sizes;
++    std::array<size_t, batch_capacity> data_offsets;
++    size_t batch_size = 0;
++    size_t output_offset = 0;
++    const auto flush = [&]() {
++        if (batch_size != 0) {
++            ggml_backend_tensor_get_n(tensors.data(), output, offsets.data(), sizes.data(), data_offsets.data(), batch_size);
++            batch_size = 0;
++        }
++    };
++    const auto read = [&](const ggml_tensor * tensor, size_t offset, size_t bytes) {
++        tensors[batch_size] = tensor;
++        offsets[batch_size] = offset;
++        sizes[batch_size] = bytes;
++        data_offsets[batch_size] = output_offset;
++        output_offset += bytes;
++        if (++batch_size == batch_capacity) {
++            flush();
++        }
++    };
+     for (const auto * layer : selected) {
+         auto * k = layer->k_stream[strm];
+         for (const auto & run : cell_runs) {
+             const size_t run_bytes = static_cast<size_t>(run.count) * k_row_bytes;
+-            ggml_backend_tensor_get(k, dst, static_cast<size_t>(run.first) * k_row_bytes, run_bytes);
+-            dst += run_bytes;
++            read(k, static_cast<size_t>(run.first) * k_row_bytes, run_bytes);
+         }
+     }
+ 
+@@ -2342,8 +2365,7 @@ bool llama_kv_cache::stage_export_kv_page(
+             auto * v = layer->v_stream[strm];
+             for (const auto & run : cell_runs) {
+                 const size_t run_bytes = static_cast<size_t>(run.count) * v_row_bytes;
+-                ggml_backend_tensor_get(v, dst, static_cast<size_t>(run.first) * v_row_bytes, run_bytes);
+-                dst += run_bytes;
++                read(v, static_cast<size_t>(run.first) * v_row_bytes, run_bytes);
+             }
+         }
+     } else {
+@@ -2357,8 +2379,7 @@ bool llama_kv_cache::stage_export_kv_page(
+                 for (const auto & run : cell_runs) {
+                     const size_t run_bytes = static_cast<size_t>(run.count) * v_element_bytes;
+                     const size_t src_offset = (static_cast<size_t>(run.first) + static_cast<size_t>(j) * cells.size()) * v_element_bytes;
+-                    ggml_backend_tensor_get(v, dst, src_offset, run_bytes);
+-                    dst += run_bytes;
++                    read(v, src_offset, run_bytes);
+                 }
+             }
+         }
+@@ -2372,10 +2393,10 @@ bool llama_kv_cache::stage_export_kv_page(
+         auto * k_idx = layer->k_idx_stream[strm];
+         for (const auto & run : cell_runs) {
+             const size_t run_bytes = static_cast<size_t>(run.count) * k_idx_row_bytes;
+-            ggml_backend_tensor_get(k_idx, dst, static_cast<size_t>(run.first) * k_idx_row_bytes, run_bytes);
+-            dst += run_bytes;
++            read(k_idx, static_cast<size_t>(run.first) * k_idx_row_bytes, run_bytes);
+         }
+     }
++    flush();
+ 
+     return true;
+ }
+diff --git a/src/llama-state.cpp b/src/llama-state.cpp
+index 9d0ae94d6..d21d2f18c 100644
+--- a/src/llama-state.cpp
++++ b/src/llama-state.cpp
+@@ -799,7 +799,11 @@ enum llama_state_status llama_kv_page_export(
+         set_error(err_buf, err_cap, "context and non-negative sequence id are required");
+         return LLAMA_STATE_INVALID_ARGUMENT;
+     }
+-    ctx->synchronize();
++    // A size query reads cell ownership and tensor layout maintained by the
++    // host. Only a payload export needs completed device writes.
++    if (output != nullptr) {
++        ctx->synchronize();
++    }
+     llama_memory_t memory = ctx->get_memory();
+     if (memory == nullptr) {
+         set_error(err_buf, err_cap, "runtime memory is unavailable");
+-- 
+2.54.0 (Apple Git-157)
+

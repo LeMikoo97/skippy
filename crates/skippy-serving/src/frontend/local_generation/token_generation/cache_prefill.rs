@@ -190,10 +190,7 @@ impl StageOpenAiBackend {
         let scheduler_prefill_tokens = Arc::clone(&prefill_tokens);
         let record_prefill_tokens = Arc::clone(&prefill_tokens);
         let mut scheduler_cache_stats = std::mem::take(cache_stats);
-        let cache_operation_deadline = cache_operation_deadline(
-            self.generation_admission_timeout,
-            request.prompt_token_ids.len(),
-        );
+        let prefill_deadline = self.prefill_deadline(request.prompt_token_ids.len());
         // Disk metadata probes must not occupy the iteration worker or runtime.
         // Keep the original deadline: time spent here still consumes its budget.
         if request
@@ -210,7 +207,7 @@ impl StageOpenAiBackend {
             "feature-kv-restore-prefill-record",
             crate::frontend::iteration_scheduler::cache_runtime::CacheAwareRuntimeRequest {
                 operation_id: request.ids.request_id_string(),
-                deadline: cache_operation_deadline,
+                deadline: prefill_deadline.overall(),
                 cancellation: request.cancellation,
                 prompt_tokens: Arc::clone(&prefill_tokens),
                 priority: request.ids.request_tier().priority(),
@@ -260,7 +257,7 @@ impl StageOpenAiBackend {
                 request.prompt_token_ids.len(),
                 std::num::NonZeroU32::new(max_tokens),
                 restored_prefill_tokens,
-                cache_operation_deadline,
+                prefill_deadline,
                 request.cancellation,
                 self.iteration_scheduler.prefilling(),
             );
@@ -400,7 +397,7 @@ impl StageOpenAiBackend {
                 let record_outcome = self.iteration_scheduler.execute_runtime_timed_bounded(
                     "feature-kv-record",
                     request.ids.request_id_string(),
-                    cache_operation_deadline,
+                    prefill_deadline.record(),
                     request.cancellation,
                     move |runtime| {
                         let record = scheduler_backend.record_and_evict_kv(

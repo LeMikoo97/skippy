@@ -177,7 +177,7 @@ impl StageSession {
     /// Execute a native batch and validate its sampled or selected-token outputs.
     fn iteration_batch_sampled_raw(
         requests: &mut [IterationBatchRequest<'_>],
-        output_capacities: &[usize],
+        _output_capacities: &[usize],
         selections: &[&[i32]],
     ) -> Result<(IterationBatchOutput, Vec<Vec<f32>>)> {
         if requests.is_empty() {
@@ -189,77 +189,182 @@ impl StageSession {
                 Vec::new(),
             ));
         }
-        let raw_sampling = requests
-            .iter()
-            .map(|request| request.sampling.map(SamplingConfig::as_raw).transpose())
-            .collect::<Result<Vec<_>>>()?;
-        let input_frames = requests
-            .iter()
-            .map(|request| raw_input_frame(request.input))
-            .collect::<Result<Vec<_>>>()?;
+        for request in requests.iter_mut() {
+            if !request.session.is_active() {
+                return Err(runtime_native_error(
+                    Status::InvalidArgument,
+                    "an active session is required",
+                ));
+            }
+            request.session.settle_verify_before_decode()?;
+            if request.sample_last && request.session.terminal_stage {
+                request.session.ensure_sampler_for_step(request.sampling)?;
+            }
+        }
+        let first_model = requests[0].session.model.clone().ok_or_else(|| {
+            runtime_native_error(Status::InvalidArgument, "session has no native stage model")
+        })?;
+        let first_ctx = requests[0].session.llama_context_ptr()?;
+        let first_model_ptr = requests[0].session.model_raw;
+        let role = first_model.stage_execution_role();
+        let target = skippy::BatchExecutionTarget {
+            model: first_model_ptr.cast(),
+            ctx: first_ctx.cast(),
+            role,
+            context_id: first_ctx as usize as u64,
+            stage_model_id: first_model_ptr as usize as u64,
+            kv_unified: first_model.kv_unified(),
+            sample_threads: first_model.sample_threads(),
+            input_boundary: first_model.input_boundary(),
+            output_boundary: first_model.output_boundary(),
+        };
+        let mut seq_ids = Vec::with_capacity(requests.len());
+        let mut session_ids = Vec::with_capacity(requests.len());
+        let mut context_ids = Vec::with_capacity(requests.len());
+        let mut model_ids = Vec::with_capacity(requests.len());
+        let mut parsed_inputs = Vec::with_capacity(requests.len());
         let mut score_outputs = selections
             .iter()
             .map(|tokens| vec![f32::NAN; tokens.len()])
             .collect::<Vec<_>>();
-        let readouts = selections
-            .iter()
-            .zip(&mut score_outputs)
-            .map(|(tokens, output)| skippy_ffi::TokenScoreRequest {
-                token_ids: tokens.as_ptr(),
-                token_count: tokens.len(),
-                out_log_probabilities: output.as_mut_ptr(),
-            })
-            .collect::<Vec<_>>();
-        let raw_requests =
-            raw_iteration_requests(requests, &raw_sampling, &input_frames, &readouts);
-        let mut output_descs = vec![empty_raw_activation_desc(); requests.len()];
-        let mut output_payloads = output_capacities
-            .iter()
-            .map(|capacity| vec![0_u8; *capacity])
-            .collect::<Vec<_>>();
-        let output_payload_ptrs = output_payloads
-            .iter_mut()
-            .map(|payload| payload.as_mut_ptr().cast())
-            .collect::<Vec<_>>();
-        let mut output_bytes = vec![0_usize; requests.len()];
-        let mut sampled_request_indexes = vec![0_usize; requests.len()];
-        let mut predicted_tokens = vec![0_i32; requests.len()];
-        let mut sampled_output_count = 0_usize;
-        let mut error = ptr::null_mut();
-        let status = unsafe {
-            native_call!(skippy_iteration_batch_sampled(
-                raw_requests.as_ptr(),
-                raw_requests.len(),
-                output_descs.as_mut_ptr(),
-                output_payload_ptrs.as_ptr(),
-                output_capacities.as_ptr(),
-                output_bytes.as_mut_ptr(),
-                sampled_request_indexes.as_mut_ptr(),
-                predicted_tokens.as_mut_ptr(),
-                predicted_tokens.len(),
-                &mut sampled_output_count,
-                &mut error,
-            ))
-        };
-        if status == Status::BufferTooSmall
-            && output_bytes
-                .iter()
-                .zip(output_capacities.iter())
-                .any(|(required, capacity)| required > capacity)
-        {
-            free_error(error);
-            return Self::iteration_batch_sampled_raw(requests, &output_bytes, selections);
+        for request in requests.iter() {
+            seq_ids.push(request.session.native_sequence_id()?);
+            session_ids.push(request.session.session_handle_id());
+            let lane_ctx = request.session.llama_context_ptr()?;
+            context_ids.push(lane_ctx as usize as u64);
+            model_ids.push(request.session.model_raw as usize as u64);
+            parsed_inputs.push(
+                request
+                    .input
+                    .map(|frame| {
+                        frame.validate_payload_len()?;
+                        frame.desc.to_skippy()
+                    })
+                    .transpose()?,
+            );
         }
-        ensure_ok(status, error)?;
+        let mut scratch = match requests[0].session.scratch.take() {
+            Some(scratch) => scratch,
+            None => skippy::NativeBatchScratch::new().map_err(execution_error)?,
+        };
+        let mut items = Vec::with_capacity(requests.len());
+        if !score_outputs.is_empty() {
+            for (idx, (request, scores)) in requests
+                .iter_mut()
+                .zip(score_outputs.iter_mut())
+                .enumerate()
+            {
+                let input_desc = parsed_inputs[idx].as_ref();
+                let input_payload = request.input.map_or(&[][..], |f| f.payload.as_slice());
+                let selected = selections.get(idx).copied().unwrap_or(&[]);
+                let readout = if selected.is_empty() {
+                    None
+                } else {
+                    Some(skippy::BatchCausalReadout {
+                        token_ids: skippy::Token::from_i32_slice(selected),
+                        output_capacity: selected.len(),
+                        scores: scores.as_mut_slice(),
+                    })
+                };
+                let sampler =
+                    if request.sample_last && role.is_terminal_stage {
+                        Some(request.session.sampler.as_mut().ok_or_else(|| {
+                            anyhow!("session sampler missing for batch iteration")
+                        })?)
+                    } else {
+                        None
+                    };
+                items.push(skippy::NativeIterationItem {
+                    session_handle_id: session_ids[idx],
+                    context_id: context_ids[idx],
+                    stage_model_id: model_ids[idx],
+                    sequence_id: seq_ids[idx],
+                    tokens: skippy::Token::from_i32_slice(request.token_ids),
+                    positions: request.positions,
+                    sample_last: request.sample_last,
+                    readout,
+                    top_logprobs: request.sampling.and_then(|s| s.top_logprobs),
+                    record_signal: false,
+                    input_desc,
+                    input_payload,
+                    output_plan: Some(output_plan_request(
+                        &first_model,
+                        request.token_ids.len(),
+                        input_desc,
+                    )),
+                    session_state: &mut request.session.state,
+                    sampler,
+                });
+            }
+        } else {
+            for (idx, request) in requests.iter_mut().enumerate() {
+                let input_desc = parsed_inputs[idx].as_ref();
+                let input_payload = request.input.map_or(&[][..], |f| f.payload.as_slice());
+                let sampler =
+                    if request.sample_last && role.is_terminal_stage {
+                        Some(request.session.sampler.as_mut().ok_or_else(|| {
+                            anyhow!("session sampler missing for batch iteration")
+                        })?)
+                    } else {
+                        None
+                    };
+                items.push(skippy::NativeIterationItem {
+                    session_handle_id: session_ids[idx],
+                    context_id: context_ids[idx],
+                    stage_model_id: model_ids[idx],
+                    sequence_id: seq_ids[idx],
+                    tokens: skippy::Token::from_i32_slice(request.token_ids),
+                    positions: request.positions,
+                    sample_last: request.sample_last,
+                    readout: None,
+                    top_logprobs: request.sampling.and_then(|s| s.top_logprobs),
+                    record_signal: false,
+                    input_desc,
+                    input_payload,
+                    output_plan: Some(output_plan_request(
+                        &first_model,
+                        request.token_ids.len(),
+                        input_desc,
+                    )),
+                    session_state: &mut request.session.state,
+                    sampler,
+                });
+            }
+        }
+        let exec_res =
+            unsafe { skippy::execute_batch_iteration(&target, &mut items, &mut scratch) };
+        drop(items);
+        requests[0].session.scratch = Some(scratch);
+        let mut result = exec_res.map_err(execution_error)?;
+        let sampled_indices = result.sampled_request_indices();
+        let predicted_tokens: Vec<i32> = result.predicted_tokens().iter().map(|t| t.0).collect();
         let samples = collect_iteration_samples(
             requests.len(),
-            sampled_output_count,
-            &sampled_request_indexes,
+            sampled_indices.len(),
+            sampled_indices,
             &predicted_tokens,
         )?;
         advance_iteration_counts(requests)?;
-        validate_score_outputs(requests, &mut score_outputs)?;
-        let request_outputs = iteration_frames(output_payloads, output_descs, output_bytes)?;
+        if !score_outputs.is_empty() {
+            validate_score_outputs(requests, &mut score_outputs)?;
+        }
+        let output_payloads = result.take_output_payloads();
+        let planned_outputs = result.plan().planned_outputs();
+        let mut request_outputs = Vec::with_capacity(requests.len());
+        for (idx, request) in requests.iter().enumerate() {
+            let desc = planned_outputs
+                .get(idx)
+                .map(ActivationDesc::from_skippy)
+                .transpose()?;
+            let payload = output_payloads.get(idx).cloned().unwrap_or_default();
+            let frame = match desc {
+                Some(desc) => ActivationFrame { desc, payload },
+                None => {
+                    output_activation_frame_from(&first_model, request.token_ids.len(), 1, None)?
+                }
+            };
+            request_outputs.push(frame);
+        }
         Ok((
             IterationBatchOutput {
                 request_outputs,
@@ -343,45 +448,6 @@ impl StageSession {
     }
 }
 
-// Every pointer borrows storage owned by the caller for the entire native call.
-/// Borrow request buffers into the C ABI layout for one native iteration.
-fn raw_iteration_requests(
-    requests: &[IterationBatchRequest<'_>],
-    sampling: &[Option<RawSamplingConfig>],
-    inputs: &[RawInputFrame],
-    readouts: &[skippy_ffi::TokenScoreRequest],
-) -> Vec<RawIterationRequest> {
-    requests
-        .iter()
-        .zip(sampling)
-        .zip(inputs)
-        .enumerate()
-        .map(
-            |(index, ((request, sampling), input))| RawIterationRequest {
-                session: request.session.raw,
-                token_ids: request.token_ids.as_ptr(),
-                token_count: request.token_ids.len(),
-                positions: if request.positions.is_empty() {
-                    ptr::null()
-                } else {
-                    request.positions.as_ptr()
-                },
-                position_count: request.positions.len(),
-                sampling: sampling
-                    .as_ref()
-                    .map_or(ptr::null(), |config| config as *const _),
-                input_desc: raw_input_desc_ptr(input),
-                input_payload: input.1,
-                sample_last: request.sample_last,
-                readout: readouts
-                    .get(index)
-                    .filter(|readout| readout.token_count > 0)
-                    .map_or(ptr::null(), |readout| readout as *const _),
-            },
-        )
-        .collect()
-}
-
 /// Advance session token counts only for requests that actually completed.
 fn advance_iteration_counts(requests: &mut [IterationBatchRequest<'_>]) -> Result<()> {
     // Native already advanced all sessions. Do not update only a subset of the
@@ -402,6 +468,11 @@ fn advance_iteration_counts(requests: &mut [IterationBatchRequest<'_>]) -> Resul
     let mut first_row = 0usize;
     for (request, count) in requests.iter_mut().zip(counts) {
         request.session.token_count = count;
+        request
+            .session
+            .token_history
+            .extend_from_slice(request.token_ids);
+        request.session.sync_native_session_position(count)?;
         let rows = request.token_ids.len();
         let decoded = DecodedRows::for_prefill(rows, request.positions).offset(first_row);
         match request.phase {
@@ -431,30 +502,6 @@ fn validate_score_outputs(
         }
     }
     Ok(())
-}
-
-/// Read each completed request's activation frame from the native iteration result.
-fn iteration_frames(
-    payloads: Vec<Vec<u8>>,
-    descriptors: Vec<RawActivationDesc>,
-    sizes: Vec<usize>,
-) -> Result<Vec<ActivationFrame>> {
-    payloads
-        .into_iter()
-        .zip(descriptors)
-        .zip(sizes)
-        .map(|((mut payload, desc), size)| {
-            anyhow::ensure!(
-                size <= payload.len(),
-                "native iteration output exceeds its buffer"
-            );
-            payload.truncate(size);
-            Ok(ActivationFrame {
-                desc: desc.into(),
-                payload,
-            })
-        })
-        .collect()
 }
 
 /// Decide whether an output-bearing request should emit a sampled token.

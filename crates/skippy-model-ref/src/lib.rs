@@ -16,6 +16,27 @@ pub fn is_safetensors_model_ref(reference: &str) -> bool {
     reference.ends_with(".safetensors") || reference.ends_with(".safetensors.index.json")
 }
 
+/// `true` when a reference or selector names a whisper.cpp speech model file,
+/// which uses the `.bin` extension. Like [`is_safetensors_model_ref`], the
+/// query/fragment suffix is dropped before the check.
+pub fn is_speech_ggml_reference(reference: &str) -> bool {
+    reference
+        .trim()
+        .split(['?', '#'])
+        .next()
+        .unwrap_or_default()
+        .to_ascii_lowercase()
+        .ends_with(".bin")
+}
+
+/// The stable distribution identity of a whisper.cpp speech model file: the
+/// file name without its `.bin` extension.
+pub fn normalize_speech_distribution_id(file: &str) -> Option<String> {
+    let basename = Path::new(file).file_name()?.to_str()?;
+    let stem = basename.strip_suffix(".bin")?;
+    (!stem.is_empty()).then(|| stem.to_string())
+}
+
 /// Reject checkpoint references before invoking the GGUF reader. A GGUF part
 /// may have an extensionless name, such as a content-addressed Hub blob.
 pub fn validate_gguf_model_path(path: &Path) -> Result<(), String> {

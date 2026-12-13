@@ -17,8 +17,10 @@ LLAMA_STAGE_BUILD_TESTS="${LLAMA_STAGE_BUILD_TESTS:-OFF}"
 LLAMA_STAGE_FULL_REPLAY="${LLAMA_STAGE_FULL_REPLAY:-OFF}"
 LLAMA_STAGE_UPSTREAM_TESTS="${LLAMA_STAGE_UPSTREAM_TESTS:-OFF}"
 LLAMA_STAGE_WORKLOAD_ORACLE="${LLAMA_STAGE_WORKLOAD_ORACLE:-OFF}"
-# Speech recognition folds pinned whisper.cpp into libllama on this tree's
-# ggml. OFF builds a runtime whose skippy_asr_* calls report UNSUPPORTED.
+# Speech recognition builds pinned whisper.cpp out-of-tree against this
+# build's ggml targets, where skippy_api reaches it through whisper.h. OFF
+# builds a runtime without it: skippy::asr_supported() then reports false and
+# every ASR call fails as unsupported.
 SKIPPY_SPEECH_RECOGNITION="${SKIPPY_SPEECH_RECOGNITION:-ON}"
 WHISPER_SOURCE_DIR="${WHISPER_WORKDIR:-$ROOT/.deps/whisper.cpp}"
 LLAMA_BUILD_TESTS=OFF
@@ -210,6 +212,9 @@ dynamic_library_name_groups() {
   case "$(uname -s)" in
     Darwin)
       printf '%s\n' libllama.dylib libllama-common.dylib libmtmd.dylib
+      if [[ "$SKIPPY_SPEECH_RECOGNITION" == "ON" ]]; then
+        printf '%s\n' libwhisper.dylib
+      fi
       ;;
     MINGW*|MSYS*|CYGWIN*)
       # CMake's MinGW generator normally prefixes these DLLs with "lib";
@@ -219,9 +224,15 @@ dynamic_library_name_groups() {
         'libllama.dll|llama.dll' \
         'libllama-common.dll|llama-common.dll' \
         'libmtmd.dll|mtmd.dll'
+      if [[ "$SKIPPY_SPEECH_RECOGNITION" == "ON" ]]; then
+        printf '%s\n' 'libwhisper.dll|whisper.dll'
+      fi
       ;;
     *)
       printf '%s\n' libllama.so libllama-common.so libmtmd.so
+      if [[ "$SKIPPY_SPEECH_RECOGNITION" == "ON" ]]; then
+        printf '%s\n' libwhisper.so
+      fi
       ;;
   esac
 }
@@ -428,10 +439,10 @@ case "$LLAMA_BACKEND" in
       echo "CUDA toolkit compiler was not found; set CUDACXX, CMAKE_CUDA_COMPILER, NVCC, or put nvcc on PATH" >&2
       exit 1
     fi
-    # CUDA graphs were turned off at the 26394b4e67 pin, whose graph-capture
-    # path could abort while updating a captured graph under a warmed
-    # multi-request workload (#1977). Built in, they can still be turned off
-    # on a node at run time with GGML_CUDA_DISABLE_GRAPHS=1 (#2202).
+    # CUDA graphs are built in below. The graph-capture path at an older
+    # pin, 26394b4e67, could abort while updating a captured graph under a
+    # warmed multi-request workload. A node can turn graphs off at run time
+    # with GGML_CUDA_DISABLE_GRAPHS=1.
     CMAKE_ARGS+=(-DGGML_CUDA=ON -DGGML_CUDA_GRAPHS=ON)
     if [[ -n "${CUDACXX:-}" ]]; then
       CMAKE_ARGS+=(-DCMAKE_CUDA_COMPILER="$CUDACXX")
@@ -513,7 +524,6 @@ fi
 WHISPER_PIN=""
 if [[ "$SKIPPY_SPEECH_RECOGNITION" == "ON" ]]; then
   WHISPER_PIN="$(tr -d '[:space:]' < "$ROOT/llama_cpp/whisper-upstream.txt")"
-  CMAKE_ARGS+=(-DSKIPPY_WHISPER_SOURCE_DIR="$WHISPER_SOURCE_DIR")
 fi
 
 if [[ "$#" -gt 0 ]]; then
@@ -537,6 +547,7 @@ normalize_build_stamp_arg() {
 CURRENT_BUILD_STAMP="$(
   printf 'stamp-version=3\n'
   printf 'patched-sha=%s\n' "$PATCHED_SHA"
+  printf 'speech-recognition=%s\n' "$SKIPPY_SPEECH_RECOGNITION"
   printf 'whisper-sha=%s\n' "$WHISPER_PIN"
   printf 'backend=%s\n' "$LLAMA_BACKEND"
   printf 'link-mode=%s\n' "$LLAMA_LINK_MODE"
@@ -604,53 +615,31 @@ if [[ "$LLAMA_STAGE_WORKLOAD_ORACLE" == "ON" ]]; then
 fi
 if [[ "$LLAMA_STAGE_BUILD_TESTS" == "ON" ]]; then
   BUILD_TARGETS+=(
-    skippy-backend-sample-capacity
     skippy-graph-build-inputs
     skippy-hardware-application-probe
     skippy-model-fixture-generator
     skippy-model-loader-accounting
     skippy-runtime-events-test
-    skippy-sampling-history
-    skippy-concurrent-sampling
-    skippy-selected-logits
     skippy-noalloc-graph-planning
     skippy-recurrent-retention
     skippy-renamed-multishard-planning
     skippy-stage-slice-plan
-    skippy-verify-rollback
   )
 fi
 if [[ "$LLAMA_STAGE_FULL_REPLAY" == "ON" ]]; then
   # Typed activation-frontier coverage lives in the graph-build-inputs and
   # stage-slice-plan probes above; the old activation-layout target is retired.
   BUILD_TARGETS+=(
-    test-skippy-activation-validation
     test-skippy-cachegen-import
     test-skippy-kv-cells-contiguous
     test-skippy-kv-page-export
     test-skippy-kv-rows-aligned
     test-skippy-kv-place-together
     test-skippy-kv-release-compact
-    test-skippy-task-pool
     test-skippy-model-loader-accounting
     test-skippy-recurrent-state-roundtrip
-    test-skippy-rerank-template
-    test-skippy-sampling-suppress
     test-skippy-tracing
-    test-skippy-verify-checkpoint-retirement
   )
-  # tests/CMakeLists.txt skips these two targets on Windows shared builds
-  # because they link internal llama symbols directly.
-  case "$(uname -s)" in
-    MINGW*|MSYS*|CYGWIN*)
-      if [[ "$LLAMA_LINK_MODE" != "dynamic" ]]; then
-        BUILD_TARGETS+=(test-skippy-receipt-classify test-skippy-receipt-draw)
-      fi
-      ;;
-    *)
-      BUILD_TARGETS+=(test-skippy-receipt-classify test-skippy-receipt-draw)
-      ;;
-  esac
   if [[ "$LLAMA_BACKEND" == "metal" ]]; then
     # test-backend-ops runs as the ctest skippy_backend_ops_kv_rows
     BUILD_TARGETS+=(test-skippy-cachegen-metal test-skippy-tracing-metal test-skippy-q4-scale-metal test-backend-ops)
@@ -669,6 +658,139 @@ if [[ "$LLAMA_STAGE_UPSTREAM_TESTS" == "ON" && ${#REQUESTED_TARGETS[@]} == 0 ]];
 else
   # Explicit targets add to the required ABI closure/probes without building every upstream executable.
   cmake --build "$LLAMA_BUILD_DIR" --config "${CMAKE_BUILD_TYPE:-Release}" --parallel "$(detect_jobs)" --target "${BUILD_TARGETS[@]}"
+fi
+
+WHISPER_BUILD_DIR="$LLAMA_BUILD_DIR/whisper"
+WHISPER_GGML_CMAKE_DIR="$LLAMA_BUILD_DIR/whisper-ggml-cmake"
+if [[ "$SKIPPY_SPEECH_RECOGNITION" == "ON" && ${#REQUESTED_TARGETS[@]} == 0 ]]; then
+  if [[ -f "$WHISPER_BUILD_DIR/CMakeCache.txt" ]]; then
+    whisper_cached_generator="$(sed -n 's/^CMAKE_GENERATOR:INTERNAL=//p' "$WHISPER_BUILD_DIR/CMakeCache.txt" | head -n 1)"
+    if [[ -n "$whisper_cached_generator" && "$whisper_cached_generator" != "$SELECTED_CMAKE_GENERATOR" ]]; then
+      echo "clearing stale whisper CMake cache in $WHISPER_BUILD_DIR (configured with '$whisper_cached_generator', now using '$SELECTED_CMAKE_GENERATOR')"
+      rm -rf "$WHISPER_BUILD_DIR"
+    fi
+  fi
+
+  mkdir -p "$WHISPER_GGML_CMAKE_DIR"
+  cat > "$WHISPER_GGML_CMAKE_DIR/ggml-config.cmake" <<'EOF'
+set(ggml_FOUND TRUE)
+if(NOT TARGET ggml::ggml)
+  set(_skippy_ggml_lib_dirs
+    "${SKIPPY_GGML_BUILD_DIR}/ggml/src"
+    "${SKIPPY_GGML_BUILD_DIR}/ggml/src/ggml-cpu"
+    "${SKIPPY_GGML_BUILD_DIR}/bin"
+  )
+  unset(_skippy_ggml_lib CACHE)
+  find_library(_skippy_ggml_lib
+    NAMES ggml libggml
+    PATHS ${_skippy_ggml_lib_dirs}
+    PATH_SUFFIXES "" Release Debug RelWithDebInfo MinSizeRel
+    NO_DEFAULT_PATH
+    REQUIRED)
+  unset(_skippy_ggml_base_lib CACHE)
+  find_library(_skippy_ggml_base_lib
+    NAMES ggml-base libggml-base
+    PATHS ${_skippy_ggml_lib_dirs}
+    PATH_SUFFIXES "" Release Debug RelWithDebInfo MinSizeRel
+    NO_DEFAULT_PATH
+    REQUIRED)
+  unset(_skippy_ggml_cpu_lib CACHE)
+  find_library(_skippy_ggml_cpu_lib
+    NAMES ggml-cpu libggml-cpu
+    PATHS ${_skippy_ggml_lib_dirs}
+    PATH_SUFFIXES "" Release Debug RelWithDebInfo MinSizeRel
+    NO_DEFAULT_PATH
+    REQUIRED)
+
+  add_library(ggml::ggml-base UNKNOWN IMPORTED)
+  set_target_properties(ggml::ggml-base PROPERTIES
+    IMPORTED_LOCATION "${_skippy_ggml_base_lib}"
+    INTERFACE_INCLUDE_DIRECTORIES "${SKIPPY_GGML_SOURCE_DIR}/include"
+  )
+
+  add_library(ggml::ggml-cpu UNKNOWN IMPORTED)
+  set_target_properties(ggml::ggml-cpu PROPERTIES
+    IMPORTED_LOCATION "${_skippy_ggml_cpu_lib}"
+    INTERFACE_INCLUDE_DIRECTORIES "${SKIPPY_GGML_SOURCE_DIR}/include"
+    INTERFACE_LINK_LIBRARIES "ggml::ggml-base"
+  )
+
+  add_library(ggml::ggml UNKNOWN IMPORTED)
+  set_target_properties(ggml::ggml PROPERTIES
+    IMPORTED_LOCATION "${_skippy_ggml_lib}"
+    INTERFACE_INCLUDE_DIRECTORIES "${SKIPPY_GGML_SOURCE_DIR}/include"
+    INTERFACE_LINK_LIBRARIES "ggml::ggml-base;ggml::ggml-cpu"
+  )
+
+  if(BUILD_SHARED_LIBS)
+    set_property(TARGET ggml::ggml-base APPEND PROPERTY INTERFACE_COMPILE_DEFINITIONS "GGML_SHARED")
+    set_property(TARGET ggml::ggml APPEND PROPERTY INTERFACE_COMPILE_DEFINITIONS "GGML_SHARED")
+  endif()
+endif()
+EOF
+
+  WHISPER_CMAKE_ARGS=(
+    -G "$SELECTED_CMAKE_GENERATOR"
+    -S "$WHISPER_SOURCE_DIR"
+    -B "$WHISPER_BUILD_DIR"
+    -DCMAKE_BUILD_TYPE="${CMAKE_BUILD_TYPE:-Release}"
+    -DBUILD_SHARED_LIBS="$(if [[ "$LLAMA_LINK_MODE" == "dynamic" ]]; then echo ON; else echo OFF; fi)"
+    -DCMAKE_POSITION_INDEPENDENT_CODE=ON
+    -DWHISPER_USE_SYSTEM_GGML=ON
+    -Dggml_DIR="$WHISPER_GGML_CMAKE_DIR"
+    -DSKIPPY_GGML_BUILD_DIR="$LLAMA_BUILD_DIR"
+    -DSKIPPY_GGML_SOURCE_DIR="$LLAMA_WORKDIR/ggml"
+    -DWHISPER_BUILD_EXAMPLES=OFF
+    -DWHISPER_BUILD_TESTS=OFF
+    -DWHISPER_BUILD_SERVER=OFF
+    -DWHISPER_ALL_WARNINGS=OFF
+    -DWHISPER_CURL=OFF
+    -DWHISPER_SDL2=OFF
+  )
+  if [[ "$(uname -s)" == Darwin ]]; then
+    WHISPER_CMAKE_ARGS+=("-DCMAKE_OSX_DEPLOYMENT_TARGET=$MACOSX_DEPLOYMENT_TARGET")
+  fi
+  if [[ "$LLAMA_LINK_MODE" == "static" ]]; then
+    case "$(uname -s)" in
+      MINGW*|MSYS*|CYGWIN*)
+        WHISPER_CMAKE_ARGS+=(
+          -UCMAKE_C_FLAGS
+          -UCMAKE_CXX_FLAGS
+          "-DCMAKE_C_FLAGS_INIT=$PREFIX_MAP_FLAGS"
+          "-DCMAKE_CXX_FLAGS_INIT=$PREFIX_MAP_FLAGS"
+        )
+        ;;
+      *)
+        WHISPER_CMAKE_ARGS+=(
+          "-DCMAKE_C_FLAGS=$PREFIX_MAP_FLAGS"
+          "-DCMAKE_CXX_FLAGS=$PREFIX_MAP_FLAGS"
+        )
+        ;;
+    esac
+  fi
+  if [[ "$LLAMA_STAGE_TARGET" == aarch64-pc-windows-msvc ]]; then
+    WHISPER_CMAKE_ARGS+=(
+      -DCMAKE_SYSTEM_NAME=Windows
+      -DCMAKE_SYSTEM_PROCESSOR=ARM64
+      -DCMAKE_C_COMPILER=clang
+      -DCMAKE_CXX_COMPILER=clang++
+      -DCMAKE_C_COMPILER_TARGET=arm64-pc-windows-msvc
+      -DCMAKE_CXX_COMPILER_TARGET=arm64-pc-windows-msvc
+      -DCMAKE_ASM_COMPILER_TARGET=arm64-pc-windows-msvc
+      -DCMAKE_CXX_FLAGS_INIT=-DPATH_MAX=4096
+    )
+  fi
+  if [[ "$USE_SCCACHE" != "0" && -n "$SCCACHE_BIN" ]]; then
+    WHISPER_CMAKE_ARGS+=(
+      -DCMAKE_C_COMPILER_LAUNCHER="$SCCACHE_BIN"
+      -DCMAKE_CXX_COMPILER_LAUNCHER="$SCCACHE_BIN"
+    )
+  fi
+
+  cmake "${WHISPER_CMAKE_ARGS[@]}"
+  cmake --build "$WHISPER_BUILD_DIR" --config "${CMAKE_BUILD_TYPE:-Release}" --parallel "$(detect_jobs)" --target whisper
+elif [[ "$SKIPPY_SPEECH_RECOGNITION" == "OFF" ]]; then
+  rm -rf "$WHISPER_BUILD_DIR" "$WHISPER_GGML_CMAKE_DIR"
 fi
 
 if [[ "$BUILD_ONLY" == "1" ]]; then

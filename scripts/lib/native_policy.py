@@ -89,7 +89,7 @@ def forbidden(name):
     return "metal.framework" in lower or basename(lower).startswith((
         "libcuda", "libcublas", "libnccl", "libamdhip", "libhip", "libhsa-", "nvcuda",
         "cudart", "cublas", "amdhip", "hipblas", "rocblas", "libvulkan", "vulkan-",
-        "ggml", "libggml", "llama", "libllama",
+        "ggml", "libggml", "llama", "libllama", "whisper", "libwhisper",
     ))
 
 

@@ -94,13 +94,14 @@ skippy-llama-api-tidy:
 | `skippy-no-void-silencing` | `(void)x` on a local with no other use is a dead computation | the `(void)imports…` blocks in materialize/clone |
 | `skippy-no-process-wide-state` | no mutable namespace-scope/static-local state outside the allowlist | the memo index (P3-5) |
 | `skippy-rust-string-lossy` | native text crosses the bridge through `rust::String::lossy` | every `rust::String(message)` before 136020b3 |
-| `skippy-boundary-isolation` | tree-wide | native includes, calls and types live only in src/llama, include/llama, tools, benchmarks, skippy-sys/cpp (TYPE-RULES.md §0) |
+| `skippy-boundary-isolation` | tree-wide | native includes, calls and types live only in src/llama, include/llama, src/laya, tools, benchmarks, skippy-sys/cpp (TYPE-RULES.md §0) |
 | `skippy-no-throwing-accessor` | tree-wide | `.value()` never appears; results compose (TYPE-RULES.md §4) |
 | `skippy-no-failure-optional` | tree-wide | `std::optional<E>`-as-failure is banned; the failure-only spelling is `std::expected<void, E>` (TYPE-RULES.md §4) |
 | `skippy-no-mutex` | tree-wide (C++) | no lock on shared state — RCU snapshots and CAS; `std::once_flag` for process init is allowed; the Rust serialiser is pinned by the thread-model test (TYPE-RULES.md §3.2) |
 | `skippy-no-raw-pointer` | tree-wide | views over raw pointers; raw pointers only in owning cells and the ABI struct (TYPE-RULES.md §4) |
 | `skippy-explicit-narrowing` | an integer cast that can lose value is `narrow<>()`, a fitting constant, or carries `// bounded by …` | `arena_put` ×2, the three layer casts |
 | `skippy-const-native-mutation` | a const method never hands a member to a native function through a non-const pointer | AGENTS "const means what it says" |
+| `skippy-span-buffer-extent` | `std::span` over a fixed-extent buffer takes its extent from the buffer, not a runtime count | PR #2907 finding #8 (`float scores[256]` spanned by selection size) |
 
 Every check's `.h` carries the rule, the option list and the finding it maps to.
 

@@ -4,4 +4,5 @@
 #include "llama/batch_limit.h"
 #include "llama/classifier_head.h"
 #include "llama/context_capacity.h"
+#include "llama/prepared_export.h"
 #include "llama/sized_type.h"

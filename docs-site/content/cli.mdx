@@ -93,9 +93,33 @@ run its full path, such as `skippy models download --help`.
 | `--prefix-cache-checkpoint-ram SIZE` | Set the native L1 recurrent-checkpoint budget. The default is 1 GiB. |
 | `--prefix-cache-ram SIZE` | Set the separate L2 host-RAM budget for disk fills. Use `off` to disable L2. |
 | `--mmproj PATH` | Select a multimodal projector GGUF. By default, Skippy looks for a matching installed projector. |
+| `--speech-device DEVICE` | ggml backend device for a Whisper speech model: `auto` (default) uses the first GPU when one exists, `cpu` the CPU, or a backend name such as `MTL0`. |
+| `--speech-lanes N` | Maximum concurrent transcriptions for a Whisper speech model; each holds its own decoder state. Defaults to 2. |
 | `--on-demand` | Defer an unsplit model's native load until the first inference request. Eager loading is the default. |
 | `--idle-evict-secs N` | Release an unsplit model after 1–86,400 idle seconds. Omit to disable idle eviction. |
 | `--residency-budget-bytes N` | Set the positive admission budget in bytes for model residency. Defaults to the identified model's source size. |
+
+### Serve a Whisper speech model
+
+Skippy detects a whisper.cpp model file (`ggml-*.bin`) by its header and serves
+it as speech recognition instead of text generation. Point `--model` at a
+Hugging Face reference to the file, or `--model-path` at a local copy.
+
+```bash
+skippy serve --model ggerganov/whisper.cpp:ggml-large-v3-turbo-q5_0.bin
+# or: skippy serve --model-path /models/ggml-large-v3-turbo-q5_0.bin
+
+curl -sS http://127.0.0.1:9337/v1/audio/transcriptions \
+  -F model=ggml-large-v3-turbo-q5_0.bin -F file=@recording.wav
+```
+
+The model serves `/v1/audio/transcriptions`, `/v1/audio/translations`, and live
+transcription over `/v1/realtime`, and refuses every other surface, including
+chat. The served model ID defaults to the file name; set `--model-id` to
+change it. Generation controls such as `--ctx-size`, `--mmproj`, and
+`--gpu-id` do not apply; select the device with `--speech-device` and bound
+concurrency with `--speech-lanes`. The same keys work in a settings TOML under
+`[media]` as `speech_device` and `speech_lanes`.
 
 Run `skippy serve --help` for the full serving flag list. The serving docs
 cover TOML keys, environment variables, and tuning controls.

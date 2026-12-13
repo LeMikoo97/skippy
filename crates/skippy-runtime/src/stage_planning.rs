@@ -1,34 +1,11 @@
-use crate::native_timing::native_call;
 use std::collections::BTreeMap;
-use std::ffi::CString;
 use std::path::{Path, PathBuf};
-use std::ptr;
 
 use anyhow::{Context, Result};
 use sha2::{Digest, Sha256};
 use skippy_model_ref::split_gguf_shard_info;
 
-use crate::{ModelInfo, RuntimeConfig, ensure_ok};
-
-struct Planner(*mut skippy_ffi::StagePlanner);
-
-impl Drop for Planner {
-    fn drop(&mut self) {
-        if !self.0.is_null() {
-            unsafe { skippy_ffi::skippy_stage_planner_free(self.0) };
-        }
-    }
-}
-
-struct Plan(*mut skippy_ffi::StagePlan);
-
-impl Drop for Plan {
-    fn drop(&mut self) {
-        if !self.0.is_null() {
-            unsafe { skippy_ffi::skippy_stage_plan_free(self.0) };
-        }
-    }
-}
+use crate::{ModelInfo, RuntimeConfig};
 
 struct TensorDescriptor {
     name: String,
@@ -143,62 +120,49 @@ fn plan_gguf_stage_runtime_plans_impl(
     anyhow::ensure!(!tensors.is_empty(), "GGUF tensor inventory is empty");
 
     let package_id = package_id(&shard_paths, &tensors);
-    let package_id = CString::new(package_id).expect("package identity contains no NUL");
     let shard_paths = shard_paths
         .iter()
         .map(|path| {
-            CString::new(path.to_string_lossy().as_bytes()).with_context(|| {
-                format!(
-                    "GGUF shard path contains an interior NUL: {}",
-                    path.display()
-                )
-            })
+            let rendered = path.to_string_lossy().into_owned();
+            anyhow::ensure!(
+                !rendered.contains('\0'),
+                "GGUF shard path contains an interior NUL: {}",
+                path.display()
+            );
+            Ok(rendered)
         })
         .collect::<Result<Vec<_>>>()?;
-    let shard_path_ptrs = shard_paths
-        .iter()
-        .map(|path| path.as_ptr())
-        .collect::<Vec<_>>();
-    let tensor_names = tensors
+    let planner_tensors = tensors
         .iter()
         .map(|tensor| {
-            CString::new(tensor.name.as_bytes()).context("tensor name contains an interior NUL")
-        })
-        .collect::<Result<Vec<_>>>()?;
-    let raw_tensors = tensors
-        .iter()
-        .enumerate()
-        .map(|(index, tensor)| {
-            let mut dimensions = [0_i64; skippy_ffi::STAGE_PLAN_MAX_DIMS];
             anyhow::ensure!(
-                !tensor.dimensions.is_empty()
-                    && tensor.dimensions.len() <= skippy_ffi::STAGE_PLAN_MAX_DIMS,
+                !tensor.name.contains('\0'),
+                "tensor name contains an interior NUL"
+            );
+            let dimensions = tensor
+                .dimensions
+                .iter()
+                .map(|dimension| {
+                    let dim = i64::try_from(*dimension).with_context(|| {
+                        format!("tensor {:?} dimension exceeds i64", tensor.name)
+                    })?;
+                    anyhow::ensure!(dim > 0, "tensor {:?} has an empty dimension", tensor.name);
+                    Ok(dim)
+                })
+                .collect::<Result<Vec<_>>>()?;
+            anyhow::ensure!(
+                !dimensions.is_empty(),
                 "tensor {:?} has unsupported rank {}",
                 tensor.name,
                 tensor.dimensions.len()
             );
-            for (destination, source) in dimensions.iter_mut().zip(&tensor.dimensions) {
-                *destination = i64::try_from(*source)
-                    .with_context(|| format!("tensor {:?} dimension exceeds i64", tensor.name))?;
-                anyhow::ensure!(
-                    *destination > 0,
-                    "tensor {:?} has an empty dimension",
-                    tensor.name
-                );
-            }
-            Ok(skippy_ffi::StagePlannerTensorV1 {
-                abi_version: skippy_ffi::STAGE_PLANNER_TENSOR_V1_ABI_VERSION,
-                struct_size: u32::try_from(std::mem::size_of::<skippy_ffi::StagePlannerTensorV1>())
-                    .expect("stage planner tensor descriptor size fits u32"),
-                tensor_id: tensor_names[index].as_ptr(),
-                native_name: tensor_names[index].as_ptr(),
+            Ok(skippy::StagePlannerTensor {
+                tensor_id: tensor.name.clone(),
+                native_name: tensor.name.clone(),
                 ggml_type: i32::try_from(tensor.ggml_type)
                     .context("GGML tensor type exceeds i32")?,
-                dimension_count: u32::try_from(tensor.dimensions.len())
-                    .expect("validated tensor rank fits u32"),
                 dimensions,
                 split_no: tensor.split_no,
-                reserved: 0,
                 data_offset: tensor.data_offset,
                 stored_length: tensor.stored_length,
             })
@@ -208,103 +172,59 @@ fn plan_gguf_stage_runtime_plans_impl(
     let batched_tokens = lane_count
         .checked_mul(8)
         .context("batched stage planning token count overflow")?;
-    let profile_specs = [
+    let profiles = [
         ("batched", batched_tokens, lane_count, batched_tokens),
         ("decode", lane_count, lane_count, lane_count),
         ("prefill", 8, 1, 8),
-    ];
-    let profile_names = profile_specs
-        .iter()
-        .map(|(name, ..)| CString::new(*name).expect("fixed profile ID contains no NUL"))
-        .collect::<Vec<_>>();
-    let profiles = profile_specs
-        .iter()
-        .enumerate()
-        .map(
-            |(index, (_, n_tokens, n_sequences, n_outputs))| skippy_ffi::StagePlannerProfileV1 {
-                abi_version: skippy_ffi::STAGE_PLANNER_PROFILE_V1_ABI_VERSION,
-                struct_size:
-                    u32::try_from(std::mem::size_of::<skippy_ffi::StagePlannerProfileV1>())
-                        .expect("stage planner profile descriptor size fits u32"),
-                profile_id: profile_names[index].as_ptr(),
-                n_tokens: *n_tokens,
-                n_sequences: *n_sequences,
-                n_outputs: *n_outputs,
-                n_recurrent_rollback_sequences: 0,
-            },
-        )
-        .collect::<Vec<_>>();
+    ]
+    .into_iter()
+    .map(
+        |(profile_id, n_tokens, n_sequences, n_outputs)| skippy::StagePlannerProfile {
+            profile_id: profile_id.to_owned(),
+            n_tokens,
+            n_sequences,
+            n_outputs,
+            n_recurrent_rollback_sequences: 0,
+        },
+    )
+    .collect::<Vec<_>>();
 
     let mut graph_identity = Sha256::new();
     graph_identity.update(b"skippy-correctness-graph-configuration:v1\0");
     graph_identity.update(ctx_size.to_le_bytes());
     graph_identity.update(lane_count.to_le_bytes());
-    let graph_configuration_id = CString::new(format!(
+    let graph_configuration_id = format!(
         "skippy-graph-configuration:v1:{}",
         hex::encode(graph_identity.finalize())
-    ))
-    .expect("graph configuration identity contains no NUL");
-    let backend_id = CString::new("correctness").expect("fixed backend ID contains no NUL");
-    let config = skippy_ffi::StagePlannerConfigV1 {
-        abi_version: skippy_ffi::STAGE_PLANNER_CONFIG_V1_ABI_VERSION,
-        struct_size: u32::try_from(std::mem::size_of::<skippy_ffi::StagePlannerConfigV1>())
-            .expect("stage planner config size fits u32"),
-        package_id: package_id.as_ptr(),
-        shard_paths: shard_path_ptrs.as_ptr(),
-        shard_count: shard_path_ptrs.len(),
-        tensors: raw_tensors.as_ptr(),
-        tensor_count: raw_tensors.len(),
-        profiles: profiles.as_ptr(),
-        profile_count: profiles.len(),
-        graph_configuration_id: graph_configuration_id.as_ptr(),
-        backend_id: backend_id.as_ptr(),
-    };
-    let mut planner = ptr::null_mut();
-    let mut error = ptr::null_mut();
-    let status = unsafe {
-        native_call!(skippy_stage_planner_create_v1(
-            &config,
-            &mut planner,
-            &mut error
-        ))
-    };
-    if let Err(error) = ensure_ok(status, error).context("create native stage planner") {
-        if !planner.is_null() {
-            unsafe { skippy_ffi::skippy_stage_planner_free(planner) };
-        }
-        return Err(error);
-    }
-    anyhow::ensure!(
-        !planner.is_null(),
-        "native stage planner returned a null handle"
     );
-    let planner = Planner(planner);
-
-    let plans = ranges
+    let config = skippy::StagePlannerConfig {
+        package_id,
+        shard_paths,
+        tensors: planner_tensors,
+        profiles,
+        graph_configuration_id,
+        backend_id: "correctness".to_owned(),
+    };
+    let layer_ranges = ranges
         .iter()
-        .map(|(layer_start, layer_end)| realize_plan(&planner, *layer_start, *layer_end))
+        .map(|&(layer_start, layer_end)| {
+            Ok(skippy::StageLayerRange {
+                start: i32::try_from(layer_start).context("stage layer start exceeds i32")?,
+                end: i32::try_from(layer_end).context("stage layer end exceeds i32")?,
+            })
+        })
         .collect::<Result<Vec<_>>>()?;
-    if validate_chain {
-        let plan_ptrs = plans
-            .iter()
-            .map(|plan| plan.0.cast_const())
-            .collect::<Vec<_>>();
-        let mut error = ptr::null_mut();
-        let status = unsafe {
-            native_call!(skippy_stage_plan_validate_chain_v1(
-                plan_ptrs.as_ptr(),
-                plan_ptrs.len(),
-                &mut error,
-            ))
-        };
-        ensure_ok(status, error).context("validate native stage plan chain")?;
-    }
 
-    plans
-        .iter()
+    let realized = skippy::plan_gguf_stages(&config, &layer_ranges, validate_chain)
+        .map_err(|error| anyhow::anyhow!("{error}"))
+        .context("plan native GGUF stages")?;
+
+    realized
+        .into_iter()
         .enumerate()
         .map(|(index, plan)| {
-            runtime_plan(plan).with_context(|| format!("read stage {index} runtime plan"))
+            materialize_runtime_plan(plan)
+                .with_context(|| format!("read stage {index} runtime plan"))
         })
         .collect()
 }
@@ -437,69 +357,32 @@ fn hash_len_prefixed(hash: &mut Sha256, value: &[u8]) {
     hash.update(value);
 }
 
-fn realize_plan(planner: &Planner, layer_start: u32, layer_end: u32) -> Result<Plan> {
-    let mut plan = ptr::null_mut();
-    let mut error = ptr::null_mut();
-    let layer_start = i32::try_from(layer_start).context("stage layer start exceeds i32")?;
-    let layer_end = i32::try_from(layer_end).context("stage layer end exceeds i32")?;
-    let status = unsafe {
-        native_call!(skippy_stage_planner_realize_v1(
-            planner.0,
-            layer_start,
-            layer_end,
-            &mut plan,
-            &mut error,
-        ))
-    };
-    if let Err(error) = ensure_ok(status, error).context("realize native stage plan") {
-        if !plan.is_null() {
-            unsafe { skippy_ffi::skippy_stage_plan_free(plan) };
-        }
-        return Err(error);
-    }
-    anyhow::ensure!(!plan.is_null(), "native stage planner returned a null plan");
-    Ok(Plan(plan))
-}
+type ActivationFrontier = (Vec<String>, Vec<String>, Vec<String>, Vec<String>);
 
-fn resident_tensor_names(plan: &Plan) -> Result<Vec<String>> {
-    let descriptor = plan_descriptor(plan)?;
-    let count = usize::try_from(descriptor.resident_tensor_count)
-        .context("native resident tensor count exceeds usize")?;
-    anyhow::ensure!(count > 0, "native stage plan has no resident tensors");
-    let mut names = Vec::with_capacity(count);
-    for index in 0..count {
-        let mut value = unsafe { std::mem::zeroed::<skippy_ffi::StagePlanValueDescV1>() };
-        let mut error = ptr::null_mut();
-        let status = unsafe {
-            skippy_ffi::skippy_stage_plan_resident_tensor_at_v1(
-                plan.0, index, &mut value, &mut error,
-            )
-        };
-        ensure_ok(status, error).with_context(|| format!("read native resident tensor {index}"))?;
-        anyhow::ensure!(
-            value.abi_version == skippy_ffi::STAGE_PLAN_VALUE_DESC_V1_ABI_VERSION
-                && usize::try_from(value.struct_size).ok()
-                    == Some(std::mem::size_of::<skippy_ffi::StagePlanValueDescV1>()),
-            "native resident tensor descriptor ABI mismatch"
-        );
-        names.push(read_plan_string(plan.0, value.identity)?);
-    }
+fn materialize_runtime_plan(plan: skippy::RealizedStagePlan) -> Result<GgufStageRuntimePlan> {
     anyhow::ensure!(
-        names.windows(2).all(|window| window[0] < window[1]),
+        !plan.profiles.is_empty(),
+        "native stage plan has no profiles"
+    );
+    anyhow::ensure!(
+        !plan.resident_tensor_names.is_empty(),
+        "native stage plan has no resident tensors"
+    );
+    anyhow::ensure!(
+        plan.resident_tensor_names
+            .windows(2)
+            .all(|window| window[0] < window[1]),
         "native resident tensor names are not strictly sorted and unique"
     );
-    Ok(names)
-}
+    anyhow::ensure!(
+        !plan.execution_contract.is_empty(),
+        "native stage-plan string is empty"
+    );
 
-fn runtime_plan(plan: &Plan) -> Result<GgufStageRuntimePlan> {
-    let descriptor = plan_descriptor(plan)?;
-    let profile_count = usize::try_from(descriptor.profile_count)
-        .context("native stage profile count exceeds usize")?;
-    anyhow::ensure!(profile_count > 0, "native stage plan has no profiles");
-
-    let mut frontier = None;
-    for profile_index in 0..profile_count {
-        let current = read_profile_frontier(plan, profile_index)?;
+    let mut frontier: Option<ActivationFrontier> = None;
+    for (profile_index, profile) in plan.profiles.into_iter().enumerate() {
+        let current = validate_profile_frontier(profile)
+            .with_context(|| format!("validate native stage profile {profile_index}"))?;
         if let Some(expected) = &frontier {
             anyhow::ensure!(
                 expected == &current,
@@ -515,9 +398,10 @@ fn runtime_plan(plan: &Plan) -> Result<GgufStageRuntimePlan> {
         activation_export_identities,
         activation_export_bindings,
     ) = frontier.expect("validated nonempty native stage profile set");
+
     Ok(GgufStageRuntimePlan {
-        resident_tensor_names: resident_tensor_names(plan)?,
-        execution_contract: read_plan_string(plan.0, descriptor.execution_contract)?,
+        resident_tensor_names: plan.resident_tensor_names,
+        execution_contract: plan.execution_contract,
         activation_import_identities,
         activation_import_bindings,
         activation_export_identities,
@@ -525,90 +409,20 @@ fn runtime_plan(plan: &Plan) -> Result<GgufStageRuntimePlan> {
     })
 }
 
-fn plan_descriptor(plan: &Plan) -> Result<skippy_ffi::StagePlanDescV1> {
-    let mut descriptor = unsafe { std::mem::zeroed::<skippy_ffi::StagePlanDescV1>() };
-    let mut error = ptr::null_mut();
-    let status =
-        unsafe { skippy_ffi::skippy_stage_plan_describe_v1(plan.0, &mut descriptor, &mut error) };
-    ensure_ok(status, error).context("describe native stage plan")?;
-    anyhow::ensure!(
-        descriptor.abi_version == skippy_ffi::STAGE_PLAN_DESC_V1_ABI_VERSION
-            && usize::try_from(descriptor.struct_size).ok()
-                == Some(std::mem::size_of::<skippy_ffi::StagePlanDescV1>()),
-        "native stage plan descriptor ABI mismatch"
-    );
-    Ok(descriptor)
-}
-
-type ActivationFrontier = (Vec<String>, Vec<String>, Vec<String>, Vec<String>);
-
-fn read_profile_frontier(plan: &Plan, profile_index: usize) -> Result<ActivationFrontier> {
-    let mut descriptor = unsafe { std::mem::zeroed::<skippy_ffi::StagePlanProfileDescV1>() };
-    let mut error = ptr::null_mut();
-    let status = unsafe {
-        skippy_ffi::skippy_stage_plan_profile_at_v1(
-            plan.0,
-            profile_index,
-            &mut descriptor,
-            &mut error,
-        )
-    };
-    ensure_ok(status, error)
-        .with_context(|| format!("read native stage profile {profile_index}"))?;
-    anyhow::ensure!(
-        descriptor.abi_version == skippy_ffi::STAGE_PLAN_PROFILE_DESC_V1_ABI_VERSION
-            && usize::try_from(descriptor.struct_size).ok()
-                == Some(std::mem::size_of::<skippy_ffi::StagePlanProfileDescV1>()),
-        "native stage plan profile descriptor ABI mismatch"
-    );
-    let (imports, import_bindings) = read_frontier_values(
-        plan,
-        profile_index,
-        skippy_ffi::StagePlanValueKind::ActivationImport,
-        descriptor.activation_import_count,
-    )?;
-    let (exports, export_bindings) = read_frontier_values(
-        plan,
-        profile_index,
-        skippy_ffi::StagePlanValueKind::ActivationExport,
-        descriptor.activation_export_count,
-    )?;
+fn validate_profile_frontier(profile: skippy::StageProfileFrontier) -> Result<ActivationFrontier> {
+    let (imports, import_bindings) = validate_frontier_values(profile.activation_imports)?;
+    let (exports, export_bindings) = validate_frontier_values(profile.activation_exports)?;
     Ok((imports, import_bindings, exports, export_bindings))
 }
 
-fn read_frontier_values(
-    plan: &Plan,
-    profile_index: usize,
-    kind: skippy_ffi::StagePlanValueKind,
-    count: u64,
+fn validate_frontier_values(
+    values: Vec<skippy::StageValueBinding>,
 ) -> Result<(Vec<String>, Vec<String>)> {
-    let count = usize::try_from(count).context("native frontier value count exceeds usize")?;
-    let mut identities = Vec::with_capacity(count);
-    let mut bindings = Vec::with_capacity(count);
-    for index in 0..count {
-        let mut descriptor = unsafe { std::mem::zeroed::<skippy_ffi::StagePlanValueDescV1>() };
-        let mut error = ptr::null_mut();
-        let status = unsafe {
-            skippy_ffi::skippy_stage_plan_value_at_v1(
-                plan.0,
-                profile_index,
-                kind,
-                index,
-                &mut descriptor,
-                &mut error,
-            )
-        };
-        ensure_ok(status, error).with_context(|| {
-            format!("read native {kind:?} value {index} for profile {profile_index}")
-        })?;
-        anyhow::ensure!(
-            descriptor.abi_version == skippy_ffi::STAGE_PLAN_VALUE_DESC_V1_ABI_VERSION
-                && usize::try_from(descriptor.struct_size).ok()
-                    == Some(std::mem::size_of::<skippy_ffi::StagePlanValueDescV1>()),
-            "native stage plan value descriptor ABI mismatch"
-        );
-        identities.push(read_plan_string(plan.0, descriptor.identity)?);
-        bindings.push(read_plan_string(plan.0, descriptor.binding)?);
+    let mut identities = Vec::with_capacity(values.len());
+    let mut bindings = Vec::with_capacity(values.len());
+    for value in values {
+        identities.push(value.identity);
+        bindings.push(value.binding);
     }
     anyhow::ensure!(
         identities.iter().all(|identity| !identity.is_empty())
@@ -626,25 +440,4 @@ fn read_frontier_values(
         "native activation frontier contains duplicate identities or bindings"
     );
     Ok((identities, bindings))
-}
-
-fn read_plan_string(
-    plan: *const skippy_ffi::StagePlan,
-    reference: skippy_ffi::StagePlanStringRefV1,
-) -> Result<String> {
-    let mut data = ptr::null();
-    let mut length = 0;
-    let mut error = ptr::null_mut();
-    let status = unsafe {
-        skippy_ffi::skippy_stage_plan_string_v1(plan, reference, &mut data, &mut length, &mut error)
-    };
-    ensure_ok(status, error).context("read native stage-plan string")?;
-    anyhow::ensure!(
-        length > 0 && !data.is_null(),
-        "native stage-plan string is empty"
-    );
-    let bytes = unsafe { std::slice::from_raw_parts(data.cast::<u8>(), length) };
-    Ok(std::str::from_utf8(bytes)
-        .context("native stage-plan string is not UTF-8")?
-        .to_owned())
 }

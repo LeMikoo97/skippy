@@ -17,10 +17,12 @@
 #
 # Demoted to warning until their debt is paid — promoted to error at 0 findings
 # (first live gate run 2026-10-26: until then the gate ran without its plugin):
+#   skippy-no-raw-pointer          89 findings (Card 1B staged.h, fuzz/, tools/, model_inventory.h)
 #   skippy-explicit-narrowing     67 findings (37 in include/llama/model_inventory.h)
 #   skippy-no-raw-loops           28 findings
 #   skippy-single-call-site        6 findings
 #   skippy-no-process-wide-state   2 findings
+#   skippy-no-failure-optional     2 findings (stage_chain.h/cpp)
 #   skippy-const-native-mutation   1 finding
 #
 # Disabled by judgment, not by accident:
@@ -38,6 +40,10 @@ Checks: >
   skippy-no-process-wide-state,
   skippy-no-raw-loops,
   skippy-no-mutex,
+  skippy-no-throwing-accessor,
+  skippy-no-raw-pointer,
+  skippy-no-failure-optional,
+  skippy-span-buffer-extent,
   skippy-boundary-isolation,
   -modernize-use-trailing-return-type,
   -readability-magic-numbers,
@@ -46,9 +52,10 @@ Checks: >
   -performance-enum-size,
   -readability-convert-member-functions-to-static
 HeaderFilterRegex: '.*/skippy_api/(include|src)/.*'
-WarningsAsErrors: '*,-skippy-explicit-narrowing,-skippy-no-raw-loops,-skippy-single-call-site,-skippy-no-process-wide-state,-skippy-const-native-mutation'
+WarningsAsErrors: '*'
 
 CheckOptions:
   bugprone-easily-swappable-parameters.MinimumLength: 2
   readability-redundant-member-init.IgnoreBaseInCopyConstructors: true
-  skippy-no-process-wide-state.AllowedInFunctions: 'skippy::detail::next_generation'
+  # `memoised_file_result` caches immutable content-addressed file metadata/digests by file stamp.
+  skippy-no-process-wide-state.AllowedInFunctions: 'skippy::detail::next_generation;skippy::probe::memoised_file_result'

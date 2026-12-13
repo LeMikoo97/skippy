@@ -2,8 +2,7 @@ use std::path::PathBuf;
 
 use anyhow::Result;
 use serde::Serialize;
-use skippy_ffi::TensorRole;
-use skippy_runtime::TensorInfo;
+use skippy_runtime::{TensorInfo, TensorRole};
 
 use crate::write::ModelSource;
 
@@ -47,7 +46,6 @@ fn role_name(role: TensorRole) -> &'static str {
     match role {
         TensorRole::Unknown => "unknown",
         TensorRole::Metadata => "metadata",
-        TensorRole::Tokenizer => "tokenizer",
         TensorRole::Embedding => "embedding",
         TensorRole::Layer => "layer",
         TensorRole::FinalNorm => "final_norm",

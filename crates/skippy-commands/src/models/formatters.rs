@@ -184,6 +184,7 @@ pub(crate) fn format_relative_timestamp(value: &str) -> Option<String> {
 pub(crate) fn installed_model_kind(format: skippy_model_artifact::ModelFormat) -> &'static str {
     match format {
         skippy_model_artifact::ModelFormat::Gguf => "🦙 GGUF",
+        skippy_model_artifact::ModelFormat::SpeechGgml => "🎙️ Speech",
         skippy_model_artifact::ModelFormat::Onnx => "ONNX",
     }
 }

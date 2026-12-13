@@ -8,11 +8,11 @@
 //! contexts, so the owning runtime drives them through these upstream entry
 //! points directly.
 //!
-//! The struct layouts are generated from the pinned `include/llama.h`; this
-//! module keeps only the ergonomic aliases, the draft-context function table,
-//! and the symbol resolvers. `include/llama.h` entry points keep C linkage and
-//! bind by their undecorated names; the remaining `src/llama-ext.h` staging
-//! entry points keep C++ linkage and are bound by their decorated names.
+//! Struct layouts and function signatures are verified at compile time against
+//! the generated `crate::bindings::llama` declarations so any upstream ABI
+//! drift fails compilation instead of relying on unverified function-pointer
+//! mirrors. All `include/llama.h` entry points keep C linkage and resolve by
+//! undecorated names.
 
 use std::ffi::c_char;
 
@@ -96,97 +96,99 @@ pub fn ggml_type_from_cache_code(code: i32) -> Option<GgmlType> {
     Some(value)
 }
 
-/// Upstream llama.cpp entry points for an external draft context.
-///
-/// Every pointer argument and return value is an upstream llama.cpp object
-/// owned by the loaded native runtime (`llama_model`, `llama_context`,
-/// `llama_vocab`, `llama_memory_t`, or `ggml_backend_dev_t`).
-#[derive(Clone, Copy)]
-pub struct LlamaDraftApi {
-    pub model_default_params: unsafe extern "C" fn() -> LlamaModelParams,
-    pub context_default_params: unsafe extern "C" fn() -> LlamaContextParams,
-    pub model_load_from_file:
-        unsafe extern "C" fn(path: *const c_char, params: LlamaModelParams) -> *mut Opaque,
-    pub model_free: unsafe extern "C" fn(model: *mut Opaque),
-    pub init_from_model:
-        unsafe extern "C" fn(model: *mut Opaque, params: LlamaContextParams) -> *mut Opaque,
-    pub free: unsafe extern "C" fn(ctx: *mut Opaque),
-    pub decode: unsafe extern "C" fn(ctx: *mut Opaque, batch: LlamaBatch) -> i32,
-    pub get_model: unsafe extern "C" fn(ctx: *const Opaque) -> *const Opaque,
-    pub get_memory: unsafe extern "C" fn(ctx: *const Opaque) -> *mut Opaque,
-    pub memory_seq_rm: unsafe extern "C" fn(
-        mem: *mut Opaque,
-        seq_id: LlamaSeqId,
-        p0: LlamaPos,
-        p1: LlamaPos,
-    ) -> bool,
-    pub get_logits_ith: unsafe extern "C" fn(ctx: *mut Opaque, i: i32) -> *mut f32,
-    pub n_ctx: unsafe extern "C" fn(ctx: *const Opaque) -> u32,
-    pub n_batch: unsafe extern "C" fn(ctx: *const Opaque) -> u32,
-    pub n_ubatch: unsafe extern "C" fn(ctx: *const Opaque) -> u32,
-    pub model_n_embd: unsafe extern "C" fn(model: *const Opaque) -> i32,
-    pub model_n_layer: unsafe extern "C" fn(model: *const Opaque) -> i32,
-    pub model_rope_type: unsafe extern "C" fn(model: *const Opaque) -> i32,
-    pub model_get_vocab: unsafe extern "C" fn(model: *const Opaque) -> *const Opaque,
-    pub vocab_n_tokens: unsafe extern "C" fn(vocab: *const Opaque) -> i32,
-    pub vocab_mask: unsafe extern "C" fn(vocab: *const Opaque) -> LlamaToken,
-    pub set_causal_attn: unsafe extern "C" fn(ctx: *mut Opaque, causal_attn: bool),
-    pub set_embeddings_nextn: unsafe extern "C" fn(ctx: *mut Opaque, value: bool, masked: bool),
-    pub get_embeddings_nextn: unsafe extern "C" fn(ctx: *mut Opaque) -> *mut f32,
-    pub set_embeddings_layer_inp: unsafe extern "C" fn(ctx: *mut Opaque, lid: u32, value: bool),
-    pub get_embeddings_layer_inp: unsafe extern "C" fn(ctx: *mut Opaque, lid: u32) -> *mut f32,
-    /// Whether the target graph publishes layer `lid`'s input when captured.
-    pub layer_inp_published: unsafe extern "C" fn(ctx: *mut Opaque, lid: u32) -> bool,
-    pub model_target_layer_ids: unsafe extern "C" fn(model: *const Opaque) -> *const i32,
-    pub model_target_layer_ids_n: unsafe extern "C" fn(model: *const Opaque) -> u32,
-    pub model_dflash_selector_top_k: unsafe extern "C" fn(model: *const Opaque) -> i32,
-    pub backend_dev_by_name: unsafe extern "C" fn(name: *const c_char) -> *mut Opaque,
+macro_rules! for_each_llama_draft_entry {
+    ($callback:ident) => {
+        $callback! {
+            model_default_params => llama_model_default_params() -> LlamaModelParams;
+            context_default_params => llama_context_default_params() -> LlamaContextParams;
+            model_load_from_file => llama_model_load_from_file(path: *const c_char, params: LlamaModelParams) -> *mut Opaque;
+            model_free => llama_model_free(model: *mut Opaque);
+            init_from_model => llama_init_from_model(model: *mut Opaque, params: LlamaContextParams) -> *mut Opaque;
+            free => llama_free(ctx: *mut Opaque);
+            decode => llama_decode(ctx: *mut Opaque, batch: LlamaBatch) -> i32;
+            get_model => llama_get_model(ctx: *const Opaque) -> *const Opaque;
+            get_memory => llama_get_memory(ctx: *const Opaque) -> *mut Opaque;
+            memory_seq_rm => llama_memory_seq_rm(mem: *mut Opaque, seq_id: LlamaSeqId, p0: LlamaPos, p1: LlamaPos) -> bool;
+            get_logits_ith => llama_get_logits_ith(ctx: *mut Opaque, i: i32) -> *mut f32;
+            n_ctx => llama_n_ctx(ctx: *const Opaque) -> u32;
+            n_batch => llama_n_batch(ctx: *const Opaque) -> u32;
+            n_ubatch => llama_n_ubatch(ctx: *const Opaque) -> u32;
+            model_n_embd => llama_model_n_embd(model: *const Opaque) -> i32;
+            model_n_layer => llama_model_n_layer(model: *const Opaque) -> i32;
+            model_rope_type => llama_model_rope_type(model: *const Opaque) -> i32;
+            model_get_vocab => llama_model_get_vocab(model: *const Opaque) -> *const Opaque;
+            vocab_n_tokens => llama_vocab_n_tokens(vocab: *const Opaque) -> i32;
+            vocab_mask => llama_vocab_mask(vocab: *const Opaque) -> LlamaToken;
+            set_causal_attn => llama_set_causal_attn(ctx: *mut Opaque, causal_attn: bool);
+            set_embeddings_nextn => llama_set_embeddings_nextn(ctx: *mut Opaque, value: bool, masked: bool);
+            get_embeddings_nextn => llama_get_embeddings_nextn(ctx: *mut Opaque) -> *mut f32;
+            set_embeddings_layer_inp => llama_set_embeddings_layer_inp(ctx: *mut Opaque, lid: u32, value: bool);
+            get_embeddings_layer_inp => llama_get_embeddings_layer_inp(ctx: *mut Opaque, lid: u32) -> *mut f32;
+            /// Whether the target graph publishes layer `lid`'s input when captured.
+            layer_inp_published => llama_layer_inp_published(ctx: *mut Opaque, lid: u32) -> bool;
+            model_target_layer_ids => llama_model_target_layer_ids(model: *const Opaque) -> *const i32;
+            model_target_layer_ids_n => llama_model_target_layer_ids_n(model: *const Opaque) -> u32;
+            model_dflash_selector_top_k => llama_model_dflash_selector_top_k(model: *const Opaque) -> i32;
+            backend_dev_by_name => ggml_backend_dev_by_name(name: *const c_char) -> *mut Opaque;
+        }
+    };
 }
+
+#[cfg(feature = "dynamic-runtime")]
+pub(crate) use for_each_llama_draft_entry;
+
+macro_rules! define_llama_draft_api {
+    ($(
+        $(#[$meta:meta])*
+        $field:ident => $native:ident($($arg:ident: $arg_ty:ty),* $(,)?) $(-> $ret:ty)?;
+    )+) => {
+        /// Upstream llama.cpp entry points for an external draft context.
+        ///
+        /// Every pointer argument and return value is an upstream llama.cpp object
+        /// owned by the loaded native runtime (`llama_model`, `llama_context`,
+        /// `llama_vocab`, `llama_memory_t`, or `ggml_backend_dev_t`).
+        #[derive(Clone, Copy)]
+        pub struct LlamaDraftApi {
+            $(
+                $(#[$meta])*
+                pub $field: unsafe extern "C" fn($($arg: $arg_ty),*) $(-> $ret)?,
+            )+
+        }
+
+        const _: () = {
+            #[allow(dead_code)]
+            fn _verify_draft_api_signatures<const CHECK: usize>() {
+                $(
+                    $crate::abi_sig::verify_native_fn_ty!(
+                        unsafe extern "C" fn($($arg_ty),*) $(-> $ret)?,
+                        $crate::bindings::llama::$native,
+                        $(($arg_ty))*
+                    );
+                )+
+            }
+        };
+
+        /// Returns the statically linked draft-context API.
+        #[cfg(not(feature = "dynamic-runtime"))]
+        pub fn llama_draft_api() -> Option<&'static LlamaDraftApi> {
+            use crate::static_bindings as raw;
+            static API: LlamaDraftApi = LlamaDraftApi {
+                $(
+                    $field: raw::$native,
+                )+
+            };
+            Some(&API)
+        }
+    };
+}
+
+for_each_llama_draft_entry!(define_llama_draft_api);
 
 /// Returns the draft-context API, or `None` when the loaded runtime does not
 /// export every entry point (for example a runtime built before DFlash).
 #[cfg(feature = "dynamic-runtime")]
 pub fn llama_draft_api() -> Option<&'static LlamaDraftApi> {
     crate::dynamic::llama_draft_api()
-}
-
-/// Returns the statically linked draft-context API.
-#[cfg(not(feature = "dynamic-runtime"))]
-pub fn llama_draft_api() -> Option<&'static LlamaDraftApi> {
-    use crate::static_bindings as raw;
-    static API: LlamaDraftApi = LlamaDraftApi {
-        model_default_params: raw::llama_model_default_params,
-        context_default_params: raw::llama_context_default_params,
-        model_load_from_file: raw::llama_model_load_from_file,
-        model_free: raw::llama_model_free,
-        init_from_model: raw::llama_init_from_model,
-        free: raw::llama_free,
-        decode: raw::llama_decode,
-        get_model: raw::llama_get_model,
-        get_memory: raw::llama_get_memory,
-        memory_seq_rm: raw::llama_memory_seq_rm,
-        get_logits_ith: raw::llama_get_logits_ith,
-        n_ctx: raw::llama_n_ctx,
-        n_batch: raw::llama_n_batch,
-        n_ubatch: raw::llama_n_ubatch,
-        model_n_embd: raw::llama_model_n_embd,
-        model_n_layer: raw::llama_model_n_layer,
-        model_rope_type: raw::llama_model_rope_type,
-        model_get_vocab: raw::llama_model_get_vocab,
-        vocab_n_tokens: raw::llama_vocab_n_tokens,
-        vocab_mask: raw::llama_vocab_mask,
-        set_causal_attn: raw::llama_set_causal_attn,
-        set_embeddings_nextn: raw::llama_set_embeddings_nextn,
-        get_embeddings_nextn: raw::llama_get_embeddings_nextn,
-        set_embeddings_layer_inp: raw::llama_set_embeddings_layer_inp,
-        get_embeddings_layer_inp: raw::llama_get_embeddings_layer_inp,
-        layer_inp_published: raw::llama_layer_inp_published,
-        model_target_layer_ids: raw::llama_model_target_layer_ids,
-        model_target_layer_ids_n: raw::llama_model_target_layer_ids_n,
-        model_dflash_selector_top_k: raw::llama_model_dflash_selector_top_k,
-        backend_dev_by_name: raw::ggml_backend_dev_by_name,
-    };
-    Some(&API)
 }
 
 #[cfg(all(test, target_pointer_width = "64"))]

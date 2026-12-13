@@ -1,9 +1,6 @@
-use crate::native_timing::native_call;
-use std::ffi::{CStr, c_char};
-use std::ptr;
+use anyhow::Result;
 
-use anyhow::{Result, anyhow};
-use skippy_ffi::{BackendDevice as RawBackendDevice, BackendDeviceType as RawBackendDeviceType};
+use crate::native_timing::timed;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BackendDeviceType {
@@ -14,14 +11,14 @@ pub enum BackendDeviceType {
     Meta,
 }
 
-impl From<RawBackendDeviceType> for BackendDeviceType {
-    fn from(value: RawBackendDeviceType) -> Self {
+impl From<skippy::BackendDeviceType> for BackendDeviceType {
+    fn from(value: skippy::BackendDeviceType) -> Self {
         match value {
-            RawBackendDeviceType::Cpu => Self::Cpu,
-            RawBackendDeviceType::Gpu => Self::Gpu,
-            RawBackendDeviceType::IGpu => Self::IntegratedGpu,
-            RawBackendDeviceType::Accel => Self::Accelerator,
-            RawBackendDeviceType::Meta => Self::Meta,
+            skippy::BackendDeviceType::Cpu => Self::Cpu,
+            skippy::BackendDeviceType::Gpu => Self::Gpu,
+            skippy::BackendDeviceType::IntegratedGpu => Self::IntegratedGpu,
+            skippy::BackendDeviceType::Accelerator => Self::Accelerator,
+            skippy::BackendDeviceType::Meta => Self::Meta,
         }
     }
 }
@@ -35,6 +32,20 @@ pub struct BackendDevice {
     pub memory_total: u64,
     pub device_type: BackendDeviceType,
     pub caps: u64,
+}
+
+impl From<skippy::BackendDevice> for BackendDevice {
+    fn from(device: skippy::BackendDevice) -> Self {
+        Self {
+            name: device.name,
+            description: device.description,
+            device_id: device.device_id,
+            memory_free: device.memory_free,
+            memory_total: device.memory_total,
+            device_type: device.device_type.into(),
+            caps: device.caps,
+        }
+    }
 }
 
 pub fn backend_devices() -> Result<Vec<BackendDevice>> {
@@ -54,79 +65,14 @@ enum DeviceQuery {
 }
 
 fn query_backend_devices(query: DeviceQuery) -> Result<Vec<BackendDevice>> {
-    let mut error = ptr::null_mut();
-    let mut count = 0usize;
-    // SAFETY: both pointers are valid for the call.
-    let status = unsafe {
-        match query {
-            DeviceQuery::Traced => {
-                native_call!(skippy_backend_device_count(&mut count, &mut error))
-            }
-            DeviceQuery::Untraced => {
-                skippy_ffi::skippy_backend_device_count(&mut count, &mut error)
-            }
-        }
-    };
-    super::ensure_ok(status, error)?;
-
-    let mut devices = Vec::with_capacity(count);
-    for index in 0..count {
-        let mut raw = RawBackendDevice {
-            version: 0,
-            name: ptr::null(),
-            description: ptr::null(),
-            device_id: ptr::null(),
-            memory_free: 0,
-            memory_total: 0,
-            type_: RawBackendDeviceType::Cpu,
-            caps: 0,
-        };
-        let mut error = ptr::null_mut();
-        // SAFETY: both pointers are valid for the call.
-        let status = unsafe {
-            match query {
-                DeviceQuery::Traced => {
-                    native_call!(skippy_backend_device_at(index, &mut raw, &mut error))
-                }
-                DeviceQuery::Untraced => {
-                    skippy_ffi::skippy_backend_device_at(index, &mut raw, &mut error)
-                }
-            }
-        };
-        super::ensure_ok(status, error)?;
-        devices.push(backend_device_from_raw(raw)?);
+    if !skippy_ffi::native_runtime_loaded() {
+        return Err(anyhow::anyhow!(
+            "Skippy native runtime library has not been loaded"
+        ));
     }
-
-    Ok(devices)
-}
-
-fn backend_device_from_raw(raw: RawBackendDevice) -> Result<BackendDevice> {
-    Ok(BackendDevice {
-        name: c_string_required(raw.name, "backend device name")?,
-        description: c_string_optional(raw.description)?,
-        device_id: c_string_optional(raw.device_id)?,
-        memory_free: raw.memory_free,
-        memory_total: raw.memory_total,
-        device_type: raw.type_.into(),
-        caps: raw.caps,
-    })
-}
-
-fn c_string_required(ptr: *const c_char, field: &str) -> Result<String> {
-    if ptr.is_null() {
-        return Err(anyhow!("{field} is null"));
-    }
-    Ok(unsafe { CStr::from_ptr(ptr) }
-        .to_string_lossy()
-        .into_owned())
-}
-
-fn c_string_optional(ptr: *const c_char) -> Result<Option<String>> {
-    if ptr.is_null() {
-        return Ok(None);
-    }
-    let value = unsafe { CStr::from_ptr(ptr) }
-        .to_string_lossy()
-        .into_owned();
-    Ok((!value.is_empty()).then_some(value))
+    let devices = match query {
+        DeviceQuery::Traced => timed("skippy::backend_devices", skippy::backend_devices),
+        DeviceQuery::Untraced => skippy::backend_devices(),
+    }?;
+    Ok(devices.into_iter().map(BackendDevice::from).collect())
 }

@@ -4,8 +4,8 @@
 // the same context geometry (n_ctx = n_batch = n_ubatch = 512, one sequence),
 // so what is left in the difference is the interface itself:
 //
-//   FFI  skippy_session_embed()   patch 0010's decode path
-//   API  skippy::embed()          LlamaSession::embed + normalize_embedding
+//   FFI  skippy::llama::borrowed_session_embed()   direct llama_decode path
+//   API  skippy::embed()                           LlamaSession::embed + normalize_embedding
 //
 // Set SKIPPY_BENCH_MODEL to an embedding GGUF. A reranker adds the Rerank
 // pair; without one those two benchmarks skip themselves.
@@ -19,32 +19,41 @@
 #include "embed.h"
 #include "llama/backend.h"
 #include "llama/batch.h"
+#include "llama/causal_readout.h"
 #include "llama/model_inventory.h"
+#include "llama/quiesced_context.h"
 #include "llama/stage_chain.h"
+#include "llama/stage_execution.h"
+#include "llama/vocab.h"
+#include "llama/workloads.h"
+#include "logprobs.h"
 #include "normalize.h"
 #include "rerank.h"
 #include "runtime.h"
 #include "stage_load.h"
 #include "stage_sink.h"
 #include "types.h"
+#include "verify_rollback.h"
 
+#include "llama-stage.h"
 #include "llama.h"
-#include "skippy.h"
-#include "skippy/runtime.h"
-#include "skippy/tokenization.h"
-#include "skippy/workloads.h"
 
 #include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <optional>
+#include <random>
+#include <ranges>
 #include <span>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -76,30 +85,22 @@ std::string corpus_text() {
     return text;
 }
 
-const char* status_name(skippy_status status) {
-    switch (status) {
-    case SKIPPY_STATUS_OK: return "ok";
-    case SKIPPY_STATUS_ERROR: return "error";
-    case SKIPPY_STATUS_INVALID_ARGUMENT: return "invalid_argument";
-    case SKIPPY_STATUS_UNSUPPORTED: return "unsupported";
-    case SKIPPY_STATUS_BUFFER_TOO_SMALL: return "buffer_too_small";
-    case SKIPPY_STATUS_IO_ERROR: return "io_error";
-    case SKIPPY_STATUS_MODEL_ERROR: return "model_error";
-    case SKIPPY_STATUS_RUNTIME_ERROR: return "runtime_error";
+[[nodiscard]] bool tokenize_with_model(const llama_model* model, std::string_view text,
+                                       std::vector<llama_token>& out, std::string& error) {
+    constexpr std::size_t kMaxSetupTokens = std::size_t{1} << 16U;
+    auto tokenized = skippy::llama::vocab_tokenize_bounded(model, text, true, kMaxSetupTokens);
+    if (!tokenized) {
+        error = tokenized.error().message;
+        return false;
     }
-    return "unknown";
-}
-
-std::string describe(skippy_status status, skippy_error* error) {
-    std::string message = status_name(status);
-    if (error != nullptr) {
-        if (error->message != nullptr) {
-            message += ": ";
-            message += error->message;
-        }
-        skippy_error_free(error);
+    if (!*tokenized) {
+        error = "prompt exceeded max setup token limit";
+        return false;
     }
-    return message;
+    out.resize((**tokenized).size());
+    std::ranges::transform(**tokenized, out.begin(),
+                           [](skippy::Token token) { return std::to_underlying(token); });
+    return true;
 }
 
 // ---------------------------------------------------------------------------
@@ -119,12 +120,10 @@ struct Harness {
 
     std::string model_path;
 
-    // FFI side (patch 0010 C ABI).
-    skippy_model* ffi_model = nullptr;
-    skippy_session* ffi_session = nullptr;
-    // Session-create needs a free lane: the harness session holds this model's
-    // only one.
-    skippy_model* ffi_session_model = nullptr;
+    // FFI side (llama-stage.h / llama.h direct C ABI).
+    llama_model* ffi_model = nullptr;
+    llama_context* ffi_session = nullptr;
+    llama_model* ffi_session_model = nullptr;
     std::vector<llama_token> ffi_token_buffer;
 
     // New facade.
@@ -142,15 +141,11 @@ struct Harness {
 
     ~Harness() {
         if (ffi_session != nullptr) {
-            skippy_error* error = nullptr;
-            skippy_session_free(ffi_session, &error);
-            skippy_error_free(error);
+            llama_free(ffi_session);
         }
-        for (skippy_model** model : {&ffi_session_model, &ffi_model}) {
+        for (llama_model** model : {&ffi_session_model, &ffi_model}) {
             if (*model != nullptr) {
-                skippy_error* error = nullptr;
-                skippy_model_free(*model, &error);
-                skippy_error_free(error);
+                llama_model_free(*model);
             }
         }
     }
@@ -176,16 +171,13 @@ struct Harness {
     }
 
     bool embed_ffi(std::span<const skippy::Token> tokens, std::vector<float>& output) {
-        skippy_error* error = nullptr;
-        std::size_t written = 0;
-        const auto status =
-            skippy_session_embed(ffi_session, reinterpret_cast<const llama_token*>(tokens.data()),
-                                 tokens.size(), output.data(), output.size(), &written, &error);
-        if (status != SKIPPY_STATUS_OK) {
-            last_error = describe(status, error);
+        const auto written =
+            skippy::llama::borrowed_session_embed(ffi_model, ffi_session, 0, tokens, output);
+        if (!written) {
+            last_error = written.error().message;
             return false;
         }
-        return written == output.size();
+        return *written == output.size();
     }
 
     bool embed_api(std::span<const skippy::Token> tokens, std::vector<float>& output) {
@@ -251,16 +243,13 @@ struct Harness {
     }
 
     bool rerank_ffi(std::string_view query, std::string_view document, float& score) {
-        skippy_error* error = nullptr;
-        std::size_t token_count = 0;
-        const std::string query_text(query);
-        const std::string document_text(document);
-        const auto status = skippy_session_rerank(
-            ffi_session, query_text.c_str(), document_text.c_str(), &score, &token_count, &error);
-        if (status != SKIPPY_STATUS_OK) {
-            last_error = describe(status, error);
+        const auto reranked =
+            skippy::llama::borrowed_session_rerank(ffi_model, ffi_session, 0, query, document);
+        if (!reranked) {
+            last_error = reranked.error().message;
             return false;
         }
+        score = reranked->score;
         return true;
     }
 
@@ -293,48 +282,57 @@ struct Harness {
     }
 
     // The geometry the facade's SessionConfig{max_tokens} produces.
-    [[nodiscard]] static skippy_runtime_config ffi_config() {
-        skippy_runtime_config config = skippy_runtime_config_default();
-        config.ctx_size = static_cast<std::int32_t>(context_tokens());
-        config.lane_count = 1;
-        config.n_batch = static_cast<std::int32_t>(context_tokens());
-        config.n_ubatch = static_cast<std::int32_t>(context_tokens());
-        // config_default() leaves 0, which is FLASH_ATTN_TYPE_DISABLED; the
-        // product passes AUTO, and so does the facade's default params.
-        config.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_AUTO;
-        // 0 (the struct default) means "no layers offloaded", which would put
-        // this side on the CPU while the facade uses llama's 999 default.
-        config.n_gpu_layers = 999;
-        return config;
+    [[nodiscard]] static llama_context_params ffi_context_params(const llama_model* model) {
+        llama_context_params params = llama_context_default_params();
+        params.n_ctx = context_tokens();
+        params.n_batch = context_tokens();
+        params.n_ubatch = context_tokens();
+        params.n_seq_max = 1;
+        params.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_AUTO;
+        if (model != nullptr && llama_model_has_classifier_head(model)) {
+            params.pooling_type = LLAMA_POOLING_TYPE_RANK;
+            params.embeddings = true;
+        } else if (model != nullptr && llama_model_has_encoder(model)) {
+            params.embeddings = true;
+        } else {
+            params.embeddings = true;
+        }
+        return params;
     }
 
-    // A second handle with a free lane, so SessionCreate/FFI measures creation
-    // rather than the harness session holding the only lane.
+    // A second model handle so SessionCreate/FFI measures context creation.
     bool ensure_session_model() {
         if (ffi_session_model != nullptr) return true;
-        const skippy_runtime_config config = ffi_config();
-        skippy_error* error = nullptr;
-        if (const auto status =
-                skippy_model_open(model_path.c_str(), &config, &ffi_session_model, &error);
-            status != SKIPPY_STATUS_OK) {
-            this->error = "skippy_model_open (session bench): " + describe(status, error);
+        llama_model_params mparams = llama_model_default_params();
+        mparams.n_gpu_layers = 999;
+        std::array<char, 512> err_buf{};
+        ffi_session_model =
+            llama_model_load_from_file_stage(model_path.c_str(), mparams, -1, -1, nullptr, 0, -1,
+                                             -1, err_buf.data(), err_buf.size());
+        if (ffi_session_model == nullptr) {
+            this->error =
+                std::string{"llama_model_load_from_file_stage (session bench): "} + err_buf.data();
             return false;
         }
         return true;
     }
 
     bool open_ffi(const char* path) {
-        const skippy_runtime_config config = ffi_config();
-
-        skippy_error* error = nullptr;
-        if (const auto status = skippy_model_open(path, &config, &ffi_model, &error);
-            status != SKIPPY_STATUS_OK) {
-            this->error = "skippy_model_open: " + describe(status, error);
+        llama_model_params mparams = llama_model_default_params();
+        mparams.n_gpu_layers = 999;
+        std::array<char, 512> err_buf{};
+        ffi_model = llama_model_load_from_file_stage(path, mparams, -1, -1, nullptr, 0, -1, -1,
+                                                     err_buf.data(), err_buf.size());
+        if (ffi_model == nullptr) {
+            this->error = std::string{"llama_model_load_from_file_stage: "} + err_buf.data();
             return false;
         }
-        if (const auto status = skippy_session_create(ffi_model, &ffi_session, &error);
-            status != SKIPPY_STATUS_OK) {
-            this->error = "skippy_session_create: " + describe(status, error);
+        err_buf.fill('\0');
+        const llama_context_params cparams = ffi_context_params(ffi_model);
+        ffi_session = llama_init_from_model_stage(ffi_model, cparams, nullptr, err_buf.data(),
+                                                  err_buf.size());
+        if (ffi_session == nullptr) {
+            this->error = std::string{"llama_init_from_model_stage: "} + err_buf.data();
             return false;
         }
         return true;
@@ -361,21 +359,18 @@ struct Harness {
     }
 
     bool read_workload() {
-        skippy_workload_info_v1 info{};
-        info.abi_version = SKIPPY_WORKLOAD_INFO_V1_ABI_VERSION;
-        info.struct_size = sizeof(info);
-        skippy_error* native_error = nullptr;
-        if (const auto status = skippy_model_workload_info_v1(ffi_model, &info, &native_error);
-            status != SKIPPY_STATUS_OK) {
-            this->error = "skippy_model_workload_info_v1: " + describe(status, native_error);
+        const auto info = skippy::llama::borrowed_model_workload_info(ffi_model, ffi_session);
+        if (!info) {
+            this->error = "borrowed_model_workload_info: " + info.error().message;
             return false;
         }
-        if (info.kind != SKIPPY_WORKLOAD_EMBEDDING && info.kind != SKIPPY_WORKLOAD_RERANK) {
+        if (info->kind != skippy::WorkloadKind::Embedding &&
+            info->kind != skippy::WorkloadKind::Rerank) {
             this->error = "model is neither an embedding nor a rerank model";
             return false;
         }
-        rerank_workload = info.kind == SKIPPY_WORKLOAD_RERANK;
-        dimensions = info.output_dimensions;
+        rerank_workload = info->kind == skippy::WorkloadKind::Rerank;
+        dimensions = info->output_dimensions;
 
         std::size_t api_dimensions = 0;
         int api_kind = -1;
@@ -396,10 +391,10 @@ struct Harness {
         }
 
         std::fprintf(stderr,
-                     "ffi_vs_api_benchmark: ffi kind=%d pooling=%d cls=%u dims=%u | "
+                     "ffi_vs_api_benchmark: ffi kind=%d pooling=%d cls=%zu dims=%zu | "
                      "api kind=%d pooling=%d cls=%zu dims=%zu\n",
-                     static_cast<int>(info.kind), static_cast<int>(info.pooling),
-                     info.classifier_outputs, info.output_dimensions, api_kind, api_pooling,
+                     static_cast<int>(info->kind), static_cast<int>(info->pooling),
+                     info->classifier_outputs, info->output_dimensions, api_kind, api_pooling,
                      api_classifiers, api_dimensions);
         if (api_dimensions != dimensions) {
             error = "workload widths disagree: ffi " + std::to_string(dimensions) + ", api " +
@@ -415,22 +410,10 @@ struct Harness {
 
     bool tokenise_corpus() {
         const std::string corpus = corpus_text();
-        ffi_token_buffer.resize(2048);
-        skippy_error* error = nullptr;
-        std::size_t count = 0;
-        auto status = skippy_tokenize(ffi_model, corpus.c_str(), true, ffi_token_buffer.data(),
-                                      ffi_token_buffer.size(), &count, &error);
-        if (status == SKIPPY_STATUS_BUFFER_TOO_SMALL) {
-            ffi_token_buffer.resize(count);
-            error = nullptr;
-            status = skippy_tokenize(ffi_model, corpus.c_str(), true, ffi_token_buffer.data(),
-                                     ffi_token_buffer.size(), &count, &error);
-        }
-        if (status != SKIPPY_STATUS_OK) {
-            this->error = "skippy_tokenize: " + describe(status, error);
+        if (!tokenize_with_model(ffi_model, corpus, ffi_token_buffer, this->error)) {
             return false;
         }
-        ffi_token_buffer.resize(count);
+        const std::size_t count = ffi_token_buffer.size();
 
         corpus_tokens.resize(count);
         static_assert(sizeof(skippy::Token) == sizeof(llama_token));
@@ -558,22 +541,22 @@ template <bool UseFfi> void Tokenize(benchmark::State& state) {
 
     for (auto _ : state) {
         if constexpr (UseFfi) {
-            skippy_error* error = nullptr;
-            auto status = skippy_tokenize(harness->ffi_model, text.c_str(), true,
-                                          harness->ffi_token_buffer.data(),
-                                          harness->ffi_token_buffer.size(), &token_count, &error);
-            if (status == SKIPPY_STATUS_BUFFER_TOO_SMALL) {
-                harness->ffi_token_buffer.resize(token_count);
-                error = nullptr;
-                status = skippy_tokenize(harness->ffi_model, text.c_str(), true,
-                                         harness->ffi_token_buffer.data(),
-                                         harness->ffi_token_buffer.size(), &token_count, &error);
+            const llama_vocab* vocab = llama_model_get_vocab(harness->ffi_model);
+            const auto text_len = static_cast<std::int32_t>(text.size());
+            std::int32_t count = llama_tokenize(
+                vocab, text.data(), text_len, harness->ffi_token_buffer.data(),
+                static_cast<std::int32_t>(harness->ffi_token_buffer.size()), true, true);
+            if (count < 0) {
+                harness->ffi_token_buffer.resize(static_cast<std::size_t>(-count));
+                count = llama_tokenize(
+                    vocab, text.data(), text_len, harness->ffi_token_buffer.data(),
+                    static_cast<std::int32_t>(harness->ffi_token_buffer.size()), true, true);
             }
-            if (status != SKIPPY_STATUS_OK) {
-                const std::string message = describe(status, error);
-                state.SkipWithError(message.c_str());
+            if (count < 0) {
+                state.SkipWithError("llama_tokenize failed");
                 return;
             }
+            token_count = static_cast<std::size_t>(count);
         } else {
             std::optional<std::size_t> count;
             const auto tokenized = harness->api_runtime->with_session(
@@ -623,6 +606,13 @@ template <bool UseFfi> void BatchBuild(benchmark::State& state) {
 
     for (auto _ : state) {
         if constexpr (UseFfi) {
+#ifdef __clang__
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+#elifdef __GNUC__
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wdeprecated-declarations"
+#endif
             llama_batch batch = llama_batch_init(count, 0, 1);
             for (std::int32_t i = 0; i < count; ++i) {
                 batch.token[i] = static_cast<llama_token>(tokens[static_cast<std::size_t>(i)]);
@@ -633,6 +623,11 @@ template <bool UseFfi> void BatchBuild(benchmark::State& state) {
             }
             benchmark::DoNotOptimize(batch.n_tokens);
             llama_batch_free(batch);
+#ifdef __clang__
+#pragma clang diagnostic pop
+#elifdef __GNUC__
+#pragma GCC diagnostic pop
+#endif
         } else {
             skippy::detail::fill_embedding_batch(**reusable, view, skippy::SequenceId{0});
             benchmark::DoNotOptimize((*reusable)->n_tokens);
@@ -659,7 +654,7 @@ template <bool UseFfi> void Normalize(benchmark::State& state) {
         if constexpr (UseFfi) {
             normalize_legacy(source.data(), output.data(), dimensions);
         } else {
-            skippy::detail::normalize_embedding(source.data(), output.data(), dimensions);
+            skippy::detail::normalize_embedding(source, std::span<float>{output}.first(dimensions));
         }
         benchmark::DoNotOptimize(output.data());
         benchmark::ClobberMemory();
@@ -687,17 +682,16 @@ template <bool UseFfi> void SessionCreate(benchmark::State& state) {
 
     for (auto _ : state) {
         if constexpr (UseFfi) {
-            skippy_session* session = nullptr;
-            skippy_error* error = nullptr;
-            if (const auto status =
-                    skippy_session_create(harness->ffi_session_model, &session, &error);
-                status != SKIPPY_STATUS_OK) {
-                const std::string message = describe(status, error);
-                state.SkipWithError(message.c_str());
+            std::array<char, 512> err_buf{};
+            const llama_context_params cparams =
+                Harness::ffi_context_params(harness->ffi_session_model);
+            llama_context* const session = llama_init_from_model_stage(
+                harness->ffi_session_model, cparams, nullptr, err_buf.data(), err_buf.size());
+            if (session == nullptr) {
+                state.SkipWithError(err_buf.data());
                 return;
             }
-            skippy_session_free(session, &error);
-            skippy_error_free(error);
+            llama_free(session);
         } else {
             auto session = harness->api_runtime->create_session(*harness->api_model,
                                                                 {.max_tokens = context_tokens()});
@@ -847,17 +841,17 @@ template <bool UseFfi> void ModelLoad(benchmark::State& state) {
 
     for (auto _ : state) {
         if constexpr (UseFfi) {
-            const skippy_runtime_config config = Harness::ffi_config();
-            skippy_model* model = nullptr;
-            skippy_error* error = nullptr;
-            if (skippy_model_open(harness->model_path.c_str(), &config, &model, &error) !=
-                SKIPPY_STATUS_OK) {
-                const std::string message = describe(SKIPPY_STATUS_MODEL_ERROR, error);
-                state.SkipWithError(message.c_str());
+            llama_model_params mparams = llama_model_default_params();
+            mparams.n_gpu_layers = 999;
+            std::array<char, 512> err_buf{};
+            llama_model* const model = llama_model_load_from_file_stage(
+                harness->model_path.c_str(), mparams, -1, -1, nullptr, 0, -1, -1, err_buf.data(),
+                err_buf.size());
+            if (model == nullptr) {
+                state.SkipWithError(err_buf.data());
                 return;
             }
-            skippy_model_free(model, &error);
-            skippy_error_free(error);
+            llama_model_free(model);
         } else {
             auto model = harness->api_runtime->load_model({.path = harness->model_path});
             if (!model) {
@@ -898,16 +892,16 @@ template <bool UseFfi> void SessionCreateCold(benchmark::State& state) {
 
     for (auto _ : state) {
         if constexpr (UseFfi) {
-            skippy_session* session = nullptr;
-            skippy_error* error = nullptr;
-            if (skippy_session_create(harness->ffi_session_model, &session, &error) !=
-                SKIPPY_STATUS_OK) {
-                const std::string message = describe(SKIPPY_STATUS_RUNTIME_ERROR, error);
-                state.SkipWithError(message.c_str());
+            std::array<char, 512> err_buf{};
+            const llama_context_params cparams =
+                Harness::ffi_context_params(harness->ffi_session_model);
+            llama_context* const session = llama_init_from_model_stage(
+                harness->ffi_session_model, cparams, nullptr, err_buf.data(), err_buf.size());
+            if (session == nullptr) {
+                state.SkipWithError(err_buf.data());
                 return;
             }
-            skippy_session_free(session, &error);
-            skippy_error_free(error);
+            llama_free(session);
         } else {
             auto session = harness->api_runtime->create_session(
                 *harness->api_model, {.max_tokens = cold_sizes[turn % cold_sizes.size()]});
@@ -1003,15 +997,15 @@ public:
             error = "plan: " + lease.error().message;
             return false;
         }
-        if (lease->configs.size() != ranges_.size()) {
-            error = "planner returned " + std::to_string(lease->configs.size()) + " configs for " +
-                    std::to_string(ranges_.size()) + " ranges";
+        if (lease->configs().size() != ranges_.size()) {
+            error = "planner returned " + std::to_string(lease->configs().size()) +
+                    " configs for " + std::to_string(ranges_.size()) + " ranges";
             return false;
         }
         lease_ = std::move(*lease);
         stages_.resize(ranges_.size());
         for (std::size_t index = 0; index < ranges_.size(); ++index) {
-            if (!open_stage(path, lease_.configs[index], stages_[index], error)) return false;
+            if (!open_stage(path, lease_.configs()[index], stages_[index], error)) return false;
         }
         return true;
     }
@@ -1020,16 +1014,11 @@ public:
     /// buffers were sized at warmup, so a BUFFER_TOO_SMALL here is a setup
     /// miss, not a state to retry in the timed loop.
     [[nodiscard]] bool prefill(std::span<const llama_token> tokens, std::string& error) {
-        const skippy_activation_desc* input_desc = nullptr;
+        const llama_activation_frame_desc* input_desc = nullptr;
         const std::uint8_t* input = nullptr;
-        for (Stage& stage : stages_) {
-            std::size_t needed = 0;
-            skippy_error* failure = nullptr;
-            const auto status = skippy_prefill_chunk_frame(
-                stage.session, tokens.data(), tokens.size(), input_desc, input, &stage.out_desc,
-                stage.out.data(), stage.out.size(), &needed, &failure);
-            if (status != SKIPPY_STATUS_OK) {
-                error = describe(status, failure);
+        for (std::size_t index = 0; index < stages_.size(); ++index) {
+            Stage& stage = stages_[index];
+            if (!run_stage_once(stage, index, ranges_[index], tokens, input_desc, input, error)) {
                 return false;
             }
             input_desc = &stage.out_desc;
@@ -1044,7 +1033,7 @@ public:
     }
 
     /// The first stage's model, for callers that need a tokenizer.
-    [[nodiscard]] skippy_model* first_model() const { return stages_.front().model; }
+    [[nodiscard]] const llama_model* first_model() const { return stages_.front().model; }
 
     /// The ranges this chain covers.
     [[nodiscard]] std::span<const skippy::LayerRange> ranges() const { return ranges_; }
@@ -1053,11 +1042,15 @@ public:
     /// position zero instead of overflowing the context window.
     [[nodiscard]] bool reset(std::string& error) {
         for (Stage& stage : stages_) {
-            skippy_error* failure = nullptr;
-            if (skippy_session_reset(stage.session, &failure) != SKIPPY_STATUS_OK) {
-                error = describe(SKIPPY_STATUS_ERROR, failure);
+            if (stage.session == nullptr ||
+                !skippy::llama::quiesced_memory_seq_rm(
+                    skippy::llama::quiesce(*stage.session),
+                    skippy::SequenceTarget::one(skippy::ValidSequenceId::zero()),
+                    skippy::PositionRange::all())) {
+                error = "failed to clear stage KV memory";
                 return false;
             }
+            stage.n_past = 0;
         }
         return true;
     }
@@ -1065,26 +1058,12 @@ public:
     /// Sizes every stage's export buffer with one warmup prefill, so the
     /// timed loop never reallocates.
     [[nodiscard]] bool warm(std::span<const llama_token> tokens, std::string& error) {
-        const skippy_activation_desc* input_desc = nullptr;
+        const llama_activation_frame_desc* input_desc = nullptr;
         const std::uint8_t* input = nullptr;
-        for (Stage& stage : stages_) {
-            std::size_t needed = stage.out.size();
-            for (int attempt = 0; attempt < 3; ++attempt) {
-                if (stage.out.size() < needed) stage.out.resize(needed);
-                needed = 0;
-                skippy_error* failure = nullptr;
-                const auto status = skippy_prefill_chunk_frame(
-                    stage.session, tokens.data(), tokens.size(), input_desc, input, &stage.out_desc,
-                    stage.out.data(), stage.out.size(), &needed, &failure);
-                if (status == SKIPPY_STATUS_OK) {
-                    stage.out.resize(needed);
-                    break;
-                }
-                if (status != SKIPPY_STATUS_BUFFER_TOO_SMALL || needed == 0) {
-                    error = describe(status, failure);
-                    return false;
-                }
-                if (failure != nullptr) skippy_error_free(failure);
+        for (std::size_t index = 0; index < stages_.size(); ++index) {
+            Stage& stage = stages_[index];
+            if (!run_stage_once(stage, index, ranges_[index], tokens, input_desc, input, error)) {
+                return false;
             }
             input_desc = &stage.out_desc;
             input = stage.out.data();
@@ -1094,16 +1073,98 @@ public:
 
 private:
     struct Stage {
-        skippy_model* model = nullptr;
-        skippy_session* session = nullptr;
-        skippy_activation_desc out_desc{};
+        llama_model* model = nullptr;
+        llama_context* session = nullptr;
+        std::int32_t n_past = 0;
+        llama_activation_frame_desc out_desc{};
         std::vector<std::uint8_t> out;
     };
 
+    [[nodiscard]] static bool run_stage_once(Stage& stage, std::size_t stage_index,
+                                             skippy::LayerRange range,
+                                             std::span<const llama_token> tokens,
+                                             const llama_activation_frame_desc* input_desc,
+                                             const std::uint8_t* input, std::string& error) {
+        llama_context* const ctx = stage.session;
+        const llama_model* const model = stage.model;
+        const std::int32_t seq_id = 0;
+        const std::int32_t n_past = stage.n_past;
+        const auto pos_dims = skippy::llama::PosPerEmbedding::from_model(model);
+        if (ctx == nullptr || model == nullptr || n_past < 0 || !pos_dims.has_value()) {
+            error = "invalid stage session handle";
+            return false;
+        }
+        std::vector<skippy::Token> typed_tokens;
+        typed_tokens.reserve(tokens.size());
+        for (const llama_token t : tokens) {
+            typed_tokens.push_back(skippy::Token{t});
+        }
+        skippy::llama::NativeBatchScratch scratch;
+        if (const auto prep =
+                scratch.prepare_single(skippy::llama::NativeBatchScratch::SingleBatchSpec{
+                    .tokens = typed_tokens,
+                    .positions = {},
+                    .pos_per_embd = *pos_dims,
+                    .sequence_id = skippy::SequenceId{seq_id},
+                    .session_n_past = n_past,
+                    .request_logits = false,
+                    .logits_all = false,
+                });
+            !prep.has_value()) {
+            error = prep.error().message;
+            return false;
+        }
+        if (const auto decoded =
+                skippy::llama::decode_stage_checked(ctx, scratch.native_batch(),
+                                                    skippy::llama::StageDecodeInputs{
+                                                        .input_frame = input_desc,
+                                                        .input_payload = input,
+                                                        .mtp_tokens = {},
+                                                        .mtp_embeddings = {},
+                                                        .glm_dsa_phase_hint = 1,
+                                                    },
+                                                    tokens.size());
+            !decoded.has_value()) {
+            error = decoded.error().message;
+            return false;
+        }
+        llama_synchronize(ctx);
+        stage.n_past = n_past + static_cast<std::int32_t>(tokens.size());
+        skippy::ActivationIdentity frontier_id = skippy::ActivationIdentity::zero();
+        llama_activation_boundary_desc boundary{};
+        if (llama_context_get_output_activation_boundary(ctx, &boundary)) {
+            if (const auto parsed =
+                    skippy::ActivationIdentity::from_bytes(boundary.frontier_identity);
+                parsed.has_value()) {
+                frontier_id = *parsed;
+            }
+        }
+        std::vector<std::byte> payload;
+        const auto exp = skippy::llama::read_context_activation_frame(
+            ctx,
+            skippy::llama::ActivationFrameReadoutSpec{
+                .producer_stage_index = static_cast<std::int32_t>(stage_index),
+                .layer_range = range,
+                .token_count = static_cast<std::uint32_t>(tokens.size()),
+                .sequence_count = 1U,
+                .frontier_identity = frontier_id,
+            },
+            stage.out_desc, payload);
+        if (!exp.has_value()) {
+            error = exp.error().message;
+            return false;
+        }
+        stage.out.resize(payload.size());
+        if (!payload.empty()) {
+            std::memcpy(stage.out.data(), payload.data(), payload.size());
+        }
+        return true;
+    }
+
     void release() {
         for (Stage& stage : stages_) {
-            if (stage.session != nullptr) skippy_session_free(stage.session, nullptr);
-            if (stage.model != nullptr) skippy_model_free(stage.model, nullptr);
+            if (stage.session != nullptr) llama_free(stage.session);
+            if (stage.model != nullptr) llama_model_free(stage.model);
         }
         stages_.clear();
     }
@@ -1112,9 +1173,6 @@ private:
                                          const skippy::StageLoadConfig& config, Stage& stage,
                                          std::string& error) {
         stage.out.resize(1U << 20);
-        // The config's views run into the plan's flat identity arena, which
-        // does not terminate individual strings: copy to owning storage
-        // before handing the loader `const char*`s.
         const auto owned = [](std::span<const std::string_view> values) {
             std::vector<std::string> copy;
             copy.reserve(values.size());
@@ -1145,36 +1203,53 @@ private:
             export_binding_names.push_back(name.c_str());
         const std::string contract{config.execution_contract};
 
-        auto runtime = skippy_runtime_config_default();
-        runtime.stage_index = config.stage_index;
-        runtime.layer_start = config.layers.start;
-        runtime.layer_end = config.layers.end;
-        runtime.ctx_size = 512;
-        runtime.n_batch = 512;
-        runtime.n_ubatch = 512;
-        runtime.n_gpu_layers = 999;
-        runtime.load_mode = SKIPPY_LOAD_MODE_LAYER_PACKAGE;
-        runtime.execution_contract = contract.c_str();
-        runtime.resident_tensor_names = resident_names.data();
-        runtime.resident_tensor_name_count = resident_names.size();
-        runtime.activation_import_identities = import_names.empty() ? nullptr : import_names.data();
-        runtime.activation_import_identity_count = import_names.size();
-        runtime.activation_import_bindings =
-            import_binding_names.empty() ? nullptr : import_binding_names.data();
-        runtime.activation_export_identities = export_names.empty() ? nullptr : export_names.data();
-        runtime.activation_export_identity_count = export_names.size();
-        runtime.activation_export_bindings =
-            export_binding_names.empty() ? nullptr : export_binding_names.data();
+        llama_model_params mparams = llama_model_default_params();
+        mparams.n_gpu_layers = 999;
+        mparams.use_extra_bufts = false;
+        std::array<char, 512> err_buf{};
+        stage.model = llama_model_load_from_file_stage(
+            path.c_str(), mparams, config.layers.start, config.layers.end, resident_names.data(),
+            resident_names.size(), -1, -1, err_buf.data(), err_buf.size());
+        if (stage.model == nullptr) {
+            error = err_buf.data();
+            return false;
+        }
 
-        skippy_error* failure = nullptr;
-        if (skippy_model_open(path.c_str(), &runtime, &stage.model, &failure) != SKIPPY_STATUS_OK) {
-            error = describe(SKIPPY_STATUS_ERROR, failure);
+        llama_stage_graph_config graph_cfg = llama_stage_graph_config_default();
+        graph_cfg.stage_index = config.stage_index;
+        graph_cfg.layer_start = config.layers.start;
+        graph_cfg.layer_end = config.layers.end;
+        graph_cfg.execution_contract = contract.c_str();
+        graph_cfg.resident_tensor_names = resident_names.data();
+        graph_cfg.resident_tensor_name_count = resident_names.size();
+        graph_cfg.activation_import_identities =
+            import_names.empty() ? nullptr : import_names.data();
+        graph_cfg.activation_import_bindings =
+            import_binding_names.empty() ? nullptr : import_binding_names.data();
+        graph_cfg.activation_import_count = import_names.size();
+        graph_cfg.activation_export_identities =
+            export_names.empty() ? nullptr : export_names.data();
+        graph_cfg.activation_export_bindings =
+            export_binding_names.empty() ? nullptr : export_binding_names.data();
+        graph_cfg.activation_export_count = export_names.size();
+
+        llama_context_params cparams = llama_context_default_params();
+        cparams.n_ctx = 512;
+        cparams.n_batch = 512;
+        cparams.n_ubatch = 512;
+        cparams.n_seq_max = 1;
+        cparams.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_AUTO;
+
+        err_buf.fill('\0');
+        stage.session = llama_init_from_model_stage(stage.model, cparams, &graph_cfg,
+                                                    err_buf.data(), err_buf.size());
+        if (stage.session == nullptr) {
+            error = err_buf.data();
+            llama_model_free(stage.model);
+            stage.model = nullptr;
             return false;
         }
-        if (skippy_session_create(stage.model, &stage.session, &failure) != SKIPPY_STATUS_OK) {
-            error = describe(SKIPPY_STATUS_ERROR, failure);
-            return false;
-        }
+        stage.n_past = 0;
         return true;
     }
 
@@ -1200,25 +1275,14 @@ void stage_chain_body(benchmark::State& state, bool use_ffi) {
         state.SkipWithError(error.c_str());
         return;
     }
-    std::vector<llama_token> tokens(512);
+    std::vector<llama_token> tokens;
     {
         const std::string text = Harness::text(512);
-        std::size_t count = 0;
-        skippy_error* failure = nullptr;
-        auto status = skippy_tokenize(manual.first_model(), text.c_str(), true, tokens.data(),
-                                      tokens.size(), &count, &failure);
-        if (status == SKIPPY_STATUS_BUFFER_TOO_SMALL) {
-            if (failure != nullptr) skippy_error_free(failure);
-            tokens.resize(count);
-            failure = nullptr;
-            status = skippy_tokenize(manual.first_model(), text.c_str(), true, tokens.data(),
-                                     tokens.size(), &count, &failure);
-        }
-        if (status != SKIPPY_STATUS_OK) {
-            state.SkipWithError(describe(status, failure).c_str());
+        std::string tok_error;
+        if (!tokenize_with_model(manual.first_model(), text, tokens, tok_error)) {
+            state.SkipWithError(tok_error.c_str());
             return;
         }
-        tokens.resize(count);
     }
 
     auto chain = skippy::llama::StageChain::open(path, manual.ranges());
@@ -1260,8 +1324,8 @@ void stage_chain_body(benchmark::State& state, bool use_ffi) {
     } else {
         skippy::DiscardSink discard;
         for (auto _ : state) {
-            if (auto failure = chain->reset(); failure.has_value()) {
-                state.SkipWithError(failure->message.c_str());
+            if (auto result = chain->reset(); !result.has_value()) {
+                state.SkipWithError(result.error().message.c_str());
                 return;
             }
             if (auto failure = chain->prefill(tokens, discard); !failure.has_value()) {
@@ -1276,15 +1340,264 @@ void stage_chain_body(benchmark::State& state, bool use_ffi) {
 void stage_chain_ffi(benchmark::State& state) { stage_chain_body(state, true); }
 void stage_chain_api(benchmark::State& state) { stage_chain_body(state, false); }
 
-void token_args(benchmark::internal::Benchmark* benchmark) {
+// ---------------------------------------------------------------------------
+// causal_scores: bounded, unsampled selected-token log-probs (patch 0011).
+//
+// FFI is the direct C ABI — stage decode + selected-log-prob readout, the
+// cheapest correct reference. API is the facade's read_selected_log_probs. Both sides open through
+// the same planned layer-package config and reset + read the same window each iteration, so what is
+// left in the difference is the boundary itself. The pair refuses to time unless both sides produce
+// byte-identical scores.
+// ---------------------------------------------------------------------------
+
+class CausalReadoutBench {
+public:
+    CausalReadoutBench() = default;
+    ~CausalReadoutBench() = default;
+    CausalReadoutBench(const CausalReadoutBench&) = delete;
+    CausalReadoutBench& operator=(const CausalReadoutBench&) = delete;
+
+    [[nodiscard]] bool open(const std::string& path, std::string& error) {
+        auto inventory = skippy::probe::read_inventory(path);
+        if (!inventory) {
+            error = "gguf: " + inventory.error();
+            return false;
+        }
+        const auto layers = skippy::probe::layer_count_from(*inventory);
+        if (layers < 1) {
+            error = "model has no layers";
+            return false;
+        }
+        ranges_ = {skippy::LayerRange{0, layers}};
+
+        skippy::llama::LlamaBackend backend;
+        auto lease = backend.plan_model_stages(path, ranges_);
+        if (!lease) {
+            error = "plan: " + lease.error().message;
+            return false;
+        }
+        lease_ = std::move(*lease);
+        skippy::llama::StageSpec spec =
+            skippy::llama::own(lease_.configs().front(), skippy::VerifyRollback::native_default());
+
+        // Same planned open on both sides: the load path is not the boundary
+        // under test, and sharing it removes it from the ratio.
+        auto ffi_model = skippy::llama::StagedModel::open(path, spec);
+        if (!ffi_model) {
+            error = "ffi open: " + ffi_model.error().message;
+            return false;
+        }
+        if (!skippy::llama::supports_causal_readout(*ffi_model)) {
+            error = "model does not support causal readout; point SKIPPY_BENCH_MODEL at a causal "
+                    "decoder";
+            return false;
+        }
+        ffi_model_.emplace(std::move(*ffi_model));
+
+        auto ffi_session = ffi_model_->create_session();
+        if (!ffi_session) {
+            error = "ffi session: " + ffi_session.error().message;
+            return false;
+        }
+        ffi_session_.emplace(std::move(*ffi_session));
+
+        auto api_model = skippy::llama::StagedModel::open(path, spec);
+        if (!api_model) {
+            error = "api open: " + api_model.error().message;
+            return false;
+        }
+        api_model_.emplace(std::move(*api_model));
+        auto api_session = api_model_->create_session();
+        if (!api_session) {
+            error = "api session: " + api_session.error().message;
+            return false;
+        }
+        api_session_.emplace(std::move(*api_session));
+
+        if (!tokenise(error)) return false;
+        return true;
+    }
+
+    /// One readout directly over llama C ABI: reset, feed `fed`, compute selected logprobs.
+    [[nodiscard]] bool read_ffi(std::size_t fed_count, std::string& error) {
+        if (const auto cleared = ffi_session_->reset(); !cleared) {
+            error = cleared.error().message;
+            return false;
+        }
+        llama_context* const ctx = ffi_session_->llama_context();
+        const llama_model* const model = ctx != nullptr ? llama_get_model(ctx) : nullptr;
+        const llama_vocab* const vocab = model != nullptr ? llama_model_get_vocab(model) : nullptr;
+        const std::int32_t n_vocab = vocab != nullptr ? llama_vocab_n_tokens(vocab) : 0;
+        if (ctx == nullptr || n_vocab <= 0 || fed_count == 0U) {
+            error = "invalid session state for direct FFI readout";
+            return false;
+        }
+        const auto pos_per_embd = skippy::llama::PosPerEmbedding::from_model(model);
+        if (!pos_per_embd) {
+            error = "invalid pos_per_embd";
+            return false;
+        }
+        const auto prepared = ffi_scratch_.prepare_single(
+            {.tokens = std::span<const skippy::Token>{fed_}.first(fed_count),
+             .positions = {},
+             .pos_per_embd = *pos_per_embd,
+             .sequence_id = skippy::SequenceId{ffi_session_->sequence_id()},
+             .session_n_past = 0,
+             .request_logits = true,
+             .logits_all = false});
+        if (!prepared) {
+            error = prepared.error().message;
+            return false;
+        }
+        if (llama_decode_stage(ctx, ffi_scratch_.native_batch(), nullptr, nullptr, nullptr, 0,
+                               nullptr, 0, 0, 1) != 0) {
+            error = "llama_decode_stage failed";
+            return false;
+        }
+        llama_synchronize(ctx);
+        if (const auto pos_res = ffi_session_->set_position(static_cast<std::int32_t>(fed_count));
+            !pos_res) {
+            error = pos_res.error().message;
+            return false;
+        }
+        const float* const logits =
+            llama_get_logits_ith(ctx, static_cast<std::int32_t>(fed_count) - 1);
+        if (logits == nullptr) {
+            error = "logits row unavailable";
+            return false;
+        }
+        if (!skippy::detail::selected_log_probabilities(
+                std::span<const float>{logits, static_cast<std::size_t>(n_vocab)}, selected_,
+                std::span<float>{ffi_scores_.data(), selected_.size()})) {
+            error = "selected_log_probabilities failed";
+            return false;
+        }
+        return true;
+    }
+
+    /// One readout through the facade: reset, feed `fed`, read the selection.
+    [[nodiscard]] bool read_api(std::size_t fed_count, std::string& error) {
+        if (const auto cleared = api_session_->reset(); !cleared) {
+            error = "api reset: " + cleared.error().message;
+            return false;
+        }
+        const auto read = skippy::llama::read_selected_log_probs(
+            *api_session_, std::span<const skippy::Token>{fed_.data(), fed_count}, selected_,
+            api_scores_);
+        if (!read) {
+            error = "api read: " + read.error().message;
+            return false;
+        }
+        return true;
+    }
+
+    /// The scores the API side last produced, for the byte-identical gate.
+    [[nodiscard]] std::span<const float> api_scores() const noexcept {
+        return {api_scores_.data(), selected_.size()};
+    }
+    /// The scores the FFI side last produced, for the byte-identical gate.
+    [[nodiscard]] std::span<const float> ffi_scores() const noexcept {
+        return {ffi_scores_.data(), selected_.size()};
+    }
+    [[nodiscard]] std::size_t selection_size() const noexcept { return selected_.size(); }
+    [[nodiscard]] std::size_t fed_available() const noexcept { return fed_.size(); }
+
+private:
+    [[nodiscard]] bool tokenise(std::string& error) {
+        std::vector<llama_token> native;
+        const std::string text = Harness::text(4096);
+        if (!tokenize_with_model(ffi_model_->llama_model(), text, native, error)) {
+            return false;
+        }
+        const std::size_t count = native.size();
+        if (count < static_cast<std::size_t>(kMaxTokens)) {
+            error = "corpus tokenised to only " + std::to_string(count) + " tokens";
+            return false;
+        }
+        fed_.resize(count);
+        std::memcpy(fed_.data(), native.data(), count * sizeof(llama_token));
+        // Selected tokens come from the fed window, so they are in-vocabulary
+        // by construction and within the native bound by construction.
+        constexpr std::size_t kSelected = 8;
+        selected_.assign(fed_.begin(), fed_.begin() + static_cast<std::ptrdiff_t>(kSelected));
+        return true;
+    }
+
+    std::vector<skippy::LayerRange> ranges_;
+    skippy::llama::PlanLease lease_;
+    std::optional<skippy::llama::StagedModel> ffi_model_;
+    std::optional<skippy::llama::StagedModel> api_model_;
+    std::optional<skippy::llama::StagedSession> ffi_session_;
+    std::optional<skippy::llama::StagedSession> api_session_;
+    std::vector<skippy::Token> fed_;
+    std::vector<skippy::Token> selected_;
+    std::array<float, skippy::detail::max_selected_tokens> ffi_scores_{};
+    std::array<float, skippy::detail::max_selected_tokens> api_scores_{};
+    skippy::llama::NativeBatchScratch ffi_scratch_;
+};
+
+/// Shared setup + agreement gate, then the timed reset+read loop per side.
+void causal_scores_body(benchmark::State& state, bool use_ffi) {
+    const char* variable = std::getenv("SKIPPY_BENCH_MODEL");
+    if (variable == nullptr || *variable == '\0') {
+        state.SkipWithError("SKIPPY_BENCH_MODEL is not set");
+        return;
+    }
+
+    CausalReadoutBench bench;
+    std::string error;
+    if (!bench.open(variable, error)) {
+        state.SkipWithError(error.c_str());
+        return;
+    }
+    const std::size_t fed_count =
+        std::min(static_cast<std::size_t>(state.range(0)), bench.fed_available());
+
+    // Gate first: byte-identical scores, or the ratio would compare
+    // different work.
+    if (!bench.read_ffi(fed_count, error) || !bench.read_api(fed_count, error)) {
+        state.SkipWithError(error.c_str());
+        return;
+    }
+    if (std::memcmp(bench.ffi_scores().data(), bench.api_scores().data(),
+                    bench.selection_size() * sizeof(float)) != 0) {
+        state.SkipWithError("causal_scores sides disagree on the selected log-probs");
+        return;
+    }
+
+    for (auto _ : state) {
+        if (!(use_ffi ? bench.read_ffi(fed_count, error) : bench.read_api(fed_count, error))) {
+            state.SkipWithError(error.c_str());
+            return;
+        }
+    }
+    // A mid-run divergence must fail the row, not just the first iteration.
+    if (!bench.read_ffi(fed_count, error) || !bench.read_api(fed_count, error)) {
+        state.SkipWithError(error.c_str());
+        return;
+    }
+    if (std::memcmp(bench.ffi_scores().data(), bench.api_scores().data(),
+                    bench.selection_size() * sizeof(float)) != 0) {
+        state.SkipWithError("causal_scores sides diverged during the run");
+        return;
+    }
+
+    state.SetItemsProcessed(state.iterations() * static_cast<std::int64_t>(fed_count));
+    state.SetLabel(std::to_string(bench.selection_size()) + " selected");
+}
+
+void causal_scores_ffi(benchmark::State& state) { causal_scores_body(state, true); }
+void causal_scores_api(benchmark::State& state) { causal_scores_body(state, false); }
+
+void token_args(benchmark::Benchmark* benchmark) {
     benchmark->Arg(1)->Arg(2)->Arg(8)->Arg(32)->Arg(128)->Arg(512)->UseRealTime();
 }
 
-void character_args(benchmark::internal::Benchmark* benchmark) {
+void character_args(benchmark::Benchmark* benchmark) {
     benchmark->Arg(64)->Arg(512)->Arg(4096)->UseRealTime();
 }
 
-void dimension_args(benchmark::internal::Benchmark* benchmark) { benchmark->Arg(384)->Arg(768); }
+void dimension_args(benchmark::Benchmark* benchmark) { benchmark->Arg(384)->Arg(768); }
 
 } // namespace
 
@@ -1350,6 +1663,600 @@ BENCHMARK_TEMPLATE(Rerank, false)->Name("Rerank/API")->UseRealTime();
 
 BENCHMARK(stage_chain_ffi)->Name("stage_chain/FFI")->UseRealTime();
 BENCHMARK(stage_chain_api)->Name("stage_chain/API")->UseRealTime();
+
+BENCHMARK(causal_scores_ffi)->Name("causal_scores/FFI")->Arg(64)->UseRealTime();
+BENCHMARK(causal_scores_api)->Name("causal_scores/API")->Arg(64)->UseRealTime();
+
+// ---------------------------------------------------------------------------
+// Staged-open knobs: routed-expert host placement (patch 0013) and the
+// verify-rollback policy (patch 0015).
+//
+// FFI hand-assembles the skippy_runtime_config - including the knob fields -
+// and opens through skippy_model_open; API sets the matching StageSpec
+// member and opens through StagedModel::open. Both sides open the same
+// planned stage and read the same window, so the ratio isolates the
+// boundary, and the byte-identical gate proves each knob crosses it without
+// changing outputs. Dense fixtures have no ffn_*_exps tensors and no
+// recurrent state, so both knobs are inert on them; positive coverage needs
+// a MoE / recurrent GGUF.
+// ---------------------------------------------------------------------------
+
+class StagedKnobBench {
+public:
+    StagedKnobBench() = default;
+    StagedKnobBench(const StagedKnobBench&) = delete;
+    StagedKnobBench& operator=(const StagedKnobBench&) = delete;
+
+    enum class Knob { kHostExperts, kVerifyRollback };
+    explicit StagedKnobBench(Knob knob) noexcept : knob_{knob} {}
+
+    [[nodiscard]] bool setup(const std::string& path, std::string& error) {
+        path_ = path;
+        auto inventory = skippy::probe::read_inventory(path);
+        if (!inventory) {
+            error = "gguf: " + inventory.error();
+            return false;
+        }
+        layers_ = skippy::probe::layer_count_from(*inventory);
+        if (layers_ < 1) {
+            error = "model has no layers";
+            return false;
+        }
+
+        ranges_ = {skippy::LayerRange{0, layers_}};
+        skippy::llama::LlamaBackend backend;
+        auto lease = backend.plan_model_stages(path, ranges_);
+        if (!lease) {
+            error = "plan: " + lease.error().message;
+            return false;
+        }
+        lease_ = std::move(*lease);
+        // One snapshot per speculative window token, at the window cap; the
+        // host-experts knob keeps the native default.
+        const auto verify = knob_ == Knob::kHostExperts ? skippy::VerifyRollback::native_default()
+                                                        : skippy::VerifyRollback::in_place(64);
+        if (!verify) {
+            error = verify.error();
+            return false;
+        }
+        spec_ = skippy::llama::own(lease_.configs().front(), *verify);
+        if (knob_ == Knob::kHostExperts) {
+            spec_.host_experts = skippy::LayerRange{0, layers_};
+        }
+
+        auto source = skippy::llama::StagedModel::open(path, spec_);
+        if (!source) {
+            error = "source open: " + source.error().message;
+            return false;
+        }
+        token_source_.emplace(std::move(*source));
+        if (!skippy::llama::supports_causal_readout(*token_source_)) {
+            error = "model does not support causal readout; point SKIPPY_BENCH_MODEL at a "
+                    "causal decoder";
+            return false;
+        }
+        if (!tokenise(error)) return false;
+
+        auto session = token_source_->create_session();
+        if (!session) {
+            error = "source session: " + session.error().message;
+            return false;
+        }
+        if (!read_through(*session, fed_count(), reference_, error)) return false;
+        return true;
+    }
+
+    /// One placed open + readout on the raw C ABI, knob set by hand.
+    [[nodiscard]] bool step_ffi(std::string& error) {
+        std::vector<const char*> residents;
+        residents.reserve(spec_.resident_identities.size());
+        for (const std::string& value : spec_.resident_identities)
+            residents.push_back(value.c_str());
+        std::vector<const char*> imports;
+        imports.reserve(spec_.import_identities.size());
+        for (const std::string& value : spec_.import_identities)
+            imports.push_back(value.c_str());
+        std::vector<const char*> import_bindings;
+        import_bindings.reserve(spec_.import_bindings.size());
+        for (const std::string& value : spec_.import_bindings)
+            import_bindings.push_back(value.c_str());
+        std::vector<const char*> exports;
+        exports.reserve(spec_.export_identities.size());
+        for (const std::string& value : spec_.export_identities)
+            exports.push_back(value.c_str());
+        std::vector<const char*> export_bindings;
+        export_bindings.reserve(spec_.export_bindings.size());
+        for (const std::string& value : spec_.export_bindings)
+            export_bindings.push_back(value.c_str());
+
+        llama_model_params mparams = llama_model_default_params();
+        mparams.n_gpu_layers = 999;
+        mparams.use_extra_bufts = false;
+        const std::int32_t host_start = knob_ == Knob::kHostExperts ? 0 : -1;
+        const std::int32_t host_end = knob_ == Knob::kHostExperts ? layers_ : -1;
+        std::array<char, 512> err_buf{};
+        llama_model* const model = llama_model_load_from_file_stage(
+            path_.c_str(), mparams, spec_.layers.start, spec_.layers.end, residents.data(),
+            residents.size(), host_start, host_end, err_buf.data(), err_buf.size());
+        if (model == nullptr) {
+            error = err_buf.data();
+            return false;
+        }
+
+        llama_stage_graph_config graph_cfg = llama_stage_graph_config_default();
+        graph_cfg.stage_index = spec_.stage_index;
+        graph_cfg.layer_start = spec_.layers.start;
+        graph_cfg.layer_end = spec_.layers.end;
+        if (knob_ == Knob::kHostExperts) {
+            graph_cfg.host_expert_layer_start = 0;
+            graph_cfg.host_expert_layer_end = layers_;
+        }
+        graph_cfg.execution_contract = spec_.execution_contract.c_str();
+        graph_cfg.resident_tensor_names = residents.data();
+        graph_cfg.resident_tensor_name_count = residents.size();
+        graph_cfg.activation_import_identities = imports.empty() ? nullptr : imports.data();
+        graph_cfg.activation_import_bindings =
+            import_bindings.empty() ? nullptr : import_bindings.data();
+        graph_cfg.activation_import_count = imports.size();
+        graph_cfg.activation_export_identities = exports.empty() ? nullptr : exports.data();
+        graph_cfg.activation_export_bindings =
+            export_bindings.empty() ? nullptr : export_bindings.data();
+        graph_cfg.activation_export_count = exports.size();
+
+        llama_context_params cparams = llama_context_default_params();
+        cparams.n_ctx = 512;
+        cparams.n_batch = 512;
+        cparams.n_ubatch = 512;
+        cparams.n_seq_max = 1;
+        cparams.n_rs_seq = knob_ == Knob::kHostExperts ? 2 : 64;
+        cparams.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_AUTO;
+
+        err_buf.fill('\0');
+        llama_context* const session =
+            llama_init_from_model_stage(model, cparams, &graph_cfg, err_buf.data(), err_buf.size());
+        if (session == nullptr) {
+            error = err_buf.data();
+            llama_model_free(model);
+            return false;
+        }
+        const bool read = read_raw(model, session, fed_count(), ffi_scores_, error);
+        llama_free(session);
+        llama_model_free(model);
+        return read;
+    }
+
+    /// One placed open + readout through the facade.
+    [[nodiscard]] bool step_api(std::string& error) {
+        auto model = skippy::llama::StagedModel::open(path_, spec_);
+        if (!model) {
+            error = "api open: " + model.error().message;
+            return false;
+        }
+        auto session = model->create_session();
+        if (!session) {
+            error = "api session: " + session.error().message;
+            return false;
+        }
+        return read_through(*session, fed_count(), api_scores_, error);
+    }
+
+    [[nodiscard]] std::span<const float> reference() const noexcept {
+        return {reference_.data(), selected_.size()};
+    }
+    [[nodiscard]] std::span<const float> api_scores() const noexcept {
+        return {api_scores_.data(), selected_.size()};
+    }
+    [[nodiscard]] std::span<const float> ffi_scores() const noexcept {
+        return {ffi_scores_.data(), selected_.size()};
+    }
+    [[nodiscard]] std::size_t fed_count() const noexcept {
+        return std::min(fed_.size(), static_cast<std::size_t>(kFedWindow));
+    }
+    [[nodiscard]] std::size_t layers() const noexcept { return static_cast<std::size_t>(layers_); }
+
+private:
+    using Scores = std::array<float, skippy::detail::max_selected_tokens>;
+
+    [[nodiscard]] bool read_raw(const llama_model* model, llama_context* ctx, std::size_t fed_count,
+                                Scores& out, std::string& error) {
+        const llama_vocab* const vocab = model != nullptr ? llama_model_get_vocab(model) : nullptr;
+        const std::int32_t n_vocab = vocab != nullptr ? llama_vocab_n_tokens(vocab) : 0;
+        if (ctx == nullptr || n_vocab <= 0 || fed_count == 0U) {
+            error = "invalid session state for raw readout";
+            return false;
+        }
+        if (!skippy::llama::quiesced_memory_seq_rm(
+                skippy::llama::quiesce(*ctx),
+                skippy::SequenceTarget::one(skippy::ValidSequenceId::zero()),
+                skippy::PositionRange::all())) {
+            error = "failed to clear KV memory";
+            return false;
+        }
+        const auto pos_per_embd = skippy::llama::PosPerEmbedding::from_model(model);
+        if (!pos_per_embd) {
+            error = "invalid pos_per_embd";
+            return false;
+        }
+        const auto prepared = ffi_scratch_.prepare_single(
+            {.tokens = std::span<const skippy::Token>{fed_}.first(fed_count),
+             .positions = {},
+             .pos_per_embd = *pos_per_embd,
+             .sequence_id = skippy::SequenceId{0},
+             .session_n_past = 0,
+             .request_logits = true,
+             .logits_all = false});
+        if (!prepared) {
+            error = prepared.error().message;
+            return false;
+        }
+        if (llama_decode_stage(ctx, ffi_scratch_.native_batch(), nullptr, nullptr, nullptr, 0,
+                               nullptr, 0, 0, 1) != 0) {
+            error = "llama_decode_stage failed";
+            return false;
+        }
+        llama_synchronize(ctx);
+        const float* const logits =
+            llama_get_logits_ith(ctx, static_cast<std::int32_t>(fed_count) - 1);
+        if (logits == nullptr) {
+            error = "logits row unavailable";
+            return false;
+        }
+        if (!skippy::detail::selected_log_probabilities(
+                std::span<const float>{logits, static_cast<std::size_t>(n_vocab)}, selected_,
+                std::span<float>{out.data(), selected_.size()})) {
+            error = "selected_log_probabilities failed";
+            return false;
+        }
+        return true;
+    }
+
+    [[nodiscard]] bool read_through(skippy::llama::StagedSession& session, std::size_t fed_count,
+                                    Scores& out, std::string& error) {
+        if (const auto cleared = session.reset(); !cleared) {
+            error = "reset: " + cleared.error().message;
+            return false;
+        }
+        std::span<float> window{out.data(), selected_.size()};
+        const auto read = skippy::llama::read_selected_log_probs(
+            session, std::span<const skippy::Token>{fed_.data(), fed_count},
+            std::span<const skippy::Token>{selected_.data(), selected_.size()}, window);
+        if (!read) {
+            error = "read: " + read.error().message;
+            return false;
+        }
+        return true;
+    }
+
+    [[nodiscard]] bool tokenise(std::string& error) {
+        std::vector<llama_token> native;
+        const std::string text = Harness::text(4096);
+        if (!tokenize_with_model(token_source_->llama_model(), text, native, error)) {
+            return false;
+        }
+        const std::size_t count = native.size();
+        if (count < kMinTokens) {
+            error = "corpus tokenised to only " + std::to_string(count) + " tokens";
+            return false;
+        }
+        fed_.resize(count);
+        std::memcpy(fed_.data(), native.data(), count * sizeof(llama_token));
+        constexpr std::size_t kSelected = 8;
+        selected_.assign(fed_.begin(), fed_.begin() + static_cast<std::ptrdiff_t>(kSelected));
+        return true;
+    }
+
+    static constexpr std::size_t kMaxTokens = 4096;
+    static constexpr std::size_t kMinTokens = 64;
+    static constexpr std::size_t kFedWindow = 64;
+    skippy::llama::NativeBatchScratch ffi_scratch_;
+
+    std::string path_;
+    std::vector<skippy::LayerRange> ranges_;
+    skippy::llama::PlanLease lease_;
+    skippy::llama::StageSpec spec_;
+    std::optional<skippy::llama::StagedModel> token_source_;
+    std::vector<skippy::Token> fed_;
+    std::vector<skippy::Token> selected_;
+    Scores ffi_scores_{};
+    Scores api_scores_{};
+    Scores reference_{};
+    std::int32_t layers_ = 0;
+    Knob knob_ = Knob::kHostExperts;
+};
+
+/// Shared setup + agreement gates, then the timed knob-open + readout loop.
+void staged_open_knob_body(benchmark::State& state, bool use_ffi, StagedKnobBench::Knob knob,
+                           std::string_view case_name) {
+    const char* variable = std::getenv("SKIPPY_BENCH_MODEL");
+    if (variable == nullptr || *variable == '\0') {
+        state.SkipWithError("SKIPPY_BENCH_MODEL is not set");
+        return;
+    }
+
+    StagedKnobBench bench{knob};
+    std::string error;
+    if (!bench.setup(variable, error)) {
+        state.SkipWithError(error.c_str());
+        return;
+    }
+
+    // Gates first: with the knob on, both arms must reproduce the reference
+    // readout byte for byte, or the ratio would compare different work.
+    const auto same = [&bench]() {
+        return std::memcmp(bench.ffi_scores().data(), bench.api_scores().data(),
+                           bench.reference().size() * sizeof(float)) == 0 &&
+               std::memcmp(bench.api_scores().data(), bench.reference().data(),
+                           bench.reference().size() * sizeof(float)) == 0;
+    };
+    if (!bench.step_ffi(error) || !bench.step_api(error) || !same()) {
+        state.SkipWithError(error.empty() ? std::string{case_name} + " sides disagree" : error);
+        return;
+    }
+
+    for (auto _ : state) {
+        if (!(use_ffi ? bench.step_ffi(error) : bench.step_api(error))) {
+            state.SkipWithError(error.c_str());
+            return;
+        }
+    }
+    // A mid-run divergence must fail the row, not just the first iteration.
+    if (!bench.step_ffi(error) || !bench.step_api(error) || !same()) {
+        state.SkipWithError(
+            error.empty() ? std::string{case_name} + " sides diverged during the run" : error);
+        return;
+    }
+
+    state.SetItemsProcessed(state.iterations() * static_cast<std::int64_t>(bench.fed_count()));
+    state.SetLabel(std::to_string(bench.layers()) + " blocks, knob on");
+}
+
+void expert_placement_ffi(benchmark::State& state) {
+    staged_open_knob_body(state, true, StagedKnobBench::Knob::kHostExperts, "expert_placement");
+}
+void expert_placement_api(benchmark::State& state) {
+    staged_open_knob_body(state, false, StagedKnobBench::Knob::kHostExperts, "expert_placement");
+}
+
+BENCHMARK(expert_placement_ffi)->Name("expert_placement/FFI")->UseRealTime();
+BENCHMARK(expert_placement_api)->Name("expert_placement/API")->UseRealTime();
+
+void verify_rollback_ffi(benchmark::State& state) {
+    staged_open_knob_body(state, true, StagedKnobBench::Knob::kVerifyRollback, "verify_rollback");
+}
+void verify_rollback_api(benchmark::State& state) {
+    staged_open_knob_body(state, false, StagedKnobBench::Knob::kVerifyRollback, "verify_rollback");
+}
+
+BENCHMARK(verify_rollback_ffi)->Name("verify_rollback/FFI")->UseRealTime();
+BENCHMARK(verify_rollback_api)->Name("verify_rollback/API")->UseRealTime();
+
+namespace {
+
+// ---------------------------------------------------------------------------
+// Per-token logprobs: legacy 2-pass scalar loop (.deps/llama.cpp/src/skippy/
+// logprobs.cpp:36-70) versus skippy::compute_token_logprobs (tiled log_sum_exp
+// + single-pass bounded top-K insertion), on 248,320-vocab logits and (when
+// SKIPPY_BENCH_MODEL is set) real decoded model logits with top_logprobs = 20.
+// ---------------------------------------------------------------------------
+
+SKIPPY_NOINLINE bool token_logprobs_legacy(std::span<const float> logits, skippy::Token token,
+                                           std::uint32_t top_logprobs,
+                                           skippy::TokenLogprobs& entry) noexcept {
+    const auto n_vocab = static_cast<std::int32_t>(logits.size());
+    const auto token_id = std::to_underlying(token);
+    if (n_vocab <= 0 || token_id < 0 || token_id >= n_vocab) return false;
+
+    float max_logit = -std::numeric_limits<float>::infinity();
+    for (std::int32_t v = 0; v < n_vocab; ++v) {
+        max_logit = std::max(max_logit, logits[static_cast<std::size_t>(v)]);
+    }
+    double sum_exp = 0.0;
+    for (std::int32_t v = 0; v < n_vocab; ++v) {
+        sum_exp += std::exp(static_cast<double>(logits[static_cast<std::size_t>(v)] - max_logit));
+    }
+    if (!std::isfinite(max_logit) || !(sum_exp > 0.0) || !std::isfinite(sum_exp)) return false;
+
+    const double log_sum_exp = static_cast<double>(max_logit) + std::log(sum_exp);
+    entry.token = token;
+    entry.logprob = static_cast<float>(
+        static_cast<double>(logits[static_cast<std::size_t>(token_id)]) - log_sum_exp);
+
+    const std::uint32_t wanted = std::min(top_logprobs, skippy::kMaxTopLogprobs);
+    std::uint32_t count = 0;
+    for (std::int32_t v = 0; v < n_vocab && wanted > 0; ++v) {
+        const float logit = logits[static_cast<std::size_t>(v)];
+        if (count == wanted &&
+            logit <=
+                logits[static_cast<std::size_t>(std::to_underlying(entry.top[count - 1].token))]) {
+            continue;
+        }
+        std::uint32_t at = count < wanted ? count++ : wanted - 1;
+        while (at > 0 &&
+               logits[static_cast<std::size_t>(std::to_underlying(entry.top[at - 1].token))] <
+                   logit) {
+            entry.top[at] = entry.top[at - 1];
+            --at;
+        }
+        entry.top[at].token = skippy::Token{v};
+    }
+    for (std::uint32_t i = 0; i < count; ++i) {
+        const auto id = static_cast<std::size_t>(std::to_underlying(entry.top[i].token));
+        entry.top[i].logprob = static_cast<float>(static_cast<double>(logits[id]) - log_sum_exp);
+    }
+    entry.top_count = count;
+    return true;
+}
+
+bool token_logprobs_agree(const skippy::TokenLogprobs& legacy,
+                          const skippy::TokenLogprobs& facade) noexcept {
+    constexpr float kTolerance = 1e-5F;
+    if (legacy.token != facade.token || legacy.top_count == 0 ||
+        legacy.top_count != facade.top_count) {
+        return false;
+    }
+    if (std::abs(legacy.logprob - facade.logprob) >= kTolerance) return false;
+    for (std::uint32_t i = 0; i < legacy.top_count; ++i) {
+        if (legacy.top[i].token != facade.top[i].token) return false;
+        if (std::abs(legacy.top[i].logprob - facade.top[i].logprob) >= kTolerance) return false;
+    }
+    return true;
+}
+
+std::span<const float> synthetic_token_logprob_logits() {
+    constexpr std::size_t kVocab = 248320;
+    static const std::vector<float> row = [] {
+        std::vector<float> values(kVocab, 0.0F);
+        std::mt19937 generator(42);
+        std::normal_distribution<float> normal(0.0F, 2.0F);
+        std::ranges::generate(values, [&] { return normal(generator); });
+        return values;
+    }();
+    return row;
+}
+
+void run_token_logprobs_pair(benchmark::State& state, std::span<const float> logits, bool use_ffi) {
+    const auto top_count = skippy::TopLogprobCount::make(skippy::kMaxTopLogprobs);
+    if (!top_count) {
+        state.SkipWithError("TopLogprobCount::make failed");
+        return;
+    }
+    constexpr skippy::Token kSampled{0};
+    skippy::TokenLogprobs legacy_check{};
+    const auto api_check = skippy::compute_token_logprobs(logits, kSampled, *top_count);
+    if (!token_logprobs_legacy(logits, kSampled, skippy::kMaxTopLogprobs, legacy_check) ||
+        !api_check || !token_logprobs_agree(legacy_check, *api_check)) {
+        state.SkipWithError("token_logprobs sides disagree before timed loop");
+        return;
+    }
+
+    skippy::TokenLogprobs result{};
+    if (use_ffi) {
+        for (auto _ : state) {
+            if (!token_logprobs_legacy(logits, kSampled, skippy::kMaxTopLogprobs, result)) {
+                state.SkipWithError("legacy token_logprobs failed");
+                return;
+            }
+            benchmark::DoNotOptimize(result);
+        }
+    } else {
+        for (auto _ : state) {
+            const auto computed = skippy::compute_token_logprobs(logits, kSampled, *top_count);
+            if (!computed) {
+                state.SkipWithError("compute_token_logprobs failed");
+                return;
+            }
+            result = *computed;
+            benchmark::DoNotOptimize(result);
+        }
+    }
+
+    if (!token_logprobs_agree(legacy_check, result)) {
+        state.SkipWithError("token_logprobs diverged during the run");
+        return;
+    }
+    state.SetItemsProcessed(state.iterations() * static_cast<std::int64_t>(logits.size()));
+    state.SetLabel(std::to_string(logits.size()) + " vocab, top " +
+                   std::to_string(skippy::kMaxTopLogprobs));
+}
+
+void token_logprobs_ffi(benchmark::State& state) {
+    run_token_logprobs_pair(state, synthetic_token_logprob_logits(), true);
+}
+
+void token_logprobs_api(benchmark::State& state) {
+    run_token_logprobs_pair(state, synthetic_token_logprob_logits(), false);
+}
+
+bool load_real_model_logits(const char* path, std::vector<float>& logits, std::string& error) {
+    llama_model_params mparams = llama_model_default_params();
+    mparams.n_gpu_layers = 999;
+    llama_model* model = llama_model_load_from_file(path, mparams);
+    if (model == nullptr) {
+        error = "llama_model_load_from_file failed";
+        return false;
+    }
+    llama_context_params cparams = llama_context_default_params();
+    cparams.n_ctx = 64;
+    cparams.n_batch = 64;
+    cparams.n_ubatch = 64;
+    llama_context* ctx = llama_init_from_model(model, cparams);
+    if (ctx == nullptr) {
+        llama_model_free(model);
+        error = "llama_init_from_model failed";
+        return false;
+    }
+    const llama_vocab* vocab = llama_model_get_vocab(model);
+    const std::int32_t n_vocab = llama_vocab_n_tokens(vocab);
+    llama_token bos = llama_vocab_bos(vocab);
+    if (bos < 0 || bos >= n_vocab) bos = 0;
+
+#ifdef __clang__
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+#elifdef __GNUC__
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wdeprecated-declarations"
+#endif
+    const llama_batch batch = llama_batch_get_one(&bos, 1);
+    const std::int32_t rc = llama_decode(ctx, batch);
+#ifdef __clang__
+#pragma clang diagnostic pop
+#elifdef __GNUC__
+#pragma GCC diagnostic pop
+#endif
+    if (rc != 0) {
+        llama_free(ctx);
+        llama_model_free(model);
+        error = "llama_decode failed";
+        return false;
+    }
+    const float* raw = llama_get_logits_ith(ctx, 0);
+    if (raw == nullptr || n_vocab <= 0) {
+        llama_free(ctx);
+        llama_model_free(model);
+        error = "llama_get_logits_ith returned null";
+        return false;
+    }
+    logits.assign(raw, raw + static_cast<std::size_t>(n_vocab));
+    llama_free(ctx);
+    llama_model_free(model);
+    return true;
+}
+
+void token_logprobs_model_body(benchmark::State& state, bool use_ffi) {
+    const char* path = std::getenv("SKIPPY_BENCH_MODEL");
+    if (path == nullptr || *path == '\0') {
+        state.SkipWithError("SKIPPY_BENCH_MODEL is not set");
+        return;
+    }
+    static std::string cached_path;
+    static std::vector<float> cached_logits;
+    static std::string cached_error;
+    if (cached_path != path) {
+        cached_path = path;
+        cached_logits.clear();
+        cached_error.clear();
+        if (!load_real_model_logits(path, cached_logits, cached_error)) {
+            cached_logits.clear();
+        }
+    }
+    if (cached_logits.empty()) {
+        state.SkipWithError(cached_error.empty() ? "failed to decode real model logits"
+                                                 : cached_error.c_str());
+        return;
+    }
+    run_token_logprobs_pair(state, cached_logits, use_ffi);
+}
+
+void token_logprobs_model_ffi(benchmark::State& state) { token_logprobs_model_body(state, true); }
+void token_logprobs_model_api(benchmark::State& state) { token_logprobs_model_body(state, false); }
+
+} // namespace
+
+BENCHMARK(token_logprobs_ffi)->Name("token_logprobs/FFI");
+BENCHMARK(token_logprobs_api)->Name("token_logprobs/API");
+BENCHMARK(token_logprobs_model_ffi)->Name("token_logprobs_model/FFI");
+BENCHMARK(token_logprobs_model_api)->Name("token_logprobs_model/API");
 
 // Our own main so a missing model is one line on stderr, and the llama-free
 // benchmarks still run: BatchBuild and Normalize need no GGUF.

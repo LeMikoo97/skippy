@@ -31,7 +31,7 @@ pub const STAGE_STREAM_CONTROL: u8 = 0x01;
 pub const STAGE_STREAM_TRANSPORT: u8 = 0x02;
 pub const STAGE_STREAM_ARTIFACT_TRANSFER: u8 = 0x03;
 /// Largest stage message on the wire. It bounds what a receiver commits for
-/// one frame before reading its payload (#2218). Sized so one 512-token
+/// one frame before reading its payload. Sized so one 512-token
 /// prefill chunk of a wide boundary (four 4096-wide F32 streams: 32 MiB)
 /// still crosses as one frame, with room for DFlash feature rows.
 pub const MAX_STAGE_FRAME_BYTES: usize = 64 * 1024 * 1024;

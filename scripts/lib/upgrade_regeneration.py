@@ -90,5 +90,5 @@ def regenerate(checkout):
     command([*just, "with-lld", "cargo", "check", "--locked", "-p", "skippy-ffi"],
             overrides=dict(env, SKIPPY_FFI_BINDGEN="regen"), timeout=3600)
     command([sys.executable, str(SCRIPTS / "generate-skippy-api-doc.py"),
-             "--include-dir", str(source / "include/skippy"), "--output", str(checkout / "docs/native-api.md")])
+             "--include-dir", str(source / "include"), "--output", str(checkout / "docs/native-api.md")])
     verify_replay(checkout, source)

@@ -20,9 +20,9 @@ namespace skippy::llama {
 class ContextCapacity {
 public:
     explicit ContextCapacity(const llama_context& context) noexcept
-        : sequences_{std::max(1U, llama_n_seq_max(&context))},
+        : sequences_{std::max(1U, llama_n_seq_max(&context))}, total_ctx_{llama_n_ctx(&context)},
           tokens_{
-              std::min({llama_n_ctx(&context), llama_n_batch(&context), llama_n_ubatch(&context)}) /
+              std::min({total_ctx_, llama_n_batch(&context), llama_n_ubatch(&context)}) /
                   sequences_.value,
           } {}
 
@@ -31,9 +31,11 @@ public:
     }
     [[nodiscard]] constexpr TokensPerSequence tokens() const noexcept { return tokens_; }
     [[nodiscard]] constexpr SequenceCount sequences() const noexcept { return sequences_; }
+    [[nodiscard]] constexpr std::uint32_t total_ctx_tokens() const noexcept { return total_ctx_; }
 
 private:
     SequenceCount sequences_;
+    std::uint32_t total_ctx_;
     TokensPerSequence tokens_;
 };
 

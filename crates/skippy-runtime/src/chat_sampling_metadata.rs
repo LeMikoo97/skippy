@@ -17,7 +17,96 @@
 
 use std::borrow::Cow;
 
+use anyhow::Result;
 use serde::{Deserialize, Serialize};
+
+use crate::Status;
+use crate::error::runtime_native_error;
+
+fn default_grammar_root() -> String {
+    String::from("root")
+}
+
+const fn default_true() -> bool {
+    true
+}
+
+#[derive(Debug, Deserialize)]
+struct GrammarTriggerJson {
+    #[serde(rename = "type")]
+    kind: i32,
+    #[serde(default)]
+    value: String,
+    #[serde(default)]
+    token: Option<i32>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ChatSamplingMetadataJson {
+    #[serde(default)]
+    grammar: String,
+    #[serde(default = "default_grammar_root")]
+    grammar_root: String,
+    #[serde(default)]
+    grammar_lazy: bool,
+    #[serde(default = "default_true")]
+    prefill_grammar: bool,
+    #[serde(default)]
+    generation_prompt: String,
+    #[serde(default)]
+    grammar_triggers: Vec<GrammarTriggerJson>,
+    #[serde(default)]
+    supports_thinking: bool,
+    #[serde(default)]
+    thinking_start_tag: String,
+    #[serde(default)]
+    thinking_end_tags: Vec<String>,
+}
+
+pub(crate) fn parse_chat_sampling_metadata(
+    metadata_json: &str,
+) -> Result<Option<skippy::ChatSamplingMetadataSpec>> {
+    if metadata_json.trim().is_empty() {
+        return Ok(None);
+    }
+    let parsed: ChatSamplingMetadataJson = serde_json::from_str(metadata_json).map_err(|err| {
+        runtime_native_error(
+            Status::RuntimeError,
+            format!("invalid chat sampling metadata JSON: {err}"),
+        )
+    })?;
+    let mut triggers = Vec::with_capacity(parsed.grammar_triggers.len());
+    for trigger in parsed.grammar_triggers {
+        let kind = match trigger.kind {
+            0 => skippy::GrammarTriggerKind::Token,
+            1 => skippy::GrammarTriggerKind::Word,
+            2 => skippy::GrammarTriggerKind::Pattern,
+            3 => skippy::GrammarTriggerKind::PatternFull,
+            other => {
+                return Err(runtime_native_error(
+                    Status::RuntimeError,
+                    format!("invalid grammar trigger kind {other}"),
+                ));
+            }
+        };
+        triggers.push(skippy::GrammarTriggerSpec {
+            kind,
+            value: trigger.value,
+            token: skippy::Token(trigger.token.unwrap_or(-1)),
+        });
+    }
+    Ok(Some(skippy::ChatSamplingMetadataSpec {
+        grammar: parsed.grammar,
+        grammar_root: parsed.grammar_root,
+        grammar_lazy: parsed.grammar_lazy,
+        prefill_grammar: parsed.prefill_grammar,
+        generation_prompt: parsed.generation_prompt,
+        triggers,
+        supports_thinking: parsed.supports_thinking,
+        thinking_start_tag: parsed.thinking_start_tag,
+        thinking_end_tags: parsed.thinking_end_tags,
+    }))
+}
 
 /// What a chat without a grammar or an enforceable budget is given. The
 /// native side compares against this exact text to reuse a sampler.

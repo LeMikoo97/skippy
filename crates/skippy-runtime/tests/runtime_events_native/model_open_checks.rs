@@ -87,6 +87,22 @@ fn assert_successful_open(label: &str, queue: &ModelOpenEventQueue, records: &[N
         !kinds.contains(&Kind::ModelOpenFailedHandled),
         "{label}: a successful open must not report ModelOpenFailedHandled: {kinds:?}"
     );
+    assert!(
+        kinds.contains(&Kind::ModelOpenProgress),
+        "{label}: native open must emit ModelOpenProgress records: {kinds:?}"
+    );
+    assert!(
+        kinds.contains(&Kind::BackendDeviceSelected),
+        "{label}: native open must emit BackendDeviceSelected records: {kinds:?}"
+    );
+    assert!(
+        kinds.contains(&Kind::ModelLoadPhaseChanged),
+        "{label}: native open must emit ModelLoadPhaseChanged records: {kinds:?}"
+    );
+    assert!(
+        kinds.contains(&Kind::ModelLoadTokenizerReady),
+        "{label}: native open must emit ModelLoadTokenizerReady records: {kinds:?}"
+    );
     assert_eq!(queue.dropped(), 0, "{label}: queue dropped records");
     assert_eq!(queue.rejected(), 0, "{label}: queue rejected records");
 }

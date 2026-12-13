@@ -32,11 +32,14 @@ include/            public headers, one per capability
   rerank.h          rerank, rerank_batch
   stage_plan.h      stage plans, profiles, frontier values, state effects
   stage_load.h      plan -> loader configuration
+  plan_store.h      the plan index, its read lease and the CAS store (PlanIndex, PlanLease, PlanStore)
+  export_buffer.h   a stage's reusable export frame buffer (ExportBuffer)
   stage_sink.h      compile-time sink concept (StageSink, DiscardSink, CopyFrameSink)
   execution_contract.h
   family.h          typed model families
   llama/            the only headers allowed to include llama/skippy headers
 src/                implementations; src/llama/ owns everything native
+  platform/         the platform seam: one implementation file per OS, chosen by CMake
 tests/              GoogleTest, **no llama dependency allowed**
 benchmarks/         A/B harness, case manifest, comparison script
 tools/              probes (planner, stage pipeline, stage chain)
@@ -138,6 +141,16 @@ have your context, and this file is the only thing that survives it.
   `utils`/`helpers`/`common` buckets.
 - Do not add a method that is a dozen lines of straight-line logic with three
   early returns — name the phases instead (clang-tidy enforces complexity).
+- **The OS is selected by the build, never by an `#ifdef` in a shared
+  source.** `src/` and `include/` carry no `#ifdef __APPLE__`, `_WIN32` or
+  `__linux__` (`rg -n '#if.*(__APPLE__|_WIN32|__linux__)' skippy_api/src
+  skippy_api/include` is empty): a platform difference is a seam —
+  `src/platform/logit_tile.h` declares the operation with typed parameters
+  (`TileShift`, `TileBuffers`; two adjacent `float`s or spans trip
+  `bugprone-easily-swappable-parameters`), one file per platform implements
+  it, and `CMakeLists.txt` selects exactly one. Compile definitions such as
+  `NOMINMAX` are `target_compile_definitions`, never a `#define` in a source.
+  What is still deferred to Linux and Windows, and why, is `cards/PLATFORM.md`.
 
 ### Performance
 
@@ -236,7 +249,43 @@ have your context, and this file is the only thing that survives it.
 - Rust consumers link one static facade/llama/ggml closure. Build-script rpaths
   do not propagate to external executables; keep static linkage and its system
   dependencies complete. Never co-link this closure with the production dynamic
-  llama runtime before a separately reviewed cutover.
+  llama runtime outside the reviewed seam: the two `skippy-sys` Cargo features
+  behind the root workspace's `skippy-runtime -> skippy` dependency (design,
+  evidence and the open items: `cards/R1b-redesign-dynamic-native-runtime.md`).
+  - `shared-stage-closure` compiles `skippy_core` + `skippy_llama` against the
+    prepared llama.cpp headers (`-DSKIPPY_PREBUILT_LLAMA=ON`, no
+    `add_subdirectory`) and links only those two archives plus Accelerate. The
+    llama.cpp/ggml archives come from the one closure `skippy-ffi` links
+    (`crates/skippy-ffi/build/native_link.rs`), so a process hosting both
+    crates registers each ggml backend once. rustc hands the linker
+    `skippy_sys`'s rlib before `skippy_ffi`'s because `crates/skippy-runtime/src/lib.rs`
+    resolves `skippy_ffi` before `skippy`; keep that order, since a single-pass
+    linker (GNU ld) needs the dependent first.
+  - `dynamic-loader` links no llama.cpp at all (`R1b` Option 1).
+    `skippy-api-rs/skippy-sys/cpp/dynamic_stubs.cpp` defines every
+    `(ggml_|gguf_|llama_|mtmd_|whisper_)` entry point `libskippy_llama.a` and
+    `libskippy_laya.a` leave undefined (zero `skippy_*` symbols remain) as an
+    `extern "C"` stub behind an `std::atomic` function pointer, and
+    `skippy_runtime::load_native_runtime_librar*` binds them right after
+    skippy-ffi loads a bundle (`skippy_ffi::lookup_loaded_symbol`), verifying
+    exact header ABI parity via `SKIPPY_EXPECTED_ABI_FINGERPRINT`
+    (`llama_skippy_abi_fingerprint()`) and failing the load when the bundle
+    lacks a mandatory symbol or mismatches. An unbound stub names itself on
+    stderr and aborts; it never calls through null. A build without a prepared
+    llama.cpp checkout (`git archive`, `scripts/embedding-consumer.py`) compiles
+    the bridge with `SKIPPY_SYS_CORE_ONLY` (core only, every workload a typed
+    failure) instead of failing. When Cargo unifies both features,
+    `dynamic-loader` wins.
+    **Permanent dynamic-stub verification contract:** `uv run
+    scripts/check-dynamic-stubs.py` (invoked by `just skippy-api-verify` with
+    `--build-dir` and `--require-archives`) verifies (1) zero duplicate entries
+    in `skippy-api-rs/skippy-sys/cpp/dynamic_stubs.cpp`, (2) every stubbed symbol
+    exists in the pinned `.deps/llama.cpp` / `.deps/whisper.cpp` headers so no
+    stale entry survives a native bump, and (3) `nm -u` across
+    `libskippy_llama.a` and `libskippy_laya.a` has 100% coverage of undefined
+    `(ggml_|gguf_|llama_|mtmd_|whisper_)` references. Adding a `skippy_llama` or
+    `skippy_laya` call to a new native entry point requires adding its `X(...)`
+    row to `dynamic_stubs.cpp`; `just skippy-api-verify` fails loudly otherwise.
 
 ## Never modify llama.cpp from here
 
@@ -591,6 +640,45 @@ just skippy-llama-api-planner-probe <model.gguf>      # plan/probe a model
   over `getQualifiedNameAsString()` anchored on `std::(…)$` never matches. Rule: TYPE-RULES §1
   "born red on the real artefact" — the first fixture is the tree's own violation, run on the gate's
   toolchain, and `std::` names are matched with `hasName`/`hasAnyName`.
+- **A pin declared before what it pins dies first, and nothing sees it.**
+  `PlanLease` listed `configs` — `string_view`s into the store's plans —
+  ahead of `pinned`, the `shared_ptr` keeping those plans alive, so
+  destruction released the pin while the views were still alive; its public
+  fields also let `std::move(lease->configs)` carry the views past the pin,
+  and a lease holding configs with no pin was one aggregate initialisation
+  away. Every test passed: a `string_view` destructor never dereferences, so
+  there was no read for ASan to catch. Rule (TYPE-RULES §3.2, "Destruction
+  order is encoded"): `pinned_` is declared before `configs_` with the
+  comment that says why, the fields are private, `configs()` is
+  `&`-qualified with its `&&` overload deleted and returns a `span` by value,
+  and `PlanLease(pinned, configs)` is the only way to make a non-empty lease.
+  The store and its lease are llama-free (`include/plan_store.h`), so the
+  pins run in `tests/type_contracts_test.cpp` and
+  `BorrowStress.LeaseOutlivesConcurrentRepublishes` makes the lease the sole
+  owner of its index — with the pin removed, that test reports a
+  heap-use-after-free. Found by inspection at `535d1f61`.
+- **A defaulted move copies a count without the buffer it counts.**
+  `PreparedExport` defaulted its move, which left the source with an empty
+  vector and its old `written_`: `moved_from.written()` then built a
+  non-empty span over `nullptr`. No path reached it (`StageChain` never
+  moves an export after it writes a frame) and a release build cannot see
+  it; the ASAN build can, because its hardened libc++ aborts on exactly that
+  span. Rule: members that must move together get a written move. The buffer
+  core is llama-free (`skippy::ExportBuffer`, `include/export_buffer.h`):
+  both move operations reset the source's count with `std::exchange`,
+  `written()` is clamped to the buffer, and
+  `BorrowStress.MovedFromExportBufferHoldsNoFrame` aborts on the pre-fix
+  type. The llama-side wrapper writes its move for the same reason: its
+  descriptor leaves with the frame and the source is left as constructed.
+- **A rule macro that has never been used has never been tested.**
+  `SKIPPY_DELETE` chose its C++26 branch whenever the compiler defined
+  `__cpp_deleted_function` — clang defines it in C++23 mode as well — so its
+  first use in the tree failed under this tree's own `-Wpedantic -Werror`
+  ("'= delete' with a message is a C++2c extension"), while
+  `tests/toolchain_test.cpp` had only ever skipped or succeeded. Rule: a
+  feature-test macro that gates a language feature checks the language mode
+  too (`__cplusplus`), and a macro that carries a rule lands together with a
+  site that uses it. `include/skippy/poison.h`.
 
 ## Where things stand
 

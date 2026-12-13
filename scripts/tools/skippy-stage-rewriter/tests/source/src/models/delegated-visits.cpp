@@ -1,3 +1,6 @@
+// Stand-in for ggml's abort hook: the fixture tree carries no system headers.
+void abort();
+
 struct ggml_tensor {};
 struct model_type {
   ggml_tensor *tok_embd;
@@ -59,6 +62,8 @@ model_delegated_visits::graph::graph(const model_type &model) : model(model) {
     cur = build_layer(cur, il, il);
   }
   if (visit != n_layer) {
-    return;
+    // A visit-count mismatch must not return normally: the builder would
+    // otherwise ship a graph missing layer slots.
+    abort();
   }
 }

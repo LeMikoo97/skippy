@@ -2,7 +2,7 @@
 
 use super::step_telemetry::{insert_kv_used_cells, sample_kv_used_cells};
 use super::*;
-use skippy_runtime::IterationBatchOutput;
+use skippy_runtime::{IterationBatchOutput, PartialBatchExecution};
 
 #[cfg(test)]
 mod ordered_reply_tests;
@@ -87,7 +87,7 @@ impl SchedulerWorker {
             "stage.scheduler_align",
             SpanLevel::Debug,
         );
-        let runnable = align_requests(&mut runtime, batch);
+        let mut runnable = align_requests(&mut runtime, batch);
         align_span.end();
         if runnable.is_empty() {
             drop(entered);
@@ -123,9 +123,7 @@ impl SchedulerWorker {
             .map(|(request, _)| request.enqueued_at.elapsed().as_secs_f64() * 1_000.0)
             .collect();
         let step_started = Instant::now();
-        let result = runtime
-            .iteration_batch_scored(&requests, &selections)
-            .map_err(openai_backend_error);
+        let result = runtime.iteration_batch_scored(&requests, &selections);
         let step_elapsed = step_started.elapsed();
         let hold = hold_started.elapsed();
         let eog_flags = match &result {
@@ -137,6 +135,13 @@ impl SchedulerWorker {
         });
         let max_context_tokens = deepest_context(&runtime, &runnable);
         drop(runtime);
+        let executed = match &result {
+            Ok(_) => runnable.len(),
+            Err(error) => error
+                .downcast_ref::<PartialBatchExecution>()
+                .map_or(0, PartialBatchExecution::executed),
+        };
+        complete_prefix(&mut runnable, executed);
         drop(entered);
         self.record_compute(hold);
         if result.is_ok()
@@ -166,7 +171,7 @@ impl SchedulerWorker {
                 let next_steps = send_outputs(runnable, output, scores, &eog_flags, timing);
                 self.direct_iterations.extend(next_steps);
             }
-            Err(error) => fail_requests(runnable, error),
+            Err(error) => fail_requests(runnable, openai_backend_error(error)),
         }
         reply_span.end();
     }
@@ -332,7 +337,7 @@ pub(super) fn drop_inactive(queue: &mut VecDeque<DirectIteration>) {
             match request.ensure_active() {
                 Ok(()) => Some(request),
                 Err(error) => {
-                    request.reply.send(Err(error));
+                    request.fail(error);
                     None
                 }
             }
@@ -372,7 +377,7 @@ fn align_requests(runtime: &mut RuntimeState, batch: Vec<DirectIteration>) -> Ve
             match alignment {
                 Ok(alignment) => Some((request, alignment)),
                 Err(error) => {
-                    request.reply.send(Err(error));
+                    request.fail(error);
                     None
                 }
             }
@@ -407,10 +412,20 @@ fn align_request(
     Ok(alignment)
 }
 
+/// The runtime counts completed requests in native order, after selection
+/// and alignment. A failed batch has no usable replies, even for that prefix.
+fn complete_prefix(runnable: &mut [Runnable], executed: usize) {
+    for (request, _) in runnable.iter_mut().take(executed) {
+        if let Some(reservation) = request.reservation.take() {
+            reservation.complete();
+        }
+    }
+}
+
 /// Deliver the same terminal failure to every affected request.
 fn fail_requests(requests: Vec<Runnable>, error: InferenceError) {
     for (request, _) in requests {
-        request.reply.send(Err(error.clone()));
+        request.fail(error.clone());
     }
 }
 

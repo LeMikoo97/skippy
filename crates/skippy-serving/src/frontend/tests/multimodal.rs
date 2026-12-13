@@ -673,6 +673,7 @@ async fn real_multimodal_split_smoke_when_fixture_is_set() -> Result<()> {
         thinking: None,
         ctx_size,
         mode: InferenceBackendMode::EmbeddedStageZero {
+            stage_coordinator: None,
             config: stage0_config,
             prefill_chunk_policy: PrefillChunkPolicy::Fixed { chunk_size: 64 },
             activation_width: fixture.activation_width,

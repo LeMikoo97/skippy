@@ -62,10 +62,10 @@ fn total_alloc_calls() -> u64 {
     TOTAL_ALLOC_CALLS.with(Cell::get)
 }
 
-fn raw_event(detail: &[u8]) -> SkippyRuntimeEventV1 {
-    SkippyRuntimeEventV1 {
+fn raw_event(detail: &[u8]) -> skippy_runtime::RuntimeEventV1 {
+    skippy_runtime::RuntimeEventV1 {
         abi_version: 1,
-        struct_size: std::mem::size_of::<SkippyRuntimeEventV1>() as u32,
+        struct_size: std::mem::size_of::<skippy_runtime::RuntimeEventV1>() as u32,
         category: RUNTIME_EVENT_CATEGORY_DEVICE,
         kind: RUNTIME_EVENT_KIND_DEVICE_READY,
         emitter: RUNTIME_EVENT_EMITTER_WORKER_THREAD,
@@ -223,10 +223,31 @@ fn concurrent_native_threads_do_not_serialize_on_each_other() {
 // queue is owned by its test, so no ring guard is needed.
 
 fn model_open_event(detail: &[u8]) -> SkippyRuntimeEventV1 {
+    let base = raw_event(detail);
     SkippyRuntimeEventV1 {
+        abi_version: base.abi_version,
+        struct_size: std::mem::size_of::<SkippyRuntimeEventV1>() as u32,
         category: RUNTIME_EVENT_CATEGORY_MODEL_OPEN,
         kind: RUNTIME_EVENT_KIND_MODEL_OPEN_PROGRESS,
-        ..raw_event(detail)
+        emitter: base.emitter,
+        reserved0: base.reserved0,
+        sequence: base.sequence,
+        timestamp_mono_ns: base.timestamp_mono_ns,
+        model_id: base.model_id,
+        stage_id: base.stage_id,
+        session_id: base.session_id,
+        progress_current: base.progress_current,
+        progress_total: base.progress_total,
+        progress_unit: base.progress_unit,
+        failure_code: base.failure_code,
+        status: base.status,
+        reserved1: base.reserved1,
+        detail_ptr: base.detail_ptr,
+        detail_len: base.detail_len,
+        numeric_summary_0: base.numeric_summary_0,
+        numeric_summary_1: base.numeric_summary_1,
+        numeric_summary_2: base.numeric_summary_2,
+        numeric_summary_3: base.numeric_summary_3,
     }
 }
 

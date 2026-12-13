@@ -24,4 +24,3 @@ jobs:
       - run: cargo install cargo-deny --locked --version 0.22.3
       - run: |
           cargo deny check advisories
-          cargo deny --manifest-path skippy-api-rs/Cargo.toml --config deny.toml check advisories

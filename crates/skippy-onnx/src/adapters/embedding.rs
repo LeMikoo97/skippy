@@ -4,11 +4,11 @@ use std::path::Path;
 
 use anyhow::{Context, Result, anyhow, ensure};
 use ort::value::Tensor;
-use tokenizers::{Tokenizer, TruncationParams};
+use tokenizers::Tokenizer;
 
 use crate::execution::{Graph, SessionOptions};
 
-use super::read_json;
+use super::{InvalidRequest, read_json};
 
 pub struct TextEncoder {
     graph: Graph,
@@ -42,12 +42,14 @@ impl TextEncoder {
             .id_to_token(pad)
             .context("pad token is absent from the vocabulary")?;
         tokenizer.with_padding(None);
-        tokenizer
-            .with_truncation(Some(TruncationParams {
-                max_length: limit,
-                ..Default::default()
-            }))
-            .map_err(|error| anyhow!("configure embedding tokenizer: {error}"))?;
+        // Do not truncate: silently dropping tokens changes the vector the
+        // caller asked for. An over-long input is refused by `embed_batch`,
+        // which names the member and the limit. The limit is still recorded
+        // for that check.
+        ensure!(
+            limit <= i32::MAX as usize,
+            "embedding context length exceeds the supported range"
+        );
         let graph = options.load(&directory.join("onnx/model.onnx"))?;
         let has = |name| graph.inputs().iter().any(|input| input.name() == name);
         ensure!(
@@ -89,29 +91,45 @@ impl TextEncoder {
 
     pub fn embed_tokens(&mut self, tokens: &[Vec<u32>]) -> Result<Embeddings> {
         validate_batch(tokens.len())?;
-        ensure!(
-            tokens
+        for (index, input) in tokens.iter().enumerate() {
+            if let Some(id) = input
                 .iter()
-                .flatten()
-                .all(|&id| self.tokenizer.id_to_token(id).is_some()),
-            "embedding token ID is absent from the vocabulary"
-        );
+                .find(|&&id| self.tokenizer.id_to_token(id).is_none())
+            {
+                return Err(InvalidRequest::new(format!(
+                    "input[{index}]: token id {id} is outside the embedding vocabulary"
+                ))
+                .into());
+            }
+        }
         let ids = tokens.iter().map(Vec::as_slice).collect::<Vec<_>>();
         self.embed_batch(&ids, None)
     }
 
     fn embed_batch(&mut self, ids: &[&[u32]], types: Option<&[&[u32]]>) -> Result<Embeddings> {
+        ensure!(!ids.is_empty(), "empty embedding batch");
+        for (index, input) in ids.iter().enumerate() {
+            if input.is_empty() {
+                return Err(InvalidRequest::new(format!(
+                    "input[{index}]: array tokens cannot be empty"
+                ))
+                .into());
+            }
+            if input.len() > self.limit {
+                return Err(InvalidRequest::new(format!(
+                    "input[{index}]: maximum input length is {} tokens; this input has {}",
+                    self.limit,
+                    input.len()
+                ))
+                .into());
+            }
+        }
         let batch = ids.len();
         let length = ids
             .iter()
             .map(|input| input.len())
             .max()
-            .context("empty embedding batch")?;
-        ensure!(
-            length <= self.limit && ids.iter().all(|tokens| !tokens.is_empty()),
-            "embedding input must contain between 1 and {} tokens",
-            self.limit
-        );
+            .expect("checked non-empty batch");
         let mut tokens = vec![i64::from(self.pad); batch * length];
         let mut mask = vec![0i64; batch * length];
         let mut type_ids = vec![0i64; batch * length];
@@ -191,9 +209,11 @@ impl TextEncoder {
 }
 
 fn validate_batch(size: usize) -> Result<()> {
-    ensure!(
-        (1..=256).contains(&size),
-        "provide between 1 and 256 embedding inputs"
-    );
+    if !(1..=256).contains(&size) {
+        return Err(InvalidRequest::new(format!(
+            "input: provide between 1 and 256 embedding inputs; this request has {size}"
+        ))
+        .into());
+    }
     Ok(())
 }

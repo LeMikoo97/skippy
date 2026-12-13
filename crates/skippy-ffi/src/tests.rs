@@ -7,8 +7,7 @@
 //! and cross-boundary agreement, not hard-coded field offsets.
 
 use crate::{
-    ABI_VERSION_MAJOR, ABI_VERSION_MINOR, ABI_VERSION_PATCH, AbiVersion, WorkloadInfoV1,
-    runtime_abi_supported,
+    ABI_VERSION_MAJOR, ABI_VERSION_MINOR, ABI_VERSION_PATCH, AbiVersion, runtime_abi_supported,
 };
 
 #[cfg(not(feature = "dynamic-runtime"))]
@@ -23,80 +22,23 @@ const fn version(major: u32, minor: u32, patch: u32) -> AbiVersion {
 }
 
 #[test]
-/// Runtime-event families must never masquerade as full-model workload support.
-fn workload_feature_is_distinct_from_runtime_event_features() {
-    let events = crate::FEATURE_RUNTIME_EVENT_REPORTER
-        | crate::FEATURE_MODEL_LOAD_EVENTS_V2
-        | crate::FEATURE_KV_EVENTS
-        | crate::FEATURE_DEVICE_EVENTS
-        | crate::FEATURE_DIAGNOSTIC_EVENTS
-        | crate::FEATURE_UNLOAD_EVENTS;
-    assert_eq!(crate::FEATURE_NON_CHAT_WORKLOADS, 1_u64 << 37);
-    assert_eq!(events & crate::FEATURE_NON_CHAT_WORKLOADS, 0);
-}
-
-/// The re-exported feature bits must equal the generated header values: this
-/// is the unit-level drift guard for the value aliases in `abi.rs`.
-#[test]
-fn feature_bits_match_the_generated_header_values() {
-    assert_eq!(
-        crate::FEATURE_STAGE_PLAN,
-        crate::bindings::skippy::skippy_feature::StagePlan as u64
-    );
-    assert_eq!(
-        crate::FEATURE_RUNTIME_EVENTS,
-        crate::bindings::skippy::skippy_feature::RuntimeEvents as u64
-    );
-    assert_eq!(
-        crate::FEATURE_SPEECH_RECOGNITION,
-        crate::FEATURE_SPEECH_RECOGNITION
-    );
+fn feature_bits_match_expected_positions() {
     assert_eq!(crate::FEATURE_STAGE_PLAN, 1 << 17);
-    assert_eq!(crate::FEATURE_SPEECH_RECOGNITION, 1 << 41);
-    assert_eq!(crate::FEATURE_CLEF_DECISIONS, 1 << 42);
+    assert_eq!(crate::FEATURE_RUNTIME_EVENTS, 1 << 24);
 }
 
-#[test]
-fn versioned_descriptors_advertise_their_native_abi_size() {
-    let info = WorkloadInfoV1::default();
-    assert_eq!(info.abi_version, crate::WORKLOAD_INFO_V1_ABI_VERSION);
-    assert_eq!(
-        info.struct_size,
-        u32::try_from(std::mem::size_of::<WorkloadInfoV1>()).unwrap()
-    );
-    assert_eq!(
-        crate::LAYA_INFO_V1_ABI_VERSION,
-        crate::bindings::skippy::SKIPPY_LAYA_INFO_V1_ABI_VERSION
-    );
-    assert_eq!(
-        crate::LayaInfoV1::default().struct_size as usize,
-        std::mem::size_of::<crate::LayaInfoV1>()
-    );
-    assert_eq!(
-        crate::CLEF_INFO_V1_ABI_VERSION,
-        crate::bindings::skippy::SKIPPY_CLEF_INFO_V1_ABI_VERSION
-    );
-    assert_eq!(
-        crate::ClefInfoV1::default().struct_size as usize,
-        std::mem::size_of::<crate::ClefInfoV1>()
-    );
-}
-
-/// The linked native library must advertise the same independent feature bits.
+/// The linked native library must expose runtime event features cleanly.
 #[test]
 #[cfg(not(feature = "dynamic-runtime"))]
 fn native_workload_feature_preserves_runtime_event_features() {
-    // SAFETY: This process-global ABI query takes no pointers or mutable state.
-    let features = unsafe { crate::skippy_abi_features() };
+    let features = crate::abi_features();
     for expected in [
-        crate::FEATURE_NON_CHAT_WORKLOADS,
         crate::FEATURE_RUNTIME_EVENT_REPORTER,
         crate::FEATURE_MODEL_LOAD_EVENTS_V2,
         crate::FEATURE_KV_EVENTS,
         crate::FEATURE_DEVICE_EVENTS,
         crate::FEATURE_DIAGNOSTIC_EVENTS,
         crate::FEATURE_UNLOAD_EVENTS,
-        crate::FEATURE_CLEF_DECISIONS,
     ] {
         assert_ne!(
             features & expected,
@@ -130,12 +72,16 @@ fn rejects_pre_b12780_quantization_layout() {
 #[test]
 #[cfg(not(feature = "dynamic-runtime"))]
 fn linked_native_abi_matches_the_rust_facade() {
-    // SAFETY: The statically linked symbol takes no arguments and owns no
+    // SAFETY: The statically linked symbols take no arguments and own no
     // mutable state.
-    let native = unsafe { crate::bindings::skippy::skippy_abi_version() };
+    let native = unsafe { crate::llama_skippy_abi_version() };
     assert_eq!(native.major, ABI_VERSION_MAJOR);
     assert_eq!(native.minor, ABI_VERSION_MINOR);
     assert_eq!(native.patch, ABI_VERSION_PATCH);
+    let fingerprint = unsafe { crate::llama_skippy_abi_fingerprint() };
+    assert_ne!(crate::EXPECTED_ABI_FINGERPRINT, 0);
+    assert_ne!(fingerprint, 0);
+    assert_eq!(fingerprint, crate::EXPECTED_ABI_FINGERPRINT);
 }
 
 #[test]
@@ -195,28 +141,18 @@ fn native_mtmd_defaults_cross_the_ffi_boundary() {
 
 #[test]
 #[cfg(not(feature = "dynamic-runtime"))]
-fn native_model_open_rejects_checkpoint_paths() {
-    let mut model = std::ptr::null_mut();
-    for path in [c"model.safetensors", c"model.safetensors.index.json", c"."] {
-        let mut error = std::ptr::null_mut();
-        // SAFETY: the paths are NUL-terminated, both outputs are writable, and
-        // a null config selects native defaults. The call retains no pointers.
-        let status = unsafe {
-            crate::skippy_model_open(path.as_ptr(), std::ptr::null(), &mut model, &mut error)
-        };
-        assert_eq!(status, crate::Status::InvalidArgument);
-        assert!(model.is_null());
-        assert!(!error.is_null());
-        // SAFETY: the native call populated the error and owns its message until free.
-        let message = unsafe {
-            let message = std::ffi::CStr::from_ptr((*error).message)
-                .to_string_lossy()
-                .into_owned();
-            crate::skippy_error_free(error);
-            message
-        };
-        assert!(message.contains("published GGUF"), "{message}");
-    }
+fn native_stage_graph_config_default_crosses_the_ffi_boundary() {
+    // SAFETY: the native default-config query allocates nothing and borrows
+    // nothing from the caller.
+    let cfg = unsafe { crate::bindings::skippy::llama_stage_graph_config_default() };
+    assert_eq!(
+        cfg.abi_version,
+        crate::bindings::skippy::LLAMA_STAGE_GRAPH_CONFIG_V1_ABI_VERSION
+    );
+    assert_eq!(
+        cfg.struct_size as usize,
+        std::mem::size_of::<crate::bindings::skippy::llama_stage_graph_config>()
+    );
 }
 
 #[test]

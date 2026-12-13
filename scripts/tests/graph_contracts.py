@@ -73,6 +73,7 @@ class GraphCoverage(unittest.TestCase):
         return source, report, architectures
 
     def factory(self, source, names):
+        (source / "src").mkdir(parents=True, exist_ok=True)
         (source / "src/llama-arch.cpp").write_text('LLM_ARCH_NAMES = {' + ','.join(
             f'{{LLM_ARCH_A{i}, "{name}"}}' for i, name in enumerate(names)) + '};')
         (source / "src/llama-model.cpp").write_text(''.join(

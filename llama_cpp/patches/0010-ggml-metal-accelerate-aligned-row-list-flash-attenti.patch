@@ -1,0 +1,888 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Skippy CI <ci@skippy.local>
+Date: Sat, 12 Dec 2026 14:13:15 +1100
+Subject: [PATCH] ggml-metal: accelerate aligned row-list flash attention and
+ add tests
+
+Consolidates K/V row-list run tracing, consecutive block reading, gather-free
+row-list attention variant, attention-block alignment, bounds checking,
+GGML_METAL_ROWS_DEBUG counters, and row-list backend-ops tests
+(consolidates old 0016, 0017, 0019, 0021, 0022, 0028, 0030).
+---
+ ggml/src/ggml-metal/ggml-metal-device.cpp     |   5 +-
+ ggml/src/ggml-metal/ggml-metal-device.h       |   1 +
+ ggml/src/ggml-metal/ggml-metal-ops.cpp        |  79 ++++++++++-
+ .../ggml-metal/kernels/fa_vec_common.metal    |  51 +++++--
+ src/CMakeLists.txt                            |   1 +
+ src/llama-kv-cache.cpp                        |  25 +++-
+ src/llama-kv-cache.h                          |   3 +
+ src/llama-kv-cells.h                          |  95 +++++++++++++
+ src/llama-kv-rows-trace.cpp                   |  41 ++++++
+ src/llama-kv-rows-trace.h                     |   7 +
+ src/llama-trace-scope.h                       |   3 +
+ src/llama-trace.cpp                           |   4 +
+ tests/CMakeLists.txt                          |   6 +
+ tests/test-backend-ops.cpp                    | 126 +++++++++++++++++-
+ tests/test-skippy-kv-rows-aligned.cpp         | 106 +++++++++++++++
+ 15 files changed, 535 insertions(+), 18 deletions(-)
+ create mode 100644 src/llama-kv-rows-trace.cpp
+ create mode 100644 src/llama-kv-rows-trace.h
+ create mode 100644 tests/test-skippy-kv-rows-aligned.cpp
+
+diff --git a/ggml/src/ggml-metal/ggml-metal-device.cpp b/ggml/src/ggml-metal/ggml-metal-device.cpp
+index c3d4f8ef5..77dbbe7a0 100644
+--- a/ggml/src/ggml-metal/ggml-metal-device.cpp
++++ b/ggml/src/ggml-metal/ggml-metal-device.cpp
+@@ -2085,6 +2085,7 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_flash_attn_ext_v
+         bool    has_kvpad,
+         bool    has_sparse,
+         bool    has_rows,
++        bool    rows_dense,
+         int32_t nqpsg,
+         int32_t ne,
+         int32_t nsg,
+@@ -2114,7 +2115,7 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_flash_attn_ext_v
+             dv,
+             qne_suffix);
+ 
+-    snprintf(name, 256, "%s_mask=%d_sink=%d_bias=%d_scap=%d_kvpad=%d_sparse=%d_rows=%d_ns10=%d_ns20=%d_nsg=%d_nwg=%d",
++    snprintf(name, 256, "%s_mask=%d_sink=%d_bias=%d_scap=%d_kvpad=%d_sparse=%d_rows=%d_rowsd=%d_ns10=%d_ns20=%d_nsg=%d_nwg=%d",
+             base,
+             has_mask,
+             has_sinks,
+@@ -2123,6 +2124,7 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_flash_attn_ext_v
+             has_kvpad,
+             has_sparse,
+             has_rows,
++            rows_dense,
+             ns10,
+             ns20,
+             nsg, nwg);
+@@ -2138,6 +2140,7 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_flash_attn_ext_v
+         ggml_metal_cv_set_bool(cv, has_kvpad,  FC_FLASH_ATTN_EXT_VEC + 4);
+         ggml_metal_cv_set_bool(cv, has_sparse, FC_FLASH_ATTN_EXT_VEC + 5);
+         ggml_metal_cv_set_bool(cv, has_rows,   FC_FLASH_ATTN_EXT_VEC + 6);
++        ggml_metal_cv_set_bool(cv, rows_dense, FC_FLASH_ATTN_EXT_VEC + 7);
+ 
+         ggml_metal_cv_set_int32(cv, ns10, FC_FLASH_ATTN_EXT_VEC + 20);
+         ggml_metal_cv_set_int32(cv, ns20, FC_FLASH_ATTN_EXT_VEC + 21);
+diff --git a/ggml/src/ggml-metal/ggml-metal-device.h b/ggml/src/ggml-metal/ggml-metal-device.h
+index 009b4ce2e..2bbead4b5 100644
+--- a/ggml/src/ggml-metal/ggml-metal-device.h
++++ b/ggml/src/ggml-metal/ggml-metal-device.h
+@@ -241,6 +241,7 @@ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_flash_att
+         bool    has_kvpad,
+         bool    has_sparse,
+         bool    has_rows,
++        bool    rows_dense,
+         int32_t nqpsg,
+         int32_t ne,
+         int32_t nsg,
+diff --git a/ggml/src/ggml-metal/ggml-metal-ops.cpp b/ggml/src/ggml-metal/ggml-metal-ops.cpp
+index 81b6237ac..e853e57d6 100644
+--- a/ggml/src/ggml-metal/ggml-metal-ops.cpp
++++ b/ggml/src/ggml-metal/ggml-metal-ops.cpp
+@@ -12,8 +12,11 @@
+ 
+ #include <cassert>
+ #include <algorithm>
++#include <atomic>
++#include <cstdlib>
+ #include <limits>
+ #include <cmath>
++#include <tuple>
+ 
+ // threadgroups needed to fill the GPU
+ // TODO: dedup
+@@ -31,6 +34,27 @@ static ggml_metal_buffer_id ggml_metal_get_buffer_id(const ggml_tensor * t) {
+     return ggml_metal_buffer_get_id(ctx, t);
+ }
+ 
++// The first C-entry block of the row lists that the gather-free vec kernel cannot read straight
++// from the cache, or -1. Such a block is one run of consecutive cells from its first entry, then
++// only padding; a block of only padding is skipped, and a run ending inside its block reads on
++// to the block's end, so that read must stay inside the cache. Every entry is checked: the row
++// list contract allows any order.
++static int64_t ggml_metal_rows_first_gathered_block(const int32_t * lists, int64_t n_entries, int64_t n_cache_rows) {
++    constexpr int64_t C = OP_FLASH_ATTN_EXT_VEC_NCPSG;
++    const auto padding = [](int32_t row) { return row < 0; };
++    for (int64_t b = 0; b < n_entries/C; ++b) {
++        const int32_t * block = lists + b*C;
++        const int32_t * tail  = std::find_if(block, block + C, padding);
++        const bool run    = std::adjacent_find(block, tail, [](int32_t a, int32_t z) { return z != a + 1; }) == tail;
++        const bool padded = std::all_of(tail, block + C, padding);
++        const bool inside = tail == block || tail == block + C || block[0] + C <= n_cache_rows;
++        if (!run || !padded || !inside) {
++            return b;
++        }
++    }
++    return -1;
++}
++
+ struct ggml_metal_op {
+     ggml_metal_op(
+         ggml_metal_device_t dev,
+@@ -101,6 +125,21 @@ struct ggml_metal_op {
+         ggml_metal_fusion_info_count_fusion(finfo, fusion);
+     }
+ 
++    // row lists do not change while a command buffer encodes, and the attention layers of a graph
++    // share them, so each list is checked once per command buffer rather than once per layer
++    int64_t rows_first_gathered_block(const ggml_tensor * rows, int64_t n_entries, int64_t n_cache_rows) {
++        const auto key  = std::make_tuple(rows->data, n_entries, n_cache_rows);
++        const auto seen = std::find_if(rows_checked.begin(), rows_checked.end(), [&](const auto & checked) {
++            return checked.first == key;
++        });
++        if (seen != rows_checked.end()) {
++            return seen->second;
++        }
++        const int64_t block = ggml_metal_rows_first_gathered_block((const int32_t *) rows->data, n_entries, n_cache_rows);
++        rows_checked.emplace_back(key, block);
++        return block;
++    }
++
+     ggml_metal_device_t  dev;
+     ggml_metal_library_t lib;
+     ggml_metal_encoder_t enc;
+@@ -122,6 +161,8 @@ private:
+ 
+     // non-empty node indices
+     std::vector<int> idxs;
++
++    std::vector<std::pair<std::tuple<const void *, int64_t, int64_t>, int64_t>> rows_checked;
+ };
+ 
+ ggml_metal_op_t ggml_metal_op_init(
+@@ -3685,6 +3726,40 @@ int ggml_metal_op_flash_attn_ext(ggml_metal_op_t ctx, int idx) {
+     GGML_ASSERT(!has_rows || ne11_attn % OP_FLASH_ATTN_EXT_NCPSG == 0);
+     GGML_ASSERT(!has_rows || ne11_attn % OP_FLASH_ATTN_EXT_VEC_NCPSG == 0);
+ 
++    // the vec kernel compiles without gather code when every block of every list is one
++    // consecutive range (possibly ending in padding) or all padding; the lists are readable from
++    // the host whenever their Metal buffer is shared or mapped (every buffer type but private)
++    // GGML_METAL_ROWS_DEBUG=1 reports, at exit, how often the gather-free variant was chosen and
++    // prints the first blocks that disqualified a list
++    static const bool rows_debug = getenv("GGML_METAL_ROWS_DEBUG") != nullptr;
++    static std::atomic<int64_t> rows_dense_hits{0}, rows_dense_misses{0}, rows_private{0};
++    static const bool rows_debug_registered = rows_debug && (atexit([] {
++        GGML_LOG_INFO("rows attention: gather-free %lld, general %lld, lists not host-visible %lld\n",
++                (long long) rows_dense_hits.load(), (long long) rows_dense_misses.load(), (long long) rows_private.load());
++    }), true);
++    GGML_UNUSED(rows_debug_registered);
++    const bool rows_shared = has_rows &&
++        ggml_metal_buffer_is_shared((ggml_metal_buffer_t) (kv_rows->view_src ? kv_rows->view_src->buffer : kv_rows->buffer)->context);
++    if (has_rows && !rows_shared) {
++        ++rows_private;
++    }
++    const bool rows_dense = rows_shared &&
++        [&] {
++            constexpr int64_t C = OP_FLASH_ATTN_EXT_VEC_NCPSG;
++            const int64_t n_cache_rows = op->src[1]->ne[1];
++            const int64_t b = ctx->rows_first_gathered_block(kv_rows, ne11_attn*kv_rows->ne[1], n_cache_rows);
++            if (b >= 0 && rows_debug && rows_dense_misses.load() < 4) {
++                const int32_t * block = (const int32_t *) kv_rows->data + b*C;
++                GGML_LOG_INFO("rows attention: general kernel: list %lld block %lld of %lld: [%d %d .. %d %d] cache rows %lld\n",
++                        (long long) (b/(ne11_attn/C)), (long long) (b % (ne11_attn/C)), (long long) (ne11_attn/C),
++                        block[0], block[1], block[C - 2], block[C - 1], (long long) n_cache_rows);
++            }
++            return b < 0;
++        }();
++    if (rows_shared) {
++        (rows_dense ? rows_dense_hits : rows_dense_misses)++;
++    }
++
+     float scale;
+     float max_bias;
+     float logit_softcap;
+@@ -4282,7 +4357,7 @@ int ggml_metal_op_flash_attn_ext(ggml_metal_op_t ctx, int idx) {
+ 
+         auto fa_vec_smem = [&](int64_t nsg, int32_t nqptg) -> size_t {
+             const size_t smem_half = (size_t) (dk_pad + 4*ncpsg + 2*dv_pad)*nqptg*nsg;
+-            return GGML_PAD(smem_half*sizeof(ggml_fp16_t) + ((use_sparse || has_rows) ? (size_t) nsg*ncpsg*sizeof(int) : 0), 16);
++            return GGML_PAD(smem_half*sizeof(ggml_fp16_t) + ((use_sparse || (has_rows && !rows_dense)) ? (size_t) nsg*ncpsg*sizeof(int) : 0), 16);
+         };
+ 
+         int64_t nsg = 1;
+@@ -4363,7 +4438,7 @@ int ggml_metal_op_flash_attn_ext(ggml_metal_op_t ctx, int idx) {
+             /*.n_kv_max_padded =*/ n_kv_max_padded,
+         };
+ 
+-        auto pipeline = ggml_metal_library_get_pipeline_flash_attn_ext_vec(lib, op, has_mask, has_sinks, has_bias, has_scap, has_kvpad, use_sparse, has_rows, nqptg, cfg.NE, nsg, nwg, use_kv_f16, ns10, ns20);
++        auto pipeline = ggml_metal_library_get_pipeline_flash_attn_ext_vec(lib, op, has_mask, has_sinks, has_bias, has_scap, has_kvpad, use_sparse, has_rows, rows_dense, nqptg, cfg.NE, nsg, nwg, use_kv_f16, ns10, ns20);
+ 
+         GGML_ASSERT(nsg*32 <= ggml_metal_pipeline_max_theads_per_threadgroup(pipeline));
+ 
+diff --git a/ggml/src/ggml-metal/kernels/fa_vec_common.metal b/ggml/src/ggml-metal/kernels/fa_vec_common.metal
+index cf37e4924..4535bc4d6 100644
+--- a/ggml/src/ggml-metal/kernels/fa_vec_common.metal
++++ b/ggml/src/ggml-metal/kernels/fa_vec_common.metal
+@@ -14,6 +14,8 @@ constant int32_t FC_flash_attn_ext_vec_nsg  [[function_constant(FC_FLASH_ATTN_EX
+ constant int32_t FC_flash_attn_ext_vec_nwg  [[function_constant(FC_FLASH_ATTN_EXT_VEC + 23)]];
+ constant bool    FC_flash_attn_ext_vec_has_sparse [[function_constant(FC_FLASH_ATTN_EXT_VEC + 5)]];
+ constant bool    FC_flash_attn_ext_vec_has_rows   [[function_constant(FC_FLASH_ATTN_EXT_VEC + 6)]];
++// every block of every row list is consecutive or padding: no gather code is compiled in
++constant bool    FC_flash_attn_ext_vec_rows_dense [[function_constant(FC_FLASH_ATTN_EXT_VEC + 7)]];
+ template<
+     typename q_t,   // query types in shared memory
+     typename k_t,   // key types in shared memory
+@@ -237,8 +239,39 @@ kernel void kernel_flash_attn_ext_vec(
+                 ic = 0;
+             }
+ 
+-            // load the KV row indices for the current block into shared memory
+-            if (FC_flash_attn_ext_vec_has_sparse || FC_flash_attn_ext_vec_has_rows) {
++            // a block whose row list is consecutive reads K/V like the dense path, from its first row;
++            // only a block with gaps or padding gathers row by row. matching ends do not make a block
++            // consecutive, since a row list may hold any rows in any order: each lane checks its
++            // entries and the simdgroup votes
++            int rows_base = -1;
++            if (FC_flash_attn_ext_vec_has_rows) {
++                if (FC_flash_attn_ext_vec_rows_dense) {
++                    // a block is one consecutive range from its first entry, or all padding;
++                    // a range ending inside the block reads on to the block's end, masked
++                    rows_base = rows_list[ic];
++                    if (rows_base < 0) {
++                        continue;
++                    }
++                } else {
++                    const int first = rows_list[ic];
++
++                    bool consecutive = first >= 0;
++                    FOR_UNROLL (short ii = 0; ii < C/NW; ++ii) {
++                        const short i = ii*NW + tiisg;
++
++                        consecutive = consecutive && rows_list[ic + i] == first + i;
++                    }
++
++                    rows_base = simd_all(consecutive) ? first : -1;
++                }
++            }
++
++            const bool gather = FC_flash_attn_ext_vec_has_sparse ||
++                (FC_flash_attn_ext_vec_has_rows && !FC_flash_attn_ext_vec_rows_dense && rows_base < 0);
++            const int  icr    = rows_base >= 0 ? rows_base : ic;
++
++            // load the KV row indices of a gathered block into shared memory
++            if (gather) {
+                 FOR_UNROLL (short ii = 0; ii < C/NW; ++ii) {
+                     const short i = ii*NW + tiisg;
+ 
+@@ -300,8 +333,8 @@ kernel void kernel_flash_attn_ext_vec(
+             {
+                 device      const k4_t * pk4 = nullptr;
+ 
+-                if (!FC_flash_attn_ext_vec_has_sparse && !FC_flash_attn_ext_vec_has_rows) {
+-                    pk4 = (device const k4_t *) (k + ic*args.nb11);
++                if (!gather) {
++                    pk4 = (device const k4_t *) (k + icr*args.nb11);
+ 
+                     pk4 += ty*NS10/4 + tx;
+                 }
+@@ -315,7 +348,7 @@ kernel void kernel_flash_attn_ext_vec(
+ 
+                 // each simdgroup processes Q queries and NE (NW/NL) cache elements
+                 FOR_UNROLL (short cc = 0; cc < C/NE; ++cc) {
+-                    if (FC_flash_attn_ext_vec_has_sparse || FC_flash_attn_ext_vec_has_rows) {
++                    if (gather) {
+                         // the KV rows are gathered from the index list; -1 entries are padding
+                         const int i11 = spidx[NE*cc + ty];
+                         if (i11 >= 0) {
+@@ -351,7 +384,7 @@ kernel void kernel_flash_attn_ext_vec(
+                             }
+                         }
+                     } else {
+-                        device const kd4_t * pk = (device const kd4_t *) (k + ((ic + NE*cc + ty)*args.nb11));
++                        device const kd4_t * pk = (device const kd4_t *) (k + ((icr + NE*cc + ty)*args.nb11));
+ 
+                         k4_t mk;
+ 
+@@ -458,7 +491,7 @@ kernel void kernel_flash_attn_ext_vec(
+                     }
+                 }
+ 
+-                if (FC_flash_attn_ext_vec_has_sparse || FC_flash_attn_ext_vec_has_rows) {
++                if (gather) {
+                     FOR_UNROLL (short cc = 0; cc < C/NE; ++cc) {
+                         // the KV rows are gathered from the index list; -1 entries are padding
+                         const int i11 = spidx[NE*cc + ty];
+@@ -492,7 +525,7 @@ kernel void kernel_flash_attn_ext_vec(
+                         }
+                     }
+                 } else if (is_same<vd4_t, v4_t>::value) {
+-                    device const v4_t * pv4 = (device const v4_t *) (v + ic*args.nb21);
++                    device const v4_t * pv4 = (device const v4_t *) (v + icr*args.nb21);
+ 
+                     pv4 += ty*NS20/4 + tx;
+ 
+@@ -506,7 +539,7 @@ kernel void kernel_flash_attn_ext_vec(
+                     }
+                 } else {
+                     FOR_UNROLL (short cc = 0; cc < C/NE; ++cc) {
+-                        device const vd4_t * pv4 = (device const vd4_t *) (v + ((ic + NE*cc + ty)*args.nb21));
++                        device const vd4_t * pv4 = (device const vd4_t *) (v + ((icr + NE*cc + ty)*args.nb21));
+ 
+                         FOR_UNROLL (short ii = 0; ii < DV4/NL; ++ii) {
+                             const short i = ii*NL + tx;
+diff --git a/src/CMakeLists.txt b/src/CMakeLists.txt
+index 3f864e85b..ceb6274b1 100644
+--- a/src/CMakeLists.txt
++++ b/src/CMakeLists.txt
+@@ -56,6 +56,7 @@ add_library(llama
+             llama-state.cpp
+             llama-stage/block_boundaries.cpp
+             llama-trace.cpp
++            llama-kv-rows-trace.cpp
+             llama-stage/graph_dependencies.cpp
+             llama-stage/graph_identity.cpp
+             llama-stage/executable_graph.cpp
+diff --git a/src/llama-kv-cache.cpp b/src/llama-kv-cache.cpp
+index 88af8b046..28fa882ff 100644
+--- a/src/llama-kv-cache.cpp
++++ b/src/llama-kv-cache.cpp
+@@ -1,4 +1,5 @@
+ #include "llama-kv-cache.h"
++#include "llama-kv-rows-trace.h"
+ #include "llama-trace-scope.h"
+ 
+ #include "llama-impl.h"
+@@ -2876,6 +2877,22 @@ uint32_t llama_kv_cache::get_n_kv_rows(const llama_ubatch & ubatch) const {
+ 
+     const auto slices = get_kv_rows_slices(ubatch, n_slices, n_swa, swa_type);
+ 
++    // lists whose runs start on the attention kernels' block are longer by the padding between
++    // the runs; a pool too fragmented for them to fit the cache keeps the plain lists below
++    {
++        int64_t n_max_aligned = 0;
++
++        for (uint32_t s = 0; s < n_slices; ++s) {
++            n_max_aligned = std::max(n_max_aligned, cells.seq_cells_aligned_len(slices[s], kv_rows_block));
++        }
++
++        const int64_t n_rows_aligned = std::max<int64_t>(n_pad_cur, GGML_PAD(n_max_aligned, (int64_t) n_pad_cur));
++
++        if (n_rows_aligned <= (int64_t) get_size()) {
++            return (uint32_t) n_rows_aligned;
++        }
++    }
++
+     for (uint32_t s = 0; s < n_slices; ++s) {
+         // a cell shared by several sequences of the slice is counted once per sequence, an upper bound is enough
+         uint32_t n = 0;
+@@ -3483,7 +3500,13 @@ void llama_kv_cache::set_input_attn_mask(const llm_attn_mask & attn_mask, const
+         const auto & cells = v_cells[0];
+         int32_t * data = (int32_t *) attn_mask.rows->data;
+ 
+-        cells.get_seq_cells(get_kv_rows_slices(*ubatch, n_slices, n_swa, swa_type), data, n_rows);
++        const auto slices = get_kv_rows_slices(*ubatch, n_slices, n_swa, swa_type);
++
++        // the runs start on the attention kernels' block whenever get_n_kv_rows made room for that
++        if (!cells.get_seq_cells_aligned(slices, data, n_rows, kv_rows_block)) {
++            cells.get_seq_cells(slices, data, n_rows);
++        }
++        skippy_trace_kv_rows(data, n_rows, n_slices);
+     }
+ 
+     // the mask is left unallocated when the graph only stores K/V without attending
+diff --git a/src/llama-kv-cache.h b/src/llama-kv-cache.h
+index 6b8a56b24..36f597c88 100644
+--- a/src/llama-kv-cache.h
++++ b/src/llama-kv-cache.h
+@@ -279,6 +279,9 @@ public:
+     // cells a sequence claims at a time in the unified pool; a multiple of the
+     // row-attention kernels' 32-row block
+     static constexpr uint32_t kv_chunk_cells = 64;
++    // the attention kernels walk a cell list in blocks of this many rows
++    // (OP_FLASH_ATTN_EXT_VEC_NCPSG); the runs of a list start on a block boundary
++    static constexpr uint32_t kv_rows_block = 32;
+ 
+     std::vector<uint32_t> find_chunked_cells(
+             const llama_ubatch & ubatch, const llama_kv_cells & cells, uint32_t head_cur) const;
+diff --git a/src/llama-kv-cells.h b/src/llama-kv-cells.h
+index 2867401ce..d30090efd 100644
+--- a/src/llama-kv-cells.h
++++ b/src/llama-kv-cells.h
+@@ -520,6 +520,101 @@ public:
+         }
+     }
+ 
++    // the cells of a slice in ascending order: those that contain any of its sequences at a
++    // position >= slice.p_min
++    template <typename F>
++    void for_slice_cells(const llama_kv_rows_slice & slice, F && visit) const {
++        const uint32_t n_words = (used_max_p1() + 63)/64;
++
++        for (uint32_t w = 0; w < n_words; ++w) {
++            uint64_t word = 0;
++            for (const llama_seq_id seq_id : slice.seq_ids) {
++                const auto & bits = seq_bits[seq_id];
++                if (w < bits.size()) {
++                    word |= bits[w];
++                }
++            }
++
++            for (uint64_t b = word; b != 0; b &= b - 1) {
++                const int32_t i = 64*w + ctz64(b);
++                if (pos[i] >= slice.p_min) {
++                    visit(i);
++                }
++            }
++        }
++    }
++
++    // length of a slice's cell list once every run of consecutive cells after the first starts on
++    // a multiple of `block` list positions (see get_seq_cells_aligned)
++    int64_t seq_cells_aligned_len(const llama_kv_rows_slice & slice, uint32_t block) const {
++        int64_t n        = 0;
++        int32_t previous = -2;
++
++        for_slice_cells(slice, [&](int32_t i) {
++            if (i != previous + 1 && n%block != 0) {
++                n += block - n%block;
++            }
++            n++;
++            previous = i;
++        });
++
++        return n;
++    }
++
++    // same as get_seq_cells, with -1 before each run of consecutive cells that does not continue
++    // the previous cell, so that every run starts on a multiple of `block` list positions:
++    // a block of the list is then one consecutive range of cells, possibly ending in padding,
++    // or all padding
++    // returns false, with `data` left unspecified, if a list padded this way exceeds `n_per_seq`
++    bool get_seq_cells_aligned(const std::vector<llama_kv_rows_slice> & slices, int32_t * data, int64_t n_per_seq, uint32_t block) const {
++        assert(slices.size() >= 1);
++        assert(block >= 1);
++
++        const int64_t n_slices = (int64_t) slices.size();
++
++        for (int64_t s = 0; s < n_slices; ++s) {
++            int32_t * const begin = data + s*n_per_seq;
++            int32_t * const end   = begin + n_per_seq;
++
++            int32_t * dst      = begin;
++            int32_t   previous = -2;
++            bool      fits     = true;
++
++            for_slice_cells(slices[s], [&](int32_t i) {
++                if (!fits) {
++                    return;
++                }
++
++                const int64_t at = dst - begin;
++                if (i != previous + 1 && at%block != 0) {
++                    const int64_t at_aligned = at + (block - at%block);
++                    if (at_aligned >= n_per_seq) {
++                        fits = false;
++                        return;
++                    }
++                    std::fill(dst, begin + at_aligned, -1);
++                    dst = begin + at_aligned;
++                }
++
++                if (dst == end) {
++                    fits = false;
++                    return;
++                }
++
++                *dst++   = i;
++                previous = i;
++            });
++
++            if (!fits) {
++                return false;
++            }
++
++            std::fill(dst, end, -1);
++        }
++
++        return true;
++    }
++
+     // the minimum position of sequence seq_id currently present in any of the cells
+     // return -1 if the sequence is not present
+     llama_pos seq_pos_min(llama_seq_id seq_id) const {
+diff --git a/src/llama-kv-rows-trace.cpp b/src/llama-kv-rows-trace.cpp
+new file mode 100644
+index 000000000..aedc2aff7
+--- /dev/null
++++ b/src/llama-kv-rows-trace.cpp
+@@ -0,0 +1,41 @@
++#include "llama-kv-rows-trace.h"
++
++#include "llama-trace-scope.h"
++
++#include <algorithm>
++#include <cstdio>
++#include <string>
++
++// The span's value is the most contiguous cell runs one list holds, and its
++// detail gives cells:runs per slice, so a trace shows how fragmented the
++// unified pool is for each query slice. -1 entries are padding, between runs
++// and after the last.
++void skippy_trace_kv_rows(const int32_t * data, int64_t n_per_slice, int64_t n_slices) {
++    if (!skippy_trace::active()) {
++        return;
++    }
++    thread_local std::string detail;
++    detail.clear();
++    int64_t max_runs = 0;
++    for (int64_t s = 0; s < n_slices; ++s) {
++        const int32_t * begin = data + s * n_per_slice;
++        const int32_t * end   = begin + n_per_slice;
++        int64_t cells = 0;
++        int64_t runs  = 0;
++        int32_t previous = -2;
++        std::for_each(begin, end, [&](int32_t cell) {
++            if (cell < 0) {
++                return;
++            }
++            runs += cell != previous + 1;
++            ++cells;
++            previous = cell;
++        });
++        max_runs = std::max(max_runs, runs);
++        char item[48];
++        std::snprintf(item, sizeof(item), "%s%lld:%lld", s ? " " : "", (long long) cells, (long long) runs);
++        detail += item;
++    }
++    skippy_trace::scope trace("llama.kv_rows", "runs", max_runs);
++    trace.set_detail(detail.c_str());
++}
+diff --git a/src/llama-kv-rows-trace.h b/src/llama-kv-rows-trace.h
+new file mode 100644
+index 000000000..537a4f4cd
+--- /dev/null
++++ b/src/llama-kv-rows-trace.h
+@@ -0,0 +1,7 @@
++#pragma once
++
++#include <cstdint>
++
++// Reports one llama.kv_rows span for the row lists a ubatch attends through:
++// `n_slices` lists of `n_per_slice` cell indices each, -1 where padded.
++void skippy_trace_kv_rows(const int32_t * data, int64_t n_per_slice, int64_t n_slices);
+diff --git a/src/llama-trace-scope.h b/src/llama-trace-scope.h
+index 5b5b7eb52..fa863af21 100644
+--- a/src/llama-trace-scope.h
++++ b/src/llama-trace-scope.h
+@@ -44,6 +44,9 @@ class scope {
+ // trace tag; 0 when there is neither.
+ uint64_t current_parent() noexcept;
+ 
++// Whether a span callback is installed, for work done only to describe a span.
++bool active() noexcept;
++
+ // While it lives, spans this thread begins nest under `parent`, so work done
+ // on another thread's behalf joins that thread's trace.
+ class adopt {
+diff --git a/src/llama-trace.cpp b/src/llama-trace.cpp
+index 529711ce6..3f2af32a2 100644
+--- a/src/llama-trace.cpp
++++ b/src/llama-trace.cpp
+@@ -91,6 +91,10 @@ uint64_t current_parent() noexcept {
+     return t_current != 0 ? t_current : t_tag;
+ }
+ 
++bool active() noexcept {
++    return g_span_callback.load(std::memory_order_relaxed) != nullptr;
++}
++
+ adopt::adopt(uint64_t parent) noexcept : previous_(t_current) {
+     if (parent != 0) {
+         t_current = parent;
+diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
+index ed56c4280..de66e142c 100644
+--- a/tests/CMakeLists.txt
++++ b/tests/CMakeLists.txt
+@@ -189,6 +189,7 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
+     llama_build_and_test(test-skippy-cachegen-import.cpp)
+     llama_build_and_test(test-skippy-kv-page-export.cpp)
+     llama_build_and_test(test-skippy-kv-cells-contiguous.cpp)
++    llama_build_and_test(test-skippy-kv-rows-aligned.cpp)
+     llama_build_and_test(test-skippy-kv-place-together.cpp)
+     llama_build_and_test(test-skippy-kv-release-compact.cpp)
+     llama_build_and_test(test-skippy-recurrent-state-roundtrip.cpp)
+@@ -410,6 +411,11 @@ if (GGML_METAL AND NOT GGML_BACKEND_DL)
+ endif()
+ 
+ llama_build(test-backend-ops.cpp LINK ggml Threads::Threads)
++if (GGML_METAL)
++    # row-list attention on the GPU against the CPU, for every list layout the unified KV
++    # pool produces; selected by the row-list cases' own parameter
++    llama_test(test-backend-ops NAME skippy_backend_ops_kv_rows LABEL "main" ARGS test -o FLASH_ATTN_EXT -p n_cells=)
++endif()
+ 
+ llama_build_and_test(test-backend-tensor.cpp LINK ggml)
+ llama_build_and_test(test-sleep.cpp LINK ggml)
+diff --git a/tests/test-backend-ops.cpp b/tests/test-backend-ops.cpp
+index 0d0d020fe..3b73bb057 100644
+--- a/tests/test-backend-ops.cpp
++++ b/tests/test-backend-ops.cpp
+@@ -10485,11 +10485,8 @@ struct test_flash_attn_ext_kv_rows : public test_case {
+         return out;
+     }
+ 
+-    void initialize_tensors(ggml_context * ctx) override {
+-        std::mt19937 gen(0x6B76);
+-
+-        // per slice: distinct random cells, the tail of the list is padding
+-        rows.assign(kv*n_slices, -1);
++    // per slice: distinct random cells, the tail of the list is padding
++    virtual void fill_rows(std::mt19937 & gen) {
+         std::vector<int32_t> order(n_cells);
+         for (int64_t s = 0; s < n_slices; ++s) {
+             for (int64_t i = 0; i < n_cells; ++i) {
+@@ -10501,6 +10498,13 @@ struct test_flash_attn_ext_kv_rows : public test_case {
+                 rows[s*kv + i] = order[i];
+             }
+         }
++    }
++
++    void initialize_tensors(ggml_context * ctx) override {
++        std::mt19937 gen(0x6B76);
++
++        rows.assign(kv*n_slices, -1);
++        fill_rows(gen);
+ 
+         for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
+             if (t->view_src) {
+@@ -10679,6 +10683,103 @@ struct test_flash_attn_ext_indexed_bias : public test_case {
+     }
+ };
+ 
++// GGML_OP_FLASH_ATTN_EXT over the row lists a unified KV pool produces once a sequence's
++// cells sit together: runs of consecutive cells laid out in blocks of 32 list entries.
++// A backend may read such a block straight from the cache instead of gathering it, and
++// may drop the gather altogether when every block of every list qualifies.
++struct test_flash_attn_ext_kv_rows_runs : public test_flash_attn_ext_kv_rows {
++    enum layout_t {
++        // every list is one consecutive range filling whole blocks
++        LAYOUT_CONSECUTIVE,
++        // several runs per list; a run starts on a block and its last block ends in padding,
++        // so padding sits inside the list, not only at its tail
++        LAYOUT_RUNS_PADDED,
++        // as LAYOUT_RUNS_PADDED, with one run in the cache's last cells: its padded block
++        // would read past the end of the cache if a backend read whole blocks blindly
++        LAYOUT_RUN_AT_CACHE_END,
++        // consecutive blocks and scattered blocks in the same list
++        LAYOUT_MIXED,
++        // blocks whose first and last entries are a block apart with one interior entry
++        // elsewhere in the cache, between consecutive blocks: matching ends do not make a
++        // block consecutive
++        LAYOUT_ENDS_ONLY,
++    };
++
++    const layout_t layout;
++
++    static const int64_t block = 32;
++
++    std::string vars() override {
++        static const char * const names[] = { "consecutive", "runs_padded", "run_at_cache_end", "mixed", "ends_only" };
++        return test_flash_attn_ext_kv_rows::vars() + ",layout=" + names[layout];
++    }
++
++    test_flash_attn_ext_kv_rows_runs(layout_t layout, int64_t hs, int64_t nh, int64_t gqa, int64_t n_cells, int64_t kv,
++                                     int64_t nb, int64_t n_slices, ggml_type type_KV = GGML_TYPE_F16)
++        : test_flash_attn_ext_kv_rows(hs, nh, gqa, n_cells, kv, nb, n_slices, type_KV), layout(layout) {
++        GGML_ASSERT(kv % block == 0 && n_cells >= 2*kv);
++    }
++
++    // one run of `len` cells from `first`, at list entry `at`; returns the entry after its last block
++    int64_t put_run(int64_t s, int64_t at, int64_t first, int64_t len) {
++        for (int64_t i = 0; i < len; ++i) {
++            rows[s*kv + at + i] = (int32_t) (first + i);
++        }
++        return at + (len + block - 1)/block*block;
++    }
++
++    void fill_rows(std::mt19937 & gen) override {
++        for (int64_t s = 0; s < n_slices; ++s) {
++            switch (layout) {
++                case LAYOUT_CONSECUTIVE: {
++                    put_run(s, 0, block*(1 + 3*s), kv);
++                } break;
++                case LAYOUT_RUNS_PADDED:
++                case LAYOUT_RUN_AT_CACHE_END: {
++                    // runs of uneven length from disjoint parts of the cache, then all-padding blocks
++                    const int64_t lens[] = { 3*block + 7, block - 1, 2*block, 5 + s };
++                    int64_t at    = 0;
++                    int64_t first = 64*(s + 1) + 3;
++                    for (int64_t len : lens) {
++                        if (at + (len + block - 1)/block*block > kv - block) {
++                            break;
++                        }
++                        at     = put_run(s, at, first, len);
++                        first += len + 100;
++                    }
++                    if (layout == LAYOUT_RUN_AT_CACHE_END) {
++                        put_run(s, at, n_cells - 5 - s, 5 + s);
++                    }
++                } break;
++                case LAYOUT_MIXED: {
++                    std::vector<int32_t> scattered(n_cells/2);
++                    for (int64_t i = 0; i < (int64_t) scattered.size(); ++i) {
++                        scattered[i] = (int32_t) (n_cells/2 + i);
++                    }
++                    std::shuffle(scattered.begin(), scattered.end(), gen);
++                    for (int64_t b = 0; b < kv/block; ++b) {
++                        if ((b + s) % 3 == 0) {
++                            for (int64_t i = 0; i < block; ++i) {
++                                rows[s*kv + b*block + i] = scattered[b*block + i];
++                            }
++                        } else {
++                            put_run(s, b*block, b*block + s, (b + s) % 3 == 1 ? block : block - 9);
++                        }
++                    }
++                } break;
++                case LAYOUT_ENDS_ONLY: {
++                    for (int64_t b = 0; b < kv/block; ++b) {
++                        put_run(s, b*block, b*block, block);
++                        if (b % 2 == 1) {
++                            rows[s*kv + b*block + 1 + b % (block - 2)] = (int32_t) (n_cells - 1 - b);
++                        }
++                    }
++                } break;
++            }
++        }
++    }
++};
++
+ // GGML_OP_CROSS_ENTROPY_LOSS
+ struct test_cross_entropy_loss : public test_case {
+     const ggml_type type;
+@@ -15024,6 +15125,21 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+     test_cases.emplace_back(new test_flash_attn_ext_indexed_bias(128, 8, 3, 1100, 256, 2, 33, false, true, GGML_TYPE_F16, 0.0f, false, true));
+     test_cases.emplace_back(new test_flash_attn_ext_indexed_bias(128, 2, 3, 1100,   7, 2, 33, false, true, GGML_TYPE_Q8_0));
+ 
++    // the same op over lists of consecutive runs in blocks of 32 entries
++    for (auto layout : { test_flash_attn_ext_kv_rows_runs::LAYOUT_CONSECUTIVE,
++                         test_flash_attn_ext_kv_rows_runs::LAYOUT_RUNS_PADDED,
++                         test_flash_attn_ext_kv_rows_runs::LAYOUT_RUN_AT_CACHE_END,
++                         test_flash_attn_ext_kv_rows_runs::LAYOUT_MIXED,
++                         test_flash_attn_ext_kv_rows_runs::LAYOUT_ENDS_ONLY }) {
++        for (int64_t nb : {1, 4, 64}) {
++            for (int64_t n_slices : {1, 4}) {
++                test_cases.emplace_back(new test_flash_attn_ext_kv_rows_runs(layout, 128, 8, 4, 4096,  512, nb, n_slices));
++                test_cases.emplace_back(new test_flash_attn_ext_kv_rows_runs(layout, 256, 2, 8, 4096, 1024, nb, n_slices));
++                test_cases.emplace_back(new test_flash_attn_ext_kv_rows_runs(layout,  64, 4, 2, 3000,  768, nb, n_slices, GGML_TYPE_Q8_0));
++            }
++        }
++    }
++
+     // sparse mask with large batch size
+     test_cases.emplace_back(new test_flash_attn_ext(512, 512, 1, { 8, 1}, 4096, 64, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16, {0, 1, 2, 3}, true, false,  512));
+     test_cases.emplace_back(new test_flash_attn_ext(512, 512, 1, { 8, 1}, 4096, 64, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16, {0, 1, 2, 3}, true, false, 2048));
+diff --git a/tests/test-skippy-kv-rows-aligned.cpp b/tests/test-skippy-kv-rows-aligned.cpp
+new file mode 100644
+index 000000000..5cc440ab3
+--- /dev/null
++++ b/tests/test-skippy-kv-rows-aligned.cpp
+@@ -0,0 +1,106 @@
++// Block-aligned row lists (llama_kv_cells::get_seq_cells_aligned) against llama.cpp's own lists:
++// the same cells, every run on a block boundary, every block one consecutive range or padding.
++#include "../src/llama-kv-cells.h"
++
++#include <algorithm>
++#include <cstdio>
++#include <random>
++#include <vector>
++
++static int failures = 0;
++#define CHECK(cond) do { if (!(cond)) { ++failures; std::printf("FAIL line %d: %s\n", __LINE__, #cond); } } while (0)
++
++static std::vector<int32_t> live(const std::vector<int32_t> & list) {
++    std::vector<int32_t> out;
++    std::copy_if(list.begin(), list.end(), std::back_inserter(out), [](int32_t c) { return c >= 0; });
++    return out;
++}
++
++int main() {
++    std::mt19937 rng(7);
++    const uint32_t block = 32;
++    for (int round = 0; round < 400; ++round) {
++        const uint32_t n_cells = 256 * (1 + rng() % 8);
++        llama_kv_cells cells;
++        cells.resize(n_cells);
++        const int n_seq = 1 + rng() % 4;
++        std::vector<llama_pos> next_pos(n_seq, 0);
++        const uint32_t fill = rng() % n_cells;
++        const bool fragmented = rng() % 3 == 0;
++        for (uint32_t i = 0; i < fill; ++i) {
++            const uint32_t cell = fragmented ? rng() % n_cells : i;
++            if (!cells.is_empty(cell)) {
++                continue;
++            }
++            // runs of one sequence, unless fragmented
++            const llama_seq_id seq = fragmented ? (llama_seq_id) (rng() % n_seq) : (llama_seq_id) ((i / (16 + rng() % 3)) % n_seq);
++            cells.pos_set(cell, next_pos[seq]++);
++            cells.seq_add(cell, seq);
++            if (rng() % 50 == 0 && n_seq > 1) {
++                cells.seq_add(cell, (seq + 1) % n_seq);
++            }
++        }
++
++        std::vector<llama_kv_rows_slice> slices;
++        if (rng() % 4 == 0) {
++            llama_kv_rows_slice all;
++            for (int s = 0; s < n_seq; ++s) { all.seq_ids.push_back(s); }
++            slices.push_back(all);
++        } else {
++            for (int s = 0; s < n_seq; ++s) {
++                llama_kv_rows_slice one;
++                one.seq_ids = { s };
++                one.p_min   = rng() % 3 == 0 ? (llama_pos) (rng() % 40) : -1;
++                slices.push_back(one);
++            }
++        }
++
++        int64_t longest = 0;
++        for (const auto & slice : slices) {
++            longest = std::max(longest, cells.seq_cells_aligned_len(slice, block));
++        }
++        const int64_t n_plain = n_cells;
++        std::vector<int32_t> plain(slices.size() * n_plain);
++        cells.get_seq_cells(slices, plain.data(), n_plain);
++
++        // room for the aligned lists: same cells, runs on block boundaries, blocks consecutive or padding
++        const int64_t n_rows = std::max<int64_t>(256, (longest + 255) / 256 * 256);
++        std::vector<int32_t> aligned(slices.size() * n_rows, 12345);
++        CHECK(cells.get_seq_cells_aligned(slices, aligned.data(), n_rows, block));
++        for (size_t s = 0; s < slices.size(); ++s) {
++            const std::vector<int32_t> a(aligned.begin() + s * n_rows, aligned.begin() + (s + 1) * n_rows);
++            const std::vector<int32_t> p(plain.begin() + s * n_plain, plain.begin() + (s + 1) * n_plain);
++            CHECK(live(a) == live(p));
++            int64_t last_live = -1;
++            for (int64_t i = 0; i < n_rows; ++i) {
++                if (a[i] >= 0) { last_live = i; }
++                if (a[i] >= 0 && i % block != 0) {
++                    CHECK(a[i - 1] == a[i] - 1);
++                }
++            }
++            CHECK(last_live + 1 == cells.seq_cells_aligned_len(slices[s], block));
++            for (int64_t b = 0; b + block <= n_rows; b += block) {
++                const int32_t first = a[b];
++                const auto tail = std::find(a.begin() + b, a.begin() + b + block, -1);
++                const int64_t n_live = tail - (a.begin() + b);
++                CHECK(std::all_of(tail, a.begin() + b + block, [](int32_t c) { return c == -1; }));
++                CHECK(first < 0 ? n_live == 0 : a[b + n_live - 1] == first + n_live - 1);
++            }
++        }
++
++        // block 1 is the plain list
++        std::vector<int32_t> unit(slices.size() * n_plain, 12345);
++        CHECK(cells.get_seq_cells_aligned(slices, unit.data(), n_plain, 1));
++        CHECK(unit == plain);
++
++        // no room: reports it instead of writing past the list
++        if (longest > 1) {
++            std::vector<int32_t> tight(slices.size() * (longest - 1) + 1, 777);
++            const bool fits = cells.get_seq_cells_aligned(slices, tight.data(), longest - 1, block);
++            CHECK(!fits);
++            CHECK(tight.back() == 777);
++        }
++    }
++    std::printf("%s\n", failures ? "FAILED" : "aligned row lists: all checks passed");
++    return failures != 0;
++}

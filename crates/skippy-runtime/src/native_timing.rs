@@ -14,7 +14,7 @@ use std::{
 /// One completed call across the native ABI.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct NativeCall {
-    /// The exported C symbol, for example `skippy_prefill_chunk`.
+    /// The exported C symbol, for example `llama_decode_stage`.
     pub symbol: &'static str,
     /// The id [`NativeCallObserver::begin`] returned for this call.
     pub id: u64,

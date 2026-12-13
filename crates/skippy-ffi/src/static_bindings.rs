@@ -25,9 +25,10 @@ use crate::{
 pub use crate::bindings::skippy::*;
 
 pub use llama::{
-    ggml_log_set, llama_log_set, llama_model_is_diffusion, llama_model_is_hybrid,
-    llama_model_is_recurrent, llama_model_meta_val_str, llama_model_quantize,
-    llama_model_quantize_default_params, llama_perf_context,
+    ggml_log_set, llama_clear_runtime_event_callback, llama_emit_runtime_event_v1, llama_log_set,
+    llama_model_is_diffusion, llama_model_is_hybrid, llama_model_is_recurrent,
+    llama_model_meta_val_str, llama_model_quantize, llama_model_quantize_default_params,
+    llama_perf_context, llama_set_runtime_event_callback,
 };
 pub use mtmd::{
     mtmd_bitmap_free, mtmd_bitmap_get_n_bytes, mtmd_context_params_default, mtmd_decode_use_mrope,
@@ -191,13 +192,7 @@ pub unsafe fn mtmd_helper_get_decode_budget(
 /// The callback must satisfy the usual FFI callback contract for the loaded
 /// runtime's logging entrypoints.
 pub unsafe fn mtmd_helper_log_set(log_callback: LlamaLogCallback, user_data: *mut c_void) {
-    // The llama and mtmd translation units each carry their own copy of
-    // `ggml_log_callback` (and its `ggml_log_level` parameter enum). Both are
-    // ABI-identical: the enum is `repr(u32)` over the same C enumeration, and
-    // `Option<extern "C" fn>` is FFI-safe. Adapt the facade's callback type
-    // to the mtmd copy for this call.
-    let adapted: mtmd::ggml_log_callback = unsafe { std::mem::transmute(log_callback) };
-    unsafe { mtmd::mtmd_helper_log_set(adapted, user_data) }
+    unsafe { mtmd::mtmd_helper_log_set(log_callback, user_data) }
 }
 
 /// # Safety
@@ -388,34 +383,50 @@ pub unsafe extern "C" fn ggml_backend_dev_by_name(name: *const c_char) -> *mut O
     unsafe { llama::ggml_backend_dev_by_name(name).cast() }
 }
 
-// `include/llama.h` binds inside `extern "C"`, so these upstream entry points
-// resolve by their undecorated names on every platform. The pinned upstream
-// moved them there from the C++ staging header `src/llama-ext.h`; the
-// undecorated names stay stable; keep these parameter types synchronized with
-// the generated bindings because C symbol names do not encode signatures.
-unsafe extern "C" {
-    pub fn llama_set_embeddings_nextn(ctx: *mut Opaque, value: bool, masked: bool);
-    pub fn llama_get_embeddings_nextn(ctx: *mut Opaque) -> *mut f32;
-    pub fn llama_set_embeddings_layer_inp(ctx: *mut Opaque, lid: u32, value: bool);
-    pub fn llama_get_embeddings_layer_inp(ctx: *mut Opaque, lid: u32) -> *mut f32;
-    pub fn llama_model_target_layer_ids(model: *const Opaque) -> *const i32;
-    pub fn llama_model_target_layer_ids_n(model: *const Opaque) -> u32;
-    pub fn llama_model_dflash_selector_top_k(model: *const Opaque) -> i32;
+/// # Safety
+/// `ctx` must be a live upstream llama context owned by this runtime.
+pub unsafe extern "C" fn llama_set_embeddings_nextn(ctx: *mut Opaque, value: bool, masked: bool) {
+    unsafe { llama::llama_set_embeddings_nextn(ctx.cast(), value, masked) }
 }
 
-// `src/llama-ext.h` is a C++ staging header, so its entry points keep C++
-// linkage and are bound by their decorated names: Itanium for GCC, Clang and
-// MinGW, MSVC for MSVC-ABI Windows. Both decorations encode the parameter
-// types, so parameter changes fail to link. Itanium names omit the return type;
-// keep it synchronized with the upstream declaration separately.
-#[cfg(not(target_env = "msvc"))]
-unsafe extern "C" {
-    #[link_name = "_Z25llama_layer_inp_publishedP13llama_contextj"]
-    pub fn llama_layer_inp_published(ctx: *mut Opaque, lid: u32) -> bool;
+/// # Safety
+/// `ctx` must be a live upstream llama context owned by this runtime.
+pub unsafe extern "C" fn llama_get_embeddings_nextn(ctx: *mut Opaque) -> *mut f32 {
+    unsafe { llama::llama_get_embeddings_nextn(ctx.cast()) }
 }
 
-#[cfg(target_env = "msvc")]
-unsafe extern "C" {
-    #[link_name = "?llama_layer_inp_published@@YA_NPEAUllama_context@@I@Z"]
-    pub fn llama_layer_inp_published(ctx: *mut Opaque, lid: u32) -> bool;
+/// # Safety
+/// `ctx` must be a live upstream llama context owned by this runtime.
+pub unsafe extern "C" fn llama_set_embeddings_layer_inp(ctx: *mut Opaque, lid: u32, value: bool) {
+    unsafe { llama::llama_set_embeddings_layer_inp(ctx.cast(), lid, value) }
+}
+
+/// # Safety
+/// `ctx` must be a live upstream llama context owned by this runtime.
+pub unsafe extern "C" fn llama_get_embeddings_layer_inp(ctx: *mut Opaque, lid: u32) -> *mut f32 {
+    unsafe { llama::llama_get_embeddings_layer_inp(ctx.cast(), lid) }
+}
+
+/// # Safety
+/// `model` must be a live upstream llama model owned by this runtime.
+pub unsafe extern "C" fn llama_model_target_layer_ids(model: *const Opaque) -> *const i32 {
+    unsafe { llama::llama_model_target_layer_ids(model.cast()) }
+}
+
+/// # Safety
+/// `model` must be a live upstream llama model owned by this runtime.
+pub unsafe extern "C" fn llama_model_target_layer_ids_n(model: *const Opaque) -> u32 {
+    unsafe { llama::llama_model_target_layer_ids_n(model.cast()) }
+}
+
+/// # Safety
+/// `model` must be a live upstream llama model owned by this runtime.
+pub unsafe extern "C" fn llama_model_dflash_selector_top_k(model: *const Opaque) -> i32 {
+    unsafe { llama::llama_model_dflash_selector_top_k(model.cast()) }
+}
+
+/// # Safety
+/// `ctx` must be a live upstream llama context owned by this runtime.
+pub unsafe extern "C" fn llama_layer_inp_published(ctx: *mut Opaque, lid: u32) -> bool {
+    unsafe { llama::llama_layer_inp_published(ctx.cast(), lid) }
 }

@@ -409,7 +409,7 @@ Primary source anchors in the current repository:
 - [Automation dependencies](../../tools/xtask/Cargo.toml) and [Windows build owner](../../scripts/build-windows.ps1).
 - [Runtime catalog](../../crates/skippy-runtime-install/src/types.rs) and [remote model job](../../crates/skippy-model-package/src/scripts/split-model-job.sh).
 - [Family fixtures](../../ci/llama-canary/model-fixtures.json) and [upgrade orchestration](../../.github/workflows/llama-upgrade.yml).
-- [CLI packaging](../../scripts/package-cli-release.sh), [runtime packaging](../../scripts/package-native-runtime.sh), and [nested Rust workspace](../../skippy-api-rs/Cargo.toml).
+- [CLI packaging](../../scripts/package-cli-release.sh), [runtime packaging](../../scripts/package-native-runtime.sh), and [Rust facade crate](../../skippy-api-rs/skippy/Cargo.toml).
 
 GitHub documents [reusable workflows](https://docs.github.com/en/actions/how-tos/reuse-automations/reuse-workflows),
 [workflow triggering and token behavior](https://docs.github.com/en/actions/how-tos/write-workflows/choose-when-workflows-run/trigger-a-workflow),

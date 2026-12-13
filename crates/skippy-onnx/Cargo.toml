@@ -5,6 +5,7 @@ edition.workspace = true
 license = "Apache-2.0"
 description = "ONNX inference and task adapters for Skippy"
 repository.workspace = true
+publish = ["crates-io"]
 
 [features]
 default = []
@@ -35,7 +36,7 @@ tokenizers = { version = "0.22.2", default-features = false, features = ["onig"]
 tokio = { version = "1", features = ["fs", "io-util", "macros", "net", "rt", "sync", "time"] }
 tokio-stream = { version = "0.1", features = ["sync"] }
 tracing = "0.1"
-onnx-protobuf = { path = "vendor/onnx-protobuf", version = "=0.2.3", optional = true }
+onnx-protobuf = { package = "skippy-onnx-protobuf", path = "../skippy-onnx-protobuf", version = "0.80.0", optional = true }
 # Keep the ONNX protobuf runtime on a patched release.
 protobuf = { version = "=3.7.2", optional = true }
 half = { version = "2", optional = true }

@@ -22,6 +22,7 @@
 #include "checks/PrecededByCheck.h"
 #include "checks/RustStringLossyCheck.h"
 #include "checks/SingleCallSiteCheck.h"
+#include "checks/SpanBufferExtentCheck.h"
 
 namespace clang::tidy::skippy {
 
@@ -46,6 +47,7 @@ public:
         Factories.registerCheck<RustStringLossyCheck>("skippy-rust-string-lossy");
         Factories.registerCheck<ExplicitNarrowingCheck>("skippy-explicit-narrowing");
         Factories.registerCheck<ConstNativeMutationCheck>("skippy-const-native-mutation");
+        Factories.registerCheck<SpanBufferExtentCheck>("skippy-span-buffer-extent");
     }
 
     // Defaults for this tree; .clang-tidy overrides any of them.
@@ -72,7 +74,7 @@ public:
         Opts["skippy-explicit-narrowing.AllowedFunctions"] = "skippy::narrow;skippy::checked_mul";
         Opts["skippy-explicit-narrowing.AllowedFiles"] = "narrow\\.h$";
         Opts["skippy-boundary-isolation.AllowedDirectories"] =
-            "src/llama/;include/llama/;/tools/;/benchmarks/;skippy-sys/cpp/";
+            "src/llama/;include/llama/;src/laya/;/tools/;/benchmarks/;skippy-sys/cpp/";
         Opts["skippy-boundary-isolation.NativeRegex"] = "(^|::)(llama_|ggml_|skippy_)";
         Opts["skippy-boundary-isolation.NativeHeaderRegex"] =
             "^(llama|llama-cpp|ggml|ggml-alloc|ggml-backend|gguf|skippy)\\.h$";

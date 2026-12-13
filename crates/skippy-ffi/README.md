@@ -193,9 +193,6 @@ Opaque handles are caller-owned after successful creation:
 | --- | --- | --- |
 | `skippy_model` | `skippy_model_open` | `skippy_model_free` |
 | `skippy_session` | `skippy_session_create` | `skippy_session_free` |
-| `skippy_model_info` | `skippy_model_info_open` | `skippy_model_info_free` |
-| `skippy_stage_planner` | `skippy_stage_planner_create_v1` | `skippy_stage_planner_free` |
-| `skippy_stage_plan` | `skippy_stage_planner_realize_v1` | `skippy_stage_plan_free` |
 
 Buffer-writing functions use the usual C ABI sizing pattern: the caller passes a
 pointer, a capacity, and an output byte/count pointer. If the buffer is too
@@ -237,7 +234,7 @@ read it directly:
 | `RUNTIME_SLICE` | `1 << 0` | Runtime layer-range execution via `RuntimeConfig` and execution calls |
 | `LAYER_PACKAGE` | `1 << 1` | Layer-package load mode |
 | `ARTIFACT_SLICE` | `1 << 2` | Artifact-slice load mode |
-| `MODEL_INTROSPECTION` | `1 << 3` | `skippy_model_info_*` tensor metadata calls |
+| `MODEL_INTROSPECTION` | `1 << 3` | Reserved legacy model introspection feature bit (migrated to `skippy-api-rs`) |
 | `TOKENIZE_DETOKENIZE` | `1 << 6` | Tokenization, detokenization, EOG checks |
 | `ACTIVATION_FRAME` | `1 << 7` | Descriptor-plus-payload execution calls |
 | `SESSION_RESET` | `1 << 9` | `skippy_session_reset` |
@@ -248,7 +245,6 @@ read it directly:
 | `LOGIT_BIAS` | `1 << 15` | `SamplingConfig.logit_bias` |
 | `SESSION_TRIM` | `1 << 16` | `skippy_trim_session` |
 | `PACKAGE_PART_LOAD` | `1 << 18` | Ordered GGUF package part loading |
-| `GENERATION_SIGNALS` | `1 << 19` | Generation progress and cancellation signal hooks |
 | `EXTERNAL_MEDIA_PREFILL` | `1 << 20` | Multimodal prefill from externally materialized media chunks |
 | `CHAT_TEMPLATE_TOOLS` | `1 << 21` | llama.cpp OpenAI-compatible chat templating and tool-call response parsing |
 | `CHAT_SAMPLING_GRAMMAR` | `1 << 22` | Session-local llama.cpp grammar-constrained sampling from chat template metadata |
@@ -257,12 +253,12 @@ read it directly:
 | `NATIVE_MTP_N1` | `1 << 25` | Typed, non-frame native MTP draft sideband |
 | `NGRAM_CACHE_DRAFT` | `1 << 26` | Stateful request-local llama.cpp `ngram-cache` proposer |
 | `ACTIVATION_BOUNDARY` | `1 << 29` | Graph activation-boundary negotiation between adjacent stages (main-owned, unrelated to runtime events) |
-| `RUNTIME_EVENT_REPORTER` | `1 << 31` | `skippy_set_runtime_event_reporter`/`skippy_clear_runtime_event_reporter` process-global reporter |
-| `MODEL_LOAD_EVENTS_V2` | `1 << 32` | `skippy_emit_model_load_event_v2` coarse load-phase/memory/tensor/tokenizer facts |
-| `KV_EVENTS` | `1 << 33` | `skippy_emit_kv_event` KV/cache init, pressure, and capacity facts |
-| `DEVICE_EVENTS` | `1 << 34` | `skippy_emit_device_event` backend/device readiness and resource facts |
-| `DIAGNOSTIC_EVENTS` | `1 << 35` | `skippy_emit_diagnostic_event` warning/failure/invariant facts |
-| `UNLOAD_EVENTS` | `1 << 36` | `skippy_emit_unload_event` unload lifecycle facts |
+| `RUNTIME_EVENT_REPORTER` | `1 << 31` | `llama_set_runtime_event_callback`/`llama_clear_runtime_event_callback` process-global reporter (wrapped via `skippy::events`) |
+| `MODEL_LOAD_EVENTS_V2` | `1 << 32` | `llama_emit_runtime_event_v1` coarse load-phase/memory/tensor/tokenizer facts |
+| `KV_EVENTS` | `1 << 33` | `llama_emit_runtime_event_v1` KV/cache init, pressure, and capacity facts |
+| `DEVICE_EVENTS` | `1 << 34` | `llama_emit_runtime_event_v1` backend/device readiness and resource facts |
+| `DIAGNOSTIC_EVENTS` | `1 << 35` | `llama_emit_runtime_event_v1` warning/failure/invariant facts |
+| `UNLOAD_EVENTS` | `1 << 36` | `llama_emit_runtime_event_v1` unload lifecycle facts |
 
 Each of bits 31-36 is probed independently by `skippy-runtime`'s capability
 probe (`probe_capabilities()`): a family whose bit is unset falls back
@@ -352,30 +348,9 @@ hook currently bound by this crate.
 | `skippy_prefill_chunk_frame` | Prefills a token chunk using `ActivationDesc` plus payload buffers. |
 | `skippy_decode_step_frame_sampled` | Decodes one token with activation-frame I/O and `SamplingConfig`. |
 
-### Self-speculative proposal
-
-| Function | Purpose |
-| --- | --- |
-| `skippy_ngram_cache_create` / `free` | Allocates or releases a request-owned cache handle. |
-| `skippy_ngram_cache_reset` / `append` | Rebuilds or extends the cache with target-committed token history only. |
-| `skippy_ngram_cache_draft` | Drafts after committed history and an optional non-mutating continuation prefix, such as a native MTP candidate. |
-
 ### Token and chat helpers
 
 | Function | Purpose |
 | --- | --- |
-| `skippy_tokenize` | Tokenizes text with optional special-token insertion. |
-| `skippy_detokenize` | Converts token IDs back to text bytes. |
-| `skippy_token_is_eog` | Reports whether a token is an end-of-generation token. |
 | `skippy_apply_chat_template_json` | Applies llama.cpp's OpenAI-compatible chat template path from JSON messages, tools, and tool-choice metadata, returning the prompt plus parser metadata. |
 | `skippy_parse_chat_response_json` | Parses generated assistant text with llama.cpp's chat parser and returns an OpenAI-compatible assistant message JSON object, including tool calls when emitted by the model. |
-
-### Model introspection and package composition
-
-| Function | Purpose |
-| --- | --- |
-| `skippy_model_info_open` | Opens model metadata without creating an execution session. |
-| `skippy_model_info_free` | Releases model metadata. |
-| `skippy_model_info_tensor_count` | Returns the number of tensors visible through model metadata. |
-| `skippy_model_info_tensor_at` | Returns tensor metadata for one index. |
-| `skippy_write_gguf_from_parts` | Composes multiple GGUF parts into one materialized package. |

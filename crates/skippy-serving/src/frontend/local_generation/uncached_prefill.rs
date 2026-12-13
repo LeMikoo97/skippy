@@ -1,5 +1,4 @@
 //! Use the same chunk and sampling boundaries for cold and cache-aware prefill.
-use super::cache_deadline::cache_operation_deadline;
 use super::resident_prefill::PromptPrefill;
 use crate::frontend::generation::{
     GenerationCacheStats, LocalGeneration, PhaseTimer, StageOpenAiBackend,
@@ -30,15 +29,13 @@ impl StageOpenAiBackend {
                     .map_err(openai_backend_error)?;
                 Ok((batch_size, emit_debug.then(|| runtime.session_stats())))
             })?;
+        let prefill_deadline = self.prefill_deadline(request.prompt_token_ids.len());
         let prompt = PromptPrefill::begin(
             session_id,
             request.prompt_token_ids.len(),
             std::num::NonZeroU32::new(request.max_tokens),
             0,
-            cache_operation_deadline(
-                self.generation_admission_timeout,
-                request.prompt_token_ids.len(),
-            ),
+            prefill_deadline,
             request.cancellation,
             self.iteration_scheduler.prefilling(),
         )

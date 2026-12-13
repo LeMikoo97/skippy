@@ -1,5 +1,5 @@
-//! Admission, probation, promotion, and eviction selection (#1650 first
-//! slice). Pure decision logic over `BenefitPolicy` state.
+//! Admission, probation, promotion, and eviction selection. Pure
+//! decision logic over `BenefitPolicy` state.
 
 use serde::Serialize;
 

@@ -53,6 +53,9 @@ pub async fn run(
         return crate::multi_model::run(args).await;
     }
     crate::model_source::resolve(&mut args.public).await?;
+    if let Some(speech) = crate::speech::detect(&args)? {
+        return crate::speech::serve(args, speech).await;
+    }
     if crate::onnx::bundle(&args.public)?.is_some() {
         return crate::onnx::serve(args).await;
     }
@@ -314,9 +317,9 @@ pub(crate) fn apply_public_frontend_tuning(public: &ServeOpenAiArgs, stage: &mut
 
 // Keep the observation with the server future instead of adding unrelated
 // shutdown arguments to every readiness call.
-struct ReadinessServer<F> {
-    future: F,
-    shutdown_requested: Arc<AtomicBool>,
+pub(crate) struct ReadinessServer<F> {
+    pub(crate) future: F,
+    pub(crate) shutdown_requested: Arc<AtomicBool>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -325,7 +328,7 @@ enum ReadinessOutcome {
     ShutdownRequested,
 }
 
-fn track_shutdown_request(
+pub(crate) fn track_shutdown_request(
     shutdown: impl Future<Output = ()> + Send + 'static,
 ) -> (impl Future<Output = ()> + Send + 'static, Arc<AtomicBool>) {
     let requested = Arc::new(AtomicBool::new(false));
@@ -385,7 +388,7 @@ async fn serve_worker_with_readiness(
     server.await.context("join serving task")?
 }
 
-async fn serve_with_readiness(
+pub(crate) async fn serve_with_readiness(
     server: ReadinessServer<impl Future<Output = Result<()>> + Send + 'static>,
     bind_addr: SocketAddr,
     model_id: String,

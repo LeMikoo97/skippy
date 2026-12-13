@@ -424,6 +424,7 @@ mod tests {
             cancellation: None,
             before_execute: None,
             enqueued_at: Instant::now(),
+            reservation: None,
             reply: tx.into(),
         }
     }
@@ -449,6 +450,7 @@ mod tests {
             cancellation: None,
             before_execute: None,
             enqueued_at: Instant::now(),
+            reservation: None,
             reply: tx.into(),
         }
     }

@@ -41,7 +41,8 @@ contract; no downstream product's workflow topology applies here.
   Keep shared Windows/build inputs conservative until platform validation replaces
   the coverage being removed. Main pushes retain conservative source
   checks. Inference, packaging and native main changes select both device
-  smokes; native changes additionally select Graph Contracts. Compare main
+  smokes; native changes additionally select Graph Contracts and the Windows
+  x64 CPU archive, so MSVC-only breaks fail on the merge push. Compare main
   changes since a verified successful ancestor main-push CI run so coalesced
   and failed pushes cannot hide untested inputs. If previous coverage cannot
   be verified, require both device smokes and Graph Contracts. The protected
@@ -86,6 +87,12 @@ contract; no downstream product's workflow topology applies here.
   requires its actual admission/CI/inference jobs, not a fork-controlled job name.
   Its run title is the candidate SHA; GitHub records main in `workflow_run` run
   metadata. Keep aggregate wake routing and concurrency bound to that title.
+- `.github/workflows/deny.yml` runs `just deny` against the RustSec advisory
+  database (policy in `deny.toml`) for both the main and `skippy-api-rs`
+  workspaces on pushes to main, on PRs that touch a manifest, a lockfile or
+  `deny.toml`, and daily for newly published advisories. It builds cargo-deny on
+  a GitHub-hosted runner instead of using a third-party action, and it is not a
+  `PR checks` producer.
 - `.github/workflows/docs.yml` directly validates `docs-site/**` changes on PRs
   and deploys to beta on protected-main pushes. The protected PR aggregate
   expects this workflow when docs paths match. Tagged release validation calls

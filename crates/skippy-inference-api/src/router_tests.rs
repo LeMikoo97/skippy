@@ -333,6 +333,7 @@ impl InferenceBackend for GuardrailRescueBackend {
                 },
                 logprobs: None,
                 finish_reason: Some(FinishReason::ToolCalls),
+                stop_sequence: None,
             }],
             usage: Usage::new(3, 2),
             timings: None,
@@ -689,6 +690,7 @@ impl InferenceBackend for FakeBackend {
                         }]
                     })),
                     finish_reason: Some(FinishReason::ToolCalls),
+                    stop_sequence: None,
                 }],
                 usage: Usage::new(3, 2),
                 timings: None,
@@ -753,6 +755,7 @@ impl InferenceBackend for FakeBackend {
                             }]
                         })),
                         finish_reason: None,
+                        stop_sequence: None,
                     }],
                     usage: None,
                     timings: None,
@@ -1128,6 +1131,41 @@ async fn models_route_returns_model_list() {
     let body = response_body_json(response).await;
     assert_eq!(body["object"], "list");
     assert_eq!(body["data"][0]["id"], "org/repo:Q4_K_M");
+}
+
+#[tokio::test]
+async fn models_route_returns_single_model_by_id() {
+    let app = router_for(Arc::new(FakeBackend));
+    let response = app
+        .oneshot(
+            Request::builder()
+                .uri("/v1/models/org/repo:Q4_K_M")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = response_body_json(response).await;
+    assert_eq!(body["object"], "model");
+    assert_eq!(body["id"], "org/repo:Q4_K_M");
+}
+
+#[tokio::test]
+async fn models_route_returns_model_not_found_for_unknown_id() {
+    let app = router_for(Arc::new(FakeBackend));
+    let response = app
+        .oneshot(
+            Request::builder()
+                .uri("/v1/models/does-not-exist")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    let body = response_body_json(response).await;
+    assert_eq!(body["error"]["code"], "model_not_found");
 }
 
 #[path = "router_tests/decisions.rs"]
@@ -1934,7 +1972,26 @@ async fn chat_completion_route_rejects_empty_messages() {
 }
 
 #[tokio::test]
-async fn chat_completion_route_rejects_multiple_choices_until_supported() {
+async fn chat_completion_route_rejects_missing_messages() {
+    let response = post_json(
+        "/v1/chat/completions",
+        json!({
+            "model": "test-model"
+        }),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let body = response_body_json(response).await;
+    assert_eq!(body["error"]["code"], "missing_required_parameter");
+    assert_eq!(body["error"]["param"], "messages");
+    assert_eq!(
+        body["error"]["message"],
+        "Missing required parameter: 'messages'."
+    );
+}
+
+#[tokio::test]
+async fn chat_completion_route_fans_out_multiple_choices() {
     let response = post_json(
         "/v1/chat/completions",
         json!({
@@ -1944,9 +2001,137 @@ async fn chat_completion_route_rejects_multiple_choices_until_supported() {
         }),
     )
     .await;
-    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(response.status(), StatusCode::OK);
     let body = response_body_json(response).await;
-    assert_eq!(body["error"]["code"], "unsupported_model_feature");
+    let choices = body["choices"].as_array().expect("choices array");
+    assert_eq!(choices.len(), 2);
+    assert_eq!(choices[0]["index"], 0);
+    assert_eq!(choices[1]["index"], 1);
+    // OpenAI usage for fan-out: prompt counted once, completions summed.
+    assert_eq!(body["usage"]["prompt_tokens"], 3);
+    assert_eq!(body["usage"]["completion_tokens"], 4);
+    assert_eq!(body["usage"]["total_tokens"], 7);
+}
+
+#[tokio::test]
+async fn chat_completion_route_fans_out_streaming_choices() {
+    let response = post_json(
+        "/v1/chat/completions",
+        json!({
+            "model": "test-model",
+            "messages": [{"role": "user", "content": "hi"}],
+            "n": 2,
+            "stream": true,
+            "stream_options": {"include_usage": true}
+        }),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        response
+            .headers()
+            .get("content-type")
+            .and_then(|value| value.to_str().ok()),
+        Some("text/event-stream")
+    );
+    let body = response_body_text(response).await;
+    let events: Vec<Value> = body
+        .split("\n\n")
+        .filter_map(|block| block.strip_prefix("data: "))
+        .map(str::trim)
+        .filter(|data| *data != "[DONE]")
+        .map(|data| serde_json::from_str::<Value>(data).expect("valid chunk json"))
+        .collect();
+
+    // OpenAI repeats the role chunk once per choice, in choice order.
+    let ids: std::collections::HashSet<&str> = events
+        .iter()
+        .map(|event| event["id"].as_str().expect("chunk id"))
+        .collect();
+    assert_eq!(ids.len(), 1, "one shared stream id across all chunks");
+    let id = events[0]["id"].as_str().unwrap();
+    assert!(id.starts_with("chatcmpl-"));
+    let createds: std::collections::HashSet<u64> = events
+        .iter()
+        .map(|event| event["created"].as_u64().expect("chunk created"))
+        .collect();
+    assert_eq!(createds.len(), 1);
+
+    let role_chunks: Vec<&Value> = events
+        .iter()
+        .filter(|event| event["choices"][0]["delta"]["role"] == json!("assistant"))
+        .collect();
+    assert_eq!(role_chunks.len(), 2);
+    assert_eq!(role_chunks[0]["choices"][0]["index"], 0);
+    assert_eq!(role_chunks[1]["choices"][0]["index"], 1);
+    assert_eq!(role_chunks[0]["choices"][0]["delta"]["content"], "");
+    assert_eq!(
+        role_chunks[0]["choices"][0]["delta"]["refusal"],
+        Value::Null
+    );
+
+    let contents_for = |index: u64| -> Vec<&str> {
+        events
+            .iter()
+            .filter(|event| {
+                event["choices"][0]["delta"]["role"].is_null()
+                    && event["choices"][0]["delta"]["content"].is_string()
+                    && event["choices"][0]["index"] == index
+            })
+            .filter_map(|event| event["choices"][0]["delta"]["content"].as_str())
+            .collect()
+    };
+    assert_eq!(contents_for(0), vec!["hel", "lo"]);
+    assert_eq!(contents_for(1), vec!["hel", "lo"]);
+
+    let finish_indexes: Vec<u64> = events
+        .iter()
+        .filter(|event| event["choices"][0]["finish_reason"] == json!("length"))
+        .map(|event| event["choices"][0]["index"].as_u64().unwrap())
+        .collect();
+    assert_eq!(finish_indexes, vec![0, 1]);
+
+    // Every chunk choice carries OpenAI's always-null logprobs field.
+    for event in &events {
+        for choice in event["choices"].as_array().unwrap() {
+            assert!(choice.get("logprobs").is_some_and(Value::is_null));
+        }
+        assert_eq!(event["object"], "chat.completion.chunk");
+        assert_eq!(event["service_tier"], "default");
+    }
+
+    // Backend usage chunks are suppressed; with include_usage the data chunks
+    // carry "usage": null and one aggregated usage chunk closes the stream
+    // (prompt counted once, completions summed).
+    let usage_chunks: Vec<&Value> = events
+        .iter()
+        .filter(|event| event.get("usage").is_some_and(|usage| !usage.is_null()))
+        .collect();
+    assert_eq!(usage_chunks.len(), 1);
+    let usage = usage_chunks[0]["usage"].as_object().unwrap();
+    assert_eq!(usage["prompt_tokens"], 3);
+    assert_eq!(usage["completion_tokens"], 4);
+    assert_eq!(usage["total_tokens"], 7);
+    assert!(usage["prompt_tokens_details"].is_object());
+    assert!(usage["completion_tokens_details"].is_object());
+    // It is the last event before the [DONE] sentinel.
+    assert_eq!(
+        events.last().unwrap(),
+        usage_chunks[0],
+        "the aggregated usage chunk closes the stream"
+    );
+    // Every other chunk carries usage: null (include_usage is set).
+    for event in &events {
+        if event.get("usage").is_some_and(|usage| !usage.is_null()) {
+            continue;
+        }
+        assert!(
+            event.get("usage").is_some_and(Value::is_null),
+            "usage must be null on data chunks when include_usage is set: {event}"
+        );
+    }
+
+    assert!(body.ends_with("data: [DONE]\n\n"));
 }
 
 #[tokio::test]
@@ -2236,7 +2421,8 @@ async fn responses_stream_route_returns_responses_sse() {
     assert!(body.contains(r#""reason":"max_output_tokens""#));
     assert!(body.contains(r#""sequence_number":1"#));
     assert!(body.contains(r#""output_text":"hello""#));
-    assert!(body.contains("data: [DONE]"));
+    // OpenAI's Responses SSE does not send the chat [DONE] sentinel.
+    assert!(!body.contains("data: [DONE]"));
     let delta: Value = body
         .lines()
         .filter_map(|line| line.strip_prefix("data: "))
@@ -2383,7 +2569,8 @@ async fn completion_route_rejects_empty_prompt() {
     .await;
     assert_eq!(response.status(), StatusCode::BAD_REQUEST);
     let body = response_body_json(response).await;
-    assert_eq!(body["error"]["code"], "invalid_value");
+    assert_eq!(body["error"]["code"], "missing_required_parameter");
+    assert_eq!(body["error"]["param"], "prompt");
 }
 
 #[tokio::test]

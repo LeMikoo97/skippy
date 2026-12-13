@@ -3,11 +3,28 @@ name = "skippy-sys"
 description = "Raw cxx bindings to skippy_api's llama.cpp backend"
 version.workspace = true
 edition.workspace = true
-rust-version.workspace = true
-publish.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version = "1.88"
+publish = []
 # Cargo admits one owner of this native static link closure in a dependency graph.
 links = "skippy_api"
 build = "build.rs"
+
+[features]
+default = []
+# Compile skippy_core + skippy_llama against the prepared llama.cpp headers
+# and link only those two archives. The llama.cpp/ggml archives then come from
+# the one static closure `skippy-ffi` links (skippy-ffi/build/native_link.rs),
+# so a process hosting both crates registers each ggml backend exactly once.
+shared-stage-closure = []
+# Compile against the prepared llama.cpp headers but link no llama.cpp at all:
+# every entry point skippy_llama calls is a stub in cpp/dynamic_stubs.cpp,
+# bound at runtime through `bind_dynamic_symbols`. Takes precedence over
+# `shared-stage-closure` when Cargo unifies both. Without a prepared llama.cpp
+# checkout the build falls back to skippy_core alone and the bridge reports
+# every workload unsupported instead of failing the build.
+dynamic-loader = []
 
 [dependencies]
 cxx = "1.0.205"

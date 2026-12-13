@@ -694,9 +694,10 @@ mod store_contract_tests {
     use super::*;
     use crate::l3::{HandoffManifest, HandoffSegmentRef, HandoffSegmentStore};
 
-    /// The full #1652 contract, end to end: a real CacheGen-encoded segment
-    /// carries a lossy identity the store refuses at commit. No lossy entry
-    /// can enter the exact pipeline while raw is the only supported class.
+    /// The full Mesh-LLM/mesh-llm#1652 contract, end to end: a real
+    /// CacheGen-encoded segment carries a lossy identity the store refuses
+    /// at commit. No lossy entry can enter the exact pipeline while raw is
+    /// the only supported class.
     #[test]
     fn a_real_cachegen_segment_never_commits_to_the_store() {
         let dims = 8;

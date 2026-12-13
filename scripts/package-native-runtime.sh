@@ -31,6 +31,7 @@ OUT_DIR="$REPO_ROOT/dist/native-runtimes"
 BACKEND="${LLAMA_STAGE_BACKEND:-${SKIPPY_LLAMA_BACKEND:-cpu}}"
 TARGET_TRIPLE="${SKIPPY_NATIVE_RUNTIME_TARGET:-}"
 LLAMA_WORKDIR="${LLAMA_WORKDIR:-$REPO_ROOT/.deps/llama.cpp}"
+WHISPER_WORKDIR="${WHISPER_WORKDIR:-$REPO_ROOT/.deps/whisper.cpp}"
 
 usage() {
     cat >&2 <<'EOF'
@@ -244,7 +245,7 @@ skippy_runtime_version() {
     "${SKIPPY_PYTHON:-python3}" "$REPO_ROOT/scripts/native-source.py" package-source-version workspace "$REPO_ROOT/Cargo.toml"
 }
 
-skippy_abi_version() {
+llama_skippy_abi_version() {
     "${SKIPPY_PYTHON:-python3}" "$REPO_ROOT/scripts/native-source.py" package-source-version abi "$REPO_ROOT/crates/skippy-ffi/src/lib.rs"
 }
 
@@ -279,7 +280,7 @@ model_package_tool_path() {
 # rocBLAS and hipBLASLt load their kernels at run time from `rocblas/library`
 # and `hipblaslt/library` next to their DLLs. No import table names those
 # folders, so the DLL collector never copies them, and a packaged rocBLAS
-# without them cannot initialize (#2146). Copy them from the HIP SDK, keeping
+# without them cannot initialize. Copy them from the HIP SDK, keeping
 # the files every architecture shares and those of the configured targets.
 copy_windows_rocm_kernel_libraries() {
     local lib_dir="$1" raw name source file base arch keep
@@ -798,6 +799,10 @@ license_paths=()
 mkdir -p "$stage_dir/licenses"
 cp "$LLAMA_WORKDIR/LICENSE" "$stage_dir/licenses/llama.cpp-LICENSE"
 license_paths+=("licenses/llama.cpp-LICENSE")
+if [[ -f "$WHISPER_WORKDIR/LICENSE" ]] && printf '%s\n' "${runtime_libraries[@]}" | grep -qE '(^|/)(lib)?whisper\.(dylib|so(\..*)?|dll)$'; then
+    cp "$WHISPER_WORKDIR/LICENSE" "$stage_dir/licenses/whisper.cpp-LICENSE"
+    license_paths+=("licenses/whisper.cpp-LICENSE")
+fi
 
 library_paths=()
 for library in "${runtime_libraries[@]}"; do
@@ -898,7 +903,7 @@ fi
 
 primary_library="lib/$primary_name"
 runtime_release_version="$(skippy_runtime_version)"
-abi_version="$(skippy_abi_version)"
+abi_version="$(llama_skippy_abi_version)"
 cuda_major=""
 case "$BACKEND" in
     cuda|cuda-blackwell)

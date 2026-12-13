@@ -1,7 +1,7 @@
 # Skippy contributor instructions
 
-This private repository owns Skippy. Rust packages live under `crates/`;
-the separate Rust facade workspace lives under `skippy-api-rs/`, and the C++
+This private repository owns Skippy. Rust packages live under `crates/` and
+`skippy-api-rs/` (unified in the root Cargo workspace), and the C++
 facade lives under `skippy_api/`.
 
 Use Just for all builds. Prefer shell for CI orchestration and simple checks;
@@ -15,6 +15,16 @@ including integration and documentation tests. Never claim a build/test passed
 until it exits successfully. Never silence new warnings without a documented
 reason. Do not introduce generic utility modules or functions above configured
 Clippy limits. Extract separable responsibilities from oversized files.
+
+Comments and test names describe what the code is, not how it came to be.
+Keep reviewer handles, review rounds, pointers to planning or review documents
+that are not in the repository, and accounts of what a fixed bug "used to" do
+out of source; that history belongs in the PR description. State the reason in
+the comment itself, and link an issue only when a reader needs what it contains,
+such as a contract or a recorded measurement. Name the repository unless it
+is this one, as `Mesh-LLM/mesh-llm#2112` does. A comment should still make
+sense in a fresh checkout a year from now, with no access to the PR or its
+discussion.
 
 Keep `llama_cpp/upstream.txt` and the ordered core, model-support, and generated
 patch queues authoritative. ABI declarations, Rust bindings/version constants,

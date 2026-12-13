@@ -154,6 +154,7 @@ fn discovery_metadata(task: OnnxTask) -> (ModelTask, ModelMetadata) {
             operations: vec![operation.to_owned()],
             input_modalities: inputs.iter().map(|value| (*value).to_owned()).collect(),
             output_modalities: outputs.iter().map(|value| (*value).to_owned()).collect(),
+            ..ModelMetadata::default()
         },
     )
 }
@@ -260,21 +261,26 @@ impl InferenceBackend for Backend {
                 }
             }
             .map_err(|error| process_error(error, cancel))?;
-            if let Some(dimensions) = request.dimensions
-                && output
-                    .vectors
-                    .iter()
-                    .any(|vector| vector.len() != dimensions)
-            {
-                return Err(InferenceError::unsupported(
-                    "the selected ONNX graph has a fixed embedding dimension",
-                ));
-            }
+            // The ONNX bundle carries no MRL declaration, so it keeps its
+            // graph width. Asking for a smaller width is refused with the same
+            // message the GGUF path uses for an undeclared model.
+            let native_width = output.vectors.first().map(Vec::len).unwrap_or_default();
+            let output_dimensions = skippy_inference_api::resolve_embedding_dimensions(
+                request.dimensions,
+                native_width,
+                false,
+            )?;
             let values = output
                 .vectors
                 .into_iter()
                 .enumerate()
-                .map(|(index, values)| Embedding { values, index })
+                .map(|(index, values)| Embedding {
+                    values: skippy_inference_api::truncate_and_renormalize(
+                        values,
+                        output_dimensions,
+                    ),
+                    index,
+                })
                 .collect();
             Ok(EmbeddingResponse::from_embeddings(
                 request.model,

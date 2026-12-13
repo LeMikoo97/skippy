@@ -108,7 +108,7 @@ async fn stream_responses(
         execution
             .next_events()
             .await
-            .map(|events| (sse_events_with_done(events), execution))
+            .map(|events| (sse_events(events), execution))
     })
     .flat_map(stream::iter);
     let events = stream::iter(prelude).chain(body_events);
@@ -131,17 +131,6 @@ fn sse_events(events: Vec<ResponsesStreamEvent>) -> Vec<Result<Event, Infallible
                 .unwrap_or_else(|_| Event::default().event(event.event).data("{}")))
         })
         .collect()
-}
-
-fn sse_events_with_done(events: Vec<ResponsesStreamEvent>) -> Vec<Result<Event, Infallible>> {
-    let terminal = events
-        .iter()
-        .any(|event| matches!(event.event, "response.completed" | "response.incomplete"));
-    let mut framed = sse_events(events);
-    if terminal {
-        framed.push(done_event());
-    }
-    framed
 }
 
 async fn non_streaming_responses(

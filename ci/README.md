@@ -61,7 +61,7 @@ PRs can qualify against base commits that predate the helper.
 | Route | Selected work |
 | --- | --- |
 | `automation` | Hosted offline Python, Node and shell contracts, including report/publication tests. No Rust setup, native source, compiler image or model inputs. |
-| `code` | Quality canary: formatting, Clippy, FFI, Rust and C++ tests, after automation passes. |
+| `code` | Quality canary: formatting, Clippy, FFI, Rust and C++ tests, after automation passes. It also runs a pinned cargo-machete unused-dependency scan before it builds, so a dead dependency fails in about a minute. |
 | `packages` | Linux ARM64 CUDA 13 and macOS ARM64 Metal builds and packaged inference on real devices, after automation and any applicable source checks pass. |
 | `inference` | Qualification on each matching PR head, selected from its complete paginated file list by the protected controller. |
 
@@ -164,7 +164,9 @@ are excluded.
 Main pushes keep conservative source checks with the short CI profile, including
 when the latest push changes only automation. Inference, packaging or native
 changes select the same ARM64 CUDA 13 and Metal device smokes on the exact
-merged SHA; native changes additionally select Graph Contracts. Main-only
+merged SHA; native changes additionally select Graph Contracts and the Windows
+x64 CPU archive build, so a patch that only MSVC rejects fails on the merge push
+instead of at the next nightly, release or llama.cpp upgrade. Main-only
 `packaging` and `native` filters extend the PR package route without changing PR
 admission. Main still treats qualification execution/configuration as smoke
 inputs; the narrower package route applies to PRs.

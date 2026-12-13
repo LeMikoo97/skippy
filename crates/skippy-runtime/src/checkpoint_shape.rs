@@ -16,11 +16,17 @@ pub enum CheckpointShape {
 }
 
 impl CheckpointShape {
+    pub(crate) fn from_part_mask(parts: skippy::CheckpointPartMask) -> Option<Self> {
+        Self::from_parts(parts.kv_page, parts.recurrent)
+    }
+
+    #[cfg(test)]
     pub(crate) fn from_native_parts(parts: u32) -> Option<Self> {
-        Self::from_parts(
-            parts & skippy_ffi::CHECKPOINT_PART_KV_PAGE != 0,
-            parts & skippy_ffi::CHECKPOINT_PART_RECURRENT != 0,
-        )
+        Self::from_part_mask(skippy::CheckpointPartMask {
+            raw_bits: parts,
+            kv_page: parts & 1 != 0,
+            recurrent: parts & 2 != 0,
+        })
     }
 
     /// The shape the resident cache keeps for a stage: its attention cells
@@ -87,8 +93,8 @@ mod tests {
 
     #[test]
     fn the_native_parts_name_the_shape() {
-        let page = skippy_ffi::CHECKPOINT_PART_KV_PAGE;
-        let recurrent = skippy_ffi::CHECKPOINT_PART_RECURRENT;
+        let page = 1_u32;
+        let recurrent = 2_u32;
         assert_eq!(CheckpointShape::from_native_parts(0), None);
         assert_eq!(
             CheckpointShape::from_native_parts(page),

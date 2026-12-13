@@ -454,7 +454,7 @@ impl Whisper {
                 .languages
                 .contains_key(&format!("<|{language}|>"))
         {
-            return Err(super::InvalidRequest(
+            return Err(super::InvalidRequest::new(
                 "language must be auto or a language code supported by this Whisper model",
             )
             .into());

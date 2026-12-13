@@ -1,0 +1,46 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Skippy CI <ci@skippy.local>
+Date: Fri, 20 Nov 2026 08:08:56 +1100
+Subject: [PATCH] ggml-metal: classify empty command buffers as other work
+
+---
+ ggml/src/ggml-metal/ggml-metal-timing.cpp | 8 +++++++-
+ tests/test-skippy-tracing-metal.cpp       | 2 ++
+ 2 files changed, 9 insertions(+), 1 deletion(-)
+
+diff --git a/ggml/src/ggml-metal/ggml-metal-timing.cpp b/ggml/src/ggml-metal/ggml-metal-timing.cpp
+index 33fb53e82..43957b592 100644
+--- a/ggml/src/ggml-metal/ggml-metal-timing.cpp
++++ b/ggml/src/ggml-metal/ggml-metal-timing.cpp
+@@ -318,11 +318,17 @@ void ggml_metal_timing_account(
+         int start,
+         int end,
+         bool split_by_class) {
+-    if (record == nullptr || gf == nullptr || start >= end) {
++    if (record == nullptr) {
+         return;
+     }
+     ggml_backend_command_timing & timing = record->timing;
+     timing.split_by_class = split_by_class ? 1 : 0;
++    // Metal may submit an empty trailing command buffer. It has no operation
++    // classes to mix; do not leave the unclassified COUNT sentinel in its event.
++    if (gf == nullptr || start >= end) {
++        timing.op_class = GGML_BACKEND_OP_CLASS_OTHER;
++        return;
++    }
+ 
+     ggml_tensor ** first = gf->nodes + start;
+     ggml_tensor ** last  = gf->nodes + std::min(end, gf->n_nodes);
+diff --git a/tests/test-skippy-tracing-metal.cpp b/tests/test-skippy-tracing-metal.cpp
+index d62bd5284..8f51710fa 100644
+--- a/tests/test-skippy-tracing-metal.cpp
++++ b/tests/test-skippy-tracing-metal.cpp
+@@ -145,6 +145,8 @@ int main() {
+     uint32_t other_nodes = 0;
+     std::vector<bool> commands(received.size(), false);
+     for (const auto & t : received) {
++        std::fprintf(stderr, "timing: command=%u/%u nodes=%u class=%d other=%u\n",
++                t.command_index, t.command_count, t.node_count, t.op_class, t.class_nodes[GGML_BACKEND_OP_CLASS_OTHER]);
+         other_nodes += t.class_nodes[GGML_BACKEND_OP_CLASS_OTHER];
+         CHECK(t.op_class == GGML_BACKEND_OP_CLASS_OTHER);
+         CHECK(t.class_nodes[GGML_BACKEND_OP_CLASS_ATTENTION] == 0 && t.class_nodes[GGML_BACKEND_OP_CLASS_MATMUL] == 0 && t.class_nodes[GGML_BACKEND_OP_CLASS_RECURRENT] == 0 && t.class_nodes[GGML_BACKEND_OP_CLASS_KV_WRITE] == 0);

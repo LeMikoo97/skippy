@@ -86,7 +86,8 @@ fn response_serializes_anthropic_envelope() {
         stop_reason: Some(STOP_TOOL_USE),
         stop_sequence: None,
         usage: AnthropicUsage {
-            cache_read_input_tokens: None,
+            cache_creation_input_tokens: 0,
+            cache_read_input_tokens: 0,
             input_tokens: 5,
             output_tokens: 7,
         },
@@ -123,7 +124,8 @@ fn stream_events_serialize_with_event_discriminants() {
             stop_reason: None,
             stop_sequence: None,
             usage: AnthropicUsage {
-                cache_read_input_tokens: None,
+                cache_creation_input_tokens: 0,
+                cache_read_input_tokens: 0,
                 input_tokens: 1,
                 output_tokens: 0,
             },
