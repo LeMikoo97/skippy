@@ -56,6 +56,11 @@ EXPECT = {
            'INKLING2_SWEEP_EXTRA': 'ne1:GGML_METAL_FA_VEC_CFG=1,1;ne2:GGML_METAL_FA_VEC_CFG=1,2;'
                                    'ne4:GGML_METAL_FA_VEC_CFG=1,4',
            'INKLING2_SWEEP_EXTRA_DEPTH': '0'},
+    # round 6 = the dispatch class: ONE candidate binary with two variants (kept: no extra environment, the kept tree's dispatches;
+    # c6: GGML_METAL_C6_DISPATCH=1), the A/B mode with the depth-0 arms - six arms per repetition, decided new-c6-d0 against
+    # new-kept-d0 (Part A 'Round 34, climb round c6' and its addendum, registered 2026-12-13T23:18Z, before the spec)
+    6: {'INKLING2_NEW_ENV': 'kept:;c6:GGML_METAL_C6_DISPATCH=1', 'INKLING2_AB_D0': '1', 'INKLING2_AB_ENV_ONLY': '0',
+          'INKLING2_SWEEP': '0', 'INKLING2_DEPTH_SWEEP': '', 'INKLING2_SWEEP_EXTRA': '', 'INKLING2_SWEEP_EXTRA_DEPTH': '0'},
 }
 
 

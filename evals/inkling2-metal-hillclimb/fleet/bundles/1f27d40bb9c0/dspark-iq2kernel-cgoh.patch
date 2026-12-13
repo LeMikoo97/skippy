@@ -1,0 +1,2195 @@
+diff --git a/ggml/src/ggml-metal/ggml-metal-device.cpp b/ggml/src/ggml-metal/ggml-metal-device.cpp
+index 9ef318264..d782cbdb1 100644
+--- a/ggml/src/ggml-metal/ggml-metal-device.cpp
++++ b/ggml/src/ggml-metal/ggml-metal-device.cpp
+@@ -1024,6 +1024,80 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mm(ggml_meta
+     return res;
+ }
+ 
++// GGML_METAL_IQ2XXS_MV selects an alternative iq2_xxs GEMV kernel (Skippy dspark round 10):
++//   v1        = float codebook + sign-bit masks in threadgroup memory, bit-identical to the reference
++//   r8        = the reference kernel with 8 rows per simdgroup
++//   <mode>[_bal] = kernel_mul_mv_iq2_xxs_f32_v2<mode>_<bal|nobal> (see kernels/mul_mv.metal):
++//               ref ns ng bare cg f16t f16c mk mkc; _bal = balanced chunk->lane handoff
++// The suffix is written into buf; smem is grown to the variant's threadgroup need. Returns false
++// (no suffix) when the variant does not fit the shape, so the caller keeps the reference kernel.
++// The firing proof line lets a sweep confirm that its knob reached the build.
++static bool ggml_metal_iq2xxs_mv_variant(char * buf, size_t cap, size_t * smem, bool split, int64_t ne00, int nsg, int nr0) {
++    buf[0] = 0;
++    // residency probe: pad the reference kernel's (unused) threadgroup memory
++    if (const char * pad = getenv("GGML_METAL_IQ2XXS_MV_PAD")) {
++        const size_t n = (size_t) atoi(pad);
++        if (n > *smem && n <= 32768) {
++            *smem = n;
++        }
++    }
++    const char * v = getenv("GGML_METAL_IQ2XXS_MV");
++    if (!v || !v[0]) v = "cg_oh";   // Skippy M5 Pro climb round 2: default since job_vh2jhmp54hps0qr (+3.2% in situ)
++    if (!strcmp(v, "off")) return false;   // "off" restores the reference kernel
++    // (any other value selects a variant of the kernel family below)
++    std::string mode(v);
++    int bal = 0;   // 0 = reference mapping, 1 = round-robin handoff (_bal), 2 = owner/helper handoff (_oh)
++    if (mode.size() > 3 && mode.compare(mode.size() - 3, 3, "_oh") == 0) {
++        bal = 2;
++        mode.resize(mode.size() - 3);
++    } else if (mode.size() > 4 && mode.compare(mode.size() - 4, 4, "_bal") == 0) {
++        bal = 1;
++        mode.resize(mode.size() - 4);
++    }
++    bool ok = true;
++    if (mode == "v1") {
++        snprintf(buf, cap, "_v1");
++        *smem = 256*8*sizeof(float) + 128*8*sizeof(uint);
++    } else if (mode == "r8") {
++        // the reference kernel with 8 rows per simdgroup (half the threadgroups)
++        snprintf(buf, cap, "_r8");
++    } else {
++        static const char * modes[] = { "ref", "ns", "ng", "bare", "cg", "f16t", "f16c", "mk", "mkc", "ru", "rm", "f4t", "f4c", "g64", "g64m" };
++        bool known = false;
++        for (const char * m : modes) {
++            known = known || mode == m;
++        }
++        if (!known) {
++            GGML_LOG_ERROR("%s: unknown GGML_METAL_IQ2XXS_MV=%s\n", __func__, v);
++            GGML_ABORT("unknown iq2_xxs GEMV variant");
++        }
++        const bool ref_tables = mode == "ref" || mode == "ns" || mode == "ng" || mode == "bare" || mode == "ru" || mode == "rm";
++        size_t need = (ref_tables ? 256*8 + 128 : 0) + (mode == "f16t" || mode == "mk" ? 2*256*8*sizeof(float) : mode == "f4t" ? 256*8*sizeof(float) : 0);
++        if (bal == 1) {
++            // the round-robin handoff area holds (d, sum) per (row, chunk) of this simdgroup
++            need += (size_t) nsg*nr0*(ne00/32)*2*sizeof(float);
++            ok = !split;
++        } else if (bal == 2) {
++            // the owner/helper handoff holds at most 24 helper (d, sum) pairs per simdgroup
++            need += (size_t) nsg*24*2*sizeof(float);
++            ok = !split && (ne00/32) % 32 != 0;   // a multiple of 32 chunks is already balanced
++        }
++        if (need > 32768) {
++            ok = false;
++        }
++        if (ok) {
++            *smem = std::max(*smem, need);
++            snprintf(buf, cap, "_v2%s_%s", mode.c_str(), bal == 1 ? "bal" : bal == 2 ? "oh" : "nobal");
++        }
++    }
++    static bool once = false;
++    if (!once) {
++        once = true;
++        fprintf(stderr, "IQ2XXS_MV_TUNING variant=%s smem=%zu selected=%d\n", v, *smem, ok ? 1 : 0);
++    }
++    return ok && buf[0] != 0;
++}
++
+ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv(ggml_metal_library_t lib, const ggml_tensor * op) {
+     GGML_TENSOR_LOCALS( int32_t, ne0, op->src[0], ne);
+     GGML_TENSOR_LOCALS( int32_t, ne1, op->src[1], ne);
+@@ -1040,7 +1114,8 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv(ggml_meta
+     const ggml_type tsrc0 = op->src[0]->type;
+     const ggml_type tsrc1 = op->src[1]->type;
+ 
+-    const char * suffix = "";
++    char suffix_buf[32] = {0};
++    const char * suffix = suffix_buf;
+ 
+     bool split = false;
+ 
+@@ -1140,6 +1215,10 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv(ggml_meta
+                     nr0 = N_R0_IQ2_XXS_SPLIT;
+                     split = true;
+                 }
++
++                // offline tuning knob: the v1 GEMV kernel (tuner/same-binary A/B only), read per call so a
++                // tuner can switch kernels between computes of one process
++                ggml_metal_iq2xxs_mv_variant(suffix_buf, sizeof(suffix_buf), &smem, split, ne00, nsg, nr0);
+             } break;
+         case GGML_TYPE_IQ2_XS:
+             {
+@@ -1262,6 +1341,10 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv(ggml_meta
+     res.nsg  = nsg;
+     res.smem = smem;
+ 
++    if (!strcmp(suffix, "_r8")) {
++        res.nr0 = 8;   // GGML_METAL_IQ2XXS_MV=r8: 8 rows per simdgroup
++    }
++
+     return res;
+ }
+ 
+@@ -1437,6 +1520,9 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_id(ggml_m
+                     nr0 = N_R0_IQ2_XXS_SPLIT;
+                     split = true;
+                 }
++
++                // offline tuning knob: the v1 GEMV kernel (tuner/same-binary A/B only)
++                ggml_metal_iq2xxs_mv_variant(suffix_buf, sizeof(suffix_buf), &smem, split, ne00, nsg, nr0);
+             } break;
+         case GGML_TYPE_IQ2_XS:
+             {
+@@ -1590,6 +1676,10 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_id(ggml_m
+     res.nsg  = nsg;
+     res.smem = smem;
+ 
++    if (!strcmp(suffix, "_r8")) {
++        res.nr0 = 8;   // GGML_METAL_IQ2XXS_MV=r8: 8 rows per simdgroup
++    }
++
+     return res;
+ }
+ 
+diff --git a/ggml/src/ggml-metal/kernels/mul_mv.metal b/ggml/src/ggml-metal/kernels/mul_mv.metal
+index e8e55b8c1..5d8dbf983 100644
+--- a/ggml/src/ggml-metal/kernels/mul_mv.metal
++++ b/ggml/src/ggml-metal/kernels/mul_mv.metal
+@@ -1971,6 +1971,33 @@ void kernel_mul_mv_iq2_xxs_f32_impl(
+     }
+ }
+ 
++// offline tuning knob: the same kernel with 8 rows per simdgroup (GGML_METAL_IQ2XXS_MV_NR0=8)
++template<typename args_t>
++void kernel_mul_mv_iq2_xxs_f32_r8_disp(
++        args_t args,
++        device const char * src0,
++        device const char * src1,
++        device       char * dst,
++        threadgroup  char * shmem,
++        uint3  tgpig,
++        ushort tiisg,
++        ushort sgitg) {
++    kernel_mul_mv_iq2_xxs_f32_impl<8, args_t>(args, src0, src1, dst, shmem, tgpig, tiisg, sgitg);
++}
++
++[[host_name("kernel_mul_mv_iq2_xxs_f32_r8")]]
++kernel void kernel_mul_mv_iq2_xxs_f32_r8(
++        constant ggml_metal_kargs_mul_mv & args,
++        device const char * src0,
++        device const char * src1,
++        device       char * dst,
++        threadgroup  char * shmem [[threadgroup(0)]],
++        uint3  tgpig[[threadgroup_position_in_grid]],
++        ushort tiisg[[thread_index_in_simdgroup]],
++        ushort sgitg[[simdgroup_index_in_threadgroup]]) {
++    kernel_mul_mv_iq2_xxs_f32_r8_disp<constant ggml_metal_kargs_mul_mv &>(args, src0, src1, dst, shmem, tgpig, tiisg, sgitg);
++}
++
+ template<typename args_t>
+ void kernel_mul_mv_iq2_xxs_f32_disp(
+         args_t args,
+@@ -2001,6 +2028,1969 @@ kernel void kernel_mul_mv_iq2_xxs_f32(
+     kernel_mul_mv_iq2_xxs_f32_disp<constant ggml_metal_kargs_mul_mv &>(args, src0, src1, dst, shmem, tgpig, tiisg, sgitg);
+ }
+ 
++// ======================= iq2_xxs GEMV variant (Skippy dspark round 10)
++
++// Same thread mapping and the same floating-point sequence as kernel_mul_mv_iq2_xxs_f32, which
++// the Metal compiler (fast-math, contract fast) lowers to:
++//   inner : sum = fl(sum + s*fl(grid*y))         multiply, sign flip, add - the select between the
++//                                                 multiply and the add keeps them uncontracted
++//   outer : sumf[row] = fma(d, sum, sumf[row])   with d = fl((0.5 + n)*db)
++//   reduce: simd_sum (pairwise), then * 0.25f
++// Here the codebook is held as floats and the signs as per-element sign-bit masks in threadgroup
++// memory, so each element costs one multiply, one xor and one add instead of a convert, an and,
++// a select, a negation and two multiplies. Selected with GGML_METAL_IQ2XXS_MV=v1.
++
++#pragma clang fp contract(off)
++#pragma clang fp reassociate(off)
++
++template<int nr0, typename args_t>
++void kernel_mul_mv_iq2_xxs_f32_v1_impl(
++        args_t args,
++        device const char * src0,
++        device const char * src1,
++        device       char * dst,
++        threadgroup  char * shmem,
++        uint3  tgpig,
++        ushort tiisg,
++        ushort sgitg) {
++    const short NSG = FC_mul_mv_nsg;
++
++    const int nb = args.ne00/QK_K;
++
++    const int r0 = tgpig.x;
++    const int r1 = tgpig.y;
++    const int im = tgpig.z;
++
++    const int first_row = (r0 * NSG + sgitg) * nr0;
++
++    const uint i12 = im%FC_mul_mv_ne12;
++    const uint i13 = im/FC_mul_mv_ne12;
++
++    const int nb32 = nb * (QK_K / 32);
++
++    const short ntx  = FC_mul_mv_split ? nb32 : 32;
++    const short nrep = 32 / ntx;
++
++    const short ix   = tiisg % ntx;
++    const short irep = tiisg / ntx;
++
++    const short row0 = (nr0 * irep      ) / nrep;
++    const short row1 = (nr0 * (irep + 1)) / nrep;
++
++    const uint64_t offset0 = (first_row + row0)*args.nb01 + (i12/FC_mul_mv_r2)*args.nb02 + (i13/FC_mul_mv_r3)*args.nb03;
++    const uint64_t offset1 =                r1*args.nb11 + (i12        )*args.nb12 + (i13        )*args.nb13;
++
++    device const block_iq2_xxs * x = (device const block_iq2_xxs *) (src0 + offset0);
++    device const float         * y = (device const float         *) (src1 + offset1);
++
++    threadgroup float * sval = (threadgroup float *)(shmem);           // 256*8 codebook values
++    threadgroup uint  * ssgn = (threadgroup uint  *)(sval + 256*8);    // 128*8 sign-bit masks
++    {
++        constant const uint8_t * grid8 = (constant const uint8_t *) iq2xxs_grid;
++        const int nth = 32*NSG;
++        const int tid = 32*sgitg + tiisg;
++        for (int i = tid; i < 256*8; i += nth) {
++            sval[i] = (float) grid8[i];
++        }
++        for (int i = tid; i < 128*8; i += nth) {
++            ssgn[i] = (ksigns_iq2xs[i >> 3] & kmask_iq2xs[i & 7]) ? 0x80000000u : 0u;
++        }
++        threadgroup_barrier(mem_flags::mem_threadgroup);
++    }
++
++    float yl[32];
++    float sumf[nr0]={0.f};
++
++    device const float * y4 = y + 32 * ix;
++
++    for (int ib32 = ix; ib32 < nb32; ib32 += ntx) {
++        for (short i = 0; i < 32; ++i) {
++            yl[i] = y4[i];
++        }
++
++        const int ibl = ib32 / (QK_K / 32);
++        const int ib  = ib32 % (QK_K / 32);
++
++        device const block_iq2_xxs * xr = x + ibl;
++        device const uint16_t * q2 = xr->qs + 4 * ib;
++        device const half * dh = &xr->d;
++
++        for (short row = row0; row < row1; row++) {
++            const float db = dh[0];
++            device const uint8_t * aux8 = (device const uint8_t *)q2;
++            const uint32_t aux32 = q2[2] | (q2[3] << 16);
++            const float d = db * (0.5f + (aux32 >> 28));
++
++            float sum = 0;
++            for (short l = 0; l < 4; ++l) {
++                const threadgroup const float * g = sval + 8*aux8[l];
++                const threadgroup const uint   * m = ssgn + 8*((aux32 >> 7*l) & 127);
++                for (short j = 0; j < 8; ++j) {
++                    const float p = yl[8*l + j] * g[j];
++                    sum += as_type<float>(as_type<uint>(p) ^ m[j]);
++                }
++            }
++            sumf[row] = fma(d, sum, sumf[row]);
++
++            dh += args.nb01/2;
++            q2 += args.nb01/2;
++        }
++
++        y4 += 32 * ntx;
++    }
++
++    device float * dst_f32 = (device float *) dst + (uint64_t)im*args.ne0*args.ne1 + (uint64_t)r1*args.ne0;
++
++    for (int row = 0; row < nr0 && first_row + row < args.ne0; ++row) {
++        float sum_all = simd_sum(sumf[row]);
++        if (tiisg == 0) {
++            dst_f32[first_row + row] = sum_all * 0.25f;
++        }
++    }
++}
++
++// round-10b constant tables, generated from iq2xxs_grid / ksigns_iq2xs / kmask_iq2xs
++
++constant float iq2v_grid_f32[2048] = {
++    8.0f, 8.0f, 8.0f, 8.0f, 8.0f, 8.0f, 8.0f, 8.0f,
++    43.0f, 8.0f, 8.0f, 8.0f, 8.0f, 8.0f, 8.0f, 8.0f,
++    25.0f, 25.0f, 8.0f, 8.0f, 8.0f, 8.0f, 8.0f, 8.0f,
++    8.0f, 43.0f, 8.0f, 8.0f, 8.0f, 8.0f, 8.0f, 8.0f,
++    43.0f, 43.0f, 8.0f, 8.0f, 8.0f, 8.0f, 8.0f, 8.0f,
++    25.0f, 8.0f, 25.0f, 8.0f, 8.0f, 8.0f, 8.0f, 8.0f,
++    8.0f, 25.0f, 25.0f, 8.0f, 8.0f, 8.0f, 8.0f, 8.0f,
++    8.0f, 8.0f, 43.0f, 8.0f, 8.0f, 8.0f, 8.0f, 8.0f,
++    43.0f, 8.0f, 43.0f, 8.0f, 8.0f, 8.0f, 8.0f, 8.0f,
++    8.0f, 43.0f, 43.0f, 8.0f, 8.0f, 8.0f, 8.0f, 8.0f,
++    43.0f, 43.0f, 43.0f, 8.0f, 8.0f, 8.0f, 8.0f, 8.0f,
++    25.0f, 8.0f, 8.0f, 25.0f, 8.0f, 8.0f, 8.0f, 8.0f,
++    8.0f, 25.0f, 8.0f, 25.0f, 8.0f, 8.0f, 8.0f, 8.0f,
++    8.0f, 8.0f, 25.0f, 25.0f, 8.0f, 8.0f, 8.0f, 8.0f,
++    8.0f, 43.0f, 25.0f, 25.0f, 8.0f, 8.0f, 8.0f, 8.0f,
++    25.0f, 8.0f, 43.0f, 25.0f, 8.0f, 8.0f, 8.0f, 8.0f,
++    8.0f, 25.0f, 43.0f, 25.0f, 8.0f, 8.0f, 8.0f, 8.0f,
++    8.0f, 8.0f, 8.0f, 43.0f, 8.0f, 8.0f, 8.0f, 8.0f,
++    43.0f, 8.0f, 8.0f, 43.0f, 8.0f, 8.0f, 8.0f, 8.0f,
++    43.0f, 43.0f, 8.0f, 43.0f, 8.0f, 8.0f, 8.0f, 8.0f,
++    43.0f, 8.0f, 43.0f, 43.0f, 8.0f, 8.0f, 8.0f, 8.0f,
++    25.0f, 8.0f, 8.0f, 8.0f, 25.0f, 8.0f, 8.0f, 8.0f,
++    8.0f, 25.0f, 8.0f, 8.0f, 25.0f, 8.0f, 8.0f, 8.0f,
++    8.0f, 8.0f, 25.0f, 8.0f, 25.0f, 8.0f, 8.0f, 8.0f,
++    25.0f, 25.0f, 25.0f, 8.0f, 25.0f, 8.0f, 8.0f, 8.0f,
++    8.0f, 8.0f, 8.0f, 25.0f, 25.0f, 8.0f, 8.0f, 8.0f,
++    8.0f, 25.0f, 8.0f, 43.0f, 25.0f, 8.0f, 8.0f, 8.0f,
++    8.0f, 43.0f, 25.0f, 43.0f, 25.0f, 8.0f, 8.0f, 8.0f,
++    8.0f, 8.0f, 8.0f, 8.0f, 43.0f, 8.0f, 8.0f, 8.0f,
++    43.0f, 8.0f, 8.0f, 8.0f, 43.0f, 8.0f, 8.0f, 8.0f,
++    43.0f, 8.0f, 43.0f, 8.0f, 43.0f, 8.0f, 8.0f, 8.0f,
++    43.0f, 8.0f, 8.0f, 43.0f, 43.0f, 8.0f, 8.0f, 8.0f,
++    25.0f, 8.0f, 8.0f, 8.0f, 8.0f, 25.0f, 8.0f, 8.0f,
++    8.0f, 25.0f, 8.0f, 8.0f, 8.0f, 25.0f, 8.0f, 8.0f,
++    8.0f, 8.0f, 25.0f, 8.0f, 8.0f, 25.0f, 8.0f, 8.0f,
++    25.0f, 8.0f, 43.0f, 8.0f, 8.0f, 25.0f, 8.0f, 8.0f,
++    8.0f, 25.0f, 43.0f, 8.0f, 8.0f, 25.0f, 8.0f, 8.0f,
++    8.0f, 8.0f, 8.0f, 25.0f, 8.0f, 25.0f, 8.0f, 8.0f,
++    43.0f, 8.0f, 8.0f, 25.0f, 8.0f, 25.0f, 8.0f, 8.0f,
++    8.0f, 43.0f, 8.0f, 25.0f, 8.0f, 25.0f, 8.0f, 8.0f,
++    8.0f, 8.0f, 43.0f, 25.0f, 8.0f, 25.0f, 8.0f, 8.0f,
++    25.0f, 8.0f, 8.0f, 43.0f, 8.0f, 25.0f, 8.0f, 8.0f,
++    8.0f, 25.0f, 8.0f, 43.0f, 8.0f, 25.0f, 8.0f, 8.0f,
++    8.0f, 8.0f, 25.0f, 43.0f, 8.0f, 25.0f, 8.0f, 8.0f,
++    8.0f, 25.0f, 43.0f, 43.0f, 8.0f, 25.0f, 8.0f, 8.0f,
++    8.0f, 8.0f, 8.0f, 8.0f, 25.0f, 25.0f, 8.0f, 8.0f,
++    43.0f, 8.0f, 8.0f, 8.0f, 25.0f, 25.0f, 8.0f, 8.0f,
++    8.0f, 43.0f, 8.0f, 8.0f, 25.0f, 25.0f, 8.0f, 8.0f,
++    8.0f, 8.0f, 43.0f, 8.0f, 25.0f, 25.0f, 8.0f, 8.0f,
++    43.0f, 25.0f, 8.0f, 25.0f, 25.0f, 25.0f, 8.0f, 8.0f,
++    25.0f, 43.0f, 43.0f, 25.0f, 25.0f, 25.0f, 8.0f, 8.0f,
++    8.0f, 8.0f, 8.0f, 43.0f, 25.0f, 25.0f, 8.0f, 8.0f,
++    25.0f, 8.0f, 25.0f, 43.0f, 25.0f, 25.0f, 8.0f, 8.0f,
++    25.0f, 43.0f, 8.0f, 8.0f, 43.0f, 25.0f, 8.0f, 8.0f,
++    8.0f, 8.0f, 25.0f, 8.0f, 43.0f, 25.0f, 8.0f, 8.0f,
++    8.0f, 8.0f, 8.0f, 25.0f, 43.0f, 25.0f, 8.0f, 8.0f,
++    8.0f, 25.0f, 8.0f, 43.0f, 43.0f, 25.0f, 8.0f, 8.0f,
++    8.0f, 25.0f, 43.0f, 43.0f, 43.0f, 25.0f, 8.0f, 8.0f,
++    8.0f, 8.0f, 8.0f, 8.0f, 8.0f, 43.0f, 8.0f, 8.0f,
++    25.0f, 25.0f, 8.0f, 8.0f, 8.0f, 43.0f, 8.0f, 8.0f,
++    8.0f, 43.0f, 8.0f, 8.0f, 8.0f, 43.0f, 8.0f, 8.0f,
++    8.0f, 25.0f, 25.0f, 8.0f, 8.0f, 43.0f, 8.0f, 8.0f,
++    8.0f, 43.0f, 43.0f, 8.0f, 8.0f, 43.0f, 8.0f, 8.0f,
++    25.0f, 8.0f, 8.0f, 25.0f, 8.0f, 43.0f, 8.0f, 8.0f,
++    8.0f, 25.0f, 8.0f, 25.0f, 8.0f, 43.0f, 8.0f, 8.0f,
++    8.0f, 8.0f, 25.0f, 25.0f, 8.0f, 43.0f, 8.0f, 8.0f,
++    43.0f, 8.0f, 25.0f, 25.0f, 8.0f, 43.0f, 8.0f, 8.0f,
++    8.0f, 43.0f, 8.0f, 43.0f, 8.0f, 43.0f, 8.0f, 8.0f,
++    8.0f, 25.0f, 8.0f, 8.0f, 25.0f, 43.0f, 8.0f, 8.0f,
++    8.0f, 8.0f, 8.0f, 25.0f, 25.0f, 43.0f, 8.0f, 8.0f,
++    43.0f, 8.0f, 8.0f, 8.0f, 43.0f, 43.0f, 8.0f, 8.0f,
++    8.0f, 25.0f, 25.0f, 8.0f, 43.0f, 43.0f, 8.0f, 8.0f,
++    25.0f, 8.0f, 8.0f, 8.0f, 8.0f, 8.0f, 25.0f, 8.0f,
++    8.0f, 25.0f, 8.0f, 8.0f, 8.0f, 8.0f, 25.0f, 8.0f,
++    8.0f, 8.0f, 25.0f, 8.0f, 8.0f, 8.0f, 25.0f, 8.0f,
++    25.0f, 8.0f, 43.0f, 8.0f, 8.0f, 8.0f, 25.0f, 8.0f,
++    8.0f, 8.0f, 8.0f, 25.0f, 8.0f, 8.0f, 25.0f, 8.0f,
++    8.0f, 8.0f, 43.0f, 25.0f, 8.0f, 8.0f, 25.0f, 8.0f,
++    8.0f, 25.0f, 8.0f, 43.0f, 8.0f, 8.0f, 25.0f, 8.0f,
++    8.0f, 8.0f, 25.0f, 43.0f, 8.0f, 8.0f, 25.0f, 8.0f,
++    25.0f, 25.0f, 25.0f, 43.0f, 8.0f, 8.0f, 25.0f, 8.0f,
++    8.0f, 8.0f, 8.0f, 8.0f, 25.0f, 8.0f, 25.0f, 8.0f,
++    8.0f, 43.0f, 8.0f, 8.0f, 25.0f, 8.0f, 25.0f, 8.0f,
++    8.0f, 8.0f, 43.0f, 8.0f, 25.0f, 8.0f, 25.0f, 8.0f,
++    8.0f, 8.0f, 25.0f, 25.0f, 25.0f, 8.0f, 25.0f, 8.0f,
++    43.0f, 43.0f, 25.0f, 25.0f, 25.0f, 8.0f, 25.0f, 8.0f,
++    8.0f, 8.0f, 8.0f, 43.0f, 25.0f, 8.0f, 25.0f, 8.0f,
++    8.0f, 25.0f, 43.0f, 8.0f, 43.0f, 8.0f, 25.0f, 8.0f,
++    25.0f, 25.0f, 8.0f, 25.0f, 43.0f, 8.0f, 25.0f, 8.0f,
++    8.0f, 8.0f, 8.0f, 8.0f, 8.0f, 25.0f, 25.0f, 8.0f,
++    8.0f, 43.0f, 8.0f, 8.0f, 8.0f, 25.0f, 25.0f, 8.0f,
++    8.0f, 8.0f, 43.0f, 8.0f, 8.0f, 25.0f, 25.0f, 8.0f,
++    25.0f, 25.0f, 43.0f, 8.0f, 8.0f, 25.0f, 25.0f, 8.0f,
++    25.0f, 43.0f, 8.0f, 25.0f, 8.0f, 25.0f, 25.0f, 8.0f,
++    8.0f, 8.0f, 8.0f, 43.0f, 8.0f, 25.0f, 25.0f, 8.0f,
++    8.0f, 43.0f, 25.0f, 8.0f, 25.0f, 25.0f, 25.0f, 8.0f,
++    43.0f, 8.0f, 43.0f, 25.0f, 25.0f, 25.0f, 25.0f, 8.0f,
++    8.0f, 8.0f, 8.0f, 8.0f, 43.0f, 25.0f, 25.0f, 8.0f,
++    43.0f, 25.0f, 25.0f, 8.0f, 43.0f, 25.0f, 25.0f, 8.0f,
++    25.0f, 8.0f, 8.0f, 8.0f, 8.0f, 43.0f, 25.0f, 8.0f,
++    8.0f, 25.0f, 8.0f, 8.0f, 8.0f, 43.0f, 25.0f, 8.0f,
++    8.0f, 8.0f, 25.0f, 8.0f, 8.0f, 43.0f, 25.0f, 8.0f,
++    8.0f, 8.0f, 8.0f, 25.0f, 8.0f, 43.0f, 25.0f, 8.0f,
++    25.0f, 8.0f, 8.0f, 43.0f, 8.0f, 43.0f, 25.0f, 8.0f,
++    8.0f, 8.0f, 8.0f, 8.0f, 25.0f, 43.0f, 25.0f, 8.0f,
++    25.0f, 25.0f, 8.0f, 8.0f, 25.0f, 43.0f, 25.0f, 8.0f,
++    8.0f, 8.0f, 43.0f, 43.0f, 25.0f, 43.0f, 25.0f, 8.0f,
++    25.0f, 8.0f, 25.0f, 25.0f, 43.0f, 43.0f, 25.0f, 8.0f,
++    8.0f, 8.0f, 8.0f, 8.0f, 8.0f, 8.0f, 43.0f, 8.0f,
++    43.0f, 8.0f, 8.0f, 8.0f, 8.0f, 8.0f, 43.0f, 8.0f,
++    43.0f, 43.0f, 8.0f, 8.0f, 8.0f, 8.0f, 43.0f, 8.0f,
++    8.0f, 25.0f, 8.0f, 25.0f, 8.0f, 8.0f, 43.0f, 8.0f,
++    25.0f, 8.0f, 43.0f, 25.0f, 8.0f, 8.0f, 43.0f, 8.0f,
++    8.0f, 8.0f, 8.0f, 43.0f, 8.0f, 8.0f, 43.0f, 8.0f,
++    43.0f, 8.0f, 8.0f, 43.0f, 8.0f, 8.0f, 43.0f, 8.0f,
++    25.0f, 43.0f, 43.0f, 8.0f, 25.0f, 8.0f, 43.0f, 8.0f,
++    8.0f, 43.0f, 8.0f, 25.0f, 25.0f, 8.0f, 43.0f, 8.0f,
++    8.0f, 8.0f, 8.0f, 8.0f, 43.0f, 8.0f, 43.0f, 8.0f,
++    43.0f, 8.0f, 8.0f, 8.0f, 43.0f, 8.0f, 43.0f, 8.0f,
++    25.0f, 8.0f, 8.0f, 8.0f, 8.0f, 25.0f, 43.0f, 8.0f,
++    8.0f, 25.0f, 8.0f, 8.0f, 8.0f, 25.0f, 43.0f, 8.0f,
++    8.0f, 8.0f, 25.0f, 8.0f, 8.0f, 25.0f, 43.0f, 8.0f,
++    8.0f, 8.0f, 8.0f, 25.0f, 8.0f, 25.0f, 43.0f, 8.0f,
++    43.0f, 25.0f, 25.0f, 25.0f, 8.0f, 25.0f, 43.0f, 8.0f,
++    8.0f, 8.0f, 8.0f, 8.0f, 25.0f, 25.0f, 43.0f, 8.0f,
++    25.0f, 8.0f, 8.0f, 25.0f, 25.0f, 25.0f, 43.0f, 8.0f,
++    8.0f, 25.0f, 43.0f, 25.0f, 25.0f, 25.0f, 43.0f, 8.0f,
++    8.0f, 8.0f, 25.0f, 43.0f, 43.0f, 25.0f, 43.0f, 8.0f,
++    8.0f, 43.0f, 8.0f, 8.0f, 8.0f, 43.0f, 43.0f, 8.0f,
++    8.0f, 8.0f, 43.0f, 8.0f, 8.0f, 43.0f, 43.0f, 8.0f,
++    8.0f, 25.0f, 25.0f, 43.0f, 8.0f, 43.0f, 43.0f, 8.0f,
++    8.0f, 25.0f, 8.0f, 25.0f, 43.0f, 43.0f, 43.0f, 8.0f,
++    25.0f, 8.0f, 8.0f, 8.0f, 8.0f, 8.0f, 8.0f, 25.0f,
++    8.0f, 25.0f, 8.0f, 8.0f, 8.0f, 8.0f, 8.0f, 25.0f,
++    8.0f, 8.0f, 25.0f, 8.0f, 8.0f, 8.0f, 8.0f, 25.0f,
++    8.0f, 43.0f, 25.0f, 8.0f, 8.0f, 8.0f, 8.0f, 25.0f,
++    25.0f, 8.0f, 43.0f, 8.0f, 8.0f, 8.0f, 8.0f, 25.0f,
++    8.0f, 25.0f, 43.0f, 8.0f, 8.0f, 8.0f, 8.0f, 25.0f,
++    8.0f, 8.0f, 8.0f, 25.0f, 8.0f, 8.0f, 8.0f, 25.0f,
++    8.0f, 43.0f, 8.0f, 25.0f, 8.0f, 8.0f, 8.0f, 25.0f,
++    43.0f, 25.0f, 25.0f, 25.0f, 8.0f, 8.0f, 8.0f, 25.0f,
++    8.0f, 8.0f, 43.0f, 25.0f, 8.0f, 8.0f, 8.0f, 25.0f,
++    25.0f, 8.0f, 8.0f, 43.0f, 8.0f, 8.0f, 8.0f, 25.0f,
++    8.0f, 25.0f, 8.0f, 43.0f, 8.0f, 8.0f, 8.0f, 25.0f,
++    8.0f, 8.0f, 25.0f, 43.0f, 8.0f, 8.0f, 8.0f, 25.0f,
++    8.0f, 8.0f, 8.0f, 8.0f, 25.0f, 8.0f, 8.0f, 25.0f,
++    8.0f, 8.0f, 43.0f, 8.0f, 25.0f, 8.0f, 8.0f, 25.0f,
++    25.0f, 8.0f, 43.0f, 25.0f, 25.0f, 8.0f, 8.0f, 25.0f,
++    8.0f, 8.0f, 8.0f, 43.0f, 25.0f, 8.0f, 8.0f, 25.0f,
++    25.0f, 25.0f, 8.0f, 43.0f, 25.0f, 8.0f, 8.0f, 25.0f,
++    25.0f, 8.0f, 8.0f, 8.0f, 43.0f, 8.0f, 8.0f, 25.0f,
++    8.0f, 8.0f, 25.0f, 8.0f, 43.0f, 8.0f, 8.0f, 25.0f,
++    8.0f, 43.0f, 8.0f, 25.0f, 43.0f, 8.0f, 8.0f, 25.0f,
++    43.0f, 25.0f, 25.0f, 25.0f, 43.0f, 8.0f, 8.0f, 25.0f,
++    8.0f, 43.0f, 43.0f, 25.0f, 43.0f, 8.0f, 8.0f, 25.0f,
++    8.0f, 8.0f, 8.0f, 8.0f, 8.0f, 25.0f, 8.0f, 25.0f,
++    8.0f, 43.0f, 8.0f, 8.0f, 8.0f, 25.0f, 8.0f, 25.0f,
++    8.0f, 8.0f, 43.0f, 8.0f, 8.0f, 25.0f, 8.0f, 25.0f,
++    8.0f, 8.0f, 8.0f, 43.0f, 8.0f, 25.0f, 8.0f, 25.0f,
++    25.0f, 43.0f, 25.0f, 43.0f, 8.0f, 25.0f, 8.0f, 25.0f,
++    43.0f, 8.0f, 25.0f, 8.0f, 25.0f, 25.0f, 8.0f, 25.0f,
++    8.0f, 25.0f, 43.0f, 8.0f, 25.0f, 25.0f, 8.0f, 25.0f,
++    8.0f, 8.0f, 8.0f, 8.0f, 43.0f, 25.0f, 8.0f, 25.0f,
++    25.0f, 8.0f, 8.0f, 8.0f, 8.0f, 43.0f, 8.0f, 25.0f,
++    8.0f, 25.0f, 8.0f, 8.0f, 8.0f, 43.0f, 8.0f, 25.0f,
++    8.0f, 8.0f, 25.0f, 8.0f, 8.0f, 43.0f, 8.0f, 25.0f,
++    8.0f, 8.0f, 8.0f, 25.0f, 8.0f, 43.0f, 8.0f, 25.0f,
++    25.0f, 25.0f, 8.0f, 25.0f, 8.0f, 43.0f, 8.0f, 25.0f,
++    8.0f, 8.0f, 8.0f, 8.0f, 25.0f, 43.0f, 8.0f, 25.0f,
++    8.0f, 43.0f, 25.0f, 25.0f, 25.0f, 43.0f, 8.0f, 25.0f,
++    25.0f, 8.0f, 43.0f, 25.0f, 25.0f, 43.0f, 8.0f, 25.0f,
++    43.0f, 8.0f, 8.0f, 43.0f, 25.0f, 43.0f, 8.0f, 25.0f,
++    25.0f, 25.0f, 8.0f, 25.0f, 43.0f, 43.0f, 8.0f, 25.0f,
++    8.0f, 8.0f, 25.0f, 43.0f, 43.0f, 43.0f, 8.0f, 25.0f,
++    8.0f, 8.0f, 8.0f, 8.0f, 8.0f, 8.0f, 25.0f, 25.0f,
++    8.0f, 43.0f, 8.0f, 8.0f, 8.0f, 8.0f, 25.0f, 25.0f,
++    25.0f, 8.0f, 25.0f, 8.0f, 8.0f, 8.0f, 25.0f, 25.0f,
++    25.0f, 43.0f, 25.0f, 8.0f, 8.0f, 8.0f, 25.0f, 25.0f,
++    8.0f, 8.0f, 43.0f, 8.0f, 8.0f, 8.0f, 25.0f, 25.0f,
++    8.0f, 8.0f, 8.0f, 43.0f, 8.0f, 8.0f, 25.0f, 25.0f,
++    8.0f, 43.0f, 8.0f, 43.0f, 8.0f, 8.0f, 25.0f, 25.0f,
++    8.0f, 25.0f, 8.0f, 8.0f, 25.0f, 8.0f, 25.0f, 25.0f,
++    43.0f, 8.0f, 8.0f, 25.0f, 25.0f, 8.0f, 25.0f, 25.0f,
++    8.0f, 25.0f, 43.0f, 43.0f, 25.0f, 8.0f, 25.0f, 25.0f,
++    25.0f, 8.0f, 25.0f, 43.0f, 43.0f, 8.0f, 25.0f, 25.0f,
++    8.0f, 8.0f, 25.0f, 43.0f, 8.0f, 25.0f, 25.0f, 25.0f,
++    43.0f, 8.0f, 25.0f, 43.0f, 8.0f, 25.0f, 25.0f, 25.0f,
++    43.0f, 43.0f, 8.0f, 8.0f, 25.0f, 25.0f, 25.0f, 25.0f,
++    25.0f, 8.0f, 8.0f, 8.0f, 43.0f, 25.0f, 25.0f, 25.0f,
++    8.0f, 25.0f, 25.0f, 25.0f, 43.0f, 25.0f, 25.0f, 25.0f,
++    8.0f, 8.0f, 8.0f, 8.0f, 8.0f, 43.0f, 25.0f, 25.0f,
++    25.0f, 8.0f, 25.0f, 8.0f, 8.0f, 43.0f, 25.0f, 25.0f,
++    25.0f, 43.0f, 25.0f, 8.0f, 8.0f, 43.0f, 25.0f, 25.0f,
++    8.0f, 25.0f, 43.0f, 25.0f, 8.0f, 43.0f, 25.0f, 25.0f,
++    8.0f, 8.0f, 8.0f, 25.0f, 25.0f, 43.0f, 25.0f, 25.0f,
++    8.0f, 43.0f, 8.0f, 8.0f, 43.0f, 43.0f, 25.0f, 25.0f,
++    8.0f, 25.0f, 8.0f, 8.0f, 8.0f, 8.0f, 43.0f, 25.0f,
++    8.0f, 8.0f, 25.0f, 8.0f, 8.0f, 8.0f, 43.0f, 25.0f,
++    8.0f, 8.0f, 8.0f, 25.0f, 8.0f, 8.0f, 43.0f, 25.0f,
++    8.0f, 43.0f, 43.0f, 25.0f, 8.0f, 8.0f, 43.0f, 25.0f,
++    8.0f, 8.0f, 8.0f, 8.0f, 25.0f, 8.0f, 43.0f, 25.0f,
++    25.0f, 25.0f, 25.0f, 25.0f, 25.0f, 8.0f, 43.0f, 25.0f,
++    8.0f, 43.0f, 25.0f, 8.0f, 43.0f, 8.0f, 43.0f, 25.0f,
++    8.0f, 8.0f, 43.0f, 25.0f, 43.0f, 8.0f, 43.0f, 25.0f,
++    8.0f, 8.0f, 8.0f, 8.0f, 8.0f, 25.0f, 43.0f, 25.0f,
++    25.0f, 25.0f, 8.0f, 8.0f, 8.0f, 25.0f, 43.0f, 25.0f,
++    8.0f, 8.0f, 25.0f, 8.0f, 25.0f, 25.0f, 43.0f, 25.0f,
++    43.0f, 8.0f, 25.0f, 8.0f, 25.0f, 25.0f, 43.0f, 25.0f,
++    8.0f, 25.0f, 8.0f, 43.0f, 25.0f, 25.0f, 43.0f, 25.0f,
++    43.0f, 8.0f, 8.0f, 25.0f, 8.0f, 43.0f, 43.0f, 25.0f,
++    8.0f, 8.0f, 8.0f, 8.0f, 8.0f, 8.0f, 8.0f, 43.0f,
++    43.0f, 8.0f, 8.0f, 8.0f, 8.0f, 8.0f, 8.0f, 43.0f,
++    43.0f, 43.0f, 8.0f, 8.0f, 8.0f, 8.0f, 8.0f, 43.0f,
++    25.0f, 8.0f, 8.0f, 25.0f, 8.0f, 8.0f, 8.0f, 43.0f,
++    43.0f, 8.0f, 8.0f, 43.0f, 8.0f, 8.0f, 8.0f, 43.0f,
++    8.0f, 25.0f, 8.0f, 8.0f, 25.0f, 8.0f, 8.0f, 43.0f,
++    8.0f, 43.0f, 25.0f, 8.0f, 25.0f, 8.0f, 8.0f, 43.0f,
++    8.0f, 8.0f, 8.0f, 25.0f, 25.0f, 8.0f, 8.0f, 43.0f,
++    25.0f, 8.0f, 25.0f, 8.0f, 43.0f, 8.0f, 8.0f, 43.0f,
++    25.0f, 8.0f, 8.0f, 8.0f, 8.0f, 25.0f, 8.0f, 43.0f,
++    8.0f, 25.0f, 8.0f, 8.0f, 8.0f, 25.0f, 8.0f, 43.0f,
++    8.0f, 8.0f, 25.0f, 8.0f, 8.0f, 25.0f, 8.0f, 43.0f,
++    25.0f, 25.0f, 25.0f, 8.0f, 8.0f, 25.0f, 8.0f, 43.0f,
++    8.0f, 8.0f, 8.0f, 25.0f, 8.0f, 25.0f, 8.0f, 43.0f,
++    8.0f, 8.0f, 43.0f, 25.0f, 8.0f, 25.0f, 8.0f, 43.0f,
++    8.0f, 8.0f, 8.0f, 8.0f, 25.0f, 25.0f, 8.0f, 43.0f,
++    43.0f, 25.0f, 8.0f, 25.0f, 25.0f, 25.0f, 8.0f, 43.0f,
++    8.0f, 25.0f, 25.0f, 43.0f, 25.0f, 25.0f, 8.0f, 43.0f,
++    25.0f, 43.0f, 8.0f, 8.0f, 43.0f, 25.0f, 8.0f, 43.0f,
++    8.0f, 8.0f, 8.0f, 25.0f, 43.0f, 25.0f, 8.0f, 43.0f,
++    8.0f, 8.0f, 43.0f, 25.0f, 43.0f, 25.0f, 8.0f, 43.0f,
++    43.0f, 8.0f, 8.0f, 8.0f, 8.0f, 43.0f, 8.0f, 43.0f,
++    8.0f, 25.0f, 8.0f, 8.0f, 25.0f, 43.0f, 8.0f, 43.0f,
++    25.0f, 8.0f, 25.0f, 8.0f, 43.0f, 43.0f, 8.0f, 43.0f,
++    8.0f, 25.0f, 8.0f, 8.0f, 8.0f, 8.0f, 25.0f, 43.0f,
++    8.0f, 8.0f, 25.0f, 8.0f, 8.0f, 8.0f, 25.0f, 43.0f,
++    8.0f, 25.0f, 43.0f, 8.0f, 8.0f, 8.0f, 25.0f, 43.0f,
++    8.0f, 8.0f, 8.0f, 25.0f, 8.0f, 8.0f, 25.0f, 43.0f,
++    25.0f, 8.0f, 43.0f, 43.0f, 8.0f, 8.0f, 25.0f, 43.0f,
++    43.0f, 25.0f, 25.0f, 8.0f, 25.0f, 8.0f, 25.0f, 43.0f,
++    8.0f, 8.0f, 8.0f, 43.0f, 25.0f, 8.0f, 25.0f, 43.0f,
++    25.0f, 25.0f, 8.0f, 25.0f, 43.0f, 8.0f, 25.0f, 43.0f,
++    8.0f, 8.0f, 8.0f, 8.0f, 8.0f, 25.0f, 25.0f, 43.0f,
++    43.0f, 8.0f, 43.0f, 8.0f, 8.0f, 25.0f, 25.0f, 43.0f,
++    8.0f, 25.0f, 8.0f, 25.0f, 8.0f, 25.0f, 25.0f, 43.0f,
++    25.0f, 8.0f, 25.0f, 25.0f, 25.0f, 25.0f, 25.0f, 43.0f,
++    25.0f, 8.0f, 8.0f, 43.0f, 8.0f, 43.0f, 25.0f, 43.0f,
++    8.0f, 8.0f, 43.0f, 8.0f, 25.0f, 43.0f, 25.0f, 43.0f,
++    43.0f, 8.0f, 8.0f, 8.0f, 8.0f, 8.0f, 43.0f, 43.0f,
++    8.0f, 8.0f, 25.0f, 25.0f, 8.0f, 8.0f, 43.0f, 43.0f,
++    25.0f, 25.0f, 8.0f, 43.0f, 8.0f, 8.0f, 43.0f, 43.0f,
++    25.0f, 43.0f, 8.0f, 8.0f, 25.0f, 8.0f, 43.0f, 43.0f,
++    8.0f, 8.0f, 8.0f, 8.0f, 43.0f, 8.0f, 43.0f, 43.0f,
++    8.0f, 43.0f, 25.0f, 8.0f, 8.0f, 25.0f, 43.0f, 43.0f,
++    8.0f, 8.0f, 25.0f, 25.0f, 8.0f, 43.0f, 43.0f, 43.0f,
++    8.0f, 25.0f, 8.0f, 8.0f, 25.0f, 43.0f, 43.0f, 43.0f,
++};
++
++constant float iq2v_f16_tab[4096] = {
++    8.0f, -8.0f, 8.0f, -8.0f, 8.0f, -8.0f, 8.0f, -8.0f,
++    8.0f, -8.0f, 8.0f, -8.0f, 8.0f, -8.0f, 8.0f, -8.0f,
++    43.0f, -43.0f, 8.0f, -8.0f, 8.0f, -8.0f, 8.0f, -8.0f,
++    8.0f, -8.0f, 8.0f, -8.0f, 8.0f, -8.0f, 8.0f, -8.0f,
++    25.0f, -25.0f, 25.0f, -25.0f, 8.0f, -8.0f, 8.0f, -8.0f,
++    8.0f, -8.0f, 8.0f, -8.0f, 8.0f, -8.0f, 8.0f, -8.0f,
++    8.0f, -8.0f, 43.0f, -43.0f, 8.0f, -8.0f, 8.0f, -8.0f,
++    8.0f, -8.0f, 8.0f, -8.0f, 8.0f, -8.0f, 8.0f, -8.0f,
++    43.0f, -43.0f, 43.0f, -43.0f, 8.0f, -8.0f, 8.0f, -8.0f,
++    8.0f, -8.0f, 8.0f, -8.0f, 8.0f, -8.0f, 8.0f, -8.0f,
++    25.0f, -25.0f, 8.0f, -8.0f, 25.0f, -25.0f, 8.0f, -8.0f,
++    8.0f, -8.0f, 8.0f, -8.0f, 8.0f, -8.0f, 8.0f, -8.0f,
++    8.0f, -8.0f, 25.0f, -25.0f, 25.0f, -25.0f, 8.0f, -8.0f,
++    8.0f, -8.0f, 8.0f, -8.0f, 8.0f, -8.0f, 8.0f, -8.0f,
++    8.0f, -8.0f, 8.0f, -8.0f, 43.0f, -43.0f, 8.0f, -8.0f,
++    8.0f, -8.0f, 8.0f, -8.0f, 8.0f, -8.0f, 8.0f, -8.0f,
++    43.0f, -43.0f, 8.0f, -8.0f, 43.0f, -43.0f, 8.0f, -8.0f,
++    8.0f, -8.0f, 8.0f, -8.0f, 8.0f, -8.0f, 8.0f, -8.0f,
++    8.0f, -8.0f, 43.0f, -43.0f, 43.0f, -43.0f, 8.0f, -8.0f,
++    8.0f, -8.0f, 8.0f, -8.0f, 8.0f, -8.0f, 8.0f, -8.0f,
++    43.0f, -43.0f, 43.0f, -43.0f, 43.0f, -43.0f, 8.0f, -8.0f,
++    8.0f, -8.0f, 8.0f, -8.0f, 8.0f, -8.0f, 8.0f, -8.0f,
++    25.0f, -25.0f, 8.0f, -8.0f, 8.0f, -8.0f, 25.0f, -25.0f,
++    8.0f, -8.0f, 8.0f, -8.0f, 8.0f, -8.0f, 8.0f, -8.0f,
++    8.0f, -8.0f, 25.0f, -25.0f, 8.0f, -8.0f, 25.0f, -25.0f,
++    8.0f, -8.0f, 8.0f, -8.0f, 8.0f, -8.0f, 8.0f, -8.0f,
++    8.0f, -8.0f, 8.0f, -8.0f, 25.0f, -25.0f, 25.0f, -25.0f,
++    8.0f, -8.0f, 8.0f, -8.0f, 8.0f, -8.0f, 8.0f, -8.0f,
++    8.0f, -8.0f, 43.0f, -43.0f, 25.0f, -25.0f, 25.0f, -25.0f,
++    8.0f, -8.0f, 8.0f, -8.0f, 8.0f, -8.0f, 8.0f, -8.0f,
++    25.0f, -25.0f, 8.0f, -8.0f, 43.0f, -43.0f, 25.0f, -25.0f,
++    8.0f, -8.0f, 8.0f, -8.0f, 8.0f, -8.0f, 8.0f, -8.0f,
++    8.0f, -8.0f, 25.0f, -25.0f, 43.0f, -43.0f, 25.0f, -25.0f,
++    8.0f, -8.0f, 8.0f, -8.0f, 8.0f, -8.0f, 8.0f, -8.0f,
++    8.0f, -8.0f, 8.0f, -8.0f, 8.0f, -8.0f, 43.0f, -43.0f,
++    8.0f, -8.0f, 8.0f, -8.0f, 8.0f, -8.0f, 8.0f, -8.0f,
++    43.0f, -43.0f, 8.0f, -8.0f, 8.0f, -8.0f, 43.0f, -43.0f,
++    8.0f, -8.0f, 8.0f, -8.0f, 8.0f, -8.0f, 8.0f, -8.0f,
++    43.0f, -43.0f, 43.0f, -43.0f, 8.0f, -8.0f, 43.0f, -43.0f,
++    8.0f, -8.0f, 8.0f, -8.0f, 8.0f, -8.0f, 8.0f, -8.0f,
++    43.0f, -43.0f, 8.0f, -8.0f, 43.0f, -43.0f, 43.0f, -43.0f,
++    8.0f, -8.0f, 8.0f, -8.0f, 8.0f, -8.0f, 8.0f, -8.0f,
++    25.0f, -25.0f, 8.0f, -8.0f, 8.0f, -8.0f, 8.0f, -8.0f,
++    25.0f, -25.0f, 8.0f, -8.0f, 8.0f, -8.0f, 8.0f, -8.0f,
++    8.0f, -8.0f, 25.0f, -25.0f, 8.0f, -8.0f, 8.0f, -8.0f,
++    25.0f, -25.0f, 8.0f, -8.0f, 8.0f, -8.0f, 8.0f, -8.0f,
++    8.0f, -8.0f, 8.0f, -8.0f, 25.0f, -25.0f, 8.0f, -8.0f,
++    25.0f, -25.0f, 8.0f, -8.0f, 8.0f, -8.0f, 8.0f, -8.0f,
++    25.0f, -25.0f, 25.0f, -25.0f, 25.0f, -25.0f, 8.0f, -8.0f,
++    25.0f, -25.0f, 8.0f, -8.0f, 8.0f, -8.0f, 8.0f, -8.0f,
++    8.0f, -8.0f, 8.0f, -8.0f, 8.0f, -8.0f, 25.0f, -25.0f,
++    25.0f, -25.0f, 8.0f, -8.0f, 8.0f, -8.0f, 8.0f, -8.0f,
++    8.0f, -8.0f, 25.0f, -25.0f, 8.0f, -8.0f, 43.0f, -43.0f,
++    25.0f, -25.0f, 8.0f, -8.0f, 8.0f, -8.0f, 8.0f, -8.0f,
++    8.0f, -8.0f, 43.0f, -43.0f, 25.0f, -25.0f, 43.0f, -43.0f,
++    25.0f, -25.0f, 8.0f, -8.0f, 8.0f, -8.0f, 8.0f, -8.0f,
++    8.0f, -8.0f, 8.0f, -8.0f, 8.0f, -8.0f, 8.0f, -8.0f,
++    43.0f, -43.0f, 8.0f, -8.0f, 8.0f, -8.0f, 8.0f, -8.0f,
++    43.0f, -43.0f, 8.0f, -8.0f, 8.0f, -8.0f, 8.0f, -8.0f,
++    43.0f, -43.0f, 8.0f, -8.0f, 8.0f, -8.0f, 8.0f, -8.0f,
++    43.0f, -43.0f, 8.0f, -8.0f, 43.0f, -43.0f, 8.0f, -8.0f,
++    43.0f, -43.0f, 8.0f, -8.0f, 8.0f, -8.0f, 8.0f, -8.0f,
++    43.0f, -43.0f, 8.0f, -8.0f, 8.0f, -8.0f, 43.0f, -43.0f,
++    43.0f, -43.0f, 8.0f, -8.0f, 8.0f, -8.0f, 8.0f, -8.0f,
++    25.0f, -25.0f, 8.0f, -8.0f, 8.0f, -8.0f, 8.0f, -8.0f,
++    8.0f, -8.0f, 25.0f, -25.0f, 8.0f, -8.0f, 8.0f, -8.0f,
++    8.0f, -8.0f, 25.0f, -25.0f, 8.0f, -8.0f, 8.0f, -8.0f,
++    8.0f, -8.0f, 25.0f, -25.0f, 8.0f, -8.0f, 8.0f, -8.0f,
++    8.0f, -8.0f, 8.0f, -8.0f, 25.0f, -25.0f, 8.0f, -8.0f,
++    8.0f, -8.0f, 25.0f, -25.0f, 8.0f, -8.0f, 8.0f, -8.0f,
++    25.0f, -25.0f, 8.0f, -8.0f, 43.0f, -43.0f, 8.0f, -8.0f,
++    8.0f, -8.0f, 25.0f, -25.0f, 8.0f, -8.0f, 8.0f, -8.0f,
++    8.0f, -8.0f, 25.0f, -25.0f, 43.0f, -43.0f, 8.0f, -8.0f,
++    8.0f, -8.0f, 25.0f, -25.0f, 8.0f, -8.0f, 8.0f, -8.0f,
++    8.0f, -8.0f, 8.0f, -8.0f, 8.0f, -8.0f, 25.0f, -25.0f,
++    8.0f, -8.0f, 25.0f, -25.0f, 8.0f, -8.0f, 8.0f, -8.0f,
++    43.0f, -43.0f, 8.0f, -8.0f, 8.0f, -8.0f, 25.0f, -25.0f,
++    8.0f, -8.0f, 25.0f, -25.0f, 8.0f, -8.0f, 8.0f, -8.0f,
++    8.0f, -8.0f, 43.0f, -43.0f, 8.0f, -8.0f, 25.0f, -25.0f,
++    8.0f, -8.0f, 25.0f, -25.0f, 8.0f, -8.0f, 8.0f, -8.0f,
++    8.0f, -8.0f, 8.0f, -8.0f, 43.0f, -43.0f, 25.0f, -25.0f,
++    8.0f, -8.0f, 25.0f, -25.0f, 8.0f, -8.0f, 8.0f, -8.0f,
++    25.0f, -25.0f, 8.0f, -8.0f, 8.0f, -8.0f, 43.0f, -43.0f,
++    8.0f, -8.0f, 25.0f, -25.0f, 8.0f, -8.0f, 8.0f, -8.0f,
++    8.0f, -8.0f, 25.0f, -25.0f, 8.0f, -8.0f, 43.0f, -43.0f,
++    8.0f, -8.0f, 25.0f, -25.0f, 8.0f, -8.0f, 8.0f, -8.0f,
++    8.0f, -8.0f, 8.0f, -8.0f, 25.0f, -25.0f, 43.0f, -43.0f,
++    8.0f, -8.0f, 25.0f, -25.0f, 8.0f, -8.0f, 8.0f, -8.0f,
++    8.0f, -8.0f, 25.0f, -25.0f, 43.0f, -43.0f, 43.0f, -43.0f,
++    8.0f, -8.0f, 25.0f, -25.0f, 8.0f, -8.0f, 8.0f, -8.0f,
++    8.0f, -8.0f, 8.0f, -8.0f, 8.0f, -8.0f, 8.0f, -8.0f,
++    25.0f, -25.0f, 25.0f, -25.0f, 8.0f, -8.0f, 8.0f, -8.0f,
++    43.0f, -43.0f, 8.0f, -8.0f, 8.0f, -8.0f, 8.0f, -8.0f,
++    25.0f, -25.0f, 25.0f, -25.0f, 8.0f, -8.0f, 8.0f, -8.0f,
++    8.0f, -8.0f, 43.0f, -43.0f, 8.0f, -8.0f, 8.0f, -8.0f,
++    25.0f, -25.0f, 25.0f, -25.0f, 8.0f, -8.0f, 8.0f, -8.0f,
++    8.0f, -8.0f, 8.0f, -8.0f, 43.0f, -43.0f, 8.0f, -8.0f,
++    25.0f, -25.0f, 25.0f, -25.0f, 8.0f, -8.0f, 8.0f, -8.0f,
++    43.0f, -43.0f, 25.0f, -25.0f, 8.0f, -8.0f, 25.0f, -25.0f,
++    25.0f, -25.0f, 25.0f, -25.0f, 8.0f, -8.0f, 8.0f, -8.0f,
++    25.0f, -25.0f, 43.0f, -43.0f, 43.0f, -43.0f, 25.0f, -25.0f,
++    25.0f, -25.0f, 25.0f, -25.0f, 8.0f, -8.0f, 8.0f, -8.0f,
++    8.0f, -8.0f, 8.0f, -8.0f, 8.0f, -8.0f, 43.0f, -43.0f,
++    25.0f, -25.0f, 25.0f, -25.0f, 8.0f, -8.0f, 8.0f, -8.0f,
++    25.0f, -25.0f, 8.0f, -8.0f, 25.0f, -25.0f, 43.0f, -43.0f,
++    25.0f, -25.0f, 25.0f, -25.0f, 8.0f, -8.0f, 8.0f, -8.0f,
++    25.0f, -25.0f, 43.0f, -43.0f, 8.0f, -8.0f, 8.0f, -8.0f,
++    43.0f, -43.0f, 25.0f, -25.0f, 8.0f, -8.0f, 8.0f, -8.0f,
++    8.0f, -8.0f, 8.0f, -8.0f, 25.0f, -25.0f, 8.0f, -8.0f,
++    43.0f, -43.0f, 25.0f, -25.0f, 8.0f, -8.0f, 8.0f, -8.0f,
++    8.0f, -8.0f, 8.0f, -8.0f, 8.0f, -8.0f, 25.0f, -25.0f,
++    43.0f, -43.0f, 25.0f, -25.0f, 8.0f, -8.0f, 8.0f, -8.0f,
++    8.0f, -8.0f, 25.0f, -25.0f, 8.0f, -8.0f, 43.0f, -43.0f,
++    43.0f, -43.0f, 25.0f, -25.0f, 8.0f, -8.0f, 8.0f, -8.0f,
++    8.0f, -8.0f, 25.0f, -25.0f, 43.0f, -43.0f, 43.0f, -43.0f,
++    43.0f, -43.0f, 25.0f, -25.0f, 8.0f, -8.0f, 8.0f, -8.0f,
++    8.0f, -8.0f, 8.0f, -8.0f, 8.0f, -8.0f, 8.0f, -8.0f,
++    8.0f, -8.0f, 43.0f, -43.0f, 8.0f, -8.0f, 8.0f, -8.0f,
++    25.0f, -25.0f, 25.0f, -25.0f, 8.0f, -8.0f, 8.0f, -8.0f,
++    8.0f, -8.0f, 43.0f, -43.0f, 8.0f, -8.0f, 8.0f, -8.0f,
++    8.0f, -8.0f, 43.0f, -43.0f, 8.0f, -8.0f, 8.0f, -8.0f,
++    8.0f, -8.0f, 43.0f, -43.0f, 8.0f, -8.0f, 8.0f, -8.0f,
++    8.0f, -8.0f, 25.0f, -25.0f, 25.0f, -25.0f, 8.0f, -8.0f,
++    8.0f, -8.0f, 43.0f, -43.0f, 8.0f, -8.0f, 8.0f, -8.0f,
++    8.0f, -8.0f, 43.0f, -43.0f, 43.0f, -43.0f, 8.0f, -8.0f,
++    8.0f, -8.0f, 43.0f, -43.0f, 8.0f, -8.0f, 8.0f, -8.0f,
++    25.0f, -25.0f, 8.0f, -8.0f, 8.0f, -8.0f, 25.0f, -25.0f,
++    8.0f, -8.0f, 43.0f, -43.0f, 8.0f, -8.0f, 8.0f, -8.0f,
++    8.0f, -8.0f, 25.0f, -25.0f, 8.0f, -8.0f, 25.0f, -25.0f,
++    8.0f, -8.0f, 43.0f, -43.0f, 8.0f, -8.0f, 8.0f, -8.0f,
++    8.0f, -8.0f, 8.0f, -8.0f, 25.0f, -25.0f, 25.0f, -25.0f,
++    8.0f, -8.0f, 43.0f, -43.0f, 8.0f, -8.0f, 8.0f, -8.0f,
++    43.0f, -43.0f, 8.0f, -8.0f, 25.0f, -25.0f, 25.0f, -25.0f,
++    8.0f, -8.0f, 43.0f, -43.0f, 8.0f, -8.0f, 8.0f, -8.0f,
++    8.0f, -8.0f, 43.0f, -43.0f, 8.0f, -8.0f, 43.0f, -43.0f,
++    8.0f, -8.0f, 43.0f, -43.0f, 8.0f, -8.0f, 8.0f, -8.0f,
++    8.0f, -8.0f, 25.0f, -25.0f, 8.0f, -8.0f, 8.0f, -8.0f,
++    25.0f, -25.0f, 43.0f, -43.0f, 8.0f, -8.0f, 8.0f, -8.0f,
++    8.0f, -8.0f, 8.0f, -8.0f, 8.0f, -8.0f, 25.0f, -25.0f,
++    25.0f, -25.0f, 43.0f, -43.0f, 8.0f, -8.0f, 8.0f, -8.0f,
++    43.0f, -43.0f, 8.0f, -8.0f, 8.0f, -8.0f, 8.0f, -8.0f,
++    43.0f, -43.0f, 43.0f, -43.0f, 8.0f, -8.0f, 8.0f, -8.0f,
++    8.0f, -8.0f, 25.0f, -25.0f, 25.0f, -25.0f, 8.0f, -8.0f,
++    43.0f, -43.0f, 43.0f, -43.0f, 8.0f, -8.0f, 8.0f, -8.0f,
++    25.0f, -25.0f, 8.0f, -8.0f, 8.0f, -8.0f, 8.0f, -8.0f,
++    8.0f, -8.0f, 8.0f, -8.0f, 25.0f, -25.0f, 8.0f, -8.0f,
++    8.0f, -8.0f, 25.0f, -25.0f, 8.0f, -8.0f, 8.0f, -8.0f,
++    8.0f, -8.0f, 8.0f, -8.0f, 25.0f, -25.0f, 8.0f, -8.0f,
++    8.0f, -8.0f, 8.0f, -8.0f, 25.0f, -25.0f, 8.0f, -8.0f,
++    8.0f, -8.0f, 8.0f, -8.0f, 25.0f, -25.0f, 8.0f, -8.0f,
++    25.0f, -25.0f, 8.0f, -8.0f, 43.0f, -43.0f, 8.0f, -8.0f,
++    8.0f, -8.0f, 8.0f, -8.0f, 25.0f, -25.0f, 8.0f, -8.0f,
++    8.0f, -8.0f, 8.0f, -8.0f, 8.0f, -8.0f, 25.0f, -25.0f,
++    8.0f, -8.0f, 8.0f, -8.0f, 25.0f, -25.0f, 8.0f, -8.0f,
++    8.0f, -8.0f, 8.0f, -8.0f, 43.0f, -43.0f, 25.0f, -25.0f,
++    8.0f, -8.0f, 8.0f, -8.0f, 25.0f, -25.0f, 8.0f, -8.0f,
++    8.0f, -8.0f, 25.0f, -25.0f, 8.0f, -8.0f, 43.0f, -43.0f,
++    8.0f, -8.0f, 8.0f, -8.0f, 25.0f, -25.0f, 8.0f, -8.0f,
++    8.0f, -8.0f, 8.0f, -8.0f, 25.0f, -25.0f, 43.0f, -43.0f,
++    8.0f, -8.0f, 8.0f, -8.0f, 25.0f, -25.0f, 8.0f, -8.0f,
++    25.0f, -25.0f, 25.0f, -25.0f, 25.0f, -25.0f, 43.0f, -43.0f,
++    8.0f, -8.0f, 8.0f, -8.0f, 25.0f, -25.0f, 8.0f, -8.0f,
++    8.0f, -8.0f, 8.0f, -8.0f, 8.0f, -8.0f, 8.0f, -8.0f,
++    25.0f, -25.0f, 8.0f, -8.0f, 25.0f, -25.0f, 8.0f, -8.0f,
++    8.0f, -8.0f, 43.0f, -43.0f, 8.0f, -8.0f, 8.0f, -8.0f,
++    25.0f, -25.0f, 8.0f, -8.0f, 25.0f, -25.0f, 8.0f, -8.0f,
++    8.0f, -8.0f, 8.0f, -8.0f, 43.0f, -43.0f, 8.0f, -8.0f,
++    25.0f, -25.0f, 8.0f, -8.0f, 25.0f, -25.0f, 8.0f, -8.0f,
++    8.0f, -8.0f, 8.0f, -8.0f, 25.0f, -25.0f, 25.0f, -25.0f,
++    25.0f, -25.0f, 8.0f, -8.0f, 25.0f, -25.0f, 8.0f, -8.0f,
++    43.0f, -43.0f, 43.0f, -43.0f, 25.0f, -25.0f, 25.0f, -25.0f,
++    25.0f, -25.0f, 8.0f, -8.0f, 25.0f, -25.0f, 8.0f, -8.0f,
++    8.0f, -8.0f, 8.0f, -8.0f, 8.0f, -8.0f, 43.0f, -43.0f,
++    25.0f, -25.0f, 8.0f, -8.0f, 25.0f, -25.0f, 8.0f, -8.0f,
++    8.0f, -8.0f, 25.0f, -25.0f, 43.0f, -43.0f, 8.0f, -8.0f,
++    43.0f, -43.0f, 8.0f, -8.0f, 25.0f, -25.0f, 8.0f, -8.0f,
++    25.0f, -25.0f, 25.0f, -25.0f, 8.0f, -8.0f, 25.0f, -25.0f,
++    43.0f, -43.0f, 8.0f, -8.0f, 25.0f, -25.0f, 8.0f, -8.0f,
++    8.0f, -8.0f, 8.0f, -8.0f, 8.0f, -8.0f, 8.0f, -8.0f,
++    8.0f, -8.0f, 25.0f, -25.0f, 25.0f, -25.0f, 8.0f, -8.0f,
++    8.0f, -8.0f, 43.0f, -43.0f, 8.0f, -8.0f, 8.0f, -8.0f,
++    8.0f, -8.0f, 25.0f, -25.0f, 25.0f, -25.0f, 8.0f, -8.0f,
++    8.0f, -8.0f, 8.0f, -8.0f, 43.0f, -43.0f, 8.0f, -8.0f,
++    8.0f, -8.0f, 25.0f, -25.0f, 25.0f, -25.0f, 8.0f, -8.0f,
++    25.0f, -25.0f, 25.0f, -25.0f, 43.0f, -43.0f, 8.0f, -8.0f,
++    8.0f, -8.0f, 25.0f, -25.0f, 25.0f, -25.0f, 8.0f, -8.0f,
++    25.0f, -25.0f, 43.0f, -43.0f, 8.0f, -8.0f, 25.0f, -25.0f,
++    8.0f, -8.0f, 25.0f, -25.0f, 25.0f, -25.0f, 8.0f, -8.0f,
++    8.0f, -8.0f, 8.0f, -8.0f, 8.0f, -8.0f, 43.0f, -43.0f,
++    8.0f, -8.0f, 25.0f, -25.0f, 25.0f, -25.0f, 8.0f, -8.0f,
++    8.0f, -8.0f, 43.0f, -43.0f, 25.0f, -25.0f, 8.0f, -8.0f,
++    25.0f, -25.0f, 25.0f, -25.0f, 25.0f, -25.0f, 8.0f, -8.0f,
++    43.0f, -43.0f, 8.0f, -8.0f, 43.0f, -43.0f, 25.0f, -25.0f,
++    25.0f, -25.0f, 25.0f, -25.0f, 25.0f, -25.0f, 8.0f, -8.0f,
++    8.0f, -8.0f, 8.0f, -8.0f, 8.0f, -8.0f, 8.0f, -8.0f,
++    43.0f, -43.0f, 25.0f, -25.0f, 25.0f, -25.0f, 8.0f, -8.0f,
++    43.0f, -43.0f, 25.0f, -25.0f, 25.0f, -25.0f, 8.0f, -8.0f,
++    43.0f, -43.0f, 25.0f, -25.0f, 25.0f, -25.0f, 8.0f, -8.0f,
++    25.0f, -25.0f, 8.0f, -8.0f, 8.0f, -8.0f, 8.0f, -8.0f,
++    8.0f, -8.0f, 43.0f, -43.0f, 25.0f, -25.0f, 8.0f, -8.0f,
++    8.0f, -8.0f, 25.0f, -25.0f, 8.0f, -8.0f, 8.0f, -8.0f,
++    8.0f, -8.0f, 43.0f, -43.0f, 25.0f, -25.0f, 8.0f, -8.0f,
++    8.0f, -8.0f, 8.0f, -8.0f, 25.0f, -25.0f, 8.0f, -8.0f,
++    8.0f, -8.0f, 43.0f, -43.0f, 25.0f, -25.0f, 8.0f, -8.0f,
++    8.0f, -8.0f, 8.0f, -8.0f, 8.0f, -8.0f, 25.0f, -25.0f,
++    8.0f, -8.0f, 43.0f, -43.0f, 25.0f, -25.0f, 8.0f, -8.0f,
++    25.0f, -25.0f, 8.0f, -8.0f, 8.0f, -8.0f, 43.0f, -43.0f,
++    8.0f, -8.0f, 43.0f, -43.0f, 25.0f, -25.0f, 8.0f, -8.0f,
++    8.0f, -8.0f, 8.0f, -8.0f, 8.0f, -8.0f, 8.0f, -8.0f,
++    25.0f, -25.0f, 43.0f, -43.0f, 25.0f, -25.0f, 8.0f, -8.0f,
++    25.0f, -25.0f, 25.0f, -25.0f, 8.0f, -8.0f, 8.0f, -8.0f,
++    25.0f, -25.0f, 43.0f, -43.0f, 25.0f, -25.0f, 8.0f, -8.0f,
++    8.0f, -8.0f, 8.0f, -8.0f, 43.0f, -43.0f, 43.0f, -43.0f,
++    25.0f, -25.0f, 43.0f, -43.0f, 25.0f, -25.0f, 8.0f, -8.0f,
++    25.0f, -25.0f, 8.0f, -8.0f, 25.0f, -25.0f, 25.0f, -25.0f,
++    43.0f, -43.0f, 43.0f, -43.0f, 25.0f, -25.0f, 8.0f, -8.0f,
++    8.0f, -8.0f, 8.0f, -8.0f, 8.0f, -8.0f, 8.0f, -8.0f,
++    8.0f, -8.0f, 8.0f, -8.0f, 43.0f, -43.0f, 8.0f, -8.0f,
++    43.0f, -43.0f, 8.0f, -8.0f, 8.0f, -8.0f, 8.0f, -8.0f,
++    8.0f, -8.0f, 8.0f, -8.0f, 43.0f, -43.0f, 8.0f, -8.0f,
++    43.0f, -43.0f, 43.0f, -43.0f, 8.0f, -8.0f, 8.0f, -8.0f,
++    8.0f, -8.0f, 8.0f, -8.0f, 43.0f, -43.0f, 8.0f, -8.0f,
++    8.0f, -8.0f, 25.0f, -25.0f, 8.0f, -8.0f, 25.0f, -25.0f,
++    8.0f, -8.0f, 8.0f, -8.0f, 43.0f, -43.0f, 8.0f, -8.0f,
++    25.0f, -25.0f, 8.0f, -8.0f, 43.0f, -43.0f, 25.0f, -25.0f,
++    8.0f, -8.0f, 8.0f, -8.0f, 43.0f, -43.0f, 8.0f, -8.0f,
++    8.0f, -8.0f, 8.0f, -8.0f, 8.0f, -8.0f, 43.0f, -43.0f,
++    8.0f, -8.0f, 8.0f, -8.0f, 43.0f, -43.0f, 8.0f, -8.0f,
++    43.0f, -43.0f, 8.0f, -8.0f, 8.0f, -8.0f, 43.0f, -43.0f,
++    8.0f, -8.0f, 8.0f, -8.0f, 43.0f, -43.0f, 8.0f, -8.0f,
++    25.0f, -25.0f, 43.0f, -43.0f, 43.0f, -43.0f, 8.0f, -8.0f,
++    25.0f, -25.0f, 8.0f, -8.0f, 43.0f, -43.0f, 8.0f, -8.0f,
++    8.0f, -8.0f, 43.0f, -43.0f, 8.0f, -8.0f, 25.0f, -25.0f,
++    25.0f, -25.0f, 8.0f, -8.0f, 43.0f, -43.0f, 8.0f, -8.0f,
++    8.0f, -8.0f, 8.0f, -8.0f, 8.0f, -8.0f, 8.0f, -8.0f,
++    43.0f, -43.0f, 8.0f, -8.0f, 43.0f, -43.0f, 8.0f, -8.0f,
++    43.0f, -43.0f, 8.0f, -8.0f, 8.0f, -8.0f, 8.0f, -8.0f,
++    43.0f, -43.0f, 8.0f, -8.0f, 43.0f, -43.0f, 8.0f, -8.0f,
++    25.0f, -25.0f, 8.0f, -8.0f, 8.0f, -8.0f, 8.0f, -8.0f,
++    8.0f, -8.0f, 25.0f, -25.0f, 43.0f, -43.0f, 8.0f, -8.0f,
++    8.0f, -8.0f, 25.0f, -25.0f, 8.0f, -8.0f, 8.0f, -8.0f,
++    8.0f, -8.0f, 25.0f, -25.0f, 43.0f, -43.0f, 8.0f, -8.0f,
++    8.0f, -8.0f, 8.0f, -8.0f, 25.0f, -25.0f, 8.0f, -8.0f,
++    8.0f, -8.0f, 25.0f, -25.0f, 43.0f, -43.0f, 8.0f, -8.0f,
++    8.0f, -8.0f, 8.0f, -8.0f, 8.0f, -8.0f, 25.0f, -25.0f,
++    8.0f, -8.0f, 25.0f, -25.0f, 43.0f, -43.0f, 8.0f, -8.0f,
++    43.0f, -43.0f, 25.0f, -25.0f, 25.0f, -25.0f, 25.0f, -25.0f,
++    8.0f, -8.0f, 25.0f, -25.0f, 43.0f, -43.0f, 8.0f, -8.0f,
++    8.0f, -8.0f, 8.0f, -8.0f, 8.0f, -8.0f, 8.0f, -8.0f,
++    25.0f, -25.0f, 25.0f, -25.0f, 43.0f, -43.0f, 8.0f, -8.0f,
++    25.0f, -25.0f, 8.0f, -8.0f, 8.0f, -8.0f, 25.0f, -25.0f,
++    25.0f, -25.0f, 25.0f, -25.0f, 43.0f, -43.0f, 8.0f, -8.0f,
++    8.0f, -8.0f, 25.0f, -25.0f, 43.0f, -43.0f, 25.0f, -25.0f,
++    25.0f, -25.0f, 25.0f, -25.0f, 43.0f, -43.0f, 8.0f, -8.0f,
++    8.0f, -8.0f, 8.0f, -8.0f, 25.0f, -25.0f, 43.0f, -43.0f,
++    43.0f, -43.0f, 25.0f, -25.0f, 43.0f, -43.0f, 8.0f, -8.0f,
++    8.0f, -8.0f, 43.0f, -43.0f, 8.0f, -8.0f, 8.0f, -8.0f,
++    8.0f, -8.0f, 43.0f, -43.0f, 43.0f, -43.0f, 8.0f, -8.0f,
++    8.0f, -8.0f, 8.0f, -8.0f, 43.0f, -43.0f, 8.0f, -8.0f,
++    8.0f, -8.0f, 43.0f, -43.0f, 43.0f, -43.0f, 8.0f, -8.0f,
++    8.0f, -8.0f, 25.0f, -25.0f, 25.0f, -25.0f, 43.0f, -43.0f,
++    8.0f, -8.0f, 43.0f, -43.0f, 43.0f, -43.0f, 8.0f, -8.0f,
++    8.0f, -8.0f, 25.0f, -25.0f, 8.0f, -8.0f, 25.0f, -25.0f,
++    43.0f, -43.0f, 43.0f, -43.0f, 43.0f, -43.0f, 8.0f, -8.0f,
++    25.0f, -25.0f, 8.0f, -8.0f, 8.0f, -8.0f, 8.0f, -8.0f,
++    8.0f, -8.0f, 8.0f, -8.0f, 8.0f, -8.0f, 25.0f, -25.0f,
++    8.0f, -8.0f, 25.0f, -25.0f, 8.0f, -8.0f, 8.0f, -8.0f,
++    8.0f, -8.0f, 8.0f, -8.0f, 8.0f, -8.0f, 25.0f, -25.0f,
++    8.0f, -8.0f, 8.0f, -8.0f, 25.0f, -25.0f, 8.0f, -8.0f,
++    8.0f, -8.0f, 8.0f, -8.0f, 8.0f, -8.0f, 25.0f, -25.0f,
++    8.0f, -8.0f, 43.0f, -43.0f, 25.0f, -25.0f, 8.0f, -8.0f,
++    8.0f, -8.0f, 8.0f, -8.0f, 8.0f, -8.0f, 25.0f, -25.0f,
++    25.0f, -25.0f, 8.0f, -8.0f, 43.0f, -43.0f, 8.0f, -8.0f,
++    8.0f, -8.0f, 8.0f, -8.0f, 8.0f, -8.0f, 25.0f, -25.0f,
++    8.0f, -8.0f, 25.0f, -25.0f, 43.0f, -43.0f, 8.0f, -8.0f,
++    8.0f, -8.0f, 8.0f, -8.0f, 8.0f, -8.0f, 25.0f, -25.0f,
++    8.0f, -8.0f, 8.0f, -8.0f, 8.0f, -8.0f, 25.0f, -25.0f,
++    8.0f, -8.0f, 8.0f, -8.0f, 8.0f, -8.0f, 25.0f, -25.0f,
++    8.0f, -8.0f, 43.0f, -43.0f, 8.0f, -8.0f, 25.0f, -25.0f,
++    8.0f, -8.0f, 8.0f, -8.0f, 8.0f, -8.0f, 25.0f, -25.0f,
++    43.0f, -43.0f, 25.0f, -25.0f, 25.0f, -25.0f, 25.0f, -25.0f,
++    8.0f, -8.0f, 8.0f, -8.0f, 8.0f, -8.0f, 25.0f, -25.0f,
++    8.0f, -8.0f, 8.0f, -8.0f, 43.0f, -43.0f, 25.0f, -25.0f,
++    8.0f, -8.0f, 8.0f, -8.0f, 8.0f, -8.0f, 25.0f, -25.0f,
++    25.0f, -25.0f, 8.0f, -8.0f, 8.0f, -8.0f, 43.0f, -43.0f,
++    8.0f, -8.0f, 8.0f, -8.0f, 8.0f, -8.0f, 25.0f, -25.0f,
++    8.0f, -8.0f, 25.0f, -25.0f, 8.0f, -8.0f, 43.0f, -43.0f,
++    8.0f, -8.0f, 8.0f, -8.0f, 8.0f, -8.0f, 25.0f, -25.0f,
++    8.0f, -8.0f, 8.0f, -8.0f, 25.0f, -25.0f, 43.0f, -43.0f,
++    8.0f, -8.0f, 8.0f, -8.0f, 8.0f, -8.0f, 25.0f, -25.0f,
++    8.0f, -8.0f, 8.0f, -8.0f, 8.0f, -8.0f, 8.0f, -8.0f,
++    25.0f, -25.0f, 8.0f, -8.0f, 8.0f, -8.0f, 25.0f, -25.0f,
++    8.0f, -8.0f, 8.0f, -8.0f, 43.0f, -43.0f, 8.0f, -8.0f,
++    25.0f, -25.0f, 8.0f, -8.0f, 8.0f, -8.0f, 25.0f, -25.0f,
++    25.0f, -25.0f, 8.0f, -8.0f, 43.0f, -43.0f, 25.0f, -25.0f,
++    25.0f, -25.0f, 8.0f, -8.0f, 8.0f, -8.0f, 25.0f, -25.0f,
++    8.0f, -8.0f, 8.0f, -8.0f, 8.0f, -8.0f, 43.0f, -43.0f,
++    25.0f, -25.0f, 8.0f, -8.0f, 8.0f, -8.0f, 25.0f, -25.0f,
++    25.0f, -25.0f, 25.0f, -25.0f, 8.0f, -8.0f, 43.0f, -43.0f,
++    25.0f, -25.0f, 8.0f, -8.0f, 8.0f, -8.0f, 25.0f, -25.0f,
++    25.0f, -25.0f, 8.0f, -8.0f, 8.0f, -8.0f, 8.0f, -8.0f,
++    43.0f, -43.0f, 8.0f, -8.0f, 8.0f, -8.0f, 25.0f, -25.0f,
++    8.0f, -8.0f, 8.0f, -8.0f, 25.0f, -25.0f, 8.0f, -8.0f,
++    43.0f, -43.0f, 8.0f, -8.0f, 8.0f, -8.0f, 25.0f, -25.0f,
++    8.0f, -8.0f, 43.0f, -43.0f, 8.0f, -8.0f, 25.0f, -25.0f,
++    43.0f, -43.0f, 8.0f, -8.0f, 8.0f, -8.0f, 25.0f, -25.0f,
++    43.0f, -43.0f, 25.0f, -25.0f, 25.0f, -25.0f, 25.0f, -25.0f,
++    43.0f, -43.0f, 8.0f, -8.0f, 8.0f, -8.0f, 25.0f, -25.0f,
++    8.0f, -8.0f, 43.0f, -43.0f, 43.0f, -43.0f, 25.0f, -25.0f,
++    43.0f, -43.0f, 8.0f, -8.0f, 8.0f, -8.0f, 25.0f, -25.0f,
++    8.0f, -8.0f, 8.0f, -8.0f, 8.0f, -8.0f, 8.0f, -8.0f,
++    8.0f, -8.0f, 25.0f, -25.0f, 8.0f, -8.0f, 25.0f, -25.0f,
++    8.0f, -8.0f, 43.0f, -43.0f, 8.0f, -8.0f, 8.0f, -8.0f,
++    8.0f, -8.0f, 25.0f, -25.0f, 8.0f, -8.0f, 25.0f, -25.0f,
++    8.0f, -8.0f, 8.0f, -8.0f, 43.0f, -43.0f, 8.0f, -8.0f,
++    8.0f, -8.0f, 25.0f, -25.0f, 8.0f, -8.0f, 25.0f, -25.0f,
++    8.0f, -8.0f, 8.0f, -8.0f, 8.0f, -8.0f, 43.0f, -43.0f,
++    8.0f, -8.0f, 25.0f, -25.0f, 8.0f, -8.0f, 25.0f, -25.0f,
++    25.0f, -25.0f, 43.0f, -43.0f, 25.0f, -25.0f, 43.0f, -43.0f,
++    8.0f, -8.0f, 25.0f, -25.0f, 8.0f, -8.0f, 25.0f, -25.0f,
++    43.0f, -43.0f, 8.0f, -8.0f, 25.0f, -25.0f, 8.0f, -8.0f,
++    25.0f, -25.0f, 25.0f, -25.0f, 8.0f, -8.0f, 25.0f, -25.0f,
++    8.0f, -8.0f, 25.0f, -25.0f, 43.0f, -43.0f, 8.0f, -8.0f,
++    25.0f, -25.0f, 25.0f, -25.0f, 8.0f, -8.0f, 25.0f, -25.0f,
++    8.0f, -8.0f, 8.0f, -8.0f, 8.0f, -8.0f, 8.0f, -8.0f,
++    43.0f, -43.0f, 25.0f, -25.0f, 8.0f, -8.0f, 25.0f, -25.0f,
++    25.0f, -25.0f, 8.0f, -8.0f, 8.0f, -8.0f, 8.0f, -8.0f,
++    8.0f, -8.0f, 43.0f, -43.0f, 8.0f, -8.0f, 25.0f, -25.0f,
++    8.0f, -8.0f, 25.0f, -25.0f, 8.0f, -8.0f, 8.0f, -8.0f,
++    8.0f, -8.0f, 43.0f, -43.0f, 8.0f, -8.0f, 25.0f, -25.0f,
++    8.0f, -8.0f, 8.0f, -8.0f, 25.0f, -25.0f, 8.0f, -8.0f,
++    8.0f, -8.0f, 43.0f, -43.0f, 8.0f, -8.0f, 25.0f, -25.0f,
++    8.0f, -8.0f, 8.0f, -8.0f, 8.0f, -8.0f, 25.0f, -25.0f,
++    8.0f, -8.0f, 43.0f, -43.0f, 8.0f, -8.0f, 25.0f, -25.0f,
++    25.0f, -25.0f, 25.0f, -25.0f, 8.0f, -8.0f, 25.0f, -25.0f,
++    8.0f, -8.0f, 43.0f, -43.0f, 8.0f, -8.0f, 25.0f, -25.0f,
++    8.0f, -8.0f, 8.0f, -8.0f, 8.0f, -8.0f, 8.0f, -8.0f,
++    25.0f, -25.0f, 43.0f, -43.0f, 8.0f, -8.0f, 25.0f, -25.0f,
++    8.0f, -8.0f, 43.0f, -43.0f, 25.0f, -25.0f, 25.0f, -25.0f,
++    25.0f, -25.0f, 43.0f, -43.0f, 8.0f, -8.0f, 25.0f, -25.0f,
++    25.0f, -25.0f, 8.0f, -8.0f, 43.0f, -43.0f, 25.0f, -25.0f,
++    25.0f, -25.0f, 43.0f, -43.0f, 8.0f, -8.0f, 25.0f, -25.0f,
++    43.0f, -43.0f, 8.0f, -8.0f, 8.0f, -8.0f, 43.0f, -43.0f,
++    25.0f, -25.0f, 43.0f, -43.0f, 8.0f, -8.0f, 25.0f, -25.0f,
++    25.0f, -25.0f, 25.0f, -25.0f, 8.0f, -8.0f, 25.0f, -25.0f,
++    43.0f, -43.0f, 43.0f, -43.0f, 8.0f, -8.0f, 25.0f, -25.0f,
++    8.0f, -8.0f, 8.0f, -8.0f, 25.0f, -25.0f, 43.0f, -43.0f,
++    43.0f, -43.0f, 43.0f, -43.0f, 8.0f, -8.0f, 25.0f, -25.0f,
++    8.0f, -8.0f, 8.0f, -8.0f, 8.0f, -8.0f, 8.0f, -8.0f,
++    8.0f, -8.0f, 8.0f, -8.0f, 25.0f, -25.0f, 25.0f, -25.0f,
++    8.0f, -8.0f, 43.0f, -43.0f, 8.0f, -8.0f, 8.0f, -8.0f,
++    8.0f, -8.0f, 8.0f, -8.0f, 25.0f, -25.0f, 25.0f, -25.0f,
++    25.0f, -25.0f, 8.0f, -8.0f, 25.0f, -25.0f, 8.0f, -8.0f,
++    8.0f, -8.0f, 8.0f, -8.0f, 25.0f, -25.0f, 25.0f, -25.0f,
++    25.0f, -25.0f, 43.0f, -43.0f, 25.0f, -25.0f, 8.0f, -8.0f,
++    8.0f, -8.0f, 8.0f, -8.0f, 25.0f, -25.0f, 25.0f, -25.0f,
++    8.0f, -8.0f, 8.0f, -8.0f, 43.0f, -43.0f, 8.0f, -8.0f,
++    8.0f, -8.0f, 8.0f, -8.0f, 25.0f, -25.0f, 25.0f, -25.0f,
++    8.0f, -8.0f, 8.0f, -8.0f, 8.0f, -8.0f, 43.0f, -43.0f,
++    8.0f, -8.0f, 8.0f, -8.0f, 25.0f, -25.0f, 25.0f, -25.0f,
++    8.0f, -8.0f, 43.0f, -43.0f, 8.0f, -8.0f, 43.0f, -43.0f,
++    8.0f, -8.0f, 8.0f, -8.0f, 25.0f, -25.0f, 25.0f, -25.0f,
++    8.0f, -8.0f, 25.0f, -25.0f, 8.0f, -8.0f, 8.0f, -8.0f,
++    25.0f, -25.0f, 8.0f, -8.0f, 25.0f, -25.0f, 25.0f, -25.0f,
++    43.0f, -43.0f, 8.0f, -8.0f, 8.0f, -8.0f, 25.0f, -25.0f,
++    25.0f, -25.0f, 8.0f, -8.0f, 25.0f, -25.0f, 25.0f, -25.0f,
++    8.0f, -8.0f, 25.0f, -25.0f, 43.0f, -43.0f, 43.0f, -43.0f,
++    25.0f, -25.0f, 8.0f, -8.0f, 25.0f, -25.0f, 25.0f, -25.0f,
++    25.0f, -25.0f, 8.0f, -8.0f, 25.0f, -25.0f, 43.0f, -43.0f,
++    43.0f, -43.0f, 8.0f, -8.0f, 25.0f, -25.0f, 25.0f, -25.0f,
++    8.0f, -8.0f, 8.0f, -8.0f, 25.0f, -25.0f, 43.0f, -43.0f,
++    8.0f, -8.0f, 25.0f, -25.0f, 25.0f, -25.0f, 25.0f, -25.0f,
++    43.0f, -43.0f, 8.0f, -8.0f, 25.0f, -25.0f, 43.0f, -43.0f,
++    8.0f, -8.0f, 25.0f, -25.0f, 25.0f, -25.0f, 25.0f, -25.0f,
++    43.0f, -43.0f, 43.0f, -43.0f, 8.0f, -8.0f, 8.0f, -8.0f,
++    25.0f, -25.0f, 25.0f, -25.0f, 25.0f, -25.0f, 25.0f, -25.0f,
++    25.0f, -25.0f, 8.0f, -8.0f, 8.0f, -8.0f, 8.0f, -8.0f,
++    43.0f, -43.0f, 25.0f, -25.0f, 25.0f, -25.0f, 25.0f, -25.0f,
++    8.0f, -8.0f, 25.0f, -25.0f, 25.0f, -25.0f, 25.0f, -25.0f,
++    43.0f, -43.0f, 25.0f, -25.0f, 25.0f, -25.0f, 25.0f, -25.0f,
++    8.0f, -8.0f, 8.0f, -8.0f, 8.0f, -8.0f, 8.0f, -8.0f,
++    8.0f, -8.0f, 43.0f, -43.0f, 25.0f, -25.0f, 25.0f, -25.0f,
++    25.0f, -25.0f, 8.0f, -8.0f, 25.0f, -25.0f, 8.0f, -8.0f,
++    8.0f, -8.0f, 43.0f, -43.0f, 25.0f, -25.0f, 25.0f, -25.0f,
++    25.0f, -25.0f, 43.0f, -43.0f, 25.0f, -25.0f, 8.0f, -8.0f,
++    8.0f, -8.0f, 43.0f, -43.0f, 25.0f, -25.0f, 25.0f, -25.0f,
++    8.0f, -8.0f, 25.0f, -25.0f, 43.0f, -43.0f, 25.0f, -25.0f,
++    8.0f, -8.0f, 43.0f, -43.0f, 25.0f, -25.0f, 25.0f, -25.0f,
++    8.0f, -8.0f, 8.0f, -8.0f, 8.0f, -8.0f, 25.0f, -25.0f,
++    25.0f, -25.0f, 43.0f, -43.0f, 25.0f, -25.0f, 25.0f, -25.0f,
++    8.0f, -8.0f, 43.0f, -43.0f, 8.0f, -8.0f, 8.0f, -8.0f,
++    43.0f, -43.0f, 43.0f, -43.0f, 25.0f, -25.0f, 25.0f, -25.0f,
++    8.0f, -8.0f, 25.0f, -25.0f, 8.0f, -8.0f, 8.0f, -8.0f,
++    8.0f, -8.0f, 8.0f, -8.0f, 43.0f, -43.0f, 25.0f, -25.0f,
++    8.0f, -8.0f, 8.0f, -8.0f, 25.0f, -25.0f, 8.0f, -8.0f,
++    8.0f, -8.0f, 8.0f, -8.0f, 43.0f, -43.0f, 25.0f, -25.0f,
++    8.0f, -8.0f, 8.0f, -8.0f, 8.0f, -8.0f, 25.0f, -25.0f,
++    8.0f, -8.0f, 8.0f, -8.0f, 43.0f, -43.0f, 25.0f, -25.0f,
++    8.0f, -8.0f, 43.0f, -43.0f, 43.0f, -43.0f, 25.0f, -25.0f,
++    8.0f, -8.0f, 8.0f, -8.0f, 43.0f, -43.0f, 25.0f, -25.0f,
++    8.0f, -8.0f, 8.0f, -8.0f, 8.0f, -8.0f, 8.0f, -8.0f,
++    25.0f, -25.0f, 8.0f, -8.0f, 43.0f, -43.0f, 25.0f, -25.0f,
++    25.0f, -25.0f, 25.0f, -25.0f, 25.0f, -25.0f, 25.0f, -25.0f,
++    25.0f, -25.0f, 8.0f, -8.0f, 43.0f, -43.0f, 25.0f, -25.0f,
++    8.0f, -8.0f, 43.0f, -43.0f, 25.0f, -25.0f, 8.0f, -8.0f,
++    43.0f, -43.0f, 8.0f, -8.0f, 43.0f, -43.0f, 25.0f, -25.0f,
++    8.0f, -8.0f, 8.0f, -8.0f, 43.0f, -43.0f, 25.0f, -25.0f,
++    43.0f, -43.0f, 8.0f, -8.0f, 43.0f, -43.0f, 25.0f, -25.0f,
++    8.0f, -8.0f, 8.0f, -8.0f, 8.0f, -8.0f, 8.0f, -8.0f,
++    8.0f, -8.0f, 25.0f, -25.0f, 43.0f, -43.0f, 25.0f, -25.0f,
++    25.0f, -25.0f, 25.0f, -25.0f, 8.0f, -8.0f, 8.0f, -8.0f,
++    8.0f, -8.0f, 25.0f, -25.0f, 43.0f, -43.0f, 25.0f, -25.0f,
++    8.0f, -8.0f, 8.0f, -8.0f, 25.0f, -25.0f, 8.0f, -8.0f,
++    25.0f, -25.0f, 25.0f, -25.0f, 43.0f, -43.0f, 25.0f, -25.0f,
++    43.0f, -43.0f, 8.0f, -8.0f, 25.0f, -25.0f, 8.0f, -8.0f,
++    25.0f, -25.0f, 25.0f, -25.0f, 43.0f, -43.0f, 25.0f, -25.0f,
++    8.0f, -8.0f, 25.0f, -25.0f, 8.0f, -8.0f, 43.0f, -43.0f,
++    25.0f, -25.0f, 25.0f, -25.0f, 43.0f, -43.0f, 25.0f, -25.0f,
++    43.0f, -43.0f, 8.0f, -8.0f, 8.0f, -8.0f, 25.0f, -25.0f,
++    8.0f, -8.0f, 43.0f, -43.0f, 43.0f, -43.0f, 25.0f, -25.0f,
++    8.0f, -8.0f, 8.0f, -8.0f, 8.0f, -8.0f, 8.0f, -8.0f,
++    8.0f, -8.0f, 8.0f, -8.0f, 8.0f, -8.0f, 43.0f, -43.0f,
++    43.0f, -43.0f, 8.0f, -8.0f, 8.0f, -8.0f, 8.0f, -8.0f,
++    8.0f, -8.0f, 8.0f, -8.0f, 8.0f, -8.0f, 43.0f, -43.0f,
++    43.0f, -43.0f, 43.0f, -43.0f, 8.0f, -8.0f, 8.0f, -8.0f,
++    8.0f, -8.0f, 8.0f, -8.0f, 8.0f, -8.0f, 43.0f, -43.0f,
++    25.0f, -25.0f, 8.0f, -8.0f, 8.0f, -8.0f, 25.0f, -25.0f,
++    8.0f, -8.0f, 8.0f, -8.0f, 8.0f, -8.0f, 43.0f, -43.0f,
++    43.0f, -43.0f, 8.0f, -8.0f, 8.0f, -8.0f, 43.0f, -43.0f,
++    8.0f, -8.0f, 8.0f, -8.0f, 8.0f, -8.0f, 43.0f, -43.0f,
++    8.0f, -8.0f, 25.0f, -25.0f, 8.0f, -8.0f, 8.0f, -8.0f,
++    25.0f, -25.0f, 8.0f, -8.0f, 8.0f, -8.0f, 43.0f, -43.0f,
++    8.0f, -8.0f, 43.0f, -43.0f, 25.0f, -25.0f, 8.0f, -8.0f,
++    25.0f, -25.0f, 8.0f, -8.0f, 8.0f, -8.0f, 43.0f, -43.0f,
++    8.0f, -8.0f, 8.0f, -8.0f, 8.0f, -8.0f, 25.0f, -25.0f,
++    25.0f, -25.0f, 8.0f, -8.0f, 8.0f, -8.0f, 43.0f, -43.0f,
++    25.0f, -25.0f, 8.0f, -8.0f, 25.0f, -25.0f, 8.0f, -8.0f,
++    43.0f, -43.0f, 8.0f, -8.0f, 8.0f, -8.0f, 43.0f, -43.0f,
++    25.0f, -25.0f, 8.0f, -8.0f, 8.0f, -8.0f, 8.0f, -8.0f,
++    8.0f, -8.0f, 25.0f, -25.0f, 8.0f, -8.0f, 43.0f, -43.0f,
++    8.0f, -8.0f, 25.0f, -25.0f, 8.0f, -8.0f, 8.0f, -8.0f,
++    8.0f, -8.0f, 25.0f, -25.0f, 8.0f, -8.0f, 43.0f, -43.0f,
++    8.0f, -8.0f, 8.0f, -8.0f, 25.0f, -25.0f, 8.0f, -8.0f,
++    8.0f, -8.0f, 25.0f, -25.0f, 8.0f, -8.0f, 43.0f, -43.0f,
++    25.0f, -25.0f, 25.0f, -25.0f, 25.0f, -25.0f, 8.0f, -8.0f,
++    8.0f, -8.0f, 25.0f, -25.0f, 8.0f, -8.0f, 43.0f, -43.0f,
++    8.0f, -8.0f, 8.0f, -8.0f, 8.0f, -8.0f, 25.0f, -25.0f,
++    8.0f, -8.0f, 25.0f, -25.0f, 8.0f, -8.0f, 43.0f, -43.0f,
++    8.0f, -8.0f, 8.0f, -8.0f, 43.0f, -43.0f, 25.0f, -25.0f,
++    8.0f, -8.0f, 25.0f, -25.0f, 8.0f, -8.0f, 43.0f, -43.0f,
++    8.0f, -8.0f, 8.0f, -8.0f, 8.0f, -8.0f, 8.0f, -8.0f,
++    25.0f, -25.0f, 25.0f, -25.0f, 8.0f, -8.0f, 43.0f, -43.0f,
++    43.0f, -43.0f, 25.0f, -25.0f, 8.0f, -8.0f, 25.0f, -25.0f,
++    25.0f, -25.0f, 25.0f, -25.0f, 8.0f, -8.0f, 43.0f, -43.0f,
++    8.0f, -8.0f, 25.0f, -25.0f, 25.0f, -25.0f, 43.0f, -43.0f,
++    25.0f, -25.0f, 25.0f, -25.0f, 8.0f, -8.0f, 43.0f, -43.0f,
++    25.0f, -25.0f, 43.0f, -43.0f, 8.0f, -8.0f, 8.0f, -8.0f,
++    43.0f, -43.0f, 25.0f, -25.0f, 8.0f, -8.0f, 43.0f, -43.0f,
++    8.0f, -8.0f, 8.0f, -8.0f, 8.0f, -8.0f, 25.0f, -25.0f,
++    43.0f, -43.0f, 25.0f, -25.0f, 8.0f, -8.0f, 43.0f, -43.0f,
++    8.0f, -8.0f, 8.0f, -8.0f, 43.0f, -43.0f, 25.0f, -25.0f,
++    43.0f, -43.0f, 25.0f, -25.0f, 8.0f, -8.0f, 43.0f, -43.0f,
++    43.0f, -43.0f, 8.0f, -8.0f, 8.0f, -8.0f, 8.0f, -8.0f,
++    8.0f, -8.0f, 43.0f, -43.0f, 8.0f, -8.0f, 43.0f, -43.0f,
++    8.0f, -8.0f, 25.0f, -25.0f, 8.0f, -8.0f, 8.0f, -8.0f,
++    25.0f, -25.0f, 43.0f, -43.0f, 8.0f, -8.0f, 43.0f, -43.0f,
++    25.0f, -25.0f, 8.0f, -8.0f, 25.0f, -25.0f, 8.0f, -8.0f,
++    43.0f, -43.0f, 43.0f, -43.0f, 8.0f, -8.0f, 43.0f, -43.0f,
++    8.0f, -8.0f, 25.0f, -25.0f, 8.0f, -8.0f, 8.0f, -8.0f,
++    8.0f, -8.0f, 8.0f, -8.0f, 25.0f, -25.0f, 43.0f, -43.0f,
++    8.0f, -8.0f, 8.0f, -8.0f, 25.0f, -25.0f, 8.0f, -8.0f,
++    8.0f, -8.0f, 8.0f, -8.0f, 25.0f, -25.0f, 43.0f, -43.0f,
++    8.0f, -8.0f, 25.0f, -25.0f, 43.0f, -43.0f, 8.0f, -8.0f,
++    8.0f, -8.0f, 8.0f, -8.0f, 25.0f, -25.0f, 43.0f, -43.0f,
++    8.0f, -8.0f, 8.0f, -8.0f, 8.0f, -8.0f, 25.0f, -25.0f,
++    8.0f, -8.0f, 8.0f, -8.0f, 25.0f, -25.0f, 43.0f, -43.0f,
++    25.0f, -25.0f, 8.0f, -8.0f, 43.0f, -43.0f, 43.0f, -43.0f,
++    8.0f, -8.0f, 8.0f, -8.0f, 25.0f, -25.0f, 43.0f, -43.0f,
++    43.0f, -43.0f, 25.0f, -25.0f, 25.0f, -25.0f, 8.0f, -8.0f,
++    25.0f, -25.0f, 8.0f, -8.0f, 25.0f, -25.0f, 43.0f, -43.0f,
++    8.0f, -8.0f, 8.0f, -8.0f, 8.0f, -8.0f, 43.0f, -43.0f,
++    25.0f, -25.0f, 8.0f, -8.0f, 25.0f, -25.0f, 43.0f, -43.0f,
++    25.0f, -25.0f, 25.0f, -25.0f, 8.0f, -8.0f, 25.0f, -25.0f,
++    43.0f, -43.0f, 8.0f, -8.0f, 25.0f, -25.0f, 43.0f, -43.0f,
++    8.0f, -8.0f, 8.0f, -8.0f, 8.0f, -8.0f, 8.0f, -8.0f,
++    8.0f, -8.0f, 25.0f, -25.0f, 25.0f, -25.0f, 43.0f, -43.0f,
++    43.0f, -43.0f, 8.0f, -8.0f, 43.0f, -43.0f, 8.0f, -8.0f,
++    8.0f, -8.0f, 25.0f, -25.0f, 25.0f, -25.0f, 43.0f, -43.0f,
++    8.0f, -8.0f, 25.0f, -25.0f, 8.0f, -8.0f, 25.0f, -25.0f,
++    8.0f, -8.0f, 25.0f, -25.0f, 25.0f, -25.0f, 43.0f, -43.0f,
++    25.0f, -25.0f, 8.0f, -8.0f, 25.0f, -25.0f, 25.0f, -25.0f,
++    25.0f, -25.0f, 25.0f, -25.0f, 25.0f, -25.0f, 43.0f, -43.0f,
++    25.0f, -25.0f, 8.0f, -8.0f, 8.0f, -8.0f, 43.0f, -43.0f,
++    8.0f, -8.0f, 43.0f, -43.0f, 25.0f, -25.0f, 43.0f, -43.0f,
++    8.0f, -8.0f, 8.0f, -8.0f, 43.0f, -43.0f, 8.0f, -8.0f,
++    25.0f, -25.0f, 43.0f, -43.0f, 25.0f, -25.0f, 43.0f, -43.0f,
++    43.0f, -43.0f, 8.0f, -8.0f, 8.0f, -8.0f, 8.0f, -8.0f,
++    8.0f, -8.0f, 8.0f, -8.0f, 43.0f, -43.0f, 43.0f, -43.0f,
++    8.0f, -8.0f, 8.0f, -8.0f, 25.0f, -25.0f, 25.0f, -25.0f,
++    8.0f, -8.0f, 8.0f, -8.0f, 43.0f, -43.0f, 43.0f, -43.0f,
++    25.0f, -25.0f, 25.0f, -25.0f, 8.0f, -8.0f, 43.0f, -43.0f,
++    8.0f, -8.0f, 8.0f, -8.0f, 43.0f, -43.0f, 43.0f, -43.0f,
++    25.0f, -25.0f, 43.0f, -43.0f, 8.0f, -8.0f, 8.0f, -8.0f,
++    25.0f, -25.0f, 8.0f, -8.0f, 43.0f, -43.0f, 43.0f, -43.0f,
++    8.0f, -8.0f, 8.0f, -8.0f, 8.0f, -8.0f, 8.0f, -8.0f,
++    43.0f, -43.0f, 8.0f, -8.0f, 43.0f, -43.0f, 43.0f, -43.0f,
++    8.0f, -8.0f, 43.0f, -43.0f, 25.0f, -25.0f, 8.0f, -8.0f,
++    8.0f, -8.0f, 25.0f, -25.0f, 43.0f, -43.0f, 43.0f, -43.0f,
++    8.0f, -8.0f, 8.0f, -8.0f, 25.0f, -25.0f, 25.0f, -25.0f,
++    8.0f, -8.0f, 43.0f, -43.0f, 43.0f, -43.0f, 43.0f, -43.0f,
++    8.0f, -8.0f, 25.0f, -25.0f, 8.0f, -8.0f, 8.0f, -8.0f,
++    25.0f, -25.0f, 43.0f, -43.0f, 43.0f, -43.0f, 43.0f, -43.0f,
++};
++
++constant uint iq2v_sign_mask[2048] = {
++    0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u,
++    0x80000000u, 0u, 0u, 0u, 0u, 0u, 0u, 0u,
++    0u, 0x80000000u, 0u, 0u, 0u, 0u, 0u, 0u,
++    0x80000000u, 0x80000000u, 0u, 0u, 0u, 0u, 0u, 0u,
++    0u, 0u, 0x80000000u, 0u, 0u, 0u, 0u, 0u,
++    0x80000000u, 0u, 0x80000000u, 0u, 0u, 0u, 0u, 0u,
++    0u, 0x80000000u, 0x80000000u, 0u, 0u, 0u, 0u, 0u,
++    0x80000000u, 0x80000000u, 0x80000000u, 0u, 0u, 0u, 0u, 0u,
++    0u, 0u, 0u, 0x80000000u, 0u, 0u, 0u, 0u,
++    0x80000000u, 0u, 0u, 0x80000000u, 0u, 0u, 0u, 0u,
++    0u, 0x80000000u, 0u, 0x80000000u, 0u, 0u, 0u, 0u,
++    0x80000000u, 0x80000000u, 0u, 0x80000000u, 0u, 0u, 0u, 0u,
++    0u, 0u, 0x80000000u, 0x80000000u, 0u, 0u, 0u, 0u,
++    0x80000000u, 0u, 0x80000000u, 0x80000000u, 0u, 0u, 0u, 0u,
++    0u, 0x80000000u, 0x80000000u, 0x80000000u, 0u, 0u, 0u, 0u,
++    0x80000000u, 0x80000000u, 0x80000000u, 0x80000000u, 0u, 0u, 0u, 0u,
++    0u, 0u, 0u, 0u, 0x80000000u, 0u, 0u, 0u,
++    0x80000000u, 0u, 0u, 0u, 0x80000000u, 0u, 0u, 0u,
++    0u, 0x80000000u, 0u, 0u, 0x80000000u, 0u, 0u, 0u,
++    0x80000000u, 0x80000000u, 0u, 0u, 0x80000000u, 0u, 0u, 0u,
++    0u, 0u, 0x80000000u, 0u, 0x80000000u, 0u, 0u, 0u,
++    0x80000000u, 0u, 0x80000000u, 0u, 0x80000000u, 0u, 0u, 0u,
++    0u, 0x80000000u, 0x80000000u, 0u, 0x80000000u, 0u, 0u, 0u,
++    0x80000000u, 0x80000000u, 0x80000000u, 0u, 0x80000000u, 0u, 0u, 0u,
++    0u, 0u, 0u, 0x80000000u, 0x80000000u, 0u, 0u, 0u,
++    0x80000000u, 0u, 0u, 0x80000000u, 0x80000000u, 0u, 0u, 0u,
++    0u, 0x80000000u, 0u, 0x80000000u, 0x80000000u, 0u, 0u, 0u,
++    0x80000000u, 0x80000000u, 0u, 0x80000000u, 0x80000000u, 0u, 0u, 0u,
++    0u, 0u, 0x80000000u, 0x80000000u, 0x80000000u, 0u, 0u, 0u,
++    0x80000000u, 0u, 0x80000000u, 0x80000000u, 0x80000000u, 0u, 0u, 0u,
++    0u, 0x80000000u, 0x80000000u, 0x80000000u, 0x80000000u, 0u, 0u, 0u,
++    0x80000000u, 0x80000000u, 0x80000000u, 0x80000000u, 0x80000000u, 0u, 0u, 0u,
++    0u, 0u, 0u, 0u, 0u, 0x80000000u, 0u, 0u,
++    0x80000000u, 0u, 0u, 0u, 0u, 0x80000000u, 0u, 0u,
++    0u, 0x80000000u, 0u, 0u, 0u, 0x80000000u, 0u, 0u,
++    0x80000000u, 0x80000000u, 0u, 0u, 0u, 0x80000000u, 0u, 0u,
++    0u, 0u, 0x80000000u, 0u, 0u, 0x80000000u, 0u, 0u,
++    0x80000000u, 0u, 0x80000000u, 0u, 0u, 0x80000000u, 0u, 0u,
++    0u, 0x80000000u, 0x80000000u, 0u, 0u, 0x80000000u, 0u, 0u,
++    0x80000000u, 0x80000000u, 0x80000000u, 0u, 0u, 0x80000000u, 0u, 0u,
++    0u, 0u, 0u, 0x80000000u, 0u, 0x80000000u, 0u, 0u,
++    0x80000000u, 0u, 0u, 0x80000000u, 0u, 0x80000000u, 0u, 0u,
++    0u, 0x80000000u, 0u, 0x80000000u, 0u, 0x80000000u, 0u, 0u,
++    0x80000000u, 0x80000000u, 0u, 0x80000000u, 0u, 0x80000000u, 0u, 0u,
++    0u, 0u, 0x80000000u, 0x80000000u, 0u, 0x80000000u, 0u, 0u,
++    0x80000000u, 0u, 0x80000000u, 0x80000000u, 0u, 0x80000000u, 0u, 0u,
++    0u, 0x80000000u, 0x80000000u, 0x80000000u, 0u, 0x80000000u, 0u, 0u,
++    0x80000000u, 0x80000000u, 0x80000000u, 0x80000000u, 0u, 0x80000000u, 0u, 0u,
++    0u, 0u, 0u, 0u, 0x80000000u, 0x80000000u, 0u, 0u,
++    0x80000000u, 0u, 0u, 0u, 0x80000000u, 0x80000000u, 0u, 0u,
++    0u, 0x80000000u, 0u, 0u, 0x80000000u, 0x80000000u, 0u, 0u,
++    0x80000000u, 0x80000000u, 0u, 0u, 0x80000000u, 0x80000000u, 0u, 0u,
++    0u, 0u, 0x80000000u, 0u, 0x80000000u, 0x80000000u, 0u, 0u,
++    0x80000000u, 0u, 0x80000000u, 0u, 0x80000000u, 0x80000000u, 0u, 0u,
++    0u, 0x80000000u, 0x80000000u, 0u, 0x80000000u, 0x80000000u, 0u, 0u,
++    0x80000000u, 0x80000000u, 0x80000000u, 0u, 0x80000000u, 0x80000000u, 0u, 0u,
++    0u, 0u, 0u, 0x80000000u, 0x80000000u, 0x80000000u, 0u, 0u,
++    0x80000000u, 0u, 0u, 0x80000000u, 0x80000000u, 0x80000000u, 0u, 0u,
++    0u, 0x80000000u, 0u, 0x80000000u, 0x80000000u, 0x80000000u, 0u, 0u,
++    0x80000000u, 0x80000000u, 0u, 0x80000000u, 0x80000000u, 0x80000000u, 0u, 0u,
++    0u, 0u, 0x80000000u, 0x80000000u, 0x80000000u, 0x80000000u, 0u, 0u,
++    0x80000000u, 0u, 0x80000000u, 0x80000000u, 0x80000000u, 0x80000000u, 0u, 0u,
++    0u, 0x80000000u, 0x80000000u, 0x80000000u, 0x80000000u, 0x80000000u, 0u, 0u,
++    0x80000000u, 0x80000000u, 0x80000000u, 0x80000000u, 0x80000000u, 0x80000000u, 0u, 0u,
++    0u, 0u, 0u, 0u, 0u, 0u, 0x80000000u, 0u,
++    0x80000000u, 0u, 0u, 0u, 0u, 0u, 0x80000000u, 0u,
++    0u, 0x80000000u, 0u, 0u, 0u, 0u, 0x80000000u, 0u,
++    0x80000000u, 0x80000000u, 0u, 0u, 0u, 0u, 0x80000000u, 0u,
++    0u, 0u, 0x80000000u, 0u, 0u, 0u, 0x80000000u, 0u,
++    0x80000000u, 0u, 0x80000000u, 0u, 0u, 0u, 0x80000000u, 0u,
++    0u, 0x80000000u, 0x80000000u, 0u, 0u, 0u, 0x80000000u, 0u,
++    0x80000000u, 0x80000000u, 0x80000000u, 0u, 0u, 0u, 0x80000000u, 0u,
++    0u, 0u, 0u, 0x80000000u, 0u, 0u, 0x80000000u, 0u,
++    0x80000000u, 0u, 0u, 0x80000000u, 0u, 0u, 0x80000000u, 0u,
++    0u, 0x80000000u, 0u, 0x80000000u, 0u, 0u, 0x80000000u, 0u,
++    0x80000000u, 0x80000000u, 0u, 0x80000000u, 0u, 0u, 0x80000000u, 0u,
++    0u, 0u, 0x80000000u, 0x80000000u, 0u, 0u, 0x80000000u, 0u,
++    0x80000000u, 0u, 0x80000000u, 0x80000000u, 0u, 0u, 0x80000000u, 0u,
++    0u, 0x80000000u, 0x80000000u, 0x80000000u, 0u, 0u, 0x80000000u, 0u,
++    0x80000000u, 0x80000000u, 0x80000000u, 0x80000000u, 0u, 0u, 0x80000000u, 0u,
++    0u, 0u, 0u, 0u, 0x80000000u, 0u, 0x80000000u, 0u,
++    0x80000000u, 0u, 0u, 0u, 0x80000000u, 0u, 0x80000000u, 0u,
++    0u, 0x80000000u, 0u, 0u, 0x80000000u, 0u, 0x80000000u, 0u,
++    0x80000000u, 0x80000000u, 0u, 0u, 0x80000000u, 0u, 0x80000000u, 0u,
++    0u, 0u, 0x80000000u, 0u, 0x80000000u, 0u, 0x80000000u, 0u,
++    0x80000000u, 0u, 0x80000000u, 0u, 0x80000000u, 0u, 0x80000000u, 0u,
++    0u, 0x80000000u, 0x80000000u, 0u, 0x80000000u, 0u, 0x80000000u, 0u,
++    0x80000000u, 0x80000000u, 0x80000000u, 0u, 0x80000000u, 0u, 0x80000000u, 0u,
++    0u, 0u, 0u, 0x80000000u, 0x80000000u, 0u, 0x80000000u, 0u,
++    0x80000000u, 0u, 0u, 0x80000000u, 0x80000000u, 0u, 0x80000000u, 0u,
++    0u, 0x80000000u, 0u, 0x80000000u, 0x80000000u, 0u, 0x80000000u, 0u,
++    0x80000000u, 0x80000000u, 0u, 0x80000000u, 0x80000000u, 0u, 0x80000000u, 0u,
++    0u, 0u, 0x80000000u, 0x80000000u, 0x80000000u, 0u, 0x80000000u, 0u,
++    0x80000000u, 0u, 0x80000000u, 0x80000000u, 0x80000000u, 0u, 0x80000000u, 0u,
++    0u, 0x80000000u, 0x80000000u, 0x80000000u, 0x80000000u, 0u, 0x80000000u, 0u,
++    0x80000000u, 0x80000000u, 0x80000000u, 0x80000000u, 0x80000000u, 0u, 0x80000000u, 0u,
++    0u, 0u, 0u, 0u, 0u, 0x80000000u, 0x80000000u, 0u,
++    0x80000000u, 0u, 0u, 0u, 0u, 0x80000000u, 0x80000000u, 0u,
++    0u, 0x80000000u, 0u, 0u, 0u, 0x80000000u, 0x80000000u, 0u,
++    0x80000000u, 0x80000000u, 0u, 0u, 0u, 0x80000000u, 0x80000000u, 0u,
++    0u, 0u, 0x80000000u, 0u, 0u, 0x80000000u, 0x80000000u, 0u,
++    0x80000000u, 0u, 0x80000000u, 0u, 0u, 0x80000000u, 0x80000000u, 0u,
++    0u, 0x80000000u, 0x80000000u, 0u, 0u, 0x80000000u, 0x80000000u, 0u,
++    0x80000000u, 0x80000000u, 0x80000000u, 0u, 0u, 0x80000000u, 0x80000000u, 0u,
++    0u, 0u, 0u, 0x80000000u, 0u, 0x80000000u, 0x80000000u, 0u,
++    0x80000000u, 0u, 0u, 0x80000000u, 0u, 0x80000000u, 0x80000000u, 0u,
++    0u, 0x80000000u, 0u, 0x80000000u, 0u, 0x80000000u, 0x80000000u, 0u,
++    0x80000000u, 0x80000000u, 0u, 0x80000000u, 0u, 0x80000000u, 0x80000000u, 0u,
++    0u, 0u, 0x80000000u, 0x80000000u, 0u, 0x80000000u, 0x80000000u, 0u,
++    0x80000000u, 0u, 0x80000000u, 0x80000000u, 0u, 0x80000000u, 0x80000000u, 0u,
++    0u, 0x80000000u, 0x80000000u, 0x80000000u, 0u, 0x80000000u, 0x80000000u, 0u,
++    0x80000000u, 0x80000000u, 0x80000000u, 0x80000000u, 0u, 0x80000000u, 0x80000000u, 0u,
++    0u, 0u, 0u, 0u, 0x80000000u, 0x80000000u, 0x80000000u, 0u,
++    0x80000000u, 0u, 0u, 0u, 0x80000000u, 0x80000000u, 0x80000000u, 0u,
++    0u, 0x80000000u, 0u, 0u, 0x80000000u, 0x80000000u, 0x80000000u, 0u,
++    0x80000000u, 0x80000000u, 0u, 0u, 0x80000000u, 0x80000000u, 0x80000000u, 0u,
++    0u, 0u, 0x80000000u, 0u, 0x80000000u, 0x80000000u, 0x80000000u, 0u,
++    0x80000000u, 0u, 0x80000000u, 0u, 0x80000000u, 0x80000000u, 0x80000000u, 0u,
++    0u, 0x80000000u, 0x80000000u, 0u, 0x80000000u, 0x80000000u, 0x80000000u, 0u,
++    0x80000000u, 0x80000000u, 0x80000000u, 0u, 0x80000000u, 0x80000000u, 0x80000000u, 0u,
++    0u, 0u, 0u, 0x80000000u, 0x80000000u, 0x80000000u, 0x80000000u, 0u,
++    0x80000000u, 0u, 0u, 0x80000000u, 0x80000000u, 0x80000000u, 0x80000000u, 0u,
++    0u, 0x80000000u, 0u, 0x80000000u, 0x80000000u, 0x80000000u, 0x80000000u, 0u,
++    0x80000000u, 0x80000000u, 0u, 0x80000000u, 0x80000000u, 0x80000000u, 0x80000000u, 0u,
++    0u, 0u, 0x80000000u, 0x80000000u, 0x80000000u, 0x80000000u, 0x80000000u, 0u,
++    0x80000000u, 0u, 0x80000000u, 0x80000000u, 0x80000000u, 0x80000000u, 0x80000000u, 0u,
++    0u, 0x80000000u, 0x80000000u, 0x80000000u, 0x80000000u, 0x80000000u, 0x80000000u, 0u,
++    0x80000000u, 0x80000000u, 0x80000000u, 0x80000000u, 0x80000000u, 0x80000000u, 0x80000000u, 0u,
++    0u, 0u, 0u, 0u, 0u, 0u, 0u, 0x80000000u,
++    0x80000000u, 0u, 0u, 0u, 0u, 0u, 0u, 0x80000000u,
++    0u, 0x80000000u, 0u, 0u, 0u, 0u, 0u, 0x80000000u,
++    0x80000000u, 0x80000000u, 0u, 0u, 0u, 0u, 0u, 0x80000000u,
++    0u, 0u, 0x80000000u, 0u, 0u, 0u, 0u, 0x80000000u,
++    0x80000000u, 0u, 0x80000000u, 0u, 0u, 0u, 0u, 0x80000000u,
++    0u, 0x80000000u, 0x80000000u, 0u, 0u, 0u, 0u, 0x80000000u,
++    0x80000000u, 0x80000000u, 0x80000000u, 0u, 0u, 0u, 0u, 0x80000000u,
++    0u, 0u, 0u, 0x80000000u, 0u, 0u, 0u, 0x80000000u,
++    0x80000000u, 0u, 0u, 0x80000000u, 0u, 0u, 0u, 0x80000000u,
++    0u, 0x80000000u, 0u, 0x80000000u, 0u, 0u, 0u, 0x80000000u,
++    0x80000000u, 0x80000000u, 0u, 0x80000000u, 0u, 0u, 0u, 0x80000000u,
++    0u, 0u, 0x80000000u, 0x80000000u, 0u, 0u, 0u, 0x80000000u,
++    0x80000000u, 0u, 0x80000000u, 0x80000000u, 0u, 0u, 0u, 0x80000000u,
++    0u, 0x80000000u, 0x80000000u, 0x80000000u, 0u, 0u, 0u, 0x80000000u,
++    0x80000000u, 0x80000000u, 0x80000000u, 0x80000000u, 0u, 0u, 0u, 0x80000000u,
++    0u, 0u, 0u, 0u, 0x80000000u, 0u, 0u, 0x80000000u,
++    0x80000000u, 0u, 0u, 0u, 0x80000000u, 0u, 0u, 0x80000000u,
++    0u, 0x80000000u, 0u, 0u, 0x80000000u, 0u, 0u, 0x80000000u,
++    0x80000000u, 0x80000000u, 0u, 0u, 0x80000000u, 0u, 0u, 0x80000000u,
++    0u, 0u, 0x80000000u, 0u, 0x80000000u, 0u, 0u, 0x80000000u,
++    0x80000000u, 0u, 0x80000000u, 0u, 0x80000000u, 0u, 0u, 0x80000000u,
++    0u, 0x80000000u, 0x80000000u, 0u, 0x80000000u, 0u, 0u, 0x80000000u,
++    0x80000000u, 0x80000000u, 0x80000000u, 0u, 0x80000000u, 0u, 0u, 0x80000000u,
++    0u, 0u, 0u, 0x80000000u, 0x80000000u, 0u, 0u, 0x80000000u,
++    0x80000000u, 0u, 0u, 0x80000000u, 0x80000000u, 0u, 0u, 0x80000000u,
++    0u, 0x80000000u, 0u, 0x80000000u, 0x80000000u, 0u, 0u, 0x80000000u,
++    0x80000000u, 0x80000000u, 0u, 0x80000000u, 0x80000000u, 0u, 0u, 0x80000000u,
++    0u, 0u, 0x80000000u, 0x80000000u, 0x80000000u, 0u, 0u, 0x80000000u,
++    0x80000000u, 0u, 0x80000000u, 0x80000000u, 0x80000000u, 0u, 0u, 0x80000000u,
++    0u, 0x80000000u, 0x80000000u, 0x80000000u, 0x80000000u, 0u, 0u, 0x80000000u,
++    0x80000000u, 0x80000000u, 0x80000000u, 0x80000000u, 0x80000000u, 0u, 0u, 0x80000000u,
++    0u, 0u, 0u, 0u, 0u, 0x80000000u, 0u, 0x80000000u,
++    0x80000000u, 0u, 0u, 0u, 0u, 0x80000000u, 0u, 0x80000000u,
++    0u, 0x80000000u, 0u, 0u, 0u, 0x80000000u, 0u, 0x80000000u,
++    0x80000000u, 0x80000000u, 0u, 0u, 0u, 0x80000000u, 0u, 0x80000000u,
++    0u, 0u, 0x80000000u, 0u, 0u, 0x80000000u, 0u, 0x80000000u,
++    0x80000000u, 0u, 0x80000000u, 0u, 0u, 0x80000000u, 0u, 0x80000000u,
++    0u, 0x80000000u, 0x80000000u, 0u, 0u, 0x80000000u, 0u, 0x80000000u,
++    0x80000000u, 0x80000000u, 0x80000000u, 0u, 0u, 0x80000000u, 0u, 0x80000000u,
++    0u, 0u, 0u, 0x80000000u, 0u, 0x80000000u, 0u, 0x80000000u,
++    0x80000000u, 0u, 0u, 0x80000000u, 0u, 0x80000000u, 0u, 0x80000000u,
++    0u, 0x80000000u, 0u, 0x80000000u, 0u, 0x80000000u, 0u, 0x80000000u,
++    0x80000000u, 0x80000000u, 0u, 0x80000000u, 0u, 0x80000000u, 0u, 0x80000000u,
++    0u, 0u, 0x80000000u, 0x80000000u, 0u, 0x80000000u, 0u, 0x80000000u,
++    0x80000000u, 0u, 0x80000000u, 0x80000000u, 0u, 0x80000000u, 0u, 0x80000000u,
++    0u, 0x80000000u, 0x80000000u, 0x80000000u, 0u, 0x80000000u, 0u, 0x80000000u,
++    0x80000000u, 0x80000000u, 0x80000000u, 0x80000000u, 0u, 0x80000000u, 0u, 0x80000000u,
++    0u, 0u, 0u, 0u, 0x80000000u, 0x80000000u, 0u, 0x80000000u,
++    0x80000000u, 0u, 0u, 0u, 0x80000000u, 0x80000000u, 0u, 0x80000000u,
++    0u, 0x80000000u, 0u, 0u, 0x80000000u, 0x80000000u, 0u, 0x80000000u,
++    0x80000000u, 0x80000000u, 0u, 0u, 0x80000000u, 0x80000000u, 0u, 0x80000000u,
++    0u, 0u, 0x80000000u, 0u, 0x80000000u, 0x80000000u, 0u, 0x80000000u,
++    0x80000000u, 0u, 0x80000000u, 0u, 0x80000000u, 0x80000000u, 0u, 0x80000000u,
++    0u, 0x80000000u, 0x80000000u, 0u, 0x80000000u, 0x80000000u, 0u, 0x80000000u,
++    0x80000000u, 0x80000000u, 0x80000000u, 0u, 0x80000000u, 0x80000000u, 0u, 0x80000000u,
++    0u, 0u, 0u, 0x80000000u, 0x80000000u, 0x80000000u, 0u, 0x80000000u,
++    0x80000000u, 0u, 0u, 0x80000000u, 0x80000000u, 0x80000000u, 0u, 0x80000000u,
++    0u, 0x80000000u, 0u, 0x80000000u, 0x80000000u, 0x80000000u, 0u, 0x80000000u,
++    0x80000000u, 0x80000000u, 0u, 0x80000000u, 0x80000000u, 0x80000000u, 0u, 0x80000000u,
++    0u, 0u, 0x80000000u, 0x80000000u, 0x80000000u, 0x80000000u, 0u, 0x80000000u,
++    0x80000000u, 0u, 0x80000000u, 0x80000000u, 0x80000000u, 0x80000000u, 0u, 0x80000000u,
++    0u, 0x80000000u, 0x80000000u, 0x80000000u, 0x80000000u, 0x80000000u, 0u, 0x80000000u,
++    0x80000000u, 0x80000000u, 0x80000000u, 0x80000000u, 0x80000000u, 0x80000000u, 0u, 0x80000000u,
++    0u, 0u, 0u, 0u, 0u, 0u, 0x80000000u, 0x80000000u,
++    0x80000000u, 0u, 0u, 0u, 0u, 0u, 0x80000000u, 0x80000000u,
++    0u, 0x80000000u, 0u, 0u, 0u, 0u, 0x80000000u, 0x80000000u,
++    0x80000000u, 0x80000000u, 0u, 0u, 0u, 0u, 0x80000000u, 0x80000000u,
++    0u, 0u, 0x80000000u, 0u, 0u, 0u, 0x80000000u, 0x80000000u,
++    0x80000000u, 0u, 0x80000000u, 0u, 0u, 0u, 0x80000000u, 0x80000000u,
++    0u, 0x80000000u, 0x80000000u, 0u, 0u, 0u, 0x80000000u, 0x80000000u,
++    0x80000000u, 0x80000000u, 0x80000000u, 0u, 0u, 0u, 0x80000000u, 0x80000000u,
++    0u, 0u, 0u, 0x80000000u, 0u, 0u, 0x80000000u, 0x80000000u,
++    0x80000000u, 0u, 0u, 0x80000000u, 0u, 0u, 0x80000000u, 0x80000000u,
++    0u, 0x80000000u, 0u, 0x80000000u, 0u, 0u, 0x80000000u, 0x80000000u,
++    0x80000000u, 0x80000000u, 0u, 0x80000000u, 0u, 0u, 0x80000000u, 0x80000000u,
++    0u, 0u, 0x80000000u, 0x80000000u, 0u, 0u, 0x80000000u, 0x80000000u,
++    0x80000000u, 0u, 0x80000000u, 0x80000000u, 0u, 0u, 0x80000000u, 0x80000000u,
++    0u, 0x80000000u, 0x80000000u, 0x80000000u, 0u, 0u, 0x80000000u, 0x80000000u,
++    0x80000000u, 0x80000000u, 0x80000000u, 0x80000000u, 0u, 0u, 0x80000000u, 0x80000000u,
++    0u, 0u, 0u, 0u, 0x80000000u, 0u, 0x80000000u, 0x80000000u,
++    0x80000000u, 0u, 0u, 0u, 0x80000000u, 0u, 0x80000000u, 0x80000000u,
++    0u, 0x80000000u, 0u, 0u, 0x80000000u, 0u, 0x80000000u, 0x80000000u,
++    0x80000000u, 0x80000000u, 0u, 0u, 0x80000000u, 0u, 0x80000000u, 0x80000000u,
++    0u, 0u, 0x80000000u, 0u, 0x80000000u, 0u, 0x80000000u, 0x80000000u,
++    0x80000000u, 0u, 0x80000000u, 0u, 0x80000000u, 0u, 0x80000000u, 0x80000000u,
++    0u, 0x80000000u, 0x80000000u, 0u, 0x80000000u, 0u, 0x80000000u, 0x80000000u,
++    0x80000000u, 0x80000000u, 0x80000000u, 0u, 0x80000000u, 0u, 0x80000000u, 0x80000000u,
++    0u, 0u, 0u, 0x80000000u, 0x80000000u, 0u, 0x80000000u, 0x80000000u,
++    0x80000000u, 0u, 0u, 0x80000000u, 0x80000000u, 0u, 0x80000000u, 0x80000000u,
++    0u, 0x80000000u, 0u, 0x80000000u, 0x80000000u, 0u, 0x80000000u, 0x80000000u,
++    0x80000000u, 0x80000000u, 0u, 0x80000000u, 0x80000000u, 0u, 0x80000000u, 0x80000000u,
++    0u, 0u, 0x80000000u, 0x80000000u, 0x80000000u, 0u, 0x80000000u, 0x80000000u,
++    0x80000000u, 0u, 0x80000000u, 0x80000000u, 0x80000000u, 0u, 0x80000000u, 0x80000000u,
++    0u, 0x80000000u, 0x80000000u, 0x80000000u, 0x80000000u, 0u, 0x80000000u, 0x80000000u,
++    0x80000000u, 0x80000000u, 0x80000000u, 0x80000000u, 0x80000000u, 0u, 0x80000000u, 0x80000000u,
++    0u, 0u, 0u, 0u, 0u, 0x80000000u, 0x80000000u, 0x80000000u,
++    0x80000000u, 0u, 0u, 0u, 0u, 0x80000000u, 0x80000000u, 0x80000000u,
++    0u, 0x80000000u, 0u, 0u, 0u, 0x80000000u, 0x80000000u, 0x80000000u,
++    0x80000000u, 0x80000000u, 0u, 0u, 0u, 0x80000000u, 0x80000000u, 0x80000000u,
++    0u, 0u, 0x80000000u, 0u, 0u, 0x80000000u, 0x80000000u, 0x80000000u,
++    0x80000000u, 0u, 0x80000000u, 0u, 0u, 0x80000000u, 0x80000000u, 0x80000000u,
++    0u, 0x80000000u, 0x80000000u, 0u, 0u, 0x80000000u, 0x80000000u, 0x80000000u,
++    0x80000000u, 0x80000000u, 0x80000000u, 0u, 0u, 0x80000000u, 0x80000000u, 0x80000000u,
++    0u, 0u, 0u, 0x80000000u, 0u, 0x80000000u, 0x80000000u, 0x80000000u,
++    0x80000000u, 0u, 0u, 0x80000000u, 0u, 0x80000000u, 0x80000000u, 0x80000000u,
++    0u, 0x80000000u, 0u, 0x80000000u, 0u, 0x80000000u, 0x80000000u, 0x80000000u,
++    0x80000000u, 0x80000000u, 0u, 0x80000000u, 0u, 0x80000000u, 0x80000000u, 0x80000000u,
++    0u, 0u, 0x80000000u, 0x80000000u, 0u, 0x80000000u, 0x80000000u, 0x80000000u,
++    0x80000000u, 0u, 0x80000000u, 0x80000000u, 0u, 0x80000000u, 0x80000000u, 0x80000000u,
++    0u, 0x80000000u, 0x80000000u, 0x80000000u, 0u, 0x80000000u, 0x80000000u, 0x80000000u,
++    0x80000000u, 0x80000000u, 0x80000000u, 0x80000000u, 0u, 0x80000000u, 0x80000000u, 0x80000000u,
++    0u, 0u, 0u, 0u, 0x80000000u, 0x80000000u, 0x80000000u, 0x80000000u,
++    0x80000000u, 0u, 0u, 0u, 0x80000000u, 0x80000000u, 0x80000000u, 0x80000000u,
++    0u, 0x80000000u, 0u, 0u, 0x80000000u, 0x80000000u, 0x80000000u, 0x80000000u,
++    0x80000000u, 0x80000000u, 0u, 0u, 0x80000000u, 0x80000000u, 0x80000000u, 0x80000000u,
++    0u, 0u, 0x80000000u, 0u, 0x80000000u, 0x80000000u, 0x80000000u, 0x80000000u,
++    0x80000000u, 0u, 0x80000000u, 0u, 0x80000000u, 0x80000000u, 0x80000000u, 0x80000000u,
++    0u, 0x80000000u, 0x80000000u, 0u, 0x80000000u, 0x80000000u, 0x80000000u, 0x80000000u,
++    0x80000000u, 0x80000000u, 0x80000000u, 0u, 0x80000000u, 0x80000000u, 0x80000000u, 0x80000000u,
++    0u, 0u, 0u, 0x80000000u, 0x80000000u, 0x80000000u, 0x80000000u, 0x80000000u,
++    0x80000000u, 0u, 0u, 0x80000000u, 0x80000000u, 0x80000000u, 0x80000000u, 0x80000000u,
++    0u, 0x80000000u, 0u, 0x80000000u, 0x80000000u, 0x80000000u, 0x80000000u, 0x80000000u,
++    0x80000000u, 0x80000000u, 0u, 0x80000000u, 0x80000000u, 0x80000000u, 0x80000000u, 0x80000000u,
++    0u, 0u, 0x80000000u, 0x80000000u, 0x80000000u, 0x80000000u, 0x80000000u, 0x80000000u,
++    0x80000000u, 0u, 0x80000000u, 0x80000000u, 0x80000000u, 0x80000000u, 0x80000000u, 0x80000000u,
++    0u, 0x80000000u, 0x80000000u, 0x80000000u, 0x80000000u, 0x80000000u, 0x80000000u, 0x80000000u,
++    0x80000000u, 0x80000000u, 0x80000000u, 0x80000000u, 0x80000000u, 0x80000000u, 0x80000000u, 0x80000000u,
++};
++
++constant float4 iq2v_grid_f4[512] = {
++    float4(8.0f, 8.0f, 8.0f, 8.0f), float4(8.0f, 8.0f, 8.0f, 8.0f),
++    float4(43.0f, 8.0f, 8.0f, 8.0f), float4(8.0f, 8.0f, 8.0f, 8.0f),
++    float4(25.0f, 25.0f, 8.0f, 8.0f), float4(8.0f, 8.0f, 8.0f, 8.0f),
++    float4(8.0f, 43.0f, 8.0f, 8.0f), float4(8.0f, 8.0f, 8.0f, 8.0f),
++    float4(43.0f, 43.0f, 8.0f, 8.0f), float4(8.0f, 8.0f, 8.0f, 8.0f),
++    float4(25.0f, 8.0f, 25.0f, 8.0f), float4(8.0f, 8.0f, 8.0f, 8.0f),
++    float4(8.0f, 25.0f, 25.0f, 8.0f), float4(8.0f, 8.0f, 8.0f, 8.0f),
++    float4(8.0f, 8.0f, 43.0f, 8.0f), float4(8.0f, 8.0f, 8.0f, 8.0f),
++    float4(43.0f, 8.0f, 43.0f, 8.0f), float4(8.0f, 8.0f, 8.0f, 8.0f),
++    float4(8.0f, 43.0f, 43.0f, 8.0f), float4(8.0f, 8.0f, 8.0f, 8.0f),
++    float4(43.0f, 43.0f, 43.0f, 8.0f), float4(8.0f, 8.0f, 8.0f, 8.0f),
++    float4(25.0f, 8.0f, 8.0f, 25.0f), float4(8.0f, 8.0f, 8.0f, 8.0f),
++    float4(8.0f, 25.0f, 8.0f, 25.0f), float4(8.0f, 8.0f, 8.0f, 8.0f),
++    float4(8.0f, 8.0f, 25.0f, 25.0f), float4(8.0f, 8.0f, 8.0f, 8.0f),
++    float4(8.0f, 43.0f, 25.0f, 25.0f), float4(8.0f, 8.0f, 8.0f, 8.0f),
++    float4(25.0f, 8.0f, 43.0f, 25.0f), float4(8.0f, 8.0f, 8.0f, 8.0f),
++    float4(8.0f, 25.0f, 43.0f, 25.0f), float4(8.0f, 8.0f, 8.0f, 8.0f),
++    float4(8.0f, 8.0f, 8.0f, 43.0f), float4(8.0f, 8.0f, 8.0f, 8.0f),
++    float4(43.0f, 8.0f, 8.0f, 43.0f), float4(8.0f, 8.0f, 8.0f, 8.0f),
++    float4(43.0f, 43.0f, 8.0f, 43.0f), float4(8.0f, 8.0f, 8.0f, 8.0f),
++    float4(43.0f, 8.0f, 43.0f, 43.0f), float4(8.0f, 8.0f, 8.0f, 8.0f),
++    float4(25.0f, 8.0f, 8.0f, 8.0f), float4(25.0f, 8.0f, 8.0f, 8.0f),
++    float4(8.0f, 25.0f, 8.0f, 8.0f), float4(25.0f, 8.0f, 8.0f, 8.0f),
++    float4(8.0f, 8.0f, 25.0f, 8.0f), float4(25.0f, 8.0f, 8.0f, 8.0f),
++    float4(25.0f, 25.0f, 25.0f, 8.0f), float4(25.0f, 8.0f, 8.0f, 8.0f),
++    float4(8.0f, 8.0f, 8.0f, 25.0f), float4(25.0f, 8.0f, 8.0f, 8.0f),
++    float4(8.0f, 25.0f, 8.0f, 43.0f), float4(25.0f, 8.0f, 8.0f, 8.0f),
++    float4(8.0f, 43.0f, 25.0f, 43.0f), float4(25.0f, 8.0f, 8.0f, 8.0f),
++    float4(8.0f, 8.0f, 8.0f, 8.0f), float4(43.0f, 8.0f, 8.0f, 8.0f),
++    float4(43.0f, 8.0f, 8.0f, 8.0f), float4(43.0f, 8.0f, 8.0f, 8.0f),
++    float4(43.0f, 8.0f, 43.0f, 8.0f), float4(43.0f, 8.0f, 8.0f, 8.0f),
++    float4(43.0f, 8.0f, 8.0f, 43.0f), float4(43.0f, 8.0f, 8.0f, 8.0f),
++    float4(25.0f, 8.0f, 8.0f, 8.0f), float4(8.0f, 25.0f, 8.0f, 8.0f),
++    float4(8.0f, 25.0f, 8.0f, 8.0f), float4(8.0f, 25.0f, 8.0f, 8.0f),
++    float4(8.0f, 8.0f, 25.0f, 8.0f), float4(8.0f, 25.0f, 8.0f, 8.0f),
++    float4(25.0f, 8.0f, 43.0f, 8.0f), float4(8.0f, 25.0f, 8.0f, 8.0f),
++    float4(8.0f, 25.0f, 43.0f, 8.0f), float4(8.0f, 25.0f, 8.0f, 8.0f),
++    float4(8.0f, 8.0f, 8.0f, 25.0f), float4(8.0f, 25.0f, 8.0f, 8.0f),
++    float4(43.0f, 8.0f, 8.0f, 25.0f), float4(8.0f, 25.0f, 8.0f, 8.0f),
++    float4(8.0f, 43.0f, 8.0f, 25.0f), float4(8.0f, 25.0f, 8.0f, 8.0f),
++    float4(8.0f, 8.0f, 43.0f, 25.0f), float4(8.0f, 25.0f, 8.0f, 8.0f),
++    float4(25.0f, 8.0f, 8.0f, 43.0f), float4(8.0f, 25.0f, 8.0f, 8.0f),
++    float4(8.0f, 25.0f, 8.0f, 43.0f), float4(8.0f, 25.0f, 8.0f, 8.0f),
++    float4(8.0f, 8.0f, 25.0f, 43.0f), float4(8.0f, 25.0f, 8.0f, 8.0f),
++    float4(8.0f, 25.0f, 43.0f, 43.0f), float4(8.0f, 25.0f, 8.0f, 8.0f),
++    float4(8.0f, 8.0f, 8.0f, 8.0f), float4(25.0f, 25.0f, 8.0f, 8.0f),
++    float4(43.0f, 8.0f, 8.0f, 8.0f), float4(25.0f, 25.0f, 8.0f, 8.0f),
++    float4(8.0f, 43.0f, 8.0f, 8.0f), float4(25.0f, 25.0f, 8.0f, 8.0f),
++    float4(8.0f, 8.0f, 43.0f, 8.0f), float4(25.0f, 25.0f, 8.0f, 8.0f),
++    float4(43.0f, 25.0f, 8.0f, 25.0f), float4(25.0f, 25.0f, 8.0f, 8.0f),
++    float4(25.0f, 43.0f, 43.0f, 25.0f), float4(25.0f, 25.0f, 8.0f, 8.0f),
++    float4(8.0f, 8.0f, 8.0f, 43.0f), float4(25.0f, 25.0f, 8.0f, 8.0f),
++    float4(25.0f, 8.0f, 25.0f, 43.0f), float4(25.0f, 25.0f, 8.0f, 8.0f),
++    float4(25.0f, 43.0f, 8.0f, 8.0f), float4(43.0f, 25.0f, 8.0f, 8.0f),
++    float4(8.0f, 8.0f, 25.0f, 8.0f), float4(43.0f, 25.0f, 8.0f, 8.0f),
++    float4(8.0f, 8.0f, 8.0f, 25.0f), float4(43.0f, 25.0f, 8.0f, 8.0f),
++    float4(8.0f, 25.0f, 8.0f, 43.0f), float4(43.0f, 25.0f, 8.0f, 8.0f),
++    float4(8.0f, 25.0f, 43.0f, 43.0f), float4(43.0f, 25.0f, 8.0f, 8.0f),
++    float4(8.0f, 8.0f, 8.0f, 8.0f), float4(8.0f, 43.0f, 8.0f, 8.0f),
++    float4(25.0f, 25.0f, 8.0f, 8.0f), float4(8.0f, 43.0f, 8.0f, 8.0f),
++    float4(8.0f, 43.0f, 8.0f, 8.0f), float4(8.0f, 43.0f, 8.0f, 8.0f),
++    float4(8.0f, 25.0f, 25.0f, 8.0f), float4(8.0f, 43.0f, 8.0f, 8.0f),
++    float4(8.0f, 43.0f, 43.0f, 8.0f), float4(8.0f, 43.0f, 8.0f, 8.0f),
++    float4(25.0f, 8.0f, 8.0f, 25.0f), float4(8.0f, 43.0f, 8.0f, 8.0f),
++    float4(8.0f, 25.0f, 8.0f, 25.0f), float4(8.0f, 43.0f, 8.0f, 8.0f),
++    float4(8.0f, 8.0f, 25.0f, 25.0f), float4(8.0f, 43.0f, 8.0f, 8.0f),
++    float4(43.0f, 8.0f, 25.0f, 25.0f), float4(8.0f, 43.0f, 8.0f, 8.0f),
++    float4(8.0f, 43.0f, 8.0f, 43.0f), float4(8.0f, 43.0f, 8.0f, 8.0f),
++    float4(8.0f, 25.0f, 8.0f, 8.0f), float4(25.0f, 43.0f, 8.0f, 8.0f),
++    float4(8.0f, 8.0f, 8.0f, 25.0f), float4(25.0f, 43.0f, 8.0f, 8.0f),
++    float4(43.0f, 8.0f, 8.0f, 8.0f), float4(43.0f, 43.0f, 8.0f, 8.0f),
++    float4(8.0f, 25.0f, 25.0f, 8.0f), float4(43.0f, 43.0f, 8.0f, 8.0f),
++    float4(25.0f, 8.0f, 8.0f, 8.0f), float4(8.0f, 8.0f, 25.0f, 8.0f),
++    float4(8.0f, 25.0f, 8.0f, 8.0f), float4(8.0f, 8.0f, 25.0f, 8.0f),
++    float4(8.0f, 8.0f, 25.0f, 8.0f), float4(8.0f, 8.0f, 25.0f, 8.0f),
++    float4(25.0f, 8.0f, 43.0f, 8.0f), float4(8.0f, 8.0f, 25.0f, 8.0f),
++    float4(8.0f, 8.0f, 8.0f, 25.0f), float4(8.0f, 8.0f, 25.0f, 8.0f),
++    float4(8.0f, 8.0f, 43.0f, 25.0f), float4(8.0f, 8.0f, 25.0f, 8.0f),
++    float4(8.0f, 25.0f, 8.0f, 43.0f), float4(8.0f, 8.0f, 25.0f, 8.0f),
++    float4(8.0f, 8.0f, 25.0f, 43.0f), float4(8.0f, 8.0f, 25.0f, 8.0f),
++    float4(25.0f, 25.0f, 25.0f, 43.0f), float4(8.0f, 8.0f, 25.0f, 8.0f),
++    float4(8.0f, 8.0f, 8.0f, 8.0f), float4(25.0f, 8.0f, 25.0f, 8.0f),
++    float4(8.0f, 43.0f, 8.0f, 8.0f), float4(25.0f, 8.0f, 25.0f, 8.0f),
++    float4(8.0f, 8.0f, 43.0f, 8.0f), float4(25.0f, 8.0f, 25.0f, 8.0f),
++    float4(8.0f, 8.0f, 25.0f, 25.0f), float4(25.0f, 8.0f, 25.0f, 8.0f),
++    float4(43.0f, 43.0f, 25.0f, 25.0f), float4(25.0f, 8.0f, 25.0f, 8.0f),
++    float4(8.0f, 8.0f, 8.0f, 43.0f), float4(25.0f, 8.0f, 25.0f, 8.0f),
++    float4(8.0f, 25.0f, 43.0f, 8.0f), float4(43.0f, 8.0f, 25.0f, 8.0f),
++    float4(25.0f, 25.0f, 8.0f, 25.0f), float4(43.0f, 8.0f, 25.0f, 8.0f),
++    float4(8.0f, 8.0f, 8.0f, 8.0f), float4(8.0f, 25.0f, 25.0f, 8.0f),
++    float4(8.0f, 43.0f, 8.0f, 8.0f), float4(8.0f, 25.0f, 25.0f, 8.0f),
++    float4(8.0f, 8.0f, 43.0f, 8.0f), float4(8.0f, 25.0f, 25.0f, 8.0f),
++    float4(25.0f, 25.0f, 43.0f, 8.0f), float4(8.0f, 25.0f, 25.0f, 8.0f),
++    float4(25.0f, 43.0f, 8.0f, 25.0f), float4(8.0f, 25.0f, 25.0f, 8.0f),
++    float4(8.0f, 8.0f, 8.0f, 43.0f), float4(8.0f, 25.0f, 25.0f, 8.0f),
++    float4(8.0f, 43.0f, 25.0f, 8.0f), float4(25.0f, 25.0f, 25.0f, 8.0f),
++    float4(43.0f, 8.0f, 43.0f, 25.0f), float4(25.0f, 25.0f, 25.0f, 8.0f),
++    float4(8.0f, 8.0f, 8.0f, 8.0f), float4(43.0f, 25.0f, 25.0f, 8.0f),
++    float4(43.0f, 25.0f, 25.0f, 8.0f), float4(43.0f, 25.0f, 25.0f, 8.0f),
++    float4(25.0f, 8.0f, 8.0f, 8.0f), float4(8.0f, 43.0f, 25.0f, 8.0f),
++    float4(8.0f, 25.0f, 8.0f, 8.0f), float4(8.0f, 43.0f, 25.0f, 8.0f),
++    float4(8.0f, 8.0f, 25.0f, 8.0f), float4(8.0f, 43.0f, 25.0f, 8.0f),
++    float4(8.0f, 8.0f, 8.0f, 25.0f), float4(8.0f, 43.0f, 25.0f, 8.0f),
++    float4(25.0f, 8.0f, 8.0f, 43.0f), float4(8.0f, 43.0f, 25.0f, 8.0f),
++    float4(8.0f, 8.0f, 8.0f, 8.0f), float4(25.0f, 43.0f, 25.0f, 8.0f),
++    float4(25.0f, 25.0f, 8.0f, 8.0f), float4(25.0f, 43.0f, 25.0f, 8.0f),
++    float4(8.0f, 8.0f, 43.0f, 43.0f), float4(25.0f, 43.0f, 25.0f, 8.0f),
++    float4(25.0f, 8.0f, 25.0f, 25.0f), float4(43.0f, 43.0f, 25.0f, 8.0f),
++    float4(8.0f, 8.0f, 8.0f, 8.0f), float4(8.0f, 8.0f, 43.0f, 8.0f),
++    float4(43.0f, 8.0f, 8.0f, 8.0f), float4(8.0f, 8.0f, 43.0f, 8.0f),
++    float4(43.0f, 43.0f, 8.0f, 8.0f), float4(8.0f, 8.0f, 43.0f, 8.0f),
++    float4(8.0f, 25.0f, 8.0f, 25.0f), float4(8.0f, 8.0f, 43.0f, 8.0f),
++    float4(25.0f, 8.0f, 43.0f, 25.0f), float4(8.0f, 8.0f, 43.0f, 8.0f),
++    float4(8.0f, 8.0f, 8.0f, 43.0f), float4(8.0f, 8.0f, 43.0f, 8.0f),
++    float4(43.0f, 8.0f, 8.0f, 43.0f), float4(8.0f, 8.0f, 43.0f, 8.0f),
++    float4(25.0f, 43.0f, 43.0f, 8.0f), float4(25.0f, 8.0f, 43.0f, 8.0f),
++    float4(8.0f, 43.0f, 8.0f, 25.0f), float4(25.0f, 8.0f, 43.0f, 8.0f),
++    float4(8.0f, 8.0f, 8.0f, 8.0f), float4(43.0f, 8.0f, 43.0f, 8.0f),
++    float4(43.0f, 8.0f, 8.0f, 8.0f), float4(43.0f, 8.0f, 43.0f, 8.0f),
++    float4(25.0f, 8.0f, 8.0f, 8.0f), float4(8.0f, 25.0f, 43.0f, 8.0f),
++    float4(8.0f, 25.0f, 8.0f, 8.0f), float4(8.0f, 25.0f, 43.0f, 8.0f),
++    float4(8.0f, 8.0f, 25.0f, 8.0f), float4(8.0f, 25.0f, 43.0f, 8.0f),
++    float4(8.0f, 8.0f, 8.0f, 25.0f), float4(8.0f, 25.0f, 43.0f, 8.0f),
++    float4(43.0f, 25.0f, 25.0f, 25.0f), float4(8.0f, 25.0f, 43.0f, 8.0f),
++    float4(8.0f, 8.0f, 8.0f, 8.0f), float4(25.0f, 25.0f, 43.0f, 8.0f),
++    float4(25.0f, 8.0f, 8.0f, 25.0f), float4(25.0f, 25.0f, 43.0f, 8.0f),
++    float4(8.0f, 25.0f, 43.0f, 25.0f), float4(25.0f, 25.0f, 43.0f, 8.0f),
++    float4(8.0f, 8.0f, 25.0f, 43.0f), float4(43.0f, 25.0f, 43.0f, 8.0f),
++    float4(8.0f, 43.0f, 8.0f, 8.0f), float4(8.0f, 43.0f, 43.0f, 8.0f),
++    float4(8.0f, 8.0f, 43.0f, 8.0f), float4(8.0f, 43.0f, 43.0f, 8.0f),
++    float4(8.0f, 25.0f, 25.0f, 43.0f), float4(8.0f, 43.0f, 43.0f, 8.0f),
++    float4(8.0f, 25.0f, 8.0f, 25.0f), float4(43.0f, 43.0f, 43.0f, 8.0f),
++    float4(25.0f, 8.0f, 8.0f, 8.0f), float4(8.0f, 8.0f, 8.0f, 25.0f),
++    float4(8.0f, 25.0f, 8.0f, 8.0f), float4(8.0f, 8.0f, 8.0f, 25.0f),
++    float4(8.0f, 8.0f, 25.0f, 8.0f), float4(8.0f, 8.0f, 8.0f, 25.0f),
++    float4(8.0f, 43.0f, 25.0f, 8.0f), float4(8.0f, 8.0f, 8.0f, 25.0f),
++    float4(25.0f, 8.0f, 43.0f, 8.0f), float4(8.0f, 8.0f, 8.0f, 25.0f),
++    float4(8.0f, 25.0f, 43.0f, 8.0f), float4(8.0f, 8.0f, 8.0f, 25.0f),
++    float4(8.0f, 8.0f, 8.0f, 25.0f), float4(8.0f, 8.0f, 8.0f, 25.0f),
++    float4(8.0f, 43.0f, 8.0f, 25.0f), float4(8.0f, 8.0f, 8.0f, 25.0f),
++    float4(43.0f, 25.0f, 25.0f, 25.0f), float4(8.0f, 8.0f, 8.0f, 25.0f),
++    float4(8.0f, 8.0f, 43.0f, 25.0f), float4(8.0f, 8.0f, 8.0f, 25.0f),
++    float4(25.0f, 8.0f, 8.0f, 43.0f), float4(8.0f, 8.0f, 8.0f, 25.0f),
++    float4(8.0f, 25.0f, 8.0f, 43.0f), float4(8.0f, 8.0f, 8.0f, 25.0f),
++    float4(8.0f, 8.0f, 25.0f, 43.0f), float4(8.0f, 8.0f, 8.0f, 25.0f),
++    float4(8.0f, 8.0f, 8.0f, 8.0f), float4(25.0f, 8.0f, 8.0f, 25.0f),
++    float4(8.0f, 8.0f, 43.0f, 8.0f), float4(25.0f, 8.0f, 8.0f, 25.0f),
++    float4(25.0f, 8.0f, 43.0f, 25.0f), float4(25.0f, 8.0f, 8.0f, 25.0f),
++    float4(8.0f, 8.0f, 8.0f, 43.0f), float4(25.0f, 8.0f, 8.0f, 25.0f),
++    float4(25.0f, 25.0f, 8.0f, 43.0f), float4(25.0f, 8.0f, 8.0f, 25.0f),
++    float4(25.0f, 8.0f, 8.0f, 8.0f), float4(43.0f, 8.0f, 8.0f, 25.0f),
++    float4(8.0f, 8.0f, 25.0f, 8.0f), float4(43.0f, 8.0f, 8.0f, 25.0f),
++    float4(8.0f, 43.0f, 8.0f, 25.0f), float4(43.0f, 8.0f, 8.0f, 25.0f),
++    float4(43.0f, 25.0f, 25.0f, 25.0f), float4(43.0f, 8.0f, 8.0f, 25.0f),
++    float4(8.0f, 43.0f, 43.0f, 25.0f), float4(43.0f, 8.0f, 8.0f, 25.0f),
++    float4(8.0f, 8.0f, 8.0f, 8.0f), float4(8.0f, 25.0f, 8.0f, 25.0f),
++    float4(8.0f, 43.0f, 8.0f, 8.0f), float4(8.0f, 25.0f, 8.0f, 25.0f),
++    float4(8.0f, 8.0f, 43.0f, 8.0f), float4(8.0f, 25.0f, 8.0f, 25.0f),
++    float4(8.0f, 8.0f, 8.0f, 43.0f), float4(8.0f, 25.0f, 8.0f, 25.0f),
++    float4(25.0f, 43.0f, 25.0f, 43.0f), float4(8.0f, 25.0f, 8.0f, 25.0f),
++    float4(43.0f, 8.0f, 25.0f, 8.0f), float4(25.0f, 25.0f, 8.0f, 25.0f),
++    float4(8.0f, 25.0f, 43.0f, 8.0f), float4(25.0f, 25.0f, 8.0f, 25.0f),
++    float4(8.0f, 8.0f, 8.0f, 8.0f), float4(43.0f, 25.0f, 8.0f, 25.0f),
++    float4(25.0f, 8.0f, 8.0f, 8.0f), float4(8.0f, 43.0f, 8.0f, 25.0f),
++    float4(8.0f, 25.0f, 8.0f, 8.0f), float4(8.0f, 43.0f, 8.0f, 25.0f),
++    float4(8.0f, 8.0f, 25.0f, 8.0f), float4(8.0f, 43.0f, 8.0f, 25.0f),
++    float4(8.0f, 8.0f, 8.0f, 25.0f), float4(8.0f, 43.0f, 8.0f, 25.0f),
++    float4(25.0f, 25.0f, 8.0f, 25.0f), float4(8.0f, 43.0f, 8.0f, 25.0f),
++    float4(8.0f, 8.0f, 8.0f, 8.0f), float4(25.0f, 43.0f, 8.0f, 25.0f),
++    float4(8.0f, 43.0f, 25.0f, 25.0f), float4(25.0f, 43.0f, 8.0f, 25.0f),
++    float4(25.0f, 8.0f, 43.0f, 25.0f), float4(25.0f, 43.0f, 8.0f, 25.0f),
++    float4(43.0f, 8.0f, 8.0f, 43.0f), float4(25.0f, 43.0f, 8.0f, 25.0f),
++    float4(25.0f, 25.0f, 8.0f, 25.0f), float4(43.0f, 43.0f, 8.0f, 25.0f),
++    float4(8.0f, 8.0f, 25.0f, 43.0f), float4(43.0f, 43.0f, 8.0f, 25.0f),
++    float4(8.0f, 8.0f, 8.0f, 8.0f), float4(8.0f, 8.0f, 25.0f, 25.0f),
++    float4(8.0f, 43.0f, 8.0f, 8.0f), float4(8.0f, 8.0f, 25.0f, 25.0f),
++    float4(25.0f, 8.0f, 25.0f, 8.0f), float4(8.0f, 8.0f, 25.0f, 25.0f),
++    float4(25.0f, 43.0f, 25.0f, 8.0f), float4(8.0f, 8.0f, 25.0f, 25.0f),
++    float4(8.0f, 8.0f, 43.0f, 8.0f), float4(8.0f, 8.0f, 25.0f, 25.0f),
++    float4(8.0f, 8.0f, 8.0f, 43.0f), float4(8.0f, 8.0f, 25.0f, 25.0f),
++    float4(8.0f, 43.0f, 8.0f, 43.0f), float4(8.0f, 8.0f, 25.0f, 25.0f),
++    float4(8.0f, 25.0f, 8.0f, 8.0f), float4(25.0f, 8.0f, 25.0f, 25.0f),
++    float4(43.0f, 8.0f, 8.0f, 25.0f), float4(25.0f, 8.0f, 25.0f, 25.0f),
++    float4(8.0f, 25.0f, 43.0f, 43.0f), float4(25.0f, 8.0f, 25.0f, 25.0f),
++    float4(25.0f, 8.0f, 25.0f, 43.0f), float4(43.0f, 8.0f, 25.0f, 25.0f),
++    float4(8.0f, 8.0f, 25.0f, 43.0f), float4(8.0f, 25.0f, 25.0f, 25.0f),
++    float4(43.0f, 8.0f, 25.0f, 43.0f), float4(8.0f, 25.0f, 25.0f, 25.0f),
++    float4(43.0f, 43.0f, 8.0f, 8.0f), float4(25.0f, 25.0f, 25.0f, 25.0f),
++    float4(25.0f, 8.0f, 8.0f, 8.0f), float4(43.0f, 25.0f, 25.0f, 25.0f),
++    float4(8.0f, 25.0f, 25.0f, 25.0f), float4(43.0f, 25.0f, 25.0f, 25.0f),
++    float4(8.0f, 8.0f, 8.0f, 8.0f), float4(8.0f, 43.0f, 25.0f, 25.0f),
++    float4(25.0f, 8.0f, 25.0f, 8.0f), float4(8.0f, 43.0f, 25.0f, 25.0f),
++    float4(25.0f, 43.0f, 25.0f, 8.0f), float4(8.0f, 43.0f, 25.0f, 25.0f),
++    float4(8.0f, 25.0f, 43.0f, 25.0f), float4(8.0f, 43.0f, 25.0f, 25.0f),
++    float4(8.0f, 8.0f, 8.0f, 25.0f), float4(25.0f, 43.0f, 25.0f, 25.0f),
++    float4(8.0f, 43.0f, 8.0f, 8.0f), float4(43.0f, 43.0f, 25.0f, 25.0f),
++    float4(8.0f, 25.0f, 8.0f, 8.0f), float4(8.0f, 8.0f, 43.0f, 25.0f),
++    float4(8.0f, 8.0f, 25.0f, 8.0f), float4(8.0f, 8.0f, 43.0f, 25.0f),
++    float4(8.0f, 8.0f, 8.0f, 25.0f), float4(8.0f, 8.0f, 43.0f, 25.0f),
++    float4(8.0f, 43.0f, 43.0f, 25.0f), float4(8.0f, 8.0f, 43.0f, 25.0f),
++    float4(8.0f, 8.0f, 8.0f, 8.0f), float4(25.0f, 8.0f, 43.0f, 25.0f),
++    float4(25.0f, 25.0f, 25.0f, 25.0f), float4(25.0f, 8.0f, 43.0f, 25.0f),
++    float4(8.0f, 43.0f, 25.0f, 8.0f), float4(43.0f, 8.0f, 43.0f, 25.0f),
++    float4(8.0f, 8.0f, 43.0f, 25.0f), float4(43.0f, 8.0f, 43.0f, 25.0f),
++    float4(8.0f, 8.0f, 8.0f, 8.0f), float4(8.0f, 25.0f, 43.0f, 25.0f),
++    float4(25.0f, 25.0f, 8.0f, 8.0f), float4(8.0f, 25.0f, 43.0f, 25.0f),
++    float4(8.0f, 8.0f, 25.0f, 8.0f), float4(25.0f, 25.0f, 43.0f, 25.0f),
++    float4(43.0f, 8.0f, 25.0f, 8.0f), float4(25.0f, 25.0f, 43.0f, 25.0f),
++    float4(8.0f, 25.0f, 8.0f, 43.0f), float4(25.0f, 25.0f, 43.0f, 25.0f),
++    float4(43.0f, 8.0f, 8.0f, 25.0f), float4(8.0f, 43.0f, 43.0f, 25.0f),
++    float4(8.0f, 8.0f, 8.0f, 8.0f), float4(8.0f, 8.0f, 8.0f, 43.0f),
++    float4(43.0f, 8.0f, 8.0f, 8.0f), float4(8.0f, 8.0f, 8.0f, 43.0f),
++    float4(43.0f, 43.0f, 8.0f, 8.0f), float4(8.0f, 8.0f, 8.0f, 43.0f),
++    float4(25.0f, 8.0f, 8.0f, 25.0f), float4(8.0f, 8.0f, 8.0f, 43.0f),
++    float4(43.0f, 8.0f, 8.0f, 43.0f), float4(8.0f, 8.0f, 8.0f, 43.0f),
++    float4(8.0f, 25.0f, 8.0f, 8.0f), float4(25.0f, 8.0f, 8.0f, 43.0f),
++    float4(8.0f, 43.0f, 25.0f, 8.0f), float4(25.0f, 8.0f, 8.0f, 43.0f),
++    float4(8.0f, 8.0f, 8.0f, 25.0f), float4(25.0f, 8.0f, 8.0f, 43.0f),
++    float4(25.0f, 8.0f, 25.0f, 8.0f), float4(43.0f, 8.0f, 8.0f, 43.0f),
++    float4(25.0f, 8.0f, 8.0f, 8.0f), float4(8.0f, 25.0f, 8.0f, 43.0f),
++    float4(8.0f, 25.0f, 8.0f, 8.0f), float4(8.0f, 25.0f, 8.0f, 43.0f),
++    float4(8.0f, 8.0f, 25.0f, 8.0f), float4(8.0f, 25.0f, 8.0f, 43.0f),
++    float4(25.0f, 25.0f, 25.0f, 8.0f), float4(8.0f, 25.0f, 8.0f, 43.0f),
++    float4(8.0f, 8.0f, 8.0f, 25.0f), float4(8.0f, 25.0f, 8.0f, 43.0f),
++    float4(8.0f, 8.0f, 43.0f, 25.0f), float4(8.0f, 25.0f, 8.0f, 43.0f),
++    float4(8.0f, 8.0f, 8.0f, 8.0f), float4(25.0f, 25.0f, 8.0f, 43.0f),
++    float4(43.0f, 25.0f, 8.0f, 25.0f), float4(25.0f, 25.0f, 8.0f, 43.0f),
++    float4(8.0f, 25.0f, 25.0f, 43.0f), float4(25.0f, 25.0f, 8.0f, 43.0f),
++    float4(25.0f, 43.0f, 8.0f, 8.0f), float4(43.0f, 25.0f, 8.0f, 43.0f),
++    float4(8.0f, 8.0f, 8.0f, 25.0f), float4(43.0f, 25.0f, 8.0f, 43.0f),
++    float4(8.0f, 8.0f, 43.0f, 25.0f), float4(43.0f, 25.0f, 8.0f, 43.0f),
++    float4(43.0f, 8.0f, 8.0f, 8.0f), float4(8.0f, 43.0f, 8.0f, 43.0f),
++    float4(8.0f, 25.0f, 8.0f, 8.0f), float4(25.0f, 43.0f, 8.0f, 43.0f),
++    float4(25.0f, 8.0f, 25.0f, 8.0f), float4(43.0f, 43.0f, 8.0f, 43.0f),
++    float4(8.0f, 25.0f, 8.0f, 8.0f), float4(8.0f, 8.0f, 25.0f, 43.0f),
++    float4(8.0f, 8.0f, 25.0f, 8.0f), float4(8.0f, 8.0f, 25.0f, 43.0f),
++    float4(8.0f, 25.0f, 43.0f, 8.0f), float4(8.0f, 8.0f, 25.0f, 43.0f),
++    float4(8.0f, 8.0f, 8.0f, 25.0f), float4(8.0f, 8.0f, 25.0f, 43.0f),
++    float4(25.0f, 8.0f, 43.0f, 43.0f), float4(8.0f, 8.0f, 25.0f, 43.0f),
++    float4(43.0f, 25.0f, 25.0f, 8.0f), float4(25.0f, 8.0f, 25.0f, 43.0f),
++    float4(8.0f, 8.0f, 8.0f, 43.0f), float4(25.0f, 8.0f, 25.0f, 43.0f),
++    float4(25.0f, 25.0f, 8.0f, 25.0f), float4(43.0f, 8.0f, 25.0f, 43.0f),
++    float4(8.0f, 8.0f, 8.0f, 8.0f), float4(8.0f, 25.0f, 25.0f, 43.0f),
++    float4(43.0f, 8.0f, 43.0f, 8.0f), float4(8.0f, 25.0f, 25.0f, 43.0f),
++    float4(8.0f, 25.0f, 8.0f, 25.0f), float4(8.0f, 25.0f, 25.0f, 43.0f),
++    float4(25.0f, 8.0f, 25.0f, 25.0f), float4(25.0f, 25.0f, 25.0f, 43.0f),
++    float4(25.0f, 8.0f, 8.0f, 43.0f), float4(8.0f, 43.0f, 25.0f, 43.0f),
++    float4(8.0f, 8.0f, 43.0f, 8.0f), float4(25.0f, 43.0f, 25.0f, 43.0f),
++    float4(43.0f, 8.0f, 8.0f, 8.0f), float4(8.0f, 8.0f, 43.0f, 43.0f),
++    float4(8.0f, 8.0f, 25.0f, 25.0f), float4(8.0f, 8.0f, 43.0f, 43.0f),
++    float4(25.0f, 25.0f, 8.0f, 43.0f), float4(8.0f, 8.0f, 43.0f, 43.0f),
++    float4(25.0f, 43.0f, 8.0f, 8.0f), float4(25.0f, 8.0f, 43.0f, 43.0f),
++    float4(8.0f, 8.0f, 8.0f, 8.0f), float4(43.0f, 8.0f, 43.0f, 43.0f),
++    float4(8.0f, 43.0f, 25.0f, 8.0f), float4(8.0f, 25.0f, 43.0f, 43.0f),
++    float4(8.0f, 8.0f, 25.0f, 25.0f), float4(8.0f, 43.0f, 43.0f, 43.0f),
++    float4(8.0f, 25.0f, 8.0f, 8.0f), float4(25.0f, 43.0f, 43.0f, 43.0f),
++};
++// ======================= iq2_xxs GEMV variants, round 10b (Skippy dspark)
++//
++// GGML_METAL_IQ2XXS_MV=<mode>[_bal] selects kernel_mul_mv_iq2_xxs_f32_v2<mode>_<bal|nobal>.
++// <mode> fixes the arithmetic of one 32-element chunk sum (4 lattice vectors x 8 elements):
++//   ref  : reference arithmetic (byte codebook + sign table in threadgroup memory, sign via select)
++//   ns   : ref without the sign                                                 ablation, NOT bit-identical
++//   ng   : ref with value = (float) aux8[l] (no codebook load)                  ablation, NOT bit-identical
++//   bare : no codebook, no sign                                                 ablation, NOT bit-identical
++//   cg   : ref arithmetic, codebook read straight from constant memory (no threadgroup copy)
++//   f16t : 16 KB float table in threadgroup memory with the sign folded in; scalar loads only
++//   f16c : the same 16 KB table in constant memory
++//   mk   : 8 KB float codebook + 8 KB sign-mask table in threadgroup memory, sign applied by xor
++//   mkc  : the same two tables in constant memory
++// ref/cg/f16t/f16c/mk/mkc are bit-identical to the reference: every product is exactly the
++// reference's fl(grid*y) up to an exact sign flip, accumulated in the same order with the same fma.
++// Only scalar loads are used at divergent addresses (scattered vector loads from threadgroup
++// memory serialized in the round-10 v1 kernel).
++// _bal : balanced chunk->lane handoff. The reference hands lanes 0..(nb32 mod 32)-1 one chunk more
++//        than the rest (K=2304: 72 chunks over 32 lanes = 3 vs 2, a 1.33x lane imbalance). With
++//        _bal the nr0*nb32 (row, chunk) sums are dealt round-robin to the 32 lanes; the lane that
++//        owns a row's chunk chain in the reference (chunks ix, ix+32, ...) then accumulates
++//        fma(d, sum, sumf) in exactly the reference order, so partial chains and the simd_sum tree
++//        are unchanged. Non-split shapes only.
++
++enum { IQ2V_ref = 0, IQ2V_ns, IQ2V_ng, IQ2V_bare, IQ2V_cg, IQ2V_f16t, IQ2V_f16c, IQ2V_mk, IQ2V_mkc, IQ2V_ru, IQ2V_rm, IQ2V_f4t, IQ2V_f4c, IQ2V_g64, IQ2V_g64m };
++
++// the reference chunk sum: sum = fl(sum + s*fl(grid*y)), s = +-1
++inline float iq2v_sum_ref(threadgroup const uint8_t * svalues, threadgroup const uint8_t * ssigns,
++                          device const uint8_t * aux8, const uint32_t aux32, thread const float * yl) {
++    float sum = 0;
++    for (short l = 0; l < 4; ++l) {
++        const threadgroup uint8_t * grid = (threadgroup uint8_t *)(svalues + 8*aux8[l]);
++        const uint8_t signs = ssigns[(aux32 >> 7*l) & 127];
++        for (short j = 0; j < 8; ++j) {
++            sum += yl[8*l + j] * grid[j] * (signs & kmask_iq2xs[j] ? -1.f : 1.f);
++        }
++    }
++    return sum;
++}
++
++// ablations: the same code shape with one cost removed
++template<int mode>
++inline float iq2v_sum_abl(threadgroup const uint8_t * svalues, threadgroup const uint8_t * ssigns,
++                          device const uint8_t * aux8, const uint32_t aux32, thread const float * yl) {
++    float sum = 0;
++    for (short l = 0; l < 4; ++l) {
++        const threadgroup uint8_t * grid = (threadgroup uint8_t *)(svalues + 8*aux8[l]);
++        const uint8_t signs = ssigns[(aux32 >> 7*l) & 127];
++        const float gv = (float) aux8[l];
++        for (short j = 0; j < 8; ++j) {
++            if constexpr (mode == IQ2V_bare) {
++                sum += yl[8*l + j] * gv;
++            } else if constexpr (mode == IQ2V_ng) {
++                sum += yl[8*l + j] * gv * (signs & kmask_iq2xs[j] ? -1.f : 1.f);
++            } else {
++                const float g = (float) grid[j];
++                if constexpr (mode == IQ2V_ns) {
++                    sum += yl[8*l + j] * g;
++                } else {
++                    sum += yl[8*l + j] * g * (signs & kmask_iq2xs[j] ? -1.f : 1.f);
++                }
++            }
++        }
++    }
++    return sum;
++}
++
++// reference arithmetic with the codebook in constant memory
++inline float iq2v_sum_cg(device const uint8_t * aux8, const uint32_t aux32, thread const float * yl) {
++    constant uint8_t * svalues = (constant uint8_t *) iq2xxs_grid;
++    float sum = 0;
++    for (short l = 0; l < 4; ++l) {
++        constant uint8_t * grid = svalues + 8*aux8[l];
++        const uint8_t signs = ksigns_iq2xs[(aux32 >> 7*l) & 127];
++        for (short j = 0; j < 8; ++j) {
++            sum += yl[8*l + j] * grid[j] * (signs & kmask_iq2xs[j] ? -1.f : 1.f);
++        }
++    }
++    return sum;
++}
++
++// folded float table: T[(v*8+j)*2 + s] = s ? -grid : grid
++template<typename P>
++inline float iq2v_sum_f16(P tab, device const uint8_t * aux8, const uint32_t aux32, thread const float * yl) {
++    float sum = 0;
++    for (short l = 0; l < 4; ++l) {
++        P base = tab + 16*aux8[l];
++        const uint8_t signs = ksigns_iq2xs[(aux32 >> 7*l) & 127];
++        for (short j = 0; j < 8; ++j) {
++            sum += yl[8*l + j] * base[2*j + ((signs >> j) & 1)];
++        }
++    }
++    return sum;
++}
++
++// float codebook + sign-bit masks: fl(grid*y) with its sign bit flipped
++template<typename PG, typename PM>
++inline float iq2v_sum_mk(PG gtab, PM mtab, device const uint8_t * aux8, const uint32_t aux32, thread const float * yl) {
++    float sum = 0;
++    for (short l = 0; l < 4; ++l) {
++        PG g = gtab + 8*aux8[l];
++        PM m = mtab + 8*ksigns_iq2xs[(aux32 >> 7*l) & 127];
++        for (short j = 0; j < 8; ++j) {
++            const float p = yl[8*l + j] * g[j];
++            sum += as_type<float>(as_type<uint>(p) ^ m[j]);
++        }
++    }
++    return sum;
++}
++
++
++// The reference keeps yl in scratch memory because its l loop is rolled (the j loop is not), so
++// every element pays a scratch load. These variants call the lattice-vector body with a constant l
++// (a real unroll), keep the running sum by reference so the 32-element chain is unchanged, and
++// optionally replace the reference's four sign ops (and, icmp, fneg, select) by a running 1-bit mask:
++//   p ^= m << 31; m >>= 1      (xor on the sign bit is an exact negation)
++// sign_mode 0 = reference select, 1 = running mask.
++template<int sign_mode, int l>
++inline void iq2v_lat(thread float & sum, threadgroup const uint8_t * svalues, threadgroup const uint8_t * ssigns,
++                     device const uint8_t * aux8, const uint32_t aux32, thread const float * yl) {
++    const threadgroup uint8_t * grid = svalues + 8*aux8[l];
++    const uint8_t signs = ssigns[(aux32 >> 7*l) & 127];
++    uint m = signs;
++    #pragma unroll
++    for (short j = 0; j < 8; ++j) {
++        float p = yl[8*l + j] * (float) grid[j];
++        if constexpr (sign_mode == 0) {
++            p = p * (signs & kmask_iq2xs[j] ? -1.f : 1.f);
++        } else {
++            p = as_type<float>(as_type<uint>(p) ^ (m << 31));
++            m >>= 1;
++        }
++        sum += p;
++    }
++}
++
++template<int sign_mode>
++inline float iq2v_sum_ru(threadgroup const uint8_t * svalues, threadgroup const uint8_t * ssigns,
++                         device const uint8_t * aux8, const uint32_t aux32, thread const float * yl) {
++    float sum = 0;
++    iq2v_lat<sign_mode, 0>(sum, svalues, ssigns, aux8, aux32, yl);
++    iq2v_lat<sign_mode, 1>(sum, svalues, ssigns, aux8, aux32, yl);
++    iq2v_lat<sign_mode, 2>(sum, svalues, ssigns, aux8, aux32, yl);
++    iq2v_lat<sign_mode, 3>(sum, svalues, ssigns, aux8, aux32, yl);
++    return sum;
++}
++
++// the lattice vector as one 64-bit load of iq2xxs_grid (no threadgroup copy), bytes extracted by shift
++template<int sign_mode, int l>
++inline void iq2v_lat_g64(thread float & sum, device const uint8_t * aux8, const uint32_t aux32, thread const float * yl) {
++    const uint64_t g8 = iq2xxs_grid[aux8[l]];
++    const uint8_t signs = ksigns_iq2xs[(aux32 >> 7*l) & 127];
++    uint m = signs;
++    #pragma unroll
++    for (short j = 0; j < 8; ++j) {
++        const uint8_t gj = (uint8_t) (g8 >> (8*j));
++        float p = yl[8*l + j] * (float) gj;
++        if constexpr (sign_mode == 0) {
++            p = p * (signs & kmask_iq2xs[j] ? -1.f : 1.f);
++        } else {
++            p = as_type<float>(as_type<uint>(p) ^ (m << 31));
++            m >>= 1;
++        }
++        sum += p;
++    }
++}
++
++template<int sign_mode>
++inline float iq2v_sum_g64(device const uint8_t * aux8, const uint32_t aux32, thread const float * yl) {
++    float sum = 0;
++    iq2v_lat_g64<sign_mode, 0>(sum, aux8, aux32, yl);
++    iq2v_lat_g64<sign_mode, 1>(sum, aux8, aux32, yl);
++    iq2v_lat_g64<sign_mode, 2>(sum, aux8, aux32, yl);
++    iq2v_lat_g64<sign_mode, 3>(sum, aux8, aux32, yl);
++    return sum;
++}
++
++// float codebook as two float4 per lattice vector (no byte loads, no convert), running mask
++template<typename P>
++inline float iq2v_sum_f4(P tab, device const uint8_t * aux8, const uint32_t aux32, thread const float * yl) {
++    float sum = 0;
++    #pragma unroll
++    for (short l = 0; l < 4; ++l) {
++        const float4 g0 = tab[2*aux8[l]];
++        const float4 g1 = tab[2*aux8[l] + 1];
++        uint m = ksigns_iq2xs[(aux32 >> 7*l) & 127];
++        #pragma unroll
++        for (short j = 0; j < 8; ++j) {
++            const float g = j < 4 ? g0[j] : g1[j - 4];
++            float p = yl[8*l + j] * g;
++            p = as_type<float>(as_type<uint>(p) ^ (m << 31));
++            m >>= 1;
++            sum += p;
++        }
++    }
++    return sum;
++}
++
++template<int nr0, int mode, int bal /* 0 = reference mapping, 1 = round-robin handoff, 2 = owner/helper handoff */, typename args_t>
++void kernel_mul_mv_iq2_xxs_f32_v2_impl(
++        args_t args,
++        device const char * src0,
++        device const char * src1,
++        device       char * dst,
++        threadgroup  char * shmem,
++        uint3  tgpig,
++        ushort tiisg,
++        ushort sgitg) {
++    const short NSG = FC_mul_mv_nsg;
++
++    const int nb = args.ne00/QK_K;
++
++    const int r0 = tgpig.x;
++    const int r1 = tgpig.y;
++    const int im = tgpig.z;
++
++    const int first_row = (r0 * NSG + sgitg) * nr0;
++
++    const uint i12 = im%FC_mul_mv_ne12;
++    const uint i13 = im/FC_mul_mv_ne12;
++
++    const int nb32 = nb * (QK_K / 32);
++
++    const short ix = tiisg;
++
++    const uint64_t offset0 = first_row*args.nb01 + (i12/FC_mul_mv_r2)*args.nb02 + (i13/FC_mul_mv_r3)*args.nb03;
++    const uint64_t offset1 = r1*args.nb11 + i12*args.nb12 + i13*args.nb13;
++
++    device const block_iq2_xxs * x = (device const block_iq2_xxs *) (src0 + offset0);
++    device const float         * y = (device const float *) (src1 + offset1);
++
++    constexpr bool k_ref_tables = mode == IQ2V_ref || mode == IQ2V_ns || mode == IQ2V_ng || mode == IQ2V_bare || mode == IQ2V_ru || mode == IQ2V_rm;
++    constexpr size_t k_tab_bytes = mode == IQ2V_f16t ? 256*8*2*sizeof(float) : mode == IQ2V_mk ? 2*256*8*sizeof(float) : mode == IQ2V_f4t ? 256*8*sizeof(float) : 0;
++    constexpr size_t k_base_bytes = k_ref_tables ? 256*8 + 128 : 0;
++    constexpr size_t k_hand_bytes = bal == 1 ? 0 : bal == 2 ? 24*2*sizeof(float) : 0;   // bal 1 sizes it at dispatch (nb32-dependent)
++    threadgroup char * tg = shmem;
++    threadgroup float * hand = (threadgroup float *)(tg + k_base_bytes + k_tab_bytes);   // bal 1: NSG*nr0*nb32 pairs; bal 2: NSG*24*3 pairs
++
++    {
++        const int nth = 32*NSG;
++        const int tid = 32*sgitg + tiisg;
++        if constexpr (k_ref_tables) {
++            threadgroup uint64_t * svalues = (threadgroup uint64_t *)(tg);
++            threadgroup uint8_t  * ssigns  = (threadgroup uint8_t  *)(svalues + 256);
++            int nval = 4;
++            int pos  = tid*nval;
++            for (int i = 0; i < nval; ++i) svalues[pos + i] = iq2xxs_grid[pos + i];
++            nval = 2;
++            pos  = tid*nval;
++            for (int i = 0; i < nval; ++i) ssigns[pos+i] = ksigns_iq2xs[pos+i];
++        } else if constexpr (mode == IQ2V_f16t) {
++            threadgroup float * tab = (threadgroup float *)(tg);
++            for (int i = tid; i < 256*8; i += nth) {
++                const float g = (float) iq2v_grid_f32[i];
++                tab[2*i] = g;
++                tab[2*i + 1] = -g;
++            }
++        } else if constexpr (mode == IQ2V_f4t) {
++            threadgroup float4 * tab = (threadgroup float4 *)(tg);
++            for (int i = tid; i < 2*256; i += nth) {
++                tab[i] = iq2v_grid_f4[i];
++            }
++        } else if constexpr (mode == IQ2V_mk) {
++            threadgroup float * gtab = (threadgroup float *)(tg);
++            threadgroup uint  * mtab = (threadgroup uint  *)(gtab + 256*8);
++            for (int i = tid; i < 256*8; i += nth) {
++                gtab[i] = iq2v_grid_f32[i];
++                mtab[i] = iq2v_sign_mask[i];
++            }
++        }
++        if constexpr (k_base_bytes || k_tab_bytes) {
++            threadgroup_barrier(mem_flags::mem_threadgroup);
++        }
++    }
++
++    float yl[32];
++    float sumf[nr0]={0.f};
++
++    // chunk sum of block row xr, chunk ib: d = fl(db*(0.5+n)), sum over the 32 elements
++    auto chunk = [&](device const block_iq2_xxs * xr, const int ib, thread const float * yl) -> float2 {
++        device const uint16_t * q2 = xr->qs + 4 * ib;
++        device const uint8_t * aux8 = (device const uint8_t *) q2;
++        const uint32_t aux32 = q2[2] | (q2[3] << 16);
++        const float d = (float) xr->d * (0.5f + (aux32 >> 28));
++        float sum;
++        if constexpr (mode == IQ2V_ref) {
++            sum = iq2v_sum_ref((threadgroup const uint8_t *) tg, (threadgroup const uint8_t *) tg + 256*8, aux8, aux32, yl);
++        } else if constexpr (mode == IQ2V_ns || mode == IQ2V_ng || mode == IQ2V_bare) {
++            sum = iq2v_sum_abl<mode>((threadgroup const uint8_t *) tg, (threadgroup const uint8_t *) tg + 256*8, aux8, aux32, yl);
++        } else if constexpr (mode == IQ2V_ru) {
++            sum = iq2v_sum_ru<0>((threadgroup const uint8_t *) tg, (threadgroup const uint8_t *) tg + 256*8, aux8, aux32, yl);
++        } else if constexpr (mode == IQ2V_rm) {
++            sum = iq2v_sum_ru<1>((threadgroup const uint8_t *) tg, (threadgroup const uint8_t *) tg + 256*8, aux8, aux32, yl);
++        } else if constexpr (mode == IQ2V_g64) {
++            sum = iq2v_sum_g64<0>(aux8, aux32, yl);
++        } else if constexpr (mode == IQ2V_g64m) {
++            sum = iq2v_sum_g64<1>(aux8, aux32, yl);
++        } else if constexpr (mode == IQ2V_f4t) {
++            sum = iq2v_sum_f4((threadgroup const float4 *) tg, aux8, aux32, yl);
++        } else if constexpr (mode == IQ2V_f4c) {
++            sum = iq2v_sum_f4((constant float4 *) iq2v_grid_f4, aux8, aux32, yl);
++        } else if constexpr (mode == IQ2V_cg) {
++            sum = iq2v_sum_cg(aux8, aux32, yl);
++        } else if constexpr (mode == IQ2V_f16t) {
++            sum = iq2v_sum_f16((threadgroup const float *) tg, aux8, aux32, yl);
++        } else if constexpr (mode == IQ2V_f16c) {
++            sum = iq2v_sum_f16((constant float *) iq2v_f16_tab, aux8, aux32, yl);
++        } else if constexpr (mode == IQ2V_mk) {
++            sum = iq2v_sum_mk((threadgroup const float *) tg, (threadgroup const uint *) ((threadgroup const float *) tg + 256*8), aux8, aux32, yl);
++        } else {
++            sum = iq2v_sum_mk((constant float *) iq2v_grid_f32, (constant uint *) iq2v_sign_mask, aux8, aux32, yl);
++        }
++        return float2(d, sum);
++    };
++
++    if constexpr (bal == 0) {
++        // the reference mapping: every lane computes its chunks (ix, ix+32, ...) for all nr0 rows
++        device const float * y4 = y + 32 * ix;
++
++        for (int ib32 = ix; ib32 < nb32; ib32 += 32) {
++            for (short i = 0; i < 32; ++i) {
++                yl[i] = y4[i];
++            }
++
++            const int ibl = ib32 / (QK_K / 32);
++            const int ib  = ib32 % (QK_K / 32);
++
++            device const block_iq2_xxs * xr = x + ibl;
++
++            for (short row = 0; row < nr0; ++row) {
++                const float2 ds = chunk(xr, ib, yl);
++                sumf[row] = fma(ds.x, ds.y, sumf[row]);
++
++                xr = (device const block_iq2_xxs *)((device const char *) xr + args.nb01);
++            }
++
++            y4 += 32 * 32;
++        }
++    } else if constexpr (bal == 1) {
++        // round-robin handoff: chunk-row p = row*nb32 + chunk goes to lane p % 32
++        const int P = nr0 * nb32;
++        threadgroup float * h = hand + (size_t) 2*sgitg*P;
++
++        int c = ix;
++        int row = 0;
++        for (int p = ix; p < P; p += 32) {
++            if (c >= nb32) {
++                c -= nb32;
++                ++row;
++            }
++
++            device const float * y4 = y + 32 * c;
++            for (short i = 0; i < 32; ++i) {
++                yl[i] = y4[i];
++            }
++
++            device const block_iq2_xxs * xr = (device const block_iq2_xxs *)((device const char *) x + (size_t) row*args.nb01 + (size_t) (c / (QK_K / 32))*sizeof(block_iq2_xxs));
++
++            const float2 ds = chunk(xr, c % (QK_K / 32), yl);
++            h[2*p]     = ds.x;
++            h[2*p + 1] = ds.y;
++
++            c += 32;
++        }
++
++        threadgroup_barrier(mem_flags::mem_threadgroup);
++
++        // the owner lane of a row's chain (chunks ix, ix+32, ...) accumulates in the reference order
++        for (short row = 0; row < nr0; ++row) {
++            float acc = 0.f;
++            for (int cc = ix; cc < nb32; cc += 32) {
++                const int p = row*nb32 + cc;
++                acc = fma(h[2*p], h[2*p + 1], acc);
++            }
++            sumf[row] = acc;
++        }
++    } else {
++        // owner/helper handoff. nb32 = 32*q + r with r in {0, 8, 16, 24} (K is a multiple of 256): lanes
++        // ix < r own q+1 chunks, the rest q. Every lane ends with q*nr0 + r*nr0/32 chunk-rows: a heavy
++        // lane hands the last g = nr0*(32-r)/32 rows of its last chunk to light lanes (t = nr0*r/32 each).
++        const int q = nb32 / 32;
++        const int r = nb32 % 32;
++        const int g = nr0 * (32 - r) / 32;
++        const int t = nr0 * r / 32;
++        threadgroup float * h = hand + (size_t) 2*sgitg*24;
++
++        device const float * y4 = y + 32 * ix;
++
++        for (int ib32 = ix; ib32 < nb32; ib32 += 32) {
++            for (short i = 0; i < 32; ++i) {
++                yl[i] = y4[i];
++            }
++            const int ibl = ib32 / (QK_K / 32);
++            const int ib  = ib32 % (QK_K / 32);
++            device const block_iq2_xxs * xr = x + ibl;
++            // a heavy lane's last chunk keeps only its first nr0-g rows
++            const short last = (ib32 + 32 >= nb32 && ix < r) ? (short)(nr0 - g) : (short) nr0;
++            for (short row = 0; row < last; ++row) {
++                const float2 ds = chunk(xr, ib, yl);
++                sumf[row] = fma(ds.x, ds.y, sumf[row]);
++                xr = (device const block_iq2_xxs *)((device const char *) xr + args.nb01);
++            }
++            y4 += 32 * 32;
++        }
++
++        if (ix >= r && t > 0) {
++            // light lane: t helper chunk-rows (heavy lane x, row nr0-g+m) of the chunk x + 32*q
++            const int j = ix - r;
++            for (int i = 0; i < t; ++i) {
++                const int task = j*t + i;
++                const int xrow = g ? task / g : 0;
++                const int m    = g ? task % g : 0;
++                const int cc   = xrow + 32*q;
++                device const float * yc = y + 32 * cc;
++                for (short k = 0; k < 32; ++k) {
++                    yl[k] = yc[k];
++                }
++                device const block_iq2_xxs * xr = (device const block_iq2_xxs *)((device const char *) x + (size_t) (nr0 - g + m)*args.nb01) + (cc / (QK_K / 32));
++                const float2 ds = chunk(xr, cc % (QK_K / 32), yl);
++                h[2*(3*xrow + m)]     = ds.x;
++                h[2*(3*xrow + m) + 1] = ds.y;
++            }
++        }
++
++        simdgroup_barrier(mem_flags::mem_threadgroup);
++
++        if (ix < r) {
++            for (int m = 0; m < g; ++m) {
++                const float2 ds = float2(h[2*(3*ix + m)], h[2*(3*ix + m) + 1]);
++                sumf[nr0 - g + m] = fma(ds.x, ds.y, sumf[nr0 - g + m]);
++            }
++        }
++    }
++
++    device float * dst_f32 = (device float *) dst + (uint64_t)im*args.ne0*args.ne1 + (uint64_t)r1*args.ne0;
++
++    for (int row = 0; row < nr0 && first_row + row < args.ne0; ++row) {
++        float sum_all = simd_sum(sumf[row]);
++        if (tiisg == 0) {
++            dst_f32[first_row + row] = sum_all * 0.25f;
++        }
++    }
++}
++
++#define IQ2V_KERNEL(mode, bal, BAL)                                                                                     \
++template<typename args_t>                                                                                             \
++void kernel_mul_mv_iq2_xxs_f32_v2##mode##_##bal##_disp(                                                               \
++        args_t args,                                                                                                   \
++        device const char * src0,                                                                                      \
++        device const char * src1,                                                                                      \
++        device       char * dst,                                                                                       \
++        threadgroup  char * shmem,                                                                                     \
++        uint3  tgpig,                                                                                                  \
++        ushort tiisg,                                                                                                  \
++        ushort sgitg) {                                                                                                \
++    kernel_mul_mv_iq2_xxs_f32_v2_impl<N_R0_IQ2_XXS, IQ2V_##mode, BAL, args_t>(args, src0, src1, dst, shmem, tgpig, tiisg, sgitg); \
++}                                                                                                                      \
++[[host_name("kernel_mul_mv_iq2_xxs_f32_v2" #mode "_" #bal)]]                                                          \
++kernel void kernel_mul_mv_iq2_xxs_f32_v2##mode##_##bal(                                                               \
++        constant ggml_metal_kargs_mul_mv & args,                                                                      \
++        device const char * src0,                                                                                     \
++        device const char * src1,                                                                                     \
++        device       char * dst,                                                                                      \
++        threadgroup  char * shmem [[threadgroup(0)]],                                                                 \
++        uint3  tgpig[[threadgroup_position_in_grid]],                                                                 \
++        ushort tiisg[[thread_index_in_simdgroup]],                                                                    \
++        ushort sgitg[[simdgroup_index_in_threadgroup]]) {                                                             \
++    kernel_mul_mv_iq2_xxs_f32_v2##mode##_##bal##_disp<constant ggml_metal_kargs_mul_mv &>(args, src0, src1, dst, shmem, tgpig, tiisg, sgitg); \
++}                                                                                                                      \
++
++IQ2V_KERNEL(ref, nobal, false)
++IQ2V_KERNEL(ref, bal, true)
++IQ2V_KERNEL(ref, oh, 2)
++IQ2V_KERNEL(ns, nobal, false)
++IQ2V_KERNEL(ns, bal, true)
++IQ2V_KERNEL(ng, nobal, false)
++IQ2V_KERNEL(ng, bal, true)
++IQ2V_KERNEL(bare, nobal, false)
++IQ2V_KERNEL(bare, bal, true)
++IQ2V_KERNEL(cg, nobal, false)
++IQ2V_KERNEL(cg, bal, true)
++IQ2V_KERNEL(cg, oh, 2)
++IQ2V_KERNEL(f16t, nobal, false)
++IQ2V_KERNEL(f16t, bal, true)
++IQ2V_KERNEL(f16c, nobal, false)
++IQ2V_KERNEL(f16c, bal, true)
++IQ2V_KERNEL(mk, nobal, false)
++IQ2V_KERNEL(mk, bal, true)
++IQ2V_KERNEL(ru, nobal, false)
++IQ2V_KERNEL(ru, bal, true)
++IQ2V_KERNEL(ru, oh, 2)
++IQ2V_KERNEL(rm, nobal, false)
++IQ2V_KERNEL(rm, bal, true)
++IQ2V_KERNEL(rm, oh, 2)
++IQ2V_KERNEL(f4t, nobal, false)
++IQ2V_KERNEL(f4t, bal, true)
++IQ2V_KERNEL(g64, nobal, false)
++IQ2V_KERNEL(g64, bal, true)
++IQ2V_KERNEL(g64m, nobal, false)
++IQ2V_KERNEL(g64m, bal, true)
++IQ2V_KERNEL(g64m, oh, 2)
++IQ2V_KERNEL(f4c, nobal, false)
++IQ2V_KERNEL(f4c, bal, true)
++IQ2V_KERNEL(f4c, oh, 2)
++IQ2V_KERNEL(mkc, nobal, false)
++IQ2V_KERNEL(mkc, bal, true)
++
++#undef IQ2V_KERNEL
++
++// the mul_mv_id instantiations live at the end of the file, after kernel_mul_mv_id / mmv_fn
++#define IQ2V_ID(mode, bal)                                                                                             \
++template [[host_name("kernel_mul_mv_id_iq2_xxs_f32_v2" #mode "_" #bal)]]                                              \
++kernel kernel_mul_mv_id_t kernel_mul_mv_id<mmv_fn<kernel_mul_mv_iq2_xxs_f32_v2##mode##_##bal##_disp<ggml_metal_kargs_mul_mv>>>;
++
++
++
++#pragma clang fp contract(on)
++#pragma clang fp reassociate(on)
++
++template<typename args_t>
++void kernel_mul_mv_iq2_xxs_f32_v1_disp(
++        args_t args,
++        device const char * src0,
++        device const char * src1,
++        device       char * dst,
++        threadgroup  char * shmem,
++        uint3  tgpig,
++        ushort tiisg,
++        ushort sgitg) {
++    if (FC_mul_mv_split) {
++        kernel_mul_mv_iq2_xxs_f32_v1_impl<N_R0_IQ2_XXS_SPLIT, args_t>(args, src0, src1, dst, shmem, tgpig, tiisg, sgitg);
++    } else {
++        kernel_mul_mv_iq2_xxs_f32_v1_impl<N_R0_IQ2_XXS, args_t>(args, src0, src1, dst, shmem, tgpig, tiisg, sgitg);
++    }
++}
++
++[[host_name("kernel_mul_mv_iq2_xxs_f32_v1")]]
++kernel void kernel_mul_mv_iq2_xxs_f32_v1(
++        constant ggml_metal_kargs_mul_mv & args,
++        device const char * src0,
++        device const char * src1,
++        device       char * dst,
++        threadgroup  char * shmem [[threadgroup(0)]],
++        uint3  tgpig[[threadgroup_position_in_grid]],
++        ushort tiisg[[thread_index_in_simdgroup]],
++        ushort sgitg[[simdgroup_index_in_threadgroup]]) {
++    kernel_mul_mv_iq2_xxs_f32_v1_disp<constant ggml_metal_kargs_mul_mv &>(args, src0, src1, dst, shmem, tgpig, tiisg, sgitg);
++}
++
+ template<int nr0, typename args_t>
+ void kernel_mul_mv_iq2_xs_f32_impl(
+         args_t args,
+@@ -3636,6 +5626,48 @@ template [[host_name("kernel_mul_mv_id_q6_K_f32")]]    kernel kernel_mul_mv_id_t
+ template [[host_name("kernel_mul_mv_id_iq1_s_f32")]]   kernel kernel_mul_mv_id_t kernel_mul_mv_id<mmv_fn<kernel_mul_mv_iq1_s_f32_disp<ggml_metal_kargs_mul_mv>>>;
+ template [[host_name("kernel_mul_mv_id_iq1_m_f32")]]   kernel kernel_mul_mv_id_t kernel_mul_mv_id<mmv_fn<kernel_mul_mv_iq1_m_f32_disp<ggml_metal_kargs_mul_mv>>>;
+ template [[host_name("kernel_mul_mv_id_iq2_xxs_f32")]] kernel kernel_mul_mv_id_t kernel_mul_mv_id<mmv_fn<kernel_mul_mv_iq2_xxs_f32_disp<ggml_metal_kargs_mul_mv>>>;
++template [[host_name("kernel_mul_mv_id_iq2_xxs_f32_v1")]] kernel kernel_mul_mv_id_t kernel_mul_mv_id<mmv_fn<kernel_mul_mv_iq2_xxs_f32_v1_disp<ggml_metal_kargs_mul_mv>>>;
++template [[host_name("kernel_mul_mv_id_iq2_xxs_f32_r8")]] kernel kernel_mul_mv_id_t kernel_mul_mv_id<mmv_fn<kernel_mul_mv_iq2_xxs_f32_r8_disp<ggml_metal_kargs_mul_mv>>>;
++
++// round-10b mul_mv_id instantiations
++IQ2V_ID(ref, nobal)
++IQ2V_ID(ref, bal)
++IQ2V_ID(ns, nobal)
++IQ2V_ID(ns, bal)
++IQ2V_ID(ng, nobal)
++IQ2V_ID(ng, bal)
++IQ2V_ID(bare, nobal)
++IQ2V_ID(bare, bal)
++IQ2V_ID(cg, nobal)
++IQ2V_ID(cg, bal)
++IQ2V_ID(f16t, nobal)
++IQ2V_ID(f16t, bal)
++IQ2V_ID(f16c, nobal)
++IQ2V_ID(f16c, bal)
++IQ2V_ID(mk, nobal)
++IQ2V_ID(mk, bal)
++IQ2V_ID(mkc, nobal)
++IQ2V_ID(mkc, bal)
++IQ2V_ID(ru, nobal)
++IQ2V_ID(ru, bal)
++IQ2V_ID(rm, nobal)
++IQ2V_ID(rm, bal)
++IQ2V_ID(f4t, nobal)
++IQ2V_ID(f4t, bal)
++IQ2V_ID(f4c, nobal)
++IQ2V_ID(f4c, bal)
++IQ2V_ID(g64, nobal)
++IQ2V_ID(g64, bal)
++IQ2V_ID(g64m, nobal)
++IQ2V_ID(g64m, bal)
++IQ2V_ID(ref, oh)
++IQ2V_ID(cg, oh)
++IQ2V_ID(ru, oh)
++IQ2V_ID(rm, oh)
++IQ2V_ID(g64m, oh)
++IQ2V_ID(f4c, oh)
++
++#undef IQ2V_ID
+ template [[host_name("kernel_mul_mv_id_iq2_xs_f32")]]  kernel kernel_mul_mv_id_t kernel_mul_mv_id<mmv_fn<kernel_mul_mv_iq2_xs_f32_disp<ggml_metal_kargs_mul_mv>>>;
+ template [[host_name("kernel_mul_mv_id_iq3_xxs_f32")]] kernel kernel_mul_mv_id_t kernel_mul_mv_id<mmv_fn<kernel_mul_mv_iq3_xxs_f32_disp<ggml_metal_kargs_mul_mv>>>;
+ template [[host_name("kernel_mul_mv_id_iq3_s_f32")]]   kernel kernel_mul_mv_id_t kernel_mul_mv_id<mmv_fn<kernel_mul_mv_iq3_s_f32_disp<ggml_metal_kargs_mul_mv>>>;

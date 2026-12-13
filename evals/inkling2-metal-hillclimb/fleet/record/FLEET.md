@@ -5006,6 +5006,68 @@ that the kept set needs its depth-0 qualification on the other five measurable d
 **6th** (rank 1 `MUL_MAT_ID iq2_xxs` 1.274, rank 2 `FLASH_ATTN_EXT` 1.191, both now closed), and the lm_head row is bandwidth-saturated. The
 shorthand is corrected in the state file with this entry.
 
+## Round 34, climb round c6 - ADDENDUM, fixed before the spec: the patch, its measured reduction on the gate host, the arms and the proof rule (registered 2026-12-13T23:18:11Z)
+
+**Scope.** This addendum fixes what the c6 entry above left open - which graph-side change the one patch carries, how its reduction is proven inside the job, and how
+the arms are realised - BEFORE the spec and BEFORE any submit. Nothing of the round's hypothesis, its decision bar or the rule changes. The numbers below are
+COUNTS measured on the gate host (Mac17,7 Apple M5 Max 128 GB, depth 0, 64 tokens, `r34-local/count-c6/`): they are graph and dispatch facts, not lab
+measurements, and no local tokens/s is quoted or used.
+
+**1. What the kept tree does per decode compute (MEASURED with the kept set's own fusion counters, switch off).** 11473 Metal graph nodes, **4197 dispatches**,
+2142 nodes elided by 680 kept-set fusion groups, 45 command buffers. The kept-set fusions `CONV_STORE`, `MIX_PREP` and `MIX_TAIL` do not fire in this graph
+(0 of the 680 groups): the chains they were written for have another shape here. With `cparams.n_rs_seq == 0` the conv state store is a plain `CPY` of a view of
+the concat into the state cell (`build_conv_state_store`), not a `SET_ROWS`; and the mix concatenates PAIRS of normalised states (a CONCAT, an RMS_NORM, then
+the states CONCAT), not cascades - so `MIX_PREP` cannot be revived as a CONCAT chain and the mix is NOT part of c6.
+
+**2. Graph facts (the decode graph listing, 6532 nodes).** Per compute: 192 conv chains `{CONCAT, VIEW, VIEW, CPY, SSM_CONV}` (8 per layer x 24 layers) and 144
+clip chains `{L2_NORM, SCALE}` (6 per layer), 48 of which are preceded by a per-head weight multiply `{MUL, L2_NORM, SCALE}` (the Q and R clips; the weights are
+`[width, n_head]`). Only 16 conv chains have extra readers of their concat (the dynamic-tap lag windows; inferred: the 8 layers x 2 whose builder passes the dynamic projection).
+
+**3. The one patch `dspark-c6-dispatch.patch` (10 files of `ggml/src/ggml-metal`, applied LAST after the fourteen; dormant unless the variable is set).**
+- ONE switch, `GGML_METAL_C6_DISPATCH`: non-zero enables the three patterns below AND the proof line; unset, the build dispatches exactly as the kept tree
+  (same ids, no line - measured).
+- `CONV_STORE_PLAIN` `{CONCAT, VIEW, VIEW, CPY, SSM_CONV}` (unsafe pattern, its check is the sole validator): the conv reads the two halves of the concat directly
+  and its kernel writes the stored window in place (halves mode: the cell is the very region the history half reads back, required to coincide exactly) or, when
+  the concat has other readers, reads the materialised concat (concat mode, the concat dispatch stays).
+- `L2_SCALE` `{L2_NORM, SCALE}` and `MUL_L2_SCALE` `{MUL, L2_NORM, SCALE}`: one kernel, `kernel_l2_norm_scale`, the reduction and thread layout of
+  `kernel_l2_norm` with the multiplies of the chain around it; each value the unfused ops stored keeps its rounding (a bit-cast barrier against the compiler
+  folding the two multiplies), so the result is bit-identical.
+- NOT in c6, and why: the dynamic-conv lag-tap chain (`CONT`+`MUL`+`ADD` per lag: about 16 chains, a smaller bound than first estimated) and the mix pair
+  (`CONCAT`+`RMS_NORM`+`CONCAT`) are candidates for a later round with their bounds taken from this round's tables; the noop `VIEW`/`RESHAPE`/`PERMUTE`
+  walk is not collapsed - the encoder still walks the 11473 nodes, CPU work that overlaps the GPU (E greater than T).
+
+**4. Measured reduction on the gate host (switch on, ids `280359ac9279c7e0` in every mode - lossless).** Per decode compute: the conv part 192 groups (176 halves
+mode, 16 concat mode) removing 368 dispatches; the clip part 144 groups (48 three-node, 96 two-node) removing 240 dispatches; together **336 c6 groups,
+608 dispatches removed**, step_dispatches **4197 -> 3577 (620 fewer = 14.8 pct)**. The 12 beyond the 608 are kept-set groups that stop firing at shifted chunk
+boundaries (recorded, cause not investigated, ids unchanged). Reproducible across processes: the graph's node order differs between processes (seen in two debug-graph logs), the ids and the per-step counts do not.
+
+**5. The local gate `r34-local/gate-c6` (23:14:54Z - 23:16:49Z, PASS).** The c1 bundle's harness unmodified in the job's A/B configuration on this machine, the
+fourteen patches then the c6 patch LAST, both binaries built, one repetition, no settle: `done (failed arms: 0)`, no FATAL, the two warm-ups and the six arms
+each with ids `280359ac9279c7e0`; `C6PROOF` in exactly the `new-c6-d0` run (one line: step_dispatches 3577, 336 c6 groups, 608 removed) and in no other run.
+
+**6. Two defects of the first build, found by the ids line and fixed before the gate (disclosed).** (a) The first fused clip encoder took its source strides from
+the tensor's `ne` (a typo in one `GGML_TENSOR_LOCALS` line): ids `bd64f064718c5d61`, deterministic. Isolated by encoding the same grouping as the two unfused
+dispatches behind a barrier (ids = the reference), then fixed. (b) The three-node check assumed one weight per column and never fired; the clip weights are per
+head. Also learned: two dispatches of a producer and its consumer encoded back to back in one command buffer without a barrier do NOT order on this GPU (a
+passthrough without the barrier gave a different ids line in each of two runs) - which is why a fused group is one dispatch.
+
+**7. The arms (decided here; the Part A entry above said four arms and named the reading tool `tools/m3uns_dispatch.py 6` - the tool name stands).** ONE
+candidate binary = the pinned tree + the fourteen patches + the c6 patch. `INKLING2_NEW_ENV="kept:;c6:GGML_METAL_C6_DISPATCH=1"` gives two variants of that
+binary: `kept` (no extra environment = the kept tree's dispatches) and `c6` (the switch on). Per repetition, interleaved: `old-d7` | `new-kept-d7` |
+`new-kept-d0` | `new-c6-d7` | `new-c6-d0` | `old-d0`; six repetitions. **The decision is `new-c6-d0` against `new-kept-d0`, paired per repetition**; `old-d0` is
+the round-zero drift reference (reported, never decided on). **V2 for this round: 36 timed records (6 arms x 6 repetitions), 3 repetitions per run.** Rejected:
+a single-variant A/B against `old` (it would stack c1's +10.189 pct on this round) and the depth-sweep mode (its extra arms get two runs only).
+
+**8. The proof rule.** The job's inline dump prints `KNOBPROOF tag=<run> C6PROOF ...` from every server log. The line
+`C6PROOF compute= nodes= streak= ... | step_nodes= step_dispatches= step_elided= step_c6_groups= step_c6_elided= step_chunks=` is printed once per process at
+the first steady decode step. A `new-c6-d0` run with not exactly one `C6PROOF` line, one whose `step_c6_elided` is not positive, or a kept, old or `d7` run
+carrying a `C6PROOF` line, makes the job INVALID - never a slow arm. An arm that did not fire is thereby visible, not assumed.
+
+**9. Prediction - ARITHMETIC on measured numbers, INFERENCE on the speed-up; the lab measurement decides.** c3's per-dispatch evidence is about 6-9 us per
+dispatched node; T 24.734 ms over 4197 dispatches is 5.9 us each. 620 fewer dispatches x 5.9 us = 3.7 ms = 14.8 pct of T, i.e. about +17 pct if the step stays
+dispatch-bound (an inferred band of about +7 to +17 pct). The KEPT bar is unchanged: paired mean >= +1.0 pct, SE <= max(0.3 pct, mean/5), at
+least 5 of 6 pairs in favour, robust gain >= +1.0 pct.
+
 ## Round 36 - the M1 Ultra no-speculation climb (M1U-NS): decode tokens per second without speculation on `macstudio-2l0352`, +50 % over the baseline; round zero builds the measurement - operator word 2026-12-11 "The hilclimb should include m1 ultra. Same % goal." (registered before any harness change and before the spec, written 2026-12-11T18:56:16Z)
 
 **Why this climb.** Operator word of 2026-12-11: "The hilclimb should include m1 ultra. Same % goal.", with the hillclimb skill's arguments "m1 ultra

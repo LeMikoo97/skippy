@@ -157,12 +157,36 @@ def rounds(o):
         m['gate/table_q'] = o['table_cfg_at_fleet_point'][0]
         m['gate/table_ne'] = o['table_cfg_at_fleet_point'][1]
         m['gate/n_cells'] = o['n_cells']
+    elif k == 'm3uns-dispatch':
+        # round 34 c6: the dispatch-class A/B of the M3 Ultra climb (tools/m3uns_dispatch.py writes the file)
+        f = lambda x: 0.0 if x is None else float(x)      # noqa: E731
+        for name, arm in (o.get('arms') or {}).items():
+            m['tps/' + name] = f(arm.get('mean_tps'))
+            m['tps_robust/' + name] = f(arm.get('robust_mean_tps'))
+        for key, tag in (('gain_d0', 'decision'), ('gain_d0_vs_old', 'vs_old'), ('kept_vs_old_d0', 'kept_vs_old'), ('gain_d7', 'd7')):
+            g = o.get(key) or {}
+            m['gain_pct/' + tag] = f(g.get('mean_pct'))
+            m['se_pct/' + tag] = f(g.get('se_pct'))
+            m['pairs_positive/' + tag] = f(g.get('pairs_in_favour'))
+            m['n_pairs/' + tag] = f(g.get('n'))
+            m['robust_gain_pct/' + tag] = f(g.get('robust_gain_pct'))
+        m['bar_pct'] = f(o.get('bar_pct'))
+        m['kept'] = 1.0 if o.get('decision') == 'KEPT' else 0.0
+        pr = (o.get('proof_reduction') or [{}])[0]
+        m['proof/step_dispatches'] = f(pr.get('step_dispatches'))
+        m['proof/step_c6_groups'] = f(pr.get('step_c6_groups'))
+        m['proof/step_c6_elided'] = f(pr.get('step_c6_elided'))
+        m['proof_ok'] = 1.0 if o.get('proof_ok') else 0.0
+        m['ids_identical'] = 1.0 if (o.get('v2') or {}).get('reference_in_all_six_arms') else 0.0
     return m
 
 
 PROTOCOL = {'ab': 'ctx 4096, 64 greedy tokens, depth 7, reps 3, arms x 6, ids 280359ac9279c7e0',
              'm3uns-profile': 'ctx 4096, 64 greedy tokens, depth 0 (no speculation), reps 3, 6 un-instrumented runs + 2 per '
                               'instrumented arm, ids 280359ac9279c7e0',
+             'm3uns-dispatch': 'ctx 4096, 64 greedy tokens, depth 0 (no speculation; depth 7 reported only), reps 3, six arms x 6 '
+                               '(old-d7 | new-kept-d7 | new-kept-d0 | new-c6-d7 | new-c6-d0 | old-d0), decision new-c6-d0 vs new-kept-d0, '
+                               'ids 280359ac9279c7e0',
              'm1u-null': 'ctx 4096, 64 greedy tokens, depth 0 (no speculation; depth 7 reported only), reps 3, a NULL A/B (one '
                          'binary, no patch) x 12 after a 10-minute sustained warm-up, ids 280359ac9279c7e0'}
 
