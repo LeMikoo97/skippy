@@ -4574,6 +4574,57 @@ convention fixed above. A group kind's time is not additive evidence against the
 candidate of c4 is developed on the local gate host with local runs (never counted) and goes to the lab only as an A/B job of the baseline command, with its
 ONE hypothesis and its bound in its own Part A entry before its spec and before any code.
 
+## Round 34, climb round c4 - the iq2_xxs MoE gate/up GEMV at depth 0 on the M3 Ultra: is the generation default variant the fastest for the expert path? A sweep of the family through the existing knob (registered before any spec and before any submit, written 2026-12-13T14:34Z)
+
+**Why this round.** Round c3 is MEASURED (Part B 2026-12-13T14:18:06Z) and its registered hypothesis is FALSIFIED: the small kinds under 1 MB of sources per launch are 28.5 pct of the node arm's raw
+GPU time, below the 30 pct line, so the candidates from c4 on address the LARGE kernels. The ranked corrected bounds of c3 put one kind first: `MUL_MAT_ID grp=1 ne=2304,8,1,1 iq2_xxs->f32` on
+`ffn_moe_gate_up-0`, 48 launches per token, mean 39.91 us per launch, 1.274 ms corrected per token = 5.1 pct of T = 24.792 ms. Second is `FLASH_ATTN_EXT` at 1.191 ms; it is not this round's.
+
+**What was read before this entry.** From the c3 job log (`job-logs/job_2pn2ypxcs1wge4x.log`), MEASURED: the id path of this build runs the variant `cg_oh` of the iq2_xxs GEMV family -
+`IQ2XXS_MV_TUNING variant=cg_oh smem=2176 selected=1` and `MUL_MV_ID_TUNING base=kernel_mul_mv_id_iq2_xxs_f32_v2cg_oh nsg=2 nr0=4 smem=2176` - the default this campaign set for every generation but
+the M1 and the M2 in round 10, measured in situ on the DENSE path. The id path itself has never been A/B'd at depth 0 on this node. Also MEASURED from the same log: no dense `MUL_MAT` of this
+graph reads iq2_xxs at depth 0 (the source types of its dense matmuls are f32, q6_K and q8_0), so the knob that selects a variant of this family reaches the MoE expert products and nothing else
+in this graph.
+
+**The byte arithmetic (INFERRED, from the same log's `bytes=` field and the shapes).** The gate/up tensor of one layer is 175,187,713 B over 256 experts x 2304 rows x 1152 columns at
+iq2_xxs (2.0625 bits) = 175.2 MB; one launch reads the 8 selected experts = 5.47 MB in 39.91 us = 137 GB/s effective. The same node's lm_head `MUL_MAT` (`ne=201024,1,1,1` q6_K) reads 380 MB in
+489.89 us = 776 GB/s, so the node sustains about 5.6x the expert path's effective bandwidth on one streaming kernel - a headroom, not a measurement of what this kernel can reach.
+
+**Hypothesis (the one statement this round tests; INFERRED, not a measurement).** On the M3 Ultra at depth 0 the id path's default variant is not the fastest of its own family: at least one of
+the nine variants run below, through the existing knob in ONE binary, lifts its arm's depth-0 mean above the plain arm's by at least 1.0 pct. The bound from c3: a variant that takes a quarter off
+the launch time is worth 0.32 ms per token = +1.3 pct and one that halves it 0.64 ms = +2.6 pct, and the whole corrected kind is 1.274 ms = 5.1 pct. A sweep that finds nothing above 1.0 pct
+closes the family and hands c5 the `FLASH_ATTN_EXT` bound; between 0 and 1.0 pct the reading is "no candidate" and the round keeps nothing.
+
+**The job.** `skippy-inkling2-m3uns-c4-m3ultra-<bundle>` on `macstudio-4f19n3`, one checkout at `c1d8ffcd`, the candidate binary = the kept set's tree (the c1 tree, tree `07e94090`) with NO
+new patch: the bundle is the c1 bundle byte for byte (`e56817b4c437`: the fourteen `dspark-*.patch` files in harness order, the harness, the bench, the collectors, the archive fixture), so the
+job builds the code c1 built and cannot differ from it anywhere. The protocol is unchanged (archive prompt, context 4096, NPRED 64, REPS 3, KV cache q4_0, `-np 1 -fa on`, the settle of c1). The
+harness runs its depth-sweep mode (`INKLING2_DEPTH_SWEEP=0`, `INKLING2_SWEEP=0`, `INKLING2_AB_D0=1`): no A/B arm and no baseline arm - this is NOT a baseline-command job and it produces no
+verdict. Arms: one warm-up at depth 7, the settle, then `sweep-d0` of the candidate binary with no extra environment (the default `cg_oh`), then nine `sweep-x-<variant>-d0` arms, each with
+`GGML_METAL_IQ2XXS_MV=<variant>` at depth 0, three runs each.
+
+The nine variants (every one instantiated for the id path in this build; the family is `kernels/mul_mv.metal`, the id instantiations sit at its end): `off` (the reference kernel), `v1` (float
+codebook and sign masks in threadgroup memory), `r8` (8 rows per simdgroup, half the threadgroups), `ru_oh` (the M2 generation's measured winner on the dense path), `rm_oh`, `f16c_bal`,
+`mk_bal`, `g64m_oh`, `f4c_oh`. Each differs from `cg_oh` in its row mapping or its codebook path, not in its arithmetic; the knob is retained and every arm's firing proof names its variant.
+
+**The harness change - NONE.** One env leaf of the spec changes: `INKLING2_SWEEP_EXTRA` = the nine `variant:GGML_METAL_IQ2XXS_MV=<variant>` entries, with `INKLING2_SWEEP_EXTRA_DEPTH=0`; the
+maker `tools/make_m3uns_c4.py` derives the spec from the c3 spec by asserted replacements, and its EXPECT row is registered in `tools/submit_m3uns.py` as round 4 before the submit.
+
+**Reading (fixed now).** `tools/m3uns_varsweep.py 4` (written and self-tested before this job is read) prints, from the job log only: per arm the three runs' median tok/s, the arm mean and its
+spread, and the difference against the plain arm's mean; the firing proof of every arm (`IQ2XXS_MV_TUNING variant=<variant> selected=1` plus a `MUL_MV_ID_TUNING base=..._v2<variant>` line) so
+an arm whose variant fell back to the reference kernel is reported as not fired and never as a slow variant; the byte arithmetic at 5.47 MB per launch with the arm's own mean launch time; and
+the hypothesis check at the 1.0 pct line.
+
+**Validity (as written).** V1: rc=0, `done (failed arms: 0)`, no FATAL line. V2: the warm-up and all ten arms present with three runs each and the ids line `280359ac9279c7e0` in every run;
+every variant arm prints its own firing proof and the plain arm prints the default `variant=cg_oh`; the `off` arm is accepted on `IQ2XXS_MV_TUNING variant=off` and its arm's three runs. V3: the
+settle record and the load at the end of the timed phase are reported as in c1. A job that fails V1 or V2 is INVALID: ONE `jy rerun`; invalid twice -> NOT MEASURED: tell the operator and STOP.
+
+**Caveats, written before the result.** (i) The arms are not paired against the baseline binary, they share one binary and differ by one knob, so a difference is the variant's and the plain arm's
+own spread is the noise floor (c1's six runs spread 1.344 pct; a three-run arm is coarser) - that is why the bar is 1.0 pct and why a winner is only a CANDIDATE for c5's paired A/B. (ii) The
+knob is process-global: outside this graph's depth-0 form it also selects the dense iq2_xxs GEMV; the c3 log shows this graph has none, so only the expert products move. (iii) A variant that
+does not fit the shape falls back to the reference kernel; the firing proof is the check, and a fallback arm is excluded from the ranking rather than counted as evidence against its variant.
+
+**What this round produces.** No kept patch, no commit: the ranked arms with their spreads, the winning variant if one clears 1.0 pct, and c5's candidate - that variant as the default of the
+id path for the M3 generation, knob retained and firing proof printed - decided by c5's own paired A/B against the c1 baseline arm.
 ## Round 36 - the M1 Ultra no-speculation climb (M1U-NS): decode tokens per second without speculation on `macstudio-2l0352`, +50 % over the baseline; round zero builds the measurement - operator word 2026-12-11 "The hilclimb should include m1 ultra. Same % goal." (registered before any harness change and before the spec, written 2026-12-11T18:56:16Z)
 
 **Why this climb.** Operator word of 2026-12-11: "The hilclimb should include m1 ultra. Same % goal.", with the hillclimb skill's arguments "m1 ultra
