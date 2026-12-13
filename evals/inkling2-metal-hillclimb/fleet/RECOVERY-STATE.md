@@ -214,7 +214,7 @@ Not rebuilt: the old helper scripts. They are rewritten only when needed, under 
   of Part B, and the check reads the last heading of a name. PASSED 20:19:40Z (`recovery-src/r30-closeout-selftest-after-repair.txt`); the
   real record, ledger, `verdicts.json` and lab table hashed before and after - untouched. The decision logic is not touched.
 
-## 5. Jobs (state read 2026-12-13T15:30:34Z)
+## 5. Jobs (state read 2026-12-13T15:48:02Z)
 
 NOTHING IN FLIGHT (read 2026-12-13T15:47Z): climb round c4 - the iq2_xxs MoE gate/up GEMV variant sweep at depth 0 on `macstudio-4f19n3` -
 `job_1mhmw0k9h8xb0z2` (submitted 2026-12-13T14:48:35Z, STARTED 15:01:40Z after 13 min in the queue, ENDED 2026-12-13T15:39:30Z, succeeded;
@@ -227,7 +227,9 @@ iq2_xxs id-path variant family is CLOSED and c5 takes the next c3 bound: FLASH_A
 38.18 us). TWO READER FIXES disclosed before the write (all six plain runs of an arm, never a subset; the `off` arm proof has no
 MUL_MV_ID_TUNING part and is fired at `selected=0`); `tools/mlflow_export.py` gained the `m3uns-varsweep` branch. Records: result file
 record/results/m3uns-c4-m3ultra-e56817b4c437.json (written ONCE 15:46Z; MLflow 591a4124907142c497400ed1aec237c5 logged once - never export
-it again); Part B 15:46:39Z; trail row c4 measured; ledger line 200; gbrain #1539. NEXT: c5 (Part A first, then its spec and ONE submit),
+it again); Part B 15:46:39Z; trail row c4 measured; ledger line 200; gbrain #1539. NEXT: c5 - REGISTERED IN PART A at 2026-12-13T16:07Z
+(the `FLASH_ATTN_EXT` bound, rank 2 of the c3 table: the vec kernel's decode configuration, one hypothesis, three legal decode configurations through ONE
+measurement switch, bar +1.0 pct, nothing built and nothing submitted yet); its switch, its local gate, its spec and ONE submit are the next steps.
 bounded by FLASH_ATTN_EXT. HISTORY, kept verbatim: the same job in flight - name `skippy-inkling2-m3uns-c4-m3ultra-e56817b4c437`, bundle `e56817b4c437` (the c2 bundle byte for byte: the
 fourteen patches, the c2 harness, the bench, the collectors - NO new patch and NO harness change, so the job builds the code c1 built),
 rev `c1d8ffcd`, submitted ONCE 2026-12-13T14:48:35Z by `tools/submit_m3uns.py 4 --write` after its EXPECT row (round 4) and its spec
@@ -739,6 +741,12 @@ measured: both of its jobs are invalid by the spread rule and there is no second
        at depth 0 of the round-30 arm against its `old` arm, before any new code; (ii) the M6 target of 100 tok/s (2026-12-10T05:12Z) was
        read with speculation (M6 b 57.658; 30.803 without) - on which column it is read now; (iii) whether a new round keeps a depth-7 arm
        as a reported guard (the default until a word: yes, the protocol is unchanged).
+   - SYNC (pushed; tip `e5bda942` at 15:47:50Z Dec 13 - ROUND 34 c4 MEASURED: the depth-0 sweep of the iq2_xxs id-path variant family on the
+     unchanged c1 binary - nine `GGML_METAL_IQ2XXS_MV` arms x 2 runs against the plain `cg_oh` arm x 6 runs; plain arm mean 40.34 tok/s,
+     T 24.789 ms (drift +0.23 pct); the best variant `g64m_oh` +0.086 pct against the 1.0 pct bar -> NO CANDIDATE, the family is closed and
+     c5 takes FLASH_ATTN_EXT (1.191 ms per token, 4.8 pct of T); the result file (written once 15:46Z), MLflow run 591a4124, Part B
+     15:46:39Z, trail row, ledger 200, state items 5/10 and the README Round 34 (c4 result + the c5 lead), plus two reader fixes disclosed
+     before the write. Branch checks PASSED; main `e42014a0` unchanged; `ebc2c2cc..e5bda942`.
    - SYNC (pushed; tip `ebc2c2cc` at 14:36:11Z Dec 13 - ROUND 34 CLIMB ROUND c4 REGISTERED IN PART A: the iq2_xxs MoE gate/up GEMV variant sweep at depth 0 on the M3 Ultra, nine
      variants of the existing `GGML_METAL_IQ2XXS_MV` family in the unchanged c1 binary (`off`, `v1`, `r8`, `ru_oh`, `rm_oh`, `f16c_bal`,
      `mk_bal`, `g64m_oh`, `f4c_oh`), no new patch and no harness change; its hypothesis and its bound from the c3 tables (1.274 ms per token
@@ -1645,8 +1653,20 @@ Closed, for the facts they carry:
     A pass that reads this bullet does NOT repeat a DONE step. THE CLIMB-BRANCH COMMIT IS DONE (line 190; gbrain #1530):
     the branch `inkling2-m3uns-climb` at `4f6d1159` holds the fourteen patches as measured, under
     `evals/inkling2-metal-hillclimb/climb/m3uns-c1/`, and PR #404's description carries the climb's two-row table; the queue-entry
-    conversion stays a review decision. OPEN in the climb: c5 (Part A first, then its spec and ONE submit), c4 measured and its family closed,
+    conversion stays a review decision. OPEN in the climb: c5 REGISTERED in Part A 2026-12-13T16:07Z (the flash-attention vec kernel's decode configuration on this node; the hypothesis, the
+     bound, the arms and the rule are fixed; the switch, its local gate, its spec and ONE submit are next), c4 measured and its family closed,
    c3 measured, c2 measured.
+    - c5 - REGISTERED 2026-12-13T16:07Z, NOTHING BUILT, NOTHING SUBMITTED (record/FLEET.md, the entry immediately above Round 36; source
+      `recovery-src/round34-c5-partA.md`): the SECOND-ranked c3 bound, `FLASH_ATTN_EXT` on `node_89` - 48 launches per token, 38.18 us mean, 1.833 ms raw
+      (7.4 pct of T = 24.792 ms) and 1.191 ms corrected (4.8 pct). One hypothesis: the vec kernel's decode configuration (`ne=128,24,1,1` is dk=128 dv=128,
+      24 heads, ONE query row, so `use_vec` is true and the half4x4 branch runs; the table gives family 9 / q4_0 / 128x128 / decode `{Q=1, NE=4}` and the
+      legal decode set is NE 1, 2, 4) is not the fastest of its legal set: at least one of (1,1) and (1,2) lifts its arm's depth-0 mean by at least 1.0 pct over
+      the plain arm. Bound: a quarter off the launch = +1.2 pct (corrected) to +1.9 pct (raw), half = +2.4 to +3.7 pct. Arms: plain `sweep-d0` (the table's
+      (1,4)), `ne1` (1,1), `ne2` (1,2) and the POSITIVE CONTROL `ne4` (1,4 forced through the knob, must reproduce the plain arm within +-1.0 pct), two runs each.
+      Candidate = the c1 tree + ONE measurement switch `GGML_METAL_FA_VEC_CFG=<Q>,<NE>` (unset it changes nothing) that also prints the RESOLVED line
+      `FA_VEC_PICK family= dtype= dk=128 dv=128 ne11_b= ne01_b= cfg= src=table|knob`; NO kernel change, NO table row change, NO harness change. Local gate
+      `r34-local/gate-c5` before the submit; its tokens/s never count. Reading tool `tools/m3uns_fasweep.py 5 --write`, to be written and self-tested before the
+      job is read. NO verdict: a sweep round keeps nothing.
     - c4 - ENDED 2026-12-13T15:39:30Z, MEASURED (a sweep round, no verdict, standing stays 40.432; the history of the submission is this bullet):
       NO CANDIDATE - the best of the nine `GGML_METAL_IQ2XXS_MV` variants, `g64m_oh`, is +0.086 pct over the plain arm (spread 5.82 pct) against
       the registered 1.0 pct bar, so the iq2_xxs id-path variant family is CLOSED and c5 takes the next c3 bound, `FLASH_ATTN_EXT` at 1.191 ms
@@ -2090,3 +2110,4 @@ Reading the raw `jy job` record - selected keys only, never `spec`, `key`, `idem
 - 2026-12-13T15:01:50Z c4 STILL QUEUED at 15:00Z (job_1mhmw0k9h8xb0z2, submitted 14:48:35Z, unplaced after 12 min) - nothing read, no verdict. Wrote and self-tested the reading tool tools/m3uns_varsweep.py (Part A names it): --selftest passes 5 built cases (candidate above the 1.0 pct bar, a variant that falls back to the reference kernel and is excluded as NOT FIRED instead of counted slow, no candidate, a missing arm INVALID, wrong ids INVALID) and it reads r34-local/gate-c4sw's log as INVALID - a gate's shape, not a measurement. It reads per arm the runs' median tok/s, the mean, the spread and the delta against the plain cg_oh arm in pct and ms, every run's KNOBPROOF variant and id-path base, and the c3 bound (1.274 ms per token, 5.1 pct of T) beside the arm's saving. State file item 10 updated (tool written, read the job with tools/m3uns_varsweep.py 4 --write when it ends).
 - 2026-12-13T15:15:40Z c4 RUNNING - job_1mhmw0k9h8xb0z2 STARTED 2026-12-13T15:01:40Z on macstudio-4f19n3 after 13 minutes in the queue (no end time); nothing is read until it ends. The reading tool tools/m3uns_varsweep.py is written and self-tested (5 cases) and is ready for the read; the close-out order on the end is item 10's: save_logs (refresh the table first), then tools/m3uns_varsweep.py 4 --write plus ONE MLflow export in the same step, then Part B, trail row, ledger, gbrain, state items 5 and 10, README Round 34. Status only this pass.
 - 2026-12-13T15:30:34Z c4 RUNNING - job_1mhmw0k9h8xb0z2, 28 minutes into its arms (started 2026-12-13T15:01:40Z on macstudio-4f19n3; no end time). Nothing read until it ends; the reading tool tools/m3uns_varsweep.py is ready. Status only this pass - no state edit, no submit, nothing touched on the node but its own job.
+- 2026-12-13T15:48:02Z ROUND 34 c4 MEASURED - job_1mhmw0k9h8xb0z2 ended 2026-12-13T15:39:30Z (started 15:01:40Z after 13 min in the queue; V1 ok, V2 ok over 25 runs, V3 settle 1654 s, 1-min load 1.34): the depth-0 sweep of the iq2_xxs id-path variant family on the unchanged c1 binary. Plain arm six runs [40.27, 40.16, 40.24, 40.37, 40.39, 40.61] mean 40.34 tok/s, T 24.789 ms (drift +0.23 pct); nine variants x 2 runs: g64m_oh +0.086 pct (spread 5.82), ru_oh -0.314, off -0.681, r8 -1.421, rm_oh -3.250, f4c_oh -3.999, v1 -15.387, f16c_bal -16.285, mk_bal -20.765; every arm fired, none fell back. Registered bar +1.0 pct -> NO CANDIDATE: the family is CLOSED and c5 takes the next c3 bound, FLASH_ATTN_EXT 1.191 ms per token (4.8 pct of T, 48 launches at 38.18 us). TWO READER FIXES disclosed before any write: all six plain runs of an arm are used now (three was a cherry-pick) and the off arm's proof has no MUL_MV_ID_TUNING part, so that part is optional and selected=0 is its firing; mlflow_export gained a m3uns-varsweep branch. Close-out: log saved (59341 B), result file written ONCE 15:46Z, MLflow 591a4124907142c497400ed1aec237c5 logged once, Part B 15:46:39Z, trail row, ledger 200, gbrain #1539, state items 5/10, README Round 34, refresh + push e5bda942 (BRANCH CHECKS PASSED, main e42014a0 unchanged), ledger 201, item 0 SYNC bullet (its context's push time was typed as 15:51Z and corrected in place to 15:47Z), gbrain #1540. Standing stays 40.432; target 55.044.
