@@ -42,6 +42,13 @@ EXPECT = {
                                 'f16c_bal:GGML_METAL_IQ2XXS_MV=f16c_bal;mk_bal:GGML_METAL_IQ2XXS_MV=mk_bal;'
                                 'g64m_oh:GGML_METAL_IQ2XXS_MV=g64m_oh;f4c_oh:GGML_METAL_IQ2XXS_MV=f4c_oh',
         'INKLING2_SWEEP_EXTRA_DEPTH': '0'},
+    # round 5 = the FA vec decode-configuration sweep at depth 0 (two untested legal decode configurations of family 9's row through ONE
+    # measurement switch, plus the positive control that forces the table's own configuration; no harness change)
+    5: {'INKLING2_NEW_ENV': '', 'INKLING2_AB_D0': '1', 'INKLING2_AB_ENV_ONLY': '0', 'INKLING2_SWEEP': '0',
+        'INKLING2_DEPTH_SWEEP': '0',
+        'INKLING2_SWEEP_EXTRA': 'ne1:GGML_METAL_FA_VEC_CFG=1,1;ne2:GGML_METAL_FA_VEC_CFG=1,2;'
+                                'ne4:GGML_METAL_FA_VEC_CFG=1,4',
+        'INKLING2_SWEEP_EXTRA_DEPTH': '0'},
 }
 
 

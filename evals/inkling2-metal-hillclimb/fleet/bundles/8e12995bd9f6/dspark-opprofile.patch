@@ -1,0 +1,204 @@
+diff --git a/tools/server/server.cpp b/tools/server/server.cpp
+index e022355dc..9295f98fe 100644
+--- a/tools/server/server.cpp
++++ b/tools/server/server.cpp
+@@ -12,15 +12,21 @@
+ #include "fit.h"
+ #include "llama.h"
+ #include "log.h"
++#include "skippy/tracing.h"
+ 
+ #include <algorithm>
+ #include <atomic>
+ #include <clocale>
++#include <cstdint>
++#include <cstdlib>
++#include <cstring>
+ #include <exception>
++#include <map>
+ #include <mutex>
+ #include <signal.h>
+ #include <thread> // for std::thread::hardware_concurrency
+ #include <unordered_map>
++#include <vector>
+ 
+ #if defined(_WIN32)
+ #include <windows.h>
+@@ -857,6 +863,166 @@ static int server_run(common_params & params, int argc, char ** argv, server_rol
+     GGML_ABORT("invalid server role");
+ }
+ 
++// ---------------------------------------------------------------------------
++// Skippy: aggregate GPU command timings by op class (SKIPPY_OPPROFILE).
++//
++// The server never installed the GPU command timing callback, so the
++// by-class breakdown of device work was only observable from unit tests.
++// SKIPPY_OPPROFILE=<cadence> (graph computes between cumulative dumps; 0
++// or unparsable uses 16) installs the callback. Each record adds its
++// execute and encode time to its op class, and its per-class bytes and
++// node counts to their own classes, per backend context. Set
++// GGML_METAL_OP_PROFILE=1 in the environment as well so Metal splits each
++// graph at op-class boundaries, which makes per-class time exact instead
++// of "mixed". Dumps go to stderr as OPPROFILE (per context and class) and
++// OPPROFILE_LAYER (where in the model the time is) lines, cumulative from
++// process start, on a backend completion thread.
++// ---------------------------------------------------------------------------
++namespace {
++
++constexpr int SKIPPY_OPPROFILE_NCLASS = 6;
++
++const char * const SKIPPY_OPPROFILE_CLASSES[SKIPPY_OPPROFILE_NCLASS] = {
++    "attention", "matmul", "recurrent", "kv_write", "other", "mixed",
++};
++
++struct skippy_opprofile_class {
++    uint64_t commands = 0;
++    uint64_t nodes    = 0;
++    uint64_t bytes    = 0;
++    int64_t  execute_ns = 0;
++    int64_t  encode_ns  = 0;
++};
++
++struct skippy_opprofile_ctx {
++    uint64_t computes     = 0;
++    uint32_t last_compute = 0;
++    bool     have_compute = false;
++    skippy_opprofile_class cls[SKIPPY_OPPROFILE_NCLASS];
++    // key: class index in the high half, layer + 1 in the low half
++    std::map<int64_t, int64_t> layer_exec_ns;
++};
++
++std::mutex g_skippy_opprofile_mutex;
++std::map<uint32_t, skippy_opprofile_ctx> g_skippy_opprofile;
++uint64_t g_skippy_opprofile_cadence = 16;
++
++int skippy_opprofile_class_index(const char * op_class) {
++    if (!op_class)                           return 4;
++    if (strcmp(op_class, "attention") == 0)  return 0;
++    if (strcmp(op_class, "matmul")   == 0)   return 1;
++    if (strcmp(op_class, "recurrent") == 0)  return 2;
++    if (strcmp(op_class, "kv_write") == 0)   return 3;
++    if (strcmp(op_class, "other")    == 0)   return 4;
++    return 5;
++}
++
++void skippy_opprofile_dump_locked() {
++    for (const auto & [ctx_id, ctx] : g_skippy_opprofile) {
++        int64_t total_exec_ns = 0;
++        for (const auto & c : ctx.cls) {
++            total_exec_ns += c.execute_ns;
++        }
++        for (int c = 0; c < SKIPPY_OPPROFILE_NCLASS; ++c) {
++            const auto & s = ctx.cls[c];
++            if (s.commands == 0) {
++                continue;
++            }
++            const double exec_ms = s.execute_ns / 1e6;
++            fprintf(stderr,
++                    "OPPROFILE ctx=%u computes=%llu class=%s commands=%llu nodes=%llu "
++                    "bytes=%llu exec_ms=%.3f exec_ms_per_compute=%.4f encode_ms=%.3f gbs=%.2f\n",
++                    ctx_id, (unsigned long long) ctx.computes,
++                    SKIPPY_OPPROFILE_CLASSES[c],
++                    (unsigned long long) s.commands, (unsigned long long) s.nodes,
++                    (unsigned long long) s.bytes, exec_ms,
++                    ctx.computes ? exec_ms / ctx.computes : 0.0,
++                    s.encode_ns / 1e6,
++                    s.execute_ns > 0
++                        ? (double) s.bytes / ((double) s.execute_ns * 1e-9) / 1e9 : 0.0);
++        }
++        // where inside the model the time is: the rows above 1% of the
++        // context total, largest first
++        std::vector<std::pair<int64_t, int64_t>> rows(ctx.layer_exec_ns.begin(), ctx.layer_exec_ns.end());
++        std::sort(rows.begin(), rows.end(),
++                  [](const std::pair<int64_t, int64_t> & a, const std::pair<int64_t, int64_t> & b) {
++                      return a.second > b.second;
++                  });
++        for (size_t i = 0; i < rows.size() && i < 8; ++i) {
++            if (rows[i].second * 100 < total_exec_ns) {
++                break;
++            }
++            const int c     = (int) (rows[i].first >> 32);
++            const int layer = (int) (rows[i].first & 0xffffffffu) - 1;
++            fprintf(stderr, "OPPROFILE_LAYER ctx=%u computes=%llu class=%s layer=%d exec_ms=%.3f\n",
++                    ctx_id, (unsigned long long) ctx.computes, SKIPPY_OPPROFILE_CLASSES[c],
++                    layer, rows[i].second / 1e6);
++        }
++    }
++}
++
++void skippy_opprofile_receive(const skippy_gpu_command_timing_v1 * timing, void * /*user_data*/) {
++    const int64_t exec_ns =
++        (timing->execute_start_unix_ns != 0 && timing->execute_end_unix_ns != 0)
++            ? timing->execute_end_unix_ns - timing->execute_start_unix_ns : 0;
++    const int64_t encode_ns =
++        (timing->encode_start_unix_ns != 0 && timing->encode_end_unix_ns != 0)
++            ? timing->encode_end_unix_ns - timing->encode_start_unix_ns : 0;
++
++    std::lock_guard<std::mutex> lock(g_skippy_opprofile_mutex);
++    auto & ctx = g_skippy_opprofile[timing->context_id];
++
++    const int c = skippy_opprofile_class_index(timing->op_class);
++    ctx.cls[c].commands += 1;
++    ctx.cls[c].execute_ns += exec_ns;
++    ctx.cls[c].encode_ns += encode_ns;
++
++    // bytes and nodes count to their own class, whatever the record's class
++    const uint64_t bytes[5] = {
++        timing->attention_bytes, timing->matmul_bytes, timing->recurrent_bytes,
++        timing->kv_write_bytes, timing->other_bytes,
++    };
++    const uint32_t nodes[5] = {
++        timing->attention_nodes, timing->matmul_nodes, timing->recurrent_nodes,
++        timing->kv_write_nodes, timing->other_nodes,
++    };
++    for (int k = 0; k < 5; ++k) {
++        ctx.cls[k].bytes += bytes[k];
++        ctx.cls[k].nodes += nodes[k];
++    }
++    if (exec_ns > 0 && timing->layer >= 0) {
++        ctx.layer_exec_ns[((int64_t) c << 32) | (uint32_t) (timing->layer + 1)] += exec_ns;
++    }
++
++    if (!ctx.have_compute || timing->compute_index != ctx.last_compute) {
++        ctx.have_compute = true;
++        ctx.last_compute = timing->compute_index;
++        ctx.computes += 1;
++        if (g_skippy_opprofile_cadence != 0 && ctx.computes % g_skippy_opprofile_cadence == 0) {
++            skippy_opprofile_dump_locked();
++        }
++    }
++}
++
++void skippy_opprofile_install() {
++    const char * env = std::getenv("SKIPPY_OPPROFILE");
++    if (env == nullptr || env[0] == '\0') {
++        return;
++    }
++    char * end = nullptr;
++    const unsigned long long cadence = std::strtoull(env, &end, 10);
++    if (end != nullptr && *end == '\0' && cadence > 0 && cadence <= 1000000ull) {
++        g_skippy_opprofile_cadence = cadence;
++    }
++    const skippy_status status =
++        skippy_set_gpu_command_timing_callback(skippy_opprofile_receive, nullptr);
++    fprintf(stderr, "OPPROFILE install status=%d cadence=%llu metal_split=%s\n",
++            (int) status, (unsigned long long) g_skippy_opprofile_cadence,
++            std::getenv("GGML_METAL_OP_PROFILE") != nullptr ? "env" : "off");
++}
++
++} // namespace
++
+ int llama_server(int argc, char ** argv) {
+     server_role role;
+ 
+@@ -885,6 +1051,10 @@ int llama_server(int argc, char ** argv) {
+     llama_backend_init();
+     llama_numa_init(params.numa);
+ 
++    // Skippy: op-class profile of device work, when SKIPPY_OPPROFILE asks
++    // for it; installed before any graph compute the server will submit
++    skippy_opprofile_install();
++
+     const int result = server_run(params, argc, argv, role, server_run_opts{});
+     common_log_flush(common_log_main());
+     return result;

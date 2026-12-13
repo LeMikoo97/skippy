@@ -1,0 +1,76 @@
+diff --git a/ggml/src/ggml-metal/ggml-metal-timing.cpp b/ggml/src/ggml-metal/ggml-metal-timing.cpp
+index 477058b20..a9a48cef1 100644
+--- a/ggml/src/ggml-metal/ggml-metal-timing.cpp
++++ b/ggml/src/ggml-metal/ggml-metal-timing.cpp
+@@ -1,5 +1,7 @@
+ #include "ggml-metal-timing.h"
+ 
++#include "ggml-metal-fusion.h"
++
+ #include "ggml-impl.h"
+ 
+ #include <algorithm>
+@@ -326,11 +328,11 @@ void ggml_metal_timing_account(
+         return;
+     }
+ 
+-    ggml_tensor ** first = gf->nodes + start;
+-    ggml_tensor ** last  = gf->nodes + std::min(end, gf->n_nodes);
+-
+-    std::for_each(first, last, [&timing](const ggml_tensor * node) {
+-        const int cls = op_class(node);
++    // a fusion group is encoded as one kernel by its head node, so every node of the group
++    // counts for the head's class; otherwise a group spanning classes (the inkling2 rel-bias
++    // chain holds a kq_-named CONT) would turn its whole run "mixed" in the by-class profile
++    const auto account = [&timing](const int head_cls, const ggml_tensor * node) {
++        const int cls = head_cls != OP_CLASS_NONE ? head_cls : op_class(node);
+         if (cls == OP_CLASS_NONE) {
+             return;
+         }
+@@ -351,7 +353,18 @@ void ggml_metal_timing_account(
+         timing.attention_queries  = std::max(timing.attention_queries, shape.queries);
+         timing.attention_row_list_nodes += shape.row_lists ? 1 : 0;
+         timing.attention_flash_nodes    += shape.flash ? 1 : 0;
+-    });
++    };
++
++    const int i_end = (int) std::min(end, gf->n_nodes);
++    for (int i = start; i < i_end; ) {
++        const int head_cls  = op_class(gf->nodes[i]);
++        const int n_group   = split_by_class ? ggml_metal_fusion_max(gf, i) : 1;
++        const int i_group_end = std::min(i + std::max(n_group, 1), i_end);
++        for (int j = i; j < i_group_end; ++j) {
++            account(head_cls, gf->nodes[j]);
++        }
++        i = i_group_end;
++    }
+ 
+     const uint32_t * counts_begin = std::cbegin(timing.class_nodes);
+     const uint32_t * counts_end   = std::cend(timing.class_nodes);
+@@ -374,11 +387,21 @@ int ggml_metal_timing_class_run_end(struct ggml_cgraph * gf, int start) {
+         return gf->n_nodes;
+     }
+     const int cls = op_class(*lead);
+-    ggml_tensor ** next = std::find_if(lead + 1, last, [cls](const ggml_tensor * node) {
+-        const int other = op_class(node);
+-        return other != OP_CLASS_NONE && other != cls;
+-    });
+-    return (int) std::distance(gf->nodes, next);
++
++    // a fusion group is encoded by one kernel, so a run never ends inside one: whole groups
++    // belong to the run of their first node (the same rule the command buffer boundaries follow)
++    int idx = (int) std::distance(gf->nodes, lead);
++    while (idx < gf->n_nodes) {
++        idx += ggml_metal_fusion_max(gf, idx);
++        if (idx >= gf->n_nodes) {
++            break;
++        }
++        const int other = op_class(gf->nodes[idx]);
++        if (other != OP_CLASS_NONE && other != cls) {
++            break;
++        }
++    }
++    return idx;
+ }
+ 
+ bool ggml_metal_timing_op_profile(void) {

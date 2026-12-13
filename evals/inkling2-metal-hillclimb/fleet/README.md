@@ -367,17 +367,28 @@ no-speculation column the directive of 2026-12-11 sets: decode tokens per second
   the c3 table. Records: `record/results/m3uns-c4-m3ultra-e56817b4c437.json` (written once), MLflow run `591a4124`, Part B, trail row
   c4 measured, ledger line 200; two reader fixes disclosed before the write (every run of an arm, never a subset; the `off` arm's
   shorter proof line).
-- Round c5 (next, nothing submitted): one hypothesis bounded by the c3 table and stated in Part A before its spec - the second bound,
-  `FLASH_ATTN_EXT` at 1.191 ms per token (48 launches at 38.18 us, 4.8 pct of T), a kernel whose grid is 24 threadgroups on a
-  60-core-class GPU at depth 0; the candidate is the c1 tree plus its own patch, developed and gate-checked on the local host (local
-  tokens/s never count) before it goes to the lab as one job.
+- Round c5 - REGISTERED 2026-12-13T16:07Z, SUBMITTED 2026-12-13T16:32:29Z (`job_0f2wvzv9bzhr3e6`, running): one hypothesis bounded by
+  the c3 table and stated in Part A before its spec - the second bound, `FLASH_ATTN_EXT` at 1.191 ms per token (48 launches at 38.18 us,
+  4.8 pct of T). The source read settled the mechanism: with one query row the op takes the vec (half4x4) branch, its grid is
+  1 x 24 x 32 = 768 threadgroups (not the lever) and its shape is a `ggml_metal_tuning` table lookup whose pooled family-9 / q4_0 /
+  128x128 / decode row is `{1,4}` against a baseline `{1,1}` and a legal set of NE 1, 2, 4 - never measured on this SKU. The candidate is
+  the c1 tree plus ONE measurement switch (`GGML_METAL_FA_VEC_CFG=<Q>,<NE>`, unset it changes nothing) that also prints the resolved
+  `FA_VEC_PICK` line, so the plain arm's configuration is a measured line; arms are plain, `ne1` (1,1), `ne2` (1,2) and a positive control
+  `ne4` (1,4 forced through the knob, must reproduce the plain arm within +-1.0 pct), two runs each, bar +1.0 pct of the depth-0 mean. A
+  local gate on an M5 Max proved the mechanism and the q4_0 KV type (rc=0, failed arms 0, ids identical) - the family-9 rows are not
+  proven there, and the run also settled that at decode a run visits KV buckets 0, 1 and 2 with bucket 0 bypassing the table, so `ne1` can
+  differ from the plain arm only in buckets 1 and 2. Bundle `8e12995bd9f6`, spec from `tools/make_m3uns_c5.py`, EXPECT row 5, one submit;
+  local tokens/s never count.
 - A kept round becomes one commit on a climb branch of its own. Nothing of the climb enters this branch's code or PR #404
   without the operator's word, and the kept set is measured at depth 0 on the other five measurable devices first.
 
-Tools: `m3uns_report.py` (the rule as written; self-test), `make_m3uns_c1.py`, `make_m3uns_c2.py` and `make_m3uns_c3.py` (the
-specs, with their checks), `submit_m3uns.py` (one submit per round), `c2_harness.py` (derives the c2 harness from the round-30
-one), `nodeprof_harness.py` (derives the c3 harness), `m3uns_profile.py` (reads the c2 job log), `m3uns_nodeprof.py` (reads the
-c3 job log; self-test) and `fix_nodeprof.py` (rebuilds the diagnostic in plain C).
+Tools: `m3uns_report.py` (the rule as written; self-test), `make_m3uns_c1.py`, `make_m3uns_c2.py`, `make_m3uns_c3.py`,
+`make_m3uns_c4.py` and `make_m3uns_c5.py` (the specs, with their checks), `submit_m3uns.py` (one submit per round; the EXPECT
+rows of rounds 1-5), `c2_harness.py` (derives the c2 harness from the round-30 one), `nodeprof_harness.py` (derives the c3
+harness), `m3uns_profile.py` (reads the c2 job log), `m3uns_nodeprof.py` (reads the c3 job log; self-test),
+`m3uns_varsweep.py` (reads the c4 job log; self-test), `m3uns_fasweep.py` (reads the c5 job log: the four arms, the
+`FA_VEC_PICK` proof per (cfg, src), the control check and the 1.0 pct hypothesis line; self-test) and `fix_nodeprof.py`
+(rebuilds the diagnostic in plain C).
 
 ## Round 36 (registered 2026-12-11T18:56:16Z; the round-zero job submitted 2026-12-11T19:02:54Z, ended 2026-12-11T20:40:11Z and is INVALID by V4 - the M1 Ultra
 NOT MEASURABLE under the rule as written; the climb stopped 2026-12-11T20:54:50Z, pending the operator's word): the M1 Ultra no-speculation climb, M1U-NS

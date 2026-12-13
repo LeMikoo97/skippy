@@ -214,7 +214,19 @@ Not rebuilt: the old helper scripts. They are rewritten only when needed, under 
   of Part B, and the check reads the last heading of a name. PASSED 20:19:40Z (`recovery-src/r30-closeout-selftest-after-repair.txt`); the
   real record, ledger, `verdicts.json` and lab table hashed before and after - untouched. The decision logic is not touched.
 
-## 5. Jobs (state read 2026-12-13T15:48:02Z)
+## 5. Jobs (state read 2026-12-13T16:34Z)
+
+IN FLIGHT (read 2026-12-13T16:34:29Z): climb round c5 - the `FLASH_ATTN_EXT` vec-kernel decode-configuration sweep at depth 0 on
+`macstudio-4f19n3` - `job_0f2wvzv9bzhr3e6` (name `skippy-inkling2-m3uns-c5-m3ultra-8e12995bd9f6`, bundle `8e12995bd9f6`, rev `c1d8ffcd`,
+candidate tree `dbabaffccd08`, budget 14400 s), submitted ONCE 2026-12-13T16:32:29Z by `tools/submit_m3uns.py 5 --write` after its EXPECT row
+(round 5) and its spec (`tools/make_m3uns_c5.py --write`, dry run first: 7 leaves changed against the c4 spec, the bundle chunks unchanged);
+RUNNING since 16:32:29Z at this read - no arm measured yet. Arms: plain `server-sweep-d0` + `ne1` (`GGML_METAL_FA_VEC_CFG=1,1`) + `ne2`
+(`1,2`) + the positive control `ne4` (`1,4`, the table's own decode configuration forced through the knob), two runs each. Bar +1.0 pct of the
+plain arm's depth-0 mean; bound = the c3 rank-2 entry (1.833 ms raw / 1.191 ms corrected per token). A MEASUREMENT SWEEP: no verdict, the
+standing number stays 40.432. Its reading tool `tools/m3uns_fasweep.py` is WRITTEN AND SELF-TESTED (16:38Z, 6 built cases pass) BEFORE the job is read -
+and a DEFECT is disclosed before the read (16:40Z, item 10): the spec's inline proof dump greps only the two c4 proof tags, so this job's log will carry
+NO `FA_VEC_PICK` line and the registered V2 proof clause cannot be satisfied by it; the arms' tok/s are read, the attribution is not, and the operator's
+word is needed (NOT MEASURED under the registration, or a c5b with the widened grep - nothing re-submitted).
 
 NOTHING IN FLIGHT (read 2026-12-13T15:47Z): climb round c4 - the iq2_xxs MoE gate/up GEMV variant sweep at depth 0 on `macstudio-4f19n3` -
 `job_1mhmw0k9h8xb0z2` (submitted 2026-12-13T14:48:35Z, STARTED 15:01:40Z after 13 min in the queue, ENDED 2026-12-13T15:39:30Z, succeeded;
@@ -229,7 +241,11 @@ MUL_MV_ID_TUNING part and is fired at `selected=0`); `tools/mlflow_export.py` ga
 record/results/m3uns-c4-m3ultra-e56817b4c437.json (written ONCE 15:46Z; MLflow 591a4124907142c497400ed1aec237c5 logged once - never export
 it again); Part B 15:46:39Z; trail row c4 measured; ledger line 200; gbrain #1539. NEXT: c5 - REGISTERED IN PART A at 2026-12-13T16:07Z
 (the `FLASH_ATTN_EXT` bound, rank 2 of the c3 table: the vec kernel's decode configuration, one hypothesis, three legal decode configurations through ONE
-measurement switch, bar +1.0 pct, nothing built and nothing submitted yet); its switch, its local gate, its spec and ONE submit are the next steps.
+measurement switch, bar +1.0 pct). SUBMITTED ONCE 2026-12-13T16:32:29Z as `job_0f2wvzv9bzhr3e6` (the IN FLIGHT paragraph at the head
+of this section): the switch `recovery-src/dspark-favec-knob.patch` (sha256 02f34a60...) passed its local gate `r34-local/gate-c5` at
+2026-12-13T16:20:29Z (rc=0, failed arms 0, ids identical, plain arm `cfg=1,4 src=table` at the decode buckets 1 and 2, each knob arm its own
+`cfg=... src=knob` line); its bundle `8e12995bd9f6`, its maker, its EXPECT row 5 and its ONE submit are done; its reading tool
+`tools/m3uns_fasweep.py 5` is the next step and must be self-tested before the read.
 bounded by FLASH_ATTN_EXT. HISTORY, kept verbatim: the same job in flight - name `skippy-inkling2-m3uns-c4-m3ultra-e56817b4c437`, bundle `e56817b4c437` (the c2 bundle byte for byte: the
 fourteen patches, the c2 harness, the bench, the collectors - NO new patch and NO harness change, so the job builds the code c1 built),
 rev `c1d8ffcd`, submitted ONCE 2026-12-13T14:48:35Z by `tools/submit_m3uns.py 4 --write` after its EXPECT row (round 4) and its spec
@@ -273,8 +289,7 @@ KEPT (Part B 14:33:51Z; ledger line 168): old-d0 36.696 | new-metal-d0 40.432 to
 pairs); depth 7 +19.085 % (reported only). STANDING 40.432 tok/s = 24.733 ms per token (1000 / tok/s; NOT the harness's 8000 / tok/s -
 Part B 15:09:01Z); target 55.044 tok/s (+50 %) NOT reached. The climb-branch commit of the kept set is FLAGGED, not made (Part B
 14:54:20Z; ledger line 169; trail row; flag (9)).
-- 83 jobs, 83 succeeded, 0 running, 0 queued (c4 ended MEASURED 2026-12-13T15:39:30Z; c3 ended MEASURED 2026-12-13T14:04:46Z), 0 UNKNOWN (read 2026-12-13T15:47Z). ONE HEARTBEAT EXISTS: `966725af` fleet-watch-39 (created 2026-12-13T14:31:25Z, verified 2026-12-13T14:31:28Z; cron */15 UTC, maxRuns 14, first fire 14:45Z, expiring 2026-12-13T20:31:25Z; the SUCCESSOR of `1dede5c3` fleet-watch-38, which was DELETED at 2026-12-13T14:34:41Z once the successor was verified - `1dede5c3` had 8 of its 14 runs used, all status-only); it is kept while a lab job is in flight or an ordered item is due - NO job of this campaign is in flight now (c4 ended MEASURED 2026-12-13T15:39:30Z) but the next round c5 is being prepared and the climb is
-standing work (INFERRED): the schedule stays for now and a new one is created only when the c5 job is submitted; its prompt is a file that defers to this state file, and it carries the OPEN M6 question (item 8 holds the details). ROUND 35 IS CLOSED (2026-12-11T07:52:53Z, Part B; ledger line 162): NOT MEASURED A SECOND TIME - its ONE
+- 84 jobs, 83 succeeded, 0 failed, 1 running, 0 queued (c5 `job_0f2wvzv9bzhr3e6` RUNNING on `macstudio-4f19n3` since 2026-12-13T16:32:29Z; c4 ended MEASURED 2026-12-13T15:39:30Z; c3 ended MEASURED 2026-12-13T14:04:46Z), 0 UNKNOWN (read 2026-12-13T16:34Z). ONE HEARTBEAT EXISTS: `926bfe48` fleet-watch-40 (created 2026-12-13T16:30:38Z, verified 2026-12-13T16:30:53Z; cron */15 UTC, maxRuns 14, first fire 16:45Z, expiring 2026-12-13T22:30:38Z; the SUCCESSOR of `966725af` fleet-watch-39, which was DELETED at 2026-12-13T16:34:33Z once the successor was verified - `966725af` had 8 of its 14 runs used, all status-only until the last); it is kept because a lab job is in flight (round 34 c5 `job_0f2wvzv9bzhr3e6` submitted 2026-12-13T16:32:29Z) - its prompt is a file that defers to this state file, and it carries the OPEN M6 question (item 8 holds the details). ROUND 35 IS CLOSED (2026-12-11T07:52:53Z, Part B; ledger line 162): NOT MEASURED A SECOND TIME - its ONE
 re-run `job_myqy4q571e5kbrb` (skippy-inkling2-ab15-fleet-r35-m1ultra-717266a92ae1; rerun_of job_ykyf72c7cfawh3p; 06:32:27Z-07:36:47Z) is INVALID by
 V4 again (spreads main 46.1 % / 33.4 %, this change 8.5 % / 26.8 % against 12 %; V1-V3 hold, clean records; nothing excludable); result file
 fleet-r35-m1ultra-rerun.json; MLflow run 771d57e0ff1e4247914f36f328d6b579; the M1 Ultra row of PR #404 stays empty with its reason; NOTHING IS LEFT
@@ -741,6 +756,12 @@ measured: both of its jobs are invalid by the spread rule and there is no second
        at depth 0 of the round-30 arm against its `old` arm, before any new code; (ii) the M6 target of 100 tok/s (2026-12-10T05:12Z) was
        read with speculation (M6 b 57.658; 30.803 without) - on which column it is read now; (iii) whether a new round keeps a depth-7 arm
        as a reported guard (the default until a word: yes, the protocol is unchanged).
+   - SYNC (pushed; tip `a1c1b652` at 16:08:00Z Dec 13 - ROUND 34 CLIMB ROUND c5 REGISTERED IN PART A: the flash-attention vec kernel's decode
+     configuration on the M3 Ultra, the second-ranked c3 bound (`FLASH_ATTN_EXT`, 48 launches at 38.18 us, 1.833 ms raw / 1.191 ms corrected per
+     token = 7.4 / 4.8 pct of T); ONE hypothesis (the pooled family-9 row `{Q=1, NE=4}` is not the fastest of the legal decode set, bar +1.0 pct) with
+     the arms plain + `ne1` + `ne2` + the `ne4` positive control, the candidate a single measurement switch `GGML_METAL_FA_VEC_CFG` that prints the
+     resolved `FA_VEC_PICK` line, no kernel change, no harness change; nothing built and nothing submitted; the source file, the state editor and the
+     state file's items 0, 5 and 10 - e5bda942..a1c1b652, BRANCH CHECKS PASSED, 4 files copied, 1 new, main e42014a0 unchanged; ledger 202 and 203)
    - SYNC (pushed; tip `e5bda942` at 15:47:50Z Dec 13 - ROUND 34 c4 MEASURED: the depth-0 sweep of the iq2_xxs id-path variant family on the
      unchanged c1 binary - nine `GGML_METAL_IQ2XXS_MV` arms x 2 runs against the plain `cg_oh` arm x 6 runs; plain arm mean 40.34 tok/s,
      T 24.789 ms (drift +0.23 pct); the best variant `g64m_oh` +0.086 pct against the 1.0 pct bar -> NO CANDIDATE, the family is closed and
@@ -1195,7 +1216,23 @@ measured: both of its jobs are invalid by the spread rule and there is no second
    `4a2ad5a4b759413f9e0a86874cc4b801`; gbrain #1376). The gate is read on the six devices: G1_PASS on families 10 and 11,
    G1_CLOSED on 7, 8 and 9; no job of round 29 is in flight; nothing is built for the M1 Ultra.
 7. Mirror every result to gbrain (entity `projects/skippy-inkling2-apple-silicon-performance`).
-8. Heartbeat: ONE - `966725af` fleet-watch-39, created 2026-12-13T14:31:25Z through the paseo CLI (`paseo heartbeat create --cron "*/15 * * * *"
+8. Heartbeat: ONE - `926bfe48` fleet-watch-40, created 2026-12-13T16:30:38Z through the paseo CLI (`paseo heartbeat create --cron
+   "*/15 * * * *" --timezone UTC --name "<name>" --max-runs 14 --expires-in 6h --json "$(cat <file>)"`, the prompt READ from the file, nothing
+   typed) - the FIFTH schedule of the reinstated series (after `f445df58`, `c795cb1f`, `1dede5c3` and `966725af`), created at the 16:30Z fire of
+   its predecessor, its 8th of 14 runs, on the standing instruction that a schedule is kept while a lab job is in flight or an ordered item is
+   due. cron */15 UTC, maxRuns 14, first fire 16:45Z, expiring 2026-12-13T22:30:38Z (6.000 h after creation); target agent
+   7e5e6443-9613-475f-9c82-2a5b40706a9f. Its prompt is a NEW file - `recovery-src/heartbeat-fleet-watch-40-prompt.txt`, 8972 chars, sha256
+   724c2832f9dfab5e8789c1db25a1078ad9c9faa45ace0e961792b4df251ac7eb - the fleet-watch-39 prompt with the in-flight paragraph rewritten (c4
+   MEASURED, no candidate; c5 registered, gated and about to be submitted), step (2) rewritten to carry the c5 bundle, maker, EXPECT row and ONE
+   submit, and step (3) naming `tools/m3uns_fasweep.py 5 --write`; its own successor named fleet-watch-41; it DEFERS TO THIS STATE FILE.
+   Verified at 2026-12-13T16:30:53Z by `tools/verify_hb.py` against the file (id, active, cadence */15 UTC, maxRuns 14, runs 0, target agent, the
+   6.000 h expiry, next fire 16:45Z; ONE non-equal opcode = the stored prompt equals the file minus its trailing newline): VERIFIED. It is kept
+   because a lab job is in flight: round 34 c5 `job_0f2wvzv9bzhr3e6` submitted 2026-12-13T16:32:29Z. SUCCESSION: `966725af` fleet-watch-39 (eight
+   of its fourteen runs used: 14:45, 15:00, 15:15, 15:30, 15:45, 16:00, 16:15 and 16:30Z - status only until the 15:45Z close-out of c4 and the
+   16:30Z succession pass) was DELETED at 2026-12-13T16:34:33Z once its successor was verified, and its schedule file was gone at that check. A
+   stray probe schedule was created by mistake in the same pass (`paseo heartbeat create ... --name "probe-none" --max-runs 1`, returned
+   `313a7906`) and DELETED immediately (16:30Z, file confirmed gone); it never carried this campaign's prompt. PREDECESSOR ENTRY, kept verbatim:
+   `966725af` fleet-watch-39, created 2026-12-13T14:31:25Z through the paseo CLI (`paseo heartbeat create --cron "*/15 * * * *"
    --timezone UTC --name "<name>" --max-runs 14 --expires-in 6h --json "$(cat <file>)"`, the prompt READ from the file, nothing typed) - the
    FOURTH schedule of the reinstated series (after `f445df58`, `c795cb1f` and `1dede5c3`), created at the 14:30Z fire of its predecessor, its 8th
    of 14 runs, on the standing instruction that a schedule is kept while a lab job is in flight or an ordered item is due. cron */15 UTC, maxRuns
@@ -1653,10 +1690,10 @@ Closed, for the facts they carry:
     A pass that reads this bullet does NOT repeat a DONE step. THE CLIMB-BRANCH COMMIT IS DONE (line 190; gbrain #1530):
     the branch `inkling2-m3uns-climb` at `4f6d1159` holds the fourteen patches as measured, under
     `evals/inkling2-metal-hillclimb/climb/m3uns-c1/`, and PR #404's description carries the climb's two-row table; the queue-entry
-    conversion stays a review decision. OPEN in the climb: c5 REGISTERED in Part A 2026-12-13T16:07Z (the flash-attention vec kernel's decode configuration on this node; the hypothesis, the
-     bound, the arms and the rule are fixed; the switch, its local gate, its spec and ONE submit are next), c4 measured and its family closed,
+    conversion stays a review decision. OPEN in the climb: c5 SUBMITTED ONCE 2026-12-13T16:32:29Z as `job_0f2wvzv9bzhr3e6` (the flash-attention vec kernel's decode
+     configuration on this node; RUNNING at the 16:34Z read; bundle 8e12995bd9f6, its reading tool next), c4 measured and its family closed,
    c3 measured, c2 measured.
-    - c5 - REGISTERED 2026-12-13T16:07Z, NOTHING BUILT, NOTHING SUBMITTED (record/FLEET.md, the entry immediately above Round 36; source
+    - c5 - REGISTERED 2026-12-13T16:07Z, SUBMITTED ONCE 2026-12-13T16:32:29Z (record/FLEET.md, the entry immediately above Round 36; source
       `recovery-src/round34-c5-partA.md`): the SECOND-ranked c3 bound, `FLASH_ATTN_EXT` on `node_89` - 48 launches per token, 38.18 us mean, 1.833 ms raw
       (7.4 pct of T = 24.792 ms) and 1.191 ms corrected (4.8 pct). One hypothesis: the vec kernel's decode configuration (`ne=128,24,1,1` is dk=128 dv=128,
       24 heads, ONE query row, so `use_vec` is true and the half4x4 branch runs; the table gives family 9 / q4_0 / 128x128 / decode `{Q=1, NE=4}` and the
@@ -1667,6 +1704,44 @@ Closed, for the facts they carry:
       `FA_VEC_PICK family= dtype= dk=128 dv=128 ne11_b= ne01_b= cfg= src=table|knob`; NO kernel change, NO table row change, NO harness change. Local gate
       `r34-local/gate-c5` before the submit; its tokens/s never count. Reading tool `tools/m3uns_fasweep.py 5 --write`, to be written and self-tested before the
       job is read. NO verdict: a sweep round keeps nothing.
+      LOCAL GATE PASSED 2026-12-13T16:19:05Z-16:20:29Z (second and FINAL run; the first, 16:16:56Z-16:18:35Z, gated a printer that printed per bucket
+      alternation - 1026 lines per run - and was replaced by a per-distinct-key table before the bundle; the sha256 below is the gated artifact):
+      `r34-local/gate-c5` in the review checkout `a1c1b652` with the c1 bundle's fourteen patches and then `dspark-favec-knob.patch` applied LAST
+      (rc=0, `done (failed arms: 0)`, no FATAL, `ids_identical: true`, 1 warm-up at depth 7 + plain + 3 arms x 2 runs). Proofs, MEASURED on the gate
+      host (an M5 Max, so `family=10`, dtype=2 = Q4_0 - the MECHANISM and the q4_0 KV type are proven, the family-9 rows are not): plain arm
+      `FA_VEC_PICK ... ne11_b=1 ne01_b=0 cfg=1,4 src=table` and `ne11_b=2 ne01_b=0 cfg=1,4 src=table`; each knob arm `src=knob` with its own
+      configuration (ne1 -> 1,1 / ne2 -> 1,2 / ne4 -> 1,4); six proof lines per run, one per distinct key. A FACT the run settles: at decode
+      (ne01_b=0) a run visits the KV buckets 0, 1 AND 2, and the plain arm falls back to the baseline (1,1) in bucket 0 (short KV, the table is
+      bypassed below 1024) - so the `ne1` arm can only differ from the plain arm in buckets 1 and 2, and the reading is made on those.
+      Patch: `recovery-src/dspark-favec-knob.patch`, sha256 02f34a604639f3517cb95bd7eee483673954e4f6ca6b97029a7092b93ed9a0b8, 85 lines (wc -l), one file
+      (`ggml-metal-ops.cpp`: one helper above the op, one call site changed, `<cstdio>`); no kernel, no table row, no harness change.
+      BUILT, GATED, BUNDLED AND SUBMITTED ONCE (2026-12-13T16:32:29Z): the bundle `8e12995bd9f6` (35 files = the c2 order with the fourteen
+      patches and the c2 harness plus `dspark-favec-knob.patch` LAST, so the harness apply order is unchanged; tar.xz 83448 B, 11 chunks; the
+      maker asserts the fourteen-patch tree is still `07e94090`, the tree c1 measured), candidate tree `dbabaffccd08` on rev `c1d8ffcd`; the spec
+      `recovery-src/specs/m3uns-c5-m3ultra.json` (mode 600, derived from the c4 spec by exactly 7 leaves: name, runtime.command,
+      env.INKLING2_CANDIDATE, env.INKLING2_PATCHES, env.INKLING2_SWEEP_EXTRA, flags.candidate, flags.bundle_digest; node `macstudio-4f19n3`,
+      budget 14400 s); EXPECT row 5 registered in `tools/submit_m3uns.py` BEFORE the submit; `tools/make_m3uns_c5.py` (dry run first, every check
+      taken from the gated artifacts) wrote the bundle, the spec and the manifest. Job `job_0f2wvzv9bzhr3e6` = `skippy-inkling2-m3uns-c5-m3ultra-8e12995bd9f6`,
+      RUNNING since 16:32:29Z; id list 83 -> 84; submit record `recovery-src/m3uns-c5-m3ultra-submit.json`. ONE job, one re-run at most. NEXT:
+      `tools/m3uns_fasweep.py 5 --write` (written and self-tested) BEFORE the job is read; then the close-out order of this item: save_logs
+      (refresh the job table first), the reading tool with --write and ONE MLflow export in the same step, the decision by the registered rule
+      (INVALID -> ONE `jy rerun job_0f2wvzv9bzhr3e6`, twice -> NOT MEASURED and STOP), VALID -> Part B, trail row, ledger, gbrain, state items 5
+      and 10, the README's Round 34 section.
+      DEFECT DISCLOSED BEFORE THE READ (2026-12-13T16:40Z, while the job is running): the spec's inline proof dump in `runtime.command`
+      - inherited unchanged from the c4 spec, asserted only as "runtime.command changed" by the maker - greps `'IQ2XXS_MV_TUNING|MUL_MV_ID_TUNING'`
+      and therefore dumps NONE of this round's `FA_VEC_PICK` lines into the job log. Checked this pass in `recovery-src/specs/m3uns-c5-m3ultra.json`:
+      the command has 36 lines, `PICK` occurs 0 times, and the only proof line is `echo "KNOBPROOF tag=${t#server-} $(grep -E 'IQ2XXS_MV_TUNING|MUL_MV_ID_TUNING' ...)"`.
+      Consequence, stated before any arm number is read: the registered V2 clause "the plain arm prints `FA_VEC_PICK` with `src=table` and
+      `cfg=1,4`; each knob arm prints its own `FA_VEC_PICK` with `src=knob`" CANNOT be satisfied from this job's log, and the tool
+      `tools/m3uns_fasweep.py 5` reports exactly that (its two proof checks fail -> INVALID). What is NOT lost: the four arms' depth-0 tok/s
+      (one binary, one env leaf apart), which are read and reported as measured; what IS lost: the pipeline-side attribution of each arm's
+      configuration on this device. The local gate (an M5 Max, 16:19-16:20Z) proved the mechanism and the q4_0 KV type, so the gap is the
+      JOB-SIDE DUMP, not the patch. The registered rule is applied as written: V2 fails -> the round's ONE `jy rerun` is available, but the
+      rerun re-uses the job's IMMUTABLE spec (`jy rerun` = a new job from an existing spec), so it cannot close the gap - burning it would
+      produce the same INVALID. This is a DECISION FOR THE OPERATOR: (a) read the round as NOT MEASURED under the registration (its arm table
+      reported as evidence only) and register a c5b with the proof grep widened to `FA_VEC_PICK`, or (b) take the arm table as the round's
+      measurement with the gate's proof standing in for the job's, which the registration does not allow. NOTHING is decided or re-submitted
+      here; the c6 hypothesis needs the operator's word on this alone.
     - c4 - ENDED 2026-12-13T15:39:30Z, MEASURED (a sweep round, no verdict, standing stays 40.432; the history of the submission is this bullet):
       NO CANDIDATE - the best of the nine `GGML_METAL_IQ2XXS_MV` variants, `g64m_oh`, is +0.086 pct over the plain arm (spread 5.82 pct) against
       the registered 1.0 pct bar, so the iq2_xxs id-path variant family is CLOSED and c5 takes the next c3 bound, `FLASH_ATTN_EXT` at 1.191 ms
@@ -2111,3 +2186,5 @@ Reading the raw `jy job` record - selected keys only, never `spec`, `key`, `idem
 - 2026-12-13T15:15:40Z c4 RUNNING - job_1mhmw0k9h8xb0z2 STARTED 2026-12-13T15:01:40Z on macstudio-4f19n3 after 13 minutes in the queue (no end time); nothing is read until it ends. The reading tool tools/m3uns_varsweep.py is written and self-tested (5 cases) and is ready for the read; the close-out order on the end is item 10's: save_logs (refresh the table first), then tools/m3uns_varsweep.py 4 --write plus ONE MLflow export in the same step, then Part B, trail row, ledger, gbrain, state items 5 and 10, README Round 34. Status only this pass.
 - 2026-12-13T15:30:34Z c4 RUNNING - job_1mhmw0k9h8xb0z2, 28 minutes into its arms (started 2026-12-13T15:01:40Z on macstudio-4f19n3; no end time). Nothing read until it ends; the reading tool tools/m3uns_varsweep.py is ready. Status only this pass - no state edit, no submit, nothing touched on the node but its own job.
 - 2026-12-13T15:48:02Z ROUND 34 c4 MEASURED - job_1mhmw0k9h8xb0z2 ended 2026-12-13T15:39:30Z (started 15:01:40Z after 13 min in the queue; V1 ok, V2 ok over 25 runs, V3 settle 1654 s, 1-min load 1.34): the depth-0 sweep of the iq2_xxs id-path variant family on the unchanged c1 binary. Plain arm six runs [40.27, 40.16, 40.24, 40.37, 40.39, 40.61] mean 40.34 tok/s, T 24.789 ms (drift +0.23 pct); nine variants x 2 runs: g64m_oh +0.086 pct (spread 5.82), ru_oh -0.314, off -0.681, r8 -1.421, rm_oh -3.250, f4c_oh -3.999, v1 -15.387, f16c_bal -16.285, mk_bal -20.765; every arm fired, none fell back. Registered bar +1.0 pct -> NO CANDIDATE: the family is CLOSED and c5 takes the next c3 bound, FLASH_ATTN_EXT 1.191 ms per token (4.8 pct of T, 48 launches at 38.18 us). TWO READER FIXES disclosed before any write: all six plain runs of an arm are used now (three was a cherry-pick) and the off arm's proof has no MUL_MV_ID_TUNING part, so that part is optional and selected=0 is its firing; mlflow_export gained a m3uns-varsweep branch. Close-out: log saved (59341 B), result file written ONCE 15:46Z, MLflow 591a4124907142c497400ed1aec237c5 logged once, Part B 15:46:39Z, trail row, ledger 200, gbrain #1539, state items 5/10, README Round 34, refresh + push e5bda942 (BRANCH CHECKS PASSED, main e42014a0 unchanged), ledger 201, item 0 SYNC bullet (its context's push time was typed as 15:51Z and corrected in place to 15:47Z), gbrain #1540. Standing stays 40.432; target 55.044.
+- 2026-12-13T16:09:01Z ROUND 34 CLIMB ROUND c5 REGISTERED IN PART A - the flash-attention vec kernel's decode configuration at depth 0 on the M3 Ultra, the SECOND-ranked c3 bound (nothing built, nothing submitted): FLASH_ATTN_EXT is 48 launches per token at 38.18 us mean, 1.833 ms raw (7.4 pct of T = 24.792 ms) and 1.191 ms corrected (4.8 pct). Read this pass in the pinned tree: the op resolves to the vec (half4x4) branch because ne01 = the query rows = 1 (the recorded ne=128,24,1,1 is dk=dv=128, 24 heads, ONE query row) and ne00 % 32 == 0, so it is decode, not a verify batch; no f16 dequant pass on this path (use_kv_f16 is false for ne01 < 32 with a vec op); the grid is 1 x 24 x 32 = 768 threadgroups, so the grid is NOT the lever; the shape is a table lookup and the table's family-9 / q4_0 / 128x128 / decode row is {Q=1, NE=4} against a baseline {1,1} and a legal set NE 1,2,4. ONE hypothesis (INFERRED): at least one of (1,1) and (1,2) lifts its arm's depth-0 mean by >= +1.0 pct over the plain arm; bound: a quarter off the launch = +1.2 pct corrected / +1.9 pct raw, half = +2.4 / +3.7 pct. Byte arithmetic (INFERRED): 2.88 MB per launch in 38.18 us = 75.4 GB/s against the same node's 776 GB/s lm_head MUL_MAT (c3 rank 6) - a 10.3x headroom. Arms plain + ne1 + ne2 + the ne4 POSITIVE CONTROL (the table's own config forced through the knob; outside +-1.0 pct of the plain arm the round is INVALID); candidate = the c1 tree + ONE measurement switch GGML_METAL_FA_VEC_CFG=<Q>,<NE> (unset changes nothing) that also prints FA_VEC_PICK family/dtype/dk/dv/ne11_b/ne01_b/cfg/src=table|knob once per distinct key, so the plain arm's config is a measured line; NO kernel change, NO table row change, NO harness change (INKLING2_SWEEP_EXTRA only). Next: the switch patch, the local gate r34-local/gate-c5, the maker/spec/EXPECT row 5, ONE submit, and tools/m3uns_fasweep.py 5 --write before the job is read. Also this pass: ledger 202 (ROUND_34_C5_REGISTERED), refresh + push a1c1b652 (e5bda942..a1c1b652, BRANCH CHECKS PASSED, main e42014a0 unchanged), ledger 203 (its context's push time was typed 16:09Z and corrected in place to 16:08Z), state item 0 SYNC bullet, gbrain #1541 - and DISCLOSED: a second, near-duplicate gbrain fact (#1542) was written by mistake after #1541; #1541 is the entry to read. TWO timestamps were typed ahead of the real write and corrected in place: the Part A heading's 16:08Z -> 16:07Z (record/FLEET.md, the source file, the state file and ledger 202). Status: NOTHING IN FLIGHT (83 jobs, 83 succeeded), ONE heartbeat 966725af fleet-watch-39 (6 of 14 runs used; its successor fleet-watch-40 is due at the 8th run, the 16:30Z fire). Standing 40.432 tok/s at depth 0, target 55.044.
+- 2026-12-13T16:21:25Z ROUND 34 CLIMB ROUND c5 - THE MEASUREMENT SWITCH IS WRITTEN AND GATED, NOTHING SUBMITTED (the switch itself, on this pass's work: no lab job of this campaign is in flight, 83 jobs, 83 succeeded): (a) PATCH recovery-src/dspark-favec-knob.patch, sha256 02f34a604639f3517cb95bd7eee483673954e4f6ca6b97029a7092b93ed9a0b8, 83 lines, ONE file (ggml-metal-ops.cpp): <cstdio>, one helper ggml_metal_fa_vec_cfg_knob above the op, one call site changed (the dense arm of the cfg initialiser at the vec branch). GGML_METAL_FA_VEC_CFG=<Q>,<NE> forces the configuration and stops the lookup; unset it changes nothing; a forced configuration that is not legal for the head size is NOT applied (the table decides, src=table, so such an arm can only read as not fired); the same helper prints FA_VEC_PICK family/dtype/dk/dv/ne11_b/ne01_b/cfg/src=table|knob once per DISTINCT key of the process. No kernel change, no table row change, no harness change. (b) LOCAL GATE r34-local/gate-c5 (modelled on gate-c4sw; the c1 bundle's harness unmodified, the fourteen patches then the new patch LAST, INKLING2_SWEEP_EXTRA='ne1:GGML_METAL_FA_VEC_CFG=1,1;ne2:...=1,2;ne4:...=1,4', SWEEP_EXTRA_DEPTH=0, ARM_REPS=1, REPS=1, no settle, PORT 19584): run 1 16:16:56Z-16:18:35Z rc=0 but 1026 proof lines per run (the printer printed on every alternation of the buckets) - FIXED before any bundle was built by a per-distinct-key table, and the gate was RE-RUN so the gated artifact is the artifact that would ship; run 2 16:19:05Z-16:20:29Z (FINAL) rc=0, done (failed arms: 0), no FATAL, ids_identical true, 1 warm-up at depth 7 + plain + 3 arms x 2 runs, the patch applied LAST over the fourteen and building the candidate server. Proofs, MEASURED on the gate host (family=10, dtype=2 = Q4_0; the gate host is an M5 Max, so the MECHANISM and the q4_0 KV type are proven and the family-9 rows are NOT): plain arm FA_VEC_PICK ne11_b=1 ne01_b=0 cfg=1,4 src=table and ne11_b=2 ne01_b=0 cfg=1,4 src=table; ne1 arm src=knob cfg=1,1, ne2 src=knob cfg=1,2, ne4 src=knob cfg=1,4; six lines per run. A FACT the run settles for the reading: at decode (ne01_b=0) a run visits the KV buckets 0, 1 AND 2, and the plain arm falls back to the baseline (1,1) in bucket 0 (below 1024 the table is bypassed), so the ne1 arm can differ from the plain arm only in buckets 1 and 2 - the reading is made on those. (c) SUCCESSOR PROMPT PREPARED: recovery-src/heartbeat-fleet-watch-40-prompt.txt (8972 chars, sha256 724c2832f9dfab5e8789c1db25a1078ad9c9faa45ace0e961792b4df251ac7eb; the fw39 prompt with the summary rewritten for a campaign with c4 closed and c5 gated-but-unsubmitted, step (2) carrying the c5 preparation, step (3) naming tools/m3uns_fasweep.py 5, its own successor renamed fleet-watch-41) - created at the 16:30Z fire, the 8th of fw39's 14 runs, which is the next pass. (d) STATE: section 5's c5 sentence and item 10's c5 bullet carry the gate result, the patch and the bucket-0 fact; the pass line above. NOT on the review branch yet: the gate log, the patch, the prompt file and these state edits (the next refresh carries them). Flag 8 (the prompt length) grows by 620 chars with this file - recorded, not acted on. No lab job, no rerun, no submit, no second submit. Standing 40.432 tok/s at depth 0 (round zero 36.696), target 55.044 (+50 pct) not reached.

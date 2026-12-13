@@ -1,0 +1,353 @@
+r34-c5-local-gate: start 2026-12-13T16:19:05Z checkout a1c1b6520aa420dcd586fa67306e0be8373b30d6, harness bb206545ee64b985498ca7364d2d69aadcd20ac986d05e133366752c13e921f3 patch 02f34a604639f3517cb95bd7eee483673954e4f6ca6b97029a7092b93ed9a0b8, depth sweep 0 + three FA_VEC arms at depth 0, one repetition
+[16:19:06] preparing the pinned llama.cpp tree
+[16:19:08] OLD = the repository's own queue at the pinned revision (no bundle patches in the base)
+[16:19:08] building the kept-stack server
+[16:19:15] rpath check bin-old: dyld[46519]: <069AE1B1-4B77-3EC9-8963-2299CE029181> /Users/jdumay/skippy-fleet-hillclimb/r34-local/gate-c5/out/bin-old/libggml-metal.1.dylib
+[16:19:15] applying the candidate patch dspark-opprofile.patch
+[16:19:15] applying the candidate patch dspark-fusionstats.patch
+[16:19:15] applying the candidate patch dspark-chunking.patch
+[16:19:15] applying the candidate patch dspark-unfused.patch
+[16:19:15] applying the candidate patch dspark-classrun.patch
+[16:19:15] applying the candidate patch dspark-fusion3d.patch
+[16:19:15] applying the candidate patch dspark-widebin.patch
+[16:19:15] applying the candidate patch dspark-ctltanh.patch
+[16:19:15] applying the candidate patch dspark-relbias.patch
+[16:19:15] applying the candidate patch dspark-mixtail.patch
+[16:19:15] applying the candidate patch dspark-convstore.patch
+[16:19:16] applying the candidate patch dspark-iq2kernel-cgoh.patch
+[16:19:16] applying the candidate patch dspark-iq2xxs-m1-default.patch
+[16:19:16] applying the candidate patch dspark-iq2xxs-m2-default.patch
+[16:19:16] applying the candidate patch dspark-favec-knob.patch
+[16:19:16] building the candidate server (incremental: same build tree)
+[16:19:21] rpath check bin-new: dyld[48361]: <4DA1C6CE-0D16-3E60-BDE9-7F49938F23AC> /Users/jdumay/skippy-fleet-hillclimb/r34-local/gate-c5/out/bin-new/libggml-metal.1.dylib
+[16:19:21] candidate binaries differ from the fixed stack
+[16:19:21] old server: /Users/jdumay/skippy-fleet-hillclimb/r34-local/gate-c5/out/bin-old/llama-server
+[16:19:21] new server: /Users/jdumay/skippy-fleet-hillclimb/r34-local/gate-c5/out/bin-new/llama-server (env: none)
+[16:19:38] models verified
+[16:19:38] gpu: Total Number of Cores: 40
+[16:19:38] settle: stopped waiting after 0s (1-min load 5.68, limit 1.5); thermal record: No thermal warning level has been recorded;No performance warning level has been recorded;No CPU power status has been recorded;
+[16:19:38] node: Mac17,7 Apple M5 Max 128 GB  load: 5.68 3.82 3.33
+[16:19:38] bench warmup-sweep (bin-new depth 7) load: 5.68 3.82 3.33
+[16:19:43] bench sweep-d0 (bin-new depth 0) load: 5.46 3.80 3.33
+[16:19:49] bench sweep-x-ne1-d0 (bin-new depth 0 env GGML_METAL_FA_VEC_CFG=1,1) load: 5.59 3.86 3.35
+[16:19:55] bench sweep-x-ne2-d0 (bin-new depth 0 env GGML_METAL_FA_VEC_CFG=1,2) load: 5.22 3.81 3.34
+[16:20:02] bench sweep-x-ne4-d0 (bin-new depth 0 env GGML_METAL_FA_VEC_CFG=1,4) load: 5.04 3.81 3.34
+[16:20:08] bench sweep-x-ne1-d0-r2 (bin-new depth 0 env GGML_METAL_FA_VEC_CFG=1,1) load: 4.64 3.75 3.32
+[16:20:15] bench sweep-x-ne2-d0-r2 (bin-new depth 0 env GGML_METAL_FA_VEC_CFG=1,2) load: 4.43 3.72 3.32
+[16:20:22] bench sweep-x-ne4-d0-r2 (bin-new depth 0 env GGML_METAL_FA_VEC_CFG=1,4) load: 4.27 3.71 3.32
+RECORDS server-sweep-x-ne1-d0-r2 OPPROFILE ctx= count=0
+RECORDS server-sweep-x-ne1-d0-r2 OPFUSION  count=0
+RECORDS server-sweep-x-ne1-d0-r2 OPPIPE count=0
+RECORDS server-sweep-x-ne1-d0-r2 HOSTMARK count=0
+RECORDS server-sweep-x-ne1-d0-r2 OPCMD  count=0
+RECORDS_BEGIN server-sweep-x-ne1-d0-r2 OPPROFILE ctx=
+RECORDS_END server-sweep-x-ne1-d0-r2 OPPROFILE ctx=
+RECORDS_BEGIN server-sweep-x-ne1-d0-r2 OPFUSION 
+RECORDS_END server-sweep-x-ne1-d0-r2 OPFUSION 
+RECORDS_BEGIN server-sweep-x-ne1-d0-r2 OPPIPE 
+RECORDS_END server-sweep-x-ne1-d0-r2 OPPIPE 
+RECORDS_BEGIN server-sweep-x-ne1-d0-r2 HOSTMARK 
+RECORDS_END server-sweep-x-ne1-d0-r2 HOSTMARK 
+RECORDS_BEGIN server-sweep-x-ne1-d0-r2 OPCMD 
+RECORDS_END server-sweep-x-ne1-d0-r2 OPCMD 
+RECORDS server-sweep-x-ne1-d0 OPPROFILE ctx= count=0
+RECORDS server-sweep-x-ne1-d0 OPFUSION  count=0
+RECORDS server-sweep-x-ne1-d0 OPPIPE count=0
+RECORDS server-sweep-x-ne1-d0 HOSTMARK count=0
+RECORDS server-sweep-x-ne1-d0 OPCMD  count=0
+RECORDS_BEGIN server-sweep-x-ne1-d0 OPPROFILE ctx=
+RECORDS_END server-sweep-x-ne1-d0 OPPROFILE ctx=
+RECORDS_BEGIN server-sweep-x-ne1-d0 OPFUSION 
+RECORDS_END server-sweep-x-ne1-d0 OPFUSION 
+RECORDS_BEGIN server-sweep-x-ne1-d0 OPPIPE 
+RECORDS_END server-sweep-x-ne1-d0 OPPIPE 
+RECORDS_BEGIN server-sweep-x-ne1-d0 HOSTMARK 
+RECORDS_END server-sweep-x-ne1-d0 HOSTMARK 
+RECORDS_BEGIN server-sweep-x-ne1-d0 OPCMD 
+RECORDS_END server-sweep-x-ne1-d0 OPCMD 
+RECORDS server-sweep-x-ne2-d0-r2 OPPROFILE ctx= count=0
+RECORDS server-sweep-x-ne2-d0-r2 OPFUSION  count=0
+RECORDS server-sweep-x-ne2-d0-r2 OPPIPE count=0
+RECORDS server-sweep-x-ne2-d0-r2 HOSTMARK count=0
+RECORDS server-sweep-x-ne2-d0-r2 OPCMD  count=0
+RECORDS_BEGIN server-sweep-x-ne2-d0-r2 OPPROFILE ctx=
+RECORDS_END server-sweep-x-ne2-d0-r2 OPPROFILE ctx=
+RECORDS_BEGIN server-sweep-x-ne2-d0-r2 OPFUSION 
+RECORDS_END server-sweep-x-ne2-d0-r2 OPFUSION 
+RECORDS_BEGIN server-sweep-x-ne2-d0-r2 OPPIPE 
+RECORDS_END server-sweep-x-ne2-d0-r2 OPPIPE 
+RECORDS_BEGIN server-sweep-x-ne2-d0-r2 HOSTMARK 
+RECORDS_END server-sweep-x-ne2-d0-r2 HOSTMARK 
+RECORDS_BEGIN server-sweep-x-ne2-d0-r2 OPCMD 
+RECORDS_END server-sweep-x-ne2-d0-r2 OPCMD 
+RECORDS server-sweep-x-ne2-d0 OPPROFILE ctx= count=0
+RECORDS server-sweep-x-ne2-d0 OPFUSION  count=0
+RECORDS server-sweep-x-ne2-d0 OPPIPE count=0
+RECORDS server-sweep-x-ne2-d0 HOSTMARK count=0
+RECORDS server-sweep-x-ne2-d0 OPCMD  count=0
+RECORDS_BEGIN server-sweep-x-ne2-d0 OPPROFILE ctx=
+RECORDS_END server-sweep-x-ne2-d0 OPPROFILE ctx=
+RECORDS_BEGIN server-sweep-x-ne2-d0 OPFUSION 
+RECORDS_END server-sweep-x-ne2-d0 OPFUSION 
+RECORDS_BEGIN server-sweep-x-ne2-d0 OPPIPE 
+RECORDS_END server-sweep-x-ne2-d0 OPPIPE 
+RECORDS_BEGIN server-sweep-x-ne2-d0 HOSTMARK 
+RECORDS_END server-sweep-x-ne2-d0 HOSTMARK 
+RECORDS_BEGIN server-sweep-x-ne2-d0 OPCMD 
+RECORDS_END server-sweep-x-ne2-d0 OPCMD 
+RECORDS server-sweep-x-ne4-d0-r2 OPPROFILE ctx= count=0
+RECORDS server-sweep-x-ne4-d0-r2 OPFUSION  count=0
+RECORDS server-sweep-x-ne4-d0-r2 OPPIPE count=0
+RECORDS server-sweep-x-ne4-d0-r2 HOSTMARK count=0
+RECORDS server-sweep-x-ne4-d0-r2 OPCMD  count=0
+RECORDS_BEGIN server-sweep-x-ne4-d0-r2 OPPROFILE ctx=
+RECORDS_END server-sweep-x-ne4-d0-r2 OPPROFILE ctx=
+RECORDS_BEGIN server-sweep-x-ne4-d0-r2 OPFUSION 
+RECORDS_END server-sweep-x-ne4-d0-r2 OPFUSION 
+RECORDS_BEGIN server-sweep-x-ne4-d0-r2 OPPIPE 
+RECORDS_END server-sweep-x-ne4-d0-r2 OPPIPE 
+RECORDS_BEGIN server-sweep-x-ne4-d0-r2 HOSTMARK 
+RECORDS_END server-sweep-x-ne4-d0-r2 HOSTMARK 
+RECORDS_BEGIN server-sweep-x-ne4-d0-r2 OPCMD 
+RECORDS_END server-sweep-x-ne4-d0-r2 OPCMD 
+RECORDS server-sweep-x-ne4-d0 OPPROFILE ctx= count=0
+RECORDS server-sweep-x-ne4-d0 OPFUSION  count=0
+RECORDS server-sweep-x-ne4-d0 OPPIPE count=0
+RECORDS server-sweep-x-ne4-d0 HOSTMARK count=0
+RECORDS server-sweep-x-ne4-d0 OPCMD  count=0
+RECORDS_BEGIN server-sweep-x-ne4-d0 OPPROFILE ctx=
+RECORDS_END server-sweep-x-ne4-d0 OPPROFILE ctx=
+RECORDS_BEGIN server-sweep-x-ne4-d0 OPFUSION 
+RECORDS_END server-sweep-x-ne4-d0 OPFUSION 
+RECORDS_BEGIN server-sweep-x-ne4-d0 OPPIPE 
+RECORDS_END server-sweep-x-ne4-d0 OPPIPE 
+RECORDS_BEGIN server-sweep-x-ne4-d0 HOSTMARK 
+RECORDS_END server-sweep-x-ne4-d0 HOSTMARK 
+RECORDS_BEGIN server-sweep-x-ne4-d0 OPCMD 
+RECORDS_END server-sweep-x-ne4-d0 OPCMD 
+[16:20:29] end of the timed phase: load: 4.17 3.70 3.32; thermal record: No thermal warning level has been recorded;No performance warning level has been recorded;No CPU power status has been recorded;
+[16:20:29] dumping raw results into the job log
+RAWRESULT result-sweep-d0 INKLING2_RESULT {"tag": "sweep-d0", "depth": "0", "reps": 1, "median_tps": 54.32715814635736, "min_tps": 54.32715814635736, "max_tps": 54.32715814635736, "median_ttft": 3.703457375, "draft_n": null, "draft_n_accepted": null, "ids_sha": ["280359ac9279c7e0"], "tokens": [82136, 13, 198, 33739, 220, 84296, 25, 149917, 177903, 152275, 188987, 151537, 150443, 1011, 11, 149878, 159410, 220, 37989, 11, 149880, 155715, 161931, 13, 149917, 151861, 150406, 149887, 149928, 159040, 149884, 149977, 84296, 13, 198, 33739, 220, 86219, 25, 149917, 177903, 152275, 188987, 151537, 150443, 1011, 11, 149878, 159410, 220, 37989, 11, 149880, 155715, 161931, 13, 149917, 151861, 150406, 149887, 149928, 159040, 149884, 149977], "evidence": []}
+RAWRESULT result-sweep-x-ne1-d0-r2 INKLING2_RESULT {"tag": "sweep-x-ne1-d0-r2", "depth": "0", "reps": 1, "median_tps": 53.025482531891036, "min_tps": 53.025482531891036, "max_tps": 53.025482531891036, "median_ttft": 4.341264667, "draft_n": null, "draft_n_accepted": null, "ids_sha": ["280359ac9279c7e0"], "tokens": [82136, 13, 198, 33739, 220, 84296, 25, 149917, 177903, 152275, 188987, 151537, 150443, 1011, 11, 149878, 159410, 220, 37989, 11, 149880, 155715, 161931, 13, 149917, 151861, 150406, 149887, 149928, 159040, 149884, 149977, 84296, 13, 198, 33739, 220, 86219, 25, 149917, 177903, 152275, 188987, 151537, 150443, 1011, 11, 149878, 159410, 220, 37989, 11, 149880, 155715, 161931, 13, 149917, 151861, 150406, 149887, 149928, 159040, 149884, 149977], "evidence": []}
+RAWRESULT result-sweep-x-ne1-d0 INKLING2_RESULT {"tag": "sweep-x-ne1-d0", "depth": "0", "reps": 1, "median_tps": 53.8456936265502, "min_tps": 53.8456936265502, "max_tps": 53.8456936265502, "median_ttft": 3.7866731670000005, "draft_n": null, "draft_n_accepted": null, "ids_sha": ["280359ac9279c7e0"], "tokens": [82136, 13, 198, 33739, 220, 84296, 25, 149917, 177903, 152275, 188987, 151537, 150443, 1011, 11, 149878, 159410, 220, 37989, 11, 149880, 155715, 161931, 13, 149917, 151861, 150406, 149887, 149928, 159040, 149884, 149977, 84296, 13, 198, 33739, 220, 86219, 25, 149917, 177903, 152275, 188987, 151537, 150443, 1011, 11, 149878, 159410, 220, 37989, 11, 149880, 155715, 161931, 13, 149917, 151861, 150406, 149887, 149928, 159040, 149884, 149977], "evidence": []}
+RAWRESULT result-sweep-x-ne2-d0-r2 INKLING2_RESULT {"tag": "sweep-x-ne2-d0-r2", "depth": "0", "reps": 1, "median_tps": 53.35533040923539, "min_tps": 53.35533040923539, "max_tps": 53.35533040923539, "median_ttft": 4.302949, "draft_n": null, "draft_n_accepted": null, "ids_sha": ["280359ac9279c7e0"], "tokens": [82136, 13, 198, 33739, 220, 84296, 25, 149917, 177903, 152275, 188987, 151537, 150443, 1011, 11, 149878, 159410, 220, 37989, 11, 149880, 155715, 161931, 13, 149917, 151861, 150406, 149887, 149928, 159040, 149884, 149977, 84296, 13, 198, 33739, 220, 86219, 25, 149917, 177903, 152275, 188987, 151537, 150443, 1011, 11, 149878, 159410, 220, 37989, 11, 149880, 155715, 161931, 13, 149917, 151861, 150406, 149887, 149928, 159040, 149884, 149977], "evidence": []}
+RAWRESULT result-sweep-x-ne2-d0 INKLING2_RESULT {"tag": "sweep-x-ne2-d0", "depth": "0", "reps": 1, "median_tps": 53.80609819527514, "min_tps": 53.80609819527514, "max_tps": 53.80609819527514, "median_ttft": 4.0372664170000006, "draft_n": null, "draft_n_accepted": null, "ids_sha": ["280359ac9279c7e0"], "tokens": [82136, 13, 198, 33739, 220, 84296, 25, 149917, 177903, 152275, 188987, 151537, 150443, 1011, 11, 149878, 159410, 220, 37989, 11, 149880, 155715, 161931, 13, 149917, 151861, 150406, 149887, 149928, 159040, 149884, 149977, 84296, 13, 198, 33739, 220, 86219, 25, 149917, 177903, 152275, 188987, 151537, 150443, 1011, 11, 149878, 159410, 220, 37989, 11, 149880, 155715, 161931, 13, 149917, 151861, 150406, 149887, 149928, 159040, 149884, 149977], "evidence": []}
+RAWRESULT result-sweep-x-ne4-d0-r2 INKLING2_RESULT {"tag": "sweep-x-ne4-d0-r2", "depth": "0", "reps": 1, "median_tps": 54.378693219581166, "min_tps": 54.378693219581166, "max_tps": 54.378693219581166, "median_ttft": 4.307489208, "draft_n": null, "draft_n_accepted": null, "ids_sha": ["280359ac9279c7e0"], "tokens": [82136, 13, 198, 33739, 220, 84296, 25, 149917, 177903, 152275, 188987, 151537, 150443, 1011, 11, 149878, 159410, 220, 37989, 11, 149880, 155715, 161931, 13, 149917, 151861, 150406, 149887, 149928, 159040, 149884, 149977, 84296, 13, 198, 33739, 220, 86219, 25, 149917, 177903, 152275, 188987, 151537, 150443, 1011, 11, 149878, 159410, 220, 37989, 11, 149880, 155715, 161931, 13, 149917, 151861, 150406, 149887, 149928, 159040, 149884, 149977], "evidence": []}
+RAWRESULT result-sweep-x-ne4-d0 INKLING2_RESULT {"tag": "sweep-x-ne4-d0", "depth": "0", "reps": 1, "median_tps": 54.69884811171762, "min_tps": 54.69884811171762, "max_tps": 54.69884811171762, "median_ttft": 4.205457, "draft_n": null, "draft_n_accepted": null, "ids_sha": ["280359ac9279c7e0"], "tokens": [82136, 13, 198, 33739, 220, 84296, 25, 149917, 177903, 152275, 188987, 151537, 150443, 1011, 11, 149878, 159410, 220, 37989, 11, 149880, 155715, 161931, 13, 149917, 151861, 150406, 149887, 149928, 159040, 149884, 149977, 84296, 13, 198, 33739, 220, 86219, 25, 149917, 177903, 152275, 188987, 151537, 150443, 1011, 11, 149878, 159410, 220, 37989, 11, 149880, 155715, 161931, 13, 149917, 151861, 150406, 149887, 149928, 159040, 149884, 149977], "evidence": []}
+RAWRESULT result-warmup-sweep INKLING2_RESULT {"tag": "warmup-sweep", "depth": "7", "reps": 1, "median_tps": 150.70724758330164, "min_tps": 150.70724758330164, "max_tps": 150.70724758330164, "median_ttft": 3.4093825829999997, "draft_n": 55, "draft_n_accepted": 55, "ids_sha": ["280359ac9279c7e0"], "tokens": [82136, 13, 198, 33739, 220, 84296, 25, 149917, 177903, 152275, 188987, 151537, 150443, 1011, 11, 149878, 159410, 220, 37989, 11, 149880, 155715, 161931, 13, 149917, 151861, 150406, 149887, 149928, 159040, 149884, 149977, 84296, 13, 198, 33739, 220, 86219, 25, 149917, 177903, 152275, 188987, 151537, 150443, 1011, 11, 149878, 159410, 220, 37989, 11, 149880, 155715, 161931, 13, 149917, 151861, 150406, 149887, 149928, 159040, 149884, 149977], "evidence": ["0.00.691.623 I common_speculative_impl_draft_dflash: adding speculative implementation 'draft-dspark'", "0.00.691.623 I common_speculative_impl_draft_dflash: - n_max=7, n_min=0, p_min=0.00", "0.00.692.353 I init: DFlash target features via device buffer"]}
+[16:20:29] collecting results
+NLMARK sweep-d0 {"no_logits_graph": 0, "no_logits_default": 0, "logits_restored": 0, "no_logits_ignored": 0}
+NLMARK sweep-x-ne1-d0 {"no_logits_graph": 0, "no_logits_default": 0, "logits_restored": 0, "no_logits_ignored": 0}
+NLMARK sweep-x-ne1-d0-r2 {"no_logits_graph": 0, "no_logits_default": 0, "logits_restored": 0, "no_logits_ignored": 0}
+NLMARK sweep-x-ne2-d0 {"no_logits_graph": 0, "no_logits_default": 0, "logits_restored": 0, "no_logits_ignored": 0}
+NLMARK sweep-x-ne2-d0-r2 {"no_logits_graph": 0, "no_logits_default": 0, "logits_restored": 0, "no_logits_ignored": 0}
+NLMARK sweep-x-ne4-d0 {"no_logits_graph": 0, "no_logits_default": 0, "logits_restored": 0, "no_logits_ignored": 0}
+NLMARK sweep-x-ne4-d0-r2 {"no_logits_graph": 0, "no_logits_default": 0, "logits_restored": 0, "no_logits_ignored": 0}
+NLMARK warmup-sweep {"no_logits_graph": 0, "no_logits_default": 0, "logits_restored": 0, "no_logits_ignored": 0}
+{
+ "candidate": "m3uns-c5-local-gate",
+ "node": {
+  "model": "Mac17,7",
+  "brand": "Apple M5 Max",
+  "mem_gb": 128,
+  "host": "carbon.lan"
+ },
+ "samples": {},
+ "stats": {},
+ "min_max": {
+  "sweep-d0": [
+   54.32715814635736,
+   54.32715814635736
+  ],
+  "sweep-x-ne1-d0-r2": [
+   53.025482531891036,
+   53.025482531891036
+  ],
+  "sweep-x-ne1-d0": [
+   53.8456936265502,
+   53.8456936265502
+  ],
+  "sweep-x-ne2-d0-r2": [
+   53.35533040923539,
+   53.35533040923539
+  ],
+  "sweep-x-ne2-d0": [
+   53.80609819527514,
+   53.80609819527514
+  ],
+  "sweep-x-ne4-d0-r2": [
+   54.378693219581166,
+   54.378693219581166
+  ],
+  "sweep-x-ne4-d0": [
+   54.69884811171762,
+   54.69884811171762
+  ],
+  "warmup-sweep": [
+   150.70724758330164,
+   150.70724758330164
+  ]
+ },
+ "compare_new_minus_old": {},
+ "ids_sha": {
+  "sweep-d0": [
+   "280359ac9279c7e0"
+  ],
+  "sweep-x-ne1-d0-r2": [
+   "280359ac9279c7e0"
+  ],
+  "sweep-x-ne1-d0": [
+   "280359ac9279c7e0"
+  ],
+  "sweep-x-ne2-d0-r2": [
+   "280359ac9279c7e0"
+  ],
+  "sweep-x-ne2-d0": [
+   "280359ac9279c7e0"
+  ],
+  "sweep-x-ne4-d0-r2": [
+   "280359ac9279c7e0"
+  ],
+  "sweep-x-ne4-d0": [
+   "280359ac9279c7e0"
+  ],
+  "warmup-sweep": [
+   "280359ac9279c7e0"
+  ]
+ },
+ "ids_identical": true,
+ "reps_per_run": {
+  "sweep-d0": 1,
+  "sweep-x-ne1-d0-r2": 1,
+  "sweep-x-ne1-d0": 1,
+  "sweep-x-ne2-d0-r2": 1,
+  "sweep-x-ne2-d0": 1,
+  "sweep-x-ne4-d0-r2": 1,
+  "sweep-x-ne4-d0": 1,
+  "warmup-sweep": 1
+ },
+ "accepted": {},
+ "ttft": {
+  "sweep-d0": 3.703457375,
+  "sweep-x-ne1-d0-r2": 4.341264667,
+  "sweep-x-ne1-d0": 3.7866731670000005,
+  "sweep-x-ne2-d0-r2": 4.302949,
+  "sweep-x-ne2-d0": 4.0372664170000006,
+  "sweep-x-ne4-d0-r2": 4.307489208,
+  "sweep-x-ne4-d0": 4.205457,
+  "warmup-sweep": 3.4093825829999997
+ },
+ "warmup_tps": {
+  "warmup-sweep": 150.70724758330164
+ },
+ "markers": {
+  "sweep-d0": {
+   "no_logits_graph": 0,
+   "no_logits_default": 0,
+   "logits_restored": 0,
+   "no_logits_ignored": 0
+  },
+  "sweep-x-ne1-d0-r2": {
+   "no_logits_graph": 0,
+   "no_logits_default": 0,
+   "logits_restored": 0,
+   "no_logits_ignored": 0
+  },
+  "sweep-x-ne1-d0": {
+   "no_logits_graph": 0,
+   "no_logits_default": 0,
+   "logits_restored": 0,
+   "no_logits_ignored": 0
+  },
+  "sweep-x-ne2-d0-r2": {
+   "no_logits_graph": 0,
+   "no_logits_default": 0,
+   "logits_restored": 0,
+   "no_logits_ignored": 0
+  },
+  "sweep-x-ne2-d0": {
+   "no_logits_graph": 0,
+   "no_logits_default": 0,
+   "logits_restored": 0,
+   "no_logits_ignored": 0
+  },
+  "sweep-x-ne4-d0-r2": {
+   "no_logits_graph": 0,
+   "no_logits_default": 0,
+   "logits_restored": 0,
+   "no_logits_ignored": 0
+  },
+  "sweep-x-ne4-d0": {
+   "no_logits_graph": 0,
+   "no_logits_default": 0,
+   "logits_restored": 0,
+   "no_logits_ignored": 0
+  },
+  "warmup-sweep": {
+   "no_logits_graph": 0,
+   "no_logits_default": 0,
+   "logits_restored": 0,
+   "no_logits_ignored": 0
+  }
+ }
+}
+[16:20:29] done (failed arms: 0)
+GATE_RECORDS server-sweep-d0 FA_VEC_PICK count=6
+GATE_LINE server-sweep-d0 FA_VEC_PICK family=10 dtype=2 dk=128 dv=128 ne11_b=0 ne01_b=0 cfg=1,1 src=table
+GATE_LINE server-sweep-d0 FA_VEC_PICK family=10 dtype=2 dk=128 dv=128 ne11_b=0 ne01_b=1 cfg=1,1 src=table
+GATE_LINE server-sweep-d0 FA_VEC_PICK family=10 dtype=2 dk=128 dv=128 ne11_b=1 ne01_b=0 cfg=1,4 src=table
+GATE_LINE server-sweep-d0 FA_VEC_PICK family=10 dtype=2 dk=128 dv=128 ne11_b=1 ne01_b=3 cfg=2,4 src=table
+GATE_LINE server-sweep-d0 FA_VEC_PICK family=10 dtype=2 dk=128 dv=128 ne11_b=2 ne01_b=0 cfg=1,4 src=table
+GATE_LINE server-sweep-d0 FA_VEC_PICK family=10 dtype=2 dk=128 dv=128 ne11_b=2 ne01_b=3 cfg=2,4 src=table
+GATE_RECORDS server-sweep-x-ne1-d0-r2 FA_VEC_PICK count=6
+GATE_LINE server-sweep-x-ne1-d0-r2 FA_VEC_PICK family=10 dtype=2 dk=128 dv=128 ne11_b=0 ne01_b=0 cfg=1,1 src=knob
+GATE_LINE server-sweep-x-ne1-d0-r2 FA_VEC_PICK family=10 dtype=2 dk=128 dv=128 ne11_b=0 ne01_b=1 cfg=1,1 src=knob
+GATE_LINE server-sweep-x-ne1-d0-r2 FA_VEC_PICK family=10 dtype=2 dk=128 dv=128 ne11_b=1 ne01_b=0 cfg=1,1 src=knob
+GATE_LINE server-sweep-x-ne1-d0-r2 FA_VEC_PICK family=10 dtype=2 dk=128 dv=128 ne11_b=1 ne01_b=3 cfg=1,1 src=knob
+GATE_LINE server-sweep-x-ne1-d0-r2 FA_VEC_PICK family=10 dtype=2 dk=128 dv=128 ne11_b=2 ne01_b=0 cfg=1,1 src=knob
+GATE_LINE server-sweep-x-ne1-d0-r2 FA_VEC_PICK family=10 dtype=2 dk=128 dv=128 ne11_b=2 ne01_b=3 cfg=1,1 src=knob
+GATE_RECORDS server-sweep-x-ne1-d0 FA_VEC_PICK count=6
+GATE_LINE server-sweep-x-ne1-d0 FA_VEC_PICK family=10 dtype=2 dk=128 dv=128 ne11_b=0 ne01_b=0 cfg=1,1 src=knob
+GATE_LINE server-sweep-x-ne1-d0 FA_VEC_PICK family=10 dtype=2 dk=128 dv=128 ne11_b=0 ne01_b=1 cfg=1,1 src=knob
+GATE_LINE server-sweep-x-ne1-d0 FA_VEC_PICK family=10 dtype=2 dk=128 dv=128 ne11_b=1 ne01_b=0 cfg=1,1 src=knob
+GATE_LINE server-sweep-x-ne1-d0 FA_VEC_PICK family=10 dtype=2 dk=128 dv=128 ne11_b=1 ne01_b=3 cfg=1,1 src=knob
+GATE_LINE server-sweep-x-ne1-d0 FA_VEC_PICK family=10 dtype=2 dk=128 dv=128 ne11_b=2 ne01_b=0 cfg=1,1 src=knob
+GATE_LINE server-sweep-x-ne1-d0 FA_VEC_PICK family=10 dtype=2 dk=128 dv=128 ne11_b=2 ne01_b=3 cfg=1,1 src=knob
+GATE_RECORDS server-sweep-x-ne2-d0-r2 FA_VEC_PICK count=6
+GATE_LINE server-sweep-x-ne2-d0-r2 FA_VEC_PICK family=10 dtype=2 dk=128 dv=128 ne11_b=0 ne01_b=0 cfg=1,2 src=knob
+GATE_LINE server-sweep-x-ne2-d0-r2 FA_VEC_PICK family=10 dtype=2 dk=128 dv=128 ne11_b=0 ne01_b=1 cfg=1,2 src=knob
+GATE_LINE server-sweep-x-ne2-d0-r2 FA_VEC_PICK family=10 dtype=2 dk=128 dv=128 ne11_b=1 ne01_b=0 cfg=1,2 src=knob
+GATE_LINE server-sweep-x-ne2-d0-r2 FA_VEC_PICK family=10 dtype=2 dk=128 dv=128 ne11_b=1 ne01_b=3 cfg=1,2 src=knob
+GATE_LINE server-sweep-x-ne2-d0-r2 FA_VEC_PICK family=10 dtype=2 dk=128 dv=128 ne11_b=2 ne01_b=0 cfg=1,2 src=knob
+GATE_LINE server-sweep-x-ne2-d0-r2 FA_VEC_PICK family=10 dtype=2 dk=128 dv=128 ne11_b=2 ne01_b=3 cfg=1,2 src=knob
+GATE_RECORDS server-sweep-x-ne2-d0 FA_VEC_PICK count=6
+GATE_LINE server-sweep-x-ne2-d0 FA_VEC_PICK family=10 dtype=2 dk=128 dv=128 ne11_b=0 ne01_b=0 cfg=1,2 src=knob
+GATE_LINE server-sweep-x-ne2-d0 FA_VEC_PICK family=10 dtype=2 dk=128 dv=128 ne11_b=0 ne01_b=1 cfg=1,2 src=knob
+GATE_LINE server-sweep-x-ne2-d0 FA_VEC_PICK family=10 dtype=2 dk=128 dv=128 ne11_b=1 ne01_b=0 cfg=1,2 src=knob
+GATE_LINE server-sweep-x-ne2-d0 FA_VEC_PICK family=10 dtype=2 dk=128 dv=128 ne11_b=1 ne01_b=3 cfg=1,2 src=knob
+GATE_LINE server-sweep-x-ne2-d0 FA_VEC_PICK family=10 dtype=2 dk=128 dv=128 ne11_b=2 ne01_b=0 cfg=1,2 src=knob
+GATE_LINE server-sweep-x-ne2-d0 FA_VEC_PICK family=10 dtype=2 dk=128 dv=128 ne11_b=2 ne01_b=3 cfg=1,2 src=knob
+GATE_RECORDS server-sweep-x-ne4-d0-r2 FA_VEC_PICK count=6
+GATE_LINE server-sweep-x-ne4-d0-r2 FA_VEC_PICK family=10 dtype=2 dk=128 dv=128 ne11_b=0 ne01_b=0 cfg=1,4 src=knob
+GATE_LINE server-sweep-x-ne4-d0-r2 FA_VEC_PICK family=10 dtype=2 dk=128 dv=128 ne11_b=0 ne01_b=1 cfg=1,4 src=knob
+GATE_LINE server-sweep-x-ne4-d0-r2 FA_VEC_PICK family=10 dtype=2 dk=128 dv=128 ne11_b=1 ne01_b=0 cfg=1,4 src=knob
+GATE_LINE server-sweep-x-ne4-d0-r2 FA_VEC_PICK family=10 dtype=2 dk=128 dv=128 ne11_b=1 ne01_b=3 cfg=1,4 src=knob
+GATE_LINE server-sweep-x-ne4-d0-r2 FA_VEC_PICK family=10 dtype=2 dk=128 dv=128 ne11_b=2 ne01_b=0 cfg=1,4 src=knob
+GATE_LINE server-sweep-x-ne4-d0-r2 FA_VEC_PICK family=10 dtype=2 dk=128 dv=128 ne11_b=2 ne01_b=3 cfg=1,4 src=knob
+GATE_RECORDS server-sweep-x-ne4-d0 FA_VEC_PICK count=6
+GATE_LINE server-sweep-x-ne4-d0 FA_VEC_PICK family=10 dtype=2 dk=128 dv=128 ne11_b=0 ne01_b=0 cfg=1,4 src=knob
+GATE_LINE server-sweep-x-ne4-d0 FA_VEC_PICK family=10 dtype=2 dk=128 dv=128 ne11_b=0 ne01_b=1 cfg=1,4 src=knob
+GATE_LINE server-sweep-x-ne4-d0 FA_VEC_PICK family=10 dtype=2 dk=128 dv=128 ne11_b=1 ne01_b=0 cfg=1,4 src=knob
+GATE_LINE server-sweep-x-ne4-d0 FA_VEC_PICK family=10 dtype=2 dk=128 dv=128 ne11_b=1 ne01_b=3 cfg=1,4 src=knob
+GATE_LINE server-sweep-x-ne4-d0 FA_VEC_PICK family=10 dtype=2 dk=128 dv=128 ne11_b=2 ne01_b=0 cfg=1,4 src=knob
+GATE_LINE server-sweep-x-ne4-d0 FA_VEC_PICK family=10 dtype=2 dk=128 dv=128 ne11_b=2 ne01_b=3 cfg=1,4 src=knob
+GATE_RECORDS results ids_identical=true count=1 ids_identical=false count=0
+GATE_TAG "tag": "sweep-d0"
+GATE_TAG "tag": "sweep-x-ne1-d0"
+GATE_TAG "tag": "sweep-x-ne1-d0-r2"
+GATE_TAG "tag": "sweep-x-ne2-d0"
+GATE_TAG "tag": "sweep-x-ne2-d0-r2"
+GATE_TAG "tag": "sweep-x-ne4-d0"
+GATE_TAG "tag": "sweep-x-ne4-d0-r2"
+GATE_TAG "tag": "warmup-sweep"
+r34-c5-local-gate: harness rc=0 end 2026-12-13T16:20:29Z

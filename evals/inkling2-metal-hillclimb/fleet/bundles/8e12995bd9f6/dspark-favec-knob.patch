@@ -1,0 +1,85 @@
+diff --git a/ggml/src/ggml-metal/ggml-metal-ops.cpp b/ggml/src/ggml-metal/ggml-metal-ops.cpp
+index 00c909f22..46471106e 100644
+--- a/ggml/src/ggml-metal/ggml-metal-ops.cpp
++++ b/ggml/src/ggml-metal/ggml-metal-ops.cpp
+@@ -13,6 +13,7 @@
+ #include <cassert>
+ #include <algorithm>
+ #include <atomic>
++#include <cstdio>
+ #include <cstdlib>
+ #include <limits>
+ #include <cmath>
+@@ -3806,6 +3807,63 @@ size_t ggml_metal_op_flash_attn_ext_extra_rows(const ggml_tensor * op) {
+     return k_size + v_size;
+ }
+ 
++// Measurement-only switch for the FA vec (Q, NE) configuration (fleet round 34 c5).
++// GGML_METAL_FA_VEC_CFG="<Q>,<NE>" forces the configuration through the same table the kernel
++// consults and stops the lookup; unset, the table decides as before. Either way one proof line
++// names what the kernel resolved, once per distinct key, so a run can show what it ran.
++// A forced configuration that is not legal, or not instantiated, for the head size is NOT applied:
++// the table decides and the proof line says src=table, so such an arm can only read as not fired.
++static ggml_metal_tuning::fa_vec_cfg_t ggml_metal_fa_vec_cfg_knob(
++        int gpu_family, int dtype, int dk, int dv, int64_t ne11, int64_t ne01) {
++    static bool  parsed   = false;
++    static bool  knob_ok  = false;
++    static int   knob_q   = 0;
++    static int   knob_ne  = 0;
++    if (!parsed) {
++        parsed = true;
++        const char * env = getenv("GGML_METAL_FA_VEC_CFG");
++        if (env != nullptr) {
++            int q = 0, ne = 0;
++            if (sscanf(env, "%d,%d", &q, &ne) == 2 && (q == 1 || q == 2 || q == 4) && (ne == 1 || ne == 2 || ne == 4)) {
++                bool legal = false;
++                for (int e : ggml_metal_tuning::fa_vec_legal_ne(dk, dv)) {
++                    legal = legal || (e == ne);
++                }
++                knob_ok = legal;
++                knob_q  = q;
++                knob_ne = ne;
++            }
++        }
++    }
++
++    const ggml_metal_tuning::fa_vec_cfg_t from_table =
++        ggml_metal_tuning::fa_vec_pick(gpu_family, dtype, dk, dv, ne11, ne01);
++
++    const ggml_metal_tuning::fa_vec_cfg_t cfg = knob_ok
++        ? ggml_metal_tuning::fa_vec_cfg_t{ (int8_t) knob_q, (int8_t) knob_ne }
++        : from_table;
++
++    // one proof line per DISTINCT key of the process (not per call, and not per alternation of the buckets)
++    const int ne11_b = ggml_metal_tuning::fa_vec_ne11_bucket(ne11);
++    const int ne01_b = ggml_metal_tuning::fa_vec_ne01_bucket(ne01);
++    const int64_t key = ((((int64_t) gpu_family * 1024 + dtype) * 1024 + dk) * 1024 + dv) * 256 + ne11_b * 16 + ne01_b;
++    static int64_t seen[64] = { 0 };
++    static int     n_seen = 0;
++    bool is_new = true;
++    for (int i = 0; i < n_seen; ++i) {
++        if (seen[i] == key) {
++            is_new = false;
++            break;
++        }
++    }
++    if (is_new && n_seen < 64) {
++        seen[n_seen++] = key;
++        fprintf(stderr, "FA_VEC_PICK family=%d dtype=%d dk=%d dv=%d ne11_b=%d ne01_b=%d cfg=%d,%d src=%s\n",
++                gpu_family, dtype, dk, dv, ne11_b, ne01_b, (int) cfg.Q, (int) cfg.NE, knob_ok ? "knob" : "table");
++    }
++    return cfg;
++}
++
+ int ggml_metal_op_flash_attn_ext(ggml_metal_op_t ctx, int idx) {
+     ggml_tensor * op = ctx->node(idx);
+ 
+@@ -4379,7 +4437,7 @@ int ggml_metal_op_flash_attn_ext(ggml_metal_op_t ctx, int idx) {
+         // sparse: the index lists are per query row, so a threadgroup can share KV with Q == 1 only
+         auto cfg = use_sparse
+                 ? ggml_metal_tuning::fa_vec_baseline_cfg((int) ne00, (int) ne20)
+-                : ggml_metal_tuning::fa_vec_pick(
++                : ggml_metal_fa_vec_cfg_knob(
+                           props_dev->gpu_family,
+                           (int) op->src[1]->type,
+                           (int) ne00, (int) ne20,   // dk, dv (ne00 == dk for FA)
