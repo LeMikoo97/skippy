@@ -4936,6 +4936,72 @@ never as this round's result (INFERRED): its four arms ordered exactly as the hy
 line by the rule as written - and if that decision is "no candidate", the family's decode domain is closed on this generation and c6's bound is the
 q6_K lm_head `MUL_MAT`.
 
+## Round 34, climb round c6 - the dispatch class: the per-token command count of the 'other' class, not another kernel shape (registered before any spec and before any submit, written 2026-12-13T21:18:31Z)
+
+**Why c6 is this and not the lm_head.** The state file's shorthand said c6 would take "the q6_K lm_head `MUL_MAT` bound (0.477 ms per token)". Read
+against the c3 table, that route is CLOSED BY ARITHMETIC before a job is spent on it, and the table is authoritative over the shorthand:
+`node_11470` is `MUL_MAT grp=1 ne=201024,1,1,1 q6_K->f32`, **rank 6** (not rank 3) with 1 launch per token, 489.89 us mean, 0.477 ms corrected and
+379.945 MB per compute. 379945576 bytes in 489.89 us is **775.6 GB/s**, against this node's own measured streaming ceiling of **811.44 GB/s**
+(`fleet-r20-m3ultra.json`, membench pass 1; pass 2 812.36) - i.e. **95.6 pct of the ceiling**. The whole row is 1.92 pct of T = 24.792 ms. Perfect
+kernel work could therefore recover at most 4.4 pct of 0.477 ms = 0.021 ms = 0.08 pct of T. The same arithmetic closes the other single-op rows left
+after c4 and c5b: the `q2_0` down path `ffn_moe_down-0` is 0.404 ms corrected / 0.858 ms raw (1.63 / 3.46 pct of T) and needs a new kernel family to
+touch; `FILL cache_r_l0 ne=0,1,1,1` (0.427 corrected) and `GET_ROWS node_5 ne=19968,0,1,1` (0.312) carry a zero dimension, so `ggml_is_empty()`
+already returns 1 for them at encode (`ggml-metal-ops.cpp`, `ggml_metal_op_encode_impl`) and their rows are spans between neighbouring nodes, not work.
+
+**Where the time actually is, MEASURED (c2's class table, job `job_yay05byk7p911yc`, T = 24.734 ms, E = 29.439 ms, E/T = 1.190, K = 11.656 ms).**
+
+| class | exec ms/compute | share pct | bytes/compute MB | commands | nodes | encode ms | GB/s | floor ms | headroom ms |
+|---|---|---|---|---|---|---|---|---|---|
+| other | 11.971 | 40.7 | 219.22 | 1112 | 5651.9 | 6.032 | 18.35 | 0.270 | **11.701** |
+| matmul | 11.881 | 40.4 | 16231.59 | 893 | 1073.0 | 3.902 | 1366.2 | 20.014 | 0.0 |
+| recurrent | 3.018 | 10.3 | 19.29 | 286 | 528.0 | 1.134 | 6.4 | 0.024 | 2.994 |
+| attention | 1.793 | 6.1 | 138.51 | 48 | 48.0 | 0.291 | 77.25 | 0.171 | 1.622 |
+| kv_write | 0.776 | 2.6 | 0.41 | 75 | 96.0 | 0.297 | 0.5 | 0.001 | 0.775 |
+
+`matmul` is at or over the ceiling (16231 MB at 1366 GB/s effective - the logical bytes are re-read from cache, so the class is bandwidth-saturated
+and its headroom is 0.000). Every other class sits FAR below the 811 GB/s ceiling: `other` moves 219 MB at **18.35 GB/s** (2.3 pct of the ceiling,
+11.701 ms of headroom), `recurrent` 19 MB at 6.4 GB/s (2.994 ms), `attention` 138 MB at 77 GB/s (1.622 ms). The token is therefore not waiting on
+bytes outside `matmul`; it is waiting on **per-command and per-node latency**: 1112 commands and 5652 nodes in `other` alone, at ~1.07 us of CPU
+encode per node (6.032 ms per compute of encode in that class), and c3 measured 8342 groups per compute of which **4078 have no kernel at all**.
+
+**The hypothesis (INFERRED, one hypothesis, and it is a class-level one ON PURPOSE).** The `other` class's 11.971 ms is dominated by per-command
+latency and dispatch, not by bytes (219 MB at 18.35 GB/s cannot be bandwidth): a candidate that reduces the class's per-token command and node count
+- by fusing the remaining un-fused elementwise chains of the single-token path and by collapsing noop (VIEW/RESHAPE/PERMUTE) chains so the encoder
+never walks them - lifts the depth-0 mean by **at least +1.0 pct**. Bound, from the table: the class's headroom is 11.701 ms (47.3 pct of T); a
+**10 pct cut of the class's GPU time is 1.197 ms = +4.8 pct of T**, a 25 pct cut is 2.99 ms = +12.1 pct. This is the same kind of change that the
+climb's ONE kept round came from: the c1 fourteen-patch stack (which contains `fusion3d`, `fusionstats` and `chunking`) bought +10.189 pct paired by
+cutting per-step work of exactly these chains - the c2 table now says how much is left.
+
+**Candidate.** The c1 tree (`c1d8ffcd` + the fourteen `dspark-*.patch` files, tree `07e94090`) + this round's OWN patch (the graph-side chain
+collapse / fusion extension). No harness change, no protocol change, no model-file change, no change to any arm's precision. If the mechanism turns out
+to need a kernel change as well, the kernel change is part of the same one patch.
+
+**Arms and decision (the climb's rule, unchanged and not re-worded).** The baseline command of the climb: one job
+`skippy-inkling2-m3uns-c6-m3ultra-<bundle>`, arms `old-d7` | `new-c6-d7` | `new-c6-d0` | `old-d0`, 6 interleaved repetitions at depth 0 after one
+warm-up at depth 7 and the settle; metric = the depth-0 mean of the kept runs; the with-speculation column is reported and never decided on. KEPT:
+paired mean >= +1.0 pct, standard error <= max(0.3 pct, mean / 5), at least 5 of 6 pairs in favour, robust gain >= +1.0 pct. REVERT: tokens differ, or
+mean <= -1.0 pct with the same error clause and at most one pair in favour. NEUTRAL: anything else. NOT MEASURED: invalid twice (V1-V4 as registered
+for round 34, ids `280359ac9279c7e0` in every arm). ONE job, at most ONE re-run.
+
+**Caveats, written before the result.** (i) The `other` class's 11.971 ms may be dominated by a latency that fusion cannot remove - the class is an
+aggregate, and the c3 per-op rows inside it are small individually (`VIEW` 0.572, `RESHAPE` 0.310, `PERMUTE` 0.218 corrected, all noops at encode),
+so a NEUTRAL outcome is a real possibility and closes this class too. (ii) A gain can also arrive on the CPU side (the class's encode 6.032 ms
+overlaps the GPU's 29.439 ms; with E > T the GPU is the limit, so a CPU-only saving need not show at all) - the round is decided on tokens/s, so that
+is measured, not argued. (iii) The fusion is graph-shape work: it must be proven on the local gate host first (a gate's tokens/s never count) and the
+job's own proof must show the command count fall (a counting switch in the same patch, printed once per run), so the mechanism is attributable and an
+arm that did not fire is visible rather than assumed. (iv) If c6 is NEUTRAL or REVERT, the per-op AND the class-level paths are both exhausted at this
+bar and the climb stops and reports: the remaining pots are `matmul` at the ceiling and `recurrent`/`attention` at 6.4 / 77 GB/s, whose only lever
+would be fewer bytes (a model-file precision change), which the climb's registration does not authorize and which needs the operator's word.
+
+**What this round produces.** Either a CANDIDATE that needs its paired A/B (this round IS the paired A/B) and, if KEPT, a single commit on
+`inkling2-m3uns-climb` after the verdict - or a NEUTRAL/REVERT that closes the class and brings the climb to its registered stop condition, with the
+report the skill requires: the rounds run, the wins kept, the measured delta from the original baseline, what was tried and rejected, and the flag
+that the kept set needs its depth-0 qualification on the other five measurable devices before anything is proposed for PR #404.
+
+**State-file correction recorded here:** item 10's shorthand called this round's bound "the c3 rank-3 lm_head bound"; the c3 table ranks `node_11470`
+**6th** (rank 1 `MUL_MAT_ID iq2_xxs` 1.274, rank 2 `FLASH_ATTN_EXT` 1.191, both now closed), and the lm_head row is bandwidth-saturated. The
+shorthand is corrected in the state file with this entry.
+
 ## Round 36 - the M1 Ultra no-speculation climb (M1U-NS): decode tokens per second without speculation on `macstudio-2l0352`, +50 % over the baseline; round zero builds the measurement - operator word 2026-12-11 "The hilclimb should include m1 ultra. Same % goal." (registered before any harness change and before the spec, written 2026-12-11T18:56:16Z)
 
 **Why this climb.** Operator word of 2026-12-11: "The hilclimb should include m1 ultra. Same % goal.", with the hillclimb skill's arguments "m1 ultra

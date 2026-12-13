@@ -214,7 +214,7 @@ Not rebuilt: the old helper scripts. They are rewritten only when needed, under 
   of Part B, and the check reads the last heading of a name. PASSED 20:19:40Z (`recovery-src/r30-closeout-selftest-after-repair.txt`); the
   real record, ledger, `verdicts.json` and lab table hashed before and after - untouched. The decision logic is not touched.
 
-## 5. Jobs (state read 2026-12-13T20:16:01Z)
+## 5. Jobs (state read 2026-12-13T20:37:10Z)
 
 NOTHING IN FLIGHT (read 2026-12-13T20:16:44Z): climb round c5b - the `FLASH_ATTN_EXT` vec-kernel decode-configuration sweep at depth 0 on
 `macstudio-4f19n3` - `job_cc3nmk01cea1gjc` (name `skippy-inkling2-m3uns-c5b-m3ultra-8e12995bd9f6`, bundle `8e12995bd9f6` = c5's byte for byte,
@@ -230,9 +230,11 @@ the timed phase was 1.02 (5- and 15-min: 1.43, 1.69), every thermal clause "No .
 per line while the dump puts a run's six keys on one line joined by ` ; `; new self-test case 7 builds the real format; 7 cases pass). Records:
 result file `record/results/m3uns-c5b-m3ultra-8e12995bd9f6.json` written ONCE 2026-12-13T20:33:26Z, MLflow run `446c6ce22df5439e814e2795c649555a`
 (logged once, 25 metrics; a first invocation planned 0 runs because the exporter lacked the `m3uns-fasweep` branch - no run was created), Part B
-2026-12-13T20:34:41Z, trail row 20, ledger 212, gbrain #1552. NEXT: c6 - the c3 rank-3 bound, the `q6_K` lm_head `MUL_MAT` (0.477 ms per token),
-which is ALREADY at ~776 GB/s, so c6's hypothesis must be about bytes moved or about overlapping that read, not kernel efficiency; it is NOT yet
-registered, and no spec exists. `tools/m3uns_fasweep.py` now reads both c5 and c5b by round label.
+2026-12-13T20:34:41Z, trail row 20, ledger 212, gbrain #1552. NEXT: c6 - REGISTERED IN PART A at 2026-12-13T21:18Z (`record/FLEET.md`, the entry immediately above Round 36; source
+`recovery-src/round34-c6-partA.md`): the DISPATCH CLASS - the per-token command/node count of the `other` class (c2 measured 11.971 ms per
+compute, 219.22 MB at 18.35 GB/s, 1112 commands and 5652 nodes, encode 6.032 ms, headroom 11.701 ms), NOT the lm_head, whose route is closed
+by arithmetic (775.6 GB/s = 95.6 pct of the node's measured 811.44 GB/s ceiling; the whole row is 1.92 pct of T, and the c3 table ranks it 6th,
+not 3rd - the shorthand corrected). No patch, no spec, no submit yet. `tools/m3uns_fasweep.py` now reads both c5 and c5b by round label.
 
 SETTLE AND LOAD DISCLOSED BEFORE THE READ (20:15Z, written 2026-12-13T20:16Z): the c5b job's settle line printed at 20:12:44Z as
 `settle: stopped waiting after 2412s (1-min load 1.89, limit 1.5)` - the settle has a cap at 2412 s (c1/c4/c5 all ended at ~1500 s with load
@@ -317,7 +319,7 @@ KEPT (Part B 14:33:51Z; ledger line 168): old-d0 36.696 | new-metal-d0 40.432 to
 pairs); depth 7 +19.085 % (reported only). STANDING 40.432 tok/s = 24.733 ms per token (1000 / tok/s; NOT the harness's 8000 / tok/s -
 Part B 15:09:01Z); target 55.044 tok/s (+50 %) NOT reached. The climb-branch commit of the kept set is FLAGGED, not made (Part B
 14:54:20Z; ledger line 169; trail row; flag (9)).
-- 85 jobs, 85 succeeded, 0 failed, 0 running, 0 queued (c5b `job_cc3nmk01cea1gjc` ended 2026-12-13T20:16:44Z, MEASURED - no candidate; c5 `job_0f2wvzv9bzhr3e6` ended 2026-12-13T17:04:00Z, INVALID as registered; c4 ended MEASURED 2026-12-13T15:39:30Z), 0 UNKNOWN (read 2026-12-13T20:36Z). HEARTBEAT `6d2f44da` fleet-watch-41 ACTIVE (created 2026-12-13T19:31:53Z, verified 19:31:56Z, cron */15 UTC, maxRuns 14, runs 0, first fire 19:45Z, expiring 2026-12-14T01:31:53Z) - created because the c5b job is in flight; no predecessor exists (the series restarted after `926bfe48` fleet-watch-40 was DELETED at 2026-12-13T17:18:00Z), its successor is named fleet-watch-42 (item 8 holds the entry). ROUND 35 IS CLOSED (2026-12-11T07:52:53Z, Part B; ledger line 162): NOT MEASURED A SECOND TIME - its ONE
+- 85 jobs, 85 succeeded, 0 failed, 0 running, 0 queued (c5b `job_cc3nmk01cea1gjc` ended 2026-12-13T20:16:44Z, MEASURED - no candidate; c5 `job_0f2wvzv9bzhr3e6` ended 2026-12-13T17:04:00Z, INVALID as registered; c4 ended MEASURED 2026-12-13T15:39:30Z), 0 UNKNOWN (read 2026-12-13T20:36Z). HEARTBEAT: NONE (read 2026-12-13T20:36:49Z) - `6d2f44da` fleet-watch-41 was DELETED at that time as the last step of the pass that read round 34 c5b, with no successor created: no lab job of this campaign is in flight (85 jobs, 85 succeeded) and nothing the operator ordered is due. Its four used runs, the settle-cap disclosure and its verbatim entry are in item 8. The next schedule is created only when a lab job goes to the lab again. ROUND 35 IS CLOSED (2026-12-11T07:52:53Z, Part B; ledger line 162): NOT MEASURED A SECOND TIME - its ONE
 re-run `job_myqy4q571e5kbrb` (skippy-inkling2-ab15-fleet-r35-m1ultra-717266a92ae1; rerun_of job_ykyf72c7cfawh3p; 06:32:27Z-07:36:47Z) is INVALID by
 V4 again (spreads main 46.1 % / 33.4 %, this change 8.5 % / 26.8 % against 12 %; V1-V3 hold, clean records; nothing excludable); result file
 fleet-r35-m1ultra-rerun.json; MLflow run 771d57e0ff1e4247914f36f328d6b579; the M1 Ultra row of PR #404 stays empty with its reason; NOTHING IS LEFT
@@ -784,6 +786,17 @@ measured: both of its jobs are invalid by the spread rule and there is no second
        at depth 0 of the round-30 arm against its `old` arm, before any new code; (ii) the M6 target of 100 tok/s (2026-12-10T05:12Z) was
        read with speculation (M6 b 57.658; 30.803 without) - on which column it is read now; (iii) whether a new round keeps a depth-7 arm
        as a reported guard (the default until a word: yes, the protocol is unchanged).
+   - SYNC (pushed; tip `efe61066` at 20:36Z Dec 13 - ROUND 34 c5b MEASURED, NO CANDIDATE, THE FA VEC DECODE FAMILY CLOSED: `job_cc3nmk01cea1gjc`
+     ended 2026-12-13T20:16:44Z succeeded and the job's own `KNOBPROOF tag=<run>` lines carry `FA_VEC_PICK` for every run - family=9 dtype=2
+     dk=dv=128 measured on this device, the plain arm `src=table cfg=1,4` at decode keys (1,0) and (2,0), each knob arm its own `src=knob` cfg at
+     (0,0), (1,0), (2,0). Plain 6 runs mean 40.076 tok/s (spread 0.879 pct, T 24.953 ms, +0.889 pct drift), ne1 -0.991 pct, ne2 -1.525 pct,
+     control ne4 +0.395 pct inside +-1.0 - neither arm clears the +1.0 pct bar. The settle hit its cap at 2412 s with a 1-min load of 1.89,
+     disclosed at 20:15Z before the read; V3 is a report clause so the round is valid. TWO READER FAULTS disclosed before the write and fixed
+     (the `KNOBPROOF tag=<run>` prefix; six picks on one line joined by ` ; `; new self-test case 7). Carried: the result file (written once
+     20:33:26Z), the 36262-byte job log, Part B 20:34:41Z, trail row 20, ledger 212, `tools/mlflow_export.py`'s new `m3uns-fasweep` branch (a
+     first invocation planned 0 runs and created nothing), the README Round 34 c5b result bullet, the state items 5 and 10, this bullet and ledger
+     213; main `e42014a0` unchanged; BRANCH CHECKS PASSED; the soft scanner class fired on the key NAME `decode_keys` again - no credential.
+     PREVIOUS BULLET, kept:
    - SYNC (pushed; tip `55626549` at 19:33Z Dec 13 - ROUND 34 c5b REGISTERED AND SUBMITTED ONCE, ON THE OPERATOR'S WORD "Rerun it": the c5 question
      re-registered with the proof line in the job log - `job_cc3nmk01cea1gjc` (`skippy-inkling2-m3uns-c5b-m3ultra-8e12995bd9f6`) reusing bundle
      `8e12995bd9f6` byte for byte (no new patch, no harness change), candidate tree `dbabaffccd08` on rev `c1d8ffcd`, submitted 19:30:05Z and RUNNING at
@@ -1272,13 +1285,20 @@ measured: both of its jobs are invalid by the spread rule and there is no second
    `4a2ad5a4b759413f9e0a86874cc4b801`; gbrain #1376). The gate is read on the six devices: G1_PASS on families 10 and 11,
    G1_CLOSED on 7, 8 and 9; no job of round 29 is in flight; nothing is built for the M1 Ultra.
 7. Mirror every result to gbrain (entity `projects/skippy-inkling2-apple-silicon-performance`).
-8. Heartbeat: `6d2f44da` fleet-watch-41 ACTIVE (created 2026-12-13T19:31:53Z through the paseo CLI, `paseo heartbeat create --cron "*/15 * * * *"
+8. Heartbeat: NONE - the last one was DELETED (no lab job in flight and nothing the operator ordered is due, so no successor was created; operator
+   directive 2026-12-10 20:05Z "Stop checking if there's nothing going on."). `6d2f44da` fleet-watch-41 (created 2026-12-13T19:31:53Z, verified
+   19:31:56Z, cron */15 UTC, maxRuns 14, four of its fourteen runs used: 19:45Z, 20:00Z, the 20:15Z pass that disclosed the settle cap, and the
+   20:30Z pass that read c5b) was DELETED at 2026-12-13T20:36:49Z with `paseo heartbeat delete 6d2f44da` (returned `deleted`), and
+   `~/.paseo/schedules/6d2f44da.json` was confirmed GONE at that check. It was kept while the c5b job was in flight and deleted as the last step of
+   the pass that closed that job out; no successor was written, so fleet-watch-42 does not exist. The next schedule is created only when a lab job
+   goes to the lab again. ENTRY OF THE DELETED SCHEDULE, kept verbatim:
+   `6d2f44da` fleet-watch-41 was created 2026-12-13T19:31:53Z through the paseo CLI, `paseo heartbeat create --cron "*/15 * * * *"
    --timezone UTC --name "<name>" --max-runs 14 --expires-in 6h --json "$(cat <file>)"`, the prompt READ from the file, nothing typed; verified
    2026-12-13T19:31:56Z; cron */15 UTC; maxRuns 14; runs 0; first fire 19:45Z; expiring 2026-12-14T01:31:53Z = 6.000 h after creation; target agent
-   7e5e6443-9613-475f-9c82-2a5b40706a9f). It exists because a lab job is in flight: round 34 c5b `job_cc3nmk01cea1gjc` submitted
-   2026-12-13T19:30:05Z and RUNNING at 19:30:07Z. NO PREDECESSOR and nothing deleted this pass: the series restarted after `926bfe48` fleet-watch-40
-   was DELETED at 2026-12-13T17:18:00Z with no successor (operator directive 2026-12-10 20:05Z "Stop checking if there's nothing going on."), and
-   fleet-watch-41 did not exist before this creation. Its prompt is a NEW file - `recovery-src/heartbeat-fleet-watch-41-prompt.txt`, 9462 chars,
+   7e5e6443-9613-475f-9c82-2a5b40706a9f. It existed because a lab job was in flight: round 34 c5b `job_cc3nmk01cea1gjc` submitted
+   2026-12-13T19:30:05Z and RUNNING at 19:30:07Z. NO PREDECESSOR: the series restarted after `926bfe48` fleet-watch-40 was DELETED at
+   2026-12-13T17:18:00Z with no successor, and fleet-watch-41 did not exist before this creation. Its prompt is a NEW file -
+   `recovery-src/heartbeat-fleet-watch-41-prompt.txt`, 9462 chars,
    sha256 c557b4baf714a46083f9f9f2813ea15f8a2006350d17065ec44980c7b84f5d51 - the fleet-watch-40 prompt with the in-flight paragraph rewritten for
    c5 INVALID (evidence only) and c5b submitted, step (2) status-only, step (3) the c5b close-out naming `tools/m3uns_fasweep.py 5b` and noting
    that THIS time the ONE `jy rerun` CAN close the proof gap (the spec carries the widened dump), step (5) naming successor fleet-watch-42. It
@@ -1763,6 +1783,27 @@ Closed, for the facts they carry:
      CLOSED; two reader faults disclosed before the write and fixed), c5 INVALID as registered with its one rerun unspent, c4
      measured and its family closed,
    c3 measured, c2 measured.
+    - c6 - REGISTERED IN PART A 2026-12-13T21:18Z (record/FLEET.md, the entry immediately above Round 36; source
+      `recovery-src/round34-c6-partA.md`), before any spec and before any submit: the DISPATCH CLASS. Why not the lm_head: the c3 table's
+      `node_11470` (`MUL_MAT q6_K 201024,1,1,1`, rank **6**, 1 launch per token, 489.89 us, 0.477 ms corrected, 379.945 MB) runs at **775.6
+      GB/s** against this node's measured **811.44 GB/s** streaming ceiling (`fleet-r20-m3ultra.json`, membench pass 1; pass 2 812.36) - 95.6
+      pct, so perfect kernel work is worth 0.08 pct of T; the state's "rank-3 lm_head next" shorthand was wrong on the rank and is corrected
+      here. Where the time is (c2 class table, MEASURED, T 24.734 / E 29.439 / K 11.656): `other` 11.971 ms (40.7 pct of E, 219.22 MB, 1112
+      commands, 5652 nodes, encode 6.032 ms, **18.35 GB/s**, floor 0.270, **headroom 11.701**), `matmul` 11.881 (16231.59 MB at an effective
+      1366.2 GB/s - at or over the ceiling, headroom 0.000), `recurrent` 3.018 (19.29 MB at 6.4 GB/s, headroom 2.994), `attention` 1.793
+      (138.51 MB at 77.25 GB/s, headroom 1.622), `kv_write` 0.776 (headroom 0.775). Hypothesis (INFERRED): the `other` class is per-command
+      latency, not bytes - fusing the remaining elementwise chains of the single-token path and collapsing the noop VIEW/RESHAPE/PERMUTE
+      chains so the encoder never walks them lifts the depth-0 mean by >= +1.0 pct; bound a 10 pct cut of the class = 1.197 ms = +4.8 pct of T,
+      a 25 pct cut = 2.99 ms = +12.1 pct; the same kind of change the ONE kept round (the fourteen-patch c1 stack with `fusion3d`,
+      `fusionstats`, `chunking`) produced its +10.189 pct with. Candidate = the c1 tree + this round's one patch; arms `old-d7` / `new-c6-d7`
+      / `new-c6-d0` / `old-d0`, 6 repetitions, the climb's decision rule unchanged (KEPT / REVERT / NEUTRAL, ids `280359ac9279c7e0` in every
+      arm). Caveats written before the result: (i) the class is an aggregate and its c3 per-op rows inside are small noops, so NEUTRAL is a
+      real possibility and closes this class too; (ii) with E > T the GPU is the limit, so a CPU-only (encode) saving need not show; (iii) the
+      patch must print its own command/node reduction once per run so an arm that did not fire is visible, and it is proven on the local gate
+      host first (a gate's tokens/s never count); (iv) a NEUTRAL or REVERT closes the per-op AND class-level paths at this bar and the climb
+      comes to its registered stop condition - the remaining pots are `matmul` at the ceiling and `recurrent`/`attention` at 6.4 / 77 GB/s,
+      whose only lever is fewer bytes (a model-file precision change), which the registration does not authorize. NO patch, NO spec, NO submit
+      yet; NEXT = the patch, the local gate, the maker/spec/EXPECT row, ONE submit. Records: trail row 21, ledger 214.
     - c5b - REGISTERED IN PART A 2026-12-13T19:28Z (record/FLEET.md, the entry immediately above Round 36; source
       `recovery-src/round34-c5b-partA.md`) on the operator's word "Rerun it" (19:28Z), and SUBMITTED ONCE 2026-12-13T19:30:05Z as
       `job_cc3nmk01cea1gjc` (queued at that read): the SAME question, the same hypothesis restated (NOT stacked) - at least one of (Q=1, NE=1)
@@ -1790,8 +1831,10 @@ Closed, for the facts they carry:
       accepted only the `GATE_LINE`/bare prefixes (the dump writes `KNOBPROOF tag=<run>`) and read one pick per line (the dump puts six per line
       joined by ` ; `); both fixed and guarded by a new self-test case 7, 7 cases pass. Result file written ONCE 20:33:26Z, MLflow
       446c6ce22df5439e814e2795c649555a (a first invocation planned 0 runs for want of the exporter's `m3uns-fasweep` branch - no run created,
-      disclosed), Part B 20:34:41Z, trail row 20, ledger 212, gbrain #1552. NEXT: c6, the c3 rank-3 bound (`q6_K` lm_head `MUL_MAT`, 0.477 ms
-      per token, already ~776 GB/s) - registered only when its own hypothesis is written in Part A before its spec; nothing is submitted.
+      disclosed), Part B 20:34:41Z, trail row 20, ledger 212, gbrain #1552. NEXT: c6, REGISTERED IN PART A 2026-12-13T21:18Z (source `recovery-src/round34-c6-partA.md`) as the DISPATCH
+      CLASS - the per-command latency of the `other` class (219.22 MB at 18.35 GB/s against an 811.44 GB/s ceiling = 11.701 ms of headroom,
+      1112 commands and 5652 nodes per compute) - and NOT the lm_head, whose route is closed by arithmetic (775.6 GB/s = 95.6 pct of the ceiling;
+      the whole row 1.92 pct of T; c3 rank 6, not rank 3). No patch, no spec, no submit yet.
     - c5 - REGISTERED 2026-12-13T16:07Z, SUBMITTED ONCE 2026-12-13T16:32:29Z, ENDED 2026-12-13T17:04:00Z AND INVALID AS REGISTERED (record/FLEET.md, the entry immediately above Round 36; source
       `recovery-src/round34-c5-partA.md`): the SECOND-ranked c3 bound, `FLASH_ATTN_EXT` on `node_89` - 48 launches per token, 38.18 us mean, 1.833 ms raw
       (7.4 pct of T = 24.792 ms) and 1.191 ms corrected (4.8 pct). One hypothesis: the vec kernel's decode configuration (`ne=128,24,1,1` is dk=128 dv=128,
@@ -2313,3 +2356,4 @@ Reading the raw `jy job` record - selected keys only, never `spec`, `key`, `idem
 - 2026-12-13T19:45:38Z ROUND 34 c5b IN FLIGHT - STATUS ONLY (the 19:45Z fire of fleet-watch-41, its 1st of 14 runs): job_cc3nmk01cea1gjc (skippy-inkling2-m3uns-c5b-m3ultra-8e12995bd9f6) RUNNING on macstudio-4f19n3 since 2026-12-13T19:30:07Z (started ~2 s after its 19:30:05Z submit, no queue wait), 15 minutes in at this read and with no end time. Nothing was read, nothing was decided, nothing was submitted - one job per round, one rerun at most. Carried forward unchanged: the c5b registration (Part A 19:28Z, bundle 8e12995bd9f6 = c5's byte for byte, candidate tree dbabaffccd08 on rev c1d8ffcd, four spec leaves changed against c5, the command's one line difference the proof grep gaining FA_VEC_PICK, EXPECT row 5b, no new gate), the four arms (plain + ne1 (1,1) + ne2 (1,2) + control ne4 (1,4), two runs each, bar +1.0 pct, bound 1.833 ms raw / 1.191 ms corrected per token, control outside +-1.0 pct -> INVALID), and c5's own status (INVALID AS REGISTERED, four-arm table EVIDENCE ONLY, its one jy rerun UNSPENT). The close-out on the end is item 10's as written: save_logs, then tools/m3uns_fasweep.py 5b --write plus ONE MLflow export in the same step, then V1/V2/V3 and the control band, then the decision at the +1.0 pct line, then Part B, trail row, ledger, gbrain, state items 5 and 10, README Round 34; an INVALID read now has a rerun that can close the gap, two INVALIDs = NOT MEASURED and STOP for the operator's word. Heartbeat 6d2f44da fleet-watch-41 active, run 1 of 14, expiring 2026-12-14T01:31:53Z, successor fleet-watch-42 due by its 8th run. Standing 40.432 tok/s at depth 0 (round zero 36.696), target 55.044 (+50 pct) not reached.
 - 2026-12-13T20:00:38Z ROUND 34 c5b IN FLIGHT - STATUS ONLY (the 20:00Z fire of fleet-watch-41, its 2nd of 14 runs): job_cc3nmk01cea1gjc (skippy-inkling2-m3uns-c5b-m3ultra-8e12995bd9f6) still RUNNING on macstudio-4f19n3, started 2026-12-13T19:30:07Z, 30 minutes in at this read (c5's own job took 31.5 minutes, so the end is near but not called). Nothing was read, nothing was decided, nothing was submitted. Carried forward unchanged: the c5b registration (Part A 19:28Z, bundle 8e12995bd9f6 = c5's byte for byte, candidate tree dbabaffccd08 on rev c1d8ffcd, the proof grep widened to FA_VEC_PICK, EXPECT row 5b, no new gate), the four arms (plain + ne1 (1,1) + ne2 (1,2) + control ne4 (1,4) x 2 runs, bar +1.0 pct, bound 1.833 ms raw / 1.191 ms corrected, control outside +-1.0 pct -> INVALID), and c5's status (INVALID AS REGISTERED, table EVIDENCE ONLY, its one jy rerun UNSPENT). Heartbeat 6d2f44da fleet-watch-41 active, runs 2 of 14, next fire 20:15Z, expiring 2026-12-14T01:31:53Z; successor fleet-watch-42 due by its 8th run. Standing 40.432 tok/s at depth 0 (round zero 36.696), target 55.044 (+50 pct) not reached.
 - 2026-12-13T20:16:01Z ROUND 34 c5b IN FLIGHT - STATUS ONLY, THE SETTLE CAP AND A BUSIER NODE DISCLOSED BEFORE THE READ (the 20:15Z fire of fleet-watch-41, its 3rd of 14 runs): job_cc3nmk01cea1gjc (skippy-inkling2-m3uns-c5b-m3ultra-8e12995bd9f6) still RUNNING on macstudio-4f19n3, submitted 2026-12-13T19:30:05Z, started 19:30:07Z, 45 minutes in at this read. The live log (mode 600, only the phase markers inspected, no arm number read) shows the settle line at 20:12:44Z: 'settle: stopped waiting after 2412s (1-min load 1.89, limit 1.5)' - the settle has a CAP at 2412 s, c1/c4/c5 all ended their settle near 1500 s with load 1.06-1.34, and THIS run ended on the cap with the load over the 1.5 limit, so the node is busier than in any earlier round of the climb. Disclosed BEFORE the read and recorded in state item 10 (not only in /tmp): V3 as written requires the settle record and the load to be REPORTED, so the load does not invalidate the round - but the plain arm's spread may exceed c5's 1.159 pct, the control band stays +-1.0 pct as registered, and a difference inside a wider spread is not a candidate. Arms began 20:13:55Z (bench markers every ~19 s); c5's arms phase took 238 s for 13 runs, so the end is a couple of minutes away but not called. Nothing was read, nothing decided, nothing submitted; c5's own status unchanged (INVALID AS REGISTERED, table EVIDENCE ONLY, its one jy rerun UNSPENT). Heartbeat 6d2f44da fleet-watch-41, runs 3 of 14, next fire 20:30Z, expiring 2026-12-14T01:31:53Z; successor fleet-watch-42 due by its 8th run. Standing 40.432 tok/s at depth 0 (round zero 36.696), target 55.044 (+50 pct) not reached.
+- 2026-12-13T20:37:10Z ROUND 34 c5b MEASURED - NO CANDIDATE, THE FA VEC DECODE FAMILY IS CLOSED, AND THE HEARTBEAT DELETED (the 20:30Z fire of fleet-watch-41, its 4th and LAST run): the job job_cc3nmk01cea1gjc (bundle 8e12995bd9f6, rev c1d8ffcd, candidate tree dbabaffccd08) ENDED 2026-12-13T20:16:44Z succeeded after 46.6 minutes, and the read is MEASURED. (a) V1 ok; V2 ok - the log's 13 KNOBPROOF tag=<run> lines carry FA_VEC_PICK for every run: family=9 dtype=2 (q4_0) dk=dv=128 MEASURED ON THIS DEVICE, the plain arm src=table cfg=1,4 at decode keys (1,0) and (2,0) (bucket 0 bypasses to 1,1), each knob arm its own src=knob cfg at (0,0), (1,0), (2,0), so no arm can be a fallback; V3 reported - the settle hit its CAP at 2412 s with a 1-min load of 1.89, disclosed at 20:15Z before the read, and the load at the end of the timed phase was 1.02 (5- and 15-min 1.43, 1.69), every thermal clause No. V3 as written only requires the settle and load to be REPORTED, so the round is valid. (b) MEASURED: plain arm six runs [40.04, 40.08, 39.98, 40.06, 39.97, 40.32] mean 40.076 tok/s, spread 0.879 pct, T 24.953 ms (+0.889 pct drift vs c1); ne1 (1,1) 39.679 = -0.991 pct; ne2 (1,2) 39.465 = -1.525 pct; control ne4 (1,4) 40.234 = +0.395 pct inside the +-1.0 pct band and inside the plain arm's own spread. Bar +1.0 pct -> NO CANDIDATE: the pooled table row {1,4} is the fastest legal decode configuration here, and forcing one configuration across every bucket can only cost time (INFERRED from the proof lines and the deltas). (c) TWO READER FAULTS DISCLOSED BEFORE THE WRITE: tools/m3uns_fasweep.py accepted only the GATE_LINE or bare proof prefixes while the dump writes KNOBPROOF tag=<run>, and it read one pick per line while the dump puts a run's six keys on one line joined by ' ; ' (78 picks in 13 lines) - the log itself satisfied V2 all along. Both fixed, with a new self-test case 7 that builds the real format (7 cases pass). (d) WRITES: record/results/m3uns-c5b-m3ultra-8e12995bd9f6.json written ONCE 20:33:26Z (36262-byte log, sha256 6feea79d...); MLflow 446c6ce22df5439e814e2795c649555a logged ONCE, 25 metrics - a first invocation planned 0 runs because tools/mlflow_export.py had no m3uns-fasweep branch, created nothing, and is disclosed in Part B; tools/mlflow_export.py gained the branch (and its m1u-null header was restored after an edit slip, syntax checked); Part B 2026-12-13T20:34:41Z (the result file's write time was first typed 20:35Z and corrected to 20:33:26Z in both the record and its source); trail row 20; ledger 212; gbrain #1552; state items 5 and 10 (tools/edit_state_c5bmeasured.py, dry run first); README Round 34 c5b result bullet. (e) REFRESH + PUSH: 55626549 -> efe61066 at 20:36:33Z, BRANCH CHECKS PASSED, origin/main e42014a0 unchanged; ledger 213, item 0 SYNC bullet, gbrain #1553; the soft scanner class fired on the key NAME decode_keys again - no credential. (f) HEARTBEAT: nothing in flight and nothing ordered due, so no successor was created and 6d2f44da fleet-watch-41 was DELETED at 2026-12-13T20:36:49Z (returned deleted, file confirmed gone; four of its fourteen runs used); item 8 records it and the section-5 heartbeat sentence says NONE. NEXT (not registered, no spec exists): c6 takes the c3 rank-3 bound, the q6_K lm_head MUL_MAT 0.477 ms per token - which is ALREADY at ~776 GB/s, so its hypothesis must be about bytes moved or overlapping that read, not kernel efficiency; it is registered in Part A before any spec. Standing 40.432 tok/s at depth 0 (round zero 36.696), target 55.044 (+50 pct) not reached; the climb's kept set is still c1 alone (+10.189 pct).
