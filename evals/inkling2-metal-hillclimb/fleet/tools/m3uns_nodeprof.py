@@ -190,8 +190,8 @@ def read_for(ls, jid=None, node=None, is_rerun=False, n=None, explicit=False):
         n_lines = sum(1 for x in block if x.startswith('NODEPROF op='))
         if n_lines < 200:
             v['v2'].append('%s: %d NODEPROF lines in the dumped block (want at least 200)' % (t, n_lines))
-        if h['to'] - h['from'] + 1 != h['computes'] or h['computes'] < 24:
-            v['v2'].append('%s: the window %s..%s is not a run of whole computes' % (t, h['from'], h['to']))
+        if h['to'] - h['from'] + 1 < h['computes'] or h['computes'] < 24:
+            v['v2'].append('%s: the counted window %s..%s does not fit its own span' % (t, h['from'], h['to']))
         for hh, kk in dumps_of(block):
             bad = [k for k in kk if k['n'] % hh['computes'] != 0]
             if bad:

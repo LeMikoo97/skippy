@@ -259,7 +259,7 @@ it were INVALID by the spread rule. This round is a measurement: no hypothesis, 
 
 Tools: `r35_report.py` (the reading; self-test), `make_r35.py` (the spec, with its checks), `submit_r35.py` (one submit).
 
-## Round 34 (registered 2026-12-11T04:59:47Z; climb round c1 KEPT 2026-12-11T14:33:51Z; the climb-branch commit flagged, not made; climb round c2 measured 2026-12-12T00:17:09Z; climb round c3 submitted 2026-12-13T07:45:44Z and queued): the M3 Ultra no-speculation climb, M3U-NS
+## Round 34 (registered 2026-12-11T04:59:47Z; climb round c1 KEPT 2026-12-11T14:33:51Z; the climb-branch commit flagged, not made; climb round c2 measured 2026-12-12T00:17:09Z; climb round c3 measured 2026-12-13T14:04:46Z, its hypothesis falsified): the M3 Ultra no-speculation climb, M3U-NS
 
 Operator request (2026-12-11, with the hillclimb skill): "we should climb on the m3 ultra with TPS +50%". It is read on the
 no-speculation column the directive of 2026-12-11 sets: decode tokens per second at depth 0 of the fixed protocol on
@@ -335,6 +335,31 @@ no-speculation column the directive of 2026-12-11 sets: decode tokens per second
   167 kinds, counts divide by the computes). The first diagnostic did not compile - C++ STL headers inside an Objective-C `.m`
   file - and was rebuilt in plain C; the reading tool `tools/m3uns_nodeprof.py` self-tests. Read with
   `tools/m3uns_nodeprof.py 3` when the job ends.
+- Round c3 - RESULT (measured; the job started 2026-12-13T13:25:01Z after 339 minutes in the scheduler queue and ended
+  14:04:46Z; a profile, no verdict - the standing number stays 40.432): **the hypothesis is FALSIFIED**. T = 24.792 ms per token
+  = 40.335 tok/s over six un-instrumented runs (spread 1.344 pct; c1 read 24.733, so +0.24 pct drift only); the instrumented node
+  arm ran at 6.985 tok/s (the diagnostic costs about 5.7x, which is why only shares are read). 182 computes of the 11473-node
+  decode graph, 8342 fusion groups per compute of which **4078 dispatch no kernel**, 90.3 ms of raw command-buffer GPU time per
+  compute. The split at the pre-registered 1 MB of sources per launch: the SMALL kinds (95 kinds, 3735 groups per compute) hold
+  raw 25.736 ms = **28.5 pct** of the arm (corrected 1.11 ms = 21.7 pct), the LARGE kinds (12 kinds, 529 groups) 10.13 ms raw
+  and 3.996 ms corrected. The registered bar was 50 pct with falsification below 30 pct, decided on the raw share - so the small
+  groups are 88 pct of the kernelled groups by COUNT and a minority by TIME. The corrected column is an aid only: its c0 = 13.36 us
+  per no-kernel command buffer prices the whole compute at 5.11 ms against an un-instrumented 24.79 ms, which contradicts c2's
+  measured E = 1.190 x T (inferred: c0 is too aggressive under instrumentation) - no round is decided on it. Per-op raw/corrected
+  ms and groups per compute: RESHAPE 24.111/1.307/1838, VIEW 23.267/1.922/1720, MUL_MAT 9.048/1.126/977, TRANSPOSE 4.830/0.126/376,
+  MUL_MAT_ID 3.177/1.894/96, CONT 3.068/0/384, CPY 2.978/0/337, CONCAT 2.620/0/413, PERMUTE 2.261/0.337/144, FLASH_ATTN_EXT
+  1.833/1.191/48, UNARY 1.662/0/193, RMS_NORM 1.604/0/303, ADD 1.354/0/344, MUL 1.284/0/224, FILL 1.072/0.427/49, SET_ROWS
+  0.965/0/96, GET_ROWS 0.958/0.312/49, SCALE 0.913/0/197, SUB 0.797/0.156/48, SSM_CONV 0.797/0/192, SOFT_MAX 0.749/0/120,
+  L2_NORM 0.665/0/144, PAD 0.312/0/48, CLAMP and LOG 0.004/0/1 each. The two bound that survive the calibration: MUL_MAT_ID
+  iq2_xxs 1.274 ms per token (48 launches of 39.91 us) and FLASH_ATTN_EXT 1.191 ms (48 launches), i.e. about 1.0x the token each.
+  Record: result file `record/results/m3uns-c3-m3ultra-e00741379c76.json` (written once, MLflow run `be8e03fd` - never export it
+  again); Part B 2026-12-13T14:18:06Z; ledger line 194. Two reading-tool fixes, disclosed before the write: the tool's V2 carried
+  a window clause the registration does not contain (it would have spent the round's one re-run on a check never registered), and
+  the MLflow exporter assumed c2's dict `node`.
+- Round c4 (next, nothing submitted): one hypothesis bounded by the c3 tables and stated in Part A before its spec. The lead
+  (inferred): the **4078 no-kernel command buffers per compute** - 49 pct of the groups and 60 pct of the raw arm - plus the two
+  large-kernel bounds above; the candidate is the c1 tree plus a new patch, developed and gate-checked on the local host (local
+  tokens/s never count) before it goes to the lab as one job.
 - A kept round becomes one commit on a climb branch of its own. Nothing of the climb enters this branch's code or PR #404
   without the operator's word, and the kept set is measured at depth 0 on the other five measurable devices first.
 

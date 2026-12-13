@@ -61,6 +61,26 @@ def rounds(o):
         m['valid'] = 1.0 if o.get('valid') else 0.0
         for c, v in sorted((o.get('class_table') or {}).items()):
             m['profile/exec_ms/' + c] = f(v.get('exec_ms_per_compute'))
+    elif k == 'm3uns-nodeprofile':
+        # round 34 c3: the op-level depth-0 profile of the M3 Ultra climb (tools/m3uns_nodeprof.py writes the file)
+        f = lambda x: 0.0 if x is None else float(x)      # noqa: E731
+        t = o.get('tok_s') or {}
+        m['d0/mean_tps'] = f(t.get('mean'))
+        m['d0/node_tps'] = f(t.get('node_mean'))
+        m['d0/T_ms_per_token'] = f(o.get('T_ms_per_token'))
+        m['profile/gpu_ms_per_compute_instrumented'] = f(o.get('gpu_ms_per_compute_instrumented'))
+        m['profile/groups_per_compute'] = f(o.get('groups_per_compute'))
+        m['profile/noop_groups_per_compute'] = f(o.get('noop_groups_per_compute'))
+        m['profile/c0_us'] = f(o.get('c0_us'))
+        for nm in ('small', 'big'):
+            d = o.get(nm) or {}
+            m['profile/%s_raw_ms' % nm] = f(d.get('raw_ms'))
+            m['profile/%s_corrected_ms' % nm] = f(d.get('corrected_ms'))
+            m['profile/%s_groups_per_compute' % nm] = f(d.get('groups_per_compute'))
+        m['profile/small_raw_share_pct'] = f((o.get('small') or {}).get('raw_share_pct'))
+        m['profile/small_corrected_share_pct'] = f((o.get('small') or {}).get('corrected_share_pct'))
+        m['hypothesis_holds'] = 1.0 if ((o.get('hypothesis') or {}).get('result') == 'holds') else 0.0
+        m['valid'] = 1.0 if o.get('valid') else 0.0
     elif k == 'm1u-null':
         # round 36 r0: the M1 Ultra round-zero job, a NULL A/B that builds the measurement (tools/m1uns_report.py writes the file)
         f = lambda x: 0.0 if x is None else float(x)      # noqa: E731
@@ -116,6 +136,8 @@ def plan(files):
         j = json.load(open(D + '/fleet-jobs-all.json'))
         job = next((x for x in j if x['id'] == o['job']), {})
         node = (o.get('ab') or {}).get('node') or o.get('node') or {}        # an A/B file carries it under `ab`; a profile file at the top
+        if not isinstance(node, dict):                                      # a nodeprof file carries the node NAME only (round 34 c3)
+            node = {}
         tags = {'fleet.job_id': o['job'], 'fleet.job_name': o['job_name'], 'fleet.result_file': f,
                 'fleet.kind': o['kind'], 'fleet.machine': str(job.get('machine') or ''), 'fleet.rerun_of': str(o.get('rerun_of') or ''),
                 'mlflow.runName': f.replace('.json', '')}

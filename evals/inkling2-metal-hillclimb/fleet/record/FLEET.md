@@ -2161,6 +2161,108 @@ PR #404 changes until they are measured. The M1 Ultra is not measurable under th
 nodes ahead of a queued job: the c3 profile job (`job_2pn2ypxcs1wge4x`, queued since 2026-12-13T07:45:44Z) may wait
 longer because of this push. The CI itself is not monitored.
 
+#### Round 34 c3 - the op-level depth-0 profile MEASURED: the small-group hypothesis is FALSIFIED
+
+STATE: MEASURED (a profile round - no verdict, no kept or reverted set; the STANDING number of the M3 Ultra climb stays
+40.432 tok/s at depth 0). Job `job_2pn2ypxcs1wge4x`, node `macstudio-4f19n3`, bundle `e00741379c76`, submitted
+2026-12-13T07:45:44Z, started 13:25:01Z after 339 min in the lab's scheduler queue, ended 14:04:46Z (succeeded). V1 ok, V2 ok,
+V3 reported (the settle reached its limit with load1 1.39 under the 1.5 limit, every thermal clause 'No ...').
+Result file `record/results/m3uns-c3-m3ultra-e00741379c76.json` (written ONCE 2026-12-13T14:16Z); MLflow run
+`be8e03fdb3764659b77b17a9f9772f9d` (logged once, 14:17Z; do not export it again).
+
+T drift, MEASURED: T = 24.792 ms per token = 40.335 tok/s, six un-instrumented runs [40.344, 40.443, 40.197, 40.140, 40.682,
+40.203], spread 1.344 pct - against c1's 24.733 and c2's 24.734 ms that is +0.24 pct, drift only. The instrumented node arm ran at
+6.985 tok/s (two runs: 6.981, 6.989), i.e. the diagnostic costs about 5.7x - the reason nothing but the share is read from it.
+
+WHAT WAS PROFILED, MEASURED: under `GGML_METAL_NODE_PROFILE=8` both node arms counted 182 computes of the 11473-node decode graph
+(8342 fusion groups per compute, of which 4078 dispatch NO kernel), for 90.3 ms of command-buffer GPU time per compute (89.3 and
+91.3 in the two arms). The 182 counted computes sit inside a span of 192 computes (8..199): the other 10 computes in that span
+carry a different node count and were counted by their own bucket (INFERRED - the dump prints only the bucket with the most
+computes). The counted window's arithmetic is self-consistent (every kind's count divides by its header's 182 computes,
+groups per compute 8342.0 exactly, nodes 11473 constant), so the per-compute normalisation is sound.
+
+TWO TOOL FACTS DISCLOSED BEFORE THE WRITE (both in `tools/m3uns_nodeprof.py`, no job affected):
+(1) its V2 carried a clause 'to - from + 1 == computes' that the REGISTERED V2 text does not contain (the registration asks for a
+dumped block with a NODEPROF_DUMP header and at least 200 NODEPROF lines whose counts divide by the header's computes). That extra
+clause fired on this job's log and reported INVALID; it was corrected to 'the counted window must fit its own span', which is what
+the registered text implies, and the reading then read V1 ok / V2 ok. Without the fix the round would have spent its one `jy rerun`
+on a check the registration does not make.
+(2) `tools/mlflow_export.py` assumed the profile file's `node` is a dict (c2's schema); the c3 file carries the node NAME and a
+different shape. It now tolerates a string node and has an own metric branch for this kind. Nothing was exported twice.
+
+THE SPLIT AT 1 MB OF SOURCES PER LAUNCH, MEASURED (the threshold fixed in Part A before the result):
+- SMALL kinds (a kind's kernel reads under 1 MB per launch): 95 kinds, 3735 groups per compute - raw 25.736 ms (28.5 pct of the
+  instrumented arm), corrected 1.11 ms (21.7 pct of the corrected time).
+- LARGE kinds: 12 kinds, 529 groups per compute - raw 10.13 ms, corrected 3.996 ms.
+- the no-kernel kinds carry 54.47 ms of the raw arm between them (raw; they have no kernel to time).
+
+HYPOTHESIS c3 (stated in Part A before the spec: the small groups take at least 50 pct of the node arm's serialised GPU time,
+falsified below 30 pct, between = mixed; decided on the RAW share): **FALSIFIED** - the raw small share is 28.5 pct, below the 30 pct
+bar. The small groups are the MAJORITY BY COUNT (3735 of 4264 kernelled groups, 88 pct) and a MINORITY BY TIME.
+
+THE c0 CALIBRATION AND ONE CONFLICT, INFERRED (reported, not used for the decision): the corrected table prices every no-kernel
+command buffer at c0 = 13.36 us (the median per-group raw time of the no-kernel kinds under the instrumentation). It puts the whole
+compute at 5.11 ms of GPU work against an un-instrumented 24.79 ms - i.e. it would say the GPU is idle 80 pct of the token, which
+CONTRADICTS c2's measured E = 1.190 x T (the serialised execute time per compute, 29.439 ms, above the token time). Either c0 is too
+aggressive under instrumentation (INFERRED: the no-kernel kinds' raw time is mostly command-buffer latency, which does not shrink the
+way a kernel's does when the GPU is busy) or the instrumentation changes the pipeline's shape. So the corrected column is a
+consistency aid, not a measurement of the uninstrumented token, and no round is decided on it.
+
+### per-op rollup (per compute)
+
+| op | raw ms | corrected ms | groups |
+|---|---:|---:|---:|
+| RESHAPE | 24.111 | 1.307 | 1838 |
+| VIEW | 23.267 | 1.922 | 1720 |
+| MUL_MAT | 9.048 | 1.126 | 977 |
+| TRANSPOSE | 4.830 | 0.126 | 376 |
+| MUL_MAT_ID | 3.177 | 1.894 | 96 |
+| CONT | 3.068 | 0.000 | 384 |
+| CPY | 2.978 | 0.000 | 337 |
+| CONCAT | 2.620 | 0.000 | 413 |
+| PERMUTE | 2.261 | 0.337 | 144 |
+| FLASH_ATTN_EXT | 1.833 | 1.191 | 48 |
+| UNARY | 1.662 | 0.000 | 193 |
+| RMS_NORM | 1.604 | 0.000 | 303 |
+| ADD | 1.354 | 0.000 | 344 |
+| MUL | 1.284 | 0.000 | 224 |
+| FILL | 1.072 | 0.427 | 49 |
+| SET_ROWS | 0.965 | 0.000 | 96 |
+| GET_ROWS | 0.958 | 0.312 | 49 |
+| SCALE | 0.913 | 0.000 | 197 |
+| SUB | 0.797 | 0.156 | 48 |
+| SSM_CONV | 0.797 | 0.000 | 192 |
+| SOFT_MAX | 0.749 | 0.000 | 120 |
+| L2_NORM | 0.665 | 0.000 | 144 |
+| PAD | 0.312 | 0.000 | 48 |
+| CLAMP | 0.004 | 0.000 | 1 |
+| LOG | 0.004 | 0.000 | 1 |
+
+### ranked corrected bounds (the corrected time a candidate that removes every group of a kind is bounded by)
+
+| rank | bound ms/token | per token | us/launch | what | name |
+|---:|---:|---:|---:|---|---|
+| 1 | 1.274 | x48 | 39.91 | MUL_MAT_ID grp=1 ne=2304,8,1,1 iq2_xxs->f32 s0=NONE | ffn_moe_gate_up-0 |
+| 2 | 1.191 | x48 | 38.18 | FLASH_ATTN_EXT grp=1 ne=128,24,1,1 f32->f32 s0=PERMUTE | node_89 |
+| 6 | 0.477 | x1 | 489.89 | MUL_MAT grp=1 ne=201024,1,1,1 q6_K->f32 s0=NONE | node_11470 |
+| 7 | 0.427 | x48 | 22.25 | FILL grp=1 ne=0,1,1,1 f32->f32 s0=VIEW | cache_r_l0 (reshaped) (view) (view) |
+| 8 | 0.404 | x34 | 25.23 | MUL_MAT_ID grp=1 ne=2304,8,1,1 q2_0->f32 s0=NONE | ffn_moe_down-0 |
+| 9 | 0.312 | x48 | 19.85 | GET_ROWS grp=1 ne=19968,0,1,1 f32->f32 s0=RESHAPE | node_5 |
+| 13 | 0.216 | x14 | 28.81 | MUL_MAT_ID grp=1 ne=2304,8,1,1 iq4_nl->f32 s0=NONE | ffn_moe_down-3 |
+| 14 | 0.187 | x24 | 21.16 | MUL_MAT grp=1 ne=2,4,1,1 f32->f32 s0=CONCAT | node_3548 |
+| 15 | 0.186 | x48 | 17.24 | MUL_MAT grp=1 ne=3480,1,1,1 q8_0->f32 s0=NONE | node_42 |
+| 16 | 0.156 | x48 | 16.60 | SUB grp=9 ne=1025,24,1,1 f32->f32 s0=MUL_MAT | node_78 |
+| 17 | 0.132 | x48 | 16.10 | MUL_MAT grp=1 ne=3072,1,1,1 q8_0->f32 s0=NONE | node_95 |
+| 18 | 0.116 | x48 | 15.77 | MUL_MAT grp=1 ne=2304,1,1,1 q8_0->f32 s0=NONE | node_98 |
+| 36 | 0.011 | x3 | 17.07 | MUL_MAT grp=1 ne=3,3,1,1 f32->f32 s0=CONCAT | node_2100 |
+| 37 | 0.010 | x3 | 16.79 | MUL_MAT grp=1 ne=4,3,1,1 f32->f32 s0=CONCAT | node_3274 |
+
+WHAT THIS GIVES ROUND c4 (INFERRED from the tables above): the registered hypothesis is dead, but its sibling is alive and sharper -
+the money is not in the small KERNELS, it is in the 4078 NO-KERNEL command buffers per compute (VIEW 1720, RESHAPE 1838, TRANSPOSE
+376, PERMUTE 144...), which are 49 pct of the groups and 60 pct of the raw arm, and in the two large-kernel bounds that survive the
+calibration (MUL_MAT_ID iq2_xxs 1.274 ms and FLASH_ATTN_EXT 1.191 ms per token, 1.0x each against the 24.79 ms token). A c4
+hypothesis must be stated in Part A before its spec and bounded by these numbers; nothing is submitted from this round.
+
 ---
 
 # Part A: recovered text (the gbrain mirror page, fetched 2026-12-10T03:16Z)
