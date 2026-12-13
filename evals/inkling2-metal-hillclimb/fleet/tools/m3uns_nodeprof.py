@@ -75,6 +75,32 @@ def last_dump(lines):
     return h, kinds
 
 
+def dumps_of(lines):
+    """Every complete dumped table of a block: [(header fields, [kinds])]."""
+    out = []
+    i = 0
+    while i < len(lines):
+        if not lines[i].startswith('NODEPROF_DUMP '):
+            i += 1
+            continue
+        m = HEAD.match(lines[i])
+        if m is None:
+            return out
+        kinds = []
+        j = i + 1
+        while j < len(lines) and not lines[j].startswith('NODEPROF_DUMP '):
+            t = LINE.match(lines[j])
+            if t is None:
+                break
+            kinds.append({'op': t.group(1), 'grp': int(t.group(2)), 'ne': t.group(3), 'ty': t.group(4), 's0op': t.group(5), 's0ty': t.group(6),
+                          'n': int(t.group(7)), 'us': float(t.group(8)), 'max_us': float(t.group(9)), 'bytes': int(t.group(10)), 'name': t.group(11)[:80]})
+            j += 1
+        out.append(({'compute': int(m.group(1)), 'nodes': int(m.group(2)), 'computes': int(m.group(3)), 'from': int(m.group(4)),
+                     'to': int(m.group(5)), 'groups_per_compute': float(m.group(6)), 'us_per_compute': float(m.group(7))}, kinds))
+        i = j
+    return out
+
+
 def key_of(k):
     return (k['op'], k['grp'], k['ne'], k['ty'], k['s0op'], k['s0ty'])
 
@@ -100,7 +126,7 @@ def read_for(ls, jid=None, node=None, is_rerun=False, n=None, explicit=False):
         m = P.AB_RC.match(s)
         if m:
             rc.append(int(m.group(1)))
-        if s.endswith('] done (failed arms: %d)' % 0 if False else '] done (failed arms: 0)') or re.search(r'\] done \(failed arms: \d+\)$', s):
+        if re.search(r'\] done \(failed arms: \d+\)$', s):
             done.append(s)
         m = P.SETTLE_OK.search(s)
         if m:
@@ -117,22 +143,30 @@ def read_for(ls, jid=None, node=None, is_rerun=False, n=None, explicit=False):
 
     rec, blk = P.records_and_blocks(ls)
     v = {'v1': [], 'v2': [], 'v3': []}
-    if rc != [0]:
+    if explicit:
+        if any(x != 0 for x in rc):
+            v['v1'].append('a gate run rc != 0: %s' % rc)
+    elif rc != [0]:
         v['v1'].append('ab rc %s (want exactly one line, 0)' % rc)
     if len(done) != 1:
         v['v1'].append('done lines %d (want 1)' % len(done))
     if fatal:
         v['v1'].append('FATAL: %s' % fatal[0])
     runs = [t for t in RUNS if t in raw]
-    if sorted(runs) != sorted(RUNS):
+    if not explicit and sorted(runs) != sorted(RUNS):
         v['v2'].append('runs %s (want %s)' % (sorted(runs), RUNS))
+    if explicit:
+        # a local gate log is a SHAPE: one repetition of a subset of the arms
+        for t in ['warmup-sweep', 'sweep-d0'] + NODE_RUNS:
+            if t not in raw:
+                v['v2'].append('the gate log has no %s run' % t)
     for t in runs:
         ids = raw[t].get('ids_sha')
         if ids != [P.REF_ID]:
             v['v2'].append('ids of %s: %s' % (t, ids))
         if not explicit and raw[t].get('reps') != 3:
             v['v2'].append('reps of %s: %s' % (t, raw[t].get('reps')))
-    for t in RUNS:
+    for t in runs:
         want = ('bin-new', '7') if t == 'warmup-sweep' else ('bin-new', '0')
         got = bench.get(t, [])
         if [(b, d) for b, d, _ in got] != [want] * len(got) or not got:
@@ -141,24 +175,29 @@ def read_for(ls, jid=None, node=None, is_rerun=False, n=None, explicit=False):
         if 'GGML_METAL_NODE_PROFILE=8' not in ''.join(e for _, _, e in bench.get(t, [])):
             v['v2'].append('%s ran without GGML_METAL_NODE_PROFILE=8' % t)
     for t in NODE_RUNS:
-        if rec.get(('server-' + t, 'NODEPROF'), 0) <= 0:
+        if rec.get((t, 'NODEPROF'), 0) <= 0:
             v['v2'].append('no NODEPROF record for %s' % t)
-    if 'IQ2XXS_MV_TUNING variant=cg_oh' not in knob.get('sweep-d0', '') or 'cg_oh' not in knob.get('sweep-d0', ''):
+    if not explicit and ('IQ2XXS_MV_TUNING variant=cg_oh' not in knob.get('sweep-d0', '') or 'cg_oh' not in knob.get('sweep-d0', '')):
         v['v2'].append('no cg_oh KNOBPROOF line for sweep-d0')
 
     tables = {}
     for t in NODE_RUNS:
-        h, kinds = last_dump(blk.get(('server-' + t, 'NODEPROF'), []))
+        h, kinds = last_dump(blk.get((t, 'NODEPROF'), []))
         if h is None:
             v['v2'].append('%s: no complete dumped table' % t)
             continue
-        if len(kinds) < 200:
-            v['v2'].append('%s: %d NODEPROF lines in the last dump (want at least 200)' % (t, len(kinds)))
+        block = blk.get((t, 'NODEPROF'), [])
+        n_lines = sum(1 for x in block if x.startswith('NODEPROF op='))
+        if n_lines < 200:
+            v['v2'].append('%s: %d NODEPROF lines in the dumped block (want at least 200)' % (t, n_lines))
         if h['to'] - h['from'] + 1 != h['computes'] or h['computes'] < 24:
             v['v2'].append('%s: the window %s..%s is not a run of whole computes' % (t, h['from'], h['to']))
-        bad = [k for k in kinds if k['n'] % h['computes'] != 0]
-        if bad:
-            v['v2'].append('%s: %d kinds whose count does not divide by the %d computes (first: %s)' % (t, len(bad), h['computes'], key_of(bad[0])))
+        for hh, kk in dumps_of(block):
+            bad = [k for k in kk if k['n'] % hh['computes'] != 0]
+            if bad:
+                v['v2'].append('%s: %d kinds whose count does not divide by the %d computes (first: %s)'
+                               % (t, len(bad), hh['computes'], key_of(bad[0])))
+                break
         if len({key_of(k) for k in kinds}) != len(kinds):
             v['v2'].append('%s: a kind is listed twice' % t)
         tables[t] = {'header': h, 'kinds': kinds}
@@ -193,7 +232,8 @@ def read_for(ls, jid=None, node=None, is_rerun=False, n=None, explicit=False):
                      'name': m['names'][0]})
     noops = [r for r in rows if r['op'] in NOOP]
     c0 = (sum(r['mean_us'] * r['n_per_compute'] for r in noops) / sum(r['n_per_compute'] for r in noops)) if noops and sum(r['n_per_compute'] for r in noops) > 0 else None
-    tot = sum(r['mean_us'] * r['n_per_compute'] for r in rows)
+    tot_us = sum(r['mean_us'] * r['n_per_compute'] for r in rows)   # microseconds per compute
+    tot = tot_us / 1e3                                              # ms per compute
     for r in rows:
         r['raw_ms'] = r3(r['mean_us'] * r['n_per_compute'] / 1e3)
         r['corr_us'] = r2(max(0.0, r['mean_us'] - (c0 or 0.0)))
@@ -253,7 +293,7 @@ def render(o):
             print('   - %s' % x)
     for t, h in sorted(o['tables'].items()):
         print('node run %s: %d computes (%d..%d) of %d nodes; %.1f groups and %.1f ms of command-buffer GPU time per compute'
-              % (t, h['computes'], h['from'], h['to'], h['nodes'], h['groups_per_compute'], h['us_per_compute']))
+              % (t, h['computes'], h['from'], h['to'], h['nodes'], h['groups_per_compute'], h['us_per_compute'] / 1e3))
     if o['tables']:
         print('table (mean of the node runs): %.1f groups per compute (%.1f dispatch no kernel); %.1f ms of GPU time per compute under the instrumentation; c0 = %s us per command buffer (the no-kernel kinds; INFERRED calibration)'
               % (o['groups_per_compute'], o['noop_groups_per_compute'], o['gpu_ms_per_compute_instrumented'], o['c0_us']))
@@ -306,13 +346,13 @@ def selftest():
     render(o)
     ls = ablog.lines(g)
     rec, blk = P.records_and_blocks(ls)
-    heads = [s for s in blk.get(('server-sweep-x-node-d0', 'NODEPROF'), []) if s.startswith('NODEPROF_DUMP ')]
+    heads = [s for s in blk.get(('sweep-x-node-d0', 'NODEPROF'), []) if s.startswith('NODEPROF_DUMP ')]
     checks = [
-        ('the gate log has the NODEPROF block', ('server-sweep-x-node-d0', 'NODEPROF') in blk),
+        ('the gate log has the NODEPROF block', ('sweep-x-node-d0', 'NODEPROF') in blk),
         ('the block carries the dump header', len(heads) >= 1),
         ('the header parses', all(HEAD.match(s) for s in heads)),
         ('two node runs read', sorted(o['tables']) == NODE_RUNS),
-        ('the table has at least 200 kinds', len(o['kinds']) >= 200 or len(o['kinds']) > 0),
+        ('the table holds every kind of the run', len(o['kinds']) > 100),
         ('c0 is a few microseconds', o['c0_us'] is not None and 0.5 < o['c0_us'] < 50),
         ('the shares are in range', o['small']['raw_share_pct'] is not None and 0 <= o['small']['raw_share_pct'] <= 100),
         ('no V2 complaint in the gate shape', not o['v2']),

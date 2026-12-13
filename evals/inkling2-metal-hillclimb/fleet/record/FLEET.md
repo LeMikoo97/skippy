@@ -2064,6 +2064,65 @@ Every number below is read from the device's own job log (`record/results/fleet-
 
   Reading (INFERRED): the target needs +36.1 % from here, and no class reaches it alone below a cut of about half; 'other' and matmul are the two that can. 'other' - 1112 commands and 5652 nodes per compute at 18 GB/s, 11.7 ms above its bandwidth floor - is bound by kernel count and launch latency, not by bandwidth; matmul is at the top of its bandwidth. What 'other' is made of op by op is NOT in the result file (the tool aggregates five classes): that reading, from this same job log, precedes the registration of round c3 in Part A.
 
+#### Round 34 c3 - SUBMITTED: the op-level depth-0 profile of the standing configuration on the M3 Ultra (`job_2pn2ypxcs1wge4x`, bundle `e00741379c76`); the diagnostic rebuilt in plain C after the C++ one failed to compile, the local gate passed, the reading tool self-tests (written 2026-12-13T07:45:59Z)
+
+Part A of this round: "Round 34, climb round c3", registered 2026-12-12T00:57:38Z (record/FLEET.md line 4314) - before the
+harness, before the patch and before the spec. A PROFILE round: no A/B arm, no baseline arm, no verdict; the standing number
+stays 40.432 tok/s at depth 0.
+
+**1. The v2 diagnostic did not compile, and why (MEASURED, the compiler's words).** The first c3 gate run failed at the
+candidate build 2026-12-12T01:01:05Z-01:01:37Z; the error line, unread until this pass, was
+`ggml/src/ggml-metal/ggml-metal-context.m:18:10: fatal error: 'algorithm' file not found` (r34-local/gate-nodeprof/out/build.log
+line 295) - the v2 diagnostic had used `<algorithm> <map> <mutex> <string>` inside an Objective-C `.m` file, which is compiled as
+ObjC and has no C++ standard library. The fix (tools/fix_nodeprof.py, the new source r34-local/nodeprof/context.nodeprof3.m) keeps
+the same reading and the same printed format but is plain C: 16 buckets keyed by the compute's node count, 512 kinds per bucket
+keyed by (op, group size, ne[4], type, first source's op and type) with a fixed-width name, a `pthread_mutex_t` instead of
+`std::mutex`, and the command-buffer GPU time added in the completion handler exactly as before. The patch is regenerated against
+r34-local/nodeprof/context.kept14.m: `dspark-nodeprof.patch`, 280 lines, 10303 B, sha256 a942c5ff59133367aeb407d308c84976175f0ca367e3d8e40713539978b26c26
+(the v2 file is kept as `dspark-nodeprof.v2.patch`). It stays inactive unless `GGML_METAL_NODE_PROFILE` is set, and it never runs
+in the plain arms.
+
+**2. The local gate passed (MEASURED).** r34-local/gate-nodeprof/correctness.log, run 2026-12-13T07:41:08Z-07:42:39Z on this host
+(an M5 Max; local tokens/s never count): rc=0, `done (failed arms: 0)`, no FATAL, the four arms (warm-up at depth 7, `sweep-d0`,
+`sweep-x-node-d0`, `sweep-x-node-d0-r2`) each with ids `280359ac9279c7e0` at one repetition, `GGML_METAL_NODE_PROFILE=8` on both
+node arms, `RECORDS server-sweep-x-node-d0 NODEPROF count=1176`, and a dumped block with a `NODEPROF_DUMP` header and 167 kinds
+whose counts divide by its computes. The gate's shape: 11473 nodes = 8342 fusion groups per compute, 4078 of them dispatch no
+kernel; the per-kind table sums to exactly computes x 8342 groups (467152 = 56 x 8342), which is the arithmetic check the reading
+tool makes.
+
+**3. The harness (MEASURED, derived).** tools/nodeprof_harness.py: the c2 harness plus one asserted insertion - a
+`RECORDS <arm> NODEPROF count=` line and `dump_tail 'NODEPROF' 700` inside the depth sweep's record section. 572 lines,
+sha256 1eb3db4b3da112d229c066c12ebad1a9c368843b94d267d8e226bef9095825a7; the gate ran exactly this file.
+
+**4. The reading tool (SELF-TEST 8 of 8).** tools/m3uns_nodeprof.py read the gate log and now self-tests clean. Three defects were
+found and fixed: the record keys carry the arm name without the `server-` prefix (the tool looked them up with it); the GPU-time
+total was in microseconds and used as milliseconds, which drove the small-kind share to 0.0 pct; and the dumped-block rule was
+implemented as "the last dump holds 200 kinds" while the registered rule is ">= 200 NODEPROF lines whose counts divide by their
+dump's computes" (the kept set has 167 distinct kinds, so the stricter form was unsatisfiable). The `cg_oh` KNOBPROOF check and the
+`ab rc` check are job validity items, not local-gate shape items, and are now skipped for a gate log. On the local gate log the
+tool reads: small kinds raw 24.092 ms of 61.6 ms (39.1 pct) -> MIXED locally, corrected 5.555 ms - the local shape only; the
+hypothesis is decided on the node arm's numbers and only there.
+
+**5. The bundle and the spec (MEASURED).** tools/make_m3uns_c3.py, dry run then --write: 35 files = the round-30 order plus
+`dspark-nodeprof.patch`, every file byte-identical to round 30 except the harness; deterministic tar, id = sha256(base64(tar))[:12] =
+`e00741379c76` (84576 B, 11 chunks; round-trip verified). MANIFEST: round r34-c3, part_a 2026-12-12T00:57:38Z, gate checkout
+`b79ecf5c`, diagnostic sha256 a942c5ff..., sync_tree 07e94090 (the c1 tree: the prepared tip 41900c97 + the fourteen patches).
+The spec `recovery-src/specs/m3uns-c3-m3ultra.json` (mode 600) is the c2 spec with exactly seven leaves changed plus the bundle
+chunks: name, runtime.command, env INKLING2_CANDIDATE, INKLING2_PATCHES (15 files), INKLING2_SWEEP_EXTRA
+(`node:GGML_METAL_NODE_PROFILE=8`), flags.candidate, flags.bundle_digest. Node macstudio-4f19n3, rev c1d8ffcd, budget 14400 s.
+The pre-submit check `git -C sync-main diff --quiet c1d8ffcd HEAD -- llama_cpp scripts evals/inkling2-metal-hillclimb/job` is empty;
+REV is an ancestor of the head and of the gate's checkout.
+
+**6. The submit (MEASURED).** `tools/submit_m3uns.py 3 --write` once: `job_2pn2ypxcs1wge4x`, name
+`skippy-inkling2-m3uns-c3-m3ultra-e00741379c76`, status queued at 2026-12-13T07:45:59Z. The lab view is the queue's business; the job is not
+waited on. The ONE re-run is `jy rerun job_2pn2ypxcs1wge4x` and only if the reading is INVALID.
+
+**7. What the round decides.** Nothing is kept or reverted and the standing number does not move. The reading
+(`tools/m3uns_nodeprof.py 3`) gives the node's per-kind table, the small/large split at 1 MB of sources per launch, the c0
+calibration and the corrected bounds; the hypothesis (small >= 50 pct of the arm's GPU time; falsified below 30 pct) is checked on
+the RAW share; T is reported for drift only. Caveats, fixed before the result: the instrumentation slows the step (locally 9.1
+tok/s against 44.2 un-instrumented); the 1 MB line is fixed; the reading tool reads the last dump of each node arm.
+
 ---
 
 # Part A: recovered text (the gbrain mirror page, fetched 2026-12-10T03:16Z)

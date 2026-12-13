@@ -216,7 +216,12 @@ Not rebuilt: the old helper scripts. They are rewritten only when needed, under 
 
 ## 5. Jobs (state read 2026-12-12T01:24:58Z)
 
-In flight (read 2026-12-12T00:30:13Z; status only, never a wait): NO lab job - ROUND 34 climb round c2, the depth-0 PROFILE job
+In flight (read 2026-12-13T07:46Z; status only, never a wait): ONE lab job - ROUND 34 climb round c3, the op-level depth-0 PROFILE job
+`job_2pn2ypxcs1wge4x` (skippy-inkling2-m3uns-c3-m3ultra-e00741379c76; bundle e00741379c76; submitted 2026-12-13T07:45:44Z on macstudio-4f19n3,
+QUEUED at the submit) - a profile, no verdict; the standing number stays 40.432. Read it when it ends with
+`bash tools/save_logs.sh fleet-jobs-all.json` then, in ONE step, `/usr/bin/python3 tools/m3uns_nodeprof.py 3 --write &&
+.venv-mlflow/bin/python tools/mlflow_export.py --write <the result file it names>`; INVALID -> the ONE `jy rerun job_2pn2ypxcs1wge4x`. The c2 job
+`job_yay05byk7p911yc` is the history below., the depth-0 PROFILE job
 `job_yay05byk7p911yc` (skippy-inkling2-m3uns-c2-m3ultra-e56817b4c437; queued 2026-12-11T15:08:11Z, started 23:35:15Z on macstudio-4f19n3) ENDED
 2026-12-12T00:17:09Z and is MEASURED (V1-V3 clean; a profile, no verdict; the standing number stays 40.432): T = 24.734 ms per token (40.430 tok/s,
 six un-instrumented runs, spread 2.126 pct); the serialized GPU execute time per compute E = 29.439 ms under the class instrumentation = 1.190 x T,
@@ -233,7 +238,7 @@ KEPT (Part B 14:33:51Z; ledger line 168): old-d0 36.696 | new-metal-d0 40.432 to
 pairs); depth 7 +19.085 % (reported only). STANDING 40.432 tok/s = 24.733 ms per token (1000 / tok/s; NOT the harness's 8000 / tok/s -
 Part B 15:09:01Z); target 55.044 tok/s (+50 %) NOT reached. The climb-branch commit of the kept set is FLAGGED, not made (Part B
 14:54:20Z; ledger line 169; trail row; flag (9)).
-- 81 jobs, 81 succeeded, 0 running, 0 queued, 0 UNKNOWN (read 2026-12-12T00:30Z). NO HEARTBEAT EXISTS: `fb7ca0dd` fleet-watch-35 (created 2026-12-12T00:03:43Z, 3 of 14 runs used) was DELETED at 2026-12-12T01:23:10Z on the operator's word "Stop heart beat" (2026-12-12T01:23Z); its file was confirmed gone at 2026-12-12T01:23:17Z; no successor was created - nothing was due (no lab job in flight, round c3 not submitted) and a new schedule is created only when the next job is submitted (item 8 holds the history). ROUND 35 IS CLOSED (2026-12-11T07:52:53Z, Part B; ledger line 162): NOT MEASURED A SECOND TIME - its ONE
+- 82 jobs, 81 succeeded, 0 running, 1 queued (c3, job_2pn2ypxcs1wge4x), 0 UNKNOWN (read 2026-12-13T07:46Z). NO HEARTBEAT EXISTS: `fb7ca0dd` fleet-watch-35 (created 2026-12-12T00:03:43Z, 3 of 14 runs used) was DELETED at 2026-12-12T01:23:10Z on the operator's word "Stop heart beat" (2026-12-12T01:23Z); its file was confirmed gone at 2026-12-12T01:23:17Z; no successor was created - nothing was due (no lab job in flight, round c3 not submitted) and a new schedule is created only when the next job is submitted (item 8 holds the history). ROUND 35 IS CLOSED (2026-12-11T07:52:53Z, Part B; ledger line 162): NOT MEASURED A SECOND TIME - its ONE
 re-run `job_myqy4q571e5kbrb` (skippy-inkling2-ab15-fleet-r35-m1ultra-717266a92ae1; rerun_of job_ykyf72c7cfawh3p; 06:32:27Z-07:36:47Z) is INVALID by
 V4 again (spreads main 46.1 % / 33.4 %, this change 8.5 % / 26.8 % against 12 %; V1-V3 hold, clean records; nothing excludable); result file
 fleet-r35-m1ultra-rerun.json; MLflow run 771d57e0ff1e4247914f36f328d6b579; the M1 Ultra row of PR #404 stays empty with its reason; NOTHING IS LEFT
@@ -691,6 +696,13 @@ measured: both of its jobs are invalid by the spread rule and there is no second
        at depth 0 of the round-30 arm against its `old` arm, before any new code; (ii) the M6 target of 100 tok/s (2026-12-10T05:12Z) was
        read with speculation (M6 b 57.658; 30.803 without) - on which column it is read now; (iii) whether a new round keeps a depth-7 arm
        as a reported guard (the default until a word: yes, the protocol is unchanged).
+   - SYNC (pushed; tip `b79ecf5c` at 01:25:17Z Dec 12 - HEARTBEAT STOPPED BY THE OPERATOR (`fb7ca0dd` fleet-watch-35 DELETED on the word "Stop
+     heart beat", its file confirmed gone 01:23:17Z, no successor; state file item 8, section 5 and item 10, ledger line 184, gbrain #1521):
+     `tools/edit_state_hb35del.py`, `tools/edit_state_working.py` (the guard sentence removed), the state file edits and the pass lines after 00:15Z
+     Dec 12, ledger line 184, the job log of `job_yay05byk7p911yc` already carried by the last push; main `299e68ca` unchanged; BRANCH CHECKS PASSED
+     (b79ecf5c against origin/main); nothing is in flight and no schedule exists, so no pass will run until a job is submitted; NOT yet on the branch:
+     this bullet, ledger line 185 and later, and the pass line of this pass; the heartbeat prompt files are not carried (recovery-src/heartbeat files
+     are not copied by the refresh).
    - SYNC (pushed; tip `4ce4c56b` at 00:09:07Z Dec 12 - HEARTBEAT SUCCESSION fleet-watch-34 `6e526006` -> fleet-watch-35 `fb7ca0dd` (Part B
      00:08:23Z Dec 12; ledger line 181; gbrain #1518): the succession records, `tools/mk_hb35.py`, `tools/patch_status_pass5_0004.py`, the patched
      `tools/status_pass5.py`, `tools/edit_state_hb35.py`, `tools/edit_state_hb34b.py`, `tools/edit_state_sync365f.py`, the state file edits and the pass
@@ -1097,7 +1109,9 @@ measured: both of its jobs are invalid by the spread rule and there is no second
    `4a2ad5a4b759413f9e0a86874cc4b801`; gbrain #1376). The gate is read on the six devices: G1_PASS on families 10 and 11,
    G1_CLOSED on 7, 8 and 9; no job of round 29 is in flight; nothing is built for the M1 Ultra.
 7. Mirror every result to gbrain (entity `projects/skippy-inkling2-apple-silicon-performance`).
-8. Heartbeat: NONE - NO schedule exists (the operator's word "Stop heart beat" arrived at 2026-12-12T01:23Z; the pass acted on it, no
+8. Heartbeat: NONE - NO schedule exists, and NO schedule was created for the c3 job (`job_2pn2ypxcs1wge4x`, queued 2026-12-13T07:45:44Z): the operator's word "Stop heart beat" (2026-12-12T01:23Z) stands, so nothing polls the job and its reading waits for the next
+   "continue". A schedule is created only if the operator asks for one (or the climb is resumed as a standing loop).
+   History: NO schedule exists (the operator's word "Stop heart beat" arrived at 2026-12-12T01:23Z; the pass acted on it, no
    further work done): `fb7ca0dd` fleet-watch-35 DELETED at 2026-12-12T01:23:10Z (paseo delete_heartbeat returned success; the file
    ~/.paseo/schedules/fb7ca0dd.json confirmed GONE at 2026-12-12T01:23:17Z; 3 of its 14 runs used - first 00:15:00.469Z, last 01:15:00.513Z - and
    no successor created, nothing was due: no lab job in flight, round c3 not submitted). Its whole history follows; the schedule
@@ -1514,24 +1528,19 @@ Closed, for the facts they carry:
     next refresh: ledger lines 171-172, the Part B entry of the renewal and the state file edits after 15:33Z. The pass line of the
     14:30Z pass is the LAST line of section 10 as of this write (it carries its real write time - about 15:4xZ, NOT a '14:3' time).
     A pass that reads this bullet does NOT repeat a DONE step. OPEN in the climb: the c2 job (next bullet) and flag (9).
-    - c3 - REGISTERED in Part A at 2026-12-12T00:57:38Z (record/FLEET.md, "Round 34, climb round c3"): a second PROFILE round, op-level - no A/B
-      arm, no verdict; the standing number stays 40.432. Hypothesis (INFERRED): the SMALL groups of the node arm (under 1 MB of sources per token)
-      take at least 50 % of that arm's serialized GPU time; falsified below 30 %. Candidate binary = the c1 tree (c1d8ffcd + the fourteen
-      dspark-*.patch files) + ONE diagnostic patch `dspark-nodeprof.patch` (inactive unless GGML_METAL_NODE_PROFILE is set); harness = the c2
-      harness + the NODEPROF record (tools/nodeprof_harness.py; local gate r34-local/gate-nodeprof); arms: warm-up | settle | 6 x sweep-d0 (T again)
-      | 2 x sweep-x-node-d0 (GGML_METAL_NODE_PROFILE=8). Reading: `tools/m3uns_nodeprof.py 3` (result file
-      record/results/m3uns-c3-m3ultra-<bundle>.json, written once; MLflow once). ORDER STILL TO RUN, each once: (1) the aggregated diagnostic patch,
-      (2) the harness derivation + the local gate, (3) the reading tool + its self-test, (4) `tools/make_m3uns_c3.py` (dry run, then --write), (5)
-      `git -C sync-main diff --quiet c1d8ffcd HEAD -- llama_cpp scripts evals/inkling2-metal-hillclimb/job` empty, (6) `tools/submit_m3uns.py 3
-      --write` ONCE, (7) the trail row c3 submitted, the ledger line, gbrain, this file, the README, the refresh + push. The local diagnostic that
-      precedes it: r34-local/nodeprof/ (tools/nodeprof_agg.py, tools/nodeprof_layer.py) - a decode compute is 11473 nodes = 8342 fusion groups =
-      4264 GPU dispatches per token (88.8 per layer x 48); local times never count. BUILD STATE at 2026-12-12T01:23Z (the pass of 00:30Z stopped
-      mid-build; nothing is in flight - no job was submitted): the local diagnostic ran (v1, 00:46-00:47Z); the v2 aggregated patch
-      (r34-local/nodeprof/dspark-nodeprof.patch) does NOT compile - the FIRST c3 gate run FAILED at the candidate build 01:01:05Z-01:01:37Z
-      (r34-local/gate-nodeprof/correctness.log; `make[2]: *** [ggml/src/ggml-metal/CMakeFiles/ggml-metal.dir/all] Error 2`; the compiler
-      error itself has NOT been read - the next step is `grep -n 'error:' r34-local/gate-nodeprof/out/build-new.log | head`); the c3 harness
-      (r34-local/gate-nodeprof/run_ab_sync.sh, sha256 1eb3db4b...) and the gate script are written; tools/m3uns_nodeprof.py is written and NOT
-      yet self-tested; tools/make_m3uns_c3.py and the submit_m3uns.py EXPECT row do NOT exist yet; nothing has been submitted or pushed for c3.
+    - c3 - SUBMITTED 2026-12-13T07:45:44Z: job `job_2pn2ypxcs1wge4x`, name `skippy-inkling2-m3uns-c3-m3ultra-e00741379c76`, bundle `e00741379c76` -
+      a second PROFILE round (op-level), registered in Part A at 2026-12-12T00:57:38Z (record/FLEET.md, "Round 34, climb round c3"): no A/B arm, no
+      verdict; the standing number stays 40.432. Hypothesis (INFERRED): the SMALL groups of the node arm (under 1 MB of sources per token) take at
+      least 50 % of that arm's serialized GPU time; falsified below 30 %. Candidate binary = the c1 tree + ONE diagnostic patch `dspark-
+      nodeprof.patch` (inactive unless GGML_METAL_NODE_PROFILE is set); harness = the c2 harness + the NODEPROF record (tools/nodeprof_harness.py;
+      local gate r34-local/gate-nodeprof); arms: warm-up | settle | 6 x sweep-d0 (T again) | 2 x sweep-x-node-d0 (GGML_METAL_NODE_PROFILE=8). Spec
+      by `tools/make_m3uns_c3.py`, submitted ONCE by `tools/submit_m3uns.py 3 --write`; trail row c3 submitted; ledger line 186; gbrain #1526. WHEN
+      THE c3 JOB ENDS: (a) `bash tools/save_logs.sh fleet-jobs-all.json`; (b) in ONE step `/usr/bin/python3 tools/m3uns_nodeprof.py 3 --write &&
+      .venv-mlflow/bin/python tools/mlflow_export.py --write <the result file it names>`; INVALID -> the ONE `jy rerun job_2pn2ypxcs1wge4x`; invalid
+      twice -> NOT MEASURED: tell the operator and STOP; valid -> the STATE line, the table, the small / large split, the bounds; (c) Part B
+      (tools/record_entry.py), the trail row c3 measured, the ledger line, gbrain, this file items 5 and 10, the README; (d) round c4: ONE
+      hypothesis with its bound from the c3 table, in Part A BEFORE its spec; its candidate is developed on the local gate host (local runs never
+      count) and goes to the lab as an A/B job of the baseline command; (e) refresh + push, the pass note, a short reply.
     - c2 - ENDED 2026-12-12T00:17:09Z and MEASURED (the history and the hypothesis are on the next bullet): job `job_yay05byk7p911yc`, ab rc=0,
       failed arms 0, no FATAL; V1 ok, V2 ok (8 items), V3 CLEAN (settle 2032 s after the build, 1-min load 1.49, load at end 1.46, no thermal
       warning); the CI job `job_ssvxkyr31a1wwmw` ran on the same node 23:35:12Z-00:25:12Z - never touched. T = 24.734 ms per token = 40.430 tok/s
