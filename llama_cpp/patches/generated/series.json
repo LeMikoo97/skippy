@@ -1,5 +1,5 @@
 {
-  "full_patch_sha256": "ae1e3ac6c58d902b6d1a6f7a6de1290a321d269136c9c6911a199f00fdcbadee",
+  "full_patch_sha256": "c83a05f01e3d89e840d59867e6426d54a48b04a99acd1d654f06eec36a67c3c6",
   "generator_version": "0.5.0",
   "schema_version": 1,
   "shards": [
@@ -8,7 +8,7 @@
         "afmoe"
       ],
       "file": "0001-family-afmoe.patch",
-      "sha256": "2bacbe9a2e7b8b5880036daf16b388f262be7c17d29bd314f56f8f963efab921",
+      "sha256": "0ca99960e6b864682f6e929a37230abeaaafe6729d6c262b321ae86cb2247297",
       "sources": [
         "src/models/afmoe.cpp"
       ]
@@ -18,7 +18,7 @@
         "apertus"
       ],
       "file": "0002-family-apertus.patch",
-      "sha256": "b637ebadbb30710cffd42204f2eaf79198d3e971b1a050751f98f316f24901ee",
+      "sha256": "f03540a8ecb5dfbcc3a24ef83ac6de51e2e343f26cf3fc0dac59173efbf60371",
       "sources": [
         "src/models/apertus.cpp"
       ]
@@ -89,7 +89,7 @@
         "cohere2"
       ],
       "file": "0009-family-cohere2.patch",
-      "sha256": "07b5747c177b09b4422463232a61d3e3d5946fc7a653deed1ba42538c24d6697",
+      "sha256": "5e29a5410c2ec764a503f90f7d0b998712f6366d4482350305a2f57130f9f1ff",
       "sources": [
         "src/models/cohere2.cpp"
       ]
@@ -101,7 +101,7 @@
         "mistral4"
       ],
       "file": "0010-family-deepseek2--glm47-flash--mistral4.patch",
-      "sha256": "983fff9076385f737d9caa2117edd37440fdd9844770023befdaf954da9da7fd",
+      "sha256": "61fa36900eaac726cc3103b4a52f6bebb0e1d1f4def29903aba35b9c3ed1be55",
       "sources": [
         "src/models/deepseek2.cpp"
       ]
@@ -121,7 +121,7 @@
         "deepseek4"
       ],
       "file": "0012-family-deepseek4.patch",
-      "sha256": "365cdae66813fe979ae04fffcdd5a82a70f2b7adaae53b0accc750085be8aa96",
+      "sha256": "225ce1783891d884019a9a1a6756867035490410ace360eb474ed57af3f14334",
       "sources": [
         "src/models/deepseek4.cpp",
         "src/models/dflash.cpp"
@@ -232,7 +232,7 @@
         "gemma4"
       ],
       "file": "0023-family-gemma4.patch",
-      "sha256": "58707788c1fbbb9d27cf40038a915581e5bc85ce9007b1dbee8e21def987b5c7",
+      "sha256": "c8d91071709b5584a6f8e8b5695f062a720bb38be6550178d6bf35cd3f7f404a",
       "sources": [
         "src/models/gemma4.cpp"
       ]
@@ -345,7 +345,7 @@
         "grovemoe"
       ],
       "file": "0034-family-grovemoe.patch",
-      "sha256": "ebe73db11a2081d826148410c38afb295aa57e6fb4f11b858d49efb7e89a6275",
+      "sha256": "e20e003e357e9d41666d1a6acbd09cfe33eed933e7c0c9cb55fff550ee636f22",
       "sources": [
         "src/models/grovemoe.cpp"
       ]
@@ -478,7 +478,7 @@
         "olmo2"
       ],
       "file": "0047-family-llama--olmo2.patch",
-      "sha256": "6f7e9bbb650b6f055a95c994ddba80828dd42b1149d8231ac0aafc5032774b6d",
+      "sha256": "7eb7ddde09f67948dd31c04990914ac240195731691a5a22ea09f7836f246360",
       "sources": [
         "src/models/olmo2.cpp"
       ]
@@ -559,7 +559,7 @@
         "minimax-m3"
       ],
       "file": "0055-family-minimax-m3.patch",
-      "sha256": "a9d86ff7316e7768c0415209734b592f845eea589b934e4f9d78d2e4cac54c55",
+      "sha256": "e30de8a067768acfe64b09b39e5f162657e309c563f0bb3c59d3ad465084753c",
       "sources": [
         "src/models/minimax-m3.cpp"
       ]
@@ -590,7 +590,7 @@
         "muse-glimmer"
       ],
       "file": "0058-family-muse-glimmer.patch",
-      "sha256": "dce2a194156c2d9f12ea00629b40fc7621dd85734ceb40edcca0c3037a8a358e",
+      "sha256": "3ae77d6728dbab6ae8d3324d745ba95462e5c854d4dbff872f5fb55ba6487122",
       "sources": [
         "src/models/muse-glimmer.cpp"
       ]
@@ -662,7 +662,7 @@
         "qwen2-vl"
       ],
       "file": "0065-family-qwen2-vl.patch",
-      "sha256": "d418583451b4ab1885d8ee2d1917e196e3dd0cc63aa5236432fc130c97ec0d2e",
+      "sha256": "ee24480b82dd1243033845b86661d7989899a428cb4254943c9eab5ba02b2146",
       "sources": [
         "src/models/qwen2vl.cpp"
       ]
@@ -712,7 +712,7 @@
         "qwen35"
       ],
       "file": "0070-family-qwen35.patch",
-      "sha256": "67ba8b7f7d435b819e1ba3e491df4e1b9ecfc309113e655b2eaf46e15556734a",
+      "sha256": "d3ca59860b729565d2aec857659bf5060dc9193d22c745f14b3c6c6346208dd0",
       "sources": [
         "src/models/qwen35.cpp"
       ]
@@ -722,7 +722,7 @@
         "qwen35moe"
       ],
       "file": "0071-family-qwen35moe.patch",
-      "sha256": "f05ccd541dd4f899be0ac1b2d9768fb2652b8fb8e4cdb8912c512ffabf41068b",
+      "sha256": "fdd4a4d689c8a037a8d071c8f439aa8c607bbd622a56c40e0cc5a3e4dbbe4b8e",
       "sources": [
         "src/models/qwen35moe.cpp"
       ]
@@ -732,7 +732,7 @@
         "qwen3vlmoe"
       ],
       "file": "0072-family-qwen3vlmoe.patch",
-      "sha256": "5af929715c64a1f628d0bb384dd3c0fe63204b55311cb4d131c62e39575e57b0",
+      "sha256": "81f798037767665d89623638ebc75736628b66738c51da3a7016778d4e2f5637",
       "sources": [
         "src/models/qwen3vlmoe.cpp"
       ]
@@ -742,7 +742,7 @@
         "qwen4exp"
       ],
       "file": "0073-family-qwen4exp.patch",
-      "sha256": "596c27f0b4bc7753cf333609b7d7f3880045824d7a22596c7996c583452f3fd9",
+      "sha256": "9f4c4b1bc25a1b0fdc63c03f50a7ae7ed87bb7c5a7692159155df5e845ccebcd",
       "sources": [
         "src/models/qwen4exp.cpp"
       ]
@@ -783,7 +783,7 @@
         "spark2-5"
       ],
       "file": "0077-family-spark2-5.patch",
-      "sha256": "67de86a105d6a3778539bfc80303f7c0edf7c116361848ee8f5325aaaabc7d53",
+      "sha256": "c27306452cd0b371791226e2697f89536437b0ce9fdf3304c350359f787e637b",
       "sources": [
         "src/models/spark2-5.cpp"
       ]
@@ -821,7 +821,7 @@
     {
       "families": [],
       "file": "0081-family-unmapped.patch",
-      "sha256": "675232071c73e49e12741a3e90c39451a6bd7334b135e350b136d86f739ba217",
+      "sha256": "e73d221a5c508779ff2ec5b7bc31a90add81b0bd45648cf35815a408ba2f9a7e",
       "sources": [
         "src/models/arctic.cpp",
         "src/models/baichuan.cpp",
@@ -829,6 +829,7 @@
         "src/models/beam.cpp",
         "src/models/bert.cpp",
         "src/models/bitnet.cpp",
+        "src/models/clef-omni.cpp",
         "src/models/clef.cpp",
         "src/models/clover-moe.cpp",
         "src/models/codeshell.cpp",
@@ -843,6 +844,7 @@
         "src/models/domyn-edge.cpp",
         "src/models/dots3note.cpp",
         "src/models/dream.cpp",
+        "src/models/ergo.cpp",
         "src/models/eurobert.cpp",
         "src/models/exaone-moe.cpp",
         "src/models/exaone.cpp",
@@ -867,6 +869,7 @@
         "src/models/llada.cpp",
         "src/models/maion-coder.cpp",
         "src/models/maple.cpp",
+        "src/models/minicpm5-moe.cpp",
         "src/models/minimax-01.cpp",
         "src/models/mistral-large4.cpp",
         "src/models/modern-bert.cpp",

@@ -1,4 +1,4 @@
-From 7c5c8a419219716fc1c0e1244380474d462c0f8f Mon Sep 17 00:00:00 2001
+From e80ddf1e9b8011d67dc4078fe7a34ec9e5cf505d Mon Sep 17 00:00:00 2001
 From: Jared Wyles <jared.wyles@gmail.com>
 Date: Sat, 7 Nov 2026 19:12:33 +1100
 Subject: [PATCH] skippy: trace K/V row-list runs
@@ -38,7 +38,7 @@ index e17e72c3154184acc50b205442799487d1c2f6aa..c6675d944001872c468294ca87bddb4f
              skippy/graph_dependencies.cpp
              skippy/graph_identity.cpp
 diff --git a/src/llama-kv-cache.cpp b/src/llama-kv-cache.cpp
-index da0994238f7aae8591bd9ad1e6098dbeb8a585d1..389b920d860cbfa3717a974ef0730650be001c92 100644
+index dfb79645459e2d831508b9e9502ff63dcc9e59f5..3660510662c2885f7d7219323ed25c966d37fcb7 100644
 --- a/src/llama-kv-cache.cpp
 +++ b/src/llama-kv-cache.cpp
 @@ -1,4 +1,5 @@
@@ -47,7 +47,7 @@ index da0994238f7aae8591bd9ad1e6098dbeb8a585d1..389b920d860cbfa3717a974ef0730650
  #include "skippy/trace_scope.h"
  
  #include "llama-impl.h"
-@@ -3219,6 +3220,7 @@ void llama_kv_cache::set_input_attn_mask(const llm_attn_mask & attn_mask, const
+@@ -3238,6 +3239,7 @@ void llama_kv_cache::set_input_attn_mask(const llm_attn_mask & attn_mask, const
          int32_t * data = (int32_t *) attn_mask.rows->data;
  
          cells.get_seq_cells(get_kv_rows_slices(*ubatch, n_slices, n_swa, swa_type), data, n_rows);

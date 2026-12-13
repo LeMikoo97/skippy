@@ -1,4 +1,4 @@
-From 6b2c9ce9fd4a43dfa9d6f6dcc8bf79ab82f23e43 Mon Sep 17 00:00:00 2001
+From 0fc86e0404fd0cfe249b66d2a612d3f17c630cd1 Mon Sep 17 00:00:00 2001
 From: Daniel Winter <danielwinterw@gmail.com>
 Date: Sun, 27 Sep 2026 21:12:21 +1000
 Subject: [PATCH] models: add Laya decision model support
@@ -264,7 +264,7 @@ index 0000000000000000000000000000000000000000..002fac5980f2d02c84d0408640e21d5a
 +
 +#endif // SKIPPY_LAYA_H
 diff --git a/src/CMakeLists.txt b/src/CMakeLists.txt
-index 7e174b4d3e96ee60f91a6e515cc1dab22af53cf6..3a5c175308f6b82f8beb2f4a8d036e5fe5f756f7 100644
+index 63b01d00f6e43d8f13ea19c160b502222e1821f9..12327b23993283d11bdb3fc5953c52d7de57f566 100644
 --- a/src/CMakeLists.txt
 +++ b/src/CMakeLists.txt
 @@ -101,6 +101,8 @@ add_library(llama
@@ -286,7 +286,7 @@ index 7e174b4d3e96ee60f91a6e515cc1dab22af53cf6..3a5c175308f6b82f8beb2f4a8d036e5f
  target_compile_features   (llama PRIVATE cxx_std_17) # don't bump
  # Upstream added a models.h PCH for the llama target. The Skippy stage
 diff --git a/src/llama-arch.cpp b/src/llama-arch.cpp
-index 232dd9e4a40c078e927cdc5f3220c7c98d938df7..44576b6d6e0ed99b5e0058c8f38b655d0fd0ee57 100644
+index f9ede78a559fafcd853e7033d3bf4aa14d50f1e5..6cdc77810ea1d867dbbd2b447715462f05905014 100644
 --- a/src/llama-arch.cpp
 +++ b/src/llama-arch.cpp
 @@ -22,6 +22,7 @@ static const std::map<llm_arch, const char *> LLM_ARCH_NAMES = {
@@ -297,7 +297,7 @@ index 232dd9e4a40c078e927cdc5f3220c7c98d938df7..44576b6d6e0ed99b5e0058c8f38b655d
      { LLM_ARCH_NOMIC_BERT,       "nomic-bert"       },
      { LLM_ARCH_NOMIC_BERT_MOE,   "nomic-bert-moe"   },
      { LLM_ARCH_NEO_BERT,         "neo-bert"         },
-@@ -262,6 +263,13 @@ static const std::map<llm_kv, const char *> LLM_KV_NAMES = {
+@@ -266,6 +267,13 @@ static const std::map<llm_kv, const char *> LLM_KV_NAMES = {
      { LLM_KV_NUM_DEEPSTACK_LAYERS,              "%s.n_deepstack_layers"                },
      { LLM_KV_DEEPSTACK_MAPPING,                 "%s.deepstack_mapping"                 },
      { LLM_KV_HIDDEN_ACT,                        "%s.hidden_activation"                 },
@@ -311,7 +311,7 @@ index 232dd9e4a40c078e927cdc5f3220c7c98d938df7..44576b6d6e0ed99b5e0058c8f38b655d
      { LLM_KV_POOLING_TYPE,                      "%s.pooling_type"                      },
      { LLM_KV_LOGIT_SCALE,                       "%s.logit_scale"                       },
      { LLM_KV_DECODER_START_TOKEN_ID,            "%s.decoder_start_token_id"            },
-@@ -706,6 +714,18 @@ static const std::map<llm_tensor, const char *> LLM_TENSOR_NAMES = {
+@@ -711,6 +719,18 @@ static const std::map<llm_tensor, const char *> LLM_TENSOR_NAMES = {
      { LLM_TENSOR_DECISION_QUERY,                         "decision.query" },
      { LLM_TENSOR_DECISION_OPTION_MLP,                    "decision.option_mlp" },
      { LLM_TENSOR_DECISION_QUERY_MLP,                     "decision.query_mlp" },
@@ -330,7 +330,7 @@ index 232dd9e4a40c078e927cdc5f3220c7c98d938df7..44576b6d6e0ed99b5e0058c8f38b655d
      { LLM_TENSOR_ENC_OUTPUT_NORM,                        "enc.output_norm" },
      { LLM_TENSOR_FFN_GATE_INP_SHEXP,                     "blk.%d.ffn_gate_inp_shexp" },
      { LLM_TENSOR_SSM_A_NOSCAN,                           "blk.%d.ssm_a" },
-@@ -1040,6 +1060,18 @@ static const std::map<llm_tensor, llm_tensor_info> LLM_TENSOR_INFOS = {
+@@ -1046,6 +1066,18 @@ static const std::map<llm_tensor, llm_tensor_info> LLM_TENSOR_INFOS = {
      {LLM_TENSOR_DECISION_QUERY,             {LLM_TENSOR_LAYER_OUTPUT,    GGML_OP_MUL_MAT}},
      {LLM_TENSOR_DECISION_OPTION_MLP,        {LLM_TENSOR_LAYER_OUTPUT,    GGML_OP_MUL_MAT}},
      {LLM_TENSOR_DECISION_QUERY_MLP,         {LLM_TENSOR_LAYER_OUTPUT,    GGML_OP_MUL_MAT}},
@@ -349,8 +349,8 @@ index 232dd9e4a40c078e927cdc5f3220c7c98d938df7..44576b6d6e0ed99b5e0058c8f38b655d
      {LLM_TENSOR_DENSE_2_OUT,                {LLM_TENSOR_LAYER_OUTPUT,    GGML_OP_MUL_MAT}}, // Dense layer output
      {LLM_TENSOR_DENSE_3_OUT,                {LLM_TENSOR_LAYER_OUTPUT,    GGML_OP_MUL_MAT}}, // Dense layer output
      {LLM_TENSOR_OUTPUT_NORM,                {LLM_TENSOR_LAYER_OUTPUT,    GGML_OP_MUL}},
-@@ -1705,6 +1737,7 @@ bool llama_arch_supports_save(llm_arch arch) {
-         case LLM_ARCH_CLEF: // the head tensors are not saved
+@@ -1714,6 +1746,7 @@ bool llama_arch_supports_save(llm_arch arch) {
+         case LLM_ARCH_CLEF_OMNI:
          case LLM_ARCH_INKLING2_LOOP: // the loop tensors are not saved and the cache slots are expanded at load
          case LLM_ARCH_VLLM_DECISION2:
 +        case LLM_ARCH_LAYA: // decision head tensors are not in the reused ModernBERT saver
@@ -358,7 +358,7 @@ index 232dd9e4a40c078e927cdc5f3220c7c98d938df7..44576b6d6e0ed99b5e0058c8f38b655d
              return false;
          default:
 diff --git a/src/llama-arch.h b/src/llama-arch.h
-index dcf8d90d860fc69a27b68ef1da0e7bd0b084d158..3c515e98b0b99bc7b2764c84d5d9a09f5deb6d0e 100644
+index c84ca68096c86e400b0be5df93332bbe7d729219..ccc01ec1da3c020960f986fb91ac03c3c08b40bd 100644
 --- a/src/llama-arch.h
 +++ b/src/llama-arch.h
 @@ -26,6 +26,7 @@ enum llm_arch {
@@ -369,7 +369,7 @@ index dcf8d90d860fc69a27b68ef1da0e7bd0b084d158..3c515e98b0b99bc7b2764c84d5d9a09f
      LLM_ARCH_NOMIC_BERT,
      LLM_ARCH_NOMIC_BERT_MOE,
      LLM_ARCH_NEO_BERT,
-@@ -266,6 +267,13 @@ enum llm_kv {
+@@ -270,6 +271,13 @@ enum llm_kv {
      LLM_KV_NUM_DEEPSTACK_LAYERS,
      LLM_KV_DEEPSTACK_MAPPING,
      LLM_KV_HIDDEN_ACT,
@@ -383,7 +383,7 @@ index dcf8d90d860fc69a27b68ef1da0e7bd0b084d158..3c515e98b0b99bc7b2764c84d5d9a09f
      LLM_KV_POOLING_TYPE,
      LLM_KV_LOGIT_SCALE,
      LLM_KV_DECODER_START_TOKEN_ID,
-@@ -887,6 +895,18 @@ enum llm_tensor {
+@@ -892,6 +900,18 @@ enum llm_tensor {
      LLM_TENSOR_DECISION_QUERY,
      LLM_TENSOR_DECISION_OPTION_MLP,
      LLM_TENSOR_DECISION_QUERY_MLP,
@@ -403,10 +403,10 @@ index dcf8d90d860fc69a27b68ef1da0e7bd0b084d158..3c515e98b0b99bc7b2764c84d5d9a09f
      LLM_TENSOR_CONVNEXT_DW,
      LLM_TENSOR_CONVNEXT_NORM,
 diff --git a/src/llama-model.cpp b/src/llama-model.cpp
-index c257f9bbbf9f81a79fdf2dd36a2c2adb378e9ace..ba5fbb9f2bb9cf66a47834a3ee1703e01019c869 100644
+index ff637e16217ce3f6b2a6f00e23a3d02894fa7025..89d4b376a2a19c8e9878cbb88527077c3a64998a 100644
 --- a/src/llama-model.cpp
 +++ b/src/llama-model.cpp
-@@ -411,6 +411,11 @@ static llama_model * llama_model_mapping(llm_arch arch, const llama_model_params
+@@ -417,6 +417,11 @@ static llama_model * llama_model_mapping(llm_arch arch, const llama_model_params
              return new llama_model_domyn_edge(params);
          case LLM_ARCH_INKLING:
              return new llama_model_inkling(params);
@@ -418,7 +418,7 @@ index c257f9bbbf9f81a79fdf2dd36a2c2adb378e9ace..ba5fbb9f2bb9cf66a47834a3ee1703e0
          default:
              throw std::runtime_error(std::string("unsupported model architecture: '") + llm_arch_name(arch) + "'");
      }
-@@ -3129,6 +3134,7 @@ llama_memory_i * llama_model::create_memory(
+@@ -3209,6 +3214,7 @@ llama_memory_i * llama_model::create_memory(
          case LLM_ARCH_EUROBERT:
          case LLM_ARCH_WAVTOKENIZER_DEC:
          case LLM_ARCH_MODERN_BERT:
@@ -426,7 +426,7 @@ index c257f9bbbf9f81a79fdf2dd36a2c2adb378e9ace..ba5fbb9f2bb9cf66a47834a3ee1703e0
          case LLM_ARCH_GEMMA_EMBEDDING:
          case LLM_ARCH_GEMMA_EMBEDDING2:
          case LLM_ARCH_DREAM:
-@@ -3999,6 +4005,7 @@ llama_rope_type llama_model_rope_type(const llama_model * model) {
+@@ -4088,6 +4094,7 @@ llama_rope_type llama_model_rope_type(const llama_model * model) {
          case LLM_ARCH_BERT:
          case LLM_ARCH_JINA_BERT_V3:
          case LLM_ARCH_MODERN_BERT:

@@ -1,4 +1,4 @@
-From 1600c63a2945a80792c1776bebfb5c1313452467 Mon Sep 17 00:00:00 2001
+From 02070377bef8f60194bbc9ea059487ddb4838245 Mon Sep 17 00:00:00 2001
 From: Daniel Han <danielhanchen@gmail.com>
 Date: Fri, 6 Nov 2026 10:33:32 -0800
 Subject: [PATCH] llama: port DiffusionGemma support
@@ -39,10 +39,10 @@ Subject: [PATCH] llama: port DiffusionGemma support
  create mode 100644 src/models/gemma4-common.h
 
 diff --git a/common/arg.cpp b/common/arg.cpp
-index c322b5c0fcfc5ce62b9f591685f1b8e17b2a4caa..af6cd6ae6a89c9a30f7451ed70aa61f64cf6d359 100644
+index 09650bff650efe69f6a0abd6c3a41b8fb11e984a..062a06e4ffc737d04c52d50b816a4d183954c771 100644
 --- a/common/arg.cpp
 +++ b/common/arg.cpp
-@@ -1892,7 +1892,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
+@@ -1900,7 +1900,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
          [](common_params & params, bool value) {
              params.conversation_mode = value ? COMMON_CONVERSATION_MODE_ENABLED : COMMON_CONVERSATION_MODE_DISABLED;
          }
@@ -51,7 +51,7 @@ index c322b5c0fcfc5ce62b9f591685f1b8e17b2a4caa..af6cd6ae6a89c9a30f7451ed70aa61f6
      add_opt(common_arg(
          {"-st", "--single-turn"},
          "run conversation for a single turn only, then exit when done\n"
-@@ -4560,11 +4560,26 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
+@@ -4571,11 +4571,26 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
          string_format("number of diffusion steps (default: %d)", params.diffusion.steps),
          [](common_params & params, int value) { params.diffusion.steps = value; }
      ).set_examples({ LLAMA_EXAMPLE_DIFFUSION }));
@@ -78,7 +78,7 @@ index c322b5c0fcfc5ce62b9f591685f1b8e17b2a4caa..af6cd6ae6a89c9a30f7451ed70aa61f6
      add_opt(common_arg(
          {"--diffusion-eps"}, "F",
          string_format("epsilon for timesteps (default: %.6f)", (double) params.diffusion.eps),
-@@ -4598,6 +4613,79 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
+@@ -4609,6 +4624,79 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
          string_format("add gumbel noise to the logits if temp > 0.0 (default: %s)", params.diffusion.add_gumbel_noise ? "true" : "false"),
          [](common_params & params, const std::string & value) { params.diffusion.add_gumbel_noise = std::stof(value); }
      ).set_examples({ LLAMA_EXAMPLE_DIFFUSION }));
@@ -159,10 +159,10 @@ index c322b5c0fcfc5ce62b9f591685f1b8e17b2a4caa..af6cd6ae6a89c9a30f7451ed70aa61f6
          { "-lr", "--learning-rate" }, "ALPHA",
          string_format("adamw or sgd optimizer alpha (default: %.2g); note: sgd alpha recommended ~10x (no momentum)", (double) params.lr.lr0),
 diff --git a/common/common.h b/common/common.h
-index 4981afa922f87d9f344e44b17c2ece103472cbc4..e850c61bb1fe8e68ef93de127a76d77b668c634d 100644
+index c8295bde4a9953635c351d38f3ad33d265313530..07527ff274a3d61089c9cc71aaff209a718263e2 100644
 --- a/common/common.h
 +++ b/common/common.h
-@@ -430,7 +430,10 @@ struct common_params_speculative {
+@@ -436,7 +436,10 @@ struct common_params_speculative {
  
  struct common_params_diffusion {
      int32_t steps         = 128;
@@ -173,7 +173,7 @@ index 4981afa922f87d9f344e44b17c2ece103472cbc4..e850c61bb1fe8e68ef93de127a76d77b
  
      float   eps           = 0;        // epsilon for timesteps
      int32_t block_length  = 0;        // block length for generation
-@@ -440,6 +443,18 @@ struct common_params_diffusion {
+@@ -446,6 +449,18 @@ struct common_params_diffusion {
  
      float   cfg_scale     = 0;        // classifier-free guidance scale
      bool    add_gumbel_noise = false; // add gumbel noise to the logits if temp > 0.0
@@ -2287,7 +2287,7 @@ index 0000000000000000000000000000000000000000..678611e0d856ad3840f5737aeea1c07b
 +        int                  n_tokens,
 +        float                inv_temp);
 diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
-index bd8b33e9371587c54801e3b1a14b1a2120400f1c..18485449f0c3a02e522645c2263311cae0ade483 100644
+index 5f437b0a81c58daf5a47e5ae7c489645ecef3098..6532a97a1c8d4400b5858ae9dd12eb41b0e1f532 100644
 --- a/ggml/src/ggml-cuda/ggml-cuda.cu
 +++ b/ggml/src/ggml-cuda/ggml-cuda.cu
 @@ -27,6 +27,7 @@
@@ -2298,7 +2298,7 @@ index bd8b33e9371587c54801e3b1a14b1a2120400f1c..18485449f0c3a02e522645c2263311ca
  #include "ggml-cuda/fattn.cuh"
  #include "ggml-cuda/fp8.cuh"
  #include "ggml-cuda/fusion.cuh"
-@@ -5299,6 +5300,9 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
+@@ -5367,6 +5368,9 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
          return (void *)ggml_cuda_cachegen_decode;
      }
  #endif // !defined(GGML_USE_MUSA)
@@ -2309,7 +2309,7 @@ index bd8b33e9371587c54801e3b1a14b1a2120400f1c..18485449f0c3a02e522645c2263311ca
  }
  
 diff --git a/include/llama.h b/include/llama.h
-index 7a2b918b40eae4a476da4714617eee37a9c2b337..4e88136c4cbc1ccc57f06f66435a2eb4bd14ad1c 100644
+index fb38ae2bc9be608e4fd4300842f5c64521b21376..30db4055be252b0fb79c40187d07ac2b9507777e 100644
 --- a/include/llama.h
 +++ b/include/llama.h
 @@ -603,6 +603,55 @@ extern "C" {
@@ -2369,10 +2369,10 @@ index 7a2b918b40eae4a476da4714617eee37a9c2b337..4e88136c4cbc1ccc57f06f66435a2eb4
      LLAMA_API int32_t llama_model_n_embd       (const struct llama_model * model);
      LLAMA_API int32_t llama_model_n_embd_inp   (const struct llama_model * model);
 diff --git a/src/llama-arch.cpp b/src/llama-arch.cpp
-index 9cb8279de2c04e4588d587eb058d9c4b4fd8a861..232dd9e4a40c078e927cdc5f3220c7c98d938df7 100644
+index 63d0dc578d1380ad10585a86a1cf4838c961a57a..f9ede78a559fafcd853e7033d3bf4aa14d50f1e5 100644
 --- a/src/llama-arch.cpp
 +++ b/src/llama-arch.cpp
-@@ -64,6 +64,7 @@ static const std::map<llm_arch, const char *> LLM_ARCH_NAMES = {
+@@ -65,6 +65,7 @@ static const std::map<llm_arch, const char *> LLM_ARCH_NAMES = {
      { LLM_ARCH_GEMMA3N,          "gemma3n"          },
      { LLM_ARCH_GEMMA4,           "gemma4"           },
      { LLM_ARCH_GEMMA4_ASSISTANT, "gemma4-assistant" },
@@ -2380,7 +2380,7 @@ index 9cb8279de2c04e4588d587eb058d9c4b4fd8a861..232dd9e4a40c078e927cdc5f3220c7c9
      { LLM_ARCH_GEMMA_EMBEDDING,  "gemma-embedding"  },
      { LLM_ARCH_GEMMA_EMBEDDING2, "gemma-embedding2" },
      { LLM_ARCH_STARCODER2,       "starcoder2"       },
-@@ -483,6 +484,9 @@ static const std::map<llm_kv, const char *> LLM_KV_NAMES = {
+@@ -487,6 +488,9 @@ static const std::map<llm_kv, const char *> LLM_KV_NAMES = {
      { LLM_KV_INKLING_LOG_SCALING_ALPHA,   "%s.log_scaling_alpha"   },
      { LLM_KV_INKLING_UNPADDED_VOCAB_SIZE, "%s.unpadded_vocab_size" },
  
@@ -2390,7 +2390,7 @@ index 9cb8279de2c04e4588d587eb058d9c4b4fd8a861..232dd9e4a40c078e927cdc5f3220c7c9
      // sentence-transformers dense modules feature dims
      { LLM_KV_DENSE_2_FEAT_IN,        "%s.dense_2_feat_in"  },
      { LLM_KV_DENSE_2_FEAT_OUT,       "%s.dense_2_feat_out" },
-@@ -669,6 +673,11 @@ static const std::map<llm_tensor, const char *> LLM_TENSOR_NAMES = {
+@@ -674,6 +678,11 @@ static const std::map<llm_tensor, const char *> LLM_TENSOR_NAMES = {
      { LLM_TENSOR_ATTN_QKV,                               "blk.%d.attn_qkv" },
      { LLM_TENSOR_LAYER_OUT_NORM,                         "blk.%d.layer_output_norm" },
      { LLM_TENSOR_LAYER_OUT_SCALE,                        "blk.%d.layer_output_scale" },
@@ -2402,7 +2402,7 @@ index 9cb8279de2c04e4588d587eb058d9c4b4fd8a861..232dd9e4a40c078e927cdc5f3220c7c9
      { LLM_TENSOR_ATTN_VRES_LAMBDA,                       "blk.%d.attn_vres_lambda" },
      { LLM_TENSOR_ATTN_OUT_NORM,                          "blk.%d.attn_output_norm" },
      { LLM_TENSOR_POS_EMBD,                               "position_embd" },
-@@ -1226,6 +1235,11 @@ static const std::map<llm_tensor, llm_tensor_info> LLM_TENSOR_INFOS = {
+@@ -1232,6 +1241,11 @@ static const std::map<llm_tensor, llm_tensor_info> LLM_TENSOR_INFOS = {
      {LLM_TENSOR_ATTN_K_NORM,                {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL}},
      {LLM_TENSOR_LAYER_OUT_NORM,             {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL}},
      {LLM_TENSOR_LAYER_OUT_SCALE,            {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL}},
@@ -2414,7 +2414,7 @@ index 9cb8279de2c04e4588d587eb058d9c4b4fd8a861..232dd9e4a40c078e927cdc5f3220c7c9
      {LLM_TENSOR_ATTN_VRES_LAMBDA,           {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL}},
      {LLM_TENSOR_ATTN_Q_A_NORM,              {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL}},
      {LLM_TENSOR_ATTN_KV_A_NORM,             {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL}},
-@@ -1562,6 +1576,7 @@ bool llm_arch_is_diffusion(const llm_arch & arch) {
+@@ -1570,6 +1584,7 @@ bool llm_arch_is_diffusion(const llm_arch & arch) {
          case LLM_ARCH_LLADA:
          case LLM_ARCH_LLADA_MOE:
          case LLM_ARCH_RND1:
@@ -2422,8 +2422,8 @@ index 9cb8279de2c04e4588d587eb058d9c4b4fd8a861..232dd9e4a40c078e927cdc5f3220c7c9
              return true;
          default:
              return false;
-@@ -1690,6 +1705,7 @@ bool llama_arch_supports_save(llm_arch arch) {
-         case LLM_ARCH_CLEF: // the head tensors are not saved
+@@ -1699,6 +1714,7 @@ bool llama_arch_supports_save(llm_arch arch) {
+         case LLM_ARCH_CLEF_OMNI:
          case LLM_ARCH_INKLING2_LOOP: // the loop tensors are not saved and the cache slots are expanded at load
          case LLM_ARCH_VLLM_DECISION2:
 +        case LLM_ARCH_DIFFUSION_GEMMA: // same: a per-layer SWA pattern add_kv_from_model cannot write back
@@ -2431,10 +2431,10 @@ index 9cb8279de2c04e4588d587eb058d9c4b4fd8a861..232dd9e4a40c078e927cdc5f3220c7c9
          default:
              return true;
 diff --git a/src/llama-arch.h b/src/llama-arch.h
-index f89d2c95a568732185a08dc2de9fd5a243db9c5e..dcf8d90d860fc69a27b68ef1da0e7bd0b084d158 100644
+index fee66b592a892891fe8484fd91ed424552e6316c..c84ca68096c86e400b0be5df93332bbe7d729219 100644
 --- a/src/llama-arch.h
 +++ b/src/llama-arch.h
-@@ -68,6 +68,7 @@ enum llm_arch {
+@@ -69,6 +69,7 @@ enum llm_arch {
      LLM_ARCH_GEMMA3N,
      LLM_ARCH_GEMMA4,
      LLM_ARCH_GEMMA4_ASSISTANT,
@@ -2442,7 +2442,7 @@ index f89d2c95a568732185a08dc2de9fd5a243db9c5e..dcf8d90d860fc69a27b68ef1da0e7bd0
      LLM_ARCH_GEMMA_EMBEDDING,
      LLM_ARCH_GEMMA_EMBEDDING2,
      LLM_ARCH_STARCODER2,
-@@ -529,6 +530,7 @@ enum llm_kv {
+@@ -533,6 +534,7 @@ enum llm_kv {
      LLM_KV_INKLING_LOG_SCALING_N_FLOOR,
      LLM_KV_INKLING_LOG_SCALING_ALPHA,
      LLM_KV_INKLING_UNPADDED_VOCAB_SIZE,
@@ -2450,7 +2450,7 @@ index f89d2c95a568732185a08dc2de9fd5a243db9c5e..dcf8d90d860fc69a27b68ef1da0e7bd0
  
      LLM_KV_XIELU_ALPHA_N,
      LLM_KV_XIELU_ALPHA_P,
-@@ -691,6 +693,11 @@ enum llm_tensor {
+@@ -696,6 +698,11 @@ enum llm_tensor {
      LLM_TENSOR_ATTN_K_NORM,
      LLM_TENSOR_LAYER_OUT_NORM,
      LLM_TENSOR_LAYER_OUT_SCALE,
@@ -2463,7 +2463,7 @@ index f89d2c95a568732185a08dc2de9fd5a243db9c5e..dcf8d90d860fc69a27b68ef1da0e7bd0
      LLM_TENSOR_PER_LAYER_TOKEN_EMBD, // gemma3n
      LLM_TENSOR_PER_LAYER_MODEL_PROJ, // gemma3n
 diff --git a/src/llama-model.cpp b/src/llama-model.cpp
-index e3a295b99e4ecb01b90824e1728ff2024cf74588..c257f9bbbf9f81a79fdf2dd36a2c2adb378e9ace 100644
+index b0ec3ca9415520c9b6f6ccca0edb143cc8e3e3a6..ff637e16217ce3f6b2a6f00e23a3d02894fa7025 100644
 --- a/src/llama-model.cpp
 +++ b/src/llama-model.cpp
 @@ -171,6 +171,8 @@ static llama_model * llama_model_mapping(llm_arch arch, const llama_model_params
@@ -2475,15 +2475,15 @@ index e3a295b99e4ecb01b90824e1728ff2024cf74588..c257f9bbbf9f81a79fdf2dd36a2c2adb
          case LLM_ARCH_GEMMA_EMBEDDING:
              return new llama_model_gemma_embedding(params);
          case LLM_ARCH_GEMMA_EMBEDDING2:
-@@ -3136,6 +3138,7 @@ llama_memory_i * llama_model::create_memory(
-         case LLM_ARCH_CLEF:
+@@ -3217,6 +3219,7 @@ llama_memory_i * llama_model::create_memory(
+         case LLM_ARCH_CLEF_OMNI:
          case LLM_ARCH_KOKORO:
          case LLM_ARCH_TINY_VOCA:
 +        case LLM_ARCH_DIFFUSION_GEMMA:
              {
                  res = nullptr;
              } break;
-@@ -4027,6 +4030,7 @@ llama_rope_type llama_model_rope_type(const llama_model * model) {
+@@ -4116,6 +4119,7 @@ llama_rope_type llama_model_rope_type(const llama_model * model) {
          case LLM_ARCH_GEMMA4:
          case LLM_ARCH_MAION_CODER:
          case LLM_ARCH_GEMMA4_ASSISTANT:
@@ -2492,10 +2492,10 @@ index e3a295b99e4ecb01b90824e1728ff2024cf74588..c257f9bbbf9f81a79fdf2dd36a2c2adb
          case LLM_ARCH_GEMMA_EMBEDDING2:
          case LLM_ARCH_STARCODER2:
 diff --git a/src/llama-model.h b/src/llama-model.h
-index c841eae96638845f2db50326545b31abbda1d515..0c082ad2e1d4bca443825ef0134d90a2db12fa40 100644
+index 6ac8641e0a854ab27c4d0b259299d83af453a108..056d3879705eda34404248705cf1c07c742fe280 100644
 --- a/src/llama-model.h
 +++ b/src/llama-model.h
-@@ -674,6 +674,8 @@ struct llama_layer {
+@@ -677,6 +677,8 @@ struct llama_layer {
      struct ggml_tensor * attn_res_query   = nullptr;
      struct ggml_tensor * ffn_post_conv    = nullptr;
      struct ggml_tensor * ffn_res_query    = nullptr;
@@ -2504,7 +2504,7 @@ index c841eae96638845f2db50326545b31abbda1d515..0c082ad2e1d4bca443825ef0134d90a2
  
      struct llama_layer_posnet posnet;
  
-@@ -896,6 +898,11 @@ struct llama_model {
+@@ -899,6 +901,11 @@ struct llama_model {
      struct ggml_tensor * cont_hidden_b           = nullptr;
      struct ggml_tensor * cont_output             = nullptr;
      struct ggml_tensor * cont_output_b           = nullptr;
@@ -3505,10 +3505,10 @@ index 0000000000000000000000000000000000000000..4a1b1c87123a1df5a64a201246d1c7b1
 +    return cur;
 +}
 diff --git a/src/models/models.h b/src/models/models.h
-index c7055c96d81ad33e2ab9798e49957e8092962794..b22dcf3780f36f6805a62af4ede2ffce2e670308 100644
+index fa322e9b3fa91fee3d1661595979e20359f6778c..eaf1f12558aeb2ff6ecb281631bc20df1b9b40b6 100644
 --- a/src/models/models.h
 +++ b/src/models/models.h
-@@ -1109,6 +1109,66 @@ struct llama_model_gemma4 : public llama_model_base {
+@@ -1111,6 +1111,66 @@ struct llama_model_gemma4 : public llama_model_base {
      std::unique_ptr<llm_graph_context> build_arch_graph(const llm_graph_params & params) const override;
  };
  
@@ -3576,13 +3576,13 @@ index c7055c96d81ad33e2ab9798e49957e8092962794..b22dcf3780f36f6805a62af4ede2ffce
      llama_model_gemma4_assistant(const struct llama_model_params & params) : llama_model_base(params) {}
      void load_arch_hparams(llama_model_loader & ml) override;
 diff --git a/tests/test-llama-archs.cpp b/tests/test-llama-archs.cpp
-index cf1e093488bfa856bdcad8358a1edb93756493db..2ad7538be245bbfc43c58f1d689eeb77cb3de992 100644
+index 29189ed87423019eb04a5480b76f48f409cdc315..688d9adf5171a86c77ba924d912f26afd011a6f9 100644
 --- a/tests/test-llama-archs.cpp
 +++ b/tests/test-llama-archs.cpp
-@@ -577,7 +577,11 @@ static gguf_context_ptr get_gguf_ctx(
+@@ -588,7 +588,11 @@ static gguf_context_ptr get_gguf_ctx(
      } else if (arch == LLM_ARCH_COHERE2MOE || arch == LLM_ARCH_MIMO2 || arch == LLM_ARCH_STEP35 || arch == LLM_ARCH_SPARK2_5 ||
              arch == LLM_ARCH_MUSE_GLIMMER || arch == LLM_ARCH_MUSE_SPARK || arch == LLM_ARCH_GRANITE_SWA || arch == LLM_ARCH_DOTS3NOTE ||
-             arch == LLM_ARCH_KOLIBRI1 || arch == LLM_ARCH_MAPLE || arch == LLM_ARCH_FLINT || arch == LLM_ARCH_BEAM || arch == LLM_ARCH_RICURSIVE || arch == LLM_ARCH_DOMYN_EDGE ||
+             arch == LLM_ARCH_KOLIBRI1 || arch == LLM_ARCH_MAPLE || arch == LLM_ARCH_FLINT || arch == LLM_ARCH_BEAM || arch == LLM_ARCH_ERGO || arch == LLM_ARCH_RICURSIVE || arch == LLM_ARCH_DOMYN_EDGE ||
 -            arch == LLM_ARCH_HY_V4_FLASH) {
 +            arch == LLM_ARCH_HY_V4_FLASH ||
 +            // diffusion-gemma needs a mix: with every layer sliding, the non-SWA mask
@@ -3592,7 +3592,7 @@ index cf1e093488bfa856bdcad8358a1edb93756493db..2ad7538be245bbfc43c58f1d689eeb77
          std::vector<uint32_t> pattern;
          pattern.reserve(n_layer);
          for (uint32_t il = 0; il < n_layer; il++) {
-@@ -1007,6 +1011,16 @@ static gguf_context_ptr get_gguf_ctx(
+@@ -1028,6 +1032,16 @@ static gguf_context_ptr get_gguf_ctx(
          ms.add_kv(LLM_KV_SWIGLU_CLAMP_EXP,   clamp_exp);
          ms.add_kv(LLM_KV_SWIGLU_CLAMP_SHEXP, clamp_shexp);
      }
@@ -3609,7 +3609,7 @@ index cf1e093488bfa856bdcad8358a1edb93756493db..2ad7538be245bbfc43c58f1d689eeb77
      ms.add_kv(LLM_KV_WKV_HEAD_SIZE,               n_embd/n_head);
      ms.add_kv(LLM_KV_SHORTCONV_L_CACHE,           uint32_t(3));
      ms.add_kv(LLM_KV_RESIDUAL_SCALE,              3.5565588200778455f);
-@@ -1367,6 +1381,7 @@ static bool moe_mandatory(const llm_arch arch) {
+@@ -1389,6 +1403,7 @@ static bool moe_mandatory(const llm_arch arch) {
          case LLM_ARCH_DEEPSEEK2:
          case LLM_ARCH_DEEPSEEK32:
          case LLM_ARCH_DOTS3NOTE:
@@ -3617,7 +3617,7 @@ index cf1e093488bfa856bdcad8358a1edb93756493db..2ad7538be245bbfc43c58f1d689eeb77
          case LLM_ARCH_DEEPSEEK4:
          case LLM_ARCH_DEEPSEEK41:
          case LLM_ARCH_XING4_0:
-@@ -1711,7 +1726,10 @@ static int test_backends(const std::string & arch_filter, const size_t seed, con
+@@ -1738,7 +1753,10 @@ static int test_backends(const std::string & arch_filter, const size_t seed, con
              continue;
          }
  

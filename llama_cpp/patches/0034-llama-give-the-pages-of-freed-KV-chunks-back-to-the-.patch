@@ -1,4 +1,4 @@
-From 61e0d42ee958d76a1129e1ddf7524651eaa3b8b0 Mon Sep 17 00:00:00 2001
+From 53fdccfa01ad9daf5735d200e707430f93a25b53 Mon Sep 17 00:00:00 2001
 From: Jared Wyles <jared.wyles@gmail.com>
 Date: Mon, 9 Nov 2026 10:27:08 +1100
 Subject: [PATCH] llama: give the pages of freed KV chunks back to the kernel
@@ -28,7 +28,7 @@ Claude-Session: https://claude.ai/code/session_01QA3dWey3RBtBgDz1Tery9Y
  3 files changed, 177 insertions(+), 1 deletion(-)
 
 diff --git a/src/llama-kv-cache.cpp b/src/llama-kv-cache.cpp
-index 569aa54b4d950ec6711af877fa1549a0861b080e..1053cebfe58bf82c484e90ca9518d6bfecf28bec 100644
+index 9e6627f5ca320f58cb8aca02df1e72ab660f3e74..7d6cf162afcc2d279e4115a7f226a84cb9287224 100644
 --- a/src/llama-kv-cache.cpp
 +++ b/src/llama-kv-cache.cpp
 @@ -15,13 +15,66 @@
@@ -237,7 +237,7 @@ index 569aa54b4d950ec6711af877fa1549a0861b080e..1053cebfe58bf82c484e90ca9518d6bf
  }
  
  void llama_kv_cache::seq_div(llama_seq_id seq_id, llama_pos p0, llama_pos p1, int d) {
-@@ -1433,11 +1582,14 @@ void llama_kv_cache::apply_ubatch(const slot_info & sinfo, const llama_ubatch &
+@@ -1449,11 +1598,14 @@ void llama_kv_cache::apply_ubatch(const slot_info & sinfo, const llama_ubatch &
      assert(ubatch.n_tokens == sinfo.n_stream()*sinfo.size());
  
      // every cell this ubatch writes, and so every cell attention may read, lies below the mark
@@ -254,7 +254,7 @@ index 569aa54b4d950ec6711af877fa1549a0861b080e..1053cebfe58bf82c484e90ca9518d6bf
  
      for (uint32_t s = 0; s < sinfo.n_stream(); ++s) {
 diff --git a/src/llama-kv-cache.h b/src/llama-kv-cache.h
-index 7f0ba31bac728c4d17e20c4ee232b109ce9299b1..21c2e18e5b84fa62bd271135567ce9a84a7d5f79 100644
+index 78815a085f8ec9b56f6fee60a728956c03060a91..52a215fa25df791324d41ba106d94fca69e7c73f 100644
 --- a/src/llama-kv-cache.h
 +++ b/src/llama-kv-cache.h
 @@ -5,6 +5,7 @@

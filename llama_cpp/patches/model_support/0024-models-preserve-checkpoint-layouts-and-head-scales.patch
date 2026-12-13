@@ -1,4 +1,4 @@
-From 58e22ee815648a150ed21dfa8bb3bf7c23a8eda7 Mon Sep 17 00:00:00 2001
+From c3cf2444fba4bf6e429e503c357998430edf7e0f Mon Sep 17 00:00:00 2001
 From: Skippy CI <ci@skippy.local>
 Date: Wed, 25 Nov 2026 11:11:17 +1100
 Subject: [PATCH] models: preserve checkpoint layouts and head scales
@@ -58,7 +58,7 @@ index cb9a2eaacbfe98fa612a51ef1f62631c7f6a01a0..ee47217101beaf14aa9a2e73b3c76d39
          sl.a_o = create_tensor(tn(LLM_TENSOR_ATTN_OUT, "lora_a", i), {n_embd_q, n_rank, n_slots}, 0);
          sl.b_o = create_tensor(tn(LLM_TENSOR_ATTN_OUT, "lora_b", i), {n_rank,   n_embd, n_slots}, 0);
 diff --git a/src/models/minimax-m3.cpp b/src/models/minimax-m3.cpp
-index 94abd8ba63576884dc6cc3a294f77132247de491..18bdd1cc5fc5db39687a49bad7b70689ba28e41e 100644
+index 9565af0a5418b5d4e58fcd895d8c0c6aaf12277f..ff71528919aca8d3729f291ba080bd882bad32b8 100644
 --- a/src/models/minimax-m3.cpp
 +++ b/src/models/minimax-m3.cpp
 @@ -39,7 +39,7 @@ void llama_model_minimax_m3::load_arch_hparams(llama_model_loader & ml) {

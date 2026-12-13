@@ -1,4 +1,4 @@
-From 92add8dd859638c1678c0b585b3d36eeec795d89 Mon Sep 17 00:00:00 2001
+From 8a6a2a65738fd1d7a5a92b8ac943a02a5dd26204 Mon Sep 17 00:00:00 2001
 From: Skippy CI <ci@skippy.local>
 Date: Tue, 17 Nov 2026 22:14:38 +1100
 Subject: [PATCH] test: bound MiMo2 KV geometry and derive fused MTP shape from
@@ -27,11 +27,11 @@ index c45915888339575d44e94e5b62514dd7906cc3d8..3a520bddaab136148b7734df7cf12f98
              gguf_add_tensor(output.get(), qkv);
          }
 diff --git a/tests/test-llama-archs.cpp b/tests/test-llama-archs.cpp
-index f4c09dc492b8a092b4e5f2f2a38d7a7bf9257bf1..37115641bb4cd65b42d531f6939621c5061a2bef 100644
+index ccae82d82a9215efe9a499f16a1255bf411c604a..aec73e5812a9825b741b0f40c9ec77abf54dbb4a 100644
 --- a/tests/test-llama-archs.cpp
 +++ b/tests/test-llama-archs.cpp
-@@ -400,6 +400,13 @@ static gguf_context_ptr get_gguf_ctx(
-             arch == LLM_ARCH_ZAYA1) {
+@@ -411,6 +411,13 @@ static gguf_context_ptr get_gguf_ctx(
+             arch == LLM_ARCH_ZAYA1 || arch == LLM_ARCH_MINICPM5_MOE) {
          n_head_kv = 2; // GQA coverage
      }
 +    // Preserve the MiMo2 contract's full residual width, trunk and MTP depth

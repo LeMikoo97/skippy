@@ -1,7 +1,7 @@
-From dadf183cc74abae51072eaf749bec97a7d1b659f Mon Sep 17 00:00:00 2001
+From 2cc9b721771b9a54f2496a2d1261e3f82ef44cfa Mon Sep 17 00:00:00 2001
 From: Skippy CI <ci@skippy.local>
 Date: Tue, 8 Dec 2026 11:17:29 +1100
-Subject: [PATCH 31/32] skippy: export resident KV in bounded slices
+Subject: [PATCH] skippy: export resident KV in bounded slices
 
 ---
  include/skippy/state.h                |  27 ++++++
@@ -10,7 +10,7 @@ Subject: [PATCH 31/32] skippy: export resident KV in bounded slices
  3 files changed, 175 insertions(+), 7 deletions(-)
 
 diff --git a/include/skippy/state.h b/include/skippy/state.h
-index da9896932..d01757101 100644
+index da9896932737a2801ac5e92e138aeb82c1ff6b0c..d0175710105b61af14ad1fd3d43bd84ae89751b8 100644
 --- a/include/skippy/state.h
 +++ b/include/skippy/state.h
 @@ -334,6 +334,24 @@ LLAMA_API enum skippy_status skippy_session_export_resident_kv_page(
@@ -55,7 +55,7 @@ index da9896932..d01757101 100644
  LLAMA_API enum skippy_status skippy_session_resident_prefix_bytes(
          struct skippy_session * session,
 diff --git a/src/skippy/resident_prefix.cpp b/src/skippy/resident_prefix.cpp
-index 757476689..2cbda5c66 100644
+index 7574766896162065e7fa0a157e11fac7ec0b7827..2cbda5c66862abfbd1d7b8e9fcd131481928de9d 100644
 --- a/src/skippy/resident_prefix.cpp
 +++ b/src/skippy/resident_prefix.cpp
 @@ -22,6 +22,7 @@
@@ -237,7 +237,7 @@ index 757476689..2cbda5c66 100644
 +
  } // extern "C"
 diff --git a/src/skippy/tests/sampling_history.cpp b/src/skippy/tests/sampling_history.cpp
-index db222ef06..626d72a82 100644
+index db222ef065d6510dcfe95f6eafebcddfe80bd3f3..626d72a82b92229c50689523f70eaf1ae57b64bb 100644
 --- a/src/skippy/tests/sampling_history.cpp
 +++ b/src/skippy/tests/sampling_history.cpp
 @@ -883,6 +883,21 @@ void resident_prefix_ownership(skippy_model * model, bool typed = false) {
@@ -283,6 +283,3 @@ index db222ef06..626d72a82 100644
      }
      CHECK(a->token_history == history_a && b->token_history == history_b);
      CHECK(a->n_past == static_cast<int32_t>(prefix.size()) && b->n_past == a->n_past);
--- 
-2.54.0 (Apple Git-157)
-

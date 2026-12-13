@@ -1,4 +1,4 @@
-From 9506f72ca424c0a5896d6791a824dfb38a07f0b8 Mon Sep 17 00:00:00 2001
+From 4e605d70a507525faa4197538ab4dec2428c0f24 Mon Sep 17 00:00:00 2001
 From: Jared Wyles <jared.wyles@gmail.com>
 Date: Thu, 12 Nov 2026 12:25:11 +1100
 Subject: [PATCH] skippy: sample a wave through a configurable executor
@@ -397,7 +397,7 @@ index 0000000000000000000000000000000000000000..e33523ea799a63f4278b88af650d5c9b
 +    std::vector<std::thread> threads; // grown by run() under `turn`
 +};
 diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
-index 4189d102dead13cc2a14bf48e8d76d67ae1dc9ba..18134816d471fad63570f3140ebeeb952065a0b3 100644
+index e8832c79e1b6ea38f8fb7ef81f0bf75875b7c5b8..b817614a3863993b8dcf40ee8b4d101496e453af 100644
 --- a/tests/CMakeLists.txt
 +++ b/tests/CMakeLists.txt
 @@ -195,6 +195,8 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)

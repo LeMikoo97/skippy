@@ -9,10 +9,10 @@ separately and remain outside the primary decoder stage interval.
 
 ---
 diff --git a/src/models/gemma4.cpp b/src/models/gemma4.cpp
-index 26ac9201a4cb88998b66f6aad01859e931ae1c1d..7613662a1277f0a8f4462dcfe33e562c84b482d4 100644
+index de5ec49e07d1fda119e4262c206aa9da5bc6740d..260e21f32dfb7674ef76f1b3644a1807d94d685b 100644
 --- a/src/models/gemma4.cpp
 +++ b/src/models/gemma4.cpp
-@@ -236,6 +236,8 @@ llama_model_gemma4::graph::graph(const llm_graph_params & params) :
+@@ -237,6 +237,8 @@ llama_model_gemma4::graph::graph(const llm_graph_params & params) :
      ggml_tensor * inp_out_ids = prune_shared ? nullptr : build_inp_out_ids();
  
      for (int il = 0; il < n_layer; ++il) {
@@ -21,7 +21,7 @@ index 26ac9201a4cb88998b66f6aad01859e931ae1c1d..7613662a1277f0a8f4462dcfe33e562c
          if (prune_shared && il == (int) hparams.n_layer_kv_from_start) {
              ggml_tensor * full     = inp_attn->self_attn_mask.raw;
              ggml_tensor * full_swa = inp_attn->self_attn_mask_swa.raw;
-@@ -478,6 +480,7 @@ llama_model_gemma4::graph::graph(const llm_graph_params & params) :
+@@ -479,6 +481,7 @@ llama_model_gemma4::graph::graph(const llm_graph_params & params) :
  
          // input for next layer
          inpL = cur;

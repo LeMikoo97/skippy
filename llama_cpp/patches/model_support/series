@@ -34,3 +34,5 @@
 0034-skippy-pack-embedding-inputs-into-one-native-decode.patch
 0035-skippy-use-f32-matmuls-for-rocm-receipts.patch
 0036-skippy-use-f32-tile-attention-for-rocm-receipts.patch
+0037-abi-distinguish-88405c1a-upstream-c-layouts.patch
+0038-models-keep-deepseek41-s-prune-skip-local-for-stage.patch

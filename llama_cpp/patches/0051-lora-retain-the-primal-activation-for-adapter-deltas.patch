@@ -1,4 +1,4 @@
-From c0930d2cd7dda529a6637551ee13f4f67b44e0e6 Mon Sep 17 00:00:00 2001
+From 84e55111d5724ddd02b81dda7c594fbdc419e20e Mon Sep 17 00:00:00 2001
 From: Skippy CI <ci@skippy.local>
 Date: Wed, 25 Nov 2026 07:49:52 +1100
 Subject: [PATCH] lora: retain the primal activation for adapter deltas
@@ -8,10 +8,10 @@ Subject: [PATCH] lora: retain the primal activation for adapter deltas
  1 file changed, 2 insertions(+), 2 deletions(-)
 
 diff --git a/src/llama-graph.cpp b/src/llama-graph.cpp
-index 4b4f73e2f9c6962a98f3e52aa6a5556a468efb03..4d55697185aae35ea4cb0183deb23b913b94f43f 100644
+index 25358b4a425ff168151d346f6c211b3809cff4c8..4d663e95c2bf719bccf291e95592d7b822987aac 100644
 --- a/src/llama-graph.cpp
 +++ b/src/llama-graph.cpp
-@@ -2357,8 +2357,8 @@ ggml_tensor * llm_graph_context::build_lora_mm(
+@@ -2398,8 +2398,8 @@ ggml_tensor * llm_graph_context::build_lora_mm(
      }
  
      // a Hadamard-folded weight reads the transformed input; a LoRA delta lives in the primal basis and reads `cur`

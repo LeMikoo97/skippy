@@ -1,4 +1,4 @@
-From 1fa29cd91d6463fcd650e85d6abd644af0d424cb Mon Sep 17 00:00:00 2001
+From 218eefcf742137961943a6a62dba253d06ea5a56 Mon Sep 17 00:00:00 2001
 From: Skippy contributors <ci@skippy.local>
 Date: Tue, 1 Dec 2026 16:32:23 +1100
 Subject: [PATCH] ggml-metal: ssm_conv_update, storing its next states in the
@@ -29,10 +29,10 @@ that cpy.
  9 files changed, 242 insertions(+)
 
 diff --git a/ggml/src/ggml-metal/ggml-metal-device.cpp b/ggml/src/ggml-metal/ggml-metal-device.cpp
-index 20b6261eda00ad9a9635651673276c2bd9045417..73d505e9a74d8909235783d39863508839bd0fee 100644
+index 61874b47693d62b83858b4145d969a0134730060..d9e1ac82ea2e9ee930f24300f941bb076f6ee78c 100644
 --- a/ggml/src/ggml-metal/ggml-metal-device.cpp
 +++ b/ggml/src/ggml-metal/ggml-metal-device.cpp
-@@ -668,6 +668,32 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_ssm_conv_batched
+@@ -672,6 +672,32 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_ssm_conv_batched
      return res;
  }
  
@@ -66,7 +66,7 @@ index 20b6261eda00ad9a9635651673276c2bd9045417..73d505e9a74d8909235783d398635088
      GGML_TENSOR_LOCALS( int32_t, ne0, op->src[0], ne);
  
 diff --git a/ggml/src/ggml-metal/ggml-metal-device.h b/ggml/src/ggml-metal/ggml-metal-device.h
-index 2bbead4b54ccde59ed531fff960277ec98244deb..26394e6f89d850e034598a6dc0ffd5e2be3f1496 100644
+index 91ade5a6c849c5c0c78e3ce2784105713342c606..cccd9703a02caee410a7bd5c38ccb861040f09ac 100644
 --- a/ggml/src/ggml-metal/ggml-metal-device.h
 +++ b/ggml/src/ggml-metal/ggml-metal-device.h
 @@ -132,6 +132,7 @@ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_top_k_mas
@@ -78,10 +78,10 @@ index 2bbead4b54ccde59ed531fff960277ec98244deb..26394e6f89d850e034598a6dc0ffd5e2
  struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_ssm_scan_ssd_mma  (ggml_metal_library_t lib, const struct ggml_tensor * op);
  struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_rwkv              (ggml_metal_library_t lib, const struct ggml_tensor * op);
 diff --git a/ggml/src/ggml-metal/ggml-metal-device.m b/ggml/src/ggml-metal/ggml-metal-device.m
-index d7780975fc89f1158aec6d6851a3e25d927db0d4..0faebd74b435064108f16f5e050b760c3cb31617 100644
+index ce9a66319c35806012ca335a05e018737adfb560..3af61432b5d434509f21908eac33becf81c12960 100644
 --- a/ggml/src/ggml-metal/ggml-metal-device.m
 +++ b/ggml/src/ggml-metal/ggml-metal-device.m
-@@ -2133,6 +2133,10 @@ bool ggml_metal_device_supports_op(ggml_metal_device_t dev, const struct ggml_te
+@@ -2251,6 +2251,10 @@ bool ggml_metal_device_supports_op(ggml_metal_device_t dev, const struct ggml_te
              return has_simdgroup_reduction;
          case GGML_OP_SSM_CONV:
              return has_simdgroup_reduction;
@@ -93,10 +93,10 @@ index d7780975fc89f1158aec6d6851a3e25d927db0d4..0faebd74b435064108f16f5e050b760c
          case GGML_OP_RWKV_WKV7:
              return true;
 diff --git a/ggml/src/ggml-metal/ggml-metal-fusion.cpp b/ggml/src/ggml-metal/ggml-metal-fusion.cpp
-index f5e18f25dc18888bf5922ea6caea64c56a83171e..ee803a8f3c6889c6b8135af08b818a0a80e7b838 100644
+index f2840d149ee6200004043e751116d30d4d04420c..75280eaf6b5b700b50e7193ba6a1746d449660d6 100644
 --- a/ggml/src/ggml-metal/ggml-metal-fusion.cpp
 +++ b/ggml/src/ggml-metal/ggml-metal-fusion.cpp
-@@ -292,6 +292,71 @@ static bool ggml_metal_fusion_check_gdn_cache(
+@@ -298,6 +298,71 @@ static bool ggml_metal_fusion_check_gdn_cache(
      return true;
  }
  
@@ -168,7 +168,7 @@ index f5e18f25dc18888bf5922ea6caea64c56a83171e..ee803a8f3c6889c6b8135af08b818a0a
  // MUL + SIN + SQR + MUL + ADD (snake activation)
  static bool ggml_metal_fusion_check_snake(
          const ggml_metal_fusion       * fusion,
-@@ -840,6 +905,8 @@ static const std::vector<ggml_op> ops_snake = { GGML_OP_MUL, GGML_OP_SIN, GGML_O
+@@ -846,6 +911,8 @@ static const std::vector<ggml_op> ops_snake = { GGML_OP_MUL, GGML_OP_SIN, GGML_O
  
  static const std::vector<ggml_op> ops_gdn_cache = { GGML_OP_GATED_DELTA_NET, GGML_OP_CPY };
  
@@ -177,7 +177,7 @@ index f5e18f25dc18888bf5922ea6caea64c56a83171e..ee803a8f3c6889c6b8135af08b818a0a
  static const std::vector<ggml_op> ops_ssm_conv_silu = { GGML_OP_SSM_CONV, GGML_OP_UNARY };
  
  static const std::vector<ggml_op> ops_moe_reduce_2 = {
-@@ -891,6 +958,8 @@ static const std::vector<ggml_metal_fusion> ggml_metal_fusions = {
+@@ -897,6 +964,8 @@ static const std::vector<ggml_metal_fusion> ggml_metal_fusions = {
  
      { GGML_METAL_FUSION_GDN_CACHE, ops_gdn_cache, {}, true, ggml_metal_fusion_check_gdn_cache },
  
@@ -199,10 +199,10 @@ index 5d994c249a984a63c6bb8958c8befb8fbd33e47e..e3c03ee028fcb7e9cda3b3b18581fb95
      GGML_METAL_FUSION_MOE_REDUCE,   // MUL + expert VIEWs + ADD chain (MoE output reduction)
      GGML_METAL_FUSION_SSM_CONV_SILU, // SSM_CONV + UNARY (silu)
 diff --git a/ggml/src/ggml-metal/ggml-metal-impl.h b/ggml/src/ggml-metal/ggml-metal-impl.h
-index a8de8f7f62cb29ae6b6b5895944b810e34ae2a94..bac41d524558656938d1b30d2b167039f5dd7e86 100644
+index 79c0c499fee629906655b5a4e24e4b957c5330c5..b4d7801afda3da0650b87f68c5897f29c69ca62f 100644
 --- a/ggml/src/ggml-metal/ggml-metal-impl.h
 +++ b/ggml/src/ggml-metal/ggml-metal-impl.h
-@@ -976,6 +976,19 @@ typedef struct {
+@@ -981,6 +981,19 @@ typedef struct {
      uint64_t nb2;
  } ggml_metal_kargs_ssm_conv;
  
@@ -223,7 +223,7 @@ index a8de8f7f62cb29ae6b6b5895944b810e34ae2a94..bac41d524558656938d1b30d2b167039
      int64_t  d_state;
      int64_t  d_inner;
 diff --git a/ggml/src/ggml-metal/ggml-metal-ops.cpp b/ggml/src/ggml-metal/ggml-metal-ops.cpp
-index 1c9a257e4e3a6d23f6f3558ac2f92e23f9000e53..18df6e967c778688ff233b29f454db5d3b0a4038 100644
+index 0a2d9d5be87dc1e1b03ab70f2822de84de05bd64..bca5f2765ff15315b6da5e2f5194df2f84cd3833 100644
 --- a/ggml/src/ggml-metal/ggml-metal-ops.cpp
 +++ b/ggml/src/ggml-metal/ggml-metal-ops.cpp
 @@ -409,6 +409,10 @@ static int ggml_metal_op_encode_impl(ggml_metal_op_t ctx, int idx) {
@@ -237,7 +237,7 @@ index 1c9a257e4e3a6d23f6f3558ac2f92e23f9000e53..18df6e967c778688ff233b29f454db5d
          case GGML_OP_SSM_SCAN:
              {
                  n_fuse = ggml_metal_op_ssm_scan(ctx, idx);
-@@ -1936,6 +1940,78 @@ int ggml_metal_op_ssm_conv(ggml_metal_op_t ctx, int idx) {
+@@ -1951,6 +1955,78 @@ int ggml_metal_op_ssm_conv(ggml_metal_op_t ctx, int idx) {
      return n_fuse;
  }
  
@@ -317,7 +317,7 @@ index 1c9a257e4e3a6d23f6f3558ac2f92e23f9000e53..18df6e967c778688ff233b29f454db5d
      ggml_tensor * op = ctx->node(idx);
  
 diff --git a/ggml/src/ggml-metal/ggml-metal-ops.h b/ggml/src/ggml-metal/ggml-metal-ops.h
-index a775e88ecab95b837695f01b66e9e3f3e0da7a00..d8404522052d7775cf09b981b358d6b0d9490ac7 100644
+index 2330bff1e97e6bec22c48d8d2c5daa620e4da749..40d0173148af57c6468bd520ebe7fa631d2beb42 100644
 --- a/ggml/src/ggml-metal/ggml-metal-ops.h
 +++ b/ggml/src/ggml-metal/ggml-metal-ops.h
 @@ -72,6 +72,7 @@ int ggml_metal_op_top_k_mask        (ggml_metal_op_t ctx, int idx);

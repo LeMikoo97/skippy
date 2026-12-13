@@ -9,10 +9,10 @@ separately and remain outside the primary decoder stage interval.
 
 ---
 diff --git a/src/models/cohere2.cpp b/src/models/cohere2.cpp
-index 6acbaef738c65b8a9038ba2b800a79f56a83de2e..5ac692bfe2ac5f51c895aba78e34ae90012d9484 100644
+index 4015cba8f71cd06ee568234e0c84e4a54c2a02f2..46cde015ad712bac3597cd735468e9dc1f301d32 100644
 --- a/src/models/cohere2.cpp
 +++ b/src/models/cohere2.cpp
-@@ -78,6 +78,8 @@ llama_model_cohere2::graph::graph(const llm_graph_params & params) : llm_graph_c
+@@ -81,6 +81,8 @@ llama_model_cohere2::graph::graph(const llm_graph_params & params) : llm_graph_c
      ggml_tensor * inp_out_ids = build_inp_out_ids();
  
      for (int il = 0; il < n_layer; ++il) {
@@ -21,7 +21,7 @@ index 6acbaef738c65b8a9038ba2b800a79f56a83de2e..5ac692bfe2ac5f51c895aba78e34ae90
          // UNUSED:
  
          // norm
-@@ -130,6 +132,7 @@ llama_model_cohere2::graph::graph(const llm_graph_params & params) : llm_graph_c
+@@ -133,6 +135,7 @@ llama_model_cohere2::graph::graph(const llm_graph_params & params) : llm_graph_c
  
          // input for next layer
          inpL = cur;

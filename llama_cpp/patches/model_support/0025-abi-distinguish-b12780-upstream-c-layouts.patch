@@ -1,4 +1,4 @@
-From 8457e3ccad89b36fe7fc0bc8c9f1cc25c88032c9 Mon Sep 17 00:00:00 2001
+From 1e70a043b597424d1f9ec3020011ebab559f4fc7 Mon Sep 17 00:00:00 2001
 From: Skippy CI <ci@skippy.local>
 Date: Sat, 28 Nov 2026 12:09:27 +1100
 Subject: [PATCH] abi: distinguish b12780 upstream C layouts

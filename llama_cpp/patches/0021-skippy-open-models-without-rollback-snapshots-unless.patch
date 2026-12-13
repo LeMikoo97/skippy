@@ -1,4 +1,4 @@
-From 038023133b1e453a199b6bd92dcaa9ef46851faa Mon Sep 17 00:00:00 2001
+From 426fa39a9e4263f73106c0b475ba6626f4df5f07 Mon Sep 17 00:00:00 2001
 From: Jared Wyles <jared.wyles@gmail.com>
 Date: Tue, 10 Nov 2026 21:05:00 +1100
 Subject: [PATCH] skippy: open models without rollback snapshots unless a plan
@@ -123,7 +123,7 @@ index 8a1b320ff3e5fe0d410aa82c4b86d67d70dd4b89..9658800712be5cf26a689ecdd871bae6
      llama_batch batch = llama_batch_init(n_tokens, 0, 1);
      batch.n_tokens = n_tokens;
 diff --git a/src/skippy/model_loading.cpp b/src/skippy/model_loading.cpp
-index 5bfd47c93c06128b7a0a4f00f81e2abf1931ca6e..bbc1c2d4204ec72a331fab992a8abce333e5eeec 100644
+index 813abd92e5ab74105caa895d94f1fd5e1692cd3d..c49477cdc14dfd276837d8f417e3042dcd48dfaa 100644
 --- a/src/skippy/model_loading.cpp
 +++ b/src/skippy/model_loading.cpp
 @@ -590,6 +590,7 @@ struct skippy_runtime_config skippy_runtime_config_default(void) {
@@ -146,7 +146,7 @@ index 5bfd47c93c06128b7a0a4f00f81e2abf1931ca6e..bbc1c2d4204ec72a331fab992a8abce3
      // Cache-owned sequence IDs share the attention pool even with one lane.
      params.kv_unified = true;
      if (config != nullptr) {
-@@ -738,9 +744,9 @@ enum skippy_status skippy_finish_model_open(
+@@ -747,9 +753,9 @@ enum skippy_status skippy_finish_model_open(
          // tokens needs N, or verify falls back to a host copy. Each snapshot
          // is another copy of the recurrent state per sequence, so the caller
          // sizes it from its speculative plan. SKIPPY_RS_SEQ overrides it.
@@ -159,7 +159,7 @@ index 5bfd47c93c06128b7a0a4f00f81e2abf1931ca6e..bbc1c2d4204ec72a331fab992a8abce3
          params.kv_unified = true;
      }
      // Multi-lane activation exports rely on the shared KV pool's batch order.
-@@ -862,6 +868,8 @@ enum skippy_status skippy_finish_model_open(
+@@ -871,6 +877,8 @@ enum skippy_status skippy_finish_model_open(
      if (skippy_should_create_native_mtp_sidecar(model, config)) {
          llama_context_params mtp_params = params;
          mtp_params.ctx_type = LLAMA_CONTEXT_TYPE_MTP;

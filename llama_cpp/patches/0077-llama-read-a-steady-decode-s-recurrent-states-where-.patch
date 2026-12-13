@@ -1,4 +1,4 @@
-From 9c2ef8819a025c4e1a87eebd473805dcf2c7ac77 Mon Sep 17 00:00:00 2001
+From 8a9f3376fc7b2b60e28ce5e9e21dff8a91e4e5c0 Mon Sep 17 00:00:00 2001
 From: Skippy contributors <ci@skippy.local>
 Date: Mon, 30 Nov 2026 15:27:56 +1100
 Subject: [PATCH] llama: read a steady decode's recurrent states where they sit
@@ -66,10 +66,10 @@ index 3306314c5394a9ffc21196e58573afd0ffd085d9..e4eb7e03d622a2185cd81ee8770a4e72
          skippy/tests/sampling_history.cpp
          skippy/tests/resident_checkpoint_gpu.cpp
 diff --git a/src/llama-graph.cpp b/src/llama-graph.cpp
-index 7a3df2f809343dae06d5f64764c6ba6afe004bcc..2e62d075c42f900ac7317360251c45f3aef7d9e8 100644
+index abe3e56b838a9818615e15eaac71c7c4cc547a30..bee48f83a288e8ffe8d7d9879995f0560f168030 100644
 --- a/src/llama-graph.cpp
 +++ b/src/llama-graph.cpp
-@@ -5316,6 +5316,23 @@ ggml_tensor * llm_graph_context::build_rs(
+@@ -5347,6 +5347,23 @@ ggml_tensor * llm_graph_context::build_rs(
              get_state_rows, in_place, from_cache, &kind, il);
  }
  
@@ -94,10 +94,10 @@ index 7a3df2f809343dae06d5f64764c6ba6afe004bcc..2e62d075c42f900ac7317360251c45f3
      llm_graph_input_rs * inp,
      const llama_ubatch & ubatch,
 diff --git a/src/llama-graph.h b/src/llama-graph.h
-index b3c6a20cc0c6a1d4932a138d153d177ed96344ca..6e12da7921b583544e3304596071bd4621a43cf0 100644
+index e34bace79207008e991531ebbcad0a22fd6acfcf..92af7647542fa605ec1ea87301a812df099cbd9b 100644
 --- a/src/llama-graph.h
 +++ b/src/llama-graph.h
-@@ -1861,6 +1861,16 @@ struct llm_graph_context {
+@@ -1875,6 +1875,16 @@ struct llm_graph_context {
              const llm_graph_get_rows_fn & get_state_rows = nullptr,
                     bool   gathered = false) const;
  
@@ -115,10 +115,10 @@ index b3c6a20cc0c6a1d4932a138d153d177ed96344ca..6e12da7921b583544e3304596071bd46
          llm_graph_input_rs * inp,
          const llama_ubatch & ubatch,
 diff --git a/src/models/qwen35.cpp b/src/models/qwen35.cpp
-index 3887776bc524244e7119e9f8a746a488ad9fcb2d..f9b2365f1fc91609d1d4b9be1c919b68ef770356 100644
+index 17035ac5a9991f544128c3c5d3491f2e0775559a..285419dc22c1bc526de247091b48dca78d40924d 100644
 --- a/src/models/qwen35.cpp
 +++ b/src/models/qwen35.cpp
-@@ -410,7 +410,7 @@ ggml_tensor * llama_model_qwen35::graph::build_layer_attn_linear(
+@@ -421,7 +421,7 @@ ggml_tensor * llama_model_qwen35::graph::build_layer_attn_linear(
          conv_inputs.push_back(build_conv_state(inp, conv_states_all, conv_states, build_qkv_group(qkv_mixed, g, il), conv_kernel_size, conv_channels, g, il));
      }
  
@@ -128,10 +128,10 @@ index 3887776bc524244e7119e9f8a746a488ad9fcb2d..f9b2365f1fc91609d1d4b9be1c919b68
      const llm_delta_net_pending pending = build_recurrent_pending(inp, il);
  
 diff --git a/src/models/qwen35moe.cpp b/src/models/qwen35moe.cpp
-index a19cc9748ef29091d1ddd80ec5985fc83af373d0..e2ea08ef094bce33803de659bcc4b14628aaefeb 100644
+index e6966aa30a9a63d77d46a1076bd4fab97cc6f4ba..763f14864d3baad91e4d9a42b592255435ce39fa 100644
 --- a/src/models/qwen35moe.cpp
 +++ b/src/models/qwen35moe.cpp
-@@ -376,7 +376,7 @@ ggml_tensor * llama_model_qwen35moe::graph::build_layer_attn_linear(
+@@ -385,7 +385,7 @@ ggml_tensor * llama_model_qwen35moe::graph::build_layer_attn_linear(
          conv_inputs.push_back(build_conv_state(inp, conv_states_all, conv_states, qkv_g, conv_kernel_size, conv_channels, g, il));
      }
  

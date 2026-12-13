@@ -1,4 +1,4 @@
-From 3adcfd949c23cff1de394a99a8b805a24c412963 Mon Sep 17 00:00:00 2001
+From 1fd416aef13889d5e167cacab1db335ff36a587a Mon Sep 17 00:00:00 2001
 From: Codex <codex@openai.com>
 Date: Sun, 20 Sep 2026 11:19:07 +1000
 Subject: [PATCH] skippy: add DiffusionGemma system-one reads
@@ -118,7 +118,7 @@ index 0000000000000000000000000000000000000000..4faf057ba9d302358e7924642ffbe5e7
 +
 +#endif // SKIPPY_SYSTEM_ONE_H
 diff --git a/src/CMakeLists.txt b/src/CMakeLists.txt
-index 3ef703016283a8a3d0806019c4e9584a590ec380..7e174b4d3e96ee60f91a6e515cc1dab22af53cf6 100644
+index 5d5d8a749cc8f3155e95c9a666d3be4215f3ee83..63b01d00f6e43d8f13ea19c160b502222e1821f9 100644
 --- a/src/CMakeLists.txt
 +++ b/src/CMakeLists.txt
 @@ -100,6 +100,7 @@ add_library(llama

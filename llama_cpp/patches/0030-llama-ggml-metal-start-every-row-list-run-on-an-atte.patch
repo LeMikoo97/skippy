@@ -1,4 +1,4 @@
-From 6ae3a2ab4464a3f9478fb17607c3aa79919ea98e Mon Sep 17 00:00:00 2001
+From 1a895d8f6b7492d21fda7e7664421aef387f4097 Mon Sep 17 00:00:00 2001
 From: Jared Wyles <jared.wyles@gmail.com>
 Date: Sun, 8 Nov 2026 12:17:27 +1100
 Subject: [PATCH] llama, ggml-metal: start every row-list run on an attention
@@ -33,12 +33,12 @@ Claude-Session: https://claude.ai/code/session_01QA3dWey3RBtBgDz1Tery9Y
  create mode 100644 tests/test-skippy-kv-rows-aligned.cpp
 
 diff --git a/ggml/src/ggml-metal/ggml-metal-ops.cpp b/ggml/src/ggml-metal/ggml-metal-ops.cpp
-index 9d177288dc3f3657bfbe8b7193e1f7325628b1fc..f1886e9722541e33363a38a810ac7d56d1fd9f39 100644
+index 55c29aad1a6c040663bb390422d70316991256e9..6abe6b092b230e58456e4c6d91aa2ddde92b9cb1 100644
 --- a/ggml/src/ggml-metal/ggml-metal-ops.cpp
 +++ b/ggml/src/ggml-metal/ggml-metal-ops.cpp
-@@ -3685,19 +3685,29 @@ int ggml_metal_op_flash_attn_ext(ggml_metal_op_t ctx, int idx) {
-     GGML_ASSERT(!has_rows || ne11_attn % OP_FLASH_ATTN_EXT_NCPSG == 0);
-     GGML_ASSERT(!has_rows || ne11_attn % OP_FLASH_ATTN_EXT_VEC_NCPSG == 0);
+@@ -3768,19 +3768,29 @@ int ggml_metal_op_flash_attn_ext(ggml_metal_op_t ctx, int idx) {
+     // the vec path gathers the rows of the partial last chunk with the pad kernel
+     const bool pad_gather_rows = has_rows && ggml_metal_op_flash_attn_ext_use_vec(op);
  
 -    // the vec kernel compiles without gather code when every block of every list is either
 -    // consecutive or padding; the lists are strictly ascending per slice and readable from the
@@ -73,12 +73,12 @@ index 9d177288dc3f3657bfbe8b7193e1f7325628b1fc..f1886e9722541e33363a38a810ac7d56
                  }
              }
 diff --git a/ggml/src/ggml-metal/kernels/fa_vec_common.metal b/ggml/src/ggml-metal/kernels/fa_vec_common.metal
-index adfe8d816940266332789bdd9e25aa11f8d780bf..f61b0b919a879b5f1a49d6e77fef3e742e65f131 100644
+index d51ecdd06247f0fcb13f77826b4a66df5d8f85fe..643b8e23454c2537fdae1ac9dae54978db36fedc 100644
 --- a/ggml/src/ggml-metal/kernels/fa_vec_common.metal
 +++ b/ggml/src/ggml-metal/kernels/fa_vec_common.metal
-@@ -246,8 +246,12 @@ kernel void kernel_flash_attn_ext_vec(
+@@ -280,8 +280,12 @@ kernel void kernel_flash_attn_ext_vec(
              int rows_base = -1;
-             if (FC_flash_attn_ext_vec_has_rows) {
+             if (FC_flash_attn_ext_vec_has_rows && !use_pad) {
                  if (FC_flash_attn_ext_vec_rows_dense) {
 -                    // a padding block reads masked rows from the list position, like the dense path
 +                    // a block is one consecutive range from its first entry, or all padding;
@@ -91,10 +91,10 @@ index adfe8d816940266332789bdd9e25aa11f8d780bf..f61b0b919a879b5f1a49d6e77fef3e74
                      const int first = rows_list[ic];
                      const int last  = rows_list[ic + C - 1];
 diff --git a/src/llama-kv-cache.cpp b/src/llama-kv-cache.cpp
-index fea9e839c997fe2af3ec8de6b98851ed0d59a93b..38215348adae1acaf466db01fd0ef68e35a237ca 100644
+index 0ea52a3c8f213e49809701b298dba10897c06452..7899d0d086dc8a74bfc06c5269e9fd8a8be8bc42 100644
 --- a/src/llama-kv-cache.cpp
 +++ b/src/llama-kv-cache.cpp
-@@ -2696,6 +2696,22 @@ uint32_t llama_kv_cache::get_n_kv_rows(const llama_ubatch & ubatch) const {
+@@ -2715,6 +2715,22 @@ uint32_t llama_kv_cache::get_n_kv_rows(const llama_ubatch & ubatch) const {
  
      const auto slices = get_kv_rows_slices(ubatch, n_slices, n_swa, swa_type);
  
@@ -117,7 +117,7 @@ index fea9e839c997fe2af3ec8de6b98851ed0d59a93b..38215348adae1acaf466db01fd0ef68e
      for (uint32_t s = 0; s < n_slices; ++s) {
          // a cell shared by several sequences of the slice is counted once per sequence, an upper bound is enough
          uint32_t n = 0;
-@@ -3303,7 +3319,12 @@ void llama_kv_cache::set_input_attn_mask(const llm_attn_mask & attn_mask, const
+@@ -3322,7 +3338,12 @@ void llama_kv_cache::set_input_attn_mask(const llm_attn_mask & attn_mask, const
          const auto & cells = v_cells[0];
          int32_t * data = (int32_t *) attn_mask.rows->data;
  
@@ -132,7 +132,7 @@ index fea9e839c997fe2af3ec8de6b98851ed0d59a93b..38215348adae1acaf466db01fd0ef68e
      }
  
 diff --git a/src/llama-kv-cache.h b/src/llama-kv-cache.h
-index a6da0bf9b2064f5a1d27ec3344b3fcb64a1793d4..631adf9d4b826ed1f0131d10b913bccca72e43ba 100644
+index fdd7493133dcf5b48719d95e18a6404c971fbe32..209f91e94699027bb6fe91149285688081421081 100644
 --- a/src/llama-kv-cache.h
 +++ b/src/llama-kv-cache.h
 @@ -278,6 +278,9 @@ public:
@@ -252,7 +252,7 @@ index 6b15791a4b42a7ac740be481a328382fe8295d4c..8775a4e6bb52842f4e2e8efd4c8728ae
      // return -1 if the sequence is not present
      llama_pos seq_pos_min(llama_seq_id seq_id) const {
 diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
-index 71349552962c849a6d496de7d6ddbc1cf3ab5a56..26fe9aa16111bcb8d91f7bf0428fbd8a19650a24 100644
+index 670cf9e3f0634a27f2f25811266f1fc977456921..637c141f436dfcf8fa5c1c2a81f3a57d8b6431b4 100644
 --- a/tests/CMakeLists.txt
 +++ b/tests/CMakeLists.txt
 @@ -193,6 +193,7 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)

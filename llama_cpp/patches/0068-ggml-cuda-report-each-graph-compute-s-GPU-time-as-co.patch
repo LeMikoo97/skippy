@@ -1,4 +1,4 @@
-From c2dbd40fa4a17f78527af357229863a4d6e5361d Mon Sep 17 00:00:00 2001
+From 718a9f94efa55205dd4cdef28bc5f13f24f01874 Mon Sep 17 00:00:00 2001
 From: Skippy contributors <ci@skippy.local>
 Date: Fri, 27 Nov 2026 08:42:56 +1100
 Subject: [PATCH] ggml-cuda: report each graph compute's GPU time as command
@@ -20,11 +20,11 @@ With no callback installed nothing is recorded.
 ---
  ggml/src/ggml-cuda/command-timing.cu  | 122 ++++++++++++++++++++++++++
  ggml/src/ggml-cuda/command-timing.cuh |  15 ++++
- ggml/src/ggml-cuda/common.cuh         |  18 ++++
+ ggml/src/ggml-cuda/common.cuh         |  17 ++++
  ggml/src/ggml-cuda/ggml-cuda.cu       |  22 +++++
  ggml/src/ggml-cuda/vendors/hip.h      |   2 +
  ggml/src/ggml-cuda/vendors/musa.h     |   2 +
- 6 files changed, 181 insertions(+)
+ 6 files changed, 180 insertions(+)
  create mode 100644 ggml/src/ggml-cuda/command-timing.cu
  create mode 100644 ggml/src/ggml-cuda/command-timing.cuh
 
@@ -178,13 +178,13 @@ index 0000000000000000000000000000000000000000..bf975c4ca53e028ed1ac64ec62ffd214
 +// call once the stream is synchronized
 +void ggml_cuda_command_timing_report(ggml_backend_cuda_context & ctx);
 diff --git a/ggml/src/ggml-cuda/common.cuh b/ggml/src/ggml-cuda/common.cuh
-index 5b09dbc57f1151f4054d99268acbc08633c9d59d..54afa879374069766271fb448887280291e3503b 100644
+index a5b13d60ec35a4b2d8641e19bc509efa505763ea..8f057a25cddf537faa56db2c1ae2527ce28590d3 100644
 --- a/ggml/src/ggml-cuda/common.cuh
 +++ b/ggml/src/ggml-cuda/common.cuh
-@@ -1430,6 +1430,17 @@ struct ggml_tensor_extra_gpu {
- struct ggml_cuda_graph;
- struct ggml_cuda_stream_context;
+@@ -1469,6 +1469,16 @@ struct ggml_cuda_stream_context;
  
+ // defined in internal-ops.cuh
+ struct ggml_cuda_internal_async;
 +// one graph compute queued while command timing is on (command-timing.cuh)
 +struct ggml_cuda_timed_compute {
 +    cudaEvent_t start = nullptr;
@@ -195,13 +195,12 @@ index 5b09dbc57f1151f4054d99268acbc08633c9d59d..54afa879374069766271fb4488872802
 +    int64_t  encode_start_ns = 0;
 +    int64_t  encode_end_ns   = 0;
 +};
-+
+ 
  struct ggml_backend_cuda_context {
      int device;
-     std::string name;
-@@ -1468,6 +1479,13 @@ struct ggml_backend_cuda_context {
- 
+@@ -1509,6 +1519,13 @@ struct ggml_backend_cuda_context {
      std::unique_ptr<ggml_cuda_stream_context> concurrent_stream_context;
+     std::unique_ptr<ggml_cuda_internal_async> internal_async;
  
 +    // command timing (command-timing.cuh); context id 0 until the first timed compute
 +    uint32_t timing_context_id = 0;
@@ -214,10 +213,10 @@ index 5b09dbc57f1151f4054d99268acbc08633c9d59d..54afa879374069766271fb4488872802
  
      cudaStream_t stream(int device, int stream) {
 diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
-index c7f2e5dd79037ff9b809ed6e868ae20c839b619f..333e5db349a20212a09f1292641a47e1af903bdf 100644
+index ab704bd21d065be1d5e52a571ba53f7ad9d84a69..6ddd4b310d5d4abb91ce0af608fa6a3d33a2208f 100644
 --- a/ggml/src/ggml-cuda/ggml-cuda.cu
 +++ b/ggml/src/ggml-cuda/ggml-cuda.cu
-@@ -73,6 +73,7 @@
+@@ -74,6 +74,7 @@
  #include "ggml-cuda/fill.cuh"
  #include "ggml-cuda/lightning-indexer.cuh"
  #include "ggml-cuda/top-k-mask.cuh"
@@ -225,7 +224,7 @@ index c7f2e5dd79037ff9b809ed6e868ae20c839b619f..333e5db349a20212a09f1292641a47e1
  #include "ggml.h"
  
  #include <algorithm>
-@@ -1017,6 +1018,17 @@ ggml_backend_cuda_context::~ggml_backend_cuda_context() {
+@@ -1025,6 +1026,17 @@ ggml_backend_cuda_context::~ggml_backend_cuda_context() {
      if (copy_event != nullptr) {
          CUDA_CHECK(cudaEventDestroy(copy_event));
      }
@@ -243,7 +242,7 @@ index c7f2e5dd79037ff9b809ed6e868ae20c839b619f..333e5db349a20212a09f1292641a47e1
      for (int i = 0; i < GGML_CUDA_MAX_DEVICES; ++i) {
          for (int j = 0; j < GGML_CUDA_MAX_STREAMS; ++j) {
              if (streams[i][j] != nullptr) {
-@@ -3099,6 +3111,7 @@ static void ggml_backend_cuda_synchronize(ggml_backend_t backend) {
+@@ -3128,6 +3140,7 @@ static void ggml_backend_cuda_synchronize(ggml_backend_t backend) {
      ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *)backend->context;
  
      CUDA_CHECK(cudaStreamSynchronize(cuda_ctx->stream()));
@@ -251,7 +250,7 @@ index c7f2e5dd79037ff9b809ed6e868ae20c839b619f..333e5db349a20212a09f1292641a47e1
  
      GGML_UNUSED(backend);
  }
-@@ -3543,6 +3556,8 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend,
+@@ -3581,6 +3594,8 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend,
      ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
  
      ggml_cuda_set_device(cuda_ctx->device);
@@ -260,7 +259,7 @@ index c7f2e5dd79037ff9b809ed6e868ae20c839b619f..333e5db349a20212a09f1292641a47e1
  
      bool use_cuda_graph             = false;
      bool cuda_graph_update_required = false;
-@@ -3600,6 +3615,7 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend,
+@@ -3638,6 +3653,7 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend,
      }
  
      ggml_cuda_graph_evaluate_and_capture(cuda_ctx, cgraph, use_cuda_graph, cuda_graph_update_required, graph_key);
@@ -268,7 +267,7 @@ index c7f2e5dd79037ff9b809ed6e868ae20c839b619f..333e5db349a20212a09f1292641a47e1
  
      return GGML_STATUS_SUCCESS;
  }
-@@ -5177,6 +5193,12 @@ static bool ggml_cuda_cachegen_decode(
+@@ -5243,6 +5259,12 @@ static bool ggml_cuda_cachegen_decode(
  
  static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, const char * name) {
      GGML_UNUSED(reg);
@@ -282,7 +281,7 @@ index c7f2e5dd79037ff9b809ed6e868ae20c839b619f..333e5db349a20212a09f1292641a47e1
          return (void *)ggml_backend_cuda_comm_init;
      }
 diff --git a/ggml/src/ggml-cuda/vendors/hip.h b/ggml/src/ggml-cuda/vendors/hip.h
-index 1ccfe1669da4ee6f9da72cb02a2cce20c34eb1b0..c6eb19c78a28d8b9aa8f7296f9ac045597e52bbf 100644
+index 2a51307740248567137d94de156bc8b054a081e0..8bacba7475b214546243fb76708c5752b363d145 100644
 --- a/ggml/src/ggml-cuda/vendors/hip.h
 +++ b/ggml/src/ggml-cuda/vendors/hip.h
 @@ -70,7 +70,9 @@ typedef uint64_t ggml_cuda_thread_mask_t;

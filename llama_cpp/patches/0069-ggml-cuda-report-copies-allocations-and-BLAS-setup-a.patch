@@ -1,4 +1,4 @@
-From 61498e284a4e2d1e3f8b7da947430ffa3466e41c Mon Sep 17 00:00:00 2001
+From fa1f51ece0d8dc3ab761520c80306cc23fa53c1c Mon Sep 17 00:00:00 2001
 From: Skippy contributors <ci@skippy.local>
 Date: Fri, 27 Nov 2026 09:40:34 +1100
 Subject: [PATCH] ggml-cuda: report copies, allocations and BLAS setup as trace
@@ -42,10 +42,10 @@ many.
  9 files changed, 266 insertions(+), 29 deletions(-)
 
 diff --git a/ggml/include/ggml-backend.h b/ggml/include/ggml-backend.h
-index 968afd56cdce04506a7c80de360411de9e069117..c07fe4f537a5345c18a7b3ec889b6791bf48ccaf 100644
+index 94df9f0355bcdcf05f0ac7dd036c58088085ff5a..b13c9186ce6d5254522b1708654bad821fe288a6 100644
 --- a/ggml/include/ggml-backend.h
 +++ b/ggml/include/ggml-backend.h
-@@ -365,8 +365,12 @@ extern "C" {
+@@ -367,8 +367,12 @@ extern "C" {
          const char * name;
          // NULL, or what the span worked on; valid only during the callback
          const char * detail;
@@ -59,7 +59,7 @@ index 968afd56cdce04506a7c80de360411de9e069117..c07fe4f537a5345c18a7b3ec889b6791
  
      typedef void (*ggml_backend_trace_span_callback_t)(
 diff --git a/ggml/src/ggml-cuda/batch-copy.cu b/ggml/src/ggml-cuda/batch-copy.cu
-index 920b2b15d35532a3640edaa6e9ebf2a7267bdadc..65166caab6842e3700d7a99f8677f93099ccb162 100644
+index cf1fc9b5b2384e0d9ed01ffebf47273779ea6a52..87d88349a65594596a198a5a89dde75a58aefe5b 100644
 --- a/ggml/src/ggml-cuda/batch-copy.cu
 +++ b/ggml/src/ggml-cuda/batch-copy.cu
 @@ -54,8 +54,10 @@ struct ggml_cuda_batch_copy_mapping {
@@ -342,10 +342,10 @@ index bf975c4ca53e028ed1ac64ec62ffd2140d127cda..5c008394a13bb4dea0c43b79f157f1b0
  // call once the stream is synchronized
  void ggml_cuda_command_timing_report(ggml_backend_cuda_context & ctx);
 diff --git a/ggml/src/ggml-cuda/common.cuh b/ggml/src/ggml-cuda/common.cuh
-index 54afa879374069766271fb448887280291e3503b..7b69f184e3611d45a21a421c3f3b35b6f5e7b48a 100644
+index 8f057a25cddf537faa56db2c1ae2527ce28590d3..24455eefcf68358805feef0e7ccac512cfa2e65c 100644
 --- a/ggml/src/ggml-cuda/common.cuh
 +++ b/ggml/src/ggml-cuda/common.cuh
-@@ -1360,6 +1360,19 @@ const ggml_cuda_device_info & ggml_cuda_info();
+@@ -1397,6 +1397,19 @@ const ggml_cuda_device_info & ggml_cuda_info();
  void ggml_cuda_set_device(int device);
  int ggml_cuda_get_device();
  
@@ -365,7 +365,7 @@ index 54afa879374069766271fb448887280291e3503b..7b69f184e3611d45a21a421c3f3b35b6
  bool ggml_cuda_pool_debug_enabled();
  
  struct ggml_cuda_pool {
-@@ -1441,6 +1454,15 @@ struct ggml_cuda_timed_compute {
+@@ -1480,6 +1493,15 @@ struct ggml_cuda_timed_compute {
      int64_t  encode_end_ns   = 0;
  };
  
@@ -381,7 +381,7 @@ index 54afa879374069766271fb448887280291e3503b..7b69f184e3611d45a21a421c3f3b35b6
  struct ggml_backend_cuda_context {
      int device;
      std::string name;
-@@ -1484,6 +1506,7 @@ struct ggml_backend_cuda_context {
+@@ -1524,6 +1546,7 @@ struct ggml_backend_cuda_context {
      uint32_t timing_compute_count = 0;
      std::vector<cudaEvent_t> timing_free_events;
      std::vector<ggml_cuda_timed_compute> timing_pending;
@@ -389,7 +389,7 @@ index 54afa879374069766271fb448887280291e3503b..7b69f184e3611d45a21a421c3f3b35b6
      ggml_cuda_timed_compute timing_open;
  
      ~ggml_backend_cuda_context();
-@@ -1502,6 +1525,7 @@ struct ggml_backend_cuda_context {
+@@ -1542,6 +1565,7 @@ struct ggml_backend_cuda_context {
  
      cublasHandle_t cublas_handle() {
          if (cublas_handles[device][curr_stream_no] == nullptr) {
@@ -397,7 +397,7 @@ index 54afa879374069766271fb448887280291e3503b..7b69f184e3611d45a21a421c3f3b35b6
              ggml_cuda_set_device(device);
              CUBLAS_CHECK(cublasCreate(&cublas_handles[device][curr_stream_no]));
              CUBLAS_CHECK(cublasSetMathMode(cublas_handles[device][curr_stream_no], CUBLAS_TF32_TENSOR_OP_MATH));
-@@ -1518,6 +1542,7 @@ struct ggml_backend_cuda_context {
+@@ -1558,6 +1582,7 @@ struct ggml_backend_cuda_context {
              CUDA_CHECK(cudaMalloc(&cublas_workspaces[device][curr_stream_no], cublas_workspace_sizes[device]));
              CUBLAS_CHECK(cublasSetWorkspace(cublas_handles[device][curr_stream_no], cublas_workspaces[device][curr_stream_no], cublas_workspace_sizes[device]));
  #endif
@@ -406,10 +406,10 @@ index 54afa879374069766271fb448887280291e3503b..7b69f184e3611d45a21a421c3f3b35b6
          return cublas_handles[device][curr_stream_no];
      }
 diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
-index 333e5db349a20212a09f1292641a47e1af903bdf..d2cdabd7b73e46d8df8dc17c9fe97f382ef3f2ce 100644
+index 6ddd4b310d5d4abb91ce0af608fa6a3d33a2208f..74e30b19721c1f273325597b703fad72734bbcbc 100644
 --- a/ggml/src/ggml-cuda/ggml-cuda.cu
 +++ b/ggml/src/ggml-cuda/ggml-cuda.cu
-@@ -91,6 +91,7 @@
+@@ -92,6 +92,7 @@
  #include <memory>
  #include <mutex>
  #include <new>
@@ -417,7 +417,7 @@ index 333e5db349a20212a09f1292641a47e1af903bdf..d2cdabd7b73e46d8df8dc17c9fe97f38
  #include <cstdarg>
  #include <cstdio>
  #include <cstdlib>
-@@ -203,7 +204,7 @@ static int ggml_cuda_op_offload_min_batch() {
+@@ -210,7 +211,7 @@ static int ggml_cuda_op_offload_min_batch() {
      return min_batch;
  }
  
@@ -426,7 +426,7 @@ index 333e5db349a20212a09f1292641a47e1af903bdf..d2cdabd7b73e46d8df8dc17c9fe97f38
      ggml_cuda_set_device(device);
      cudaError_t err;
      if (ggml_cuda_unified_memory_enabled()) {
-@@ -233,6 +234,14 @@ static cudaError_t ggml_cuda_device_malloc(void ** ptr, size_t size, int device)
+@@ -240,6 +241,14 @@ static cudaError_t ggml_cuda_device_malloc(void ** ptr, size_t size, int device)
      return err;
  }
  
@@ -441,7 +441,7 @@ index 333e5db349a20212a09f1292641a47e1af903bdf..d2cdabd7b73e46d8df8dc17c9fe97f38
  #if defined(GGML_USE_HIP)
  static int ggml_cuda_parse_id(const char * devName) {
      // A list of possible Target IDs can be found under the rocclr/clr repo in device.cpp
-@@ -645,10 +654,12 @@ struct ggml_cuda_pool_leg : public ggml_cuda_pool {
+@@ -652,10 +661,12 @@ struct ggml_cuda_pool_leg : public ggml_cuda_pool {
              const size_t cached_bytes = pool_size;
              GGML_LOG_DEBUG(GGML_CUDA_NAME " pool[%d]: alloc of %.2f MiB failed, flushing %.2f MiB of cached buffers and retrying\n",
                             device, look_ahead_size/1024.0/1024.0, cached_bytes/1024.0/1024.0);
@@ -454,7 +454,7 @@ index 333e5db349a20212a09f1292641a47e1af903bdf..d2cdabd7b73e46d8df8dc17c9fe97f38
              if (err == cudaSuccess) {
                  GGML_LOG_DEBUG(GGML_CUDA_NAME " pool[%d]: retry succeeded\n", device);
              }
-@@ -743,6 +754,7 @@ struct ggml_cuda_pool_vmm : public ggml_cuda_pool {
+@@ -750,6 +761,7 @@ struct ggml_cuda_pool_vmm : public ggml_cuda_pool {
              }
  
              GGML_ASSERT(pool_size + reserve_size <= max_size);
@@ -462,7 +462,7 @@ index 333e5db349a20212a09f1292641a47e1af903bdf..d2cdabd7b73e46d8df8dc17c9fe97f38
  
              // allocate more physical memory
              CUmemAllocationProp prop = {};
-@@ -809,6 +821,7 @@ struct ggml_cuda_pool_vmm : public ggml_cuda_pool {
+@@ -816,6 +828,7 @@ struct ggml_cuda_pool_vmm : public ggml_cuda_pool {
  
              // add to the pool
              pool_size += reserve_size;
@@ -470,7 +470,7 @@ index 333e5db349a20212a09f1292641a47e1af903bdf..d2cdabd7b73e46d8df8dc17c9fe97f38
  
              //printf("cuda pool[%d]: size increased to %llu MB (reserved %llu MB)\n",
              //       device, (unsigned long long) (pool_size/1024/1024),
-@@ -1026,6 +1039,10 @@ ggml_backend_cuda_context::~ggml_backend_cuda_context() {
+@@ -1034,6 +1047,10 @@ ggml_backend_cuda_context::~ggml_backend_cuda_context() {
          timing_free_events.push_back(timing_open.start);
          timing_free_events.push_back(timing_open.end);
      }
@@ -481,7 +481,7 @@ index 333e5db349a20212a09f1292641a47e1af903bdf..d2cdabd7b73e46d8df8dc17c9fe97f38
      for (cudaEvent_t event : timing_free_events) {
          CUDA_CHECK(cudaEventDestroy(event));
      }
-@@ -1114,46 +1131,65 @@ static void ggml_backend_cuda_buffer_memset_tensor(ggml_backend_buffer_t buffer,
+@@ -1122,46 +1139,65 @@ static void ggml_backend_cuda_buffer_memset_tensor(ggml_backend_buffer_t buffer,
  static void ggml_backend_cuda_buffer_set_tensor(ggml_backend_buffer_t buffer, ggml_tensor * tensor, const void * data, size_t offset, size_t size) {
      ggml_backend_cuda_buffer_context * ctx = (ggml_backend_cuda_buffer_context *) buffer->context;
  
@@ -547,7 +547,7 @@ index 333e5db349a20212a09f1292641a47e1af903bdf..d2cdabd7b73e46d8df8dc17c9fe97f38
          return;
      }
  
-@@ -1170,15 +1206,18 @@ static void ggml_backend_cuda_buffer_set_tensor_n(ggml_backend_buffer_t buffer,
+@@ -1178,15 +1214,18 @@ static void ggml_backend_cuda_buffer_set_tensor_n(ggml_backend_buffer_t buffer,
      }
  
      CUDA_CHECK(cudaStreamSynchronize(cudaStreamPerThread));
@@ -566,7 +566,7 @@ index 333e5db349a20212a09f1292641a47e1af903bdf..d2cdabd7b73e46d8df8dc17c9fe97f38
          return;
      }
  
-@@ -1195,6 +1234,7 @@ static void ggml_backend_cuda_buffer_get_tensor_n(ggml_backend_buffer_t buffer,
+@@ -1203,6 +1242,7 @@ static void ggml_backend_cuda_buffer_get_tensor_n(ggml_backend_buffer_t buffer,
      }
  
      CUDA_CHECK(cudaStreamSynchronize(cudaStreamPerThread));
@@ -574,7 +574,7 @@ index 333e5db349a20212a09f1292641a47e1af903bdf..d2cdabd7b73e46d8df8dc17c9fe97f38
  }
  
  static bool ggml_backend_cuda_buffer_cpy_tensor(ggml_backend_buffer_t buffer, const ggml_tensor * src, ggml_tensor * dst) {
-@@ -1205,6 +1245,7 @@ static bool ggml_backend_cuda_buffer_cpy_tensor(ggml_backend_buffer_t buffer, co
+@@ -1213,6 +1253,7 @@ static bool ggml_backend_cuda_buffer_cpy_tensor(ggml_backend_buffer_t buffer, co
          // in which case a same-device copy (not a peer copy) is required
          const int src_physical = ggml_cuda_get_physical_device(src_ctx->device);
          const int dst_physical = ggml_cuda_get_physical_device(dst_ctx->device);
@@ -582,7 +582,7 @@ index 333e5db349a20212a09f1292641a47e1af903bdf..d2cdabd7b73e46d8df8dc17c9fe97f38
          if (src_physical == dst_physical) {
              CUDA_CHECK(cudaMemcpyAsync(dst->data, src->data, ggml_nbytes(src), cudaMemcpyDeviceToDevice, cudaStreamPerThread));
          } else {
-@@ -1215,6 +1256,7 @@ static bool ggml_backend_cuda_buffer_cpy_tensor(ggml_backend_buffer_t buffer, co
+@@ -1223,6 +1264,7 @@ static bool ggml_backend_cuda_buffer_cpy_tensor(ggml_backend_buffer_t buffer, co
  #endif
          }
          CUDA_CHECK(cudaStreamSynchronize(cudaStreamPerThread));
@@ -590,7 +590,7 @@ index 333e5db349a20212a09f1292641a47e1af903bdf..d2cdabd7b73e46d8df8dc17c9fe97f38
          return true;
      }
      return false;
-@@ -1809,7 +1851,9 @@ static void * ggml_cuda_host_malloc(size_t size) {
+@@ -1817,7 +1859,9 @@ static void * ggml_cuda_host_malloc(size_t size) {
      }
  
      void * ptr = nullptr;
@@ -600,7 +600,7 @@ index 333e5db349a20212a09f1292641a47e1af903bdf..d2cdabd7b73e46d8df8dc17c9fe97f38
      if (err != cudaSuccess) {
          // clear the error
          (void)cudaGetLastError();
-@@ -3006,7 +3050,9 @@ static void ggml_backend_cuda_set_tensor_async(ggml_backend_t backend, ggml_tens
+@@ -3035,7 +3079,9 @@ static void ggml_backend_cuda_set_tensor_async(ggml_backend_t backend, ggml_tens
  
      GGML_ASSERT(buf->buft == ggml_backend_cuda_buffer_type(cuda_ctx->device) && "unsupported buffer type");
  
@@ -610,7 +610,7 @@ index 333e5db349a20212a09f1292641a47e1af903bdf..d2cdabd7b73e46d8df8dc17c9fe97f38
  }
  
  static void ggml_backend_cuda_get_tensor_async(ggml_backend_t backend, const ggml_tensor * tensor, void * data, size_t offset, size_t size) {
-@@ -3015,7 +3061,9 @@ static void ggml_backend_cuda_get_tensor_async(ggml_backend_t backend, const ggm
+@@ -3044,7 +3090,9 @@ static void ggml_backend_cuda_get_tensor_async(ggml_backend_t backend, const ggm
  
      GGML_ASSERT(buf->buft == ggml_backend_cuda_buffer_type(cuda_ctx->device) && "unsupported buffer type");
  
@@ -620,7 +620,7 @@ index 333e5db349a20212a09f1292641a47e1af903bdf..d2cdabd7b73e46d8df8dc17c9fe97f38
  }
  
  static void ggml_backend_cuda_set_tensor_2d_async(ggml_backend_t backend, struct ggml_tensor * tensor, const void * data,
-@@ -3025,8 +3073,10 @@ static void ggml_backend_cuda_set_tensor_2d_async(ggml_backend_t backend, struct
+@@ -3054,8 +3102,10 @@ static void ggml_backend_cuda_set_tensor_2d_async(ggml_backend_t backend, struct
  
      GGML_ASSERT(buf->buft == ggml_backend_cuda_buffer_type(cuda_ctx->device) && "unsupported buffer type");
  
@@ -631,7 +631,7 @@ index 333e5db349a20212a09f1292641a47e1af903bdf..d2cdabd7b73e46d8df8dc17c9fe97f38
  }
  
  static void ggml_backend_cuda_get_tensor_2d_async(ggml_backend_t backend, const struct ggml_tensor * tensor, void * data,
-@@ -3036,8 +3086,10 @@ static void ggml_backend_cuda_get_tensor_2d_async(ggml_backend_t backend, const
+@@ -3065,8 +3115,10 @@ static void ggml_backend_cuda_get_tensor_2d_async(ggml_backend_t backend, const
  
      GGML_ASSERT(buf->buft == ggml_backend_cuda_buffer_type(cuda_ctx->device) && "unsupported buffer type");
  
@@ -642,7 +642,7 @@ index 333e5db349a20212a09f1292641a47e1af903bdf..d2cdabd7b73e46d8df8dc17c9fe97f38
  }
  
  static bool ggml_backend_cuda_cpy_tensor_async(ggml_backend_t backend_src, ggml_backend_t backend_dst, const ggml_tensor * src, ggml_tensor * dst) {
-@@ -3080,15 +3132,20 @@ static bool ggml_backend_cuda_cpy_tensor_async(ggml_backend_t backend_src, ggml_
+@@ -3109,15 +3161,20 @@ static bool ggml_backend_cuda_cpy_tensor_async(ggml_backend_t backend_src, ggml_
          // in which case a same-device copy (not a peer copy) is required
          const int src_physical = ggml_cuda_get_physical_device(cuda_ctx_src->device);
          const int dst_physical = ggml_cuda_get_physical_device(cuda_ctx_dst->device);
@@ -666,7 +666,7 @@ index 333e5db349a20212a09f1292641a47e1af903bdf..d2cdabd7b73e46d8df8dc17c9fe97f38
  
          // record event on src stream after the copy
          if (!cuda_ctx_src->copy_event) {
-@@ -3102,7 +3159,9 @@ static bool ggml_backend_cuda_cpy_tensor_async(ggml_backend_t backend_src, ggml_
+@@ -3131,7 +3188,9 @@ static bool ggml_backend_cuda_cpy_tensor_async(ggml_backend_t backend_src, ggml_
          CUDA_CHECK(cudaStreamWaitEvent(cuda_ctx_dst->stream(), cuda_ctx_src->copy_event, 0));
      } else {
          // src and dst are on the same backend
@@ -676,7 +676,7 @@ index 333e5db349a20212a09f1292641a47e1af903bdf..d2cdabd7b73e46d8df8dc17c9fe97f38
      }
      return true;
  }
-@@ -5199,6 +5258,9 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
+@@ -5265,6 +5324,9 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
      if (strcmp(name, "ggml_backend_set_command_timing_tag") == 0) {
          return (void *)ggml_cuda_set_command_timing_tag;
      }

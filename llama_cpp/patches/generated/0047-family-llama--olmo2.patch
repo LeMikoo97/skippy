@@ -9,10 +9,10 @@ separately and remain outside the primary decoder stage interval.
 
 ---
 diff --git a/src/models/olmo2.cpp b/src/models/olmo2.cpp
-index 2b35b171e4bc54b0b43dbcbf84afc32649652571..c13f846aedb617f37acb9fb7b3854d066e53de4f 100644
+index 6031e7a4b6a089283c493cc4eb2d17bf986f2537..cfcd58e4b0f2e9578f440f16dbec8b4a129b5fd5 100644
 --- a/src/models/olmo2.cpp
 +++ b/src/models/olmo2.cpp
-@@ -100,6 +100,8 @@ llama_model_olmo2::graph<iswa>::graph(const llm_graph_params & params) : llm_gra
+@@ -116,6 +116,8 @@ llama_model_olmo2::graph<iswa>::graph(const llm_graph_params & params) : llm_gra
      ggml_tensor * inp_out_ids = build_inp_out_ids();
  
      for (int il = 0; il < n_layer; ++il) {
@@ -21,7 +21,7 @@ index 2b35b171e4bc54b0b43dbcbf84afc32649652571..c13f846aedb617f37acb9fb7b3854d06
          ggml_tensor * inpSA = inpL;
  
          cur = inpL;
-@@ -171,6 +173,7 @@ llama_model_olmo2::graph<iswa>::graph(const llm_graph_params & params) : llm_gra
+@@ -187,6 +189,7 @@ llama_model_olmo2::graph<iswa>::graph(const llm_graph_params & params) : llm_gra
  
          // input for next layer
          inpL = cur;

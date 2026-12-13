@@ -1,4 +1,4 @@
-From f4f40e95815941391419fbd0a1f919e73fa93699 Mon Sep 17 00:00:00 2001
+From 2bca880579fc24647a5bfd7508be6e1e01128fbb Mon Sep 17 00:00:00 2001
 From: Skippy CI <ci@skippy.local>
 Date: Thu, 3 Dec 2026 18:04:37 -0600
 Subject: [PATCH] skippy: request f32 matmuls for ROCm receipts

@@ -1,4 +1,4 @@
-From ebb05246afa81d13b2d286324258cf3d284ccd5b Mon Sep 17 00:00:00 2001
+From 5229be29fcf3ea0c128f779850c98d147e872c6a Mon Sep 17 00:00:00 2001
 From: Skippy contributors <ci@skippy.local>
 Date: Sat, 28 Nov 2026 02:34:42 +1100
 Subject: [PATCH] skippy: keep resident recurrent checkpoints in shared
@@ -78,10 +78,10 @@ index 53014189cef124cbf87148b8c1459fe2eb34fc43..96483642d6ada056699c8f859a047b65
      function(add_skippy_sampling_history_state_tests family fixture state)
          add_test(NAME skippy_sampling_history_${family}_state
 diff --git a/src/skippy/model_loading.cpp b/src/skippy/model_loading.cpp
-index 398d3edd19210e50a82229e76ccca2f397b66093..28fe55e76adbfc0fa33cfd9cb591bb44be563143 100644
+index f1def4caa13999cc633d734a87046f207b17d4fb..7c8d8c6fd1906f1428ae8022beda8d5d7e661963 100644
 --- a/src/skippy/model_loading.cpp
 +++ b/src/skippy/model_loading.cpp
-@@ -565,6 +565,11 @@ static bool skippy_resolve_tristate(int32_t tristate, bool derived_default) {
+@@ -579,6 +579,11 @@ static bool skippy_resolve_tristate(int32_t tristate, bool derived_default) {
      return derived_default;
  }
  
@@ -93,7 +93,7 @@ index 398d3edd19210e50a82229e76ccca2f397b66093..28fe55e76adbfc0fa33cfd9cb591bb44
  static bool skippy_context_capacity(
          const skippy_runtime_config * config,
                           uint32_t   lane_count,
-@@ -743,6 +748,7 @@ enum skippy_status skippy_finish_model_open(
+@@ -766,6 +771,7 @@ enum skippy_status skippy_finish_model_open(
          params.cb_eval = skippy_glm_dsa_op_timing_cb;
          params.cb_eval_user_data = stage_model;
      }
@@ -101,7 +101,7 @@ index 398d3edd19210e50a82229e76ccca2f397b66093..28fe55e76adbfc0fa33cfd9cb591bb44
      if (llm_arch_is_recurrent(model->arch) || llm_arch_is_hybrid(model->arch)) {
          params.n_seq_max = std::max<uint32_t>(params.n_seq_max, std::max<uint32_t>(2, stage_model->lane_count * 2));
          // Rollback snapshots for in-place speculative verify: a window of N
-@@ -752,6 +758,14 @@ enum skippy_status skippy_finish_model_open(
+@@ -775,6 +781,14 @@ enum skippy_status skippy_finish_model_open(
          const uint32_t planned_rs_seq = config != nullptr ? config->recurrent_rollback_tokens : 2;
          const uint32_t default_rs_seq = std::min<uint32_t>(planned_rs_seq, 64);
          params.n_rs_seq = skippy_env_u32("SKIPPY_RS_SEQ", default_rs_seq, 0, 64);
@@ -116,7 +116,7 @@ index 398d3edd19210e50a82229e76ccca2f397b66093..28fe55e76adbfc0fa33cfd9cb591bb44
          params.kv_unified = true;
      }
      const auto reject_configuration = [&](const char * message) {
-@@ -781,7 +795,8 @@ enum skippy_status skippy_finish_model_open(
+@@ -804,7 +818,8 @@ enum skippy_status skippy_finish_model_open(
          return reject_configuration("an exporting stage with multiple lanes requires a unified KV cache");
      }
  
@@ -126,7 +126,7 @@ index 398d3edd19210e50a82229e76ccca2f397b66093..28fe55e76adbfc0fa33cfd9cb591bb44
      skippy_trace::scope context_trace("llama.context_init");
      context_trace.set_detail("target");
      stage_model->ctx = llama_init_from_model_with_graph_inputs(model, params, graph_build_inputs);
-@@ -898,9 +913,12 @@ enum skippy_status skippy_finish_model_open(
+@@ -924,9 +939,12 @@ enum skippy_status skippy_finish_model_open(
          // MTP consumes raw multirow outputs, without session backend samplers.
          mtp_params.n_outputs_max_per_seq = 0;
          mtp_params.embeddings = false;
@@ -141,10 +141,10 @@ index 398d3edd19210e50a82229e76ccca2f397b66093..28fe55e76adbfc0fa33cfd9cb591bb44
          if (stage_model->mtp_ctx != nullptr) {
              skippy_apply_kv_memory_config(stage_model->mtp_ctx->get_memory(), config);
 diff --git a/src/skippy/resident_prefix.cpp b/src/skippy/resident_prefix.cpp
-index 1e470b5a3bd6af632a92dfbf5938eed1f8e835f5..653a911a4a7a58547f5b6cfffd80318ed82398e2 100644
+index 57bdb69586364eb0c9b5cf2794539db424c558e2..69b15d983a5fd20e96f682286fd1fe8c4918cf61 100644
 --- a/src/skippy/resident_prefix.cpp
 +++ b/src/skippy/resident_prefix.cpp
-@@ -21,6 +21,7 @@
+@@ -23,6 +23,7 @@
  #include <iterator>
  #include <limits>
  #include <stdexcept>
@@ -152,7 +152,7 @@ index 1e470b5a3bd6af632a92dfbf5938eed1f8e835f5..653a911a4a7a58547f5b6cfffd80318e
  
  skippy_checkpoint_buffer::skippy_checkpoint_buffer(size_t size)
  #if defined(__cpp_lib_smart_ptr_for_overwrite)
-@@ -186,11 +187,16 @@ skippy_status restore_checkpoint(skippy_session * session, int32_t cache_seq_id,
+@@ -185,11 +186,16 @@ skippy_status restore_checkpoint(skippy_session * session, int32_t cache_seq_id,
      const auto & checkpoint = session->stage_model->resident_prefixes.at(cache_seq_id);
      try {
          if (auto * recurrent = skippy_memory_recurrent_adapter(memory)) {
@@ -174,7 +174,7 @@ index 1e470b5a3bd6af632a92dfbf5938eed1f8e835f5..653a911a4a7a58547f5b6cfffd80318e
              }
          }
          if (auto * attention = attention_memory(memory)) {
-@@ -250,6 +256,53 @@ bool used_attention_cells(llama_memory_t memory, uint64_t * cells) {
+@@ -249,6 +255,53 @@ bool used_attention_cells(llama_memory_t memory, uint64_t * cells) {
      return false;
  }
  
@@ -228,7 +228,7 @@ index 1e470b5a3bd6af632a92dfbf5938eed1f8e835f5..653a911a4a7a58547f5b6cfffd80318e
  } // namespace
  
  extern "C" {
-@@ -281,30 +334,24 @@ enum skippy_status skippy_session_save_prefix(skippy_session * session, int32_t
+@@ -280,30 +333,24 @@ enum skippy_status skippy_session_save_prefix(skippy_session * session, int32_t
          checkpoint.tokens.assign(session->token_history.begin(), session->token_history.begin() + token_count);
          skippy_synchronize_context_if_pending(session->stage_model);
          auto * memory = session->ctx->get_memory();
@@ -266,7 +266,7 @@ index 1e470b5a3bd6af632a92dfbf5938eed1f8e835f5..653a911a4a7a58547f5b6cfffd80318e
              checkpoints.erase(entry);
              throw;
          }
-@@ -351,11 +398,9 @@ enum skippy_status skippy_session_drop_sequence(skippy_session * session, int32_
+@@ -350,11 +397,9 @@ enum skippy_status skippy_session_drop_sequence(skippy_session * session, int32_
              }
          }
          auto & checkpoints = session->stage_model->resident_prefixes;
@@ -281,7 +281,7 @@ index 1e470b5a3bd6af632a92dfbf5938eed1f8e835f5..653a911a4a7a58547f5b6cfffd80318e
              checkpoints.erase(found);
          }
          return skippy_success(error);
-@@ -376,8 +421,7 @@ enum skippy_status skippy_session_resident_prefix_bytes(skippy_session * session
+@@ -375,8 +420,7 @@ enum skippy_status skippy_session_resident_prefix_bytes(skippy_session * session
          const auto & checkpoints = session->stage_model->resident_prefixes;
          const auto found = checkpoints.find(cache_seq_id);
          if (found != checkpoints.end()) {
@@ -291,7 +291,7 @@ index 1e470b5a3bd6af632a92dfbf5938eed1f8e835f5..653a911a4a7a58547f5b6cfffd80318e
          }
          return skippy_success(error);
      } catch (const std::exception & exception) { return native_error(error, exception); }
-@@ -460,14 +504,21 @@ enum skippy_status skippy_session_export_resident_recurrent_state(skippy_session
+@@ -459,14 +503,21 @@ enum skippy_status skippy_session_export_resident_recurrent_state(skippy_session
              skippy_set_error(error, SKIPPY_STATUS_INVALID_ARGUMENT, "resident checkpoint is unavailable");
              return SKIPPY_STATUS_INVALID_ARGUMENT;
          }

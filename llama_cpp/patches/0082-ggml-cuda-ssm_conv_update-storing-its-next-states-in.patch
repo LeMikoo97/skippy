@@ -1,4 +1,4 @@
-From ba937d293721795827a3043f5b9f0cc8bbf2a912 Mon Sep 17 00:00:00 2001
+From 333dc668030978fb62769c549599eb525e0c34ba Mon Sep 17 00:00:00 2001
 From: Skippy contributors <ci@skippy.local>
 Date: Tue, 1 Dec 2026 16:32:23 +1100
 Subject: [PATCH] ggml-cuda: ssm_conv_update, storing its next states in the
@@ -28,10 +28,10 @@ that cpy.
  4 files changed, 190 insertions(+)
 
 diff --git a/ggml/src/ggml-cuda/fusion.cu b/ggml/src/ggml-cuda/fusion.cu
-index 343857579f7ae430d02edcfbb46c280a30403a37..55953c3a01a36d34db25a6af0d294f5ed6fb767b 100644
+index 1fe1960fbdc68c9d76f7c18c20cb61c0705b2106..a3229a53812a061325b83ca66bc4aad6cb88bb43 100644
 --- a/ggml/src/ggml-cuda/fusion.cu
 +++ b/ggml/src/ggml-cuda/fusion.cu
-@@ -512,6 +512,61 @@ static int ggml_cuda_try_gdn_cache_fusion(
+@@ -522,6 +522,61 @@ static int ggml_cuda_try_gdn_cache_fusion(
      return skip;
  }
  
@@ -93,7 +93,7 @@ index 343857579f7ae430d02edcfbb46c280a30403a37..55953c3a01a36d34db25a6af0d294f5e
  // match ssm_scan + the strided cpy that scatters its state snapshots into the cache, so the kernel writes them and skips the cpy
  static int ggml_cuda_try_ssm_scan_cache_fusion(
          const ggml_cgraph * cgraph, int node_idx, ggml_cuda_ssm_scan_fused_cache & fused_state_cpy) {
-@@ -1999,6 +2054,20 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
+@@ -2720,6 +2775,20 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
          }
      }
  
@@ -115,10 +115,10 @@ index 343857579f7ae430d02edcfbb46c280a30403a37..55953c3a01a36d34db25a6af0d294f5e
      if (node->op == GGML_OP_SSM_SCAN) {
          ggml_cuda_ssm_scan_fused_cache fused_state_cpy;
 diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
-index 9dda88744d744cd4accea4bd155321fa601b94d7..bd8b33e9371587c54801e3b1a14b1a2120400f1c 100644
+index 775a5dc01af689a08778036013ab9a68fbdab46e..2baa900eeb0ce7380907c438de04a9d418378227 100644
 --- a/ggml/src/ggml-cuda/ggml-cuda.cu
 +++ b/ggml/src/ggml-cuda/ggml-cuda.cu
-@@ -2951,6 +2951,9 @@ static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct gg
+@@ -2975,6 +2975,9 @@ static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct gg
          case GGML_OP_SSM_CONV:
              ggml_cuda_op_ssm_conv(ctx, dst);
              break;
@@ -128,9 +128,9 @@ index 9dda88744d744cd4accea4bd155321fa601b94d7..bd8b33e9371587c54801e3b1a14b1a21
          case GGML_OP_SSM_SCAN:
              ggml_cuda_op_ssm_scan(ctx, dst);
              break;
-@@ -4642,6 +4645,9 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
+@@ -4689,6 +4692,9 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
              // assumes d_inner % threads == 0
-             return op->src[0]->ne[1] % 128 == 0;
+             return op->src[0]->type == GGML_TYPE_F32 && op->src[1]->type == GGML_TYPE_F32 && op->src[0]->ne[1] % 128 == 0;
          }
 +        case GGML_OP_SSM_CONV_UPDATE:
 +            return op->src[0]->type == GGML_TYPE_F32 && op->src[1]->type == GGML_TYPE_F32 &&
@@ -139,10 +139,10 @@ index 9dda88744d744cd4accea4bd155321fa601b94d7..bd8b33e9371587c54801e3b1a14b1a21
              return true;
          case GGML_OP_SOFT_MAX:
 diff --git a/ggml/src/ggml-cuda/ssm-conv.cu b/ggml/src/ggml-cuda/ssm-conv.cu
-index 0e77a3b221af70c38cc488a09322268794449c23..8e0c15a1fb4331ea664451c511eb9825ccdea2b2 100644
+index 82be6e68468ff8a0c7bf024a5007fb3f565e4d92..4552d5bb6237b20122d199da008ede0a890ac9c1 100644
 --- a/ggml/src/ggml-cuda/ssm-conv.cu
 +++ b/ggml/src/ggml-cuda/ssm-conv.cu
-@@ -206,3 +206,107 @@ void ggml_cuda_op_ssm_conv(ggml_backend_cuda_context & ctx, ggml_tensor * dst, g
+@@ -293,3 +293,107 @@ void ggml_cuda_op_ssm_conv(ggml_backend_cuda_context & ctx, ggml_tensor * dst, g
                            out->nb[2], nc, nr, n_t, n_s, stream);
      }
  }
@@ -251,13 +251,13 @@ index 0e77a3b221af70c38cc488a09322268794449c23..8e0c15a1fb4331ea664451c511eb9825
 +    GGML_ASSERT(launched && "ssm_conv_update: unsupported d_conv");
 +}
 diff --git a/ggml/src/ggml-cuda/ssm-conv.cuh b/ggml/src/ggml-cuda/ssm-conv.cuh
-index 8514ca84920fd5830c6510dbd79d5386434427c3..f010812fd4885740e524664451429d4d94f7980a 100644
+index 171aaa8871ed90ab70090ff511c55630e55b1fd7..77ee7d1bacb15a867ef4f67a14ce3df53eaf1f1f 100644
 --- a/ggml/src/ggml-cuda/ssm-conv.cuh
 +++ b/ggml/src/ggml-cuda/ssm-conv.cuh
-@@ -1,3 +1,14 @@
- #include "common.cuh"
+@@ -22,3 +22,14 @@ struct ggml_cuda_ssm_conv_state {
+ };
  
- void ggml_cuda_op_ssm_conv(ggml_backend_cuda_context & ctx, ggml_tensor * dst, ggml_tensor * bias_add_node = nullptr, ggml_tensor * silu_dst = nullptr);
+ void ggml_cuda_op_ssm_conv_state(ggml_backend_cuda_context & ctx, const ggml_cuda_ssm_conv_state & args, const ggml_tensor * conv_w, ggml_tensor * silu_dst);
 +
 +// where a fused ssm_conv_update writes its next states, in place of its result's tail
 +struct ggml_cuda_ssm_conv_update_fused_cache {

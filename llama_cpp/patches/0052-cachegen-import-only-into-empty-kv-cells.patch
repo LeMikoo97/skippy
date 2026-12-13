@@ -1,4 +1,4 @@
-From 7be24198f8fd0bcc7be6e64c086a86ac55aac644 Mon Sep 17 00:00:00 2001
+From 9d2345fa71ac36e27f34a8aafadfbd9d92731d5e Mon Sep 17 00:00:00 2001
 From: Skippy CI <ci@skippy.local>
 Date: Wed, 25 Nov 2026 07:49:52 +1100
 Subject: [PATCH] cachegen: import only into empty KV cells
@@ -10,7 +10,7 @@ Subject: [PATCH] cachegen: import only into empty KV cells
  3 files changed, 40 insertions(+), 7 deletions(-)
 
 diff --git a/src/llama-kv-cache.cpp b/src/llama-kv-cache.cpp
-index e4ea262935b2f644aea7c79afd1646f205cb31d6..e86784f5ac618bfc895c919118bf01ad412d2dd2 100644
+index 9c20363e4194a1a01f3849407af540245fadeadf..fab112d39aa78e7195e4973a037d29ddbd1b2e08 100644
 --- a/src/llama-kv-cache.cpp
 +++ b/src/llama-kv-cache.cpp
 @@ -1298,7 +1298,7 @@ std::vector<uint32_t> llama_kv_cache::find_chunked_cells(
@@ -22,8 +22,8 @@ index e4ea262935b2f644aea7c79afd1646f205cb31d6..e86784f5ac618bfc895c919118bf01ad
  
      if (debug > 0) {
          for (uint32_t s = 0; s < ubatch.n_seqs_unq; ++s) {
-@@ -1485,7 +1485,7 @@ llama_kv_cache::slot_info llama_kv_cache::find_slot(const llama_ubatch & ubatch,
-                 //                always insert in the cell with minimum pos
+@@ -1487,7 +1487,7 @@ llama_kv_cache::slot_info llama_kv_cache::find_slot(const llama_ubatch & ubatch,
+                 //    - mask SWA, the cell must be masked for all of its sequences
                  bool can_use = cells.is_empty(idx);
  
 -                if (!can_use && cells.seq_count(idx) == 1) {
@@ -31,7 +31,7 @@ index e4ea262935b2f644aea7c79afd1646f205cb31d6..e86784f5ac618bfc895c919118bf01ad
                      const llama_pos pos_cell = cells.pos_get(idx);
  
                      // (disabled) causal mask
-@@ -2775,7 +2775,9 @@ bool llama_kv_cache::stage_import_cachegen_kv_page(llama_seq_id
+@@ -2794,7 +2794,9 @@ bool llama_kv_cache::stage_import_cachegen_kv_page(llama_seq_id
      ubatch.data         = std::move(udata);
  
      const uint32_t  head_before = v_heads[strm];
@@ -43,7 +43,7 @@ index e4ea262935b2f644aea7c79afd1646f205cb31d6..e86784f5ac618bfc895c919118bf01ad
          error = "failed to allocate KV cache cells for CacheGen page";
          return false;
 diff --git a/src/llama-kv-cache.h b/src/llama-kv-cache.h
-index 1343a605fd045875eafcba8e032ecc06836252ed..52c06ffa44be8c62c2eab7b3671006d33a0702b6 100644
+index 30cc282ea693309bddad38624dff35053ff31f2f..cf116de94182aae4eccef3e0bc38c40230942693 100644
 --- a/src/llama-kv-cache.h
 +++ b/src/llama-kv-cache.h
 @@ -274,7 +274,7 @@ public:

@@ -1,4 +1,4 @@
-From bb323ae8020fdb096c98e71be657943ff94153b6 Mon Sep 17 00:00:00 2001
+From 76436a8fc4ed1dbb654c9c27033b0be622cdecfc Mon Sep 17 00:00:00 2001
 From: Skippy CI <ci@skippy.local>
 Date: Wed, 25 Nov 2026 15:50:00 +0000
 Subject: [PATCH] ggml-metal: preserve Q4_K scales before nibble adjustment
@@ -13,10 +13,10 @@ Promote the division and cover exact one-term projections across dispatch widths
  create mode 100644 tests/test-skippy-q4-scale-metal.cpp
 
 diff --git a/ggml/src/ggml-metal/kernels/dequantize.h b/ggml/src/ggml-metal/kernels/dequantize.h
-index d99a48666..cc774b87b 100644
+index a61798111848a67a4f89e6dd81ed2a484ef2209f..5daf2098a835584c7303655453ec214b71266e6f 100644
 --- a/ggml/src/ggml-metal/kernels/dequantize.h
 +++ b/ggml/src/ggml-metal/kernels/dequantize.h
-@@ -478,7 +478,8 @@ void dequantize_q4_K(device const block_q4_K * xb, short il, thread type4x4 & re
+@@ -511,7 +511,8 @@ void dequantize_q4_K(device const block_q4_K * xb, short il, thread type4x4 & re
      q = q + (il/4) * 32 + 16 * (il&1);
      il = il & 3;
      const uchar2 sc = get_scale_min_k4_just2(is, il/2, xb->scales);
@@ -27,7 +27,7 @@ index d99a48666..cc774b87b 100644
      const float dl = d * sc[0];
      const float ml = min * sc[1];
 diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
-index b2fb29f8d..81448b169 100644
+index daca9c227e0604655396db484d3c62ac235a0985..8a5537bb2f016c0ecd36f45d03a81430e1974a9f 100644
 --- a/tests/CMakeLists.txt
 +++ b/tests/CMakeLists.txt
 @@ -365,6 +365,7 @@ endif()
@@ -40,7 +40,7 @@ index b2fb29f8d..81448b169 100644
  llama_build(test-chat-analysis.cpp)
 diff --git a/tests/test-skippy-q4-scale-metal.cpp b/tests/test-skippy-q4-scale-metal.cpp
 new file mode 100644
-index 000000000..8e44996f4
+index 0000000000000000000000000000000000000000..8e44996f4964346d5003816aa6d366cf67107df9
 --- /dev/null
 +++ b/tests/test-skippy-q4-scale-metal.cpp
 @@ -0,0 +1,296 @@
@@ -340,6 +340,3 @@ index 000000000..8e44996f4
 +        return 1;
 +    }
 +}
--- 
-2.54.0 (Apple Git-157)
-

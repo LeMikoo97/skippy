@@ -1,4 +1,4 @@
-From f30c5396d2faca77387db2f9341013784cbded1f Mon Sep 17 00:00:00 2001
+From f1c78824e186bd62caa66daa3bb42d484ab9cc5a Mon Sep 17 00:00:00 2001
 From: Daniel Winter <danielwinterw@gmail.com>
 Date: Fri, 6 Nov 2026 10:37:00 -0800
 Subject: [PATCH] models: add Qwen3-MoE native MTP
@@ -13,10 +13,10 @@ Subject: [PATCH] models: add Qwen3-MoE native MTP
  6 files changed, 336 insertions(+), 19 deletions(-)
 
 diff --git a/conversion/qwen.py b/conversion/qwen.py
-index 02e4cb3edc4a040031ad4c339bcb83d8f003700d..6b6416f995cfdaf064ddd9386aaed4f302c76afc 100644
+index f65aea3569828d3793785562a66080cbace65c21..1e02736ccbc5578c48012e17ccc160e36635cb35 100644
 --- a/conversion/qwen.py
 +++ b/conversion/qwen.py
-@@ -288,12 +288,110 @@ class Qwen3Model(Qwen2Model):
+@@ -293,12 +293,110 @@ class Qwen3Model(Qwen2Model):
  @ModelBase.register("Qwen3MoeForCausalLM")
  @ModelBase.example("Qwen/Qwen3-30B-A3B")
  class Qwen3MoeModel(Qwen2MoeModel):
@@ -128,10 +128,10 @@ index 02e4cb3edc4a040031ad4c339bcb83d8f003700d..6b6416f995cfdaf064ddd9386aaed4f3
      def set_vocab(self):
          # deal with intern-s1
 diff --git a/gguf-py/gguf/constants.py b/gguf-py/gguf/constants.py
-index 347378e612fa754e1235ab1f5b25143de1d440f3..8f101e52f5f9676d917023d78eaefad89796437e 100644
+index 0bb95dbf32f872e8e2772cc49d162c76a6956862..d612da1565c093ad60439f97e86fe1592fcf22e8 100644
 --- a/gguf-py/gguf/constants.py
 +++ b/gguf-py/gguf/constants.py
-@@ -3544,6 +3544,16 @@ MODEL_TENSORS: dict[MODEL_ARCH, list[MODEL_TENSOR]] = {
+@@ -3554,6 +3554,16 @@ MODEL_TENSORS: dict[MODEL_ARCH, list[MODEL_TENSOR]] = {
          MODEL_TENSOR.FFN_GATE_EXP,
          MODEL_TENSOR.FFN_DOWN_EXP,
          MODEL_TENSOR.FFN_UP_EXP,
@@ -149,7 +149,7 @@ index 347378e612fa754e1235ab1f5b25143de1d440f3..8f101e52f5f9676d917023d78eaefad8
  
      MODEL_ARCH.FLINT: [
 diff --git a/src/CMakeLists.txt b/src/CMakeLists.txt
-index 3a5c175308f6b82f8beb2f4a8d036e5fe5f756f7..c36c211cf2f37ceac6599520eb81da15e3e56d76 100644
+index 12327b23993283d11bdb3fc5953c52d7de57f566..cffbb35eaf567358acc0f67db4a8d2f81c39eff5 100644
 --- a/src/CMakeLists.txt
 +++ b/src/CMakeLists.txt
 @@ -262,6 +262,14 @@ if (LLAMA_STAGE_BUILD_TESTS)
@@ -168,7 +168,7 @@ index 3a5c175308f6b82f8beb2f4a8d036e5fe5f756f7..c36c211cf2f37ceac6599520eb81da15
      file(MAKE_DIRECTORY "${MULTIDEPTH_MTP_FIXTURE_DIR}")
      add_test(NAME skippy_generate_multidepth_mtp COMMAND skippy-model-fixture-generator
 diff --git a/src/models/models.h b/src/models/models.h
-index b22dcf3780f36f6805a62af4ede2ffce2e670308..0c5d7a67611ef21daeeb7c4a64b6cc4cb46085c6 100644
+index eaf1f12558aeb2ff6ecb281631bc20df1b9b40b6..abe39ee630c2df8bb833523eff2a65a52dddb26c 100644
 --- a/src/models/models.h
 +++ b/src/models/models.h
 @@ -668,6 +668,11 @@ struct llama_model_rnd1 : public llama_model_base {
@@ -477,10 +477,10 @@ index 53e230477a379a0eef3313c30dd1852c35b52075..d79e15163bf1aa8e9198dbe04fbd365f
 +    ggml_build_forward_expand(gf, cur);
 +}
 diff --git a/tests/test-llama-archs.cpp b/tests/test-llama-archs.cpp
-index 2ad7538be245bbfc43c58f1d689eeb77cb3de992..0e8c34acfc4439f3a0df0793922b7e19297d2188 100644
+index 688d9adf5171a86c77ba924d912f26afd011a6f9..1f182daae4148519ec80809abf53903e6a3edd23 100644
 --- a/tests/test-llama-archs.cpp
 +++ b/tests/test-llama-archs.cpp
-@@ -2405,7 +2405,7 @@ int main(int argc, char ** argv) {
+@@ -2434,7 +2434,7 @@ int main(int argc, char ** argv) {
              if (dense_mtp_depth == 0) throw std::runtime_error("--dense-mtp-depth must be positive");
              auto gguf = get_gguf_ctx(arch,
                      arch == LLM_ARCH_STEP35 || arch == LLM_ARCH_MIMO2 || arch == LLM_ARCH_HY_V3 ||

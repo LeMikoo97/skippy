@@ -1,4 +1,4 @@
-From 9674df70ea5b4cf4264c4b608f42df18e7b39f89 Mon Sep 17 00:00:00 2001
+From e07d7d448fe2937946319357535f21404616ae7a Mon Sep 17 00:00:00 2001
 From: Michael Neale <14976+michaelneale@users.noreply.github.com>
 Date: Thu, 29 Oct 2026 17:27:44 +1100
 Subject: [PATCH] skippy: add clef joint decision reads
@@ -12,8 +12,8 @@ in one micro-batch, as the upstream server does for clef.
  include/skippy/common.h |   4 +-
  src/CMakeLists.txt      |  20 ++
  src/skippy/abi.cpp      |   1 +
- src/skippy/clef.cpp     | 522 ++++++++++++++++++++++++++++++++++++++++
- 6 files changed, 691 insertions(+), 1 deletion(-)
+ src/skippy/clef.cpp     | 544 ++++++++++++++++++++++++++++++++++++++++
+ 6 files changed, 713 insertions(+), 1 deletion(-)
  create mode 100644 include/skippy/clef.h
  create mode 100644 src/skippy/clef.cpp
 
@@ -202,7 +202,7 @@ index d014c10da1e5fe6fd0cbd957a4ee61bbe3c2b884..63a16bd85b67620114d5a76537140610
  enum skippy_status {
      SKIPPY_STATUS_OK                      = 0,
 diff --git a/src/CMakeLists.txt b/src/CMakeLists.txt
-index 41fc936e93d78accb11bc0dc1a9447e3892d2852..4f568de0fac3147fea085e7132fba962463a8a61 100644
+index c345ca30c9adf71cd82695efbb7532cda33d3d22..87bd1468430022babd762080cfb0d532db861195 100644
 --- a/src/CMakeLists.txt
 +++ b/src/CMakeLists.txt
 @@ -103,6 +103,8 @@ add_library(llama
@@ -253,10 +253,10 @@ index ec369088b9395c5105d5356fd7b39a420c221bea..c772a376619df8ac204f51dd61eb59cc
  #endif
 diff --git a/src/skippy/clef.cpp b/src/skippy/clef.cpp
 new file mode 100644
-index 0000000000000000000000000000000000000000..254872758d420cae1910898b17ba051592c72262
+index 0000000000000000000000000000000000000000..72db7c47e5a17d4544981d4ad8e942f4a99aa42a
 --- /dev/null
 +++ b/src/skippy/clef.cpp
-@@ -0,0 +1,522 @@
+@@ -0,0 +1,544 @@
 +#include "skippy/clef.h"
 +
 +#include "skippy/errors.h"
@@ -751,12 +751,31 @@ index 0000000000000000000000000000000000000000..254872758d420cae1910898b17ba0515
 +        }
 +
 +        clef_batch_guard batch_guard(llama_batch_ext_init(model->ctx));
++        // one span per run of tokens with one role, in the order of the prompt; a span of
++        // each option produces one score, read back after the decode
++        std::vector<int32_t> option_spans;
++        int32_t span_id = 0;
++        int32_t span_role = 0;
 +        for (size_t i = 0; i < plan.tokens.size(); i++) {
 +            const int32_t idx = llama_batch_ext_add_token(batch_guard.batch, 0, plan.tokens[i]);
 +            const llama_pos pos = static_cast<llama_pos>(i);
-+            if (idx < 0 || !llama_batch_ext_set_pos(batch_guard.batch, idx, &pos) ||
-+                    !llama_batch_ext_set_output_embd(batch_guard.batch, idx, true) ||
-+                    !llama_batch_ext_set_decision_order(batch_guard.batch, idx, static_cast<llama_decision_order>(plan.orders[i]))) {
++            const int32_t order = plan.orders[i];
++            bool ok = idx >= 0;
++            if (ok && order > 0) {
++                if (order != span_role) {
++                    span_id++;
++                    span_role = order;
++                    ok = llama_batch_ext_set_pool_span_type(batch_guard.batch, span_id, static_cast<llama_pool_span_type>(order));
++                    if (order == SKIPPY_CLEF_ORDER_OPTION) {
++                        option_spans.push_back(span_id);
++                    }
++                }
++                ok = ok && llama_batch_ext_set_pool_span(batch_guard.batch, idx, span_id);
++            } else {
++                span_role = 0;
++            }
++            if (!ok || !llama_batch_ext_set_pos(batch_guard.batch, idx, &pos) ||
++                    !llama_batch_ext_set_output_embd(batch_guard.batch, idx, true)) {
 +                return clef_fail(out_error, SKIPPY_STATUS_RUNTIME_ERROR, "failed to build the clef batch");
 +            }
 +        }
@@ -765,9 +784,12 @@ index 0000000000000000000000000000000000000000..254872758d420cae1910898b17ba0515
 +        }
 +        llama_synchronize(model->ctx);
 +
-+        // the scores are the first rows of the embeddings output
++        if (option_spans.size() != plan.n_options) {
++            return clef_fail(out_error, SKIPPY_STATUS_RUNTIME_ERROR, "clef head could not use the decision order of the prompt");
++        }
++        // the head writes one score for each option span
 +        for (size_t i = 0; i < plan.n_options; i++) {
-+            const float * embd = llama_get_embeddings_ith(model->ctx, static_cast<int32_t>(i));
++            const float * embd = llama_get_embeddings_pool_span(model->ctx, option_spans[i]);
 +            if (embd == nullptr) {
 +                return clef_fail(out_error, SKIPPY_STATUS_RUNTIME_ERROR, "clef head returned no score for option " + std::to_string(i));
 +            }

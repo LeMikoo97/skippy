@@ -1,4 +1,4 @@
-From 2b80360c802553d74f57ca63e5af60a859aad5c4 Mon Sep 17 00:00:00 2001
+From 17176887f2666f61ebfabd0e06f1437cbb78b82e Mon Sep 17 00:00:00 2001
 From: Jared Wyles <jared.wyles@gmail.com>
 Date: Sat, 7 Nov 2026 21:19:15 +1100
 Subject: [PATCH] ggml-metal: read consecutive row-list blocks like dense
@@ -18,40 +18,44 @@ gathered block stages its indices.
 Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
 Claude-Session: https://claude.ai/code/session_01QA3dWey3RBtBgDz1Tery9Y
 ---
- .../ggml-metal/kernels/fa_vec_common.metal    | 33 ++++++++++++++-----
- 1 file changed, 24 insertions(+), 9 deletions(-)
+ .../ggml-metal/kernels/fa_vec_common.metal    | 37 ++++++++++++++-----
+ 1 file changed, 27 insertions(+), 10 deletions(-)
 
 diff --git a/ggml/src/ggml-metal/kernels/fa_vec_common.metal b/ggml/src/ggml-metal/kernels/fa_vec_common.metal
-index cf37e492442b2088b41947c3692954fd94b6de6d..a67106b832d69820bb3ea350f06a61e92c15792a 100644
+index a47d0f92697846814c31e23dba14f1cc4eb5ed50..65992c62db1b137e6f7c6d7ba997d80b00c9618b 100644
 --- a/ggml/src/ggml-metal/kernels/fa_vec_common.metal
 +++ b/ggml/src/ggml-metal/kernels/fa_vec_common.metal
-@@ -237,8 +237,23 @@ kernel void kernel_flash_attn_ext_vec(
+@@ -269,9 +269,26 @@ kernel void kernel_flash_attn_ext_vec(
                  ic = 0;
              }
  
 -            // load the KV row indices for the current block into shared memory
--            if (FC_flash_attn_ext_vec_has_sparse || FC_flash_attn_ext_vec_has_rows) {
+-            // note: with kv_rows the pad buffer holds the gathered rows in column order, so no list is needed
+-            if (FC_flash_attn_ext_vec_has_sparse || (FC_flash_attn_ext_vec_has_rows && !use_pad)) {
 +            // a block whose row list is consecutive reads K/V like the dense path, from its first row;
 +            // only a block with gaps or padding gathers row by row. the lists are strictly ascending
 +            // (llama_kv_cells::get_seq_cells), so a block is consecutive iff its ends are C-1 apart:
-+            // two uniform loads decide it, without staging the indices
++            // two uniform loads decide it, without staging the indices.
++            // with kv_rows the pad buffer holds the gathered rows in column order: a padded
++            // block never stages its list and always takes the gather path
 +            int rows_base = -1;
-+            if (FC_flash_attn_ext_vec_has_rows) {
++            if (FC_flash_attn_ext_vec_has_rows && !use_pad) {
 +                const int first = rows_list[ic];
 +                const int last  = rows_list[ic + C - 1];
 +
 +                rows_base = (first >= 0 && last == first + C - 1) ? first : -1;
 +            }
 +
-+            const bool gather = FC_flash_attn_ext_vec_has_sparse || (FC_flash_attn_ext_vec_has_rows && rows_base < 0);
++            const bool gather = FC_flash_attn_ext_vec_has_sparse ||
++                (FC_flash_attn_ext_vec_has_rows && (use_pad || rows_base < 0));
 +            const int  icr    = rows_base >= 0 ? rows_base : ic;
 +
 +            // load the KV row indices of a gathered block into shared memory
-+            if (gather) {
++            if (FC_flash_attn_ext_vec_has_sparse || (FC_flash_attn_ext_vec_has_rows && !use_pad && rows_base < 0)) {
                  FOR_UNROLL (short ii = 0; ii < C/NW; ++ii) {
                      const short i = ii*NW + tiisg;
  
-@@ -300,8 +315,8 @@ kernel void kernel_flash_attn_ext_vec(
+@@ -333,8 +350,8 @@ kernel void kernel_flash_attn_ext_vec(
              {
                  device      const k4_t * pk4 = nullptr;
  
@@ -62,16 +66,16 @@ index cf37e492442b2088b41947c3692954fd94b6de6d..a67106b832d69820bb3ea350f06a61e9
  
                      pk4 += ty*NS10/4 + tx;
                  }
-@@ -315,7 +330,7 @@ kernel void kernel_flash_attn_ext_vec(
+@@ -348,7 +365,7 @@ kernel void kernel_flash_attn_ext_vec(
  
                  // each simdgroup processes Q queries and NE (NW/NL) cache elements
                  FOR_UNROLL (short cc = 0; cc < C/NE; ++cc) {
 -                    if (FC_flash_attn_ext_vec_has_sparse || FC_flash_attn_ext_vec_has_rows) {
 +                    if (gather) {
                          // the KV rows are gathered from the index list; -1 entries are padding
-                         const int i11 = spidx[NE*cc + ty];
+                         const int i11 = (FC_flash_attn_ext_vec_has_rows && use_pad) ? (ic + NE*cc + ty) : spidx[NE*cc + ty];
                          if (i11 >= 0) {
-@@ -351,7 +366,7 @@ kernel void kernel_flash_attn_ext_vec(
+@@ -384,7 +401,7 @@ kernel void kernel_flash_attn_ext_vec(
                              }
                          }
                      } else {
@@ -80,7 +84,7 @@ index cf37e492442b2088b41947c3692954fd94b6de6d..a67106b832d69820bb3ea350f06a61e9
  
                          k4_t mk;
  
-@@ -458,7 +473,7 @@ kernel void kernel_flash_attn_ext_vec(
+@@ -491,7 +508,7 @@ kernel void kernel_flash_attn_ext_vec(
                      }
                  }
  
@@ -88,8 +92,8 @@ index cf37e492442b2088b41947c3692954fd94b6de6d..a67106b832d69820bb3ea350f06a61e9
 +                if (gather) {
                      FOR_UNROLL (short cc = 0; cc < C/NE; ++cc) {
                          // the KV rows are gathered from the index list; -1 entries are padding
-                         const int i11 = spidx[NE*cc + ty];
-@@ -492,7 +507,7 @@ kernel void kernel_flash_attn_ext_vec(
+                         const int i11 = (FC_flash_attn_ext_vec_has_rows && use_pad) ? (ic + NE*cc + ty) : spidx[NE*cc + ty];
+@@ -525,7 +542,7 @@ kernel void kernel_flash_attn_ext_vec(
                          }
                      }
                  } else if (is_same<vd4_t, v4_t>::value) {
@@ -98,7 +102,7 @@ index cf37e492442b2088b41947c3692954fd94b6de6d..a67106b832d69820bb3ea350f06a61e9
  
                      pv4 += ty*NS20/4 + tx;
  
-@@ -506,7 +521,7 @@ kernel void kernel_flash_attn_ext_vec(
+@@ -539,7 +556,7 @@ kernel void kernel_flash_attn_ext_vec(
                      }
                  } else {
                      FOR_UNROLL (short cc = 0; cc < C/NE; ++cc) {

@@ -1,4 +1,4 @@
-From ca08167b5e6a52e9deec0f9dddcec08c67ebf12c Mon Sep 17 00:00:00 2001
+From a6e4b5fbbc7c29bf84c47b27ef8881ae1f1b9be5 Mon Sep 17 00:00:00 2001
 From: Jared Wyles <jared.wyles@gmail.com>
 Date: Tue, 10 Nov 2026 21:00:00 +1100
 Subject: [PATCH] skippy: restore resident prefixes as shared cells plus
@@ -218,10 +218,10 @@ index bb9de46afbefd642f11c7bf4e3d9ed3d4b87e29b..2e85dbfe12ae83a942324304529a6c3c
                  COMMAND skippy-sampling-history
                      "${SKIPPY_MODEL_FIXTURE_DIR}/${family}-dense.gguf" ${mode} ${state})
 diff --git a/src/llama-context.cpp b/src/llama-context.cpp
-index 2bdbaed596961785e4915919ff33d969ec3a0b98..9b1c1a4df93182f4634e7c798f3ddc4fcd883c29 100644
+index 8c9812e2a801d7997798523b24815b02ad6a6a32..560d1958e4fca9f48b4b2bce6e18b7b0b7a562cc 100644
 --- a/src/llama-context.cpp
 +++ b/src/llama-context.cpp
-@@ -3777,6 +3777,10 @@ private:
+@@ -3847,6 +3847,10 @@ private:
      std::vector<write_info> winfos;
  };
  
@@ -254,7 +254,7 @@ index 0aca7331074d4a4a6d8ed99dc8901b02790d77a0..72aa587182dc81ec24718fae3e4a0e14
 +// which completes the deferred tensor reads before returning.
 +std::unique_ptr<llama_io_write_i> llama_io_write_host_create(uint8_t * dst, size_t size);
 diff --git a/src/skippy/model_loading.cpp b/src/skippy/model_loading.cpp
-index db5a69e38f4f32163ce796436501cfed76db1065..5bfd47c93c06128b7a0a4f00f81e2abf1931ca6e 100644
+index 0f0a6896200578ad9ece984a84e6a5c000fa45ae..813abd92e5ab74105caa895d94f1fd5e1692cd3d 100644
 --- a/src/skippy/model_loading.cpp
 +++ b/src/skippy/model_loading.cpp
 @@ -692,7 +692,8 @@ enum skippy_status skippy_finish_model_open(
@@ -267,7 +267,7 @@ index db5a69e38f4f32163ce796436501cfed76db1065..5bfd47c93c06128b7a0a4f00f81e2abf
      if (config != nullptr) {
          params.kv_unified = skippy_resolve_tristate(config->kv_unified, params.kv_unified);
          params.offload_kqv = skippy_resolve_tristate(config->kv_offload, params.offload_kqv);
-@@ -878,7 +879,6 @@ enum skippy_status skippy_finish_model_open(
+@@ -887,7 +888,6 @@ enum skippy_status skippy_finish_model_open(
  
  
      stage_model->lane_in_use.assign(stage_model->lane_count, false);
@@ -275,7 +275,7 @@ index db5a69e38f4f32163ce796436501cfed76db1065..5bfd47c93c06128b7a0a4f00f81e2abf
  
      const uint64_t native_model_id = reinterpret_cast<uint64_t>(stage_model);
      if (event_scope != nullptr) {
-@@ -1173,7 +1173,7 @@ enum skippy_status skippy_model_attach_mtp_draft_model(
+@@ -1182,7 +1182,7 @@ enum skippy_status skippy_model_attach_mtp_draft_model(
      ctx_params.n_threads = config != nullptr && config->n_threads > 0 ? config->n_threads : skippy_default_thread_count();
      ctx_params.n_threads_batch = config != nullptr && config->n_threads_batch > 0 ? config->n_threads_batch : ctx_params.n_threads;
      ctx_params.n_seq_max = target_model->lane_count;

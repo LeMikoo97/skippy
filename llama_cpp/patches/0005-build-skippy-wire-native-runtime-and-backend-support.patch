@@ -1,4 +1,4 @@
-From ece37662ff992bdbb02f6796399445ec875619db Mon Sep 17 00:00:00 2001
+From ccc5a1adabbc3468a0d61c317945d26eec57d951 Mon Sep 17 00:00:00 2001
 From: James Dumay <james@generalinference.xyz>
 Date: Tue, 13 Oct 2026 22:06:42 +1100
 Subject: [PATCH] build(skippy): wire native runtime and backend support
@@ -42,7 +42,7 @@ Subject: [PATCH] build(skippy): wire native runtime and backend support
  create mode 100644 ggml/src/ggml-metal/kernels/cachegen.metal
 
 diff --git a/CMakeLists.txt b/CMakeLists.txt
-index 93543defd9fd8498ae2b660c8d1b6c7077b1a6b8..190e3f31f4873b55d968704904e7e0f9ed373e66 100644
+index c461e14230d1aef5f8e88bf8c56d5306cd2d7ebc..3af474a80bbd6f5dcb3adb2247076114925e2f1e 100644
 --- a/CMakeLists.txt
 +++ b/CMakeLists.txt
 @@ -2,6 +2,18 @@ cmake_minimum_required(VERSION 3.14...3.28) # for add_link_options and implicit
@@ -368,7 +368,7 @@ index 62ae5b8fe20e61d8c47f03842f3fc860d0d96506..a99c4e03781dfd6a935ef7bb9726adc8
      common_peg_parser permute(const std::string & rule_prefix, const std::vector<common_peg_parser> & parsers);
  
 diff --git a/common/chat.cpp b/common/chat.cpp
-index 9e810d6d098b3990a21b8e9aa6e3a8122b65720c..c144697de6ee5b3485c7a60066bbbbec8bbd9e39 100644
+index a315a5260e18210839c6bfd1ed65d61acf964e49..637f73bc6c8da31c1203104fe50bfe4a49232425 100644
 --- a/common/chat.cpp
 +++ b/common/chat.cpp
 @@ -204,6 +204,11 @@ json common_chat_msg::to_json_oaicompat(bool concat_typed_text) const {
@@ -438,7 +438,7 @@ index 9e810d6d098b3990a21b8e9aa6e3a8122b65720c..c144697de6ee5b3485c7a60066bbbbec
  void common_chat_templates_free(struct common_chat_templates * tmpls) {
      delete tmpls;
  }
-@@ -1011,6 +1031,10 @@ common_chat_templates_ptr common_chat_templates_init(const struct llama_model *
+@@ -1023,6 +1043,10 @@ common_chat_templates_ptr common_chat_templates_init(const struct llama_model *
      } else {
          default_template_src = chat_template_override;
      }
@@ -450,7 +450,7 @@ index 9e810d6d098b3990a21b8e9aa6e3a8122b65720c..c144697de6ee5b3485c7a60066bbbbec
          if (!template_tool_use_src.empty()) {
              default_template_src = template_tool_use_src;
 diff --git a/common/chat.h b/common/chat.h
-index f80ef4ed203b981e109c17473882a12dc1e836ef..c799a04ee0990f452c46923413b5933d89d69011 100644
+index e4e4aaf546316960143680d29cb8c2cb17540e1f..b5c3db0832eda56c6e7ee0f49560863201761a76 100644
 --- a/common/chat.h
 +++ b/common/chat.h
 @@ -98,6 +98,9 @@ struct common_chat_msg {
@@ -1838,10 +1838,10 @@ index 39c1fbb489820bbd87256e3213a08c799d954973..bc4790fb876b8d391164fcadaac7f478
          foreach (TYPE_K IN LISTS FA_TYPES)
              if ("${TYPE_K}-${TYPE_V}" IN_LIST FA_COMBINATIONS)
 diff --git a/ggml/include/ggml-backend.h b/ggml/include/ggml-backend.h
-index 58e771d42180ef92eaa79018d635a33add61ea44..60096c0df2d86f735355acb9744d3c1e4115c711 100644
+index 4f63999009b9f56034515d89f75ef0c4f3207f0c..d8c0b334796c71f660a6af8888ad321a8d021a92 100644
 --- a/ggml/include/ggml-backend.h
 +++ b/ggml/include/ggml-backend.h
-@@ -243,6 +243,33 @@ extern "C" {
+@@ -245,6 +245,33 @@ extern "C" {
      };
      typedef struct ggml_backend_feature * (*ggml_backend_get_features_t)(ggml_backend_reg_t reg);
  
@@ -1876,10 +1876,10 @@ index 58e771d42180ef92eaa79018d635a33add61ea44..60096c0df2d86f735355acb9744d3c1e
      // Backend registry
      //
 diff --git a/ggml/src/ggml-backend.cpp b/ggml/src/ggml-backend.cpp
-index 9a12391bb6e36aa6e45939e4e7a82c6da8198f35..c8c05e442267e3b40d5afedefee364911fb82486 100644
+index 815e64574fae5063c1f129d67ae25a6899008be2..d079d7b1f49f7e916fef3ab9640bc969c7fa866c 100644
 --- a/ggml/src/ggml-backend.cpp
 +++ b/ggml/src/ggml-backend.cpp
-@@ -1500,14 +1500,30 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
+@@ -1536,14 +1536,30 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
      sched->n_graph_inputs = 0;
      sched->is_reset = false;
  
@@ -1912,7 +1912,7 @@ index 9a12391bb6e36aa6e45939e4e7a82c6da8198f35..c8c05e442267e3b40d5afedefee36491
      sched->ctx = ggml_init(params);
      if (sched->ctx == NULL) {
          GGML_ABORT("%s: failed to initialize context\n", __func__);
-@@ -2417,8 +2433,9 @@ ggml_backend_sched_t ggml_backend_sched_new(
+@@ -2485,8 +2501,9 @@ ggml_backend_sched_t ggml_backend_sched_new(
      sched->graph_size      = 0;
      sched->prev_graph_size = 0;
  
@@ -2187,7 +2187,7 @@ index 0000000000000000000000000000000000000000..7118c9aa9617988b26a0f14d57dda685
 +
 +#endif // !defined(GGML_USE_MUSA)
 diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
-index 8bae601333115f689e18b25bbae0c0f9fc8574d0..4700191f7754f1975494130141c7244ac2b2dda2 100644
+index eeb6d076f7d92dda6aa60681a3d28c1bb372ea22..b7b036c38b93e057841f059560b453ae3c658040 100644
 --- a/ggml/src/ggml-cuda/ggml-cuda.cu
 +++ b/ggml/src/ggml-cuda/ggml-cuda.cu
 @@ -12,6 +12,7 @@
@@ -2198,7 +2198,7 @@ index 8bae601333115f689e18b25bbae0c0f9fc8574d0..4700191f7754f1975494130141c7244a
  #include "ggml-cuda/clamp.cuh"
  #include "ggml-cuda/col2im-1d.cuh"
  #include "ggml-cuda/concat.cuh"
-@@ -88,6 +89,7 @@
+@@ -89,6 +90,7 @@
  #include <map>
  #include <memory>
  #include <mutex>
@@ -2206,7 +2206,7 @@ index 8bae601333115f689e18b25bbae0c0f9fc8574d0..4700191f7754f1975494130141c7244a
  #include <cstdarg>
  #include <cstdio>
  #include <cstdlib>
-@@ -4418,7 +4420,12 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
+@@ -4457,7 +4459,12 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
                  return false;
              }
          case GGML_OP_DUP:
@@ -2218,9 +2218,9 @@ index 8bae601333115f689e18b25bbae0c0f9fc8574d0..4700191f7754f1975494130141c7244a
 +                return src0_type != GGML_TYPE_I32 && src0_type != GGML_TYPE_I16;
 +            } break;
          case GGML_OP_ARGMAX:
+             return op->src[0]->type == GGML_TYPE_F32;
          case GGML_OP_COUNT_EQUAL:
-             return true;
-@@ -4788,7 +4795,12 @@ static ggml_backend_feature * ggml_backend_cuda_get_features(ggml_backend_reg_t
+@@ -4854,7 +4861,12 @@ static ggml_backend_feature * ggml_backend_cuda_get_features(ggml_backend_reg_t
      #endif
  
      #ifdef GGML_CUDA_FA_QUANTS
@@ -2234,7 +2234,7 @@ index 8bae601333115f689e18b25bbae0c0f9fc8574d0..4700191f7754f1975494130141c7244a
      #endif
  
      {
-@@ -4823,6 +4835,329 @@ static ggml_backend_feature * ggml_backend_cuda_get_features(ggml_backend_reg_t
+@@ -4889,6 +4901,329 @@ static ggml_backend_feature * ggml_backend_cuda_get_features(ggml_backend_reg_t
      GGML_UNUSED(reg);
  }
  
@@ -2564,7 +2564,7 @@ index 8bae601333115f689e18b25bbae0c0f9fc8574d0..4700191f7754f1975494130141c7244a
  static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, const char * name) {
      GGML_UNUSED(reg);
      if (strcmp(name, "ggml_backend_comm_init") == 0) {
-@@ -4848,6 +5183,11 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
+@@ -4914,6 +5249,11 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
      if (strcmp(name, "ggml_backend_get_features") == 0) {
          return (void *)ggml_backend_cuda_get_features;
      }
@@ -2577,13 +2577,13 @@ index 8bae601333115f689e18b25bbae0c0f9fc8574d0..4700191f7754f1975494130141c7244a
  }
  
 diff --git a/ggml/src/ggml-cuda/vendors/hip.h b/ggml/src/ggml-cuda/vendors/hip.h
-index a97233c1e658609d1e5090caf7a01f8f1c4137e5..1ccfe1669da4ee6f9da72cb02a2cce20c34eb1b0 100644
+index da36b4bc7f9c8cb139195c4391c55a7c5f9d2b78..2a51307740248567137d94de156bc8b054a081e0 100644
 --- a/ggml/src/ggml-cuda/vendors/hip.h
 +++ b/ggml/src/ggml-cuda/vendors/hip.h
 @@ -32,6 +32,12 @@ typedef uint64_t ggml_cuda_thread_mask_t;
  #define CU_MEM_LOCATION_TYPE_DEVICE hipMemLocationTypeDevice
  #define CU_MEM_ACCESS_FLAGS_PROT_READWRITE hipMemAccessFlagsProtReadWrite
- #define CU_CHECK(fn) {hipError_t err = fn; if(err != hipSuccess) { GGML_ABORT("HipVMM Failure: %s\n", hipGetErrorString(err)); }}
+ #define CU_CHECK(fn) do { hipError_t err_ = (fn); if (err_ != hipSuccess) { GGML_ABORT("HipVMM Failure: %s\n", hipGetErrorString(err_)); } } while (0)
 +#define __shfl_sync(mask, var, laneMask, width) __shfl(var, laneMask, width)
 +#define __shfl_down_sync(mask, var, delta, width) __shfl_down(var, delta, width)
 +#define __shfl_up_sync(mask, var, laneMask, width) __shfl_up(var, laneMask, width)
@@ -2594,7 +2594,7 @@ index a97233c1e658609d1e5090caf7a01f8f1c4137e5..1ccfe1669da4ee6f9da72cb02a2cce20
  #define cublasCreate hipblasCreate
  #define cublasDestroy hipblasDestroy
 diff --git a/ggml/src/ggml-metal/CMakeLists.txt b/ggml/src/ggml-metal/CMakeLists.txt
-index 0ecc07c45fff692ea42cfb8acc7b24ca119cf0c3..14168ffec1516f46f2f0f4cfd2585643bc3fc159 100644
+index 587ff569c6a3519df6360a900ecb59a710e6355b..909277fa1971a859dba7b3109f692bda38091297 100644
 --- a/ggml/src/ggml-metal/CMakeLists.txt
 +++ b/ggml/src/ggml-metal/CMakeLists.txt
 @@ -37,6 +37,7 @@ set(METALLIB_KERNELS_FA_SHARED
@@ -2603,10 +2603,10 @@ index 0ecc07c45fff692ea42cfb8acc7b24ca119cf0c3..14168ffec1516f46f2f0f4cfd2585643
  set(METALLIB_KERNEL_SOURCES
 +    kernels/cachegen.metal
      kernels/fa_aux.metal
+     kernels/fa_f8_e4m3.metal
      kernels/fa_f16.metal
-     kernels/fa_f32.metal
 diff --git a/ggml/src/ggml-metal/ggml-metal-device.h b/ggml/src/ggml-metal/ggml-metal-device.h
-index c370ce9a798cd8097ec0f79650ba22ba6b16f187..009b4ce2ef4dc9757a061d0e7784a2395c4a0a43 100644
+index 32ac36ee13044ba68fb628c6c87c219e3b6d1daa..48bfeca50a9eab094c9441983e9c5a79c895fa7c 100644
 --- a/ggml/src/ggml-metal/ggml-metal-device.h
 +++ b/ggml/src/ggml-metal/ggml-metal-device.h
 @@ -1,6 +1,7 @@
@@ -2617,7 +2617,7 @@ index c370ce9a798cd8097ec0f79650ba22ba6b16f187..009b4ce2ef4dc9757a061d0e7784a239
  
  #ifdef __cplusplus
  extern "C" {
-@@ -382,6 +383,12 @@ void   ggml_metal_buffer_clear        (ggml_metal_buffer_t buf, uint8_t value);
+@@ -385,6 +386,12 @@ void   ggml_metal_buffer_clear        (ggml_metal_buffer_t buf, uint8_t value);
  //
  struct ggml_metal_buffer_id ggml_metal_buffer_get_id(ggml_metal_buffer_t buf, const struct ggml_tensor * t);
  
@@ -2631,7 +2631,7 @@ index c370ce9a798cd8097ec0f79650ba22ba6b16f187..009b4ce2ef4dc9757a061d0e7784a239
  }
  #endif
 diff --git a/ggml/src/ggml-metal/ggml-metal-device.m b/ggml/src/ggml-metal/ggml-metal-device.m
-index f7f05b6bbcbf3e621c411ed3f75e7a8563a69466..b03b925c650ca5ab45c9f6b49280a5e8742a8fcf 100644
+index 2d7ae55b7da919588e9bd208526f97505d007ce9..4588369719be566cc178f9250c79c45d03b9f22e 100644
 --- a/ggml/src/ggml-metal/ggml-metal-device.m
 +++ b/ggml/src/ggml-metal/ggml-metal-device.m
 @@ -11,6 +11,8 @@
@@ -2643,15 +2643,15 @@ index f7f05b6bbcbf3e621c411ed3f75e7a8563a69466..b03b925c650ca5ab45c9f6b49280a5e8
  
  #ifndef TARGET_OS_VISION
  #define TARGET_OS_VISION 0
-@@ -110,6 +112,7 @@ int ggml_metal_pipeline_max_theads_per_threadgroup(struct ggml_metal_pipeline_wi
+@@ -113,6 +115,7 @@ int ggml_metal_pipeline_max_theads_per_threadgroup(struct ggml_metal_pipeline_wi
  //   X(suffix, name): name is both the kernels/<name>.metal basename and the
  //   ggml_metallib_<name>_{start,end} embed-symbol stem.
  #define GGML_METAL_LIBS \
 +    X(CACHEGEN,        cachegen)       \
      X(FA_AUX,          fa_aux)         \
+     X(FA_F8_E4M3,      fa_f8_e4m3)     \
      X(FA_F16,          fa_f16)         \
-     X(FA_F32,          fa_f32)         \
-@@ -181,6 +184,11 @@ struct ggml_metal_library {
+@@ -186,6 +189,11 @@ struct ggml_metal_library {
      ggml_metal_device_t dev;
      ggml_metal_pipelines_t pipelines; // cache of compiled pipelines
  
@@ -2663,7 +2663,7 @@ index f7f05b6bbcbf3e621c411ed3f75e7a8563a69466..b03b925c650ca5ab45c9f6b49280a5e8
      NSLock * lock;
  };
  
-@@ -210,6 +218,117 @@ static void ggml_metal_compile_options_set_lang(MTLCompileOptions * options, boo
+@@ -215,6 +223,117 @@ static void ggml_metal_compile_options_set_lang(MTLCompileOptions * options, boo
      options.languageVersion = (MTLLanguageVersion) MTLLanguageVersion4_0_GGML;
  }
  
@@ -2781,7 +2781,7 @@ index f7f05b6bbcbf3e621c411ed3f75e7a8563a69466..b03b925c650ca5ab45c9f6b49280a5e8
  // Parse a `#include "name"` line. Returns the quoted name in *include_name on
  // success. Whitespace-tolerant; ignores `#include <...>` (system headers).
  static bool ggml_metal_library_parse_quoted_include(NSString * line, NSString ** include_name) {
-@@ -320,12 +439,14 @@ static bool ggml_metal_library_compile_all(
+@@ -325,12 +444,14 @@ static bool ggml_metal_library_compile_all(
          id<MTLDevice> device,
          NSDictionary * prep,
          NSString * (^source_for_kind)(int kind, NSError ** err),
@@ -2797,7 +2797,7 @@ index f7f05b6bbcbf3e621c411ed3f75e7a8563a69466..b03b925c650ca5ab45c9f6b49280a5e8
  
      dispatch_group_t group = dispatch_group_create();
      dispatch_queue_t queue = dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0);
-@@ -344,6 +465,11 @@ static bool ggml_metal_library_compile_all(
+@@ -349,6 +470,11 @@ static bool ggml_metal_library_compile_all(
                  return;
              }
  
@@ -2809,7 +2809,7 @@ index f7f05b6bbcbf3e621c411ed3f75e7a8563a69466..b03b925c650ca5ab45c9f6b49280a5e8
              id<MTLLibrary> lib = nil;
  
              @autoreleasepool {
-@@ -378,6 +504,18 @@ static bool ggml_metal_library_compile_all(
+@@ -383,6 +509,18 @@ static bool ggml_metal_library_compile_all(
  
      const bool ok = !atomic_load(&any_failure);
  
@@ -2828,7 +2828,7 @@ index f7f05b6bbcbf3e621c411ed3f75e7a8563a69466..b03b925c650ca5ab45c9f6b49280a5e8
      if (ok) {
          const int64_t t_total = ggml_time_us() - t_start;
          int64_t t_max = 0;
-@@ -485,19 +623,23 @@ ggml_metal_library_t ggml_metal_library_init(ggml_metal_device_t dev) {
+@@ -490,19 +628,23 @@ ggml_metal_library_t ggml_metal_library_init(ggml_metal_device_t dev) {
  #undef X
      };
  
@@ -2853,7 +2853,7 @@ index f7f05b6bbcbf3e621c411ed3f75e7a8563a69466..b03b925c650ca5ab45c9f6b49280a5e8
      return res;
  #else
  #ifdef SWIFT_PACKAGE
-@@ -524,6 +666,9 @@ ggml_metal_library_t ggml_metal_library_init(ggml_metal_device_t dev) {
+@@ -529,6 +671,9 @@ ggml_metal_library_t ggml_metal_library_init(ggml_metal_device_t dev) {
              return NULL;
          }
  
@@ -2863,7 +2863,7 @@ index f7f05b6bbcbf3e621c411ed3f75e7a8563a69466..b03b925c650ca5ab45c9f6b49280a5e8
          // the tensor API kernels are built into a separate metallib
          if (ggml_metal_device_get_props(dev)->has_tensor) {
              NSString * path_mm = ggml_metal_find_metallib(bundle, @"ggml-tensor");
-@@ -539,6 +684,10 @@ ggml_metal_library_t ggml_metal_library_init(ggml_metal_device_t dev) {
+@@ -544,6 +689,10 @@ ggml_metal_library_t ggml_metal_library_init(ggml_metal_device_t dev) {
              if (lib_mm) {
                  GGML_LOG_INFO("%s: loaded '%s'\n", __func__, [path_mm UTF8String]);
  
@@ -2874,7 +2874,7 @@ index f7f05b6bbcbf3e621c411ed3f75e7a8563a69466..b03b925c650ca5ab45c9f6b49280a5e8
                  res->objs[GGML_METAL_LIB_MUL_MM] = [lib_mm retain];
                  res->override_fns                = [[NSSet setWithArray:[lib_mm functionNames]] retain];
              } else {
-@@ -549,6 +698,11 @@ ggml_metal_library_t ggml_metal_library_init(ggml_metal_device_t dev) {
+@@ -554,6 +703,11 @@ ggml_metal_library_t ggml_metal_library_init(ggml_metal_device_t dev) {
          }
  
          GGML_LOG_INFO("%s: loaded in %.3f sec\n", __func__, (ggml_time_us() - t_start) / 1e6);
@@ -2886,7 +2886,7 @@ index f7f05b6bbcbf3e621c411ed3f75e7a8563a69466..b03b925c650ca5ab45c9f6b49280a5e8
          return res;
      }
  
-@@ -583,10 +737,11 @@ ggml_metal_library_t ggml_metal_library_init(ggml_metal_device_t dev) {
+@@ -588,10 +742,11 @@ ggml_metal_library_t ggml_metal_library_init(ggml_metal_device_t dev) {
          path_per_kind[kind] = [path_source retain];
      }
  
@@ -2899,7 +2899,7 @@ index f7f05b6bbcbf3e621c411ed3f75e7a8563a69466..b03b925c650ca5ab45c9f6b49280a5e8
  
      for (int kind = 0; kind < GGML_METAL_LIB_COUNT; ++kind) {
          [path_per_kind[kind] release];
-@@ -598,6 +753,8 @@ ggml_metal_library_t ggml_metal_library_init(ggml_metal_device_t dev) {
+@@ -603,6 +758,8 @@ ggml_metal_library_t ggml_metal_library_init(ggml_metal_device_t dev) {
          return NULL;
      }
  
@@ -2908,7 +2908,7 @@ index f7f05b6bbcbf3e621c411ed3f75e7a8563a69466..b03b925c650ca5ab45c9f6b49280a5e8
      return res;
  #endif
  }
-@@ -692,6 +849,14 @@ void ggml_metal_library_free(ggml_metal_library_t lib) {
+@@ -697,6 +854,14 @@ void ggml_metal_library_free(ggml_metal_library_t lib) {
  
      ggml_metal_pipelines_free(lib->pipelines);
  
@@ -2923,7 +2923,7 @@ index f7f05b6bbcbf3e621c411ed3f75e7a8563a69466..b03b925c650ca5ab45c9f6b49280a5e8
      [lib->lock release];
  
      free(lib);
-@@ -785,7 +950,32 @@ struct ggml_metal_pipeline_with_params ggml_metal_library_compile_pipeline(ggml_
+@@ -790,7 +955,32 @@ struct ggml_metal_pipeline_with_params ggml_metal_library_compile_pipeline(ggml_
          }
  
          id<MTLDevice> device = ggml_metal_device_get_obj(lib->dev);
@@ -2957,7 +2957,7 @@ index f7f05b6bbcbf3e621c411ed3f75e7a8563a69466..b03b925c650ca5ab45c9f6b49280a5e8
  
          [mtl_function release];
  
-@@ -1816,6 +2006,31 @@ bool ggml_metal_device_supports_op(ggml_metal_device_t dev, const struct ggml_te
+@@ -1928,6 +2118,31 @@ bool ggml_metal_device_supports_op(ggml_metal_device_t dev, const struct ggml_te
              if (op->src[1]->type != op->src[2]->type) {
                  return false;
              }
@@ -2989,7 +2989,7 @@ index f7f05b6bbcbf3e621c411ed3f75e7a8563a69466..b03b925c650ca5ab45c9f6b49280a5e8
              switch (op->src[1]->type) {
                  case GGML_TYPE_F32:
                  case GGML_TYPE_F16:
-@@ -2791,3 +3006,262 @@ struct ggml_metal_buffer_id ggml_metal_buffer_get_id(ggml_metal_buffer_t buf, co
+@@ -2864,3 +3079,262 @@ struct ggml_metal_buffer_id ggml_metal_buffer_get_id(ggml_metal_buffer_t buf, co
  
      return res;
  }
@@ -4174,10 +4174,10 @@ index 426c487411eeead95e75076f936ab4c1e2518e2a..2bc7d6f6e49c99171722661daf308d43
 +    target_link_libraries(llama PRIVATE ${SKIPPY_ACCELERATE_FRAMEWORK})
 +endif()
 diff --git a/tools/mtmd/mtmd-audio.h b/tools/mtmd/mtmd-audio.h
-index 269e78cc40f5b43086973aa0dad3b7e561afe208..7ca00190cf7a7e39b8f0660ad48a997035d8a2a8 100644
+index a4c62469ba8f5e591da55b012bb2fddd4f704775..2ed3c6bf4092f4145d31b977d71401e1b0e6d01f 100644
 --- a/tools/mtmd/mtmd-audio.h
 +++ b/tools/mtmd/mtmd-audio.h
-@@ -75,6 +75,7 @@ struct mtmd_audio_mel_config {
+@@ -79,6 +79,7 @@ struct mtmd_audio_mel_config {
      float   mel_floor        = 5.960464477539063e-08f;
      bool    mel_floor_add    = false;  // log(x + floor) instead of log(max(x, floor))
      bool    std_eps_after_sqrt = false;  // std + eps instead of sqrt(var + eps)
@@ -4319,17 +4319,17 @@ index c20cb0a20bbd3ca672517a4d03cb2d4160e372dc..6f8c7475fa41a9a2ca5912b95405dd0e
  struct mtmd_helper_embd_batch {
      int32_t n_tokens;
 diff --git a/tools/mtmd/mtmd-subcontext.cpp b/tools/mtmd/mtmd-subcontext.cpp
-index 640950c5c8324987a1fcbb157477887af66e9845..4ea2217d04bb1d4d5de91cc05b81ac70c94e5b0a 100644
+index 42e6265fd5cf54134bf125f156ce65a37801e8ee..b78ea945d9abb3a3b7ffebf25274ef3e14d81c55 100644
 --- a/tools/mtmd/mtmd-subcontext.cpp
 +++ b/tools/mtmd/mtmd-subcontext.cpp
-@@ -323,6 +323,10 @@ bool mtmd_audio_log_mel(const mtmd_audio_mel_config & config, const float * samp
-         cur = ggml_add(ctx0,
-                 ggml_view_2d(ctx0, cur, n_fft_bins, n_cur, cur->nb[1], 0),
-                 ggml_view_2d(ctx0, cur, n_fft_bins, n_cur, cur->nb[1], n_fft_bins * ggml_element_size(cur)));
-+        if (config.power_floor > 0.0f) {
-+            // clamp |X|^2 before sqrt so near-silent FFT bins keep the reference mel features
-+            cur = ggml_clamp(ctx0, cur, config.power_floor, FLT_MAX);
-+        }
-         if (config.use_magnitude) {
-             cur = ggml_sqrt(ctx0, cur);
-         }
+@@ -640,6 +640,10 @@ static mtmd_log_mel_graph mtmd_log_mel_build(const mtmd_audio_mel_config & confi
+     cur = ggml_add(ctx0,
+             ggml_view_2d(ctx0, cur, n_fft_bins, n_frames, cur->nb[1], 0),
+             ggml_view_2d(ctx0, cur, n_fft_bins, n_frames, cur->nb[1], n_fft_bins * ggml_element_size(cur)));
++    if (config.power_floor > 0.0f) {
++        // clamp |X|^2 before sqrt so near-silent FFT bins keep the reference mel features
++        cur = ggml_clamp(ctx0, cur, config.power_floor, FLT_MAX);
++    }
+     if (config.use_magnitude) {
+         cur = ggml_sqrt(ctx0, cur);
+     }

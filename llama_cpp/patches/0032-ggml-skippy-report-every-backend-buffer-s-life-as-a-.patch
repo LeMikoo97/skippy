@@ -1,4 +1,4 @@
-From 67c6ff50d5b6a241090fa3d1901e90c50fb5af71 Mon Sep 17 00:00:00 2001
+From 6d93bf51d42a6686c849abb9637d3539cf69060c Mon Sep 17 00:00:00 2001
 From: Jared Wyles <jared.wyles@gmail.com>
 Date: Sun, 8 Nov 2026 19:48:49 +1100
 Subject: [PATCH] ggml, skippy: report every backend buffer's life as a trace
@@ -19,10 +19,10 @@ Claude-Session: https://claude.ai/code/session_01QA3dWey3RBtBgDz1Tery9Y
  3 files changed, 132 insertions(+)
 
 diff --git a/ggml/include/ggml-backend.h b/ggml/include/ggml-backend.h
-index c73210ab5baa4c10e76e8e6ea330c83dd47cf6d5..83ad19bea934f83f6d9e2921475925986ae35b77 100644
+index fb48c224cfd8e9f0a2649f8b6b50a06cf18b117b..5f02b513d891178cebd61137b6a21d12c378845c 100644
 --- a/ggml/include/ggml-backend.h
 +++ b/ggml/include/ggml-backend.h
-@@ -375,6 +375,35 @@ extern "C" {
+@@ -377,6 +377,35 @@ extern "C" {
              ggml_backend_trace_span_callback_t callback,
              void * user_data);
  
@@ -59,7 +59,7 @@ index c73210ab5baa4c10e76e8e6ea330c83dd47cf6d5..83ad19bea934f83f6d9e292147592598
      // Backend registry
      //
 diff --git a/ggml/src/ggml-backend.cpp b/ggml/src/ggml-backend.cpp
-index c8c05e442267e3b40d5afedefee364911fb82486..7b4d3a6d0da3fdc5435a8c9a52969256aa216dd0 100644
+index d079d7b1f49f7e916fef3ab9640bc969c7fa866c..c01498fdf5014891cf87f119c24aaf57e412576d 100644
 --- a/ggml/src/ggml-backend.cpp
 +++ b/ggml/src/ggml-backend.cpp
 @@ -20,6 +20,7 @@

@@ -1,4 +1,4 @@
-From fcd36b2ebf046a137f3ea3c3e34ccbab7b1226b8 Mon Sep 17 00:00:00 2001
+From 3dbb1d7ed8aa8d3ef884d75e89d6d0f276bccd15 Mon Sep 17 00:00:00 2001
 From: Skippy contributors <ci@skippy.local>
 Date: Mon, 30 Nov 2026 22:17:11 +1100
 Subject: [PATCH] ggml: ssm_conv_update, a conv step that also returns the next
@@ -43,12 +43,12 @@ that cpy.
  create mode 100644 tests/test-skippy-ssm-conv-update.cpp
 
 diff --git a/ggml/include/ggml-rpc.h b/ggml/include/ggml-rpc.h
-index 5f1444563fc478f32c9112353409aa2cd94cd3fe..161f4c616bdc23bbbad2f2f3e48baad7edaf3afb 100644
+index cc4be722cf96baa09a7a7c81cb591bd9284359af..674a938515524a89c4a5afc355dde846f88b3e22 100644
 --- a/ggml/include/ggml-rpc.h
 +++ b/ggml/include/ggml-rpc.h
 @@ -8,10 +8,10 @@ extern "C" {
  
- #define RPC_PROTO_MAJOR_VERSION    10
+ #define RPC_PROTO_MAJOR_VERSION    11
  #define RPC_PROTO_MINOR_VERSION    0
 -#define RPC_PROTO_PATCH_VERSION    3
 +#define RPC_PROTO_PATCH_VERSION    4
@@ -60,7 +60,7 @@ index 5f1444563fc478f32c9112353409aa2cd94cd3fe..161f4c616bdc23bbbad2f2f3e48baad7
  
  #define GGML_RPC_MAX_SERVERS       16
 diff --git a/ggml/include/ggml.h b/ggml/include/ggml.h
-index b2f97c885a9f9c003ead05a673de160cff77b9c3..de9da1a1f7fb81db501baf9756453f3b11194125 100644
+index a5c3872acc9dfc535ab68c3811546d57a7c87fa0..cae46857a2b662c1696ef6be80591bb5ccd5f4a3 100644
 --- a/ggml/include/ggml.h
 +++ b/ggml/include/ggml.h
 @@ -400,6 +400,7 @@ extern "C" {
@@ -71,7 +71,7 @@ index b2f97c885a9f9c003ead05a673de160cff77b9c3..de9da1a1f7fb81db501baf9756453f3b
          GGML_OP_SSM_SCAN,
          GGML_OP_WIN_PART,
          GGML_OP_WIN_UNPART,
-@@ -2337,6 +2338,19 @@ extern "C" {
+@@ -2354,6 +2355,19 @@ extern "C" {
              struct ggml_tensor  * sx,
              struct ggml_tensor  * c);
  
@@ -92,10 +92,10 @@ index b2f97c885a9f9c003ead05a673de160cff77b9c3..de9da1a1f7fb81db501baf9756453f3b
              struct ggml_context * ctx,
              struct ggml_tensor  * s,
 diff --git a/ggml/src/ggml-backend-meta.cpp b/ggml/src/ggml-backend-meta.cpp
-index 1218e44c4e8ca542a32fe6f465ceca5e6f6da582..650d79221034f3f7d0c2fee1441a6d9c65ada891 100644
+index 28ac473ac34e7b6819bc5de4d80fc075b1aca181..3812e01cf946baf548da6940d15c2e2b3ff2a5d0 100644
 --- a/ggml/src/ggml-backend-meta.cpp
 +++ b/ggml/src/ggml-backend-meta.cpp
-@@ -1173,6 +1173,7 @@ static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state(
+@@ -1175,6 +1175,7 @@ static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state(
              case GGML_OP_SSM_CONV: {
                  split_state = handle_ssm_conv(src_ss);
              } break;
@@ -104,7 +104,7 @@ index 1218e44c4e8ca542a32fe6f465ceca5e6f6da582..650d79221034f3f7d0c2fee1441a6d9c
              case GGML_OP_WIN_PART:
              case GGML_OP_WIN_UNPART:
 diff --git a/ggml/src/ggml-cpu/ggml-cpu.c b/ggml/src/ggml-cpu/ggml-cpu.c
-index 957aacbb2b6f9d5826f77ccf84f53f459a5faba4..8560eb00d5cd3e0d710d2a3b7d8bb9079390480d 100644
+index ab901a7af3eca61ffd96d741575ad4a2e28798fe..5e7cac33d23544938bc3619ab928dd3f40b189e7 100644
 --- a/ggml/src/ggml-cpu/ggml-cpu.c
 +++ b/ggml/src/ggml-cpu/ggml-cpu.c
 @@ -2195,6 +2195,10 @@ static void ggml_compute_forward(struct ggml_compute_params * params, struct ggm
@@ -127,7 +127,7 @@ index 957aacbb2b6f9d5826f77ccf84f53f459a5faba4..8560eb00d5cd3e0d710d2a3b7d8bb907
          case GGML_OP_LIGHTNING_INDEXER:
              {
 diff --git a/ggml/src/ggml-cpu/ops.cpp b/ggml/src/ggml-cpu/ops.cpp
-index d2a256843a63c86d066e01f0e3fead59c2a9100f..26264a95aff3a095eece1c9ddaaf00d52c1259e0 100644
+index 15cbfac3d3dbd938ed93abcea8e501f0fc103690..80fd473685eddd389ae1c45dd1f86c54d5da2cd8 100644
 --- a/ggml/src/ggml-cpu/ops.cpp
 +++ b/ggml/src/ggml-cpu/ops.cpp
 @@ -11,6 +11,8 @@
@@ -139,7 +139,7 @@ index d2a256843a63c86d066e01f0e3fead59c2a9100f..26264a95aff3a095eece1c9ddaaf00d5
  
  // ggml_compute_forward_dup
  
-@@ -10144,6 +10146,62 @@ void ggml_compute_forward_ssm_conv(
+@@ -10149,6 +10151,62 @@ void ggml_compute_forward_ssm_conv(
      }
  }
  
@@ -215,7 +215,7 @@ index 22017df7063dff5d85cb0466286e8f2af70b299b..77acf93bbc0a38fb7e466013caf6206e
  void ggml_compute_forward_win_part(const struct ggml_compute_params * params, struct ggml_tensor * dst);
  void ggml_compute_forward_win_unpart(const struct ggml_compute_params * params, struct ggml_tensor * dst);
 diff --git a/ggml/src/ggml.c b/ggml/src/ggml.c
-index 0c410d8ab9f4292904b2642774125b3ea1317b42..0ecd61029363e04c2574d0120a2795b8573d5669 100644
+index ba373535971e2e2c1be7aadc641b61785a15a921..18266de48559c03ffcf863c905978076e2abff03 100644
 --- a/ggml/src/ggml.c
 +++ b/ggml/src/ggml.c
 @@ -1084,6 +1084,7 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
@@ -252,7 +252,7 @@ index 0c410d8ab9f4292904b2642774125b3ea1317b42..0ecd61029363e04c2574d0120a2795b8
  
  static_assert(GGML_OP_POOL_COUNT == 2, "GGML_OP_POOL_COUNT != 2");
  
-@@ -5770,6 +5772,41 @@ struct ggml_tensor * ggml_ssm_conv(
+@@ -5827,6 +5829,41 @@ struct ggml_tensor * ggml_ssm_conv(
      return result;
  }
  
@@ -295,10 +295,10 @@ index 0c410d8ab9f4292904b2642774125b3ea1317b42..0ecd61029363e04c2574d0120a2795b8
  
  struct ggml_tensor * ggml_ssm_scan(
 diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
-index f07c0fc21bdb459833dc57689495a2005a4f7f9f..b2fb29f8d8d5126778e8b24b81e84f910afde94b 100644
+index 75bc916916e340be465326cf0cc827068228941f..daca9c227e0604655396db484d3c62ac235a0985 100644
 --- a/tests/CMakeLists.txt
 +++ b/tests/CMakeLists.txt
-@@ -462,6 +462,7 @@ if (NOT GGML_BACKEND_DL AND GGML_CPU)
+@@ -465,6 +465,7 @@ if (NOT GGML_BACKEND_DL AND GGML_CPU)
      llama_build_and_test(test-conv-1d.cpp  LABEL "main behavior backend"  LINK ggml)
      llama_build_and_test(test-gelu-quick.cpp  LABEL "main behavior backend"  LINK ggml)
      llama_build_and_test(test-skippy-gdn-snapshots.cpp  LINK ggml)
@@ -307,10 +307,10 @@ index f07c0fc21bdb459833dc57689495a2005a4f7f9f..b2fb29f8d8d5126778e8b24b81e84f91
  
  # libmtmd
 diff --git a/tests/test-backend-ops.cpp b/tests/test-backend-ops.cpp
-index 5156e350f17812868e1e5ca482e0685a47f33b5a..64b9283102a365aa37d2ecface62cee97ba4e4a9 100644
+index 4641dac94bff54df0c2cd753399d4e7fe36bfa15..0b0857d5c33d4c2ae48691f7b434fb1fc2a19ba9 100644
 --- a/tests/test-backend-ops.cpp
 +++ b/tests/test-backend-ops.cpp
-@@ -5551,6 +5551,77 @@ struct test_ssm_conv_bias_silu : public test_case {
+@@ -5748,6 +5748,77 @@ struct test_ssm_conv_bias_silu : public test_case {
          return out;
      }
  };
@@ -388,7 +388,7 @@ index 5156e350f17812868e1e5ca482e0685a47f33b5a..64b9283102a365aa37d2ecface62cee9
  
  // GGML_OP_CONCAT(conv_state, transpose(x), 0) + optional GGML_OP_CPY(state_out) + GGML_OP_SSM_CONV + optional GGML_OP_UNARY(SILU)
  struct test_ssm_conv_concat_fusion : public test_case {
-@@ -13506,6 +13577,18 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+@@ -14512,6 +14583,18 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
      // a decode whose rows do not fill the last threadgroup
      test_cases.emplace_back(new test_ssm_conv(GGML_TYPE_F32, {4, 1000, 3, 1}, {4, 1000, 1, 1}));
  
@@ -407,7 +407,7 @@ index 5156e350f17812868e1e5ca482e0685a47f33b5a..64b9283102a365aa37d2ecface62cee9
      // fused ssm_conv + (optional) bias_add + silu. The bias-only graph (no silu) is intentionally
      // not tested since there's no fusion for that pattern in ggml_cuda_can_fuse.
      for (int64_t d_conv : {3, 4, 7, 9}) {
-@@ -16276,6 +16359,8 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
+@@ -17757,6 +17840,8 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
      test_cases.emplace_back(new test_ssm_conv(GGML_TYPE_F32, {937, 8192, 1, 1}, {4, 8192, 1, 1})); // prefill
      test_cases.emplace_back(new test_ssm_conv(GGML_TYPE_F32, {4,   3328, 1, 1}, {4, 3328, 1, 1})); // generate
      test_cases.emplace_back(new test_ssm_conv(GGML_TYPE_F32, {4,   8192, 16, 1}, {4, 8192, 1, 1})); // generate, 16 sequences

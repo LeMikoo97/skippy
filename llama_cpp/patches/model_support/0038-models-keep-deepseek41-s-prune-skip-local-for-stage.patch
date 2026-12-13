@@ -1,0 +1,45 @@
+From d21aeb8270cab5435e54b27e5c093e9a2659e1b8 Mon Sep 17 00:00:00 2001
+From: Skippy <build@skippy.local>
+Date: Fri, 11 Dec 2026 10:08:00 +0000
+Subject: [PATCH] models: keep deepseek41's prune skip local for stage proofs
+
+Upstream's prompt-processing optimization leaves the layers after the
+prune point with a dummy input only and breaks out of the layer loop.
+The stage rewriter refuses block loops with a non-local exit, so the
+skipped bodies are guarded by a flag and a continue instead. The rewriter
+annotates each continue with an end_block, and every skipped layer
+becomes a block that carries the activation through unchanged.
+
+No graph changes: the same nodes are built in the same order.
+---
+ src/models/deepseek41.cpp | 9 ++++++++-
+ 1 file changed, 8 insertions(+), 1 deletion(-)
+
+diff --git a/src/models/deepseek41.cpp b/src/models/deepseek41.cpp
+index 8011859a702aaf9ac96d8dae0b8e242019ef88e2..83bcd23c52597e90c533865d306431caf0530237 100644
+--- a/src/models/deepseek41.cpp
++++ b/src/models/deepseek41.cpp
+@@ -1046,7 +1046,13 @@ llama_model_deepseek41::graph::graph(const llm_graph_params & params) :
+     int64_t n_rows = n_tokens;
+     std::unique_ptr<llm_graph_input_dsv4> inp_dsv4_pruned;
+ 
++    // the pruned tail layers keep only a dummy input; skipping their bodies with a flag
++    // leaves every exit of the layer loop local, so stage rewriting can annotate each block
++    bool prune_skip_rest = false;
+     for (int il = 0; il < n_layer; ++il) {
++        if (prune_skip_rest) {
++            continue;
++        }
+         if (il == prune_layer_id + 1 && can_prune && (n_slice_rows < n_slice_tokens || need_raw_mask)) {
+             if (n_slice_rows == 0) {
+                 ggml_tensor * dummy_layer_inp = nullptr;
+@@ -1066,7 +1072,8 @@ llama_model_deepseek41::graph::graph(const llm_graph_params & params) :
+                         res->t_layer_inp[jl] = dummy_layer_inp;
+                     }
+                 }
+-                break;
++                prune_skip_rest = true;
++                continue;
+             }
+ 
+             inp41_ptr->full_raw_mask = inp_dsv4->get_raw()->self_attn_mask.raw;

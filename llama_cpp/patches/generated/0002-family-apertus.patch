@@ -9,10 +9,10 @@ separately and remain outside the primary decoder stage interval.
 
 ---
 diff --git a/src/models/apertus.cpp b/src/models/apertus.cpp
-index ed42d1c6ff817721c9b8a9351663d911cd088280..5c966621a23491c6d43046a725da5d412fbea27a 100644
+index c8276af6bef6dc52683f0ce91d8920c5dba6f69b..8d0809c2cc24dd77aedcf9db345a115d58a75766 100644
 --- a/src/models/apertus.cpp
 +++ b/src/models/apertus.cpp
-@@ -77,6 +77,8 @@ llama_model_apertus::graph::graph(const llm_graph_params & params) : llm_graph_c
+@@ -84,6 +84,8 @@ llama_model_apertus::graph::graph(const llm_graph_params & params) : llm_graph_c
      ggml_tensor * inp_out_ids = build_inp_out_ids();
  
      for (int il = 0; il < n_layer; ++il) {
@@ -21,7 +21,7 @@ index ed42d1c6ff817721c9b8a9351663d911cd088280..5c966621a23491c6d43046a725da5d41
          ggml_tensor * inpSA = inpL;
  
          cur = build_norm(inpL, model.layers[il].attn_norm, nullptr, LLM_NORM_RMS, il);
-@@ -146,6 +148,7 @@ llama_model_apertus::graph::graph(const llm_graph_params & params) : llm_graph_c
+@@ -153,6 +155,7 @@ llama_model_apertus::graph::graph(const llm_graph_params & params) : llm_graph_c
  
          // input for next layer
          inpL = cur;

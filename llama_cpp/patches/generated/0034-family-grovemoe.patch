@@ -9,10 +9,10 @@ separately and remain outside the primary decoder stage interval.
 
 ---
 diff --git a/src/models/grovemoe.cpp b/src/models/grovemoe.cpp
-index e55a8ad993a026b24c619c9e4abcc9d5b0ff5d45..4444d42443bacf9298ec65f782c83e57757cc7b5 100644
+index 8c48441f55b86cc7b03fc3e66a6264aac9cdf87c..b646bb7faf5a0c7c3acc75a7b4fd18048228a5bc 100644
 --- a/src/models/grovemoe.cpp
 +++ b/src/models/grovemoe.cpp
-@@ -85,6 +85,8 @@ llama_model_grovemoe::graph::graph(const llm_graph_params & params) :
+@@ -87,6 +87,8 @@ llama_model_grovemoe::graph::graph(const llm_graph_params & params) :
      ggml_tensor * inp_out_ids = build_inp_out_ids();
  
      for (int il = 0; il < n_layer; ++il) {
@@ -21,7 +21,7 @@ index e55a8ad993a026b24c619c9e4abcc9d5b0ff5d45..4444d42443bacf9298ec65f782c83e57
          ggml_tensor * inpSA = inpL;
  
          // norm
-@@ -172,6 +174,7 @@ llama_model_grovemoe::graph::graph(const llm_graph_params & params) :
+@@ -177,6 +179,7 @@ llama_model_grovemoe::graph::graph(const llm_graph_params & params) :
  
          // input for next layer
          inpL = cur;

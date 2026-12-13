@@ -1,4 +1,4 @@
-From 0878d7b339f79126240145a6e17099b5f7460ae0 Mon Sep 17 00:00:00 2001
+From 64c3effb561837a16d61658cef662dcb627967bc Mon Sep 17 00:00:00 2001
 From: Skippy CI <ci@skippy.local>
 Date: Sat, 28 Nov 2026 09:44:05 +1100
 Subject: [PATCH] build: shorten Vulkan shader-generator build paths

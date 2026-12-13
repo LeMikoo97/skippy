@@ -1,4 +1,4 @@
-From 502b82e9197f810cbb86e16fd8a76dc929b2a014 Mon Sep 17 00:00:00 2001
+From 6bfcdf497937a8c198df194b5afcfb94138d0ec9 Mon Sep 17 00:00:00 2001
 From: Skippy CI <ci@skippy.local>
 Date: Wed, 25 Nov 2026 08:16:42 +1100
 Subject: [PATCH] test: expect native fill operations in recurrent planning

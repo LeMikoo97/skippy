@@ -1,4 +1,4 @@
-From 53533f637d38f14764f893708073b254e7bbaeb7 Mon Sep 17 00:00:00 2001
+From dab75546aff2b30e8ba5d9baaf47e6dfa52cbd12 Mon Sep 17 00:00:00 2001
 From: Skippy contributors <ci@skippy.local>
 Date: Sat, 28 Nov 2026 02:26:37 +1100
 Subject: [PATCH] llama: let recurrent memory hold states for sequences that do
@@ -37,10 +37,10 @@ rows are sized from the memory size, so they cover the resident cells.
  7 files changed, 66 insertions(+), 55 deletions(-)
 
 diff --git a/src/llama-context.cpp b/src/llama-context.cpp
-index 5d106837bf2cd451fa5f2339ebb7dcf128577a8d..6f820599c94c7dd0944bb762221bef7606bfae9e 100644
+index 05752506ae65864519038928185aa426c445a8d0..41200dbddbd33e0d54e70b6879810d306815530a 100644
 --- a/src/llama-context.cpp
 +++ b/src/llama-context.cpp
-@@ -216,6 +216,7 @@ llama_context::llama_context(
+@@ -222,6 +222,7 @@ llama_context::llama_context(
                          __func__, cparams.n_rs_seq);
          cparams.n_rs_seq = 0;
      }
@@ -48,7 +48,7 @@ index 5d106837bf2cd451fa5f2339ebb7dcf128577a8d..6f820599c94c7dd0944bb762221bef76
  
      // delta-net rollback keeps one state and the inputs of the last ubatch; the gdn op replays the kept tokens before the new ones
      cparams.rs_replay = cparams.n_rs_seq > 0 && (
-@@ -490,6 +491,7 @@ llama_context::llama_context(
+@@ -473,6 +474,7 @@ llama_context::llama_context(
      LLAMA_LOG_INFO("%s: freq_scale    = %g\n",   __func__, cparams.rope_freq_scale);
      LLAMA_LOG_INFO("%s: n_rs_seq      = %u\n",   __func__, cparams.n_rs_seq);
      LLAMA_LOG_INFO("%s: rs_replay     = %s\n",   __func__, cparams.rs_replay ? "true" : "false");
@@ -57,7 +57,7 @@ index 5d106837bf2cd451fa5f2339ebb7dcf128577a8d..6f820599c94c7dd0944bb762221bef76
  
      if (cparams.n_ctx_seq < hparams.n_ctx_train) {
 diff --git a/src/llama-cparams.h b/src/llama-cparams.h
-index c71582a3cd2e49c4c7fdcf97ce8bac0a9e56780c..1c5f058ed5a0782f690f2bfbfa73e49a9fb8f856 100644
+index 096c3d887caac8273ebf87337e3c21f794e0bcd4..7c905f526fdd828f15d50078486b8282b751383c 100644
 --- a/src/llama-cparams.h
 +++ b/src/llama-cparams.h
 @@ -15,6 +15,7 @@ struct llama_cparams {
@@ -69,7 +69,7 @@ index c71582a3cd2e49c4c7fdcf97ce8bac0a9e56780c..1c5f058ed5a0782f690f2bfbfa73e49a
      uint32_t n_outputs_max_per_seq;
      int32_t  n_threads;       // number of threads to use for generation
 diff --git a/src/llama-graph.h b/src/llama-graph.h
-index 8189d9bcd077eb0301d86e90ba9feedcaddebe97..6f184c836d869d6823c2606d0f68cb035c440aa7 100644
+index 463420ec4afda94ce0ba3bd3d561648f05a21c2a..5a15f7c9744ff6ff7a320e15a1e9bbffe95268d1 100644
 --- a/src/llama-graph.h
 +++ b/src/llama-graph.h
 @@ -105,6 +105,8 @@ struct skippy_graph_build_inputs {
@@ -389,10 +389,10 @@ index e5e4955135728469013b50cf29444061622bfb9c..869395b60d85963b3573732ab2253004
  
      // ggml contexts for the RS cache along with the allocated backend buffers:
 diff --git a/src/llama-model.cpp b/src/llama-model.cpp
-index f522436951c2f5d15b97d2d0d268e461c85418a4..bf2f4d9669232bff4c8ae6f59b6d1b4cf6a0e69e 100644
+index 240dbd592c81879f8d064bfbcaf28d13a7341076..30c46ef90e129fae7fbb463e881bf1f43b14f691 100644
 --- a/src/llama-model.cpp
 +++ b/src/llama-model.cpp
-@@ -3275,7 +3275,7 @@ llama_memory_i * llama_model::create_memory(
+@@ -3353,7 +3353,7 @@ llama_memory_i * llama_model::create_memory(
                      /* attn_swa_type     */ hparams.swa_type,
                      /* recurrent_type_r  */ GGML_TYPE_F32,
                      /* recurrent_type_s  */ GGML_TYPE_F32,
@@ -401,7 +401,7 @@ index f522436951c2f5d15b97d2d0d268e461c85418a4..bf2f4d9669232bff4c8ae6f59b6d1b4c
                      /* n_seq_max         */ cparams.n_seq_max,
                      /* n_rs_seq          */ cparams.n_rs_seq,
                      /* rs_replay         */ cparams.rs_replay,
-@@ -3490,7 +3490,7 @@ llama_memory_i * llama_model::create_memory(
+@@ -3568,7 +3568,7 @@ llama_memory_i * llama_model::create_memory(
                              GGML_TYPE_F32,
                              GGML_TYPE_F32,
                              cparams.offload_kqv,
@@ -410,7 +410,7 @@ index f522436951c2f5d15b97d2d0d268e461c85418a4..bf2f4d9669232bff4c8ae6f59b6d1b4c
                              cparams.n_seq_max,
                              cparams.n_rs_seq,
                              false,
-@@ -3579,7 +3579,7 @@ llama_memory_i * llama_model::create_memory(
+@@ -3657,7 +3657,7 @@ llama_memory_i * llama_model::create_memory(
                              /* attn_n_ubatch     */ cparams.n_ubatch,
                              /* recurrent_type_r  */ GGML_TYPE_F32,
                              /* recurrent_type_s  */ GGML_TYPE_F32,
@@ -419,7 +419,7 @@ index f522436951c2f5d15b97d2d0d268e461c85418a4..bf2f4d9669232bff4c8ae6f59b6d1b4c
                              /* n_seq_max         */ cparams.n_seq_max,
                              /* n_rs_seq          */ cparams.n_rs_seq,
                              /* offload           */ cparams.offload_kqv,
-@@ -3599,7 +3599,7 @@ llama_memory_i * llama_model::create_memory(
+@@ -3677,7 +3677,7 @@ llama_memory_i * llama_model::create_memory(
                              /* attn_swa_type     */ hparams.swa_type,
                              /* recurrent_type_k  */ GGML_TYPE_F32,
                              /* recurrent_type_v  */ GGML_TYPE_F32,
@@ -428,7 +428,7 @@ index f522436951c2f5d15b97d2d0d268e461c85418a4..bf2f4d9669232bff4c8ae6f59b6d1b4c
                              /* n_seq_max         */ cparams.n_seq_max,
                              /* n_rs_seq          */ cparams.n_rs_seq,
                              /* rs_replay         */ cparams.rs_replay,
-@@ -3620,7 +3620,7 @@ llama_memory_i * llama_model::create_memory(
+@@ -3698,7 +3698,7 @@ llama_memory_i * llama_model::create_memory(
                              /* attn_swa_type     */ hparams.swa_type,
                              /* recurrent_type_k  */ GGML_TYPE_F32,
                              /* recurrent_type_v  */ GGML_TYPE_F32,

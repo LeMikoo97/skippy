@@ -1,4 +1,4 @@
-From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From 7eda1ac970a65288759676cd8e9d6c092bbae60d Mon Sep 17 00:00:00 2001
 From: Skippy <build@skippy.local>
 Date: Fri, 11 Dec 2026 17:45:00 +1100
 Subject: [PATCH] models: support inkling2 recurrent state, planner inputs,
@@ -42,7 +42,7 @@ where the rewriter emits them.
  12 files changed, 287 insertions(+), 39 deletions(-)
 
 diff --git a/src/CMakeLists.txt b/src/CMakeLists.txt
-index 32db33f3c..b76652826 100644
+index 32db33f3cbc985c222c05f0fc65b77d7c0d13071..b76652826116ca1cfefc61613d4fd0df335a814d 100644
 --- a/src/CMakeLists.txt
 +++ b/src/CMakeLists.txt
 @@ -598,7 +598,21 @@ if (LLAMA_STAGE_BUILD_TESTS)
@@ -69,10 +69,10 @@ index 32db33f3c..b76652826 100644
      add_executable(skippy-rs-snapshots skippy/tests/rs_snapshots.cpp)
      target_include_directories(skippy-rs-snapshots PRIVATE .)
 diff --git a/src/llama-graph.cpp b/src/llama-graph.cpp
-index 8d502e907..d08b33f1f 100644
+index 0363692abdd9141803235acc9bb9dc94b4072041..187ec43fb7a2baa6b9d14988c3e8e0a961e60b59 100644
 --- a/src/llama-graph.cpp
 +++ b/src/llama-graph.cpp
-@@ -5520,6 +5520,10 @@ llm_graph_input_mem_hybrid_iswa_rel * llm_graph_context::build_inp_mem_hybrid_is
+@@ -5553,6 +5553,10 @@ llm_graph_input_mem_hybrid_iswa_rel * llm_graph_context::build_inp_mem_hybrid_is
      ggml_set_input(inp->self_rel_pos_swa);
      ggml_set_name(inp->self_rel_pos_swa, "attn_inp_rel_pos_swa");
  
@@ -84,7 +84,7 @@ index 8d502e907..d08b33f1f 100644
  }
  
 diff --git a/src/models/inkling2.cpp b/src/models/inkling2.cpp
-index 5560c1820..524154c74 100644
+index 990ec05b20c49c51767ff47c07c4be12562e701a..2d251acead4f5d8df1369204739478addc8ed100 100644
 --- a/src/models/inkling2.cpp
 +++ b/src/models/inkling2.cpp
 @@ -214,7 +214,8 @@ ggml_tensor * llama_model_inkling2::graph::convolve(
@@ -127,8 +127,8 @@ index 5560c1820..524154c74 100644
          ggml_tensor * Rcur = build_lora_mm(layer.attn_rel, inputs[0]);
  
          Qcur = clip(ggml_reshape_3d(ctx0, Qcur, n_embd_head, n_head,    n_tokens), layer.attn_q_clip, hparams.f_qk_clip);
-@@ -380,7 +381,7 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
-                 Qcur, Kcur, Vcur, table, sinks, 1.0f/sqrtf(n_embd_head), il);
+@@ -387,7 +388,7 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
+                 Qcur, Kcur, Vcur, bias, sinks, 1.0f/sqrtf(n_embd_head), il);
  
          cur = ggml_mul(ctx0, cur, ggml_sigmoid(ctx0, build_lora_mm(layer.wqkv_gate, inputs[0])));
 -        cur = convolve(build_lora_mm(layer.wo, cur), layer.attn_post_conv, nullptr, state, history, recr, 2*n_embd_k_gqa);
@@ -136,7 +136,7 @@ index 5560c1820..524154c74 100644
          cb(cur, "attn_out", il);
      }
  
-@@ -417,7 +418,7 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
+@@ -424,7 +425,7 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
              nullptr,
              layer.ffn_gate_up_exps);
  
@@ -146,10 +146,10 @@ index 5560c1820..524154c74 100644
  
      cur = ggml_add(ctx0, ffn_inp, cur);
 diff --git a/src/models/models.h b/src/models/models.h
-index c33f18e60..0aa5e514f 100644
+index 75c2421cb73cd5d2582ce42d3d170405ace4c999..8c359156217cf119289cb04378894c2bc90633a8 100644
 --- a/src/models/models.h
 +++ b/src/models/models.h
-@@ -2863,7 +2863,8 @@ struct llama_model_inkling2 : public llama_model_base {
+@@ -2891,7 +2891,8 @@ struct llama_model_inkling2 : public llama_model_base {
                  ggml_tensor * state,
                  ggml_tensor * history,
                  llm_graph_input_rs * inp,
@@ -160,7 +160,7 @@ index c33f18e60..0aa5e514f 100644
  
      protected:
 diff --git a/src/skippy/block_boundaries.cpp b/src/skippy/block_boundaries.cpp
-index e72a49b0c..12bd49ffe 100644
+index e72a49b0cd23a755a8967f25f47e1e077bc41313..12bd49ffea86d97d55389ba2824cbebd237c4e35 100644
 --- a/src/skippy/block_boundaries.cpp
 +++ b/src/skippy/block_boundaries.cpp
 @@ -2,6 +2,7 @@
@@ -188,7 +188,7 @@ index e72a49b0c..12bd49ffe 100644
          }
          prev_exit = exit.tensor;
 diff --git a/src/skippy/state_memory.cpp b/src/skippy/state_memory.cpp
-index a8a3757ca..abb6a5853 100644
+index a8a3757cadb42e1afdca0e996961b15b00dbec71..abb6a585357ee5358c428d3eb6c1d5b5cc493e44 100644
 --- a/src/skippy/state_memory.cpp
 +++ b/src/skippy/state_memory.cpp
 @@ -1,4 +1,5 @@
@@ -214,7 +214,7 @@ index a8a3757ca..abb6a5853 100644
      }
      // A phase with no persistent effects adds no cache restrictions. It must
 diff --git a/src/skippy/tests/graph_contract_cases.cmake b/src/skippy/tests/graph_contract_cases.cmake
-index 725b75ad2..ee5f27b10 100644
+index 725b75ad21c475ec3b7fe499ec254fe576a0f693..ee5f27b10076606bba0fe7d07412084909c96f80 100644
 --- a/src/skippy/tests/graph_contract_cases.cmake
 +++ b/src/skippy/tests/graph_contract_cases.cmake
 @@ -181,3 +181,31 @@ add_test(NAME skippy_laguna_stage_layer_inputs COMMAND skippy-graph-build-inputs
@@ -250,7 +250,7 @@ index 725b75ad2..ee5f27b10 100644
 +set_tests_properties(skippy_graph_contract_inkling2_mini_synthetic PROPERTIES
 +    FIXTURES_REQUIRED contract-inkling2-mini-synthetic TIMEOUT 900)
 diff --git a/src/skippy/tests/graph_contract_models.cpp b/src/skippy/tests/graph_contract_models.cpp
-index 5dd31d608..072509f14 100644
+index 5dd31d608d3b35896992a24eabb984893505ddd9..072509f14203b6f1830a0ef4c0396ccc14c121ff 100644
 --- a/src/skippy/tests/graph_contract_models.cpp
 +++ b/src/skippy/tests/graph_contract_models.cpp
 @@ -33,7 +33,16 @@ static int run_contract(int argc, char ** argv) {
@@ -297,7 +297,7 @@ index 5dd31d608..072509f14 100644
          for (int32_t start = 0; start < layers; ++start) {
              skippy_stage_plan * rejected = nullptr;
 diff --git a/src/skippy/tests/noalloc_graph_planning.cpp b/src/skippy/tests/noalloc_graph_planning.cpp
-index 19c998e6a..d9960454a 100644
+index 19c998e6a9aa71d8d3146620e7943e08fdee98de..d9960454ae0b46d332a8140b8d73ab20f7f584ed 100644
 --- a/src/skippy/tests/noalloc_graph_planning.cpp
 +++ b/src/skippy/tests/noalloc_graph_planning.cpp
 @@ -1004,6 +1004,21 @@ static bool check_boundary_validation_rejects() {
@@ -323,7 +323,7 @@ index 19c998e6a..d9960454a 100644
  }
  
 diff --git a/src/skippy/tests/recurrent_retention.cpp b/src/skippy/tests/recurrent_retention.cpp
-index fa982d575..5ac556099 100644
+index fa982d575d44dfc72c79e08e23ee95ff81abaf03..5ac556099e8416db627924aa46afa6302adb6bca 100644
 --- a/src/skippy/tests/recurrent_retention.cpp
 +++ b/src/skippy/tests/recurrent_retention.cpp
 @@ -158,7 +158,7 @@ Trace teacher_trace(skippy_session * session) {
@@ -555,7 +555,7 @@ index fa982d575..5ac556099 100644
      CHECK(override_depth == nullptr || override_depth[0] == '\0');
      defaults(argv[1]);
 diff --git a/tests/test-graph-contract-fixture.h b/tests/test-graph-contract-fixture.h
-index 252811ec1..a1203f841 100644
+index 252811ec1bea4a60d618eb7c32fa2a03138ae225..a1203f8416d3277d751c69f939083755a63576d3 100644
 --- a/tests/test-graph-contract-fixture.h
 +++ b/tests/test-graph-contract-fixture.h
 @@ -117,7 +117,16 @@ static int save_graph_contract_fixture(llm_arch arch, const std::string & out, u
@@ -577,10 +577,10 @@ index 252811ec1..a1203f841 100644
          throw std::runtime_error("synthetic runtime dimensions differ from canary registry");
      }
 diff --git a/tests/test-llama-archs.cpp b/tests/test-llama-archs.cpp
-index a66d76a91..b428f464d 100644
+index 7dc38f9b4f040b524fd4c6271ab72d4df463bde6..dc916535d016590ac153b86b2d1ff04a02ec24c7 100644
 --- a/tests/test-llama-archs.cpp
 +++ b/tests/test-llama-archs.cpp
-@@ -301,6 +301,10 @@ static gguf_context_ptr get_gguf_ctx(
+@@ -312,6 +312,10 @@ static gguf_context_ptr get_gguf_ctx(
      uint32_t n_head  = 2;
      uint32_t n_ff    = 384;
      uint32_t n_layer = 2;
@@ -591,7 +591,7 @@ index a66d76a91..b428f464d 100644
      if (arch == LLM_ARCH_LLAMA4) {
          n_layer = 4; // hparams.n_no_rope_layer_step is hard-coded to 4
      } else if (arch == LLM_ARCH_MAION_CODER) {
-@@ -380,6 +384,10 @@ static gguf_context_ptr get_gguf_ctx(
+@@ -391,6 +395,10 @@ static gguf_context_ptr get_gguf_ctx(
          n_head  = 4;
          n_ff    = 24;
          n_layer = 3;
@@ -602,7 +602,7 @@ index a66d76a91..b428f464d 100644
      }
  
      if (arch == LLM_ARCH_GLM_DSA) {
-@@ -407,6 +415,9 @@ static gguf_context_ptr get_gguf_ctx(
+@@ -418,6 +426,9 @@ static gguf_context_ptr get_gguf_ctx(
          n_head = n_embd / 128;
          n_head_kv = 2;
      }
@@ -612,7 +612,7 @@ index a66d76a91..b428f464d 100644
      if (arch == LLM_ARCH_BEAM) {
          n_head    = 4;
          n_head_kv = 2;
-@@ -882,19 +893,42 @@ static gguf_context_ptr get_gguf_ctx(
+@@ -893,19 +904,42 @@ static gguf_context_ptr get_gguf_ctx(
  
      if (arch == LLM_ARCH_INKLING2 || arch == LLM_ARCH_INKLING2_LOOP) {
          const bool loop = arch == LLM_ARCH_INKLING2_LOOP;
@@ -666,7 +666,7 @@ index a66d76a91..b428f464d 100644
              ms.add_kv(LLM_KV_LOOP_VARYING,   false);
          }
          ms.add_kv(LLM_KV_SHORTCONV_L_CACHE,           uint32_t(4));
-@@ -908,7 +942,8 @@ static gguf_context_ptr get_gguf_ctx(
+@@ -919,7 +953,8 @@ static gguf_context_ptr get_gguf_ctx(
          ms.add_kv(LLM_KV_EXPERT_USED_COUNT,           uint32_t(2));
          std::vector<bool> pattern(n_layer);
          for (uint32_t i = 0; i < n_layer; ++i) {
@@ -676,7 +676,7 @@ index a66d76a91..b428f464d 100644
          }
          std::vector<uint8_t> values(pattern.begin(), pattern.end());
          gguf_set_arr_data(ret.get(), llama_arch_kv_name(arch, LLM_KV_ATTENTION_SLIDING_WINDOW_PATTERN).c_str(), GGUF_TYPE_BOOL, values.data(), values.size());
-@@ -966,6 +1001,12 @@ static gguf_context_ptr get_gguf_ctx(
+@@ -977,6 +1012,12 @@ static gguf_context_ptr get_gguf_ctx(
          }
      }
  
@@ -686,10 +686,10 @@ index a66d76a91..b428f464d 100644
 +        ms.add_kv(LLM_KV_EXPERT_USED_COUNT, uint32_t(8));
 +    }
 +
-     if (arch == LLM_ARCH_BEAM) {
-         ms.add_kv(LLM_KV_EXPERT_COUNT,            uint32_t(8));
-         ms.add_kv(LLM_KV_EXPERT_GROUP_COUNT,      uint32_t(4));
-@@ -1025,7 +1066,7 @@ static gguf_context_ptr get_gguf_ctx(
+     if (arch == LLM_ARCH_MINICPM5_MOE) {
+         ms.add_kv(LLM_KV_EXPERT_WEIGHTS_SCALE, 3.66f);
+         ms.add_kv(LLM_KV_EXPERT_WEIGHTS_NORM,  true);
+@@ -1046,7 +1087,7 @@ static gguf_context_ptr get_gguf_ctx(
      ms.add_kv(LLM_KV_SHORTCONV_L_CACHE,           uint32_t(3));
      ms.add_kv(LLM_KV_RESIDUAL_SCALE,              3.5565588200778455f);
      // the inkling2_loop core boundaries must be multiples of the block size
@@ -698,6 +698,3 @@ index a66d76a91..b428f464d 100644
      ms.add_kv(LLM_KV_ACTIVATION_SITU_BETA,        4.0f);
      ms.add_kv(LLM_KV_ACTIVATION_SITU_LINEAR_BETA, 25.0f);
      ms.add_kv(LLM_KV_KDA_GATE_LOWER_BOUND,        -5.0f);
--- 
-2.56.1
-

@@ -1,4 +1,4 @@
-From 62df298ca530d31b8772ace3f538ec549317d451 Mon Sep 17 00:00:00 2001
+From 031d6202fbbafa46f1938fb9d643a50c1c3e5357 Mon Sep 17 00:00:00 2001
 From: James Dumay <james@generalinference.xyz>
 Date: Tue, 13 Oct 2026 22:06:43 +1100
 Subject: [PATCH] test(skippy): cover live graph and state contracts
@@ -7813,7 +7813,7 @@ index 0000000000000000000000000000000000000000..21f659cbd3ba2c14ae0cbf24417334da
 +    return result;
 +}
 diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
-index 46fd38d5f585170bceae9e6a648850dfdfa90fc5..3f6218e13f75152185292df3dfb6b5bb662ddd24 100644
+index 034a53b8780411b0e01c228016ef257ea52d9e67..067a0e1e7d249671c67e0cf67446d155918f8006 100644
 --- a/tests/CMakeLists.txt
 +++ b/tests/CMakeLists.txt
 @@ -181,7 +181,16 @@ set(LLAMA_CONTEXT_TEST_SRC
@@ -7881,7 +7881,7 @@ index 46fd38d5f585170bceae9e6a648850dfdfa90fc5..3f6218e13f75152185292df3dfb6b5bb
  llama_build(test-chat-analysis.cpp)
  llama_build_and_test(test-log.cpp  LABEL behavior)
 diff --git a/tests/test-chat-auto-parser.cpp b/tests/test-chat-auto-parser.cpp
-index b9a40718276b3c7aafd7b890f07ffaaef7486f12..7cc5c57f686508d742da92a12380a98c80cd557e 100644
+index f98210c3ddca5f5230eea7c80f80165c67268b57..182453e8abb21f230481560485380ba520711303 100644
 --- a/tests/test-chat-auto-parser.cpp
 +++ b/tests/test-chat-auto-parser.cpp
 @@ -74,9 +74,11 @@ static void test_laguna_s_preserve_reasoning(testing & t);
@@ -7962,7 +7962,7 @@ index b9a40718276b3c7aafd7b890f07ffaaef7486f12..7cc5c57f686508d742da92a12380a98c
  
  static void test_cohere_reasoning_detection(testing & t) {
 diff --git a/tests/test-chat.cpp b/tests/test-chat.cpp
-index cb075a75e86f114825d8379b247a8a5200650376..49d9417d4c88bed9351ce53beeea46bae6088f58 100644
+index ced03a00b55aaabf9a7862db1f38d0622fc88b26..4e7d32f4f72cb3fd776b4599ae02877f0ff880f7 100644
 --- a/tests/test-chat.cpp
 +++ b/tests/test-chat.cpp
 @@ -518,6 +518,21 @@ static common_chat_tool special_function_tool{
@@ -8039,7 +8039,7 @@ index cb075a75e86f114825d8379b247a8a5200650376..49d9417d4c88bed9351ce53beeea46ba
  }
  
  static void test_msg_token_delimiters_split() {
-@@ -2350,6 +2380,25 @@ static void test_lfm2_parser(const std::string & template_path, bool detailed_de
+@@ -2423,6 +2453,25 @@ static void test_lfm2_parser(const std::string & template_path, bool detailed_de
          .run();
  }
  
@@ -8065,7 +8065,7 @@ index cb075a75e86f114825d8379b247a8a5200650376..49d9417d4c88bed9351ce53beeea46ba
  static void test_template_output_peg_parsers(bool detailed_debug) {
      LOG_DBG("%s\n", __func__);
  
-@@ -5058,6 +5107,15 @@ static void test_template_output_peg_parsers(bool detailed_debug) {
+@@ -5235,6 +5284,15 @@ static void test_template_output_peg_parsers(bool detailed_debug) {
      {
          auto tst = peg_tester("models/templates/GLM-4.7-Flash.jinja", detailed_debug);
  
@@ -8081,7 +8081,7 @@ index cb075a75e86f114825d8379b247a8a5200650376..49d9417d4c88bed9351ce53beeea46ba
          // Pure content (no reasoning)
          tst.test("Hello, world!\nWhat's up?")
              .enable_thinking(false)
-@@ -5084,6 +5142,70 @@ static void test_template_output_peg_parsers(bool detailed_debug) {
+@@ -5261,6 +5319,70 @@ static void test_template_output_peg_parsers(bool detailed_debug) {
              .expect_reconstruction()
              .run();
  
@@ -8152,7 +8152,7 @@ index cb075a75e86f114825d8379b247a8a5200650376..49d9417d4c88bed9351ce53beeea46ba
          // Tool call with reasoning (forced-open mode)
          tst.test(
                 "I'm\nthinking</think>"
-@@ -5288,7 +5410,7 @@ static void test_template_output_peg_parsers(bool detailed_debug) {
+@@ -5465,7 +5587,7 @@ static void test_template_output_peg_parsers(bool detailed_debug) {
                  "Thinking.\n"
                  "</think>"
                  "<tool_call>get_weather"
@@ -8161,7 +8161,7 @@ index cb075a75e86f114825d8379b247a8a5200650376..49d9417d4c88bed9351ce53beeea46ba
                  "</tool_call>\n";
  
              bool got_runtime_error = false;
-@@ -8659,6 +8781,41 @@ static void test_template_generation_prompt() {
+@@ -9211,6 +9333,41 @@ static void test_template_generation_prompt() {
          check(tmpls, continuation_content(),   "<|im_start|>assistant\n<think>\nI'm thinking\n</think>\n\nHello, ");
          check(tmpls, continuation_reasoning(), "<|im_start|>assistant\n<think>\nI'm");
      }
@@ -8203,7 +8203,7 @@ index cb075a75e86f114825d8379b247a8a5200650376..49d9417d4c88bed9351ce53beeea46ba
  }
  
  // Test the developer role to system workaround with a simple mock template
-@@ -9457,6 +9614,7 @@ static void test_msg_diffs_compute() {
+@@ -10075,6 +10232,7 @@ static void test_msg_diffs_compute() {
  int main(int argc, char ** argv) {
      bool detailed_debug    = false;
      bool only_run_filtered = false;
@@ -8211,7 +8211,7 @@ index cb075a75e86f114825d8379b247a8a5200650376..49d9417d4c88bed9351ce53beeea46ba
  
      // Check for --template and --detailed flags
      for (int i = 1; i < argc; i++) {
-@@ -9474,9 +9632,19 @@ int main(int argc, char ** argv) {
+@@ -10092,9 +10250,19 @@ int main(int argc, char ** argv) {
              g_force_reconstruction_test = true;
              only_run_filtered          = true;
          }
@@ -8487,10 +8487,10 @@ index 0000000000000000000000000000000000000000..c45915888339575d44e94e5b62514dd7
 +    return 0;
 +}
 diff --git a/tests/test-jinja.cpp b/tests/test-jinja.cpp
-index 624542838540c8aa47c6446cabc07b3a65983dab..fe4869cc1998f001712009ae9f4a7f6f0ec235b3 100644
+index 7531b440ecdd1ddac43a48e9963156dba8c7517c..7213e9be56b2de5ee2dd5bda220ba0d7f61d68e7 100644
 --- a/tests/test-jinja.cpp
 +++ b/tests/test-jinja.cpp
-@@ -3363,6 +3363,11 @@ sys.stdout.buffer.write(result.encode())
+@@ -3726,6 +3726,11 @@ sys.stdout.buffer.write(result.encode())
  
  // python reference of the TTS normalization patterns, relative to this file
  static std::string tts_norm_ref_path() {
@@ -8503,7 +8503,7 @@ index 624542838540c8aa47c6446cabc07b3a65983dab..fe4869cc1998f001712009ae9f4a7f6f
      const size_t pos = path.find_last_of("/\\");
      return (pos == std::string::npos ? std::string(".") : path.substr(0, pos)) + "/../scripts/chat_tts_norm.py";
 diff --git a/tests/test-llama-archs.cpp b/tests/test-llama-archs.cpp
-index d7ecf29bf519f8d69419a42ee37d533b138349e5..f4c09dc492b8a092b4e5f2f2a38d7a7bf9257bf1 100644
+index e217c2eac4621189fc85192623fe2f63cbd1c72e..ccae82d82a9215efe9a499f16a1255bf411c604a 100644
 --- a/tests/test-llama-archs.cpp
 +++ b/tests/test-llama-archs.cpp
 @@ -7,12 +7,14 @@
@@ -8550,7 +8550,7 @@ index d7ecf29bf519f8d69419a42ee37d533b138349e5..f4c09dc492b8a092b4e5f2f2a38d7a7b
  static bool arch_matches(const std::string & filter, llm_arch arch) {
      if (filter.empty()) {
          return true;
-@@ -179,6 +203,7 @@ static void usage(char ** argv) {
+@@ -190,6 +214,7 @@ static void usage(char ** argv) {
      LOG("  -b, --backend <backend>  Run only on the given backend device\n");
      LOG("  --rpc <endpoints>        Add RPC servers (comma-separated host:port), must precede -b\n");
      LOG("  --kv-shift               Check K-shift against a decode at the shifted positions (CPU only)\n");
@@ -8558,7 +8558,7 @@ index d7ecf29bf519f8d69419a42ee37d533b138349e5..f4c09dc492b8a092b4e5f2f2a38d7a7b
      LOG("  -h, --help               Show this help message\n\n");
      LOG("Examples:\n");
      LOG("  %s\n", argv[0]);
-@@ -249,10 +274,27 @@ struct kv_writer {
+@@ -260,10 +285,27 @@ struct kv_writer {
      }
  };
  
@@ -8588,7 +8588,7 @@ index d7ecf29bf519f8d69419a42ee37d533b138349e5..f4c09dc492b8a092b4e5f2f2a38d7a7b
  
      uint32_t n_vocab = 128;
      uint32_t n_embd  = 256;
-@@ -280,7 +322,7 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const
+@@ -291,7 +333,7 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const
          n_embd  = 512;
          n_head  = 8;
          n_ff    = 1024;
@@ -8597,7 +8597,7 @@ index d7ecf29bf519f8d69419a42ee37d533b138349e5..f4c09dc492b8a092b4e5f2f2a38d7a7b
      } else if (arch == LLM_ARCH_DEEPSEEK41) {
          // window-only, Engram, ratio-2 and ratio-1 sources, top-k reuse and a candidate-masked index layer
          n_embd  = 512;
-@@ -340,6 +382,16 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const
+@@ -351,6 +393,16 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const
          n_layer = 3;
      }
  
@@ -8614,7 +8614,7 @@ index d7ecf29bf519f8d69419a42ee37d533b138349e5..f4c09dc492b8a092b4e5f2f2a38d7a7b
      uint32_t n_head_kv = n_head;
      if (arch == LLM_ARCH_QWEN3) {
          n_head_kv = 1; // MQA coverage
-@@ -362,7 +414,10 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const
+@@ -373,7 +425,10 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const
      ms.add_kv(LLM_KV_EMBEDDING_LENGTH,          n_embd);
      ms.add_kv(LLM_KV_FEATURES_LENGTH,           n_embd);
      ms.add_kv(LLM_KV_BLOCK_COUNT,               n_layer);
@@ -8626,7 +8626,7 @@ index d7ecf29bf519f8d69419a42ee37d533b138349e5..f4c09dc492b8a092b4e5f2f2a38d7a7b
  
      if (arch == LLM_ARCH_K2_HORIZON) {
          ms.add_kv(LLM_KV_ROPE_SCALING_YARN_BETA_FAST, 128.0f);
-@@ -434,7 +489,7 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const
+@@ -445,7 +500,7 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const
      if (arch == LLM_ARCH_DEEPSEEK4 || arch == LLM_ARCH_DEEPSEEK41) {
          ms.add_kv(LLM_KV_ATTENTION_KEY_LENGTH,   n_embd_head);
          ms.add_kv(LLM_KV_ATTENTION_VALUE_LENGTH, n_embd_head);
@@ -8635,7 +8635,7 @@ index d7ecf29bf519f8d69419a42ee37d533b138349e5..f4c09dc492b8a092b4e5f2f2a38d7a7b
      } else if (arch == LLM_ARCH_DEEPSEEK2
              || arch == LLM_ARCH_DEEPSEEK32
              || arch == LLM_ARCH_GLM_DSA
-@@ -603,12 +658,45 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const
+@@ -614,12 +669,45 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const
      // note: using a realistic top-k here makes the results unstable and hard to match between CPU and GPU
      //       a large value makes things deterministic since all data is selected by the indexer
      //ms.add_kv(LLM_KV_ATTENTION_INDEXER_TOP_K,        uint32_t(8));
@@ -8682,7 +8682,7 @@ index d7ecf29bf519f8d69419a42ee37d533b138349e5..f4c09dc492b8a092b4e5f2f2a38d7a7b
      // mrope sections count rope pairs; Ling 3.0 VL files carry [t, h, w] sections
      // summing to n_rot / 2 (n_rot is 64 in this fixture)
      if (arch == LLM_ARCH_BAILINGMOE3) {
-@@ -619,7 +707,6 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const
+@@ -630,7 +718,6 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const
      } else {
          ms.add_kv(LLM_KV_ROPE_DIMENSION_SECTIONS, std::vector<uint32_t>({n_embd_head/4, n_embd_head/4, n_embd_head/4, n_embd_head/4}));
      }
@@ -8690,7 +8690,7 @@ index d7ecf29bf519f8d69419a42ee37d533b138349e5..f4c09dc492b8a092b4e5f2f2a38d7a7b
      if (arch == LLM_ARCH_HY_V4) {
          ms.add_kv(LLM_KV_HYPER_CONNECTION_COUNT,     uint32_t(4));
          ms.add_kv(LLM_KV_HYPER_CONNECTION_EPSILON,   1.0e-6f);
-@@ -692,13 +779,15 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const
+@@ -703,13 +790,15 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const
      }
  
      if (arch == LLM_ARCH_DEEPSEEK4) {
@@ -8713,7 +8713,7 @@ index d7ecf29bf519f8d69419a42ee37d533b138349e5..f4c09dc492b8a092b4e5f2f2a38d7a7b
          ms.add_kv(LLM_KV_HASH_LAYER_COUNT,                      uint32_t(0));
          ms.add_kv(LLM_KV_SWIGLU_CLAMP_EXP,                      10.0f);
          ms.add_kv(LLM_KV_EXPERT_WEIGHTS_SCALE,                  1.0f);
-@@ -933,6 +1022,16 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const
+@@ -954,6 +1043,16 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const
          ggml_format_name(&t, "convnext.%" PRIu32 ".dw.weight", il);
          gguf_add_tensor(ms.gguf_ctx, &t);
      }
@@ -8730,7 +8730,7 @@ index d7ecf29bf519f8d69419a42ee37d533b138349e5..f4c09dc492b8a092b4e5f2f2a38d7a7b
      return ret;
  }
  
-@@ -940,6 +1039,61 @@ static bool silent_model_load_progress(float /*progress*/, void * /*user_data*/)
+@@ -961,6 +1060,61 @@ static bool silent_model_load_progress(float /*progress*/, void * /*user_data*/)
      return true;
  }
  
@@ -8792,7 +8792,7 @@ index d7ecf29bf519f8d69419a42ee37d533b138349e5..f4c09dc492b8a092b4e5f2f2a38d7a7b
  static std::string get_tmp_gguf_path() {
      static size_t id = 0;
      return (std::filesystem::temp_directory_path() / ("test-llama-archs-" + std::to_string(++id) + ".gguf")).string();
-@@ -973,7 +1127,9 @@ static std::pair<llama_model_ptr, llama_context_ptr> get_model_and_ctx(
+@@ -994,7 +1148,9 @@ static std::pair<llama_model_ptr, llama_context_ptr> get_model_and_ctx(
          struct gguf_context * gguf_ctx, FILE * file, const size_t seed, const float stdev,
          const std::vector<ggml_backend_dev_t> & devs,
          const llama_split_mode split_mode = LLAMA_SPLIT_MODE_LAYER, bool encode = false,
@@ -8803,7 +8803,7 @@ index d7ecf29bf519f8d69419a42ee37d533b138349e5..f4c09dc492b8a092b4e5f2f2a38d7a7b
      llama_model_ptr model = get_model(gguf_ctx, file, seed, stdev, devs, split_mode, tensor_buft_overrides);
  
      llama_context_params ctx_params = llama_context_default_params();
-@@ -988,6 +1144,9 @@ static std::pair<llama_model_ptr, llama_context_ptr> get_model_and_ctx(
+@@ -1009,6 +1165,9 @@ static std::pair<llama_model_ptr, llama_context_ptr> get_model_and_ctx(
          ctx_params.moe_cache_size = moe_cache_size;
          ctx_params.n_ubatch = 2;
      }
@@ -8813,7 +8813,7 @@ index d7ecf29bf519f8d69419a42ee37d533b138349e5..f4c09dc492b8a092b4e5f2f2a38d7a7b
  
      llama_context_ptr lctx(llama_init_from_model(model.get(), ctx_params));
      if (!lctx) {
-@@ -996,6 +1155,17 @@ static std::pair<llama_model_ptr, llama_context_ptr> get_model_and_ctx(
+@@ -1017,6 +1176,17 @@ static std::pair<llama_model_ptr, llama_context_ptr> get_model_and_ctx(
      return std::make_pair(std::move(model), std::move(lctx));
  }
  
@@ -8831,7 +8831,7 @@ index d7ecf29bf519f8d69419a42ee37d533b138349e5..f4c09dc492b8a092b4e5f2f2a38d7a7b
  static std::vector<float> get_logits(
          llama_model * model, llama_context * lctx, const std::vector<llama_token> & tokens, bool encode = false) {
      const uint32_t n_vocab  = llama_vocab_n_tokens(llama_model_get_vocab(model));
-@@ -1316,7 +1486,21 @@ static bool arch_supported(const llm_arch arch) {
+@@ -1340,7 +1510,21 @@ static bool arch_supported(const llm_arch arch) {
      return true;
  }
  
@@ -8854,7 +8854,7 @@ index d7ecf29bf519f8d69419a42ee37d533b138349e5..f4c09dc492b8a092b4e5f2f2a38d7a7b
      struct user_data_t {
          struct {
              ggml_log_callback callback;
-@@ -1360,11 +1544,20 @@ static int save_models(const std::string & arch_filter, const size_t seed, const
+@@ -1384,11 +1568,20 @@ static int save_models(const std::string & arch_filter, const size_t seed, const
                  LOG_INF("%s: %s model (%s) is unsupported, skipping\n", __func__, llama_arch_name(arch), moe ? "MoE" : "dense");
                  continue;
              }
@@ -8876,7 +8876,7 @@ index d7ecf29bf519f8d69419a42ee37d533b138349e5..f4c09dc492b8a092b4e5f2f2a38d7a7b
              const std::uintmax_t size = std::filesystem::file_size(path);
              LOG_CNT(" (%.2f MB)\n", (double) size / (1024.0 * 1024.0));
          }
-@@ -1541,6 +1734,12 @@ static int test_backends(const std::string & arch_filter, const size_t seed, con
+@@ -1570,6 +1763,12 @@ static int test_backends(const std::string & arch_filter, const size_t seed, con
                  char mixed_str[12] = {0};
  
                  bool skip = !arch_supported(arch) || (dc.split_mode == LLAMA_SPLIT_MODE_TENSOR && dc.devs.empty());
@@ -8889,7 +8889,7 @@ index d7ecf29bf519f8d69419a42ee37d533b138349e5..f4c09dc492b8a092b4e5f2f2a38d7a7b
                  bool test_executed = false;
                  bool test_ok = true;
                  if (!skip) {
-@@ -2014,6 +2213,8 @@ static bool add_rpc_devices(const std::string & endpoints) {
+@@ -2043,6 +2242,8 @@ static bool add_rpc_devices(const std::string & endpoints) {
      }
      return true;
  }
@@ -8898,7 +8898,7 @@ index d7ecf29bf519f8d69419a42ee37d533b138349e5..f4c09dc492b8a092b4e5f2f2a38d7a7b
  
  int main(int argc, char ** argv) {
      // init the logger at max verbosity. filter with a custom callback respecting the user-configure verbosity
-@@ -2029,11 +2230,50 @@ int main(int argc, char ** argv) {
+@@ -2058,11 +2259,50 @@ int main(int argc, char ** argv) {
      std::string out;
      const char * target_backend = nullptr;
      bool kv_shift = false;
@@ -8951,7 +8951,7 @@ index d7ecf29bf519f8d69419a42ee37d533b138349e5..f4c09dc492b8a092b4e5f2f2a38d7a7b
              usage(argv);
              return 0;
          } else if (strcmp(argv[i], "-a") == 0 || strcmp(argv[i], "--arch") == 0) {
-@@ -2123,8 +2363,89 @@ int main(int argc, char ** argv) {
+@@ -2152,8 +2392,89 @@ int main(int argc, char ** argv) {
      init_normal_pool(seed, stdev);
  
      try {

@@ -1,4 +1,4 @@
-From f26ad9bfb75d0c07e50a20ca42a44477a392bc78 Mon Sep 17 00:00:00 2001
+From 7f49765033b11eb81133429b54f86108b4c02e7b Mon Sep 17 00:00:00 2001
 From: Skippy <build@skippy.local>
 Date: Tue, 24 Nov 2026 12:35:20 +0000
 Subject: [PATCH] models: shape dflash inkling2 zonos3 builders for stage
@@ -379,7 +379,7 @@ index 6d6732f8dd1723ff039cd7cbf59c32a519322fd9..c12a41820fb43d0c1cf0cac31a9ac7fc
 +    return cur;
 +}
 diff --git a/src/models/inkling2.cpp b/src/models/inkling2.cpp
-index 4ccc8469406f568bf8f3596d15c751c7508402d7..5560c182021a9ba1e7beb22112ef9acb7e5b5671 100644
+index e50004c93eca08db2e1247f85a0a59cac98c23bf..990ec05b20c49c51767ff47c07c4be12562e701a 100644
 --- a/src/models/inkling2.cpp
 +++ b/src/models/inkling2.cpp
 @@ -272,27 +272,17 @@ ggml_tensor * llama_model_inkling2::graph::control(ggml_tensor * cur, ggml_tenso
@@ -411,7 +411,7 @@ index 4ccc8469406f568bf8f3596d15c751c7508402d7..5560c182021a9ba1e7beb22112ef9acb
  }
  
  ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tensor * cur, std::vector<ggml_tensor *> & blocks,
-@@ -468,7 +458,14 @@ void llama_model_inkling2::graph::build_output(ggml_tensor * cur, const std::vec
+@@ -475,7 +465,14 @@ void llama_model_inkling2::graph::build_output(ggml_tensor * cur, const std::vec
  }
  
  llama_model_inkling2::graph::graph(const llm_graph_params & params) : llm_graph_context(params) {
@@ -463,10 +463,10 @@ index a60780d6a2de86326e04cc182424727cb3a26468..180b080a599056bd68e964d7a392722b
      }
  }
 diff --git a/src/models/models.h b/src/models/models.h
-index fa83389204a2df78d40d73cada468ab4cbb3e4ed..c33f18e60fcfd8e0dcee1e0d31b942715aebef8b 100644
+index be861d60403d328e0d1d375609e44388fd7bf833..75c2421cb73cd5d2582ce42d3d170405ace4c999 100644
 --- a/src/models/models.h
 +++ b/src/models/models.h
-@@ -1871,13 +1871,16 @@ struct llama_model_dflash : public llama_model_base {
+@@ -1875,13 +1875,16 @@ struct llama_model_dflash : public llama_model_base {
          // DSpine pre-write state of the last layer, read again by the lattice
          dspine_stash dspine;
  
@@ -484,7 +484,7 @@ index fa83389204a2df78d40d73cada468ab4cbb3e4ed..c33f18e60fcfd8e0dcee1e0d31b94271
          ggml_tensor * build_logits(ggml_tensor * cur);
          ggml_tensor * build_rope(ggml_tensor * cur, ggml_tensor * pos, int il);
      };
-@@ -1914,14 +1917,13 @@ struct llama_model_dflash : public llama_model_base {
+@@ -1918,14 +1921,13 @@ struct llama_model_dflash : public llama_model_base {
  
      // graph helpers shared by the backbones
      static ggml_tensor * build_inject_inp(llm_graph_context & g, const llama_model & model);
@@ -501,7 +501,7 @@ index fa83389204a2df78d40d73cada468ab4cbb3e4ed..c33f18e60fcfd8e0dcee1e0d31b94271
  
      std::unique_ptr<llm_graph_context> build_arch_graph(const llm_graph_params & params) const override;
  };
-@@ -2869,8 +2871,8 @@ struct llama_model_inkling2 : public llama_model_base {
+@@ -2897,8 +2899,8 @@ struct llama_model_inkling2 : public llama_model_base {
          struct no_build {};
          graph(const llm_graph_params & params, no_build) : llm_graph_context(params) {}
  
@@ -512,7 +512,7 @@ index fa83389204a2df78d40d73cada468ab4cbb3e4ed..c33f18e60fcfd8e0dcee1e0d31b94271
          // cache slot il of physical layer ip; messages [LOOP_CTRL_COUNT, n_embd, n_tokens] are mixed into its inputs
          ggml_tensor * build_layer(int il, int ip, ggml_tensor * cur, std::vector<ggml_tensor *> & blocks,
                  ggml_tensor * messages = nullptr, const loop_layer * loop = nullptr);
-@@ -2914,6 +2916,11 @@ struct llama_model_inkling2_loop : public llama_model_inkling2 {
+@@ -2942,6 +2944,11 @@ struct llama_model_inkling2_loop : public llama_model_inkling2 {
  
      struct graph : public llama_model_inkling2::graph {
          graph(const llm_graph_params & params);

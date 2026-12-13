@@ -9,7 +9,7 @@ separately and remain outside the primary decoder stage interval.
 
 ---
 diff --git a/src/models/deepseek4.cpp b/src/models/deepseek4.cpp
-index 7fc139050734338fa4073f7af9d442fec681b268..7754937aadc8d6e83cc2e0bbb9b95c202aad4af9 100644
+index 657cf172714fec02ba540ea1c6fc97331acd8380..ca2c2472588d9fa71ab22f285cd82f33209667a5 100644
 --- a/src/models/deepseek4.cpp
 +++ b/src/models/deepseek4.cpp
 @@ -1220,6 +1220,8 @@ llama_model_deepseek4::graph::graph(const llm_graph_params & params) :

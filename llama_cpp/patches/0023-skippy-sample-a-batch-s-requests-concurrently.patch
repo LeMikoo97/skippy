@@ -1,4 +1,4 @@
-From 6c0921cf784408859f1be351a216a8f30b917b47 Mon Sep 17 00:00:00 2001
+From 14ba312a9f9c3ad2c961e37f9a9b705c63ae7cfa Mon Sep 17 00:00:00 2001
 From: Jared Wyles <jared.wyles@gmail.com>
 Date: Thu, 5 Nov 2026 01:00:00 +1100
 Subject: [PATCH] skippy: sample a batch's requests concurrently
@@ -77,10 +77,10 @@ index 9321a210276735bd66baaf3fac66c17aec3b47a9..e17e72c3154184acc50b205442799487
          NAME skippy_generate_qwen3_fixture
          COMMAND skippy-model-fixture-generator
 diff --git a/src/llama-context.cpp b/src/llama-context.cpp
-index 26e1a100cc67977e07f6cc0793ad1d96d5b33624..8e53a0d5f3e8b6fe91ee2d105954316df0c4ed07 100644
+index a177de0c1cebdf407621a6340f5edc7a51739868..dc797e95b651bf7685b9c01de25b551e51873774 100644
 --- a/src/llama-context.cpp
 +++ b/src/llama-context.cpp
-@@ -1020,8 +1020,26 @@ void llama_context::sched_reserve(const skippy_graph_build_inputs & graph_build_
+@@ -1011,8 +1011,26 @@ void llama_context::sched_reserve(const skippy_graph_build_inputs & graph_build_
              __func__, (t_end_us - t_start_us)/1000.0, ggml_backend_sched_get_n_copies(sched.get()));
  }
  
@@ -108,7 +108,7 @@ index 26e1a100cc67977e07f6cc0793ad1d96d5b33624..8e53a0d5f3e8b6fe91ee2d105954316d
          return;
      }
  
-@@ -3022,6 +3040,9 @@ bool llama_context::extract_layer_inputs(const llm_graph_result * res, size_t to
+@@ -3072,6 +3090,9 @@ bool llama_context::extract_layer_inputs(const llm_graph_result * res, size_t to
  }
  
  void llama_context::output_reorder() {
@@ -119,7 +119,7 @@ index 26e1a100cc67977e07f6cc0793ad1d96d5b33624..8e53a0d5f3e8b6fe91ee2d105954316d
      const uint64_t n_embd     = model.hparams.n_embd;
      const uint64_t n_embd_out = model.hparams.n_embd_out();
 diff --git a/src/llama-context.h b/src/llama-context.h
-index 75cea4e84b48484ab40020c4508219d9ee97acb3..e09428d41be74052aadb0b914977b376c7b3e6be 100644
+index a06215180b4b15533a710a7cab8dd54b846ed5f1..e93a8f13fade523db407960d94038774555f8125 100644
 --- a/src/llama-context.h
 +++ b/src/llama-context.h
 @@ -66,6 +66,36 @@ struct llama_memory_buffer {

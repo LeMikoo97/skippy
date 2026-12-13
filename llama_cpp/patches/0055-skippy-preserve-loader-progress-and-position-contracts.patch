@@ -1,4 +1,4 @@
-From 312d12aebbb0d73645ca3c87234e204237b5bdb6 Mon Sep 17 00:00:00 2001
+From 4e4543207a0f9af6c98f213ebdaf4e5a7c82c02d Mon Sep 17 00:00:00 2001
 From: Skippy CI <ci@skippy.local>
 Date: Wed, 25 Nov 2026 11:11:17 +1100
 Subject: [PATCH] skippy: preserve loader, sampling and position contracts
@@ -31,12 +31,12 @@ index fc5dcd3894938bfe35a9957d8295b95ba93a4910..6f8a934844112295a656a7bd33f7326d
  
  enum skippy_kv_page_codec {
 diff --git a/src/llama-context.cpp b/src/llama-context.cpp
-index 706b35ce07d944745076181e4ceee66ddb186b63..5d106837bf2cd451fa5f2339ebb7dcf128577a8d 100644
+index d7b59b1541c37fe746f6e8320a29944aabca1053..05752506ae65864519038928185aa426c445a8d0 100644
 --- a/src/llama-context.cpp
 +++ b/src/llama-context.cpp
-@@ -2427,11 +2427,6 @@ int llama_context::decode(
- 
-     GGML_ASSERT((cparams.causal_attn || cparams.n_ubatch >= n_tokens_all) && "non-causal attention requires n_ubatch >= n_tokens");
+@@ -2472,11 +2472,6 @@ int llama_context::decode(
+         return -1;
+     }
  
 -    if (t_compute_start_us == 0) {
 -        t_compute_start_us = ggml_time_us();
@@ -45,8 +45,8 @@ index 706b35ce07d944745076181e4ceee66ddb186b63..5d106837bf2cd451fa5f2339ebb7dcf1
 -
      // TODO: this clear of the buffer can easily be forgotten - need something better
      // sync first so any in-flight async copies into embd_seq complete before it is freed
-     if (!embd_seq.empty()) {
-@@ -2441,6 +2436,12 @@ int llama_context::decode(
+     if (!embd_seq.empty() || !embd_span.empty()) {
+@@ -2487,6 +2482,12 @@ int llama_context::decode(
      output_swaps.clear();
      embd_batch_idxs.clear();
  
@@ -59,7 +59,7 @@ index 706b35ce07d944745076181e4ceee66ddb186b63..5d106837bf2cd451fa5f2339ebb7dcf1
      sched_reserve(graph_build_inputs);
  
      bool did_optimize = false;
-@@ -5076,7 +5077,7 @@ llama_context * llama_init_from_model_with_graph_inputs(
+@@ -5146,7 +5147,7 @@ llama_context * llama_init_from_model_with_graph_inputs(
      }
  
      if (params.ctx_type == LLAMA_CONTEXT_TYPE_MTP &&
@@ -69,10 +69,10 @@ index 706b35ce07d944745076181e4ceee66ddb186b63..5d106837bf2cd451fa5f2339ebb7dcf1
          return nullptr;
      }
 diff --git a/src/llama-kv-cache.cpp b/src/llama-kv-cache.cpp
-index e86784f5ac618bfc895c919118bf01ad412d2dd2..c030afcfe3822f9baf928f957f71cb88f20e7df2 100644
+index fab112d39aa78e7195e4973a037d29ddbd1b2e08..b3a71a0d0b67fdb0e1de6b9efc6d978d05b6235b 100644
 --- a/src/llama-kv-cache.cpp
 +++ b/src/llama-kv-cache.cpp
-@@ -2000,6 +2000,18 @@ bool llama_kv_cache::stage_export_kv_page(
+@@ -2019,6 +2019,18 @@ bool llama_kv_cache::stage_export_kv_page(
          return false;
      }
  
@@ -91,7 +91,7 @@ index e86784f5ac618bfc895c919118bf01ad412d2dd2..c030afcfe3822f9baf928f957f71cb88
      std::vector<const kv_layer *> selected;
      selected.reserve(layers.size());
      uint32_t k_row_bytes = 0;
-@@ -2091,6 +2103,9 @@ bool llama_kv_cache::stage_export_kv_page(
+@@ -2110,6 +2122,9 @@ bool llama_kv_cache::stage_export_kv_page(
      out_desc->k_idx_row_bytes = k_idx_row_bytes;
      out_desc->payload_bytes = payload_bytes;
      out_desc->flags = v_trans ? SKIPPY_KV_PAGE_FLAG_V_TRANSPOSED : 0;
@@ -101,7 +101,7 @@ index e86784f5ac618bfc895c919118bf01ad412d2dd2..c030afcfe3822f9baf928f957f71cb88
      if (k_idx_row_bytes > 0) {
          out_desc->flags |= SKIPPY_KV_PAGE_FLAG_HAS_K_IDX;
      }
-@@ -2177,6 +2192,10 @@ bool llama_kv_cache::stage_import_kv_page(
+@@ -2196,6 +2211,10 @@ bool llama_kv_cache::stage_import_kv_page(
          error = "unsupported native KV page descriptor version";
          return false;
      }
@@ -113,7 +113,7 @@ index e86784f5ac618bfc895c919118bf01ad412d2dd2..c030afcfe3822f9baf928f957f71cb88
              desc.layer_end <= desc.layer_start ||
              static_cast<uint32_t>(desc.layer_end) > hparams.n_layer_all ||
 diff --git a/src/llama-model-loader.cpp b/src/llama-model-loader.cpp
-index 783705c0e3533c7284d60c806ddd0f942be37e2d..4da8cde42878f662f3472a84d9cfac374396a7f4 100644
+index 0919fd6237d100383d4f9287cef00c90200d3058..f79e358a091074ba96909854f2e344b5884b0998 100644
 --- a/src/llama-model-loader.cpp
 +++ b/src/llama-model-loader.cpp
 @@ -1788,7 +1788,10 @@ void llama_model_loader::init_mappings(bool prefetch, llama_mlocks * mlock_mmaps
@@ -129,7 +129,7 @@ index 783705c0e3533c7284d60c806ddd0f942be37e2d..4da8cde42878f662f3472a84d9cfac37
                      tensor != nullptr;
                      tensor = ggml_get_next_tensor(ctx.get(), tensor)) {
 diff --git a/src/skippy/model_loading.cpp b/src/skippy/model_loading.cpp
-index 5f100aa461bc9b0f2dfd47e84d681b016c052551..364ae850e8455830c3d9b12b5be119239d86b5ea 100644
+index be593a716480fc97069aadba3aece0b49cc45eb4..46aef094386d423dc4ec1137e66e2391a12f773d 100644
 --- a/src/skippy/model_loading.cpp
 +++ b/src/skippy/model_loading.cpp
 @@ -534,7 +534,7 @@ static bool skippy_should_create_native_mtp_sidecar(
@@ -205,10 +205,10 @@ index db4a27bd227e6b84c29ae9b5628ab3dcc356f391..9d465e25f0336754cd56a19bd3cc21a6
              if (grammar) {
                  for (const bool lazy : {false, true}) {
 diff --git a/tests/test-batch-alloc.cpp b/tests/test-batch-alloc.cpp
-index 93f8e4ef5ee64bec5fe9aff304cff8a9a56896bc..2636db5aed57d43b7d856b13a1809ce206d11810 100644
+index ceb1264b86e2bd94bd73ba661585ac7664ead542..b03b734a7e20f11ec39fab5888743f3d9a5a4e45 100644
 --- a/tests/test-batch-alloc.cpp
 +++ b/tests/test-batch-alloc.cpp
-@@ -926,6 +926,36 @@ static void test_mrope(testing & t) {
+@@ -1001,6 +1001,36 @@ static void test_mrope(testing & t) {
  static void test_compat(testing & t) {
      llama_vocab vocab;
  

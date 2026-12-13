@@ -9,7 +9,7 @@ separately and remain outside the primary decoder stage interval.
 
 ---
 diff --git a/src/models/spark2-5.cpp b/src/models/spark2-5.cpp
-index c9076402a38cfa7511df5d02587f9dd8667ee7c6..a4c655bb35459508fb07c03043048547c1cdce5d 100644
+index 2824c9289ff91ab457be83c1d6f4a1e06716230c..f14c83487fbdc787981538be72f85cedc2da976a 100644
 --- a/src/models/spark2-5.cpp
 +++ b/src/models/spark2-5.cpp
 @@ -67,6 +67,8 @@ llama_model_spark2_5::graph::graph(const llm_graph_params & params) : llm_graph_
@@ -21,7 +21,7 @@ index c9076402a38cfa7511df5d02587f9dd8667ee7c6..a4c655bb35459508fb07c03043048547
          ggml_tensor * inpSA = inpL;
          ggml_tensor * cur = build_norm(inpL, model.layers[il].attn_norm, nullptr, LLM_NORM_RMS, il);
          cb(cur, "attn_norm", il);
-@@ -125,6 +127,7 @@ llama_model_spark2_5::graph::graph(const llm_graph_params & params) : llm_graph_
+@@ -126,6 +128,7 @@ llama_model_spark2_5::graph::graph(const llm_graph_params & params) : llm_graph_
          cb(cur, "l_out", il);
  
          inpL = cur;

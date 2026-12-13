@@ -1,4 +1,4 @@
-From 19b9e086a5ba804892a5611206c327ebe2f30622 Mon Sep 17 00:00:00 2001
+From 8ec997b4a16f593dadcb8608248b1c0a4c38b091 Mon Sep 17 00:00:00 2001
 From: Skippy CI <ci@skippy.local>
 Date: Mon, 30 Nov 2026 10:05:49 +1100
 Subject: [PATCH] skippy: preserve LoRA and expert-scale layouts across b12843
@@ -26,10 +26,10 @@ index 1985b193a40d2ab166dd58cf983c70a7ded75fe8..3ef703016283a8a3d0806019c4e9584a
      add_executable(skippy-graph-build-inputs
          skippy/tests/graph_build_inputs.cpp)
 diff --git a/src/llama-graph.cpp b/src/llama-graph.cpp
-index 4bb2489eb84cfddc7f78bba201fee272f31a3b74..49229263a58c6fe971a451e4fca257a3fa77ebd4 100644
+index ff93c4a031daa6ed5ec1bfa2b1d1ca611f17dc42..179efa015dcdb6e9d883b94c63f3e45e5505ed40 100644
 --- a/src/llama-graph.cpp
 +++ b/src/llama-graph.cpp
-@@ -2483,31 +2483,51 @@ ggml_tensor * llm_graph_context::build_lora_mm_id(
+@@ -2524,31 +2524,51 @@ ggml_tensor * llm_graph_context::build_lora_mm_id(
            ggml_tensor * w_s,
            ggml_tensor * slots,
                   bool   cached) const {

@@ -1,7 +1,7 @@
-From e8a4b5bdeceeea3ff24897b230f0b7e2767c3fd5 Mon Sep 17 00:00:00 2001
+From b4608f5627caf04cfe00f03e6e62e37f044916fb Mon Sep 17 00:00:00 2001
 From: Skippy contributors <ci@skippy.local>
 Date: Tue, 1 Dec 2026 13:25:16 +1100
-Subject: [PATCH 30/32] skippy: batch native KV page reads
+Subject: [PATCH] skippy: batch native KV page reads
 
 Skip backend fences for descriptor-only queries. Preserve the existing page
 layout while batching device reads for bounded groups of spans.
@@ -11,10 +11,10 @@ layout while batching device reads for bounded groups of spans.
  2 files changed, 35 insertions(+), 10 deletions(-)
 
 diff --git a/src/llama-kv-cache.cpp b/src/llama-kv-cache.cpp
-index 37e93beb3..a2441dafd 100644
+index 755e878fc134251754463fc79a50211cfbbcec7e..59020bacf07d1a0a7e18260fe0e45cb9a1f65e2b 100644
 --- a/src/llama-kv-cache.cpp
 +++ b/src/llama-kv-cache.cpp
-@@ -2323,13 +2323,36 @@ bool llama_kv_cache::stage_export_kv_page(
+@@ -2342,13 +2342,36 @@ bool llama_kv_cache::stage_export_kv_page(
      }
  
      const auto cell_runs = llama_kv_cache_cell_runs(cell_idxs);
@@ -54,7 +54,7 @@ index 37e93beb3..a2441dafd 100644
          }
      }
  
-@@ -2341,8 +2364,7 @@ bool llama_kv_cache::stage_export_kv_page(
+@@ -2360,8 +2383,7 @@ bool llama_kv_cache::stage_export_kv_page(
              auto * v = layer->v_stream[strm];
              for (const auto & run : cell_runs) {
                  const size_t run_bytes = static_cast<size_t>(run.count) * v_row_bytes;
@@ -64,7 +64,7 @@ index 37e93beb3..a2441dafd 100644
              }
          }
      } else {
-@@ -2356,8 +2378,7 @@ bool llama_kv_cache::stage_export_kv_page(
+@@ -2375,8 +2397,7 @@ bool llama_kv_cache::stage_export_kv_page(
                  for (const auto & run : cell_runs) {
                      const size_t run_bytes = static_cast<size_t>(run.count) * v_element_bytes;
                      const size_t src_offset = (static_cast<size_t>(run.first) + static_cast<size_t>(j) * cells.size()) * v_element_bytes;
@@ -74,7 +74,7 @@ index 37e93beb3..a2441dafd 100644
                  }
              }
          }
-@@ -2371,10 +2392,10 @@ bool llama_kv_cache::stage_export_kv_page(
+@@ -2390,10 +2411,10 @@ bool llama_kv_cache::stage_export_kv_page(
          auto * k_idx = layer->k_idx_stream[strm];
          for (const auto & run : cell_runs) {
              const size_t run_bytes = static_cast<size_t>(run.count) * k_idx_row_bytes;
@@ -88,7 +88,7 @@ index 37e93beb3..a2441dafd 100644
      return true;
  }
 diff --git a/src/skippy/state.cpp b/src/skippy/state.cpp
-index 94429b3d8..1323bd48b 100644
+index 94429b3d8fa06a129464714276fd43cfd4bd3b64..1323bd48b1e5ee27332b7e47520ff445f1bb04fd 100644
 --- a/src/skippy/state.cpp
 +++ b/src/skippy/state.cpp
 @@ -433,7 +433,11 @@ enum skippy_status skippy_export_kv_page(
@@ -104,6 +104,3 @@ index 94429b3d8..1323bd48b 100644
      std::string error;
      bool ok = false;
      if (auto * iswa = skippy_get_iswa_cache(session)) {
--- 
-2.54.0 (Apple Git-157)
-

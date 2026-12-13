@@ -9,10 +9,10 @@ separately and remain outside the primary decoder stage interval.
 
 ---
 diff --git a/src/models/qwen35.cpp b/src/models/qwen35.cpp
-index a6099de1e8cdc4f52c7598d98def772a423aa68c..6f637186044c4630b75bb650acdff1697f216c70 100644
+index 5095443ff4f9a48dc008168fce38781e92ebe45d..e38f4fe4bf49bb3c49692532e32eab506cd11d19 100644
 --- a/src/models/qwen35.cpp
 +++ b/src/models/qwen35.cpp
-@@ -161,6 +161,8 @@ llama_model_qwen35::graph::graph(const llm_graph_params & params) :
+@@ -172,6 +172,8 @@ llama_model_qwen35::graph::graph(const llm_graph_params & params) :
  
      // MTP/NextN layers are loaded as extra decoder blocks but not executed in the main pass.
      for (int il = 0; il < n_layer; ++il) {
@@ -21,7 +21,7 @@ index a6099de1e8cdc4f52c7598d98def772a423aa68c..6f637186044c4630b75bb650acdff169
          res->t_layer_inp[il] = inpL;
  
          ggml_tensor * inpSA = inpL;
-@@ -208,6 +210,7 @@ llama_model_qwen35::graph::graph(const llm_graph_params & params) :
+@@ -219,6 +221,7 @@ llama_model_qwen35::graph::graph(const llm_graph_params & params) :
  
          // Input for next layer
          inpL = cur;

@@ -1,4 +1,4 @@
-From 51faa21157da606d0b098667d6b62aba0c80a744 Mon Sep 17 00:00:00 2001
+From c7c80112ec169f6d8f545186e23f132a10be144d Mon Sep 17 00:00:00 2001
 From: Skippy <build@skippy.local>
 Date: Fri, 20 Nov 2026 16:34:51 +1100
 Subject: [PATCH] skippy: remove callback-backed checkpoint serving
@@ -142,7 +142,7 @@ index 5d77f4804b3a34f9ccb7057d82846060c587ef37..00000000000000000000000000000000
 -
 -#endif // SKIPPY_MODEL_SOURCE_H
 diff --git a/src/CMakeLists.txt b/src/CMakeLists.txt
-index 6d41c77f9a7ac91e1794f0d08d5b5a150400a1a3..74622f4ea1d92b687ef84ee8b954ae9e24eb069d 100644
+index d7ffa156d33d658d91cbce2b8b054417de492eba..5ea10fa9a8ac58e05709d532c158a27ac39df697 100644
 --- a/src/CMakeLists.txt
 +++ b/src/CMakeLists.txt
 @@ -56,7 +56,6 @@ add_library(llama
@@ -210,10 +210,10 @@ index c772a376619df8ac204f51dd61eb59cc2169fa6d..8ac906c9ed4739bd32d8e6bf0ecce4ad
             SKIPPY_FEATURE_MODEL_LOAD_EVENTS_V2 |
             SKIPPY_FEATURE_KV_EVENTS |
 diff --git a/src/skippy/model_loading.cpp b/src/skippy/model_loading.cpp
-index 28fe55e76adbfc0fa33cfd9cb591bb44be563143..0e3b77c2bf52647ac21d2775e5df6c4fe33f7cd5 100644
+index 8f254325681f5502fe077b0ff76e12648e505d46..8e4a3c69accea3b3ff1d1b043e99a3a7cfa0c598 100644
 --- a/src/skippy/model_loading.cpp
 +++ b/src/skippy/model_loading.cpp
-@@ -35,12 +35,14 @@
+@@ -36,12 +36,14 @@
  #include <cstdlib>
  #include <cstring>
  #include <exception>
@@ -228,7 +228,7 @@ index 28fe55e76adbfc0fa33cfd9cb591bb44be563143..0e3b77c2bf52647ac21d2775e5df6c4f
  #include <thread>
  #include <unordered_set>
  #include <utility>
-@@ -982,6 +984,23 @@ enum skippy_status skippy_finish_model_open(
+@@ -1010,6 +1012,23 @@ enum skippy_status skippy_finish_model_open(
      return skippy_success(out_error);
  }
  
@@ -252,7 +252,7 @@ index 28fe55e76adbfc0fa33cfd9cb591bb44be563143..0e3b77c2bf52647ac21d2775e5df6c4f
  enum skippy_status skippy_model_open_impl(
          const char * path,
          const struct skippy_runtime_config * config,
-@@ -1004,6 +1023,11 @@ enum skippy_status skippy_model_open_impl(
+@@ -1032,6 +1051,11 @@ enum skippy_status skippy_model_open_impl(
      }
  
      *out_model = nullptr;
@@ -264,7 +264,7 @@ index 28fe55e76adbfc0fa33cfd9cb591bb44be563143..0e3b77c2bf52647ac21d2775e5df6c4f
      if (const char * message = skippy_validate_stage_plan_config(config)) {
          event_scope.emit_failure(SKIPPY_STATUS_INVALID_ARGUMENT, message);
          skippy_set_error(out_error, SKIPPY_STATUS_INVALID_ARGUMENT, message);
-@@ -1090,6 +1114,7 @@ enum skippy_status skippy_model_open_from_parts_impl(
+@@ -1118,6 +1142,7 @@ enum skippy_status skippy_model_open_from_parts_impl(
          skippy_set_error(out_error, SKIPPY_STATUS_INVALID_ARGUMENT, message);
          return SKIPPY_STATUS_INVALID_ARGUMENT;
      }
@@ -272,7 +272,7 @@ index 28fe55e76adbfc0fa33cfd9cb591bb44be563143..0e3b77c2bf52647ac21d2775e5df6c4f
      for (size_t i = 0; i < path_count; ++i) {
          if (paths[i] == nullptr) {
              const char * message = "package part path is null";
-@@ -1097,9 +1122,12 @@ enum skippy_status skippy_model_open_from_parts_impl(
+@@ -1125,9 +1150,12 @@ enum skippy_status skippy_model_open_from_parts_impl(
              skippy_set_error(out_error, SKIPPY_STATUS_INVALID_ARGUMENT, message);
              return SKIPPY_STATUS_INVALID_ARGUMENT;
          }

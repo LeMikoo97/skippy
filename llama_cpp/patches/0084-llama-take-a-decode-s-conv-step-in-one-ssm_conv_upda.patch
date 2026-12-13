@@ -1,4 +1,4 @@
-From 732cfefe7e6838b907f4701131256f0990aedb9f Mon Sep 17 00:00:00 2001
+From 25025f208c2d799b940d90491875e0741d61dcf5 Mon Sep 17 00:00:00 2001
 From: Skippy contributors <ci@skippy.local>
 Date: Tue, 1 Dec 2026 16:32:23 +1100
 Subject: [PATCH] llama: take a decode's conv step in one ssm_conv_update
@@ -130,7 +130,7 @@ index 4b47e8a0fcbf2e2de3c59dc75ff6a760992c32ac..17ed65fe78ccb395a9b38d68949bedcb
          llm_graph_input_rs *       inp,
          ggml_tensor *              conv_states_all,
 diff --git a/src/models/models.h b/src/models/models.h
-index d34c58c72c49b2abc7b97dbcb515d1bc1b3eedd6..79894ed8bcf95ff37bca871e92111a1ab66bd512 100644
+index 90dbdef89034138e720269fd42fb43758ea3abf4..d0c1b11ec2277c3edcfc1f94f5ba6cf315d07f2b 100644
 --- a/src/models/models.h
 +++ b/src/models/models.h
 @@ -80,6 +80,27 @@ struct llm_build_delta_net_base : public llm_graph_context {
@@ -161,7 +161,7 @@ index d34c58c72c49b2abc7b97dbcb515d1bc1b3eedd6..79894ed8bcf95ff37bca871e92111a1a
      ggml_tensor * build_kda_conv1d(
              llm_graph_input_rs * inp,
              ggml_tensor *        conv_states_all,
-@@ -3052,7 +3073,7 @@ struct llama_model_qwen35 : public llama_model_base {
+@@ -3080,7 +3101,7 @@ struct llama_model_qwen35 : public llama_model_base {
          // the delta net of group g, from the projections and states of the whole ubatch
          ggml_tensor * build_layer_attn_linear_group(
               llm_graph_input_rs * inp,
@@ -170,7 +170,7 @@ index d34c58c72c49b2abc7b97dbcb515d1bc1b3eedd6..79894ed8bcf95ff37bca871e92111a1a
                      ggml_tensor * ssm_states,
      const llm_delta_net_pending & pending,
                      ggml_tensor * z,
-@@ -3325,7 +3346,7 @@ struct llama_model_qwen35moe : public llama_model_base {
+@@ -3388,7 +3409,7 @@ struct llama_model_qwen35moe : public llama_model_base {
          // the delta net of group g, from the projections and states of the whole ubatch
          ggml_tensor * build_layer_attn_linear_group(
               llm_graph_input_rs * inp,
@@ -180,10 +180,10 @@ index d34c58c72c49b2abc7b97dbcb515d1bc1b3eedd6..79894ed8bcf95ff37bca871e92111a1a
      const llm_delta_net_pending & pending,
                      ggml_tensor * z,
 diff --git a/src/models/qwen35.cpp b/src/models/qwen35.cpp
-index f9b2365f1fc91609d1d4b9be1c919b68ef770356..a6099de1e8cdc4f52c7598d98def772a423aa68c 100644
+index 285419dc22c1bc526de247091b48dca78d40924d..5095443ff4f9a48dc008168fce38781e92ebe45d 100644
 --- a/src/models/qwen35.cpp
 +++ b/src/models/qwen35.cpp
-@@ -396,18 +396,17 @@ ggml_tensor * llama_model_qwen35::graph::build_layer_attn_linear(
+@@ -407,18 +407,17 @@ ggml_tensor * llama_model_qwen35::graph::build_layer_attn_linear(
      ggml_tensor * conv_states_all = mctx_cur->get_r_l(il);
      ggml_tensor * ssm_states_all  = mctx_cur->get_s_l(il);
  
@@ -204,7 +204,7 @@ index f9b2365f1fc91609d1d4b9be1c919b68ef770356..a6099de1e8cdc4f52c7598d98def772a
      }
  
      ggml_tensor * ssm_states = build_rs_in_place(inp, ssm_states_all, hparams.n_embd_s(), ubatch.n_seqs, skippy_state_kind::recurrent_ssm, il);
-@@ -417,7 +416,7 @@ ggml_tensor * llama_model_qwen35::graph::build_layer_attn_linear(
+@@ -428,7 +427,7 @@ ggml_tensor * llama_model_qwen35::graph::build_layer_attn_linear(
      ggml_tensor * output = nullptr;
  
      for (uint32_t ig = 0; ig < ubatch.n_groups(); ++ig) {
@@ -213,7 +213,7 @@ index f9b2365f1fc91609d1d4b9be1c919b68ef770356..a6099de1e8cdc4f52c7598d98def772a
  
          output = output ? ggml_concat(ctx0, output, output_g, 1) : output_g;
      }
-@@ -431,7 +430,7 @@ ggml_tensor * llama_model_qwen35::graph::build_layer_attn_linear(
+@@ -442,7 +441,7 @@ ggml_tensor * llama_model_qwen35::graph::build_layer_attn_linear(
  
  ggml_tensor * llama_model_qwen35::graph::build_layer_attn_linear_group(
          llm_graph_input_rs *          inp,
@@ -222,7 +222,7 @@ index f9b2365f1fc91609d1d4b9be1c919b68ef770356..a6099de1e8cdc4f52c7598d98def772a
          ggml_tensor *                 ssm_states,
          const llm_delta_net_pending & pending,
          ggml_tensor *                 z,
-@@ -473,18 +472,10 @@ ggml_tensor * llama_model_qwen35::graph::build_layer_attn_linear_group(
+@@ -484,18 +483,10 @@ ggml_tensor * llama_model_qwen35::graph::build_layer_attn_linear_group(
  
      ggml_tensor * ssm_states_all = inp->mctx->get_s_l(il);
  
@@ -243,10 +243,10 @@ index f9b2365f1fc91609d1d4b9be1c919b68ef770356..a6099de1e8cdc4f52c7598d98def772a
      // Calculate the total conv dimension
      int64_t qkv_dim = head_k_dim * num_k_heads * 2 + head_v_dim * num_v_heads;
 diff --git a/src/models/qwen35moe.cpp b/src/models/qwen35moe.cpp
-index e2ea08ef094bce33803de659bcc4b14628aaefeb..6293fe888605ed900995803d52bf694d259bf7a4 100644
+index 763f14864d3baad91e4d9a42b592255435ce39fa..79b992079b81987aba8bb22d5ffac8b813390aac 100644
 --- a/src/models/qwen35moe.cpp
 +++ b/src/models/qwen35moe.cpp
-@@ -359,13 +359,12 @@ ggml_tensor * llama_model_qwen35moe::graph::build_layer_attn_linear(
+@@ -368,13 +368,12 @@ ggml_tensor * llama_model_qwen35moe::graph::build_layer_attn_linear(
      ggml_tensor * conv_states_all = mctx_cur->get_r_l(il);
      ggml_tensor * ssm_states_all  = mctx_cur->get_s_l(il);
  
@@ -261,7 +261,7 @@ index e2ea08ef094bce33803de659bcc4b14628aaefeb..6293fe888605ed900995803d52bf694d
  
      for (uint32_t ig = 0; ig < ubatch.n_groups(); ++ig) {
          const auto g = ubatch.group(ig);
-@@ -373,7 +372,7 @@ ggml_tensor * llama_model_qwen35moe::graph::build_layer_attn_linear(
+@@ -382,7 +381,7 @@ ggml_tensor * llama_model_qwen35moe::graph::build_layer_attn_linear(
          ggml_tensor * qkv_g = ggml_reshape_3d(ctx0, build_group_tokens(qkv_mixed, g), qkv_mixed->ne[0], g.n_seq_tokens, g.n_seqs);
          cb(qkv_g, "linear_attn_qkv_mixed", il);
  
@@ -270,7 +270,7 @@ index e2ea08ef094bce33803de659bcc4b14628aaefeb..6293fe888605ed900995803d52bf694d
      }
  
      ggml_tensor * ssm_states = build_rs_in_place(inp, ssm_states_all, hparams.n_embd_s(), ubatch.n_seqs, skippy_state_kind::recurrent_ssm, il);
-@@ -383,7 +382,7 @@ ggml_tensor * llama_model_qwen35moe::graph::build_layer_attn_linear(
+@@ -392,7 +391,7 @@ ggml_tensor * llama_model_qwen35moe::graph::build_layer_attn_linear(
      ggml_tensor * output = nullptr;
  
      for (uint32_t ig = 0; ig < ubatch.n_groups(); ++ig) {
@@ -279,7 +279,7 @@ index e2ea08ef094bce33803de659bcc4b14628aaefeb..6293fe888605ed900995803d52bf694d
  
          output = output ? ggml_concat(ctx0, output, output_g, 1) : output_g;
      }
-@@ -397,7 +396,7 @@ ggml_tensor * llama_model_qwen35moe::graph::build_layer_attn_linear(
+@@ -406,7 +405,7 @@ ggml_tensor * llama_model_qwen35moe::graph::build_layer_attn_linear(
  
  ggml_tensor * llama_model_qwen35moe::graph::build_layer_attn_linear_group(
          llm_graph_input_rs *          inp,
@@ -288,7 +288,7 @@ index e2ea08ef094bce33803de659bcc4b14628aaefeb..6293fe888605ed900995803d52bf694d
          ggml_tensor *                 ssm_states,
          const llm_delta_net_pending & pending,
          ggml_tensor *                 z,
-@@ -433,18 +432,10 @@ ggml_tensor * llama_model_qwen35moe::graph::build_layer_attn_linear_group(
+@@ -442,18 +441,10 @@ ggml_tensor * llama_model_qwen35moe::graph::build_layer_attn_linear_group(
  
      ggml_tensor * ssm_states_all = inp->mctx->get_s_l(il);
  

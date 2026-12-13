@@ -1,4 +1,4 @@
-From ad5949bb6ae8a5e12078587bffb52d1d0021e549 Mon Sep 17 00:00:00 2001
+From be2bb88a78ffcead532aea2eff48046f5ff160f6 Mon Sep 17 00:00:00 2001
 From: Skippy CI <ci@skippy.local>
 Date: Wed, 25 Nov 2026 13:04:07 +1100
 Subject: [PATCH] skippy: keep the text chat bridge compatible with token-aware
@@ -14,7 +14,7 @@ Subject: [PATCH] skippy: keep the text chat bridge compatible with token-aware
  create mode 100644 tests/test-skippy-chat.cpp
 
 diff --git a/common/chat.cpp b/common/chat.cpp
-index c144697de6ee5b3485c7a60066bbbbec8bbd9e39..5a44cec445069f962c31b371ff6b7664512b32b9 100644
+index 637f73bc6c8da31c1203104fe50bfe4a49232425..20354338f75ba314ede5b5672fb74e0e118af6c0 100644
 --- a/common/chat.cpp
 +++ b/common/chat.cpp
 @@ -391,6 +391,19 @@ common_chat_tool_choice common_chat_tool_choice_parse_oaicompat(const common_jso
@@ -38,10 +38,10 @@ index c144697de6ee5b3485c7a60066bbbbec8bbd9e39..5a44cec445069f962c31b371ff6b7664
      common_chat_templates_inputs inputs;
      inputs.reasoning_format = COMMON_REASONING_FORMAT_DEEPSEEK;
 diff --git a/common/chat.h b/common/chat.h
-index c799a04ee0990f452c46923413b5933d89d69011..41875db07e4a7a0b610005d64fce4c4d414fef80 100644
+index b5c3db0832eda56c6e7ee0f49560863201761a76..bf1c711f499b11357ee8a4f2f25f18b85640a24c 100644
 --- a/common/chat.h
 +++ b/common/chat.h
-@@ -486,6 +486,7 @@ const char *            common_reasoning_format_name(common_reasoning_format for
+@@ -497,6 +497,7 @@ const char *            common_reasoning_format_name(common_reasoning_format for
  common_reasoning_format common_reasoning_format_from_name(const std::string & format);
  
  common_chat_tool_choice common_chat_tool_choice_parse_oaicompat(const common_json & tool_choice, const std::vector<common_chat_tool> & tools);
@@ -63,7 +63,7 @@ index c3362e2a7f9a1d233ae734dc0329bd79c560da6b..d357342da14572a16fa4f27e49aca5de
          if (grammar != nullptr && grammar[0] != '\0') {
              params.grammar = grammar;
 diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
-index d79157d7f77ff6a82835efa8ad9627c0762ee343..64e6f1cca01e06c50eafdff2bea7fe950f123079 100644
+index ee665d22c0df5f3b42aa9661fda41b860d415f61..6236f1a00d65ef818fed25f42e1f5b554e2d1da1 100644
 --- a/tests/CMakeLists.txt
 +++ b/tests/CMakeLists.txt
 @@ -355,6 +355,11 @@ llama_test_cmd(python3

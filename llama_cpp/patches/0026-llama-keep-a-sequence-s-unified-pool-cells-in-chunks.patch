@@ -1,4 +1,4 @@
-From 0be2345ac17c5d59c486d753b77fc36aa5371a65 Mon Sep 17 00:00:00 2001
+From 3ca6b0981684741d4867c5b50566f3038a6b92b3 Mon Sep 17 00:00:00 2001
 From: Jared Wyles <jared.wyles@gmail.com>
 Date: Sat, 7 Nov 2026 21:27:50 +1100
 Subject: [PATCH] llama: keep a sequence's unified-pool cells in chunks
@@ -20,7 +20,7 @@ Claude-Session: https://claude.ai/code/session_01QA3dWey3RBtBgDz1Tery9Y
  3 files changed, 115 insertions(+)
 
 diff --git a/src/llama-kv-cache.cpp b/src/llama-kv-cache.cpp
-index 389b920d860cbfa3717a974ef0730650be001c92..fea9e839c997fe2af3ec8de6b98851ed0d59a93b 100644
+index 3660510662c2885f7d7219323ed25c966d37fcb7..0ea52a3c8f213e49809701b298dba10897c06452 100644
 --- a/src/llama-kv-cache.cpp
 +++ b/src/llama-kv-cache.cpp
 @@ -9,6 +9,7 @@
@@ -129,7 +129,7 @@ index 389b920d860cbfa3717a974ef0730650be001c92..fea9e839c997fe2af3ec8de6b98851ed
  
          // for continuous slots, we test that all tokens in the ubatch fit, starting from the current head
 diff --git a/src/llama-kv-cache.h b/src/llama-kv-cache.h
-index 0d683ec3e0630c7e3f353837686216752ab7ee71..a6da0bf9b2064f5a1d27ec3344b3fcb64a1793d4 100644
+index d73a2e623ecd5d4701c05b2f080a104b61593c2a..fdd7493133dcf5b48719d95e18a6404c971fbe32 100644
 --- a/src/llama-kv-cache.h
 +++ b/src/llama-kv-cache.h
 @@ -275,6 +275,13 @@ public:

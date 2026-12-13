@@ -1,4 +1,4 @@
-From 7d636470577be394a914c8e31f03a196dd6ac9c8 Mon Sep 17 00:00:00 2001
+From e094dace133abec1216c9f9de4a9c656541452ff Mon Sep 17 00:00:00 2001
 From: Daniel Winter <danielwinterw@gmail.com>
 Date: Fri, 16 Oct 2026 19:21:00 +0300
 Subject: [PATCH] feat(skippy): place routed experts of a block range in host
@@ -132,10 +132,10 @@ index 554d2bdd3be1a734c30fdd53ae7ef05658fb45e4..e3649e7135d8ae215f67e20a00896747
          const skippy_runtime_config * config,
          llama_context_params & params);
 diff --git a/src/skippy/model_loading.cpp b/src/skippy/model_loading.cpp
-index 60a27669fb6a2ef80651e41bc79de1da494a43a8..7305cc5298062b5c70b2c38136a14afbfda8805e 100644
+index 17792e83376af2df4aa630e5168438e7b4d917a2..ef36e70047b8a5d5238a16483f6acfe0ff95d3f5 100644
 --- a/src/skippy/model_loading.cpp
 +++ b/src/skippy/model_loading.cpp
-@@ -962,10 +962,12 @@ enum skippy_status skippy_model_open_impl(
+@@ -971,10 +971,12 @@ enum skippy_status skippy_model_open_impl(
      }
  
      llama_model_params params = llama_model_default_params();
@@ -148,7 +148,7 @@ index 60a27669fb6a2ef80651e41bc79de1da494a43a8..7305cc5298062b5c70b2c38136a14afb
      }
      if (event_scope.is_enabled()) {
          params.progress_callback = skippy_model_open_progress_callback;
-@@ -1052,10 +1054,12 @@ enum skippy_status skippy_model_open_from_parts_impl(
+@@ -1061,10 +1063,12 @@ enum skippy_status skippy_model_open_from_parts_impl(
      }
  
      llama_model_params params = llama_model_default_params();
@@ -161,7 +161,7 @@ index 60a27669fb6a2ef80651e41bc79de1da494a43a8..7305cc5298062b5c70b2c38136a14afb
      }
      if (event_scope.is_enabled()) {
          params.progress_callback = skippy_model_open_progress_callback;
-@@ -1129,9 +1133,11 @@ enum skippy_status skippy_model_attach_mtp_draft_model(
+@@ -1138,9 +1142,11 @@ enum skippy_status skippy_model_attach_mtp_draft_model(
      // The guard above already established an external MTP source, so this model
      // backs an LLAMA_CONTEXT_TYPE_MTP draft context and must retain MTP tensors.
      model_params.load_mtp = true;

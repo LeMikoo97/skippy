@@ -1,4 +1,4 @@
-From 0bd715e4b351b6a11c4e156281714f490323be3c Mon Sep 17 00:00:00 2001
+From 0dc44e8a1258e0d2b524cced10fb3138c181e276 Mon Sep 17 00:00:00 2001
 From: Skippy contributors <ci@skippy.local>
 Date: Mon, 23 Nov 2026 13:51:35 +1100
 Subject: [PATCH] Skip clearing reclaimed KV chunks fully overwritten by raw
@@ -29,7 +29,7 @@ index cd6340976c2ef21c2972b2e0c77b4756f480c028..86e25d60fa8197e71399745e012a6b13
      add_skippy_sampling_history_tests(granitehybrid skippy-noalloc-granite-hybrid-fixture recurrent)
  
 diff --git a/src/llama-kv-cache.cpp b/src/llama-kv-cache.cpp
-index 1962d3a7ab74342658ea406fd901189e03c6853e..e4ea262935b2f644aea7c79afd1646f205cb31d6 100644
+index 081993532cb3db8476b71e901dce15cfa82e62fb..9c20363e4194a1a01f3849407af540245fadeadf 100644
 --- a/src/llama-kv-cache.cpp
 +++ b/src/llama-kv-cache.cpp
 @@ -645,7 +645,7 @@ void llama_kv_cache::release_free_chunks(uint32_t stream) {
@@ -83,7 +83,7 @@ index 1962d3a7ab74342658ea406fd901189e03c6853e..e4ea262935b2f644aea7c79afd1646f2
      trace.set_value("bytes", (int64_t) bytes);
  }
  
-@@ -1521,7 +1538,7 @@ llama_kv_cache::slot_info llama_kv_cache::find_slot(const llama_ubatch & ubatch,
+@@ -1537,7 +1554,7 @@ llama_kv_cache::slot_info llama_kv_cache::find_slot(const llama_ubatch & ubatch,
      return res;
  }
  
@@ -92,7 +92,7 @@ index 1962d3a7ab74342658ea406fd901189e03c6853e..e4ea262935b2f644aea7c79afd1646f2
      // TODO: refactor [TAG_KV_CACHE_SHARE_CELLS]
      if (other) {
          return;
-@@ -1544,7 +1561,7 @@ void llama_kv_cache::apply_ubatch(const slot_info & sinfo, const llama_ubatch &
+@@ -1560,7 +1577,7 @@ void llama_kv_cache::apply_ubatch(const slot_info & sinfo, const llama_ubatch &
          if (top != idxs.end()) {
              clear_cells_through(*top);
          }
@@ -101,7 +101,7 @@ index 1962d3a7ab74342658ea406fd901189e03c6853e..e4ea262935b2f644aea7c79afd1646f2
      }
  
      for (uint32_t s = 0; s < sinfo.n_stream(); ++s) {
-@@ -2317,7 +2334,19 @@ bool llama_kv_cache::stage_import_kv_page(
+@@ -2336,7 +2353,19 @@ bool llama_kv_cache::stage_import_kv_page(
          error = "failed to allocate KV cache cells for imported page";
          return false;
      }
@@ -123,7 +123,7 @@ index 1962d3a7ab74342658ea406fd901189e03c6853e..e4ea262935b2f644aea7c79afd1646f2
      const auto cell_runs = llama_kv_cache_cell_runs(sinfo.idxs[0]);
      const char * src = static_cast<const char *>(input);
 diff --git a/src/llama-kv-cache.h b/src/llama-kv-cache.h
-index 6d5eccaf72a510e8b42f67bc7f20f646b2b8c8b3..1343a605fd045875eafcba8e032ecc06836252ed 100644
+index c4b68225065e7fe41ba48991468f9a19f6e5c45f..30cc282ea693309bddad38624dff35053ff31f2f 100644
 --- a/src/llama-kv-cache.h
 +++ b/src/llama-kv-cache.h
 @@ -304,7 +304,7 @@ public:

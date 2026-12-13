@@ -1,4 +1,4 @@
-From 30dd8fb5e2529173c8c878fe58c05844e6eec51e Mon Sep 17 00:00:00 2001
+From a225c3b9d00fd7b559c40884b02882b0b7530af0 Mon Sep 17 00:00:00 2001
 From: Jared Wyles <jared.wyles@gmail.com>
 Date: Thu, 12 Nov 2026 08:42:32 +1100
 Subject: [PATCH] llama: place each request's share of a batch together in the
@@ -31,7 +31,7 @@ Claude-Session: https://claude.ai/code/session_01QA3dWey3RBtBgDz1Tery9Y
  create mode 100644 tests/test-skippy-kv-place-together.cpp
 
 diff --git a/src/llama-kv-cache.cpp b/src/llama-kv-cache.cpp
-index 1053cebfe58bf82c484e90ca9518d6bfecf28bec..cb016ab007eba72cf073c43a1ed5ce59d0b7a692 100644
+index 7d6cf162afcc2d279e4115a7f226a84cb9287224..591b31cb9474ceed1be4708a4d46e906154344bc 100644
 --- a/src/llama-kv-cache.cpp
 +++ b/src/llama-kv-cache.cpp
 @@ -1251,79 +1251,18 @@ bool llama_kv_cache::update(llama_context * lctx, bool do_shift, const stream_co
@@ -266,7 +266,7 @@ index 94caf7c83d2f13b6e879905d3f0de2658a027362..d30090efd63eb042f97f5dafd00d4870
  
      // note: call only if the cell is not empty
 diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
-index 26fe9aa16111bcb8d91f7bf0428fbd8a19650a24..4189d102dead13cc2a14bf48e8d76d67ae1dc9ba 100644
+index 637c141f436dfcf8fa5c1c2a81f3a57d8b6431b4..e8832c79e1b6ea38f8fb7ef81f0bf75875b7c5b8 100644
 --- a/tests/CMakeLists.txt
 +++ b/tests/CMakeLists.txt
 @@ -194,6 +194,7 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)

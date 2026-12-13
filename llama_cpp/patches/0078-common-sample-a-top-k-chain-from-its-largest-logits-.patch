@@ -1,4 +1,4 @@
-From de65a40fb817e09225f0b226266a0c6ed85ecd7f Mon Sep 17 00:00:00 2001
+From 95dd84dba3ef97e17a41a0353685cd99d90de0ce Mon Sep 17 00:00:00 2001
 From: Skippy contributors <ci@skippy.local>
 Date: Mon, 30 Nov 2026 21:20:10 +1100
 Subject: [PATCH] common: sample a top-k chain from its largest logits only

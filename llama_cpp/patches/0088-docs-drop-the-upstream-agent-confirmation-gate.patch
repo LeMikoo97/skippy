@@ -1,4 +1,4 @@
-From 00a3994d145916a5b536683248b39e6715dfa2e2 Mon Sep 17 00:00:00 2001
+From 0c0fe218b8981651f7bc5fa102d1d9c18387860d Mon Sep 17 00:00:00 2001
 From: Skippy contributors <ci@skippy.local>
 Date: Sat, 5 Dec 2026 09:15:52 +1100
 Subject: [PATCH] docs: drop the upstream agent confirmation gate
@@ -20,6 +20,3 @@ index eac59136b0e436ac50d933f4a72bd95fa127a951..1f42ab9df7786205d113e1d8b34e7499
  
  ## Code style
  
--- 
-2.56.0
-

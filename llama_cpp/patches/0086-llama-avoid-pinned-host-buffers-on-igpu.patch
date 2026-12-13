@@ -1,4 +1,4 @@
-From c9f561d0ef229712d74d382e3ff68595be6e6377 Mon Sep 17 00:00:00 2001
+From cc4638ff30637fa88fc189ee065992491771e9a6 Mon Sep 17 00:00:00 2001
 From: Skippy contributors <ci@skippy.local>
 Date: Mon, 7 Dec 2026 13:49:54 +1100
 Subject: [PATCH] llama: avoid pinned host buffers on integrated GPUs
@@ -22,10 +22,10 @@ Keep props.caps.host_buffer and ggml_backend_dev_host_buffer_type() intact so ll
  4 files changed, 18 insertions(+), 7 deletions(-)
 
 diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
-index bd8b33e9371587c54801e3b1a14b1a2120400f1c..0a01a036a5f3a82b76eb35af67eea39b2f35af89 100644
+index 2baa900eeb0ce7380907c438de04a9d418378227..5f437b0a81c58daf5a47e5ae7c489645ecef3098 100644
 --- a/ggml/src/ggml-cuda/ggml-cuda.cu
 +++ b/ggml/src/ggml-cuda/ggml-cuda.cu
-@@ -1188,6 +1188,7 @@ static void ggml_backend_cuda_buffer_set_tensor_n(ggml_backend_buffer_t buffer,
+@@ -1196,6 +1196,7 @@ static void ggml_backend_cuda_buffer_set_tensor_n(ggml_backend_buffer_t buffer,
      ggml_cuda_set_device(ctx->device);
  
      if (!ggml_cuda_pinned_memory_disabled() &&
@@ -33,7 +33,7 @@ index bd8b33e9371587c54801e3b1a14b1a2120400f1c..0a01a036a5f3a82b76eb35af67eea39b
              ggml_cuda_set_tensor_n(ctx->device, tensors, data, offsets, sizes, n_tensors)) {
          ggml_cuda_trace_batch_end(GGML_CUDA_SPAN_PREFIX "upload", span_start, sizes, n_tensors);
          return;
-@@ -1216,6 +1217,7 @@ static void ggml_backend_cuda_buffer_get_tensor_n(ggml_backend_buffer_t buffer,
+@@ -1224,6 +1225,7 @@ static void ggml_backend_cuda_buffer_get_tensor_n(ggml_backend_buffer_t buffer,
      ggml_cuda_set_device(ctx->device);
  
      if (!ggml_cuda_pinned_memory_disabled() &&
@@ -42,10 +42,10 @@ index bd8b33e9371587c54801e3b1a14b1a2120400f1c..0a01a036a5f3a82b76eb35af67eea39b
          ggml_cuda_trace_batch_end(GGML_CUDA_SPAN_PREFIX "download", span_start, sizes, n_tensors);
          return;
 diff --git a/src/llama-context.cpp b/src/llama-context.cpp
-index 6f820599c94c7dd0944bb762221bef7606bfae9e..798b7983cd191c36efec3b6bffaa61faa1c6d172 100644
+index 41200dbddbd33e0d54e70b6879810d306815530a..54ed001f921717b13f9a3909bd5727ef146b1f3b 100644
 --- a/src/llama-context.cpp
 +++ b/src/llama-context.cpp
-@@ -616,9 +616,11 @@ llama_context::llama_context(
+@@ -599,9 +599,11 @@ llama_context::llama_context(
              if (backend_type == GGML_BACKEND_DEVICE_TYPE_CPU && !model.devices.empty()) {
                  // use the host buffer of the first device CPU for faster transfer of the intermediate state
                  const auto & dev = model.devices[0];
@@ -60,7 +60,7 @@ index 6f820599c94c7dd0944bb762221bef7606bfae9e..798b7983cd191c36efec3b6bffaa61fa
                  }
              }
  
-@@ -2933,7 +2935,9 @@ uint32_t llama_context::output_reserve(int32_t n_outputs) {
+@@ -2983,7 +2985,9 @@ uint32_t llama_context::output_reserve(int32_t n_outputs) {
          auto * buft = ggml_backend_cpu_buffer_type();
          // try to use the host buffer of the device where the output tensor is allocated for faster transfer to system memory
          auto * output_dev = model.dev_output();
@@ -72,10 +72,10 @@ index 6f820599c94c7dd0944bb762221bef7606bfae9e..798b7983cd191c36efec3b6bffaa61fa
              buft = output_dev_host_buft;
          }
 diff --git a/src/llama-model.cpp b/src/llama-model.cpp
-index bf2f4d9669232bff4c8ae6f59b6d1b4cf6a0e69e..630944341e22f3b91002cfcb62871d2f389d7142 100644
+index 30c46ef90e129fae7fbb463e881bf1f43b14f691..3a5ad51eba1012d0a7586d667e0df729585717e2 100644
 --- a/src/llama-model.cpp
 +++ b/src/llama-model.cpp
-@@ -1353,6 +1353,9 @@ static buft_list_t make_cpu_buft_list(const std::vector<llama_device> & devices,
+@@ -1379,6 +1379,9 @@ static buft_list_t make_cpu_buft_list(const std::vector<llama_device> & devices,
      // function of the device to determine if it would benefit from being stored in a host buffer
      if (!no_host) {
          for (const auto & dev : devices) {
@@ -86,7 +86,7 @@ index bf2f4d9669232bff4c8ae6f59b6d1b4cf6a0e69e..630944341e22f3b91002cfcb62871d2f
              if (buft) {
                  buft_list.emplace_back(dev.dev, buft);
 diff --git a/src/skippy/model_loading.cpp b/src/skippy/model_loading.cpp
-index bff852b250086c5d863d1c6bd75c1efdc9aa8fac..12c343591d6580808ecc7c50d913763f0b1ffe7e 100644
+index 7c8d8c6fd1906f1428ae8022beda8d5d7e661963..8f254325681f5502fe077b0ff76e12648e505d46 100644
 --- a/src/skippy/model_loading.cpp
 +++ b/src/skippy/model_loading.cpp
 @@ -64,14 +64,16 @@ using json = nlohmann::ordered_json;

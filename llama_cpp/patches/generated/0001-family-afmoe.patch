@@ -9,7 +9,7 @@ separately and remain outside the primary decoder stage interval.
 
 ---
 diff --git a/src/models/afmoe.cpp b/src/models/afmoe.cpp
-index edd6160350cf36822739632b46ff28b11ac430c7..faaf4e3621740c6b02ca8583691e6e0c166d1cc1 100644
+index 9238d781f488e310fc08209a9a831677d1415d5f..315ec7134d24ad4dea8b7e9733e7b7da7cf70a43 100644
 --- a/src/models/afmoe.cpp
 +++ b/src/models/afmoe.cpp
 @@ -130,6 +130,8 @@ llama_model_afmoe::graph::graph(const llm_graph_params & params) : llm_graph_con

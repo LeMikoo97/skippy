@@ -1,7 +1,7 @@
-From 932f146e4a1b023bce15a96a89c3ab40185dcc91 Mon Sep 17 00:00:00 2001
+From ae4fc492768c122cd94f3df1b5c17bbacf193e3c Mon Sep 17 00:00:00 2001
 From: Skippy CI <ci@skippy.local>
 Date: Tue, 8 Dec 2026 11:16:43 +1100
-Subject: [PATCH 29/32] skippy: import raw KV pages from borrowed chunks
+Subject: [PATCH] skippy: import raw KV pages from borrowed chunks
 
 ---
  include/skippy/state.h | 18 ++++++++++
@@ -11,7 +11,7 @@ Subject: [PATCH 29/32] skippy: import raw KV pages from borrowed chunks
  4 files changed, 153 insertions(+), 21 deletions(-)
 
 diff --git a/include/skippy/state.h b/include/skippy/state.h
-index b2c52a346..da9896932 100644
+index b2c52a3468bef100d60929a8c34c19560740008e..da9896932737a2801ac5e92e138aeb82c1ff6b0c 100644
 --- a/include/skippy/state.h
 +++ b/include/skippy/state.h
 @@ -275,6 +275,24 @@ LLAMA_API enum skippy_status skippy_import_kv_page(
@@ -40,10 +40,10 @@ index b2c52a346..da9896932 100644
  LLAMA_API enum skippy_status skippy_import_cachegen_kv_page_v1(
          struct skippy_session * session,
 diff --git a/src/llama-kv-cache.cpp b/src/llama-kv-cache.cpp
-index 6db5e5b0e..37e93beb3 100644
+index dc12fa1e88129399dde078ae5bc09a32a66005d2..755e878fc134251754463fc79a50211cfbbcec7e 100644
 --- a/src/llama-kv-cache.cpp
 +++ b/src/llama-kv-cache.cpp
-@@ -2386,11 +2386,54 @@ bool llama_kv_cache::stage_import_kv_page(
+@@ -2405,11 +2405,54 @@ bool llama_kv_cache::stage_import_kv_page(
          size_t input_bytes,
          std::string & error,
          bool validate_only) {
@@ -99,7 +99,7 @@ index 6db5e5b0e..37e93beb3 100644
      if (desc.version != 1) {
          error = "unsupported native KV page descriptor version";
          return false;
-@@ -2490,6 +2533,20 @@ bool llama_kv_cache::stage_import_kv_page(
+@@ -2509,6 +2552,20 @@ bool llama_kv_cache::stage_import_kv_page(
          error = "native KV page descriptor payload size is inconsistent";
          return false;
      }
@@ -120,7 +120,7 @@ index 6db5e5b0e..37e93beb3 100644
      if (validate_only) {
          return true;
      }
-@@ -2576,13 +2633,12 @@ bool llama_kv_cache::stage_import_kv_page(
+@@ -2595,13 +2652,12 @@ bool llama_kv_cache::stage_import_kv_page(
      apply_ubatch(sinfo, ubatch, overwrites_full_rows);
  
      const auto cell_runs = llama_kv_cache_cell_runs(sinfo.idxs[0]);
@@ -137,7 +137,7 @@ index 6db5e5b0e..37e93beb3 100644
          }
      }
  
-@@ -2594,9 +2650,8 @@ bool llama_kv_cache::stage_import_kv_page(
+@@ -2613,9 +2669,8 @@ bool llama_kv_cache::stage_import_kv_page(
              }
              auto * v = layer->v_stream[strm];
              for (const auto & run : cell_runs) {
@@ -149,7 +149,7 @@ index 6db5e5b0e..37e93beb3 100644
              }
          }
      } else {
-@@ -2608,10 +2663,8 @@ bool llama_kv_cache::stage_import_kv_page(
+@@ -2627,10 +2682,8 @@ bool llama_kv_cache::stage_import_kv_page(
              const uint32_t n_embd_v_gqa = hparams.n_embd_v_gqa(layer->il);
              for (uint32_t j = 0; j < n_embd_v_gqa; ++j) {
                  for (const auto & run : cell_runs) {
@@ -161,7 +161,7 @@ index 6db5e5b0e..37e93beb3 100644
                  }
              }
          }
-@@ -2622,14 +2675,13 @@ bool llama_kv_cache::stage_import_kv_page(
+@@ -2641,14 +2694,13 @@ bool llama_kv_cache::stage_import_kv_page(
          for (const auto * layer : selected) {
              auto * k_idx = layer->k_idx_stream[strm];
              for (const auto & run : cell_runs) {
@@ -180,7 +180,7 @@ index 6db5e5b0e..37e93beb3 100644
  
  static uint16_t skippy_cachegen_read_u16(const uint8_t * bytes) {
 diff --git a/src/llama-kv-cache.h b/src/llama-kv-cache.h
-index e4c3930b3..223d319d4 100644
+index 1cab62953610ddc2ed91af6df4ee85e6d5aaa3c9..326fd70075de564fea8c191ec43b507e3df630d6 100644
 --- a/src/llama-kv-cache.h
 +++ b/src/llama-kv-cache.h
 @@ -18,6 +18,7 @@ struct llama_hparams;
@@ -209,7 +209,7 @@ index e4c3930b3..223d319d4 100644
              llama_seq_id seq_id,
              const skippy_kv_page_desc & desc,
 diff --git a/src/skippy/state.cpp b/src/skippy/state.cpp
-index a36c31925..94429b3d8 100644
+index a36c31925ab4906d3dd1e5d59a216c497914d598..94429b3d8fa06a129464714276fd43cfd4bd3b64 100644
 --- a/src/skippy/state.cpp
 +++ b/src/skippy/state.cpp
 @@ -479,6 +479,18 @@ static bool skippy_validate_composite_desc(const skippy_kv_page_desc & desc, siz
@@ -291,6 +291,3 @@ index a36c31925..94429b3d8 100644
  }
  
  enum skippy_status skippy_import_cachegen_kv_page_v1(struct skippy_session *                  session,
--- 
-2.54.0 (Apple Git-157)
-

@@ -1,4 +1,4 @@
-From 0044d1c94f1bf536e856ea03249ab9e3450f6026 Mon Sep 17 00:00:00 2001
+From 410bff5c1e5da0468f45402ee24f63d03fee4424 Mon Sep 17 00:00:00 2001
 From: Daniel Winter <danielwinterw@gmail.com>
 Date: Wed, 28 Oct 2026 14:17:38 +1100
 Subject: [PATCH] skippy: size recurrent rollback for speculative verify
@@ -38,10 +38,10 @@ index bc4da9a07b869c11b4ec8d6e04c447632d7423eb..b570682ef1a9559bd0d76429908bd06d
  
  /** @brief Returns a C-safe runtime configuration with all derived-default controls set to auto. */
 diff --git a/src/llama-context.cpp b/src/llama-context.cpp
-index 52dfe91c75de4526f662d73b692346d23423fdf0..2657085306eae301b88dde6fa09f57c6e0cbf571 100644
+index 052bdaa64e688f612a6fbc1bfb096b63c5ad2c7d..667f2785724f25d2a9db53efc2bb3f64b25a2074 100644
 --- a/src/llama-context.cpp
 +++ b/src/llama-context.cpp
-@@ -2339,9 +2339,10 @@ int llama_context::decode(
+@@ -2364,9 +2364,10 @@ int llama_context::decode(
                  // are limited to one output row; a sampler on some other
                  // sequence of this context must not reject a multi-output
                  // batch (e.g. speculative verification) for this one.
@@ -56,10 +56,10 @@ index 52dfe91c75de4526f662d73b692346d23423fdf0..2657085306eae301b88dde6fa09f57c6
                  }
              }
 diff --git a/src/skippy/model_loading.cpp b/src/skippy/model_loading.cpp
-index 7305cc5298062b5c70b2c38136a14afbfda8805e..db5a69e38f4f32163ce796436501cfed76db1065 100644
+index ef36e70047b8a5d5238a16483f6acfe0ff95d3f5..0f0a6896200578ad9ece984a84e6a5c000fa45ae 100644
 --- a/src/skippy/model_loading.cpp
 +++ b/src/skippy/model_loading.cpp
-@@ -733,7 +733,13 @@ enum skippy_status skippy_finish_model_open(
+@@ -742,7 +742,13 @@ enum skippy_status skippy_finish_model_open(
      }
      if (llm_arch_is_recurrent(model->arch) || llm_arch_is_hybrid(model->arch)) {
          params.n_seq_max = std::max<uint32_t>(params.n_seq_max, std::max<uint32_t>(2, stage_model->lane_count * 2));

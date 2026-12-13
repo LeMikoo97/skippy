@@ -1,4 +1,4 @@
-From aa45286380532f6b88fc1c89af77e1c3acd467bd Mon Sep 17 00:00:00 2001
+From b392aff427acd6ff402acb6a919f1c5abc585eb9 Mon Sep 17 00:00:00 2001
 From: Jared Wyles <jared.wyles@gmail.com>
 Date: Wed, 2 Dec 2026 18:43:58 +1100
 Subject: [PATCH] skippy: pool fixed-size resident checkpoint buffers
@@ -158,7 +158,7 @@ index 956abcd060670f701a00c855b85ef97d9754fb51..e5e4955135728469013b50cf29444061
      uint32_t head = 0; // the location where the batch will be placed in the cache (see find_slot())
 diff --git a/src/skippy/checkpoint_pool.h b/src/skippy/checkpoint_pool.h
 new file mode 100644
-index 0000000000000000000000000000000000000000..f7d6443e99c1ebcefb82c3bfbd8042b7a1c492b4
+index 0000000000000000000000000000000000000000..0429fc2bb2510d4307d9d9820da87ef1018ff85c
 --- /dev/null
 +++ b/src/skippy/checkpoint_pool.h
 @@ -0,0 +1,184 @@
@@ -347,7 +347,7 @@ index 0000000000000000000000000000000000000000..f7d6443e99c1ebcefb82c3bfbd8042b7
 +    std::unique_ptr<slot_table> slots;
 +};
 diff --git a/src/skippy/model_loading.cpp b/src/skippy/model_loading.cpp
-index 364ae850e8455830c3d9b12b5be119239d86b5ea..1070d6851dd683f85e35216eb64bd10d1b12bec7 100644
+index 46aef094386d423dc4ec1137e66e2391a12f773d..f1def4caa13999cc633d734a87046f207b17d4fb 100644
 --- a/src/skippy/model_loading.cpp
 +++ b/src/skippy/model_loading.cpp
 @@ -12,6 +12,7 @@
@@ -378,7 +378,7 @@ index 364ae850e8455830c3d9b12b5be119239d86b5ea..1070d6851dd683f85e35216eb64bd10d
  static uint64_t skippy_runtime_event_timestamp_mono_ns() {
      const int64_t now_us = ggml_time_us();
      return now_us > 0 ? static_cast<uint64_t>(now_us) * UINT64_C(1000) : 0;
-@@ -797,6 +811,12 @@ enum skippy_status skippy_finish_model_open(
+@@ -806,6 +820,12 @@ enum skippy_status skippy_finish_model_open(
          return SKIPPY_STATUS_RUNTIME_ERROR;
      }
      skippy_apply_kv_memory_config(stage_model->ctx->get_memory(), config);

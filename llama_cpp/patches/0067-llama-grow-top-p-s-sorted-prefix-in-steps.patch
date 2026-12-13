@@ -1,4 +1,4 @@
-From 77c1e04fb95c30e12a9baa29d32ab5390e0b1f2b Mon Sep 17 00:00:00 2001
+From 14f66e3780b580aaee338cc262138a79cae9b2e1 Mon Sep 17 00:00:00 2001
 From: Skippy CI <ci@skippy.local>
 Date: Wed, 2 Dec 2026 18:36:56 +1100
 Subject: [PATCH] llama: grow top_p's sorted prefix in steps
@@ -40,7 +40,7 @@ index e52a94cd385e78ece504140bed8ef07c4189146d..8dedb8c5c595a2e79daa09b0b7345016
              pdata = buf_sort.data();
          }
 diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
-index 64e6f1cca01e06c50eafdff2bea7fe950f123079..7750ff482ebbd69f093e967a9b64b051dcdc9726 100644
+index 6236f1a00d65ef818fed25f42e1f5b554e2d1da1..deb348e4cae942d0df195bcbbc6b4a159208a0b6 100644
 --- a/tests/CMakeLists.txt
 +++ b/tests/CMakeLists.txt
 @@ -183,6 +183,7 @@ llama_build(${LLAMA_CONTEXT_TEST_SRC})

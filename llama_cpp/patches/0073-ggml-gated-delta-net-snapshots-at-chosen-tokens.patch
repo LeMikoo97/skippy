@@ -1,4 +1,4 @@
-From 4e1d856fe6ce9292faaa03db580cef09a591d4f9 Mon Sep 17 00:00:00 2001
+From 11f68ba3c3144b50182e9fd76702eb175e8f2196 Mon Sep 17 00:00:00 2001
 From: Skippy contributors <ci@skippy.local>
 Date: Sat, 28 Nov 2026 12:48:37 +1100
 Subject: [PATCH] ggml: gated delta net snapshots at chosen tokens
@@ -37,14 +37,14 @@ indices mirrored. Without the new op every path is unchanged.
  create mode 100644 tests/test-skippy-gdn-snapshots.cpp
 
 diff --git a/ggml/include/ggml-rpc.h b/ggml/include/ggml-rpc.h
-index 062d5004e8d478f2e7487fa4c98c0a2a966533f1..5f1444563fc478f32c9112353409aa2cd94cd3fe 100644
+index 998cdfe322320776a317c6d741a9d2273c31577f..cc4be722cf96baa09a7a7c81cb591bd9284359af 100644
 --- a/ggml/include/ggml-rpc.h
 +++ b/ggml/include/ggml-rpc.h
 @@ -8,10 +8,10 @@ extern "C" {
  
- #define RPC_PROTO_MAJOR_VERSION    10
+ #define RPC_PROTO_MAJOR_VERSION    11
  #define RPC_PROTO_MINOR_VERSION    0
--#define RPC_PROTO_PATCH_VERSION    2
+-#define RPC_PROTO_PATCH_VERSION    0
 +#define RPC_PROTO_PATCH_VERSION    3
  
  #ifdef  __cplusplus
@@ -54,7 +54,7 @@ index 062d5004e8d478f2e7487fa4c98c0a2a966533f1..5f1444563fc478f32c9112353409aa2c
  
  #define GGML_RPC_MAX_SERVERS       16
 diff --git a/ggml/include/ggml.h b/ggml/include/ggml.h
-index 4666b82d9b3ee98583b87181546a94a97a9d3593..b2f97c885a9f9c003ead05a673de160cff77b9c3 100644
+index f1a3b11b1f4308673759b60b57185b8d0c669993..a5c3872acc9dfc535ab68c3811546d57a7c87fa0 100644
 --- a/ggml/include/ggml.h
 +++ b/ggml/include/ggml.h
 @@ -410,6 +410,7 @@ extern "C" {
@@ -65,7 +65,7 @@ index 4666b82d9b3ee98583b87181546a94a97a9d3593..b2f97c885a9f9c003ead05a673de160c
          GGML_OP_LIGHTNING_INDEXER,
          GGML_OP_DSV4_HC_COMB,
          GGML_OP_DSV4_HC_PRE,
-@@ -2494,6 +2495,20 @@ extern "C" {
+@@ -2511,6 +2512,20 @@ extern "C" {
              int64_t               K),
          "use ggml_gated_delta_net_ext instead");
  
@@ -87,10 +87,10 @@ index 4666b82d9b3ee98583b87181546a94a97a9d3593..b2f97c885a9f9c003ead05a673de160c
      //
      // q:       [n_embd_idx, n_head_idx, n_batch, ne3 ]
 diff --git a/ggml/src/ggml-backend-meta.cpp b/ggml/src/ggml-backend-meta.cpp
-index a41682c5e3566460c9cc0ad701d34066b557d54e..1218e44c4e8ca542a32fe6f465ceca5e6f6da582 100644
+index 09c21002050e6d2c50012fe18776aaf84934c482..28ac473ac34e7b6819bc5de4d80fc075b1aca181 100644
 --- a/ggml/src/ggml-backend-meta.cpp
 +++ b/ggml/src/ggml-backend-meta.cpp
-@@ -887,7 +887,9 @@ static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state(
+@@ -889,7 +889,9 @@ static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state(
  
      auto handle_gated_delta_net = [&](const std::vector<ggml_backend_meta_split_state> & src_ss) -> ggml_backend_meta_split_state {
          // replay (src 6..9): the pending k, v and gates/betas are split by heads like k, v and g, n_rep is per seq
@@ -101,7 +101,7 @@ index a41682c5e3566460c9cc0ad701d34066b557d54e..1218e44c4e8ca542a32fe6f465ceca5e
          if (src_ss[0].axis == GGML_BACKEND_SPLIT_AXIS_MIRRORED && src_ss[1].axis == GGML_BACKEND_SPLIT_AXIS_MIRRORED &&
                  src_ss[2].axis == GGML_BACKEND_SPLIT_AXIS_MIRRORED && src_ss[3].axis == GGML_BACKEND_SPLIT_AXIS_MIRRORED &&
                  src_ss[4].axis == GGML_BACKEND_SPLIT_AXIS_MIRRORED && src_ss[5].axis == GGML_BACKEND_SPLIT_AXIS_MIRRORED) {
-@@ -1182,7 +1184,8 @@ static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state(
+@@ -1184,7 +1186,8 @@ static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state(
              case GGML_OP_SOLVE_TRI: {
                  split_state = handle_generic(src_ss, /*scalar_only =*/ true);
              } break;
@@ -112,7 +112,7 @@ index a41682c5e3566460c9cc0ad701d34066b557d54e..1218e44c4e8ca542a32fe6f465ceca5e
              } break;
              case GGML_OP_LIGHTNING_INDEXER: {
 diff --git a/ggml/src/ggml-cpu/ggml-cpu.c b/ggml/src/ggml-cpu/ggml-cpu.c
-index 39920c77bb8d70ae673fc758ee8731a4650a617b..957aacbb2b6f9d5826f77ccf84f53f459a5faba4 100644
+index 2dcb345ae7ac9bb1ba68a41dd44c5b6b9d7afdb0..ab901a7af3eca61ffd96d741575ad4a2e28798fe 100644
 --- a/ggml/src/ggml-cpu/ggml-cpu.c
 +++ b/ggml/src/ggml-cpu/ggml-cpu.c
 @@ -2240,6 +2240,7 @@ static void ggml_compute_forward(struct ggml_compute_params * params, struct ggm
@@ -145,10 +145,10 @@ index 39920c77bb8d70ae673fc758ee8731a4650a617b..957aacbb2b6f9d5826f77ccf84f53f45
                          cur = per_thread * sizeof(float) * n_tasks;
                      } break;
 diff --git a/ggml/src/ggml-cpu/ops.cpp b/ggml/src/ggml-cpu/ops.cpp
-index d01b6c11a905e38f1f298847a61278ab7eaeff82..d2a256843a63c86d066e01f0e3fead59c2a9100f 100644
+index 001c977cbc43fa9eb5a2b06975068f80c47c71fe..15cbfac3d3dbd938ed93abcea8e501f0fc103690 100644
 --- a/ggml/src/ggml-cpu/ops.cpp
 +++ b/ggml/src/ggml-cpu/ops.cpp
-@@ -11268,6 +11268,17 @@ void ggml_compute_forward_solve_tri(const struct ggml_compute_params * params, s
+@@ -11294,6 +11294,17 @@ void ggml_compute_forward_solve_tri(const struct ggml_compute_params * params, s
  }
  
  // ggml_compute_forward_gated_delta_net
@@ -166,7 +166,7 @@ index d01b6c11a905e38f1f298847a61278ab7eaeff82..d2a256843a63c86d066e01f0e3fead59
  static void ggml_compute_forward_gated_delta_net_one_chunk(
      const ggml_compute_params * params,
      ggml_tensor * dst,
-@@ -11313,9 +11324,11 @@ static void ggml_compute_forward_gated_delta_net_one_chunk(
+@@ -11339,9 +11350,11 @@ static void ggml_compute_forward_gated_delta_net_one_chunk(
      GGML_ASSERT(K >= 1);
      // per-seq stride in floats (seq s starts at state + s * seq_stride)
      const int64_t state_seq_stride = src_state->nb[3] / sizeof(float);
@@ -179,7 +179,7 @@ index d01b6c11a905e38f1f298847a61278ab7eaeff82..d2a256843a63c86d066e01f0e3fead59
      const ggml_tensor * src_pv    = dst->src[7];
      const ggml_tensor * src_pgb   = dst->src[8];
      const ggml_tensor * src_n_rep = dst->src[9];
-@@ -11459,7 +11472,14 @@ static void ggml_compute_forward_gated_delta_net_one_chunk(
+@@ -11485,7 +11498,14 @@ static void ggml_compute_forward_gated_delta_net_one_chunk(
  
              attn_data += S_v * H; // advance to next token
  
@@ -196,7 +196,7 @@ index d01b6c11a905e38f1f298847a61278ab7eaeff82..d2a256843a63c86d066e01f0e3fead59
                  if (target_slot >= 0 && target_slot < K) {
                      float * curr_state_o = state_out_base + target_slot * state_size_per_snap +
 diff --git a/ggml/src/ggml.c b/ggml/src/ggml.c
-index 7da6637bdef6d52263a53dd2bb33245b25282cf6..0c410d8ab9f4292904b2642774125b3ea1317b42 100644
+index 466f8cc387648429fafba674223c6c92f9f02e5e..ba373535971e2e2c1be7aadc641b61785a15a921 100644
 --- a/ggml/src/ggml.c
 +++ b/ggml/src/ggml.c
 @@ -1094,6 +1094,7 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
@@ -233,7 +233,7 @@ index 7da6637bdef6d52263a53dd2bb33245b25282cf6..0c410d8ab9f4292904b2642774125b3e
  
  static_assert(GGML_OP_POOL_COUNT == 2, "GGML_OP_POOL_COUNT != 2");
  
-@@ -6582,6 +6584,29 @@ struct ggml_tensor * ggml_gated_delta_net(
+@@ -6644,6 +6646,29 @@ struct ggml_tensor * ggml_gated_delta_net(
      return ggml_gated_delta_net_impl(ctx, q, k, v, g, beta, state, NULL, NULL, NULL, NULL, K, false);
  }
  
@@ -264,10 +264,10 @@ index 7da6637bdef6d52263a53dd2bb33245b25282cf6..0c410d8ab9f4292904b2642774125b3e
  
  struct ggml_tensor * ggml_lightning_indexer(
 diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
-index 7750ff482ebbd69f093e967a9b64b051dcdc9726..f07c0fc21bdb459833dc57689495a2005a4f7f9f 100644
+index deb348e4cae942d0df195bcbbc6b4a159208a0b6..75bc916916e340be465326cf0cc827068228941f 100644
 --- a/tests/CMakeLists.txt
 +++ b/tests/CMakeLists.txt
-@@ -461,6 +461,7 @@ if (NOT GGML_BACKEND_DL AND GGML_CPU)
+@@ -464,6 +464,7 @@ if (NOT GGML_BACKEND_DL AND GGML_CPU)
      llama_build_and_test(test-col2im-1d.cpp  LABEL "main behavior backend"  LINK ggml)
      llama_build_and_test(test-conv-1d.cpp  LABEL "main behavior backend"  LINK ggml)
      llama_build_and_test(test-gelu-quick.cpp  LABEL "main behavior backend"  LINK ggml)
@@ -276,10 +276,10 @@ index 7750ff482ebbd69f093e967a9b64b051dcdc9726..f07c0fc21bdb459833dc57689495a200
  
  # libmtmd
 diff --git a/tests/test-backend-ops.cpp b/tests/test-backend-ops.cpp
-index 3b73bb057d2914439459bc034f1b4ac2e29dcea5..f15d47575e4fa34eca2b135d0fac263d43687e10 100644
+index 5ad5ae23be81da8e53f95bcf1d6fba8fec087a33..131e67e5a033bab535b0d4c5b858d3b0a66b09ec 100644
 --- a/tests/test-backend-ops.cpp
 +++ b/tests/test-backend-ops.cpp
-@@ -6211,6 +6211,61 @@ struct test_gated_delta_net_replay : public test_case {
+@@ -6711,6 +6711,61 @@ struct test_gdn_prologue : public test_case {
      }
  };
  
@@ -341,7 +341,7 @@ index 3b73bb057d2914439459bc034f1b4ac2e29dcea5..f15d47575e4fa34eca2b135d0fac263d
  // GGML_OP_GATED_DELTA_NET + GGML_OP_CPY (recurrent cache fusion)
  struct test_gated_delta_net_cache_fusion : public test_case {
      const ggml_type type;
-@@ -15493,6 +15548,11 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+@@ -16822,6 +16877,11 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
      test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 8, 32, 4, 2, 2));
      test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 4, 64, 4, 2, 1, true));
      test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 4, 64, 4, 1, 1, true));

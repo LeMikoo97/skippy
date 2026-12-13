@@ -1,4 +1,4 @@
-From 78878c7d68e1f334f8d798bf17c0be70a2498091 Mon Sep 17 00:00:00 2001
+From 56c2ea304175f5c56967a7c1a8659689aa10d958 Mon Sep 17 00:00:00 2001
 From: Mesh-LLM CI <ci@mesh-llm.local>
 Date: Thu, 29 Oct 2026 19:55:52 -0400
 Subject: [PATCH] skippy: report published layer inputs including head input
@@ -10,7 +10,7 @@ Subject: [PATCH] skippy: report published layer inputs including head input
  3 files changed, 104 insertions(+), 1 deletion(-)
 
 diff --git a/src/llama-context.cpp b/src/llama-context.cpp
-index 2657085306eae301b88dde6fa09f57c6e0cbf571..2bdbaed596961785e4915919ff33d969ec3a0b98 100644
+index 667f2785724f25d2a9db53efc2bb3f64b25a2074..8c9812e2a801d7997798523b24815b02ad6a6a32 100644
 --- a/src/llama-context.cpp
 +++ b/src/llama-context.cpp
 @@ -25,6 +25,7 @@
@@ -21,7 +21,7 @@ index 2657085306eae301b88dde6fa09f57c6e0cbf571..2bdbaed596961785e4915919ff33d969
  #include <stdexcept>
  #include <string>
  #include <unordered_map>
-@@ -1519,9 +1520,10 @@ void llama_context::set_embeddings_nextn(bool value, bool masked) {
+@@ -1534,9 +1535,10 @@ void llama_context::set_embeddings_nextn(bool value, bool masked) {
  }
  
  void llama_context::set_embeddings_layer_inp(uint32_t lid, bool enable) {
@@ -33,7 +33,7 @@ index 2657085306eae301b88dde6fa09f57c6e0cbf571..2bdbaed596961785e4915919ff33d969
  
      if (cparams.embeddings_layer_inp[lid] == enable) return;
      ++computation_generation;
-@@ -2278,6 +2280,7 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
+@@ -2303,6 +2305,7 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
  int llama_context::decode(
          const llama_batch_ext & batch_inp,
          const skippy_graph_build_inputs & graph_build_inputs) {
@@ -41,7 +41,7 @@ index 2657085306eae301b88dde6fa09f57c6e0cbf571..2bdbaed596961785e4915919ff33d969
      if (!memory) {
          LLAMA_LOG_DEBUG("%s: cannot decode batches with this context (calling encode() instead)\n", __func__);
          return encode(batch_inp, graph_build_inputs);
-@@ -3190,6 +3193,43 @@ bool llama_context::get_input_activation_frontier(std::vector<skippy_activation_
+@@ -3247,6 +3250,43 @@ bool llama_context::get_input_activation_frontier(std::vector<skippy_activation_
      return true;
  }
  
@@ -85,7 +85,7 @@ index 2657085306eae301b88dde6fa09f57c6e0cbf571..2bdbaed596961785e4915919ff33d969
  ggml_cgraph * llama_context::graph_reserve(uint32_t                          n_tokens,
                                             uint32_t                          n_seqs,
                                             uint32_t                          n_outputs,
-@@ -5133,6 +5173,10 @@ void llama_set_embeddings_layer_inp(llama_context * ctx, uint32_t lid, bool valu
+@@ -5209,6 +5249,10 @@ void llama_set_embeddings_layer_inp(llama_context * ctx, uint32_t lid, bool valu
      ctx->set_embeddings_layer_inp(lid, value);
  }
  
@@ -97,7 +97,7 @@ index 2657085306eae301b88dde6fa09f57c6e0cbf571..2bdbaed596961785e4915919ff33d969
      ctx->set_nextn_layer_offset(offset);
  }
 diff --git a/src/llama-context.h b/src/llama-context.h
-index c26fdd61584b9ae677f530871d7b0a401bf25da7..75cea4e84b48484ab40020c4508219d9ee97acb3 100644
+index dc42f84a26306b9d7ed5e8e5e24bba4ec2b1ecc0..a06215180b4b15533a710a7cab8dd54b846ed5f1 100644
 --- a/src/llama-context.h
 +++ b/src/llama-context.h
 @@ -14,6 +14,7 @@
@@ -108,7 +108,7 @@ index c26fdd61584b9ae677f530871d7b0a401bf25da7..75cea4e84b48484ab40020c4508219d9
  #include <string>
  #include <vector>
  
-@@ -152,6 +153,10 @@ struct llama_context {
+@@ -153,6 +154,10 @@ struct llama_context {
      void set_embeddings (bool value);
      void set_embeddings_nextn(bool value, bool masked);
      void set_embeddings_layer_inp(uint32_t lid, bool enable);
@@ -119,7 +119,7 @@ index c26fdd61584b9ae677f530871d7b0a401bf25da7..75cea4e84b48484ab40020c4508219d9
      void set_embeddings_layer_inp_dev(bool value);
  
      // whether decode accepts entries whose embd is a row of ctx_other's layer input device buffer
-@@ -397,6 +402,8 @@ private:
+@@ -401,6 +406,8 @@ private:
      const llama_model & model;
  
      llama_cparams cparams;
@@ -129,10 +129,10 @@ index c26fdd61584b9ae677f530871d7b0a401bf25da7..75cea4e84b48484ab40020c4508219d9
      const skippy_graph_build_inputs graph_build_inputs;
      uint64_t computation_generation = 0;
 diff --git a/src/llama-ext.h b/src/llama-ext.h
-index e5f2e6c919019ad07667c8cd6b54b993a5ea2d54..f9c4b0c65f5a937fc555318978103c7818199e44 100644
+index 9aacc77b2fca39ca346f979c047696823fa24ddb..25e05061a1bb7a3bca23c82ad7a2a125e96278f8 100644
 --- a/src/llama-ext.h
 +++ b/src/llama-ext.h
-@@ -152,6 +152,58 @@ LLAMA_API bool llama_batch_ext_set_decision_group(struct llama_batch_ext * batch
+@@ -163,6 +163,58 @@ LLAMA_API bool llama_batch_ext_set_attn_scope(struct llama_batch_ext * batch, in
  // Label of option i of a decision model ("<arch>.decision.labels"), nullptr past the last one
  LLAMA_API const char * llama_model_decision_label(const struct llama_model * model, uint32_t i);
  

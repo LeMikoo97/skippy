@@ -1,4 +1,4 @@
-From e4ac96241415b7a42c0d39b83460f42024e2903b Mon Sep 17 00:00:00 2001
+From 855e030c75946bf59da49f274ddcb3c46e44b576 Mon Sep 17 00:00:00 2001
 From: James Dumay <james@generalinference.xyz>
 Date: Tue, 13 Oct 2026 22:06:42 +1100
 Subject: [PATCH] feat(skippy): define graph-derived native ABI

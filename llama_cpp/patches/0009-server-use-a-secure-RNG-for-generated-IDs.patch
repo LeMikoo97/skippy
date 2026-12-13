@@ -1,4 +1,4 @@
-From d98c60b727be7a04ea071c9c91336cec36ad913c Mon Sep 17 00:00:00 2001
+From d4dc81ef3e9aa731f8b822e369cd8948cbeaa0cb Mon Sep 17 00:00:00 2001
 From: benthecarman <benthecarman@live.com>
 Date: Wed, 7 Oct 2026 14:42:10 -0500
 Subject: [PATCH] server: use a secure RNG for generated IDs
@@ -18,10 +18,10 @@ size.
  1 file changed, 2 insertions(+), 2 deletions(-)
 
 diff --git a/tools/server/server-common.cpp b/tools/server/server-common.cpp
-index 8bceea6aaa733290a77a861c1d4626a05078f579..5721a7bedc7ee3ccd2fc1bf1110de23b46d4a2b0 100644
+index f033ce8d6ef8d6c98b0f76c357634c5dfc8d73cf..2402f93ca019c4fe468f44422516eb30a7d6ebe8 100644
 --- a/tools/server/server-common.cpp
 +++ b/tools/server/server-common.cpp
-@@ -175,12 +175,12 @@ std::string random_string() {
+@@ -177,12 +177,12 @@ std::string random_string() {
      static const std::string str("0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz");
  
      std::random_device rd;

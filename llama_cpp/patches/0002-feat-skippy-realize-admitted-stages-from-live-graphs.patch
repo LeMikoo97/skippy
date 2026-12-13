@@ -1,4 +1,4 @@
-From 68e6dc5352663efd02a17830c3344b3c7d7c3f3d Mon Sep 17 00:00:00 2001
+From 881051606fec97fc933eed83fb9c86142a46fab5 Mon Sep 17 00:00:00 2001
 From: James Dumay <james@generalinference.xyz>
 Date: Tue, 13 Oct 2026 22:06:42 +1100
 Subject: [PATCH] feat(skippy): realize admitted stages from live graphs
@@ -23,7 +23,7 @@ Subject: [PATCH] feat(skippy): realize admitted stages from live graphs
  src/llama-memory-hybrid-idx.cpp         |   10 +
  src/llama-memory-hybrid-idx.h           |    4 +
  src/skippy/abi.cpp                      |   59 ++
- src/skippy/activation.cpp               | 1028 ++++++++++++++++++++
+ src/skippy/activation.cpp               | 1028 +++++++++++++++++++
  src/skippy/activation_internal.h        |   88 ++
  src/skippy/activation_layout.cpp        |  164 ++++
  src/skippy/block_boundaries.cpp         |   64 ++
@@ -50,7 +50,7 @@ Subject: [PATCH] feat(skippy): realize admitted stages from live graphs
  src/skippy/model_lifecycle.cpp          |  155 +++
  src/skippy/model_load_config.cpp        |  213 ++++
  src/skippy/model_load_config_internal.h |   35 +
- src/skippy/model_loading.cpp            | 1189 +++++++++++++++++++++++
+ src/skippy/model_loading.cpp            | 1198 +++++++++++++++++++++++
  src/skippy/model_loading_internal.h     |   38 +
  src/skippy/model_package.cpp            |  782 +++++++++++++++
  src/skippy/model_source.cpp             |  463 +++++++++
@@ -73,7 +73,7 @@ Subject: [PATCH] feat(skippy): realize admitted stages from live graphs
  src/skippy/stage_realization.h          |   21 +
  src/skippy/stage_slice_plan.cpp         |  907 +++++++++++++++++
  src/skippy/stage_slice_plan.h           |  136 +++
- src/skippy/state.cpp                    | 1189 +++++++++++++++++++++++
+ src/skippy/state.cpp                    | 1189 ++++++++++++++++++++++
  src/skippy/state_effects.cpp            |  450 +++++++++
  src/skippy/state_effects.h              |   74 ++
  src/skippy/state_memory.cpp             |  116 +++
@@ -83,7 +83,7 @@ Subject: [PATCH] feat(skippy): realize admitted stages from live graphs
  src/skippy/workloads.cpp                |  373 +++++++
  src/skippy/workloads_internal.h         |    8 +
  tests/test-batch-alloc.cpp              |   21 +
- 79 files changed, 16496 insertions(+), 407 deletions(-)
+ 79 files changed, 16505 insertions(+), 407 deletions(-)
  create mode 100644 common/log-terminal.cpp
  create mode 100644 common/regex-escape.cpp
  create mode 100644 common/sampling-config.cpp
@@ -152,7 +152,7 @@ Subject: [PATCH] feat(skippy): realize admitted stages from live graphs
  create mode 100644 src/skippy/workloads_internal.h
 
 diff --git a/common/common.cpp b/common/common.cpp
-index b009d460d697246bb5c5e74125f4f3507e60fdc9..2cf5cc7fc398b31c4a4c2af474e6040b840133bb 100644
+index 89361c9f6b3bf34c849cd6d5242a2e58591c5b2c..71a48a7bb82437d9430730d5ded48af016bab8ed 100644
 --- a/common/common.cpp
 +++ b/common/common.cpp
 @@ -67,14 +67,6 @@
@@ -231,7 +231,7 @@ index b009d460d697246bb5c5e74125f4f3507e60fdc9..2cf5cc7fc398b31c4a4c2af474e6040b
  //
  // Model utils
  //
-@@ -1858,60 +1803,6 @@ void common_threadpools::init(llama_context * ctx, const common_params & params)
+@@ -1860,60 +1805,6 @@ void common_threadpools::init(llama_context * ctx, const common_params & params)
  // Vocab utils
  //
  
@@ -293,10 +293,10 @@ index b009d460d697246bb5c5e74125f4f3507e60fdc9..2cf5cc7fc398b31c4a4c2af474e6040b
      const llama_model * model = llama_get_model(ctx);
      const llama_vocab * vocab = llama_model_get_vocab(model);
 diff --git a/common/common.h b/common/common.h
-index 22724e81743642a35a35e7ff82ba46d7fac9cecc..4981afa922f87d9f344e44b17c2ece103472cbc4 100644
+index 1c2b6926e3a4429bfbf8930400e377612b8cb24b..c8295bde4a9953635c351d38f3ad33d265313530 100644
 --- a/common/common.h
 +++ b/common/common.h
-@@ -43,7 +43,7 @@
+@@ -48,7 +48,7 @@
  #define die(msg)          do { fputs("error: " msg "\n", stderr);                exit(1); } while (0)
  #define die_fmt(fmt, ...) do { fprintf(stderr, "error: " fmt "\n", __VA_ARGS__); exit(1); } while (0)
  
@@ -305,7 +305,7 @@ index 22724e81743642a35a35e7ff82ba46d7fac9cecc..4981afa922f87d9f344e44b17c2ece10
      common_time_meas(int64_t & t_acc, bool disable = false);
      ~common_time_meas();
  
-@@ -303,7 +303,7 @@ struct common_params_sampling {
+@@ -309,7 +309,7 @@ struct common_params_sampling {
      bool backend_sampling = false;
  
      // print the parameters into a string
@@ -314,7 +314,7 @@ index 22724e81743642a35a35e7ff82ba46d7fac9cecc..4981afa922f87d9f344e44b17c2ece10
  };
  
  struct common_params_model {
-@@ -842,7 +842,7 @@ std::string string_repeat(const std::string & str, size_t n);
+@@ -847,7 +847,7 @@ std::string string_repeat(const std::string & str, size_t n);
  
  void string_replace_all(std::string & s, const std::string & search, const std::string & replace);
  
@@ -323,7 +323,7 @@ index 22724e81743642a35a35e7ff82ba46d7fac9cecc..4981afa922f87d9f344e44b17c2ece10
  
  template<class T>
  static std::vector<T> string_split(const std::string & str, char delim) {
-@@ -970,11 +970,11 @@ void fs_write_atomic(const std::filesystem::path & path, const std::string & dat
+@@ -975,11 +975,11 @@ void fs_write_atomic(const std::filesystem::path & path, const std::string & dat
  //
  
  // Auto-detect if colors can be enabled based on terminal and environment
@@ -338,7 +338,7 @@ index 22724e81743642a35a35e7ff82ba46d7fac9cecc..4981afa922f87d9f344e44b17c2ece10
  
  //
  // Model utils
-@@ -1206,13 +1206,13 @@ bool common_replay_last_token(struct llama_context * ctx, llama_token last_token
+@@ -1213,13 +1213,13 @@ bool common_replay_last_token(struct llama_context * ctx, llama_token last_token
  
  // tokenizes a string into a vector of tokens
  // should work similar to Python's `tokenizer.encode`
@@ -354,7 +354,7 @@ index 22724e81743642a35a35e7ff82ba46d7fac9cecc..4981afa922f87d9f344e44b17c2ece10
      const struct llama_vocab * vocab,
             const std::string & text,
                          bool   add_special,
-@@ -1220,12 +1220,12 @@ std::vector<llama_token> common_tokenize(
+@@ -1227,12 +1227,12 @@ std::vector<llama_token> common_tokenize(
  
  // tokenizes a token into a piece, optionally renders special/control tokens
  // should work similar to Python's `tokenizer.id_to_piece`
@@ -1430,10 +1430,10 @@ index 0000000000000000000000000000000000000000..7f5064cb5bcf8af357769443f4b11e1b
 +}
 +
 diff --git a/src/llama-batch.cpp b/src/llama-batch.cpp
-index 3391cb49e858a98b42b2cf462e6ed85c81d18a1b..cf1dfe8c6f9efdd687e45c7db6c886601044bcd5 100644
+index b13a81a970a590a33f2772495ee6237a5f4e34fd..342e0fe268f6ce00728d17f8679bc9059efdbd57 100644
 --- a/src/llama-batch.cpp
 +++ b/src/llama-batch.cpp
-@@ -28,7 +28,8 @@ llama_batch_allocr::llama_batch_allocr(uint32_t n_pos_per_embd, bool allow_mixed
+@@ -49,7 +49,8 @@ llama_batch_allocr::llama_batch_allocr(uint32_t n_pos_per_embd, bool allow_mixed
  bool llama_batch_allocr::init(
          const llama_batch_ext & batch_inp,
          const llama_vocab & vocab,
@@ -1443,7 +1443,7 @@ index 3391cb49e858a98b42b2cf462e6ed85c81d18a1b..cf1dfe8c6f9efdd687e45c7db6c88660
      clear();
  
      this->vocab        = &vocab;
-@@ -184,7 +185,7 @@ bool llama_batch_allocr::init(
+@@ -205,7 +206,7 @@ bool llama_batch_allocr::init(
      pos.resize((size_t) n_tok*n_pos_per_embd);
      for (int32_t i = 0; i < n_tok; ++i) {
          const auto & tok = batch_inp.tokens[i];
@@ -1452,7 +1452,7 @@ index 3391cb49e858a98b42b2cf462e6ed85c81d18a1b..cf1dfe8c6f9efdd687e45c7db6c88660
          for (uint32_t j = 0; j < n_pos_per_embd; ++j) {
              llama_pos p = tok.pos[j];
              if (expand) {
-@@ -388,7 +389,7 @@ bool llama_batch_allocr::init(
+@@ -438,7 +439,7 @@ bool llama_batch_allocr::init(
  
      if (n_pos_per_embd > 1) {
          // in a mixed batch, the first entry of each seq picks the rule
@@ -1461,7 +1461,7 @@ index 3391cb49e858a98b42b2cf462e6ed85c81d18a1b..cf1dfe8c6f9efdd687e45c7db6c88660
          if (mixed) {
              std::vector<bool> seen(n_seq_max, false);
              for (int32_t i = 0; i < batch.n_tokens; ++i) {
-@@ -396,7 +397,7 @@ bool llama_batch_allocr::init(
+@@ -446,7 +447,7 @@ bool llama_batch_allocr::init(
                      const llama_seq_id sid = batch.seq_id[i][s];
                      if (!seen[sid]) {
                          seen[sid] = true;
@@ -1470,7 +1470,7 @@ index 3391cb49e858a98b42b2cf462e6ed85c81d18a1b..cf1dfe8c6f9efdd687e45c7db6c88660
                      }
                  }
              }
-@@ -1543,7 +1544,7 @@ bool llama_batch_ext_set_decision_group(llama_batch_ext * batch, int32_t idx, in
+@@ -1620,7 +1621,7 @@ bool llama_batch_ext_set_attn_scope(llama_batch_ext * batch, int32_t idx, int32_
  
  // llama_batch_compat
  
@@ -1479,7 +1479,7 @@ index 3391cb49e858a98b42b2cf462e6ed85c81d18a1b..cf1dfe8c6f9efdd687e45c7db6c88660
      llama_batch_ext * batch_ext = &dst;
  
      if (n_embd_row == 0) {
-@@ -1576,7 +1577,7 @@ void llama_batch_compat::init(llama_batch_ext & dst, const llama_batch & batch_i
+@@ -1653,7 +1654,7 @@ void llama_batch_compat::init(llama_batch_ext & dst, const llama_batch & batch_i
  
          // position(s)
          if (batch_inp.pos) {
@@ -1488,7 +1488,7 @@ index 3391cb49e858a98b42b2cf462e6ed85c81d18a1b..cf1dfe8c6f9efdd687e45c7db6c88660
                  // token batch: one position per token
                  t.pos[0] = batch_inp.pos[i];
              } else {
-@@ -1619,9 +1620,9 @@ void llama_batch_compat::init(llama_batch_ext & dst, const llama_batch & batch_i
+@@ -1696,9 +1697,9 @@ void llama_batch_compat::init(llama_batch_ext & dst, const llama_batch & batch_i
      }
  }
  
@@ -1501,10 +1501,10 @@ index 3391cb49e858a98b42b2cf462e6ed85c81d18a1b..cf1dfe8c6f9efdd687e45c7db6c88660
  
  llama_batch_compat::~llama_batch_compat() {
 diff --git a/src/llama-batch.h b/src/llama-batch.h
-index e6f4be6a28a02287f47367342a2457d67e11f5ed..9b4c5a7dc59d5b7ebb60c6f2978224cb5e867524 100644
+index f46bb65dfa4a3b6bb41bdb0e54641cf39388c13a..eeeda460dfba00109376c91ac910df09987c2a43 100644
 --- a/src/llama-batch.h
 +++ b/src/llama-batch.h
-@@ -170,7 +170,8 @@ public:
+@@ -185,7 +185,8 @@ public:
      bool init(
              const llama_batch_ext & batch_inp,
              const llama_vocab & vocab,
@@ -1514,7 +1514,7 @@ index e6f4be6a28a02287f47367342a2457d67e11f5ed..9b4c5a7dc59d5b7ebb60c6f2978224cb
  
      const llama_batch & get_batch() const;
  
-@@ -279,10 +280,10 @@ struct llama_batch_compat {
+@@ -299,10 +300,10 @@ struct llama_batch_compat {
      llama_batch_ext * batch_ext;
  
      // n_embd_row is the embd row width of batch_inp, 0 = use the decoder width
@@ -1528,10 +1528,10 @@ index e6f4be6a28a02287f47367342a2457d67e11f5ed..9b4c5a7dc59d5b7ebb60c6f2978224cb
 +    static void init(llama_batch_ext & batch_ext, const llama_batch & batch_inp, size_t n_embd_row = 0, bool activation_positions = false);
  };
 diff --git a/src/llama-context.cpp b/src/llama-context.cpp
-index 35308bf3eb300660f35e40bbd1fc797c7417159e..545347cd7a5775ed6e81badc30e0c47a43279228 100644
+index c4032dae0eb33e05b52ac7ca84562a8fd5557121..967b88765b18e2cd93fd179fe724074d4d58652f 100644
 --- a/src/llama-context.cpp
 +++ b/src/llama-context.cpp
-@@ -2214,7 +2214,9 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
+@@ -2239,7 +2239,9 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
          }
      }
  
@@ -7920,7 +7920,7 @@ index 0000000000000000000000000000000000000000..554d2bdd3be1a734c30fdd53ae7ef056
 +skippy_context_capabilities skippy_context_capabilities_of(const llama_model * model);
 diff --git a/src/skippy/model_loading.cpp b/src/skippy/model_loading.cpp
 new file mode 100644
-index 0000000000000000000000000000000000000000..60a27669fb6a2ef80651e41bc79de1da494a43a8
+index 0000000000000000000000000000000000000000..17792e83376af2df4aa630e5168438e7b4d917a2
 --- /dev/null
 +++ b/src/skippy/model_loading.cpp
 @@ -0,0 +1,1198 @@
@@ -17936,10 +17936,10 @@ index 0000000000000000000000000000000000000000..cc9279e7ed491543959603a3f69f69cf
 +// attached from an earlier chat request.
 +void skippy_prepare_non_chat_workload(skippy_session * session);
 diff --git a/tests/test-batch-alloc.cpp b/tests/test-batch-alloc.cpp
-index 49e2b075521a3655be94f386189d178ca2e1abe4..93f8e4ef5ee64bec5fe9aff304cff8a9a56896bc 100644
+index 89ede6a829b414b24bff595010530a249abc4df1..ceb1264b86e2bd94bd73ba661585ac7664ead542 100644
 --- a/tests/test-batch-alloc.cpp
 +++ b/tests/test-batch-alloc.cpp
-@@ -926,6 +926,27 @@ static void test_mrope(testing & t) {
+@@ -1001,6 +1001,27 @@ static void test_mrope(testing & t) {
  static void test_compat(testing & t) {
      llama_vocab vocab;
  

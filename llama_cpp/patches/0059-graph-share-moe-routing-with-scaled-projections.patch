@@ -1,13 +1,13 @@
-From e8a2be8936858b0421e1c7121b477e7ca83ecdb3 Mon Sep 17 00:00:00 2001
+From fd0f59272296cf64c4e47d54da5c68f2f8b0078b Mon Sep 17 00:00:00 2001
 From: Skippy CI <ci@skippy.local>
 Date: Thu, 26 Nov 2026 14:49:56 +1100
 Subject: [PATCH] graph: share MoE routing across optional projection scales
 
 ---
  src/CMakeLists.txt                 |   1 +
- src/llama-graph.cpp                | 432 +++--------------------------
- src/skippy/tests/expert_scales.cpp |  97 ++++++-
- 3 files changed, 134 insertions(+), 396 deletions(-)
+ src/llama-graph.cpp                | 459 +++--------------------------
+ src/skippy/tests/expert_scales.cpp |  97 +++++-
+ 3 files changed, 146 insertions(+), 411 deletions(-)
 
 diff --git a/src/CMakeLists.txt b/src/CMakeLists.txt
 index 37542b3ce4202c5af3d0df2eef01f8f98cde1c13..1985b193a40d2ab166dd58cf983c70a7ded75fe8 100644
@@ -22,10 +22,10 @@ index 37542b3ce4202c5af3d0df2eef01f8f98cde1c13..1985b193a40d2ab166dd58cf983c70a7
      add_executable(skippy-graph-build-inputs
          skippy/tests/graph_build_inputs.cpp)
 diff --git a/src/llama-graph.cpp b/src/llama-graph.cpp
-index 2ff79debfbf52afb9404a8d4884bcfb90fff5bc6..4bb2489eb84cfddc7f78bba201fee272f31a3b74 100644
+index 7cbca8b6555cbbaba8d8e43788ec30a14946921a..ff93c4a031daa6ed5ec1bfa2b1d1ca611f17dc42 100644
 --- a/src/llama-graph.cpp
 +++ b/src/llama-graph.cpp
-@@ -2939,394 +2939,23 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
+@@ -2980,407 +2980,23 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
           ggml_tensor * selected_experts_in,
           ggml_tensor * post_exp_norm,
                 float   post_exp_norm_eps) const {
@@ -128,9 +128,6 @@ index 2ff79debfbf52afb9404a8d4884bcfb90fff5bc6..4bb2489eb84cfddc7f78bba201fee272
 -    cb(selected_experts, "ffn_moe_topk", il);
 -
 -    if (arch == LLM_ARCH_GROVEMOE && n_expert != hparams.n_expert) {
--        // TODO: Use scalar div instead when/if implemented
--        ggml_tensor * f_sel = ggml_cast(ctx0, selected_experts, GGML_TYPE_F32);
--        selected_experts = ggml_cast(ctx0, ggml_scale(ctx0, f_sel, 1.0f / float(hparams.n_group_experts)), GGML_TYPE_I32);
 -        probs = ggml_reshape_3d(ctx0, probs, 1, hparams.n_expert, n_tokens);
 -    } else {
 -        probs = ggml_reshape_3d(ctx0, probs, 1, n_expert, n_tokens);
@@ -139,6 +136,12 @@ index 2ff79debfbf52afb9404a8d4884bcfb90fff5bc6..4bb2489eb84cfddc7f78bba201fee272
 -    ggml_tensor * weights = ggml_get_rows(ctx0, probs, selected_experts); // [1, n_expert_used, n_tokens]
 -    cb(weights, "ffn_moe_weights", il);
 -
+-    if (arch == LLM_ARCH_GROVEMOE && n_expert != hparams.n_expert) {
+-        // the weights are indexed by the experts, the ids below select the adjugate experts
+-        // TODO: Use scalar div instead when/if implemented
+-        ggml_tensor * f_sel = ggml_cast(ctx0, selected_experts, GGML_TYPE_F32);
+-        selected_experts = ggml_cast(ctx0, ggml_scale(ctx0, f_sel, 1.0f / float(hparams.n_group_experts)), GGML_TYPE_I32);
+-    }
 -
 -    if (gating_op == LLAMA_EXPERT_GATING_FUNC_TYPE_SOFTMAX_WEIGHT) {
 -        weights = ggml_reshape_2d(ctx0, weights, n_expert_used, n_tokens);
@@ -196,7 +199,7 @@ index 2ff79debfbf52afb9404a8d4884bcfb90fff5bc6..4bb2489eb84cfddc7f78bba201fee272
 -
 -    // the experts of host-resident layers may be read from the MoE cache (see llama_moe_cache::build_lookup)
 -    const llama_moe_cache_lookup cache = moe_cache == nullptr ? llama_moe_cache_lookup{} :
--        moe_cache->build_lookup(*this, { il, up_exps, gate_exps, down_exps, gate_up_exps, weight_before_ffn }, selected_experts);
+-        moe_cache->build_lookup(*this, { il, up_exps, gate_exps, down_exps, gate_up_exps, weight_before_ffn, up_exps_b || gate_exps_b || gate_up_exps_b }, selected_experts);
 -
 -    cur = ggml_reshape_3d(ctx0, cur, n_embd, 1, n_tokens);
 -
@@ -371,9 +374,19 @@ index 2ff79debfbf52afb9404a8d4884bcfb90fff5bc6..4bb2489eb84cfddc7f78bba201fee272
 -    }
 -
 -    // an expert output can be scaled by a norm weight, then normalized, before the router weights apply
--    if (post_exp_norm) {
+-    // ergo: each expert has its own norm weight [n_embd, n_expert], applied after the norm
+-    if (post_exp_norm && arch != LLM_ARCH_ERGO) {
 -        experts = ggml_mul(ctx0, experts, post_exp_norm);
 -        experts = ggml_rms_norm(ctx0, experts, post_exp_norm_eps);
+-        cb(experts, "ffn_moe_post_exp_norm", il);
+-    } else if (post_exp_norm) {
+-        GGML_ASSERT(post_exp_norm->ne[1] == n_expert);
+-        ggml_tensor * ids = ggml_is_contiguous(selected_experts) ? selected_experts : ggml_cont(ctx0, selected_experts);
+-        ids = ggml_reshape_1d(ctx0, ids, n_expert_used * n_tokens);
+-        ggml_tensor * norm_w = ggml_get_rows(ctx0, post_exp_norm, ids); // [n_embd, n_expert_used * n_tokens]
+-        norm_w = ggml_reshape_3d(ctx0, norm_w, experts->ne[0], n_expert_used, n_tokens);
+-        experts = ggml_rms_norm(ctx0, experts, post_exp_norm_eps);
+-        experts = ggml_mul(ctx0, experts, norm_w);
 -        cb(experts, "ffn_moe_post_exp_norm", il);
 -    }
 -
@@ -437,7 +450,7 @@ index 2ff79debfbf52afb9404a8d4884bcfb90fff5bc6..4bb2489eb84cfddc7f78bba201fee272
  }
  
  ggml_tensor * llm_graph_context::build_moe_ffn(
-@@ -3417,10 +3046,6 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
+@@ -3471,10 +3087,6 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
  
      if (probs_in == nullptr) {
          logits = build_lora_mm(gate_inp, cur); // [n_expert, n_tokens]
@@ -448,7 +461,7 @@ index 2ff79debfbf52afb9404a8d4884bcfb90fff5bc6..4bb2489eb84cfddc7f78bba201fee272
          cb(logits, "ffn_moe_logits", il);
      } else {
          logits = probs_in;
-@@ -3535,6 +3160,8 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
+@@ -3589,6 +3201,8 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
          if (arch == LLM_ARCH_DEEPSEEK41) {
              // model.py Gate.forward: weights / (sum + 1e-20); the sum can fall below the F16 clamp below
              weights_sum = ggml_scale_bias(ctx0, weights_sum, 1.0f, 1e-20f);
@@ -457,7 +470,7 @@ index 2ff79debfbf52afb9404a8d4884bcfb90fff5bc6..4bb2489eb84cfddc7f78bba201fee272
          } else {
              // Avoid division by zero, clamp to smallest number representable by F16
              weights_sum = ggml_clamp(ctx0, weights_sum, 6.103515625e-5, INFINITY);
-@@ -3554,6 +3181,20 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
+@@ -3608,12 +3222,26 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
      //call early so that topk-moe can be used
      ggml_build_forward_expand(gf, weights);
  
@@ -478,7 +491,14 @@ index 2ff79debfbf52afb9404a8d4884bcfb90fff5bc6..4bb2489eb84cfddc7f78bba201fee272
      // compute the expert input before the slot lookup, so that the scheduler prefetches it for the CPU part (the router can read a different tensor)
      ggml_build_forward_expand(gf, cur);
  
-@@ -3634,7 +3275,7 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
+     // the experts of host-resident layers may be read from the MoE cache (see llama_moe_cache::build_lookup)
+     const llama_moe_cache_lookup cache = moe_cache == nullptr ? llama_moe_cache_lookup{} :
+-        moe_cache->build_lookup(*this, { il, up_exps, gate_exps, down_exps, gate_up_exps, weight_before_ffn }, selected_experts);
++        moe_cache->build_lookup(*this, { il, up_exps, gate_exps, down_exps, gate_up_exps, weight_before_ffn, up_exps_b || gate_exps_b || gate_up_exps_b }, selected_experts);
+ 
+     cur = ggml_reshape_3d(ctx0, cur, n_embd, 1, n_tokens);
+ 
+@@ -3688,7 +3316,7 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
                          const float limit = hparams.swiglu_clamp_exp[il];
                          constexpr float eps = 1e-6f;
                          if (limit > eps) {
@@ -487,7 +507,7 @@ index 2ff79debfbf52afb9404a8d4884bcfb90fff5bc6..4bb2489eb84cfddc7f78bba201fee272
                                  cur = ggml_swiglu_clamp(ctx0, cur, up, limit);
                              } else {
                                  up = ggml_clamp(ctx0, up, -limit, limit);
-@@ -3714,15 +3355,16 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
+@@ -3768,15 +3396,16 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
          //       ggml_prec_set_src(experts, GGML_PREC_BF16, 1);
          //       the amax op cannot be split across devices, so these architectures are denied -sm tensor [TAG_MOE_AMAX_SCALE]
          //       ref: https://github.com/ggml-org/llama.cpp/pull/30656#issuecomment-6269597922
@@ -506,6 +526,28 @@ index 2ff79debfbf52afb9404a8d4884bcfb90fff5bc6..4bb2489eb84cfddc7f78bba201fee272
          cb(experts, "ffn_moe_down", il);
  
          if (amax_src1.scale_s) {
+@@ -3803,10 +3432,20 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
+     }
+ 
+     // an expert output can be scaled by a norm weight, then normalized, before the router weights apply
+-    if (post_exp_norm) {
++    // ergo: each expert has its own norm weight [n_embd, n_expert], applied after the norm
++    if (post_exp_norm && arch != LLM_ARCH_ERGO) {
+         experts = ggml_mul(ctx0, experts, post_exp_norm);
+         experts = ggml_rms_norm(ctx0, experts, post_exp_norm_eps);
+         cb(experts, "ffn_moe_post_exp_norm", il);
++    } else if (post_exp_norm) {
++        GGML_ASSERT(post_exp_norm->ne[1] == n_expert);
++        ggml_tensor * ids = ggml_is_contiguous(selected_experts) ? selected_experts : ggml_cont(ctx0, selected_experts);
++        ids = ggml_reshape_1d(ctx0, ids, n_expert_used * n_tokens);
++        ggml_tensor * norm_w = ggml_get_rows(ctx0, post_exp_norm, ids); // [n_embd, n_expert_used * n_tokens]
++        norm_w = ggml_reshape_3d(ctx0, norm_w, experts->ne[0], n_expert_used, n_tokens);
++        experts = ggml_rms_norm(ctx0, experts, post_exp_norm_eps);
++        experts = ggml_mul(ctx0, experts, norm_w);
++        cb(experts, "ffn_moe_post_exp_norm", il);
+     }
+ 
+     if (!weight_before_ffn) {
 diff --git a/src/skippy/tests/expert_scales.cpp b/src/skippy/tests/expert_scales.cpp
 index 0d9a7ee8e4dcc1df6f8184dfd7d39302e2c18fdb..c268725c802f8940a755c4036b041cc763db96cf 100644
 --- a/src/skippy/tests/expert_scales.cpp

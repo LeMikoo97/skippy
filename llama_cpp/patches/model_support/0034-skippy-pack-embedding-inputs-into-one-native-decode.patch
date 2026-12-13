@@ -1,4 +1,4 @@
-From de5814d49935445cd7142107c92ed4ebf63d1b39 Mon Sep 17 00:00:00 2001
+From e8ed9f4da24706017989e7b03b16ad5dd8845b51 Mon Sep 17 00:00:00 2001
 From: Skippy CI <ci@skippy.local>
 Date: Sat, 12 Dec 2026 12:07:36 +1100
 Subject: [PATCH] skippy: pack embedding inputs into one native decode
@@ -29,7 +29,7 @@ capacity per decode. A single input stays on skippy_session_embed.
  5 files changed, 245 insertions(+), 31 deletions(-)
 
 diff --git a/include/skippy/common.h b/include/skippy/common.h
-index 465c7bf45..1e943acf7 100644
+index 465c7bf45e5bd3b0354977a3b6c735d58d12f927..1e943acf703ac0f85b15842174bb2a02b7aa1cea 100644
 --- a/include/skippy/common.h
 +++ b/include/skippy/common.h
 @@ -45,8 +45,8 @@ extern "C" {
@@ -44,7 +44,7 @@ index 465c7bf45..1e943acf7 100644
  #if defined(_MSC_VER)
  #define SKIPPY_DEPRECATED(message) __declspec(deprecated(message))
 diff --git a/include/skippy/workloads.h b/include/skippy/workloads.h
-index 6aff32414..daa64f3b5 100644
+index 6aff324149748c35da2b7e62451e758b288d69f5..daa64f3b552bd8438b26c22c9c34599ce6daeb9f 100644
 --- a/include/skippy/workloads.h
 +++ b/include/skippy/workloads.h
 @@ -71,6 +71,40 @@ LLAMA_API enum skippy_status skippy_session_embed(struct skippy_session * sessio
@@ -89,7 +89,7 @@ index 6aff32414..daa64f3b5 100644
  LLAMA_API enum skippy_status skippy_session_rerank(struct skippy_session * session,
                                                     const char *            query,
 diff --git a/src/skippy/model_loading.cpp b/src/skippy/model_loading.cpp
-index f4df14487..e294ba646 100644
+index f4df14487d54ecea568f450dd15cb8b5722a44ff..e294ba64690014a8b29a2c7a97f9cefad1de8444 100644
 --- a/src/skippy/model_loading.cpp
 +++ b/src/skippy/model_loading.cpp
 @@ -26,6 +26,7 @@
@@ -119,7 +119,7 @@ index f4df14487..e294ba646 100644
      // holding a ctx_size window, as llama-server's slots do with --kv-unified.
      // A split cache gives every lane n_ctx / lanes, so it cannot be shared.
 diff --git a/src/skippy/workloads.cpp b/src/skippy/workloads.cpp
-index 3ca967bf3..0dbd50a61 100644
+index 3ca967bf3c519b089f765619ad0e33a816c1ea5f..0dbd50a61946e03850c64fb531b58b3e9e11a113 100644
 --- a/src/skippy/workloads.cpp
 +++ b/src/skippy/workloads.cpp
 @@ -1,6 +1,7 @@
@@ -382,7 +382,7 @@ index 3ca967bf3..0dbd50a61 100644
                                           const char *     query,
                                           const char *     document,
 diff --git a/src/skippy/workloads_internal.h b/src/skippy/workloads_internal.h
-index cc9279e7e..8208c24dc 100644
+index cc9279e7ed491543959603a3f69f69cf1401b2f2..8208c24dc39cfb0d54677ab7dc70840688684de8 100644
 --- a/src/skippy/workloads_internal.h
 +++ b/src/skippy/workloads_internal.h
 @@ -1,8 +1,14 @@
@@ -400,6 +400,3 @@ index cc9279e7e..8208c24dc 100644
 +// Sequence IDs one lane may use for a packed embedding decode. Every lane owns
 +// a disjoint block of the shared attention pool, and the blocks fit LLAMA_MAX_SEQ.
 +uint32_t skippy_embedding_pack_width(uint32_t lane_count);
--- 
-2.56.1
-

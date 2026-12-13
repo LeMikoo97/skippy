@@ -105,10 +105,34 @@ same Rust crate.
 
 ## ABI Contract
 
-The staged ABI is versioned as `0.1.91`. The patch header in
+The staged ABI is versioned as `0.2.1`. The patch header in
 `llama_cpp/patches/` and the Rust constants in
 `crates/skippy-ffi/src/lib.rs` are the source of truth, so keep this README
 aligned with those files instead of treating it as canonical prose.
+
+ABI `0.2.1` includes llama.cpp 88405c1a's changed upstream C declarations
+relative to the protected base pin: the backend device interface gains the
+`ggml_backend_dev_graph_preprocess_t` callback, `ggml_flash_attn_ext_set_sinks`
+and `ggml_flash_attn_ext_set_bias` replace the deprecated `add_sinks` and
+`add_indexed_bias` entry points, `ggml_mul_mat_ext`/`ggml_mul_mat_id_ext`
+rename their scale parameters, `llama_model_n_layer_swa` joins the model
+introspection API, the new `ggml-hrx.h` header adds its own exported entry
+points, and the RPC protocol version rises to 11. As with `0.1.88`, the
+version covers consumed upstream C layouts
+as well as Skippy's own exports; the exact-version loader gate rejects `0.2.0`
+runtimes. Rebuild the native runtime and callers together from the matching
+patch recipe.
+
+ABI `0.2.0` adds `skippy_session_embed_batch` and
+`skippy_session_embed_batch_capacity`, which decode a pack of embedding inputs
+in one native decode, and requires a unified KV cache for pooled embedding
+stages. The exact-version loader gate rejects `0.1.92` runtimes, which lack
+them.
+
+ABI `0.1.92` adds `skippy_session_export_resident_kv_component` and
+`skippy_session_copy_resident_recurrent_range`, which export a resident KV
+page component in bounded slices and copy a resident recurrent range. The
+exact-version loader gate rejects `0.1.91` runtimes, which lack them.
 
 ABI `0.1.91` adds `skippy_model_checkpoint_parts` and `skippy_import_checkpoint`,
 which name and import a stage checkpoint whole, and makes

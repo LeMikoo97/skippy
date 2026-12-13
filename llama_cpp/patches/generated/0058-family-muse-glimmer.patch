@@ -9,7 +9,7 @@ separately and remain outside the primary decoder stage interval.
 
 ---
 diff --git a/src/models/muse-glimmer.cpp b/src/models/muse-glimmer.cpp
-index 128776b6b570499060cc63502728c62f6097c08e..8bde1099b4403646d6b8634069c408550cd77589 100644
+index 88311adb04bff857e05fa8b4a4e8744c82e12173..868da43cd8bd99a73a6312b64175bc3566d33b2f 100644
 --- a/src/models/muse-glimmer.cpp
 +++ b/src/models/muse-glimmer.cpp
 @@ -77,6 +77,8 @@ llama_model_muse_glimmer::graph::graph(const llm_graph_params & params)
@@ -21,7 +21,7 @@ index 128776b6b570499060cc63502728c62f6097c08e..8bde1099b4403646d6b8634069c40855
          // expose per-layer residual for speculative drafts (see LLM_KV_TARGET_LAYERS).
          res->t_layer_inp[il] = inpL;
  
-@@ -159,6 +161,7 @@ llama_model_muse_glimmer::graph::graph(const llm_graph_params & params)
+@@ -160,6 +162,7 @@ llama_model_muse_glimmer::graph::graph(const llm_graph_params & params)
          cb(cur, "l_out", il);
  
          inpL = cur;
