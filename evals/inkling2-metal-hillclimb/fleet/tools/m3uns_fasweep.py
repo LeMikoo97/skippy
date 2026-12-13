@@ -1,7 +1,8 @@
 #!/usr/bin/python3
 """m3uns_fasweep.py - read the depth-0 FA vec decode-configuration sweep of the M3 Ultra climb (Round 34, climb round c5).
 
-usage: m3uns_fasweep.py <round> [--write]   the job 'skippy-inkling2-m3uns-c<round>-m3ultra-<bundle>' (its re-run when one exists);
+usage: m3uns_fasweep.py <round> [--write]   the job 'skippy-inkling2-m3uns-c<round>-m3ultra-<bundle>' (a round label may carry a
+                                              letter suffix - 5b is c5 re-registered with the proof dump widened; its re-run when one exists);
                                               --write also puts record/results/<result file>.json (never over an existing file)
        m3uns_fasweep.py --log <path>         an explicit log (a local gate's, for the shape): printed, never written
        m3uns_fasweep.py --selftest           built cases; no log and no record is read
@@ -42,7 +43,7 @@ import ablog  # noqa: E402
 ROOT = '/Users/jdumay/skippy-fleet-hillclimb'
 L = ROOT + '/job-logs/'
 R = ROOT + '/record/results/'
-NAME = 'skippy-inkling2-m3uns-c%d-m3ultra-'
+NAME = 'skippy-inkling2-m3uns-c%s-m3ultra-'
 KIND = 'm3uns-fasweep'
 REF_ID = '280359ac9279c7e0'
 PLAIN = 'sweep-d0'
@@ -283,14 +284,14 @@ def job_of(n):
     return (js[0], False) if js else (None, False)
 
 
-def result_name(j):
+def result_name(j, n):
     bid = j['name'].rsplit('-', 1)[-1]
-    return 'm3uns-c5-m3ultra-%s.json' % bid
+    return 'm3uns-c%s-m3ultra-%s.json' % (n, bid)
 
 
-def write(o, j):
+def write(o, j, n):
     assert not o['explicit_log'] and o['job'], 'only a job is written'
-    name = result_name(j)
+    name = result_name(j, n)
     path = R + name
     assert not os.path.exists(path), 'the result file exists: never overwrite (%s)' % name
     raw = open('%s%s.log' % (L, j['id']), 'rb').read()
@@ -382,8 +383,8 @@ def main():
         o = read_for(ablog.lines(path), explicit=True)
         render(o)
         return 0
-    assert len(args) == 1 and args[0].isdigit(), __doc__
-    n = int(args[0])
+    assert len(args) == 1 and re.fullmatch(r'[0-9]+[a-z]?', args[0]), __doc__
+    n = args[0]
     j, is_rerun = job_of(n)
     assert j is not None, 'no job of round c%d in fleet-jobs-all.json' % n
     ls = ablog.lines('%s%s.log' % (L, j['id']))
@@ -391,7 +392,7 @@ def main():
     render(o)
     if '--write' in sys.argv:
         assert o['state'] == 'MEASURED' or '--force' in sys.argv, 'INVALID: nothing is written'
-        write(o, j)
+        write(o, j, n)
     return 0
 
 

@@ -4808,6 +4808,67 @@ measurement of the row's own value on this SKU, reported whichever way the round
 **What this round produces.** No kept patch, no commit: the two configurations' arms with their spreads and the control, the winning configuration if one clears 1.0 pct, and c6's candidate - that
 configuration as this family's decode row for (q4_0, 128, 128), produced as `tools/tuning/README.md` prescribes and decided by c6's own paired A/B against the c1 baseline arm.
 
+## Round 34, climb round c5b - the FA vec decode-configuration sweep, re-registered with the proof line in the log: is the pooled family row the fastest legal decode configuration for this SKU? (registered before its spec and before its submit, on the operator's word "Rerun it", written 2026-12-13T19:28Z)
+
+**Why this round.** Round c5's job `job_0f2wvzv9bzhr3e6` ended 2026-12-13T17:04:00Z succeeded and came back INVALID AS REGISTERED (Part B
+2026-12-13T17:16:32Z): V1 held, but V2's two proof clauses could not be satisfied because the job's inline proof dump - inherited unchanged from the
+c4 spec - greps only `IQ2XXS_MV_TUNING|MUL_MV_ID_TUNING`, so the log carried 0 `FA_VEC_PICK` lines. That defect was disclosed at 16:40Z, before
+the read, and the round stopped with a decision for the operator. The operator's word of 2026-12-13T19:28Z is "Rerun it": option (a) of the two
+recorded, NOT MEASURED under the c5 registration with its four-arm table carried as evidence only, and the same question registered afresh with the
+proof line in the log. This entry is that registration. It is NOT a rerun of c5's job - `jy rerun` rebuilds from the same immutable spec and would
+fail V2 identically, so c5's one re-run stays unspent and c5 stays INVALID.
+
+**The hypothesis (identical to c5's, restated here and NOT stacked with anything).** On the M3 Ultra at depth 0 the FA vec kernel's decode
+configuration is not the fastest of its own legal set: at least one of (Q = 1, NE = 1) and (Q = 1, NE = 2) - both legal for (q4_0, 128, 128) and both
+instantiated for this head size - lifts its arm's depth-0 mean above the plain arm's by at least 1.0 pct. The bound is unchanged: a configuration
+that takes a quarter off the launch time is worth 0.46 ms per token = +1.9 pct raw (0.30 ms = +1.2 pct corrected) and one that halves it 0.92 ms =
++3.7 pct raw (0.60 ms = +2.4 pct corrected); the whole kind is 1.833 ms raw / 1.191 ms corrected per token (7.4 / 4.8 pct of T = 24.792 ms), the
+c3 table's rank 2. Below 1.0 pct there is NO CANDIDATE and this family's decode domain is closed for this generation, handing c6 the next c3 bound
+(the q6_K lm_head `MUL_MAT`, 0.477 ms per token, argued at the roofline).
+
+**The job.** `skippy-inkling2-m3uns-c5b-m3ultra-<bundle>` on `macstudio-4f19n3`: the SAME CANDIDATE - the c1 tree (rev `c1d8ffcd`, tree
+`07e94090`) plus `dspark-favec-knob.patch` (sha256 02f34a604639f3517cb95bd7eee483673954e4f6ca6b97029a7092b93ed9a0b8) LAST over the fourteen
+patches - so the SAME BUNDLE `8e12995bd9f6` is reused byte for byte: no new patch, no harness change, no rebuild of anything but the binary the spec
+already names. ONE leaf of the spec changes besides the name: the inline proof dump in `runtime.command`, whose `grep -E` pattern gains
+`FA_VEC_PICK`, so the job log carries the resolved configuration of every arm. The protocol is unchanged (archive prompt, context 4096, NPRED 64,
+REPS 3, KV cache q4_0, `-np 1 -fa on`, the settle of c1); the arms are the c5 ones - the plain `sweep-d0` arm (the table's own `(1, 4)`) and the
+three `sweep-x-<name>-d0` arms `ne1` (`GGML_METAL_FA_VEC_CFG=1,1`), `ne2` (`1,2`) and the POSITIVE CONTROL `ne4` (`1,4`, the table's own
+configuration forced through the knob) - and the sweep mode is the same (`INKLING2_DEPTH_SWEEP=0`, `INKLING2_SWEEP=0`, `INKLING2_AB_D0=1`,
+`INKLING2_SWEEP_EXTRA_DEPTH=0`): a sweep, no A/B arm, no baseline arm, no verdict on the standing number.
+
+**The harness change - NONE, and the gate.** The code is the bundle c5 already gated (`r34-local/gate-c5`, rc=0, `done (failed arms: 0)`,
+`ids_identical: true`, the plain arm `cfg=1,4 src=table` at the decode buckets and each knob arm its own `cfg=... src=knob` line, 16:19:05Z to
+16:20:29Z). This round changes no code at all, so no new gate is run: what was unproven at c5 was the JOB-SIDE dump, and the check this round owes
+is on the spec itself - the command is `bash -n` clean and its proof `grep` names `FA_VEC_PICK` - and the maker `tools/make_m3uns_c5b.py` asserts
+exactly that on the written spec (the defect's own lesson: assert WHICH proof lines the command dumps, not only that `runtime.command` changed).
+
+**Reading (fixed now).** `tools/m3uns_fasweep.py 6 --write` - the tool c5's entry named, generalised to the round (its result file is
+`m3uns-c5b-m3ultra-<bundle>.json`, its job name prefix `skippy-inkling2-m3uns-c5b-m3ultra-`, and it is unchanged in every reading rule): per arm the
+runs' median tok/s, the arm mean, its spread and the difference against the plain arm's mean in pct and ms; the `FA_VEC_PICK` lines grouped by
+(cfg, src) with the buckets and the decode keys each arm visited, so an arm whose configuration never reached the pipeline is NOT FIRED and excluded
+from the ranking - never counted as a slow configuration; the c3 bound beside the arm's saving; the control check at +-1.0 pct; the hypothesis check
+at the 1.0 pct line.
+
+**Validity (as written).** V1: rc = 0, `done (failed arms: 0)`, no FATAL line. V2: the warm-up and all four arms present with their runs and the ids
+line `280359ac9279c7e0` in every run; the plain arm prints `FA_VEC_PICK` with `src=table` and `cfg=1,4` at a decode key; each knob arm prints its own
+`FA_VEC_PICK` with `src=knob` and its own configuration at a decode key; a configuration the library does not instantiate is NOT FIRED and excluded
+from the ranking. V3: the settle record and the load at the end of the timed phase are reported as in c1. A job that fails V1 or V2 is INVALID: ONE
+`jy rerun` - and THIS time a rerun can close the gap, because the spec it re-uses carries the widened dump. Invalid twice -> NOT MEASURED: tell the
+operator and STOP.
+
+**Caveats, written before the result.** (i) The arms share one binary and differ by one env leaf, so a difference is the configuration's, and the plain
+arm's spread is the noise floor (c5 measured it at 1.159 pct over six runs; a two-run arm is coarser) - that is why the bar is 1.0 pct and why a
+winner is only a CANDIDATE for a later paired A/B. (ii) The knob is process-global while the table's row is bucket-conditional: the `FA_VEC_PICK`
+lines report the buckets a run actually visits, and a win is read against those buckets only. (iii) The control arm `ne4` is the round's honesty
+check: outside +-1.0 pct of the plain arm the round is INVALID rather than read. (iv) NE = 1 is the untuned baseline of this (dk, dv), so `ne1` is
+also what this device would run without the table - reported whichever way the round goes. (v) EVIDENCE FROM c5, carried as an expectation only and
+never as this round's result (INFERRED): its four arms ordered exactly as the hypothesis would predict if it were FALSIFIED (plain 40.151 tok/s,
+`ne1` -1.532 pct, `ne2` -1.623 pct, control +0.396 pct). This round is a fresh measurement, not a confirmation of that one.
+
+**What this round produces.** No kept patch, no commit: the four configurations with their proof lines, spreads and control, a decision at the 1.0 pct
+line by the rule as written - and if that decision is "no candidate", the family's decode domain is closed on this generation and c6's bound is the
+q6_K lm_head `MUL_MAT`.
+
 ## Round 36 - the M1 Ultra no-speculation climb (M1U-NS): decode tokens per second without speculation on `macstudio-2l0352`, +50 % over the baseline; round zero builds the measurement - operator word 2026-12-11 "The hilclimb should include m1 ultra. Same % goal." (registered before any harness change and before the spec, written 2026-12-11T18:56:16Z)
 
 **Why this climb.** Operator word of 2026-12-11: "The hilclimb should include m1 ultra. Same % goal.", with the hillclimb skill's arguments "m1 ultra

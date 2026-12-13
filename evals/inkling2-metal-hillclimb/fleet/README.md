@@ -382,14 +382,24 @@ no-speculation column the directive of 2026-12-11 sets: decode tokens per second
   Records: `record/FLEET.md` Part B 2026-12-13T17:16:32Z, trail row 18, ledger line 208. Two reader fixes disclosed before the write: the
   renderer looked rows up only among the fired arms (a not-fired arm crashed it) and the control was reported out of band when in fact only its
   proof line was missing.
+- Round c5b - REGISTERED 2026-12-13T19:28Z on the operator's word "Rerun it", SUBMITTED ONCE 19:30:05Z: the same question re-registered
+  with the proof line in the job log, nothing else changed. `job_cc3nmk01cea1gjc` (`skippy-inkling2-m3uns-c5b-m3ultra-8e12995bd9f6`) reuses
+  the c5 bundle `8e12995bd9f6` byte for byte (the fourteen patches plus `dspark-favec-knob.patch` last, the c2 harness - no new patch, no harness
+  change), candidate tree `dbabaffccd08` on rev `c1d8ffcd`; the hypothesis is restated, not stacked (both untested configurations lift their arm
+  by >= 1.0 pct), and the arms, bar and bound are c5's. Exactly four spec leaves differ from the c5 spec - name, `runtime.command`,
+  `env.INKLING2_CANDIDATE`, `flags.candidate` - and the command is one line different: its proof `grep` now dumps `FA_VEC_PICK` beside the two
+  c4 patterns (`bash -n` clean). No new gate, because no code and no harness changed; the EXPECT row `5b`, the maker's four-leaf assertion and
+  a maker check on WHICH proof lines the command dumps are the guards the c5 defect earned. The reading tool `tools/m3uns_fasweep.py 5b`
+  reports the four arms with their own `FA_VEC_PICK` lines, the `ne4` control band and the 1.0 pct hypothesis line. Nothing is decided until the
+  job ends; a rerun can close the gap this time if the proof lines are missing again. Standing stays 40.432 tok/s at depth 0.
 - A kept round becomes one commit on a climb branch of its own. Nothing of the climb enters this branch's code or PR #404
   without the operator's word, and the kept set is measured at depth 0 on the other five measurable devices first.
 
 Tools: `m3uns_report.py` (the rule as written; self-test), `make_m3uns_c1.py`, `make_m3uns_c2.py`, `make_m3uns_c3.py`,
-`make_m3uns_c4.py` and `make_m3uns_c5.py` (the specs, with their checks), `submit_m3uns.py` (one submit per round; the EXPECT
-rows of rounds 1-5), `c2_harness.py` (derives the c2 harness from the round-30 one), `nodeprof_harness.py` (derives the c3
+`make_m3uns_c4.py`, `make_m3uns_c5.py` and `make_m3uns_c5b.py` (the specs, with their checks), `submit_m3uns.py` (one submit per round; the EXPECT
+rows of rounds 1-5 and 5b - the round label is generalised so a re-registration needs no second tool), `c2_harness.py` (derives the c2 harness from the round-30 one), `nodeprof_harness.py` (derives the c3
 harness), `m3uns_profile.py` (reads the c2 job log), `m3uns_nodeprof.py` (reads the c3 job log; self-test),
-`m3uns_varsweep.py` (reads the c4 job log; self-test), `m3uns_fasweep.py` (reads the c5 job log: the four arms, the
+`m3uns_varsweep.py` (reads the c4 job log; self-test), `m3uns_fasweep.py` (reads the c5 and c5b job logs, round label as its argument: the four arms, the
 `FA_VEC_PICK` proof per (cfg, src), the control check and the 1.0 pct hypothesis line; self-test) and `fix_nodeprof.py`
 (rebuilds the diagnostic in plain C).
 

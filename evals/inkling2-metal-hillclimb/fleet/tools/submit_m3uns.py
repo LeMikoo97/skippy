@@ -49,15 +49,22 @@ EXPECT = {
         'INKLING2_SWEEP_EXTRA': 'ne1:GGML_METAL_FA_VEC_CFG=1,1;ne2:GGML_METAL_FA_VEC_CFG=1,2;'
                                 'ne4:GGML_METAL_FA_VEC_CFG=1,4',
         'INKLING2_SWEEP_EXTRA_DEPTH': '0'},
+    # round 5b = the SAME question as round 5, re-registered on the operator's word "Rerun it": the identical bundle and arms, and the
+    # job's inline proof dump widened to FA_VEC_PICK (the clause c5's job could not satisfy)
+    '5b': {'INKLING2_NEW_ENV': '', 'INKLING2_AB_D0': '1', 'INKLING2_AB_ENV_ONLY': '0', 'INKLING2_SWEEP': '0',
+           'INKLING2_DEPTH_SWEEP': '0',
+           'INKLING2_SWEEP_EXTRA': 'ne1:GGML_METAL_FA_VEC_CFG=1,1;ne2:GGML_METAL_FA_VEC_CFG=1,2;'
+                                   'ne4:GGML_METAL_FA_VEC_CFG=1,4',
+           'INKLING2_SWEEP_EXTRA_DEPTH': '0'},
 }
 
 
 def main():
     args = [a for a in sys.argv[1:] if not a.startswith('--')]
-    assert len(args) == 1 and args[0].isdigit(), __doc__
-    n = int(args[0])
+    assert len(args) == 1 and re.fullmatch(r'[0-9]+[a-z]?', args[0]), __doc__
+    n = args[0] if not args[0].isdigit() else int(args[0])
     write = '--write' in sys.argv
-    cand = 'm3uns-c%d-m3ultra' % n
+    cand = 'm3uns-c%s-m3ultra' % n
     path = os.path.join(ROOT, 'recovery-src/specs/%s.json' % cand)
     rec = os.path.join(ROOT, 'recovery-src/%s-submit.json' % cand)
     s = json.load(open(path))
@@ -68,7 +75,7 @@ def main():
     assert re.fullmatch(r'[0-9a-f]{40}', rev) and env['JIANYANG_COMMIT'] == rev, 'revision'
     patches = env['INKLING2_PATCHES'].split()
     assert patches and len(set(patches)) == len(patches) and all(p.endswith('.patch') for p in patches), 'patch list'
-    assert n in EXPECT, 'no climb round %d is registered' % n
+    assert n in EXPECT, 'no climb round %s is registered' % n
     assert {k: env[k] for k in EXPECT[n]} == EXPECT[n], 'the environment is not the registered one'
     assert env['INKLING2_CANDIDATE'] == cand and s['runtime']['flags']['candidate'] == cand
     assert env['INKLING2_ARM_REPS'] == '6' and env['INKLING2_REPS'] == '3' and env['INKLING2_CTX'] == '4096', 'protocol'
