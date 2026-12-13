@@ -1,0 +1,1475 @@
+{
+ "arms": [
+  [
+   "plain",
+   [
+    "sweep-d0",
+    "sweep-d0-r2",
+    "sweep-d0-r3",
+    "sweep-d0-r4",
+    "sweep-d0-r5",
+    "sweep-d0-r6"
+   ]
+  ],
+  [
+   "ne1",
+   [
+    "sweep-x-ne1-d0",
+    "sweep-x-ne1-d0-r2"
+   ]
+  ],
+  [
+   "ne2",
+   [
+    "sweep-x-ne2-d0",
+    "sweep-x-ne2-d0-r2"
+   ]
+  ],
+  [
+   "ne4",
+   [
+    "sweep-x-ne4-d0",
+    "sweep-x-ne4-d0-r2"
+   ]
+  ]
+ ],
+ "arms_registered": [
+  "ne1",
+  "ne2",
+  "ne4"
+ ],
+ "bar_pct": 1.0,
+ "best": {
+  "arm": "ne4",
+  "cfg": [
+   1,
+   4
+  ],
+  "delta_ms": 0.09818187321253546,
+  "delta_pct": 0.3950261925193356,
+  "fired": true,
+  "mean_tps": 40.234126686930026,
+  "runs": 2,
+  "spread_pct": 1.714614131996535,
+  "tps_runs": [
+   40.58,
+   39.89
+  ]
+ },
+ "bound": {
+  "corrected_ms_per_token": 1.191,
+  "kind": "FLASH_ATTN_EXT node_89 (rank 2 of the c3 table)",
+  "launches_per_token": 48,
+  "mean_us_per_launch": 38.18,
+  "note": "INFERRED: the arm's saving in ms of token time against the c3 bound of this kind; a saving above the raw bound means the configuration moved more than this kind or the plain arm drifted",
+  "raw_ms_per_token": 1.833
+ },
+ "c3": {
+  "T_ms": 24.792,
+  "corrected_ms": 1.191,
+  "corrected_share_pct": 4.8,
+  "kind": "FLASH_ATTN_EXT node_89 (rank 2 of the c3 table)",
+  "launches": 48,
+  "mean_us": 38.18,
+  "raw_ms": 1.833,
+  "raw_share_pct": 7.4
+ },
+ "candidate": "the c1 tree (c1d8ffcd + the fourteen Metal-side patches, tree 07e94090) + the FA vec measurement switch dspark-favec-knob.patch; no kernel change, no table row change",
+ "control": {
+  "arm": "ne4",
+  "delta_pct": 0.4,
+  "line_pct": 1.0,
+  "ok": true
+ },
+ "control_pct": 1.0,
+ "created_at": "2026-12-13T19:30:05.667Z",
+ "dtypes": [
+  2
+ ],
+ "ended_at": "2026-12-13T20:16:44.710Z",
+ "explicit_log": false,
+ "families": [
+  9
+ ],
+ "fired": {
+  "ne1": {
+   "batch_lines": 6,
+   "cfg": [
+    1,
+    1
+   ],
+   "decode_keys": [
+    [
+     0,
+     0
+    ],
+    [
+     1,
+     0
+    ],
+    [
+     2,
+     0
+    ]
+   ],
+   "decode_lines": 6,
+   "fired": true
+  },
+  "ne2": {
+   "batch_lines": 6,
+   "cfg": [
+    1,
+    2
+   ],
+   "decode_keys": [
+    [
+     0,
+     0
+    ],
+    [
+     1,
+     0
+    ],
+    [
+     2,
+     0
+    ]
+   ],
+   "decode_lines": 6,
+   "fired": true
+  },
+  "ne4": {
+   "batch_lines": 6,
+   "cfg": [
+    1,
+    4
+   ],
+   "decode_keys": [
+    [
+     0,
+     0
+    ],
+    [
+     1,
+     0
+    ],
+    [
+     2,
+     0
+    ]
+   ],
+   "decode_lines": 6,
+   "fired": true
+  }
+ },
+ "head": [
+  [
+   128,
+   128
+  ]
+ ],
+ "hypothesis": {
+  "arm": null,
+  "bar_pct": 1.0,
+  "delta_pct": null,
+  "result": "no candidate"
+ },
+ "job": "job_cc3nmk01cea1gjc",
+ "job_name": "skippy-inkling2-m3uns-c5b-m3ultra-8e12995bd9f6",
+ "kind": "m3uns-fasweep",
+ "log_bytes": 36262,
+ "log_sha256": "6feea79d5e40fbbeb4a8160662cb29fc25c5ca4763e152e42c0eed21cc8dc3b3",
+ "machine": "macstudio-4f19n3",
+ "missing": [],
+ "node": "macstudio-4f19n3",
+ "picks": [
+  {
+   "dk": 128,
+   "dtype": 2,
+   "dv": 128,
+   "family": 9,
+   "ne": 1,
+   "ne01_b": 0,
+   "ne11_b": 0,
+   "q": 1,
+   "src": "table",
+   "tag": "sweep-d0-r2"
+  },
+  {
+   "dk": 128,
+   "dtype": 2,
+   "dv": 128,
+   "family": 9,
+   "ne": 1,
+   "ne01_b": 1,
+   "ne11_b": 0,
+   "q": 1,
+   "src": "table",
+   "tag": "sweep-d0-r2"
+  },
+  {
+   "dk": 128,
+   "dtype": 2,
+   "dv": 128,
+   "family": 9,
+   "ne": 4,
+   "ne01_b": 0,
+   "ne11_b": 1,
+   "q": 1,
+   "src": "table",
+   "tag": "sweep-d0-r2"
+  },
+  {
+   "dk": 128,
+   "dtype": 2,
+   "dv": 128,
+   "family": 9,
+   "ne": 4,
+   "ne01_b": 3,
+   "ne11_b": 1,
+   "q": 1,
+   "src": "table",
+   "tag": "sweep-d0-r2"
+  },
+  {
+   "dk": 128,
+   "dtype": 2,
+   "dv": 128,
+   "family": 9,
+   "ne": 4,
+   "ne01_b": 0,
+   "ne11_b": 2,
+   "q": 1,
+   "src": "table",
+   "tag": "sweep-d0-r2"
+  },
+  {
+   "dk": 128,
+   "dtype": 2,
+   "dv": 128,
+   "family": 9,
+   "ne": 4,
+   "ne01_b": 3,
+   "ne11_b": 2,
+   "q": 2,
+   "src": "table",
+   "tag": "sweep-d0-r2"
+  },
+  {
+   "dk": 128,
+   "dtype": 2,
+   "dv": 128,
+   "family": 9,
+   "ne": 1,
+   "ne01_b": 0,
+   "ne11_b": 0,
+   "q": 1,
+   "src": "table",
+   "tag": "sweep-d0-r3"
+  },
+  {
+   "dk": 128,
+   "dtype": 2,
+   "dv": 128,
+   "family": 9,
+   "ne": 1,
+   "ne01_b": 1,
+   "ne11_b": 0,
+   "q": 1,
+   "src": "table",
+   "tag": "sweep-d0-r3"
+  },
+  {
+   "dk": 128,
+   "dtype": 2,
+   "dv": 128,
+   "family": 9,
+   "ne": 4,
+   "ne01_b": 0,
+   "ne11_b": 1,
+   "q": 1,
+   "src": "table",
+   "tag": "sweep-d0-r3"
+  },
+  {
+   "dk": 128,
+   "dtype": 2,
+   "dv": 128,
+   "family": 9,
+   "ne": 4,
+   "ne01_b": 3,
+   "ne11_b": 1,
+   "q": 1,
+   "src": "table",
+   "tag": "sweep-d0-r3"
+  },
+  {
+   "dk": 128,
+   "dtype": 2,
+   "dv": 128,
+   "family": 9,
+   "ne": 4,
+   "ne01_b": 0,
+   "ne11_b": 2,
+   "q": 1,
+   "src": "table",
+   "tag": "sweep-d0-r3"
+  },
+  {
+   "dk": 128,
+   "dtype": 2,
+   "dv": 128,
+   "family": 9,
+   "ne": 4,
+   "ne01_b": 3,
+   "ne11_b": 2,
+   "q": 2,
+   "src": "table",
+   "tag": "sweep-d0-r3"
+  },
+  {
+   "dk": 128,
+   "dtype": 2,
+   "dv": 128,
+   "family": 9,
+   "ne": 1,
+   "ne01_b": 0,
+   "ne11_b": 0,
+   "q": 1,
+   "src": "table",
+   "tag": "sweep-d0-r4"
+  },
+  {
+   "dk": 128,
+   "dtype": 2,
+   "dv": 128,
+   "family": 9,
+   "ne": 1,
+   "ne01_b": 1,
+   "ne11_b": 0,
+   "q": 1,
+   "src": "table",
+   "tag": "sweep-d0-r4"
+  },
+  {
+   "dk": 128,
+   "dtype": 2,
+   "dv": 128,
+   "family": 9,
+   "ne": 4,
+   "ne01_b": 0,
+   "ne11_b": 1,
+   "q": 1,
+   "src": "table",
+   "tag": "sweep-d0-r4"
+  },
+  {
+   "dk": 128,
+   "dtype": 2,
+   "dv": 128,
+   "family": 9,
+   "ne": 4,
+   "ne01_b": 3,
+   "ne11_b": 1,
+   "q": 1,
+   "src": "table",
+   "tag": "sweep-d0-r4"
+  },
+  {
+   "dk": 128,
+   "dtype": 2,
+   "dv": 128,
+   "family": 9,
+   "ne": 4,
+   "ne01_b": 0,
+   "ne11_b": 2,
+   "q": 1,
+   "src": "table",
+   "tag": "sweep-d0-r4"
+  },
+  {
+   "dk": 128,
+   "dtype": 2,
+   "dv": 128,
+   "family": 9,
+   "ne": 4,
+   "ne01_b": 3,
+   "ne11_b": 2,
+   "q": 2,
+   "src": "table",
+   "tag": "sweep-d0-r4"
+  },
+  {
+   "dk": 128,
+   "dtype": 2,
+   "dv": 128,
+   "family": 9,
+   "ne": 1,
+   "ne01_b": 0,
+   "ne11_b": 0,
+   "q": 1,
+   "src": "table",
+   "tag": "sweep-d0-r5"
+  },
+  {
+   "dk": 128,
+   "dtype": 2,
+   "dv": 128,
+   "family": 9,
+   "ne": 1,
+   "ne01_b": 1,
+   "ne11_b": 0,
+   "q": 1,
+   "src": "table",
+   "tag": "sweep-d0-r5"
+  },
+  {
+   "dk": 128,
+   "dtype": 2,
+   "dv": 128,
+   "family": 9,
+   "ne": 4,
+   "ne01_b": 0,
+   "ne11_b": 1,
+   "q": 1,
+   "src": "table",
+   "tag": "sweep-d0-r5"
+  },
+  {
+   "dk": 128,
+   "dtype": 2,
+   "dv": 128,
+   "family": 9,
+   "ne": 4,
+   "ne01_b": 3,
+   "ne11_b": 1,
+   "q": 1,
+   "src": "table",
+   "tag": "sweep-d0-r5"
+  },
+  {
+   "dk": 128,
+   "dtype": 2,
+   "dv": 128,
+   "family": 9,
+   "ne": 4,
+   "ne01_b": 0,
+   "ne11_b": 2,
+   "q": 1,
+   "src": "table",
+   "tag": "sweep-d0-r5"
+  },
+  {
+   "dk": 128,
+   "dtype": 2,
+   "dv": 128,
+   "family": 9,
+   "ne": 4,
+   "ne01_b": 3,
+   "ne11_b": 2,
+   "q": 2,
+   "src": "table",
+   "tag": "sweep-d0-r5"
+  },
+  {
+   "dk": 128,
+   "dtype": 2,
+   "dv": 128,
+   "family": 9,
+   "ne": 1,
+   "ne01_b": 0,
+   "ne11_b": 0,
+   "q": 1,
+   "src": "table",
+   "tag": "sweep-d0-r6"
+  },
+  {
+   "dk": 128,
+   "dtype": 2,
+   "dv": 128,
+   "family": 9,
+   "ne": 1,
+   "ne01_b": 1,
+   "ne11_b": 0,
+   "q": 1,
+   "src": "table",
+   "tag": "sweep-d0-r6"
+  },
+  {
+   "dk": 128,
+   "dtype": 2,
+   "dv": 128,
+   "family": 9,
+   "ne": 4,
+   "ne01_b": 0,
+   "ne11_b": 1,
+   "q": 1,
+   "src": "table",
+   "tag": "sweep-d0-r6"
+  },
+  {
+   "dk": 128,
+   "dtype": 2,
+   "dv": 128,
+   "family": 9,
+   "ne": 4,
+   "ne01_b": 3,
+   "ne11_b": 1,
+   "q": 1,
+   "src": "table",
+   "tag": "sweep-d0-r6"
+  },
+  {
+   "dk": 128,
+   "dtype": 2,
+   "dv": 128,
+   "family": 9,
+   "ne": 4,
+   "ne01_b": 0,
+   "ne11_b": 2,
+   "q": 1,
+   "src": "table",
+   "tag": "sweep-d0-r6"
+  },
+  {
+   "dk": 128,
+   "dtype": 2,
+   "dv": 128,
+   "family": 9,
+   "ne": 4,
+   "ne01_b": 3,
+   "ne11_b": 2,
+   "q": 2,
+   "src": "table",
+   "tag": "sweep-d0-r6"
+  },
+  {
+   "dk": 128,
+   "dtype": 2,
+   "dv": 128,
+   "family": 9,
+   "ne": 1,
+   "ne01_b": 0,
+   "ne11_b": 0,
+   "q": 1,
+   "src": "table",
+   "tag": "sweep-d0"
+  },
+  {
+   "dk": 128,
+   "dtype": 2,
+   "dv": 128,
+   "family": 9,
+   "ne": 1,
+   "ne01_b": 1,
+   "ne11_b": 0,
+   "q": 1,
+   "src": "table",
+   "tag": "sweep-d0"
+  },
+  {
+   "dk": 128,
+   "dtype": 2,
+   "dv": 128,
+   "family": 9,
+   "ne": 4,
+   "ne01_b": 0,
+   "ne11_b": 1,
+   "q": 1,
+   "src": "table",
+   "tag": "sweep-d0"
+  },
+  {
+   "dk": 128,
+   "dtype": 2,
+   "dv": 128,
+   "family": 9,
+   "ne": 4,
+   "ne01_b": 3,
+   "ne11_b": 1,
+   "q": 1,
+   "src": "table",
+   "tag": "sweep-d0"
+  },
+  {
+   "dk": 128,
+   "dtype": 2,
+   "dv": 128,
+   "family": 9,
+   "ne": 4,
+   "ne01_b": 0,
+   "ne11_b": 2,
+   "q": 1,
+   "src": "table",
+   "tag": "sweep-d0"
+  },
+  {
+   "dk": 128,
+   "dtype": 2,
+   "dv": 128,
+   "family": 9,
+   "ne": 4,
+   "ne01_b": 3,
+   "ne11_b": 2,
+   "q": 2,
+   "src": "table",
+   "tag": "sweep-d0"
+  },
+  {
+   "dk": 128,
+   "dtype": 2,
+   "dv": 128,
+   "family": 9,
+   "ne": 1,
+   "ne01_b": 0,
+   "ne11_b": 0,
+   "q": 1,
+   "src": "knob",
+   "tag": "sweep-x-ne1-d0-r2"
+  },
+  {
+   "dk": 128,
+   "dtype": 2,
+   "dv": 128,
+   "family": 9,
+   "ne": 1,
+   "ne01_b": 1,
+   "ne11_b": 0,
+   "q": 1,
+   "src": "knob",
+   "tag": "sweep-x-ne1-d0-r2"
+  },
+  {
+   "dk": 128,
+   "dtype": 2,
+   "dv": 128,
+   "family": 9,
+   "ne": 1,
+   "ne01_b": 0,
+   "ne11_b": 1,
+   "q": 1,
+   "src": "knob",
+   "tag": "sweep-x-ne1-d0-r2"
+  },
+  {
+   "dk": 128,
+   "dtype": 2,
+   "dv": 128,
+   "family": 9,
+   "ne": 1,
+   "ne01_b": 3,
+   "ne11_b": 1,
+   "q": 1,
+   "src": "knob",
+   "tag": "sweep-x-ne1-d0-r2"
+  },
+  {
+   "dk": 128,
+   "dtype": 2,
+   "dv": 128,
+   "family": 9,
+   "ne": 1,
+   "ne01_b": 0,
+   "ne11_b": 2,
+   "q": 1,
+   "src": "knob",
+   "tag": "sweep-x-ne1-d0-r2"
+  },
+  {
+   "dk": 128,
+   "dtype": 2,
+   "dv": 128,
+   "family": 9,
+   "ne": 1,
+   "ne01_b": 3,
+   "ne11_b": 2,
+   "q": 1,
+   "src": "knob",
+   "tag": "sweep-x-ne1-d0-r2"
+  },
+  {
+   "dk": 128,
+   "dtype": 2,
+   "dv": 128,
+   "family": 9,
+   "ne": 1,
+   "ne01_b": 0,
+   "ne11_b": 0,
+   "q": 1,
+   "src": "knob",
+   "tag": "sweep-x-ne1-d0"
+  },
+  {
+   "dk": 128,
+   "dtype": 2,
+   "dv": 128,
+   "family": 9,
+   "ne": 1,
+   "ne01_b": 1,
+   "ne11_b": 0,
+   "q": 1,
+   "src": "knob",
+   "tag": "sweep-x-ne1-d0"
+  },
+  {
+   "dk": 128,
+   "dtype": 2,
+   "dv": 128,
+   "family": 9,
+   "ne": 1,
+   "ne01_b": 0,
+   "ne11_b": 1,
+   "q": 1,
+   "src": "knob",
+   "tag": "sweep-x-ne1-d0"
+  },
+  {
+   "dk": 128,
+   "dtype": 2,
+   "dv": 128,
+   "family": 9,
+   "ne": 1,
+   "ne01_b": 3,
+   "ne11_b": 1,
+   "q": 1,
+   "src": "knob",
+   "tag": "sweep-x-ne1-d0"
+  },
+  {
+   "dk": 128,
+   "dtype": 2,
+   "dv": 128,
+   "family": 9,
+   "ne": 1,
+   "ne01_b": 0,
+   "ne11_b": 2,
+   "q": 1,
+   "src": "knob",
+   "tag": "sweep-x-ne1-d0"
+  },
+  {
+   "dk": 128,
+   "dtype": 2,
+   "dv": 128,
+   "family": 9,
+   "ne": 1,
+   "ne01_b": 3,
+   "ne11_b": 2,
+   "q": 1,
+   "src": "knob",
+   "tag": "sweep-x-ne1-d0"
+  },
+  {
+   "dk": 128,
+   "dtype": 2,
+   "dv": 128,
+   "family": 9,
+   "ne": 2,
+   "ne01_b": 0,
+   "ne11_b": 0,
+   "q": 1,
+   "src": "knob",
+   "tag": "sweep-x-ne2-d0-r2"
+  },
+  {
+   "dk": 128,
+   "dtype": 2,
+   "dv": 128,
+   "family": 9,
+   "ne": 2,
+   "ne01_b": 1,
+   "ne11_b": 0,
+   "q": 1,
+   "src": "knob",
+   "tag": "sweep-x-ne2-d0-r2"
+  },
+  {
+   "dk": 128,
+   "dtype": 2,
+   "dv": 128,
+   "family": 9,
+   "ne": 2,
+   "ne01_b": 0,
+   "ne11_b": 1,
+   "q": 1,
+   "src": "knob",
+   "tag": "sweep-x-ne2-d0-r2"
+  },
+  {
+   "dk": 128,
+   "dtype": 2,
+   "dv": 128,
+   "family": 9,
+   "ne": 2,
+   "ne01_b": 3,
+   "ne11_b": 1,
+   "q": 1,
+   "src": "knob",
+   "tag": "sweep-x-ne2-d0-r2"
+  },
+  {
+   "dk": 128,
+   "dtype": 2,
+   "dv": 128,
+   "family": 9,
+   "ne": 2,
+   "ne01_b": 0,
+   "ne11_b": 2,
+   "q": 1,
+   "src": "knob",
+   "tag": "sweep-x-ne2-d0-r2"
+  },
+  {
+   "dk": 128,
+   "dtype": 2,
+   "dv": 128,
+   "family": 9,
+   "ne": 2,
+   "ne01_b": 3,
+   "ne11_b": 2,
+   "q": 1,
+   "src": "knob",
+   "tag": "sweep-x-ne2-d0-r2"
+  },
+  {
+   "dk": 128,
+   "dtype": 2,
+   "dv": 128,
+   "family": 9,
+   "ne": 2,
+   "ne01_b": 0,
+   "ne11_b": 0,
+   "q": 1,
+   "src": "knob",
+   "tag": "sweep-x-ne2-d0"
+  },
+  {
+   "dk": 128,
+   "dtype": 2,
+   "dv": 128,
+   "family": 9,
+   "ne": 2,
+   "ne01_b": 1,
+   "ne11_b": 0,
+   "q": 1,
+   "src": "knob",
+   "tag": "sweep-x-ne2-d0"
+  },
+  {
+   "dk": 128,
+   "dtype": 2,
+   "dv": 128,
+   "family": 9,
+   "ne": 2,
+   "ne01_b": 0,
+   "ne11_b": 1,
+   "q": 1,
+   "src": "knob",
+   "tag": "sweep-x-ne2-d0"
+  },
+  {
+   "dk": 128,
+   "dtype": 2,
+   "dv": 128,
+   "family": 9,
+   "ne": 2,
+   "ne01_b": 3,
+   "ne11_b": 1,
+   "q": 1,
+   "src": "knob",
+   "tag": "sweep-x-ne2-d0"
+  },
+  {
+   "dk": 128,
+   "dtype": 2,
+   "dv": 128,
+   "family": 9,
+   "ne": 2,
+   "ne01_b": 0,
+   "ne11_b": 2,
+   "q": 1,
+   "src": "knob",
+   "tag": "sweep-x-ne2-d0"
+  },
+  {
+   "dk": 128,
+   "dtype": 2,
+   "dv": 128,
+   "family": 9,
+   "ne": 2,
+   "ne01_b": 3,
+   "ne11_b": 2,
+   "q": 1,
+   "src": "knob",
+   "tag": "sweep-x-ne2-d0"
+  },
+  {
+   "dk": 128,
+   "dtype": 2,
+   "dv": 128,
+   "family": 9,
+   "ne": 4,
+   "ne01_b": 0,
+   "ne11_b": 0,
+   "q": 1,
+   "src": "knob",
+   "tag": "sweep-x-ne4-d0-r2"
+  },
+  {
+   "dk": 128,
+   "dtype": 2,
+   "dv": 128,
+   "family": 9,
+   "ne": 4,
+   "ne01_b": 1,
+   "ne11_b": 0,
+   "q": 1,
+   "src": "knob",
+   "tag": "sweep-x-ne4-d0-r2"
+  },
+  {
+   "dk": 128,
+   "dtype": 2,
+   "dv": 128,
+   "family": 9,
+   "ne": 4,
+   "ne01_b": 0,
+   "ne11_b": 1,
+   "q": 1,
+   "src": "knob",
+   "tag": "sweep-x-ne4-d0-r2"
+  },
+  {
+   "dk": 128,
+   "dtype": 2,
+   "dv": 128,
+   "family": 9,
+   "ne": 4,
+   "ne01_b": 3,
+   "ne11_b": 1,
+   "q": 1,
+   "src": "knob",
+   "tag": "sweep-x-ne4-d0-r2"
+  },
+  {
+   "dk": 128,
+   "dtype": 2,
+   "dv": 128,
+   "family": 9,
+   "ne": 4,
+   "ne01_b": 0,
+   "ne11_b": 2,
+   "q": 1,
+   "src": "knob",
+   "tag": "sweep-x-ne4-d0-r2"
+  },
+  {
+   "dk": 128,
+   "dtype": 2,
+   "dv": 128,
+   "family": 9,
+   "ne": 4,
+   "ne01_b": 3,
+   "ne11_b": 2,
+   "q": 1,
+   "src": "knob",
+   "tag": "sweep-x-ne4-d0-r2"
+  },
+  {
+   "dk": 128,
+   "dtype": 2,
+   "dv": 128,
+   "family": 9,
+   "ne": 4,
+   "ne01_b": 0,
+   "ne11_b": 0,
+   "q": 1,
+   "src": "knob",
+   "tag": "sweep-x-ne4-d0"
+  },
+  {
+   "dk": 128,
+   "dtype": 2,
+   "dv": 128,
+   "family": 9,
+   "ne": 4,
+   "ne01_b": 1,
+   "ne11_b": 0,
+   "q": 1,
+   "src": "knob",
+   "tag": "sweep-x-ne4-d0"
+  },
+  {
+   "dk": 128,
+   "dtype": 2,
+   "dv": 128,
+   "family": 9,
+   "ne": 4,
+   "ne01_b": 0,
+   "ne11_b": 1,
+   "q": 1,
+   "src": "knob",
+   "tag": "sweep-x-ne4-d0"
+  },
+  {
+   "dk": 128,
+   "dtype": 2,
+   "dv": 128,
+   "family": 9,
+   "ne": 4,
+   "ne01_b": 3,
+   "ne11_b": 1,
+   "q": 1,
+   "src": "knob",
+   "tag": "sweep-x-ne4-d0"
+  },
+  {
+   "dk": 128,
+   "dtype": 2,
+   "dv": 128,
+   "family": 9,
+   "ne": 4,
+   "ne01_b": 0,
+   "ne11_b": 2,
+   "q": 1,
+   "src": "knob",
+   "tag": "sweep-x-ne4-d0"
+  },
+  {
+   "dk": 128,
+   "dtype": 2,
+   "dv": 128,
+   "family": 9,
+   "ne": 4,
+   "ne01_b": 3,
+   "ne11_b": 2,
+   "q": 1,
+   "src": "knob",
+   "tag": "sweep-x-ne4-d0"
+  },
+  {
+   "dk": 128,
+   "dtype": 2,
+   "dv": 128,
+   "family": 9,
+   "ne": 1,
+   "ne01_b": 0,
+   "ne11_b": 0,
+   "q": 1,
+   "src": "table",
+   "tag": "warmup-sweep"
+  },
+  {
+   "dk": 128,
+   "dtype": 2,
+   "dv": 128,
+   "family": 9,
+   "ne": 1,
+   "ne01_b": 1,
+   "ne11_b": 0,
+   "q": 1,
+   "src": "table",
+   "tag": "warmup-sweep"
+  },
+  {
+   "dk": 128,
+   "dtype": 2,
+   "dv": 128,
+   "family": 9,
+   "ne": 4,
+   "ne01_b": 3,
+   "ne11_b": 1,
+   "q": 1,
+   "src": "table",
+   "tag": "warmup-sweep"
+  },
+  {
+   "dk": 128,
+   "dtype": 2,
+   "dv": 128,
+   "family": 9,
+   "ne": 4,
+   "ne01_b": 4,
+   "ne11_b": 1,
+   "q": 1,
+   "src": "table",
+   "tag": "warmup-sweep"
+  },
+  {
+   "dk": 128,
+   "dtype": 2,
+   "dv": 128,
+   "family": 9,
+   "ne": 4,
+   "ne01_b": 3,
+   "ne11_b": 2,
+   "q": 2,
+   "src": "table",
+   "tag": "warmup-sweep"
+  },
+  {
+   "dk": 128,
+   "dtype": 2,
+   "dv": 128,
+   "family": 9,
+   "ne": 4,
+   "ne01_b": 4,
+   "ne11_b": 2,
+   "q": 1,
+   "src": "table",
+   "tag": "warmup-sweep"
+  }
+ ],
+ "plain": {
+  "arm": "plain",
+  "mean_tps": 40.07581671404351,
+  "runs": 6,
+  "spread_pct": 0.87898243374166,
+  "tps_runs": [
+   40.04,
+   40.08,
+   39.98,
+   40.06,
+   39.97,
+   40.32
+  ]
+ },
+ "plain_T_ms": 24.952704199028247,
+ "proof_groups": [
+  {
+   "buckets": [
+    0,
+    1,
+    2
+   ],
+   "cfg": [
+    1,
+    1
+   ],
+   "decode_keys": [
+    [
+     0,
+     0
+    ],
+    [
+     1,
+     0
+    ],
+    [
+     2,
+     0
+    ]
+   ],
+   "lines": 12,
+   "runs_inferred": 2.0,
+   "src": "knob"
+  },
+  {
+   "buckets": [
+    0
+   ],
+   "cfg": [
+    1,
+    1
+   ],
+   "decode_keys": [
+    [
+     0,
+     0
+    ]
+   ],
+   "lines": 14,
+   "runs_inferred": 2.33,
+   "src": "table"
+  },
+  {
+   "buckets": [
+    0,
+    1,
+    2
+   ],
+   "cfg": [
+    1,
+    2
+   ],
+   "decode_keys": [
+    [
+     0,
+     0
+    ],
+    [
+     1,
+     0
+    ],
+    [
+     2,
+     0
+    ]
+   ],
+   "lines": 12,
+   "runs_inferred": 2.0,
+   "src": "knob"
+  },
+  {
+   "buckets": [
+    0,
+    1,
+    2
+   ],
+   "cfg": [
+    1,
+    4
+   ],
+   "decode_keys": [
+    [
+     0,
+     0
+    ],
+    [
+     1,
+     0
+    ],
+    [
+     2,
+     0
+    ]
+   ],
+   "lines": 12,
+   "runs_inferred": 2.0,
+   "src": "knob"
+  },
+  {
+   "buckets": [
+    1,
+    2
+   ],
+   "cfg": [
+    1,
+    4
+   ],
+   "decode_keys": [
+    [
+     1,
+     0
+    ],
+    [
+     2,
+     0
+    ]
+   ],
+   "lines": 21,
+   "runs_inferred": 3.5,
+   "src": "table"
+  },
+  {
+   "buckets": [
+    2
+   ],
+   "cfg": [
+    2,
+    4
+   ],
+   "decode_keys": [],
+   "lines": 7,
+   "runs_inferred": 1.17,
+   "src": "table"
+  }
+ ],
+ "ranked": [
+  {
+   "arm": "ne4",
+   "cfg": [
+    1,
+    4
+   ],
+   "delta_ms": 0.09818187321253546,
+   "delta_pct": 0.3950261925193356,
+   "fired": true,
+   "mean_tps": 40.234126686930026,
+   "runs": 2,
+   "spread_pct": 1.714614131996535,
+   "tps_runs": [
+    40.58,
+    39.89
+   ]
+  },
+  {
+   "arm": "ne1",
+   "cfg": [
+    1,
+    1
+   ],
+   "delta_ms": -0.2497910671286725,
+   "delta_pct": -0.9911362525444122,
+   "fired": true,
+   "mean_tps": 39.678610766087374,
+   "runs": 2,
+   "spread_pct": 0.620806822136043,
+   "tps_runs": [
+    39.8,
+    39.56
+   ]
+  },
+  {
+   "arm": "ne2",
+   "cfg": [
+    1,
+    2
+   ],
+   "delta_ms": -0.3864063201026653,
+   "delta_pct": -1.524940347889984,
+   "fired": true,
+   "mean_tps": 39.464684415224625,
+   "runs": 2,
+   "spread_pct": 0.03056946911858271,
+   "tps_runs": [
+    39.46,
+    39.47
+   ]
+  }
+ ],
+ "rerun": false,
+ "rerun_of": null,
+ "result_file": "m3uns-c5b-m3ultra-8e12995bd9f6.json",
+ "round": "5b",
+ "rows": [
+  {
+   "arm": "plain",
+   "mean_tps": 40.07581671404351,
+   "runs": 6,
+   "spread_pct": 0.87898243374166,
+   "tps_runs": [
+    40.04,
+    40.08,
+    39.98,
+    40.06,
+    39.97,
+    40.32
+   ]
+  },
+  {
+   "arm": "ne1",
+   "cfg": [
+    1,
+    1
+   ],
+   "delta_ms": -0.2497910671286725,
+   "delta_pct": -0.9911362525444122,
+   "fired": true,
+   "mean_tps": 39.678610766087374,
+   "runs": 2,
+   "spread_pct": 0.620806822136043,
+   "tps_runs": [
+    39.8,
+    39.56
+   ]
+  },
+  {
+   "arm": "ne2",
+   "cfg": [
+    1,
+    2
+   ],
+   "delta_ms": -0.3864063201026653,
+   "delta_pct": -1.524940347889984,
+   "fired": true,
+   "mean_tps": 39.464684415224625,
+   "runs": 2,
+   "spread_pct": 0.03056946911858271,
+   "tps_runs": [
+    39.46,
+    39.47
+   ]
+  },
+  {
+   "arm": "ne4",
+   "cfg": [
+    1,
+    4
+   ],
+   "delta_ms": 0.09818187321253546,
+   "delta_pct": 0.3950261925193356,
+   "fired": true,
+   "mean_tps": 40.234126686930026,
+   "runs": 2,
+   "spread_pct": 1.714614131996535,
+   "tps_runs": [
+    40.58,
+    39.89
+   ]
+  }
+ ],
+ "run_tags": [
+  "sweep-d0-r2",
+  "sweep-d0-r3",
+  "sweep-d0-r4",
+  "sweep-d0-r5",
+  "sweep-d0-r6",
+  "sweep-d0",
+  "sweep-x-ne1-d0-r2",
+  "sweep-x-ne1-d0",
+  "sweep-x-ne2-d0-r2",
+  "sweep-x-ne2-d0",
+  "sweep-x-ne4-d0-r2",
+  "sweep-x-ne4-d0",
+  "warmup-sweep"
+ ],
+ "source_log": "job-logs/job_cc3nmk01cea1gjc.log",
+ "started_at": "2026-12-13T19:30:07.985Z",
+ "state": "MEASURED",
+ "stray": [],
+ "v1": [
+  [
+   "ab rc=0",
+   true
+  ],
+  [
+   "failed arms 0",
+   true
+  ],
+  [
+   "no FATAL",
+   true
+  ]
+ ],
+ "v2": {
+  "checks": [
+   [
+    "warmup-sweep present",
+    true
+   ],
+   [
+    "the plain arm has its runs",
+    true
+   ],
+   [
+    "each knob arm has two runs",
+    true
+   ],
+   [
+    "no run outside the four arms",
+    true
+   ],
+   [
+    "the reference ids in every run",
+    true
+   ],
+   [
+    "depth 0 on every arm run",
+    true
+   ],
+   [
+    "the plain arm resolves src=table cfg=1,4 at decode",
+    true
+   ],
+   [
+    "each knob arm reaches the pipeline with its own cfg (src=knob)",
+    true
+   ]
+  ]
+ },
+ "v3": {
+  "load_end": "1.02 1.43 1.69; thermal record: No thermal warning level has been recorded;No performance warning level has been recorded;No CPU power status has been recorded;",
+  "settle": "stopped waiting after 2412s (1-min load 1.89, limit 1.5); thermal record: No thermal warning level has been recorded;No performance warning level has been recorded;No CPU power status has been recorded;"
+ }
+}

@@ -2380,6 +2380,73 @@ a check every later round's maker now owes), and one decision with the operator.
 the hypothesis, name the widened dump, and the next bound behind it stays the one this entry's registration named: the q6_K lm_head `MUL_MAT`
 (0.477 ms per token, argued at the roofline).
 
+## Round 34, climb round c5b - MEASURED, NO CANDIDATE: the FA vec decode-configuration sweep on the M3 Ultra (written 2026-12-13T20:34:41Z)
+
+STATE: **MEASURED - NO CANDIDATE.** The FA vec decode-configuration family is **CLOSED**: neither untested legal decode configuration clears the
+registered +1.0 pct bar, so the table's own pooled `{1,4}` is the fastest legal decode configuration on this device. The standing number does not
+move: **40.432 tok/s at depth 0** (round zero 36.696, c1 kept +10.189 pct), target 55.044.
+
+The job `job_cc3nmk01cea1gjc` (`skippy-inkling2-m3uns-c5b-m3ultra-8e12995bd9f6`, bundle `8e12995bd9f6` - c5's byte for byte, candidate tree
+`dbabaffccd08` on rev `c1d8ffcd`) was submitted ONCE at 2026-12-13T19:30:05Z, started 19:30:07Z, ENDED 2026-12-13T20:16:44Z succeeded. Part A
+"Round 34, climb round c5b", registered 2026-12-13T19:28Z, is the rule as written.
+
+**TWO READER FAULTS, DISCLOSED BEFORE THE WRITE - and neither one is a job fault.** The first read of the log by `tools/m3uns_fasweep.py 5b`
+reported INVALID with every knob arm NOT FIRED, and both faults are in the reader, not in the job or the spec: (1) its proof pattern accepted the
+c5 gate's `GATE_LINE <tag> ` and bare `FA_VEC_PICK ...` prefixes, but the spec's dump (inherited from c4) prefixes each line `KNOBPROOF tag=<run> `;
+(2) it read ONE pick per line, while the dump puts one run's six shape keys on ONE line joined by ` ; ` (78 picks in 13 lines). The log itself holds
+everything V2 asks for, verifiably: 13 `KNOBPROOF` lines, one per run, each with six `FA_VEC_PICK` picks, plus the two c4 tuning lines. Both faults
+were fixed in the reader before any number was written, with a new self-test case (case 7) that builds the real format - `KNOBPROOF tag=<run> ` with
+six picks joined by ` ; ` - and requires it to read exactly as the unprefixed form does. The reader's self-test is 7 cases.
+
+**The device, measured, not inferred.** `family=9 dtype=2 dk=128 dv=128` - the registered family 9 (M3 Ultra), the q4_0 KV cache, the 128x128 head
+the c5 research predicted. This is the first round in which the M3 Ultra's own FA vec rows are measured in the job's own lines (the c5 local gate
+proved only the mechanism, on an M5 Max family 10).
+
+**The plain arm, MEASURED.** Six runs [40.04, 40.08, 39.98, 40.06, 39.97, 40.32] -> mean **40.076 tok/s**, spread 0.879 pct, **T = 24.953 ms**
+per token (+0.889 pct against c1's 24.733 ms). The drift is the node, not the arms: this run's settle hit its cap (see V3). Its proof, per run:
+bucket 0 (short KV, below 1024) resolves `cfg=1,1 src=table`; buckets 1 and 2 (decode keys `(1,0)` and `(2,0)`) resolve **`cfg=1,4 src=table`** -
+the registered expected line.
+
+**The arms, MEASURED (bar +1.0 pct, as registered).**
+
+| arm | cfg | runs | tok/s per run | mean | spread pct | delta pct | delta ms | fired |
+|---|---|---|---|---|---|---|---|---|
+| plain | table | 6 | 40.04, 40.08, 39.98, 40.06, 39.97, 40.32 | 40.076 | 0.879 | - | - | yes |
+| ne1 | 1,1 | 2 | 39.80, 39.56 | 39.679 | 0.621 | **-0.991** | -0.250 | yes |
+| ne2 | 1,2 | 2 | 39.46, 39.47 | 39.465 | 0.031 | **-1.525** | -0.386 | yes |
+| ne4 (control) | 1,4 | 2 | 40.58, 39.89 | 40.234 | 1.715 | +0.395 | +0.098 | yes |
+
+Every knob arm printed its own configuration with `src=knob` at the decode keys `(0,0)`, `(1,0)` and `(2,0)` - 12 lines per arm over two runs - so
+no arm can be a fallback: the knob overrode the table in every bucket, including the short-KV bucket 0 where the plain arm's table row bypasses to
+`1,1`. The control `ne4` (the table's own configuration forced through the knob) reproduced the plain arm at **+0.395 pct**, inside the registered
++-1.0 pct band and inside the plain arm's own 0.879 pct spread.
+
+**The hypothesis, as registered, is FALSIFIED by its own bar.** Part A: at least one of `(1,1)` and `(1,2)` lifts its arm's depth-0 mean by >= 1.0 pct
+over the plain arm. `ne1` is -0.991 pct and `ne2` is -1.525 pct; neither clears the bar, and both are negative. **NO CANDIDATE.** The reading is
+consistent with the table's design: at decode this graph visits the KV buckets 1 and 2, where the pooled family-9 / q4_0 / 128x128 row already
+resolves `{1,4}`, so forcing `(1,1)` or `(1,2)` across every bucket can only be slower - the arm pays its forced configuration in the long-KV
+buckets to buy nothing in bucket 0 (INFERRED from the proof lines and the arm deltas; it does not add a measurement).
+
+**Validity, as written.** V1: `ab rc=0`, `done (failed arms: 0)`, no FATAL - all ok. V2: warm-up present, plain arm six runs, each knob arm two
+runs, no run outside the four arms, the ids line `280359ac9279c7e0` in every run, depth 0 on every arm run, the plain arm resolves
+`src=table cfg=1,4` at a decode key, each knob arm reaches the pipeline with its own cfg (`src=knob`) - all ok. V3, REPORTED as registered: the settle
+`stopped waiting after 2412s (1-min load 1.89, limit 1.5)` - this run ended its settle on the cap with the load over the limit, disclosed at 20:15Z
+before the read; the 1-min load at the end of the timed phase was `1.02` (with the 5- and 15-minute loads 1.43 and 1.69), and every thermal clause
+"No ...". V3 as written requires the settle and the load to be reported, not to be under a limit, so the round is valid; the caveat is the one
+stated before the read: a busier node widens the noise, which is why the +-1.0 pct control band and the +1.0 pct bar are applied unchanged.
+
+**What this round produces.** The FA vec decode domain is closed at this bar: the pooled `{1,4}` row is the fastest legal decode configuration for
+this kernel on family 9, confirmed by the job's own configuration lines rather than inferred from a gate on another GPU family. The c3 table's
+rank-2 bound (1.833 ms raw / 1.191 ms corrected per token) stays the size of this kind; no configuration of it recovers time. c6 therefore takes the
+next bound of the c3 table, the `q6_K` lm_head `MUL_MAT` (rank 3, 0.477 ms per token) - and note, before c6 is registered, that this bound is already
+at ~776 GB/s, i.e. at or near this node's measured bandwidth ceiling, so c6's hypothesis must be about the number of bytes moved or about overlapping
+that read, not about the kernel's efficiency.
+
+Records: `record/results/m3uns-c5b-m3ultra-8e12995bd9f6.json` (written ONCE 2026-12-13T20:33:26Z, 36262-byte log, sha256 in the file), MLflow run
+`446c6ce22df5439e814e2795c649555a` (logged once, 25 metrics; a first invocation planned 0 runs because the exporter had no `m3uns-fasweep` branch -
+disclosed, no run was created, and the export was spent once after the branch was added), trail row c5b measured, ledger line 212, gbrain, state items
+5 and 10, README Round 34. The reading tool's two faults and its new case 7 are recorded above and in the ledger.
+
 ---
 
 # Part A: recovered text (the gbrain mirror page, fetched 2026-12-10T03:16Z)

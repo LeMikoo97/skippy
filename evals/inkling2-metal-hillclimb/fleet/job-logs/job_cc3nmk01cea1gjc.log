@@ -1,0 +1,417 @@
+[out] PRESTAGE: models directory = /Users/gi/Library/Application Support/jianyang/work/run_xcdb8mzy633ta38/artifacts/models, cache = /Users/gi/.cache/skippy-inkling2-hillclimb/models
+[out] PRESTAGE: staged Inkling-2-Mini-AD-IQ2_M.gguf by clone from /Users/gi/.cache/skippy-inkling2-hillclimb/models
+[out] PRESTAGE: staged dspark-Inkling-2-Mini-Q8_0.gguf by clone from /Users/gi/.cache/skippy-inkling2-hillclimb/models
+[out] total 17908112
+[out] drwxr-xr-x  4 gi  staff         128 Dec 14 06:30 .
+[out] drwxr-xr-x  3 gi  staff          96 Dec 14 06:30 ..
+[out] -rw-r--r--  1 gi  staff   503857696 Dec  9 07:36 dspark-Inkling-2-Mini-Q8_0.gguf
+[out] -rw-r--r--  1 gi  staff  8665091680 Dec  9 07:34 Inkling-2-Mini-AD-IQ2_M.gguf
+[out] bootstrap: just present (/opt/homebrew/bin/just)
+[out] bootstrap: cmake present (/opt/homebrew/bin/cmake)
+[out] bootstrap: ninja present (/opt/homebrew/bin/ninja)
+[err] info: using existing install for 1.99.1-aarch64-apple-darwin
+[err] info: the active toolchain `1.99.1-aarch64-apple-darwin` has been installed
+[err] info: it's active because: overridden by '/Users/gi/Library/Application Support/jianyang/work/run_xcdb8mzy633ta38/workspace/skippy/rust-toolchain.toml'
+[out] cargo 1.99.1 (5f94df478 2026-08-27)
+[out] rustc 1.99.1 (58cf8f9c3 2026-10-13)
+[out] just 1.59.0
+[out] cmake version 4.4.4
+[out] Xcode 27.1
+[out] Build version 27A9275
+[out] [19:30:09] preparing the pinned llama.cpp tree
+[out] [19:30:45] OLD = the repository's own queue at the pinned revision (no bundle patches in the base)
+[out] [19:30:45] building the kept-stack server
+[out] [19:32:00] rpath check bin-old: dyld[55696]: <668216C1-3E10-3CE5-B761-52F0A7D19CF2> /Users/gi/Library/Application Support/jianyang/work/run_xcdb8mzy633ta38/artifacts/bin-old/libggml-metal.1.dylib
+[out] [19:32:00] applying the candidate patch dspark-opprofile.patch
+[out] [19:32:00] applying the candidate patch dspark-fusionstats.patch
+[out] [19:32:00] applying the candidate patch dspark-chunking.patch
+[out] [19:32:00] applying the candidate patch dspark-unfused.patch
+[out] [19:32:00] applying the candidate patch dspark-classrun.patch
+[out] [19:32:00] applying the candidate patch dspark-fusion3d.patch
+[out] [19:32:00] applying the candidate patch dspark-widebin.patch
+[out] [19:32:00] applying the candidate patch dspark-ctltanh.patch
+[out] [19:32:00] applying the candidate patch dspark-relbias.patch
+[out] [19:32:00] applying the candidate patch dspark-mixtail.patch
+[out] [19:32:00] applying the candidate patch dspark-convstore.patch
+[out] [19:32:00] applying the candidate patch dspark-iq2kernel-cgoh.patch
+[out] [19:32:00] applying the candidate patch dspark-iq2xxs-m1-default.patch
+[out] [19:32:00] applying the candidate patch dspark-iq2xxs-m2-default.patch
+[out] [19:32:00] applying the candidate patch dspark-favec-knob.patch
+[out] [19:32:00] building the candidate server (incremental: same build tree)
+[out] [19:32:11] rpath check bin-new: dyld[57474]: <CB4A8B46-D8D9-38E4-8BDA-003F767AE54A> /Users/gi/Library/Application Support/jianyang/work/run_xcdb8mzy633ta38/artifacts/bin-new/libggml-metal.1.dylib
+[out] [19:32:12] candidate binaries differ from the fixed stack
+[out] [19:32:12] old server: /Users/gi/Library/Application Support/jianyang/work/run_xcdb8mzy633ta38/artifacts/bin-old/llama-server
+[out] [19:32:12] new server: /Users/gi/Library/Application Support/jianyang/work/run_xcdb8mzy633ta38/artifacts/bin-new/llama-server (env: none)
+[out] [19:32:31] models verified
+[out] [19:32:32] gpu: Total Number of Cores: 80
+[out] [20:12:44] settle: stopped waiting after 2412s (1-min load 1.89, limit 1.5); thermal record: No thermal warning level has been recorded;No performance warning level has been recorded;No CPU power status has been recorded;
+[out] [20:12:44] node: Mac15,14 Apple M3 Ultra 256 GB  load: 1.89 1.90 1.90
+[out] [20:12:45] bench warmup-sweep (bin-new depth 7) load: 1.89 1.90 1.90
+[out] [20:12:59] bench sweep-d0 (bin-new depth 0) load: 1.71 1.86 1.88
+[out] [20:13:18] bench sweep-d0-r2 (bin-new depth 0) load: 1.68 1.83 1.88
+[out] [20:13:36] bench sweep-d0-r3 (bin-new depth 0) load: 1.31 1.74 1.84
+[out] [20:13:55] bench sweep-d0-r4 (bin-new depth 0) load: 1.06 1.66 1.81
+[out] [20:14:13] bench sweep-d0-r5 (bin-new depth 0) load: 1.50 1.72 1.82
+[out] [20:14:32] bench sweep-d0-r6 (bin-new depth 0) load: 1.23 1.65 1.80
+[out] [20:14:50] bench sweep-x-ne1-d0 (bin-new depth 0 env GGML_METAL_FA_VEC_CFG=1,1) load: 0.95 1.56 1.76
+[out] [20:15:09] bench sweep-x-ne2-d0 (bin-new depth 0 env GGML_METAL_FA_VEC_CFG=1,2) load: 1.18 1.57 1.76
+[out] [20:15:28] bench sweep-x-ne4-d0 (bin-new depth 0 env GGML_METAL_FA_VEC_CFG=1,4) load: 1.07 1.51 1.74
+[out] [20:15:46] bench sweep-x-ne1-d0-r2 (bin-new depth 0 env GGML_METAL_FA_VEC_CFG=1,1) load: 1.13 1.50 1.73
+[out] [20:16:04] bench sweep-x-ne2-d0-r2 (bin-new depth 0 env GGML_METAL_FA_VEC_CFG=1,2) load: 1.40 1.54 1.73
+[out] [20:16:23] bench sweep-x-ne4-d0-r2 (bin-new depth 0 env GGML_METAL_FA_VEC_CFG=1,4) load: 1.22 1.48 1.71
+[out] RECORDS server-sweep-x-ne1-d0-r2 OPPROFILE ctx= count=0
+[out] RECORDS server-sweep-x-ne1-d0-r2 OPFUSION  count=0
+[out] RECORDS server-sweep-x-ne1-d0-r2 OPPIPE count=0
+[out] RECORDS server-sweep-x-ne1-d0-r2 HOSTMARK count=0
+[out] RECORDS server-sweep-x-ne1-d0-r2 OPCMD  count=0
+[out] RECORDS_BEGIN server-sweep-x-ne1-d0-r2 OPPROFILE ctx=
+[out] RECORDS_END server-sweep-x-ne1-d0-r2 OPPROFILE ctx=
+[out] RECORDS_BEGIN server-sweep-x-ne1-d0-r2 OPFUSION 
+[out] RECORDS_END server-sweep-x-ne1-d0-r2 OPFUSION 
+[out] RECORDS_BEGIN server-sweep-x-ne1-d0-r2 OPPIPE 
+[out] RECORDS_END server-sweep-x-ne1-d0-r2 OPPIPE 
+[out] RECORDS_BEGIN server-sweep-x-ne1-d0-r2 HOSTMARK 
+[out] RECORDS_END server-sweep-x-ne1-d0-r2 HOSTMARK 
+[out] RECORDS_BEGIN server-sweep-x-ne1-d0-r2 OPCMD 
+[out] RECORDS_END server-sweep-x-ne1-d0-r2 OPCMD 
+[out] RECORDS server-sweep-x-ne1-d0 OPPROFILE ctx= count=0
+[out] RECORDS server-sweep-x-ne1-d0 OPFUSION  count=0
+[out] RECORDS server-sweep-x-ne1-d0 OPPIPE count=0
+[out] RECORDS server-sweep-x-ne1-d0 HOSTMARK count=0
+[out] RECORDS server-sweep-x-ne1-d0 OPCMD  count=0
+[out] RECORDS_BEGIN server-sweep-x-ne1-d0 OPPROFILE ctx=
+[out] RECORDS_END server-sweep-x-ne1-d0 OPPROFILE ctx=
+[out] RECORDS_BEGIN server-sweep-x-ne1-d0 OPFUSION 
+[out] RECORDS_END server-sweep-x-ne1-d0 OPFUSION 
+[out] RECORDS_BEGIN server-sweep-x-ne1-d0 OPPIPE 
+[out] RECORDS_END server-sweep-x-ne1-d0 OPPIPE 
+[out] RECORDS_BEGIN server-sweep-x-ne1-d0 HOSTMARK 
+[out] RECORDS_END server-sweep-x-ne1-d0 HOSTMARK 
+[out] RECORDS_BEGIN server-sweep-x-ne1-d0 OPCMD 
+[out] RECORDS_END server-sweep-x-ne1-d0 OPCMD 
+[out] RECORDS server-sweep-x-ne2-d0-r2 OPPROFILE ctx= count=0
+[out] RECORDS server-sweep-x-ne2-d0-r2 OPFUSION  count=0
+[out] RECORDS server-sweep-x-ne2-d0-r2 OPPIPE count=0
+[out] RECORDS server-sweep-x-ne2-d0-r2 HOSTMARK count=0
+[out] RECORDS server-sweep-x-ne2-d0-r2 OPCMD  count=0
+[out] RECORDS_BEGIN server-sweep-x-ne2-d0-r2 OPPROFILE ctx=
+[out] RECORDS_END server-sweep-x-ne2-d0-r2 OPPROFILE ctx=
+[out] RECORDS_BEGIN server-sweep-x-ne2-d0-r2 OPFUSION 
+[out] RECORDS_END server-sweep-x-ne2-d0-r2 OPFUSION 
+[out] RECORDS_BEGIN server-sweep-x-ne2-d0-r2 OPPIPE 
+[out] RECORDS_END server-sweep-x-ne2-d0-r2 OPPIPE 
+[out] RECORDS_BEGIN server-sweep-x-ne2-d0-r2 HOSTMARK 
+[out] RECORDS_END server-sweep-x-ne2-d0-r2 HOSTMARK 
+[out] RECORDS_BEGIN server-sweep-x-ne2-d0-r2 OPCMD 
+[out] RECORDS_END server-sweep-x-ne2-d0-r2 OPCMD 
+[out] RECORDS server-sweep-x-ne2-d0 OPPROFILE ctx= count=0
+[out] RECORDS server-sweep-x-ne2-d0 OPFUSION  count=0
+[out] RECORDS server-sweep-x-ne2-d0 OPPIPE count=0
+[out] RECORDS server-sweep-x-ne2-d0 HOSTMARK count=0
+[out] RECORDS server-sweep-x-ne2-d0 OPCMD  count=0
+[out] RECORDS_BEGIN server-sweep-x-ne2-d0 OPPROFILE ctx=
+[out] RECORDS_END server-sweep-x-ne2-d0 OPPROFILE ctx=
+[out] RECORDS_BEGIN server-sweep-x-ne2-d0 OPFUSION 
+[out] RECORDS_END server-sweep-x-ne2-d0 OPFUSION 
+[out] RECORDS_BEGIN server-sweep-x-ne2-d0 OPPIPE 
+[out] RECORDS_END server-sweep-x-ne2-d0 OPPIPE 
+[out] RECORDS_BEGIN server-sweep-x-ne2-d0 HOSTMARK 
+[out] RECORDS_END server-sweep-x-ne2-d0 HOSTMARK 
+[out] RECORDS_BEGIN server-sweep-x-ne2-d0 OPCMD 
+[out] RECORDS_END server-sweep-x-ne2-d0 OPCMD 
+[out] RECORDS server-sweep-x-ne4-d0-r2 OPPROFILE ctx= count=0
+[out] RECORDS server-sweep-x-ne4-d0-r2 OPFUSION  count=0
+[out] RECORDS server-sweep-x-ne4-d0-r2 OPPIPE count=0
+[out] RECORDS server-sweep-x-ne4-d0-r2 HOSTMARK count=0
+[out] RECORDS server-sweep-x-ne4-d0-r2 OPCMD  count=0
+[out] RECORDS_BEGIN server-sweep-x-ne4-d0-r2 OPPROFILE ctx=
+[out] RECORDS_END server-sweep-x-ne4-d0-r2 OPPROFILE ctx=
+[out] RECORDS_BEGIN server-sweep-x-ne4-d0-r2 OPFUSION 
+[out] RECORDS_END server-sweep-x-ne4-d0-r2 OPFUSION 
+[out] RECORDS_BEGIN server-sweep-x-ne4-d0-r2 OPPIPE 
+[out] RECORDS_END server-sweep-x-ne4-d0-r2 OPPIPE 
+[out] RECORDS_BEGIN server-sweep-x-ne4-d0-r2 HOSTMARK 
+[out] RECORDS_END server-sweep-x-ne4-d0-r2 HOSTMARK 
+[out] RECORDS_BEGIN server-sweep-x-ne4-d0-r2 OPCMD 
+[out] RECORDS_END server-sweep-x-ne4-d0-r2 OPCMD 
+[out] RECORDS server-sweep-x-ne4-d0 OPPROFILE ctx= count=0
+[out] RECORDS server-sweep-x-ne4-d0 OPFUSION  count=0
+[out] RECORDS server-sweep-x-ne4-d0 OPPIPE count=0
+[out] RECORDS server-sweep-x-ne4-d0 HOSTMARK count=0
+[out] RECORDS server-sweep-x-ne4-d0 OPCMD  count=0
+[out] RECORDS_BEGIN server-sweep-x-ne4-d0 OPPROFILE ctx=
+[out] RECORDS_END server-sweep-x-ne4-d0 OPPROFILE ctx=
+[out] RECORDS_BEGIN server-sweep-x-ne4-d0 OPFUSION 
+[out] RECORDS_END server-sweep-x-ne4-d0 OPFUSION 
+[out] RECORDS_BEGIN server-sweep-x-ne4-d0 OPPIPE 
+[out] RECORDS_END server-sweep-x-ne4-d0 OPPIPE 
+[out] RECORDS_BEGIN server-sweep-x-ne4-d0 HOSTMARK 
+[out] RECORDS_END server-sweep-x-ne4-d0 HOSTMARK 
+[out] RECORDS_BEGIN server-sweep-x-ne4-d0 OPCMD 
+[out] RECORDS_END server-sweep-x-ne4-d0 OPCMD 
+[out] [20:16:42] end of the timed phase: load: 1.02 1.43 1.69; thermal record: No thermal warning level has been recorded;No performance warning level has been recorded;No CPU power status has been recorded;
+[out] [20:16:42] dumping raw results into the job log
+[out] RAWRESULT result-sweep-d0-r2 INKLING2_RESULT {"tag": "sweep-d0-r2", "depth": "0", "reps": 3, "median_tps": 40.081333296008914, "min_tps": 40.02851555203135, "max_tps": 40.482291888890884, "median_ttft": 4.126807458000258, "draft_n": null, "draft_n_accepted": null, "ids_sha": ["280359ac9279c7e0"], "tokens": [82136, 13, 198, 33739, 220, 84296, 25, 149917, 177903, 152275, 188987, 151537, 150443, 1011, 11, 149878, 159410, 220, 37989, 11, 149880, 155715, 161931, 13, 149917, 151861, 150406, 149887, 149928, 159040, 149884, 149977, 84296, 13, 198, 33739, 220, 86219, 25, 149917, 177903, 152275, 188987, 151537, 150443, 1011, 11, 149878, 159410, 220, 37989, 11, 149880, 155715, 161931, 13, 149917, 151861, 150406, 149887, 149928, 159040, 149884, 149977], "evidence": []}
+[out] RAWRESULT result-sweep-d0-r3 INKLING2_RESULT {"tag": "sweep-d0-r3", "depth": "0", "reps": 3, "median_tps": 39.984184033871045, "min_tps": 39.944660793744795, "max_tps": 40.29990807782872, "median_ttft": 4.131763916928321, "draft_n": null, "draft_n_accepted": null, "ids_sha": ["280359ac9279c7e0"], "tokens": [82136, 13, 198, 33739, 220, 84296, 25, 149917, 177903, 152275, 188987, 151537, 150443, 1011, 11, 149878, 159410, 220, 37989, 11, 149880, 155715, 161931, 13, 149917, 151861, 150406, 149887, 149928, 159040, 149884, 149977, 84296, 13, 198, 33739, 220, 86219, 25, 149917, 177903, 152275, 188987, 151537, 150443, 1011, 11, 149878, 159410, 220, 37989, 11, 149880, 155715, 161931, 13, 149917, 151861, 150406, 149887, 149928, 159040, 149884, 149977], "evidence": []}
+[out] RAWRESULT result-sweep-d0-r4 INKLING2_RESULT {"tag": "sweep-d0-r4", "depth": "0", "reps": 3, "median_tps": 40.06308345839798, "min_tps": 39.98190025721689, "max_tps": 40.321703188742696, "median_ttft": 4.1281228750012815, "draft_n": null, "draft_n_accepted": null, "ids_sha": ["280359ac9279c7e0"], "tokens": [82136, 13, 198, 33739, 220, 84296, 25, 149917, 177903, 152275, 188987, 151537, 150443, 1011, 11, 149878, 159410, 220, 37989, 11, 149880, 155715, 161931, 13, 149917, 151861, 150406, 149887, 149928, 159040, 149884, 149977, 84296, 13, 198, 33739, 220, 86219, 25, 149917, 177903, 152275, 188987, 151537, 150443, 1011, 11, 149878, 159410, 220, 37989, 11, 149880, 155715, 161931, 13, 149917, 151861, 150406, 149887, 149928, 159040, 149884, 149977], "evidence": []}
+[out] RAWRESULT result-sweep-d0-r5 INKLING2_RESULT {"tag": "sweep-d0-r5", "depth": "0", "reps": 3, "median_tps": 39.966631035040585, "min_tps": 39.95555420256324, "max_tps": 40.08793893906951, "median_ttft": 4.13490099995397, "draft_n": null, "draft_n_accepted": null, "ids_sha": ["280359ac9279c7e0"], "tokens": [82136, 13, 198, 33739, 220, 84296, 25, 149917, 177903, 152275, 188987, 151537, 150443, 1011, 11, 149878, 159410, 220, 37989, 11, 149880, 155715, 161931, 13, 149917, 151861, 150406, 149887, 149928, 159040, 149884, 149977, 84296, 13, 198, 33739, 220, 86219, 25, 149917, 177903, 152275, 188987, 151537, 150443, 1011, 11, 149878, 159410, 220, 37989, 11, 149880, 155715, 161931, 13, 149917, 151861, 150406, 149887, 149928, 159040, 149884, 149977], "evidence": []}
+[out] RAWRESULT result-sweep-d0-r6 INKLING2_RESULT {"tag": "sweep-d0-r6", "depth": "0", "reps": 3, "median_tps": 40.31889042413553, "min_tps": 40.09924244256579, "max_tps": 40.41433028001999, "median_ttft": 4.132766416994855, "draft_n": null, "draft_n_accepted": null, "ids_sha": ["280359ac9279c7e0"], "tokens": [82136, 13, 198, 33739, 220, 84296, 25, 149917, 177903, 152275, 188987, 151537, 150443, 1011, 11, 149878, 159410, 220, 37989, 11, 149880, 155715, 161931, 13, 149917, 151861, 150406, 149887, 149928, 159040, 149884, 149977, 84296, 13, 198, 33739, 220, 86219, 25, 149917, 177903, 152275, 188987, 151537, 150443, 1011, 11, 149878, 159410, 220, 37989, 11, 149880, 155715, 161931, 13, 149917, 151861, 150406, 149887, 149928, 159040, 149884, 149977], "evidence": []}
+[out] RAWRESULT result-sweep-d0 INKLING2_RESULT {"tag": "sweep-d0", "depth": "0", "reps": 3, "median_tps": 40.04077803680701, "min_tps": 39.95258959368216, "max_tps": 40.109198885600925, "median_ttft": 4.130079250084236, "draft_n": null, "draft_n_accepted": null, "ids_sha": ["280359ac9279c7e0"], "tokens": [82136, 13, 198, 33739, 220, 84296, 25, 149917, 177903, 152275, 188987, 151537, 150443, 1011, 11, 149878, 159410, 220, 37989, 11, 149880, 155715, 161931, 13, 149917, 151861, 150406, 149887, 149928, 159040, 149884, 149977, 84296, 13, 198, 33739, 220, 86219, 25, 149917, 177903, 152275, 188987, 151537, 150443, 1011, 11, 149878, 159410, 220, 37989, 11, 149880, 155715, 161931, 13, 149917, 151861, 150406, 149887, 149928, 159040, 149884, 149977], "evidence": []}
+[out] RAWRESULT result-sweep-x-ne1-d0-r2 INKLING2_RESULT {"tag": "sweep-x-ne1-d0-r2", "depth": "0", "reps": 3, "median_tps": 39.55544700480504, "min_tps": 39.538789435235465, "max_tps": 39.5902721045686, "median_ttft": 4.134624375030398, "draft_n": null, "draft_n_accepted": null, "ids_sha": ["280359ac9279c7e0"], "tokens": [82136, 13, 198, 33739, 220, 84296, 25, 149917, 177903, 152275, 188987, 151537, 150443, 1011, 11, 149878, 159410, 220, 37989, 11, 149880, 155715, 161931, 13, 149917, 151861, 150406, 149887, 149928, 159040, 149884, 149977, 84296, 13, 198, 33739, 220, 86219, 25, 149917, 177903, 152275, 188987, 151537, 150443, 1011, 11, 149878, 159410, 220, 37989, 11, 149880, 155715, 161931, 13, 149917, 151861, 150406, 149887, 149928, 159040, 149884, 149977], "evidence": []}
+[out] RAWRESULT result-sweep-x-ne1-d0 INKLING2_RESULT {"tag": "sweep-x-ne1-d0", "depth": "0", "reps": 3, "median_tps": 39.801774527369716, "min_tps": 39.67414303851037, "max_tps": 39.92769917584158, "median_ttft": 4.134124957956374, "draft_n": null, "draft_n_accepted": null, "ids_sha": ["280359ac9279c7e0"], "tokens": [82136, 13, 198, 33739, 220, 84296, 25, 149917, 177903, 152275, 188987, 151537, 150443, 1011, 11, 149878, 159410, 220, 37989, 11, 149880, 155715, 161931, 13, 149917, 151861, 150406, 149887, 149928, 159040, 149884, 149977, 84296, 13, 198, 33739, 220, 86219, 25, 149917, 177903, 152275, 188987, 151537, 150443, 1011, 11, 149878, 159410, 220, 37989, 11, 149880, 155715, 161931, 13, 149917, 151861, 150406, 149887, 149928, 159040, 149884, 149977], "evidence": []}
+[out] RAWRESULT result-sweep-x-ne2-d0-r2 INKLING2_RESULT {"tag": "sweep-x-ne2-d0-r2", "depth": "0", "reps": 3, "median_tps": 39.47071648748215, "min_tps": 39.40756049686053, "max_tps": 39.47242287370517, "median_ttft": 4.141163834137842, "draft_n": null, "draft_n_accepted": null, "ids_sha": ["280359ac9279c7e0"], "tokens": [82136, 13, 198, 33739, 220, 84296, 25, 149917, 177903, 152275, 188987, 151537, 150443, 1011, 11, 149878, 159410, 220, 37989, 11, 149880, 155715, 161931, 13, 149917, 151861, 150406, 149887, 149928, 159040, 149884, 149977, 84296, 13, 198, 33739, 220, 86219, 25, 149917, 177903, 152275, 188987, 151537, 150443, 1011, 11, 149878, 159410, 220, 37989, 11, 149880, 155715, 161931, 13, 149917, 151861, 150406, 149887, 149928, 159040, 149884, 149977], "evidence": []}
+[out] RAWRESULT result-sweep-x-ne2-d0 INKLING2_RESULT {"tag": "sweep-x-ne2-d0", "depth": "0", "reps": 3, "median_tps": 39.45865234296709, "min_tps": 39.433237963317076, "max_tps": 42.08782325786475, "median_ttft": 4.132083750097081, "draft_n": null, "draft_n_accepted": null, "ids_sha": ["280359ac9279c7e0"], "tokens": [82136, 13, 198, 33739, 220, 84296, 25, 149917, 177903, 152275, 188987, 151537, 150443, 1011, 11, 149878, 159410, 220, 37989, 11, 149880, 155715, 161931, 13, 149917, 151861, 150406, 149887, 149928, 159040, 149884, 149977, 84296, 13, 198, 33739, 220, 86219, 25, 149917, 177903, 152275, 188987, 151537, 150443, 1011, 11, 149878, 159410, 220, 37989, 11, 149880, 155715, 161931, 13, 149917, 151861, 150406, 149887, 149928, 159040, 149884, 149977], "evidence": []}
+[out] RAWRESULT result-sweep-x-ne4-d0-r2 INKLING2_RESULT {"tag": "sweep-x-ne4-d0-r2", "depth": "0", "reps": 3, "median_tps": 39.88919667590028, "min_tps": 39.81779880887899, "max_tps": 40.01880248497707, "median_ttft": 4.13531450019218, "draft_n": null, "draft_n_accepted": null, "ids_sha": ["280359ac9279c7e0"], "tokens": [82136, 13, 198, 33739, 220, 84296, 25, 149917, 177903, 152275, 188987, 151537, 150443, 1011, 11, 149878, 159410, 220, 37989, 11, 149880, 155715, 161931, 13, 149917, 151861, 150406, 149887, 149928, 159040, 149884, 149977, 84296, 13, 198, 33739, 220, 86219, 25, 149917, 177903, 152275, 188987, 151537, 150443, 1011, 11, 149878, 159410, 220, 37989, 11, 149880, 155715, 161931, 13, 149917, 151861, 150406, 149887, 149928, 159040, 149884, 149977], "evidence": []}
+[out] RAWRESULT result-sweep-x-ne4-d0 INKLING2_RESULT {"tag": "sweep-x-ne4-d0", "depth": "0", "reps": 3, "median_tps": 40.57905669795977, "min_tps": 40.33820059610896, "max_tps": 42.582068488187865, "median_ttft": 4.132735959021375, "draft_n": null, "draft_n_accepted": null, "ids_sha": ["280359ac9279c7e0"], "tokens": [82136, 13, 198, 33739, 220, 84296, 25, 149917, 177903, 152275, 188987, 151537, 150443, 1011, 11, 149878, 159410, 220, 37989, 11, 149880, 155715, 161931, 13, 149917, 151861, 150406, 149887, 149928, 159040, 149884, 149977, 84296, 13, 198, 33739, 220, 86219, 25, 149917, 177903, 152275, 188987, 151537, 150443, 1011, 11, 149878, 159410, 220, 37989, 11, 149880, 155715, 161931, 13, 149917, 151861, 150406, 149887, 149928, 159040, 149884, 149977], "evidence": []}
+[out] RAWRESULT result-warmup-sweep INKLING2_RESULT {"tag": "warmup-sweep", "depth": "7", "reps": 3, "median_tps": 132.61454844746254, "min_tps": 130.06532169489566, "max_tps": 133.44630374920567, "median_ttft": 3.9138714580330998, "draft_n": 55, "draft_n_accepted": 55, "ids_sha": ["280359ac9279c7e0"], "tokens": [82136, 13, 198, 33739, 220, 84296, 25, 149917, 177903, 152275, 188987, 151537, 150443, 1011, 11, 149878, 159410, 220, 37989, 11, 149880, 155715, 161931, 13, 149917, 151861, 150406, 149887, 149928, 159040, 149884, 149977, 84296, 13, 198, 33739, 220, 86219, 25, 149917, 177903, 152275, 188987, 151537, 150443, 1011, 11, 149878, 159410, 220, 37989, 11, 149880, 155715, 161931, 13, 149917, 151861, 150406, 149887, 149928, 159040, 149884, 149977], "evidence": ["0.00.824.720 I common_speculative_impl_draft_dflash: adding speculative implementation 'draft-dspark'", "0.00.824.720 I common_speculative_impl_draft_dflash: - n_max=7, n_min=0, p_min=0.00", "0.00.825.362 I init: DFlash target features via device buffer"]}
+[out] [20:16:42] collecting results
+[out] NLMARK sweep-d0 {"no_logits_graph": 0, "no_logits_default": 0, "logits_restored": 0, "no_logits_ignored": 0}
+[out] NLMARK sweep-d0-r2 {"no_logits_graph": 0, "no_logits_default": 0, "logits_restored": 0, "no_logits_ignored": 0}
+[out] NLMARK sweep-d0-r3 {"no_logits_graph": 0, "no_logits_default": 0, "logits_restored": 0, "no_logits_ignored": 0}
+[out] NLMARK sweep-d0-r4 {"no_logits_graph": 0, "no_logits_default": 0, "logits_restored": 0, "no_logits_ignored": 0}
+[out] NLMARK sweep-d0-r5 {"no_logits_graph": 0, "no_logits_default": 0, "logits_restored": 0, "no_logits_ignored": 0}
+[out] NLMARK sweep-d0-r6 {"no_logits_graph": 0, "no_logits_default": 0, "logits_restored": 0, "no_logits_ignored": 0}
+[out] NLMARK sweep-x-ne1-d0 {"no_logits_graph": 0, "no_logits_default": 0, "logits_restored": 0, "no_logits_ignored": 0}
+[out] NLMARK sweep-x-ne1-d0-r2 {"no_logits_graph": 0, "no_logits_default": 0, "logits_restored": 0, "no_logits_ignored": 0}
+[out] NLMARK sweep-x-ne2-d0 {"no_logits_graph": 0, "no_logits_default": 0, "logits_restored": 0, "no_logits_ignored": 0}
+[out] NLMARK sweep-x-ne2-d0-r2 {"no_logits_graph": 0, "no_logits_default": 0, "logits_restored": 0, "no_logits_ignored": 0}
+[out] NLMARK sweep-x-ne4-d0 {"no_logits_graph": 0, "no_logits_default": 0, "logits_restored": 0, "no_logits_ignored": 0}
+[out] NLMARK sweep-x-ne4-d0-r2 {"no_logits_graph": 0, "no_logits_default": 0, "logits_restored": 0, "no_logits_ignored": 0}
+[out] NLMARK warmup-sweep {"no_logits_graph": 0, "no_logits_default": 0, "logits_restored": 0, "no_logits_ignored": 0}
+[out] {
+[out]  "candidate": "m3uns-c5-m3ultra",
+[out]  "node": {
+[out]   "model": "Mac15,14",
+[out]   "brand": "Apple M3 Ultra",
+[out]   "mem_gb": 256,
+[out]   "host": "lab29B8C0006608"
+[out]  },
+[out]  "samples": {},
+[out]  "stats": {},
+[out]  "min_max": {
+[out]   "sweep-d0-r2": [
+[out]    40.02851555203135,
+[out]    40.482291888890884
+[out]   ],
+[out]   "sweep-d0-r3": [
+[out]    39.944660793744795,
+[out]    40.29990807782872
+[out]   ],
+[out]   "sweep-d0-r4": [
+[out]    39.98190025721689,
+[out]    40.321703188742696
+[out]   ],
+[out]   "sweep-d0-r5": [
+[out]    39.95555420256324,
+[out]    40.08793893906951
+[out]   ],
+[out]   "sweep-d0-r6": [
+[out]    40.09924244256579,
+[out]    40.41433028001999
+[out]   ],
+[out]   "sweep-d0": [
+[out]    39.95258959368216,
+[out]    40.109198885600925
+[out]   ],
+[out]   "sweep-x-ne1-d0-r2": [
+[out]    39.538789435235465,
+[out]    39.5902721045686
+[out]   ],
+[out]   "sweep-x-ne1-d0": [
+[out]    39.67414303851037,
+[out]    39.92769917584158
+[out]   ],
+[out]   "sweep-x-ne2-d0-r2": [
+[out]    39.40756049686053,
+[out]    39.47242287370517
+[out]   ],
+[out]   "sweep-x-ne2-d0": [
+[out]    39.433237963317076,
+[out]    42.08782325786475
+[out]   ],
+[out]   "sweep-x-ne4-d0-r2": [
+[out]    39.81779880887899,
+[out]    40.01880248497707
+[out]   ],
+[out]   "sweep-x-ne4-d0": [
+[out]    40.33820059610896,
+[out]    42.582068488187865
+[out]   ],
+[out]   "warmup-sweep": [
+[out]    130.06532169489566,
+[out]    133.44630374920567
+[out]   ]
+[out]  },
+[out]  "compare_new_minus_old": {},
+[out]  "ids_sha": {
+[out]   "sweep-d0-r2": [
+[out]    "280359ac9279c7e0"
+[out]   ],
+[out]   "sweep-d0-r3": [
+[out]    "280359ac9279c7e0"
+[out]   ],
+[out]   "sweep-d0-r4": [
+[out]    "280359ac9279c7e0"
+[out]   ],
+[out]   "sweep-d0-r5": [
+[out]    "280359ac9279c7e0"
+[out]   ],
+[out]   "sweep-d0-r6": [
+[out]    "280359ac9279c7e0"
+[out]   ],
+[out]   "sweep-d0": [
+[out]    "280359ac9279c7e0"
+[out]   ],
+[out]   "sweep-x-ne1-d0-r2": [
+[out]    "280359ac9279c7e0"
+[out]   ],
+[out]   "sweep-x-ne1-d0": [
+[out]    "280359ac9279c7e0"
+[out]   ],
+[out]   "sweep-x-ne2-d0-r2": [
+[out]    "280359ac9279c7e0"
+[out]   ],
+[out]   "sweep-x-ne2-d0": [
+[out]    "280359ac9279c7e0"
+[out]   ],
+[out]   "sweep-x-ne4-d0-r2": [
+[out]    "280359ac9279c7e0"
+[out]   ],
+[out]   "sweep-x-ne4-d0": [
+[out]    "280359ac9279c7e0"
+[out]   ],
+[out]   "warmup-sweep": [
+[out]    "280359ac9279c7e0"
+[out]   ]
+[out]  },
+[out]  "ids_identical": true,
+[out]  "reps_per_run": {
+[out]   "sweep-d0-r2": 3,
+[out]   "sweep-d0-r3": 3,
+[out]   "sweep-d0-r4": 3,
+[out]   "sweep-d0-r5": 3,
+[out]   "sweep-d0-r6": 3,
+[out]   "sweep-d0": 3,
+[out]   "sweep-x-ne1-d0-r2": 3,
+[out]   "sweep-x-ne1-d0": 3,
+[out]   "sweep-x-ne2-d0-r2": 3,
+[out]   "sweep-x-ne2-d0": 3,
+[out]   "sweep-x-ne4-d0-r2": 3,
+[out]   "sweep-x-ne4-d0": 3,
+[out]   "warmup-sweep": 3
+[out]  },
+[out]  "accepted": {},
+[out]  "ttft": {
+[out]   "sweep-d0-r2": 4.126807458000258,
+[out]   "sweep-d0-r3": 4.131763916928321,
+[out]   "sweep-d0-r4": 4.1281228750012815,
+[out]   "sweep-d0-r5": 4.13490099995397,
+[out]   "sweep-d0-r6": 4.132766416994855,
+[out]   "sweep-d0": 4.130079250084236,
+[out]   "sweep-x-ne1-d0-r2": 4.134624375030398,
+[out]   "sweep-x-ne1-d0": 4.134124957956374,
+[out]   "sweep-x-ne2-d0-r2": 4.141163834137842,
+[out]   "sweep-x-ne2-d0": 4.132083750097081,
+[out]   "sweep-x-ne4-d0-r2": 4.13531450019218,
+[out]   "sweep-x-ne4-d0": 4.132735959021375,
+[out]   "warmup-sweep": 3.9138714580330998
+[out]  },
+[out]  "warmup_tps": {
+[out]   "warmup-sweep": 132.61454844746254
+[out]  },
+[out]  "markers": {
+[out]   "sweep-d0-r2": {
+[out]    "no_logits_graph": 0,
+[out]    "no_logits_default": 0,
+[out]    "logits_restored": 0,
+[out]    "no_logits_ignored": 0
+[out]   },
+[out]   "sweep-d0-r3": {
+[out]    "no_logits_graph": 0,
+[out]    "no_logits_default": 0,
+[out]    "logits_restored": 0,
+[out]    "no_logits_ignored": 0
+[out]   },
+[out]   "sweep-d0-r4": {
+[out]    "no_logits_graph": 0,
+[out]    "no_logits_default": 0,
+[out]    "logits_restored": 0,
+[out]    "no_logits_ignored": 0
+[out]   },
+[out]   "sweep-d0-r5": {
+[out]    "no_logits_graph": 0,
+[out]    "no_logits_default": 0,
+[out]    "logits_restored": 0,
+[out]    "no_logits_ignored": 0
+[out]   },
+[out]   "sweep-d0-r6": {
+[out]    "no_logits_graph": 0,
+[out]    "no_logits_default": 0,
+[out]    "logits_restored": 0,
+[out]    "no_logits_ignored": 0
+[out]   },
+[out]   "sweep-d0": {
+[out]    "no_logits_graph": 0,
+[out]    "no_logits_default": 0,
+[out]    "logits_restored": 0,
+[out]    "no_logits_ignored": 0
+[out]   },
+[out]   "sweep-x-ne1-d0-r2": {
+[out]    "no_logits_graph": 0,
+[out]    "no_logits_default": 0,
+[out]    "logits_restored": 0,
+[out]    "no_logits_ignored": 0
+[out]   },
+[out]   "sweep-x-ne1-d0": {
+[out]    "no_logits_graph": 0,
+[out]    "no_logits_default": 0,
+[out]    "logits_restored": 0,
+[out]    "no_logits_ignored": 0
+[out]   },
+[out]   "sweep-x-ne2-d0-r2": {
+[out]    "no_logits_graph": 0,
+[out]    "no_logits_default": 0,
+[out]    "logits_restored": 0,
+[out]    "no_logits_ignored": 0
+[out]   },
+[out]   "sweep-x-ne2-d0": {
+[out]    "no_logits_graph": 0,
+[out]    "no_logits_default": 0,
+[out]    "logits_restored": 0,
+[out]    "no_logits_ignored": 0
+[out]   },
+[out]   "sweep-x-ne4-d0-r2": {
+[out]    "no_logits_graph": 0,
+[out]    "no_logits_default": 0,
+[out]    "logits_restored": 0,
+[out]    "no_logits_ignored": 0
+[out]   },
+[out]   "sweep-x-ne4-d0": {
+[out]    "no_logits_graph": 0,
+[out]    "no_logits_default": 0,
+[out]    "logits_restored": 0,
+[out]    "no_logits_ignored": 0
+[out]   },
+[out]   "warmup-sweep": {
+[out]    "no_logits_graph": 0,
+[out]    "no_logits_default": 0,
+[out]    "logits_restored": 0,
+[out]    "no_logits_ignored": 0
+[out]   }
+[out]  }
+[out] }
+[out] [20:16:42] done (failed arms: 0)
+[out] KNOBPROOF tag=sweep-d0-r2 FA_VEC_PICK family=9 dtype=2 dk=128 dv=128 ne11_b=0 ne01_b=0 cfg=1,1 src=table ; FA_VEC_PICK family=9 dtype=2 dk=128 dv=128 ne11_b=0 ne01_b=1 cfg=1,1 src=table ; FA_VEC_PICK family=9 dtype=2 dk=128 dv=128 ne11_b=1 ne01_b=0 cfg=1,4 src=table ; FA_VEC_PICK family=9 dtype=2 dk=128 dv=128 ne11_b=1 ne01_b=3 cfg=1,4 src=table ; FA_VEC_PICK family=9 dtype=2 dk=128 dv=128 ne11_b=2 ne01_b=0 cfg=1,4 src=table ; FA_VEC_PICK family=9 dtype=2 dk=128 dv=128 ne11_b=2 ne01_b=3 cfg=2,4 src=table ; IQ2XXS_MV_TUNING variant=cg_oh smem=2176 selected=1 ; MUL_MV_ID_TUNING base=kernel_mul_mv_id_iq2_xxs_f32_v2cg_oh nsg=2 nr0=4 smem=2176 
+[out] KNOBPROOF tag=sweep-d0-r3 FA_VEC_PICK family=9 dtype=2 dk=128 dv=128 ne11_b=0 ne01_b=0 cfg=1,1 src=table ; FA_VEC_PICK family=9 dtype=2 dk=128 dv=128 ne11_b=0 ne01_b=1 cfg=1,1 src=table ; FA_VEC_PICK family=9 dtype=2 dk=128 dv=128 ne11_b=1 ne01_b=0 cfg=1,4 src=table ; FA_VEC_PICK family=9 dtype=2 dk=128 dv=128 ne11_b=1 ne01_b=3 cfg=1,4 src=table ; FA_VEC_PICK family=9 dtype=2 dk=128 dv=128 ne11_b=2 ne01_b=0 cfg=1,4 src=table ; FA_VEC_PICK family=9 dtype=2 dk=128 dv=128 ne11_b=2 ne01_b=3 cfg=2,4 src=table ; IQ2XXS_MV_TUNING variant=cg_oh smem=2176 selected=1 ; MUL_MV_ID_TUNING base=kernel_mul_mv_id_iq2_xxs_f32_v2cg_oh nsg=2 nr0=4 smem=2176 
+[out] KNOBPROOF tag=sweep-d0-r4 FA_VEC_PICK family=9 dtype=2 dk=128 dv=128 ne11_b=0 ne01_b=0 cfg=1,1 src=table ; FA_VEC_PICK family=9 dtype=2 dk=128 dv=128 ne11_b=0 ne01_b=1 cfg=1,1 src=table ; FA_VEC_PICK family=9 dtype=2 dk=128 dv=128 ne11_b=1 ne01_b=0 cfg=1,4 src=table ; FA_VEC_PICK family=9 dtype=2 dk=128 dv=128 ne11_b=1 ne01_b=3 cfg=1,4 src=table ; FA_VEC_PICK family=9 dtype=2 dk=128 dv=128 ne11_b=2 ne01_b=0 cfg=1,4 src=table ; FA_VEC_PICK family=9 dtype=2 dk=128 dv=128 ne11_b=2 ne01_b=3 cfg=2,4 src=table ; IQ2XXS_MV_TUNING variant=cg_oh smem=2176 selected=1 ; MUL_MV_ID_TUNING base=kernel_mul_mv_id_iq2_xxs_f32_v2cg_oh nsg=2 nr0=4 smem=2176 
+[out] KNOBPROOF tag=sweep-d0-r5 FA_VEC_PICK family=9 dtype=2 dk=128 dv=128 ne11_b=0 ne01_b=0 cfg=1,1 src=table ; FA_VEC_PICK family=9 dtype=2 dk=128 dv=128 ne11_b=0 ne01_b=1 cfg=1,1 src=table ; FA_VEC_PICK family=9 dtype=2 dk=128 dv=128 ne11_b=1 ne01_b=0 cfg=1,4 src=table ; FA_VEC_PICK family=9 dtype=2 dk=128 dv=128 ne11_b=1 ne01_b=3 cfg=1,4 src=table ; FA_VEC_PICK family=9 dtype=2 dk=128 dv=128 ne11_b=2 ne01_b=0 cfg=1,4 src=table ; FA_VEC_PICK family=9 dtype=2 dk=128 dv=128 ne11_b=2 ne01_b=3 cfg=2,4 src=table ; IQ2XXS_MV_TUNING variant=cg_oh smem=2176 selected=1 ; MUL_MV_ID_TUNING base=kernel_mul_mv_id_iq2_xxs_f32_v2cg_oh nsg=2 nr0=4 smem=2176 
+[out] KNOBPROOF tag=sweep-d0-r6 FA_VEC_PICK family=9 dtype=2 dk=128 dv=128 ne11_b=0 ne01_b=0 cfg=1,1 src=table ; FA_VEC_PICK family=9 dtype=2 dk=128 dv=128 ne11_b=0 ne01_b=1 cfg=1,1 src=table ; FA_VEC_PICK family=9 dtype=2 dk=128 dv=128 ne11_b=1 ne01_b=0 cfg=1,4 src=table ; FA_VEC_PICK family=9 dtype=2 dk=128 dv=128 ne11_b=1 ne01_b=3 cfg=1,4 src=table ; FA_VEC_PICK family=9 dtype=2 dk=128 dv=128 ne11_b=2 ne01_b=0 cfg=1,4 src=table ; FA_VEC_PICK family=9 dtype=2 dk=128 dv=128 ne11_b=2 ne01_b=3 cfg=2,4 src=table ; IQ2XXS_MV_TUNING variant=cg_oh smem=2176 selected=1 ; MUL_MV_ID_TUNING base=kernel_mul_mv_id_iq2_xxs_f32_v2cg_oh nsg=2 nr0=4 smem=2176 
+[out] KNOBPROOF tag=sweep-d0 FA_VEC_PICK family=9 dtype=2 dk=128 dv=128 ne11_b=0 ne01_b=0 cfg=1,1 src=table ; FA_VEC_PICK family=9 dtype=2 dk=128 dv=128 ne11_b=0 ne01_b=1 cfg=1,1 src=table ; FA_VEC_PICK family=9 dtype=2 dk=128 dv=128 ne11_b=1 ne01_b=0 cfg=1,4 src=table ; FA_VEC_PICK family=9 dtype=2 dk=128 dv=128 ne11_b=1 ne01_b=3 cfg=1,4 src=table ; FA_VEC_PICK family=9 dtype=2 dk=128 dv=128 ne11_b=2 ne01_b=0 cfg=1,4 src=table ; FA_VEC_PICK family=9 dtype=2 dk=128 dv=128 ne11_b=2 ne01_b=3 cfg=2,4 src=table ; IQ2XXS_MV_TUNING variant=cg_oh smem=2176 selected=1 ; MUL_MV_ID_TUNING base=kernel_mul_mv_id_iq2_xxs_f32_v2cg_oh nsg=2 nr0=4 smem=2176 
+[out] KNOBPROOF tag=sweep-x-ne1-d0-r2 FA_VEC_PICK family=9 dtype=2 dk=128 dv=128 ne11_b=0 ne01_b=0 cfg=1,1 src=knob ; FA_VEC_PICK family=9 dtype=2 dk=128 dv=128 ne11_b=0 ne01_b=1 cfg=1,1 src=knob ; FA_VEC_PICK family=9 dtype=2 dk=128 dv=128 ne11_b=1 ne01_b=0 cfg=1,1 src=knob ; FA_VEC_PICK family=9 dtype=2 dk=128 dv=128 ne11_b=1 ne01_b=3 cfg=1,1 src=knob ; FA_VEC_PICK family=9 dtype=2 dk=128 dv=128 ne11_b=2 ne01_b=0 cfg=1,1 src=knob ; FA_VEC_PICK family=9 dtype=2 dk=128 dv=128 ne11_b=2 ne01_b=3 cfg=1,1 src=knob ; IQ2XXS_MV_TUNING variant=cg_oh smem=2176 selected=1 ; MUL_MV_ID_TUNING base=kernel_mul_mv_id_iq2_xxs_f32_v2cg_oh nsg=2 nr0=4 smem=2176 
+[out] KNOBPROOF tag=sweep-x-ne1-d0 FA_VEC_PICK family=9 dtype=2 dk=128 dv=128 ne11_b=0 ne01_b=0 cfg=1,1 src=knob ; FA_VEC_PICK family=9 dtype=2 dk=128 dv=128 ne11_b=0 ne01_b=1 cfg=1,1 src=knob ; FA_VEC_PICK family=9 dtype=2 dk=128 dv=128 ne11_b=1 ne01_b=0 cfg=1,1 src=knob ; FA_VEC_PICK family=9 dtype=2 dk=128 dv=128 ne11_b=1 ne01_b=3 cfg=1,1 src=knob ; FA_VEC_PICK family=9 dtype=2 dk=128 dv=128 ne11_b=2 ne01_b=0 cfg=1,1 src=knob ; FA_VEC_PICK family=9 dtype=2 dk=128 dv=128 ne11_b=2 ne01_b=3 cfg=1,1 src=knob ; IQ2XXS_MV_TUNING variant=cg_oh smem=2176 selected=1 ; MUL_MV_ID_TUNING base=kernel_mul_mv_id_iq2_xxs_f32_v2cg_oh nsg=2 nr0=4 smem=2176 
+[out] KNOBPROOF tag=sweep-x-ne2-d0-r2 FA_VEC_PICK family=9 dtype=2 dk=128 dv=128 ne11_b=0 ne01_b=0 cfg=1,2 src=knob ; FA_VEC_PICK family=9 dtype=2 dk=128 dv=128 ne11_b=0 ne01_b=1 cfg=1,2 src=knob ; FA_VEC_PICK family=9 dtype=2 dk=128 dv=128 ne11_b=1 ne01_b=0 cfg=1,2 src=knob ; FA_VEC_PICK family=9 dtype=2 dk=128 dv=128 ne11_b=1 ne01_b=3 cfg=1,2 src=knob ; FA_VEC_PICK family=9 dtype=2 dk=128 dv=128 ne11_b=2 ne01_b=0 cfg=1,2 src=knob ; FA_VEC_PICK family=9 dtype=2 dk=128 dv=128 ne11_b=2 ne01_b=3 cfg=1,2 src=knob ; IQ2XXS_MV_TUNING variant=cg_oh smem=2176 selected=1 ; MUL_MV_ID_TUNING base=kernel_mul_mv_id_iq2_xxs_f32_v2cg_oh nsg=2 nr0=4 smem=2176 
+[out] KNOBPROOF tag=sweep-x-ne2-d0 FA_VEC_PICK family=9 dtype=2 dk=128 dv=128 ne11_b=0 ne01_b=0 cfg=1,2 src=knob ; FA_VEC_PICK family=9 dtype=2 dk=128 dv=128 ne11_b=0 ne01_b=1 cfg=1,2 src=knob ; FA_VEC_PICK family=9 dtype=2 dk=128 dv=128 ne11_b=1 ne01_b=0 cfg=1,2 src=knob ; FA_VEC_PICK family=9 dtype=2 dk=128 dv=128 ne11_b=1 ne01_b=3 cfg=1,2 src=knob ; FA_VEC_PICK family=9 dtype=2 dk=128 dv=128 ne11_b=2 ne01_b=0 cfg=1,2 src=knob ; FA_VEC_PICK family=9 dtype=2 dk=128 dv=128 ne11_b=2 ne01_b=3 cfg=1,2 src=knob ; IQ2XXS_MV_TUNING variant=cg_oh smem=2176 selected=1 ; MUL_MV_ID_TUNING base=kernel_mul_mv_id_iq2_xxs_f32_v2cg_oh nsg=2 nr0=4 smem=2176 
+[out] KNOBPROOF tag=sweep-x-ne4-d0-r2 FA_VEC_PICK family=9 dtype=2 dk=128 dv=128 ne11_b=0 ne01_b=0 cfg=1,4 src=knob ; FA_VEC_PICK family=9 dtype=2 dk=128 dv=128 ne11_b=0 ne01_b=1 cfg=1,4 src=knob ; FA_VEC_PICK family=9 dtype=2 dk=128 dv=128 ne11_b=1 ne01_b=0 cfg=1,4 src=knob ; FA_VEC_PICK family=9 dtype=2 dk=128 dv=128 ne11_b=1 ne01_b=3 cfg=1,4 src=knob ; FA_VEC_PICK family=9 dtype=2 dk=128 dv=128 ne11_b=2 ne01_b=0 cfg=1,4 src=knob ; FA_VEC_PICK family=9 dtype=2 dk=128 dv=128 ne11_b=2 ne01_b=3 cfg=1,4 src=knob ; IQ2XXS_MV_TUNING variant=cg_oh smem=2176 selected=1 ; MUL_MV_ID_TUNING base=kernel_mul_mv_id_iq2_xxs_f32_v2cg_oh nsg=2 nr0=4 smem=2176 
+[out] KNOBPROOF tag=sweep-x-ne4-d0 FA_VEC_PICK family=9 dtype=2 dk=128 dv=128 ne11_b=0 ne01_b=0 cfg=1,4 src=knob ; FA_VEC_PICK family=9 dtype=2 dk=128 dv=128 ne11_b=0 ne01_b=1 cfg=1,4 src=knob ; FA_VEC_PICK family=9 dtype=2 dk=128 dv=128 ne11_b=1 ne01_b=0 cfg=1,4 src=knob ; FA_VEC_PICK family=9 dtype=2 dk=128 dv=128 ne11_b=1 ne01_b=3 cfg=1,4 src=knob ; FA_VEC_PICK family=9 dtype=2 dk=128 dv=128 ne11_b=2 ne01_b=0 cfg=1,4 src=knob ; FA_VEC_PICK family=9 dtype=2 dk=128 dv=128 ne11_b=2 ne01_b=3 cfg=1,4 src=knob ; IQ2XXS_MV_TUNING variant=cg_oh smem=2176 selected=1 ; MUL_MV_ID_TUNING base=kernel_mul_mv_id_iq2_xxs_f32_v2cg_oh nsg=2 nr0=4 smem=2176 
+[out] KNOBPROOF tag=warmup-sweep FA_VEC_PICK family=9 dtype=2 dk=128 dv=128 ne11_b=0 ne01_b=0 cfg=1,1 src=table ; FA_VEC_PICK family=9 dtype=2 dk=128 dv=128 ne11_b=0 ne01_b=1 cfg=1,1 src=table ; FA_VEC_PICK family=9 dtype=2 dk=128 dv=128 ne11_b=1 ne01_b=3 cfg=1,4 src=table ; FA_VEC_PICK family=9 dtype=2 dk=128 dv=128 ne11_b=1 ne01_b=4 cfg=1,4 src=table ; FA_VEC_PICK family=9 dtype=2 dk=128 dv=128 ne11_b=2 ne01_b=3 cfg=2,4 src=table ; FA_VEC_PICK family=9 dtype=2 dk=128 dv=128 ne11_b=2 ne01_b=4 cfg=1,4 src=table ; IQ2XXS_MV_TUNING variant=cg_oh smem=2176 selected=1 ; MUL_MV_ID_TUNING base=kernel_mul_mv_id_iq2_xxs_f32_v2cg_oh nsg=2 nr0=4 smem=2176 
+[out] ab rc=0

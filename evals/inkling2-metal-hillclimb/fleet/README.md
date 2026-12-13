@@ -392,6 +392,22 @@ no-speculation column the directive of 2026-12-11 sets: decode tokens per second
   a maker check on WHICH proof lines the command dumps are the guards the c5 defect earned. The reading tool `tools/m3uns_fasweep.py 5b`
   reports the four arms with their own `FA_VEC_PICK` lines, the `ne4` control band and the 1.0 pct hypothesis line. Nothing is decided until the
   job ends; a rerun can close the gap this time if the proof lines are missing again. Standing stays 40.432 tok/s at depth 0.
+- Round c5b - RESULT: **MEASURED, NO CANDIDATE - the FA vec decode-configuration family is CLOSED.** `job_cc3nmk01cea1gjc` ended
+  2026-12-13T20:16:44Z succeeded after 46.6 minutes. V1 ok; V2 ok - the log's 13 `KNOBPROOF tag=<run>` lines carry `FA_VEC_PICK` for every run,
+  with **family=9 dtype=2 (q4_0) dk=dv=128** measured on this device (until now that shape was inferred from another GPU family's gate), the plain
+  arm `src=table cfg=1,4` at the decode keys `(1,0)` and `(2,0)`, and each knob arm its own `src=knob` configuration at `(0,0)`, `(1,0)`, `(2,0)`,
+  so no arm can be a fallback; V3 reported. Plain arm six runs mean **40.076 tok/s**, spread 0.879 pct, T 24.953 ms (+0.889 pct drift); `ne1`
+  (1,1) **-0.991 pct**, `ne2` (1,2) **-1.525 pct**, control `ne4` (1,4) +0.395 pct inside the +-1.0 pct band. Neither arm clears the +1.0 pct bar:
+  the pooled table row `{1,4}` is the fastest legal decode configuration for this kernel here, and the table's bypass to `{1,1}` in KV bucket 0
+  means forcing a single configuration across every bucket can only cost time (inferred from the proof lines and the deltas). The settle hit its
+  cap at 2412 s with the 1-min load at 1.89 (over the 1.5 limit) and the load at the end of the timed phase was 1.02 - disclosed at 20:15Z, before
+  the read; V3 as written only requires the settle and load to be reported, so the round is valid and the busier node is carried as a caveat.
+  **Two reader faults, disclosed before the write:** `tools/m3uns_fasweep.py` accepted only the `GATE_LINE` or bare proof prefixes while the dump
+  writes `KNOBPROOF tag=<run>`, and it read one pick per line while the dump puts a run's six keys on one line joined by `;`. Both fixed, and a
+  new self-test case builds the real format (7 cases). Records: `record/results/m3uns-c5b-m3ultra-8e12995bd9f6.json` (written once 20:33:26Z),
+  MLflow `446c6ce2` (25 metrics, logged once; a first invocation planned 0 runs for want of the exporter's `m3uns-fasweep` branch - no run was
+  created), Part B 20:34:41Z, trail row 20, ledger line 212. Standing stays 40.432 tok/s at depth 0; the next bound is the `q6_K` lm_head
+  `MUL_MAT` (0.477 ms per token, already ~776 GB/s), so c6 must be about bytes moved or overlap, not kernel efficiency.
 - A kept round becomes one commit on a climb branch of its own. Nothing of the climb enters this branch's code or PR #404
   without the operator's word, and the kept set is measured at depth 0 on the other five measurable devices first.
 

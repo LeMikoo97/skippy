@@ -55,7 +55,8 @@ KEYS_PER_PROCESS = 6               # the patch prints once per distinct key; the
 C3 = {'kind': 'FLASH_ATTN_EXT node_89 (rank 2 of the c3 table)', 'T_ms': 24.792, 'raw_ms': 1.833, 'corrected_ms': 1.191,
       'launches': 48, 'mean_us': 38.18, 'raw_share_pct': 7.4, 'corrected_share_pct': 4.8}
 RAW = re.compile(r'^RAWRESULT result-(\S+) INKLING2_RESULT (\{.*\})$')
-PICK = re.compile(r'^(?:GATE_(?:LINE|RECORDS) (\S+) )?FA_VEC_PICK family=(\d+) dtype=(\d+) dk=(\d+) dv=(\d+) '
+TAG = re.compile(r'(?:KNOBPROOF tag=(\S+)|GATE_(?:LINE|RECORDS) (\S+)) ')
+PICK = re.compile(r'FA_VEC_PICK family=(\d+) dtype=(\d+) dk=(\d+) dv=(\d+) '
                   r'ne11_b=(\d+) ne01_b=(\d+) cfg=(\d),(\d) src=(\S+)')
 SETTLE = re.compile(r'^\[\d\d:\d\d:\d\d\] settle: (.*)$')
 LOADEND = re.compile(r'^\[\d\d:\d\d:\d\d\] end of the timed phase: load: (.*)$')
@@ -96,11 +97,16 @@ def read_for(ls, jid=None, node=None, is_rerun=False, n=None, explicit=False):
             recs[m.group(1)] = json.loads(m.group(2))
             order.append(m.group(1))
             continue
-        m = PICK.match(s)
+        m = PICK.search(s) if 'FA_VEC_PICK' in s else None
         if m:
-            picks.append({'tag': m.group(1), 'family': int(m.group(2)), 'dtype': int(m.group(3)), 'dk': int(m.group(4)),
-                          'dv': int(m.group(5)), 'ne11_b': int(m.group(6)), 'ne01_b': int(m.group(7)),
-                          'q': int(m.group(8)), 'ne': int(m.group(9)), 'src': m.group(10)})
+            # a dump line may carry SEVERAL picks (the c5b dump joins one process's six shape keys with ' ; '), so every
+            # occurrence on the line is read, all under the line's own run tag
+            mt = TAG.search(s)
+            tag = (mt.group(1) or mt.group(2)) if mt else None
+            for m in PICK.finditer(s):
+                picks.append({'tag': tag, 'family': int(m.group(1)), 'dtype': int(m.group(2)), 'dk': int(m.group(3)),
+                              'dv': int(m.group(4)), 'ne11_b': int(m.group(5)), 'ne01_b': int(m.group(6)),
+                              'q': int(m.group(7)), 'ne': int(m.group(8)), 'src': m.group(9)})
     o['run_tags'] = order
     o['picks'] = picks
     o['families'] = sorted({p['family'] for p in picks})
@@ -327,22 +333,26 @@ def selftest():
                'ids_sha': [REF_ID], 'tokens': []}
         return ['RAWRESULT result-warmup-sweep INKLING2_RESULT %s' % json.dumps(rec)]
 
-    def base(plain_tps, arm_tps, control_tps=40.0):
+    def base(plain_tps, arm_tps, control_tps=40.0, knob_proof=False):
+        """knob_proof: the real spec's dump prints ONE line per run - `KNOBPROOF tag=<run> ` then the process's six keys
+        joined by ' ; ' (the c5b log's own format, 78 picks in 13 lines)."""
+        def pre(tag, lines):
+            return ['KNOBPROOF tag=%s %s' % (tag, ' ; '.join(lines))] if knob_proof else lines
         ls = ['ab rc=0', '[16:00:00] done (failed arms: 0)',
               '[16:00:00] settle: 1500s (>= 1500s, load 1.2 < 1.5); thermal record: No x;',
               '[16:20:00] end of the timed phase: load: 1.20 1.30 1.40; thermal record: No x;']
         ls += wm(90.0)
         for i, t in enumerate(plain_tps):
-            ls += mk(PLAIN if i == 0 else '%s-r%d' % (PLAIN, i + 1), t)
-        # the plain arm's own proof: the table decides, bucket 0 gives the baseline (1,1)
-        for _ in range(2):
-            ls += pk((1, 4), 'table')[:2] + pk((1, 4), 'table')[2:]
+            tag = PLAIN if i == 0 else '%s-r%d' % (PLAIN, i + 1)
+            ls += mk(tag, t)
+            # the plain arm's own proof: the table decides, bucket 0 gives the baseline (1,1)
+            ls += pre(tag, pk((1, 4), 'table')[:2] + pk((1, 4), 'table')[2:])
         for name, tps in arm_tps:
             cfg = dict(ARMS)[name]
             for i, t in enumerate(tps):
                 tag = 'sweep-x-%s-d0%s' % (name, '' if i == 0 else '-r2')
                 ls += mk(tag, t)
-                ls += pk(cfg, 'knob')
+                ls += pre(tag, pk(cfg, 'knob'))
         return ls
 
     # case 1: ne2 clears the bar -> CANDIDATE, MEASURED
@@ -370,7 +380,15 @@ def selftest():
     assert o5['state'] == 'INVALID', o5['state']
     o6 = read_for([s.replace(REF_ID, 'deadbeef') if 'result-sweep-d0 ' in s else s for s in ls], jid='job_test6', node='n', n=5)
     assert o6['state'] == 'INVALID', o6['state']
-    print('selftest: 6 cases pass (candidate, not-fired exclusion, no candidate, control out of band, missing run, wrong ids)')
+    # case 7: the REAL log's format - each proof line carries the `KNOBPROOF tag=<run> ` prefix (the c5b dump); it must read
+    # exactly as the unprefixed lines do (this is the defect that made the first read of job_cc3nmk01cea1gjc INVALID)
+    ls7 = base([40.30, 40.35, 40.28], [('ne1', [40.10, 40.20]), ('ne2', [41.10, 41.20]), ('ne4', [40.30, 40.34])],
+               knob_proof=True)
+    o7 = read_for(ls7, jid='job_test7', node='n', n='5b')
+    assert o7['state'] == 'MEASURED' and o7['hypothesis']['arm'] == 'ne2', (o7['state'], o7['hypothesis'])
+    assert o7['picks'] and o7['picks'][0]['tag'] == PLAIN, o7['picks'][:1]
+    print('selftest: 7 cases pass (candidate, not-fired exclusion, no candidate, control out of band, missing run, wrong ids, '
+          'the KNOBPROOF tag=<run> prefix the real dump uses)')
 
 
 def main():
