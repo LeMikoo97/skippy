@@ -158,6 +158,7 @@ def read_for(ls, jid=None, node=None, is_rerun=False, n=None, explicit=False):
             row['fired'] = fired[name]['fired']
             row['cfg'] = list(dict(ARMS)[name])
         rows.append(row)
+    o['rows'] = rows
     base = next((r for r in rows if r['arm'] == 'plain' and r.get('runs')), None)
     o['plain'] = base
     if base:
@@ -173,8 +174,9 @@ def read_for(ls, jid=None, node=None, is_rerun=False, n=None, explicit=False):
         o['best'] = ranked[0] if ranked else None
     # the control, then the hypothesis, as registered
     ctrl = next((r for r in rows if r['arm'] == CONTROL), None)
-    control_ok = bool(ctrl and ctrl.get('runs') and ctrl.get('fired') and 'delta_pct' in ctrl
-                      and abs(ctrl['delta_pct']) <= CONTROL_PCT)
+    # the control's band is about the NUMBER, not the proof: when the proof is missing the round is already
+    # INVALID by V2, and reporting the control as out of band would misstate the cause
+    control_ok = bool(ctrl and ctrl.get('runs') and 'delta_pct' in ctrl and abs(ctrl['delta_pct']) <= CONTROL_PCT)
     o['control'] = {'arm': CONTROL, 'delta_pct': r2(ctrl['delta_pct']) if ctrl and 'delta_pct' in ctrl else None,
                     'ok': control_ok, 'line_pct': CONTROL_PCT}
     win = None
@@ -229,9 +231,8 @@ def render(o):
             p['runs'], p['tps_runs'], r2(p['mean_tps']), f3(p['spread_pct'] or 0), f3(o['plain_T_ms'])))
     print('%-6s %-8s %4s %20s %8s %8s %9s %10s %s' % ('arm', 'cfg', 'runs', 'median tok/s per run', 'mean',
                                                       'spread%', 'delta%', 'delta ms', 'fired'))
-    for r in o['arms']:
-        name, tags = r
-        row = next(x for x in [o.get('plain')] + (o.get('ranked') or []) if x and x['arm'] == name)
+    for name, tags in o['arms']:
+        row = next(x for x in o['rows'] if x['arm'] == name)
         cfg = 'table' if name == 'plain' else '%d,%d' % tuple(dict(ARMS)[name])
         print('%-6s %-8s %4s %20s %8s %8s %9s %10s %s' % (
             name, cfg, row.get('runs', 0), ','.join(str(x) for x in row.get('tps_runs', [])),
@@ -246,12 +247,17 @@ def render(o):
         print('proof cfg=%d,%d src=%-5s lines=%-3d buckets=%s decode keys=%s (runs inferred %s)' % (
             g['cfg'][0], g['cfg'][1], g['src'], g['lines'], g['buckets'], g['decode_keys'], g['runs_inferred']))
     c = o['control']
-    print('control (%s, the table\'s own configuration forced through the knob): delta %s pct -> %s (line +-%s pct)' % (
-        c['arm'], c['delta_pct'], 'ok' if c['ok'] else 'OUT OF BAND - the round is INVALID, not read', c['line_pct']))
+    print('control (%s, the table\'s own configuration forced through the knob): delta %s pct -> %s (line +-%s pct)%s' % (
+        c['arm'], c['delta_pct'], 'inside the band' if c['ok'] else 'OUT OF BAND - the round is INVALID, not read',
+        c['line_pct'], '' if o['fired'][c['arm']]['fired'] else ' [its own proof line is MISSING: %s]' % 'not fired'))
     h = o['hypothesis']
-    print('hypothesis (registered, bar %s pct): %s%s' % (
-        h['bar_pct'], h['result'].upper(),
-        '' if not h['arm'] else ' - %s at %+.3f pct' % (h['arm'], h['delta_pct'])))
+    if o['state'] == 'INVALID':
+        print('hypothesis (registered, bar %s pct): NOT READ - the round is INVALID as registered (the arm numbers '
+              'above are EVIDENCE ONLY, never a decision)' % h['bar_pct'])
+    else:
+        print('hypothesis (registered, bar %s pct): %s%s' % (
+            h['bar_pct'], h['result'].upper(),
+            '' if not h['arm'] else ' - %s at %+.3f pct' % (h['arm'], h['delta_pct'])))
     b = o['bound']
     print('bound (INFERRED, c3 rank 2): %s = %s ms raw / %s ms corrected per token; %d launches at %s us' % (
         b['kind'], b['raw_ms_per_token'], b['corrected_ms_per_token'], b['launches_per_token'], b['mean_us_per_launch']))

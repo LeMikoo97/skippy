@@ -2325,6 +2325,61 @@ situ at depth 0 on the node, the best at +0.09 pct inside its own noise), so the
 entry of the c3 table: `FLASH_ATTN_EXT grp=1 ne=128,24,1,1 f32->f32 s0=PERMUTE`, 48 launches per token at 38.18 us = 1.191 ms per
 token, 4.8 pct of T - a kernel whose grid is 24 threadgroups on a 60-core-class GPU, which is where c5 starts.
 
+## Round 34 c5 - the FA vec decode-configuration sweep on the M3 Ultra, job `job_0f2wvzv9bzhr3e6` ENDED 2026-12-13T17:04:00Z: INVALID AS REGISTERED (its four arms measured, its proof clause unsatisfiable by the job's own log, nothing decided, one decision with the operator) (written 2026-12-13T17:16:32Z)
+
+**STATE: INVALID as registered - the round is NOT READ as a decision, and the standing number stays 40.432 tok/s.** The job `job_0f2wvzv9bzhr3e6`
+(`skippy-inkling2-m3uns-c5-m3ultra-8e12995bd9f6`, bundle `8e12995bd9f6`, rev `c1d8ffcd`, candidate tree `dbabaffccd08`, node `macstudio-4f19n3`)
+was submitted ONCE 2026-12-13T16:32:29Z, started with it, ended 2026-12-13T17:04:00Z succeeded (31.5 minutes). V1 holds: `ab rc=0`, `done (failed
+arms: 0)`, no FATAL line. V2 FAILS on its two proof clauses, and the cause was disclosed at 16:40Z, BEFORE the job ended and before any arm number
+was read: the spec's inline proof dump in `runtime.command` - inherited unchanged from the c4 spec and asserted by the maker only as "runtime.command
+changed" - greps `'IQ2XXS_MV_TUNING|MUL_MV_ID_TUNING'` and therefore dumps none of this round's `FA_VEC_PICK` lines into the job log (MEASURED this
+pass: the log of 29,968 bytes carries 0 `FA_VEC_PICK` occurrences, 13 runs, `ids_identical: true`). The registered clause "the plain arm prints
+`FA_VEC_PICK` with `src=table` and `cfg=1,4`; each knob arm prints its own `FA_VEC_PICK` with `src=knob`" therefore cannot be satisfied from this
+job, and `tools/m3uns_fasweep.py 5` reports exactly that. V3 reported: settle 1503 s after the build (>= 1500 s, 1-min load 1.33 < 1.5), load at the
+end of the timed phase 1.06 / 1.32 / 1.65, every thermal clause "No ...".
+
+**The T drift (MEASURED).** The plain arm's six runs [40.16, 40.41, 39.94, 40.00, 40.05, 40.34] tok/s give a mean of 40.151 tok/s, T = 24.906 ms per
+token, spread 1.159 pct: +0.699 pct against c1's T = 24.733 ms and +0.472 pct against c4's 24.789 ms. The node is a little slower than at c1 and the
+drift is inside the c4-to-c5 window, so nothing in this round's arms is read against c1's absolute number.
+
+**The arm table (MEASURED from the job log; EVIDENCE ONLY - never a decision in this round).** One binary, arms one env leaf apart, two runs each
+except the plain arm's six, warm-up at depth 7 = 132.76 tok/s:
+
+| arm | configuration | runs (median tok/s) | mean | spread | delta vs plain | T |
+|---|---|---|---|---|---|---|
+| plain | the table's own (`src=table`) | 40.16, 40.41, 39.94, 40.00, 40.05, 40.34 | 40.151 | 1.159 pct | - | 24.906 ms |
+| `ne1` | (Q=1, NE=1) forced | 39.38, 39.69 | 39.536 | 0.775 pct | **-1.532 pct** | 25.293 ms |
+| `ne2` | (Q=1, NE=2) forced | 39.44, 39.56 | 39.499 | 0.283 pct | **-1.623 pct** | 25.317 ms |
+| `ne4` | (Q=1, NE=4) forced - the CONTROL | 40.46, 40.16 | 40.310 | 0.761 pct | +0.396 pct | 24.808 ms |
+
+**The hypothesis, as registered.** At least one of (1,1) and (1,2) lifts its arm's depth-0 mean by >= 1.0 pct over the plain arm: NOT READ - the round
+is INVALID as registered. What the table shows in the same direction as the design intends (INFERRED, not a decision): BOTH untested configurations
+are about 1.5 to 1.6 pct SLOWER, and the control - the table's own (1,4) forced through the knob - is +0.396 pct, inside the registered +-1.0 pct
+band and inside the plain arm's own 1.159 pct spread. That ordering is what the hypothesis would predict if it were FALSIFIED ("the pooled family row
+is the fastest of its legal decode set on this SKU"), and it also matches the local gate's own arms on the M5 Max (ne1 -1.6 pct, ne2 -1.4 pct,
+ne4 +0.4 pct at one repetition - local numbers never count, quoted here only as the same shape). It does NOT settle the round: without the job's own
+`FA_VEC_PICK` lines the log cannot show that an arm's configuration reached the pipeline, and an arm that silently fell back to the table would look
+exactly like a slow configuration. That is the clause the registration wrote and this job cannot satisfy.
+
+**Why no re-run was spent.** The registered rule for an INVALID job is ONE `jy rerun`. A rerun creates a new job from the SAME IMMUTABLE SPEC
+(`jy rerun` re-uses an existing job's spec), so its log would carry the same two-tag proof dump and fail V2 in the same way: it cannot close the gap
+and would spend the round's one re-run on a known-identical outcome. Not spending it is recorded here as the deliberate reading of the rule, not an
+omission - and it is the reason the round stops with a DECISION for the operator rather than a NOT MEASURED verdict:
+
+- (a) NOT MEASURED under the registration, with the arm table above carried as evidence only, and a round c5b registered afresh in Part A (a NEW
+  registration, one job, its spec's proof dump widened to `FA_VEC_PICK`; the hypothesis would be restated before that spec); or
+- (b) take the arm table as the round's measurement with the local gate's proof (M5 Max, mechanism and q4_0 KV type) standing in for the job's -
+  which the registration does not allow and this record does not do on its own authority.
+
+Nothing was re-submitted, nothing committed, nothing merged. Under the rule as written the standing number does not move: 40.432 tok/s at depth 0
+(round zero 36.696), target 55.044 (+50 pct) not reached.
+
+**What this round produces.** A measured four-arm table at depth 0 on this node, an INVALID round by its own registered V2, the cause of that
+invalidity in a spec leaf that no check covered (the maker asserted "runtime.command changed" and nothing about which proof lines the command dumps -
+a check every later round's maker now owes), and one decision with the operator. If the operator's word is (a), the c5b registration must restate
+the hypothesis, name the widened dump, and the next bound behind it stays the one this entry's registration named: the q6_K lm_head `MUL_MAT`
+(0.477 ms per token, argued at the roofline).
+
 ---
 
 # Part A: recovered text (the gbrain mirror page, fetched 2026-12-10T03:16Z)

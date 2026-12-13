@@ -367,18 +367,21 @@ no-speculation column the directive of 2026-12-11 sets: decode tokens per second
   the c3 table. Records: `record/results/m3uns-c4-m3ultra-e56817b4c437.json` (written once), MLflow run `591a4124`, Part B, trail row
   c4 measured, ledger line 200; two reader fixes disclosed before the write (every run of an arm, never a subset; the `off` arm's
   shorter proof line).
-- Round c5 - REGISTERED 2026-12-13T16:07Z, SUBMITTED 2026-12-13T16:32:29Z (`job_0f2wvzv9bzhr3e6`, running): one hypothesis bounded by
-  the c3 table and stated in Part A before its spec - the second bound, `FLASH_ATTN_EXT` at 1.191 ms per token (48 launches at 38.18 us,
-  4.8 pct of T). The source read settled the mechanism: with one query row the op takes the vec (half4x4) branch, its grid is
-  1 x 24 x 32 = 768 threadgroups (not the lever) and its shape is a `ggml_metal_tuning` table lookup whose pooled family-9 / q4_0 /
-  128x128 / decode row is `{1,4}` against a baseline `{1,1}` and a legal set of NE 1, 2, 4 - never measured on this SKU. The candidate is
-  the c1 tree plus ONE measurement switch (`GGML_METAL_FA_VEC_CFG=<Q>,<NE>`, unset it changes nothing) that also prints the resolved
-  `FA_VEC_PICK` line, so the plain arm's configuration is a measured line; arms are plain, `ne1` (1,1), `ne2` (1,2) and a positive control
-  `ne4` (1,4 forced through the knob, must reproduce the plain arm within +-1.0 pct), two runs each, bar +1.0 pct of the depth-0 mean. A
-  local gate on an M5 Max proved the mechanism and the q4_0 KV type (rc=0, failed arms 0, ids identical) - the family-9 rows are not
-  proven there, and the run also settled that at decode a run visits KV buckets 0, 1 and 2 with bucket 0 bypassing the table, so `ne1` can
-  differ from the plain arm only in buckets 1 and 2. Bundle `8e12995bd9f6`, spec from `tools/make_m3uns_c5.py`, EXPECT row 5, one submit;
-  local tokens/s never count.
+- Round c5 - RESULT: ENDED 2026-12-13T17:04:00Z, **INVALID AS REGISTERED** (a defect disclosed at 16:40Z, before the read). The job
+  `job_0f2wvzv9bzhr3e6` ran the four arms - plain, `ne1` (Q=1, NE=1), `ne2` (1,2) and the control `ne4` (1,4) - one binary and one env leaf
+  apart, 13 runs in 31.5 minutes; V1 holds (`ab rc=0`, `done (failed arms: 0)`, no FATAL) but V2 fails: the spec's inline proof dump, inherited
+  from the c4 spec, greps only `IQ2XXS_MV_TUNING|MUL_MV_ID_TUNING`, so the log carries 0 `FA_VEC_PICK` lines and the registered clause "each arm
+  prints its own resolved configuration" cannot be satisfied. **Measured, evidence only**: plain arm six runs mean 40.151 tok/s (spread 1.159 pct,
+  T 24.906 ms, +0.699 pct drift against c1), `ne1` 39.536 = -1.532 pct, `ne2` 39.499 = -1.623 pct, control `ne4` 40.310 = +0.396 pct (inside
+  the registered +-1.0 pct band and inside the plain arm's own spread); warm-up at depth 7 = 132.76 tok/s; settle 1503 s. The hypothesis is NOT
+  READ, and the round's one `jy rerun` was not spent because a rerun re-uses the immutable spec and would fail V2 identically. The ordering is what
+  a falsified hypothesis would look like (both untested configurations 1.5-1.6 pct slower, the control equal - the same shape the local gate
+  showed), but without the job's own line an arm that fell back to the table is indistinguishable from a slow configuration. Decision with the
+  operator: (a) NOT MEASURED under the registration, the table carried as evidence only, and a c5b registered afresh with the dump widened to
+  `FA_VEC_PICK`; or (b) the table with the gate's proof standing in, which the registration does not allow. Standing stays 40.432 tok/s at depth 0.
+  Records: `record/FLEET.md` Part B 2026-12-13T17:16:32Z, trail row 18, ledger line 208. Two reader fixes disclosed before the write: the
+  renderer looked rows up only among the fired arms (a not-fired arm crashed it) and the control was reported out of band when in fact only its
+  proof line was missing.
 - A kept round becomes one commit on a climb branch of its own. Nothing of the climb enters this branch's code or PR #404
   without the operator's word, and the kept set is measured at depth 0 on the other five measurable devices first.
 
