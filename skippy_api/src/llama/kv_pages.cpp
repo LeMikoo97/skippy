@@ -981,6 +981,44 @@ borrowed_export_kv_page_into(llama_context* ctx, SequenceId seq_id, const KvPage
     return written;
 }
 
+std::expected<std::size_t, StateFailure> borrowed_export_kv_page_component_into(
+    llama_context* ctx, SequenceId seq_id, KvPageComponentRole role, const KvPageQuerySpec& query,
+    llama_kv_page_desc& out_desc, std::span<std::byte> output) noexcept {
+    if (ctx == nullptr) {
+        return fail_with(StateErrorCode::InvalidArgument, "llama context is required");
+    }
+    const auto valid_seq = skippy::ValidSequenceId::parse(seq_id);
+    if (!valid_seq) {
+        return fail_with(StateErrorCode::InvalidArgument, "sequence id must be non-negative");
+    }
+    if (role != KvPageComponentRole::Base && role != KvPageComponentRole::Swa) {
+        return fail_with(StateErrorCode::InvalidArgument, "invalid KV page component role");
+    }
+    if (auto valid = validate_kv_query(query); !valid) {
+        return std::unexpected(std::move(valid).error());
+    }
+    if (output.empty()) {
+        return fail_with(StateErrorCode::BufferTooSmall, "KV component output buffer is required");
+    }
+    std::size_t written = 0;
+    std::array<char, kNativeErrorCap> err_buf{};
+    const QuiescedContext quiesced = quiesce(*ctx);
+    const QuiescedKvPageSlice slice{
+        .layer_start = query.layers.layer_start,
+        .layer_end = query.layers.layer_end,
+        .token_start = query.token_start,
+        .token_count = query.token_count,
+    };
+    const auto native_role = role == KvPageComponentRole::Base ? LLAMA_KV_PAGE_COMPONENT_BASE
+                                                               : LLAMA_KV_PAGE_COMPONENT_SWA;
+    const enum llama_state_status status = quiesced_kv_page_export_component(
+        quiesced, *valid_seq, native_role, slice, out_desc, output, written, err_buf);
+    if (status != LLAMA_STATE_OK) {
+        return make_llama_state_failure(status, err_buf, "failed to export KV page component");
+    }
+    return written;
+}
+
 std::expected<void, StateFailure>
 borrowed_import_kv_page(llama_context* ctx, SequenceId seq_id, SessionPosition session_position,
                         const llama_kv_page_desc& desc,
@@ -1004,6 +1042,64 @@ borrowed_import_kv_page(llama_context* ctx, SequenceId seq_id, SessionPosition s
         return make_llama_state_failure(status, err_buf, "failed to import KV page");
     }
     return {};
+}
+
+std::expected<void, StateFailure>
+borrowed_import_kv_page_chunks(llama_context* ctx, SequenceId seq_id,
+                               SessionPosition session_position, const llama_kv_page_desc& desc,
+                               std::span<const std::span<const std::byte>> chunks) noexcept {
+    if (ctx == nullptr) {
+        return fail_with(StateErrorCode::InvalidArgument, "llama context is required");
+    }
+    const std::int32_t raw_seq = std::to_underlying(seq_id);
+    if (raw_seq < 0) {
+        return fail_with(StateErrorCode::InvalidArgument, "sequence id must be non-negative");
+    }
+    if (desc.codec != 0U && desc.codec != LLAMA_KV_PAGE_CODEC_SINGLE_V1) {
+        return fail_with(StateErrorCode::Unsupported,
+                         "chunked KV import requires a single raw page");
+    }
+    if (chunks.empty() || chunks.size() > desc.payload_bytes) {
+        return fail_with(StateErrorCode::InvalidArgument, "KV page chunks are required");
+    }
+    std::size_t total_bytes = 0;
+    for (const auto chunk : chunks) {
+        if (chunk.empty() || chunk.size() > std::numeric_limits<std::size_t>::max() - total_bytes ||
+            chunk.size() > desc.payload_bytes - total_bytes) {
+            return fail_with(StateErrorCode::InvalidArgument, "invalid KV page chunk");
+        }
+        total_bytes += chunk.size();
+    }
+    if (total_bytes != desc.payload_bytes) {
+        return fail_with(StateErrorCode::InvalidArgument, "KV chunks do not cover the page");
+    }
+    if (auto valid = validate_import_descriptor(desc, total_bytes, session_position, true);
+        !valid) {
+        return std::unexpected(std::move(valid).error());
+    }
+    try {
+        std::vector<llama_kv_page_chunk> native_chunks;
+        native_chunks.reserve(chunks.size());
+        std::ranges::transform(chunks, std::back_inserter(native_chunks),
+                               [](const std::span<const std::byte> chunk) {
+                                   return llama_kv_page_chunk{
+                                       .data = chunk.data(),
+                                       .bytes = chunk.size(),
+                                   };
+                               });
+        std::array<char, kNativeErrorCap> err_buf{};
+        const enum llama_state_status status =
+            llama_kv_page_import_chunks(ctx, raw_seq, &desc, native_chunks.data(),
+                                        native_chunks.size(), err_buf.data(), err_buf.size());
+        if (status != LLAMA_STATE_OK) {
+            return make_llama_state_failure(status, err_buf, "failed to import KV page chunks");
+        }
+        return {};
+    } catch (const std::bad_alloc&) {
+        return std::unexpected(StateFailure{.code = StateErrorCode::OutOfMemory, .message = {}});
+    } catch (...) {
+        return std::unexpected(StateFailure{.code = StateErrorCode::RuntimeError, .message = {}});
+    }
 }
 
 std::expected<void, StateFailure>

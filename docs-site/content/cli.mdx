@@ -52,7 +52,7 @@ skippy serve --model Qwen3-0.6B-Q4_K_M --output jsonl
 | `serve` rejects the model source | Choose one of `--model`, `--model-path`, or `--config`, including values supplied through the environment or settings file. |
 | `serve --prompt` fails at startup | Use an interactive terminal and human output. The prompt requires a public API and cannot run with `--worker-only`. |
 | A downstream stage fails to start | Verify its prepared stage config and use `--stage-transport binary --worker-only`. Start the final stage first and stage 0 last. |
-| The API rejects the client model ID | Query `GET /v1/models` on the serving address and use the returned ID. |
+| The API rejects the client model ID | Query `GET /skippy/v1/models` on the serving address and use the returned ID. |
 
 ## Global options
 
@@ -75,8 +75,8 @@ run its full path, such as `skippy models download --help`.
 
 | Invocation or option | Meaning and default |
 | --- | --- |
-| `skippy serve --model MODEL` | Serve a catalog ID, Hugging Face GGUF or layer-package reference, or local GGUF path. |
-| `skippy serve --model-path PATH` | Open a local GGUF file. For a multipart model, pass the first shard. |
+| `skippy serve --model MODEL` | Serve a catalog ID, Hugging Face reference, or local model path. |
+| `skippy serve --model-path PATH` | Open a local GGUF or ONNX bundle. For a multipart GGUF, pass the first shard. |
 | `skippy serve --model-path TARGET --draft-model-path DRAFT --speculative-strategy dflash --draft-device ANE` | Convert a compatible single-stage DFlash pair at load time and require Apple Neural Engine placement on macOS 15 or newer. |
 | `skippy serve --config FILE` | Serve a prepared JSON stage configuration. For a pipeline, add `--stage-transport binary`, and add `--worker-only` on downstream stages. |
 | `--settings FILE` | Load TOML for one model or a list of models. Each `[[models]]` entry can use a `model` reference or an explicit `model_path`. |
@@ -88,15 +88,42 @@ run its full path, such as `skippy models download --help`.
 | `--ctx-size N` | Set the context size for a local model. By default, Skippy plans it from available memory and model metadata. |
 | `--n-gpu-layers N` | Set the number of local model layers to offload. Use `-1` to offload all supported layers. |
 | `--gpu-id ID` | Pin an offloaded local model to a stable GPU ID. Use `doctor --device-inventory` to inspect IDs and visibility. |
+| `--onnx-device DEVICE` | Choose `auto` (default), `cpu`, or `ane`. Auto selects ANE on Apple silicon with Core ML available and CPU otherwise. |
 | `--generation-concurrency N` | Set the maximum active generation requests. Automatic local planning defaults to four lanes sharing a KV pool. |
+| `--prefix-cache-checkpoint-ram SIZE` | Set the native L1 recurrent-checkpoint budget. The default is 1 GiB. |
+| `--prefix-cache-ram SIZE` | Set the separate L2 host-RAM budget for disk fills. Use `off` to disable L2. |
 | `--mmproj PATH` | Select a multimodal projector GGUF. By default, Skippy looks for a matching installed projector. |
+| `--speech-device DEVICE` | ggml backend device for a Whisper speech model: `auto` (default) uses the first GPU when one exists, `cpu` the CPU, or a backend name such as `MTL0`. |
+| `--speech-lanes N` | Maximum concurrent transcriptions for a Whisper speech model; each holds its own decoder state. Defaults to 2. |
 | `--on-demand` | Defer an unsplit model's native load until the first inference request. Eager loading is the default. |
 | `--idle-evict-secs N` | Release an unsplit model after 1–86,400 idle seconds. Omit to disable idle eviction. |
 | `--residency-budget-bytes N` | Set the positive admission budget in bytes for model residency. Defaults to the identified model's source size. |
 
+### Serve a Whisper speech model
+
+Skippy detects a whisper.cpp model file (`ggml-*.bin`) by its header and serves
+it as speech recognition instead of text generation. Point `--model` at a
+Hugging Face reference to the file, or `--model-path` at a local copy.
+
+```bash
+skippy serve --model ggerganov/whisper.cpp:ggml-large-v3-turbo-q5_0.bin
+# or: skippy serve --model-path /models/ggml-large-v3-turbo-q5_0.bin
+
+curl -sS http://127.0.0.1:9337/v1/audio/transcriptions \
+  -F model=ggml-large-v3-turbo-q5_0.bin -F file=@recording.wav
+```
+
+The model serves `/v1/audio/transcriptions`, `/v1/audio/translations`, and live
+transcription over `/v1/realtime`, and refuses every other surface, including
+chat. The served model ID defaults to the file name; set `--model-id` to
+change it. Generation controls such as `--ctx-size`, `--mmproj`, and
+`--gpu-id` do not apply; select the device with `--speech-device` and bound
+concurrency with `--speech-lanes`. The same keys work in a settings TOML under
+`[media]` as `speech_device` and `speech_lanes`.
+
 Run `skippy serve --help` for the full serving flag list. The serving docs
 cover TOML keys, environment variables, and tuning controls.
-[Serving configuration](/configuration/) · [Serving option reference](/configuration/reference/)
+[Serving configuration](/configuration/) · [Serving option reference](/configuration/reference/) · [ONNX examples](/running-models/onnx/)
 
 ## `prompt`
 
@@ -156,10 +183,10 @@ Use the separate `skippy-quantize` tool to convert or quantize local weights.
 | Subcommand | Options and behavior |
 | --- | --- |
 | `recommended` | List models from the configured catalog. `SKIPPY_MODEL_CATALOG` overrides the default `meshllm/catalog` dataset. |
-| `search QUERY...` | Search Hugging Face for GGUF models (`--gguf`). Defaults to `--limit 20` and `--sort trending`. Use `--catalog` to restrict results to the catalog. Sort values are `trending`, `downloads`, `likes`, `created`, `updated`, `parameters-desc`, and `parameters-asc`. |
+| `search QUERY...` | Search Hugging Face for GGUF artifacts (`--gguf`) or complete ONNX bundles (`--onnx`). Defaults to `--limit 20` and `--sort trending`. Use `--catalog` to search the GGUF catalog. Sort values are `trending`, `downloads`, `likes`, `created`, `updated`, `parameters-desc`, and `parameters-asc`. |
 | `show MODEL` | Describe an exact model reference and its resolved files. |
 | `download MODEL` | Download a model. Use `--direct` to bypass catalog layer packages and `--draft` to also fetch the recommended speculative draft. |
-| `installed` | List GGUF models and installed layer packages in the local Hugging Face cache. |
+| `installed` | List GGUF models, ONNX bundles, and installed layer packages in the local Hugging Face cache. |
 | `updates [REPO]` | Check for newer revisions with `--check`. To refresh cached files, name a repository or use `--all`. The alias is `update`. |
 | `delete MODEL` | Preview removal of a specific model from local storage. Apply with `--yes`. |
 | `cleanup` | Preview removal of Skippy-managed model files. Filter by age with `--unused-since 30d` or `--unused-since 12h`. Apply with `--yes`. |

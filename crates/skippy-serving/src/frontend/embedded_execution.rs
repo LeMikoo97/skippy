@@ -17,8 +17,10 @@ use crate::frontend::util::ms_to_us;
 use crate::frontend::util::openai_backend_error;
 use crate::frontend::util::openai_io_error;
 use crate::frontend::wire_messages::{discard_stale_windows_message, retire_verify_window_message};
+use crate::stage_session::StageWork;
 use crate::telemetry::now_unix_nanos;
 use serde_json::json;
+use skippy_inference_api::CancellationToken;
 use skippy_inference_api::InferenceError;
 use skippy_inference_api::InferenceResult;
 use skippy_protocol::binary::StageReply;
@@ -185,6 +187,9 @@ impl StageOpenAiBackend {
         let scheduler_token_ids = token_ids.to_vec();
         let native_mtp_enabled = request.native_mtp_enabled;
         let native_mtp_max_tokens = request.speculative.native_mtp.max_draft_tokens;
+        let step = request
+            .execution
+            .reserve(StageWork::Verify(token_ids.len() as u64))?;
         let scheduler_outcome = self.iteration_scheduler.execute_runtime_timed(
             "embedded-stage-execute",
             move |runtime| {
@@ -226,6 +231,7 @@ impl StageOpenAiBackend {
                 Ok((align, output))
             },
         )?;
+        step.complete();
         let (align, stage_output) = scheduler_outcome.value;
         if let Some(align) = align {
             let mut attrs = self.openai_attrs(request.ids);
@@ -375,6 +381,7 @@ impl StageOpenAiBackend {
                 downstream,
                 request.prediction_return.as_ref(),
                 expected_reply,
+                request.cancellation,
             )?
         };
         dispatched.execution.downstream_wait_ms = wait_timer.elapsed_ms();
@@ -429,18 +436,27 @@ pub(crate) fn receive_embedded_stage_reply(
     downstream: &mut TcpStream,
     prediction_return: Option<&PredictionReturnReceiver>,
     expected_reply: WireReplyKind,
+    cancellation: Option<&CancellationToken>,
 ) -> InferenceResult<StageReply> {
     receive_embedded_stage_reply_one_of(
         downstream,
         prediction_return,
         std::slice::from_ref(&expected_reply),
+        cancellation,
     )
 }
 
+/// Wait for the downstream stage's reply to the message just forwarded.
+///
+/// With a direct prediction return the wait also ends as soon as
+/// `cancellation` fires: a request whose client is gone, or whose stage the
+/// host has declared lost, should give its lane back without sitting out the
+/// whole stage reply timeout.
 pub(crate) fn receive_embedded_stage_reply_one_of(
     downstream: &mut TcpStream,
     prediction_return: Option<&PredictionReturnReceiver>,
     expected_replies: &[WireReplyKind],
+    cancellation: Option<&CancellationToken>,
 ) -> InferenceResult<StageReply> {
     if expected_replies.is_empty() {
         return Err(InferenceError::backend(
@@ -450,13 +466,19 @@ pub(crate) fn receive_embedded_stage_reply_one_of(
     let Some(prediction_return) = prediction_return else {
         return receive_downstream_stage_reply_one_of(downstream, expected_replies);
     };
-    poll_direct_or_downstream_reply(downstream, prediction_return, expected_replies)
+    poll_direct_or_downstream_reply(
+        downstream,
+        prediction_return,
+        expected_replies,
+        cancellation,
+    )
 }
 
 fn poll_direct_or_downstream_reply(
     downstream: &mut TcpStream,
     prediction_return: &PredictionReturnReceiver,
     expected_replies: &[WireReplyKind],
+    cancellation: Option<&CancellationToken>,
 ) -> InferenceResult<StageReply> {
     poll_direct_or_downstream_reply_with_timeouts(
         downstream,
@@ -465,6 +487,7 @@ fn poll_direct_or_downstream_reply(
         DIRECT_RETURN_FALLBACK_POLL,
         DIRECT_RETURN_PEEK_TIMEOUT,
         stage_reply_timeout(),
+        cancellation,
     )
 }
 
@@ -480,6 +503,7 @@ fn poll_direct_or_downstream_reply_with_timeouts(
     fallback_poll: Duration,
     peek_timeout: Duration,
     reply_timeout: Duration,
+    cancellation: Option<&CancellationToken>,
 ) -> InferenceResult<StageReply> {
     let mut timeout_restore = DirectReturnFallbackTimeout::install(downstream, peek_timeout)?;
     let started = Instant::now();
@@ -498,6 +522,13 @@ fn poll_direct_or_downstream_reply_with_timeouts(
         let remaining = reply_timeout.saturating_sub(started.elapsed());
         if remaining.is_zero() {
             break Err(timeout_error());
+        }
+        // Checked once per slice, so a cancelled request stops waiting within
+        // one fallback poll instead of at the reply deadline.
+        if cancellation.is_some_and(CancellationToken::is_cancelled) {
+            break Err(InferenceError::cancelled(
+                "request cancelled while waiting for a stage reply",
+            ));
         }
         if let Some(reply) = prediction_return
             .recv_one_of_timeout(expected_replies, remaining.min(fallback_poll))
@@ -692,9 +723,13 @@ mod tests {
         )
         .unwrap();
         let (mut downstream, _downstream_peer) = tcp_pair();
-        let reply =
-            receive_embedded_stage_reply_one_of(&mut downstream, Some(&receiver), expected_replies)
-                .unwrap();
+        let reply = receive_embedded_stage_reply_one_of(
+            &mut downstream,
+            Some(&receiver),
+            expected_replies,
+            None,
+        )
+        .unwrap();
         drop(direct_client);
         hub_thread.join().unwrap().unwrap();
         reply.kind
@@ -851,6 +886,7 @@ mod tests {
                 WIDE_FALLBACK_POLL,
                 DIRECT_RETURN_PEEK_TIMEOUT,
                 stage_reply_timeout(),
+                None,
             )
             .unwrap();
             let received_at = Instant::now();
@@ -874,6 +910,48 @@ mod tests {
         );
     }
 
+    /// A cancelled request stops waiting for a stage that will never reply.
+    #[test]
+    fn cancelled_request_stops_waiting_for_a_stage_reply() {
+        let hub = Arc::new(PredictionReturnHub::default());
+        let receiver = hub.register(91, 93).unwrap();
+        // The peer stays open and silent, like a stage whose node is gone
+        // but whose connection has not been torn down yet.
+        let (mut downstream, _peer) = connected_stream_pair();
+        let cancellation = CancellationToken::new();
+        let canceller = {
+            let cancellation = cancellation.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(50));
+                cancellation.cancel();
+            })
+        };
+
+        let started = Instant::now();
+        let error = poll_direct_or_downstream_reply_with_timeouts(
+            &mut downstream,
+            &receiver,
+            &[WireReplyKind::PredictedToken],
+            DIRECT_RETURN_FALLBACK_POLL,
+            DIRECT_RETURN_PEEK_TIMEOUT,
+            Duration::from_secs(30),
+            Some(&cancellation),
+        )
+        .unwrap_err();
+        let elapsed = started.elapsed();
+        canceller.join().unwrap();
+
+        assert_eq!(
+            error.kind(),
+            skippy_inference_api::InferenceErrorKind::Cancelled
+        );
+        assert!(
+            elapsed < Duration::from_secs(5),
+            "a cancelled request waited {elapsed:?} for a stage reply"
+        );
+        assert_eq!(downstream.read_timeout().unwrap(), None);
+    }
+
     #[test]
     fn direct_return_fallback_wait_stays_within_reply_deadline() {
         const REPLY_TIMEOUT: Duration = Duration::from_millis(50);
@@ -895,6 +973,7 @@ mod tests {
             SHORT_FALLBACK_POLL,
             WIDE_PEEK_POLL,
             REPLY_TIMEOUT,
+            None,
         )
         .unwrap_err();
         let elapsed = started.elapsed();
@@ -943,6 +1022,7 @@ mod tests {
             &mut downstream,
             Some(&receiver),
             &[WireReplyKind::PredictedTokens],
+            None,
         )
         .unwrap();
 

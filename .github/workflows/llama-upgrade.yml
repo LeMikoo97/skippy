@@ -40,7 +40,7 @@ jobs:
       upstream_sha: ${{ steps.resolve.outputs.upstream_sha }}
       continuation: ${{ steps.resolve.outputs.continuation }}
     steps:
-      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
           persist-credentials: false
@@ -62,7 +62,7 @@ jobs:
     runs-on: ${{ vars.SKIPPY_DEPOT_RUNNERS_ENABLED == 'true' && 'depot-ubuntu-24.04-4' || 'ubuntu-24.04' }}
     timeout-minutes: 5
     steps:
-      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - name: Check publisher configuration
@@ -73,7 +73,7 @@ jobs:
         run: bash scripts/check-upgrade-publisher.sh
       - name: Verify repository-scoped publisher access
         id: publisher_app
-        uses: actions/create-github-app-token@fee1f7d63c2ff003460e3d139729b119787bc349
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
         with:
           app-id: ${{ vars.SKIPPY_UPGRADE_APP_ID }}
           private-key: ${{ secrets.SKIPPY_UPGRADE_APP_PRIVATE_KEY }}
@@ -117,7 +117,7 @@ jobs:
       candidate_sha: ${{ steps.prepare.outputs.candidate_sha }}
       upstream_sha: ${{ needs.resolve.outputs.upstream_sha }}
     steps:
-      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
           persist-credentials: false
@@ -153,7 +153,7 @@ jobs:
         if: ${{ !cancelled() && steps.compiler_cache.outcome == 'success' }}
         with:
           artifact-prefix: llama-candidate-preparation
-      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: steps.prepare.outcome == 'success'
         with:
           name: llama-initial-candidate
@@ -162,14 +162,14 @@ jobs:
             target/llama-upgrade/candidate.json
           if-no-files-found: error
           retention-days: 14
-      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: ${{ always() && needs.resolve.outputs.validate == 'true' }}
         with:
           name: llama-preparation-diagnostics-recovery
           path: target/llama-upgrade/diagnostics/recovery
           if-no-files-found: warn
           retention-days: 14
-      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: ${{ failure() || cancelled() }}
         with:
           name: llama-preparation-diagnostics
@@ -261,7 +261,7 @@ jobs:
       candidate_sha: ${{ steps.select.outputs.candidate_sha }}
       candidate_artifact: ${{ steps.select.outputs.candidate_artifact }}
     steps:
-      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - uses: ./.github/actions/setup
@@ -283,16 +283,16 @@ jobs:
       VALIDATED_SHA: ${{ needs.result.outputs.candidate_sha }}
       UPGRADE_CONTINUATION: ${{ needs.resolve.outputs.continuation }}
     steps:
-      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
           persist-credentials: false
       - uses: ./.github/actions/setup
-      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: ${{ env.CANDIDATE_ARTIFACT }}
           path: candidate
-      - uses: actions/create-github-app-token@fee1f7d63c2ff003460e3d139729b119787bc349
+      - uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
         id: app
         with:
           app-id: ${{ vars.SKIPPY_UPGRADE_APP_ID }}

@@ -241,3 +241,45 @@ exchange admission hooks. Model-specific execution hooks remain on each load
 request.
 
 For a standalone server, see the [multi-model serving settings](../../docs/SERVING_SETTINGS.md#serve-multiple-local-models).
+
+### Native Whisper in an embedded server
+
+Construct `serving::SpeechRecognitionBackend` with a `SpeechTranscriber`
+and use the shared inference router. The
+[Embedding guide](../../docs-site/content/embedding.mdx#embed-native-whisper)
+shows how to open a native Whisper model and submit a typed audio request.
+
+### ONNX task models in an embedded server
+
+Enable the `onnx` feature for ONNX model loading and the shared task router.
+Use `onnx-coreml` to enable Core ML on supported Apple hosts. Use the same
+`ManagedModels` registry for the embedding application's other local models.
+
+```rust
+use skippy_api::serving::{managed::ManagedModels, onnx};
+use std::path::Path;
+
+# async fn example(bundle_path: &Path) -> anyhow::Result<()> {
+let bundle = onnx::ModelBundle::from_path(bundle_path)
+    .ok_or_else(|| anyhow::anyhow!("incomplete or unsupported ONNX bundle"))?;
+let models = ManagedModels::new(None);
+models.load("task-model".into(), onnx::loader(onnx::ModelConfig {
+    model: "task-model".into(),
+    bundle,
+    options: onnx::SessionOptions {
+        device: onnx::DeviceSelection::Auto.resolve()?,
+        ..onnx::SessionOptions::cpu(4)
+    },
+    math: false,
+    idle_timeout: None,
+    request_defaults: Default::default(),
+})).await?;
+let app = onnx::managed_router(models.clone(), None, onnx::DEFAULT_MAX_BYTES);
+# let _ = app;
+# Ok(())
+# }
+```
+
+Use `models.backend()` for typed embedding and transcription calls in the same
+process. For HTTP, clients discover task model IDs at `GET /skippy/v1/models`
+and send requests to the endpoint for that model's task.

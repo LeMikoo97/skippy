@@ -27,13 +27,13 @@ For an admitted resident representation:
   distinct boundary: the message history before the assistant turn, which the
   next turn of the same conversation shares; the leading system messages up to
   where the first user's text begins, which every conversation with those
-  system messages shares, however long its first message; and the stride-grid
-  boundary one to two strides below the prompt's end, for prompts that share
-  an earlier part without a system message. With
-  `--batch-checkpoint-align microbatch` that stride-grid boundary moves down to
-  the microbatch boundary at or below it, so the prefill reaches it in whole
-  microbatches rather than an extra short step, at the cost of up to one
-  microbatch less to share. A boundary shorter than the cache's minimum prefix
+  system messages shares, however long its first message; and the microbatch
+  boundary at or below one to two strides before the prompt's end, for prompts
+  that share an earlier part without a system message. That default
+  (`--batch-checkpoint-align microbatch`) lets the prefill reach the boundary
+  in whole microbatches rather than an extra short step, at the cost of up to
+  one microbatch less to share; `--batch-checkpoint-align stride` keeps the
+  stride-grid boundary itself. A boundary shorter than the cache's minimum prefix
   is neither split at nor recorded. Identical system messages map to one cached
   checkpoint.
 
@@ -55,19 +55,19 @@ without a key share the default namespace.
 Run and topology instance IDs do not fragment the namespace. Equivalent
 placements can reuse state when the numerical model and state layout match.
 
-Persistent reuse also binds its cache keys to verified bytes of the model inputs
-actually opened by the runtime, including every shard and any checkpoint,
-projector or importance matrix inputs. On Unix, serving captures strong file
-fingerprints before open and hashes on a scoped worker concurrently with model
-loading. Fingerprints must remain unchanged before hashing, after hashing, and
-after model open. Verification logs the byte count and elapsed time. Unix
-frontends reuse that strong fingerprint proof. Platforms without equivalent
-file identity and change-time evidence recheck bytes after load and at backend
-construction, retaining the pre-load hash instead of overlapping it with load;
-requests do not rehash weights. Declared model or
-manifest digests alone cannot authorize disk reuse. Integrations constructed
-from a raw stage configuration without loaded-content proof keep their native
-in-memory cache, but disable L3 and the L3-backed host tier.
+Persistent reuse uses the model identity supplied by model resolution and artifact
+admission: the source-model digest and, for packaged inputs, the manifest digest
+and package reference. The cache does not reopen or rehash model files, inspect
+filesystem timestamps, or create a second model identity. Changing admitted
+weights changes the existing cache keys. Configurations without a source-model
+or manifest digest keep their native in-memory cache but disable L3 and its
+host-RAM tier.
+
+Runtime compatibility remains part of the state key: native ABI, backend/device
+placement, layer range, KV layout, context shape, payload and storage codec must
+match before state can be reused. Run and topology instance labels do not change
+model identity. Cache entries written with the former loaded-content wrapper
+have different keys and are not reused; normal pruning can reclaim them.
 
 A saved native prefix remains usable after the originating session is freed.
 Eviction drops the cache's native attention references and recurrent checkpoint.
@@ -89,10 +89,11 @@ working set grows.
 Recurrent checkpoints consume host RAM independently of the attention pool.
 Their budget is bounded and does not require a disk cache. An entry that cannot
 fit the checkpoint budget is not retained; it cannot remain indefinitely over
-budget merely because it is the last entry. Standalone
-`--prefix-cache-ram SIZE` supplies this
-budget. A zero/unset value selects the bounded 2 GiB native-cache default;
-disable prefix caching itself to retain no entries.
+budget merely because it is the last entry. Set
+`--prefix-cache-checkpoint-ram SIZE` to override the 1 GiB default.
+`--prefix-cache-ram` controls the separate L2 host-RAM tier. Move an
+existing native checkpoint override to the new flag to preserve its size.
+Disable prefix caching itself to retain no entries.
 
 ## Admission
 
@@ -123,11 +124,11 @@ prompt chunks with decode rows is visible per native batch on the
 
 ## Persistence boundary
 
-The resident path does not eagerly export complete KV state into a blob store
-or mirror every new prefix to disk. When persistent L3 is enabled, eviction is
-the cold offload boundary: serving exports the retained attention cells and
-their recurrent checkpoint, then queues a bounded durable write before
-releasing native cache ownership. Disk payload integrity remains verified.
+The resident path reclaims cells immediately when it evicts a prefix.
+With L3 enabled, the scheduler can capture one retained prefix while the
+runtime is idle and hand its owned payload to the disk writer. A prefix can
+be evicted before capture or skipped when the export or writer queue exceeds
+its byte limit. L3 verifies payload integrity on restore.
 
 An L3 fill restores the complete state after a resident miss and can warm the
 native radix cache again. Completed durable records survive a process restart.
@@ -179,3 +180,58 @@ Use uninterrupted continuations as the correctness reference for restored and
 forked state, and compare cache reuse and timings against vanilla llama on the
 same model, prompt tokens, output limits, and concurrency. Report actual native
 and Rust binary provenance with the results.
+
+## Restored output and batch shape
+
+A restored request continues from the state that the run which filled the
+cache left at that token. A resident restore shares the attention cells and
+copies the recurrent checkpoint, so it recomputes and converts nothing. Its
+next logits equal those of an uninterrupted continuation that runs the same
+batches. They do not equal a fresh full prefill of the same prompt, and that
+gap is not a restore defect.
+
+`skippy-recurrent-retention` is the state-exactness check. A resident restore
+must match an uninterrupted continuation within an absolute logit tolerance
+of `1e-6` across the whole vocabulary, and so must an import that lands the
+state in the same cells. On Inkling 2 Mini (200058 tokens) both differences
+are zero on CPU and Metal. State that lands in another placement is judged
+against recomputing the same tokens there, because the two are equal:
+importing a checkpoint into an empty context gives the same logits as
+prefilling the same tokens into an equally empty context, and overwriting
+every attention cell a session does not own with a large finite value
+changes none of its logits.
+
+The gap comes from batching. A cache-off request prefills the whole prompt
+as one request. On a cache-on server the same conversation arrived as
+several requests, and each prefilled only its suffix from restored state.
+Other microbatch row counts and other cached-cell spans round the same
+arithmetic differently. On Inkling 2 Mini, recomputing a prefix in a
+context that holds the state elsewhere moved logits by up to 1.24 on CPU
+and 1.3e-3 on Metal over 32 steps.
+
+The model turns that into token changes because many greedy steps sit
+between `<|content_thinking|>` and `<|content_text|>` with a small logprob
+margin. Through `skippy serve` on Apple M5 Max with Metal, greedy, 48
+generated tokens per request:
+
+- Cache off, only `--microbatch-size` changed: 4 to 5 of 15 prompts of 810
+  to 842 tokens produced different tokens at sizes 32, 64, 128 and 256
+  against the default 512. None differed at 1024 or 2048.
+- Default settings: a restored request differed from the same prompt
+  computed in full for 32 of 96 branch prompts. Computing those prompts in
+  full at microbatch 256 instead of 512 differed for 25, and 19 of the 25
+  were among the 32.
+- Up to the first differing token, the chosen token's logprob moved by a
+  median of 0.49 nats (maximum 1.74) for restored against full, and 0.52
+  (maximum 1.68) for the microbatch change alone.
+- One cold prompt on three fresh servers with the cache off and three with
+  it on produced identical tokens every time, so the differences are
+  systematic, not run-to-run noise.
+
+Judge cache-on against cache-off output on this family over many prompts and
+by logprob margin, not by token equality. A token flip alone is not a
+restore failure. A restore that changes an uninterrupted continuation fails
+`skippy-recurrent-retention`, which CTest runs on synthetic gemma, qwen35
+and `inkling2` fixtures. The fixture generator cannot yet write a runnable
+`inkling2_loop` model, the architecture of Inkling 2 Mini, so that geometry
+is checked by running the harness on the real GGUF.

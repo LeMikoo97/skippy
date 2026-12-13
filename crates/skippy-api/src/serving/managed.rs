@@ -145,7 +145,7 @@ impl ManagedModels {
             let served = request
                 .load_served(None)
                 .with_context(|| format!("load {id}"))?;
-            let model = ModelObject::try_new(id)?.with_thinking(served.thinking());
+            let model = served.model_object(id)?;
             Ok((model, served.into_lease()))
         })
     }
@@ -216,15 +216,12 @@ impl ModelLookup for ManagedModels {
             .unwrap_or_default();
         entry.active.insert(sequence, cancellation);
         entry.status.in_flight = entry.active.len();
-        Ok(BackendLease::new(
-            resident.backend().clone(),
-            Arc::new(Active {
-                registry: Arc::downgrade(&self.0),
-                id: id.to_owned(),
-                sequence,
-                owner: Some(resident.clone()),
-            }),
-        ))
+        Ok(resident.with_owner(Arc::new(Active {
+            registry: Arc::downgrade(&self.0),
+            id: id.to_owned(),
+            sequence,
+            owner: Some(resident.clone()),
+        })))
     }
 
     fn http_exchange_policy(&self) -> Option<Arc<dyn HttpExchangePolicy>> {

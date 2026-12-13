@@ -1,0 +1,25 @@
+From 00a3994d145916a5b536683248b39e6715dfa2e2 Mon Sep 17 00:00:00 2001
+From: Skippy contributors <ci@skippy.local>
+Date: Sat, 5 Dec 2026 09:15:52 +1100
+Subject: [PATCH] docs: drop the upstream agent confirmation gate
+
+Skippy maintains its own contributor workflow. Remove the blanket prompt for additional confirmation on large changes or new patterns from the vendored agent guide.
+---
+ AGENTS.md | 1 -
+ 1 file changed, 1 deletion(-)
+
+diff --git a/AGENTS.md b/AGENTS.md
+index eac59136b0e436ac50d933f4a72bd95fa127a951..1f42ab9df7786205d113e1d8b34e749953183ac4 100644
+--- a/AGENTS.md
++++ b/AGENTS.md
+@@ -47,7 +47,6 @@ If the work is duplicate or busywork, **do not proceed**. Tell the user briefly
+ - Read [skills/code-review/SKILL.md](skills/code-review/SKILL.md). It has the full set of rules (scope, security, testing, per-area) that the change will be reviewed against.
+ - Make sure the user owns the design choices and can defend them without you. Do not generate changes too large for the user to review.
+ - Read all relevant files and follow the existing patterns. Prefer reusing existing infrastructure over adding new components.
+-- If the change is large or introduces a new pattern, PAUSE and ask the user for confirmation. Remind them that large changes without prior discussion in an issue are likely to be rejected.
+ 
+ ## Code style
+ 
+-- 
+2.56.0
+

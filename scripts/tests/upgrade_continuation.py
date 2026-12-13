@@ -167,7 +167,7 @@ class Publication(unittest.TestCase):
                          "url": "https://github.com/Mesh-LLM/skippy/pull/123", "upstream_sha": OLD}
         self.candidate = {"candidate_sha": "e" * 40, "upstream_sha": LATEST}
 
-    def publish(self, current, previous=None, failure=None):
+    def publish(self, current, previous=None, failure=None, release="v1.1.1"):
         writes, bodies = [], []
         def authenticated(*args):
             writes.append(args)
@@ -179,6 +179,7 @@ class Publication(unittest.TestCase):
         with patch.dict(os.environ, GITHUB_RUN_ID="456"), \
              patch.object(self.publisher, "open_upgrade", return_value=current), \
              patch.object(self.publisher, "authenticated", side_effect=authenticated), \
+             patch.object(self.publisher, "release_for_commit", return_value=release), \
              patch("sys.stdout", io.StringIO()):
             self.publisher.publish(self.candidate, previous)
         return writes, bodies
@@ -192,14 +193,28 @@ class Publication(unittest.TestCase):
         self.assertEqual(writes[1][:4], ("gh", "pr", "edit", "123"))
         self.assertEqual(len(writes), 2)
         self.assertIn(LATEST, bodies[0])
+        self.assertIn("release `v1.1.1`", bodies[0])
+        self.assertIn("https://github.com/ggml-org/llama.cpp/releases/tag/v1.1.1", bodies[0])
+        self.assertEqual(writes[1][writes[1].index("--title") + 1],
+                         f"Upgrade llama.cpp to v1.1.1 ({LATEST[:12]})")
         self.assertIn(self.previous["head"], bodies[0])
 
     def test_merged_previous_pr_creates_a_brand_new_pr_when_there_is_a_new_release(self):
-        writes, _ = self.publish(None)
+        writes, bodies = self.publish(None)
+        self.assertIn("release `v1.1.1`", bodies[0])
+        self.assertEqual(writes[-1][writes[-1].index("--title") + 1],
+                         f"Upgrade llama.cpp to v1.1.1 ({LATEST[:12]})")
         self.assertEqual(writes[0][:2], ("git", "push"))
         self.assertEqual(writes[0][-1], "e" * 40 + ":refs/heads/automation/llama-" + "e" * 12)
         self.assertEqual(writes[-1][:3], ("gh", "pr", "create"))
         self.assertFalse(any("--force" in arg for call in writes for arg in call))
+
+    def test_manual_commit_without_a_release_is_labeled_explicitly(self):
+        writes, bodies = self.publish(None, release=None)
+        self.assertEqual(writes[-1][writes[-1].index("--title") + 1],
+                         f"Upgrade llama.cpp to unreleased commit {LATEST[:12]}")
+        self.assertIn(f"unreleased commit `{LATEST}`", bodies[0])
+        self.assertIn("No published release tag matches this commit.", bodies[0])
 
     def test_closed_advanced_or_replaced_pr_cannot_be_overwritten(self):
         for current in (None, {**self.previous, "head": "f" * 40},
@@ -223,6 +238,14 @@ class Publication(unittest.TestCase):
     def test_failed_lease_cannot_fall_through_to_pr_edit_or_creation(self):
         with self.assertRaisesRegex(RuntimeError, "stale lease"):
             self.publish(self.previous, self.previous, RuntimeError("stale lease"))
+
+    def test_release_lookup_failure_does_not_push_or_edit_the_pr(self):
+        with patch.object(self.publisher, "open_upgrade", return_value=self.previous), \
+             patch.object(self.publisher, "release_for_commit", side_effect=RuntimeError("API unavailable")), \
+             patch.object(self.publisher, "authenticated") as write:
+            with self.assertRaisesRegex(RuntimeError, "API unavailable"):
+                self.publisher.publish(self.candidate, self.previous)
+        write.assert_not_called()
 
     def test_real_git_lease_rejects_repair_pushed_after_snapshot(self):
         with tempfile.TemporaryDirectory() as tmp:

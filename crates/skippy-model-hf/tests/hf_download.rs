@@ -11,6 +11,7 @@
 //!
 //! The split-GGUF resolution tests use `unsloth/gemma-3-27b-it-GGUF` for file
 //! listing only (no download).
+//! The ONNX test downloads a pinned Depth Anything bundle with external weights.
 
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
@@ -408,6 +409,37 @@ async fn full_resolve_download_identity_pipeline() {
         "step 3 — identity: model_id={}, canonical_ref={}",
         identity.model_id, identity.canonical_ref
     );
+}
+
+#[tokio::test]
+#[ignore = "live Hugging Face download of a pinned ONNX graph and its external weights"]
+async fn downloads_complete_pinned_onnx_bundle_with_external_weights() {
+    use skippy_model_artifact::onnx::{OnnxBundle, OnnxTask};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = make_repo(tmp.path());
+    let repo_id = "onnx-community/depth-anything-v2-small-ONNX";
+    let revision = "c3b67641fd837b2368757101311e5d21e511441e";
+    let artifact = resolve_model_artifact_ref(&format!("{repo_id}@{revision}:onnx"), &repo)
+        .await
+        .unwrap();
+    assert_eq!(artifact.format, ModelFormat::Onnx);
+    assert_eq!(artifact.primary_file, "onnx/model.onnx");
+    let paths = repo.download_artifact_files(&artifact).await.unwrap();
+    assert_eq!(paths.len(), artifact.files.len());
+    let primary = &paths[0];
+    let (directory, bundle) = OnnxBundle::from_local(primary).unwrap();
+    assert_eq!(bundle.task, OnnxTask::DepthEstimation);
+    assert!(directory.join("onnx/model.onnx_data").is_file());
+    assert!(
+        paths
+            .iter()
+            .all(|path| std::fs::metadata(path).is_ok_and(|meta| meta.len() > 0))
+    );
+    let identity = repo.identity_for_path(primary).unwrap();
+    assert_eq!(identity.repo_id, repo_id);
+    assert_eq!(identity.revision, revision);
+    assert_eq!(identity.file, artifact.primary_file);
 }
 
 /// Verify that resolving a non-existent repo returns an error.

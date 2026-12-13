@@ -1,6 +1,7 @@
 mod batch_policy;
 pub(super) mod cache_runtime;
 mod cache_wave;
+mod command_queue;
 mod command_waits;
 mod detached_runtime;
 mod direct_batch;
@@ -20,6 +21,7 @@ use self::cache_runtime::{
     should_coalesce_direct_iterations, should_fill_cache_runtime_wave, should_serve_cache_runtime,
     should_suppress_cache_runtime,
 };
+use self::command_queue::WhenQueueFull;
 use self::direct_batch::{
     PIPELINE_DECODE_GROUPS_ENV, effective_scheduler_lane_count, pipeline_group_batch_size,
     resolve_pipeline_decode_groups, scheduler_safe_mode_from_value, should_serve_direct,
@@ -39,6 +41,7 @@ use crate::frontend::util::openai_backend_error;
 use crate::kv_integration::scheduling::CacheSchedulingPolicy;
 use crate::runtime_state::panic_recovery::lock_runtime;
 use crate::runtime_state::{RuntimeIterationBatchRequest, RuntimeSessionAlignStats, RuntimeState};
+use crate::stage_session::StageReservation;
 use crate::telemetry::Telemetry;
 use crate::telemetry::active_span::{ActiveSpan, SpanLevel};
 use crate::telemetry::resource_metrics;
@@ -92,6 +95,8 @@ pub(crate) struct IterationScheduler {
 
 pub(super) struct ScheduledGenerationRequest<'a> {
     pub(super) id: &'a str,
+    /// Admission priority: the request tier's priority.
+    pub(super) priority: u64,
     pub(super) prompt_tokens: &'a [i32],
     pub(super) max_tokens: u32,
     pub(super) sampling: Option<&'a SamplingConfig>,
@@ -101,6 +106,7 @@ pub(super) struct ScheduledGenerationRequest<'a> {
 
 pub(super) struct ScheduledResumeRequest<'a> {
     pub(super) id: &'a str,
+    pub(super) priority: u64,
     pub(super) prompt_tokens: &'a [i32],
     pub(super) generated_tokens: &'a [i32],
     pub(super) max_tokens: u32,
@@ -143,6 +149,7 @@ struct IterationSchedulerShared {
 
 struct ScheduledRequest {
     id: String,
+    priority: u64,
     prompt_tokens: Vec<i32>,
     max_tokens: u32,
     sampling: Option<SamplingConfig>,
@@ -172,10 +179,18 @@ struct DirectIteration {
     cancellation: Option<skippy_inference_api::CancellationToken>,
     before_execute: Option<DirectBeforeExecute>,
     enqueued_at: Instant,
+    // Drop before the fallback reply even when the worker unwinds.
+    reservation: Option<StageReservation>,
     reply: DirectReply,
 }
 
 impl DirectIteration {
+    fn fail(self, error: InferenceError) {
+        // The caller can close the attempt as soon as it receives the reply.
+        drop(self.reservation);
+        self.reply.send(Err(error));
+    }
+
     fn ensure_active(&self) -> InferenceResult<()> {
         ensure_direct_iteration_active(self.deadline, self.cancellation.as_ref())
     }
@@ -665,17 +680,21 @@ impl IterationScheduler {
         let started = Instant::now();
         let (reply, events) = std_mpsc::channel();
         let _sequence = trace_context::bind_sequence(request.id);
-        self.enqueue_command(SchedulerCommand::Submit(ScheduledRequest {
-            id: request.id.to_string(),
-            prompt_tokens: request.prompt_tokens.to_vec(),
-            max_tokens: request.max_tokens,
-            sampling: request.sampling.cloned(),
-            chat_sampling_metadata: request.chat_sampling_metadata.map(str::to_string),
-            generated_tokens: Vec::new(),
-            runtime_configured: false,
-            retain_runtime: false,
-            reply,
-        }))?;
+        self.enqueue_command(
+            SchedulerCommand::Submit(ScheduledRequest {
+                id: request.id.to_string(),
+                priority: request.priority,
+                prompt_tokens: request.prompt_tokens.to_vec(),
+                max_tokens: request.max_tokens,
+                sampling: request.sampling.cloned(),
+                chat_sampling_metadata: request.chat_sampling_metadata.map(str::to_string),
+                generated_tokens: Vec::new(),
+                runtime_configured: false,
+                retain_runtime: false,
+                reply,
+            }),
+            WhenQueueFull::Refuse,
+        )?;
 
         self.drive_generation_events(
             request.id,
@@ -695,17 +714,24 @@ impl IterationScheduler {
         let started = Instant::now();
         let (reply, events) = std_mpsc::channel();
         let _sequence = trace_context::bind_sequence(request.id);
-        self.enqueue_command(SchedulerCommand::Submit(ScheduledRequest {
-            id: request.id.to_string(),
-            prompt_tokens: request.prompt_tokens.to_vec(),
-            max_tokens: request.max_tokens,
-            sampling: request.sampling.cloned(),
-            chat_sampling_metadata: None,
-            generated_tokens: request.generated_tokens.to_vec(),
-            runtime_configured: true,
-            retain_runtime: true,
-            reply,
-        }))?;
+        self.enqueue_command(
+            SchedulerCommand::Submit(ScheduledRequest {
+                id: request.id.to_string(),
+                priority: request.priority,
+                prompt_tokens: request.prompt_tokens.to_vec(),
+                max_tokens: request.max_tokens,
+                sampling: request.sampling.cloned(),
+                chat_sampling_metadata: None,
+                generated_tokens: request.generated_tokens.to_vec(),
+                runtime_configured: true,
+                retain_runtime: true,
+                reply,
+            }),
+            WhenQueueFull::Wait {
+                deadline: None,
+                cancellation: request.cancellation,
+            },
+        )?;
 
         self.drive_generation_events(
             request.id,
@@ -733,6 +759,9 @@ impl IterationScheduler {
         let mut stopped = false;
         let mut undelivered_tokens = Vec::new();
         loop {
+            // A Cancel that finds the queue full is dropped without harm: once
+            // this returns, `events` is gone, and the worker cancels the
+            // request when it cannot deliver its next token.
             if cancellation.is_some_and(skippy_inference_api::CancellationToken::is_cancelled) {
                 let _ = self
                     .shared
@@ -788,6 +817,8 @@ impl IterationScheduler {
         }
     }
 
+    // Tests use one-off channels; serving retains a channel across prefill chunks.
+    #[cfg(test)]
     pub(super) fn execute_iteration(
         &self,
         session_id: &str,
@@ -867,6 +898,7 @@ impl IterationScheduler {
             deadline,
             cancellation,
             before_execute,
+            None,
         )
     }
 
@@ -880,6 +912,7 @@ impl IterationScheduler {
         sampling: Option<&SamplingConfig>,
         input: Option<ActivationFrame>,
         sample_last: bool,
+        reservation: Option<StageReservation>,
     ) -> InferenceResult<SchedulerIterationOutcome> {
         let channel = self.direct_iteration_channel();
         self.execute_direct_iteration(
@@ -895,6 +928,7 @@ impl IterationScheduler {
             None,
             None,
             None,
+            reservation,
         )
     }
 
@@ -914,6 +948,7 @@ impl IterationScheduler {
         deadline: Option<Instant>,
         cancellation: Option<&skippy_inference_api::CancellationToken>,
         before_execute: Option<DirectBeforeExecute>,
+        reservation: Option<StageReservation>,
     ) -> InferenceResult<SchedulerIterationOutcome> {
         validate_direct_iteration(
             token_ids,
@@ -922,8 +957,8 @@ impl IterationScheduler {
         )?;
         ensure_direct_iteration_active(deadline, cancellation)?;
         let _sequence = trace_context::bind_sequence(session_id);
-        self.enqueue_command(SchedulerCommand::ExecuteIteration(Box::new(
-            DirectIteration {
+        self.enqueue_command(
+            SchedulerCommand::ExecuteIteration(Box::new(DirectIteration {
                 session_id: session_id.to_string(),
                 target_token_count,
                 token_ids: token_ids.to_vec(),
@@ -937,9 +972,14 @@ impl IterationScheduler {
                 cancellation: cancellation.cloned(),
                 before_execute,
                 enqueued_at: Instant::now(),
+                reservation,
                 reply: channel.reply.clone().into(),
+            })),
+            WhenQueueFull::Wait {
+                deadline,
+                cancellation,
             },
-        )))?;
+        )?;
         let result = channel.result.recv().map_err(|error| {
             InferenceError::backend(format!("iteration scheduler stopped: {error}"))
         })?;
@@ -971,22 +1011,16 @@ impl IterationScheduler {
         T: Send + 'static,
     {
         let (operation, result) = runtime_operation(label, operation);
-        self.enqueue_command(SchedulerCommand::ExecuteRuntime(operation))?;
+        self.enqueue_command(
+            SchedulerCommand::ExecuteRuntime(operation),
+            WhenQueueFull::Wait {
+                deadline: None,
+                cancellation: None,
+            },
+        )?;
         result.recv().map_err(|error| {
             InferenceError::backend(format!("iteration scheduler stopped: {error}"))
         })?
-    }
-
-    fn enqueue_command(&self, command: SchedulerCommand) -> InferenceResult<()> {
-        self.shared
-            .commands
-            .try_send(command)
-            .map_err(|error| match error {
-                std_mpsc::TrySendError::Full(_) => generation_queue_full_error(),
-                std_mpsc::TrySendError::Disconnected(_) => {
-                    InferenceError::backend("iteration scheduler stopped")
-                }
-            })
     }
 }
 
@@ -1108,7 +1142,7 @@ impl SchedulerWorker {
                 return;
             }
             self.run_work_turn();
-            if !self.wait_iteration_interval() {
+            if !self.run_prefix_capture_after_work() || !self.wait_iteration_interval() {
                 return;
             }
         }
@@ -1252,7 +1286,7 @@ impl SchedulerWorker {
             request.prompt_tokens.clone(),
             request.max_tokens,
             request.sampling.clone(),
-            0,
+            request.priority,
         )
         .with_admission_tokens(admission_tokens);
         if !request.generated_tokens.is_empty() {
@@ -1671,7 +1705,7 @@ impl SchedulerWorker {
             }
         }
         for request in self.direct_iterations.drain(..) {
-            request.reply.send(Err(error.clone()));
+            request.fail(error.clone());
         }
     }
 

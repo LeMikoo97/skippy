@@ -34,7 +34,7 @@ Use snake_case option names in TOML, under the section shown below. CLI-only
 `version = 1` is optional and identifies the current file format.
 
 Paths in the file are relative to its directory. Model repository references
-stay intact. Explicit relative paths and bare `.gguf` filenames resolve from
+stay intact. Explicit relative paths and bare `.gguf` or `.onnx` filenames resolve from
 the settings file. The CLI keeps paths relative to the
 working directory. `runtime_bundle` accepts an array of directories.
 
@@ -114,6 +114,69 @@ backend capability checks and package request profiles can resolve later.
 The `options` map includes CLI defaults; `null` marks an automatic or omitted
 operator value whose resolved behavior is represented by the stage/frontend or
 selected after loading. `overrides` contains only explicitly supplied settings.
+
+## Serve a Whisper speech model
+
+A whisper.cpp model file (`ggml-*.bin`) is detected by its header and served
+as speech recognition instead of text generation. Select it with a `model`
+Hugging Face reference or a local `model_path`; `speech_device` and
+`speech_lanes` live under `[media]`.
+
+```toml
+version = 1
+
+[model]
+model = "ggerganov/whisper.cpp:ggml-large-v3-turbo-q5_0.bin"
+# or: model_path = "/models/ggml-large-v3-turbo-q5_0.bin"
+
+[media]
+speech_device = "auto"
+speech_lanes = 2
+```
+
+```sh
+skippy serve --settings whisper.toml
+curl -sS http://127.0.0.1:9337/v1/audio/transcriptions \
+  -F model=ggml-large-v3-turbo-q5_0.bin -F file=@recording.wav
+```
+
+The served model ID defaults to the file name; set `model_id` under `[api]`
+to change it. `speech_device` is `auto` (the first GPU when one exists),
+`cpu`, or a ggml backend device name such as `MTL0`. The model serves
+`/v1/audio/transcriptions`, `/v1/audio/translations`, and live transcription
+over `/v1/realtime`, and refuses every other surface. Generation controls
+(`ctx_size`, `n_gpu_layers`, `mmproj`, `gpu_id`) and split stages do not apply;
+`--print-effective-config` reports the workload as `speech-recognition`.
+
+## Serve ONNX models
+
+Use the same model source and settings precedence as other local models.
+A local ONNX source can be a bundle directory or its primary graph. For
+Hugging Face, `:onnx` selects a supported bundle and `:onnx-int8` selects an
+available quantized bundle. Keep the publisher's filenames for multi-graph
+bundles and external tensor data.
+
+```toml
+version = 1
+
+[model]
+model_path = "models/whisper"
+
+[execution]
+onnx_device = "auto"
+threads = 4
+
+[media]
+onnx_request_defaults = { language = "en" }
+```
+
+See the [HTTP API reference](../docs-site/content/http-api.mdx) for model discovery
+and task endpoints.
+
+For an Indra bundle with the optional math graphs, set
+`[media].onnx_math = true`. `[media].onnx_pdfium_library` selects the PDF
+decoder library. In `[[models]]`, put per-model options in
+`[models.settings]`.
 
 ## Serve multiple local models
 
@@ -376,7 +439,8 @@ known size. Use them without `--prompt` or `--stage-transport`.
 | `--prefix-cache` | `prefix_cache` | Prompt reuse: auto, on, off, record |
 | `--prefix-cache-codec` | `prefix_cache_codec` | Durable representation: native or experimental cachegen |
 | `--prefix-cache-budget` | `prefix_cache_budget` | Retention target: auto, unbounded, or IEC size; exact snapshots may exceed it |
-| `--prefix-cache-ram` | `prefix_cache_ram` | Native recurrent-checkpoint RAM budget, independent of disk; off/unset selects the bounded default. Serialized runtimes use an optional host-RAM tier requiring disk caching |
+| `--prefix-cache-ram` | `prefix_cache_ram` | L2 host-RAM tier for disk fills. Use off or a fixed IEC size. |
+| `--prefix-cache-checkpoint-ram` | `prefix_cache_checkpoint_ram` | L1 recurrent-checkpoint RAM. Use auto for 1 GiB or a positive IEC size. |
 | `--prefix-cache-max-entries` | `prefix_cache_max_entries` | Maximum retained prefix entries |
 | `--prefix-cache-min-tokens` | `prefix_cache_min_tokens` | Minimum prefix length to record or reuse |
 | `--prefix-cache-stride-tokens` | `prefix_cache_stride_tokens` | Shared-prefix checkpoint spacing in tokens |
@@ -403,7 +467,7 @@ known size. Use them without `--prompt` or `--stage-transport`.
 | `--batch-wait-sessions` | `batch_wait_sessions` | Which sessions a batch waits for: runtime (default) for every session the runtime holds, or direct for only the prompts in their chunked prefill and the requests generating tokens |
 | `--batch-prefill-chunk` | `batch_prefill_chunk` | How many prompt tokens one step takes: microbatch (default) for one microbatch, or adaptive for up to a whole batch while no other request is generating tokens and batch-prefill-shared-tokens while some are; single-stage servers with cooperative admission only |
 | `--batch-prefill-shared-tokens` | `batch_prefill_shared_tokens` | Tokens in an adaptive step shared with requests generating tokens, theirs included (default: one microbatch); requires batch-prefill-chunk adaptive and at most one batch, capped at 2048; single-stage servers with cooperative admission only |
-| `--batch-checkpoint-align` | `batch_checkpoint_align` | Where a prompt's shared-prefix checkpoint lands: stride (default), one cache stride before the prompt's tail, or microbatch, the microbatch boundary at or below that |
+| `--batch-checkpoint-align` | `batch_checkpoint_align` | Where a prompt's shared-prefix checkpoint lands: microbatch (default), the microbatch boundary at or below one cache stride before the prompt's tail, or stride, that point itself |
 | `--batch-decode-window-us` | `batch_decode_window_us` | How long generated tokens wait for the other active requests to join their batch, in microseconds |
 | `--batch-prefill-window-per-token-us` | `batch_prefill_window_per_token_us` | How long a prompt waits for others to join its prefill wave, per prompt token, in microseconds |
 | `--generation-signal-window` | `generation_signal_window` | Generation signal observation window in tokens |
@@ -471,6 +535,12 @@ known size. Use them without `--prompt` or `--stage-transport`.
 | `--jinja` | `jinja` | Use the Jinja template engine |
 | `--skip-chat-parsing` | `skip_chat_parsing` | Skip structured chat-output parsing |
 
+For Responses clients, `GET /v1/models` reports the selected chat template's
+observed effort choices in `thinking.efforts`. If the template has a binary
+control and advertises `["none", "high"]`, use `reasoning.effort: "none"`
+for Off and `reasoning.effort: "high"` for On in `POST /v1/responses`.
+Use the model's advertised values when it has additional effort levels.
+
 ### [speculative]
 
 | CLI flag | TOML key | Purpose |
@@ -516,6 +586,8 @@ known size. Use them without `--prompt` or `--stage-transport`.
 | `--image-max-tokens` | `image_max_tokens` | Maximum image token budget |
 | `--media-batch-max-tokens` | `media_batch_max_tokens` | Maximum media processing batch token count |
 | `--mmproj` | `mmproj` | See `skippy serve --help` for values and defaults. |
+| `--speech-device` | `speech_device` | ggml backend device for a Whisper speech model: `auto`, `cpu`, or a backend name such as `MTL0`. Defaults to `auto`. |
+| `--speech-lanes` | `speech_lanes` | Maximum concurrent transcriptions for a Whisper speech model. Defaults to 2. |
 
 ### [api]
 
@@ -579,13 +651,27 @@ known size. Use them without `--prompt` or `--stage-transport`.
 | `--telemetry-level` | `telemetry_level` | See `skippy serve --help` for values and defaults. |
 | `--startup-timeout-secs` | `startup_timeout_secs` | Defaults to 60 seconds. With model residency enabled, bounds every native load. In that mode, `0` acts as one second and values above 86,400 are rejected. |
 
-Two local telemetry sinks need no collector and are enabled by environment
+Two local debug telemetry sinks need no collector and are enabled by environment
 rather than settings. `SKIPPY_TELEMETRY_STDERR=1` writes Skippy's own event
 JSON to stderr. `SKIPPY_TELEMETRY_OTLP_FILE=/path/trace.otlp.jsonl` appends
 OTLP/JSON trace requests, one per line, in the OpenTelemetry file-exporter
 format that collectors and trace viewers ingest. Either raises an `off` level
 to `debug` but never lowers an explicit level, so pass
 `--telemetry-level debug` for scheduler-iteration spans under `serve`.
+
+For sharing reproducible workload traces without exposing prompt or completion
+text, set `SKIPPY_TELEMETRY_MOONCAKE_FILE=/path/trace.mooncake.jsonl`. Each
+completed generation appends one Mooncake JSONL object (`timestamp` in relative
+milliseconds, `input_length`, `output_length`, and `hash_ids` representing
+prefix-chained keyed BLAKE3 token blocks remapped to dense 0-based integers).
+Unlike the debug sinks above, this sink raises an `off` level only to `summary`,
+so it adds no per-token spans or resource polling. `SKIPPY_TELEMETRY_MOONCAKE_BLOCK_SIZE`
+overrides the token block size (defaults to `512`, matching Mooncake FAST'25
+and NVIDIA AIPerf; lower to `64` or `128` to capture sub-512 prefix sharing).
+`SKIPPY_TELEMETRY_MOONCAKE_INCLUDE_SESSION_ID=1` additionally emits the hashed
+`session_id` on requests carrying a trusted session header. Under concurrency,
+lines are written in completion order; sort by `timestamp` (for example with
+`jq -sc 'sort_by(.timestamp)[]'`) before fixed-schedule replay.
 
 A process exports one trace. The `skippy.process` root span is written at
 graceful shutdown (SIGINT or SIGTERM), and everything else nests under it:

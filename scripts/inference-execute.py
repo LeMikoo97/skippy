@@ -103,13 +103,20 @@ def execute(profile, key, mode):
     reset_memory()
     wait_until_ready(sum(file["size"] for file in inputs["files"]) + 16 * 1024**3)
     peer_context = PeerControl.from_environment(sha, key, profile) if mode == "split" else nullcontext()
-    with peer_context as peer:
+    with (
+        peer_context as peer,
+        tempfile.TemporaryDirectory(prefix="skippy-inference-kv-", dir=Path.cwd()) as cache_dir,
+    ):
         if peer is not None:
             peer.phase = "preparing"
         model = admit(key, inputs)
         coordinate = f'{inputs["repo"]}@{inputs["revision"]}'
         context = 4096 if profile == "pr" else 65536
-        args = ["target/debug/skippy", "--debug", "serve", "--startup-timeout-secs", "300"]
+        # A persistent runner's default L3 can warm the next job's uncached probe.
+        args = [
+            "target/debug/skippy", "--debug", "serve", "--startup-timeout-secs", "300",
+            "--kv-cache-disk-dir", cache_dir,
+        ]
         if not worker:
             args += ["--speculative-strategy", "disabled", "--generation-concurrency", "1"]
         if mode == "split":

@@ -1068,11 +1068,18 @@ challenge. The correction needs authentication between stages.
 | Serving budget | Decode at most 3% slower and prefill at most 10% slower than with receipts off | UX |
 
 The weight types with rounding profiles are f32, q8_0, q4_0, q5_0,
-iq4_nl, iq4_xs and the K-quants q2_K to q6_K on the CPU and CUDA, and f16
-and bf16 on the CPU. The backend families with profiles are the CPU and
-CUDA. Vulkan, Metal and ROCm have no profiles. A stage on a backend
-without profiles issues no receipts, and a receipt that names one is not
-audited.
+iq4_nl, iq4_xs and the K-quants q2_K to q6_K on the CPU and CUDA, the
+same except q2_K on ROCm, and f16 and bf16 on the CPU. The backend
+families with profiles are the CPU, CUDA and ROCm. Vulkan and Metal have
+no profiles. A stage on a backend without profiles issues no receipts,
+and a receipt that names one is not audited. On ROCm, the recorder asks `ggml-hip` for `GGML_PREC_F32` on matrix
+products so hipBLAS fallbacks (such as q6_K at batch > 256 on RDNA3/3.5)
+accumulate in f32 (`raw`) while MMVQ and MMQ stay unchanged, and for
+`GGML_PREC_F32` on flash attention so `ggml-hip` runs the tile kernel
+with `float2` VKQ accumulation and skips warp-uniform zero weights
+(preventing both RDNA3 `half2` WMMA attention drift on long contexts and
+WMMA's 1-ULP masked-V sensitivity across freed cells and concurrent
+lanes, while leaving non-receipt inference on WMMA).
 
 A stage names the backend its own matrix products run on, and issues no
 receipts when they can run on two. That is the case for a partial
@@ -1253,13 +1260,16 @@ This is the single list for all receipts documents.
    built. In Mesh, the receipts VRF key is a new key per request.
 6. **Splits with remote stages.** A split that a node coordinates with a
    stage on another node does not satisfy the `receipts` tier.
-7. **Backends and models.** Only CPU and CUDA stages are audited. Metal
+7. **Backends and models.** CPU, CUDA and ROCm stages are audited. Metal
    is not audited. On 2026-11-11, an honest Metal node with Q4_K_M
    weights failed 12 of 12 audits on a build that let it record, and
    Q8_0 weights passed with a margin of 1.19 times. See
    [the measurement](RECEIPTS_MEASUREMENTS.md#metal-2026-11-11). The CPU
    runtime for macOS uses the Accelerate BLAS, which has no profile, so
-   no stage on macOS issues receipts. ROCm has no profile. Vulkan is not audited either. On 2026-11-10, an honest
+   no stage on macOS issues receipts. ROCm was measured on an AMD Radeon
+   8060S (`gfx1151`, ROCm 10.0); other AMD GPU architectures and ROCm
+   releases share the same `ggml-hip` kernels and f32 hipBLAS fallback
+   path, though they have not been separately measured yet. Vulkan is not audited either. On 2026-11-10, an honest
    Vulkan node with Q4_K_M weights on an integrated GPU passed 2 of 16
    audits, because the integer-dot kernels round K-quant weights in a way
    that no profile models. Q8_0 weights passed there with 1% of margin.

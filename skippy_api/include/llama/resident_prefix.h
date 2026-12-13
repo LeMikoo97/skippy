@@ -29,6 +29,7 @@
 
 #include "checkpoint_pool.h"
 #include "ggml-backend.h"
+#include "kv_page.h"
 #include "llama-state.h"
 #include "llama/staged.h"
 #include "session_state.h"
@@ -257,12 +258,22 @@ public:
                                  std::span<std::byte> output) noexcept;
 
     [[nodiscard]] std::expected<std::size_t, StateFailure>
+    export_resident_kv_page_component_into(llama_context* ctx, std::int32_t cache_seq_id,
+                                           KvPageComponentRole role, const KvPageQuerySpec& query,
+                                           llama_kv_page_desc& out_desc,
+                                           std::span<std::byte> output) noexcept;
+
+    [[nodiscard]] std::expected<std::size_t, StateFailure>
     resident_recurrent_state_size(const llama_context* ctx,
                                   std::int32_t cache_seq_id) const noexcept;
 
     [[nodiscard]] std::expected<std::size_t, StateFailure>
     export_resident_recurrent_state_into(llama_context* ctx, std::int32_t cache_seq_id,
                                          std::span<std::byte> output) noexcept;
+
+    [[nodiscard]] std::expected<void, StateFailure>
+    copy_resident_recurrent_range(llama_context* ctx, std::int32_t cache_seq_id, std::size_t offset,
+                                  std::span<std::byte> output) noexcept;
     // NOLINTEND(skippy-no-raw-pointer)
 
 private:

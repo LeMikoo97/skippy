@@ -351,18 +351,24 @@ fn find_libraries(
     for name in &required {
         assert!(found.contains_key(*name), "CMake build under {} produced no {name} library", root.display());
     }
-    if mode != LinkMode::Standalone || whisper.is_none() {
-        let native_archives: Vec<&String> = found
-            .keys()
-            .filter(|name| matches!(name.as_str(), "llama" | "whisper") || name.starts_with("ggml"))
-            .collect();
-        assert!(
-            native_archives.is_empty(),
-            "a build under {} that must not carry llama.cpp or whisper.cpp produced {:?}",
-            root.display(),
-            native_archives
-        );
-    }
+    let disallowed: Vec<&String> = found
+        .keys()
+        .filter(|name| {
+            if mode != LinkMode::Standalone {
+                matches!(name.as_str(), "llama" | "whisper") || name.starts_with("ggml")
+            } else if whisper.is_none() {
+                name.as_str() == "whisper"
+            } else {
+                false
+            }
+        })
+        .collect();
+    assert!(
+        disallowed.is_empty(),
+        "a build under {} that must not carry llama.cpp or whisper.cpp produced {:?}",
+        root.display(),
+        disallowed
+    );
     found
 }
 

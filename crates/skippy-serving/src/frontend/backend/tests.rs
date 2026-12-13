@@ -22,6 +22,16 @@ use skippy_inference_api::generation::GenerationResponse;
 use skippy_inference_api::set_chat_skippy_hooks_enabled;
 use tokio::runtime::Runtime;
 
+#[tokio::test]
+async fn model_listing_reports_the_generation_budget() {
+    let backend = hooks_test_backend(None);
+    let models = backend.models().await.unwrap();
+    assert_eq!(
+        models[0].context_window_tokens.map(|limit| limit.get()),
+        Some(128)
+    );
+}
+
 /// A disabled telemetry sink for `StreamEventSender` construction in tests.
 ///
 /// `TelemetryLevel::Off` makes `emit` a no-op, so these tests exercise the
@@ -195,7 +205,11 @@ fn terminal_frames_are_delivered_after_the_request_is_cancelled() {
     );
 
     sender
-        .send_terminal(Ok(GenerationStreamEvent::Done(FinishReason::Stop, None)))
+        .send_terminal(Ok(GenerationStreamEvent::Done(
+            FinishReason::Stop,
+            None,
+            None,
+        )))
         .expect("terminal frames must still reach a live, cancelled-but-draining receiver");
 
     let received = rx
@@ -203,7 +217,7 @@ fn terminal_frames_are_delivered_after_the_request_is_cancelled() {
         .expect("the terminal frame must be enqueued, not silently swallowed");
     assert!(matches!(
         received,
-        Ok(GenerationStreamEvent::Done(FinishReason::Stop, None))
+        Ok(GenerationStreamEvent::Done(FinishReason::Stop, None, None))
     ));
 
     let send_result = sender.send(
@@ -286,7 +300,11 @@ fn terminal_frames_are_dropped_once_the_receiver_is_proven_unreachable() {
     );
 
     let started = Instant::now();
-    let terminal = sender.send_terminal(Ok(GenerationStreamEvent::Done(FinishReason::Stop, None)));
+    let terminal = sender.send_terminal(Ok(GenerationStreamEvent::Done(
+        FinishReason::Stop,
+        None,
+        None,
+    )));
     let elapsed = started.elapsed();
 
     assert!(
@@ -372,12 +390,14 @@ pub(super) fn hooks_test_backend(
         linear_proposal_ingress: None,
         kv: None,
         iteration_scheduler,
+        decision_calibration: None,
     }
 }
 
 /// Construct a stage-zero embedded topology for non-chat admission tests.
 fn embedded_non_chat_test_mode(config: skippy_protocol::StageConfig) -> InferenceBackendMode {
     InferenceBackendMode::EmbeddedStageZero {
+        stage_coordinator: None,
         config,
         prefill_chunk_policy: PrefillChunkPolicy::Fixed { chunk_size: 64 },
         activation_width: 0,

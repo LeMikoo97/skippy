@@ -150,6 +150,7 @@ struct SystemOneReadResult;
 enum class BorrowedWorkloadStatus : std::uint8_t;
 struct BorrowedWorkloadInfoResult;
 struct BorrowedEmbedResult;
+struct BorrowedEmbedBatchCapacityResult;
 struct BorrowedRerankResult;
 struct BorrowedEncodeResult;
 struct StagePlannerTensorInput;
@@ -945,6 +946,14 @@ borrowed_model_workload_info(const BorrowedLlamaModel* model,
                                                          std::int32_t seq_id,
                                                          rust::Slice<const std::int32_t> tokens,
                                                          std::size_t dimensions) noexcept;
+[[nodiscard]] BorrowedEmbedBatchCapacityResult
+borrowed_session_embed_batch_capacity(const BorrowedLlamaModel* model,
+                                      const BorrowedLlamaContext* ctx,
+                                      std::uint32_t lane_count) noexcept;
+[[nodiscard]] BorrowedEmbedResult borrowed_session_embed_batch(
+    const BorrowedLlamaModel* model, BorrowedLlamaContext* ctx, std::int32_t seq_id,
+    std::uint32_t lane_count, rust::Slice<const std::int32_t> tokens,
+    rust::Slice<const std::size_t> token_counts, std::size_t dimensions) noexcept;
 [[nodiscard]] BorrowedRerankResult borrowed_session_rerank(const BorrowedLlamaModel* model,
                                                            BorrowedLlamaContext* ctx,
                                                            std::int32_t seq_id, rust::Str query,
@@ -1070,18 +1079,31 @@ public:
     export_resident_kv_page_into(BorrowedLlamaContext* ctx, std::int32_t cache_seq_id,
                                  BorrowedKvPageQuery query,
                                  rust::Slice<std::uint8_t> output) noexcept;
+    [[nodiscard]] BorrowedKvPageExportResult
+    export_resident_kv_page_component_into(BorrowedLlamaContext* ctx, std::int32_t cache_seq_id,
+                                           BorrowedKvPageQuery query, std::uint32_t role,
+                                           rust::Slice<std::uint8_t> output) noexcept;
     [[nodiscard]] BorrowedStateBytesResult
     resident_recurrent_state_size(const BorrowedLlamaContext* ctx,
                                   std::int32_t cache_seq_id) const noexcept;
     [[nodiscard]] BorrowedStateBytesResult
     export_resident_recurrent_state_into(BorrowedLlamaContext* ctx, std::int32_t cache_seq_id,
                                          rust::Slice<std::uint8_t> output) noexcept;
+    [[nodiscard]] BorrowedStateOpResult
+    copy_resident_recurrent_range(BorrowedLlamaContext* ctx, std::int32_t cache_seq_id,
+                                  std::size_t offset, rust::Slice<std::uint8_t> output) noexcept;
 
 private:
 #if !defined(SKIPPY_SYS_CORE_ONLY)
     skippy::llama::ResidentPrefixCache cache_;
     std::vector<Token> token_scratch_;
 #endif
+};
+
+/// ABI-compatible KV page chunk view matching `llama_kv_page_chunk`.
+struct BorrowedKvPageChunk {
+    const void* data;
+    std::size_t bytes;
 };
 
 /// ABI-compatible CacheGen record view matching `llama_cachegen_record_v1`.
@@ -1246,6 +1268,10 @@ borrowed_context_export_kv_page_into(BorrowedLlamaContext* ctx, std::int32_t seq
 borrowed_context_import_kv_page(BorrowedLlamaContext* ctx, BorrowedKvImportTarget target,
                                 const BorrowedKvPageDesc& desc,
                                 rust::Slice<const std::uint8_t> payload) noexcept;
+[[nodiscard]] BorrowedStateOpResult
+borrowed_context_import_kv_page_chunks(BorrowedLlamaContext* ctx, BorrowedKvImportTarget target,
+                                       const BorrowedKvPageDesc& desc,
+                                       rust::Slice<const BorrowedKvPageChunk> chunks) noexcept;
 [[nodiscard]] BorrowedStateOpResult borrowed_context_import_cachegen_kv_page(
     BorrowedLlamaContext* ctx, BorrowedKvImportTarget target, const BorrowedKvPageDesc& desc,
     rust::Slice<const BorrowedCacheGenRecordV1> records) noexcept;

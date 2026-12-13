@@ -17,9 +17,17 @@ from lib.ci_smoke import artifact_smoke, smoke
 from lib.ci_vulkan import toolchain as vulkan_toolchain
 
 
+def onnxruntime_cache_overrides():
+    runner_temp = os.environ.get("RUNNER_TEMP")
+    if not runner_temp:
+        return {}
+    return {"ORT_CACHE_DIR": str(Path(runner_temp) / "ort-cache")}
+
+
 def build_host(host):
     require_host(host)
-    command(["just", "skippy-cli-release-build"], timeout=7200)
+    command(["just", "skippy-cli-release-build"], timeout=7200,
+            overrides=onnxruntime_cache_overrides())
     with tempfile.TemporaryDirectory() as tmp:
         stage = Path(tmp)
         executable = artifacts.binary(stage, host["os"])

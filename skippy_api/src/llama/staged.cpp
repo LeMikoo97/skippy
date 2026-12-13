@@ -652,7 +652,7 @@ build_staged_context_params(const llama_model* model, const StagedOpenConfig& co
     params.n_threads_batch = config.n_threads_batch > 0 ? config.n_threads_batch : params.n_threads;
     params.n_seq_max = geometry.lane_count;
     params.n_rs_seq = config.recurrent_rollback_tokens;
-    params.kv_unified = geometry.lane_count > 1U;
+    params.kv_unified = true;
     apply_context_hardware_params(config, params);
     if (caps.classifier) {
         params.pooling_type = LLAMA_POOLING_TYPE_RANK;
@@ -660,6 +660,19 @@ build_staged_context_params(const llama_model* model, const StagedOpenConfig& co
     const bool activation_export_stage = has_stage_plan(config) && !is_terminal_stage(config);
     params.embeddings = caps.pooled_embeddings || activation_export_stage;
     if (caps.pooled_embeddings) {
+        if (!params.kv_unified) {
+            return fail_invalid("a pooled workload requires a unified KV cache");
+        }
+        // A pooled stage decodes every embedding input of a packed batch under its
+        // own sequence id inside a lane's block of the unified attention pool.
+        constexpr std::uint32_t kMaxSequences = 256U;
+        const std::uint32_t pack_width =
+            std::max(1U, kMaxSequences / std::max(geometry.lane_count, 1U));
+        params.n_seq_max = std::max(params.n_seq_max, geometry.lane_count * pack_width);
+        // OpenAI documents 8192 tokens per embedding input; reserve batch room up to ctx_size.
+        constexpr std::uint32_t kEmbeddingInputTokens = 8192U;
+        params.n_batch =
+            std::max(params.n_batch, std::min(geometry.per_lane_ctx, kEmbeddingInputTokens));
         params.n_ubatch = params.n_batch;
     }
     if (llama_model_is_recurrent(model) || llama_model_is_hybrid(model)) {
@@ -1207,7 +1220,7 @@ StagedModel::attach_mtp_draft_model(const std::string& path, const StagedOpenCon
     cparams.n_threads_batch =
         config.n_threads_batch > 0 ? config.n_threads_batch : cparams.n_threads;
     cparams.n_seq_max = lane_count_;
-    cparams.kv_unified = lane_count_ > 1U;
+    cparams.kv_unified = true;
     apply_context_hardware_params(config, cparams);
     if (llama_model_is_recurrent(draft_model.get()) || llama_model_is_hybrid(draft_model.get())) {
         cparams.kv_unified = true;

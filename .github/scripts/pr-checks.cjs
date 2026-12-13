@@ -3,7 +3,9 @@ const expectedWorkflows = require('./pr-trigger-paths.cjs');
 const forkRuns = require('./pr-fork-runs.cjs');
 const validateAcceptance = require('./pr-acceptance.cjs');
 const requireInferenceJobs = require('./pr-inference-checks.cjs');
+const { MAX_ATTEMPTS } = require('./inference-outcomes.cjs');
 const workflowPath = run => run.path?.split('@')[0];
+const producerKey = run => `${run.workflow_id}:${run.event}`;
 const automaticPR = run => ['pull_request', 'pull_request_target'].includes(run.event);
 const accepted = new Set(['success', 'skipped', 'neutral']);
 const controllerName = 'Evaluate aggregate PR checks';
@@ -53,14 +55,25 @@ module.exports = async function aggregate({ github, context, core, depot = false
         });
         runs.push(...forks.filter(run => forkRuns.source(run) === source));
       }
+      const statuses = await github.paginate(github.rest.repos.listCommitStatusesForRef,
+        { ...repo, ref: source, per_page: 100 });
+      const inferenceStatus = statuses.find(check => check.context === 'Inference qualification');
+      const trustedInferenceStatus = inferenceStatus?.creator?.login === 'github-actions[bot]' ? inferenceStatus : null;
       const latest = new Map();
+      const producersBySuite = new Map();
+      let inferenceStatusProducer;
       for (const run of runs) {
         if ((forkRuns.source(run) || run.head_sha) !== source || (!automaticPR(run) && !forkRuns.source(run)) ||
             workflowPath(run) === '.github/workflows/pr-checks.yml' ||
             (run.pull_requests?.length && !run.pull_requests.some(p => p.number === pr.number))) continue;
-        const key = `${run.workflow_id}:${run.event}`;
+        if (run.check_suite_id != null) producersBySuite.set(run.check_suite_id, run);
+        if (workflowPath(run) === '.github/workflows/inference.yml' && run.html_url &&
+            trustedInferenceStatus?.target_url === run.html_url) inferenceStatusProducer = run;
+        const key = producerKey(run);
         if (!latest.has(key) || latest.get(key).id < run.id) latest.set(key, run);
       }
+      const superseded = run => latest.get(producerKey(run)).id !== run.id;
+      let pendingInferenceRun;
       let pending = false, awaitingApproval = false;
       for (const run of latest.values()) {
         const path = workflowPath(run);
@@ -68,7 +81,14 @@ module.exports = async function aggregate({ github, context, core, depot = false
         const requiredInference = path === '.github/workflows/inference.yml' && expected.get(path) === run.event;
         if (expected.get(path) === run.event) expected.delete(path);
         if (requiredFork) forkRun = run;
-        if (run.status !== 'completed') pending = true;
+        const awaitingRetry = requiredInference && run.conclusion === 'failure' &&
+          run.run_attempt < MAX_ATTEMPTS && inferenceStatusProducer === run &&
+          trustedInferenceStatus.state === 'pending' &&
+          Date.parse(trustedInferenceStatus.created_at) >= Date.parse(run.run_started_at);
+        if (run.status !== 'completed' || awaitingRetry) {
+          pending = true;
+          if (requiredInference) pendingInferenceRun = run;
+        }
         // GitHub completes a fork run it is holding for maintainer approval; nothing has run or failed yet.
         else if (!sameRepositoryPR && run.event === 'pull_request' && run.conclusion === 'action_required') awaitingApproval = true;
         else if (!accepted.has(run.conclusion)) throw new Error(`${run.name}: ${run.conclusion || 'incomplete'}`);
@@ -80,6 +100,12 @@ module.exports = async function aggregate({ github, context, core, depot = false
         { ...repo, ref: source, filter: 'latest', per_page: 100 });
       const latestChecks = new Map();
       for (const check of checks) {
+        // GitHub can retain a cancelled check whose job is absent from the replacement run.
+        // Use the producer's run identity before grouping surviving checks by name.
+        if (check.app?.slug === 'github-actions') {
+          const producer = producersBySuite.get(check.check_suite?.id);
+          if (producer && (superseded(producer) || producer === pendingInferenceRun)) continue;
+        }
         const key = `${check.app?.id || check.app?.slug || ''}:${check.name}`;
         if (!latestChecks.has(key) || latestChecks.get(key).id < check.id) latestChecks.set(key, check);
       }
@@ -88,12 +114,12 @@ module.exports = async function aggregate({ github, context, core, depot = false
         if (check.status !== 'completed') pending = true;
         else if (!accepted.has(check.conclusion)) throw new Error(`${check.name}: ${check.conclusion || 'incomplete'}`);
       }
-      const statuses = await github.paginate(github.rest.repos.listCommitStatusesForRef,
-        { ...repo, ref: source, per_page: 100 });
       const seen = new Set(['PR checks']);
       for (const check of statuses) {
         if (seen.has(check.context)) continue;
         seen.add(check.context); // API returns newest status first for each context.
+        if (check === trustedInferenceStatus && inferenceStatusProducer &&
+            (superseded(inferenceStatusProducer) || inferenceStatusProducer === pendingInferenceRun)) continue;
         if (check.state === 'pending') pending = true;
         else if (check.state !== 'success') throw new Error(`${check.context}: ${check.state}`);
       }

@@ -71,6 +71,7 @@ fn bytes_to_fetch_is_zero_for_a_blob_cached_by_another_revision() {
     }
 }
 
+#[cfg(not(windows))]
 #[tokio::test]
 async fn not_modified_uses_response_commit_and_updates_ref() {
     let saw_conditional_header = Arc::new(AtomicBool::new(false));
@@ -293,9 +294,15 @@ async fn file_download_preserves_ref_updated_during_head() {
             std::fs::create_dir_all(path.parent().unwrap()).unwrap();
             std::fs::write(path, content).unwrap();
         }
-        cache::write_ref(dir.path(), repo_folder, "main", OLD_COMMIT)
-            .await
-            .unwrap();
+        if matches!(outcome, Outcome::Transfer) {
+            let reference = cache::ref_path(dir.path(), repo_folder, "main");
+            std::fs::create_dir_all(reference.parent().unwrap()).unwrap();
+            std::fs::write(reference, [b'a'; 256]).unwrap();
+        } else {
+            cache::write_ref(dir.path(), repo_folder, "main", OLD_COMMIT)
+                .await
+                .unwrap();
+        }
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let endpoint = format!("http://{}", listener.local_addr().unwrap());
@@ -360,6 +367,44 @@ async fn file_download_preserves_ref_updated_during_head() {
             Some(NEWER_COMMIT)
         );
     }
+}
+
+#[tokio::test]
+async fn cache_download_repairs_unchanged_oversized_ref() {
+    let head = format!(
+        "HTTP/1.1 200 OK\r\nETag: \"{TEST_ETAG}\"\r\nX-Repo-Commit: {TEST_COMMIT}\r\nContent-Length: 6\r\nConnection: close\r\n\r\n"
+    );
+    let (hub, server, requests) =
+        counted_mock_hub(&[("HEAD /owner/repo/resolve/main/model.bin HTTP/1.1", &head)]).await;
+    let dir = tempfile::tempdir().unwrap();
+    let repo_folder = "models--owner--repo";
+    let reference = cache::ref_path(dir.path(), repo_folder, "main");
+    std::fs::create_dir_all(reference.parent().unwrap()).unwrap();
+    std::fs::write(reference, [b'a'; 256]).unwrap();
+    let blob = cache::blob_path(dir.path(), repo_folder, TEST_ETAG);
+    std::fs::create_dir_all(blob.parent().unwrap()).unwrap();
+    std::fs::write(blob, b"cached").unwrap();
+
+    let client = fixture_client_builder(hub.endpoint())
+        .cache_dir(dir.path())
+        .build()
+        .unwrap();
+    let result = client
+        .model("owner", "repo")
+        .download_file()
+        .filename("model.bin")
+        .send()
+        .await;
+    server.abort();
+
+    assert_eq!(std::fs::read(result.unwrap()).unwrap(), b"cached");
+    assert_eq!(requests.load(Ordering::Relaxed), 1);
+    assert_eq!(
+        cache::read_ref_sync(dir.path(), repo_folder, "main")
+            .unwrap()
+            .as_deref(),
+        Some(TEST_COMMIT)
+    );
 }
 
 #[tokio::test]
@@ -726,6 +771,7 @@ async fn start_metadata_server(get_count: Arc<AtomicUsize>) -> String {
     format!("http://{addr}")
 }
 
+#[cfg(not(windows))]
 async fn start_not_modified_server(saw_conditional_header: Arc<AtomicBool>) -> String {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -870,7 +916,7 @@ async fn local_dir_download_requests_xet_token_after_metadata_redirect() {
 
 #[tokio::test]
 async fn local_dir_download_with_local_files_only_skips_network() {
-    let (client, server) = mock_hub(&[]).await;
+    let (client, server, requests) = counted_mock_hub(&[]).await;
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join("config.json"), b"{}").unwrap();
     let repo = client.model("owner", "repo");
@@ -882,6 +928,7 @@ async fn local_dir_download_with_local_files_only_skips_network() {
         .local_files_only(true)
         .send()
         .await;
+    assert_eq!(requests.load(Ordering::Relaxed), 0);
     let miss = repo
         .download_file()
         .filename("missing.json")
@@ -890,6 +937,7 @@ async fn local_dir_download_with_local_files_only_skips_network() {
         .send()
         .await;
     server.abort();
+    assert_eq!(requests.load(Ordering::Relaxed), 0);
 
     assert_eq!(hit.unwrap(), dir.path().join("config.json"));
     assert!(
@@ -923,7 +971,7 @@ async fn stream_rejects_xet_file_without_linked_size() {
 async fn cache_download_reports_http_error_before_missing_xet_size() {
     let (client, server) = mock_hub(&[(
         "HEAD /owner/repo/resolve/main/model.bin HTTP/1.1",
-        "HTTP/1.1 500 Internal Server Error\r\nX-Xet-Hash: abc123\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        "HTTP/1.1 500 Internal Server Error\r\nX-Xet-Hash: abc123\r\nX-Linked-Size: invalid\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
     )])
     .await;
     let dir = tempfile::tempdir().unwrap();

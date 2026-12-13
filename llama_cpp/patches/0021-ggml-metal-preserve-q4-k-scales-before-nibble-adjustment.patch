@@ -1,0 +1,345 @@
+From bb323ae8020fdb096c98e71be657943ff94153b6 Mon Sep 17 00:00:00 2001
+From: Skippy CI <ci@skippy.local>
+Date: Wed, 25 Nov 2026 15:50:00 +0000
+Subject: [PATCH] ggml-metal: preserve Q4_K scales before nibble adjustment
+
+Half division by 16 rounds or underflows scales before float assignment.
+Promote the division and cover exact one-term projections across dispatch widths.
+---
+ ggml/src/ggml-metal/kernels/dequantize.h |   3 +-
+ tests/CMakeLists.txt                     |   1 +
+ tests/test-skippy-q4-scale-metal.cpp     | 296 +++++++++++++++++++++++
+ 3 files changed, 299 insertions(+), 1 deletion(-)
+ create mode 100644 tests/test-skippy-q4-scale-metal.cpp
+
+diff --git a/ggml/src/ggml-metal/kernels/dequantize.h b/ggml/src/ggml-metal/kernels/dequantize.h
+index d99a48666..cc774b87b 100644
+--- a/ggml/src/ggml-metal/kernels/dequantize.h
++++ b/ggml/src/ggml-metal/kernels/dequantize.h
+@@ -478,7 +478,8 @@ void dequantize_q4_K(device const block_q4_K * xb, short il, thread type4x4 & re
+     q = q + (il/4) * 32 + 16 * (il&1);
+     il = il & 3;
+     const uchar2 sc = get_scale_min_k4_just2(is, il/2, xb->scales);
+-    const float d   = il < 2 ? xb->d : xb->d / 16.h;
++    // Promote before dividing: a half intermediate rounds or loses small scales.
++    const float d   = il < 2 ? xb->d : xb->d / 16.f;
+     const float min = xb->dmin;
+     const float dl = d * sc[0];
+     const float ml = min * sc[1];
+diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
+index b2fb29f8d..81448b169 100644
+--- a/tests/CMakeLists.txt
++++ b/tests/CMakeLists.txt
+@@ -365,6 +365,7 @@ endif()
+ if (GGML_METAL)
+     llama_build_and_test(test-skippy-cachegen-metal.cpp)
+     llama_build_and_test(test-skippy-tracing-metal.cpp)
++    llama_build_and_test(test-skippy-q4-scale-metal.cpp)
+ endif()
+ # debug tool for chat template differential analysis (not registered as a test, run it manually)
+ llama_build(test-chat-analysis.cpp)
+diff --git a/tests/test-skippy-q4-scale-metal.cpp b/tests/test-skippy-q4-scale-metal.cpp
+new file mode 100644
+index 000000000..8e44996f4
+--- /dev/null
++++ b/tests/test-skippy-q4-scale-metal.cpp
+@@ -0,0 +1,296 @@
++// Exact one-term Q4_K Metal projection and lookup regressions; no model weights or tolerance.
++#include "ggml.h"
++#include "ggml-alloc.h"
++#include "ggml-backend.h"
++#include "ggml-metal.h"
++
++#include <array>
++#include <cstdint>
++#include <cstring>
++#include <iostream>
++#include <memory>
++#include <stdexcept>
++#include <vector>
++
++namespace {
++
++constexpr int64_t kNe00        = 2560;
++constexpr size_t  kRowBytes    = 10 * 144;
++constexpr size_t  kTestRows    = 8;
++constexpr size_t  kActiveCol   = 32;
++
++// Half subnormals may be flushed by Metal arithmetic; exercise the
++// smallest normal range without depending on device denormal mode.
++constexpr std::array<ggml_fp16_t, kTestRows> kScales = {
++    0x0401, 0x040f, 0x0801, 0x1fff, 0x2401, 0x37ff, 0x3c00, 0x4000,
++};
++
++struct BackendDeleter {
++    void operator()(ggml_backend_t p) const noexcept {
++        ggml_backend_free(p);
++    }
++};
++
++struct ContextDeleter {
++    void operator()(ggml_context * p) const noexcept {
++        ggml_free(p);
++    }
++};
++
++struct BufferDeleter {
++    void operator()(ggml_backend_buffer_t p) const noexcept {
++        ggml_backend_buffer_free(p);
++    }
++};
++
++using BackendPtr = std::unique_ptr<ggml_backend, BackendDeleter>;
++using ContextPtr = std::unique_ptr<ggml_context, ContextDeleter>;
++using BufferPtr  = std::unique_ptr<ggml_backend_buffer, BufferDeleter>;
++
++std::array<float, kTestRows> pack_q4_k_rows(
++        unsigned char * base,
++        bool reverse) {
++    std::array<float, kTestRows> expected = {};
++    for (size_t row = 0; row < kTestRows; ++row) {
++        const ggml_fp16_t scale = kScales[reverse ? (kTestRows - 1 - row) : row];
++        unsigned char * p = base + row * kRowBytes;
++        std::memcpy(p, &scale, 2);
++        p[4 + 1] = 1;
++        p[16]    = 0x10;
++        expected[row] = ggml_fp16_to_fp32(scale);
++    }
++    return expected;
++}
++
++bool check_mul_mat(
++        ggml_backend_t backend,
++        int64_t ne01,
++        int64_t width,
++        ggml_prec prec = GGML_PREC_UNDEFINED,
++        bool unaligned_batch_stride = false) {
++    ContextPtr ctx(ggml_init({ 16 * ggml_tensor_overhead() + ggml_graph_overhead_custom(16, false), nullptr, true }));
++    if (!ctx) {
++        throw std::runtime_error("context");
++    }
++    auto * w = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_Q4_K, kNe00, ne01);
++    ggml_tensor * x_storage = nullptr;
++    ggml_tensor * x = nullptr;
++    if (unaligned_batch_stride) {
++        // An unaligned nb[2] disqualifies use_mma while keeping i12 == 0 row
++        // pointers 16-byte aligned, deterministically dispatching mul_mv_ext.
++        x_storage = ggml_new_tensor_1d(ctx.get(), GGML_TYPE_F32, kNe00 * width + 1);
++        x = ggml_view_3d(
++            ctx.get(),
++            x_storage,
++            kNe00,
++            width,
++            1,
++            static_cast<size_t>(kNe00) * sizeof(float),
++            static_cast<size_t>(kNe00 * width + 1) * sizeof(float),
++            0);
++    } else {
++        x = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_F32, kNe00, width);
++        x_storage = x;
++    }
++    auto * y = ggml_mul_mat(ctx.get(), w, x);
++    if (prec != GGML_PREC_UNDEFINED) {
++        ggml_prec_set_src(y, prec, 1);
++    }
++    auto * graph = ggml_new_graph_custom(ctx.get(), 16, false);
++    ggml_build_forward_expand(graph, y);
++    BufferPtr buffer(ggml_backend_alloc_ctx_tensors(ctx.get(), backend));
++    if (!buffer) {
++        throw std::runtime_error("buffer");
++    }
++
++    std::vector<unsigned char> packed(static_cast<size_t>(ne01) * kRowBytes, 0);
++    const auto expected = pack_q4_k_rows(packed.data(), false);
++    const size_t input_elems = static_cast<size_t>(kNe00 * width) + (unaligned_batch_stride ? 1u : 0u);
++    std::vector<float> input(input_elems, 0.0f);
++    std::vector<float> actual(static_cast<size_t>(ne01 * width), 0.0f);
++    for (int64_t lane = 0; lane < width; ++lane) {
++        input[static_cast<size_t>(lane * kNe00) + kActiveCol] = 1.0f;
++    }
++
++    ggml_backend_tensor_set(w, packed.data(), 0, packed.size());
++    ggml_backend_tensor_set(x_storage, input.data(), 0, input.size() * sizeof(float));
++    if (ggml_backend_graph_compute(backend, graph) != GGML_STATUS_SUCCESS) {
++        throw std::runtime_error("mul_mat compute");
++    }
++    ggml_backend_synchronize(backend);
++    ggml_backend_tensor_get(y, actual.data(), 0, actual.size() * sizeof(float));
++
++    const float zero = 0.0f;
++    size_t mismatches = 0;
++    for (int64_t lane = 0; lane < width; ++lane) {
++        const size_t base = static_cast<size_t>(lane * ne01);
++        for (size_t row = 0; row < kTestRows; ++row) {
++            if (std::memcmp(&expected[row], &actual[base + row], sizeof(float)) != 0) {
++                ++mismatches;
++            }
++        }
++        for (int64_t row = static_cast<int64_t>(kTestRows); row < ne01; ++row) {
++            if (std::memcmp(&zero, &actual[base + static_cast<size_t>(row)], sizeof(float)) != 0) {
++                ++mismatches;
++            }
++        }
++    }
++
++    std::cout << "mul_mat ne01=" << ne01 << " width=" << width;
++    if (prec == GGML_PREC_F32) {
++        std::cout << " prec=f32";
++    }
++    if (unaligned_batch_stride) {
++        std::cout << " ext=1";
++    }
++    std::cout << " mismatches=" << mismatches << '\n';
++    return mismatches == 0;
++}
++
++bool check_mul_mat_id(
++        ggml_backend_t backend,
++        int64_t ne01,
++        int64_t width,
++        ggml_prec prec = GGML_PREC_UNDEFINED) {
++    constexpr int64_t kExperts = 2;
++    ContextPtr ctx(ggml_init({ 16 * ggml_tensor_overhead() + ggml_graph_overhead_custom(16, false), nullptr, true }));
++    if (!ctx) {
++        throw std::runtime_error("context");
++    }
++    auto * as  = ggml_new_tensor_3d(ctx.get(), GGML_TYPE_Q4_K, kNe00, ne01, kExperts);
++    auto * b   = ggml_new_tensor_3d(ctx.get(), GGML_TYPE_F32, kNe00, 1, width);
++    auto * ids = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_I32, 1, width);
++    auto * y   = ggml_mul_mat_id(ctx.get(), as, b, ids);
++    if (prec != GGML_PREC_UNDEFINED) {
++        ggml_prec_set_src(y, prec, 1);
++    }
++    auto * graph = ggml_new_graph_custom(ctx.get(), 16, false);
++    ggml_build_forward_expand(graph, y);
++    BufferPtr buffer(ggml_backend_alloc_ctx_tensors(ctx.get(), backend));
++    if (!buffer) {
++        throw std::runtime_error("buffer");
++    }
++
++    const size_t expert_bytes = static_cast<size_t>(ne01) * kRowBytes;
++    std::vector<unsigned char> packed(static_cast<size_t>(kExperts) * expert_bytes, 0);
++    const std::array<std::array<float, kTestRows>, kExperts> expected = {
++        pack_q4_k_rows(packed.data(), false),
++        pack_q4_k_rows(packed.data() + expert_bytes, true),
++    };
++    std::vector<float> input(static_cast<size_t>(kNe00 * width), 0.0f);
++    std::vector<int32_t> expert_ids(static_cast<size_t>(width), 0);
++    std::vector<float> actual(static_cast<size_t>(ne01 * width), 0.0f);
++    for (int64_t tok = 0; tok < width; ++tok) {
++        input[static_cast<size_t>(tok * kNe00) + kActiveCol] = 1.0f;
++        expert_ids[static_cast<size_t>(tok)] = static_cast<int32_t>(tok & 1);
++    }
++
++    ggml_backend_tensor_set(as, packed.data(), 0, packed.size());
++    ggml_backend_tensor_set(b, input.data(), 0, input.size() * sizeof(float));
++    ggml_backend_tensor_set(ids, expert_ids.data(), 0, expert_ids.size() * sizeof(int32_t));
++    if (ggml_backend_graph_compute(backend, graph) != GGML_STATUS_SUCCESS) {
++        throw std::runtime_error("mul_mat_id compute");
++    }
++    ggml_backend_synchronize(backend);
++    ggml_backend_tensor_get(y, actual.data(), 0, actual.size() * sizeof(float));
++
++    const float zero = 0.0f;
++    size_t mismatches = 0;
++    for (int64_t tok = 0; tok < width; ++tok) {
++        const size_t expert = static_cast<size_t>(expert_ids[static_cast<size_t>(tok)]);
++        const size_t base   = static_cast<size_t>(tok * ne01);
++        for (size_t row = 0; row < kTestRows; ++row) {
++            if (std::memcmp(&expected[expert][row], &actual[base + row], sizeof(float)) != 0) {
++                ++mismatches;
++            }
++        }
++        for (int64_t row = static_cast<int64_t>(kTestRows); row < ne01; ++row) {
++            if (std::memcmp(&zero, &actual[base + static_cast<size_t>(row)], sizeof(float)) != 0) {
++                ++mismatches;
++            }
++        }
++    }
++
++    std::cout << "mul_mat_id ne01=" << ne01 << " width=" << width;
++    if (prec == GGML_PREC_F32) {
++        std::cout << " prec=f32";
++    }
++    std::cout << " mismatches=" << mismatches << '\n';
++    return mismatches == 0;
++}
++
++bool check_get_rows(ggml_backend_t backend) {
++    ContextPtr ctx(ggml_init({ 16 * ggml_tensor_overhead() + ggml_graph_overhead_custom(16, false), nullptr, true }));
++    if (!ctx) {
++        throw std::runtime_error("context");
++    }
++    auto * w   = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_Q4_K, kNe00, static_cast<int64_t>(kTestRows));
++    auto * ids = ggml_new_tensor_1d(ctx.get(), GGML_TYPE_I32, static_cast<int64_t>(kTestRows));
++    auto * y   = ggml_get_rows(ctx.get(), w, ids);
++    auto * graph = ggml_new_graph_custom(ctx.get(), 16, false);
++    ggml_build_forward_expand(graph, y);
++    BufferPtr buffer(ggml_backend_alloc_ctx_tensors(ctx.get(), backend));
++    if (!buffer) {
++        throw std::runtime_error("buffer");
++    }
++
++    std::vector<unsigned char> packed(kTestRows * kRowBytes, 0);
++    const auto expected = pack_q4_k_rows(packed.data(), false);
++    std::array<int32_t, kTestRows> row_ids = { 0, 1, 2, 3, 4, 5, 6, 7 };
++    std::vector<float> actual(kTestRows * static_cast<size_t>(kNe00), 0.0f);
++
++    ggml_backend_tensor_set(w, packed.data(), 0, packed.size());
++    ggml_backend_tensor_set(ids, row_ids.data(), 0, row_ids.size() * sizeof(int32_t));
++    if (ggml_backend_graph_compute(backend, graph) != GGML_STATUS_SUCCESS) {
++        throw std::runtime_error("get_rows compute");
++    }
++    ggml_backend_synchronize(backend);
++    ggml_backend_tensor_get(y, actual.data(), 0, actual.size() * sizeof(float));
++
++    const float zero = 0.0f;
++    size_t mismatches = 0;
++    for (size_t row = 0; row < kTestRows; ++row) {
++        const size_t base = row * static_cast<size_t>(kNe00);
++        for (size_t col = 0; col < static_cast<size_t>(kNe00); ++col) {
++            const float & want = (col == kActiveCol) ? expected[row] : zero;
++            if (std::memcmp(&want, &actual[base + col], sizeof(float)) != 0) {
++                ++mismatches;
++            }
++        }
++    }
++
++    std::cout << "get_rows rows=" << kTestRows << " mismatches=" << mismatches << '\n';
++    return mismatches == 0;
++}
++
++} // namespace
++
++int main() {
++    try {
++        BackendPtr backend(ggml_backend_metal_init());
++        if (!backend || !ggml_backend_is_metal(backend.get())) {
++            std::cerr << "no Metal device; skipping\n";
++            return 0;
++        }
++        bool pass = true;
++        for (int64_t ne01 : { 8, 1024 }) {
++            for (int64_t width : { 1, 2, 3, 4, 8, 16, 17, 32, 64 }) {
++                pass = check_mul_mat(backend.get(), ne01, width) && pass;
++            }
++        }
++        for (int64_t width : { 4, 5, 6 }) {
++            pass = check_mul_mat(backend.get(), 1024, width, GGML_PREC_UNDEFINED, true) && pass;
++        }
++        pass = check_mul_mat(backend.get(), 1024, 64, GGML_PREC_F32) && pass;
++        for (int64_t width : { 1, 4, 16, 64 }) {
++            pass = check_mul_mat_id(backend.get(), 1024, width) && pass;
++        }
++        pass = check_mul_mat_id(backend.get(), 1024, 64, GGML_PREC_F32) && pass;
++        pass = check_get_rows(backend.get()) && pass;
++        std::cout << "backend=" << ggml_backend_name(backend.get()) << " pass=" << pass << '\n';
++        return pass ? 0 : 2;
++    } catch (const std::exception & e) {
++        std::cerr << e.what() << '\n';
++        return 1;
++    }
++}
+-- 
+2.54.0 (Apple Git-157)
+

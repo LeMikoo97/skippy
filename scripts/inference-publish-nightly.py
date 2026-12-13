@@ -64,24 +64,28 @@ def prior_state(files, fetch):
     return state
 
 
+ALLOWED_PROFILES = {"nightly", "nightly-performance"}
+
+
 def load_history(paths, fetch):
     history = []
     for path in paths:
         run = read_run(fetch(path))
         expected = "-".join(RUN_PATH.fullmatch(path).groups())
-        if run["id"] != expected or run["profile"] != "nightly" or not SHA.fullmatch(run["source_sha"]):
+        if run["id"] != expected or run["profile"] not in ALLOWED_PROFILES or not SHA.fullmatch(run["source_sha"]):
             raise ValueError("published inference history identity mismatch")
         history.append(run)
     return history
 
 
-def publish(api, fetch_file, add, delete, evidence, identity):
+def publish(api, fetch_file, add, delete, evidence, identity, report_output=None, *,
+            run_builder=nightly_run, repo=REPO, commit_prefix="Publish Skippy nightly inference qualification"):
     source, run_id, attempt, number, started_at, matrix_passed = identity
-    info = api.dataset_info(REPO, token=False)
-    if info.id != REPO or info.private is not False or info.gated is not False or not SHA.fullmatch(info.sha):
+    info = api.dataset_info(repo, token=False)
+    if info.id != repo or info.private is not False or info.gated is not False or not SHA.fullmatch(info.sha):
         raise ValueError("expected the public, ungated qualification dataset")
     files = {entry.rfilename for entry in info.siblings}
-    fetch = lambda path: Path(fetch_file(REPO, path, repo_type="dataset", revision=info.sha, token=False))
+    fetch = lambda path: Path(fetch_file(repo, path, repo_type="dataset", revision=info.sha, token=False))
     state = prior_state(files, fetch)
     path = f"runs/{run_id}/{attempt}.parquet"
     if path in files:
@@ -90,16 +94,29 @@ def publish(api, fetch_file, add, delete, evidence, identity):
         run = load_history([path], fetch)[0]
         if run["source_sha"] != source:
             raise ValueError("published run source mismatch")
+        if report_output is not None:
+            write_json(report_output, {
+                "schema_version": 1, "runs": load_history(state["history"], fetch),
+                "active_baselines": state["baselines"],
+            })
         return run
+
+    run = run_builder(evidence, source, run_id, attempt, started_at, matrix_passed)
     if state["history"]:
         previous_id, previous_attempt = map(int, RUN_PATH.fullmatch(state["history"][0]).groups())
-        if (number < state["last_run_number"]
-                or (number == state["last_run_number"]
-                    and (int(run_id) != previous_id or int(attempt) <= previous_attempt))):
+        previous_run = load_history([state["history"][0]], fetch)[0]
+        same_profile = previous_run["profile"] == run["profile"]
+        older_within_profile = same_profile and (
+            number < state["last_run_number"]
+            or (number == state["last_run_number"]
+                and (int(run_id) != previous_id or int(attempt) <= previous_attempt))
+        )
+        older_across_profiles = not same_profile and (
+            int(run_id) < previous_id
+            or (int(run_id) == previous_id and int(attempt) <= previous_attempt)
+        )
+        if older_within_profile or older_across_profiles:
             raise ValueError("older nightly qualification cannot replace newer publication")
-
-    run = nightly_run(evidence, source, run_id, attempt, started_at, matrix_passed)
-    if state["history"]:
         run["baseline_revision"] = info.sha
     run, baselines = apply_baselines(run, state["baselines"])
     history_paths = state["history"][:HISTORY_LIMIT - 1]
@@ -121,10 +138,12 @@ def publish(api, fetch_file, add, delete, evidence, identity):
         operations.extend(delete(path_in_repo=name) for name in sorted(files - staged.keys())
                           if CHART_PATH.fullmatch(name))
         receipt = api.create_commit(
-            repo_id=REPO, repo_type="dataset", operations=operations, parent_commit=info.sha,
-            commit_message=f"Publish Skippy nightly inference qualification {run['id']}",
+            repo_id=repo, repo_type="dataset", operations=operations, parent_commit=info.sha,
+            commit_message=f"{commit_prefix} {run['id']}",
         )
         print(f"Published {receipt.commit_url}", flush=True)
+        if report_output is not None:
+            write_json(report_output, report)
     return run
 
 

@@ -113,6 +113,11 @@ pub(in crate::frontend) struct StageOpenAiBackend {
     pub(in crate::frontend) linear_proposal_ingress: Option<LinearProposalIngressConfig>,
     pub(in crate::frontend) kv: Option<Arc<KvStageIntegration>>,
     pub(in crate::frontend) iteration_scheduler: IterationScheduler,
+    /// Per-question-kind decision calibration (temperature scaling) discovered
+    /// beside the model artifact. `None` serves the backend's native
+    /// uncalibrated probabilities.
+    pub(in crate::frontend) decision_calibration:
+        Option<std::sync::Arc<skippy_runtime::decision::calibration::DecisionCalibration>>,
 }
 
 #[derive(Clone)]
@@ -120,6 +125,7 @@ pub(in crate::frontend) struct StageOpenAiBackend {
 pub(in crate::frontend) enum InferenceBackendMode {
     LocalRuntime,
     EmbeddedStageZero {
+        stage_coordinator: Option<Arc<dyn crate::stage_coordinator::StageCoordinator>>,
         config: StageConfig,
         prefill_chunk_policy: PrefillChunkPolicy,
         activation_width: i32,
@@ -201,6 +207,7 @@ pub(in crate::frontend) struct LocalGeneration<'a> {
 }
 
 pub(in crate::frontend) struct EmbeddedStageZeroGeneration<'a> {
+    pub(in crate::frontend) execution: &'a crate::frontend::stage_execution::StageExecution,
     pub(in crate::frontend) config: &'a StageConfig,
     pub(in crate::frontend) prefill_chunk_policy: &'a PrefillChunkPolicy,
     pub(in crate::frontend) activation_width: i32,
@@ -452,6 +459,8 @@ pub(in crate::frontend) struct GeneratedText {
     pub(in crate::frontend) split_prefix_cache: Option<SplitPrefixCacheStats>,
     pub(in crate::frontend) text: String,
     pub(in crate::frontend) finish_reason: FinishReason,
+    /// The request stop sequence that ended generation, when one did.
+    pub(in crate::frontend) stop_sequence: Option<String>,
     pub(in crate::frontend) detokenize_ms: f64,
     pub(in crate::frontend) text_emit_ms: f64,
     pub(in crate::frontend) eog_check_ms: f64,

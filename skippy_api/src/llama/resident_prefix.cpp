@@ -527,6 +527,26 @@ std::expected<std::size_t, StateFailure> ResidentPrefixCache::export_resident_kv
 }
 
 std::expected<std::size_t, StateFailure>
+ResidentPrefixCache::export_resident_kv_page_component_into(llama_context* ctx,
+                                                            std::int32_t cache_seq_id,
+                                                            KvPageComponentRole role,
+                                                            const KvPageQuerySpec& query,
+                                                            llama_kv_page_desc& out_desc,
+                                                            std::span<std::byte> output) noexcept {
+    auto cache_id = validate_resident_context_and_seq(ctx, lane_count_, cache_seq_id);
+    if (!cache_id) {
+        return std::unexpected(std::move(cache_id).error());
+    }
+    const auto tokens = table_.tokens_of(*cache_id);
+    if (!tokens.has_value() || query.token_start > tokens->size() ||
+        query.token_count > tokens->size() - query.token_start) {
+        return fail_invalid("resident KV export exceeds the saved prefix");
+    }
+    return borrowed_export_kv_page_component_into(ctx, SequenceId{cache_seq_id}, role, query,
+                                                  out_desc, output);
+}
+
+std::expected<std::size_t, StateFailure>
 ResidentPrefixCache::resident_recurrent_state_size(const llama_context* ctx,
                                                    std::int32_t cache_seq_id) const noexcept {
     auto cache_id = validate_resident_context_and_seq(ctx, lane_count_, cache_seq_id);
@@ -587,6 +607,46 @@ std::expected<std::size_t, StateFailure> ResidentPrefixCache::export_resident_re
         return payload->size();
     }
     return std::size_t{0};
+}
+
+std::expected<void, StateFailure>
+ResidentPrefixCache::copy_resident_recurrent_range(llama_context* ctx, std::int32_t cache_seq_id,
+                                                   std::size_t offset,
+                                                   std::span<std::byte> output) noexcept {
+    if (output.empty()) {
+        return fail_invalid("recurrent destination range is required");
+    }
+    auto cache_id = validate_resident_context_and_seq(ctx, lane_count_, cache_seq_id);
+    if (!cache_id) {
+        return std::unexpected(std::move(cache_id).error());
+    }
+    if (!table_.has(*cache_id)) {
+        return fail_invalid("resident checkpoint is unavailable");
+    }
+    auto total = resident_recurrent_state_size(ctx, cache_seq_id);
+    if (!total) {
+        return std::unexpected(std::move(total).error());
+    }
+    if (offset > *total || output.size() > *total - offset) {
+        return fail_invalid("recurrent copy exceeds the saved prefix");
+    }
+    if (table_.resident_cell_of(*cache_id).has_value()) {
+        llama_synchronize(ctx);
+        std::array<char, kNativeErrorCap> err_buf{};
+        const enum llama_state_status st =
+            llama_recurrent_seq_get_range(ctx, cache_seq_id, offset, output.data(), output.size(),
+                                          err_buf.data(), err_buf.size());
+        if (st != LLAMA_STATE_OK) {
+            return make_llama_state_failure(st, err_buf, "failed to copy resident recurrent range");
+        }
+        return {};
+    }
+    if (const auto payload = table_.checkpoint_bytes_of(*cache_id); payload.has_value()) {
+        const auto view = payload->subspan(offset, output.size());
+        std::ranges::copy(view, output.begin());
+        return {};
+    }
+    return fail_invalid("resident checkpoint is unavailable");
 }
 
 std::expected<MemoryCacheCapabilities, StateFailure>

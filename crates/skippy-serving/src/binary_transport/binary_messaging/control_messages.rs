@@ -330,6 +330,7 @@ pub(super) fn handle_generation_control(
 #[allow(clippy::too_many_arguments)]
 pub(super) fn handle_prefix_cache_control(
     config: &StageConfig,
+    admission: &crate::binary_transport::work_admission::FrameAdmission,
     topology: Option<&StageTopology>,
     iteration_scheduler: &IterationScheduler,
     kv: Option<&Arc<KvStageIntegration>>,
@@ -365,6 +366,7 @@ pub(super) fn handle_prefix_cache_control(
     if message.kind == WireMessageKind::TryRestorePrefillDecode {
         return handle_binary_restore_prefill_decode_control(
             config,
+            admission,
             topology,
             iteration_scheduler,
             kv,

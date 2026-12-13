@@ -598,6 +598,85 @@ impl StageSession {
         Ok(output)
     }
 
+    fn lane_count(&self) -> u32 {
+        self.model
+            .as_ref()
+            .map_or(1, |model| model.lane_count().max(1))
+    }
+
+    /// Report how many inputs and tokens one packed embedding decode admits.
+    pub fn embed_batch_limits(&self) -> Result<(usize, usize)> {
+        if self.staged.is_none() {
+            return Err(anyhow!("an active session is required"));
+        }
+        if !self.full_model_only {
+            return Err(anyhow!("non-chat workloads currently require a full model"));
+        }
+        let ctx = self.llama_context_ptr()?;
+        let (max_inputs, max_tokens) = unsafe {
+            skippy::borrowed_session_embed_batch_capacity(
+                self.model_raw.cast(),
+                ctx.cast(),
+                self.lane_count(),
+            )
+        }
+        .map_err(|error| anyhow!("{error}"))?;
+        if max_inputs == 0 || max_tokens == 0 {
+            return Err(anyhow!("skippy session admits no packed embedding inputs"));
+        }
+        Ok((max_inputs, max_tokens))
+    }
+
+    /// Produce one native pooled vector per input in a single packed decode.
+    ///
+    /// The batch must satisfy [`StageSession::embed_batch_limits`]; the serving
+    /// layer splits a request that does not.
+    pub fn embed_batch(&mut self, inputs: &[&[i32]], dimensions: usize) -> Result<Vec<Vec<f32>>> {
+        if dimensions == 0 {
+            return Err(anyhow!("embedding dimensions must be greater than zero"));
+        }
+        if inputs.is_empty() {
+            return Err(anyhow!("at least one embedding input is required"));
+        }
+        let mut total_tokens = 0usize;
+        for (index, input) in inputs.iter().enumerate() {
+            if input.is_empty() {
+                return Err(anyhow!("embedding input {index} has no tokens"));
+            }
+            total_tokens = total_tokens
+                .checked_add(input.len())
+                .context("packed embedding token count overflow")?;
+        }
+        let (model, ctx, seq_id) = self.prepare_non_chat_workload()?;
+        let lane_count = self.lane_count();
+        let outputs = unsafe {
+            skippy::borrowed_session_embed_batch(
+                model.cast(),
+                ctx.cast(),
+                seq_id,
+                lane_count,
+                inputs,
+                dimensions,
+            )
+        }
+        .map_err(|error| anyhow!("{error}"))?;
+        if outputs.len() != inputs.len() {
+            return Err(anyhow!(
+                "native packed decode returned {} vectors for {} inputs",
+                outputs.len(),
+                inputs.len()
+            ));
+        }
+        if let Some(row) = outputs.iter().find(|row| row.len() != dimensions) {
+            return Err(anyhow!(
+                "native embedding dimensions changed from {dimensions} to {}",
+                row.len()
+            ));
+        }
+        self.set_non_chat_position(total_tokens)?;
+        Ok(outputs)
+    }
+
     /// Score a query/document pair and return the native template's consumed tokens.
     pub fn rerank(&mut self, query: &str, document: &str) -> Result<(f32, usize)> {
         anyhow::ensure!(

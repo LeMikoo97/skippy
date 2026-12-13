@@ -4,7 +4,9 @@ use std::sync::Arc;
 use anyhow::{Context, Result, ensure};
 use skippy_inference_api::model_dispatch::BackendLease;
 use skippy_inference_api::thinking::ThinkingControls;
-use skippy_inference_api::{GuardrailTelemetrySink, InferenceBackend, InferenceHookPolicy};
+use skippy_inference_api::{
+    GuardrailTelemetrySink, InferenceBackend, InferenceHookPolicy, ModelObject,
+};
 use skippy_protocol::{LoadMode, StageConfig};
 use skippy_serving::{
     EmbeddedRuntimeOptions, InferenceGuardrailsConfig, SkippyRuntimeHandle,
@@ -223,7 +225,11 @@ impl ModelLoadRequest {
         args.linear_proposal_ingress = hooks.linear_proposal_ingress();
         args.kv_lifecycle_observer = hooks.kv_lifecycle_observer();
         args.l3_manager = self.l3_manager;
-        let binding = embedded_openai_backend(args).context("construct Skippy OpenAI backend")?;
+        let binding = match hooks.stage_coordinator() {
+            Some(coordinator) => args.into_backend_with_stage_coordinator(coordinator),
+            None => embedded_openai_backend(args),
+        }
+        .context("construct Skippy OpenAI backend")?;
         // Skippy owns the probe; the host only carries the observation through.
         let thinking = binding.thinking.clone();
         let backend = match self.guardrails {
@@ -328,6 +334,12 @@ impl ServedModel {
             Self::Stage(loaded) => loaded.thinking.clone(),
             Self::Decision(_) => None,
         }
+    }
+
+    pub(super) fn model_object(&self, id: String) -> Result<ModelObject> {
+        Ok(ModelObject::try_new(id)?
+            .with_thinking(self.thinking())
+            .with_context_window_tokens(self.backend().context_window_tokens()))
     }
 
     /// Hand the backend to a model registry. The lease keeps a stage runtime

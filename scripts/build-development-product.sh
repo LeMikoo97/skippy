@@ -5,6 +5,16 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../scripts" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 
+# Git cannot activate a committed hook on clone, so development builds opt the
+# clone in. CI sets none of this; a developer's existing core.hooksPath stands.
+if [[ -z "${CI:-}" ]]; then
+    current="$(git -C "$REPO_ROOT" config --get core.hooksPath 2>/dev/null || true)"
+    if [[ -z "$current" ]]; then
+        git -C "$REPO_ROOT" config core.hooksPath scripts/hooks 2>/dev/null || true
+        echo "enabled repository git hooks (core.hooksPath=scripts/hooks); commit messages are now checked locally" >&2
+    fi
+fi
+
 BACKEND=""
 CUDA_ARCH=""
 ROCM_ARCH=""

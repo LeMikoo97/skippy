@@ -4,8 +4,8 @@ mod dynamic_library;
 // Keep these constants in the facade: packaging and SDK tooling reads this file
 // without compiling the crate to determine native-runtime compatibility.
 pub const ABI_VERSION_MAJOR: u32 = 0;
-pub const ABI_VERSION_MINOR: u32 = 1;
-pub const ABI_VERSION_PATCH: u32 = 91;
+pub const ABI_VERSION_MINOR: u32 = 2;
+pub const ABI_VERSION_PATCH: u32 = 0;
 
 // The facade constants are parsed without compiling; tie them to the generated
 // bindings' view of the native ABI version at compile time so a header bump
@@ -120,15 +120,17 @@ pub use multimodal::{
     MtmdHelperVideoInitParams, MtmdInputChunkType, MtmdInputChunks, MtmdInputText,
 };
 pub use runtime::{
-    NativeRuntimeLoadError, abi_features, llama_model_is_diffusion, llama_model_is_hybrid,
-    llama_model_is_recurrent, llama_model_meta_val_str, try_abi_features,
+    LlamaLoraAdapter, LlamaModelNEmbdFn, NativeRuntimeLoadError, abi_features,
+    llama_model_is_diffusion, llama_model_is_hybrid, llama_model_is_recurrent,
+    llama_model_meta_val_str, llama_model_n_embd_fn, try_abi_features,
 };
 pub use state::{
     CACHEGEN_RECORD_EXACT, CACHEGEN_RECORD_F16, CACHEGEN_RECORD_F16_TRANSPOSED,
     CACHEGEN_RECORD_F32, CACHEGEN_RECORD_F32_TRANSPOSED, CACHEGEN_RECORD_Q4_0,
     CACHEGEN_RECORD_Q8_0, CACHEGEN_RECORD_V1_ABI_VERSION, CacheGenRecordV1,
     KV_PAGE_CODEC_ISWA_COMPOSITE_V1, KV_PAGE_CODEC_SINGLE_V1, KV_PAGE_FLAG_CANONICAL_POSITIONS,
-    KV_PAGE_FLAG_HAS_K_IDX, KV_PAGE_FLAG_V_TRANSPOSED, KvPageComponentDesc, KvPageDesc,
+    KV_PAGE_FLAG_HAS_K_IDX, KV_PAGE_FLAG_V_TRANSPOSED, KvPageChunk, KvPageComponentDesc,
+    KvPageComponentRole, KvPageDesc,
 };
 
 #[cfg(not(feature = "dynamic-runtime"))]

@@ -65,6 +65,11 @@ enum DeviceQuery {
 }
 
 fn query_backend_devices(query: DeviceQuery) -> Result<Vec<BackendDevice>> {
+    if !skippy_ffi::native_runtime_loaded() {
+        return Err(anyhow::anyhow!(
+            "Skippy native runtime library has not been loaded"
+        ));
+    }
     let devices = match query {
         DeviceQuery::Traced => timed("skippy::backend_devices", skippy::backend_devices),
         DeviceQuery::Untraced => skippy::backend_devices(),

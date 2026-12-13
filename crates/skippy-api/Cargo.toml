@@ -10,9 +10,14 @@ readme = "README.md"
 
 [features]
 default = []
+onnx = ["dep:skippy-onnx", "dep:axum", "dep:async-trait"]
+onnx-coreml = ["onnx", "skippy-onnx/coreml"]
 dynamic-native-runtime = ["skippy-runtime/dynamic-native-runtime", "skippy-serving/dynamic-native-runtime"]
 
 [dependencies]
+async-trait = { version = "0.1", optional = true }
+axum = { version = "0.8", optional = true }
+skippy-onnx = { path = "../skippy-onnx", version = "0.80.0", optional = true }
 skippy-topology = { path = "../skippy-topology", version = "0.80.0" }
 skippy-coordinator = { path = "../skippy-coordinator", version = "0.80.0" }
 skippy-subprocess = { path = "../../tools/process-supervision", version = "0.80.0" }

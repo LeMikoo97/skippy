@@ -1,0 +1,6 @@
+{
+  "asset": "favicon.ico",
+  "source": "docs-site/public/skippy-logo.png",
+  "transformations": "Kangaroo mark isolated from the wordmark, scaled to 16, 32, and 48 pixels",
+  "purpose": "Browser tab icon fallback for browsers without SVG favicon support"
+}

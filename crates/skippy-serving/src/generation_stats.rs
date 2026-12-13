@@ -110,6 +110,11 @@ pub struct RequestShape {
     pub system_prompt: bool,
     /// User messages in the history.
     pub user_turns: u32,
+    /// Alternatives per token the request asked logprobs for: `None` when it
+    /// asked for none, `Some(0)` for the chosen token's alone.
+    pub top_logprobs: Option<u32>,
+    /// The request sampled rather than decoding greedily.
+    pub sampled: bool,
 }
 
 impl RequestShape {
@@ -133,6 +138,18 @@ impl RequestShape {
             }
         }
         shape
+    }
+
+    /// This shape, with what the request's sampling settings asked for.
+    /// Greedy follows the frontend's own reading: sampling off, or a
+    /// temperature at or below zero.
+    #[must_use]
+    pub fn with_sampling(self, sampling: &skippy_runtime::SamplingConfig) -> Self {
+        Self {
+            top_logprobs: sampling.top_logprobs,
+            sampled: sampling.enabled && sampling.temperature > 0.0,
+            ..self
+        }
     }
 }
 

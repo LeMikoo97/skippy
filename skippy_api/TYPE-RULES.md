@@ -1,9 +1,9 @@
 # Enforcement rules for `skippy_api`
 
-These rules apply to
-every patch ported after #2481. They are written for whoever ports the next
-one, human or model, and they are deliberately strict: a rule that lives only
-in prose has already failed once in this tree.
+These rules apply to every patch ported after Mesh-LLM/mesh-llm#2481. They
+are written for whoever ports the next one, human or model, and they are
+deliberately strict: a rule that lives only in prose has already failed once
+in this tree.
 
 A rule entry — here or in `AGENTS.md` — is not complete until it names:
 

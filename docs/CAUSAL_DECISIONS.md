@@ -55,7 +55,7 @@ to each answer, preserving the original question array order. Entries contain:
 | --- | --- |
 | `method` | `selected_token_logits` or `candidate_log_likelihood` |
 | `normalization` | `sum_log_probabilities`, with no length penalty |
-| `probability_semantics` | `relative_candidate_probability_not_calibrated_truth` |
+| `probability_semantics` | `relative_candidate_probability_not_calibrated_truth`, or `calibrated_temperature_scaled_v1` when the calibration artifact supplies a temperature for the question's kind |
 | `candidate_log_probabilities` | Full-vocabulary conditional log probabilities, summed for a multi-token label |
 | `candidate_token_counts` | Actual label token lengths in prompt context |
 | `evaluated_tokens`, `cached_tokens` | This question's execution and reuse, summed over independent candidate branches |
@@ -68,6 +68,37 @@ compatibility and measures concentration as `1 - H(p) / ln(N)`, where `H(p)` is
 the entropy of the offered-candidate distribution and `N` is its size. It is
 not an estimate of correctness. Validate any threshold on your own task. An
 incorrect candidate set can still receive a high value.
+
+## Calibration artifact
+
+A causal model can ship a per-kind temperature beside its GGUF. At startup the
+backend looks for `<model-stem>.calibration.json`, then `calibration.json`, in
+the model's directory. The file is a schema version `1` table keyed by question
+kind (`noul`, `choice` or `score`); a bare number is also accepted in place of
+each table entry.
+
+```json
+{
+  "schema_version": "1",
+  "kinds": {
+    "noul": {"temperature": 0.89},
+    "choice": {"temperature": 1.64},
+    "score": {"temperature": 2.09}
+  }
+}
+```
+
+For each question the backend divides the offered scores by the kind's
+temperature before the softmax, which is exact temperature scaling on log
+probabilities: `softmax(scores / T)`. `T` above 1 flattens an overconfident
+model; below 1 it sharpens an underconfident one. Scaling preserves the
+candidate ranking, so it changes confidence, not the selected answer. A kind
+absent from the table, or no file at all, keeps `T = 1` and leaves serving
+unchanged. A question whose temperature differs from 1 reports
+`calibrated_temperature_scaled_v1`; `candidate_log_probabilities` keep the raw,
+unscaled values. Any other schema version, an unknown kind or a non-positive
+temperature fails model load. A table fitted on one model does not transfer to
+another. Fit it per model and validate on your own task.
 
 ## Scheduling, reuse and accounting
 
@@ -105,8 +136,10 @@ retain their limits and response shape, without causal evidence fields. The
 public Decisions usage reports zero cached inputs for those adapters.
 
 Only loaded causal decoders are admitted; encoder-only, encoder-decoder and
-diffusion models do not enter this path. The runtime validates execution
-frontiers. Unsupported frontiers fail explicitly, without a chat-generation
+diffusion models do not enter this path. A causal model that carries an
+embedded BigHead head (`bighead.*` tensors in its GGUF) is served by that head
+instead of this readout whenever it runs in a single stage. The runtime
+validates execution frontiers. Unsupported frontiers fail explicitly, without a chat-generation
 fallback.
 
 In split execution, the terminal worker computes scores and returns only a

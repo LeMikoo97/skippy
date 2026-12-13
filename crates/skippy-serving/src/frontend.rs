@@ -28,6 +28,7 @@ mod sampling_cache_key;
 mod speculation_gate;
 mod speculative;
 mod speech_recognition;
+mod stage_execution;
 mod stop_sequences;
 mod system_one;
 mod token_counting;

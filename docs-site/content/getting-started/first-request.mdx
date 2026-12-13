@@ -5,13 +5,8 @@ description: Call Skippy through OpenAI-compatible or Anthropic-compatible APIs.
 
 # Making inference requests
 
-Skippy exposes OpenAI-compatible and Anthropic Messages APIs on the same
-address and model lifecycle. Both APIs submit work to the same loaded model,
-scheduler, cache, and sampling pipeline.
-
-Use the OpenAI-compatible API for clients built around Chat Completions. Use the
-Anthropic-compatible API for clients built around Messages. Wait for the server
-ready event before using either endpoint.
+Start with the model you served in the [installation walkthrough](/getting-started/#serve-a-model).
+Wait for the server's ready message, then send a chat request.
 
 ## OpenAI chat completions
 
@@ -27,16 +22,8 @@ curl http://127.0.0.1:9337/v1/chat/completions \
 
 ## Anthropic Messages
 
-```console
-curl http://127.0.0.1:9337/v1/messages \
-  -H 'Content-Type: application/json' \
-  -H 'anthropic-version: 2023-06-01' \
-  -d '{
-    "model": "Qwen3-0.6B-Q4_K_M",
-    "messages": [{"role": "user", "content": "Reply with OK"}],
-    "max_tokens": 32
-  }'
-```
+Use the same served model ID with the Anthropic-compatible endpoint.
+[Messages request example and options](/http-api/#anthropic-messages).
 
 Use `skippy serve --model ... --prompt` when you want an interactive prompt and
 the HTTP API in the same process. Use `skippy prompt --endpoint URL` to connect
@@ -55,18 +42,12 @@ the same lifecycle but emit incremental events. Invalid model IDs, unsupported
 request features, conflicting token limits, and context overflow return an API
 error rather than silently changing the request.
 
-## Endpoint reference
+For endpoint schemas, streaming events, and task models, see the
+[HTTP API reference](/http-api/).
 
-| API | Endpoint | Required request fields |
-| --- | --- | --- |
-| OpenAI Chat Completions | `POST /v1/chat/completions` | `model`, `messages` |
-| Anthropic Messages | `POST /v1/messages` | `model`, `messages`, `max_tokens` |
-| Model discovery | `GET /v1/models` | None |
-
-Send `Content-Type: application/json` for request bodies. Anthropic-compatible
-clients should also send an `anthropic-version` header. Use the model-specific
-request fields for sampling, reasoning, tools, structured output, streaming,
-and output limits.
+Each loaded model with a known token budget reports `context_window_tokens` in
+its model listing. For generation, this capacity covers both prompt and output
+tokens. For Clef, it covers the rendered state, questions, and choices together.
 
 ## Deterministic caching
 

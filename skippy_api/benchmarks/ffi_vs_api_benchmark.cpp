@@ -1589,15 +1589,15 @@ void causal_scores_body(benchmark::State& state, bool use_ffi) {
 void causal_scores_ffi(benchmark::State& state) { causal_scores_body(state, true); }
 void causal_scores_api(benchmark::State& state) { causal_scores_body(state, false); }
 
-void token_args(benchmark::internal::Benchmark* benchmark) {
+void token_args(benchmark::Benchmark* benchmark) {
     benchmark->Arg(1)->Arg(2)->Arg(8)->Arg(32)->Arg(128)->Arg(512)->UseRealTime();
 }
 
-void character_args(benchmark::internal::Benchmark* benchmark) {
+void character_args(benchmark::Benchmark* benchmark) {
     benchmark->Arg(64)->Arg(512)->Arg(4096)->UseRealTime();
 }
 
-void dimension_args(benchmark::internal::Benchmark* benchmark) { benchmark->Arg(384)->Arg(768); }
+void dimension_args(benchmark::Benchmark* benchmark) { benchmark->Arg(384)->Arg(768); }
 
 } // namespace
 

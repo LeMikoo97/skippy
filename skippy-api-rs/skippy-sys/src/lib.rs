@@ -957,6 +957,14 @@ pub mod ffi {
     }
 
     #[derive(Debug, Clone)]
+    struct BorrowedEmbedBatchCapacityResult {
+        status: BorrowedWorkloadStatus,
+        max_inputs: usize,
+        max_tokens: usize,
+        error: String,
+    }
+
+    #[derive(Debug, Clone)]
     struct BorrowedRerankResult {
         status: BorrowedWorkloadStatus,
         score: f32,
@@ -3155,6 +3163,37 @@ pub mod ffi {
             dimensions: usize,
         ) -> BorrowedEmbedResult;
 
+        /// Reports packed embedding decode capacity for a stage with `lane_count` lanes.
+        ///
+        /// # Safety
+        ///
+        /// `model` and `ctx` must either be null or point to valid native objects
+        /// for the duration of the call.
+        #[allow(clippy::missing_safety_doc)]
+        unsafe fn borrowed_session_embed_batch_capacity(
+            model: *const BorrowedLlamaModel,
+            ctx: *const BorrowedLlamaContext,
+            lane_count: u32,
+        ) -> BorrowedEmbedBatchCapacityResult;
+
+        /// Decodes concatenated `tokens` (`token_counts`) on a borrowed `llama_context*`
+        /// and returns normalised row-major embeddings.
+        ///
+        /// # Safety
+        ///
+        /// `model` and `ctx` must either be null or point to valid native objects
+        /// for the duration of the call.
+        #[allow(clippy::missing_safety_doc)]
+        unsafe fn borrowed_session_embed_batch(
+            model: *const BorrowedLlamaModel,
+            ctx: *mut BorrowedLlamaContext,
+            seq_id: i32,
+            lane_count: u32,
+            tokens: &[i32],
+            token_counts: &[usize],
+            dimensions: usize,
+        ) -> BorrowedEmbedResult;
+
         /// Scores a query/document pair on a borrowed reranker `llama_model*` and `llama_context*`.
         ///
         /// # Safety
@@ -3267,6 +3306,8 @@ pub mod ffi {
 
         /// Layout-compatible with `llama_cachegen_record_v1` for zero-copy slice import.
         type BorrowedCacheGenRecordV1 = crate::cachegen_ffi::BorrowedCacheGenRecordV1;
+        /// Layout-compatible with `llama_kv_page_chunk` for zero-copy chunked KV import.
+        type BorrowedKvPageChunk = crate::kv_chunk_ffi::BorrowedKvPageChunk;
 
         #[allow(clippy::missing_safety_doc)]
         unsafe fn borrowed_context_memory_cache_capabilities(
@@ -3341,6 +3382,13 @@ pub mod ffi {
             payload: &[u8],
         ) -> BorrowedStateOpResult;
         #[allow(clippy::missing_safety_doc)]
+        unsafe fn borrowed_context_import_kv_page_chunks(
+            ctx: *mut BorrowedLlamaContext,
+            target: BorrowedKvImportTarget,
+            desc: &BorrowedKvPageDesc,
+            chunks: &[BorrowedKvPageChunk],
+        ) -> BorrowedStateOpResult;
+        #[allow(clippy::missing_safety_doc)]
         unsafe fn borrowed_context_import_cachegen_kv_page(
             ctx: *mut BorrowedLlamaContext,
             target: BorrowedKvImportTarget,
@@ -3412,6 +3460,15 @@ pub mod ffi {
             output: &mut [u8],
         ) -> BorrowedKvPageExportResult;
         #[allow(clippy::missing_safety_doc)]
+        unsafe fn export_resident_kv_page_component_into(
+            self: Pin<&mut ResidentPrefixCacheHandle>,
+            ctx: *mut BorrowedLlamaContext,
+            cache_seq_id: i32,
+            query: BorrowedKvPageQuery,
+            role: u32,
+            output: &mut [u8],
+        ) -> BorrowedKvPageExportResult;
+        #[allow(clippy::missing_safety_doc)]
         unsafe fn resident_recurrent_state_size(
             self: &ResidentPrefixCacheHandle,
             ctx: *const BorrowedLlamaContext,
@@ -3424,6 +3481,14 @@ pub mod ffi {
             cache_seq_id: i32,
             output: &mut [u8],
         ) -> BorrowedStateBytesResult;
+        #[allow(clippy::missing_safety_doc)]
+        unsafe fn copy_resident_recurrent_range(
+            self: Pin<&mut ResidentPrefixCacheHandle>,
+            ctx: *mut BorrowedLlamaContext,
+            cache_seq_id: i32,
+            offset: usize,
+            output: &mut [u8],
+        ) -> BorrowedStateOpResult;
 
         // --- ChatSampler & Stage Execution ---
 
@@ -4142,6 +4207,35 @@ pub mod cachegen_ffi {
         assert!(offset_of!(BorrowedCacheGenRecordV1, total_tokens) == 48);
         assert!(offset_of!(BorrowedCacheGenRecordV1, payload) == 56);
         assert!(offset_of!(BorrowedCacheGenRecordV1, payload_bytes) == 64);
+    };
+}
+
+pub mod kv_chunk_ffi {
+    use std::ffi::c_void;
+
+    /// C-ABI layout matching `llama_kv_page_chunk` / `skippy::ffi::BorrowedKvPageChunk`.
+    #[repr(C)]
+    #[derive(Debug, Clone, Copy)]
+    pub struct BorrowedKvPageChunk {
+        pub data: *const c_void,
+        pub bytes: usize,
+    }
+
+    // SAFETY: `BorrowedKvPageChunk` matches the `#[repr(C)]` layout of
+    // `skippy::ffi::BorrowedKvPageChunk` (matching `llama_kv_page_chunk`)
+    // and is trivially copyable across FFI.
+    unsafe impl cxx::ExternType for BorrowedKvPageChunk {
+        type Id = cxx::type_id!("skippy::ffi::BorrowedKvPageChunk");
+        type Kind = cxx::kind::Trivial;
+    }
+
+    const _: () = {
+        use std::mem::{align_of, offset_of, size_of};
+
+        assert!(size_of::<BorrowedKvPageChunk>() == 16);
+        assert!(align_of::<BorrowedKvPageChunk>() == 8);
+        assert!(offset_of!(BorrowedKvPageChunk, data) == 0);
+        assert!(offset_of!(BorrowedKvPageChunk, bytes) == 8);
     };
 }
 

@@ -41,7 +41,8 @@ contract; no downstream product's workflow topology applies here.
   Keep shared Windows/build inputs conservative until platform validation replaces
   the coverage being removed. Main pushes retain conservative source
   checks. Inference, packaging and native main changes select both device
-  smokes; native changes additionally select Graph Contracts. Compare main
+  smokes; native changes additionally select Graph Contracts and the Windows
+  x64 CPU archive, so MSVC-only breaks fail on the merge push. Compare main
   changes since a verified successful ancestor main-push CI run so coalesced
   and failed pushes cannot hide untested inputs. If previous coverage cannot
   be verified, require both device smokes and Graph Contracts. The protected
@@ -86,6 +87,12 @@ contract; no downstream product's workflow topology applies here.
   requires its actual admission/CI/inference jobs, not a fork-controlled job name.
   Its run title is the candidate SHA; GitHub records main in `workflow_run` run
   metadata. Keep aggregate wake routing and concurrency bound to that title.
+- `.github/workflows/deny.yml` runs `just deny` against the RustSec advisory
+  database (policy in `deny.toml`) for both the main and `skippy-api-rs`
+  workspaces on pushes to main, on PRs that touch a manifest, a lockfile or
+  `deny.toml`, and daily for newly published advisories. It builds cargo-deny on
+  a GitHub-hosted runner instead of using a third-party action, and it is not a
+  `PR checks` producer.
 - `.github/workflows/docs.yml` directly validates `docs-site/**` changes on PRs
   and deploys to beta on protected-main pushes. The protected PR aggregate
   expects this workflow when docs paths match. Tagged release validation calls
@@ -103,6 +110,10 @@ contract; no downstream product's workflow topology applies here.
   Only the publisher can promote the verified commit and create its tag together.
   It cannot move an existing tag or publish an incomplete
   artifact matrix. Canary runs leave main, tags, and publication untouched.
+  Stable publications draft with GitHub-generated notes from the newest stable
+  base, and the release_notes job regroups them into Keep a Changelog sections
+  without ever changing the referenced pull-request set; see
+  `.agents/skills/release-notes/SKILL.md`.
 - `.github/workflows/llama-upgrade.yml` keeps control on protected main, prepares
   an immutable candidate and runs existing full CI. It runs nightly at 20:17
   Australia/Sydney (including daylight saving) and on manual dispatch. Resolve
@@ -291,6 +302,24 @@ contract; no downstream product's workflow topology applies here.
   Treat candidate log text as data, never Actions commands. Report capture gaps
   without replacing the qualification verdict. User-facing reports link to
   Actions logs and saved artifacts, not an external lab console.
+- `.github/workflows/inference-performance-nightly.yml` runs nightly and on
+  dispatch from protected main. It calls `inference-performance.yml` once per
+  lane of `ci/inference-performance-nightly.json`: one model on one pinned
+  node, each node in one lane. Every lane measures the run's own head against
+  the head of the last successful nightly, with llama.cpp's server at each
+  commit's pin. The first night and a `rebaseline` dispatch measure main
+  against itself; a night on an unmoved main measures nothing and passes. A
+  failed night leaves the baseline at the last commit that passed. Its report
+  job holds no credentials: it checks each job's evidence against its plan
+  and compares the commits cell by cell at the 1% tolerance. The night
+  fails for an unfinished lane, evidence that did not hold, or a Skippy
+  regression whose rounds do not overlap the baseline's; a regression
+  llama.cpp's own server shares after a pin move is reported as llama.cpp's.
+  Never report an unmeasured cell as a regression. Its record job alone holds
+  the MLflow tracking credentials, in the `inference-records` environment, and
+  runs no candidate or measured code. Recording is required for the night's
+  success. This repository's logs are public: never print the tracking
+  server, the experiment or a run's address.
 - The protected inference results-comment job alone receives pull-requests write
   permission for PR comments, plus read-only contents/actions. It receives no
   native dispatch credential and never executes candidate code.

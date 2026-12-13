@@ -27,6 +27,7 @@ fn show_layer_package(input: &str) -> Result<ModelDetails> {
         exact_ref,
         source: "huggingface",
         kind: LAYER_PACKAGE_KIND,
+        onnx_bundle: None,
         download_url: format!(
             "https://huggingface.co/{repo}/tree/{}",
             revision.as_deref().unwrap_or("main")

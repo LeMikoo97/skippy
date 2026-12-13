@@ -1503,7 +1503,7 @@ mod tests {
         );
     }
 
-    // #2218 regression coverage: the documented stage frame budget must reject
+    // Regression coverage: the documented stage frame budget must reject
     // declared lengths before any frame buffer is committed.
 
     #[test]

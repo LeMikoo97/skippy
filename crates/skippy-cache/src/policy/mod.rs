@@ -1,5 +1,4 @@
-//! Benefit-per-exclusive-byte admission, probation, and eviction policy
-//! (issue #1650, first slice).
+//! Benefit-per-exclusive-byte admission, probation, and eviction policy.
 //!
 //! This module is deliberately a *pure policy*: it consumes observed events
 //! (candidate offers, hits, misses, cost samples) and produces decisions
@@ -344,7 +343,7 @@ impl BenefitPolicy {
     /// this entry would reference; `shared` lists `(segment, size)` segments
     /// it would join (size is ignored if the segment is already registered).
     /// `pinned` is the caller's active pin/hold set: pinned entries are
-    /// never selected for probation cap repair (#1650).
+    /// never selected for probation cap repair.
     pub fn consider_admission(
         &mut self,
         key: EntryKey,
@@ -482,9 +481,9 @@ impl BenefitPolicy {
     /// `remove`, which also records the ghost. Keys are deterministic
     /// `(last_observation, key)` order.
     ///
-    /// Pinned entries are never selected (#1650: preserve active
-    /// pins/holds). If pins make the cap temporarily unsatisfiable, the
-    /// result reports the shortfall instead of selecting a pin.
+    /// Pinned entries are never selected. If pins make the cap
+    /// temporarily unsatisfiable, the result reports the shortfall
+    /// instead of selecting a pin.
     pub fn select_probation_cap_victims(&self, pinned: &[EntryKey]) -> CapRepair {
         let cap = self.config.probation_byte_budget;
         if self.probation_bytes() <= cap {
@@ -585,7 +584,7 @@ impl BenefitPolicy {
     /// raise survivors' shares over the probation cap, so the removal
     /// response carries the cap-repair plan; commit its victims through
     /// further `remove` calls. `pinned` is the caller's active pin/hold
-    /// set: pins are never selected (#1650).
+    /// set: pins are never selected.
     pub fn remove(&mut self, key: EntryKey, pinned: &[EntryKey]) -> Option<RemovalOutcome> {
         let entry = self.entries.remove(&key)?;
         self.segments.release(&entry.segments, key);

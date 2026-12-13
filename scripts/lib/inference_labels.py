@@ -15,6 +15,12 @@ def model_names():
 
 
 def configuration_label(configuration):
+    if "/" in configuration:
+        parts = configuration.split("/")
+        if len(parts) == 4:
+            lane, model, _server, point = parts
+            return f"{lane} · {model_names().get(model, model)} · {point}"
+        return configuration
     model, _, placement = configuration.rpartition("-")
     count = {"standalone": "1 Spark", "split": "2 Sparks"}.get(placement)
     name = model_names().get(model)

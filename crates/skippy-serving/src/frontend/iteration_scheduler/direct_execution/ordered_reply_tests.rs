@@ -1,5 +1,6 @@
 use super::super::tests::direct_iteration;
 use super::*;
+use crate::stage_session::{StageSession, StageUsage, StageWork};
 use skippy_runtime::{ActivationDesc, IterationSample};
 
 #[test]
@@ -77,6 +78,109 @@ fn sample(request_index: usize, predicted_token: i32) -> IterationSample {
         request_index,
         predicted_token,
     }
+}
+
+#[test]
+fn a_partial_decode_counts_unmetered_slots_in_native_order() -> anyhow::Result<()> {
+    let completed = Arc::new(StageSession::new(1));
+    let failed = Arc::new(StageSession::new(1));
+    let mut queue = VecDeque::new();
+    for (id, session) in [("c", Some(&failed)), ("a", None), ("b", Some(&completed))] {
+        let mut request = direct_iteration(id, 1);
+        request.work = IterationWork::Generation;
+        request.reservation = session
+            .map(|s| s.reserve(StageWork::Decode(1)))
+            .transpose()?;
+        queue.push_back(request);
+    }
+    let mut runnable: Vec<_> = take_direct_iteration_batch(&mut queue, 3, 3)
+        .into_iter()
+        .map(|request| (request, None))
+        .collect();
+    assert!(queue.is_empty());
+    complete_prefix(&mut runnable, 2);
+    fail_requests(runnable, InferenceError::backend("decode failed"));
+    assert_eq!(
+        completed.close(),
+        StageUsage {
+            decode: 1,
+            ..Default::default()
+        }
+    );
+    assert_eq!(failed.close(), StageUsage::default());
+    Ok(())
+}
+
+/// A serial fallback may advance a prefix of the batch before it fails.
+#[test]
+#[ignore = "requires SKIPPY_DECISION_MODEL: a real causal GGUF"]
+fn partial_readout_batch_charges_only_the_native_completed_prefix() -> anyhow::Result<()> {
+    use skippy_runtime::ACTIVATION_PART_OPTIONAL;
+
+    let backend = crate::frontend::tests::causal_decisions::backend()?;
+    let (tokens, selected) = {
+        let runtime = backend.runtime.lock().unwrap();
+        (
+            runtime.model.tokenize("Choose B or S. Answer:", true)?,
+            runtime.model.tokenize("B", false)?,
+        )
+    };
+    assert!(!selected.is_empty());
+    let positions = tokens.len() as u64;
+    let ids = ["completed", "failed", "unstarted"];
+    let allowances = ids.map(|_| Arc::new(StageSession::new(positions)));
+    let mut requests = ids.map(|id| direct_iteration(id, tokens.len()));
+    let mut replies = Vec::new();
+    for (request, allowance) in requests.iter_mut().zip(&allowances) {
+        let (sender, reply) = std_mpsc::sync_channel(1);
+        replies.push(reply);
+        request.reply = sender.into();
+        request.target_token_count = Some(0);
+        request.token_ids.clone_from(&tokens);
+        request.sample_last = false;
+        request.selected_tokens = Some(selected.clone());
+        request.reservation = Some(allowance.reserve(StageWork::Prefill(positions))?);
+    }
+    // The optional port forces one-at-a-time execution. A truncated input
+    // fails Rust validation on the second (prefix-only) request before FFI.
+    let mut truncated = frame(1);
+    truncated.desc.part_count = 1;
+    truncated.desc.parts[0].flags = ACTIVATION_PART_OPTIONAL;
+    truncated.payload.clear();
+    requests[1].input = Some(truncated);
+    requests[1].selected_tokens = Some(Vec::new());
+    // Queue the whole batch on the worker before it can select the next turn.
+    let scheduler = &backend.iteration_scheduler;
+    let commands = scheduler.shared.commands.clone();
+    scheduler.execute_runtime("queue-partial-readout", move |_| {
+        for request in requests {
+            commands
+                .try_send(SchedulerCommand::ExecuteIteration(Box::new(request)))
+                .unwrap();
+        }
+        Ok(())
+    })?;
+    for reply in replies {
+        let error = reply.recv_timeout(Duration::from_secs(30))?.unwrap_err();
+        assert!(
+            error.message().contains("batch executed 1 request"),
+            "{error}"
+        );
+    }
+    let mut runtime = backend.runtime.lock().unwrap();
+    for (index, id) in ids.into_iter().enumerate() {
+        let prefill = if index == 0 { positions } else { 0 };
+        assert_eq!(runtime.session_token_count(id).unwrap_or_default(), prefill);
+        assert_eq!(
+            allowances[index].close(),
+            StageUsage {
+                prefill,
+                ..Default::default()
+            }
+        );
+        runtime.drop_session_timed(id)?;
+    }
+    Ok(())
 }
 
 fn frame(marker: u8) -> ActivationFrame {

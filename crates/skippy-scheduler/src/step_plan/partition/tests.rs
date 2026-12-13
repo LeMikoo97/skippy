@@ -189,10 +189,6 @@ fn every_plan_is_valid_and_keeps_under_the_stall_cap() {
             );
             assert_eq!(rebuilt.as_ref(), Ok(plan));
             if !gens.is_empty() && !plan.chunks().is_empty() {
-                assert!(
-                    decision.predicted_stall <= params.stall_cap.get(),
-                    "{decision:?}"
-                );
                 let price = MixOrSplit::price(
                     &cost,
                     gens.len(),
@@ -204,7 +200,19 @@ fn every_plan_is_valid_and_keeps_under_the_stall_cap() {
                     DecodeRows::All => price.mixed.saturating_sub(price.decode_step),
                     DecodeRows::None => price.prompt_step,
                 };
-                assert!(stall <= params.stall_cap.get());
+                if decision.predicted_stall > params.stall_cap.get() {
+                    // Only the single-chunk aged-prompt liveness fallback may exceed stall_cap.
+                    assert_eq!(plan.chunks().len(), 1, "{decision:?}");
+                    let chosen = &waiting[plan.chunks()[0].prompt];
+                    assert!(chosen.waited > params.age, "{decision:?}");
+                    assert!(
+                        plan.chunks()[0].tokens.get()
+                            <= limits().min_chunk.get() + limits().grid.get(),
+                        "{decision:?}"
+                    );
+                } else {
+                    assert!(stall <= params.stall_cap.get());
+                }
             }
             let offered = waiting
                 .iter()
@@ -383,4 +391,177 @@ fn past_sixteen_waiting_prompts_an_aged_one_still_goes_first() {
                 .any(|held| held.reason == HoldReason::LaterGroup)
         );
     });
+}
+
+#[test]
+fn slow_host_advances_aged_prompt_at_min_chunk_without_tiny_slicing() {
+    // Models a ~520 tok/s (~1.9 ms/tok) prefill host (e.g. M1 Ultra at 4k depth):
+    // 256 tokens (~490 ms) exceeds the 250 ms stall cap. Fresh prompts respect
+    // StallCap (DecodeOnly); once aged past AGE, progress resumes at MinChunk
+    // (256 tokens) rather than starving or slicing into weight-bound 64-token steps.
+    let slow_cost = FixedStepCost::linear(
+        StepCostTerms {
+            fixed: 15.0,
+            per_decode_row: 1.5,
+            per_prompt_token: 1.9,
+            per_prompt: 4.0,
+            mixed: 0.0,
+            mixed_per_decode_row: 0.0,
+            mixed_per_prompt_token: 0.0,
+            depth_per_decode_row: 1.0,
+            depth_per_prompt_token: 0.0,
+            per_ubatch: 0.0,
+        },
+        Ubatch::DEFAULT,
+    );
+    let gens = generating(1, 4_620);
+    let fresh = [prompt(0, 4_620, 2_048), prompt(1, 4_620, 2_048)];
+    let fresh_view = StepView::new(&gens, &fresh, limits()).unwrap();
+    let fresh_decision = SetupAwarePartition::new(PartitionParams::shortest_first())
+        .plan(&fresh_view, &slow_cost)
+        .unwrap();
+    assert_eq!(fresh_decision.class, StepClass::DecodeOnly);
+
+    let aged = [
+        WaitingPrompt {
+            waited: PartitionParams::AGE + Duration::from_millis(1),
+            ..prompt(0, 4_620, 2_048)
+        },
+        WaitingPrompt {
+            waited: PartitionParams::AGE + Duration::from_millis(1),
+            ..prompt(1, 4_620, 2_048)
+        },
+    ];
+    let aged_view = StepView::new(&gens, &aged, limits()).unwrap();
+    let aged_decision = SetupAwarePartition::new(PartitionParams::shortest_first())
+        .plan(&aged_view, &slow_cost)
+        .unwrap();
+    assert_eq!(aged_decision.plan.chunks().len(), 1, "{aged_decision:?}");
+    assert_eq!(
+        aged_decision.plan.chunks()[0].tokens.get(),
+        MinChunk::DEFAULT.get()
+    );
+}
+
+#[test]
+fn aged_prompt_makes_minimum_progress_when_min_chunk_exceeds_stall_cap() {
+    // Even a 64-token chunk (~650 ms) exceeds the 250 ms stall cap.
+    let very_slow_cost = FixedStepCost::linear(
+        StepCostTerms {
+            fixed: 15.0,
+            per_decode_row: 2.0,
+            per_prompt_token: 10.0,
+            per_prompt: 4.0,
+            mixed: 0.0,
+            mixed_per_decode_row: 0.0,
+            mixed_per_prompt_token: 0.0,
+            depth_per_decode_row: 1.0,
+            depth_per_prompt_token: 0.0,
+            per_ubatch: 0.0,
+        },
+        Ubatch::DEFAULT,
+    );
+    let gens = generating(1, 4_620);
+    let fresh = [prompt(0, 4_620, 2_048)];
+    let fresh_view = StepView::new(&gens, &fresh, limits()).unwrap();
+    let fresh_decision = SetupAwarePartition::new(PartitionParams::shortest_first())
+        .plan(&fresh_view, &very_slow_cost)
+        .unwrap();
+    assert_eq!(fresh_decision.class, StepClass::DecodeOnly);
+
+    let aged = [WaitingPrompt {
+        waited: PartitionParams::AGE + Duration::from_millis(1),
+        ..prompt(0, 4_620, 2_048)
+    }];
+    let aged_view = StepView::new(&gens, &aged, limits()).unwrap();
+    let aged_decision = SetupAwarePartition::new(PartitionParams::shortest_first())
+        .plan(&aged_view, &very_slow_cost)
+        .unwrap();
+    assert_eq!(aged_decision.plan.chunks().len(), 1, "{aged_decision:?}");
+    assert_eq!(
+        aged_decision.plan.chunks()[0].tokens.get(),
+        MinChunk::DEFAULT.get()
+    );
+}
+
+#[test]
+fn aged_prompts_never_starve_across_slow_cost_models() {
+    let costs = [
+        FixedStepCost::GB10_QWEN35_4B,
+        FixedStepCost::linear(
+            StepCostTerms {
+                per_prompt_token: 1.9,
+                ..StepCostTerms::GB10_QWEN35_4B
+            },
+            Ubatch::DEFAULT,
+        ),
+        FixedStepCost::linear(
+            StepCostTerms {
+                per_prompt_token: 10.0,
+                ..StepCostTerms::GB10_QWEN35_4B
+            },
+            Ubatch::DEFAULT,
+        ),
+    ];
+    let policies = [
+        PartitionParams::shortest_first(),
+        PartitionParams::co_finish(),
+    ];
+    let mut cases = Cases(0x71fe_5eed_u64);
+    let mut checked = 0;
+    let step_limits = limits();
+    (0..500).for_each(|_| {
+        let (gens, mut waiting) = random_view(&mut cases);
+        if gens.len() >= step_limits.lanes.get() || waiting.is_empty() {
+            return;
+        }
+        // Make at least one offered prompt aged past PartitionParams::AGE.
+        let Some(first_offered) = waiting.iter_mut().find(|p| p.offer.is_some()) else {
+            return;
+        };
+        first_offered.waited = PartitionParams::AGE + Duration::from_millis(1);
+        let Ok(view) = StepView::new(&gens, &waiting, step_limits) else {
+            return;
+        };
+        let room = step_limits.step_tokens.get().saturating_sub(gens.len());
+        let any_legal_aged = waiting.iter().any(|p| {
+            p.waited > PartitionParams::AGE
+                && p.offer.is_some_and(|offer| {
+                    let min_tokens = step_limits.min_chunk.get().max(offer.floor());
+                    let grid = step_limits.grid.get();
+                    let tokens = if offer.tokens() <= min_tokens {
+                        offer.tokens()
+                    } else {
+                        ((p.done + min_tokens).div_ceil(grid) * grid)
+                            .saturating_sub(p.done)
+                            .min(offer.tokens())
+                    };
+                    tokens <= room
+                })
+        });
+        if !any_legal_aged {
+            return;
+        }
+        for cost in &costs {
+            for &params in &policies {
+                let decision = SetupAwarePartition::new(params).plan(&view, cost).unwrap();
+                assert!(
+                    !decision.plan.chunks().is_empty(),
+                    "aged prompt starved under {} with {:?}: {:?}",
+                    SetupAwarePartition::new(params).name(),
+                    cost.terms.per_prompt_token,
+                    decision
+                );
+                let rebuilt = StepPlan::new(
+                    &view,
+                    decision.plan.decode(),
+                    decision.plan.chunks().to_vec(),
+                    decision.plan.held().to_vec(),
+                );
+                assert_eq!(rebuilt.as_ref(), Ok(&decision.plan));
+                checked += 1;
+            }
+        }
+    });
+    assert!(checked > 1_000, "only checked {checked} cases");
 }

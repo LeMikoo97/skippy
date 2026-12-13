@@ -20,6 +20,7 @@ pub(super) fn direct_iteration(session_id: &str, token_count: usize) -> DirectIt
         deadline: None,
         cancellation: None,
         before_execute: None,
+        reservation: None,
         enqueued_at: Instant::now(),
         reply: reply.into(),
     }
@@ -305,6 +306,7 @@ fn server_scheduler_worker_batches_and_completes_default_generations() {
     let (reply_b, events_b) = std_mpsc::channel();
     worker.submit(ScheduledRequest {
         id: "a".into(),
+        priority: 0,
         prompt_tokens: vec![1, 2],
         max_tokens: 1,
         sampling: None,
@@ -316,6 +318,7 @@ fn server_scheduler_worker_batches_and_completes_default_generations() {
     });
     worker.submit(ScheduledRequest {
         id: "b".into(),
+        priority: 0,
         prompt_tokens: vec![3, 4],
         max_tokens: 1,
         sampling: None,
@@ -415,6 +418,7 @@ fn token_control_is_applied_without_blocking_the_scheduler_iteration() {
     let (reply, events) = std_mpsc::channel();
     worker.submit(ScheduledRequest {
         id: "slow-consumer".into(),
+        priority: 0,
         prompt_tokens: vec![1],
         max_tokens: 2,
         sampling: None,
@@ -876,8 +880,10 @@ fn direct_and_planned_work_alternate_without_starvation() {
     assert!(!should_serve_direct(false, false, false));
 }
 
-#[test]
-fn bounded_command_queue_fails_closed_with_overload() {
+/// A scheduler with no worker whose one-command queue is already full. Take
+/// the occupying command off the receiver before dropping the scheduler,
+/// whose drop sends a shutdown and would otherwise wait for room.
+fn scheduler_with_full_queue() -> (IterationScheduler, std_mpsc::Receiver<SchedulerCommand>) {
     let (commands, receiver) = std_mpsc::sync_channel(1);
     commands
         .send(SchedulerCommand::Cancel("occupy-queue".into()))
@@ -891,11 +897,38 @@ fn bounded_command_queue_fails_closed_with_overload() {
             worker: Mutex::new(None),
         }),
     };
+    (scheduler, receiver)
+}
+
+#[test]
+fn bounded_command_queue_fails_closed_with_overload() {
+    let (scheduler, receiver) = scheduler_with_full_queue();
 
     let error = scheduler
-        .enqueue_command(SchedulerCommand::Cancel("rejected".into()))
+        .enqueue_command(
+            SchedulerCommand::Cancel("rejected".into()),
+            WhenQueueFull::Refuse,
+        )
         .unwrap_err();
     assert!(error.to_string().contains("generation queue is full"));
+    let error = scheduler
+        .generate(
+            ScheduledGenerationRequest {
+                id: "new-generation",
+                priority: 0,
+                prompt_tokens: &[1],
+                max_tokens: 1,
+                sampling: None,
+                chat_sampling_metadata: None,
+                cancellation: None,
+            },
+            |_| Ok(TokenControl::Continue),
+        )
+        .unwrap_err();
+    assert!(
+        error.to_string().contains("generation queue is full"),
+        "a new generation is still refused on a full queue: {error}"
+    );
 
     receiver.try_recv().unwrap();
     drop(scheduler);
@@ -903,6 +936,69 @@ fn bounded_command_queue_fails_closed_with_overload() {
         receiver.try_recv(),
         Ok(SchedulerCommand::Shutdown)
     ));
+}
+
+#[test]
+fn admitted_work_waits_for_room_in_a_full_command_queue() {
+    let runtime = Arc::new(Mutex::new(RuntimeState::new_modelless_for_test(1)));
+    let (scheduler, receiver) = scheduler_with_full_queue();
+
+    thread::scope(|scope| {
+        let waiting = scope.spawn(|| scheduler.execute_runtime("waits-for-room", |_| Ok(7)));
+        thread::sleep(Duration::from_millis(50));
+        assert!(
+            !waiting.is_finished(),
+            "admitted work gave up on a full queue instead of waiting for room"
+        );
+        assert!(matches!(receiver.recv(), Ok(SchedulerCommand::Cancel(_))));
+        let Ok(SchedulerCommand::ExecuteRuntime(operation)) =
+            receiver.recv_timeout(Duration::from_secs(1))
+        else {
+            panic!("the waiting operation never reached the queue");
+        };
+        (operation.run)(&runtime);
+        assert_eq!(waiting.join().unwrap().unwrap(), 7);
+    });
+}
+
+#[test]
+fn waiting_for_room_ends_at_the_deadline_or_on_cancellation() {
+    let (scheduler, receiver) = scheduler_with_full_queue();
+
+    let error = scheduler
+        .execute_runtime_timed_bounded(
+            "waits-until-deadline",
+            "request-1".to_string(),
+            Instant::now() + Duration::from_millis(20),
+            None,
+            |_| Ok(()),
+        )
+        .unwrap_err();
+    assert!(error.to_string().contains("deadline exceeded"), "{error}");
+
+    let cancellation = skippy_inference_api::CancellationToken::new();
+    let error = thread::scope(|scope| {
+        let waiting = scope.spawn(|| {
+            let channel = scheduler.direct_iteration_channel();
+            scheduler.execute_iteration_on(
+                &channel,
+                "decoding-session",
+                &[1],
+                &[],
+                None,
+                true,
+                IterationWork::Generation,
+                None,
+                Some(&cancellation),
+            )
+        });
+        thread::sleep(Duration::from_millis(20));
+        cancellation.cancel();
+        waiting.join().unwrap().unwrap_err()
+    });
+    assert!(error.to_string().contains("cancelled"), "{error}");
+
+    receiver.try_recv().unwrap();
 }
 
 #[test]
@@ -955,6 +1051,7 @@ fn worker_panic_is_contained_and_fails_active_requests() {
     commands
         .send(SchedulerCommand::Submit(ScheduledRequest {
             id: "panic-contained".into(),
+            priority: 0,
             prompt_tokens: vec![1],
             max_tokens: 1,
             sampling: None,
@@ -1223,6 +1320,12 @@ fn direct_iterations_in_a_panicking_batch_get_an_error() {
     });
 
     let mut request = direct_iteration(PANICKING_DIRECT_SESSION, 1);
+    let session = Arc::new(crate::stage_session::StageSession::new(1));
+    request.reservation = Some(
+        session
+            .reserve(crate::stage_session::StageWork::Prefill(1))
+            .unwrap(),
+    );
     let (reply, result) = std_mpsc::sync_channel(1);
     let waiter_reply = reply.clone();
     request.reply = reply.into();
@@ -1233,6 +1336,7 @@ fn direct_iterations_in_a_panicking_batch_get_an_error() {
         .recv_timeout(Duration::from_secs(5))
         .expect("a request in a panicking batch must get an answer");
     assert!(outcome.is_err());
+    assert_eq!(session.close(), crate::stage_session::StageUsage::default());
     drop(waiter_reply);
 
     commands.send(SchedulerCommand::Shutdown).unwrap();

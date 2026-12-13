@@ -3282,6 +3282,34 @@ BorrowedEmbedResult borrowed_session_embed(const BorrowedLlamaModel* /*model*/,
     });
 }
 
+BorrowedEmbedBatchCapacityResult
+borrowed_session_embed_batch_capacity(const BorrowedLlamaModel* /*model*/,
+                                      const BorrowedLlamaContext* /*ctx*/,
+                                      std::uint32_t /*lane_count*/) noexcept {
+    return guarded<BorrowedEmbedBatchCapacityResult>([] {
+        return BorrowedEmbedBatchCapacityResult{
+            .status = BorrowedWorkloadStatus::Unsupported,
+            .max_inputs = 0,
+            .max_tokens = 0,
+            .error = rust::String::lossy(kCoreOnly),
+        };
+    });
+}
+
+BorrowedEmbedResult borrowed_session_embed_batch(
+    const BorrowedLlamaModel* /*model*/, BorrowedLlamaContext* /*ctx*/, std::int32_t /*seq_id*/,
+    std::uint32_t /*lane_count*/, rust::Slice<const std::int32_t> /*tokens*/,
+    rust::Slice<const std::size_t> /*token_counts*/, std::size_t /*dimensions*/) noexcept {
+    return guarded<BorrowedEmbedResult>([] {
+        return BorrowedEmbedResult{
+            .status = BorrowedWorkloadStatus::Unsupported,
+            .dimensions = 0,
+            .values = {},
+            .error = rust::String::lossy(kCoreOnly),
+        };
+    });
+}
+
 // NOLINTNEXTLINE(bugprone-easily-swappable-parameters): cxx bridge signature fixed by skippy-sys/src/lib.rs
 BorrowedRerankResult borrowed_session_rerank(const BorrowedLlamaModel* /*model*/,
                                              BorrowedLlamaContext* /*ctx*/, std::int32_t /*seq_id*/,
@@ -3464,6 +3492,14 @@ BorrowedStateOpResult
 borrowed_context_import_kv_page(BorrowedLlamaContext* /*ctx*/, BorrowedKvImportTarget /*target*/,
                                 const BorrowedKvPageDesc& /*desc*/,
                                 rust::Slice<const std::uint8_t> /*payload*/) noexcept {
+    return guarded<BorrowedStateOpResult>([] { return state_core_only<BorrowedStateOpResult>(); });
+}
+
+BorrowedStateOpResult
+borrowed_context_import_kv_page_chunks(BorrowedLlamaContext* /*ctx*/,
+                                       BorrowedKvImportTarget /*target*/,
+                                       const BorrowedKvPageDesc& /*desc*/,
+                                       rust::Slice<const BorrowedKvPageChunk> /*chunks*/) noexcept {
     return guarded<BorrowedStateOpResult>([] { return state_core_only<BorrowedStateOpResult>(); });
 }
 
@@ -3738,6 +3774,13 @@ BorrowedKvPageExportResult ResidentPrefixCacheHandle::export_resident_kv_page_in
         [] { return state_core_only<BorrowedKvPageExportResult>(); });
 }
 
+BorrowedKvPageExportResult ResidentPrefixCacheHandle::export_resident_kv_page_component_into(
+    BorrowedLlamaContext* /*ctx*/, std::int32_t /*cache_seq_id*/, BorrowedKvPageQuery /*query*/,
+    std::uint32_t /*role*/, rust::Slice<std::uint8_t> /*output*/) noexcept {
+    return guarded<BorrowedKvPageExportResult>(
+        [] { return state_core_only<BorrowedKvPageExportResult>(); });
+}
+
 BorrowedStateBytesResult ResidentPrefixCacheHandle::resident_recurrent_state_size(
     const BorrowedLlamaContext* /*ctx*/, std::int32_t /*cache_seq_id*/) const noexcept {
     return guarded<BorrowedStateBytesResult>(
@@ -3749,6 +3792,12 @@ BorrowedStateBytesResult ResidentPrefixCacheHandle::export_resident_recurrent_st
     rust::Slice<std::uint8_t> /*output*/) noexcept {
     return guarded<BorrowedStateBytesResult>(
         [] { return state_core_only<BorrowedStateBytesResult>(); });
+}
+
+BorrowedStateOpResult ResidentPrefixCacheHandle::copy_resident_recurrent_range(
+    BorrowedLlamaContext* /*ctx*/, std::int32_t /*cache_seq_id*/, std::size_t /*offset*/,
+    rust::Slice<std::uint8_t> /*output*/) noexcept {
+    return guarded<BorrowedStateOpResult>([] { return state_core_only<BorrowedStateOpResult>(); });
 }
 
 // --- VerifyWindow & MTP Native (SKIPPY_SYS_CORE_ONLY) ---
@@ -5909,6 +5958,89 @@ BorrowedEmbedResult borrowed_session_embed(const BorrowedLlamaModel* model,
     });
 }
 
+BorrowedEmbedBatchCapacityResult
+borrowed_session_embed_batch_capacity(const BorrowedLlamaModel* model,
+                                      const BorrowedLlamaContext* ctx,
+                                      std::uint32_t lane_count) noexcept {
+    return guarded<BorrowedEmbedBatchCapacityResult>([&] {
+        const auto limits =
+            skippy::llama::borrowed_session_embed_batch_capacity(model, ctx, lane_count);
+        if (!limits) {
+            auto failed =
+                borrowed_workload_failed<BorrowedEmbedBatchCapacityResult>(limits.error());
+            failed.max_inputs = 0;
+            failed.max_tokens = 0;
+            return failed;
+        }
+        return BorrowedEmbedBatchCapacityResult{
+            .status = BorrowedWorkloadStatus::Ok,
+            .max_inputs = limits->max_inputs,
+            .max_tokens = limits->max_tokens,
+            .error = {},
+        };
+    });
+}
+
+BorrowedEmbedResult borrowed_session_embed_batch(const BorrowedLlamaModel* model,
+                                                 BorrowedLlamaContext* ctx, std::int32_t seq_id,
+                                                 std::uint32_t lane_count,
+                                                 rust::Slice<const std::int32_t> tokens,
+                                                 rust::Slice<const std::size_t> token_counts,
+                                                 std::size_t dimensions) noexcept {
+    return guarded<BorrowedEmbedResult>([&] {
+        const auto info = skippy::llama::borrowed_model_workload_info(model, ctx);
+        if (!info) return borrowed_workload_failed<BorrowedEmbedResult>(info.error());
+        if (info->kind != skippy::WorkloadKind::Embedding) {
+            return borrowed_workload_failed<BorrowedEmbedResult>(
+                skippy::llama::BorrowedWorkloadFailure{
+                    .code = skippy::llama::BorrowedWorkloadErrorCode::Unsupported,
+                    .message = "model does not implement the requested workload",
+                });
+        }
+        if (token_counts.empty()) {
+            return borrowed_workload_failed<BorrowedEmbedResult>(
+                skippy::llama::BorrowedWorkloadFailure{
+                    .code = skippy::llama::BorrowedWorkloadErrorCode::InvalidArgument,
+                    .message = "at least one embedding input is required",
+                });
+        }
+        if (info->output_dimensions == 0) {
+            return borrowed_workload_failed<BorrowedEmbedResult>(
+                skippy::llama::BorrowedWorkloadFailure{
+                    .code = skippy::llama::BorrowedWorkloadErrorCode::ModelError,
+                    .message = "model has no embedding output dimensions",
+                });
+        }
+        if (dimensions < info->output_dimensions) {
+            BorrowedEmbedResult small = borrowed_workload_failed<BorrowedEmbedResult>(
+                skippy::llama::BorrowedWorkloadFailure{
+                    .code = skippy::llama::BorrowedWorkloadErrorCode::BufferTooSmall,
+                    .message = "embedding output buffer holds too few rows",
+                });
+            small.dimensions = info->output_dimensions;
+            return small;
+        }
+
+        std::vector<Token> scratch;
+        std::vector<float> output(token_counts.size() * info->output_dimensions);
+        const auto written_dim = skippy::llama::borrowed_session_embed_batch(
+            model, ctx,
+            skippy::llama::BorrowedEmbedTarget{.seq_id = seq_id, .lane_count = lane_count},
+            as_tokens(tokens, scratch),
+            std::span<const std::size_t>{token_counts.data(), token_counts.size()}, output);
+        if (!written_dim) {
+            return borrowed_workload_failed<BorrowedEmbedResult>(written_dim.error());
+        }
+
+        BorrowedEmbedResult result{};
+        result.status = BorrowedWorkloadStatus::Ok;
+        result.dimensions = *written_dim;
+        result.values.reserve(output.size());
+        std::ranges::copy(output, std::back_inserter(result.values));
+        return result;
+    });
+}
+
 // NOLINTNEXTLINE(bugprone-easily-swappable-parameters): cxx bridge signature fixed by skippy-sys/src/lib.rs
 BorrowedRerankResult borrowed_session_rerank(const BorrowedLlamaModel* model,
                                              BorrowedLlamaContext* ctx, std::int32_t seq_id,
@@ -6716,6 +6848,39 @@ borrowed_context_import_kv_page(BorrowedLlamaContext* ctx, BorrowedKvImportTarge
     });
 }
 
+BorrowedStateOpResult
+borrowed_context_import_kv_page_chunks(BorrowedLlamaContext* ctx, BorrowedKvImportTarget target,
+                                       const BorrowedKvPageDesc& desc,
+                                       rust::Slice<const BorrowedKvPageChunk> chunks) noexcept {
+    return guarded<BorrowedStateOpResult>([&] {
+        static_assert(sizeof(BorrowedKvPageChunk) == sizeof(llama_kv_page_chunk));
+        static_assert(alignof(BorrowedKvPageChunk) == alignof(llama_kv_page_chunk));
+        static_assert(offsetof(BorrowedKvPageChunk, data) == offsetof(llama_kv_page_chunk, data));
+        static_assert(offsetof(BorrowedKvPageChunk, bytes) == offsetof(llama_kv_page_chunk, bytes));
+        const auto pos = skippy::SessionPosition::make(target.session_position);
+        if (!pos) {
+            return state_failed<BorrowedStateOpResult>(
+                skippy::llama::StateErrorCode::InvalidArgument,
+                "session position must be non-negative");
+        }
+        std::vector<std::span<const std::byte>> native_chunks;
+        native_chunks.reserve(chunks.size());
+        for (const BorrowedKvPageChunk& chunk : chunks) {
+            if (chunk.data == nullptr || chunk.bytes == 0U) {
+                return state_failed<BorrowedStateOpResult>(
+                    skippy::llama::StateErrorCode::InvalidArgument, "invalid KV page chunk");
+            }
+            // NOLINTNEXTLINE(skippy-no-raw-pointer): C ABI borrowed chunk pointer validated non-null above
+            native_chunks.emplace_back(static_cast<const std::byte*>(chunk.data), chunk.bytes);
+        }
+        const llama_kv_page_desc native_desc = from_ffi_kv_page_desc(desc);
+        const auto imported = skippy::llama::borrowed_import_kv_page_chunks(
+            ctx, skippy::SequenceId{target.seq_id}, *pos, native_desc, native_chunks);
+        if (!imported) return state_failed<BorrowedStateOpResult>(imported.error());
+        return BorrowedStateOpResult{.status = StateStatus::Ok, .error = {}};
+    });
+}
+
 BorrowedStateOpResult borrowed_context_import_cachegen_kv_page(
     BorrowedLlamaContext* ctx, BorrowedKvImportTarget target, const BorrowedKvPageDesc& desc,
     rust::Slice<const BorrowedCacheGenRecordV1> records) noexcept {
@@ -6907,6 +7072,31 @@ BorrowedKvPageExportResult ResidentPrefixCacheHandle::export_resident_kv_page_in
     });
 }
 
+BorrowedKvPageExportResult ResidentPrefixCacheHandle::export_resident_kv_page_component_into(
+    BorrowedLlamaContext* ctx, std::int32_t cache_seq_id, BorrowedKvPageQuery query,
+    std::uint32_t role, rust::Slice<std::uint8_t> output) noexcept {
+    return guarded<BorrowedKvPageExportResult>([&] {
+        if (role != LLAMA_KV_PAGE_COMPONENT_BASE && role != LLAMA_KV_PAGE_COMPONENT_SWA) {
+            return state_failed<BorrowedKvPageExportResult>(
+                skippy::llama::StateErrorCode::InvalidArgument, "invalid KV page component role");
+        }
+        const auto mapped_role = role == LLAMA_KV_PAGE_COMPONENT_BASE
+                                     ? skippy::KvPageComponentRole::Base
+                                     : skippy::KvPageComponentRole::Swa;
+        llama_kv_page_desc native_desc{};
+        const auto written = cache_.export_resident_kv_page_component_into(
+            ctx, cache_seq_id, mapped_role, to_kv_query(query), native_desc,
+            as_writable_bytes(output));
+        if (!written) return state_failed<BorrowedKvPageExportResult>(written.error());
+        return BorrowedKvPageExportResult{
+            .status = StateStatus::Ok,
+            .desc = to_ffi_kv_page_desc(native_desc),
+            .bytes = *written,
+            .error = {},
+        };
+    });
+}
+
 BorrowedStateBytesResult
 ResidentPrefixCacheHandle::resident_recurrent_state_size(const BorrowedLlamaContext* ctx,
                                                          std::int32_t cache_seq_id) const noexcept {
@@ -6933,6 +7123,17 @@ BorrowedStateBytesResult ResidentPrefixCacheHandle::export_resident_recurrent_st
             .bytes = *written,
             .error = {},
         };
+    });
+}
+
+BorrowedStateOpResult ResidentPrefixCacheHandle::copy_resident_recurrent_range(
+    BorrowedLlamaContext* ctx, std::int32_t cache_seq_id, std::size_t offset,
+    rust::Slice<std::uint8_t> output) noexcept {
+    return guarded<BorrowedStateOpResult>([&] {
+        const auto copied = cache_.copy_resident_recurrent_range(ctx, cache_seq_id, offset,
+                                                                 as_writable_bytes(output));
+        if (!copied) return state_failed<BorrowedStateOpResult>(copied.error());
+        return BorrowedStateOpResult{.status = StateStatus::Ok, .error = {}};
     });
 }
 

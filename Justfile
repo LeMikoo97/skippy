@@ -129,6 +129,10 @@ lint: llama-prepare
     @cargo clippy --workspace --all-targets -- -D warnings
     @cargo clippy --locked -p skippy -p skippy-sys --all-targets -- -D warnings
 
+# Dependency advisories (needs cargo-deny).
+deny:
+    @cargo deny check advisories
+
 test: skippy-api-test
     @cargo test --workspace --no-default-features
     @cargo test --locked -p skippy -p skippy-sys
@@ -683,6 +687,13 @@ release-select tag index:
 [positional-arguments]
 release-upload-plan directory remote:
     @"{{ automation_python }}" scripts/ci-release.py upload-plan "$@"
+
+# The stable tag GitHub-generated release notes (and the regrouping job's
+# commit range) compare against.
+release-notes-base tag:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    git tag --list 'v*' | {{ automation_python }} scripts/release-notes-base.py "{{ tag }}"
 
 inference-admit:
     @"{{ automation_python }}" scripts/inference-plan.py admit

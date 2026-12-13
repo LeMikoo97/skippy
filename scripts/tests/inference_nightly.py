@@ -30,7 +30,7 @@ def admissions_fixture():
 
 def trial(throughput, latency, requests):
     return {
-        "aiperf_version": "0.13.0", "is_complete": True, "error_summary": [],
+        "aiperf_version": "0.14.0", "is_complete": True, "error_summary": [],
         "metadata": {"submission_valid": True}, "request_error_rate": {"avg": 0},
         "request_count": {"avg": requests}, "output_token_throughput": {"avg": throughput},
         "time_to_first_token": {"p95": latency}, "inter_token_latency": {"p95": 10},

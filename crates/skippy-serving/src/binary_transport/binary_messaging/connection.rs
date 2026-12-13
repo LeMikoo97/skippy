@@ -54,9 +54,11 @@ use crate::binary_transport::stage_execution::{
     is_decode_frame_batch_candidate, is_decode_step_frame, last_stage_decode_batch_enabled,
 };
 use crate::binary_transport::stage_output_activation_capacity;
+use crate::binary_transport::work_admission::FrameAdmission;
 use crate::binary_transport::write_stage_message_conditioned;
 use crate::frontend::iteration_scheduler::IterationScheduler;
 use crate::kv_integration::KvStageIntegration;
+use crate::stage_session::StageSessions;
 use crate::telemetry::Telemetry;
 use crate::telemetry::now_unix_nanos;
 use anyhow::{Context, Result, bail};
@@ -78,6 +80,7 @@ use std::time::Instant;
 #[allow(clippy::too_many_arguments)]
 pub(super) fn handle_binary_connection(
     config: &StageConfig,
+    sessions: Option<&dyn StageSessions>,
     topology: Option<&StageTopology>,
     iteration_scheduler: &IterationScheduler,
     kv: Option<&Arc<KvStageIntegration>>,
@@ -102,6 +105,7 @@ pub(super) fn handle_binary_connection(
         ConnectionSessionTracker::new(next_connection_session_id(), session_ownership);
     let result = handle_binary_connection_messages(
         config,
+        sessions,
         topology,
         iteration_scheduler,
         kv,
@@ -136,6 +140,7 @@ pub(super) fn handle_binary_connection(
 #[allow(clippy::too_many_arguments)]
 fn handle_binary_connection_messages(
     config: &StageConfig,
+    sessions: Option<&dyn StageSessions>,
     topology: Option<&StageTopology>,
     iteration_scheduler: &IterationScheduler,
     kv: Option<&Arc<KvStageIntegration>>,
@@ -207,6 +212,7 @@ fn handle_binary_connection_messages(
         let recv_read_ms = elapsed_ms(recv_started);
         let message_start_unix_nanos = now_unix_nanos() as u64;
         let message_started = Instant::now();
+        let admission = FrameAdmission::resolve(sessions, &message)?;
         let session_id = binary_message_session_id(connection_session_id, &message);
         let session_key = session_id.to_string();
         session_tracker.touch_interruptible(&session_key, || {
@@ -316,6 +322,7 @@ fn handle_binary_connection_messages(
         if message.kind.is_prefix_cache_control() {
             handle_prefix_cache_control(
                 config,
+                &admission,
                 topology,
                 iteration_scheduler,
                 kv,
@@ -349,6 +356,7 @@ fn handle_binary_connection_messages(
             )?;
             let reply = super::readout::ReadoutStage {
                 config,
+                admission: &admission,
                 topology,
                 scheduler: iteration_scheduler,
                 downstream: downstream.as_mut(),
@@ -412,7 +420,10 @@ fn handle_binary_connection_messages(
         }
 
         let requires_predicted = message.kind.requires_predicted_reply();
-        let early_prefill_ack = message.kind.is_prefill() && !requires_predicted;
+        let prefill_ack = message.kind.is_prefill() && !requires_predicted;
+        // An admitted frame can still exceed its limit after prefix lookup.
+        // In this case use the ordinary post-execution acknowledgment.
+        let early_prefill_ack = sessions.is_none() && prefill_ack;
         let mut upstream_reply_start_unix_nanos = None;
         let mut upstream_reply_end_unix_nanos = None;
         let mut early_reply_ms = 0.0;
@@ -540,6 +551,7 @@ fn handle_binary_connection_messages(
                     0.0,
                 )
             } else {
+                let reservation = admission.reserve(executable_token_ids.len())?;
                 let input_decode_started = Instant::now();
                 let input = suffix_activation_frame(
                     input_activation_frame(config, topology, &mut message)?,
@@ -586,6 +598,7 @@ fn handle_binary_connection_messages(
                             sampling.as_ref(),
                             input,
                             true,
+                            reservation,
                         )
                         .map_err(|error| anyhow::anyhow!(format!("{error:#}")))
                         .context("execute batched binary decode frame")?;
@@ -732,6 +745,9 @@ fn handle_binary_connection_messages(
                         })
                         .map_err(|error| anyhow::anyhow!(format!("{error:#}")))
                         .with_context(|| execute_context)?;
+                    if let Some(reservation) = reservation {
+                        reservation.complete();
+                    }
                     runtime_lock_wait_ms = outcome.runtime_lock_wait_ms;
                     runtime_lock_hold_ms = outcome.runtime_lock_hold_ms;
                     runtime_lock_acquires = 1;
@@ -968,7 +984,7 @@ fn handle_binary_connection_messages(
             let forward_started = Instant::now();
             let async_verify_forward =
                 message.kind == WireMessageKind::VerifyWindow && max_inflight > 1;
-            if (async_prefill_forward && early_prefill_ack && max_deferred_prefill_replies > 0)
+            if (async_prefill_forward && prefill_ack && max_deferred_prefill_replies > 0)
                 || async_verify_forward
             {
                 forward_mode = "async_enqueue";

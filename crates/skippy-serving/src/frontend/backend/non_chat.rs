@@ -1,5 +1,76 @@
 use super::*;
 use crate::runtime_state::panic_recovery::lock_runtime;
+use skippy_inference_api::{
+    MAX_EMBEDDING_INPUT_TOKENS, MAX_EMBEDDING_REQUEST_TOKENS, embedding_input_error,
+};
+
+/// Refuse token ids the native vocabulary lookup cannot index, and bound the
+/// whole request, before any decode runs.
+///
+/// Callers may supply token ids directly, so this is the only place that
+/// separates a client mistake (400) from a backend fault (502). The native
+/// decoder is only reached once every id is inside the vocabulary.
+pub(super) fn validate_embedding_tokens(
+    inputs: &[Vec<i32>],
+    vocabulary_size: usize,
+    batched: bool,
+) -> InferenceResult<()> {
+    let mut total = 0usize;
+    for (index, tokens) in inputs.iter().enumerate() {
+        let member = batched.then_some(index);
+        if tokens.is_empty() {
+            return Err(embedding_input_error(
+                member,
+                "array tokens cannot be empty",
+            ));
+        }
+        if let Some(token) = tokens
+            .iter()
+            .copied()
+            .find(|token| usize::try_from(*token).map_or(true, |token| token >= vocabulary_size))
+        {
+            return Err(embedding_input_error(
+                member,
+                format!("token id {token} is outside the vocabulary of {vocabulary_size} tokens"),
+            ));
+        }
+        total = total.saturating_add(tokens.len());
+    }
+    if total > MAX_EMBEDDING_REQUEST_TOKENS {
+        return Err(InferenceError::invalid_request(format!(
+            "Requested {total} tokens, max {MAX_EMBEDDING_REQUEST_TOKENS} tokens per request"
+        ))
+        .with_code("max_tokens_per_request")
+        .with_param("input"));
+    }
+    Ok(())
+}
+
+/// Refuse an input longer than the batch the model can decode in one pass or
+/// OpenAI's documented per-input length, and state whichever limit applies so
+/// the client need not probe for it.
+pub(super) fn validate_embedding_token_capacity(
+    inputs: &[Vec<i32>],
+    input_limit: usize,
+    batched: bool,
+) -> InferenceResult<()> {
+    // Text is measured here, after tokenization. A model whose decode batch is
+    // shorter than OpenAI's documented limit bounds the request itself; the
+    // documented limit bounds a request whose model could take more.
+    let limit = input_limit.min(MAX_EMBEDDING_INPUT_TOKENS);
+    for (index, tokens) in inputs.iter().enumerate() {
+        if tokens.len() > limit {
+            return Err(embedding_input_error(
+                batched.then_some(index),
+                format!(
+                    "maximum input length is {limit} tokens; this input has {}",
+                    tokens.len()
+                ),
+            ));
+        }
+    }
+    Ok(())
+}
 
 /// Reject an invalid model descriptor before allocating any embedding sessions.
 pub(super) fn embedding_output_dimensions(dimensions: u32) -> InferenceResult<usize> {
@@ -46,6 +117,78 @@ where
         results.push(run_item(item)?);
     }
     Ok(results)
+}
+
+/// One unit of embedding work handed to the runner.
+pub(super) enum EmbeddingRun<'a> {
+    /// Inputs decoded together under one native packed decode.
+    Pack(&'a [&'a [i32]]),
+    /// One input too long for the pack budget, decoded on its own.
+    Single(&'a [i32]),
+}
+
+/// Decode embedding inputs in packed batches, stopping between decodes when the
+/// request is cancelled.
+///
+/// A pack carries at most `max_inputs` inputs and `pack_tokens` tokens, which is
+/// what one native packed decode admits. An input longer than that decodes on
+/// its own, because a batch cannot share its mask. Inputs keep their request
+/// index, so the response order does not depend on how the batches fell. One
+/// runner closure handles both shapes, so the caller keeps a single mutable
+/// borrow of the runtime across the whole request.
+pub(super) fn collect_packed_embeddings(
+    inputs: &[Vec<i32>],
+    max_inputs: usize,
+    pack_tokens: usize,
+    cancellation: &skippy_inference_api::CancellationToken,
+    run: &mut dyn FnMut(EmbeddingRun<'_>) -> anyhow::Result<Vec<Vec<f32>>>,
+) -> anyhow::Result<Vec<Embedding>> {
+    let mut embeddings = Vec::with_capacity(inputs.len());
+    let mut at = 0usize;
+    while at < inputs.len() {
+        // Native calls cannot be interrupted mid-decode; stop before the next
+        // one so a disconnected client does not hold the runtime for a batch.
+        if cancellation.is_cancelled() {
+            return Err(request_cancelled_error().into());
+        }
+        let end;
+        let vectors = if inputs[at].len() > pack_tokens {
+            // The pack budget trades attention work for fewer native decodes;
+            // it is not a capacity limit, so a longer input decodes alone and
+            // is bounded only by what the lane itself admits.
+            end = at + 1;
+            run(EmbeddingRun::Single(&inputs[at]))?
+        } else {
+            let mut stop = at;
+            let mut tokens = 0usize;
+            while stop < inputs.len() && stop - at < max_inputs {
+                let next = tokens + inputs[stop].len();
+                if next > pack_tokens {
+                    break;
+                }
+                tokens = next;
+                stop += 1;
+            }
+            end = stop;
+            let pack: Vec<&[i32]> = inputs[at..end].iter().map(Vec::as_slice).collect();
+            run(EmbeddingRun::Pack(&pack))?
+        };
+        if vectors.len() != end - at {
+            anyhow::bail!(
+                "native embedding decode returned {} vectors for {} inputs",
+                vectors.len(),
+                end - at
+            );
+        }
+        for (offset, values) in vectors.into_iter().enumerate() {
+            embeddings.push(Embedding {
+                values,
+                index: at + offset,
+            });
+        }
+        at = end;
+    }
+    Ok(embeddings)
 }
 
 /// Preserve structured frontend errors while adding context to native failures.
@@ -197,28 +340,40 @@ impl StageOpenAiBackend {
         Ok(info)
     }
 
-    /// Tokenize text batches with the loaded vocabulary, preserving supplied token IDs.
+    /// Tokenize text batches with the loaded vocabulary, preserving supplied
+    /// token IDs. Returns the inputs and whether they came from a batch, so a
+    /// refusal can name the member only when there is more than one.
     pub(super) fn prepare_embedding_inputs(
         &self,
         request: EmbeddingsRequest,
-    ) -> InferenceResult<Vec<Vec<i32>>> {
+    ) -> InferenceResult<(Vec<Vec<i32>>, bool)> {
         let reader = lock_runtime(&self.runtime).model.reader();
-        match request.input {
-            EmbeddingInput::Text(text) => reader
-                .tokenize(&text, true)
-                .map(|tokens| vec![tokens])
-                .map_err(|error| InferenceError::backend(format!("tokenize embedding: {error:#}"))),
-            EmbeddingInput::Texts(texts) => texts
-                .into_iter()
-                .map(|text| {
-                    reader.tokenize(&text, true).map_err(|error| {
-                        InferenceError::backend(format!("tokenize embedding: {error:#}"))
+        let (inputs, batched) = match request.input {
+            EmbeddingInput::Text(text) => (
+                vec![reader.tokenize(&text, true).map_err(|error| {
+                    InferenceError::backend(format!("tokenize embedding: {error:#}"))
+                })?],
+                false,
+            ),
+            EmbeddingInput::Texts(texts) => (
+                texts
+                    .into_iter()
+                    .map(|text| {
+                        reader.tokenize(&text, true).map_err(|error| {
+                            InferenceError::backend(format!("tokenize embedding: {error:#}"))
+                        })
                     })
-                })
-                .collect(),
-            EmbeddingInput::Tokens(tokens) => Ok(vec![tokens]),
-            EmbeddingInput::TokenArrays(tokens) => Ok(tokens),
-        }
+                    .collect::<InferenceResult<Vec<_>>>()?,
+                true,
+            ),
+            EmbeddingInput::Tokens(tokens) => (vec![tokens], false),
+            EmbeddingInput::TokenArrays(tokens) => (tokens, true),
+        };
+        let vocabulary_size = reader.vocabulary_size().map_err(|error| {
+            InferenceError::backend(format!("read embedding vocabulary: {error:#}"))
+        })?;
+        validate_embedding_tokens(&inputs, vocabulary_size, batched)?;
+        Ok((inputs, batched))
     }
 
     /// Execute admitted blocking work with cancellation, slot ownership, and cleanup.
@@ -373,10 +528,94 @@ mod tests {
     }
 
     use super::{
-        audio_text_instruction, audio_text_user_message, audio_transcript_text,
-        collect_workload_batch, validate_speech_voice, workload_error,
+        EmbeddingRun, audio_text_instruction, audio_text_user_message, audio_transcript_text,
+        collect_packed_embeddings, collect_workload_batch, validate_speech_voice, workload_error,
     };
-    use skippy_inference_api::{AudioTranscriptionRequest, MessageContent};
+    use skippy_inference_api::{AudioTranscriptionRequest, CancellationToken, MessageContent};
+
+    #[test]
+    /// A request longer than one packed decode splits into packs that respect
+    /// both limits and keeps every input at its request index.
+    fn packed_embeddings_respect_both_limits_and_keep_request_order() {
+        let inputs = vec![vec![1_i32, 2, 3], vec![4, 5, 6], vec![7, 8], vec![9]];
+        let mut packs = Vec::new();
+        let embeddings =
+            collect_packed_embeddings(&inputs, 2, 6, &CancellationToken::new(), &mut |work| {
+                let EmbeddingRun::Pack(pack) = work else {
+                    unreachable!("no input exceeds the pack budget")
+                };
+                packs.push(pack.iter().map(|input| input.to_vec()).collect::<Vec<_>>());
+                Ok(pack.iter().map(|input| vec![input.len() as f32]).collect())
+            })
+            .unwrap();
+        assert_eq!(
+            packs,
+            vec![
+                vec![vec![1, 2, 3], vec![4, 5, 6]],
+                vec![vec![7, 8], vec![9]],
+            ]
+        );
+        let indexes: Vec<usize> = embeddings.iter().map(|embedding| embedding.index).collect();
+        assert_eq!(indexes, vec![0, 1, 2, 3]);
+        assert_eq!(embeddings[3].values, vec![1.0]);
+    }
+
+    #[test]
+    /// A cancelled request must not decode another pack.
+    fn packed_embeddings_stop_between_packs_when_cancelled() {
+        let cancellation = CancellationToken::new();
+        cancellation.cancel();
+        let calls = std::cell::Cell::new(0_usize);
+        let error = collect_packed_embeddings(&[vec![1_i32]], 1, 4, &cancellation, &mut |_| {
+            calls.set(calls.get() + 1);
+            Ok(vec![vec![1.0]])
+        })
+        .unwrap_err();
+        assert_eq!(calls.get(), 0);
+        assert!(error.to_string().contains("cancelled"));
+    }
+
+    #[test]
+    /// An input longer than a pack decodes alone and keeps its request index.
+    fn packed_embeddings_decode_an_input_over_the_pack_budget_alone() {
+        let inputs = vec![vec![1_i32, 2, 3], vec![4, 5], vec![6, 7]];
+        let mut singles = Vec::new();
+        let embeddings =
+            collect_packed_embeddings(&inputs, 4, 2, &CancellationToken::new(), &mut |work| {
+                match work {
+                    EmbeddingRun::Pack(pack) => {
+                        Ok(pack.iter().map(|input| vec![input.len() as f32]).collect())
+                    }
+                    EmbeddingRun::Single(tokens) => {
+                        singles.push(tokens.to_vec());
+                        Ok(vec![vec![99.0]])
+                    }
+                }
+            })
+            .unwrap();
+        assert_eq!(singles, vec![vec![1, 2, 3]]);
+        let indexes: Vec<usize> = embeddings.iter().map(|embedding| embedding.index).collect();
+        assert_eq!(indexes, vec![0, 1, 2]);
+        assert_eq!(embeddings[0].values, vec![99.0]);
+        assert_eq!(embeddings[2].values, vec![2.0]);
+    }
+
+    #[test]
+    /// A native decode that answers the wrong number of vectors is a hard error.
+    fn packed_embeddings_reject_a_short_native_result() {
+        let error = collect_packed_embeddings(
+            &[vec![1_i32], vec![2]],
+            4,
+            8,
+            &CancellationToken::new(),
+            &mut |_| Ok(Vec::new()),
+        )
+        .unwrap_err();
+        assert!(
+            error.to_string().contains("0 vectors for 2 inputs"),
+            "{error}"
+        );
+    }
 
     /// Construct a bounded transcription request for prompt and normalization tests.
     fn audio_request() -> AudioTranscriptionRequest {
@@ -493,6 +732,84 @@ mod tests {
         assert_eq!(
             workload_error(error).body().error.code.as_deref(),
             Some("request_cancelled")
+        );
+    }
+
+    #[test]
+    /// Refuse an id the native lookup cannot index, naming the member.
+    fn embedding_tokens_are_validated_against_the_vocabulary_before_decode() {
+        super::validate_embedding_tokens(&[vec![0, 31], vec![31]], 32, true)
+            .expect("ids below the vocabulary size are valid");
+        for (inputs, location) in [
+            (vec![vec![1], vec![0, 32]], "input[1]"),
+            (vec![vec![-1]], "input[0]"),
+        ] {
+            let error = super::validate_embedding_tokens(&inputs, 32, true)
+                .expect_err("out-of-vocabulary ids must be refused");
+            assert_eq!(error.status(), axum::http::StatusCode::BAD_REQUEST);
+            assert!(error.body().error.message.contains(location));
+            assert_eq!(error.body().error.param.as_deref(), Some(location));
+        }
+    }
+
+    #[test]
+    /// Refuse a request whose inputs sum past OpenAI's per-request token cap.
+    fn embedding_request_rejects_more_than_the_total_token_cap() {
+        let tokens = vec![0; 300_001];
+        let error = super::validate_embedding_tokens(&[tokens], 32, false)
+            .expect_err("oversized request must be refused");
+        assert_eq!(error.status(), axum::http::StatusCode::BAD_REQUEST);
+        assert_eq!(
+            error.body().error.code.as_deref(),
+            Some("max_tokens_per_request")
+        );
+    }
+
+    #[test]
+    /// Refuse an input longer than the decode capacity, and state the limit.
+    fn embedding_token_capacity_names_the_input_and_the_limit() {
+        super::validate_embedding_token_capacity(&[vec![0; 8]], 8, false)
+            .expect("an input at the limit is admitted");
+        let error = super::validate_embedding_token_capacity(&[vec![0; 9]], 8, false)
+            .expect_err("an input over the limit must be refused");
+        assert_eq!(error.status(), axum::http::StatusCode::BAD_REQUEST);
+        assert!(
+            error
+                .body()
+                .error
+                .message
+                .contains("maximum input length is 8")
+        );
+        assert_eq!(error.body().error.param.as_deref(), Some("input"));
+        let batched = super::validate_embedding_token_capacity(&[vec![0; 8], vec![0; 9]], 8, true)
+            .expect_err("the second member exceeds the limit");
+        assert!(batched.body().error.message.contains("input[1]"));
+    }
+
+    #[test]
+    /// A model whose batch could take more than OpenAI documents still stops at
+    /// the documented per-input length, and says so.
+    fn embedding_token_capacity_stops_at_the_documented_input_limit() {
+        use skippy_inference_api::MAX_EMBEDDING_INPUT_TOKENS;
+        super::validate_embedding_token_capacity(
+            &[vec![0; MAX_EMBEDDING_INPUT_TOKENS]],
+            MAX_EMBEDDING_INPUT_TOKENS * 2,
+            false,
+        )
+        .expect("an input at the documented limit is admitted");
+        let error = super::validate_embedding_token_capacity(
+            &[vec![0; MAX_EMBEDDING_INPUT_TOKENS + 1]],
+            MAX_EMBEDDING_INPUT_TOKENS * 2,
+            false,
+        )
+        .expect_err("an input over the documented limit must be refused");
+        assert_eq!(error.status(), axum::http::StatusCode::BAD_REQUEST);
+        assert_eq!(
+            error.body().error.message,
+            format!(
+                "Invalid 'input': maximum input length is {MAX_EMBEDDING_INPUT_TOKENS} tokens; this input has {}",
+                MAX_EMBEDDING_INPUT_TOKENS + 1
+            )
         );
     }
 

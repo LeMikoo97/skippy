@@ -124,10 +124,19 @@ borrowed_kv_page_layout(llama_context* ctx, SequenceId seq_id,
 borrowed_export_kv_page_into(llama_context* ctx, SequenceId seq_id, const KvPageQuerySpec& query,
                              llama_kv_page_desc& out_desc, std::span<std::byte> output) noexcept;
 
+[[nodiscard]] std::expected<std::size_t, StateFailure> borrowed_export_kv_page_component_into(
+    llama_context* ctx, SequenceId seq_id, KvPageComponentRole role, const KvPageQuerySpec& query,
+    llama_kv_page_desc& out_desc, std::span<std::byte> output) noexcept;
+
 [[nodiscard]] std::expected<void, StateFailure>
 borrowed_import_kv_page(llama_context* ctx, SequenceId seq_id, SessionPosition session_position,
                         const llama_kv_page_desc& desc,
                         std::span<const std::byte> payload) noexcept;
+
+[[nodiscard]] std::expected<void, StateFailure>
+borrowed_import_kv_page_chunks(llama_context* ctx, SequenceId seq_id,
+                               SessionPosition session_position, const llama_kv_page_desc& desc,
+                               std::span<const std::span<const std::byte>> chunks) noexcept;
 
 [[nodiscard]] std::expected<void, StateFailure>
 borrowed_import_cachegen_kv_page(llama_context* ctx, SequenceId seq_id,

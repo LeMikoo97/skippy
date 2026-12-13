@@ -404,6 +404,57 @@ impl StageSession {
         timed("llama_kv_page_import", || unsafe {
             skippy::borrowed_import_kv_page(ctx, seq_id, current_pos, &native_desc, payload)
         })?;
+        self.finish_kv_page_import(desc, current_pos)
+    }
+
+    /// Imports a raw page from borrowed chunks. Returns false when this
+    /// layout or backend needs the contiguous importer.
+    pub fn try_import_kv_page_chunks<'a>(
+        &mut self,
+        desc: &RuntimeKvPageDesc,
+        chunks: impl ExactSizeIterator<Item = &'a [u8]>,
+    ) -> Result<bool> {
+        if chunks.len() < 2 || desc.has_sliding_window_component() {
+            return Ok(false);
+        }
+        let mut raw_chunks = Vec::with_capacity(chunks.len());
+        let mut bytes = 0usize;
+        for chunk in chunks.filter(|chunk| !chunk.is_empty()) {
+            bytes = bytes
+                .checked_add(chunk.len())
+                .ok_or_else(|| anyhow::anyhow!("KV page chunk lengths overflow"))?;
+            raw_chunks.push(chunk);
+        }
+        desc.validate_payload(bytes)?;
+        if raw_chunks.len() < 2 {
+            return Ok(false);
+        }
+        let (ctx, seq_id) = self.borrowed_llama_context()?;
+        let current_pos = self.staged()?.position();
+        if desc.codec == skippy::KV_PAGE_CODEC_ISWA_COMPOSITE_V1
+            && (self.token_count != 0 || current_pos != 0)
+        {
+            anyhow::bail!("composite ISWA KV page import requires a fresh session");
+        }
+        let native_desc = desc.as_skippy();
+        match timed("llama_kv_page_import_chunks", || unsafe {
+            skippy::borrowed_import_kv_page_chunks(
+                ctx,
+                seq_id,
+                current_pos,
+                &native_desc,
+                &raw_chunks,
+            )
+        }) {
+            Ok(()) => {}
+            Err(error) if error.kind == skippy::StateErrorKind::Unsupported => return Ok(false),
+            Err(error) => return Err(anyhow::Error::from(error)),
+        }
+        self.finish_kv_page_import(desc, current_pos)?;
+        Ok(true)
+    }
+
+    fn finish_kv_page_import(&mut self, desc: &RuntimeKvPageDesc, current_pos: i32) -> Result<()> {
         let updated = self
             .token_count
             .max(desc.token_start.saturating_add(desc.token_count));
@@ -447,21 +498,7 @@ impl StageSession {
                 &records,
             )
         })?;
-        let updated = self
-            .token_count
-            .max(desc.token_start.saturating_add(desc.token_count));
-        let next_pos = current_pos
-            .max(0)
-            .max(i32::try_from(updated).unwrap_or(i32::MAX));
-        self.staged_mut()?
-            .set_position(next_pos)
-            .map_err(stage_error)?;
-        self.token_count = updated;
-        self.truncate_histories(updated);
-        self.sync_state_position(updated);
-        // Imported target state has no matching draft features.
-        self.dflash_after_replace();
-        Ok(())
+        self.finish_kv_page_import(desc, current_pos)
     }
 
     pub fn export_recurrent_state(&mut self) -> Result<Vec<u8>> {

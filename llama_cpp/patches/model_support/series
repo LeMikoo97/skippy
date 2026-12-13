@@ -19,3 +19,9 @@
 0019-muse-glimmer-retain-token-aware-turn-boundaries.patch
 0020-models-preserve-checkpoint-layouts-and-head-scales.patch
 0021-skippy-add-receipt-recorder-and-replay.patch
+0022-skippy-use-f32-matmuls-for-rocm-receipts.patch
+0023-skippy-use-f32-tile-attention-for-rocm-receipts.patch
+0024-skippy-import-raw-kv-pages-from-borrowed-chunks.patch
+0025-skippy-batch-native-kv-page-reads.patch
+0026-skippy-export-resident-kv-in-bounded-slices.patch
+0027-models-support-inkling2-recurrent-state-and-contracts.patch

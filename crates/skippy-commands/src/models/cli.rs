@@ -137,7 +137,7 @@ pub enum ModelsCommand {
         #[arg(long)]
         json: bool,
     },
-    /// Search for catalog models and downloadable GGUF artifacts on Hugging Face.
+    /// Search for catalog models and downloadable artifacts on Hugging Face.
     Search {
         /// Search terms.
         #[arg(required = true)]
@@ -145,6 +145,9 @@ pub enum ModelsCommand {
         /// Filter search results to GGUF artifacts (default).
         #[arg(long)]
         gguf: bool,
+        /// Search for complete ONNX bundles supported by Skippy.
+        #[arg(long, conflicts_with_all = ["gguf", "catalog"])]
+        onnx: bool,
         /// Search only the configured model catalog.
         #[arg(long)]
         catalog: bool,

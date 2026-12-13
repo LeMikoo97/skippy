@@ -113,7 +113,7 @@ test('changed-pin preparation requires isolated publisher authentication first',
   assert.match(preflight, /outputs\.validate == 'true' && needs\.resolve\.outputs\.changed == 'true'/);
   assert.match(preflight, /bash scripts\/check-upgrade-publisher\.sh/);
   assert.match(preflight, /SKIPPY_UPGRADE_APP_KEY_CONFIGURED: \$\{\{ secrets\.SKIPPY_UPGRADE_APP_PRIVATE_KEY != '' \}\}/);
-  assert.match(preflight, /actions\/create-github-app-token@fee1f7d63c2ff003460e3d139729b119787bc349/);
+  assert.match(preflight, /actions\/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc/);
   assert.match(preflight, /repositories: skippy/);
   assert.match(preflight, /permission-contents: write/);
   assert.match(preflight, /permission-pull-requests: write/);

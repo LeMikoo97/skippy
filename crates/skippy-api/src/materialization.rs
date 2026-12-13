@@ -4,7 +4,9 @@ use anyhow::{Context, Result, bail};
 use sha2::{Digest, Sha256};
 use skippy_package_format::{
     Artifact as PackageV2Artifact, PackageManifest as PackageManifestV2,
-    stage_admission::StageAdmissionDescriptor as PackageV2StageAdmissionDescriptor,
+    stage_admission::{
+        ResolvedStageAdmission, StageAdmissionDescriptor as PackageV2StageAdmissionDescriptor,
+    },
 };
 use std::{
     fs,
@@ -30,7 +32,17 @@ pub fn ensure_package_manifest_sha(package_ref: &str, expected_sha256: &str) -> 
     Ok(())
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Calls to [`verify_package_v2_artifact`] on this thread, so tests can pin
+    /// how many hash passes a resolution does.
+    pub(crate) static ARTIFACT_VERIFICATIONS: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(0) };
+}
+
 pub fn verify_package_v2_artifact(package_dir: &Path, artifact: &PackageV2Artifact) -> Result<()> {
+    #[cfg(test)]
+    ARTIFACT_VERIFICATIONS.with(|count| count.set(count.get() + 1));
     let relative = safe_manifest_file_path(&artifact.path)?;
     let path = package_dir.join(&relative);
     let metadata = fs::metadata(&path)
@@ -87,34 +99,44 @@ pub fn resolve_local_package_stage(
     package_dir: &Path,
     admission: &PackageV2StageAdmissionDescriptor,
 ) -> Result<(String, Vec<PathBuf>, Option<PathBuf>)> {
-    let local_ref = package_dir.to_string_lossy().into_owned();
+    let manifest = read_local_package_manifest(package_dir)?;
+    let resolved = manifest
+        .resolve_stage_admission(admission)
+        .context("resolve exact package-v2 stage admission")?;
+    for artifact in &resolved.required_artifacts {
+        verify_package_v2_artifact(package_dir, artifact)?;
+    }
+    Ok(verified_stage_parts(package_dir, &manifest, &resolved))
+}
+
+/// Read a local package-v2 manifest and resolve its metadata carrier.
+pub(crate) fn read_local_package_manifest(package_dir: &Path) -> Result<PackageManifestV2> {
     let manifest_path = package_dir.join("model-package.json");
     let manifest_bytes = fs::read(&manifest_path)
         .with_context(|| format!("read package-v2 manifest {}", manifest_path.display()))?;
     let manifest: PackageManifestV2 =
         serde_json::from_slice(&manifest_bytes).context("parse package-v2 manifest")?;
-    let manifest =
-        skippy_model::package_carrier::resolve_package_carrier_from_dir(manifest, package_dir)
-            .context("resolve package-v2 metadata carrier")?;
-    let resolved = manifest
-        .resolve_stage_admission(admission)
-        .context("resolve exact package-v2 stage admission")?;
-    let required = resolved
-        .required_artifacts
-        .iter()
-        .map(|artifact| (*artifact).clone())
-        .collect::<Vec<_>>();
+    skippy_model::package_carrier::resolve_package_carrier_from_dir(manifest, package_dir)
+        .context("resolve package-v2 metadata carrier")
+}
 
-    for artifact in &required {
-        verify_package_v2_artifact(package_dir, artifact)?;
-    }
-
+/// Order the model parts and find the projector of a stage admission.
+///
+/// Every artifact in `resolved.required_artifacts` must already have passed
+/// [`verify_package_v2_artifact`]; this only builds paths.
+pub(crate) fn verified_stage_parts(
+    package_dir: &Path,
+    manifest: &PackageManifestV2,
+    resolved: &ResolvedStageAdmission<'_>,
+) -> (String, Vec<PathBuf>, Option<PathBuf>) {
+    let local_ref = package_dir.to_string_lossy().into_owned();
     let sidecar_ids = resolved
         .sidecars
         .iter()
         .map(|sidecar| sidecar.artifact.id.as_str())
         .collect::<std::collections::BTreeSet<_>>();
-    let mut model_artifacts = required
+    let mut model_artifacts = resolved
+        .required_artifacts
         .iter()
         .filter(|artifact| !sidecar_ids.contains(artifact.id.as_str()))
         .collect::<Vec<_>>();
@@ -134,7 +156,7 @@ pub fn resolve_local_package_stage(
         .iter()
         .find(|sidecar| sidecar.kind == skippy_package_format::SidecarKind::Mmproj)
         .map(|sidecar| package_dir.join(&sidecar.artifact.path));
-    Ok((local_ref, model_parts, projector))
+    (local_ref, model_parts, projector)
 }
 
 pub fn package_admission_descriptor(

@@ -81,7 +81,7 @@ struct CachedFileTarget<'a> {
     cache_dir: &'a Path,
     repo_folder: &'a str,
     revision: &'a str,
-    cached_ref: Option<&'a [u8]>,
+    cached_ref: Option<&'a cache::ObservedRef>,
     commit_hash: &'a str,
     filename: &'a str,
     etag: &'a str,
@@ -721,16 +721,14 @@ impl<T: RepoType> HFRepository<T> {
         let cached_ref = if pinned_revision {
             None
         } else {
-            cache::read_ref_bytes(cache_dir, repo_folder, revision)
-                .ok()
-                .flatten()
+            cache::observe_ref(cache_dir, repo_folder, revision)?
         };
         let cached_commit = if pinned_revision {
             Some(revision)
         } else {
             cached_ref
-                .as_deref()
-                .and_then(|bytes| cache::parse_ref_commit(bytes).ok())
+                .as_ref()
+                .and_then(|reference| reference.commit().ok())
         };
         let cached_version = if !force_download {
             cached_commit.and_then(|commit| {
@@ -769,7 +767,7 @@ impl<T: RepoType> HFRepository<T> {
                         cache_dir,
                         repo_folder,
                         revision,
-                        cached_ref.as_deref(),
+                        cached_ref.as_ref(),
                         &commit_hash,
                     )
                     .await?;
@@ -800,7 +798,7 @@ impl<T: RepoType> HFRepository<T> {
                 cache_dir,
                 repo_folder,
                 revision,
-                cached_ref.as_deref(),
+                cached_ref.as_ref(),
                 &head_response,
                 &repo_path,
                 &params.filename,
@@ -850,7 +848,7 @@ impl<T: RepoType> HFRepository<T> {
             cache_dir,
             repo_folder,
             revision,
-            cached_ref: cached_ref.as_deref(),
+            cached_ref: cached_ref.as_ref(),
             commit_hash: &commit_hash,
             filename: &params.filename,
             etag: &etag,
@@ -863,7 +861,7 @@ impl<T: RepoType> HFRepository<T> {
                     cache_dir,
                     repo_folder,
                     revision,
-                    cached_ref.as_deref(),
+                    cached_ref.as_ref(),
                     &commit_hash,
                 )
                 .await;
@@ -884,7 +882,7 @@ impl<T: RepoType> HFRepository<T> {
                         cache_dir,
                         repo_folder,
                         revision,
-                        cached_ref.as_deref(),
+                        cached_ref.as_ref(),
                         &commit_hash,
                     )
                     .await;
@@ -923,7 +921,7 @@ impl<T: RepoType> HFRepository<T> {
                     cache_dir,
                     repo_folder,
                     revision,
-                    cached_ref.as_deref(),
+                    cached_ref.as_ref(),
                     &commit_hash,
                 )
                 .await;
@@ -1488,9 +1486,9 @@ impl<T: RepoType> HFRepository<T> {
                     })
                     .cloned()
                     .collect();
-                if missing_metas.is_empty() {
+                let Some(first_missing) = missing_metas.first() else {
                     continue;
-                }
+                };
 
                 let blob = cache::blob_path(cache_dir, &repo_folder, &etag);
                 let lock = locks.get(&etag).ok_or_else(|| {
@@ -1519,19 +1517,15 @@ impl<T: RepoType> HFRepository<T> {
                 }
 
                 let new_blob = !blob.exists();
-                let representative = select_xet_group_metadata(&metas, &mut xet_size_errors)?;
+                let metadata = select_xet_group_metadata(&metas, &mut xet_size_errors)?;
+                let progress_filename = first_missing.filename.clone();
                 batch_files.push(crate::xet::XetBatchFile {
-                    hash: representative.xet_hash.as_ref().unwrap().clone(),
-                    file_size: representative.file_size,
+                    hash: metadata.xet_hash.as_ref().unwrap().clone(),
+                    file_size: metadata.file_size,
                     path: blob,
-                    filename: representative.filename.clone(),
+                    filename: progress_filename.clone(),
                 });
-                pending_groups.push((
-                    etag,
-                    new_blob,
-                    representative.filename.clone(),
-                    missing_metas,
-                ));
+                pending_groups.push((etag, new_blob, progress_filename, missing_metas));
             }
 
             if !locked_cached_progress.is_empty() {
@@ -1547,7 +1541,7 @@ impl<T: RepoType> HFRepository<T> {
             )
             .await?;
 
-            for (etag, new_blob, representative, metas) in pending_groups {
+            for (etag, new_blob, progress_filename, metas) in pending_groups {
                 let lock = locks.get(&etag).ok_or_else(|| {
                     HFError::Other(format!("missing cache lock for Xet ETag {etag}"))
                 })?;
@@ -1568,7 +1562,7 @@ impl<T: RepoType> HFRepository<T> {
                     if result.references_blob {
                         blob_must_be_preserved = true;
                     }
-                    if meta.filename != representative {
+                    if meta.filename != progress_filename {
                         params.progress.emit(DownloadEvent::Progress {
                             files: vec![FileProgress {
                                 filename: meta.filename,
@@ -1666,7 +1660,7 @@ async fn update_snapshot_ref(
     cache_dir: &Path,
     repo_folder: &str,
     revision: &str,
-    expected: Option<&[u8]>,
+    expected: Option<&cache::ObservedRef>,
     commit_hash: &str,
 ) {
     if let Err(error) =
@@ -1693,7 +1687,7 @@ async fn mark_no_exist_and_return_error(
     cache_dir: &Path,
     repo_folder: &str,
     revision: &str,
-    cached_ref: Option<&[u8]>,
+    cached_ref: Option<&cache::ObservedRef>,
     response: &reqwest::Response,
     repo_id: &str,
     filename: &str,

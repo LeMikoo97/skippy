@@ -33,14 +33,23 @@ pub(super) async fn responses(
         .get("previous_response_id")
         .and_then(Value::as_str)
         .map(ToString::to_string);
+    let class = crate::InferenceRequestClass::from_headers(&headers);
     let prepared = prepare_request(value, continuation, header_session, previous_response_id)?;
     match prepared.response_adapter() {
         ResponseAdapterMode::OpenAiResponsesStream => {
-            stream_responses(&state, &context, prepared).await
+            stream_responses(&state, &context, prepared, class).await
         }
         _ => {
             let (turn, request, trusted_agent_session, _) = prepared.into_execution_parts();
-            non_streaming_responses(&state, &context, request, trusted_agent_session, &turn).await
+            non_streaming_responses(
+                &state,
+                &context,
+                request,
+                class,
+                trusted_agent_session,
+                &turn,
+            )
+            .await
         }
     }
 }
@@ -63,10 +72,11 @@ pub(super) async fn responses_compact(
     let request: ChatCompletionRequest = serde_json::from_value(value).map_err(|error| {
         InferenceError::invalid_request(format!("invalid compact request: {error}"))
     })?;
+    let class = crate::InferenceRequestClass::from_headers(&headers);
     let mut request = GenerationRequest::from(request);
     request.validate()?;
     request.set_agent_session(None);
-    non_streaming_responses(&state, &context, request, false, &turn).await
+    non_streaming_responses(&state, &context, request, class, false, &turn).await
 }
 
 /// The caller scope of a direct HTTP request: loopback peers without
@@ -82,13 +92,14 @@ async fn stream_responses(
     state: &FrontendState,
     context: &InferenceLifecycleContext,
     prepared: PreparedResponsesTurn,
+    class: crate::InferenceRequestClass,
 ) -> Result<Response, InferenceError> {
     let executor = ResponsesSessionExecutor::new(
         state.backend.clone(),
         state.config.backend_timeout,
         state.config.lifecycle_observer.clone(),
     );
-    let mut execution = executor.start(prepared, context.clone()).await?;
+    let mut execution = executor.start(prepared, context.clone(), class).await?;
     let exchange_id = execution.exchange_id().map(ToString::to_string);
     let cancellation = execution.cancellation_token();
     let lifecycle = execution.lifecycle();
@@ -97,7 +108,7 @@ async fn stream_responses(
         execution
             .next_events()
             .await
-            .map(|events| (sse_events_with_done(events), execution))
+            .map(|events| (sse_events(events), execution))
     })
     .flat_map(stream::iter);
     let events = stream::iter(prelude).chain(body_events);
@@ -122,25 +133,15 @@ fn sse_events(events: Vec<ResponsesStreamEvent>) -> Vec<Result<Event, Infallible
         .collect()
 }
 
-fn sse_events_with_done(events: Vec<ResponsesStreamEvent>) -> Vec<Result<Event, Infallible>> {
-    let terminal = events
-        .iter()
-        .any(|event| matches!(event.event, "response.completed" | "response.incomplete"));
-    let mut framed = sse_events(events);
-    if terminal {
-        framed.push(done_event());
-    }
-    framed
-}
-
 async fn non_streaming_responses(
     state: &FrontendState,
     context: &InferenceLifecycleContext,
     request: GenerationRequest,
+    class: crate::InferenceRequestClass,
     trusted_agent_session: bool,
     turn: &ResponsesTurn,
 ) -> Result<Response, InferenceError> {
-    let backend_context = request_context(context, trusted_agent_session, false);
+    let backend_context = request_context(context, class, trusted_agent_session, false);
     let response = call_backend_with_context(
         state.config.lifecycle_observer.clone(),
         context,

@@ -24,7 +24,6 @@ pub(crate) use frame_operations::slice_activation_frame;
 pub(crate) mod lane_admission;
 mod lane_lifecycle;
 pub mod lifecycle;
-pub(crate) mod model_content;
 pub mod panic_recovery;
 mod receipt_turns;
 mod resident_prefix;
@@ -53,7 +52,6 @@ pub struct RuntimeLaunchOverrides {
 pub struct RuntimeState {
     pub model: StageModel,
     runtime_lane_admission: Arc<lane_admission::RuntimeLaneAdmission>,
-    pub(crate) verified_model_content: Option<Arc<model_content::VerifiedModelContent>>,
     pub(crate) generation_token_budget:
         Option<Arc<crate::frontend::admission::GenerationTokenBudget>>,
     compute_meter: Arc<crate::compute_meter::StageComputeMeter>,
@@ -103,6 +101,8 @@ pub struct RuntimeState {
     receipt_turns: receipt_turns::ReceiptTurns,
     /// Verifiable inference receipts, when the operator turned them on.
     receipts: Option<Arc<crate::receipts::StageReceipts>>,
+    prefix_capture: Option<resident_prefix::PrefixCaptureJob>,
+    next_prefix_capture: Option<resident_prefix::PrefixCaptureJob>,
     #[cfg(test)]
     modelless_for_test: bool,
     /// Lets modelless tests exercise a split DFlash final stage.
@@ -227,6 +227,28 @@ impl RuntimeState {
         Ok(embedding)
     }
 
+    /// Report how many inputs and tokens one packed embedding decode admits.
+    pub fn embed_batch_limits(&mut self, session_id: &str) -> Result<(usize, usize)> {
+        self.session(session_id)?.embed_batch_limits()
+    }
+
+    /// Execute a packed embedding decode in the caller's owned session and
+    /// account every token it consumed.
+    pub fn embed_batch(
+        &mut self,
+        session_id: &str,
+        inputs: &[&[i32]],
+        dimensions: usize,
+    ) -> Result<Vec<Vec<f32>>> {
+        let embeddings = self.session(session_id)?.embed_batch(inputs, dimensions)?;
+        let tokens = inputs.iter().map(|input| input.len()).sum::<usize>();
+        self.session_token_counts.insert(
+            session_id.to_string(),
+            u64::try_from(tokens).context("embedding token count exceeds u64")?,
+        );
+        Ok(embeddings)
+    }
+
     /// Score one query-document pair and update its session's token accounting.
     pub fn rerank(
         &mut self,
@@ -290,7 +312,6 @@ impl RuntimeState {
         Self {
             model: StageModel::new_dummy(),
             runtime_lane_admission: lane_admission::RuntimeLaneAdmission::new(lane_count),
-            verified_model_content: None,
             generation_token_budget: None,
             layer_start: 0,
             layer_end: 1,
@@ -309,6 +330,8 @@ impl RuntimeState {
             completing_parked_session_ends: false,
             receipt_turns: receipt_turns::ReceiptTurns::default(),
             receipts: None,
+            prefix_capture: None,
+            next_prefix_capture: None,
             session_resident_prefixes: BTreeMap::new(),
             session_lifecycle_observer: None,
             compute_meter: Arc::default(),
@@ -417,42 +440,22 @@ pub fn load_runtime_with_overrides(
         .iter()
         .map(std::path::PathBuf::from)
         .collect::<Vec<_>>();
-    let (model, content) = model_content::VerifiedModelContent::verify_during_load(config, || {
-        let model = match config.load_mode {
-            _ if !admitted_model_parts.is_empty() => {
-                open_stage_model_from_parts(&admitted_model_parts, &runtime_config)?
-            }
-            _ => {
-                let Some(model_path) = config.model_path.as_ref().map(std::path::Path::new) else {
-                    return Ok(None);
-                };
-                open_stage_model(model_path, &runtime_config)?
-            }
-        };
-        Ok(Some(model))
-    })?;
-    let Some(model) = model else {
-        return Ok(None);
+    let model = match config.load_mode {
+        _ if !admitted_model_parts.is_empty() => {
+            open_stage_model_from_parts(&admitted_model_parts, &runtime_config)?
+        }
+        _ => {
+            let Some(model_path) = config.model_path.as_ref().map(std::path::Path::new) else {
+                return Ok(None);
+            };
+            open_stage_model(model_path, &runtime_config)?
+        }
     };
-    Ok(Some(runtime_from_verified_model(
+    Ok(Some(runtime_from_loaded_model(
         config,
         model,
         session_lifecycle_observer,
-        content,
     )?))
-}
-
-fn runtime_from_verified_model(
-    config: &StageConfig,
-    model: StageModel,
-    observer: Option<Arc<dyn SessionLifecycleObserver>>,
-    content: Option<model_content::VerifiedModelContent>,
-) -> Result<Arc<Mutex<RuntimeState>>> {
-    // Verification and its post-open file checks finished outside this lock.
-    let content = content.map(Arc::new);
-    let runtime = runtime_from_loaded_model(config, model, observer)?;
-    panic_recovery::lock_runtime(&runtime).verified_model_content = content;
-    Ok(runtime)
 }
 
 /// Apply workload admission and retain the host's session-lifecycle observer.
@@ -471,7 +474,6 @@ fn runtime_from_loaded_model(
     Ok(Arc::new(Mutex::new(RuntimeState {
         model,
         runtime_lane_admission: lane_admission::RuntimeLaneAdmission::new(lane_count),
-        verified_model_content: None,
         generation_token_budget: None,
         layer_start: config.layer_start,
         layer_end: config.layer_end,
@@ -490,6 +492,8 @@ fn runtime_from_loaded_model(
         completing_parked_session_ends: false,
         receipt_turns: receipt_turns::ReceiptTurns::default(),
         receipts: None,
+        prefix_capture: None,
+        next_prefix_capture: None,
         session_resident_prefixes: BTreeMap::new(),
         session_lifecycle_observer,
         compute_meter: Arc::default(),
@@ -517,30 +521,23 @@ pub fn load_runtime_with_overrides_and_open_events(
         .iter()
         .map(std::path::PathBuf::from)
         .collect::<Vec<_>>();
-    let (model, content) = model_content::VerifiedModelContent::verify_during_load(config, || {
-        let model = match config.load_mode {
-            _ if !admitted_model_parts.is_empty() => open_stage_model_from_parts_with_events(
-                &admitted_model_parts,
-                &runtime_config,
-                model_open_events,
-            )?,
-            _ => {
-                let Some(model_path) = config.model_path.as_ref().map(std::path::Path::new) else {
-                    return Ok(None);
-                };
-                open_stage_model_with_events(model_path, &runtime_config, model_open_events)?
-            }
-        };
-        Ok(Some(model))
-    })?;
-    let Some(model) = model else {
-        return Ok(None);
+    let model = match config.load_mode {
+        _ if !admitted_model_parts.is_empty() => open_stage_model_from_parts_with_events(
+            &admitted_model_parts,
+            &runtime_config,
+            model_open_events,
+        )?,
+        _ => {
+            let Some(model_path) = config.model_path.as_ref().map(std::path::Path::new) else {
+                return Ok(None);
+            };
+            open_stage_model_with_events(model_path, &runtime_config, model_open_events)?
+        }
     };
-    Ok(Some(runtime_from_verified_model(
+    Ok(Some(runtime_from_loaded_model(
         config,
         model,
         session_lifecycle_observer,
-        content,
     )?))
 }
 

@@ -42,6 +42,18 @@ struct BorrowedRerankResult {
     std::size_t token_count = 0;
 };
 
+/// Batch capacity limits for one packed embedding decode (`borrowed_session_embed_batch`).
+struct BorrowedEmbedBatchLimits {
+    std::size_t max_inputs = 0;
+    std::size_t max_tokens = 0;
+};
+
+/// Lane sequence and active lane count targeting one packed embedding decode.
+struct BorrowedEmbedTarget {
+    llama_seq_id seq_id = 0;
+    std::uint32_t lane_count = 1;
+};
+
 // NOLINTBEGIN(skippy-no-raw-pointer): borrowed non-owning llama_model/llama_context pointers from FFI caller
 
 /// Classifies `model` and `ctx` into a `WorkloadInfo` matching the non-chat
@@ -54,6 +66,20 @@ borrowed_model_workload_info(const llama_model* model, const llama_context* ctx)
 [[nodiscard]] std::expected<std::size_t, BorrowedWorkloadFailure>
 borrowed_session_embed(const llama_model* model, llama_context* ctx, llama_seq_id seq_id,
                        std::span<const Token> token_ids, std::span<float> output);
+
+/// Reports how many inputs and summed tokens one packed embedding decode admits
+/// for a stage configured with `lane_count` lanes.
+[[nodiscard]] std::expected<BorrowedEmbedBatchLimits, BorrowedWorkloadFailure>
+borrowed_session_embed_batch_capacity(const llama_model* model, const llama_context* ctx,
+                                      std::uint32_t lane_count);
+
+/// Decodes `token_counts.size()` packed inputs concatenated in `token_ids` in
+/// one native pass, L2-normalising each row into `output`, and returns the
+/// per-vector dimension count.
+[[nodiscard]] std::expected<std::size_t, BorrowedWorkloadFailure>
+borrowed_session_embed_batch(const llama_model* model, llama_context* ctx,
+                             BorrowedEmbedTarget target, std::span<const Token> token_ids,
+                             std::span<const std::size_t> token_counts, std::span<float> output);
 
 /// Renders and tokenises a rerank prompt for `query` and `document`, decodes
 /// it on `ctx` for `seq_id`, and returns the classifier score and token count.

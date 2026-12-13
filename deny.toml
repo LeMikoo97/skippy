@@ -1,0 +1,6 @@
+# `just deny` checks dependencies against the RustSec advisory database.
+# Only vulnerabilities and yanked crates fail it, as with cargo-audit.
+[advisories]
+yanked = "deny"
+unmaintained = "none"
+unsound = "none"

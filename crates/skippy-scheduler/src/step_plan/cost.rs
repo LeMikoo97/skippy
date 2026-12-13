@@ -395,6 +395,12 @@ impl OnlineStepCost {
         1.0, 16.0, 2_048.0, 16.0, 1.0, 16.0, 2_048.0, 16.0, 2_048.0, 4.0,
     ];
     const SEED_VARIANCE: f64 = 100.0;
+    /// `ubatch.count(tokens)` is collinear with `tokens` on every multiple of
+    /// `ubatch` (512, 1024, 2048). Keep its initial variance tighter so full-step
+    /// prompt observations attribute compute cost to `per_prompt_token` instead
+    /// of inflating `per_ubatch` and making small chunks look stall-capped.
+    const PER_UBATCH_SEED_VARIANCE: f64 = 1.0;
+    const PER_UBATCH_INDEX: usize = 9;
     const MAX_VARIANCE: f64 = 1.0e4;
     const FORGETTING: f64 = 0.995;
 
@@ -406,6 +412,7 @@ impl OnlineStepCost {
             .for_each(|(term, scale)| *term *= scale);
         let mut covariance = [[0.0; StepCostTerms::COUNT]; StepCostTerms::COUNT];
         (0..StepCostTerms::COUNT).for_each(|i| covariance[i][i] = Self::SEED_VARIANCE);
+        covariance[Self::PER_UBATCH_INDEX][Self::PER_UBATCH_INDEX] = Self::PER_UBATCH_SEED_VARIANCE;
         Self {
             terms,
             covariance,

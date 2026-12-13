@@ -65,6 +65,7 @@ mod opening_queue;
 mod refusal;
 mod reply_limits;
 mod report_queue;
+mod rocm_env;
 mod sampler_statement;
 mod upkeep;
 
@@ -252,10 +253,11 @@ fn next_stage(
 ///
 /// A stage no audit covers gets none of that: one with a quantized KV
 /// cache ([`kv_cache`]), on a backend without rounding profiles, such as
-/// Vulkan or Metal ([`audited_backend`]), or with weights of a type that
-/// has no rounding profile on its backend, such as f16 on CUDA
-/// ([`audited_weights`]). It issues no receipts and serves as if they were
-/// off. The reason is logged here, once.
+/// Vulkan or Metal ([`audited_backend`]), on ROCm with a reduced-precision
+/// `GGML_CUDA_CUBLAS_COMPUTE_TYPE` override ([`rocm_env`]), or with weights
+/// of a type that has no rounding profile on its backend, such as f16 on
+/// CUDA or ROCm ([`audited_weights`]). It issues no receipts and serves as
+/// if they were off. The reason is logged here, once.
 pub fn start(
     options: ReceiptsOptions,
     config: &StageConfig,
@@ -268,8 +270,13 @@ pub fn start(
         |_| "unknown".to_string(),
         |devices| audited_backend::stage_backend(config, &devices, block_count),
     );
+    let rocm = matches!(
+        skippy_receipts::rounding_profiles::BackendFamily::of(&backend),
+        Some(skippy_receipts::rounding_profiles::BackendFamily::Rocm)
+    );
     let unaudited = kv_cache::unaudited(config)
         .or_else(|| audited_backend::unaudited(&backend))
+        .or_else(|| rocm.then(rocm_env::unaudited).flatten())
         .or_else(|| audited_weights::unaudited(config, &backend));
     if let Some(reason) = unaudited {
         tracing::warn!(

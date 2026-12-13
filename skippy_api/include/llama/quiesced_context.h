@@ -92,12 +92,24 @@ quiesced_kv_page_export(const QuiescedContext& quiesced, ValidSequenceId seq_id,
                         QuiescedKvPageSlice slice, llama_kv_page_desc& out_desc,
                         std::span<std::byte> output, std::size_t& out_written,
                         std::span<char> err_buf) noexcept {
-    std::byte dummy{};
     return llama_kv_page_export(
         &quiesced.native(), seq_id.raw(), slice.layer_start, slice.layer_end, slice.token_start,
-        slice.token_count, &out_desc,
-        output.empty() ? static_cast<void*>(&dummy) : static_cast<void*>(output.data()),
+        slice.token_count, &out_desc, output.empty() ? nullptr : static_cast<void*>(output.data()),
         output.size(), &out_written, err_buf.empty() ? nullptr : err_buf.data(), err_buf.size());
+}
+
+/// Exports or sizes one composite KV-page component as a single page
+/// (`llama_kv_page_export_component`).
+[[nodiscard]] inline llama_state_status
+quiesced_kv_page_export_component(const QuiescedContext& quiesced, ValidSequenceId seq_id,
+                                  llama_kv_page_component_role role, QuiescedKvPageSlice slice,
+                                  llama_kv_page_desc& out_desc, std::span<std::byte> output,
+                                  std::size_t& out_written, std::span<char> err_buf) noexcept {
+    return llama_kv_page_export_component(
+        &quiesced.native(), seq_id.raw(), role, slice.layer_start, slice.layer_end,
+        slice.token_start, slice.token_count, &out_desc,
+        output.empty() ? nullptr : static_cast<void*>(output.data()), output.size(), &out_written,
+        err_buf.empty() ? nullptr : err_buf.data(), err_buf.size());
 }
 
 /// Runs device-resident DiffusionGemma sampling after synchronising `ctx`

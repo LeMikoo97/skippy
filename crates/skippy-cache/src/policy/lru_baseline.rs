@@ -1,6 +1,6 @@
-//! Matched same-capacity LRU baseline for policy comparison (#1650 first
-//! slice). Capacity is in exclusive bytes so the comparison is apples-to-
-//! apples against `BenefitPolicy` under a hard byte budget.
+//! Matched same-capacity LRU baseline for policy comparison. Capacity is
+//! in exclusive bytes so the comparison is apples-to-apples against
+//! `BenefitPolicy` under a hard byte budget.
 
 use crate::policy::traces::TraceAccess;
 

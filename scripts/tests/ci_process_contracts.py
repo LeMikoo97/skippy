@@ -8,7 +8,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import MagicMock, Mock, patch
 
-from lib.ci_process import command, command_logs, force_stop, group_alive
+from lib.ci_process import command, command_logs, force_stop, graceful_stop, group_alive
 
 
 class CommandCleanupContract(unittest.TestCase):
@@ -65,7 +65,7 @@ class CommandCleanupContract(unittest.TestCase):
 @unittest.skipIf(os.name == "nt", "Unix process-group behavior")
 class ProcessGroupContract(unittest.TestCase):
     def test_exit_during_permission_probe_allows_an_empty_or_zombie_group(self):
-        for rows in ("", "1234 Z\n"):
+        for rows in ("", f"1234 {os.getuid()} Z\n"):
             with self.subTest(rows=rows):
                 child = Mock(pid=1234)
                 child.poll.side_effect = [None, 0]
@@ -77,17 +77,33 @@ class ProcessGroupContract(unittest.TestCase):
         child = Mock(pid=1234)
         child.poll.side_effect = [None, 0]
         with patch("lib.ci_process.os.killpg", side_effect=PermissionError), \
-                patch("lib.ci_process.subprocess.check_output", return_value="1234 S\n"):
+                patch("lib.ci_process.subprocess.check_output", return_value=f"1234 {os.getuid()} S\n"):
             self.assertTrue(group_alive(child))
 
-    def test_permission_error_for_a_live_child_is_not_suppressed(self):
+    def test_permission_error_for_a_running_child_reads_whose_the_group_is(self):
+        # Darwin answers EPERM for a group whose members are exiting, before poll() sees the exit.
         child = Mock(pid=1234)
         child.poll.return_value = None
-        with patch("lib.ci_process.os.killpg", side_effect=PermissionError), \
-                patch("lib.ci_process.subprocess.check_output") as inspect:
-            with self.assertRaises(PermissionError):
-                group_alive(child)
-        inspect.assert_not_called()
+        for rows, alive in ((f"1234 {os.getuid()} R\n", True), (f"1234 {os.getuid() + 1} S\n", False)):
+            with self.subTest(rows=rows), patch("lib.ci_process.os.killpg", side_effect=PermissionError), \
+                    patch("lib.ci_process.subprocess.check_output", return_value=rows):
+                self.assertEqual(group_alive(child), alive)
+
+    def test_a_refused_stop_signal_is_an_error_only_while_a_process_of_ours_can_run(self):
+        # The leader has exited, so killpg answers EPERM; what is left in the group decides.
+        for stopper in (graceful_stop, force_stop):
+            for state in ("S", "Z"):
+                child = Mock(pid=1234)
+                with self.subTest(stopper=stopper.__name__, state=state), \
+                        patch("lib.ci_process.os.killpg", side_effect=PermissionError), \
+                        patch("lib.ci_process.subprocess.check_output", return_value=f"1234 {os.getuid()} {state}\n"):
+                    if state == "S":
+                        with self.assertRaises(PermissionError):
+                            stopper(child)
+                    else:
+                        stopper(child)
+                        if stopper is force_stop:
+                            child.wait.assert_called_once_with(timeout=10)
 
 
 if __name__ == "__main__":

@@ -570,6 +570,35 @@ pub unsafe fn borrowed_import_kv_page(
     state_result(res.status, res.error)
 }
 
+/// Imports a single raw KV page from borrowed non-empty chunks in wire order.
+///
+/// # Safety
+///
+/// `ctx` must either be null or point to a valid `llama_context` with exclusive access for the call.
+pub unsafe fn borrowed_import_kv_page_chunks(
+    ctx: *mut std::ffi::c_void,
+    seq_id: i32,
+    session_position: i32,
+    desc: &KvPageDesc,
+    chunks: &[&[u8]],
+) -> Result<(), StateError> {
+    let target = sys::BorrowedKvImportTarget { seq_id, session_position };
+    let sys_desc = desc.to_sys();
+    let sys_chunks: Vec<sys::BorrowedKvPageChunk> = chunks
+        .iter()
+        .map(|chunk| sys::BorrowedKvPageChunk { data: chunk.as_ptr().cast(), bytes: chunk.len() })
+        .collect();
+    let res = unsafe {
+        sys::borrowed_context_import_kv_page_chunks(
+            ctx.cast::<sys::BorrowedLlamaContext>(),
+            target,
+            &sys_desc,
+            &sys_chunks,
+        )
+    };
+    state_result(res.status, res.error)
+}
+
 /// Imports validated CacheGen records directly into resident KV storage for `seq_id`.
 ///
 /// # Safety
@@ -799,6 +828,33 @@ impl ResidentPrefixCache {
         Ok((res.desc.into(), res.bytes))
     }
 
+    /// Exports one composite KV-page component (`role` = `KV_PAGE_COMPONENT_BASE` or `SWA`)
+    /// from resident `cache_seq_id` directly into caller-provided `output`.
+    ///
+    /// # Safety
+    ///
+    /// `ctx` must either be null or point to a valid `llama_context` with exclusive access for the call.
+    pub unsafe fn export_resident_kv_page_component_into(
+        &mut self,
+        ctx: *mut std::ffi::c_void,
+        cache_seq_id: i32,
+        role: u32,
+        query: KvPageQuery,
+        output: &mut [u8],
+    ) -> Result<(KvPageDesc, usize), StateError> {
+        let res = unsafe {
+            self.handle.pin_mut().export_resident_kv_page_component_into(
+                ctx.cast::<sys::BorrowedLlamaContext>(),
+                cache_seq_id,
+                query.as_sys(),
+                role,
+                output,
+            )
+        };
+        state_result(res.status, res.error)?;
+        Ok((res.desc.into(), res.bytes))
+    }
+
     /// Exports a KV page from resident `cache_seq_id` into a freshly sized Rust `Vec<u8>`.
     ///
     /// # Safety
@@ -878,6 +934,30 @@ impl ResidentPrefixCache {
         let written = unsafe { self.export_resident_recurrent_state_into(ctx, cache_seq_id, &mut payload) }?;
         payload.truncate(written);
         Ok(payload)
+    }
+
+    /// Copies `output.len()` bytes starting at `offset` from resident `cache_seq_id`'s
+    /// recurrent checkpoint directly into `output`.
+    ///
+    /// # Safety
+    ///
+    /// `ctx` must either be null or point to a valid `llama_context` with exclusive access for the call.
+    pub unsafe fn copy_resident_recurrent_range(
+        &mut self,
+        ctx: *mut std::ffi::c_void,
+        cache_seq_id: i32,
+        offset: usize,
+        output: &mut [u8],
+    ) -> Result<(), StateError> {
+        let res = unsafe {
+            self.handle.pin_mut().copy_resident_recurrent_range(
+                ctx.cast::<sys::BorrowedLlamaContext>(),
+                cache_seq_id,
+                offset,
+                output,
+            )
+        };
+        state_result(res.status, res.error)
     }
 }
 

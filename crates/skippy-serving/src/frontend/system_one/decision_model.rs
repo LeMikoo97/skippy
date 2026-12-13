@@ -1,6 +1,6 @@
 //! Serve native decision models through the common inference API.
 
-use std::sync::Arc;
+use std::{num::NonZeroUsize, sync::Arc};
 
 use async_trait::async_trait;
 use skippy_inference_api::{
@@ -31,8 +31,19 @@ impl DecisionModelBackend {
 
 #[async_trait]
 impl InferenceBackend for DecisionModelBackend {
+    fn served_model_id(&self) -> Option<&str> {
+        Some(&self.model_id)
+    }
+
     async fn models(&self) -> InferenceResult<Vec<ModelObject>> {
-        Ok(vec![ModelObject::new(self.model_id.clone())])
+        Ok(vec![
+            ModelObject::new(self.model_id.clone())
+                .with_context_window_tokens(self.context_window_tokens()),
+        ])
+    }
+
+    fn context_window_tokens(&self) -> Option<NonZeroUsize> {
+        self.model.context_window_tokens()
     }
 
     async fn system_one(&self, request: SystemOneRequest) -> InferenceResult<SystemOneResponse> {
@@ -89,6 +100,10 @@ mod tests {
     }
 
     impl DecisionModel for FakeModel {
+        fn context_window_tokens(&self) -> Option<NonZeroUsize> {
+            NonZeroUsize::new(2048)
+        }
+
         fn decide(&self, request: &DecisionRequest) -> Result<DecisionOutput, DecisionError> {
             self.seen.lock().unwrap().push(request.clone());
             if let Some(reason) = self.refuse {
@@ -186,6 +201,37 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_strands_decider_alias_is_accepted() {
+        // Strands Decider clients may hard-code their reference server's
+        // default model name; like the Jev aliases it names the served model.
+        let (status, body) = post(
+            Arc::new(FakeModel::default()),
+            "/systemone",
+            json!({"model": "strands-decider-latest", "state": "s", "questions": {"q": {"type": "noul"}}}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["model"], "strands-decider-latest");
+    }
+
+    #[tokio::test]
+    async fn an_omitted_model_resolves_to_the_served_model() {
+        // The Strands Decider server defaults `model`, and its published
+        // examples omit it. The frontend resolves the omission to this
+        // backend's served identity, so validation passes and the response
+        // echoes the served name.
+        let (status, body) = post_raw(
+            Arc::new(FakeModel::default()),
+            "/systemone",
+            r#"{"state":"s","questions":{"q":{"type":"noul","instructions":"Urgent?"}}}"#
+                .to_string(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["model"], "laya-test");
+    }
+
+    #[tokio::test]
     async fn requests_are_validated_before_the_model() {
         let model = Arc::new(FakeModel::default());
         let (status, _) = post(
@@ -244,7 +290,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn chat_is_refused_and_models_lists_the_id() {
+    async fn chat_is_refused_and_models_lists_the_id_and_context_window() {
         let (status, _) = post(
             Arc::new(FakeModel::default()),
             "/v1/chat/completions",
@@ -264,5 +310,6 @@ mod tests {
         let bytes = to_bytes(response.into_body(), 1 << 20).await.unwrap();
         let models: Value = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(models["data"][0]["id"], "laya-test");
+        assert_eq!(models["data"][0]["context_window_tokens"], 2048);
     }
 }

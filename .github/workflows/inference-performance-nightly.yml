@@ -1,0 +1,241 @@
+name: Inference performance (nightly)
+on:
+  schedule:
+    # 22:07 in Sydney during daylight saving: after the working day, and ahead of the 14:00 UTC
+    # nightlies and the 17:00 UTC release, which then queue behind a lane instead of delaying it.
+    - cron: '7 11 * * *'
+  workflow_dispatch:
+    inputs:
+      rebaseline:
+        description: Measure main against itself, an A/A noise run, so the next nightly compares with this commit.
+        type: boolean
+        default: false
+permissions:
+  contents: read
+concurrency:
+  # A night holds lab machines for hours; a second run waits for it and never cancels it.
+  group: inference-performance-nightly
+  cancel-in-progress: false
+jobs:
+  plan:
+    # A schedule only fires on the default branch; a dispatch from any other ref stops here.
+    if: github.repository == 'Mesh-LLM/skippy' && github.ref == 'refs/heads/main'
+    runs-on: ${{ vars.SKIPPY_DEPOT_RUNNERS_ENABLED == 'true' && 'depot-ubuntu-24.04-4' || 'ubuntu-24.04' }}
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      candidate: ${{ steps.plan.outputs.candidate }}
+      baseline: ${{ steps.plan.outputs.baseline }}
+      mode: ${{ steps.plan.outputs.mode }}
+      matrix: ${{ steps.plan.outputs.matrix }}
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: ./.github/actions/setup
+        with:
+          cache: 'false'
+      - id: plan
+        name: Choose tonight's commits and lanes
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REBASELINE: ${{ inputs.rebaseline }}
+        run: just inference-performance-nightly-plan
+  measure:
+    name: measure (${{ matrix.id }})
+    needs: plan
+    if: needs.plan.outputs.mode != 'unchanged'
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
+    # Every lane measures the same two commits, so the lanes differ only in machine and model.
+    uses: ./.github/workflows/inference-performance.yml
+    with:
+      candidate: ${{ needs.plan.outputs.candidate }}
+      baseline: ${{ needs.plan.outputs.baseline }}
+      reference: true
+      backend: ${{ matrix.backend }}
+      models: ${{ matrix.model }}
+      nodes: ${{ matrix.node }}
+      servers: ${{ matrix.servers }}
+      rounds: ${{ matrix.rounds }}
+      trace: ${{ matrix.trace }}
+      label: ${{ matrix.id }}
+    secrets:
+      JIANYANG_INFERENCE_SSH_KEY: ${{ secrets.JIANYANG_INFERENCE_SSH_KEY }}
+  report:
+    name: Check the evidence and compare with the last nightly
+    needs: [plan, measure]
+    # After a failed lane too: the lanes that finished are still checked and compared.
+    if: always() && !cancelled() && needs.plan.result == 'success' && needs.plan.outputs.mode != 'unchanged'
+    runs-on: ${{ vars.SKIPPY_DEPOT_RUNNERS_ENABLED == 'true' && 'depot-ubuntu-24.04-4' || 'ubuntu-24.04' }}
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      regressions: ${{ steps.report.outputs.regressions }}
+      unverified: ${{ steps.report.outputs.unverified }}
+    env:
+      EVIDENCE: target/ci-evidence/inference-performance-nightly
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: ./.github/actions/setup
+        with:
+          cache: 'false'
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
+        continue-on-error: true
+        with:
+          # A rerun of the lanes that failed keeps what earlier attempts uploaded for the others.
+          pattern: inference-performance-*-${{ github.run_id }}-*
+          path: ${{ env.EVIDENCE }}
+      - id: report
+        name: Check each lane's evidence and find where Skippy regressed
+        env:
+          CANDIDATE: ${{ needs.plan.outputs.candidate }}
+          BASELINE: ${{ needs.plan.outputs.baseline }}
+          MODE: ${{ needs.plan.outputs.mode }}
+        run: just inference-performance-nightly-report "$EVIDENCE"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: always()
+        with:
+          name: nightly-inference-performance-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ env.EVIDENCE }}/nightly
+          if-no-files-found: error
+          retention-days: 90
+  record:
+    name: Record the night in MLflow
+    needs: [plan, measure, report]
+    # After a failed lane or a regression too: what was measured is recorded with its verdict.
+    if: always() && !cancelled() && needs.report.result == 'success'
+    # The only job that holds the tracking server's credentials; it runs no measured code.
+    environment: inference-records
+    runs-on: ${{ vars.SKIPPY_DEPOT_RUNNERS_ENABLED == 'true' && 'depot-ubuntu-24.04-4' || 'ubuntu-24.04' }}
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      actions: read
+    env:
+      EVIDENCE: target/ci-evidence/inference-performance-nightly
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: ./.github/actions/setup
+        with:
+          cache: 'false'
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
+        # A night on which no lane uploaded evidence still records its verdict.
+        continue-on-error: true
+        with:
+          pattern: inference-performance-*-${{ github.run_id }}-*
+          path: ${{ env.EVIDENCE }}
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
+        with:
+          name: nightly-inference-performance-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ env.EVIDENCE }}/nightly
+      - name: Prepare the recording client
+        run: |
+          python3 -m venv "$RUNNER_TEMP/inference-record"
+          "$RUNNER_TEMP/inference-record/bin/python" -m pip install --requirement ci/inference-record-requirements.txt
+      - name: Record every job and the night's verdict
+        env:
+          MLFLOW_TRACKING_URI: ${{ secrets.SKIPPY_MLFLOW_TRACKING_URI }}
+          MLFLOW_TRACKING_USERNAME: ${{ secrets.SKIPPY_MLFLOW_TRACKING_USERNAME }}
+          MLFLOW_TRACKING_PASSWORD: ${{ secrets.SKIPPY_MLFLOW_TRACKING_PASSWORD }}
+          MLFLOW_EXPERIMENT_NAME: ${{ secrets.SKIPPY_MLFLOW_EXPERIMENT }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          # This log is public: a secret is masked as written, so the server's bare name is masked too.
+          host=${MLFLOW_TRACKING_URI#*://}
+          host=${host%%/*}
+          if [[ -n "$host" ]]; then echo "::add-mask::$host"; fi
+          SKIPPY_PYTHON="$RUNNER_TEMP/inference-record/bin/python" \
+            just inference-performance-record "$EVIDENCE"
+  publish:
+    name: Publish the Hugging Face card
+    needs: [plan, measure, report]
+    # After a failed lane or a regression too: the public card reflects the measured outcome.
+    if: always() && !cancelled() && needs.report.result == 'success'
+    runs-on: ${{ vars.SKIPPY_DEPOT_RUNNERS_ENABLED == 'true' && 'depot-ubuntu-24.04-4' || 'ubuntu-24.04' }}
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      actions: read
+    env:
+      EVIDENCE: target/ci-evidence/inference-performance-nightly
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: ./.github/actions/setup
+        with:
+          cache: 'false'
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
+        continue-on-error: true
+        with:
+          pattern: inference-performance-*-${{ github.run_id }}-*
+          path: ${{ env.EVIDENCE }}
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
+        with:
+          name: nightly-inference-performance-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ env.EVIDENCE }}/nightly
+      - name: Prepare reporting dependencies
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python3 -m venv "$RUNNER_TEMP/inference-publication"
+          "$RUNNER_TEMP/inference-publication/bin/python" -m pip install --requirement ci/inference-publish-requirements.txt
+          started=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/attempts/$GITHUB_RUN_ATTEMPT" \
+            --jq '.run_started_at')
+          printf 'RUN_STARTED_AT=%s\n' "$started" >> "$GITHUB_ENV"
+      - name: Publish the public Hugging Face dataset card and charts
+        env:
+          CANDIDATE: ${{ needs.plan.outputs.candidate }}
+          REPORT_RESULT: ${{ needs.report.result }}
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+          HF_HUB_DISABLE_PROGRESS_BARS: '1'
+        run: |
+          SKIPPY_PYTHON="$RUNNER_TEMP/inference-publication/bin/python" \
+            just inference-performance-publish "$EVIDENCE"
+      - name: Retain the publication report
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: inference-performance-health-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ env.EVIDENCE }}/publication-report.json
+          if-no-files-found: warn
+          retention-days: 30
+  verdict:
+    name: Nightly performance verdict
+    needs: [plan, measure, report, record, publish]
+    if: always() && needs.plan.result != 'skipped'
+    runs-on: ${{ vars.SKIPPY_DEPOT_RUNNERS_ENABLED == 'true' && 'depot-ubuntu-24.04-4' || 'ubuntu-24.04' }}
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: ./.github/actions/setup
+        with:
+          cache: 'false'
+      - name: Settle the night's result
+        env:
+          PLAN: ${{ needs.plan.result }}
+          MODE: ${{ needs.plan.outputs.mode }}
+          MEASURE: ${{ needs.measure.result }}
+          REPORT: ${{ needs.report.result }}
+          RECORD: ${{ needs.record.result }}
+          PUBLISH: ${{ needs.publish.result }}
+          REGRESSIONS: ${{ needs.report.outputs.regressions }}
+          UNVERIFIED: ${{ needs.report.outputs.unverified }}
+        run: just inference-performance-nightly-verdict

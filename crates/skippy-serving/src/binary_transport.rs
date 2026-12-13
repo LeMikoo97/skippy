@@ -14,6 +14,7 @@ mod restore_prefill_decode;
 mod socket;
 mod stage_execution;
 mod wire;
+mod work_admission;
 
 pub(crate) use self::binary_messaging::async_forwarder::{AsyncForwardReceipt, AsyncForwarder};
 pub(crate) use self::binary_messaging::serve_binary_stage_with_shutdown_and_boundary_observer;

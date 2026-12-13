@@ -280,7 +280,9 @@ impl BindingGenerator {
                          llama_n_ubatch|llama_model_n_embd|llama_model_n_layer|\
                          llama_model_rope_type|llama_set_causal_attn|\
                          llama_set_runtime_event_callback|llama_clear_runtime_event_callback|\
-                         llama_emit_runtime_event_v1|ggml_backend_dev_by_name)$",
+                         llama_emit_runtime_event_v1|llama_adapter_lora_init|\
+                         llama_adapter_lora_free|llama_set_adapters_lora|\
+                         ggml_backend_dev_by_name)$",
                     )
                     .allowlist_type(
                         "^(llama_model_quantize_params|llama_model_kv_override|\
@@ -295,7 +297,7 @@ impl BindingGenerator {
                          llama_activation_part_desc|llama_activation_boundary_desc|\
                          llama_activation_frame_desc|llama_state_status|\
                          llama_kv_page_codec|llama_kv_page_flag|llama_kv_page_component_role|\
-                         llama_kv_page_component_desc|llama_kv_page_desc|\
+                         llama_kv_page_component_desc|llama_kv_page_desc|llama_kv_page_chunk|\
                          llama_cachegen_record_kind|llama_cachegen_record_v1|\
                          llama_progress_callback|ggml_sched_eval_callback|\
                          ggml_abort_callback)$",

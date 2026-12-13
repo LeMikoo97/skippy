@@ -32,13 +32,39 @@ def numerical(model, coordinate, fixture, output):
         command(args, timeout=1800, overrides={"CUDA_VISIBLE_DEVICES": ""})
 
 
-def offload(log):
+def offload(log, prefixes=("MTL",)):
+    devices = "|".join(prefixes)
     with log.open(encoding="utf-8") as stream:
         for line in stream:
             match = re.search(r"offloaded ([0-9]+)/[^\n]*GPU", line)
             if match and int(match[1]) > 0:
                 return
+            # Skippy's structured status log does not forward llama.cpp's
+            # offload line; a backend device selection is its GPU evidence,
+            # with the harness having applied --n-gpu-layers.
+            if '"type":"backend_device_selected"' in line and re.search(rf'"detail":"(?:{devices})', line):
+                return
     raise ValueError("server log has no positive GPU-layer offload evidence")
+
+
+KV_CACHE = re.compile(r"llama_kv_cache: size = +([0-9.]+) MiB \( *([0-9]+) cells")
+RECURRENT = re.compile(r"llama_memory_recurrent: size = +([0-9.]+) MiB \( *([0-9]+) cells")
+
+
+def memory_figures(log, prefixes=("MTL",)):
+    """What a server allocated beyond its weights, as llama.cpp reported it at startup: each KV
+    cache (a sliding-window model has two), the recurrent state, and the largest compute buffer on
+    the device, not the host. A model without a cache or state reports no line for it."""
+    compute = re.compile(rf"(?:{'|'.join(prefixes)})[0-9]+ compute buffer size = +([0-9.]+) MiB")
+    caches, recurrent, buffers = [], [], []
+    with log.open(encoding="utf-8") as stream:
+        for line in stream:
+            for pattern, found in ((KV_CACHE, caches), (RECURRENT, recurrent)):
+                if match := pattern.search(line):
+                    found.append({"bytes": round(float(match[1]) * 1024**2), "cells": int(match[2])})
+            if match := compute.search(line):
+                buffers.append(round(float(match[1]) * 1024**2))
+    return {"kv_caches": caches, "recurrent": recurrent, "compute_bytes": max(buffers, default=0)}
 
 
 def request(model, prompt, maximum, timeout, stream=False):
@@ -169,7 +195,7 @@ def verify_corpus(corpus, output, phase):
                              f'https://huggingface.co/api/datasets/{corpus["repo"]}/revision/main'], 60, local=False))
     write_json(output / f"corpus-{phase}.json", result)
     if not re.fullmatch(r"[0-9a-f]{40}", corpus["revision"]) or result.get("sha") != corpus["revision"]:
-        raise ValueError("AgentX corpus revision differs from the admitted pin")
+        raise ValueError(f'{corpus["repo"]} revision differs from the admitted pin')
 
 
 def retain(directory, output):
@@ -196,7 +222,7 @@ def performance(profile, coordinate, context, output, fixture):
     duration = {"pr": "120", "nightly": "900", "release": "1800"}[profile]
     args = [
         "uv", "tool", "run", "--python", "3.12", "--constraints", "ci/aiperf-requirements.lock",
-        "--from", "aiperf==0.13.0", "aiperf", "profile", "--ui", "simple", "--scenario",
+        "--from", "aiperf==0.14.0", "aiperf", "profile", "--ui", "simple", "--scenario",
         "inferencex-agentx-mvp", "--url", ENDPOINT, "--model", coordinate, "--tokenizer",
         str(tokenizer), "--max-context-length", str(context), "--endpoint-type", "chat", "--streaming",
         "--cache-bust", "first-turn-prefix", "--public-dataset", corpus["alias"], "--concurrency", "1",

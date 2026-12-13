@@ -1,6 +1,7 @@
 //! Reject unsupported protocol semantics before routing or generation.
 use super::protocol::{
-    AnthropicContentBlock, AnthropicMessageContent, AnthropicMessagesRequest, AnthropicSystemPrompt,
+    AnthropicContentBlock, AnthropicMessageContent, AnthropicMessagesRequest,
+    AnthropicSystemPrompt, AnthropicToolChoice, AnthropicToolDefinition,
 };
 use crate::InferenceError;
 use serde_json::Value;
@@ -56,9 +57,6 @@ pub(super) fn validate_request(request: &AnthropicMessagesRequest) -> Result<(),
             }
         }
     }
-    if let Some(thinking) = request.extra.get("thinking") {
-        validate_thinking(thinking)?;
-    }
     if let Some(context_management) = request.extra.get("context_management") {
         validate_context_management(context_management)?;
     }
@@ -89,7 +87,16 @@ pub(super) fn validate_request(request: &AnthropicMessagesRequest) -> Result<(),
             }
         }
     }
+    if request
+        .temperature
+        .is_some_and(|value| !(0.0..=1.0).contains(&value))
+    {
+        return Err(InferenceError::invalid_request(
+            "temperature must be between 0 and 1",
+        ));
+    }
     if let Some(choice) = &request.tool_choice {
+        validate_tool_choice_target(choice, request.tools.as_deref())?;
         reject_fields(&choice.extra, &["disable_parallel_tool_use"], "tool_choice")?;
         if choice
             .extra
@@ -144,6 +151,32 @@ pub(super) fn validate_request(request: &AnthropicMessagesRequest) -> Result<(),
     Ok(())
 }
 
+fn validate_tool_choice_target(
+    choice: &AnthropicToolChoice,
+    tools: Option<&[AnthropicToolDefinition]>,
+) -> Result<(), InferenceError> {
+    // A nameless `tool` choice is reported by translation with its own message.
+    let named = choice.kind == "tool" && choice.name.is_some();
+    if choice.kind != "any" && !named {
+        return Ok(());
+    }
+    let tools = tools.unwrap_or_default();
+    if tools.is_empty() {
+        return Err(InferenceError::invalid_request(format!(
+            "tool_choice.type `{}` requires tools",
+            choice.kind
+        )));
+    }
+    if let Some(name) = choice.name.as_deref().filter(|_| named)
+        && !tools.iter().any(|tool| tool.name == name)
+    {
+        return Err(InferenceError::invalid_request(format!(
+            "tool_choice.name `{name}` does not match any tool"
+        )));
+    }
+    Ok(())
+}
+
 fn validate_cache_control_fields(
     fields: &BTreeMap<String, Value>,
     location: &str,
@@ -183,61 +216,6 @@ fn validate_cache_control(value: &Value, location: &str) -> Result<(), Inference
         return Err(InferenceError::invalid_request(format!(
             "{location}.cache_control.ttl must be a string"
         )));
-    }
-    Ok(())
-}
-
-fn validate_thinking(value: &Value) -> Result<(), InferenceError> {
-    let object = value
-        .as_object()
-        .ok_or_else(|| InferenceError::invalid_request("thinking must be an object"))?;
-    let kind = object.get("type").and_then(Value::as_str).ok_or_else(|| {
-        InferenceError::invalid_request(
-            "thinking.type must be `adaptive`, `enabled`, or `disabled`",
-        )
-    })?;
-    match kind {
-        "adaptive" => {
-            reject_json_fields(object, &["type", "display"], "thinking")?;
-            if let Some(display) = object.get("display").and_then(Value::as_str)
-                && display != "omitted"
-                && display != "summarized"
-            {
-                return Err(InferenceError::invalid_request(
-                    "thinking.display must be `omitted` or `summarized`",
-                ));
-            }
-            if object
-                .get("display")
-                .is_some_and(|display| !display.is_string())
-            {
-                return Err(InferenceError::invalid_request(
-                    "thinking.display must be a string",
-                ));
-            }
-        }
-        "enabled" => {
-            reject_json_fields(object, &["type", "budget_tokens"], "thinking")?;
-            let budget = object
-                .get("budget_tokens")
-                .and_then(Value::as_u64)
-                .ok_or_else(|| {
-                    InferenceError::invalid_request(
-                        "thinking.budget_tokens must be a positive integer",
-                    )
-                })?;
-            if budget == 0 || budget > u32::MAX as u64 {
-                return Err(InferenceError::invalid_request(
-                    "thinking.budget_tokens must be a positive integer",
-                ));
-            }
-        }
-        "disabled" => reject_json_fields(object, &["type"], "thinking")?,
-        _ => {
-            return Err(InferenceError::invalid_request(
-                "thinking.type must be `adaptive`, `enabled`, or `disabled`",
-            ));
-        }
     }
     Ok(())
 }

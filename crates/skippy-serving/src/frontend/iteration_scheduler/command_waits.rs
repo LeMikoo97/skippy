@@ -4,12 +4,56 @@
 //! so time the runtime sits unused between native calls has a name.
 
 use super::*;
+use crate::runtime_state::panic_recovery::try_lock_runtime;
 use skippy_protocol::WaitSessions;
 
 impl SchedulerWorker {
-    /// Block for the next command while no work is queued; false once the
-    /// worker should stop.
+    /// Give already-queued requests priority over the next checkpoint copy.
+    pub(super) fn run_prefix_capture_after_work(&mut self) -> bool {
+        let Some(mut runtime) = try_lock_runtime(&self.runtime) else {
+            return true;
+        };
+        if !runtime.has_prefix_capture_work() {
+            return true;
+        }
+        match self.commands.try_recv() {
+            Ok(SchedulerCommand::Shutdown) | Err(std_mpsc::TryRecvError::Disconnected) => {
+                drop(runtime);
+                self.fail_all(InferenceError::backend("iteration scheduler stopped"));
+                false
+            }
+            Ok(command) => {
+                drop(runtime);
+                self.handle_command(command);
+                true
+            }
+            Err(std_mpsc::TryRecvError::Empty) => {
+                runtime.run_prefix_capture_step();
+                true
+            }
+        }
+    }
+
+    fn advance_prefix_capture(&mut self) -> bool {
+        try_lock_runtime(&self.runtime).is_some_and(|mut runtime| runtime.run_prefix_capture_step())
+    }
+
+    /// Advance pending checkpoint copies while idle, checking for requests
+    /// before every bounded step. When no copy can run, block for commands.
     pub(super) fn wait_idle(&mut self) -> bool {
+        loop {
+            match self.commands.try_recv() {
+                Ok(SchedulerCommand::Shutdown) | Err(std_mpsc::TryRecvError::Disconnected) => {
+                    return false;
+                }
+                Ok(command) => {
+                    self.handle_command(command);
+                    return true;
+                }
+                Err(std_mpsc::TryRecvError::Empty) if self.advance_prefix_capture() => {}
+                Err(std_mpsc::TryRecvError::Empty) => break,
+            }
+        }
         let span = ActiveSpan::start(
             self.telemetry.as_ref(),
             "stage.scheduler_idle",

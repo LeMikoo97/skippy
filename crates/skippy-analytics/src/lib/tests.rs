@@ -201,12 +201,31 @@ fn init_fixture(test: &str, state: &std::path::Path) -> std::process::Command {
     command
 }
 
+/// Runs a fixture child to completion, as `Command::output` does, but starts
+/// it under [`version_state::CHILD_SPAWN`]: `spawn` returns once the child has
+/// exec'd, so no version test sees its lock held by the child.
+fn run_fixture(mut command: std::process::Command) -> std::process::Output {
+    use std::process::Stdio;
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let child = {
+        let _spawning = version_state::CHILD_SPAWN
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        command.spawn().unwrap()
+    };
+    child.wait_with_output().unwrap()
+}
+
 #[test]
 fn standalone_init_without_runtime_does_not_spend_first_run() {
     let state = tempfile::tempdir().unwrap();
-    let output = init_fixture("tests::init_without_runtime_fixture", state.path())
-        .output()
-        .unwrap();
+    let output = run_fixture(init_fixture(
+        "tests::init_without_runtime_fixture",
+        state.path(),
+    ));
     assert!(
         output.status.success(),
         "{}",
@@ -242,9 +261,8 @@ async fn timerless_host_can_deliver_an_embedded_event_and_shut_down() {
     let (addr, body) = capture_one_request().await;
     let mut child = init_fixture("tests::timerless_host_fixture", state.path());
     child.env(ENV_POSTHOG_HOST, format!("http://{addr}"));
-    let output = tokio::task::spawn_blocking(move || child.output())
+    let output = tokio::task::spawn_blocking(move || run_fixture(child))
         .await
-        .unwrap()
         .unwrap();
     assert!(
         output.status.success(),

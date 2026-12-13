@@ -1,3 +1,7 @@
+use std::sync::{
+    Mutex,
+    atomic::{AtomicBool, Ordering},
+};
 use std::{convert::Infallible, sync::Arc, time::Duration};
 
 use axum::{
@@ -26,8 +30,8 @@ use crate::{
     backend::{InferenceBackend, InferenceRequestContext, InferenceResult, SharedBackend},
     backend_lifecycle::{call_backend, call_backend_with_context},
     chat::{CapsuleMarker, ChatCompletionChunk, ChatCompletionRequest},
-    common::{AgentSessionIdentity, AgentSessionSource, Usage},
-    completions::CompletionRequest,
+    common::{AgentSessionIdentity, AgentSessionSource, Usage, completion_id, now_unix_secs},
+    completions::{CompletionChunk, CompletionRequest, CompletionResponse},
     decisions::{DecisionsRequest, DecisionsResponse},
     embeddings::{EmbeddingResponse, EmbeddingsRequest},
     errors::InferenceError,
@@ -177,6 +181,7 @@ pub struct InferenceFrontendConfig {
     /// Header accepted as stable agent-session identity from the endpoint's
     /// trusted immediate upstream. `None` disables header-derived identity.
     pub agent_session_header: Option<HeaderName>,
+    trust_request_class_headers: bool,
     pub(crate) lifecycle_observer: Option<Arc<dyn InferenceLifecycleObserver>>,
     pub http_exchange_policy: Option<Arc<dyn crate::http_exchange::HttpExchangePolicy>>,
     /// Completed responses kept for `previous_response_id`. `None`, the
@@ -195,6 +200,10 @@ impl std::fmt::Debug for InferenceFrontendConfig {
             .field("max_request_body_bytes", &self.max_request_body_bytes)
             .field("backend_timeout", &self.backend_timeout)
             .field("agent_session_header", &self.agent_session_header)
+            .field(
+                "trust_request_class_headers",
+                &self.trust_request_class_headers,
+            )
             .field("has_lifecycle_observer", &self.lifecycle_observer.is_some())
             .field(
                 "has_http_exchange_policy",
@@ -234,6 +243,13 @@ impl InferenceFrontendConfig {
 
     pub fn with_agent_session_header(mut self, header: HeaderName) -> Self {
         self.agent_session_header = Some(header);
+        self
+    }
+
+    /// Accept request tier and cache partition headers from a trusted immediate upstream.
+    /// The upstream must strip client-supplied values and stamp its own classification.
+    pub fn with_trusted_request_class_headers(mut self) -> Self {
+        self.trust_request_class_headers = true;
         self
     }
 
@@ -295,6 +311,7 @@ impl Default for InferenceFrontendConfig {
             backend_timeout: configured_backend_timeout()
                 .unwrap_or(Some(Self::DEFAULT_BACKEND_TIMEOUT)),
             agent_session_header: configured_agent_session_header(),
+            trust_request_class_headers: false,
             lifecycle_observer: None,
             http_exchange_policy: None,
             response_store: None,
@@ -334,6 +351,8 @@ pub fn router_for_with_config(
         .route("/healthz", get(health))
         .route("/readyz", get(ready))
         .route("/v1/models", get(models))
+        .route("/v1/models/{*id}", get(model_by_id))
+        .route("/skippy/v1/models", get(skippy_models))
         .route("/v1/embeddings", post(embeddings))
         .route("/v1/rerank", post(rerank))
         .route("/v1/audio/speech", post(audio_speech))
@@ -400,6 +419,90 @@ async fn ready(
 async fn models(
     State(state): State<FrontendState>,
     Extension(context): Extension<InferenceLifecycleContext>,
+    headers: HeaderMap,
+    uri: Uri,
+) -> Result<Response, Response> {
+    let anthropic = crate::anthropic::models::wants_anthropic_shape(&headers);
+    // Pick the error envelope before the backend call so a backend or
+    // lifecycle failure reaches Anthropic clients as an Anthropic error.
+    let reject = |error: InferenceError| {
+        if anthropic {
+            crate::anthropic::AnthropicRejection::from(error).into_response()
+        } else {
+            error.into_response()
+        }
+    };
+    let query = if anthropic {
+        let query = axum::extract::Query::<crate::anthropic::models::ListQuery>::try_from_uri(&uri)
+            .map_err(|_| {
+                reject(InferenceError::invalid_request(
+                    "invalid query parameters for GET /v1/models",
+                ))
+            })?
+            .0;
+        Some(query)
+    } else {
+        None
+    };
+    let Json(mut response) = skippy_models(State(state), Extension(context))
+        .await
+        .map_err(reject)?;
+    response.data.retain(|model| model.task.is_none());
+    let Some(query) = query else {
+        return Ok(Json(response).into_response());
+    };
+    let (page, has_more) =
+        crate::anthropic::models::page(&response.data, &query).map_err(|error| {
+            reject(match error {
+                crate::anthropic::models::PageError::InvalidRequest(message) => {
+                    InferenceError::invalid_request(message)
+                }
+                crate::anthropic::models::PageError::UnknownCursor(id) => {
+                    InferenceError::model_not_found(id)
+                }
+            })
+        })?;
+    Ok(Json(crate::anthropic::models::list_value(&page, has_more)).into_response())
+}
+
+/// `GET /v1/models/{id}` — OpenAI's model retrieve, or an Anthropic model
+/// object when the request asks for that shape. Task models stay hidden
+/// behind `/skippy/v1/models` exactly like the list endpoint. The wildcard
+/// segment keeps repo-style ids that contain `/` (e.g. `org/repo:Q4_K_M`)
+/// reachable.
+async fn model_by_id(
+    State(state): State<FrontendState>,
+    Extension(context): Extension<InferenceLifecycleContext>,
+    headers: HeaderMap,
+    axum::extract::Path(id): axum::extract::Path<String>,
+) -> Result<Response, Response> {
+    let anthropic = crate::anthropic::models::wants_anthropic_shape(&headers);
+    let reject = |error: InferenceError| {
+        if anthropic {
+            crate::anthropic::AnthropicRejection::from(error).into_response()
+        } else {
+            error.into_response()
+        }
+    };
+    let Json(response) = skippy_models(State(state), Extension(context))
+        .await
+        .map_err(reject)?;
+    let Some(model) = response
+        .data
+        .into_iter()
+        .find(|model| model.task.is_none() && model.id == id)
+    else {
+        return Err(reject(InferenceError::model_not_found(id)));
+    };
+    if anthropic {
+        return Ok(Json(crate::anthropic::models::model_value(&model)).into_response());
+    }
+    Ok(Json(model).into_response())
+}
+
+async fn skippy_models(
+    State(state): State<FrontendState>,
+    Extension(context): Extension<InferenceLifecycleContext>,
 ) -> Result<Json<ModelsResponse>, InferenceError> {
     let data = call_backend(
         state.config.lifecycle_observer.clone(),
@@ -419,16 +522,27 @@ async fn models(
 async fn system_one(
     State(state): State<FrontendState>,
     Extension(context): Extension<InferenceLifecycleContext>,
+    headers: HeaderMap,
     payload: Result<Json<SystemOneRequest>, JsonRejection>,
 ) -> Result<Json<SystemOneResponse>, InferenceError> {
-    let Json(request) = json_payload(payload)?;
+    let Json(mut request) = json_payload(payload)?;
+    if request.model.is_empty() {
+        // A Strands Decider or Jev-shape client may omit `model`; it then
+        // means the model this backend serves. A backend without a single
+        // served identity leaves the request unchanged and validates it.
+        if let Some(served_model) = state.backend.served_model_id() {
+            request.model = served_model.to_string();
+        }
+    }
     let response = call_backend(
         state.config.lifecycle_observer.clone(),
         &context,
         InferenceBackendOperation::SystemOne,
         "system_one",
         state.config.backend_timeout,
-        state.backend.system_one(request),
+        state
+            .backend
+            .system_one_with_context(request, plain_request_context(context.request_id, &headers)),
     )
     .await?;
     state.response_completed(
@@ -442,6 +556,7 @@ async fn system_one(
 async fn decisions(
     State(state): State<FrontendState>,
     Extension(context): Extension<InferenceLifecycleContext>,
+    headers: HeaderMap,
     payload: Result<Json<DecisionsRequest>, JsonRejection>,
 ) -> Result<Json<DecisionsResponse>, InferenceError> {
     let Json(request) = json_payload(payload)?;
@@ -451,7 +566,10 @@ async fn decisions(
         InferenceBackendOperation::SystemOne,
         "decisions",
         state.config.backend_timeout,
-        state.backend.system_one(request.to_system_one()?),
+        state.backend.system_one_with_context(
+            request.to_system_one()?,
+            plain_request_context(context.request_id, &headers),
+        ),
     )
     .await?;
     let usage = response.usage;
@@ -468,11 +586,12 @@ async fn decisions(
 async fn embeddings(
     State(state): State<FrontendState>,
     Extension(context): Extension<InferenceLifecycleContext>,
+    headers: HeaderMap,
     payload: Result<Json<EmbeddingsRequest>, JsonRejection>,
 ) -> Result<Response, InferenceError> {
     let Json(request) = json_payload(payload)?;
     request.validate()?;
-    let backend_context = InferenceRequestContext::with_request_id(context.request_id);
+    let backend_context = plain_request_context(context.request_id, &headers);
     let response: EmbeddingResponse = call_backend_with_context(
         state.config.lifecycle_observer.clone(),
         &context,
@@ -483,12 +602,10 @@ async fn embeddings(
         state.backend.embeddings(request, backend_context.clone()),
     )
     .await?;
-    state.response_completed(
-        &context,
-        InferenceBackendOperation::Embeddings,
-        &response.usage,
-    );
-    let usage = response.usage.clone();
+    // Telemetry still wants the chat-shaped usage; the response body must not
+    // carry a completion count that never existed.
+    let usage = Usage::new(response.usage.prompt_tokens, 0);
+    state.response_completed(&context, InferenceBackendOperation::Embeddings, &usage);
     Ok(json_response_with_usage(response, &usage))
 }
 
@@ -496,11 +613,12 @@ async fn embeddings(
 async fn rerank(
     State(state): State<FrontendState>,
     Extension(context): Extension<InferenceLifecycleContext>,
+    headers: HeaderMap,
     payload: Result<Json<RerankRequest>, JsonRejection>,
 ) -> Result<Response, InferenceError> {
     let Json(request) = json_payload(payload)?;
     request.validate()?;
-    let backend_context = InferenceRequestContext::with_request_id(context.request_id);
+    let backend_context = plain_request_context(context.request_id, &headers);
     let response: RerankResponse = call_backend_with_context(
         state.config.lifecycle_observer.clone(),
         &context,
@@ -520,11 +638,12 @@ async fn rerank(
 async fn audio_speech(
     State(state): State<FrontendState>,
     Extension(context): Extension<InferenceLifecycleContext>,
+    headers: HeaderMap,
     payload: Result<Json<AudioSpeechRequest>, JsonRejection>,
 ) -> Result<Response, InferenceError> {
     let Json(request) = json_payload(payload)?;
     request.validate()?;
-    let backend_context = InferenceRequestContext::with_request_id(context.request_id);
+    let backend_context = plain_request_context(context.request_id, &headers);
     let response = call_backend_with_context(
         state.config.lifecycle_observer.clone(),
         &context,
@@ -553,18 +672,34 @@ fn audio_response(audio: AudioResponse) -> Result<Response, InferenceError> {
 async fn audio_transcriptions(
     State(state): State<FrontendState>,
     Extension(context): Extension<InferenceLifecycleContext>,
+    headers: HeaderMap,
     multipart: Result<Multipart, MultipartRejection>,
 ) -> Result<Response, InferenceError> {
-    audio_text_request(state, context, multipart_payload(multipart)?, false).await
+    audio_text_request(
+        state,
+        context,
+        &headers,
+        multipart_payload(multipart)?,
+        false,
+    )
+    .await
 }
 
 /// Select English translation without changing the multipart upload contract.
 async fn audio_translations(
     State(state): State<FrontendState>,
     Extension(context): Extension<InferenceLifecycleContext>,
+    headers: HeaderMap,
     multipart: Result<Multipart, MultipartRejection>,
 ) -> Result<Response, InferenceError> {
-    audio_text_request(state, context, multipart_payload(multipart)?, true).await
+    audio_text_request(
+        state,
+        context,
+        &headers,
+        multipart_payload(multipart)?,
+        true,
+    )
+    .await
 }
 
 /// Convert extractor rejection into the frontend's structured invalid-request error.
@@ -589,13 +724,14 @@ fn multipart_error(error: MultipartError, field: &str) -> InferenceError {
 async fn audio_text_request(
     state: FrontendState,
     context: InferenceLifecycleContext,
+    headers: &HeaderMap,
     multipart: Multipart,
     translate: bool,
 ) -> Result<Response, InferenceError> {
     let request = parse_audio_multipart(multipart).await?;
     request.validate()?;
     let response_format = request.response_format.clone();
-    let backend_context = InferenceRequestContext::with_request_id(context.request_id);
+    let backend_context = plain_request_context(context.request_id, headers);
     let operation = if translate {
         InferenceBackendOperation::AudioTranslation
     } else {
@@ -667,57 +803,44 @@ async fn completions(
     payload: Result<Json<CompletionRequest>, JsonRejection>,
 ) -> Result<Response, InferenceError> {
     let Json(mut request) = json_payload(payload)?;
+    let class = crate::InferenceRequestClass::from_headers(&headers);
     let header_session = agent_session_from_header(&state.config, &headers)?;
     let trusted_agent_session = header_session.is_some();
     request.set_agent_session(header_session);
     request.validate()?;
-    if request.stream {
-        let include_usage = request.include_usage();
-        let backend_context = request_context(&context, trusted_agent_session, true);
-        let cancellation = backend_context.cancellation_token();
-        let stream = call_backend_with_context(
-            state.config.lifecycle_observer.clone(),
-            &context,
-            InferenceBackendOperation::CompletionStream,
-            "completion_stream",
-            state.config.backend_timeout,
-            &backend_context,
-            state
-                .backend
-                .completion_stream(request, backend_context.clone()),
-        )
-        .await?;
-        let lifecycle =
-            state.stream_lifecycle(context, InferenceBackendOperation::CompletionStream);
-        let stream = observe_backend_stream(stream, lifecycle.clone());
-        let usage_lifecycle = lifecycle.clone();
-        let completion_lifecycle = lifecycle.clone();
-        let events = stream
-            .filter_map(move |item| {
-                let usage_lifecycle = usage_lifecycle.clone();
-                async move {
-                    match item {
-                        Ok(chunk) => {
-                            if let Some(usage) = chunk.usage.as_ref() {
-                                usage_lifecycle.capture_usage(usage);
-                            }
-                            if !include_usage && chunk.usage.is_some() {
-                                None
-                            } else {
-                                Some(json_event(&chunk))
-                            }
-                        }
-                        Err(error) => Some(json_event(&error.body())),
-                    }
-                }
-            })
-            .chain(stream::once(async move {
-                completion_lifecycle.mark_protocol_complete();
-                done_event()
-            }));
-        Ok(sse_response(events, cancellation, lifecycle))
+    let prompt_count = request.prompt.prompts().len();
+    let choices = request.n.unwrap_or(1).max(1) as usize;
+    if prompt_count > 1 || choices > 1 {
+        // OpenAI assigns choice indexes prompt-major: prompt p's choice i is
+        // `p * n + i`.
+        let generations = prompt_count * choices;
+        if request.stream {
+            completions_fan_out_stream(
+                &state,
+                &context,
+                class,
+                trusted_agent_session,
+                request,
+                choices,
+                generations,
+            )
+            .await
+        } else {
+            completions_fan_out(
+                &state,
+                &context,
+                class,
+                trusted_agent_session,
+                request,
+                choices,
+                generations,
+            )
+            .await
+        }
+    } else if request.stream {
+        completions_stream(&state, &context, class, trusted_agent_session, request).await
     } else {
-        let backend_context = request_context(&context, trusted_agent_session, false);
+        let backend_context = request_context(&context, class, trusted_agent_session, false);
         let response = call_backend_with_context(
             state.config.lifecycle_observer.clone(),
             &context,
@@ -738,6 +861,281 @@ async fn completions(
         let usage = response.usage.clone();
         Ok(json_response_with_usage(response, &usage))
     }
+}
+
+/// One response identity for the whole completions stream, matching OpenAI's
+/// reused `cmpl-` id across chunks.
+async fn completions_stream(
+    state: &FrontendState,
+    context: &InferenceLifecycleContext,
+    class: crate::InferenceRequestClass,
+    trusted_agent_session: bool,
+    request: CompletionRequest,
+) -> Result<Response, InferenceError> {
+    let include_usage = request.include_usage();
+    let shared_id = completion_id("cmpl");
+    let created = now_unix_secs();
+    let backend_context = request_context(context, class, trusted_agent_session, true);
+    let cancellation = backend_context.cancellation_token();
+    let stream = call_backend_with_context(
+        state.config.lifecycle_observer.clone(),
+        context,
+        InferenceBackendOperation::CompletionStream,
+        "completion_stream",
+        state.config.backend_timeout,
+        &backend_context,
+        state
+            .backend
+            .completion_stream(request, backend_context.clone()),
+    )
+    .await?;
+    let lifecycle =
+        state.stream_lifecycle(context.clone(), InferenceBackendOperation::CompletionStream);
+    let stream = observe_backend_stream(stream, lifecycle.clone());
+    let usage_lifecycle = lifecycle.clone();
+    let completion_lifecycle = lifecycle.clone();
+    let events = stream
+        .filter_map(move |item| {
+            let usage_lifecycle = usage_lifecycle.clone();
+            let shared_id = shared_id.clone();
+            async move {
+                match item {
+                    Ok(mut chunk) => {
+                        chunk.id = shared_id;
+                        chunk.created = created;
+                        if let Some(usage) = chunk.usage.as_ref() {
+                            usage_lifecycle.capture_usage(usage);
+                        }
+                        if !include_usage && chunk.usage.is_some() {
+                            None
+                        } else {
+                            Some(json_event(&chunk))
+                        }
+                    }
+                    Err(error) => Some(json_event(&error.body())),
+                }
+            }
+        })
+        .chain(stream::once(async move {
+            completion_lifecycle.mark_protocol_complete();
+            done_event()
+        }));
+    Ok(sse_response(events, cancellation, lifecycle))
+}
+
+/// Prompt-array / multi-choice completions streaming: one generation per
+/// (prompt, choice), sequential on the backend, all under one shared response
+/// identity with prompt-major choice indexes and one aggregated usage chunk.
+#[allow(clippy::too_many_arguments)]
+async fn completions_fan_out_stream(
+    state: &FrontendState,
+    context: &InferenceLifecycleContext,
+    class: crate::InferenceRequestClass,
+    trusted_agent_session: bool,
+    request: CompletionRequest,
+    choices: usize,
+    generations: usize,
+) -> Result<Response, InferenceError> {
+    let include_usage = request.include_usage();
+    let shared_id = completion_id("cmpl");
+    let created = now_unix_secs();
+    let backend_context = request_context(context, class, trusted_agent_session, true);
+    let cancellation = backend_context.cancellation_token();
+    let lifecycle =
+        state.stream_lifecycle(context.clone(), InferenceBackendOperation::CompletionStream);
+
+    let aggregate: Arc<Mutex<Usage>> = Arc::new(Mutex::new(Usage::new(0, 0)));
+    let aborted = Arc::new(AtomicBool::new(false));
+
+    let generation_backend = state.backend.clone();
+    let generation_observer = state.config.lifecycle_observer.clone();
+    let generation_timeout = state.config.backend_timeout;
+    let generation_context = context.clone();
+    let generation_lifecycle = lifecycle.clone();
+    let generation_aborted = aborted.clone();
+    let generation_prompts = request.prompt.prompts();
+    let request_model = request.model.clone();
+    let generation_request = request;
+    let generation_events = stream::iter(0..generations)
+        .then(move |generation| {
+            let backend = generation_backend.clone();
+            let observer = generation_observer.clone();
+            let lifecycle = generation_lifecycle.clone();
+            let aborted = generation_aborted.clone();
+            let context = generation_context.clone();
+            let mut generation_request = generation_request.clone();
+            generation_request.prompt = generation_prompts[generation / choices].clone();
+            generation_request.seed = generation_request
+                .seed
+                .map(|seed| seed.wrapping_add(generation as u64));
+            async move {
+                let result = if aborted.load(Ordering::Acquire) {
+                    Ok(Box::pin(stream::empty()) as crate::backend::CompletionStream)
+                } else {
+                    let backend_context =
+                        request_context(&context, class, trusted_agent_session, true);
+                    call_backend_with_context(
+                        observer,
+                        &context,
+                        InferenceBackendOperation::CompletionStream,
+                        "completion_stream",
+                        generation_timeout,
+                        &backend_context,
+                        backend.completion_stream(generation_request, backend_context.clone()),
+                    )
+                    .await
+                    .map(|stream| {
+                        Box::pin(observe_backend_stream(stream, lifecycle))
+                            as crate::backend::CompletionStream
+                    })
+                };
+                (generation, result)
+            }
+        })
+        .flat_map(|(generation, result)| match result {
+            Ok(stream) => {
+                futures_util::future::Either::Left(stream.map(move |item| (generation, item)))
+            }
+            Err(error) => futures_util::future::Either::Right(stream::once(async move {
+                (generation, Err(error))
+            })),
+        });
+
+    let usage_lifecycle = lifecycle.clone();
+    let convert_aggregate = aggregate.clone();
+    let convert_aborted = aborted;
+    let chunk_id = shared_id.clone();
+    let converted = generation_events.filter_map(move |item| {
+        let aggregate = convert_aggregate.clone();
+        let aborted = convert_aborted.clone();
+        let usage_lifecycle = usage_lifecycle.clone();
+        let shared_id = chunk_id.clone();
+        async move {
+            match item {
+                (generation, Ok(mut chunk)) => {
+                    chunk.id = shared_id;
+                    chunk.created = created;
+                    for choice_field in &mut chunk.choices {
+                        choice_field.index = generation as u32;
+                    }
+                    if let Some(usage) = chunk.usage.as_ref() {
+                        usage_lifecycle.capture_usage(usage);
+                        let mut aggregate = aggregate.lock().expect("fan-out usage lock");
+                        // OpenAI counts each prompt once: the first choice of
+                        // a prompt contributes its prompt tokens.
+                        if generation % choices == 0 {
+                            aggregate.prompt_tokens =
+                                aggregate.prompt_tokens.saturating_add(usage.prompt_tokens);
+                        }
+                        aggregate.completion_tokens = aggregate
+                            .completion_tokens
+                            .saturating_add(usage.completion_tokens);
+                        aggregate.total_tokens = aggregate
+                            .prompt_tokens
+                            .saturating_add(aggregate.completion_tokens);
+                        return None;
+                    }
+                    Some(json_event(&chunk))
+                }
+                (_, Err(error)) => {
+                    aborted.store(true, Ordering::Release);
+                    Some(json_event(&error.body()))
+                }
+            }
+        }
+    });
+
+    let final_aggregate = aggregate;
+    let final_id = shared_id;
+    let final_model = request_model;
+    let completion_lifecycle = lifecycle.clone();
+    let finalize = stream::once(async move {
+        if !include_usage {
+            return None;
+        }
+        let usage = final_aggregate.lock().expect("fan-out usage lock").clone();
+        let mut chunk = CompletionChunk::usage(final_model, usage);
+        chunk.id = final_id;
+        chunk.created = created;
+        Some(json_event(&chunk))
+    })
+    .filter_map(|option| async move { option });
+
+    let events = converted.chain(finalize).chain(stream::once(async move {
+        completion_lifecycle.mark_protocol_complete();
+        done_event()
+    }));
+    Ok(sse_response(events, cancellation, lifecycle))
+}
+
+/// Prompt-array / multi-choice completions fan-out: one backend generation per
+/// (prompt, choice), merged into one response with prompt-major indexes.
+/// Usage follows OpenAI: each prompt is counted once, completion tokens sum.
+#[allow(clippy::too_many_arguments)]
+async fn completions_fan_out(
+    state: &FrontendState,
+    context: &InferenceLifecycleContext,
+    class: crate::InferenceRequestClass,
+    trusted_agent_session: bool,
+    request: CompletionRequest,
+    choices: usize,
+    generations: usize,
+) -> Result<Response, InferenceError> {
+    let model = request.model.clone();
+    let prompts = request.prompt.prompts();
+    let mut merged_choices = Vec::with_capacity(generations);
+    let mut usage = Usage::new(0, 0);
+    let mut envelope: Option<CompletionResponse> = None;
+    for generation in 0..generations {
+        let prompt_index = generation / choices;
+        let choice_index = generation % choices;
+        let mut generation_request = request.clone();
+        generation_request.prompt = prompts[prompt_index].clone();
+        generation_request.seed = generation_request
+            .seed
+            .map(|seed| seed.wrapping_add(generation as u64));
+        let backend_context = request_context(context, class, trusted_agent_session, false);
+        let mut response = call_backend_with_context(
+            state.config.lifecycle_observer.clone(),
+            context,
+            InferenceBackendOperation::Completion,
+            "completion",
+            state.config.backend_timeout,
+            &backend_context,
+            state
+                .backend
+                .completion_with_context(generation_request, backend_context.clone()),
+        )
+        .await?;
+        if choice_index == 0 {
+            usage.prompt_tokens = usage
+                .prompt_tokens
+                .saturating_add(response.usage.prompt_tokens);
+        }
+        usage.completion_tokens = usage
+            .completion_tokens
+            .saturating_add(response.usage.completion_tokens);
+        for mut choice in std::mem::take(&mut response.choices) {
+            choice.index = generation as u32;
+            merged_choices.push(choice);
+        }
+        envelope.get_or_insert_with(|| CompletionResponse {
+            id: response.id.clone(),
+            object: "text_completion",
+            created: response.created,
+            model: model.clone(),
+            choices: Vec::new(),
+            usage: Usage::new(0, 0),
+            timings: response.timings.clone(),
+            receipt: response.receipt.clone(),
+        });
+    }
+    usage.total_tokens = usage.prompt_tokens.saturating_add(usage.completion_tokens);
+    state.response_completed(context, InferenceBackendOperation::Completion, &usage);
+    let mut response = envelope.expect("at least one generation ran");
+    response.choices = merged_choices;
+    response.usage = usage.clone();
+    Ok(json_response_with_usage(response, &usage))
 }
 
 #[derive(Clone, Copy)]
@@ -809,13 +1207,25 @@ pub(crate) fn agent_session_from_header(
     .map(Some)
 }
 
+/// A backend context for routes without agent sessions or stream usage,
+/// carrying the tier and cache partition the front end stamped on it.
+pub(crate) fn plain_request_context(
+    request_id: RequestId,
+    headers: &HeaderMap,
+) -> InferenceRequestContext {
+    InferenceRequestContext::with_request_id(request_id)
+        .with_request_class(crate::InferenceRequestClass::from_headers(headers))
+}
+
 pub(crate) fn request_context(
     lifecycle: &InferenceLifecycleContext,
+    class: crate::InferenceRequestClass,
     trusted_agent_session: bool,
     observe_stream_usage: bool,
 ) -> InferenceRequestContext {
     let mut context = InferenceRequestContext::with_request_id(lifecycle.request_id)
-        .with_receipt(lifecycle.receipt);
+        .with_receipt(lifecycle.receipt)
+        .with_request_class(class);
     if let Some(id) = crate::http_exchange::current_host_exchange_id() {
         context.publish_exchange_id(id);
     }
@@ -837,7 +1247,27 @@ pub(crate) fn json_payload<T>(
                 "request body too large: {rejection}"
             ));
         }
-        InferenceError::invalid_request(format!("invalid JSON request body: {rejection}"))
+        // A body that is valid JSON but does not match the request shape keeps
+        // the endpoint's explanation, so the caller learns what to send; an
+        // endpoint can name the accepted shapes itself. A malformed body gets
+        // OpenAI's parse-failure message, without the framework's detail, and no
+        // machine-readable `code`.
+        if matches!(rejection, JsonRejection::JsonDataError(_)) {
+            let detail = rejection.to_string();
+            let detail = detail
+                .strip_prefix("Failed to deserialize the JSON body into the target type: ")
+                .unwrap_or(&detail);
+            // Drop serde_json's byte position: the member that failed is the
+            // part the caller can act on, and the position would change with a
+            // harmless reformat of the same request.
+            let detail = detail
+                .rsplit_once(" at line ")
+                .map_or(detail, |(message, _)| message);
+            return InferenceError::invalid_request(format!("invalid request body: {detail}"))
+                .without_code();
+        }
+        InferenceError::invalid_request("We could not parse the JSON body of your request.")
+            .without_code()
     })
 }
 
@@ -886,6 +1316,10 @@ async fn frontend_lifecycle_middleware(
     mut request: Request<Body>,
     next: Next,
 ) -> Response {
+    if !state.config.trust_request_class_headers {
+        request.headers_mut().remove(crate::REQUEST_TIER_HEADER);
+        request.headers_mut().remove(crate::CACHE_PARTITION_HEADER);
+    }
     let (nonce_value, nonce_origin) = apply_client_nonce_headers(&mut request);
     let request_id = request_id_from_headers_or_generate(request.headers());
     let method = request.method().clone();
@@ -973,7 +1407,8 @@ fn lifecycle_route(uri: &Uri) -> InferenceFrontendRoute {
         "/health" => InferenceFrontendRoute::Health,
         "/healthz" => InferenceFrontendRoute::Healthz,
         "/readyz" => InferenceFrontendRoute::Readyz,
-        "/v1/models" => InferenceFrontendRoute::Models,
+        "/v1/models" | "/skippy/v1/models" => InferenceFrontendRoute::Models,
+        path if path.starts_with("/v1/models/") => InferenceFrontendRoute::Models,
         "/v1/embeddings" => InferenceFrontendRoute::Embeddings,
         "/v1/rerank" => InferenceFrontendRoute::Rerank,
         "/v1/audio/speech" => InferenceFrontendRoute::AudioSpeech,

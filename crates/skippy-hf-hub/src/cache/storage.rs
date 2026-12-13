@@ -90,11 +90,11 @@ pub(crate) async fn write_ref_if_current(
     cache_dir: &Path,
     repo_folder: &str,
     revision: &str,
-    expected: Option<&[u8]>,
+    expected: Option<&ObservedRef>,
     commit_hash: &str,
 ) -> crate::error::HFResult<()> {
     let _lock = lock_refs(cache_dir, repo_folder).await?;
-    if read_ref_bytes(cache_dir, repo_folder, revision)?.as_deref() == expected {
+    if observe_ref(cache_dir, repo_folder, revision)?.as_ref() == expected {
         write_ref_locked(cache_dir, repo_folder, revision, commit_hash)?;
     }
     Ok(())
@@ -133,20 +133,40 @@ pub(crate) fn read_ref_sync(
     repo_folder: &str,
     revision: &str,
 ) -> crate::error::HFResult<Option<String>> {
-    read_ref_bytes(cache_dir, repo_folder, revision)?
-        .as_deref()
-        .map(|bytes| parse_ref_commit(bytes).map(str::to_owned))
+    observe_ref(cache_dir, repo_folder, revision)?
+        .map(|reference| reference.commit().map(str::to_owned))
         .transpose()
 }
 
-// Keep the observed bytes for conditional writes, even when the commit is
-// malformed. An unchanged legacy ref can then be repaired safely.
-pub(crate) fn read_ref_bytes(
+#[derive(PartialEq, Eq)]
+pub(crate) enum ObservedRef {
+    Bytes(Vec<u8>),
+    Oversized {
+        prefix: Vec<u8>,
+        len: u64,
+        modified: SystemTime,
+    },
+}
+
+impl ObservedRef {
+    pub(crate) fn commit(&self) -> crate::error::HFResult<&str> {
+        match self {
+            Self::Bytes(bytes) => parse_ref_commit(bytes),
+            Self::Oversized { .. } => Err(crate::error::HFError::InvalidParameter(
+                "cached reference exceeds the size limit".into(),
+            )),
+        }
+    }
+}
+
+// Retain enough of a malformed ref to compare it under the writer lock.
+pub(crate) fn observe_ref(
     cache_dir: &Path,
     repo_folder: &str,
     revision: &str,
-) -> crate::error::HFResult<Option<Vec<u8>>> {
+) -> crate::error::HFResult<Option<ObservedRef>> {
     use std::io::Read as _;
+    const MAX_REF_BYTES: usize = 128;
     let safe = |value: &str| {
         !value.is_empty()
             && value != "."
@@ -167,28 +187,32 @@ pub(crate) fn read_ref_bytes(
         use std::os::unix::fs::OpenOptionsExt as _;
         options.custom_flags(libc::O_NONBLOCK);
     }
-    let file = match options.open(ref_path(cache_dir, repo_folder, revision)) {
+    let mut file = match options.open(ref_path(cache_dir, repo_folder, revision)) {
         Ok(file) => file,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(error.into()),
     };
-    let metadata = file.metadata()?;
-    if !metadata.is_file() || metadata.len() > 128 {
+    if !file.metadata()?.is_file() {
         return Err(crate::error::HFError::InvalidParameter(
-            "cached reference must be a bounded regular file".into(),
+            "cached reference must be a regular file".into(),
         ));
     }
     let mut content = Vec::new();
-    file.take(129).read_to_end(&mut content)?;
-    if content.len() > 128 {
-        return Err(crate::error::HFError::InvalidParameter(
-            "cached reference must be a bounded regular file".into(),
-        ));
+    (&mut file)
+        .take((MAX_REF_BYTES + 1) as u64)
+        .read_to_end(&mut content)?;
+    if content.len() > MAX_REF_BYTES {
+        let metadata = file.metadata()?;
+        return Ok(Some(ObservedRef::Oversized {
+            prefix: content,
+            len: metadata.len(),
+            modified: metadata.modified()?,
+        }));
     }
-    Ok(Some(content))
+    Ok(Some(ObservedRef::Bytes(content)))
 }
 
-pub(crate) fn parse_ref_commit(bytes: &[u8]) -> crate::error::HFResult<&str> {
+fn parse_ref_commit(bytes: &[u8]) -> crate::error::HFResult<&str> {
     let commit = std::str::from_utf8(bytes)
         .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?
         .trim();
@@ -751,16 +775,34 @@ mod tests {
         let repo = "models--owner--repo";
         let path = ref_path(dir.path(), repo, "main");
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-        std::fs::write(&path, b"invalid-\xff").unwrap();
-        let observed = super::read_ref_bytes(dir.path(), repo, "main").unwrap();
         let commit = "1".repeat(40);
-        super::write_ref_if_current(dir.path(), repo, "main", observed.as_deref(), &commit)
+        for malformed in [b"invalid-\xff".as_slice(), &[b'a'; 256]] {
+            std::fs::write(&path, malformed).unwrap();
+            let observed = super::observe_ref(dir.path(), repo, "main").unwrap();
+            super::write_ref_if_current(dir.path(), repo, "main", observed.as_ref(), &commit)
+                .await
+                .unwrap();
+            assert_eq!(
+                read_ref(dir.path(), repo, "main").await.unwrap().as_deref(),
+                Some(commit.as_str())
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn conditional_ref_write_preserves_a_changed_oversized_ref() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = "models--owner--repo";
+        let path = ref_path(dir.path(), repo, "main");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, [b'a'; 256]).unwrap();
+        let observed = super::observe_ref(dir.path(), repo, "main").unwrap();
+        let newer = [b'a'; 257];
+        std::fs::write(&path, newer).unwrap();
+        super::write_ref_if_current(dir.path(), repo, "main", observed.as_ref(), &"1".repeat(40))
             .await
             .unwrap();
-        assert_eq!(
-            read_ref(dir.path(), repo, "main").await.unwrap(),
-            Some(commit)
-        );
+        assert_eq!(std::fs::read(&path).unwrap(), newer);
     }
 
     #[tokio::test]

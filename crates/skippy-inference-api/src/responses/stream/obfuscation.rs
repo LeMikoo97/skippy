@@ -59,7 +59,7 @@ impl ObfuscationPolicy {
         if !self.enabled || !eligible(event) {
             return Ok(());
         }
-        apply_with(event, data, || {
+        apply_with(data, || {
             <[u8; PROFILE_BLOCK_BYTES]>::try_generate().map_err(|_| ObfuscationError)
         })
     }
@@ -74,7 +74,7 @@ impl ObfuscationPolicy {
         if !self.enabled || !eligible(event) {
             return Ok(());
         }
-        apply_with(event, data, random)
+        apply_with(data, random)
     }
 }
 
@@ -91,12 +91,22 @@ fn eligible(event: &str) -> bool {
     )
 }
 
+/// Pad one Chat Completions SSE data event to the same coarse 256-byte
+/// compact-JSON profile OpenAI pads its chat chunks with. Every chat chunk is
+/// eligible; callers gate this on `stream_options.include_obfuscation`.
+/// Returns false when serialization or randomness failed — the caller sends
+/// the event unpadded rather than failing the stream.
+pub(crate) fn pad_to_profile(data: &mut Value) -> bool {
+    apply_with(data, || {
+        <[u8; PROFILE_BLOCK_BYTES]>::try_generate().map_err(|_| ObfuscationError)
+    })
+    .is_ok()
+}
+
 fn apply_with(
-    event: &str,
     data: &mut Value,
     random: impl FnOnce() -> Result<[u8; PROFILE_BLOCK_BYTES], ObfuscationError>,
 ) -> Result<(), ObfuscationError> {
-    debug_assert!(eligible(event));
     let previous = data
         .as_object_mut()
         .ok_or(ObfuscationError)?
@@ -155,7 +165,7 @@ mod tests {
             "content_index": 0,
             "delta": delta,
         });
-        apply_with(event, &mut data, || Ok([255; PROFILE_BLOCK_BYTES])).unwrap();
+        apply_with(&mut data, || Ok([255; PROFILE_BLOCK_BYTES])).unwrap();
         data
     }
 
@@ -220,9 +230,7 @@ mod tests {
     fn random_source_failures_are_returned_without_partial_padding() {
         let mut data = json!({"delta":"x"});
         assert_eq!(
-            apply_with("response.output_text.delta", &mut data, || Err(
-                ObfuscationError
-            )),
+            apply_with(&mut data, || Err(ObfuscationError)),
             Err(ObfuscationError)
         );
         assert!(data.get("obfuscation").is_none());

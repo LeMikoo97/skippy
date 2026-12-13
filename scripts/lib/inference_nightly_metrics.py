@@ -17,6 +17,9 @@ WORKLOADS = {"pr": WORKLOAD, "nightly": "DGX Spark AgentX nightly v1"}
 SMOKE_METRICS = ("prefill_tok_s", "decode_tok_s")
 AGENTX_METRICS = ("output_tok_s", "ttft_p95_ms", "itl_p95_ms", "requests", "request_error_pct")
 METRIC_NAMES = {"pr": SMOKE_METRICS, "nightly": AGENTX_METRICS}
+# What the manifest says about a model beside its pinned files. A plan reads these and admission checks them
+# against the files, so a benchmark measures nothing different: pinning one must not start every series again.
+MODEL_FACTS = ("trained_context", "gguf_context_length")
 HARNESS = (
     "scripts/inference-execute.py", "scripts/lib/inference_checks.py",
     "scripts/lib/inference_nightly_metrics.py", "ci/inference-quality.json",
@@ -54,7 +57,7 @@ def agentx_metrics(trials):
     requests = []
     series = {key: [] for key in AGENTX_METRICS[:3]}
     for trial in trials:
-        if (trial["aiperf_version"] != "0.13.0" or trial["is_complete"] is not True
+        if (trial["aiperf_version"] != "0.14.0" or trial["is_complete"] is not True
                 or trial["metadata"]["submission_valid"] is not True or trial["error_summary"] != []
                 or metric_value(trial["request_error_rate"]["avg"]) != 0):
             raise ValueError("invalid or unsuccessful AgentX trial")
@@ -75,9 +78,10 @@ def contract(profile, row, key):
         files += ("scripts/lib/inference_throughput.py", "scripts/lib/inference_probe.py")
     else:
         files += ("ci/inference-corpus.json", "ci/aiperf-requirements.lock")
+    model = {field: value for field, value in fixture(key).items() if field not in MODEL_FACTS}
     inputs = {
         "profile": profile, "mode": row["mode"], "device": "NVIDIA GB10",
-        "admission": "native-stage-plan-v2", "model": fixture(key),
+        "admission": "native-stage-plan-v2", "model": model,
         "harness": {name: digest(Path(name)) for name in files},
     }
     encoded = json.dumps(inputs, sort_keys=True, separators=(",", ":")).encode("utf-8")

@@ -29,6 +29,11 @@ pub(super) fn trim_at_stop<'a>(text: &'a str, stop_values: &[&str]) -> &'a str {
     }
 }
 
+/// Request stop sequences lead `generation_stop_values`; only they are reported.
+pub(super) fn reported_stop_count(stop: Option<&skippy_inference_api::StopSequence>) -> usize {
+    stop.map_or(0, |stop| stop.values().len())
+}
+
 pub(super) fn generation_stop_values(
     stop: Option<&skippy_inference_api::StopSequence>,
     chat_metadata: Option<&str>,

@@ -49,7 +49,9 @@ pub const CACHEGEN_RECORD_Q4_0: u32 = bindings::llama::llama_cachegen_record_kin
 
 pub type CacheGenRecordV1 = bindings::llama::llama_cachegen_record_v1;
 
+pub type KvPageComponentRole = bindings::llama::llama_kv_page_component_role;
 pub type KvPageDesc = bindings::llama::llama_kv_page_desc;
+pub type KvPageChunk = bindings::llama::llama_kv_page_chunk;
 
 #[allow(clippy::derivable_impls)]
 impl Default for KvPageDesc {

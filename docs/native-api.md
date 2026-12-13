@@ -9,7 +9,7 @@ description: Generated reference for the capability-oriented Skippy C ABI.
 
 This reference is generated from the patched llama.cpp public headers. It documents the native C ABI used by Skippy's Rust FFI layer and staged runtime. The ABI is experimental and versioned for lockstep native/Rust builds.
 
-Current generated surface: **5 headers** and **77 exported functions**.
+Current generated surface: **5 headers** and **83 exported functions**.
 
 ## Quick navigation
 
@@ -27,7 +27,7 @@ Current generated surface: **5 headers** and **77 exported functions**.
   </div>
   <div class="skippy-api-index__groups">
     <section class="skippy-api-index__group">
-      <a class="skippy-api-index__group-title" href="#skippy-header-llama-stage-h"><code>llama-stage.h</code><span>16 functions</span></a>
+      <a class="skippy-api-index__group-title" href="#skippy-header-llama-stage-h"><code>llama-stage.h</code><span>19 functions</span></a>
       <div class="skippy-api-index__functions">
         <a href="#skippy-fn-llama-skippy-abi-version"><code>llama_skippy_abi_version</code></a>
         <a href="#skippy-fn-llama-skippy-abi-fingerprint"><code>llama_skippy_abi_fingerprint</code></a>
@@ -45,10 +45,13 @@ Current generated surface: **5 headers** and **77 exported functions**.
         <a href="#skippy-fn-llama-context-take-external-mtp-embeddings"><code>llama_context_take_external_mtp_embeddings</code></a>
         <a href="#skippy-fn-llama-context-set-mtp-context"><code>llama_context_set_mtp_context</code></a>
         <a href="#skippy-fn-llama-context-mtp-context"><code>llama_context_mtp_context</code></a>
+        <a href="#skippy-fn-llama-synchronize-outputs"><code>llama_synchronize_outputs</code></a>
+        <a href="#skippy-fn-llama-output-reader-enter"><code>llama_output_reader_enter</code></a>
+        <a href="#skippy-fn-llama-output-reader-leave"><code>llama_output_reader_leave</code></a>
       </div>
     </section>
     <section class="skippy-api-index__group">
-      <a class="skippy-api-index__group-title" href="#skippy-header-llama-state-h"><code>llama-state.h</code><span>28 functions</span></a>
+      <a class="skippy-api-index__group-title" href="#skippy-header-llama-state-h"><code>llama-state.h</code><span>31 functions</span></a>
       <div class="skippy-api-index__functions">
         <a href="#skippy-fn-llama-context-memory-cache-capabilities"><code>llama_context_memory_cache_capabilities</code></a>
         <a href="#skippy-fn-llama-context-checkpoint-parts"><code>llama_context_checkpoint_parts</code></a>
@@ -70,9 +73,12 @@ Current generated surface: **5 headers** and **77 exported functions**.
         <a href="#skippy-fn-llama-recurrent-seq-rm"><code>llama_recurrent_seq_rm</code></a>
         <a href="#skippy-fn-llama-recurrent-seq-write-exact"><code>llama_recurrent_seq_write_exact</code></a>
         <a href="#skippy-fn-llama-recurrent-seq-get-data"><code>llama_recurrent_seq_get_data</code></a>
+        <a href="#skippy-fn-llama-recurrent-seq-get-range"><code>llama_recurrent_seq_get_range</code></a>
         <a href="#skippy-fn-llama-recurrent-seq-set-data"><code>llama_recurrent_seq_set_data</code></a>
         <a href="#skippy-fn-llama-kv-page-export"><code>llama_kv_page_export</code></a>
+        <a href="#skippy-fn-llama-kv-page-export-component"><code>llama_kv_page_export_component</code></a>
         <a href="#skippy-fn-llama-kv-page-import"><code>llama_kv_page_import</code></a>
+        <a href="#skippy-fn-llama-kv-page-import-chunks"><code>llama_kv_page_import_chunks</code></a>
         <a href="#skippy-fn-llama-kv-page-import-cachegen-v1"><code>llama_kv_page_import_cachegen_v1</code></a>
         <a href="#skippy-fn-llama-memory-needs-verify-checkpoint"><code>llama_memory_needs_verify_checkpoint</code></a>
         <a href="#skippy-fn-llama-verify-window-inplace-capacity"><code>llama_verify_window_inplace_capacity</code></a>
@@ -327,6 +333,30 @@ LLAMA_API struct llama_context * llama_context_mtp_context(
          const struct llama_context * ctx);
 ```
 
+<a id="skippy-fn-llama-synchronize-outputs"></a>
+#### `llama_synchronize_outputs`
+
+```cpp
+LLAMA_API void llama_synchronize_outputs(
+         struct llama_context * ctx);
+```
+
+<a id="skippy-fn-llama-output-reader-enter"></a>
+#### `llama_output_reader_enter`
+
+```cpp
+LLAMA_API const struct llama_context * llama_output_reader_enter(
+         const struct llama_context * ctx);
+```
+
+<a id="skippy-fn-llama-output-reader-leave"></a>
+#### `llama_output_reader_leave`
+
+```cpp
+LLAMA_API void llama_output_reader_leave(
+         const struct llama_context * previous);
+```
+
 <a class="skippy-api-backlink" href="#skippy-function-index">↩ Back to function index</a>
 
 <a id="skippy-header-llama-state-h"></a>
@@ -565,6 +595,22 @@ LLAMA_API enum llama_state_status llama_recurrent_seq_get_data(
         size_t err_cap);
 ```
 
+<a id="skippy-fn-llama-recurrent-seq-get-range"></a>
+#### `llama_recurrent_seq_get_range`
+
+Copies `bytes` starting at `offset` in `seq_id`'s recurrent state into `output`.
+
+```cpp
+LLAMA_API enum llama_state_status llama_recurrent_seq_get_range(
+         struct llama_context * ctx,
+        llama_seq_id seq_id,
+        size_t offset,
+        void * output,
+        size_t bytes,
+        char * err_buf,
+        size_t err_cap);
+```
+
 <a id="skippy-fn-llama-recurrent-seq-set-data"></a>
 #### `llama_recurrent_seq_set_data`
 
@@ -601,6 +647,28 @@ LLAMA_API enum llama_state_status llama_kv_page_export(
         size_t err_cap);
 ```
 
+<a id="skippy-fn-llama-kv-page-export-component"></a>
+#### `llama_kv_page_export_component`
+
+Exports a token/layer range from one composite KV page component as a single page.
+
+```cpp
+LLAMA_API enum llama_state_status llama_kv_page_export_component(
+         struct llama_context * ctx,
+        llama_seq_id seq_id,
+        enum llama_kv_page_component_role role,
+        int32_t layer_start,
+        int32_t layer_end,
+        uint64_t token_start,
+        uint64_t token_count,
+        struct llama_kv_page_desc * out_desc,
+        void * output,
+        size_t output_capacity,
+        size_t * out_bytes,
+        char * err_buf,
+        size_t err_cap);
+```
+
 <a id="skippy-fn-llama-kv-page-import"></a>
 #### `llama_kv_page_import`
 
@@ -613,6 +681,22 @@ LLAMA_API enum llama_state_status llama_kv_page_import(
         const struct llama_kv_page_desc * desc,
         const void * input,
         size_t input_bytes,
+        char * err_buf,
+        size_t err_cap);
+```
+
+<a id="skippy-fn-llama-kv-page-import-chunks"></a>
+#### `llama_kv_page_import_chunks`
+
+Imports a single raw KV page from non-empty chunks in wire order. The ranges must remain readable until return and together cover exactly desc->payload_bytes. Unsupported layouts or backends leave the sequence untouched, so the caller can retry with a contiguous payload.
+
+```cpp
+LLAMA_API enum llama_state_status llama_kv_page_import_chunks(
+         struct llama_context * ctx,
+        llama_seq_id seq_id,
+        const struct llama_kv_page_desc * desc,
+        const struct llama_kv_page_chunk * chunks,
+        size_t chunk_count,
         char * err_buf,
         size_t err_cap);
 ```
@@ -1206,8 +1290,8 @@ LLAMA_STAGE_CHAT_API int32_t llama_chat_json_parse(
 
 The headers also define the following enums, structs, opaque handles, and ABI constants:
 
-- `llama-stage.h`: `llama_skippy_abi_version`, `llama_stage_graph_config`, `llama_activation_part_desc`, `llama_activation_boundary_desc`, `llama_activation_frame_desc`, `LLAMA_SKIPPY_ABI_VERSION_MAJOR = 0`, `LLAMA_SKIPPY_ABI_VERSION_MINOR = 1`, `LLAMA_SKIPPY_ABI_VERSION_PATCH = 91`, `LLAMA_TRISTATE_AUTO = (-1)`, `LLAMA_TRISTATE_FALSE = (0)`, `LLAMA_TRISTATE_TRUE = (1)`, `LLAMA_STAGE_GRAPH_CONFIG_V1_ABI_VERSION = 1`, `LLAMA_GLM_DSA_POLICY_PROFILE_NONE = 0`, `LLAMA_GLM_DSA_POLICY_PROFILE_V1 = 1`, `LLAMA_GLM_DSA_POLICY_DIRECT_SPARSE_ATTN = (UINT32_C(1) << 0)`, `LLAMA_GLM_DSA_POLICY_DIRECT_SPARSE_PREFILL = (UINT32_C(1) << 1)`, `LLAMA_GLM_DSA_POLICY_DISABLE_COMPACT_FLASH_ATTN = (UINT32_C(1) << 2)`, `LLAMA_GLM_DSA_POLICY_UNPROVEN_LARGE_DIRECT_SPARSE_PREFILL = (UINT32_C(1) << 3)`, `LLAMA_ACTIVATION_FRAME_VERSION = 2`, `LLAMA_ACTIVATION_BOUNDARY_DESC_VERSION = 2`, `LLAMA_ACTIVATION_IDENTITY_BYTES = 32`, `LLAMA_ACTIVATION_MAX_DIMS = 4`, `LLAMA_ACTIVATION_MAX_PARTS = 16`, `LLAMA_ACTIVATION_PART_OPTIONAL = (UINT32_C(1) << 0)`
-- `llama-state.h`: `llama_state_status`, `llama_memory_cache_capability`, `llama_checkpoint_part`, `llama_kv_page_flag`, `llama_kv_page_codec`, `llama_kv_page_component_role`, `llama_cachegen_record_kind`, `llama_cachegen_record_v1`, `llama_kv_page_component_desc`, `llama_kv_page_desc`, `llama_kv_memory_config`, `LLAMA_CACHEGEN_RECORD_V1_ABI_VERSION = 1`
+- `llama-stage.h`: `llama_skippy_abi_version`, `llama_stage_graph_config`, `llama_activation_part_desc`, `llama_activation_boundary_desc`, `llama_activation_frame_desc`, `LLAMA_SKIPPY_ABI_VERSION_MAJOR = 0`, `LLAMA_SKIPPY_ABI_VERSION_MINOR = 2`, `LLAMA_SKIPPY_ABI_VERSION_PATCH = 0`, `LLAMA_TRISTATE_AUTO = (-1)`, `LLAMA_TRISTATE_FALSE = (0)`, `LLAMA_TRISTATE_TRUE = (1)`, `LLAMA_STAGE_GRAPH_CONFIG_V1_ABI_VERSION = 1`, `LLAMA_GLM_DSA_POLICY_PROFILE_NONE = 0`, `LLAMA_GLM_DSA_POLICY_PROFILE_V1 = 1`, `LLAMA_GLM_DSA_POLICY_DIRECT_SPARSE_ATTN = (UINT32_C(1) << 0)`, `LLAMA_GLM_DSA_POLICY_DIRECT_SPARSE_PREFILL = (UINT32_C(1) << 1)`, `LLAMA_GLM_DSA_POLICY_DISABLE_COMPACT_FLASH_ATTN = (UINT32_C(1) << 2)`, `LLAMA_GLM_DSA_POLICY_UNPROVEN_LARGE_DIRECT_SPARSE_PREFILL = (UINT32_C(1) << 3)`, `LLAMA_ACTIVATION_FRAME_VERSION = 2`, `LLAMA_ACTIVATION_BOUNDARY_DESC_VERSION = 2`, `LLAMA_ACTIVATION_IDENTITY_BYTES = 32`, `LLAMA_ACTIVATION_MAX_DIMS = 4`, `LLAMA_ACTIVATION_MAX_PARTS = 16`, `LLAMA_ACTIVATION_PART_OPTIONAL = (UINT32_C(1) << 0)`
+- `llama-state.h`: `llama_state_status`, `llama_memory_cache_capability`, `llama_checkpoint_part`, `llama_kv_page_flag`, `llama_kv_page_codec`, `llama_kv_page_component_role`, `llama_cachegen_record_kind`, `llama_cachegen_record_v1`, `llama_kv_page_component_desc`, `llama_kv_page_desc`, `llama_kv_memory_config`, `llama_kv_page_chunk`, `LLAMA_CACHEGEN_RECORD_V1_ABI_VERSION = 1`
 - `llama-stage-plan.h`: `llama_stage_plan_status`, `llama_stage_planner`, `llama_stage_plan`, `llama_stage_plan_string_ref_v1`, `llama_stage_planner_tensor_v1`, `llama_stage_planner_profile_v1`, `llama_stage_planner_config_v1`, `llama_stage_plan_value_kind`, `llama_stage_plan_state_kind`, `llama_stage_plan_state_access`, `llama_stage_plan_state_residency`, `llama_stage_plan_desc_v1`, `llama_stage_plan_profile_desc_v1`, `llama_stage_plan_value_desc_v1`, `llama_stage_plan_state_desc_v1`, `LLAMA_STAGE_PLANNER_CONFIG_V1_ABI_VERSION = 1`, `LLAMA_STAGE_PLANNER_TENSOR_V1_ABI_VERSION = 1`, `LLAMA_STAGE_PLANNER_PROFILE_V1_ABI_VERSION = 1`, `LLAMA_STAGE_PLAN_DESC_V1_ABI_VERSION = 1`, `LLAMA_STAGE_PLAN_PROFILE_DESC_V1_ABI_VERSION = 1`, `LLAMA_STAGE_PLAN_VALUE_DESC_V1_ABI_VERSION = 1`, `LLAMA_STAGE_PLAN_STATE_DESC_V1_ABI_VERSION = 1`, `LLAMA_STAGE_PLAN_MAX_DIMS = 4`
 - `llama-receipt.h`: `llama_receipt_status`, `llama_receipt_tensor_kind`, `llama_receipt_tensor_flag`, `llama_receipt_tensor`, `llama_receipt_attention_window_kind`, `llama_receipt_attention`, `llama_receipt_ubatch`, `llama_receipt_memory_op`, `llama_receipt_memory_event`, `llama_receipt_replay_kind`, `llama_receipt_replay_step`, `llama_receipt_anchor`, `llama_receipt_glue_value`, `llama_receipt_glue_request`, `llama_receipt_stage_input`, `llama_receipt_scratch`, `LLAMA_RECEIPT_STRUCT_ABI_VERSION = 1u`
 - `stage-chat.h`: `llama_chat_json_status`, `llama_chat_templates_handle`

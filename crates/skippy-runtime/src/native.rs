@@ -5,11 +5,17 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use anyhow::{Context, Result, anyhow};
+use skippy_ffi::LlamaLoraAdapter;
 
+use crate::decision::bighead_gguf::load_bighead_backend_from_parts;
+use crate::decision::bighead_hidden::LlamaHiddenStateProvider;
+use crate::decision::bighead_serve::BigHeadModel;
+use crate::decision::bighead_serve::{HiddenStateProvider, RenderedQuestion};
 use crate::dflash::{DFlashSplitSession, SharedDFlashCapture, SharedDFlashDraft};
 use crate::error::stage_error;
 use crate::logging::{clear_last_native_error, with_last_native_error, write_native_log_note};
 use crate::media::MediaProjector;
+use crate::path_cstring::path_to_cstring;
 use crate::runtime_events;
 use crate::session::StageSession;
 use crate::vocabulary::{ensure_in_vocabulary, vocabulary_size};
@@ -169,6 +175,10 @@ pub(crate) struct StageModelInner {
     output_boundary: Option<skippy::ActivationBoundarySpec>,
     workload_info: Option<WorkloadInfo>,
     capability: Option<LoadedModelCapability>,
+    /// Optional pointer-head artifact embedded in this model's GGUF.
+    bighead: Option<BigHeadModel>,
+    /// Optional decision-only LoRA adapter beside this model's GGUF.
+    bighead_lora: Option<LlamaLoraAdapter>,
     /// External DFlash draft that borrows this model's context. Freed before
     /// the native model.
     dflash: Option<SharedDFlashDraft>,
@@ -187,8 +197,9 @@ pub struct StageModelReader {
     inner: Arc<StageModelInner>,
 }
 
-// The native model and vocabulary are immutable after loading. Session/context
-// mutation is owned by separate handles and remains externally serialized.
+// The native model, vocabulary, and loaded LoRA adapter are immutable after
+// loading. Session/context mutation is owned by separate handles; llama.cpp
+// reads the shared adapter while each context is exclusively mutated.
 unsafe impl Send for StageModelInner {}
 unsafe impl Sync for StageModelInner {}
 
@@ -207,6 +218,70 @@ fn classify_model_state(recurrent: bool, hybrid: bool, diffusion: bool) -> Model
     } else {
         ModelStateKind::Dense
     }
+}
+
+fn opened_gguf_parts(model: &StageModel, primary: PathBuf) -> Result<Vec<PathBuf>> {
+    let numbered = primary
+        .file_name()
+        .and_then(|name| name.to_str())
+        .and_then(skippy_model_ref::split_gguf_shard_info);
+    if numbered.is_none() {
+        return Ok(vec![primary]);
+    }
+    // SAFETY: the StageModel owns the opened native model.
+    let Some(llama_model) = model.raw_llama_model() else {
+        return Ok(vec![primary]);
+    };
+    // SAFETY: the checked pointer is valid for the lifetime of model.
+    let split_count = unsafe { skippy_ffi::llama_model_meta_val_str(llama_model, "split.count") }
+        .and_then(|value| value.parse::<u16>().ok());
+    if split_count.is_none_or(|count| count <= 1) {
+        return Ok(vec![primary]);
+    }
+
+    let mut parts = crate::stage_planning::gguf_shard_paths(&primary)?;
+    // Preserve the first filename used by the native loader for adapter discovery.
+    parts[0] = primary;
+    Ok(parts)
+}
+
+fn install_bighead_for_parts(model: &mut StageModel, paths: &[impl AsRef<Path>]) -> Result<()> {
+    let primary = paths.first().context("no GGUF model parts")?.as_ref();
+    let bighead = load_bighead_backend_from_parts(paths)
+        .with_context(|| format!("load BigHead backend for {}", primary.display()))?;
+    let adapter_path = primary.with_extension("lora.gguf");
+    let lora_required = bighead.as_ref().is_some_and(BigHeadModel::lora_required);
+    if lora_required && !adapter_path.is_file() {
+        return Err(anyhow!(
+            "BigHead artifact requires LoRA adapter {}, but it is missing",
+            adapter_path.display()
+        ));
+    }
+    let bighead_lora = if bighead.is_some() && adapter_path.is_file() {
+        let adapter_path_c = path_to_cstring(&adapter_path, "BigHead LoRA adapter path")?;
+        // SAFETY: `model` owns `staged`, and the adapter is loaded for that
+        // exact llama_model before the model is shared with serving sessions.
+        let llama_model = model
+            .raw_llama_model()
+            .context("model has no native llama model for BigHead LoRA adapter")?;
+        Some(
+            unsafe { LlamaLoraAdapter::load(llama_model, &adapter_path_c) }
+                .map_err(|error| anyhow!("load BigHead LoRA adapter: {error}"))?,
+        )
+    } else {
+        None
+    };
+    let inner = Arc::get_mut(&mut model.inner)
+        .ok_or_else(|| anyhow!("cannot attach BigHead while model readers are active"))?;
+    inner.bighead = bighead;
+    if inner.bighead.is_some() && bighead_lora.is_some() {
+        write_native_log_note(format!(
+            "BigHead LoRA adapter loaded from {}",
+            adapter_path.display()
+        ));
+    }
+    inner.bighead_lora = bighead_lora;
+    Ok(())
 }
 
 fn capability_from_state_probes(
@@ -260,6 +335,8 @@ impl StageModel {
                 output_boundary: None,
                 workload_info: None,
                 capability: None,
+                bighead: None,
+                bighead_lora: None,
                 dflash: None,
                 dflash_capture: None,
                 receipt_recorder: Default::default(),
@@ -304,6 +381,46 @@ impl StageModel {
             cache.reserve_checkpoints(max_bytes)
         })
         .map_err(anyhow::Error::from)
+    }
+
+    /// Whether decision requests can use the model's embedded trained head.
+    pub fn has_bighead(&self) -> bool {
+        self.inner.bighead.is_some()
+    }
+
+    /// Whether this model has an adjacent BigHead LoRA loaded for decision reads.
+    ///
+    /// This is intended for offline feature extraction and provenance checks;
+    /// ordinary generation sessions do not apply the decision adapter.
+    pub fn has_bighead_lora_adapter(&self) -> bool {
+        self.inner.bighead_lora.is_some()
+    }
+
+    pub(crate) fn owns_session(&self, session: &StageSession) -> bool {
+        session
+            .model
+            .as_ref()
+            .is_some_and(|owner| Arc::ptr_eq(owner, &self.inner))
+    }
+
+    /// Collects the option and answer hidden states with the BigHead decision
+    /// adapter applied. This uses the same tokenizer, prefill and LoRA path as
+    /// production decision serving, while keeping feature vectors off the HTTP API.
+    pub fn collect_bighead_hidden_states(
+        &self,
+        rendered: &mut [RenderedQuestion],
+    ) -> Result<Vec<Vec<Vec<f32>>>> {
+        let bighead = self
+            .inner
+            .bighead
+            .as_ref()
+            .ok_or_else(|| anyhow!("model has no embedded BigHead artifact"))?;
+        let mut session = self.create_session()?;
+        let mut provider =
+            LlamaHiddenStateProvider::capture(self, &mut session, bighead.hidden_size())?;
+        provider
+            .hidden_states(rendered)
+            .map_err(|error| anyhow!("collect BigHead hidden states: {error}"))
     }
 
     /// The parts an exact checkpoint of this stage carries, or `None` when
@@ -427,6 +544,8 @@ impl StageModel {
                 output_boundary: None,
                 workload_info: Some(workload_info),
                 capability,
+                bighead: None,
+                bighead_lora: None,
                 dflash: None,
                 dflash_capture: None,
                 receipt_recorder: Default::default(),
@@ -509,7 +628,10 @@ impl StageModel {
             Err(cause) => write_native_log_note(format!("{end_label} error={cause:#}")),
         }
         let staged = open_result?;
-        Self::from_opened_staged(staged, Some(source_gguf), config)
+        let mut model = Self::from_opened_staged(staged, Some(source_gguf.clone()), config)?;
+        let parts = opened_gguf_parts(&model, source_gguf)?;
+        install_bighead_for_parts(&mut model, &parts)?;
+        Ok(model)
     }
 
     fn open_parts_with_optional_event_queue(
@@ -524,6 +646,10 @@ impl StageModel {
             skippy_model_ref::validate_gguf_model_path(path.as_ref())
                 .map_err(anyhow::Error::msg)?;
         }
+        let absolute_paths = paths
+            .iter()
+            .map(|path| std::path::absolute(path.as_ref()))
+            .collect::<std::io::Result<Vec<_>>>()?;
         let use_events = event_queue.is_some() && runtime_events::model_open_events_supported();
         let begin_label = "llama_model_load_from_parts_stage begin";
         let end_label = "llama_model_load_from_parts_stage returned";
@@ -565,7 +691,9 @@ impl StageModel {
             Err(cause) => write_native_log_note(format!("{end_label} error={cause:#}")),
         }
         let staged = open_result?;
-        Self::from_opened_staged(staged, None, config)
+        let mut model = Self::from_opened_staged(staged, None, config)?;
+        install_bighead_for_parts(&mut model, &absolute_paths)?;
+        Ok(model)
     }
 
     pub fn open(path: impl AsRef<Path>, config: &RuntimeConfig) -> Result<Self> {
@@ -716,6 +844,49 @@ impl StageModel {
         Ok(())
     }
 
+    pub(crate) fn raw_llama_model(&self) -> Option<*const skippy_ffi::Opaque> {
+        let model = self.inner.staged.as_ref()?.llama_model();
+        (!model.is_null()).then_some(model.cast())
+    }
+
+    pub(crate) fn bighead_backend(&self) -> Option<&BigHeadModel> {
+        self.inner.bighead.as_ref()
+    }
+
+    pub(crate) fn apply_bighead_lora(&self, session: &StageSession) -> Result<()> {
+        let Some(adapter) = &self.inner.bighead_lora else {
+            return Ok(());
+        };
+        let context = session.llama_context_ptr()?;
+        if context.is_null() {
+            return Err(anyhow!(
+                "session did not expose a llama context for BigHead LoRA adapter"
+            ));
+        }
+        // SAFETY: `session` is created from this model and exclusively borrowed
+        // while the BigHead hidden-state provider captures its context.
+        unsafe { adapter.apply(context, 1.0) }
+            .map_err(|error| anyhow!("apply BigHead LoRA adapter: {error}"))
+    }
+
+    /// Takes the BigHead adapter back off the session's context. Sessions share
+    /// the model's llama context, so an adapter left set there would also apply
+    /// to chat decodes served afterwards by the same process.
+    pub(crate) fn clear_bighead_lora(&self, session: &StageSession) -> Result<()> {
+        let Some(adapter) = &self.inner.bighead_lora else {
+            return Ok(());
+        };
+        let context = session.llama_context_ptr()?;
+        if context.is_null() {
+            return Err(anyhow!(
+                "BigHead session lost its llama context before the adapter was cleared"
+            ));
+        }
+        // SAFETY: `session` is created from this model and exclusively borrowed
+        // by the BigHead hidden-state provider until it has dropped.
+        unsafe { adapter.clear(context) }
+            .map_err(|error| anyhow!("clear BigHead LoRA adapter: {error}"))
+    }
     pub(crate) fn dflash_draft(&self) -> Option<&SharedDFlashDraft> {
         self.inner.dflash.as_ref()
     }
@@ -872,7 +1043,7 @@ impl StageModel {
     /// native microbatch, so it is only sound while the whole iteration is one
     /// microbatch. This branch rejects `kv_unified = false` in
     /// `RuntimeConfig::validate`, and native model loading always enables the
-    /// shared KV pool. #2238 permits non-unified KV only when a multi-lane
+    /// shared KV pool. Non-unified KV is permitted only when a multi-lane
     /// activation-exporting stage is rejected at model open; a single lane
     /// cannot batch requests. Recurrent and hybrid memory, including the
     /// qwen4exp indexer, splits an all-output batch by sequence (`split_seq`),
@@ -1011,6 +1182,10 @@ impl StageModelInner {
         self.kv_unified
     }
 
+    pub(crate) fn lane_count(&self) -> u32 {
+        self.lane_count
+    }
+
     pub(crate) fn sample_threads(&self) -> skippy::SampleThreadCap {
         skippy::SampleThreadCap::from_raw(self.sample_threads)
     }
@@ -1037,6 +1212,36 @@ impl StageModelReader {
     /// Whether the immutable loaded model supports causal selected-token scores.
     pub fn supports_causal_readout(&self) -> bool {
         self.inner.supports_causal_readout()
+    }
+
+    /// Number of tokens in the model vocabulary; valid ids are `0..size`.
+    ///
+    /// Callers that accept caller-supplied token ids use this to refuse ids the
+    /// native token lookup cannot index instead of passing them to a decode.
+    pub fn vocabulary_size(&self) -> Result<usize> {
+        let staged = self
+            .inner
+            .staged
+            .as_ref()
+            .ok_or_else(|| anyhow!("model is not loaded"))?;
+        vocabulary_size(staged)
+    }
+
+    /// Whether this model may return shortened embeddings.
+    ///
+    /// A shorter vector is only meaningful for a model trained with Matryoshka
+    /// Representation Learning. That fact is not part of llama.cpp's model
+    /// schema, so a model declares it in GGUF metadata as
+    /// `skippy.embedding.mrl = true`, or an operator enables it for the process
+    /// with `SKIPPY_EMBEDDING_MRL=1`.
+    pub fn embedding_supports_mrl(&self) -> bool {
+        static ENV_OVERRIDE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ENV_OVERRIDE.get_or_init(|| {
+            matches!(
+                std::env::var("SKIPPY_EMBEDDING_MRL").as_deref(),
+                Ok("1" | "true" | "TRUE" | "yes" | "YES")
+            )
+        }) || gguf_flag(self.inner.staged.as_ref(), "skippy.embedding.mrl").unwrap_or(false)
     }
 
     pub fn tokenize(&self, text: &str, add_special: bool) -> Result<Vec<i32>> {
@@ -1078,6 +1283,24 @@ impl StageModelReader {
     pub fn token_is_eog(&self, token: i32) -> Result<bool> {
         token_is_eog(self.inner.staged.as_ref(), token)
     }
+}
+
+/// Read a boolean-valued GGUF metadata key. `None` when the model or the key
+/// is absent, or the value is not a recognized boolean.
+fn gguf_flag(staged: Option<&skippy::StagedModel<'static>>, key: &str) -> Option<bool> {
+    let model = staged?.llama_model();
+    if model.is_null() {
+        return None;
+    }
+    let model: *const skippy_ffi::Opaque = model.cast();
+    // SAFETY: `model` is the live llama model owned by `staged`.
+    unsafe { skippy_ffi::llama_model_meta_val_str(model, key) }.and_then(|value| {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "1" | "true" | "yes" => Some(true),
+            "0" | "false" | "no" => Some(false),
+            _ => None,
+        }
+    })
 }
 
 fn detokenize_bytes(
@@ -1183,6 +1406,9 @@ impl Drop for StageModelInner {
         // The draft context borrows tensors from this model's context.
         self.dflash.take();
         self.dflash_capture.take();
+        // llama.cpp adapters are associated with their base model and must be
+        // freed while it is still live.
+        drop(self.bighead_lora.take());
         // Release pinned host checkpoint buffers while llama_context is alive.
         self.resident_prefixes.take();
         // Uninstall any active receipt recorder (waiting on ReleaseGate if held)

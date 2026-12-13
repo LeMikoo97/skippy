@@ -52,6 +52,11 @@ pub struct GenerationRequest {
     pub stream_options: Option<StreamOptions>,
 
     pub extra: BTreeMap<String, Value>,
+
+    /// The tier and cache partition the request is served in. A backend sets
+    /// it from the request context when it accepts the request, so hooks see
+    /// it; no request body sets it.
+    pub request_class: crate::InferenceRequestClass,
 }
 
 impl GenerationRequest {
@@ -84,6 +89,7 @@ impl GenerationRequest {
         RequestValidation {
             model: &self.model,
             messages: &self.messages,
+            messages_present: true,
             max_tokens: self.max_tokens,
             max_completion_tokens: self.max_completion_tokens,
             n: self.n,
@@ -91,6 +97,14 @@ impl GenerationRequest {
             top_logprobs: self.top_logprobs,
             tools: self.tools.as_ref(),
             response_format: self.response_format.as_ref(),
+            temperature: self.temperature,
+            top_p: self.top_p,
+            presence_penalty: self.presence_penalty,
+            frequency_penalty: self.frequency_penalty,
+            stream: self.stream,
+            stream_options: self.stream_options.as_ref(),
+            metadata: self.extra.get("metadata"),
+            store: self.extra.get("store").and_then(Value::as_bool),
         }
         .validate()
     }

@@ -1,18 +1,40 @@
 //! Causal questions use independent, admitted scheduler sequences.
 
 use futures_util::{StreamExt, stream};
+use skippy_inference_api::system_one::SystemOneQuestion;
 use skippy_inference_api::system_one::{DecisionReadout, DecisionReadoutUsage};
 use skippy_inference_api::{
-    CancellationToken, InferenceError, InferenceResult, SystemOneRequest, SystemOneResponse,
+    CancellationToken, InferenceError, InferenceRequestContext, InferenceResult, SystemOneRequest,
+    SystemOneResponse,
 };
 use skippy_runtime::DecisionOutput;
+use skippy_runtime::decision::calibration::DecisionCalibration;
 use skippy_runtime::decision::causal::{DecisionPlan, ReadoutMethod, normalize_candidate_scores};
 use std::sync::Arc;
 
+/// Probability semantics served when no calibration is applied.
+pub(super) const UNCALIBRATED_SEMANTICS: &str =
+    "relative_candidate_probability_not_calibrated_truth";
+/// Probability semantics served when temperature-scaled calibration is applied.
+pub(super) const CALIBRATED_SEMANTICS: &str = "calibrated_temperature_scaled_v1";
+
+/// Question kind for a plan question, used to pick its calibration temperature.
+fn question_kind<'a>(
+    request: &'a SystemOneRequest,
+    plan: &DecisionPlan,
+    question: usize,
+) -> Option<&'a str> {
+    let key = plan.questions.get(question)?.key.as_str();
+    match request.questions.get(key)? {
+        SystemOneQuestion::Noul { .. } => Some("noul"),
+        SystemOneQuestion::Choice { .. } => Some("choice"),
+        SystemOneQuestion::Score { .. } => Some("score"),
+    }
+}
 use crate::frontend::StageOpenAiBackend;
 use crate::frontend::generation::{
     GenerationAdmissionScheduling, GenerationAdmissionWork, InferenceCacheHints,
-    InferenceGenerationIds,
+    InferenceGenerationIds, generation_ids,
 };
 use crate::frontend::util::openai_backend_error;
 
@@ -56,12 +78,28 @@ impl From<InferenceError> for ReadoutFailure {
     }
 }
 
-struct CancelOnDrop(CancellationToken);
-impl Drop for CancelOnDrop {
+struct CancelOnDrop<'a>(Option<&'a InferenceRequestContext>);
+impl CancelOnDrop<'_> {
+    fn disarm(mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for CancelOnDrop<'_> {
     /// Cancel outstanding readout work when its frontend owner is dropped.
     fn drop(&mut self) {
-        self.0.cancel();
+        if let Some(context) = self.0 {
+            context.cancel();
+        }
     }
+}
+
+/// Admission and a local iteration may both finish after the caller disconnects.
+fn ensure_readout_active(cancellation: &CancellationToken) -> InferenceResult<()> {
+    if cancellation.is_cancelled() {
+        return Err(InferenceError::cancelled("decision request cancelled"));
+    }
+    Ok(())
 }
 
 impl StageOpenAiBackend {
@@ -69,13 +107,29 @@ impl StageOpenAiBackend {
     pub(in crate::frontend) async fn serve_system_one(
         &self,
         request: SystemOneRequest,
+        context: &InferenceRequestContext,
     ) -> InferenceResult<SystemOneResponse> {
+        let cancellation = context.cancellation_token();
+        ensure_readout_active(&cancellation)?;
         super::validate_request_fields(&request, &self.model_id)?;
         let decision = super::decision_request(&request)?;
         let scheduler = self.iteration_scheduler.clone();
+        let has_complete_model = self.has_complete_system_one_model();
         let plan =
             tokio::task::spawn_blocking(crate::telemetry::trace_context::propagate(move || {
-                let reader = scheduler.execute_runtime("decision-plan", |runtime| {
+                let reader = scheduler.execute_runtime("decision-plan", move |runtime| {
+                    // A model with an embedded BigHead has an explicit decision
+                    // backend even when its backbone is also causal. Serving
+                    // one split across stages is not supported, and falling back
+                    // to its logit readout would answer with other semantics.
+                    if runtime.model.has_bighead() {
+                        if !has_complete_model {
+                            return Err(InferenceError::unsupported(
+                                "System One reads through an embedded BigHead currently require a complete model on one Skippy worker",
+                            ));
+                        }
+                        return Ok(None);
+                    }
                     Ok(runtime
                         .model
                         .supports_causal_readout()
@@ -92,6 +146,7 @@ impl StageOpenAiBackend {
             }))
             .await
             .map_err(|error| openai_backend_error(error.into()))??;
+        ensure_readout_active(&cancellation)?;
         let Some(plan) = plan else {
             let backend = self.clone();
             return tokio::task::spawn_blocking(crate::telemetry::trace_context::propagate(
@@ -101,8 +156,8 @@ impl StageOpenAiBackend {
             .map_err(|error| openai_backend_error(error.into()))?;
         };
         validate_context(&plan, self.ctx_size)?;
-        let guard = CancelOnDrop(CancellationToken::new());
-        let preparation = self.warm_decision_prefixes(&plan, &guard.0).await?;
+        let guard = CancelOnDrop(Some(context));
+        let preparation = self.warm_decision_prefixes(&plan, context).await?;
         let jobs = decision_jobs(&plan);
         let mut executor = self.clone();
         if !preparation.reuse_cache {
@@ -110,19 +165,29 @@ impl StageOpenAiBackend {
             // This affects only this request, not the shared backend or other users.
             executor.kv = None;
         }
-        let results = executor.run_readout_jobs(jobs, &guard.0).await?;
-        decision_response(request, &plan, results, preparation.usage)
+        let results = executor.run_readout_jobs(jobs, context).await?;
+        // No blocking jobs remain. Returning the response must not cancel
+        // the caller's request context.
+        guard.disarm();
+        ensure_readout_active(&cancellation)?;
+        decision_response(
+            request,
+            &plan,
+            results,
+            preparation.usage,
+            self.decision_calibration.as_deref(),
+        )
     }
 
     /// Run a bounded set of readout jobs and drain admitted work after cancellation.
     async fn run_readout_jobs(
         &self,
         jobs: Vec<ReadoutJob>,
-        cancellation: &CancellationToken,
+        context: &InferenceRequestContext,
     ) -> InferenceResult<Vec<(ReadoutJob, ReadoutResult)>> {
         let width = self.generation_limit.current_limit().clamp(1, 64);
         let mut running = stream::iter(jobs.into_iter().map(|job| async move {
-            let result = self.run_readout_job(job.clone(), cancellation).await;
+            let result = self.run_readout_job(job.clone(), context).await;
             (job, result)
         }))
         .buffer_unordered(width);
@@ -133,7 +198,7 @@ impl StageOpenAiBackend {
                 Ok(result) => completed.push((job, result)),
                 Err(error) => {
                     failure.get_or_insert(*error.error);
-                    cancellation.cancel();
+                    context.cancel();
                 }
             }
         }
@@ -144,35 +209,43 @@ impl StageOpenAiBackend {
     async fn run_readout_job(
         &self,
         job: ReadoutJob,
-        cancellation: &CancellationToken,
+        context: &InferenceRequestContext,
     ) -> Result<ReadoutResult, ReadoutFailure> {
         job.validate()?;
-        let ids = InferenceGenerationIds::new_with_trust(
-            InferenceCacheHints::default(),
-            None,
-            false,
-            None,
-        );
+        let ids = readout_ids(context)?;
         let continuation = job.candidates.iter().map(Vec::len).max().unwrap_or(0);
         let work =
             GenerationAdmissionWork::new(job.prompt.len() + continuation.saturating_sub(1), 0);
         let permit = self
             .acquire_generation_admission(
                 &ids,
-                cancellation,
+                &context.cancellation_token(),
                 work,
                 GenerationAdmissionScheduling::default(),
             )
             .await?;
         let backend = self.clone();
-        let cancellation = cancellation.clone();
+        // The blocking worker retains any execution lease even if its
+        // asynchronous owner disappears while a stage is running.
+        let context = context.clone();
         tokio::task::spawn_blocking(crate::telemetry::trace_context::propagate(move || {
             let _permit = permit;
-            sequence::execute(&backend, &job, &ids, &cancellation)
+            sequence::execute(&backend, &job, &ids, &context.cancellation_token())
         }))
         .await
         .map_err(|error| ReadoutFailure::from(openai_backend_error(error.into())))?
     }
+}
+
+/// Keep the frontend identity and scope, but give each warmup and candidate
+/// a distinct pair of wire IDs for its own stage attempt.
+fn readout_ids(context: &InferenceRequestContext) -> InferenceResult<InferenceGenerationIds> {
+    ensure_readout_active(&context.cancellation_token())?;
+    Ok(generation_ids(
+        InferenceCacheHints::default(),
+        None,
+        context,
+    ))
 }
 
 /// Construct a prefill-only job that records a reusable prefix without scoring.
@@ -238,6 +311,7 @@ fn decision_response(
     plan: &DecisionPlan,
     results: Vec<(ReadoutJob, ReadoutResult)>,
     mut usage: DecisionReadoutUsage,
+    calibration: Option<&DecisionCalibration>,
 ) -> InferenceResult<SystemOneResponse> {
     let mut evidence = plan
         .questions
@@ -245,7 +319,7 @@ fn decision_response(
         .map(|question| DecisionReadout {
             method: question.method.as_str(),
             normalization: "sum_log_probabilities",
-            probability_semantics: "relative_candidate_probability_not_calibrated_truth",
+            probability_semantics: UNCALIBRATED_SEMANTICS,
             candidate_log_probabilities: vec![f64::NAN; question.candidates.len()],
             candidate_token_counts: question.candidates.iter().map(Vec::len).collect(),
             evaluated_tokens: 0,
@@ -259,11 +333,34 @@ fn decision_response(
     }
     let probabilities = evidence
         .iter()
-        .map(|entry| {
-            normalize_candidate_scores(&entry.candidate_log_probabilities)
-                .map_err(openai_backend_error)
+        .enumerate()
+        .map(|(question, entry)| {
+            // Temperature scaling is exact on log-probability scores:
+            // softmax(scores / T). Without calibration this is the identity path.
+            let temperature = calibration
+                .zip(question_kind(&request, plan, question))
+                .map_or(1.0, |(calibration, kind)| calibration.temperature(kind));
+            let scores = &entry.candidate_log_probabilities;
+            if temperature == 1.0 {
+                // Without calibration the answer is still the raw winner, so
+                // turning calibration on or off never changes it.
+                let mut probabilities =
+                    normalize_candidate_scores(scores).map_err(openai_backend_error)?;
+                keep_raw_winner(scores, &mut probabilities);
+                return Ok(probabilities);
+            }
+            calibrated_probabilities(scores, temperature)
         })
         .collect::<InferenceResult<Vec<_>>>()?;
+    if let Some(calibration) = calibration {
+        for (question, entry) in evidence.iter_mut().enumerate() {
+            let temperature = question_kind(&request, plan, question)
+                .map_or(1.0, |kind| calibration.temperature(kind));
+            if temperature != 1.0 {
+                entry.probability_semantics = CALIBRATED_SEMANTICS;
+            }
+        }
+    }
     // Usage describes executed inputs, including independent candidate branches
     // and preparation, so cached inputs are a subset of input_tokens.
     let input_tokens = usage.evaluated_tokens.saturating_add(usage.cached_tokens);
@@ -283,6 +380,51 @@ fn decision_response(
         .collect();
     response.readout_usage = Some(usage);
     Ok(response)
+}
+
+/// softmax(scores / T) as f32 probabilities, with the selected answer fixed by
+/// the raw scores.
+///
+/// The maximum is subtracted before the division, so a very small temperature
+/// underflows the losing candidates to zero instead of overflowing to negative
+/// infinity.
+fn calibrated_probabilities(scores: &[f64], temperature: f64) -> InferenceResult<Vec<f32>> {
+    if scores.len() < 2 || !scores.iter().all(|score| score.is_finite()) {
+        return Err(InferenceError::backend(
+            "candidate scores must be finite and include at least two choices",
+        ));
+    }
+    let maximum = scores.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+    let weights = scores
+        .iter()
+        .map(|score| ((score - maximum) / temperature).exp())
+        .collect::<Vec<_>>();
+    let sum: f64 = weights.iter().sum();
+    let mut probabilities: Vec<f32> = weights
+        .into_iter()
+        .map(|weight| (weight / sum) as f32)
+        .collect();
+    keep_raw_winner(scores, &mut probabilities);
+    Ok(probabilities)
+}
+
+/// Keeps the selected answer on the candidate with the highest raw score, an
+/// exact tie going to the last. Rounding to f32 can merge probabilities whose
+/// raw scores differ, and the frontend gives a tie to the last candidate, so a
+/// loser that ties with or passes the raw winner is moved one step below it:
+/// calibration changes confidence and never the selection.
+fn keep_raw_winner(scores: &[f64], probabilities: &mut [f32]) {
+    let maximum = scores.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+    let winner = scores
+        .iter()
+        .rposition(|score| *score == maximum)
+        .expect("finite scores have a maximum");
+    let top = probabilities[winner];
+    for (index, probability) in probabilities.iter_mut().enumerate() {
+        if index != winner && *probability >= top {
+            *probability = f32::from_bits(top.to_bits() - 1);
+        }
+    }
 }
 
 /// Validate and record one job result without accepting duplicate candidate evidence.

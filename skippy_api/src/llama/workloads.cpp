@@ -2,6 +2,7 @@
 
 #include "llama/batch_limit.h"
 #include "llama/classifier_head.h"
+#include "llama/context_capacity.h"
 #include "llama/decode_checked.h"
 #include "llama/quiesced_context.h"
 #include "normalize.h"
@@ -28,6 +29,13 @@ namespace {
 
 constexpr std::size_t kStackEncodeTokens = 512;
 constexpr std::size_t kStackPieceBytes = 128;
+constexpr std::uint32_t kEmbeddingPackTokens = 2048U;
+constexpr std::uint32_t kMaxSequences = 256U;
+
+[[nodiscard]] constexpr std::uint32_t embedding_pack_width(std::uint32_t lane_count) noexcept {
+    const std::uint32_t lanes = std::max(lane_count, std::uint32_t{1});
+    return std::max(std::uint32_t{1}, kMaxSequences / lanes);
+}
 
 [[nodiscard]] std::unexpected<BorrowedWorkloadFailure> fail(BorrowedWorkloadErrorCode code,
                                                             std::string message) {
@@ -324,6 +332,199 @@ borrowed_session_embed(const llama_model* model, llama_context* ctx, llama_seq_i
 
     skippy::detail::normalize_embedding(std::span<const float>{*embedding, *dimensions},
                                         output.first(*dimensions));
+    return *dimensions;
+}
+
+std::expected<BorrowedEmbedBatchLimits, BorrowedWorkloadFailure>
+borrowed_session_embed_batch_capacity(const llama_model* model, const llama_context* ctx,
+                                      std::uint32_t lane_count) {
+    const auto info = borrowed_model_workload_info(model, ctx);
+    if (!info) return std::unexpected(info.error());
+    if (info->kind != WorkloadKind::Embedding) {
+        return fail(BorrowedWorkloadErrorCode::Unsupported,
+                    "model does not implement the requested workload");
+    }
+    const BatchLimit limits{*ctx};
+    const ContextCapacity capacity{*ctx};
+    const std::uint32_t tokens = std::min(
+        {limits.batch(), limits.ubatch(), capacity.total_ctx_tokens(), kEmbeddingPackTokens});
+    if (tokens == 0U) {
+        return fail(BorrowedWorkloadErrorCode::ModelError,
+                    "model context admits no embedding input");
+    }
+    return BorrowedEmbedBatchLimits{
+        .max_inputs = static_cast<std::size_t>(embedding_pack_width(lane_count)),
+        .max_tokens = static_cast<std::size_t>(tokens),
+    };
+}
+
+[[nodiscard]] std::expected<std::int32_t, BorrowedWorkloadFailure>
+validate_packed_embed_inputs(const llama_context* ctx, std::uint32_t pack_width,
+                             std::span<const Token> token_ids,
+                             std::span<const std::size_t> token_counts) {
+    if (token_counts.empty()) {
+        return fail(BorrowedWorkloadErrorCode::InvalidArgument,
+                    "at least one embedding input is required");
+    }
+    if (token_counts.size() > std::size_t{pack_width}) {
+        return fail(BorrowedWorkloadErrorCode::InvalidArgument,
+                    "input count exceeds the packed batch capacity");
+    }
+    std::size_t token_total = 0;
+    for (const std::size_t input : std::views::iota(std::size_t{0}, token_counts.size())) {
+        const std::size_t count = token_counts[input];
+        if (count == 0U) {
+            return fail(BorrowedWorkloadErrorCode::InvalidArgument,
+                        "input " + std::to_string(input) + " has no tokens");
+        }
+        if (count > std::numeric_limits<std::size_t>::max() - token_total) {
+            return fail(BorrowedWorkloadErrorCode::InvalidArgument,
+                        "packed embedding token count overflows size_t");
+        }
+        token_total += count;
+    }
+    if (token_total != token_ids.size()) {
+        return fail(BorrowedWorkloadErrorCode::InvalidArgument,
+                    "token_ids length does not match token_counts sum");
+    }
+    const BatchLimit limits{*ctx};
+    const ContextCapacity capacity{*ctx};
+    const std::uint32_t pack_tokens = std::min(
+        {limits.batch(), limits.ubatch(), capacity.total_ctx_tokens(), kEmbeddingPackTokens});
+    if (token_total > std::size_t{pack_tokens}) {
+        return fail(BorrowedWorkloadErrorCode::InvalidArgument,
+                    "packed token count exceeds the packed decode capacity");
+    }
+    const auto native_total = skippy::narrow<std::int32_t>(token_total);
+    if (!native_total) {
+        return fail(BorrowedWorkloadErrorCode::InvalidArgument,
+                    "packed token count exceeds int32 limit");
+    }
+    return *native_total;
+}
+
+[[nodiscard]] std::expected<std::vector<std::int32_t>, BorrowedWorkloadFailure>
+populate_packed_embed_batch(llama_batch& batch, llama_seq_id seq_base,
+                            std::span<const Token> token_ids,
+                            std::span<const std::size_t> token_counts) {
+    if (batch.token == nullptr || batch.pos == nullptr || batch.n_seq_id == nullptr ||
+        batch.seq_id == nullptr || batch.logits == nullptr) {
+        return fail(BorrowedWorkloadErrorCode::RuntimeError, "failed to allocate llama batch");
+    }
+    std::vector<std::int32_t> last_row(token_counts.size(), 0);
+    std::size_t at = 0;
+    for (const std::size_t input : std::views::iota(std::size_t{0}, token_counts.size())) {
+        const std::size_t count = token_counts[input];
+        const auto input_seq_offset = skippy::narrow<llama_seq_id>(input);
+        const auto count_pos = skippy::narrow<llama_pos>(count);
+        if (!input_seq_offset || !count_pos) {
+            return fail(BorrowedWorkloadErrorCode::InvalidArgument,
+                        "packed embedding index out of range");
+        }
+        const llama_seq_id input_seq = seq_base + *input_seq_offset;
+        for (const std::size_t offset : std::views::iota(std::size_t{0}, count)) {
+            const auto batch_idx = skippy::narrow<std::int32_t>(at);
+            const auto token_pos = skippy::narrow<llama_pos>(offset);
+            if (!batch_idx || !token_pos) {
+                return fail(BorrowedWorkloadErrorCode::InvalidArgument,
+                            "packed embedding position out of range");
+            }
+            batch.token[*batch_idx] = std::to_underlying(token_ids[at]);
+            batch.pos[*batch_idx] = *token_pos;
+            batch.n_seq_id[*batch_idx] = 1;
+            batch.seq_id[*batch_idx][0] = input_seq;
+            batch.logits[*batch_idx] = 1;
+            last_row[input] = *batch_idx;
+            ++at;
+        }
+    }
+    return last_row;
+}
+
+[[nodiscard]] std::expected<void, BorrowedWorkloadFailure>
+extract_packed_embeddings(llama_context* ctx, llama_seq_id seq_base,
+                          std::span<const std::int32_t> last_row, std::size_t dimensions,
+                          std::span<float> output) {
+    const enum llama_pooling_type pooling = llama_pooling_type(ctx);
+    for (const std::size_t input : std::views::iota(std::size_t{0}, last_row.size())) {
+        const auto input_seq_offset = skippy::narrow<llama_seq_id>(input);
+        if (!input_seq_offset) {
+            return fail(BorrowedWorkloadErrorCode::InvalidArgument,
+                        "packed embedding sequence offset out of range");
+        }
+        const float* const row = pooling == LLAMA_POOLING_TYPE_NONE
+                                     ? llama_get_embeddings_ith(ctx, last_row[input])
+                                     : llama_get_embeddings_seq(ctx, seq_base + *input_seq_offset);
+        if (row == nullptr) {
+            return fail(BorrowedWorkloadErrorCode::RuntimeError,
+                        "model produced no workload output for input " + std::to_string(input));
+        }
+        skippy::detail::normalize_embedding(std::span<const float>{row, dimensions},
+                                            output.subspan(input * dimensions, dimensions));
+    }
+    return {};
+}
+
+std::expected<std::size_t, BorrowedWorkloadFailure>
+borrowed_session_embed_batch(const llama_model* model, llama_context* ctx,
+                             BorrowedEmbedTarget target, std::span<const Token> token_ids,
+                             std::span<const std::size_t> token_counts, std::span<float> output) {
+    const auto info = borrowed_model_workload_info(model, ctx);
+    if (!info) return std::unexpected(info.error());
+    if (info->kind != WorkloadKind::Embedding) {
+        return fail(BorrowedWorkloadErrorCode::Unsupported,
+                    "model does not implement the requested workload");
+    }
+    const std::uint32_t effective_lanes = std::max(target.lane_count, std::uint32_t{1});
+    if (std::cmp_less(target.seq_id, 0) || std::cmp_greater_equal(target.seq_id, effective_lanes)) {
+        return fail(BorrowedWorkloadErrorCode::InvalidArgument,
+                    "sequence id is out of range for lane_count");
+    }
+    const std::uint32_t pack_width = embedding_pack_width(effective_lanes);
+    const auto native_total =
+        validate_packed_embed_inputs(ctx, pack_width, token_ids, token_counts);
+    if (!native_total) return std::unexpected(native_total.error());
+
+    const auto dimensions = skippy::narrow<std::size_t>(llama_model_n_embd_out(model));
+    if (!dimensions || *dimensions == 0U) {
+        return fail(BorrowedWorkloadErrorCode::ModelError,
+                    "model has no embedding output dimensions");
+    }
+    if (output.size() / *dimensions < token_counts.size()) {
+        return fail(BorrowedWorkloadErrorCode::BufferTooSmall,
+                    "embedding output buffer holds too few rows");
+    }
+
+    const auto pack_width_seq = skippy::narrow<llama_seq_id>(pack_width);
+    if (!pack_width_seq ||
+        target.seq_id > std::numeric_limits<llama_seq_id>::max() / *pack_width_seq) {
+        return fail(BorrowedWorkloadErrorCode::InvalidArgument,
+                    "packed embedding sequence base overflows");
+    }
+    const llama_seq_id seq_base = target.seq_id * (*pack_width_seq);
+
+    clear_context_memory(ctx);
+
+    LlamaBatchGuard batch_guard{*native_total};
+    llama_batch& batch = batch_guard.get();
+    batch.n_tokens = *native_total;
+    const auto last_row = populate_packed_embed_batch(batch, seq_base, token_ids, token_counts);
+    if (!last_row) return std::unexpected(last_row.error());
+
+    std::expected<void, DecodeStatus> decode_status{};
+    try {
+        decode_status = decode_batch(ctx, batch);
+    } catch (const std::exception& failure) {
+        return fail(BorrowedWorkloadErrorCode::RuntimeError,
+                    failure.what() != nullptr ? failure.what() : "llama_decode threw an exception");
+    }
+    if (!decode_status.has_value()) {
+        return fail(BorrowedWorkloadErrorCode::RuntimeError,
+                    std::string(describe_decode_status(decode_status.error())));
+    }
+
+    const auto extracted = extract_packed_embeddings(ctx, seq_base, *last_row, *dimensions, output);
+    if (!extracted) return std::unexpected(extracted.error());
     return *dimensions;
 }
 

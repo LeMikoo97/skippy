@@ -713,6 +713,13 @@ namespace {
        void* output, size_t output_capacity, size_t* out_bytes, char* err_buf, size_t err_cap),    \
       (ctx, seq_id, layer_start, layer_end, token_start, token_count, out_desc, output,            \
        output_capacity, out_bytes, err_buf, err_cap))                                              \
+    X(llama_kv_page_export_component, enum llama_state_status,                                     \
+      (struct llama_context * ctx, llama_seq_id seq_id, enum llama_kv_page_component_role role,    \
+       int32_t layer_start, int32_t layer_end, uint64_t token_start, uint64_t token_count,         \
+       struct llama_kv_page_desc* out_desc, void* output, size_t output_capacity,                  \
+       size_t* out_bytes, char* err_buf, size_t err_cap),                                          \
+      (ctx, seq_id, role, layer_start, layer_end, token_start, token_count, out_desc, output,      \
+       output_capacity, out_bytes, err_buf, err_cap))                                              \
     X(llama_kv_page_import, enum llama_state_status,                                               \
       (struct llama_context * ctx, llama_seq_id seq_id, const struct llama_kv_page_desc* desc,     \
        const void* input, size_t input_bytes, char* err_buf, size_t err_cap),                      \
@@ -722,6 +729,11 @@ namespace {
        const struct llama_cachegen_record_v1* records, size_t record_count, char* err_buf,         \
        size_t err_cap),                                                                            \
       (ctx, seq_id, desc, records, record_count, err_buf, err_cap))                                \
+    X(llama_kv_page_import_chunks, enum llama_state_status,                                        \
+      (struct llama_context * ctx, llama_seq_id seq_id, const struct llama_kv_page_desc* desc,     \
+       const struct llama_kv_page_chunk* chunks, size_t chunk_count, char* err_buf,                \
+       size_t err_cap),                                                                            \
+      (ctx, seq_id, desc, chunks, chunk_count, err_buf, err_cap))                                  \
     X(llama_kv_pool_cells, uint32_t, (const struct llama_context* ctx), (ctx))                     \
     X(llama_memory_has_attention, bool, (const struct llama_context* ctx), (ctx))                  \
     X(llama_memory_has_recurrent, bool, (const struct llama_context* ctx), (ctx))                  \
@@ -740,6 +752,10 @@ namespace {
       (struct llama_context * ctx, llama_seq_id seq_id, void* output, size_t output_capacity,      \
        size_t* out_bytes, char* err_buf, size_t err_cap),                                          \
       (ctx, seq_id, output, output_capacity, out_bytes, err_buf, err_cap))                         \
+    X(llama_recurrent_seq_get_range, enum llama_state_status,                                      \
+      (struct llama_context * ctx, llama_seq_id seq_id, size_t offset, void* output, size_t bytes, \
+       char* err_buf, size_t err_cap),                                                             \
+      (ctx, seq_id, offset, output, bytes, err_buf, err_cap))                                      \
     X(llama_recurrent_seq_get_rolled_back_data, enum llama_state_status,                           \
       (struct llama_context * ctx, llama_seq_id seq_id, uint32_t rollback_tokens,                  \
        llama_pos snapshot_pos, void* output, size_t output_capacity, size_t* out_bytes,            \

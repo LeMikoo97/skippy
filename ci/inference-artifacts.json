@@ -20,7 +20,8 @@
       "tokenizer.json",
       "tokenizer_config.json",
       "vocab.json"
-    ]
+    ],
+    "trained_context": 262144
   },
   "qwen35-2b": {
     "repo": "unsloth/Qwen3.5-2B-GGUF",
@@ -43,7 +44,8 @@
       "tokenizer.json",
       "tokenizer_config.json",
       "vocab.json"
-    ]
+    ],
+    "trained_context": 262144
   },
   "qwen35-4b": {
     "repo": "unsloth/Qwen3.5-4B-GGUF",
@@ -66,7 +68,8 @@
       "tokenizer.json",
       "tokenizer_config.json",
       "vocab.json"
-    ]
+    ],
+    "trained_context": 262144
   },
   "qwen35-9b": {
     "repo": "unsloth/Qwen3.5-9B-GGUF",
@@ -89,7 +92,8 @@
       "tokenizer.json",
       "tokenizer_config.json",
       "vocab.json"
-    ]
+    ],
+    "trained_context": 262144
   },
   "qwen38-27b": {
     "repo": "unsloth/Qwen3.8-27B-GGUF",
@@ -112,7 +116,8 @@
       "tokenizer.json",
       "tokenizer_config.json",
       "vocab.json"
-    ]
+    ],
+    "trained_context": 262144
   },
   "qwen3-coder-30b-a3b": {
     "repo": "unsloth/Qwen3-Coder-30B-A3B-Instruct-GGUF",
@@ -135,7 +140,8 @@
       "tokenizer.json",
       "tokenizer_config.json",
       "vocab.json"
-    ]
+    ],
+    "trained_context": 262144
   },
   "qwen36-35b-a3b": {
     "repo": "unsloth/Qwen3.6-35B-A3B-GGUF",
@@ -158,7 +164,8 @@
       "tokenizer.json",
       "tokenizer_config.json",
       "vocab.json"
-    ]
+    ],
+    "trained_context": 262144
   },
   "qwen38-flash-next": {
     "repo": "unsloth/Qwen3.8-Flash-Next-GGUF",
@@ -196,6 +203,285 @@
       "tokenizer.json",
       "tokenizer_config.json",
       "vocab.json"
-    ]
+    ],
+    "trained_context": 262144
+  },
+  "perf-llama-3-2-1b-q4": {
+    "repo": "bartowski/Llama-3.2-1B-Instruct-GGUF",
+    "revision": "067b946cf014b7c697f3654f621d577a3e3afd1c",
+    "files": [
+      {
+        "path": "Llama-3.2-1B-Instruct-Q4_K_M.gguf",
+        "sha256": "6f85a640a97cf2bf5b8e764087b1e83da0fdb51d7c9fab7d0fece9385611df83",
+        "size": 807694464
+      }
+    ],
+    "tokenizer_repo": "unsloth/Llama-3.2-1B-Instruct",
+    "tokenizer_revision": "5a8abab4a5d6f164389b1079fb721cfab8d7126c",
+    "layers": 16,
+    "activation_width": 2048,
+    "tokenizer_files": [
+      "chat_template.jinja",
+      "config.json",
+      "special_tokens_map.json",
+      "tokenizer.json",
+      "tokenizer_config.json"
+    ],
+    "trained_context": 131072
+  },
+  "perf-gemma3-1b-q4": {
+    "repo": "ggml-org/gemma-3-1b-it-GGUF",
+    "revision": "f9c28bcd85737ffc5aef028638d3341d49869c27",
+    "files": [
+      {
+        "path": "gemma-3-1b-it-Q4_K_M.gguf",
+        "sha256": "8ccc5cd1f1b3602548715ae25a66ed73fd5dc68a210412eea643eb20eb75a135",
+        "size": 806058240
+      }
+    ],
+    "tokenizer_repo": "unsloth/gemma-3-1b-it",
+    "tokenizer_revision": "5b11413a10db4e486ef16a20101fd028f8f2499c",
+    "layers": 26,
+    "activation_width": 1152,
+    "tokenizer_files": [
+      "chat_template.jinja",
+      "config.json",
+      "special_tokens_map.json",
+      "tokenizer.json",
+      "tokenizer.model",
+      "tokenizer_config.json"
+    ],
+    "trained_context": 32768
+  },
+  "perf-gpt-oss-20b-mxfp4": {
+    "repo": "ggml-org/gpt-oss-20b-GGUF",
+    "revision": "ef9b12f2ff56c69cf32153a02784e7a3c88bf524",
+    "files": [
+      {
+        "path": "gpt-oss-20b-MXFP4.gguf",
+        "sha256": "27cd6c432c7672cb812a92f611cf3ba7bbc35928262bb1e1253ff4ee6ae35901",
+        "size": 12109566624
+      }
+    ],
+    "tokenizer_repo": "openai/gpt-oss-20b",
+    "tokenizer_revision": "6cee5e81ee83917806bbde320786a8fb61efebee",
+    "layers": 24,
+    "activation_width": 2880,
+    "tokenizer_files": [
+      "chat_template.jinja",
+      "config.json",
+      "special_tokens_map.json",
+      "tokenizer.json",
+      "tokenizer_config.json"
+    ],
+    "trained_context": 131072
+  },
+  "perf-deepseek2-coder-lite-q4": {
+    "repo": "bartowski/DeepSeek-Coder-V2-Lite-Instruct-GGUF",
+    "revision": "8f248fa2072348f77a8bc37754e470de1f61866e",
+    "files": [
+      {
+        "path": "DeepSeek-Coder-V2-Lite-Instruct-Q4_K_M.gguf",
+        "sha256": "603bd3f8a0281d16571da7c08bd661ee17ff0d1be6fcbd1b42242da257ef0bb8",
+        "size": 10364416768
+      }
+    ],
+    "tokenizer_repo": "deepseek-ai/DeepSeek-Coder-V2-Lite-Instruct",
+    "tokenizer_revision": "e434a23f91ba5b4923cf6c9d9a238eb4a08e3a11",
+    "layers": 27,
+    "activation_width": 2048,
+    "tokenizer_files": [
+      "config.json",
+      "tokenizer.json",
+      "tokenizer_config.json"
+    ],
+    "trained_context": 163840
+  },
+  "perf-phi4-q4": {
+    "repo": "unsloth/phi-4-GGUF",
+    "revision": "5110b7771e8166d5530e73346a15aea096a8cb99",
+    "files": [
+      {
+        "path": "phi-4-Q4_K_M.gguf",
+        "sha256": "01e1f25b3e6931054c6c2227b06f4969828434eebc299e8e171f55dab6814485",
+        "size": 8890306112
+      }
+    ],
+    "tokenizer_repo": "unsloth/phi-4",
+    "tokenizer_revision": "c6220bde10fff762dbd72c3331894aa4cade249d",
+    "layers": 40,
+    "activation_width": 5120,
+    "tokenizer_files": [
+      "config.json",
+      "merges.txt",
+      "special_tokens_map.json",
+      "tokenizer.json",
+      "tokenizer_config.json",
+      "vocab.json"
+    ],
+    "trained_context": 16384
+  },
+  "perf-mistral-small-24b-q4": {
+    "repo": "unsloth/Mistral-Small-3.2-24B-Instruct-2506-GGUF",
+    "revision": "b750ec2299225e492f1bd27cab88a0a595fa848f",
+    "files": [
+      {
+        "path": "Mistral-Small-3.2-24B-Instruct-2506-Q4_K_M.gguf",
+        "sha256": "a3cc56310807ed0d145eaf9f018ccda9ae7ad8edb41ec870aa2454b0d4700b3c",
+        "size": 14333922848
+      }
+    ],
+    "tokenizer_repo": "unsloth/Mistral-Small-3.2-24B-Instruct-2506",
+    "tokenizer_revision": "3ed8d341b53ea3d0e4194689905477688a6cf733",
+    "layers": 40,
+    "activation_width": 5120,
+    "tokenizer_files": [
+      "chat_template.jinja",
+      "config.json",
+      "special_tokens_map.json",
+      "tokenizer.json",
+      "tokenizer_config.json"
+    ],
+    "trained_context": 131072
+  },
+  "perf-falcon-mamba-7b-q4": {
+    "repo": "bartowski/falcon-mamba-7b-GGUF",
+    "revision": "1236a076ebddbcfcbd6ba0fe310d473d20527f11",
+    "files": [
+      {
+        "path": "falcon-mamba-7b-Q4_K_M.gguf",
+        "sha256": "ef8ba78a1fd0b0fd1d1c966acc5f4c043b12fbbd7044f4d9aad82e6b7a51e0a7",
+        "size": 4204230656
+      }
+    ],
+    "tokenizer_repo": "tiiuae/falcon-mamba-7b",
+    "tokenizer_revision": "080ad94b3619e2c2d0afa59bafdc6113465b7006",
+    "layers": 64,
+    "activation_width": 4096,
+    "tokenizer_files": [
+      "config.json",
+      "special_tokens_map.json",
+      "tokenizer.json",
+      "tokenizer_config.json"
+    ],
+    "trained_context": 8192,
+    "gguf_context_length": 1048576
+  },
+  "perf-granite-4-h-350m-q4": {
+    "repo": "ibm-granite/granite-4.0-h-350m-GGUF",
+    "revision": "a864f823cce6e6048b5752e2816fe7a23987d790",
+    "files": [
+      {
+        "path": "granite-4.0-h-350m-Q4_K_M.gguf",
+        "sha256": "0a8d6a7373602fadfba274a640ba784b86cc6847f1c67f1b0a90fa2ec266b7fb",
+        "size": 222662560
+      }
+    ],
+    "tokenizer_repo": "ibm-granite/granite-4.0-h-350m",
+    "tokenizer_revision": "3b17b717b8f2f5d305b0a92c1491e239aeda19c8",
+    "layers": 32,
+    "activation_width": 768,
+    "tokenizer_files": [
+      "chat_template.jinja",
+      "config.json",
+      "merges.txt",
+      "special_tokens_map.json",
+      "tokenizer.json",
+      "tokenizer_config.json",
+      "vocab.json"
+    ],
+    "trained_context": 1048576
+  },
+  "perf-falcon-h1-1-5b-q4": {
+    "repo": "tiiuae/Falcon-H1-1.5B-Instruct-GGUF",
+    "revision": "0d3a6cfe25fb4eeab0153fb8623aac5b69d6bd0a",
+    "files": [
+      {
+        "path": "Falcon-H1-1.5B-Instruct-Q4_K_M.gguf",
+        "sha256": "8b51aa2aa34a0373fd0cd64c02eb91d1bc1da681c09e955ad769d4a9b2d8385f",
+        "size": 944786656
+      }
+    ],
+    "tokenizer_repo": "tiiuae/Falcon-H1-1.5B-Instruct",
+    "tokenizer_revision": "80ebc50d7799a440b96c93bb6686a3924a09b0cb",
+    "layers": 24,
+    "activation_width": 2048,
+    "tokenizer_files": [
+      "chat_template.jinja",
+      "config.json",
+      "special_tokens_map.json",
+      "tokenizer.json",
+      "tokenizer_config.json"
+    ],
+    "trained_context": 131072
+  },
+  "perf-jamba2-3b-q4": {
+    "repo": "bartowski/ai21labs_AI21-Jamba2-3B-GGUF",
+    "revision": "02d70acd708332ec4e78e9ceefe116851a307411",
+    "files": [
+      {
+        "path": "ai21labs_AI21-Jamba2-3B-Q4_K_M.gguf",
+        "sha256": "fa0876fa152f38689cefd6d498907d6255cf515780d65b16346d3190df6a0794",
+        "size": 1932696448
+      }
+    ],
+    "tokenizer_repo": "ai21labs/AI21-Jamba2-3B",
+    "tokenizer_revision": "525c6c8e1d9f5bddedfbdc1dbb0ade2df84230c9",
+    "layers": 28,
+    "activation_width": 2560,
+    "tokenizer_files": [
+      "chat_template.jinja",
+      "config.json",
+      "special_tokens_map.json",
+      "tokenizer.json",
+      "tokenizer_config.json"
+    ],
+    "trained_context": 262144
+  },
+  "perf-lfm2-350m-q4": {
+    "repo": "LiquidAI/LFM2-350M-GGUF",
+    "revision": "8fdc9d526b7ed346b19257551b05816c7912ecc2",
+    "files": [
+      {
+        "path": "LFM2-350M-Q4_K_M.gguf",
+        "sha256": "a4d000c7064bd3b2e42c6845836286a899a4e79cf1791da1a6797b58d575957d",
+        "size": 229309376
+      }
+    ],
+    "tokenizer_repo": "LiquidAI/LFM2-350M",
+    "tokenizer_revision": "f37d3f5c8c5484bc01dad379a595cf4c68c4e70e",
+    "layers": 16,
+    "activation_width": 1024,
+    "tokenizer_files": [
+      "chat_template.jinja",
+      "config.json",
+      "special_tokens_map.json",
+      "tokenizer.json",
+      "tokenizer_config.json"
+    ],
+    "trained_context": 128000
+  },
+  "perf-nemotron35-lightning-30b-a3b-q4": {
+    "repo": "unsloth/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-GGUF",
+    "revision": "f2d3fe3694501008786e81e5f20360cbf715496a",
+    "files": [
+      {
+        "path": "NVIDIA-Nemotron-3.5-Lightning-30B-A3B-UD-Q4_K_M.gguf",
+        "sha256": "edcb5d4650796ed2fb412498de6f83b585862312c747ddb74f0ea04b22206181",
+        "size": 25266255936
+      }
+    ],
+    "tokenizer_repo": "nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-BF16",
+    "tokenizer_revision": "a9904d24bcc1d289a1950fa9d2b978c47cf903b9",
+    "layers": 52,
+    "activation_width": 2688,
+    "tokenizer_files": [
+      "chat_template.jinja",
+      "config.json",
+      "special_tokens_map.json",
+      "tokenizer.json",
+      "tokenizer_config.json"
+    ],
+    "trained_context": 1048576
   }
 }

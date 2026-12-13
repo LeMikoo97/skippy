@@ -417,3 +417,23 @@ fn the_online_estimator_follows_a_change_after_a_long_steady_run() {
     });
     assert!(followed.is_some_and(|steps| steps < 1_000), "{followed:?}");
 }
+
+#[test]
+fn full_step_slow_prompts_do_not_inflate_per_ubatch_into_stall_cap() {
+    let mut online = OnlineStepCost::seeded(StepCostTerms::GB10_QWEN35_4B, Ubatch::DEFAULT);
+    let full_prompt = StepShape::prompt_only(2_048, 1, 4_620);
+    let single_decode = StepShape::decode_only(1, 4_620);
+    for _ in 0..20 {
+        online.observe(&full_prompt, Duration::from_millis(3_900));
+        online.observe(&single_decode, Duration::from_millis(70));
+    }
+    let small_chunk_ms = online
+        .predict(&StepShape::prompt_only(64, 1, 4_620))
+        .as_secs_f64()
+        * 1_000.0;
+    assert!(
+        small_chunk_ms < 250.0,
+        "64-token chunk prediction ({small_chunk_ms:.1} ms) should stay under 250 ms stall cap; terms={:?}",
+        online.terms()
+    );
+}

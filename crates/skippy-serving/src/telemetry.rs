@@ -18,6 +18,8 @@ use skippy_protocol::StageConfig;
 pub(crate) mod active_span;
 mod gpu_commands;
 pub(crate) mod log_events;
+mod mooncake_file;
+pub(crate) mod mooncake_hash;
 mod native_calls;
 mod native_spans;
 mod otlp_collector;
@@ -33,9 +35,10 @@ pub(crate) mod trace_context;
 #[cfg(feature = "tracy")]
 mod tracy_sink;
 
+use mooncake_hash::PrefixBlockHasher;
 #[cfg(test)]
 pub(crate) use sink::CapturedEvent;
-use sink::{OpenSpan, SpanRecord, SpanStart, TraceSink};
+use sink::{MooncakeRequestRecord, OpenSpan, SpanRecord, SpanStart, TraceSink};
 use trace_context::{Frame, SpanContext, SpanEvent};
 
 /// How long shutdown waits for queued spans to reach their sinks.
@@ -56,16 +59,26 @@ fn tracy_sink() -> Option<Box<dyn TraceSink>> {
     None
 }
 
-/// A local debug sink (stderr, OTLP file or Tracy) acts as a floor on the
-/// configured level.
+/// A local debug sink (stderr, OTLP file or Tracy) acts as a `Debug` floor on
+/// the configured level; a local summary sink (Mooncake file) only acts as a
+/// `Summary` floor so enabling it never turns on per-token spans or resource
+/// polling.
 ///
-/// It never lowers an explicitly configured level, so a collector-backed
+/// Neither lowers an explicitly configured level, so a collector-backed
 /// `Summary` deployment is unaffected by the variable being set.
-fn effective_level(configured: TelemetryLevel, local_sink: bool) -> TelemetryLevel {
-    if local_sink && configured == TelemetryLevel::Off {
-        TelemetryLevel::Debug
-    } else {
+fn effective_level(
+    configured: TelemetryLevel,
+    debug_local_sink: bool,
+    summary_local_sink: bool,
+) -> TelemetryLevel {
+    if configured != TelemetryLevel::Off {
         configured
+    } else if debug_local_sink {
+        TelemetryLevel::Debug
+    } else if summary_local_sink {
+        TelemetryLevel::Summary
+    } else {
+        TelemetryLevel::Off
     }
 }
 
@@ -135,10 +148,12 @@ impl Telemetry {
         let stats = Arc::new(TelemetryCounters::default());
         let config = Arc::new(config);
         let file = otlp_file::OtlpFileTraceSink::configured(config.clone(), stats.clone());
+        let mooncake = mooncake_file::MooncakeFileTraceSink::configured(stats.clone());
         let tracy = tracy_sink();
         let level = effective_level(
             level,
             stderr_sink::stderr_sink_enabled() || file.is_some() || tracy.is_some(),
+            mooncake.is_some(),
         );
         let metrics_endpoint = endpoint.clone();
         let collector = (level != TelemetryLevel::Off)
@@ -169,6 +184,7 @@ impl Telemetry {
             collector.map(|sink| Box::new(sink) as Box<dyn TraceSink>),
             stderr.map(|sink| Box::new(sink) as Box<dyn TraceSink>),
             file.map(|sink| Box::new(sink) as Box<dyn TraceSink>),
+            mooncake.map(|sink| Box::new(sink) as Box<dyn TraceSink>),
             metrics.map(|sink| Box::new(sink) as Box<dyn TraceSink>),
             tracy,
         ]
@@ -220,6 +236,27 @@ impl Telemetry {
         self.sinks
             .iter()
             .for_each(|sink| sink.record_metrics(metrics));
+    }
+
+    /// Prefix block hasher when any sink exports Mooncake traces (`None` when
+    /// disabled, so generation paths skip hashing).
+    pub(crate) fn mooncake_hasher(&self) -> Option<&PrefixBlockHasher> {
+        self.sinks.iter().find_map(|sink| sink.mooncake_hasher())
+    }
+
+    /// Observe a request's arrival timestamp before admission for Mooncake
+    /// trace rebasing.
+    pub(crate) fn observe_mooncake_arrival(&self, arrival_unix_nanos: u64) {
+        self.sinks
+            .iter()
+            .for_each(|sink| sink.observe_mooncake_arrival(arrival_unix_nanos));
+    }
+
+    /// Emit one completed text generation to any Mooncake trace sink.
+    pub(crate) fn record_mooncake_request(&self, record: &MooncakeRequestRecord) {
+        self.sinks
+            .iter()
+            .for_each(|sink| sink.record_mooncake_request(record));
     }
 
     /// A live span begins now on this thread; `end_span` takes what comes back.
@@ -608,7 +645,19 @@ mod tests {
     #[test]
     fn stderr_sink_raises_an_off_level_so_events_are_emitted() {
         assert_eq!(
-            effective_level(TelemetryLevel::Off, true),
+            effective_level(TelemetryLevel::Off, true, false),
+            TelemetryLevel::Debug
+        );
+    }
+
+    #[test]
+    fn mooncake_sink_raises_off_only_to_summary() {
+        assert_eq!(
+            effective_level(TelemetryLevel::Off, false, true),
+            TelemetryLevel::Summary
+        );
+        assert_eq!(
+            effective_level(TelemetryLevel::Off, true, true),
             TelemetryLevel::Debug
         );
     }
@@ -616,23 +665,23 @@ mod tests {
     #[test]
     fn stderr_sink_never_lowers_a_configured_level() {
         assert_eq!(
-            effective_level(TelemetryLevel::Summary, true),
+            effective_level(TelemetryLevel::Summary, true, false),
             TelemetryLevel::Summary
         );
         assert_eq!(
-            effective_level(TelemetryLevel::Debug, true),
+            effective_level(TelemetryLevel::Debug, true, true),
             TelemetryLevel::Debug
         );
     }
 
     #[test]
-    fn level_is_untouched_without_the_stderr_sink() {
+    fn level_is_untouched_without_local_sinks() {
         assert_eq!(
-            effective_level(TelemetryLevel::Off, false),
+            effective_level(TelemetryLevel::Off, false, false),
             TelemetryLevel::Off
         );
         assert_eq!(
-            effective_level(TelemetryLevel::Summary, false),
+            effective_level(TelemetryLevel::Summary, false, false),
             TelemetryLevel::Summary
         );
     }

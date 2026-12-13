@@ -61,17 +61,32 @@ class FailureDiagnosticsTests(unittest.TestCase):
                 patch("lib.inference_failure.resources", return_value={"memory.max": "unlimited"}):
             output, stream = Path(directory), io.StringIO()
             server = Mock(pid=123)
+            cache_dirs = []
+
+            def start(args, **_kwargs):
+                cache_dir = Path(args[args.index("--kv-cache-disk-dir") + 1])
+                self.assertEqual(list(cache_dir.iterdir()), [])
+                self.assertFalse(cache_dir.is_relative_to(output))
+                cache_dirs.append(cache_dir)
+                (cache_dir / "checkpoint").touch()
+                return server
+
             def stop(_server):
                 self.assertTrue((output / "failure-diagnostics.json").exists())
+                self.assertTrue((cache_dirs[-1] / "checkpoint").is_file())
             with patch.dict(execute.__globals__, {
                 "authority": lambda: ("a" * 40, "GB10"),
                 "plan": lambda *_: {"rows": [{"id": "fixture-standalone"}]},
                 "record": Mock(), "wait_until_ready": Mock(), "reset_memory": Mock(),
                 "fixture": lambda _: {"files": [{"size": 1}], "repo": "Fixture/Model", "revision": "b" * 40},
-                "admit": Mock(), "port_available": Mock(), "start": lambda *_args, **_kw: server,
+                "admit": Mock(), "port_available": Mock(), "start": start,
                 "stop": stop, "wait_for": Mock(side_effect=RuntimeError("CUDA startup exited")),
-            }), redirect_stdout(stream), self.assertRaisesRegex(RuntimeError, "CUDA startup exited"):
-                execute("pr", "fixture", "standalone")
+            }), redirect_stdout(stream):
+                for _ in range(2):
+                    with self.assertRaisesRegex(RuntimeError, "CUDA startup exited"):
+                        execute("pr", "fixture", "standalone")
+                    self.assertFalse(cache_dirs[-1].exists())
+            self.assertNotEqual(*cache_dirs)
             pilot = Mock()
             pilot.api.return_value = {"run_id": "run_test", "cursor": 1, "caught_up": True,
                 "complete": True, "gap_at": None, "chunks": [{"seq": 1, "text": stream.getvalue()}]}

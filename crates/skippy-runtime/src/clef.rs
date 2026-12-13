@@ -103,6 +103,28 @@ impl ClefModel {
         Ok((tokens, orders))
     }
 
+    /// Plans and scores `option_count` options of a request JSON while holding
+    /// the Clef lane across the entire decision request.
+    pub fn plan_and_read(
+        &self,
+        request_json: &str,
+        option_count: usize,
+    ) -> Result<(Vec<i32>, Vec<f32>)> {
+        let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        let plan =
+            timed("skippy::clef_plan", || inner.plan(request_json)).context("plan Clef prompt")?;
+        let scores = timed("skippy::clef_read", || inner.read(request_json))
+            .context("read Clef decision")?;
+        if scores.len() != option_count {
+            return Err(anyhow!(
+                "Clef read returned {} scores for {option_count} options",
+                scores.len()
+            ));
+        }
+        let tokens = plan.tokens.into_iter().map(|token| token.0).collect();
+        Ok((tokens, scores))
+    }
+
     /// Scores `option_count` options of a request JSON in prompt order.
     pub fn read(&self, request_json: &str, option_count: usize) -> Result<Vec<f32>> {
         let scores = timed("skippy::clef_read", || {

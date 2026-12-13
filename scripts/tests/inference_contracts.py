@@ -10,7 +10,7 @@ from tempfile import TemporaryDirectory
 from urllib.error import HTTPError
 from unittest.mock import Mock, patch
 
-from lib import inference_ladder, inference_throughput, inference_probe
+from lib import inference_ladder, inference_metal, inference_throughput, inference_probe
 from lib.inference_inputs import fixture
 from lib.jy_qualification import Pilot, PilotHTTPError, placement
 
@@ -306,6 +306,31 @@ class ReleaseAdmissionTests(unittest.TestCase):
             admit()
         planner.assert_called_once_with("release", self.candidate)
         output.assert_called_once_with(source=self.candidate, profile="release")
+
+
+class MetalAdmissionTests(unittest.TestCase):
+    def test_available_memory_is_bounded_by_vm_stats_and_metal_budget(self):
+        stats = "Mach Virtual Memory Statistics: (page size of 16384 bytes)\nPages free: 3.\nPages inactive: 5.\n"
+        self.assertEqual(inference_metal.available_memory(stats, 2**20), 8 * 16384)
+        self.assertEqual(inference_metal.available_memory(stats, 65536), 65536)
+        with self.assertRaisesRegex(ValueError, "could not be measured"):
+            inference_metal.available_memory("invalid", 65536)
+
+    def test_rejects_the_wrong_apple_chip(self):
+        with patch.object(inference_metal.platform, "system", return_value="Darwin"), \
+             patch.object(inference_metal.platform, "machine", return_value="arm64"), \
+             patch.object(inference_metal, "capture", return_value="Apple M5 Max\n"):
+            with self.assertRaisesRegex(ValueError, "Apple M3 Ultra"):
+                inference_metal.device_and_budget()
+
+    def test_comparisons_take_any_apple_m_series_chip_with_its_own_metal_gpu(self):
+        with patch.object(inference_metal.platform, "system", return_value="Darwin"), \
+             patch.object(inference_metal.platform, "machine", return_value="arm64"):
+            with patch.object(inference_metal, "capture", return_value="Apple M1 Ultra\n"):
+                self.assertEqual(inference_metal.chip(), "Apple M1 Ultra")
+            with patch.object(inference_metal, "capture", return_value="Apple Paravirtual device\n1024\n"):
+                with self.assertRaisesRegex(ValueError, "Metal device"):
+                    inference_metal.working_set("Apple M1 Ultra")
 
 
 if __name__ == "__main__":

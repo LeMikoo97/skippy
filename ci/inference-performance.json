@@ -1,0 +1,292 @@
+{
+  "schema_version": 1,
+  "context_per_lane": 8192,
+  "warmup_requests": 2,
+  "servers": [
+    {
+      "id": "lanes1",
+      "lanes": 1,
+      "pool_tokens": null,
+      "points": [
+        {"id": "single-short", "concurrency": 1, "depth": 0, "input_tokens": 512, "output_tokens": 128, "requests": 8}
+      ]
+    },
+    {
+      "id": "lanes4",
+      "lanes": 4,
+      "pool_tokens": null,
+      "points": [
+        {"id": "c4-short", "concurrency": 4, "depth": 0, "input_tokens": 512, "output_tokens": 128, "requests": 16},
+        {"id": "c4-long-output", "concurrency": 4, "depth": 0, "input_tokens": 512, "output_tokens": 2048, "requests": 8}
+      ]
+    },
+    {
+      "id": "lanes16-pool32k",
+      "lanes": 16,
+      "pool_tokens": 32768,
+      "points": [
+        {"id": "c16-depth0", "concurrency": 16, "depth": 0, "input_tokens": 512, "output_tokens": 128, "requests": 32},
+        {"id": "c16-depth4096", "concurrency": 16, "depth": 4096, "input_tokens": 512, "output_tokens": 128, "requests": 32}
+      ]
+    },
+    {
+      "id": "lanes4-pool16k",
+      "lanes": 4,
+      "pool_tokens": 16384,
+      "points": [
+        {"id": "c4-depth4096-pool16k", "concurrency": 4, "depth": 4096, "input_tokens": 512, "output_tokens": 128, "requests": 16}
+      ]
+    },
+    {
+      "id": "lanes4-pool32k",
+      "lanes": 4,
+      "pool_tokens": 32768,
+      "points": [
+        {"id": "c4-depth4096-pool32k", "concurrency": 4, "depth": 4096, "input_tokens": 512, "output_tokens": 128, "requests": 16}
+      ]
+    },
+    {
+      "id": "lanes4-pool32k-prefill2048",
+      "lanes": 4,
+      "pool_tokens": 32768,
+      "skippy_flags": {"prefill-chunk-size": 2048, "microbatch-size": 2048},
+      "points": [
+        {"id": "c4-depth4096-pool32k-prefill2048", "concurrency": 4, "depth": 4096, "input_tokens": 512, "output_tokens": 128, "requests": 16}
+      ]
+    },
+    {
+      "id": "lanes4-pool32k-prompt-order",
+      "lanes": 4,
+      "pool_tokens": 32768,
+      "skippy_flags": {"batch-policy": "prompt_order"},
+      "points": [
+        {"id": "c4-depth4096-pool32k-prompt-order", "concurrency": 4, "depth": 4096, "input_tokens": 512, "output_tokens": 128, "requests": 16}
+      ]
+    },
+    {
+      "id": "lanes4-pool32k-prompt-order2",
+      "lanes": 4,
+      "pool_tokens": 32768,
+      "skippy_flags": {"batch-policy": "prompt_order", "batch-prefill-prompts": 2},
+      "points": [
+        {"id": "c4-depth4096-pool32k-prompt-order2", "concurrency": 4, "depth": 4096, "input_tokens": 512, "output_tokens": 128, "requests": 16}
+      ]
+    },
+    {
+      "id": "lanes4-pool32k-prompt-order-active",
+      "lanes": 4,
+      "pool_tokens": 32768,
+      "skippy_flags": {"batch-policy": "prompt_order", "batch-prefill-wait": "active"},
+      "points": [
+        {"id": "c4-depth4096-pool32k-prompt-order-active", "concurrency": 4, "depth": 4096, "input_tokens": 512, "output_tokens": 128, "requests": 16}
+      ]
+    },
+    {
+      "id": "lanes4-pool32k-prompt-order-separate",
+      "lanes": 4,
+      "pool_tokens": 32768,
+      "skippy_flags": {"batch-policy": "prompt_order", "batch-mixing": "separate"},
+      "points": [
+        {"id": "c4-depth4096-pool32k-prompt-order-separate", "concurrency": 4, "depth": 4096, "input_tokens": 512, "output_tokens": 128, "requests": 16}
+      ]
+    },
+    {
+      "id": "lanes4-pool32k-rate",
+      "lanes": 4,
+      "pool_tokens": 32768,
+      "skippy_flags": {"batch-policy": "arrival_order"},
+      "points": [
+        {"id": "rate-depth4096-pool32k", "concurrency": 4, "depth": 4096, "input_tokens": 512, "output_tokens": 128, "requests": 24, "request_rate": {"metal": 0.22, "cuda": 0.34, "cuda-x86": 0.9}}
+      ]
+    },
+    {
+      "id": "lanes4-pool32k-prompt-order-rate",
+      "lanes": 4,
+      "pool_tokens": 32768,
+      "skippy_flags": {"batch-policy": "prompt_order"},
+      "points": [
+        {"id": "rate-depth4096-pool32k-prompt-order", "concurrency": 4, "depth": 4096, "input_tokens": 512, "output_tokens": 128, "requests": 24, "request_rate": {"metal": 0.22, "cuda": 0.34, "cuda-x86": 0.9}}
+      ]
+    },
+    {
+      "id": "lanes4-pool32k-prompt-order2-rate",
+      "lanes": 4,
+      "pool_tokens": 32768,
+      "skippy_flags": {"batch-policy": "prompt_order", "batch-prefill-prompts": 2},
+      "points": [
+        {"id": "rate-depth4096-pool32k-prompt-order2", "concurrency": 4, "depth": 4096, "input_tokens": 512, "output_tokens": 128, "requests": 24, "request_rate": {"metal": 0.22, "cuda": 0.34, "cuda-x86": 0.9}}
+      ]
+    },
+    {
+      "id": "lanes4-pool32k-prompt-order-active-rate",
+      "lanes": 4,
+      "pool_tokens": 32768,
+      "skippy_flags": {"batch-policy": "prompt_order", "batch-prefill-wait": "active"},
+      "points": [
+        {"id": "rate-depth4096-pool32k-prompt-order-active", "concurrency": 4, "depth": 4096, "input_tokens": 512, "output_tokens": 128, "requests": 24, "request_rate": {"metal": 0.22, "cuda": 0.34, "cuda-x86": 0.9}}
+      ]
+    },
+    {
+      "id": "lanes4-pool32k-prompt-order-adaptive-rate",
+      "lanes": 4,
+      "pool_tokens": 32768,
+      "skippy_flags": {"batch-policy": "prompt_order", "batch-prefill-chunk": "adaptive"},
+      "points": [
+        {"id": "rate-depth4096-pool32k-prompt-order-adaptive", "concurrency": 4, "depth": 4096, "input_tokens": 512, "output_tokens": 128, "requests": 24, "request_rate": {"metal": 0.22, "cuda": 0.34, "cuda-x86": 0.9}}
+      ]
+    },
+    {
+      "id": "lanes4-pool32k-load-chunks-rate",
+      "lanes": 4,
+      "pool_tokens": 32768,
+      "skippy_flags": {"batch-policy": "prompt_order", "batch-prefill-wait": "active", "batch-wait-sessions": "direct", "batch-prefill-chunk": "adaptive", "batch-checkpoint-align": "microbatch"},
+      "points": [
+        {"id": "rate-depth4096-pool32k-load-chunks", "concurrency": 4, "depth": 4096, "input_tokens": 512, "output_tokens": 128, "requests": 24, "request_rate": {"metal": 0.22, "cuda": 0.34, "cuda-x86": 0.9}}
+      ]
+    },
+    {
+      "id": "lanes4-pool32k-load-chunks2048-rate",
+      "lanes": 4,
+      "pool_tokens": 32768,
+      "skippy_flags": {"batch-policy": "prompt_order", "batch-prefill-wait": "active", "batch-wait-sessions": "direct", "batch-prefill-chunk": "adaptive", "batch-checkpoint-align": "microbatch", "batch-prefill-shared-tokens": 2048},
+      "points": [
+        {"id": "rate-depth4096-pool32k-load-chunks2048", "concurrency": 4, "depth": 4096, "input_tokens": 512, "output_tokens": 128, "requests": 24, "request_rate": {"metal": 0.22, "cuda": 0.34, "cuda-x86": 0.9}}
+      ]
+    },
+    {
+      "id": "lanes4-pool32k-admission-grid",
+      "lanes": 4,
+      "pool_tokens": 32768,
+      "skippy_flags": {"batch-checkpoint-admission": "grid"},
+      "points": [
+        {"id": "c4-depth4096-pool32k-admission-grid", "concurrency": 4, "depth": 4096, "input_tokens": 512, "output_tokens": 128, "requests": 16},
+        {"id": "c4-long-output-admission-grid", "concurrency": 4, "depth": 0, "input_tokens": 512, "output_tokens": 2048, "requests": 8}
+      ]
+    },
+    {
+      "id": "lanes4-pool32k-admission-branch",
+      "lanes": 4,
+      "pool_tokens": 32768,
+      "skippy_flags": {"batch-checkpoint-admission": "branch"},
+      "points": [
+        {"id": "c4-depth4096-pool32k-admission-branch", "concurrency": 4, "depth": 4096, "input_tokens": 512, "output_tokens": 128, "requests": 16},
+        {"id": "c4-long-output-admission-branch", "concurrency": 4, "depth": 0, "input_tokens": 512, "output_tokens": 2048, "requests": 8}
+      ]
+    },
+    {
+      "id": "lanes1-agentx-ctx64k",
+      "lanes": 1,
+      "pool_tokens": null,
+      "context_per_lane": 65536,
+      "points": [
+        {"id": "c1-agentx", "dataset": "agentx", "concurrency": 1, "duration_s": 600}
+      ]
+    },
+    {
+      "id": "lanes4-sharegpt",
+      "lanes": 4,
+      "pool_tokens": null,
+      "points": [
+        {"id": "c4-sharegpt", "dataset": "sharegpt", "concurrency": 4, "requests": 64}
+      ]
+    },
+    {
+      "id": "lanes1-agentx-ctx64k-admission-grid",
+      "lanes": 1,
+      "pool_tokens": null,
+      "context_per_lane": 65536,
+      "skippy_flags": {"batch-checkpoint-admission": "grid"},
+      "points": [
+        {"id": "c1-agentx-admission-grid", "dataset": "agentx", "concurrency": 1, "duration_s": 600}
+      ]
+    },
+    {
+      "id": "lanes4-sharegpt-admission-grid",
+      "lanes": 4,
+      "pool_tokens": null,
+      "skippy_flags": {"batch-checkpoint-admission": "grid"},
+      "points": [
+        {"id": "c4-sharegpt-admission-grid", "dataset": "sharegpt", "concurrency": 4, "requests": 64}
+      ]
+    },
+    {
+      "id": "lanes1-agentx-ctx64k-admission-branch",
+      "lanes": 1,
+      "pool_tokens": null,
+      "context_per_lane": 65536,
+      "skippy_flags": {"batch-checkpoint-admission": "branch"},
+      "points": [
+        {"id": "c1-agentx-admission-branch", "dataset": "agentx", "concurrency": 1, "duration_s": 600}
+      ]
+    },
+    {
+      "id": "lanes4-sharegpt-admission-branch",
+      "lanes": 4,
+      "pool_tokens": null,
+      "skippy_flags": {"batch-checkpoint-admission": "branch"},
+      "points": [
+        {"id": "c4-sharegpt-admission-branch", "dataset": "sharegpt", "concurrency": 4, "requests": 64}
+      ]
+    },
+    {
+      "id": "lanes1-agentx-ctx64k-disk-off",
+      "lanes": 1,
+      "pool_tokens": null,
+      "context_per_lane": 65536,
+      "skippy_flags": {"kv-cache-disk": "off"},
+      "points": [
+        {"id": "c1-agentx-disk-off", "dataset": "agentx", "concurrency": 1, "duration_s": 600}
+      ]
+    },
+    {
+      "id": "lanes1-agentx-ctx64k-disk-auto",
+      "lanes": 1,
+      "pool_tokens": null,
+      "context_per_lane": 65536,
+      "skippy_flags": {"kv-cache-disk": "auto"},
+      "points": [
+        {"id": "c1-agentx-disk-auto", "dataset": "agentx", "concurrency": 1, "duration_s": 600}
+      ]
+    },
+    {
+      "id": "lanes4-pool32k-l3-disk-off",
+      "lanes": 4,
+      "pool_tokens": 32768,
+      "skippy_flags": {"kv-cache-disk": "off"},
+      "points": [
+        {"id": "c4-depth4096-l3-fill-disk-off", "concurrency": 4, "depth": 4096, "input_tokens": 512, "output_tokens": 128, "requests": 16, "prefix_pool_size": 4},
+        {"id": "c4-depth4096-l3-restart-disk-off", "concurrency": 4, "depth": 4096, "input_tokens": 512, "output_tokens": 128, "requests": 8, "prefix_pool_size": 4, "restart_before": true, "warmup_requests": 0}
+      ]
+    },
+    {
+      "id": "lanes4-pool32k-l3-disk-auto",
+      "lanes": 4,
+      "pool_tokens": 32768,
+      "skippy_flags": {"kv-cache-disk": "auto"},
+      "points": [
+        {"id": "c4-depth4096-l3-fill-disk-auto", "concurrency": 4, "depth": 4096, "input_tokens": 512, "output_tokens": 128, "requests": 16, "prefix_pool_size": 4},
+        {"id": "c4-depth4096-l3-restart-disk-auto", "concurrency": 4, "depth": 4096, "input_tokens": 512, "output_tokens": 128, "requests": 8, "prefix_pool_size": 4, "restart_before": true, "warmup_requests": 0}
+      ]
+    },
+    {
+      "id": "lanes4-agentx-shared-disk-off",
+      "lanes": 4,
+      "pool_tokens": null,
+      "context_per_lane": 65536,
+      "skippy_flags": {"kv-cache-disk": "off"},
+      "points": [
+        {"id": "c4-agentx-shared-disk-off", "dataset": "agentx", "concurrency": 4, "duration_s": 600, "cache_bust": "none"}
+      ]
+    },
+    {
+      "id": "lanes4-agentx-shared-disk-auto",
+      "lanes": 4,
+      "pool_tokens": null,
+      "context_per_lane": 65536,
+      "skippy_flags": {"kv-cache-disk": "auto"},
+      "points": [
+        {"id": "c4-agentx-shared-disk-auto", "dataset": "agentx", "concurrency": 4, "duration_s": 600, "cache_bust": "none"}
+      ]
+    }
+  ]
+}

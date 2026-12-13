@@ -14,6 +14,7 @@ pub(crate) struct ReadoutIteration<'a> {
     pub tokens: &'a [i32],
     pub selected_tokens: &'a [i32],
     pub input: Option<ActivationFrame>,
+    pub reservation: Option<StageReservation>,
     pub cancellation: Option<CancellationToken>,
 }
 
@@ -46,8 +47,9 @@ impl IterationScheduler {
         let mut enqueue_error = None;
         for request in wave {
             let (sender, receiver) = std_mpsc::sync_channel(1);
-            let result = self.enqueue_command(SchedulerCommand::ExecuteIteration(Box::new(
-                DirectIteration {
+            let cancellation = request.cancellation.clone();
+            let result = self.enqueue_command(
+                SchedulerCommand::ExecuteIteration(Box::new(DirectIteration {
                     session_id: request.session_id.to_owned(),
                     target_token_count: Some(request.position),
                     token_ids: request.tokens.to_vec(),
@@ -60,10 +62,15 @@ impl IterationScheduler {
                     deadline: None,
                     cancellation: request.cancellation,
                     before_execute: None,
+                    reservation: request.reservation,
                     enqueued_at: Instant::now(),
                     reply: sender.into(),
+                })),
+                WhenQueueFull::Wait {
+                    deadline: None,
+                    cancellation: cancellation.as_ref(),
                 },
-            )));
+            );
             if let Err(error) = result {
                 enqueue_error = Some(error);
                 break;

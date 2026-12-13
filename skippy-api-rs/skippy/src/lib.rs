@@ -60,8 +60,8 @@ pub use state::{
     borrowed_context_memory_used_attention_cells, borrowed_export_kv_page, borrowed_export_kv_page_into,
     borrowed_export_recurrent_state, borrowed_export_recurrent_state_into, borrowed_export_state,
     borrowed_export_state_into, borrowed_import_cachegen_kv_page, borrowed_import_checkpoint, borrowed_import_kv_page,
-    borrowed_import_recurrent_state, borrowed_import_state, borrowed_kv_page_layout, borrowed_recurrent_state_size,
-    borrowed_state_size,
+    borrowed_import_kv_page_chunks, borrowed_import_recurrent_state, borrowed_import_state, borrowed_kv_page_layout,
+    borrowed_recurrent_state_size, borrowed_state_size,
 };
 
 pub use verify_mtp::{
@@ -2928,6 +2928,85 @@ pub unsafe fn borrowed_session_embed(
     };
     borrowed_workload_result(result.status, &result.error)?;
     Ok(result.values)
+}
+
+/// Reports `(max_inputs, max_tokens)` accepted by one call to [`borrowed_session_embed_batch`].
+///
+/// # Safety
+///
+/// `model` and `ctx` must either be null or point to valid native objects for the duration of
+/// the call.
+pub unsafe fn borrowed_session_embed_batch_capacity(
+    model: *const std::ffi::c_void,
+    ctx: *const std::ffi::c_void,
+    lane_count: u32,
+) -> Result<(usize, usize), BorrowedWorkloadError> {
+    // SAFETY: Caller guarantees `model` and `ctx` are either null or valid native objects.
+    let result = unsafe {
+        sys::borrowed_session_embed_batch_capacity(
+            model.cast::<sys::BorrowedLlamaModel>(),
+            ctx.cast::<sys::BorrowedLlamaContext>(),
+            lane_count,
+        )
+    };
+    borrowed_workload_result(result.status, &result.error)?;
+    Ok((result.max_inputs, result.max_tokens))
+}
+
+/// Decodes a pack of tokenized inputs in one native pass on a borrowed `llama_model*` and
+/// `llama_context*`, returning one normalised embedding vector per input.
+///
+/// # Safety
+///
+/// `model` and `ctx` must either be null or point to valid native objects for the duration of
+/// the call.
+pub unsafe fn borrowed_session_embed_batch(
+    model: *const std::ffi::c_void,
+    ctx: *mut std::ffi::c_void,
+    seq_id: i32,
+    lane_count: u32,
+    inputs: &[&[i32]],
+    dimensions: usize,
+) -> Result<Vec<Vec<f32>>, BorrowedWorkloadError> {
+    let total_tokens: usize = inputs.iter().map(|tokens| tokens.len()).sum();
+    let mut flat = Vec::with_capacity(total_tokens);
+    let mut counts = Vec::with_capacity(inputs.len());
+    for tokens in inputs {
+        flat.extend_from_slice(tokens);
+        counts.push(tokens.len());
+    }
+    // SAFETY: Caller guarantees `model` and `ctx` are either null or valid native objects.
+    let result = unsafe {
+        sys::borrowed_session_embed_batch(
+            model.cast::<sys::BorrowedLlamaModel>(),
+            ctx.cast::<sys::BorrowedLlamaContext>(),
+            seq_id,
+            lane_count,
+            &flat,
+            &counts,
+            dimensions,
+        )
+    };
+    borrowed_workload_result(result.status, &result.error)?;
+    if result.dimensions == 0 {
+        return Err(BorrowedWorkloadError {
+            kind: BorrowedWorkloadErrorKind::ModelError,
+            message: "native packed embedding returned zero dimensions".to_owned(),
+        });
+    }
+    let rows: Vec<Vec<f32>> = result.values.chunks_exact(result.dimensions).map(|row| row.to_vec()).collect();
+    if rows.len() != inputs.len() || result.values.len() != inputs.len() * result.dimensions {
+        return Err(BorrowedWorkloadError {
+            kind: BorrowedWorkloadErrorKind::RuntimeError,
+            message: format!(
+                "native packed embedding returned {} values across {} rows for {} inputs",
+                result.values.len(),
+                rows.len(),
+                inputs.len()
+            ),
+        });
+    }
+    Ok(rows)
 }
 
 /// Scores a `query`/`document` pair on a borrowed native reranker `llama_model*` and
