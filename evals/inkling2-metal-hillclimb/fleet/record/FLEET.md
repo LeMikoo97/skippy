@@ -4983,6 +4983,10 @@ paired mean >= +1.0 pct, standard error <= max(0.3 pct, mean / 5), at least 5 of
 mean <= -1.0 pct with the same error clause and at most one pair in favour. NEUTRAL: anything else. NOT MEASURED: invalid twice (V1-V4 as registered
 for round 34, ids `280359ac9279c7e0` in every arm). ONE job, at most ONE re-run.
 
+**Reading tool.** `tools/m3uns_dispatch.py 6` - written and self-tested BEFORE the job is read (the c5 lesson): it reads the four arms of the
+baseline command, the paired gain against `old-d0`, the standard error and the pair count of the KEPT clause, the robust gain, the ids line in every
+arm, and the patch's own command/node-count proof per run, so an arm that did not fire is reported as such instead of being read as a slow arm.
+
 **Caveats, written before the result.** (i) The `other` class's 11.971 ms may be dominated by a latency that fusion cannot remove - the class is an
 aggregate, and the c3 per-op rows inside it are small individually (`VIEW` 0.572, `RESHAPE` 0.310, `PERMUTE` 0.218 corrected, all noops at encode),
 so a NEUTRAL outcome is a real possibility and closes this class too. (ii) A gain can also arrive on the CPU side (the class's encode 6.032 ms
