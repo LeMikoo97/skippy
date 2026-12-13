@@ -2263,6 +2263,68 @@ the money is not in the small KERNELS, it is in the 4078 NO-KERNEL command buffe
 calibration (MUL_MAT_ID iq2_xxs 1.274 ms and FLASH_ATTN_EXT 1.191 ms per token, 1.0x each against the 24.79 ms token). A c4
 hypothesis must be stated in Part A before its spec and bounded by these numbers; nothing is submitted from this round.
 
+#### Round 34 c4 - the depth-0 iq2_xxs variant sweep MEASURED: no candidate, the family is closed
+
+STATE: MEASURED (a sweep round - no verdict, no kept or reverted set; the STANDING number of the M3 Ultra climb stays 40.432 tok/s at
+depth 0). Job `job_1mhmw0k9h8xb0z2`, node `macstudio-4f19n3`, bundle `e56817b4c437` (the c2 bundle byte for byte: the fourteen
+Metal-side patches, the c2 harness, the bench and the collectors - NO new patch and NO harness change, so the job built the tree c1
+measured, `07e94090`), submitted 2026-12-13T14:48:35Z, started 15:01:40Z after 13 min in the queue, ended 15:39:30Z (succeeded). V1
+ok (ab rc=0, done (failed arms: 0), no FATAL); V2 ok (the plain arm's six runs and each variant arm's two, the reference ids
+`280359ac9279c7e0` in every one of the 25 runs, 3 repetitions per run, every run's KNOBPROOF naming its arm's variant); V3 reported
+(the settle 1654 s after the build, 1-min load 1.34 under the 1.5 limit, every thermal clause 'No ...'). Result file
+`record/results/m3uns-c4-m3ultra-e56817b4c437.json` (written ONCE 2026-12-13T15:46Z); MLflow run
+`591a4124907142c497400ed1aec237c5` (logged once, 15:46Z; do not export it again).
+
+T drift, MEASURED: the plain arm (no extra environment, the default `cg_oh` variant) ran six times [40.27, 40.16, 40.24, 40.37, 40.39,
+40.61] tok/s, mean 40.34 tok/s, spread 1.104 pct, T = 24.789 ms per token - against c1's 24.733, c2's 24.734 and c3's 24.792 that is
++0.23 pct, drift only.
+
+THE SWEEP, MEASURED (every arm at depth 0, the same binary, one environment knob; the delta is the arm's mean against the plain arm's
+mean over all six of its runs; the spread is max - min over the mean of the arm's own runs):
+
+| arm | runs | median tok/s per run | mean tok/s | spread pct | delta pct | delta ms/token |
+|---|---|---|---|---|---|---|
+| `sweep-d0` (default `cg_oh`) | 6 | 40.27, 40.16, 40.24, 40.37, 40.39, 40.61 | 40.34 | 1.104 | plain | - |
+| `g64m_oh` | 2 | 39.20, 41.55 | 40.37 | 5.820 | +0.086 | +0.021 |
+| `ru_oh` | 2 | 40.43, 40.00 | 40.21 | 1.059 | -0.314 | -0.078 |
+| `off` | 2 | 39.89, 40.24 | 40.07 | 0.880 | -0.681 | -0.170 |
+| `r8` | 2 | 39.63, 39.90 | 39.77 | 0.681 | -1.421 | -0.357 |
+| `rm_oh` | 2 | 39.09, 38.97 | 39.03 | 0.315 | -3.250 | -0.833 |
+| `f4c_oh` | 2 | 38.75, 38.71 | 38.73 | 0.110 | -3.999 | -1.032 |
+| `v1` | 2 | 34.05, 34.22 | 34.13 | 0.491 | -15.387 | -4.508 |
+| `f16c_bal` | 2 | 33.88, 33.66 | 33.77 | 0.656 | -16.285 | -4.822 |
+| `mk_bal` | 2 | 32.02, 31.91 | 31.96 | 0.341 | -20.765 | -6.497 |
+
+THE FIRING PROOFS, MEASURED: the plain arm printed `IQ2XXS_MV_TUNING variant=cg_oh smem=2176 selected=1` with
+`MUL_MV_ID_TUNING base=kernel_mul_mv_id_iq2_xxs_f32_v2cg_oh nsg=2 nr0=4`; each variant arm printed its own variant with `selected=1`
+and its own id-path base (`..._f32_v1`, `..._f32_r8`, `..._f32_v2ru_oh`, `..._f32_v2rm_oh`, `..._f32_v2f16c_bal`, `..._f32_v2mk_bal`,
+`..._f32_v2g64m_oh`, `..._f32_v2f4c_oh`); the `off` arm printed `variant=off smem=2176 selected=0` and no `MUL_MV_ID_TUNING` part at
+all - the reference kernel has no suffix, which is its proof of firing. No arm fell back.
+
+HYPOTHESIS CHECK, as registered: the best arm had to beat the plain arm by at least 1.0 pct. The best is `g64m_oh` at **+0.086 pct**,
+and its two runs disagree by 2.35 tok/s (5.82 pct spread) - below the bar, and inside its own noise. Every other variant is slower,
+four of them by 3 pct or more and three by 15 pct or more. **NO CANDIDATE: the iq2_xxs id-path variant family is CLOSED.** The
+registered consequence takes effect: c5 takes the next bound of the c3 table, `FLASH_ATTN_EXT` at 1.191 ms per token (4.8 pct of T).
+
+THE BOUND, INFERRED: the c3 table priced this kind at 1.274 ms per token (48 launches at 39.91 us, 5.1 pct of c3's T). The best arm's
+saving is 0.021 ms of token time - inside the bound, so the knob moved this kind and nothing else, and it moved it by almost nothing.
+The reading that the kind's 137 GB/s effective bandwidth (INFERRED byte arithmetic: 5.47 MB per launch, 8 experts x 2304 rows x 1152
+columns at iq2_xxs) could be lifted towards the node's 776 GB/s streaming rate was wrong for every variant in this family: the shape
+of the kernel is not what limits it, or the limit lives outside the variants available.
+
+TWO TOOL FIXES, DISCLOSED BEFORE THE WRITE (no result file existed when they were made): (i) the first self-test of
+`tools/m3uns_varsweep.py` read only three of the plain arm's six runs (a subset of an arm is a cherry-pick) - it now takes EVERY run of
+an arm found in the log, and the numbers above are over all six plain runs and both runs of each variant; (ii) it expected every
+KNOBPROOF line to carry the `; MUL_MV_ID_TUNING base=` part, which the `off` arm does not print, and reported that arm NOT FIRED - the
+proof regex now treats the part as optional and the `off` arm's `selected=0` with no suffix is its firing proof. `tools/mlflow_export.py`
+also gained a `m3uns-varsweep` branch (the c3 fix had only made its profile branch tolerant). The self-test passes 5 built cases after
+both fixes (a candidate above the bar, a fallback excluded as NOT FIRED, no candidate, a missing arm INVALID, wrong ids INVALID).
+
+WHAT THIS ROUND PRODUCES: no kept patch, no commit, nothing to qualify. The family is exhausted (nine of its variants measured in
+situ at depth 0 on the node, the best at +0.09 pct inside its own noise), so the climb's next hypothesis is bounded by the second
+entry of the c3 table: `FLASH_ATTN_EXT grp=1 ne=128,24,1,1 f32->f32 s0=PERMUTE`, 48 launches per token at 38.18 us = 1.191 ms per
+token, 4.8 pct of T - a kernel whose grid is 24 threadgroups on a 60-core-class GPU, which is where c5 starts.
+
 ---
 
 # Part A: recovered text (the gbrain mirror page, fetched 2026-12-10T03:16Z)

@@ -34,6 +34,14 @@ EXPECT = {
         'INKLING2_DEPTH_SWEEP': '0',
         'INKLING2_SWEEP_EXTRA': 'node:GGML_METAL_NODE_PROFILE=8',
         'INKLING2_SWEEP_EXTRA_DEPTH': '0'},
+    # round 4 = the iq2_xxs MoE gate/up variant sweep at depth 0 (nine GGML_METAL_IQ2XXS_MV arms, no new patch, no harness change)
+    4: {'INKLING2_NEW_ENV': '', 'INKLING2_AB_D0': '1', 'INKLING2_AB_ENV_ONLY': '0', 'INKLING2_SWEEP': '0',
+        'INKLING2_DEPTH_SWEEP': '0',
+        'INKLING2_SWEEP_EXTRA': 'off:GGML_METAL_IQ2XXS_MV=off;v1:GGML_METAL_IQ2XXS_MV=v1;r8:GGML_METAL_IQ2XXS_MV=r8;'
+                                'ru_oh:GGML_METAL_IQ2XXS_MV=ru_oh;rm_oh:GGML_METAL_IQ2XXS_MV=rm_oh;'
+                                'f16c_bal:GGML_METAL_IQ2XXS_MV=f16c_bal;mk_bal:GGML_METAL_IQ2XXS_MV=mk_bal;'
+                                'g64m_oh:GGML_METAL_IQ2XXS_MV=g64m_oh;f4c_oh:GGML_METAL_IQ2XXS_MV=f4c_oh',
+        'INKLING2_SWEEP_EXTRA_DEPTH': '0'},
 }
 
 

@@ -259,7 +259,8 @@ it were INVALID by the spread rule. This round is a measurement: no hypothesis, 
 
 Tools: `r35_report.py` (the reading; self-test), `make_r35.py` (the spec, with its checks), `submit_r35.py` (one submit).
 
-## Round 34 (registered 2026-12-11T04:59:47Z; climb round c1 KEPT 2026-12-11T14:33:51Z; the climb-branch commit flagged, not made; climb round c2 measured 2026-12-12T00:17:09Z; climb round c3 measured 2026-12-13T14:04:46Z, its hypothesis falsified): the M3 Ultra no-speculation climb, M3U-NS
+## Round 34 (registered 2026-12-11T04:59:47Z; climb round c1 KEPT 2026-12-11T14:33:51Z; the climb-branch commit flagged, not made; climb round c2 measured 2026-12-12T00:17:09Z; climb round c3 measured 2026-12-13T14:04:46Z, its hypothesis falsified; climb round c4 measured 2026-12-13T15:39:30Z, no candidate, the
+id-path variant family closed): the M3 Ultra no-speculation climb, M3U-NS
 
 Operator request (2026-12-11, with the hillclimb skill): "we should climb on the m3 ultra with TPS +50%". It is read on the
 no-speculation column the directive of 2026-12-11 sets: decode tokens per second at depth 0 of the fixed protocol on
@@ -356,9 +357,19 @@ no-speculation column the directive of 2026-12-11 sets: decode tokens per second
   again); Part B 2026-12-13T14:18:06Z; ledger line 194. Two reading-tool fixes, disclosed before the write: the tool's V2 carried
   a window clause the registration does not contain (it would have spent the round's one re-run on a check never registered), and
   the MLflow exporter assumed c2's dict `node`.
-- Round c4 (next, nothing submitted): one hypothesis bounded by the c3 tables and stated in Part A before its spec. The lead
-  (inferred): the **4078 no-kernel command buffers per compute** - 49 pct of the groups and 60 pct of the raw arm - plus the two
-  large-kernel bounds above; the candidate is the c1 tree plus a new patch, developed and gate-checked on the local host (local
+- Round c4 - RESULT (measured; the job started 2026-12-13T15:01:40Z after 13 minutes in the queue and ended 15:39:30Z, succeeded):
+  the depth-0 sweep of the iq2_xxs id-path variant family, run on the **unchanged c1 binary** - nine `GGML_METAL_IQ2XXS_MV` arms x 2
+  runs against the plain `cg_oh` arm x 6 runs, one environment knob, no new patch and no harness change. The plain arm: mean 40.34
+  tok/s, T 24.789 ms (drift +0.23 pct). **NO CANDIDATE**: the best variant, `g64m_oh`, is +0.086 pct (and 5.82 pct spread between its
+  own two runs) against the registered 1.0 pct bar; `ru_oh` -0.314, `off` -0.681, `r8` -1.421, `rm_oh` -3.250, `f4c_oh` -3.999,
+  `v1` -15.387, `f16c_bal` -16.285, `mk_bal` -20.765. Every arm printed its own firing proof; none fell back. So the id-path
+  variant family is **closed** - the kernel shape is not what limits those 48 launches - and the climb moves to the second bound of
+  the c3 table. Records: `record/results/m3uns-c4-m3ultra-e56817b4c437.json` (written once), MLflow run `591a4124`, Part B, trail row
+  c4 measured, ledger line 200; two reader fixes disclosed before the write (every run of an arm, never a subset; the `off` arm's
+  shorter proof line).
+- Round c5 (next, nothing submitted): one hypothesis bounded by the c3 table and stated in Part A before its spec - the second bound,
+  `FLASH_ATTN_EXT` at 1.191 ms per token (48 launches at 38.18 us, 4.8 pct of T), a kernel whose grid is 24 threadgroups on a
+  60-core-class GPU at depth 0; the candidate is the c1 tree plus its own patch, developed and gate-checked on the local host (local
   tokens/s never count) before it goes to the lab as one job.
 - A kept round becomes one commit on a climb branch of its own. Nothing of the climb enters this branch's code or PR #404
   without the operator's word, and the kept set is measured at depth 0 on the other five measurable devices first.

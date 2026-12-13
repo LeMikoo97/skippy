@@ -81,6 +81,25 @@ def rounds(o):
         m['profile/small_corrected_share_pct'] = f((o.get('small') or {}).get('corrected_share_pct'))
         m['hypothesis_holds'] = 1.0 if ((o.get('hypothesis') or {}).get('result') == 'holds') else 0.0
         m['valid'] = 1.0 if o.get('valid') else 0.0
+    elif k == 'm3uns-varsweep':
+        # round 34 c4: the depth-0 iq2_xxs variant sweep (tools/m3uns_varsweep.py writes the file)
+        f = lambda x: 0.0 if x is None else float(x)      # noqa: E731
+        p = o.get('plain') or {}
+        m['d0/mean_tps'] = f(p.get('mean_tps'))
+        m['d0/spread_pct'] = f(p.get('spread_pct'))
+        m['d0/T_ms_per_token'] = f(o.get('plain_T_ms'))
+        for r in (o.get('ranked') or []):
+            m['arm_tps/' + r['arm']] = f(r.get('mean_tps'))
+        for r in ([p] if p else []) + list(o.get('ranked') or []):
+            if r.get('arm') and 'delta_pct' in r:
+                m['delta_pct/' + r['arm']] = f(r['delta_pct'])
+                m['delta_ms/' + r['arm']] = f(r.get('delta_ms'))
+        h = o.get('hypothesis') or {}
+        m['bar_pct'] = f(h.get('bar_pct'))
+        m['best_delta_pct'] = f((h.get('best') or {}).get('delta_pct'))
+        m['candidate'] = 1.0 if h.get('result') == 'candidate' else 0.0
+        m['bound_ms_per_token'] = f((o.get('bound') or {}).get('c3_bound_ms_per_token'))
+        m['valid'] = 1.0 if o.get('state') == 'MEASURED' else 0.0
     elif k == 'm1u-null':
         # round 36 r0: the M1 Ultra round-zero job, a NULL A/B that builds the measurement (tools/m1uns_report.py writes the file)
         f = lambda x: 0.0 if x is None else float(x)      # noqa: E731
