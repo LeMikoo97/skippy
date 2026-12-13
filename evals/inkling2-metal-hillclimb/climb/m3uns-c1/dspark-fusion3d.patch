@@ -1,0 +1,175 @@
+diff --git a/ggml/src/ggml-metal/ggml-metal-fusion.cpp b/ggml/src/ggml-metal/ggml-metal-fusion.cpp
+index 5ab34a653..9bb3a87a5 100644
+--- a/ggml/src/ggml-metal/ggml-metal-fusion.cpp
++++ b/ggml/src/ggml-metal/ggml-metal-fusion.cpp
+@@ -539,8 +539,12 @@ static bool ggml_metal_fusion_check_situ(
+         return false;
+     }
+ 
++    // 3D chain tensors (batch > 1): the activation is elementwise per row, the
++    // kernel decomposes the flat index over ne02 and strides each operand
++    // through its own (nb01, nb02) pair, so contiguous outputs plus the
++    // same-shape wiring are enough; dim 3 stays unused
+     for (const ggml_tensor * t : {n_a, beta_s, up_s, n6, n7, n8}) {
+-        if (t->type != GGML_TYPE_F32 || t->ne[2] != 1 || t->ne[3] != 1 || !ggml_is_contiguous(t)) {
++        if (t->type != GGML_TYPE_F32 || t->ne[3] != 1 || !ggml_is_contiguous(t)) {
+             return false;
+         }
+     }
+@@ -700,7 +704,11 @@ static bool ggml_metal_fusion_check_sqr_sum(
+         return false;
+     }
+ 
+-    if (vals->ne[2] != 1 || vals->ne[3] != 1 || !ggml_is_contiguous(vals)) {
++    // 3D inputs (batch > 1) reduce each (i1, i2, i3) row independently: the
++    // kernel strides i2/i3 through nb02/nb03 exactly like the unfused
++    // sum_rows kernel, and ne[0] % 4 == 0 keeps the c4 row lanes aligned;
++    // dim 3 is unused by the batched decode shapes
++    if (vals->ne[3] != 1 || !ggml_is_contiguous(vals)) {
+         return false;
+     }
+ 
+@@ -726,8 +734,15 @@ static bool ggml_metal_fusion_check_sqr_sum(
+             bcast->nb[1] % sizeof(float) != 0) {
+             return false;
+         }
+-        if (!ggml_is_contiguous(full)) {
+-            return false;
++        // x may be a strided 3D view (the packed q/r projection split into
++        // head views): the kernel strides x and y independently through
++        // their own (nb01..nb03), so contiguity is not required - but the
++        // c4 lanes cast rows to float4, so every stride must keep the row
++        // starts 16-byte aligned
++        for (int d = 1; d < 4; ++d) {
++            if (full->nb[d] % (sizeof(float) * 4) != 0) {
++                return false;
++            }
+         }
+     }
+ 
+@@ -761,6 +776,11 @@ static bool ggml_metal_fusion_check_sqr_sum(
+         if (mul && !mul->data) {
+             return false;
+         }
++        // the float4 row starts include the view offset into the buffer
++        if (((uintptr_t) full->data) % (sizeof(float) * 4) != 0 ||
++            (mul != nullptr && ((uintptr_t) mul->data) % (sizeof(float) * 4) != 0)) {
++            return false;
++        }
+     }
+ 
+     return true;
+diff --git a/ggml/src/ggml-metal/ggml-metal-impl.h b/ggml/src/ggml-metal/ggml-metal-impl.h
+index 3c3397b0d..19f4f8296 100644
+--- a/ggml/src/ggml-metal/ggml-metal-impl.h
++++ b/ggml/src/ggml-metal/ggml-metal-impl.h
+@@ -774,6 +774,9 @@ typedef struct {
+     uint64_t nb01;    // x row stride (bytes)
+     uint64_t nb02;
+     uint64_t nb03;
++    uint64_t nb01y;   // y (kept product) row stride (bytes); x may be a strided view
++    uint64_t nb02y;
++    uint64_t nb03y;
+     uint64_t nb01s;   // scale row stride (bytes)
+     uint64_t snb01;   // sum row strides (bytes)
+     uint64_t snb02;
+@@ -794,9 +797,13 @@ typedef struct {
+ typedef struct {
+     int32_t  ne00;   // row width
+     int32_t  ne01;
++    int32_t  ne02;   // dim-2 extent (batch > 1); 1 for the 2D shapes
+     uint64_t nb01g;  // gate row stride (bytes), rows may be strided views
++    uint64_t nb02g;  // gate dim-2 stride (bytes)
+     uint64_t nb01u;  // up row stride (bytes)
++    uint64_t nb02u;  // up dim-2 stride (bytes)
+     uint64_t dst01;  // output row stride (bytes)
++    uint64_t dst02;  // output dim-2 stride (bytes)
+     float    s0;     // gate inner scale (1/beta)
+     float    b0;     // gate outer scale (beta)
+     float    s1;     // up inner scale (1/linear_beta)
+diff --git a/ggml/src/ggml-metal/ggml-metal-ops.cpp b/ggml/src/ggml-metal/ggml-metal-ops.cpp
+index de4df791b..2ab3a3b04 100644
+--- a/ggml/src/ggml-metal/ggml-metal-ops.cpp
++++ b/ggml/src/ggml-metal/ggml-metal-ops.cpp
+@@ -5780,9 +5780,13 @@ int ggml_metal_op_situ_fused(ggml_metal_op_t ctx, int idx) {
+     ggml_metal_kargs_situ args = {
+         /*.ne00  =*/ (int32_t) n8->ne[0],
+         /*.ne01  =*/ (int32_t) n8->ne[1],
++        /*.ne02  =*/ (int32_t) n8->ne[2],
+         /*.nb01g =*/ gate->nb[1],
++        /*.nb02g =*/ gate->nb[2],
+         /*.nb01u =*/ up->nb[1],
++        /*.nb02u =*/ up->nb[2],
+         /*.dst01 =*/ n8->nb[1],
++        /*.dst02 =*/ n8->nb[2],
+         /*.s0    =*/ ggml_get_op_params_f32(n_a, 0),
+         /*.b0    =*/ ggml_get_op_params_f32(beta_s, 0),
+         /*.s1    =*/ ggml_get_op_params_f32(up_s, 0),
+@@ -5951,6 +5955,9 @@ int ggml_metal_op_sqr_sum_fused(ggml_metal_op_t ctx, int idx) {
+         /*.nb01      =*/ full->nb[1],
+         /*.nb02      =*/ full->nb[2],
+         /*.nb03      =*/ full->nb[3],
++        /*.nb01y     =*/ (has_scale ? y : full)->nb[1],
++        /*.nb02y     =*/ (has_scale ? y : full)->nb[2],
++        /*.nb03y     =*/ (has_scale ? y : full)->nb[3],
+         /*.nb01s     =*/ bcast->nb[1],
+         /*.snb01     =*/ sum_rows->nb[1],
+         /*.snb02     =*/ sum_rows->nb[2],
+diff --git a/ggml/src/ggml-metal/kernels/misc.metal b/ggml/src/ggml-metal/kernels/misc.metal
+index 1dd9a7acc..5cc949b2d 100644
+--- a/ggml/src/ggml-metal/kernels/misc.metal
++++ b/ggml/src/ggml-metal/kernels/misc.metal
+@@ -678,7 +678,9 @@ kernel void kernel_ctl_blend_f32(
+ 
+ // full SiTU MoE activation (inkling2): out = (b0*tanh(g*s0))*sigmoid(g) * (b1*tanh(u*s1)),
+ // the exact 9-op chain in one pass over the strided gate/up views; every op is a mul or
+-// a transcendental, so the op order matches the unfused chain bit-identically
++// a transcendental, so the op order matches the unfused chain bit-identically. the flat
++// index decomposes over (i0, i1, i2) and each operand strides independently through its
++// own (nb01, nb02) pair, so 3D batched shapes read the same elements in the same order
+ kernel void kernel_situ_f32(
+         constant ggml_metal_kargs_situ & args,
+         device const char * src_gate,
+@@ -689,16 +691,17 @@ kernel void kernel_situ_f32(
+         uint ntg   [[threads_per_threadgroup]]) {
+ 
+     const int idx = tgpig * ntg + tpitg;
+-    if (idx >= args.ne00 * args.ne01) {
++    if (idx >= args.ne00 * args.ne01 * args.ne02) {
+         return;
+     }
+ 
+     const int i0 = idx % args.ne00;
+-    const int i1 = idx / args.ne00;
++    const int i1 = (idx / args.ne00) % args.ne01;
++    const int i2 = idx / (args.ne00 * args.ne01);
+ 
+-    device const float * g = (device const float *) (src_gate + i1*args.nb01g);
+-    device const float * u = (device const float *) (src_up   + i1*args.nb01u);
+-    device       float * d = (device       float *) (dst      + i1*args.dst01);
++    device const float * g = (device const float *) (src_gate + i1*args.nb01g + i2*args.nb02g);
++    device const float * u = (device const float *) (src_up   + i1*args.nb01u + i2*args.nb02u);
++    device       float * d = (device       float *) (dst      + i1*args.dst01 + i2*args.dst02);
+ 
+     const float t = args.s0 * g[i0];
+     const float a = args.b0 * precise::tanh(t);
+@@ -745,7 +748,9 @@ kernel void kernel_situ_tail_f32(
+ // row L2-clip prelude (inkling2): y = x * s (kept for the epilogue), and the row
+ // sum of squares reduced in-kernel. the reduction replicates kernel_sum_rows_impl's
+ // c4 layout exactly (float4 strided lanes, simd_sum, threadgroup roundtrip), so the
+-// sums are bit-identical to the unfused chain; the square tensor is elided
++// sums are bit-identical to the unfused chain; the square tensor is elided. x may be
++// a strided 3D view while y is a fresh output, so each strides through its own
++// (nb01..nb03); every row start stays float4-aligned (checked at match time)
+ kernel void kernel_sqr_sum_f32(
+         constant ggml_metal_kargs_sqr_sum & args,
+         device const char * src0,
+@@ -771,7 +776,7 @@ kernel void kernel_sqr_sum_f32(
+ 
+     device const float4 * x_row = (device const float4 *) (src0 + i1*args.nb01 + i2*args.nb02 + i3*args.nb03);
+     device const float4 * s_row = (device const float4 *) (src1 + i1*args.nb01s);
+-    device       float4 * y_row = (device       float4 *) (dst_y  + i1*args.nb01  + i2*args.nb02 + i3*args.nb03);
++    device       float4 * y_row = (device       float4 *) (dst_y  + i1*args.nb01y + i2*args.nb02y + i3*args.nb03y);
+     device       float * sum_row = (device       float *) (dst_sum + i1*args.snb01 + i2*args.snb02 + i3*args.snb03);
+ 
+     float4 sumf = 0.0f;

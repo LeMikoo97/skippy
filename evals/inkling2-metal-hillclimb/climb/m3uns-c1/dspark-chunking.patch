@@ -1,0 +1,211 @@
+diff --git a/ggml/src/ggml-metal/ggml-metal-context.m b/ggml/src/ggml-metal/ggml-metal-context.m
+index 063d458a8..f6a86ee7e 100644
+--- a/ggml/src/ggml-metal/ggml-metal-context.m
++++ b/ggml/src/ggml-metal/ggml-metal-context.m
+@@ -12,6 +12,7 @@
+ #import <Foundation/Foundation.h>
+ 
+ #import <Metal/Metal.h>
++#import <mach/mach_time.h>
+ 
+ #undef MIN
+ #undef MAX
+@@ -66,6 +67,19 @@ struct ggml_metal {
+     // n_cb command buffers + 1 used by the main thread
+     struct ggml_metal_command_buffer cmd_bufs[GGML_METAL_MAX_COMMAND_BUFFERS + 1];
+ 
++    // Skippy: chunking experiment (GGML_METAL_N_CB / GGML_METAL_N_MAIN_*) and the
++    // per-compute pipeline timeline (SKIPPY_PIPELAT=1: one OPPIPE line per graph compute)
++    bool   chunk_override;    // GGML_METAL_N_CB was set: every buffer is committed, see encode_async
++    double n_main_frac;       // share of the nodes the calling thread encodes itself
++    int    n_main_min;        // lower bound on that share, in nodes
++    bool   pipe_lat;
++    int    pipe_n_cb;
++    double pipe_t0;           // host time (GPUStartTime timebase, s) at graph_compute entry; 0 = nothing to flush
++    double pipe_wake;         // host time the last flush returned
++    int    pipe_nodes[GGML_METAL_MAX_COMMAND_BUFFERS + 1];
++    double pipe_enc[GGML_METAL_MAX_COMMAND_BUFFERS + 1][2];
++    double pipe_commit[GGML_METAL_MAX_COMMAND_BUFFERS + 1];
++
+     // extra command buffers for things like getting, setting and copying tensors
+     NSMutableArray * cmd_bufs_ext;
+ 
+@@ -172,6 +186,29 @@ ggml_metal_t ggml_metal_init(ggml_metal_device_t dev) {
+         res->capture_started = false;
+         res->capture_scope = nil;
+ 
++        res->chunk_override = getenv("GGML_METAL_N_CB") != NULL;
++        res->n_main_frac = 0.1;
++        res->n_main_min = 64;
++        {
++            const char * val = getenv("GGML_METAL_N_MAIN_FRAC");
++            if (val) {
++                res->n_main_frac = atof(val);
++            }
++        }
++        {
++            const char * val = getenv("GGML_METAL_N_MAIN_MIN");
++            if (val) {
++                res->n_main_min = MAX(1, atoi(val));
++            }
++        }
++        res->pipe_lat = getenv("SKIPPY_PIPELAT") != NULL;
++        res->pipe_n_cb = 0;
++        res->pipe_t0 = 0;
++        res->pipe_wake = 0;
++        if (res->pipe_lat) {
++            GGML_LOG_INFO("%s: pipeline timeline on (OPPIPE per graph compute)\n", __func__);
++        }
++
+         {
+             const char * val = getenv("GGML_METAL_CAPTURE_COMPUTE");
+             if (val) {
+@@ -263,12 +300,51 @@ const char * ggml_metal_get_name(ggml_metal_t ctx) {
+     return ctx->name;
+ }
+ 
++// Skippy: host time on the GPUStartTime / GPUEndTime timebase (seconds)
++static double ggml_metal_host_s(void) {
++    struct mach_timebase_info tb;
++    mach_timebase_info(&tb);
++    return (double) mach_absolute_time() * tb.numer / tb.denom * 1e-9;
++}
++
++// Skippy: the timeline of the last graph compute, printed after the wait that ends it.
++// Times are ms since the compute was submitted on the host. Buffer 0 is the one the
++// calling thread encodes (it runs first on the GPU), the rest follow in GPU order.
++// gpu[i+1].start - gpu[i].end is GPU idle time between buffers (host encode not hidden);
++// since_wake is the host time spent outside graph computes since the previous wake.
++static void ggml_metal_pipe_flush(ggml_metal_t ctx) {
++    if (!ctx->pipe_lat || ctx->pipe_t0 == 0) {
++        return;
++    }
++    const double t0 = ctx->pipe_t0;
++    ctx->pipe_t0 = 0;
++    fprintf(stderr, "OPPIPE ctx=%u compute=%u n_cb=%d nodes=%d since_wake=%.3f",
++            ctx->timing_context_id, ctx->timing_compute_index, ctx->pipe_n_cb,
++            ctx->gf ? ctx->gf->n_nodes : -1,
++            ctx->pipe_wake > 0 ? 1000.0 * (t0 - ctx->pipe_wake) : -1.0);
++    for (int k = 0; k <= ctx->pipe_n_cb; ++k) {
++        // GPU order: the calling thread's buffer (index n_cb), then 0, 1, ...
++        const int i = (k == 0) ? ctx->pipe_n_cb : k - 1;
++        id<MTLCommandBuffer> cmd_buf = ctx->cmd_bufs[i].obj;
++        if (!cmd_buf || [cmd_buf status] == MTLCommandBufferStatusNotEnqueued) {
++            continue;
++        }
++        fprintf(stderr, " | b%d nodes=%d enc=%.3f-%.3f commit=%.3f gpu=%.3f-%.3f", k, ctx->pipe_nodes[i],
++                1000.0 * (ctx->pipe_enc[i][0] - t0), 1000.0 * (ctx->pipe_enc[i][1] - t0),
++                1000.0 * (ctx->pipe_commit[i] - t0),
++                1000.0 * ([cmd_buf GPUStartTime] - t0), 1000.0 * ([cmd_buf GPUEndTime] - t0));
++    }
++    ctx->pipe_wake = ggml_metal_host_s();
++    fprintf(stderr, " | wake=%.3f\n", 1000.0 * (ctx->pipe_wake - t0));
++}
++
+ void ggml_metal_synchronize(ggml_metal_t ctx) {
+     // wait for any backend operations to finish
+     if (ctx->cmd_buf_last) {
+         GGML_METAL_TIMING_SPAN(span, "mtl.wait", NULL);
+         [ctx->cmd_buf_last waitUntilCompleted];
+         ctx->cmd_buf_last = nil;
++        ggml_metal_pipe_flush(ctx);
+     }
+ 
+     // check status of all command buffers
+@@ -590,11 +666,17 @@ enum ggml_status ggml_metal_graph_compute(ggml_metal_t ctx, struct ggml_cgraph *
+     }
+ 
+     // number of nodes encoded by the main thread (empirically determined)
+-    const int n_main = MAX(64, 0.1*gf->n_nodes);
++    // Skippy: overridable for the chunking experiment (GGML_METAL_N_MAIN_FRAC / _MIN)
++    const int n_main = MAX(ctx->n_main_min, (int) (ctx->n_main_frac * gf->n_nodes));
+ 
+     // number of threads in addition to the main thread
+     const int n_cb = ctx->n_cb;
+ 
++    if (ctx->pipe_lat) {
++        ctx->pipe_t0 = ggml_metal_host_s();
++        ctx->pipe_n_cb = n_cb;
++    }
++
+     // keep the memory wired
+     ggml_metal_device_rsets_keep_alive(ctx->dev);
+ 
+@@ -625,6 +707,13 @@ enum ggml_status ggml_metal_graph_compute(ggml_metal_t ctx, struct ggml_cgraph *
+             }
+             ctx->cb_start[n_cb] = gf->n_nodes;
+         }
++        if (ctx->pipe_lat) {
++            // index n_cb is the calling thread's buffer [0, cb_start[0]); i covers [cb_start[i], cb_start[i+1])
++            ctx->pipe_nodes[n_cb] = ctx->cb_start[0];
++            for (int i = 0; i < n_cb; ++i) {
++                ctx->pipe_nodes[i] = ctx->cb_start[i + 1] - ctx->cb_start[i];
++            }
++        }
+ 
+         if (ctx->capture_compute >= 0) {
+             ctx->capture_compute--;
+@@ -678,6 +767,7 @@ enum ggml_status ggml_metal_graph_compute(ggml_metal_t ctx, struct ggml_cgraph *
+         id<MTLCommandQueue> queue = ggml_metal_device_get_queue(ctx->dev);
+ 
+         if (!use_capture && ggml_metal_timing_op_profile()) {
++            ctx->pipe_t0 = 0; // the by-class path owns its buffers; no timeline for it
+             return ggml_metal_graph_compute_by_class(ctx, gf, queue);
+         }
+ 
+@@ -716,13 +806,15 @@ enum ggml_status ggml_metal_graph_compute(ggml_metal_t ctx, struct ggml_cgraph *
+ 
+             // time only the buffers that encode_async commits; the rest may never complete
+             ctx->timing[cb_idx] = NULL;
+-            if (cb_idx < 2 || ctx->abort_callback == NULL) {
++            if (cb_idx < 2 || ctx->abort_callback == NULL || ctx->chunk_override) {
+                 ggml_metal_time_command_buffer(ctx, cmd_buf, cb_idx, cb_idx + 1, ctx->cb_start[cb_idx], ctx->cb_start[cb_idx + 1]);
+             }
+ 
+             // always enqueue the first two command buffers
+             // enqueue all of the command buffers if we don't need to abort
+-            if (cb_idx < 2 || ctx->abort_callback == NULL) {
++            // (Skippy: or when the chunk count was set explicitly - with n_cb = 1 every
++            // buffer is enqueued unconditionally too, so this keeps those abort semantics)
++            if (cb_idx < 2 || ctx->abort_callback == NULL || ctx->chunk_override) {
+                 [cmd_buf enqueue];
+ 
+                 // update the pointer to the last queued command buffer
+@@ -856,6 +948,13 @@ ggml_metal_event_t ggml_metal_get_ev_cpy(ggml_metal_t ctx) {
+ }
+ 
+ void ggml_metal_set_n_cb(ggml_metal_t ctx, int n_cb) {
++    {
++        // Skippy: chunking experiment
++        const char * val = getenv("GGML_METAL_N_CB");
++        if (val) {
++            n_cb = MAX(0, MIN(atoi(val), GGML_METAL_MAX_COMMAND_BUFFERS));
++        }
++    }
+     // when fusion stats are collected the graph must be encoded by a single thread so the
+     // counters are race-free; override whatever the caller requested
+     if (ggml_metal_fusion_info_stats(ctx->finfo)) {
+@@ -889,6 +988,9 @@ void ggml_metal_set_n_cb(ggml_metal_t ctx, int n_cb) {
+         id<MTLCommandBuffer> cmd_buf = ctx->cmd_bufs[cb_idx].obj;
+ 
+         ggml_metal_timing_encode_start(ctx->timing[cb_idx]);
++        if (ctx->pipe_lat) {
++            ctx->pipe_enc[cb_idx][0] = ggml_metal_host_s();
++        }
+ 
+         ggml_metal_op_t ctx_op = ggml_metal_op_init(
+             ctx->dev,
+@@ -913,8 +1015,12 @@ void ggml_metal_set_n_cb(ggml_metal_t ctx, int n_cb) {
+         ggml_metal_op_free(ctx_op);
+ 
+         ggml_metal_timing_encode_end(ctx->timing[cb_idx]);
++        if (ctx->pipe_lat) {
++            ctx->pipe_enc[cb_idx][1] = ggml_metal_host_s();
++            ctx->pipe_commit[cb_idx] = ctx->pipe_enc[cb_idx][1];
++        }
+ 
+-        if (cb_idx < 2 || ctx->abort_callback == NULL) {
++        if (cb_idx < 2 || ctx->abort_callback == NULL || ctx->chunk_override) {
+             [cmd_buf commit];
+         }
+     });
