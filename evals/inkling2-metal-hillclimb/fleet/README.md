@@ -298,8 +298,12 @@ no-speculation column the directive of 2026-12-11 sets: decode tokens per second
 - The commit of the kept set on the climb branch is FLAGGED to the operator, not made: the fourteen bundle patches are bare
   diffs and the patch queue takes `git am` mail entries, so the messages, the placement in the queue, the two
   server-instrumentation patches and the recipe identity file each need a choice (Part B "Round 34 c1 - the
-  climb-branch commit is FLAGGED, not made", 2026-12-11T14:54:20Z). Nothing is committed, branched or pushed of the climb's
-  code until that word. The flag does not gate a profile round.
+  climb-branch commit is FLAGGED, not made", 2026-12-11T14:54:20Z). Answered 2026-12-13 (operator: "commit and push the 40 tok/s
+  work while we wait and update the PR description table"): the set is committed as one commit `4f6d1159` on the branch
+  `inkling2-m3uns-climb`, under `evals/inkling2-metal-hillclimb/climb/m3uns-c1/` (the fourteen patches byte-identical to the ones the
+  job applied, plus a README and a MANIFEST with each sha256 and the tree `07e94090`), and PR #404's description carries a separate
+  section with the climb's 36.696 -> 40.432 tok/s; the PR's own table and diff are unchanged. Turning the files into numbered queue
+  entries is still a review decision, and the set is measured on the M3 Ultra only.
 - Round c2 - a profile round, submitted 2026-12-11T15:08:11Z (Part A "Round 34, climb round c2", registered 15:00:03Z
   before the harness change): no A/B arm, no verdict; the standing number stays 40.432. Hypothesis (inferred): the token's
   time is mostly GPU execution of op classes running well below the bandwidth ceiling (serialized GPU execute time per

@@ -2123,6 +2123,44 @@ calibration and the corrected bounds; the hypothesis (small >= 50 pct of the arm
 the RAW share; T is reported for drift only. Caveats, fixed before the result: the instrumentation slows the step (locally 9.1
 tok/s against 44.2 un-instrumented); the 1 MB line is fixed; the reading tool reads the last dump of each node arm.
 
+#### Round 34 - the kept set committed on the climb branch `inkling2-m3uns-climb` and PR #404's description updated (the operator's word of 2026-12-13T09:09Z; written 2026-12-13T09:10:51Z)
+
+The operator asked (2026-12-13T09:09Z): "can we commit and push the 40 tok/s work while we wait and update the PR
+description table". That is the word flag (9) was waiting for, and the pass acted on it and on nothing else.
+
+**1. The branch and the commit (MEASURED, verifiable).** `inkling2-m3uns-climb`, one commit `4f6d1159` on top of the
+review branch's tip `d82a7913` (so the set sits beside the fourteen queue entries it was measured against), pushed
+2026-12-13T09:10:11Z. It adds, under `evals/inkling2-metal-hillclimb/climb/m3uns-c1/`: the fourteen `dspark-*.patch`
+files byte-identical to the ones the job applied (sha256 of each in `MANIFEST.json`, together with the order, the
+resulting source tree `07e94090b239eec7285cff5b3bf5d3b8e97a3e1e`, the job id and the baseline arm's number), a
+`MANIFEST.json` and a `README.md`. 6010 preserved lines, 16 files.
+
+**2. Why one squashed commit and not fourteen queue entries (INFERRED, stated plainly).** The operator named the
+work, not the form; of the three options offered with flag (9) this is (2) - one commit of the fourteen files as
+measured. It is the only form that adds nothing invented: no per-entry messages, no queue numbers, no placement
+decision, and no change to any build. The patches are bare diffs applied by the job harness after the queue
+(`INKLING2_PATCHES`), and they stay that way. Converting them into numbered entries (option 1) is still a review
+decision: it needs messages and slugs, placement in the 99-entry core queue, a choice about the two
+server-instrumentation patches (`dspark-opprofile`, `dspark-fusionstats`) and the recipe identity file. Nothing of
+the set entered PR #404's diff, and nothing was merged.
+
+**3. PR #404's description (MEASURED, the edit is live).** `gh pr edit 404 --body-file recovery-src/pr-body-fleet-sync.md`
+at 2026-12-13T09:10:26Z (`updatedAt` read back; head still `inkling2-fleet-sync`, state OPEN). The body gained one
+section, "The M3 Ultra climb - a separate branch, not this PR's code", with a two-row table - this change's tree
+36.696 tok/s (27.251 ms) and the same tree plus the climb's fourteen patches 40.432 tok/s (24.733 ms), +10.189 %
+paired over six of six pairs, `job_c7w6qrgfxf5bk3q` - the depth-7 +19.085 % reported as not decided on, the branch
+and the directory named, and the explicit statement that the set is measured on the M3 Ultra only, that no cell of
+the PR's own table changes, and that the M1 Ultra row stays empty. The PR's five-row table itself was NOT edited: its
+four columns are one tree measured on five devices, and the climb is a different tree.
+
+**4. What is now open.** The queue-entry conversion (option 1) - a review decision, not a mechanical step. The
+depth-0 qualification of the kept set on the other five measurable devices - each a registered job, and no cell of
+PR #404 changes until they are measured. The M1 Ultra is not measurable under the climb's rule at all (flag (10)).
+
+**5. Caveat on the push (INFERRED).** A new branch triggers the repository's CI, and CI jobs can land on the lab's
+nodes ahead of a queued job: the c3 profile job (`job_2pn2ypxcs1wge4x`, queued since 2026-12-13T07:45:44Z) may wait
+longer because of this push. The CI itself is not monitored.
+
 ---
 
 # Part A: recovered text (the gbrain mirror page, fetched 2026-12-10T03:16Z)
