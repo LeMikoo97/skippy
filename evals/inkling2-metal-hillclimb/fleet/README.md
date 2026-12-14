@@ -452,6 +452,22 @@ harness), `m3uns_profile.py` (reads the c2 job log), `m3uns_nodeprof.py` (reads 
   after the verdict: `bf87613f` on `inkling2-m3uns-climb`, on top of the kept set's `4f6d1159` - the patch as measured (sha256
   `3a7766a38219...`), a `MANIFEST.json` and a `README.md` under `evals/inkling2-metal-hillclimb/climb/m3uns-c6/`. The kept state is the
   kept set + this patch with `GGML_METAL_C6_DISPATCH` set. Nothing is merged into PR #404.
+- c7 registered 2026-12-14T06:34:27Z, reprioritized on the operator's word of 10:54Z (the unrun first submission `job_tg9yhm7n38v4nr2`
+  cancelled 11:01:53Z with 0 runs; the same spec at priority 55), MEASURED AND REVERTED (the fleet-watch-47 12:00Z pass; written 2026-12-14T12:19:04Z): the tail of
+  the residual-query `mix()` in ONE dispatch behind ONE switch `GGML_METAL_C7_MIX` (`dspark-c7-mix.patch`, sha256 `1b5863bb...`, carried last after
+  the c6 patch). Job `job_m82zfz49dvmrh3v`, bundle `5e0f86e6a4a8`, candidate tree `9c80e81cb443` on `c1d8ffcd`; ran 2026-12-14T11:20:43Z-2026-12-14T12:02:06Z on `macstudio-4f19n3` (41.4 minutes; one
+  CI macOS build co-ran on the node - not touched). Depth-0 means old 36.759 | kept 42.328 | c7 **35.858** tok/s. Decision `new-c7-d0` vs `new-kept-d0`, paired
+  per repetition: **-15.282 pct** (pairs -14.912, -15.690, -14.227, -15.437, -15.688, -15.740; se 0.246; 0 of 6 pairs in favour; robust -15.285 pct) -> REVERT by the rule as written (a measured loss at depth 0):
+  nothing kept, no commit. References: c7 vs old-d0 -2.449 pct; kept vs old-d0 15.153 pct (the c6 round measured 15.143 - no drift); depth 7 0.039 pct, reported
+  only. Proof: one `C7PROOF` line in each of the six `new-c7-d0` runs and none in any other run; per decode step 3217 dispatches against 3579 in the kept
+  runs (120 residual-query groups eliding 360 nodes). The registered bound (+1.875 to +2.885 pct, inferred) was wrong in sign: 362 fewer dispatches and
+  a 15.3 pct slower step - a dispatch count is not the lever by itself (INFERRED, not measured: the fused kernel, or the overlap of the step's
+  dispatch classes). V1-V4 ok (ids `280359ac9279c7e0` in all six arms; settle 1637 s; load at end 2.16 with the CI build co-ran, records not clean;
+  spreads old-d7 0.7, kept-d7 0.7, kept-d0 1.3, c7-d7 0.9, c7-d0 0.9, old-d0 1.2 pct, none excluded). Reading-tool note: the first reading was INVALID on one V1 item because the reader matched the c7 switch as
+  `env GGML_METAL_C7_MIX=1` where the harness prints `env` once per list; fixed in `tools/m3uns_c7.py` (a switch is a whole item; selftest 41 -> 43),
+  the same log re-read valid, no re-run. Result file `record/results/m3uns-c7-m3ultra-5e0f86e6a4a8.json`; MLflow run `b597d9a9786c46328a9dec69f53119c4`. The standing number stays **42.253 tok/s = +15.143 pct**
+  over round zero (36.696); the target 55.044 is NOT reached. The same candidate is measured on the M6 b by Round 37 (`job_zfy3pf72mpxth77`,
+  recorded only). Nothing is merged into PR #404.
 
 ## Round 36 (registered 2026-12-11T18:56:16Z; the round-zero job submitted 2026-12-11T19:02:54Z, ended 2026-12-11T20:40:11Z and is INVALID by V4 - the M1 Ultra
 NOT MEASURABLE under the rule as written; the climb stopped 2026-12-11T20:54:50Z, pending the operator's word): the M1 Ultra no-speculation climb, M1U-NS
