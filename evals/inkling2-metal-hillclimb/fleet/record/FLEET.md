@@ -2468,6 +2468,28 @@ disclosed, no run was created, and the export was spent once after the branch wa
   runs used: the 22:00Z pass that built, gated and submitted c6, then status-only passes while the job sat in the queue. The real deletion time is
   recorded in state item 8.
 
+#### Heartbeat succession: fleet-watch-44 `105ea0e4` replaces fleet-watch-43 `8340e3d8` (written 2026-12-14T03:20:54Z)
+
+- `105ea0e4` "fleet-watch-44 (Round 34 c6 IN FLIGHT - job_bqqv0nm5gjvdptf QUEUED; standing 40.432; +50 pct = 55.044 tok/s at depth 0; kept while
+  the climb is active on the operator's word)" was created at 2026-12-14T03:19:38Z by the 03:15Z pass of `8340e3d8` (fleet-watch-43), at its 8th
+  run of 14 - the registered succession threshold (at 8 at the latest by the 10th). It exists on the operator's words of 2026-12-13T21:45Z ("can
+  you setup the hillclimb again, stop asking me.") and of 23:48Z ("when you schedule a jy job, you monitor with a heartbeat. when the job
+  returns, you analyse and continue climbing."): round 34 c6, `job_bqqv0nm5gjvdptf`, was submitted ONCE at 2026-12-13T23:21:02Z and was still
+  QUEUED at the 03:19:07Z read (238 minutes; attempts 0; priority 50; the node `macstudio-4f19n3` held by a priority-55 job of another
+  workstream since 01:28:42Z, and no other non-CI job queued at a higher or the same priority - read-only observations). Cron `*/15 * * * *`
+  UTC, maxRuns 14, expires 2026-12-14T09:19:38Z, next fire 03:30Z, no run yet.
+- Its prompt is `recovery-src/heartbeat-fleet-watch-44-prompt.txt` (11614 chars, sha256 `17e10276ea8a0154...`), built by `tools/mk_hb44.py`
+  from the verified 43 file by three asserted replacements: the summary's read time and its status fact of the c6 job, read from the complete
+  lab view (the node's holder, the higher-priority queue and the same-priority queue split into newer and older jobs), and step (5) (this
+  schedule is fleet-watch-44, its predecessor fleet-watch-43, its successor fleet-watch-45). Nothing else changed, because c6 is still the round
+  in flight. The maker refuses once c6 has ended: that successor's summary is written from the close-out. It defers to the state file.
+- Verification at 2026-12-14T03:19:54Z by `tools/verify_hb.py 105ea0e4 <file> 7e5e6443-... 8340e3d8`, selected keys only: id, active, cadence
+  */15 UTC, maxRuns 14, runs 0, the 6.000 h expiry, next fire 03:30Z, the target agent, the stored prompt equal to the file minus its trailing
+  newline (ONE non-equal opcode), the predecessor at 8 runs - VERIFIED.
+- `8340e3d8` (fleet-watch-43, created 2026-12-14T01:16:34Z) is deleted in the same pass, after this verification and the creation records
+  (this entry, ledger line 222, the state file's item 8 entry), with 8 of its 14 runs used: six status-only passes of 01:30Z-03:00Z while the
+  c6 job sat in the lab's queue. The real deletion time is recorded in state item 8.
+
 ---
 
 # Part A: recovered text (the gbrain mirror page, fetched 2026-12-10T03:16Z)
