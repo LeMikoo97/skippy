@@ -1,19 +1,18 @@
-use crate::native_timing::native_call;
-use std::ptr::{self, NonNull};
-
 use anyhow::{Context, Result, bail};
+
+use crate::native_timing::timed;
 
 /// llama.cpp's stateful N-gram cache supports match windows up to four tokens.
 /// The proposal length remains independently configurable.
-pub const NGRAM_CACHE_MAX_NGRAM: usize = 4;
+pub const NGRAM_CACHE_MAX_NGRAM: usize = skippy::NGRAM_CACHE_MAX_NGRAM;
 
-/// Stateful adapter for llama.cpp's cache-based N-gram proposer.
+/// Stateful adapter for the pure C++23 cache-based N-gram proposer (`skippy::NgramCache`).
 ///
 /// Callers must feed only target-committed history through [`Self::reset`] or
 /// [`Self::append`]. `draft_after` may include provisional tokens, but native
 /// state is not mutated while producing that candidate.
 pub struct Cache {
-    raw: NonNull<skippy_ffi::NgramCache>,
+    inner: skippy::NgramCache,
 }
 
 impl Cache {
@@ -26,29 +25,24 @@ impl Cache {
                 "cache N-gram proposer ngram_max {ngram_max} exceeds llama.cpp limit {NGRAM_CACHE_MAX_NGRAM}"
             );
         }
-        let ngram_min = u16::try_from(ngram_min).context("cache N-gram minimum exceeds limit")?;
-        let ngram_max = u16::try_from(ngram_max).context("cache N-gram maximum exceeds limit")?;
-        let mut raw = ptr::null_mut();
-        let mut error = ptr::null_mut();
-        let status = unsafe {
-            native_call!(skippy_ngram_cache_create(
-                ngram_min, ngram_max, &mut raw, &mut error
-            ))
-        };
-        super::ensure_ok(status, error)?;
-        let raw = NonNull::new(raw).context("llama.cpp created a null N-gram cache")?;
-        Ok(Self { raw })
+        let inner = timed("skippy::ngram_cache_create", || {
+            skippy::NgramCache::new(ngram_min, ngram_max)
+        })?;
+        Ok(Self { inner })
     }
 
     pub fn reset(&mut self, history: &[i32]) -> Result<()> {
-        self.update(history, true)
+        timed("skippy::ngram_cache_reset", || self.inner.reset(history)).map_err(Into::into)
     }
 
     pub fn append(&mut self, committed_tokens: &[i32]) -> Result<()> {
         if committed_tokens.is_empty() {
             return Ok(());
         }
-        self.update(committed_tokens, false)
+        timed("skippy::ngram_cache_append", || {
+            self.inner.append(committed_tokens)
+        })
+        .map_err(Into::into)
     }
 
     pub fn draft_after(
@@ -59,57 +53,17 @@ impl Cache {
         if max_draft_tokens == 0 {
             return Ok(Vec::new());
         }
-        let max_draft_tokens =
-            u16::try_from(max_draft_tokens).context("cache N-gram draft limit exceeds limit")?;
-        let mut output_tokens = vec![0_i32; usize::from(max_draft_tokens)];
-        let mut output_token_count = 0_usize;
-        let mut error = ptr::null_mut();
-        let status = unsafe {
-            native_call!(skippy_ngram_cache_draft(
-                self.raw.as_ptr(),
-                continuation_prefix.as_ptr(),
-                continuation_prefix.len(),
-                max_draft_tokens,
-                output_tokens.as_mut_ptr(),
-                output_tokens.len(),
-                &mut output_token_count,
-                &mut error,
-            ))
-        };
-        super::ensure_ok(status, error)?;
-        if output_token_count > output_tokens.len() {
-            bail!("llama.cpp cache N-gram proposer exceeded its requested draft limit");
+        let max_draft_tokens = usize::from(
+            u16::try_from(max_draft_tokens).context("cache N-gram draft limit exceeds limit")?,
+        );
+        let output_tokens = timed("skippy::ngram_cache_draft", || {
+            self.inner
+                .draft_after(continuation_prefix, max_draft_tokens)
+        })?;
+        if output_tokens.len() > max_draft_tokens {
+            bail!("cache N-gram proposer exceeded its requested draft limit");
         }
-        output_tokens.truncate(output_token_count);
         Ok(output_tokens)
-    }
-
-    fn update(&mut self, tokens: &[i32], reset: bool) -> Result<()> {
-        let mut error = ptr::null_mut();
-        let status = unsafe {
-            if reset {
-                native_call!(skippy_ngram_cache_reset(
-                    self.raw.as_ptr(),
-                    tokens.as_ptr(),
-                    tokens.len(),
-                    &mut error,
-                ))
-            } else {
-                native_call!(skippy_ngram_cache_append(
-                    self.raw.as_ptr(),
-                    tokens.as_ptr(),
-                    tokens.len(),
-                    &mut error,
-                ))
-            }
-        };
-        super::ensure_ok(status, error)
-    }
-}
-
-impl Drop for Cache {
-    fn drop(&mut self) {
-        unsafe { skippy_ffi::skippy_ngram_cache_free(self.raw.as_ptr()) };
     }
 }
 

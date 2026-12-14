@@ -90,10 +90,7 @@ mod tests {
     #[test]
     fn native_runtime_spans_are_told_apart_from_serving() {
         assert_eq!(component("skippy.process"), "skippy");
-        assert_eq!(
-            component("native.skippy_iteration_batch_sampled"),
-            "skippy-native"
-        );
+        assert_eq!(component("native.skippy_model_open"), "skippy-native");
         assert_eq!(component("skippy.sample"), "skippy-runtime");
         assert_eq!(component("llama.graph_compute"), "llama");
         assert_eq!(component("mtl.pipeline_compile"), "metal-compile");

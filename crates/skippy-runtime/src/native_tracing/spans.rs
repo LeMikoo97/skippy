@@ -1,28 +1,19 @@
 //! Native spans: the phases of host work inside a native call.
 //!
-//! The runtime reports each span when it ends, on the thread that did the
-//! work, usually the one inside the timed call, so the callback only copies
-//! the span into the ring. A span's detail is the one thing it allocates for,
-//! and only spans that name what they worked on (a pipeline, a kernel
-//! library) carry one. A push into a full ring drops the span and counts it.
+//! `skippy::TraceCollector` copies each finished span into a bounded lock-free
+//! ring on the thread that did the work; consumers drain them here.
 
-use std::ffi::{CStr, c_void};
-use std::sync::OnceLock;
-use std::sync::atomic::{AtomicU64, Ordering};
+use super::{collector, intern_static_str, unix_nanos};
 
-use crossbeam_queue::ArrayQueue;
-use skippy_ffi::{NATIVE_SPAN_ID_BIT, NATIVE_SPAN_V1_ABI_VERSION, SkippyNativeSpanV1 as RawSpan};
-
-use super::{static_str, unix_nanos};
-
-/// Spans the ring holds before it starts dropping: a few hundred decode
-/// steps between drains.
+/// Spans the underlying collector holds before it starts dropping.
 pub const NATIVE_SPAN_RING_CAPACITY: usize = 8192;
+
+const DRAIN_BATCH: usize = 512;
 
 /// One finished phase of native work. Times are Unix nanoseconds.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct NativeSpan {
-    /// Process-unique; has [`NATIVE_SPAN_ID_BIT`] set.
+    /// Process-unique; has [`skippy::NATIVE_SPAN_ID_BIT`] set.
     pub id: u64,
     /// The enclosing native span ([`is_native_span_id`]), else the trace tag
     /// of the thread that did the work, else 0.
@@ -39,125 +30,86 @@ pub struct NativeSpan {
 
 /// Whether `id` names a native span rather than a caller's trace tag.
 pub fn is_native_span_id(id: u64) -> bool {
-    id & NATIVE_SPAN_ID_BIT != 0
+    id & skippy::NATIVE_SPAN_ID_BIT != 0
 }
 
-static RING: OnceLock<ArrayQueue<NativeSpan>> = OnceLock::new();
-static DROPPED: AtomicU64 = AtomicU64::new(0);
-
-pub(super) fn ring() -> &'static ArrayQueue<NativeSpan> {
-    RING.get_or_init(|| ArrayQueue::new(NATIVE_SPAN_RING_CAPACITY))
+fn span_from_record(record: skippy::NativeSpanRecord) -> NativeSpan {
+    let detail = (!record.detail.is_empty()).then(|| record.detail.into_boxed_str());
+    let value = (!record.value_name.is_empty())
+        .then(|| (intern_static_str(&record.value_name, "value"), record.value));
+    NativeSpan {
+        id: record.id,
+        parent: record.parent,
+        name: intern_static_str(&record.name, "native"),
+        detail,
+        start_unix_nanos: unix_nanos(record.start_unix_ns),
+        end_unix_nanos: unix_nanos(record.end_unix_ns),
+        value,
+    }
 }
 
-/// Spans lost to a full ring since the process started.
+/// Spans lost to a full ring since tracing started.
 pub fn dropped_native_spans() -> u64 {
-    DROPPED.load(Ordering::Relaxed)
+    collector().map_or(0, skippy::TraceCollector::dropped_spans)
 }
 
 /// Hand every pending span to `consume`, in the order they ended.
 pub fn drain_native_spans(mut consume: impl FnMut(NativeSpan)) {
-    let Some(ring) = RING.get() else {
+    let Some(collector) = collector() else {
         return;
     };
-    while let Some(span) = ring.pop() {
-        consume(span);
+    while let Ok(drained) = collector.drain_spans(DRAIN_BATCH) {
+        if drained.spans.is_empty() {
+            break;
+        }
+        let count = drained.spans.len();
+        for record in drained.spans {
+            consume(span_from_record(record));
+        }
+        if count < DRAIN_BATCH {
+            break;
+        }
     }
-}
-
-/// Copy one span into the ring. Runs inside native work: no locks and no
-/// waiting.
-pub(super) unsafe extern "C" fn trampoline(span: *const RawSpan, _user_data: *mut c_void) {
-    // SAFETY: the native caller passes null or a span valid for this call.
-    let Some(raw) = (unsafe { span.as_ref() }) else {
-        return;
-    };
-    if raw.abi_version != NATIVE_SPAN_V1_ABI_VERSION
-        || (raw.struct_size as usize) < size_of::<RawSpan>()
-        || !is_native_span_id(raw.id)
-    {
-        return;
-    }
-    let detail = (!raw.detail.is_null()).then(|| {
-        // SAFETY: a non-null detail is NUL-terminated and valid for this call.
-        unsafe { CStr::from_ptr(raw.detail) }
-            .to_string_lossy()
-            .into()
-    });
-    let value =
-        (!raw.value_name.is_null()).then(|| (static_str(raw.value_name, "value"), raw.value));
-    let span = NativeSpan {
-        id: raw.id,
-        parent: raw.parent,
-        name: static_str(raw.name, "native"),
-        detail,
-        start_unix_nanos: unix_nanos(raw.start_unix_ns),
-        end_unix_nanos: unix_nanos(raw.end_unix_ns),
-        value,
-    };
-    if ring().push(span).is_err() {
-        DROPPED.fetch_add(1, Ordering::Relaxed);
-    }
-}
-
-/// Deliver a raw span as the native callback would.
-///
-/// # Safety
-///
-/// `span` must be null or point to a span valid for the call, whose `name`
-/// and `value_name` are null or NUL-terminated strings with static storage
-/// and whose `detail` is null or NUL-terminated.
-#[doc(hidden)]
-pub unsafe fn deliver_native_span_for_test(span: *const RawSpan) {
-    unsafe { trampoline(span, std::ptr::null_mut()) };
 }
 
 #[cfg(test)]
 mod tests {
-    use std::sync::{Mutex, PoisonError};
-
     use super::*;
+    use skippy::{NATIVE_SPAN_ABI_VERSION, NATIVE_SPAN_ID_BIT, NativeSpanRecord, TraceCollector};
 
-    /// Draining takes every queued record, so tests that drain run one at a time.
-    static RING_TESTS: Mutex<()> = Mutex::new(());
-
-    fn raw(id: u64, detail: &CStr) -> RawSpan {
-        RawSpan {
-            abi_version: NATIVE_SPAN_V1_ABI_VERSION,
-            struct_size: u32::try_from(size_of::<RawSpan>()).unwrap(),
+    fn raw_record(id: u64, detail: &str) -> NativeSpanRecord {
+        NativeSpanRecord {
+            abi_version: NATIVE_SPAN_ABI_VERSION,
             id: id | NATIVE_SPAN_ID_BIT,
             parent: 41,
-            name: c"llama.graph_build".as_ptr(),
-            detail: detail.as_ptr(),
+            name: "llama.graph_build".to_owned(),
+            detail: detail.to_owned(),
             start_unix_ns: 1_000,
             end_unix_ns: 4_000,
-            value_name: c"nodes".as_ptr(),
+            value_name: "nodes".to_owned(),
             value: 1_234,
+            name_truncated: false,
+            detail_truncated: false,
+            value_name_truncated: false,
         }
-    }
-
-    fn drained_with_id(id: u64) -> Vec<NativeSpan> {
-        let mut found = Vec::new();
-        drain_native_spans(|span| {
-            if span.id == id | NATIVE_SPAN_ID_BIT {
-                found.push(span);
-            }
-        });
-        found
     }
 
     #[test]
     fn delivered_spans_keep_their_identity_detail_and_value() {
-        let _serial = RING_TESTS.lock().unwrap_or_else(PoisonError::into_inner);
-        let detail = std::ffi::CString::new("kernel_mul_mv_q4_K_f32").unwrap();
-        let span = raw(0x5a, &detail);
-        // SAFETY: a valid span with static names and a live detail.
-        unsafe { deliver_native_span_for_test(&raw const span) };
-        // The detail was copied; the native buffer may go away.
-        drop(detail);
+        let collector = TraceCollector::new().unwrap();
+        let record = raw_record(0x5a, "kernel_mul_mv_q4_K_f32");
+        assert!(collector.record_span(&record).unwrap());
 
-        let drained = drained_with_id(0x5a);
+        let drained = collector
+            .drain_spans(64)
+            .unwrap()
+            .spans
+            .into_iter()
+            .map(span_from_record)
+            .collect::<Vec<_>>();
         assert_eq!(drained.len(), 1);
         let span = &drained[0];
+        assert_eq!(span.id, 0x5a | NATIVE_SPAN_ID_BIT);
         assert_eq!(span.name, "llama.graph_build");
         assert_eq!(span.parent, 41);
         assert_eq!(span.detail.as_deref(), Some("kernel_mul_mv_q4_K_f32"));
@@ -166,19 +118,14 @@ mod tests {
     }
 
     #[test]
-    fn malformed_spans_are_ignored() {
-        let _serial = RING_TESTS.lock().unwrap_or_else(PoisonError::into_inner);
-        let mut span = raw(0x6b, c"x");
-        span.abi_version += 1;
-        // SAFETY: a valid span with static strings.
-        unsafe { deliver_native_span_for_test(&raw const span) };
-        let mut span = raw(0x6b, c"x");
-        span.id &= !NATIVE_SPAN_ID_BIT;
-        // SAFETY: as above.
-        unsafe { deliver_native_span_for_test(&raw const span) };
-        // SAFETY: null is accepted.
-        unsafe { deliver_native_span_for_test(std::ptr::null()) };
-        assert!(drained_with_id(0x6b).is_empty());
+    fn empty_detail_and_value_name_map_to_none_and_negative_times_clamp() {
+        let mut record = raw_record(0x6b, "");
+        record.value_name.clear();
+        record.start_unix_ns = -5;
+        let span = span_from_record(record);
+        assert_eq!(span.detail, None);
+        assert_eq!(span.value, None);
+        assert_eq!(span.start_unix_nanos, 0);
     }
 
     #[test]

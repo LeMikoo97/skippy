@@ -87,8 +87,9 @@ pub(super) struct BatchTuning {
     /// How many prompts one batch prefills. Unset, the policy chooses: all
     /// share under arrival order, and prompt order takes one at a time.
     pub(super) prefill_prompts: PrefillPrompts,
-    /// How long a batch that holds a prompt waits for more requests.
-    pub(super) prefill_wait: PrefillWait,
+    /// How long a batch that holds a prompt waits for more requests. Unset,
+    /// `Wave` while no request is generating tokens and `Active` while any is.
+    pub(super) prefill_wait: Option<PrefillWait>,
     /// Whether prompt chunks and generated tokens share a batch.
     pub(super) mixing: BatchMixing,
     /// The sessions a batch waits for.
@@ -113,10 +114,20 @@ impl BatchTuning {
                 prefill_window_per_token: PREFILL_COALESCE_PER_TOKEN,
                 prefill_window_max: PREFILL_COALESCE_WINDOW_MAX,
                 prefill_prompts: match config.policy.unwrap_or_default() {
-                    BatchPolicyKind::ArrivalOrder => PrefillPrompts::All,
+                    BatchPolicyKind::ArrivalOrder
+                    | BatchPolicyKind::ShortestFirst
+                    | BatchPolicyKind::CoFinish => PrefillPrompts::All,
                     BatchPolicyKind::PromptOrder => PrefillPrompts::ONE,
                 },
-                prefill_wait: PrefillWait::Wave,
+                // The step planner groups prompts itself, so it waits for no wave;
+                // arrival_order and prompt_order leave it unset (wave while idle,
+                // active while decodes run).
+                prefill_wait: match config.policy.unwrap_or_default() {
+                    BatchPolicyKind::ShortestFirst | BatchPolicyKind::CoFinish => {
+                        Some(PrefillWait::Active)
+                    }
+                    BatchPolicyKind::ArrivalOrder | BatchPolicyKind::PromptOrder => None,
+                },
                 mixing: BatchMixing::Mixed,
                 wait_sessions: WaitSessions::Runtime,
             },
@@ -134,10 +145,20 @@ impl BatchTuning {
                 Duration::from_millis(u64::from(ms))
             }),
             prefill_prompts: config.prefill_prompts.unwrap_or(base.prefill_prompts),
-            prefill_wait: config.prefill_wait.unwrap_or(base.prefill_wait),
+            prefill_wait: config.prefill_wait.or(base.prefill_wait),
             mixing: config.mixing.unwrap_or(base.mixing),
             wait_sessions: config.wait_sessions.unwrap_or(base.wait_sessions),
         }
+    }
+
+    /// The wait mode for a batch holding a prompt: configured explicitly, or
+    /// `Active` while decodes are running and `Wave` while idle.
+    pub(super) fn effective_prefill_wait(&self, decodes_active: bool) -> PrefillWait {
+        self.prefill_wait.unwrap_or(if decodes_active {
+            PrefillWait::Active
+        } else {
+            PrefillWait::Wave
+        })
     }
 
     /// The wait for a batch that holds a prefill of `tokens`: a small fraction
@@ -179,6 +200,8 @@ pub(super) struct BatchView<'a> {
     /// Sessions a batch waits for, queued or not, as
     /// [`BatchTuning::wait_sessions`] counts them.
     pub(super) active_sessions: usize,
+    /// Sessions currently generating tokens.
+    pub(super) generating_sessions: usize,
     pub(super) limits: BatchLimits,
 }
 
@@ -186,6 +209,7 @@ impl<'a> BatchView<'a> {
     pub(super) fn of(
         queue: &'a VecDeque<DirectIteration>,
         active_sessions: usize,
+        generating_sessions: usize,
         limits: BatchLimits,
     ) -> Self {
         Self {
@@ -198,8 +222,17 @@ impl<'a> BatchView<'a> {
                 })
                 .collect(),
             active_sessions,
+            generating_sessions,
             limits,
         }
+    }
+
+    pub(super) fn decodes_active(&self) -> bool {
+        self.generating_sessions > 0
+            || self
+                .queued
+                .iter()
+                .any(|request| request.work == IterationWork::Generation)
     }
 }
 
@@ -221,11 +254,11 @@ pub(super) trait BatchPolicy: Send {
     fn select(&self, view: &BatchView<'_>) -> Selection;
 }
 
-/// The policy a stage gets when it configures nothing, on an unnamed backend.
+/// The policy legacy batch-selection tests run against when they configure nothing.
 #[cfg(test)]
 pub(in crate::frontend::iteration_scheduler) fn default_policy() -> Box<dyn BatchPolicy> {
     batch_policy(
-        BatchPolicyKind::default(),
+        BatchPolicyKind::ArrivalOrder,
         BatchTuning::resolve(BatchPlatform::Other, &BatchConfig::default(), None),
     )
 }
@@ -234,6 +267,49 @@ pub(super) fn batch_policy(kind: BatchPolicyKind, tuning: BatchTuning) -> Box<dy
     match kind {
         BatchPolicyKind::ArrivalOrder => Box::new(ArrivalOrder { tuning }),
         BatchPolicyKind::PromptOrder => Box::new(PromptOrder { tuning }),
+        BatchPolicyKind::ShortestFirst => Box::new(StepPlannedPolicy {
+            kind: BatchPolicyKind::ShortestFirst,
+            tuning,
+        }),
+        BatchPolicyKind::CoFinish => Box::new(StepPlannedPolicy {
+            kind: BatchPolicyKind::CoFinish,
+            tuning,
+        }),
+    }
+}
+
+/// Gather/fallback wrapper for policies driven by [`super::step_planner::StepPlannerState`].
+pub(super) struct StepPlannedPolicy {
+    pub(super) kind: BatchPolicyKind,
+    pub(super) tuning: BatchTuning,
+}
+
+impl BatchPolicy for StepPlannedPolicy {
+    fn kind(&self) -> BatchPolicyKind {
+        self.kind
+    }
+
+    fn tuning(&self) -> BatchTuning {
+        self.tuning
+    }
+
+    fn gather(&self, view: &BatchView<'_>) -> Gather {
+        let tuning = if view.decodes_active() {
+            BatchTuning {
+                prefill_wait: Some(PrefillWait::Active),
+                ..self.tuning
+            }
+        } else {
+            self.tuning
+        };
+        ArrivalOrder { tuning }.gather(view)
+    }
+
+    fn select(&self, view: &BatchView<'_>) -> Selection {
+        ArrivalOrder {
+            tuning: self.tuning,
+        }
+        .select(view)
     }
 }
 
@@ -261,7 +337,8 @@ impl BatchPolicy for ArrivalOrder {
             .map(|request| request.tokens)
             .max();
         let lanes = view.limits.lanes;
-        match (prefill_tokens, self.tuning.prefill_wait) {
+        let wait = self.tuning.effective_prefill_wait(view.decodes_active());
+        match (prefill_tokens, wait) {
             (Some(tokens), PrefillWait::Wave) => Gather {
                 target: lanes,
                 window: self.tuning.prefill_window(tokens),
@@ -298,10 +375,15 @@ impl BatchPolicy for PromptOrder {
     }
 
     fn gather(&self, view: &BatchView<'_>) -> Gather {
-        ArrivalOrder {
-            tuning: self.tuning,
-        }
-        .gather(view)
+        let tuning = if view.decodes_active() {
+            BatchTuning {
+                prefill_wait: Some(PrefillWait::Active),
+                ..self.tuning
+            }
+        } else {
+            self.tuning
+        };
+        ArrivalOrder { tuning }.gather(view)
     }
 
     fn select(&self, view: &BatchView<'_>) -> Selection {
@@ -506,7 +588,7 @@ pub(super) fn take_batch(
         return (Vec::new(), None);
     }
     let (positions, rejection) = {
-        let view = BatchView::of(queue, active_sessions, limits);
+        let view = BatchView::of(queue, active_sessions, 0, limits);
         let selection = policy.select(&view);
         match check_selection(&view, &selection) {
             Ok(()) => (selection.0, None),

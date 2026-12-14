@@ -23,6 +23,7 @@ fn view(
     BatchView {
         queued,
         active_sessions: 0,
+        generating_sessions: 0,
         limits: BatchLimits {
             lanes,
             token_budget,
@@ -78,7 +79,9 @@ fn unset_tuning_is_the_scheduler_default_on_every_platform() {
         assert_eq!(tuning.prefill_window_per_token, Duration::from_micros(15));
         assert_eq!(tuning.prefill_window_max, Duration::from_millis(8));
         assert_eq!(tuning.prefill_prompts, PrefillPrompts::All);
-        assert_eq!(tuning.prefill_wait, PrefillWait::Wave);
+        assert_eq!(tuning.prefill_wait, None);
+        assert_eq!(tuning.effective_prefill_wait(false), PrefillWait::Wave);
+        assert_eq!(tuning.effective_prefill_wait(true), PrefillWait::Active);
         assert_eq!(tuning.mixing, BatchMixing::Mixed);
     }
     let prompt_order = BatchConfig {
@@ -107,7 +110,7 @@ fn configured_tuning_replaces_the_platform_values() {
     assert_eq!(tuning.prefill_window_per_token, Duration::from_micros(40));
     assert_eq!(tuning.prefill_window_max, Duration::from_millis(20));
     assert_eq!(tuning.prefill_prompts, at_most(2));
-    assert_eq!(tuning.prefill_wait, PrefillWait::Active);
+    assert_eq!(tuning.prefill_wait, Some(PrefillWait::Active));
     assert_eq!(tuning.mixing, BatchMixing::Separate);
     assert_eq!(tuning.prefill_window(100), Duration::from_millis(4));
     assert_eq!(tuning.prefill_window(4096), Duration::from_millis(20));
@@ -119,6 +122,15 @@ fn a_prompt_gathers_a_full_wave_and_generation_the_active_sessions() {
     let policy = ArrivalOrder {
         tuning: default_tuning(),
     };
+    let mut cold_prompt = view(vec![queued("b", 512, prompt(0))], 4, 2048);
+    cold_prompt.active_sessions = 1;
+    assert_eq!(
+        policy.gather(&cold_prompt),
+        Gather {
+            target: 4,
+            window: Duration::from_micros(7_680),
+        }
+    );
     let mut with_prompt = view(
         vec![queued("a", 1, DECODE), queued("b", 512, prompt(0))],
         4,
@@ -128,8 +140,18 @@ fn a_prompt_gathers_a_full_wave_and_generation_the_active_sessions() {
     assert_eq!(
         policy.gather(&with_prompt),
         Gather {
-            target: 4,
-            window: Duration::from_micros(7_680),
+            target: 2,
+            window: Duration::from_millis(2),
+        }
+    );
+    let mut prompt_during_decode = view(vec![queued("b", 512, prompt(0))], 4, 2048);
+    prompt_during_decode.active_sessions = 2;
+    prompt_during_decode.generating_sessions = 1;
+    assert_eq!(
+        policy.gather(&prompt_during_decode),
+        Gather {
+            target: 2,
+            window: Duration::from_millis(2),
         }
     );
     let mut generating = view(vec![queued("a", 1, DECODE)], 4, 2048);
@@ -142,16 +164,29 @@ fn a_prompt_gathers_a_full_wave_and_generation_the_active_sessions() {
         }
     );
     assert_eq!(policy.gather(&view(Vec::new(), 4, 2048)).target, 0);
-    let active = ArrivalOrder {
+    let wave = ArrivalOrder {
         tuning: BatchTuning {
-            prefill_wait: PrefillWait::Active,
+            prefill_wait: Some(PrefillWait::Wave),
             ..default_tuning()
         },
     };
     assert_eq!(
-        active.gather(&with_prompt),
+        wave.gather(&with_prompt),
         Gather {
-            target: 2,
+            target: 4,
+            window: Duration::from_micros(7_680),
+        }
+    );
+    let active = ArrivalOrder {
+        tuning: BatchTuning {
+            prefill_wait: Some(PrefillWait::Active),
+            ..default_tuning()
+        },
+    };
+    assert_eq!(
+        active.gather(&cold_prompt),
+        Gather {
+            target: 1,
             window: Duration::from_millis(2),
         }
     );
@@ -338,4 +373,106 @@ fn separate_batches_take_the_kind_at_the_head() {
     );
     tokens_first.limits.mixing = BatchMixing::Separate;
     assert_eq!(arrival.select(&tokens_first), Selection(vec![0, 2]));
+}
+#[test]
+fn step_planned_gather_uses_active_window_when_decodes_are_queued() {
+    let policy = StepPlannedPolicy {
+        kind: BatchPolicyKind::ShortestFirst,
+        tuning: BatchTuning::resolve(
+            BatchPlatform::Other,
+            &BatchConfig {
+                policy: Some(BatchPolicyKind::ShortestFirst),
+                prefill_wait: Some(PrefillWait::Wave),
+                ..BatchConfig::default()
+            },
+            None,
+        ),
+    };
+    let mut cold_wave = view(vec![queued("a", 512, prompt(0))], 16, 2048);
+    cold_wave.active_sessions = 1;
+    assert_eq!(
+        policy.gather(&cold_wave),
+        Gather {
+            target: 16,
+            window: Duration::from_micros(7_680),
+        }
+    );
+
+    let mut held_prompt_with_decode = view(
+        vec![queued("d0", 1, DECODE), queued("p1", 512, prompt(0))],
+        16,
+        2048,
+    );
+    held_prompt_with_decode.active_sessions = 2;
+    assert_eq!(
+        policy.gather(&held_prompt_with_decode),
+        Gather {
+            target: 2,
+            window: Duration::from_millis(2),
+        }
+    );
+
+    let mut held_prompt_between_decode_enqueues =
+        view(vec![queued("p1", 512, prompt(0))], 16, 2048);
+    held_prompt_between_decode_enqueues.active_sessions = 2;
+    held_prompt_between_decode_enqueues.generating_sessions = 1;
+    assert_eq!(
+        policy.gather(&held_prompt_between_decode_enqueues),
+        Gather {
+            target: 2,
+            window: Duration::from_millis(2),
+        }
+    );
+}
+
+#[test]
+fn step_planned_policies_wait_only_for_active_sessions_unless_a_wave_is_configured() {
+    let wave = Gather {
+        target: 16,
+        window: Duration::from_micros(7_680),
+    };
+    let active = Gather {
+        target: 1,
+        window: Duration::from_millis(2),
+    };
+    let cases = [
+        (
+            BatchPolicyKind::ShortestFirst,
+            None,
+            PrefillWait::Active,
+            active,
+        ),
+        (
+            BatchPolicyKind::ShortestFirst,
+            Some(PrefillWait::Wave),
+            PrefillWait::Wave,
+            wave,
+        ),
+        (BatchPolicyKind::CoFinish, None, PrefillWait::Active, active),
+        (
+            BatchPolicyKind::CoFinish,
+            Some(PrefillWait::Wave),
+            PrefillWait::Wave,
+            wave,
+        ),
+        (BatchPolicyKind::ArrivalOrder, None, PrefillWait::Wave, wave),
+    ];
+    cases
+        .into_iter()
+        .for_each(|(kind, prefill_wait, resolved, gather)| {
+            let config = BatchConfig {
+                policy: Some(kind),
+                prefill_wait,
+                ..BatchConfig::default()
+            };
+            let tuning = BatchTuning::resolve(BatchPlatform::Other, &config, None);
+            assert_eq!(tuning.effective_prefill_wait(false), resolved, "{kind:?}");
+            let mut idle = view(vec![queued("a", 512, prompt(0))], 16, 2048);
+            idle.active_sessions = 1;
+            assert_eq!(
+                batch_policy(kind, tuning).gather(&idle),
+                gather,
+                "{kind:?} with {prefill_wait:?}"
+            );
+        });
 }

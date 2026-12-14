@@ -50,7 +50,7 @@ mod tests {
         };
 
         assert!(
-            error.contains("unknown selected backend device: definitely-not-a-device"),
+            error.contains("selected backend device is unavailable: definitely-not-a-device"),
             "unexpected error: {error}"
         );
     }
@@ -848,7 +848,8 @@ mod tests {
             ignore_eos: true,
             ..SamplingConfig::default()
         };
-        assert_eq!(sampling.as_raw().unwrap().flags & 0b11, 0b11);
+        let policy = sampling.to_sampling_policy().unwrap();
+        assert!(policy.enabled && policy.ignore_eos);
     }
 
     #[test]
@@ -892,4 +893,226 @@ fn model_open_events_forwarded_before_open_returns() {
 #[test]
 fn model_open_events_feature_missing_falls_back() {
     runtime_events::tests::assert_model_open_events_feature_missing_falls_back();
+}
+
+fn write_tiny_mellum_mtp_gguf(path: &std::path::Path) -> anyhow::Result<()> {
+    fn push_str(out: &mut Vec<u8>, s: &str) {
+        out.extend_from_slice(&(s.len() as u64).to_le_bytes());
+        out.extend_from_slice(s.as_bytes());
+    }
+    fn push_kv_str(out: &mut Vec<u8>, key: &str, val: &str) {
+        push_str(out, key);
+        out.extend_from_slice(&8u32.to_le_bytes());
+        push_str(out, val);
+    }
+    fn push_kv_u32(out: &mut Vec<u8>, key: &str, val: u32) {
+        push_str(out, key);
+        out.extend_from_slice(&4u32.to_le_bytes());
+        out.extend_from_slice(&val.to_le_bytes());
+    }
+    fn push_kv_f32(out: &mut Vec<u8>, key: &str, val: f32) {
+        push_str(out, key);
+        out.extend_from_slice(&6u32.to_le_bytes());
+        out.extend_from_slice(&val.to_le_bytes());
+    }
+
+    let tokens = [
+        "<unk>", "<s>", "</s>", "a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k", "l", "m",
+    ];
+    let token_types: [i32; 16] = [2, 3, 3, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1];
+    let scores = [0.0f32; 16];
+    let tensors: Vec<(String, Vec<u64>)> = {
+        let mut t = vec![
+            ("token_embd.weight".to_string(), vec![8, 16]),
+            ("output_norm.weight".to_string(), vec![8]),
+            ("output.weight".to_string(), vec![8, 16]),
+        ];
+        for idx in [0, 1] {
+            let p = format!("blk.{idx}.");
+            t.push((format!("{p}attn_norm.weight"), vec![8]));
+            t.push((format!("{p}attn_q.weight"), vec![8, 8]));
+            t.push((format!("{p}attn_k.weight"), vec![8, 8]));
+            t.push((format!("{p}attn_v.weight"), vec![8, 8]));
+            t.push((format!("{p}attn_output.weight"), vec![8, 8]));
+            t.push((format!("{p}attn_q_norm.weight"), vec![8]));
+            t.push((format!("{p}attn_k_norm.weight"), vec![8]));
+            t.push((format!("{p}ffn_norm.weight"), vec![8]));
+            t.push((format!("{p}ffn_gate_inp.weight"), vec![8, 2]));
+            t.push((format!("{p}ffn_gate_exps.weight"), vec![8, 16, 2]));
+            t.push((format!("{p}ffn_down_exps.weight"), vec![16, 8, 2]));
+            t.push((format!("{p}ffn_up_exps.weight"), vec![8, 16, 2]));
+        }
+        t.push(("blk.1.nextn.eh_proj.weight".to_string(), vec![16, 8]));
+        t.push(("blk.1.nextn.enorm.weight".to_string(), vec![8]));
+        t.push(("blk.1.nextn.hnorm.weight".to_string(), vec![8]));
+        t.push(("blk.1.nextn.shared_head_norm.weight".to_string(), vec![8]));
+        t
+    };
+
+    let mut out = Vec::new();
+    out.extend_from_slice(b"GGUF");
+    out.extend_from_slice(&3u32.to_le_bytes());
+    out.extend_from_slice(&(tensors.len() as u64).to_le_bytes());
+    out.extend_from_slice(&20u64.to_le_bytes());
+
+    push_kv_str(&mut out, "general.architecture", "mellum");
+    push_kv_u32(&mut out, "mellum.vocab_size", tokens.len() as u32);
+    push_kv_u32(&mut out, "mellum.context_length", 128);
+    push_kv_u32(&mut out, "mellum.embedding_length", 8);
+    push_kv_u32(&mut out, "mellum.feed_forward_length", 16);
+    push_kv_u32(&mut out, "mellum.expert_feed_forward_length", 16);
+    push_kv_u32(&mut out, "mellum.expert_count", 2);
+    push_kv_u32(&mut out, "mellum.expert_used_count", 1);
+    push_kv_u32(&mut out, "mellum.block_count", 2);
+    push_kv_u32(&mut out, "mellum.nextn_predict_layers", 1);
+    push_kv_u32(&mut out, "mellum.attention.head_count", 1);
+    push_kv_u32(&mut out, "mellum.attention.head_count_kv", 1);
+    push_kv_f32(&mut out, "mellum.attention.layer_norm_rms_epsilon", 1e-5);
+    push_kv_str(&mut out, "tokenizer.ggml.model", "llama");
+    push_str(&mut out, "tokenizer.ggml.tokens");
+    out.extend_from_slice(&9u32.to_le_bytes());
+    out.extend_from_slice(&8u32.to_le_bytes());
+    out.extend_from_slice(&(tokens.len() as u64).to_le_bytes());
+    for tok in tokens {
+        push_str(&mut out, tok);
+    }
+    push_str(&mut out, "tokenizer.ggml.token_type");
+    out.extend_from_slice(&9u32.to_le_bytes());
+    out.extend_from_slice(&5u32.to_le_bytes());
+    out.extend_from_slice(&(token_types.len() as u64).to_le_bytes());
+    for ty in token_types {
+        out.extend_from_slice(&ty.to_le_bytes());
+    }
+    push_str(&mut out, "tokenizer.ggml.scores");
+    out.extend_from_slice(&9u32.to_le_bytes());
+    out.extend_from_slice(&6u32.to_le_bytes());
+    out.extend_from_slice(&(scores.len() as u64).to_le_bytes());
+    for score in scores {
+        out.extend_from_slice(&score.to_le_bytes());
+    }
+    push_kv_u32(&mut out, "tokenizer.ggml.bos_token_id", 1);
+    push_kv_u32(&mut out, "tokenizer.ggml.eos_token_id", 2);
+    push_kv_u32(&mut out, "tokenizer.ggml.unknown_token_id", 0);
+
+    let mut data_offset = 0u64;
+    let mut tensor_bytes = 0usize;
+    for (name, dims) in &tensors {
+        push_str(&mut out, name);
+        out.extend_from_slice(&(dims.len() as u32).to_le_bytes());
+        for &d in dims {
+            out.extend_from_slice(&d.to_le_bytes());
+        }
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&data_offset.to_le_bytes());
+        let ne: u64 = dims.iter().product();
+        let nbytes = (ne * 4).next_multiple_of(32);
+        data_offset += nbytes;
+        tensor_bytes += nbytes as usize;
+    }
+    let aligned_header = out.len().next_multiple_of(32);
+    out.resize(aligned_header + tensor_bytes, 0);
+    for chunk in out[aligned_header..].as_chunks_mut::<4>().0 {
+        chunk.copy_from_slice(&0.01f32.to_le_bytes());
+    }
+    std::fs::write(path, out)?;
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn native_mtp_warmup_reset_and_iteration_prefill_sync_sidecar_cleanly() -> anyhow::Result<()> {
+    crate::test_support::require_native_runtime();
+    let _native_log_guard = crate::logging::native_log_test_guard();
+    let dir = tempfile::tempdir()?;
+    let model_path = dir.path().join("mellum-mtp.gguf");
+    write_tiny_mellum_mtp_gguf(&model_path)?;
+
+    let config = RuntimeConfig {
+        stage_index: 0,
+        layer_start: 0,
+        layer_end: 1,
+        ctx_size: 128,
+        lane_count: 2,
+        n_batch: Some(32),
+        n_ubatch: Some(32),
+        mtp_source: MtpSource::Integrated,
+        selected_backend_device: Some("CPU".into()),
+        ..RuntimeConfig::default()
+    };
+
+    let model = StageModel::open(&model_path, &config)?;
+
+    let mut session0 = model.create_session()?;
+    // Simulate startup warmup: decode + reset, then another decode + reset on the same lane.
+    let _ = session0.decode_step(3)?;
+    session0.reset()?;
+    let _ = session0.decode_step(3)?;
+    session0.reset()?;
+
+    // Prefill via iteration_batch_sampled (used by deferred_suffix_prefill / prefill_suffix)
+    // must keep companion MTP sidecar state in sync so the following decode step proposes.
+    let prefill_tokens = [3, 4, 5, 6, 7, 8, 9, 10];
+    let prefill_req = IterationBatchRequest {
+        session: &mut session0,
+        token_ids: &prefill_tokens,
+        positions: &[],
+        sampling: None,
+        input: None,
+        sample_last: true,
+        phase: IterationBatchPhase::Prefill,
+    };
+    let _ = StageSession::iteration_batch_sampled(&mut [prefill_req])?;
+    let (pred0, draft0) = session0.decode_step_sampled_mtp(11, None, 2)?;
+    anyhow::ensure!(pred0 >= 0, "expected valid prediction after iteration prefill");
+    anyhow::ensure!(
+        draft0.is_some(),
+        "expected MTP proposal after synced iteration_batch_sampled prefill"
+    );
+
+    // Mixed concurrent batch with second lane at non-zero row offset must sync both lanes.
+    session0.reset()?;
+    let mut session1 = model.create_session()?;
+    let _ = session1.decode_step(3)?;
+    let req0_tokens = [3, 4, 5, 6];
+    let req1_tokens = [7];
+    let req0 = IterationBatchRequest {
+        session: &mut session0,
+        token_ids: &req0_tokens,
+        positions: &[],
+        sampling: None,
+        input: None,
+        sample_last: true,
+        phase: IterationBatchPhase::Prefill,
+    };
+    let req1 = IterationBatchRequest {
+        session: &mut session1,
+        token_ids: &req1_tokens,
+        positions: &[],
+        sampling: None,
+        input: None,
+        sample_last: true,
+        phase: IterationBatchPhase::Decode,
+    };
+    let _ = StageSession::iteration_batch_sampled(&mut [req0, req1])?;
+    let (_, draft_mixed0) = session0.decode_step_sampled_mtp(8, None, 2)?;
+    let (_, draft_mixed1) = session1.decode_step_sampled_mtp(9, None, 2)?;
+    anyhow::ensure!(draft_mixed0.is_some());
+    anyhow::ensure!(draft_mixed1.is_some());
+
+    // Position reset simulates prefix/state replacement (target populated at N, sidecar cleared).
+    session0.reset()?;
+    session0.prefill_chunk(&[3, 4, 5, 6])?;
+    session0.set_position(4)?;
+    let (_, draft_prime) = session0.decode_step_sampled_mtp(7, None, 2)?;
+    anyhow::ensure!(
+        draft_prime.is_none(),
+        "first step after replaced prefix should prime hidden state without drafting"
+    );
+    let (_, draft_reprimed) = session0.decode_step_sampled_mtp(8, None, 2)?;
+    anyhow::ensure!(
+        draft_reprimed.is_some(),
+        "second step after replaced prefix should re-prime sidecar and draft"
+    );
+
+    Ok(())
 }

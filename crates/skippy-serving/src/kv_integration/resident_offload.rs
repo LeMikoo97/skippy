@@ -94,7 +94,7 @@ impl KvStageIntegration {
         runtime: &mut RuntimeState,
         session: &str,
         victim: &skippy_cache::RadixEvictionCandidate<RadixResidentEntry>,
-    ) -> Result<()> {
+    ) -> Result<skippy_runtime::ResidentDropOutcome> {
         runtime.drop_resident_prefix_sequence(session, victim.value.seq_id)
     }
 

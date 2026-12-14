@@ -26,22 +26,21 @@ mod tests {
 
     #[test]
     fn runtime_config_raw_defaults_host_expert_layers_to_empty_range() -> anyhow::Result<()> {
-        let raw = RuntimeConfig::default().as_raw()?.raw;
-        assert_eq!(raw.host_expert_layer_start, 0);
-        assert_eq!(raw.host_expert_layer_end, 0);
+        let cfg = RuntimeConfig::default().to_staged_open_config()?;
+        assert_eq!(cfg.host_expert_start, 0);
+        assert_eq!(cfg.host_expert_end, 0);
         Ok(())
     }
 
     #[test]
     fn runtime_config_raw_carries_host_expert_layer_range() -> anyhow::Result<()> {
-        let raw = RuntimeConfig {
+        let cfg = RuntimeConfig {
             host_expert_layers: HostExpertLayers::new(25, 48),
             ..RuntimeConfig::default()
         }
-        .as_raw()?
-        .raw;
-        assert_eq!(raw.host_expert_layer_start, 25);
-        assert_eq!(raw.host_expert_layer_end, 48);
+        .to_staged_open_config()?;
+        assert_eq!(cfg.host_expert_start, 25);
+        assert_eq!(cfg.host_expert_end, 48);
         Ok(())
     }
 
@@ -58,14 +57,13 @@ mod tests {
     #[test]
     fn host_expert_layers_enforces_native_span_limit() -> anyhow::Result<()> {
         let layers = HostExpertLayers::new(17, 4113).expect("4096-block range");
-        let raw = RuntimeConfig {
+        let cfg = RuntimeConfig {
             host_expert_layers: Some(layers),
             ..RuntimeConfig::default()
         }
-        .as_raw()?
-        .raw;
-        assert_eq!(raw.host_expert_layer_start, 17);
-        assert_eq!(raw.host_expert_layer_end, 4113);
+        .to_staged_open_config()?;
+        assert_eq!(cfg.host_expert_start, 17);
+        assert_eq!(cfg.host_expert_end, 4113);
         assert_eq!(HostExpertLayers::new(17, 4114), None);
         for layers in [
             HostExpertLayers {
@@ -80,7 +78,7 @@ mod tests {
                 ..RuntimeConfig::default()
             };
             assert!(config.validate().is_err());
-            assert!(config.as_raw().is_err());
+            assert!(config.to_staged_open_config().is_err());
         }
         Ok(())
     }

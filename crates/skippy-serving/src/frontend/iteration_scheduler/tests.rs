@@ -17,6 +17,7 @@ pub(super) fn direct_iteration(session_id: &str, token_count: usize) -> DirectIt
         sample_last: true,
         selected_tokens: None,
         work: IterationWork::unchunked(IterationBatchPhase::Prefill),
+        step_meta: StepRequestMeta::default(),
         deadline: None,
         cancellation: None,
         before_execute: None,
@@ -112,6 +113,7 @@ fn expired_direct_iteration_behind_blocked_worker_never_reaches_native_runtime()
             max_direct_batch_size: 1,
             direct_group_batch_size: 1,
             batch_policy: crate::frontend::iteration_scheduler::batch_policy::default_policy(),
+            step_planner: None,
             max_direct_iteration_tokens: MAX_NATIVE_ITERATION_TOKENS,
             max_commands_per_turn: 8,
             iteration_interval: Duration::ZERO,
@@ -172,6 +174,7 @@ fn direct_iteration_rechecks_deadline_after_worker_reply() {
         shared: Arc::new(IterationSchedulerShared {
             commands,
             max_direct_iteration_tokens: MAX_NATIVE_ITERATION_TOKENS,
+            uses_step_planner: false,
             direct_sessions: Arc::default(),
             owner_count: AtomicUsize::new(1),
             worker: Mutex::new(None),
@@ -290,6 +293,7 @@ fn server_scheduler_worker_batches_and_completes_default_generations() {
         max_direct_batch_size: 2,
         direct_group_batch_size: 2,
         batch_policy: crate::frontend::iteration_scheduler::batch_policy::default_policy(),
+        step_planner: None,
         max_direct_iteration_tokens: MAX_NATIVE_ITERATION_TOKENS,
         max_commands_per_turn: 8,
         iteration_interval: Duration::ZERO,
@@ -403,6 +407,7 @@ fn token_control_is_applied_without_blocking_the_scheduler_iteration() {
         max_direct_batch_size: 1,
         direct_group_batch_size: 1,
         batch_policy: crate::frontend::iteration_scheduler::batch_policy::default_policy(),
+        step_planner: None,
         max_direct_iteration_tokens: MAX_NATIVE_ITERATION_TOKENS,
         max_commands_per_turn: 8,
         iteration_interval: Duration::ZERO,
@@ -456,6 +461,7 @@ fn tokens_queued_after_a_stop_are_not_delivered() {
         shared: Arc::new(IterationSchedulerShared {
             commands,
             max_direct_iteration_tokens: MAX_NATIVE_ITERATION_TOKENS,
+            uses_step_planner: false,
             direct_sessions: Arc::default(),
             owner_count: AtomicUsize::new(1),
             worker: Mutex::new(None),
@@ -519,6 +525,7 @@ fn resumed_request_cancellation_leaves_runtime_for_caller_cleanup() {
         max_direct_batch_size: 1,
         direct_group_batch_size: 1,
         batch_policy: crate::frontend::iteration_scheduler::batch_policy::default_policy(),
+        step_planner: None,
         max_direct_iteration_tokens: MAX_NATIVE_ITERATION_TOKENS,
         max_commands_per_turn: 8,
         iteration_interval: Duration::ZERO,
@@ -579,6 +586,7 @@ fn feature_runtime_operations_execute_on_the_scheduler_worker() {
             max_direct_batch_size: 3,
             direct_group_batch_size: 3,
             batch_policy: crate::frontend::iteration_scheduler::batch_policy::default_policy(),
+            step_planner: None,
             max_direct_iteration_tokens: MAX_NATIVE_ITERATION_TOKENS,
             max_commands_per_turn: 8,
             iteration_interval: Duration::ZERO,
@@ -597,6 +605,7 @@ fn feature_runtime_operations_execute_on_the_scheduler_worker() {
         shared: Arc::new(IterationSchedulerShared {
             commands,
             max_direct_iteration_tokens: MAX_NATIVE_ITERATION_TOKENS,
+            uses_step_planner: false,
             direct_sessions: Arc::default(),
             owner_count: AtomicUsize::new(1),
             worker: Mutex::new(Some(worker)),
@@ -629,6 +638,7 @@ fn detached_runtime_operation_returns_before_work_completes() {
             max_direct_batch_size: 3,
             direct_group_batch_size: 3,
             batch_policy: crate::frontend::iteration_scheduler::batch_policy::default_policy(),
+            step_planner: None,
             max_direct_iteration_tokens: MAX_NATIVE_ITERATION_TOKENS,
             max_commands_per_turn: 8,
             iteration_interval: Duration::ZERO,
@@ -647,6 +657,7 @@ fn detached_runtime_operation_returns_before_work_completes() {
         shared: Arc::new(IterationSchedulerShared {
             commands,
             max_direct_iteration_tokens: MAX_NATIVE_ITERATION_TOKENS,
+            uses_step_planner: false,
             direct_sessions: Arc::default(),
             owner_count: AtomicUsize::new(1),
             worker: Mutex::new(Some(worker)),
@@ -776,6 +787,7 @@ fn full_direct_wave_suppresses_cache_runtime_while_direct_queue_is_temporarily_e
         max_direct_batch_size: 1,
         direct_group_batch_size: 1,
         batch_policy: crate::frontend::iteration_scheduler::batch_policy::default_policy(),
+        step_planner: None,
         max_direct_iteration_tokens: MAX_NATIVE_ITERATION_TOKENS,
         max_commands_per_turn: 8,
         iteration_interval: Duration::ZERO,
@@ -827,6 +839,7 @@ fn resident_kv_does_not_engage_direct_wave_gate() {
         max_direct_batch_size: 1,
         direct_group_batch_size: 1,
         batch_policy: crate::frontend::iteration_scheduler::batch_policy::default_policy(),
+        step_planner: None,
         max_direct_iteration_tokens: MAX_NATIVE_ITERATION_TOKENS,
         max_commands_per_turn: 8,
         iteration_interval: Duration::ZERO,
@@ -892,6 +905,7 @@ fn scheduler_with_full_queue() -> (IterationScheduler, std_mpsc::Receiver<Schedu
         shared: Arc::new(IterationSchedulerShared {
             commands,
             max_direct_iteration_tokens: MAX_NATIVE_ITERATION_TOKENS,
+            uses_step_planner: false,
             direct_sessions: Arc::default(),
             owner_count: AtomicUsize::new(1),
             worker: Mutex::new(None),
@@ -1018,6 +1032,7 @@ fn worker_panic_is_contained_and_fails_active_requests() {
             max_direct_batch_size: 1,
             direct_group_batch_size: 1,
             batch_policy: crate::frontend::iteration_scheduler::batch_policy::default_policy(),
+            step_planner: None,
             max_direct_iteration_tokens: MAX_NATIVE_ITERATION_TOKENS,
             max_commands_per_turn: 8,
             iteration_interval: Duration::ZERO,
@@ -1142,6 +1157,7 @@ fn detached_capture_unit_releases_on_completion_rejection_and_shutdown_drop() {
             max_direct_batch_size: 1,
             direct_group_batch_size: 1,
             batch_policy: crate::frontend::iteration_scheduler::batch_policy::default_policy(),
+            step_planner: None,
             max_direct_iteration_tokens: MAX_NATIVE_ITERATION_TOKENS,
             max_commands_per_turn: 8,
             iteration_interval: Duration::ZERO,
@@ -1239,6 +1255,7 @@ fn scheduler_worker_keeps_serving_after_an_operation_panics() {
             max_direct_batch_size: 1,
             direct_group_batch_size: 1,
             batch_policy: crate::frontend::iteration_scheduler::batch_policy::default_policy(),
+            step_planner: None,
             max_direct_iteration_tokens: MAX_NATIVE_ITERATION_TOKENS,
             max_commands_per_turn: 8,
             iteration_interval: Duration::ZERO,
@@ -1304,6 +1321,7 @@ fn direct_iterations_in_a_panicking_batch_get_an_error() {
             max_direct_batch_size: 1,
             direct_group_batch_size: 1,
             batch_policy: crate::frontend::iteration_scheduler::batch_policy::default_policy(),
+            step_planner: None,
             max_direct_iteration_tokens: MAX_NATIVE_ITERATION_TOKENS,
             max_commands_per_turn: 8,
             iteration_interval: Duration::ZERO,
@@ -1341,4 +1359,105 @@ fn direct_iterations_in_a_panicking_batch_get_an_error() {
 
     commands.send(SchedulerCommand::Shutdown).unwrap();
     worker.join().unwrap();
+}
+
+#[test]
+fn execute_decode_stream_preserves_stop_completion_when_cancelled_during_drain() {
+    let (commands, receiver) = std_mpsc::sync_channel(4);
+    let scheduler = IterationScheduler {
+        shared: Arc::new(IterationSchedulerShared {
+            commands,
+            max_direct_iteration_tokens: 8,
+            uses_step_planner: false,
+            direct_sessions: Arc::default(),
+            owner_count: AtomicUsize::new(1),
+            worker: Mutex::new(None),
+        }),
+    };
+    let cancellation = skippy_inference_api::CancellationToken::new();
+    let (stopped_tx, stopped_rx) = std_mpsc::channel();
+    let driver = thread::spawn(move || {
+        let SchedulerCommand::ExecuteIteration(req) = receiver.recv().unwrap() else {
+            panic!("expected ExecuteIteration");
+        };
+        let outcome = |predicted| SchedulerIterationOutcome {
+            predicted,
+            consumed_tokens: 1,
+            log_probabilities: Vec::new(),
+            output: ActivationFrame {
+                desc: skippy_runtime::ActivationDesc {
+                    version: 0,
+                    producer_stage_index: 0,
+                    layer_start: 0,
+                    layer_end: 0,
+                    token_count: 1,
+                    sequence_count: 1,
+                    part_count: 0,
+                    payload_bytes: 0,
+                    frontier_identity: Default::default(),
+                    parts: Default::default(),
+                },
+                payload: Vec::new(),
+            },
+            batch_size: 1,
+            batch_wait_ms: 0.0,
+            runtime_lock_wait_ms: 0.0,
+            runtime_lock_hold_ms: 0.0,
+            session_alignment: None,
+        };
+        let next_1 = req
+            .reply
+            .send_and_advance(
+                req.session_id,
+                req.sampling,
+                req.step_meta,
+                req.deadline,
+                req.cancellation,
+                outcome(11),
+                false,
+            )
+            .expect("first step should advance");
+        let next_2 = next_1
+            .reply
+            .send_and_advance(
+                next_1.session_id,
+                next_1.sampling,
+                next_1.step_meta,
+                next_1.deadline,
+                next_1.cancellation,
+                outcome(12),
+                false,
+            )
+            .expect("in-flight second step should advance");
+        stopped_rx.recv().unwrap();
+        let mut queue = VecDeque::from([next_2]);
+        direct_execution::drop_inactive(&mut queue);
+        assert!(queue.is_empty());
+    });
+
+    let mut delivered = Vec::new();
+    let undelivered = scheduler
+        .execute_decode_stream(
+            DirectDecodeStreamRequest {
+                session_id: "stop-then-cancel",
+                initial_token: 10,
+                max_steps: 4,
+                sampling: None,
+                ignore_eos: false,
+                step_meta: StepRequestMeta::default(),
+                cancellation: Some(&cancellation),
+                before_execute: None,
+            },
+            |outcome| {
+                delivered.push(outcome.predicted);
+                cancellation.cancel();
+                stopped_tx.send(()).unwrap();
+                Ok(TokenControl::Stop)
+            },
+        )
+        .expect("cancellation after Stop during drain must not turn completion into an error");
+
+    assert_eq!(delivered, vec![11]);
+    assert_eq!(undelivered, vec![12]);
+    driver.join().unwrap();
 }

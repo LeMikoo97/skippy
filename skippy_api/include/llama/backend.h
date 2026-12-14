@@ -153,19 +153,19 @@ public:
         return workload_.output_dimensions;
     }
     // Returned span borrows the context until the next decode or encode.
-    [[nodiscard]] std::expected<detail::NativeEmbeddingView, WorkloadFailure>
+    [[nodiscard]] std::expected<skippy::detail::NativeEmbeddingView, WorkloadFailure>
     embed(std::span<const Token> tokens);
 
     // Batched workloads: every input is one sequence of the same decode, and
     // the returned rows are contiguous (row s starts at s * dimensions).
-    [[nodiscard]] std::expected<detail::NativeEmbeddingView, WorkloadFailure>
+    [[nodiscard]] std::expected<skippy::detail::NativeEmbeddingView, WorkloadFailure>
     embed_many(std::span<const std::span<const Token>> inputs);
     [[nodiscard]] std::expected<std::span<const float>, WorkloadFailure>
     score_many(std::span<const std::span<const Token>> inputs);
 
     // RerankSession
     [[nodiscard]] RerankPromptFormat rerank_prompt_format() const noexcept {
-        return rerank_prompt_ != nullptr ? rerank_prompt_->view() : RerankPromptFormat{};
+        return rerank_prompt_;
     }
     // Returned span borrows session scratch until the next tokenize().
     [[nodiscard]] std::expected<std::span<const Token>, WorkloadFailure>
@@ -195,7 +195,7 @@ private:
     LlamaModel& model_;
     const llama_vocab& vocab_;
     WorkloadInfo workload_;
-    const RerankPromptSource* rerank_prompt_;
+    RerankPromptFormat rerank_prompt_;
     std::optional<Token> decoder_start_;
     std::uint32_t batch_limit_;
     EmbeddingBatchPtr batch_;

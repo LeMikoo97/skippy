@@ -929,7 +929,7 @@ impl StageOpenAiBackend {
     /// This is not a fallback serving scheduler: native MTP, linear proposals,
     /// hooks, and cache operations submit their target work to that worker.
     #[allow(clippy::too_many_arguments)]
-    fn run_scheduler_feature_loop(
+    pub(super) fn run_scheduler_feature_loop(
         &self,
         request: &mut LocalGeneration<'_>,
         session_id: &str,
@@ -940,10 +940,6 @@ impl StageOpenAiBackend {
         emit_token: &mut impl FnMut(i32) -> InferenceResult<TokenControl>,
     ) -> InferenceResult<Duration> {
         let decode_timer = PhaseTimer::start();
-        // Counted while it hands in one token a step; native MTP decodes
-        // through runtime operations instead.
-        let _generating =
-            (!request.native_mtp_enabled).then(|| self.iteration_scheduler.generating());
         let decoding = self.enter_openai_summary(&decode_timer);
         let mut state = self.prepare_decode_state(
             request,
@@ -999,6 +995,10 @@ impl StageOpenAiBackend {
             }
             return Ok(model_generation_elapsed);
         }
+        // Counted while it hands in one token a step; native MTP decodes
+        // through runtime operations instead.
+        let _generating =
+            (!request.native_mtp_enabled).then(|| self.iteration_scheduler.generating());
         // A recurrent request needs one serial decode before proposals can
         // advance the native session beyond the prompt boundary. The serial
         // attempt is the gate: a short prompt may be below the policy's
@@ -1057,6 +1057,22 @@ impl StageOpenAiBackend {
                     DFlashSpanProgress::Stop => break,
                     DFlashSpanProgress::NotUsed => {}
                 }
+            }
+            let stream_direct_decode = first_post_decode_checkpoint_attempted
+                && !request.native_mtp_enabled
+                && state.dflash.is_none()
+                && state.linear_proposal_max_tokens == 0
+                && !state.generation_hooks_active
+                && !self.commits_local_receipt(request);
+            if stream_direct_decode {
+                self.decode_token_stream(
+                    request,
+                    session_id,
+                    &mut state,
+                    receipt_cancelled,
+                    emit_token,
+                )?;
+                break;
             }
             let control = self.decode_one_token(request, session_id, &mut state, emit_token)?;
             if !first_post_decode_checkpoint_attempted && state.generated_token_ids.len() == 1 {

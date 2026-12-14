@@ -39,6 +39,7 @@ include/            public headers, one per capability
   family.h          typed model families
   llama/            the only headers allowed to include llama/skippy headers
 src/                implementations; src/llama/ owns everything native
+  platform/         the platform seam: one implementation file per OS, chosen by CMake
 tests/              GoogleTest, **no llama dependency allowed**
 benchmarks/         A/B harness, case manifest, comparison script
 tools/              probes (planner, stage pipeline, stage chain)
@@ -140,6 +141,16 @@ have your context, and this file is the only thing that survives it.
   `utils`/`helpers`/`common` buckets.
 - Do not add a method that is a dozen lines of straight-line logic with three
   early returns — name the phases instead (clang-tidy enforces complexity).
+- **The OS is selected by the build, never by an `#ifdef` in a shared
+  source.** `src/` and `include/` carry no `#ifdef __APPLE__`, `_WIN32` or
+  `__linux__` (`rg -n '#if.*(__APPLE__|_WIN32|__linux__)' skippy_api/src
+  skippy_api/include` is empty): a platform difference is a seam —
+  `src/platform/logit_tile.h` declares the operation with typed parameters
+  (`TileShift`, `TileBuffers`; two adjacent `float`s or spans trip
+  `bugprone-easily-swappable-parameters`), one file per platform implements
+  it, and `CMakeLists.txt` selects exactly one. Compile definitions such as
+  `NOMINMAX` are `target_compile_definitions`, never a `#define` in a source.
+  What is still deferred to Linux and Windows, and why, is `cards/PLATFORM.md`.
 
 ### Performance
 
@@ -238,7 +249,43 @@ have your context, and this file is the only thing that survives it.
 - Rust consumers link one static facade/llama/ggml closure. Build-script rpaths
   do not propagate to external executables; keep static linkage and its system
   dependencies complete. Never co-link this closure with the production dynamic
-  llama runtime before a separately reviewed cutover.
+  llama runtime outside the reviewed seam: the two `skippy-sys` Cargo features
+  behind the root workspace's `skippy-runtime -> skippy` dependency (design,
+  evidence and the open items: `cards/R1b-redesign-dynamic-native-runtime.md`).
+  - `shared-stage-closure` compiles `skippy_core` + `skippy_llama` against the
+    prepared llama.cpp headers (`-DSKIPPY_PREBUILT_LLAMA=ON`, no
+    `add_subdirectory`) and links only those two archives plus Accelerate. The
+    llama.cpp/ggml archives come from the one closure `skippy-ffi` links
+    (`crates/skippy-ffi/build/native_link.rs`), so a process hosting both
+    crates registers each ggml backend once. rustc hands the linker
+    `skippy_sys`'s rlib before `skippy_ffi`'s because `crates/skippy-runtime/src/lib.rs`
+    resolves `skippy_ffi` before `skippy`; keep that order, since a single-pass
+    linker (GNU ld) needs the dependent first.
+  - `dynamic-loader` links no llama.cpp at all (`R1b` Option 1).
+    `skippy-api-rs/skippy-sys/cpp/dynamic_stubs.cpp` defines every
+    `(ggml_|gguf_|llama_|mtmd_|whisper_)` entry point `libskippy_llama.a` and
+    `libskippy_laya.a` leave undefined (zero `skippy_*` symbols remain) as an
+    `extern "C"` stub behind an `std::atomic` function pointer, and
+    `skippy_runtime::load_native_runtime_librar*` binds them right after
+    skippy-ffi loads a bundle (`skippy_ffi::lookup_loaded_symbol`), verifying
+    exact header ABI parity via `SKIPPY_EXPECTED_ABI_FINGERPRINT`
+    (`llama_skippy_abi_fingerprint()`) and failing the load when the bundle
+    lacks a mandatory symbol or mismatches. An unbound stub names itself on
+    stderr and aborts; it never calls through null. A build without a prepared
+    llama.cpp checkout (`git archive`, `scripts/embedding-consumer.py`) compiles
+    the bridge with `SKIPPY_SYS_CORE_ONLY` (core only, every workload a typed
+    failure) instead of failing. When Cargo unifies both features,
+    `dynamic-loader` wins.
+    **Permanent dynamic-stub verification contract:** `uv run
+    scripts/check-dynamic-stubs.py` (invoked by `just skippy-api-verify` with
+    `--build-dir` and `--require-archives`) verifies (1) zero duplicate entries
+    in `skippy-api-rs/skippy-sys/cpp/dynamic_stubs.cpp`, (2) every stubbed symbol
+    exists in the pinned `.deps/llama.cpp` / `.deps/whisper.cpp` headers so no
+    stale entry survives a native bump, and (3) `nm -u` across
+    `libskippy_llama.a` and `libskippy_laya.a` has 100% coverage of undefined
+    `(ggml_|gguf_|llama_|mtmd_|whisper_)` references. Adding a `skippy_llama` or
+    `skippy_laya` call to a new native entry point requires adding its `X(...)`
+    row to `dynamic_stubs.cpp`; `just skippy-api-verify` fails loudly otherwise.
 
 ## Never modify llama.cpp from here
 

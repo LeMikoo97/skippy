@@ -5,6 +5,22 @@
 #![allow(unpredictable_function_pointer_comparisons)]
 pub enum llama_sampler {}
 
+pub const LLAMA_RUNTIME_EVENT_V1_ABI_VERSION: u32 = 1;
+pub const LLAMA_SKIPPY_ABI_VERSION_MAJOR: u32 = 0;
+pub const LLAMA_SKIPPY_ABI_VERSION_MINOR: u32 = 2;
+pub const LLAMA_SKIPPY_ABI_VERSION_PATCH: u32 = 0;
+pub const LLAMA_TRISTATE_AUTO: i32 = -1;
+pub const LLAMA_TRISTATE_FALSE: u32 = 0;
+pub const LLAMA_TRISTATE_TRUE: u32 = 1;
+pub const LLAMA_STAGE_GRAPH_CONFIG_V1_ABI_VERSION: u32 = 1;
+pub const LLAMA_GLM_DSA_POLICY_PROFILE_NONE: u32 = 0;
+pub const LLAMA_GLM_DSA_POLICY_PROFILE_V1: u32 = 1;
+pub const LLAMA_ACTIVATION_FRAME_VERSION: u32 = 2;
+pub const LLAMA_ACTIVATION_BOUNDARY_DESC_VERSION: u32 = 2;
+pub const LLAMA_ACTIVATION_IDENTITY_BYTES: u32 = 32;
+pub const LLAMA_ACTIVATION_MAX_DIMS: u32 = 4;
+pub const LLAMA_ACTIVATION_MAX_PARTS: u32 = 16;
+pub const LLAMA_CACHEGEN_RECORD_V1_ABI_VERSION: u32 = 1;
 #[repr(u32)]
 #[derive(Debug, Copy, Clone, Hash, PartialEq, Eq)]
 pub enum ggml_type {
@@ -560,6 +576,12 @@ unsafe extern "C" {
     pub fn llama_n_ubatch(ctx: *const llama_context) -> u32;
 }
 unsafe extern "C" {
+    pub fn llama_n_seq_max(ctx: *const llama_context) -> u32;
+}
+unsafe extern "C" {
+    pub fn llama_n_rs_seq(ctx: *const llama_context) -> u32;
+}
+unsafe extern "C" {
     pub fn llama_get_model(ctx: *const llama_context) -> *const llama_model;
 }
 unsafe extern "C" {
@@ -575,7 +597,16 @@ unsafe extern "C" {
     pub fn llama_model_n_embd(model: *const llama_model) -> i32;
 }
 unsafe extern "C" {
+    pub fn llama_model_n_embd_inp(model: *const llama_model) -> i32;
+}
+unsafe extern "C" {
+    pub fn llama_model_n_embd_out(model: *const llama_model) -> i32;
+}
+unsafe extern "C" {
     pub fn llama_model_n_layer(model: *const llama_model) -> i32;
+}
+unsafe extern "C" {
+    pub fn llama_model_n_layer_nextn(model: *const llama_model) -> i32;
 }
 unsafe extern "C" {
     pub fn llama_vocab_n_tokens(vocab: *const llama_vocab) -> i32;
@@ -605,6 +636,15 @@ unsafe extern "C" {
     ) -> u32;
 }
 unsafe extern "C" {
+    pub fn llama_model_dflash_selector_top_k(model: *const llama_model) -> i32;
+}
+unsafe extern "C" {
+    pub fn llama_model_target_layer_ids(model: *const llama_model) -> *const i32;
+}
+unsafe extern "C" {
+    pub fn llama_model_target_layer_ids_n(model: *const llama_model) -> u32;
+}
+unsafe extern "C" {
     pub fn llama_adapter_lora_init(
         model: *mut llama_model,
         path_lora: *const ::std::os::raw::c_char,
@@ -620,6 +660,9 @@ unsafe extern "C" {
         n_adapters: usize,
         scales: *mut f32,
     ) -> i32;
+}
+unsafe extern "C" {
+    pub fn llama_memory_clear(mem: llama_memory_t, data: bool);
 }
 unsafe extern "C" {
     pub fn llama_memory_seq_rm(
@@ -639,16 +682,150 @@ unsafe extern "C" {
     pub fn llama_set_causal_attn(ctx: *mut llama_context, causal_attn: bool);
 }
 unsafe extern "C" {
+    pub fn llama_synchronize(ctx: *mut llama_context);
+}
+unsafe extern "C" {
     pub fn llama_get_logits_ith(ctx: *mut llama_context, i: i32) -> *mut f32;
 }
 unsafe extern "C" {
     pub fn llama_get_embeddings_ith(ctx: *mut llama_context, i: i32) -> *mut f32;
 }
 unsafe extern "C" {
+    pub fn llama_set_embeddings_nextn(ctx: *mut llama_context, value: bool, masked: bool);
+}
+unsafe extern "C" {
+    pub fn llama_get_embeddings_nextn(ctx: *mut llama_context) -> *mut f32;
+}
+unsafe extern "C" {
+    pub fn llama_get_embeddings_nextn_ith(ctx: *mut llama_context, i: i32) -> *mut f32;
+}
+unsafe extern "C" {
+    pub fn llama_set_embeddings_layer_inp(ctx: *mut llama_context, lid: u32, value: bool);
+}
+unsafe extern "C" {
+    pub fn llama_layer_inp_published(ctx: *mut llama_context, lid: u32) -> bool;
+}
+unsafe extern "C" {
+    pub fn llama_get_embeddings_layer_inp(ctx: *mut llama_context, lid: u32) -> *mut f32;
+}
+unsafe extern "C" {
     pub fn llama_vocab_mask(vocab: *const llama_vocab) -> llama_token;
 }
 unsafe extern "C" {
     pub fn llama_log_set(log_callback: ggml_log_callback, user_data: *mut ::std::os::raw::c_void);
+}
+pub type llama_runtime_event_category = u32;
+pub const LLAMA_RUNTIME_EVENT_CATEGORY_MODEL_OPEN: _bindgen_ty_1 = 1;
+pub const LLAMA_RUNTIME_EVENT_CATEGORY_BACKEND: _bindgen_ty_1 = 2;
+pub const LLAMA_RUNTIME_EVENT_CATEGORY_SESSION: _bindgen_ty_1 = 3;
+pub const LLAMA_RUNTIME_EVENT_CATEGORY_KV: _bindgen_ty_1 = 4;
+pub const LLAMA_RUNTIME_EVENT_CATEGORY_WARNING: _bindgen_ty_1 = 5;
+pub const LLAMA_RUNTIME_EVENT_CATEGORY_DEVICE: _bindgen_ty_1 = 6;
+pub const LLAMA_RUNTIME_EVENT_CATEGORY_DIAGNOSTIC: _bindgen_ty_1 = 7;
+pub const LLAMA_RUNTIME_EVENT_CATEGORY_UNLOAD: _bindgen_ty_1 = 8;
+pub type _bindgen_ty_1 = ::std::os::raw::c_uint;
+pub type llama_runtime_event_kind = u32;
+pub const LLAMA_RUNTIME_EVENT_KIND_MODEL_OPEN_STARTED: _bindgen_ty_2 = 1;
+pub const LLAMA_RUNTIME_EVENT_KIND_MODEL_OPEN_PROGRESS: _bindgen_ty_2 = 2;
+pub const LLAMA_RUNTIME_EVENT_KIND_BACKEND_DEVICE_SELECTED: _bindgen_ty_2 = 3;
+pub const LLAMA_RUNTIME_EVENT_KIND_MODEL_OPEN_FINISHED: _bindgen_ty_2 = 4;
+pub const LLAMA_RUNTIME_EVENT_KIND_MODEL_OPEN_FAILED_HANDLED: _bindgen_ty_2 = 5;
+pub const LLAMA_RUNTIME_EVENT_KIND_MODEL_LOAD_PHASE_CHANGED: _bindgen_ty_2 = 100;
+pub const LLAMA_RUNTIME_EVENT_KIND_MODEL_LOAD_MEMORY_ALLOCATED: _bindgen_ty_2 = 101;
+pub const LLAMA_RUNTIME_EVENT_KIND_MODEL_LOAD_TENSORS_OFFLOADED: _bindgen_ty_2 = 102;
+pub const LLAMA_RUNTIME_EVENT_KIND_MODEL_LOAD_TOKENIZER_READY: _bindgen_ty_2 = 103;
+pub const LLAMA_RUNTIME_EVENT_KIND_MODEL_LOAD_AUX_COMPONENT_READY: _bindgen_ty_2 = 104;
+pub const LLAMA_RUNTIME_EVENT_KIND_KV_INITIALIZED: _bindgen_ty_2 = 200;
+pub const LLAMA_RUNTIME_EVENT_KIND_KV_PRESSURE_CROSSED: _bindgen_ty_2 = 201;
+pub const LLAMA_RUNTIME_EVENT_KIND_KV_PRESSURE_CLEARED: _bindgen_ty_2 = 202;
+pub const LLAMA_RUNTIME_EVENT_KIND_KV_CONTEXT_APPROACHING_CAPACITY: _bindgen_ty_2 = 203;
+pub const LLAMA_RUNTIME_EVENT_KIND_KV_CONTEXT_CAPACITY_EXHAUSTED: _bindgen_ty_2 = 204;
+pub const LLAMA_RUNTIME_EVENT_KIND_DEVICE_BACKEND_INITIALIZED: _bindgen_ty_2 = 300;
+pub const LLAMA_RUNTIME_EVENT_KIND_DEVICE_READY: _bindgen_ty_2 = 301;
+pub const LLAMA_RUNTIME_EVENT_KIND_DEVICE_DEGRADED: _bindgen_ty_2 = 302;
+pub const LLAMA_RUNTIME_EVENT_KIND_DEVICE_UNAVAILABLE: _bindgen_ty_2 = 303;
+pub const LLAMA_RUNTIME_EVENT_KIND_DEVICE_RECOVERED: _bindgen_ty_2 = 304;
+pub const LLAMA_RUNTIME_EVENT_KIND_DEVICE_LOST: _bindgen_ty_2 = 305;
+pub const LLAMA_RUNTIME_EVENT_KIND_DEVICE_RESOURCE_ALLOCATED: _bindgen_ty_2 = 306;
+pub const LLAMA_RUNTIME_EVENT_KIND_DEVICE_OUT_OF_MEMORY: _bindgen_ty_2 = 307;
+pub const LLAMA_RUNTIME_EVENT_KIND_DEVICE_FALLBACK_ACTIVATED: _bindgen_ty_2 = 308;
+pub const LLAMA_RUNTIME_EVENT_KIND_DIAGNOSTIC_WARNING_RAISED: _bindgen_ty_2 = 400;
+pub const LLAMA_RUNTIME_EVENT_KIND_DIAGNOSTIC_WARNING_CLEARED: _bindgen_ty_2 = 401;
+pub const LLAMA_RUNTIME_EVENT_KIND_DIAGNOSTIC_RECOVERABLE_FAILURE: _bindgen_ty_2 = 402;
+pub const LLAMA_RUNTIME_EVENT_KIND_DIAGNOSTIC_FATAL_FAILURE: _bindgen_ty_2 = 403;
+pub const LLAMA_RUNTIME_EVENT_KIND_DIAGNOSTIC_INVARIANT_VIOLATION: _bindgen_ty_2 = 404;
+pub const LLAMA_RUNTIME_EVENT_KIND_UNLOAD_STARTED: _bindgen_ty_2 = 500;
+pub const LLAMA_RUNTIME_EVENT_KIND_UNLOAD_COMPLETED: _bindgen_ty_2 = 501;
+pub const LLAMA_RUNTIME_EVENT_KIND_UNLOAD_FAILED: _bindgen_ty_2 = 502;
+pub const LLAMA_RUNTIME_EVENT_KIND_UNLOAD_FORCED: _bindgen_ty_2 = 503;
+pub const LLAMA_RUNTIME_EVENT_KIND_UNLOAD_SESSION_DRAINING: _bindgen_ty_2 = 504;
+pub type _bindgen_ty_2 = ::std::os::raw::c_uint;
+pub type llama_runtime_event_emitter_kind = u32;
+pub const LLAMA_RUNTIME_EVENT_EMITTER_UNKNOWN: _bindgen_ty_3 = 0;
+pub const LLAMA_RUNTIME_EVENT_EMITTER_OPEN_THREAD: _bindgen_ty_3 = 1;
+pub const LLAMA_RUNTIME_EVENT_EMITTER_WORKER_THREAD: _bindgen_ty_3 = 2;
+pub type _bindgen_ty_3 = ::std::os::raw::c_uint;
+pub type llama_runtime_event_progress_unit = u32;
+pub const LLAMA_RUNTIME_EVENT_PROGRESS_UNIT_NONE: _bindgen_ty_4 = 0;
+pub const LLAMA_RUNTIME_EVENT_PROGRESS_UNIT_BYTES: _bindgen_ty_4 = 1;
+pub const LLAMA_RUNTIME_EVENT_PROGRESS_UNIT_ITEMS: _bindgen_ty_4 = 2;
+pub const LLAMA_RUNTIME_EVENT_PROGRESS_UNIT_TENSORS: _bindgen_ty_4 = 3;
+pub const LLAMA_RUNTIME_EVENT_PROGRESS_UNIT_STEPS: _bindgen_ty_4 = 4;
+pub type _bindgen_ty_4 = ::std::os::raw::c_uint;
+pub type llama_runtime_event_failure_code = u32;
+pub const LLAMA_RUNTIME_EVENT_FAILURE_NONE: _bindgen_ty_5 = 0;
+pub const LLAMA_RUNTIME_EVENT_FAILURE_INVALID_ARGUMENT: _bindgen_ty_5 = 1;
+pub const LLAMA_RUNTIME_EVENT_FAILURE_IO_ERROR: _bindgen_ty_5 = 2;
+pub const LLAMA_RUNTIME_EVENT_FAILURE_MODEL_ERROR: _bindgen_ty_5 = 3;
+pub const LLAMA_RUNTIME_EVENT_FAILURE_RUNTIME_ERROR: _bindgen_ty_5 = 4;
+pub const LLAMA_RUNTIME_EVENT_FAILURE_BACKEND_ERROR: _bindgen_ty_5 = 5;
+pub const LLAMA_RUNTIME_EVENT_FAILURE_CANCELLED: _bindgen_ty_5 = 6;
+pub const LLAMA_RUNTIME_EVENT_FAILURE_INTERNAL_ERROR: _bindgen_ty_5 = 7;
+pub type _bindgen_ty_5 = ::std::os::raw::c_uint;
+#[repr(C)]
+#[derive(Debug, Copy, Clone, PartialEq)]
+pub struct llama_runtime_event_v1 {
+    pub abi_version: u32,
+    pub struct_size: u32,
+    pub category: llama_runtime_event_category,
+    pub kind: llama_runtime_event_kind,
+    pub emitter: llama_runtime_event_emitter_kind,
+    pub reserved0: u32,
+    pub sequence: u64,
+    pub timestamp_mono_ns: u64,
+    pub model_id: u64,
+    pub stage_id: u64,
+    pub session_id: u64,
+    pub progress_current: u64,
+    pub progress_total: u64,
+    pub progress_unit: llama_runtime_event_progress_unit,
+    pub failure_code: llama_runtime_event_failure_code,
+    pub status: i32,
+    pub reserved1: u32,
+    pub detail_ptr: *const ::std::os::raw::c_char,
+    pub detail_len: u64,
+    pub numeric_summary_0: u64,
+    pub numeric_summary_1: u64,
+    pub numeric_summary_2: u64,
+    pub numeric_summary_3: u64,
+}
+pub type llama_runtime_event_cb = ::std::option::Option<
+    unsafe extern "C" fn(
+        user_data: *mut ::std::os::raw::c_void,
+        event: *const llama_runtime_event_v1,
+    ),
+>;
+unsafe extern "C" {
+    pub fn llama_set_runtime_event_callback(
+        cb: llama_runtime_event_cb,
+        user_data: *mut ::std::os::raw::c_void,
+    );
+}
+unsafe extern "C" {
+    pub fn llama_clear_runtime_event_callback();
+}
+unsafe extern "C" {
+    pub fn llama_emit_runtime_event_v1(event: *const llama_runtime_event_v1);
 }
 #[repr(C)]
 #[derive(Debug, Copy, Clone, PartialEq)]
@@ -665,6 +842,198 @@ pub struct llama_perf_context_data {
 }
 unsafe extern "C" {
     pub fn llama_perf_context(ctx: *const llama_context) -> llama_perf_context_data;
+}
+#[repr(C)]
+#[derive(Debug, Copy, Clone, PartialEq)]
+pub struct llama_skippy_abi_version {
+    pub major: u32,
+    pub minor: u32,
+    pub patch: u32,
+}
+#[repr(C)]
+#[derive(Debug, Copy, Clone, PartialEq)]
+pub struct llama_stage_graph_config {
+    pub abi_version: u32,
+    pub struct_size: u32,
+    pub stage_index: i32,
+    pub layer_start: i32,
+    pub layer_end: i32,
+    pub n_rs_resident: u32,
+    pub execution_contract: *const ::std::os::raw::c_char,
+    pub resident_tensor_names: *const *const ::std::os::raw::c_char,
+    pub resident_tensor_name_count: usize,
+    pub activation_import_identities: *const *const ::std::os::raw::c_char,
+    pub activation_import_bindings: *const *const ::std::os::raw::c_char,
+    pub activation_import_count: usize,
+    pub activation_export_identities: *const *const ::std::os::raw::c_char,
+    pub activation_export_bindings: *const *const ::std::os::raw::c_char,
+    pub activation_export_count: usize,
+    pub glm_dsa_policy_profile: i32,
+    pub glm_dsa_policy_flags: u32,
+    pub glm_dsa_short_prefill_max_tokens: i32,
+    pub glm_dsa_direct_sparse_decode_max_top_k: i32,
+    pub glm_dsa_dense_sparse_mask_max_bytes: u64,
+    pub glm_dsa_compact_flash_min_kv: i32,
+    pub kv_row_attention: i32,
+    pub host_expert_layer_start: i32,
+    pub host_expert_layer_end: i32,
+    pub reserved: i32,
+}
+#[repr(C)]
+#[derive(Debug, Copy, Clone, PartialEq)]
+pub struct llama_activation_part_desc {
+    pub identity: [u8; 32usize],
+    pub ggml_type: u32,
+    pub rank: u32,
+    pub token_axis: i32,
+    pub flags: u32,
+    pub dimensions: [i64; 4usize],
+    pub byte_strides: [u64; 4usize],
+    pub payload_offset: u64,
+    pub payload_bytes: u64,
+}
+#[repr(C)]
+#[derive(Debug, Copy, Clone, PartialEq)]
+pub struct llama_activation_boundary_desc {
+    pub version: u32,
+    pub part_count: u32,
+    pub frontier_identity: [u8; 32usize],
+    pub parts: [llama_activation_part_desc; 16usize],
+}
+#[repr(C)]
+#[derive(Debug, Copy, Clone, PartialEq)]
+pub struct llama_activation_frame_desc {
+    pub version: u32,
+    pub producer_stage_index: i32,
+    pub layer_start: i32,
+    pub layer_end: i32,
+    pub token_count: u32,
+    pub sequence_count: u32,
+    pub part_count: u32,
+    pub reserved: u32,
+    pub payload_bytes: u64,
+    pub frontier_identity: [u8; 32usize],
+    pub parts: [llama_activation_part_desc; 16usize],
+}
+#[repr(u32)]
+#[doc = " @brief Status code returned by fallible llama state C API calls."]
+#[derive(Debug, Copy, Clone, Hash, PartialEq, Eq)]
+pub enum llama_state_status {
+    Ok = 0,
+    InvalidArgument = 1,
+    Unsupported = 2,
+    BufferTooSmall = 3,
+    RuntimeError = 4,
+}
+#[repr(u32)]
+#[doc = " @brief Layout and position flags carried by a KV page descriptor."]
+#[derive(Debug, Copy, Clone, Hash, PartialEq, Eq)]
+pub enum llama_kv_page_flag {
+    VTransposed = 1,
+    HasKIdx = 2,
+    #[doc = " Secondary position axes equal token_start + row; no position sideband is needed."]
+    CanonicalPositions = 4,
+}
+#[repr(u32)]
+#[doc = " @brief Wire/ABI codec for exported KV pages."]
+#[derive(Debug, Copy, Clone, Hash, PartialEq, Eq)]
+pub enum llama_kv_page_codec {
+    SingleV1 = 1,
+    IswaCompositeV1 = 2,
+}
+#[repr(u32)]
+#[doc = " @brief Role of an independently ranged cache in a composite KV page."]
+#[derive(Debug, Copy, Clone, Hash, PartialEq, Eq)]
+pub enum llama_kv_page_component_role {
+    Base = 1,
+    Swa = 2,
+}
+#[repr(u32)]
+#[doc = " @brief Encoding kind of one validated CacheGen record."]
+#[derive(Debug, Copy, Clone, Hash, PartialEq, Eq)]
+pub enum llama_cachegen_record_kind {
+    F16 = 0,
+    Exact = 1,
+    F16Transposed = 2,
+    F32 = 3,
+    F32Transposed = 4,
+    Q8_0 = 5,
+    Q4_0 = 6,
+}
+#[doc = " @brief Describes one validated CacheGen record and its logical page destination."]
+#[repr(C)]
+#[derive(Debug, Copy, Clone, PartialEq)]
+pub struct llama_cachegen_record_v1 {
+    pub abi_version: u32,
+    pub kind: u32,
+    pub element_bytes: u32,
+    pub reserved0: u32,
+    pub output_offset: u64,
+    pub decoded_bytes: u64,
+    pub token_count: u64,
+    pub token_start: u64,
+    pub total_tokens: u64,
+    pub payload: *const ::std::os::raw::c_void,
+    pub payload_bytes: usize,
+}
+#[doc = " @brief Describes one independently ranged cache in a composite KV page."]
+#[repr(C)]
+#[derive(Debug, Copy, Clone, PartialEq)]
+pub struct llama_kv_page_component_desc {
+    pub version: u32,
+    pub role: u32,
+    pub token_start: u64,
+    pub token_count: u64,
+    pub layer_count: u32,
+    pub k_type: u32,
+    pub v_type: u32,
+    pub k_row_bytes: u32,
+    pub v_row_bytes: u32,
+    pub v_element_bytes: u32,
+    pub k_idx_row_bytes: u32,
+    pub payload_offset: u64,
+    pub payload_bytes: u64,
+    pub flags: u64,
+}
+#[doc = " @brief Describes the layout and ownership of an exported KV page payload."]
+#[repr(C)]
+#[derive(Debug, Copy, Clone, PartialEq)]
+pub struct llama_kv_page_desc {
+    pub version: u32,
+    pub layer_start: i32,
+    pub layer_end: i32,
+    pub token_start: u64,
+    pub token_count: u64,
+    pub layer_count: u32,
+    pub k_type: u32,
+    pub v_type: u32,
+    pub k_row_bytes: u32,
+    pub v_row_bytes: u32,
+    pub v_element_bytes: u32,
+    pub k_idx_row_bytes: u32,
+    pub payload_bytes: u64,
+    pub flags: u64,
+    pub codec: u32,
+    pub component_count: u32,
+    pub components: [llama_kv_page_component_desc; 2usize],
+}
+#[doc = " @brief Tri-state KV memory configuration applied after context creation."]
+#[repr(C)]
+#[derive(Debug, Copy, Clone, PartialEq)]
+pub struct llama_kv_memory_config {
+    #[doc = " 0 = force eager clear; -1 (auto) or 1 = lazy clear where supported."]
+    pub kv_lazy_clear: i32,
+    #[doc = " 0 = keep pages; -1 (auto) or 1 = release unused pages where supported."]
+    pub kv_release_pages: i32,
+    #[doc = " 0 = ordinary attention; -1 (auto) or 1 = per-owner row lists where supported."]
+    pub kv_row_attention: i32,
+}
+#[doc = " @brief A borrowed range of raw KV page bytes."]
+#[repr(C)]
+#[derive(Debug, Copy, Clone, PartialEq)]
+pub struct llama_kv_page_chunk {
+    pub data: *const ::std::os::raw::c_void,
+    pub bytes: usize,
 }
 #[repr(C)]
 #[derive(Debug, Copy, Clone, PartialEq)]

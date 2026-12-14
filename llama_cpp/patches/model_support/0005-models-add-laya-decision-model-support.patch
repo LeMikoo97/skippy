@@ -1,0 +1,82 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Daniel Winter <danielwinterw@gmail.com>
+Date: Sun, 27 Sep 2026 21:12:21 +1000
+Subject: [PATCH] models: add Laya decision model arch and quant mapping
+
+Register LLM_ARCH_LAYA in llama-arch and map it onto
+llama_model_modern_bert for GGUF quantization (llama-quantize).
+The standalone Laya ggml inference/tokenizer runtime lives out-of-tree in
+skippy_api (skippy_laya / laya_c.h).
+---
+ src/llama-arch.cpp  | 2 ++
+ src/llama-arch.h    | 1 +
+ src/llama-model.cpp | 7 +++++++
+ 3 files changed, 10 insertions(+)
+
+diff --git a/src/llama-arch.cpp b/src/llama-arch.cpp
+index 232dd9e4a..792c36d52 100644
+--- a/src/llama-arch.cpp
++++ b/src/llama-arch.cpp
+@@ -22,6 +22,7 @@ static const std::map<llm_arch, const char *> LLM_ARCH_NAMES = {
+     { LLM_ARCH_REFACT,           "refact"           },
+     { LLM_ARCH_BERT,             "bert"             },
+     { LLM_ARCH_MODERN_BERT,      "modern-bert"      },
++    { LLM_ARCH_LAYA,             "laya"             },
+     { LLM_ARCH_NOMIC_BERT,       "nomic-bert"       },
+     { LLM_ARCH_NOMIC_BERT_MOE,   "nomic-bert-moe"   },
+     { LLM_ARCH_NEO_BERT,         "neo-bert"         },
+@@ -1705,6 +1706,7 @@ bool llama_arch_supports_save(llm_arch arch) {
+         case LLM_ARCH_CLEF: // the head tensors are not saved
+         case LLM_ARCH_INKLING2_LOOP: // the loop tensors are not saved and the cache slots are expanded at load
+         case LLM_ARCH_VLLM_DECISION2:
++        case LLM_ARCH_LAYA: // decision head tensors are not in the reused ModernBERT saver
+         case LLM_ARCH_DIFFUSION_GEMMA: // same: a per-layer SWA pattern add_kv_from_model cannot write back
+             return false;
+         default:
+diff --git a/src/llama-arch.h b/src/llama-arch.h
+index dcf8d90d8..a48279fc9 100644
+--- a/src/llama-arch.h
++++ b/src/llama-arch.h
+@@ -26,6 +26,7 @@ enum llm_arch {
+     LLM_ARCH_REFACT,
+     LLM_ARCH_BERT,
+     LLM_ARCH_MODERN_BERT,
++    LLM_ARCH_LAYA,
+     LLM_ARCH_NOMIC_BERT,
+     LLM_ARCH_NOMIC_BERT_MOE,
+     LLM_ARCH_NEO_BERT,
+diff --git a/src/llama-model.cpp b/src/llama-model.cpp
+index d053c5709..018250ae7 100644
+--- a/src/llama-model.cpp
++++ b/src/llama-model.cpp
+@@ -411,6 +411,11 @@ static llama_model * llama_model_mapping(llm_arch arch, const llama_model_params
+             return new llama_model_domyn_edge(params);
+         case LLM_ARCH_INKLING:
+             return new llama_model_inkling(params);
++        case LLM_ARCH_LAYA:
++            // the laya encoder is a ModernBERT (mmBERT) encoder; reuse the
++            // modern-bert model class so that llama-quantize can instantiate
++            // the arch for M2 quantization (full inference graph lands in M3)
++            return new llama_model_modern_bert(params);
+         default:
+             throw std::runtime_error(std::string("unsupported model architecture: '") + llm_arch_name(arch) + "'");
+     }
+@@ -3129,6 +3134,7 @@ llama_memory_i * llama_model::create_memory(
+         case LLM_ARCH_EUROBERT:
+         case LLM_ARCH_WAVTOKENIZER_DEC:
+         case LLM_ARCH_MODERN_BERT:
++        case LLM_ARCH_LAYA:
+         case LLM_ARCH_GEMMA_EMBEDDING:
+         case LLM_ARCH_GEMMA_EMBEDDING2:
+         case LLM_ARCH_DREAM:
+@@ -3999,6 +4005,7 @@ llama_rope_type llama_model_rope_type(const llama_model * model) {
+         case LLM_ARCH_BERT:
+         case LLM_ARCH_JINA_BERT_V3:
+         case LLM_ARCH_MODERN_BERT:
++        case LLM_ARCH_LAYA:
+         case LLM_ARCH_NOMIC_BERT:
+         case LLM_ARCH_NOMIC_BERT_MOE:
+         case LLM_ARCH_EUROBERT:
+-- 
+2.54.0 (Apple Git-157)
+

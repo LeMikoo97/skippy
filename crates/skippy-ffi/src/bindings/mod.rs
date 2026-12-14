@@ -3,8 +3,8 @@
 //! These files are **generated** from the pinned llama.cpp headers by
 //! `bindgen` (see `bindgen/generator.rs` and `build.rs`):
 //!
-//! - [`skippy`]: Skippy's own public native-runtime C ABI
-//!   (`include/skippy.h` from the patched llama.cpp checkout).
+//! - [`skippy`]: Skippy's upstream-prefixed native extension headers
+//!   (`include/llama-stage.h`, `include/llama-state.h`, `common/stage-chat.h`).
 //! - [`llama`]: the upstream llama.cpp surface consumed directly
 //!   (`llama.h`, narrow allowlist).
 //! - [`mtmd`]: the llama.cpp multimodal surface (`mtmd.h` / `mtmd-helper.h`).

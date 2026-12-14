@@ -114,8 +114,18 @@ mod tests {
     use super::*;
 
     fn frame(count: u32) -> ActivationFrame {
-        let mut desc = crate::ActivationDesc::from(crate::types::empty_raw_activation_desc());
-        desc.token_count = count;
+        let desc = crate::ActivationDesc {
+            version: 0,
+            producer_stage_index: -1,
+            layer_start: 0,
+            layer_end: 0,
+            token_count: count,
+            sequence_count: 0,
+            part_count: 0,
+            payload_bytes: 0,
+            frontier_identity: [0; crate::ACTIVATION_IDENTITY_BYTES],
+            parts: [crate::ActivationPartDesc::default(); crate::ACTIVATION_MAX_PARTS],
+        };
         ActivationFrame {
             desc,
             payload: Vec::new(),

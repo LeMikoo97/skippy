@@ -1,9 +1,8 @@
 //! Export cache-owned prefixes only at explicit cold/offload boundaries.
-use crate::error::{ensure_ok, free_error};
-use crate::native_timing::native_call;
-use crate::{KvPageComponentRole, RuntimeKvPage, RuntimeKvPageDesc, Status, session::StageSession};
+use crate::native_timing::timed;
+use crate::{KvPageComponentRole, RuntimeKvPage, RuntimeKvPageDesc, session::StageSession};
 use anyhow::{Result, ensure};
-use std::{ops::Range, ptr};
+use std::ops::Range;
 
 impl StageSession {
     pub fn resident_kv_page_desc(
@@ -25,30 +24,19 @@ impl StageSession {
             .end
             .checked_sub(tokens.start)
             .ok_or_else(|| anyhow::anyhow!("resident KV token range is reversed"))?;
-        let mut desc = skippy_ffi::KvPageDesc::default();
-        let mut bytes = 0;
-        let mut error = ptr::null_mut();
-        // SAFETY: The live session and all output pointers remain valid for the call.
-        let status = unsafe {
-            native_call!(skippy_session_export_resident_kv_page(
-                self.raw,
-                sequence,
-                layers.0,
-                layers.1,
-                tokens.start,
-                count,
-                &mut desc,
-                ptr::null_mut(),
-                0,
-                &mut bytes,
-                &mut error,
-            ))
+        let (ctx, _) = self.borrowed_llama_context()?;
+        let query = skippy::KvPageQuery {
+            layer_start: layers.0,
+            layer_end: layers.1,
+            token_start: tokens.start,
+            token_count: count,
         };
-        check_export_size(status, error)?;
-        ensure!(
-            desc.payload_bytes == bytes as u64,
-            "resident KV export size mismatch"
-        );
+        let model = self.resident_prefix_model()?;
+        let mut cache = model.lock_resident_prefixes()?;
+        let desc = timed(
+            "ResidentPrefixCache::export_resident_kv_page_layout",
+            || unsafe { cache.export_resident_kv_page_layout(ctx.cast(), sequence, query) },
+        )?;
         Ok(desc.into())
     }
 
@@ -86,43 +74,42 @@ impl StageSession {
             .end
             .checked_sub(tokens.start)
             .ok_or_else(|| anyhow::anyhow!("resident KV token range is reversed"))?;
-        let mut desc = skippy_ffi::KvPageDesc::default();
+        let (ctx, _) = self.borrowed_llama_context()?;
+        let query = skippy::KvPageQuery {
+            layer_start: layers.0,
+            layer_end: layers.1,
+            token_start: tokens.start,
+            token_count: count,
+        };
         let mut payload = vec![0; bytes];
-        let mut written = 0;
-        let mut error = ptr::null_mut();
-        // SAFETY: The session is live and the output allocation has the advertised capacity.
-        let status = unsafe {
-            match component {
-                None => native_call!(skippy_session_export_resident_kv_page(
-                    self.raw,
-                    sequence,
-                    layers.0,
-                    layers.1,
-                    tokens.start,
-                    count,
-                    &mut desc,
-                    payload.as_mut_ptr().cast(),
-                    payload.len(),
-                    &mut written,
-                    &mut error,
-                )),
-                Some(role) => native_call!(skippy_session_export_resident_kv_component(
-                    self.raw,
-                    sequence,
-                    role,
-                    layers.0,
-                    layers.1,
-                    tokens.start,
-                    count,
-                    &mut desc,
-                    payload.as_mut_ptr().cast(),
-                    payload.len(),
-                    &mut written,
-                    &mut error,
-                )),
+        let model = self.resident_prefix_model()?;
+        let mut cache = model.lock_resident_prefixes()?;
+        let (desc, written) = match component {
+            None => timed(
+                "ResidentPrefixCache::export_resident_kv_page_into",
+                || unsafe {
+                    cache.export_resident_kv_page_into(ctx.cast(), sequence, query, &mut payload)
+                },
+            )?,
+            Some(role) => {
+                let role_id = match role {
+                    KvPageComponentRole::Base => skippy::KV_PAGE_COMPONENT_BASE,
+                    KvPageComponentRole::Swa => skippy::KV_PAGE_COMPONENT_SWA,
+                };
+                timed(
+                    "ResidentPrefixCache::export_resident_kv_page_component_into",
+                    || unsafe {
+                        cache.export_resident_kv_page_component_into(
+                            ctx.cast(),
+                            sequence,
+                            role_id,
+                            query,
+                            &mut payload,
+                        )
+                    },
+                )?
             }
         };
-        ensure_ok(status, error)?;
         ensure!(
             written <= payload.len(),
             "resident KV export exceeded reserved bytes"
@@ -135,21 +122,14 @@ impl StageSession {
     }
 
     pub fn resident_recurrent_state_bytes(&mut self, sequence: i32) -> Result<usize> {
-        let mut bytes = 0;
-        let mut error = ptr::null_mut();
-        // SAFETY: The live session and byte-count/error outputs are valid.
-        let status = unsafe {
-            native_call!(skippy_session_export_resident_recurrent_state(
-                self.raw,
-                sequence,
-                ptr::null_mut(),
-                0,
-                &mut bytes,
-                &mut error,
-            ))
-        };
-        check_export_size(status, error)?;
-        Ok(bytes)
+        let (ctx, _) = self.borrowed_llama_context()?;
+        let model = self.resident_prefix_model()?;
+        let cache = model.lock_resident_prefixes()?;
+        timed(
+            "ResidentPrefixCache::resident_recurrent_state_size",
+            || unsafe { cache.resident_recurrent_state_size(ctx.cast(), sequence) },
+        )
+        .map_err(anyhow::Error::from)
     }
 
     pub fn copy_resident_recurrent_range(
@@ -158,19 +138,14 @@ impl StageSession {
         offset: usize,
         output: &mut [u8],
     ) -> Result<()> {
-        let mut error = ptr::null_mut();
-        // SAFETY: The session is live and the mutable slice is writable for its entire length.
-        let status = unsafe {
-            native_call!(skippy_session_copy_resident_recurrent_range(
-                self.raw,
-                sequence,
-                offset,
-                output.as_mut_ptr().cast(),
-                output.len(),
-                &mut error,
-            ))
-        };
-        ensure_ok(status, error)
+        let (ctx, _) = self.borrowed_llama_context()?;
+        let model = self.resident_prefix_model()?;
+        let mut cache = model.lock_resident_prefixes()?;
+        timed(
+            "ResidentPrefixCache::copy_resident_recurrent_range",
+            || unsafe { cache.copy_resident_recurrent_range(ctx.cast(), sequence, offset, output) },
+        )
+        .map_err(anyhow::Error::from)
     }
 
     pub fn export_resident_recurrent_state(
@@ -178,35 +153,21 @@ impl StageSession {
         sequence: i32,
         bytes: usize,
     ) -> Result<Vec<u8>> {
+        let (ctx, _) = self.borrowed_llama_context()?;
         let mut payload = vec![0; bytes];
-        let mut written = 0;
-        let mut error = ptr::null_mut();
-        // SAFETY: The session is live and output storage matches the reserved capacity.
-        let status = unsafe {
-            native_call!(skippy_session_export_resident_recurrent_state(
-                self.raw,
-                sequence,
-                payload.as_mut_ptr().cast(),
-                payload.len(),
-                &mut written,
-                &mut error,
-            ))
-        };
-        ensure_ok(status, error)?;
+        let model = self.resident_prefix_model()?;
+        let mut cache = model.lock_resident_prefixes()?;
+        let written = timed(
+            "ResidentPrefixCache::export_resident_recurrent_state_into",
+            || unsafe {
+                cache.export_resident_recurrent_state_into(ctx.cast(), sequence, &mut payload)
+            },
+        )?;
         ensure!(
             written <= payload.len(),
             "resident recurrent export exceeded reserved bytes"
         );
         payload.truncate(written);
         Ok(payload)
-    }
-}
-
-fn check_export_size(status: Status, error: *mut skippy_ffi::Error) -> Result<()> {
-    if status == Status::BufferTooSmall || status == Status::Ok {
-        free_error(error);
-        Ok(())
-    } else {
-        ensure_ok(status, error)
     }
 }

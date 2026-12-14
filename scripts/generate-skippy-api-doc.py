@@ -64,37 +64,52 @@ def comment_brief(comment: str) -> str:
     return re.sub(r"\s+", " ", match.group(1)).strip()
 
 
+HEADER_BRIEFS: dict[str, str] = {
+    "llama-stage.h": "Staged model/context loading, ABI versioning, activation boundaries, stage decode, and external MTP hooks.",
+    "llama-state.h": "Context memory capabilities, KV-page export/import, and sequence state hooks.",
+    "llama-stage-plan.h": "Metadata-only construction and inspection of guarded stage plans.",
+    "llama-receipt.h": "Recording and replay for verifiable inference receipts.",
+    "stage-chat.h": "JSON chat-template application and chat-response parsing C ABI.",
+}
+
+HEADER_PATHS: dict[str, str] = {
+    "llama-stage.h": "include/llama-stage.h",
+    "llama-state.h": "include/llama-state.h",
+    "llama-stage-plan.h": "include/llama-stage-plan.h",
+    "llama-receipt.h": "include/llama-receipt.h",
+    "stage-chat.h": "common/stage-chat.h",
+}
+
+
 def parse_header(path: Path) -> Header:
     text = path.read_text(encoding="utf-8")
     file_comment = re.search(r"/\*\*.*?@file.*?\*/", text, re.DOTALL)
-    if file_comment is None:
-        raise ValueError(f"missing file documentation in {path}")
-    brief = comment_brief(file_comment.group(0))
+    brief = comment_brief(file_comment.group(0)) if file_comment else ""
+    if not brief:
+        brief = HEADER_BRIEFS.get(path.name, "")
     if not brief:
         raise ValueError(f"missing @brief for {path}")
 
     functions: list[Function] = []
     function_pattern = re.compile(
-        r"(?:LLAMA_API|SKIPPY_COMMON_API)\s+.*?;", re.DOTALL
+        r"(?:LLAMA_API|LLAMA_STAGE_CHAT_API)\s+.*?;", re.DOTALL
     )
     for match in function_pattern.finditer(text):
         declaration = normalize_declaration(match.group(0))
-        name_match = re.search(r"\b(skippy_[a-zA-Z0-9_]+)\s*\(", declaration)
+        name_match = re.search(r"\b((?:llama|ggml)_[a-zA-Z0-9_]+)\s*\(", declaration)
         if name_match is None:
             continue
         preceding = text[: match.start()]
         comments = list(re.finditer(r"/\*\*.*?\*/", preceding, re.DOTALL))
         comment = comments[-1] if comments and not preceding[comments[-1].end():].strip() else None
         function_brief = comment_brief(comment.group(0)) if comment else ""
-        if not function_brief:
-            raise ValueError(f"missing @brief for {name_match.group(1)} in {path}")
         functions.append(Function(name_match.group(1), declaration, function_brief))
 
     declarations: list[str] = []
-    for match in re.finditer(r"^(?:struct|enum)\s+(skippy_[a-zA-Z0-9_]+)\s*(?:\{|;)", text, re.MULTILINE):
+    for match in re.finditer(r"^(?:struct|enum)\s+((?:llama|LLAMA)_[a-zA-Z0-9_]+)\s*(?:\{|;)", text, re.MULTILINE):
         declarations.append(match.group(1))
-    for match in re.finditer(r"^#define\s+(SKIPPY_[A-Z0-9_]+)(?:[ \t]+(.+))?$", text, re.MULTILINE):
-        if match.group(1) == "SKIPPY_H" or match.group(1).endswith("_H"):
+    for match in re.finditer(r"^#define\s+(LLAMA_[A-Z0-9_]+)(?:[ \t]+(.+))?$", text, re.MULTILINE):
+        if match.group(1) in {"LLAMA_STAGE_H", "LLAMA_STATE_H", "LLAMA_STAGE_PLAN_H", "LLAMA_RECEIPT_H", "LLAMA_STAGE_CHAT_H", "LLAMA_STAGE_CHAT_API"}:
             continue
         value = (match.group(2) or "").strip()
         declarations.append(f"{match.group(1)} = {value}" if value else match.group(1))
@@ -156,20 +171,14 @@ def render(headers: list[Header], include_dir: Path) -> str:
             '<a id="skippy-include-map"></a>',
             "## Include map",
             "",
-            "Include the umbrella header for the complete surface:",
-            "",
-            "```cpp",
-            "#include <skippy.h>",
-            "```",
-            "",
-            "Capability consumers can include a narrower header:",
+            "Include the native extension headers directly for each capability:",
             "",
             "| Header | Used for |",
             "|---|---|",
         ]
     )
     for header in headers:
-        header_path = "include/skippy.h" if header.name == "skippy.h" else f"include/skippy/{header.name}"
+        header_path = HEADER_PATHS.get(header.name, f"include/{header.name}")
         lines.append(f"| `{header_path}` | {header.brief} |")
 
     lines.extend(
@@ -178,11 +187,10 @@ def render(headers: list[Header], include_dir: Path) -> str:
             '<a id="skippy-abi-conventions"></a>',
             "## ABI conventions",
             "",
-            "- All exported functions use the `skippy_` prefix and return `skippy_status`, except direct discovery values and `void` cleanup functions.",
-            "- Handles are opaque C structs. Successful creators transfer ownership to the caller; the matching `*_free` function releases them.",
-            "- Buffer-writing functions use caller-provided pointers and capacities, returning the required size through an output parameter and `SKIPPY_STATUS_BUFFER_TOO_SMALL` when needed.",
-            "- Errors returned through `struct skippy_error ** out_error` are owned by the caller and must be released with `skippy_error_free`.",
-            "- Check `skippy_abi_version()` and `skippy_abi_features()` before using optional capabilities.",
+            "- All exported extension functions use upstream-prefixed C11/C++17 entry points (`llama_*` / `LLAMA_*`) and return explicit status codes or caller-sized error buffers (`char * err_buf, size_t err_cap`).",
+            "- Handles created by `llama_*` / `llama_stage_plan*` / `llama_receipt*` / `llama_chat_json_templates_init` are freed through their matching upstream `*_free` function.",
+            "- Caller-allocated buffer APIs write required byte counts via output parameters and report `LLAMA_*_BUFFER_TOO_SMALL` when a larger buffer is needed.",
+            "- Dynamic native loaders verify both `llama_skippy_abi_version()` and `llama_skippy_abi_fingerprint()` before binding runtime symbols.",
             "",
             '<a id="skippy-exported-functions"></a>',
             "## Exported functions",
@@ -199,8 +207,12 @@ def render(headers: list[Header], include_dir: Path) -> str:
                     f'<a id="{function_anchor(function)}"></a>',
                     f"#### `{function.name}`",
                     "",
-                    function.brief,
-                    "",
+                ]
+            )
+            if function.brief:
+                lines.extend([function.brief, ""])
+            lines.extend(
+                [
                     "```cpp",
                     pretty_declaration(function.declaration),
                     "```",
@@ -216,7 +228,7 @@ def render(headers: list[Header], include_dir: Path) -> str:
     lines.extend(
         [
             "",
-            "Source directory: `include/skippy/`. Regenerate this page after changing any public header or exported function.",
+            "Source headers: `include/llama-{stage,state,stage-plan,receipt}.h` and `common/stage-chat.h`. Regenerate this page after changing any public extension header or exported function.",
             "",
         ]
     )
@@ -229,8 +241,8 @@ def main() -> int:
     parser.add_argument(
         "--include-dir",
         type=Path,
-        default=repo_root / ".deps/llama.cpp/include/skippy",
-        help="prepared patched llama.cpp Skippy header directory",
+        default=repo_root / ".deps/llama.cpp/include",
+        help="prepared patched llama.cpp public include directory",
     )
     parser.add_argument(
         "--output",
@@ -243,12 +255,18 @@ def main() -> int:
 
     if not args.include_dir.is_dir():
         print(
-            f"Skippy headers not found at {args.include_dir}. Run scripts/prepare-llama.sh pinned first or pass --include-dir.",
+            f"Native extension headers not found at {args.include_dir}. Run scripts/prepare-llama.sh pinned first or pass --include-dir.",
             file=sys.stderr,
         )
         return 2
 
-    paths = [args.include_dir.parent / "skippy.h", *sorted(args.include_dir.glob("*.h"))]
+    paths = [
+        args.include_dir / "llama-stage.h",
+        args.include_dir / "llama-state.h",
+        args.include_dir / "llama-stage-plan.h",
+        args.include_dir / "llama-receipt.h",
+        args.include_dir.parent / "common/stage-chat.h",
+    ]
     headers = [parse_header(path) for path in paths if path.exists()]
     output = render(headers, args.include_dir)
     if args.check:

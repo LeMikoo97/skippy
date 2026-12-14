@@ -1012,6 +1012,8 @@ fn dropping_the_stage_drops_its_receipts() {
     assert!(recorder.upgrade().is_none(), "the recorder state is gone");
     // the model may still report, into nothing
     sink.memory(&ReceiptMemoryEvent {
+        abi_version: 1,
+        struct_size: std::mem::size_of::<ReceiptMemoryEvent>() as u32,
         op: 0,
         seq: -1,
         seq_dst: -1,

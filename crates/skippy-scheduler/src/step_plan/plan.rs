@@ -2,7 +2,7 @@
 //! [`StepPlan::new`], which checks it against the view, so a plan that
 //! breaks the step's limits or a prompt's offer cannot exist.
 
-use super::view::StepView;
+use super::view::{StepMixing, StepView};
 use std::num::NonZeroUsize;
 
 /// Whether the generating requests' rows join the step.
@@ -68,6 +68,7 @@ pub enum PlanError {
     OverLanes,
     OverPoolRoom,
     HeldAndPlanned,
+    MixedWhenSeparate,
 }
 
 /// One step: the generating rows, or not, and a chunk of each prompt taken.
@@ -92,6 +93,9 @@ impl StepPlan {
         };
         if decode_rows == 0 && chunks.is_empty() {
             return Err(PlanError::Empty);
+        }
+        if view.mixing() == StepMixing::Separate && decode_rows > 0 && !chunks.is_empty() {
+            return Err(PlanError::MixedWhenSeparate);
         }
         let mut step_tokens_left = limits
             .step_tokens

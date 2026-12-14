@@ -71,14 +71,23 @@ fn link_main() {
     let link_mode =
         std::env::var("LLAMA_STAGE_LINK_MODE").or_else(|_| std::env::var("SKIPPY_LLAMA_LINK_MODE"));
     if link_mode.as_deref() == Ok("dynamic") {
-        if let Ok(lib_dir) =
-            std::env::var("LLAMA_STAGE_LIB_DIR").or_else(|_| std::env::var("SKIPPY_LLAMA_LIB_DIR"))
-        {
+        let lib_dir =
+            std::env::var("LLAMA_STAGE_LIB_DIR").or_else(|_| std::env::var("SKIPPY_LLAMA_LIB_DIR"));
+        if let Ok(lib_dir) = &lib_dir {
             println!("cargo:rustc-link-search=native={lib_dir}");
         }
         println!("cargo:rustc-link-lib=dylib=mtmd");
         println!("cargo:rustc-link-lib=dylib=llama-common");
         println!("cargo:rustc-link-lib=dylib=llama");
+        if let Some(whisper_dir) = dynamic_whisper_dir(
+            lib_dir.as_deref().ok().map(std::path::Path::new),
+            &build_dir,
+        ) {
+            if lib_dir.as_deref().ok().map(std::path::Path::new) != Some(whisper_dir.as_path()) {
+                println!("cargo:rustc-link-search=native={}", whisper_dir.display());
+            }
+            println!("cargo:rustc-link-lib=dylib=whisper");
+        }
         // skippy-ffi calls ggml directly (ggml_log_set, ggml_backend_dev_by_name);
         // the static mode links these as archives.
         println!("cargo:rustc-link-lib=dylib=ggml");
@@ -601,6 +610,28 @@ fn static_archive_exists(
     msvc_archive: &str,
 ) -> bool {
     build_dir.join(unix_archive).exists() || build_dir.join(msvc_archive).exists()
+}
+
+fn dynamic_whisper_dir(
+    lib_dir: Option<&std::path::Path>,
+    build_dir: &std::path::Path,
+) -> Option<std::path::PathBuf> {
+    const NAMES: &[&str] = &[
+        "libwhisper.dylib",
+        "libwhisper.so",
+        "whisper.dll",
+        "libwhisper.dll",
+        "whisper.lib",
+        "libwhisper.dll.a",
+    ];
+    if let Some(dir) = lib_dir
+        && NAMES.iter().any(|name| dir.join(name).exists())
+    {
+        return Some(dir.to_path_buf());
+    }
+    [build_dir.join("whisper/bin"), build_dir.join("whisper/src")]
+        .into_iter()
+        .find(|dir| NAMES.iter().any(|name| dir.join(name).exists()))
 }
 
 /// Reject unverified archive directories instead of assuming all backends are off.

@@ -160,6 +160,7 @@ pub fn simulate_steps(
         grid: ChunkGrid::DEFAULT,
         min_chunk: MinChunk::new(NonZeroUsize::new(config.min_chunk).ok_or("min chunk")?),
         pool_room_tokens: None,
+        max_prompts: None,
     };
     let mut report = StepSimReport::default();
     let mut now = Duration::ZERO;

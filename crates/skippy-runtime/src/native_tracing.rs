@@ -1,6 +1,6 @@
-//! Where time goes inside native calls (`skippy/tracing.h`).
+//! Where time goes inside native calls.
 //!
-//! Two native callbacks report what a timed call did: [`spans`] names the
+//! Two native streams report what a timed call did: [`spans`] names the
 //! phases of host work (llama graph build, encode, synchronize, sampling,
 //! Metal library and pipeline compilation) on the thread that did it, and
 //! [`gpu_commands`] reports each command buffer once the GPU has finished it.
@@ -8,21 +8,17 @@
 //! set the id their observer hands out (see [`crate::native_timing`]), so a
 //! consumer can place everything a call caused under it.
 //!
-//! The callbacks only copy records into bounded lock-free rings; consumers
-//! drain them on their own thread. Installation is deferred to the first
-//! timed native call after [`request_native_tracing`], when the runtime
-//! library is certainly loaded, and is itself observed as a native call:
-//! installing reaches every backend, and initialising Metal compiles its
-//! kernel libraries there.
+//! The underlying [`skippy::TraceCollector`] captures records into bounded
+//! lock-free rings inside `skippy_api`; consumers drain them on their own
+//! thread. Installation is deferred to the first timed native call after
+//! [`request_native_tracing`], when the runtime library is certainly loaded,
+//! and is itself observed as a native call: enabling reaches every backend,
+//! and initialising Metal compiles its kernel libraries there.
 
 use std::cell::Cell;
-use std::ffi::{CStr, c_char};
-use std::sync::OnceLock;
+use std::collections::HashSet;
 use std::sync::atomic::{AtomicU8, Ordering};
-
-use skippy_ffi::{
-    SkippySetGpuCommandTimingCallbackFn, SkippySetNativeSpanCallbackFn, SkippySetTraceTagFn, Status,
-};
+use std::sync::{Mutex, OnceLock, PoisonError};
 
 pub mod gpu_commands;
 pub mod spans;
@@ -34,7 +30,7 @@ const ACTIVE: u8 = 3;
 const UNAVAILABLE: u8 = 4;
 
 static STATE: AtomicU8 = AtomicU8::new(UNREQUESTED);
-static TAG_FN: OnceLock<SkippySetTraceTagFn> = OnceLock::new();
+static COLLECTOR: OnceLock<skippy::TraceCollector> = OnceLock::new();
 
 thread_local! {
     /// The tag this thread last set, so a call nested in another (a native
@@ -53,7 +49,11 @@ pub fn native_tracing_active() -> bool {
     STATE.load(Ordering::Acquire) == ACTIVE
 }
 
-/// Install the native callbacks if tracing was requested and nobody has yet.
+pub(super) fn collector() -> Option<&'static skippy::TraceCollector> {
+    COLLECTOR.get()
+}
+
+/// Install the native collector if tracing was requested and nobody has yet.
 /// One caller installs; calls racing it on other threads run untagged.
 pub(crate) fn ensure_installed() {
     if STATE
@@ -71,66 +71,94 @@ pub(crate) fn ensure_installed() {
 pub(crate) fn swap_tag(tag: u64) -> u64 {
     let previous = TAG.with(|current| current.replace(tag));
     if STATE.load(Ordering::Acquire) == ACTIVE
-        && let Some(set_tag) = TAG_FN.get()
+        && let Some(collector) = COLLECTOR.get()
     {
-        // SAFETY: a thread-local store in the native runtime; takes no pointers.
-        unsafe { set_tag(tag) };
+        let trace_tag = skippy::TraceTag::new(tag).unwrap_or_else(|_| skippy::TraceTag::none());
+        let _ = collector.set_trace_tag(trace_tag);
     }
     previous
 }
 
-struct InstallFns {
-    set_span_callback: SkippySetNativeSpanCallbackFn,
-    set_gpu_callback: SkippySetGpuCommandTimingCallbackFn,
-    set_tag: SkippySetTraceTagFn,
-}
-
 fn install() -> bool {
-    let Some(fns) = install_fns() else {
+    let Ok(mut collector) = skippy::TraceCollector::new() else {
         return false;
     };
-    // Allocate before the first callback can arrive.
-    spans::ring();
-    gpu_commands::ring();
-    let _ = TAG_FN.set(fns.set_tag);
-    crate::native_timing::timed_with_id("skippy_set_native_span_callback", |id| {
-        // Kernel libraries compiled while installing land under this call.
-        // SAFETY: a thread-local store in the native runtime.
-        unsafe { (fns.set_tag)(id) };
-        // SAFETY: the trampolines match the ABI callback types, never
-        // unwind, and use no user data.
-        let spans =
-            unsafe { (fns.set_span_callback)(Some(spans::trampoline), std::ptr::null_mut()) };
-        // A runtime without a GPU backend has no command timing to report;
-        // its native spans are still worth having.
-        // SAFETY: as above.
-        let _ =
-            unsafe { (fns.set_gpu_callback)(Some(gpu_commands::trampoline), std::ptr::null_mut()) };
-        // SAFETY: as above.
-        unsafe { (fns.set_tag)(0) };
-        spans == Status::Ok
+    let ok = crate::native_timing::timed_with_id("skippy_enable_backend_tracing", |id| {
+        // Kernel libraries compiled while enabling land under this call.
+        if let Ok(tag) = skippy::TraceTag::new(id) {
+            let _ = collector.set_trace_tag(tag);
+        }
+        let enabled = collector.enable_backend_tracing().is_ok();
+        let _ = collector.clear_trace_tag();
+        enabled
+    });
+    if ok {
+        let _ = COLLECTOR.set(collector);
+    }
+    ok
+}
+
+fn known_static_str(text: &str) -> Option<&'static str> {
+    Some(match text {
+        "MTL" => "MTL",
+        "CPU" => "CPU",
+        "BLAS" => "BLAS",
+        "CUDA" => "CUDA",
+        "ROCm" => "ROCm",
+        "MUSA" => "MUSA",
+        "nodes" => "nodes",
+        "bytes" => "bytes",
+        "tokens" => "tokens",
+        "cells" => "cells",
+        "requests" => "requests",
+        "layers" => "layers",
+        "llama.decode" => "llama.decode",
+        "llama.encode" => "llama.encode",
+        "llama.graph_build" => "llama.graph_build",
+        "llama.graph_compute" => "llama.graph_compute",
+        "llama.sched_reserve" => "llama.sched_reserve",
+        "llama.sample" => "llama.sample",
+        "skippy.sample" => "skippy.sample",
+        "skippy.batch_prepare" => "skippy.batch_prepare",
+        "skippy.batch_outputs" => "skippy.batch_outputs",
+        "mtl.pipeline_compile" => "mtl.pipeline_compile",
+        "mtl.library_compile" => "mtl.library_compile",
+        "mtl.buffer_alloc" => "mtl.buffer_alloc",
+        "cuda.buffer_alloc" => "cuda.buffer_alloc",
+        "rocm.buffer_alloc" => "rocm.buffer_alloc",
+        "musa.buffer_alloc" => "musa.buffer_alloc",
+        "ggml.buffer_alloc" => "ggml.buffer_alloc",
+        "ggml.buffer_usage" => "ggml.buffer_usage",
+        "ggml.buffer_free" => "ggml.buffer_free",
+        _ => return None,
     })
 }
 
-fn install_fns() -> Option<InstallFns> {
-    Some(InstallFns {
-        set_span_callback: skippy_ffi::skippy_set_native_span_callback_fn()?,
-        set_gpu_callback: skippy_ffi::skippy_set_gpu_command_timing_callback_fn()?,
-        set_tag: skippy_ffi::skippy_set_trace_tag_fn()?,
-    })
-}
-
-/// A NUL-terminated string the ABI gives static storage; `fallback` when null
-/// or not UTF-8.
-fn static_str(name: *const c_char, fallback: &'static str) -> &'static str {
-    if name.is_null() {
+/// Promote a bounded string returned by the trace collector to `'static`
+/// without unbounded allocation; `fallback` when empty or the table is full.
+pub(super) fn intern_static_str(text: &str, fallback: &'static str) -> &'static str {
+    if text.is_empty() {
         return fallback;
     }
-    // SAFETY: the ABI gives these strings static storage.
-    unsafe { CStr::from_ptr(name) }.to_str().unwrap_or(fallback)
+    if let Some(known) = known_static_str(text) {
+        return known;
+    }
+    static INTERNED: OnceLock<Mutex<HashSet<&'static str>>> = OnceLock::new();
+    const MAX_INTERNED: usize = 512;
+    let cache = INTERNED.get_or_init(|| Mutex::new(HashSet::new()));
+    let mut guard = cache.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some(&existing) = guard.get(text) {
+        return existing;
+    }
+    if guard.len() >= MAX_INTERNED {
+        return fallback;
+    }
+    let leaked: &'static str = Box::leak(text.to_owned().into_boxed_str());
+    guard.insert(leaked);
+    leaked
 }
 
-fn unix_nanos(value: i64) -> u64 {
+pub(super) fn unix_nanos(value: i64) -> u64 {
     u64::try_from(value).unwrap_or(0)
 }
 
@@ -157,8 +185,14 @@ mod tests {
     }
 
     #[test]
-    fn static_strings_fall_back_when_missing() {
-        assert_eq!(static_str(std::ptr::null(), "gpu"), "gpu");
-        assert_eq!(static_str(c"MTL".as_ptr(), "gpu"), "MTL");
+    fn static_strings_fall_back_when_missing_and_intern_custom_names() {
+        assert_eq!(intern_static_str("", "gpu"), "gpu");
+        assert_eq!(intern_static_str("MTL", "gpu"), "MTL");
+        let custom = intern_static_str("custom.test.span", "native");
+        assert_eq!(custom, "custom.test.span");
+        assert!(std::ptr::eq(
+            custom,
+            intern_static_str("custom.test.span", "native")
+        ));
     }
 }

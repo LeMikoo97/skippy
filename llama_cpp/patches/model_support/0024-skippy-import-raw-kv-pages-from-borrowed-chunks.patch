@@ -1,0 +1,277 @@
+From 2c605a0d8f343b409ad650c97b717e0313bd8c71 Mon Sep 17 00:00:00 2001
+From: Skippy CI <ci@skippy.local>
+Date: Sun, 13 Dec 2026 13:08:17 +1100
+Subject: [PATCH] skippy: import raw KV pages from borrowed chunks
+
+---
+ include/llama-state.h  | 20 +++++++++++
+ src/llama-kv-cache.cpp | 82 ++++++++++++++++++++++++++++++++++--------
+ src/llama-kv-cache.h   | 11 ++++++
+ src/llama-state.cpp    | 51 ++++++++++++++++++++++++++
+ 4 files changed, 149 insertions(+), 15 deletions(-)
+
+diff --git a/include/llama-state.h b/include/llama-state.h
+index d457b16bc..662e114bc 100644
+--- a/include/llama-state.h
++++ b/include/llama-state.h
+@@ -277,6 +277,26 @@ LLAMA_API enum llama_state_status llama_kv_page_import(
+         char * err_buf,
+         size_t err_cap);
+ 
++/** @brief A borrowed range of raw KV page bytes. */
++struct llama_kv_page_chunk {
++    const void * data;
++    size_t bytes;
++};
++
++/** @brief Imports a single raw KV page from non-empty chunks in wire order.
++ * The ranges must remain readable until return and together cover exactly
++ * desc->payload_bytes. Unsupported layouts or backends leave the sequence
++ * untouched, so the caller can retry with a contiguous payload.
++ */
++LLAMA_API enum llama_state_status llama_kv_page_import_chunks(
++        struct llama_context * ctx,
++        llama_seq_id seq_id,
++        const struct llama_kv_page_desc * desc,
++        const struct llama_kv_page_chunk * chunks,
++        size_t chunk_count,
++        char * err_buf,
++        size_t err_cap);
++
+ /** @brief Imports validated CacheGen records directly into resident KV storage for `seq_id`. */
+ LLAMA_API enum llama_state_status llama_kv_page_import_cachegen_v1(
+         struct llama_context * ctx,
+diff --git a/src/llama-kv-cache.cpp b/src/llama-kv-cache.cpp
+index 2b7f81031..a036d4f8c 100644
+--- a/src/llama-kv-cache.cpp
++++ b/src/llama-kv-cache.cpp
+@@ -2387,11 +2387,54 @@ bool llama_kv_cache::stage_import_kv_page(
+         size_t input_bytes,
+         std::string & error,
+         bool validate_only) {
+-    skippy_trace::scope trace("llama.kv_page_import", "bytes", (int64_t) input_bytes);
+     if (input == nullptr) {
+         error = "input payload is required";
+         return false;
+     }
++    const llama_kv_page_chunk chunk{input, input_bytes};
++    bool unsupported = false;
++    return stage_import_kv_page_chunks(seq_id, desc, &chunk, 1, input_bytes, error, unsupported, validate_only);
++}
++
++namespace {
++
++class kv_page_reader {
++public:
++    explicit kv_page_reader(const llama_kv_page_chunk * chunks) : chunk(chunks) {}
++
++    void write(ggml_tensor * tensor, size_t offset, size_t bytes) {
++        while (bytes != 0) {
++            const size_t count = std::min(bytes, chunk->bytes - consumed);
++            const auto * source = static_cast<const char *>(chunk->data);
++            ggml_backend_tensor_set(tensor, source + consumed, offset, count);
++            consumed += count;
++            if (consumed == chunk->bytes) {
++                ++chunk;
++                consumed = 0;
++            }
++            offset += count;
++            bytes -= count;
++        }
++    }
++
++private:
++    const llama_kv_page_chunk * chunk;
++    size_t consumed = 0;
++};
++
++} // namespace
++
++bool llama_kv_cache::stage_import_kv_page_chunks(
++        llama_seq_id seq_id,
++        const llama_kv_page_desc & desc,
++        const llama_kv_page_chunk * chunks,
++        size_t chunk_count,
++        size_t input_bytes,
++        std::string & error,
++        bool & unsupported,
++        bool validate_only) {
++    skippy_trace::scope trace("llama.kv_page_import", "bytes", (int64_t) input_bytes);
++    unsupported = false;
+     if (desc.version != 1) {
+         error = "unsupported native KV page descriptor version";
+         return false;
+@@ -2491,6 +2534,20 @@ bool llama_kv_cache::stage_import_kv_page(
+         error = "native KV page descriptor payload size is inconsistent";
+         return false;
+     }
++    // Fragmented writes are cheap on host and shared Metal buffers. A device
++    // buffer could turn every input chunk into a synchronous upload.
++    if (chunk_count > 1 && !std::all_of(selected.begin(), selected.end(), [strm](const kv_layer * layer) {
++            const auto host = [](const std::vector<ggml_tensor *> & streams, uint32_t index) {
++                return index >= streams.size() || streams[index] == nullptr ||
++                       skippy_kv_buffer_pages_are_host(streams[index]->view_src ?
++                           streams[index]->view_src->buffer : streams[index]->buffer);
++            };
++            return host(layer->k_stream, strm) && host(layer->v_stream, strm) && host(layer->k_idx_stream, strm);
++        })) {
++        unsupported = true;
++        error = "chunked KV page import requires host-visible cache buffers";
++        return false;
++    }
+     if (validate_only) {
+         return true;
+     }
+@@ -2577,13 +2634,12 @@ bool llama_kv_cache::stage_import_kv_page(
+     apply_ubatch(sinfo, ubatch, overwrites_full_rows);
+ 
+     const auto cell_runs = llama_kv_cache_cell_runs(sinfo.idxs[0]);
+-    const char * src = static_cast<const char *>(input);
++    kv_page_reader reader(chunks);
+     for (const auto * layer : selected) {
+         auto * k = layer->k_stream[strm];
+         for (const auto & run : cell_runs) {
+-            const size_t run_bytes = static_cast<size_t>(run.count) * desc.k_row_bytes;
+-            ggml_backend_tensor_set(k, src, static_cast<size_t>(run.first) * desc.k_row_bytes, run_bytes);
+-            src += run_bytes;
++            reader.write(k, static_cast<size_t>(run.first) * desc.k_row_bytes,
++                         static_cast<size_t>(run.count) * desc.k_row_bytes);
+         }
+     }
+ 
+@@ -2595,9 +2651,8 @@ bool llama_kv_cache::stage_import_kv_page(
+             }
+             auto * v = layer->v_stream[strm];
+             for (const auto & run : cell_runs) {
+-                const size_t run_bytes = static_cast<size_t>(run.count) * desc.v_row_bytes;
+-                ggml_backend_tensor_set(v, src, static_cast<size_t>(run.first) * desc.v_row_bytes, run_bytes);
+-                src += run_bytes;
++                reader.write(v, static_cast<size_t>(run.first) * desc.v_row_bytes,
++                             static_cast<size_t>(run.count) * desc.v_row_bytes);
+             }
+         }
+     } else {
+@@ -2609,10 +2664,8 @@ bool llama_kv_cache::stage_import_kv_page(
+             const uint32_t n_embd_v_gqa = hparams.n_embd_v_gqa(layer->il);
+             for (uint32_t j = 0; j < n_embd_v_gqa; ++j) {
+                 for (const auto & run : cell_runs) {
+-                    const size_t run_bytes = static_cast<size_t>(run.count) * desc.v_element_bytes;
+                     const size_t dst_offset = (static_cast<size_t>(run.first) + static_cast<size_t>(j) * cells.size()) * desc.v_element_bytes;
+-                    ggml_backend_tensor_set(v, src, dst_offset, run_bytes);
+-                    src += run_bytes;
++                    reader.write(v, dst_offset, static_cast<size_t>(run.count) * desc.v_element_bytes);
+                 }
+             }
+         }
+@@ -2623,14 +2676,13 @@ bool llama_kv_cache::stage_import_kv_page(
+         for (const auto * layer : selected) {
+             auto * k_idx = layer->k_idx_stream[strm];
+             for (const auto & run : cell_runs) {
+-                const size_t run_bytes = static_cast<size_t>(run.count) * desc.k_idx_row_bytes;
+-                ggml_backend_tensor_set(k_idx, src, static_cast<size_t>(run.first) * desc.k_idx_row_bytes, run_bytes);
+-                src += run_bytes;
++                reader.write(k_idx, static_cast<size_t>(run.first) * desc.k_idx_row_bytes,
++                             static_cast<size_t>(run.count) * desc.k_idx_row_bytes);
+             }
+         }
+     }
+ 
+-    return src == static_cast<const char *>(input) + input_bytes;
++    return true;
+ }
+ 
+ static uint16_t skippy_cachegen_read_u16(const uint8_t * bytes) {
+diff --git a/src/llama-kv-cache.h b/src/llama-kv-cache.h
+index 6e7eb5fff..62602d887 100644
+--- a/src/llama-kv-cache.h
++++ b/src/llama-kv-cache.h
+@@ -18,6 +18,7 @@ struct llama_hparams;
+ struct llama_model;
+ struct llama_context;
+ struct llama_kv_page_desc;
++struct llama_kv_page_chunk;
+ struct llama_cachegen_record_v1;
+ 
+ //
+@@ -223,6 +224,16 @@ public:
+             std::string & error,
+             bool validate_only = false);
+ 
++    bool stage_import_kv_page_chunks(
++            llama_seq_id seq_id,
++            const llama_kv_page_desc & desc,
++            const llama_kv_page_chunk * chunks,
++            size_t chunk_count,
++            size_t input_bytes,
++            std::string & error,
++            bool & unsupported,
++            bool validate_only = false);
++
+     bool stage_import_cachegen_kv_page(
+             llama_seq_id seq_id,
+             const llama_kv_page_desc & desc,
+diff --git a/src/llama-state.cpp b/src/llama-state.cpp
+index a52cd0510..9d0ae94d6 100644
+--- a/src/llama-state.cpp
++++ b/src/llama-state.cpp
+@@ -906,6 +906,57 @@ enum llama_state_status llama_kv_page_import(
+     return LLAMA_STATE_OK;
+ }
+ 
++enum llama_state_status llama_kv_page_import_chunks(
++        struct llama_context * ctx,
++        llama_seq_id seq_id,
++        const struct llama_kv_page_desc * desc,
++        const struct llama_kv_page_chunk * chunks,
++        size_t chunk_count,
++        char * err_buf,
++        size_t err_cap) {
++    clear_error(err_buf, err_cap);
++    if (ctx == nullptr || seq_id < 0 || desc == nullptr || chunks == nullptr || chunk_count == 0 ||
++            chunk_count > desc->payload_bytes) {
++        set_error(err_buf, err_cap, "context, sequence id, descriptor, and KV chunks are required");
++        return LLAMA_STATE_INVALID_ARGUMENT;
++    }
++    size_t bytes = 0;
++    for (size_t i = 0; i < chunk_count; ++i) {
++        if (chunks[i].data == nullptr || chunks[i].bytes == 0 ||
++                chunks[i].bytes > std::numeric_limits<size_t>::max() - bytes ||
++                chunks[i].bytes > desc->payload_bytes - bytes) {
++            set_error(err_buf, err_cap, "invalid KV page chunk");
++            return LLAMA_STATE_INVALID_ARGUMENT;
++        }
++        bytes += chunks[i].bytes;
++    }
++    if (bytes != desc->payload_bytes) {
++        set_error(err_buf, err_cap, "KV chunks do not cover the page");
++        return LLAMA_STATE_INVALID_ARGUMENT;
++    }
++    if (desc->codec != 0 && desc->codec != LLAMA_KV_PAGE_CODEC_SINGLE_V1) {
++        set_error(err_buf, err_cap, "chunked KV import requires a single raw page");
++        return LLAMA_STATE_UNSUPPORTED;
++    }
++    auto * kv = skippy_memory_kv_adapter(ctx->get_memory());
++    if (kv == nullptr) {
++        set_error(err_buf, err_cap, "runtime memory does not support single raw KV pages");
++        return LLAMA_STATE_UNSUPPORTED;
++    }
++    ctx->synchronize();
++    std::string error;
++    bool unsupported = false;
++    if (!kv->stage_import_kv_page_chunks(seq_id, *desc, chunks, chunk_count, bytes, error, unsupported)) {
++        set_error(err_buf, err_cap, error.c_str());
++        return unsupported ? LLAMA_STATE_UNSUPPORTED : LLAMA_STATE_RUNTIME_ERROR;
++    }
++    if (llm_graph_result * graph = ctx->get_gf_res_prev_active()) {
++        graph->reset();
++    }
++    ctx->synchronize();
++    return LLAMA_STATE_OK;
++}
++
+ enum llama_state_status llama_kv_page_import_cachegen_v1(
+         struct llama_context * ctx,
+         llama_seq_id seq_id,
+-- 
+2.54.0 (Apple Git-157)
+

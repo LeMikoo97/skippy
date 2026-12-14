@@ -10,7 +10,10 @@ homepage = "https://github.com/Mesh-LLM/skippy"
 
 [features]
 default = []
-dynamic-native-runtime = ["skippy-ffi/dynamic-runtime"]
+# skippy_api (skippy-api-rs) is linked beside skippy-ffi: static builds share
+# skippy-ffi's single llama.cpp closure, dynamic builds bind skippy_api's
+# llama.cpp entry points to the runtime bundle right after it loads.
+dynamic-native-runtime = ["skippy-ffi/dynamic-runtime", "skippy/dynamic-loader"]
 # Test-only runtime loading for crates whose tests call into the native
 # runtime; enable it from [dev-dependencies] only.
 test-support = []
@@ -19,7 +22,13 @@ test-support = []
 crossbeam-queue.workspace = true
 anyhow.workspace = true
 hex = "0.4"
+# Single-pass GNU `ld` archive link-order invariant (skippy_api/cards/PLATFORM.md Issue 3):
+# dependent archive precedes its dependency across rlibs (`skippy_sys` before `skippy_ffi`).
+# `crates/skippy-runtime/src/lib.rs` resolves `skippy-ffi` before `skippy`, and rustc emits
+# rlibs in reverse dependency-load order, so `libskippy_llama.a` precedes `libllama.a`/`libggml*.a`.
+# Keep `skippy-ffi` declared before `skippy` here and in `src/lib.rs`.
 skippy-ffi = { path = "../skippy-ffi", version = "0.80.0", default-features = false  }
+skippy = { path = "../../skippy-api-rs/skippy", version = "0.80.0", default-features = false, features = ["shared-stage-closure"] }
 skippy-cache = { path = "../skippy-cache", version = "0.80.0" }
 skippy-model = { path = "../skippy-model", version = "0.80.0" }
 skippy-model-ref = { path = "../skippy-model-ref", version = "0.80.0" }

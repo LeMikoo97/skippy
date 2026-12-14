@@ -1,6 +1,6 @@
 use super::*;
-use skippy_ffi::TensorRole;
 use skippy_model::gguf_catalog::GgufTensor;
+use skippy_runtime::TensorRole;
 
 fn inventory() -> (GgufCatalog, Vec<TensorInfo>) {
     let tensor = GgufTensor {

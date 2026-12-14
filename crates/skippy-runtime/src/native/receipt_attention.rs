@@ -7,12 +7,12 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::ptr;
 
 use anyhow::{Result, anyhow, bail};
-use skippy_ffi::{
-    RECEIPT_ATTENTION_CAUSAL, RECEIPT_ATTENTION_CHUNKED, RECEIPT_ATTENTION_SLIDING, ReceiptUbatch,
+use skippy::receipts::{
+    RECEIPT_ATTENTION_CAUSAL, RECEIPT_ATTENTION_CHUNKED, RECEIPT_ATTENTION_SLIDING,
+    RECEIPT_STRUCT_ABI_VERSION, ReceiptUbatch,
 };
 
-use super::receipts::{ReceiptReplayer, StageIdle, tensor_views};
-use crate::error::ensure_ok;
+use super::receipts::{ReceiptReplayer, StageIdle, llama_context, tensor_views};
 
 /// Which positions an attention op's queries read.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -66,7 +66,8 @@ pub struct ReceiptAttentionOp {
 
 /// The attention ops of a native ubatch.
 pub(super) unsafe fn attention_ops(u: &ReceiptUbatch) -> Result<Vec<ReceiptAttentionOp>, String> {
-    let raw: &[skippy_ffi::ReceiptAttention] = if u.n_attention == 0 || u.attention.is_null() {
+    let raw: &[skippy::receipts::ReceiptAttention] = if u.n_attention == 0 || u.attention.is_null()
+    {
         &[]
     } else {
         unsafe { std::slice::from_raw_parts(u.attention, u.n_attention) }
@@ -74,7 +75,14 @@ pub(super) unsafe fn attention_ops(u: &ReceiptUbatch) -> Result<Vec<ReceiptAtten
     raw.iter().map(|a| unsafe { attention_op(a) }).collect()
 }
 
-unsafe fn attention_op(a: &skippy_ffi::ReceiptAttention) -> Result<ReceiptAttentionOp, String> {
+unsafe fn attention_op(
+    a: &skippy::receipts::ReceiptAttention,
+) -> Result<ReceiptAttentionOp, String> {
+    if a.abi_version != RECEIPT_STRUCT_ABI_VERSION
+        || a.struct_size != std::mem::size_of::<skippy::receipts::ReceiptAttention>() as u32
+    {
+        return Err("receipt attention op ABI version or struct_size mismatch".to_string());
+    }
     let layer = u32::try_from(a.layer).map_err(|_| "an attention op of no layer".to_string())?;
     if !a.error.is_null() {
         let reason = unsafe { CStr::from_ptr(a.error) }
@@ -155,6 +163,7 @@ unsafe extern "C" fn deliver_rows(user_data: *mut c_void, ubatch: *const Receipt
     let (state, u) = unsafe { (&mut *user_data.cast::<RowsState>(), &*ubatch) };
     // unwinding out of a callback the native side called would abort
     let rows = catch_unwind(AssertUnwindSafe(|| {
+        super::receipts::validate_ubatch_header(u)?;
         unsafe { tensor_views(u) }.map(|tensors| {
             tensors
                 .into_iter()
@@ -183,21 +192,19 @@ impl ReceiptReplayer {
         cells: &[u32],
     ) -> Result<Vec<ReceiptStoredRows>> {
         self.check_idle(idle)?;
+        let ctx = llama_context(self.inner())?;
         let mut state = RowsState { result: None };
-        let mut error = ptr::null_mut();
-        let status = unsafe {
-            skippy_ffi::skippy_model_read_receipt_rows(
-                self.raw(),
+        unsafe {
+            skippy::receipts::read_rows(
+                ctx,
                 i32::try_from(layer)?,
                 seq,
-                cells.as_ptr(),
-                cells.len(),
+                cells,
                 Some(deliver_rows),
                 ptr::from_mut(&mut state).cast::<c_void>(),
-                &mut error,
             )
-        };
-        ensure_ok(status, error)?;
+        }
+        .map_err(|err| anyhow!("{err}"))?;
         let mut rows = state
             .result
             .ok_or_else(|| anyhow!("the stage reported no rows"))?
@@ -215,28 +222,19 @@ impl ReceiptReplayer {
         if streams.len() != cells.len() {
             bail!("a pinned cell needs its stream");
         }
-        let mut error = ptr::null_mut();
-        let status = unsafe {
-            skippy_ffi::skippy_model_pin_receipt_cells(
-                self.raw(),
-                streams.as_ptr(),
-                cells.as_ptr(),
-                cells.len(),
-                &mut error,
-            )
-        };
-        ensure_ok(status, error)
+        let ctx = llama_context(self.inner())?;
+        let streams_i32 = streams
+            .iter()
+            .map(|&stream| i32::try_from(stream))
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        unsafe { skippy::receipts::pin_cells(ctx, cells, &streams_i32) }
+            .map_err(|err| anyhow!("{err}"))
     }
 
     /// The streams of the stage context's KV cache: 1 for a unified cache,
     /// else one per sequence, stream s holding the cells of sequence s.
     pub fn kv_streams(&self) -> Result<u32> {
-        let mut streams = 0;
-        let mut error = ptr::null_mut();
-        let status = unsafe {
-            skippy_ffi::skippy_model_receipt_kv_streams(self.raw(), &mut streams, &mut error)
-        };
-        ensure_ok(status, error)?;
-        Ok(streams)
+        let ctx = llama_context(self.inner())?;
+        unsafe { skippy::receipts::kv_streams(ctx) }.map_err(|err| anyhow!("{err}"))
     }
 }

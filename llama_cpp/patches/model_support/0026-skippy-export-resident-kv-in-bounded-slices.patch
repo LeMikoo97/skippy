@@ -1,0 +1,241 @@
+From 96b37a9f5c201f6807119bdcb383e87a4c4c1611 Mon Sep 17 00:00:00 2001
+From: Skippy CI <ci@skippy.local>
+Date: Sun, 13 Dec 2026 13:09:42 +1100
+Subject: [PATCH] skippy: export resident KV in bounded slices
+
+---
+ include/llama-stage.h |   4 +-
+ include/llama-state.h |  26 +++++++++
+ src/llama-state.cpp   | 119 +++++++++++++++++++++++++++++++++++++++---
+ 3 files changed, 140 insertions(+), 9 deletions(-)
+
+diff --git a/include/llama-stage.h b/include/llama-stage.h
+index a29181c13..da9c464f1 100644
+--- a/include/llama-stage.h
++++ b/include/llama-stage.h
+@@ -12,8 +12,8 @@ extern "C" {
+ #endif
+ 
+ #define LLAMA_SKIPPY_ABI_VERSION_MAJOR 0
+-#define LLAMA_SKIPPY_ABI_VERSION_MINOR 1
+-#define LLAMA_SKIPPY_ABI_VERSION_PATCH 91
++#define LLAMA_SKIPPY_ABI_VERSION_MINOR 2
++#define LLAMA_SKIPPY_ABI_VERSION_PATCH 0
+ 
+ #ifndef LLAMA_TRISTATE_AUTO
+ #define LLAMA_TRISTATE_AUTO  (-1)
+diff --git a/include/llama-state.h b/include/llama-state.h
+index 662e114bc..174c35524 100644
+--- a/include/llama-state.h
++++ b/include/llama-state.h
+@@ -243,6 +243,16 @@ LLAMA_API enum llama_state_status llama_recurrent_seq_get_data(
+         char * err_buf,
+         size_t err_cap);
+ 
++/** @brief Copies `bytes` starting at `offset` in `seq_id`'s recurrent state into `output`. */
++LLAMA_API enum llama_state_status llama_recurrent_seq_get_range(
++        struct llama_context * ctx,
++        llama_seq_id seq_id,
++        size_t offset,
++        void * output,
++        size_t bytes,
++        char * err_buf,
++        size_t err_cap);
++
+ /** @brief Imports recurrent state into `dest_seq_id` after any attention cells it continues from. */
+ LLAMA_API enum llama_state_status llama_recurrent_seq_set_data(
+         struct llama_context * ctx,
+@@ -267,6 +277,22 @@ LLAMA_API enum llama_state_status llama_kv_page_export(
+         char * err_buf,
+         size_t err_cap);
+ 
++/** @brief Exports a token/layer range from one composite KV page component as a single page. */
++LLAMA_API enum llama_state_status llama_kv_page_export_component(
++        struct llama_context * ctx,
++        llama_seq_id seq_id,
++        enum llama_kv_page_component_role role,
++        int32_t layer_start,
++        int32_t layer_end,
++        uint64_t token_start,
++        uint64_t token_count,
++        struct llama_kv_page_desc * out_desc,
++        void * output,
++        size_t output_capacity,
++        size_t * out_bytes,
++        char * err_buf,
++        size_t err_cap);
++
+ /** @brief Imports a described KV page into `seq_id`. Composite pages require a fresh sequence. */
+ LLAMA_API enum llama_state_status llama_kv_page_import(
+         struct llama_context * ctx,
+diff --git a/src/llama-state.cpp b/src/llama-state.cpp
+index d21d2f18c..5aa782933 100644
+--- a/src/llama-state.cpp
++++ b/src/llama-state.cpp
+@@ -167,21 +167,27 @@ bool used_attention_cells(llama_memory_t memory, uint64_t * cells) {
+ 
+ class recurrent_buffer_writer final : public llama_io_write_i {
+ public:
+-    recurrent_buffer_writer(void * data = nullptr, size_t capacity = 0)
+-        : data(static_cast<uint8_t *>(data)), capacity(capacity) {}
++    recurrent_buffer_writer(void * data = nullptr, size_t capacity = 0, size_t skip = 0, bool bounded = true)
++        : data(static_cast<uint8_t *>(data)), capacity(capacity), skip(skip), bounded(bounded) {}
+ 
+     void write(const void * source, size_t bytes) override {
+         reserve(bytes);
+-        if (data && bytes) {
+-            std::memcpy(data + position, source, bytes);
++        if (data) {
++            const auto [lo, hi] = overlap(bytes);
++            if (lo < hi) {
++                std::memcpy(data + (lo - skip), static_cast<const uint8_t *>(source) + (lo - position), hi - lo);
++            }
+         }
+         position += bytes;
+     }
+ 
+     void write_tensor(ggml_tensor * tensor, size_t offset, size_t bytes) override {
+         reserve(bytes);
+-        if (data && bytes) {
+-            ggml_backend_tensor_get(tensor, data + position, offset, bytes);
++        if (data) {
++            const auto [lo, hi] = overlap(bytes);
++            if (lo < hi) {
++                ggml_backend_tensor_get(tensor, data + (lo - skip), offset + (lo - position), hi - lo);
++            }
+         }
+         position += bytes;
+     }
+@@ -189,15 +195,23 @@ public:
+     size_t n_bytes() override { return position; }
+ 
+ private:
++    std::pair<size_t, size_t> overlap(size_t bytes) const {
++        const size_t lo = std::max(position, skip);
++        const size_t hi = std::min(position + bytes, skip + capacity);
++        return {lo, hi};
++    }
++
+     void reserve(size_t bytes) const {
+         if (bytes > std::numeric_limits<size_t>::max() - position ||
+-                (data && (position > capacity || bytes > capacity - position))) {
++                (data && bounded && (position > capacity || bytes > capacity - position))) {
+             throw std::runtime_error("recurrent export buffer is too small");
+         }
+     }
+ 
+     uint8_t * data;
+     size_t capacity;
++    size_t skip;
++    bool bounded;
+     size_t position = 0;
+ };
+ 
+@@ -560,6 +574,42 @@ enum llama_state_status llama_recurrent_seq_get_data(
+     }
+ }
+ 
++enum llama_state_status llama_recurrent_seq_get_range(
++        struct llama_context * ctx,
++        llama_seq_id seq_id,
++        size_t offset,
++        void * output,
++        size_t bytes,
++        char * err_buf,
++        size_t err_cap) {
++    clear_error(err_buf, err_cap);
++    if (ctx == nullptr || seq_id < 0 || output == nullptr || bytes == 0) {
++        set_error(err_buf, err_cap, "context, non-negative sequence id, and destination range are required");
++        return LLAMA_STATE_INVALID_ARGUMENT;
++    }
++    try {
++        auto * recurrent = skippy_memory_recurrent_adapter(ctx->get_memory());
++        if (recurrent == nullptr) {
++            set_error(err_buf, err_cap, "runtime has no recurrent memory");
++            return LLAMA_STATE_UNSUPPORTED;
++        }
++        ctx->synchronize();
++        recurrent_buffer_writer measure;
++        recurrent->state_write(measure, seq_id, LLAMA_STATE_SEQ_FLAGS_NONE);
++        const size_t total = measure.n_bytes();
++        if (offset > total || bytes > total - offset) {
++            set_error(err_buf, err_cap, "recurrent copy exceeds sequence state");
++            return LLAMA_STATE_INVALID_ARGUMENT;
++        }
++        recurrent_buffer_writer writer(output, bytes, offset, false);
++        recurrent->state_write(writer, seq_id, LLAMA_STATE_SEQ_FLAGS_NONE);
++        return LLAMA_STATE_OK;
++    } catch (const std::exception & err) {
++        set_error(err_buf, err_cap, err.what());
++        return LLAMA_STATE_RUNTIME_ERROR;
++    }
++}
++
+ void llama_context_apply_kv_memory_config(
+         struct llama_context * ctx,
+         const struct llama_kv_memory_config * config) {
+@@ -838,6 +888,61 @@ enum llama_state_status llama_kv_page_export(
+     return LLAMA_STATE_OK;
+ }
+ 
++enum llama_state_status llama_kv_page_export_component(
++        struct llama_context * ctx,
++        llama_seq_id seq_id,
++        enum llama_kv_page_component_role role,
++        int32_t layer_start,
++        int32_t layer_end,
++        uint64_t token_start,
++        uint64_t token_count,
++        struct llama_kv_page_desc * out_desc,
++        void * output,
++        size_t output_capacity,
++        size_t * out_bytes,
++        char * err_buf,
++        size_t err_cap) {
++    clear_error(err_buf, err_cap);
++    if (out_bytes != nullptr) {
++        *out_bytes = 0;
++    }
++    if (ctx == nullptr || seq_id < 0 || out_desc == nullptr || out_bytes == nullptr ||
++            (role != LLAMA_KV_PAGE_COMPONENT_BASE && role != LLAMA_KV_PAGE_COMPONENT_SWA)) {
++        set_error(err_buf, err_cap,
++                  "context, non-negative sequence id, valid component role, and descriptor outputs are required");
++        return LLAMA_STATE_INVALID_ARGUMENT;
++    }
++    auto * iswa = skippy_memory_iswa_adapter(ctx->get_memory());
++    if (iswa == nullptr) {
++        set_error(err_buf, err_cap, "runtime memory has no composite KV page");
++        return LLAMA_STATE_UNSUPPORTED;
++    }
++    auto * kv = role == LLAMA_KV_PAGE_COMPONENT_BASE ? iswa->get_base() : iswa->get_swa();
++    if (kv == nullptr) {
++        set_error(err_buf, err_cap, "composite KV page component is unavailable");
++        return LLAMA_STATE_UNSUPPORTED;
++    }
++    if (output != nullptr) {
++        ctx->synchronize();
++    }
++    *out_desc = {};
++    std::string error;
++    const bool exported = kv->stage_export_kv_page(
++            seq_id, layer_start, layer_end, token_start, token_count,
++            out_desc, output, output_capacity, out_bytes, error);
++    out_desc->codec = LLAMA_KV_PAGE_CODEC_SINGLE_V1;
++    if (!exported) {
++        const bool too_small = *out_bytes > output_capacity;
++        set_error(err_buf, err_cap, error.c_str());
++        return too_small ? LLAMA_STATE_BUFFER_TOO_SMALL : LLAMA_STATE_RUNTIME_ERROR;
++    }
++    if (output == nullptr || *out_bytes > output_capacity) {
++        set_error(err_buf, err_cap, "native KV component output buffer is too small");
++        return LLAMA_STATE_BUFFER_TOO_SMALL;
++    }
++    return LLAMA_STATE_OK;
++}
++
+ enum llama_state_status llama_kv_page_import(
+         struct llama_context * ctx,
+         llama_seq_id seq_id,
+-- 
+2.54.0 (Apple Git-157)
+

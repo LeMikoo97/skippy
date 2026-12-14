@@ -1,11 +1,14 @@
 use super::cache_deadline::PrefillDeadline;
 use crate::frontend::generation::StageOpenAiBackend;
 use crate::frontend::iteration_scheduler::DirectSession;
-use crate::frontend::iteration_scheduler::iteration_work::{IterationWork, PromptStart};
+use crate::frontend::iteration_scheduler::iteration_work::{
+    CheckpointTarget, IterationWork, PromptStart, StepRequestMeta,
+};
 use skippy_inference_api::{CancellationToken, InferenceError, InferenceResult};
 use skippy_protocol::{BatchConfig, PrefillChunk};
 use skippy_runtime::SamplingConfig;
-use std::num::NonZeroUsize;
+use skippy_scheduler::step_plan::PrefixKey;
+use std::num::{NonZeroU32, NonZeroUsize};
 use std::time::Instant;
 
 const MAX_NATIVE_ITERATION_TOKENS: usize = 2_048;
@@ -66,6 +69,11 @@ impl PrefillChunking {
 pub(super) struct PromptPrefill<'a> {
     session_id: &'a str,
     start: PromptStart,
+    started_at: Instant,
+    total_prompt_tokens: usize,
+    output_bound: Option<NonZeroU32>,
+    restored_prefix_tokens: usize,
+    captured_prefix_key: Option<PrefixKey>,
     deadline: PrefillDeadline,
     cancellation: Option<&'a CancellationToken>,
     /// Counts the prompt among the sessions the scheduler waits for, across
@@ -77,6 +85,9 @@ pub(super) struct PromptPrefill<'a> {
 impl<'a> PromptPrefill<'a> {
     pub(super) fn begin(
         session_id: &'a str,
+        total_prompt_tokens: usize,
+        output_bound: Option<NonZeroU32>,
+        restored_prefix_tokens: usize,
         deadline: PrefillDeadline,
         cancellation: Option<&'a CancellationToken>,
         prefilling: DirectSession,
@@ -84,6 +95,11 @@ impl<'a> PromptPrefill<'a> {
         Self {
             session_id,
             start: PromptStart::next(),
+            started_at: Instant::now(),
+            total_prompt_tokens,
+            output_bound,
+            restored_prefix_tokens,
+            captured_prefix_key: None,
             deadline,
             cancellation,
             _prefilling: prefilling,
@@ -94,6 +110,11 @@ impl<'a> PromptPrefill<'a> {
     pub(super) fn with_session_batch_size(mut self, session_batch_size: usize) -> Self {
         self.session_batch_size = Some(session_batch_size);
         self
+    }
+
+    pub(super) fn note_captured_prefix(&mut self, key: PrefixKey, tokens: usize) {
+        self.captured_prefix_key = Some(key);
+        self.restored_prefix_tokens = tokens;
     }
 
     fn ensure_active(&self) -> InferenceResult<()> {
@@ -133,6 +154,8 @@ impl StageOpenAiBackend {
     pub(super) fn prefill_suffix(
         &self,
         prompt: &PromptPrefill<'_>,
+        segment_start: usize,
+        checkpoint: Option<CheckpointTarget>,
         suffix: &[i32],
         sampling: Option<&SamplingConfig>,
         sample_last: bool,
@@ -146,6 +169,8 @@ impl StageOpenAiBackend {
             || self.iteration_scheduler.max_iteration_tokens(),
             |batch_size| batch_size.min(self.iteration_scheduler.max_iteration_tokens()),
         );
+        let planned_offer = self.iteration_scheduler.uses_step_planner()
+            && self.config.batch.prefill_chunk.is_none();
         let chunking =
             PrefillChunking::resolve(&self.config.batch, self.config.n_ubatch, step_tokens);
         let channel = self.iteration_scheduler.direct_iteration_channel();
@@ -154,13 +179,39 @@ impl StageOpenAiBackend {
         let mut max_batch_size = 0usize;
         let mut runtime_lock_wait_ms = 0.0;
         let mut runtime_lock_hold_ms = 0.0;
+        let mut done = segment_start;
         let mut rest = suffix;
         while !rest.is_empty() {
             prompt.ensure_active()?;
-            let generating = self.iteration_scheduler.generating_sessions();
-            let (chunk, tail) = rest.split_at(chunking.next(rest.len(), generating));
+            let offer_len = if planned_offer {
+                rest.len().min(step_tokens).max(1)
+            } else {
+                let generating = self.iteration_scheduler.generating_sessions();
+                chunking.next(rest.len(), generating)
+            };
+            let (chunk, tail) = rest.split_at(offer_len);
             let should_sample = sample_last && tail.is_empty();
-            let outcome = self.iteration_scheduler.execute_iteration_on(
+            let remaining_prompt_tokens = prompt
+                .total_prompt_tokens
+                .saturating_sub(done)
+                .max(rest.len());
+            let next_checkpoint =
+                checkpoint.and_then(|cp| NonZeroUsize::new(cp.boundary.saturating_sub(done)));
+            let prefix_key = checkpoint.map(|cp| cp.key).or(prompt.captured_prefix_key);
+            let restored_prefix_tokens = prompt.restored_prefix_tokens;
+            let step_meta = StepRequestMeta {
+                done_tokens: done,
+                remaining_prompt_tokens: Some(remaining_prompt_tokens),
+                prompt_started_at: Some(prompt.started_at),
+                splittable: planned_offer,
+                next_checkpoint,
+                prefix_key,
+                restored_prefix_tokens,
+                produced_tokens: 0,
+                context_tokens: done.saturating_add(chunk.len()),
+                output_bound: prompt.output_bound,
+            };
+            let outcome = self.iteration_scheduler.execute_iteration_with_meta(
                 &channel,
                 prompt.session_id,
                 chunk,
@@ -168,17 +219,20 @@ impl StageOpenAiBackend {
                 sampling,
                 should_sample,
                 IterationWork::Prompt(prompt.start),
+                step_meta,
                 Some(prompt.deadline.next_chunk(chunk.len())),
                 prompt.cancellation,
             )?;
+            let taken = outcome.consumed_tokens.clamp(1, chunk.len());
             chunk_count = chunk_count.saturating_add(1);
             max_batch_size = max_batch_size.max(outcome.batch_size);
             runtime_lock_wait_ms += outcome.runtime_lock_wait_ms;
             runtime_lock_hold_ms += outcome.runtime_lock_hold_ms;
-            if should_sample {
+            if should_sample && taken == chunk.len() {
                 predicted = Some(outcome.predicted);
             }
-            rest = tail;
+            done = done.saturating_add(taken);
+            rest = &rest[taken..];
         }
         Ok(SuffixPrefillOutcome {
             predicted,

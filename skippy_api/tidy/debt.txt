@@ -1,8 +1,0 @@
-# Outstanding clang-tidy debt for Wave 2 (enforced by just skippy-llama-api-tidy).
-skippy-const-native-mutation 1
-skippy-explicit-narrowing 47
-skippy-no-failure-optional 2
-skippy-no-process-wide-state 2
-skippy-no-raw-loops 9
-skippy-no-raw-pointer 50
-skippy-single-call-site 6

@@ -13,7 +13,7 @@
 
 #include "export_buffer.h"
 
-#include "skippy.h"
+#include "llama-stage.h"
 
 #include <cstddef>
 #include <span>
@@ -28,11 +28,11 @@ public:
     /// The descriptor moves with the frame; the source is left as constructed,
     /// so a reused export never reports a frame it handed over.
     PreparedExport(PreparedExport&& other) noexcept
-        : desc(std::exchange(other.desc, skippy_activation_desc{})),
+        : desc(std::exchange(other.desc, llama_activation_frame_desc{})),
           frame_(std::move(other.frame_)) {}
     PreparedExport& operator=(PreparedExport&& other) noexcept {
         frame_ = std::move(other.frame_);
-        desc = std::exchange(other.desc, skippy_activation_desc{});
+        desc = std::exchange(other.desc, llama_activation_frame_desc{});
         return *this;
     }
     PreparedExport(const PreparedExport&) = delete;
@@ -47,7 +47,7 @@ public:
     [[nodiscard]] std::size_t capacity() const noexcept { return frame_.capacity(); }
 
     /// Descriptor shaped for this stage's export; written by the native call.
-    skippy_activation_desc desc{};
+    llama_activation_frame_desc desc{};
 
 private:
     ExportBuffer frame_;

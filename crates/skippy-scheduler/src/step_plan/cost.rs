@@ -84,6 +84,18 @@ pub trait StepCostModel: Send {
     fn set_terms(&mut self, terms: StepCostTerms);
     /// The host's state as this step starts.
     fn note_host(&mut self, host: &HostSample);
+    /// The microbatch its steps are packed in, when it knows one.
+    fn ubatch(&self) -> Option<Ubatch> {
+        None
+    }
+    /// How many mixed steps it has learned from, when it learns from them.
+    fn mixed_observed(&self) -> Option<u64> {
+        None
+    }
+    /// How many decode-only steps it has learned from, when it learns from them.
+    fn decode_observed(&self) -> Option<u64> {
+        None
+    }
 }
 
 /// The cost of a step whose generating rows share it with prompt chunks,
@@ -180,7 +192,12 @@ impl StepCostTerms {
             mixed * tokens,
             depth * rows,
             depth * tokens,
-            ubatch.count(shape.prompt_tokens) as f64,
+            // A step with prompt tokens packs its decode rows into the same microbatches.
+            if shape.prompt_tokens > 0 {
+                ubatch.count(shape.prompt_tokens + shape.decode_rows) as f64
+            } else {
+                0.0
+            },
         ]
     }
 
@@ -374,6 +391,10 @@ impl StepCostModel for FixedStepCost {
     }
 
     fn note_host(&mut self, _host: &HostSample) {}
+
+    fn ubatch(&self) -> Option<Ubatch> {
+        Some(self.ubatch)
+    }
 }
 
 /// The linear terms refitted on every finished step by recursive least
@@ -386,21 +407,44 @@ pub struct OnlineStepCost {
     covariance: [[f64; StepCostTerms::COUNT]; StepCostTerms::COUNT],
     forgetting: f64,
     observed: u64,
+    mixed_observed: u64,
+    decode_observed: u64,
     ubatch: Ubatch,
 }
 
 impl OnlineStepCost {
     /// Feature scales, so every scaled feature is of order one.
     const SCALE: [f64; StepCostTerms::COUNT] = [
-        1.0, 16.0, 2_048.0, 16.0, 1.0, 16.0, 2_048.0, 16.0, 2_048.0, 4.0,
+        1.0, 16.0, 2_048.0, 16.0, 1.0, 16.0, 512.0, 16.0, 2_048.0, 4.0,
     ];
     const SEED_VARIANCE: f64 = 100.0;
+    /// Keep intercepts tight and throughput slopes wide so early PromptOnly/DecodeOnly
+    /// steps adapt slopes instead of blowing `fixed` up and driving `per_decode_row` negative.
+    const FIXED_SEED_VARIANCE: f64 = 16.0;
+    const SLOPE_SEED_VARIANCE: f64 = 4_900.0;
+    const MIXED_FIXED_SEED_VARIANCE: f64 = 16.0;
     /// `ubatch.count(tokens)` is collinear with `tokens` on every multiple of
     /// `ubatch` (512, 1024, 2048). Keep its initial variance tighter so full-step
     /// prompt observations attribute compute cost to `per_prompt_token` instead
     /// of inflating `per_ubatch` and making small chunks look stall-capped.
     const PER_UBATCH_SEED_VARIANCE: f64 = 1.0;
     const PER_UBATCH_INDEX: usize = 9;
+    const SEED_VARIANCES: [f64; StepCostTerms::COUNT] = [
+        Self::FIXED_SEED_VARIANCE,
+        Self::SLOPE_SEED_VARIANCE,
+        Self::SLOPE_SEED_VARIANCE,
+        Self::FIXED_SEED_VARIANCE,
+        Self::MIXED_FIXED_SEED_VARIANCE,
+        Self::MIXED_FIXED_SEED_VARIANCE,
+        Self::SEED_VARIANCE,
+        Self::SEED_VARIANCE,
+        Self::SEED_VARIANCE,
+        Self::PER_UBATCH_SEED_VARIANCE,
+    ];
+    /// Mixed warmup steps clamp innovation symmetrically across all terms so an
+    /// early mixed outlier neither locks mixing out nor dumps residual into `fixed`.
+    const MIXED_WARMUP_STEPS: u64 = 8;
+    const MIXED_WARMUP_INNOVATION_MS: f64 = 25.0;
     const MAX_VARIANCE: f64 = 1.0e4;
     const FORGETTING: f64 = 0.995;
 
@@ -411,13 +455,17 @@ impl OnlineStepCost {
             .zip(Self::SCALE)
             .for_each(|(term, scale)| *term *= scale);
         let mut covariance = [[0.0; StepCostTerms::COUNT]; StepCostTerms::COUNT];
-        (0..StepCostTerms::COUNT).for_each(|i| covariance[i][i] = Self::SEED_VARIANCE);
-        covariance[Self::PER_UBATCH_INDEX][Self::PER_UBATCH_INDEX] = Self::PER_UBATCH_SEED_VARIANCE;
+        Self::SEED_VARIANCES
+            .iter()
+            .enumerate()
+            .for_each(|(i, &variance)| covariance[i][i] = variance);
         Self {
             terms,
             covariance,
             forgetting: Self::FORGETTING,
             observed: 0,
+            mixed_observed: 0,
+            decode_observed: 0,
             ubatch,
         }
     }
@@ -431,9 +479,20 @@ impl OnlineStepCost {
         features
     }
 
+    /// The terms every price is made from, in scaled units. A step that is
+    /// cheaper per token the larger it is fits as a negative `per_ubatch`; the
+    /// fit keeps it, because flooring the term inside the update destabilises
+    /// the fit where `tokens` and microbatch count are collinear, while a price
+    /// must never reward a second microbatch.
+    fn priced_terms(&self) -> [f64; StepCostTerms::COUNT] {
+        let mut terms = self.terms;
+        terms[Self::PER_UBATCH_INDEX] = terms[Self::PER_UBATCH_INDEX].max(0.0);
+        terms
+    }
+
     /// The current terms, in milliseconds per unit.
     pub fn terms(&self) -> StepCostTerms {
-        let mut terms = self.terms;
+        let mut terms = self.priced_terms();
         terms
             .iter_mut()
             .zip(Self::SCALE)
@@ -444,6 +503,14 @@ impl OnlineStepCost {
     pub fn observed(&self) -> u64 {
         self.observed
     }
+
+    pub fn mixed_observed(&self) -> u64 {
+        self.mixed_observed
+    }
+
+    pub fn decode_observed(&self) -> u64 {
+        self.decode_observed
+    }
 }
 
 impl StepCostModel for OnlineStepCost {
@@ -451,7 +518,7 @@ impl StepCostModel for OnlineStepCost {
         let millis: f64 = self
             .scaled_features(shape)
             .iter()
-            .zip(self.terms)
+            .zip(self.priced_terms())
             .map(|(feature, term)| feature * term)
             .sum();
         duration_from_millis(millis)
@@ -469,11 +536,25 @@ impl StepCostModel for OnlineStepCost {
         let gain: [f64; N] = std::array::from_fn(|i| px[i] / denominator);
         let predicted: f64 = x.iter().zip(self.terms).map(|(a, b)| a * b).sum();
         let error = actual.as_secs_f64() * 1_000.0 - predicted;
+        let warmup = shape.is_mixed() && self.mixed_observed < Self::MIXED_WARMUP_STEPS;
+        let error = if warmup {
+            error.clamp(
+                -Self::MIXED_WARMUP_INNOVATION_MS,
+                Self::MIXED_WARMUP_INNOVATION_MS,
+            )
+        } else {
+            error
+        };
         (0..N).for_each(|i| self.terms[i] += gain[i] * error);
+        // Forgetting stretches only the directions the step excites. Dividing the
+        // whole matrix would grow the unexcited mixed directions on every separate
+        // step, until one mixed step moves its terms far on a small error.
+        let stretch = (1.0 / self.forgetting).sqrt();
+        let d: [f64; N] = std::array::from_fn(|i| if x[i] != 0.0 { stretch } else { 1.0 });
         let covariance = self.covariance;
         (0..N).for_each(|i| {
             (0..N).for_each(|j| {
-                self.covariance[i][j] = (covariance[i][j] - gain[i] * px[j]) / self.forgetting;
+                self.covariance[i][j] = (covariance[i][j] - gain[i] * px[j]) * d[i] * d[j];
             });
         });
         (0..N).for_each(|i| {
@@ -483,7 +564,7 @@ impl StepCostModel for OnlineStepCost {
                 self.covariance[j][i] = mean;
             });
         });
-        // Directions the steps do not excite grow by 1/forgetting each step;
+        // A direction every step excites grows by 1/forgetting each step;
         // bound each one alone, so the excited ones keep following change.
         let shrink: [f64; N] = std::array::from_fn(|i| {
             let diagonal = self.covariance[i][i];
@@ -497,6 +578,8 @@ impl StepCostModel for OnlineStepCost {
             (0..N).for_each(|j| self.covariance[i][j] *= shrink[i] * shrink[j]);
         });
         self.observed += 1;
+        self.mixed_observed += u64::from(shape.is_mixed());
+        self.decode_observed += u64::from(shape.decode_rows > 0 && shape.prompts == 0);
     }
 
     fn terms(&self) -> Option<StepCostTerms> {
@@ -512,6 +595,18 @@ impl StepCostModel for OnlineStepCost {
     }
 
     fn note_host(&mut self, _host: &HostSample) {}
+
+    fn ubatch(&self) -> Option<Ubatch> {
+        Some(self.ubatch)
+    }
+
+    fn mixed_observed(&self) -> Option<u64> {
+        Some(self.mixed_observed)
+    }
+
+    fn decode_observed(&self) -> Option<u64> {
+        Some(self.decode_observed)
+    }
 }
 
 /// Where a policy's step costs come from.

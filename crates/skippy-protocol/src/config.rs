@@ -337,6 +337,12 @@ pub enum BatchPolicyKind {
     /// The oldest prompts prefill first, one at a time unless
     /// `prefill_prompts` allows more.
     PromptOrder,
+    /// Setup-aware step partition prioritizing shortest remaining prompts
+    /// first (SSP-S) with online step-cost learning and decode stall capping.
+    ShortestFirst,
+    /// Setup-aware step partition co-finishing each group's prompts together
+    /// behind a hold barrier (SSP-CF) with online step-cost learning.
+    CoFinish,
 }
 
 impl BatchPolicyKind {
@@ -344,6 +350,8 @@ impl BatchPolicyKind {
         match self {
             Self::ArrivalOrder => "arrival_order",
             Self::PromptOrder => "prompt_order",
+            Self::ShortestFirst => "shortest_first",
+            Self::CoFinish => "co_finish",
         }
     }
 }
@@ -517,6 +525,9 @@ pub struct BatchConfig {
     pub prefill_chunk: Option<PrefillChunk>,
     /// Where the shared-prefix checkpoint lands.
     pub checkpoint_align: Option<CheckpointAlign>,
+    /// The most one step may add to each generating request's gap, in
+    /// milliseconds, for the policies that cap it.
+    pub stall_cap_ms: Option<NonZeroU32>,
 }
 
 impl BatchConfig {
@@ -553,6 +564,8 @@ struct BatchConfigWire {
     prefill_shared_tokens: Option<NonZeroU32>,
     #[serde(default)]
     checkpoint_align: Option<CheckpointAlign>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    stall_cap_ms: Option<NonZeroU32>,
 }
 
 impl TryFrom<BatchConfigWire> for BatchConfig {
@@ -579,6 +592,7 @@ impl TryFrom<BatchConfigWire> for BatchConfig {
             wait_sessions: wire.wait_sessions,
             prefill_chunk,
             checkpoint_align: wire.checkpoint_align,
+            stall_cap_ms: wire.stall_cap_ms,
         })
     }
 }
@@ -599,6 +613,7 @@ impl From<BatchConfig> for BatchConfigWire {
             }),
             prefill_shared_tokens: config.prefill_shared_tokens(),
             checkpoint_align: config.checkpoint_align,
+            stall_cap_ms: config.stall_cap_ms,
         }
     }
 }
@@ -1125,6 +1140,28 @@ mod prefill_chunk_tests {
             .is_err()
         );
         assert!(serde_json::from_value::<BatchConfig>(json!({ "unknown": 1 })).is_err());
+    }
+}
+
+#[cfg(test)]
+mod stall_cap_tests {
+    use super::BatchConfig;
+    use serde_json::json;
+    use std::num::NonZeroU32;
+
+    #[test]
+    fn stall_cap_ms_round_trips_and_an_unset_one_stays_off_the_wire() {
+        let config: BatchConfig = serde_json::from_value(json!({ "stall_cap_ms": 120 })).unwrap();
+        assert_eq!(config.stall_cap_ms, NonZeroU32::new(120));
+        assert_eq!(
+            serde_json::to_value(&config).unwrap()["stall_cap_ms"],
+            json!(120)
+        );
+        assert!(serde_json::from_value::<BatchConfig>(json!({ "stall_cap_ms": 0 })).is_err());
+        assert_eq!(
+            serde_json::to_string(&BatchConfig::default()).unwrap(),
+            r#"{"policy":null,"decode_window_us":null,"prefill_window_per_token_us":null,"prefill_prompts":null,"prefill_wait":null,"mixing":null,"wait_sessions":null,"prefill_chunk":null,"prefill_shared_tokens":null,"checkpoint_align":null}"#
+        );
     }
 }
 

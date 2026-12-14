@@ -1,9 +1,8 @@
 use skippy_ffi::native_symbol::{self, NativeSymbol};
 use skippy_ffi::{
-    FEATURE_CLEF_DECISIONS, FEATURE_DEVICE_EVENTS, FEATURE_DIAGNOSTIC_EVENTS, FEATURE_KV_EVENTS,
-    FEATURE_LAYA_DECISIONS, FEATURE_MODEL_LOAD_EVENTS_V2, FEATURE_NATIVE_TRACING,
-    FEATURE_NON_CHAT_WORKLOADS, FEATURE_RUNTIME_EVENT_REPORTER, FEATURE_RUNTIME_EVENTS,
-    FEATURE_SPEECH_RECOGNITION, FEATURE_UNLOAD_EVENTS,
+    FEATURE_DEVICE_EVENTS, FEATURE_DIAGNOSTIC_EVENTS, FEATURE_KV_EVENTS,
+    FEATURE_MODEL_LOAD_EVENTS_V2, FEATURE_RUNTIME_EVENT_REPORTER, FEATURE_RUNTIME_EVENTS,
+    FEATURE_UNLOAD_EVENTS,
 };
 
 use crate::logging::write_native_log_note;
@@ -14,7 +13,7 @@ use crate::runtime_events::abi_features_bitmask;
 /// specific family, and is reported once rather than disabling anything.
 /// It tracks the highest `FEATURE_*` bit `skippy_ffi` defines, family or
 /// not: a bit this build names is not reserved to a future one.
-const MAX_KNOWN_FEATURE_BIT: u32 = 43;
+const MAX_KNOWN_FEATURE_BIT: u32 = 37;
 
 struct FamilySpec {
     bit: u64,
@@ -27,104 +26,42 @@ const FAMILIES: &[FamilySpec] = &[
         bit: FEATURE_RUNTIME_EVENTS,
         name: "runtime_events",
         required_symbols: &[
-            native_symbol::SKIPPY_MODEL_OPEN_WITH_EVENTS,
-            native_symbol::SKIPPY_MODEL_OPEN_FROM_PARTS_WITH_EVENTS,
+            native_symbol::LLAMA_MODEL_LOAD_FROM_FILE_STAGE,
+            native_symbol::LLAMA_MODEL_LOAD_FROM_PARTS_STAGE,
         ],
     },
     FamilySpec {
         bit: FEATURE_RUNTIME_EVENT_REPORTER,
         name: "runtime_event_reporter",
         required_symbols: &[
-            native_symbol::SKIPPY_SET_RUNTIME_EVENT_REPORTER,
-            native_symbol::SKIPPY_CLEAR_RUNTIME_EVENT_REPORTER,
+            native_symbol::LLAMA_SET_RUNTIME_EVENT_CALLBACK,
+            native_symbol::LLAMA_CLEAR_RUNTIME_EVENT_CALLBACK,
         ],
     },
     FamilySpec {
         bit: FEATURE_MODEL_LOAD_EVENTS_V2,
         name: "model_load_events_v2",
-        required_symbols: &[native_symbol::SKIPPY_EMIT_MODEL_LOAD_EVENT_V2],
+        required_symbols: &[native_symbol::LLAMA_EMIT_RUNTIME_EVENT_V1],
     },
     FamilySpec {
         bit: FEATURE_KV_EVENTS,
         name: "kv_events",
-        required_symbols: &[native_symbol::SKIPPY_EMIT_KV_EVENT],
+        required_symbols: &[native_symbol::LLAMA_EMIT_RUNTIME_EVENT_V1],
     },
     FamilySpec {
         bit: FEATURE_DEVICE_EVENTS,
         name: "device_events",
-        required_symbols: &[native_symbol::SKIPPY_EMIT_DEVICE_EVENT],
+        required_symbols: &[native_symbol::LLAMA_EMIT_RUNTIME_EVENT_V1],
     },
     FamilySpec {
         bit: FEATURE_DIAGNOSTIC_EVENTS,
         name: "diagnostic_events",
-        required_symbols: &[native_symbol::SKIPPY_EMIT_DIAGNOSTIC_EVENT],
+        required_symbols: &[native_symbol::LLAMA_EMIT_RUNTIME_EVENT_V1],
     },
     FamilySpec {
         bit: FEATURE_UNLOAD_EVENTS,
         name: "unload_events",
-        required_symbols: &[native_symbol::SKIPPY_EMIT_UNLOAD_EVENT],
-    },
-    FamilySpec {
-        bit: FEATURE_NON_CHAT_WORKLOADS,
-        name: "non_chat_workloads",
-        required_symbols: &[
-            native_symbol::SKIPPY_MODEL_WORKLOAD_INFO_V1,
-            native_symbol::SKIPPY_SESSION_EMBED,
-            native_symbol::SKIPPY_SESSION_EMBED_BATCH,
-            native_symbol::SKIPPY_SESSION_EMBED_BATCH_CAPACITY,
-            native_symbol::SKIPPY_SESSION_RERANK,
-            native_symbol::SKIPPY_SESSION_ENCODE_PROMPT,
-        ],
-    },
-    FamilySpec {
-        bit: FEATURE_LAYA_DECISIONS,
-        name: "laya_decisions",
-        required_symbols: &[
-            native_symbol::SKIPPY_LAYA_MODEL_OPEN,
-            native_symbol::SKIPPY_LAYA_MODEL_FREE,
-            native_symbol::SKIPPY_LAYA_MODEL_INFO_V1,
-            native_symbol::SKIPPY_LAYA_MODEL_MEMORY_V1,
-            native_symbol::SKIPPY_LAYA_TOKENIZE,
-            native_symbol::SKIPPY_LAYA_READ,
-        ],
-    },
-    FamilySpec {
-        bit: FEATURE_CLEF_DECISIONS,
-        name: "clef_decisions",
-        required_symbols: &[
-            native_symbol::SKIPPY_CLEF_MODEL_OPEN,
-            native_symbol::SKIPPY_CLEF_MODEL_FREE,
-            native_symbol::SKIPPY_CLEF_MODEL_INFO_V1,
-            native_symbol::SKIPPY_CLEF_MODEL_DECISION_METADATA,
-            native_symbol::SKIPPY_CLEF_PLAN,
-            native_symbol::SKIPPY_CLEF_READ,
-        ],
-    },
-    FamilySpec {
-        bit: FEATURE_SPEECH_RECOGNITION,
-        name: "speech_recognition",
-        required_symbols: &[
-            native_symbol::SKIPPY_ASR_MODEL_OPEN,
-            native_symbol::SKIPPY_ASR_MODEL_FREE,
-            native_symbol::SKIPPY_ASR_MODEL_INFO_V1,
-            native_symbol::SKIPPY_ASR_DECODE_AUDIO,
-            native_symbol::SKIPPY_ASR_SAMPLES_FREE,
-            native_symbol::SKIPPY_ASR_TRANSCRIBE,
-            native_symbol::SKIPPY_ASR_RESULT_SEGMENT_COUNT,
-            native_symbol::SKIPPY_ASR_RESULT_SEGMENT_V1,
-            native_symbol::SKIPPY_ASR_RESULT_LANGUAGE,
-            native_symbol::SKIPPY_ASR_RESULT_DURATION_SECONDS,
-            native_symbol::SKIPPY_ASR_RESULT_FREE,
-        ],
-    },
-    FamilySpec {
-        bit: FEATURE_NATIVE_TRACING,
-        name: "native_tracing",
-        required_symbols: &[
-            native_symbol::SKIPPY_SET_NATIVE_SPAN_CALLBACK,
-            native_symbol::SKIPPY_SET_GPU_COMMAND_TIMING_CALLBACK,
-            native_symbol::SKIPPY_SET_TRACE_TAG,
-        ],
+        required_symbols: &[native_symbol::LLAMA_EMIT_RUNTIME_EVENT_V1],
     },
 ];
 
@@ -184,10 +121,9 @@ pub(crate) fn build_report(
 }
 
 /// Probes the loaded native runtime's family bit+symbol groups
-/// (bits 24, 31-37, and 40), logging one bounded health record per malformed
-/// family plus at most one for reserved bits. Callers must have already
-/// confirmed exact ABI compatibility; this probe never runs that check
-/// itself.
+/// (bits 24, 31-36), logging one bounded health record per malformed family plus
+/// at most one for reserved bits. Callers must have already confirmed exact
+/// ABI compatibility; this probe never runs that check itself.
 pub fn probe_capabilities() -> CapabilityReport {
     if !skippy_ffi::native_runtime_loaded() {
         return CapabilityReport::default();
@@ -206,45 +142,42 @@ pub fn probe_capabilities() -> CapabilityReport {
 mod tests {
     use super::*;
 
-    const WORKLOAD_SYMBOLS: &[&[u8]] = &[
-        b"skippy_model_workload_info_v1\0",
-        b"skippy_session_embed\0",
-        b"skippy_session_embed_batch\0",
-        b"skippy_session_embed_batch_capacity\0",
-        b"skippy_session_rerank\0",
-        b"skippy_session_encode_prompt\0",
+    const RUNTIME_EVENT_REPORTER_SYMBOLS: &[&[u8]] = &[
+        b"llama_set_runtime_event_callback\0",
+        b"llama_clear_runtime_event_callback\0",
     ];
 
     #[test]
-    fn complete_workload_family_checks_all_exports_without_reserved_warning() {
+    fn complete_reporter_family_checks_all_exports_without_reserved_warning() {
         let checked = std::cell::RefCell::new(Vec::new());
-        let report = build_report(FEATURE_NON_CHAT_WORKLOADS, |symbol| {
+        let report = build_report(FEATURE_RUNTIME_EVENT_REPORTER, |symbol| {
             checked.borrow_mut().push(symbol.name().to_vec());
-            WORKLOAD_SYMBOLS.contains(&symbol.name())
+            RUNTIME_EVENT_REPORTER_SYMBOLS.contains(&symbol.name())
         });
-        assert_eq!(report.confirmed, FEATURE_NON_CHAT_WORKLOADS);
+        assert_eq!(report.confirmed, FEATURE_RUNTIME_EVENT_REPORTER);
         assert!(report.health_messages.is_empty());
-        assert_eq!(*checked.borrow(), WORKLOAD_SYMBOLS);
+        assert_eq!(*checked.borrow(), RUNTIME_EVENT_REPORTER_SYMBOLS);
     }
 
     #[test]
-    fn each_missing_workload_export_disables_only_the_workload_family() {
-        for missing in WORKLOAD_SYMBOLS {
-            let report = build_report(FEATURE_NON_CHAT_WORKLOADS | FEATURE_KV_EVENTS, |symbol| {
-                symbol.name() != *missing
-            });
-            assert!(!report.family_confirmed(FEATURE_NON_CHAT_WORKLOADS));
+    fn each_missing_reporter_export_disables_only_its_family() {
+        for missing in RUNTIME_EVENT_REPORTER_SYMBOLS {
+            let report = build_report(
+                FEATURE_RUNTIME_EVENT_REPORTER | FEATURE_KV_EVENTS,
+                |symbol| symbol.name() != *missing,
+            );
+            assert!(!report.family_confirmed(FEATURE_RUNTIME_EVENT_REPORTER));
             assert!(report.family_confirmed(FEATURE_KV_EVENTS));
             assert_eq!(report.health_messages.len(), 1);
-            assert!(report.health_messages[0].contains("non_chat_workloads"));
+            assert!(report.health_messages[0].contains("runtime_event_reporter"));
             assert!(!report.health_messages[0].contains("reserved"));
         }
     }
 
     #[test]
-    fn unadvertised_workload_family_does_not_resolve_its_exports() {
+    fn unadvertised_reporter_family_does_not_resolve_its_exports() {
         let report = build_report(FEATURE_KV_EVENTS, |symbol| {
-            assert!(!WORKLOAD_SYMBOLS.contains(&symbol.name()));
+            assert!(!RUNTIME_EVENT_REPORTER_SYMBOLS.contains(&symbol.name()));
             true
         });
         assert_eq!(report.confirmed, FEATURE_KV_EVENTS);
@@ -254,10 +187,10 @@ mod tests {
     #[test]
     fn the_bit_after_the_highest_known_bit_remains_reserved() {
         let report = build_report(
-            FEATURE_NON_CHAT_WORKLOADS | (1 << (MAX_KNOWN_FEATURE_BIT + 1)),
+            FEATURE_KV_EVENTS | (1 << (MAX_KNOWN_FEATURE_BIT + 1)),
             |_| true,
         );
-        assert!(report.family_confirmed(FEATURE_NON_CHAT_WORKLOADS));
+        assert!(report.family_confirmed(FEATURE_KV_EVENTS));
         assert_eq!(report.health_messages.len(), 1);
         assert!(report.health_messages[0].contains("reserved"));
     }
@@ -265,9 +198,7 @@ mod tests {
     #[test]
     fn named_non_family_bits_are_not_reported_as_reserved() {
         let report = build_report(
-            FEATURE_KV_EVENTS
-                | skippy_ffi::FEATURE_SYSTEM_ONE
-                | skippy_ffi::FEATURE_CACHEGEN_KV_PAGE,
+            FEATURE_KV_EVENTS | skippy_ffi::FEATURE_CACHEGEN_KV_PAGE,
             |_| true,
         );
         assert_eq!(report.confirmed, FEATURE_KV_EVENTS);
@@ -276,55 +207,35 @@ mod tests {
 
     #[test]
     fn max_known_feature_bit_is_the_highest_bit_skippy_ffi_defines() {
-        // The generated bindings are the source of truth for feature bits:
-        // enum members appear as `skippy_feature` discriminants and bits 31+
-        // as `skippy_ffi_bridge_feature_*` u64 constants. Every spelling must
-        // be read, not skipped: a guard that drops a form it does not
-        // recognise stops guarding exactly when a new bit is written
-        // differently.
-        let bindings = std::fs::read_to_string(concat!(
+        // `skippy-ffi/src/abi.rs` is the source of truth for advertised capability
+        // feature bits (`pub const FEATURE_*: u64 = 1 << N;`).
+        let abi_src = std::fs::read_to_string(concat!(
             env!("CARGO_MANIFEST_DIR"),
-            "/../skippy-ffi/src/bindings/skippy.rs"
+            "/../skippy-ffi/src/abi.rs"
         ))
-        .expect("skippy-ffi's generated bindings are in the workspace");
-        let mut highest_bit: Option<u64> = None;
-        let mut in_feature_enum = false;
-        for line in bindings.lines().map(str::trim) {
-            if line.starts_with("pub enum skippy_feature") {
-                in_feature_enum = true;
-                continue;
-            }
-            if in_feature_enum {
-                if line.starts_with('}') {
-                    in_feature_enum = false;
-                    continue;
-                }
-                let value = line
-                    .strip_suffix(',')
-                    .and_then(|variant| variant.split_once(" = "))
-                    .map(|(_, value)| value);
-                let Some(value) = value else {
-                    panic!("cannot read feature enum discriminant from `{line}`");
-                };
-                let value = value.parse::<u64>().unwrap_or_else(|_| {
-                    panic!("cannot read feature enum discriminant from `{line}`")
-                });
-                let bit = 63_u64 - u64::from(value.leading_zeros());
-                highest_bit = Some(highest_bit.unwrap_or(0).max(bit));
-            } else if let Some((_, value)) = line
-                .strip_prefix("pub const skippy_ffi_bridge_feature_")
+        .expect("skippy-ffi's abi module is in the workspace");
+        let mut highest_bit: Option<u32> = None;
+        for line in abi_src.lines().map(str::trim) {
+            if let Some((_, rhs)) = line
+                .strip_prefix("pub const FEATURE_")
                 .and_then(|rest| rest.split_once(": u64 = "))
             {
-                let value = value.strip_suffix(';').unwrap_or(value);
-                let value = value
-                    .parse::<u64>()
-                    .unwrap_or_else(|_| panic!("cannot read bridged feature bit from `{line}`"));
-                let bit = 63_u64 - u64::from(value.leading_zeros());
+                let expr = rhs.strip_suffix(';').unwrap_or(rhs).trim();
+                let bit = if let Some(shift) = expr.strip_prefix("1 << ") {
+                    shift
+                        .trim()
+                        .parse::<u32>()
+                        .unwrap_or_else(|_| panic!("cannot parse feature shift from `{line}`"))
+                } else {
+                    let value = expr
+                        .parse::<u64>()
+                        .unwrap_or_else(|_| panic!("cannot parse feature bit from `{line}`"));
+                    63_u32 - value.leading_zeros()
+                };
                 highest_bit = Some(highest_bit.unwrap_or(0).max(bit));
             }
         }
-        let highest = u32::try_from(highest_bit.expect("skippy-ffi defines feature bits"))
-            .expect("feature bits fit in u32");
+        let highest = highest_bit.expect("skippy-ffi defines feature bits");
         assert_eq!(
             highest, MAX_KNOWN_FEATURE_BIT,
             "a new FEATURE_* bit in skippy-ffi must raise MAX_KNOWN_FEATURE_BIT, \
@@ -348,11 +259,12 @@ mod tests {
 
     #[test]
     fn incomplete_symbols_disable_only_that_family() {
-        let report = build_report(FEATURE_KV_EVENTS | FEATURE_DEVICE_EVENTS, |symbol| {
-            symbol.name() != b"skippy_emit_kv_event\0"
-        });
+        let report = build_report(
+            FEATURE_KV_EVENTS | FEATURE_RUNTIME_EVENT_REPORTER,
+            |symbol| symbol.name() != b"llama_emit_runtime_event_v1\0",
+        );
         assert!(!report.family_confirmed(FEATURE_KV_EVENTS));
-        assert!(report.family_confirmed(FEATURE_DEVICE_EVENTS));
+        assert!(report.family_confirmed(FEATURE_RUNTIME_EVENT_REPORTER));
         assert_eq!(report.health_messages.len(), 1);
         assert!(report.health_messages[0].contains("kv_events"));
     }
@@ -361,7 +273,7 @@ mod tests {
     fn independent_families_probe_independently() {
         let report = build_report(
             FEATURE_RUNTIME_EVENTS | FEATURE_RUNTIME_EVENT_REPORTER | FEATURE_UNLOAD_EVENTS,
-            |symbol| symbol.name() != b"skippy_set_runtime_event_reporter\0",
+            |symbol| symbol.name() != b"llama_set_runtime_event_callback\0",
         );
         assert!(report.family_confirmed(FEATURE_RUNTIME_EVENTS));
         assert!(!report.family_confirmed(FEATURE_RUNTIME_EVENT_REPORTER));

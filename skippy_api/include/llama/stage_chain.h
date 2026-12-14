@@ -8,16 +8,17 @@
 /// the caller's decision, expressed as a compile-time sink: the library never
 /// guesses whether that means pool it, sample it, or drop it.
 
+#include "llama-stage.h"
 #include "llama/prepared_export.h"
 #include "llama/staged.h"
 #include "stage_plan.h"
 #include "stage_sink.h"
 
-#include "skippy.h"
-
 #include <concepts>
 #include <cstddef>
 #include <expected>
+#include <functional>
+#include <optional>
 #include <ranges>
 #include <span>
 #include <string>
@@ -52,7 +53,7 @@ public:
     /// Clears every stage's session state so the chain can be re-prefilled.
     /// The reset is not free, so streaming callers keep feeding the chain
     /// instead of resetting between continuation steps.
-    [[nodiscard]] std::optional<StagedFailure> reset();
+    [[nodiscard]] std::expected<void, StagedFailure> reset();
 
 private:
     struct Stage {
@@ -62,10 +63,9 @@ private:
         PreparedExport out;
     };
 
-    [[nodiscard]] std::expected<void, StagedFailure> run_stage(std::size_t index,
-                                                               std::span<const llama_token> tokens,
-                                                               const PreparedExport* input,
-                                                               std::size_t hint);
+    [[nodiscard]] std::expected<void, StagedFailure>
+    run_stage(std::size_t index, std::span<const llama_token> tokens,
+              std::optional<std::reference_wrapper<const PreparedExport>> input, std::size_t hint);
 
     std::vector<Stage> stages_;
 };
@@ -76,12 +76,13 @@ std::expected<void, StagedFailure> StageChain::prefill(std::span<const llama_tok
     if (stages_.empty()) {
         return std::unexpected(StagedFailure{.status = 0, .message = "chain is empty"});
     }
-    if (auto result = run_stage(0, tokens, nullptr, frame_hint); !result) {
+    if (auto result = run_stage(0, tokens, std::nullopt, frame_hint); !result) {
         return std::unexpected(result.error());
     }
     for (const std::size_t index : std::views::iota(std::size_t{1}, stages_.size())) {
         // Hand the previous stage's buffer over directly: no copy, no new frame.
-        if (auto result = run_stage(index, tokens, &stages_[index - 1].out, frame_hint); !result) {
+        if (auto result = run_stage(index, tokens, std::cref(stages_[index - 1].out), frame_hint);
+            !result) {
             return std::unexpected(result.error());
         }
         // An empty export from the final stage is the model's real answer:

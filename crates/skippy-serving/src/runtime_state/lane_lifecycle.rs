@@ -688,7 +688,7 @@ impl RuntimeState {
         session_id: &str,
         cache_seq_id: i32,
         token_count: u64,
-    ) -> Result<()> {
+    ) -> Result<skippy_runtime::ResidentSaveOutcome> {
         self.session(session_id)?
             .save_prefix(cache_seq_id, token_count)
     }
@@ -743,8 +743,17 @@ impl RuntimeState {
         &mut self,
         session_id: &str,
         cache_seq_id: i32,
-    ) -> Result<()> {
+    ) -> Result<skippy_runtime::ResidentDropOutcome> {
         self.active_session(session_id)?.drop_sequence(cache_seq_id)
+    }
+
+    pub fn drop_resident_prefix_sequences(
+        &mut self,
+        session_id: &str,
+        cache_seq_ids: &[i32],
+    ) -> Result<skippy_runtime::ResidentDropOutcome> {
+        self.active_session(session_id)?
+            .drop_sequences(cache_seq_ids)
     }
 
     pub fn memory_used_cells(&mut self, session_id: &str) -> Result<u64> {

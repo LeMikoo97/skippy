@@ -21,6 +21,7 @@ namespace skippy::llama {
 // llama_batch_init() hands back the struct by value with heap-owned arrays;
 // the owner here is heap-allocated too so the unique_ptr can hold it, and the
 // deleter frees both. See allocate_embedding_batch for why the owner comes first.
+// NOLINTNEXTLINE(skippy-no-raw-pointer): std::unique_ptr custom deleter for heap-allocated llama_batch
 inline constexpr auto embedding_batch_deleter = [](llama_batch* batch) noexcept {
 #ifdef __clang__
 #pragma clang diagnostic push

@@ -1,7 +1,13 @@
+pub use skippy::{
+    RealizedStagePlan, ResidentDropOutcome, ResidentSaveOutcome, RuntimeEventV1, StageLayerRange,
+    StagePlannerConfig, StagePlannerError, StagePlannerErrorKind, StagePlannerProfile,
+    StagePlannerTensor, StageProfileFrontier, StageStateAccess, StageStateEffectRecord,
+    StageStateKind, StageStateResidency, StageValueBinding, parse_stage_state_kind,
+    plan_gguf_stages,
+};
 pub use skippy_ffi::Status;
-#[cfg(test)]
-pub(crate) use skippy_ffi::TensorRole;
 
+mod abi_parity;
 mod activation;
 mod capability_probe;
 mod chat_sampling_metadata;
@@ -62,7 +68,6 @@ pub use dflash::{
     frame_has_dflash_features,
 };
 pub use error::NativeError;
-pub(crate) use error::ensure_ok;
 pub use gguf_writer::{
     ModelInfo, write_gguf_from_parts, write_gguf_from_parts_consuming,
     write_gguf_metadata_from_parts,
@@ -100,8 +105,9 @@ pub use runtime_events::{
     RuntimeEventFailureCode, RuntimeEventKind, RuntimeEventProgressUnit, next_operation_id,
 };
 pub use session::{DecodeBatchRequest, StageSession, VerifyRollbackCounts};
+pub use skippy::TensorRole;
+pub use skippy::{MAX_DRY_SEQUENCE_BREAKER_BYTES, MTP_MAX_DRAFT_TOKENS};
 pub use skippy_ffi::LoadMode as RuntimeLoadMode;
-pub use skippy_ffi::MAX_DRY_SEQUENCE_BREAKER_BYTES;
 pub use skippy_ffi::{
     ACTIVATION_FRAME_VERSION, ACTIVATION_IDENTITY_BYTES, ACTIVATION_MAX_DIMS, ACTIVATION_MAX_PARTS,
     ACTIVATION_PART_OPTIONAL,
@@ -128,7 +134,9 @@ pub use skippy_ffi::{
 // Native renderer identity. Re-exported so callers can fingerprint a chat-template
 // render (for example a rendered-prompt probe) without taking a direct dependency
 // on the raw ABI crate.
-pub use skippy_ffi::{ABI_VERSION_MAJOR, ABI_VERSION_MINOR, ABI_VERSION_PATCH, MAX_TOP_LOGPROBS};
+pub use skippy_ffi::{ABI_VERSION_MAJOR, ABI_VERSION_MINOR, ABI_VERSION_PATCH};
+/// Alternatives recorded per sampled token (`top_logprobs`).
+pub const MAX_TOP_LOGPROBS: usize = skippy::MAX_TOP_LOGPROBS as usize;
 pub use types::{
     ACTIVATION_BOUNDARY_DESC_VERSION, ActivationBoundaryDesc, ActivationDesc, ActivationFrame,
     ActivationPartDesc, ChatReasoningFormat, ChatTemplateJsonOptions, ChatTemplateJsonResult,
@@ -141,10 +149,73 @@ pub use types::{
 };
 
 #[cfg(feature = "dynamic-native-runtime")]
-pub use skippy_ffi::{
-    NativeRuntimeLoadError, load_native_runtime_libraries, load_native_runtime_library,
-    native_runtime_loaded,
-};
+pub use skippy_ffi::{NativeRuntimeLoadError, native_runtime_loaded};
+
+/// Loads a native runtime library, then binds the llama.cpp entry points
+/// skippy_api's backend calls to it. The load has the contract of
+/// `skippy_ffi::load_native_runtime_library`; a library that passes it but
+/// lacks an entry point this build's `skippy_llama` needs fails here, so an
+/// incompatible runtime is reported where it loads rather than aborting at
+/// its first use.
+///
+/// # Safety
+///
+/// The caller must ensure the library is a Skippy native runtime built for
+/// the running Skippy version and Skippy ABI. Loading an arbitrary library
+/// can bind incompatible C symbols and cause undefined behavior in later FFI
+/// calls.
+#[cfg(feature = "dynamic-native-runtime")]
+pub unsafe fn load_native_runtime_library(
+    path: impl AsRef<std::path::Path>,
+) -> Result<(), skippy_ffi::NativeRuntimeLoadError> {
+    unsafe { skippy_ffi::load_native_runtime_library(path)? };
+    bind_skippy_api()
+}
+
+/// Loads native runtime libraries, then binds the llama.cpp entry points
+/// skippy_api's backend calls to them. The load has the contract of
+/// `skippy_ffi::load_native_runtime_libraries`; a set that passes it but
+/// lacks an entry point this build's `skippy_llama` needs fails here, so an
+/// incompatible runtime is reported where it loads rather than aborting at
+/// its first use.
+///
+/// # Safety
+///
+/// The caller must ensure every library belongs to the same Skippy native
+/// runtime artifact for the running Skippy version and Skippy ABI. Loading
+/// arbitrary libraries can bind incompatible C symbols and cause undefined
+/// behavior in later FFI calls.
+#[cfg(feature = "dynamic-native-runtime")]
+pub unsafe fn load_native_runtime_libraries<I, P>(
+    paths: I,
+) -> Result<(), skippy_ffi::NativeRuntimeLoadError>
+where
+    I: IntoIterator<Item = P>,
+    P: AsRef<std::path::Path>,
+{
+    unsafe { skippy_ffi::load_native_runtime_libraries(paths)? };
+    bind_skippy_api()
+}
+
+/// `skippy_llama` is linked in with every llama.cpp entry point behind a
+/// function pointer (`skippy-sys/dynamic-loader`); point them at the runtime
+/// that just loaded. skippy-ffi already rejected the library unless it exports
+/// the skippy ABI, so a failure here means a runtime that does not match the
+/// skippy_api compiled into this binary. The stub table names what is missing
+/// on stderr.
+#[cfg(feature = "dynamic-native-runtime")]
+fn bind_skippy_api() -> Result<(), skippy_ffi::NativeRuntimeLoadError> {
+    if skippy::bind_dynamic_runtime(|name: &std::ffi::CStr| {
+        skippy_ffi::lookup_loaded_symbol(name.to_bytes_with_nul())
+    }) {
+        Ok(())
+    } else {
+        Err(skippy_ffi::NativeRuntimeLoadError::Load(
+            "native runtime does not export every llama.cpp entry point skippy_api needs"
+                .to_string(),
+        ))
+    }
+}
 
 #[cfg(test)]
 use error::format_skippy_error;

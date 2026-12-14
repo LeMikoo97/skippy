@@ -4,15 +4,7 @@ use super::*;
 /// Serial decode accepts an explicit decode phase with a matching live position.
 #[test]
 fn serial_decode_accepts_explicit_phase_and_matching_position() {
-    let mut session = StageSession {
-        raw: ptr::null_mut(),
-        token_count: 4,
-        terminal_stage: true,
-        batched_activation_exports: true,
-        dflash: None,
-        dflash_split: None,
-        _model_owner: None,
-    };
+    let mut session = StageSession::detached_with(4, true, true, true);
     let request = IterationBatchRequest {
         session: &mut session,
         token_ids: &[7],
@@ -30,15 +22,7 @@ fn serial_decode_accepts_explicit_phase_and_matching_position() {
 #[test]
 fn serial_decode_accepts_framed_origin_for_recurrent_downstream_stage() {
     for positions in [&[][..], &[0][..]] {
-        let mut session = StageSession {
-            raw: ptr::null_mut(),
-            token_count: 0,
-            terminal_stage: true,
-            batched_activation_exports: true,
-            dflash: None,
-            dflash_split: None,
-            _model_owner: None,
-        };
+        let mut session = StageSession::detached_with(0, true, true, true);
         let frame = ActivationFrame {
             desc: activation_desc(1),
             payload: vec![1],
@@ -66,15 +50,7 @@ fn serial_decode_rejects_invalid_decode_shapes() {
         (4, &[7][..], &[3][..], true),
         (4, &[7][..], &[][..], false),
     ] {
-        let mut session = StageSession {
-            raw: ptr::null_mut(),
-            token_count: session_tokens,
-            terminal_stage: true,
-            batched_activation_exports: true,
-            dflash: None,
-            dflash_split: None,
-            _model_owner: None,
-        };
+        let mut session = StageSession::detached_with(session_tokens, true, true, true);
         let request = IterationBatchRequest {
             session: &mut session,
             token_ids,
@@ -92,15 +68,7 @@ fn serial_decode_rejects_invalid_decode_shapes() {
 /// A single-token prefill tail retains prefill semantics.
 #[test]
 fn one_token_prefill_tail_is_explicitly_not_decode() {
-    let mut session = StageSession {
-        raw: ptr::null_mut(),
-        token_count: 4,
-        terminal_stage: true,
-        batched_activation_exports: true,
-        dflash: None,
-        dflash_split: None,
-        _model_owner: None,
-    };
+    let mut session = StageSession::detached_with(4, true, true, true);
     let request = IterationBatchRequest {
         session: &mut session,
         token_ids: &[7],
@@ -116,15 +84,7 @@ fn one_token_prefill_tail_is_explicitly_not_decode() {
 /// Intermediate stages do not fabricate sampled-token outputs.
 #[test]
 fn serial_iteration_omits_samples_for_intermediate_stages() {
-    let mut session = StageSession {
-        raw: ptr::null_mut(),
-        token_count: 4,
-        terminal_stage: false,
-        batched_activation_exports: true,
-        dflash: None,
-        dflash_split: None,
-        _model_owner: None,
-    };
+    let mut session = StageSession::detached_with(4, false, false, true);
     let request = IterationBatchRequest {
         session: &mut session,
         token_ids: &[7],
@@ -141,34 +101,33 @@ fn serial_iteration_omits_samples_for_intermediate_stages() {
 /// Sparse samples retain their explicit indexes within the original request batch.
 #[test]
 fn sparse_iteration_samples_preserve_explicit_request_indexes() -> anyhow::Result<()> {
-    let samples = collect_iteration_samples(3, 2, &[0, 2, 0], &[41, 99, 0])?;
+    let samples = collect_iteration_samples(3, 2, &[0, 2, 0], &[41, 99, 0], &[false, true, false])?;
 
     assert_eq!(samples[0].request_index, 0);
     assert_eq!(samples[0].predicted_token, 41);
+    assert!(!samples[0].is_eog);
     assert_eq!(samples[1].request_index, 2);
     assert_eq!(samples[1].predicted_token, 99);
+    assert!(samples[1].is_eog);
     Ok(())
 }
 
 /// Duplicate or out-of-range native sample indexes fail validation.
 #[test]
 fn iteration_samples_reject_duplicate_or_out_of_range_indexes() {
-    assert!(collect_iteration_samples(3, 2, &[1, 1], &[41, 99]).is_err());
-    assert!(collect_iteration_samples(3, 1, &[3], &[41]).is_err());
-    assert!(collect_iteration_samples(3, 4, &[0, 1, 2, 0], &[1, 2, 3, 4]).is_err());
+    assert!(collect_iteration_samples(3, 2, &[1, 1], &[41, 99], &[false, false]).is_err());
+    assert!(collect_iteration_samples(3, 1, &[3], &[41], &[false]).is_err());
+    assert!(collect_iteration_samples(3, 4, &[0, 1, 2, 0], &[1, 2, 3, 4], &[false; 4]).is_err());
 }
 
 /// A session without a native handle for batch validation and accounting.
 fn batch_session(terminal_stage: bool, batched_activation_exports: bool) -> StageSession {
-    StageSession {
-        raw: ptr::null_mut(),
-        token_count: 0,
+    StageSession::detached_with(
+        0,
+        terminal_stage,
         terminal_stage,
         batched_activation_exports,
-        dflash: None,
-        dflash_split: None,
-        _model_owner: None,
-    }
+    )
 }
 
 /// Construct one decode request with explicit sampling and phase metadata.
@@ -250,14 +209,30 @@ fn optional_activation_parts_always_run_one_at_a_time() {
     )));
 }
 
+fn empty_activation_frame_desc() -> skippy::ActivationFrameDescriptor {
+    skippy::ActivationFrameDescriptor {
+        version: crate::ACTIVATION_FRAME_VERSION,
+        producer_stage_index: 0,
+        layer_start: 0,
+        layer_end: 1,
+        token_count: 1,
+        sequence_count: 1,
+        frontier_identity: [0; crate::ACTIVATION_IDENTITY_BYTES],
+        parts: Vec::new(),
+        payload_bytes: 0,
+    }
+}
+
 fn batch_output(count: usize) -> RawIterationOutput {
     RawIterationOutput {
-        output_descs: vec![empty_raw_activation_desc(); count],
+        producer_stage_index: 0,
+        stage_range: skippy::StageLayerRange { start: 0, end: 1 },
+        planned_outputs: vec![empty_activation_frame_desc(); count],
         output_payloads: vec![Vec::new(); count],
-        output_bytes: vec![0; count],
         sampled_output_count: 0,
         sampled_request_indexes: vec![0; count],
         predicted_tokens: vec![0; count],
+        sampled_is_eog: vec![false; count],
         score_outputs: Vec::new(),
     }
 }
@@ -314,13 +289,13 @@ fn invalid_sample_indexes_preserve_all_session_positions() {
 fn oversized_activation_preserves_the_completed_batch() {
     let mut session = batch_session(false, true);
     let mut outputs = batch_output(1);
-    outputs.output_bytes[0] = 1;
+    outputs.planned_outputs[0].payload_bytes = 1;
     let error = outputs
         .finish(&mut [decode_request(&mut session, None)])
         .err()
         .expect("oversized frame");
     assert_eq!(session.token_count, 1);
-    assert_batch_error(error, 1, "exceeds its buffer");
+    assert_batch_error(error, 1, "does not match descriptor payload_bytes");
 }
 
 #[test]

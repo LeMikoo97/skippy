@@ -755,12 +755,8 @@ impl StageModel {
         }
         let api = skippy_ffi::llama_draft::llama_draft_api()
             .ok_or_else(|| anyhow!("native runtime does not export the draft-context API"))?;
-        let probe = self.create_session()?;
-        let target_ctx: *mut Opaque =
-            unsafe { skippy_ffi::skippy_session_llama_context(probe.raw) }.cast();
-        if target_ctx.is_null() {
-            bail!("target session has no llama context");
-        }
+        let mut probe = self.create_session()?;
+        let target_ctx = probe.llama_context_ptr()?;
         let target_model = unsafe { (api.get_model)(target_ctx) };
         let n_embd = usize::try_from(unsafe { (api.model_n_embd)(target_model) })
             .ok()
@@ -784,7 +780,7 @@ impl StageModel {
             encoding,
         };
         if !layers.is_empty() {
-            super::refresh_target_program(&probe)?;
+            super::refresh_target_program(&mut probe)?;
         }
         drop(probe);
         self.install_dflash_capture(Arc::new(Mutex::new(capture)))?;
@@ -919,15 +915,9 @@ mod tests {
     }
 
     fn session_with_captured(rows: DFlashFeatureRows) -> StageSession {
-        StageSession {
-            raw: std::ptr::null_mut(),
-            token_count: 0,
-            terminal_stage: false,
-            batched_activation_exports: true,
-            dflash: None,
-            dflash_split: Some(Box::new(DFlashSplitSession::with_captured(rows))),
-            _model_owner: None,
-        }
+        let mut session = StageSession::detached_with(0, false, false, true);
+        session.dflash_split = Some(Box::new(DFlashSplitSession::with_captured(rows)));
+        session
     }
 
     #[test]
@@ -1023,15 +1013,7 @@ mod tests {
 
     #[test]
     fn a_session_outside_split_dflash_ignores_the_mark() {
-        let mut session = StageSession {
-            raw: std::ptr::null_mut(),
-            token_count: 0,
-            terminal_stage: false,
-            batched_activation_exports: true,
-            dflash: None,
-            dflash_split: None,
-            _model_owner: None,
-        };
+        let mut session = StageSession::detached_with(0, false, false, true);
         session.dflash_mark_unattended(true);
         assert!(session.dflash_split.is_none());
     }
@@ -1178,15 +1160,9 @@ mod tests {
     fn drafting_session(input_layer: Option<(u32, usize)>) -> StageSession {
         let mut link = super::super::DFlashSessionLink::detached(0);
         link.input_layer = input_layer;
-        StageSession {
-            raw: std::ptr::null_mut(),
-            token_count: 0,
-            terminal_stage: true,
-            batched_activation_exports: true,
-            dflash: Some(link),
-            dflash_split: None,
-            _model_owner: None,
-        }
+        let mut session = StageSession::detached_with(0, true, false, true);
+        session.dflash = Some(link);
+        session
     }
 
     #[test]

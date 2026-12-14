@@ -14,5 +14,7 @@
 
 #include "ggml.h"
 #include "llama.h"
+#include "llama-stage.h"
+#include "llama-state.h"
 
 #endif /* SKIPPY_FFI_BINDGEN_LLAMA_UPSTREAM_WRAPPER_H */

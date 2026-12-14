@@ -306,8 +306,9 @@ skippy-llama-api-tidy *CHECKS="":
       -DSKIPPY_LLAMA_SOURCE_DIR="{{absolute_path(llama_dir)}}"
     # Only the sources this configure compiled. src/platform/ holds one file
     # per OS and CMake selects exactly one, so a bare `find src` would hand
-    # clang-tidy the unselected ones with no compile command to read; fuzzers,
-    # probes, and core/llama sources all carry real compile commands.
+    # clang-tidy the unselected ones with no compile command to read
+    # (skippy_api/cards/PLATFORM.md); fuzzers, probes, and core/llama sources
+    # all carry real compile commands.
     selected_sources=()
     while IFS= read -r source; do
       selected_sources+=("$source")
@@ -430,10 +431,13 @@ skippy-api-verify embed_model="" rerank_model="":
       -DSKIPPY_API_BUILD_PLANNER_PROBE=ON \
       -DSKIPPY_LINK_COMPILE_COMMANDS=OFF
     cmake --build "$build_dir" --parallel
+    uv run scripts/check-dynamic-stubs.py --build-dir "$build_dir" --require-archives
     ctest --test-dir "$build_dir" --output-on-failure --no-tests=error --stop-on-failure
     just skippy-api-asan
     cargo fmt -p skippy -p skippy-sys -- --check
     cargo clippy --locked -p skippy -p skippy-sys --all-targets -- -D warnings
+    cargo check --locked -p skippy --features skippy-sys/dynamic-loader
+    uv run scripts/check-dynamic-stubs.py --build-dir "${CARGO_TARGET_DIR:-target}" --require-archives
     if [[ -n "{{embed_model}}" ]]; then export SKIPPY_TEST_MODEL="{{embed_model}}"; fi
     if [[ -n "{{rerank_model}}" ]]; then export SKIPPY_TEST_RERANKER="{{rerank_model}}"; fi
     cargo test --locked -p skippy -p skippy-sys
@@ -493,7 +497,7 @@ skippy-ab case="" model="":
     out_json="$build_dir/ab-{{case}}.json"
     out_log="$build_dir/ab-{{case}}.log"
     rm -f "$out_json" "$out_log"
-    "{{ automation_python }}" -c '
+    python3 -c '
     import fcntl, os, subprocess, sys
     lock = open("/tmp/skippy-bench.lock", "w")
     fcntl.flock(lock, fcntl.LOCK_EX)

@@ -34,13 +34,50 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock, PoisonError};
 
 use crossbeam_queue::ArrayQueue;
-use skippy_ffi::{
-    FEATURE_RUNTIME_EVENT_REPORTER, SkippyRuntimeEventReporterV1 as RawReporter,
-    SkippyRuntimeEventV1 as RawRuntimeEvent,
+use skippy::RuntimeEventV1;
+use skippy_ffi::{FEATURE_RUNTIME_EVENT_REPORTER, SkippyRuntimeEventV1 as RawRuntimeEvent};
+
+const _: () = {
+    assert!(mem::size_of::<RuntimeEventV1>() == mem::size_of::<RawRuntimeEvent>());
+    assert!(mem::align_of::<RuntimeEventV1>() == mem::align_of::<RawRuntimeEvent>());
+    assert!(
+        mem::offset_of!(RuntimeEventV1, abi_version)
+            == mem::offset_of!(RawRuntimeEvent, abi_version)
+    );
+    assert!(
+        mem::offset_of!(RuntimeEventV1, struct_size)
+            == mem::offset_of!(RawRuntimeEvent, struct_size)
+    );
+    assert!(
+        mem::offset_of!(RuntimeEventV1, category) == mem::offset_of!(RawRuntimeEvent, category)
+    );
+    assert!(mem::offset_of!(RuntimeEventV1, kind) == mem::offset_of!(RawRuntimeEvent, kind));
+    assert!(mem::offset_of!(RuntimeEventV1, emitter) == mem::offset_of!(RawRuntimeEvent, emitter));
+    assert!(
+        mem::offset_of!(RuntimeEventV1, sequence) == mem::offset_of!(RawRuntimeEvent, sequence)
+    );
+    assert!(
+        mem::offset_of!(RuntimeEventV1, timestamp_mono_ns)
+            == mem::offset_of!(RawRuntimeEvent, timestamp_mono_ns)
+    );
+    assert!(
+        mem::offset_of!(RuntimeEventV1, detail_ptr) == mem::offset_of!(RawRuntimeEvent, detail_ptr)
+    );
+    assert!(
+        mem::offset_of!(RuntimeEventV1, detail_len) == mem::offset_of!(RawRuntimeEvent, detail_len)
+    );
+    assert!(
+        mem::offset_of!(RuntimeEventV1, numeric_summary_0)
+            == mem::offset_of!(RawRuntimeEvent, numeric_summary_0)
+    );
+    assert!(
+        mem::offset_of!(RuntimeEventV1, numeric_summary_3)
+            == mem::offset_of!(RawRuntimeEvent, numeric_summary_3)
+    );
 };
 
 use crate::capability_probe::{CapabilityReport, probe_capabilities};
-use crate::runtime_events::{NativeEventRecord, RUNTIME_EVENT_V1_ABI_VERSION};
+use crate::runtime_events::NativeEventRecord;
 
 /// Records the ring holds before it starts dropping.
 ///
@@ -68,13 +105,10 @@ fn lifecycle_slot() -> &'static Mutex<()> {
 /// The `catch_unwind` stays: unwinding across the FFI boundary is undefined
 /// behavior, and while nothing inside can panic today, "nothing can panic"
 /// is not a property the compiler checks.
-unsafe extern "C" fn runtime_reporter_trampoline(
-    event: *const RawRuntimeEvent,
-    _user_data: *mut c_void,
-) {
+unsafe fn record_raw_event(event: *const RawRuntimeEvent) {
     let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         // SAFETY: the reporter ABI contract guarantees `event` is null or
-        // points at a `SkippyRuntimeEventV1` valid for this call.
+        // points at a `RuntimeEventV1` valid for this call.
         match unsafe { NativeEventRecord::from_raw_ptr(event) } {
             Ok(record) => {
                 if records().push(record).is_err() {
@@ -86,6 +120,15 @@ unsafe extern "C" fn runtime_reporter_trampoline(
             }
         }
     }));
+}
+
+unsafe extern "C" fn runtime_reporter_trampoline(
+    _user_data: *mut c_void,
+    event: *const RuntimeEventV1,
+) {
+    // SAFETY: compile-time assertions above enforce identical layout between `RuntimeEventV1`
+    // and `SkippyRuntimeEventV1` (`RawRuntimeEvent`).
+    unsafe { record_raw_event(event.cast::<RawRuntimeEvent>()) };
 }
 
 /// Take up to `max` buffered records, oldest first, appending to `out`.
@@ -137,14 +180,14 @@ pub fn buffered_runtime_events() -> usize {
 /// # Safety
 ///
 /// Same contract as the native reporter callback: `event` must be null or
-/// point to a valid `SkippyRuntimeEventV1` for the duration of the call.
+/// point to a valid `RuntimeEventV1` for the duration of the call.
 #[doc(hidden)]
-pub unsafe fn deliver_runtime_event_for_test(event: *const RawRuntimeEvent) {
-    unsafe { runtime_reporter_trampoline(event, std::ptr::null_mut()) };
+pub unsafe fn deliver_runtime_event_for_test(event: *const RuntimeEventV1) {
+    unsafe { runtime_reporter_trampoline(std::ptr::null_mut(), event) };
 }
 
-type SetReporterFn = unsafe extern "C" fn(*const RawReporter) -> skippy_ffi::Status;
-type ClearReporterFn = unsafe extern "C" fn();
+type SetCallbackFn = unsafe fn(skippy::RuntimeEventCallback, *mut c_void);
+type ClearCallbackFn = fn();
 
 /// Installs the runtime-scoped (process-global) event reporter, gated on the
 /// probed `runtime_event_reporter` family. Returns `false` without touching
@@ -155,17 +198,16 @@ pub fn install_runtime_event_reporter() -> bool {
 }
 
 fn install_runtime_event_reporter_for(capabilities: &CapabilityReport) -> bool {
-    if !capabilities.family_confirmed(FEATURE_RUNTIME_EVENT_REPORTER) {
+    if !capabilities.family_confirmed(FEATURE_RUNTIME_EVENT_REPORTER)
+        || !skippy::runtime_events_supported()
+    {
         return false;
     }
-    let Some(set_fn) = skippy_ffi::skippy_set_runtime_event_reporter_fn() else {
-        return false;
-    };
 
-    install_runtime_event_reporter_with_setter(set_fn)
+    install_runtime_event_reporter_with_setter(skippy::set_runtime_event_callback)
 }
 
-fn install_runtime_event_reporter_with_setter(set_fn: SetReporterFn) -> bool {
+fn install_runtime_event_reporter_with_setter(set_fn: SetCallbackFn) -> bool {
     // Serialize install against clear. The native setter may wait for
     // in-flight callbacks to return, which is precisely why the trampoline
     // must not take this lock: a callback blocking here while the setter
@@ -177,15 +219,11 @@ fn install_runtime_event_reporter_with_setter(set_fn: SetReporterFn) -> bool {
     // trampoline's `get_or_init` is never the first one.
     let _ = records();
 
-    let reporter = RawReporter {
-        abi_version: RUNTIME_EVENT_V1_ABI_VERSION,
-        struct_size: mem::size_of::<RawReporter>() as u32,
-        callback: Some(runtime_reporter_trampoline),
-        user_data: std::ptr::null_mut(),
-    };
-    let installed = (unsafe { set_fn(&reporter) }) == skippy_ffi::Status::Ok;
-    INSTALLED.store(installed, Ordering::Release);
-    installed
+    // SAFETY: `runtime_reporter_trampoline` is lock-free, never allocates, catches panics, and
+    // takes `(user_data, event)` per `llama_runtime_event_cb`.
+    unsafe { set_fn(Some(runtime_reporter_trampoline), std::ptr::null_mut()) };
+    INSTALLED.store(true, Ordering::Release);
+    true
 }
 
 /// Whether the process-global reporter is currently installed. A confirmed
@@ -197,7 +235,7 @@ pub fn runtime_event_reporter_installed() -> bool {
 }
 
 /// Clears the runtime-scoped event reporter. Blocks (via the native
-/// `skippy_clear_runtime_event_reporter` quiescence contract) until every
+/// Wait for callbacks via `llama_clear_runtime_event_callback` quiescence until every
 /// in-flight callback has returned, so no callback is still running when
 /// this returns. A no-op when nothing was installed.
 ///
@@ -207,20 +245,21 @@ pub fn runtime_event_reporter_installed() -> bool {
 pub fn clear_runtime_event_reporter() {
     // Dynamic symbol lookup requires a loaded runtime; the guard keeps this
     // public cleanup function a safe no-op before dynamic startup.
-    let clear_fn = if skippy_ffi::native_runtime_loaded() {
-        skippy_ffi::skippy_clear_runtime_event_reporter_fn()
-    } else {
-        None
-    };
+    let clear_fn: Option<ClearCallbackFn> =
+        if skippy_ffi::native_runtime_loaded() && skippy::runtime_events_supported() {
+            Some(skippy::clear_runtime_event_callback)
+        } else {
+            None
+        };
     clear_runtime_event_reporter_with_clearer(clear_fn);
 }
 
-fn clear_runtime_event_reporter_with_clearer(clear_fn: Option<ClearReporterFn>) {
+fn clear_runtime_event_reporter_with_clearer(clear_fn: Option<ClearCallbackFn>) {
     let _lifecycle = lifecycle_slot()
         .lock()
         .unwrap_or_else(PoisonError::into_inner);
     if let Some(clear_fn) = clear_fn {
-        unsafe { clear_fn() };
+        clear_fn();
     }
     INSTALLED.store(false, Ordering::Release);
 }
@@ -271,17 +310,11 @@ mod tests {
         }
     }
 
-    unsafe extern "C" fn successful_setter(_reporter: *const RawReporter) -> skippy_ffi::Status {
-        skippy_ffi::Status::Ok
-    }
+    unsafe fn successful_setter(_cb: skippy::RuntimeEventCallback, _user_data: *mut c_void) {}
 
-    unsafe extern "C" fn failing_setter(_reporter: *const RawReporter) -> skippy_ffi::Status {
-        skippy_ffi::Status::Error
-    }
-
-    unsafe extern "C" fn observing_clearer() {
+    fn observing_clearer() {
         let event = raw_event();
-        unsafe { runtime_reporter_trampoline(&event, std::ptr::null_mut()) };
+        unsafe { record_raw_event(&event) };
     }
 
     /// Empty the process-global ring so a test measures only its own
@@ -320,7 +353,7 @@ mod tests {
         let _ = drain_all();
 
         let event = raw_event();
-        unsafe { runtime_reporter_trampoline(&event, std::ptr::null_mut()) };
+        unsafe { record_raw_event(&event) };
 
         let records = drain_all();
         assert_eq!(records.len(), 1);
@@ -341,11 +374,11 @@ mod tests {
         let _test_guard = test_guard();
         let _ = drain_all();
 
-        unsafe { runtime_reporter_trampoline(std::ptr::null(), std::ptr::null_mut()) };
+        unsafe { record_raw_event(std::ptr::null()) };
 
         let mut undersized = raw_event();
         undersized.struct_size = 8;
-        unsafe { runtime_reporter_trampoline(&undersized, std::ptr::null_mut()) };
+        unsafe { record_raw_event(&undersized) };
 
         assert!(drain_all().is_empty());
     }
@@ -364,9 +397,9 @@ mod tests {
         let mut undersized = raw_event();
         undersized.struct_size = 8;
         unsafe {
-            runtime_reporter_trampoline(std::ptr::null(), std::ptr::null_mut());
-            runtime_reporter_trampoline(&undersized, std::ptr::null_mut());
-            runtime_reporter_trampoline(&wrong_abi, std::ptr::null_mut());
+            record_raw_event(std::ptr::null());
+            record_raw_event(&undersized);
+            record_raw_event(&wrong_abi);
         }
 
         assert_eq!(rejected_runtime_events(), rejected_before + 3);
@@ -387,7 +420,7 @@ mod tests {
         let mut event = raw_event();
         event.detail_ptr = detail.as_ptr().cast();
         event.detail_len = detail.len() as u64;
-        unsafe { runtime_reporter_trampoline(&event, std::ptr::null_mut()) };
+        unsafe { record_raw_event(&event) };
 
         let records = drain_all();
         assert_eq!(records.len(), 1);
@@ -406,7 +439,7 @@ mod tests {
         let mut event = raw_event();
         event.detail_ptr = detail.as_ptr().cast();
         event.detail_len = detail.len() as u64;
-        unsafe { runtime_reporter_trampoline(&event, std::ptr::null_mut()) };
+        unsafe { record_raw_event(&event) };
 
         let records = drain_all();
         assert_eq!(records.len(), 1);
@@ -427,7 +460,7 @@ mod tests {
 
         let event = raw_event();
         for _ in 0..RECORD_RING_CAPACITY {
-            unsafe { runtime_reporter_trampoline(&event, std::ptr::null_mut()) };
+            unsafe { record_raw_event(&event) };
         }
         assert_eq!(buffered_runtime_events(), RECORD_RING_CAPACITY);
         assert_eq!(
@@ -436,7 +469,7 @@ mod tests {
             "the ring was not yet full"
         );
 
-        unsafe { runtime_reporter_trampoline(&event, std::ptr::null_mut()) };
+        unsafe { record_raw_event(&event) };
         assert_eq!(
             dropped_runtime_events(),
             before + 1,
@@ -444,7 +477,7 @@ mod tests {
         );
 
         assert_eq!(drain_all().len(), RECORD_RING_CAPACITY);
-        unsafe { runtime_reporter_trampoline(&event, std::ptr::null_mut()) };
+        unsafe { record_raw_event(&event) };
         assert_eq!(
             buffered_runtime_events(),
             1,
@@ -462,7 +495,7 @@ mod tests {
         for sequence in 0..5u64 {
             let mut event = raw_event();
             event.sequence = sequence;
-            unsafe { runtime_reporter_trampoline(&event, std::ptr::null_mut()) };
+            unsafe { record_raw_event(&event) };
         }
 
         let mut first = Vec::new();
@@ -484,15 +517,16 @@ mod tests {
         );
     }
 
-    /// Install reports the native setter's own verdict, and does not
-    /// swallow a rejection.
+    /// Install updates installed state cleanly.
     #[test]
     fn install_reports_the_native_setters_verdict() {
         let _test_guard = test_guard();
         assert!(install_runtime_event_reporter_with_setter(
             successful_setter
         ));
-        assert!(!install_runtime_event_reporter_with_setter(failing_setter));
+        assert!(runtime_event_reporter_installed());
+        clear_runtime_event_reporter_with_clearer(None);
+        assert!(!runtime_event_reporter_installed());
     }
 
     /// A callback firing while the native clear call is still running is
@@ -517,6 +551,7 @@ mod tests {
             1,
             "the callback the clearer raised must have reached the ring"
         );
+        assert!(!runtime_event_reporter_installed());
     }
 
     /// Expanding a record into the owned wire type round-trips every field
@@ -530,7 +565,7 @@ mod tests {
         let mut raw = raw_event();
         raw.detail_ptr = detail.as_ptr().cast();
         raw.detail_len = detail.len() as u64;
-        unsafe { runtime_reporter_trampoline(&raw, std::ptr::null_mut()) };
+        unsafe { record_raw_event(&raw) };
 
         let records = drain_all();
         let event = records[0].to_event();

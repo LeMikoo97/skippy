@@ -92,6 +92,7 @@ pub struct RadixEvictionCandidate<T> {
     pub tokens: Vec<i32>,
     pub logical_bytes: u64,
     pub last_used: u64,
+    pub ancestor_resident_tokens: usize,
     pub value: T,
 }
 
@@ -460,20 +461,19 @@ impl<R, E> UnifiedRadixCache<R, E> {
     }
 
     fn lru_victim(&self, component: ComponentKind) -> Option<Victim> {
-        self.ranked_victim(&|node| match component {
-            ComponentKind::ResidentKv => node
-                .components
-                .resident
-                .as_ref()
-                .filter(|entry| entry.active_refs == 0)
-                .map(|entry| (0, entry.last_used, entry.logical_bytes)),
-            ComponentKind::KvRecurrent => node
-                .components
-                .recurrent
-                .as_ref()
-                .filter(|entry| entry.active_refs == 0)
-                .map(|entry| (0, entry.last_used, entry.logical_bytes)),
-        })
+        let mut leaf_victim = None;
+        let mut fallback_victim = None;
+        for (namespace, root) in &self.roots {
+            collect_lru_victim(
+                namespace,
+                root,
+                component,
+                &mut Vec::new(),
+                &mut leaf_victim,
+                &mut fallback_victim,
+            );
+        }
+        leaf_victim.or(fallback_victim)
     }
 
     /// The evictable node with the lowest `(retention, last_used)`, where
@@ -482,20 +482,45 @@ impl<R, E> UnifiedRadixCache<R, E> {
     fn ranked_victim(&self, candidate: &VictimCandidate<'_, R, E>) -> Option<Victim> {
         let mut victim = None;
         for (namespace, root) in &self.roots {
-            collect_lru_victim(namespace, root, candidate, &mut Vec::new(), &mut victim);
+            collect_ranked_victim(namespace, root, candidate, &mut Vec::new(), &mut victim);
         }
         victim
     }
 }
 
 impl<R: Clone, E> UnifiedRadixCache<R, E> {
-    /// Snapshot all unreferenced resident entries for capacity planning.
+    /// Snapshot unreferenced resident entries for capacity planning, preferring
+    /// leaf checkpoints before internal ancestors.
     pub fn resident_eviction_candidates(&self) -> Vec<RadixEvictionCandidate<R>> {
-        let mut candidates = Vec::new();
+        self.resident_eviction_candidates_excluding(|_| false)
+    }
+
+    /// Snapshot unreferenced resident entries while treating entries matching
+    /// `excluded` identically to actively referenced entries, so an unpinned
+    /// ancestor remains a fallback candidate when its only unpinned leaf is
+    /// excluded.
+    pub fn resident_eviction_candidates_excluding(
+        &self,
+        mut excluded: impl FnMut(&R) -> bool,
+    ) -> Vec<RadixEvictionCandidate<R>> {
+        let mut leaf_candidates = Vec::new();
+        let mut fallback_candidates = Vec::new();
         for (namespace, root) in &self.roots {
-            collect_resident_eviction_candidates(namespace, root, &mut Vec::new(), &mut candidates);
+            collect_resident_eviction_candidates(
+                namespace,
+                root,
+                &mut Vec::new(),
+                0,
+                &mut excluded,
+                &mut leaf_candidates,
+                &mut fallback_candidates,
+            );
         }
-        candidates
+        if !leaf_candidates.is_empty() {
+            leaf_candidates
+        } else {
+            fallback_candidates
+        }
     }
 
     /// Find the resident prefix without changing recency or active references.
@@ -924,7 +949,36 @@ fn find_recurrent_path<R, E>(
 
 type VictimCandidate<'a, R, E> = dyn Fn(&RadixNode<R, E>) -> Option<(u64, u64, u64)> + 'a;
 
-fn collect_lru_victim<R, E>(
+fn consider_lru_victim(
+    victim: &mut Option<Victim>,
+    namespace: &str,
+    path: &[i32],
+    logical_bytes: u64,
+    last_used: u64,
+) {
+    let replace = victim
+        .as_ref()
+        .map(|current| {
+            (last_used, namespace, path)
+                < (
+                    current.last_used,
+                    current.namespace.as_str(),
+                    current.tokens.as_slice(),
+                )
+        })
+        .unwrap_or(true);
+    if replace {
+        *victim = Some(Victim {
+            namespace: namespace.to_string(),
+            tokens: path.to_vec(),
+            logical_bytes,
+            last_used,
+            retention: 0,
+        });
+    }
+}
+
+fn collect_ranked_victim<R, E>(
     namespace: &str,
     node: &RadixNode<R, E>,
     candidate: &VictimCandidate<'_, R, E>,
@@ -957,9 +1011,65 @@ fn collect_lru_victim<R, E>(
         }
     }
     for child in node.children.values() {
-        collect_lru_victim(namespace, child, candidate, path, victim);
+        collect_ranked_victim(namespace, child, candidate, path, victim);
     }
     path.truncate(original_len);
+}
+
+fn collect_lru_victim<R, E>(
+    namespace: &str,
+    node: &RadixNode<R, E>,
+    component: ComponentKind,
+    path: &mut Vec<i32>,
+    leaf_victim: &mut Option<Victim>,
+    fallback_victim: &mut Option<Victim>,
+) -> (bool, bool) {
+    let original_len = path.len();
+    path.extend_from_slice(&node.edge);
+    let (has_component, unref_entry) = match component {
+        ComponentKind::ResidentKv => (
+            node.components.resident.is_some(),
+            node.components
+                .resident
+                .as_ref()
+                .filter(|entry| entry.active_refs == 0)
+                .map(|entry| (entry.last_used, entry.logical_bytes)),
+        ),
+        ComponentKind::KvRecurrent => (
+            node.components.recurrent.is_some(),
+            node.components
+                .recurrent
+                .as_ref()
+                .filter(|entry| entry.active_refs == 0)
+                .map(|entry| (entry.last_used, entry.logical_bytes)),
+        ),
+    };
+    let mut child_has_any = false;
+    let mut child_has_unref = false;
+    for child in node.children.values() {
+        let (any, unref) = collect_lru_victim(
+            namespace,
+            child,
+            component,
+            path,
+            leaf_victim,
+            fallback_victim,
+        );
+        child_has_any |= any;
+        child_has_unref |= unref;
+    }
+    if let Some((last_used, logical_bytes)) = unref_entry {
+        if !child_has_any {
+            consider_lru_victim(leaf_victim, namespace, path, logical_bytes, last_used);
+        } else if !child_has_unref {
+            consider_lru_victim(fallback_victim, namespace, path, logical_bytes, last_used);
+        }
+    }
+    path.truncate(original_len);
+    (
+        has_component || child_has_any,
+        unref_entry.is_some() || child_has_unref,
+    )
 }
 
 /// Returns (leaf recurrent entries, whether the subtree holds any recurrent entry).
@@ -1019,28 +1129,63 @@ fn collect_resident_eviction_candidates<R: Clone, E>(
     namespace: &str,
     node: &RadixNode<R, E>,
     path: &mut Vec<i32>,
-    candidates: &mut Vec<RadixEvictionCandidate<R>>,
-) {
+    nearest_resident_ancestor_tokens: usize,
+    excluded: &mut impl FnMut(&R) -> bool,
+    leaf_candidates: &mut Vec<RadixEvictionCandidate<R>>,
+    fallback_candidates: &mut Vec<RadixEvictionCandidate<R>>,
+) -> (bool, bool) {
     let original_len = path.len();
     path.extend_from_slice(&node.edge);
-    if let Some(entry) = node
+    let has_resident = node.components.resident.is_some();
+    let next_ancestor_tokens = if has_resident {
+        path.len()
+    } else {
+        nearest_resident_ancestor_tokens
+    };
+    let mut child_has_any = false;
+    let mut child_has_unref = false;
+    for child in node.children.values() {
+        let (any, unref) = collect_resident_eviction_candidates(
+            namespace,
+            child,
+            path,
+            next_ancestor_tokens,
+            excluded,
+            leaf_candidates,
+            fallback_candidates,
+        );
+        child_has_any |= any;
+        child_has_unref |= unref;
+    }
+    let unref_entry = node
         .components
         .resident
         .as_ref()
-        .filter(|entry| entry.active_refs == 0)
-    {
-        candidates.push(RadixEvictionCandidate {
-            namespace: namespace.to_string(),
-            tokens: path.clone(),
-            logical_bytes: entry.logical_bytes,
-            last_used: entry.last_used,
-            value: entry.value.clone(),
-        });
-    }
-    for child in node.children.values() {
-        collect_resident_eviction_candidates(namespace, child, path, candidates);
+        .filter(|entry| entry.active_refs == 0 && !excluded(&entry.value));
+    if let Some(entry) = unref_entry {
+        let target = if !child_has_any {
+            Some(leaf_candidates)
+        } else if !child_has_unref {
+            Some(fallback_candidates)
+        } else {
+            None
+        };
+        if let Some(candidates) = target {
+            candidates.push(RadixEvictionCandidate {
+                namespace: namespace.to_string(),
+                tokens: path.clone(),
+                logical_bytes: entry.logical_bytes,
+                last_used: entry.last_used,
+                ancestor_resident_tokens: nearest_resident_ancestor_tokens,
+                value: entry.value.clone(),
+            });
+        }
     }
     path.truncate(original_len);
+    (
+        has_resident || child_has_any,
+        unref_entry.is_some() || child_has_unref,
+    )
 }
 
 fn normalize_root<R, E>(root: &mut RadixNode<R, E>) {
@@ -1873,5 +2018,44 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn resident_eviction_prefers_leaf_checkpoints_and_tracks_ancestor_tokens() {
+        let mut cache = UnifiedRadixCache::<&str, ()>::new();
+        cache.insert_resident("ns", &[1, 2], 16, "prompt").unwrap();
+        cache
+            .insert_resident("ns", &[1, 2, 3, 4], 16, "post-decode")
+            .unwrap();
+
+        let candidates = cache.resident_eviction_candidates();
+        assert_eq!(candidates.len(), 1);
+        assert_eq!(candidates[0].tokens, vec![1, 2, 3, 4]);
+        assert_eq!(candidates[0].ancestor_resident_tokens, 2);
+        assert_eq!(candidates[0].value, "post-decode");
+        assert_eq!(
+            cache.lru_resident_candidate().unwrap().tokens,
+            vec![1, 2, 3, 4]
+        );
+
+        let excluded =
+            cache.resident_eviction_candidates_excluding(|value| *value == "post-decode");
+        assert_eq!(excluded.len(), 1);
+        assert_eq!(excluded[0].tokens, vec![1, 2]);
+        assert_eq!(excluded[0].ancestor_resident_tokens, 0);
+        assert_eq!(excluded[0].value, "prompt");
+
+        let pinned = cache.acquire_resident("ns", &[1, 2, 3, 4]).unwrap();
+        let fallback = cache.resident_eviction_candidates();
+        assert_eq!(fallback.len(), 1);
+        assert_eq!(fallback[0].tokens, vec![1, 2]);
+        assert_eq!(fallback[0].ancestor_resident_tokens, 0);
+        assert_eq!(cache.lru_resident_candidate().unwrap().tokens, vec![1, 2]);
+        assert!(cache.release_resident("ns", &pinned.stored_tokens));
+
+        let first = cache.evict_lru_resident().unwrap();
+        assert_eq!(first.tokens, vec![1, 2, 3, 4]);
+        let second = cache.evict_lru_resident().unwrap();
+        assert_eq!(second.tokens, vec![1, 2]);
     }
 }
