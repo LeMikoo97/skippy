@@ -21,6 +21,11 @@ impl DirectSessions {
             .saturating_add(self.generating.load(Ordering::Relaxed))
     }
 
+    /// Sessions currently preparing or running a prompt prefill.
+    pub(super) fn prefilling(&self) -> usize {
+        self.prefilling.load(Ordering::Relaxed)
+    }
+
     /// Sessions generating tokens.
     pub(super) fn generating(&self) -> usize {
         self.generating.load(Ordering::Relaxed)
@@ -79,9 +84,11 @@ mod tests {
         let prompt = DirectSession::enter(&sessions, DirectRole::Prefilling);
         let first = DirectSession::enter(&sessions, DirectRole::Generating);
         let second = DirectSession::enter(&sessions, DirectRole::Generating);
+        assert_eq!(sessions.prefilling(), 1);
         assert_eq!((sessions.expected(), sessions.generating()), (3, 2));
         drop(prompt);
         drop(first);
+        assert_eq!(sessions.prefilling(), 0);
         assert_eq!((sessions.expected(), sessions.generating()), (1, 1));
         drop(second);
         assert_eq!(sessions.expected(), 0);

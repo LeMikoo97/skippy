@@ -90,6 +90,27 @@ fn nonempty_direct_batch_collects_queued_commands_to_its_target() {
 }
 
 #[test]
+fn decode_only_queue_coalesces_prefill_while_prefill_guard_is_held() {
+    let (commands, receiver) = std_mpsc::channel();
+    let mut worker = worker(receiver);
+    worker.active_runtime_sessions = 1;
+    let _prefilling = DirectSession::enter(&worker.direct_sessions, DirectRole::Prefilling);
+    worker
+        .direct_iterations
+        .push_back(tests::direct_iteration("decode-1", 1));
+    commands
+        .send(SchedulerCommand::ExecuteIteration(Box::new(
+            tests::direct_iteration("prefill-2", 64),
+        )))
+        .unwrap();
+
+    assert!(worker.coalesce_direct_iterations());
+    assert_eq!(worker.direct_iterations.len(), 2);
+    assert_eq!(worker.direct_iterations[0].session_id, "decode-1");
+    assert_eq!(worker.direct_iterations[1].session_id, "prefill-2");
+}
+
+#[test]
 fn coalesce_uses_active_prefill_wait_while_scheduled_request_runs() {
     let (commands, receiver) = std_mpsc::channel();
     let mut worker = worker(receiver);

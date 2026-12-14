@@ -110,6 +110,7 @@ impl SchedulerWorker {
             self.direct_sessions
                 .generating()
                 .saturating_add(self.requests.len()),
+            self.direct_sessions.prefilling(),
             self.batch_limits(),
         ));
         let queued_before = self.direct_iterations.len();

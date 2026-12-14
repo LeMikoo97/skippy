@@ -24,6 +24,7 @@ fn view(
         queued,
         active_sessions: 0,
         generating_sessions: 0,
+        prefilling_sessions: 0,
         limits: BatchLimits {
             lanes,
             token_budget,
@@ -164,6 +165,35 @@ fn a_prompt_gathers_a_full_wave_and_generation_the_active_sessions() {
         }
     );
     assert_eq!(policy.gather(&view(Vec::new(), 4, 2048)).target, 0);
+
+    let mut waiting_for_prefill = view(vec![queued("a", 1, DECODE)], 4, 2048);
+    waiting_for_prefill.active_sessions = 1;
+    assert_eq!(
+        policy.gather(&waiting_for_prefill),
+        Gather {
+            target: 1,
+            window: Duration::from_millis(2),
+        }
+    );
+    waiting_for_prefill.prefilling_sessions = 1;
+    assert_eq!(
+        policy.gather(&waiting_for_prefill),
+        Gather {
+            target: 2,
+            window: Duration::from_millis(4),
+        }
+    );
+    waiting_for_prefill.limits.lanes = 1;
+    assert_eq!(
+        policy.gather(&waiting_for_prefill),
+        Gather {
+            target: 1,
+            window: Duration::from_millis(4),
+        }
+    );
+    let mut empty_with_prefilling = view(Vec::new(), 4, 2048);
+    empty_with_prefilling.prefilling_sessions = 1;
+    assert_eq!(policy.gather(&empty_with_prefilling).target, 0);
     let wave = ArrivalOrder {
         tuning: BatchTuning {
             prefill_wait: Some(PrefillWait::Wave),

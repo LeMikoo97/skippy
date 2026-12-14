@@ -202,6 +202,8 @@ pub(super) struct BatchView<'a> {
     pub(super) active_sessions: usize,
     /// Sessions currently generating tokens.
     pub(super) generating_sessions: usize,
+    /// Sessions currently preparing or running a prompt prefill.
+    pub(super) prefilling_sessions: usize,
     pub(super) limits: BatchLimits,
 }
 
@@ -210,6 +212,7 @@ impl<'a> BatchView<'a> {
         queue: &'a VecDeque<DirectIteration>,
         active_sessions: usize,
         generating_sessions: usize,
+        prefilling_sessions: usize,
         limits: BatchLimits,
     ) -> Self {
         Self {
@@ -223,6 +226,7 @@ impl<'a> BatchView<'a> {
                 .collect(),
             active_sessions,
             generating_sessions,
+            prefilling_sessions,
             limits,
         }
     }
@@ -330,6 +334,7 @@ impl BatchPolicy for ArrivalOrder {
     }
 
     fn gather(&self, view: &BatchView<'_>) -> Gather {
+        const PREFILL_CONTINUATION_WINDOW: Duration = Duration::from_millis(4);
         let prefill_tokens = view
             .queued
             .iter()
@@ -343,7 +348,20 @@ impl BatchPolicy for ArrivalOrder {
                 target: lanes,
                 window: self.tuning.prefill_window(tokens),
             },
-            (Some(_), PrefillWait::Active) | (None, _) => Gather {
+            (Some(_), PrefillWait::Active) => Gather {
+                target: direct_coalesce_target(view.active_sessions, view.queued.len(), lanes),
+                window: self.tuning.decode_window,
+            },
+            (None, _) if view.prefilling_sessions > 0 => {
+                let awaited = view
+                    .active_sessions
+                    .max(view.queued.len().saturating_add(1));
+                Gather {
+                    target: direct_coalesce_target(awaited, view.queued.len(), lanes),
+                    window: self.tuning.decode_window.max(PREFILL_CONTINUATION_WINDOW),
+                }
+            }
+            (None, _) => Gather {
                 target: direct_coalesce_target(view.active_sessions, view.queued.len(), lanes),
                 window: self.tuning.decode_window,
             },
@@ -588,7 +606,7 @@ pub(super) fn take_batch(
         return (Vec::new(), None);
     }
     let (positions, rejection) = {
-        let view = BatchView::of(queue, active_sessions, 0, limits);
+        let view = BatchView::of(queue, active_sessions, 0, 0, limits);
         let selection = policy.select(&view);
         match check_selection(&view, &selection) {
             Ok(()) => (selection.0, None),

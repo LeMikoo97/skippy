@@ -103,6 +103,94 @@ enum DeferredCheckpointKind {
     PromptEnd,
 }
 
+#[derive(Default)]
+struct PreparedDeferredCheckpoints {
+    min_tokens: u64,
+    shared: Option<PrefillKvIdentity>,
+    chat: Option<PrefillKvIdentity>,
+    system: Option<PrefillKvIdentity>,
+    prompt_end: Option<PrefillKvIdentity>,
+}
+
+impl PreparedDeferredCheckpoints {
+    fn select(
+        mut self,
+        backend: &StageOpenAiBackend,
+        request: &LocalGeneration<'_>,
+        prefill_tokens_len: usize,
+        restored_prefill_tokens: usize,
+    ) -> Vec<(PrefillKvIdentity, DeferredCheckpointKind)> {
+        if self.prompt_end.is_none()
+            && self.shared.is_none()
+            && self.chat.is_none()
+            && self.system.is_none()
+        {
+            return Vec::new();
+        }
+        let boundary_of = |checkpoint: &Option<PrefillKvIdentity>| {
+            checkpoint
+                .as_ref()
+                .and_then(|identity| usize::try_from(identity.identity.token_count).ok())
+        };
+        let shared_boundary = boundary_of(&self.shared);
+        let chat_boundary = boundary_of(&self.chat);
+        let system_boundary = boundary_of(&self.system);
+        let prompt_tokens = prefill_tokens_len.saturating_add(1);
+        let boundaries = deferred_checkpoint_boundaries(
+            [
+                (chat_boundary, DeferredCheckpointKind::ChatPrefix),
+                (system_boundary, DeferredCheckpointKind::SystemPrefix),
+                (shared_boundary, DeferredCheckpointKind::SharedGrid),
+            ],
+            prefill_tokens_len,
+            restored_prefill_tokens,
+            prompt_tokens,
+            self.min_tokens,
+        );
+        if backend.telemetry.is_debug_enabled() {
+            let mut attrs = backend.openai_attrs(request.ids);
+            attrs.insert(
+                "skippy.kv.decision".to_string(),
+                json!("checkpoint_boundary"),
+            );
+            attrs.insert("skippy.kv.prompt_tokens".to_string(), json!(prompt_tokens));
+            attrs.insert(
+                "skippy.kv.restored_prefill_tokens".to_string(),
+                json!(restored_prefill_tokens),
+            );
+            attrs.insert(
+                "skippy.kv.chat_checkpoint_tokens".to_string(),
+                json!(chat_boundary),
+            );
+            attrs.insert(
+                "skippy.kv.shared_checkpoint_tokens".to_string(),
+                json!(shared_boundary),
+            );
+            attrs.insert(
+                "skippy.kv.system_checkpoint_tokens".to_string(),
+                json!(system_boundary),
+            );
+            let kinds: Vec<_> = boundaries.iter().map(|&(_, kind)| kind.as_str()).collect();
+            attrs.insert("skippy.kv.checkpoint_kinds".to_string(), json!(kinds));
+            backend
+                .telemetry
+                .emit_debug("stage.openai_kv_record_decision", attrs);
+        }
+        boundaries
+            .into_iter()
+            .filter_map(|(_, kind)| {
+                match kind {
+                    DeferredCheckpointKind::ChatPrefix => self.chat.take(),
+                    DeferredCheckpointKind::SystemPrefix => self.system.take(),
+                    DeferredCheckpointKind::SharedGrid => self.shared.take(),
+                    DeferredCheckpointKind::PromptEnd => self.prompt_end.take(),
+                }
+                .map(|identity| (identity, kind))
+            })
+            .collect()
+    }
+}
+
 impl DeferredCheckpointKind {
     fn as_str(self) -> &'static str {
         match self {
@@ -203,6 +291,23 @@ impl StageOpenAiBackend {
             .kv
             .as_ref()
             .map(|kv| kv.prepare_exact_state_restore(lookup_identities.as_ref(), false));
+        let deferred_suffix_prefill = deferred_suffix_prefill_enabled(
+            self.kv.as_ref().map(|kv| kv.scheduling_policy()),
+            max_tokens,
+        );
+        // Hold the prefill guard and pre-hash checkpoint candidates before
+        // entering the runtime lock so decode-only waves do not jump ahead
+        // in the narrow window after restore finishes.
+        let exact_state = self
+            .kv
+            .as_ref()
+            .is_some_and(|kv| kv.retains_recurrent_checkpoints());
+        let prefill_guard = deferred_suffix_prefill.then(|| self.iteration_scheduler.prefilling());
+        let prepared_checkpoints = if deferred_suffix_prefill && exact_state {
+            self.prepare_deferred_exact_checkpoints(request, session_id, &prefill_tokens)
+        } else {
+            PreparedDeferredCheckpoints::default()
+        };
         let outcome = self.iteration_scheduler.execute_cache_aware_runtime_timed(
             "feature-kv-restore-prefill-record",
             crate::frontend::iteration_scheduler::cache_runtime::CacheAwareRuntimeRequest {
@@ -247,10 +352,6 @@ impl StageOpenAiBackend {
         let mut prefill_chunk_count = 1usize;
         let mut scheduler_batch_size_max = 1usize;
         let mut decode_headroom_pending = false;
-        let deferred_suffix_prefill = deferred_suffix_prefill_enabled(
-            self.kv.as_ref().map(|kv| kv.scheduling_policy()),
-            max_tokens,
-        );
         if deferred_suffix_prefill && capacity.admitted {
             let mut prompt = PromptPrefill::begin(
                 session_id,
@@ -259,22 +360,14 @@ impl StageOpenAiBackend {
                 restored_prefill_tokens,
                 prefill_deadline,
                 request.cancellation,
-                self.iteration_scheduler.prefilling(),
+                prefill_guard.expect("prefill guard held when deferred suffix prefill is enabled"),
             );
-            let exact_state = self
-                .kv
-                .as_ref()
-                .is_some_and(|kv| kv.retains_recurrent_checkpoints());
-            let checkpoints = if exact_state {
-                self.deferred_exact_checkpoints(
-                    request,
-                    session_id,
-                    &prefill_tokens,
-                    restored_prefill_tokens,
-                )
-            } else {
-                Vec::new()
-            };
+            let checkpoints = prepared_checkpoints.select(
+                self,
+                request,
+                prefill_tokens.len(),
+                restored_prefill_tokens,
+            );
             let (mut suffix_start, _) = deferred_suffix_split(
                 restored_prefill_tokens,
                 request.prompt_token_ids.len(),
@@ -616,25 +709,23 @@ impl StageOpenAiBackend {
         !queued
     }
 
-    /// The recurrent checkpoints a deferred prefill exports, in prompt order.
-    fn deferred_exact_checkpoints(
+    /// Precompute candidate checkpoint identities before acquiring the runtime lock.
+    fn prepare_deferred_exact_checkpoints(
         &self,
         request: &LocalGeneration<'_>,
         session_id: &str,
         prefill_tokens: &[i32],
-        restored_prefill_tokens: usize,
-    ) -> Vec<(PrefillKvIdentity, DeferredCheckpointKind)> {
+    ) -> PreparedDeferredCheckpoints {
         let Some(kv) = self
             .kv
             .as_ref()
             .filter(|kv| kv.retains_recurrent_checkpoints())
         else {
-            return Vec::new();
+            return PreparedDeferredCheckpoints::default();
         };
         let base = self.local_kv_message_base(session_id, request.ids);
-        let mut shared_checkpoint =
-            kv.exact_shared_checkpoint_identity(&self.config, &base, 0, prefill_tokens);
-        let mut chat_checkpoint = request
+        let shared = kv.exact_shared_checkpoint_identity(&self.config, &base, 0, prefill_tokens);
+        let chat = request
             .recurrent_cache_prefix_token_ids
             .filter(|checkpoint_tokens| {
                 !checkpoint_tokens.is_empty()
@@ -644,74 +735,21 @@ impl StageOpenAiBackend {
             .map(|checkpoint_tokens| {
                 kv.prefill_identity(&self.config, &base, 0, checkpoint_tokens)
             });
-        let mut system_checkpoint = request
+        let system = request
             .shared_system_prefix_tokens
             .and_then(|tokens| prefill_tokens.get(..tokens))
             .map(|checkpoint_tokens| {
                 kv.prefill_identity(&self.config, &base, 0, checkpoint_tokens)
             });
-        let boundary_of = |checkpoint: &Option<PrefillKvIdentity>| {
-            checkpoint
-                .as_ref()
-                .and_then(|identity| usize::try_from(identity.identity.token_count).ok())
-        };
-        let shared_boundary = boundary_of(&shared_checkpoint);
-        let chat_boundary = boundary_of(&chat_checkpoint);
-        let system_boundary = boundary_of(&system_checkpoint);
-        let prompt_tokens = prefill_tokens.len().saturating_add(1);
-        let boundaries = deferred_checkpoint_boundaries(
-            [
-                (chat_boundary, DeferredCheckpointKind::ChatPrefix),
-                (system_boundary, DeferredCheckpointKind::SystemPrefix),
-                (shared_boundary, DeferredCheckpointKind::SharedGrid),
-            ],
-            prefill_tokens.len(),
-            restored_prefill_tokens,
-            prompt_tokens,
-            kv.checkpoint_policy.min_tokens,
-        );
-        if self.telemetry.is_debug_enabled() {
-            let mut attrs = self.openai_attrs(request.ids);
-            attrs.insert(
-                "skippy.kv.decision".to_string(),
-                json!("checkpoint_boundary"),
-            );
-            attrs.insert("skippy.kv.prompt_tokens".to_string(), json!(prompt_tokens));
-            attrs.insert(
-                "skippy.kv.restored_prefill_tokens".to_string(),
-                json!(restored_prefill_tokens),
-            );
-            attrs.insert(
-                "skippy.kv.chat_checkpoint_tokens".to_string(),
-                json!(chat_boundary),
-            );
-            attrs.insert(
-                "skippy.kv.shared_checkpoint_tokens".to_string(),
-                json!(shared_boundary),
-            );
-            attrs.insert(
-                "skippy.kv.system_checkpoint_tokens".to_string(),
-                json!(system_boundary),
-            );
-            let kinds: Vec<_> = boundaries.iter().map(|&(_, kind)| kind.as_str()).collect();
-            attrs.insert("skippy.kv.checkpoint_kinds".to_string(), json!(kinds));
-            self.telemetry
-                .emit_debug("stage.openai_kv_record_decision", attrs);
+        let prompt_end = (!prefill_tokens.is_empty())
+            .then(|| kv.prefill_identity(&self.config, &base, 0, prefill_tokens));
+        PreparedDeferredCheckpoints {
+            min_tokens: kv.checkpoint_policy.min_tokens,
+            shared,
+            chat,
+            system,
+            prompt_end,
         }
-        boundaries
-            .into_iter()
-            .filter_map(|(_, kind)| {
-                match kind {
-                    DeferredCheckpointKind::ChatPrefix => chat_checkpoint.take(),
-                    DeferredCheckpointKind::SystemPrefix => system_checkpoint.take(),
-                    DeferredCheckpointKind::SharedGrid => shared_checkpoint.take(),
-                    DeferredCheckpointKind::PromptEnd => {
-                        Some(kv.prefill_identity(&self.config, &base, 0, prefill_tokens))
-                    }
-                }
-                .map(|identity| (identity, kind))
-            })
-            .collect()
     }
 
     #[allow(clippy::too_many_arguments)]
