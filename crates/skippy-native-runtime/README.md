@@ -185,11 +185,11 @@ supplies them by hand.
 
 ### Vulkan
 
-Vulkan counts as available when `vulkaninfo --summary` runs or, without it on
-Linux, when the Vulkan loader (`libvulkan.so.1`) loads, a driver manifest in the
-loader's `icd.d` directories names a hardware driver (not lavapipe or
-SwiftShader), and `/sys/class/drm` lists an Intel, AMD or NVIDIA card.
-`SKIPPY_VULKAN_AVAILABLE=1` declares it available by hand.
+Vulkan counts as available when `vulkaninfo --summary` runs. When
+`vulkaninfo` is not installed, on Linux with glibc, it counts when the Vulkan
+loader (`libvulkan.so.1`) loads and enumerates a GPU; a software rasterizer
+such as lavapipe is not one. `SKIPPY_VULKAN_AVAILABLE=1` declares it available
+by hand, and `0` skips the loader check.
 
 ### CUDA toolkit vs driver
 
