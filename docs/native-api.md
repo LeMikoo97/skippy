@@ -9,7 +9,7 @@ description: Generated reference for the capability-oriented Skippy C ABI.
 
 This reference is generated from the patched llama.cpp public headers. It documents the native C ABI used by Skippy's Rust FFI layer and staged runtime. The ABI is experimental and versioned for lockstep native/Rust builds.
 
-Current generated surface: **22 headers** and **163 exported functions**.
+Current generated surface: **22 headers** and **165 exported functions**.
 
 ## Quick navigation
 
@@ -43,7 +43,7 @@ Current generated surface: **22 headers** and **163 exported functions**.
       </div>
     </section>
     <section class="skippy-api-index__group">
-      <a class="skippy-api-index__group-title" href="#skippy-header-clef-h"><code>clef.h</code><span>6 functions</span></a>
+      <a class="skippy-api-index__group-title" href="#skippy-header-clef-h"><code>clef.h</code><span>7 functions</span></a>
       <div class="skippy-api-index__functions">
         <a href="#skippy-fn-skippy-clef-model-open"><code>skippy_clef_model_open</code></a>
         <a href="#skippy-fn-skippy-clef-model-free"><code>skippy_clef_model_free</code></a>
@@ -51,6 +51,7 @@ Current generated surface: **22 headers** and **163 exported functions**.
         <a href="#skippy-fn-skippy-clef-model-decision-metadata"><code>skippy_clef_model_decision_metadata</code></a>
         <a href="#skippy-fn-skippy-clef-plan"><code>skippy_clef_plan</code></a>
         <a href="#skippy-fn-skippy-clef-read"><code>skippy_clef_read</code></a>
+        <a href="#skippy-fn-skippy-clef-read-cancellable"><code>skippy_clef_read_cancellable</code></a>
       </div>
     </section>
     <section class="skippy-api-index__group">
@@ -248,10 +249,11 @@ Current generated surface: **22 headers** and **163 exported functions**.
       </div>
     </section>
     <section class="skippy-api-index__group">
-      <a class="skippy-api-index__group-title" href="#skippy-header-system-one-h"><code>system_one.h</code><span>2 functions</span></a>
+      <a class="skippy-api-index__group-title" href="#skippy-header-system-one-h"><code>system_one.h</code><span>3 functions</span></a>
       <div class="skippy-api-index__functions">
         <a href="#skippy-fn-skippy-system-one-canvas-length"><code>skippy_system_one_canvas_length</code></a>
         <a href="#skippy-fn-skippy-system-one-read"><code>skippy_system_one_read</code></a>
+        <a href="#skippy-fn-skippy-system-one-read-cancellable"><code>skippy_system_one_read_cancellable</code></a>
       </div>
     </section>
     <section class="skippy-api-index__group">
@@ -555,6 +557,24 @@ LLAMA_API enum skippy_status skippy_clef_read(
         float * out_scores,
         size_t capacity,
         size_t * out_score_count,
+        struct skippy_error ** out_error);
+```
+
+<a id="skippy-fn-skippy-clef-read-cancellable"></a>
+#### `skippy_clef_read_cancellable`
+
+Scores options while checking for cancellation. The callback may be NULL. The runtime checks it before decoding, at supported backend abort points, and after synchronizing submitted work. Cancelled reads fail with SKIPPY_STATUS_RUNTIME_ERROR.
+
+```cpp
+LLAMA_API enum skippy_status skippy_clef_read_cancellable(
+         struct skippy_clef_model * model,
+        const char * request_json,
+        size_t request_len,
+        float * out_scores,
+        size_t capacity,
+        size_t * out_score_count,
+        skippy_clef_abort_callback abort_callback,
+        void * abort_user_data,
         struct skippy_error ** out_error);
 ```
 
@@ -2444,6 +2464,30 @@ LLAMA_API enum skippy_status skippy_system_one_read(
         float * out_probabilities,
         size_t output_capacity,
         size_t * out_output_count,
+        struct skippy_error ** out_error);
+```
+
+<a id="skippy-fn-skippy-system-one-read-cancellable"></a>
+#### `skippy_system_one_read_cancellable`
+
+Scores diffusion labels while checking for cancellation. A non-NULL callback is checked before each prompt chunk and the canvas, at supported backend abort points, and after submitted work is drained. Cancelled reads fail with SKIPPY_STATUS_RUNTIME_ERROR.
+
+```cpp
+LLAMA_API enum skippy_status skippy_system_one_read_cancellable(
+         struct skippy_model * model,
+        const llama_token * prompt_tokens,
+        size_t prompt_token_count,
+        const llama_token * canvas_tokens,
+        size_t canvas_token_count,
+        const llama_token * label_token_ids,
+        size_t label_token_count,
+        const struct skippy_system_one_slot * slots,
+        size_t slot_count,
+        float * out_probabilities,
+        size_t output_capacity,
+        size_t * out_output_count,
+        skippy_system_one_abort_callback abort_callback,
+        void * abort_user_data,
         struct skippy_error ** out_error);
 ```
 

@@ -223,15 +223,87 @@ impl std::fmt::Display for DecisionError {
 
 impl std::error::Error for DecisionError {}
 
+#[derive(Debug)]
+struct CancelledDecision;
+
+impl std::fmt::Display for CancelledDecision {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
+        formatter.write_str("decision request cancelled")
+    }
+}
+
+impl std::error::Error for CancelledDecision {}
+
+impl DecisionError {
+    /// Construct a decision failure caused by caller cancellation.
+    pub fn cancelled() -> Self {
+        Self::Backend(CancelledDecision.into())
+    }
+
+    /// Return whether the caller cancelled the decision.
+    pub fn is_cancelled(&self) -> bool {
+        matches!(self, Self::Backend(error) if error.is::<CancelledDecision>())
+    }
+}
+
 impl From<anyhow::Error> for DecisionError {
     fn from(error: anyhow::Error) -> Self {
         Self::Backend(error)
     }
 }
 
+/// A cancellation probe for synchronous decision model execution.
+#[derive(Clone, Copy, Default)]
+pub struct DecisionCancellation<'a>(Option<&'a (dyn Fn() -> bool + Sync)>);
+
+impl<'a> DecisionCancellation<'a> {
+    pub fn new(cancelled: &'a (dyn Fn() -> bool + Sync)) -> Self {
+        Self(Some(cancelled))
+    }
+
+    pub(crate) fn is_enabled(self) -> bool {
+        self.0.is_some()
+    }
+
+    pub(crate) fn is_cancelled(self) -> bool {
+        self.0.is_some_and(|cancelled| cancelled())
+    }
+
+    pub(crate) fn native_user_data(&self) -> *mut std::ffi::c_void {
+        std::ptr::from_ref(self).cast_mut().cast()
+    }
+
+    pub(crate) unsafe extern "C" fn native_cancelled(data: *mut std::ffi::c_void) -> bool {
+        // SAFETY: the native caller borrows this probe for a synchronized read.
+        // The probe is Sync and the callback has no mutable state.
+        let cancellation = unsafe { &*data.cast::<Self>() };
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| cancellation.is_cancelled()))
+            .unwrap_or(true)
+    }
+
+    pub fn checkpoint(self) -> Result<(), DecisionError> {
+        if self.is_cancelled() {
+            return Err(DecisionError::cancelled());
+        }
+        Ok(())
+    }
+}
+
 /// A model that answers typed System One questions.
 pub trait DecisionModel {
     fn decide(&self, request: &DecisionRequest) -> Result<DecisionOutput, DecisionError>;
+
+    /// Answer a request while observing cancellation at supported model boundaries.
+    fn decide_cancellable(
+        &self,
+        request: &DecisionRequest,
+        cancellation: DecisionCancellation<'_>,
+    ) -> Result<DecisionOutput, DecisionError> {
+        cancellation.checkpoint()?;
+        let result = self.decide(request);
+        cancellation.checkpoint()?;
+        result
+    }
 
     /// Maximum rendered tokens accepted by this loaded model, when known.
     fn context_window_tokens(&self) -> Option<NonZeroUsize> {

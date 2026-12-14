@@ -2602,6 +2602,28 @@ unsafe extern "C" {
         out_error: *mut *mut skippy_error,
     ) -> skippy_status;
 }
+pub type skippy_system_one_abort_callback =
+    ::std::option::Option<unsafe extern "C" fn(user_data: *mut ::std::os::raw::c_void) -> bool>;
+unsafe extern "C" {
+    #[doc = " @brief Scores diffusion labels while checking for cancellation.\n\n A non-NULL callback is checked before each prompt chunk and the canvas,\n at supported backend abort points, and after submitted work is drained.\n Cancelled reads fail with SKIPPY_STATUS_RUNTIME_ERROR."]
+    pub fn skippy_system_one_read_cancellable(
+        model: *mut skippy_model,
+        prompt_tokens: *const llama_token,
+        prompt_token_count: usize,
+        canvas_tokens: *const llama_token,
+        canvas_token_count: usize,
+        label_token_ids: *const llama_token,
+        label_token_count: usize,
+        slots: *const skippy_system_one_slot,
+        slot_count: usize,
+        out_probabilities: *mut f32,
+        output_capacity: usize,
+        out_output_count: *mut usize,
+        abort_callback: skippy_system_one_abort_callback,
+        abort_user_data: *mut ::std::os::raw::c_void,
+        out_error: *mut *mut skippy_error,
+    ) -> skippy_status;
+}
 #[repr(C)]
 #[derive(Debug)]
 pub struct skippy_laya_model {
@@ -2817,6 +2839,22 @@ unsafe extern "C" {
         out_scores: *mut f32,
         capacity: usize,
         out_score_count: *mut usize,
+        out_error: *mut *mut skippy_error,
+    ) -> skippy_status;
+}
+pub type skippy_clef_abort_callback =
+    ::std::option::Option<unsafe extern "C" fn(user_data: *mut ::std::os::raw::c_void) -> bool>;
+unsafe extern "C" {
+    #[doc = " @brief Scores options while checking for cancellation.\n\n The callback may be NULL. The runtime checks it before decoding, at\n supported backend abort points, and after synchronizing submitted work.\n Cancelled reads fail with SKIPPY_STATUS_RUNTIME_ERROR."]
+    pub fn skippy_clef_read_cancellable(
+        model: *mut skippy_clef_model,
+        request_json: *const ::std::os::raw::c_char,
+        request_len: usize,
+        out_scores: *mut f32,
+        capacity: usize,
+        out_score_count: *mut usize,
+        abort_callback: skippy_clef_abort_callback,
+        abort_user_data: *mut ::std::os::raw::c_void,
         out_error: *mut *mut skippy_error,
     ) -> skippy_status;
 }

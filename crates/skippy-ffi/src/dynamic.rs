@@ -442,6 +442,16 @@ pub fn symbol_present(name: &[u8]) -> bool {
     symbols().symbol_exists(name)
 }
 
+pub(crate) fn skippy_clef_read_cancellable_fn() -> Option<crate::ClefReadCancellableFn> {
+    static CACHE: OnceLock<Option<crate::ClefReadCancellableFn>> = OnceLock::new();
+    *CACHE.get_or_init(|| symbols().lookup_optional(b"skippy_clef_read_cancellable\0"))
+}
+
+pub(crate) fn skippy_system_one_read_cancellable_fn() -> Option<crate::SystemOneReadCancellableFn> {
+    static CACHE: OnceLock<Option<crate::SystemOneReadCancellableFn>> = OnceLock::new();
+    *CACHE.get_or_init(|| symbols().lookup_optional(b"skippy_system_one_read_cancellable\0"))
+}
+
 pub fn skippy_set_runtime_event_reporter_fn() -> Option<SkippySetRuntimeEventReporterFn> {
     static CACHE: OnceLock<Option<SkippySetRuntimeEventReporterFn>> = OnceLock::new();
     *CACHE.get_or_init(|| {

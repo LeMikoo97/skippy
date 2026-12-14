@@ -110,14 +110,19 @@ impl StageOpenAiBackend {
         context: &InferenceRequestContext,
     ) -> InferenceResult<SystemOneResponse> {
         let cancellation = context.cancellation_token();
+        let guard = CancelOnDrop(Some(context));
         ensure_readout_active(&cancellation)?;
         super::validate_request_fields(&request, &self.model_id)?;
         let decision = super::decision_request(&request)?;
         let scheduler = self.iteration_scheduler.clone();
         let has_complete_model = self.has_complete_system_one_model();
+        let planning_context = context.clone();
         let plan =
             tokio::task::spawn_blocking(crate::telemetry::trace_context::propagate(move || {
+                let planning_cancellation = planning_context.cancellation_token();
+                let admission_cancellation = planning_cancellation.clone();
                 let reader = scheduler.execute_runtime("decision-plan", move |runtime| {
+                    ensure_readout_active(&admission_cancellation)?;
                     // A model with an embedded BigHead has an explicit decision
                     // backend even when its backbone is also causal. Serving
                     // one split across stages is not supported, and falling back
@@ -140,23 +145,33 @@ impl StageOpenAiBackend {
                 };
                 // Vocabulary reads must not occupy the scheduler worker or runtime
                 // lock: a request may tokenize up to 64 prompts and 1,664 labels.
-                DecisionPlan::for_reader(&reader, &decision)
+                ensure_readout_active(&planning_cancellation)?;
+                let result = DecisionPlan::for_reader(&reader, &decision)
                     .map(Some)
-                    .map_err(|error| InferenceError::invalid_request(error.to_string()))
+                    .map_err(|error| InferenceError::invalid_request(error.to_string()));
+                drop(planning_context);
+                result
             }))
             .await
             .map_err(|error| openai_backend_error(error.into()))??;
         ensure_readout_active(&cancellation)?;
         let Some(plan) = plan else {
             let backend = self.clone();
-            return tokio::task::spawn_blocking(crate::telemetry::trace_context::propagate(
-                move || backend.run_system_one(request),
+            let worker_context = context.clone();
+            let result = tokio::task::spawn_blocking(crate::telemetry::trace_context::propagate(
+                move || {
+                    let result =
+                        backend.run_system_one(request, worker_context.cancellation_token());
+                    drop(worker_context);
+                    result
+                },
             ))
             .await
             .map_err(|error| openai_backend_error(error.into()))?;
+            guard.disarm();
+            return result;
         };
         validate_context(&plan, self.ctx_size)?;
-        let guard = CancelOnDrop(Some(context));
         let preparation = self.warm_decision_prefixes(&plan, context).await?;
         let jobs = decision_jobs(&plan);
         let mut executor = self.clone();

@@ -11,6 +11,7 @@ use std::ptr;
 
 use anyhow::{Context, Result, anyhow};
 
+use crate::decision::DecisionCancellation;
 use crate::error::ensure_ok;
 use crate::logging::write_native_log_note;
 use crate::path_cstring::path_to_cstring;
@@ -195,19 +196,48 @@ impl ClefModel {
 
     /// Scores `option_count` options of a request JSON in prompt order.
     pub fn read(&self, request_json: &str, option_count: usize) -> Result<Vec<f32>> {
+        self.read_cancellable(request_json, option_count, DecisionCancellation::default())
+    }
+
+    pub(crate) fn read_cancellable(
+        &self,
+        request_json: &str,
+        option_count: usize,
+        cancellation: DecisionCancellation<'_>,
+    ) -> Result<Vec<f32>> {
         let mut scores = vec![0f32; option_count];
         let mut count = 0usize;
         let mut error = ptr::null_mut();
+        let cancellable = cancellation
+            .is_enabled()
+            .then(skippy_ffi::skippy_clef_read_cancellable_fn)
+            .flatten();
+        // SAFETY: the model and buffers are live and the callback borrows this
+        // stack frame only for the synchronized native call.
         let status = unsafe {
-            skippy_ffi::skippy_clef_read(
-                self.raw,
-                request_json.as_ptr().cast(),
-                request_json.len(),
-                scores.as_mut_ptr(),
-                scores.len(),
-                &mut count,
-                &mut error,
-            )
+            if let Some(read) = cancellable {
+                read(
+                    self.raw,
+                    request_json.as_ptr().cast(),
+                    request_json.len(),
+                    scores.as_mut_ptr(),
+                    scores.len(),
+                    &mut count,
+                    Some(DecisionCancellation::native_cancelled),
+                    cancellation.native_user_data(),
+                    &mut error,
+                )
+            } else {
+                skippy_ffi::skippy_clef_read(
+                    self.raw,
+                    request_json.as_ptr().cast(),
+                    request_json.len(),
+                    scores.as_mut_ptr(),
+                    scores.len(),
+                    &mut count,
+                    &mut error,
+                )
+            }
         };
         ensure_ok(status, error).context("read Clef decision")?;
         if count != option_count {

@@ -34,6 +34,10 @@ mod multimodal;
 pub mod native_symbol;
 mod receipts;
 mod runtime;
+pub use runtime::{
+    ClefReadCancellableFn, SystemOneReadCancellableFn, skippy_clef_read_cancellable_fn,
+    skippy_system_one_read_cancellable_fn,
+};
 mod sampling;
 mod stage_plan;
 mod state;

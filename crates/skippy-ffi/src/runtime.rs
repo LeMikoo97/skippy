@@ -204,6 +204,62 @@ pub fn abi_features() -> u64 {
     skippy_abi_features()
 }
 
+/// A Clef read with an optional cooperative native abort callback.
+pub type ClefReadCancellableFn = unsafe extern "C" fn(
+    model: *mut crate::ClefModel,
+    request_json: *const c_char,
+    request_len: usize,
+    out_scores: *mut f32,
+    capacity: usize,
+    out_score_count: *mut usize,
+    abort_callback: crate::bindings::skippy::skippy_clef_abort_callback,
+    abort_user_data: *mut std::ffi::c_void,
+    out_error: *mut *mut Error,
+) -> Status;
+
+/// Returns the cancellable Clef entry point when present in the runtime.
+pub fn skippy_clef_read_cancellable_fn() -> Option<ClefReadCancellableFn> {
+    #[cfg(feature = "dynamic-runtime")]
+    {
+        dynamic::skippy_clef_read_cancellable_fn()
+    }
+    #[cfg(not(feature = "dynamic-runtime"))]
+    {
+        Some(static_bindings::skippy_clef_read_cancellable)
+    }
+}
+
+/// A DiffusionGemma read with an optional cooperative native abort callback.
+pub type SystemOneReadCancellableFn = unsafe extern "C" fn(
+    model: *mut Model,
+    prompt_tokens: *const i32,
+    prompt_token_count: usize,
+    canvas_tokens: *const i32,
+    canvas_token_count: usize,
+    label_token_ids: *const i32,
+    label_token_count: usize,
+    slots: *const crate::SystemOneSlot,
+    slot_count: usize,
+    out_probabilities: *mut f32,
+    output_capacity: usize,
+    out_output_count: *mut usize,
+    abort_callback: crate::bindings::skippy::skippy_system_one_abort_callback,
+    abort_user_data: *mut std::ffi::c_void,
+    out_error: *mut *mut Error,
+) -> Status;
+
+/// Returns the cancellable DiffusionGemma entry point when present.
+pub fn skippy_system_one_read_cancellable_fn() -> Option<SystemOneReadCancellableFn> {
+    #[cfg(feature = "dynamic-runtime")]
+    {
+        dynamic::skippy_system_one_read_cancellable_fn()
+    }
+    #[cfg(not(feature = "dynamic-runtime"))]
+    {
+        Some(static_bindings::skippy_system_one_read_cancellable)
+    }
+}
+
 /// Reports whether the loaded model uses recurrent state when the native
 /// runtime exposes the corresponding llama.cpp capability probe.
 ///

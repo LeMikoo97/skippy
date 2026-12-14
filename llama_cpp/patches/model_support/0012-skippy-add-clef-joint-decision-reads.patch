@@ -8,12 +8,12 @@ decision order, and read one score per option from the embeddings output
 in one micro-batch, as the upstream server does for clef.
 ---
  include/skippy.h        |   1 +
- include/skippy/clef.h   | 144 +++++++++++
+ include/skippy/clef.h   | 164 +++++++++++
  include/skippy/common.h |   4 +-
  src/CMakeLists.txt      |  20 ++
  src/skippy/abi.cpp      |   1 +
- src/skippy/clef.cpp     | 522 ++++++++++++++++++++++++++++++++++++++++
- 6 files changed, 691 insertions(+), 1 deletion(-)
+ src/skippy/clef.cpp     | 576 ++++++++++++++++++++++++++++++++++++++++
+ 6 files changed, 765 insertions(+), 1 deletion(-)
  create mode 100644 include/skippy/clef.h
  create mode 100644 src/skippy/clef.cpp
 
@@ -31,10 +31,10 @@ index 37a15eea339f3dc3297ea99be6eef0d8c3ff4141..15d9af0320da4f7a647332ba7963c3da
  #endif // SKIPPY_H
 diff --git a/include/skippy/clef.h b/include/skippy/clef.h
 new file mode 100644
-index 0000000000000000000000000000000000000000..cf13822edddfcc88ab93a7fc7bae17b83874d857
+index 0000000000000000000000000000000000000000..31c0a04269e114f6f47b49cdb68528993ae50b2e
 --- /dev/null
 +++ b/include/skippy/clef.h
-@@ -0,0 +1,144 @@
+@@ -0,0 +1,164 @@
 +#ifndef SKIPPY_CLEF_H
 +#define SKIPPY_CLEF_H
 +
@@ -174,6 +174,26 @@ index 0000000000000000000000000000000000000000..cf13822edddfcc88ab93a7fc7bae17b8
 +        size_t * out_score_count,
 +        struct skippy_error ** out_error);
 +
++typedef bool (*skippy_clef_abort_callback)(void * user_data);
++
++/**
++ * @brief Scores options while checking for cancellation.
++ *
++ * The callback may be NULL. The runtime checks it before decoding, at
++ * supported backend abort points, and after synchronizing submitted work.
++ * Cancelled reads fail with SKIPPY_STATUS_RUNTIME_ERROR.
++ */
++LLAMA_API enum skippy_status skippy_clef_read_cancellable(
++        struct skippy_clef_model * model,
++        const char * request_json,
++        size_t request_len,
++        float * out_scores,
++        size_t capacity,
++        size_t * out_score_count,
++        skippy_clef_abort_callback abort_callback,
++        void * abort_user_data,
++        struct skippy_error ** out_error);
++
 +#ifdef __cplusplus
 +}
 +#endif
@@ -253,10 +273,10 @@ index ec369088b9395c5105d5356fd7b39a420c221bea..c772a376619df8ac204f51dd61eb59cc
  #endif
 diff --git a/src/skippy/clef.cpp b/src/skippy/clef.cpp
 new file mode 100644
-index 0000000000000000000000000000000000000000..254872758d420cae1910898b17ba051592c72262
+index 0000000000000000000000000000000000000000..583930712f4c51f7fad1e855de8f6cc9c66b7815
 --- /dev/null
 +++ b/src/skippy/clef.cpp
-@@ -0,0 +1,522 @@
+@@ -0,0 +1,576 @@
 +#include "skippy/clef.h"
 +
 +#include "skippy/errors.h"
@@ -296,6 +316,32 @@ index 0000000000000000000000000000000000000000..254872758d420cae1910898b17ba0515
 +    clef_batch_guard(const clef_batch_guard &) = delete;
 +    clef_batch_guard & operator=(const clef_batch_guard &) = delete;
 +    llama_batch_ext * batch;
++};
++
++struct clef_abort_guard {
++    clef_abort_guard(llama_context * ctx, skippy_clef_abort_callback callback, void * user_data)
++        : ctx(ctx), callback(callback) {
++        if (callback != nullptr) {
++            llama_set_abort_callback(ctx, callback, user_data);
++        }
++    }
++    ~clef_abort_guard() {
++        if (callback != nullptr) {
++            // Keep a borrowed callback valid if decoding unwinds.
++            llama_synchronize(ctx);
++            clear();
++        }
++    }
++    void clear() {
++        if (callback != nullptr) {
++            llama_set_abort_callback(ctx, nullptr, nullptr);
++            callback = nullptr;
++        }
++    }
++    clef_abort_guard(const clef_abort_guard &) = delete;
++    clef_abort_guard & operator=(const clef_abort_guard &) = delete;
++    llama_context * ctx;
++    skippy_clef_abort_callback callback;
 +};
 +
 +} // namespace
@@ -719,6 +765,21 @@ index 0000000000000000000000000000000000000000..254872758d420cae1910898b17ba0515
 +        size_t capacity,
 +        size_t * out_score_count,
 +        struct skippy_error ** out_error) {
++    return skippy_clef_read_cancellable(model, request_json, request_len, out_scores, capacity,
++            out_score_count, nullptr, nullptr, out_error);
++}
++
++extern "C" enum skippy_status skippy_clef_read_cancellable(
++        struct skippy_clef_model * model,
++        const char * request_json,
++        size_t request_len,
++        float * out_scores,
++        size_t capacity,
++        size_t * out_score_count,
++        skippy_clef_abort_callback abort_callback,
++        void * abort_user_data,
++        struct skippy_error ** out_error) {
++    const auto cancelled = [&] { return abort_callback != nullptr && abort_callback(abort_user_data); };
 +    return clef_entry(out_error, [&] {
 +        if (model == nullptr || model->ctx == nullptr || request_json == nullptr || out_score_count == nullptr ||
 +                (out_scores == nullptr && capacity != 0)) {
@@ -727,6 +788,9 @@ index 0000000000000000000000000000000000000000..254872758d420cae1910898b17ba0515
 +        // the plan renders the shared template and tokenizes against the shared vocabulary,
 +        // so the lane covers the whole request and not only the compute
 +        std::lock_guard<std::mutex> guard(model->lane);
++        if (cancelled()) {
++            return clef_fail(out_error, SKIPPY_STATUS_RUNTIME_ERROR, "clef decision cancelled");
++        }
 +        clef_plan plan;
 +        try {
 +            plan = plan_request(*model, std::string(request_json, request_len));
@@ -760,10 +824,20 @@ index 0000000000000000000000000000000000000000..254872758d420cae1910898b17ba0515
 +                return clef_fail(out_error, SKIPPY_STATUS_RUNTIME_ERROR, "failed to build the clef batch");
 +            }
 +        }
-+        if (llama_process(model->ctx, LLAMA_PROCESS_TYPE_DECODE, batch_guard.batch) != 0) {
++        if (cancelled()) {
++            return clef_fail(out_error, SKIPPY_STATUS_RUNTIME_ERROR, "clef decision cancelled");
++        }
++        clef_abort_guard abort_guard(model->ctx, abort_callback, abort_user_data);
++        const int32_t status = llama_process(model->ctx, LLAMA_PROCESS_TYPE_DECODE, batch_guard.batch);
++        // The backend may still hold the callback until its submitted work exits.
++        llama_synchronize(model->ctx);
++        abort_guard.clear();
++        if (cancelled()) {
++            return clef_fail(out_error, SKIPPY_STATUS_RUNTIME_ERROR, "clef decision cancelled");
++        }
++        if (status != 0) {
 +            return clef_fail(out_error, SKIPPY_STATUS_RUNTIME_ERROR, "clef decode failed");
 +        }
-+        llama_synchronize(model->ctx);
 +
 +        // the scores are the first rows of the embeddings output
 +        for (size_t i = 0; i < plan.n_options; i++) {
