@@ -276,7 +276,7 @@ impl StageSession {
         self.staged_mut()?
             .set_position(next_pos)
             .map_err(stage_error)?;
-        self.signal_history.clear();
+        self.state.clear_signals();
         // Imported target state has no matching draft features.
         self.clear_mtp_for_replaced_prefix(u64::try_from(next_pos).unwrap_or(0));
         self.dflash_after_replace();
@@ -317,7 +317,7 @@ impl StageSession {
         self.staged_mut()?
             .set_position(next_pos)
             .map_err(stage_error)?;
-        self.signal_history.clear();
+        self.state.clear_signals();
         // Imported target state has no matching draft features.
         self.clear_mtp_for_replaced_prefix(u64::try_from(next_pos).unwrap_or(0));
         self.dflash_after_replace();
@@ -528,7 +528,7 @@ impl StageSession {
             }
             return Err(error.into());
         }
-        self.signal_history.clear();
+        self.state.clear_signals();
         // Imported target state has no matching draft features.
         self.clear_mtp_for_replaced_prefix(self.token_count);
         self.dflash_after_replace();
@@ -613,13 +613,11 @@ impl StageSession {
             }
         }
         self.token_count = token_count;
-        self.signal_history.clear();
-        self.token_history.clear();
         if !tokens.is_empty() {
-            self.token_history.extend_from_slice(tokens);
             let _ = self.state.restore_prefix(tokens);
         } else {
             self.sync_state_position(token_count);
+            self.state.clear_signals();
             let _ = self.state.take_token_logprobs(usize::MAX);
         }
         // Imported target state has no matching draft features.

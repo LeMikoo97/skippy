@@ -74,6 +74,8 @@ SessionState::record_decoded_tokens(std::span<const Token> tokens) {
 
 void SessionState::record_token_signal(TokenSignal signal) { signal_history_.push_back(signal); }
 
+void SessionState::clear_signals() noexcept { signal_history_.clear(); }
+
 void SessionState::record_token_logprobs(TokenLogprobs entry) { token_logprobs_.push_back(entry); }
 
 std::vector<TokenLogprobs> SessionState::take_token_logprobs(std::size_t max_count) {

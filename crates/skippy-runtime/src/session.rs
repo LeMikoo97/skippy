@@ -39,7 +39,6 @@ pub struct StageSession {
     pub(crate) model_raw: *const skippy_ffi::Opaque,
     pub(crate) model: Option<Arc<crate::native::StageModelInner>>,
     pub(crate) token_count: u64,
-    pub(crate) borrowed_prefix_tokens: Option<usize>,
     pub(crate) terminal_stage: bool,
     pub(crate) full_model_only: bool,
     /// Whether one native batch may carry activation exports for more than one
@@ -50,8 +49,6 @@ pub struct StageSession {
     pub(crate) dflash: Option<crate::dflash::DFlashSessionLink>,
     /// Split-DFlash feature capture and the rows an earlier stage sent.
     pub(crate) dflash_split: Option<Box<crate::dflash::DFlashSplitSession>>,
-    pub(crate) signal_history: Vec<skippy::TokenSignal>,
-    pub(crate) token_history: Vec<i32>,
     pub(crate) state: skippy::SessionState,
     pub(crate) sampler: Option<skippy::ChatSampler>,
     pub(crate) sampler_metadata_json: Option<String>,
@@ -98,14 +95,11 @@ impl StageSession {
             model_raw: std::ptr::null(),
             model: None,
             token_count,
-            borrowed_prefix_tokens: None,
             terminal_stage,
             full_model_only,
             batched_activation_exports,
             dflash: None,
             dflash_split: None,
-            signal_history: Vec::new(),
-            token_history: Vec::new(),
             state: skippy::SessionState::new().expect("detached session state"),
             sampler: None,
             sampler_metadata_json: None,
@@ -212,14 +206,10 @@ impl StageSession {
     }
 
     pub(crate) fn truncate_histories(&mut self, token_count: u64) {
-        let limit = usize::try_from(token_count).unwrap_or(usize::MAX);
-        self.token_history.truncate(limit);
-        self.signal_history.truncate(limit);
+        self.sync_state_position(token_count);
     }
 
     pub(crate) fn clear_histories(&mut self) {
-        self.token_history.clear();
-        self.signal_history.clear();
         self.state.clear_for_non_chat_workload();
     }
 
@@ -231,10 +221,8 @@ impl StageSession {
         self.staged_mut()?
             .restore_token_history(skippy_tokens)
             .map_err(stage_error)?;
-        self.token_history.clear();
-        self.token_history.extend_from_slice(token_ids);
-        self.signal_history.clear();
         self.sync_state_position(self.token_count);
+        self.state.clear_signals();
         let _ = self.state.restore_token_history(token_ids);
         Ok(())
     }
@@ -277,20 +265,15 @@ impl StageSession {
     }
 
     pub fn batch_size(&self) -> Result<usize> {
-        let ctx: *const skippy_ffi::Opaque = self
+        let width = self
             .staged
             .as_ref()
             .ok_or_else(|| anyhow!("skippy session has no valid batch size"))?
-            .llama_context()
-            .cast();
-        if ctx.is_null() {
+            .batch_width();
+        if width == 0 {
             return Err(anyhow!("skippy session has no valid batch size"));
         }
-        let n_batch = unsafe { skippy_ffi::llama_n_batch(ctx) };
-        if n_batch == 0 {
-            return Err(anyhow!("skippy session has no valid batch size"));
-        }
-        usize::try_from(n_batch).context("session batch size exceeds usize")
+        Ok(width)
     }
 
     pub(crate) fn retire_and_clear_sampler(&mut self) {
@@ -646,12 +629,6 @@ impl StageSession {
         self.retire_and_clear_sampler();
         self.staged_mut()?.reset().map_err(stage_error)?;
         self.token_count = 0;
-        self.signal_history.clear();
-        if let Some(prefix_tokens) = self.borrowed_prefix_tokens {
-            self.token_history.truncate(prefix_tokens);
-        } else {
-            self.token_history.clear();
-        }
         self.state.reset();
         self.verify_host.reset();
         self.dflash_after_replace();
@@ -956,7 +933,11 @@ impl StageSession {
         let session_pos_u64 = self.native_position()?;
         let session_pos = i32::try_from(session_pos_u64).context("session position exceeds i32")?;
         let token_len = usize::try_from(token_count).context("prefix token count exceeds usize")?;
-        let prefix_tokens = self.token_history.get(..token_len).ok_or_else(|| {
+        let token_history = self
+            .state
+            .token_history()
+            .map_err(|err| anyhow!("{err}"))?;
+        let prefix_tokens = token_history.get(..token_len).ok_or_else(|| {
             anyhow!("resident save requires an available exact checkpoint boundary")
         })?;
         let model = self.resident_prefix_model()?;
@@ -1022,9 +1003,6 @@ impl StageSession {
             }
         }
         self.token_count = u64::try_from(token_ids.len()).context("token count exceeds u64")?;
-        self.token_history.clear();
-        self.token_history.extend_from_slice(token_ids);
-        self.signal_history.clear();
         let _ = self.state.restore_prefix(token_ids);
         self.clear_mtp_for_replaced_prefix(self.token_count);
         self.dflash_after_replace();
@@ -1120,7 +1098,6 @@ impl StageSession {
             .checked_add(u64::try_from(token_ids.len()).context("token count exceeds u64")?)
             .context("session token count overflow")?;
         self.token_count = new_token_count;
-        self.token_history.extend_from_slice(token_ids);
         self.sync_native_session_position(new_token_count)?;
         self.sync_and_propose_mtp_after_step(
             ctx.cast(),
@@ -1227,7 +1204,6 @@ impl StageSession {
             .checked_add(1)
             .context("session token count overflow")?;
         self.token_count = new_token_count;
-        self.token_history.push(token_id);
         self.sync_native_session_position(new_token_count)?;
         let mtp_draft = self.sync_and_propose_mtp_after_step(
             ctx.cast(),
@@ -1319,7 +1295,6 @@ impl StageSession {
                 .checked_add(1)
                 .context("session token count overflow")?;
             request.session.token_count = new_count;
-            request.session.token_history.push(request.token_id);
             request.session.sync_native_session_position(new_count)?;
             request.session.sync_mtp_after_batch_frame(
                 &[request.token_id],
@@ -1343,16 +1318,21 @@ impl StageSession {
         let ctx = self.llama_context_ptr()?;
         let position =
             usize::try_from(self.native_position()?).context("session position exceeds usize")?;
-        if self.signal_history.len() < position
+        let mut signals = self
+            .state
+            .signal_history()
+            .map_err(|error| anyhow!("{error}"))?;
+        if signals.len() < position
             && !self.model_raw.is_null()
             && !ctx.is_null()
             && let Ok(signal) = unsafe {
                 skippy::compute_context_token_signal(self.model_raw.cast(), ctx.cast(), -1)
             }
         {
-            self.signal_history.push(signal);
+            let _ = self.state.record_token_signal(signal);
+            signals.push(signal);
         }
-        self.signal_history
+        signals
             .last()
             .copied()
             .map(TokenSignal::from)
@@ -1373,7 +1353,15 @@ impl StageSession {
         if !self.is_active() {
             return Err(anyhow!("session and out_window are required"));
         }
-        skippy::summarize_signal_window(&self.signal_history, &self.token_history, window_tokens)
+        let signals = self
+            .state
+            .signal_history()
+            .map_err(|err| anyhow!("{err}"))?;
+        let tokens = self
+            .state
+            .token_history()
+            .map_err(|err| anyhow!("{err}"))?;
+        skippy::summarize_signal_window(&signals, &tokens, window_tokens)
             .map(GenerationSignalWindow::from)
             .map_err(|err| anyhow!("{err}"))
     }
@@ -1398,7 +1386,6 @@ impl StageSession {
             .token_count
             .checked_add(u64::try_from(token_ids.len()).context("token count exceeds u64")?)
             .context("session token count overflow")?;
-        self.token_history.extend_from_slice(token_ids);
         self.dflash_after_decode(DecodedRows::trailing(0, token_ids.len()));
         Ok(predicted.into_iter().map(|token| token.0).collect())
     }

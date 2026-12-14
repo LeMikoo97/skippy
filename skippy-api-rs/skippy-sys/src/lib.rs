@@ -351,6 +351,18 @@ pub mod ffi {
         boundary: ActivationBoundaryDescRecord,
     }
 
+    struct StagedModelStateFlagsResult {
+        present: bool,
+        is_recurrent: bool,
+        is_hybrid: bool,
+        is_diffusion: bool,
+    }
+
+    struct StagedMetaValResult {
+        found: bool,
+        value: String,
+    }
+
     #[derive(Debug, Clone)]
     struct ChatTemplateJsonRequestRecord {
         messages_json: String,
@@ -3327,6 +3339,7 @@ pub mod ffi {
 
         fn record_decoded_tokens(self: Pin<&mut SessionStateHandle>, tokens: &[i32]) -> SessionStateOpResult;
         fn record_token_signal(self: Pin<&mut SessionStateHandle>, signal: TokenSignalRecord) -> SessionStateOpResult;
+        fn clear_signals(self: Pin<&mut SessionStateHandle>);
         fn record_token_logprobs(
             self: Pin<&mut SessionStateHandle>,
             sampled_token: i32,
@@ -3870,6 +3883,8 @@ pub mod ffi {
         ) -> ChatTemplateJsonResult;
         fn staged_model_llama_model(model: &StagedModel) -> *const BorrowedLlamaModel;
         fn staged_model_llama_context(model: &StagedModel) -> *mut BorrowedLlamaContext;
+        fn staged_model_state_flags(model: &StagedModel) -> StagedModelStateFlagsResult;
+        fn staged_model_meta_val_str(model: &StagedModel, key: &str) -> StagedMetaValResult;
         fn staged_session_position(session: &StagedSession) -> i32;
         fn staged_session_set_position(session: Pin<&mut StagedSession>, n_past: i32) -> StagedOpResult;
         fn staged_session_sequence_id(session: &StagedSession) -> i32;

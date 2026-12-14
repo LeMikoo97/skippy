@@ -313,6 +313,12 @@ TEST(SessionState, RestorePrefixAndRestoreTokenHistoryValidateLengths) {
     EXPECT_THAT(state.token_history(), ElementsAre(Token{400}, Token{500}, Token{600}));
     EXPECT_EQ(state.signal_history().size(), 1U);
     EXPECT_EQ(state.pending_logprobs().size(), 1U);
+
+    state.clear_signals();
+    EXPECT_THAT(state.signal_history(), IsEmpty());
+    EXPECT_EQ(state.position(), pos(3));
+    EXPECT_THAT(state.token_history(), ElementsAre(Token{400}, Token{500}, Token{600}));
+    EXPECT_EQ(state.pending_logprobs().size(), 1U);
 }
 
 TEST(SessionState, TakeTokenLogprobsDrainsOldestFirst) {

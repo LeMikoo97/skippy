@@ -1117,6 +1117,9 @@ fn session_state_record_trim_overflow_and_history_mismatch() {
     assert_eq!(state.restore_token_history(&[1, 2]).unwrap_err(), SessionStateError::HistoryLengthMismatch);
     state.restore_token_history(&[99]).unwrap();
     assert_eq!(state.token_history().unwrap(), vec![99]);
+    state.clear_signals();
+    assert!(state.signal_history().unwrap().is_empty());
+    assert_eq!(state.token_history().unwrap(), vec![99]);
 
     // restore_prefix replaces position and history and clears signals/logprobs.
     state.restore_prefix(&[100, 200, 300]).unwrap();

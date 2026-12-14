@@ -225,7 +225,6 @@ impl StageSession {
             .checked_add(u64::try_from(token_ids.len()).context("token count exceeds u64")?)
             .context("session token count overflow")?;
         self.token_count = new_token_count;
-        self.token_history.extend_from_slice(token_ids);
         self.sync_native_session_position(new_token_count)?;
         self.sync_step_mtp_with_frame(
             ctx.cast(),
@@ -350,7 +349,6 @@ impl StageSession {
             .checked_add(u64::try_from(token_ids.len()).context("token count exceeds u64")?)
             .context("session token count overflow")?;
         self.token_count = new_token_count;
-        self.token_history.extend_from_slice(token_ids);
         self.sync_native_session_position(new_token_count)?;
         self.sync_step_mtp_with_frame(
             ctx.cast(),
@@ -474,7 +472,6 @@ impl StageSession {
             .checked_add(1)
             .context("session token count overflow")?;
         self.token_count = new_token_count;
-        self.token_history.push(token_id);
         self.sync_native_session_position(new_token_count)?;
         let mtp_draft = self.sync_step_mtp_with_frame(
             ctx.cast(),
@@ -635,7 +632,6 @@ impl StageSession {
             requests.iter_mut().zip(updated_counts).enumerate()
         {
             request.session.token_count = updated;
-            request.session.token_history.push(request.token_id);
             request
                 .session
                 .sync_native_session_position(updated)
@@ -819,7 +815,6 @@ impl StageSession {
             .token_count
             .checked_add(u64::try_from(token_ids.len()).context("token count exceeds u64")?)
             .context("session token count overflow")?;
-        self.token_history.extend_from_slice(token_ids);
         self.dflash_after_decode(DecodedRows::trailing(0, token_ids.len()));
         let predicted = out
             .predicted_tokens
@@ -878,7 +873,8 @@ impl StageSession {
         }
         self.ensure_sampler_for_step(sampling)?;
         let ctx = self.llama_context_ptr()?;
-        let skippy_tokens = skippy::Token::from_i32_slice(&self.token_history);
+        let token_history = self.state.token_history().map_err(|err| anyhow!("{err}"))?;
+        let skippy_tokens = skippy::Token::from_i32_slice(&token_history);
         let draw_index = usize::try_from(self.token_count).unwrap_or(0);
         let sampler = self
             .sampler

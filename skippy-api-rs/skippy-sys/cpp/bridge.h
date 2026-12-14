@@ -88,6 +88,8 @@ struct StagedOpResult;
 struct StagedOpenConfigRecord;
 struct ActivationBoundaryDescRecord;
 struct StagedBoundaryResult;
+struct StagedModelStateFlagsResult;
+struct StagedMetaValResult;
 struct ChatTemplateJsonRequestRecord;
 struct ChatTemplateJsonResult;
 struct ChatParseJsonResult;
@@ -1154,6 +1156,7 @@ public:
     [[nodiscard]] SessionStateOpResult
     record_decoded_tokens(rust::Slice<const std::int32_t> tokens) noexcept;
     [[nodiscard]] SessionStateOpResult record_token_signal(TokenSignalRecord signal) noexcept;
+    void clear_signals() noexcept;
     [[nodiscard]] SessionStateOpResult
     record_token_logprobs(std::int32_t sampled_token, float logprob,
                           rust::Slice<const TokenLogprobEntry> top) noexcept;
@@ -1556,6 +1559,10 @@ staged_model_apply_chat_template_json(const StagedModel& model,
 // NOLINTBEGIN(skippy-no-raw-pointer): borrowed non-owning handles valid while parent model/session lives
 [[nodiscard]] const BorrowedLlamaModel* staged_model_llama_model(const StagedModel& model) noexcept;
 [[nodiscard]] BorrowedLlamaContext* staged_model_llama_context(const StagedModel& model) noexcept;
+[[nodiscard]] StagedModelStateFlagsResult
+staged_model_state_flags(const StagedModel& model) noexcept;
+[[nodiscard]] StagedMetaValResult staged_model_meta_val_str(const StagedModel& model,
+                                                            rust::Str key) noexcept;
 [[nodiscard]] std::int32_t staged_session_position(const StagedSession& session) noexcept;
 [[nodiscard]] StagedOpResult staged_session_set_position(StagedSession& session,
                                                          std::int32_t n_past) noexcept;

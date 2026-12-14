@@ -228,6 +228,13 @@ private:
     std::array<std::atomic<std::uint64_t>, 2> allocated_{};
 };
 
+/// Architecture state flags queried from an opened `llama_model`.
+struct ModelStateFlags {
+    bool is_recurrent = false;
+    bool is_hybrid = false;
+    bool is_diffusion = false;
+};
+
 class StagedSession;
 
 /// Owns one loaded stage (or unsplit) model, shared context, optional MTP draft,
@@ -264,6 +271,10 @@ public:
 
     [[nodiscard]] std::optional<llama_activation_boundary_desc>
     output_activation_boundary() const noexcept;
+
+    [[nodiscard]] std::optional<ModelStateFlags> model_state_flags() const noexcept;
+
+    [[nodiscard]] std::optional<std::string> meta_val_str(std::string_view key) const;
 
     [[nodiscard]] std::expected<ChatTemplateJsonOutput, StagedFailure>
     apply_chat_template_json(const ChatTemplateJsonRequest& request) const& noexcept;

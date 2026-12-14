@@ -228,12 +228,11 @@ fn opened_gguf_parts(model: &StageModel, primary: PathBuf) -> Result<Vec<PathBuf
     if numbered.is_none() {
         return Ok(vec![primary]);
     }
-    // SAFETY: the StageModel owns the opened native model.
-    let Some(llama_model) = model.raw_llama_model() else {
+    let Some(staged) = model.inner.staged.as_ref() else {
         return Ok(vec![primary]);
     };
-    // SAFETY: the checked pointer is valid for the lifetime of model.
-    let split_count = unsafe { skippy_ffi::llama_model_meta_val_str(llama_model, "split.count") }
+    let split_count = staged
+        .meta_val_str("split.count")
         .and_then(|value| value.parse::<u16>().ok());
     if split_count.is_none_or(|count| count <= 1) {
         return Ok(vec![primary]);
@@ -297,10 +296,7 @@ fn capability_from_state_probes(
 }
 
 fn loaded_model_capability(staged: &skippy::StagedModel<'static>) -> Option<LoadedModelCapability> {
-    let model: *const skippy_ffi::Opaque = staged.llama_model().cast();
-    if model.is_null() {
-        return None;
-    }
+    let flags = staged.model_state_flags()?;
     let ctx = staged.llama_context();
     let cache_bits = if ctx.is_null() {
         0
@@ -309,9 +305,9 @@ fn loaded_model_capability(staged: &skippy::StagedModel<'static>) -> Option<Load
             .map_or(0, |caps| caps.raw_bits)
     };
     capability_from_state_probes(
-        unsafe { skippy_ffi::llama_model_is_recurrent(model) },
-        unsafe { skippy_ffi::llama_model_is_hybrid(model) },
-        unsafe { skippy_ffi::llama_model_is_diffusion(model) },
+        Some(flags.is_recurrent),
+        Some(flags.is_hybrid),
+        Some(flags.is_diffusion),
         cache_bits,
     )
 }
@@ -466,16 +462,10 @@ impl StageModel {
     /// `n_gpu_layers` against, also on a stage that loads only some of the
     /// layers. `None` when the model does not name one.
     pub fn block_count(&self) -> Option<u32> {
-        let model: *const skippy_ffi::Opaque = self.inner.staged.as_ref()?.llama_model().cast();
-        if model.is_null() {
-            return None;
-        }
-        let architecture =
-            unsafe { skippy_ffi::llama_model_meta_val_str(model, "general.architecture") }?;
+        let staged = self.inner.staged.as_ref()?;
+        let architecture = staged.meta_val_str("general.architecture")?;
         let key = format!("{architecture}.block_count");
-        unsafe { skippy_ffi::llama_model_meta_val_str(model, &key) }?
-            .parse()
-            .ok()
+        staged.meta_val_str(&key)?.parse().ok()
     }
 
     /// A loaded causal graph can read next-token scores without sampling.
@@ -505,14 +495,7 @@ impl StageModel {
             });
         let receipt_stage_input = compute_receipt_stage_input(&staged, config);
         let workload_info = probe_workload_info(&staged)?;
-        let is_inkling = unsafe {
-            skippy_ffi::llama_model_meta_val_str(
-                staged.llama_model().cast(),
-                "general.architecture",
-            )
-        }
-        .as_deref()
-            == Some("inkling");
+        let is_inkling = staged.meta_val_str("general.architecture").as_deref() == Some("inkling");
         let receipt_scratch = skippy::receipts::ReceiptScratch::new().ok();
         let ctx = staged.llama_context();
         let resident_prefixes = if ctx.is_null() {
@@ -782,14 +765,11 @@ impl StageModel {
             model_raw,
             model: Some(Arc::clone(&self.inner)),
             token_count: 0,
-            borrowed_prefix_tokens: None,
             terminal_stage: self.inner.terminal_stage,
             full_model_only: self.inner.full_model_only,
             batched_activation_exports: self.supports_batched_activation_exports(),
             dflash: None,
             dflash_split: None,
-            signal_history: Vec::new(),
-            token_history: Vec::new(),
             state,
             sampler: None,
             sampler_metadata_json: None,
@@ -817,7 +797,6 @@ impl StageModel {
         state
             .restore_token_history(token_ids)
             .map_err(|error| anyhow!("{error}"))?;
-        session.borrowed_prefix_tokens = Some(token_ids.len());
         session.state = state;
         Ok(session)
     }
@@ -1292,13 +1271,7 @@ impl StageModelReader {
 /// Read a boolean-valued GGUF metadata key. `None` when the model or the key
 /// is absent, or the value is not a recognized boolean.
 fn gguf_flag(staged: Option<&skippy::StagedModel<'static>>, key: &str) -> Option<bool> {
-    let model = staged?.llama_model();
-    if model.is_null() {
-        return None;
-    }
-    let model: *const skippy_ffi::Opaque = model.cast();
-    // SAFETY: `model` is the live llama model owned by `staged`.
-    unsafe { skippy_ffi::llama_model_meta_val_str(model, key) }.and_then(|value| {
+    staged?.meta_val_str(key).and_then(|value| {
         match value.trim().to_ascii_lowercase().as_str() {
             "1" | "true" | "yes" => Some(true),
             "0" | "false" | "no" => Some(false),

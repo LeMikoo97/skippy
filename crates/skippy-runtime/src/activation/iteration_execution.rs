@@ -551,10 +551,6 @@ fn advance_iteration_counts(requests: &mut [IterationBatchRequest<'_>]) -> Resul
     let mut first_row = 0usize;
     for (request, (prev_count, count)) in requests.iter_mut().zip(counts) {
         request.session.token_count = count;
-        request
-            .session
-            .token_history
-            .extend_from_slice(request.token_ids);
         request.session.sync_native_session_position(count)?;
         let rows = request.token_ids.len();
         let token_start = request

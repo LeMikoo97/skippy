@@ -1422,6 +1422,41 @@ StagedModel::output_activation_boundary() const noexcept {
     return desc;
 }
 
+std::optional<ModelStateFlags> StagedModel::model_state_flags() const noexcept {
+    if (!model_) return std::nullopt;
+    return ModelStateFlags{
+        .is_recurrent = llama_model_is_recurrent(model_.get()),
+        .is_hybrid = llama_model_is_hybrid(model_.get()),
+        .is_diffusion = llama_model_is_diffusion(model_.get()),
+    };
+}
+
+std::optional<std::string> StagedModel::meta_val_str(std::string_view key) const {
+    if (!model_ || key.empty() || key.contains('\0')) {
+        return std::nullopt;
+    }
+    const std::string key_str{key};
+    std::array<char, 256> small_buf{};
+    const std::int32_t len =
+        llama_model_meta_val_str(model_.get(), key_str.c_str(), small_buf.data(), small_buf.size());
+    const auto needed = skippy::narrow<std::size_t>(len);
+    if (!needed) {
+        return std::nullopt;
+    }
+    if (*needed < small_buf.size()) {
+        return std::string{small_buf.data(), *needed};
+    }
+    std::string wide(*needed + 1, '\0');
+    const std::int32_t reread =
+        llama_model_meta_val_str(model_.get(), key_str.c_str(), wide.data(), wide.size());
+    const auto actual = skippy::narrow<std::size_t>(reread);
+    if (!actual) {
+        return std::nullopt;
+    }
+    wide.resize(std::min(*needed, *actual));
+    return wide;
+}
+
 std::expected<ChatTemplateJsonOutput, StagedFailure>
 StagedModel::apply_chat_template_json(const ChatTemplateJsonRequest& request) const& noexcept {
     if (!model_) {

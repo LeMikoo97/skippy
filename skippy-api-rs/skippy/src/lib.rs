@@ -1172,6 +1172,14 @@ pub struct StagedModel<'rt> {
     handle: UniquePtr<sys::StagedModel>,
 }
 
+/// Architecture state flags queried from an opened [`StagedModel`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub struct ModelStateFlags {
+    pub is_recurrent: bool,
+    pub is_hybrid: bool,
+    pub is_diffusion: bool,
+}
+
 /// A session on a stage. Borrows the stage it belongs to.
 pub struct StagedSession<'model> {
     model: &'model StagedModel<'model>,
@@ -1265,6 +1273,24 @@ impl<'rt> StagedModel<'rt> {
     ) -> Result<String, StageError> {
         let res = sys::parse_chat_response_json(generated_text, metadata_json, is_partial);
         if res.ok { Ok(res.message_json) } else { Err(StageError::Rejected(res.error)) }
+    }
+
+    /// Queries whether the loaded model uses recurrent, hybrid, or diffusion state.
+    #[must_use]
+    pub fn model_state_flags(&self) -> Option<ModelStateFlags> {
+        let flags = sys::staged_model_state_flags(&self.handle);
+        flags.present.then_some(ModelStateFlags {
+            is_recurrent: flags.is_recurrent,
+            is_hybrid: flags.is_hybrid,
+            is_diffusion: flags.is_diffusion,
+        })
+    }
+
+    /// Reads a string GGUF metadata value by key from the loaded model.
+    #[must_use]
+    pub fn meta_val_str(&self, key: &str) -> Option<String> {
+        let res = sys::staged_model_meta_val_str(&self.handle, key);
+        res.found.then_some(res.value)
     }
 
     /// Non-owning pointer to the underlying `llama_model`, valid while `self` lives.
@@ -3594,6 +3620,10 @@ impl SessionState {
     pub fn record_token_signal(&mut self, signal: TokenSignal) -> Result<(), SessionStateError> {
         let result = self.handle.pin_mut().record_token_signal(token_signal_to_sys(&signal));
         session_state_result(result.status)
+    }
+
+    pub fn clear_signals(&mut self) {
+        self.handle.pin_mut().clear_signals();
     }
 
     pub fn record_token_logprobs(&mut self, entry: &TokenLogprobs) -> Result<(), SessionStateError> {

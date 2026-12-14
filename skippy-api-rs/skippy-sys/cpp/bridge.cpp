@@ -1258,6 +1258,9 @@ SessionStateOpResult SessionStateHandle::record_token_signal(TokenSignalRecord s
     });
 }
 
+// NOLINTNEXTLINE(skippy-bridge-barrier): delegates to noexcept signal clear; cannot throw
+void SessionStateHandle::clear_signals() noexcept { state_.clear_signals(); }
+
 // NOLINTBEGIN(bugprone-easily-swappable-parameters): cxx bridge signature fixed by skippy-sys/src/lib.rs
 SessionStateOpResult
 SessionStateHandle::record_token_logprobs(std::int32_t sampled_token, float logprob,
@@ -4030,6 +4033,16 @@ const BorrowedLlamaModel* staged_model_llama_model(const StagedModel& /*model*/)
 // NOLINTNEXTLINE(skippy-bridge-barrier): constant nullptr in SKIPPY_SYS_CORE_ONLY; cannot throw
 BorrowedLlamaContext* staged_model_llama_context(const StagedModel& /*model*/) noexcept {
     return nullptr;
+}
+
+StagedModelStateFlagsResult staged_model_state_flags(const StagedModel& /*model*/) noexcept {
+    return StagedModelStateFlagsResult{
+        .present = false, .is_recurrent = false, .is_hybrid = false, .is_diffusion = false};
+}
+
+StagedMetaValResult staged_model_meta_val_str(const StagedModel& /*model*/,
+                                              rust::Str /*key*/) noexcept {
+    return StagedMetaValResult{.found = false, .value = {}};
 }
 
 // NOLINTNEXTLINE(skippy-bridge-barrier): constant 0 in SKIPPY_SYS_CORE_ONLY; cannot throw
@@ -9351,6 +9364,32 @@ const BorrowedLlamaModel* staged_model_llama_model(const StagedModel& model) noe
 // NOLINTNEXTLINE(skippy-bridge-barrier): nothrow non-owning handle accessor; cannot throw
 BorrowedLlamaContext* staged_model_llama_context(const StagedModel& model) noexcept {
     return model.get().llama_context();
+}
+
+StagedModelStateFlagsResult staged_model_state_flags(const StagedModel& model) noexcept {
+    const auto flags = model.get().model_state_flags();
+    if (!flags.has_value()) {
+        return StagedModelStateFlagsResult{
+            .present = false, .is_recurrent = false, .is_hybrid = false, .is_diffusion = false};
+    }
+    return StagedModelStateFlagsResult{
+        .present = true,
+        .is_recurrent = flags->is_recurrent,
+        .is_hybrid = flags->is_hybrid,
+        .is_diffusion = flags->is_diffusion,
+    };
+}
+
+StagedMetaValResult staged_model_meta_val_str(const StagedModel& model, rust::Str key) noexcept {
+    try {
+        const auto val = model.get().meta_val_str(as_view(key));
+        if (!val.has_value()) {
+            return StagedMetaValResult{.found = false, .value = {}};
+        }
+        return StagedMetaValResult{.found = true, .value = rust::String::lossy(*val)};
+    } catch (...) {
+        return StagedMetaValResult{.found = false, .value = {}};
+    }
 }
 
 // NOLINTNEXTLINE(skippy-bridge-barrier): nothrow accessor; cannot throw

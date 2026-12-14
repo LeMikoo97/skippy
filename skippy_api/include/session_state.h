@@ -148,6 +148,7 @@ public:
     record_decoded_tokens(std::span<const Token> tokens);
 
     void record_token_signal(TokenSignal signal);
+    void clear_signals() noexcept;
     void record_token_logprobs(TokenLogprobs entry);
 
     /// Takes up to `max_count` pending logprob entries oldest-first and removes them.
