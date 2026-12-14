@@ -89,7 +89,7 @@ splice("        lines7 = [x for x in items if x.startswith('C7PROOF')]\n",
        "        steps8 = []\n"
        "        for x in lines8:\n"
        "            m = C8.match(x)\n"
-       "            steps8.append(None if m is None else {'a1': int(m.group(1)), 'a2': int(m.group(2)), 'n_tokens': int(m.group(3))})\n"
+       "            steps8.append(None if m is None else {'a1': int(m.group(1)), 'a2': int(m.group(2)), 'ntok': int(m.group(3))})\n"
        "        pproof[tag] = {'c6proof_lines': len(lines), 'c8proof_lines': len(lines8), 'steps': steps, 'steps8': steps8,\n"
        "                       'c8proof_distinct': sorted(set(lines8)), 'other_items': len(items) - len(lines) - len(lines8)}\n")
 splice("            if c == CAND:\n                if n7 != 1:\n",
@@ -119,7 +119,7 @@ splice("    steps, ksteps, kept6 = set(), set(), set()\n",
        "        k = ((pproof.get(PRE[CAND] + s) or {}).get('steps') or [None])[0]\n"
        "        kr = ((pproof.get(PRE[REF] + s) or {}).get('steps') or [None])[0]\n"
        "        if st:\n"
-       "            sites.add((st['a1'], st['a2'], st['n_tokens']))\n"
+       "            sites.add((st['a1'], st['a2'], st['ntok']))\n"
        "        if k:\n"
        "            ksteps.add((k['step_dispatches'], k['step_c6_groups'], k['step_c6_elided'], k['step_nodes'], k['step_chunks']))\n"
        "        if k and kr:\n"
@@ -129,7 +129,7 @@ splice("    steps, ksteps, kept6 = set(), set(), set()\n",
        "        if k:\n"
        "            kept6.add((k['step_dispatches'], k['step_c6_groups'], k['step_c6_elided']))\n"
        "    sites, red = sorted(sites), sorted(red)\n"
-       "    out['proof_sites'] = [{'a1': a, 'a2': b, 'n_tokens': c} for (a, b, c) in sites]\n"
+       "    out['proof_sites'] = [{'a1': a, 'a2': b, 'ntok': c} for (a, b, c) in sites]\n"
        "    out['proof_reduction'] = [{'kept_step_dispatches': a, 'cand_step_dispatches': b, 'dispatches_removed': a - b,\n"
        "                               'kept_step_nodes': c, 'cand_step_nodes': d, 'nodes_removed': c - d} for (a, b, c, d) in red]\n"
        "    out['kept_c6_step'] = sorted(kept6)\n"
@@ -175,7 +175,7 @@ rep("    ok(o['proof_reduction'] and o['proof_reduction'][0]['step_rq_elided'] =
     "       and o['proof_ok'], 'the reduction is read from the C7PROOF line')\n",
     "    ok(o['proof_reduction'] == [{'kept_step_dispatches': 3577, 'cand_step_dispatches': 3476, 'dispatches_removed': 101,\n"
     "                                 'kept_step_nodes': 11473, 'cand_step_nodes': 11370, 'nodes_removed': 103}]\n"
-    "       and o['proof_sites'] == [{'a1': 117, 'a2': 24, 'n_tokens': 1}] and o['proof_ok'],\n"
+    "       and o['proof_sites'] == [{'a1': 117, 'a2': 24, 'ntok': 1}] and o['proof_ok'],\n"
     "       'the site counts and the step reduction are read from the C8PROOF and the C6PROOF lines')\n")
 rep("and o['cand_c6_step'] == [(3577, 336, 608)] and o['kept_vs_c6_round']['kept_dispatches_equal'],\n"
     "       'the C6PROOF lines of the kept and the c7 runs are read; the kept step equals the c6 round by default in the fixture')",

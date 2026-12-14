@@ -154,7 +154,7 @@ def read_for(ls, jid=None, node=None, is_rerun=False, n=None, explicit=False, me
         steps8 = []
         for x in lines8:
             m = C8.match(x)
-            steps8.append(None if m is None else {'a1': int(m.group(1)), 'a2': int(m.group(2)), 'n_tokens': int(m.group(3))})
+            steps8.append(None if m is None else {'a1': int(m.group(1)), 'a2': int(m.group(2)), 'ntok': int(m.group(3))})
         pproof[tag] = {'c6proof_lines': len(lines), 'c8proof_lines': len(lines8), 'steps': steps, 'steps8': steps8,
                        'c8proof_distinct': sorted(set(lines8)), 'other_items': len(items) - len(lines) - len(lines8)}
     out['proof'] = pproof
@@ -235,7 +235,7 @@ def read_for(ls, jid=None, node=None, is_rerun=False, n=None, explicit=False, me
         k = ((pproof.get(PRE[CAND] + s) or {}).get('steps') or [None])[0]
         kr = ((pproof.get(PRE[REF] + s) or {}).get('steps') or [None])[0]
         if st:
-            sites.add((st['a1'], st['a2'], st['n_tokens']))
+            sites.add((st['a1'], st['a2'], st['ntok']))
         if k:
             ksteps.add((k['step_dispatches'], k['step_c6_groups'], k['step_c6_elided'], k['step_nodes'], k['step_chunks']))
         if k and kr:
@@ -245,7 +245,7 @@ def read_for(ls, jid=None, node=None, is_rerun=False, n=None, explicit=False, me
         if k:
             kept6.add((k['step_dispatches'], k['step_c6_groups'], k['step_c6_elided']))
     sites, red = sorted(sites), sorted(red)
-    out['proof_sites'] = [{'a1': a, 'a2': b, 'n_tokens': c} for (a, b, c) in sites]
+    out['proof_sites'] = [{'a1': a, 'a2': b, 'ntok': c} for (a, b, c) in sites]
     out['proof_reduction'] = [{'kept_step_dispatches': a, 'cand_step_dispatches': b, 'dispatches_removed': a - b,
                                'kept_step_nodes': c, 'cand_step_nodes': d, 'nodes_removed': c - d} for (a, b, c, d) in red]
     out['kept_c6_step'] = sorted(kept6)
@@ -461,7 +461,7 @@ def selftest():
     ok(abs(o['gain_d0_vs_old']['mean_pct'] - 15.0) < 1e-6 and o['gain_d7']['n'] == 6, 'the references are read')
     ok(o['proof_reduction'] == [{'kept_step_dispatches': 3577, 'cand_step_dispatches': 3476, 'dispatches_removed': 101,
                                  'kept_step_nodes': 11473, 'cand_step_nodes': 11370, 'nodes_removed': 103}]
-       and o['proof_sites'] == [{'a1': 117, 'a2': 24, 'n_tokens': 1}] and o['proof_ok'],
+       and o['proof_sites'] == [{'a1': 117, 'a2': 24, 'ntok': 1}] and o['proof_ok'],
        'the site counts and the step reduction are read from the C8PROOF and the C6PROOF lines')
     ok(o['kept_c6_step'] == [(3577, 336, 608)] and o['cand_c6_step'] == [(3476, 336, 608, 11370, 44)] and o['kept_vs_c6_round']['kept_dispatches_equal'],
        'the C6PROOF lines of the kept and the c8 runs are read; the kept step equals the c6 round by default in the fixture')
