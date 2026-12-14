@@ -564,10 +564,14 @@ fn poll_direct_or_downstream_reply_with_timeouts(
             if remaining.is_zero() {
                 break Err(timeout_error());
             }
-            downstream
-                .set_read_timeout(Some(remaining))
-                .map_err(openai_io_error)?;
-            break receive_downstream_stage_reply_one_of(downstream, expected_replies);
+            break receive_downstream_reply_in_slices(
+                downstream,
+                expected_replies,
+                fallback_poll,
+                started + reply_timeout,
+                cancellation,
+                timeout_error,
+            );
         }
     };
     timeout_restore.restore()?;
@@ -613,14 +617,92 @@ fn poll_downstream_reply_with_timeouts(
             if remaining.is_zero() {
                 break Err(timeout_error());
             }
-            downstream
-                .set_read_timeout(Some(remaining))
-                .map_err(openai_io_error)?;
-            break receive_downstream_stage_reply_one_of(downstream, expected_replies);
+            break receive_downstream_reply_in_slices(
+                downstream,
+                expected_replies,
+                slice,
+                started + reply_timeout,
+                Some(cancellation),
+                timeout_error,
+            );
         }
     };
     timeout_restore.restore()?;
     result
+}
+
+/// Decodes a reply frame whose first byte has arrived. Each socket read waits
+/// at most one `slice`, so a peer that sends part of a frame and stalls, or
+/// trickles it byte by byte, cannot hold the lane past `deadline` or past a
+/// cancellation; bytes already read stay in the decoder across slices.
+fn receive_downstream_reply_in_slices(
+    downstream: &TcpStream,
+    expected_replies: &[WireReplyKind],
+    slice: Duration,
+    deadline: Instant,
+    cancellation: Option<&CancellationToken>,
+    timeout_error: impl Fn() -> InferenceError,
+) -> InferenceResult<StageReply> {
+    let reader = SlicedReplyReader {
+        downstream,
+        slice,
+        deadline,
+        cancellation,
+    };
+    match recv_reply(reader) {
+        Ok(reply) if expected_replies.contains(&reply.kind) => Ok(reply),
+        Ok(reply) => Err(InferenceError::backend(format!(
+            "expected one of {expected_replies:?} from downstream, got {:?}",
+            reply.kind
+        ))),
+        Err(_) if cancellation.is_some_and(CancellationToken::is_cancelled) => Err(
+            InferenceError::cancelled("request cancelled while waiting for a stage reply"),
+        ),
+        Err(_) if Instant::now() >= deadline => Err(timeout_error()),
+        Err(error) => Err(openai_io_error(error)),
+    }
+}
+
+/// A reader over the downstream socket that gives up at a deadline or on
+/// cancellation, checked between reads of at most one slice each.
+struct SlicedReplyReader<'a> {
+    downstream: &'a TcpStream,
+    slice: Duration,
+    deadline: Instant,
+    cancellation: Option<&'a CancellationToken>,
+}
+
+impl std::io::Read for SlicedReplyReader<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        loop {
+            if self
+                .cancellation
+                .is_some_and(CancellationToken::is_cancelled)
+            {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "request cancelled while reading a stage reply",
+                ));
+            }
+            let remaining = self.deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "stage reply deadline passed mid-frame",
+                ));
+            }
+            self.downstream
+                .set_read_timeout(Some(remaining.min(self.slice)))?;
+            match std::io::Read::read(&mut &*self.downstream, buf) {
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                    ) => {}
+                other => return other,
+            }
+        }
+    }
 }
 
 fn downstream_reply_available(downstream: &TcpStream) -> InferenceResult<bool> {
@@ -1125,6 +1207,110 @@ mod tests {
             "a cancelled request waited {elapsed:?} for a stage reply"
         );
         assert_eq!(downstream.read_timeout().unwrap(), Some(PREVIOUS_TIMEOUT));
+    }
+
+    /// A stage that sends the first bytes of a reply and stalls does not hold
+    /// a cancelled request until the reply deadline.
+    #[test]
+    fn cancelled_request_stops_waiting_on_a_stalled_partial_reply() {
+        use std::io::Write;
+
+        let (mut downstream, mut peer) = connected_stream_pair();
+        peer.write_all(&[0u8]).unwrap();
+        let cancellation = CancellationToken::new();
+        let canceller = {
+            let cancellation = cancellation.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(100));
+                cancellation.cancel();
+            })
+        };
+
+        let started = Instant::now();
+        let error = poll_downstream_reply_with_timeouts(
+            &mut downstream,
+            &[WireReplyKind::PredictedToken],
+            Duration::from_millis(20),
+            Duration::from_secs(30),
+            &cancellation,
+        )
+        .unwrap_err();
+        let elapsed = started.elapsed();
+        canceller.join().unwrap();
+
+        assert_eq!(
+            error.kind(),
+            skippy_inference_api::InferenceErrorKind::Cancelled
+        );
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "a cancelled request waited {elapsed:?} on a stalled partial reply"
+        );
+        drop(peer);
+    }
+
+    /// A stage that trickles a reply one byte at a time cannot stretch the
+    /// wait past the reply deadline, even though every single read succeeds.
+    #[test]
+    fn trickled_reply_stops_at_the_reply_deadline() {
+        use std::io::Write;
+
+        let (mut downstream, mut peer) = connected_stream_pair();
+        // A whole reply frame, sent one byte every 50 ms: each read gets a
+        // byte, so only the overall deadline can stop the wait.
+        let mut frame = Vec::new();
+        skippy_protocol::binary::send_reply_message(
+            &mut frame,
+            &StageReply {
+                kind: WireReplyKind::PredictedToken,
+                predicted: 0,
+                predicted_tokens: Vec::new(),
+                log_probabilities: Vec::new(),
+                native_mtp_draft: None,
+                window: Default::default(),
+                stats: StageReplyStats::default(),
+            },
+        )
+        .unwrap();
+        assert!(
+            frame.len() > 20,
+            "the frame must outlast the deadline when trickled"
+        );
+        let trickler = std::thread::spawn(move || {
+            for byte in frame {
+                if peer.write_all(&[byte]).is_err() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        });
+        let cancellation = CancellationToken::new();
+
+        let started = Instant::now();
+        let error = poll_downstream_reply_with_timeouts(
+            &mut downstream,
+            &[WireReplyKind::PredictedToken],
+            Duration::from_millis(20),
+            Duration::from_millis(400),
+            &cancellation,
+        )
+        .unwrap_err();
+        let elapsed = started.elapsed();
+        drop(downstream);
+        trickler.join().unwrap();
+
+        assert_ne!(
+            error.kind(),
+            skippy_inference_api::InferenceErrorKind::Cancelled
+        );
+        assert!(
+            error.to_string().contains("timed out"),
+            "unexpected error: {error}"
+        );
+        assert!(
+            elapsed < Duration::from_millis(1500),
+            "a trickled reply held the wait for {elapsed:?} past a 400ms deadline"
+        );
     }
 
     /// The sliced read still takes a fragmented reply whole.
