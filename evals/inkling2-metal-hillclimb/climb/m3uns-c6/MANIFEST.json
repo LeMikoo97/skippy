@@ -1,0 +1,54 @@
+{
+ "applied": "AFTER the fourteen files of m3uns-c1 (the kept set, same branch), LAST, by the job harness (INKLING2_PATCHES); not a queue entry and not part of any build. Dormant unless the process sets GGML_METAL_C6_DISPATCH to a non-zero value (the measured variant sets it to 1)",
+ "base": "the kept set of commit 4f6d1159 on this branch: the tree the PR table calls \"this change\" plus ../m3uns-c1; this file is applied after it",
+ "baseline_arm": "40.253 tok/s (new-kept-d0: the kept set, the switch unset, same job)",
+ "branch": "inkling2-m3uns-climb",
+ "bytes": {
+  "dspark-c6-dispatch.patch": 45878
+ },
+ "candidate_tree": "4c065d3a63d605306eb8be906efa51d99acf1898 (llama.cpp: the kept set's tree 07e94090b239 + this file)",
+ "decision": {
+  "bar_pct": 1.0,
+  "pair": "new-c6-d0 vs new-kept-d0",
+  "paired_gain_pct": 4.972,
+  "pairs_in_favour": "6 of 6",
+  "result": "KEPT",
+  "robust_gain_pct": 4.97,
+  "se_limit_pct": 0.994,
+  "se_pct": 0.247,
+  "state": "MEASURED AND KEPT (the rule as written)"
+ },
+ "ended_at": "2026-12-14T04:36:40.458Z",
+ "measured_by": "job_bqqv0nm5gjvdptf (skippy-inkling2-m3uns-c6-m3ultra-1f27d40bb9c0)",
+ "name": "m3uns-c6 dispatch class",
+ "order": [
+  "dspark-c6-dispatch.patch"
+ ],
+ "part_a": "record/FLEET.md, Part A \"Round 34, climb round c6\" (registered 2026-12-13T21:18:31Z) and its ADDENDUM (2026-12-13T23:18:11Z), both before the spec and before the submit",
+ "part_b": "record/FLEET.md, Part B \"Round 34 c6\" (written after this commit, on the inkling2-fleet-sync branch)",
+ "proof": {
+  "job_log_per_decode_step": {
+   "step_c6_elided": 608,
+   "step_c6_groups": 336,
+   "step_chunks": 45,
+   "step_dispatches": 3577,
+   "step_nodes": 11473
+  },
+  "line": "one C6PROOF line in each new-c6-d0 run, none in any other run"
+ },
+ "qualification": "measured on the M3 Ultra only; the other five measurable devices have NOT been measured with this patch",
+ "read_at": "2026-12-14T04:46:37Z",
+ "references_pct": {
+  "against_round_zero": 15.143,
+  "against_the_queue_only_same_job": 14.965,
+  "depth_7_reported_only": 1.324,
+  "kept_set_against_the_queue_only_same_job_drift": 9.521
+ },
+ "result_file": "record/results/m3uns-c6-m3ultra-1f27d40bb9c0.json",
+ "sha256": {
+  "dspark-c6-dispatch.patch": "3a7766a382192f05591adae802778413393042b6a23d4ba0b692ca85c81b5ef2"
+ },
+ "standing": "42.253 tok/s at depth 0 (23.667 ms per token); round zero 36.696; the target +50 pct = 55.044 is NOT reached",
+ "started_at": "2026-12-14T03:47:28.310Z",
+ "what": "one patch that adds three Metal fusions behind one switch - the short convolutions with the plain state store (CONCAT + VIEW + VIEW + CPY + SSM_CONV), and the inkling2 clip chains (L2_NORM + SCALE and MUL + L2_NORM + SCALE) - and took the M3 Ultra (macstudio-4f19n3) no-speculation depth-0 decode rate from 40.253 to 42.253 tok/s (+4.972 pct, paired, 6 of 6 pairs)"
+}
