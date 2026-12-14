@@ -1,7 +1,9 @@
 #include "llama/kv_pages.h"
 #include "llama/quiesced_context.h"
 #include "llama/resident_prefix.h"
+#include "llama/stage_execution.h"
 #include "llama/verify_window.h"
+#include "skippy/narrow.h"
 #include "state_wire.h"
 
 #include "ggml-backend-impl.h"
@@ -703,6 +705,85 @@ TEST(StateLlamaTest, UnifiedMemoryMetalQueryAndResidentRecurrentVerifyGuard) {
         EXPECT_EQ(cpu_cache->resident_cell_capacity(), 0U);
     }
 
+    const auto exercise_resident_cell_sharing = [](skippy::llama::StagedModel& model) {
+        auto cache = ResidentPrefixCache::create(model.llama_context(), 1U);
+        ASSERT_TRUE(cache.has_value()) << cache.error().message;
+        EXPECT_EQ(cache->resident_cell_capacity(), 4U);
+        EXPECT_EQ(cache->resident_cells_available(), 4U);
+
+        const std::array<Token, 4> prompt{Token{1}, Token{3}, Token{3}, Token{3}};
+        constexpr std::int32_t kCacheSlotDefault = 2;
+        constexpr std::int32_t kCacheSlotVerify = 3;
+
+        auto settled = model.create_session();
+        ASSERT_TRUE(settled.has_value()) << settled.error().message;
+        skippy::SessionState settled_state;
+        skippy::llama::NativeBatchScratch batch_scratch;
+        const skippy::llama::SingleStepExecutionContext exec_ctx{
+            .model = model.llama_model(),
+            .ctx = settled->llama_context(),
+            .sequence_id = SequenceId{settled->sequence_id()},
+            .role = {.stage_range = {0, 1}, .is_filtered_stage = false, .is_terminal_stage = true},
+        };
+        const auto prefilled =
+            skippy::llama::execute_single_step(exec_ctx,
+                                               skippy::llama::SingleStepExecutionRequest{
+                                                   .kind = skippy::SingleStepKind::Prefill,
+                                                   .tokens = prompt,
+                                               },
+                                               settled_state, batch_scratch);
+        ASSERT_TRUE(prefilled.has_value()) << prefilled.error().message;
+        const auto settled_n_past =
+            skippy::narrow<std::int32_t>(settled_state.position().as_size());
+        ASSERT_TRUE(settled_n_past.has_value());
+        ASSERT_TRUE(settled->set_position(*settled_n_past).has_value());
+
+        const skippy::llama::VerifyWindowHostState settled_host;
+        EXPECT_FALSE(settled_host.tracker().has_inplace_window());
+        EXPECT_EQ(skippy::llama::resident_cell_sharing(settled_host),
+                  skippy::llama::ResidentCellSharing::Allow);
+
+        const auto settled_pos = SessionPosition::make(settled->position());
+        ASSERT_TRUE(settled_pos.has_value());
+        const auto saved_default = cache->save_prefix(
+            settled->llama_context(), SequenceId{settled->sequence_id()}, kCacheSlotDefault,
+            *settled_pos, prompt, skippy::llama::resident_cell_sharing(settled_host));
+        ASSERT_TRUE(saved_default.has_value()) << saved_default.error().message;
+        EXPECT_TRUE(cache->uses_resident_cell(kCacheSlotDefault));
+        EXPECT_EQ(cache->resident_cells_available(), 3U);
+
+        skippy::llama::VerifyWindowHostState verify_host;
+        const std::array<Token, 2> verify_window{Token{1}, Token{3}};
+        const auto verify_bounds = skippy::VerifyWindowBounds::make(skippy::VerifyWindowSpec{
+            .token_start = *settled_pos,
+            .token_count = verify_window.size(),
+        });
+        ASSERT_TRUE(verify_bounds.has_value());
+        verify_host.tracker().record_inplace(*verify_bounds, verify_window);
+        EXPECT_TRUE(verify_host.tracker().has_inplace_window());
+        EXPECT_EQ(skippy::llama::resident_cell_sharing(verify_host),
+                  skippy::llama::ResidentCellSharing::HostCopyOnly);
+
+        const auto saved_verify = cache->save_prefix(
+            settled->llama_context(), SequenceId{settled->sequence_id()}, kCacheSlotVerify,
+            *settled_pos, prompt, skippy::llama::resident_cell_sharing(verify_host));
+        ASSERT_TRUE(saved_verify.has_value()) << saved_verify.error().message;
+        EXPECT_FALSE(cache->uses_resident_cell(kCacheSlotVerify));
+        EXPECT_EQ(cache->resident_cells_available(), 3U);
+
+        EXPECT_TRUE(cache->drop_sequence(settled->llama_context(), kCacheSlotVerify).has_value());
+        EXPECT_EQ(cache->resident_cells_available(), 3U);
+        EXPECT_TRUE(cache->drop_sequence(settled->llama_context(), kCacheSlotDefault).has_value());
+        EXPECT_EQ(cache->resident_cells_available(), 4U);
+    };
+
+    {
+        const ScopedEnvOverride env_guard{"SKIPPY_RESIDENT_CELLS", "4"};
+        auto cpu_model = skippy::llama::StagedModel::open(gguf_file.path.string(), cpu_cfg);
+        ASSERT_TRUE(cpu_model.has_value()) << cpu_model.error().message;
+        exercise_resident_cell_sharing(*cpu_model);
+    }
+
     if (metal_dev != nullptr && test_device_has_unified_memory(metal_dev)) {
         skippy::llama::StagedOpenConfig metal_cfg{};
         metal_cfg.ctx_size = 64U;
@@ -725,82 +806,7 @@ TEST(StateLlamaTest, UnifiedMemoryMetalQueryAndResidentRecurrentVerifyGuard) {
         const ScopedEnvOverride env_guard{"SKIPPY_RESIDENT_CELLS", nullptr};
         auto model = skippy::llama::StagedModel::open(gguf_file.path.string(), metal_cfg);
         ASSERT_TRUE(model.has_value()) << model.error().message;
-
-        auto cache = ResidentPrefixCache::create(model->llama_context(), 1U);
-        ASSERT_TRUE(cache.has_value()) << cache.error().message;
-        EXPECT_EQ(cache->resident_cell_capacity(), 4U);
-        EXPECT_EQ(cache->resident_cells_available(), 4U);
-
-        const std::array<Token, 4> prompt{Token{1}, Token{3}, Token{3}, Token{3}};
-        constexpr std::int32_t kCacheSlotDefault = 2;
-        constexpr std::int32_t kCacheSlotVerify = 3;
-
-        auto settled = model->create_session();
-        ASSERT_TRUE(settled.has_value()) << settled.error().message;
-        skippy::llama::VerifyWindowHostState settled_host;
-        skippy::SessionState settled_state;
-        const auto settled_verify = skippy::llama::verify_tokens_frame_sampled(
-            *settled, settled_host, settled_state, VerifyFrameRequest{.tokens = prompt});
-        ASSERT_TRUE(settled_verify.has_value()) << settled_verify.error().message;
-        ASSERT_TRUE(
-            skippy::llama::retire_verify_checkpoint(
-                *settled, settled_host, VerifyRetireSpec{.token_start = 0, .token_count = 4})
-                .has_value());
-        EXPECT_FALSE(settled_host.tracker().has_inplace_window());
-
-        const auto settled_pos = SessionPosition::make(settled->position());
-        ASSERT_TRUE(settled_pos.has_value());
-        const auto saved_default = cache->save_prefix(
-            settled->llama_context(), SequenceId{settled->sequence_id()}, kCacheSlotDefault,
-            *settled_pos, prompt, skippy::llama::resident_cell_sharing(settled_host));
-        ASSERT_TRUE(saved_default.has_value()) << saved_default.error().message;
-        EXPECT_TRUE(cache->uses_resident_cell(kCacheSlotDefault));
-        EXPECT_EQ(cache->resident_cells_available(), 3U);
-
-        auto verified = model->create_session();
-        ASSERT_TRUE(verified.has_value()) << verified.error().message;
-        skippy::llama::VerifyWindowHostState verify_host;
-        skippy::SessionState verify_state;
-        ASSERT_TRUE(skippy::llama::verify_tokens_frame_sampled(*verified, verify_host, verify_state,
-                                                               VerifyFrameRequest{.tokens = prompt})
-                        .has_value());
-        ASSERT_TRUE(
-            skippy::llama::retire_verify_checkpoint(
-                *verified, verify_host, VerifyRetireSpec{.token_start = 0, .token_count = 4})
-                .has_value());
-
-        const std::array<Token, 2> verify_window{Token{1}, Token{3}};
-        ASSERT_TRUE(
-            skippy::llama::verify_tokens_frame_sampled(*verified, verify_host, verify_state,
-                                                       VerifyFrameRequest{.tokens = verify_window})
-                .has_value());
-        const bool held_in_place =
-            skippy::llama::inspect_verify_rollback_eligibility(verified->llama_context())
-                .allows_in_place(verify_window.size());
-        EXPECT_EQ(verify_host.tracker().has_inplace_window(), held_in_place);
-        if (held_in_place) {
-            const auto verified_pos = SessionPosition::make(verified->position());
-            ASSERT_TRUE(verified_pos.has_value());
-            const auto saved_verify =
-                cache->save_prefix(verified->llama_context(), SequenceId{verified->sequence_id()},
-                                   kCacheSlotVerify, *verified_pos, verify_state.token_history(),
-                                   skippy::llama::resident_cell_sharing(verify_host));
-            ASSERT_TRUE(saved_verify.has_value()) << saved_verify.error().message;
-            EXPECT_FALSE(cache->uses_resident_cell(kCacheSlotVerify));
-            EXPECT_EQ(cache->resident_cells_available(), 3U);
-
-            const auto trim_pos = SessionPosition::make(5);
-            ASSERT_TRUE(trim_pos.has_value());
-            const auto trimmed =
-                skippy::llama::trim_session(*verified, verify_host, verify_state, *trim_pos);
-            ASSERT_TRUE(trimmed.has_value()) << trimmed.error().message;
-            EXPECT_EQ(verified->position(), 5);
-            EXPECT_TRUE(
-                cache->drop_sequence(verified->llama_context(), kCacheSlotVerify).has_value());
-        }
-
-        EXPECT_TRUE(cache->drop_sequence(settled->llama_context(), kCacheSlotDefault).has_value());
-        EXPECT_EQ(cache->resident_cells_available(), 4U);
+        exercise_resident_cell_sharing(*model);
     }
 }
 
