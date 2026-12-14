@@ -5,7 +5,7 @@
 
 use super::rounding_flips::{self, Flip};
 use super::{TOLERANCE, activation_scale, block_sums, near_ties, reference_error};
-use crate::activation_rounding::Profile;
+use crate::activation_rounding::{Profile, WeightRounding};
 use crate::dequant::MinBlock;
 
 /// One column check: its error, the profile that gave it, and the
@@ -20,13 +20,25 @@ pub(super) struct ColumnCheck {
 /// The checked weight rows of one output slice, as each profile meets the
 /// activation.
 pub(super) struct CheckedRows<'a> {
-    /// Per checked row: its index and its dequantized weights.
+    /// Per checked row: its index and its exact dequantized weights.
     pub(super) rows: Vec<(usize, &'a [f64])>,
     /// The same rows as sub-blocks, for the profiles with block sums.
     pub(super) blocks: Vec<&'a [MinBlock]>,
+    /// The same rows decoded with [`WeightRounding::MetalF32`], when needed.
+    pub(super) metal_f32: Vec<(usize, &'a [f64])>,
+    /// The same rows decoded with [`WeightRounding::MetalF16`], when needed.
+    pub(super) metal_f16: Vec<(usize, &'a [f64])>,
 }
 
 impl CheckedRows<'_> {
+    fn rows_for(&self, p: Profile) -> &[(usize, &[f64])] {
+        match p.weight_rounding() {
+            WeightRounding::Exact => &self.rows,
+            WeightRounding::MetalF32 => &self.metal_f32,
+            WeightRounding::MetalF16 => &self.metal_f16,
+        }
+    }
+
     /// The reference outputs of the checked rows for the activation `x`,
     /// which `p` rounds to `xq`.
     fn references(&self, p: Profile, x: &[f32], xq: &[f64]) -> Vec<(usize, f64)> {
@@ -38,7 +50,7 @@ impl CheckedRows<'_> {
                 .map(|(&(r, _), blocks)| (r, block_sums::reference(blocks, x, xq, rounded)))
                 .collect(),
             None => self
-                .rows
+                .rows_for(p)
                 .iter()
                 .map(|&(r, w)| (r, w.iter().zip(xq).map(|(w, a)| w * a).sum()))
                 .collect(),
@@ -50,7 +62,7 @@ impl CheckedRows<'_> {
     fn weight(&self, p: Profile, k: usize, i: usize) -> f64 {
         match p.block_sums() {
             Some(rounded) => block_sums::activation_weight(self.blocks[k], i, rounded),
-            None => self.rows[k].1[i],
+            None => self.rows_for(p)[k].1[i],
         }
     }
 
@@ -59,7 +71,7 @@ impl CheckedRows<'_> {
     pub(super) fn check(&self, p: Profile, x: &[f32], y: &[f32]) -> ColumnCheck {
         let xq = p.apply(x);
         let references = self.references(p, x, &xq);
-        let floor = activation_scale(&self.rows, &xq);
+        let floor = activation_scale(self.rows_for(p), &xq);
         let error = reference_error(&references, y, floor);
         let unrepaired = ColumnCheck {
             error,
@@ -124,6 +136,8 @@ mod tests {
                 .map(|(r, row)| (r, row.as_slice()))
                 .collect(),
             blocks: Vec::new(),
+            metal_f32: Vec::new(),
+            metal_f16: Vec::new(),
         };
         assert!(reference_error(&rows.references(p, &x, &xq), &y, 0.0) > TOLERANCE);
         let check = rows.check(p, &x, &y);

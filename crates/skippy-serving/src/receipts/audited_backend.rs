@@ -1,14 +1,13 @@
 //! Whether a stage runs on a backend an audit covers.
 //!
 //! An audit checks a stage's matrix products against the rounding of its
-//! backend, and has measured profiles for CPU, CUDA and ROCm
+//! backend, and has measured profiles for CPU, CUDA, ROCm, and Metal
 //! ([`skippy_receipts::rounding_profiles::BackendFamily`]). On any other backend
-//! (Vulkan, Metal) a stage issues no receipts: an honest Vulkan node
-//! with K-quant weights failed most audits, and Metal's prefill fits no
-//! profile. So its recorder does not start, which also spares it the cost
-//! of recording, the stage serves every request as usual, and an embedder
-//! that asks whether the runtime issues receipts hears that it issues
-//! none.
+//! (such as Vulkan) a stage issues no receipts: an honest Vulkan node with
+//! K-quant weights failed most audits. So its recorder does not start, which
+//! also spares it the cost of recording, the stage serves every request as
+//! usual, and an embedder that asks whether the runtime issues receipts
+//! hears that it issues none.
 
 use skippy_protocol::StageConfig;
 use skippy_receipts::rounding_profiles::BackendFamily;
@@ -118,7 +117,9 @@ fn offloads_every_layer(config: &StageConfig, block_count: Option<u32>) -> bool 
 /// Why a stage on `backend` issues no receipts, when it issues none.
 pub(super) fn unaudited(backend: &str) -> Option<String> {
     BackendFamily::of(backend).is_none().then(|| {
-        format!("the stage runs on backend {backend}, and an audit covers CPU, CUDA and ROCm alone")
+        format!(
+            "the stage runs on backend {backend}, and an audit covers CPU, CUDA, ROCm and Metal alone"
+        )
     })
 }
 
@@ -191,7 +192,12 @@ mod tests {
         assert_eq!(stage_backend(&placed(0, Some("CPU")), &cpu_only), "CPU");
         let metal = [device("MTL0", IntegratedGpu), device("CPU", Cpu)];
         assert_eq!(stage_backend(&placed(-1, None), &metal), "MTL0");
-        assert!(unaudited(&stage_backend(&placed(-1, None), &metal)).is_some());
+        assert_eq!(unaudited(&stage_backend(&placed(-1, None), &metal)), None);
+        // partial offload on Metal still gets no receipts
+        assert!(unaudited(&stage_backend(&placed(12, None), &metal)).is_some());
+        // CPU stage with Metal present and op_offload not disabled still gets no receipts
+        assert!(unaudited(&stage_backend(&placed(0, None), &metal)).is_some());
+        assert_eq!(stage_backend(&kept(0, None), &metal), "CPU");
     }
 
     #[test]
@@ -296,13 +302,13 @@ mod tests {
 
     #[test]
     fn only_a_backend_with_rounding_profiles_gets_receipts() {
-        for backend in ["CPU", "CUDA0", "CUDA1", "ROCm0", "ROCm1"] {
+        for backend in ["CPU", "CUDA0", "CUDA1", "ROCm0", "ROCm1", "MTL0", "Metal"] {
             assert_eq!(unaudited(backend), None, "{backend}");
         }
-        for backend in ["Vulkan0", "Vulkan1", "Metal", "MTL0", "unknown", ""] {
+        for backend in ["Vulkan0", "Vulkan1", "unknown", ""] {
             let reason = unaudited(backend).unwrap();
             assert!(
-                reason.contains("CPU, CUDA and ROCm alone"),
+                reason.contains("CPU, CUDA, ROCm and Metal alone"),
                 "{backend}: {reason}"
             );
         }
