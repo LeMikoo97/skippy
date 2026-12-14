@@ -23,7 +23,7 @@ DST = SRC + '/sync-main'
 SUB = 'evals/inkling2-metal-hillclimb/fleet'
 BRANCH = 'inkling2-fleet-sync'
 BUNDLES = ['8f4a1385f678', 'e2416e016c21', 'a92194836670', 'b4c2f1b83a40', 'ea305f2f17bf', '717266a92ae1',
-               'e56817b4c437', '0695fccd2497', '8e12995bd9f6', '1f27d40bb9c0']   # round 27, round 30, the round-29 sweep, round 29 step 2, round 31, round 33 (copied once its directory exists); round 34 c2 (the depth-0 profile job); round 36 r0 (the M1 Ultra measurement-building job); round 34 c5 (the FA vec decode-configuration sweep: the c2 bundle plus dspark-favec-knob.patch LAST); round 34 c6 (the dispatch class: the c1 bundle plus dspark-c6-dispatch.patch LAST, behind GGML_METAL_C6_DISPATCH)
+               'e56817b4c437', '0695fccd2497', '8e12995bd9f6', '1f27d40bb9c0', '5e0f86e6a4a8']   # round 27, round 30, the round-29 sweep, round 29 step 2, round 31, round 33 (copied once its directory exists); round 34 c2 (the depth-0 profile job); round 36 r0 (the M1 Ultra measurement-building job); round 34 c5 (the FA vec decode-configuration sweep: the c2 bundle plus dspark-favec-knob.patch LAST); round 34 c6 (the dispatch class: the c1 bundle plus dspark-c6-dispatch.patch LAST, behind GGML_METAL_C6_DISPATCH)   # round 34 c7 (the residual query mix in ONE dispatch behind GGML_METAL_C7_MIX: the c6 bundle plus dspark-c7-mix.patch LAST)
 # <directory> -> the files of the local correctness check that are carried: the runner and its logs
 LOCAL_CHECKS = {'r29-local': ('run.sh', 'correctness1.log', 'correctness2.log',
                               'correctness1-failed-launch.log', 'correctness1-failed-launch2.log',
@@ -46,6 +46,12 @@ LOCAL_CHECKS = {'r29-local': ('run.sh', 'correctness1.log', 'correctness2.log',
                 # the round-34 c6 gate (the c1 bundle's harness unmodified, the fourteen patches then dspark-c6-dispatch.patch LAST, the A/B
                 # mode with the two variants kept and c6 and the depth-0 arms): the runner and the passing log
                 'r34-local/gate-c6': ('run.sh', 'correctness.log'),
+                # the round-34 c7 gate (three variants kept / c6 / c7 with the depth-0 arms): the runner, the reader generator, the passing
+                # log of run 4 (the submitted patch) and the logs of the two failed runs (run 1: the shader compile; run 2: the threadgroup
+                # memory length) - no server log (it holds this host's tokens/s), no build directory
+                'r34-local/gate-c7': ('run.sh', 'mk_reader7.py', 'correctness.log'),
+                'r34-local/gate-c7/failed-1': ('correctness.log',),
+                'r34-local/gate-c7/failed-2': ('correctness.log',),
                 # the round-36 r0 gate (the job's configuration with one repetition and a one-minute sustained warm-up): the runner only - the
                 # passing log is NOT carried: its 'state' lines name the processes of the local machine (the derived harness is in the bundle)
                 'r36-local/gate': ('run.sh',),

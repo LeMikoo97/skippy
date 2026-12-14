@@ -1,0 +1,649 @@
+r34-c7-local-gate: start 2026-12-14T07:11:40Z checkout 864e298a0063b71bcc533e42ae2050cee1c33483, harness bb206545ee64b985498ca7364d2d69aadcd20ac986d05e133366752c13e921f3 patches c6 3a7766a382192f05591adae802778413393042b6a23d4ba0b692ca85c81b5ef2 c7 8e091f64ea71e86dcfaa79640d6ecd6f8bff0828eb94e01f17ee84bf0c4095a1, A/B mode: two variants (kept, c6) with the depth-0 arms, one repetition
+[07:11:40] preparing the pinned llama.cpp tree
+[07:11:45] OLD = the repository's own queue at the pinned revision (no bundle patches in the base)
+[07:11:45] building the kept-stack server
+[07:12:07] rpath check bin-old: dyld[32722]: <A9121ABC-B126-38CF-8B6F-2594E07B0865> /Users/jdumay/skippy-fleet-hillclimb/r34-local/gate-c7/out/bin-old/libggml-metal.1.dylib
+[07:12:07] applying the candidate patch dspark-opprofile.patch
+[07:12:07] applying the candidate patch dspark-fusionstats.patch
+[07:12:07] applying the candidate patch dspark-chunking.patch
+[07:12:07] applying the candidate patch dspark-unfused.patch
+[07:12:07] applying the candidate patch dspark-classrun.patch
+[07:12:07] applying the candidate patch dspark-fusion3d.patch
+[07:12:07] applying the candidate patch dspark-widebin.patch
+[07:12:07] applying the candidate patch dspark-ctltanh.patch
+[07:12:07] applying the candidate patch dspark-relbias.patch
+[07:12:07] applying the candidate patch dspark-mixtail.patch
+[07:12:07] applying the candidate patch dspark-convstore.patch
+[07:12:07] applying the candidate patch dspark-iq2kernel-cgoh.patch
+[07:12:07] applying the candidate patch dspark-iq2xxs-m1-default.patch
+[07:12:07] applying the candidate patch dspark-iq2xxs-m2-default.patch
+[07:12:07] applying the candidate patch dspark-c6-dispatch.patch
+[07:12:07] applying the candidate patch dspark-c7-mix.patch
+[07:12:07] building the candidate server (incremental: same build tree)
+[07:12:15] rpath check bin-new: dyld[34625]: <3F973937-8205-3091-BAFF-8072C6994B89> /Users/jdumay/skippy-fleet-hillclimb/r34-local/gate-c7/out/bin-new/libggml-metal.1.dylib
+[07:12:15] candidate binaries differ from the fixed stack
+[07:12:15] old server: /Users/jdumay/skippy-fleet-hillclimb/r34-local/gate-c7/out/bin-old/llama-server
+[07:12:15] new server: /Users/jdumay/skippy-fleet-hillclimb/r34-local/gate-c7/out/bin-new/llama-server (env: kept:;c6:GGML_METAL_C6_DISPATCH=1 SKIPPY_OPUNFUSED=1;c7:GGML_METAL_C6_DISPATCH=1 GGML_METAL_C7_MIX=1 SKIPPY_OPUNFUSED=1)
+[07:12:32] models verified
+[07:12:33] gpu: Total Number of Cores: 40
+[07:12:33] settle: stopped waiting after 0s (1-min load 7.06, limit 1.5); thermal record: No thermal warning level has been recorded;No performance warning level has been recorded;No CPU power status has been recorded;
+[07:12:33] node: Mac17,7 Apple M5 Max 128 GB  load: 7.06 12.00 15.24
+[07:12:33] bench warmup-kept (bin-new depth 7) load: 7.06 12.00 15.24
+[07:12:37] warmup-kept FAILED
+0.03.817.694 E srv    load_model: failed to create_context with model '/Users/jdumay/skippy-fleet-hillclimb/r34-local/gate-c7/out/models/Inkling-2-Mini-AD-IQ2_M.gguf'
+0.03.817.702 I srv    operator(): operator(): cleaning up before exit...
+0.03.817.945 E srv  server_run_i: exiting due to model loading error
+--- end server log ---
+server exited 1; see /Users/jdumay/skippy-fleet-hillclimb/r34-local/gate-c7/out/server-warmup-kept.log
+[07:12:37] warmup arm failed (ignored)
+[07:12:37] bench warmup-c6 (bin-new depth 7 env GGML_METAL_C6_DISPATCH=1 SKIPPY_OPUNFUSED=1) load: 6.90 11.88 15.18
+[07:12:38] warmup-c6 FAILED
+0.00.637.367 E srv    load_model: failed to create_context with model '/Users/jdumay/skippy-fleet-hillclimb/r34-local/gate-c7/out/models/Inkling-2-Mini-AD-IQ2_M.gguf'
+0.00.637.373 I srv    operator(): operator(): cleaning up before exit...
+0.00.637.522 E srv  server_run_i: exiting due to model loading error
+--- end server log ---
+server exited 1; see /Users/jdumay/skippy-fleet-hillclimb/r34-local/gate-c7/out/server-warmup-c6.log
+[07:12:38] warmup arm failed (ignored)
+[07:12:38] bench warmup-c7 (bin-new depth 7 env GGML_METAL_C6_DISPATCH=1 GGML_METAL_C7_MIX=1 SKIPPY_OPUNFUSED=1) load: 6.90 11.88 15.18
+[07:12:39] warmup-c7 FAILED
+0.00.601.580 E srv    load_model: failed to create_context with model '/Users/jdumay/skippy-fleet-hillclimb/r34-local/gate-c7/out/models/Inkling-2-Mini-AD-IQ2_M.gguf'
+0.00.601.587 I srv    operator(): operator(): cleaning up before exit...
+0.00.601.803 E srv  server_run_i: exiting due to model loading error
+--- end server log ---
+server exited 1; see /Users/jdumay/skippy-fleet-hillclimb/r34-local/gate-c7/out/server-warmup-c7.log
+[07:12:39] warmup arm failed (ignored)
+[07:12:39] bench old-d7 (bin-old depth 7) load: 6.90 11.88 15.18
+[07:12:50] bench new-kept-d7 (bin-new depth 7) load: 7.76 11.92 15.15
+[07:12:55] new-kept-d7 FAILED
+0.04.513.496 E srv    load_model: failed to create_context with model '/Users/jdumay/skippy-fleet-hillclimb/r34-local/gate-c7/out/models/Inkling-2-Mini-AD-IQ2_M.gguf'
+0.04.513.503 I srv    operator(): operator(): cleaning up before exit...
+0.04.513.674 E srv  server_run_i: exiting due to model loading error
+--- end server log ---
+server exited 1; see /Users/jdumay/skippy-fleet-hillclimb/r34-local/gate-c7/out/server-new-kept-d7.log
+[07:12:55] bench new-kept-d0 (bin-new depth 0) load: 12.10 12.75 15.43
+[07:12:56] new-kept-d0 FAILED
+0.00.603.597 E srv    load_model: failed to create_context with model '/Users/jdumay/skippy-fleet-hillclimb/r34-local/gate-c7/out/models/Inkling-2-Mini-AD-IQ2_M.gguf'
+0.00.603.605 I srv    operator(): operator(): cleaning up before exit...
+0.00.603.835 E srv  server_run_i: exiting due to model loading error
+--- end server log ---
+server exited 1; see /Users/jdumay/skippy-fleet-hillclimb/r34-local/gate-c7/out/server-new-kept-d0.log
+[07:12:56] bench new-c6-d7 (bin-new depth 7 env GGML_METAL_C6_DISPATCH=1 SKIPPY_OPUNFUSED=1) load: 11.29 12.57 15.35
+[07:12:57] new-c6-d7 FAILED
+0.00.604.641 E srv    load_model: failed to create_context with model '/Users/jdumay/skippy-fleet-hillclimb/r34-local/gate-c7/out/models/Inkling-2-Mini-AD-IQ2_M.gguf'
+0.00.604.650 I srv    operator(): operator(): cleaning up before exit...
+0.00.604.886 E srv  server_run_i: exiting due to model loading error
+--- end server log ---
+server exited 1; see /Users/jdumay/skippy-fleet-hillclimb/r34-local/gate-c7/out/server-new-c6-d7.log
+[07:12:57] bench new-c6-d0 (bin-new depth 0 env GGML_METAL_C6_DISPATCH=1 SKIPPY_OPUNFUSED=1) load: 11.29 12.57 15.35
+[07:12:58] new-c6-d0 FAILED
+0.00.623.362 E srv    load_model: failed to create_context with model '/Users/jdumay/skippy-fleet-hillclimb/r34-local/gate-c7/out/models/Inkling-2-Mini-AD-IQ2_M.gguf'
+0.00.623.369 I srv    operator(): operator(): cleaning up before exit...
+0.00.623.596 E srv  server_run_i: exiting due to model loading error
+--- end server log ---
+server exited 1; see /Users/jdumay/skippy-fleet-hillclimb/r34-local/gate-c7/out/server-new-c6-d0.log
+[07:12:58] bench new-c7-d7 (bin-new depth 7 env GGML_METAL_C6_DISPATCH=1 GGML_METAL_C7_MIX=1 SKIPPY_OPUNFUSED=1) load: 11.29 12.57 15.35
+[07:13:00] new-c7-d7 FAILED
+0.00.604.600 E srv    load_model: failed to create_context with model '/Users/jdumay/skippy-fleet-hillclimb/r34-local/gate-c7/out/models/Inkling-2-Mini-AD-IQ2_M.gguf'
+0.00.604.607 I srv    operator(): operator(): cleaning up before exit...
+0.00.604.779 E srv  server_run_i: exiting due to model loading error
+--- end server log ---
+server exited 1; see /Users/jdumay/skippy-fleet-hillclimb/r34-local/gate-c7/out/server-new-c7-d7.log
+[07:13:00] bench new-c7-d0 (bin-new depth 0 env GGML_METAL_C6_DISPATCH=1 GGML_METAL_C7_MIX=1 SKIPPY_OPUNFUSED=1) load: 11.29 12.57 15.35
+[07:13:01] new-c7-d0 FAILED
+0.00.587.686 E srv    load_model: failed to create_context with model '/Users/jdumay/skippy-fleet-hillclimb/r34-local/gate-c7/out/models/Inkling-2-Mini-AD-IQ2_M.gguf'
+0.00.587.694 I srv    operator(): operator(): cleaning up before exit...
+0.00.587.877 E srv  server_run_i: exiting due to model loading error
+--- end server log ---
+server exited 1; see /Users/jdumay/skippy-fleet-hillclimb/r34-local/gate-c7/out/server-new-c7-d0.log
+[07:13:01] bench old-d0 (bin-old depth 0) load: 11.29 12.57 15.35
+[07:13:09] end of the timed phase: load: 10.08 12.27 15.21; thermal record: No thermal warning level has been recorded;No performance warning level has been recorded;No CPU power status has been recorded;
+[07:13:09] dumping raw results into the job log
+FAILRESULT result-new-c6-d0
+--- new-c6-d0 server log tail (56 lines) ---
+        ushort3   ntg[[threads_per_threadgroup]]) {
+        ~~~~~~~~~~^~~
+}
+0.00.132.165 E ggml_metal_device_init: error: failed to create library
+0.00.133.004 I srv  llama_server: initializing ...
+0.00.133.011 I cmn  common_param: common_params_print_info: verbosity = 3 (adjust with the `-lv N` CLI arg)
+0.00.133.127 I srv  init_listene: The UI is disabled
+0.00.133.129 I srv  init_listene: Use --ui/--no-ui (or deprecated --webui/--no-webui) to enable/disable
+0.00.133.170 W srv  server_setup: security: no API key is set and CORS allows all origins (see https://github.com/ggml-org/llama.cpp/pull/25655)
+0.00.134.880 I srv    load_model: loading model '/Users/jdumay/skippy-fleet-hillclimb/r34-local/gate-c7/out/models/Inkling-2-Mini-AD-IQ2_M.gguf'
+0.00.248.456 W load: special_eos_id is not in special_eog_ids - the tokenizer config may be incorrect
+0.00.553.249 W ggml_metal_init: the device does not have a precompiled Metal library - this is unexpected
+0.00.553.251 W ggml_metal_init: will try to compile it on the fly
+0.00.623.136 E ggml_metal_library_compile_all: failed to build 'softmax' library: Error Domain=MTLLibraryErrorDomain Code=3 "program_source:2131:13: error: expecting input declarations with matching types
+kernel void kernel_res_query_mix_f32(
+            ^
+program_source:2137:17: note: declaration with attribute 'thread_position_in_threadgroup' of type 'uint3' (vector of 3 'unsigned int' values) here
+        uint3   tpitg[[thread_position_in_threadgroup]],
+        ~~~~~~~~^~~~~
+program_source:2140:19: note: declaration with attribute 'threads_per_threadgroup' of type 'ushort3' (vector of 3 'unsigned short' values) here
+        ushort3   ntg[[threads_per_threadgroup]]) {
+        ~~~~~~~~~~^~~
+" UserInfo={NSLocalizedDescription=program_source:2131:13: error: expecting input declarations with matching types
+kernel void kernel_res_query_mix_f32(
+            ^
+program_source:2137:17: note: declaration with attribute 'thread_position_in_threadgroup' of type 'uint3' (vector of 3 'unsigned int' values) here
+        uint3   tpitg[[thread_position_in_threadgroup]],
+        ~~~~~~~~^~~~~
+program_source:2140:19: note: declaration with attribute 'threads_per_threadgroup' of type 'ushort3' (vector of 3 'unsigned short' values) here
+        ushort3   ntg[[threads_per_threadgroup]]) {
+        ~~~~~~~~~~^~~
+}
+0.00.623.236 E ggml_metal_init: error: failed to initialize the Metal library
+0.00.623.240 E ggml_backend_metal_device_init_backend: error: failed to allocate context
+0.00.623.299 E llama_init_from_model_with_graph_inputs: failed to initialize the context: failed to initialize MTL0 backend
+0.00.623.359 E cmn  common_init_: failed to create context with model '/Users/jdumay/skippy-fleet-hillclimb/r34-local/gate-c7/out/models/Inkling-2-Mini-AD-IQ2_M.gguf'
+0.00.623.360 E cmn  common_init_: failed to create context with model '/Users/jdumay/skippy-fleet-hillclimb/r34-local/gate-c7/out/models/Inkling-2-Mini-AD-IQ2_M.gguf'
+0.00.623.362 E srv    load_model: failed to create_context with model '/Users/jdumay/skippy-fleet-hillclimb/r34-local/gate-c7/out/models/Inkling-2-Mini-AD-IQ2_M.gguf'
+0.00.623.369 I srv    operator(): operator(): cleaning up before exit...
+0.00.623.596 E srv  server_run_i: exiting due to model loading error
+--- end server log ---
+FAILTRACE result-new-c6-d0
+0.00.623.362 E srv    load_model: failed to create_context with model '/Users/jdumay/skippy-fleet-hillclimb/r34-local/gate-c7/out/models/Inkling-2-Mini-AD-IQ2_M.gguf'
+0.00.623.369 I srv    operator(): operator(): cleaning up before exit...
+0.00.623.596 E srv  server_run_i: exiting due to model loading error
+--- end server log ---
+server exited 1; see /Users/jdumay/skippy-fleet-hillclimb/r34-local/gate-c7/out/server-new-c6-d0.log
+FAILRESULT result-new-c6-d7
+--- new-c6-d7 server log tail (56 lines) ---
+        ushort3   ntg[[threads_per_threadgroup]]) {
+        ~~~~~~~~~~^~~
+}
+0.00.125.155 E ggml_metal_device_init: error: failed to create library
+0.00.125.895 I srv  llama_server: initializing ...
+0.00.125.902 I cmn  common_param: common_params_print_info: verbosity = 3 (adjust with the `-lv N` CLI arg)
+0.00.126.013 I srv  init_listene: The UI is disabled
+0.00.126.014 I srv  init_listene: Use --ui/--no-ui (or deprecated --webui/--no-webui) to enable/disable
+0.00.126.052 W srv  server_setup: security: no API key is set and CORS allows all origins (see https://github.com/ggml-org/llama.cpp/pull/25655)
+0.00.127.338 I srv    load_model: loading model '/Users/jdumay/skippy-fleet-hillclimb/r34-local/gate-c7/out/models/Inkling-2-Mini-AD-IQ2_M.gguf'
+0.00.224.540 W load: special_eos_id is not in special_eog_ids - the tokenizer config may be incorrect
+0.00.530.216 W ggml_metal_init: the device does not have a precompiled Metal library - this is unexpected
+0.00.530.218 W ggml_metal_init: will try to compile it on the fly
+0.00.604.434 E ggml_metal_library_compile_all: failed to build 'softmax' library: Error Domain=MTLLibraryErrorDomain Code=3 "program_source:2131:13: error: expecting input declarations with matching types
+kernel void kernel_res_query_mix_f32(
+            ^
+program_source:2137:17: note: declaration with attribute 'thread_position_in_threadgroup' of type 'uint3' (vector of 3 'unsigned int' values) here
+        uint3   tpitg[[thread_position_in_threadgroup]],
+        ~~~~~~~~^~~~~
+program_source:2140:19: note: declaration with attribute 'threads_per_threadgroup' of type 'ushort3' (vector of 3 'unsigned short' values) here
+        ushort3   ntg[[threads_per_threadgroup]]) {
+        ~~~~~~~~~~^~~
+" UserInfo={NSLocalizedDescription=program_source:2131:13: error: expecting input declarations with matching types
+kernel void kernel_res_query_mix_f32(
+            ^
+program_source:2137:17: note: declaration with attribute 'thread_position_in_threadgroup' of type 'uint3' (vector of 3 'unsigned int' values) here
+        uint3   tpitg[[thread_position_in_threadgroup]],
+        ~~~~~~~~^~~~~
+program_source:2140:19: note: declaration with attribute 'threads_per_threadgroup' of type 'ushort3' (vector of 3 'unsigned short' values) here
+        ushort3   ntg[[threads_per_threadgroup]]) {
+        ~~~~~~~~~~^~~
+}
+0.00.604.514 E ggml_metal_init: error: failed to initialize the Metal library
+0.00.604.517 E ggml_backend_metal_device_init_backend: error: failed to allocate context
+0.00.604.576 E llama_init_from_model_with_graph_inputs: failed to initialize the context: failed to initialize MTL0 backend
+0.00.604.638 E cmn  common_init_: failed to create context with model '/Users/jdumay/skippy-fleet-hillclimb/r34-local/gate-c7/out/models/Inkling-2-Mini-AD-IQ2_M.gguf'
+0.00.604.640 E cmn  common_init_: failed to create context with model '/Users/jdumay/skippy-fleet-hillclimb/r34-local/gate-c7/out/models/Inkling-2-Mini-AD-IQ2_M.gguf'
+0.00.604.641 E srv    load_model: failed to create_context with model '/Users/jdumay/skippy-fleet-hillclimb/r34-local/gate-c7/out/models/Inkling-2-Mini-AD-IQ2_M.gguf'
+0.00.604.650 I srv    operator(): operator(): cleaning up before exit...
+0.00.604.886 E srv  server_run_i: exiting due to model loading error
+--- end server log ---
+FAILTRACE result-new-c6-d7
+0.00.604.641 E srv    load_model: failed to create_context with model '/Users/jdumay/skippy-fleet-hillclimb/r34-local/gate-c7/out/models/Inkling-2-Mini-AD-IQ2_M.gguf'
+0.00.604.650 I srv    operator(): operator(): cleaning up before exit...
+0.00.604.886 E srv  server_run_i: exiting due to model loading error
+--- end server log ---
+server exited 1; see /Users/jdumay/skippy-fleet-hillclimb/r34-local/gate-c7/out/server-new-c6-d7.log
+FAILRESULT result-new-c7-d0
+--- new-c7-d0 server log tail (56 lines) ---
+        ushort3   ntg[[threads_per_threadgroup]]) {
+        ~~~~~~~~~~^~~
+}
+0.00.127.998 E ggml_metal_device_init: error: failed to create library
+0.00.128.705 I srv  llama_server: initializing ...
+0.00.128.711 I cmn  common_param: common_params_print_info: verbosity = 3 (adjust with the `-lv N` CLI arg)
+0.00.128.819 I srv  init_listene: The UI is disabled
+0.00.128.821 I srv  init_listene: Use --ui/--no-ui (or deprecated --webui/--no-webui) to enable/disable
+0.00.128.860 W srv  server_setup: security: no API key is set and CORS allows all origins (see https://github.com/ggml-org/llama.cpp/pull/25655)
+0.00.130.135 I srv    load_model: loading model '/Users/jdumay/skippy-fleet-hillclimb/r34-local/gate-c7/out/models/Inkling-2-Mini-AD-IQ2_M.gguf'
+0.00.228.476 W load: special_eos_id is not in special_eog_ids - the tokenizer config may be incorrect
+0.00.519.803 W ggml_metal_init: the device does not have a precompiled Metal library - this is unexpected
+0.00.519.805 W ggml_metal_init: will try to compile it on the fly
+0.00.587.465 E ggml_metal_library_compile_all: failed to build 'softmax' library: Error Domain=MTLLibraryErrorDomain Code=3 "program_source:2131:13: error: expecting input declarations with matching types
+kernel void kernel_res_query_mix_f32(
+            ^
+program_source:2137:17: note: declaration with attribute 'thread_position_in_threadgroup' of type 'uint3' (vector of 3 'unsigned int' values) here
+        uint3   tpitg[[thread_position_in_threadgroup]],
+        ~~~~~~~~^~~~~
+program_source:2140:19: note: declaration with attribute 'threads_per_threadgroup' of type 'ushort3' (vector of 3 'unsigned short' values) here
+        ushort3   ntg[[threads_per_threadgroup]]) {
+        ~~~~~~~~~~^~~
+" UserInfo={NSLocalizedDescription=program_source:2131:13: error: expecting input declarations with matching types
+kernel void kernel_res_query_mix_f32(
+            ^
+program_source:2137:17: note: declaration with attribute 'thread_position_in_threadgroup' of type 'uint3' (vector of 3 'unsigned int' values) here
+        uint3   tpitg[[thread_position_in_threadgroup]],
+        ~~~~~~~~^~~~~
+program_source:2140:19: note: declaration with attribute 'threads_per_threadgroup' of type 'ushort3' (vector of 3 'unsigned short' values) here
+        ushort3   ntg[[threads_per_threadgroup]]) {
+        ~~~~~~~~~~^~~
+}
+0.00.587.537 E ggml_metal_init: error: failed to initialize the Metal library
+0.00.587.540 E ggml_backend_metal_device_init_backend: error: failed to allocate context
+0.00.587.599 E llama_init_from_model_with_graph_inputs: failed to initialize the context: failed to initialize MTL0 backend
+0.00.587.684 E cmn  common_init_: failed to create context with model '/Users/jdumay/skippy-fleet-hillclimb/r34-local/gate-c7/out/models/Inkling-2-Mini-AD-IQ2_M.gguf'
+0.00.587.685 E cmn  common_init_: failed to create context with model '/Users/jdumay/skippy-fleet-hillclimb/r34-local/gate-c7/out/models/Inkling-2-Mini-AD-IQ2_M.gguf'
+0.00.587.686 E srv    load_model: failed to create_context with model '/Users/jdumay/skippy-fleet-hillclimb/r34-local/gate-c7/out/models/Inkling-2-Mini-AD-IQ2_M.gguf'
+0.00.587.694 I srv    operator(): operator(): cleaning up before exit...
+0.00.587.877 E srv  server_run_i: exiting due to model loading error
+--- end server log ---
+FAILTRACE result-new-c7-d0
+0.00.587.686 E srv    load_model: failed to create_context with model '/Users/jdumay/skippy-fleet-hillclimb/r34-local/gate-c7/out/models/Inkling-2-Mini-AD-IQ2_M.gguf'
+0.00.587.694 I srv    operator(): operator(): cleaning up before exit...
+0.00.587.877 E srv  server_run_i: exiting due to model loading error
+--- end server log ---
+server exited 1; see /Users/jdumay/skippy-fleet-hillclimb/r34-local/gate-c7/out/server-new-c7-d0.log
+FAILRESULT result-new-c7-d7
+--- new-c7-d7 server log tail (56 lines) ---
+        ushort3   ntg[[threads_per_threadgroup]]) {
+        ~~~~~~~~~~^~~
+}
+0.00.130.877 E ggml_metal_device_init: error: failed to create library
+0.00.131.548 I srv  llama_server: initializing ...
+0.00.131.554 I cmn  common_param: common_params_print_info: verbosity = 3 (adjust with the `-lv N` CLI arg)
+0.00.131.665 I srv  init_listene: The UI is disabled
+0.00.131.667 I srv  init_listene: Use --ui/--no-ui (or deprecated --webui/--no-webui) to enable/disable
+0.00.131.701 W srv  server_setup: security: no API key is set and CORS allows all origins (see https://github.com/ggml-org/llama.cpp/pull/25655)
+0.00.133.383 I srv    load_model: loading model '/Users/jdumay/skippy-fleet-hillclimb/r34-local/gate-c7/out/models/Inkling-2-Mini-AD-IQ2_M.gguf'
+0.00.229.734 W load: special_eos_id is not in special_eog_ids - the tokenizer config may be incorrect
+0.00.533.066 W ggml_metal_init: the device does not have a precompiled Metal library - this is unexpected
+0.00.533.069 W ggml_metal_init: will try to compile it on the fly
+0.00.604.400 E ggml_metal_library_compile_all: failed to build 'softmax' library: Error Domain=MTLLibraryErrorDomain Code=3 "program_source:2131:13: error: expecting input declarations with matching types
+kernel void kernel_res_query_mix_f32(
+            ^
+program_source:2137:17: note: declaration with attribute 'thread_position_in_threadgroup' of type 'uint3' (vector of 3 'unsigned int' values) here
+        uint3   tpitg[[thread_position_in_threadgroup]],
+        ~~~~~~~~^~~~~
+program_source:2140:19: note: declaration with attribute 'threads_per_threadgroup' of type 'ushort3' (vector of 3 'unsigned short' values) here
+        ushort3   ntg[[threads_per_threadgroup]]) {
+        ~~~~~~~~~~^~~
+" UserInfo={NSLocalizedDescription=program_source:2131:13: error: expecting input declarations with matching types
+kernel void kernel_res_query_mix_f32(
+            ^
+program_source:2137:17: note: declaration with attribute 'thread_position_in_threadgroup' of type 'uint3' (vector of 3 'unsigned int' values) here
+        uint3   tpitg[[thread_position_in_threadgroup]],
+        ~~~~~~~~^~~~~
+program_source:2140:19: note: declaration with attribute 'threads_per_threadgroup' of type 'ushort3' (vector of 3 'unsigned short' values) here
+        ushort3   ntg[[threads_per_threadgroup]]) {
+        ~~~~~~~~~~^~~
+}
+0.00.604.474 E ggml_metal_init: error: failed to initialize the Metal library
+0.00.604.477 E ggml_backend_metal_device_init_backend: error: failed to allocate context
+0.00.604.536 E llama_init_from_model_with_graph_inputs: failed to initialize the context: failed to initialize MTL0 backend
+0.00.604.596 E cmn  common_init_: failed to create context with model '/Users/jdumay/skippy-fleet-hillclimb/r34-local/gate-c7/out/models/Inkling-2-Mini-AD-IQ2_M.gguf'
+0.00.604.599 E cmn  common_init_: failed to create context with model '/Users/jdumay/skippy-fleet-hillclimb/r34-local/gate-c7/out/models/Inkling-2-Mini-AD-IQ2_M.gguf'
+0.00.604.600 E srv    load_model: failed to create_context with model '/Users/jdumay/skippy-fleet-hillclimb/r34-local/gate-c7/out/models/Inkling-2-Mini-AD-IQ2_M.gguf'
+0.00.604.607 I srv    operator(): operator(): cleaning up before exit...
+0.00.604.779 E srv  server_run_i: exiting due to model loading error
+--- end server log ---
+FAILTRACE result-new-c7-d7
+0.00.604.600 E srv    load_model: failed to create_context with model '/Users/jdumay/skippy-fleet-hillclimb/r34-local/gate-c7/out/models/Inkling-2-Mini-AD-IQ2_M.gguf'
+0.00.604.607 I srv    operator(): operator(): cleaning up before exit...
+0.00.604.779 E srv  server_run_i: exiting due to model loading error
+--- end server log ---
+server exited 1; see /Users/jdumay/skippy-fleet-hillclimb/r34-local/gate-c7/out/server-new-c7-d7.log
+FAILRESULT result-new-kept-d0
+--- new-kept-d0 server log tail (56 lines) ---
+        ushort3   ntg[[threads_per_threadgroup]]) {
+        ~~~~~~~~~~^~~
+}
+0.00.124.830 E ggml_metal_device_init: error: failed to create library
+0.00.125.579 I srv  llama_server: initializing ...
+0.00.125.585 I cmn  common_param: common_params_print_info: verbosity = 3 (adjust with the `-lv N` CLI arg)
+0.00.125.693 I srv  init_listene: The UI is disabled
+0.00.125.695 I srv  init_listene: Use --ui/--no-ui (or deprecated --webui/--no-webui) to enable/disable
+0.00.125.733 W srv  server_setup: security: no API key is set and CORS allows all origins (see https://github.com/ggml-org/llama.cpp/pull/25655)
+0.00.127.429 I srv    load_model: loading model '/Users/jdumay/skippy-fleet-hillclimb/r34-local/gate-c7/out/models/Inkling-2-Mini-AD-IQ2_M.gguf'
+0.00.234.946 W load: special_eos_id is not in special_eog_ids - the tokenizer config may be incorrect
+0.00.530.387 W ggml_metal_init: the device does not have a precompiled Metal library - this is unexpected
+0.00.530.389 W ggml_metal_init: will try to compile it on the fly
+0.00.603.390 E ggml_metal_library_compile_all: failed to build 'softmax' library: Error Domain=MTLLibraryErrorDomain Code=3 "program_source:2131:13: error: expecting input declarations with matching types
+kernel void kernel_res_query_mix_f32(
+            ^
+program_source:2137:17: note: declaration with attribute 'thread_position_in_threadgroup' of type 'uint3' (vector of 3 'unsigned int' values) here
+        uint3   tpitg[[thread_position_in_threadgroup]],
+        ~~~~~~~~^~~~~
+program_source:2140:19: note: declaration with attribute 'threads_per_threadgroup' of type 'ushort3' (vector of 3 'unsigned short' values) here
+        ushort3   ntg[[threads_per_threadgroup]]) {
+        ~~~~~~~~~~^~~
+" UserInfo={NSLocalizedDescription=program_source:2131:13: error: expecting input declarations with matching types
+kernel void kernel_res_query_mix_f32(
+            ^
+program_source:2137:17: note: declaration with attribute 'thread_position_in_threadgroup' of type 'uint3' (vector of 3 'unsigned int' values) here
+        uint3   tpitg[[thread_position_in_threadgroup]],
+        ~~~~~~~~^~~~~
+program_source:2140:19: note: declaration with attribute 'threads_per_threadgroup' of type 'ushort3' (vector of 3 'unsigned short' values) here
+        ushort3   ntg[[threads_per_threadgroup]]) {
+        ~~~~~~~~~~^~~
+}
+0.00.603.475 E ggml_metal_init: error: failed to initialize the Metal library
+0.00.603.478 E ggml_backend_metal_device_init_backend: error: failed to allocate context
+0.00.603.537 E llama_init_from_model_with_graph_inputs: failed to initialize the context: failed to initialize MTL0 backend
+0.00.603.594 E cmn  common_init_: failed to create context with model '/Users/jdumay/skippy-fleet-hillclimb/r34-local/gate-c7/out/models/Inkling-2-Mini-AD-IQ2_M.gguf'
+0.00.603.596 E cmn  common_init_: failed to create context with model '/Users/jdumay/skippy-fleet-hillclimb/r34-local/gate-c7/out/models/Inkling-2-Mini-AD-IQ2_M.gguf'
+0.00.603.597 E srv    load_model: failed to create_context with model '/Users/jdumay/skippy-fleet-hillclimb/r34-local/gate-c7/out/models/Inkling-2-Mini-AD-IQ2_M.gguf'
+0.00.603.605 I srv    operator(): operator(): cleaning up before exit...
+0.00.603.835 E srv  server_run_i: exiting due to model loading error
+--- end server log ---
+FAILTRACE result-new-kept-d0
+0.00.603.597 E srv    load_model: failed to create_context with model '/Users/jdumay/skippy-fleet-hillclimb/r34-local/gate-c7/out/models/Inkling-2-Mini-AD-IQ2_M.gguf'
+0.00.603.605 I srv    operator(): operator(): cleaning up before exit...
+0.00.603.835 E srv  server_run_i: exiting due to model loading error
+--- end server log ---
+server exited 1; see /Users/jdumay/skippy-fleet-hillclimb/r34-local/gate-c7/out/server-new-kept-d0.log
+FAILRESULT result-new-kept-d7
+--- new-kept-d7 server log tail (56 lines) ---
+        ushort3   ntg[[threads_per_threadgroup]]) {
+        ~~~~~~~~~~^~~
+}
+0.04.008.734 E ggml_metal_device_init: error: failed to create library
+0.04.009.473 I srv  llama_server: initializing ...
+0.04.009.479 I cmn  common_param: common_params_print_info: verbosity = 3 (adjust with the `-lv N` CLI arg)
+0.04.009.591 I srv  init_listene: The UI is disabled
+0.04.009.593 I srv  init_listene: Use --ui/--no-ui (or deprecated --webui/--no-webui) to enable/disable
+0.04.009.632 W srv  server_setup: security: no API key is set and CORS allows all origins (see https://github.com/ggml-org/llama.cpp/pull/25655)
+0.04.011.336 I srv    load_model: loading model '/Users/jdumay/skippy-fleet-hillclimb/r34-local/gate-c7/out/models/Inkling-2-Mini-AD-IQ2_M.gguf'
+0.04.123.890 W load: special_eos_id is not in special_eog_ids - the tokenizer config may be incorrect
+0.04.441.000 W ggml_metal_init: the device does not have a precompiled Metal library - this is unexpected
+0.04.441.002 W ggml_metal_init: will try to compile it on the fly
+0.04.513.290 E ggml_metal_library_compile_all: failed to build 'softmax' library: Error Domain=MTLLibraryErrorDomain Code=3 "program_source:2131:13: error: expecting input declarations with matching types
+kernel void kernel_res_query_mix_f32(
+            ^
+program_source:2137:17: note: declaration with attribute 'thread_position_in_threadgroup' of type 'uint3' (vector of 3 'unsigned int' values) here
+        uint3   tpitg[[thread_position_in_threadgroup]],
+        ~~~~~~~~^~~~~
+program_source:2140:19: note: declaration with attribute 'threads_per_threadgroup' of type 'ushort3' (vector of 3 'unsigned short' values) here
+        ushort3   ntg[[threads_per_threadgroup]]) {
+        ~~~~~~~~~~^~~
+" UserInfo={NSLocalizedDescription=program_source:2131:13: error: expecting input declarations with matching types
+kernel void kernel_res_query_mix_f32(
+            ^
+program_source:2137:17: note: declaration with attribute 'thread_position_in_threadgroup' of type 'uint3' (vector of 3 'unsigned int' values) here
+        uint3   tpitg[[thread_position_in_threadgroup]],
+        ~~~~~~~~^~~~~
+program_source:2140:19: note: declaration with attribute 'threads_per_threadgroup' of type 'ushort3' (vector of 3 'unsigned short' values) here
+        ushort3   ntg[[threads_per_threadgroup]]) {
+        ~~~~~~~~~~^~~
+}
+0.04.513.362 E ggml_metal_init: error: failed to initialize the Metal library
+0.04.513.365 E ggml_backend_metal_device_init_backend: error: failed to allocate context
+0.04.513.422 E llama_init_from_model_with_graph_inputs: failed to initialize the context: failed to initialize MTL0 backend
+0.04.513.493 E cmn  common_init_: failed to create context with model '/Users/jdumay/skippy-fleet-hillclimb/r34-local/gate-c7/out/models/Inkling-2-Mini-AD-IQ2_M.gguf'
+0.04.513.494 E cmn  common_init_: failed to create context with model '/Users/jdumay/skippy-fleet-hillclimb/r34-local/gate-c7/out/models/Inkling-2-Mini-AD-IQ2_M.gguf'
+0.04.513.496 E srv    load_model: failed to create_context with model '/Users/jdumay/skippy-fleet-hillclimb/r34-local/gate-c7/out/models/Inkling-2-Mini-AD-IQ2_M.gguf'
+0.04.513.503 I srv    operator(): operator(): cleaning up before exit...
+0.04.513.674 E srv  server_run_i: exiting due to model loading error
+--- end server log ---
+FAILTRACE result-new-kept-d7
+0.04.513.496 E srv    load_model: failed to create_context with model '/Users/jdumay/skippy-fleet-hillclimb/r34-local/gate-c7/out/models/Inkling-2-Mini-AD-IQ2_M.gguf'
+0.04.513.503 I srv    operator(): operator(): cleaning up before exit...
+0.04.513.674 E srv  server_run_i: exiting due to model loading error
+--- end server log ---
+server exited 1; see /Users/jdumay/skippy-fleet-hillclimb/r34-local/gate-c7/out/server-new-kept-d7.log
+RAWRESULT result-old-d0 INKLING2_RESULT {"tag": "old-d0", "depth": "0", "reps": 1, "median_tps": 49.75823814766665, "min_tps": 49.75823814766665, "max_tps": 49.75823814766665, "median_ttft": 5.432821958, "draft_n": null, "draft_n_accepted": null, "ids_sha": ["280359ac9279c7e0"], "tokens": [82136, 13, 198, 33739, 220, 84296, 25, 149917, 177903, 152275, 188987, 151537, 150443, 1011, 11, 149878, 159410, 220, 37989, 11, 149880, 155715, 161931, 13, 149917, 151861, 150406, 149887, 149928, 159040, 149884, 149977, 84296, 13, 198, 33739, 220, 86219, 25, 149917, 177903, 152275, 188987, 151537, 150443, 1011, 11, 149878, 159410, 220, 37989, 11, 149880, 155715, 161931, 13, 149917, 151861, 150406, 149887, 149928, 159040, 149884, 149977], "evidence": []}
+RAWRESULT result-old-d7 INKLING2_RESULT {"tag": "old-d7", "depth": "7", "reps": 1, "median_tps": 111.27675057757934, "min_tps": 111.27675057757934, "max_tps": 111.27675057757934, "median_ttft": 5.361216, "draft_n": 55, "draft_n_accepted": 55, "ids_sha": ["280359ac9279c7e0"], "tokens": [82136, 13, 198, 33739, 220, 84296, 25, 149917, 177903, 152275, 188987, 151537, 150443, 1011, 11, 149878, 159410, 220, 37989, 11, 149880, 155715, 161931, 13, 149917, 151861, 150406, 149887, 149928, 159040, 149884, 149977, 84296, 13, 198, 33739, 220, 86219, 25, 149917, 177903, 152275, 188987, 151537, 150443, 1011, 11, 149878, 159410, 220, 37989, 11, 149880, 155715, 161931, 13, 149917, 151861, 150406, 149887, 149928, 159040, 149884, 149977], "evidence": ["0.03.870.613 I common_speculative_impl_draft_dflash: adding speculative implementation 'draft-dspark'", "0.03.870.614 I common_speculative_impl_draft_dflash: - n_max=7, n_min=0, p_min=0.00", "0.03.871.296 I init: DFlash target features via device buffer"]}
+FAILRESULT result-warmup-c6
+--- warmup-c6 server log tail (56 lines) ---
+        ushort3   ntg[[threads_per_threadgroup]]) {
+        ~~~~~~~~~~^~~
+}
+0.00.144.881 E ggml_metal_device_init: error: failed to create library
+0.00.145.769 I srv  llama_server: initializing ...
+0.00.145.776 I cmn  common_param: common_params_print_info: verbosity = 3 (adjust with the `-lv N` CLI arg)
+0.00.145.897 I srv  init_listene: The UI is disabled
+0.00.145.900 I srv  init_listene: Use --ui/--no-ui (or deprecated --webui/--no-webui) to enable/disable
+0.00.145.941 W srv  server_setup: security: no API key is set and CORS allows all origins (see https://github.com/ggml-org/llama.cpp/pull/25655)
+0.00.147.680 I srv    load_model: loading model '/Users/jdumay/skippy-fleet-hillclimb/r34-local/gate-c7/out/models/Inkling-2-Mini-AD-IQ2_M.gguf'
+0.00.276.614 W load: special_eos_id is not in special_eog_ids - the tokenizer config may be incorrect
+0.00.568.461 W ggml_metal_init: the device does not have a precompiled Metal library - this is unexpected
+0.00.568.464 W ggml_metal_init: will try to compile it on the fly
+0.00.637.131 E ggml_metal_library_compile_all: failed to build 'softmax' library: Error Domain=MTLLibraryErrorDomain Code=3 "program_source:2131:13: error: expecting input declarations with matching types
+kernel void kernel_res_query_mix_f32(
+            ^
+program_source:2137:17: note: declaration with attribute 'thread_position_in_threadgroup' of type 'uint3' (vector of 3 'unsigned int' values) here
+        uint3   tpitg[[thread_position_in_threadgroup]],
+        ~~~~~~~~^~~~~
+program_source:2140:19: note: declaration with attribute 'threads_per_threadgroup' of type 'ushort3' (vector of 3 'unsigned short' values) here
+        ushort3   ntg[[threads_per_threadgroup]]) {
+        ~~~~~~~~~~^~~
+" UserInfo={NSLocalizedDescription=program_source:2131:13: error: expecting input declarations with matching types
+kernel void kernel_res_query_mix_f32(
+            ^
+program_source:2137:17: note: declaration with attribute 'thread_position_in_threadgroup' of type 'uint3' (vector of 3 'unsigned int' values) here
+        uint3   tpitg[[thread_position_in_threadgroup]],
+        ~~~~~~~~^~~~~
+program_source:2140:19: note: declaration with attribute 'threads_per_threadgroup' of type 'ushort3' (vector of 3 'unsigned short' values) here
+        ushort3   ntg[[threads_per_threadgroup]]) {
+        ~~~~~~~~~~^~~
+}
+0.00.637.201 E ggml_metal_init: error: failed to initialize the Metal library
+0.00.637.204 E ggml_backend_metal_device_init_backend: error: failed to allocate context
+0.00.637.262 E llama_init_from_model_with_graph_inputs: failed to initialize the context: failed to initialize MTL0 backend
+0.00.637.364 E cmn  common_init_: failed to create context with model '/Users/jdumay/skippy-fleet-hillclimb/r34-local/gate-c7/out/models/Inkling-2-Mini-AD-IQ2_M.gguf'
+0.00.637.366 E cmn  common_init_: failed to create context with model '/Users/jdumay/skippy-fleet-hillclimb/r34-local/gate-c7/out/models/Inkling-2-Mini-AD-IQ2_M.gguf'
+0.00.637.367 E srv    load_model: failed to create_context with model '/Users/jdumay/skippy-fleet-hillclimb/r34-local/gate-c7/out/models/Inkling-2-Mini-AD-IQ2_M.gguf'
+0.00.637.373 I srv    operator(): operator(): cleaning up before exit...
+0.00.637.522 E srv  server_run_i: exiting due to model loading error
+--- end server log ---
+FAILTRACE result-warmup-c6
+0.00.637.367 E srv    load_model: failed to create_context with model '/Users/jdumay/skippy-fleet-hillclimb/r34-local/gate-c7/out/models/Inkling-2-Mini-AD-IQ2_M.gguf'
+0.00.637.373 I srv    operator(): operator(): cleaning up before exit...
+0.00.637.522 E srv  server_run_i: exiting due to model loading error
+--- end server log ---
+server exited 1; see /Users/jdumay/skippy-fleet-hillclimb/r34-local/gate-c7/out/server-warmup-c6.log
+FAILRESULT result-warmup-c7
+--- warmup-c7 server log tail (56 lines) ---
+        ushort3   ntg[[threads_per_threadgroup]]) {
+        ~~~~~~~~~~^~~
+}
+0.00.126.415 E ggml_metal_device_init: error: failed to create library
+0.00.127.228 I srv  llama_server: initializing ...
+0.00.127.235 I cmn  common_param: common_params_print_info: verbosity = 3 (adjust with the `-lv N` CLI arg)
+0.00.127.338 I srv  init_listene: The UI is disabled
+0.00.127.339 I srv  init_listene: Use --ui/--no-ui (or deprecated --webui/--no-webui) to enable/disable
+0.00.127.377 W srv  server_setup: security: no API key is set and CORS allows all origins (see https://github.com/ggml-org/llama.cpp/pull/25655)
+0.00.129.091 I srv    load_model: loading model '/Users/jdumay/skippy-fleet-hillclimb/r34-local/gate-c7/out/models/Inkling-2-Mini-AD-IQ2_M.gguf'
+0.00.231.297 W load: special_eos_id is not in special_eog_ids - the tokenizer config may be incorrect
+0.00.533.111 W ggml_metal_init: the device does not have a precompiled Metal library - this is unexpected
+0.00.533.114 W ggml_metal_init: will try to compile it on the fly
+0.00.601.366 E ggml_metal_library_compile_all: failed to build 'softmax' library: Error Domain=MTLLibraryErrorDomain Code=3 "program_source:2131:13: error: expecting input declarations with matching types
+kernel void kernel_res_query_mix_f32(
+            ^
+program_source:2137:17: note: declaration with attribute 'thread_position_in_threadgroup' of type 'uint3' (vector of 3 'unsigned int' values) here
+        uint3   tpitg[[thread_position_in_threadgroup]],
+        ~~~~~~~~^~~~~
+program_source:2140:19: note: declaration with attribute 'threads_per_threadgroup' of type 'ushort3' (vector of 3 'unsigned short' values) here
+        ushort3   ntg[[threads_per_threadgroup]]) {
+        ~~~~~~~~~~^~~
+" UserInfo={NSLocalizedDescription=program_source:2131:13: error: expecting input declarations with matching types
+kernel void kernel_res_query_mix_f32(
+            ^
+program_source:2137:17: note: declaration with attribute 'thread_position_in_threadgroup' of type 'uint3' (vector of 3 'unsigned int' values) here
+        uint3   tpitg[[thread_position_in_threadgroup]],
+        ~~~~~~~~^~~~~
+program_source:2140:19: note: declaration with attribute 'threads_per_threadgroup' of type 'ushort3' (vector of 3 'unsigned short' values) here
+        ushort3   ntg[[threads_per_threadgroup]]) {
+        ~~~~~~~~~~^~~
+}
+0.00.601.436 E ggml_metal_init: error: failed to initialize the Metal library
+0.00.601.439 E ggml_backend_metal_device_init_backend: error: failed to allocate context
+0.00.601.499 E llama_init_from_model_with_graph_inputs: failed to initialize the context: failed to initialize MTL0 backend
+0.00.601.577 E cmn  common_init_: failed to create context with model '/Users/jdumay/skippy-fleet-hillclimb/r34-local/gate-c7/out/models/Inkling-2-Mini-AD-IQ2_M.gguf'
+0.00.601.578 E cmn  common_init_: failed to create context with model '/Users/jdumay/skippy-fleet-hillclimb/r34-local/gate-c7/out/models/Inkling-2-Mini-AD-IQ2_M.gguf'
+0.00.601.580 E srv    load_model: failed to create_context with model '/Users/jdumay/skippy-fleet-hillclimb/r34-local/gate-c7/out/models/Inkling-2-Mini-AD-IQ2_M.gguf'
+0.00.601.587 I srv    operator(): operator(): cleaning up before exit...
+0.00.601.803 E srv  server_run_i: exiting due to model loading error
+--- end server log ---
+FAILTRACE result-warmup-c7
+0.00.601.580 E srv    load_model: failed to create_context with model '/Users/jdumay/skippy-fleet-hillclimb/r34-local/gate-c7/out/models/Inkling-2-Mini-AD-IQ2_M.gguf'
+0.00.601.587 I srv    operator(): operator(): cleaning up before exit...
+0.00.601.803 E srv  server_run_i: exiting due to model loading error
+--- end server log ---
+server exited 1; see /Users/jdumay/skippy-fleet-hillclimb/r34-local/gate-c7/out/server-warmup-c7.log
+FAILRESULT result-warmup-kept
+--- warmup-kept server log tail (56 lines) ---
+        ushort3   ntg[[threads_per_threadgroup]]) {
+        ~~~~~~~~~~^~~
+}
+0.03.310.250 E ggml_metal_device_init: error: failed to create library
+0.03.310.914 I srv  llama_server: initializing ...
+0.03.310.920 I cmn  common_param: common_params_print_info: verbosity = 3 (adjust with the `-lv N` CLI arg)
+0.03.311.186 I srv  init_listene: The UI is disabled
+0.03.311.187 I srv  init_listene: Use --ui/--no-ui (or deprecated --webui/--no-webui) to enable/disable
+0.03.311.279 W srv  server_setup: security: no API key is set and CORS allows all origins (see https://github.com/ggml-org/llama.cpp/pull/25655)
+0.03.313.074 I srv    load_model: loading model '/Users/jdumay/skippy-fleet-hillclimb/r34-local/gate-c7/out/models/Inkling-2-Mini-AD-IQ2_M.gguf'
+0.03.410.218 W load: special_eos_id is not in special_eog_ids - the tokenizer config may be incorrect
+0.03.746.280 W ggml_metal_init: the device does not have a precompiled Metal library - this is unexpected
+0.03.746.282 W ggml_metal_init: will try to compile it on the fly
+0.03.817.373 E ggml_metal_library_compile_all: failed to build 'softmax' library: Error Domain=MTLLibraryErrorDomain Code=3 "program_source:2131:13: error: expecting input declarations with matching types
+kernel void kernel_res_query_mix_f32(
+            ^
+program_source:2137:17: note: declaration with attribute 'thread_position_in_threadgroup' of type 'uint3' (vector of 3 'unsigned int' values) here
+        uint3   tpitg[[thread_position_in_threadgroup]],
+        ~~~~~~~~^~~~~
+program_source:2140:19: note: declaration with attribute 'threads_per_threadgroup' of type 'ushort3' (vector of 3 'unsigned short' values) here
+        ushort3   ntg[[threads_per_threadgroup]]) {
+        ~~~~~~~~~~^~~
+" UserInfo={NSLocalizedDescription=program_source:2131:13: error: expecting input declarations with matching types
+kernel void kernel_res_query_mix_f32(
+            ^
+program_source:2137:17: note: declaration with attribute 'thread_position_in_threadgroup' of type 'uint3' (vector of 3 'unsigned int' values) here
+        uint3   tpitg[[thread_position_in_threadgroup]],
+        ~~~~~~~~^~~~~
+program_source:2140:19: note: declaration with attribute 'threads_per_threadgroup' of type 'ushort3' (vector of 3 'unsigned short' values) here
+        ushort3   ntg[[threads_per_threadgroup]]) {
+        ~~~~~~~~~~^~~
+}
+0.03.817.459 E ggml_metal_init: error: failed to initialize the Metal library
+0.03.817.464 E ggml_backend_metal_device_init_backend: error: failed to allocate context
+0.03.817.591 E llama_init_from_model_with_graph_inputs: failed to initialize the context: failed to initialize MTL0 backend
+0.03.817.692 E cmn  common_init_: failed to create context with model '/Users/jdumay/skippy-fleet-hillclimb/r34-local/gate-c7/out/models/Inkling-2-Mini-AD-IQ2_M.gguf'
+0.03.817.693 E cmn  common_init_: failed to create context with model '/Users/jdumay/skippy-fleet-hillclimb/r34-local/gate-c7/out/models/Inkling-2-Mini-AD-IQ2_M.gguf'
+0.03.817.694 E srv    load_model: failed to create_context with model '/Users/jdumay/skippy-fleet-hillclimb/r34-local/gate-c7/out/models/Inkling-2-Mini-AD-IQ2_M.gguf'
+0.03.817.702 I srv    operator(): operator(): cleaning up before exit...
+0.03.817.945 E srv  server_run_i: exiting due to model loading error
+--- end server log ---
+FAILTRACE result-warmup-kept
+0.03.817.694 E srv    load_model: failed to create_context with model '/Users/jdumay/skippy-fleet-hillclimb/r34-local/gate-c7/out/models/Inkling-2-Mini-AD-IQ2_M.gguf'
+0.03.817.702 I srv    operator(): operator(): cleaning up before exit...
+0.03.817.945 E srv  server_run_i: exiting due to model loading error
+--- end server log ---
+server exited 1; see /Users/jdumay/skippy-fleet-hillclimb/r34-local/gate-c7/out/server-warmup-kept.log
+[07:13:09] collecting results
+NLMARK old-d0 {"no_logits_graph": 0, "no_logits_default": 0, "logits_restored": 0, "no_logits_ignored": 0}
+NLMARK old-d7 {"no_logits_graph": 0, "no_logits_default": 0, "logits_restored": 0, "no_logits_ignored": 0}
+{
+ "candidate": "m3uns-c7-local-gate",
+ "node": {
+  "model": "Mac17,7",
+  "brand": "Apple M5 Max",
+  "mem_gb": 128,
+  "host": "carbon.lan"
+ },
+ "samples": {
+  "old_d7": {
+   "old-d7": 111.27675057757934
+  },
+  "old_d0": {
+   "old-d0": 49.75823814766665
+  }
+ },
+ "stats": {
+  "old_d7": {
+   "n": 1,
+   "mean": 111.277,
+   "best": 111.277,
+   "worst": 111.277,
+   "spread_rel": 0.0
+  },
+  "old_d0": {
+   "n": 1,
+   "mean": 49.758,
+   "best": 49.758,
+   "worst": 49.758,
+   "spread_rel": 0.0
+  }
+ },
+ "min_max": {
+  "old-d0": [
+   49.75823814766665,
+   49.75823814766665
+  ],
+  "old-d7": [
+   111.27675057757934,
+   111.27675057757934
+  ]
+ },
+ "compare_new_minus_old": {},
+ "ids_sha": {
+  "old-d0": [
+   "280359ac9279c7e0"
+  ],
+  "old-d7": [
+   "280359ac9279c7e0"
+  ]
+ },
+ "ids_identical": true,
+ "reps_per_run": {
+  "old-d0": 1,
+  "old-d7": 1
+ },
+ "accepted": {
+  "old-d7": [
+   55,
+   55
+  ]
+ },
+ "ttft": {
+  "old-d0": 5.432821958,
+  "old-d7": 5.361216
+ },
+ "warmup_tps": {},
+ "markers": {
+  "old-d0": {
+   "no_logits_graph": 0,
+   "no_logits_default": 0,
+   "logits_restored": 0,
+   "no_logits_ignored": 0
+  },
+  "old-d7": {
+   "no_logits_graph": 0,
+   "no_logits_default": 0,
+   "logits_restored": 0,
+   "no_logits_ignored": 0
+  }
+ }
+}
+[07:13:09] done (failed arms: 1)
+GATE_RECORDS server-new-c6-d0 C6PROOF count=0 C7PROOF count=0
+GATE_RECORDS server-new-c6-d7 C6PROOF count=0 C7PROOF count=0
+GATE_RECORDS server-new-c7-d0 C6PROOF count=0 C7PROOF count=0
+GATE_RECORDS server-new-c7-d7 C6PROOF count=0 C7PROOF count=0
+GATE_RECORDS server-new-kept-d0 C6PROOF count=0 C7PROOF count=0
+GATE_RECORDS server-new-kept-d7 C6PROOF count=0 C7PROOF count=0
+GATE_RECORDS server-old-d0 C6PROOF count=0 C7PROOF count=0
+GATE_RECORDS server-old-d7 C6PROOF count=0 C7PROOF count=0
+GATE_RECORDS server-warmup-c6 C6PROOF count=0 C7PROOF count=0
+GATE_RECORDS server-warmup-c7 C6PROOF count=0 C7PROOF count=0
+GATE_RECORDS server-warmup-kept C6PROOF count=0 C7PROOF count=0
+GATE_RECORDS results ids_identical=true count=1 ids_identical=false count=0
+GATE_TAG "tag": "old-d0"
+GATE_TAG "tag": "old-d7"
+r34-c7-local-gate: harness rc=1 end 2026-12-14T07:13:09Z
+GATE_PROOF C6PROOF lines per run: new-c6-d0=0, new-c6-d7=0, new-c7-d0=0, new-c7-d7=0, new-kept-d0=0, new-kept-d7=0, old-d0=0, old-d7=0, warmup-c6=0, warmup-c7=0, warmup-kept=0
+GATE_PROOF C7PROOF lines per run: new-c6-d0=0, new-c6-d7=0, new-c7-d0=0, new-c7-d7=0, new-kept-d0=0, new-kept-d7=0, old-d0=0, old-d7=0, warmup-c6=0, warmup-c7=0, warmup-kept=0
+GATE_IDS old-d7 ['280359ac9279c7e0']
+GATE VERDICT FAIL: harness rc=1 | no single `done (failed arms: 0)` line | runs ['old-d0', 'old-d7'], expected ['new-c6-d0', 'new-c6-d7', 'new-c7-d0', 'new-c7-d7', 'new-kept-d0', 'new-kept-d7', 'old-d0', 'old-d7', 'warmup-c6', 'warmup-c7', 'warmup-kept'] | new-c6-d0 carries 0 C6PROOF lines (exactly one expected) | new-c7-d0 carries 0 C6PROOF lines (exactly one expected) | new-c7-d0 carries 0 C7PROOF lines (exactly one expected)
+r34-c7-local-gate: verdict rc=1

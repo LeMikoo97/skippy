@@ -447,6 +447,10 @@ def read(n):
 
 
 def main():
+    pos7 = [a for a in sys.argv[1:] if not a.startswith('--')]
+    if len(pos7) == 1 and pos7[0] == '7':            # round c7 has its own reader: the kept state carries the c6 switch
+        import m3uns_c7
+        return m3uns_c7.main()
     if '--selftest' in sys.argv:
         return selftest()
     if '--log' in sys.argv:

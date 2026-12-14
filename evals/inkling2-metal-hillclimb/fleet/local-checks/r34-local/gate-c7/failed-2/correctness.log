@@ -1,0 +1,499 @@
+r34-c7-local-gate: start 2026-12-14T07:24:23Z checkout 864e298a0063b71bcc533e42ae2050cee1c33483, harness bb206545ee64b985498ca7364d2d69aadcd20ac986d05e133366752c13e921f3 patches c6 3a7766a382192f05591adae802778413393042b6a23d4ba0b692ca85c81b5ef2 c7 5e0995361a5fc56e856bd0f1e247b80322304b40797abb2817be96cd0414d9f5, A/B mode: three variants (kept, c6, c7) with the depth-0 arms, one repetition
+[07:24:23] preparing the pinned llama.cpp tree
+[07:24:26] OLD = the repository's own queue at the pinned revision (no bundle patches in the base)
+[07:24:26] building the kept-stack server
+[07:24:42] rpath check bin-old: dyld[60375]: <A9121ABC-B126-38CF-8B6F-2594E07B0865> /Users/jdumay/skippy-fleet-hillclimb/r34-local/gate-c7/out/bin-old/libggml-metal.1.dylib
+[07:24:42] applying the candidate patch dspark-opprofile.patch
+[07:24:42] applying the candidate patch dspark-fusionstats.patch
+[07:24:42] applying the candidate patch dspark-chunking.patch
+[07:24:42] applying the candidate patch dspark-unfused.patch
+[07:24:42] applying the candidate patch dspark-classrun.patch
+[07:24:42] applying the candidate patch dspark-fusion3d.patch
+[07:24:42] applying the candidate patch dspark-widebin.patch
+[07:24:42] applying the candidate patch dspark-ctltanh.patch
+[07:24:42] applying the candidate patch dspark-relbias.patch
+[07:24:42] applying the candidate patch dspark-mixtail.patch
+[07:24:42] applying the candidate patch dspark-convstore.patch
+[07:24:42] applying the candidate patch dspark-iq2kernel-cgoh.patch
+[07:24:42] applying the candidate patch dspark-iq2xxs-m1-default.patch
+[07:24:42] applying the candidate patch dspark-iq2xxs-m2-default.patch
+[07:24:42] applying the candidate patch dspark-c6-dispatch.patch
+[07:24:42] applying the candidate patch dspark-c7-mix.patch
+[07:24:42] building the candidate server (incremental: same build tree)
+[07:24:47] rpath check bin-new: dyld[62372]: <A16EA6ED-4CD5-3665-A055-6BE52097C1AB> /Users/jdumay/skippy-fleet-hillclimb/r34-local/gate-c7/out/bin-new/libggml-metal.1.dylib
+[07:24:48] candidate binaries differ from the fixed stack
+[07:24:48] old server: /Users/jdumay/skippy-fleet-hillclimb/r34-local/gate-c7/out/bin-old/llama-server
+[07:24:48] new server: /Users/jdumay/skippy-fleet-hillclimb/r34-local/gate-c7/out/bin-new/llama-server (env: kept:;c6:GGML_METAL_C6_DISPATCH=1 SKIPPY_OPUNFUSED=1;c7:GGML_METAL_C6_DISPATCH=1 GGML_METAL_C7_MIX=1 SKIPPY_OPUNFUSED=1)
+[07:25:04] models verified
+[07:25:04] gpu: Total Number of Cores: 40
+[07:25:04] settle: stopped waiting after 0s (1-min load 3.48, limit 1.5); thermal record: No thermal warning level has been recorded;No performance warning level has been recorded;No CPU power status has been recorded;
+[07:25:04] node: Mac17,7 Apple M5 Max 128 GB  load: 3.48 3.55 8.00
+[07:25:04] bench warmup-kept (bin-new depth 7) load: 3.48 3.55 8.00
+[07:25:10] bench warmup-c6 (bin-new depth 7 env GGML_METAL_C6_DISPATCH=1 SKIPPY_OPUNFUSED=1) load: 3.37 3.52 7.96
+[07:25:15] bench warmup-c7 (bin-new depth 7 env GGML_METAL_C6_DISPATCH=1 GGML_METAL_C7_MIX=1 SKIPPY_OPUNFUSED=1) load: 3.26 3.50 7.93
+[07:25:16] warmup-c7 FAILED
+12  libllama-server-impl.dylib          0x0000000101f808a0 _ZL10server_runR13common_paramsiPPcR11server_roleRK15server_run_opts + 13148
+13  libllama-server-impl.dylib          0x0000000101f7d490 _Z12llama_serveriPPc + 864
+14  dyld                                0x0000000184948d7c start + 6652
+--- end server log ---
+server exited -6; see /Users/jdumay/skippy-fleet-hillclimb/r34-local/gate-c7/out/server-warmup-c7.log
+[07:25:16] warmup arm failed (ignored)
+[07:25:16] bench old-d7 (bin-old depth 7) load: 3.26 3.50 7.93
+[07:25:23] bench new-kept-d7 (bin-new depth 7) load: 2.99 3.43 7.85
+[07:25:28] bench new-kept-d0 (bin-new depth 0) load: 2.83 3.39 7.81
+[07:25:34] bench new-c6-d7 (bin-new depth 7 env GGML_METAL_C6_DISPATCH=1 SKIPPY_OPUNFUSED=1) load: 2.60 3.33 7.77
+[07:25:40] bench new-c6-d0 (bin-new depth 0 env GGML_METAL_C6_DISPATCH=1 SKIPPY_OPUNFUSED=1) load: 2.47 3.29 7.73
+[07:25:46] bench new-c7-d7 (bin-new depth 7 env GGML_METAL_C6_DISPATCH=1 GGML_METAL_C7_MIX=1 SKIPPY_OPUNFUSED=1) load: 2.44 3.27 7.69
+[07:25:47] new-c7-d7 FAILED
+12  libllama-server-impl.dylib          0x00000001014b08a0 _ZL10server_runR13common_paramsiPPcR11server_roleRK15server_run_opts + 13148
+13  libllama-server-impl.dylib          0x00000001014ad490 _Z12llama_serveriPPc + 864
+14  dyld                                0x0000000184948d7c start + 6652
+--- end server log ---
+server exited -6; see /Users/jdumay/skippy-fleet-hillclimb/r34-local/gate-c7/out/server-new-c7-d7.log
+[07:25:48] bench new-c7-d0 (bin-new depth 0 env GGML_METAL_C6_DISPATCH=1 GGML_METAL_C7_MIX=1 SKIPPY_OPUNFUSED=1) load: 2.32 3.23 7.65
+[07:25:49] new-c7-d0 FAILED
+12  libllama-server-impl.dylib          0x0000000101ca08a0 _ZL10server_runR13common_paramsiPPcR11server_roleRK15server_run_opts + 13148
+13  libllama-server-impl.dylib          0x0000000101c9d490 _Z12llama_serveriPPc + 864
+14  dyld                                0x0000000184948d7c start + 6652
+--- end server log ---
+server exited -6; see /Users/jdumay/skippy-fleet-hillclimb/r34-local/gate-c7/out/server-new-c7-d0.log
+[07:25:49] bench old-d0 (bin-old depth 0) load: 2.32 3.23 7.65
+[07:25:57] end of the timed phase: load: 2.28 3.19 7.59; thermal record: No thermal warning level has been recorded;No performance warning level has been recorded;No CPU power status has been recorded;
+[07:25:57] dumping raw results into the job log
+RAWRESULT result-new-c6-d0 INKLING2_RESULT {"tag": "new-c6-d0", "depth": "0", "reps": 1, "median_tps": 53.19526207532449, "min_tps": 53.19526207532449, "max_tps": 53.19526207532449, "median_ttft": 4.08731125, "draft_n": null, "draft_n_accepted": null, "ids_sha": ["280359ac9279c7e0"], "tokens": [82136, 13, 198, 33739, 220, 84296, 25, 149917, 177903, 152275, 188987, 151537, 150443, 1011, 11, 149878, 159410, 220, 37989, 11, 149880, 155715, 161931, 13, 149917, 151861, 150406, 149887, 149928, 159040, 149884, 149977, 84296, 13, 198, 33739, 220, 86219, 25, 149917, 177903, 152275, 188987, 151537, 150443, 1011, 11, 149878, 159410, 220, 37989, 11, 149880, 155715, 161931, 13, 149917, 151861, 150406, 149887, 149928, 159040, 149884, 149977], "evidence": []}
+RAWRESULT result-new-c6-d7 INKLING2_RESULT {"tag": "new-c6-d7", "depth": "7", "reps": 1, "median_tps": 120.49690628974723, "min_tps": 120.49690628974723, "max_tps": 120.49690628974723, "median_ttft": 3.7153326669999998, "draft_n": 59, "draft_n_accepted": 54, "ids_sha": ["280359ac9279c7e0"], "tokens": [82136, 13, 198, 33739, 220, 84296, 25, 149917, 177903, 152275, 188987, 151537, 150443, 1011, 11, 149878, 159410, 220, 37989, 11, 149880, 155715, 161931, 13, 149917, 151861, 150406, 149887, 149928, 159040, 149884, 149977, 84296, 13, 198, 33739, 220, 86219, 25, 149917, 177903, 152275, 188987, 151537, 150443, 1011, 11, 149878, 159410, 220, 37989, 11, 149880, 155715, 161931, 13, 149917, 151861, 150406, 149887, 149928, 159040, 149884, 149977], "evidence": ["0.00.769.671 I common_speculative_impl_draft_dflash: adding speculative implementation 'draft-dspark'", "0.00.769.672 I common_speculative_impl_draft_dflash: - n_max=7, n_min=0, p_min=0.00", "0.00.770.487 I init: DFlash target features via device buffer"]}
+FAILRESULT result-new-c7-d0
+--- new-c7-d0 server log tail (27 lines) ---
+0.00.052.845 I srv  llama_server: initializing ...
+0.00.052.852 I cmn  common_param: common_params_print_info: verbosity = 3 (adjust with the `-lv N` CLI arg)
+0.00.052.962 I srv  init_listene: The UI is disabled
+0.00.052.964 I srv  init_listene: Use --ui/--no-ui (or deprecated --webui/--no-webui) to enable/disable
+0.00.053.005 W srv  server_setup: security: no API key is set and CORS allows all origins (see https://github.com/ggml-org/llama.cpp/pull/25655)
+0.00.054.711 I srv    load_model: loading model '/Users/jdumay/skippy-fleet-hillclimb/r34-local/gate-c7/out/models/Inkling-2-Mini-AD-IQ2_M.gguf'
+0.00.159.971 W load: special_eos_id is not in special_eog_ids - the tokenizer config may be incorrect
+0.00.564.075 I cmn          init: llama threadpool init, n_threads = 6
+/Users/jdumay/skippy-fleet-hillclimb/sync-main/.deps/llama.cpp/ggml/src/ggml-metal/ggml-metal-device.m:1083: GGML_ASSERT(size % 16 == 0) failed
+WARNING: Using native backtrace. Set GGML_BACKTRACE_LLDB for more info.
+WARNING: GGML_BACKTRACE_LLDB may cause native MacOS Terminal.app to crash.
+See: https://github.com/ggml-org/llama.cpp/pull/17869
+0   libggml-base.1.dylib                0x00000001015053d0 ggml_print_backtrace + 276
+1   libggml-base.1.dylib                0x000000010157d524 ggml_abort + 156
+2   libggml-metal.1.dylib               0x00000001035df334 ggml_metal_encoder_dispatch_threadgroups + 0
+3   libggml-metal.1.dylib               0x0000000103612688 ggml_metal_op_res_query_mix_fused + 620
+4   libggml-metal.1.dylib               0x00000001036008a4 ggml_metal_op_encode + 2688
+5   libggml-metal.1.dylib               0x00000001035f3344 ggml_metal_graph_compute + 2640
+6   libggml-base.1.dylib                0x0000000101525b54 ggml_backend_sched_graph_compute_async + 1852
+7   libllama.1.dylib                    0x00000001030029b0 _ZN13llama_context13graph_computeEP11ggml_cgraphb + 232
+8   libllama.1.dylib                    0x0000000103002134 _ZN13llama_context14process_ubatchERK12llama_ubatch14llm_graph_typeP22llama_memory_context_iR11ggml_statusRK25skippy_graph_build_inputs + 896
+9   libllama.1.dylib                    0x00000001030041d8 _ZN13llama_context6decodeERK15llama_batch_extRK25skippy_graph_build_inputs + 3028
+10  libllama-common.1.dylib             0x000000010177e9a0 _Z23common_init_from_paramsR13common_paramsb + 2040
+11  libllama-server-impl.dylib          0x0000000101d834ec _ZN19server_context_impl10load_modelER13common_params + 2060
+12  libllama-server-impl.dylib          0x0000000101ca08a0 _ZL10server_runR13common_paramsiPPcR11server_roleRK15server_run_opts + 13148
+13  libllama-server-impl.dylib          0x0000000101c9d490 _Z12llama_serveriPPc + 864
+14  dyld                                0x0000000184948d7c start + 6652
+--- end server log ---
+FAILTRACE result-new-c7-d0
+12  libllama-server-impl.dylib          0x0000000101ca08a0 _ZL10server_runR13common_paramsiPPcR11server_roleRK15server_run_opts + 13148
+13  libllama-server-impl.dylib          0x0000000101c9d490 _Z12llama_serveriPPc + 864
+14  dyld                                0x0000000184948d7c start + 6652
+--- end server log ---
+server exited -6; see /Users/jdumay/skippy-fleet-hillclimb/r34-local/gate-c7/out/server-new-c7-d0.log
+FAILRESULT result-new-c7-d7
+--- new-c7-d7 server log tail (27 lines) ---
+0.00.051.462 I srv  llama_server: initializing ...
+0.00.051.469 I cmn  common_param: common_params_print_info: verbosity = 3 (adjust with the `-lv N` CLI arg)
+0.00.051.575 I srv  init_listene: The UI is disabled
+0.00.051.576 I srv  init_listene: Use --ui/--no-ui (or deprecated --webui/--no-webui) to enable/disable
+0.00.051.614 W srv  server_setup: security: no API key is set and CORS allows all origins (see https://github.com/ggml-org/llama.cpp/pull/25655)
+0.00.053.132 I srv    load_model: loading model '/Users/jdumay/skippy-fleet-hillclimb/r34-local/gate-c7/out/models/Inkling-2-Mini-AD-IQ2_M.gguf'
+0.00.154.260 W load: special_eos_id is not in special_eog_ids - the tokenizer config may be incorrect
+0.00.573.380 I cmn          init: llama threadpool init, n_threads = 6
+/Users/jdumay/skippy-fleet-hillclimb/sync-main/.deps/llama.cpp/ggml/src/ggml-metal/ggml-metal-device.m:1083: GGML_ASSERT(size % 16 == 0) failed
+WARNING: Using native backtrace. Set GGML_BACKTRACE_LLDB for more info.
+WARNING: GGML_BACKTRACE_LLDB may cause native MacOS Terminal.app to crash.
+See: https://github.com/ggml-org/llama.cpp/pull/17869
+0   libggml-base.1.dylib                0x00000001007393d0 ggml_print_backtrace + 276
+1   libggml-base.1.dylib                0x00000001007b1524 ggml_abort + 156
+2   libggml-metal.1.dylib               0x0000000102def334 ggml_metal_encoder_dispatch_threadgroups + 0
+3   libggml-metal.1.dylib               0x0000000102e22688 ggml_metal_op_res_query_mix_fused + 620
+4   libggml-metal.1.dylib               0x0000000102e108a4 ggml_metal_op_encode + 2688
+5   libggml-metal.1.dylib               0x0000000102e03344 ggml_metal_graph_compute + 2640
+6   libggml-base.1.dylib                0x0000000100759b54 ggml_backend_sched_graph_compute_async + 1852
+7   libllama.1.dylib                    0x00000001028129b0 _ZN13llama_context13graph_computeEP11ggml_cgraphb + 232
+8   libllama.1.dylib                    0x0000000102812134 _ZN13llama_context14process_ubatchERK12llama_ubatch14llm_graph_typeP22llama_memory_context_iR11ggml_statusRK25skippy_graph_build_inputs + 896
+9   libllama.1.dylib                    0x00000001028141d8 _ZN13llama_context6decodeERK15llama_batch_extRK25skippy_graph_build_inputs + 3028
+10  libllama-common.1.dylib             0x0000000100f8e9a0 _Z23common_init_from_paramsR13common_paramsb + 2040
+11  libllama-server-impl.dylib          0x00000001015934ec _ZN19server_context_impl10load_modelER13common_params + 2060
+12  libllama-server-impl.dylib          0x00000001014b08a0 _ZL10server_runR13common_paramsiPPcR11server_roleRK15server_run_opts + 13148
+13  libllama-server-impl.dylib          0x00000001014ad490 _Z12llama_serveriPPc + 864
+14  dyld                                0x0000000184948d7c start + 6652
+--- end server log ---
+FAILTRACE result-new-c7-d7
+12  libllama-server-impl.dylib          0x00000001014b08a0 _ZL10server_runR13common_paramsiPPcR11server_roleRK15server_run_opts + 13148
+13  libllama-server-impl.dylib          0x00000001014ad490 _Z12llama_serveriPPc + 864
+14  dyld                                0x0000000184948d7c start + 6652
+--- end server log ---
+server exited -6; see /Users/jdumay/skippy-fleet-hillclimb/r34-local/gate-c7/out/server-new-c7-d7.log
+RAWRESULT result-new-kept-d0 INKLING2_RESULT {"tag": "new-kept-d0", "depth": "0", "reps": 1, "median_tps": 52.924320741545344, "min_tps": 52.924320741545344, "max_tps": 52.924320741545344, "median_ttft": 3.919138291, "draft_n": null, "draft_n_accepted": null, "ids_sha": ["280359ac9279c7e0"], "tokens": [82136, 13, 198, 33739, 220, 84296, 25, 149917, 177903, 152275, 188987, 151537, 150443, 1011, 11, 149878, 159410, 220, 37989, 11, 149880, 155715, 161931, 13, 149917, 151861, 150406, 149887, 149928, 159040, 149884, 149977, 84296, 13, 198, 33739, 220, 86219, 25, 149917, 177903, 152275, 188987, 151537, 150443, 1011, 11, 149878, 159410, 220, 37989, 11, 149880, 155715, 161931, 13, 149917, 151861, 150406, 149887, 149928, 159040, 149884, 149977], "evidence": []}
+RAWRESULT result-new-kept-d7 INKLING2_RESULT {"tag": "new-kept-d7", "depth": "7", "reps": 1, "median_tps": 140.33024384050466, "min_tps": 140.33024384050466, "max_tps": 140.33024384050466, "median_ttft": 3.5752781670000005, "draft_n": 55, "draft_n_accepted": 55, "ids_sha": ["280359ac9279c7e0"], "tokens": [82136, 13, 198, 33739, 220, 84296, 25, 149917, 177903, 152275, 188987, 151537, 150443, 1011, 11, 149878, 159410, 220, 37989, 11, 149880, 155715, 161931, 13, 149917, 151861, 150406, 149887, 149928, 159040, 149884, 149977, 84296, 13, 198, 33739, 220, 86219, 25, 149917, 177903, 152275, 188987, 151537, 150443, 1011, 11, 149878, 159410, 220, 37989, 11, 149880, 155715, 161931, 13, 149917, 151861, 150406, 149887, 149928, 159040, 149884, 149977], "evidence": ["0.00.713.063 I common_speculative_impl_draft_dflash: adding speculative implementation 'draft-dspark'", "0.00.713.064 I common_speculative_impl_draft_dflash: - n_max=7, n_min=0, p_min=0.00", "0.00.713.813 I init: DFlash target features via device buffer"]}
+RAWRESULT result-old-d0 INKLING2_RESULT {"tag": "old-d0", "depth": "0", "reps": 1, "median_tps": 50.329096369035305, "min_tps": 50.329096369035305, "max_tps": 50.329096369035305, "median_ttft": 5.758175375, "draft_n": null, "draft_n_accepted": null, "ids_sha": ["280359ac9279c7e0"], "tokens": [82136, 13, 198, 33739, 220, 84296, 25, 149917, 177903, 152275, 188987, 151537, 150443, 1011, 11, 149878, 159410, 220, 37989, 11, 149880, 155715, 161931, 13, 149917, 151861, 150406, 149887, 149928, 159040, 149884, 149977, 84296, 13, 198, 33739, 220, 86219, 25, 149917, 177903, 152275, 188987, 151537, 150443, 1011, 11, 149878, 159410, 220, 37989, 11, 149880, 155715, 161931, 13, 149917, 151861, 150406, 149887, 149928, 159040, 149884, 149977], "evidence": []}
+RAWRESULT result-old-d7 INKLING2_RESULT {"tag": "old-d7", "depth": "7", "reps": 1, "median_tps": 128.55988441854203, "min_tps": 128.55988441854203, "max_tps": 128.55988441854203, "median_ttft": 5.2861675, "draft_n": 55, "draft_n_accepted": 55, "ids_sha": ["280359ac9279c7e0"], "tokens": [82136, 13, 198, 33739, 220, 84296, 25, 149917, 177903, 152275, 188987, 151537, 150443, 1011, 11, 149878, 159410, 220, 37989, 11, 149880, 155715, 161931, 13, 149917, 151861, 150406, 149887, 149928, 159040, 149884, 149977, 84296, 13, 198, 33739, 220, 86219, 25, 149917, 177903, 152275, 188987, 151537, 150443, 1011, 11, 149878, 159410, 220, 37989, 11, 149880, 155715, 161931, 13, 149917, 151861, 150406, 149887, 149928, 159040, 149884, 149977], "evidence": ["0.00.715.881 I common_speculative_impl_draft_dflash: adding speculative implementation 'draft-dspark'", "0.00.715.882 I common_speculative_impl_draft_dflash: - n_max=7, n_min=0, p_min=0.00", "0.00.716.644 I init: DFlash target features via device buffer"]}
+RAWRESULT result-warmup-c6 INKLING2_RESULT {"tag": "warmup-c6", "depth": "7", "reps": 1, "median_tps": 121.79467351294504, "min_tps": 121.79467351294504, "max_tps": 121.79467351294504, "median_ttft": 3.534891291, "draft_n": 59, "draft_n_accepted": 54, "ids_sha": ["280359ac9279c7e0"], "tokens": [82136, 13, 198, 33739, 220, 84296, 25, 149917, 177903, 152275, 188987, 151537, 150443, 1011, 11, 149878, 159410, 220, 37989, 11, 149880, 155715, 161931, 13, 149917, 151861, 150406, 149887, 149928, 159040, 149884, 149977, 84296, 13, 198, 33739, 220, 86219, 25, 149917, 177903, 152275, 188987, 151537, 150443, 1011, 11, 149878, 159410, 220, 37989, 11, 149880, 155715, 161931, 13, 149917, 151861, 150406, 149887, 149928, 159040, 149884, 149977], "evidence": ["0.00.706.260 I common_speculative_impl_draft_dflash: adding speculative implementation 'draft-dspark'", "0.00.706.260 I common_speculative_impl_draft_dflash: - n_max=7, n_min=0, p_min=0.00", "0.00.706.962 I init: DFlash target features via device buffer"]}
+FAILRESULT result-warmup-c7
+--- warmup-c7 server log tail (27 lines) ---
+0.00.050.858 I srv  llama_server: initializing ...
+0.00.050.865 I cmn  common_param: common_params_print_info: verbosity = 3 (adjust with the `-lv N` CLI arg)
+0.00.050.961 I srv  init_listene: The UI is disabled
+0.00.050.963 I srv  init_listene: Use --ui/--no-ui (or deprecated --webui/--no-webui) to enable/disable
+0.00.050.998 W srv  server_setup: security: no API key is set and CORS allows all origins (see https://github.com/ggml-org/llama.cpp/pull/25655)
+0.00.052.690 I srv    load_model: loading model '/Users/jdumay/skippy-fleet-hillclimb/r34-local/gate-c7/out/models/Inkling-2-Mini-AD-IQ2_M.gguf'
+0.00.142.976 W load: special_eos_id is not in special_eog_ids - the tokenizer config may be incorrect
+0.00.510.508 I cmn          init: llama threadpool init, n_threads = 6
+/Users/jdumay/skippy-fleet-hillclimb/sync-main/.deps/llama.cpp/ggml/src/ggml-metal/ggml-metal-device.m:1083: GGML_ASSERT(size % 16 == 0) failed
+WARNING: Using native backtrace. Set GGML_BACKTRACE_LLDB for more info.
+WARNING: GGML_BACKTRACE_LLDB may cause native MacOS Terminal.app to crash.
+See: https://github.com/ggml-org/llama.cpp/pull/17869
+0   libggml-base.1.dylib                0x0000000100f493d0 ggml_print_backtrace + 276
+1   libggml-base.1.dylib                0x0000000100fc1524 ggml_abort + 156
+2   libggml-metal.1.dylib               0x00000001038bf334 ggml_metal_encoder_dispatch_threadgroups + 0
+3   libggml-metal.1.dylib               0x00000001038f2688 ggml_metal_op_res_query_mix_fused + 620
+4   libggml-metal.1.dylib               0x00000001038e08a4 ggml_metal_op_encode + 2688
+5   libggml-metal.1.dylib               0x00000001038d3344 ggml_metal_graph_compute + 2640
+6   libggml-base.1.dylib                0x0000000100f69b54 ggml_backend_sched_graph_compute_async + 1852
+7   libllama.1.dylib                    0x00000001032e29b0 _ZN13llama_context13graph_computeEP11ggml_cgraphb + 232
+8   libllama.1.dylib                    0x00000001032e2134 _ZN13llama_context14process_ubatchERK12llama_ubatch14llm_graph_typeP22llama_memory_context_iR11ggml_statusRK25skippy_graph_build_inputs + 896
+9   libllama.1.dylib                    0x00000001032e41d8 _ZN13llama_context6decodeERK15llama_batch_extRK25skippy_graph_build_inputs + 3028
+10  libllama-common.1.dylib             0x0000000101a5e9a0 _Z23common_init_from_paramsR13common_paramsb + 2040
+11  libllama-server-impl.dylib          0x00000001020634ec _ZN19server_context_impl10load_modelER13common_params + 2060
+12  libllama-server-impl.dylib          0x0000000101f808a0 _ZL10server_runR13common_paramsiPPcR11server_roleRK15server_run_opts + 13148
+13  libllama-server-impl.dylib          0x0000000101f7d490 _Z12llama_serveriPPc + 864
+14  dyld                                0x0000000184948d7c start + 6652
+--- end server log ---
+FAILTRACE result-warmup-c7
+12  libllama-server-impl.dylib          0x0000000101f808a0 _ZL10server_runR13common_paramsiPPcR11server_roleRK15server_run_opts + 13148
+13  libllama-server-impl.dylib          0x0000000101f7d490 _Z12llama_serveriPPc + 864
+14  dyld                                0x0000000184948d7c start + 6652
+--- end server log ---
+server exited -6; see /Users/jdumay/skippy-fleet-hillclimb/r34-local/gate-c7/out/server-warmup-c7.log
+RAWRESULT result-warmup-kept INKLING2_RESULT {"tag": "warmup-kept", "depth": "7", "reps": 1, "median_tps": 141.41890299336677, "min_tps": 141.41890299336677, "max_tps": 141.41890299336677, "median_ttft": 3.497960625, "draft_n": 55, "draft_n_accepted": 55, "ids_sha": ["280359ac9279c7e0"], "tokens": [82136, 13, 198, 33739, 220, 84296, 25, 149917, 177903, 152275, 188987, 151537, 150443, 1011, 11, 149878, 159410, 220, 37989, 11, 149880, 155715, 161931, 13, 149917, 151861, 150406, 149887, 149928, 159040, 149884, 149977, 84296, 13, 198, 33739, 220, 86219, 25, 149917, 177903, 152275, 188987, 151537, 150443, 1011, 11, 149878, 159410, 220, 37989, 11, 149880, 155715, 161931, 13, 149917, 151861, 150406, 149887, 149928, 159040, 149884, 149977], "evidence": ["0.00.814.320 I common_speculative_impl_draft_dflash: adding speculative implementation 'draft-dspark'", "0.00.814.320 I common_speculative_impl_draft_dflash: - n_max=7, n_min=0, p_min=0.00", "0.00.814.993 I init: DFlash target features via device buffer"]}
+[07:25:57] collecting results
+NLMARK new-c6-d0 {"no_logits_graph": 0, "no_logits_default": 0, "logits_restored": 0, "no_logits_ignored": 0}
+NLMARK new-c6-d7 {"no_logits_graph": 0, "no_logits_default": 0, "logits_restored": 0, "no_logits_ignored": 0}
+NLMARK new-kept-d0 {"no_logits_graph": 0, "no_logits_default": 0, "logits_restored": 0, "no_logits_ignored": 0}
+NLMARK new-kept-d7 {"no_logits_graph": 0, "no_logits_default": 0, "logits_restored": 0, "no_logits_ignored": 0}
+NLMARK old-d0 {"no_logits_graph": 0, "no_logits_default": 0, "logits_restored": 0, "no_logits_ignored": 0}
+NLMARK old-d7 {"no_logits_graph": 0, "no_logits_default": 0, "logits_restored": 0, "no_logits_ignored": 0}
+NLMARK warmup-c6 {"no_logits_graph": 0, "no_logits_default": 0, "logits_restored": 0, "no_logits_ignored": 0}
+NLMARK warmup-kept {"no_logits_graph": 0, "no_logits_default": 0, "logits_restored": 0, "no_logits_ignored": 0}
+{
+ "candidate": "m3uns-c7-local-gate",
+ "node": {
+  "model": "Mac17,7",
+  "brand": "Apple M5 Max",
+  "mem_gb": 128,
+  "host": "carbon.lan"
+ },
+ "samples": {
+  "new_c6_d7": {
+   "new-c6-d7": 120.49690628974723
+  },
+  "new_kept_d7": {
+   "new-kept-d7": 140.33024384050466
+  },
+  "old_d7": {
+   "old-d7": 128.55988441854203
+  },
+  "new_c6_d0": {
+   "new-c6-d0": 53.19526207532449
+  },
+  "new_kept_d0": {
+   "new-kept-d0": 52.924320741545344
+  },
+  "old_d0": {
+   "old-d0": 50.329096369035305
+  }
+ },
+ "stats": {
+  "new_c6_d7": {
+   "n": 1,
+   "mean": 120.497,
+   "best": 120.497,
+   "worst": 120.497,
+   "spread_rel": 0.0
+  },
+  "new_kept_d7": {
+   "n": 1,
+   "mean": 140.33,
+   "best": 140.33,
+   "worst": 140.33,
+   "spread_rel": 0.0
+  },
+  "old_d7": {
+   "n": 1,
+   "mean": 128.56,
+   "best": 128.56,
+   "worst": 128.56,
+   "spread_rel": 0.0
+  },
+  "new_c6_d0": {
+   "n": 1,
+   "mean": 53.195,
+   "best": 53.195,
+   "worst": 53.195,
+   "spread_rel": 0.0
+  },
+  "new_kept_d0": {
+   "n": 1,
+   "mean": 52.924,
+   "best": 52.924,
+   "worst": 52.924,
+   "spread_rel": 0.0
+  },
+  "old_d0": {
+   "n": 1,
+   "mean": 50.329,
+   "best": 50.329,
+   "worst": 50.329,
+   "spread_rel": 0.0
+  }
+ },
+ "min_max": {
+  "new-c6-d0": [
+   53.19526207532449,
+   53.19526207532449
+  ],
+  "new-c6-d7": [
+   120.49690628974723,
+   120.49690628974723
+  ],
+  "new-kept-d0": [
+   52.924320741545344,
+   52.924320741545344
+  ],
+  "new-kept-d7": [
+   140.33024384050466,
+   140.33024384050466
+  ],
+  "old-d0": [
+   50.329096369035305,
+   50.329096369035305
+  ],
+  "old-d7": [
+   128.55988441854203,
+   128.55988441854203
+  ],
+  "warmup-c6": [
+   121.79467351294504,
+   121.79467351294504
+  ],
+  "warmup-kept": [
+   141.41890299336677,
+   141.41890299336677
+  ]
+ },
+ "compare_new_minus_old": {
+  "new_c6": {
+   "d7": {
+    "old_mean_tps": 128.56,
+    "new_mean_tps": 120.497,
+    "delta_mean_tps": -8.063,
+    "delta_mean_rel": -0.0627,
+    "old_best_tps": 128.56,
+    "new_best_tps": 120.497,
+    "delta_best_tps": -8.063,
+    "old_ms_per_step": 62.228,
+    "new_ms_per_step": 66.392,
+    "delta_ms_per_step": -4.164,
+    "largest_within_arm_spread_rel": 0,
+    "resolves_above_arm_spread": true
+   },
+   "d0": {
+    "old_mean_tps": 50.329,
+    "new_mean_tps": 53.195,
+    "delta_mean_tps": 2.866,
+    "delta_mean_rel": 0.0569,
+    "old_best_tps": 50.329,
+    "new_best_tps": 53.195,
+    "delta_best_tps": 2.866,
+    "old_ms_per_step": 158.954,
+    "new_ms_per_step": 150.39,
+    "delta_ms_per_step": 8.564,
+    "largest_within_arm_spread_rel": 0,
+    "resolves_above_arm_spread": true
+   }
+  },
+  "new_kept": {
+   "d7": {
+    "old_mean_tps": 128.56,
+    "new_mean_tps": 140.33,
+    "delta_mean_tps": 11.77,
+    "delta_mean_rel": 0.0916,
+    "old_best_tps": 128.56,
+    "new_best_tps": 140.33,
+    "delta_best_tps": 11.77,
+    "old_ms_per_step": 62.228,
+    "new_ms_per_step": 57.008,
+    "delta_ms_per_step": 5.22,
+    "largest_within_arm_spread_rel": 0,
+    "resolves_above_arm_spread": true
+   },
+   "d0": {
+    "old_mean_tps": 50.329,
+    "new_mean_tps": 52.924,
+    "delta_mean_tps": 2.595,
+    "delta_mean_rel": 0.0516,
+    "old_best_tps": 50.329,
+    "new_best_tps": 52.924,
+    "delta_best_tps": 2.595,
+    "old_ms_per_step": 158.954,
+    "new_ms_per_step": 151.16,
+    "delta_ms_per_step": 7.794,
+    "largest_within_arm_spread_rel": 0,
+    "resolves_above_arm_spread": true
+   }
+  }
+ },
+ "ids_sha": {
+  "new-c6-d0": [
+   "280359ac9279c7e0"
+  ],
+  "new-c6-d7": [
+   "280359ac9279c7e0"
+  ],
+  "new-kept-d0": [
+   "280359ac9279c7e0"
+  ],
+  "new-kept-d7": [
+   "280359ac9279c7e0"
+  ],
+  "old-d0": [
+   "280359ac9279c7e0"
+  ],
+  "old-d7": [
+   "280359ac9279c7e0"
+  ],
+  "warmup-c6": [
+   "280359ac9279c7e0"
+  ],
+  "warmup-kept": [
+   "280359ac9279c7e0"
+  ]
+ },
+ "ids_identical": true,
+ "reps_per_run": {
+  "new-c6-d0": 1,
+  "new-c6-d7": 1,
+  "new-kept-d0": 1,
+  "new-kept-d7": 1,
+  "old-d0": 1,
+  "old-d7": 1,
+  "warmup-c6": 1,
+  "warmup-kept": 1
+ },
+ "accepted": {
+  "new-c6-d7": [
+   54,
+   59
+  ],
+  "new-kept-d7": [
+   55,
+   55
+  ],
+  "old-d7": [
+   55,
+   55
+  ]
+ },
+ "ttft": {
+  "new-c6-d0": 4.08731125,
+  "new-c6-d7": 3.7153326669999998,
+  "new-kept-d0": 3.919138291,
+  "new-kept-d7": 3.5752781670000005,
+  "old-d0": 5.758175375,
+  "old-d7": 5.2861675,
+  "warmup-c6": 3.534891291,
+  "warmup-kept": 3.497960625
+ },
+ "warmup_tps": {
+  "warmup-c6": 121.79467351294504,
+  "warmup-kept": 141.41890299336677
+ },
+ "markers": {
+  "new-c6-d0": {
+   "no_logits_graph": 0,
+   "no_logits_default": 0,
+   "logits_restored": 0,
+   "no_logits_ignored": 0
+  },
+  "new-c6-d7": {
+   "no_logits_graph": 0,
+   "no_logits_default": 0,
+   "logits_restored": 0,
+   "no_logits_ignored": 0
+  },
+  "new-kept-d0": {
+   "no_logits_graph": 0,
+   "no_logits_default": 0,
+   "logits_restored": 0,
+   "no_logits_ignored": 0
+  },
+  "new-kept-d7": {
+   "no_logits_graph": 0,
+   "no_logits_default": 0,
+   "logits_restored": 0,
+   "no_logits_ignored": 0
+  },
+  "old-d0": {
+   "no_logits_graph": 0,
+   "no_logits_default": 0,
+   "logits_restored": 0,
+   "no_logits_ignored": 0
+  },
+  "old-d7": {
+   "no_logits_graph": 0,
+   "no_logits_default": 0,
+   "logits_restored": 0,
+   "no_logits_ignored": 0
+  },
+  "warmup-c6": {
+   "no_logits_graph": 0,
+   "no_logits_default": 0,
+   "logits_restored": 0,
+   "no_logits_ignored": 0
+  },
+  "warmup-kept": {
+   "no_logits_graph": 0,
+   "no_logits_default": 0,
+   "logits_restored": 0,
+   "no_logits_ignored": 0
+  }
+ }
+}
+[07:25:57] done (failed arms: 1)
+GATE_RECORDS server-new-c6-d0 C6PROOF count=1 C7PROOF count=0
+GATE_LINE server-new-c6-d0 C6PROOF compute=23 nodes=11473 streak=15 dispatches=81628 elided=58958 c6_groups=6624 c6_elided=11904 chunks=996 | step_nodes=11473 step_dispatches=3579 step_elided=2760 step_c6_groups=336 step_c6_elided=608 step_chunks=45
+GATE_RECORDS server-new-c6-d7 C6PROOF count=0 C7PROOF count=0
+GATE_RECORDS server-new-c7-d0 C6PROOF count=0 C7PROOF count=0
+GATE_RECORDS server-new-c7-d7 C6PROOF count=0 C7PROOF count=0
+GATE_RECORDS server-new-kept-d0 C6PROOF count=0 C7PROOF count=0
+GATE_RECORDS server-new-kept-d7 C6PROOF count=0 C7PROOF count=0
+GATE_RECORDS server-old-d0 C6PROOF count=0 C7PROOF count=0
+GATE_RECORDS server-old-d7 C6PROOF count=0 C7PROOF count=0
+GATE_RECORDS server-warmup-c6 C6PROOF count=0 C7PROOF count=0
+GATE_RECORDS server-warmup-c7 C6PROOF count=0 C7PROOF count=0
+GATE_RECORDS server-warmup-kept C6PROOF count=0 C7PROOF count=0
+GATE_RECORDS results ids_identical=true count=1 ids_identical=false count=0
+GATE_TAG "tag": "new-c6-d0"
+GATE_TAG "tag": "new-c6-d7"
+GATE_TAG "tag": "new-kept-d0"
+GATE_TAG "tag": "new-kept-d7"
+GATE_TAG "tag": "old-d0"
+GATE_TAG "tag": "old-d7"
+GATE_TAG "tag": "warmup-c6"
+GATE_TAG "tag": "warmup-kept"
+r34-c7-local-gate: harness rc=1 end 2026-12-14T07:25:57Z
+GATE_PROOF C6PROOF lines per run: new-c6-d0=1, new-c6-d7=0, new-c7-d0=0, new-c7-d7=0, new-kept-d0=0, new-kept-d7=0, old-d0=0, old-d7=0, warmup-c6=0, warmup-c7=0, warmup-kept=0
+GATE_PROOF C7PROOF lines per run: new-c6-d0=0, new-c6-d7=0, new-c7-d0=0, new-c7-d7=0, new-kept-d0=0, new-kept-d7=0, old-d0=0, old-d7=0, warmup-c6=0, warmup-c7=0, warmup-kept=0
+GATE_IDS warmup-kept ['280359ac9279c7e0']
+GATE VERDICT FAIL: harness rc=1 | no single `done (failed arms: 0)` line | runs ['new-c6-d0', 'new-c6-d7', 'new-kept-d0', 'new-kept-d7', 'old-d0', 'old-d7', 'warmup-c6', 'warmup-kept'], expected ['new-c6-d0', 'new-c6-d7', 'new-c7-d0', 'new-c7-d7', 'new-kept-d0', 'new-kept-d7', 'old-d0', 'old-d7', 'warmup-c6', 'warmup-c7', 'warmup-kept'] | new-c7-d0 carries 0 C6PROOF lines (exactly one expected) | new-c7-d0 carries 0 C7PROOF lines (exactly one expected)
+r34-c7-local-gate: verdict rc=1

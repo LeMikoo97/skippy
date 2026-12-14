@@ -1,0 +1,344 @@
+From 9630b6e71874333dc00570eecd19ede45610bb5f Mon Sep 17 00:00:00 2001
+From: Skippy CI <ci@skippy.local>
+Date: Mon, 30 Nov 2026 06:13:06 +1100
+Subject: [PATCH] metal: fuse the attention output gate into one kernel
+
+the gate out = x * sigmoid(g) runs as the exact UNARY + MUL chain in
+one pass, one call per layer visit. the sigmoid expression mirrors the
+unary kernel (1 / (1 + exp(-x))) and no mul feeds an add, so the
+per-element op order matches the unfused chain and the result stays
+bit-identical. adds test_gate_mul_fuse covering the c1 gate, multi-row
+and higher-rank fallback
+---
+ ggml/src/ggml-metal/ggml-metal-device.cpp | 15 +++++++
+ ggml/src/ggml-metal/ggml-metal-device.h   |  1 +
+ ggml/src/ggml-metal/ggml-metal-fusion.cpp | 50 +++++++++++++++++++++++
+ ggml/src/ggml-metal/ggml-metal-fusion.h   |  1 +
+ ggml/src/ggml-metal/ggml-metal-impl.h     |  7 ++++
+ ggml/src/ggml-metal/ggml-metal-ops.cpp    | 49 ++++++++++++++++++++++
+ ggml/src/ggml-metal/ggml-metal-ops.h      |  1 +
+ ggml/src/ggml-metal/kernels/misc.metal    | 26 ++++++++++++
+ tests/test-backend-ops.cpp                | 41 ++++++++++++++++++-
+ 9 files changed, 190 insertions(+), 1 deletion(-)
+
+diff --git a/ggml/src/ggml-metal/ggml-metal-device.cpp b/ggml/src/ggml-metal/ggml-metal-device.cpp
+index 5c259e291..fe66085b7 100644
+--- a/ggml/src/ggml-metal/ggml-metal-device.cpp
++++ b/ggml/src/ggml-metal/ggml-metal-device.cpp
+@@ -2590,6 +2590,21 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_sqr(ggml_met
+     return res;
+ }
+ 
++ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_sigmoid_mul(ggml_metal_library_t lib) {
++    char base[256];
++    char name[256];
++
++    snprintf(base, 256, "%s", "kernel_sigmoid_mul_f32");
++    snprintf(name, 256, "%s", base);
++
++    ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
++    if (!res.pipeline) {
++        res = ggml_metal_library_compile_pipeline(lib, base, name, nullptr);
++    }
++
++    return res;
++}
++
+ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_add_scale(ggml_metal_library_t lib) {
+     char base[256];
+     char name[256];
+diff --git a/ggml/src/ggml-metal/ggml-metal-device.h b/ggml/src/ggml-metal/ggml-metal-device.h
+index 4ce0e913f..27db41b59 100644
+--- a/ggml/src/ggml-metal/ggml-metal-device.h
++++ b/ggml/src/ggml-metal/ggml-metal-device.h
+@@ -174,6 +174,7 @@ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_snake
+ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_sqr           (ggml_metal_library_t lib);
+ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_l2clip            (ggml_metal_library_t lib);
+ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_add_scale           (ggml_metal_library_t lib);
++struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_sigmoid_mul        (ggml_metal_library_t lib);
+ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_conv_2d           (ggml_metal_library_t lib, const struct ggml_tensor * op);
+ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_conv_2d_mm        (ggml_metal_library_t lib, const struct ggml_tensor * op);
+ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_conv_2d_mm_reduce (ggml_metal_library_t lib, const struct ggml_tensor * op);
+diff --git a/ggml/src/ggml-metal/ggml-metal-fusion.cpp b/ggml/src/ggml-metal/ggml-metal-fusion.cpp
+index 9c8bb05b8..509ecd2ea 100644
+--- a/ggml/src/ggml-metal/ggml-metal-fusion.cpp
++++ b/ggml/src/ggml-metal/ggml-metal-fusion.cpp
+@@ -479,6 +479,53 @@ static bool ggml_metal_fusion_check_mul_sqr(
+     return true;
+ }
+ 
++// UNARY(sigmoid) + MUL: the attention output gate, out = x * sigmoid(g). the sigmoid
++// expression is mirrored exactly from the unary kernel, so the per-element op order
++// matches the unfused chain (no mul feeding an add, no contraction-sensitive shape)
++static bool ggml_metal_fusion_check_sigmoid_mul(
++        const ggml_metal_fusion       * fusion,
++        const ggml_tensor * const     * nodes,
++        const ggml_cgraph             * gf,
++        const int                     * node_idxs,
++              int                       idx,
++              ggml_metal_fusion_mode    mode) {
++    GGML_UNUSED(fusion);
++    GGML_UNUSED(gf);
++    GGML_UNUSED(node_idxs);
++    GGML_UNUSED(idx);
++    GGML_UNUSED(mode);
++
++    const ggml_tensor * sig = nodes[0];
++    const ggml_tensor * mul = nodes[1];
++
++    if (sig->op != GGML_OP_UNARY || ggml_get_unary_op(sig) != GGML_UNARY_OP_SIGMOID) {
++        return false;
++    }
++
++    if (sig->src[1] || mul->type != GGML_TYPE_F32 || sig->type != GGML_TYPE_F32) {
++        return false;
++    }
++
++    if (sig->ne[2] != 1 || sig->ne[3] != 1 || mul->ne[2] != 1 || mul->ne[3] != 1) {
++        return false;
++    }
++
++    for (const ggml_tensor * t : {sig, mul}) {
++        if (!ggml_is_contiguous(t) || !ggml_is_contiguous(t->src[0])) {
++            return false;
++        }
++        if (t->src[1] && !ggml_is_contiguous(t->src[1])) {
++            return false;
++        }
++    }
++
++    if (!ggml_are_same_shape(sig->src[0], mul) || !ggml_are_same_shape(mul->src[0], mul->src[1])) {
++        return false;
++    }
++
++    return true;
++}
++
+ // ADD + SCALE: the convolve() residue, out = (a + b) * s + bias. same shape and
+ // layout for both nodes, so the generic chain constraints apply
+ static bool ggml_metal_fusion_check_add_scale(
+@@ -1099,6 +1146,7 @@ static const std::vector<ggml_op> ops_l2clip  = {
+     GGML_OP_SQRT, GGML_OP_SCALE, GGML_OP_FILL, GGML_OP_DIV, GGML_OP_CLAMP, GGML_OP_MUL
+ };
+ static const std::vector<ggml_op> ops_add_scale  = { GGML_OP_ADD, GGML_OP_SCALE };
++static const std::vector<ggml_op> ops_sigmoid_mul = { GGML_OP_UNARY, GGML_OP_MUL };
+ 
+ static const std::vector<ggml_op> ops_gdn_cache = { GGML_OP_GATED_DELTA_NET, GGML_OP_CPY };
+ 
+@@ -1192,6 +1240,8 @@ static const std::vector<ggml_metal_fusion> ggml_metal_fusions = {
+     { GGML_METAL_FUSION_L2CLIP,  ops_l2clip,  {}, true,  ggml_metal_fusion_check_l2clip  },
+ 
+     { GGML_METAL_FUSION_ADD_SCALE, ops_add_scale, {}, false, ggml_metal_fusion_check_add_scale },
++
++    { GGML_METAL_FUSION_SIGMOID_MUL, ops_sigmoid_mul, {}, false, ggml_metal_fusion_check_sigmoid_mul },
+ };
+ 
+ // ---- alloc deps -----------------------------------------------------------
+diff --git a/ggml/src/ggml-metal/ggml-metal-fusion.h b/ggml/src/ggml-metal/ggml-metal-fusion.h
+index 2ac795d43..57c3010f6 100644
+--- a/ggml/src/ggml-metal/ggml-metal-fusion.h
++++ b/ggml/src/ggml-metal/ggml-metal-fusion.h
+@@ -47,6 +47,7 @@ typedef enum ggml_metal_fusion_id {
+     GGML_METAL_FUSION_MUL_SQR,      // MUL + SQR (product kept for a later node, square for a reduction)
+     GGML_METAL_FUSION_L2CLIP,       // SQRT + SCALE + FILL + DIV + CLAMP + MUL (row L2-clip epilogue)
+     GGML_METAL_FUSION_ADD_SCALE,     // ADD + SCALE (conv residue: (a + b) * s)
++    GGML_METAL_FUSION_SIGMOID_MUL,  // UNARY(sigmoid) + MUL (gated output: x * sigmoid(g))
+ } ggml_metal_fusion_id;
+ 
+ struct ggml_metal_fusion; // defined in ggml-metal-fusion.cpp
+diff --git a/ggml/src/ggml-metal/ggml-metal-impl.h b/ggml/src/ggml-metal/ggml-metal-impl.h
+index ffee60ec9..3c0fa8e7c 100644
+--- a/ggml/src/ggml-metal/ggml-metal-impl.h
++++ b/ggml/src/ggml-metal/ggml-metal-impl.h
+@@ -765,6 +765,13 @@ typedef struct {
+     float    bias;
+ } ggml_metal_kargs_add_scale;
+ 
++typedef struct {
++    int32_t  ne00;   // row width
++    int32_t  ne01;
++    uint64_t nb01;   // row stride (bytes), same for all operands
++    uint64_t dst01;  // output row stride (bytes)
++} ggml_metal_kargs_sigmoid_mul;
++
+ typedef struct {
+     int32_t  IC;
+     int32_t  IH;
+diff --git a/ggml/src/ggml-metal/ggml-metal-ops.cpp b/ggml/src/ggml-metal/ggml-metal-ops.cpp
+index 639336c3b..0b517a9e8 100644
+--- a/ggml/src/ggml-metal/ggml-metal-ops.cpp
++++ b/ggml/src/ggml-metal/ggml-metal-ops.cpp
+@@ -894,6 +894,16 @@ int ggml_metal_op_unary(ggml_metal_op_t ctx, int idx) {
+         }
+     }
+ 
++    // the attention output gate anchors at the sigmoid node
++    if (op->op == GGML_OP_UNARY && ggml_get_unary_op(op) == GGML_UNARY_OP_SIGMOID && ctx->use_fusion()) {
++        int n = 1;
++        const ggml_metal_fusion * fusion = ctx->can_fuse(idx, GGML_METAL_FUSION_FULL, &n);
++        if (fusion && ggml_metal_fusion_get_id(fusion) == GGML_METAL_FUSION_SIGMOID_MUL) {
++            ctx->count_fusions(fusion);
++            return ggml_metal_op_sigmoid_mul_fused(ctx, idx);
++        }
++    }
++
+     ggml_metal_library_t lib = ctx->lib;
+     ggml_metal_encoder_t enc = ctx->enc;
+ 
+@@ -5809,6 +5819,45 @@ int ggml_metal_op_add_scale_fused(ggml_metal_op_t ctx, int idx) {
+     return 2;
+ }
+ 
++int ggml_metal_op_sigmoid_mul_fused(ggml_metal_op_t ctx, int idx) {
++    ggml_metal_library_t lib = ctx->lib;
++    ggml_metal_encoder_t enc = ctx->enc;
++
++    const ggml_tensor * sig = ctx->node(idx);
++    ggml_tensor *       mul = ctx->node(idx + 1);
++
++    // x is the mul operand that is not the sigmoid output; g is the sigmoid input
++    const ggml_tensor * x = mul->src[0] == sig ? mul->src[1] : mul->src[0];
++    const ggml_tensor * g = sig->src[0];
++
++    // the encode loop pre-checked the leading sigmoid only, check the mul too
++    if (!ggml_metal_op_concurrency_check(ctx, ctx->node(idx + 1))) {
++        ggml_metal_op_concurrency_reset(ctx);
++    }
++
++    ggml_metal_kargs_sigmoid_mul args = {
++        /*.ne00  =*/ (int32_t) mul->ne[0],
++        /*.ne01  =*/ (int32_t) mul->ne[1],
++        /*.nb01  =*/ x->nb[1],
++        /*.dst01 =*/ mul->nb[1],
++    };
++
++    auto pipeline = ggml_metal_library_get_pipeline_sigmoid_mul(lib);
++
++    ggml_metal_encoder_set_pipeline(enc, pipeline);
++    ggml_metal_encoder_set_bytes   (enc, &args, sizeof(args), 0);
++    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(x),   1);
++    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(g),   2);
++    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(mul), 3);
++
++    const int total = (int) ggml_nelements(mul);
++    const int nth = 256;
++    const int ntg = (total + nth - 1) / nth;
++    ggml_metal_encoder_dispatch_threadgroups(enc, ntg, 1, 1, nth, 1, 1);
++
++    return 2;
++}
++
+ int ggml_metal_op_conv_transpose_2d(ggml_metal_op_t ctx, int idx) {
+     ggml_tensor * op = ctx->node(idx);
+ 
+diff --git a/ggml/src/ggml-metal/ggml-metal-ops.h b/ggml/src/ggml-metal/ggml-metal-ops.h
+index 007c1e196..09b542739 100644
+--- a/ggml/src/ggml-metal/ggml-metal-ops.h
++++ b/ggml/src/ggml-metal/ggml-metal-ops.h
+@@ -104,6 +104,7 @@ int ggml_metal_op_snake_fused       (ggml_metal_op_t ctx, int idx);
+ int ggml_metal_op_mul_sqr_fused     (ggml_metal_op_t ctx, int idx);
+ int ggml_metal_op_l2clip_fused      (ggml_metal_op_t ctx, int idx);
+ int ggml_metal_op_add_scale_fused    (ggml_metal_op_t ctx, int idx);
++int ggml_metal_op_sigmoid_mul_fused  (ggml_metal_op_t ctx, int idx);
+ int ggml_metal_op_upscale           (ggml_metal_op_t ctx, int idx);
+ int ggml_metal_op_pad               (ggml_metal_op_t ctx, int idx);
+ int ggml_metal_op_pad_reflect_1d    (ggml_metal_op_t ctx, int idx);
+diff --git a/ggml/src/ggml-metal/kernels/misc.metal b/ggml/src/ggml-metal/kernels/misc.metal
+index 754532048..9cc290da4 100644
+--- a/ggml/src/ggml-metal/kernels/misc.metal
++++ b/ggml/src/ggml-metal/kernels/misc.metal
+@@ -573,6 +573,32 @@ kernel void kernel_mul_sqr_f32(
+     z[i0] = v * v;
+ }
+ 
++// attention output gate (inkling2): out = x * sigmoid(g), the exact UNARY + MUL
++// chain in one pass; the sigmoid expression mirrors the unary kernel
++kernel void kernel_sigmoid_mul_f32(
++        constant ggml_metal_kargs_sigmoid_mul & args,
++        device const char * src_x,
++        device const char * src_g,
++        device       char * dst,
++        uint tgpig [[threadgroup_position_in_grid]],
++        uint tpitg [[thread_position_in_threadgroup]],
++        uint ntg   [[threads_per_threadgroup]]) {
++
++    const int idx = tgpig * ntg + tpitg;
++    if (idx >= args.ne00 * args.ne01) {
++        return;
++    }
++
++    const int i0 = idx % args.ne00;
++    const int i1 = idx / args.ne00;
++
++    device const float * x = (device const float *) (src_x + i1*args.nb01);
++    device const float * g = (device const float *) (src_g + i1*args.nb01);
++    device       float * d = (device       float *) (dst   + i1*args.dst01);
++
++    d[i0] = x[i0] * (1 / (1 + exp(-g[i0])));
++}
++
+ // conv residue (inkling2 convolve()): out = (a + b) * scale + bias, the exact
+ // ADD + SCALE chain in one pass; the op order matches the unfused chain
+ kernel void kernel_add_scale_f32(
+diff --git a/tests/test-backend-ops.cpp b/tests/test-backend-ops.cpp
+index 50f5b2af1..a7cec32f8 100644
+--- a/tests/test-backend-ops.cpp
++++ b/tests/test-backend-ops.cpp
+@@ -5197,6 +5197,42 @@ struct test_snake_fuse : public test_case {
+ // leading MUL+SQR and the whole SQRT..MUL epilogue into single kernels.
+ // conv residue (inkling2 convolve()): out = (a + b) * s. The Metal backend
+ // fuses the exact ADD + SCALE chain into one kernel.
++// attention output gate (inkling2): out = x * sigmoid(g). The Metal backend fuses
++// the exact UNARY(sigmoid) + MUL chain into one kernel.
++struct test_gate_mul_fuse : public test_case {
++    const std::array<int64_t, 3> ne;   // [width, rows, D3]
++
++    std::string op_desc(ggml_tensor * t) override {
++        GGML_UNUSED(t);
++        return "GATE_MUL_FUSE";
++    }
++
++    bool run_whole_graph() override { return true; }
++
++    std::string vars() override {
++        return VARS_TO_STR1(ne);
++    }
++
++    test_gate_mul_fuse(std::array<int64_t, 3> ne = {2304, 1, 1})
++        : ne(ne) {}
++
++    ggml_tensor * build_graph(ggml_context * ctx) override {
++        ggml_tensor * x = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, ne[0], ne[1], ne[2]);
++        ggml_tensor * g = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, ne[0], ne[1], ne[2]);
++        ggml_set_name(x, "x");
++        ggml_set_name(g, "g");
++
++        // the exact gate that llama_model_inkling2 emits after attention
++        ggml_tensor * out = ggml_mul(ctx, x, ggml_sigmoid(ctx, g));
++        ggml_set_name(out, "out");
++
++        return out;
++    }
++};
++
++// attention output gate (inkling2): out = x * sigmoid(g). The Metal backend
++// fuses the exact UNARY + MUL chain into one kernel.
++
+ struct test_add_scale_fuse : public test_case {
+     const std::array<int64_t, 3> ne;   // [width, rows, D3]
+ 
+@@ -12521,7 +12557,10 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+     test_cases.emplace_back(new test_add_scale_fuse({2304, 7, 1}));   // multi-row
+     test_cases.emplace_back(new test_add_scale_fuse({128, 16, 1}));   // K/V conv width
+     test_cases.emplace_back(new test_add_scale_fuse({2304, 1, 2}));   // ne[2] > 1: must not fuse
+-
++    // attention output gate (inkling2): one per layer visit
++    test_cases.emplace_back(new test_gate_mul_fuse({2304, 1, 1}));   // c1 gate
++    test_cases.emplace_back(new test_gate_mul_fuse({2304, 7, 1}));   // multi-row
++    test_cases.emplace_back(new test_gate_mul_fuse({2304, 1, 2}));   // ne[2] > 1: must not fuse
+     test_cases.emplace_back(new test_dsv4_hc_comb(1, 1));
+     test_cases.emplace_back(new test_dsv4_hc_comb(17, 4));
+     test_cases.emplace_back(new test_dsv4_hc_comb(257, 8));
+-- 
+2.56.0
+

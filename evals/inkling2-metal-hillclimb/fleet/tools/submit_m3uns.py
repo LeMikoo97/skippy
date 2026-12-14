@@ -61,6 +61,11 @@ EXPECT = {
     # new-kept-d0 (Part A 'Round 34, climb round c6' and its addendum, registered 2026-12-13T23:18Z, before the spec)
     6: {'INKLING2_NEW_ENV': 'kept:;c6:GGML_METAL_C6_DISPATCH=1', 'INKLING2_AB_D0': '1', 'INKLING2_AB_ENV_ONLY': '0',
           'INKLING2_SWEEP': '0', 'INKLING2_DEPTH_SWEEP': '', 'INKLING2_SWEEP_EXTRA': '', 'INKLING2_SWEEP_EXTRA_DEPTH': '0'},
+    # round 7 = the tail of the model's residual query mix() in ONE dispatch behind GGML_METAL_C7_MIX (one new patch on top of the kept set
+    # + the c6 patch; kept = the kept state, the c6 switch set; c7 = the c6 switch and the c7 switch set)
+    7: {'INKLING2_NEW_ENV': 'kept:GGML_METAL_C6_DISPATCH=1;c7:GGML_METAL_C6_DISPATCH=1 GGML_METAL_C7_MIX=1', 'INKLING2_AB_D0': '1',
+          'INKLING2_AB_ENV_ONLY': '0', 'INKLING2_SWEEP': '0', 'INKLING2_DEPTH_SWEEP': '', 'INKLING2_SWEEP_EXTRA': '',
+          'INKLING2_SWEEP_EXTRA_DEPTH': '0'},
 }
 
 

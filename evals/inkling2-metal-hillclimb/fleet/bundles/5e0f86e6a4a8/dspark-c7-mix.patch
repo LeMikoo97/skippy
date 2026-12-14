@@ -1,0 +1,596 @@
+diff --git a/ggml/src/ggml-metal/ggml-metal-context.m b/ggml/src/ggml-metal/ggml-metal-context.m
+index 9ba82b7..6f09aad 100644
+--- a/ggml/src/ggml-metal/ggml-metal-context.m
++++ b/ggml/src/ggml-metal/ggml-metal-context.m
+@@ -740,6 +740,7 @@ enum ggml_status ggml_metal_graph_compute(ggml_metal_t ctx, struct ggml_cgraph *
+ 
+         ctx->timing_compute_index++;
+         skippy_metal_dispatch_proof(ctx->timing_compute_index, gf->n_nodes);  // skippy c6: reads the counters of the computes before this one
++        skippy_metal_c7_mix_proof(ctx->timing_compute_index, gf->n_nodes);    // skippy c7: the mix() proof line, the same trigger
+         ggml_metal_timing_graph_ops(gf);
+ 
+         const bool use_capture = ctx->capture_compute == 0;
+diff --git a/ggml/src/ggml-metal/ggml-metal-device.cpp b/ggml/src/ggml-metal/ggml-metal-device.cpp
+index ab1387f..9a7e424 100644
+--- a/ggml/src/ggml-metal/ggml-metal-device.cpp
++++ b/ggml/src/ggml-metal/ggml-metal-device.cpp
+@@ -491,6 +491,28 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_soft_max(ggml_me
+     return res;
+ }
+ 
++// Skippy round 34 c7: the tail of the inkling2 mix() (scores, softmax, weighted sum) in one kernel
++ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_res_query_mix(ggml_metal_library_t lib, const ggml_tensor * op) {
++    assert(op->op == GGML_OP_MUL_MAT);
++
++    char base[256];
++    char name[256];
++
++    snprintf(base, 256, "kernel_res_query_mix_f32");
++    snprintf(name, 256, "%s", base);
++
++    ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
++    if (!res.pipeline) {
++        res = ggml_metal_library_compile_pipeline(lib, base, name, nullptr);
++    }
++
++    // the scores, then the probabilities of every (query, state) pair
++    // the encoder's threadgroup memory length is a multiple of 16 bytes (the scores are fewer)
++    res.smem = GGML_PAD((size_t) (op->src[0]->ne[1]*op->src[1]->ne[0])*sizeof(float), 16);
++
++    return res;
++}
++
+ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_lightning_indexer(
+         ggml_metal_library_t lib,
+         const ggml_tensor * op) {
+diff --git a/ggml/src/ggml-metal/ggml-metal-device.h b/ggml/src/ggml-metal/ggml-metal-device.h
+index 2764ee2..2028298 100644
+--- a/ggml/src/ggml-metal/ggml-metal-device.h
++++ b/ggml/src/ggml-metal/ggml-metal-device.h
+@@ -127,6 +127,7 @@ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_cumsum_bl
+ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_cumsum_add        (ggml_metal_library_t lib, const struct ggml_tensor * op);
+ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_tri               (ggml_metal_library_t lib, const struct ggml_tensor * op);
+ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_soft_max          (ggml_metal_library_t lib, const struct ggml_tensor * op);
++struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_res_query_mix     (ggml_metal_library_t lib, const struct ggml_tensor * op); // Skippy c7
+ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_lightning_indexer (ggml_metal_library_t lib, const struct ggml_tensor * op);
+ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_top_k_mask        (ggml_metal_library_t lib, const struct ggml_tensor * op, bool fill, bool has_score, bool has_blocks, bool has_extra, bool vec);
+ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_dsv4_hc           (ggml_metal_library_t lib, const struct ggml_tensor * op);
+diff --git a/ggml/src/ggml-metal/ggml-metal-fusion.cpp b/ggml/src/ggml-metal/ggml-metal-fusion.cpp
+index cbbcd0f..6872a3a 100644
+--- a/ggml/src/ggml-metal/ggml-metal-fusion.cpp
++++ b/ggml/src/ggml-metal/ggml-metal-fusion.cpp
+@@ -29,6 +29,21 @@ bool ggml_metal_c6_dispatch_enabled(void) {
+ 
+ // ------------------------------------------------------------------------------------------
+ 
++// ---- Skippy round 34 c7: the mix() switch ------------------------------------------------
++
++// read once per process: the residual-query pattern, its fused encoder and the dispatch proof line
++// run only when the variable is set to a non-zero value, so a process without it dispatches exactly
++// as the build with the c6 patch only
++bool ggml_metal_c7_mix_enabled(void) {
++    static const int on = []() {
++        const char * env = getenv("GGML_METAL_C7_MIX");
++        return env ? atoi(env) : 0;
++    }();
++    return on != 0;
++}
++
++// ------------------------------------------------------------------------------------------
++
+ // derive the non-empty op sequence from the raw `ops_all` sequence
+ static std::vector<ggml_op> ggml_metal_fusion_filter_ops(const std::vector<ggml_op> & ops_all) {
+     std::vector<ggml_op> ops;
+@@ -2594,6 +2609,119 @@ static bool ggml_metal_fusion_check_l2_scale(
+     return true;
+ }
+ 
++// Skippy round 34 c7 (dormant unless GGML_METAL_C7_MIX is set): the tail of the inkling2 mix(). the
++// builder computes scores = mul_mat(states, queries), p = soft_max_ext(scores, no mask, scale, no
++// max_bias) and mul_mat(p, cont(transpose(states))): the states are the rms-normalised outputs of the
++// earlier blocks and of cur, [n_embd, n_states, 1, 1] f32, the queries [n_embd, n_queries, 1, 1] f32
++// (both contiguous), and the weighted sum is [n_queries, n_embd, 1, 1] with the strides of a
++// contiguous mul_mat. the transpose between the softmax and its copy is a view of the same states and
++// rides along with the group (a view node is not part of the matched op sequence). the pattern is not
++// an element-wise chain (the shapes change), so the check is the sole validator: it repeats the
++// output-flag and elidable-use conditions of ggml_can_fuse_subgraph_ext for the three nodes that are
++// never materialised
++static bool ggml_metal_fusion_check_res_query_mix(
++        const ggml_metal_fusion       * fusion,
++        const ggml_tensor * const     * nodes,
++        const ggml_cgraph             * gf,
++        const int                     * node_idxs,
++              int                       idx,
++              ggml_metal_fusion_mode    mode) {
++    GGML_UNUSED(fusion);
++    GGML_UNUSED(node_idxs);
++    GGML_UNUSED(idx);
++
++    if (!ggml_metal_c7_mix_enabled()) {
++        return false;
++    }
++
++    const ggml_tensor * scores  = nodes[0];
++    const ggml_tensor * softmax = nodes[1];
++    const ggml_tensor * cont    = nodes[2];
++    const ggml_tensor * out     = nodes[3];
++
++    if (scores->op != GGML_OP_MUL_MAT || softmax->op != GGML_OP_SOFT_MAX ||
++            cont->op != GGML_OP_CONT || out->op != GGML_OP_MUL_MAT) {
++        return false;
++    }
++    // the scores, the probabilities and the copy are never written: nothing may ask for them
++    if ((scores->flags & GGML_TENSOR_FLAG_OUTPUT) || (softmax->flags & GGML_TENSOR_FLAG_OUTPUT) ||
++            (cont->flags & GGML_TENSOR_FLAG_OUTPUT)) {
++        return false;
++    }
++
++    const ggml_tensor * states    = scores->src[0];
++    const ggml_tensor * query     = scores->src[1];
++    const ggml_tensor * transpose = cont->src[0];
++
++    if (!states || !query || !transpose || !transpose->src[0] || !out->src[0] || !out->src[1]) {
++        return false;
++    }
++
++    // the chain: the softmax reads the scores (no mask, no sinks, no bias), the copy copies the
++    // transposed states, the weighted sum reads the probabilities and that copy, and neither matmul
++    // carries a source scale
++    if (softmax->src[0] != scores || softmax->src[1] || softmax->src[2] ||
++            transpose->op != GGML_OP_TRANSPOSE || transpose->src[0] != states ||
++            out->src[0] != softmax || out->src[1] != cont ||
++            out->src[2] || out->src[3] || scores->src[2] || scores->src[3]) {
++        return false;
++    }
++    if (ggml_get_op_params_f32(softmax, 1) != 0.0f) {
++        return false;
++    }
++
++    // nothing outside the group may read the three nodes that are not materialised, and the
++    // transposed view may feed the copy only (the graph's use counts answer in O(1); this check runs
++    // for every candidate in every compute, so it must not walk the graph)
++    if (ggml_metal_fusion_use_count(gf, scores) != 1 || ggml_metal_fusion_use_count(gf, softmax) != 1 ||
++            ggml_metal_fusion_use_count(gf, cont) != 1 || ggml_metal_fusion_use_count(gf, transpose) != 1) {
++        return false;
++    }
++
++    // the states and the queries: f32, contiguous, one token, the same 32-aligned rows of at least
++    // 32 elements, two to eight states and one to eight queries (one simdgroup per pair)
++    if (states->type != GGML_TYPE_F32 || query->type != GGML_TYPE_F32 ||
++            states->nb[0] != sizeof(float) || states->nb[1] != (uint64_t) states->ne[0]*sizeof(float) ||
++            query->nb[0] != sizeof(float) || query->nb[1] != (uint64_t) query->ne[0]*sizeof(float) ||
++            states->ne[2] != 1 || states->ne[3] != 1 || query->ne[2] != 1 || query->ne[3] != 1 ||
++            query->ne[0] != states->ne[0] ||
++            states->ne[0] < 32 || states->ne[0] % 32 != 0 ||
++            states->ne[1] < 2 || states->ne[1] > 8 ||
++            query->ne[1] < 1 || query->ne[1] > 8) {
++        return false;
++    }
++
++    const int64_t ne00 = states->ne[0];   // n_embd
++    const int64_t ne01 = states->ne[1];   // states
++    const int64_t ne11 = query->ne[1];    // queries
++
++    // the shapes ggml gives the nodes: the scores and the probabilities [ne01, ne11], the copy
++    // [ne01, ne00] contiguous, the weighted sum [ne11, ne00] with the strides of a contiguous mul_mat
++    if (scores->type != GGML_TYPE_F32 || softmax->type != GGML_TYPE_F32 || cont->type != GGML_TYPE_F32 ||
++            out->type != GGML_TYPE_F32 ||
++            scores->ne[0] != ne01 || scores->ne[1] != ne11 || scores->ne[2] != 1 || scores->ne[3] != 1 ||
++            !ggml_are_same_shape(softmax, scores) ||
++            cont->ne[0] != ne01 || cont->ne[1] != ne00 || cont->ne[2] != 1 || cont->ne[3] != 1 ||
++            cont->nb[0] != sizeof(float) || cont->nb[1] != (uint64_t) ne01*sizeof(float) ||
++            out->ne[0] != ne11 || out->ne[1] != ne00 || out->ne[2] != 1 || out->ne[3] != 1 ||
++            out->nb[0] != sizeof(float) || out->nb[1] != (uint64_t) ne11*sizeof(float)) {
++        return false;
++    }
++
++    if (mode == GGML_METAL_FUSION_FULL) {
++        if (!states->data || !query->data || !out->data) {
++            return false;
++        }
++        // one dispatch reads the states and the queries and writes the weighted sum: nothing read
++        // may live in the output
++        if (ggml_metal_fusion_overlap(out, states) || ggml_metal_fusion_overlap(out, query)) {
++            return false;
++        }
++    }
++
++    return true;
++}
++
+ // the model builds the chain as concat, the three views of the store (window, slot order, cells),
+ // the store and the conv; the views are packed along
+ static const std::vector<ggml_op> ops_conv_store = {
+@@ -2605,6 +2733,11 @@ static const std::vector<ggml_op> ops_conv_store_plain = {
+ };
+ static const std::vector<ggml_op> ops_l2_scale     = { GGML_OP_L2_NORM, GGML_OP_SCALE };
+ static const std::vector<ggml_op> ops_mul_l2_scale = { GGML_OP_MUL, GGML_OP_L2_NORM, GGML_OP_SCALE };
++// Skippy round 34 c7: the mix() tail. the TRANSPOSE is a view node of the raw sequence: the matched
++// sequence holds the four non-empty ops (the scores matmul, the softmax, the copy, the weighted sum)
++static const std::vector<ggml_op> ops_res_query_mix = {
++    GGML_OP_MUL_MAT, GGML_OP_SOFT_MAX, GGML_OP_TRANSPOSE, GGML_OP_CONT, GGML_OP_MUL_MAT
++};
+ static const std::vector<ggml_op> ops_rel_bias_mask = { GGML_OP_SUB, GGML_OP_CONT, GGML_OP_GET_ROWS, GGML_OP_CONT, GGML_OP_ADD, GGML_OP_CPY };// the tail of the same chain for the layer executions whose sub output aliases the bias matmul
+ // output (then the six-op pattern is rejected by its overlap check): the dense permute, the
+ // mask add and the f16 cast, the gathered rows being read through the permute strides
+@@ -2806,6 +2939,10 @@ static const std::vector<ggml_metal_fusion> ggml_metal_fusions = {
+     { GGML_METAL_FUSION_CONV_STORE_PLAIN, ops_conv_store_plain, {}, true, ggml_metal_fusion_check_conv_store_plain },
+     { GGML_METAL_FUSION_L2_SCALE,         ops_l2_scale,         {}, false, ggml_metal_fusion_check_l2_scale },
+     { GGML_METAL_FUSION_MUL_L2_SCALE,     ops_mul_l2_scale,     {}, false, ggml_metal_fusion_check_l2_scale },
++
++    // Skippy round 34 c7: appended after the c6 entries for the same reason; dormant unless
++    // GGML_METAL_C7_MIX is set (the check answers false first)
++    { GGML_METAL_FUSION_RES_QUERY_MIX, ops_res_query_mix, {}, true, ggml_metal_fusion_check_res_query_mix },
+ };
+ 
+ // ---- alloc deps -----------------------------------------------------------
+diff --git a/ggml/src/ggml-metal/ggml-metal-fusion.h b/ggml/src/ggml-metal/ggml-metal-fusion.h
+index 337ac5f..e99ae1c 100644
+--- a/ggml/src/ggml-metal/ggml-metal-fusion.h
++++ b/ggml/src/ggml-metal/ggml-metal-fusion.h
+@@ -64,6 +64,9 @@ typedef enum ggml_metal_fusion_id {
+     GGML_METAL_FUSION_CONV_STORE_PLAIN, // CONCAT + VIEW + VIEW + CPY + SSM_CONV (the same conv with the plain state store of the single-token path)
+     GGML_METAL_FUSION_L2_SCALE,         // L2_NORM + SCALE (the inkling2 clip of k)
+     GGML_METAL_FUSION_MUL_L2_SCALE,     // MUL + L2_NORM + SCALE (the inkling2 clip of q and r, with the per-channel weight)
++    // Skippy round 34 c7: dormant unless the process sets GGML_METAL_C7_MIX (the switch is read
++    // once, by ggml_metal_c7_mix_enabled); without it the encoder dispatches as before
++    GGML_METAL_FUSION_RES_QUERY_MIX,    // MUL_MAT + SOFT_MAX + (TRANSPOSE) + CONT + MUL_MAT (the inkling2 mix() tail: the scores, the softmax over the states and the weighted sum, the states read directly)
+ } ggml_metal_fusion_id;
+ 
+ struct ggml_metal_fusion; // defined in ggml-metal-fusion.cpp
+@@ -74,6 +77,10 @@ typedef struct ggml_metal_fusion ggml_metal_fusion;
+ // patterns above, their kernels and the dispatch proof line stay dormant otherwise
+ bool ggml_metal_c6_dispatch_enabled(void);
+ 
++// Skippy round 34 c7: true when the process set GGML_METAL_C7_MIX to a non-zero value. the pattern
++// above, its kernel and the dispatch proof line stay dormant otherwise
++bool ggml_metal_c7_mix_enabled(void);
++
+ // access the fusion identifier without exposing the full pattern definition
+ ggml_metal_fusion_id ggml_metal_fusion_get_id(const struct ggml_metal_fusion * fusion);
+ 
+diff --git a/ggml/src/ggml-metal/ggml-metal-impl.h b/ggml/src/ggml-metal/ggml-metal-impl.h
+index fa4e2b1..ce7941d 100644
+--- a/ggml/src/ggml-metal/ggml-metal-impl.h
++++ b/ggml/src/ggml-metal/ggml-metal-impl.h
+@@ -1164,6 +1164,16 @@ typedef struct {
+     int32_t  n_head_log2;
+ } ggml_metal_kargs_soft_max;
+ 
++// Skippy round 34 c7: the tail of the inkling2 mix() in one dispatch: the scores of the states and
++// the queries, the softmax over the states and the weighted sum over the states
++typedef struct {
++    int32_t  ne00;   // rows of the states and of the queries (n_embd)
++    int32_t  ne01;   // states: the softmax rows
++    int32_t  ne11;   // queries: the rows of the weighted sum
++    uint64_t nb1;    // weighted sum: stride along the rows of the states (bytes)
++    float    scale;  // the scale of the softmax node (its bias is zero)
++} ggml_metal_kargs_res_query_mix;
++
+ typedef struct {
+     int64_t  ne00;
+     int64_t  ne01;
+diff --git a/ggml/src/ggml-metal/ggml-metal-ops.cpp b/ggml/src/ggml-metal/ggml-metal-ops.cpp
+index 8c885a2..275a881 100644
+--- a/ggml/src/ggml-metal/ggml-metal-ops.cpp
++++ b/ggml/src/ggml-metal/ggml-metal-ops.cpp
+@@ -460,8 +460,23 @@ static int ggml_metal_op_encode_impl(ggml_metal_op_t ctx, int idx) {
+             } break;
+         case GGML_OP_MUL_MAT:
+             {
+-                n_fuse = ggml_metal_op_mul_mat(ctx, idx);
+-                ggml_metal_op_mul_mat_scale(ctx, idx);
++                n_fuse = 1;
++                // Skippy c7: the fusion table is consulted here only while the c7 switch is set - without it this
++                // case is exactly what it was (one table scan less per matmul, and nothing else can change)
++                if (ctx->use_fusion() && ggml_metal_c7_mix_enabled()) {
++                    int n = 1;
++                    const ggml_metal_fusion * fusion = ctx->can_fuse(idx, GGML_METAL_FUSION_FULL, &n);
++                    if (fusion && ggml_metal_fusion_get_id(fusion) == GGML_METAL_FUSION_RES_QUERY_MIX) {
++                        // the tail of the inkling2 mix(), the scores matmul, the softmax, the copy
++                        // and the weighted sum in one dispatch
++                        ctx->count_fusions(fusion);
++                        n_fuse = ggml_metal_op_res_query_mix_fused(ctx, idx, n);
++                    }
++                }
++                if (n_fuse == 1) {
++                    n_fuse = ggml_metal_op_mul_mat(ctx, idx);
++                    ggml_metal_op_mul_mat_scale(ctx, idx);
++                }
+             } break;
+         case GGML_OP_MUL_MAT_ID:
+             {
+@@ -699,11 +714,15 @@ static void skippy_metal_unfused_count(const ggml_tensor * node) {
+ //// counted only while GGML_METAL_C6_DISPATCH is set. dispatches = kernel dispatches encoded (a fused
+ // group is one); elided = the nodes the fused groups absorbed; c6_* the same for the three c6 patterns
+ // only; chunks = command buffers committed by the chunked encoder (the normal path)
++// Skippy c7: the same counters are kept while GGML_METAL_C7_MIX is set (either switch), and c7_* count
++// the mix() instances fused and the dispatched nodes they removed
+ struct skippy_metal_dispatch_counts {
+     std::atomic<uint64_t> dispatches;
+     std::atomic<uint64_t> elided;
+     std::atomic<uint64_t> c6_groups;
+     std::atomic<uint64_t> c6_elided;
++    std::atomic<uint64_t> c7_groups;
++    std::atomic<uint64_t> c7_elided;
+     std::atomic<uint64_t> chunks;
+ };
+ static skippy_metal_dispatch_counts g_skippy_dispatch = {};
+@@ -714,7 +733,7 @@ static void skippy_metal_c6_count_group(int elided) {
+ }
+ 
+ static void skippy_metal_dispatch_count(int res) {
+-    if (!ggml_metal_c6_dispatch_enabled() || res <= 0) {
++    if (!(ggml_metal_c6_dispatch_enabled() || ggml_metal_c7_mix_enabled()) || res <= 0) {
+         return;
+     }
+     g_skippy_dispatch.dispatches.fetch_add(1, std::memory_order_relaxed);
+@@ -724,7 +743,7 @@ static void skippy_metal_dispatch_count(int res) {
+ }
+ 
+ void skippy_metal_dispatch_chunk(void) {
+-    if (ggml_metal_c6_dispatch_enabled()) {
++    if (ggml_metal_c6_dispatch_enabled() || ggml_metal_c7_mix_enabled()) {
+         g_skippy_dispatch.chunks.fetch_add(1, std::memory_order_relaxed);
+     }
+ }
+@@ -769,6 +788,54 @@ void skippy_metal_dispatch_proof(uint32_t compute, int n_nodes) {
+ }
+ // -------------------------------------------------------------------------------------------------------
+ 
++// ---- skippy c7 instrumentation: the mix() counters and the once-per-process proof ----
++//// counted only while GGML_METAL_C7_MIX is set. c7_groups = the mix() instances fused (one dispatch
++// each); c7_elided = the dispatched nodes they removed: the softmax, the copy and the weighted sum
++// (the scores matmul is the group's head and stays the dispatched op)
++static void skippy_metal_c7_count_group(int elided) {
++    g_skippy_dispatch.c7_groups.fetch_add(1, std::memory_order_relaxed);
++    g_skippy_dispatch.c7_elided.fetch_add(elided, std::memory_order_relaxed);
++}
++
++// called right after skippy_metal_dispatch_proof, once per compute (the calling thread; the previous
++// compute is fully encoded). prints one line per process, on the same trigger as the C6PROOF line: at
++// the first compute that follows fifteen computes of the same node count (a steady decode step), with
++// the cumulative totals and those of the step just encoded. step_rq_elided is three times
++// step_rq_groups by construction (the fused encoder counts 3 per instance)
++void skippy_metal_c7_mix_proof(uint32_t compute, int n_nodes) {
++    if (!ggml_metal_c7_mix_enabled()) {
++        return;
++    }
++
++    static bool done = false;
++    static int prev_n = -1;
++    static int streak = 0;
++    static uint64_t p_d = 0, p_e = 0, p_g = 0, p_ge = 0, p_c = 0;
++
++    const uint64_t d  = g_skippy_dispatch.dispatches.load();
++    const uint64_t e  = g_skippy_dispatch.elided.load();
++    const uint64_t g  = g_skippy_dispatch.c7_groups.load();
++    const uint64_t ge = g_skippy_dispatch.c7_elided.load();
++    const uint64_t c  = g_skippy_dispatch.chunks.load();
++
++    streak = (n_nodes == prev_n && n_nodes > 0) ? streak + 1 : 0;
++    prev_n = n_nodes;
++
++    if (!done && streak >= 15) {
++        done = true;
++        fprintf(stderr, "C7PROOF compute=%u nodes=%d streak=%d rq_groups=%llu rq_elided=%llu chunks=%llu"
++                        " | step_nodes=%d step_dispatches=%llu step_elided=%llu step_rq_groups=%llu step_rq_elided=%llu step_chunks=%llu\n",
++                compute, n_nodes, streak,
++                (unsigned long long) g, (unsigned long long) ge, (unsigned long long) c, n_nodes,
++                (unsigned long long) (d - p_d), (unsigned long long) (e - p_e), (unsigned long long) (g - p_g),
++                (unsigned long long) (ge - p_ge), (unsigned long long) (c - p_c));
++        fflush(stderr);
++    }
++
++    p_d = d; p_e = e; p_g = g; p_ge = ge; p_c = c;
++}
++// -------------------------------------------------------------------------------------------------------
++
+ int ggml_metal_op_encode(ggml_metal_op_t ctx, int idx) {
+     if (ctx->use_capture) {
+         ggml_metal_encoder_debug_group_push(ctx->enc, ggml_op_desc(ctx->node(idx)));
+@@ -6616,6 +6683,70 @@ int ggml_metal_op_l2_scale_fused(ggml_metal_op_t ctx, int idx, int n_fuse) {
+     return n_fuse;
+ }
+ 
++// Skippy round 34 c7 (GGML_METAL_C7_MIX): the tail of the inkling2 mix() in one dispatch: the scores
++// matmul (nodes[0]), the softmax (nodes[1]), the contiguous copy of the transposed states (nodes[2])
++// and the weighted-sum matmul (nodes[3]); the transposed view rides along. the kernel reads the states
++// and the queries directly and writes the weighted sum with the strides of its own tensor; the scores,
++// the probabilities and the copy are never materialised
++int ggml_metal_op_res_query_mix_fused(ggml_metal_op_t ctx, int idx, int n_fuse) {
++    GGML_ASSERT(n_fuse == 4);
++    ggml_metal_library_t lib = ctx->lib;
++    ggml_metal_encoder_t enc = ctx->enc;
++
++    const ggml_tensor * scores  = ctx->node(idx);
++    const ggml_tensor * softmax = ctx->node(idx + 1);
++    const ggml_tensor * out     = ctx->node(idx + 3);
++
++    // the encode loop pre-checked the leading node only, check the rest of the chain
++    for (int i = 1; i < n_fuse; ++i) {
++        if (!ggml_metal_op_concurrency_check(ctx, ctx->node(idx + i))) {
++            ggml_metal_op_concurrency_reset(ctx);
++
++            break;
++        }
++    }
++
++    const ggml_tensor * states = scores->src[0];
++    const ggml_tensor * query  = scores->src[1];
++
++    ggml_metal_kargs_res_query_mix args = {
++        /*.ne00  =*/ (int32_t) states->ne[0],
++        /*.ne01  =*/ (int32_t) states->ne[1],
++        /*.ne11  =*/ (int32_t) query->ne[1],
++        /*.nb1   =*/ out->nb[1],
++        /*.scale =*/ ggml_get_op_params_f32(softmax, 0),
++    };
++
++    auto pipeline = ggml_metal_library_get_pipeline_res_query_mix(lib, out);
++
++    // one simdgroup per (query, state) pair, bounded by the device
++    int nth = 32*args.ne01*args.ne11;
++
++    nth = std::min(nth, ggml_metal_pipeline_max_theads_per_threadgroup(pipeline));
++
++    const size_t smem = pipeline.smem;
++
++    ggml_metal_buffer_id bid_states = ggml_metal_get_buffer_id(states);
++    ggml_metal_buffer_id bid_query  = ggml_metal_get_buffer_id(query);
++    ggml_metal_buffer_id bid_dst    = ggml_metal_get_buffer_id(out);
++
++    ggml_metal_encoder_set_pipeline(enc, pipeline);
++    ggml_metal_encoder_set_bytes   (enc, &args, sizeof(args), 0);
++    ggml_metal_encoder_set_buffer  (enc, bid_states, 1);
++    ggml_metal_encoder_set_buffer  (enc, bid_query,  2);
++    ggml_metal_encoder_set_buffer  (enc, bid_dst,   3);
++
++    ggml_metal_encoder_set_threadgroup_memory_size(enc, smem, 0);
++
++    // one threadgroup per instance
++    ggml_metal_encoder_dispatch_threadgroups(enc, 1, 1, 1, nth, 1, 1);
++
++    // the softmax, the copy and the weighted sum ride on the scores dispatch
++    skippy_metal_c7_count_group(3);
++
++    return n_fuse;
++}
++
+ int ggml_metal_op_mix_tail_fused(ggml_metal_op_t ctx, int idx, int n_fuse) {
+     ggml_metal_library_t lib = ctx->lib;
+     ggml_metal_encoder_t enc = ctx->enc;
+diff --git a/ggml/src/ggml-metal/ggml-metal-ops.h b/ggml/src/ggml-metal/ggml-metal-ops.h
+index ecd2a9f..605f448 100644
+--- a/ggml/src/ggml-metal/ggml-metal-ops.h
++++ b/ggml/src/ggml-metal/ggml-metal-ops.h
+@@ -34,6 +34,10 @@ int ggml_metal_op_encode(ggml_metal_op_t ctx, int idx);
+ void skippy_metal_dispatch_chunk(void);
+ void skippy_metal_dispatch_proof(uint32_t compute, int n_nodes);
+ 
++// Skippy round 34 c7: the once-per-process C7PROOF line (GGML_METAL_C7_MIX), called from the same
++// place of ggml-metal-context.m, right after the C6PROOF line's function
++void skippy_metal_c7_mix_proof(uint32_t compute, int n_nodes);
++
+ //
+ // available ops:
+ //
+@@ -122,6 +126,7 @@ int ggml_metal_op_mix_tail_fused(ggml_metal_op_t ctx, int idx, int n_fuse);
+ int ggml_metal_op_conv_store_fused(ggml_metal_op_t ctx, int idx, int n_fuse);
+ int ggml_metal_op_conv_store_plain_fused(ggml_metal_op_t ctx, int idx); // Skippy c6
+ int ggml_metal_op_l2_scale_fused   (ggml_metal_op_t ctx, int idx, int n_fuse); // Skippy c6
++int ggml_metal_op_res_query_mix_fused(ggml_metal_op_t ctx, int idx, int n_fuse); // Skippy c7
+ int ggml_metal_op_sigmoid_mul_fused  (ggml_metal_op_t ctx, int idx);
+ int ggml_metal_op_sqr_sum_fused     (ggml_metal_op_t ctx, int idx);
+ int ggml_metal_op_upscale           (ggml_metal_op_t ctx, int idx);
+diff --git a/ggml/src/ggml-metal/kernels/softmax.metal b/ggml/src/ggml-metal/kernels/softmax.metal
+index f32fe29..ffc4e55 100644
+--- a/ggml/src/ggml-metal/kernels/softmax.metal
++++ b/ggml/src/ggml-metal/kernels/softmax.metal
+@@ -221,3 +221,106 @@ template [[host_name("kernel_soft_max_f16")]]   kernel kernel_soft_max_t   kerne
+ template [[host_name("kernel_soft_max_f32")]]   kernel kernel_soft_max_t   kernel_soft_max<float>;
+ template [[host_name("kernel_soft_max_f16_4")]] kernel kernel_soft_max_4_t kernel_soft_max_4<half4>;
+ template [[host_name("kernel_soft_max_f32_4")]] kernel kernel_soft_max_4_t kernel_soft_max_4<float4>;
++
++// Skippy round 34 c7 (GGML_METAL_C7_MIX): the tail of the inkling2 mix() in one threadgroup. the graph
++// computes scores[n][q] = sum_i00 states[i00][n]*query[i00][q] (a MUL_MAT), p[q][:] = softmax over n
++// of scores[q][:]*scale (a SOFT_MAX with neither mask nor sinks) and out[q][i00] =
++// sum_n p[q][n]*states[i00][n] (a MUL_MAT with the contiguous copy of the transposed states). here one
++// simdgroup reduces each (q, n) score over the rows (lane-strided, simd_sum, like the mul_mv kernels),
++// one lane per query turns the shared scores into the probabilities with the arithmetic of
++// kernel_soft_max (exp(s*scale - max), one division by the sum) and every thread writes the weighted
++// sum of its rows, the queries of one row consecutive. the output has the layout ggml_mul_mat gives
++// the weighted sum: [ne11 x ne00], the row stride args.nb1. the summation orders differ from the
++// unfused matmuls (lane-strided partial sums and a simdgroup reduction for the scores; the states in
++// their order for the weighted sum). ne01 and ne11 are at most 8 (the fusion check)
++kernel void kernel_res_query_mix_f32(
++        constant ggml_metal_kargs_res_query_mix & args,
++        device const char * src0,   // states  [ne00 x ne01], f32
++        device const char * src1,   // queries [ne00 x ne11], f32
++        device       char * dst,    // [ne11 x ne00], f32, row stride args.nb1
++        threadgroup float * shmem_f32 [[threadgroup(0)]],   // the ne01*ne11 scores, then the probabilities
++        uint3   tpitg[[thread_position_in_threadgroup]],
++        uint    sgitg[[simdgroup_index_in_threadgroup]],
++        uint    tiitg[[thread_index_in_simdgroup]],
++        uint3   ntg[[threads_per_threadgroup]]) {
++    const int ne00 = args.ne00;
++    const int ne01 = args.ne01;
++    const int ne11 = args.ne11;
++    const int nsg  = ntg.x/N_SIMDWIDTH;
++    const int nb1  = (int) (args.nb1/sizeof(float));   // in elements
++
++    device const float * src0_f = (device const float *) src0;
++    device const float * src1_f = (device const float *) src1;
++    device       float * dst_f  = (device       float *) dst;
++
++    // scores: the pair c = q*ne01 + n is reduced by the simdgroups c, c + nsg, ...
++    for (int c = sgitg; c < ne01*ne11; c += nsg) {
++        device const float * x = src0_f + (c % ne01)*ne00;
++        device const float * y = src1_f + (c / ne01)*ne00;
++
++        float sumf = 0.0f;
++
++        for (int i00 = tiitg; i00 < ne00; i00 += N_SIMDWIDTH) {
++            sumf += x[i00]*y[i00];
++        }
++
++        sumf = simd_sum(sumf);
++
++        if (tiitg == 0) {
++            shmem_f32[c] = sumf;
++        }
++    }
++
++    threadgroup_barrier(mem_flags::mem_threadgroup);
++
++    // softmax over the states of each query, in place: the arithmetic of kernel_soft_max
++    if (sgitg == 0 && tiitg < (uint) ne11) {
++        threadgroup float * p = shmem_f32 + tiitg*ne01;
++
++        float max_val = -INFINITY;
++        for (int i01 = 0; i01 < ne01; ++i01) {
++            max_val = MAX(max_val, p[i01]*args.scale);
++        }
++
++        float sum = 0.0f;
++        for (int i01 = 0; i01 < ne01; ++i01) {
++            const float val = exp(p[i01]*args.scale - max_val);
++            p[i01] = val;
++            sum += val;
++        }
++
++        const float inv_sum = 1.0f/sum;
++        for (int i01 = 0; i01 < ne01; ++i01) {
++            p[i01] *= inv_sum;
++        }
++    }
++
++    threadgroup_barrier(mem_flags::mem_threadgroup);
++
++    // weighted sum: out[q][i00] = sum_n p[q][n]*states[i00][n], one row of the states per iteration
++    for (int i00 = tpitg.x; i00 < ne00; i00 += ntg.x) {
++        float acc[8];
++
++        FOR_UNROLL (int i11 = 0; i11 < 8; i11++) {
++            acc[i11] = 0.0f;
++        }
++
++        for (int i01 = 0; i01 < ne01; ++i01) {
++            const float s = src0_f[i01*ne00 + i00];
++
++            FOR_UNROLL (int i11 = 0; i11 < 8; i11++) {
++                if (i11 < ne11) {
++                    acc[i11] += shmem_f32[i11*ne01 + i01]*s;
++                }
++            }
++        }
++
++        device float * d = dst_f + i00*nb1;
++
++        FOR_UNROLL (int i11 = 0; i11 < 8; i11++) {
++            if (i11 < ne11) {
++                d[i11] = acc[i11];
++            }
++        }
++    }
++}
