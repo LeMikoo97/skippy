@@ -93,6 +93,7 @@ impl Default for WorkloadInfoV1 {
 }
 
 pub type IterationRequest = bindings::skippy::skippy_iteration_request;
+pub type VerifyRequest = bindings::skippy::skippy_verify_request;
 pub type TokenScoreRequest = bindings::skippy::skippy_token_score_request;
 pub type SystemOneSlot = bindings::skippy::skippy_system_one_slot;
 pub type LayaInfoV1 = bindings::skippy::skippy_laya_info_v1;
@@ -414,6 +415,12 @@ pub type SkippySessionExportResidentFullStateFn = unsafe extern "C" fn(
     output: *mut c_void,
     output_capacity: usize,
     out_bytes: *mut usize,
+    out_error: *mut *mut Error,
+) -> Status;
+
+pub type SkippyVerifyBatchSampledFn = unsafe extern "C" fn(
+    requests: *const VerifyRequest,
+    request_count: usize,
     out_error: *mut *mut Error,
 ) -> Status;
 

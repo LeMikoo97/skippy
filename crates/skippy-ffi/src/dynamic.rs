@@ -22,10 +22,10 @@ use crate::{
     NgramCache, Opaque, ReceiptAnchor, ReceiptGlueRequest, ReceiptMemoryFn, ReceiptReplayStep,
     ReceiptStateFn, ReceiptUbatchFn, RuntimeConfig, SamplingConfig, Session,
     SkippyDecodeStepSampledMtpFn, SkippyModelAttachMtpDraftModelFn,
-    SkippySessionExportResidentFullStateFn, StagePlan, StagePlanDescV1, StagePlanProfileDescV1,
-    StagePlanStateDescV1, StagePlanStringRefV1, StagePlanValueDescV1, StagePlanValueKind,
-    StagePlanner, StagePlannerConfigV1, Status, SystemOneSlot, TensorInfo, TokenLogprobs,
-    TokenSignal, WorkloadInfoV1, runtime_abi_supported,
+    SkippySessionExportResidentFullStateFn, SkippyVerifyBatchSampledFn, StagePlan, StagePlanDescV1,
+    StagePlanProfileDescV1, StagePlanStateDescV1, StagePlanStringRefV1, StagePlanValueDescV1,
+    StagePlanValueKind, StagePlanner, StagePlannerConfigV1, Status, SystemOneSlot, TensorInfo,
+    TokenLogprobs, TokenSignal, VerifyRequest, WorkloadInfoV1, runtime_abi_supported,
 };
 
 static SYMBOLS: OnceLock<Symbols> = OnceLock::new();
@@ -686,6 +686,13 @@ pub fn skippy_session_export_resident_full_state_fn()
     })
 }
 
+pub fn skippy_verify_batch_sampled_fn() -> Option<SkippyVerifyBatchSampledFn> {
+    static CACHE: OnceLock<Option<SkippyVerifyBatchSampledFn>> = OnceLock::new();
+    *CACHE.get_or_init(|| {
+        symbols().lookup_optional::<SkippyVerifyBatchSampledFn>(b"skippy_verify_batch_sampled\0")
+    })
+}
+
 pub fn skippy_model_open_from_parts_with_events_fn() -> Option<SkippyModelOpenFromPartsWithEventsFn>
 {
     static CACHE: OnceLock<Option<SkippyModelOpenFromPartsWithEventsFn>> = OnceLock::new();
@@ -850,4 +857,16 @@ pub unsafe fn skippy_session_export_resident_full_state(
             out_error,
         )
     }
+}
+
+#[allow(clippy::missing_safety_doc)]
+pub unsafe fn skippy_verify_batch_sampled(
+    requests: *const VerifyRequest,
+    request_count: usize,
+    out_error: *mut *mut Error,
+) -> Status {
+    let Some(function) = skippy_verify_batch_sampled_fn() else {
+        return Status::Unsupported;
+    };
+    unsafe { function(requests, request_count, out_error) }
 }

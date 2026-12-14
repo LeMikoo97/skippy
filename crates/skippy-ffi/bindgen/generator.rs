@@ -242,16 +242,24 @@ impl BindingGenerator {
                          llama_model_rope_type|llama_set_causal_attn|\
                          llama_adapter_lora_init|llama_adapter_lora_free|\
                          llama_set_adapters_lora|\
+                         llama_set_embeddings_layer_inp_dev|llama_supports_embd_row|\
+                         llama_batch_ext_init|llama_batch_ext_free|llama_batch_ext_clear|\
+                         llama_batch_ext_add_embd_row|llama_batch_ext_set_pos|\
+                         llama_batch_ext_set_output_logits|llama_process|llama_synchronize|\
+                         llama_sampler_chain_default_params|llama_sampler_chain_init|\
+                         llama_sampler_chain_add|llama_sampler_init_greedy|llama_sampler_free|\
+                         llama_set_sampler|llama_get_sampled_token_ith|\
                          ggml_backend_dev_by_name)$",
                     )
                     .allowlist_type(
                         "^(llama_model_quantize_params|llama_model_kv_override|\
                          llama_model_kv_override_type|llama_model_tensor_override|\
                          llama_model_imatrix_data|llama_ftype|llama_log_callback|\
-                         llama_perf_context_data|llama_perf_context|llama_token|\
+                         llama_perf_context_data|llama_perf_context|llama_token|llama_pos|\
                          llama_logit_bias|llama_vocab|llama_model|llama_context|ggml_type|\
                          ggml_log_callback|ggml_backend_dev_t|ggml_backend_device|\
-                         llama_batch|llama_model_params|llama_context_params|\
+                         llama_batch|llama_batch_ext|llama_process_type|\
+                         llama_sampler_chain_params|llama_model_params|llama_context_params|\
                          llama_progress_callback|ggml_sched_eval_callback|\
                          ggml_abort_callback)$",
                     )

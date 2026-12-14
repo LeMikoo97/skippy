@@ -617,6 +617,7 @@ if [[ "$LLAMA_STAGE_BUILD_TESTS" == "ON" ]]; then
     skippy-concurrent-sampling
     skippy-selected-logits
     skippy-noalloc-graph-planning
+    skippy-recurrent-copy
     skippy-recurrent-retention
     skippy-renamed-multishard-planning
     skippy-stage-slice-plan
