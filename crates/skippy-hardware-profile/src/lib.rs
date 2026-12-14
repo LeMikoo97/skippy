@@ -99,42 +99,7 @@ fn has_rocm_label(gpus: &[HostGpuProfile]) -> bool {
 
 fn detect_vulkan_profile() -> Option<HostVulkanProfile> {
     let api_version = std::env::var("SKIPPY_VULKAN_API_VERSION").ok();
-    let declared = std::env::var("SKIPPY_VULKAN_AVAILABLE").ok();
-    vulkan_available(
-        declared.as_deref(),
-        api_version.is_some(),
-        || {
-            probe::output(std::process::Command::new("vulkaninfo").arg("--summary"))
-                .map(|output| output.status.success() && str::from_utf8(&output.stdout).is_ok())
-        },
-        || !probe::is_cancelled() && vulkan::hardware_vulkan_available(),
-    )
-    .then_some(HostVulkanProfile { api_version })
-}
-
-/// Whether Vulkan counts as available: declared by `SKIPPY_VULKAN_AVAILABLE`
-/// or an API version, else by `vulkaninfo`, else by the Vulkan `loader`.
-fn vulkan_available(
-    declared: Option<&str>,
-    api_version_declared: bool,
-    vulkaninfo: impl FnOnce() -> std::io::Result<bool>,
-    loader: impl FnOnce() -> bool,
-) -> bool {
-    let declared = |digit: &str, word: &str| {
-        declared.is_some_and(|value| value == digit || value.eq_ignore_ascii_case(word))
-    };
-    if declared("1", "true") || api_version_declared {
-        return true;
-    }
-    match vulkaninfo() {
-        Ok(ran) => ran,
-        // The loader runs the host's drivers in this process, so it is asked
-        // only when the tool is not installed, not when it failed, hung or
-        // was cancelled, and never when declared `0`.
-        Err(error) => {
-            error.kind() == std::io::ErrorKind::NotFound && !declared("0", "false") && loader()
-        }
-    }
+    vulkan::available(api_version.is_some()).then_some(HostVulkanProfile { api_version })
 }
 
 fn apply_gpu_arch_overrides(gpus: &mut [HostGpuProfile]) {
@@ -161,65 +126,6 @@ fn apply_gpu_arch_overrides_from(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn missing() -> std::io::Result<bool> {
-        Err(std::io::ErrorKind::NotFound.into())
-    }
-
-    #[test]
-    fn a_declared_vulkan_asks_neither_the_tool_nor_the_loader() {
-        let unasked = || -> std::io::Result<bool> { panic!("vulkaninfo was run") };
-        let unloaded = || -> bool { panic!("the loader was asked") };
-        for declared in ["1", "true", "TRUE"] {
-            assert!(vulkan_available(Some(declared), false, unasked, unloaded));
-        }
-        assert!(vulkan_available(None, true, unasked, unloaded));
-        assert!(vulkan_available(Some("0"), true, unasked, unloaded));
-    }
-
-    #[test]
-    fn an_installed_vulkaninfo_decides_alone() {
-        let unloaded = || -> bool { panic!("the loader was asked") };
-        assert!(vulkan_available(None, false, || Ok(true), unloaded));
-        assert!(!vulkan_available(None, false, || Ok(false), unloaded));
-        assert!(vulkan_available(Some("0"), false, || Ok(true), unloaded));
-    }
-
-    #[test]
-    fn the_loader_is_asked_only_when_vulkaninfo_is_not_installed() {
-        assert!(vulkan_available(None, false, missing, || true));
-        assert!(!vulkan_available(None, false, missing, || false));
-        assert!(vulkan_available(Some("yes"), false, missing, || true));
-
-        let unloaded = || -> bool { panic!("the loader was asked") };
-        for kind in [
-            std::io::ErrorKind::Interrupted,
-            std::io::ErrorKind::TimedOut,
-            std::io::ErrorKind::PermissionDenied,
-        ] {
-            assert!(!vulkan_available(
-                None,
-                false,
-                || Err(kind.into()),
-                unloaded
-            ));
-        }
-    }
-
-    #[test]
-    fn declaring_vulkan_off_keeps_the_loader_out() {
-        let unloaded = || -> bool { panic!("the loader was asked") };
-        for declared in ["0", "false", "False"] {
-            assert!(!vulkan_available(Some(declared), false, missing, unloaded));
-        }
-    }
-
-    #[test]
-    fn a_tool_that_is_not_installed_fails_as_not_found() {
-        let error = probe::output(&mut std::process::Command::new("skippy-no-such-tool"))
-            .expect_err("the tool does not exist");
-        assert_eq!(error.kind(), std::io::ErrorKind::NotFound, "{error:?}");
-    }
 
     use std::collections::BTreeMap;
     use std::fs;

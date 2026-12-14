@@ -186,10 +186,16 @@ supplies them by hand.
 ### Vulkan
 
 Vulkan counts as available when `vulkaninfo --summary` runs. When
-`vulkaninfo` is not installed, on Linux with glibc, it counts when the Vulkan
-loader (`libvulkan.so.1`) loads and enumerates a GPU; a software rasterizer
-such as lavapipe is not one. `SKIPPY_VULKAN_AVAILABLE=1` declares it available
-by hand, and `0` skips the loader check.
+`vulkaninfo` is not installed, on Linux with glibc, Skippy asks the Vulkan
+loader (`libvulkan.so.1`) itself: it has to be of Vulkan 1.2 and enumerate a
+GPU of Vulkan 1.2 with 16-bit storage buffers, as the Vulkan runtime requires.
+A software rasterizer such as lavapipe is not a GPU.
+
+That check runs the host's Vulkan drivers inside the Skippy process, once per
+process, and gives up after 30 seconds. A driver that crashes there takes the
+process with it: `SKIPPY_VULKAN_AVAILABLE=0` skips the check (`vulkaninfo`
+still decides when it is installed). `SKIPPY_VULKAN_AVAILABLE=1` or
+`SKIPPY_VULKAN_API_VERSION` declare Vulkan available by hand.
 
 ### CUDA toolkit vs driver
 
