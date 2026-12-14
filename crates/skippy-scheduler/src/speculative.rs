@@ -405,7 +405,13 @@ impl AdaptiveBlockSession {
     }
 
     pub fn update_load(&mut self, load: SpeculativeLoad) {
+        if self.load == load {
+            return;
+        }
         self.load = load;
+        self.windows = 0;
+        self.serial_since_probe = 0;
+        self.paused = false;
     }
 
     /// Chooses how many draft tokens to propose for the next window (bounded by `limit`).
@@ -414,6 +420,13 @@ impl AdaptiveBlockSession {
     /// no-op: no pause, probe, serial counter, or aligned-epoch entry is mutated.
     pub fn next_drafts(&mut self, policy: &mut SpeculativeBlockPolicy, limit: usize) -> usize {
         if limit == 0 {
+            return 0;
+        }
+        let serial_measured = policy
+            .cost(&self.model, self.load.lanes)
+            .is_some_and(BlockCost::serial_measured);
+        if self.windows > 0 && !serial_measured {
+            self.paused = false;
             return 0;
         }
         let chosen = if self.align_windows && self.load.lanes.get() > 1 {
@@ -427,13 +440,21 @@ impl AdaptiveBlockSession {
             self.serial_since_probe = 0;
             return chosen;
         }
-        self.paused = true;
         self.serial_since_probe += 1;
         if self.serial_since_probe >= ADAPTIVE_PROBE_INTERVAL {
             self.serial_since_probe = 0;
+            self.paused = false;
+            let probe = if self.probes.is_multiple_of(2) {
+                ADAPTIVE_PROBE_DRAFTS.min(limit)
+            } else {
+                limit
+            };
             self.probes += 1;
-            ADAPTIVE_PROBE_DRAFTS.min(limit)
+            probe
         } else {
+            // Unpause one step ahead of the probe so split-stage callers
+            // capture features for the upcoming probe window.
+            self.paused = self.serial_since_probe + 1 < ADAPTIVE_PROBE_INTERVAL;
             0
         }
     }
@@ -583,6 +604,63 @@ impl<S: Copy + Eq + Hash> VerifyBatchSelection<S> {
             selected,
             deferred,
         }
+    }
+
+    pub fn select_with_singleton_skip(
+        candidates: &[VerifyCandidate<S>],
+        capability: VerifyBatchCapability,
+        allow_singleton_skip: bool,
+    ) -> (Self, bool) {
+        let head = Self::new(candidates.iter().copied(), capability);
+        if !allow_singleton_skip || head.selected.len() != 1 || candidates.len() <= 1 {
+            return (head, false);
+        }
+        let mut prefix_blocked = HashSet::with_capacity(candidates.len());
+        prefix_blocked.insert(candidates[0].session);
+        for start in 1..candidates.len() {
+            let anchor = candidates[start];
+            if prefix_blocked.contains(&anchor.session) {
+                continue;
+            }
+            let max_batch = capability.max_lanes_for_width(anchor.width);
+            if max_batch >= 2 {
+                let mut blocked = prefix_blocked.clone();
+                blocked.insert(anchor.session);
+                let mut picked = vec![false; candidates.len()];
+                picked[start] = true;
+                let mut selected = Vec::with_capacity(max_batch);
+                selected.push(anchor);
+                for (offset, candidate) in candidates[start + 1..].iter().enumerate() {
+                    if selected.len() < max_batch
+                        && candidate.width == anchor.width
+                        && !blocked.contains(&candidate.session)
+                    {
+                        blocked.insert(candidate.session);
+                        picked[start + 1 + offset] = true;
+                        selected.push(*candidate);
+                    } else {
+                        blocked.insert(candidate.session);
+                    }
+                }
+                if selected.len() >= 2 {
+                    let deferred = candidates
+                        .iter()
+                        .zip(picked)
+                        .filter_map(|(candidate, is_picked)| (!is_picked).then_some(*candidate))
+                        .collect();
+                    return (
+                        Self {
+                            width: Some(anchor.width),
+                            selected,
+                            deferred,
+                        },
+                        true,
+                    );
+                }
+            }
+            prefix_blocked.insert(anchor.session);
+        }
+        (head, false)
     }
 
     pub fn width(&self) -> Option<NonZeroUsize> {
@@ -859,5 +937,73 @@ mod tests {
         );
         assert!(!should_yield_draft_coalesce(0));
         assert!(should_yield_draft_coalesce(1));
+    }
+
+    #[test]
+    fn singleton_skip_batches_later_matching_width_without_starvation_or_fifo_break() {
+        let cap = VerifyBatchCapability {
+            max_lanes: nz(4),
+            max_tokens: nz(32),
+        };
+        let queue = [
+            VerifyCandidate {
+                session: 1,
+                width: nz(3),
+            },
+            VerifyCandidate {
+                session: 2,
+                width: nz(5),
+            },
+            VerifyCandidate {
+                session: 1,
+                width: nz(5),
+            },
+            VerifyCandidate {
+                session: 3,
+                width: nz(5),
+            },
+        ];
+        let (selection, skipped) =
+            VerifyBatchSelection::select_with_singleton_skip(&queue, cap, true);
+        assert!(skipped);
+        assert_eq!(selection.width(), Some(nz(5)));
+        assert_eq!(
+            selection.selected(),
+            &[
+                VerifyCandidate {
+                    session: 2,
+                    width: nz(5)
+                },
+                VerifyCandidate {
+                    session: 3,
+                    width: nz(5)
+                },
+            ]
+        );
+        assert_eq!(
+            selection.deferred(),
+            &[
+                VerifyCandidate {
+                    session: 1,
+                    width: nz(3)
+                },
+                VerifyCandidate {
+                    session: 1,
+                    width: nz(5)
+                },
+            ]
+        );
+
+        let (forced_head, skipped_again) =
+            VerifyBatchSelection::select_with_singleton_skip(selection.deferred(), cap, false);
+        assert!(!skipped_again);
+        assert_eq!(forced_head.width(), Some(nz(3)));
+        assert_eq!(
+            forced_head.selected(),
+            &[VerifyCandidate {
+                session: 1,
+                width: nz(3)
+            }]
+        );
     }
 }

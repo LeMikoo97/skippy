@@ -167,6 +167,76 @@ struct PendingIngest {
     truncate_from: Option<u64>,
 }
 
+/// Self-contained ANE draft proposal job that executes outside the GPU runtime
+/// mutex (`Mutex<RuntimeState>`), locking only the ANE draft's own mutex.
+pub struct AneProposalJob {
+    draft: Arc<Mutex<DFlashDraft>>,
+    seq_id: i32,
+    anchor: i32,
+    anchor_position: u64,
+    position: i32,
+    max_tokens: usize,
+    pending: Option<PendingIngest>,
+    pending_clear_from: Option<u64>,
+    can_propose: bool,
+    propose_clear_from: Option<i32>,
+}
+
+/// Result of [`AneProposalJob::execute`] ready to commit back into a session.
+pub struct AneProposalOutcome {
+    anchor_position: u64,
+    pending_ingest: Option<(u64, Result<()>, u64)>,
+    tokens: Option<Result<Vec<i32>>>,
+    propose_us: u64,
+    total_us: u64,
+}
+
+impl AneProposalJob {
+    /// Executes any deferred ANE ingest and the ANE Core ML block proposal
+    /// without holding the target GPU runtime mutex.
+    pub fn execute(self) -> AneProposalOutcome {
+        let total_started = Instant::now();
+        let mut draft = lock_draft(&self.draft);
+        let mut pending_ok = true;
+        let pending_ingest = self.pending.map(|pending| {
+            let ingest_started = Instant::now();
+            if let Some(from) = self.pending_clear_from {
+                draft.truncate(self.seq_id, i32::try_from(from).unwrap_or(i32::MAX));
+            }
+            let injected =
+                draft.ingest_features(self.seq_id, &pending.features, &pending.positions);
+            if injected.is_err() {
+                draft.clear(self.seq_id);
+                pending_ok = false;
+            }
+            (pending.end, injected, elapsed_us(ingest_started))
+        });
+        let (tokens, propose_us) = if self.can_propose && pending_ok {
+            let propose_started = Instant::now();
+            let proposed = draft.propose(
+                self.seq_id,
+                self.position,
+                self.anchor,
+                self.max_tokens,
+                self.propose_clear_from,
+            );
+            if proposed.is_err() {
+                draft.clear(self.seq_id);
+            }
+            (Some(proposed), elapsed_us(propose_started))
+        } else {
+            (None, 0)
+        };
+        AneProposalOutcome {
+            anchor_position: self.anchor_position,
+            pending_ingest,
+            tokens,
+            propose_us,
+            total_us: elapsed_us(total_started),
+        }
+    }
+}
+
 pub(crate) struct DFlashDraft {
     api: &'static LlamaDraftApi,
     target_ctx: *mut Opaque,
@@ -1235,6 +1305,109 @@ impl StageSession {
         }
         let anchor_position = self.native_position()?;
         self.dflash_propose_from(anchor, anchor_position, max_tokens)
+    }
+
+    /// Whether this session's attached draft executes on Apple Neural Engine
+    /// (Core ML) and can run its proposal outside the GPU runtime mutex.
+    pub fn dflash_uses_ane(&self) -> bool {
+        #[cfg(target_os = "macos")]
+        {
+            self.dflash.as_ref().is_some_and(|link| {
+                link.draft
+                    .upgrade()
+                    .is_some_and(|draft| lock_draft(&draft).ane.is_some())
+            })
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            false
+        }
+    }
+
+    /// Prepares an off-GPU-mutex ANE draft proposal job under a brief runtime
+    /// lock. Returns `Ok(None)` when no ANE draft is attached.
+    pub fn dflash_prepare_ane_propose(
+        &mut self,
+        anchor: i32,
+        max_tokens: usize,
+    ) -> Result<Option<AneProposalJob>> {
+        if !self.dflash_uses_ane() {
+            return Ok(None);
+        }
+        let anchor_position = self.native_position()?;
+        let position = i32::try_from(anchor_position).context("anchor position exceeds i32")?;
+        let Some(link) = self.dflash.as_mut() else {
+            return Ok(None);
+        };
+        let Some(draft) = link.draft.upgrade() else {
+            return Ok(None);
+        };
+        let pending = link.pending.take();
+        let pending_clear_from = pending
+            .as_ref()
+            .and_then(|p| link.context.take_clear_for_ingest(p.truncate_from));
+        let can_propose = link.context.can_propose(anchor_position)
+            || pending
+                .as_ref()
+                .is_some_and(|p| p.end >= anchor_position && anchor_position > 0);
+        let propose_clear_from = if can_propose {
+            link.context
+                .take_clear_for_propose(anchor_position)
+                .map(|p| i32::try_from(p).unwrap_or(i32::MAX))
+        } else {
+            None
+        };
+        Ok(Some(AneProposalJob {
+            draft,
+            seq_id: link.seq_id,
+            anchor,
+            anchor_position,
+            position,
+            max_tokens,
+            pending,
+            pending_clear_from,
+            can_propose,
+            propose_clear_from,
+        }))
+    }
+
+    /// Commits the outcome of [`AneProposalJob::execute`] back into this
+    /// session's draft context and statistics.
+    pub fn dflash_finish_ane_propose(&mut self, outcome: AneProposalOutcome) -> DFlashProposal {
+        let Some(link) = self.dflash.as_mut() else {
+            return DFlashProposal {
+                tokens: Vec::new(),
+                proposal_compute_us: outcome.total_us,
+            };
+        };
+        if let Some((ingest_end, ingest_result, ingest_us)) = outcome.pending_ingest {
+            link.stats.ingests += 1;
+            link.stats.ingest_us = link.stats.ingest_us.saturating_add(ingest_us);
+            link.finish_ingest(Some(ingest_result), ingest_end);
+        }
+        link.stats.proposals += 1;
+        let tokens = match outcome.tokens {
+            Some(Ok(tokens)) => {
+                link.context.truncated(outcome.anchor_position);
+                if !tokens.is_empty() {
+                    link.context.mark_dirty_from(outcome.anchor_position);
+                }
+                tokens
+            }
+            Some(Err(error)) => {
+                write_native_log_note(format!(
+                    "dflash ANE proposal failed, draft context cleared: {error:#}"
+                ));
+                link.context.cleared(outcome.anchor_position);
+                Vec::new()
+            }
+            None => Vec::new(),
+        };
+        link.stats.propose_us = link.stats.propose_us.saturating_add(outcome.propose_us);
+        DFlashProposal {
+            tokens,
+            proposal_compute_us: outcome.total_us,
+        }
     }
 
     /// Drafts tokens that follow `anchor` at `anchor_position`, for a split

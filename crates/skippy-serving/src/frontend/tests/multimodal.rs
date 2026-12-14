@@ -711,6 +711,9 @@ async fn real_multimodal_split_smoke_when_fixture_is_set() -> Result<()> {
         linear_proposal_ingress: None,
         kv: None,
         iteration_scheduler,
+        speculative_block_policy: Arc::new(Mutex::new(
+            skippy_scheduler::SpeculativeBlockPolicy::new(),
+        )),
         decision_calibration: None,
     };
     let response = backend

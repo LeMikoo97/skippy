@@ -539,6 +539,32 @@ impl RuntimeState {
             .dflash_propose(anchor, max_tokens)
     }
 
+    pub(crate) fn dflash_uses_ane(&self, session_id: &str) -> bool {
+        self.sessions
+            .get(session_id)
+            .is_some_and(|lane| lane.session.dflash_uses_ane())
+    }
+
+    pub(crate) fn dflash_prepare_ane_propose(
+        &mut self,
+        session_id: &str,
+        anchor: i32,
+        max_tokens: usize,
+    ) -> Result<Option<skippy_runtime::AneProposalJob>> {
+        self.active_session(session_id)?
+            .dflash_prepare_ane_propose(anchor, max_tokens)
+    }
+
+    pub(crate) fn dflash_finish_ane_propose(
+        &mut self,
+        session_id: &str,
+        outcome: skippy_runtime::AneProposalOutcome,
+    ) -> Result<skippy_runtime::DFlashProposal> {
+        Ok(self
+            .active_session(session_id)?
+            .dflash_finish_ane_propose(outcome))
+    }
+
     /// Whether this stage drafts DFlash blocks for a split target.
     pub(crate) fn dflash_drafts(&self) -> bool {
         #[cfg(test)]

@@ -569,6 +569,9 @@ fn embedded_openai_backend_with_state_kind(
         linear_proposal_ingress: args.linear_proposal_ingress,
         kv,
         iteration_scheduler,
+        speculative_block_policy: Arc::new(Mutex::new(
+            skippy_scheduler::SpeculativeBlockPolicy::new(),
+        )),
         decision_calibration,
     });
     let backend: Arc<dyn InferenceBackend> = stage_backend.clone();

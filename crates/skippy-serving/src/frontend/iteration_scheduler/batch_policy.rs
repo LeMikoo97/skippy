@@ -47,6 +47,11 @@ impl BatchPlatform {
 
     /// The first GPU the runtime reports, else its first device.
     pub(super) fn detect() -> Self {
+        // Model-free schedulers can exist before the dynamic runtime loads.
+        // Keep their fallback policy instead of calling an unbound FFI table.
+        if !skippy_runtime::native_runtime_loaded() {
+            return Self::Other;
+        }
         let Ok(devices) = skippy_runtime::backend_devices_untraced() else {
             return Self::Other;
         };
@@ -241,6 +246,14 @@ pub(super) trait BatchPolicy: Send {
     fn tuning(&self) -> BatchTuning;
     fn gather(&self, view: &BatchView<'_>) -> Gather;
     fn select(&self, view: &BatchView<'_>) -> Selection;
+    /// Speculative lanes use the same configurable decode wait, capped so
+    /// drafting/verification cannot each add a full direct decode window.
+    fn gather_speculative(&self, active_speculating: usize, queued: usize, lanes: usize) -> Gather {
+        Gather {
+            target: direct_coalesce_target(active_speculating, queued, lanes),
+            window: skippy_scheduler::speculative_gather_window(self.tuning().decode_window),
+        }
+    }
 }
 
 /// The policy legacy batch-selection tests run against when they configure nothing.

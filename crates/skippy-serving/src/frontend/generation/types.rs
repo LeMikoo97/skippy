@@ -113,6 +113,8 @@ pub(in crate::frontend) struct StageOpenAiBackend {
     pub(in crate::frontend) linear_proposal_ingress: Option<LinearProposalIngressConfig>,
     pub(in crate::frontend) kv: Option<Arc<KvStageIntegration>>,
     pub(in crate::frontend) iteration_scheduler: IterationScheduler,
+    pub(in crate::frontend) speculative_block_policy:
+        Arc<Mutex<skippy_scheduler::SpeculativeBlockPolicy>>,
     /// Per-question-kind decision calibration (temperature scaling) discovered
     /// beside the model artifact. `None` serves the backend's native
     /// uncalibrated probabilities.

@@ -11,6 +11,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 pub(crate) struct DirectSessions {
     prefilling: AtomicUsize,
     generating: AtomicUsize,
+    speculating: AtomicUsize,
 }
 
 impl DirectSessions {
@@ -26,10 +27,16 @@ impl DirectSessions {
         self.generating.load(Ordering::Relaxed)
     }
 
+    /// Sessions actively running speculative draft/verify windows.
+    pub(super) fn speculating(&self) -> usize {
+        self.speculating.load(Ordering::Relaxed)
+    }
+
     fn counter(&self, role: DirectRole) -> &AtomicUsize {
         match role {
             DirectRole::Prefilling => &self.prefilling,
             DirectRole::Generating => &self.generating,
+            DirectRole::Speculating => &self.speculating,
         }
     }
 }
@@ -41,6 +48,8 @@ pub(super) enum DirectRole {
     Prefilling,
     /// One generated token a step.
     Generating,
+    /// Speculative draft and verify windows.
+    Speculating,
 }
 
 /// One session's place among the direct ones; it leaves on drop.
@@ -79,11 +88,27 @@ mod tests {
         let prompt = DirectSession::enter(&sessions, DirectRole::Prefilling);
         let first = DirectSession::enter(&sessions, DirectRole::Generating);
         let second = DirectSession::enter(&sessions, DirectRole::Generating);
-        assert_eq!((sessions.expected(), sessions.generating()), (3, 2));
+        let spec = DirectSession::enter(&sessions, DirectRole::Speculating);
+        assert_eq!(
+            (
+                sessions.expected(),
+                sessions.generating(),
+                sessions.speculating()
+            ),
+            (3, 2, 1)
+        );
         drop(prompt);
         drop(first);
-        assert_eq!((sessions.expected(), sessions.generating()), (1, 1));
+        assert_eq!(
+            (
+                sessions.expected(),
+                sessions.generating(),
+                sessions.speculating()
+            ),
+            (1, 1, 1)
+        );
+        drop(spec);
         drop(second);
-        assert_eq!(sessions.expected(), 0);
+        assert_eq!((sessions.expected(), sessions.speculating()), (0, 0));
     }
 }

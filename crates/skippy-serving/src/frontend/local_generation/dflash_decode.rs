@@ -5,20 +5,24 @@
 //! through the linear-proposal verifier: one batched target forward, commit
 //! through the first mismatch, then trim or retire the speculative suffix.
 
+use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use skippy_inference_api::{InferenceError, InferenceResult};
+use skippy_scheduler::{
+    AdaptiveBlockSession, SpeculativeBlockPolicy, SpeculativeLoad, SpeculativeModelKey,
+    VerifyObservation,
+};
 
 use crate::frontend::generation::{LocalGeneration, StageOpenAiBackend, TokenControl};
+use crate::frontend::iteration_scheduler::DirectSession;
 use crate::frontend::linear_proposal::{LinearProposalExecution, LinearProposalExecutionParams};
 use crate::frontend::speculative::InferenceSpeculativeStats;
 use crate::frontend::util::openai_backend_error;
 
-use super::dflash_block_size::{
-    Acceptance, BlockCost, adaptive_enabled, choose_block, record_shared, record_shared_serial,
-    shared_model,
-};
+use super::dflash_block_size::adaptive_enabled;
 use super::token_generation::DecodeState;
 
 /// Outcome of one DFlash block attempt.
@@ -38,77 +42,148 @@ const MISS_LIMIT: u32 = 2;
 const FIRST_BACKOFF_TOKENS: usize = 4;
 const MAX_BACKOFF_TOKENS: usize = 64;
 
-/// Serial tokens decoded before an adaptive request that chose serial decoding
-/// probes with a block again, so a change in the text can be noticed.
-/// Probes alternate between a short block and the longest allowed one: short
-/// probes are cheap where rows are expensive, and long ones measure the
-/// acceptance of later positions, which short probes never reach. Without
-/// them a request that starts serial from pessimistic shared estimates can
-/// stay serial for hundreds of tokens even where long blocks pay.
-const ADAPTIVE_PROBE_INTERVAL: usize = 16;
-const ADAPTIVE_PROBE_DRAFTS: usize = 2;
-
 /// Request-local DFlash bounds and counters.
 pub(super) struct DFlashDecodeState {
     max_draft_tokens: usize,
+    uses_ane: bool,
     backoff: DFlashBackoff,
     adaptive: Option<AdaptiveBlocks>,
+    speculating_guard: Option<DirectSession>,
     pub(super) stats: InferenceSpeculativeStats,
 }
 
-/// Per-request state for block lengths chosen from measured cost.
+/// Per-request state for block lengths chosen from measured cost, backed by
+/// an instance-owned [`SpeculativeBlockPolicy`].
 pub(in crate::frontend) struct AdaptiveBlocks {
-    draft_model_path: PathBuf,
-    cost: BlockCost,
-    acceptance: Acceptance,
-    windows: u64,
-    serial_since_probe: usize,
-    probes: u64,
+    policy: Arc<Mutex<SpeculativeBlockPolicy>>,
+    session: AdaptiveBlockSession,
     /// Set when this token was left to a serial step, so the next call can
     /// time it.
     serial_started: Option<Instant>,
-    /// Measured costs chose serial decoding and the next probe is not due.
-    paused: bool,
+    /// Shared submissions optimize aggregate execution cost. Queue residence
+    /// belongs to peer work and must not distort the fit against row count.
+    service_cost: bool,
 }
 
 impl AdaptiveBlocks {
-    fn new(draft_model_path: PathBuf) -> Self {
-        let shared = shared_model(&draft_model_path);
+    fn new(
+        draft_model_path: PathBuf,
+        policy: Arc<Mutex<SpeculativeBlockPolicy>>,
+        load: SpeculativeLoad,
+        service_cost: bool,
+        align_windows: bool,
+    ) -> Self {
+        let session = policy
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .start_session(
+                SpeculativeModelKey::new(draft_model_path),
+                load,
+                align_windows,
+            );
         Self {
-            draft_model_path,
-            cost: shared.cost,
-            acceptance: shared.acceptance.capped(),
-            windows: 0,
-            serial_since_probe: 0,
-            probes: 0,
+            policy,
+            session,
             serial_started: None,
-            paused: false,
+            service_cost,
         }
+    }
+
+    fn for_local(
+        draft_model_path: PathBuf,
+        policy: Arc<Mutex<SpeculativeBlockPolicy>>,
+        load: SpeculativeLoad,
+    ) -> Self {
+        if !crate::frontend::iteration_scheduler::shared_drafts::enabled() {
+            return Self::new(draft_model_path, policy, load, false, false);
+        }
+        let mut key = draft_model_path.into_os_string();
+        key.push("#shared-draft-service");
+        Self::new(
+            PathBuf::from(key),
+            policy,
+            load,
+            true,
+            crate::frontend::iteration_scheduler::shared_verification::enabled(),
+        )
     }
 
     /// Block lengths for stage 0 of a split DFlash target, or `None` when
     /// adaptive sizing is off. Costs there include the hops between stages,
     /// so they are learned apart from the same draft serving one node.
-    pub(in crate::frontend) fn for_split(draft_model_path: &Path) -> Option<Self> {
+    pub(in crate::frontend) fn for_split(
+        draft_model_path: &Path,
+        policy: Arc<Mutex<SpeculativeBlockPolicy>>,
+    ) -> Option<Self> {
         let mut key = draft_model_path.as_os_str().to_owned();
         key.push("#split");
-        adaptive_enabled().then(|| Self::new(PathBuf::from(key)))
+        adaptive_enabled().then(|| {
+            Self::new(
+                PathBuf::from(key),
+                policy,
+                SpeculativeLoad::new(NonZeroUsize::MIN, 0),
+                false,
+                false,
+            )
+        })
+    }
+
+    /// Discard timings that straddle a load transition. Keep this request's
+    /// acceptance history, but learn execution costs separately per lane count.
+    fn update_load(&mut self, load: SpeculativeLoad) {
+        if self.session.load() == load {
+            return;
+        }
+        self.serial_started = None;
+        self.session.update_load(load);
     }
 
     /// Times the serial step that ran since the previous call, if one did.
     pub(in crate::frontend) fn finish_serial_step(&mut self) {
+        if self.service_cost {
+            return;
+        }
         let Some(started) = self.serial_started.take() else {
             return;
         };
         let micros = started.elapsed().as_secs_f64() * 1_000_000.0;
-        self.cost.observe_serial(micros);
-        record_shared_serial(&self.draft_model_path, micros);
+        let load = self.session.load();
+        let mut policy = self
+            .policy
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.session
+            .record_serial_compute(&mut policy, load, micros);
+    }
+
+    pub(super) fn finish_serial_compute(&mut self, load: SpeculativeLoad, micros: f64) {
+        if !self.service_cost {
+            return;
+        }
+        if self.session.load() != load {
+            self.update_load(load);
+            return;
+        }
+        if self.serial_started.take().is_some() {
+            let mut policy = self
+                .policy
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            self.session
+                .record_serial_compute(&mut policy, load, micros);
+        }
     }
 
     /// Drafts for the next window, or 0 to decode this token serially.
     pub(in crate::frontend) fn next_drafts(&mut self, limit: usize) -> usize {
-        let drafts = self.choose_drafts(limit);
-        if drafts == 0 {
+        let drafts = {
+            let mut policy = self
+                .policy
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            self.session.next_drafts(&mut policy, limit)
+        };
+        if drafts == 0 && limit > 0 {
             self.serial_started = Some(Instant::now());
         }
         drafts
@@ -117,33 +192,7 @@ impl AdaptiveBlocks {
     /// Whether the next step will decode serially too unless costs change,
     /// so no draft needs to be ready for it.
     pub(in crate::frontend) fn drafting_paused(&self) -> bool {
-        self.paused
-    }
-
-    fn choose_drafts(&mut self, limit: usize) -> usize {
-        self.paused = false;
-        // Measure plain steps once a window has run, so serial decoding is
-        // weighed against a measured cost.
-        if self.windows > 0 && !self.cost.serial_measured() {
-            return 0;
-        }
-        let chosen = choose_block(&self.cost, &self.acceptance, limit, self.windows);
-        if chosen > 0 {
-            self.serial_since_probe = 0;
-            return chosen;
-        }
-        self.serial_since_probe += 1;
-        if self.serial_since_probe < ADAPTIVE_PROBE_INTERVAL {
-            self.paused = self.serial_since_probe + 1 < ADAPTIVE_PROBE_INTERVAL;
-            return 0;
-        }
-        self.serial_since_probe = 0;
-        self.probes += 1;
-        if self.probes.is_multiple_of(2) {
-            limit
-        } else {
-            ADAPTIVE_PROBE_DRAFTS.min(limit)
-        }
+        self.session.is_paused()
     }
 
     pub(in crate::frontend) fn record(
@@ -154,17 +203,39 @@ impl AdaptiveBlocks {
         drafts: usize,
         accepted: usize,
     ) {
-        self.windows += 1;
-        self.cost.observe_verify(verify_rows, verify_micros);
-        self.cost.observe_draft(draft_micros);
-        self.acceptance.observe(drafts, accepted);
-        record_shared(
-            &self.draft_model_path,
+        self.record_at_load(
+            self.session.load(),
             verify_rows,
             verify_micros,
             draft_micros,
             drafts,
             accepted,
+        );
+    }
+
+    fn record_at_load(
+        &mut self,
+        load: SpeculativeLoad,
+        verify_rows: usize,
+        verify_micros: f64,
+        draft_micros: f64,
+        drafts: usize,
+        accepted: usize,
+    ) {
+        let mut policy = self
+            .policy
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.session.record_verify(
+            &mut policy,
+            VerifyObservation {
+                load,
+                verify_rows,
+                verify_micros,
+                draft_micros,
+                drafts,
+                accepted,
+            },
         );
     }
 }
@@ -217,6 +288,12 @@ impl DFlashBackoff {
 }
 
 impl DFlashDecodeState {
+    pub(super) fn finish_serial_compute(&mut self, load: SpeculativeLoad, micros: f64) {
+        if let Some(adaptive) = &mut self.adaptive {
+            adaptive.finish_serial_compute(load, micros);
+        }
+    }
+
     /// DFlash commits by token equality against rows the native verifier
     /// samples in causal order, stopping at the first mismatch, which keeps
     /// greedy and stochastic sampling exact. `speculation_admitted` excludes
@@ -226,13 +303,17 @@ impl DFlashDecodeState {
         request: &LocalGeneration<'_>,
         speculation_admitted: bool,
         generation_hooks_active: bool,
+        policy: Arc<Mutex<SpeculativeBlockPolicy>>,
+        load: SpeculativeLoad,
     ) -> Option<Self> {
         let dflash = request.speculative.dflash.as_ref()?;
         (speculation_admitted && !generation_hooks_active).then(|| Self {
             max_draft_tokens: dflash.max_draft_tokens.unwrap_or(usize::MAX),
+            uses_ane: false,
             backoff: DFlashBackoff::default(),
             adaptive: adaptive_enabled()
-                .then(|| AdaptiveBlocks::new(dflash.draft_model_path.clone())),
+                .then(|| AdaptiveBlocks::for_local(dflash.draft_model_path.clone(), policy, load)),
+            speculating_guard: None,
             stats: InferenceSpeculativeStats::default(),
         })
     }
@@ -291,20 +372,30 @@ impl StageOpenAiBackend {
         speculation_admitted: bool,
         generation_hooks_active: bool,
     ) -> InferenceResult<Option<DFlashDecodeState>> {
-        let Some(dflash) =
-            DFlashDecodeState::for_request(request, speculation_admitted, generation_hooks_active)
-        else {
+        let Some(mut dflash) = DFlashDecodeState::for_request(
+            request,
+            speculation_admitted,
+            generation_hooks_active,
+            Arc::clone(&self.speculative_block_policy),
+            self.generation_limit.generation_load(),
+        ) else {
             return Ok(None);
         };
         let scheduler_session_id = session_id.to_string();
-        let batch_size =
+        let (batch_size, uses_ane) =
             self.iteration_scheduler
                 .execute_runtime("dflash-admission", move |runtime| {
-                    runtime
+                    let batch_size = runtime
                         .admit_session_batch_size(&scheduler_session_id)
-                        .map_err(openai_backend_error)
+                        .map_err(openai_backend_error)?;
+                    let uses_ane = runtime.dflash_uses_ane(&scheduler_session_id);
+                    Ok((batch_size, uses_ane))
                 })?;
-        Ok(dflash.capped_to_batch(batch_size))
+        dflash.uses_ane = uses_ane;
+        Ok(dflash.capped_to_batch(batch_size).map(|mut state| {
+            state.speculating_guard = Some(self.iteration_scheduler.speculating());
+            state
+        }))
     }
 
     /// Drafts one DFlash block and commits its verified prefix.
@@ -321,32 +412,89 @@ impl StageOpenAiBackend {
         let Some(dflash) = state.dflash.as_mut() else {
             return Ok(DFlashSpanProgress::NotUsed);
         };
+        let load = self.generation_limit.generation_load();
         if let Some(adaptive) = dflash.adaptive.as_mut() {
+            adaptive.update_load(load);
             adaptive.finish_serial_step();
         }
         // The adaptive chooser already weighs misses against serial steps.
         if dflash.adaptive.is_none() && dflash.backoff.take_serial_token() {
+            dflash.speculating_guard = None;
             return Ok(DFlashSpanProgress::NotUsed);
         }
         let max_draft_tokens = dflash.max_draft_tokens;
+        let uses_ane = dflash.uses_ane;
         let remaining = (request.max_tokens as usize).saturating_sub(state.decoded_tokens);
         let mut limit = dflash_block_limit(max_draft_tokens, remaining);
         if let Some(adaptive) = dflash.adaptive.as_mut() {
             limit = adaptive.next_drafts(limit);
         }
         if limit == 0 {
+            dflash.speculating_guard = None;
             return Ok(DFlashSpanProgress::NotUsed);
         }
+        dflash
+            .speculating_guard
+            .get_or_insert_with(|| self.iteration_scheduler.speculating());
+
+        // Prefill leaves the final prompt token undecoded.
+        let base_position = request
+            .prompt_token_ids
+            .len()
+            .saturating_sub(1)
+            .checked_add(state.decoded_tokens)
+            .and_then(|position| u64::try_from(position).ok())
+            .ok_or_else(|| InferenceError::backend("DFlash base position overflow"))?;
         let propose_started = Instant::now();
         let owned_session_id = session_id.to_string();
         let anchor = state.current;
-        let proposal =
+        let proposal = if uses_ane {
+            let prepare_session_id = owned_session_id.clone();
+            let job = self.iteration_scheduler.execute_independent_draft(
+                "dflash-ane-prepare",
+                move |runtime| {
+                    runtime
+                        .dflash_prepare_ane_propose(&prepare_session_id, anchor, limit)
+                        .map_err(openai_backend_error)
+                },
+            )?;
+            match job {
+                Some(job) => {
+                    let outcome = job.execute();
+                    let finish_session_id = owned_session_id;
+                    let proposal = self.iteration_scheduler.execute_independent_draft(
+                        "dflash-ane-finish",
+                        move |runtime| {
+                            runtime
+                                .dflash_finish_ane_propose(&finish_session_id, outcome)
+                                .map_err(openai_backend_error)
+                        },
+                    )?;
+                    Some(skippy_runtime::DraftProposal::from(proposal))
+                }
+                None => None,
+            }
+        } else if crate::frontend::iteration_scheduler::shared_drafts::enabled() {
             self.iteration_scheduler
-                .execute_runtime("dflash-propose", move |runtime| {
+                .execute_draft_timed(
+                    crate::runtime_state::draft_batch::RuntimeDraftRequest::dflash(
+                        owned_session_id,
+                        anchor,
+                        limit,
+                        base_position,
+                    ),
+                    request.cancellation,
+                )?
+                .value
+        } else {
+            self.iteration_scheduler
+                .execute_independent_draft("dflash-propose", move |runtime| {
                     runtime
                         .dflash_propose(&owned_session_id, anchor, limit)
                         .map_err(openai_backend_error)
-                })?;
+                })?
+                .map(skippy_runtime::DraftProposal::from)
+        };
         let draft_micros = propose_started.elapsed().as_secs_f64() * 1_000_000.0;
         if let Some(dflash) = state.dflash.as_mut() {
             dflash.stats.draft_propose_ms += draft_micros / 1_000.0;
@@ -355,15 +503,6 @@ impl StageOpenAiBackend {
             return Ok(DFlashSpanProgress::NotUsed);
         };
 
-        // Prefill leaves the final prompt token undecoded; see the linear
-        // proposal path for the shared position contract.
-        let base_position = request
-            .prompt_token_ids
-            .len()
-            .saturating_sub(1)
-            .checked_add(state.decoded_tokens)
-            .and_then(|position| u64::try_from(position).ok())
-            .ok_or_else(|| InferenceError::backend("DFlash base position overflow"))?;
         let mut verify_inputs = Vec::with_capacity(proposal.tokens.len() + 1);
         verify_inputs.push(state.current);
         verify_inputs.extend_from_slice(&proposal.tokens);
@@ -397,10 +536,23 @@ impl StageOpenAiBackend {
             );
             dflash.backoff.record_window(accepted);
             if let Some(adaptive) = dflash.adaptive.as_mut() {
-                adaptive.record(
+                let current_load = self.generation_limit.generation_load();
+                let (verify_cost, draft_cost) = if adaptive.service_cost {
+                    (
+                        execution.compute_share_us as f64,
+                        proposal.compute_us as f64,
+                    )
+                } else {
+                    (
+                        (execution.verification_elapsed_us + execution.repair_elapsed_us) as f64,
+                        draft_micros,
+                    )
+                };
+                adaptive.record_at_load(
+                    current_load,
                     verify_inputs.len(),
-                    (execution.verification_elapsed_us + execution.repair_elapsed_us) as f64,
-                    draft_micros,
+                    verify_cost,
+                    draft_cost,
                     proposal.tokens.len(),
                     accepted,
                 );
@@ -447,26 +599,187 @@ fn apply_committed_tokens(
 mod tests {
     use super::*;
     use crate::frontend::NativeMtpVerifyWindowDecision;
+    use skippy_scheduler::{ADAPTIVE_PROBE_DRAFTS, ADAPTIVE_PROBE_INTERVAL};
+
+    fn nz(value: usize) -> NonZeroUsize {
+        NonZeroUsize::new(value).unwrap()
+    }
+
+    fn test_policy() -> Arc<Mutex<SpeculativeBlockPolicy>> {
+        Arc::new(Mutex::new(SpeculativeBlockPolicy::new()))
+    }
+
+    fn load(lanes: usize, generation: u64) -> SpeculativeLoad {
+        SpeculativeLoad::new(nz(lanes), generation)
+    }
+
+    #[test]
+    fn shared_service_costs_use_measured_compute_and_discard_load_transitions() {
+        let policy = test_policy();
+        let path = PathBuf::from("/test/shared-service-costs.gguf");
+        let key = SpeculativeModelKey::new(path.clone());
+        let mut blocks = AdaptiveBlocks::new(path, Arc::clone(&policy), load(1, 0), true, false);
+        blocks.serial_started = Some(Instant::now());
+        blocks.finish_serial_step();
+        assert!(
+            blocks.serial_started.is_some(),
+            "wall time must not consume a service sample"
+        );
+        blocks.finish_serial_compute(load(1, 0), 100.0);
+        assert!(blocks.serial_started.is_none());
+        assert!(
+            !policy
+                .lock()
+                .unwrap()
+                .cost(&key, nz(1))
+                .is_some_and(skippy_scheduler::BlockCost::serial_measured)
+        );
+        blocks.serial_started = Some(Instant::now());
+        blocks.finish_serial_compute(load(1, 0), 100.0);
+        assert!(
+            policy
+                .lock()
+                .unwrap()
+                .cost(&key, nz(1))
+                .is_some_and(skippy_scheduler::BlockCost::serial_measured)
+        );
+        blocks.serial_started = Some(Instant::now());
+        blocks.finish_serial_compute(load(2, 1), 5000.0);
+        assert!(blocks.serial_started.is_none());
+        assert!(
+            !policy
+                .lock()
+                .unwrap()
+                .cost(&key, nz(2))
+                .is_some_and(skippy_scheduler::BlockCost::serial_measured),
+            "a sample spanning a load change must not enter the new bucket"
+        );
+    }
+
+    #[test]
+    fn changing_load_discards_pending_serial_timing_and_reloads_costs() {
+        let policy = test_policy();
+        let path = PathBuf::from("/test/dflash-load-transition.gguf");
+        let key = SpeculativeModelKey::new(path.clone());
+        let mut blocks = AdaptiveBlocks::new(path, Arc::clone(&policy), load(1, 1), false, false);
+        blocks.record(3, 30_000.0, 1_000.0, 2, 2);
+        blocks.serial_started = Some(Instant::now());
+        blocks.update_load(load(2, 2));
+        assert!(blocks.serial_started.is_none());
+        assert!(!blocks.drafting_paused());
+        blocks.finish_serial_step();
+        assert!(
+            !policy
+                .lock()
+                .unwrap()
+                .cost(&key, nz(2))
+                .is_some_and(skippy_scheduler::BlockCost::serial_measured)
+        );
+        // The count returning to one is still a new measurement interval.
+        blocks.serial_started = Some(Instant::now());
+        blocks.update_load(load(1, 3));
+        assert!(blocks.serial_started.is_none());
+    }
+
+    #[test]
+    fn concurrent_alignment_does_not_replace_single_lane_or_unshared_choices() {
+        let policy = test_policy();
+        let path = PathBuf::from("/test/concurrent-width-policy.gguf");
+        let make = |accepted: usize, align_windows| {
+            let mut blocks = AdaptiveBlocks::new(
+                path.clone(),
+                Arc::clone(&policy),
+                load(1, 0),
+                false,
+                align_windows,
+            );
+            for rows in [3, 5, 7] {
+                blocks.record(
+                    rows,
+                    20_000.0 + rows as f64 * 4_000.0,
+                    2_000.0,
+                    rows - 1,
+                    accepted.min(rows - 1),
+                );
+            }
+            blocks.update_load(load(2, 1));
+            for rows in [3, 5, 7] {
+                blocks.record(
+                    rows,
+                    20_000.0 + rows as f64 * 4_000.0,
+                    2_000.0,
+                    rows - 1,
+                    accepted.min(rows - 1),
+                );
+            }
+            blocks.update_load(load(1, 0));
+            for _ in 0..2 {
+                let mut guard = policy.lock().unwrap();
+                blocks
+                    .session
+                    .record_serial_compute(&mut guard, load(1, 0), 30_000.0);
+                blocks
+                    .session
+                    .record_serial_compute(&mut guard, load(2, 1), 30_000.0);
+            }
+            blocks.update_load(load(1, 0));
+            for _ in 0..7 {
+                for rows in [3, 5, 7] {
+                    blocks.record(
+                        rows,
+                        20_000.0 + rows as f64 * 4_000.0,
+                        2_000.0,
+                        rows - 1,
+                        accepted.min(rows - 1),
+                    );
+                }
+            }
+            blocks
+        };
+        let mut good = make(6, true);
+        let mut poor = make(0, true);
+        assert_ne!(good.next_drafts(6), poor.next_drafts(6));
+        good.update_load(load(2, 1));
+        poor.update_load(load(2, 1));
+        assert_eq!(good.next_drafts(6), poor.next_drafts(6));
+        assert_eq!(poor.next_drafts(2), 2);
+        let mut good_unshared = make(6, false);
+        let mut poor_unshared = make(0, false);
+        good_unshared.update_load(load(2, 1));
+        poor_unshared.update_load(load(2, 1));
+        assert_ne!(good_unshared.next_drafts(6), poor_unshared.next_drafts(6));
+    }
 
     #[test]
     fn serial_choices_pause_drafting_until_a_probe_is_due() {
-        let mut blocks = AdaptiveBlocks::new(PathBuf::from("/test/serial-pause-draft.gguf"));
-        // Verify windows that cost far more than a serial step and accept
-        // nothing.
+        let policy = test_policy();
+        let mut blocks = AdaptiveBlocks::new(
+            PathBuf::from("/test/serial-pause-draft.gguf"),
+            Arc::clone(&policy),
+            load(1, 0),
+            false,
+            false,
+        );
         for rows in [3, 5, 3, 5] {
             blocks.record(rows, 90_000.0, 0.0, rows - 1, 0);
         }
-        blocks.cost.observe_serial(10_000.0);
-        blocks.cost.observe_serial(10_000.0);
+        {
+            let mut guard = policy.lock().unwrap();
+            blocks
+                .session
+                .record_serial_compute(&mut guard, load(1, 0), 10_000.0);
+            blocks
+                .session
+                .record_serial_compute(&mut guard, load(1, 0), 10_000.0);
+        }
 
+        let interval = ADAPTIVE_PROBE_INTERVAL as usize;
         let mut chosen = Vec::new();
-        for _ in 0..ADAPTIVE_PROBE_INTERVAL {
+        for _ in 0..interval {
             chosen.push((blocks.next_drafts(4), blocks.drafting_paused()));
         }
 
-        // Serial steps keep the draft paused, except the one before the probe,
-        // which asks for the draft the probe verifies.
-        let serial = ADAPTIVE_PROBE_INTERVAL - 1;
+        let serial = interval - 1;
         assert!(chosen[..serial - 1].iter().all(|&step| step == (0, true)));
         assert_eq!(chosen[serial - 1], (0, false));
         assert_eq!(chosen[serial], (ADAPTIVE_PROBE_DRAFTS, false));
@@ -474,14 +787,29 @@ mod tests {
 
     #[test]
     fn serial_probes_alternate_short_and_full_blocks() {
-        let mut blocks = AdaptiveBlocks::new(PathBuf::from("/test/serial-probe-lengths.gguf"));
+        let policy = test_policy();
+        let mut blocks = AdaptiveBlocks::new(
+            PathBuf::from("/test/serial-probe-lengths.gguf"),
+            Arc::clone(&policy),
+            load(1, 0),
+            false,
+            false,
+        );
         for rows in [3, 5, 3, 5] {
             blocks.record(rows, 90_000.0, 0.0, rows - 1, 0);
         }
-        blocks.cost.observe_serial(10_000.0);
-        blocks.cost.observe_serial(10_000.0);
+        {
+            let mut guard = policy.lock().unwrap();
+            blocks
+                .session
+                .record_serial_compute(&mut guard, load(1, 0), 10_000.0);
+            blocks
+                .session
+                .record_serial_compute(&mut guard, load(1, 0), 10_000.0);
+        }
 
-        let probes: Vec<usize> = (0..4 * ADAPTIVE_PROBE_INTERVAL)
+        let interval = ADAPTIVE_PROBE_INTERVAL as usize;
+        let probes: Vec<usize> = (0..4 * interval)
             .map(|_| blocks.next_drafts(7))
             .filter(|&drafts| drafts > 0)
             .collect();
@@ -500,8 +828,10 @@ mod tests {
     fn blocks_fit_the_target_batch_with_the_anchor() {
         let state = |max_draft_tokens| DFlashDecodeState {
             max_draft_tokens,
+            uses_ane: false,
             backoff: DFlashBackoff::default(),
             adaptive: None,
+            speculating_guard: None,
             stats: InferenceSpeculativeStats::default(),
         };
 
@@ -558,6 +888,7 @@ mod tests {
             repair_elapsed_us: 0,
             runtime_lock_wait_us: 0,
             runtime_lock_hold_us: 0,
+            compute_share_us: 0,
             runtime_lock_acquires: 1,
         }
     }
@@ -578,5 +909,11 @@ mod tests {
         assert_eq!(stats.first_reject_position_sum, 3);
         assert_eq!(stats.primary_verify_tokens, 18);
         assert!((stats.primary_verify_elapsed_ms - 4.0).abs() < f64::EPSILON);
+    }
+
+    #[test]
+    fn modelless_runtime_reports_no_ane_draft_for_missing_session() {
+        let runtime = crate::runtime_state::RuntimeState::new_modelless_for_test(2);
+        assert!(!runtime.dflash_uses_ane("missing"));
     }
 }

@@ -457,6 +457,9 @@ mod tests {
             linear_proposal_ingress: Some(config),
             kv: None,
             iteration_scheduler,
+            speculative_block_policy: Arc::new(Mutex::new(
+                skippy_scheduler::SpeculativeBlockPolicy::new(),
+            )),
             decision_calibration: None,
         };
         let sampling = SamplingConfig::default();

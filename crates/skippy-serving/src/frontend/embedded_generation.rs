@@ -962,9 +962,12 @@ impl StageOpenAiBackend {
             let mut adaptive_verify_window = AdaptiveVerifyWindow::new(native_mtp_options);
             // A split DFlash target sizes each block, down to a serial step,
             // from the window and serial-step times stage 0 measures.
-            let mut split_dflash_blocks = request
-                .split_dflash_draft
-                .and_then(crate::frontend::local_generation::AdaptiveBlocks::for_split);
+            let mut split_dflash_blocks = request.split_dflash_draft.and_then(|path| {
+                crate::frontend::local_generation::AdaptiveBlocks::for_split(
+                    path,
+                    std::sync::Arc::clone(&self.speculative_block_policy),
+                )
+            });
             // A block length chosen while no draft was in hand, applied to the
             // draft the next reply brings.
             let mut split_dflash_owed_drafts = None;

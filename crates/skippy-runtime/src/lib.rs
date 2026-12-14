@@ -11,6 +11,7 @@ mod config;
 pub mod decision;
 mod devices;
 pub mod dflash;
+pub mod draft;
 mod error;
 mod gguf_writer;
 mod kv_pages;
@@ -57,10 +58,15 @@ pub use decision::{
 };
 pub use devices::{BackendDevice, BackendDeviceType, backend_devices, backend_devices_untraced};
 pub use dflash::{
-    DFLASH_BORROWED_TARGET_TENSOR, DFlashDraftInfo, DFlashDraftOptions, DFlashDraftStats,
-    DFlashExecutionPolicy, DFlashFeatureEncoding, DFlashFeatureRows, DFlashHealth, DFlashProposal,
-    DFlashVariant, FeatureCaptureMode, ReadoutMode, dflash_feature_identity, dflash_feature_layer,
-    dflash_feature_payload_bytes, frame_has_dflash_features,
+    AneProposalJob, AneProposalOutcome, DFLASH_BORROWED_TARGET_TENSOR, DFlashDraftInfo,
+    DFlashDraftOptions, DFlashDraftStats, DFlashExecutionPolicy, DFlashFeatureEncoding,
+    DFlashFeatureRows, DFlashHealth, DFlashProposal, DFlashVariant, FeatureCaptureMode,
+    ReadoutMode, dflash_feature_identity, dflash_feature_layer, dflash_feature_payload_bytes,
+    frame_has_dflash_features,
+};
+pub use draft::{
+    AttachedDFlashProposer, DraftBatchOutput, DraftBatchRequest, DraftKind, DraftProposal,
+    DraftProposer,
 };
 pub use error::NativeError;
 pub(crate) use error::ensure_ok;

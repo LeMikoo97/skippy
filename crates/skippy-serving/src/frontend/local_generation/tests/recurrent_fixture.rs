@@ -192,6 +192,9 @@ pub(super) fn recurrent_test_backend_with_lanes(
         linear_proposal_ingress: None,
         kv: Some(kv),
         iteration_scheduler,
+        speculative_block_policy: Arc::new(Mutex::new(
+            skippy_scheduler::SpeculativeBlockPolicy::new(),
+        )),
         decision_calibration: None,
     };
     Ok((backend, speculative))

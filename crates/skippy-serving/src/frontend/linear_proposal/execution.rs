@@ -22,6 +22,7 @@ pub(crate) struct LinearProposalExecution {
     pub(crate) repair_elapsed_us: u64,
     pub(crate) runtime_lock_wait_us: u64,
     pub(crate) runtime_lock_hold_us: u64,
+    pub(crate) compute_share_us: u64,
     pub(crate) runtime_lock_acquires: usize,
 }
 
@@ -168,42 +169,143 @@ impl StageOpenAiBackend {
         let base_position = params.base_position;
         let generated_len = params.generated_len;
         let max_new_tokens = params.max_new_tokens;
-        let verification = self.iteration_scheduler.execute_runtime_timed(
-            "linear-proposal-verify",
-            move |runtime| {
-                let observed_position =
-                    runtime.session_token_count(&session_id).ok_or_else(|| {
-                        InferenceError::backend("linear proposal session is not active")
+        let verify_inputs_len = verify_inputs.len();
+        let finish_session_id = session_id.clone();
+        let finish_sampling = params.sampling.clone();
+        let finish_chat_sampling_metadata = params.chat_sampling_metadata.map(str::to_string);
+        let prompt_token_count = params.prompt_token_count;
+        let finish = move |runtime: &mut crate::runtime_state::RuntimeState,
+                           predictions: Vec<i32>,
+                           batch_size: usize| {
+            let decision = classify_native_mtp_verify_window(
+                &owned_proposal_tokens,
+                &predictions,
+                generated_len,
+                max_new_tokens,
+                |token| {
+                    runtime
+                        .model
+                        .token_is_eog(token)
+                        .map_err(openai_backend_error)
+                },
+            )?;
+            let position_after_verification = runtime
+                .session_token_count(&finish_session_id)
+                .ok_or_else(|| InferenceError::backend("linear proposal session disappeared"))?;
+            let expected_position_after_verification =
+                base_position
+                    .checked_add(u64::try_from(verify_inputs_len).map_err(|_| {
+                        InferenceError::backend("verification row count exceeds u64")
+                    })?)
+                    .ok_or_else(|| InferenceError::backend("linear proposal position overflow"))?;
+            let expected_canonical =
+                base_position
+                    .checked_add(u64::try_from(decision.commit_count).map_err(|_| {
+                        InferenceError::backend("committed token count exceeds u64")
+                    })?)
+                    .ok_or_else(|| {
+                        InferenceError::backend("linear proposal canonical position overflow")
                     })?;
-                if observed_position != base_position {
-                    return Ok(None);
-                }
-                let predictions = runtime
-                    .verify_tokens_sampled(&session_id, &owned_verify_inputs, sampling.as_ref())
-                    .map_err(openai_backend_error)?;
-                let decision = classify_native_mtp_verify_window(
-                    &owned_proposal_tokens,
-                    &predictions,
-                    generated_len,
-                    max_new_tokens,
-                    |token| {
+            let can_fold = position_after_verification == expected_position_after_verification
+                && runtime
+                    .model
+                    .capability()
+                    .is_none_or(|cap| cap.state_kind == skippy_runtime::ModelStateKind::Dense);
+            let folded_canonical = if can_fold {
+                let sampler_history_position = base_position
+                    .saturating_add(u64::try_from(predictions.len()).unwrap_or(u64::MAX));
+                if expected_canonical >= position_after_verification {
+                    runtime
+                        .retire_verify_checkpoint(
+                            &finish_session_id,
+                            base_position,
+                            verify_inputs_len as u64,
+                        )
+                        .map_err(openai_backend_error)?;
+                } else {
+                    if let Err(error) = runtime.trim_session(&finish_session_id, expected_canonical)
+                    {
+                        let _ = runtime.drop_session_timed(&finish_session_id);
+                        return Err(InferenceError::backend(format!(
+                            "linear proposal repair failed and the session was retired: {error:#}"
+                        )));
+                    }
+                    if let Some(metadata) = finish_chat_sampling_metadata.as_deref().filter(|_| {
+                        trim_resets_sampler(expected_canonical, sampler_history_position)
+                    }) {
                         runtime
-                            .model
-                            .token_is_eog(token)
-                            .map_err(openai_backend_error)
-                    },
-                )?;
-                let position_after_verification =
-                    runtime.session_token_count(&session_id).ok_or_else(|| {
-                        InferenceError::backend("linear proposal session disappeared")
-                    })?;
-                Ok(Some((predictions, decision, position_after_verification)))
-            },
-        )?;
+                            .configure_chat_sampling(
+                                &finish_session_id,
+                                metadata,
+                                u64::try_from(prompt_token_count).unwrap_or(u64::MAX),
+                                finish_sampling.enabled.then_some(&finish_sampling),
+                            )
+                            .map_err(openai_backend_error)?;
+                    }
+                    let repaired_position = runtime
+                        .session_token_count(&finish_session_id)
+                        .ok_or_else(|| {
+                            InferenceError::backend("repaired linear proposal session disappeared")
+                        })?;
+                    if repaired_position != expected_canonical {
+                        let _ = runtime.drop_session_timed(&finish_session_id);
+                        return Err(InferenceError::backend(format!(
+                            "linear proposal repair position mismatch: observed {repaired_position}, expected {expected_canonical}"
+                        )));
+                    }
+                }
+                Some(expected_canonical)
+            } else {
+                None
+            };
+            Ok((
+                predictions,
+                decision,
+                position_after_verification,
+                folded_canonical,
+                batch_size,
+            ))
+        };
+        let verification = if crate::frontend::iteration_scheduler::shared_verification::enabled() {
+            self.iteration_scheduler.execute_verification_timed(
+                crate::runtime_state::RuntimeVerificationRequest {
+                    session_id,
+                    token_ids: owned_verify_inputs,
+                    sampling,
+                    base_position,
+                },
+                cancellation,
+                finish,
+            )?
+        } else {
+            self.iteration_scheduler.execute_runtime_timed(
+                "linear-proposal-verify",
+                move |runtime| {
+                    let observed_position =
+                        runtime.session_token_count(&session_id).ok_or_else(|| {
+                            InferenceError::backend("linear proposal session is not active")
+                        })?;
+                    if observed_position != base_position {
+                        return Ok(None);
+                    }
+                    let predictions = runtime
+                        .verify_tokens_sampled(&session_id, &owned_verify_inputs, sampling.as_ref())
+                        .map_err(openai_backend_error)?;
+                    finish(runtime, predictions, 1).map(Some)
+                },
+            )?
+        };
         let verification_lock_wait_us = millis_to_micros(verification.runtime_lock_wait_ms);
         let verification_lock_hold_us = millis_to_micros(verification.runtime_lock_hold_ms);
         let execution = verification.value;
-        let Some((predictions, decision, position_after_verification)) = execution else {
+        let Some((
+            predictions,
+            decision,
+            position_after_verification,
+            folded_canonical,
+            _batch_size,
+        )) = execution
+        else {
             return Ok(None);
         };
         let expected_position_after_verification = params
@@ -251,19 +353,23 @@ impl StageOpenAiBackend {
                 InferenceError::backend("linear proposal canonical position overflow")
             })?;
         let repair = finish_linear_proposal_after_repair(callback_error, || {
-            self.trim_branch_suffix_or_retire(LinearProposalRepairParams {
-                session_id: params.session_id,
-                checkpoint_start: params.base_position,
-                checkpoint_count: verify_inputs.len(),
-                canonical_position,
-                position_after_verification,
-                sampler_history_position: params
-                    .base_position
-                    .saturating_add(u64::try_from(predictions.len()).unwrap_or(u64::MAX)),
-                sampling: params.sampling,
-                chat_sampling_metadata: params.chat_sampling_metadata,
-                prompt_token_count: params.prompt_token_count,
-            })
+            if folded_canonical == Some(canonical_position) {
+                Ok(LinearProposalRepairTiming::default())
+            } else {
+                self.trim_branch_suffix_or_retire(LinearProposalRepairParams {
+                    session_id: params.session_id,
+                    checkpoint_start: params.base_position,
+                    checkpoint_count: verify_inputs.len(),
+                    canonical_position,
+                    position_after_verification,
+                    sampler_history_position: params
+                        .base_position
+                        .saturating_add(u64::try_from(predictions.len()).unwrap_or(u64::MAX)),
+                    sampling: params.sampling,
+                    chat_sampling_metadata: params.chat_sampling_metadata,
+                    prompt_token_count: params.prompt_token_count,
+                })
+            }
         })?;
 
         if committed_tokens.is_empty() {
@@ -272,6 +378,8 @@ impl StageOpenAiBackend {
             ));
         }
 
+        let runtime_lock_hold_us =
+            verification_lock_hold_us.saturating_add(repair.runtime_lock_hold_us);
         Ok(Some(LinearProposalExecution {
             decision,
             predictions,
@@ -283,8 +391,8 @@ impl StageOpenAiBackend {
             repair_elapsed_us: repair.elapsed_us,
             runtime_lock_wait_us: verification_lock_wait_us
                 .saturating_add(repair.runtime_lock_wait_us),
-            runtime_lock_hold_us: verification_lock_hold_us
-                .saturating_add(repair.runtime_lock_hold_us),
+            runtime_lock_hold_us,
+            compute_share_us: runtime_lock_hold_us,
             runtime_lock_acquires: 1usize.saturating_add(repair.runtime_lock_acquires),
         }))
     }
@@ -309,7 +417,8 @@ impl StageOpenAiBackend {
         let chat_sampling_metadata = chat_sampling_metadata.map(str::to_string);
         if canonical_position >= position_after_verification {
             let retire_timer = Instant::now();
-            let outcome = self.iteration_scheduler.execute_runtime_timed(
+            let outcome = self.iteration_scheduler.execute_lane_runtime_timed(
+                session_id.clone(),
                 "linear-proposal-retire",
                 move |runtime| {
                     runtime
@@ -331,7 +440,8 @@ impl StageOpenAiBackend {
         }
 
         let repair_timer = Instant::now();
-        let outcome = self.iteration_scheduler.execute_runtime_timed(
+        let outcome = self.iteration_scheduler.execute_lane_runtime_timed(
+            session_id.clone(),
             "linear-proposal-repair",
             move |runtime| {
                 if let Err(error) = runtime.trim_session(&session_id, canonical_position) {
@@ -523,5 +633,43 @@ mod tests {
                 .to_string()
                 .contains("request cancelled")
         );
+    }
+
+    #[test]
+    fn folded_canonical_skips_second_lock_acquire_unless_early_stop_trims_shorter() {
+        let base = 10u64;
+        let expected_canonical = base + 3;
+        let folded_canonical = Some(expected_canonical);
+        let repair_called = Cell::new(false);
+        let timing = finish_linear_proposal_after_repair(None, || {
+            if folded_canonical == Some(expected_canonical) {
+                Ok(LinearProposalRepairTiming::default())
+            } else {
+                repair_called.set(true);
+                Ok(LinearProposalRepairTiming {
+                    runtime_lock_acquires: 1,
+                    ..LinearProposalRepairTiming::default()
+                })
+            }
+        })
+        .unwrap();
+        assert!(!repair_called.get());
+        assert_eq!(timing.runtime_lock_acquires, 0);
+
+        let early_stop_canonical = base + 1;
+        let fallback = finish_linear_proposal_after_repair(None, || {
+            if folded_canonical == Some(early_stop_canonical) {
+                Ok(LinearProposalRepairTiming::default())
+            } else {
+                repair_called.set(true);
+                Ok(LinearProposalRepairTiming {
+                    runtime_lock_acquires: 1,
+                    ..LinearProposalRepairTiming::default()
+                })
+            }
+        })
+        .unwrap();
+        assert!(repair_called.get());
+        assert_eq!(fallback.runtime_lock_acquires, 1);
     }
 }

@@ -216,6 +216,9 @@ fn modelless_backend(config: StageConfig) -> StageOpenAiBackend {
         linear_proposal_ingress: None,
         kv: None,
         iteration_scheduler,
+        speculative_block_policy: Arc::new(Mutex::new(
+            skippy_scheduler::SpeculativeBlockPolicy::new(),
+        )),
         decision_calibration: None,
     }
 }
@@ -848,6 +851,9 @@ fn local_generation_eventually_delivers_receipts_and_cleanup_survives_sink_error
         linear_proposal_ingress: None,
         kv: None,
         iteration_scheduler,
+        speculative_block_policy: Arc::new(Mutex::new(
+            skippy_scheduler::SpeculativeBlockPolicy::new(),
+        )),
         decision_calibration: None,
     };
     let sampling = SamplingConfig::default();
@@ -1081,6 +1087,9 @@ fn saturated_command_queue_defers_decode_headroom_eviction_to_first_decode_on_ti
         linear_proposal_ingress: None,
         kv: Some(kv.clone()),
         iteration_scheduler,
+        speculative_block_policy: Arc::new(Mutex::new(
+            skippy_scheduler::SpeculativeBlockPolicy::new(),
+        )),
         decision_calibration: None,
     };
 
