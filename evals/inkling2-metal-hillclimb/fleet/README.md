@@ -420,7 +420,7 @@ harness), `m3uns_profile.py` (reads the c2 job log), `m3uns_nodeprof.py` (reads 
 (rebuilds the diagnostic in plain C).
 
 ## Round 34 c6 (registered 2026-12-13T21:18Z, before its spec and before any submit): the **dispatch class** - the per-token command count of the `other` class, not another kernel shape. Round c4 closed the `iq2_xxs` id-path variants and round c5b closed the FA vec decode configurations; the next single-op row, the `q6_K` lm_head `MUL_MAT` (`ne=201024,1,1,1`, c3 rank **6**, 0.477 ms per token), runs at **775.6 GB/s** against this node's measured **811.44 GB/s** ceiling - 95.6 pct - so perfect kernel work there is worth 0.08 pct of T and the round is not spent on it. The time is in c2's classes: `other` **11.971 ms** per compute (40.7 pct of E) moving only 219.22 MB at **18.35 GB/s** with 1112 commands and 5652 nodes and 6.032 ms of encode, i.e. **11.701 ms of headroom**; `matmul` 11.881 ms at an effective 1366 GB/s (at or over the ceiling, headroom 0); `recurrent` 3.018 ms at 6.4 GB/s; `attention` 1.793 ms at 77 GB/s. Hypothesis (inferred): that class is per-command latency, not bytes, so fusing the remaining elementwise chains and collapsing the noop VIEW/RESHAPE/PERMUTE chains lifts depth-0 tokens/s by >= 1.0 pct - a 10 pct cut of the class is 1.197 ms = +4.8 pct of T. Candidate = the c1 tree plus one patch, arms `old-d7`/`new-c6-d7`/`new-c6-d0`/`old-d0`, the climb's decision rule unchanged; the patch must print its own command-count reduction so an unfired arm is visible. A NEUTRAL outcome closes the class-level path too and brings the climb to its registered stop condition.
-**Built, gated and submitted once 2026-12-13T23:21:02Z** (`job_bqqv0nm5gjvdptf`, queued at 23:28Z) - the bullet below.
+**Built, gated and submitted once 2026-12-13T23:21:02Z** (`job_bqqv0nm5gjvdptf`, queued at 23:28Z); **MEASURED AND KEPT 2026-12-14T04:46:37Z: +4.972 pct at depth 0 - the standing number is 42.253 tok/s** - the two bullets below.
 
 - c6 BUILT, GATED AND SUBMITTED ONCE (the fleet-watch-42 22:00Z pass; written 2026-12-13T23:35:17Z): the patch `dspark-c6-dispatch.patch`
   (sha256 `3a7766a38219...`, ten files, carried LAST after the fourteen) puts three dormant Metal fusions behind ONE switch
@@ -438,6 +438,20 @@ harness), `m3uns_profile.py` (reads the c2 job log), `m3uns_nodeprof.py` (reads 
   2026-12-13T23:14:54Z-23:16:49Z (failed arms 0, the ids line in all eight runs). Job `job_bqqv0nm5gjvdptf`, bundle
   `1f27d40bb9c0`, candidate tree `4c065d3a63d6` on `c1d8ffcd`; reading tool `tools/m3uns_dispatch.py` self-tested before the read. Prediction (inferred from
   the counts): about +7 to +17 pct - the job decides; standing 40.432 tok/s until it does.
+- c6 MEASURED AND KEPT (the fleet-watch-44 04:45Z pass; written 2026-12-14T05:02:06Z): `job_bqqv0nm5gjvdptf` ran 2026-12-14T03:47:28Z-04:36:40Z on
+  `macstudio-4f19n3` (266 minutes in the queue behind another workstream's older jobs - read-only, nothing touched; 49.2 minutes of run;
+  one CI macOS build co-ran on the node - not touched). Depth-0 means old 36.754 | kept 40.253 | c6 **42.253** tok/s. Decision `new-c6-d0` vs
+  `new-kept-d0`, paired per repetition: **+4.972 pct** (pairs 4.917, 5.159, 6.013, 4.174, 4.718, 4.852; se 0.247, limit 0.994; 6 of 6 pairs in favour; robust 4.97 pct) -> KEPT
+  by the rule as written. References: c6 vs old-d0 +14.965 pct; kept vs old-d0 (the round-zero drift) +9.521 pct; depth 7 with speculation
+  +1.324 pct, reported only. Against round zero (36.696) the standing number is **42.253 tok/s = +15.143 pct**; the target +50 pct = 55.044
+  is NOT reached. Proof: one `C6PROOF` line in each of the six `new-c6-d0` runs and none in any other run; per decode step 3577
+  dispatches, 336 c6 groups eliding 608 of 11473 nodes (45 command buffers). V1-V4 ok (ids `280359ac9279c7e0` in all six arms; settle
+  1988 s, load 1.2 at the end; spreads old-d7 0.7, kept-d7 0.5, kept-d0 1.7, c6-d7 0.7, c6-d0 1.3, old-d0 1.0 pct, none excluded). The prediction (+7 to +17 pct) was not met in magnitude (INFERRED: the
+  608 elided nodes are 5.3 pct of the graph; a dispatch count is not the whole of the `other` class's time). Result file
+  `record/results/m3uns-c6-m3ultra-1f27d40bb9c0.json`; MLflow run `6dc463b49ef5480f99ea9c0b1e6a4970`. ONE commit on the climb branch
+  after the verdict: `bf87613f` on `inkling2-m3uns-climb`, on top of the kept set's `4f6d1159` - the patch as measured (sha256
+  `3a7766a38219...`), a `MANIFEST.json` and a `README.md` under `evals/inkling2-metal-hillclimb/climb/m3uns-c6/`. The kept state is the
+  kept set + this patch with `GGML_METAL_C6_DISPATCH` set. Nothing is merged into PR #404.
 
 ## Round 36 (registered 2026-12-11T18:56:16Z; the round-zero job submitted 2026-12-11T19:02:54Z, ended 2026-12-11T20:40:11Z and is INVALID by V4 - the M1 Ultra
 NOT MEASURABLE under the rule as written; the climb stopped 2026-12-11T20:54:50Z, pending the operator's word): the M1 Ultra no-speculation climb, M1U-NS
