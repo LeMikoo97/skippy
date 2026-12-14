@@ -12,8 +12,24 @@ import os
 import sys
 import time
 
-sid, fp, agent = sys.argv[1], sys.argv[2], sys.argv[3]
-pred = sys.argv[4] if len(sys.argv) > 4 else None
+args = sys.argv[1:]
+# Timing expectations. Defaults are the clean case (verified right after the creation, before the successor has
+# fired, with the predecessor at its 8th run). A pass may give them explicitly when a fire of a busy agent or an
+# unregistered fire makes the clean case impossible; the values are printed with the verdict and are recorded.
+SUCC_RUNS, PRED_MIN = 0, 8
+for flag, name in (('--successor-runs', 'SUCC_RUNS'), ('--predecessor-min-runs', 'PRED_MIN')):
+    if flag in args:
+        i = args.index(flag)
+        assert i + 1 < len(args) and args[i + 1].isdigit(), ('the flag needs a number', flag)
+        if name == 'SUCC_RUNS':
+            SUCC_RUNS = int(args[i + 1])
+        else:
+            PRED_MIN = int(args[i + 1])
+        del args[i:i + 2]
+EXPLICIT = (SUCC_RUNS, PRED_MIN) != (0, 8)
+sid, fp, agent = args[0], args[1], args[2]
+pred = args[3] if len(args) > 3 else None
+print('timing expectations: successor runs == %d, predecessor runs >= %d%s' % (SUCC_RUNS, PRED_MIN, ' (GIVEN EXPLICITLY; defaults 0 and 8)' if EXPLICIT else ''))
 sp = os.path.expanduser('~/.paseo/schedules/%s.json' % sid)
 print('now', time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime()), '| schedule file mtime',
       time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime(os.stat(sp).st_mtime)))
@@ -38,7 +54,7 @@ for tag, i1, i2, j1, j2 in difflib.SequenceMatcher(None, want, got, autojunk=Fal
 print('non-equal opcodes', n)
 if n != 1 or not (want.endswith('\n') and got == want[:-1]):
     ok = False
-if s.get('id') != sid or s.get('status') != 'active' or s.get('maxRuns') != 14 or s.get('runs'):
+if s.get('id') != sid or s.get('status') != 'active' or s.get('maxRuns') != 14 or len(s.get('runs') or []) != SUCC_RUNS:
     ok = False
 if (s.get('target') or {}).get('agentId') != agent or (s.get('target') or {}).get('type') != 'agent':
     ok = False
@@ -59,7 +75,7 @@ if pred:
     pp = os.path.expanduser('~/.paseo/schedules/%s.json' % pred)
     pj = json.load(open(pp))
     print('predecessor', pred, 'runs', len(pj.get('runs') or []), [(r['scheduledFor'][11:16], r['status']) for r in (pj.get('runs') or [])][-3:])
-    if len(pj.get('runs') or []) < 8:
+    if len(pj.get('runs') or []) < PRED_MIN:
         ok = False
 print('VERIFIED' if ok else 'DIFFERENT')
 sys.exit(0 if ok else 1)

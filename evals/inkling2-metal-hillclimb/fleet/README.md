@@ -543,6 +543,29 @@ Tools: `m1u_harness.py` (the harness), `make_m1uns_r0.py` (the bundle and the sp
 per round), `m1uns_report.py` (reads the round-zero job log: the rule as written; fixed after the job - server paths with a space, the re-run offered
 only for a failed job).
 
+## Round 37 (registered in Part A 2026-12-14T11:28:22Z before the spec and the submit; the job submitted once 2026-12-14T11:29:08Z, ran 2026-12-14T11:46:18Z-2026-12-14T12:44:20Z; measured,
+recorded only - written 2026-12-14T12:51:50Z): the M6 b no-speculation climb (M6B-NS) - the round-34 c7 candidate on `macmini-2x4jx1` with the M6 b baseline taken in the same job
+
+Operator words (2026-12-14): 11:21Z "Even if you need to baseline again in m6 do that" - the round's word; 12:26Z "Just target whatever m6 is available" - from here an
+M6 spec lists BOTH M6 nodes (`macmini-2x4jx1`, the M6 b, and `macmini-gq7vhw`, the M6 a; `tools/m6_target.py`; `target.nodes` is an any-of list in the lab scheduler
+source - INFERRED to be the deployed behaviour). The co-tenant of the M6 a is never touched.
+
+- The job: the c7 spec with exactly four asserted differences (name, node, `node_hw` M6-24GB, priority 50) - `job_zfy3pf72mpxth77`, `skippy-inkling2-m6bns-c7-m6b-5e0f86e6a4a8`,
+  bundle `5e0f86e6a4a8`, candidate tree `9c80e81cb443` on `c1d8ffcd`; queued 17 minutes, ran 58.0 minutes; arms `old-d7 | new-kept-d7 | new-kept-d0 | new-c7-d7 |
+  `new-c7-d0` | `old-d0` x 6 repetitions (36 timed records); decision `new-c7-d0` vs `new-kept-d0` on the M6 b by the rule as written, RECORDED ONLY.
+- MEASURED: depth-0 means old **31.106** | kept **33.51** | c7 31.89 tok/s. Decision `new-c7-d0` vs `new-kept-d0`, paired per repetition: **-4.834 pct** (pairs -5.262, -5.051, -4.871, -4.414, -4.826, -4.578;
+  se 0.126, limit 0.967; 0 of 6 pairs in favour; robust -4.835 pct) -> REVERT (a resolving loss at depth 0): the c7 patch is dropped on the M6 b too; nothing committed,
+  nothing to PR #404. References: `new-kept-d0` vs `old-d0` +7.728 pct (se 0.203, limit 1.546; 6 of 6; robust 7.729); c7 vs old-d0 +2.52 pct; depth 7 -0.067 pct, reported only.
+- The M6 b baseline of this climb is the job's `old-d0` arm, **31.106 tok/s** at depth 0; the standing number is the kept arm (the kept set plus the c6 patch with
+  `GGML_METAL_C6_DISPATCH` set), **33.51 tok/s = +7.728 pct** over that baseline. Against the PR #404 row for the kept set without c6 (30.803 tok/s, measured 2026-12-10):
+  about +8.8 pct INFERRED, cross-job, not a decision - c6's own paired gain on the M6 b is not measured by this job (it has no c6-off arm). The numeric M6 target
+  stays the operator's.
+- Validity: V1 nine checks ok; ids `280359ac9279c7e0` in all six arms; settle 1513 s, load 0.66 at the end, records clean; spreads old-d7 0.9, kept-d7 0.8, kept-d0 2.0, c7-d7 0.8, c7-d0 1.4, old-d0 0.9 pct, none excluded. Proof: one
+  `C7PROOF` line in each of the six `new-c7-d0` runs and none in any other run; 3217 dispatches per decode step against 3579 in the kept runs (120 groups, 360 nodes elided) -
+  the same counts as on the M3 Ultra: the candidate built and fired on the M6 GPU.
+- Records: result file `record/results/m6bns-c7-m6b-5e0f86e6a4a8.json` (written once, exported to MLflow once); the trail `record/decision-trail-m6b-nospec.tsv`
+  (round zero = the job's `old-d0` arm, then round 37); Part B; the ledger. The same candidate on the M3 Ultra: REVERT, -15.282 pct (the Round 34 c7 bullet above).
+
 ## Round 29: the flash-attention vec row at the fleet point (decided on all three devices)
 
 Step 1 swept that setting on the attention kernel alone, per GPU generation, under a
