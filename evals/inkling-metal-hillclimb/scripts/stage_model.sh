@@ -9,7 +9,13 @@ stage() { # stage URL FILE SHA
   [[ -L "$MODELS/$f" ]] && rm -f "$MODELS/$f" "$MODELS/$f.ok"
   [[ -f "$MODELS/$f.ok" ]] && return 0
   if [[ ! -e "$MODELS/$f" ]]; then
-    curl -fsSL --retry 5 -C - "$url" -o "$MODELS/$f.partial" && mv "$MODELS/$f.partial" "$MODELS/$f" || return 1
+    # HTTP/2 stream resets (curl 92) are not retried by --retry, so loop and resume the partial.
+    local n=0
+    until curl -fsSL --http1.1 --retry 5 --retry-all-errors -C - "$url" -o "$MODELS/$f.partial"; do
+      n=$((n + 1)); [[ $n -ge 20 ]] && return 1
+      echo "stage: $f download attempt $n failed; resuming in 10s" >&2; sleep 10
+    done
+    mv "$MODELS/$f.partial" "$MODELS/$f" || return 1
   fi
   echo "$sha  $MODELS/$f" | shasum -a 256 -c - && touch "$MODELS/$f.ok"
 }
