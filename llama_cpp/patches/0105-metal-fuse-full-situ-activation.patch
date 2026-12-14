@@ -1,0 +1,437 @@
+From ae15190534380c9929d1ddeaabcaf1b08b4da3b7 Mon Sep 17 00:00:00 2001
+From: Skippy CI <ci@skippy.local>
+Date: Mon, 30 Nov 2026 11:42:00 +1100
+Subject: [PATCH] metal: fuse the full SiTU MoE activation into one kernel
+
+the (beta*tanh(gate/beta))*sigmoid(gate)*(lb*tanh(up/lb)) chain runs
+as the exact 9-op sequence in one pass over the strided gate/up views,
+48 calls per token; every node is identified by source links because
+the emission order varies per build. the pattern subsumes the tail
+fusion where it matches
+---
+ ggml/src/ggml-metal/ggml-metal-device.cpp |  15 +++
+ ggml/src/ggml-metal/ggml-metal-device.h   |   1 +
+ ggml/src/ggml-metal/ggml-metal-fusion.cpp | 114 ++++++++++++++++++++++
+ ggml/src/ggml-metal/ggml-metal-fusion.h   |   1 +
+ ggml/src/ggml-metal/ggml-metal-impl.h     |  12 +++
+ ggml/src/ggml-metal/ggml-metal-ops.cpp    |  67 +++++++++++++
+ ggml/src/ggml-metal/ggml-metal-ops.h      |   1 +
+ ggml/src/ggml-metal/kernels/misc.metal    |  34 +++++++
+ tests/test-backend-ops.cpp                |  40 ++++++++
+ 9 files changed, 285 insertions(+)
+
+diff --git a/ggml/src/ggml-metal/ggml-metal-device.cpp b/ggml/src/ggml-metal/ggml-metal-device.cpp
+index 540d37ac5..8ea63d44e 100644
+--- a/ggml/src/ggml-metal/ggml-metal-device.cpp
++++ b/ggml/src/ggml-metal/ggml-metal-device.cpp
+@@ -2622,6 +2622,21 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_sigmoid_mul(ggml
+     return res;
+ }
+ 
++ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_situ(ggml_metal_library_t lib) {
++    char base[256];
++    char name[256];
++
++    snprintf(base, 256, "%s", "kernel_situ_f32");
++    snprintf(name, 256, "%s", base);
++
++    ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
++    if (!res.pipeline) {
++        res = ggml_metal_library_compile_pipeline(lib, base, name, nullptr);
++    }
++
++    return res;
++}
++
+ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_situ_tail(ggml_metal_library_t lib) {
+     char base[256];
+     char name[256];
+diff --git a/ggml/src/ggml-metal/ggml-metal-device.h b/ggml/src/ggml-metal/ggml-metal-device.h
+index 9239a0ac3..809433d1e 100644
+--- a/ggml/src/ggml-metal/ggml-metal-device.h
++++ b/ggml/src/ggml-metal/ggml-metal-device.h
+@@ -175,6 +175,7 @@ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_sqr
+ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_l2clip            (ggml_metal_library_t lib);
+ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_add_scale           (ggml_metal_library_t lib);
+ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_situ_tail          (ggml_metal_library_t lib);
++struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_situ                (ggml_metal_library_t lib);
+ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_sigmoid_mul        (ggml_metal_library_t lib);
+ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_sqr_sum             (ggml_metal_library_t lib);
+ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_conv_2d           (ggml_metal_library_t lib, const struct ggml_tensor * op);
+diff --git a/ggml/src/ggml-metal/ggml-metal-fusion.cpp b/ggml/src/ggml-metal/ggml-metal-fusion.cpp
+index fc4d81a37..cabbb4bff 100644
+--- a/ggml/src/ggml-metal/ggml-metal-fusion.cpp
++++ b/ggml/src/ggml-metal/ggml-metal-fusion.cpp
+@@ -543,6 +543,114 @@ static bool ggml_metal_fusion_check_situ_tail(
+     return true;
+ }
+ 
++// SCALE + TANH + SIGMOID + SCALE + SCALE + TANH + MUL + SCALE + MUL: the full SiTU MoE
++// activation, out = (beta*tanh(gate/beta))*sigmoid(gate)*(lb*tanh(up/lb)). the emission
++// order varies per build and the operands are strided views, so every node is identified
++// by its source links
++static bool ggml_metal_fusion_check_situ(
++        const ggml_metal_fusion       * fusion,
++        const ggml_tensor * const     * nodes,
++        const ggml_cgraph             * gf,
++        const int                     * node_idxs,
++              int                       idx,
++              ggml_metal_fusion_mode    mode) {
++    GGML_UNUSED(fusion);
++
++    const ggml_tensor * n_a = nodes[0]; // SCALE gate 1/beta
++    const ggml_tensor * u1 = nodes[1];
++    const ggml_tensor * u2 = nodes[2];
++    const ggml_tensor * s1 = nodes[3];
++    const ggml_tensor * s2 = nodes[4];
++    const ggml_tensor * n5 = nodes[5]; // UNARY tanh of the scaled up
++    const ggml_tensor * n6 = nodes[6]; // MUL act*sig
++    const ggml_tensor * n7 = nodes[7]; // SCALE lb
++    const ggml_tensor * n8 = nodes[8]; // MUL out
++
++    if (n_a->op != GGML_OP_SCALE || s1->op != GGML_OP_SCALE || s2->op != GGML_OP_SCALE || n7->op != GGML_OP_SCALE) {
++        return false;
++    }
++    if (n6->op != GGML_OP_MUL || n8->op != GGML_OP_MUL) {
++        return false;
++    }
++
++    const ggml_tensor * gate = n_a->src[0];
++
++    // the tanh reads the scaled gate, the sigmoid the raw gate, in either order
++    const ggml_tensor * tanh_g = u1->src[0] == n_a ? u1 : u2->src[0] == n_a ? u2 : nullptr;
++    const ggml_tensor * sig    = u1->src[0] == gate ? u1 : u2->src[0] == gate ? u2 : nullptr;
++    if (!tanh_g || !sig || tanh_g == sig) {
++        return false;
++    }
++    if (ggml_get_unary_op(tanh_g) != GGML_UNARY_OP_TANH || ggml_get_unary_op(sig) != GGML_UNARY_OP_SIGMOID) {
++        return false;
++    }
++
++    // the tanh outer scale reads tanh_g; the up inner scale reads an external operand
++    const ggml_tensor * beta_s = s1->src[0] == tanh_g ? s1 : s2->src[0] == tanh_g ? s2 : nullptr;
++    const ggml_tensor * up_s   = beta_s == s1 ? s2 : s1;
++    if (!beta_s) {
++        return false;
++    }
++
++    const ggml_tensor * up = up_s->src[0];
++    if (up == tanh_g || up == n_a || up == gate || up == sig) {
++        return false;
++    }
++
++    if (n5->op != GGML_OP_UNARY || ggml_get_unary_op(n5) != GGML_UNARY_OP_TANH || n5->src[0] != up_s) {
++        return false;
++    }
++    if (n7->src[0] != n5) {
++        return false;
++    }
++    if ((n6->src[0] != beta_s || n6->src[1] != sig) && (n6->src[0] != sig || n6->src[1] != beta_s)) {
++        return false;
++    }
++    if ((n8->src[0] != n6 || n8->src[1] != n7) && (n8->src[0] != n7 || n8->src[1] != n6)) {
++        return false;
++    }
++
++    for (const ggml_tensor * t : {n_a, beta_s, up_s, n6, n7, n8}) {
++        if (t->type != GGML_TYPE_F32 || t->ne[2] != 1 || t->ne[3] != 1 || !ggml_is_contiguous(t)) {
++            return false;
++        }
++    }
++    if (!ggml_are_same_shape(n_a, up_s) || !ggml_are_same_shape(n_a, n8)) {
++        return false;
++    }
++
++    if (gate->type != GGML_TYPE_F32 || up->type != GGML_TYPE_F32 ||
++        !ggml_is_contiguous_rows(gate) || !ggml_is_contiguous_rows(up) ||
++        !ggml_are_same_shape(gate, n_a) || !ggml_are_same_shape(up, up_s)) {
++        return false;
++    }
++
++    const int raw_idxs[9] = {
++        node_idxs[idx + 0], node_idxs[idx + 1], node_idxs[idx + 2],
++        node_idxs[idx + 3], node_idxs[idx + 4], node_idxs[idx + 5],
++        node_idxs[idx + 6], node_idxs[idx + 7], node_idxs[idx + 8],
++    };
++
++    const ggml_op ops[9] = {
++        GGML_OP_SCALE, GGML_OP_UNARY, GGML_OP_UNARY, GGML_OP_SCALE, GGML_OP_SCALE,
++        GGML_OP_UNARY, GGML_OP_MUL, GGML_OP_SCALE, GGML_OP_MUL,
++    };
++
++    const int outputs[1] = { node_idxs[idx + 8] };
++
++    if (!ggml_can_fuse_subgraph_ext(gf, raw_idxs, 9, ops, outputs, 1)) {
++        return false;
++    }
++
++    if (mode == GGML_METAL_FUSION_FULL) {
++        if (!gate->data || !up->data || !n8->data) {
++            return false;
++        }
++    }
++
++    return true;
++}
++
+ // MUL + SQR + SUM_ROWS (or SQR + SUM_ROWS without the scale): the row L2-clip
+ // prelude, absorbed g13-style into one kernel. the square is reduced in the kernel with
+ // the exact thread layout of kernel_sum_rows_impl, so the sum is bit-identical; the square
+@@ -1310,6 +1418,10 @@ static const std::vector<ggml_op> ops_l2clip  = {
+ };
+ static const std::vector<ggml_op> ops_add_scale  = { GGML_OP_ADD, GGML_OP_SCALE };
+ static const std::vector<ggml_op> ops_situ_tail = { GGML_OP_MUL, GGML_OP_SCALE, GGML_OP_MUL };
++static const std::vector<ggml_op> ops_situ = {
++    GGML_OP_SCALE, GGML_OP_UNARY, GGML_OP_UNARY, GGML_OP_SCALE, GGML_OP_SCALE,
++    GGML_OP_UNARY, GGML_OP_MUL, GGML_OP_SCALE, GGML_OP_MUL
++};
+ static const std::vector<ggml_op> ops_sigmoid_mul = { GGML_OP_UNARY, GGML_OP_MUL };
+ static const std::vector<ggml_op> ops_mul_sqr_sum = { GGML_OP_MUL, GGML_OP_SQR, GGML_OP_SUM_ROWS };
+ static const std::vector<ggml_op> ops_sqr_sum     = { GGML_OP_SQR, GGML_OP_SUM_ROWS };
+@@ -1409,6 +1521,8 @@ static const std::vector<ggml_metal_fusion> ggml_metal_fusions = {
+ 
+     { GGML_METAL_FUSION_SITU_TAIL, ops_situ_tail, {}, true, ggml_metal_fusion_check_situ_tail },
+ 
++    { GGML_METAL_FUSION_SITU, ops_situ, {}, true, ggml_metal_fusion_check_situ },
++
+     { GGML_METAL_FUSION_SIGMOID_MUL, ops_sigmoid_mul, {}, false, ggml_metal_fusion_check_sigmoid_mul },
+ 
+     { GGML_METAL_FUSION_MUL_SQR_SUM, ops_mul_sqr_sum, {0}, true, ggml_metal_fusion_check_sqr_sum },
+diff --git a/ggml/src/ggml-metal/ggml-metal-fusion.h b/ggml/src/ggml-metal/ggml-metal-fusion.h
+index 8263fc3de..07fc19a36 100644
+--- a/ggml/src/ggml-metal/ggml-metal-fusion.h
++++ b/ggml/src/ggml-metal/ggml-metal-fusion.h
+@@ -51,6 +51,7 @@ typedef enum ggml_metal_fusion_id {
+     GGML_METAL_FUSION_MUL_SQR_SUM, // MUL + SQR + SUM_ROWS (product kept, square reduced in-kernel)
+     GGML_METAL_FUSION_SQR_SUM,     // SQR + SUM_ROWS (square reduced in-kernel)
+     GGML_METAL_FUSION_SITU_TAIL,  // MUL + SCALE + MUL (SiTU epilogue: act*sig * lb*tanh_up)
++    GGML_METAL_FUSION_SITU,        // SCALE+TANH+SIGMOID+SCALE+SCALE+TANH+MUL+SCALE+MUL (full SiTU MoE activation)
+ } ggml_metal_fusion_id;
+ 
+ struct ggml_metal_fusion; // defined in ggml-metal-fusion.cpp
+diff --git a/ggml/src/ggml-metal/ggml-metal-impl.h b/ggml/src/ggml-metal/ggml-metal-impl.h
+index 4b59ba457..73b5afeab 100644
+--- a/ggml/src/ggml-metal/ggml-metal-impl.h
++++ b/ggml/src/ggml-metal/ggml-metal-impl.h
+@@ -797,6 +797,18 @@ typedef struct {
+     float    lb;     // up outer scale (linear_beta)
+ } ggml_metal_kargs_situ_tail;
+ 
++typedef struct {
++    int32_t  ne00;   // row width
++    int32_t  ne01;
++    uint64_t nb01g;  // gate row stride (bytes), rows may be strided views
++    uint64_t nb01u;  // up row stride (bytes)
++    uint64_t dst01;  // output row stride (bytes)
++    float    s0;     // gate inner scale (1/beta)
++    float    b0;     // gate outer scale (beta)
++    float    s1;     // up inner scale (1/linear_beta)
++    float    b1;     // up outer scale (linear_beta)
++} ggml_metal_kargs_situ;
++
+ typedef struct {
+     int32_t  IC;
+     int32_t  IH;
+diff --git a/ggml/src/ggml-metal/ggml-metal-ops.cpp b/ggml/src/ggml-metal/ggml-metal-ops.cpp
+index 0410c65f6..534f9957c 100644
+--- a/ggml/src/ggml-metal/ggml-metal-ops.cpp
++++ b/ggml/src/ggml-metal/ggml-metal-ops.cpp
+@@ -914,6 +914,16 @@ int ggml_metal_op_unary(ggml_metal_op_t ctx, int idx) {
+         }
+     }
+ 
++    // the full SiTU MoE activation anchors at the leading gate scale
++    if (op->op == GGML_OP_SCALE && ctx->use_fusion()) {
++        int n = 1;
++        const ggml_metal_fusion * fusion = ctx->can_fuse(idx, GGML_METAL_FUSION_FULL, &n);
++        if (fusion && ggml_metal_fusion_get_id(fusion) == GGML_METAL_FUSION_SITU) {
++            ctx->count_fusions(fusion);
++            return ggml_metal_op_situ_fused(ctx, idx);
++        }
++    }
++
+     ggml_metal_library_t lib = ctx->lib;
+     ggml_metal_encoder_t enc = ctx->enc;
+ 
+@@ -5889,6 +5899,63 @@ int ggml_metal_op_situ_tail_fused(ggml_metal_op_t ctx, int idx) {
+     return 3;
+ }
+ 
++int ggml_metal_op_situ_fused(ggml_metal_op_t ctx, int idx) {
++    ggml_metal_library_t lib = ctx->lib;
++    ggml_metal_encoder_t enc = ctx->enc;
++
++    const ggml_tensor * n_a = ctx->node(idx + 0);
++    const ggml_tensor * u1  = ctx->node(idx + 1);
++    const ggml_tensor * u2  = ctx->node(idx + 2);
++    const ggml_tensor * s1  = ctx->node(idx + 3);
++    const ggml_tensor * s2  = ctx->node(idx + 4);
++    const ggml_tensor * n7  = ctx->node(idx + 7);
++    ggml_tensor *       n8  = ctx->node(idx + 8);
++
++    const ggml_tensor * gate = n_a->src[0];
++
++    const ggml_tensor * tanh_g = u1->src[0] == n_a ? u1 : u2;
++    const ggml_tensor * beta_s  = s1->src[0] == tanh_g ? s1 : s2;
++    const ggml_tensor * up_s    = beta_s == s1 ? s2 : s1;
++    const ggml_tensor * up      = up_s->src[0];
++
++    // the encode loop pre-checked the leading scale only, check the rest
++    for (int i = 1; i < 9; ++i) {
++        if (!ggml_metal_op_concurrency_check(ctx, ctx->node(idx + i))) {
++            ggml_metal_op_concurrency_reset(ctx);
++
++            break;
++        }
++    }
++
++    ggml_metal_kargs_situ args = {
++        /*.ne00  =*/ (int32_t) n8->ne[0],
++        /*.ne01  =*/ (int32_t) n8->ne[1],
++        /*.nb01g =*/ gate->nb[1],
++        /*.nb01u =*/ up->nb[1],
++        /*.dst01 =*/ n8->nb[1],
++        /*.s0    =*/ ggml_get_op_params_f32(n_a, 0),
++        /*.b0    =*/ ggml_get_op_params_f32(beta_s, 0),
++        /*.s1    =*/ ggml_get_op_params_f32(up_s, 0),
++        /*.b1    =*/ ggml_get_op_params_f32(n7, 0),
++    };
++
++    auto pipeline = ggml_metal_library_get_pipeline_situ(lib);
++
++    ggml_metal_encoder_set_pipeline(enc, pipeline);
++    ggml_metal_encoder_set_bytes   (enc, &args, sizeof(args), 0);
++    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(gate), 1);
++    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(up),   2);
++    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(n8),    3);
++
++    const int total = (int) ggml_nelements(n8);
++    const int nth = 256;
++    const int ntg = (total + nth - 1) / nth;
++    ggml_metal_encoder_dispatch_threadgroups(enc, ntg, 1, 1, nth, 1, 1);
++
++    return 9;
++}
++
++
+ 
+ int ggml_metal_op_sigmoid_mul_fused(ggml_metal_op_t ctx, int idx) {
+     ggml_metal_library_t lib = ctx->lib;
+diff --git a/ggml/src/ggml-metal/ggml-metal-ops.h b/ggml/src/ggml-metal/ggml-metal-ops.h
+index fc77959b9..acf502a7e 100644
+--- a/ggml/src/ggml-metal/ggml-metal-ops.h
++++ b/ggml/src/ggml-metal/ggml-metal-ops.h
+@@ -105,6 +105,7 @@ int ggml_metal_op_mul_sqr_fused     (ggml_metal_op_t ctx, int idx);
+ int ggml_metal_op_l2clip_fused      (ggml_metal_op_t ctx, int idx);
+ int ggml_metal_op_add_scale_fused    (ggml_metal_op_t ctx, int idx);
+ int ggml_metal_op_situ_tail_fused   (ggml_metal_op_t ctx, int idx);
++int ggml_metal_op_situ_fused        (ggml_metal_op_t ctx, int idx);
+ int ggml_metal_op_sigmoid_mul_fused  (ggml_metal_op_t ctx, int idx);
+ int ggml_metal_op_sqr_sum_fused     (ggml_metal_op_t ctx, int idx);
+ int ggml_metal_op_upscale           (ggml_metal_op_t ctx, int idx);
+diff --git a/ggml/src/ggml-metal/kernels/misc.metal b/ggml/src/ggml-metal/kernels/misc.metal
+index 1871ff50e..10e4d6a2e 100644
+--- a/ggml/src/ggml-metal/kernels/misc.metal
++++ b/ggml/src/ggml-metal/kernels/misc.metal
+@@ -573,6 +573,40 @@ kernel void kernel_mul_sqr_f32(
+     z[i0] = v * v;
+ }
+ 
++// full SiTU MoE activation (inkling2): out = (b0*tanh(g*s0))*sigmoid(g) * (b1*tanh(u*s1)),
++// the exact 9-op chain in one pass over the strided gate/up views; every op is a mul or
++// a transcendental, so the op order matches the unfused chain bit-identically
++kernel void kernel_situ_f32(
++        constant ggml_metal_kargs_situ & args,
++        device const char * src_gate,
++        device const char * src_up,
++        device       char * dst,
++        uint tgpig [[threadgroup_position_in_grid]],
++        uint tpitg [[thread_position_in_threadgroup]],
++        uint ntg   [[threads_per_threadgroup]]) {
++
++    const int idx = tgpig * ntg + tpitg;
++    if (idx >= args.ne00 * args.ne01) {
++        return;
++    }
++
++    const int i0 = idx % args.ne00;
++    const int i1 = idx / args.ne00;
++
++    device const float * g = (device const float *) (src_gate + i1*args.nb01g);
++    device const float * u = (device const float *) (src_up   + i1*args.nb01u);
++    device       float * d = (device       float *) (dst      + i1*args.dst01);
++
++    const float t = args.s0 * g[i0];
++    const float a = args.b0 * precise::tanh(t);
++    const float s = 1 / (1 + exp(-g[i0]));
++    const float m = a * s;
++    const float w = args.s1 * u[i0];
++    const float v = args.b1 * precise::tanh(w);
++
++    d[i0] = m * v;
++}
++
+ // SiTU epilogue (inkling2): out = (act*sig) * (lb*tanh_up), the exact MUL + SCALE + MUL
+ // chain in one pass; all muls, no transcendental, so the op order matches the unfused
+ // chain bit-identically
+diff --git a/tests/test-backend-ops.cpp b/tests/test-backend-ops.cpp
+index 7f51341ac..dc85db069 100644
+--- a/tests/test-backend-ops.cpp
++++ b/tests/test-backend-ops.cpp
+@@ -5235,6 +5235,42 @@ struct test_gate_mul_fuse : public test_case {
+ 
+ // SiTU epilogue (inkling2): out = (act*sig)*(lb*tanh_up). The Metal backend fuses
+ // the exact MUL + SCALE + MUL chain into one kernel.
++// Full SiTU MoE activation (inkling2): out = (beta*tanh(g/beta))*sigmoid(g)*(lb*tanh(up/lb)).
++// The Metal backend fuses the exact 9-op chain into one kernel.
++struct test_situ_fuse : public test_case {
++    const std::array<int64_t, 3> ne;
++
++    std::string op_desc(ggml_tensor * t) override {
++        GGML_UNUSED(t);
++        return "SITU_FUSE";
++    }
++
++    bool run_whole_graph() override { return true; }
++
++    std::string vars() override {
++        return VARS_TO_STR1(ne);
++    }
++
++    test_situ_fuse(std::array<int64_t, 3> ne = {1152, 8, 1})
++        : ne(ne) {}
++
++    ggml_tensor * build_graph(ggml_context * ctx) override {
++        ggml_tensor * gate = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, ne[0], ne[1], ne[2]);
++        ggml_tensor * up   = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, ne[0], ne[1], ne[2]);
++        ggml_set_name(gate, "gate");
++        ggml_set_name(up, "up");
++
++        const float beta = 1.48f, lb = 0.85f;
++        ggml_tensor * act = ggml_scale(ctx, ggml_tanh(ctx, ggml_scale(ctx, gate, 1.0f/beta)), beta);
++        act = ggml_mul(ctx, act, ggml_sigmoid(ctx, gate));
++        up = ggml_scale(ctx, ggml_tanh(ctx, ggml_scale(ctx, up, 1.0f/lb)), lb);
++        ggml_tensor * out = ggml_mul(ctx, act, up);
++        ggml_set_name(out, "out");
++
++        return out;
++    }
++};
++
+ struct test_situ_tail_fuse : public test_case {
+     const std::array<int64_t, 3> ne;
+ 
+@@ -12599,6 +12635,10 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+     // SiTU epilogue (inkling2): 48 per token
+     test_cases.emplace_back(new test_situ_tail_fuse({1152, 8, 1}));
+     test_cases.emplace_back(new test_situ_tail_fuse({1152, 1, 2}));   // ne[2] > 1: must not fuse
++    // full SiTU MoE activation: 48 per token
++    test_cases.emplace_back(new test_situ_fuse({1152, 8, 1}));
++    test_cases.emplace_back(new test_situ_fuse({1152, 24, 1}));
++    test_cases.emplace_back(new test_situ_fuse({1152, 1, 2}));   // ne[2] > 1: must not fuse
+     // attention output gate (inkling2): one per layer visit
+     test_cases.emplace_back(new test_gate_mul_fuse({2304, 1, 1}));   // c1 gate
+     test_cases.emplace_back(new test_gate_mul_fuse({2304, 7, 1}));   // multi-row
+-- 
+2.56.0
+
