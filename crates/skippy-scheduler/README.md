@@ -52,6 +52,24 @@ enqueue-time score and is emitted as stale-fallback telemetry. New arrivals may
 re-rank the remaining queue. This request radix is scheduling-only and never
 changes unified-cache recency.
 
+## Speculative scheduling and adaptive block sizing
+
+- **`step_plan` verify windows:** `GeneratingRequest` carries a typed
+  `GenerationMode` (`SingleToken` or `VerifyWindow`), `StepLimits` carries
+  `VerifyBatchCapability`, `StepShape` tracks `verify_requests` and
+  `verify_rows`, and `StepCostTerms::per_verify_row` prices verification rows
+  without altering single-token plans when `verify_rows == 0`.
+- **Typed speculative policies (`speculative`):** `SpeculativeBlockPolicy`
+  holds instance-owned cost regression, per-position conditional acceptance,
+  and 8-window-per-lane cohort width alignment (no process-global `OnceLock`
+  registries). `AdaptiveBlockSession` tracks per-request load epochs and
+  probes (`limit == 0` is a strict no-op; load transitions preserve acceptance
+  while skipping cross-load timings). `DraftPlan::new` plans ragged multi-lane
+  draft batches, `VerifyBatchSelection::select_with_singleton_skip` selects
+  equal-width verify batches with starvation-free singleton-head skipping and
+  per-session FIFO ordering, and `speculative_gather_window` caps speculative
+  coalescing waits at 300 microseconds.
+
 ## License
 
 Licensed under Apache-2.0.
