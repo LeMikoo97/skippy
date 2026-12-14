@@ -75,6 +75,7 @@ attached. Put the rule in the error message.
 | allocation in the OOM arm of a `noexcept` barrier (P2-11, `run_pass` trap) | failure needed text to exist | **T9 `Failure<Code>::out_of_memory()`** — a code with no text |
 | `BackendId{"metal"}` in six places; cache key missing fields (P1-6) | strong type with a public string constructor | **T10 `StageRequest` + private `BackendId`** |
 | `data + row * dims` arithmetic (P2-4) | raw pointer maths | **T11 `std::mdspan`** |
+| `AsrModel::open(string_view path, string_view device)` needed a `bugprone-easily-swappable-parameters` NOLINT; `load_model`, `StagedModel::open`, `StageChain::open`, `probe::Mapping` and `probe::file_stamp` take bare `std::string` paths (Windows ANSI-codepage corruption, and a leaf helper for every file call); `""`/`"auto"`/`"MTL0"` for device and `""`/`"auto"`/`"en"` for language encode sum types in prose | bare `std::string` / `std::string_view` stood in for distinct domain concepts — filesystem paths, backend device selectors, language requests | **T12 `std::filesystem::path` + closed selectors (`DeviceSelector`, `LanguageRequest`)** — strings are not types |
 
 ---
 
@@ -571,6 +572,136 @@ the ASan build) instead of a silent read.
 
 ---
 
+## T12 — Strings are not types: `std::filesystem::path` and closed domain selectors at the boundary
+
+The rule, plainly: `std::string` and `std::string_view` represent arbitrary
+human text — a prompt, a query, a document, an error message. They never
+represent a filesystem path, a backend device selector, or a closed
+enum-with-escape-hatch. Today they stand in for all three. `AsrModel::open`
+takes `(std::string_view path, std::string_view device)`
+(`include/llama/asr.h:82`), so it compiles with its arguments swapped and
+carries a `NOLINTNEXTLINE(bugprone-easily-swappable-parameters)` to say so
+(`src/llama/asr.cpp:339`). The path reaches `load_model` as
+`ModelConfig::path`, a `std::string` (`include/runtime.h:60`), and reaches
+`StagedModel::open(const std::string& path, …)` (`include/llama/staged.h:68`),
+`StageChain::open(const std::string& path, …)`
+(`include/llama/stage_chain.h:40`), `LlamaBackend::plan_model_stages(const
+std::string& path, …)` (`include/llama/backend.h:229`), `probe::Mapping(const
+std::string&)` (`include/llama/model_inventory.h:85`) and
+`probe::file_stamp(const std::string&)` (`:43`) as bytes. On Windows the CRT
+decodes those bytes in the ANSI code page, so a non-ASCII model directory is
+corrupted before any of them sees it — and the tempting fix is a leaf helper
+at each call site, one `string_view`-to-`path` conversion per `file_size`,
+`last_write_time` and `open`, which is the shape this design retires rather
+than codifies.
+
+**Paths.** A filesystem path crosses the C++ façade as
+`const std::filesystem::path&`: `load_model`, `StagedModel::open`,
+`StageChain::open`, `AsrModel::open`, `LlamaBackend::plan_model_stages`,
+`probe::Mapping`, `probe::file_stamp`. The UTF-8 → `char8_t` →
+`std::filesystem::path` conversion happens **once**, where untyped wire text
+enters: `skippy-api-rs/skippy-sys/cpp/bridge.cpp`, from the `rust::Str` that
+cxx hands over (`const std::string model_path(path);` is the line each
+entry point replaces), and each CLI `main` under `tools/`, from `argv`. Never
+in a shared `include/` helper, never at a leaf `file_size` call. From there
+the path's own encoding does the work on every OS: Windows converts through
+UTF-16 `wchar_t` at construction, so `std::filesystem::file_size(path)`,
+`std::filesystem::last_write_time(path)` — and, once `probe::Mapping` is cut
+along the platform seam (`cards/PLATFORM.md`, issue 1), `CreateFileW(path.c_str(), …)`
+— need no helper at all. The memo key `file_stamp` builds stays the path's
+own `u8string()`.
+
+```cpp
+// include/llama/asr.h — the path is a path; the device and the language are closed selectors
+class DeviceSelector {
+public:
+    static constexpr DeviceSelector cpu() noexcept { return {Kind::Cpu, {}}; }       // was ""
+    static constexpr DeviceSelector first_gpu() noexcept { return {Kind::FirstGpu, {}}; } // was "auto"
+    // The one parse: validated against ggml's device table (choose_device today), else a typed failure.
+    [[nodiscard]] static std::expected<DeviceSelector, AsrError> named(std::string_view backend_device) noexcept;
+private:
+    enum class Kind : std::uint8_t { Cpu, FirstGpu, Named };
+    Kind kind_;
+    std::string name_;   // empty unless Named
+};
+
+class LanguageRequest {
+public:
+    static constexpr LanguageRequest detect() noexcept { return {false, {}}; }         // was "" / "auto"
+    // The one parse: a tag whisper.cpp's table knows (whisper_lang_id), else a typed failure.
+    [[nodiscard]] static std::expected<LanguageRequest, AsrError>
+    tagged(std::string_view iso_639_1, bool multilingual) noexcept;
+    [[nodiscard]] constexpr std::string_view tag() const noexcept;                     // "en" for detect() on an English-only model
+private:
+    LanguageRequest(bool detect, std::string tag) noexcept;
+    bool detect_;
+    std::string tag_;
+};
+
+class AsrModel {
+public:
+    [[nodiscard]] static std::expected<AsrModel, AsrError>
+    open(const std::filesystem::path& path, DeviceSelector device);
+    // The retired spelling: deleted, not NOLINTed.
+    static std::expected<AsrModel, AsrError> open(std::string_view, std::string_view)
+        SKIPPY_DELETE("a path is a std::filesystem::path and a device is a DeviceSelector; see T12");
+};
+```
+
+**Selectors.** The closed sum types that prose encodes today become typed.
+`device` — `""` the CPU backend, `"auto"` the first GPU, `"MTL0"`/`"CUDA0"` a
+named ggml device (`src/llama/asr.cpp:108-128`) — is `DeviceSelector`, whose
+`named()` is the one place the string is compared against ggml's device table.
+`language` — `""` or `"auto"` to detect, otherwise an ISO 639-1 tag such as
+`"en"` (`include/asr.h:70`, resolved at `src/asr.cpp:50-51`) — is
+`LanguageRequest`, whose `tagged()` is the one place the tag is checked
+against whisper.cpp's `whisper_lang_id`. `choose_device` and
+`resolve_asr_language` stop being string comparers and become the
+constructors that reject, and the `NOLINTNEXTLINE(bugprone-easily-swappable-parameters)`
+on `AsrModel::open` retires by construction: two distinct types cannot swap.
+The bridge keeps `&str` on its Rust side (`skippy-api-rs/skippy-sys/src/lib.rs`:
+`fn load_model(self: Pin<&mut Bridge>, path: &str)`); the C++ side converts on
+entry and nothing below it sees text.
+
+**Contracts** (rung 1 is the deleted overload on every retired pair; rung 2
+is pinned in `tests/type_contracts_test.cpp` through concepts, because an
+invalid expression in a concrete requires-expression is a hard error, not
+`false` — the file says so itself at `tests/type_contracts_test.cpp:73-79`, and
+`ConfigsOfTemporary` is the shape):
+
+```cpp
+static_assert(!std::is_constructible_v<DeviceSelector, std::string_view>);
+static_assert(!std::is_constructible_v<LanguageRequest, std::string_view>);
+template <typename P, typename D> concept AsrOpensWith = requires(P p, D d) { AsrModel::open(p, d); };
+template <typename P> concept ChainOpensWith  = requires(P p, std::span<const LayerRange> r) { StageChain::open(p, r); };
+template <typename P> concept MapsFrom       = requires(P p) { probe::Mapping{p}; };
+static_assert(!AsrOpensWith<std::string_view, std::string_view>);   // the swapped-call shape is gone
+static_assert(!AsrOpensWith<std::filesystem::path, std::string_view>); // a device is never text
+static_assert(AsrOpensWith<std::filesystem::path, DeviceSelector>);
+static_assert(!ChainOpensWith<std::string>);
+static_assert(!ChainOpensWith<std::string_view>);
+static_assert(ChainOpensWith<std::filesystem::path>);
+static_assert(!MapsFrom<std::string>);
+static_assert(MapsFrom<std::filesystem::path>);
+```
+
+The path pins hold only because of the deleted overloads, and that is the
+point of rung 1 here: `std::filesystem::path` converts implicitly from
+`std::string`, `std::string_view` and `const char*` through the native narrow
+encoding, so a `const std::filesystem::path&` parameter on its own still
+accepts text — a concept probe `requires(P p) { open(p, ranges); }` is
+satisfied with `P = std::string` against a bare path parameter — and on
+Windows still decodes it in the ANSI code page. A
+`SKIPPY_DELETE`d `(const std::string& …)` / `(std::string_view …)` overload
+wins overload resolution against the user conversion, so the call fails with
+the reason string instead of silently converting (checked on this tree's
+toolchain, Apple clang 21, C++23). Each deleted overload lands in the same
+commit as the `const std::filesystem::path&` one it guards, once that entry
+point's callers in `tools/` and the bridge pass a path (house rule,
+TYPE-RULES.md §1: a `SKIPPY_DELETE` lands together with a site that uses it).
+
+---
+
 ## The contracts file
 
 `tests/type_contracts_test.cpp` compiles with the mocked suite and contains
@@ -598,3 +729,6 @@ change. The order for when the designs are picked up again:
 5. `StageRequest` (P1-6), `mdspan`, `WireScalar`.
 6. The `skippy_bytes_ref` / `skippy_runtime_config_v2` upstream patch rides
    the llama.cpp rebase queue, not this tree's commit order.
+7. T12 path & selector typing (`std::filesystem::path`, `DeviceSelector`,
+   `LanguageRequest` — retires stringly-typed path/device/language APIs and
+   their swappable-parameter NOLINTs).

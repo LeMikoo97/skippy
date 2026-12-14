@@ -1,0 +1,73 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: James Dumay <jameswdumay@gmail.com>
+Date: Sat, 12 Dec 2026 14:11:26 +1100
+Subject: [PATCH] common: parse implicit muse-glimmer reasoning continuations
+ and turn tokens
+
+Allow muse-glimmer's PEG parser to handle checkpoints that continue
+directly into the reasoning body after the assistant generation prompt,
+while preserving token-aware matching on <|message|>, <|eom|>, and <|eot|>
+boundaries across reasoning and final-answer rules.
+---
+ common/parsers/muse-glimmer.cpp | 10 +++++++---
+ tests/test-chat.cpp             |  6 ++++++
+ 2 files changed, 13 insertions(+), 3 deletions(-)
+
+diff --git a/common/parsers/muse-glimmer.cpp b/common/parsers/muse-glimmer.cpp
+index a1ee40f49..85e67fad9 100644
+--- a/common/parsers/muse-glimmer.cpp
++++ b/common/parsers/muse-glimmer.cpp
+@@ -17,7 +17,7 @@ common_chat_params common_chat_params_init_muse_glimmer(const common_chat_templa
+     data.supports_thinking = true;
+ 
+     data.preserved_tokens = {
+-        "<|start|>", "<|message|>", "<|eom|>",
++        "<|start|>", "<|message|>", "<|eom|>", "<|eot|>",
+         // ATEM tool-call markup emitted on " to=<tool>" turns.
+         "<atem:function_calls>", "<atem:invoke", "<atem:parameter", "</atem:parameter>",
+         "</atem:invoke>", "</atem:function_calls>",
+@@ -52,6 +52,7 @@ common_chat_params common_chat_params_init_muse_glimmer(const common_chat_templa
+         auto start_token = p.token("<|start|>");
+         auto message     = p.token("<|message|>");
+         auto eom         = p.token("<|eom|>");
++        auto eot         = p.token("<|eot|>");
+         auto start       = p.rule("start", start_token + p.literal("assistant"));
+ 
+         if (!extract_reasoning && !include_grammar) {
+@@ -59,14 +60,17 @@ common_chat_params common_chat_params_init_muse_glimmer(const common_chat_templa
+         }
+ 
+         if (extract_reasoning) {
+-            p.rule("analysis", p.literal(" to=self") + message + p.reasoning(p.until(eom)) + eom);
++            // Some checkpoints continue directly into the reasoning body
++            // after the assistant generation prefix.
++            auto reasoning_route = (p.literal(" to=self") + message) | p.negate(p.literal(" to="));
++            p.rule("analysis", reasoning_route + p.reasoning(p.until(eom)) + eom);
+         } else {
+             p.rule("analysis", p.literal(" to=self") + message + p.content(p.until(eom)) + eom);
+         }
+         auto analysis = p.ref("analysis");
+ 
+         auto recipient  = p.optional(p.literal(" to=user"));
+-        auto final_msg  = p.rule("final", recipient + message + p.content(p.until(eom)));
++        auto final_msg  = p.rule("final", recipient + message + p.content(p.until(eom | eot)) + p.optional(eot));
+ 
+         if (has_response_format) {
+             auto response_json   = p.content(p.schema(p.json(), "response-format-schema", inputs.json_schema));
+diff --git a/tests/test-chat.cpp b/tests/test-chat.cpp
+index cb075a75e..d2a55f9a6 100644
+--- a/tests/test-chat.cpp
++++ b/tests/test-chat.cpp
+@@ -7545,6 +7545,12 @@ static void test_template_output_peg_parsers(bool detailed_debug) {
+             .expect(message_assist)
+             .run();
+ 
++        tst.test(" can continue.<|eom|><|start|>assistant to=user<|message|>A red square.<|eot|>")
++            .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
++            .expect_reasoning(" can continue.")
++            .expect_content("A red square.")
++            .run();
++
+         // A tool call as the first message of the turn: "<|start|>assistant" is the
+         // generation prompt, so the output starts at " to=".
+         tst.test(" to=special_function<|message|>" + call_markup)

@@ -171,9 +171,15 @@ TEST(RulesConsistency, NoSymbolIsBothPatternAndAntiPattern) {
 }
 
 TEST(RulesConsistency, CitedPathsExist) {
-    for (const char* doc : {"AGENTS.md", "TYPE-RULES.md", "README.md", "tidy/README.md"}) {
+    for (const char* doc :
+         {"AGENTS.md", "TYPE-RULES.md", "README.md", "UPSTREAM.md", "tidy/README.md"}) {
         const fs::path doc_path = skippy_api_dir() / doc;
         for (const auto& cited : parse_paths(read_nonempty_doc(doc_path))) {
+            if (std::string_view(doc) == "UPSTREAM.md" &&
+                std::string_view(cited).starts_with("ggml/") &&
+                !fs::exists(skippy_api_dir().parent_path() / ".deps/llama.cpp")) {
+                continue;
+            }
             EXPECT_FALSE(resolve(cited, doc_path.parent_path()).empty())
                 << doc << " cites a path that does not exist: " << cited;
         }

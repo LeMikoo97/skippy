@@ -1,0 +1,28 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Jared Wyles <jared.wyles@gmail.com>
+Date: Sat, 12 Dec 2026 14:11:11 +1100
+Subject: [PATCH] ggml-cuda: retain fatal diagnostics in abort message
+
+Include the error message, device index, function, file/line, and
+statement directly in GGML_ABORT() so fatal CUDA errors retain their
+diagnostic cause even when log callbacks are temporarily suppressed.
+---
+ ggml/src/ggml-cuda/ggml-cuda.cu | 5 ++++-
+ 1 file changed, 4 insertions(+), 1 deletion(-)
+
+diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
+index 8bae60133..7b88e5bef 100644
+--- a/ggml/src/ggml-cuda/ggml-cuda.cu
++++ b/ggml/src/ggml-cuda/ggml-cuda.cu
+@@ -113,7 +113,10 @@ void ggml_cuda_error(const char * stmt, const char * func, const char * file, in
+     GGML_LOG_ERROR("  current device: %d, in function %s at %s:%d\n", id, func, file, line);
+     GGML_LOG_ERROR("  %s\n", stmt);
+     // abort with GGML_ABORT to get a stack trace
+-    GGML_ABORT(GGML_CUDA_NAME " error");
++    // Device discovery can temporarily suppress log callbacks. Fatal failures
++    // must retain their cause in the abort diagnostic regardless of that filter.
++    GGML_ABORT(GGML_CUDA_NAME " error: %s (device %d; %s at %s:%d; %s)",
++            msg, id, func, file, line, stmt);
+ }
+ 
+ // map a (possibly virtual) device id to the physical CUDA device that backs it
