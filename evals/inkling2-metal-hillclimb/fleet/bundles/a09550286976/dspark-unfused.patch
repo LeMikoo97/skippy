@@ -1,0 +1,122 @@
+diff --git a/ggml/src/ggml-metal/ggml-metal-context.m b/ggml/src/ggml-metal/ggml-metal-context.m
+index f6a86ee7e..48ecea5ed 100644
+--- a/ggml/src/ggml-metal/ggml-metal-context.m
++++ b/ggml/src/ggml-metal/ggml-metal-context.m
+@@ -1,4 +1,5 @@
+ #import "ggml-metal-context.h"
++#include <stdlib.h>
+ 
+ #import "ggml-impl.h"
+ #import "ggml-backend-impl.h"
+@@ -338,6 +339,14 @@ static void ggml_metal_pipe_flush(ggml_metal_t ctx) {
+     fprintf(stderr, " | wake=%.3f\n", 1000.0 * (ctx->pipe_wake - t0));
+ }
+ 
++extern void skippy_metal_unfused_dump(FILE * fh);  // C++ side (ggml-metal-ops.cpp)
++static void ggml_metal_unfused_flush(ggml_metal_t ctx) {
++    if (getenv("SKIPPY_OPUNFUSED") && ctx->pipe_t0 != 0) {
++        fprintf(stderr, "OPUNFUSEDCTX ctx=%u compute=%u nodes=%d\n", ctx->timing_context_id, ctx->timing_compute_index, ctx->gf ? ctx->gf->n_nodes : -1);
++    }
++    skippy_metal_unfused_dump(stderr);
++}
++
+ void ggml_metal_synchronize(ggml_metal_t ctx) {
+     // wait for any backend operations to finish
+     if (ctx->cmd_buf_last) {
+@@ -345,6 +354,7 @@ void ggml_metal_synchronize(ggml_metal_t ctx) {
+         [ctx->cmd_buf_last waitUntilCompleted];
+         ctx->cmd_buf_last = nil;
+         ggml_metal_pipe_flush(ctx);
++        ggml_metal_unfused_flush(ctx);
+     }
+ 
+     // check status of all command buffers
+diff --git a/ggml/src/ggml-metal/ggml-metal-ops.cpp b/ggml/src/ggml-metal/ggml-metal-ops.cpp
+index 219c7169c..eb760c5c8 100644
+--- a/ggml/src/ggml-metal/ggml-metal-ops.cpp
++++ b/ggml/src/ggml-metal/ggml-metal-ops.cpp
+@@ -17,6 +17,8 @@
+ #include <limits>
+ #include <cmath>
+ #include <tuple>
++#include <mutex>
++#include <cstdio>
+ 
+ // threadgroups needed to fill the GPU
+ // TODO: dedup
+@@ -590,12 +592,75 @@ static int ggml_metal_op_encode_impl(ggml_metal_op_t ctx, int idx) {
+     return n_fuse;
+ }
+ 
++// ---- skippy instrumentation: unfused single dispatches by op + shape -----------------
++struct skippy_unfused_shape { int64_t ne[4]; std::atomic<uint64_t> count; };
++struct skippy_unfused_op { std::vector<skippy_unfused_shape *> shapes; std::atomic<uint64_t> total; };  // pointers: atomics are not copyable
++static skippy_unfused_op g_skippy_unfused[GGML_OP_COUNT];
++static int g_skippy_unfused_on(void) {
++    static int on = getenv("SKIPPY_OPUNFUSED") ? atoi(getenv("SKIPPY_OPUNFUSED")) : 0;
++    return on;
++}
++extern "C" void skippy_metal_unfused_dump(FILE * fh) { // cumulative; the caller (Obj-C) diffs consecutive dumps
++    if (!g_skippy_unfused_on()) {
++        return;
++    }
++    fprintf(fh, "OPUNFUSED");
++    for (int op = 0; op < GGML_OP_COUNT; ++op) {
++        const uint64_t total = g_skippy_unfused[op].total.load();
++        if (total == 0) {
++            continue;
++        }
++        fprintf(fh, " | %s=%llu", ggml_op_name((enum ggml_op) op), (unsigned long long) total);
++        for (const auto * sh : g_skippy_unfused[op].shapes) {
++            const uint64_t c = sh->count.load();
++            if (c == 0) {
++                continue;
++            }
++            fprintf(fh, " [%lldx%lldx%lldx%lld]=%llu", (long long) sh->ne[0], (long long) sh->ne[1], (long long) sh->ne[2], (long long) sh->ne[3], (unsigned long long) c);
++        }
++    }
++    fprintf(fh, "\n");
++    fflush(fh);
++}
++static void skippy_metal_unfused_count(const ggml_tensor * node) {
++    if (!g_skippy_unfused_on()) {
++        return;
++    }
++    switch (node->op) {
++        case GGML_OP_NONE: case GGML_OP_RESHAPE: case GGML_OP_VIEW: case GGML_OP_TRANSPOSE: case GGML_OP_PERMUTE:
++            return;  // noops ride along with the next kernel
++        default: break;
++    }
++    skippy_unfused_op & u = g_skippy_unfused[node->op];
++    u.total.fetch_add(1, std::memory_order_relaxed);
++    // the shape table is written by concurrent encoder workers: linear scan over a small
++    // vector, append under a mutex (append is rare: once per distinct shape)
++    static std::mutex mu;
++    {
++        std::lock_guard<std::mutex> lk(mu);
++        for (auto * sh : u.shapes) {
++            if (sh->ne[0] == node->ne[0] && sh->ne[1] == node->ne[1] && sh->ne[2] == node->ne[2] && sh->ne[3] == node->ne[3]) {
++                sh->count.fetch_add(1, std::memory_order_relaxed);
++                return;
++            }
++        }
++        skippy_unfused_shape * sh = new skippy_unfused_shape{};
++        for (int i = 0; i < 4; ++i) sh->ne[i] = node->ne[i];
++        sh->count.store(1, std::memory_order_relaxed);
++        u.shapes.push_back(sh);
++    }
++}
++// ---------------------------------------------------------------------------------------
++
+ int ggml_metal_op_encode(ggml_metal_op_t ctx, int idx) {
+     if (ctx->use_capture) {
+         ggml_metal_encoder_debug_group_push(ctx->enc, ggml_op_desc(ctx->node(idx)));
+     }
+ 
+     int res = ggml_metal_op_encode_impl(ctx, idx);
++    if (res == 1) {
++        skippy_metal_unfused_count(ctx->node(idx));
++    }
+     if (idx + res > ctx->n_nodes()) {
+         GGML_ABORT("fusion error: nodes spanning multiple encoders have been fused. this indicates a bug in the fusion logic %s",
+                 "https://github.com/ggml-org/llama.cpp/pull/14849");

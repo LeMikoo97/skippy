@@ -66,6 +66,12 @@ EXPECT = {
     7: {'INKLING2_NEW_ENV': 'kept:GGML_METAL_C6_DISPATCH=1;c7:GGML_METAL_C6_DISPATCH=1 GGML_METAL_C7_MIX=1', 'INKLING2_AB_D0': '1',
           'INKLING2_AB_ENV_ONLY': '0', 'INKLING2_SWEEP': '0', 'INKLING2_DEPTH_SWEEP': '', 'INKLING2_SWEEP_EXTRA': '',
           'INKLING2_SWEEP_EXTRA_DEPTH': '0'},
+    # round 8 = the layout class: the 199 copies of the mix slices per decode step disappear by layout, builder only, behind INKLING2_C8_LAYOUT
+    # (one new patch on top of the kept set + the c6 patch; kept = the kept state, the c6 switch set; c8 = the c6 switch and INKLING2_C8_LAYOUT=1;
+    # Part A 'Round 34, climb round c8' 2026-12-14T14:18:11Z and its ADDENDUM, before the spec)
+    8: {'INKLING2_NEW_ENV': 'kept:GGML_METAL_C6_DISPATCH=1;c8:GGML_METAL_C6_DISPATCH=1 INKLING2_C8_LAYOUT=1', 'INKLING2_AB_D0': '1',
+        'INKLING2_AB_ENV_ONLY': '0', 'INKLING2_SWEEP': '0', 'INKLING2_DEPTH_SWEEP': '', 'INKLING2_SWEEP_EXTRA': '',
+        'INKLING2_SWEEP_EXTRA_DEPTH': '0'},
 }
 
 

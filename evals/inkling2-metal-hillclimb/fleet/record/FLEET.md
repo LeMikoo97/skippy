@@ -2576,6 +2576,22 @@ disclosed, no run was created, and the export was spent once after the branch wa
 - **Verification.** `tools/verify_hb.py 01c4425d recovery-src/heartbeat-fleet-watch-48-prompt.txt 7e5e6443-9613-475f-9c82-2a5b40706a9f 1c776122` printed VERIFIED at 2026-12-14T13:03:06Z: every stored key equals the expected one (the stored prompt is the file without its closing newline; id, status active, maxRuns 14, cron, target agent, expiry 6.0 h after creation). The two TIMING expectations were given explicitly (`--successor-runs 1 --predecessor-min-runs 7`); with its strict defaults the tool printed DIFFERENT on those two timing guards only (they expect a successor with no run and a predecessor at 8 runs). The flag was added to the tool in this pass; it changes no substantive check and prints the expectations it was given. Outputs: `recovery-src/hb48-verify.txt` (VERIFIED) and `recovery-src/hb48-verify-strict.txt` (DIFFERENT).
 - **The predecessor.** `1c776122` fleet-watch-47: 7 of its 14 runs used, 3 failed fires of a busy agent (11:00Z, 11:30Z, 12:30Z). Verified against its successor, then DELETED between 2026-12-14T13:03:06Z and 2026-12-14T13:03:26Z (the CLI replied with a table whose status column reads deleted; the schedule file is gone). `tools/hb_delete.py` aborted on its reply assertion (it expected the bare word) BEFORE writing its record, so the exact second was not persisted: the deletion lies between the verification at 2026-12-14T13:03:06Z and the first clock read after the call at 2026-12-14T13:03:26Z. The record `recovery-src/hb47-deleted.json` was rebuilt at 2026-12-14T13:05:23Z by `tools/hb_delete_record_47.py` from the schedule copy `recovery-src/hb47-schedule-copy.json`, the directory listing and that run's assertion message (the rebuild deleted nothing). `tools/hb_delete.py` now accepts the table reply and writes its record before it asserts.
 
+#### Heartbeat succession: fleet-watch-49 `27f907fa` replaces fleet-watch-48 `01c4425d` (written 2026-12-14T15:02:41Z)
+
+- **Why now.** The prompt of fleet-watch-48 (created 2026-12-14T12:53:58Z) still described round c8 as a paper tranche of 263 copies (+1.370 pct INFERRED) with a 12:45Z read. Since then c8 was designed from the source (site B dropped by the Metal MUL's contiguous-rows assert, site A split in two), its Part A was registered at 14:18:11Z, its patch written (two builder files, one switch INKLING2_C8_LAYOUT) and its local gate ran at 14:42Z (tokens identical; its own counts 117 and 24, not the census classes 79 and 120; 101 fewer dispatches per decode step). One schedule at the cadence is kept: the successor was created at the 8th run of 48, as the rule of item 8 requires (at 8 of 14 at the latest by the tenth).
+- **The successor.** `27f907fa` fleet-watch-48, created 2026-12-14T14:48:16Z through the paseo CLI (`/Applications/Paseo.app/Contents/Resources/bin/paseo heartbeat create`; `paseo` is not on this shell's PATH), cron `*/15 * * * *` UTC, maxRuns 14, expiring 2026-12-14T20:48:16Z, target agent `7e5e6443-9613-475f-9c82-2a5b40706a9f`, first fire 15:15Z.
+- **The prompt.** Written FIRST to `recovery-src/heartbeat-fleet-watch-49-prompt.txt`: 12514 characters with its closing newline, sha256 `cd546180e11f38cc...`; the stored prompt is the file without that newline (12513 characters, sha256 `8eff955436e5d033...`). Its summary: NO job in flight; both closed rounds with their measured numbers (c7 on the M3 Ultra -15.282 pct at depth 0, standing 42.253 of 55.044; round 37 on the M6 b -4.834 pct, baseline 31.106, standing 33.510); the operator words in force including 12:26Z (any M6 node); the reading-tool lesson (the harness prints `env` once per list) and the lesson of c7 (fewer dispatches is not a gain); the pass procedure unchanged in order, its step (4) naming the two next rounds (c8 on the M3 Ultra from the tables; the next M6 round on both M6 nodes) and fleet-watch-49 as the next successor.
+- **Verification.** `tools/verify_hb.py 27f907fa recovery-src/heartbeat-fleet-watch-49-prompt.txt 7e5e6443-9613-475f-9c82-2a5b40706a9f 01c4425d` printed VERIFIED at 2026-12-14T14:48:58Z: every stored key equals the expected one (the stored prompt is the file without its closing newline; id, status active, maxRuns 14, cron, target agent, expiry 6.0 h after creation). The two TIMING expectations were given explicitly (`--successor-runs 1 --predecessor-min-runs 7`); with its strict defaults the tool printed DIFFERENT on those two timing guards only (they expect a successor with no run and a predecessor at 8 runs). The flag was added to the tool in this pass; it changes no substantive check and prints the expectations it was given. Outputs: `recovery-src/hb48-verify.txt` (VERIFIED) and `recovery-src/hb48-verify-strict.txt` (DIFFERENT).
+- **The predecessor.** `01c4425d` fleet-watch-48: 8 of its 14 runs used; failed fires: 1 (13:00Z - the 13:00Z fire of a busy agent; the 13:15Z to 14:45Z fires all succeeded). DELETED 2026-12-14T14:50:50Z by tools/hb_delete.py, after the verification of its successor at 2026-12-14T14:48:58Z; the schedule file was gone at 2026-12-14T14:50:50Z (the CLI replied with its table; the record is recovery-src/hb48-deleted.json). The first attempt to write the successor prompt at 14:36Z had NOT written the file (a failed assertion stopped the chain) and the 14:30Z pass note wrongly said it was written: the file was written at 14:48Z and the note is corrected here.
+
+#### Heartbeat succession: fleet-watch-50 `52cf2173` replaces fleet-watch-49 `27f907fa` (written 2026-12-14T16:31:58Z)
+
+- **Why now.** fleet-watch-49 was at its 6th run of 14 (a successor is due at the 8th at the latest); the handover was made two runs early because the passes were idle while the c8 job waited for its node. The prompt of fleet-watch-49 (created 2026-12-14T14:48:16Z) still described round c8 as BUILT and NOT submitted, with the census counts 79 and 120 and a bound of +1.04 pct INFERRED. Since then the local gate measured the candidate's own counts (117 and 24) and 101 fewer dispatches per decode step (bound +0.53 pct INFERRED conservative), the Part A ADDENDUM was recorded at 15:16:22Z, c8 was built (bundle a09550286976), its reader `tools/m3uns_c8.py` was written (selftest 49 checks) and it was submitted ONCE as `job_ac1hns9zk1wgb2w` at 15:25:35Z.
+- **The successor.** `52cf2173` fleet-watch-50, created 2026-12-14T16:16:30Z through the paseo CLI (`/Applications/Paseo.app/Contents/Resources/bin/paseo heartbeat create`; `paseo` is not on this shell's PATH), cron `*/15 * * * *` UTC, maxRuns 14, expiring 2026-12-14T22:16:30Z, target agent `7e5e6443-9613-475f-9c82-2a5b40706a9f`, first fire 16:45Z.
+- **The prompt.** Written FIRST to `recovery-src/heartbeat-fleet-watch-50-prompt.txt` at 2026-12-14T15:47Z, before the job had waited: 12479 characters with its closing newline, sha256 `242f8aeaaee42516...`; the stored prompt is the file without that newline (12478 characters, sha256 `a71c9a14c41d9058...`). Built by `tools/mk_hb50.py` from the VERIFIED 49 file with three asserted replacements (the summary head; step (4)(a), the c8 round as submitted with its reader and its proof rule and what follows its verdict; step (5), the schedule sentence), every other byte asserted unchanged. Its summary: ONE job of the campaign submitted once and never again, with its id; both closed rounds with their measured numbers (c7 on the M3 Ultra -15.282 pct at depth 0, standing 42.253 of 55.044; round 37 on the M6 b -4.834 pct, baseline 31.106, standing 33.510); the operator words in force including 12:26Z (any M6 node); the reading-tool lesson of c7; and the sentence that the state file is authoritative wherever the two disagree.
+- **Verification.** `tools/verify_hb.py 52cf2173 recovery-src/heartbeat-fleet-watch-50-prompt.txt 7e5e6443-9613-475f-9c82-2a5b40706a9f 27f907fa --predecessor-min-runs 6` printed VERIFIED at 2026-12-14T16:16:48Z: every stored key equals the expected one (the stored prompt is the file without its closing newline; id, status active, maxRuns 14, cron, target agent, expiry 6.0 h after creation). The timing expectation "predecessor runs >= 6" was given explicitly because the successor was created at the 6th run of 49; with the strict default (8) the tool prints DIFFERENT on that timing line alone.
+- **The predecessor.** `27f907fa` fleet-watch-49: 6 of its 14 runs used; failed fires: 0 (none - every fire succeeded). DELETED 2026-12-14T16:17:35Z by tools/hb_delete.py, after the verification of its successor at 2026-12-14T16:16:48Z; the schedule file was gone at 2026-12-14T16:17:35Z (the CLI replied with its table; the record is recovery-src/hb49-deleted.json). The state file was updated to name the successor BEFORE the deletion, so no recovering agent can delete twice.
+
 ---
 
 # Part A: recovered text (the gbrain mirror page, fetched 2026-12-10T03:16Z)
@@ -5256,6 +5272,77 @@ in the tables are each below the bar on the conservative calibration: the 199 vi
 (+0.625 pct), the routing softmaxes with them. One paper tranche of copy elisions (263 ops = +1.370 pct) would be the only candidate at or above the bar; whether it is built is decided then, from the c7
 result, and reported. The climb's report follows when no candidate is left: the rounds run, the wins kept, the measured delta from the original baseline, what was tried and rejected,
 and the flag that the kept set needs its depth-0 qualification on the other five measurable devices before anything is proposed for PR #404.
+
+## Round 34, climb round c8 - the layout class: the 199 copies of the residual query mix disappear by layout alone (no kernel, no fusion) (registered before any spec and before any submit, written 2026-12-14T14:18:11Z)
+
+**Why c8 is this and not another kernel.** c7 is REVERTED on both devices (M3 Ultra -15.282 pct, M6 b -4.834 pct at depth 0, 0 of 6 pairs each): FEWER DISPATCHES IS NOT A GAIN - a fused
+tail that removed 362 dispatches made the step slower. The tables of the kept state (state file item 10; `recovery-src/round34-c7-census-notes.md` sections 6-10; MEASURED on the gate host,
+graph facts only) leave one class at or above the +1.0 pct bar: copies that stand alone. Per decode compute with the c6 switch ON: CONT 396, of which the transposed 120 are c7's class
+(dropped), the 2304-wide view copies 199, the named 4K copies 64, 11 others.
+
+**What the source says (read on the kept tree `sync-main/.deps/llama.cpp`, this day).** The builder `src/models/inkling2.cpp`, `mix()` lines 352-366 returns
+`mul_mat(scores, cont(transpose(states)))`, shaped [n_queries, n_embd, n_tokens]: the result is query-major, so the channel stride is 4 x n_queries bytes. Three call sites: the attention
+inputs (line 490: each per-query slice of line 492 is wrapped in `ggml_cont` and reshaped), the FFN (line 591) and the output (line 623) - the last two reshape the whole result, so
+n_queries is 1 there. The 64 copies of the lag-tap loop (line 412) were examined and DROPPED before this entry: the kept tree's Metal MUL asserts `ggml_is_contiguous_rows` on both
+sources (`ggml-metal-ops.cpp` lines 4978-4979) and the lag slice of the conv input has no contiguous row, so no view can replace that copy.
+
+**The census (MEASURED, graph facts only; `r34-local/count-c6/cont-census-c8.json`, a GGML_METAL_GRAPH_DEBUG=2 run of the c6 gate binary on the gate host).** Per decode step 199 CONT
+nodes whose source is a [1, 2304, n_tokens] view of a mix result: **79 already contiguous (pure no-op copies)** and **120 strided** (n_queries 4: 72; n_queries 3: 24; the other 24 of the class).
+
+**The hypothesis (INFERRED, ONE).** Those 199 copies disappear by layout alone: (A1) no copy is built when the view is already contiguous - the builder's own idiom at its line 360
+("one token needs no copy of the queries"); (A2) for n_queries above 1 the mix result is made channel-major by computing the SAME two matmul operands in the other order,
+`mul_mat(cont(transpose(states)), scores)`, so that every per-query slice of line 492 is a contiguous view; prefill and batched tokens keep the old path. The depth-0 mean rises by at
+least +1.0 pct. Bound: 199 x 1.23 us = 0.244 ms on 23.63 ms = **+1.04 pct (the conservative calibration, INFERRED)**; 199 x 1.90 us = +1.60 pct (the calibration from c6's own rate, INFERRED).
+
+**The risk, stated before the measurement.** A1 changes no kernel: the readers get the same bytes through a view instead of through a copy. A2 changes the SHAPE of one matmul per
+attention site with n_queries above 1: today M = n_queries (2 to 4), N = 2304, K = n_states; swapped M = 2304, N = n_queries. Both sources are F32 (`scores` is a matmul result). The kept
+tree's Metal mul_mat has three entries - FWHT (`ggml-metal-common.cpp` line 28), MMA (line 145, gated by a row range on src1) and the general path; WHICH path each shape takes is NOT read
+and the cost is NOT measured. The c7 lesson applies: a dispatch removed may cost more in the kernel that remains. The 79 and 120 are census classes: the proof counts the sites actually served.
+
+**The proof (ONE line per server run, printed by the graph build of the decode graph when the switch is set).** `C8PROOF a1=<n> a2=<m>`: a1 = no-op copies not built, a2 = strided
+slices served by the swapped matmul; expected 79 and 120 for this model at n_tokens 1. An arm with the switch set whose line is missing, or whose counts are 0 and 0, is INVALID; an arm
+without the switch must not print it. The line reaches the reader through the harness's KNOBPROOF dump, as c6's and c7's did.
+
+**Candidate.** The kept state (the kept set + the c6 patch with `GGML_METAL_C6_DISPATCH` set) + this round's OWN patch - the builder only, `src/models/inkling2.cpp` - behind ONE switch
+(one environment variable read by the builder; its name is fixed in the build and stated in the spec and in the reader), dormant unless it is set. No harness change, no protocol change,
+no model-file change, no precision change, no Metal change.
+
+**Arms and decision (the climb's rule, unchanged and not re-worded).** One job `skippy-inkling2-m3uns-c8-m3ultra-<bundle>` on `macstudio-4f19n3`, the baseline command; per repetition
+`old-d7` | `new-kept-d7` | `new-kept-d0` | `new-c8-d7` | `new-c8-d0` | `old-d0`, 6 repetitions = 36 timed records; `kept` = the kept state, `c8` = the c8 switch also set. DECIDED on
+`new-c8-d0` against `new-kept-d0` only (the no-speculation column). KEPT = paired mean >= +1.0 pct, standard error <= max(0.3 pct, mean / 5), at least 5 of 6 pairs in favour, robust gain
+>= +1.0 pct; REVERT = a resolving loss (mean <= -1.0 pct under the same error clause and at most one pair in favour) or tokens that differ from the old arm; between the two = NEUTRAL,
+recorded with what was learned, nothing kept; an arm whose proof is missing is INVALID, never a slow arm; one `jy rerun` at most, only on an INVALID reading; invalid twice = NOT MEASURED
+and the round STOPS. KEPT -> ONE commit on `inkling2-m3uns-climb` on top of `bf87613f` after the verdict; nothing else moves. The ids line 280359ac9279c7e0 must be the same in every arm.
+
+**If the build cannot deliver both parts as a builder-only change** (for instance the swapped matmul needing a Metal change to be valid), the candidate falls below the bar: the round is
+NOT submitted, the climb report is written and the operator is told once, without a question.
+
+## Round 34, climb round c8 - ADDENDUM: the gate finding, the proof counts, the corrected bound and the reading tool (registered before the spec, written 2026-12-14T15:16:22Z)
+
+**What the gate measured (MEASURED on the gate host, graph facts only; `r34-local/gate-c8/correctness.log`, attempt 4, 2026-12-14T14:40:25Z to 14:42:45Z).**
+The candidate BUILDS (two builder files: `src/models/inkling2.cpp` and the declaration of `mix()` in `src/models/models.h`; the third caller of
+`mix()`, `src/models/inkling2-loop.cpp`, is kept compiling by a default argument), the job's harness ran rc 0 with no FATAL, the eight arms and three
+warm-ups carry the ids line 280359ac9279c7e0, and the C6PROOF step numbers are identical in the c6 and the c8 arm. **The candidate's own proof
+counts are a1=117 and a2=24, not the registered 79 and 120**: 117 no-op copies not built and 24 strided slices served by the channel-major mix result,
+per decode graph build, six identical lines in the c8 depth-0 run. The census of 13:47Z (graph facts) had counted 199 standalone CONT nodes whose
+source is a 2304-wide view; those were not all the builder's sites (the message views of the SWA layers are 2304-wide views too) and its reducer still
+fails its self-test: its 79 and 120 are withdrawn as the expected proof. **The proof rule of this round becomes: every c8 depth-0 run carries exactly
+ONE distinct C8PROOF line, `a1=117 a2=24 n_tokens=1`; any other count is INVALID.**
+
+**The dispatch saving, MEASURED in the same gate.** C6PROOF step_dispatches: 3577 in the c6 arm (the kept state) against 3476 in the c8 arm = **101
+fewer dispatches per decode step** (step_nodes 11473 against 11370; 141 CONT nodes are not built, the rest of them sat inside fused groups of the kept
+state). **The bound is therefore lower than the registered one: 101 x 1.23 us = 0.124 ms on 23.63 ms = +0.53 pct (INFERRED, the conservative
+calibration); 101 x 1.90 us = +0.82 pct (INFERRED)** - below the +1.0 pct bar - plus the UNMEASURED kernel-path term of the swapped matmul (either sign).
+
+**Decision, taken before the spec.** The round is submitted ONCE all the same, as the last candidate of the dispatch class: the rule decides on the
+measurement; the dispatch-cost inference has been wrong in both directions in this climb (c6 measured +4.972 pct and c7 measured -15.282 pct, each
+against an inferred bound), and a measured answer closes the class for the climb report. A result between the two limits is NEUTRAL: recorded with what
+was learned, nothing kept; the round then ends the dispatch class and the climb report follows. Nothing of the rule, the bar, the arms, the ids line or
+the baseline changes.
+
+**The reading tool: `tools/m3uns_c8.py 8`** (the reader of the round, modelled on `tools/m3uns_c7.py`: the switch `INKLING2_C8_LAYOUT` matched as a
+whole whitespace-delimited env item; the proof rule above; the C6PROOF lines of the kept and the c8 depth-0 runs read and compared with the c6 round's
+result file; its own selftest). The job log is `job-logs/<job id>.log`.
 
 ## Round 36 - the M1 Ultra no-speculation climb (M1U-NS): decode tokens per second without speculation on `macstudio-2l0352`, +50 % over the baseline; round zero builds the measurement - operator word 2026-12-11 "The hilclimb should include m1 ultra. Same % goal." (registered before any harness change and before the spec, written 2026-12-11T18:56:16Z)
 

@@ -1,0 +1,232 @@
+From 7b201dd8d123e3b8b949f23be7a3f2be83d2dba3 Mon Sep 17 00:00:00 2001
+From: Skippy CI <ci@skippy.local>
+Date: Mon, 30 Nov 2026 17:20:29 +1100
+Subject: [PATCH] models: batch the inkling2 attention projections
+
+stack the wq/attn_rel/attn_sink_proj rows into one [n_embd, sum(M)] weight
+per physical layer (all three read the same input), so one mm plus three
+views replaces three launch-bound GEMVs; per-row arithmetic is unchanged.
+wqkv_gate stays separate because its mm feeds the sigmoid-gate fusion,
+which requires a contiguous input. INKLING2_ATTN_BAT_DISABLE toggles the
+batching off for same-binary A/B measurement
+---
+ src/models/inkling2-loop.cpp |   3 +
+ src/models/inkling2.cpp      | 123 +++++++++++++++++++++++++++++++++--
+ src/models/models.h          |   8 +++
+ 3 files changed, 127 insertions(+), 7 deletions(-)
+
+diff --git a/src/models/inkling2-loop.cpp b/src/models/inkling2-loop.cpp
+index 893385e75..dd6eda20b 100644
+--- a/src/models/inkling2-loop.cpp
++++ b/src/models/inkling2-loop.cpp
+@@ -1,6 +1,8 @@
+ #include "models.h"
+ #include "ggml-backend.h"
+ 
++void inkling2_ensure_attn_batch(const llama_model_inkling2 & m);
++
+ #include <mutex>
+ #include <vector>
+ 
+@@ -165,6 +167,7 @@ std::unique_ptr<llm_graph_context> llama_model_inkling2_loop::build_arch_graph(c
+ 
+ llama_model_inkling2_loop::graph::graph(const llm_graph_params & params) : llama_model_inkling2::graph(params, no_build{}) {
+     const auto & m = static_cast<const llama_model_inkling2_loop &>(model);
++    inkling2_ensure_attn_batch(m);
+     inkling2_ensure_ctrl_gf(m);
+     const int start = m.core_start;
+     const int end   = m.core_end;
+diff --git a/src/models/inkling2.cpp b/src/models/inkling2.cpp
+index bd6b920dd..f37864055 100644
+--- a/src/models/inkling2.cpp
++++ b/src/models/inkling2.cpp
+@@ -1,6 +1,98 @@
+ #include "models.h"
+ #include "../llama-memory-hybrid-iswa.h"
+ 
++#include "ggml-backend.h"
++
++#include <map>
++#include <mutex>
++#include <set>
++#include <vector>
++
++llama_model_inkling2::~llama_model_inkling2() {
++    if (attn_bat_buf) { ggml_backend_buffer_free(attn_bat_buf); attn_bat_buf = nullptr; }
++    if (attn_bat_ctx) { ggml_free(attn_bat_ctx); attn_bat_ctx = nullptr; }
++}
++
++// stack the wq/attn_rel/attn_sink_proj rows into one [n_embd, sum(M)] weight per physical
++// layer: all three read the same input, so one mm plus three views replaces three
++// launch-bound GEMVs. wqkv_gate stays separate (its mm feeds the sigmoid-gate fusion,
++// which requires a contiguous input). built once on first graph build into a device
++// weights buffer; any failure leaves the per-layer entry null and build_layer falls
++// back to the three separate mms. the mm is row-parallel, so each output row keeps its
++// exact arithmetic.
++void inkling2_ensure_attn_batch(const llama_model_inkling2 & m) {
++    static std::mutex mutex;
++    std::lock_guard<std::mutex> lock(mutex);
++
++    if (!m.attn_bat.empty()) return;
++    m.attn_bat.assign(m.layers.size(), nullptr);
++
++    if (getenv("INKLING2_ATTN_BAT_DISABLE")) return;
++
++    // validate and dedupe: loop models alias the physical layers' weights, so only the
++    // first layer holding a given wq builds a combined tensor
++    std::map<const ggml_tensor *, std::vector<const ggml_tensor *>> by_wq;
++    for (const auto & l : m.layers) {
++        const ggml_tensor * ws[3] = { l.wq, l.attn_rel, l.attn_sink_proj };
++        if (!ws[0] || !ws[1] || !ws[2] || !ws[0]->buffer || !ws[1]->buffer || !ws[2]->buffer) continue;
++        if (ws[0]->type != ws[1]->type || ws[0]->type != ws[2]->type ||
++            ws[0]->ne[0] != ws[1]->ne[0] || ws[0]->ne[0] != ws[2]->ne[0] || ws[0]->ne[0] == 0) {
++            return; // unexpected layout: keep the separate mms
++        }
++        auto & v = by_wq[ws[0]];
++        if (v.empty()) v = { ws[0], ws[1], ws[2] };
++    }
++    if (by_wq.empty()) return;
++
++    const ggml_backend_dev_t dev = ggml_backend_buft_get_device(ggml_backend_buffer_get_type(by_wq.begin()->second[0]->buffer));
++    if (!dev) return;
++
++    const size_t n_comb = by_wq.size();
++    ggml_init_params ip = { ggml_tensor_overhead()*(n_comb + 8), nullptr, /*.no_alloc =*/ true };
++    m.attn_bat_ctx = ggml_init(ip);
++    if (!m.attn_bat_ctx) return;
++
++    std::map<const ggml_tensor *, ggml_tensor *> combined_of;
++    for (const auto & kv : by_wq) {
++        const auto & ws = kv.second;
++        const int64_t m_rows = ws[0]->ne[1] + ws[1]->ne[1] + ws[2]->ne[1];
++        ggml_tensor * combined = ggml_new_tensor_2d(m.attn_bat_ctx, ws[0]->type, ws[0]->ne[0], m_rows);
++        ggml_set_name(combined, ws[0]->name);
++        combined_of[ws[0]] = combined;
++    }
++
++    m.attn_bat_buf = ggml_backend_alloc_ctx_tensors_from_buft(m.attn_bat_ctx, ggml_backend_dev_buffer_type(dev));
++    if (!m.attn_bat_buf) {
++        for (auto & t : m.attn_bat) t = nullptr;
++        ggml_free(m.attn_bat_ctx); m.attn_bat_ctx = nullptr;
++        LLAMA_LOG_WARN("inkling2: attention projection batching skipped (buffer alloc failed)\n");
++        return;
++    }
++    ggml_backend_buffer_set_usage(m.attn_bat_buf, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
++
++    size_t bytes = 0;
++    for (const auto & kv : by_wq) {
++        const auto & ws = kv.second;
++        ggml_tensor * combined = combined_of[ws[0]];
++
++        size_t one = 0;
++        for (const ggml_tensor * w : ws) one += w->ne[1] * w->nb[1];
++        std::vector<uint8_t> rows(one);
++        size_t off = 0;
++        for (const ggml_tensor * w : ws) {
++            ggml_backend_tensor_get(w, rows.data() + off, 0, w->ne[1] * w->nb[1]);
++            off += w->ne[1] * w->nb[1];
++        }
++        ggml_backend_tensor_set(combined, rows.data(), 0, rows.size());
++        bytes += rows.size();
++    }
++    for (size_t il = 0; il < m.layers.size(); ++il) {
++        auto it = combined_of.find(m.layers[il].wq);
++        m.attn_bat[il] = it == combined_of.end() ? nullptr : it->second;
++    }
++    LLAMA_LOG_INFO("inkling2: batched attention projections: %zu weights, %.1f MB in one buffer\n", n_comb, bytes/1024.0/1024.0);
++}
++
+ void llama_model_inkling2::load_arch_hparams(llama_model_loader & ml) {
+     ml.get_key(LLM_KV_ATTENTION_LAYERNORM_RMS_EPS, hparams.f_norm_rms_eps);
+     ml.get_key(LLM_KV_ATTENTION_QK_CLIP,           hparams.f_qk_clip);
+@@ -350,17 +442,35 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
+ 
+     // self-attention
+     {
+-        ggml_tensor * Qcur = build_lora_mm(layer.wq, inputs[0]);
++        // the three same-input projections batch into one mm when available: view rows
++        // [0, Mq) are Q, then rel, then sinks; per-row arithmetic is unchanged
++        const llama_model_inkling2 & mi = static_cast<const llama_model_inkling2 &>(model);
++        ggml_tensor * Qcur = nullptr;
++        ggml_tensor * Rcur = nullptr;
++        ggml_tensor * sinks = nullptr;
++        if (il < (int64_t) mi.attn_bat.size() && mi.attn_bat[il]) {
++            ggml_tensor * gf = build_lora_mm(mi.attn_bat[il], inputs[0]);
++            const int64_t mq = layer.wq->ne[1];
++            const int64_t mr = layer.attn_rel->ne[1];
++            const size_t  es = ggml_type_size(gf->type);
++            // 3d views over the batched rows; the fused clip kernels address 3d strides, so no reshape is needed
++            Qcur   = ggml_view_3d(ctx0, gf, n_embd_head, n_head, n_tokens, n_embd_head*es, gf->nb[1], 0);
++            Rcur   = ggml_view_3d(ctx0, gf, hparams.n_relative, n_head, n_tokens, hparams.n_relative*es, gf->nb[1], mq*es);
++            sinks  = ggml_view_3d(ctx0, gf, 1, n_head, n_tokens, es, gf->nb[1], (mq+mr)*es);
++        } else {
++            Qcur   = ggml_reshape_3d(ctx0, build_lora_mm(layer.wq, inputs[0]), n_embd_head, n_head, n_tokens);
++            Rcur   = ggml_reshape_3d(ctx0, build_lora_mm(layer.attn_rel, inputs[0]), hparams.n_relative, n_head, n_tokens);
++            sinks  = ggml_reshape_3d(ctx0, build_lora_mm(layer.attn_sink_proj, inputs[0]), 1, n_head, n_tokens);
++        }
+         ggml_tensor * Kcur = convolve(build_lora_mm(layer.wk, inputs[1]), layer.attn_k_conv,
+                 is_swa ? nullptr : build_lora_mm(layer.attn_k_conv_proj, inputs[1]), state, history, recr, 0);
+         ggml_tensor * Vcur = convolve(build_lora_mm(layer.wv, inputs[2]), layer.attn_v_conv,
+                 is_swa ? nullptr : build_lora_mm(layer.attn_v_conv_proj, inputs[2]), state, history, recr, n_embd_k_gqa);
+-        ggml_tensor * Rcur = build_lora_mm(layer.attn_rel, inputs[0]);
+ 
+-        Qcur = clip(ggml_reshape_3d(ctx0, Qcur, n_embd_head, n_head,    n_tokens), layer.attn_q_clip, hparams.f_qk_clip);
++        Qcur = clip(Qcur, layer.attn_q_clip, hparams.f_qk_clip);
+         Kcur = clip(ggml_reshape_3d(ctx0, Kcur, n_embd_head, n_head_kv, n_tokens), nullptr,           hparams.f_qk_clip);
+         Vcur = ggml_rms_norm(ctx0, ggml_reshape_3d(ctx0, Vcur, n_embd_head, n_head_kv, n_tokens), hparams.f_norm_rms_eps);
+-        Rcur = clip(ggml_reshape_3d(ctx0, Rcur, hparams.n_relative, n_head, n_tokens), layer.attn_rel_clip, hparams.f_relative_clip);
++        Rcur = clip(Rcur, layer.attn_rel_clip, hparams.f_relative_clip);
+ 
+         if (!is_swa) {
+             Qcur = ggml_mul(ctx0, Qcur, tau);
+@@ -372,12 +482,10 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
+         cb(Vcur, "Vcur", il);
+         cb(Rcur, "Rcur", il);
+ 
+-        ggml_tensor * sinks = build_lora_mm(layer.attn_sink_proj, inputs[0]);
+-
+         ggml_tensor * table = ggml_mul_mat(ctx0, ggml_pad(ctx0, layer.attn_rel_bias, 0, 1, 0, 0), Rcur);
+ 
+         // the sink logit t is per query: exp(s - t)/(1 + sum(exp(s - t))) = exp(s)/(exp(t) + sum(exp(s))), with a zero sink
+-        table = ggml_sub(ctx0, table, ggml_reshape_3d(ctx0, sinks, 1, n_head, n_tokens));
++        table = ggml_sub(ctx0, table, sinks);
+ 
+         // one zero tensor per head count for the whole graph
+         ggml_tensor *& zero = zero_sinks[n_head];
+@@ -469,6 +577,7 @@ void llama_model_inkling2::graph::build_output(ggml_tensor * cur, const std::vec
+ }
+ 
+ llama_model_inkling2::graph::graph(const llm_graph_params & params) : llm_graph_context(params) {
++    inkling2_ensure_attn_batch(static_cast<const llama_model_inkling2 &>(model));
+     build_inputs();
+ 
+     ggml_tensor * cur = build_inp_embd(model.tok_embd);
+diff --git a/src/models/models.h b/src/models/models.h
+index 780496d75..b8fce0e1e 100644
+--- a/src/models/models.h
++++ b/src/models/models.h
+@@ -2838,6 +2838,7 @@ struct llama_model_inkling2 : public llama_model_base {
+     void load_arch_hparams(llama_model_loader & ml) override;
+     void load_arch_tensors(llama_model_loader & ml) override;
+     uint32_t graph_nodes_per_tensor() const override { return 32; }
++    ~llama_model_inkling2() override;
+ 
+     // the layers stored in the file
+     virtual int n_layer_phys() const { return hparams.n_layer(); }
+@@ -2855,6 +2856,13 @@ struct llama_model_inkling2 : public llama_model_base {
+         mutable ggml_tensor * ctrl_gf[LOOP_CTRL_COUNT] = {};
+     };
+ 
++    // wq/attn_rel/attn_sink_proj rows stacked per physical layer (same input): one mm
++    // covers the three projections; filled lazily at first graph build, a null entry
++    // per layer leaves the three separate mms
++    mutable std::vector<ggml_tensor *> attn_bat;
++    mutable ggml_context *             attn_bat_ctx = nullptr;
++    mutable ggml_backend_buffer_t      attn_bat_buf = nullptr;
++
+     struct graph : public llm_graph_context {
+         graph(const llm_graph_params & params);
+         ggml_tensor * mix(const std::vector<ggml_tensor *> & blocks, ggml_tensor * cur, ggml_tensor * query);
+-- 
+2.56.0
+

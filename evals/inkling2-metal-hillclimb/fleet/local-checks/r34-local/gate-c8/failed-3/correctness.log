@@ -1,0 +1,61 @@
+r34-c8-local-gate: start 2026-12-14T14:39:09Z checkout bee15096ede90e53fc359dafbc7452a803ae2446, harness bb206545ee64b985498ca7364d2d69aadcd20ac986d05e133366752c13e921f3 patches c6 3a7766a382192f05591adae802778413393042b6a23d4ba0b692ca85c81b5ef2 c8 df7ea86e6d76da3c600f34e89aab8e50655dac6deeda44c03952d3040820c3b9, A/B mode: three variants (kept, c6, c8) with the depth-0 arms, one repetition
+[14:39:09] preparing the pinned llama.cpp tree
+[14:39:13] OLD = the repository's own queue at the pinned revision (no bundle patches in the base)
+[14:39:13] building the kept-stack server
+[14:39:22] rpath check bin-old: dyld[19587]: <B9AC39C8-B629-3932-B2F8-2D35990B34C7> /Users/jdumay/skippy-fleet-hillclimb/r34-local/gate-c8/out/bin-old/libggml-metal.1.dylib
+[14:39:22] applying the candidate patch dspark-opprofile.patch
+[14:39:22] applying the candidate patch dspark-fusionstats.patch
+[14:39:22] applying the candidate patch dspark-chunking.patch
+[14:39:22] applying the candidate patch dspark-unfused.patch
+[14:39:22] applying the candidate patch dspark-classrun.patch
+[14:39:22] applying the candidate patch dspark-fusion3d.patch
+[14:39:22] applying the candidate patch dspark-widebin.patch
+[14:39:22] applying the candidate patch dspark-ctltanh.patch
+[14:39:22] applying the candidate patch dspark-relbias.patch
+[14:39:22] applying the candidate patch dspark-mixtail.patch
+[14:39:22] applying the candidate patch dspark-convstore.patch
+[14:39:22] applying the candidate patch dspark-iq2kernel-cgoh.patch
+[14:39:22] applying the candidate patch dspark-iq2xxs-m1-default.patch
+[14:39:22] applying the candidate patch dspark-iq2xxs-m2-default.patch
+[14:39:22] applying the candidate patch dspark-c6-dispatch.patch
+[14:39:22] applying the candidate patch dspark-c8-layout.patch
+[14:39:22] building the candidate server (incremental: same build tree)
+[14:39:27] FATAL: build failed
+[ 46%] Building CXX object src/CMakeFiles/llama.dir/models/jina-bert-v3.cpp.o
+[ 46%] Building CXX object src/CMakeFiles/llama.dir/models/k2-horizon.cpp.o
+[ 46%] Building CXX object src/CMakeFiles/llama.dir/models/kimi-k3.cpp.o
+[ 47%] Building CXX object src/CMakeFiles/llama.dir/models/kimi-k31.cpp.o
+[ 47%] Building CXX object src/CMakeFiles/llama.dir/models/kimi-linear.cpp.o
+/Users/jdumay/skippy-fleet-hillclimb/sync-main/.deps/llama.cpp/src/models/inkling2-loop.cpp:234:82: error: too few arguments to function call, expected 4, have 3
+  234 |         cur = build_layer(il, ip, cur, blocks, mix(bank, bank_out, loop.msg_query), &loop);
+      |                                                ~~~                               ^
+/Users/jdumay/skippy-fleet-hillclimb/sync-main/.deps/llama.cpp/src/models/models.h:2872:23: note: 'mix' declared here
+ 2872 |         ggml_tensor * mix(const std::vector<ggml_tensor *> & blocks, ggml_tensor * cur, ggml_tensor * query, bool channel_major);
+      |                       ^   ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+/Users/jdumay/skippy-fleet-hillclimb/sync-main/.deps/llama.cpp/src/models/inkling2-loop.cpp:226:36: warning: comparison of integers of different signs: 'int' and 'uint32_t' (aka 'unsigned int') [-Wsign-compare]
+  226 |     for (int ip = m.core_start; ip < m.core_start + n_layer_core; ++ip) {
+      |                                 ~~ ^ ~~~~~~~~~~~~~~~~~~~~~~~~~~~
+1 warning and 1 error generated.
+make[3]: *** [src/CMakeFiles/llama.dir/models/inkling2-loop.cpp.o] Error 1
+make[3]: *** Waiting for unfinished jobs....
+/Users/jdumay/skippy-fleet-hillclimb/sync-main/.deps/llama.cpp/src/models/kimi-linear.cpp:299:27: warning: unused variable 'q_w' [-Wunused-variable]
+  299 |             ggml_tensor * q_w = layer.wq, * k_w = layer.wk, * v_w = layer.wv;
+      |                           ^~~
+/Users/jdumay/skippy-fleet-hillclimb/sync-main/.deps/llama.cpp/src/models/kimi-linear.cpp:299:45: warning: unused variable 'k_w' [-Wunused-variable]
+  299 |             ggml_tensor * q_w = layer.wq, * k_w = layer.wk, * v_w = layer.wv;
+      |                                             ^~~
+/Users/jdumay/skippy-fleet-hillclimb/sync-main/.deps/llama.cpp/src/models/kimi-linear.cpp:299:63: warning: unused variable 'v_w' [-Wunused-variable]
+  299 |             ggml_tensor * q_w = layer.wq, * k_w = layer.wk, * v_w = layer.wv;
+      |                                                               ^~~
+3 warnings generated.
+make[2]: *** [src/CMakeFiles/llama.dir/all] Error 2
+make[1]: *** [tools/server/CMakeFiles/llama-server.dir/rule] Error 2
+make: *** [llama-server] Error 2
+GATE_RECORDS results ids_identical=true count=0 ids_identical=false count=0
+r34-c8-local-gate: harness rc=1 end 2026-12-14T14:39:27Z
+GATE_PROOF C6PROOF lines per run: 
+GATE_PROOF C8PROOF lines per run: 
+Traceback (most recent call last):
+  File "<stdin>", line 73, in <module>
+NameError: name 't' is not defined
+r34-c8-local-gate: verdict rc=1
