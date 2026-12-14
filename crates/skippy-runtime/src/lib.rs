@@ -10,7 +10,7 @@ pub mod clef;
 mod config;
 pub mod decision;
 mod devices;
-mod dflash;
+pub mod dflash;
 mod error;
 mod gguf_writer;
 mod kv_pages;
@@ -35,6 +35,7 @@ mod stage_planning;
 #[cfg(any(test, feature = "test-support"))]
 pub mod test_support;
 mod types;
+pub mod verification_batch;
 mod vocabulary;
 
 pub use activation::{
@@ -57,9 +58,9 @@ pub use decision::{
 pub use devices::{BackendDevice, BackendDeviceType, backend_devices, backend_devices_untraced};
 pub use dflash::{
     DFLASH_BORROWED_TARGET_TENSOR, DFlashDraftInfo, DFlashDraftOptions, DFlashDraftStats,
-    DFlashFeatureEncoding, DFlashFeatureRows, DFlashHealth, DFlashProposal, DFlashVariant,
-    dflash_feature_identity, dflash_feature_layer, dflash_feature_payload_bytes,
-    frame_has_dflash_features,
+    DFlashExecutionPolicy, DFlashFeatureEncoding, DFlashFeatureRows, DFlashHealth, DFlashProposal,
+    DFlashVariant, FeatureCaptureMode, ReadoutMode, dflash_feature_identity, dflash_feature_layer,
+    dflash_feature_payload_bytes, frame_has_dflash_features,
 };
 pub use error::NativeError;
 pub(crate) use error::ensure_ok;

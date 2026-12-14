@@ -128,6 +128,7 @@ pub(crate) struct StageModelInner {
     raw: *mut RawModel,
     source_gguf: Option<PathBuf>,
     terminal_stage: bool,
+    complete_terminal_stage: bool,
     capability: Option<LoadedModelCapability>,
     /// Optional pointer-head artifact embedded in this model's GGUF.
     bighead: Option<BigHeadModel>,
@@ -267,6 +268,7 @@ impl StageModel {
                 raw: std::ptr::null_mut(),
                 source_gguf: None,
                 terminal_stage: true,
+                complete_terminal_stage: false,
                 capability: None,
                 bighead: None,
                 bighead_lora: None,
@@ -415,6 +417,15 @@ impl StageModel {
         unsafe { skippy_ffi::skippy_model_supports_causal_readout(self.inner.raw) }
     }
 
+    /// Independent speculative windows can share a complete causal target.
+    /// Checked before the native probe: a dummy has no model to probe, and
+    /// a dynamic runtime may not be loaded yet.
+    pub fn supports_shared_verification(&self) -> bool {
+        !self.inner.raw.is_null()
+            && self.inner.complete_terminal_stage
+            && self.supports_causal_readout()
+    }
+
     fn from_opened_raw(
         raw: *mut RawModel,
         source_gguf: Option<PathBuf>,
@@ -432,6 +443,7 @@ impl StageModel {
                 raw,
                 source_gguf,
                 terminal_stage: config.is_terminal_stage(),
+                complete_terminal_stage: config.layer_start == 0 && config.is_terminal_stage(),
                 capability,
                 bighead: None,
                 bighead_lora: None,

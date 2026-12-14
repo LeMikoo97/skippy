@@ -4,7 +4,7 @@ use std::{
     sync::OnceLock,
 };
 
-use crate::llama_draft::LlamaDraftApi;
+use crate::llama_draft::{LlamaDraftApi, LlamaDraftDeviceApi, LlamaDraftSamplingApi};
 use crate::runtime::{
     SkippyClearRuntimeEventReporterFn, SkippyModelOpenFromPartsWithEventsFn,
     SkippyModelOpenWithEventsFn, SkippySetRuntimeEventReporterFn,
@@ -607,7 +607,36 @@ pub(crate) fn llama_draft_api() -> Option<&'static LlamaDraftApi> {
     CACHE
         .get_or_init(|| {
             let symbols = symbols();
+            let device_features = (|| -> Option<LlamaDraftDeviceApi> {
+                Some(LlamaDraftDeviceApi {
+                    set_capture: symbols
+                        .lookup_optional(b"llama_set_embeddings_layer_inp_dev\0")?,
+                    supports_rows: symbols.lookup_optional(b"llama_supports_embd_row\0")?,
+                    batch_init: symbols.lookup_optional(b"llama_batch_ext_init\0")?,
+                    batch_free: symbols.lookup_optional(b"llama_batch_ext_free\0")?,
+                    batch_clear: symbols.lookup_optional(b"llama_batch_ext_clear\0")?,
+                    add_row: symbols.lookup_optional(b"llama_batch_ext_add_embd_row\0")?,
+                    set_pos: symbols.lookup_optional(b"llama_batch_ext_set_pos\0")?,
+                    set_output: symbols.lookup_optional(b"llama_batch_ext_set_output_logits\0")?,
+                    process: symbols.lookup_optional(b"llama_process\0")?,
+                    synchronize: symbols.lookup_optional(b"llama_synchronize\0")?,
+                })
+            })();
+            let sampling = (|| -> Option<LlamaDraftSamplingApi> {
+                Some(LlamaDraftSamplingApi {
+                    chain_default_params: symbols
+                        .lookup_optional(b"llama_sampler_chain_default_params\0")?,
+                    chain_init: symbols.lookup_optional(b"llama_sampler_chain_init\0")?,
+                    chain_add: symbols.lookup_optional(b"llama_sampler_chain_add\0")?,
+                    init_greedy: symbols.lookup_optional(b"llama_sampler_init_greedy\0")?,
+                    free: symbols.lookup_optional(b"llama_sampler_free\0")?,
+                    set_sampler: symbols.lookup_optional(b"llama_set_sampler\0")?,
+                    get_token: symbols.lookup_optional(b"llama_get_sampled_token_ith\0")?,
+                })
+            })();
             Some(LlamaDraftApi {
+                device_features,
+                sampling,
                 model_default_params: symbols.lookup_optional(b"llama_model_default_params\0")?,
                 context_default_params: symbols
                     .lookup_optional(b"llama_context_default_params\0")?,
