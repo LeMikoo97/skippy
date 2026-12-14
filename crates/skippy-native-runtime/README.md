@@ -183,6 +183,14 @@ capability comes from `nvidia-smi`), a CUDA runtime that lists any is not
 selected; `SKIPPY_CUDA_GPU_ARCHES` (comma-separated, for example `87`)
 supplies them by hand.
 
+### Vulkan
+
+Vulkan counts as available when `vulkaninfo --summary` runs or, without it on
+Linux, when the Vulkan loader (`libvulkan.so.1`) loads, a driver manifest in the
+loader's `icd.d` directories names a hardware driver (not lavapipe or
+SwiftShader), and `/sys/class/drm` lists an Intel, AMD or NVIDIA card.
+`SKIPPY_VULKAN_AVAILABLE=1` declares it available by hand.
+
 ### CUDA toolkit vs driver
 
 `toolkit_majors` and `driver_max_major` are deliberately separate:

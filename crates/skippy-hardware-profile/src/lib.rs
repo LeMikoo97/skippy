@@ -11,6 +11,7 @@ pub mod model_capacity;
 mod platform;
 pub mod probe;
 mod rocm;
+mod vulkan;
 
 use cuda::*;
 use environment::*;
@@ -101,7 +102,11 @@ fn detect_vulkan_profile() -> Option<HostVulkanProfile> {
     let enabled = std::env::var("SKIPPY_VULKAN_AVAILABLE")
         .ok()
         .is_some_and(|value| value == "1" || value.eq_ignore_ascii_case("true"));
-    if enabled || api_version.is_some() || command_output("vulkaninfo", &["--summary"]).is_some() {
+    if enabled
+        || api_version.is_some()
+        || command_output("vulkaninfo", &["--summary"]).is_some()
+        || vulkan::hardware_vulkan_available()
+    {
         return Some(HostVulkanProfile { api_version });
     }
     None
