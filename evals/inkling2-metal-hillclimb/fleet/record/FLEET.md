@@ -2447,6 +2447,27 @@ Records: `record/results/m3uns-c5b-m3ultra-8e12995bd9f6.json` (written ONCE 2026
 disclosed, no run was created, and the export was spent once after the branch was added), trail row c5b measured, ledger line 212, gbrain, state items
 5 and 10, README Round 34. The reading tool's two faults and its new case 7 are recorded above and in the ledger.
 
+#### Heartbeat succession: fleet-watch-43 `8340e3d8` replaces fleet-watch-42 `4b48c602` (written 2026-12-14T01:17:52Z)
+
+- `8340e3d8` "fleet-watch-43 (Round 34 c6 IN FLIGHT - job_bqqv0nm5gjvdptf QUEUED; standing 40.432; +50 pct = 55.044 tok/s at depth 0; kept while the
+  climb is active on the operator's word)" was created at 2026-12-14T01:16:34Z by the 01:15Z pass of `4b48c602` (fleet-watch-42), at its 8th run
+  of 14 - the registered succession threshold (at 8 at the latest by the 10th). It exists on the operator's words of 2026-12-13T21:45Z ("can you
+  setup the hillclimb again, stop asking me.") and of 23:48Z ("when you schedule a jy job, you monitor with a heartbeat. when the job returns, you
+  analyse and continue climbing."): round 34 c6, `job_bqqv0nm5gjvdptf`, was submitted ONCE at 2026-12-13T23:21:02Z and was still QUEUED at the
+  01:16Z read (115 minutes; priority 50 behind two priority-55 jobs of another workstream, one of them running on `macstudio-4f19n3` since
+  00:29:56Z - read-only observations). Cron `*/15 * * * *` UTC, maxRuns 14, expires 2026-12-14T07:16:34Z, next fire 01:30Z, no run yet.
+- Its prompt is `recovery-src/heartbeat-fleet-watch-43-prompt.txt` (11533 chars, sha256 `5926f6d5fef0e896...`), built by `tools/mk_hb43.py` from the
+  verified 42 file by five asserted replacements: the summary paragraph (c6 IN FLIGHT, its status read from the complete lab view; the six arms,
+  36 timed records, the decision `new-c6-d0` vs `new-kept-d0`, the proof rule, "never submit this round again"), step (2) (nothing is left to build
+  for c6; a next round is built the same way), step (3) (36 timed records as registered for this round - the 42 file said 24), step (5) (this
+  schedule is fleet-watch-43, its successor fleet-watch-44) and the operator's restated word of 23:48Z. It defers to the state file.
+- Verification at 2026-12-14T01:16:50Z by `tools/verify_hb.py 8340e3d8 <file> 7e5e6443-... 4b48c602`, selected keys only: id, active, cadence
+  */15 UTC, maxRuns 14, runs 0, the 6.000 h expiry, next fire 01:30Z, the target agent, the stored prompt equal to the file minus its trailing
+  newline (ONE non-equal opcode), the predecessor at 8 runs - VERIFIED.
+- `4b48c602` (fleet-watch-42, created 2026-12-13T21:46:11Z) is deleted as the last step of the same pass, after this verification, with 8 of its 14
+  runs used: the 22:00Z pass that built, gated and submitted c6, then status-only passes while the job sat in the queue. The real deletion time is
+  recorded in state item 8.
+
 ---
 
 # Part A: recovered text (the gbrain mirror page, fetched 2026-12-10T03:16Z)
