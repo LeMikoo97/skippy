@@ -1,0 +1,214 @@
+From 281badbb53c49da68e530ce60ea79b256c60aa61 Mon Sep 17 00:00:00 2001
+From: Skippy CI <ci@skippy.local>
+Date: Wed, 2 Dec 2026 08:52:09 +1100
+Subject: [PATCH] metal: tuning knobs for the MoE expert IQ4_NL GEMV
+
+env-selected thread shape (GGML_METAL_MUL_MV_ID_NSG) and row count
+(GGML_METAL_MUL_MV_ID_NR0) plus a register-table dequant variant
+(GGML_METAL_MUL_MV_ID_SEL) for the kernel_mul_mv_id_iq4_nl_f32 family.
+the row count selects its own kernel symbol (r1/r4/r8), so the grid the
+op builds and the rows the kernel computes agree. the selected base name
+is written to stderr once per process so a sweep can prove the knob fired
+(the ggml INFO level is filtered by the server). tuning instrumentation
+only - no default-path change.
+---
+ ggml/src/ggml-metal/ggml-metal-device.cpp |  31 +++++-
+ ggml/src/ggml-metal/kernels/mul_mv.metal  | 120 ++++++++++++++++++++++
+ 2 files changed, 150 insertions(+), 1 deletion(-)
+
+diff --git a/ggml/src/ggml-metal/ggml-metal-device.cpp b/ggml/src/ggml-metal/ggml-metal-device.cpp
+index 959d2b799..d7ed301fa 100644
+--- a/ggml/src/ggml-metal/ggml-metal-device.cpp
++++ b/ggml/src/ggml-metal/ggml-metal-device.cpp
+@@ -1414,7 +1414,9 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_id(ggml_m
+     const ggml_type tsrc0 = op->src[0]->type;
+     const ggml_type tsrc1 = op->src[1]->type;
+ 
+-    const char * suffix = "";
++    // the tuning knobs below select their kernel through this suffix
++    char suffix_buf[32] = {0};
++    const char * suffix = suffix_buf;
+ 
+     bool split = false;
+ 
+@@ -1588,6 +1590,27 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_id(ggml_m
+                 nsg = N_SG_IQ4_NL;
+                 nr0 = N_R0_IQ4_NL;
+                 smem = 32*sizeof(float);
++
++                // offline tuning knobs for the MoE expert GEMV (tuner/same-binary A/B only):
++                // the thread shape is otherwise fixed at the M1-era (2, 2)
++                {
++                    static const int  nsg_ov = getenv("GGML_METAL_MUL_MV_ID_NSG") ? atoi(getenv("GGML_METAL_MUL_MV_ID_NSG")) : 0;
++                    static const int  nr0_ov = getenv("GGML_METAL_MUL_MV_ID_NR0") ? atoi(getenv("GGML_METAL_MUL_MV_ID_NR0")) : 0;
++                    static const bool sel_ov = getenv("GGML_METAL_MUL_MV_ID_SEL") != nullptr;
++
++                    if (nsg_ov == 1 || nsg_ov == 2 || nsg_ov == 4 || nsg_ov == 8) {
++                        nsg = nsg_ov;
++                    }
++                    if (nr0_ov == 1 || nr0_ov == 4 || nr0_ov == 8) {
++                        // the row count is baked into the kernel symbol for non-default values
++                        nr0 = nr0_ov;
++                        snprintf(suffix_buf, sizeof(suffix_buf), "_r%d", nr0_ov);
++                    }
++                    if (sel_ov && !nr0_ov) {
++                        // the register-table dequant variant (offline experiment)
++                        snprintf(suffix_buf, sizeof(suffix_buf), "_sel");
++                    }
++                }
+             } break;
+         case GGML_TYPE_IQ4_XS:
+             {
+@@ -1610,6 +1633,12 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_id(ggml_m
+     snprintf(base, 256, "kernel_mul_mv_id_%s_%s%s", ggml_type_name(tsrc0), ggml_type_name(tsrc1), suffix);
+     snprintf(name, 256, "%s_nsg=%d_split=%d", base, nsg, split);
+ 
++    // firing proof: a sweep must find this line, else its knobs are not in the build.
++    // printed after the base is final so it names the kernel that is actually compiled.
++    if (suffix_buf[0] != 0 || getenv("GGML_METAL_MUL_MV_ID_NSG")) {
++        fprintf(stderr, "MUL_MV_ID_TUNING base=%s nsg=%d nr0=%d smem=%zu\n", base, nsg, nr0, smem);
++    }
++
+     ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
+     if (!res.pipeline) {
+         ggml_metal_cv_t cv = ggml_metal_cv_init();
+diff --git a/ggml/src/ggml-metal/kernels/mul_mv.metal b/ggml/src/ggml-metal/kernels/mul_mv.metal
+index 08873502e..817a92504 100644
+--- a/ggml/src/ggml-metal/kernels/mul_mv.metal
++++ b/ggml/src/ggml-metal/kernels/mul_mv.metal
+@@ -2821,6 +2821,122 @@ kernel void kernel_mul_mv_iq1_m_f32(
+     kernel_mul_mv_iq1_m_f32_disp<constant ggml_metal_kargs_mul_mv &>(args, src0, src1, dst, nullptr, tgpig, tiisg, sgitg);
+ }
+ 
++// register-resident kvalues_iq4nl: a predicated select avoids the shared-memory
++// gather (latency + bank conflicts) in the dequant inner loop; the returned
++// constants are exactly the kvalues_iq4nl_f table
++static inline float kv_iq4nl_sel(uint8_t idx) {
++    switch (idx) {
++        case 0:  return -127.f;
++        case 1:  return -104.f;
++        case 2:  return  -83.f;
++        case 3:  return  -65.f;
++        case 4:  return  -49.f;
++        case 5:  return  -35.f;
++        case 6:  return  -22.f;
++        case 7:  return  -10.f;
++        case 8:  return    1.f;
++        case 9:  return   13.f;
++        case 10: return   25.f;
++        case 11: return   38.f;
++        case 12: return   53.f;
++        case 13: return   69.f;
++        case 14: return   89.f;
++        case 15: return  113.f;
++    }
++    return 0.f;
++}
++
++template<int NR0, typename args_t>
++void kernel_mul_mv_iq4_nl_sel_f32_impl(
++        args_t args,
++        device const char * src0,
++        device const char * src1,
++        device       char * dst,
++        threadgroup  char * shmem,
++        uint3  tgpig,
++        ushort tiisg,
++        ushort sgitg) {
++    const short NSG = FC_mul_mv_nsg;
++
++    const int r0 = tgpig.x;
++    const int r1 = tgpig.y;
++    const int im = tgpig.z;
++
++    const int first_row = (r0 * NSG + sgitg) * NR0;
++
++    const uint i12 = im%FC_mul_mv_ne12;
++    const uint i13 = im/FC_mul_mv_ne12;
++
++    const uint64_t offset0 = first_row*args.nb01 + (i12/FC_mul_mv_r2)*args.nb02 + (i13/FC_mul_mv_r3)*args.nb03;
++    const uint64_t offset1 =        r1*args.nb11 + (i12        )*args.nb12 + (i13        )*args.nb13;
++
++    device const block_iq4_nl * x = (device const block_iq4_nl *) (src0 + offset0);
++    device const float        * y = (device const float        *) (src1 + offset1);
++
++    const int nb   = args.ne00/QK4_NL;
++    const int ns01 = args.nb01/args.nb00;
++
++    const short ix = tiisg/2;  // 0...15
++    const short it = tiisg%2;  // 0 or 1
++
++    float4 yl[4];
++    float sumf[NR0]={0.f};
++
++    device const float * yb = y + ix*QK4_NL + it*8;
++
++    uint32_t aux32[2];
++    thread const uint8_t * q8 = (thread const uint8_t *)aux32;
++
++    float4 qf1, qf2;
++
++    // [TAG_MUL_MV_WEIRD]
++    for (int ib = ix; ib < nb && ib < ns01; ib += 16) {
++        device const float4 * y4 = (device const float4 *)yb;
++        yl[0] = y4[0];
++        yl[1] = y4[4];
++        yl[2] = y4[1];
++        yl[3] = y4[5];
++
++        for (short row = 0; row < NR0; row++) {
++            device const block_iq4_nl & xb = x[row*ns01 + ib];
++            device const uint16_t * q4 = (device const uint16_t *)(xb.qs + 8*it);
++
++            float4 acc1 = {0.f}, acc2 = {0.f};
++
++            aux32[0] = q4[0] | (q4[1] << 16);
++            aux32[1] = (aux32[0] >> 4) & 0x0f0f0f0f;
++            aux32[0] &= 0x0f0f0f0f;
++            qf1 = {kv_iq4nl_sel(q8[0]), kv_iq4nl_sel(q8[1]), kv_iq4nl_sel(q8[2]), kv_iq4nl_sel(q8[3])};
++            qf2 = {kv_iq4nl_sel(q8[4]), kv_iq4nl_sel(q8[5]), kv_iq4nl_sel(q8[6]), kv_iq4nl_sel(q8[7])};
++            acc1 += yl[0] * qf1;
++            acc2 += yl[1] * qf2;
++
++            aux32[0] = q4[2] | (q4[3] << 16);
++            aux32[1] = (aux32[0] >> 4) & 0x0f0f0f0f;
++            aux32[0] &= 0x0f0f0f0f;
++            qf1 = {kv_iq4nl_sel(q8[0]), kv_iq4nl_sel(q8[1]), kv_iq4nl_sel(q8[2]), kv_iq4nl_sel(q8[3])};
++            qf2 = {kv_iq4nl_sel(q8[4]), kv_iq4nl_sel(q8[5]), kv_iq4nl_sel(q8[6]), kv_iq4nl_sel(q8[7])};
++            acc1 += yl[2] * qf1;
++            acc2 += yl[3] * qf2;
++
++            acc1 += acc2;
++
++            sumf[row] += (float)xb.d * (acc1[0] + acc1[1] + acc1[2] + acc1[3]);
++        }
++
++        yb += 16 * QK4_NL;
++    }
++
++    device float * dst_f32 = (device float *) dst + (uint64_t)im*args.ne0*args.ne1 + (uint64_t)r1*args.ne0;
++
++    for (int row = 0; row < NR0 && first_row + row < args.ne0; ++row) {
++        float sum_all = simd_sum(sumf[row]);
++        if (tiisg == 0) {
++            dst_f32[first_row + row] = sum_all;
++        }
++    }
++}
++
+ template<int NR0, typename args_t>
+ void kernel_mul_mv_iq4_nl_f32_impl(
+         args_t args,
+@@ -3548,5 +3664,9 @@ template [[host_name("kernel_mul_mv_id_iq3_xxs_f32")]] kernel kernel_mul_mv_id_t
+ template [[host_name("kernel_mul_mv_id_iq3_s_f32")]]   kernel kernel_mul_mv_id_t kernel_mul_mv_id<mmv_fn<kernel_mul_mv_iq3_s_f32_disp<ggml_metal_kargs_mul_mv>>>;
+ template [[host_name("kernel_mul_mv_id_iq2_s_f32")]]   kernel kernel_mul_mv_id_t kernel_mul_mv_id<mmv_fn<kernel_mul_mv_iq2_s_f32_disp<ggml_metal_kargs_mul_mv>>>;
+ template [[host_name("kernel_mul_mv_id_iq4_nl_f32")]]  kernel kernel_mul_mv_id_t kernel_mul_mv_id<mmv_fn<kernel_mul_mv_iq4_nl_f32_impl <N_R0_IQ4_NL>>>;
++template [[host_name("kernel_mul_mv_id_iq4_nl_f32_sel")]]  kernel kernel_mul_mv_id_t kernel_mul_mv_id<mmv_fn<kernel_mul_mv_iq4_nl_sel_f32_impl <N_R0_IQ4_NL>>>;
++template [[host_name("kernel_mul_mv_id_iq4_nl_f32_r1")]]   kernel kernel_mul_mv_id_t kernel_mul_mv_id<mmv_fn<kernel_mul_mv_iq4_nl_f32_impl <1>>>;
++template [[host_name("kernel_mul_mv_id_iq4_nl_f32_r4")]]   kernel kernel_mul_mv_id_t kernel_mul_mv_id<mmv_fn<kernel_mul_mv_iq4_nl_f32_impl <4>>>;
++template [[host_name("kernel_mul_mv_id_iq4_nl_f32_r8")]]   kernel kernel_mul_mv_id_t kernel_mul_mv_id<mmv_fn<kernel_mul_mv_iq4_nl_f32_impl <8>>>;
+ template [[host_name("kernel_mul_mv_id_iq4_xs_f32")]]  kernel kernel_mul_mv_id_t kernel_mul_mv_id<mmv_fn<kernel_mul_mv_iq4_xs_f32_impl <N_R0_IQ4_XS>>>;
+ template [[host_name("kernel_mul_mv_id_tq2_0_f32")]]   kernel kernel_mul_mv_id_t kernel_mul_mv_id<mmv_fn<kernel_mul_mv_tq2_0_f32_impl  <N_R0_TQ2_0>>>;
+-- 
+2.56.0
+
