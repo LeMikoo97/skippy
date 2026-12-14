@@ -468,6 +468,22 @@ harness), `m3uns_profile.py` (reads the c2 job log), `m3uns_nodeprof.py` (reads 
   the same log re-read valid, no re-run. Result file `record/results/m3uns-c7-m3ultra-5e0f86e6a4a8.json`; MLflow run `b597d9a9786c46328a9dec69f53119c4`. The standing number stays **42.253 tok/s = +15.143 pct**
   over round zero (36.696); the target 55.044 is NOT reached. The same candidate is measured on the M6 b by Round 37 (`job_zfy3pf72mpxth77`,
   recorded only). Nothing is merged into PR #404.
+- c8 registered 2026-12-14T14:18:11Z (ADDENDUM 15:16:22Z; the local gate measured the proof counts a1=117 a2=24 and 101 fewer
+  dispatches per decode step; bound +0.53 pct INFERRED conservative, below the bar: a measurement that decides), MEASURED AND NEUTRAL (written 2026-12-14T18:00:46Z):
+  the layout class behind ONE switch `INKLING2_C8_LAYOUT` (`dspark-c8-layout.patch`, sha256 `78f70838e874...`, carried last after the c6
+  patch): the channel-major tail of the residual query `mix()` (ONE `mul_mat`) and a conditional `cont` of the attention slices. Job `job_ac1hns9zk1wgb2w`,
+  bundle `a09550286976`, candidate tree `357bd5cef17d`; queued 2026-12-14T15:25:35Z-16:48:02Z (82 min 27 s), ran 2026-12-14T16:48:02Z-2026-12-14T17:40:48Z on `macstudio-4f19n3`
+  (52.8 minutes). Depth-0 means old 36.682 | kept 42.186 | c8 **42.587** tok/s. Decision `new-c8-d0` vs `new-kept-d0`, paired per repetition: **0.954 pct**
+  (pairs 0.211, 1.429, 0.138, 1.307, 0.917, 1.723; se 0.268; 6 of 6 pairs in favour; robust 0.951 pct) -> NEUTRAL by the rule as written: nothing kept, no commit - THE DISPATCH CLASS IS
+  CLOSED. References: c8 vs old-d0 16.097 pct; kept vs old-d0 15.003 pct (the c6 round measured 15.143 - no drift); depth 7 0.55 pct, reported only.
+  Proof: the one rule line `C8PROOF a1=117 a2=24 n_tokens=1` in each of the six `new-c8-d0` runs and nowhere else; per decode step 3476
+  dispatches against 3577 in the kept runs (101 fewer; nodes 11370 against 11473). FEWER DISPATCHES IS NOT A GAIN, measured twice on this node (c7: 362
+  fewer, -15.282 pct; c8: 101 fewer, 0.954 pct). V1-V4 ok (ids `280359ac9279c7e0` in all six arms; settle 2277 s; load at end 0.99; spreads old-d7 0.6, kept-d7 0.5, kept-d0 1.4, c8-d7 0.5, c8-d0 0.7, old-d0 0.4 pct,
+  none excluded). Result file `record/results/m3uns-c8-m3ultra-a09550286976.json`; MLflow run `48a6dda2efa243c2a2411228e487eef9`. The standing number stays **42.253 tok/s = +15.143 pct** over round zero
+  (36.696); the target 55.044 is NOT reached (it needs 30.3 pct more). The M6 b gets no c8 port (its next round was sensible only if c8 were
+  KEPT here). The climb report follows; the only remaining lever is fewer bytes (a model-file precision change the registration does not
+  authorize). The kept set needs its depth-0 qualification on the other five measurable devices before anything is proposed for PR #404.
+  Nothing is merged into PR #404.
 
 ## Round 36 (registered 2026-12-11T18:56:16Z; the round-zero job submitted 2026-12-11T19:02:54Z, ended 2026-12-11T20:40:11Z and is INVALID by V4 - the M1 Ultra
 NOT MEASURABLE under the rule as written; the climb stopped 2026-12-11T20:54:50Z, pending the operator's word): the M1 Ultra no-speculation climb, M1U-NS

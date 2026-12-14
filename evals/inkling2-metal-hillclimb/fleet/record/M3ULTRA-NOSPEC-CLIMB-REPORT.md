@@ -1,0 +1,64 @@
+# The M3 Ultra no-speculation climb - report (written 2026-12-14T18:02:40Z)
+
+**Request.** Hill climb of decode tokens per second WITHOUT speculation (depth 0 of the fixed protocol) on the M3 Ultra
+`macstudio-4f19n3`, Skippy Inkling 2 Mini (Q4): +50 pct over round zero, decided on the no-speculation column only
+(operator directive: "We need to stop optimizing for speculation columns"). One hypothesis per round, registered in Part A
+of `record/FLEET.md` before its spec; measured with the baseline command; decided by the rule as written (KEPT = paired
+mean >= +1.0 pct, standard error <= max(0.3 pct, mean / 5), at least 5 of 6 pairs in favour, robust gain >= +1.0 pct);
+a win is committed alone after its verdict; the baseline never moves; the check is never relaxed; no run is cherry-picked.
+
+**Outcome (MEASURED).** Round zero 36.696 tok/s (the old-d0 arm, fixed by the c1 job on 2026-12-11). Standing 42.253 tok/s at
+depth 0 = the kept set plus the c6 patch with `GGML_METAL_C6_DISPATCH` set: +15.143 pct over round zero (INFERRED arithmetic on
+measured numbers). The target of +50 pct (55.044 tok/s) is NOT reached: 30.3 pct more is needed. Depth 7 is reported only,
+never decided on: the c6 arm is +20.463 pct over the old-d7 arm of its job, the round-zero stack at depth 7 (measured: 110.976 -> 133.685 tok/s).
+
+**The rounds (all MEASURED on `macstudio-4f19n3`; the decision trail is `record/decision-trail-m3ultra-nospec.tsv`, 25 rows).**
+
+| round | hypothesis (one per round) | verdict by the rule | depth-0 effect | standing |
+|---|---|---|---|---|
+| c0 | the baseline: the review branch at `c1d8ffcd`, fixed protocol, depth 0 | baseline fixed | - | 36.696 |
+| c1 | the fourteen Metal-side bundle patches of the round-30 arm cut the per-token cost | KEPT (6 of 6 pairs) | 36.696 -> 40.432 = +10.181 pct | 40.432 |
+| c2 | a depth-0 profile of the standing configuration (not a decision round) | profile, no verdict | - | 40.432 |
+| c3 | an op-level profile: the small groups hold more than 30 pct of the step | FALSIFIED (28.5 pct < 30 pct) | nothing kept | 40.432 |
+| c4 | the iq2_xxs MoE gate/up GEMV variant sweep | NO CANDIDATE (+0.086 pct) | the family closed | 40.432 |
+| c5 | the FA vec decode-configuration sweep, (Q=1,NE=1) and (Q=1,NE=2) | INVALID by the registered V2 (the one rerun NOT spent: a rerun re-uses the immutable bundle) | nothing kept | 40.432 |
+| c5b | the same question, re-registered with a rebuilt bundle (not stacked) | NO CANDIDATE (bar +1.0 pct) | the family closed | 40.432 |
+| c6 | the dispatch class: three dormant Metal fusions behind ONE switch `GGML_METAL_C6_DISPATCH` | KEPT (+4.972 pct, se 0.247, 6 of 6 pairs, robust 4.97) | +4.969 pct over the kept set | 42.253 |
+| c7 | the tail of the residual query `mix()` in ONE dispatch behind ONE switch `GGML_METAL_C7_MIX` (362 fewer dispatches per decode step) | REVERT (-15.282 pct, 0 of 6 pairs) | nothing kept | 42.253 |
+| c8 | the layout class behind ONE switch `INKLING2_C8_LAYOUT`: the channel-major tail of the mix and a conditional `cont` (101 fewer dispatches per decode step) | NEUTRAL (+0.954 pct, se 0.268, 6 of 6 pairs, robust 0.951) - the mean and the robust gain stop short of +1.0 pct | nothing kept | 42.253 |
+
+**The wins kept (two).** c1: the kept set (the fourteen Metal-side bundle patches), committed and pushed on
+`inkling2-m3uns-climb` on 2026-12-13T09:10Z on the operator's word; c6: the dispatch fusions, committed alone after its
+verdict (`4f6d1159` and `bf87613f`). Nothing is merged into PR #404.
+
+**What was tried and rejected.** c3 (the small groups hold less than the registered 30 pct), c4 and c5b (two families
+without a candidate at the bar), c5 (invalid once by its registered V2), c7 (a 15.3 pct loss), c8 (a real but sub-bar
++0.954 pct: all six pairs favour it, the mean and the robust gain stop short of +1.0 pct; the rule is applied as written and
+the round was not re-run to chase the bar).
+
+**Lesson (MEASURED twice on this node).** FEWER DISPATCHES IS NOT A GAIN at the bar: c7 removed 362 dispatches per decode
+step and lost 15.3 pct; c8 removed 101 and gained 0.954 pct. A dispatch count is not the lever by itself (INFERRED: the
+per-command latency of the 'other' class dominates; fusing commands changes the graph in ways that cost more than the saved
+dispatches, or gains too little).
+
+**Why the climb stops here.** The authorized hypothesis space is exhausted: the families above are closed and the tables of
+the decided rounds (state file item 10) give no candidate at or above the bar. The c8 round was the paper tranche of copy
+elisions that the c7 close-out had named as the only candidate at or above the bar (263 ops = +1.370 pct INFERRED on paper);
+built as its conservative subset (A1 plus A2), gated at +0.53 pct INFERRED, it measured +0.954 pct (NEUTRAL): the tranche is
+spent. The only remaining lever is fewer bytes - a
+model-file precision change (a different quantization of the weights), which the registration does not authorize; it was
+told to the operator ONCE on 2026-12-14 (the 17:45Z pass) without a question.
+
+**The M6 b (its own climb since round 37, recorded only).** Baseline 31.106 tok/s; the kept set plus the c6 patch stands at
+33.510 tok/s = +7.728 pct (MEASURED in round 37: +7.728 pct, 6 of 6 pairs, against the old-d0 arm); the same c7 candidate
+lost -4.834 pct there. The dispatch class is closed on both devices: the M6 b gets no c8 port.
+
+**Flags for the operator (never acted on without a word).** (1) The kept set needs its depth-0 qualification on the other
+five measurable devices before anything is proposed for PR #404. (2) A model-file precision change is the only lever left
+and needs the operator's word. (3) Round 32 stays HELD; round 35 is CLOSED; round 36 (M1 Ultra) is STOPPED because the M1
+Ultra is not measurable under the rule as written (flag 10) and its PR #404 row is open (flag 7). (4) The queue-entry
+conversion of the kept set is open. (5) PR #404 is OPEN and nothing is merged without the operator's word.
+
+**Records.** Part A of `record/FLEET.md` (the registrations), Part B (the verdicts), the decision trail, the ledger
+`record/ledger-fleet.jsonl`, the result files under `record/results/` and their MLflow runs, the job logs under
+`job-logs/`, the bundles under `recovery-src/bundles/`.
