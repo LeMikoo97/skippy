@@ -595,7 +595,10 @@ if [[ "$SKIPPY_SPEECH_RECOGNITION" == "ON" ]]; then
   "$ROOT/scripts/prepare-whisper.sh"
 fi
 
-cmake "${CMAKE_ARGS[@]}"
+# ggml takes SOURCE_DATE_EPOCH for a cross build and turns off its x86 SIMD
+# defaults (AVX, AVX2, FMA, F16C, ...). GGML_NATIVE is set above, so hide the
+# variable from configure: makepkg and other reproducible builds export it.
+env -u SOURCE_DATE_EPOCH cmake "${CMAKE_ARGS[@]}"
 
 BUILD_TARGETS=(llama llama-common mtmd)
 if [[ "$LLAMA_STAGE_WORKLOAD_ORACLE" == "ON" ]]; then
