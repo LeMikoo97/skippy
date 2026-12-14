@@ -1,0 +1,47 @@
+[out] PRESTAGE: models directory = /Users/gi/Library/Application Support/jianyang/work/run_4yrdvjn5xcdwrzv/artifacts/models, cache = /Users/gi/.cache/skippy-inkling2-hillclimb/models
+[out] PRESTAGE: staged Inkling-2-Mini-AD-IQ2_M.gguf by clone from /Users/gi/.cache/skippy-inkling2-hillclimb/models
+[out] PRESTAGE: staged dspark-Inkling-2-Mini-Q8_0.gguf by clone from /Users/gi/.cache/skippy-inkling2-hillclimb/models
+[out] total 17908112
+[out] drwxr-xr-x  4 gi  staff         128 Dec 15 06:38 .
+[out] drwxr-xr-x  3 gi  staff          96 Dec 15 06:38 ..
+[out] -rw-r--r--  1 gi  staff   503857696 Dec  9 07:36 dspark-Inkling-2-Mini-Q8_0.gguf
+[out] -rw-r--r--  1 gi  staff  8665091680 Dec  9 07:34 Inkling-2-Mini-AD-IQ2_M.gguf
+[out] bootstrap: just present (/opt/homebrew/bin/just)
+[out] bootstrap: cmake present (/opt/homebrew/bin/cmake)
+[out] bootstrap: ninja present (/opt/homebrew/bin/ninja)
+[err] info: using existing install for 1.99.1-aarch64-apple-darwin
+[err] info: the active toolchain `1.99.1-aarch64-apple-darwin` has been installed
+[err] info: it's active because: overridden by '/Users/gi/Library/Application Support/jianyang/work/run_4yrdvjn5xcdwrzv/workspace/skippy/rust-toolchain.toml'
+[out] cargo 1.99.1 (5f94df478 2026-08-27)
+[out] rustc 1.99.1 (58cf8f9c3 2026-10-13)
+[out] just 1.59.0
+[out] cmake version 4.4.4
+[out] Xcode 27.1
+[out] Build version 27A9275
+[out] [19:38:30] preparing the pinned llama.cpp tree
+[out] [19:39:04] OLD = the repository's own queue at the pinned revision (no bundle patches in the base)
+[out] [19:39:04] building the kept-stack server
+[out] [19:40:20] rpath check bin-old: dyld[39833]: <3D947E70-2930-3261-8AC3-E05C52686339> /Users/gi/Library/Application Support/jianyang/work/run_4yrdvjn5xcdwrzv/artifacts/bin-old/libggml-metal.1.dylib
+[out] [19:40:20] applying the candidate patch dspark-opprofile.patch
+[out] [19:40:20] applying the candidate patch dspark-fusionstats.patch
+[out] [19:40:20] applying the candidate patch dspark-chunking.patch
+[out] [19:40:20] applying the candidate patch dspark-unfused.patch
+[out] [19:40:20] applying the candidate patch dspark-classrun.patch
+[out] [19:40:20] applying the candidate patch dspark-fusion3d.patch
+[out] [19:40:20] applying the candidate patch dspark-widebin.patch
+[out] [19:40:20] applying the candidate patch dspark-ctltanh.patch
+[out] [19:40:20] applying the candidate patch dspark-relbias.patch
+[out] [19:40:20] applying the candidate patch dspark-mixtail.patch
+[out] [19:40:20] applying the candidate patch dspark-convstore.patch
+[out] [19:40:20] applying the candidate patch dspark-iq2kernel-cgoh.patch
+[out] [19:40:20] applying the candidate patch dspark-iq2xxs-m1-default.patch
+[out] [19:40:20] applying the candidate patch dspark-iq2xxs-m2-default.patch
+[out] [19:40:20] applying the candidate patch dspark-c6-dispatch.patch
+[out] [19:40:20] applying the candidate patch dspark-c8-layout.patch
+[out] [19:40:20] building the candidate server (incremental: same build tree)
+[out] [19:40:50] rpath check bin-new: dyld[42988]: <553D823C-6DDE-3262-8B33-8CC07E239788> /Users/gi/Library/Application Support/jianyang/work/run_4yrdvjn5xcdwrzv/artifacts/bin-new/libggml-metal.1.dylib
+[out] [19:40:50] candidate binaries differ from the fixed stack
+[out] [19:40:50] old server: /Users/gi/Library/Application Support/jianyang/work/run_4yrdvjn5xcdwrzv/artifacts/bin-old/llama-server
+[out] [19:40:50] new server: /Users/gi/Library/Application Support/jianyang/work/run_4yrdvjn5xcdwrzv/artifacts/bin-new/llama-server (env: kept:GGML_METAL_C6_DISPATCH=1;c8:GGML_METAL_C6_DISPATCH=1 INKLING2_C8_LAYOUT=1)
+[out] [19:41:10] models verified
+[out] [19:41:10] gpu: Total Number of Cores: 80

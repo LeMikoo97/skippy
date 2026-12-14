@@ -127,6 +127,66 @@ def rounds(o):
         m['device/gpu_family'] = f((o.get('families') or [None])[0])
         m['device/kv_dtype'] = f((o.get('dtypes') or [None])[0])
         m['valid'] = 1.0 if o.get('state') == 'MEASURED' else 0.0
+    elif k == 'm3uns-c10':
+        # round 34 c10: the depth-0 sweep of the backend default optimization passes (tools/m3uns_c10.py writes the file)
+        f = lambda x: 0.0 if x is None else float(x)      # noqa: E731
+        p = o.get('plain') or {}
+        m['d0/mean_tps'] = f(p.get('mean_tps'))
+        m['d0/spread_pct'] = f(p.get('spread_pct'))
+        m['d0/T_ms_per_token'] = f(o.get('plain_T_ms'))
+        m['d0/runs'] = f(len(p.get('tps_runs') or []))
+        knob_arms = [r for r in (o.get('rows') or []) if r['arm'] not in ('plain', 'base') and not r.get('reference')]
+        for r in (o.get('rows') or []):
+            m['arm_tps/' + r['arm']] = f(r.get('mean_tps'))
+            if 'delta_pct' in r:
+                m['delta_pct/' + r['arm']] = f(r['delta_pct'])
+                m['delta_ms/' + r['arm']] = f(r.get('delta_ms'))
+            m['proven/' + r['arm']] = 1.0 if r.get('proven') else 0.0
+        h = o.get('hypothesis') or {}
+        m['bar_pct'] = f(h.get('bar_pct'))
+        m['candidate'] = 1.0 if h.get('result') == 'candidate' else 0.0
+        if h.get('delta_pct') is not None:
+            m['candidate_delta_pct'] = f(h['delta_pct'])
+        c = o.get('control_band') or {}
+        m['control_delta_pct'] = f(c.get('delta_pct'))
+        m['control_ok'] = 1.0 if c.get('ok') else 0.0
+        m['control_line_pct'] = f(c.get('line_pct'))
+        m['arms_proven'] = f(sum(1 for r in knob_arms if r.get('proven')))
+        m['arms_not_proven'] = f(len(o.get('not_proven') or []))
+        m['families_observable'] = f(sum(1 for v in (o.get('observable') or {}).values() if v))
+        m['families_waived'] = f(len(o.get('waived') or []))
+        m['best_delta_pct'] = f((o.get('best') or {}).get('delta_pct'))
+        m['valid'] = 1.0 if o.get('state') == 'MEASURED' else 0.0
+    elif k == 'm3uns-c9':
+        # round 34 c9/c9b: the depth-0 dispatch-mechanics sweep of the Metal backend's own knobs (tools/m3uns_c9.py writes the file)
+        f = lambda x: 0.0 if x is None else float(x)      # noqa: E731
+        p = o.get('plain') or {}
+        m['d0/mean_tps'] = f(p.get('mean_tps'))
+        m['d0/spread_pct'] = f(p.get('spread_pct'))
+        m['d0/T_ms_per_token'] = f(o.get('plain_T_ms'))
+        m['d0/runs'] = f(len(p.get('tps_runs') or []))
+        knob_arms = [r for r in (o.get('rows') or []) if r['arm'] not in ('plain', 'base') and not r.get('reference')]
+        for r in (o.get('rows') or []):
+            m['arm_tps/' + r['arm']] = f(r.get('mean_tps'))
+            if 'delta_pct' in r:
+                m['delta_pct/' + r['arm']] = f(r['delta_pct'])
+                m['delta_ms/' + r['arm']] = f(r.get('delta_ms'))
+            m['proven/' + r['arm']] = 1.0 if r.get('proven') else 0.0
+        h = o.get('hypothesis') or {}
+        m['bar_pct'] = f(h.get('bar_pct'))
+        m['candidate'] = 1.0 if h.get('result') == 'candidate' else 0.0
+        if h.get('delta_pct') is not None:
+            m['candidate_delta_pct'] = f(h['delta_pct'])
+        c = o.get('control_band') or {}
+        m['control_delta_pct'] = f(c.get('delta_pct'))
+        m['control_ok'] = 1.0 if c.get('ok') else 0.0
+        m['control_line_pct'] = f(c.get('line_pct'))
+        m['arms_proven'] = f(sum(1 for r in knob_arms if r.get('proven')))
+        m['arms_not_proven'] = f(len(o.get('not_proven') or []))
+        m['families_observable'] = f(sum(1 for v in (o.get('observable') or {}).values() if v))
+        m['families_waived'] = f(len(o.get('waived') or []))
+        m['best_delta_pct'] = f((o.get('best') or {}).get('delta_pct'))
+        m['valid'] = 1.0 if o.get('state') == 'MEASURED' else 0.0
     elif k == 'm1u-null':
         # round 36 r0: the M1 Ultra round-zero job, a NULL A/B that builds the measurement (tools/m1uns_report.py writes the file)
         f = lambda x: 0.0 if x is None else float(x)      # noqa: E731
@@ -188,7 +248,11 @@ PROTOCOL = {'ab': 'ctx 4096, 64 greedy tokens, depth 7, reps 3, arms x 6, ids 28
                                '(old-d7 | new-kept-d7 | new-kept-d0 | new-c6-d7 | new-c6-d0 | old-d0), decision new-c6-d0 vs new-kept-d0, '
                                'ids 280359ac9279c7e0',
              'm1u-null': 'ctx 4096, 64 greedy tokens, depth 0 (no speculation; depth 7 reported only), reps 3, a NULL A/B (one '
-                         'binary, no patch) x 12 after a 10-minute sustained warm-up, ids 280359ac9279c7e0'}
+                         'binary, no patch) x 12 after a 10-minute sustained warm-up, ids 280359ac9279c7e0',
+             'm3uns-c10': 'ctx 4096, 64 greedy tokens, depth 0 (no speculation), plain arm x 6, 3 arms x 2 (the kept switch plus one setting each: '+
+                         'fusion table, graph optimizer, bf16 disabled), base the control, ids 280359ac9279c7e0',
+             'm3uns-c9': 'ctx 4096, 64 greedy tokens, depth 0 (no speculation), plain arm x 6, 16 arms x 2 (the kept switch plus one knob each), base the control, '
+                         'ids 280359ac9279c7e0'}
 
 
 def parse_time(s):

@@ -98,6 +98,16 @@ EXPECT = {
 # starts the harness and the c9 maker changed runtime.env only. From here on the submit check asserts every export line against runtime.env.
 EXPECT['9b'] = dict(EXPECT[9])
 
+# round 10 = the backend default optimization passes: a depth-0 env sweep on the kept state, NO new patch (the c9b bundle's patch queue,
+# the c8 switch never set). The plain arm is the kept state (INKLING2_NEW_ENV kept:GGML_METAL_C6_DISPATCH=1 - the harness runs the plain
+# arm with the first variant and a sweep arm with its own pairs only), so every arm carries the kept switch plus its setting; base = the
+# kept switch alone (the repeatability control); Part A 'Round 34, climb round c10' 2026-12-14T21:38:45Z, before the spec
+EXPECT[10] = dict(EXPECT[9], INKLING2_SWEEP_EXTRA=';'.join('%s:%s' % (k, v) for k, v in (
+    ('base', 'GGML_METAL_C6_DISPATCH=1'),
+    ('nofusion', 'GGML_METAL_C6_DISPATCH=1 GGML_METAL_FUSION_DISABLE=1'),
+    ('nogopt', 'GGML_METAL_C6_DISPATCH=1 GGML_METAL_GRAPH_OPTIMIZE_DISABLE=1'),
+    ('nobf16', 'GGML_METAL_C6_DISPATCH=1 GGML_METAL_BF16_DISABLE=1'))))
+
 
 def main():
     args = [a for a in sys.argv[1:] if not a.startswith('--')]
