@@ -59,7 +59,7 @@ CAND, REF = 'c7_d0', 'kept_d0'
 BIN_DIFFER = 'candidate binaries differ from the fixed stack'
 SWITCH = 'env GGML_METAL_C7_MIX=1'                      # the c7 switch: the c7 runs only
 SWITCH6 = 'env GGML_METAL_C6_DISPATCH=1'                 # the kept state's switch: the kept and the c7 runs
-S7_TOKEN, S6_TOKEN = 'GGML_METAL_C7_MIX=1', 'GGML_METAL_C6_DISPATCH=1'   # whole env items, whitespace-delimited
+S7_ITEM, S6_ITEM = 'GGML_METAL_C7_MIX=1', 'GGML_METAL_C6_DISPATCH=1'   # whole env items, whitespace-delimited
 MIN_GROUPS = 96                                         # the proof rule of Part A: 80 pct of the 120 instances
 
 
@@ -183,7 +183,7 @@ def read_for(ls, jid=None, node=None, is_rerun=False, n=None, explicit=False, me
     warm_ok = all(t in order and t in dumped for t in WARM)
     # old runs carry neither switch; the kept runs the c6 switch only; the c7 runs both
     switch_ok = all((((SWITCH6 in bench[PRE[c] + s][2]) == (not c.startswith('old'))) and
-                     (env_has(bench[PRE[c] + s][2], S7_TOKEN) == c.startswith('c7')))
+                     (env_has(bench[PRE[c] + s][2], S7_ITEM) == c.startswith('c7')))
                    for c in CELLS for s in arms[c] if PRE[c] + s in bench)
     # ---- V1
     v1 = [('ab rc=0', any(s.strip() == 'ab rc=0' for s in ls)),
@@ -403,20 +403,20 @@ def fixture(gain=15.0, gain7=15.0, kept_gain=0.0, busy=False, dips=(), noise=Non
               else '[01:00:00] settle: 1500s after the build (>= 1500s, 1-min load 1.10 < 1.5); thermal record: ' + th)
     ls.append('[01:00:00] node: Mac15,14 Apple M3 Ultra 256 GB  load: 1.10 1.20 1.30')
     for w in WARM:                                 # the warm-ups: a bench line each, no timed record
-        ls.append('[01:00:00] bench %s (bin-new depth 7%s) load: 1.1 1.2 1.3' % (w, ' env ' + S6_TOKEN + (' ' + S7_TOKEN if w.endswith('c7') else '')))
+        ls.append('[01:00:00] bench %s (bin-new depth 7%s) load: 1.1 1.2 1.3' % (w, ' env ' + S6_ITEM + (' ' + S7_ITEM if w.endswith('c7') else '')))
         ls.append('RAWRESULT result-%s INKLING2_RESULT %s' % (w, json.dumps({'tag': w, 'depth': '7', 'reps': 3, 'median_tps': 105.0, 'ids_sha': [REF_ID]})))
     for k in keys:
         c = next(c for c in CELLS if k.startswith(PRE[c]))
         b = 'bin-old' if k.startswith('old') else 'bin-new'
         env = ''
         if not c.startswith('old') or switch_leak == 'c6_in_old':
-            env = ' env ' + S6_TOKEN                 # the harness's real format: 'env' once, then the items
+            env = ' env ' + S6_ITEM                 # the harness's real format: 'env' once, then the items
         if c.startswith('c7') or switch_leak == 'c7_in_kept':
-            env += ' ' + S7_TOKEN
+            env += ' ' + S7_ITEM
         if c.startswith('kept') and switch_leak == 'no_c6_in_kept':
-            env = env.replace('env ' + S6_TOKEN, 'env') or ' '
+            env = env.replace('env ' + S6_ITEM, 'env') or ' '
         if c.startswith('c7') and switch_leak == 'c7_not_set':
-            env = env.replace(' ' + S7_TOKEN, '') or ' '
+            env = env.replace(' ' + S7_ITEM, '') or ' '
         for i, s in enumerate(SUFFIXES[:reps]):
             tag = k + s
             ls.append('[01:00:00] bench %s (%s depth %s%s) load: 1.1 1.2 1.3' % (tag, b, k[-1], env))
@@ -454,9 +454,9 @@ def selftest():
     bl = [s for s in fixture() if '] bench new-' in s]
     ok(sum(1 for s in bl if '] bench new-c7-d0' in s and '(bin-new depth 0 env GGML_METAL_C6_DISPATCH=1 GGML_METAL_C7_MIX=1) load:' in s) == 6
        and not any(' env GGML_METAL_C7_MIX=1' in s for s in bl), 'the fixture prints the harness format: env once, the c7 switch as a bare second item')
-    ok(not env_has('env GGML_METAL_C6_DISPATCH=1 XGGML_METAL_C7_MIX=1', S7_TOKEN)
-       and not env_has('env GGML_METAL_C6_DISPATCH=1 GGML_METAL_C7_MIX=11', S7_TOKEN)
-       and env_has('env GGML_METAL_C7_MIX=1', S7_TOKEN), 'the switch is a whole item: a prefix or a longer item is not the switch')
+    ok(not env_has('env GGML_METAL_C6_DISPATCH=1 XGGML_METAL_C7_MIX=1', S7_ITEM)
+       and not env_has('env GGML_METAL_C6_DISPATCH=1 GGML_METAL_C7_MIX=11', S7_ITEM)
+       and env_has('env GGML_METAL_C7_MIX=1', S7_ITEM), 'the switch is a whole item: a prefix or a longer item is not the switch')
     ok(abs(o['gain_d0_vs_old']['mean_pct'] - 15.0) < 1e-6 and o['gain_d7']['n'] == 6, 'the references are read')
     ok(o['proof_reduction'] and o['proof_reduction'][0]['step_rq_elided'] == 360 and o['proof_reduction'][0]['step_rq_groups'] == 120
        and o['proof_ok'], 'the reduction is read from the C7PROOF line')
