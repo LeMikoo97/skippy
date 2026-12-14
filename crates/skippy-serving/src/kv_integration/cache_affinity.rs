@@ -241,6 +241,7 @@ mod checkpoint_matching_tests {
                             token_count: identity.token_ids.len() as u64,
                             recompute_cost: 1,
                             retention_priority: 0,
+                            checkpoint_kind: crate::kv_integration::ResidentCheckpointKind::Prompt,
                         },
                     )
                     .unwrap();

@@ -85,6 +85,7 @@ fn resident(kv: &KvStageIntegration, identity: &PrefillKvIdentity, count: usize,
                 token_count: count as u64,
                 recompute_cost: 1,
                 retention_priority: 0,
+                checkpoint_kind: crate::kv_integration::ResidentCheckpointKind::Prompt,
             },
         )
         .unwrap();

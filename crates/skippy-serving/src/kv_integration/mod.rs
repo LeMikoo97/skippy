@@ -316,6 +316,24 @@ pub(crate) struct PendingExactStateRecord {
     pub(crate) admission_credit: crate::kv_integration::exact_state::ExactStateAdmissionCredit,
 }
 
+/// Separates post-decode leaf checkpoints from prompt checkpoints so L1
+/// capacity eviction drops post-decode leaves before reusable prompt prefixes.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) enum ResidentCheckpointKind {
+    PostDecode,
+    #[default]
+    Prompt,
+}
+
+impl ResidentCheckpointKind {
+    pub(crate) const fn eviction_weight(self) -> u64 {
+        match self {
+            Self::PostDecode => 1,
+            Self::Prompt => 2,
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub(crate) struct RadixResidentEntry {
     pub(crate) page_id: String,
@@ -327,6 +345,7 @@ pub(crate) struct RadixResidentEntry {
     /// Eviction order: entries with a lower value are evicted first. See
     /// [`PrefillKvIdentity::retention_priority`].
     pub(crate) retention_priority: u64,
+    pub(crate) checkpoint_kind: ResidentCheckpointKind,
 }
 
 #[derive(Debug, Clone)]

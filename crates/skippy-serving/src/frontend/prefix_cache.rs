@@ -582,6 +582,7 @@ impl StageOpenAiBackend {
                 ids,
                 token_ids.to_vec(),
                 "embedded_full_prefill_state",
+                crate::kv_integration::ResidentCheckpointKind::Prompt,
                 checkpoint_aligned,
                 kv_export,
             );
@@ -667,6 +668,7 @@ impl StageOpenAiBackend {
                     &scheduler_ids,
                     &scheduler_checkpoint_tokens,
                     "embedded_shared_checkpoint",
+                    crate::kv_integration::ResidentCheckpointKind::Prompt,
                     write_through_l3,
                     ExactStateKvExport::Now,
                 ))

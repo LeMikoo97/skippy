@@ -116,6 +116,7 @@ pub(super) fn seed_resident_prefix(kv: &KvStageIntegration, identity: &PrefillKv
                 token_count,
                 recompute_cost: token_count,
                 retention_priority: 0,
+                checkpoint_kind: crate::kv_integration::ResidentCheckpointKind::Prompt,
             },
         )
         .expect("synthetic radix prefix should record");

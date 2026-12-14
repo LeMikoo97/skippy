@@ -488,6 +488,15 @@ impl<R, E> UnifiedRadixCache<R, E> {
     }
 }
 
+/// Which unpinned nodes in the resident radix tree may be selected for eviction.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ResidentEvictionScope {
+    /// Prefer unreferenced leaves before falling back to internal ancestors.
+    LeafFirst,
+    /// Consider all unreferenced resident entries regardless of descendants.
+    AllUnpinned,
+}
+
 impl<R: Clone, E> UnifiedRadixCache<R, E> {
     /// Snapshot unreferenced resident entries for capacity planning, preferring
     /// leaf checkpoints before internal ancestors.
@@ -501,6 +510,16 @@ impl<R: Clone, E> UnifiedRadixCache<R, E> {
     /// excluded.
     pub fn resident_eviction_candidates_excluding(
         &self,
+        excluded: impl FnMut(&R) -> bool,
+    ) -> Vec<RadixEvictionCandidate<R>> {
+        self.resident_eviction_candidates_with_scope(ResidentEvictionScope::LeafFirst, excluded)
+    }
+
+    /// Snapshot unreferenced resident entries using `scope` to decide whether
+    /// internal ancestors may compete directly alongside unpinned leaves.
+    pub fn resident_eviction_candidates_with_scope(
+        &self,
+        scope: ResidentEvictionScope,
         mut excluded: impl FnMut(&R) -> bool,
     ) -> Vec<RadixEvictionCandidate<R>> {
         let mut leaf_candidates = Vec::new();
@@ -511,15 +530,21 @@ impl<R: Clone, E> UnifiedRadixCache<R, E> {
                 root,
                 &mut Vec::new(),
                 0,
+                scope,
                 &mut excluded,
                 &mut leaf_candidates,
                 &mut fallback_candidates,
             );
         }
-        if !leaf_candidates.is_empty() {
-            leaf_candidates
-        } else {
-            fallback_candidates
+        match scope {
+            ResidentEvictionScope::LeafFirst => {
+                if !leaf_candidates.is_empty() {
+                    leaf_candidates
+                } else {
+                    fallback_candidates
+                }
+            }
+            ResidentEvictionScope::AllUnpinned => leaf_candidates,
         }
     }
 
@@ -1130,6 +1155,7 @@ fn collect_resident_eviction_candidates<R: Clone, E>(
     node: &RadixNode<R, E>,
     path: &mut Vec<i32>,
     nearest_resident_ancestor_tokens: usize,
+    scope: ResidentEvictionScope,
     excluded: &mut impl FnMut(&R) -> bool,
     leaf_candidates: &mut Vec<RadixEvictionCandidate<R>>,
     fallback_candidates: &mut Vec<RadixEvictionCandidate<R>>,
@@ -1150,6 +1176,7 @@ fn collect_resident_eviction_candidates<R: Clone, E>(
             child,
             path,
             next_ancestor_tokens,
+            scope,
             excluded,
             leaf_candidates,
             fallback_candidates,
@@ -1163,12 +1190,17 @@ fn collect_resident_eviction_candidates<R: Clone, E>(
         .as_ref()
         .filter(|entry| entry.active_refs == 0 && !excluded(&entry.value));
     if let Some(entry) = unref_entry {
-        let target = if !child_has_any {
-            Some(leaf_candidates)
-        } else if !child_has_unref {
-            Some(fallback_candidates)
-        } else {
-            None
+        let target = match scope {
+            ResidentEvictionScope::AllUnpinned => Some(&mut *leaf_candidates),
+            ResidentEvictionScope::LeafFirst => {
+                if !child_has_any {
+                    Some(&mut *leaf_candidates)
+                } else if !child_has_unref {
+                    Some(&mut *fallback_candidates)
+                } else {
+                    None
+                }
+            }
         };
         if let Some(candidates) = target {
             candidates.push(RadixEvictionCandidate {
@@ -2057,5 +2089,39 @@ mod tests {
         assert_eq!(first.tokens, vec![1, 2, 3, 4]);
         let second = cache.evict_lru_resident().unwrap();
         assert_eq!(second.tokens, vec![1, 2]);
+    }
+
+    #[test]
+    fn resident_all_unpinned_candidates_include_internal_ancestors() {
+        let mut cache = UnifiedRadixCache::<&str, ()>::new();
+        cache.insert_resident("ns", &[1, 2], 16, "turn-1").unwrap();
+        cache
+            .insert_resident("ns", &[1, 2, 3, 4], 16, "turn-2")
+            .unwrap();
+        cache
+            .insert_resident("ns", &[1, 2, 3, 4, 5, 6], 16, "turn-3")
+            .unwrap();
+
+        let leaf_first = cache
+            .resident_eviction_candidates_with_scope(ResidentEvictionScope::LeafFirst, |_| false);
+        assert_eq!(leaf_first.len(), 1);
+        assert_eq!(leaf_first[0].tokens, vec![1, 2, 3, 4, 5, 6]);
+
+        let mut all_unpinned = cache
+            .resident_eviction_candidates_with_scope(ResidentEvictionScope::AllUnpinned, |_| false);
+        all_unpinned.sort_by_key(|candidate| candidate.tokens.len());
+        assert_eq!(all_unpinned.len(), 3);
+        assert_eq!(all_unpinned[0].value, "turn-1");
+        assert_eq!(all_unpinned[1].value, "turn-2");
+        assert_eq!(all_unpinned[2].value, "turn-3");
+
+        let pinned = cache.acquire_resident("ns", &[1, 2, 3, 4]).unwrap();
+        let mut unpinned_after_pin = cache
+            .resident_eviction_candidates_with_scope(ResidentEvictionScope::AllUnpinned, |_| false);
+        unpinned_after_pin.sort_by_key(|candidate| candidate.tokens.len());
+        assert_eq!(unpinned_after_pin.len(), 2);
+        assert_eq!(unpinned_after_pin[0].value, "turn-1");
+        assert_eq!(unpinned_after_pin[1].value, "turn-3");
+        assert!(cache.release_resident("ns", &pinned.stored_tokens));
     }
 }

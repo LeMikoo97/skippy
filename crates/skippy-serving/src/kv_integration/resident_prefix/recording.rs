@@ -43,13 +43,30 @@ impl KvStageIntegration {
         Ok(record)
     }
 
-    /// Record a resident prefix, saying why when none is kept.
     pub fn record_resident_prefix_outcome(
         &self,
         runtime: &mut RuntimeState,
         session_id: &str,
         identity: &PrefillKvIdentity,
         token_ids: &[i32],
+    ) -> Result<ResidentRecordOutcome> {
+        self.record_resident_prefix_outcome_with_kind(
+            runtime,
+            session_id,
+            identity,
+            token_ids,
+            ResidentCheckpointKind::Prompt,
+        )
+    }
+
+    /// Record a resident prefix tagged with `checkpoint_kind`, saying why when none is kept.
+    pub(crate) fn record_resident_prefix_outcome_with_kind(
+        &self,
+        runtime: &mut RuntimeState,
+        session_id: &str,
+        identity: &PrefillKvIdentity,
+        token_ids: &[i32],
+        checkpoint_kind: ResidentCheckpointKind,
     ) -> Result<ResidentRecordOutcome> {
         let (token_count, layers) =
             match self.resident_capture_boundary(runtime, session_id, identity, token_ids)? {
@@ -169,6 +186,7 @@ impl KvStageIntegration {
             token_count: token_count as u64,
             recompute_cost: (token_count as u64).saturating_mul(u64::from(layers)),
             retention_priority: identity.retention_priority(),
+            checkpoint_kind,
         };
         let candidate = skippy_cache::RadixEvictionCandidate {
             namespace: identity.namespace.clone(),
@@ -425,6 +443,7 @@ mod resident_record_cap_tests {
                     token_count: 100,
                     recompute_cost: 100,
                     retention_priority: 0,
+                    checkpoint_kind: ResidentCheckpointKind::Prompt,
                 },
             )
             .unwrap();
@@ -462,6 +481,7 @@ mod checkpoint_budget_tests {
                         token_count: tokens.len() as u64,
                         recompute_cost: 1,
                         retention_priority: *retention,
+                        checkpoint_kind: ResidentCheckpointKind::Prompt,
                     },
                 )
                 .unwrap();
@@ -549,6 +569,7 @@ mod checkpoint_budget_tests {
                         token_count: tokens.len() as u64,
                         recompute_cost: 1,
                         retention_priority: 0,
+                        checkpoint_kind: ResidentCheckpointKind::Prompt,
                     },
                 )
                 .unwrap();
@@ -600,6 +621,7 @@ mod checkpoint_budget_tests {
                     token_count: 2,
                     recompute_cost: 1,
                     retention_priority: 0,
+                    checkpoint_kind: ResidentCheckpointKind::Prompt,
                 },
             )
             .unwrap();
@@ -691,6 +713,7 @@ mod checkpoint_budget_tests {
                             token_count: PROMPT_TOKENS as u64,
                             recompute_cost: PROMPT_TOKENS as u64 * LAYERS,
                             retention_priority: 0,
+                            checkpoint_kind: ResidentCheckpointKind::Prompt,
                         },
                     )
                     .unwrap();
@@ -719,6 +742,7 @@ mod checkpoint_budget_tests {
                             token_count: POST_DECODE_TOKENS as u64,
                             recompute_cost: POST_DECODE_TOKENS as u64 * LAYERS,
                             retention_priority: 0,
+                            checkpoint_kind: ResidentCheckpointKind::PostDecode,
                         },
                     )
                     .unwrap();
@@ -761,5 +785,209 @@ mod checkpoint_budget_tests {
                 assert!(radix.release_resident("model", &hit.stored_tokens));
             }
         }
+    }
+
+    #[test]
+    fn checkpoint_bytes_evict_cold_long_entries_before_fresh_short_prompt_prefixes() {
+        const STATE_BYTES: u64 = 64 * 1024 * 1024;
+        const LAYERS: u64 = 32;
+        let cap = skippy_cache::ResidentCacheConfig {
+            max_entries: 64,
+            max_bytes: 2 * STATE_BYTES,
+            min_tokens: 1,
+            reserved_seq_count: 16,
+            max_resident_tokens: 0,
+        };
+        let mut radix = skippy_cache::UnifiedRadixCache::new();
+        let mut sequences = ResidentSequencePool::new(16);
+
+        let cold_long: Vec<i32> = (10_000..12_000).collect();
+        let s1 = sequences.allocate().unwrap();
+        radix
+            .insert_resident(
+                "model",
+                &cold_long,
+                STATE_BYTES,
+                RadixResidentEntry {
+                    page_id: "cold-long".into(),
+                    seq_id: s1,
+                    token_count: cold_long.len() as u64,
+                    recompute_cost: cold_long.len() as u64 * LAYERS,
+                    retention_priority: 0,
+                    checkpoint_kind: ResidentCheckpointKind::Prompt,
+                },
+            )
+            .unwrap();
+
+        let fresh_short: Vec<i32> = (20_000..20_300).collect();
+        let s2 = sequences.allocate().unwrap();
+        radix
+            .insert_resident(
+                "model",
+                &fresh_short,
+                STATE_BYTES,
+                RadixResidentEntry {
+                    page_id: "fresh-short".into(),
+                    seq_id: s2,
+                    token_count: fresh_short.len() as u64,
+                    recompute_cost: fresh_short.len() as u64 * LAYERS,
+                    retention_priority: 0,
+                    checkpoint_kind: ResidentCheckpointKind::Prompt,
+                },
+            )
+            .unwrap();
+
+        let mut evicted = (0, 0);
+        assert!(
+            make_record_room(
+                cap,
+                &mut radix,
+                &mut sequences,
+                STATE_BYTES,
+                0,
+                &mut evicted,
+                |_| Ok(()),
+            )
+            .unwrap()
+        );
+        assert_eq!(evicted.0, 1);
+        assert!(radix.resident_exact("model", &cold_long).is_none());
+        assert!(radix.resident_exact("model", &fresh_short).is_some());
+    }
+
+    #[test]
+    fn checkpoint_bytes_linear_chain_evicts_oldest_ancestor_instead_of_fresh_tip() {
+        const STATE_BYTES: u64 = 64 * 1024 * 1024;
+        const LAYERS: u64 = 32;
+        let cap = skippy_cache::ResidentCacheConfig {
+            max_entries: 64,
+            max_bytes: 2 * STATE_BYTES,
+            min_tokens: 1,
+            reserved_seq_count: 16,
+            max_resident_tokens: 0,
+        };
+        let mut radix = skippy_cache::UnifiedRadixCache::new();
+        let mut sequences = ResidentSequencePool::new(16);
+
+        let turn1: Vec<i32> = (1..=300).collect();
+        let s1 = sequences.allocate().unwrap();
+        radix
+            .insert_resident(
+                "model",
+                &turn1,
+                STATE_BYTES,
+                RadixResidentEntry {
+                    page_id: "turn1".into(),
+                    seq_id: s1,
+                    token_count: turn1.len() as u64,
+                    recompute_cost: turn1.len() as u64 * LAYERS,
+                    retention_priority: 0,
+                    checkpoint_kind: ResidentCheckpointKind::Prompt,
+                },
+            )
+            .unwrap();
+
+        let turn2: Vec<i32> = (1..=600).collect();
+        let s2 = sequences.allocate().unwrap();
+        radix
+            .insert_resident(
+                "model",
+                &turn2,
+                STATE_BYTES,
+                RadixResidentEntry {
+                    page_id: "turn2".into(),
+                    seq_id: s2,
+                    token_count: turn2.len() as u64,
+                    recompute_cost: turn2.len() as u64 * LAYERS,
+                    retention_priority: 0,
+                    checkpoint_kind: ResidentCheckpointKind::Prompt,
+                },
+            )
+            .unwrap();
+
+        let mut evicted = (0, 0);
+        assert!(
+            make_record_room(
+                cap,
+                &mut radix,
+                &mut sequences,
+                STATE_BYTES,
+                0,
+                &mut evicted,
+                |_| Ok(()),
+            )
+            .unwrap()
+        );
+        assert_eq!(evicted.0, 1);
+        assert!(radix.resident_exact("model", &turn1).is_none());
+        assert!(radix.resident_exact("model", &turn2).is_some());
+    }
+
+    #[test]
+    fn post_decode_evicts_before_prompt_even_when_newer_and_longer() {
+        const STATE_BYTES: u64 = 64 * 1024 * 1024;
+        const LAYERS: u64 = 32;
+        let cap = skippy_cache::ResidentCacheConfig {
+            max_entries: 64,
+            max_bytes: 2 * STATE_BYTES,
+            min_tokens: 1,
+            reserved_seq_count: 16,
+            max_resident_tokens: 0,
+        };
+        let mut radix = skippy_cache::UnifiedRadixCache::new();
+        let mut sequences = ResidentSequencePool::new(16);
+
+        let prompt: Vec<i32> = (1..=300).collect();
+        let s1 = sequences.allocate().unwrap();
+        radix
+            .insert_resident(
+                "model",
+                &prompt,
+                STATE_BYTES,
+                RadixResidentEntry {
+                    page_id: "old-short-prompt".into(),
+                    seq_id: s1,
+                    token_count: prompt.len() as u64,
+                    recompute_cost: prompt.len() as u64 * LAYERS,
+                    retention_priority: 0,
+                    checkpoint_kind: ResidentCheckpointKind::Prompt,
+                },
+            )
+            .unwrap();
+
+        let post_decode: Vec<i32> = (1..=2000).collect();
+        let s2 = sequences.allocate().unwrap();
+        radix
+            .insert_resident(
+                "model",
+                &post_decode,
+                STATE_BYTES,
+                RadixResidentEntry {
+                    page_id: "fresh-long-post-decode".into(),
+                    seq_id: s2,
+                    token_count: post_decode.len() as u64,
+                    recompute_cost: post_decode.len() as u64 * LAYERS,
+                    retention_priority: 0,
+                    checkpoint_kind: ResidentCheckpointKind::PostDecode,
+                },
+            )
+            .unwrap();
+
+        let mut evicted = (0, 0);
+        assert!(
+            make_record_room(
+                cap,
+                &mut radix,
+                &mut sequences,
+                STATE_BYTES,
+                0,
+                &mut evicted,
+                |_| Ok(()),
+            )
+            .unwrap()
+        );
+        assert_eq!(evicted.0, 1);
+        assert!(radix.resident_exact("model", &post_decode).is_none());
+        assert!(radix.resident_exact("model", &prompt).is_some());
     }
 }

@@ -1,6 +1,8 @@
 use super::*;
-use crate::kv_integration::SessionEndCapture;
-use crate::kv_integration::{ResidentPrefixRecord, ResidentRecordOutcome, ResidentRecordSkip};
+use crate::kv_integration::{
+    ResidentCheckpointKind, ResidentPrefixRecord, ResidentRecordOutcome, ResidentRecordSkip,
+    SessionEndCapture,
+};
 
 /// Owns one unit of the test-only outstanding-capture counter for a single
 /// detached capture task. Construction increments the counter, so the unit is
@@ -59,6 +61,7 @@ impl StageOpenAiBackend {
             request.ids,
             checkpoint_tokens,
             "post_decode_checkpoint",
+            ResidentCheckpointKind::PostDecode,
             write_through_l3,
             ExactStateKvExport::Now,
         );
@@ -76,6 +79,7 @@ impl StageOpenAiBackend {
         ids: &InferenceGenerationIds,
         checkpoint_tokens: Vec<i32>,
         decision_prefix: &'static str,
+        checkpoint_kind: ResidentCheckpointKind,
         write_through_l3: bool,
         kv_export: ExactStateKvExport,
     ) -> bool {
@@ -85,6 +89,7 @@ impl StageOpenAiBackend {
             ids,
             checkpoint_tokens,
             decision_prefix,
+            checkpoint_kind,
             write_through_l3,
             kv_export,
         );
@@ -99,6 +104,7 @@ impl StageOpenAiBackend {
         ids: &InferenceGenerationIds,
         checkpoint_tokens: Vec<i32>,
         decision_prefix: &'static str,
+        checkpoint_kind: ResidentCheckpointKind,
         write_through_l3: bool,
         kv_export: ExactStateKvExport,
     ) -> impl FnOnce(&mut RuntimeState) + Send + 'static {
@@ -132,6 +138,7 @@ impl StageOpenAiBackend {
                 &scheduler_ids,
                 &checkpoint_tokens,
                 decision_prefix,
+                checkpoint_kind,
                 write_through_l3,
                 kv_export,
             );
@@ -184,6 +191,7 @@ impl StageOpenAiBackend {
     /// canonical-position based: token text or a caller-supplied count cannot
     /// authorize exporting a state at a different native position.
     #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments)]
     pub(in crate::frontend) fn record_exact_state_at_tokens(
         &self,
         runtime: &mut RuntimeState,
@@ -191,6 +199,7 @@ impl StageOpenAiBackend {
         ids: &InferenceGenerationIds,
         checkpoint_tokens: &[i32],
         decision_prefix: &str,
+        checkpoint_kind: ResidentCheckpointKind,
         write_through_l3: bool,
         kv_export: ExactStateKvExport,
     ) -> bool {
@@ -282,6 +291,7 @@ impl StageOpenAiBackend {
                 &identity,
                 checkpoint_tokens,
                 decision_prefix,
+                checkpoint_kind,
             );
             #[cfg(test)]
             {
@@ -452,6 +462,7 @@ impl StageOpenAiBackend {
     }
 
     /// Keep a resident checkpoint and report whether it was kept, and why not.
+    #[allow(clippy::too_many_arguments)]
     fn record_resident_checkpoint(
         &self,
         runtime: &mut RuntimeState,
@@ -460,12 +471,18 @@ impl StageOpenAiBackend {
         identity: &PrefillKvIdentity,
         checkpoint_tokens: &[i32],
         decision_prefix: &str,
+        checkpoint_kind: ResidentCheckpointKind,
     ) -> bool {
         let Some(kv) = self.kv.as_ref() else {
             return false;
         };
-        let outcome =
-            kv.record_resident_prefix_outcome(runtime, session_id, identity, checkpoint_tokens);
+        let outcome = kv.record_resident_prefix_outcome_with_kind(
+            runtime,
+            session_id,
+            identity,
+            checkpoint_tokens,
+            checkpoint_kind,
+        );
         let mut attrs = self.openai_attrs(ids);
         attrs.insert(
             "skippy.kv.checkpoint_token_count".to_string(),

@@ -16,9 +16,9 @@ use crate::runtime_state::RuntimeState;
 
 use super::{
     KvLifecycleEvent, KvStageIntegration, PrefillKvIdentity, RadixResidentEntry,
-    ResidentMissDiagnosis, ResidentMissReason, ResidentPrefixRecord, ResidentPrefixRestore,
-    ResidentRecordOutcome, ResidentRecordSkip, ResidentSequencePool, StagePrefixCachePayload,
-    lock_resident_sequences,
+    ResidentCheckpointKind, ResidentMissDiagnosis, ResidentMissReason, ResidentPrefixRecord,
+    ResidentPrefixRestore, ResidentRecordOutcome, ResidentRecordSkip, ResidentSequencePool,
+    StagePrefixCachePayload, lock_resident_sequences,
 };
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -616,7 +616,13 @@ fn evict_one_resident(
     basis: EvictionUnitBasis,
     mut drop_native: impl FnMut(&skippy_cache::RadixEvictionCandidate<RadixResidentEntry>) -> Result<()>,
 ) -> Result<Option<skippy_cache::RadixEviction<RadixResidentEntry>>> {
-    let candidates = radix.resident_eviction_candidates_excluding(|entry| {
+    let scope = match basis {
+        EvictionUnitBasis::KvTokens => skippy_cache::ResidentEvictionScope::LeafFirst,
+        EvictionUnitBasis::CheckpointBytes | EvictionUnitBasis::EntrySlots => {
+            skippy_cache::ResidentEvictionScope::AllUnpinned
+        }
+    };
+    let candidates = radix.resident_eviction_candidates_with_scope(scope, |entry| {
         entry.retention_priority > max_victim_retention
     });
     if candidates.is_empty() {
@@ -641,7 +647,7 @@ fn evict_one_resident(
                 .map(|candidate| EvictableCacheEntry {
                     id: candidate.value.seq_id.to_string(),
                     units: resident_candidate_units(candidate, basis),
-                    recompute_cost: resident_candidate_marginal_recompute_cost(candidate),
+                    recompute_cost: resident_candidate_recompute_cost(candidate, basis),
                     last_used: candidate.last_used,
                     retention_priority: candidate.value.retention_priority,
                 })
@@ -705,6 +711,19 @@ fn resident_candidate_units(
         EvictionUnitBasis::CheckpointBytes => candidate.logical_bytes.max(1),
         EvictionUnitBasis::EntrySlots => 1,
         EvictionUnitBasis::KvTokens => resident_candidate_marginal_tokens(candidate),
+    }
+}
+
+fn resident_candidate_recompute_cost(
+    candidate: &skippy_cache::RadixEvictionCandidate<RadixResidentEntry>,
+    basis: EvictionUnitBasis,
+) -> u64 {
+    match basis {
+        EvictionUnitBasis::KvTokens => resident_candidate_marginal_recompute_cost(candidate),
+        EvictionUnitBasis::CheckpointBytes | EvictionUnitBasis::EntrySlots => {
+            resident_candidate_units(candidate, basis)
+                .saturating_mul(candidate.value.checkpoint_kind.eviction_weight())
+        }
     }
 }
 
@@ -837,6 +856,7 @@ mod proactive_eviction_tests {
                     token_count: 8,
                     recompute_cost: 8,
                     retention_priority: 0,
+                    checkpoint_kind: ResidentCheckpointKind::Prompt,
                 },
             )
             .unwrap();
@@ -913,6 +933,7 @@ mod proactive_eviction_tests {
                         token_count: 4,
                         recompute_cost: 4,
                         retention_priority: 0,
+                        checkpoint_kind: ResidentCheckpointKind::Prompt,
                     },
                 )
                 .unwrap();
@@ -927,6 +948,7 @@ mod proactive_eviction_tests {
                         token_count: 8,
                         recompute_cost: 8,
                         retention_priority: 0,
+                        checkpoint_kind: ResidentCheckpointKind::Prompt,
                     },
                 )
                 .unwrap();
@@ -1006,6 +1028,7 @@ mod proactive_eviction_tests {
                         token_count: tokens,
                         recompute_cost: tokens,
                         retention_priority: 0,
+                        checkpoint_kind: ResidentCheckpointKind::Prompt,
                     },
                 )
                 .unwrap();
@@ -1052,6 +1075,7 @@ mod proactive_eviction_tests {
                     token_count: 3,
                     recompute_cost: 3,
                     retention_priority: 0,
+                    checkpoint_kind: ResidentCheckpointKind::Prompt,
                 },
             )
             .unwrap();
@@ -1086,6 +1110,7 @@ mod proactive_eviction_tests {
                     token_count: 3,
                     recompute_cost: 3,
                     retention_priority: 0,
+                    checkpoint_kind: ResidentCheckpointKind::Prompt,
                 },
             )
             .unwrap();
@@ -1125,6 +1150,7 @@ mod proactive_eviction_tests {
                     token_count: 0,
                     recompute_cost: 0,
                     retention_priority: 0,
+                    checkpoint_kind: ResidentCheckpointKind::Prompt,
                 },
             )
             .unwrap();
@@ -1166,6 +1192,7 @@ mod proactive_eviction_tests {
                     token_count: 3,
                     recompute_cost: 3,
                     retention_priority: 0,
+                    checkpoint_kind: ResidentCheckpointKind::Prompt,
                 },
             )
             .unwrap();
@@ -1207,6 +1234,7 @@ mod proactive_eviction_tests {
                     token_count: 3,
                     recompute_cost: 300,
                     retention_priority: 0,
+                    checkpoint_kind: ResidentCheckpointKind::Prompt,
                 },
             )
             .unwrap();
@@ -1222,6 +1250,7 @@ mod proactive_eviction_tests {
                     token_count: 3,
                     recompute_cost: 3,
                     retention_priority: 0,
+                    checkpoint_kind: ResidentCheckpointKind::Prompt,
                 },
             )
             .unwrap();
@@ -1265,6 +1294,7 @@ mod proactive_eviction_tests {
                 token_count: 0,
                 recompute_cost: 0,
                 retention_priority: 0,
+                checkpoint_kind: ResidentCheckpointKind::Prompt,
             },
             |seq_id| {
                 dropped = Some(seq_id);
@@ -1300,6 +1330,7 @@ mod proactive_eviction_tests {
                 token_count: 0,
                 recompute_cost: 0,
                 retention_priority: 0,
+                checkpoint_kind: ResidentCheckpointKind::Prompt,
             },
             |_| anyhow::bail!("native drop failed"),
         )
@@ -1343,6 +1374,7 @@ mod proactive_eviction_tests {
                     token_count: 3,
                     recompute_cost: 3,
                     retention_priority: 0,
+                    checkpoint_kind: ResidentCheckpointKind::Prompt,
                 },
             )
             .unwrap();
@@ -1361,6 +1393,7 @@ mod proactive_eviction_tests {
                 token_count: 3,
                 recompute_cost: 3,
                 retention_priority: 0,
+                checkpoint_kind: ResidentCheckpointKind::Prompt,
             },
             |seq_id| {
                 dropped = Some(seq_id);

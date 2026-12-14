@@ -320,6 +320,7 @@ impl StageOpenAiBackend {
                     request.ids,
                     request.prompt_token_ids[..boundary].to_vec(),
                     kind.decision_prefix(),
+                    crate::kv_integration::ResidentCheckpointKind::Prompt,
                     kind.writes_through_l3(self.kv.as_deref(), boundary),
                     ExactStateKvExport::Now,
                 ) {
@@ -553,6 +554,7 @@ impl StageOpenAiBackend {
             ids,
             prompt_tokens,
             "final_prefill_state",
+            crate::kv_integration::ResidentCheckpointKind::Prompt,
             self.kv
                 .as_ref()
                 .is_some_and(|kv| kv.full_exact_state_writes_through_l3(token_count)),
@@ -844,6 +846,7 @@ impl StageOpenAiBackend {
                     ids,
                     checkpoint_tokens,
                     "chat_prefix_checkpoint",
+                    crate::kv_integration::ResidentCheckpointKind::Prompt,
                     true,
                     ExactStateKvExport::Now,
                 );

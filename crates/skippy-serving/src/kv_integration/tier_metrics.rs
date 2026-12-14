@@ -265,6 +265,7 @@ mod tests {
                     token_count: 3,
                     recompute_cost: 1,
                     retention_priority: 0,
+                    checkpoint_kind: crate::kv_integration::ResidentCheckpointKind::Prompt,
                 },
             )
             .expect("resident checkpoint");

@@ -46,7 +46,8 @@ pub use payload::{
     ExactStatePayloadKind,
 };
 pub use radix::{
-    RadixEviction, RadixEvictionCandidate, RadixMatch, UnifiedRadixCache, UnifiedRadixCacheStats,
+    RadixEviction, RadixEvictionCandidate, RadixMatch, ResidentEvictionScope, UnifiedRadixCache,
+    UnifiedRadixCacheStats,
 };
 pub use resident::{
     ResidentActivationCache, ResidentActivationLookup, ResidentActivationRecordOutcome,
