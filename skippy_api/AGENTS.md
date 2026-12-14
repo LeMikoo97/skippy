@@ -32,6 +32,8 @@ include/            public headers, one per capability
   rerank.h          rerank, rerank_batch
   stage_plan.h      stage plans, profiles, frontier values, state effects
   stage_load.h      plan -> loader configuration
+  plan_store.h      the plan index, its read lease and the CAS store (PlanIndex, PlanLease, PlanStore)
+  export_buffer.h   a stage's reusable export frame buffer (ExportBuffer)
   stage_sink.h      compile-time sink concept (StageSink, DiscardSink, CopyFrameSink)
   execution_contract.h
   family.h          typed model families
@@ -591,6 +593,45 @@ just skippy-llama-api-planner-probe <model.gguf>      # plan/probe a model
   over `getQualifiedNameAsString()` anchored on `std::(…)$` never matches. Rule: TYPE-RULES §1
   "born red on the real artefact" — the first fixture is the tree's own violation, run on the gate's
   toolchain, and `std::` names are matched with `hasName`/`hasAnyName`.
+- **A pin declared before what it pins dies first, and nothing sees it.**
+  `PlanLease` listed `configs` — `string_view`s into the store's plans —
+  ahead of `pinned`, the `shared_ptr` keeping those plans alive, so
+  destruction released the pin while the views were still alive; its public
+  fields also let `std::move(lease->configs)` carry the views past the pin,
+  and a lease holding configs with no pin was one aggregate initialisation
+  away. Every test passed: a `string_view` destructor never dereferences, so
+  there was no read for ASan to catch. Rule (TYPE-RULES §3.2, "Destruction
+  order is encoded"): `pinned_` is declared before `configs_` with the
+  comment that says why, the fields are private, `configs()` is
+  `&`-qualified with its `&&` overload deleted and returns a `span` by value,
+  and `PlanLease(pinned, configs)` is the only way to make a non-empty lease.
+  The store and its lease are llama-free (`include/plan_store.h`), so the
+  pins run in `tests/type_contracts_test.cpp` and
+  `BorrowStress.LeaseOutlivesConcurrentRepublishes` makes the lease the sole
+  owner of its index — with the pin removed, that test reports a
+  heap-use-after-free. Found by inspection at `535d1f61`.
+- **A defaulted move copies a count without the buffer it counts.**
+  `PreparedExport` defaulted its move, which left the source with an empty
+  vector and its old `written_`: `moved_from.written()` then built a
+  non-empty span over `nullptr`. No path reached it (`StageChain` never
+  moves an export after it writes a frame) and a release build cannot see
+  it; the ASAN build can, because its hardened libc++ aborts on exactly that
+  span. Rule: members that must move together get a written move. The buffer
+  core is llama-free (`skippy::ExportBuffer`, `include/export_buffer.h`):
+  both move operations reset the source's count with `std::exchange`,
+  `written()` is clamped to the buffer, and
+  `BorrowStress.MovedFromExportBufferHoldsNoFrame` aborts on the pre-fix
+  type. The llama-side wrapper writes its move for the same reason: its
+  descriptor leaves with the frame and the source is left as constructed.
+- **A rule macro that has never been used has never been tested.**
+  `SKIPPY_DELETE` chose its C++26 branch whenever the compiler defined
+  `__cpp_deleted_function` — clang defines it in C++23 mode as well — so its
+  first use in the tree failed under this tree's own `-Wpedantic -Werror`
+  ("'= delete' with a message is a C++2c extension"), while
+  `tests/toolchain_test.cpp` had only ever skipped or succeeded. Rule: a
+  feature-test macro that gates a language feature checks the language mode
+  too (`__cplusplus`), and a macro that carries a rule lands together with a
+  site that uses it. `include/skippy/poison.h`.
 
 ## Where things stand
 

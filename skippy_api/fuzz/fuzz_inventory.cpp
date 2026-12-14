@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
+#include <span>
 #include <string>
 
 namespace {
@@ -19,25 +20,27 @@ const std::filesystem::path& scratch_dir() {
     return dir;
 }
 
-void write_file(const std::filesystem::path& path, const std::uint8_t* data, std::size_t size) {
+void write_file(const std::filesystem::path& path, std::span<const std::uint8_t> bytes) {
     std::ofstream out(path, std::ios::binary | std::ios::trunc);
-    out.write(reinterpret_cast<const char*>(data), static_cast<std::streamsize>(size));
+    out.write(reinterpret_cast<const char*>(bytes.data()),
+              static_cast<std::streamsize>(bytes.size()));
 }
 
 } // namespace
 
+// NOLINTNEXTLINE(skippy-no-raw-pointer): libFuzzer C entry point ABI
 extern "C" int LLVMFuzzerTestOneInput(const std::uint8_t* data, std::size_t size) {
-    if (size == 0) return 0;
-    const unsigned shape = data[0] & 0x03U;
-    ++data;
-    --size;
+    const std::span<const std::uint8_t> input{data, size};
+    if (input.empty()) return 0;
+    const unsigned shape = input[0] & 0x03U;
+    const auto payload = input.subspan(1);
 
     const auto file = scratch_dir() / "input.gguf";
     const auto directory = scratch_dir() / "adirectory";
     std::filesystem::create_directory(directory);
     std::string path = file.string();
     switch (shape) {
-    case 0U: write_file(file, data, size); break;
+    case 0U: write_file(file, payload); break;
     case 1U:
         path = directory.string(); // a directory path
         break;
@@ -45,7 +48,7 @@ extern "C" int LLVMFuzzerTestOneInput(const std::uint8_t* data, std::size_t size
         path = (scratch_dir() / "missing.gguf").string(); // a missing path
         break;
     default:
-        write_file(file, data, 0U); // an empty file
+        write_file(file, {}); // an empty file
         break;
     }
 
