@@ -120,6 +120,7 @@ add_library(skippy_core STATIC
     src/chat_parser_registry.cpp
     src/stage_plan.cpp
     src/execution_contract.cpp
+    src/stage_execution.cpp
     src/family.cpp
     src/stage_load.cpp
     src/logit_math.cpp
@@ -128,9 +129,23 @@ add_library(skippy_core STATIC
     src/task_pool.cpp
     src/asr.cpp
     src/clef.cpp
+    src/events.cpp
+    src/laya.cpp
     src/model_package.cpp
     src/ngram_cache.cpp
+    src/receipts_draw.cpp
+    src/receipts_layers.cpp
+    src/receipts_replay.cpp
+    src/receipts_values.cpp
+    src/session_state.cpp
+    src/kv_page.cpp
+    src/verify_window.cpp
     src/system_one.cpp
+    src/receipts_digest.cpp
+    src/tracing.cpp
+    src/checkpoint_pool.cpp
+    src/activation_layout.cpp
+    src/mtp_draft.cpp
     ${skippy_platform_sources}
 )
 add_library(Skippy::Core ALIAS skippy_core)
@@ -176,6 +191,22 @@ if(SKIPPY_BUILD_LLAMA)
         )
   endif()
 
+  add_library(skippy_laya STATIC
+    src/laya/laya.cpp
+  )
+  add_library(Skippy::Laya ALIAS skippy_laya)
+  target_compile_features(skippy_laya PRIVATE cxx_std_23)
+  set_target_properties(skippy_laya PROPERTIES POSITION_INDEPENDENT_CODE ON)
+  target_compile_options(skippy_laya PRIVATE -Wall -Wextra -Wpedantic -Werror)
+  target_include_directories(skippy_laya
+    PUBLIC
+      $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+      $<INSTALL_INTERFACE:include>
+    PRIVATE
+      "${CMAKE_CURRENT_SOURCE_DIR}/src/laya"
+  )
+  target_link_libraries(skippy_laya PRIVATE ggml)
+
   add_library(skippy_llama STATIC
     src/llama/backend.cpp
     src/llama/model_inventory.cpp
@@ -184,10 +215,11 @@ if(SKIPPY_BUILD_LLAMA)
     src/llama/staged.cpp
     src/llama/stage_chain.cpp
     src/llama/type_contracts.cpp
+    src/llama/laya.cpp
     )
   add_library(Skippy::Llama ALIAS skippy_llama)
   target_compile_options(skippy_llama PRIVATE -Wall -Wextra -Wpedantic -Werror)
-  target_link_libraries(skippy_llama PUBLIC Skippy::Core llama)
+  target_link_libraries(skippy_llama PUBLIC Skippy::Core llama Skippy::Laya)
 
   # What the Rust side links
   # Core, plus the llama backend
@@ -254,6 +286,7 @@ if(SKIPPY_API_BUILD_TESTS)
       tests/types_test.cpp
       tests/stage_plan_test.cpp
       tests/execution_contract_test.cpp
+      tests/stage_execution_test.cpp
     tests/family_test.cpp
     tests/stage_chain_test.cpp
       tests/stage_load_test.cpp
@@ -276,10 +309,24 @@ if(SKIPPY_API_BUILD_TESTS)
       tests/task_pool_test.cpp
       tests/asr_test.cpp
       tests/clef_test.cpp
+      tests/events_test.cpp
+      tests/laya_test.cpp
       tests/model_package_test.cpp
       tests/ngram_cache_test.cpp
+      tests/receipts_draw_test.cpp
+      tests/receipts_layers_test.cpp
+      tests/receipts_replay_test.cpp
+      tests/receipts_values_test.cpp
+      tests/session_state_test.cpp
+      tests/kv_page_test.cpp
+      tests/verify_window_test.cpp
       tests/vocab_test.cpp
       tests/system_one_test.cpp
+      tests/receipts_digest_test.cpp
+      tests/tracing_test.cpp
+      tests/checkpoint_pool_test.cpp
+      tests/activation_layout_test.cpp
+      tests/mtp_draft_test.cpp
       fuzz/native_free_row_size.cpp
   )
   target_compile_options(skippy_api_tests PRIVATE -Wall -Wextra -Wpedantic -Werror)
@@ -297,6 +344,11 @@ if(SKIPPY_API_BUILD_TESTS)
     )
   include(GoogleTest)
   gtest_discover_tests(skippy_api_tests)
+
+  if(SKIPPY_BUILD_LLAMA)
+    target_compile_definitions(skippy_api_tests PRIVATE SKIPPY_HAS_LAYA=1)
+    target_link_libraries(skippy_api_tests PRIVATE Skippy::Laya)
+  endif()
 endif()
 
 option(SKIPPY_API_BUILD_FUZZERS "Build Skippy API libFuzzer targets (clang only)" OFF)
@@ -452,7 +504,7 @@ endif()
 # orphans), never silent.
 if(PROJECT_IS_TOP_LEVEL)
   set(skippy_guard_targets
-    skippy_core skippy_llama skippy_api_tests
+    skippy_core skippy_laya skippy_llama skippy_api_tests
     fuzz_inventory fuzz_arena_slice fuzz_stage_plan_chain
     skippy_api_benchmarks skippy_api_ffi_benchmarks
     skippy_api_planner_probe skippy_api_stage_pipeline_probe
@@ -489,10 +541,10 @@ if(PROJECT_IS_TOP_LEVEL)
   # the fuzz tree builds core-only and must not see them as orphans. The
   # platform seam is selected above: only the file this build compiled joins
   # the list, so the other OS's implementation is not an orphan either.
-  list(FILTER skippy_guard_tree_cpp EXCLUDE REGEX "^src/(llama|platform)/")
+  list(FILTER skippy_guard_tree_cpp EXCLUDE REGEX "^src/(llama|laya|platform)/")
   if(SKIPPY_BUILD_LLAMA)
     file(GLOB_RECURSE skippy_guard_llama_cpp CONFIGURE_DEPENDS RELATIVE
-      "${CMAKE_CURRENT_SOURCE_DIR}" "src/llama/*.cpp")
+      "${CMAKE_CURRENT_SOURCE_DIR}" "src/llama/*.cpp" "src/laya/*.cpp")
     list(APPEND skippy_guard_tree_cpp ${skippy_guard_llama_cpp})
   endif()
   list(APPEND skippy_guard_tree_cpp ${skippy_platform_sources})
