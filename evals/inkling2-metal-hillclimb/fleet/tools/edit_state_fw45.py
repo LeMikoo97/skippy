@@ -84,6 +84,8 @@ def partb_time():
 
 def ledger_no(status, device):
     led = [json.loads(l) for l in open(D + '/record/ledger-fleet.jsonl').read().split('\n') if l.strip()]
+    if status == 'SYNC_BRANCH_PUSHED':
+        return [i + 1 for i, l in enumerate(led) if l['id'] == 'fleet-sync' and l['status'] == status]
     idx = [i + 1 for i, l in enumerate(led) if l['id'] == 'fleet-watch' and l['device'] == device and l['status'] == status]
     return idx
 
@@ -168,8 +170,9 @@ else:
     TIP = git('rev-parse', '--short=8', 'HEAD')
     REMOTE = git('rev-parse', 'origin/inkling2-fleet-sync')
     assert len(TIP) == 8 and TIP != 'd58ba374' and REMOTE.startswith(TIP), ('the refresh must be committed AND pushed first', TIP, REMOTE)
-    no = ledger_no('SYNC_BRANCH_PUSHED', '-')
-    assert len(no) == 1 and no[0] == 227 and TIP in [json.loads(l)['context'] for l in open(D + '/record/ledger-fleet.jsonl') if l.strip()][no[0] - 1], no
+    led = [json.loads(l) for l in open(D + '/record/ledger-fleet.jsonl') if l.strip()]
+    no = [i + 1 for i, l in enumerate(led) if l['id'] == 'fleet-sync' and l['status'] == 'SYNC_BRANCH_PUSHED' and TIP in l['context']]
+    assert len(no) == 1 and no[0] == 227 and TIP in led[no[0] - 1]['context'], (no, [l['status'] for l in led[-3:]])
     VER = text[text.index('8. Heartbeat: `%s`' % NID):].split('verified ', 1)[1][:20]
     assert VER.startswith('2026-12-14T05:')
     OLD = "   - SYNC (pushed; tip `d58ba374` at 05:07Z Dec 14 - ROUND 34 c6 MEASURED AND KEPT: the dispatch class, +4.972 pct at depth 0 (`job_bqqv0nm5gjvdptf`"

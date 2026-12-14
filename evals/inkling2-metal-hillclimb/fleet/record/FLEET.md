@@ -5132,6 +5132,66 @@ dispatched node; T 24.734 ms over 4197 dispatches is 5.9 us each. 620 fewer disp
 dispatch-bound (an inferred band of about +7 to +17 pct). The KEPT bar is unchanged: paired mean >= +1.0 pct, SE <= max(0.3 pct, mean/5), at
 least 5 of 6 pairs in favour, robust gain >= +1.0 pct.
 
+## Round 34, climb round c7 - the residual query: the tail of the model's mix() in ONE dispatch (registered before any spec and before any submit, written 2026-12-14T06:34:27Z)
+
+**Why c7 is this and not another kernel.** The round c6 result file (`record/results/m3uns-c6-m3ultra-1f27d40bb9c0.json`, read again for this entry) says:
+KEPT, `new-c7`'s predecessor `new-c6-d0` 42.253 against `new-kept-d0` 40.253 tok/s at depth 0 = +4.972 pct, 24.843 -> 23.667 ms per
+token. No kernel shape is left below the bandwidth ceiling in the decided tables (c6's Part A). What is left is COUNTED, on the gate host (an M5 Max; counts only),
+with the c6 switch ON: `r34-local/count-c6/counts-c6on.json` - **2563 counted ops per decode compute against 3517 with it OFF** (954 fewer counted ops; the
+encoder's own count 4197 -> 3577 = 620 fewer dispatches for the measured 1.176 ms). Two calibrations follow, INFERRED and linear: **1.233 us per counted
+op removed** (the conservative one, used for every bound here) and 1.897 us per encoder dispatch removed. On 23.667 ms the +1.0 pct bar is 0.237 ms = about
+192 counted ops; the target 55.044 tok/s needs 5.500 ms = about 4461 counted ops - more than exist.
+
+**What stands alone with c6 ON (MEASURED, graph facts only; `recovery-src/round34-c7-census-notes.md` sections 6, 9 and 10).** MUL_MAT 977 (857 weight-sized, 120 tiny),
+CONT 396, RMS_NORM 246, CONCAT 221, ADD 156, SOFT_MAX 120, MUL 80, CPY 53, PAD 48, then 25
+scalars and small rows. 1346 of the 2563 are neither weight-sized matmuls nor MoE, attention or cache writes: **1.659 ms = +7.010 pct if every one
+vanished** (2.553 ms = +10.787 pct on the other calibration). The dispatch class cannot reach the target: this is recorded, not argued.
+The dormant-switch census of the kept tree's Metal backend (a grep of `ggml-metal`): `GGML_METAL_C6_DISPATCH` is the only switch that enables a fusion; a c7 of this class is a NEW pattern.
+
+**The residual query (read from the kept tree's builder; MEASURED instances).** `sync-main/.deps/llama.cpp/src/models/inkling2.cpp`, `mix()` lines 350-367: `states` is the
+RMS-normalised output of each earlier block of the window and of `cur`, concatenated along dim 1 [n_embd, n_states, n_tokens]; `scores = mul_mat(states, query)`;
+`scores = soft_max_ext(scores, mask null, scale 1/sqrt(n_embd))`; `return mul_mat(scores, cont(transpose(states)))`. Three call sites: the attention inputs (line 490), the FFN
+(line 591), the final output (line 623). Per decode compute, MEASURED: **120 SOFT_MAX, every one between two MUL_MAT; 120 CONT of 2 to 5 slots (38 + 36 + 34 + 12), every one
+SOFT_MAX -> CONT -> MUL_MAT** (`tools/m3uns_chain_census.py`, positional; the CONT shapes 2x2304 to 5x2304 of the count). So mix()'s tail costs FOUR dispatched nodes per instance,
+480 per compute: the scores matmul, the softmax, the copy of the transposed states and the weighted-sum matmul.
+
+**The hypothesis (INFERRED, ONE).** Replacing those four nodes by ONE dispatch that reads `states` directly (scores, softmax and weighted sum in one kernel) lifts the depth-0
+mean by at least +1.0 pct. Bound: 3 counted ops elided per instance x 120 = **360 counted ops = 0.444 ms = +1.875 pct** (conservative calibration) to
++2.885 pct (the other one). The pattern is structural: [MUL_MAT scores, SOFT_MAX, TRANSPOSE, CONT, MUL_MAT weighted sum] with the scores matmul and the
+transpose reading the SAME `states`, n_tokens = 1, F32, n_states and n_queries small; an instance that does not match is left as it is and is visible in the proof.
+
+**Candidate.** The kept state (the kept set + the c6 patch with `GGML_METAL_C6_DISPATCH` set) + this round's OWN patch (the pattern in the fusion table, its kernel, its encoder and its
+proof line) behind ONE switch `GGML_METAL_C7_MIX`, dormant unless it is set - as c6's three were. No harness change, no protocol change, no model-file change, no precision change.
+
+**Arms and decision (the climb's rule, unchanged and not re-worded).** One job `skippy-inkling2-m3uns-c7-m3ultra-<bundle>`, the baseline command; per repetition `old-d7` |
+`new-kept-d7` | `new-kept-d0` | `new-c7-d7` | `new-c7-d0` | `old-d0`, 6 repetitions = 36 timed records; `kept` = the kept state, `c7` = the c7 switch also set. DECIDED on
+`new-c7-d0` against `new-kept-d0`, paired per repetition, the no-speculation column only: KEPT: paired mean >= +1.0 pct, standard error <= max(0.3 pct, mean / 5), at least 5 of 6 pairs in
+favour, robust gain >= +1.0 pct -> ONE commit on `inkling2-m3uns-climb` after the verdict, on top of `bf87613f`. REVERT: nothing kept. NEUTRAL: recorded with what was learned.
+NOT MEASURED: invalid twice (V1-V4 as registered for round 34, ids `280359ac9279c7e0` in every arm). ONE job, at most ONE re-run.
+
+**Proof rule (fixed now).** Exactly ONE `C7PROOF` line in each `new-c7-d0` run and NONE in any other run; the line carries per decode step `step_rq_groups` (instances fused) and
+`step_rq_elided` (dispatched nodes elided); the proof holds when `step_rq_elided = 3 x step_rq_groups` and `step_rq_groups >= 96` (80 pct of the 120 instances). An arm whose proof is
+missing or below that is INVALID, never read as a slow arm. The C6PROOF lines stay as they are in both `kept` and `c7` runs.
+
+**Local gate (the gate host's tokens/s never count).** (1) The patched tree builds. (2) With the switch OFF: no C7PROOF line and the counted ops per compute equal to the c6-ON table
+(2563). (3) With the switch ON: the proof line as above, and the counted ops per compute fall by exactly 3 x step_rq_groups, the 120 SOFT_MAX and the 120 slot CONTs gone. (4) The
+numerics check the c6 gate used, switch ON against OFF on a fixed prompt. If the gate shows fewer than 96 instances, the bound is corrected by an addendum BEFORE the spec.
+
+**Reading tool.** `tools/m3uns_dispatch.py 7` - written and self-tested BEFORE the job is read: the six arms, the paired gain of the decision pair, the standard error and the pair
+count of the KEPT clause, the robust gain, the ids line in every arm and the C7PROOF counts per run.
+
+**Caveats, written before the result.** (i) The bound rides on c6's calibration, a linear model of dispatch cost; one kernel of 2304 x (n_states + n_queries) loads with two
+threadgroup barriers may run longer on the GPU than the four tiny nodes it replaces if the GPU is the critical path, so NEUTRAL is a real possibility. (ii) The kernel changes the
+summation order of the scores and of the weighted sum, as every fusion does; the job's V-checks decide. (iii) The per-block distribution of the 120 instances over the three call
+sites is not reconciled (2 SOFT_MAX in most listed blocks, 8 in the middle ones); the pattern is structural and the proof counts what it fused, so nothing here depends on it.
+(iv) A KEPT c7 does not reach the target: at most 5.135 to 7.902 pct of this class would remain after it.
+
+**What this round produces, and what is left if it is not kept.** Either a KEPT round (one commit) or a NEUTRAL/REVERT that closes the family. If c7 is not kept, the candidates left
+in the tables are each below the bar on the conservative calibration: the 199 view copies of 2304 (+1.036 pct if all went, which needs several consumer kernels to read a strided source), the 120 tiny matmuls
+(+0.625 pct), the routing softmaxes with them. One paper tranche of copy elisions (263 ops = +1.370 pct) would be the only candidate at or above the bar; whether it is built is decided then, from the c7
+result, and reported. The climb's report follows when no candidate is left: the rounds run, the wins kept, the measured delta from the original baseline, what was tried and rejected,
+and the flag that the kept set needs its depth-0 qualification on the other five measurable devices before anything is proposed for PR #404.
+
 ## Round 36 - the M1 Ultra no-speculation climb (M1U-NS): decode tokens per second without speculation on `macstudio-2l0352`, +50 % over the baseline; round zero builds the measurement - operator word 2026-12-11 "The hilclimb should include m1 ultra. Same % goal." (registered before any harness change and before the spec, written 2026-12-11T18:56:16Z)
 
 **Why this climb.** Operator word of 2026-12-11: "The hilclimb should include m1 ultra. Same % goal.", with the hillclimb skill's arguments "m1 ultra
