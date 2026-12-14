@@ -72,7 +72,31 @@ EXPECT = {
     8: {'INKLING2_NEW_ENV': 'kept:GGML_METAL_C6_DISPATCH=1;c8:GGML_METAL_C6_DISPATCH=1 INKLING2_C8_LAYOUT=1', 'INKLING2_AB_D0': '1',
         'INKLING2_AB_ENV_ONLY': '0', 'INKLING2_SWEEP': '0', 'INKLING2_DEPTH_SWEEP': '', 'INKLING2_SWEEP_EXTRA': '',
         'INKLING2_SWEEP_EXTRA_DEPTH': '0'},
+    # round 9 = the dispatch-mechanics class: a depth-0 env sweep on the kept state, NO new patch (the c8 bundle's patch queue, the c8 switch
+    # never set). The plain arm is the kept state (INKLING2_NEW_ENV kept:GGML_METAL_C6_DISPATCH=1 - the harness runs the plain arm with the
+    # first variant and a sweep arm with its own pairs only), so every arm carries the kept switch plus its knob; base = the kept switch
+    # alone (the repeatability control); Part A 'Round 34, climb round c9' 2026-12-14T19:22:00Z and its ADDENDUM, before the spec
+    9: {'INKLING2_NEW_ENV': 'kept:GGML_METAL_C6_DISPATCH=1', 'INKLING2_AB_D0': '1', 'INKLING2_AB_ENV_ONLY': '0', 'INKLING2_SWEEP': '0',
+        'INKLING2_DEPTH_SWEEP': '0',
+        'INKLING2_SWEEP_EXTRA': ';'.join('%s:%s' % (k, v) for k, v in (
+            ('base', 'GGML_METAL_C6_DISPATCH=1'),
+            ('ncb2', 'GGML_METAL_C6_DISPATCH=1 GGML_METAL_N_CB=2'), ('ncb3', 'GGML_METAL_C6_DISPATCH=1 GGML_METAL_N_CB=3'),
+            ('ncb4', 'GGML_METAL_C6_DISPATCH=1 GGML_METAL_N_CB=4'), ('ncb6', 'GGML_METAL_C6_DISPATCH=1 GGML_METAL_N_CB=6'),
+            ('ncb8', 'GGML_METAL_C6_DISPATCH=1 GGML_METAL_N_CB=8'),
+            ('nmf0', 'GGML_METAL_C6_DISPATCH=1 GGML_METAL_N_MAIN_FRAC=0.0'), ('nmf3', 'GGML_METAL_C6_DISPATCH=1 GGML_METAL_N_MAIN_FRAC=0.3'),
+            ('nmf5', 'GGML_METAL_C6_DISPATCH=1 GGML_METAL_N_MAIN_FRAC=0.5'),
+            ('nmm1', 'GGML_METAL_C6_DISPATCH=1 GGML_METAL_N_MAIN_MIN=1'), ('nmm1024', 'GGML_METAL_C6_DISPATCH=1 GGML_METAL_N_MAIN_MIN=1024'),
+            ('nores', 'GGML_METAL_C6_DISPATCH=1 GGML_METAL_NO_RESIDENCY=1'),
+            ('rka0', 'GGML_METAL_C6_DISPATCH=1 GGML_METAL_RESIDENCY_KEEP_ALIVE_S=0'),
+            ('rka60', 'GGML_METAL_C6_DISPATCH=1 GGML_METAL_RESIDENCY_KEEP_ALIVE_S=60'),
+            ('noconc', 'GGML_METAL_C6_DISPATCH=1 GGML_METAL_CONCURRENCY_DISABLE=1'),
+            ('noshb', 'GGML_METAL_C6_DISPATCH=1 GGML_METAL_SHARED_BUFFERS_DISABLE=1'))),
+        'INKLING2_SWEEP_EXTRA_DEPTH': '0'},
 }
+# round 9b = round 9's spec CORRECTED (Part A ADDENDUM 2 of 2026-12-14T20:04:44Z): the IDENTICAL environment. The first c9 submission
+# (job_y2tt5mp9zqv3mjh, cancelled, HISTORY) ran the c8 configuration: the job's inline command EXPORTS the INKLING2 variables before it
+# starts the harness and the c9 maker changed runtime.env only. From here on the submit check asserts every export line against runtime.env.
+EXPECT['9b'] = dict(EXPECT[9])
 
 
 def main():
@@ -93,6 +117,14 @@ def main():
     assert patches and len(set(patches)) == len(patches) and all(p.endswith('.patch') for p in patches), 'patch list'
     assert n in EXPECT, 'no climb round %s is registered' % n
     assert {k: env[k] for k in EXPECT[n]} == EXPECT[n], 'the environment is not the registered one'
+    # the inline command EXPORTS the environment before it starts the harness: every export line must equal runtime.env
+    exported = 0
+    for l in s['runtime']['command'].split('\n'):
+        if l.startswith('export INKLING2_') and l.endswith('"'):
+            k, v = l[len('export '):-1].split('="', 1)
+            assert env.get(k) == v, ('an export line of the command differs from runtime.env', k)
+            exported += 1
+    assert exported == len([k for k in env if k.startswith('INKLING2_')]), 'the command must export every INKLING2 variable'
     assert env['INKLING2_CANDIDATE'] == cand and s['runtime']['flags']['candidate'] == cand
     assert env['INKLING2_ARM_REPS'] == '6' and env['INKLING2_REPS'] == '3' and env['INKLING2_CTX'] == '4096', 'protocol'
     chunks = sorted((int(k[7:]), v) for k, v in env.items() if k.startswith('BUNDLE_'))

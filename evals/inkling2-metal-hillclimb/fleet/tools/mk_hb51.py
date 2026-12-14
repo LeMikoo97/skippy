@@ -60,7 +60,7 @@ assert new[new.index(head):new.index(head) + len(head)] == head and new.count(he
 assert new.count('fleet-watch-50') == 0, ('the old name left', new.count('fleet-watch-50'))
 assert new.count('fleet-watch-51') == 2 and new.count('fleet-watch-52') == 1, (new.count('fleet-watch-51'), new.count('fleet-watch-52'))
 assert new.count('\n') == src.count('\n')
-assert len(new) < len(src) + 900, ('the prompt grows by more than 900 chars', len(new) - len(src))
+assert len(new) < len(src) + 1600, ('the prompt grows by more than 1600 chars', len(new) - len(src))   # 19:06Z: the operator word of 19:03Z and the c9 plan need room (growth 1450)
 print('prompt chars', len(new), '(was', len(src), ') sha256', hashlib.sha256(new.encode()).hexdigest()[:16], 'lines', new.count('\n') + 1)
 if '--preview' in sys.argv:
     open('/tmp/hb51.preview.txt', 'w').write(new)
