@@ -304,9 +304,10 @@ skippy-llama-api-tidy *CHECKS="":
       -DSKIPPY_API_BUILD_PLANNER_PROBE=ON \
       -DSKIPPY_LINK_COMPILE_COMMANDS=OFF \
       -DSKIPPY_LLAMA_SOURCE_DIR="{{absolute_path(llama_dir)}}"
-    # Check only sources present in compile_commands.json so OS-gated platform
-    # files (added in later waves) are never fed without compile flags, while
-    # fuzzers, probes, and core/llama sources all carry real compile commands.
+    # Only the sources this configure compiled. src/platform/ holds one file
+    # per OS and CMake selects exactly one, so a bare `find src` would hand
+    # clang-tidy the unselected ones with no compile command to read; fuzzers,
+    # probes, and core/llama sources all carry real compile commands.
     selected_sources=()
     while IFS= read -r source; do
       selected_sources+=("$source")

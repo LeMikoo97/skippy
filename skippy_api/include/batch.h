@@ -7,6 +7,7 @@
 //
 // Nothing here depends on llama.cpp.
 
+#include "skippy/narrow.h"
 #include "types.h"
 
 #include <concepts>
@@ -33,10 +34,12 @@ inline constexpr std::size_t max_batch_tokens =
 template <TokenBatch Batch>
 constexpr void fill_embedding_batch(Batch& batch, std::span<const Token> tokens,
                                     SequenceId sequence) noexcept {
-    const auto count = static_cast<std::int32_t>(tokens.size());
-    batch.n_tokens = count;
-    for (const auto i : std::views::iota(std::int32_t{0}, count)) {
-        batch.token[i] = static_cast<std::int32_t>(tokens[static_cast<std::size_t>(i)]);
+    const auto count = skippy::narrow<std::int32_t>(tokens.size());
+    if (!count) return;
+    batch.n_tokens = *count;
+    for (const auto i : std::views::iota(std::int32_t{0}, *count)) {
+        const auto idx = static_cast<std::size_t>(i); // bounded by: 0 <= i < *count
+        batch.token[i] = static_cast<std::int32_t>(tokens[idx]);
         batch.pos[i] = i;
         batch.n_seq_id[i] = 1;
         batch.seq_id[i][0] = static_cast<std::int32_t>(sequence);
@@ -53,13 +56,15 @@ constexpr std::int32_t
 fill_embedding_batches(Batch& batch, std::span<const std::span<const Token>> inputs) noexcept {
     std::int32_t at = 0;
     for (const auto sequence : std::views::iota(std::size_t{0}, inputs.size())) {
-        const auto length = static_cast<std::int32_t>(inputs[sequence].size());
-        for (const auto i : std::views::iota(std::int32_t{0}, length)) {
-            batch.token[at] =
-                static_cast<std::int32_t>(inputs[sequence][static_cast<std::size_t>(i)]);
+        const auto seq_i32 = skippy::narrow<std::int32_t>(sequence);
+        const auto length = skippy::narrow<std::int32_t>(inputs[sequence].size());
+        if (!seq_i32 || !length) break;
+        for (const auto i : std::views::iota(std::int32_t{0}, *length)) {
+            const auto idx = static_cast<std::size_t>(i); // bounded by: 0 <= i < *length
+            batch.token[at] = static_cast<std::int32_t>(inputs[sequence][idx]);
             batch.pos[at] = i;
             batch.n_seq_id[at] = 1;
-            batch.seq_id[at][0] = static_cast<std::int32_t>(sequence);
+            batch.seq_id[at][0] = *seq_i32;
             // Every token keeps its output: mean/CLS pooling is computed over
             // the sequence, not over the last token alone.
             batch.logits[at] = 1;
