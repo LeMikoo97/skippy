@@ -271,12 +271,9 @@ fn hub_file_identity(
     Ok((sha256, metadata.file_size))
 }
 
-fn snapshot_source_paths(model_path: &Path) -> Result<Vec<std::path::PathBuf>> {
+pub(super) fn snapshot_source_paths(model_path: &Path) -> Result<Vec<std::path::PathBuf>> {
     let Some(file_name) = model_path.file_name().and_then(|name| name.to_str()) else {
-        anyhow::bail!(
-            "Hugging Face GGUF snapshot path has no UTF-8 filename: {}",
-            model_path.display()
-        );
+        anyhow::bail!("GGUF path has no UTF-8 filename: {}", model_path.display());
     };
     let Some(shard) = skippy_model_ref::split_gguf_shard_info(file_name) else {
         return Ok(vec![model_path.to_path_buf()]);
@@ -290,6 +287,10 @@ fn snapshot_source_paths(model_path: &Path) -> Result<Vec<std::path::PathBuf>> {
         .total
         .parse::<u32>()
         .with_context(|| format!("parse split GGUF shard total in {file_name}"))?;
+    anyhow::ensure!(
+        total > 0,
+        "split GGUF shard total must be greater than zero"
+    );
     let parent = model_path
         .parent()
         .with_context(|| format!("split GGUF shard has no parent: {}", model_path.display()))?;
@@ -305,6 +306,118 @@ fn snapshot_source_paths(model_path: &Path) -> Result<Vec<std::path::PathBuf>> {
             Ok(path)
         })
         .collect()
+}
+
+fn canonicalize_source_paths(paths: &[PathBuf]) -> Result<Vec<PathBuf>> {
+    paths
+        .iter()
+        .map(|path| {
+            path.canonicalize()
+                .with_context(|| format!("canonicalize GGUF source {}", path.display()))
+        })
+        .collect()
+}
+
+fn ensure_utf8_paths(paths: &[PathBuf]) -> Result<()> {
+    for path in paths {
+        anyhow::ensure!(
+            path.to_str().is_some(),
+            "canonical content-addressed GGUF path must be valid UTF-8: {}",
+            path.display()
+        );
+    }
+    Ok(())
+}
+
+pub(super) fn resolve_direct_gguf_paths(model_path: &Path) -> Result<Vec<PathBuf>> {
+    let (_snapshot_paths, local_paths, _blobs) = resolve_direct_gguf_paths_with_roots(model_path)?;
+    Ok(local_paths)
+}
+
+fn resolve_direct_gguf_paths_with_roots(
+    model_path: &Path,
+) -> Result<(Vec<PathBuf>, Vec<PathBuf>, Option<HuggingFaceBlobRoots>)> {
+    let snapshot_paths = snapshot_source_paths(model_path)?;
+    let first_is_symlink = std::fs::symlink_metadata(&snapshot_paths[0])
+        .with_context(|| format!("stat GGUF source {}", snapshot_paths[0].display()))?
+        .file_type()
+        .is_symlink();
+    let blobs = if first_is_symlink {
+        managed_hf_blob_roots(&snapshot_paths[0])?
+    } else {
+        None
+    };
+    let local_paths = match blobs.as_ref() {
+        Some(blobs) if snapshot_paths.len() > 1 => {
+            match managed_hf_multipart_view_in_root(&snapshot_paths, blobs)? {
+                Some(view) => view,
+                None => canonicalize_source_paths(&snapshot_paths)?,
+            }
+        }
+        _ => canonicalize_source_paths(&snapshot_paths)?,
+    };
+    Ok((snapshot_paths, local_paths, blobs))
+}
+
+pub(super) fn direct_gguf_source_files(
+    model_path: &Path,
+    digest_cache: Option<&super::SidecarDigestCache>,
+) -> Result<Vec<SkippyPackageSourceFile>> {
+    let (snapshot_paths, local_paths, blobs) = resolve_direct_gguf_paths_with_roots(model_path)?;
+    ensure_utf8_paths(&local_paths)?;
+    let Some(blobs) = blobs else {
+        return super::direct_gguf_source_files_from_paths(local_paths, digest_cache);
+    };
+
+    let started = std::time::Instant::now();
+    let mut files = Vec::with_capacity(snapshot_paths.len());
+    let mut total_bytes = 0_u64;
+    let mut etag_hits = 0_usize;
+    let mut hashed_files = 0_usize;
+
+    for (snapshot_path, local_path) in snapshot_paths.into_iter().zip(local_paths) {
+        let source_file = match managed_hf_snapshot_blob_in_root(&snapshot_path, &blobs)? {
+            Some(blob) => {
+                if blob != local_path {
+                    ensure_same_regular_file(&blob, &local_path)?;
+                }
+                let local_metadata = std::fs::symlink_metadata(&local_path)
+                    .with_context(|| format!("stat local GGUF source {}", local_path.display()))?;
+                anyhow::ensure!(
+                    local_metadata.is_file() && !local_metadata.file_type().is_symlink(),
+                    "Hugging Face GGUF source must be a regular file: {}",
+                    local_path.display()
+                );
+                if let Ok(sha256) = managed_hf_blob_etag(&snapshot_path, &blob, &blobs) {
+                    etag_hits += 1;
+                    SkippyPackageSourceFile {
+                        path: local_path,
+                        bytes: local_metadata.len(),
+                        sha256,
+                    }
+                } else {
+                    hashed_files += 1;
+                    crate::package::source_file_with_cache_status(&local_path, digest_cache)?.file
+                }
+            }
+            None => {
+                hashed_files += 1;
+                crate::package::source_file_with_cache_status(&local_path, digest_cache)?.file
+            }
+        };
+        total_bytes = total_bytes.saturating_add(source_file.bytes);
+        files.push(source_file);
+    }
+
+    tracing::info!(
+        file_count = files.len(),
+        bytes = total_bytes,
+        elapsed_ms = started.elapsed().as_millis() as u64,
+        etag_hits,
+        hashed_files,
+        "resolved direct GGUF source files"
+    );
+    Ok(files)
 }
 
 fn managed_hf_blob_roots(path: &Path) -> Result<Option<HuggingFaceBlobRoots>> {
@@ -349,19 +462,6 @@ fn managed_hf_snapshot_blob_in_root(
 /// loading through mutable snapshot symlinks. The view consists only of hard
 /// links to the already validated Hugging Face blobs, so it consumes no model
 /// payload space and remains compatible with strict regular-file attestation.
-pub(super) fn managed_hf_multipart_view(
-    snapshot_paths: &[std::path::PathBuf],
-) -> Result<Option<Vec<std::path::PathBuf>>> {
-    if snapshot_paths.len() <= 1 {
-        return Ok(None);
-    }
-
-    let Some(blobs) = managed_hf_blob_roots(&snapshot_paths[0])? else {
-        return Ok(None);
-    };
-    managed_hf_multipart_view_in_root(snapshot_paths, &blobs)
-}
-
 fn managed_hf_multipart_view_in_root(
     snapshot_paths: &[std::path::PathBuf],
     blobs: &HuggingFaceBlobRoots,

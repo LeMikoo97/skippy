@@ -474,3 +474,125 @@ fn identity_rejects_non_utf8_canonical_parent() {
     assert!(error.contains("canonical content-addressed GGUF path"));
     assert!(error.contains("valid UTF-8"));
 }
+
+#[cfg(unix)]
+#[test]
+fn direct_gguf_hf_snapshot_single_file_uses_blob_etag_without_hashing() {
+    use std::os::unix::fs::symlink;
+
+    let cache = tempfile::tempdir().unwrap();
+    let repo = cache.path().join("models--owner--model");
+    let blobs = repo.join("blobs");
+    let snapshot = repo.join("snapshots").join("c".repeat(40));
+    std::fs::create_dir_all(&blobs).unwrap();
+    std::fs::create_dir_all(&snapshot).unwrap();
+
+    // Distinct 64-hex ETag proves identity comes from the verified blob name,
+    // not a payload SHA-256 scan.
+    let etag = "1".repeat(64);
+    let blob = blobs.join(&etag);
+    write_test_metadata_gguf(&blob, 4096);
+    let snapshot_file = snapshot.join("model.gguf");
+    symlink(Path::new("../../blobs").join(&etag), &snapshot_file).unwrap();
+
+    let identity =
+        super::super::synthetic_direct_gguf_package("owner/model", &snapshot_file).unwrap();
+
+    assert_eq!(identity.source_files.len(), 1);
+    assert_eq!(identity.source_files[0].sha256, etag);
+    assert_eq!(identity.source_model_sha256, etag);
+    assert_eq!(identity.source_model_path, blob.canonicalize().unwrap());
+    assert_eq!(
+        crate::source_registry::verify_registered_content_source(
+            "owner/model",
+            &identity.package_ref,
+            &identity.manifest_sha256,
+            &identity.source_model_sha256,
+        )
+        .unwrap(),
+        identity
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn direct_gguf_hf_snapshot_multipart_uses_repo_and_shared_etags() {
+    use std::os::unix::fs::symlink;
+
+    let cache = tempfile::tempdir().unwrap();
+    let repo = cache.path().join("models--owner--model");
+    let blobs = repo.join("blobs");
+    let shared_blobs = cache.path().join("blobs");
+    let snapshot = repo.join("snapshots").join("c".repeat(40)).join("quant");
+    std::fs::create_dir_all(&blobs).unwrap();
+    std::fs::create_dir_all(&shared_blobs).unwrap();
+    std::fs::create_dir_all(&snapshot).unwrap();
+
+    let etag_1 = "1".repeat(64);
+    let blob_1 = blobs.join(&etag_1);
+    write_test_metadata_gguf(&blob_1, 4096);
+    let shard_1 = snapshot.join("model-00001-of-00002.gguf");
+    symlink(Path::new("../../../blobs").join(&etag_1), &shard_1).unwrap();
+
+    let xet_hash = "e".repeat(64);
+    let shared_prefix = shared_blobs.join(&xet_hash[..2]);
+    std::fs::create_dir_all(&shared_prefix).unwrap();
+    let shared_target = shared_prefix.join(&xet_hash);
+    write_test_metadata_gguf(&shared_target, 4097);
+    let etag_2 = "2".repeat(64);
+    let repo_link_2 = blobs.join(&etag_2);
+    symlink(&shared_target, &repo_link_2).unwrap();
+    let shard_2 = snapshot.join("model-00002-of-00002.gguf");
+    symlink(Path::new("../../../blobs").join(&etag_2), &shard_2).unwrap();
+
+    let identity = super::super::synthetic_direct_gguf_package("owner/model", &shard_1).unwrap();
+
+    assert_eq!(identity.source_files.len(), 2);
+    assert_eq!(identity.source_files[0].sha256, etag_1);
+    assert_eq!(identity.source_files[1].sha256, etag_2);
+    assert_eq!(
+        identity.source_model_sha256,
+        aggregate_source_sha256(&identity.source_files)
+    );
+    assert!(same_file::is_same_file(&blob_1, &identity.source_files[0].path).unwrap());
+    assert!(same_file::is_same_file(&shared_target, &identity.source_files[1].path).unwrap());
+    assert!(identity.source_files.iter().all(|file| {
+        let meta = std::fs::symlink_metadata(&file.path).unwrap();
+        meta.is_file() && !meta.file_type().is_symlink()
+    }));
+}
+
+#[cfg(unix)]
+#[test]
+fn direct_gguf_hf_snapshot_rejects_blob_store_escape() {
+    use std::os::unix::fs::symlink;
+
+    let cache = tempfile::tempdir().unwrap();
+    let repo = cache.path().join("models--owner--model");
+    let snapshot = repo.join("snapshots").join("c".repeat(40));
+    std::fs::create_dir_all(repo.join("blobs")).unwrap();
+    std::fs::create_dir_all(&snapshot).unwrap();
+
+    let outside = cache.path().join("outside.gguf");
+    write_test_metadata_gguf(&outside, 4096);
+    let escaped = snapshot.join("model.gguf");
+    symlink(&outside, &escaped).unwrap();
+
+    let error = super::super::synthetic_direct_gguf_package("owner/model", &escaped)
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("escapes its blob store"), "{error}");
+
+    let etag_1 = "1".repeat(64);
+    let blob_1 = repo.join("blobs").join(&etag_1);
+    write_test_metadata_gguf(&blob_1, 4096);
+    let shard_1 = snapshot.join("split-00001-of-00002.gguf");
+    let shard_2 = snapshot.join("split-00002-of-00002.gguf");
+    symlink(Path::new("../../blobs").join(&etag_1), &shard_1).unwrap();
+    symlink(&outside, &shard_2).unwrap();
+
+    let error = super::super::synthetic_direct_gguf_package("owner/model", &shard_1)
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("escapes its blob store"), "{error}");
+}

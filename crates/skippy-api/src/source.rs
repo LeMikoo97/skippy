@@ -54,16 +54,12 @@ fn synthetic_gguf_package(_model_id: &str, model_path: &Path) -> Result<SkippyPa
     // they must never participate in model, package, or admission identity.
     skippy_model_ref::validate_gguf_model_path(model_path).map_err(anyhow::Error::msg)?;
     content_addressed::validate_source_set(model_path)?;
-    let source_paths = direct_gguf_source_paths(model_path)?;
-    for path in &source_paths {
-        anyhow::ensure!(
-            path.to_str().is_some(),
-            "canonical content-addressed GGUF path must be valid UTF-8: {}",
-            path.display()
-        );
-    }
+    let source_files = content_addressed::direct_gguf_source_files(model_path, None)?;
+    let source_paths = source_files
+        .iter()
+        .map(|file| file.path.clone())
+        .collect::<Vec<_>>();
     let verified_fingerprint = crate::source_registry::verified_path_fingerprint(&source_paths);
-    let source_files = direct_gguf_source_files_from_paths(source_paths, None)?;
     synthetic_gguf_package_from_source_files(source_files, verified_fingerprint, None, false)
 }
 
@@ -155,52 +151,7 @@ pub fn direct_gguf_source_paths(model_path: &Path) -> Result<Vec<PathBuf>> {
     // Parse multipart names before canonicalizing. Hugging Face snapshots keep
     // those names on symlinks whose blob targets are content-addressed hashes;
     // canonicalizing the primary first would erase the shard-set information.
-    let Some(file_name) = model_path.file_name().and_then(|name| name.to_str()) else {
-        anyhow::bail!("GGUF path has no UTF-8 filename: {}", model_path.display());
-    };
-    let Some(shard) = skippy_model_ref::split_gguf_shard_info(file_name) else {
-        return Ok(vec![model_path.canonicalize().with_context(|| {
-            format!("canonicalize GGUF path {}", model_path.display())
-        })?]);
-    };
-    anyhow::ensure!(
-        shard.part == "00001",
-        "split GGUF inputs must point at the first shard, got {}",
-        model_path.display()
-    );
-    let total = shard
-        .total
-        .parse::<u32>()
-        .with_context(|| format!("parse split GGUF shard total in {file_name}"))?;
-    anyhow::ensure!(
-        total > 0,
-        "split GGUF shard total must be greater than zero"
-    );
-    let parent = model_path
-        .parent()
-        .with_context(|| format!("split GGUF shard has no parent: {}", model_path.display()))?;
-    let mut snapshot_paths = Vec::with_capacity(total as usize);
-    for index in 1..=total {
-        let shard_name = format!("{}-{index:05}-of-{:05}.gguf", shard.prefix, total);
-        let path = parent.join(shard_name);
-        path.metadata().with_context(|| {
-            format!(
-                "read split GGUF shard {index}/{total} for {}",
-                model_path.display()
-            )
-        })?;
-        snapshot_paths.push(path);
-    }
-    if let Some(view) = content_addressed::managed_hf_multipart_view(&snapshot_paths)? {
-        return Ok(view);
-    }
-    snapshot_paths
-        .into_iter()
-        .map(|path| {
-            path.canonicalize()
-                .with_context(|| format!("canonicalize split GGUF shard {}", path.display()))
-        })
-        .collect()
+    content_addressed::resolve_direct_gguf_paths(model_path)
 }
 
 #[cfg(test)]
@@ -208,7 +159,7 @@ fn direct_gguf_source_files(
     model_path: &Path,
     digest_cache: Option<&SidecarDigestCache>,
 ) -> Result<Vec<SkippyPackageSourceFile>> {
-    direct_gguf_source_files_from_paths(direct_gguf_source_paths(model_path)?, digest_cache)
+    content_addressed::direct_gguf_source_files(model_path, digest_cache)
 }
 
 fn direct_gguf_source_files_from_paths(

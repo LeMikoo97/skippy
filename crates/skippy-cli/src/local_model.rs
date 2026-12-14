@@ -317,4 +317,83 @@ mod tests {
         let config = prepare_openai_stage(&args).unwrap();
         assert_eq!(config.projector_path.as_deref(), projector.to_str());
     }
+
+    #[cfg(unix)]
+    #[test]
+    fn local_model_hf_snapshot_uses_etag_identity_and_rejects_escaped_link() {
+        use std::{os::unix::fs::symlink, path::Path};
+
+        let cache = tempfile::tempdir().unwrap();
+        let repo = cache.path().join("models--owner--model");
+        let blobs = repo.join("blobs");
+        let snapshot = repo.join("snapshots").join("c".repeat(40)).join("quant");
+        std::fs::create_dir_all(&blobs).unwrap();
+        std::fs::create_dir_all(&snapshot).unwrap();
+
+        let mut bytes = Vec::from(*b"GGUF");
+        bytes.extend_from_slice(&3u32.to_le_bytes());
+        bytes.extend_from_slice(&0u64.to_le_bytes());
+        bytes.extend_from_slice(&4u64.to_le_bytes());
+        let string = |bytes: &mut Vec<u8>, value: &str| {
+            bytes.extend_from_slice(&(value.len() as u64).to_le_bytes());
+            bytes.extend_from_slice(value.as_bytes());
+        };
+        string(&mut bytes, "general.architecture");
+        bytes.extend_from_slice(&8u32.to_le_bytes());
+        string(&mut bytes, "llama");
+        for (key, value) in [
+            ("llama.block_count", 2u32),
+            ("llama.embedding_length", 128),
+            ("llama.context_length", 4096),
+        ] {
+            string(&mut bytes, key);
+            bytes.extend_from_slice(&4u32.to_le_bytes());
+            bytes.extend_from_slice(&value.to_le_bytes());
+        }
+
+        let etag_1 = "1".repeat(64);
+        let etag_2 = "2".repeat(64);
+        std::fs::write(blobs.join(&etag_1), &bytes).unwrap();
+        std::fs::write(blobs.join(&etag_2), &bytes).unwrap();
+        let shard_1 = snapshot.join("model-00001-of-00002.gguf");
+        let shard_2 = snapshot.join("model-00002-of-00002.gguf");
+        symlink(Path::new("../../../blobs").join(&etag_1), &shard_1).unwrap();
+        symlink(Path::new("../../../blobs").join(&etag_2), &shard_2).unwrap();
+
+        let args_ok = args(&[
+            "skippy",
+            "serve",
+            "--model-path",
+            shard_1.to_str().unwrap(),
+            "--n-gpu-layers",
+            "0",
+        ]);
+        let config = prepare_openai_stage(&args_ok).unwrap();
+        let expected =
+            skippy_api::source::synthetic_direct_gguf_package("model-00001-of-00002", &shard_1)
+                .unwrap();
+        assert_eq!(
+            config.source_model_sha256.as_deref(),
+            Some(expected.source_model_sha256.as_str())
+        );
+        assert_eq!(
+            config.model_path,
+            Some(expected.source_model_path.to_string_lossy().into_owned())
+        );
+
+        let outside = cache.path().join("outside.gguf");
+        std::fs::write(&outside, &bytes).unwrap();
+        let escaped = snapshot.join("escaped.gguf");
+        symlink(&outside, &escaped).unwrap();
+        let args_bad = args(&[
+            "skippy",
+            "serve",
+            "--model-path",
+            escaped.to_str().unwrap(),
+            "--n-gpu-layers",
+            "0",
+        ]);
+        let err = prepare_openai_stage(&args_bad).unwrap_err().to_string();
+        assert!(err.contains("escapes its blob store"), "{err}");
+    }
 }
