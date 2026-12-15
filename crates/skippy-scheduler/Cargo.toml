@@ -10,16 +10,22 @@ homepage = "https://github.com/Mesh-LLM/skippy"
 categories = ["concurrency", "artificial-intelligence"]
 
 [features]
-scheduler-lab = ["skippy-runtime/dynamic-native-runtime"]
+default = ["runtime"]
+runtime = ["dep:skippy-runtime"]
+scheduler-lab = ["runtime", "skippy-runtime/dynamic-native-runtime"]
 
 [dependencies]
-skippy-runtime = { path = "../skippy-runtime", version = "0.80.0" }
+skippy-runtime = { path = "../skippy-runtime", version = "0.80.0", optional = true }
 thiserror = "2"
 
 [dev-dependencies]
 serde = { workspace = true }
 serde_json = { workspace = true }
 skippy-cache = { path = "../skippy-cache", version = "0.80.0" }
+
+[[test]]
+name = "simulation"
+required-features = ["runtime"]
 
 [[bench]]
 name = "scheduler_lab"
