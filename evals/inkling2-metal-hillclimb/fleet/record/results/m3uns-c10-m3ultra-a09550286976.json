@@ -1,0 +1,449 @@
+{
+ "arms": [
+  [
+   "plain",
+   [
+    "sweep-d0",
+    "sweep-d0-r2",
+    "sweep-d0-r3",
+    "sweep-d0-r4",
+    "sweep-d0-r5",
+    "sweep-d0-r6"
+   ]
+  ],
+  [
+   "base",
+   [
+    "sweep-x-base-d0",
+    "sweep-x-base-d0-r2"
+   ]
+  ],
+  [
+   "nofusion",
+   [
+    "sweep-x-nofusion-d0",
+    "sweep-x-nofusion-d0-r2"
+   ]
+  ],
+  [
+   "nogopt",
+   [
+    "sweep-x-nogopt-d0",
+    "sweep-x-nogopt-d0-r2"
+   ]
+  ],
+  [
+   "nobf16",
+   [
+    "sweep-x-nobf16-d0",
+    "sweep-x-nobf16-d0-r2"
+   ]
+  ]
+ ],
+ "arms_registered": [
+  "base",
+  "nofusion",
+  "nogopt",
+  "nobf16"
+ ],
+ "bar_pct": 1.0,
+ "bench": {
+  "sweep-d0": {
+   "depth": "0",
+   "no_env": false,
+   "pairs": [
+    "GGML_METAL_C6_DISPATCH=1"
+   ]
+  },
+  "sweep-d0-r2": {
+   "depth": "0",
+   "no_env": false,
+   "pairs": [
+    "GGML_METAL_C6_DISPATCH=1"
+   ]
+  },
+  "sweep-d0-r3": {
+   "depth": "0",
+   "no_env": false,
+   "pairs": [
+    "GGML_METAL_C6_DISPATCH=1"
+   ]
+  },
+  "sweep-d0-r4": {
+   "depth": "0",
+   "no_env": false,
+   "pairs": [
+    "GGML_METAL_C6_DISPATCH=1"
+   ]
+  },
+  "sweep-d0-r5": {
+   "depth": "0",
+   "no_env": false,
+   "pairs": [
+    "GGML_METAL_C6_DISPATCH=1"
+   ]
+  },
+  "sweep-d0-r6": {
+   "depth": "0",
+   "no_env": false,
+   "pairs": [
+    "GGML_METAL_C6_DISPATCH=1"
+   ]
+  },
+  "sweep-x-base-d0": {
+   "depth": "0",
+   "no_env": false,
+   "pairs": [
+    "GGML_METAL_C6_DISPATCH=1"
+   ]
+  },
+  "sweep-x-base-d0-r2": {
+   "depth": "0",
+   "no_env": false,
+   "pairs": [
+    "GGML_METAL_C6_DISPATCH=1"
+   ]
+  },
+  "sweep-x-nobf16-d0": {
+   "depth": "0",
+   "no_env": false,
+   "pairs": [
+    "GGML_METAL_BF16_DISABLE=1",
+    "GGML_METAL_C6_DISPATCH=1"
+   ]
+  },
+  "sweep-x-nobf16-d0-r2": {
+   "depth": "0",
+   "no_env": false,
+   "pairs": [
+    "GGML_METAL_BF16_DISABLE=1",
+    "GGML_METAL_C6_DISPATCH=1"
+   ]
+  },
+  "sweep-x-nofusion-d0": {
+   "depth": "0",
+   "no_env": false,
+   "pairs": [
+    "GGML_METAL_C6_DISPATCH=1",
+    "GGML_METAL_FUSION_DISABLE=1"
+   ]
+  },
+  "sweep-x-nofusion-d0-r2": {
+   "depth": "0",
+   "no_env": false,
+   "pairs": [
+    "GGML_METAL_C6_DISPATCH=1",
+    "GGML_METAL_FUSION_DISABLE=1"
+   ]
+  },
+  "sweep-x-nogopt-d0": {
+   "depth": "0",
+   "no_env": false,
+   "pairs": [
+    "GGML_METAL_C6_DISPATCH=1",
+    "GGML_METAL_GRAPH_OPTIMIZE_DISABLE=1"
+   ]
+  },
+  "sweep-x-nogopt-d0-r2": {
+   "depth": "0",
+   "no_env": false,
+   "pairs": [
+    "GGML_METAL_C6_DISPATCH=1",
+    "GGML_METAL_GRAPH_OPTIMIZE_DISABLE=1"
+   ]
+  },
+  "warmup-sweep": {
+   "depth": "7",
+   "no_env": false,
+   "pairs": [
+    "GGML_METAL_C6_DISPATCH=1"
+   ]
+  }
+ },
+ "best": {
+  "arm": "nobf16",
+  "delta_ms": -0.019574969946585696,
+  "delta_pct": -0.08289472873412981,
+  "knob": "GGML_METAL_BF16_DISABLE=1",
+  "mean_tps": 42.34730830255188,
+  "proven": true,
+  "reference": false,
+  "runs": 2,
+  "spread_pct": 0.06103389263142471,
+  "tps_runs": [
+   42.33,
+   42.36
+  ]
+ },
+ "candidate": "the c8 bundle a09550286976 (the kept set + the c6 patch + the dormant c7 and c8 patches); no new patch; a depth-0 environment sweep on the kept state (GGML_METAL_C6_DISPATCH=1 in every run)",
+ "control": "base",
+ "control_band": {
+  "arm": "base",
+  "delta_pct": -0.69,
+  "line_pct": 1.0,
+  "ok": true
+ },
+ "control_pct": 1.0,
+ "created_at": "2026-12-14T21:50:42.509Z",
+ "ended_at": "2026-12-14T22:30:01.164Z",
+ "explicit_log": false,
+ "hypothesis": {
+  "arm": null,
+  "bar_pct": 1.0,
+  "delta_pct": null,
+  "not_proven": [],
+  "result": "no candidate",
+  "waived_families": []
+ },
+ "job": "job_705gy1jekkym55v",
+ "job_name": "skippy-inkling2-m3uns-c10-m3ultra-a09550286976",
+ "kind": "m3uns-c10",
+ "log_bytes": 38942,
+ "log_sha256": "1a471c6b8b6a2fa8bee2ea8b5653649bbe6f2e6d89724263f4a7e40a905d0825",
+ "machine": "macstudio-4f19n3",
+ "missing": [],
+ "node": "macstudio-4f19n3",
+ "not_measurable": {},
+ "not_proven": [],
+ "observable": {},
+ "plain": {
+  "arm": "plain",
+  "mean_tps": 42.38244111214269,
+  "runs": 6,
+  "spread_pct": 1.361402196421282,
+  "tps_runs": [
+   42.39,
+   42.31,
+   42.77,
+   42.19,
+   42.26,
+   42.38
+  ]
+ },
+ "plain_T_ms": 23.594676799149664,
+ "plain_p2": {},
+ "plain_proof": {},
+ "plain_runs_registered": 6,
+ "proof": {
+  "base": {
+   "ok": true,
+   "p2": {},
+   "why": {}
+  },
+  "nobf16": {
+   "ok": true,
+   "p2": {},
+   "why": {}
+  },
+  "nofusion": {
+   "ok": true,
+   "p2": {},
+   "why": {}
+  },
+  "nogopt": {
+   "ok": true,
+   "p2": {},
+   "why": {}
+  }
+ },
+ "ranked": [
+  {
+   "arm": "nobf16",
+   "delta_ms": -0.019574969946585696,
+   "delta_pct": -0.08289472873412981,
+   "knob": "GGML_METAL_BF16_DISABLE=1",
+   "mean_tps": 42.34730830255188,
+   "proven": true,
+   "reference": false,
+   "runs": 2,
+   "spread_pct": 0.06103389263142471,
+   "tps_runs": [
+    42.33,
+    42.36
+   ]
+  },
+  {
+   "arm": "nogopt",
+   "delta_ms": -3.4897252625228816,
+   "delta_pct": -12.884630993797105,
+   "knob": "GGML_METAL_GRAPH_OPTIMIZE_DISABLE=1",
+   "mean_tps": 36.92161996867975,
+   "proven": true,
+   "reference": false,
+   "runs": 2,
+   "spread_pct": 0.31266089069381575,
+   "tps_runs": [
+    36.98,
+    36.86
+   ]
+  },
+  {
+   "arm": "nofusion",
+   "delta_ms": -7.882304716387953,
+   "delta_pct": -25.041488531856537,
+   "knob": "GGML_METAL_FUSION_DISABLE=1",
+   "mean_tps": 31.76924698152463,
+   "proven": true,
+   "reference": false,
+   "runs": 2,
+   "spread_pct": 0.6456149693114888,
+   "tps_runs": [
+    31.87,
+    31.67
+   ]
+  }
+ ],
+ "references": [],
+ "rerun": false,
+ "rerun_of": null,
+ "result_file": "m3uns-c10-m3ultra-a09550286976.json",
+ "round": "10",
+ "rows": [
+  {
+   "arm": "plain",
+   "mean_tps": 42.38244111214269,
+   "runs": 6,
+   "spread_pct": 1.361402196421282,
+   "tps_runs": [
+    42.39,
+    42.31,
+    42.77,
+    42.19,
+    42.26,
+    42.38
+   ]
+  },
+  {
+   "arm": "base",
+   "delta_ms": -0.16436124371503524,
+   "delta_pct": -0.6917840840967802,
+   "knob": null,
+   "mean_tps": 42.0892461300772,
+   "proven": true,
+   "reference": false,
+   "runs": 2,
+   "spread_pct": 0.26375881701365145,
+   "tps_runs": [
+    42.14,
+    42.03
+   ]
+  },
+  {
+   "arm": "nofusion",
+   "delta_ms": -7.882304716387953,
+   "delta_pct": -25.041488531856537,
+   "knob": "GGML_METAL_FUSION_DISABLE=1",
+   "mean_tps": 31.76924698152463,
+   "proven": true,
+   "reference": false,
+   "runs": 2,
+   "spread_pct": 0.6456149693114888,
+   "tps_runs": [
+    31.87,
+    31.67
+   ]
+  },
+  {
+   "arm": "nogopt",
+   "delta_ms": -3.4897252625228816,
+   "delta_pct": -12.884630993797105,
+   "knob": "GGML_METAL_GRAPH_OPTIMIZE_DISABLE=1",
+   "mean_tps": 36.92161996867975,
+   "proven": true,
+   "reference": false,
+   "runs": 2,
+   "spread_pct": 0.31266089069381575,
+   "tps_runs": [
+    36.98,
+    36.86
+   ]
+  },
+  {
+   "arm": "nobf16",
+   "delta_ms": -0.019574969946585696,
+   "delta_pct": -0.08289472873412981,
+   "knob": "GGML_METAL_BF16_DISABLE=1",
+   "mean_tps": 42.34730830255188,
+   "proven": true,
+   "reference": false,
+   "runs": 2,
+   "spread_pct": 0.06103389263142471,
+   "tps_runs": [
+    42.33,
+    42.36
+   ]
+  }
+ ],
+ "run_tags": [
+  "sweep-d0-r2",
+  "sweep-d0-r3",
+  "sweep-d0-r4",
+  "sweep-d0-r5",
+  "sweep-d0-r6",
+  "sweep-d0",
+  "sweep-x-base-d0-r2",
+  "sweep-x-base-d0",
+  "sweep-x-nobf16-d0-r2",
+  "sweep-x-nobf16-d0",
+  "sweep-x-nofusion-d0-r2",
+  "sweep-x-nofusion-d0",
+  "sweep-x-nogopt-d0-r2",
+  "sweep-x-nogopt-d0",
+  "warmup-sweep"
+ ],
+ "source_log": "job-logs/job_705gy1jekkym55v.log",
+ "started_at": "2026-12-14T21:56:10.763Z",
+ "state": "MEASURED",
+ "stray": [],
+ "v1": [
+  [
+   "ab rc=0",
+   true
+  ],
+  [
+   "failed arms all not measurable",
+   true
+  ],
+  [
+   "no FATAL",
+   true
+  ]
+ ],
+ "v2": {
+  "checks": [
+   [
+    "warmup-sweep present",
+    true
+   ],
+   [
+    "the plain arm has its 6 runs",
+    true
+   ],
+   [
+    "each arm has two runs",
+    true
+   ],
+   [
+    "no run outside the plain arm and the measurable arms",
+    true
+   ],
+   [
+    "the reference ids in every run",
+    true
+   ],
+   [
+    "depth 0 on every arm run",
+    true
+   ],
+   [
+    "the plain arm's proofs (P1, and P2 where observable)",
+    true
+   ]
+  ]
+ },
+ "v3": {
+  "load_end": "1.35 1.48 2.02; thermal record: No thermal warning level has been recorded;No performance warning level has been recorded;No CPU power status has been recorded;",
+  "settle": "1561s after the build (>= 1500s, 1-min load 1.40 < 1.5); thermal record: No thermal warning level has been recorded;No performance warning level has been recorded;No CPU power status has been recorded;"
+ },
+ "waived": []
+}

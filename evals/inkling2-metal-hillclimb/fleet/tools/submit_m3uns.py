@@ -108,6 +108,12 @@ EXPECT[10] = dict(EXPECT[9], INKLING2_SWEEP_EXTRA=';'.join('%s:%s' % (k, v) for 
     ('nogopt', 'GGML_METAL_C6_DISPATCH=1 GGML_METAL_GRAPH_OPTIMIZE_DISABLE=1'),
     ('nobf16', 'GGML_METAL_C6_DISPATCH=1 GGML_METAL_BF16_DISABLE=1'))))
 
+# round 11 = the host-side call-stack PROFILE of the kept state at depth 0 (Part A 'Round 34, climb round c11' 2026-12-14T23:04:19Z, with its
+# ADDENDUM, before the spec): no new patch (the c9b bundle's patch queue), the plain arm = the kept state (unsampled, the neutrality control
+# against the c10 plain arm), base = the kept switch alone (the repeatability control). The watcher is in the job's command line, never in the
+# environment: the environment is c10's minus its three pass arms.
+EXPECT[11] = dict(EXPECT[10], INKLING2_SWEEP_EXTRA='base:GGML_METAL_C6_DISPATCH=1')
+
 
 def main():
     args = [a for a in sys.argv[1:] if not a.startswith('--')]

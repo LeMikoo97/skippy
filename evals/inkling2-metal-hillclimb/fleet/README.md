@@ -484,6 +484,26 @@ harness), `m3uns_profile.py` (reads the c2 job log), `m3uns_nodeprof.py` (reads 
   KEPT here). The climb report follows; the only remaining lever is fewer bytes (a model-file precision change the registration does not
   authorize). The kept set needs its depth-0 qualification on the other five measurable devices before anything is proposed for PR #404.
   Nothing is merged into PR #404.
+- c9 (run as c9b) closed 2026-12-14T21:05:26Z (`job_sf2sxb77wa4qy92`): NO CANDIDATE. The dispatch-mechanics class - sixteen Metal
+  environment knobs of the encode and dispatch path, each in its own arm on the kept state, depth 0, no patch - plain arm 42.07 tok/s
+  over 6 runs, best knob arm nmm1024 +0.909 pct (bar +1.0 pct). The class is CLOSED. Result file
+  `record/results/m3uns-c9b-m3ultra-a09550286976.json`. (The first c9 job `job_y2tt5mp9zqv3mjh` ran the c8 configuration by a spec
+  defect, was cancelled and is history, never read as a measurement.)
+- c10 closed 2026-12-14T22:30:01Z (`job_705gy1jekkym55v`): NO CANDIDATE. The backend default optimization passes, each disabled in
+  one arm on the kept state (no patch): plain arm 42.38 tok/s over 6 runs; fusion table off -25.041 pct, graph optimizer off -12.885 pct,
+  bf16 path off -0.083 pct; the control -0.692 pct. Every default pass earns its place at depth 0; the class is CLOSED. Result file
+  `record/results/m3uns-c10-m3ultra-a09550286976.json`; MLflow run `3d3ee845f1e74b4cb9df3af1a7f054a1`.
+- The last two Metal environment knobs were closed WITHOUT a job (Part B, 22:48Z): `GGML_METAL_MUL_MV_ID_NSG/NR0/SEL` by its measured
+  c3 bound (the whole kind 0.216 ms per token = 0.87 pct of the step, under the bar even for a free kernel) and
+  `GGML_METAL_IQ2XXS_MV_PAD` by source reading (a residency probe that adds work to no kernel). Every environment knob of the Metal
+  backend is thereby swept, bounded under the bar, or unable to gain.
+- c11 registered 2026-12-14T23:04:19Z (a PROFILE round, no patch, no verdict): where the encode time of a decode step goes - the
+  c2 profile gives E 29.439 ms of encode against K 11.656 ms of raw kernel time per step. Three host call-stack samples of the server
+  (the macOS `sample` tool) during plain-arm decodes, bucketed by leaf symbol; hypothesis: at least 50 pct of the non-idle samples are
+  in the backend's own per-node code. `job_pyh6qyqe5h000dw` submitted once at 23:35:03Z, running since 23:45:24Z. The standing number
+  stays **42.253 tok/s = +15.143 pct** over round zero (36.696); the target 55.044 is NOT reached. The climb continues by the
+  operator's word (2026-12-14T19:03Z) with the patch classes: the iq2_xxs MoE expert kernel, FLASH_ATTN_EXT at depth 0, the host
+  side of the step. The "only remaining lever is fewer bytes" sentence above is thereby superseded.
 
 ## Round 36 (registered 2026-12-11T18:56:16Z; the round-zero job submitted 2026-12-11T19:02:54Z, ended 2026-12-11T20:40:11Z and is INVALID by V4 - the M1 Ultra
 NOT MEASURABLE under the rule as written; the climb stopped 2026-12-11T20:54:50Z, pending the operator's word): the M1 Ultra no-speculation climb, M1U-NS

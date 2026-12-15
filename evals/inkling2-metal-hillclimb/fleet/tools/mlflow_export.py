@@ -127,6 +127,35 @@ def rounds(o):
         m['device/gpu_family'] = f((o.get('families') or [None])[0])
         m['device/kv_dtype'] = f((o.get('dtypes') or [None])[0])
         m['valid'] = 1.0 if o.get('state') == 'MEASURED' else 0.0
+    elif k == 'm3uns-c11':
+        # round 34 c11: the host-side call-stack PROFILE at depth 0 (tools/m3uns_c11.py writes the file); a profile round: no verdict
+        f = lambda x: 0.0 if x is None else float(x)      # noqa: E731
+        p = o.get('plain') or {}
+        m['d0/mean_tps'] = f(p.get('mean_tps'))
+        m['d0/spread_pct'] = f(p.get('spread_pct'))
+        m['d0/T_ms_per_token'] = f(o.get('plain_T_ms'))
+        m['d0/runs'] = f(len(p.get('tps_runs') or []))
+        for r in (o.get('rows') or []):
+            m['arm_tps/' + r['arm']] = f(r.get('mean_tps'))
+            if 'delta_pct' in r:
+                m['delta_pct/' + r['arm']] = f(r['delta_pct'])
+            m['proven/' + r['arm']] = 1.0 if r.get('proven') else 0.0
+        c = o.get('control_band') or {}
+        m['control_delta_pct'] = f(c.get('delta_pct'))
+        m['control_ok'] = 1.0 if c.get('ok') else 0.0
+        st = o.get('sample_totals') or {}
+        m['samples/blocks'] = f(len(o.get('samples') or {}))
+        m['samples/counts_all'] = f(st.get('all'))
+        m['samples/counts_non_idle'] = f(st.get('non_idle'))
+        for name, s in (o.get('shares') or {}).items():
+            m['share_all_pct/' + name] = f(s.get('all_pct'))
+            if s.get('nonidle_pct') is not None:
+                m['share_nonidle_pct/' + name] = f(s['nonidle_pct'])
+        h = o.get('hypothesis') or {}
+        m['backend_nonidle_pct'] = f(h.get('backend_nonidle_pct'))
+        m['hypothesis_bar_pct'] = f(h.get('bar_pct'))
+        m['hypothesis_holds'] = 1.0 if h.get('result') == 'holds' else 0.0
+        m['valid'] = 1.0 if o.get('state') == 'MEASURED' else 0.0
     elif k == 'm3uns-c10':
         # round 34 c10: the depth-0 sweep of the backend default optimization passes (tools/m3uns_c10.py writes the file)
         f = lambda x: 0.0 if x is None else float(x)      # noqa: E731
@@ -251,6 +280,8 @@ PROTOCOL = {'ab': 'ctx 4096, 64 greedy tokens, depth 7, reps 3, arms x 6, ids 28
                          'binary, no patch) x 12 after a 10-minute sustained warm-up, ids 280359ac9279c7e0',
              'm3uns-c10': 'ctx 4096, 64 greedy tokens, depth 0 (no speculation), plain arm x 6, 3 arms x 2 (the kept switch plus one setting each: '+
                          'fusion table, graph optimizer, bf16 disabled), base the control, ids 280359ac9279c7e0',
+             'm3uns-c11': 'ctx 4096, 64 greedy tokens, depth 0 (no speculation), plain arm x 6, base the control x 2 (the kept switch '+
+                         'alone), a PROFILE round: three host call-stack samples of the server during plain-arm decodes, no verdict, ids 280359ac9279c7e0',
              'm3uns-c9': 'ctx 4096, 64 greedy tokens, depth 0 (no speculation), plain arm x 6, 16 arms x 2 (the kept switch plus one knob each), base the control, '
                          'ids 280359ac9279c7e0'}
 
