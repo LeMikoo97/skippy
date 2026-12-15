@@ -5836,6 +5836,7 @@ dependencies = [
  "skippy-protocol",
  "skippy-runtime",
  "skippy-runtime-install",
+ "skippy-scheduler",
  "skippy-serving",
  "skippy-subprocess",
  "skippy-topology",
