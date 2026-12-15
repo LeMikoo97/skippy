@@ -650,6 +650,18 @@ jobs:
           build-cli: ${{ needs.plan.outputs.profile == 'pr' }}
           candidate-artifact: ${{ inputs.candidate_artifact }}
           candidate-sha: ${{ inputs.candidate_sha }}
+      # ggml enables the Metal tensor-API kernels only on M5-class GPUs, so the
+      # smoke above never compiles them on this runner. Force them on so a
+      # patch that breaks those kernels fails here instead of on users' M5s.
+      - name: Smoke the Metal tensor-API kernels
+        shell: bash
+        env:
+          GGML_METAL_TENSOR_ENABLE: '1'
+        run: |
+          product="$RUNNER_TEMP/metal-tensor-product"
+          rm -rf "$product"
+          cp -R dist/products/darwin-aarch64-metal "$product"
+          just ci-smoke darwin-aarch64-metal "$product"
   package_linux_x86_64_cpu:
     name: Build, package, and smoke · Linux x64 CPU
     needs: [plan, quality]
