@@ -26,9 +26,16 @@ cmake -S "$W" -B "$W/build" -DCMAKE_BUILD_TYPE=Release -DGGML_METAL=ON -DLLAMA_C
 cmake --build "$W/build" --target llama-bench -j 8 >"$OUT/build.log" 2>&1 || { grep error "$OUT/build.log" | head; exit 1; }
 LB="$W/build/bin/llama-bench"
 for d in 0 4096 16384; do
-  "$LB" -m "$M" -ngl 999 -fa 1 -p 0 -n 128 -d "$d" -r 3 -o csv 2>/dev/null | tail -n 1 | awk -F, -v d="$d" '{gsub(/"/,""); print "INKLING_TG depth=" d " tok_s=" $(NF-1)}'
+  "$LB" -m "$M" -ngl 999 -fa 1 -p 0 -n 128 -d "$d" -r 3 -o csv 2>>"$OUT/llama-bench-tg.err" | tail -n 1 | awk -F, -v d="$d" '{gsub(/"/,""); print "INKLING_TG depth=" d " tok_s=" $(NF-1)}'
 done
-"$LB" -m "$M" -ngl 999 -fa 1 -p 8 -n 0 -d 1024 -r 3 -o csv 2>/dev/null | tail -n 1 | awk -F, '{gsub(/"/,""); print "INKLING_PP8 depth=1024 tok_s=" $(NF-1)}'
+# Verify-cost curve: one batch of k rows at 1K depth is what a k-row speculation verify costs.
+"$LB" -m "$M" -ngl 999 -fa 1 -p 1,2,3,4,6,8 -n 0 -d 1024 -r 3 -o csv 2>"$OUT/llama-bench-verify.err" | python3 -c '
+import csv, sys
+for r in csv.DictReader(sys.stdin):
+    k = int(r["n_prompt"]); ts = float(r["avg_ts"])
+    print(f"INKLING_VERIFY rows={k} ms={1000.0 * k / ts:.2f} tok_s={ts:.2f}")
+    if k == 8: print(f"INKLING_PP8 depth=1024 tok_s={ts:.6f}")
+' || { echo "INKLING_VERIFY failed"; tail -n 5 "$OUT/llama-bench-verify.err"; }
 GI_GPU_IDLE=1 "$LB" -m "$M" -ngl 999 -fa 1 -p 0 -n 128 -r 2 2>&1 | grep -o 'GI_GPU_IDLE total.*' | sed 's/^/INKLING_IDLE tg128 /'
 GI_OP_PROFILE=1 "$LB" -m "$M" -ngl 999 -fa 1 -p 0 -n 32 -r 1 2>&1 | grep -E "^GI_PROF" > "$OUT/opprof.txt"
 sed 's/^/INKLING_OPPROF /' "$OUT/opprof.txt" | head -n 45
