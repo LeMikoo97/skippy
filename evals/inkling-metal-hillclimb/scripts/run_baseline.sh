@@ -55,7 +55,29 @@ for r in $(seq 1 "$ROUNDS"); do
   arm "off_r$r" --speculative-strategy disabled
   arm "dflash_r$r" --speculative-strategy dflash --draft-model-path "$D" --dflash-max-tokens "$DMAX"
 done
-same=0; diff_n=0
-for f in "$OUT"/texts/off_r1-*.txt; do g="${f/off_r1-/dflash_r1-}"; if cmp -s "$f" "$g"; then same=$((same+1)); else diff_n=$((diff_n+1)); fi; done
-echo "INKLING_SPEC_GATE identical=$same differ=$diff_n"
+# Where greedy outputs first differ: late drift is batch-shape rounding, an early split is a bug.
+# off_r1 vs off_r2 checks that plain decoding is itself deterministic.
+python3 - "$OUT/texts" <<'PY'
+import glob, os, sys
+d = sys.argv[1]
+def first_diff(a, b):
+    n = min(len(a), len(b))
+    return next((i for i in range(n) if a[i] != b[i]), None if len(a) == len(b) else n)
+for other, label in (("off_r2", "OFF_REPEAT"), ("dflash_r1", "SPEC")):
+    same = 0; diffs = []
+    for f in sorted(glob.glob(os.path.join(d, "off_r1-*.txt"))):
+        g = f.replace("off_r1-", other + "-")
+        if not os.path.exists(g):
+            continue
+        a, b = open(f, errors="replace").read(), open(g, errors="replace").read()
+        i = first_diff(a, b)
+        if i is None:
+            same += 1
+            continue
+        diffs.append(i)
+        name = os.path.basename(f)[len("off_r1-"):-4]
+        print(f"INKLING_{label}_DIFF prompt={name} first_char={i} len_off={len(a)} len_other={len(b)} off={a[max(0, i-30):i+30]!r} other={b[max(0, i-30):i+30]!r}")
+    print(f"INKLING_{label}_GATE identical={same} differ={len(diffs)} first_char_min={min(diffs) if diffs else '-'}")
+PY
+tar -czf "$OUT/texts.tgz" -C "$OUT" texts 2>/dev/null
 log done
