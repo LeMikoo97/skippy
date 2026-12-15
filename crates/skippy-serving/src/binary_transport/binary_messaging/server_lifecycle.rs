@@ -21,7 +21,7 @@ pub async fn serve_binary_stage_with_shutdown(
     options: BinaryStageOptions,
     shutdown: impl Future<Output = ()> + Send + 'static,
 ) -> Result<()> {
-    serve_binary_stage_with_shutdown_and_boundary_observer(options, shutdown, |_, _, _| {}).await
+    serve_binary_stage_with_shutdown_and_boundary_observer(options, shutdown, |_, _, _, _| {}).await
 }
 
 pub(crate) async fn serve_binary_stage_with_shutdown_and_boundary_observer(
@@ -31,6 +31,7 @@ pub(crate) async fn serve_binary_stage_with_shutdown_and_boundary_observer(
         Option<ActivationBoundaryDesc>,
         Option<ActivationBoundaryDesc>,
         Option<crate::split_dflash::SplitDFlashAttached>,
+        crate::local_execution::LocalExecutionClock,
     ) + Send
     + 'static,
 ) -> Result<()> {

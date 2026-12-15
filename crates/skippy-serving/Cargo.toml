@@ -16,6 +16,8 @@ path = "src/lib.rs"
 default = []
 dynamic-native-runtime = ["skippy-runtime/dynamic-native-runtime"]
 test-support = []
+# Test-only stall hook for stage-failure qualification; never in release builds.
+fault-injection = []
 # Tracy as a telemetry sink; see src/telemetry/tracy_sink.rs
 tracy = ["dep:tracy-client"]
 

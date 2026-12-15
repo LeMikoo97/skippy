@@ -13,6 +13,7 @@ mod grammar_bounds;
 pub mod kv_integration;
 pub mod kv_proto;
 mod listener;
+pub mod local_execution;
 pub mod readiness;
 pub mod receipts;
 pub mod runtime_state;
