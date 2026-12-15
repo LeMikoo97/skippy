@@ -45,3 +45,4 @@
 0045-models-batch-inkling2-ctrl-gf.patch
 0046-models-batch-inkling2-attn-projections.patch
 0047-models-inkling2-conv-update-and-no-alloc-guards.patch
+0048-models-inkling2-mix-query-major.patch
