@@ -1,0 +1,167 @@
+From ef1265aa8be12d59c590bf40077535ee123f94b2 Mon Sep 17 00:00:00 2001
+From: Skippy CI <ci@skippy.local>
+Date: Wed, 2 Dec 2026 09:54:42 +1100
+Subject: [PATCH] metal: SoA read path for repacked IQ4_NL expert tensors
+
+a repacked expert row is [blocks x 16B codes][blocks x 2B scales], so the
+8-byte code half a thread owns is 8-byte aligned and loads as one uint2
+instead of four uint16 at an 18-byte stride. same arithmetic, bit-exact.
+GGML_TENSOR_FLAG_IQ4_NL_SOA selects the kernel; the flag is read from the
+view root so views of a repacked tensor stay on the SoA path.
+---
+ ggml/include/ggml.h                       |   1 +
+ ggml/src/ggml-metal/ggml-metal-device.cpp |   8 ++
+ ggml/src/ggml-metal/kernels/mul_mv.metal  | 100 ++++++++++++++++++++++
+ 3 files changed, 109 insertions(+)
+
+diff --git a/ggml/include/ggml.h b/ggml/include/ggml.h
+index de9da1a1f..90c1195c4 100644
+--- a/ggml/include/ggml.h
++++ b/ggml/include/ggml.h
+@@ -501,6 +501,7 @@ extern "C" {
+         GGML_TENSOR_FLAG_PARAM   =  4, // ...contains trainable parameters
+         GGML_TENSOR_FLAG_LOSS    =  8, // ...defines loss for numerical optimization (multiple loss tensors add up)
+         GGML_TENSOR_FLAG_COMPUTE = 16, // ...must be computed
++        GGML_TENSOR_FLAG_IQ4_NL_SOA = 32, // ...stores IQ4_NL rows as [blocks x 16B codes][blocks x 2B scales]
+     };
+ 
+     enum ggml_tri_type {
+diff --git a/ggml/src/ggml-metal/ggml-metal-device.cpp b/ggml/src/ggml-metal/ggml-metal-device.cpp
+index d7ed301fa..e26cd7230 100644
+--- a/ggml/src/ggml-metal/ggml-metal-device.cpp
++++ b/ggml/src/ggml-metal/ggml-metal-device.cpp
+@@ -1610,6 +1610,14 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_id(ggml_m
+                         // the register-table dequant variant (offline experiment)
+                         snprintf(suffix_buf, sizeof(suffix_buf), "_sel");
+                     }
++                    // a repacked expert tensor (SoA row layout) reads through its own kernel
++                    ggml_tensor * root = op->src[0];
++                    while (root->view_src) {
++                        root = root->view_src;
++                    }
++                    if (!nr0_ov && (root->flags & GGML_TENSOR_FLAG_IQ4_NL_SOA)) {
++                        snprintf(suffix_buf, sizeof(suffix_buf), "_soa");
++                    }
+                 }
+             } break;
+         case GGML_TYPE_IQ4_XS:
+diff --git a/ggml/src/ggml-metal/kernels/mul_mv.metal b/ggml/src/ggml-metal/kernels/mul_mv.metal
+index 817a92504..b66f81db4 100644
+--- a/ggml/src/ggml-metal/kernels/mul_mv.metal
++++ b/ggml/src/ggml-metal/kernels/mul_mv.metal
+@@ -3033,6 +3033,105 @@ void kernel_mul_mv_iq4_nl_f32_impl(
+     }
+ }
+ 
++// soa variant: the rows are repacked to [ns01 blocks x 16B codes][ns01 blocks x 2B scales],
++// so the 8-byte code half a thread owns is 8-byte aligned and loads as one uint2. the
++// arithmetic is identical to the interleaved kernel, so the values are bit-exact
++template<int NR0, typename args_t>
++void kernel_mul_mv_iq4_nl_soa_f32_impl(
++        args_t args,
++        device const char * src0,
++        device const char * src1,
++        device       char * dst,
++        threadgroup  char * shmem,
++        uint3  tgpig,
++        ushort tiisg,
++        ushort sgitg) {
++    const short NSG = FC_mul_mv_nsg;
++
++    threadgroup float * shmem_f32 = (threadgroup float *) shmem;
++
++    const int r0 = tgpig.x;
++    const int r1 = tgpig.y;
++    const int im = tgpig.z;
++
++    const int first_row = (r0 * NSG + sgitg) * NR0;
++
++    const uint i12 = im%FC_mul_mv_ne12;
++    const uint i13 = im/FC_mul_mv_ne12;
++
++    const uint64_t offset0 = first_row*args.nb01 + (i12/FC_mul_mv_r2)*args.nb02 + (i13/FC_mul_mv_r3)*args.nb03;
++    const uint64_t offset1 =        r1*args.nb11 + (i12        )*args.nb12 + (i13        )*args.nb13;
++
++    device const char  * x = src0 + offset0;
++    device const float * y = (device const float *) (src1 + offset1);
++
++    const int nb   = args.ne00/QK4_NL;
++    const int ns01 = args.nb01/args.nb00;
++
++    const short ix = tiisg/2;  // 0...15
++    const short it = tiisg%2;  // 0 or 1
++
++    shmem_f32[tiisg] = kvalues_iq4nl_f[tiisg%16];
++    threadgroup_barrier(mem_flags::mem_threadgroup);
++
++    float4 yl[4];
++    float sumf[NR0]={0.f};
++
++    device const float * yb = y + ix*QK4_NL + it*8;
++
++    uint32_t aux32[2];
++    thread const uint8_t * q8 = (thread const uint8_t *)aux32;
++
++    float4 qf1, qf2;
++
++    for (int ib = ix; ib < nb && ib < ns01; ib += 16) {
++        device const float4 * y4 = (device const float4 *)yb;
++        yl[0] = y4[0];
++        yl[1] = y4[4];
++        yl[2] = y4[1];
++        yl[3] = y4[5];
++
++        for (short row = 0; row < NR0; row++) {
++            device const char * row_base = x + row*args.nb01;
++            device const uint2  * q4 = (device const uint2 *) (row_base + ib*16 + 8*it);
++            const float d = (float) ((device const half *) (row_base + ns01*16))[ib];
++
++            float4 acc1 = {0.f}, acc2 = {0.f};
++
++            aux32[0] = q4[0].x;
++            aux32[1] = (aux32[0] >> 4) & 0x0f0f0f0f;
++            aux32[0] &= 0x0f0f0f0f;
++            qf1 = {shmem_f32[q8[0]], shmem_f32[q8[1]], shmem_f32[q8[2]], shmem_f32[q8[3]]};
++            qf2 = {shmem_f32[q8[4]], shmem_f32[q8[5]], shmem_f32[q8[6]], shmem_f32[q8[7]]};
++            acc1 += yl[0] * qf1;
++            acc2 += yl[1] * qf2;
++
++            aux32[0] = q4[0].y;
++            aux32[1] = (aux32[0] >> 4) & 0x0f0f0f0f;
++            aux32[0] &= 0x0f0f0f0f;
++            qf1 = {shmem_f32[q8[0]], shmem_f32[q8[1]], shmem_f32[q8[2]], shmem_f32[q8[3]]};
++            qf2 = {shmem_f32[q8[4]], shmem_f32[q8[5]], shmem_f32[q8[6]], shmem_f32[q8[7]]};
++            acc1 += yl[2] * qf1;
++            acc2 += yl[3] * qf2;
++
++            acc1 += acc2;
++
++            sumf[row] += d * (acc1[0] + acc1[1] + acc1[2] + acc1[3]);
++        }
++
++        yb += 16 * QK4_NL;
++    }
++
++    device float * dst_f32 = (device float *) dst + (uint64_t)im*args.ne0*args.ne1 + (uint64_t)r1*args.ne0;
++
++    for (int row = 0; row < NR0 && first_row + row < args.ne0; ++row) {
++        float sum_all = simd_sum(sumf[row]);
++        if (tiisg == 0) {
++            dst_f32[first_row + row] = sum_all;
++        }
++    }
++}
++
+ [[host_name("kernel_mul_mv_iq4_nl_f32")]]
+ kernel void kernel_mul_mv_iq4_nl_f32(
+         constant ggml_metal_kargs_mul_mv & args,
+@@ -3668,5 +3767,6 @@ template [[host_name("kernel_mul_mv_id_iq4_nl_f32_sel")]]  kernel kernel_mul_mv_
+ template [[host_name("kernel_mul_mv_id_iq4_nl_f32_r1")]]   kernel kernel_mul_mv_id_t kernel_mul_mv_id<mmv_fn<kernel_mul_mv_iq4_nl_f32_impl <1>>>;
+ template [[host_name("kernel_mul_mv_id_iq4_nl_f32_r4")]]   kernel kernel_mul_mv_id_t kernel_mul_mv_id<mmv_fn<kernel_mul_mv_iq4_nl_f32_impl <4>>>;
+ template [[host_name("kernel_mul_mv_id_iq4_nl_f32_r8")]]   kernel kernel_mul_mv_id_t kernel_mul_mv_id<mmv_fn<kernel_mul_mv_iq4_nl_f32_impl <8>>>;
++template [[host_name("kernel_mul_mv_id_iq4_nl_f32_soa")]]  kernel kernel_mul_mv_id_t kernel_mul_mv_id<mmv_fn<kernel_mul_mv_iq4_nl_soa_f32_impl <N_R0_IQ4_NL>>>;
+ template [[host_name("kernel_mul_mv_id_iq4_xs_f32")]]  kernel kernel_mul_mv_id_t kernel_mul_mv_id<mmv_fn<kernel_mul_mv_iq4_xs_f32_impl <N_R0_IQ4_XS>>>;
+ template [[host_name("kernel_mul_mv_id_tq2_0_f32")]]   kernel kernel_mul_mv_id_t kernel_mul_mv_id<mmv_fn<kernel_mul_mv_tq2_0_f32_impl  <N_R0_TQ2_0>>>;
+-- 
+2.56.0
+

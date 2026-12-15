@@ -1,0 +1,9 @@
+GATE_PROOF sweep-x-node-d0: dumped block 700 lines, NODEPROF op lines 696, NODEPROF_DUMP headers 4, tail header NODEPROF_DUMP compute=64 nodes=11473 computes=56 from=8 to=63 groups_per_compute=6918.0 us_per_compute=40239.8
+GATE_PROOF sweep-x-node-d0-r2: dumped block 700 lines, NODEPROF op lines 696, NODEPROF_DUMP headers 4, tail header NODEPROF_DUMP compute=64 nodes=11473 computes=56 from=8 to=63 groups_per_compute=6918.0 us_per_compute=44643.9
+GATE_PROOF C6PROOF lines per server log: sweep-d0=1, sweep-x-node-d0=1, sweep-x-node-d0-r2=1, warmup-sweep=0
+GATE_IDS sweep-d0 ['280359ac9279c7e0']
+GATE_IDS sweep-x-node-d0 ['280359ac9279c7e0']
+GATE_IDS sweep-x-node-d0-r2 ['280359ac9279c7e0']
+GATE_IDS warmup-sweep ['280359ac9279c7e0']
+GATE VERDICT PASS
+r40-c3-local-gate: verdict rc=0

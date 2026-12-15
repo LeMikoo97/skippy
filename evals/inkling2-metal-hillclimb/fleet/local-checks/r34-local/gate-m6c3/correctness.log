@@ -1,0 +1,1601 @@
+r40-c3-local-gate: start 2026-12-15T08:38:08Z checkout 3a2869ed4302202e4014206653fa051091a9fd1b, harness 1eb3db4b3da112d229c066c12ebad1a9c368843b94d267d8e226bef9095825a7, patches: 17, nodeprof a942c5ff59133367aeb407d308c84976175f0ca367e3d8e40713539978b26c26; sweep mode at depth 0 with ONE instrumented arm (node), one repetition
+[08:38:08] preparing the pinned llama.cpp tree
+[08:38:13] OLD = the repository's own queue at the pinned revision (no bundle patches in the base)
+[08:38:13] building the kept-stack server
+[08:38:34] rpath check bin-old: dyld[14330]: <11F0A172-CED0-3E48-818D-BE5D49488819> /Users/jdumay/skippy-fleet-hillclimb/r34-local/gate-m6c3/out/bin-old/libggml-metal.1.dylib
+[08:38:34] applying the candidate patch dspark-opprofile.patch
+[08:38:34] applying the candidate patch dspark-fusionstats.patch
+[08:38:34] applying the candidate patch dspark-chunking.patch
+[08:38:34] applying the candidate patch dspark-unfused.patch
+[08:38:34] applying the candidate patch dspark-classrun.patch
+[08:38:34] applying the candidate patch dspark-fusion3d.patch
+[08:38:34] applying the candidate patch dspark-widebin.patch
+[08:38:34] applying the candidate patch dspark-ctltanh.patch
+[08:38:34] applying the candidate patch dspark-relbias.patch
+[08:38:34] applying the candidate patch dspark-mixtail.patch
+[08:38:35] applying the candidate patch dspark-convstore.patch
+[08:38:35] applying the candidate patch dspark-iq2kernel-cgoh.patch
+[08:38:35] applying the candidate patch dspark-iq2xxs-m1-default.patch
+[08:38:35] applying the candidate patch dspark-iq2xxs-m2-default.patch
+[08:38:35] applying the candidate patch dspark-c6-dispatch.patch
+[08:38:35] applying the candidate patch dspark-c8-layout.patch
+[08:38:35] applying the candidate patch dspark-nodeprof.patch
+[08:38:35] building the candidate server (incremental: same build tree)
+[08:38:46] rpath check bin-new: dyld[17094]: <2FC1CCF5-6ED8-3FC3-BB93-BCD6E163BBAE> /Users/jdumay/skippy-fleet-hillclimb/r34-local/gate-m6c3/out/bin-new/libggml-metal.1.dylib
+[08:38:47] candidate binaries differ from the fixed stack
+[08:38:47] old server: /Users/jdumay/skippy-fleet-hillclimb/r34-local/gate-m6c3/out/bin-old/llama-server
+[08:38:47] new server: /Users/jdumay/skippy-fleet-hillclimb/r34-local/gate-m6c3/out/bin-new/llama-server (env: kept:GGML_METAL_C6_DISPATCH=1)
+[08:39:03] models verified
+[08:39:04] gpu: Total Number of Cores: 40
+[08:39:04] settle: stopped waiting after 0s (1-min load 4.88, limit 1.5); thermal record: No thermal warning level has been recorded;No performance warning level has been recorded;No CPU power status has been recorded;
+[08:39:04] node: Mac17,7 Apple M5 Max 128 GB  load: 4.88 3.17 2.97
+[08:39:04] bench warmup-sweep (bin-new depth 7 env GGML_METAL_C6_DISPATCH=1) load: 4.88 3.17 2.97
+[08:39:13] bench sweep-d0 (bin-new depth 0 env GGML_METAL_C6_DISPATCH=1) load: 6.14 3.50 3.09
+[08:39:19] bench sweep-x-node-d0 (bin-new depth 0 env GGML_METAL_C6_DISPATCH=1 GGML_METAL_NODE_PROFILE=8) load: 5.65 3.44 3.07
+[08:39:29] bench sweep-x-node-d0-r2 (bin-new depth 0 env GGML_METAL_C6_DISPATCH=1 GGML_METAL_NODE_PROFILE=8) load: 5.31 3.45 3.08
+RECORDS server-sweep-x-node-d0-r2 OPPROFILE ctx= count=0
+RECORDS server-sweep-x-node-d0-r2 OPFUSION  count=0
+RECORDS server-sweep-x-node-d0-r2 OPPIPE count=0
+RECORDS server-sweep-x-node-d0-r2 HOSTMARK count=0
+RECORDS server-sweep-x-node-d0-r2 OPCMD  count=0
+RECORDS_BEGIN server-sweep-x-node-d0-r2 OPPROFILE ctx=
+RECORDS_END server-sweep-x-node-d0-r2 OPPROFILE ctx=
+RECORDS_BEGIN server-sweep-x-node-d0-r2 OPFUSION 
+RECORDS_END server-sweep-x-node-d0-r2 OPFUSION 
+RECORDS_BEGIN server-sweep-x-node-d0-r2 OPPIPE 
+RECORDS_END server-sweep-x-node-d0-r2 OPPIPE 
+RECORDS_BEGIN server-sweep-x-node-d0-r2 HOSTMARK 
+RECORDS_END server-sweep-x-node-d0-r2 HOSTMARK 
+RECORDS_BEGIN server-sweep-x-node-d0-r2 OPCMD 
+RECORDS_END server-sweep-x-node-d0-r2 OPCMD 
+RECORDS server-sweep-x-node-d0-r2 NODEPROF count=1085
+RECORDS_BEGIN server-sweep-x-node-d0-r2 NODEPROF
+NODEPROF op=CONT grp=1 ne=1,2304,1,1 ty=f32 s0op=VIEW s0ty=f32 n=4776 us=23321.8 max_us=13.4 bytes=118301184 name= (view) (cont)
+NODEPROF op=RESHAPE grp=1 ne=2304,1,1,1 ty=f32 s0op=CONT s0ty=f32 n=4776 us=14128.3 max_us=146.3 bytes=44015616 name= (view) (cont) (reshaped)
+NODEPROF op=ADD grp=1 ne=2304,1,1,1 ty=f32 s0op=ADD s0ty=f32 n=1920 us=4039.0 max_us=2.6 bytes=35389440 name=ffn_inp-1
+NODEPROF op=MUL_MAT_ID grp=1 ne=2304,8,1,1 ty=f32 s0op=NONE s0ty=iq4_nl n=336 us=10524.8 max_us=43.9 bytes=64222996992 name=ffn_moe_down-3
+NODEPROF op=MUL_MAT grp=1 ne=2,3,1,1 ty=f32 s0op=CONCAT s0ty=f32 n=24 us=261.2 max_us=11.5 bytes=1105920 name=node_919
+NODEPROF op=SOFT_MAX grp=1 ne=2,3,1,1 ty=f32 s0op=MUL_MAT s0ty=f32 n=24 us=104.2 max_us=5.0 bytes=576 name=node_920
+NODEPROF op=MUL_MAT grp=1 ne=3,2304,1,1 ty=f32 s0op=SOFT_MAX s0ty=f32 n=192 us=624.9 max_us=3.6 bytes=6201216 name=node_923
+NODEPROF op=MUL_MAT grp=1 ne=32,1,1,1 ty=f32 s0op=NONE s0ty=q8_0 n=384 us=1582.5 max_us=4.7 bytes=33619968 name=node_929
+NODEPROF op=RESHAPE grp=1 ne=4,8,1,1 ty=f32 s0op=MUL_MAT s0ty=f32 n=384 us=5194.9 max_us=165.0 bytes=49152 name=node_929 (reshaped)
+NODEPROF op=VIEW grp=1 ne=1,8,1,1 ty=f32 s0op=RESHAPE s0ty=f32 n=1536 us=12160.5 max_us=153.3 bytes=196608 name=node_929 (reshaped) (view)
+NODEPROF op=CONCAT grp=5 ne=4,1024,1,1 ty=f32 s0op=VIEW s0ty=f32 n=288 us=1264.3 max_us=4.9 bytes=4718592 name=node_935
+NODEPROF op=RESHAPE grp=1 ne=1024,1,1,1 ty=f32 s0op=SSM_CONV s0ty=f32 n=384 us=1045.4 max_us=43.6 bytes=1572864 name=node_939 (reshaped)
+NODEPROF op=VIEW grp=1 ne=1,1024,1,1 ty=f32 s0op=CONCAT s0ty=f32 n=1536 us=10131.8 max_us=177.9 bytes=25165824 name=node_935 (view)
+NODEPROF op=TRANSPOSE grp=1 ne=1024,1,1,1 ty=f32 s0op=VIEW s0ty=f32 n=1536 us=11827.8 max_us=156.1 bytes=25147392 name=node_935 (view) (transposed)
+NODEPROF op=CONT grp=1 ne=1024,1,1,1 ty=f32 s0op=TRANSPOSE s0ty=f32 n=1536 us=7466.1 max_us=15.8 bytes=25147392 name=node_935 (view) (transposed) (cont)
+NODEPROF op=RESHAPE grp=1 ne=128,8,1,1 ty=f32 s0op=CONT s0ty=f32 n=1536 us=4418.0 max_us=171.4 bytes=6291456 name=node_935 (view) (transposed) (cont) (reshaped)
+NODEPROF op=MUL grp=1 ne=128,8,1,1 ty=f32 s0op=RESHAPE s0ty=f32 n=1536 us=6285.5 max_us=5.0 bytes=6469632 name=node_947
+NODEPROF op=RESHAPE grp=1 ne=1024,1,1,1 ty=f32 s0op=MUL s0ty=f32 n=1536 us=4688.6 max_us=114.5 bytes=6291456 name= (reshaped)
+NODEPROF op=ADD grp=1 ne=1024,1,1,1 ty=f32 s0op=RESHAPE s0ty=f32 n=384 us=803.4 max_us=2.4 bytes=3145728 name=node_949
+NODEPROF op=ADD grp=1 ne=1024,1,1,1 ty=f32 s0op=ADD s0ty=f32 n=1152 us=2405.1 max_us=18.3 bytes=9437184 name=node_957
+NODEPROF op=ADD grp=7 ne=1024,1,1,1 ty=f32 s0op=MUL_MAT s0ty=f32 n=96 us=464.7 max_us=6.3 bytes=786432 name=node_974
+NODEPROF op=CPY grp=1 ne=1,1,1,1 ty=f32 s0op=NONE s0ty=i32 n=24 us=144.4 max_us=6.5 bytes=192 name=inp_pos (copy)
+NODEPROF op=SCALE grp=1 ne=1,1,1,1 ty=f32 s0op=CPY s0ty=f32 n=24 us=54.4 max_us=2.5 bytes=96 name=node_1038
+NODEPROF op=SCALE grp=1 ne=1,1,1,1 ty=f32 s0op=SCALE s0ty=f32 n=24 us=53.5 max_us=2.4 bytes=96 name=node_1039
+NODEPROF op=CLAMP grp=1 ne=1,1,1,1 ty=f32 s0op=SCALE s0ty=f32 n=24 us=52.6 max_us=2.5 bytes=96 name=node_1040
+NODEPROF op=MUL grp=3 ne=128,24,1,1 ty=f32 s0op=VIEW s0ty=f32 n=672 us=2122.2 max_us=3.6 bytes=16515072 name=node_1034
+NODEPROF op=ADD grp=2 ne=1024,1,1,1 ty=f32 s0op=MUL_MAT s0ty=f32 n=288 us=686.3 max_us=2.7 bytes=2359296 name=node_1025
+NODEPROF op=LOG grp=1 ne=1,1,1,1 ty=f32 s0op=CLAMP s0ty=f32 n=24 us=52.9 max_us=2.6 bytes=96 name=node_1041
+NODEPROF op=SCALE grp=1 ne=1,1,1,1 ty=f32 s0op=LOG s0ty=f32 n=24 us=53.1 max_us=2.4 bytes=96 name=node_1042
+NODEPROF op=RESHAPE grp=1 ne=1,1,1,1 ty=f32 s0op=SCALE s0ty=f32 n=24 us=94.3 max_us=19.6 bytes=96 name= (reshaped)
+NODEPROF op=L2_NORM grp=2 ne=128,8,1,1 ty=f32 s0op=RESHAPE s0ty=f32 n=672 us=2015.5 max_us=3.4 bytes=2752512 name=node_1049
+NODEPROF op=MUL grp=1 ne=128,24,1,1 ty=f32 s0op=SCALE s0ty=f32 n=192 us=467.9 max_us=2.7 bytes=2360064 name=Qcur-5
+NODEPROF op=RESHAPE grp=1 ne=128,24,1,1 ty=f32 s0op=MUL s0ty=f32 n=192 us=803.3 max_us=111.3 bytes=2359296 name=Qcur-5 (reshaped)
+NODEPROF op=SET_ROWS grp=1 ne=1024,4096,1,1 ty=q4_0 s0op=VIEW s0ty=f32 n=384 us=2374.0 max_us=7.3 bytes=907545600 name=cache_k_l5 (view)
+NODEPROF op=VIEW grp=1 ne=128,8,4096,1 ty=q4_0 s0op=NONE s0ty=q4_0 n=384 us=2653.3 max_us=120.2 bytes=905969664 name=cache_k_l5 (view)
+NODEPROF op=PERMUTE grp=1 ne=128,4096,8,1 ty=q4_0 s0op=VIEW s0ty=q4_0 n=384 us=2230.8 max_us=116.7 bytes=905969664 name=cache_k_l5 (view) (permuted)
+NODEPROF op=CPY grp=1 ne=4096,1,1,1 ty=f32 s0op=NONE s0ty=f16 n=192 us=1136.4 max_us=6.4 bytes=4718592 name=attn_inp_kq_mask (copy)
+NODEPROF op=MUL grp=1 ne=16,24,1,1 ty=f32 s0op=SCALE s0ty=f32 n=192 us=479.9 max_us=15.7 bytes=295680 name=Rcur-5
+NODEPROF op=CONCAT grp=1 ne=2304,3,1,1 ty=f32 s0op=CONCAT s0ty=f32 n=864 us=3150.4 max_us=4.5 bytes=23887872 name=node_1294
+NODEPROF op=MUL_MAT grp=1 ne=3,1,1,1 ty=f32 s0op=CONCAT s0ty=f32 n=792 us=3071.4 max_us=4.5 bytes=29196288 name=node_1295
+NODEPROF op=TRANSPOSE grp=1 ne=3,2304,1,1 ty=f32 s0op=CONCAT s0ty=f32 n=864 us=2953.3 max_us=164.0 bytes=23887872 name= (transposed)
+NODEPROF op=SOFT_MAX grp=1 ne=3,1,1,1 ty=f32 s0op=MUL_MAT s0ty=f32 n=792 us=3392.2 max_us=5.5 bytes=9504 name=node_1296
+NODEPROF op=CONT grp=1 ne=3,2304,1,1 ty=f32 s0op=TRANSPOSE s0ty=f32 n=864 us=4709.8 max_us=18.5 bytes=23887872 name= (transposed) (cont)
+NODEPROF op=MUL_MAT grp=1 ne=3,3,1,1 ty=f32 s0op=CONCAT s0ty=f32 n=72 us=776.0 max_us=11.5 bytes=3981312 name=node_2100
+NODEPROF op=SOFT_MAX grp=1 ne=3,3,1,1 ty=f32 s0op=MUL_MAT s0ty=f32 n=72 us=310.4 max_us=4.7 bytes=2592 name=node_2101
+NODEPROF op=CONCAT grp=1 ne=2304,3,1,1 ty=f32 s0op=RMS_NORM s0ty=f32 n=72 us=262.5 max_us=4.0 bytes=1990656 name=node_2465
+NODEPROF op=CONCAT grp=1 ne=2304,4,1,1 ty=f32 s0op=CONCAT s0ty=f32 n=816 us=3001.1 max_us=4.9 bytes=30081024 name=node_2468
+NODEPROF op=MUL_MAT grp=1 ne=4,1,1,1 ty=f32 s0op=CONCAT s0ty=f32 n=744 us=2894.2 max_us=15.6 bytes=34283520 name=node_2469
+NODEPROF op=TRANSPOSE grp=1 ne=4,2304,1,1 ty=f32 s0op=CONCAT s0ty=f32 n=816 us=3374.4 max_us=147.7 bytes=30081024 name= (transposed)
+NODEPROF op=SOFT_MAX grp=1 ne=4,1,1,1 ty=f32 s0op=MUL_MAT s0ty=f32 n=744 us=3146.9 max_us=12.7 bytes=11904 name=node_2470
+NODEPROF op=CONT grp=1 ne=4,2304,1,1 ty=f32 s0op=TRANSPOSE s0ty=f32 n=816 us=4447.9 max_us=6.6 bytes=30081024 name= (transposed) (cont)
+NODEPROF op=MUL_MAT grp=1 ne=4,3,1,1 ty=f32 s0op=CONCAT s0ty=f32 n=72 us=777.0 max_us=12.5 bytes=4644864 name=node_3274
+NODEPROF op=SOFT_MAX grp=1 ne=4,3,1,1 ty=f32 s0op=MUL_MAT s0ty=f32 n=72 us=299.6 max_us=4.7 bytes=3456 name=node_3275
+NODEPROF op=RESHAPE grp=1 ne=2304,1,1,1 ty=f32 s0op=RESHAPE s0ty=f32 n=4608 us=31070.9 max_us=158.9 bytes=42467328 name= (view) (cont) (reshaped) (reshaped)
+NODEPROF op=MUL_MAT grp=1 ne=2,4,1,1 ty=f32 s0op=CONCAT s0ty=f32 n=576 us=8072.8 max_us=15.3 bytes=31850496 name=node_3548
+NODEPROF op=SOFT_MAX grp=1 ne=2,4,1,1 ty=f32 s0op=MUL_MAT s0ty=f32 n=576 us=2545.7 max_us=19.9 bytes=18432 name=node_3549
+NODEPROF op=MUL_MAT grp=1 ne=4,2304,1,1 ty=f32 s0op=SOFT_MAX s0ty=f32 n=576 us=1795.0 max_us=3.6 bytes=10635264 name=node_3552
+NODEPROF op=CONCAT grp=1 ne=2304,2,1,1 ty=f32 s0op=RESHAPE s0ty=f32 n=2304 us=8377.3 max_us=17.9 bytes=42467328 name=node_3557
+NODEPROF op=RMS_NORM grp=1 ne=2304,2,1,1 ty=f32 s0op=CONCAT s0ty=f32 n=2304 us=6646.9 max_us=15.1 bytes=42467328 name=node_3558
+NODEPROF op=RESHAPE grp=1 ne=4608,1,1,1 ty=f32 s0op=RMS_NORM s0ty=f32 n=2304 us=8478.9 max_us=148.2 bytes=42467328 name= (reshaped)
+NODEPROF op=MUL_MAT grp=1 ne=64,1,1,1 ty=f32 s0op=NONE s0ty=q8_0 n=2304 us=11967.9 max_us=17.9 bytes=764411904 name=node_3560
+NODEPROF op=MUL_MAT grp=1 ne=4608,1,1,1 ty=f32 s0op=NONE s0ty=q8_0 n=2304 us=15733.3 max_us=23.9 bytes=722534400 name=node_3561
+NODEPROF op=VIEW grp=1 ne=2304,1,1,1 ty=f32 s0op=MUL_MAT s0ty=f32 n=2304 us=4906.9 max_us=102.3 bytes=42467328 name= (view)
+NODEPROF op=UNARY grp=9 ne=2304,1,1,1 ty=f32 s0op=VIEW s0ty=f32 n=2304 us=15266.8 max_us=9.5 bytes=21233664 name=node_3563
+NODEPROF op=RESHAPE grp=1 ne=128,24,1,1 ty=f32 s0op=SCALE s0ty=f32 n=480 us=1431.5 max_us=137.3 bytes=5898240 name=Qcur-24 (reshaped)
+NODEPROF op=CONCAT grp=1 ne=2304,4,1,1 ty=f32 s0op=RMS_NORM s0ty=f32 n=24 us=90.1 max_us=4.4 bytes=884736 name=node_10401
+NODEPROF op=CONCAT grp=1 ne=2304,5,1,1 ty=f32 s0op=CONCAT s0ty=f32 n=288 us=1056.8 max_us=4.4 bytes=13271040 name=node_10404
+NODEPROF op=MUL_MAT grp=1 ne=5,1,1,1 ty=f32 s0op=CONCAT s0ty=f32 n=264 us=1025.5 max_us=4.3 bytes=14598144 name=node_10405
+NODEPROF op=TRANSPOSE grp=1 ne=5,2304,1,1 ty=f32 s0op=CONCAT s0ty=f32 n=288 us=1177.5 max_us=106.7 bytes=13271040 name= (transposed)
+NODEPROF op=SOFT_MAX grp=1 ne=5,1,1,1 ty=f32 s0op=MUL_MAT s0ty=f32 n=264 us=1153.8 max_us=7.6 bytes=5280 name=node_10406
+NODEPROF op=CONT grp=1 ne=5,2304,1,1 ty=f32 s0op=TRANSPOSE s0ty=f32 n=288 us=1591.1 max_us=6.6 bytes=13271040 name= (transposed) (cont)
+NODEPROF op=MUL_MAT grp=1 ne=5,3,1,1 ty=f32 s0op=CONCAT s0ty=f32 n=24 us=253.8 max_us=10.9 bytes=1769472 name=node_11210
+NODEPROF op=SOFT_MAX grp=1 ne=5,3,1,1 ty=f32 s0op=MUL_MAT s0ty=f32 n=24 us=105.5 max_us=4.8 bytes=1440 name=node_11211
+NODEPROF op=GET_ROWS grp=1 ne=2304,1,1,1 ty=f32 s0op=MUL s0ty=f32 n=24 us=74.0 max_us=3.5 bytes=221280 name=result_norm
+NODEPROF op=MUL_MAT grp=1 ne=201024,1,1,1 ty=f32 s0op=NONE s0ty=q6_K n=24 us=16117.2 max_us=719.4 bytes=9118669824 name=node_11470
+NODEPROF op=SCALE grp=1 ne=201024,1,1,1 ty=f32 s0op=MUL_MAT s0ty=f32 n=24 us=98.1 max_us=4.3 bytes=19298304 name=node_11471
+NODEPROF op=UNARY grp=1 ne=201024,1,1,1 ty=f32 s0op=SCALE s0ty=f32 n=24 us=105.3 max_us=4.7 bytes=19298304 name=node_11472
+NODEPROF op=SCALE grp=1 ne=201024,1,1,1 ty=f32 s0op=UNARY s0ty=f32 n=24 us=89.2 max_us=4.2 bytes=19298304 name=node_11473
+NODEPROF op=VIEW grp=1 ne=200058,1,1,1 ty=f32 s0op=SCALE s0ty=f32 n=24 us=0.6 max_us=0.1 bytes=19298304 name= (view)
+NODEPROF op=CONT grp=1 ne=200058,1,1,1 ty=f32 s0op=VIEW s0ty=f32 n=24 us=237.4 max_us=10.2 bytes=19205568 name=result_output
+NODEPROF_DUMP compute=40 nodes=11473 computes=32 from=8 to=39 groups_per_compute=6918.0 us_per_compute=41533.3
+NODEPROF op=FILL grp=1 ne=0,1,1,1 ty=f32 s0op=VIEW s0ty=f32 n=1536 us=6714.5 max_us=111.7 bytes=0 name=cache_r_l0 (reshaped) (view) (view)
+NODEPROF op=VIEW grp=1 ne=0,1,1,1 ty=i32 s0op=NONE s0ty=i32 n=32 us=96.2 max_us=22.0 bytes=128 name=rs_s_copy (view)
+NODEPROF op=RMS_NORM grp=4 ne=2304,1,1,1 ty=f32 s0op=NONE s0ty=f32 n=32 us=249.4 max_us=11.9 bytes=294912 name=norm
+NODEPROF op=GET_ROWS grp=1 ne=19968,0,1,1 ty=f32 s0op=RESHAPE s0ty=f32 n=1536 us=15213.4 max_us=183.4 bytes=122683392 name=node_5
+NODEPROF op=VIEW grp=1 ne=19968,0,1,1 ty=f32 s0op=GET_ROWS s0ty=f32 n=3072 us=27673.0 max_us=217.5 bytes=0 name= (view)
+NODEPROF op=VIEW grp=1 ne=19968,0,1,1 ty=f32 s0op=RESHAPE s0ty=f32 n=1536 us=13854.2 max_us=174.3 bytes=122683392 name=cache_r_l0 (reshaped) (view)
+NODEPROF op=MUL_MAT grp=1 ne=1024,1,1,1 ty=f32 s0op=NONE s0ty=q8_0 n=3072 us=27031.8 max_us=21.2 bytes=7729053696 name=node_19
+NODEPROF op=RESHAPE grp=1 ne=1024,1,1,1 ty=f32 s0op=MUL_MAT s0ty=f32 n=3072 us=4816.9 max_us=134.5 bytes=12582912 name= (reshaped)
+NODEPROF op=TRANSPOSE grp=1 ne=1,1024,1,1 ty=f32 s0op=RESHAPE s0ty=f32 n=3072 us=15965.1 max_us=164.1 bytes=12582912 name= (reshaped) (transposed)
+NODEPROF op=CPY grp=1 ne=19968,0,1,1 ty=f32 s0op=VIEW s0ty=f32 n=3072 us=22966.6 max_us=223.0 bytes=0 name=cache_r_l0 (reshaped) (view) (copy of  (view))
+NODEPROF op=VIEW grp=1 ne=19968,1,1,1 ty=f32 s0op=RESHAPE s0ty=f32 n=1536 us=10291.5 max_us=202.5 bytes=122683392 name=cache_r_l0 (reshaped) (view)
+NODEPROF op=VIEW grp=1 ne=19968,0,1,1 ty=f32 s0op=NONE s0ty=f32 n=1536 us=15295.9 max_us=178.5 bytes=122683392 name=cache_r_l0 (view)
+NODEPROF op=RESHAPE grp=1 ne=3,6656,1,1 ty=f32 s0op=VIEW s0ty=f32 n=1536 us=14673.8 max_us=239.4 bytes=122683392 name=cache_r_l0 (reshaped) (view) (reshaped)
+NODEPROF op=VIEW grp=1 ne=3,1024,1,1 ty=f32 s0op=RESHAPE s0ty=f32 n=3072 us=21121.0 max_us=243.1 bytes=245366784 name=cache_r_l0 (reshaped) (view) (reshaped) (view)
+NODEPROF op=CONCAT grp=8 ne=4,1024,1,1 ty=f32 s0op=VIEW s0ty=f32 n=1920 us=13161.2 max_us=26.6 bytes=31457280 name=node_22
+NODEPROF op=MUL_MAT grp=1 ne=3480,1,1,1 ty=f32 s0op=NONE s0ty=q8_0 n=1536 us=32022.8 max_us=39.1 bytes=13099401216 name=node_42
+NODEPROF op=VIEW grp=1 ne=128,24,1,1 ty=f32 s0op=MUL_MAT s0ty=f32 n=1536 us=146.3 max_us=24.5 bytes=21381120 name= (view)
+NODEPROF op=RESHAPE grp=1 ne=128,8,1,1 ty=f32 s0op=SCALE s0ty=f32 n=4608 us=23777.3 max_us=174.7 bytes=18874368 name=node_29 (reshaped)
+NODEPROF op=CONCAT grp=14 ne=4,1024,1,1 ty=f32 s0op=VIEW s0ty=f32 n=640 us=6594.7 max_us=27.5 bytes=10485760 name=node_34
+NODEPROF op=MUL_MAT grp=1 ne=128,24,1,1 ty=f32 s0op=NONE s0ty=f32 n=1536 us=4329.0 max_us=13.8 bytes=119537664 name=node_48
+NODEPROF op=RESHAPE grp=1 ne=128,24,1,1 ty=f32 s0op=MUL_MAT s0ty=f32 n=1536 us=6144.7 max_us=161.5 bytes=18874368 name= (reshaped)
+NODEPROF op=MUL_MAT grp=1 ne=128,8,1,1 ty=f32 s0op=NONE s0ty=f32 n=1536 us=4335.0 max_us=10.5 bytes=106954752 name=node_54
+NODEPROF op=RESHAPE grp=1 ne=128,8,1,1 ty=f32 s0op=MUL_MAT s0ty=f32 n=3072 us=13245.5 max_us=160.4 bytes=12582912 name= (reshaped)
+NODEPROF op=RMS_NORM grp=1 ne=128,8,1,1 ty=f32 s0op=RESHAPE s0ty=f32 n=1536 us=4502.6 max_us=20.3 bytes=6291456 name=Vcur-0
+NODEPROF op=RESHAPE grp=1 ne=64,16,1,1 ty=f32 s0op=RMS_NORM s0ty=f32 n=1536 us=7026.2 max_us=155.8 bytes=6291456 name=Vcur-0 (reshaped)
+NODEPROF op=VIEW grp=1 ne=1024,1,1,1 ty=f32 s0op=RESHAPE s0ty=f32 n=3072 us=21882.0 max_us=184.9 bytes=12582912 name= (reshaped) (view)
+NODEPROF op=VIEW grp=1 ne=128,24,1,1 ty=f32 s0op=RESHAPE s0ty=f32 n=1536 us=14800.0 max_us=195.7 bytes=18874368 name= (reshaped) (view)
+NODEPROF op=PERMUTE grp=1 ne=128,1,24,1 ty=f32 s0op=VIEW s0ty=f32 n=1536 us=18562.0 max_us=176.4 bytes=18874368 name= (reshaped) (view) (permuted)
+NODEPROF op=MUL_MAT grp=1 ne=64,16,1,1 ty=f32 s0op=NONE s0ty=f32 n=1536 us=3851.7 max_us=8.6 bytes=31457280 name=node_59
+NODEPROF op=SET_ROWS grp=1 ne=1024,2048,1,1 ty=q4_0 s0op=VIEW s0ty=f32 n=2560 us=17062.1 max_us=16.1 bytes=3030405120 name=cache_k_l0 (view)
+NODEPROF op=VIEW grp=1 ne=128,8,2048,1 ty=q4_0 s0op=NONE s0ty=q4_0 n=2560 us=16043.8 max_us=189.7 bytes=3019898880 name=cache_k_l0 (view)
+NODEPROF op=PERMUTE grp=1 ne=128,2048,8,1 ty=q4_0 s0op=VIEW s0ty=q4_0 n=2560 us=13872.4 max_us=260.5 bytes=3019898880 name=cache_k_l0 (view) (permuted)
+NODEPROF op=PAD grp=1 ne=16,1025,1,1 ty=f32 s0op=NONE s0ty=f32 n=1536 us=6392.7 max_us=11.5 bytes=100663296 name=node_71
+NODEPROF op=VIEW grp=1 ne=16,24,1,1 ty=f32 s0op=MUL_MAT s0ty=f32 n=1536 us=4278.1 max_us=135.9 bytes=21381120 name= (view)
+NODEPROF op=CPY grp=1 ne=2048,1,1,1 ty=f32 s0op=NONE s0ty=f16 n=1280 us=8146.3 max_us=12.5 bytes=15728640 name=attn_inp_kq_mask (copy)
+NODEPROF op=MUL grp=3 ne=16,24,1,1 ty=f32 s0op=VIEW s0ty=f32 n=1536 us=5128.7 max_us=19.0 bytes=4718592 name=node_73
+NODEPROF op=VIEW grp=1 ne=1,24,1,1 ty=f32 s0op=MUL_MAT s0ty=f32 n=1536 us=5163.6 max_us=151.7 bytes=21381120 name= (view)
+NODEPROF op=MUL_MAT grp=1 ne=1025,24,1,1 ty=f32 s0op=PAD s0ty=f32 n=1536 us=7494.8 max_us=18.3 bytes=103120896 name=node_76
+NODEPROF op=SUB grp=9 ne=1025,24,1,1 ty=f32 s0op=MUL_MAT s0ty=f32 n=1536 us=19829.4 max_us=69.1 bytes=151289856 name=node_78
+NODEPROF op=FILL grp=1 ne=24,1,1,1 ty=f32 s0op=NONE s0ty=f32 n=32 us=73.5 max_us=4.0 bytes=3072 name=node_88
+NODEPROF op=VIEW grp=1 ne=3,2304,1,1 ty=f32 s0op=RESHAPE s0ty=f32 n=3072 us=16462.6 max_us=179.8 bytes=245366784 name=cache_r_l0 (reshaped) (view) (reshaped) (view)
+NODEPROF op=MUL_MAT grp=1 ne=3072,1,1,1 ty=f32 s0op=NONE s0ty=q8_0 n=1536 us=29205.5 max_us=46.0 bytes=11565268992 name=node_95
+NODEPROF op=FLASH_ATTN_EXT grp=1 ne=128,24,1,1 ty=f32 s0op=PERMUTE s0ty=f32 n=1536 us=47606.6 max_us=82.2 bytes=4423041024 name=node_89
+NODEPROF op=RESHAPE grp=1 ne=3072,1,1,1 ty=f32 s0op=FLASH_ATTN_EXT s0ty=f32 n=1536 us=65.3 max_us=20.8 bytes=18874368 name=kqv_out-0
+NODEPROF op=RESHAPE grp=1 ne=64,48,1,1 ty=f32 s0op=RESHAPE s0ty=f32 n=1536 us=603.3 max_us=70.0 bytes=18874368 name=kqv_out-0 (reshaped)
+NODEPROF op=MUL_MAT grp=1 ne=64,48,1,1 ty=f32 s0op=NONE s0ty=f32 n=1536 us=3776.2 max_us=4.9 bytes=44040192 name=node_93
+NODEPROF op=RESHAPE grp=1 ne=3072,1,1,1 ty=f32 s0op=MUL_MAT s0ty=f32 n=1536 us=2159.1 max_us=113.1 bytes=18874368 name= (reshaped)
+NODEPROF op=UNARY grp=2 ne=3072,1,1,1 ty=f32 s0op=MUL_MAT s0ty=f32 n=1536 us=4063.7 max_us=12.8 bytes=18874368 name=node_96
+NODEPROF op=MUL_MAT grp=1 ne=2304,1,1,1 ty=f32 s0op=NONE s0ty=q8_0 n=1536 us=28850.8 max_us=33.0 bytes=11569987584 name=node_98
+NODEPROF op=RESHAPE grp=1 ne=2304,1,1,1 ty=f32 s0op=MUL_MAT s0ty=f32 n=3104 us=5871.6 max_us=115.5 bytes=28606464 name= (reshaped)
+NODEPROF op=TRANSPOSE grp=1 ne=1,2304,1,1 ty=f32 s0op=RESHAPE s0ty=f32 n=3072 us=5908.9 max_us=170.4 bytes=28311552 name= (reshaped) (transposed)
+NODEPROF op=RESHAPE grp=1 ne=2304,1,1,1 ty=f32 s0op=MUL s0ty=f32 n=1568 us=4139.6 max_us=131.4 bytes=14450688 name=node_16 (reshaped)
+NODEPROF op=CONCAT grp=8 ne=4,2304,1,1 ty=f32 s0op=VIEW s0ty=f32 n=3072 us=21195.1 max_us=43.7 bytes=113246208 name=node_101
+NODEPROF op=RMS_NORM grp=1 ne=2304,1,1,1 ty=f32 s0op=RESHAPE s0ty=f32 n=3264 us=10356.0 max_us=16.0 bytes=30081024 name=node_110
+NODEPROF op=RESHAPE grp=1 ne=2304,1,1,1 ty=f32 s0op=SCALE s0ty=f32 n=256 us=953.2 max_us=29.4 bytes=2359296 name=ffn_inp-0 (reshaped)
+NODEPROF op=CONCAT grp=1 ne=2304,2,1,1 ty=f32 s0op=RMS_NORM s0ty=f32 n=1248 us=5013.4 max_us=11.2 bytes=23003136 name=node_113
+NODEPROF op=MUL_MAT grp=1 ne=2,1,1,1 ty=f32 s0op=CONCAT s0ty=f32 n=416 us=1749.4 max_us=7.5 bytes=11501568 name=node_114
+NODEPROF op=TRANSPOSE grp=1 ne=2,2304,1,1 ty=f32 s0op=CONCAT s0ty=f32 n=1216 us=1367.5 max_us=32.6 bytes=22413312 name= (transposed)
+NODEPROF op=SOFT_MAX grp=1 ne=2,1,1,1 ty=f32 s0op=MUL_MAT s0ty=f32 n=416 us=1958.5 max_us=7.9 bytes=3328 name=node_115
+NODEPROF op=CONT grp=1 ne=2,2304,1,1 ty=f32 s0op=TRANSPOSE s0ty=f32 n=1216 us=7030.5 max_us=15.1 bytes=22413312 name= (transposed) (cont)
+NODEPROF op=MUL_MAT grp=1 ne=1,2304,1,1 ty=f32 s0op=SOFT_MAX s0ty=f32 n=2816 us=9700.1 max_us=12.4 bytes=89692160 name=node_118
+NODEPROF op=RMS_NORM grp=2 ne=2304,1,1,1 ty=f32 s0op=RESHAPE s0ty=f32 n=1792 us=7850.9 max_us=18.7 bytes=16515072 name=norm-0
+NODEPROF op=MUL_MAT grp=1 ne=128,1,1,1 ty=f32 s0op=NONE s0ty=f32 n=1536 us=9209.1 max_us=11.8 bytes=1826095104 name=ffn_moe_logits-0
+NODEPROF op=UNARY grp=12 ne=128,1,1,1 ty=f32 s0op=MUL_MAT s0ty=f32 n=1536 us=8886.2 max_us=19.6 bytes=786432 name=ffn_moe_probs-0
+NODEPROF op=MUL_MAT_ID grp=1 ne=2304,8,1,1 ty=f32 s0op=NONE s0ty=iq2_xxs n=1536 us=72928.5 max_us=95.9 bytes=269087195136 name=ffn_moe_gate_up-0
+NODEPROF op=VIEW grp=1 ne=1152,8,1,1 ty=f32 s0op=MUL_MAT_ID s0ty=f32 n=1536 us=30.1 max_us=0.1 bytes=113246208 name=ffn_moe_gate-0
+NODEPROF op=SCALE grp=10 ne=1152,8,1,1 ty=f32 s0op=VIEW s0ty=f32 n=1536 us=7332.7 max_us=18.8 bytes=106168320 name=node_138
+NODEPROF op=MUL_MAT_ID grp=1 ne=2304,8,1,1 ty=f32 s0op=NONE s0ty=q2_0 n=1088 us=31544.2 max_us=55.2 bytes=104000161792 name=ffn_moe_down-0
+NODEPROF op=MUL grp=16 ne=2304,8,1,1 ty=f32 s0op=MUL_MAT_ID s0ty=f32 n=1536 us=4122.8 max_us=8.4 bytes=113295360 name=ffn_moe_weighted-0
+NODEPROF op=RESHAPE grp=1 ne=2304,1,1,1 ty=f32 s0op=ADD s0ty=f32 n=4512 us=16941.5 max_us=182.9 bytes=41582592 name=ffn_moe_out-0 (reshaped)
+NODEPROF op=RESHAPE grp=1 ne=19968,1,1,1 ty=f32 s0op=NONE s0ty=f32 n=1504 us=1726.3 max_us=104.3 bytes=120127488 name=cache_r_l1 (reshaped)
+NODEPROF op=VIEW grp=1 ne=0,1,1,1 ty=f32 s0op=RESHAPE s0ty=f32 n=1504 us=1540.3 max_us=105.7 bytes=120127488 name=cache_r_l1 (reshaped) (view)
+NODEPROF op=ADD grp=1 ne=2304,1,1,1 ty=f32 s0op=SCALE s0ty=f32 n=256 us=571.9 max_us=4.3 bytes=4718592 name=l_out-0
+NODEPROF op=VIEW grp=1 ne=1,2304,1,1 ty=f32 s0op=MUL_MAT s0ty=f32 n=6368 us=51038.4 max_us=218.4 bytes=157777920 name= (view)
+NODEPROF op=CONT grp=1 ne=1,2304,1,1 ty=f32 s0op=VIEW s0ty=f32 n=6368 us=33559.3 max_us=21.2 bytes=157734912 name= (view) (cont)
+NODEPROF op=RESHAPE grp=1 ne=2304,1,1,1 ty=f32 s0op=CONT s0ty=f32 n=6368 us=17507.8 max_us=146.3 bytes=58687488 name= (view) (cont) (reshaped)
+NODEPROF op=ADD grp=1 ne=2304,1,1,1 ty=f32 s0op=ADD s0ty=f32 n=2560 us=5795.8 max_us=4.6 bytes=47185920 name=ffn_inp-1
+NODEPROF op=MUL_MAT_ID grp=1 ne=2304,8,1,1 ty=f32 s0op=NONE s0ty=iq4_nl n=448 us=15162.0 max_us=68.0 bytes=85630662656 name=ffn_moe_down-3
+NODEPROF op=MUL_MAT grp=1 ne=2,3,1,1 ty=f32 s0op=CONCAT s0ty=f32 n=32 us=370.2 max_us=17.8 bytes=1474560 name=node_919
+NODEPROF op=SOFT_MAX grp=1 ne=2,3,1,1 ty=f32 s0op=MUL_MAT s0ty=f32 n=32 us=147.0 max_us=7.1 bytes=768 name=node_920
+NODEPROF op=MUL_MAT grp=1 ne=3,2304,1,1 ty=f32 s0op=SOFT_MAX s0ty=f32 n=256 us=896.5 max_us=6.6 bytes=8268288 name=node_923
+NODEPROF op=MUL_MAT grp=1 ne=32,1,1,1 ty=f32 s0op=NONE s0ty=q8_0 n=512 us=2283.9 max_us=8.9 bytes=44826624 name=node_929
+NODEPROF op=RESHAPE grp=1 ne=4,8,1,1 ty=f32 s0op=MUL_MAT s0ty=f32 n=512 us=6424.1 max_us=165.0 bytes=65536 name=node_929 (reshaped)
+NODEPROF op=VIEW grp=1 ne=1,8,1,1 ty=f32 s0op=RESHAPE s0ty=f32 n=2048 us=15227.8 max_us=153.3 bytes=262144 name=node_929 (reshaped) (view)
+NODEPROF op=CONCAT grp=5 ne=4,1024,1,1 ty=f32 s0op=VIEW s0ty=f32 n=384 us=1827.9 max_us=9.6 bytes=6291456 name=node_935
+NODEPROF op=RESHAPE grp=1 ne=1024,1,1,1 ty=f32 s0op=SSM_CONV s0ty=f32 n=512 us=1322.0 max_us=43.6 bytes=2097152 name=node_939 (reshaped)
+NODEPROF op=VIEW grp=1 ne=1,1024,1,1 ty=f32 s0op=CONCAT s0ty=f32 n=2048 us=13546.8 max_us=177.9 bytes=33554432 name=node_935 (view)
+NODEPROF op=TRANSPOSE grp=1 ne=1024,1,1,1 ty=f32 s0op=VIEW s0ty=f32 n=2048 us=15283.2 max_us=156.1 bytes=33529856 name=node_935 (view) (transposed)
+NODEPROF op=CONT grp=1 ne=1024,1,1,1 ty=f32 s0op=TRANSPOSE s0ty=f32 n=2048 us=10761.1 max_us=27.8 bytes=33529856 name=node_935 (view) (transposed) (cont)
+NODEPROF op=RESHAPE grp=1 ne=128,8,1,1 ty=f32 s0op=CONT s0ty=f32 n=2048 us=5654.6 max_us=171.4 bytes=8388608 name=node_935 (view) (transposed) (cont) (reshaped)
+NODEPROF op=MUL grp=1 ne=128,8,1,1 ty=f32 s0op=RESHAPE s0ty=f32 n=2048 us=9001.0 max_us=8.8 bytes=8626176 name=node_947
+NODEPROF op=RESHAPE grp=1 ne=1024,1,1,1 ty=f32 s0op=MUL s0ty=f32 n=2048 us=6076.4 max_us=114.5 bytes=8388608 name= (reshaped)
+NODEPROF op=ADD grp=1 ne=1024,1,1,1 ty=f32 s0op=RESHAPE s0ty=f32 n=512 us=1156.7 max_us=4.5 bytes=4194304 name=node_949
+NODEPROF op=ADD grp=1 ne=1024,1,1,1 ty=f32 s0op=ADD s0ty=f32 n=1536 us=3456.8 max_us=18.3 bytes=12582912 name=node_957
+NODEPROF op=ADD grp=7 ne=1024,1,1,1 ty=f32 s0op=MUL_MAT s0ty=f32 n=128 us=673.2 max_us=12.8 bytes=1048576 name=node_974
+NODEPROF op=CPY grp=1 ne=1,1,1,1 ty=f32 s0op=NONE s0ty=i32 n=32 us=204.4 max_us=9.6 bytes=256 name=inp_pos (copy)
+NODEPROF op=SCALE grp=1 ne=1,1,1,1 ty=f32 s0op=CPY s0ty=f32 n=32 us=76.9 max_us=3.7 bytes=128 name=node_1038
+NODEPROF op=SCALE grp=1 ne=1,1,1,1 ty=f32 s0op=SCALE s0ty=f32 n=32 us=76.6 max_us=3.6 bytes=128 name=node_1039
+NODEPROF op=CLAMP grp=1 ne=1,1,1,1 ty=f32 s0op=SCALE s0ty=f32 n=32 us=74.6 max_us=3.6 bytes=128 name=node_1040
+NODEPROF op=MUL grp=3 ne=128,24,1,1 ty=f32 s0op=VIEW s0ty=f32 n=896 us=3045.0 max_us=6.5 bytes=22020096 name=node_1034
+NODEPROF op=ADD grp=2 ne=1024,1,1,1 ty=f32 s0op=MUL_MAT s0ty=f32 n=384 us=989.3 max_us=5.2 bytes=3145728 name=node_1025
+NODEPROF op=LOG grp=1 ne=1,1,1,1 ty=f32 s0op=CLAMP s0ty=f32 n=32 us=75.4 max_us=3.6 bytes=128 name=node_1041
+NODEPROF op=SCALE grp=1 ne=1,1,1,1 ty=f32 s0op=LOG s0ty=f32 n=32 us=75.6 max_us=4.0 bytes=128 name=node_1042
+NODEPROF op=RESHAPE grp=1 ne=1,1,1,1 ty=f32 s0op=SCALE s0ty=f32 n=32 us=98.9 max_us=19.6 bytes=128 name= (reshaped)
+NODEPROF op=L2_NORM grp=2 ne=128,8,1,1 ty=f32 s0op=RESHAPE s0ty=f32 n=896 us=2910.0 max_us=6.5 bytes=3670016 name=node_1049
+NODEPROF op=MUL grp=1 ne=128,24,1,1 ty=f32 s0op=SCALE s0ty=f32 n=256 us=670.6 max_us=4.7 bytes=3146752 name=Qcur-5
+NODEPROF op=RESHAPE grp=1 ne=128,24,1,1 ty=f32 s0op=MUL s0ty=f32 n=256 us=1029.1 max_us=111.3 bytes=3145728 name=Qcur-5 (reshaped)
+NODEPROF op=SET_ROWS grp=1 ne=1024,4096,1,1 ty=q4_0 s0op=VIEW s0ty=f32 n=512 us=3398.8 max_us=12.6 bytes=1210060800 name=cache_k_l5 (view)
+NODEPROF op=VIEW grp=1 ne=128,8,4096,1 ty=q4_0 s0op=NONE s0ty=q4_0 n=512 us=3467.2 max_us=121.0 bytes=1207959552 name=cache_k_l5 (view)
+NODEPROF op=PERMUTE grp=1 ne=128,4096,8,1 ty=q4_0 s0op=VIEW s0ty=q4_0 n=512 us=3052.0 max_us=151.6 bytes=1207959552 name=cache_k_l5 (view) (permuted)
+NODEPROF op=CPY grp=1 ne=4096,1,1,1 ty=f32 s0op=NONE s0ty=f16 n=256 us=1611.6 max_us=10.9 bytes=6291456 name=attn_inp_kq_mask (copy)
+NODEPROF op=MUL grp=1 ne=16,24,1,1 ty=f32 s0op=SCALE s0ty=f32 n=256 us=679.1 max_us=15.7 bytes=394240 name=Rcur-5
+NODEPROF op=CONCAT grp=1 ne=2304,3,1,1 ty=f32 s0op=CONCAT s0ty=f32 n=1152 us=4495.0 max_us=7.4 bytes=31850496 name=node_1294
+NODEPROF op=MUL_MAT grp=1 ne=3,1,1,1 ty=f32 s0op=CONCAT s0ty=f32 n=1056 us=4409.7 max_us=8.4 bytes=38928384 name=node_1295
+NODEPROF op=TRANSPOSE grp=1 ne=3,2304,1,1 ty=f32 s0op=CONCAT s0ty=f32 n=1152 us=3808.9 max_us=164.0 bytes=31850496 name= (transposed)
+NODEPROF op=SOFT_MAX grp=1 ne=3,1,1,1 ty=f32 s0op=MUL_MAT s0ty=f32 n=1056 us=4813.5 max_us=8.3 bytes=12672 name=node_1296
+NODEPROF op=CONT grp=1 ne=3,2304,1,1 ty=f32 s0op=TRANSPOSE s0ty=f32 n=1152 us=6736.6 max_us=18.5 bytes=31850496 name= (transposed) (cont)
+NODEPROF op=MUL_MAT grp=1 ne=3,3,1,1 ty=f32 s0op=CONCAT s0ty=f32 n=96 us=1099.7 max_us=19.7 bytes=5308416 name=node_2100
+NODEPROF op=SOFT_MAX grp=1 ne=3,3,1,1 ty=f32 s0op=MUL_MAT s0ty=f32 n=96 us=438.4 max_us=7.7 bytes=3456 name=node_2101
+NODEPROF op=CONCAT grp=1 ne=2304,3,1,1 ty=f32 s0op=RMS_NORM s0ty=f32 n=96 us=378.6 max_us=7.5 bytes=2654208 name=node_2465
+NODEPROF op=CONCAT grp=1 ne=2304,4,1,1 ty=f32 s0op=CONCAT s0ty=f32 n=1088 us=4341.5 max_us=13.8 bytes=40108032 name=node_2468
+NODEPROF op=MUL_MAT grp=1 ne=4,1,1,1 ty=f32 s0op=CONCAT s0ty=f32 n=992 us=4210.2 max_us=15.6 bytes=45711360 name=node_2469
+NODEPROF op=TRANSPOSE grp=1 ne=4,2304,1,1 ty=f32 s0op=CONCAT s0ty=f32 n=1088 us=4295.2 max_us=147.7 bytes=40108032 name= (transposed)
+NODEPROF op=SOFT_MAX grp=1 ne=4,1,1,1 ty=f32 s0op=MUL_MAT s0ty=f32 n=992 us=4521.7 max_us=12.7 bytes=15872 name=node_2470
+NODEPROF op=CONT grp=1 ne=4,2304,1,1 ty=f32 s0op=TRANSPOSE s0ty=f32 n=1088 us=6458.6 max_us=12.1 bytes=40108032 name= (transposed) (cont)
+NODEPROF op=MUL_MAT grp=1 ne=4,3,1,1 ty=f32 s0op=CONCAT s0ty=f32 n=96 us=1115.8 max_us=20.8 bytes=6193152 name=node_3274
+NODEPROF op=SOFT_MAX grp=1 ne=4,3,1,1 ty=f32 s0op=MUL_MAT s0ty=f32 n=96 us=430.1 max_us=8.4 bytes=4608 name=node_3275
+NODEPROF op=RESHAPE grp=1 ne=2304,1,1,1 ty=f32 s0op=RESHAPE s0ty=f32 n=6144 us=40756.6 max_us=158.9 bytes=56623104 name= (view) (cont) (reshaped) (reshaped)
+NODEPROF op=MUL_MAT grp=1 ne=2,4,1,1 ty=f32 s0op=CONCAT s0ty=f32 n=768 us=11510.9 max_us=27.2 bytes=42467328 name=node_3548
+NODEPROF op=SOFT_MAX grp=1 ne=2,4,1,1 ty=f32 s0op=MUL_MAT s0ty=f32 n=768 us=3623.8 max_us=19.9 bytes=24576 name=node_3549
+NODEPROF op=MUL_MAT grp=1 ne=4,2304,1,1 ty=f32 s0op=SOFT_MAX s0ty=f32 n=768 us=2583.1 max_us=6.7 bytes=14180352 name=node_3552
+NODEPROF op=CONCAT grp=1 ne=2304,2,1,1 ty=f32 s0op=RESHAPE s0ty=f32 n=3072 us=12055.5 max_us=17.9 bytes=56623104 name=node_3557
+NODEPROF op=RMS_NORM grp=1 ne=2304,2,1,1 ty=f32 s0op=CONCAT s0ty=f32 n=3072 us=9621.4 max_us=15.1 bytes=56623104 name=node_3558
+NODEPROF op=RESHAPE grp=1 ne=4608,1,1,1 ty=f32 s0op=RMS_NORM s0ty=f32 n=3072 us=11180.5 max_us=148.2 bytes=56623104 name= (reshaped)
+NODEPROF op=MUL_MAT grp=1 ne=64,1,1,1 ty=f32 s0op=NONE s0ty=q8_0 n=3072 us=17190.0 max_us=18.0 bytes=1019215872 name=node_3560
+NODEPROF op=MUL_MAT grp=1 ne=4608,1,1,1 ty=f32 s0op=NONE s0ty=q8_0 n=3072 us=22941.8 max_us=23.9 bytes=963379200 name=node_3561
+NODEPROF op=VIEW grp=1 ne=2304,1,1,1 ty=f32 s0op=MUL_MAT s0ty=f32 n=3072 us=5905.4 max_us=102.3 bytes=56623104 name= (view)
+NODEPROF op=UNARY grp=9 ne=2304,1,1,1 ty=f32 s0op=VIEW s0ty=f32 n=3072 us=22073.0 max_us=26.8 bytes=28311552 name=node_3563
+NODEPROF op=RESHAPE grp=1 ne=128,24,1,1 ty=f32 s0op=SCALE s0ty=f32 n=640 us=1639.7 max_us=137.3 bytes=7864320 name=Qcur-24 (reshaped)
+NODEPROF op=CONCAT grp=1 ne=2304,4,1,1 ty=f32 s0op=RMS_NORM s0ty=f32 n=32 us=128.6 max_us=6.2 bytes=1179648 name=node_10401
+NODEPROF op=CONCAT grp=1 ne=2304,5,1,1 ty=f32 s0op=CONCAT s0ty=f32 n=384 us=1528.5 max_us=11.9 bytes=17694720 name=node_10404
+NODEPROF op=MUL_MAT grp=1 ne=5,1,1,1 ty=f32 s0op=CONCAT s0ty=f32 n=352 us=1494.6 max_us=8.7 bytes=19464192 name=node_10405
+NODEPROF op=TRANSPOSE grp=1 ne=5,2304,1,1 ty=f32 s0op=CONCAT s0ty=f32 n=384 us=1426.7 max_us=106.7 bytes=17694720 name= (transposed)
+NODEPROF op=SOFT_MAX grp=1 ne=5,1,1,1 ty=f32 s0op=MUL_MAT s0ty=f32 n=352 us=1652.3 max_us=8.4 bytes=7040 name=node_10406
+NODEPROF op=CONT grp=1 ne=5,2304,1,1 ty=f32 s0op=TRANSPOSE s0ty=f32 n=384 us=2412.0 max_us=112.9 bytes=17694720 name= (transposed) (cont)
+NODEPROF op=MUL_MAT grp=1 ne=5,3,1,1 ty=f32 s0op=CONCAT s0ty=f32 n=32 us=368.0 max_us=19.7 bytes=2359296 name=node_11210
+NODEPROF op=SOFT_MAX grp=1 ne=5,3,1,1 ty=f32 s0op=MUL_MAT s0ty=f32 n=32 us=152.6 max_us=8.4 bytes=1920 name=node_11211
+NODEPROF op=GET_ROWS grp=1 ne=2304,1,1,1 ty=f32 s0op=MUL s0ty=f32 n=32 us=108.6 max_us=6.2 bytes=295040 name=result_norm
+NODEPROF op=MUL_MAT grp=1 ne=201024,1,1,1 ty=f32 s0op=NONE s0ty=q6_K n=32 us=23128.5 max_us=1211.2 bytes=12158226432 name=node_11470
+NODEPROF op=SCALE grp=1 ne=201024,1,1,1 ty=f32 s0op=MUL_MAT s0ty=f32 n=32 us=138.8 max_us=6.4 bytes=25731072 name=node_11471
+NODEPROF op=UNARY grp=1 ne=201024,1,1,1 ty=f32 s0op=SCALE s0ty=f32 n=32 us=155.0 max_us=8.8 bytes=25731072 name=node_11472
+NODEPROF op=SCALE grp=1 ne=201024,1,1,1 ty=f32 s0op=UNARY s0ty=f32 n=32 us=124.7 max_us=6.0 bytes=25731072 name=node_11473
+NODEPROF op=VIEW grp=1 ne=200058,1,1,1 ty=f32 s0op=SCALE s0ty=f32 n=32 us=0.9 max_us=0.1 bytes=25731072 name= (view)
+NODEPROF op=CONT grp=1 ne=200058,1,1,1 ty=f32 s0op=VIEW s0ty=f32 n=32 us=351.8 max_us=18.4 bytes=25607424 name=result_output
+NODEPROF_DUMP compute=48 nodes=11473 computes=40 from=8 to=47 groups_per_compute=6918.0 us_per_compute=43266.4
+NODEPROF op=FILL grp=1 ne=0,1,1,1 ty=f32 s0op=VIEW s0ty=f32 n=1920 us=7528.7 max_us=111.7 bytes=0 name=cache_r_l0 (reshaped) (view) (view)
+NODEPROF op=VIEW grp=1 ne=0,1,1,1 ty=i32 s0op=NONE s0ty=i32 n=40 us=160.7 max_us=29.6 bytes=160 name=rs_s_copy (view)
+NODEPROF op=RMS_NORM grp=4 ne=2304,1,1,1 ty=f32 s0op=NONE s0ty=f32 n=40 us=360.3 max_us=22.9 bytes=368640 name=norm
+NODEPROF op=GET_ROWS grp=1 ne=19968,0,1,1 ty=f32 s0op=RESHAPE s0ty=f32 n=1920 us=15592.0 max_us=183.4 bytes=153354240 name=node_5
+NODEPROF op=VIEW grp=1 ne=19968,0,1,1 ty=f32 s0op=GET_ROWS s0ty=f32 n=3840 us=28531.4 max_us=217.5 bytes=0 name= (view)
+NODEPROF op=VIEW grp=1 ne=19968,0,1,1 ty=f32 s0op=RESHAPE s0ty=f32 n=1920 us=14041.0 max_us=174.3 bytes=153354240 name=cache_r_l0 (reshaped) (view)
+NODEPROF op=MUL_MAT grp=1 ne=1024,1,1,1 ty=f32 s0op=NONE s0ty=q8_0 n=3840 us=36670.9 max_us=43.0 bytes=9661317120 name=node_19
+NODEPROF op=RESHAPE grp=1 ne=1024,1,1,1 ty=f32 s0op=MUL_MAT s0ty=f32 n=3840 us=5251.8 max_us=134.5 bytes=15728640 name= (reshaped)
+NODEPROF op=TRANSPOSE grp=1 ne=1,1024,1,1 ty=f32 s0op=RESHAPE s0ty=f32 n=3840 us=19789.3 max_us=170.1 bytes=15728640 name= (reshaped) (transposed)
+NODEPROF op=CPY grp=1 ne=19968,0,1,1 ty=f32 s0op=VIEW s0ty=f32 n=3840 us=24042.7 max_us=223.0 bytes=0 name=cache_r_l0 (reshaped) (view) (copy of  (view))
+NODEPROF op=VIEW grp=1 ne=19968,1,1,1 ty=f32 s0op=RESHAPE s0ty=f32 n=1920 us=10627.3 max_us=202.5 bytes=153354240 name=cache_r_l0 (reshaped) (view)
+NODEPROF op=VIEW grp=1 ne=19968,0,1,1 ty=f32 s0op=NONE s0ty=f32 n=1920 us=15933.9 max_us=178.5 bytes=153354240 name=cache_r_l0 (view)
+NODEPROF op=RESHAPE grp=1 ne=3,6656,1,1 ty=f32 s0op=VIEW s0ty=f32 n=1920 us=16325.6 max_us=239.4 bytes=153354240 name=cache_r_l0 (reshaped) (view) (reshaped)
+NODEPROF op=VIEW grp=1 ne=3,1024,1,1 ty=f32 s0op=RESHAPE s0ty=f32 n=3840 us=23741.1 max_us=243.1 bytes=306708480 name=cache_r_l0 (reshaped) (view) (reshaped) (view)
+NODEPROF op=CONCAT grp=8 ne=4,1024,1,1 ty=f32 s0op=VIEW s0ty=f32 n=2400 us=18914.9 max_us=26.6 bytes=39321600 name=node_22
+NODEPROF op=MUL_MAT grp=1 ne=3480,1,1,1 ty=f32 s0op=NONE s0ty=q8_0 n=1920 us=41884.6 max_us=55.8 bytes=16374251520 name=node_42
+NODEPROF op=VIEW grp=1 ne=128,24,1,1 ty=f32 s0op=MUL_MAT s0ty=f32 n=1920 us=154.1 max_us=24.5 bytes=26726400 name= (view)
+NODEPROF op=RESHAPE grp=1 ne=128,8,1,1 ty=f32 s0op=SCALE s0ty=f32 n=5760 us=28451.5 max_us=174.7 bytes=23592960 name=node_29 (reshaped)
+NODEPROF op=CONCAT grp=14 ne=4,1024,1,1 ty=f32 s0op=VIEW s0ty=f32 n=800 us=9423.5 max_us=27.5 bytes=13107200 name=node_34
+NODEPROF op=MUL_MAT grp=1 ne=128,24,1,1 ty=f32 s0op=NONE s0ty=f32 n=1920 us=6216.4 max_us=33.3 bytes=149422080 name=node_48
+NODEPROF op=RESHAPE grp=1 ne=128,24,1,1 ty=f32 s0op=MUL_MAT s0ty=f32 n=1920 us=7329.2 max_us=161.5 bytes=23592960 name= (reshaped)
+NODEPROF op=MUL_MAT grp=1 ne=128,8,1,1 ty=f32 s0op=NONE s0ty=f32 n=1920 us=6212.3 max_us=10.5 bytes=133693440 name=node_54
+NODEPROF op=RESHAPE grp=1 ne=128,8,1,1 ty=f32 s0op=MUL_MAT s0ty=f32 n=3840 us=15996.5 max_us=160.4 bytes=15728640 name= (reshaped)
+NODEPROF op=RMS_NORM grp=1 ne=128,8,1,1 ty=f32 s0op=RESHAPE s0ty=f32 n=1920 us=6500.4 max_us=20.3 bytes=7864320 name=Vcur-0
+NODEPROF op=RESHAPE grp=1 ne=64,16,1,1 ty=f32 s0op=RMS_NORM s0ty=f32 n=1920 us=8519.2 max_us=155.8 bytes=7864320 name=Vcur-0 (reshaped)
+NODEPROF op=VIEW grp=1 ne=1024,1,1,1 ty=f32 s0op=RESHAPE s0ty=f32 n=3840 us=27733.5 max_us=184.9 bytes=15728640 name= (reshaped) (view)
+NODEPROF op=VIEW grp=1 ne=128,24,1,1 ty=f32 s0op=RESHAPE s0ty=f32 n=1920 us=18195.3 max_us=195.7 bytes=23592960 name= (reshaped) (view)
+NODEPROF op=PERMUTE grp=1 ne=128,1,24,1 ty=f32 s0op=VIEW s0ty=f32 n=1920 us=22677.8 max_us=176.4 bytes=23592960 name= (reshaped) (view) (permuted)
+NODEPROF op=MUL_MAT grp=1 ne=64,16,1,1 ty=f32 s0op=NONE s0ty=f32 n=1920 us=5525.2 max_us=8.6 bytes=39321600 name=node_59
+NODEPROF op=SET_ROWS grp=1 ne=1024,2048,1,1 ty=q4_0 s0op=VIEW s0ty=f32 n=3200 us=24312.7 max_us=16.1 bytes=3788006400 name=cache_k_l0 (view)
+NODEPROF op=VIEW grp=1 ne=128,8,2048,1 ty=q4_0 s0op=NONE s0ty=q4_0 n=3200 us=19409.4 max_us=189.7 bytes=3774873600 name=cache_k_l0 (view)
+NODEPROF op=PERMUTE grp=1 ne=128,2048,8,1 ty=q4_0 s0op=VIEW s0ty=q4_0 n=3200 us=17420.8 max_us=260.5 bytes=3774873600 name=cache_k_l0 (view) (permuted)
+NODEPROF op=PAD grp=1 ne=16,1025,1,1 ty=f32 s0op=NONE s0ty=f32 n=1920 us=9046.7 max_us=37.1 bytes=125829120 name=node_71
+NODEPROF op=VIEW grp=1 ne=16,24,1,1 ty=f32 s0op=MUL_MAT s0ty=f32 n=1920 us=5261.6 max_us=135.9 bytes=26726400 name= (view)
+NODEPROF op=CPY grp=1 ne=2048,1,1,1 ty=f32 s0op=NONE s0ty=f16 n=1600 us=11421.9 max_us=12.8 bytes=19660800 name=attn_inp_kq_mask (copy)
+NODEPROF op=MUL grp=3 ne=16,24,1,1 ty=f32 s0op=VIEW s0ty=f32 n=1920 us=7307.3 max_us=19.0 bytes=5898240 name=node_73
+NODEPROF op=VIEW grp=1 ne=1,24,1,1 ty=f32 s0op=MUL_MAT s0ty=f32 n=1920 us=5831.8 max_us=151.7 bytes=26726400 name= (view)
+NODEPROF op=MUL_MAT grp=1 ne=1025,24,1,1 ty=f32 s0op=PAD s0ty=f32 n=1920 us=10923.8 max_us=18.3 bytes=128901120 name=node_76
+NODEPROF op=SUB grp=9 ne=1025,24,1,1 ty=f32 s0op=MUL_MAT s0ty=f32 n=1920 us=28428.0 max_us=69.4 bytes=189112320 name=node_78
+NODEPROF op=FILL grp=1 ne=24,1,1,1 ty=f32 s0op=NONE s0ty=f32 n=40 us=104.0 max_us=4.3 bytes=3840 name=node_88
+NODEPROF op=VIEW grp=1 ne=3,2304,1,1 ty=f32 s0op=RESHAPE s0ty=f32 n=3840 us=19799.4 max_us=179.8 bytes=306708480 name=cache_r_l0 (reshaped) (view) (reshaped) (view)
+NODEPROF op=MUL_MAT grp=1 ne=3072,1,1,1 ty=f32 s0op=NONE s0ty=q8_0 n=1920 us=38203.1 max_us=46.0 bytes=14456586240 name=node_95
+NODEPROF op=FLASH_ATTN_EXT grp=1 ne=128,24,1,1 ty=f32 s0op=PERMUTE s0ty=f32 n=1920 us=68351.6 max_us=83.3 bytes=5528801280 name=node_89
+NODEPROF op=RESHAPE grp=1 ne=3072,1,1,1 ty=f32 s0op=FLASH_ATTN_EXT s0ty=f32 n=1920 us=72.3 max_us=20.8 bytes=23592960 name=kqv_out-0
+NODEPROF op=RESHAPE grp=1 ne=64,48,1,1 ty=f32 s0op=RESHAPE s0ty=f32 n=1920 us=611.5 max_us=70.0 bytes=23592960 name=kqv_out-0 (reshaped)
+NODEPROF op=MUL_MAT grp=1 ne=64,48,1,1 ty=f32 s0op=NONE s0ty=f32 n=1920 us=5411.2 max_us=6.3 bytes=55050240 name=node_93
+NODEPROF op=RESHAPE grp=1 ne=3072,1,1,1 ty=f32 s0op=MUL_MAT s0ty=f32 n=1920 us=2166.0 max_us=113.1 bytes=23592960 name= (reshaped)
+NODEPROF op=UNARY grp=2 ne=3072,1,1,1 ty=f32 s0op=MUL_MAT s0ty=f32 n=1920 us=5786.8 max_us=12.8 bytes=23592960 name=node_96
+NODEPROF op=MUL_MAT grp=1 ne=2304,1,1,1 ty=f32 s0op=NONE s0ty=q8_0 n=1920 us=37755.9 max_us=33.0 bytes=14462484480 name=node_98
+NODEPROF op=RESHAPE grp=1 ne=2304,1,1,1 ty=f32 s0op=MUL_MAT s0ty=f32 n=3880 us=6752.5 max_us=115.5 bytes=35758080 name= (reshaped)
+NODEPROF op=TRANSPOSE grp=1 ne=1,2304,1,1 ty=f32 s0op=RESHAPE s0ty=f32 n=3840 us=6026.9 max_us=170.4 bytes=35389440 name= (reshaped) (transposed)
+NODEPROF op=RESHAPE grp=1 ne=2304,1,1,1 ty=f32 s0op=MUL s0ty=f32 n=1960 us=4489.9 max_us=131.4 bytes=18063360 name=node_16 (reshaped)
+NODEPROF op=CONCAT grp=8 ne=4,2304,1,1 ty=f32 s0op=VIEW s0ty=f32 n=3840 us=30465.3 max_us=43.7 bytes=141557760 name=node_101
+NODEPROF op=RMS_NORM grp=1 ne=2304,1,1,1 ty=f32 s0op=RESHAPE s0ty=f32 n=4080 us=14909.1 max_us=16.0 bytes=37601280 name=node_110
+NODEPROF op=RESHAPE grp=1 ne=2304,1,1,1 ty=f32 s0op=SCALE s0ty=f32 n=320 us=983.0 max_us=29.4 bytes=2949120 name=ffn_inp-0 (reshaped)
+NODEPROF op=CONCAT grp=1 ne=2304,2,1,1 ty=f32 s0op=RMS_NORM s0ty=f32 n=1560 us=7156.8 max_us=11.2 bytes=28753920 name=node_113
+NODEPROF op=MUL_MAT grp=1 ne=2,1,1,1 ty=f32 s0op=CONCAT s0ty=f32 n=520 us=2529.4 max_us=8.6 bytes=14376960 name=node_114
+NODEPROF op=TRANSPOSE grp=1 ne=2,2304,1,1 ty=f32 s0op=CONCAT s0ty=f32 n=1520 us=1529.9 max_us=32.6 bytes=28016640 name= (transposed)
+NODEPROF op=SOFT_MAX grp=1 ne=2,1,1,1 ty=f32 s0op=MUL_MAT s0ty=f32 n=520 us=2768.8 max_us=9.2 bytes=4160 name=node_115
+NODEPROF op=CONT grp=1 ne=2,2304,1,1 ty=f32 s0op=TRANSPOSE s0ty=f32 n=1520 us=10055.0 max_us=15.1 bytes=28016640 name= (transposed) (cont)
+NODEPROF op=MUL_MAT grp=1 ne=1,2304,1,1 ty=f32 s0op=SOFT_MAX s0ty=f32 n=3520 us=13909.8 max_us=12.4 bytes=112115200 name=node_118
+NODEPROF op=RMS_NORM grp=2 ne=2304,1,1,1 ty=f32 s0op=RESHAPE s0ty=f32 n=2240 us=11286.5 max_us=18.7 bytes=20643840 name=norm-0
+NODEPROF op=MUL_MAT grp=1 ne=128,1,1,1 ty=f32 s0op=NONE s0ty=f32 n=1920 us=12746.1 max_us=12.6 bytes=2282618880 name=ffn_moe_logits-0
+NODEPROF op=UNARY grp=12 ne=128,1,1,1 ty=f32 s0op=MUL_MAT s0ty=f32 n=1920 us=12631.2 max_us=31.0 bytes=983040 name=ffn_moe_probs-0
+NODEPROF op=MUL_MAT_ID grp=1 ne=2304,8,1,1 ty=f32 s0op=NONE s0ty=iq2_xxs n=1920 us=106294.3 max_us=100.7 bytes=336358993920 name=ffn_moe_gate_up-0
+NODEPROF op=VIEW grp=1 ne=1152,8,1,1 ty=f32 s0op=MUL_MAT_ID s0ty=f32 n=1920 us=36.9 max_us=0.1 bytes=141557760 name=ffn_moe_gate-0
+NODEPROF op=SCALE grp=10 ne=1152,8,1,1 ty=f32 s0op=VIEW s0ty=f32 n=1920 us=10364.9 max_us=18.8 bytes=132710400 name=node_138
+NODEPROF op=MUL_MAT_ID grp=1 ne=2304,8,1,1 ty=f32 s0op=NONE s0ty=q2_0 n=1360 us=44950.9 max_us=56.0 bytes=130000202240 name=ffn_moe_down-0
+NODEPROF op=MUL grp=16 ne=2304,8,1,1 ty=f32 s0op=MUL_MAT_ID s0ty=f32 n=1920 us=5938.5 max_us=24.5 bytes=141619200 name=ffn_moe_weighted-0
+NODEPROF op=RESHAPE grp=1 ne=2304,1,1,1 ty=f32 s0op=ADD s0ty=f32 n=5640 us=17409.9 max_us=182.9 bytes=51978240 name=ffn_moe_out-0 (reshaped)
+NODEPROF op=RESHAPE grp=1 ne=19968,1,1,1 ty=f32 s0op=NONE s0ty=f32 n=1880 us=2160.2 max_us=104.3 bytes=150159360 name=cache_r_l1 (reshaped)
+NODEPROF op=VIEW grp=1 ne=0,1,1,1 ty=f32 s0op=RESHAPE s0ty=f32 n=1880 us=1703.4 max_us=105.7 bytes=150159360 name=cache_r_l1 (reshaped) (view)
+NODEPROF op=ADD grp=1 ne=2304,1,1,1 ty=f32 s0op=SCALE s0ty=f32 n=320 us=824.1 max_us=4.6 bytes=5898240 name=l_out-0
+NODEPROF op=VIEW grp=1 ne=1,2304,1,1 ty=f32 s0op=MUL_MAT s0ty=f32 n=7960 us=59469.5 max_us=218.4 bytes=197222400 name= (view)
+NODEPROF op=CONT grp=1 ne=1,2304,1,1 ty=f32 s0op=VIEW s0ty=f32 n=7960 us=48078.5 max_us=40.1 bytes=197168640 name= (view) (cont)
+NODEPROF op=RESHAPE grp=1 ne=2304,1,1,1 ty=f32 s0op=CONT s0ty=f32 n=7960 us=19268.4 max_us=146.3 bytes=73359360 name= (view) (cont) (reshaped)
+NODEPROF op=ADD grp=1 ne=2304,1,1,1 ty=f32 s0op=ADD s0ty=f32 n=3200 us=8295.6 max_us=5.0 bytes=58982400 name=ffn_inp-1
+NODEPROF op=MUL_MAT_ID grp=1 ne=2304,8,1,1 ty=f32 s0op=NONE s0ty=iq4_nl n=560 us=21985.5 max_us=68.5 bytes=107038328320 name=ffn_moe_down-3
+NODEPROF op=MUL_MAT grp=1 ne=2,3,1,1 ty=f32 s0op=CONCAT s0ty=f32 n=40 us=525.8 max_us=21.1 bytes=1843200 name=node_919
+NODEPROF op=SOFT_MAX grp=1 ne=2,3,1,1 ty=f32 s0op=MUL_MAT s0ty=f32 n=40 us=209.9 max_us=8.8 bytes=960 name=node_920
+NODEPROF op=MUL_MAT grp=1 ne=3,2304,1,1 ty=f32 s0op=SOFT_MAX s0ty=f32 n=320 us=1288.0 max_us=7.0 bytes=10335360 name=node_923
+NODEPROF op=MUL_MAT grp=1 ne=32,1,1,1 ty=f32 s0op=NONE s0ty=q8_0 n=640 us=3293.6 max_us=9.2 bytes=56033280 name=node_929
+NODEPROF op=RESHAPE grp=1 ne=4,8,1,1 ty=f32 s0op=MUL_MAT s0ty=f32 n=640 us=7410.5 max_us=165.0 bytes=81920 name=node_929 (reshaped)
+NODEPROF op=VIEW grp=1 ne=1,8,1,1 ty=f32 s0op=RESHAPE s0ty=f32 n=2560 us=19063.8 max_us=162.5 bytes=327680 name=node_929 (reshaped) (view)
+NODEPROF op=CONCAT grp=5 ne=4,1024,1,1 ty=f32 s0op=VIEW s0ty=f32 n=480 us=2645.7 max_us=9.6 bytes=7864320 name=node_935
+NODEPROF op=RESHAPE grp=1 ne=1024,1,1,1 ty=f32 s0op=SSM_CONV s0ty=f32 n=640 us=1413.5 max_us=43.6 bytes=2621440 name=node_939 (reshaped)
+NODEPROF op=VIEW grp=1 ne=1,1024,1,1 ty=f32 s0op=CONCAT s0ty=f32 n=2560 us=16609.2 max_us=177.9 bytes=41943040 name=node_935 (view)
+NODEPROF op=TRANSPOSE grp=1 ne=1024,1,1,1 ty=f32 s0op=VIEW s0ty=f32 n=2560 us=19031.7 max_us=156.1 bytes=41912320 name=node_935 (view) (transposed)
+NODEPROF op=CONT grp=1 ne=1024,1,1,1 ty=f32 s0op=TRANSPOSE s0ty=f32 n=2560 us=15419.5 max_us=27.8 bytes=41912320 name=node_935 (view) (transposed) (cont)
+NODEPROF op=RESHAPE grp=1 ne=128,8,1,1 ty=f32 s0op=CONT s0ty=f32 n=2560 us=6331.3 max_us=171.4 bytes=10485760 name=node_935 (view) (transposed) (cont) (reshaped)
+NODEPROF op=MUL grp=1 ne=128,8,1,1 ty=f32 s0op=RESHAPE s0ty=f32 n=2560 us=12843.7 max_us=35.6 bytes=10782720 name=node_947
+NODEPROF op=RESHAPE grp=1 ne=1024,1,1,1 ty=f32 s0op=MUL s0ty=f32 n=2560 us=7245.2 max_us=114.5 bytes=10485760 name= (reshaped)
+NODEPROF op=ADD grp=1 ne=1024,1,1,1 ty=f32 s0op=RESHAPE s0ty=f32 n=640 us=1655.9 max_us=4.6 bytes=5242880 name=node_949
+NODEPROF op=ADD grp=1 ne=1024,1,1,1 ty=f32 s0op=ADD s0ty=f32 n=1920 us=4949.9 max_us=18.3 bytes=15728640 name=node_957
+NODEPROF op=ADD grp=7 ne=1024,1,1,1 ty=f32 s0op=MUL_MAT s0ty=f32 n=160 us=973.9 max_us=13.2 bytes=1310720 name=node_974
+NODEPROF op=CPY grp=1 ne=1,1,1,1 ty=f32 s0op=NONE s0ty=i32 n=40 us=286.5 max_us=11.5 bytes=320 name=inp_pos (copy)
+NODEPROF op=SCALE grp=1 ne=1,1,1,1 ty=f32 s0op=CPY s0ty=f32 n=40 us=110.0 max_us=4.6 bytes=160 name=node_1038
+NODEPROF op=SCALE grp=1 ne=1,1,1,1 ty=f32 s0op=SCALE s0ty=f32 n=40 us=109.1 max_us=4.6 bytes=160 name=node_1039
+NODEPROF op=CLAMP grp=1 ne=1,1,1,1 ty=f32 s0op=SCALE s0ty=f32 n=40 us=106.2 max_us=4.5 bytes=160 name=node_1040
+NODEPROF op=MUL grp=3 ne=128,24,1,1 ty=f32 s0op=VIEW s0ty=f32 n=1120 us=4385.8 max_us=41.3 bytes=27525120 name=node_1034
+NODEPROF op=ADD grp=2 ne=1024,1,1,1 ty=f32 s0op=MUL_MAT s0ty=f32 n=480 us=1415.5 max_us=5.2 bytes=3932160 name=node_1025
+NODEPROF op=LOG grp=1 ne=1,1,1,1 ty=f32 s0op=CLAMP s0ty=f32 n=40 us=107.6 max_us=4.6 bytes=160 name=node_1041
+NODEPROF op=SCALE grp=1 ne=1,1,1,1 ty=f32 s0op=LOG s0ty=f32 n=40 us=108.6 max_us=4.8 bytes=160 name=node_1042
+NODEPROF op=RESHAPE grp=1 ne=1,1,1,1 ty=f32 s0op=SCALE s0ty=f32 n=40 us=99.0 max_us=19.6 bytes=160 name= (reshaped)
+NODEPROF op=L2_NORM grp=2 ne=128,8,1,1 ty=f32 s0op=RESHAPE s0ty=f32 n=1120 us=4193.7 max_us=6.6 bytes=4587520 name=node_1049
+NODEPROF op=MUL grp=1 ne=128,24,1,1 ty=f32 s0op=SCALE s0ty=f32 n=320 us=954.2 max_us=5.0 bytes=3933440 name=Qcur-5
+NODEPROF op=RESHAPE grp=1 ne=128,24,1,1 ty=f32 s0op=MUL s0ty=f32 n=320 us=1310.0 max_us=111.3 bytes=3932160 name=Qcur-5 (reshaped)
+NODEPROF op=SET_ROWS grp=1 ne=1024,4096,1,1 ty=q4_0 s0op=VIEW s0ty=f32 n=640 us=4842.0 max_us=13.4 bytes=1512576000 name=cache_k_l5 (view)
+NODEPROF op=VIEW grp=1 ne=128,8,4096,1 ty=q4_0 s0op=NONE s0ty=q4_0 n=640 us=4206.5 max_us=158.9 bytes=1509949440 name=cache_k_l5 (view)
+NODEPROF op=PERMUTE grp=1 ne=128,4096,8,1 ty=q4_0 s0op=VIEW s0ty=q4_0 n=640 us=3678.0 max_us=151.6 bytes=1509949440 name=cache_k_l5 (view) (permuted)
+NODEPROF op=CPY grp=1 ne=4096,1,1,1 ty=f32 s0op=NONE s0ty=f16 n=320 us=2261.3 max_us=11.3 bytes=7864320 name=attn_inp_kq_mask (copy)
+NODEPROF op=MUL grp=1 ne=16,24,1,1 ty=f32 s0op=SCALE s0ty=f32 n=320 us=959.3 max_us=15.7 bytes=492800 name=Rcur-5
+NODEPROF op=CONCAT grp=1 ne=2304,3,1,1 ty=f32 s0op=CONCAT s0ty=f32 n=1440 us=6453.3 max_us=8.1 bytes=39813120 name=node_1294
+NODEPROF op=MUL_MAT grp=1 ne=3,1,1,1 ty=f32 s0op=CONCAT s0ty=f32 n=1320 us=6401.2 max_us=8.7 bytes=48660480 name=node_1295
+NODEPROF op=TRANSPOSE grp=1 ne=3,2304,1,1 ty=f32 s0op=CONCAT s0ty=f32 n=1440 us=4360.5 max_us=164.0 bytes=39813120 name= (transposed)
+NODEPROF op=SOFT_MAX grp=1 ne=3,1,1,1 ty=f32 s0op=MUL_MAT s0ty=f32 n=1320 us=6858.4 max_us=9.1 bytes=15840 name=node_1296
+NODEPROF op=CONT grp=1 ne=3,2304,1,1 ty=f32 s0op=TRANSPOSE s0ty=f32 n=1440 us=9774.8 max_us=18.5 bytes=39813120 name= (transposed) (cont)
+NODEPROF op=MUL_MAT grp=1 ne=3,3,1,1 ty=f32 s0op=CONCAT s0ty=f32 n=120 us=1560.0 max_us=21.0 bytes=6635520 name=node_2100
+NODEPROF op=SOFT_MAX grp=1 ne=3,3,1,1 ty=f32 s0op=MUL_MAT s0ty=f32 n=120 us=627.1 max_us=9.1 bytes=4320 name=node_2101
+NODEPROF op=CONCAT grp=1 ne=2304,3,1,1 ty=f32 s0op=RMS_NORM s0ty=f32 n=120 us=542.7 max_us=7.7 bytes=3317760 name=node_2465
+NODEPROF op=CONCAT grp=1 ne=2304,4,1,1 ty=f32 s0op=CONCAT s0ty=f32 n=1360 us=6197.2 max_us=13.8 bytes=50135040 name=node_2468
+NODEPROF op=MUL_MAT grp=1 ne=4,1,1,1 ty=f32 s0op=CONCAT s0ty=f32 n=1240 us=6070.3 max_us=15.6 bytes=57139200 name=node_2469
+NODEPROF op=TRANSPOSE grp=1 ne=4,2304,1,1 ty=f32 s0op=CONCAT s0ty=f32 n=1360 us=4911.1 max_us=147.7 bytes=50135040 name= (transposed)
+NODEPROF op=SOFT_MAX grp=1 ne=4,1,1,1 ty=f32 s0op=MUL_MAT s0ty=f32 n=1240 us=6407.4 max_us=12.7 bytes=19840 name=node_2470
+NODEPROF op=CONT grp=1 ne=4,2304,1,1 ty=f32 s0op=TRANSPOSE s0ty=f32 n=1360 us=9278.6 max_us=12.4 bytes=50135040 name= (transposed) (cont)
+NODEPROF op=MUL_MAT grp=1 ne=4,3,1,1 ty=f32 s0op=CONCAT s0ty=f32 n=120 us=1572.7 max_us=21.1 bytes=7741440 name=node_3274
+NODEPROF op=SOFT_MAX grp=1 ne=4,3,1,1 ty=f32 s0op=MUL_MAT s0ty=f32 n=120 us=608.9 max_us=8.4 bytes=5760 name=node_3275
+NODEPROF op=RESHAPE grp=1 ne=2304,1,1,1 ty=f32 s0op=RESHAPE s0ty=f32 n=7680 us=50032.2 max_us=158.9 bytes=70778880 name= (view) (cont) (reshaped) (reshaped)
+NODEPROF op=MUL_MAT grp=1 ne=2,4,1,1 ty=f32 s0op=CONCAT s0ty=f32 n=960 us=16170.9 max_us=27.4 bytes=53084160 name=node_3548
+NODEPROF op=SOFT_MAX grp=1 ne=2,4,1,1 ty=f32 s0op=MUL_MAT s0ty=f32 n=960 us=5110.9 max_us=19.9 bytes=30720 name=node_3549
+NODEPROF op=MUL_MAT grp=1 ne=4,2304,1,1 ty=f32 s0op=SOFT_MAX s0ty=f32 n=960 us=3702.5 max_us=6.7 bytes=17725440 name=node_3552
+NODEPROF op=CONCAT grp=1 ne=2304,2,1,1 ty=f32 s0op=RESHAPE s0ty=f32 n=3840 us=17316.9 max_us=46.8 bytes=70778880 name=node_3557
+NODEPROF op=RMS_NORM grp=1 ne=2304,2,1,1 ty=f32 s0op=CONCAT s0ty=f32 n=3840 us=13942.4 max_us=27.5 bytes=70778880 name=node_3558
+NODEPROF op=RESHAPE grp=1 ne=4608,1,1,1 ty=f32 s0op=RMS_NORM s0ty=f32 n=3840 us=13750.7 max_us=148.2 bytes=70778880 name= (reshaped)
+NODEPROF op=MUL_MAT grp=1 ne=64,1,1,1 ty=f32 s0op=NONE s0ty=q8_0 n=3840 us=24585.0 max_us=33.8 bytes=1274019840 name=node_3560
+NODEPROF op=MUL_MAT grp=1 ne=4608,1,1,1 ty=f32 s0op=NONE s0ty=q8_0 n=3840 us=33621.5 max_us=43.4 bytes=1204224000 name=node_3561
+NODEPROF op=VIEW grp=1 ne=2304,1,1,1 ty=f32 s0op=MUL_MAT s0ty=f32 n=3840 us=6149.8 max_us=102.3 bytes=70778880 name= (view)
+NODEPROF op=UNARY grp=9 ne=2304,1,1,1 ty=f32 s0op=VIEW s0ty=f32 n=3840 us=31773.3 max_us=26.8 bytes=35389440 name=node_3563
+NODEPROF op=RESHAPE grp=1 ne=128,24,1,1 ty=f32 s0op=SCALE s0ty=f32 n=800 us=1725.0 max_us=137.3 bytes=9830400 name=Qcur-24 (reshaped)
+NODEPROF op=CONCAT grp=1 ne=2304,4,1,1 ty=f32 s0op=RMS_NORM s0ty=f32 n=40 us=182.6 max_us=7.5 bytes=1474560 name=node_10401
+NODEPROF op=CONCAT grp=1 ne=2304,5,1,1 ty=f32 s0op=CONCAT s0ty=f32 n=480 us=2176.9 max_us=11.9 bytes=22118400 name=node_10404
+NODEPROF op=MUL_MAT grp=1 ne=5,1,1,1 ty=f32 s0op=CONCAT s0ty=f32 n=440 us=2160.5 max_us=8.7 bytes=24330240 name=node_10405
+NODEPROF op=TRANSPOSE grp=1 ne=5,2304,1,1 ty=f32 s0op=CONCAT s0ty=f32 n=480 us=1583.7 max_us=106.7 bytes=22118400 name= (transposed)
+NODEPROF op=SOFT_MAX grp=1 ne=5,1,1,1 ty=f32 s0op=MUL_MAT s0ty=f32 n=440 us=2336.7 max_us=9.0 bytes=8800 name=node_10406
+NODEPROF op=CONT grp=1 ne=5,2304,1,1 ty=f32 s0op=TRANSPOSE s0ty=f32 n=480 us=3417.5 max_us=112.9 bytes=22118400 name= (transposed) (cont)
+NODEPROF op=MUL_MAT grp=1 ne=5,3,1,1 ty=f32 s0op=CONCAT s0ty=f32 n=40 us=521.3 max_us=21.7 bytes=2949120 name=node_11210
+NODEPROF op=SOFT_MAX grp=1 ne=5,3,1,1 ty=f32 s0op=MUL_MAT s0ty=f32 n=40 us=216.9 max_us=9.5 bytes=2400 name=node_11211
+NODEPROF op=GET_ROWS grp=1 ne=2304,1,1,1 ty=f32 s0op=MUL s0ty=f32 n=40 us=153.8 max_us=6.4 bytes=368800 name=result_norm
+NODEPROF op=MUL_MAT grp=1 ne=201024,1,1,1 ty=f32 s0op=NONE s0ty=q6_K n=40 us=32268.1 max_us=1334.3 bytes=15197783040 name=node_11470
+NODEPROF op=SCALE grp=1 ne=201024,1,1,1 ty=f32 s0op=MUL_MAT s0ty=f32 n=40 us=191.1 max_us=7.2 bytes=32163840 name=node_11471
+NODEPROF op=UNARY grp=1 ne=201024,1,1,1 ty=f32 s0op=SCALE s0ty=f32 n=40 us=225.4 max_us=10.0 bytes=32163840 name=node_11472
+NODEPROF op=SCALE grp=1 ne=201024,1,1,1 ty=f32 s0op=UNARY s0ty=f32 n=40 us=173.0 max_us=7.0 bytes=32163840 name=node_11473
+NODEPROF op=VIEW grp=1 ne=200058,1,1,1 ty=f32 s0op=SCALE s0ty=f32 n=40 us=1.1 max_us=0.1 bytes=32163840 name= (view)
+NODEPROF op=CONT grp=1 ne=200058,1,1,1 ty=f32 s0op=VIEW s0ty=f32 n=40 us=521.5 max_us=29.4 bytes=32009280 name=result_output
+NODEPROF_DUMP compute=56 nodes=11473 computes=48 from=8 to=55 groups_per_compute=6918.0 us_per_compute=44046.3
+NODEPROF op=FILL grp=1 ne=0,1,1,1 ty=f32 s0op=VIEW s0ty=f32 n=2304 us=8248.6 max_us=111.7 bytes=0 name=cache_r_l0 (reshaped) (view) (view)
+NODEPROF op=VIEW grp=1 ne=0,1,1,1 ty=i32 s0op=NONE s0ty=i32 n=48 us=180.7 max_us=29.6 bytes=192 name=rs_s_copy (view)
+NODEPROF op=RMS_NORM grp=4 ne=2304,1,1,1 ty=f32 s0op=NONE s0ty=f32 n=48 us=457.7 max_us=22.9 bytes=442368 name=norm
+NODEPROF op=GET_ROWS grp=1 ne=19968,0,1,1 ty=f32 s0op=RESHAPE s0ty=f32 n=2304 us=15909.5 max_us=183.4 bytes=184025088 name=node_5
+NODEPROF op=VIEW grp=1 ne=19968,0,1,1 ty=f32 s0op=GET_ROWS s0ty=f32 n=4608 us=29459.7 max_us=217.5 bytes=0 name= (view)
+NODEPROF op=VIEW grp=1 ne=19968,0,1,1 ty=f32 s0op=RESHAPE s0ty=f32 n=2304 us=14104.1 max_us=174.3 bytes=184025088 name=cache_r_l0 (reshaped) (view)
+NODEPROF op=MUL_MAT grp=1 ne=1024,1,1,1 ty=f32 s0op=NONE s0ty=q8_0 n=4608 us=45804.7 max_us=43.0 bytes=11593580544 name=node_19
+NODEPROF op=RESHAPE grp=1 ne=1024,1,1,1 ty=f32 s0op=MUL_MAT s0ty=f32 n=4608 us=5589.2 max_us=134.5 bytes=18874368 name= (reshaped)
+NODEPROF op=TRANSPOSE grp=1 ne=1,1024,1,1 ty=f32 s0op=RESHAPE s0ty=f32 n=4608 us=23951.4 max_us=170.1 bytes=18874368 name= (reshaped) (transposed)
+NODEPROF op=CPY grp=1 ne=19968,0,1,1 ty=f32 s0op=VIEW s0ty=f32 n=4608 us=25588.4 max_us=223.0 bytes=0 name=cache_r_l0 (reshaped) (view) (copy of  (view))
+NODEPROF op=VIEW grp=1 ne=19968,1,1,1 ty=f32 s0op=RESHAPE s0ty=f32 n=2304 us=10861.1 max_us=202.5 bytes=184025088 name=cache_r_l0 (reshaped) (view)
+NODEPROF op=VIEW grp=1 ne=19968,0,1,1 ty=f32 s0op=NONE s0ty=f32 n=2304 us=16806.3 max_us=178.5 bytes=184025088 name=cache_r_l0 (view)
+NODEPROF op=RESHAPE grp=1 ne=3,6656,1,1 ty=f32 s0op=VIEW s0ty=f32 n=2304 us=18266.0 max_us=239.4 bytes=184025088 name=cache_r_l0 (reshaped) (view) (reshaped)
+NODEPROF op=VIEW grp=1 ne=3,1024,1,1 ty=f32 s0op=RESHAPE s0ty=f32 n=4608 us=26563.3 max_us=243.1 bytes=368050176 name=cache_r_l0 (reshaped) (view) (reshaped) (view)
+NODEPROF op=CONCAT grp=8 ne=4,1024,1,1 ty=f32 s0op=VIEW s0ty=f32 n=2880 us=24281.1 max_us=26.6 bytes=47185920 name=node_22
+NODEPROF op=MUL_MAT grp=1 ne=3480,1,1,1 ty=f32 s0op=NONE s0ty=q8_0 n=2304 us=51499.6 max_us=55.8 bytes=19649101824 name=node_42
+NODEPROF op=VIEW grp=1 ne=128,24,1,1 ty=f32 s0op=MUL_MAT s0ty=f32 n=2304 us=169.0 max_us=24.5 bytes=32071680 name= (view)
+NODEPROF op=RESHAPE grp=1 ne=128,8,1,1 ty=f32 s0op=SCALE s0ty=f32 n=6912 us=33233.9 max_us=209.5 bytes=28311552 name=node_29 (reshaped)
+NODEPROF op=CONCAT grp=14 ne=4,1024,1,1 ty=f32 s0op=VIEW s0ty=f32 n=960 us=12095.2 max_us=27.5 bytes=15728640 name=node_34
+NODEPROF op=MUL_MAT grp=1 ne=128,24,1,1 ty=f32 s0op=NONE s0ty=f32 n=2304 us=7957.8 max_us=33.3 bytes=179306496 name=node_48
+NODEPROF op=RESHAPE grp=1 ne=128,24,1,1 ty=f32 s0op=MUL_MAT s0ty=f32 n=2304 us=8850.3 max_us=197.7 bytes=28311552 name= (reshaped)
+NODEPROF op=MUL_MAT grp=1 ne=128,8,1,1 ty=f32 s0op=NONE s0ty=f32 n=2304 us=7965.8 max_us=10.5 bytes=160432128 name=node_54
+NODEPROF op=RESHAPE grp=1 ne=128,8,1,1 ty=f32 s0op=MUL_MAT s0ty=f32 n=4608 us=18727.3 max_us=160.4 bytes=18874368 name= (reshaped)
+NODEPROF op=RMS_NORM grp=1 ne=128,8,1,1 ty=f32 s0op=RESHAPE s0ty=f32 n=2304 us=8378.6 max_us=28.1 bytes=9437184 name=Vcur-0
+NODEPROF op=RESHAPE grp=1 ne=64,16,1,1 ty=f32 s0op=RMS_NORM s0ty=f32 n=2304 us=9857.5 max_us=155.8 bytes=9437184 name=Vcur-0 (reshaped)
+NODEPROF op=VIEW grp=1 ne=1024,1,1,1 ty=f32 s0op=RESHAPE s0ty=f32 n=4608 us=33069.7 max_us=197.2 bytes=18874368 name= (reshaped) (view)
+NODEPROF op=VIEW grp=1 ne=128,24,1,1 ty=f32 s0op=RESHAPE s0ty=f32 n=2304 us=20745.3 max_us=195.7 bytes=28311552 name= (reshaped) (view)
+NODEPROF op=PERMUTE grp=1 ne=128,1,24,1 ty=f32 s0op=VIEW s0ty=f32 n=2304 us=26181.5 max_us=176.4 bytes=28311552 name= (reshaped) (view) (permuted)
+NODEPROF op=MUL_MAT grp=1 ne=64,16,1,1 ty=f32 s0op=NONE s0ty=f32 n=2304 us=7099.0 max_us=8.6 bytes=47185920 name=node_59
+NODEPROF op=SET_ROWS grp=1 ne=1024,2048,1,1 ty=q4_0 s0op=VIEW s0ty=f32 n=3840 us=31113.1 max_us=16.1 bytes=4545607680 name=cache_k_l0 (view)
+NODEPROF op=VIEW grp=1 ne=128,8,2048,1 ty=q4_0 s0op=NONE s0ty=q4_0 n=3840 us=22697.7 max_us=311.3 bytes=4529848320 name=cache_k_l0 (view)
+NODEPROF op=PERMUTE grp=1 ne=128,2048,8,1 ty=q4_0 s0op=VIEW s0ty=q4_0 n=3840 us=20450.7 max_us=260.5 bytes=4529848320 name=cache_k_l0 (view) (permuted)
+NODEPROF op=PAD grp=1 ne=16,1025,1,1 ty=f32 s0op=NONE s0ty=f32 n=2304 us=11514.4 max_us=37.1 bytes=150994944 name=node_71
+NODEPROF op=VIEW grp=1 ne=16,24,1,1 ty=f32 s0op=MUL_MAT s0ty=f32 n=2304 us=6033.1 max_us=135.9 bytes=32071680 name= (view)
+NODEPROF op=CPY grp=1 ne=2048,1,1,1 ty=f32 s0op=NONE s0ty=f16 n=1920 us=14513.4 max_us=12.8 bytes=23592960 name=attn_inp_kq_mask (copy)
+NODEPROF op=MUL grp=3 ne=16,24,1,1 ty=f32 s0op=VIEW s0ty=f32 n=2304 us=9351.7 max_us=19.0 bytes=7077888 name=node_73
+NODEPROF op=VIEW grp=1 ne=1,24,1,1 ty=f32 s0op=MUL_MAT s0ty=f32 n=2304 us=6634.1 max_us=151.7 bytes=32071680 name= (view)
+NODEPROF op=MUL_MAT grp=1 ne=1025,24,1,1 ty=f32 s0op=PAD s0ty=f32 n=2304 us=14118.4 max_us=18.3 bytes=154681344 name=node_76
+NODEPROF op=SUB grp=9 ne=1025,24,1,1 ty=f32 s0op=MUL_MAT s0ty=f32 n=2304 us=36460.5 max_us=69.4 bytes=226934784 name=node_78
+NODEPROF op=FILL grp=1 ne=24,1,1,1 ty=f32 s0op=NONE s0ty=f32 n=48 us=132.8 max_us=4.3 bytes=4608 name=node_88
+NODEPROF op=VIEW grp=1 ne=3,2304,1,1 ty=f32 s0op=RESHAPE s0ty=f32 n=4608 us=22673.4 max_us=179.8 bytes=368050176 name=cache_r_l0 (reshaped) (view) (reshaped) (view)
+NODEPROF op=MUL_MAT grp=1 ne=3072,1,1,1 ty=f32 s0op=NONE s0ty=q8_0 n=2304 us=46959.6 max_us=46.0 bytes=17347903488 name=node_95
+NODEPROF op=FLASH_ATTN_EXT grp=1 ne=128,24,1,1 ty=f32 s0op=PERMUTE s0ty=f32 n=2304 us=87759.7 max_us=83.3 bytes=6634561536 name=node_89
+NODEPROF op=RESHAPE grp=1 ne=3072,1,1,1 ty=f32 s0op=FLASH_ATTN_EXT s0ty=f32 n=2304 us=78.7 max_us=20.8 bytes=28311552 name=kqv_out-0
+NODEPROF op=RESHAPE grp=1 ne=64,48,1,1 ty=f32 s0op=RESHAPE s0ty=f32 n=2304 us=659.0 max_us=70.0 bytes=28311552 name=kqv_out-0 (reshaped)
+NODEPROF op=MUL_MAT grp=1 ne=64,48,1,1 ty=f32 s0op=NONE s0ty=f32 n=2304 us=6932.7 max_us=6.3 bytes=66060288 name=node_93
+NODEPROF op=RESHAPE grp=1 ne=3072,1,1,1 ty=f32 s0op=MUL_MAT s0ty=f32 n=2304 us=2173.7 max_us=113.1 bytes=28311552 name= (reshaped)
+NODEPROF op=UNARY grp=2 ne=3072,1,1,1 ty=f32 s0op=MUL_MAT s0ty=f32 n=2304 us=7396.8 max_us=12.8 bytes=28311552 name=node_96
+NODEPROF op=MUL_MAT grp=1 ne=2304,1,1,1 ty=f32 s0op=NONE s0ty=q8_0 n=2304 us=46453.9 max_us=33.0 bytes=17354981376 name=node_98
+NODEPROF op=RESHAPE grp=1 ne=2304,1,1,1 ty=f32 s0op=MUL_MAT s0ty=f32 n=4656 us=7668.3 max_us=115.5 bytes=42909696 name= (reshaped)
+NODEPROF op=TRANSPOSE grp=1 ne=1,2304,1,1 ty=f32 s0op=RESHAPE s0ty=f32 n=4608 us=6162.9 max_us=170.4 bytes=42467328 name= (reshaped) (transposed)
+NODEPROF op=RESHAPE grp=1 ne=2304,1,1,1 ty=f32 s0op=MUL s0ty=f32 n=2352 us=5066.2 max_us=131.4 bytes=21676032 name=node_16 (reshaped)
+NODEPROF op=CONCAT grp=8 ne=4,2304,1,1 ty=f32 s0op=VIEW s0ty=f32 n=4608 us=39092.5 max_us=43.7 bytes=169869312 name=node_101
+NODEPROF op=RMS_NORM grp=1 ne=2304,1,1,1 ty=f32 s0op=RESHAPE s0ty=f32 n=4896 us=19156.4 max_us=16.0 bytes=45121536 name=node_110
+NODEPROF op=RESHAPE grp=1 ne=2304,1,1,1 ty=f32 s0op=SCALE s0ty=f32 n=384 us=1032.3 max_us=29.4 bytes=3538944 name=ffn_inp-0 (reshaped)
+NODEPROF op=CONCAT grp=1 ne=2304,2,1,1 ty=f32 s0op=RMS_NORM s0ty=f32 n=1872 us=9158.3 max_us=17.3 bytes=34504704 name=node_113
+NODEPROF op=MUL_MAT grp=1 ne=2,1,1,1 ty=f32 s0op=CONCAT s0ty=f32 n=624 us=3245.8 max_us=8.6 bytes=17252352 name=node_114
+NODEPROF op=TRANSPOSE grp=1 ne=2,2304,1,1 ty=f32 s0op=CONCAT s0ty=f32 n=1824 us=1874.2 max_us=32.6 bytes=33619968 name= (transposed)
+NODEPROF op=SOFT_MAX grp=1 ne=2,1,1,1 ty=f32 s0op=MUL_MAT s0ty=f32 n=624 us=3536.2 max_us=16.0 bytes=4992 name=node_115
+NODEPROF op=CONT grp=1 ne=2,2304,1,1 ty=f32 s0op=TRANSPOSE s0ty=f32 n=1824 us=12861.6 max_us=15.1 bytes=33619968 name= (transposed) (cont)
+NODEPROF op=MUL_MAT grp=1 ne=1,2304,1,1 ty=f32 s0op=SOFT_MAX s0ty=f32 n=4224 us=17833.7 max_us=12.4 bytes=134538240 name=node_118
+NODEPROF op=RMS_NORM grp=2 ne=2304,1,1,1 ty=f32 s0op=RESHAPE s0ty=f32 n=2688 us=14505.3 max_us=18.7 bytes=24772608 name=norm-0
+NODEPROF op=MUL_MAT grp=1 ne=128,1,1,1 ty=f32 s0op=NONE s0ty=f32 n=2304 us=16075.0 max_us=12.6 bytes=2739142656 name=ffn_moe_logits-0
+NODEPROF op=UNARY grp=12 ne=128,1,1,1 ty=f32 s0op=MUL_MAT s0ty=f32 n=2304 us=16120.7 max_us=31.0 bytes=1179648 name=ffn_moe_probs-0
+NODEPROF op=MUL_MAT_ID grp=1 ne=2304,8,1,1 ty=f32 s0op=NONE s0ty=iq2_xxs n=2304 us=137238.6 max_us=100.7 bytes=403630792704 name=ffn_moe_gate_up-0
+NODEPROF op=VIEW grp=1 ne=1152,8,1,1 ty=f32 s0op=MUL_MAT_ID s0ty=f32 n=2304 us=44.0 max_us=0.1 bytes=169869312 name=ffn_moe_gate-0
+NODEPROF op=SCALE grp=10 ne=1152,8,1,1 ty=f32 s0op=VIEW s0ty=f32 n=2304 us=13205.7 max_us=30.8 bytes=159252480 name=node_138
+NODEPROF op=MUL_MAT_ID grp=1 ne=2304,8,1,1 ty=f32 s0op=NONE s0ty=q2_0 n=1632 us=57548.0 max_us=56.0 bytes=156000242688 name=ffn_moe_down-0
+NODEPROF op=MUL grp=16 ne=2304,8,1,1 ty=f32 s0op=MUL_MAT_ID s0ty=f32 n=2304 us=7627.7 max_us=24.5 bytes=169943040 name=ffn_moe_weighted-0
+NODEPROF op=RESHAPE grp=1 ne=2304,1,1,1 ty=f32 s0op=ADD s0ty=f32 n=6768 us=17752.2 max_us=182.9 bytes=62373888 name=ffn_moe_out-0 (reshaped)
+NODEPROF op=RESHAPE grp=1 ne=19968,1,1,1 ty=f32 s0op=NONE s0ty=f32 n=2256 us=2641.5 max_us=104.3 bytes=180191232 name=cache_r_l1 (reshaped)
+NODEPROF op=VIEW grp=1 ne=0,1,1,1 ty=f32 s0op=RESHAPE s0ty=f32 n=2256 us=1955.6 max_us=105.7 bytes=180191232 name=cache_r_l1 (reshaped) (view)
+NODEPROF op=ADD grp=1 ne=2304,1,1,1 ty=f32 s0op=SCALE s0ty=f32 n=384 us=1055.8 max_us=4.6 bytes=7077888 name=l_out-0
+NODEPROF op=VIEW grp=1 ne=1,2304,1,1 ty=f32 s0op=MUL_MAT s0ty=f32 n=9552 us=68762.9 max_us=218.4 bytes=236666880 name= (view)
+NODEPROF op=CONT grp=1 ne=1,2304,1,1 ty=f32 s0op=VIEW s0ty=f32 n=9552 us=61546.7 max_us=40.1 bytes=236602368 name= (view) (cont)
+NODEPROF op=RESHAPE grp=1 ne=2304,1,1,1 ty=f32 s0op=CONT s0ty=f32 n=9552 us=21479.0 max_us=146.3 bytes=88031232 name= (view) (cont) (reshaped)
+NODEPROF op=ADD grp=1 ne=2304,1,1,1 ty=f32 s0op=ADD s0ty=f32 n=3840 us=10636.1 max_us=5.0 bytes=70778880 name=ffn_inp-1
+NODEPROF op=MUL_MAT_ID grp=1 ne=2304,8,1,1 ty=f32 s0op=NONE s0ty=iq4_nl n=672 us=28180.9 max_us=68.5 bytes=128445993984 name=ffn_moe_down-3
+NODEPROF op=MUL_MAT grp=1 ne=2,3,1,1 ty=f32 s0op=CONCAT s0ty=f32 n=48 us=667.8 max_us=21.1 bytes=2211840 name=node_919
+NODEPROF op=SOFT_MAX grp=1 ne=2,3,1,1 ty=f32 s0op=MUL_MAT s0ty=f32 n=48 us=267.9 max_us=8.8 bytes=1152 name=node_920
+NODEPROF op=MUL_MAT grp=1 ne=3,2304,1,1 ty=f32 s0op=SOFT_MAX s0ty=f32 n=384 us=1654.4 max_us=7.7 bytes=12402432 name=node_923
+NODEPROF op=MUL_MAT grp=1 ne=32,1,1,1 ty=f32 s0op=NONE s0ty=q8_0 n=768 us=4239.5 max_us=9.2 bytes=67239936 name=node_929
+NODEPROF op=RESHAPE grp=1 ne=4,8,1,1 ty=f32 s0op=MUL_MAT s0ty=f32 n=768 us=8255.1 max_us=165.0 bytes=98304 name=node_929 (reshaped)
+NODEPROF op=VIEW grp=1 ne=1,8,1,1 ty=f32 s0op=RESHAPE s0ty=f32 n=3072 us=21856.9 max_us=162.5 bytes=393216 name=node_929 (reshaped) (view)
+NODEPROF op=CONCAT grp=5 ne=4,1024,1,1 ty=f32 s0op=VIEW s0ty=f32 n=576 us=3408.2 max_us=9.7 bytes=9437184 name=node_935
+NODEPROF op=RESHAPE grp=1 ne=1024,1,1,1 ty=f32 s0op=SSM_CONV s0ty=f32 n=768 us=1499.5 max_us=43.6 bytes=3145728 name=node_939 (reshaped)
+NODEPROF op=VIEW grp=1 ne=1,1024,1,1 ty=f32 s0op=CONCAT s0ty=f32 n=3072 us=20076.5 max_us=177.9 bytes=50331648 name=node_935 (view)
+NODEPROF op=TRANSPOSE grp=1 ne=1024,1,1,1 ty=f32 s0op=VIEW s0ty=f32 n=3072 us=23385.4 max_us=160.5 bytes=50294784 name=node_935 (view) (transposed)
+NODEPROF op=CONT grp=1 ne=1024,1,1,1 ty=f32 s0op=TRANSPOSE s0ty=f32 n=3072 us=19767.0 max_us=27.8 bytes=50294784 name=node_935 (view) (transposed) (cont)
+NODEPROF op=RESHAPE grp=1 ne=128,8,1,1 ty=f32 s0op=CONT s0ty=f32 n=3072 us=7153.0 max_us=171.4 bytes=12582912 name=node_935 (view) (transposed) (cont) (reshaped)
+NODEPROF op=MUL grp=1 ne=128,8,1,1 ty=f32 s0op=RESHAPE s0ty=f32 n=3072 us=16415.2 max_us=35.6 bytes=12939264 name=node_947
+NODEPROF op=RESHAPE grp=1 ne=1024,1,1,1 ty=f32 s0op=MUL s0ty=f32 n=3072 us=8508.1 max_us=114.5 bytes=12582912 name= (reshaped)
+NODEPROF op=ADD grp=1 ne=1024,1,1,1 ty=f32 s0op=RESHAPE s0ty=f32 n=768 us=2125.5 max_us=4.6 bytes=6291456 name=node_949
+NODEPROF op=ADD grp=1 ne=1024,1,1,1 ty=f32 s0op=ADD s0ty=f32 n=2304 us=6365.2 max_us=25.0 bytes=18874368 name=node_957
+NODEPROF op=ADD grp=7 ne=1024,1,1,1 ty=f32 s0op=MUL_MAT s0ty=f32 n=192 us=1256.1 max_us=13.2 bytes=1572864 name=node_974
+NODEPROF op=CPY grp=1 ne=1,1,1,1 ty=f32 s0op=NONE s0ty=i32 n=48 us=362.3 max_us=11.5 bytes=384 name=inp_pos (copy)
+NODEPROF op=SCALE grp=1 ne=1,1,1,1 ty=f32 s0op=CPY s0ty=f32 n=48 us=138.9 max_us=4.6 bytes=192 name=node_1038
+NODEPROF op=SCALE grp=1 ne=1,1,1,1 ty=f32 s0op=SCALE s0ty=f32 n=48 us=138.7 max_us=4.6 bytes=192 name=node_1039
+NODEPROF op=CLAMP grp=1 ne=1,1,1,1 ty=f32 s0op=SCALE s0ty=f32 n=48 us=135.5 max_us=4.5 bytes=192 name=node_1040
+NODEPROF op=MUL grp=3 ne=128,24,1,1 ty=f32 s0op=VIEW s0ty=f32 n=1344 us=5618.4 max_us=41.3 bytes=33030144 name=node_1034
+NODEPROF op=ADD grp=2 ne=1024,1,1,1 ty=f32 s0op=MUL_MAT s0ty=f32 n=576 us=1815.4 max_us=5.2 bytes=4718592 name=node_1025
+NODEPROF op=LOG grp=1 ne=1,1,1,1 ty=f32 s0op=CLAMP s0ty=f32 n=48 us=136.6 max_us=4.6 bytes=192 name=node_1041
+NODEPROF op=SCALE grp=1 ne=1,1,1,1 ty=f32 s0op=LOG s0ty=f32 n=48 us=138.4 max_us=4.8 bytes=192 name=node_1042
+NODEPROF op=RESHAPE grp=1 ne=1,1,1,1 ty=f32 s0op=SCALE s0ty=f32 n=48 us=99.1 max_us=19.6 bytes=192 name= (reshaped)
+NODEPROF op=L2_NORM grp=2 ne=128,8,1,1 ty=f32 s0op=RESHAPE s0ty=f32 n=1344 us=5384.9 max_us=6.6 bytes=5505024 name=node_1049
+NODEPROF op=MUL grp=1 ne=128,24,1,1 ty=f32 s0op=SCALE s0ty=f32 n=384 us=1218.7 max_us=5.0 bytes=4720128 name=Qcur-5
+NODEPROF op=RESHAPE grp=1 ne=128,24,1,1 ty=f32 s0op=MUL s0ty=f32 n=384 us=1603.3 max_us=150.2 bytes=4718592 name=Qcur-5 (reshaped)
+NODEPROF op=SET_ROWS grp=1 ne=1024,4096,1,1 ty=q4_0 s0op=VIEW s0ty=f32 n=768 us=6195.6 max_us=13.4 bytes=1815091200 name=cache_k_l5 (view)
+NODEPROF op=VIEW grp=1 ne=128,8,4096,1 ty=q4_0 s0op=NONE s0ty=q4_0 n=768 us=4574.2 max_us=158.9 bytes=1811939328 name=cache_k_l5 (view)
+NODEPROF op=PERMUTE grp=1 ne=128,4096,8,1 ty=q4_0 s0op=VIEW s0ty=q4_0 n=768 us=4521.6 max_us=151.6 bytes=1811939328 name=cache_k_l5 (view) (permuted)
+NODEPROF op=CPY grp=1 ne=4096,1,1,1 ty=f32 s0op=NONE s0ty=f16 n=384 us=2874.0 max_us=11.5 bytes=9437184 name=attn_inp_kq_mask (copy)
+NODEPROF op=MUL grp=1 ne=16,24,1,1 ty=f32 s0op=SCALE s0ty=f32 n=384 us=1248.0 max_us=32.6 bytes=591360 name=Rcur-5
+NODEPROF op=CONCAT grp=1 ne=2304,3,1,1 ty=f32 s0op=CONCAT s0ty=f32 n=1728 us=8296.3 max_us=8.1 bytes=47775744 name=node_1294
+NODEPROF op=MUL_MAT grp=1 ne=3,1,1,1 ty=f32 s0op=CONCAT s0ty=f32 n=1584 us=8275.8 max_us=8.7 bytes=58392576 name=node_1295
+NODEPROF op=TRANSPOSE grp=1 ne=3,2304,1,1 ty=f32 s0op=CONCAT s0ty=f32 n=1728 us=4995.5 max_us=164.0 bytes=47775744 name= (transposed)
+NODEPROF op=SOFT_MAX grp=1 ne=3,1,1,1 ty=f32 s0op=MUL_MAT s0ty=f32 n=1584 us=8794.5 max_us=9.1 bytes=19008 name=node_1296
+NODEPROF op=CONT grp=1 ne=3,2304,1,1 ty=f32 s0op=TRANSPOSE s0ty=f32 n=1728 us=12629.4 max_us=18.5 bytes=47775744 name= (transposed) (cont)
+NODEPROF op=MUL_MAT grp=1 ne=3,3,1,1 ty=f32 s0op=CONCAT s0ty=f32 n=144 us=2010.1 max_us=21.0 bytes=7962624 name=node_2100
+NODEPROF op=SOFT_MAX grp=1 ne=3,3,1,1 ty=f32 s0op=MUL_MAT s0ty=f32 n=144 us=809.2 max_us=9.1 bytes=5184 name=node_2101
+NODEPROF op=CONCAT grp=1 ne=2304,3,1,1 ty=f32 s0op=RMS_NORM s0ty=f32 n=144 us=697.4 max_us=7.8 bytes=3981312 name=node_2465
+NODEPROF op=CONCAT grp=1 ne=2304,4,1,1 ty=f32 s0op=CONCAT s0ty=f32 n=1632 us=7931.7 max_us=24.9 bytes=60162048 name=node_2468
+NODEPROF op=MUL_MAT grp=1 ne=4,1,1,1 ty=f32 s0op=CONCAT s0ty=f32 n=1488 us=7790.3 max_us=15.6 bytes=68567040 name=node_2469
+NODEPROF op=TRANSPOSE grp=1 ne=4,2304,1,1 ty=f32 s0op=CONCAT s0ty=f32 n=1632 us=5638.3 max_us=147.7 bytes=60162048 name= (transposed)
+NODEPROF op=SOFT_MAX grp=1 ne=4,1,1,1 ty=f32 s0op=MUL_MAT s0ty=f32 n=1488 us=8161.0 max_us=12.7 bytes=23808 name=node_2470
+NODEPROF op=CONT grp=1 ne=4,2304,1,1 ty=f32 s0op=TRANSPOSE s0ty=f32 n=1632 us=11882.9 max_us=12.4 bytes=60162048 name= (transposed) (cont)
+NODEPROF op=MUL_MAT grp=1 ne=4,3,1,1 ty=f32 s0op=CONCAT s0ty=f32 n=144 us=1998.0 max_us=21.1 bytes=9289728 name=node_3274
+NODEPROF op=SOFT_MAX grp=1 ne=4,3,1,1 ty=f32 s0op=MUL_MAT s0ty=f32 n=144 us=776.7 max_us=8.4 bytes=6912 name=node_3275
+NODEPROF op=RESHAPE grp=1 ne=2304,1,1,1 ty=f32 s0op=RESHAPE s0ty=f32 n=9216 us=60384.5 max_us=160.0 bytes=84934656 name= (view) (cont) (reshaped) (reshaped)
+NODEPROF op=MUL_MAT grp=1 ne=2,4,1,1 ty=f32 s0op=CONCAT s0ty=f32 n=1152 us=20541.4 max_us=27.4 bytes=63700992 name=node_3548
+NODEPROF op=SOFT_MAX grp=1 ne=2,4,1,1 ty=f32 s0op=MUL_MAT s0ty=f32 n=1152 us=6502.6 max_us=19.9 bytes=36864 name=node_3549
+NODEPROF op=MUL_MAT grp=1 ne=4,2304,1,1 ty=f32 s0op=SOFT_MAX s0ty=f32 n=1152 us=4741.4 max_us=6.7 bytes=21270528 name=node_3552
+NODEPROF op=CONCAT grp=1 ne=2304,2,1,1 ty=f32 s0op=RESHAPE s0ty=f32 n=4608 us=22193.1 max_us=46.8 bytes=84934656 name=node_3557
+NODEPROF op=RMS_NORM grp=1 ne=2304,2,1,1 ty=f32 s0op=CONCAT s0ty=f32 n=4608 us=17918.5 max_us=27.5 bytes=84934656 name=node_3558
+NODEPROF op=RESHAPE grp=1 ne=4608,1,1,1 ty=f32 s0op=RMS_NORM s0ty=f32 n=4608 us=16273.9 max_us=148.2 bytes=84934656 name= (reshaped)
+NODEPROF op=MUL_MAT grp=1 ne=64,1,1,1 ty=f32 s0op=NONE s0ty=q8_0 n=4608 us=31447.5 max_us=34.8 bytes=1528823808 name=node_3560
+NODEPROF op=MUL_MAT grp=1 ne=4608,1,1,1 ty=f32 s0op=NONE s0ty=q8_0 n=4608 us=43422.3 max_us=43.4 bytes=1445068800 name=node_3561
+NODEPROF op=VIEW grp=1 ne=2304,1,1,1 ty=f32 s0op=MUL_MAT s0ty=f32 n=4608 us=6427.0 max_us=102.3 bytes=84934656 name= (view)
+NODEPROF op=UNARY grp=9 ne=2304,1,1,1 ty=f32 s0op=VIEW s0ty=f32 n=4608 us=40764.8 max_us=26.8 bytes=42467328 name=node_3563
+NODEPROF op=RESHAPE grp=1 ne=128,24,1,1 ty=f32 s0op=SCALE s0ty=f32 n=960 us=1817.5 max_us=137.3 bytes=11796480 name=Qcur-24 (reshaped)
+NODEPROF op=CONCAT grp=1 ne=2304,4,1,1 ty=f32 s0op=RMS_NORM s0ty=f32 n=48 us=232.8 max_us=7.5 bytes=1769472 name=node_10401
+NODEPROF op=CONCAT grp=1 ne=2304,5,1,1 ty=f32 s0op=CONCAT s0ty=f32 n=576 us=2815.2 max_us=26.0 bytes=26542080 name=node_10404
+NODEPROF op=MUL_MAT grp=1 ne=5,1,1,1 ty=f32 s0op=CONCAT s0ty=f32 n=528 us=2799.2 max_us=8.7 bytes=29196288 name=node_10405
+NODEPROF op=TRANSPOSE grp=1 ne=5,2304,1,1 ty=f32 s0op=CONCAT s0ty=f32 n=576 us=1730.7 max_us=106.7 bytes=26542080 name= (transposed)
+NODEPROF op=SOFT_MAX grp=1 ne=5,1,1,1 ty=f32 s0op=MUL_MAT s0ty=f32 n=528 us=2996.4 max_us=9.0 bytes=10560 name=node_10406
+NODEPROF op=CONT grp=1 ne=5,2304,1,1 ty=f32 s0op=TRANSPOSE s0ty=f32 n=576 us=4385.6 max_us=112.9 bytes=26542080 name= (transposed) (cont)
+NODEPROF op=MUL_MAT grp=1 ne=5,3,1,1 ty=f32 s0op=CONCAT s0ty=f32 n=48 us=667.7 max_us=21.7 bytes=3538944 name=node_11210
+NODEPROF op=SOFT_MAX grp=1 ne=5,3,1,1 ty=f32 s0op=MUL_MAT s0ty=f32 n=48 us=277.5 max_us=9.5 bytes=2880 name=node_11211
+NODEPROF op=GET_ROWS grp=1 ne=2304,1,1,1 ty=f32 s0op=MUL s0ty=f32 n=48 us=196.5 max_us=6.4 bytes=442560 name=result_norm
+NODEPROF op=MUL_MAT grp=1 ne=201024,1,1,1 ty=f32 s0op=NONE s0ty=q6_K n=48 us=41397.8 max_us=1334.3 bytes=18237339648 name=node_11470
+NODEPROF op=SCALE grp=1 ne=201024,1,1,1 ty=f32 s0op=MUL_MAT s0ty=f32 n=48 us=244.0 max_us=8.9 bytes=38596608 name=node_11471
+NODEPROF op=UNARY grp=1 ne=201024,1,1,1 ty=f32 s0op=SCALE s0ty=f32 n=48 us=296.3 max_us=15.5 bytes=38596608 name=node_11472
+NODEPROF op=SCALE grp=1 ne=201024,1,1,1 ty=f32 s0op=UNARY s0ty=f32 n=48 us=214.8 max_us=7.0 bytes=38596608 name=node_11473
+NODEPROF op=VIEW grp=1 ne=200058,1,1,1 ty=f32 s0op=SCALE s0ty=f32 n=48 us=1.3 max_us=0.1 bytes=38596608 name= (view)
+NODEPROF op=CONT grp=1 ne=200058,1,1,1 ty=f32 s0op=VIEW s0ty=f32 n=48 us=668.1 max_us=29.4 bytes=38411136 name=result_output
+NODEPROF_DUMP compute=64 nodes=11473 computes=56 from=8 to=63 groups_per_compute=6918.0 us_per_compute=44643.9
+NODEPROF op=FILL grp=1 ne=0,1,1,1 ty=f32 s0op=VIEW s0ty=f32 n=2688 us=9015.3 max_us=111.7 bytes=0 name=cache_r_l0 (reshaped) (view) (view)
+NODEPROF op=VIEW grp=1 ne=0,1,1,1 ty=i32 s0op=NONE s0ty=i32 n=56 us=259.7 max_us=29.6 bytes=224 name=rs_s_copy (view)
+NODEPROF op=RMS_NORM grp=4 ne=2304,1,1,1 ty=f32 s0op=NONE s0ty=f32 n=56 us=553.7 max_us=22.9 bytes=516096 name=norm
+NODEPROF op=GET_ROWS grp=1 ne=19968,0,1,1 ty=f32 s0op=RESHAPE s0ty=f32 n=2688 us=16183.3 max_us=183.4 bytes=214695936 name=node_5
+NODEPROF op=VIEW grp=1 ne=19968,0,1,1 ty=f32 s0op=GET_ROWS s0ty=f32 n=5376 us=30546.1 max_us=217.5 bytes=0 name= (view)
+NODEPROF op=VIEW grp=1 ne=19968,0,1,1 ty=f32 s0op=RESHAPE s0ty=f32 n=2688 us=14152.0 max_us=174.3 bytes=214695936 name=cache_r_l0 (reshaped) (view)
+NODEPROF op=MUL_MAT grp=1 ne=1024,1,1,1 ty=f32 s0op=NONE s0ty=q8_0 n=5376 us=54682.6 max_us=43.0 bytes=13525843968 name=node_19
+NODEPROF op=RESHAPE grp=1 ne=1024,1,1,1 ty=f32 s0op=MUL_MAT s0ty=f32 n=5376 us=5966.2 max_us=134.5 bytes=22020096 name= (reshaped)
+NODEPROF op=TRANSPOSE grp=1 ne=1,1024,1,1 ty=f32 s0op=RESHAPE s0ty=f32 n=5376 us=28368.2 max_us=170.1 bytes=22020096 name= (reshaped) (transposed)
+NODEPROF op=CPY grp=1 ne=19968,0,1,1 ty=f32 s0op=VIEW s0ty=f32 n=5376 us=27972.5 max_us=223.0 bytes=0 name=cache_r_l0 (reshaped) (view) (copy of  (view))
+NODEPROF op=VIEW grp=1 ne=19968,1,1,1 ty=f32 s0op=RESHAPE s0ty=f32 n=2688 us=11523.5 max_us=202.5 bytes=214695936 name=cache_r_l0 (reshaped) (view)
+NODEPROF op=VIEW grp=1 ne=19968,0,1,1 ty=f32 s0op=NONE s0ty=f32 n=2688 us=18357.5 max_us=178.5 bytes=214695936 name=cache_r_l0 (view)
+NODEPROF op=RESHAPE grp=1 ne=3,6656,1,1 ty=f32 s0op=VIEW s0ty=f32 n=2688 us=20684.8 max_us=239.4 bytes=214695936 name=cache_r_l0 (reshaped) (view) (reshaped)
+NODEPROF op=VIEW grp=1 ne=3,1024,1,1 ty=f32 s0op=RESHAPE s0ty=f32 n=5376 us=29953.0 max_us=243.1 bytes=429391872 name=cache_r_l0 (reshaped) (view) (reshaped) (view)
+NODEPROF op=CONCAT grp=8 ne=4,1024,1,1 ty=f32 s0op=VIEW s0ty=f32 n=3360 us=29513.5 max_us=26.6 bytes=55050240 name=node_22
+NODEPROF op=MUL_MAT grp=1 ne=3480,1,1,1 ty=f32 s0op=NONE s0ty=q8_0 n=2688 us=60912.0 max_us=55.8 bytes=22923952128 name=node_42
+NODEPROF op=VIEW grp=1 ne=128,24,1,1 ty=f32 s0op=MUL_MAT s0ty=f32 n=2688 us=176.0 max_us=24.5 bytes=37416960 name= (view)
+NODEPROF op=RESHAPE grp=1 ne=128,8,1,1 ty=f32 s0op=SCALE s0ty=f32 n=8064 us=38019.8 max_us=209.5 bytes=33030144 name=node_29 (reshaped)
+NODEPROF op=CONCAT grp=14 ne=4,1024,1,1 ty=f32 s0op=VIEW s0ty=f32 n=1120 us=14670.9 max_us=27.5 bytes=18350080 name=node_34
+NODEPROF op=MUL_MAT grp=1 ne=128,24,1,1 ty=f32 s0op=NONE s0ty=f32 n=2688 us=9648.5 max_us=33.3 bytes=209190912 name=node_48
+NODEPROF op=RESHAPE grp=1 ne=128,24,1,1 ty=f32 s0op=MUL_MAT s0ty=f32 n=2688 us=10512.5 max_us=197.7 bytes=33030144 name= (reshaped)
+NODEPROF op=MUL_MAT grp=1 ne=128,8,1,1 ty=f32 s0op=NONE s0ty=f32 n=2688 us=9671.0 max_us=10.5 bytes=187170816 name=node_54
+NODEPROF op=RESHAPE grp=1 ne=128,8,1,1 ty=f32 s0op=MUL_MAT s0ty=f32 n=5376 us=21568.1 max_us=160.4 bytes=22020096 name= (reshaped)
+NODEPROF op=RMS_NORM grp=1 ne=128,8,1,1 ty=f32 s0op=RESHAPE s0ty=f32 n=2688 us=10173.0 max_us=28.1 bytes=11010048 name=Vcur-0
+NODEPROF op=RESHAPE grp=1 ne=64,16,1,1 ty=f32 s0op=RMS_NORM s0ty=f32 n=2688 us=11344.3 max_us=155.8 bytes=11010048 name=Vcur-0 (reshaped)
+NODEPROF op=VIEW grp=1 ne=1024,1,1,1 ty=f32 s0op=RESHAPE s0ty=f32 n=5376 us=38770.8 max_us=197.2 bytes=22020096 name= (reshaped) (view)
+NODEPROF op=VIEW grp=1 ne=128,24,1,1 ty=f32 s0op=RESHAPE s0ty=f32 n=2688 us=24413.6 max_us=195.7 bytes=33030144 name= (reshaped) (view)
+NODEPROF op=PERMUTE grp=1 ne=128,1,24,1 ty=f32 s0op=VIEW s0ty=f32 n=2688 us=29960.0 max_us=176.4 bytes=33030144 name= (reshaped) (view) (permuted)
+NODEPROF op=MUL_MAT grp=1 ne=64,16,1,1 ty=f32 s0op=NONE s0ty=f32 n=2688 us=8620.2 max_us=8.6 bytes=55050240 name=node_59
+NODEPROF op=SET_ROWS grp=1 ne=1024,2048,1,1 ty=q4_0 s0op=VIEW s0ty=f32 n=4480 us=37728.0 max_us=16.1 bytes=5303208960 name=cache_k_l0 (view)
+NODEPROF op=VIEW grp=1 ne=128,8,2048,1 ty=q4_0 s0op=NONE s0ty=q4_0 n=4480 us=25357.5 max_us=311.3 bytes=5284823040 name=cache_k_l0 (view)
+NODEPROF op=PERMUTE grp=1 ne=128,2048,8,1 ty=q4_0 s0op=VIEW s0ty=q4_0 n=4480 us=24000.4 max_us=260.5 bytes=5284823040 name=cache_k_l0 (view) (permuted)
+NODEPROF op=PAD grp=1 ne=16,1025,1,1 ty=f32 s0op=NONE s0ty=f32 n=2688 us=13925.4 max_us=37.1 bytes=176160768 name=node_71
+NODEPROF op=VIEW grp=1 ne=16,24,1,1 ty=f32 s0op=MUL_MAT s0ty=f32 n=2688 us=7009.5 max_us=135.9 bytes=37416960 name= (view)
+NODEPROF op=CPY grp=1 ne=2048,1,1,1 ty=f32 s0op=NONE s0ty=f16 n=2240 us=17531.3 max_us=12.8 bytes=27525120 name=attn_inp_kq_mask (copy)
+NODEPROF op=MUL grp=3 ne=16,24,1,1 ty=f32 s0op=VIEW s0ty=f32 n=2688 us=11333.7 max_us=19.0 bytes=8257536 name=node_73
+NODEPROF op=VIEW grp=1 ne=1,24,1,1 ty=f32 s0op=MUL_MAT s0ty=f32 n=2688 us=7259.9 max_us=151.7 bytes=37416960 name= (view)
+NODEPROF op=MUL_MAT grp=1 ne=1025,24,1,1 ty=f32 s0op=PAD s0ty=f32 n=2688 us=17224.1 max_us=33.3 bytes=180461568 name=node_76
+NODEPROF op=SUB grp=9 ne=1025,24,1,1 ty=f32 s0op=MUL_MAT s0ty=f32 n=2688 us=44293.2 max_us=69.4 bytes=264757248 name=node_78
+NODEPROF op=FILL grp=1 ne=24,1,1,1 ty=f32 s0op=NONE s0ty=f32 n=56 us=160.8 max_us=4.3 bytes=5376 name=node_88
+NODEPROF op=VIEW grp=1 ne=3,2304,1,1 ty=f32 s0op=RESHAPE s0ty=f32 n=5376 us=25383.0 max_us=179.8 bytes=429391872 name=cache_r_l0 (reshaped) (view) (reshaped) (view)
+NODEPROF op=MUL_MAT grp=1 ne=3072,1,1,1 ty=f32 s0op=NONE s0ty=q8_0 n=2688 us=55517.2 max_us=46.0 bytes=20239220736 name=node_95
+NODEPROF op=FLASH_ATTN_EXT grp=1 ne=128,24,1,1 ty=f32 s0op=PERMUTE s0ty=f32 n=2688 us=106638.3 max_us=83.3 bytes=7740321792 name=node_89
+NODEPROF op=RESHAPE grp=1 ne=3072,1,1,1 ty=f32 s0op=FLASH_ATTN_EXT s0ty=f32 n=2688 us=85.6 max_us=20.8 bytes=33030144 name=kqv_out-0
+NODEPROF op=RESHAPE grp=1 ne=64,48,1,1 ty=f32 s0op=RESHAPE s0ty=f32 n=2688 us=705.7 max_us=70.0 bytes=33030144 name=kqv_out-0 (reshaped)
+NODEPROF op=MUL_MAT grp=1 ne=64,48,1,1 ty=f32 s0op=NONE s0ty=f32 n=2688 us=8425.9 max_us=20.4 bytes=77070336 name=node_93
+NODEPROF op=RESHAPE grp=1 ne=3072,1,1,1 ty=f32 s0op=MUL_MAT s0ty=f32 n=2688 us=2206.3 max_us=113.1 bytes=33030144 name= (reshaped)
+NODEPROF op=UNARY grp=2 ne=3072,1,1,1 ty=f32 s0op=MUL_MAT s0ty=f32 n=2688 us=8964.7 max_us=12.8 bytes=33030144 name=node_96
+NODEPROF op=MUL_MAT grp=1 ne=2304,1,1,1 ty=f32 s0op=NONE s0ty=q8_0 n=2688 us=54955.9 max_us=33.0 bytes=20247478272 name=node_98
+NODEPROF op=RESHAPE grp=1 ne=2304,1,1,1 ty=f32 s0op=MUL_MAT s0ty=f32 n=5432 us=8787.7 max_us=115.5 bytes=50061312 name= (reshaped)
+NODEPROF op=TRANSPOSE grp=1 ne=1,2304,1,1 ty=f32 s0op=RESHAPE s0ty=f32 n=5376 us=6293.5 max_us=170.4 bytes=49545216 name= (reshaped) (transposed)
+NODEPROF op=RESHAPE grp=1 ne=2304,1,1,1 ty=f32 s0op=MUL s0ty=f32 n=2744 us=5944.7 max_us=131.4 bytes=25288704 name=node_16 (reshaped)
+NODEPROF op=CONCAT grp=8 ne=4,2304,1,1 ty=f32 s0op=VIEW s0ty=f32 n=5376 us=47465.4 max_us=43.7 bytes=198180864 name=node_101
+NODEPROF op=RMS_NORM grp=1 ne=2304,1,1,1 ty=f32 s0op=RESHAPE s0ty=f32 n=5712 us=23277.2 max_us=16.0 bytes=52641792 name=node_110
+NODEPROF op=RESHAPE grp=1 ne=2304,1,1,1 ty=f32 s0op=SCALE s0ty=f32 n=448 us=1129.2 max_us=29.4 bytes=4128768 name=ffn_inp-0 (reshaped)
+NODEPROF op=CONCAT grp=1 ne=2304,2,1,1 ty=f32 s0op=RMS_NORM s0ty=f32 n=2184 us=11146.0 max_us=33.8 bytes=40255488 name=node_113
+NODEPROF op=MUL_MAT grp=1 ne=2,1,1,1 ty=f32 s0op=CONCAT s0ty=f32 n=728 us=3961.0 max_us=8.6 bytes=20127744 name=node_114
+NODEPROF op=TRANSPOSE grp=1 ne=2,2304,1,1 ty=f32 s0op=CONCAT s0ty=f32 n=2128 us=2220.4 max_us=32.6 bytes=39223296 name= (transposed)
+NODEPROF op=SOFT_MAX grp=1 ne=2,1,1,1 ty=f32 s0op=MUL_MAT s0ty=f32 n=728 us=4290.0 max_us=16.0 bytes=5824 name=node_115
+NODEPROF op=CONT grp=1 ne=2,2304,1,1 ty=f32 s0op=TRANSPOSE s0ty=f32 n=2128 us=15630.7 max_us=26.5 bytes=39223296 name= (transposed) (cont)
+NODEPROF op=MUL_MAT grp=1 ne=1,2304,1,1 ty=f32 s0op=SOFT_MAX s0ty=f32 n=4928 us=21668.6 max_us=30.0 bytes=156961280 name=node_118
+NODEPROF op=RMS_NORM grp=2 ne=2304,1,1,1 ty=f32 s0op=RESHAPE s0ty=f32 n=3136 us=17614.0 max_us=18.7 bytes=28901376 name=norm-0
+NODEPROF op=MUL_MAT grp=1 ne=128,1,1,1 ty=f32 s0op=NONE s0ty=f32 n=2688 us=19331.2 max_us=12.6 bytes=3195666432 name=ffn_moe_logits-0
+NODEPROF op=UNARY grp=12 ne=128,1,1,1 ty=f32 s0op=MUL_MAT s0ty=f32 n=2688 us=19517.6 max_us=31.0 bytes=1376256 name=ffn_moe_probs-0
+NODEPROF op=MUL_MAT_ID grp=1 ne=2304,8,1,1 ty=f32 s0op=NONE s0ty=iq2_xxs n=2688 us=167090.1 max_us=100.7 bytes=470902591488 name=ffn_moe_gate_up-0
+NODEPROF op=VIEW grp=1 ne=1152,8,1,1 ty=f32 s0op=MUL_MAT_ID s0ty=f32 n=2688 us=52.0 max_us=0.1 bytes=198180864 name=ffn_moe_gate-0
+NODEPROF op=SCALE grp=10 ne=1152,8,1,1 ty=f32 s0op=VIEW s0ty=f32 n=2688 us=15978.6 max_us=36.2 bytes=185794560 name=node_138
+NODEPROF op=MUL_MAT_ID grp=1 ne=2304,8,1,1 ty=f32 s0op=NONE s0ty=q2_0 n=1904 us=69621.9 max_us=56.0 bytes=182000283136 name=ffn_moe_down-0
+NODEPROF op=MUL grp=16 ne=2304,8,1,1 ty=f32 s0op=MUL_MAT_ID s0ty=f32 n=2688 us=9250.3 max_us=24.5 bytes=198266880 name=ffn_moe_weighted-0
+NODEPROF op=RESHAPE grp=1 ne=2304,1,1,1 ty=f32 s0op=ADD s0ty=f32 n=7896 us=18240.2 max_us=182.9 bytes=72769536 name=ffn_moe_out-0 (reshaped)
+NODEPROF op=RESHAPE grp=1 ne=19968,1,1,1 ty=f32 s0op=NONE s0ty=f32 n=2632 us=3020.9 max_us=104.3 bytes=210223104 name=cache_r_l1 (reshaped)
+NODEPROF op=VIEW grp=1 ne=0,1,1,1 ty=f32 s0op=RESHAPE s0ty=f32 n=2632 us=2235.4 max_us=105.7 bytes=210223104 name=cache_r_l1 (reshaped) (view)
+NODEPROF op=ADD grp=1 ne=2304,1,1,1 ty=f32 s0op=SCALE s0ty=f32 n=448 us=1282.5 max_us=4.6 bytes=8257536 name=l_out-0
+NODEPROF op=VIEW grp=1 ne=1,2304,1,1 ty=f32 s0op=MUL_MAT s0ty=f32 n=11144 us=79929.2 max_us=218.4 bytes=276111360 name= (view)
+NODEPROF op=CONT grp=1 ne=1,2304,1,1 ty=f32 s0op=VIEW s0ty=f32 n=11144 us=74807.3 max_us=44.0 bytes=276036096 name= (view) (cont)
+NODEPROF op=RESHAPE grp=1 ne=2304,1,1,1 ty=f32 s0op=CONT s0ty=f32 n=11144 us=23829.4 max_us=146.3 bytes=102703104 name= (view) (cont) (reshaped)
+NODEPROF op=ADD grp=1 ne=2304,1,1,1 ty=f32 s0op=ADD s0ty=f32 n=4480 us=12923.7 max_us=26.2 bytes=82575360 name=ffn_inp-1
+NODEPROF op=MUL_MAT_ID grp=1 ne=2304,8,1,1 ty=f32 s0op=NONE s0ty=iq4_nl n=784 us=34307.6 max_us=76.6 bytes=149853659648 name=ffn_moe_down-3
+NODEPROF op=MUL_MAT grp=1 ne=2,3,1,1 ty=f32 s0op=CONCAT s0ty=f32 n=56 us=806.0 max_us=21.1 bytes=2580480 name=node_919
+NODEPROF op=SOFT_MAX grp=1 ne=2,3,1,1 ty=f32 s0op=MUL_MAT s0ty=f32 n=56 us=324.5 max_us=8.8 bytes=1344 name=node_920
+NODEPROF op=MUL_MAT grp=1 ne=3,2304,1,1 ty=f32 s0op=SOFT_MAX s0ty=f32 n=448 us=2005.5 max_us=7.7 bytes=14469504 name=node_923
+NODEPROF op=MUL_MAT grp=1 ne=32,1,1,1 ty=f32 s0op=NONE s0ty=q8_0 n=896 us=5154.3 max_us=9.2 bytes=78446592 name=node_929
+NODEPROF op=RESHAPE grp=1 ne=4,8,1,1 ty=f32 s0op=MUL_MAT s0ty=f32 n=896 us=9545.7 max_us=165.0 bytes=114688 name=node_929 (reshaped)
+NODEPROF op=VIEW grp=1 ne=1,8,1,1 ty=f32 s0op=RESHAPE s0ty=f32 n=3584 us=25347.0 max_us=162.5 bytes=458752 name=node_929 (reshaped) (view)
+NODEPROF op=CONCAT grp=5 ne=4,1024,1,1 ty=f32 s0op=VIEW s0ty=f32 n=672 us=4144.2 max_us=9.7 bytes=11010048 name=node_935
+NODEPROF op=RESHAPE grp=1 ne=1024,1,1,1 ty=f32 s0op=SSM_CONV s0ty=f32 n=896 us=1665.4 max_us=43.6 bytes=3670016 name=node_939 (reshaped)
+NODEPROF op=VIEW grp=1 ne=1,1024,1,1 ty=f32 s0op=CONCAT s0ty=f32 n=3584 us=23752.8 max_us=177.9 bytes=58720256 name=node_935 (view)
+NODEPROF op=TRANSPOSE grp=1 ne=1024,1,1,1 ty=f32 s0op=VIEW s0ty=f32 n=3584 us=27218.8 max_us=160.5 bytes=58677248 name=node_935 (view) (transposed)
+NODEPROF op=CONT grp=1 ne=1024,1,1,1 ty=f32 s0op=TRANSPOSE s0ty=f32 n=3584 us=23986.0 max_us=27.8 bytes=58677248 name=node_935 (view) (transposed) (cont)
+NODEPROF op=RESHAPE grp=1 ne=128,8,1,1 ty=f32 s0op=CONT s0ty=f32 n=3584 us=8248.1 max_us=171.4 bytes=14680064 name=node_935 (view) (transposed) (cont) (reshaped)
+NODEPROF op=MUL grp=1 ne=128,8,1,1 ty=f32 s0op=RESHAPE s0ty=f32 n=3584 us=19873.3 max_us=35.6 bytes=15095808 name=node_947
+NODEPROF op=RESHAPE grp=1 ne=1024,1,1,1 ty=f32 s0op=MUL s0ty=f32 n=3584 us=9890.8 max_us=114.5 bytes=14680064 name= (reshaped)
+NODEPROF op=ADD grp=1 ne=1024,1,1,1 ty=f32 s0op=RESHAPE s0ty=f32 n=896 us=2577.9 max_us=4.6 bytes=7340032 name=node_949
+NODEPROF op=ADD grp=1 ne=1024,1,1,1 ty=f32 s0op=ADD s0ty=f32 n=2688 us=7712.6 max_us=25.0 bytes=22020096 name=node_957
+NODEPROF op=ADD grp=7 ne=1024,1,1,1 ty=f32 s0op=MUL_MAT s0ty=f32 n=224 us=1529.1 max_us=13.2 bytes=1835008 name=node_974
+NODEPROF op=CPY grp=1 ne=1,1,1,1 ty=f32 s0op=NONE s0ty=i32 n=56 us=436.7 max_us=11.5 bytes=448 name=inp_pos (copy)
+NODEPROF op=SCALE grp=1 ne=1,1,1,1 ty=f32 s0op=CPY s0ty=f32 n=56 us=168.0 max_us=4.6 bytes=224 name=node_1038
+NODEPROF op=SCALE grp=1 ne=1,1,1,1 ty=f32 s0op=SCALE s0ty=f32 n=56 us=186.9 max_us=22.7 bytes=224 name=node_1039
+NODEPROF op=CLAMP grp=1 ne=1,1,1,1 ty=f32 s0op=SCALE s0ty=f32 n=56 us=164.3 max_us=4.5 bytes=224 name=node_1040
+NODEPROF op=MUL grp=3 ne=128,24,1,1 ty=f32 s0op=VIEW s0ty=f32 n=1568 us=6805.2 max_us=41.3 bytes=38535168 name=node_1034
+NODEPROF op=ADD grp=2 ne=1024,1,1,1 ty=f32 s0op=MUL_MAT s0ty=f32 n=672 us=2202.2 max_us=5.2 bytes=5505024 name=node_1025
+NODEPROF op=LOG grp=1 ne=1,1,1,1 ty=f32 s0op=CLAMP s0ty=f32 n=56 us=165.5 max_us=4.6 bytes=224 name=node_1041
+NODEPROF op=SCALE grp=1 ne=1,1,1,1 ty=f32 s0op=LOG s0ty=f32 n=56 us=167.4 max_us=4.8 bytes=224 name=node_1042
+NODEPROF op=RESHAPE grp=1 ne=1,1,1,1 ty=f32 s0op=SCALE s0ty=f32 n=56 us=130.0 max_us=20.4 bytes=224 name= (reshaped)
+NODEPROF op=L2_NORM grp=2 ne=128,8,1,1 ty=f32 s0op=RESHAPE s0ty=f32 n=1568 us=6549.3 max_us=6.6 bytes=6422528 name=node_1049
+NODEPROF op=MUL grp=1 ne=128,24,1,1 ty=f32 s0op=SCALE s0ty=f32 n=448 us=1475.0 max_us=5.0 bytes=5506816 name=Qcur-5
+NODEPROF op=RESHAPE grp=1 ne=128,24,1,1 ty=f32 s0op=MUL s0ty=f32 n=448 us=1836.5 max_us=150.2 bytes=5505024 name=Qcur-5 (reshaped)
+NODEPROF op=SET_ROWS grp=1 ne=1024,4096,1,1 ty=q4_0 s0op=VIEW s0ty=f32 n=896 us=7501.1 max_us=13.4 bytes=2117606400 name=cache_k_l5 (view)
+NODEPROF op=VIEW grp=1 ne=128,8,4096,1 ty=q4_0 s0op=NONE s0ty=q4_0 n=896 us=5230.2 max_us=158.9 bytes=2113929216 name=cache_k_l5 (view)
+NODEPROF op=PERMUTE grp=1 ne=128,4096,8,1 ty=q4_0 s0op=VIEW s0ty=q4_0 n=896 us=5218.2 max_us=151.6 bytes=2113929216 name=cache_k_l5 (view) (permuted)
+NODEPROF op=CPY grp=1 ne=4096,1,1,1 ty=f32 s0op=NONE s0ty=f16 n=448 us=3465.0 max_us=11.5 bytes=11010048 name=attn_inp_kq_mask (copy)
+NODEPROF op=MUL grp=1 ne=16,24,1,1 ty=f32 s0op=SCALE s0ty=f32 n=448 us=1503.3 max_us=32.6 bytes=689920 name=Rcur-5
+NODEPROF op=CONCAT grp=1 ne=2304,3,1,1 ty=f32 s0op=CONCAT s0ty=f32 n=2016 us=10073.5 max_us=8.1 bytes=55738368 name=node_1294
+NODEPROF op=MUL_MAT grp=1 ne=3,1,1,1 ty=f32 s0op=CONCAT s0ty=f32 n=1848 us=10084.6 max_us=19.5 bytes=68124672 name=node_1295
+NODEPROF op=TRANSPOSE grp=1 ne=3,2304,1,1 ty=f32 s0op=CONCAT s0ty=f32 n=2016 us=5704.8 max_us=164.0 bytes=55738368 name= (transposed)
+NODEPROF op=SOFT_MAX grp=1 ne=3,1,1,1 ty=f32 s0op=MUL_MAT s0ty=f32 n=1848 us=10663.5 max_us=9.1 bytes=22176 name=node_1296
+NODEPROF op=CONT grp=1 ne=3,2304,1,1 ty=f32 s0op=TRANSPOSE s0ty=f32 n=2016 us=15353.0 max_us=18.5 bytes=55738368 name= (transposed) (cont)
+NODEPROF op=MUL_MAT grp=1 ne=3,3,1,1 ty=f32 s0op=CONCAT s0ty=f32 n=168 us=2427.4 max_us=21.0 bytes=9289728 name=node_2100
+NODEPROF op=SOFT_MAX grp=1 ne=3,3,1,1 ty=f32 s0op=MUL_MAT s0ty=f32 n=168 us=981.5 max_us=9.1 bytes=6048 name=node_2101
+NODEPROF op=CONCAT grp=1 ne=2304,3,1,1 ty=f32 s0op=RMS_NORM s0ty=f32 n=168 us=846.2 max_us=7.8 bytes=4644864 name=node_2465
+NODEPROF op=CONCAT grp=1 ne=2304,4,1,1 ty=f32 s0op=CONCAT s0ty=f32 n=1904 us=9625.0 max_us=24.9 bytes=70189056 name=node_2468
+NODEPROF op=MUL_MAT grp=1 ne=4,1,1,1 ty=f32 s0op=CONCAT s0ty=f32 n=1736 us=9484.9 max_us=15.6 bytes=79994880 name=node_2469
+NODEPROF op=TRANSPOSE grp=1 ne=4,2304,1,1 ty=f32 s0op=CONCAT s0ty=f32 n=1904 us=6398.7 max_us=147.7 bytes=70189056 name= (transposed)
+NODEPROF op=SOFT_MAX grp=1 ne=4,1,1,1 ty=f32 s0op=MUL_MAT s0ty=f32 n=1736 us=9906.7 max_us=15.7 bytes=27776 name=node_2470
+NODEPROF op=CONT grp=1 ne=4,2304,1,1 ty=f32 s0op=TRANSPOSE s0ty=f32 n=1904 us=14440.3 max_us=12.4 bytes=70189056 name= (transposed) (cont)
+NODEPROF op=MUL_MAT grp=1 ne=4,3,1,1 ty=f32 s0op=CONCAT s0ty=f32 n=168 us=2420.4 max_us=21.1 bytes=10838016 name=node_3274
+NODEPROF op=SOFT_MAX grp=1 ne=4,3,1,1 ty=f32 s0op=MUL_MAT s0ty=f32 n=168 us=942.3 max_us=8.4 bytes=8064 name=node_3275
+NODEPROF op=RESHAPE grp=1 ne=2304,1,1,1 ty=f32 s0op=RESHAPE s0ty=f32 n=10752 us=70741.4 max_us=176.1 bytes=99090432 name= (view) (cont) (reshaped) (reshaped)
+NODEPROF op=MUL_MAT grp=1 ne=2,4,1,1 ty=f32 s0op=CONCAT s0ty=f32 n=1344 us=24845.5 max_us=44.0 bytes=74317824 name=node_3548
+NODEPROF op=SOFT_MAX grp=1 ne=2,4,1,1 ty=f32 s0op=MUL_MAT s0ty=f32 n=1344 us=7867.8 max_us=19.9 bytes=43008 name=node_3549
+NODEPROF op=MUL_MAT grp=1 ne=4,2304,1,1 ty=f32 s0op=SOFT_MAX s0ty=f32 n=1344 us=5755.0 max_us=6.7 bytes=24815616 name=node_3552
+NODEPROF op=CONCAT grp=1 ne=2304,2,1,1 ty=f32 s0op=RESHAPE s0ty=f32 n=5376 us=26942.8 max_us=46.8 bytes=99090432 name=node_3557
+NODEPROF op=RMS_NORM grp=1 ne=2304,2,1,1 ty=f32 s0op=CONCAT s0ty=f32 n=5376 us=21823.9 max_us=27.5 bytes=99090432 name=node_3558
+NODEPROF op=RESHAPE grp=1 ne=4608,1,1,1 ty=f32 s0op=RMS_NORM s0ty=f32 n=5376 us=19417.7 max_us=148.2 bytes=99090432 name= (reshaped)
+NODEPROF op=MUL_MAT grp=1 ne=64,1,1,1 ty=f32 s0op=NONE s0ty=q8_0 n=5376 us=38139.3 max_us=34.8 bytes=1783627776 name=node_3560
+NODEPROF op=MUL_MAT grp=1 ne=4608,1,1,1 ty=f32 s0op=NONE s0ty=q8_0 n=5376 us=52959.4 max_us=43.4 bytes=1685913600 name=node_3561
+NODEPROF op=VIEW grp=1 ne=2304,1,1,1 ty=f32 s0op=MUL_MAT s0ty=f32 n=5376 us=6812.7 max_us=102.3 bytes=99090432 name= (view)
+NODEPROF op=UNARY grp=9 ne=2304,1,1,1 ty=f32 s0op=VIEW s0ty=f32 n=5376 us=49598.9 max_us=28.7 bytes=49545216 name=node_3563
+NODEPROF op=RESHAPE grp=1 ne=128,24,1,1 ty=f32 s0op=SCALE s0ty=f32 n=1120 us=1972.5 max_us=137.3 bytes=13762560 name=Qcur-24 (reshaped)
+NODEPROF op=CONCAT grp=1 ne=2304,4,1,1 ty=f32 s0op=RMS_NORM s0ty=f32 n=56 us=281.5 max_us=7.5 bytes=2064384 name=node_10401
+NODEPROF op=CONCAT grp=1 ne=2304,5,1,1 ty=f32 s0op=CONCAT s0ty=f32 n=672 us=3437.2 max_us=26.0 bytes=30965760 name=node_10404
+NODEPROF op=MUL_MAT grp=1 ne=5,1,1,1 ty=f32 s0op=CONCAT s0ty=f32 n=616 us=3402.5 max_us=8.7 bytes=34062336 name=node_10405
+NODEPROF op=TRANSPOSE grp=1 ne=5,2304,1,1 ty=f32 s0op=CONCAT s0ty=f32 n=672 us=2000.3 max_us=106.7 bytes=30965760 name= (transposed)
+NODEPROF op=SOFT_MAX grp=1 ne=5,1,1,1 ty=f32 s0op=MUL_MAT s0ty=f32 n=616 us=3643.7 max_us=26.5 bytes=12320 name=node_10406
+NODEPROF op=CONT grp=1 ne=5,2304,1,1 ty=f32 s0op=TRANSPOSE s0ty=f32 n=672 us=5292.3 max_us=112.9 bytes=30965760 name= (transposed) (cont)
+NODEPROF op=MUL_MAT grp=1 ne=5,3,1,1 ty=f32 s0op=CONCAT s0ty=f32 n=56 us=806.5 max_us=21.7 bytes=4128768 name=node_11210
+NODEPROF op=SOFT_MAX grp=1 ne=5,3,1,1 ty=f32 s0op=MUL_MAT s0ty=f32 n=56 us=335.9 max_us=9.5 bytes=3360 name=node_11211
+NODEPROF op=GET_ROWS grp=1 ne=2304,1,1,1 ty=f32 s0op=MUL s0ty=f32 n=56 us=237.8 max_us=6.4 bytes=516320 name=result_norm
+NODEPROF op=MUL_MAT grp=1 ne=201024,1,1,1 ty=f32 s0op=NONE s0ty=q6_K n=56 us=49925.3 max_us=1334.3 bytes=21276896256 name=node_11470
+NODEPROF op=SCALE grp=1 ne=201024,1,1,1 ty=f32 s0op=MUL_MAT s0ty=f32 n=56 us=297.4 max_us=9.6 bytes=45029376 name=node_11471
+NODEPROF op=UNARY grp=1 ne=201024,1,1,1 ty=f32 s0op=SCALE s0ty=f32 n=56 us=358.0 max_us=15.5 bytes=45029376 name=node_11472
+NODEPROF op=SCALE grp=1 ne=201024,1,1,1 ty=f32 s0op=UNARY s0ty=f32 n=56 us=257.5 max_us=7.0 bytes=45029376 name=node_11473
+NODEPROF op=VIEW grp=1 ne=200058,1,1,1 ty=f32 s0op=SCALE s0ty=f32 n=56 us=1.6 max_us=0.1 bytes=45029376 name= (view)
+NODEPROF op=CONT grp=1 ne=200058,1,1,1 ty=f32 s0op=VIEW s0ty=f32 n=56 us=816.2 max_us=29.4 bytes=44812992 name=result_output
+RECORDS_END server-sweep-x-node-d0-r2 NODEPROF
+RECORDS server-sweep-x-node-d0 OPPROFILE ctx= count=0
+RECORDS server-sweep-x-node-d0 OPFUSION  count=0
+RECORDS server-sweep-x-node-d0 OPPIPE count=0
+RECORDS server-sweep-x-node-d0 HOSTMARK count=0
+RECORDS server-sweep-x-node-d0 OPCMD  count=0
+RECORDS_BEGIN server-sweep-x-node-d0 OPPROFILE ctx=
+RECORDS_END server-sweep-x-node-d0 OPPROFILE ctx=
+RECORDS_BEGIN server-sweep-x-node-d0 OPFUSION 
+RECORDS_END server-sweep-x-node-d0 OPFUSION 
+RECORDS_BEGIN server-sweep-x-node-d0 OPPIPE 
+RECORDS_END server-sweep-x-node-d0 OPPIPE 
+RECORDS_BEGIN server-sweep-x-node-d0 HOSTMARK 
+RECORDS_END server-sweep-x-node-d0 HOSTMARK 
+RECORDS_BEGIN server-sweep-x-node-d0 OPCMD 
+RECORDS_END server-sweep-x-node-d0 OPCMD 
+RECORDS server-sweep-x-node-d0 NODEPROF count=1085
+RECORDS_BEGIN server-sweep-x-node-d0 NODEPROF
+NODEPROF op=CONT grp=1 ne=1,2304,1,1 ty=f32 s0op=VIEW s0ty=f32 n=4776 us=23528.7 max_us=5.6 bytes=118301184 name= (view) (cont)
+NODEPROF op=RESHAPE grp=1 ne=2304,1,1,1 ty=f32 s0op=CONT s0ty=f32 n=4776 us=13270.8 max_us=125.0 bytes=44015616 name= (view) (cont) (reshaped)
+NODEPROF op=ADD grp=1 ne=2304,1,1,1 ty=f32 s0op=ADD s0ty=f32 n=1920 us=4030.5 max_us=4.0 bytes=35389440 name=ffn_inp-1
+NODEPROF op=MUL_MAT_ID grp=1 ne=2304,8,1,1 ty=f32 s0op=NONE s0ty=iq4_nl n=336 us=10415.5 max_us=36.0 bytes=64222996992 name=ffn_moe_down-3
+NODEPROF op=MUL_MAT grp=1 ne=2,3,1,1 ty=f32 s0op=CONCAT s0ty=f32 n=24 us=254.8 max_us=11.3 bytes=1105920 name=node_919
+NODEPROF op=SOFT_MAX grp=1 ne=2,3,1,1 ty=f32 s0op=MUL_MAT s0ty=f32 n=24 us=102.3 max_us=4.5 bytes=576 name=node_920
+NODEPROF op=MUL_MAT grp=1 ne=3,2304,1,1 ty=f32 s0op=SOFT_MAX s0ty=f32 n=192 us=616.9 max_us=3.6 bytes=6201216 name=node_923
+NODEPROF op=MUL_MAT grp=1 ne=32,1,1,1 ty=f32 s0op=NONE s0ty=q8_0 n=384 us=1592.8 max_us=4.7 bytes=33619968 name=node_929
+NODEPROF op=RESHAPE grp=1 ne=4,8,1,1 ty=f32 s0op=MUL_MAT s0ty=f32 n=384 us=2825.6 max_us=135.1 bytes=49152 name=node_929 (reshaped)
+NODEPROF op=VIEW grp=1 ne=1,8,1,1 ty=f32 s0op=RESHAPE s0ty=f32 n=1536 us=10587.0 max_us=165.1 bytes=196608 name=node_929 (reshaped) (view)
+NODEPROF op=CONCAT grp=5 ne=4,1024,1,1 ty=f32 s0op=VIEW s0ty=f32 n=288 us=1270.9 max_us=4.8 bytes=4718592 name=node_935
+NODEPROF op=RESHAPE grp=1 ne=1024,1,1,1 ty=f32 s0op=SSM_CONV s0ty=f32 n=384 us=1059.0 max_us=35.1 bytes=1572864 name=node_939 (reshaped)
+NODEPROF op=VIEW grp=1 ne=1,1024,1,1 ty=f32 s0op=CONCAT s0ty=f32 n=1536 us=10093.8 max_us=155.8 bytes=25165824 name=node_935 (view)
+NODEPROF op=TRANSPOSE grp=1 ne=1024,1,1,1 ty=f32 s0op=VIEW s0ty=f32 n=1536 us=11784.4 max_us=145.8 bytes=25147392 name=node_935 (view) (transposed)
+NODEPROF op=CONT grp=1 ne=1024,1,1,1 ty=f32 s0op=TRANSPOSE s0ty=f32 n=1536 us=7525.0 max_us=14.4 bytes=25147392 name=node_935 (view) (transposed) (cont)
+NODEPROF op=RESHAPE grp=1 ne=128,8,1,1 ty=f32 s0op=CONT s0ty=f32 n=1536 us=4472.3 max_us=131.8 bytes=6291456 name=node_935 (view) (transposed) (cont) (reshaped)
+NODEPROF op=MUL grp=1 ne=128,8,1,1 ty=f32 s0op=RESHAPE s0ty=f32 n=1536 us=6278.4 max_us=4.9 bytes=6469632 name=node_947
+NODEPROF op=RESHAPE grp=1 ne=1024,1,1,1 ty=f32 s0op=MUL s0ty=f32 n=1536 us=5289.3 max_us=145.3 bytes=6291456 name= (reshaped)
+NODEPROF op=ADD grp=1 ne=1024,1,1,1 ty=f32 s0op=RESHAPE s0ty=f32 n=384 us=801.7 max_us=2.4 bytes=3145728 name=node_949
+NODEPROF op=ADD grp=1 ne=1024,1,1,1 ty=f32 s0op=ADD s0ty=f32 n=1152 us=2389.6 max_us=2.4 bytes=9437184 name=node_957
+NODEPROF op=ADD grp=7 ne=1024,1,1,1 ty=f32 s0op=MUL_MAT s0ty=f32 n=96 us=467.0 max_us=6.5 bytes=786432 name=node_974
+NODEPROF op=CPY grp=1 ne=1,1,1,1 ty=f32 s0op=NONE s0ty=i32 n=24 us=145.3 max_us=6.6 bytes=192 name=inp_pos (copy)
+NODEPROF op=SCALE grp=1 ne=1,1,1,1 ty=f32 s0op=CPY s0ty=f32 n=24 us=53.3 max_us=2.4 bytes=96 name=node_1038
+NODEPROF op=SCALE grp=1 ne=1,1,1,1 ty=f32 s0op=SCALE s0ty=f32 n=24 us=54.8 max_us=2.6 bytes=96 name=node_1039
+NODEPROF op=CLAMP grp=1 ne=1,1,1,1 ty=f32 s0op=SCALE s0ty=f32 n=24 us=53.1 max_us=2.5 bytes=96 name=node_1040
+NODEPROF op=MUL grp=3 ne=128,24,1,1 ty=f32 s0op=VIEW s0ty=f32 n=672 us=2117.3 max_us=3.6 bytes=16515072 name=node_1034
+NODEPROF op=ADD grp=2 ne=1024,1,1,1 ty=f32 s0op=MUL_MAT s0ty=f32 n=288 us=687.0 max_us=2.8 bytes=2359296 name=node_1025
+NODEPROF op=LOG grp=1 ne=1,1,1,1 ty=f32 s0op=CLAMP s0ty=f32 n=24 us=53.9 max_us=2.6 bytes=96 name=node_1041
+NODEPROF op=SCALE grp=1 ne=1,1,1,1 ty=f32 s0op=LOG s0ty=f32 n=24 us=54.6 max_us=2.5 bytes=96 name=node_1042
+NODEPROF op=RESHAPE grp=1 ne=1,1,1,1 ty=f32 s0op=SCALE s0ty=f32 n=24 us=88.2 max_us=13.7 bytes=96 name= (reshaped)
+NODEPROF op=L2_NORM grp=2 ne=128,8,1,1 ty=f32 s0op=RESHAPE s0ty=f32 n=672 us=2064.7 max_us=3.6 bytes=2752512 name=node_1049
+NODEPROF op=MUL grp=1 ne=128,24,1,1 ty=f32 s0op=SCALE s0ty=f32 n=192 us=480.4 max_us=15.6 bytes=2360064 name=Qcur-5
+NODEPROF op=RESHAPE grp=1 ne=128,24,1,1 ty=f32 s0op=MUL s0ty=f32 n=192 us=711.5 max_us=27.1 bytes=2359296 name=Qcur-5 (reshaped)
+NODEPROF op=SET_ROWS grp=1 ne=1024,4096,1,1 ty=q4_0 s0op=VIEW s0ty=f32 n=384 us=2336.5 max_us=7.2 bytes=907545600 name=cache_k_l5 (view)
+NODEPROF op=VIEW grp=1 ne=128,8,4096,1 ty=q4_0 s0op=NONE s0ty=q4_0 n=384 us=2049.7 max_us=159.1 bytes=905969664 name=cache_k_l5 (view)
+NODEPROF op=PERMUTE grp=1 ne=128,4096,8,1 ty=q4_0 s0op=VIEW s0ty=q4_0 n=384 us=2599.6 max_us=127.1 bytes=905969664 name=cache_k_l5 (view) (permuted)
+NODEPROF op=CPY grp=1 ne=4096,1,1,1 ty=f32 s0op=NONE s0ty=f16 n=192 us=1091.7 max_us=6.2 bytes=4718592 name=attn_inp_kq_mask (copy)
+NODEPROF op=MUL grp=1 ne=16,24,1,1 ty=f32 s0op=SCALE s0ty=f32 n=192 us=461.2 max_us=2.7 bytes=295680 name=Rcur-5
+NODEPROF op=CONCAT grp=1 ne=2304,3,1,1 ty=f32 s0op=CONCAT s0ty=f32 n=864 us=3131.8 max_us=4.2 bytes=23887872 name=node_1294
+NODEPROF op=MUL_MAT grp=1 ne=3,1,1,1 ty=f32 s0op=CONCAT s0ty=f32 n=792 us=3084.9 max_us=4.4 bytes=29196288 name=node_1295
+NODEPROF op=TRANSPOSE grp=1 ne=3,2304,1,1 ty=f32 s0op=CONCAT s0ty=f32 n=864 us=3430.6 max_us=138.7 bytes=23887872 name= (transposed)
+NODEPROF op=SOFT_MAX grp=1 ne=3,1,1,1 ty=f32 s0op=MUL_MAT s0ty=f32 n=792 us=3346.9 max_us=4.9 bytes=9504 name=node_1296
+NODEPROF op=CONT grp=1 ne=3,2304,1,1 ty=f32 s0op=TRANSPOSE s0ty=f32 n=864 us=4788.1 max_us=6.4 bytes=23887872 name= (transposed) (cont)
+NODEPROF op=MUL_MAT grp=1 ne=3,3,1,1 ty=f32 s0op=CONCAT s0ty=f32 n=72 us=772.4 max_us=11.4 bytes=3981312 name=node_2100
+NODEPROF op=SOFT_MAX grp=1 ne=3,3,1,1 ty=f32 s0op=MUL_MAT s0ty=f32 n=72 us=305.3 max_us=4.5 bytes=2592 name=node_2101
+NODEPROF op=CONCAT grp=1 ne=2304,3,1,1 ty=f32 s0op=RMS_NORM s0ty=f32 n=72 us=268.5 max_us=4.2 bytes=1990656 name=node_2465
+NODEPROF op=CONCAT grp=1 ne=2304,4,1,1 ty=f32 s0op=CONCAT s0ty=f32 n=816 us=3019.8 max_us=4.4 bytes=30081024 name=node_2468
+NODEPROF op=MUL_MAT grp=1 ne=4,1,1,1 ty=f32 s0op=CONCAT s0ty=f32 n=744 us=2920.8 max_us=4.5 bytes=34283520 name=node_2469
+NODEPROF op=TRANSPOSE grp=1 ne=4,2304,1,1 ty=f32 s0op=CONCAT s0ty=f32 n=816 us=2888.9 max_us=136.1 bytes=30081024 name= (transposed)
+NODEPROF op=SOFT_MAX grp=1 ne=4,1,1,1 ty=f32 s0op=MUL_MAT s0ty=f32 n=744 us=3163.2 max_us=5.5 bytes=11904 name=node_2470
+NODEPROF op=CONT grp=1 ne=4,2304,1,1 ty=f32 s0op=TRANSPOSE s0ty=f32 n=816 us=4532.7 max_us=6.5 bytes=30081024 name= (transposed) (cont)
+NODEPROF op=MUL_MAT grp=1 ne=4,3,1,1 ty=f32 s0op=CONCAT s0ty=f32 n=72 us=760.7 max_us=11.4 bytes=4644864 name=node_3274
+NODEPROF op=SOFT_MAX grp=1 ne=4,3,1,1 ty=f32 s0op=MUL_MAT s0ty=f32 n=72 us=301.1 max_us=4.6 bytes=3456 name=node_3275
+NODEPROF op=RESHAPE grp=1 ne=2304,1,1,1 ty=f32 s0op=RESHAPE s0ty=f32 n=4608 us=30439.5 max_us=161.0 bytes=42467328 name= (view) (cont) (reshaped) (reshaped)
+NODEPROF op=MUL_MAT grp=1 ne=2,4,1,1 ty=f32 s0op=CONCAT s0ty=f32 n=576 us=8071.8 max_us=15.4 bytes=31850496 name=node_3548
+NODEPROF op=SOFT_MAX grp=1 ne=2,4,1,1 ty=f32 s0op=MUL_MAT s0ty=f32 n=576 us=2526.3 max_us=5.4 bytes=18432 name=node_3549
+NODEPROF op=MUL_MAT grp=1 ne=4,2304,1,1 ty=f32 s0op=SOFT_MAX s0ty=f32 n=576 us=1803.5 max_us=3.5 bytes=10635264 name=node_3552
+NODEPROF op=CONCAT grp=1 ne=2304,2,1,1 ty=f32 s0op=RESHAPE s0ty=f32 n=2304 us=8361.1 max_us=4.2 bytes=42467328 name=node_3557
+NODEPROF op=RMS_NORM grp=1 ne=2304,2,1,1 ty=f32 s0op=CONCAT s0ty=f32 n=2304 us=6675.1 max_us=3.3 bytes=42467328 name=node_3558
+NODEPROF op=RESHAPE grp=1 ne=4608,1,1,1 ty=f32 s0op=RMS_NORM s0ty=f32 n=2304 us=9902.0 max_us=150.9 bytes=42467328 name= (reshaped)
+NODEPROF op=MUL_MAT grp=1 ne=64,1,1,1 ty=f32 s0op=NONE s0ty=q8_0 n=2304 us=11998.0 max_us=8.2 bytes=764411904 name=node_3560
+NODEPROF op=MUL_MAT grp=1 ne=4608,1,1,1 ty=f32 s0op=NONE s0ty=q8_0 n=2304 us=15711.0 max_us=7.6 bytes=722534400 name=node_3561
+NODEPROF op=VIEW grp=1 ne=2304,1,1,1 ty=f32 s0op=MUL_MAT s0ty=f32 n=2304 us=5130.4 max_us=149.9 bytes=42467328 name= (view)
+NODEPROF op=UNARY grp=9 ne=2304,1,1,1 ty=f32 s0op=VIEW s0ty=f32 n=2304 us=15389.3 max_us=7.5 bytes=21233664 name=node_3563
+NODEPROF op=RESHAPE grp=1 ne=128,24,1,1 ty=f32 s0op=SCALE s0ty=f32 n=480 us=996.0 max_us=30.1 bytes=5898240 name=Qcur-24 (reshaped)
+NODEPROF op=CONCAT grp=1 ne=2304,4,1,1 ty=f32 s0op=RMS_NORM s0ty=f32 n=24 us=87.6 max_us=3.9 bytes=884736 name=node_10401
+NODEPROF op=CONCAT grp=1 ne=2304,5,1,1 ty=f32 s0op=CONCAT s0ty=f32 n=288 us=1069.9 max_us=4.3 bytes=13271040 name=node_10404
+NODEPROF op=MUL_MAT grp=1 ne=5,1,1,1 ty=f32 s0op=CONCAT s0ty=f32 n=264 us=1033.9 max_us=4.4 bytes=14598144 name=node_10405
+NODEPROF op=TRANSPOSE grp=1 ne=5,2304,1,1 ty=f32 s0op=CONCAT s0ty=f32 n=288 us=942.4 max_us=25.6 bytes=13271040 name= (transposed)
+NODEPROF op=SOFT_MAX grp=1 ne=5,1,1,1 ty=f32 s0op=MUL_MAT s0ty=f32 n=264 us=1137.1 max_us=5.0 bytes=5280 name=node_10406
+NODEPROF op=CONT grp=1 ne=5,2304,1,1 ty=f32 s0op=TRANSPOSE s0ty=f32 n=288 us=1617.1 max_us=7.3 bytes=13271040 name= (transposed) (cont)
+NODEPROF op=MUL_MAT grp=1 ne=5,3,1,1 ty=f32 s0op=CONCAT s0ty=f32 n=24 us=253.0 max_us=11.0 bytes=1769472 name=node_11210
+NODEPROF op=SOFT_MAX grp=1 ne=5,3,1,1 ty=f32 s0op=MUL_MAT s0ty=f32 n=24 us=99.9 max_us=4.5 bytes=1440 name=node_11211
+NODEPROF op=GET_ROWS grp=1 ne=2304,1,1,1 ty=f32 s0op=MUL s0ty=f32 n=24 us=75.6 max_us=3.5 bytes=221280 name=result_norm
+NODEPROF op=MUL_MAT grp=1 ne=201024,1,1,1 ty=f32 s0op=NONE s0ty=q6_K n=24 us=15919.4 max_us=697.7 bytes=9118669824 name=node_11470
+NODEPROF op=SCALE grp=1 ne=201024,1,1,1 ty=f32 s0op=MUL_MAT s0ty=f32 n=24 us=98.5 max_us=4.4 bytes=19298304 name=node_11471
+NODEPROF op=UNARY grp=1 ne=201024,1,1,1 ty=f32 s0op=SCALE s0ty=f32 n=24 us=106.5 max_us=5.3 bytes=19298304 name=node_11472
+NODEPROF op=SCALE grp=1 ne=201024,1,1,1 ty=f32 s0op=UNARY s0ty=f32 n=24 us=91.2 max_us=4.2 bytes=19298304 name=node_11473
+NODEPROF op=VIEW grp=1 ne=200058,1,1,1 ty=f32 s0op=SCALE s0ty=f32 n=24 us=0.5 max_us=0.1 bytes=19298304 name= (view)
+NODEPROF op=CONT grp=1 ne=200058,1,1,1 ty=f32 s0op=VIEW s0ty=f32 n=24 us=238.5 max_us=10.8 bytes=19205568 name=result_output
+NODEPROF_DUMP compute=40 nodes=11473 computes=32 from=8 to=39 groups_per_compute=6918.0 us_per_compute=39021.3
+NODEPROF op=FILL grp=1 ne=0,1,1,1 ty=f32 s0op=VIEW s0ty=f32 n=1536 us=5322.9 max_us=157.5 bytes=0 name=cache_r_l0 (reshaped) (view) (view)
+NODEPROF op=VIEW grp=1 ne=0,1,1,1 ty=i32 s0op=NONE s0ty=i32 n=32 us=168.3 max_us=19.9 bytes=128 name=rs_s_copy (view)
+NODEPROF op=RMS_NORM grp=4 ne=2304,1,1,1 ty=f32 s0op=NONE s0ty=f32 n=32 us=231.8 max_us=9.2 bytes=294912 name=norm
+NODEPROF op=GET_ROWS grp=1 ne=19968,0,1,1 ty=f32 s0op=RESHAPE s0ty=f32 n=1536 us=10407.9 max_us=157.0 bytes=122683392 name=node_5
+NODEPROF op=VIEW grp=1 ne=19968,0,1,1 ty=f32 s0op=GET_ROWS s0ty=f32 n=3072 us=22713.3 max_us=229.1 bytes=0 name= (view)
+NODEPROF op=VIEW grp=1 ne=19968,0,1,1 ty=f32 s0op=RESHAPE s0ty=f32 n=1536 us=10321.1 max_us=178.7 bytes=122683392 name=cache_r_l0 (reshaped) (view)
+NODEPROF op=MUL_MAT grp=1 ne=1024,1,1,1 ty=f32 s0op=NONE s0ty=q8_0 n=3072 us=25462.1 max_us=10.8 bytes=7729053696 name=node_19
+NODEPROF op=RESHAPE grp=1 ne=1024,1,1,1 ty=f32 s0op=MUL_MAT s0ty=f32 n=3072 us=4246.4 max_us=112.4 bytes=12582912 name= (reshaped)
+NODEPROF op=TRANSPOSE grp=1 ne=1,1024,1,1 ty=f32 s0op=RESHAPE s0ty=f32 n=3072 us=18063.8 max_us=152.3 bytes=12582912 name= (reshaped) (transposed)
+NODEPROF op=CPY grp=1 ne=19968,0,1,1 ty=f32 s0op=VIEW s0ty=f32 n=3072 us=22874.7 max_us=220.4 bytes=0 name=cache_r_l0 (reshaped) (view) (copy of  (view))
+NODEPROF op=VIEW grp=1 ne=19968,1,1,1 ty=f32 s0op=RESHAPE s0ty=f32 n=1536 us=11422.2 max_us=176.2 bytes=122683392 name=cache_r_l0 (reshaped) (view)
+NODEPROF op=VIEW grp=1 ne=19968,0,1,1 ty=f32 s0op=NONE s0ty=f32 n=1536 us=15483.0 max_us=181.6 bytes=122683392 name=cache_r_l0 (view)
+NODEPROF op=RESHAPE grp=1 ne=3,6656,1,1 ty=f32 s0op=VIEW s0ty=f32 n=1536 us=15964.8 max_us=189.4 bytes=122683392 name=cache_r_l0 (reshaped) (view) (reshaped)
+NODEPROF op=VIEW grp=1 ne=3,1024,1,1 ty=f32 s0op=RESHAPE s0ty=f32 n=3072 us=20123.0 max_us=155.5 bytes=245366784 name=cache_r_l0 (reshaped) (view) (reshaped) (view)
+NODEPROF op=CONCAT grp=8 ne=4,1024,1,1 ty=f32 s0op=VIEW s0ty=f32 n=1920 us=12203.1 max_us=10.7 bytes=31457280 name=node_22
+NODEPROF op=MUL_MAT grp=1 ne=3480,1,1,1 ty=f32 s0op=NONE s0ty=q8_0 n=1536 us=30270.9 max_us=27.1 bytes=13099401216 name=node_42
+NODEPROF op=VIEW grp=1 ne=128,24,1,1 ty=f32 s0op=MUL_MAT s0ty=f32 n=1536 us=100.6 max_us=17.0 bytes=21381120 name= (view)
+NODEPROF op=RESHAPE grp=1 ne=128,8,1,1 ty=f32 s0op=SCALE s0ty=f32 n=4608 us=20940.2 max_us=163.7 bytes=18874368 name=node_29 (reshaped)
+NODEPROF op=CONCAT grp=14 ne=4,1024,1,1 ty=f32 s0op=VIEW s0ty=f32 n=640 us=6070.0 max_us=11.4 bytes=10485760 name=node_34
+NODEPROF op=MUL_MAT grp=1 ne=128,24,1,1 ty=f32 s0op=NONE s0ty=f32 n=1536 us=4043.7 max_us=3.2 bytes=119537664 name=node_48
+NODEPROF op=RESHAPE grp=1 ne=128,24,1,1 ty=f32 s0op=MUL_MAT s0ty=f32 n=1536 us=6549.3 max_us=133.0 bytes=18874368 name= (reshaped)
+NODEPROF op=MUL_MAT grp=1 ne=128,8,1,1 ty=f32 s0op=NONE s0ty=f32 n=1536 us=4152.2 max_us=3.3 bytes=106954752 name=node_54
+NODEPROF op=RESHAPE grp=1 ne=128,8,1,1 ty=f32 s0op=MUL_MAT s0ty=f32 n=3072 us=13550.7 max_us=159.8 bytes=12582912 name= (reshaped)
+NODEPROF op=RMS_NORM grp=1 ne=128,8,1,1 ty=f32 s0op=RESHAPE s0ty=f32 n=1536 us=4186.9 max_us=10.8 bytes=6291456 name=Vcur-0
+NODEPROF op=RESHAPE grp=1 ne=64,16,1,1 ty=f32 s0op=RMS_NORM s0ty=f32 n=1536 us=5763.8 max_us=109.1 bytes=6291456 name=Vcur-0 (reshaped)
+NODEPROF op=VIEW grp=1 ne=1024,1,1,1 ty=f32 s0op=RESHAPE s0ty=f32 n=3072 us=20685.6 max_us=166.0 bytes=12582912 name= (reshaped) (view)
+NODEPROF op=VIEW grp=1 ne=128,24,1,1 ty=f32 s0op=RESHAPE s0ty=f32 n=1536 us=14151.5 max_us=180.5 bytes=18874368 name= (reshaped) (view)
+NODEPROF op=PERMUTE grp=1 ne=128,1,24,1 ty=f32 s0op=VIEW s0ty=f32 n=1536 us=16403.8 max_us=181.0 bytes=18874368 name= (reshaped) (view) (permuted)
+NODEPROF op=MUL_MAT grp=1 ne=64,16,1,1 ty=f32 s0op=NONE s0ty=f32 n=1536 us=3648.8 max_us=5.3 bytes=31457280 name=node_59
+NODEPROF op=SET_ROWS grp=1 ne=1024,2048,1,1 ty=q4_0 s0op=VIEW s0ty=f32 n=2560 us=16132.8 max_us=22.7 bytes=3030405120 name=cache_k_l0 (view)
+NODEPROF op=VIEW grp=1 ne=128,8,2048,1 ty=q4_0 s0op=NONE s0ty=q4_0 n=2560 us=13629.9 max_us=172.3 bytes=3019898880 name=cache_k_l0 (view)
+NODEPROF op=PERMUTE grp=1 ne=128,2048,8,1 ty=q4_0 s0op=VIEW s0ty=q4_0 n=2560 us=15174.7 max_us=168.8 bytes=3019898880 name=cache_k_l0 (view) (permuted)
+NODEPROF op=PAD grp=1 ne=16,1025,1,1 ty=f32 s0op=NONE s0ty=f32 n=1536 us=5868.0 max_us=9.2 bytes=100663296 name=node_71
+NODEPROF op=VIEW grp=1 ne=16,24,1,1 ty=f32 s0op=MUL_MAT s0ty=f32 n=1536 us=4904.1 max_us=133.1 bytes=21381120 name= (view)
+NODEPROF op=CPY grp=1 ne=2048,1,1,1 ty=f32 s0op=NONE s0ty=f16 n=1280 us=7449.8 max_us=17.4 bytes=15728640 name=attn_inp_kq_mask (copy)
+NODEPROF op=MUL grp=3 ne=16,24,1,1 ty=f32 s0op=VIEW s0ty=f32 n=1536 us=4761.3 max_us=13.0 bytes=4718592 name=node_73
+NODEPROF op=VIEW grp=1 ne=1,24,1,1 ty=f32 s0op=MUL_MAT s0ty=f32 n=1536 us=5394.2 max_us=151.5 bytes=21381120 name= (view)
+NODEPROF op=MUL_MAT grp=1 ne=1025,24,1,1 ty=f32 s0op=PAD s0ty=f32 n=1536 us=6871.3 max_us=5.3 bytes=103120896 name=node_76
+NODEPROF op=SUB grp=9 ne=1025,24,1,1 ty=f32 s0op=MUL_MAT s0ty=f32 n=1536 us=18055.8 max_us=35.1 bytes=151289856 name=node_78
+NODEPROF op=FILL grp=1 ne=24,1,1,1 ty=f32 s0op=NONE s0ty=f32 n=32 us=68.7 max_us=2.5 bytes=3072 name=node_88
+NODEPROF op=VIEW grp=1 ne=3,2304,1,1 ty=f32 s0op=RESHAPE s0ty=f32 n=3072 us=16447.1 max_us=164.8 bytes=245366784 name=cache_r_l0 (reshaped) (view) (reshaped) (view)
+NODEPROF op=MUL_MAT grp=1 ne=3072,1,1,1 ty=f32 s0op=NONE s0ty=q8_0 n=1536 us=27598.5 max_us=25.0 bytes=11565268992 name=node_95
+NODEPROF op=FLASH_ATTN_EXT grp=1 ne=128,24,1,1 ty=f32 s0op=PERMUTE s0ty=f32 n=1536 us=44041.2 max_us=42.9 bytes=4423041024 name=node_89
+NODEPROF op=RESHAPE grp=1 ne=3072,1,1,1 ty=f32 s0op=FLASH_ATTN_EXT s0ty=f32 n=1536 us=28.9 max_us=2.9 bytes=18874368 name=kqv_out-0
+NODEPROF op=RESHAPE grp=1 ne=64,48,1,1 ty=f32 s0op=RESHAPE s0ty=f32 n=1536 us=613.8 max_us=22.5 bytes=18874368 name=kqv_out-0 (reshaped)
+NODEPROF op=MUL_MAT grp=1 ne=64,48,1,1 ty=f32 s0op=NONE s0ty=f32 n=1536 us=3517.0 max_us=2.8 bytes=44040192 name=node_93
+NODEPROF op=RESHAPE grp=1 ne=3072,1,1,1 ty=f32 s0op=MUL_MAT s0ty=f32 n=1536 us=1660.1 max_us=101.1 bytes=18874368 name= (reshaped)
+NODEPROF op=UNARY grp=2 ne=3072,1,1,1 ty=f32 s0op=MUL_MAT s0ty=f32 n=1536 us=3733.5 max_us=3.9 bytes=18874368 name=node_96
+NODEPROF op=MUL_MAT grp=1 ne=2304,1,1,1 ty=f32 s0op=NONE s0ty=q8_0 n=1536 us=27323.1 max_us=24.7 bytes=11569987584 name=node_98
+NODEPROF op=RESHAPE grp=1 ne=2304,1,1,1 ty=f32 s0op=MUL_MAT s0ty=f32 n=3104 us=6600.5 max_us=170.6 bytes=28606464 name= (reshaped)
+NODEPROF op=TRANSPOSE grp=1 ne=1,2304,1,1 ty=f32 s0op=RESHAPE s0ty=f32 n=3072 us=4371.6 max_us=115.9 bytes=28311552 name= (reshaped) (transposed)
+NODEPROF op=RESHAPE grp=1 ne=2304,1,1,1 ty=f32 s0op=MUL s0ty=f32 n=1568 us=4875.7 max_us=136.5 bytes=14450688 name=node_16 (reshaped)
+NODEPROF op=CONCAT grp=8 ne=4,2304,1,1 ty=f32 s0op=VIEW s0ty=f32 n=3072 us=19773.9 max_us=22.0 bytes=113246208 name=node_101
+NODEPROF op=RMS_NORM grp=1 ne=2304,1,1,1 ty=f32 s0op=RESHAPE s0ty=f32 n=3264 us=9619.7 max_us=5.7 bytes=30081024 name=node_110
+NODEPROF op=RESHAPE grp=1 ne=2304,1,1,1 ty=f32 s0op=SCALE s0ty=f32 n=256 us=1112.2 max_us=35.8 bytes=2359296 name=ffn_inp-0 (reshaped)
+NODEPROF op=CONCAT grp=1 ne=2304,2,1,1 ty=f32 s0op=RMS_NORM s0ty=f32 n=1248 us=4683.9 max_us=18.9 bytes=23003136 name=node_113
+NODEPROF op=MUL_MAT grp=1 ne=2,1,1,1 ty=f32 s0op=CONCAT s0ty=f32 n=416 us=1646.9 max_us=4.6 bytes=11501568 name=node_114
+NODEPROF op=TRANSPOSE grp=1 ne=2,2304,1,1 ty=f32 s0op=CONCAT s0ty=f32 n=1216 us=1760.9 max_us=89.6 bytes=22413312 name= (transposed)
+NODEPROF op=SOFT_MAX grp=1 ne=2,1,1,1 ty=f32 s0op=MUL_MAT s0ty=f32 n=416 us=1825.0 max_us=6.5 bytes=3328 name=node_115
+NODEPROF op=CONT grp=1 ne=2,2304,1,1 ty=f32 s0op=TRANSPOSE s0ty=f32 n=1216 us=6607.8 max_us=7.0 bytes=22413312 name= (transposed) (cont)
+NODEPROF op=MUL_MAT grp=1 ne=1,2304,1,1 ty=f32 s0op=SOFT_MAX s0ty=f32 n=2816 us=8897.3 max_us=3.8 bytes=89692160 name=node_118
+NODEPROF op=RMS_NORM grp=2 ne=2304,1,1,1 ty=f32 s0op=RESHAPE s0ty=f32 n=1792 us=7337.9 max_us=16.4 bytes=16515072 name=norm-0
+NODEPROF op=MUL_MAT grp=1 ne=128,1,1,1 ty=f32 s0op=NONE s0ty=f32 n=1536 us=8641.5 max_us=6.4 bytes=1826095104 name=ffn_moe_logits-0
+NODEPROF op=UNARY grp=12 ne=128,1,1,1 ty=f32 s0op=MUL_MAT s0ty=f32 n=1536 us=8312.1 max_us=19.2 bytes=786432 name=ffn_moe_probs-0
+NODEPROF op=MUL_MAT_ID grp=1 ne=2304,8,1,1 ty=f32 s0op=NONE s0ty=iq2_xxs n=1536 us=67128.0 max_us=108.5 bytes=269087195136 name=ffn_moe_gate_up-0
+NODEPROF op=VIEW grp=1 ne=1152,8,1,1 ty=f32 s0op=MUL_MAT_ID s0ty=f32 n=1536 us=29.2 max_us=0.1 bytes=113246208 name=ffn_moe_gate-0
+NODEPROF op=SCALE grp=10 ne=1152,8,1,1 ty=f32 s0op=VIEW s0ty=f32 n=1536 us=6767.8 max_us=6.4 bytes=106168320 name=node_138
+NODEPROF op=MUL_MAT_ID grp=1 ne=2304,8,1,1 ty=f32 s0op=NONE s0ty=q2_0 n=1088 us=29670.7 max_us=30.8 bytes=104000161792 name=ffn_moe_down-0
+NODEPROF op=MUL grp=16 ne=2304,8,1,1 ty=f32 s0op=MUL_MAT_ID s0ty=f32 n=1536 us=3909.4 max_us=83.1 bytes=113295360 name=ffn_moe_weighted-0
+NODEPROF op=RESHAPE grp=1 ne=2304,1,1,1 ty=f32 s0op=ADD s0ty=f32 n=4512 us=13498.0 max_us=153.4 bytes=41582592 name=ffn_moe_out-0 (reshaped)
+NODEPROF op=RESHAPE grp=1 ne=19968,1,1,1 ty=f32 s0op=NONE s0ty=f32 n=1504 us=1234.1 max_us=99.3 bytes=120127488 name=cache_r_l1 (reshaped)
+NODEPROF op=VIEW grp=1 ne=0,1,1,1 ty=f32 s0op=RESHAPE s0ty=f32 n=1504 us=1123.1 max_us=27.0 bytes=120127488 name=cache_r_l1 (reshaped) (view)
+NODEPROF op=ADD grp=1 ne=2304,1,1,1 ty=f32 s0op=SCALE s0ty=f32 n=256 us=528.1 max_us=2.4 bytes=4718592 name=l_out-0
+NODEPROF op=VIEW grp=1 ne=1,2304,1,1 ty=f32 s0op=MUL_MAT s0ty=f32 n=6368 us=44830.3 max_us=176.0 bytes=157777920 name= (view)
+NODEPROF op=CONT grp=1 ne=1,2304,1,1 ty=f32 s0op=VIEW s0ty=f32 n=6368 us=31343.2 max_us=5.6 bytes=157734912 name= (view) (cont)
+NODEPROF op=RESHAPE grp=1 ne=2304,1,1,1 ty=f32 s0op=CONT s0ty=f32 n=6368 us=18293.3 max_us=126.7 bytes=58687488 name= (view) (cont) (reshaped)
+NODEPROF op=ADD grp=1 ne=2304,1,1,1 ty=f32 s0op=ADD s0ty=f32 n=2560 us=5372.3 max_us=4.0 bytes=47185920 name=ffn_inp-1
+NODEPROF op=MUL_MAT_ID grp=1 ne=2304,8,1,1 ty=f32 s0op=NONE s0ty=iq4_nl n=448 us=13875.2 max_us=36.0 bytes=85630662656 name=ffn_moe_down-3
+NODEPROF op=MUL_MAT grp=1 ne=2,3,1,1 ty=f32 s0op=CONCAT s0ty=f32 n=32 us=339.8 max_us=11.3 bytes=1474560 name=node_919
+NODEPROF op=SOFT_MAX grp=1 ne=2,3,1,1 ty=f32 s0op=MUL_MAT s0ty=f32 n=32 us=136.8 max_us=4.6 bytes=768 name=node_920
+NODEPROF op=MUL_MAT grp=1 ne=3,2304,1,1 ty=f32 s0op=SOFT_MAX s0ty=f32 n=256 us=821.4 max_us=3.6 bytes=8268288 name=node_923
+NODEPROF op=MUL_MAT grp=1 ne=32,1,1,1 ty=f32 s0op=NONE s0ty=q8_0 n=512 us=2122.3 max_us=4.7 bytes=44826624 name=node_929
+NODEPROF op=RESHAPE grp=1 ne=4,8,1,1 ty=f32 s0op=MUL_MAT s0ty=f32 n=512 us=4470.5 max_us=142.4 bytes=65536 name=node_929 (reshaped)
+NODEPROF op=VIEW grp=1 ne=1,8,1,1 ty=f32 s0op=RESHAPE s0ty=f32 n=2048 us=14144.7 max_us=165.1 bytes=262144 name=node_929 (reshaped) (view)
+NODEPROF op=CONCAT grp=5 ne=4,1024,1,1 ty=f32 s0op=VIEW s0ty=f32 n=384 us=1693.8 max_us=4.8 bytes=6291456 name=node_935
+NODEPROF op=RESHAPE grp=1 ne=1024,1,1,1 ty=f32 s0op=SSM_CONV s0ty=f32 n=512 us=1329.8 max_us=35.1 bytes=2097152 name=node_939 (reshaped)
+NODEPROF op=VIEW grp=1 ne=1,1024,1,1 ty=f32 s0op=CONCAT s0ty=f32 n=2048 us=13047.5 max_us=155.8 bytes=33554432 name=node_935 (view)
+NODEPROF op=TRANSPOSE grp=1 ne=1024,1,1,1 ty=f32 s0op=VIEW s0ty=f32 n=2048 us=15803.4 max_us=145.8 bytes=33529856 name=node_935 (view) (transposed)
+NODEPROF op=CONT grp=1 ne=1024,1,1,1 ty=f32 s0op=TRANSPOSE s0ty=f32 n=2048 us=10024.8 max_us=14.4 bytes=33529856 name=node_935 (view) (transposed) (cont)
+NODEPROF op=RESHAPE grp=1 ne=128,8,1,1 ty=f32 s0op=CONT s0ty=f32 n=2048 us=5822.1 max_us=131.8 bytes=8388608 name=node_935 (view) (transposed) (cont) (reshaped)
+NODEPROF op=MUL grp=1 ne=128,8,1,1 ty=f32 s0op=RESHAPE s0ty=f32 n=2048 us=8371.0 max_us=4.9 bytes=8626176 name=node_947
+NODEPROF op=RESHAPE grp=1 ne=1024,1,1,1 ty=f32 s0op=MUL s0ty=f32 n=2048 us=7095.8 max_us=145.3 bytes=8388608 name= (reshaped)
+NODEPROF op=ADD grp=1 ne=1024,1,1,1 ty=f32 s0op=RESHAPE s0ty=f32 n=512 us=1068.8 max_us=2.4 bytes=4194304 name=node_949
+NODEPROF op=ADD grp=1 ne=1024,1,1,1 ty=f32 s0op=ADD s0ty=f32 n=1536 us=3188.0 max_us=2.5 bytes=12582912 name=node_957
+NODEPROF op=ADD grp=7 ne=1024,1,1,1 ty=f32 s0op=MUL_MAT s0ty=f32 n=128 us=622.4 max_us=6.5 bytes=1048576 name=node_974
+NODEPROF op=CPY grp=1 ne=1,1,1,1 ty=f32 s0op=NONE s0ty=i32 n=32 us=194.2 max_us=6.6 bytes=256 name=inp_pos (copy)
+NODEPROF op=SCALE grp=1 ne=1,1,1,1 ty=f32 s0op=CPY s0ty=f32 n=32 us=71.2 max_us=2.5 bytes=128 name=node_1038
+NODEPROF op=SCALE grp=1 ne=1,1,1,1 ty=f32 s0op=SCALE s0ty=f32 n=32 us=73.3 max_us=2.6 bytes=128 name=node_1039
+NODEPROF op=CLAMP grp=1 ne=1,1,1,1 ty=f32 s0op=SCALE s0ty=f32 n=32 us=71.0 max_us=2.5 bytes=128 name=node_1040
+NODEPROF op=MUL grp=3 ne=128,24,1,1 ty=f32 s0op=VIEW s0ty=f32 n=896 us=2824.5 max_us=3.6 bytes=22020096 name=node_1034
+NODEPROF op=ADD grp=2 ne=1024,1,1,1 ty=f32 s0op=MUL_MAT s0ty=f32 n=384 us=916.9 max_us=2.8 bytes=3145728 name=node_1025
+NODEPROF op=LOG grp=1 ne=1,1,1,1 ty=f32 s0op=CLAMP s0ty=f32 n=32 us=71.9 max_us=2.6 bytes=128 name=node_1041
+NODEPROF op=SCALE grp=1 ne=1,1,1,1 ty=f32 s0op=LOG s0ty=f32 n=32 us=73.6 max_us=2.5 bytes=128 name=node_1042
+NODEPROF op=RESHAPE grp=1 ne=1,1,1,1 ty=f32 s0op=SCALE s0ty=f32 n=32 us=97.8 max_us=13.7 bytes=128 name= (reshaped)
+NODEPROF op=L2_NORM grp=2 ne=128,8,1,1 ty=f32 s0op=RESHAPE s0ty=f32 n=896 us=2749.7 max_us=3.6 bytes=3670016 name=node_1049
+NODEPROF op=MUL grp=1 ne=128,24,1,1 ty=f32 s0op=SCALE s0ty=f32 n=256 us=635.3 max_us=15.6 bytes=3146752 name=Qcur-5
+NODEPROF op=RESHAPE grp=1 ne=128,24,1,1 ty=f32 s0op=MUL s0ty=f32 n=256 us=892.2 max_us=27.1 bytes=3145728 name=Qcur-5 (reshaped)
+NODEPROF op=SET_ROWS grp=1 ne=1024,4096,1,1 ty=q4_0 s0op=VIEW s0ty=f32 n=512 us=3110.2 max_us=7.2 bytes=1210060800 name=cache_k_l5 (view)
+NODEPROF op=VIEW grp=1 ne=128,8,4096,1 ty=q4_0 s0op=NONE s0ty=q4_0 n=512 us=2854.0 max_us=159.1 bytes=1207959552 name=cache_k_l5 (view)
+NODEPROF op=PERMUTE grp=1 ne=128,4096,8,1 ty=q4_0 s0op=VIEW s0ty=q4_0 n=512 us=3646.9 max_us=127.1 bytes=1207959552 name=cache_k_l5 (view) (permuted)
+NODEPROF op=CPY grp=1 ne=4096,1,1,1 ty=f32 s0op=NONE s0ty=f16 n=256 us=1454.2 max_us=6.2 bytes=6291456 name=attn_inp_kq_mask (copy)
+NODEPROF op=MUL grp=1 ne=16,24,1,1 ty=f32 s0op=SCALE s0ty=f32 n=256 us=614.1 max_us=2.7 bytes=394240 name=Rcur-5
+NODEPROF op=CONCAT grp=1 ne=2304,3,1,1 ty=f32 s0op=CONCAT s0ty=f32 n=1152 us=4171.0 max_us=4.2 bytes=31850496 name=node_1294
+NODEPROF op=MUL_MAT grp=1 ne=3,1,1,1 ty=f32 s0op=CONCAT s0ty=f32 n=1056 us=4112.7 max_us=4.4 bytes=38928384 name=node_1295
+NODEPROF op=TRANSPOSE grp=1 ne=3,2304,1,1 ty=f32 s0op=CONCAT s0ty=f32 n=1152 us=4695.2 max_us=138.7 bytes=31850496 name= (transposed)
+NODEPROF op=SOFT_MAX grp=1 ne=3,1,1,1 ty=f32 s0op=MUL_MAT s0ty=f32 n=1056 us=4461.1 max_us=4.9 bytes=12672 name=node_1296
+NODEPROF op=CONT grp=1 ne=3,2304,1,1 ty=f32 s0op=TRANSPOSE s0ty=f32 n=1152 us=6385.0 max_us=6.4 bytes=31850496 name= (transposed) (cont)
+NODEPROF op=MUL_MAT grp=1 ne=3,3,1,1 ty=f32 s0op=CONCAT s0ty=f32 n=96 us=1028.7 max_us=11.4 bytes=5308416 name=node_2100
+NODEPROF op=SOFT_MAX grp=1 ne=3,3,1,1 ty=f32 s0op=MUL_MAT s0ty=f32 n=96 us=407.1 max_us=4.5 bytes=3456 name=node_2101
+NODEPROF op=CONCAT grp=1 ne=2304,3,1,1 ty=f32 s0op=RMS_NORM s0ty=f32 n=96 us=357.8 max_us=4.2 bytes=2654208 name=node_2465
+NODEPROF op=CONCAT grp=1 ne=2304,4,1,1 ty=f32 s0op=CONCAT s0ty=f32 n=1088 us=4024.5 max_us=4.4 bytes=40108032 name=node_2468
+NODEPROF op=MUL_MAT grp=1 ne=4,1,1,1 ty=f32 s0op=CONCAT s0ty=f32 n=992 us=3893.4 max_us=4.5 bytes=45711360 name=node_2469
+NODEPROF op=TRANSPOSE grp=1 ne=4,2304,1,1 ty=f32 s0op=CONCAT s0ty=f32 n=1088 us=3914.1 max_us=136.1 bytes=40108032 name= (transposed)
+NODEPROF op=SOFT_MAX grp=1 ne=4,1,1,1 ty=f32 s0op=MUL_MAT s0ty=f32 n=992 us=4211.0 max_us=5.5 bytes=15872 name=node_2470
+NODEPROF op=CONT grp=1 ne=4,2304,1,1 ty=f32 s0op=TRANSPOSE s0ty=f32 n=1088 us=6037.0 max_us=6.5 bytes=40108032 name= (transposed) (cont)
+NODEPROF op=MUL_MAT grp=1 ne=4,3,1,1 ty=f32 s0op=CONCAT s0ty=f32 n=96 us=1013.5 max_us=11.4 bytes=6193152 name=node_3274
+NODEPROF op=SOFT_MAX grp=1 ne=4,3,1,1 ty=f32 s0op=MUL_MAT s0ty=f32 n=96 us=399.8 max_us=4.6 bytes=4608 name=node_3275
+NODEPROF op=RESHAPE grp=1 ne=2304,1,1,1 ty=f32 s0op=RESHAPE s0ty=f32 n=6144 us=40625.4 max_us=161.0 bytes=56623104 name= (view) (cont) (reshaped) (reshaped)
+NODEPROF op=MUL_MAT grp=1 ne=2,4,1,1 ty=f32 s0op=CONCAT s0ty=f32 n=768 us=10765.2 max_us=17.5 bytes=42467328 name=node_3548
+NODEPROF op=SOFT_MAX grp=1 ne=2,4,1,1 ty=f32 s0op=MUL_MAT s0ty=f32 n=768 us=3367.0 max_us=5.4 bytes=24576 name=node_3549
+NODEPROF op=MUL_MAT grp=1 ne=4,2304,1,1 ty=f32 s0op=SOFT_MAX s0ty=f32 n=768 us=2405.4 max_us=3.5 bytes=14180352 name=node_3552
+NODEPROF op=CONCAT grp=1 ne=2304,2,1,1 ty=f32 s0op=RESHAPE s0ty=f32 n=3072 us=11136.6 max_us=4.2 bytes=56623104 name=node_3557
+NODEPROF op=RMS_NORM grp=1 ne=2304,2,1,1 ty=f32 s0op=CONCAT s0ty=f32 n=3072 us=8891.8 max_us=3.3 bytes=56623104 name=node_3558
+NODEPROF op=RESHAPE grp=1 ne=4608,1,1,1 ty=f32 s0op=RMS_NORM s0ty=f32 n=3072 us=13099.9 max_us=150.9 bytes=56623104 name= (reshaped)
+NODEPROF op=MUL_MAT grp=1 ne=64,1,1,1 ty=f32 s0op=NONE s0ty=q8_0 n=3072 us=15984.9 max_us=8.2 bytes=1019215872 name=node_3560
+NODEPROF op=MUL_MAT grp=1 ne=4608,1,1,1 ty=f32 s0op=NONE s0ty=q8_0 n=3072 us=20936.0 max_us=7.6 bytes=963379200 name=node_3561
+NODEPROF op=VIEW grp=1 ne=2304,1,1,1 ty=f32 s0op=MUL_MAT s0ty=f32 n=3072 us=6917.7 max_us=149.9 bytes=56623104 name= (view)
+NODEPROF op=UNARY grp=9 ne=2304,1,1,1 ty=f32 s0op=VIEW s0ty=f32 n=3072 us=20505.5 max_us=7.5 bytes=28311552 name=node_3563
+NODEPROF op=RESHAPE grp=1 ne=128,24,1,1 ty=f32 s0op=SCALE s0ty=f32 n=640 us=1582.5 max_us=86.9 bytes=7864320 name=Qcur-24 (reshaped)
+NODEPROF op=CONCAT grp=1 ne=2304,4,1,1 ty=f32 s0op=RMS_NORM s0ty=f32 n=32 us=117.7 max_us=3.9 bytes=1179648 name=node_10401
+NODEPROF op=CONCAT grp=1 ne=2304,5,1,1 ty=f32 s0op=CONCAT s0ty=f32 n=384 us=1428.7 max_us=4.3 bytes=17694720 name=node_10404
+NODEPROF op=MUL_MAT grp=1 ne=5,1,1,1 ty=f32 s0op=CONCAT s0ty=f32 n=352 us=1380.7 max_us=4.4 bytes=19464192 name=node_10405
+NODEPROF op=TRANSPOSE grp=1 ne=5,2304,1,1 ty=f32 s0op=CONCAT s0ty=f32 n=384 us=1311.6 max_us=25.6 bytes=17694720 name= (transposed)
+NODEPROF op=SOFT_MAX grp=1 ne=5,1,1,1 ty=f32 s0op=MUL_MAT s0ty=f32 n=352 us=1516.9 max_us=5.1 bytes=7040 name=node_10406
+NODEPROF op=CONT grp=1 ne=5,2304,1,1 ty=f32 s0op=TRANSPOSE s0ty=f32 n=384 us=2155.6 max_us=7.3 bytes=17694720 name= (transposed) (cont)
+NODEPROF op=MUL_MAT grp=1 ne=5,3,1,1 ty=f32 s0op=CONCAT s0ty=f32 n=32 us=339.0 max_us=11.1 bytes=2359296 name=node_11210
+NODEPROF op=SOFT_MAX grp=1 ne=5,3,1,1 ty=f32 s0op=MUL_MAT s0ty=f32 n=32 us=134.0 max_us=4.6 bytes=1920 name=node_11211
+NODEPROF op=GET_ROWS grp=1 ne=2304,1,1,1 ty=f32 s0op=MUL s0ty=f32 n=32 us=101.0 max_us=3.5 bytes=295040 name=result_norm
+NODEPROF op=MUL_MAT grp=1 ne=201024,1,1,1 ty=f32 s0op=NONE s0ty=q6_K n=32 us=21229.8 max_us=697.7 bytes=12158226432 name=node_11470
+NODEPROF op=SCALE grp=1 ne=201024,1,1,1 ty=f32 s0op=MUL_MAT s0ty=f32 n=32 us=131.4 max_us=4.4 bytes=25731072 name=node_11471
+NODEPROF op=UNARY grp=1 ne=201024,1,1,1 ty=f32 s0op=SCALE s0ty=f32 n=32 us=141.9 max_us=5.3 bytes=25731072 name=node_11472
+NODEPROF op=SCALE grp=1 ne=201024,1,1,1 ty=f32 s0op=UNARY s0ty=f32 n=32 us=121.2 max_us=4.3 bytes=25731072 name=node_11473
+NODEPROF op=VIEW grp=1 ne=200058,1,1,1 ty=f32 s0op=SCALE s0ty=f32 n=32 us=0.6 max_us=0.1 bytes=25731072 name= (view)
+NODEPROF op=CONT grp=1 ne=200058,1,1,1 ty=f32 s0op=VIEW s0ty=f32 n=32 us=318.0 max_us=10.8 bytes=25607424 name=result_output
+NODEPROF_DUMP compute=48 nodes=11473 computes=40 from=8 to=47 groups_per_compute=6918.0 us_per_compute=39387.4
+NODEPROF op=FILL grp=1 ne=0,1,1,1 ty=f32 s0op=VIEW s0ty=f32 n=1920 us=6371.5 max_us=157.5 bytes=0 name=cache_r_l0 (reshaped) (view) (view)
+NODEPROF op=VIEW grp=1 ne=0,1,1,1 ty=i32 s0op=NONE s0ty=i32 n=40 us=200.0 max_us=19.9 bytes=160 name=rs_s_copy (view)
+NODEPROF op=RMS_NORM grp=4 ne=2304,1,1,1 ty=f32 s0op=NONE s0ty=f32 n=40 us=295.6 max_us=9.2 bytes=368640 name=norm
+NODEPROF op=GET_ROWS grp=1 ne=19968,0,1,1 ty=f32 s0op=RESHAPE s0ty=f32 n=1920 us=11939.0 max_us=157.0 bytes=153354240 name=node_5
+NODEPROF op=VIEW grp=1 ne=19968,0,1,1 ty=f32 s0op=GET_ROWS s0ty=f32 n=3840 us=27368.2 max_us=229.1 bytes=0 name= (view)
+NODEPROF op=VIEW grp=1 ne=19968,0,1,1 ty=f32 s0op=RESHAPE s0ty=f32 n=1920 us=12466.1 max_us=178.7 bytes=153354240 name=cache_r_l0 (reshaped) (view)
+NODEPROF op=MUL_MAT grp=1 ne=1024,1,1,1 ty=f32 s0op=NONE s0ty=q8_0 n=3840 us=32672.5 max_us=13.8 bytes=9661317120 name=node_19
+NODEPROF op=RESHAPE grp=1 ne=1024,1,1,1 ty=f32 s0op=MUL_MAT s0ty=f32 n=3840 us=5149.2 max_us=112.4 bytes=15728640 name= (reshaped)
+NODEPROF op=TRANSPOSE grp=1 ne=1,1024,1,1 ty=f32 s0op=RESHAPE s0ty=f32 n=3840 us=22869.3 max_us=192.8 bytes=15728640 name= (reshaped) (transposed)
+NODEPROF op=CPY grp=1 ne=19968,0,1,1 ty=f32 s0op=VIEW s0ty=f32 n=3840 us=28006.1 max_us=220.4 bytes=0 name=cache_r_l0 (reshaped) (view) (copy of  (view))
+NODEPROF op=VIEW grp=1 ne=19968,1,1,1 ty=f32 s0op=RESHAPE s0ty=f32 n=1920 us=13999.5 max_us=176.2 bytes=153354240 name=cache_r_l0 (reshaped) (view)
+NODEPROF op=VIEW grp=1 ne=19968,0,1,1 ty=f32 s0op=NONE s0ty=f32 n=1920 us=19200.1 max_us=187.6 bytes=153354240 name=cache_r_l0 (view)
+NODEPROF op=RESHAPE grp=1 ne=3,6656,1,1 ty=f32 s0op=VIEW s0ty=f32 n=1920 us=19586.6 max_us=189.4 bytes=153354240 name=cache_r_l0 (reshaped) (view) (reshaped)
+NODEPROF op=VIEW grp=1 ne=3,1024,1,1 ty=f32 s0op=RESHAPE s0ty=f32 n=3840 us=25146.9 max_us=158.6 bytes=306708480 name=cache_r_l0 (reshaped) (view) (reshaped) (view)
+NODEPROF op=CONCAT grp=8 ne=4,1024,1,1 ty=f32 s0op=VIEW s0ty=f32 n=2400 us=15623.1 max_us=11.1 bytes=39321600 name=node_22
+NODEPROF op=MUL_MAT grp=1 ne=3480,1,1,1 ty=f32 s0op=NONE s0ty=q8_0 n=1920 us=38995.0 max_us=37.1 bytes=16374251520 name=node_42
+NODEPROF op=VIEW grp=1 ne=128,24,1,1 ty=f32 s0op=MUL_MAT s0ty=f32 n=1920 us=143.5 max_us=36.3 bytes=26726400 name= (view)
+NODEPROF op=RESHAPE grp=1 ne=128,8,1,1 ty=f32 s0op=SCALE s0ty=f32 n=5760 us=25978.8 max_us=163.7 bytes=23592960 name=node_29 (reshaped)
+NODEPROF op=CONCAT grp=14 ne=4,1024,1,1 ty=f32 s0op=VIEW s0ty=f32 n=800 us=7744.9 max_us=13.6 bytes=13107200 name=node_34
+NODEPROF op=MUL_MAT grp=1 ne=128,24,1,1 ty=f32 s0op=NONE s0ty=f32 n=1920 us=5160.5 max_us=3.7 bytes=149422080 name=node_48
+NODEPROF op=RESHAPE grp=1 ne=128,24,1,1 ty=f32 s0op=MUL_MAT s0ty=f32 n=1920 us=8165.3 max_us=133.0 bytes=23592960 name= (reshaped)
+NODEPROF op=MUL_MAT grp=1 ne=128,8,1,1 ty=f32 s0op=NONE s0ty=f32 n=1920 us=5297.1 max_us=3.7 bytes=133693440 name=node_54
+NODEPROF op=RESHAPE grp=1 ne=128,8,1,1 ty=f32 s0op=MUL_MAT s0ty=f32 n=3840 us=16677.0 max_us=159.8 bytes=15728640 name= (reshaped)
+NODEPROF op=RMS_NORM grp=1 ne=128,8,1,1 ty=f32 s0op=RESHAPE s0ty=f32 n=1920 us=5355.1 max_us=10.8 bytes=7864320 name=Vcur-0
+NODEPROF op=RESHAPE grp=1 ne=64,16,1,1 ty=f32 s0op=RMS_NORM s0ty=f32 n=1920 us=7594.2 max_us=128.6 bytes=7864320 name=Vcur-0 (reshaped)
+NODEPROF op=VIEW grp=1 ne=1024,1,1,1 ty=f32 s0op=RESHAPE s0ty=f32 n=3840 us=25564.5 max_us=166.0 bytes=15728640 name= (reshaped) (view)
+NODEPROF op=VIEW grp=1 ne=128,24,1,1 ty=f32 s0op=RESHAPE s0ty=f32 n=1920 us=17136.7 max_us=180.5 bytes=23592960 name= (reshaped) (view)
+NODEPROF op=PERMUTE grp=1 ne=128,1,24,1 ty=f32 s0op=VIEW s0ty=f32 n=1920 us=20055.3 max_us=181.0 bytes=23592960 name= (reshaped) (view) (permuted)
+NODEPROF op=MUL_MAT grp=1 ne=64,16,1,1 ty=f32 s0op=NONE s0ty=f32 n=1920 us=4665.5 max_us=5.3 bytes=39321600 name=node_59
+NODEPROF op=SET_ROWS grp=1 ne=1024,2048,1,1 ty=q4_0 s0op=VIEW s0ty=f32 n=3200 us=20655.4 max_us=44.7 bytes=3788006400 name=cache_k_l0 (view)
+NODEPROF op=VIEW grp=1 ne=128,8,2048,1 ty=q4_0 s0op=NONE s0ty=q4_0 n=3200 us=16163.5 max_us=172.3 bytes=3774873600 name=cache_k_l0 (view)
+NODEPROF op=PERMUTE grp=1 ne=128,2048,8,1 ty=q4_0 s0op=VIEW s0ty=q4_0 n=3200 us=18424.7 max_us=168.8 bytes=3774873600 name=cache_k_l0 (view) (permuted)
+NODEPROF op=PAD grp=1 ne=16,1025,1,1 ty=f32 s0op=NONE s0ty=f32 n=1920 us=7478.7 max_us=9.2 bytes=125829120 name=node_71
+NODEPROF op=VIEW grp=1 ne=16,24,1,1 ty=f32 s0op=MUL_MAT s0ty=f32 n=1920 us=6472.4 max_us=136.5 bytes=26726400 name= (view)
+NODEPROF op=CPY grp=1 ne=2048,1,1,1 ty=f32 s0op=NONE s0ty=f16 n=1600 us=9506.6 max_us=17.4 bytes=19660800 name=attn_inp_kq_mask (copy)
+NODEPROF op=MUL grp=3 ne=16,24,1,1 ty=f32 s0op=VIEW s0ty=f32 n=1920 us=6219.4 max_us=153.0 bytes=5898240 name=node_73
+NODEPROF op=VIEW grp=1 ne=1,24,1,1 ty=f32 s0op=MUL_MAT s0ty=f32 n=1920 us=6957.9 max_us=151.5 bytes=26726400 name= (view)
+NODEPROF op=MUL_MAT grp=1 ne=1025,24,1,1 ty=f32 s0op=PAD s0ty=f32 n=1920 us=8834.8 max_us=43.8 bytes=128901120 name=node_76
+NODEPROF op=SUB grp=9 ne=1025,24,1,1 ty=f32 s0op=MUL_MAT s0ty=f32 n=1920 us=23099.1 max_us=40.7 bytes=189112320 name=node_78
+NODEPROF op=FILL grp=1 ne=24,1,1,1 ty=f32 s0op=NONE s0ty=f32 n=40 us=87.2 max_us=2.5 bytes=3840 name=node_88
+NODEPROF op=VIEW grp=1 ne=3,2304,1,1 ty=f32 s0op=RESHAPE s0ty=f32 n=3840 us=20259.4 max_us=198.4 bytes=306708480 name=cache_r_l0 (reshaped) (view) (reshaped) (view)
+NODEPROF op=MUL_MAT grp=1 ne=3072,1,1,1 ty=f32 s0op=NONE s0ty=q8_0 n=1920 us=35533.6 max_us=47.1 bytes=14456586240 name=node_95
+NODEPROF op=FLASH_ATTN_EXT grp=1 ne=128,24,1,1 ty=f32 s0op=PERMUTE s0ty=f32 n=1920 us=56506.7 max_us=53.2 bytes=5528801280 name=node_89
+NODEPROF op=RESHAPE grp=1 ne=3072,1,1,1 ty=f32 s0op=FLASH_ATTN_EXT s0ty=f32 n=1920 us=35.5 max_us=2.9 bytes=23592960 name=kqv_out-0
+NODEPROF op=RESHAPE grp=1 ne=64,48,1,1 ty=f32 s0op=RESHAPE s0ty=f32 n=1920 us=706.5 max_us=23.0 bytes=23592960 name=kqv_out-0 (reshaped)
+NODEPROF op=MUL_MAT grp=1 ne=64,48,1,1 ty=f32 s0op=NONE s0ty=f32 n=1920 us=4493.2 max_us=3.4 bytes=55050240 name=node_93
+NODEPROF op=RESHAPE grp=1 ne=3072,1,1,1 ty=f32 s0op=MUL_MAT s0ty=f32 n=1920 us=1869.5 max_us=101.1 bytes=23592960 name= (reshaped)
+NODEPROF op=UNARY grp=2 ne=3072,1,1,1 ty=f32 s0op=MUL_MAT s0ty=f32 n=1920 us=4769.8 max_us=4.7 bytes=23592960 name=node_96
+NODEPROF op=MUL_MAT grp=1 ne=2304,1,1,1 ty=f32 s0op=NONE s0ty=q8_0 n=1920 us=35123.5 max_us=78.5 bytes=14462484480 name=node_98
+NODEPROF op=RESHAPE grp=1 ne=2304,1,1,1 ty=f32 s0op=MUL_MAT s0ty=f32 n=3880 us=8317.3 max_us=170.6 bytes=35758080 name= (reshaped)
+NODEPROF op=TRANSPOSE grp=1 ne=1,2304,1,1 ty=f32 s0op=RESHAPE s0ty=f32 n=3840 us=5088.7 max_us=115.9 bytes=35389440 name= (reshaped) (transposed)
+NODEPROF op=RESHAPE grp=1 ne=2304,1,1,1 ty=f32 s0op=MUL s0ty=f32 n=1960 us=6099.1 max_us=136.5 bytes=18063360 name=node_16 (reshaped)
+NODEPROF op=CONCAT grp=8 ne=4,2304,1,1 ty=f32 s0op=VIEW s0ty=f32 n=3840 us=25272.6 max_us=22.0 bytes=141557760 name=node_101
+NODEPROF op=RMS_NORM grp=1 ne=2304,1,1,1 ty=f32 s0op=RESHAPE s0ty=f32 n=4080 us=12327.6 max_us=11.6 bytes=37601280 name=node_110
+NODEPROF op=RESHAPE grp=1 ne=2304,1,1,1 ty=f32 s0op=SCALE s0ty=f32 n=320 us=1391.1 max_us=35.8 bytes=2949120 name=ffn_inp-0 (reshaped)
+NODEPROF op=CONCAT grp=1 ne=2304,2,1,1 ty=f32 s0op=RMS_NORM s0ty=f32 n=1560 us=5992.3 max_us=18.9 bytes=28753920 name=node_113
+NODEPROF op=MUL_MAT grp=1 ne=2,1,1,1 ty=f32 s0op=CONCAT s0ty=f32 n=520 us=2105.1 max_us=5.4 bytes=14376960 name=node_114
+NODEPROF op=TRANSPOSE grp=1 ne=2,2304,1,1 ty=f32 s0op=CONCAT s0ty=f32 n=1520 us=2133.9 max_us=89.6 bytes=28016640 name= (transposed)
+NODEPROF op=SOFT_MAX grp=1 ne=2,1,1,1 ty=f32 s0op=MUL_MAT s0ty=f32 n=520 us=2328.0 max_us=6.5 bytes=4160 name=node_115
+NODEPROF op=CONT grp=1 ne=2,2304,1,1 ty=f32 s0op=TRANSPOSE s0ty=f32 n=1520 us=8452.2 max_us=15.8 bytes=28016640 name= (transposed) (cont)
+NODEPROF op=MUL_MAT grp=1 ne=1,2304,1,1 ty=f32 s0op=SOFT_MAX s0ty=f32 n=3520 us=11384.6 max_us=10.6 bytes=112115200 name=node_118
+NODEPROF op=RMS_NORM grp=2 ne=2304,1,1,1 ty=f32 s0op=RESHAPE s0ty=f32 n=2240 us=9373.7 max_us=16.4 bytes=20643840 name=norm-0
+NODEPROF op=MUL_MAT grp=1 ne=128,1,1,1 ty=f32 s0op=NONE s0ty=f32 n=1920 us=11075.0 max_us=14.0 bytes=2282618880 name=ffn_moe_logits-0
+NODEPROF op=UNARY grp=12 ne=128,1,1,1 ty=f32 s0op=MUL_MAT s0ty=f32 n=1920 us=10634.5 max_us=32.8 bytes=983040 name=ffn_moe_probs-0
+NODEPROF op=MUL_MAT_ID grp=1 ne=2304,8,1,1 ty=f32 s0op=NONE s0ty=iq2_xxs n=1920 us=86149.7 max_us=108.5 bytes=336358993920 name=ffn_moe_gate_up-0
+NODEPROF op=VIEW grp=1 ne=1152,8,1,1 ty=f32 s0op=MUL_MAT_ID s0ty=f32 n=1920 us=35.8 max_us=0.1 bytes=141557760 name=ffn_moe_gate-0
+NODEPROF op=SCALE grp=10 ne=1152,8,1,1 ty=f32 s0op=VIEW s0ty=f32 n=1920 us=8637.3 max_us=9.1 bytes=132710400 name=node_138
+NODEPROF op=MUL_MAT_ID grp=1 ne=2304,8,1,1 ty=f32 s0op=NONE s0ty=q2_0 n=1360 us=38100.8 max_us=36.3 bytes=130000202240 name=ffn_moe_down-0
+NODEPROF op=MUL grp=16 ne=2304,8,1,1 ty=f32 s0op=MUL_MAT_ID s0ty=f32 n=1920 us=4975.7 max_us=83.1 bytes=141619200 name=ffn_moe_weighted-0
+NODEPROF op=RESHAPE grp=1 ne=2304,1,1,1 ty=f32 s0op=ADD s0ty=f32 n=5640 us=16230.8 max_us=153.4 bytes=51978240 name=ffn_moe_out-0 (reshaped)
+NODEPROF op=RESHAPE grp=1 ne=19968,1,1,1 ty=f32 s0op=NONE s0ty=f32 n=1880 us=1652.2 max_us=99.3 bytes=150159360 name=cache_r_l1 (reshaped)
+NODEPROF op=VIEW grp=1 ne=0,1,1,1 ty=f32 s0op=RESHAPE s0ty=f32 n=1880 us=1349.1 max_us=27.0 bytes=150159360 name=cache_r_l1 (reshaped) (view)
+NODEPROF op=ADD grp=1 ne=2304,1,1,1 ty=f32 s0op=SCALE s0ty=f32 n=320 us=676.2 max_us=2.9 bytes=5898240 name=l_out-0
+NODEPROF op=VIEW grp=1 ne=1,2304,1,1 ty=f32 s0op=MUL_MAT s0ty=f32 n=7960 us=55457.7 max_us=176.0 bytes=197222400 name= (view)
+NODEPROF op=CONT grp=1 ne=1,2304,1,1 ty=f32 s0op=VIEW s0ty=f32 n=7960 us=40463.0 max_us=144.0 bytes=197168640 name= (view) (cont)
+NODEPROF op=RESHAPE grp=1 ne=2304,1,1,1 ty=f32 s0op=CONT s0ty=f32 n=7960 us=23104.3 max_us=183.6 bytes=73359360 name= (view) (cont) (reshaped)
+NODEPROF op=ADD grp=1 ne=2304,1,1,1 ty=f32 s0op=ADD s0ty=f32 n=3200 us=6855.9 max_us=4.0 bytes=58982400 name=ffn_inp-1
+NODEPROF op=MUL_MAT_ID grp=1 ne=2304,8,1,1 ty=f32 s0op=NONE s0ty=iq4_nl n=560 us=17792.7 max_us=44.9 bytes=107038328320 name=ffn_moe_down-3
+NODEPROF op=MUL_MAT grp=1 ne=2,3,1,1 ty=f32 s0op=CONCAT s0ty=f32 n=40 us=433.2 max_us=12.9 bytes=1843200 name=node_919
+NODEPROF op=SOFT_MAX grp=1 ne=2,3,1,1 ty=f32 s0op=MUL_MAT s0ty=f32 n=40 us=174.7 max_us=5.3 bytes=960 name=node_920
+NODEPROF op=MUL_MAT grp=1 ne=3,2304,1,1 ty=f32 s0op=SOFT_MAX s0ty=f32 n=320 us=1049.8 max_us=4.3 bytes=10335360 name=node_923
+NODEPROF op=MUL_MAT grp=1 ne=32,1,1,1 ty=f32 s0op=NONE s0ty=q8_0 n=640 us=2717.3 max_us=7.2 bytes=56033280 name=node_929
+NODEPROF op=RESHAPE grp=1 ne=4,8,1,1 ty=f32 s0op=MUL_MAT s0ty=f32 n=640 us=5440.8 max_us=142.4 bytes=81920 name=node_929 (reshaped)
+NODEPROF op=VIEW grp=1 ne=1,8,1,1 ty=f32 s0op=RESHAPE s0ty=f32 n=2560 us=17154.7 max_us=165.1 bytes=327680 name=node_929 (reshaped) (view)
+NODEPROF op=CONCAT grp=5 ne=4,1024,1,1 ty=f32 s0op=VIEW s0ty=f32 n=480 us=2166.8 max_us=5.7 bytes=7864320 name=node_935
+NODEPROF op=RESHAPE grp=1 ne=1024,1,1,1 ty=f32 s0op=SSM_CONV s0ty=f32 n=640 us=1606.4 max_us=35.1 bytes=2621440 name=node_939 (reshaped)
+NODEPROF op=VIEW grp=1 ne=1,1024,1,1 ty=f32 s0op=CONCAT s0ty=f32 n=2560 us=16267.3 max_us=155.8 bytes=41943040 name=node_935 (view)
+NODEPROF op=TRANSPOSE grp=1 ne=1024,1,1,1 ty=f32 s0op=VIEW s0ty=f32 n=2560 us=20427.0 max_us=174.0 bytes=41912320 name=node_935 (view) (transposed)
+NODEPROF op=CONT grp=1 ne=1024,1,1,1 ty=f32 s0op=TRANSPOSE s0ty=f32 n=2560 us=12794.1 max_us=14.4 bytes=41912320 name=node_935 (view) (transposed) (cont)
+NODEPROF op=RESHAPE grp=1 ne=128,8,1,1 ty=f32 s0op=CONT s0ty=f32 n=2560 us=7281.5 max_us=133.0 bytes=10485760 name=node_935 (view) (transposed) (cont) (reshaped)
+NODEPROF op=MUL grp=1 ne=128,8,1,1 ty=f32 s0op=RESHAPE s0ty=f32 n=2560 us=10682.6 max_us=5.7 bytes=10782720 name=node_947
+NODEPROF op=RESHAPE grp=1 ne=1024,1,1,1 ty=f32 s0op=MUL s0ty=f32 n=2560 us=8660.2 max_us=145.3 bytes=10485760 name= (reshaped)
+NODEPROF op=ADD grp=1 ne=1024,1,1,1 ty=f32 s0op=RESHAPE s0ty=f32 n=640 us=1365.1 max_us=3.0 bytes=5242880 name=node_949
+NODEPROF op=ADD grp=1 ne=1024,1,1,1 ty=f32 s0op=ADD s0ty=f32 n=1920 us=4068.7 max_us=2.9 bytes=15728640 name=node_957
+NODEPROF op=ADD grp=7 ne=1024,1,1,1 ty=f32 s0op=MUL_MAT s0ty=f32 n=160 us=795.2 max_us=7.6 bytes=1310720 name=node_974
+NODEPROF op=CPY grp=1 ne=1,1,1,1 ty=f32 s0op=NONE s0ty=i32 n=40 us=247.3 max_us=7.6 bytes=320 name=inp_pos (copy)
+NODEPROF op=SCALE grp=1 ne=1,1,1,1 ty=f32 s0op=CPY s0ty=f32 n=40 us=90.3 max_us=2.7 bytes=160 name=node_1038
+NODEPROF op=SCALE grp=1 ne=1,1,1,1 ty=f32 s0op=SCALE s0ty=f32 n=40 us=93.5 max_us=2.8 bytes=160 name=node_1039
+NODEPROF op=CLAMP grp=1 ne=1,1,1,1 ty=f32 s0op=SCALE s0ty=f32 n=40 us=90.8 max_us=2.7 bytes=160 name=node_1040
+NODEPROF op=MUL grp=3 ne=128,24,1,1 ty=f32 s0op=VIEW s0ty=f32 n=1120 us=3621.5 max_us=15.4 bytes=27525120 name=node_1034
+NODEPROF op=ADD grp=2 ne=1024,1,1,1 ty=f32 s0op=MUL_MAT s0ty=f32 n=480 us=1169.9 max_us=3.2 bytes=3932160 name=node_1025
+NODEPROF op=LOG grp=1 ne=1,1,1,1 ty=f32 s0op=CLAMP s0ty=f32 n=40 us=95.7 max_us=7.2 bytes=160 name=node_1041
+NODEPROF op=SCALE grp=1 ne=1,1,1,1 ty=f32 s0op=LOG s0ty=f32 n=40 us=93.3 max_us=2.8 bytes=160 name=node_1042
+NODEPROF op=RESHAPE grp=1 ne=1,1,1,1 ty=f32 s0op=SCALE s0ty=f32 n=40 us=113.1 max_us=15.2 bytes=160 name= (reshaped)
+NODEPROF op=L2_NORM grp=2 ne=128,8,1,1 ty=f32 s0op=RESHAPE s0ty=f32 n=1120 us=3524.8 max_us=4.7 bytes=4587520 name=node_1049
+NODEPROF op=MUL grp=1 ne=128,24,1,1 ty=f32 s0op=SCALE s0ty=f32 n=320 us=811.6 max_us=15.6 bytes=3933440 name=Qcur-5
+NODEPROF op=RESHAPE grp=1 ne=128,24,1,1 ty=f32 s0op=MUL s0ty=f32 n=320 us=1118.8 max_us=27.1 bytes=3932160 name=Qcur-5 (reshaped)
+NODEPROF op=SET_ROWS grp=1 ne=1024,4096,1,1 ty=q4_0 s0op=VIEW s0ty=f32 n=640 us=3978.0 max_us=8.3 bytes=1512576000 name=cache_k_l5 (view)
+NODEPROF op=VIEW grp=1 ne=128,8,4096,1 ty=q4_0 s0op=NONE s0ty=q4_0 n=640 us=3615.5 max_us=159.1 bytes=1509949440 name=cache_k_l5 (view)
+NODEPROF op=PERMUTE grp=1 ne=128,4096,8,1 ty=q4_0 s0op=VIEW s0ty=q4_0 n=640 us=4545.4 max_us=127.1 bytes=1509949440 name=cache_k_l5 (view) (permuted)
+NODEPROF op=CPY grp=1 ne=4096,1,1,1 ty=f32 s0op=NONE s0ty=f16 n=320 us=1854.5 max_us=7.4 bytes=7864320 name=attn_inp_kq_mask (copy)
+NODEPROF op=MUL grp=1 ne=16,24,1,1 ty=f32 s0op=SCALE s0ty=f32 n=320 us=782.1 max_us=3.1 bytes=492800 name=Rcur-5
+NODEPROF op=CONCAT grp=1 ne=2304,3,1,1 ty=f32 s0op=CONCAT s0ty=f32 n=1440 us=5331.4 max_us=5.1 bytes=39813120 name=node_1294
+NODEPROF op=MUL_MAT grp=1 ne=3,1,1,1 ty=f32 s0op=CONCAT s0ty=f32 n=1320 us=5271.7 max_us=6.3 bytes=48660480 name=node_1295
+NODEPROF op=TRANSPOSE grp=1 ne=3,2304,1,1 ty=f32 s0op=CONCAT s0ty=f32 n=1440 us=5763.8 max_us=138.7 bytes=39813120 name= (transposed)
+NODEPROF op=SOFT_MAX grp=1 ne=3,1,1,1 ty=f32 s0op=MUL_MAT s0ty=f32 n=1320 us=5700.4 max_us=8.3 bytes=15840 name=node_1296
+NODEPROF op=CONT grp=1 ne=3,2304,1,1 ty=f32 s0op=TRANSPOSE s0ty=f32 n=1440 us=8162.0 max_us=8.3 bytes=39813120 name= (transposed) (cont)
+NODEPROF op=MUL_MAT grp=1 ne=3,3,1,1 ty=f32 s0op=CONCAT s0ty=f32 n=120 us=1311.9 max_us=13.2 bytes=6635520 name=node_2100
+NODEPROF op=SOFT_MAX grp=1 ne=3,3,1,1 ty=f32 s0op=MUL_MAT s0ty=f32 n=120 us=521.1 max_us=5.4 bytes=4320 name=node_2101
+NODEPROF op=CONCAT grp=1 ne=2304,3,1,1 ty=f32 s0op=RMS_NORM s0ty=f32 n=120 us=456.7 max_us=5.0 bytes=3317760 name=node_2465
+NODEPROF op=CONCAT grp=1 ne=2304,4,1,1 ty=f32 s0op=CONCAT s0ty=f32 n=1360 us=5146.9 max_us=5.1 bytes=50135040 name=node_2468
+NODEPROF op=MUL_MAT grp=1 ne=4,1,1,1 ty=f32 s0op=CONCAT s0ty=f32 n=1240 us=4991.0 max_us=5.4 bytes=57139200 name=node_2469
+NODEPROF op=TRANSPOSE grp=1 ne=4,2304,1,1 ty=f32 s0op=CONCAT s0ty=f32 n=1360 us=4999.5 max_us=136.1 bytes=50135040 name= (transposed)
+NODEPROF op=SOFT_MAX grp=1 ne=4,1,1,1 ty=f32 s0op=MUL_MAT s0ty=f32 n=1240 us=5382.5 max_us=6.0 bytes=19840 name=node_2470
+NODEPROF op=CONT grp=1 ne=4,2304,1,1 ty=f32 s0op=TRANSPOSE s0ty=f32 n=1360 us=7720.9 max_us=9.0 bytes=50135040 name= (transposed) (cont)
+NODEPROF op=MUL_MAT grp=1 ne=4,3,1,1 ty=f32 s0op=CONCAT s0ty=f32 n=120 us=1294.1 max_us=13.2 bytes=7741440 name=node_3274
+NODEPROF op=SOFT_MAX grp=1 ne=4,3,1,1 ty=f32 s0op=MUL_MAT s0ty=f32 n=120 us=508.1 max_us=5.5 bytes=5760 name=node_3275
+NODEPROF op=RESHAPE grp=1 ne=2304,1,1,1 ty=f32 s0op=RESHAPE s0ty=f32 n=7680 us=51488.4 max_us=167.6 bytes=70778880 name= (view) (cont) (reshaped) (reshaped)
+NODEPROF op=MUL_MAT grp=1 ne=2,4,1,1 ty=f32 s0op=CONCAT s0ty=f32 n=960 us=13753.2 max_us=18.7 bytes=53084160 name=node_3548
+NODEPROF op=SOFT_MAX grp=1 ne=2,4,1,1 ty=f32 s0op=MUL_MAT s0ty=f32 n=960 us=4453.5 max_us=131.5 bytes=30720 name=node_3549
+NODEPROF op=MUL_MAT grp=1 ne=4,2304,1,1 ty=f32 s0op=SOFT_MAX s0ty=f32 n=960 us=3078.4 max_us=9.9 bytes=17725440 name=node_3552
+NODEPROF op=CONCAT grp=1 ne=2304,2,1,1 ty=f32 s0op=RESHAPE s0ty=f32 n=3840 us=14253.9 max_us=10.0 bytes=70778880 name=node_3557
+NODEPROF op=RMS_NORM grp=1 ne=2304,2,1,1 ty=f32 s0op=CONCAT s0ty=f32 n=3840 us=11395.5 max_us=4.0 bytes=70778880 name=node_3558
+NODEPROF op=RESHAPE grp=1 ne=4608,1,1,1 ty=f32 s0op=RMS_NORM s0ty=f32 n=3840 us=16863.6 max_us=150.9 bytes=70778880 name= (reshaped)
+NODEPROF op=MUL_MAT grp=1 ne=64,1,1,1 ty=f32 s0op=NONE s0ty=q8_0 n=3840 us=20494.0 max_us=56.9 bytes=1274019840 name=node_3560
+NODEPROF op=MUL_MAT grp=1 ne=4608,1,1,1 ty=f32 s0op=NONE s0ty=q8_0 n=3840 us=26921.6 max_us=22.1 bytes=1204224000 name=node_3561
+NODEPROF op=VIEW grp=1 ne=2304,1,1,1 ty=f32 s0op=MUL_MAT s0ty=f32 n=3840 us=8306.1 max_us=149.9 bytes=70778880 name= (view)
+NODEPROF op=UNARY grp=9 ne=2304,1,1,1 ty=f32 s0op=VIEW s0ty=f32 n=3840 us=26321.0 max_us=62.7 bytes=35389440 name=node_3563
+NODEPROF op=RESHAPE grp=1 ne=128,24,1,1 ty=f32 s0op=SCALE s0ty=f32 n=800 us=1807.8 max_us=86.9 bytes=9830400 name=Qcur-24 (reshaped)
+NODEPROF op=CONCAT grp=1 ne=2304,4,1,1 ty=f32 s0op=RMS_NORM s0ty=f32 n=40 us=150.8 max_us=4.6 bytes=1474560 name=node_10401
+NODEPROF op=CONCAT grp=1 ne=2304,5,1,1 ty=f32 s0op=CONCAT s0ty=f32 n=480 us=1829.5 max_us=5.0 bytes=22118400 name=node_10404
+NODEPROF op=MUL_MAT grp=1 ne=5,1,1,1 ty=f32 s0op=CONCAT s0ty=f32 n=440 us=1772.6 max_us=8.7 bytes=24330240 name=node_10405
+NODEPROF op=TRANSPOSE grp=1 ne=5,2304,1,1 ty=f32 s0op=CONCAT s0ty=f32 n=480 us=1671.5 max_us=25.6 bytes=22118400 name= (transposed)
+NODEPROF op=SOFT_MAX grp=1 ne=5,1,1,1 ty=f32 s0op=MUL_MAT s0ty=f32 n=440 us=1941.8 max_us=5.9 bytes=8800 name=node_10406
+NODEPROF op=CONT grp=1 ne=5,2304,1,1 ty=f32 s0op=TRANSPOSE s0ty=f32 n=480 us=2779.5 max_us=28.1 bytes=22118400 name= (transposed) (cont)
+NODEPROF op=MUL_MAT grp=1 ne=5,3,1,1 ty=f32 s0op=CONCAT s0ty=f32 n=40 us=434.2 max_us=13.0 bytes=2949120 name=node_11210
+NODEPROF op=SOFT_MAX grp=1 ne=5,3,1,1 ty=f32 s0op=MUL_MAT s0ty=f32 n=40 us=171.0 max_us=5.0 bytes=2400 name=node_11211
+NODEPROF op=GET_ROWS grp=1 ne=2304,1,1,1 ty=f32 s0op=MUL s0ty=f32 n=40 us=129.3 max_us=4.0 bytes=368800 name=result_norm
+NODEPROF op=MUL_MAT grp=1 ne=201024,1,1,1 ty=f32 s0op=NONE s0ty=q6_K n=40 us=26989.9 max_us=744.5 bytes=15197783040 name=node_11470
+NODEPROF op=SCALE grp=1 ne=201024,1,1,1 ty=f32 s0op=MUL_MAT s0ty=f32 n=40 us=166.7 max_us=4.7 bytes=32163840 name=node_11471
+NODEPROF op=UNARY grp=1 ne=201024,1,1,1 ty=f32 s0op=SCALE s0ty=f32 n=40 us=180.9 max_us=5.3 bytes=32163840 name=node_11472
+NODEPROF op=SCALE grp=1 ne=201024,1,1,1 ty=f32 s0op=UNARY s0ty=f32 n=40 us=155.0 max_us=4.7 bytes=32163840 name=node_11473
+NODEPROF op=VIEW grp=1 ne=200058,1,1,1 ty=f32 s0op=SCALE s0ty=f32 n=40 us=0.8 max_us=0.1 bytes=32163840 name= (view)
+NODEPROF op=CONT grp=1 ne=200058,1,1,1 ty=f32 s0op=VIEW s0ty=f32 n=40 us=410.1 max_us=13.4 bytes=32009280 name=result_output
+NODEPROF_DUMP compute=56 nodes=11473 computes=48 from=8 to=55 groups_per_compute=6918.0 us_per_compute=39837.2
+NODEPROF op=FILL grp=1 ne=0,1,1,1 ty=f32 s0op=VIEW s0ty=f32 n=2304 us=7152.3 max_us=157.5 bytes=0 name=cache_r_l0 (reshaped) (view) (view)
+NODEPROF op=VIEW grp=1 ne=0,1,1,1 ty=i32 s0op=NONE s0ty=i32 n=48 us=259.2 max_us=19.9 bytes=192 name=rs_s_copy (view)
+NODEPROF op=RMS_NORM grp=4 ne=2304,1,1,1 ty=f32 s0op=NONE s0ty=f32 n=48 us=369.6 max_us=9.6 bytes=442368 name=norm
+NODEPROF op=GET_ROWS grp=1 ne=19968,0,1,1 ty=f32 s0op=RESHAPE s0ty=f32 n=2304 us=12071.7 max_us=157.0 bytes=184025088 name=node_5
+NODEPROF op=VIEW grp=1 ne=19968,0,1,1 ty=f32 s0op=GET_ROWS s0ty=f32 n=4608 us=30699.3 max_us=229.1 bytes=0 name= (view)
+NODEPROF op=VIEW grp=1 ne=19968,0,1,1 ty=f32 s0op=RESHAPE s0ty=f32 n=2304 us=13085.8 max_us=178.7 bytes=184025088 name=cache_r_l0 (reshaped) (view)
+NODEPROF op=MUL_MAT grp=1 ne=1024,1,1,1 ty=f32 s0op=NONE s0ty=q8_0 n=4608 us=40269.3 max_us=13.8 bytes=11593580544 name=node_19
+NODEPROF op=RESHAPE grp=1 ne=1024,1,1,1 ty=f32 s0op=MUL_MAT s0ty=f32 n=4608 us=5658.2 max_us=112.4 bytes=18874368 name= (reshaped)
+NODEPROF op=TRANSPOSE grp=1 ne=1,1024,1,1 ty=f32 s0op=RESHAPE s0ty=f32 n=4608 us=27370.5 max_us=192.8 bytes=18874368 name= (reshaped) (transposed)
+NODEPROF op=CPY grp=1 ne=19968,0,1,1 ty=f32 s0op=VIEW s0ty=f32 n=4608 us=32717.9 max_us=220.4 bytes=0 name=cache_r_l0 (reshaped) (view) (copy of  (view))
+NODEPROF op=VIEW grp=1 ne=19968,1,1,1 ty=f32 s0op=RESHAPE s0ty=f32 n=2304 us=15801.9 max_us=176.2 bytes=184025088 name=cache_r_l0 (reshaped) (view)
+NODEPROF op=VIEW grp=1 ne=19968,0,1,1 ty=f32 s0op=NONE s0ty=f32 n=2304 us=22510.8 max_us=187.6 bytes=184025088 name=cache_r_l0 (view)
+NODEPROF op=RESHAPE grp=1 ne=3,6656,1,1 ty=f32 s0op=VIEW s0ty=f32 n=2304 us=22584.5 max_us=189.4 bytes=184025088 name=cache_r_l0 (reshaped) (view) (reshaped)
+NODEPROF op=VIEW grp=1 ne=3,1024,1,1 ty=f32 s0op=RESHAPE s0ty=f32 n=4608 us=29525.8 max_us=158.6 bytes=368050176 name=cache_r_l0 (reshaped) (view) (reshaped) (view)
+NODEPROF op=CONCAT grp=8 ne=4,1024,1,1 ty=f32 s0op=VIEW s0ty=f32 n=2880 us=19615.3 max_us=11.1 bytes=47185920 name=node_22
+NODEPROF op=MUL_MAT grp=1 ne=3480,1,1,1 ty=f32 s0op=NONE s0ty=q8_0 n=2304 us=47928.4 max_us=37.1 bytes=19649101824 name=node_42
+NODEPROF op=VIEW grp=1 ne=128,24,1,1 ty=f32 s0op=MUL_MAT s0ty=f32 n=2304 us=151.3 max_us=36.3 bytes=32071680 name= (view)
+NODEPROF op=RESHAPE grp=1 ne=128,8,1,1 ty=f32 s0op=SCALE s0ty=f32 n=6912 us=30267.3 max_us=163.7 bytes=28311552 name=node_29 (reshaped)
+NODEPROF op=CONCAT grp=14 ne=4,1024,1,1 ty=f32 s0op=VIEW s0ty=f32 n=960 us=9708.3 max_us=14.7 bytes=15728640 name=node_34
+NODEPROF op=MUL_MAT grp=1 ne=128,24,1,1 ty=f32 s0op=NONE s0ty=f32 n=2304 us=6456.2 max_us=4.1 bytes=179306496 name=node_48
+NODEPROF op=RESHAPE grp=1 ne=128,24,1,1 ty=f32 s0op=MUL_MAT s0ty=f32 n=2304 us=9667.2 max_us=133.0 bytes=28311552 name= (reshaped)
+NODEPROF op=MUL_MAT grp=1 ne=128,8,1,1 ty=f32 s0op=NONE s0ty=f32 n=2304 us=6634.1 max_us=4.1 bytes=160432128 name=node_54
+NODEPROF op=RESHAPE grp=1 ne=128,8,1,1 ty=f32 s0op=MUL_MAT s0ty=f32 n=4608 us=19543.1 max_us=226.8 bytes=18874368 name= (reshaped)
+NODEPROF op=RMS_NORM grp=1 ne=128,8,1,1 ty=f32 s0op=RESHAPE s0ty=f32 n=2304 us=6727.2 max_us=10.8 bytes=9437184 name=Vcur-0
+NODEPROF op=RESHAPE grp=1 ne=64,16,1,1 ty=f32 s0op=RMS_NORM s0ty=f32 n=2304 us=9152.5 max_us=128.6 bytes=9437184 name=Vcur-0 (reshaped)
+NODEPROF op=VIEW grp=1 ne=1024,1,1,1 ty=f32 s0op=RESHAPE s0ty=f32 n=4608 us=30597.5 max_us=166.0 bytes=18874368 name= (reshaped) (view)
+NODEPROF op=VIEW grp=1 ne=128,24,1,1 ty=f32 s0op=RESHAPE s0ty=f32 n=2304 us=19929.5 max_us=180.5 bytes=28311552 name= (reshaped) (view)
+NODEPROF op=PERMUTE grp=1 ne=128,1,24,1 ty=f32 s0op=VIEW s0ty=f32 n=2304 us=23323.5 max_us=181.0 bytes=28311552 name= (reshaped) (view) (permuted)
+NODEPROF op=MUL_MAT grp=1 ne=64,16,1,1 ty=f32 s0op=NONE s0ty=f32 n=2304 us=5847.6 max_us=5.3 bytes=47185920 name=node_59
+NODEPROF op=SET_ROWS grp=1 ne=1024,2048,1,1 ty=q4_0 s0op=VIEW s0ty=f32 n=3840 us=25808.1 max_us=44.7 bytes=4545607680 name=cache_k_l0 (view)
+NODEPROF op=VIEW grp=1 ne=128,8,2048,1 ty=q4_0 s0op=NONE s0ty=q4_0 n=3840 us=18776.3 max_us=172.3 bytes=4529848320 name=cache_k_l0 (view)
+NODEPROF op=PERMUTE grp=1 ne=128,2048,8,1 ty=q4_0 s0op=VIEW s0ty=q4_0 n=3840 us=22384.6 max_us=168.8 bytes=4529848320 name=cache_k_l0 (view) (permuted)
+NODEPROF op=PAD grp=1 ne=16,1025,1,1 ty=f32 s0op=NONE s0ty=f32 n=2304 us=9308.9 max_us=9.2 bytes=150994944 name=node_71
+NODEPROF op=VIEW grp=1 ne=16,24,1,1 ty=f32 s0op=MUL_MAT s0ty=f32 n=2304 us=8047.5 max_us=136.5 bytes=32071680 name= (view)
+NODEPROF op=CPY grp=1 ne=2048,1,1,1 ty=f32 s0op=NONE s0ty=f16 n=1920 us=11833.4 max_us=17.4 bytes=23592960 name=attn_inp_kq_mask (copy)
+NODEPROF op=MUL grp=3 ne=16,24,1,1 ty=f32 s0op=VIEW s0ty=f32 n=2304 us=7737.9 max_us=153.0 bytes=7077888 name=node_73
+NODEPROF op=VIEW grp=1 ne=1,24,1,1 ty=f32 s0op=MUL_MAT s0ty=f32 n=2304 us=8376.5 max_us=151.5 bytes=32071680 name= (view)
+NODEPROF op=MUL_MAT grp=1 ne=1025,24,1,1 ty=f32 s0op=PAD s0ty=f32 n=2304 us=11112.7 max_us=43.8 bytes=154681344 name=node_76
+NODEPROF op=SUB grp=9 ne=1025,24,1,1 ty=f32 s0op=MUL_MAT s0ty=f32 n=2304 us=29006.5 max_us=44.1 bytes=226934784 name=node_78
+NODEPROF op=FILL grp=1 ne=24,1,1,1 ty=f32 s0op=NONE s0ty=f32 n=48 us=109.7 max_us=3.2 bytes=4608 name=node_88
+NODEPROF op=VIEW grp=1 ne=3,2304,1,1 ty=f32 s0op=RESHAPE s0ty=f32 n=4608 us=22999.5 max_us=198.4 bytes=368050176 name=cache_r_l0 (reshaped) (view) (reshaped) (view)
+NODEPROF op=MUL_MAT grp=1 ne=3072,1,1,1 ty=f32 s0op=NONE s0ty=q8_0 n=2304 us=43615.0 max_us=47.1 bytes=17347903488 name=node_95
+NODEPROF op=FLASH_ATTN_EXT grp=1 ne=128,24,1,1 ty=f32 s0op=PERMUTE s0ty=f32 n=2304 us=70934.3 max_us=53.8 bytes=6634561536 name=node_89
+NODEPROF op=RESHAPE grp=1 ne=3072,1,1,1 ty=f32 s0op=FLASH_ATTN_EXT s0ty=f32 n=2304 us=42.3 max_us=2.9 bytes=28311552 name=kqv_out-0
+NODEPROF op=RESHAPE grp=1 ne=64,48,1,1 ty=f32 s0op=RESHAPE s0ty=f32 n=2304 us=762.0 max_us=23.0 bytes=28311552 name=kqv_out-0 (reshaped)
+NODEPROF op=MUL_MAT grp=1 ne=64,48,1,1 ty=f32 s0op=NONE s0ty=f32 n=2304 us=5621.5 max_us=3.6 bytes=66060288 name=node_93
+NODEPROF op=RESHAPE grp=1 ne=3072,1,1,1 ty=f32 s0op=MUL_MAT s0ty=f32 n=2304 us=1881.6 max_us=101.1 bytes=28311552 name= (reshaped)
+NODEPROF op=UNARY grp=2 ne=3072,1,1,1 ty=f32 s0op=MUL_MAT s0ty=f32 n=2304 us=5974.8 max_us=4.7 bytes=28311552 name=node_96
+NODEPROF op=MUL_MAT grp=1 ne=2304,1,1,1 ty=f32 s0op=NONE s0ty=q8_0 n=2304 us=43115.0 max_us=78.5 bytes=17354981376 name=node_98
+NODEPROF op=RESHAPE grp=1 ne=2304,1,1,1 ty=f32 s0op=MUL_MAT s0ty=f32 n=4656 us=9854.1 max_us=170.6 bytes=42909696 name= (reshaped)
+NODEPROF op=TRANSPOSE grp=1 ne=1,2304,1,1 ty=f32 s0op=RESHAPE s0ty=f32 n=4608 us=5327.4 max_us=115.9 bytes=42467328 name= (reshaped) (transposed)
+NODEPROF op=RESHAPE grp=1 ne=2304,1,1,1 ty=f32 s0op=MUL s0ty=f32 n=2352 us=6965.4 max_us=136.5 bytes=21676032 name=node_16 (reshaped)
+NODEPROF op=CONCAT grp=8 ne=4,2304,1,1 ty=f32 s0op=VIEW s0ty=f32 n=4608 us=31679.7 max_us=22.0 bytes=169869312 name=node_101
+NODEPROF op=RMS_NORM grp=1 ne=2304,1,1,1 ty=f32 s0op=RESHAPE s0ty=f32 n=4896 us=15466.0 max_us=11.6 bytes=45121536 name=node_110
+NODEPROF op=RESHAPE grp=1 ne=2304,1,1,1 ty=f32 s0op=SCALE s0ty=f32 n=384 us=1544.9 max_us=35.8 bytes=3538944 name=ffn_inp-0 (reshaped)
+NODEPROF op=CONCAT grp=1 ne=2304,2,1,1 ty=f32 s0op=RMS_NORM s0ty=f32 n=1872 us=7501.6 max_us=18.9 bytes=34504704 name=node_113
+NODEPROF op=MUL_MAT grp=1 ne=2,1,1,1 ty=f32 s0op=CONCAT s0ty=f32 n=624 us=2654.3 max_us=6.1 bytes=17252352 name=node_114
+NODEPROF op=TRANSPOSE grp=1 ne=2,2304,1,1 ty=f32 s0op=CONCAT s0ty=f32 n=1824 us=2607.7 max_us=89.6 bytes=33619968 name= (transposed)
+NODEPROF op=SOFT_MAX grp=1 ne=2,1,1,1 ty=f32 s0op=MUL_MAT s0ty=f32 n=624 us=2916.0 max_us=6.5 bytes=4992 name=node_115
+NODEPROF op=CONT grp=1 ne=2,2304,1,1 ty=f32 s0op=TRANSPOSE s0ty=f32 n=1824 us=10564.5 max_us=15.8 bytes=33619968 name= (transposed) (cont)
+NODEPROF op=MUL_MAT grp=1 ne=1,2304,1,1 ty=f32 s0op=SOFT_MAX s0ty=f32 n=4224 us=14269.5 max_us=10.6 bytes=134538240 name=node_118
+NODEPROF op=RMS_NORM grp=2 ne=2304,1,1,1 ty=f32 s0op=RESHAPE s0ty=f32 n=2688 us=11733.1 max_us=16.4 bytes=24772608 name=norm-0
+NODEPROF op=MUL_MAT grp=1 ne=128,1,1,1 ty=f32 s0op=NONE s0ty=f32 n=2304 us=13740.7 max_us=14.0 bytes=2739142656 name=ffn_moe_logits-0
+NODEPROF op=UNARY grp=12 ne=128,1,1,1 ty=f32 s0op=MUL_MAT s0ty=f32 n=2304 us=13279.4 max_us=32.8 bytes=1179648 name=ffn_moe_probs-0
+NODEPROF op=MUL_MAT_ID grp=1 ne=2304,8,1,1 ty=f32 s0op=NONE s0ty=iq2_xxs n=2304 us=108271.7 max_us=108.5 bytes=403630792704 name=ffn_moe_gate_up-0
+NODEPROF op=VIEW grp=1 ne=1152,8,1,1 ty=f32 s0op=MUL_MAT_ID s0ty=f32 n=2304 us=41.7 max_us=0.1 bytes=169869312 name=ffn_moe_gate-0
+NODEPROF op=SCALE grp=10 ne=1152,8,1,1 ty=f32 s0op=VIEW s0ty=f32 n=2304 us=10774.6 max_us=9.1 bytes=159252480 name=node_138
+NODEPROF op=MUL_MAT_ID grp=1 ne=2304,8,1,1 ty=f32 s0op=NONE s0ty=q2_0 n=1632 us=47771.0 max_us=38.6 bytes=156000242688 name=ffn_moe_down-0
+NODEPROF op=MUL grp=16 ne=2304,8,1,1 ty=f32 s0op=MUL_MAT_ID s0ty=f32 n=2304 us=6214.5 max_us=83.1 bytes=169943040 name=ffn_moe_weighted-0
+NODEPROF op=RESHAPE grp=1 ne=2304,1,1,1 ty=f32 s0op=ADD s0ty=f32 n=6768 us=17493.0 max_us=153.4 bytes=62373888 name=ffn_moe_out-0 (reshaped)
+NODEPROF op=RESHAPE grp=1 ne=19968,1,1,1 ty=f32 s0op=NONE s0ty=f32 n=2256 us=1999.4 max_us=99.3 bytes=180191232 name=cache_r_l1 (reshaped)
+NODEPROF op=VIEW grp=1 ne=0,1,1,1 ty=f32 s0op=RESHAPE s0ty=f32 n=2256 us=1741.5 max_us=27.0 bytes=180191232 name=cache_r_l1 (reshaped) (view)
+NODEPROF op=ADD grp=1 ne=2304,1,1,1 ty=f32 s0op=SCALE s0ty=f32 n=384 us=848.9 max_us=3.1 bytes=7077888 name=l_out-0
+NODEPROF op=VIEW grp=1 ne=1,2304,1,1 ty=f32 s0op=MUL_MAT s0ty=f32 n=9552 us=65167.2 max_us=176.0 bytes=236666880 name= (view)
+NODEPROF op=CONT grp=1 ne=1,2304,1,1 ty=f32 s0op=VIEW s0ty=f32 n=9552 us=50603.5 max_us=144.0 bytes=236602368 name= (view) (cont)
+NODEPROF op=RESHAPE grp=1 ne=2304,1,1,1 ty=f32 s0op=CONT s0ty=f32 n=9552 us=27135.6 max_us=183.6 bytes=88031232 name= (view) (cont) (reshaped)
+NODEPROF op=ADD grp=1 ne=2304,1,1,1 ty=f32 s0op=ADD s0ty=f32 n=3840 us=8580.3 max_us=4.0 bytes=70778880 name=ffn_inp-1
+NODEPROF op=MUL_MAT_ID grp=1 ne=2304,8,1,1 ty=f32 s0op=NONE s0ty=iq4_nl n=672 us=22314.8 max_us=44.9 bytes=128445993984 name=ffn_moe_down-3
+NODEPROF op=MUL_MAT grp=1 ne=2,3,1,1 ty=f32 s0op=CONCAT s0ty=f32 n=48 us=541.9 max_us=14.1 bytes=2211840 name=node_919
+NODEPROF op=SOFT_MAX grp=1 ne=2,3,1,1 ty=f32 s0op=MUL_MAT s0ty=f32 n=48 us=218.2 max_us=5.7 bytes=1152 name=node_920
+NODEPROF op=MUL_MAT grp=1 ne=3,2304,1,1 ty=f32 s0op=SOFT_MAX s0ty=f32 n=384 us=1315.3 max_us=4.6 bytes=12402432 name=node_923
+NODEPROF op=MUL_MAT grp=1 ne=32,1,1,1 ty=f32 s0op=NONE s0ty=q8_0 n=768 us=3413.0 max_us=7.2 bytes=67239936 name=node_929
+NODEPROF op=RESHAPE grp=1 ne=4,8,1,1 ty=f32 s0op=MUL_MAT s0ty=f32 n=768 us=6968.8 max_us=170.3 bytes=98304 name=node_929 (reshaped)
+NODEPROF op=VIEW grp=1 ne=1,8,1,1 ty=f32 s0op=RESHAPE s0ty=f32 n=3072 us=20522.4 max_us=165.1 bytes=393216 name=node_929 (reshaped) (view)
+NODEPROF op=CONCAT grp=5 ne=4,1024,1,1 ty=f32 s0op=VIEW s0ty=f32 n=576 us=2723.4 max_us=6.2 bytes=9437184 name=node_935
+NODEPROF op=RESHAPE grp=1 ne=1024,1,1,1 ty=f32 s0op=SSM_CONV s0ty=f32 n=768 us=1825.2 max_us=35.1 bytes=3145728 name=node_939 (reshaped)
+NODEPROF op=VIEW grp=1 ne=1,1024,1,1 ty=f32 s0op=CONCAT s0ty=f32 n=3072 us=19654.7 max_us=155.8 bytes=50331648 name=node_935 (view)
+NODEPROF op=TRANSPOSE grp=1 ne=1024,1,1,1 ty=f32 s0op=VIEW s0ty=f32 n=3072 us=24334.6 max_us=174.0 bytes=50294784 name=node_935 (view) (transposed)
+NODEPROF op=CONT grp=1 ne=1024,1,1,1 ty=f32 s0op=TRANSPOSE s0ty=f32 n=3072 us=16035.5 max_us=14.4 bytes=50294784 name=node_935 (view) (transposed) (cont)
+NODEPROF op=RESHAPE grp=1 ne=128,8,1,1 ty=f32 s0op=CONT s0ty=f32 n=3072 us=8520.0 max_us=133.0 bytes=12582912 name=node_935 (view) (transposed) (cont) (reshaped)
+NODEPROF op=MUL grp=1 ne=128,8,1,1 ty=f32 s0op=RESHAPE s0ty=f32 n=3072 us=13355.3 max_us=6.3 bytes=12939264 name=node_947
+NODEPROF op=RESHAPE grp=1 ne=1024,1,1,1 ty=f32 s0op=MUL s0ty=f32 n=3072 us=10287.7 max_us=145.3 bytes=12582912 name= (reshaped)
+NODEPROF op=ADD grp=1 ne=1024,1,1,1 ty=f32 s0op=RESHAPE s0ty=f32 n=768 us=1711.7 max_us=3.1 bytes=6291456 name=node_949
+NODEPROF op=ADD grp=1 ne=1024,1,1,1 ty=f32 s0op=ADD s0ty=f32 n=2304 us=5096.7 max_us=3.1 bytes=18874368 name=node_957
+NODEPROF op=ADD grp=7 ne=1024,1,1,1 ty=f32 s0op=MUL_MAT s0ty=f32 n=192 us=999.5 max_us=8.5 bytes=1572864 name=node_974
+NODEPROF op=CPY grp=1 ne=1,1,1,1 ty=f32 s0op=NONE s0ty=i32 n=48 us=306.2 max_us=8.0 bytes=384 name=inp_pos (copy)
+NODEPROF op=SCALE grp=1 ne=1,1,1,1 ty=f32 s0op=CPY s0ty=f32 n=48 us=113.1 max_us=3.0 bytes=192 name=node_1038
+NODEPROF op=SCALE grp=1 ne=1,1,1,1 ty=f32 s0op=SCALE s0ty=f32 n=48 us=116.2 max_us=2.9 bytes=192 name=node_1039
+NODEPROF op=CLAMP grp=1 ne=1,1,1,1 ty=f32 s0op=SCALE s0ty=f32 n=48 us=112.9 max_us=3.1 bytes=192 name=node_1040
+NODEPROF op=MUL grp=3 ne=128,24,1,1 ty=f32 s0op=VIEW s0ty=f32 n=1344 us=4530.6 max_us=15.4 bytes=33030144 name=node_1034
+NODEPROF op=ADD grp=2 ne=1024,1,1,1 ty=f32 s0op=MUL_MAT s0ty=f32 n=576 us=1466.0 max_us=3.4 bytes=4718592 name=node_1025
+NODEPROF op=LOG grp=1 ne=1,1,1,1 ty=f32 s0op=CLAMP s0ty=f32 n=48 us=118.4 max_us=7.2 bytes=192 name=node_1041
+NODEPROF op=SCALE grp=1 ne=1,1,1,1 ty=f32 s0op=LOG s0ty=f32 n=48 us=116.0 max_us=3.0 bytes=192 name=node_1042
+NODEPROF op=RESHAPE grp=1 ne=1,1,1,1 ty=f32 s0op=SCALE s0ty=f32 n=48 us=155.1 max_us=15.2 bytes=192 name= (reshaped)
+NODEPROF op=L2_NORM grp=2 ne=128,8,1,1 ty=f32 s0op=RESHAPE s0ty=f32 n=1344 us=4423.7 max_us=4.7 bytes=5505024 name=node_1049
+NODEPROF op=MUL grp=1 ne=128,24,1,1 ty=f32 s0op=SCALE s0ty=f32 n=384 us=1009.3 max_us=15.6 bytes=4720128 name=Qcur-5
+NODEPROF op=RESHAPE grp=1 ne=128,24,1,1 ty=f32 s0op=MUL s0ty=f32 n=384 us=1354.6 max_us=27.1 bytes=4718592 name=Qcur-5 (reshaped)
+NODEPROF op=SET_ROWS grp=1 ne=1024,4096,1,1 ty=q4_0 s0op=VIEW s0ty=f32 n=768 us=4976.5 max_us=8.8 bytes=1815091200 name=cache_k_l5 (view)
+NODEPROF op=VIEW grp=1 ne=128,8,4096,1 ty=q4_0 s0op=NONE s0ty=q4_0 n=768 us=4265.0 max_us=159.1 bytes=1811939328 name=cache_k_l5 (view)
+NODEPROF op=PERMUTE grp=1 ne=128,4096,8,1 ty=q4_0 s0op=VIEW s0ty=q4_0 n=768 us=5427.9 max_us=127.1 bytes=1811939328 name=cache_k_l5 (view) (permuted)
+NODEPROF op=CPY grp=1 ne=4096,1,1,1 ty=f32 s0op=NONE s0ty=f16 n=384 us=2308.6 max_us=7.7 bytes=9437184 name=attn_inp_kq_mask (copy)
+NODEPROF op=MUL grp=1 ne=16,24,1,1 ty=f32 s0op=SCALE s0ty=f32 n=384 us=978.2 max_us=3.3 bytes=591360 name=Rcur-5
+NODEPROF op=CONCAT grp=1 ne=2304,3,1,1 ty=f32 s0op=CONCAT s0ty=f32 n=1728 us=6685.6 max_us=5.4 bytes=47775744 name=node_1294
+NODEPROF op=MUL_MAT grp=1 ne=3,1,1,1 ty=f32 s0op=CONCAT s0ty=f32 n=1584 us=6634.9 max_us=6.3 bytes=58392576 name=node_1295
+NODEPROF op=TRANSPOSE grp=1 ne=3,2304,1,1 ty=f32 s0op=CONCAT s0ty=f32 n=1728 us=6629.8 max_us=138.7 bytes=47775744 name= (transposed)
+NODEPROF op=SOFT_MAX grp=1 ne=3,1,1,1 ty=f32 s0op=MUL_MAT s0ty=f32 n=1584 us=7134.2 max_us=8.3 bytes=19008 name=node_1296
+NODEPROF op=CONT grp=1 ne=3,2304,1,1 ty=f32 s0op=TRANSPOSE s0ty=f32 n=1728 us=10236.7 max_us=8.3 bytes=47775744 name= (transposed) (cont)
+NODEPROF op=MUL_MAT grp=1 ne=3,3,1,1 ty=f32 s0op=CONCAT s0ty=f32 n=144 us=1637.2 max_us=14.3 bytes=7962624 name=node_2100
+NODEPROF op=SOFT_MAX grp=1 ne=3,3,1,1 ty=f32 s0op=MUL_MAT s0ty=f32 n=144 us=651.8 max_us=5.8 bytes=5184 name=node_2101
+NODEPROF op=CONCAT grp=1 ne=2304,3,1,1 ty=f32 s0op=RMS_NORM s0ty=f32 n=144 us=571.0 max_us=5.4 bytes=3981312 name=node_2465
+NODEPROF op=CONCAT grp=1 ne=2304,4,1,1 ty=f32 s0op=CONCAT s0ty=f32 n=1632 us=6443.6 max_us=6.5 bytes=60162048 name=node_2468
+NODEPROF op=MUL_MAT grp=1 ne=4,1,1,1 ty=f32 s0op=CONCAT s0ty=f32 n=1488 us=6277.8 max_us=5.8 bytes=68567040 name=node_2469
+NODEPROF op=TRANSPOSE grp=1 ne=4,2304,1,1 ty=f32 s0op=CONCAT s0ty=f32 n=1632 us=5985.6 max_us=136.1 bytes=60162048 name= (transposed)
+NODEPROF op=SOFT_MAX grp=1 ne=4,1,1,1 ty=f32 s0op=MUL_MAT s0ty=f32 n=1488 us=6734.3 max_us=6.5 bytes=23808 name=node_2470
+NODEPROF op=CONT grp=1 ne=4,2304,1,1 ty=f32 s0op=TRANSPOSE s0ty=f32 n=1632 us=9683.3 max_us=20.9 bytes=60162048 name= (transposed) (cont)
+NODEPROF op=MUL_MAT grp=1 ne=4,3,1,1 ty=f32 s0op=CONCAT s0ty=f32 n=144 us=1618.7 max_us=14.1 bytes=9289728 name=node_3274
+NODEPROF op=SOFT_MAX grp=1 ne=4,3,1,1 ty=f32 s0op=MUL_MAT s0ty=f32 n=144 us=634.7 max_us=5.9 bytes=6912 name=node_3275
+NODEPROF op=RESHAPE grp=1 ne=2304,1,1,1 ty=f32 s0op=RESHAPE s0ty=f32 n=9216 us=61877.2 max_us=167.6 bytes=84934656 name= (view) (cont) (reshaped) (reshaped)
+NODEPROF op=MUL_MAT grp=1 ne=2,4,1,1 ty=f32 s0op=CONCAT s0ty=f32 n=1152 us=17145.8 max_us=19.0 bytes=63700992 name=node_3548
+NODEPROF op=SOFT_MAX grp=1 ne=2,4,1,1 ty=f32 s0op=MUL_MAT s0ty=f32 n=1152 us=5524.2 max_us=131.5 bytes=36864 name=node_3549
+NODEPROF op=MUL_MAT grp=1 ne=4,2304,1,1 ty=f32 s0op=SOFT_MAX s0ty=f32 n=1152 us=3854.2 max_us=9.9 bytes=21270528 name=node_3552
+NODEPROF op=CONCAT grp=1 ne=2304,2,1,1 ty=f32 s0op=RESHAPE s0ty=f32 n=4608 us=17890.4 max_us=10.0 bytes=84934656 name=node_3557
+NODEPROF op=RMS_NORM grp=1 ne=2304,2,1,1 ty=f32 s0op=CONCAT s0ty=f32 n=4608 us=14355.2 max_us=16.0 bytes=84934656 name=node_3558
+NODEPROF op=RESHAPE grp=1 ne=4608,1,1,1 ty=f32 s0op=RMS_NORM s0ty=f32 n=4608 us=20478.7 max_us=150.9 bytes=84934656 name= (reshaped)
+NODEPROF op=MUL_MAT grp=1 ne=64,1,1,1 ty=f32 s0op=NONE s0ty=q8_0 n=4608 us=25625.3 max_us=56.9 bytes=1528823808 name=node_3560
+NODEPROF op=MUL_MAT grp=1 ne=4608,1,1,1 ty=f32 s0op=NONE s0ty=q8_0 n=4608 us=34000.7 max_us=22.1 bytes=1445068800 name=node_3561
+NODEPROF op=VIEW grp=1 ne=2304,1,1,1 ty=f32 s0op=MUL_MAT s0ty=f32 n=4608 us=9276.6 max_us=149.9 bytes=84934656 name= (view)
+NODEPROF op=UNARY grp=9 ne=2304,1,1,1 ty=f32 s0op=VIEW s0ty=f32 n=4608 us=33042.5 max_us=62.7 bytes=42467328 name=node_3563
+NODEPROF op=RESHAPE grp=1 ne=128,24,1,1 ty=f32 s0op=SCALE s0ty=f32 n=960 us=1974.8 max_us=86.9 bytes=11796480 name=Qcur-24 (reshaped)
+NODEPROF op=CONCAT grp=1 ne=2304,4,1,1 ty=f32 s0op=RMS_NORM s0ty=f32 n=48 us=188.2 max_us=4.9 bytes=1769472 name=node_10401
+NODEPROF op=CONCAT grp=1 ne=2304,5,1,1 ty=f32 s0op=CONCAT s0ty=f32 n=576 us=2294.1 max_us=5.5 bytes=26542080 name=node_10404
+NODEPROF op=MUL_MAT grp=1 ne=5,1,1,1 ty=f32 s0op=CONCAT s0ty=f32 n=528 us=2227.8 max_us=8.7 bytes=29196288 name=node_10405
+NODEPROF op=TRANSPOSE grp=1 ne=5,2304,1,1 ty=f32 s0op=CONCAT s0ty=f32 n=576 us=1959.6 max_us=25.6 bytes=26542080 name= (transposed)
+NODEPROF op=SOFT_MAX grp=1 ne=5,1,1,1 ty=f32 s0op=MUL_MAT s0ty=f32 n=528 us=2427.7 max_us=6.2 bytes=10560 name=node_10406
+NODEPROF op=CONT grp=1 ne=5,2304,1,1 ty=f32 s0op=TRANSPOSE s0ty=f32 n=576 us=3478.8 max_us=28.1 bytes=26542080 name= (transposed) (cont)
+NODEPROF op=MUL_MAT grp=1 ne=5,3,1,1 ty=f32 s0op=CONCAT s0ty=f32 n=48 us=542.7 max_us=14.1 bytes=3538944 name=node_11210
+NODEPROF op=SOFT_MAX grp=1 ne=5,3,1,1 ty=f32 s0op=MUL_MAT s0ty=f32 n=48 us=215.1 max_us=5.8 bytes=2880 name=node_11211
+NODEPROF op=GET_ROWS grp=1 ne=2304,1,1,1 ty=f32 s0op=MUL s0ty=f32 n=48 us=161.9 max_us=4.3 bytes=442560 name=result_norm
+NODEPROF op=MUL_MAT grp=1 ne=201024,1,1,1 ty=f32 s0op=NONE s0ty=q6_K n=48 us=33507.2 max_us=870.3 bytes=18237339648 name=node_11470
+NODEPROF op=SCALE grp=1 ne=201024,1,1,1 ty=f32 s0op=MUL_MAT s0ty=f32 n=48 us=205.8 max_us=5.1 bytes=38596608 name=node_11471
+NODEPROF op=UNARY grp=1 ne=201024,1,1,1 ty=f32 s0op=SCALE s0ty=f32 n=48 us=225.0 max_us=5.9 bytes=38596608 name=node_11472
+NODEPROF op=SCALE grp=1 ne=201024,1,1,1 ty=f32 s0op=UNARY s0ty=f32 n=48 us=189.9 max_us=4.7 bytes=38596608 name=node_11473
+NODEPROF op=VIEW grp=1 ne=200058,1,1,1 ty=f32 s0op=SCALE s0ty=f32 n=48 us=1.0 max_us=0.1 bytes=38596608 name= (view)
+NODEPROF op=CONT grp=1 ne=200058,1,1,1 ty=f32 s0op=VIEW s0ty=f32 n=48 us=517.6 max_us=13.8 bytes=38411136 name=result_output
+NODEPROF_DUMP compute=64 nodes=11473 computes=56 from=8 to=63 groups_per_compute=6918.0 us_per_compute=40239.8
+NODEPROF op=FILL grp=1 ne=0,1,1,1 ty=f32 s0op=VIEW s0ty=f32 n=2688 us=7942.6 max_us=157.5 bytes=0 name=cache_r_l0 (reshaped) (view) (view)
+NODEPROF op=VIEW grp=1 ne=0,1,1,1 ty=i32 s0op=NONE s0ty=i32 n=56 us=329.7 max_us=19.9 bytes=224 name=rs_s_copy (view)
+NODEPROF op=RMS_NORM grp=4 ne=2304,1,1,1 ty=f32 s0op=NONE s0ty=f32 n=56 us=444.0 max_us=10.1 bytes=516096 name=norm
+NODEPROF op=GET_ROWS grp=1 ne=19968,0,1,1 ty=f32 s0op=RESHAPE s0ty=f32 n=2688 us=12331.6 max_us=157.0 bytes=214695936 name=node_5
+NODEPROF op=VIEW grp=1 ne=19968,0,1,1 ty=f32 s0op=GET_ROWS s0ty=f32 n=5376 us=34300.0 max_us=229.1 bytes=0 name= (view)
+NODEPROF op=VIEW grp=1 ne=19968,0,1,1 ty=f32 s0op=RESHAPE s0ty=f32 n=2688 us=13903.7 max_us=178.7 bytes=214695936 name=cache_r_l0 (reshaped) (view)
+NODEPROF op=MUL_MAT grp=1 ne=1024,1,1,1 ty=f32 s0op=NONE s0ty=q8_0 n=5376 us=47891.9 max_us=13.8 bytes=13525843968 name=node_19
+NODEPROF op=RESHAPE grp=1 ne=1024,1,1,1 ty=f32 s0op=MUL_MAT s0ty=f32 n=5376 us=6256.1 max_us=112.4 bytes=22020096 name= (reshaped)
+NODEPROF op=TRANSPOSE grp=1 ne=1,1024,1,1 ty=f32 s0op=RESHAPE s0ty=f32 n=5376 us=31854.0 max_us=192.8 bytes=22020096 name= (reshaped) (transposed)
+NODEPROF op=CPY grp=1 ne=19968,0,1,1 ty=f32 s0op=VIEW s0ty=f32 n=5376 us=37738.7 max_us=220.4 bytes=0 name=cache_r_l0 (reshaped) (view) (copy of  (view))
+NODEPROF op=VIEW grp=1 ne=19968,1,1,1 ty=f32 s0op=RESHAPE s0ty=f32 n=2688 us=17755.5 max_us=176.2 bytes=214695936 name=cache_r_l0 (reshaped) (view)
+NODEPROF op=VIEW grp=1 ne=19968,0,1,1 ty=f32 s0op=NONE s0ty=f32 n=2688 us=25383.1 max_us=187.6 bytes=214695936 name=cache_r_l0 (view)
+NODEPROF op=RESHAPE grp=1 ne=3,6656,1,1 ty=f32 s0op=VIEW s0ty=f32 n=2688 us=25988.3 max_us=189.4 bytes=214695936 name=cache_r_l0 (reshaped) (view) (reshaped)
+NODEPROF op=VIEW grp=1 ne=3,1024,1,1 ty=f32 s0op=RESHAPE s0ty=f32 n=5376 us=34612.7 max_us=183.8 bytes=429391872 name=cache_r_l0 (reshaped) (view) (reshaped) (view)
+NODEPROF op=CONCAT grp=8 ne=4,1024,1,1 ty=f32 s0op=VIEW s0ty=f32 n=3360 us=23616.8 max_us=11.1 bytes=55050240 name=node_22
+NODEPROF op=MUL_MAT grp=1 ne=3480,1,1,1 ty=f32 s0op=NONE s0ty=q8_0 n=2688 us=56849.4 max_us=37.1 bytes=22923952128 name=node_42
+NODEPROF op=VIEW grp=1 ne=128,24,1,1 ty=f32 s0op=MUL_MAT s0ty=f32 n=2688 us=174.7 max_us=36.3 bytes=37416960 name= (view)
+NODEPROF op=RESHAPE grp=1 ne=128,8,1,1 ty=f32 s0op=SCALE s0ty=f32 n=8064 us=34837.7 max_us=163.7 bytes=33030144 name=node_29 (reshaped)
+NODEPROF op=CONCAT grp=14 ne=4,1024,1,1 ty=f32 s0op=VIEW s0ty=f32 n=1120 us=11681.7 max_us=14.7 bytes=18350080 name=node_34
+NODEPROF op=MUL_MAT grp=1 ne=128,24,1,1 ty=f32 s0op=NONE s0ty=f32 n=2688 us=7757.4 max_us=4.1 bytes=209190912 name=node_48
+NODEPROF op=RESHAPE grp=1 ne=128,24,1,1 ty=f32 s0op=MUL_MAT s0ty=f32 n=2688 us=11063.3 max_us=133.0 bytes=33030144 name= (reshaped)
+NODEPROF op=MUL_MAT grp=1 ne=128,8,1,1 ty=f32 s0op=NONE s0ty=f32 n=2688 us=7972.3 max_us=4.1 bytes=187170816 name=node_54
+NODEPROF op=RESHAPE grp=1 ne=128,8,1,1 ty=f32 s0op=MUL_MAT s0ty=f32 n=5376 us=22324.3 max_us=226.8 bytes=22020096 name= (reshaped)
+NODEPROF op=RMS_NORM grp=1 ne=128,8,1,1 ty=f32 s0op=RESHAPE s0ty=f32 n=2688 us=8106.0 max_us=10.8 bytes=11010048 name=Vcur-0
+NODEPROF op=RESHAPE grp=1 ne=64,16,1,1 ty=f32 s0op=RMS_NORM s0ty=f32 n=2688 us=10592.7 max_us=128.6 bytes=11010048 name=Vcur-0 (reshaped)
+NODEPROF op=VIEW grp=1 ne=1024,1,1,1 ty=f32 s0op=RESHAPE s0ty=f32 n=5376 us=35837.1 max_us=166.0 bytes=22020096 name= (reshaped) (view)
+NODEPROF op=VIEW grp=1 ne=128,24,1,1 ty=f32 s0op=RESHAPE s0ty=f32 n=2688 us=23314.1 max_us=321.9 bytes=33030144 name= (reshaped) (view)
+NODEPROF op=PERMUTE grp=1 ne=128,1,24,1 ty=f32 s0op=VIEW s0ty=f32 n=2688 us=26790.8 max_us=181.0 bytes=33030144 name= (reshaped) (view) (permuted)
+NODEPROF op=MUL_MAT grp=1 ne=64,16,1,1 ty=f32 s0op=NONE s0ty=f32 n=2688 us=7034.9 max_us=5.3 bytes=55050240 name=node_59
+NODEPROF op=SET_ROWS grp=1 ne=1024,2048,1,1 ty=q4_0 s0op=VIEW s0ty=f32 n=4480 us=30984.3 max_us=44.7 bytes=5303208960 name=cache_k_l0 (view)
+NODEPROF op=VIEW grp=1 ne=128,8,2048,1 ty=q4_0 s0op=NONE s0ty=q4_0 n=4480 us=21470.1 max_us=172.3 bytes=5284823040 name=cache_k_l0 (view)
+NODEPROF op=PERMUTE grp=1 ne=128,2048,8,1 ty=q4_0 s0op=VIEW s0ty=q4_0 n=4480 us=26335.9 max_us=168.8 bytes=5284823040 name=cache_k_l0 (view) (permuted)
+NODEPROF op=PAD grp=1 ne=16,1025,1,1 ty=f32 s0op=NONE s0ty=f32 n=2688 us=11148.1 max_us=9.2 bytes=176160768 name=node_71
+NODEPROF op=VIEW grp=1 ne=16,24,1,1 ty=f32 s0op=MUL_MAT s0ty=f32 n=2688 us=9156.9 max_us=136.5 bytes=37416960 name= (view)
+NODEPROF op=CPY grp=1 ne=2048,1,1,1 ty=f32 s0op=NONE s0ty=f16 n=2240 us=14177.9 max_us=17.4 bytes=27525120 name=attn_inp_kq_mask (copy)
+NODEPROF op=MUL grp=3 ne=16,24,1,1 ty=f32 s0op=VIEW s0ty=f32 n=2688 us=9262.7 max_us=153.0 bytes=8257536 name=node_73
+NODEPROF op=VIEW grp=1 ne=1,24,1,1 ty=f32 s0op=MUL_MAT s0ty=f32 n=2688 us=10093.4 max_us=151.5 bytes=37416960 name= (view)
+NODEPROF op=MUL_MAT grp=1 ne=1025,24,1,1 ty=f32 s0op=PAD s0ty=f32 n=2688 us=13402.5 max_us=43.8 bytes=180461568 name=node_76
+NODEPROF op=SUB grp=9 ne=1025,24,1,1 ty=f32 s0op=MUL_MAT s0ty=f32 n=2688 us=34958.4 max_us=44.5 bytes=264757248 name=node_78
+NODEPROF op=FILL grp=1 ne=24,1,1,1 ty=f32 s0op=NONE s0ty=f32 n=56 us=132.5 max_us=3.2 bytes=5376 name=node_88
+NODEPROF op=VIEW grp=1 ne=3,2304,1,1 ty=f32 s0op=RESHAPE s0ty=f32 n=5376 us=26112.4 max_us=198.4 bytes=429391872 name=cache_r_l0 (reshaped) (view) (reshaped) (view)
+NODEPROF op=MUL_MAT grp=1 ne=3072,1,1,1 ty=f32 s0op=NONE s0ty=q8_0 n=2688 us=51712.3 max_us=47.1 bytes=20239220736 name=node_95
+NODEPROF op=FLASH_ATTN_EXT grp=1 ne=128,24,1,1 ty=f32 s0op=PERMUTE s0ty=f32 n=2688 us=85474.7 max_us=54.0 bytes=7740321792 name=node_89
+NODEPROF op=RESHAPE grp=1 ne=3072,1,1,1 ty=f32 s0op=FLASH_ATTN_EXT s0ty=f32 n=2688 us=48.8 max_us=2.9 bytes=33030144 name=kqv_out-0
+NODEPROF op=RESHAPE grp=1 ne=64,48,1,1 ty=f32 s0op=RESHAPE s0ty=f32 n=2688 us=809.0 max_us=23.0 bytes=33030144 name=kqv_out-0 (reshaped)
+NODEPROF op=MUL_MAT grp=1 ne=64,48,1,1 ty=f32 s0op=NONE s0ty=f32 n=2688 us=6755.9 max_us=3.6 bytes=77070336 name=node_93
+NODEPROF op=RESHAPE grp=1 ne=3072,1,1,1 ty=f32 s0op=MUL_MAT s0ty=f32 n=2688 us=1907.7 max_us=101.1 bytes=33030144 name= (reshaped)
+NODEPROF op=UNARY grp=2 ne=3072,1,1,1 ty=f32 s0op=MUL_MAT s0ty=f32 n=2688 us=7182.3 max_us=4.8 bytes=33030144 name=node_96
+NODEPROF op=MUL_MAT grp=1 ne=2304,1,1,1 ty=f32 s0op=NONE s0ty=q8_0 n=2688 us=51109.8 max_us=78.5 bytes=20247478272 name=node_98
+NODEPROF op=RESHAPE grp=1 ne=2304,1,1,1 ty=f32 s0op=MUL_MAT s0ty=f32 n=5432 us=11494.8 max_us=170.6 bytes=50061312 name= (reshaped)
+NODEPROF op=TRANSPOSE grp=1 ne=1,2304,1,1 ty=f32 s0op=RESHAPE s0ty=f32 n=5376 us=5539.6 max_us=115.9 bytes=49545216 name= (reshaped) (transposed)
+NODEPROF op=RESHAPE grp=1 ne=2304,1,1,1 ty=f32 s0op=MUL s0ty=f32 n=2744 us=8069.2 max_us=136.5 bytes=25288704 name=node_16 (reshaped)
+NODEPROF op=CONCAT grp=8 ne=4,2304,1,1 ty=f32 s0op=VIEW s0ty=f32 n=5376 us=38114.0 max_us=22.0 bytes=198180864 name=node_101
+NODEPROF op=RMS_NORM grp=1 ne=2304,1,1,1 ty=f32 s0op=RESHAPE s0ty=f32 n=5712 us=18623.3 max_us=11.6 bytes=52641792 name=node_110
+NODEPROF op=RESHAPE grp=1 ne=2304,1,1,1 ty=f32 s0op=SCALE s0ty=f32 n=448 us=1778.1 max_us=35.8 bytes=4128768 name=ffn_inp-0 (reshaped)
+NODEPROF op=CONCAT grp=1 ne=2304,2,1,1 ty=f32 s0op=RMS_NORM s0ty=f32 n=2184 us=9024.0 max_us=18.9 bytes=40255488 name=node_113
+NODEPROF op=MUL_MAT grp=1 ne=2,1,1,1 ty=f32 s0op=CONCAT s0ty=f32 n=728 us=3200.2 max_us=6.1 bytes=20127744 name=node_114
+NODEPROF op=TRANSPOSE grp=1 ne=2,2304,1,1 ty=f32 s0op=CONCAT s0ty=f32 n=2128 us=2984.8 max_us=89.6 bytes=39223296 name= (transposed)
+NODEPROF op=SOFT_MAX grp=1 ne=2,1,1,1 ty=f32 s0op=MUL_MAT s0ty=f32 n=728 us=3503.7 max_us=10.7 bytes=5824 name=node_115
+NODEPROF op=CONT grp=1 ne=2,2304,1,1 ty=f32 s0op=TRANSPOSE s0ty=f32 n=2128 us=12676.8 max_us=15.8 bytes=39223296 name= (transposed) (cont)
+NODEPROF op=MUL_MAT grp=1 ne=1,2304,1,1 ty=f32 s0op=SOFT_MAX s0ty=f32 n=4928 us=17165.2 max_us=10.6 bytes=156961280 name=node_118
+NODEPROF op=RMS_NORM grp=2 ne=2304,1,1,1 ty=f32 s0op=RESHAPE s0ty=f32 n=3136 us=14122.1 max_us=16.4 bytes=28901376 name=norm-0
+NODEPROF op=MUL_MAT grp=1 ne=128,1,1,1 ty=f32 s0op=NONE s0ty=f32 n=2688 us=16415.7 max_us=14.0 bytes=3195666432 name=ffn_moe_logits-0
+NODEPROF op=UNARY grp=12 ne=128,1,1,1 ty=f32 s0op=MUL_MAT s0ty=f32 n=2688 us=15951.6 max_us=32.8 bytes=1376256 name=ffn_moe_probs-0
+NODEPROF op=MUL_MAT_ID grp=1 ne=2304,8,1,1 ty=f32 s0op=NONE s0ty=iq2_xxs n=2688 us=130475.2 max_us=108.5 bytes=470902591488 name=ffn_moe_gate_up-0
+NODEPROF op=VIEW grp=1 ne=1152,8,1,1 ty=f32 s0op=MUL_MAT_ID s0ty=f32 n=2688 us=48.5 max_us=0.1 bytes=198180864 name=ffn_moe_gate-0
+NODEPROF op=SCALE grp=10 ne=1152,8,1,1 ty=f32 s0op=VIEW s0ty=f32 n=2688 us=12924.0 max_us=9.1 bytes=185794560 name=node_138
+NODEPROF op=MUL_MAT_ID grp=1 ne=2304,8,1,1 ty=f32 s0op=NONE s0ty=q2_0 n=1904 us=57533.9 max_us=40.0 bytes=182000283136 name=ffn_moe_down-0
+NODEPROF op=MUL grp=16 ne=2304,8,1,1 ty=f32 s0op=MUL_MAT_ID s0ty=f32 n=2688 us=7456.9 max_us=83.1 bytes=198266880 name=ffn_moe_weighted-0
+NODEPROF op=RESHAPE grp=1 ne=2304,1,1,1 ty=f32 s0op=ADD s0ty=f32 n=7896 us=19013.2 max_us=153.4 bytes=72769536 name=ffn_moe_out-0 (reshaped)
+NODEPROF op=RESHAPE grp=1 ne=19968,1,1,1 ty=f32 s0op=NONE s0ty=f32 n=2632 us=2420.3 max_us=99.3 bytes=210223104 name=cache_r_l1 (reshaped)
+NODEPROF op=VIEW grp=1 ne=0,1,1,1 ty=f32 s0op=RESHAPE s0ty=f32 n=2632 us=1985.3 max_us=27.0 bytes=210223104 name=cache_r_l1 (reshaped) (view)
+NODEPROF op=ADD grp=1 ne=2304,1,1,1 ty=f32 s0op=SCALE s0ty=f32 n=448 us=1022.1 max_us=3.2 bytes=8257536 name=l_out-0
+NODEPROF op=VIEW grp=1 ne=1,2304,1,1 ty=f32 s0op=MUL_MAT s0ty=f32 n=11144 us=76502.2 max_us=177.5 bytes=276111360 name= (view)
+NODEPROF op=CONT grp=1 ne=1,2304,1,1 ty=f32 s0op=VIEW s0ty=f32 n=11144 us=60762.4 max_us=144.0 bytes=276036096 name= (view) (cont)
+NODEPROF op=RESHAPE grp=1 ne=2304,1,1,1 ty=f32 s0op=CONT s0ty=f32 n=11144 us=30783.4 max_us=183.6 bytes=102703104 name= (view) (cont) (reshaped)
+NODEPROF op=ADD grp=1 ne=2304,1,1,1 ty=f32 s0op=ADD s0ty=f32 n=4480 us=10319.2 max_us=4.0 bytes=82575360 name=ffn_inp-1
+NODEPROF op=MUL_MAT_ID grp=1 ne=2304,8,1,1 ty=f32 s0op=NONE s0ty=iq4_nl n=784 us=26842.9 max_us=44.9 bytes=149853659648 name=ffn_moe_down-3
+NODEPROF op=MUL_MAT grp=1 ne=2,3,1,1 ty=f32 s0op=CONCAT s0ty=f32 n=56 us=651.4 max_us=14.1 bytes=2580480 name=node_919
+NODEPROF op=SOFT_MAX grp=1 ne=2,3,1,1 ty=f32 s0op=MUL_MAT s0ty=f32 n=56 us=262.2 max_us=5.7 bytes=1344 name=node_920
+NODEPROF op=MUL_MAT grp=1 ne=3,2304,1,1 ty=f32 s0op=SOFT_MAX s0ty=f32 n=448 us=1582.0 max_us=4.6 bytes=14469504 name=node_923
+NODEPROF op=MUL_MAT grp=1 ne=32,1,1,1 ty=f32 s0op=NONE s0ty=q8_0 n=896 us=4110.5 max_us=7.2 bytes=78446592 name=node_929
+NODEPROF op=RESHAPE grp=1 ne=4,8,1,1 ty=f32 s0op=MUL_MAT s0ty=f32 n=896 us=8121.6 max_us=175.4 bytes=114688 name=node_929 (reshaped)
+NODEPROF op=VIEW grp=1 ne=1,8,1,1 ty=f32 s0op=RESHAPE s0ty=f32 n=3584 us=24039.0 max_us=165.1 bytes=458752 name=node_929 (reshaped) (view)
+NODEPROF op=CONCAT grp=5 ne=4,1024,1,1 ty=f32 s0op=VIEW s0ty=f32 n=672 us=3279.5 max_us=6.2 bytes=11010048 name=node_935
+NODEPROF op=RESHAPE grp=1 ne=1024,1,1,1 ty=f32 s0op=SSM_CONV s0ty=f32 n=896 us=2104.3 max_us=35.1 bytes=3670016 name=node_939 (reshaped)
+NODEPROF op=VIEW grp=1 ne=1,1024,1,1 ty=f32 s0op=CONCAT s0ty=f32 n=3584 us=23404.9 max_us=155.8 bytes=58720256 name=node_935 (view)
+NODEPROF op=TRANSPOSE grp=1 ne=1024,1,1,1 ty=f32 s0op=VIEW s0ty=f32 n=3584 us=28279.8 max_us=174.0 bytes=58677248 name=node_935 (view) (transposed)
+NODEPROF op=CONT grp=1 ne=1024,1,1,1 ty=f32 s0op=TRANSPOSE s0ty=f32 n=3584 us=19300.4 max_us=14.4 bytes=58677248 name=node_935 (view) (transposed) (cont)
+NODEPROF op=RESHAPE grp=1 ne=128,8,1,1 ty=f32 s0op=CONT s0ty=f32 n=3584 us=9683.4 max_us=133.0 bytes=14680064 name=node_935 (view) (transposed) (cont) (reshaped)
+NODEPROF op=MUL grp=1 ne=128,8,1,1 ty=f32 s0op=RESHAPE s0ty=f32 n=3584 us=16048.1 max_us=6.5 bytes=15095808 name=node_947
+NODEPROF op=RESHAPE grp=1 ne=1024,1,1,1 ty=f32 s0op=MUL s0ty=f32 n=3584 us=11942.1 max_us=145.3 bytes=14680064 name= (reshaped)
+NODEPROF op=ADD grp=1 ne=1024,1,1,1 ty=f32 s0op=RESHAPE s0ty=f32 n=896 us=2060.4 max_us=3.1 bytes=7340032 name=node_949
+NODEPROF op=ADD grp=1 ne=1024,1,1,1 ty=f32 s0op=ADD s0ty=f32 n=2688 us=6128.3 max_us=3.2 bytes=22020096 name=node_957
+NODEPROF op=ADD grp=7 ne=1024,1,1,1 ty=f32 s0op=MUL_MAT s0ty=f32 n=224 us=1204.8 max_us=8.6 bytes=1835008 name=node_974
+NODEPROF op=CPY grp=1 ne=1,1,1,1 ty=f32 s0op=NONE s0ty=i32 n=56 us=366.1 max_us=8.0 bytes=448 name=inp_pos (copy)
+NODEPROF op=SCALE grp=1 ne=1,1,1,1 ty=f32 s0op=CPY s0ty=f32 n=56 us=135.9 max_us=3.0 bytes=224 name=node_1038
+NODEPROF op=SCALE grp=1 ne=1,1,1,1 ty=f32 s0op=SCALE s0ty=f32 n=56 us=139.2 max_us=3.1 bytes=224 name=node_1039
+NODEPROF op=CLAMP grp=1 ne=1,1,1,1 ty=f32 s0op=SCALE s0ty=f32 n=56 us=136.2 max_us=3.1 bytes=224 name=node_1040
+NODEPROF op=MUL grp=3 ne=128,24,1,1 ty=f32 s0op=VIEW s0ty=f32 n=1568 us=5439.1 max_us=15.4 bytes=38535168 name=node_1034
+NODEPROF op=ADD grp=2 ne=1024,1,1,1 ty=f32 s0op=MUL_MAT s0ty=f32 n=672 us=1763.2 max_us=3.5 bytes=5505024 name=node_1025
+NODEPROF op=LOG grp=1 ne=1,1,1,1 ty=f32 s0op=CLAMP s0ty=f32 n=56 us=140.7 max_us=7.2 bytes=224 name=node_1041
+NODEPROF op=SCALE grp=1 ne=1,1,1,1 ty=f32 s0op=LOG s0ty=f32 n=56 us=139.4 max_us=3.2 bytes=224 name=node_1042
+NODEPROF op=RESHAPE grp=1 ne=1,1,1,1 ty=f32 s0op=SCALE s0ty=f32 n=56 us=217.0 max_us=15.2 bytes=224 name= (reshaped)
+NODEPROF op=L2_NORM grp=2 ne=128,8,1,1 ty=f32 s0op=RESHAPE s0ty=f32 n=1568 us=5327.5 max_us=4.9 bytes=6422528 name=node_1049
+NODEPROF op=MUL grp=1 ne=128,24,1,1 ty=f32 s0op=SCALE s0ty=f32 n=448 us=1208.0 max_us=15.6 bytes=5506816 name=Qcur-5
+NODEPROF op=RESHAPE grp=1 ne=128,24,1,1 ty=f32 s0op=MUL s0ty=f32 n=448 us=1599.7 max_us=27.1 bytes=5505024 name=Qcur-5 (reshaped)
+NODEPROF op=SET_ROWS grp=1 ne=1024,4096,1,1 ty=q4_0 s0op=VIEW s0ty=f32 n=896 us=5988.9 max_us=9.6 bytes=2117606400 name=cache_k_l5 (view)
+NODEPROF op=VIEW grp=1 ne=128,8,4096,1 ty=q4_0 s0op=NONE s0ty=q4_0 n=896 us=4885.6 max_us=159.1 bytes=2113929216 name=cache_k_l5 (view)
+NODEPROF op=PERMUTE grp=1 ne=128,4096,8,1 ty=q4_0 s0op=VIEW s0ty=q4_0 n=896 us=6326.7 max_us=161.2 bytes=2113929216 name=cache_k_l5 (view) (permuted)
+NODEPROF op=CPY grp=1 ne=4096,1,1,1 ty=f32 s0op=NONE s0ty=f16 n=448 us=2765.0 max_us=7.8 bytes=11010048 name=attn_inp_kq_mask (copy)
+NODEPROF op=MUL grp=1 ne=16,24,1,1 ty=f32 s0op=SCALE s0ty=f32 n=448 us=1173.7 max_us=3.4 bytes=689920 name=Rcur-5
+NODEPROF op=CONCAT grp=1 ne=2304,3,1,1 ty=f32 s0op=CONCAT s0ty=f32 n=2016 us=8048.7 max_us=6.9 bytes=55738368 name=node_1294
+NODEPROF op=MUL_MAT grp=1 ne=3,1,1,1 ty=f32 s0op=CONCAT s0ty=f32 n=1848 us=8007.3 max_us=6.3 bytes=68124672 name=node_1295
+NODEPROF op=TRANSPOSE grp=1 ne=3,2304,1,1 ty=f32 s0op=CONCAT s0ty=f32 n=2016 us=7520.0 max_us=138.7 bytes=55738368 name= (transposed)
+NODEPROF op=SOFT_MAX grp=1 ne=3,1,1,1 ty=f32 s0op=MUL_MAT s0ty=f32 n=1848 us=8580.8 max_us=8.3 bytes=22176 name=node_1296
+NODEPROF op=CONT grp=1 ne=3,2304,1,1 ty=f32 s0op=TRANSPOSE s0ty=f32 n=2016 us=12325.9 max_us=8.3 bytes=55738368 name= (transposed) (cont)
+NODEPROF op=MUL_MAT grp=1 ne=3,3,1,1 ty=f32 s0op=CONCAT s0ty=f32 n=168 us=1967.7 max_us=14.3 bytes=9289728 name=node_2100
+NODEPROF op=SOFT_MAX grp=1 ne=3,3,1,1 ty=f32 s0op=MUL_MAT s0ty=f32 n=168 us=781.3 max_us=5.8 bytes=6048 name=node_2101
+NODEPROF op=CONCAT grp=1 ne=2304,3,1,1 ty=f32 s0op=RMS_NORM s0ty=f32 n=168 us=688.0 max_us=5.4 bytes=4644864 name=node_2465
+NODEPROF op=CONCAT grp=1 ne=2304,4,1,1 ty=f32 s0op=CONCAT s0ty=f32 n=1904 us=7740.0 max_us=6.5 bytes=70189056 name=node_2468
+NODEPROF op=MUL_MAT grp=1 ne=4,1,1,1 ty=f32 s0op=CONCAT s0ty=f32 n=1736 us=7565.0 max_us=5.8 bytes=79994880 name=node_2469
+NODEPROF op=TRANSPOSE grp=1 ne=4,2304,1,1 ty=f32 s0op=CONCAT s0ty=f32 n=1904 us=7070.0 max_us=136.1 bytes=70189056 name= (transposed)
+NODEPROF op=SOFT_MAX grp=1 ne=4,1,1,1 ty=f32 s0op=MUL_MAT s0ty=f32 n=1736 us=8088.9 max_us=6.9 bytes=27776 name=node_2470
+NODEPROF op=CONT grp=1 ne=4,2304,1,1 ty=f32 s0op=TRANSPOSE s0ty=f32 n=1904 us=11626.0 max_us=20.9 bytes=70189056 name= (transposed) (cont)
+NODEPROF op=MUL_MAT grp=1 ne=4,3,1,1 ty=f32 s0op=CONCAT s0ty=f32 n=168 us=1941.8 max_us=14.1 bytes=10838016 name=node_3274
+NODEPROF op=SOFT_MAX grp=1 ne=4,3,1,1 ty=f32 s0op=MUL_MAT s0ty=f32 n=168 us=760.3 max_us=5.9 bytes=8064 name=node_3275
+NODEPROF op=RESHAPE grp=1 ne=2304,1,1,1 ty=f32 s0op=RESHAPE s0ty=f32 n=10752 us=71461.8 max_us=167.6 bytes=99090432 name= (view) (cont) (reshaped) (reshaped)
+NODEPROF op=MUL_MAT grp=1 ne=2,4,1,1 ty=f32 s0op=CONCAT s0ty=f32 n=1344 us=20547.3 max_us=19.0 bytes=74317824 name=node_3548
+NODEPROF op=SOFT_MAX grp=1 ne=2,4,1,1 ty=f32 s0op=MUL_MAT s0ty=f32 n=1344 us=6597.1 max_us=131.5 bytes=43008 name=node_3549
+NODEPROF op=MUL_MAT grp=1 ne=4,2304,1,1 ty=f32 s0op=SOFT_MAX s0ty=f32 n=1344 us=4631.3 max_us=9.9 bytes=24815616 name=node_3552
+NODEPROF op=CONCAT grp=1 ne=2304,2,1,1 ty=f32 s0op=RESHAPE s0ty=f32 n=5376 us=21516.3 max_us=10.0 bytes=99090432 name=node_3557
+NODEPROF op=RMS_NORM grp=1 ne=2304,2,1,1 ty=f32 s0op=CONCAT s0ty=f32 n=5376 us=17295.7 max_us=16.0 bytes=99090432 name=node_3558
+NODEPROF op=RESHAPE grp=1 ne=4608,1,1,1 ty=f32 s0op=RMS_NORM s0ty=f32 n=5376 us=23884.3 max_us=150.9 bytes=99090432 name= (reshaped)
+NODEPROF op=MUL_MAT grp=1 ne=64,1,1,1 ty=f32 s0op=NONE s0ty=q8_0 n=5376 us=30764.3 max_us=56.9 bytes=1783627776 name=node_3560
+NODEPROF op=MUL_MAT grp=1 ne=4608,1,1,1 ty=f32 s0op=NONE s0ty=q8_0 n=5376 us=41126.1 max_us=25.9 bytes=1685913600 name=node_3561
+NODEPROF op=VIEW grp=1 ne=2304,1,1,1 ty=f32 s0op=MUL_MAT s0ty=f32 n=5376 us=10161.5 max_us=149.9 bytes=99090432 name= (view)
+NODEPROF op=UNARY grp=9 ne=2304,1,1,1 ty=f32 s0op=VIEW s0ty=f32 n=5376 us=39769.8 max_us=62.7 bytes=49545216 name=node_3563
+NODEPROF op=RESHAPE grp=1 ne=128,24,1,1 ty=f32 s0op=SCALE s0ty=f32 n=1120 us=2129.0 max_us=86.9 bytes=13762560 name=Qcur-24 (reshaped)
+NODEPROF op=CONCAT grp=1 ne=2304,4,1,1 ty=f32 s0op=RMS_NORM s0ty=f32 n=56 us=226.7 max_us=5.0 bytes=2064384 name=node_10401
+NODEPROF op=CONCAT grp=1 ne=2304,5,1,1 ty=f32 s0op=CONCAT s0ty=f32 n=672 us=2766.0 max_us=5.5 bytes=30965760 name=node_10404
+NODEPROF op=MUL_MAT grp=1 ne=5,1,1,1 ty=f32 s0op=CONCAT s0ty=f32 n=616 us=2689.9 max_us=8.7 bytes=34062336 name=node_10405
+NODEPROF op=TRANSPOSE grp=1 ne=5,2304,1,1 ty=f32 s0op=CONCAT s0ty=f32 n=672 us=2173.5 max_us=25.6 bytes=30965760 name= (transposed)
+NODEPROF op=SOFT_MAX grp=1 ne=5,1,1,1 ty=f32 s0op=MUL_MAT s0ty=f32 n=616 us=2918.3 max_us=6.5 bytes=12320 name=node_10406
+NODEPROF op=CONT grp=1 ne=5,2304,1,1 ty=f32 s0op=TRANSPOSE s0ty=f32 n=672 us=4187.7 max_us=28.1 bytes=30965760 name= (transposed) (cont)
+NODEPROF op=MUL_MAT grp=1 ne=5,3,1,1 ty=f32 s0op=CONCAT s0ty=f32 n=56 us=652.2 max_us=14.2 bytes=4128768 name=node_11210
+NODEPROF op=SOFT_MAX grp=1 ne=5,3,1,1 ty=f32 s0op=MUL_MAT s0ty=f32 n=56 us=259.1 max_us=5.8 bytes=3360 name=node_11211
+NODEPROF op=GET_ROWS grp=1 ne=2304,1,1,1 ty=f32 s0op=MUL s0ty=f32 n=56 us=194.8 max_us=4.3 bytes=516320 name=result_norm
+NODEPROF op=MUL_MAT grp=1 ne=201024,1,1,1 ty=f32 s0op=NONE s0ty=q6_K n=56 us=39766.8 max_us=870.3 bytes=21276896256 name=node_11470
+NODEPROF op=SCALE grp=1 ne=201024,1,1,1 ty=f32 s0op=MUL_MAT s0ty=f32 n=56 us=246.2 max_us=5.4 bytes=45029376 name=node_11471
+NODEPROF op=UNARY grp=1 ne=201024,1,1,1 ty=f32 s0op=SCALE s0ty=f32 n=56 us=270.0 max_us=6.0 bytes=45029376 name=node_11472
+NODEPROF op=SCALE grp=1 ne=201024,1,1,1 ty=f32 s0op=UNARY s0ty=f32 n=56 us=225.1 max_us=4.9 bytes=45029376 name=node_11473
+NODEPROF op=VIEW grp=1 ne=200058,1,1,1 ty=f32 s0op=SCALE s0ty=f32 n=56 us=1.1 max_us=0.1 bytes=45029376 name= (view)
+NODEPROF op=CONT grp=1 ne=200058,1,1,1 ty=f32 s0op=VIEW s0ty=f32 n=56 us=625.9 max_us=14.0 bytes=44812992 name=result_output
+RECORDS_END server-sweep-x-node-d0 NODEPROF
+[08:39:38] end of the timed phase: load: 6.09 3.68 3.16; thermal record: No thermal warning level has been recorded;No performance warning level has been recorded;No CPU power status has been recorded;
+[08:39:38] dumping raw results into the job log
+RAWRESULT result-sweep-d0 INKLING2_RESULT {"tag": "sweep-d0", "depth": "0", "reps": 1, "median_tps": 55.22401666187474, "min_tps": 55.22401666187474, "max_tps": 55.22401666187474, "median_ttft": 3.716426917, "draft_n": null, "draft_n_accepted": null, "ids_sha": ["280359ac9279c7e0"], "tokens": [82136, 13, 198, 33739, 220, 84296, 25, 149917, 177903, 152275, 188987, 151537, 150443, 1011, 11, 149878, 159410, 220, 37989, 11, 149880, 155715, 161931, 13, 149917, 151861, 150406, 149887, 149928, 159040, 149884, 149977, 84296, 13, 198, 33739, 220, 86219, 25, 149917, 177903, 152275, 188987, 151537, 150443, 1011, 11, 149878, 159410, 220, 37989, 11, 149880, 155715, 161931, 13, 149917, 151861, 150406, 149887, 149928, 159040, 149884, 149977], "evidence": []}
+RAWRESULT result-sweep-x-node-d0-r2 INKLING2_RESULT {"tag": "sweep-x-node-d0-r2", "depth": "0", "reps": 1, "median_tps": 14.80804890322893, "min_tps": 14.80804890322893, "max_tps": 14.80804890322893, "median_ttft": 3.9644998749999996, "draft_n": null, "draft_n_accepted": null, "ids_sha": ["280359ac9279c7e0"], "tokens": [82136, 13, 198, 33739, 220, 84296, 25, 149917, 177903, 152275, 188987, 151537, 150443, 1011, 11, 149878, 159410, 220, 37989, 11, 149880, 155715, 161931, 13, 149917, 151861, 150406, 149887, 149928, 159040, 149884, 149977, 84296, 13, 198, 33739, 220, 86219, 25, 149917, 177903, 152275, 188987, 151537, 150443, 1011, 11, 149878, 159410, 220, 37989, 11, 149880, 155715, 161931, 13, 149917, 151861, 150406, 149887, 149928, 159040, 149884, 149977], "evidence": []}
+RAWRESULT result-sweep-x-node-d0 INKLING2_RESULT {"tag": "sweep-x-node-d0", "depth": "0", "reps": 1, "median_tps": 15.730941963810844, "min_tps": 15.730941963810844, "max_tps": 15.730941963810844, "median_ttft": 4.027811874999999, "draft_n": null, "draft_n_accepted": null, "ids_sha": ["280359ac9279c7e0"], "tokens": [82136, 13, 198, 33739, 220, 84296, 25, 149917, 177903, 152275, 188987, 151537, 150443, 1011, 11, 149878, 159410, 220, 37989, 11, 149880, 155715, 161931, 13, 149917, 151861, 150406, 149887, 149928, 159040, 149884, 149977, 84296, 13, 198, 33739, 220, 86219, 25, 149917, 177903, 152275, 188987, 151537, 150443, 1011, 11, 149878, 159410, 220, 37989, 11, 149880, 155715, 161931, 13, 149917, 151861, 150406, 149887, 149928, 159040, 149884, 149977], "evidence": []}
+RAWRESULT result-warmup-sweep INKLING2_RESULT {"tag": "warmup-sweep", "depth": "7", "reps": 1, "median_tps": 136.7888067673548, "min_tps": 136.7888067673548, "max_tps": 136.7888067673548, "median_ttft": 3.4466159999999997, "draft_n": 59, "draft_n_accepted": 54, "ids_sha": ["280359ac9279c7e0"], "tokens": [82136, 13, 198, 33739, 220, 84296, 25, 149917, 177903, 152275, 188987, 151537, 150443, 1011, 11, 149878, 159410, 220, 37989, 11, 149880, 155715, 161931, 13, 149917, 151861, 150406, 149887, 149928, 159040, 149884, 149977, 84296, 13, 198, 33739, 220, 86219, 25, 149917, 177903, 152275, 188987, 151537, 150443, 1011, 11, 149878, 159410, 220, 37989, 11, 149880, 155715, 161931, 13, 149917, 151861, 150406, 149887, 149928, 159040, 149884, 149977], "evidence": ["0.04.217.636 I common_speculative_impl_draft_dflash: adding speculative implementation 'draft-dspark'", "0.04.217.636 I common_speculative_impl_draft_dflash: - n_max=7, n_min=0, p_min=0.00", "0.04.218.478 I init: DFlash target features via device buffer"]}
+[08:39:38] collecting results
+NLMARK sweep-d0 {"no_logits_graph": 0, "no_logits_default": 0, "logits_restored": 0, "no_logits_ignored": 0}
+NLMARK sweep-x-node-d0 {"no_logits_graph": 0, "no_logits_default": 0, "logits_restored": 0, "no_logits_ignored": 0}
+NLMARK sweep-x-node-d0-r2 {"no_logits_graph": 0, "no_logits_default": 0, "logits_restored": 0, "no_logits_ignored": 0}
+NLMARK warmup-sweep {"no_logits_graph": 0, "no_logits_default": 0, "logits_restored": 0, "no_logits_ignored": 0}
+{
+ "candidate": "m6bns-c3-local-gate",
+ "node": {
+  "model": "Mac17,7",
+  "brand": "Apple M5 Max",
+  "mem_gb": 128,
+  "host": "carbon.lan"
+ },
+ "samples": {},
+ "stats": {},
+ "min_max": {
+  "sweep-d0": [
+   55.22401666187474,
+   55.22401666187474
+  ],
+  "sweep-x-node-d0-r2": [
+   14.80804890322893,
+   14.80804890322893
+  ],
+  "sweep-x-node-d0": [
+   15.730941963810844,
+   15.730941963810844
+  ],
+  "warmup-sweep": [
+   136.7888067673548,
+   136.7888067673548
+  ]
+ },
+ "compare_new_minus_old": {},
+ "ids_sha": {
+  "sweep-d0": [
+   "280359ac9279c7e0"
+  ],
+  "sweep-x-node-d0-r2": [
+   "280359ac9279c7e0"
+  ],
+  "sweep-x-node-d0": [
+   "280359ac9279c7e0"
+  ],
+  "warmup-sweep": [
+   "280359ac9279c7e0"
+  ]
+ },
+ "ids_identical": true,
+ "reps_per_run": {
+  "sweep-d0": 1,
+  "sweep-x-node-d0-r2": 1,
+  "sweep-x-node-d0": 1,
+  "warmup-sweep": 1
+ },
+ "accepted": {},
+ "ttft": {
+  "sweep-d0": 3.716426917,
+  "sweep-x-node-d0-r2": 3.9644998749999996,
+  "sweep-x-node-d0": 4.027811874999999,
+  "warmup-sweep": 3.4466159999999997
+ },
+ "warmup_tps": {
+  "warmup-sweep": 136.7888067673548
+ },
+ "markers": {
+  "sweep-d0": {
+   "no_logits_graph": 0,
+   "no_logits_default": 0,
+   "logits_restored": 0,
+   "no_logits_ignored": 0
+  },
+  "sweep-x-node-d0-r2": {
+   "no_logits_graph": 0,
+   "no_logits_default": 0,
+   "logits_restored": 0,
+   "no_logits_ignored": 0
+  },
+  "sweep-x-node-d0": {
+   "no_logits_graph": 0,
+   "no_logits_default": 0,
+   "logits_restored": 0,
+   "no_logits_ignored": 0
+  },
+  "warmup-sweep": {
+   "no_logits_graph": 0,
+   "no_logits_default": 0,
+   "logits_restored": 0,
+   "no_logits_ignored": 0
+  }
+ }
+}
+[08:39:38] done (failed arms: 0)
+GATE_RECORDS server-sweep-d0 C6PROOF count=1 NODEPROF count=0 DUMP count=0
+GATE_LINE server-sweep-d0 C6PROOF compute=23 nodes=11473 streak=15 dispatches=81553 elided=59033 c6_groups=6624 c6_elided=11904 chunks=996 | step_nodes=11473 step_dispatches=3577 step_elided=2762 step_c6_groups=336 step_c6_elided=608 step_chunks=45
+GATE_RECORDS server-sweep-x-node-d0-r2 C6PROOF count=1 NODEPROF count=1085 DUMP count=7
+GATE_LINE server-sweep-x-node-d0-r2 C6PROOF compute=23 nodes=11473 streak=15 dispatches=81553 elided=59033 c6_groups=6624 c6_elided=11904 chunks=0 | step_nodes=11473 step_dispatches=3577 step_elided=2762 step_c6_groups=336 step_c6_elided=608 step_chunks=0
+GATE_LINE server-sweep-x-node-d0-r2 NODEPROF_DUMP compute=64 nodes=11473 computes=56 from=8 to=63 groups_per_compute=6918.0 us_per_compute=44643.9
+GATE_RECORDS server-sweep-x-node-d0 C6PROOF count=1 NODEPROF count=1085 DUMP count=7
+GATE_LINE server-sweep-x-node-d0 C6PROOF compute=23 nodes=11473 streak=15 dispatches=81553 elided=59033 c6_groups=6624 c6_elided=11904 chunks=0 | step_nodes=11473 step_dispatches=3577 step_elided=2762 step_c6_groups=336 step_c6_elided=608 step_chunks=0
+GATE_LINE server-sweep-x-node-d0 NODEPROF_DUMP compute=64 nodes=11473 computes=56 from=8 to=63 groups_per_compute=6918.0 us_per_compute=40239.8
+GATE_RECORDS server-warmup-sweep C6PROOF count=0 NODEPROF count=0 DUMP count=0
+GATE_RECORDS results ids_identical=true count=1 ids_identical=false count=0
+GATE_TAG "tag": "sweep-d0"
+GATE_TAG "tag": "sweep-x-node-d0"
+GATE_TAG "tag": "sweep-x-node-d0-r2"
+GATE_TAG "tag": "warmup-sweep"
+GATE_DUMP RECORDS server-sweep-x-node-d0-r2 OPPROFILE ctx= count=0
+GATE_DUMP RECORDS server-sweep-x-node-d0-r2 OPFUSION  count=0
+GATE_DUMP RECORDS server-sweep-x-node-d0-r2 OPPIPE count=0
+GATE_DUMP RECORDS server-sweep-x-node-d0-r2 HOSTMARK count=0
+GATE_DUMP RECORDS server-sweep-x-node-d0-r2 OPCMD  count=0
+GATE_DUMP RECORDS server-sweep-x-node-d0-r2 NODEPROF count=1085
+GATE_DUMP RECORDS server-sweep-x-node-d0 OPPROFILE ctx= count=0
+GATE_DUMP RECORDS server-sweep-x-node-d0 OPFUSION  count=0
+GATE_DUMP RECORDS server-sweep-x-node-d0 OPPIPE count=0
+GATE_DUMP RECORDS server-sweep-x-node-d0 HOSTMARK count=0
+GATE_DUMP RECORDS server-sweep-x-node-d0 OPCMD  count=0
+GATE_DUMP RECORDS server-sweep-x-node-d0 NODEPROF count=1085
+r40-c3-local-gate: harness rc=0 end 2026-12-15T08:39:38Z
+Traceback (most recent call last):
+  File "<stdin>", line 32, in <module>
+IndexError: list index out of range
+r40-c3-local-gate: verdict rc=1
