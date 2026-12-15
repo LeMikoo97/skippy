@@ -272,8 +272,9 @@ def rounds(o):
         m['proof/step_c6_elided'] = f(pr.get('step_c6_elided'))
         m['proof_ok'] = 1.0 if o.get('proof_ok') else 0.0
         m['ids_identical'] = 1.0 if (o.get('v2') or {}).get('reference_in_all_six_arms') else 0.0
-    elif k == 'm6bns-iq2var':
-        # round 41 c4 of the M6 climb: the iq2_xxs MoE expert GEMV variant arms (tools/m6bns_iq2var.py writes the file)
+    elif k in ('m6bns-iq2var', 'm6bns-iq2mode'):
+        # round 41 c4 of the M6 climb: the iq2_xxs MoE expert GEMV variant arms (tools/m6bns_iq2var.py writes the file);
+        # round 45 c13: the iq2_xxs MoE gate/up GEMV selector-mode arms kept | cg | f4c_oh beside old, environment-only (tools/m6bns_iq2mode.py writes the file)
         f = lambda x: 0.0 if x is None else float(x)      # noqa: E731
         for name, arm in (o.get('arms') or {}).items():
             m['tps/' + name] = f(arm.get('mean_tps'))
@@ -408,6 +409,10 @@ PROTOCOL = {'ab': 'ctx 4096, 64 greedy tokens, depth 7, reps 3, arms x 6, ids 28
              'm6bns-iq2var': 'ctx 4096, 64 greedy tokens, depth 0 (no speculation; depth 7 reported only), reps 3, sixteen arms x 6 '
                               '(old-d7 | new-<label>-d7 for kept, off, ruoh, r8, v1, ru, cgbal | new-<label>-d0 for the same | old-d0), '
                               'decision each new-<label>-d0 vs new-kept-d0, ids 280359ac9279c7e0',
+             'm6bns-iq2mode': 'ctx 4096, 64 greedy tokens, depth 0 (no speculation; depth 7 reported only), reps 3, eight cells x 6 '
+                              '(old-d7 | new-<label>-d7 for kept, cg, f4c | new-<label>-d0 for the same | old-d0), '
+                              'environment-only on the standing bundle 41ad949f4e90: GGML_METAL_IQ2XXS_MV=<mode>[_oh] (cg, f4c_oh; kept = the selector unset, cg_oh) on the round-42 kept env, '
+                              'GGML_METAL_C6_DISPATCH=1 in every new arm, decision each new-<label>-d0 vs new-kept-d0, ids 280359ac9279c7e0',
              'm3uns-c12': 'ctx 4096, 64 greedy tokens, depth 0 (no speculation; depth 7 reported only), reps 3, six arms x 6 '
                           '(old-d7 | new-kept-d7 | new-kept-d0 | new-c12-d7 | new-c12-d0 | old-d0), decision new-c12-d0 vs new-kept-d0, '
                           'the per-lookup MUL_MV_ID_TUNING stderr write behind GGML_METAL_C12_NO_TUNING_LOG, ids 280359ac9279c7e0'}
