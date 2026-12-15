@@ -620,6 +620,19 @@ standing 33.510 tok/s (the kept-d0 arm of round 37); on the M6 a not applied - n
 control arm carries the neutrality check. Read with `tools/m6bns_c11.py 11 --write`; the verdict is recorded only. The standing number
 of the M6 b stays **33.510 tok/s = +7.728 pct** over its baseline (31.106).
 
+## Round 39 (registered in Part A 2026-12-15T07:20:29Z before the spec and the submit; the job submitted once 2026-12-15T07:22:49Z as `job_y7ckvxwcx5tya60`, running on the M6 b `macmini-2x4jx1` from 07:26:43Z - NO READING YET): the **depth-0 profile of the standing configuration on the M6**
+
+A PROFILE round, no patch, no verdict, nothing kept: where the token's time goes on the M6 - GPU-bound as the M3 Ultra measured
+(c2: the serialized GPU execute time per compute 1.190 x the token time), or host-bound. The first round after the operator's word of
+2026-12-15T06:56Z: the climb runs on the two M6 nodes only (the M3 Ultra climb is stopped at 42.253 tok/s, +15.143 pct over round zero).
+Bundle `a09550286976` (the kept set plus c6 with `GGML_METAL_C6_DISPATCH` set; its instrumentation files byte-identical to the M3 c2
+bundle), the same cls (`SKIPPY_OPPROFILE=1 GGML_METAL_OP_PROFILE=1`) and pipe (`SKIPPY_PIPELAT=1`) runs at depth 0.
+Hypothesis (INFERRED): on the M6 E >= 60 pct of T; falsified below 40 pct. The node's round-20 membench p50 is the floor bandwidth
+(160.31 GB/s on the M6 b, 162.19 on the M6 a; one fifth of the M3 Ultra's 811). The spec is the round-38 c11 M6 spec with five asserted
+differences (`tools/submit_m6bns_c2.py`); `target.nodes` = both M6 nodes, `node_hw` M6-24GB. Read with `tools/m6bns_profile.py 2 --write`
+(selftest 42 checks, written before the job was read); recorded only. The standing number of the M6 b stays **33.510 tok/s = +7.728 pct**
+over its baseline (31.106).
+
 ## Round 29: the flash-attention vec row at the fleet point (decided on all three devices)
 
 Step 1 swept that setting on the attention kernel alone, per GPU generation, under a

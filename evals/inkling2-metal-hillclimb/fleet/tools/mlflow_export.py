@@ -48,8 +48,9 @@ def rounds(o):
     elif k == 'knobs':
         m['knobs/sets'] = len(o['knob_sets'])
         m['shapes/measured'] = len(o['shapes'])
-    elif k == 'm3uns-profile':
-        # round 34 c2: the depth-0 profile job of the M3 Ultra climb (tools/m3uns_profile.py writes the file)
+    elif k in ('m3uns-profile', 'm6bns-profile'):
+        # round 34 c2: the depth-0 profile job of the M3 Ultra climb (tools/m3uns_profile.py writes the file);
+        # round 39 c2: the same profile on the M6 (tools/m6bns_profile.py writes the file)
         f = lambda x: 0.0 if x is None else float(x)      # noqa: E731
         m['d0/mean_tps'] = f((o.get('tok_s') or {}).get('uninstrumented_mean'))
         m['d0/T_ms_per_token'] = f(o.get('T_ms_per_token'))

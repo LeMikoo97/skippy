@@ -2780,6 +2780,25 @@ submitted; the heartbeat is deleted at the end of this pass (no successor).
 - **The predecessor.** `49d2255d` fleet-watch-57: 5 of its 14 runs used (the fires 05:00, 05:15, 05:30, 05:45 and 06:00; times read from the schedule copy), 0 failed fires. Deleted at 2026-12-15T06:03:03Z by `tools/hb_delete.py 49d2255d 58 26dd8377 --write` as the last step of the 06:00Z pass; the reply says deleted and the schedule file was confirmed gone at 2026-12-15T06:03:03Z; the copy is `recovery-src/hb57-schedule-copy.json`, the record `recovery-src/hb57-deleted.json`. The prescribed order was kept in that pass - the four state edits first, then ledger line 296 (HEARTBEAT_CREATED), then the deletion - no deviation.
 - **Correction carried by this entry.** The entry of the succession 56 to 57 (directly above) and its "Why now" text treat the command-buffer chunk class as closed. That holds for its environment knobs only (round c9); the hard-coded 256-node cap of `ggml_metal_chunk_end` (ggml-metal-context.m, line 669 of the pinned upstream tree) was never swept and stays a candidate after c12.
 
+#### The M3 Ultra no-speculation climb STOPS by the operator word of 2026-12-15T06:56Z - c12 is cancelled while still queued (NOT MEASURED) and the climb continues on the two M6 nodes (written 2026-12-15T07:09:21Z)
+
+- **The operator's word (2026-12-15T06:56Z, verbatim).** "I think we have to change tact. lets no longer hill climb on the m3. we should instead only hillclimb on the m6 machines. any available m6 of the same spec. there are two."
+- **Acted on (2026-12-15T06:58:17Z).** c12 `job_ysb9y4vemm5xtkk` (skippy-inkling2-m3uns-c12-m3ultra-0051d6e449fd), submitted once at 03:10:31Z, was still QUEUED after 228 minutes (0 attempts, never started) and was cancelled by `jy cancel` (reply: cancelled true, runs_aborted 0; the job reads cancelled / cancelled by user, started_at None). NOT MEASURED: never read, never re-run; its id is history. No other job of the campaign existed and nothing else was touched: NO job of this campaign is in flight.
+- **Final numbers of the M3 Ultra climb (MEASURED; the deltas are DERIVED from them).** Round zero 36.696 -> standing 42.253 tok/s at depth 0 (the kept set plus the c6 patch with `GGML_METAL_C6_DISPATCH` set) = +15.143 pct; the target of +50 pct (55.044 tok/s) is NOT reached. Wins kept: c1 (+10.181 pct) and c6 (+4.972 pct, the paired verdict). Tried and rejected: c3 (falsified), c4 and c5b (NO CANDIDATE), c5 (INVALID once), c7 (-15.282 pct), c8 (+0.954 pct, NEUTRAL), c9/c9b (best arm +0.909 pct), c10 (NO CANDIDATE); c11 and c11b NOT MEASURED (the watcher defect); c12 NOT MEASURED (cancelled at the stop).
+- **Left unswept on this node (never measured there; the questions carry to the M6).** The 256-node command-buffer cap as a PATCH class (only its environment knobs were swept, in c9), the per-op encode memory barrier, the fusion matcher without a plan cache, the between-step server work, the GPU wait, and c12's question (which MUL_MV tuning row each lookup hits).
+- **Where the climb continues.** On the two M6 nodes of the same spec, any available one (`macmini-2x4jx1` the M6 b, `macmini-gq7vhw` the M6 a; `target.nodes` is an any-of list from `tools/m6_target.py`): the M6 b baseline is 31.106 and the standing 33.510 tok/s (MEASURED in round 37); the trail is `record/decision-trail-m6b-nospec.tsv`. Working stop line (the agent's, by the rule of the M3 climb; the operator set no M6 number): a KEPT round at +50 pct over the M6 baseline (46.659 tok/s, DERIVED) or the operator's word.
+- **Flag carried, not acted on.** The kept set (c1 plus c6) still needs its depth-0 qualification on the other five measurable devices before anything is proposed for PR #404; PR #404 stays OPEN and nothing is merged without a word.
+- **Correction carried by this entry.** The M3 decision trail's row 31 (c11b) had five fields instead of six (its standing column was missing); it is completed with 42.253 at this write, and row 32 records the stop.
+
+#### Heartbeat succession: fleet-watch-59 `961a2ef1` replaces fleet-watch-58 `26dd8377` - the prompt now describes the M6-only climb (written 2026-12-15T07:31:52Z)
+
+- **Why now.** The operator's word of 2026-12-15T06:56Z moved the climb to the two M6 nodes; the prompt of fleet-watch-58 described the M3 Ultra job c12 as the one in flight and the M3 climb as the climb, so every fire would have read a stale summary. The successor was created in the operator's own turn, before the next fire.
+- **The successor.** fleet-watch-59 `961a2ef1`, created 2026-12-15T07:11:47Z through the paseo CLI: cron every 15 minutes (UTC), maxRuns 14, expires 2026-12-15T13:11:47Z, nextRunAt 07:15Z, target agent `7e5e6443-9613-475f-9c82-2a5b40706a9f` (reply `recovery-src/hb59-create.json`; ledger line 299).
+- **The prompt.** `recovery-src/heartbeat-fleet-watch-59-prompt.txt`: 14206 chars stored, sha256 `be0578790782516b38912eeb06ad749ca821056dee2a454d8576260dc7dbe058` (the previous prompt: 16184 - it did not grow; flag 8 stays with the operator). Built by `recovery-src/build-hb59.py` from the 58 prompt by whole-line asserted replacements: the head (no job in flight unless the state file says so; the M6-only climb; the M3 climb stopped, c12 cancelled, never measured; the closed rounds; the lessons), the operator words (the word of 06:56Z added), the climb paragraph (the M6 nodes; an M6 verdict is RECORDED ONLY), step (4) (the depth-0 profile as the first M6 round, then the classes chosen from its table), the step (3) KEPT sentence (recorded only), the step (5) successor sentence (fleet-watch-60). The generic maker `tools/mk_hb59.py` and its generator were not used (superseded: three spans were not enough for a change of the climb itself).
+- **Verification.** `tools/verify_hb.py 961a2ef1 <prompt file> <agent> 26dd8377 --predecessor-min-runs 4` printed VERIFIED at 2026-12-15T07:12:24Z: the stored prompt equals the file minus its trailing newline, the cadence, the expiry (6 h after creation), the target and the predecessor's run count (4). A first attempt had written two trailing newlines and read DIFFERENT; the builder was fixed (one newline) and the file rebuilt before the schedule was verified.
+- **The predecessor.** fleet-watch-58 `26dd8377` deleted 2026-12-15T07:13:25Z through `tools/hb_delete.py` (reply deleted; its schedule file confirmed gone): 4 of its 14 runs used - 06:15, 06:30 and 06:45 succeeded, the 07:00 fire FAILED (the agent was in the operator's turn) - 1 failed fire (record `recovery-src/hb58-deleted.json`).
+- **Correction carried by this entry.** The fleet-watch-58 prompt had described round c11 as "the host-side call-stack PROFILE of the kept state at depth 0 on the M3 Ultra" with four INVALID readings and "no profile round is planned"; the 59 prompt states the round-38 outcome on the M6 (NOT MEASURED on both nodes) and the profile round of round 39, which needs no watcher.
+
 ---
 
 # Part A: recovered text (the gbrain mirror page, fetched 2026-12-10T03:16Z)
@@ -5681,6 +5700,54 @@ result file; its own selftest). The job log is `job-logs/<job id>.log`.
 **The rule, applied as written.** The registered rule says INVALID -> the ONE `jy rerun job_vkfmws6z68dqa6z`. A rerun re-executes the IDENTICAL command line and would reproduce the defect. Therefore: **`jy rerun` is NOT issued; the ONE repeat of round 38 is the corrected spec m6bns c11b, job name `skippy-inkling2-m6bns-c11b-m6b-a09550286976`, submitted ONCE with BOTH M6 nodes in `target.nodes`.** Invalid again -> NOT MEASURED (recorded; the M6 climb's next class is chosen by the M3 Ultra's c11 outcome and the c2 and c3 tables). No third job.
 
 **What the corrected spec changes - and nothing else.** It is the c11b spec (`recovery-src/specs/m3uns-c11b-m3ultra.json`, the c11 spec with the corrected watcher and the label) with exactly THREE differences, as round 38 was derived from c11: the job `name`; `target.nodes` = both M6 nodes (`tools/m6_target.py`); `node_hw` = `M6-24GB`. Bundle `a09550286976` byte-identical; the hypothesis, the arms, P1-P3 (node-aware) and the reading rule are UNCHANGED. The submit tool is `tools/submit_m6bns_c11b.py`; the reader `tools/m6bns_c11.py` reads round `11b` with the same proofs (result file `m6bns-c11b-m6b-<bundle>.json`, kind `m6bns-c11`).
+
+## Round 39 - the M6 no-speculation climb (M6B-NS), round c2: the depth-0 profile of the standing configuration on the M6 - where the token's time goes, and the bound of every later M6 candidate computed from it (a PROFILE round: no patch, no verdict; registered before any spec and before any submit, written 2026-12-15T07:20:29Z)
+
+**Why this round.** Operator word of 2026-12-15T06:56Z: "I think we have to change tact. lets no longer hill climb on the m3. we should instead only
+hillclimb on the m6 machines. any available m6 of the same spec. there are two." The climb runs on the two M6 nodes of the same spec only. The M6 b
+standing number is 33.510 tok/s at depth 0 = 29.84 ms per token (1000 / 33.510, DERIVED from the round-37 measurement). The round-20 membench p50 of these
+nodes is 160.31 GB/s on the M6 b and 162.19 GB/s on the M6 a (MEASURED: `record/results/fleet-r20-m6b.json`, `fleet-r20-m6a.json`; 8.91 fp16 TFLOPS) - one
+fifth of the M3 Ultra's 811 GB/s. No M6 profile exists: round 38 (the host-side call-stack profile) is NOT MEASURED on both nodes (the watcher took zero
+samples). The M3 Ultra's c2 answer (the token GPU-bound; 'other' and matmul each about 40 pct of the GPU execute time) is a fact of that node and is not
+carried over. Every M6 candidate is unbounded until it is known where the 29.84 ms go.
+
+**Hypothesis (the one statement this round tests; INFERRED, not a measurement).** On the M6 the serialized GPU execute time per compute (E, below) is at
+least 60 pct of the un-instrumented token time T: the step is GPU-bound there as it measured on the M3 Ultra (E = 1.190 x T). Falsified if E is below 40
+pct: the larger part of the step is then host-side (the encode, the between-step server work, the GPU wait) and the host-side classes come first. Between
+40 and 60 pct: mixed - both the class table and the host part bound the candidates.
+
+**Method (no patch; the standing bundle; its own instrumentation).** Bundle `a09550286976` = the kept set plus the c6 patch (every arm sets
+`GGML_METAL_C6_DISPATCH=1`) plus the gated c8 patch (dormant). Its instrumentation files are byte-identical to the bundle of the M3 c2 round
+(`e56817b4c437`), asserted at registration: `dspark-opprofile.patch` (sha256 59750a708ffe...), `dspark-classrun.patch`, `dspark-chunking.patch`,
+`dspark-fusionstats.patch`, `class_collect.py`, `timeline_collect.py`, `run_ab_sync.sh` - the standing bundle adds only the c6 and c8 patches. No file
+of this round differs from a configuration already run on the M6 b (round 37, round 38) except the two exported arm variables, so the local gate of this
+round is that identity. Runs at depth 0 (the fixed protocol: ctx 4096, three repetitions, six plain runs): warmup-sweep (depth 7) | the settle | 6 x
+sweep-d0[-r2..-r6] un-instrumented (T = 1000 / the mean of the plain runs' median tok/s) | sweep-x-cls-d0[-r2] (`SKIPPY_OPPROFILE=1
+GGML_METAL_OP_PROFILE=1`: the OPPROFILE dump per op class, cumulative) | sweep-x-pipe-d0[-r2] (`SKIPPY_PIPELAT=1`: one OPPIPE line per compute).
+Readings as in the M3 c2 round: T; E, the exec growth per compute summed over the classes (the mean of the cls runs); K, the encode time per compute;
+the pipe split (wake + since_wake). Target: both M6 nodes (an any-of list from `tools/m6_target.py`, `node_hw` `M6-24GB`); a job that lands on the M6 a
+is read for its class table only - that node has no standing number.
+
+**Bounds (registered; INFERRED).** C = the job node's round-20 membench p50 (160.31 GB/s on the M6 b, 162.19 on the M6 a; MEASURED): floor_i = bytes_i /
+C, headroom_i = exec_i - floor_i, T_min = max(0, T - E) + sum(floor_i), tok_s_max = 1000 / T_min; a candidate on class i is bounded by f x exec_i per
+token, a host-side candidate by f x max(0, T - E). The byte count of a class is by tensor size (an upper bound): a class whose GB/s reads above C is
+reported as over-counted and its floor as not binding.
+
+**Validity (registered).** V1: ab rc=0, done (failed arms: 0), no FATAL. V2: the reference ids in every run (6 + 2 + 2 + the warm-up), three repetitions
+per run, every run served by the candidate binary at its depth, RECORDS for both instrumented arms (OPPROFILE > 0 in each cls run, OPPIPE > 0 in each pipe
+run), a CLASS summary with a target context, the KNOBPROOF line of every plain run. V3 (the settle) is reported. INVALID -> the ONE `jy rerun`; invalid
+twice -> NOT MEASURED. A PROFILE round: no arm is kept or reverted; the M6 b standing number stays 33.510 whatever the reading.
+
+**Tools (written before any job is read).** The spec `recovery-src/specs/m6bns-c2-m6b.json` is derived by `tools/submit_m6bns_c2.py` from the round-38 c11
+M6 spec (the same bundle, both nodes, `node_hw` `M6-24GB`) with these differences, each asserted: the job `name`; `INKLING2_CANDIDATE`;
+`INKLING2_SWEEP_EXTRA` (the cls and the pipe arm, both with `GGML_METAL_C6_DISPATCH=1`) in the command and in the env; the c11 watcher block and its
+sample listing removed from the command; `flags.candidate`. The reader `tools/m6bns_profile.py` is `tools/m3uns_profile.py` ported (the job name
+pattern, the kind `m6bns-profile`, C per node, the standing field; selftest 42 checks OK before any job is read). Result file
+`record/results/m6bns-c2-m6b-a09550286976.json`; MLflow kind `m6bns-profile`. ONE submit at priority 50; the job id, the reading tool and the rules go
+into the state file at once; the reading is RECORDED ONLY (trail row 5 of `record/decision-trail-m6b-nospec.tsv`, Part B). After it: the next M6 round is
+chosen from its class table - the 256-node command-buffer cap (a PATCH class never swept on any node), the c9 knob arms and the c8 layout class (both
+sub-bar on the M3 Ultra and never measured on the M6), the per-op encode memory barrier, the fusion matcher without a plan cache, the between-step
+server work, the GPU wait - each registered in Part A before its spec with a bound from this profile.
 
 ## Round 36 - the M1 Ultra no-speculation climb (M1U-NS): decode tokens per second without speculation on `macstudio-2l0352`, +50 % over the baseline; round zero builds the measurement - operator word 2026-12-11 "The hilclimb should include m1 ultra. Same % goal." (registered before any harness change and before the spec, written 2026-12-11T18:56:16Z)
 
