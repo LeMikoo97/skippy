@@ -426,6 +426,7 @@ fn run_binary_stage(
         Option<ActivationBoundaryDesc>,
         Option<ActivationBoundaryDesc>,
         Option<crate::split_dflash::SplitDFlashAttached>,
+        crate::local_execution::LocalExecutionClock,
     ),
 ) -> Result<Option<EmbeddedFrontendTask>> {
     options.tuning.validate()?;
@@ -612,7 +613,12 @@ fn run_binary_stage(
     let mut connection_workers = ConnectionWorkers::default();
     let listener = TcpListener::bind(bind_addr)?;
     listener.set_nonblocking(true)?;
-    boundary_observer(input_boundary, output_boundary, split_dflash_attached);
+    boundary_observer(
+        input_boundary,
+        output_boundary,
+        split_dflash_attached,
+        iteration_scheduler.local_execution(),
+    );
     let frontend_task = public_frontend::start(public_frontend::PublicFrontendLaunch {
         config: config.clone(),
         runtime: runtime.clone(),

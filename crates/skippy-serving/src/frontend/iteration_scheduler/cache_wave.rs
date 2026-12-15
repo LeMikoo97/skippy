@@ -73,6 +73,9 @@ mod tests {
     fn worker(runtime: Arc<Mutex<RuntimeState>>, executable: usize) -> SchedulerWorker {
         let (_commands, receiver) = std_mpsc::channel();
         SchedulerWorker {
+            local_execution: Default::default(),
+            #[cfg(feature = "fault-injection")]
+            stage_id: String::new(),
             compute_meter: Arc::default(),
             runtime,
             scheduler: Scheduler::new(build_scheduler_config(

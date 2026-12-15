@@ -188,6 +188,9 @@ mod tests {
     fn worker_with(telemetry: Telemetry) -> SchedulerWorker {
         let (_commands, receiver) = std_mpsc::channel();
         SchedulerWorker {
+            local_execution: Default::default(),
+            #[cfg(feature = "fault-injection")]
+            stage_id: String::new(),
             compute_meter: Arc::default(),
             runtime: Arc::new(Mutex::new(RuntimeState::new_modelless_for_test(1))),
             scheduler: Scheduler::new(build_scheduler_config(1, 64, 0, Some(8), Some(8), 8, false)),

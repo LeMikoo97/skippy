@@ -2,6 +2,9 @@ use super::super::*;
 
 fn worker(commands: std_mpsc::Receiver<SchedulerCommand>) -> SchedulerWorker {
     SchedulerWorker {
+        local_execution: Default::default(),
+        #[cfg(feature = "fault-injection")]
+        stage_id: String::new(),
         compute_meter: Arc::default(),
         // Zero native lanes make planned runtime admission fail in Rust,
         // before the modelless fixture could dereference a native handle.
