@@ -428,7 +428,13 @@ fn normalize_function(value: &mut Value, param: &'static str) -> Result<bool, In
         }
     }
     object.insert("type".into(), Value::String("function".into()));
+    // `defer_loading` sits on the entry in the Responses shape, beside `name`, and is read
+    // from the entry in the chat shape too, so it must not move into `function`.
+    let defer_loading = function.remove("defer_loading");
     object.insert("function".into(), Value::Object(function));
+    if let Some(defer_loading) = defer_loading {
+        object.insert("defer_loading".into(), defer_loading);
+    }
     let _ = param;
     Ok(true)
 }
@@ -445,6 +451,23 @@ fn missing_function_name(param: &str) -> &'static str {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn defer_loading_stays_on_the_entry_when_the_flat_function_is_nested() {
+        let mut request = json!({"tools": [{
+            "type": "function", "name": "weather", "parameters": {"type": "object"},
+            "defer_loading": true
+        }]});
+        normalize(request.as_object_mut().unwrap(), None).unwrap();
+        assert_eq!(
+            request["tools"][0],
+            json!({
+                "type": "function",
+                "function": {"name": "weather", "parameters": {"type": "object"}},
+                "defer_loading": true
+            })
+        );
+    }
 
     #[test]
     fn nullable_resource_fields_can_be_reused_as_request_tools() {

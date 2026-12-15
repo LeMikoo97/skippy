@@ -1,0 +1,153 @@
+---
+title: Deferred tool loading
+description: Keep discovered tool schemas out of the cached prefix with defer_loading.
+---
+
+# Deferred tool loading
+
+`defer_loading: true` on a tool entry keeps that tool callable but out of the prompt's
+initial tool declaration. It is the field OpenAI's and Anthropic's tool search use for the
+same purpose. Skippy tells the chat template which tools are deferred, and a template that
+supports the convention declares them where the model discovered them, after the earlier
+prompt, instead of rewriting its first message.
+
+## Why it belongs under caching
+
+A chat template declares the request's tools at one place, usually the top of the prompt. An
+application that discovers tools mid-conversation, by searching a catalog and offering what
+the search returned, therefore changes that first message on every discovery. The
+[prefix cache](/kv-caching/) reuses only a prompt's leading tokens, so the inference after
+each discovery starts with nothing cached and prefills the whole conversation again.
+
+With the discovered tools deferred, everything before the discovery stays byte-identical
+and the next inference reuses the earlier prefix. On Inkling 2 Mini, in a conversation of
+about 1,500 tokens, the inference after a discovery started with 0 cached prompt tokens
+when the tools were declared at the top, and reused the whole earlier conversation (799
+tokens) when they were declared after the first tool result.
+
+## Shortest working example
+
+Mark the discovered tool in the request. Send its full definition on every request, as
+before; the field controls what enters the prompt, not what the sampler may call.
+
+```json
+{
+  "model": "inkling-2-mini",
+  "messages": [
+    {"role": "user", "content": "Find the launch page and add a note to it."},
+    {"role": "assistant", "tool_calls": [{"id": "c1", "type": "function",
+        "function": {"name": "tool_search", "arguments": "{\"query\":\"update a page\"}"}}]},
+    {"role": "tool", "tool_call_id": "c1", "content": "{\"tools\":[{\"name\":\"notion-update-page\"}]}"}
+  ],
+  "tools": [
+    {"type": "function", "function": {"name": "tool_search", "parameters": {"type": "object"}}},
+    {"type": "function", "function": {"name": "notion-update-page", "parameters": {"type": "object"}},
+     "defer_loading": true}
+  ]
+}
+```
+
+Then teach the model's chat template to read `deferred_tool_names`, the list Skippy adds to
+`chat_template_kwargs`, and to declare those tools after the first tool result instead of in
+the first message. For a template that emits every tool as the first message, the change is
+two edits: sort the deferred tools into a second list, and emit that list after the first
+tool message.
+
+```jinja
+{%- set deferred_tool_names = deferred_tool_names if deferred_tool_names is defined else [] -%}
+{%- set tool_state = namespace(specs=[], deferred_specs=[]) -%}
+{%- for tool in (tools if tools is defined else []) -%}
+    {%- set fn = tool.function if tool.function is defined else tool -%}
+    {%- set spec = {"name": fn.name, "description": fn.description, "parameters": fn.parameters} -%}
+    {%- if fn.name in deferred_tool_names -%}
+        {%- set tool_state.deferred_specs = tool_state.deferred_specs + [spec] -%}
+    {%- else -%}
+        {%- set tool_state.specs = tool_state.specs + [spec] -%}
+    {%- endif -%}
+{%- endfor -%}
+{{- "<|message_system|>tool_declare<|content_xml|>" -}}
+{{- tool_state.specs | tojson(sort_keys=true, separators=(",", ":")) -}}
+{{- "<|end_message|>" -}}
+
+{%- set state = namespace(declared=false) -%}
+{%- for message in messages -%}
+    ...the model's own rendering of each message...
+    {%- if message.role == "tool" and not state.declared -%}
+        {%- set state.declared = true -%}
+        {%- if tool_state.deferred_specs -%}
+            {{- "<|message_system|>tool_declare<|content_xml|>" -}}
+            {{- tool_state.deferred_specs | tojson(sort_keys=true, separators=(",", ":")) -}}
+            {{- "<|end_message|>" -}}
+        {%- endif -%}
+    {%- endif -%}
+{%- endfor -%}
+```
+
+Pass the modified template with `--chat-template-file`, or ship it with the model package.
+The full contract, including the 400s, is in
+[`docs/specs/deferred-tool-loading.md`](https://github.com/Mesh-LLM/skippy/blob/main/docs/specs/deferred-tool-loading.md).
+
+## What Skippy does internally
+
+- Validates every tool entry before `tool_choice` narrows the list: `defer_loading` must be
+  `true` or `false`, and a deferred tool must have a name. `false` means what an absent field
+  means, and the template is given the same bytes for either.
+- Removes the field from the tools it hands the template, so a template that serialises a
+  whole tool entry renders what it always did.
+- Adds `deferred_tool_names`, the deferred tools' names in request order, to
+  `chat_template_kwargs`, beside whatever the request sent.
+- Leaves the sampler alone. The tool stays in `tools`, so the chat parser accepts a call to
+  it and any grammar derived from the tool declaration sees the same tools.
+
+Both `/v1/chat/completions` and `/v1/responses` accept the field. On `/v1/responses` the
+flat function shape also works, with `defer_loading` beside `name` and `parameters`, which is
+where OpenAI puts it.
+
+## What commonly goes wrong
+
+- **The template does not read `deferred_tool_names`.** Nothing changes and nothing fails:
+  the tool is declared at the top with the others, as before the field existed. A model's
+  stock template does this. Check the rendered prompt, or `usage.prompt_tokens_details.cached_tokens`
+  on the inference after a discovery, before relying on the field.
+- **A second discovery reuses less.** The example declares every deferred tool after the
+  first tool result, so a second discovery in the same turn rewrites that block and the
+  prefix ends there. In the measurement below that kept 1,280 of 2,120 tokens after the
+  second discovery, against the whole earlier conversation after the first.
+- **The model does not call the deferred tool.** Declaring a tool after a tool result is a
+  different prompt from declaring it first, and not every model handles it. Inkling 2 Mini
+  completed 0 of 3 measured turns with tools deferred, against 3 of 3 with them declared at
+  the top; it searched again instead of calling the deferred tool. Do not make the field a
+  client default until the model and template you serve have been measured with it.
+- **`deferred_tool_names` is refused in `chat_template_kwargs`.** A request that defers
+  tools and also sets the list is a 400, because the two could disagree. `null` is accepted
+  as unset. A request that defers nothing may set the list, to try a template before any
+  client defers a tool.
+- **`chat_template_kwargs` is not an object.** A request that defers a tool must send an
+  object there; anything else is a 400.
+
+## Reference
+
+| Item | Value |
+| --- | --- |
+| Request field | `defer_loading` on an entry of `tools`, a boolean; absent or `false` declares the tool at the top |
+| Template variable | `deferred_tool_names` in `chat_template_kwargs`: the deferred tools' names, in request order |
+| Request paths | `/v1/chat/completions`; `/v1/responses`, nested or flat function shape |
+| 400: `defer_loading on a tool must be true or false` | The field is a string, a number, or `null` |
+| 400: `a tool with defer_loading: true has no name` | The entry has neither `function.name` nor `name` |
+| 400: `deferred_tool_names is set from tools with defer_loading: true; remove it from chat_template_kwargs` | The request sets the list and defers a tool |
+| 400: `chat_template_kwargs must be an object` | The request defers a tool and sends a non-object there |
+
+Measured on Inkling-2-Mini-IQ4_NL (Metal, Apple M5 Max), a six-inference turn replayed
+with one generated token per inference, four identical pairs:
+
+| Inference | Declared at the top: prompt / cached | Deferred: prompt / cached |
+| --- | ---: | ---: |
+| After the first discovery | 1,528 / 0 | 1,535 / 799 |
+| After the second discovery | 2,113 / 0 | 2,120 / 1,280 |
+| Uncached prompt tokens, whole turn | 4,731 | 2,666 (−43.6%) |
+
+For the convention's origin, see OpenAI's
+[Tool search](https://platform.openai.com/docs/guides/tools-tool-search) and Anthropic's
+[Tool search tool](https://platform.claude.com/docs/en/agents-and-tools/tool-use/tool-search-tool).
+For cache namespaces, see
+[Deterministic caching](/getting-started/first-request/#deterministic-caching).

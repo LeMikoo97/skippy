@@ -2,13 +2,13 @@ use crate::frontend::generation::ParsedChatMessage;
 use crate::frontend::generation::PreparedGenerationPrompt;
 use crate::frontend::generation::StageOpenAiBackend;
 use crate::frontend::generation::chat_message_generation_value;
-use crate::frontend::generation::effective_tools_for_choice;
 use crate::frontend::generation::hook_injected_text;
 use crate::frontend::generation::mid_generation_window_should_fire;
 use crate::frontend::generation::parsed_chat_message_from_json;
 use crate::frontend::generation::request_allowed_tool_names;
 use crate::frontend::generation::run_blocking_generation_worker;
 use crate::frontend::generation::tool_calls_requested;
+use crate::frontend::tool_declaration;
 use crate::frontend::tool_emulation;
 use crate::frontend::util::openai_backend_error;
 use crate::runtime_state::panic_recovery::lock_runtime;
@@ -234,15 +234,12 @@ impl StageOpenAiBackend {
         let messages_json = serde_json::to_string(&template_messages).map_err(|error| {
             InferenceError::invalid_request(format!("serialize messages: {error}"))
         })?;
-        let tools_json = if include_tools {
-            effective_tools_for_choice(request.tools.as_ref(), request.tool_choice.as_ref())
-                .map(|value| serde_json::to_string(&value))
-                .transpose()
-                .map_err(|error| {
-                    InferenceError::invalid_request(format!("serialize tools: {error}"))
-                })?
+        // `tools` is what the sampler allows; what the prompt declares, and where, is
+        // the template's, told apart by the tools' declaration markers.
+        let (tools_json, chat_template_kwargs) = if include_tools {
+            tool_declaration::template_inputs(request, options)?
         } else {
-            None
+            (None, options.chat_template_kwargs.clone())
         };
         let tool_choice_json = if include_tools {
             request
@@ -267,7 +264,7 @@ impl StageOpenAiBackend {
                     add_assistant: options.add_assistant,
                     enable_thinking: options.enable_thinking,
                     reasoning_format: options.reasoning_format,
-                    chat_template_kwargs: options.chat_template_kwargs.clone(),
+                    chat_template_kwargs,
                     tools_json,
                     tool_choice_json,
                     parallel_tool_calls: request.parallel_tool_calls.unwrap_or(true),
