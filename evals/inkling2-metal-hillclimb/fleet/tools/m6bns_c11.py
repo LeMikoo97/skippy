@@ -30,6 +30,7 @@ import m3uns_c10 as C
 
 F, R, L = C.F, C.R, C.L
 KIND = 'm6bns-c11'; ROUND = '11'; PLAIN_RUNS = 6; SAMPLES = 3
+ROUNDS = ('11', '11b')     # 11b = the ONE repeat by the corrected watcher (the ADDENDUM to Round 38): same proofs, same kind
 JOB_NAME = 'skippy-inkling2-m6bns-c11-m6b-a09550286976'; M6_B = 'macmini-2x4jx1'; M6_A = 'macmini-gq7vhw'
 REF_TPS = 33.510; P3_SELF = 2.5; P3_REF = 1.5; HYP_PCT = 50.0   # REF_TPS: the M6 b standing number (round 37 kept-d0 arm, MEASURED)
 r2, f3 = C.r2, C.f3
@@ -391,7 +392,7 @@ def main():
         path = sys.argv[sys.argv.index('--log') + 1]
         render(read_for(C.ablog.lines(path), explicit=True))
         return 0
-    assert len(args) == 1 and args[0] == ROUND, __doc__
+    assert len(args) == 1 and args[0] in ROUNDS, __doc__
     n = args[0]
     j, is_rerun = job_of(JOB_NAME)
     assert j is not None, 'no job of round c%s in fleet-jobs-all.json (regenerate the lab view with all statuses first)' % n

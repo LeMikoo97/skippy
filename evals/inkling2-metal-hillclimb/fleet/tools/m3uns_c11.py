@@ -23,6 +23,7 @@ import m3uns_c10 as C
 
 F, R, L = C.F, C.R, C.L
 KIND = 'm3uns-c11'; ROUND = '11'; PLAIN_RUNS = 6; SAMPLES = 3
+ROUNDS = ('11', '11b')     # 11b = the ONE repeat by the corrected watcher (ADDENDUM 3): same proofs, same kind
 REF_TPS = 42.38; P3_SELF = 2.5; P3_REF = 1.5; HYP_PCT = 50.0
 r2, f3 = C.r2, C.f3
 
@@ -352,7 +353,7 @@ def main():
         path = sys.argv[sys.argv.index('--log') + 1]
         render(read_for(C.ablog.lines(path), explicit=True))
         return 0
-    assert len(args) == 1 and args[0] == ROUND, __doc__
+    assert len(args) == 1 and args[0] in ROUNDS, __doc__
     n = args[0]
     j, is_rerun = F.job_of(n)
     assert j is not None, 'no job of round c%s in fleet-jobs-all.json (regenerate the lab view with all statuses first)' % n

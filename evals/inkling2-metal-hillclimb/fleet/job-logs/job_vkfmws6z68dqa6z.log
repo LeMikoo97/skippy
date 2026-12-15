@@ -1,0 +1,283 @@
+[out] PRESTAGE: models directory = /Users/gi/Library/Application Support/jianyang/work/run_xxan83vj08k93vw/artifacts/models, cache = /Users/gi/.cache/skippy-inkling2-hillclimb/models
+[out] PRESTAGE: staged Inkling-2-Mini-AD-IQ2_M.gguf by clone from /Users/gi/.cache/skippy-inkling2-hillclimb/models
+[out] PRESTAGE: staged dspark-Inkling-2-Mini-Q8_0.gguf by clone from /Users/gi/.cache/skippy-inkling2-hillclimb/models
+[out] total 17908112
+[out] drwxr-xr-x  4 gi  staff         128 Dec 14 16:22 .
+[out] drwxr-xr-x  3 gi  staff          96 Dec 14 16:22 ..
+[out] -rw-r--r--  1 gi  staff   503857696 Dec  8 12:36 dspark-Inkling-2-Mini-Q8_0.gguf
+[out] -rw-r--r--  1 gi  staff  8665091680 Dec  8 12:36 Inkling-2-Mini-AD-IQ2_M.gguf
+[out] bootstrap: just present (/opt/homebrew/bin/just)
+[out] bootstrap: cmake present (/opt/homebrew/bin/cmake)
+[out] bootstrap: ninja present (/opt/homebrew/bin/ninja)
+[err] info: using existing install for 1.99.1-aarch64-apple-darwin
+[err] info: the active toolchain `1.99.1-aarch64-apple-darwin` has been installed
+[err] info: it's active because: overridden by '/Users/gi/Library/Application Support/jianyang/work/run_xxan83vj08k93vw/workspace/skippy/rust-toolchain.toml'
+[out] cargo 1.99.1 (5f94df478 2026-08-27)
+[out] rustc 1.99.1 (58cf8f9c3 2026-10-13)
+[out] just 1.59.0
+[out] cmake version 4.5.0
+[out] Xcode 27.1
+[out] Build version 27A9275
+[out] [00:22:23] preparing the pinned llama.cpp tree
+[out] [00:22:58] OLD = the repository's own queue at the pinned revision (no bundle patches in the base)
+[out] [00:22:58] building the kept-stack server
+[out] [00:24:26] rpath check bin-old: dyld[76253]: <3FD65C3F-3A83-3E9C-BA81-A01A01295DDA> /Users/gi/Library/Application Support/jianyang/work/run_xxan83vj08k93vw/artifacts/bin-old/libggml-metal.1.dylib
+[out] [00:24:27] applying the candidate patch dspark-opprofile.patch
+[out] [00:24:27] applying the candidate patch dspark-fusionstats.patch
+[out] [00:24:27] applying the candidate patch dspark-chunking.patch
+[out] [00:24:27] applying the candidate patch dspark-unfused.patch
+[out] [00:24:27] applying the candidate patch dspark-classrun.patch
+[out] [00:24:27] applying the candidate patch dspark-fusion3d.patch
+[out] [00:24:27] applying the candidate patch dspark-widebin.patch
+[out] [00:24:27] applying the candidate patch dspark-ctltanh.patch
+[out] [00:24:27] applying the candidate patch dspark-relbias.patch
+[out] [00:24:27] applying the candidate patch dspark-mixtail.patch
+[out] [00:24:27] applying the candidate patch dspark-convstore.patch
+[out] [00:24:27] applying the candidate patch dspark-iq2kernel-cgoh.patch
+[out] [00:24:27] applying the candidate patch dspark-iq2xxs-m1-default.patch
+[out] [00:24:27] applying the candidate patch dspark-iq2xxs-m2-default.patch
+[out] [00:24:27] applying the candidate patch dspark-c6-dispatch.patch
+[out] [00:24:27] applying the candidate patch dspark-c8-layout.patch
+[out] [00:24:27] building the candidate server (incremental: same build tree)
+[out] [00:25:01] rpath check bin-new: dyld[79892]: <A15E8B6E-E2D8-39C8-9241-C813F86B7198> /Users/gi/Library/Application Support/jianyang/work/run_xxan83vj08k93vw/artifacts/bin-new/libggml-metal.1.dylib
+[out] [00:25:01] candidate binaries differ from the fixed stack
+[out] [00:25:01] old server: /Users/gi/Library/Application Support/jianyang/work/run_xxan83vj08k93vw/artifacts/bin-old/llama-server
+[out] [00:25:01] new server: /Users/gi/Library/Application Support/jianyang/work/run_xxan83vj08k93vw/artifacts/bin-new/llama-server (env: kept:GGML_METAL_C6_DISPATCH=1)
+[out] [00:25:17] models verified
+[out] [00:25:17] gpu: Total Number of Cores: 12
+[out] [00:50:31] settle: 1514s after the build (>= 1500s, 1-min load 1.19 < 1.5); thermal record: No thermal warning level has been recorded;No performance warning level has been recorded;No CPU power status has been recorded;
+[out] [00:50:31] node: Mac18,5 Apple M6 24 GB  load: 1.19 2.24 2.48
+[out] [00:50:31] bench warmup-sweep (bin-new depth 7 env GGML_METAL_C6_DISPATCH=1) load: 1.19 2.24 2.48
+[out] [00:51:21] bench sweep-d0 (bin-new depth 0 env GGML_METAL_C6_DISPATCH=1) load: 0.86 1.99 2.37
+[out] [00:52:07] bench sweep-d0-r2 (bin-new depth 0 env GGML_METAL_C6_DISPATCH=1) load: 1.30 1.93 2.33
+[out] [00:52:53] bench sweep-d0-r3 (bin-new depth 0 env GGML_METAL_C6_DISPATCH=1) load: 1.89 2.00 2.33
+[out] [00:53:39] bench sweep-d0-r4 (bin-new depth 0 env GGML_METAL_C6_DISPATCH=1) load: 1.02 1.75 2.22
+[out] [00:54:26] bench sweep-d0-r5 (bin-new depth 0 env GGML_METAL_C6_DISPATCH=1) load: 0.60 1.53 2.12
+[out] [00:55:13] bench sweep-d0-r6 (bin-new depth 0 env GGML_METAL_C6_DISPATCH=1) load: 1.52 1.62 2.11
+[out] [00:56:00] bench sweep-x-base-d0 (bin-new depth 0 env GGML_METAL_C6_DISPATCH=1) load: 1.21 1.53 2.05
+[out] [00:56:46] bench sweep-x-base-d0-r2 (bin-new depth 0 env GGML_METAL_C6_DISPATCH=1) load: 0.91 1.41 1.98
+[out] RECORDS server-sweep-x-base-d0-r2 OPPROFILE ctx= count=0
+[out] RECORDS server-sweep-x-base-d0-r2 OPFUSION  count=0
+[out] RECORDS server-sweep-x-base-d0-r2 OPPIPE count=0
+[out] RECORDS server-sweep-x-base-d0-r2 HOSTMARK count=0
+[out] RECORDS server-sweep-x-base-d0-r2 OPCMD  count=0
+[out] RECORDS_BEGIN server-sweep-x-base-d0-r2 OPPROFILE ctx=
+[out] RECORDS_END server-sweep-x-base-d0-r2 OPPROFILE ctx=
+[out] RECORDS_BEGIN server-sweep-x-base-d0-r2 OPFUSION 
+[out] RECORDS_END server-sweep-x-base-d0-r2 OPFUSION 
+[out] RECORDS_BEGIN server-sweep-x-base-d0-r2 OPPIPE 
+[out] RECORDS_END server-sweep-x-base-d0-r2 OPPIPE 
+[out] RECORDS_BEGIN server-sweep-x-base-d0-r2 HOSTMARK 
+[out] RECORDS_END server-sweep-x-base-d0-r2 HOSTMARK 
+[out] RECORDS_BEGIN server-sweep-x-base-d0-r2 OPCMD 
+[out] RECORDS_END server-sweep-x-base-d0-r2 OPCMD 
+[out] RECORDS server-sweep-x-base-d0 OPPROFILE ctx= count=0
+[out] RECORDS server-sweep-x-base-d0 OPFUSION  count=0
+[out] RECORDS server-sweep-x-base-d0 OPPIPE count=0
+[out] RECORDS server-sweep-x-base-d0 HOSTMARK count=0
+[out] RECORDS server-sweep-x-base-d0 OPCMD  count=0
+[out] RECORDS_BEGIN server-sweep-x-base-d0 OPPROFILE ctx=
+[out] RECORDS_END server-sweep-x-base-d0 OPPROFILE ctx=
+[out] RECORDS_BEGIN server-sweep-x-base-d0 OPFUSION 
+[out] RECORDS_END server-sweep-x-base-d0 OPFUSION 
+[out] RECORDS_BEGIN server-sweep-x-base-d0 OPPIPE 
+[out] RECORDS_END server-sweep-x-base-d0 OPPIPE 
+[out] RECORDS_BEGIN server-sweep-x-base-d0 HOSTMARK 
+[out] RECORDS_END server-sweep-x-base-d0 HOSTMARK 
+[out] RECORDS_BEGIN server-sweep-x-base-d0 OPCMD 
+[out] RECORDS_END server-sweep-x-base-d0 OPCMD 
+[out] [00:57:33] end of the timed phase: load: 0.83 1.32 1.92; thermal record: No thermal warning level has been recorded;No performance warning level has been recorded;No CPU power status has been recorded;
+[out] [00:57:33] dumping raw results into the job log
+[out] RAWRESULT result-sweep-d0-r2 INKLING2_RESULT {"tag": "sweep-d0-r2", "depth": "0", "reps": 3, "median_tps": 33.314067578908066, "min_tps": 33.14707832181078, "max_tps": 33.52843690427152, "median_ttft": 13.005545125110075, "draft_n": null, "draft_n_accepted": null, "ids_sha": ["280359ac9279c7e0"], "tokens": [82136, 13, 198, 33739, 220, 84296, 25, 149917, 177903, 152275, 188987, 151537, 150443, 1011, 11, 149878, 159410, 220, 37989, 11, 149880, 155715, 161931, 13, 149917, 151861, 150406, 149887, 149928, 159040, 149884, 149977, 84296, 13, 198, 33739, 220, 86219, 25, 149917, 177903, 152275, 188987, 151537, 150443, 1011, 11, 149878, 159410, 220, 37989, 11, 149880, 155715, 161931, 13, 149917, 151861, 150406, 149887, 149928, 159040, 149884, 149977], "evidence": []}
+[out] RAWRESULT result-sweep-d0-r3 INKLING2_RESULT {"tag": "sweep-d0-r3", "depth": "0", "reps": 3, "median_tps": 32.87983516242638, "min_tps": 32.77122873381335, "max_tps": 33.04501990569056, "median_ttft": 13.12011691601947, "draft_n": null, "draft_n_accepted": null, "ids_sha": ["280359ac9279c7e0"], "tokens": [82136, 13, 198, 33739, 220, 84296, 25, 149917, 177903, 152275, 188987, 151537, 150443, 1011, 11, 149878, 159410, 220, 37989, 11, 149880, 155715, 161931, 13, 149917, 151861, 150406, 149887, 149928, 159040, 149884, 149977, 84296, 13, 198, 33739, 220, 86219, 25, 149917, 177903, 152275, 188987, 151537, 150443, 1011, 11, 149878, 159410, 220, 37989, 11, 149880, 155715, 161931, 13, 149917, 151861, 150406, 149887, 149928, 159040, 149884, 149977], "evidence": []}
+[out] RAWRESULT result-sweep-d0-r4 INKLING2_RESULT {"tag": "sweep-d0-r4", "depth": "0", "reps": 3, "median_tps": 32.761770446074905, "min_tps": 32.75780129637699, "max_tps": 32.86213551718742, "median_ttft": 13.179979874985293, "draft_n": null, "draft_n_accepted": null, "ids_sha": ["280359ac9279c7e0"], "tokens": [82136, 13, 198, 33739, 220, 84296, 25, 149917, 177903, 152275, 188987, 151537, 150443, 1011, 11, 149878, 159410, 220, 37989, 11, 149880, 155715, 161931, 13, 149917, 151861, 150406, 149887, 149928, 159040, 149884, 149977, 84296, 13, 198, 33739, 220, 86219, 25, 149917, 177903, 152275, 188987, 151537, 150443, 1011, 11, 149878, 159410, 220, 37989, 11, 149880, 155715, 161931, 13, 149917, 151861, 150406, 149887, 149928, 159040, 149884, 149977], "evidence": []}
+[out] RAWRESULT result-sweep-d0-r5 INKLING2_RESULT {"tag": "sweep-d0-r5", "depth": "0", "reps": 3, "median_tps": 32.7029960616249, "min_tps": 32.63766749469637, "max_tps": 32.70583129397767, "median_ttft": 13.216579250060022, "draft_n": null, "draft_n_accepted": null, "ids_sha": ["280359ac9279c7e0"], "tokens": [82136, 13, 198, 33739, 220, 84296, 25, 149917, 177903, 152275, 188987, 151537, 150443, 1011, 11, 149878, 159410, 220, 37989, 11, 149880, 155715, 161931, 13, 149917, 151861, 150406, 149887, 149928, 159040, 149884, 149977, 84296, 13, 198, 33739, 220, 86219, 25, 149917, 177903, 152275, 188987, 151537, 150443, 1011, 11, 149878, 159410, 220, 37989, 11, 149880, 155715, 161931, 13, 149917, 151861, 150406, 149887, 149928, 159040, 149884, 149977], "evidence": []}
+[out] RAWRESULT result-sweep-d0-r6 INKLING2_RESULT {"tag": "sweep-d0-r6", "depth": "0", "reps": 3, "median_tps": 32.67067184903038, "min_tps": 32.61504309327281, "max_tps": 32.6707226763856, "median_ttft": 13.238662249874324, "draft_n": null, "draft_n_accepted": null, "ids_sha": ["280359ac9279c7e0"], "tokens": [82136, 13, 198, 33739, 220, 84296, 25, 149917, 177903, 152275, 188987, 151537, 150443, 1011, 11, 149878, 159410, 220, 37989, 11, 149880, 155715, 161931, 13, 149917, 151861, 150406, 149887, 149928, 159040, 149884, 149977, 84296, 13, 198, 33739, 220, 86219, 25, 149917, 177903, 152275, 188987, 151537, 150443, 1011, 11, 149878, 159410, 220, 37989, 11, 149880, 155715, 161931, 13, 149917, 151861, 150406, 149887, 149928, 159040, 149884, 149977], "evidence": []}
+[out] RAWRESULT result-sweep-d0 INKLING2_RESULT {"tag": "sweep-d0", "depth": "0", "reps": 3, "median_tps": 33.62767333330842, "min_tps": 33.54687963432836, "max_tps": 33.68011376393983, "median_ttft": 12.922736374894157, "draft_n": null, "draft_n_accepted": null, "ids_sha": ["280359ac9279c7e0"], "tokens": [82136, 13, 198, 33739, 220, 84296, 25, 149917, 177903, 152275, 188987, 151537, 150443, 1011, 11, 149878, 159410, 220, 37989, 11, 149880, 155715, 161931, 13, 149917, 151861, 150406, 149887, 149928, 159040, 149884, 149977, 84296, 13, 198, 33739, 220, 86219, 25, 149917, 177903, 152275, 188987, 151537, 150443, 1011, 11, 149878, 159410, 220, 37989, 11, 149880, 155715, 161931, 13, 149917, 151861, 150406, 149887, 149928, 159040, 149884, 149977], "evidence": []}
+[out] RAWRESULT result-sweep-x-base-d0-r2 INKLING2_RESULT {"tag": "sweep-x-base-d0-r2", "depth": "0", "reps": 3, "median_tps": 32.856651124949146, "min_tps": 32.835433498083816, "max_tps": 32.86588995352346, "median_ttft": 13.201842250069603, "draft_n": null, "draft_n_accepted": null, "ids_sha": ["280359ac9279c7e0"], "tokens": [82136, 13, 198, 33739, 220, 84296, 25, 149917, 177903, 152275, 188987, 151537, 150443, 1011, 11, 149878, 159410, 220, 37989, 11, 149880, 155715, 161931, 13, 149917, 151861, 150406, 149887, 149928, 159040, 149884, 149977, 84296, 13, 198, 33739, 220, 86219, 25, 149917, 177903, 152275, 188987, 151537, 150443, 1011, 11, 149878, 159410, 220, 37989, 11, 149880, 155715, 161931, 13, 149917, 151861, 150406, 149887, 149928, 159040, 149884, 149977], "evidence": []}
+[out] RAWRESULT result-sweep-x-base-d0 INKLING2_RESULT {"tag": "sweep-x-base-d0", "depth": "0", "reps": 3, "median_tps": 32.85637695338984, "min_tps": 32.843187853650754, "max_tps": 32.8636097597618, "median_ttft": 13.201931625138968, "draft_n": null, "draft_n_accepted": null, "ids_sha": ["280359ac9279c7e0"], "tokens": [82136, 13, 198, 33739, 220, 84296, 25, 149917, 177903, 152275, 188987, 151537, 150443, 1011, 11, 149878, 159410, 220, 37989, 11, 149880, 155715, 161931, 13, 149917, 151861, 150406, 149887, 149928, 159040, 149884, 149977, 84296, 13, 198, 33739, 220, 86219, 25, 149917, 177903, 152275, 188987, 151537, 150443, 1011, 11, 149878, 159410, 220, 37989, 11, 149880, 155715, 161931, 13, 149917, 151861, 150406, 149887, 149928, 159040, 149884, 149977], "evidence": []}
+[out] RAWRESULT result-warmup-sweep INKLING2_RESULT {"tag": "warmup-sweep", "depth": "7", "reps": 3, "median_tps": 61.655177273314465, "min_tps": 59.9070015119386, "max_tps": 61.74805812158487, "median_ttft": 12.408287874888629, "draft_n": 59, "draft_n_accepted": 54, "ids_sha": ["280359ac9279c7e0"], "tokens": [82136, 13, 198, 33739, 220, 84296, 25, 149917, 177903, 152275, 188987, 151537, 150443, 1011, 11, 149878, 159410, 220, 37989, 11, 149880, 155715, 161931, 13, 149917, 151861, 150406, 149887, 149928, 159040, 149884, 149977, 84296, 13, 198, 33739, 220, 86219, 25, 149917, 177903, 152275, 188987, 151537, 150443, 1011, 11, 149878, 159410, 220, 37989, 11, 149880, 155715, 161931, 13, 149917, 151861, 150406, 149887, 149928, 159040, 149884, 149977], "evidence": ["0.09.149.555 I common_speculative_impl_draft_dflash: adding speculative implementation 'draft-dspark'", "0.09.149.556 I common_speculative_impl_draft_dflash: - n_max=7, n_min=0, p_min=0.00", "0.09.151.678 I init: DFlash target features via device buffer"]}
+[out] [00:57:33] collecting results
+[out] NLMARK sweep-d0 {"no_logits_graph": 0, "no_logits_default": 0, "logits_restored": 0, "no_logits_ignored": 0}
+[out] NLMARK sweep-d0-r2 {"no_logits_graph": 0, "no_logits_default": 0, "logits_restored": 0, "no_logits_ignored": 0}
+[out] NLMARK sweep-d0-r3 {"no_logits_graph": 0, "no_logits_default": 0, "logits_restored": 0, "no_logits_ignored": 0}
+[out] NLMARK sweep-d0-r4 {"no_logits_graph": 0, "no_logits_default": 0, "logits_restored": 0, "no_logits_ignored": 0}
+[out] NLMARK sweep-d0-r5 {"no_logits_graph": 0, "no_logits_default": 0, "logits_restored": 0, "no_logits_ignored": 0}
+[out] NLMARK sweep-d0-r6 {"no_logits_graph": 0, "no_logits_default": 0, "logits_restored": 0, "no_logits_ignored": 0}
+[out] NLMARK sweep-x-base-d0 {"no_logits_graph": 0, "no_logits_default": 0, "logits_restored": 0, "no_logits_ignored": 0}
+[out] NLMARK sweep-x-base-d0-r2 {"no_logits_graph": 0, "no_logits_default": 0, "logits_restored": 0, "no_logits_ignored": 0}
+[out] NLMARK warmup-sweep {"no_logits_graph": 0, "no_logits_default": 0, "logits_restored": 0, "no_logits_ignored": 0}
+[out] {
+[out]  "candidate": "m3uns-c11-m3ultra",
+[out]  "node": {
+[out]   "model": "Mac18,5",
+[out]   "brand": "Apple M6",
+[out]   "mem_gb": 24,
+[out]   "host": "lab205FF4B1DCE3"
+[out]  },
+[out]  "samples": {},
+[out]  "stats": {},
+[out]  "min_max": {
+[out]   "sweep-d0-r2": [
+[out]    33.14707832181078,
+[out]    33.52843690427152
+[out]   ],
+[out]   "sweep-d0-r3": [
+[out]    32.77122873381335,
+[out]    33.04501990569056
+[out]   ],
+[out]   "sweep-d0-r4": [
+[out]    32.75780129637699,
+[out]    32.86213551718742
+[out]   ],
+[out]   "sweep-d0-r5": [
+[out]    32.63766749469637,
+[out]    32.70583129397767
+[out]   ],
+[out]   "sweep-d0-r6": [
+[out]    32.61504309327281,
+[out]    32.6707226763856
+[out]   ],
+[out]   "sweep-d0": [
+[out]    33.54687963432836,
+[out]    33.68011376393983
+[out]   ],
+[out]   "sweep-x-base-d0-r2": [
+[out]    32.835433498083816,
+[out]    32.86588995352346
+[out]   ],
+[out]   "sweep-x-base-d0": [
+[out]    32.843187853650754,
+[out]    32.8636097597618
+[out]   ],
+[out]   "warmup-sweep": [
+[out]    59.9070015119386,
+[out]    61.74805812158487
+[out]   ]
+[out]  },
+[out]  "compare_new_minus_old": {},
+[out]  "ids_sha": {
+[out]   "sweep-d0-r2": [
+[out]    "280359ac9279c7e0"
+[out]   ],
+[out]   "sweep-d0-r3": [
+[out]    "280359ac9279c7e0"
+[out]   ],
+[out]   "sweep-d0-r4": [
+[out]    "280359ac9279c7e0"
+[out]   ],
+[out]   "sweep-d0-r5": [
+[out]    "280359ac9279c7e0"
+[out]   ],
+[out]   "sweep-d0-r6": [
+[out]    "280359ac9279c7e0"
+[out]   ],
+[out]   "sweep-d0": [
+[out]    "280359ac9279c7e0"
+[out]   ],
+[out]   "sweep-x-base-d0-r2": [
+[out]    "280359ac9279c7e0"
+[out]   ],
+[out]   "sweep-x-base-d0": [
+[out]    "280359ac9279c7e0"
+[out]   ],
+[out]   "warmup-sweep": [
+[out]    "280359ac9279c7e0"
+[out]   ]
+[out]  },
+[out]  "ids_identical": true,
+[out]  "reps_per_run": {
+[out]   "sweep-d0-r2": 3,
+[out]   "sweep-d0-r3": 3,
+[out]   "sweep-d0-r4": 3,
+[out]   "sweep-d0-r5": 3,
+[out]   "sweep-d0-r6": 3,
+[out]   "sweep-d0": 3,
+[out]   "sweep-x-base-d0-r2": 3,
+[out]   "sweep-x-base-d0": 3,
+[out]   "warmup-sweep": 3
+[out]  },
+[out]  "accepted": {},
+[out]  "ttft": {
+[out]   "sweep-d0-r2": 13.005545125110075,
+[out]   "sweep-d0-r3": 13.12011691601947,
+[out]   "sweep-d0-r4": 13.179979874985293,
+[out]   "sweep-d0-r5": 13.216579250060022,
+[out]   "sweep-d0-r6": 13.238662249874324,
+[out]   "sweep-d0": 12.922736374894157,
+[out]   "sweep-x-base-d0-r2": 13.201842250069603,
+[out]   "sweep-x-base-d0": 13.201931625138968,
+[out]   "warmup-sweep": 12.408287874888629
+[out]  },
+[out]  "warmup_tps": {
+[out]   "warmup-sweep": 61.655177273314465
+[out]  },
+[out]  "markers": {
+[out]   "sweep-d0-r2": {
+[out]    "no_logits_graph": 0,
+[out]    "no_logits_default": 0,
+[out]    "logits_restored": 0,
+[out]    "no_logits_ignored": 0
+[out]   },
+[out]   "sweep-d0-r3": {
+[out]    "no_logits_graph": 0,
+[out]    "no_logits_default": 0,
+[out]    "logits_restored": 0,
+[out]    "no_logits_ignored": 0
+[out]   },
+[out]   "sweep-d0-r4": {
+[out]    "no_logits_graph": 0,
+[out]    "no_logits_default": 0,
+[out]    "logits_restored": 0,
+[out]    "no_logits_ignored": 0
+[out]   },
+[out]   "sweep-d0-r5": {
+[out]    "no_logits_graph": 0,
+[out]    "no_logits_default": 0,
+[out]    "logits_restored": 0,
+[out]    "no_logits_ignored": 0
+[out]   },
+[out]   "sweep-d0-r6": {
+[out]    "no_logits_graph": 0,
+[out]    "no_logits_default": 0,
+[out]    "logits_restored": 0,
+[out]    "no_logits_ignored": 0
+[out]   },
+[out]   "sweep-d0": {
+[out]    "no_logits_graph": 0,
+[out]    "no_logits_default": 0,
+[out]    "logits_restored": 0,
+[out]    "no_logits_ignored": 0
+[out]   },
+[out]   "sweep-x-base-d0-r2": {
+[out]    "no_logits_graph": 0,
+[out]    "no_logits_default": 0,
+[out]    "logits_restored": 0,
+[out]    "no_logits_ignored": 0
+[out]   },
+[out]   "sweep-x-base-d0": {
+[out]    "no_logits_graph": 0,
+[out]    "no_logits_default": 0,
+[out]    "logits_restored": 0,
+[out]    "no_logits_ignored": 0
+[out]   },
+[out]   "warmup-sweep": {
+[out]    "no_logits_graph": 0,
+[out]    "no_logits_default": 0,
+[out]    "logits_restored": 0,
+[out]    "no_logits_ignored": 0
+[out]   }
+[out]  }
+[out] }
+[out] [00:57:33] done (failed arms: 0)
+[out] KNOBPROOF tag=sweep-d0-r2 C6PROOF compute=23 nodes=11473 streak=15 dispatches=81553 elided=59033 c6_groups=6624 c6_elided=11904 chunks=996 | step_nodes=11473 step_dispatches=3577 step_elided=2762 step_c6_groups=336 step_c6_elided=608 step_chunks=45 ; IQ2XXS_MV_TUNING variant=cg_oh smem=2176 selected=1 ; MUL_MV_ID_TUNING base=kernel_mul_mv_id_iq2_xxs_f32_v2cg_oh nsg=2 nr0=4 smem=2176 
+[out] KNOBPROOF tag=sweep-d0-r3 C6PROOF compute=23 nodes=11473 streak=15 dispatches=81553 elided=59033 c6_groups=6624 c6_elided=11904 chunks=996 | step_nodes=11473 step_dispatches=3577 step_elided=2762 step_c6_groups=336 step_c6_elided=608 step_chunks=45 ; IQ2XXS_MV_TUNING variant=cg_oh smem=2176 selected=1 ; MUL_MV_ID_TUNING base=kernel_mul_mv_id_iq2_xxs_f32_v2cg_oh nsg=2 nr0=4 smem=2176 
+[out] KNOBPROOF tag=sweep-d0-r4 C6PROOF compute=23 nodes=11473 streak=15 dispatches=81553 elided=59033 c6_groups=6624 c6_elided=11904 chunks=996 | step_nodes=11473 step_dispatches=3577 step_elided=2762 step_c6_groups=336 step_c6_elided=608 step_chunks=45 ; IQ2XXS_MV_TUNING variant=cg_oh smem=2176 selected=1 ; MUL_MV_ID_TUNING base=kernel_mul_mv_id_iq2_xxs_f32_v2cg_oh nsg=2 nr0=4 smem=2176 
+[out] KNOBPROOF tag=sweep-d0-r5 C6PROOF compute=23 nodes=11473 streak=15 dispatches=81553 elided=59033 c6_groups=6624 c6_elided=11904 chunks=996 | step_nodes=11473 step_dispatches=3577 step_elided=2762 step_c6_groups=336 step_c6_elided=608 step_chunks=45 ; IQ2XXS_MV_TUNING variant=cg_oh smem=2176 selected=1 ; MUL_MV_ID_TUNING base=kernel_mul_mv_id_iq2_xxs_f32_v2cg_oh nsg=2 nr0=4 smem=2176 
+[out] KNOBPROOF tag=sweep-d0-r6 C6PROOF compute=23 nodes=11473 streak=15 dispatches=81553 elided=59033 c6_groups=6624 c6_elided=11904 chunks=996 | step_nodes=11473 step_dispatches=3577 step_elided=2762 step_c6_groups=336 step_c6_elided=608 step_chunks=45 ; IQ2XXS_MV_TUNING variant=cg_oh smem=2176 selected=1 ; MUL_MV_ID_TUNING base=kernel_mul_mv_id_iq2_xxs_f32_v2cg_oh nsg=2 nr0=4 smem=2176 
+[out] KNOBPROOF tag=sweep-d0 C6PROOF compute=23 nodes=11473 streak=15 dispatches=81553 elided=59033 c6_groups=6624 c6_elided=11904 chunks=996 | step_nodes=11473 step_dispatches=3577 step_elided=2762 step_c6_groups=336 step_c6_elided=608 step_chunks=45 ; IQ2XXS_MV_TUNING variant=cg_oh smem=2176 selected=1 ; MUL_MV_ID_TUNING base=kernel_mul_mv_id_iq2_xxs_f32_v2cg_oh nsg=2 nr0=4 smem=2176 
+[out] KNOBPROOF tag=sweep-x-base-d0-r2 C6PROOF compute=23 nodes=11473 streak=15 dispatches=81553 elided=59033 c6_groups=6624 c6_elided=11904 chunks=996 | step_nodes=11473 step_dispatches=3577 step_elided=2762 step_c6_groups=336 step_c6_elided=608 step_chunks=45 ; IQ2XXS_MV_TUNING variant=cg_oh smem=2176 selected=1 ; MUL_MV_ID_TUNING base=kernel_mul_mv_id_iq2_xxs_f32_v2cg_oh nsg=2 nr0=4 smem=2176 
+[out] KNOBPROOF tag=sweep-x-base-d0 C6PROOF compute=23 nodes=11473 streak=15 dispatches=81553 elided=59033 c6_groups=6624 c6_elided=11904 chunks=996 | step_nodes=11473 step_dispatches=3577 step_elided=2762 step_c6_groups=336 step_c6_elided=608 step_chunks=45 ; IQ2XXS_MV_TUNING variant=cg_oh smem=2176 selected=1 ; MUL_MV_ID_TUNING base=kernel_mul_mv_id_iq2_xxs_f32_v2cg_oh nsg=2 nr0=4 smem=2176 
+[out] KNOBPROOF tag=warmup-sweep IQ2XXS_MV_TUNING variant=cg_oh smem=2176 selected=1 ; MUL_MV_ID_TUNING base=kernel_mul_mv_id_iq2_xxs_f32_v2cg_oh nsg=2 nr0=4 smem=2176 
+[out] samples taken: 0
+[out] ab rc=0

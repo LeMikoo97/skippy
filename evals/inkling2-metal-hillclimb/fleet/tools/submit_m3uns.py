@@ -113,6 +113,10 @@ EXPECT[10] = dict(EXPECT[9], INKLING2_SWEEP_EXTRA=';'.join('%s:%s' % (k, v) for 
 # against the c10 plain arm), base = the kept switch alone (the repeatability control). The watcher is in the job's command line, never in the
 # environment: the environment is c10's minus its three pass arms.
 EXPECT[11] = dict(EXPECT[10], INKLING2_SWEEP_EXTRA='base:GGML_METAL_C6_DISPATCH=1')
+# round 11b = c11's ONE repeat by the CORRECTED watcher (ADDENDUM 3 of Part A, 2026-12-15T01:03Z, before the spec): the environment
+# is c11's; only the label INKLING2_CANDIDATE differs (checked like any other round). Never a jy rerun of job_pyh6qyqe5h000dw: its
+# identical command would reproduce the defect.
+EXPECT['11b'] = EXPECT[11]
 
 
 def main():

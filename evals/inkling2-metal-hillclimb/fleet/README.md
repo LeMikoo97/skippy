@@ -500,7 +500,13 @@ harness), `m3uns_profile.py` (reads the c2 job log), `m3uns_nodeprof.py` (reads 
 - c11 registered 2026-12-14T23:04:19Z (a PROFILE round, no patch, no verdict): where the encode time of a decode step goes - the
   c2 profile gives E 29.439 ms of encode against K 11.656 ms of raw kernel time per step. Three host call-stack samples of the server
   (the macOS `sample` tool) during plain-arm decodes, bucketed by leaf symbol; hypothesis: at least 50 pct of the non-idle samples are
-  in the backend's own per-node code. `job_pyh6qyqe5h000dw` submitted once at 23:35:03Z, running since 23:45:24Z. The standing number
+  in the backend's own per-node code. `job_pyh6qyqe5h000dw` submitted once at 23:35:03Z, ended SUCCEEDED 2026-12-15T00:31:09Z: **INVALID** - the watcher took zero
+  samples (the harness complete, `ab rc=0`; a tool defect: the trigger never fired, cause not isolated; `/slots` is unconditional in
+  the server source). Read once with `tools/m3uns_c11.py 11 --write`: plain arm 43.07 tok/s (1.636 pct above c10, outside the band),
+  control -1.344 pct out of band; nothing written. The ONE repeat is the **corrected spec c11b** (ADDENDUM 3; never `jy rerun` of
+  the identical command): `job_0wv91q3gjnma7ja` submitted once 2026-12-15T01:06:01Z, running since 01:12:39Z - the watcher now polls
+  `/slots` with curl, triggers in decode only, finds the pid by process tree, exits on a done marker and logs `WATCH` diagnostics.
+  The standing number
   stays **42.253 tok/s = +15.143 pct** over round zero (36.696); the target 55.044 is NOT reached. The climb continues by the
   operator's word (2026-12-14T19:03Z) with the patch classes: the iq2_xxs MoE expert kernel, FLASH_ATTN_EXT at depth 0, the host
   side of the step. The "only remaining lever is fewer bytes" sentence above is thereby superseded.
@@ -602,7 +608,7 @@ source - INFERRED to be the deployed behaviour). The co-tenant of the M6 a is ne
 - Records: result file `record/results/m6bns-c7-m6b-5e0f86e6a4a8.json` (written once, exported to MLflow once); the trail `record/decision-trail-m6b-nospec.tsv`
   (round zero = the job's `old-d0` arm, then round 37); Part B; the ledger. The same candidate on the M3 Ultra: REVERT, -15.282 pct (the Round 34 c7 bullet above).
 
-## Round 38 (registered in Part A 2026-12-15T00:16:27Z before the spec and the submit; the job submitted once 2026-12-15T00:20:08Z as `job_vkfmws6z68dqa6z`, running since 00:22:22Z on the M6 a `macmini-gq7vhw`): the M6 b no-speculation climb, M6B-NS - round c11, the host-side call-stack profile
+## Round 38 (registered in Part A 2026-12-15T00:16:27Z before the spec and the submit; the job submitted once 2026-12-15T00:20:08Z as `job_vkfmws6z68dqa6z`, running from 00:22:22Z to 00:57:37Z on the M6 a `macmini-gq7vhw`: **INVALID**, the same watcher took zero samples - the defect is node-independent; read once with `tools/m6bns_c11.py 11 --write` (plain 32.99 tok/s on the M6 a, control -0.413 pct in band), nothing written; the ONE repeat is the corrected spec m6bns c11b, `job_w1y3c2tw41bp9v5`, submitted once 2026-12-15T01:17:07Z with both M6 nodes - the ADDENDUM to Round 38 in Part A): the M6 b no-speculation climb, M6B-NS - round c11, the host-side call-stack profile
 
 A PROFILE round, no patch, no verdict, nothing kept: where the encode time of a decode step goes on the M6. The c11 spec with exactly
 three differences (the job name; `target.nodes` = both M6 nodes from `tools/m6_target.py`, whichever is free first; `node_hw` M6-24GB).
