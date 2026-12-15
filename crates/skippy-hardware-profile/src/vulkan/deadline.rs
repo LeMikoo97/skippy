@@ -12,8 +12,9 @@ enum State {
 
 /// Runs `work` once on its own thread and hands its answer to every caller.
 /// Until the answer is there a caller gets `false`: when `timeout` has passed
-/// since the work started, or when its own survey was cancelled. Work that
-/// panics or hangs is `false` for the rest of the process.
+/// since the work started, or when its own survey was cancelled. A cancelled
+/// survey does not start the work. Work that panics or hangs is `false` for
+/// the rest of the process.
 pub(super) struct Within {
     state: Mutex<State>,
     changed: Condvar,
@@ -35,6 +36,9 @@ impl Within {
     ) -> bool {
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         if matches!(*state, State::Idle) {
+            if cancelled() {
+                return false;
+            }
             *state = State::Working {
                 since: Instant::now(),
             };
@@ -75,7 +79,7 @@ impl Within {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+    use std::sync::atomic::{AtomicU32, Ordering};
     use std::sync::mpsc;
 
     const LONG: Duration = Duration::from_secs(60);
@@ -117,15 +121,24 @@ mod tests {
     }
 
     #[test]
-    fn a_cancelled_survey_stops_waiting_without_spoiling_the_answer() {
-        static CANCELLED: AtomicBool = AtomicBool::new(true);
+    fn a_survey_cancelled_while_waiting_stops_without_spoiling_the_answer() {
+        // Not cancelled when it asks, cancelled from the first wait on.
+        static CHECKS: AtomicU32 = AtomicU32::new(0);
         let within = within();
         let (release, held) = mpsc::channel::<()>();
         let work = move || held.recv().is_ok();
-        assert!(!within.ask(LONG, || CANCELLED.load(Ordering::SeqCst), work));
+        assert!(!within.ask(LONG, || CHECKS.fetch_add(1, Ordering::SeqCst) > 0, work));
 
         release.send(()).unwrap();
         assert!(within.ask(LONG, || false, || panic!("the work ran twice")));
+    }
+
+    #[test]
+    fn a_survey_cancelled_before_it_asks_does_not_start_the_work() {
+        let within = within();
+        assert!(!within.ask(LONG, || true, || panic!("started for a cancelled survey")));
+        // The next survey still gets its answer.
+        assert!(within.ask(LONG, || false, || true));
     }
 
     #[test]

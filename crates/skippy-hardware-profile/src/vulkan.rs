@@ -9,7 +9,7 @@ mod deadline;
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
 mod loader;
 
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 
 /// What `SKIPPY_VULKAN_AVAILABLE` declares.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -47,7 +47,7 @@ pub(super) fn available(api_version_declared: bool) -> bool {
                     output.status.success() && str::from_utf8(&output.stdout).is_ok()
                 })
         },
-        || program_on_path("vulkaninfo", std::env::var_os("PATH").as_deref()),
+        || program_on_path("vulkaninfo", &search_path(std::env::var_os("PATH"))),
         loader_has_gpu,
     )
 }
@@ -70,9 +70,15 @@ fn decide(
     declared != Declared::NoLoader && !vulkaninfo_installed() && loader()
 }
 
+/// Where a program is looked for: without `PATH`, in the directories the C
+/// library then searches, so an installed `vulkaninfo` is not taken for missing.
+fn search_path(path: Option<OsString>) -> OsString {
+    path.unwrap_or_else(|| "/bin:/usr/bin".into())
+}
+
 /// Whether a file named `program` is in a directory of `path`.
-fn program_on_path(program: &str, path: Option<&OsStr>) -> bool {
-    path.is_some_and(|path| std::env::split_paths(path).any(|dir| dir.join(program).is_file()))
+fn program_on_path(program: &str, path: &OsStr) -> bool {
+    std::env::split_paths(path).any(|dir| dir.join(program).is_file())
 }
 
 /// How long the loader may take. It usually answers within a second; a
@@ -174,11 +180,17 @@ mod tests {
 
         assert!(program_on_path(
             "vulkaninfo",
-            Some(&path(&[empty.path(), tools.path()]))
+            &path(&[empty.path(), tools.path()])
         ));
         // A directory of that name is not the program.
-        assert!(!program_on_path("vulkaninfo", Some(&path(&[empty.path()]))));
-        assert!(!program_on_path("vulkaninfo", Some(OsStr::new(""))));
-        assert!(!program_on_path("vulkaninfo", None));
+        assert!(!program_on_path("vulkaninfo", &path(&[empty.path()])));
+        assert!(!program_on_path("vulkaninfo", OsStr::new("")));
+    }
+
+    #[test]
+    fn without_a_path_the_default_directories_are_searched() {
+        assert_eq!(search_path(None), "/bin:/usr/bin");
+        assert_eq!(search_path(Some("/opt/bin".into())), "/opt/bin");
+        assert_eq!(search_path(Some("".into())), "");
     }
 }
