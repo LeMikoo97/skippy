@@ -111,7 +111,25 @@ impl ChunkOffer {
     }
 }
 
-/// A request generating tokens, with a decode row queued for this step.
+/// Speculative verification window queued for a generating request.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VerifyWindow {
+    /// Total tokens evaluated in this verify window (anchor + draft tokens).
+    pub window_tokens: NonZeroUsize,
+    /// Cohort alignment group identifier shared by lanes verifying together.
+    pub align_group: u64,
+}
+
+/// Whether a generating request queues a single serial token or a speculative
+/// verification window.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum GenerationMode {
+    #[default]
+    Serial,
+    VerifyWindow(VerifyWindow),
+}
+
+/// A request generating tokens, with a decode row or verify window queued for this step.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct GeneratingRequest {
     /// Tokens it has produced so far.
@@ -123,6 +141,8 @@ pub struct GeneratingRequest {
     pub output_bound: Option<NonZeroU32>,
     /// Tokens in its context.
     pub context_tokens: usize,
+    /// Serial single-token decode or speculative verify window.
+    pub mode: GenerationMode,
 }
 
 impl GeneratingRequest {
@@ -130,6 +150,19 @@ impl GeneratingRequest {
     pub fn remaining(&self) -> Option<u32> {
         self.output_bound
             .map(|bound| bound.get().saturating_sub(self.produced))
+    }
+
+    /// Number of target rows/tokens this request consumes in one step.
+    pub const fn step_rows(&self) -> usize {
+        match self.mode {
+            GenerationMode::Serial => 1,
+            GenerationMode::VerifyWindow(window) => window.window_tokens.get(),
+        }
+    }
+
+    /// Whether this request is currently running a speculative verify window.
+    pub const fn is_verify_window(&self) -> bool {
+        matches!(self.mode, GenerationMode::VerifyWindow(_))
     }
 }
 
@@ -207,6 +240,37 @@ pub enum StepMixing {
     Separate,
 }
 
+/// Native batch capacity for shared speculative verification windows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VerifyBatchCapability {
+    pub max_lanes: NonZeroUsize,
+    pub max_tokens: NonZeroUsize,
+}
+
+impl VerifyBatchCapability {
+    /// Maximum lanes of equal `width` that fit in one shared verify forward.
+    pub const fn max_lanes_for_width(self, width: NonZeroUsize) -> usize {
+        let by_tokens = self.max_tokens.get() / width.get();
+        let capped = if by_tokens < self.max_lanes.get() {
+            by_tokens
+        } else {
+            self.max_lanes.get()
+        };
+        if capped == 0 { 1 } else { capped }
+    }
+
+    /// Whether `lanes` windows of equal `width` fit within this capability.
+    pub const fn fits(self, lanes: usize, width: NonZeroUsize) -> bool {
+        if lanes == 0 || lanes > self.max_lanes.get() {
+            return false;
+        }
+        match lanes.checked_mul(width.get()) {
+            Some(total) => total <= self.max_tokens.get(),
+            None => false,
+        }
+    }
+}
+
 /// What one step may hold.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct StepLimits {
@@ -219,6 +283,8 @@ pub struct StepLimits {
     pub pool_room_tokens: Option<usize>,
     /// The most prompt chunks one step takes, when bounded.
     pub max_prompts: Option<NonZeroUsize>,
+    /// Shared speculative verify batch capability, when supported.
+    pub verify_batch: Option<VerifyBatchCapability>,
 }
 
 /// Everything a policy may know at a step.
@@ -289,6 +355,40 @@ impl<'a> StepView<'a> {
 
     pub fn generating(&self) -> &'a [GeneratingRequest] {
         self.generating
+    }
+
+    /// Total target rows across all generating requests (1 per serial lane,
+    /// `window_tokens` per active speculative verify window).
+    pub fn generation_rows(&self) -> usize {
+        self.generating
+            .iter()
+            .map(GeneratingRequest::step_rows)
+            .sum()
+    }
+
+    /// Number of serial (non-speculative) generating requests.
+    pub fn serial_decode_rows(&self) -> usize {
+        self.generating
+            .iter()
+            .filter(|request| !request.is_verify_window())
+            .count()
+    }
+
+    /// Number of generating requests queued with a speculative verify window.
+    pub fn verify_requests(&self) -> usize {
+        self.generating
+            .iter()
+            .filter(|request| request.is_verify_window())
+            .count()
+    }
+
+    /// Total target rows across all queued speculative verify windows.
+    pub fn verify_rows(&self) -> usize {
+        self.generating
+            .iter()
+            .filter(|request| request.is_verify_window())
+            .map(GeneratingRequest::step_rows)
+            .sum()
     }
 
     pub fn waiting(&self) -> &'a [WaitingPrompt] {

@@ -15,6 +15,7 @@ fn limits() -> StepLimits {
         min_chunk: MinChunk::DEFAULT,
         pool_room_tokens: None,
         max_prompts: None,
+        verify_batch: None,
     }
 }
 
@@ -25,6 +26,7 @@ fn generating(count: usize, context: usize) -> Vec<GeneratingRequest> {
             since_last_token: Duration::from_millis(1),
             output_bound: NonZeroU32::new(128),
             context_tokens: context,
+            mode: GenerationMode::Serial,
         })
         .collect()
 }
@@ -69,6 +71,7 @@ fn random_view(cases: &mut Cases) -> (Vec<GeneratingRequest>, Vec<WaitingPrompt>
             since_last_token: Duration::from_millis(cases.below(60) as u64),
             output_bound: NonZeroU32::new(128),
             context_tokens: context + cases.below(128),
+            mode: GenerationMode::Serial,
         })
         .collect();
     let waiting = (0..cases.below(lanes - g + 1))
@@ -559,6 +562,7 @@ fn slow_host_advances_aged_prompt_at_min_chunk_without_tiny_slicing() {
             depth_per_decode_row: 1.0,
             depth_per_prompt_token: 0.0,
             per_ubatch: 0.0,
+            per_verify_row: 0.0,
         },
         Ubatch::DEFAULT,
     );
@@ -610,6 +614,7 @@ fn aged_prompt_makes_minimum_progress_when_min_chunk_exceeds_stall_cap() {
             depth_per_decode_row: 1.0,
             depth_per_prompt_token: 0.0,
             per_ubatch: 0.0,
+            per_verify_row: 0.0,
         },
         Ubatch::DEFAULT,
     );
@@ -768,6 +773,8 @@ fn a_learning_model_is_asked_to_mix_while_warm_and_once_every_sixty_four_prompt_
             let mut online = OnlineStepCost::seeded(terms, Ubatch::DEFAULT);
             let mixed = StepShape {
                 decode_rows: 4,
+                verify_requests: 0,
+                verify_rows: 0,
                 prompt_tokens: 524,
                 prompts: 1,
                 deepest_context: 524,
@@ -852,6 +859,7 @@ fn auto_step_cap_clamps_to_decode_multiple_and_snaps_whole_offers() {
                 depth_per_decode_row: 0.0,
                 depth_per_prompt_token: 0.0,
                 per_ubatch: 0.0,
+                per_verify_row: 0.0,
             },
             Ubatch::DEFAULT,
         );
@@ -885,6 +893,7 @@ fn auto_step_cap_clamps_to_decode_multiple_and_snaps_whole_offers() {
         depth_per_decode_row: 0.0,
         depth_per_prompt_token: 0.0,
         per_ubatch: 0.0,
+        per_verify_row: 0.0,
     };
     let snap_cases = [
         // (terms, ubatch, gens_count, offer_tokens, expected_tokens)
@@ -948,6 +957,7 @@ fn tail_capture_absorbs_sub_grid_tail_within_ubatch_and_respects_cofinish_barrie
         depth_per_decode_row: 0.0,
         depth_per_prompt_token: 0.0,
         per_ubatch: 0.0,
+        per_verify_row: 0.0,
     };
 
     // 1. progress_step (Separate) absorbs 268 = 256 + 12 instead of stranding 12.
@@ -980,6 +990,7 @@ fn tail_capture_absorbs_sub_grid_tail_within_ubatch_and_respects_cofinish_barrie
             depth_per_decode_row: 0.0,
             depth_per_prompt_token: 0.0,
             per_ubatch: 0.0,
+            per_verify_row: 0.0,
         },
         Ubatch::new(n(2_048)),
     );
@@ -1019,6 +1030,7 @@ fn tail_capture_absorbs_sub_grid_tail_within_ubatch_and_respects_cofinish_barrie
             depth_per_decode_row: 0.0,
             depth_per_prompt_token: 0.0,
             per_ubatch: 10.0,
+            per_verify_row: 0.0,
         },
         Ubatch::new(n(512)),
     );
@@ -1080,6 +1092,7 @@ fn auto_stall_cap_enforces_required_decodes_on_infeasible_min_chunk() {
             depth_per_decode_row: 0.0,
             depth_per_prompt_token: 0.0,
             per_ubatch: 0.0,
+            per_verify_row: 0.0,
         },
         Ubatch::new(n(2_048)),
     );
@@ -1115,6 +1128,7 @@ fn prefers_paced_microbatch_guards_sub_microbatch_separate_slivers() {
         depth_per_decode_row: 0.0,
         depth_per_prompt_token: 0.0,
         per_ubatch: 0.0,
+        per_verify_row: 0.0,
     };
     let cost_2048 = FixedStepCost::linear(q38_trace, Ubatch::new(n(2_048)));
     let gens = generating(5, 0);
@@ -1210,6 +1224,7 @@ fn progress_step_prefers_whole_microbatch_separate_over_sub_microbatch_mixed() {
             depth_per_decode_row: 0.0,
             depth_per_prompt_token: 0.0,
             per_ubatch: 15.0,
+            per_verify_row: 0.0,
         },
         Ubatch::new(n(2_048)),
     );

@@ -553,8 +553,32 @@ impl<'v, 'c> Planner<'v, 'c> {
         order
     }
 
+    fn generation_shape(&self, rows: usize) -> StepShape {
+        if rows == 0 {
+            return StepShape::decode_only(0, self.deepest);
+        }
+        if rows == self.view.generating().len() {
+            StepShape::decode_only(self.view.serial_decode_rows(), self.deepest)
+                .with_verify(self.view.verify_requests(), self.view.verify_rows())
+        } else {
+            StepShape::decode_only(rows, self.deepest)
+        }
+    }
+
     fn price(&self, rows: usize, tokens: usize, prompts: usize) -> MixOrSplit {
-        MixOrSplit::price(self.cost, rows, tokens, prompts, self.deepest)
+        if rows > 0 && rows == self.view.generating().len() {
+            MixOrSplit::price_with_verify(
+                self.cost,
+                self.view.serial_decode_rows(),
+                self.view.verify_requests(),
+                self.view.verify_rows(),
+                tokens,
+                prompts,
+                self.deepest,
+            )
+        } else {
+            MixOrSplit::price(self.cost, rows, tokens, prompts, self.deepest)
+        }
     }
 
     fn mixing_pays(&self, price: &MixOrSplit) -> bool {
@@ -597,10 +621,7 @@ impl<'v, 'c> Planner<'v, 'c> {
         if rows == 0 {
             return 0.0;
         }
-        Self::millis(
-            self.cost
-                .predict(&StepShape::decode_only(rows, self.deepest)),
-        )
+        Self::millis(self.cost.predict(&self.generation_shape(rows)))
     }
 
     fn step_cap_for(&self, g: usize) -> Duration {
@@ -727,10 +748,15 @@ impl<'v, 'c> Planner<'v, 'c> {
     /// Prompt tokens the step's rows and tokens leave for chunks.
     fn room(&self, decode_rows: usize) -> (usize, usize) {
         let limits = self.view.limits();
-        let tokens = limits.step_tokens.get().saturating_sub(decode_rows);
-        let tokens = limits
-            .pool_room_tokens
-            .map_or(tokens, |room| tokens.min(room.saturating_sub(decode_rows)));
+        let decode_tokens = if decode_rows > 0 && decode_rows == self.view.generating().len() {
+            self.view.generation_rows()
+        } else {
+            decode_rows
+        };
+        let tokens = limits.step_tokens.get().saturating_sub(decode_tokens);
+        let tokens = limits.pool_room_tokens.map_or(tokens, |room| {
+            tokens.min(room.saturating_sub(decode_tokens))
+        });
         let rows = limits.lanes.get().saturating_sub(decode_rows);
         let rows = limits
             .max_prompts
@@ -1498,7 +1524,7 @@ impl<'v, 'c> Planner<'v, 'c> {
         if g == 0 {
             return false;
         }
-        let decode = self.cost.predict(&StepShape::decode_only(g, self.deepest));
+        let decode = self.cost.predict(&self.generation_shape(g));
         self.view
             .generating()
             .iter()
@@ -1543,7 +1569,7 @@ impl<'v, 'c> Planner<'v, 'c> {
         Ok(StepDecision {
             class: StepClass::DecodeOnly,
             plan,
-            predicted: self.cost.predict(&StepShape::decode_only(g, self.deepest)),
+            predicted: self.cost.predict(&self.generation_shape(g)),
             predicted_stall: Duration::ZERO,
             shrunk,
         })

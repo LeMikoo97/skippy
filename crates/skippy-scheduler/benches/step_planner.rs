@@ -6,7 +6,7 @@ use std::num::{NonZeroU32, NonZeroUsize};
 use std::time::{Duration, Instant};
 
 use skippy_scheduler::step_plan::{
-    CaptureMode, ChunkGrid, ChunkOffer, FixedStepCost, GeneratingRequest, MinChunk,
+    CaptureMode, ChunkGrid, ChunkOffer, FixedStepCost, GeneratingRequest, GenerationMode, MinChunk,
     PartitionParams, SetupAwarePartition, StepLimits, StepPolicy, StepTokens, StepView,
     WaitingPrompt,
 };
@@ -20,6 +20,7 @@ fn view_rows(waiting: usize, generating: usize) -> (Vec<GeneratingRequest>, Vec<
             since_last_token: Duration::from_millis(1),
             output_bound: NonZeroU32::new(128),
             context_tokens: 4_700,
+            mode: GenerationMode::Serial,
         })
         .collect();
     let prompts = (0..waiting)
@@ -64,6 +65,7 @@ fn main() {
                     min_chunk: MinChunk::DEFAULT,
                     pool_room_tokens: None,
                     max_prompts: None,
+                    verify_batch: None,
                 };
                 let view = StepView::new(&gens, &prompts, limits).unwrap();
                 let mut policy = SetupAwarePartition::new(params);

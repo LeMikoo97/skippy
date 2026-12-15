@@ -6,10 +6,10 @@ use super::batch_policy::BatchLimits;
 use super::iteration_work::IterationWork;
 use skippy_protocol::{BatchMixing, BatchPolicyKind, PrefillPrompts};
 use skippy_scheduler::step_plan::{
-    CaptureMode, ChunkGrid, ChunkOffer, DecodeRows, GeneratingRequest, HoldReason, MinChunk,
-    OnlineStepCost, OutputBoundHint, PartitionParams, PrefixKey, PrefixReuse, SetupAwarePartition,
-    StallCap, StepClass, StepCostModel, StepCostTerms, StepLimits, StepMixing, StepPolicy,
-    StepShape, StepTokens, StepView, Ubatch, WaitingPrompt,
+    CaptureMode, ChunkGrid, ChunkOffer, DecodeRows, GeneratingRequest, GenerationMode, HoldReason,
+    MinChunk, OnlineStepCost, OutputBoundHint, PartitionParams, PrefixKey, PrefixReuse,
+    SetupAwarePartition, StallCap, StepClass, StepCostModel, StepCostTerms, StepLimits, StepMixing,
+    StepPolicy, StepShape, StepTokens, StepView, Ubatch, WaitingPrompt,
 };
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::num::{NonZeroU32, NonZeroUsize};
@@ -35,7 +35,7 @@ impl StepHeldCounts {
 
 pub(super) struct StepPlannerDebugTelemetry {
     pub(super) policy: Vec<(&'static str, f64)>,
-    pub(super) cost_terms: [(&'static str, f64); 10],
+    pub(super) cost_terms: [(&'static str, f64); StepCostTerms::COUNT],
     pub(super) observed_steps: u64,
 }
 
@@ -137,6 +137,7 @@ impl StepPlannerState {
                         since_last_token,
                         output_bound: request.step_meta.output_bound,
                         context_tokens,
+                        mode: GenerationMode::Serial,
                     });
                 }
                 IterationWork::Prompt(start) => {
@@ -242,6 +243,7 @@ impl StepPlannerState {
             min_chunk: MinChunk::DEFAULT,
             pool_room_tokens: None,
             max_prompts,
+            verify_batch: None,
         };
         let step_mixing = match limits.mixing {
             BatchMixing::Mixed => StepMixing::Mixed,
@@ -367,6 +369,8 @@ impl StepPlannerState {
         }
         let shape = StepShape {
             decode_rows,
+            verify_requests: 0,
+            verify_rows: 0,
             prompt_tokens,
             prompts,
             deepest_context: usize::try_from(max_context_tokens).unwrap_or(usize::MAX),

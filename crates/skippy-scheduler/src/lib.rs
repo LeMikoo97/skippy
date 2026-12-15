@@ -9,6 +9,7 @@ mod capacity;
 mod config;
 mod engine;
 mod sequence;
+pub mod speculative;
 pub mod step_plan;
 mod telemetry;
 
@@ -26,6 +27,13 @@ pub use engine::{AdmissionError, Scheduler, SchedulerSnapshot};
 pub use sequence::{
     IterationPhase, IterationPlan, IterationPrediction, IterationWork, PrefixRestore,
     PrefixRestoreKind, Sequence, SequenceStatus,
+};
+pub use speculative::{
+    ADAPTIVE_PROBE_DRAFTS, ADAPTIVE_PROBE_INTERVAL, Acceptance, AdaptiveBlockSession, BlockCost,
+    DraftCandidate, DraftPlan, MIN_SERIAL_SAMPLES, SPECULATIVE_COALESCE_WINDOW_CAP,
+    SpeculativeBlockPolicy, SpeculativeLoad, SpeculativeModelKey, VerifyBatchSelection,
+    VerifyCandidate, VerifyObservation, choose_block, should_yield_draft_coalesce,
+    speculative_gather_window,
 };
 pub use telemetry::{IterationTelemetry, SchedulerMetrics};
 

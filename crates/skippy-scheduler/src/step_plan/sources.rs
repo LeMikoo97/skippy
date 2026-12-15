@@ -8,7 +8,7 @@ use super::view::Share;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-const TERMS: usize = 10;
+const TERMS: usize = StepCostTerms::COUNT;
 
 /// Step cost terms another thread publishes and the scheduler reads, as
 /// plain data. One writer at a time is the caller's to ensure; a reader never
