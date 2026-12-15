@@ -10,7 +10,7 @@ from tempfile import TemporaryDirectory
 from urllib.error import HTTPError
 from unittest.mock import Mock, patch
 
-from lib import inference_ladder, inference_metal, inference_throughput, inference_probe
+from lib import inference_checks, inference_ladder, inference_metal, inference_throughput, inference_probe
 from lib.inference_inputs import fixture
 from lib.jy_qualification import Pilot, PilotHTTPError, placement
 
@@ -331,6 +331,63 @@ class MetalAdmissionTests(unittest.TestCase):
             with patch.object(inference_metal, "capture", return_value="Apple Paravirtual device\n1024\n"):
                 with self.assertRaisesRegex(ValueError, "Metal device"):
                     inference_metal.working_set("Apple M1 Ultra")
+
+
+class AgentXProfileTests(unittest.TestCase):
+    def test_performance_sets_bounded_drain_grace_period_without_breaking_validity(self):
+        cases = [("pr", "120", 1), ("nightly", "900", 2), ("release", "1800", 2)]
+        model_fixture = {
+            "tokenizer_repo": "org/model",
+            "tokenizer_revision": "a" * 40,
+            "tokenizer_files": ["tokenizer.json"],
+        }
+        corpus = {"alias": "traces", "repo": "org/corpus", "revision": "b" * 40}
+        trial = {
+            "request_count": {"avg": 18},
+            "request_error_rate": {"avg": 0},
+            "error_summary": [],
+            "is_complete": True,
+            "metadata": {"submission_valid": True},
+        }
+        real_read_json = inference_checks.read_json
+        for profile, expected_duration, expected_runs in cases:
+            with self.subTest(profile=profile), TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                tokenizer_dir = root / "tokenizer"
+                tokenizer_dir.mkdir()
+                (tokenizer_dir / "tokenizer.json").write_text("{}", encoding="utf-8")
+                output_dir = root / "out"
+                output_dir.mkdir()
+                recorded_cmds = []
+
+                def fake_command(args, *, timeout=None, capture_stdout=False, overrides=None):
+                    recorded_cmds.append(list(args))
+                    if args[0] == "hf":
+                        return str(tokenizer_dir)
+                    artifact_dir = Path(args[args.index("--artifact-dir") + 1])
+                    for index in range(expected_runs):
+                        run_dir = artifact_dir / "profile_runs" / f"run_{index + 1:04d}"
+                        run_dir.mkdir(parents=True, exist_ok=True)
+                        (run_dir / "profile_export_aiperf.json").write_text(json.dumps(trial), encoding="utf-8")
+                    return ""
+
+                def fake_read_json(path):
+                    if Path(path) == Path("ci/inference-corpus.json"):
+                        return corpus
+                    return real_read_json(path)
+
+                with patch.object(inference_checks, "verify_corpus"), \
+                        patch.object(inference_checks, "read_json", side_effect=fake_read_json), \
+                        patch.object(inference_checks, "command", side_effect=fake_command):
+                    inference_checks.performance(profile, "org/model@rev", 65536, output_dir, model_fixture)
+
+                aiperf_cmd = next(cmd for cmd in recorded_cmds if cmd[0] == "uv")
+                self.assertEqual(aiperf_cmd[aiperf_cmd.index("--benchmark-duration") + 1], expected_duration)
+                self.assertEqual(aiperf_cmd[aiperf_cmd.index("--benchmark-grace-period") + 1], "300")
+                if profile == "pr":
+                    self.assertIn("--unsafe-override", aiperf_cmd)
+                else:
+                    self.assertNotIn("--unsafe-override", aiperf_cmd)
 
 
 if __name__ == "__main__":

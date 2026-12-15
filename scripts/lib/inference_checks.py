@@ -12,6 +12,7 @@ from .ci_smoke import curl
 from .inference_inputs import downloaded_path, safe_relative
 
 ENDPOINT = "http://127.0.0.1:9337"
+AGENTX_GRACE_PERIOD_S = 300
 
 
 def numerical(model, coordinate, fixture, output):
@@ -227,6 +228,7 @@ def performance(profile, coordinate, context, output, fixture):
         str(tokenizer), "--max-context-length", str(context), "--endpoint-type", "chat", "--streaming",
         "--cache-bust", "first-turn-prefix", "--public-dataset", corpus["alias"], "--concurrency", "1",
         "--use-server-token-count", "--random-seed", "42", "--benchmark-duration", duration,
+        "--benchmark-grace-period", str(AGENTX_GRACE_PERIOD_S),
         "--artifact-dir", str(directory),
     ]
     if profile == "pr":
