@@ -1,0 +1,63 @@
+diff --git a/ggml/src/ggml-metal/ggml-metal-ops.cpp b/ggml/src/ggml-metal/ggml-metal-ops.cpp
+--- a/ggml/src/ggml-metal/ggml-metal-ops.cpp
++++ b/ggml/src/ggml-metal/ggml-metal-ops.cpp
+@@ -4718,6 +4718,59 @@
+             }
+         }
+ 
++        // Measurement-only switch for the FA vec token split (fleet round 43 c9).
++        // GGML_METAL_FA_VEC_NWG sets the workgroups per query head (1..32: the merge kernel is
++        // dispatched with 32*nwg threads per threadgroup) and GGML_METAL_FA_VEC_NSG the simdgroups
++        // per workgroup (1, 2 or 4); unset, 0 or illegal, the upstream split above decides and an
++        // illegal value is NOT applied. Either way one proof line per process per distinct key
++        // names what the kernel resolved (with the GPU family and the KV dtype), once per key.
++        {
++            static bool parsed  = false;
++            static int  knob_nwg = 0;
++            static int  knob_nsg = 0;
++            if (!parsed) {
++                parsed = true;
++                if (const char * env = getenv("GGML_METAL_FA_VEC_NWG")) {
++                    const int v = atoi(env);
++                    if (v >= 1 && v <= 32) {
++                        knob_nwg = v;
++                    }
++                }
++                if (const char * env = getenv("GGML_METAL_FA_VEC_NSG")) {
++                    const int v = atoi(env);
++                    if (v == 1 || v == 2 || v == 4) {
++                        knob_nsg = v;
++                    }
++                }
++            }
++            const bool knob = (knob_nwg > 0) || (knob_nsg > 0);
++            if (knob_nwg > 0) {
++                nwg = knob_nwg;
++            }
++            if (knob_nsg > 0) {
++                nsg = knob_nsg;
++            }
++
++            // one proof line per DISTINCT key of the process (the KV length of the first call is reported)
++            const int nwg_out = (int) nwg;
++            const int nsg_out = (int) nsg;
++            const int64_t key = ((int64_t) props_dev->gpu_family * 4096 + (int) op->src[1]->type) * 4096 + nwg_out * 8 + nsg_out;
++            static int64_t seen[16] = { 0 };
++            static int     n_seen = 0;
++            bool is_new = true;
++            for (int i = 0; i < n_seen; ++i) {
++                if (seen[i] == key) {
++                    is_new = false;
++                    break;
++                }
++            }
++            if (is_new && n_seen < 16) {
++                seen[n_seen++] = key;
++                fprintf(stderr, "FA_VEC_SPLIT family=%d dtype=%d nwg=%d nsg=%d ne11=%d src=%s\n",
++                        props_dev->gpu_family, (int) op->src[1]->type, nwg_out, nsg_out, (int) ne11_attn, knob ? "knob" : "default");
++            }
++        }
++
+         // fall back to baseline (Q=1) if the tuned config exceeds threadgroup memory
+         if (fa_vec_smem(nsg, nqptg) > props_dev->max_theadgroup_memory_size) {
+             cfg   = ggml_metal_tuning::fa_vec_baseline_cfg((int) ne00, (int) ne20);

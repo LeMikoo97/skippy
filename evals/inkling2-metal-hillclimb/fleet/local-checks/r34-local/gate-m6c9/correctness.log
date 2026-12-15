@@ -1,0 +1,504 @@
+r43-c9-local-gate: start 2026-12-15T17:18:15Z checkout 7ce445be1eb1bf8a9bef0bc0d9e908a5594be33b, harness bb206545ee64b985498ca7364d2d69aadcd20ac986d05e133366752c13e921f3, patches: 18
+[17:18:15] preparing the pinned llama.cpp tree
+[17:18:19] OLD = the repository's own queue at the pinned revision (no bundle patches in the base)
+[17:18:19] building the kept-stack server
+[17:18:33] rpath check bin-old: dyld[70629]: <9685F33A-0CE5-3C84-835A-D50AFF780D82> /Users/jdumay/skippy-fleet-hillclimb/r34-local/gate-m6c9/out/bin-old/libggml-metal.1.dylib
+[17:18:33] applying the candidate patch dspark-opprofile.patch
+[17:18:33] applying the candidate patch dspark-fusionstats.patch
+[17:18:33] applying the candidate patch dspark-chunking.patch
+[17:18:33] applying the candidate patch dspark-unfused.patch
+[17:18:33] applying the candidate patch dspark-classrun.patch
+[17:18:33] applying the candidate patch dspark-fusion3d.patch
+[17:18:33] applying the candidate patch dspark-widebin.patch
+[17:18:33] applying the candidate patch dspark-ctltanh.patch
+[17:18:33] applying the candidate patch dspark-relbias.patch
+[17:18:33] applying the candidate patch dspark-mixtail.patch
+[17:18:33] applying the candidate patch dspark-convstore.patch
+[17:18:33] applying the candidate patch dspark-iq2kernel-cgoh.patch
+[17:18:33] applying the candidate patch dspark-iq2xxs-m1-default.patch
+[17:18:33] applying the candidate patch dspark-iq2xxs-m2-default.patch
+[17:18:33] applying the candidate patch dspark-c6-dispatch.patch
+[17:18:33] applying the candidate patch dspark-c8-layout.patch
+[17:18:33] applying the candidate patch dspark-mulmv-shape.patch
+[17:18:33] applying the candidate patch dspark-favec-split.patch
+[17:18:33] building the candidate server (incremental: same build tree)
+[17:18:43] rpath check bin-new: dyld[73269]: <4B4CD647-01A8-327C-8726-BBE13428C051> /Users/jdumay/skippy-fleet-hillclimb/r34-local/gate-m6c9/out/bin-new/libggml-metal.1.dylib
+[17:18:43] candidate binaries differ from the fixed stack
+[17:18:43] old server: /Users/jdumay/skippy-fleet-hillclimb/r34-local/gate-m6c9/out/bin-old/llama-server
+[17:18:43] new server: /Users/jdumay/skippy-fleet-hillclimb/r34-local/gate-m6c9/out/bin-new/llama-server (env: kept:GGML_METAL_C6_DISPATCH=1 GGML_METAL_MUL_MV_SMALL_K=128 GGML_METAL_MUL_MV_NSG=1;s2:GGML_METAL_C6_DISPATCH=1 GGML_METAL_MUL_MV_SMALL_K=128 GGML_METAL_MUL_MV_NSG=1 GGML_METAL_FA_VEC_NSG=2;s4:GGML_METAL_C6_DISPATCH=1 GGML_METAL_MUL_MV_SMALL_K=128 GGML_METAL_MUL_MV_NSG=1 GGML_METAL_FA_VEC_NSG=4)
+[17:18:59] models verified
+[17:19:00] gpu: Total Number of Cores: 40
+[17:19:00] settle: stopped waiting after 0s (1-min load 5.41, limit 1.5); thermal record: No thermal warning level has been recorded;No performance warning level has been recorded;No CPU power status has been recorded;
+[17:19:00] node: Mac17,7 Apple M5 Max 128 GB  load: 5.41 3.92 3.70
+[17:19:00] bench warmup-kept (bin-new depth 7 env GGML_METAL_C6_DISPATCH=1 GGML_METAL_MUL_MV_SMALL_K=128 GGML_METAL_MUL_MV_NSG=1) load: 5.41 3.92 3.70
+[17:19:06] bench warmup-s2 (bin-new depth 7 env GGML_METAL_C6_DISPATCH=1 GGML_METAL_MUL_MV_SMALL_K=128 GGML_METAL_MUL_MV_NSG=1 GGML_METAL_FA_VEC_NSG=2) load: 5.05 3.87 3.68
+[17:19:11] bench warmup-s4 (bin-new depth 7 env GGML_METAL_C6_DISPATCH=1 GGML_METAL_MUL_MV_SMALL_K=128 GGML_METAL_MUL_MV_NSG=1 GGML_METAL_FA_VEC_NSG=4) load: 5.05 3.89 3.69
+[17:19:16] bench old-d7 (bin-old depth 7) load: 4.89 3.87 3.69
+[17:19:24] bench new-kept-d7 (bin-new depth 7 env GGML_METAL_C6_DISPATCH=1 GGML_METAL_MUL_MV_SMALL_K=128 GGML_METAL_MUL_MV_NSG=1) load: 4.65 3.84 3.68
+[17:19:29] bench new-kept-d0 (bin-new depth 0 env GGML_METAL_C6_DISPATCH=1 GGML_METAL_MUL_MV_SMALL_K=128 GGML_METAL_MUL_MV_NSG=1) load: 5.21 3.98 3.73
+[17:19:36] bench new-s2-d7 (bin-new depth 7 env GGML_METAL_C6_DISPATCH=1 GGML_METAL_MUL_MV_SMALL_K=128 GGML_METAL_MUL_MV_NSG=1 GGML_METAL_FA_VEC_NSG=2) load: 5.03 3.96 3.72
+[17:19:42] bench new-s2-d0 (bin-new depth 0 env GGML_METAL_C6_DISPATCH=1 GGML_METAL_MUL_MV_SMALL_K=128 GGML_METAL_MUL_MV_NSG=1 GGML_METAL_FA_VEC_NSG=2) load: 4.71 3.91 3.71
+[17:19:48] bench new-s4-d7 (bin-new depth 7 env GGML_METAL_C6_DISPATCH=1 GGML_METAL_MUL_MV_SMALL_K=128 GGML_METAL_MUL_MV_NSG=1 GGML_METAL_FA_VEC_NSG=4) load: 4.81 3.95 3.72
+[17:19:54] bench new-s4-d0 (bin-new depth 0 env GGML_METAL_C6_DISPATCH=1 GGML_METAL_MUL_MV_SMALL_K=128 GGML_METAL_MUL_MV_NSG=1 GGML_METAL_FA_VEC_NSG=4) load: 4.75 3.95 3.72
+[17:20:01] bench old-d0 (bin-old depth 0) load: 4.77 3.98 3.73
+[17:20:10] end of the timed phase: load: 4.87 4.03 3.75; thermal record: No thermal warning level has been recorded;No performance warning level has been recorded;No CPU power status has been recorded;
+[17:20:10] dumping raw results into the job log
+RAWRESULT result-new-kept-d0 INKLING2_RESULT {"tag": "new-kept-d0", "depth": "0", "reps": 1, "median_tps": 54.72949728784936, "min_tps": 54.72949728784936, "max_tps": 54.72949728784936, "median_ttft": 4.1258789579999995, "draft_n": null, "draft_n_accepted": null, "ids_sha": ["280359ac9279c7e0"], "tokens": [82136, 13, 198, 33739, 220, 84296, 25, 149917, 177903, 152275, 188987, 151537, 150443, 1011, 11, 149878, 159410, 220, 37989, 11, 149880, 155715, 161931, 13, 149917, 151861, 150406, 149887, 149928, 159040, 149884, 149977, 84296, 13, 198, 33739, 220, 86219, 25, 149917, 177903, 152275, 188987, 151537, 150443, 1011, 11, 149878, 159410, 220, 37989, 11, 149880, 155715, 161931, 13, 149917, 151861, 150406, 149887, 149928, 159040, 149884, 149977], "evidence": []}
+RAWRESULT result-new-kept-d7 INKLING2_RESULT {"tag": "new-kept-d7", "depth": "7", "reps": 1, "median_tps": 122.91028134748689, "min_tps": 122.91028134748689, "max_tps": 122.91028134748689, "median_ttft": 3.6437212919999995, "draft_n": 59, "draft_n_accepted": 54, "ids_sha": ["280359ac9279c7e0"], "tokens": [82136, 13, 198, 33739, 220, 84296, 25, 149917, 177903, 152275, 188987, 151537, 150443, 1011, 11, 149878, 159410, 220, 37989, 11, 149880, 155715, 161931, 13, 149917, 151861, 150406, 149887, 149928, 159040, 149884, 149977, 84296, 13, 198, 33739, 220, 86219, 25, 149917, 177903, 152275, 188987, 151537, 150443, 1011, 11, 149878, 159410, 220, 37989, 11, 149880, 155715, 161931, 13, 149917, 151861, 150406, 149887, 149928, 159040, 149884, 149977], "evidence": ["0.00.766.291 I common_speculative_impl_draft_dflash: adding speculative implementation 'draft-dspark'", "0.00.766.291 I common_speculative_impl_draft_dflash: - n_max=7, n_min=0, p_min=0.00", "0.00.766.887 I init: DFlash target features via device buffer"]}
+RAWRESULT result-new-s2-d0 INKLING2_RESULT {"tag": "new-s2-d0", "depth": "0", "reps": 1, "median_tps": 56.17211134917386, "min_tps": 56.17211134917386, "max_tps": 56.17211134917386, "median_ttft": 4.335341084, "draft_n": null, "draft_n_accepted": null, "ids_sha": ["280359ac9279c7e0"], "tokens": [82136, 13, 198, 33739, 220, 84296, 25, 149917, 177903, 152275, 188987, 151537, 150443, 1011, 11, 149878, 159410, 220, 37989, 11, 149880, 155715, 161931, 13, 149917, 151861, 150406, 149887, 149928, 159040, 149884, 149977, 84296, 13, 198, 33739, 220, 86219, 25, 149917, 177903, 152275, 188987, 151537, 150443, 1011, 11, 149878, 159410, 220, 37989, 11, 149880, 155715, 161931, 13, 149917, 151861, 150406, 149887, 149928, 159040, 149884, 149977], "evidence": []}
+RAWRESULT result-new-s2-d7 INKLING2_RESULT {"tag": "new-s2-d7", "depth": "7", "reps": 1, "median_tps": 126.55252833872687, "min_tps": 126.55252833872687, "max_tps": 126.55252833872687, "median_ttft": 3.9328094589999996, "draft_n": 59, "draft_n_accepted": 54, "ids_sha": ["280359ac9279c7e0"], "tokens": [82136, 13, 198, 33739, 220, 84296, 25, 149917, 177903, 152275, 188987, 151537, 150443, 1011, 11, 149878, 159410, 220, 37989, 11, 149880, 155715, 161931, 13, 149917, 151861, 150406, 149887, 149928, 159040, 149884, 149977, 84296, 13, 198, 33739, 220, 86219, 25, 149917, 177903, 152275, 188987, 151537, 150443, 1011, 11, 149878, 159410, 220, 37989, 11, 149880, 155715, 161931, 13, 149917, 151861, 150406, 149887, 149928, 159040, 149884, 149977], "evidence": ["0.00.780.306 I common_speculative_impl_draft_dflash: adding speculative implementation 'draft-dspark'", "0.00.780.307 I common_speculative_impl_draft_dflash: - n_max=7, n_min=0, p_min=0.00", "0.00.780.977 I init: DFlash target features via device buffer"]}
+RAWRESULT result-new-s4-d0 INKLING2_RESULT {"tag": "new-s4-d0", "depth": "0", "reps": 1, "median_tps": 55.691444644914, "min_tps": 55.691444644914, "max_tps": 55.691444644914, "median_ttft": 4.399773458, "draft_n": null, "draft_n_accepted": null, "ids_sha": ["280359ac9279c7e0"], "tokens": [82136, 13, 198, 33739, 220, 84296, 25, 149917, 177903, 152275, 188987, 151537, 150443, 1011, 11, 149878, 159410, 220, 37989, 11, 149880, 155715, 161931, 13, 149917, 151861, 150406, 149887, 149928, 159040, 149884, 149977, 84296, 13, 198, 33739, 220, 86219, 25, 149917, 177903, 152275, 188987, 151537, 150443, 1011, 11, 149878, 159410, 220, 37989, 11, 149880, 155715, 161931, 13, 149917, 151861, 150406, 149887, 149928, 159040, 149884, 149977], "evidence": []}
+RAWRESULT result-new-s4-d7 INKLING2_RESULT {"tag": "new-s4-d7", "depth": "7", "reps": 1, "median_tps": 121.83377232168759, "min_tps": 121.83377232168759, "max_tps": 121.83377232168759, "median_ttft": 4.069664417, "draft_n": 59, "draft_n_accepted": 54, "ids_sha": ["280359ac9279c7e0"], "tokens": [82136, 13, 198, 33739, 220, 84296, 25, 149917, 177903, 152275, 188987, 151537, 150443, 1011, 11, 149878, 159410, 220, 37989, 11, 149880, 155715, 161931, 13, 149917, 151861, 150406, 149887, 149928, 159040, 149884, 149977, 84296, 13, 198, 33739, 220, 86219, 25, 149917, 177903, 152275, 188987, 151537, 150443, 1011, 11, 149878, 159410, 220, 37989, 11, 149880, 155715, 161931, 13, 149917, 151861, 150406, 149887, 149928, 159040, 149884, 149977], "evidence": ["0.00.860.822 I common_speculative_impl_draft_dflash: adding speculative implementation 'draft-dspark'", "0.00.860.822 I common_speculative_impl_draft_dflash: - n_max=7, n_min=0, p_min=0.00", "0.00.861.540 I init: DFlash target features via device buffer"]}
+RAWRESULT result-old-d0 INKLING2_RESULT {"tag": "old-d0", "depth": "0", "reps": 1, "median_tps": 49.560796937614754, "min_tps": 49.560796937614754, "max_tps": 49.560796937614754, "median_ttft": 6.164914583, "draft_n": null, "draft_n_accepted": null, "ids_sha": ["280359ac9279c7e0"], "tokens": [82136, 13, 198, 33739, 220, 84296, 25, 149917, 177903, 152275, 188987, 151537, 150443, 1011, 11, 149878, 159410, 220, 37989, 11, 149880, 155715, 161931, 13, 149917, 151861, 150406, 149887, 149928, 159040, 149884, 149977, 84296, 13, 198, 33739, 220, 86219, 25, 149917, 177903, 152275, 188987, 151537, 150443, 1011, 11, 149878, 159410, 220, 37989, 11, 149880, 155715, 161931, 13, 149917, 151861, 150406, 149887, 149928, 159040, 149884, 149977], "evidence": []}
+RAWRESULT result-old-d7 INKLING2_RESULT {"tag": "old-d7", "depth": "7", "reps": 1, "median_tps": 122.53781653171299, "min_tps": 122.53781653171299, "max_tps": 122.53781653171299, "median_ttft": 5.94326175, "draft_n": 55, "draft_n_accepted": 55, "ids_sha": ["280359ac9279c7e0"], "tokens": [82136, 13, 198, 33739, 220, 84296, 25, 149917, 177903, 152275, 188987, 151537, 150443, 1011, 11, 149878, 159410, 220, 37989, 11, 149880, 155715, 161931, 13, 149917, 151861, 150406, 149887, 149928, 159040, 149884, 149977, 84296, 13, 198, 33739, 220, 86219, 25, 149917, 177903, 152275, 188987, 151537, 150443, 1011, 11, 149878, 159410, 220, 37989, 11, 149880, 155715, 161931, 13, 149917, 151861, 150406, 149887, 149928, 159040, 149884, 149977], "evidence": ["0.00.790.555 I common_speculative_impl_draft_dflash: adding speculative implementation 'draft-dspark'", "0.00.790.556 I common_speculative_impl_draft_dflash: - n_max=7, n_min=0, p_min=0.00", "0.00.791.182 I init: DFlash target features via device buffer"]}
+RAWRESULT result-warmup-kept INKLING2_RESULT {"tag": "warmup-kept", "depth": "7", "reps": 1, "median_tps": 134.98081344151794, "min_tps": 134.98081344151794, "max_tps": 134.98081344151794, "median_ttft": 3.5332848329999997, "draft_n": 59, "draft_n_accepted": 54, "ids_sha": ["280359ac9279c7e0"], "tokens": [82136, 13, 198, 33739, 220, 84296, 25, 149917, 177903, 152275, 188987, 151537, 150443, 1011, 11, 149878, 159410, 220, 37989, 11, 149880, 155715, 161931, 13, 149917, 151861, 150406, 149887, 149928, 159040, 149884, 149977, 84296, 13, 198, 33739, 220, 86219, 25, 149917, 177903, 152275, 188987, 151537, 150443, 1011, 11, 149878, 159410, 220, 37989, 11, 149880, 155715, 161931, 13, 149917, 151861, 150406, 149887, 149928, 159040, 149884, 149977], "evidence": ["0.00.782.565 I common_speculative_impl_draft_dflash: adding speculative implementation 'draft-dspark'", "0.00.782.566 I common_speculative_impl_draft_dflash: - n_max=7, n_min=0, p_min=0.00", "0.00.783.216 I init: DFlash target features via device buffer"]}
+RAWRESULT result-warmup-s2 INKLING2_RESULT {"tag": "warmup-s2", "depth": "7", "reps": 1, "median_tps": 125.8386748188822, "min_tps": 125.8386748188822, "max_tps": 125.8386748188822, "median_ttft": 3.6341814169999997, "draft_n": 59, "draft_n_accepted": 54, "ids_sha": ["280359ac9279c7e0"], "tokens": [82136, 13, 198, 33739, 220, 84296, 25, 149917, 177903, 152275, 188987, 151537, 150443, 1011, 11, 149878, 159410, 220, 37989, 11, 149880, 155715, 161931, 13, 149917, 151861, 150406, 149887, 149928, 159040, 149884, 149977, 84296, 13, 198, 33739, 220, 86219, 25, 149917, 177903, 152275, 188987, 151537, 150443, 1011, 11, 149878, 159410, 220, 37989, 11, 149880, 155715, 161931, 13, 149917, 151861, 150406, 149887, 149928, 159040, 149884, 149977], "evidence": ["0.00.753.493 I common_speculative_impl_draft_dflash: adding speculative implementation 'draft-dspark'", "0.00.753.493 I common_speculative_impl_draft_dflash: - n_max=7, n_min=0, p_min=0.00", "0.00.754.187 I init: DFlash target features via device buffer"]}
+RAWRESULT result-warmup-s4 INKLING2_RESULT {"tag": "warmup-s4", "depth": "7", "reps": 1, "median_tps": 116.38475692212197, "min_tps": 116.38475692212197, "max_tps": 116.38475692212197, "median_ttft": 3.687680875, "draft_n": 59, "draft_n_accepted": 54, "ids_sha": ["280359ac9279c7e0"], "tokens": [82136, 13, 198, 33739, 220, 84296, 25, 149917, 177903, 152275, 188987, 151537, 150443, 1011, 11, 149878, 159410, 220, 37989, 11, 149880, 155715, 161931, 13, 149917, 151861, 150406, 149887, 149928, 159040, 149884, 149977, 84296, 13, 198, 33739, 220, 86219, 25, 149917, 177903, 152275, 188987, 151537, 150443, 1011, 11, 149878, 159410, 220, 37989, 11, 149880, 155715, 161931, 13, 149917, 151861, 150406, 149887, 149928, 159040, 149884, 149977], "evidence": ["0.00.735.532 I common_speculative_impl_draft_dflash: adding speculative implementation 'draft-dspark'", "0.00.735.532 I common_speculative_impl_draft_dflash: - n_max=7, n_min=0, p_min=0.00", "0.00.736.118 I init: DFlash target features via device buffer"]}
+[17:20:10] collecting results
+NLMARK new-kept-d0 {"no_logits_graph": 0, "no_logits_default": 0, "logits_restored": 0, "no_logits_ignored": 0}
+NLMARK new-kept-d7 {"no_logits_graph": 0, "no_logits_default": 0, "logits_restored": 0, "no_logits_ignored": 0}
+NLMARK new-s2-d0 {"no_logits_graph": 0, "no_logits_default": 0, "logits_restored": 0, "no_logits_ignored": 0}
+NLMARK new-s2-d7 {"no_logits_graph": 0, "no_logits_default": 0, "logits_restored": 0, "no_logits_ignored": 0}
+NLMARK new-s4-d0 {"no_logits_graph": 0, "no_logits_default": 0, "logits_restored": 0, "no_logits_ignored": 0}
+NLMARK new-s4-d7 {"no_logits_graph": 0, "no_logits_default": 0, "logits_restored": 0, "no_logits_ignored": 0}
+NLMARK old-d0 {"no_logits_graph": 0, "no_logits_default": 0, "logits_restored": 0, "no_logits_ignored": 0}
+NLMARK old-d7 {"no_logits_graph": 0, "no_logits_default": 0, "logits_restored": 0, "no_logits_ignored": 0}
+NLMARK warmup-kept {"no_logits_graph": 0, "no_logits_default": 0, "logits_restored": 0, "no_logits_ignored": 0}
+NLMARK warmup-s2 {"no_logits_graph": 0, "no_logits_default": 0, "logits_restored": 0, "no_logits_ignored": 0}
+NLMARK warmup-s4 {"no_logits_graph": 0, "no_logits_default": 0, "logits_restored": 0, "no_logits_ignored": 0}
+{
+ "candidate": "m6bns-c9-local-gate",
+ "node": {
+  "model": "Mac17,7",
+  "brand": "Apple M5 Max",
+  "mem_gb": 128,
+  "host": "carbon.lan"
+ },
+ "samples": {
+  "new_kept_d7": {
+   "new-kept-d7": 122.91028134748689
+  },
+  "new_s2_d7": {
+   "new-s2-d7": 126.55252833872687
+  },
+  "new_s4_d7": {
+   "new-s4-d7": 121.83377232168759
+  },
+  "old_d7": {
+   "old-d7": 122.53781653171299
+  },
+  "new_kept_d0": {
+   "new-kept-d0": 54.72949728784936
+  },
+  "new_s2_d0": {
+   "new-s2-d0": 56.17211134917386
+  },
+  "new_s4_d0": {
+   "new-s4-d0": 55.691444644914
+  },
+  "old_d0": {
+   "old-d0": 49.560796937614754
+  }
+ },
+ "stats": {
+  "new_kept_d7": {
+   "n": 1,
+   "mean": 122.91,
+   "best": 122.91,
+   "worst": 122.91,
+   "spread_rel": 0.0
+  },
+  "new_s2_d7": {
+   "n": 1,
+   "mean": 126.553,
+   "best": 126.553,
+   "worst": 126.553,
+   "spread_rel": 0.0
+  },
+  "new_s4_d7": {
+   "n": 1,
+   "mean": 121.834,
+   "best": 121.834,
+   "worst": 121.834,
+   "spread_rel": 0.0
+  },
+  "old_d7": {
+   "n": 1,
+   "mean": 122.538,
+   "best": 122.538,
+   "worst": 122.538,
+   "spread_rel": 0.0
+  },
+  "new_kept_d0": {
+   "n": 1,
+   "mean": 54.729,
+   "best": 54.729,
+   "worst": 54.729,
+   "spread_rel": 0.0
+  },
+  "new_s2_d0": {
+   "n": 1,
+   "mean": 56.172,
+   "best": 56.172,
+   "worst": 56.172,
+   "spread_rel": 0.0
+  },
+  "new_s4_d0": {
+   "n": 1,
+   "mean": 55.691,
+   "best": 55.691,
+   "worst": 55.691,
+   "spread_rel": 0.0
+  },
+  "old_d0": {
+   "n": 1,
+   "mean": 49.561,
+   "best": 49.561,
+   "worst": 49.561,
+   "spread_rel": 0.0
+  }
+ },
+ "min_max": {
+  "new-kept-d0": [
+   54.72949728784936,
+   54.72949728784936
+  ],
+  "new-kept-d7": [
+   122.91028134748689,
+   122.91028134748689
+  ],
+  "new-s2-d0": [
+   56.17211134917386,
+   56.17211134917386
+  ],
+  "new-s2-d7": [
+   126.55252833872687,
+   126.55252833872687
+  ],
+  "new-s4-d0": [
+   55.691444644914,
+   55.691444644914
+  ],
+  "new-s4-d7": [
+   121.83377232168759,
+   121.83377232168759
+  ],
+  "old-d0": [
+   49.560796937614754,
+   49.560796937614754
+  ],
+  "old-d7": [
+   122.53781653171299,
+   122.53781653171299
+  ],
+  "warmup-kept": [
+   134.98081344151794,
+   134.98081344151794
+  ],
+  "warmup-s2": [
+   125.8386748188822,
+   125.8386748188822
+  ],
+  "warmup-s4": [
+   116.38475692212197,
+   116.38475692212197
+  ]
+ },
+ "compare_new_minus_old": {
+  "new_kept": {
+   "d7": {
+    "old_mean_tps": 122.538,
+    "new_mean_tps": 122.91,
+    "delta_mean_tps": 0.372,
+    "delta_mean_rel": 0.003,
+    "old_best_tps": 122.538,
+    "new_best_tps": 122.91,
+    "delta_best_tps": 0.372,
+    "old_ms_per_step": 65.286,
+    "new_ms_per_step": 65.088,
+    "delta_ms_per_step": 0.198,
+    "largest_within_arm_spread_rel": 0,
+    "resolves_above_arm_spread": true
+   },
+   "d0": {
+    "old_mean_tps": 49.561,
+    "new_mean_tps": 54.729,
+    "delta_mean_tps": 5.168,
+    "delta_mean_rel": 0.1043,
+    "old_best_tps": 49.561,
+    "new_best_tps": 54.729,
+    "delta_best_tps": 5.168,
+    "old_ms_per_step": 161.417,
+    "new_ms_per_step": 146.175,
+    "delta_ms_per_step": 15.242,
+    "largest_within_arm_spread_rel": 0,
+    "resolves_above_arm_spread": true
+   }
+  },
+  "new_s2": {
+   "d7": {
+    "old_mean_tps": 122.538,
+    "new_mean_tps": 126.553,
+    "delta_mean_tps": 4.015,
+    "delta_mean_rel": 0.0328,
+    "old_best_tps": 122.538,
+    "new_best_tps": 126.553,
+    "delta_best_tps": 4.015,
+    "old_ms_per_step": 65.286,
+    "new_ms_per_step": 63.215,
+    "delta_ms_per_step": 2.071,
+    "largest_within_arm_spread_rel": 0,
+    "resolves_above_arm_spread": true
+   },
+   "d0": {
+    "old_mean_tps": 49.561,
+    "new_mean_tps": 56.172,
+    "delta_mean_tps": 6.611,
+    "delta_mean_rel": 0.1334,
+    "old_best_tps": 49.561,
+    "new_best_tps": 56.172,
+    "delta_best_tps": 6.611,
+    "old_ms_per_step": 161.417,
+    "new_ms_per_step": 142.42,
+    "delta_ms_per_step": 18.997,
+    "largest_within_arm_spread_rel": 0,
+    "resolves_above_arm_spread": true
+   }
+  },
+  "new_s4": {
+   "d7": {
+    "old_mean_tps": 122.538,
+    "new_mean_tps": 121.834,
+    "delta_mean_tps": -0.704,
+    "delta_mean_rel": -0.0057,
+    "old_best_tps": 122.538,
+    "new_best_tps": 121.834,
+    "delta_best_tps": -0.704,
+    "old_ms_per_step": 65.286,
+    "new_ms_per_step": 65.663,
+    "delta_ms_per_step": -0.377,
+    "largest_within_arm_spread_rel": 0,
+    "resolves_above_arm_spread": true
+   },
+   "d0": {
+    "old_mean_tps": 49.561,
+    "new_mean_tps": 55.691,
+    "delta_mean_tps": 6.13,
+    "delta_mean_rel": 0.1237,
+    "old_best_tps": 49.561,
+    "new_best_tps": 55.691,
+    "delta_best_tps": 6.13,
+    "old_ms_per_step": 161.417,
+    "new_ms_per_step": 143.65,
+    "delta_ms_per_step": 17.767,
+    "largest_within_arm_spread_rel": 0,
+    "resolves_above_arm_spread": true
+   }
+  }
+ },
+ "ids_sha": {
+  "new-kept-d0": [
+   "280359ac9279c7e0"
+  ],
+  "new-kept-d7": [
+   "280359ac9279c7e0"
+  ],
+  "new-s2-d0": [
+   "280359ac9279c7e0"
+  ],
+  "new-s2-d7": [
+   "280359ac9279c7e0"
+  ],
+  "new-s4-d0": [
+   "280359ac9279c7e0"
+  ],
+  "new-s4-d7": [
+   "280359ac9279c7e0"
+  ],
+  "old-d0": [
+   "280359ac9279c7e0"
+  ],
+  "old-d7": [
+   "280359ac9279c7e0"
+  ],
+  "warmup-kept": [
+   "280359ac9279c7e0"
+  ],
+  "warmup-s2": [
+   "280359ac9279c7e0"
+  ],
+  "warmup-s4": [
+   "280359ac9279c7e0"
+  ]
+ },
+ "ids_identical": true,
+ "reps_per_run": {
+  "new-kept-d0": 1,
+  "new-kept-d7": 1,
+  "new-s2-d0": 1,
+  "new-s2-d7": 1,
+  "new-s4-d0": 1,
+  "new-s4-d7": 1,
+  "old-d0": 1,
+  "old-d7": 1,
+  "warmup-kept": 1,
+  "warmup-s2": 1,
+  "warmup-s4": 1
+ },
+ "accepted": {
+  "new-kept-d7": [
+   54,
+   59
+  ],
+  "new-s2-d7": [
+   54,
+   59
+  ],
+  "new-s4-d7": [
+   54,
+   59
+  ],
+  "old-d7": [
+   55,
+   55
+  ]
+ },
+ "ttft": {
+  "new-kept-d0": 4.1258789579999995,
+  "new-kept-d7": 3.6437212919999995,
+  "new-s2-d0": 4.335341084,
+  "new-s2-d7": 3.9328094589999996,
+  "new-s4-d0": 4.399773458,
+  "new-s4-d7": 4.069664417,
+  "old-d0": 6.164914583,
+  "old-d7": 5.94326175,
+  "warmup-kept": 3.5332848329999997,
+  "warmup-s2": 3.6341814169999997,
+  "warmup-s4": 3.687680875
+ },
+ "warmup_tps": {
+  "warmup-kept": 134.98081344151794,
+  "warmup-s2": 125.8386748188822,
+  "warmup-s4": 116.38475692212197
+ },
+ "markers": {
+  "new-kept-d0": {
+   "no_logits_graph": 0,
+   "no_logits_default": 0,
+   "logits_restored": 0,
+   "no_logits_ignored": 0
+  },
+  "new-kept-d7": {
+   "no_logits_graph": 0,
+   "no_logits_default": 0,
+   "logits_restored": 0,
+   "no_logits_ignored": 0
+  },
+  "new-s2-d0": {
+   "no_logits_graph": 0,
+   "no_logits_default": 0,
+   "logits_restored": 0,
+   "no_logits_ignored": 0
+  },
+  "new-s2-d7": {
+   "no_logits_graph": 0,
+   "no_logits_default": 0,
+   "logits_restored": 0,
+   "no_logits_ignored": 0
+  },
+  "new-s4-d0": {
+   "no_logits_graph": 0,
+   "no_logits_default": 0,
+   "logits_restored": 0,
+   "no_logits_ignored": 0
+  },
+  "new-s4-d7": {
+   "no_logits_graph": 0,
+   "no_logits_default": 0,
+   "logits_restored": 0,
+   "no_logits_ignored": 0
+  },
+  "old-d0": {
+   "no_logits_graph": 0,
+   "no_logits_default": 0,
+   "logits_restored": 0,
+   "no_logits_ignored": 0
+  },
+  "old-d7": {
+   "no_logits_graph": 0,
+   "no_logits_default": 0,
+   "logits_restored": 0,
+   "no_logits_ignored": 0
+  },
+  "warmup-kept": {
+   "no_logits_graph": 0,
+   "no_logits_default": 0,
+   "logits_restored": 0,
+   "no_logits_ignored": 0
+  },
+  "warmup-s2": {
+   "no_logits_graph": 0,
+   "no_logits_default": 0,
+   "logits_restored": 0,
+   "no_logits_ignored": 0
+  },
+  "warmup-s4": {
+   "no_logits_graph": 0,
+   "no_logits_default": 0,
+   "logits_restored": 0,
+   "no_logits_ignored": 0
+  }
+ }
+}
+[17:20:10] done (failed arms: 0)
+GATE_RECORDS server-new-kept-d0 C6PROOF count=1 MUL_MV_TUNING count=1 FA_VEC_SPLIT count=2
+GATE_LINE server-new-kept-d0 FA_VEC_SPLIT family=10 dtype=2 nwg=32 nsg=1 ne11=256 src=default
+GATE_LINE server-new-kept-d0 FA_VEC_SPLIT family=10 dtype=2 nwg=32 nsg=2 ne11=4096 src=default
+GATE_RECORDS server-new-kept-d7 C6PROOF count=0 MUL_MV_TUNING count=1 FA_VEC_SPLIT count=2
+GATE_LINE server-new-kept-d7 FA_VEC_SPLIT family=10 dtype=2 nwg=32 nsg=1 ne11=256 src=default
+GATE_LINE server-new-kept-d7 FA_VEC_SPLIT family=10 dtype=2 nwg=32 nsg=2 ne11=4096 src=default
+GATE_RECORDS server-new-s2-d0 C6PROOF count=1 MUL_MV_TUNING count=1 FA_VEC_SPLIT count=1
+GATE_LINE server-new-s2-d0 FA_VEC_SPLIT family=10 dtype=2 nwg=32 nsg=2 ne11=256 src=knob
+GATE_RECORDS server-new-s2-d7 C6PROOF count=0 MUL_MV_TUNING count=1 FA_VEC_SPLIT count=1
+GATE_LINE server-new-s2-d7 FA_VEC_SPLIT family=10 dtype=2 nwg=32 nsg=2 ne11=256 src=knob
+GATE_RECORDS server-new-s4-d0 C6PROOF count=1 MUL_MV_TUNING count=1 FA_VEC_SPLIT count=1
+GATE_LINE server-new-s4-d0 FA_VEC_SPLIT family=10 dtype=2 nwg=32 nsg=4 ne11=256 src=knob
+GATE_RECORDS server-new-s4-d7 C6PROOF count=0 MUL_MV_TUNING count=1 FA_VEC_SPLIT count=1
+GATE_LINE server-new-s4-d7 FA_VEC_SPLIT family=10 dtype=2 nwg=32 nsg=4 ne11=256 src=knob
+GATE_RECORDS server-old-d0 C6PROOF count=0 MUL_MV_TUNING count=0 FA_VEC_SPLIT count=0
+GATE_RECORDS server-old-d7 C6PROOF count=0 MUL_MV_TUNING count=0 FA_VEC_SPLIT count=0
+GATE_RECORDS server-warmup-kept C6PROOF count=0 MUL_MV_TUNING count=1 FA_VEC_SPLIT count=2
+GATE_LINE server-warmup-kept FA_VEC_SPLIT family=10 dtype=2 nwg=32 nsg=1 ne11=256 src=default
+GATE_LINE server-warmup-kept FA_VEC_SPLIT family=10 dtype=2 nwg=32 nsg=2 ne11=4096 src=default
+GATE_RECORDS server-warmup-s2 C6PROOF count=0 MUL_MV_TUNING count=1 FA_VEC_SPLIT count=1
+GATE_LINE server-warmup-s2 FA_VEC_SPLIT family=10 dtype=2 nwg=32 nsg=2 ne11=256 src=knob
+GATE_RECORDS server-warmup-s4 C6PROOF count=0 MUL_MV_TUNING count=1 FA_VEC_SPLIT count=1
+GATE_LINE server-warmup-s4 FA_VEC_SPLIT family=10 dtype=2 nwg=32 nsg=4 ne11=256 src=knob
+GATE_RECORDS results ids_identical=true count=1 ids_identical=false count=0
+GATE_TAG "tag": "new-kept-d0"
+GATE_TAG "tag": "new-kept-d7"
+GATE_TAG "tag": "new-s2-d0"
+GATE_TAG "tag": "new-s2-d7"
+GATE_TAG "tag": "new-s4-d0"
+GATE_TAG "tag": "new-s4-d7"
+GATE_TAG "tag": "old-d0"
+GATE_TAG "tag": "old-d7"
+GATE_TAG "tag": "warmup-kept"
+GATE_TAG "tag": "warmup-s2"
+GATE_TAG "tag": "warmup-s4"
+r43-c9-local-gate: harness rc=0 end 2026-12-15T17:20:10Z
+GATE_PROOF new-s2-d0: C6PROOF 1, FA_VEC_SPLIT 1: FA_VEC_SPLIT family=10 dtype=2 nwg=32 nsg=2 ne11=256 src=knob
+GATE_PROOF new-s4-d0: C6PROOF 1, FA_VEC_SPLIT 1: FA_VEC_SPLIT family=10 dtype=2 nwg=32 nsg=4 ne11=256 src=knob
+GATE_IDS new-kept-d0 ['280359ac9279c7e0']
+GATE_IDS new-kept-d7 ['280359ac9279c7e0']
+GATE_IDS new-s2-d0 ['280359ac9279c7e0']
+GATE_IDS new-s2-d7 ['280359ac9279c7e0']
+GATE_IDS new-s4-d0 ['280359ac9279c7e0']
+GATE_IDS new-s4-d7 ['280359ac9279c7e0']
+GATE_IDS old-d0 ['280359ac9279c7e0']
+GATE_IDS old-d7 ['280359ac9279c7e0']
+GATE_IDS warmup-kept ['280359ac9279c7e0']
+GATE_IDS warmup-s2 ['280359ac9279c7e0']
+GATE_IDS warmup-s4 ['280359ac9279c7e0']
+GATE VERDICT PASS
+r43-c9-local-gate: verdict rc=0
