@@ -44,3 +44,4 @@
 0044-models-inkling2-conv-update-and-no-alloc-guards.patch
 0045-models-inkling2-mix-query-major.patch
 0046-models-inkling2-expand-control-gates-before-blend.patch
+0047-models-inkling2-build-mix-queries-before-the-chain.patch
