@@ -155,7 +155,7 @@ def execute(profile, key, mode):
                 if profile == "pr":
                     streaming(coordinate, output)
                     measure(coordinate, output)
-                    if mode == "split":
+                    if mode == "split" and Path("target/debug/skippy").is_file() and "JIANYANG_PEERS" in os.environ:
                         # Demo-only sweep: re-measure with injected leader-side wire delay.
                         for delay in ("0.3", "1.9", "3", "20"):
                             stop(server)
