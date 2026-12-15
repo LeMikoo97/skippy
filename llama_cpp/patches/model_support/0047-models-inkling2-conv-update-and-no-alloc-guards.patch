@@ -1,0 +1,87 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Skippy CI <ci@skippy.local>
+Date: Tue, 15 Dec 2026 11:23:09 +1100
+Subject: [PATCH] models: one ssm_conv_update per plain inkling2 convolution,
+ and skip weight batching on no_alloc models
+
+Without rollback slots or dynamic taps, the concat of the conv history and the new
+inputs, the ssm_conv and the history store collapse into one ssm_conv_update whose
+next state is copied straight into the cell (Metal folds that store into the
+kernel). Rollback and dynamic-tap convolutions keep the concat path.
+INKLING_CONV_UPDATE=0 keeps the old path for A/B.
+
+The attention and control weight batching read weight data while the graph is
+built; on the memory-fit dry run the weights have buffers but no data, so they now
+fall back to the separate projections there instead of aborting.
+---
+ src/models/inkling2-loop.cpp |  3 ++-
+ src/models/inkling2.cpp      | 25 +++++++++++++++++++++++++
+ 2 files changed, 27 insertions(+), 1 deletion(-)
+
+diff --git a/src/models/inkling2-loop.cpp b/src/models/inkling2-loop.cpp
+index 127dc2236..aedacaf20 100644
+--- a/src/models/inkling2-loop.cpp
++++ b/src/models/inkling2-loop.cpp
+@@ -106,7 +106,8 @@ static void inkling2_ensure_ctrl_gf(const llama_model_inkling2_loop & m) {
+             const ggml_tensor * gain = l.ctrl_gain[c];
+             const ggml_tensor * forget = l.ctrl_forget[c];
+             if (!gain || !forget) continue;
+-            if (gain->type != forget->type || !ggml_are_same_shape(gain, forget) || !gain->buffer || !forget->buffer) {
++            if (gain->type != forget->type || !ggml_are_same_shape(gain, forget) || !gain->buffer || !forget->buffer ||
++                !gain->data || !forget->data) {
+                 return; // unexpected layout: keep the separate mms
+             }
+         }
+diff --git a/src/models/inkling2.cpp b/src/models/inkling2.cpp
+index fdca0cb3d..c90642bb4 100644
+--- a/src/models/inkling2.cpp
++++ b/src/models/inkling2.cpp
+@@ -1,5 +1,6 @@
+ #include "models.h"
+ #include "../llama-memory-hybrid-iswa.h"
++#include <cstdlib>
+ 
+ #include "ggml-backend.h"
+ 
+@@ -103,7 +104,9 @@ void inkling2_ensure_attn_batch(const llama_model_inkling2 & m) {
+     std::map<const ggml_tensor *, std::vector<const ggml_tensor *>> by_wq;
+     for (const auto & l : m.layers) {
+         const ggml_tensor * ws[3] = { l.wq, l.attn_rel, l.attn_sink_proj };
++        // a no_alloc model (the memory-fit dry run) has buffers but no data to copy
+         if (!ws[0] || !ws[1] || !ws[2] || !ws[0]->buffer || !ws[1]->buffer || !ws[2]->buffer) continue;
++        if (!ws[0]->data || !ws[1]->data || !ws[2]->data) return;
+         if (ws[0]->type != ws[1]->type || ws[0]->type != ws[2]->type ||
+             ws[0]->ne[0] != ws[1]->ne[0] || ws[0]->ne[0] != ws[2]->ne[0] || ws[0]->ne[0] == 0) {
+             return; // unexpected layout: keep the separate mms
+@@ -389,6 +392,28 @@ ggml_tensor * llama_model_inkling2::graph::convolve(
+ 
+     ggml_tensor * past = ggml_view_3d(ctx0, history, n_conv - 1, n_channels, n_seqs, history->nb[1], history->nb[2], offset*history->nb[1]);
+ 
++    // without rollback slots or dynamic taps, one ssm_conv_update does the concat, the conv and the
++    // next state; the store right after it lets a backend write that state straight into the cell
++    static const bool conv_update_off = getenv("INKLING_CONV_UPDATE") && getenv("INKLING_CONV_UPDATE")[0] == '0';
++    if (!conv_update_off && !dynamic && cparams.n_rs_seq == 0 && weight->type == GGML_TYPE_F32 && ggml_is_contiguous(weight)) {
++        ggml_tensor * step = ggml_ssm_conv_update(ctx0, past, ggml_reshape_3d(ctx0, cur, n_channels, n_seq_tokens, n_seqs), weight, false);
++
++        const int64_t n_state = (n_conv - 1)*n_channels;
++        ggml_tensor * next = ggml_view_2d(ctx0, step, n_state, n_seqs,
++                ggml_row_size(step->type, n_state),
++                ggml_row_size(step->type, n_channels*n_seq_tokens*n_seqs));
++        ggml_tensor * cell = ggml_view_2d(ctx0, state, n_state, n_seqs, state->nb[1],
++                inp->mctx->get_head()*state->nb[1] + offset*(n_conv - 1)*ggml_element_size(state));
++        ggml_tensor * write = ggml_cpy(ctx0, next, cell);
++        ggml_build_forward_expand(gf, write);
++        state_write(skippy_state_kind::recurrent_conv, state, write, il);
++
++        ggml_tensor * out = ggml_view_2d(ctx0, step, n_channels, n_tokens, ggml_row_size(step->type, n_channels), 0);
++        out = ggml_scale(ctx0, ggml_add(ctx0, cur, out), 1.0f/sqrtf(n_conv + 1));
++        ggml_build_forward_expand(gf, out);
++        return out;
++    }
++
+     ggml_tensor * x = ggml_transpose(ctx0, ggml_reshape_3d(ctx0, cur, n_channels, n_seq_tokens, n_seqs));
+     x = ggml_concat(ctx0, past, x, 0);
+ 
+-- 
+2.54.0 (Apple Git-157)
+
