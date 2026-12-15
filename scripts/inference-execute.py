@@ -155,6 +155,18 @@ def execute(profile, key, mode):
                 if profile == "pr":
                     streaming(coordinate, output)
                     measure(coordinate, output)
+                    if mode == "split":
+                        # Demo-only sweep: re-measure with injected leader-side wire delay.
+                        for delay in ("0.3", "1.9", "3", "20"):
+                            stop(server)
+                            port_available("127.0.0.1", 9337)
+                            sub = output / f"delay-{delay}ms"
+                            sub.mkdir()
+                            with (sub / "server.log").open("wb") as dstream:
+                                server = start(args + ["--downstream-wire-delay-ms", delay],
+                                               stdin=subprocess.DEVNULL, stdout=dstream, stderr=dstream)
+                                wait_for(server, ENDPOINT + "/v1/models", 900, 2, lambda _body: True)
+                                measure(coordinate, sub)
                     scope = ("GPU startup, deterministic endpoint repeats, bounded streaming smoke, "
                              "strict-schema Responses and continuation")
                 else:
