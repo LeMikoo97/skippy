@@ -83,3 +83,5 @@ workstreams' jobs, and has NO verdict. CORRECTION of the class list: the command
 were swept in c9 (closed) and the kept source has no hard-coded nodes-per-chunk constant. The open host-side classes after c12 are the
 encode's memory barriers, the fusion matcher without a per-graph plan cache, the between-step server work and the GPU wait (bounds from
 a LOCAL sample, INFERRED). The standing number is unchanged at 42.253 tok/s. The other sections of this report stand as written.
+
+**Correction of 2026-12-15T05:18:25Z to the amendment's class list.** The command-buffer chunk size is closed for its environment knobs only (c9); its hard-coded cap of 256 nodes per command buffer (`ggml_metal_chunk_end`, `ggml-metal-context.m`) is an unswept PATCH class - 45 command buffers per 11473-node step (DERIVED from the c6 proof count). It returns to the candidate list after c12.
