@@ -1,0 +1,55 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Skippy CI <ci@skippy.local>
+Date: Tue, 15 Dec 2026 13:32:22 +1100
+Subject: [PATCH] metal: few-row MMA for short-row f32 weights from 2 rows
+
+The f32 MMA threshold of 6 rows suits large matrices, but for f32 weights with
+k <= 256 a 2-5 row batch fell back to one GEMV per row: the inkling2 control
+projection (2304 x 64, about 200 calls per token) cost 1.4x-2.3x its single-row
+time on a 2-4 row verify. One MMA pass reads the small matrix once for all rows
+and takes 2.9 us flat at 2-4 rows on an M5 Max (4.1-5.9 us before).
+GGML_METAL_MMA_F32_SMALL_K_OFF restores the type threshold.
+---
+ ggml/src/ggml-metal/ggml-metal-common.cpp | 15 ++++++++++++++-
+ 1 file changed, 14 insertions(+), 1 deletion(-)
+
+diff --git a/ggml/src/ggml-metal/ggml-metal-common.cpp b/ggml/src/ggml-metal/ggml-metal-common.cpp
+index 461be0639..ac06ce321 100644
+--- a/ggml/src/ggml-metal/ggml-metal-common.cpp
++++ b/ggml/src/ggml-metal/ggml-metal-common.cpp
+@@ -1,3 +1,4 @@
++#include <cstdlib>
+ #include "ggml-metal-common.h"
+ #include "ggml-metal-fusion.h"
+ 
+@@ -158,6 +159,18 @@ static int64_t ggml_metal_mul_mv_mma_rows_min(enum ggml_type type) {
+     }
+ }
+ 
++// f32 weights with short rows (k <= 256) gain nothing from the per-row GEMV at 2-5 rows: one MMA pass
++// reads the small matrix once for every row (the inkling2 control projections, 2304 x 64, run about
++// 200 times per token and cost 1.4x-2.3x their single-row time per verify row otherwise).
++// GGML_METAL_MMA_F32_SMALL_K_OFF restores the type threshold for A/B.
++static int64_t ggml_metal_mul_mv_mma_rows_min_op(const struct ggml_tensor * src0) {
++    static const bool small_k_off = getenv("GGML_METAL_MMA_F32_SMALL_K_OFF") != nullptr;
++    if (!small_k_off && src0->type == GGML_TYPE_F32 && src0->ne[0] <= 256) {
++        return 2;
++    }
++    return ggml_metal_mul_mv_mma_rows_min(src0->type);
++}
++
+ bool ggml_metal_op_mul_mat_use_mma(const struct ggml_tensor * op) {
+     const ggml_tensor * src0 = op->src[0];
+     const ggml_tensor * src1 = op->src[1];
+@@ -166,7 +179,7 @@ bool ggml_metal_op_mul_mat_use_mma(const struct ggml_tensor * op) {
+     const bool batch_ok = src1->ne[2] <= INT16_MAX && src1->ne[2]/src0->ne[2] <= INT16_MAX && src1->ne[3]/src0->ne[3] <= INT16_MAX;
+ 
+     return ggml_metal_mul_mat_mma_type_ok(op) && batch_ok &&
+-        src1->type == GGML_TYPE_F32 && src1->ne[1] >= ggml_metal_mul_mv_mma_rows_min(src0->type) && src1->ne[1] <= GGML_METAL_MMA_ROWS_MAX &&
++        src1->type == GGML_TYPE_F32 && src1->ne[1] >= ggml_metal_mul_mv_mma_rows_min_op(src0) && src1->ne[1] <= GGML_METAL_MMA_ROWS_MAX &&
+         !ggml_is_transposed(src0) && !ggml_is_transposed(src1) &&
+         src1->nb[0] == sizeof(float) && src1->nb[1] % 16 == 0 && src1->nb[2] % 16 == 0 && src1->nb[3] % 16 == 0;
+ }
+-- 
+2.54.0 (Apple Git-157)
+
