@@ -112,6 +112,6 @@
  "reading_tool": "tools/m6bns_q2shape.py (to write)",
  "rev": "c1d8ffcd8c68c0b7666d958433dae934348e8bd9",
  "round": "m6bns-c10",
- "status": "PRELIMINARY: Part A registered 2026-12-15T19:18:31Z; local gate not run; no job",
+ "status": "PRELIMINARY: Part A registered 2026-12-15T19:18:31Z; local gate PASSED 19:36:03Z; job job_pvp4st5xsk7y1h3 ended 2026-12-15T21:07:21Z SUCCEEDED, MEASURED FALSIFIED (trail row 10)",
  "supersedes": "bf31eb1f8305"
 }
