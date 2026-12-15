@@ -31,7 +31,16 @@ import m3uns_c10 as C
 F, R, L = C.F, C.R, C.L
 KIND = 'm6bns-c11'; ROUND = '11'; PLAIN_RUNS = 6; SAMPLES = 3
 ROUNDS = ('11', '11b')     # 11b = the ONE repeat by the corrected watcher (the ADDENDUM to Round 38): same proofs, same kind
-JOB_NAME = 'skippy-inkling2-m6bns-c11-m6b-a09550286976'; M6_B = 'macmini-2x4jx1'; M6_A = 'macmini-gq7vhw'
+JOB_NAME = 'skippy-inkling2-m6bns-c11-m6b-a09550286976'
+
+
+def job_name(n):
+    """the job name of a round: 11 -> the c11 job, 11b -> the c11b job (the ONE repeat). Fixed 2026-12-15T02:09Z: main looked up JOB_NAME
+    for every round, so 11b re-read the closed c11 log (nothing was written)."""
+    assert n in ROUNDS, n
+    return JOB_NAME if n == '11' else JOB_NAME.replace('-c11-', '-c11b-')
+
+M6_B = 'macmini-2x4jx1'; M6_A = 'macmini-gq7vhw'
 REF_TPS = 33.510; P3_SELF = 2.5; P3_REF = 1.5; HYP_PCT = 50.0   # REF_TPS: the M6 b standing number (round 37 kept-d0 arm, MEASURED)
 r2, f3 = C.r2, C.f3
 
@@ -379,7 +388,9 @@ def selftest():
     o14 = read_for(with_samples(base([34.9] * PLAIN_RUNS, [34.9, 34.9]), S12), jid='job_t', node=M6_B, n=11)
     assert o14['state'] == 'INVALID' and o14['proofs']['P3'][1][1] is False, (o14['state'], o14['why'])
     render(o)
-    print('selftest: 14 cases pass (holds on the non-idle share with the count last; fails with the count first; P3 breaches, two samples, no sample, '
+    n15, n15b = job_name('11b'), job_name('11')
+    assert n15 == 'skippy-inkling2-m6bns-c11b-m6b-a09550286976' and n15b == JOB_NAME and '-c11-' not in n15, (n15, n15b)
+    print('selftest: 15 cases pass (holds on the non-idle share with the count last; fails with the count first; P3 breaches, two samples, no sample, '
           'a non-server comm, a header pid mismatch, a non-plain tag and a control out of band -> INVALID; a truncated line is unparsed)')
 
 
@@ -394,7 +405,7 @@ def main():
         return 0
     assert len(args) == 1 and args[0] in ROUNDS, __doc__
     n = args[0]
-    j, is_rerun = job_of(JOB_NAME)
+    j, is_rerun = job_of(job_name(n))
     assert j is not None, 'no job of round c%s in fleet-jobs-all.json (regenerate the lab view with all statuses first)' % n
     ls = C.ablog.lines('%s%s.log' % (L, j['id']))
     o = read_for(ls, jid=j['id'], node=j.get('machine_node') or j.get('node') or j.get('machine'), is_rerun=is_rerun, n=n)
