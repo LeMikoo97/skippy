@@ -135,10 +135,12 @@ def require_metal_tensor(logs):
     """Fail unless ggml kept the Metal tensor API on, so its kernels really compiled.
 
     ggml silently falls back to the simdgroup kernels when its tensor probe fails,
-    so a passing completion alone does not prove the tensor kernels build.
+    so a passing completion alone does not prove the tensor kernels build. ggml's
+    "has tensor = true" device line is logged before the log callback is installed,
+    so look for a tensor-API pipeline that actually compiled and loaded instead.
     """
     text = b"".join(path.read_bytes() for path in logs)
-    if not re.search(rb"has tensor\s*=\s*true", text):
+    if not re.search(rb"loaded kernel_(mul_mm|flash_attn_ext)_tensor_", text):
         raise RuntimeError("GGML_METAL_TENSOR_ENABLE is set but ggml did not enable the "
                            "Metal tensor API; its kernels failed to compile or were skipped")
 
