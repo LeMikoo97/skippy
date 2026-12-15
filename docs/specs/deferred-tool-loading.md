@@ -34,10 +34,7 @@ and the template declares them where it puts deferred tools. That is the one del
 divergence, and it makes the convention opt-in on both sides: a client defers a tool, and the
 operator's template declares deferred tools late.
 
-Two further differences are recorded so nobody looks for them: Skippy has no search tool of its
-own, so a request may defer every tool (Anthropic requires the search tool to stay loaded), and
-a deferred tool's definition is not bound to the tool result that found it
-(see [Follow-ups](#follow-ups)).
+The client owns tool discovery and supplies the binding between each tool and the result that found it.
 
 ## The request defers a tool
 
@@ -50,12 +47,12 @@ An entry of `tools` may carry `"defer_loading": true`:
     {"role": "user", "content": "Find the launch page and add a note to it."},
     {"role": "assistant", "tool_calls": [{"id": "c1", "type": "function",
         "function": {"name": "tool_search", "arguments": "{\"query\":\"update a page\"}"}}]},
-    {"role": "tool", "tool_call_id": "c1", "content": "{\"tools\":[{\"name\":\"notion__notion-update-page\", ...}]}"}
+    {"role": "tool", "tool_call_id": "c1", "content": "{\"tools\":[{\"name\":\"notion__notion-update-page\"}]}"}
   ],
   "tools": [
     {"type": "function", "function": {"name": "tool_search", "parameters": {"type": "object"}}},
     {"type": "function", "function": {"name": "notion__notion-update-page", "parameters": {"type": "object"}},
-     "defer_loading": true}
+     "defer_loading": true, "deferred_tool_call_id": "c1"}
   ]
 }
 ```
@@ -75,62 +72,25 @@ Deferral is by name. If two entries share a name and either defers, the name is 
 that filters by name declares both entries late. Duplicate names are already ambiguous in the
 OpenAI schema; the rule is stated so a template author knows which way it resolves.
 
-## The template is told, and decides
+A deferred tool can specify `deferred_tool_call_id`. The ID must identify exactly one tool
+result in the request's conversation. Use `tool_call_id` for Chat Completions and the
+`call_id` of a `function_call_output` for Responses. Put the binding next to
+`defer_loading` in either function shape. A binding requires `defer_loading: true`.
+Duplicate entries for one deferred name must agree on the binding when present.
+The client keeps the binding and schema stable on later requests to reuse the rendered prefix.
 
-The template receives two things it did not before:
+## Template inputs
 
-- `tools`: every tool in force for the request's `tool_choice`, as before, without the field;
-- `deferred_tool_names`: the names of the deferred tools, in order, added to `chat_template_kwargs`.
+The chat template receives the effective tools with the deferral fields removed,
+`deferred_tool_names` in request order, and `deferred_tools_by_call_id` when any effective
+tools are bound. The latter maps each tool result ID to the names it discovered, sorted by
+name for stable ordering. A template can render each definition immediately after that result. Adding a tool bound to a new
+result leaves earlier declarations in place.
 
-A template that does not read `deferred_tool_names` declares the deferred tools at the top with
-the others, exactly as before the field existed. A template that supports deferred loading keeps
-them out of its top declaration and emits them where it chooses; the natural place is right
-after the first tool result, where the discovery that found them ended, which is what OpenAI's
-injection at the end of the context and Anthropic's expansion of a `tool_reference` block amount
-to on this prompt. Everything before that point, the system prompt and the standing tools, then
-stays byte-identical across discoveries and the runtime reuses its prefix. A template may also
-keep a deferred tool's name and description at the top and defer only its parameter schema, as
-OpenAI's hosted search does for an individual function; the variant below defers the whole
-definition.
-
-For Inkling 2 Mini's template, which emits every tool as the first message, the change is two
-edits: sort the deferred tools into a second list, and emit that list after the first tool
-message.
-
-```jinja
-{%- set deferred_tool_names = deferred_tool_names if deferred_tool_names is defined else [] -%}
-{%- set tool_state = namespace(specs=[], deferred_specs=[]) -%}
-{%- for tool in (tools if tools is defined else []) -%}
-    {%- set fn = tool.function if tool.function is defined else tool -%}
-    {%- set spec = {"name": fn.name, "description": fn.description, "parameters": fn.parameters} -%}
-    {%- if fn.name in deferred_tool_names -%}
-        {%- set tool_state.deferred_specs = tool_state.deferred_specs + [spec] -%}
-    {%- else -%}
-        {%- set tool_state.specs = tool_state.specs + [spec] -%}
-    {%- endif -%}
-{%- endfor -%}
-{{- "<|message_system|>tool_declare<|content_xml|>" -}}
-{{- tool_state.specs | tojson(sort_keys=true, separators=(",", ":")) -}}
-{{- "<|end_message|>" -}}
-
-{%- set state = namespace(declared=false) -%}
-{%- for message in messages -%}
-    ...the model's own rendering of each message...
-    {%- if message.role == "tool" and not state.declared -%}
-        {%- set state.declared = true -%}
-        {%- if tool_state.deferred_specs -%}
-            {{- "<|message_system|>tool_declare<|content_xml|>" -}}
-            {{- tool_state.deferred_specs | tojson(sort_keys=true, separators=(",", ":")) -}}
-            {{- "<|end_message|>" -}}
-        {%- endif -%}
-    {%- endif -%}
-{%- endfor -%}
-```
-
-A request may not also set `deferred_tool_names` in `chat_template_kwargs` while deferring tools:
-the two could disagree, so that is a 400. `null` means unset, so a client that fills every
-optional field with a default is not refused. A request that defers nothing may still set the
-list, so a template contract can be tried before any client defers a tool.
+A template that ignores these variables keeps its usual tool placement. The template
+arguments are set from the request's tool entries when any effective tool is deferred.
+Explicit non-null values for either variable in `chat_template_kwargs` then return HTTP 400.
+Requests with no effective deferred tools may supply these variables directly.
 
 ## The sampler is unchanged
 
@@ -139,7 +99,7 @@ calls against is read from the request's `tools`, field or not, so a deferred to
 as any other, and a call to it parses as before. The same holds for the grammar a template
 derives from its tool declaration: it sees the same `tools`.
 
-## Measurement
+## Measurement of the first-result template
 
 A server built from this change, Inkling-2-Mini-IQ4_NL (Metal, Apple M5 Max), temperature 0,
 seed 42, a fixture catalog searched through a tool the model calls. The template is the variant
@@ -179,18 +139,27 @@ tools deferred the model searched again instead of calling the deferred tool, th
 empty thinking block until the cap with two deferred tools declared. Each post-discovery
 inference reused 813 of about 1,549 tokens instead of 0. A session of the same turn with the
 names passed in `chat_template_kwargs` instead of the field gave 1 of 3 against 0 of 3: the
-top arm varies between sessions, the deferred arm has not completed once, and the cached-token
+top arm varies between sessions, the deferred arm completed zero turns in those runs, and the cached-token
 counts were identical either way. The mechanism reuses the prefix as described; whether a model
 calls a tool declared after a search result is model behaviour
-([#486](https://github.com/Mesh-LLM/skippy/issues/486)), recorded so nobody expects this alone
-to fix it, and so it does not become a client default without a companion change.
+([#486](https://github.com/Mesh-LLM/skippy/issues/486)).
 
-## Follow-ups
+## Inkling 2 Mini template
 
-- [#485](https://github.com/Mesh-LLM/skippy/issues/485): bind each deferred tool to the tool
-  result that found it, the way an OpenAI `tool_search_output` or an Anthropic
-  `tool_reference` block carries the definition it loaded, so a template can declare each tool
-  after its own discovery and keep the whole prefix past the second discovery.
-- [#486](https://github.com/Mesh-LLM/skippy/issues/486): the calling-behaviour finding above.
-  Deferred loading should not become a client default without a companion change that makes the
-  model call a tool declared after a tool result.
+Load [the example template](../../crates/skippy-serving/examples/chat-templates/inkling-2-mini-deferred.jinja)
+using `skippy serve --chat-template @inkling-2-mini-deferred.jinja` or set
+`chat_template = "@inkling-2-mini-deferred.jinja"` under `[chat]` in the serving settings.
+Unbound tools stay in the example's standing declaration.
+
+With the template loaded from serving settings, Inkling-2-Mini-IQ4_NL on an Apple M5 Max
+completed all three runs of a fixture task that discovered a lookup tool and an update
+tool. It called each with the expected arguments and confirmed the simulated update.
+The inference after the second discovery reused 1,454 of 1,816 prompt tokens in every run.
+The baseline with tools declared at the top also completed three of three runs and had
+zero cached tokens after the second discovery each time. The requests used a 32,768-token
+context, one generation lane, temperature 0, seed 42 and a 512-token cap per inference.
+
+A six-step replay of the fixture used one generated token per step. Both interleaved
+pairs gave the same counts. After the second discovery, the deferred arm reused all
+1,526 tokens of the preceding prompt. Across the turn it processed 2,093 uncached prompt
+tokens versus 4,164 with tools declared at the top.

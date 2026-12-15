@@ -53,6 +53,7 @@ pub(super) use tokio::sync::Semaphore;
 mod cache_publication;
 pub(in crate::frontend) mod causal_decisions;
 mod chat_stream_deltas;
+mod deferred_tools;
 mod draft_runtime;
 pub(in crate::frontend) mod enc_dec_lane_admission;
 mod generation;

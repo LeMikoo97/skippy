@@ -428,13 +428,13 @@ fn normalize_function(value: &mut Value, param: &'static str) -> Result<bool, In
         }
     }
     object.insert("type".into(), Value::String("function".into()));
-    // `defer_loading` sits on the entry in the Responses shape, beside `name`, and is read
-    // from the entry in the chat shape too, so it must not move into `function`.
-    let defer_loading = function.remove("defer_loading");
-    object.insert("function".into(), Value::Object(function));
-    if let Some(defer_loading) = defer_loading {
-        object.insert("defer_loading".into(), defer_loading);
+    // Placement metadata lives beside the function definition in both wire shapes.
+    for field in ["defer_loading", "deferred_tool_call_id"] {
+        if let Some(value) = function.remove(field) {
+            object.insert(field.into(), value);
+        }
     }
+    object.insert("function".into(), Value::Object(function));
     let _ = param;
     Ok(true)
 }
@@ -456,7 +456,7 @@ mod tests {
     fn defer_loading_stays_on_the_entry_when_the_flat_function_is_nested() {
         let mut request = json!({"tools": [{
             "type": "function", "name": "weather", "parameters": {"type": "object"},
-            "defer_loading": true
+            "defer_loading": true, "deferred_tool_call_id": "call_1"
         }]});
         normalize(request.as_object_mut().unwrap(), None).unwrap();
         assert_eq!(
@@ -464,7 +464,7 @@ mod tests {
             json!({
                 "type": "function",
                 "function": {"name": "weather", "parameters": {"type": "object"}},
-                "defer_loading": true
+                "defer_loading": true, "deferred_tool_call_id": "call_1"
             })
         );
     }
