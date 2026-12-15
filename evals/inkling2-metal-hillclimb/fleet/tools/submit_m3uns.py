@@ -117,6 +117,17 @@ EXPECT[11] = dict(EXPECT[10], INKLING2_SWEEP_EXTRA='base:GGML_METAL_C6_DISPATCH=
 # is c11's; only the label INKLING2_CANDIDATE differs (checked like any other round). Never a jy rerun of job_pyh6qyqe5h000dw: its
 # identical command would reproduce the defect.
 EXPECT['11b'] = EXPECT[11]
+# round 12 = the per-lookup MUL_MV_ID_TUNING stderr write of the kept Metal backend, behind GGML_METAL_C12_NO_TUNING_LOG (one new patch on
+# top of the kept set + the c6 patch; kept = the kept state, the c6 switch set; c12 = the c6 switch and GGML_METAL_C12_NO_TUNING_LOG=1;
+# Part A 'Round 34, climb round c12' 2026-12-15T02:38:40Z and its ADDENDUM 02:56:36Z, before the spec)
+EXPECT[12] = {'INKLING2_NEW_ENV': 'kept:GGML_METAL_C6_DISPATCH=1;c12:GGML_METAL_C6_DISPATCH=1 GGML_METAL_C12_NO_TUNING_LOG=1',
+              'INKLING2_AB_D0': '1', 'INKLING2_AB_ENV_ONLY': '0', 'INKLING2_SWEEP': '0', 'INKLING2_DEPTH_SWEEP': '', 'INKLING2_SWEEP_EXTRA': '',
+              'INKLING2_SWEEP_EXTRA_DEPTH': '0',
+              'INKLING2_PATCHES': ' '.join([
+                  'dspark-opprofile.patch', 'dspark-fusionstats.patch', 'dspark-chunking.patch', 'dspark-unfused.patch', 'dspark-classrun.patch',
+                  'dspark-fusion3d.patch', 'dspark-widebin.patch', 'dspark-ctltanh.patch', 'dspark-relbias.patch', 'dspark-mixtail.patch',
+                  'dspark-convstore.patch', 'dspark-iq2kernel-cgoh.patch', 'dspark-iq2xxs-m1-default.patch', 'dspark-iq2xxs-m2-default.patch',
+                  'dspark-c6-dispatch.patch', 'dspark-c12-tuning-log.patch'])}
 
 
 def main():

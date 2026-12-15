@@ -267,6 +267,32 @@ def rounds(o):
         m['proof/step_c6_elided'] = f(pr.get('step_c6_elided'))
         m['proof_ok'] = 1.0 if o.get('proof_ok') else 0.0
         m['ids_identical'] = 1.0 if (o.get('v2') or {}).get('reference_in_all_six_arms') else 0.0
+    elif k == 'm3uns-c12':
+        # round 34 c12: the tuning-log A/B of the M3 Ultra climb (tools/m3uns_c12.py writes the file): the c6 A/B metrics plus the proof
+        # of this round (the MUL_MV_ID_TUNING lines per decode run: 0 with the switch set, above 0 in the kept runs; identical step numbers)
+        f = lambda x: 0.0 if x is None else float(x)      # noqa: E731
+        for name, arm in (o.get('arms') or {}).items():
+            m['tps/' + name] = f(arm.get('mean_tps'))
+            m['tps_robust/' + name] = f(arm.get('robust_mean_tps'))
+        for key, tag in (('gain_d0', 'decision'), ('gain_d0_vs_old', 'vs_old'), ('kept_vs_old_d0', 'kept_vs_old'), ('gain_d7', 'd7')):
+            g = o.get(key) or {}
+            m['gain_pct/' + tag] = f(g.get('mean_pct'))
+            m['se_pct/' + tag] = f(g.get('se_pct'))
+            m['pairs_positive/' + tag] = f(g.get('pairs_in_favour'))
+            m['n_pairs/' + tag] = f(g.get('n'))
+            m['robust_gain_pct/' + tag] = f(g.get('robust_gain_pct'))
+        m['bar_pct'] = f(o.get('bar_pct'))
+        m['kept'] = 1.0 if o.get('decision') == 'KEPT' else 0.0
+        pr = o.get('proof') or {}
+        for tag, name in (('new-kept-d0', 'kept_d0'), ('new-c12-d0', 'c12_d0'), ('new-kept-d7', 'kept_d7'), ('new-c12-d7', 'c12_d7')):
+            m['proof/tuninglog_lines/' + name] = f((pr.get(tag) or {}).get('tuninglog'))
+        ks = (o.get('kept_c6_step') or [None])[0]
+        m['proof/step_dispatches'] = f(ks[0] if ks else None)
+        m['proof/step_c6_groups'] = f(ks[1] if ks else None)
+        m['proof/step_c6_elided'] = f(ks[2] if ks else None)
+        m['proof/step_identical'] = 1.0 if o.get('step_identical') else 0.0
+        m['proof_ok'] = 1.0 if o.get('proof_ok') else 0.0
+        m['ids_identical'] = 1.0 if (o.get('v2') or {}).get('reference_in_all_six_arms') else 0.0
     return m
 
 
@@ -285,7 +311,10 @@ PROTOCOL = {'ab': 'ctx 4096, 64 greedy tokens, depth 7, reps 3, arms x 6, ids 28
              'm6bns-c11': 'ctx 4096, 64 greedy tokens, depth 0 (no speculation), plain arm x 6, base the control x 2 (the kept switch '+
                          'alone), the host-side call-stack PROFILE on the M6 (round 38, both nodes): three samples, no verdict, ids 280359ac9279c7e0',
              'm3uns-c9': 'ctx 4096, 64 greedy tokens, depth 0 (no speculation), plain arm x 6, 16 arms x 2 (the kept switch plus one knob each), base the control, '
-                         'ids 280359ac9279c7e0'}
+                         'ids 280359ac9279c7e0',
+             'm3uns-c12': 'ctx 4096, 64 greedy tokens, depth 0 (no speculation; depth 7 reported only), reps 3, six arms x 6 '
+                          '(old-d7 | new-kept-d7 | new-kept-d0 | new-c12-d7 | new-c12-d0 | old-d0), decision new-c12-d0 vs new-kept-d0, '
+                          'the per-lookup MUL_MV_ID_TUNING stderr write behind GGML_METAL_C12_NO_TUNING_LOG, ids 280359ac9279c7e0'}
 
 
 def parse_time(s):

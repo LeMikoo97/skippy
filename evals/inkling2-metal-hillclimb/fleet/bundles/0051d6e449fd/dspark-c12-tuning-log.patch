@@ -1,0 +1,15 @@
+diff --git a/ggml/src/ggml-metal/ggml-metal-device.cpp b/ggml/src/ggml-metal/ggml-metal-device.cpp
+index ab1387f2f..566790304 100644
+--- a/ggml/src/ggml-metal/ggml-metal-device.cpp
++++ b/ggml/src/ggml-metal/ggml-metal-device.cpp
+@@ -1749,7 +1749,9 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_id(ggml_m
+ 
+     // firing proof: a sweep must find this line, else its knobs are not in the build.
+     // printed after the base is final so it names the kernel that is actually compiled.
+-    if (suffix_buf[0] != 0 || getenv("GGML_METAL_MUL_MV_ID_NSG")) {
++    // Skippy c12: this line is an unbuffered stderr write on the encode thread - 48 per decode step on Inkling 2 Mini
++    // (one per MoE gate/up lookup). GGML_METAL_C12_NO_TUNING_LOG silences it; a sweep that needs the proof leaves it unset.
++    if ((suffix_buf[0] != 0 || getenv("GGML_METAL_MUL_MV_ID_NSG")) && !getenv("GGML_METAL_C12_NO_TUNING_LOG")) {
+         fprintf(stderr, "MUL_MV_ID_TUNING base=%s nsg=%d nr0=%d smem=%zu\n", base, nsg, nr0, smem);
+     }
+ 

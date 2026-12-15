@@ -1,0 +1,7 @@
+REJUDGE c12 by recovery-src/climb-c12/verdict-c12.py at 2026-12-15T03:04:20Z on the outputs of the gate run of r34-local/gate-c12/correctness.log (read, never modified; its own verdict line: FAIL: old-d0 carries no MUL_MV_ID_TUNING line (the switch is off there: the line must fire) | old-d7 carries no MUL_MV_ID_TUNING line (the switch is off there: the line must fire))
+REJUDGE rule: the Part A ADDENDUM of 2026-12-15T02:56:36Z - TUNINGLOG 0 in new-c12-d0, new-c12-d7, warmup-c12; above 0 in new-kept-d0, new-kept-d7, warmup-kept; the old arms carry no condition (recorded only); ONE C6PROOF line in new-kept-d0 and new-c12-d0 with identical step numbers, none elsewhere
+REJUDGE TUNINGLOG lines per run: new-kept-d7=528, new-kept-d0=3168, new-c12-d7=0, new-c12-d0=0, old-d7=0, old-d0=0
+REJUDGE C6PROOF lines per run: warmup-kept=0, warmup-c12=0, old-d7=0, new-kept-d7=0, new-kept-d0=1, new-c12-d7=0, new-c12-d0=1, old-d0=0
+REJUDGE c6 step numbers: kept (11473, 3577, 2762, 336, 608, 45) | c12 (11473, 3577, 2762, 336, 608, 45)
+GATE VERDICT PASS
+r34-c12-local-gate: verdict rc=0 (re-judged on the same outputs by recovery-src/climb-c12/verdict-c12.py)

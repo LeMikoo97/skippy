@@ -1,0 +1,332 @@
+From 4c8254b428f74672cdc11b114cdd5da909c95f37 Mon Sep 17 00:00:00 2001
+From: Skippy CI <ci@skippy.local>
+Date: Mon, 30 Nov 2026 00:55:00 +1100
+Subject: [PATCH] metal: fuse the convolve() residue into one kernel
+
+the conv residue (a + b) * scale runs as the exact ADD + SCALE chain
+in one pass, 4 calls per layer visit (192 per token at c1). the op
+order matches the unfused chain, so results stay bit-identical. adds
+test_add_scale_fuse covering the c1 residue, multi-row, K/V conv width
+and higher-rank fallback
+---
+ ggml/src/ggml-metal/ggml-metal-device.cpp | 15 ++++++++
+ ggml/src/ggml-metal/ggml-metal-device.h   |  1 +
+ ggml/src/ggml-metal/ggml-metal-fusion.cpp | 45 +++++++++++++++++++++++
+ ggml/src/ggml-metal/ggml-metal-fusion.h   |  1 +
+ ggml/src/ggml-metal/ggml-metal-impl.h     |  9 +++++
+ ggml/src/ggml-metal/ggml-metal-ops.cpp    | 42 +++++++++++++++++++++
+ ggml/src/ggml-metal/ggml-metal-ops.h      |  1 +
+ ggml/src/ggml-metal/kernels/misc.metal    | 28 ++++++++++++++
+ tests/test-backend-ops.cpp                | 38 +++++++++++++++++++
+ 9 files changed, 180 insertions(+)
+
+diff --git a/ggml/src/ggml-metal/ggml-metal-device.cpp b/ggml/src/ggml-metal/ggml-metal-device.cpp
+index e939486ef..5c259e291 100644
+--- a/ggml/src/ggml-metal/ggml-metal-device.cpp
++++ b/ggml/src/ggml-metal/ggml-metal-device.cpp
+@@ -2590,6 +2590,21 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_sqr(ggml_met
+     return res;
+ }
+ 
++ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_add_scale(ggml_metal_library_t lib) {
++    char base[256];
++    char name[256];
++
++    snprintf(base, 256, "%s", "kernel_add_scale_f32");
++    snprintf(name, 256, "%s", base);
++
++    ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
++    if (!res.pipeline) {
++        res = ggml_metal_library_compile_pipeline(lib, base, name, nullptr);
++    }
++
++    return res;
++}
++
+ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_l2clip(ggml_metal_library_t lib) {
+     char base[256];
+     char name[256];
+diff --git a/ggml/src/ggml-metal/ggml-metal-device.h b/ggml/src/ggml-metal/ggml-metal-device.h
+index 9b2810958..4ce0e913f 100644
+--- a/ggml/src/ggml-metal/ggml-metal-device.h
++++ b/ggml/src/ggml-metal/ggml-metal-device.h
+@@ -173,6 +173,7 @@ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_col2im_1d
+ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_snake             (ggml_metal_library_t lib, enum ggml_type type);
+ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_sqr           (ggml_metal_library_t lib);
+ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_l2clip            (ggml_metal_library_t lib);
++struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_add_scale           (ggml_metal_library_t lib);
+ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_conv_2d           (ggml_metal_library_t lib, const struct ggml_tensor * op);
+ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_conv_2d_mm        (ggml_metal_library_t lib, const struct ggml_tensor * op);
+ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_conv_2d_mm_reduce (ggml_metal_library_t lib, const struct ggml_tensor * op);
+diff --git a/ggml/src/ggml-metal/ggml-metal-fusion.cpp b/ggml/src/ggml-metal/ggml-metal-fusion.cpp
+index 1470c39d5..9c8bb05b8 100644
+--- a/ggml/src/ggml-metal/ggml-metal-fusion.cpp
++++ b/ggml/src/ggml-metal/ggml-metal-fusion.cpp
+@@ -479,6 +479,48 @@ static bool ggml_metal_fusion_check_mul_sqr(
+     return true;
+ }
+ 
++// ADD + SCALE: the convolve() residue, out = (a + b) * s + bias. same shape and
++// layout for both nodes, so the generic chain constraints apply
++static bool ggml_metal_fusion_check_add_scale(
++        const ggml_metal_fusion       * fusion,
++        const ggml_tensor * const     * nodes,
++        const ggml_cgraph             * gf,
++        const int                     * node_idxs,
++              int                       idx,
++              ggml_metal_fusion_mode    mode) {
++    GGML_UNUSED(fusion);
++    GGML_UNUSED(gf);
++    GGML_UNUSED(node_idxs);
++    GGML_UNUSED(idx);
++    GGML_UNUSED(mode);
++
++    const ggml_tensor * add   = nodes[0];
++    const ggml_tensor * scale = nodes[1];
++
++    if (scale->src[1]) {
++        return false;
++    }
++
++    if (add->type != GGML_TYPE_F32 || scale->type != GGML_TYPE_F32) {
++        return false;
++    }
++
++    if (add->ne[2] != 1 || add->ne[3] != 1 || scale->ne[2] != 1 || scale->ne[3] != 1) {
++        return false;
++    }
++
++    if (!ggml_is_contiguous(add) || !ggml_is_contiguous(scale) ||
++        !ggml_is_contiguous(add->src[0]) || !ggml_is_contiguous(add->src[1])) {
++        return false;
++    }
++
++    if (!ggml_are_same_shape(add->src[0], add) || !ggml_are_same_shape(add->src[1], add)) {
++        return false;
++    }
++
++    return true;
++}
++
+ // SQRT + SCALE + FILL + DIV + CLAMP + MUL: the row L2-clip epilogue. reads the row sums and x,
+ // writes x * clamp(val / (scale * sqrt(sum) + bias), cmin, cmax); the sums broadcast over the row
+ // width, x carries the full shape
+@@ -1056,6 +1098,7 @@ static const std::vector<ggml_op> ops_mul_sqr = { GGML_OP_MUL, GGML_OP_SQR };
+ static const std::vector<ggml_op> ops_l2clip  = {
+     GGML_OP_SQRT, GGML_OP_SCALE, GGML_OP_FILL, GGML_OP_DIV, GGML_OP_CLAMP, GGML_OP_MUL
+ };
++static const std::vector<ggml_op> ops_add_scale  = { GGML_OP_ADD, GGML_OP_SCALE };
+ 
+ static const std::vector<ggml_op> ops_gdn_cache = { GGML_OP_GATED_DELTA_NET, GGML_OP_CPY };
+ 
+@@ -1147,6 +1190,8 @@ static const std::vector<ggml_metal_fusion> ggml_metal_fusions = {
+ 
+     { GGML_METAL_FUSION_MUL_SQR, ops_mul_sqr, {0}, false, ggml_metal_fusion_check_mul_sqr },
+     { GGML_METAL_FUSION_L2CLIP,  ops_l2clip,  {}, true,  ggml_metal_fusion_check_l2clip  },
++
++    { GGML_METAL_FUSION_ADD_SCALE, ops_add_scale, {}, false, ggml_metal_fusion_check_add_scale },
+ };
+ 
+ // ---- alloc deps -----------------------------------------------------------
+diff --git a/ggml/src/ggml-metal/ggml-metal-fusion.h b/ggml/src/ggml-metal/ggml-metal-fusion.h
+index b004aa84f..2ac795d43 100644
+--- a/ggml/src/ggml-metal/ggml-metal-fusion.h
++++ b/ggml/src/ggml-metal/ggml-metal-fusion.h
+@@ -46,6 +46,7 @@ typedef enum ggml_metal_fusion_id {
+     GGML_METAL_FUSION_MUL_MAT_ADD,  // MUL_MAT + ADD (residual added in the few-row MMA store)
+     GGML_METAL_FUSION_MUL_SQR,      // MUL + SQR (product kept for a later node, square for a reduction)
+     GGML_METAL_FUSION_L2CLIP,       // SQRT + SCALE + FILL + DIV + CLAMP + MUL (row L2-clip epilogue)
++    GGML_METAL_FUSION_ADD_SCALE,     // ADD + SCALE (conv residue: (a + b) * s)
+ } ggml_metal_fusion_id;
+ 
+ struct ggml_metal_fusion; // defined in ggml-metal-fusion.cpp
+diff --git a/ggml/src/ggml-metal/ggml-metal-impl.h b/ggml/src/ggml-metal/ggml-metal-impl.h
+index e9e314c1b..ffee60ec9 100644
+--- a/ggml/src/ggml-metal/ggml-metal-impl.h
++++ b/ggml/src/ggml-metal/ggml-metal-impl.h
+@@ -756,6 +756,15 @@ typedef struct {
+     float    cmax;
+ } ggml_metal_kargs_l2clip;
+ 
++typedef struct {
++    int32_t  ne00;   // row width
++    int32_t  ne01;
++    uint64_t nb01;   // row stride (bytes), same for all operands
++    uint64_t dst01;  // output row stride (bytes)
++    float    scale;  // SCALE params
++    float    bias;
++} ggml_metal_kargs_add_scale;
++
+ typedef struct {
+     int32_t  IC;
+     int32_t  IH;
+diff --git a/ggml/src/ggml-metal/ggml-metal-ops.cpp b/ggml/src/ggml-metal/ggml-metal-ops.cpp
+index 804be63dd..639336c3b 100644
+--- a/ggml/src/ggml-metal/ggml-metal-ops.cpp
++++ b/ggml/src/ggml-metal/ggml-metal-ops.cpp
+@@ -4618,6 +4618,12 @@ int ggml_metal_op_bin(ggml_metal_op_t ctx, int idx) {
+             return ggml_metal_op_mul_sqr_fused(ctx, idx);
+         }
+ 
++        // conv residue: (a + b) * scale in one pass
++        if (fusion && ggml_metal_fusion_get_id(fusion) == GGML_METAL_FUSION_ADD_SCALE) {
++            ctx->count_fusions(fusion);
++            return ggml_metal_op_add_scale_fused(ctx, idx);
++        }
++
+         // MoE output reduction: experts * weights -> weighted sum
+         if (fusion && ggml_metal_fusion_get_id(fusion) == GGML_METAL_FUSION_MOE_REDUCE) {
+             ctx->count_fusions(fusion);
+@@ -5767,6 +5773,42 @@ int ggml_metal_op_l2clip_fused(ggml_metal_op_t ctx, int idx) {
+     return 6;
+ }
+ 
++int ggml_metal_op_add_scale_fused(ggml_metal_op_t ctx, int idx) {
++    ggml_metal_library_t lib = ctx->lib;
++    ggml_metal_encoder_t enc = ctx->enc;
++
++    ggml_tensor * scale = ctx->node(idx + 1);
++
++    // the encode loop pre-checked the leading add only, check the scale node too
++    if (!ggml_metal_op_concurrency_check(ctx, ctx->node(idx + 1))) {
++        ggml_metal_op_concurrency_reset(ctx);
++    }
++
++    ggml_metal_kargs_add_scale args = {
++        /*.ne00  =*/ (int32_t) scale->ne[0],
++        /*.ne01  =*/ (int32_t) scale->ne[1],
++        /*.nb01  =*/ scale->src[0]->nb[1],
++        /*.dst01 =*/ scale->nb[1],
++        /*.scale =*/ ggml_get_op_params_f32(scale, 0),
++        /*.bias  =*/ ggml_get_op_params_f32(scale, 1),
++    };
++
++    auto pipeline = ggml_metal_library_get_pipeline_add_scale(lib);
++
++    ggml_metal_encoder_set_pipeline(enc, pipeline);
++    ggml_metal_encoder_set_bytes   (enc, &args, sizeof(args), 0);
++    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(scale->src[0]->src[0]), 1);
++    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(scale->src[0]->src[1]), 2);
++    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(scale),               3);
++
++    const int total = (int) ggml_nelements(scale);
++    const int nth = 256;
++    const int ntg = (total + nth - 1) / nth;
++    ggml_metal_encoder_dispatch_threadgroups(enc, ntg, 1, 1, nth, 1, 1);
++
++    return 2;
++}
++
+ int ggml_metal_op_conv_transpose_2d(ggml_metal_op_t ctx, int idx) {
+     ggml_tensor * op = ctx->node(idx);
+ 
+diff --git a/ggml/src/ggml-metal/ggml-metal-ops.h b/ggml/src/ggml-metal/ggml-metal-ops.h
+index 209baf4f8..007c1e196 100644
+--- a/ggml/src/ggml-metal/ggml-metal-ops.h
++++ b/ggml/src/ggml-metal/ggml-metal-ops.h
+@@ -103,6 +103,7 @@ int ggml_metal_op_col2im_1d         (ggml_metal_op_t ctx, int idx);
+ int ggml_metal_op_snake_fused       (ggml_metal_op_t ctx, int idx);
+ int ggml_metal_op_mul_sqr_fused     (ggml_metal_op_t ctx, int idx);
+ int ggml_metal_op_l2clip_fused      (ggml_metal_op_t ctx, int idx);
++int ggml_metal_op_add_scale_fused    (ggml_metal_op_t ctx, int idx);
+ int ggml_metal_op_upscale           (ggml_metal_op_t ctx, int idx);
+ int ggml_metal_op_pad               (ggml_metal_op_t ctx, int idx);
+ int ggml_metal_op_pad_reflect_1d    (ggml_metal_op_t ctx, int idx);
+diff --git a/ggml/src/ggml-metal/kernels/misc.metal b/ggml/src/ggml-metal/kernels/misc.metal
+index 37bf9bceb..754532048 100644
+--- a/ggml/src/ggml-metal/kernels/misc.metal
++++ b/ggml/src/ggml-metal/kernels/misc.metal
+@@ -573,6 +573,34 @@ kernel void kernel_mul_sqr_f32(
+     z[i0] = v * v;
+ }
+ 
++// conv residue (inkling2 convolve()): out = (a + b) * scale + bias, the exact
++// ADD + SCALE chain in one pass; the op order matches the unfused chain
++kernel void kernel_add_scale_f32(
++        constant ggml_metal_kargs_add_scale & args,
++        device const char * src_a,
++        device const char * src_b,
++        device       char * dst,
++        uint tgpig [[threadgroup_position_in_grid]],
++        uint tpitg [[thread_position_in_threadgroup]],
++        uint ntg   [[threads_per_threadgroup]]) {
++
++    const int idx = tgpig * ntg + tpitg;
++    if (idx >= args.ne00 * args.ne01) {
++        return;
++    }
++
++    const int i0 = idx % args.ne00;
++    const int i1 = idx / args.ne00;
++
++    device const float * a = (device const float *) (src_a + i1*args.nb01);
++    device const float * b = (device const float *) (src_b + i1*args.nb01);
++    device       float * d = (device       float *) (dst   + i1*args.dst01);
++
++    const float t = a[i0] + b[i0];
++
++    d[i0] = args.scale * t + args.bias;
++}
++
+ // row L2-clip epilogue: out = x * clamp(val / (scale * sqrt(sum) + bias), cmin, cmax)
+ // applies the tail of the clip chain in one pass over x, reading one row sum per row
+ kernel void kernel_l2clip_f32(
+diff --git a/tests/test-backend-ops.cpp b/tests/test-backend-ops.cpp
+index 150629e67..50f5b2af1 100644
+--- a/tests/test-backend-ops.cpp
++++ b/tests/test-backend-ops.cpp
+@@ -5195,6 +5195,39 @@ struct test_snake_fuse : public test_case {
+ // row L2-clip chain (inkling2): out = x * min(1, t / (sqrt(sum_rows(x^2)) + eps)),
+ // with an optional per-channel scale on x first. The Metal backend fuses the
+ // leading MUL+SQR and the whole SQRT..MUL epilogue into single kernels.
++// conv residue (inkling2 convolve()): out = (a + b) * s. The Metal backend
++// fuses the exact ADD + SCALE chain into one kernel.
++struct test_add_scale_fuse : public test_case {
++    const std::array<int64_t, 3> ne;   // [width, rows, D3]
++
++    std::string op_desc(ggml_tensor * t) override {
++        GGML_UNUSED(t);
++        return "ADD_SCALE_FUSE";
++    }
++
++    bool run_whole_graph() override { return true; }
++
++    std::string vars() override {
++        return VARS_TO_STR1(ne);
++    }
++
++    test_add_scale_fuse(std::array<int64_t, 3> ne = {2304, 1, 1})
++        : ne(ne) {}
++
++    ggml_tensor * build_graph(ggml_context * ctx) override {
++        ggml_tensor * a = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, ne[0], ne[1], ne[2]);
++        ggml_tensor * b = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, ne[0], ne[1], ne[2]);
++        ggml_set_name(a, "a");
++        ggml_set_name(b, "b");
++
++        // the exact epilogue that llama_model_inkling2::graph::convolve emits
++        ggml_tensor * out = ggml_scale(ctx, ggml_add(ctx, a, b), 0.30151132f);
++        ggml_set_name(out, "out");
++
++        return out;
++    }
++};
++
+ struct test_clip_fuse : public test_case {
+     const bool with_scale;
+     const std::array<int64_t, 4> ne;   // [W, rows, tokens, D3]
+@@ -12483,6 +12516,11 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+     test_cases.emplace_back(new test_clip_fuse(false, {128,  8, 1, 1}));   // no per-channel scale
+     test_cases.emplace_back(new test_clip_fuse(false, { 16, 24, 3, 1}));   // no scale, multi-token
+     test_cases.emplace_back(new test_clip_fuse(true,  {128, 24, 1, 2}));   // ne[3] > 1: must not fuse
++    // conv residue (inkling2 convolve()): 4 calls per layer visit
++    test_cases.emplace_back(new test_add_scale_fuse({2304, 1, 1}));   // c1 residue
++    test_cases.emplace_back(new test_add_scale_fuse({2304, 7, 1}));   // multi-row
++    test_cases.emplace_back(new test_add_scale_fuse({128, 16, 1}));   // K/V conv width
++    test_cases.emplace_back(new test_add_scale_fuse({2304, 1, 2}));   // ne[2] > 1: must not fuse
+ 
+     test_cases.emplace_back(new test_dsv4_hc_comb(1, 1));
+     test_cases.emplace_back(new test_dsv4_hc_comb(17, 4));
+-- 
+2.56.0
+
