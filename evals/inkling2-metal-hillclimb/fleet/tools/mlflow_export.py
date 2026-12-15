@@ -324,8 +324,9 @@ def rounds(o):
         m['proof_ok'] = 1.0 if o.get('proof_ok') else 0.0
         m['valid'] = 1.0 if o.get('valid') else 0.0
         m['ids_identical'] = 1.0 if (o.get('v2') or {}).get('reference_in_all_arms') else 0.0
-    elif k == 'm6bns-fasplit':
-        # round 43 c9 of the M6 climb: the FLASH_ATTN_EXT token-split arms (tools/m6bns_fasplit.py writes the file)
+    elif k in ('m6bns-fasplit', 'm6bns-q2shape'):
+        # round 43 c9 of the M6 climb: the FLASH_ATTN_EXT token-split arms (tools/m6bns_fasplit.py writes the file);
+        # round 44 c10: the q2_0 MoE down GEMV thread-shape arms (tools/m6bns_q2shape.py writes the file)
         f = lambda x: 0.0 if x is None else float(x)      # noqa: E731
         for name, arm in (o.get('arms') or {}).items():
             m['tps/' + name] = f(arm.get('mean_tps'))
@@ -398,6 +399,9 @@ PROTOCOL = {'ab': 'ctx 4096, 64 greedy tokens, depth 7, reps 3, arms x 6, ids 28
              'm6bns-fasplit': 'ctx 4096, 64 greedy tokens, depth 0 (no speculation; depth 7 reported only), reps 3, eight arms x 6 '
                               '(old-d7 | new-<label>-d7 for kept, s2, s4 | new-<label>-d0 for the same | old-d0), the FLASH_ATTN_EXT split key '
                               'GGML_METAL_FA_VEC_NSG of the bundle 325874c7ea79 on the round-42 kept env, GGML_METAL_C6_DISPATCH=1 in every new arm',
+             'm6bns-q2shape': 'ctx 4096, 64 greedy tokens, depth 0 (no speculation; depth 7 reported only), reps 3, ten cells x 6 '
+                              '(old-d7 | new-<label>-d7 for kept, s1, s4, s1r4 | new-<label>-d0 for the same | old-d0), the q2_0 expert GEMV shape keys '
+                              'GGML_METAL_Q2_0_MV_NSG / _NR0 of the bundle fadc24a9bafb on the round-42 kept env, GGML_METAL_C6_DISPATCH=1 in every new arm',
              'm6bns-mulmvshape': 'ctx 4096, 64 greedy tokens, depth 0 (no speculation; depth 7 reported only), reps 3, fourteen arms x 6 '
                               '(old-d7 | new-<label>-d7 for kept, sk1, sk1r4, sk1r8, sk2, sk2r4 | new-<label>-d0 for the same | old-d0), '
                               'the shape knobs GGML_METAL_MUL_MV_SMALL_K / _NSG / _NR0 of the bundle 41ad949f4e90, GGML_METAL_C6_DISPATCH=1 in every new arm',

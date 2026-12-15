@@ -1,0 +1,74 @@
+diff --git a/ggml/src/ggml-metal/ggml-metal-device.cpp b/ggml/src/ggml-metal/ggml-metal-device.cpp
+--- a/ggml/src/ggml-metal/ggml-metal-device.cpp
++++ b/ggml/src/ggml-metal/ggml-metal-device.cpp
+@@ -1569,6 +1569,58 @@
+             {
+                 nsg = N_SG_Q2_0;
+                 nr0 = N_R0_Q2_0;
++
++                // Measurement-only thread-shape switch for the q2_0 expert GEMV (fleet round 44 c10).
++                // GGML_METAL_Q2_0_MV_NSG sets the simdgroups per threadgroup (1, 2 or 4) and
++                // GGML_METAL_Q2_0_MV_NR0 the rows per simdgroup (4 or 8; 4 is the _r4 kernel);
++                // unset, 0 or illegal, the defaults above stand and an illegal value is NOT applied.
++                // Either way one proof line per process per distinct shape names what was resolved.
++                {
++                    static int knob_nsg = -1;
++                    static int knob_nr0 = -1;
++                    if (knob_nsg < 0) {
++                        knob_nsg = 0;
++                        knob_nr0 = 0;
++                        if (const char * env = getenv("GGML_METAL_Q2_0_MV_NSG")) {
++                            const int v = atoi(env);
++                            if (v == 1 || v == 2 || v == 4) {
++                                knob_nsg = v;
++                            }
++                        }
++                        if (const char * env = getenv("GGML_METAL_Q2_0_MV_NR0")) {
++                            const int v = atoi(env);
++                            if (v == 4 || v == 8) {
++                                knob_nr0 = v;
++                            }
++                        }
++                    }
++                    const bool knob = (knob_nsg > 0) || (knob_nr0 > 0);
++                    if (knob_nsg > 0) {
++                        nsg = knob_nsg;
++                    }
++                    if (knob_nr0 > 0) {
++                        nr0 = knob_nr0;
++                    }
++                    if (nr0 != N_R0_Q2_0) {
++                        snprintf(suffix_buf, sizeof(suffix_buf), "_r%d", nr0);
++                    }
++
++                    // one proof line per DISTINCT shape of the process
++                    const int64_t key = nsg * 16 + nr0;
++                    static int64_t seen[16] = { 0 };
++                    static int     n_seen = 0;
++                    bool is_new = true;
++                    for (int i = 0; i < n_seen; ++i) {
++                        if (seen[i] == key) {
++                            is_new = false;
++                        }
++                    }
++                    if (is_new && n_seen < 16) {
++                        seen[n_seen++] = key;
++                        fprintf(stderr, "MUL_MV_ID_Q2_SHAPE nsg=%d nr0=%d ne00=%d src=%s\n", nsg, nr0, (int) ne00, knob ? "knob" : "default");
++                        fflush(stderr);
++                    }
++                }
+             } break;
+         case GGML_TYPE_Q4_0:
+             {
+diff --git a/ggml/src/ggml-metal/kernels/mul_mv.metal b/ggml/src/ggml-metal/kernels/mul_mv.metal
+--- a/ggml/src/ggml-metal/kernels/mul_mv.metal
++++ b/ggml/src/ggml-metal/kernels/mul_mv.metal
+@@ -5768,6 +5768,8 @@
+ 
+ template [[host_name("kernel_mul_mv_id_q1_0_f32")]]    kernel kernel_mul_mv_id_t kernel_mul_mv_id<mmv_fn<kernel_mul_mv_q1_0_f32_impl<N_R0_Q1_0>>>;
+ template [[host_name("kernel_mul_mv_id_q2_0_f32")]]    kernel kernel_mul_mv_id_t kernel_mul_mv_id<mmv_fn<kernel_mul_mv_q2_0_f32_impl<N_R0_Q2_0>>>;
++// fleet round 44 c10: the four-rows-per-simdgroup shape of the q2_0 expert GEMV (selected by GGML_METAL_Q2_0_MV_NR0=4)
++template [[host_name("kernel_mul_mv_id_q2_0_f32_r4")]] kernel kernel_mul_mv_id_t kernel_mul_mv_id<mmv_fn<kernel_mul_mv_q2_0_f32_impl<4>>>;
+ template [[host_name("kernel_mul_mv_id_q4_0_f32")]]    kernel kernel_mul_mv_id_t kernel_mul_mv_id<mmv_fn<mul_vec_q_n_f32_impl<block_q4_0, N_R0_Q4_0>>>;
+ template [[host_name("kernel_mul_mv_id_q4_1_f32")]]    kernel kernel_mul_mv_id_t kernel_mul_mv_id<mmv_fn<mul_vec_q_n_f32_impl<block_q4_1, N_R0_Q4_1>>>;
+ template [[host_name("kernel_mul_mv_id_q5_0_f32")]]    kernel kernel_mul_mv_id_t kernel_mul_mv_id<mmv_fn<mul_vec_q_n_f32_impl<block_q5_0, N_R0_Q5_0>>>;

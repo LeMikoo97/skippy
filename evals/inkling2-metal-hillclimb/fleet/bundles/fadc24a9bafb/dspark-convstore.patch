@@ -1,0 +1,585 @@
+diff --git a/ggml/src/ggml-metal/ggml-metal-device.cpp b/ggml/src/ggml-metal/ggml-metal-device.cpp
+index eb7961f73..a3a1ac3e4 100644
+--- a/ggml/src/ggml-metal/ggml-metal-device.cpp
++++ b/ggml/src/ggml-metal/ggml-metal-device.cpp
+@@ -2675,6 +2675,21 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mix_tail(ggml_me
+     return res;
+ }
+ 
++ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_conv_store(ggml_metal_library_t lib) {
++    char base[256];
++    char name[256];
++
++    snprintf(base, 256, "%s", "kernel_conv_store_f32");
++    snprintf(name, 256, "%s", base);
++
++    ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
++    if (!res.pipeline) {
++        res = ggml_metal_library_compile_pipeline(lib, base, name, nullptr);
++    }
++
++    return res;
++}
++
+ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_situ(ggml_metal_library_t lib) {
+     char base[256];
+     char name[256];
+diff --git a/ggml/src/ggml-metal/ggml-metal-device.h b/ggml/src/ggml-metal/ggml-metal-device.h
+index 510dd4ae3..8675e2fd4 100644
+--- a/ggml/src/ggml-metal/ggml-metal-device.h
++++ b/ggml/src/ggml-metal/ggml-metal-device.h
+@@ -180,6 +180,7 @@ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_ctl_tanh
+ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_rel_bias_mask       (ggml_metal_library_t lib);
+ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_rel_bias_tail       (ggml_metal_library_t lib);
+ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mix_tail            (ggml_metal_library_t lib);
++struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_conv_store           (ggml_metal_library_t lib);
+ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_sigmoid_mul        (ggml_metal_library_t lib);
+ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_sqr_sum             (ggml_metal_library_t lib);
+ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_conv_2d           (ggml_metal_library_t lib, const struct ggml_tensor * op);
+diff --git a/ggml/src/ggml-metal/ggml-metal-fusion.cpp b/ggml/src/ggml-metal/ggml-metal-fusion.cpp
+index 4bf0a53ff..18762cc98 100644
+--- a/ggml/src/ggml-metal/ggml-metal-fusion.cpp
++++ b/ggml/src/ggml-metal/ggml-metal-fusion.cpp
+@@ -2122,6 +2122,169 @@ static bool ggml_metal_fusion_check_mix_tail(
+     return true;
+ }
+ 
++// set by the check: whether the ssm conv of the group uses the batched (multi-token) reference
++// kernel; unused, the fused kernel is the same dot(float4, float4) for every token count
++
++// the inkling2 short conv: one convolve() call builds its input as history ++ tokens (CONCAT
++// along dim 0), stores the last n_conv-1 inputs of each rollback window into the recurrent state
++// (SET_ROWS of an overlapping view of the concat, scattered by the slot order) and runs the
++// depthwise conv on the concat (SSM_CONV, four f32 taps per channel). the fused kernel reads the
++// two halves directly and writes the conv output and the state windows. the shapes and strides
++// change along the chain, so the pattern is unsafe and this check is the sole validator
++static bool ggml_metal_fusion_check_conv_store(
++        const ggml_metal_fusion       * fusion,
++        const ggml_tensor * const     * nodes,
++        const ggml_cgraph             * gf,
++        const int                     * node_idxs,
++              int                       idx,
++              ggml_metal_fusion_mode    mode) {
++    GGML_UNUSED(fusion);
++    GGML_UNUSED(node_idxs);
++    GGML_UNUSED(idx);
++
++    const ggml_tensor * concat = nodes[0];
++    const ggml_tensor * store  = nodes[1];
++    const ggml_tensor * conv   = nodes[2];
++
++    if (concat->op != GGML_OP_CONCAT || store->op != GGML_OP_SET_ROWS || conv->op != GGML_OP_SSM_CONV) {
++        return false;
++    }
++    if ((concat->flags & GGML_TENSOR_FLAG_OUTPUT) || (store->flags & GGML_TENSOR_FLAG_OUTPUT) ||
++            (conv->flags & GGML_TENSOR_FLAG_OUTPUT)) {
++        return false;
++    }
++
++    const ggml_tensor * past    = concat->src[0];
++    const ggml_tensor * x       = concat->src[1];
++    const ggml_tensor * windows = store->src[0];
++    const ggml_tensor * idxs    = store->src[1];
++    const ggml_tensor * weight  = conv->src[1];
++    const ggml_tensor * slots   = store->src[2];
++
++    if (!past || !x || !windows || !idxs || !weight || !slots || !conv->src[0]) {
++        return false;
++    }
++
++    // the concat stacks two f32 halves along dim 0; their strides along it are multiples of an
++    // element (the token half is the transpose view of a [C x T] tensor)
++    if (concat->type != GGML_TYPE_F32 || past->type != GGML_TYPE_F32 || x->type != GGML_TYPE_F32 ||
++            past->nb[0] % sizeof(float) != 0 || x->nb[0] % sizeof(float) != 0) {
++        return false;
++    }
++    if (past->ne[1] != concat->ne[1] || x->ne[1] != concat->ne[1] ||
++            past->ne[2] != concat->ne[2] || x->ne[2] != concat->ne[2] ||
++            past->ne[3] != concat->ne[3] || x->ne[3] != concat->ne[3]) {
++        return false;
++    }
++    const int64_t L = concat->ne[0];
++    const int64_t C = concat->ne[1];
++    if (past->ne[0] + x->ne[0] != L || L < 4 || L > 32 || C < 1) {
++        return false;
++    }
++    // a single sequence: the kernel indexes no sequence dimension
++    if (concat->ne[2] != 1 || concat->ne[3] != 1) {
++        return false;
++    }
++
++    // the conv reads the concat directly, with four f32 taps per channel: the kernel repeats its
++    // dot(float4, float4) on the same four consecutive columns
++    if (conv->src[0] != concat || conv->type != GGML_TYPE_F32) {
++        return false;
++    }
++    if (weight->type != GGML_TYPE_F32 || weight->ne[0] != 4 || weight->ne[1] != C ||
++            weight->ne[2] != 1 || weight->ne[3] != 1 || weight->nb[0] != sizeof(float)) {
++        return false;
++    }
++    const int64_t T = L - 4 + 1;
++    if (conv->ne[0] != C || conv->ne[1] != T || conv->ne[2] != 1 || conv->ne[3] != 1 ||
++            conv->nb[0] != sizeof(float)) {
++        return false;
++    }
++
++    // the store writes ncols elements per (slot, channel) of windows over the concat, scattered
++    // by one index per window; its result is a view of the slots: ggml resolves view_src to the
++    // base of the chain, so both name the same base and the same cell of it
++    const ggml_tensor * store_base = store->view_src ? store->view_src : store;
++    const ggml_tensor * slots_base = slots->view_src ? slots->view_src : slots;
++    const bool same_cell = slots->view_src
++        ? (store->view_src == slots->view_src && store->view_offs == slots->view_offs)
++        : (store->view_src == slots && store->view_offs == 0);
++    if (store->type != GGML_TYPE_F32 || slots->type != GGML_TYPE_F32 || store_base != slots_base ||
++            !same_cell || store->nb[0] != sizeof(float) || slots->nb[0] != sizeof(float) ||
++            store->ne[0] != slots->ne[0] || store->ne[1] != slots->ne[1] ||
++            store->ne[2] != slots->ne[2] || store->ne[3] != slots->ne[3]) {
++        return false;
++    }
++    const int64_t ncols = windows->ne[0];
++    const int64_t nw    = windows->ne[1];
++    // window j of channel c = columns wcol0 + j .. wcol0 + j + ncols - 1 of concat channel c
++    if (windows->nb[0] != sizeof(float) || windows->nb[1] != sizeof(float) ||
++            windows->nb[2] != concat->nb[1] || windows->nb[3] != concat->nb[2] ||
++            ncols < 1 || nw < 1 || nw > 64) {
++        return false;
++    }
++    if (windows->ne[2] != C || windows->ne[3] != 1) {
++        return false;
++    }
++    if (ggml_metal_fusion_through_views(windows) != concat) {
++        return false;
++    }
++    if (store->ne[0] != ncols || store->ne[1] < nw || store->ne[2] != C || store->ne[3] != 1) {
++        return false;
++    }
++    if ((idxs->type != GGML_TYPE_I32 && idxs->type != GGML_TYPE_I64) || idxs->ne[0] != nw ||
++            idxs->ne[1] != 1 || idxs->ne[2] != 1 || idxs->ne[3] != 1 ||
++            idxs->nb[0] != (uint64_t) ggml_type_size(idxs->type)) {
++        return false;
++    }
++
++    // the concat rows are never materialised: nothing outside the group may read them, through
++    // any view. the graph's use counts answer that in O(1): the window view and the conv are the
++    // group's two direct readers (checked above), so any further reference - a view of the concat
++    // feeding another node (the dynamic-tap lag windows), or a direct read - adds to the count.
++    // (this check runs for every candidate in every compute, so it must not walk the graph)
++    if (ggml_metal_fusion_use_count(gf, concat) != 2) {
++        return false;
++    }
++
++    if (mode == GGML_METAL_FUSION_FULL) {
++        if (!concat->data || !conv->data || !store->data || !past->data || !x->data || !windows->data ||
++                !idxs->data || !weight->data || !slots->data) {
++            return false;
++        }
++        if (store->data != slots->data) {
++            return false;
++        }
++        // the windows start inside the concat, on an element boundary, and the last one ends inside it
++        const ptrdiff_t boff = (const char *) windows->data - (const char *) concat->data;
++        if (boff < 0 || boff % (ptrdiff_t) sizeof(float) != 0) {
++            return false;
++        }
++        const int64_t wcol0 = boff / (ptrdiff_t) sizeof(float);
++        if (wcol0 + (nw - 1) + ncols > L) {
++            return false;
++        }
++        // one dispatch reads both halves, the taps and the indices, and writes the conv output
++        // and the state: nothing read may live in either output (the state is the store's own storage)
++        const ggml_tensor * reads[] = { past, x, weight, idxs };
++        for (const ggml_tensor * t : reads) {
++            if (ggml_metal_fusion_overlap(conv, t) || ggml_metal_fusion_overlap(store, t)) {
++                return false;
++            }
++        }
++        if (ggml_metal_fusion_overlap(conv, store)) {
++            return false;
++        }
++    }
++
++    return true;
++}
++
++// the model builds the chain as concat, the three views of the store (window, slot order, cells),
++// the store and the conv; the views are packed along
++static const std::vector<ggml_op> ops_conv_store = {
++    GGML_OP_CONCAT, GGML_OP_VIEW, GGML_OP_VIEW, GGML_OP_VIEW, GGML_OP_SET_ROWS, GGML_OP_SSM_CONV
++};
+ static const std::vector<ggml_op> ops_rel_bias_mask = { GGML_OP_SUB, GGML_OP_CONT, GGML_OP_GET_ROWS, GGML_OP_CONT, GGML_OP_ADD, GGML_OP_CPY };// the tail of the same chain for the layer executions whose sub output aliases the bias matmul
+ // output (then the six-op pattern is rejected by its overlap check): the dense permute, the
+ // mask add and the f16 cast, the gathered rows being read through the permute strides
+@@ -2306,6 +2469,7 @@ static const std::vector<ggml_metal_fusion> ggml_metal_fusions = {
+     { GGML_METAL_FUSION_MIX_TAIL, ops_mix_tail3, {}, true, ggml_metal_fusion_check_mix_tail },
+     { GGML_METAL_FUSION_MIX_TAIL, ops_mix_tail4, {}, true, ggml_metal_fusion_check_mix_tail },
+     { GGML_METAL_FUSION_MIX_TAIL, ops_mix_tail5, {}, true, ggml_metal_fusion_check_mix_tail },
++    { GGML_METAL_FUSION_CONV_STORE, ops_conv_store, {}, true, ggml_metal_fusion_check_conv_store },
+ 
+ 
+     { GGML_METAL_FUSION_SIGMOID_MUL, ops_sigmoid_mul, {}, false, ggml_metal_fusion_check_sigmoid_mul },
+diff --git a/ggml/src/ggml-metal/ggml-metal-fusion.h b/ggml/src/ggml-metal/ggml-metal-fusion.h
+index 6f198e984..1718fd9e8 100644
+--- a/ggml/src/ggml-metal/ggml-metal-fusion.h
++++ b/ggml/src/ggml-metal/ggml-metal-fusion.h
+@@ -57,6 +57,7 @@ typedef enum ggml_metal_fusion_id {
+     GGML_METAL_FUSION_REL_BIAS_MASK, // SUB + CONT + GET_ROWS + CONT + ADD + CPY(f16) (rel-bias table minus sinks, gathered by distance, added to the attention mask)
+     GGML_METAL_FUSION_REL_BIAS_TAIL, // CONT + ADD + CPY(f16) (the tail of the same chain when the sub output aliases the bias matmul output)
+     GGML_METAL_FUSION_MIX_TAIL,       // CONCAT + RMS_NORM + CONT (inkling2 mix tail: per-token expert halves concatenated, rms-normalised per half; the fused kernel writes the norm and its (1, 0, 2, 3) transpose)
++    GGML_METAL_FUSION_CONV_STORE,     // CONCAT + SET_ROWS + SSM_CONV (inkling2 short conv: history ++ tokens, the rollback windows stored into the recurrent state, the depthwise conv; one kernel reads both halves)
+ } ggml_metal_fusion_id;
+ 
+ struct ggml_metal_fusion; // defined in ggml-metal-fusion.cpp
+diff --git a/ggml/src/ggml-metal/ggml-metal-impl.h b/ggml/src/ggml-metal/ggml-metal-impl.h
+index 51de84c1d..0e3ad9159 100644
+--- a/ggml/src/ggml-metal/ggml-metal-impl.h
++++ b/ggml/src/ggml-metal/ggml-metal-impl.h
+@@ -873,6 +873,28 @@ typedef struct {
+     uint64_t nbd_t;     // transposed output token stride (bytes)
+ } ggml_metal_kargs_mix_tail;
+ 
++// the inkling2 short conv: the state store and the depthwise conv of one convolve() call
++typedef struct {
++    int32_t  ne00;      // history columns (first concat half)
++    int32_t  nc;        // channels (rows)
++    int32_t  nt;        // tokens (conv output columns); concat columns - 4 + 1
++    int32_t  ncols;     // stored elements per (slot, channel)
++    int32_t  nw;        // stored windows (= index count)
++    int32_t  idx64;     // 1: 64-bit indices
++    int32_t  wcol0;     // first column of window 0, in elements from the concat start
++    int32_t  _pad;
++    uint64_t nbp0;      // history: stride along the concat dimension (bytes)
++    uint64_t nbx0;      // tokens: stride along the concat dimension (bytes)
++    uint64_t nbp1;      // history: channel stride (bytes)
++    uint64_t nbx1;      // tokens: channel stride (bytes)
++    uint64_t nbw1;      // taps: channel stride (bytes)
++    uint64_t nbi;       // indices: stride (bytes)
++    uint64_t nbd0;      // conv output: channel stride (bytes)
++    uint64_t nbd1;      // conv output: token stride (bytes)
++    uint64_t nbs1;      // state: slot stride (bytes)
++    uint64_t nbs2;      // state: channel stride (bytes)
++} ggml_metal_kargs_conv_store;
++
+ typedef struct {
+     int32_t  IC;
+     int32_t  IH;
+diff --git a/ggml/src/ggml-metal/ggml-metal-ops.cpp b/ggml/src/ggml-metal/ggml-metal-ops.cpp
+index 28e2d638a..001a18479 100644
+--- a/ggml/src/ggml-metal/ggml-metal-ops.cpp
++++ b/ggml/src/ggml-metal/ggml-metal-ops.cpp
+@@ -340,6 +340,11 @@ static int ggml_metal_op_encode_impl(ggml_metal_op_t ctx, int idx) {
+                     if (fusion && ggml_metal_fusion_get_id(fusion) == GGML_METAL_FUSION_MIX_TAIL) {
+                         ctx->count_fusions(fusion);
+                         n_fuse = ggml_metal_op_mix_tail_fused(ctx, idx, n_fuse);
++                    } else if (fusion && ggml_metal_fusion_get_id(fusion) == GGML_METAL_FUSION_CONV_STORE) {
++                        // the inkling2 short conv anchors at its concat (history ++ tokens, the
++                        // state window store, the depthwise conv)
++                        ctx->count_fusions(fusion);
++                        n_fuse = ggml_metal_op_conv_store_fused(ctx, idx, n_fuse);
+                     } else {
+                         n_fuse = 1;
+                     }
+@@ -6174,6 +6179,80 @@ int ggml_metal_op_rel_bias_tail_fused(ggml_metal_op_t ctx, int idx) {
+ 
+ extern thread_local bool ggml_metal_fusion_mix_tail_norm_out;
+ 
++// the inkling2 short conv (GGML_METAL_FUSION_CONV_STORE): the history ++ tokens concat, the
++// state window store and the depthwise conv of one convolve() call as one dispatch. the concat
++// rows are never materialised: the kernel reads the two halves through their own strides, writes
++// the conv output and the state windows
++int ggml_metal_op_conv_store_fused(ggml_metal_op_t ctx, int idx, int n_fuse) {
++    GGML_UNUSED(n_fuse);
++    ggml_metal_library_t lib = ctx->lib;
++    ggml_metal_encoder_t enc = ctx->enc;
++
++    const ggml_tensor * concat = ctx->node(idx);
++    const ggml_tensor * store  = ctx->node(idx + 1);
++    const ggml_tensor * conv   = ctx->node(idx + 2);
++
++    // the encode loop pre-checked the leading node only, check the rest of the chain
++    for (int i = 1; i < 3; ++i) {
++        if (!ggml_metal_op_concurrency_check(ctx, ctx->node(idx + i))) {
++            ggml_metal_op_concurrency_reset(ctx);
++
++            break;
++        }
++    }
++
++    const ggml_tensor * past    = concat->src[0];
++    const ggml_tensor * x       = concat->src[1];
++    const ggml_tensor * windows = store->src[0];
++    const ggml_tensor * idxs    = store->src[1];
++    const ggml_tensor * weight  = conv->src[1];
++
++    // the window view carries its own offset into the concat (consecutive windows are one
++    // element apart, checked by the fusion check)
++    const int64_t wcol0 = ((const char *) windows->data - (const char *) concat->data) / (int64_t) sizeof(float);
++
++    ggml_metal_kargs_conv_store args = {
++        /*.ne00   =*/ (int32_t) past->ne[0],
++        /*.nc     =*/ (int32_t) conv->ne[0],
++        /*.nt     =*/ (int32_t) conv->ne[1],
++        /*.ncols  =*/ (int32_t) windows->ne[0],
++        /*.nw     =*/ (int32_t) windows->ne[1],
++        /*.idx64  =*/ idxs->type == GGML_TYPE_I64 ? 1 : 0,
++        /*.wcol0  =*/ (int32_t) wcol0,
++        /*._pad   =*/ 0,
++        /*.nbp0   =*/ past->nb[0],
++        /*.nbx0   =*/ x->nb[0],
++        /*.nbp1   =*/ past->nb[1],
++        /*.nbx1   =*/ x->nb[1],
++        /*.nbw1   =*/ weight->nb[1],
++        /*.nbi    =*/ idxs->nb[0],
++        /*.nbd0   =*/ conv->nb[0],
++        /*.nbd1   =*/ conv->nb[1],
++        /*.nbs1   =*/ store->nb[1],
++        /*.nbs2   =*/ store->nb[2],
++    };
++
++    auto pipeline = ggml_metal_library_get_pipeline_conv_store(lib);
++
++    // one thread per channel
++    const int nth = 256;
++    GGML_ASSERT(nth <= ggml_metal_pipeline_max_theads_per_threadgroup(pipeline));
++
++    ggml_metal_encoder_set_pipeline(enc, pipeline);
++    ggml_metal_encoder_set_bytes(enc, &args, sizeof(args), 0);
++    ggml_metal_encoder_set_buffer(enc, ggml_metal_get_buffer_id(past),   1);
++    ggml_metal_encoder_set_buffer(enc, ggml_metal_get_buffer_id(x),      2);
++    ggml_metal_encoder_set_buffer(enc, ggml_metal_get_buffer_id(weight), 3);
++    ggml_metal_encoder_set_buffer(enc, ggml_metal_get_buffer_id(idxs),   4);
++    ggml_metal_encoder_set_buffer(enc, ggml_metal_get_buffer_id(conv),   5);
++    ggml_metal_encoder_set_buffer(enc, ggml_metal_get_buffer_id(store),  6);
++
++    const int nctg = (args.nc + nth - 1) / nth;
++    ggml_metal_encoder_dispatch_threadgroups(enc, nctg, 1, 1, nth, 1, 1);
++
++    return 3;
++}
++
+ int ggml_metal_op_mix_tail_fused(ggml_metal_op_t ctx, int idx, int n_fuse) {
+     ggml_metal_library_t lib = ctx->lib;
+     ggml_metal_encoder_t enc = ctx->enc;
+diff --git a/ggml/src/ggml-metal/ggml-metal-ops.h b/ggml/src/ggml-metal/ggml-metal-ops.h
+index 95b6ff1a7..c97a1f510 100644
+--- a/ggml/src/ggml-metal/ggml-metal-ops.h
++++ b/ggml/src/ggml-metal/ggml-metal-ops.h
+@@ -105,6 +105,7 @@ int ggml_metal_op_ctl_tanh_fused     (ggml_metal_op_t ctx, int idx);
+ int ggml_metal_op_rel_bias_mask_fused(ggml_metal_op_t ctx, int idx);
+ int ggml_metal_op_rel_bias_tail_fused(ggml_metal_op_t ctx, int idx);
+ int ggml_metal_op_mix_tail_fused(ggml_metal_op_t ctx, int idx, int n_fuse);
++int ggml_metal_op_conv_store_fused(ggml_metal_op_t ctx, int idx, int n_fuse);
+ int ggml_metal_op_sigmoid_mul_fused  (ggml_metal_op_t ctx, int idx);
+ int ggml_metal_op_sqr_sum_fused     (ggml_metal_op_t ctx, int idx);
+ int ggml_metal_op_upscale           (ggml_metal_op_t ctx, int idx);
+diff --git a/ggml/src/ggml-metal/kernels/ssm.metal b/ggml/src/ggml-metal/kernels/ssm.metal
+index b21c53b74..a87414054 100644
+--- a/ggml/src/ggml-metal/kernels/ssm.metal
++++ b/ggml/src/ggml-metal/kernels/ssm.metal
+@@ -474,3 +474,58 @@ kernel void kernel_ssm_scan_ssd_mma_f32(
+         threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
+     }
+ }
++
++// inkling2 short convolution with its state store (GGML_METAL_FUSION_CONV_STORE): one thread per
++// channel. the conv output is the same dot(float4, float4) of four consecutive columns with the
++// four taps that kernel_ssm_conv_f32_f32_4 computes on the concatenated row, and the store copies
++// the same windows that kernel_set_rows_f writes, so both are bit-identical to the unfused ops
++kernel void kernel_conv_store_f32(
++        constant ggml_metal_kargs_conv_store & args,
++        device const char * src0,   // history [ne00 x nc], f32 rows
++        device const char * src1,   // tokens  [nt  x nc], f32 rows
++        device const char * src2,   // taps    [4  x nc], f32 rows
++        device const char * src3,   // indices [nw], i32 or i64
++        device char       * dst,    // conv output [nc x nt]
++        device char       * dsts,   // state [ncols x nslots x nc]
++        uint3                tgpig[[threadgroup_position_in_grid]],
++        uint3                tpitg[[thread_position_in_threadgroup]],
++        uint3                ntg[[threads_per_threadgroup]]) {
++    const int64_t ic = (int64_t) tgpig.x * ntg.x + tpitg.x;
++    if (ic >= args.nc) {
++        return;
++    }
++
++    device const char * rowp = src0 + ic*args.nbp1;
++    device const char * rowx = src1 + ic*args.nbx1;
++    device const float4 * wp = (device const float4 *) (src2 + ic*args.nbw1);
++    const float4 w = *wp;
++
++    // the concatenated row [history ++ tokens], at most 32 columns (checked by the fusion check)
++    float xw[32];
++    for (int j = 0; j < args.ne00; ++j) {
++        xw[j] = *((device const float *) (rowp + j*args.nbp0));
++    }
++    for (int j = 0; j < args.nt; ++j) {
++        xw[args.ne00 + j] = *((device const float *) (rowx + j*args.nbx0));
++    }
++
++    for (int t = 0; t < args.nt; ++t) {
++        const float4 s = float4(xw[t], xw[t + 1], xw[t + 2], xw[t + 3]);
++        float sumf = 0.0f;
++        sumf += dot(s, w);
++        *((device float *) (dst + ic*args.nbd0 + t*args.nbd1)) = sumf;
++    }
++
++    for (int j = 0; j < args.nw; ++j) {
++        int64_t i1;
++        if (args.idx64) {
++            i1 = *((device const int64_t *) (src3 + j*args.nbi));
++        } else {
++            i1 = *((device const int32_t *) (src3 + j*args.nbi));
++        }
++        device float * row = (device float *) (dsts + i1*args.nbs1 + ic*args.nbs2);
++        for (int k = 0; k < args.ncols; ++k) {
++            row[k] = xw[args.wcol0 + j + k];
++        }
++    }
++}
+diff --git a/src/models/inkling2.cpp b/src/models/inkling2.cpp
+index 06bf07409..ec469b533 100644
+--- a/src/models/inkling2.cpp
++++ b/src/models/inkling2.cpp
+@@ -375,6 +375,10 @@ ggml_tensor * llama_model_inkling2::graph::convolve(
+     build_conv_state_store(inp, state, x, n_conv - 1, offset*(n_conv - 1)*ggml_element_size(state));
+ 
+     ggml_tensor * out = ggml_ssm_conv(ctx0, x, weight);
++    // keep the conv next to the state store above: the graph build visits the output's
++    // parents depth-first, and a backend packs the store and the conv into one dispatch
++    // only while they stay adjacent (the store is expanded into the graph as it is built)
++    ggml_build_forward_expand(gf, out);
+     out = ggml_reshape_2d(ctx0, out, n_channels, n_tokens);
+ 
+     if (dynamic) {
+diff --git a/tests/test-backend-ops.cpp b/tests/test-backend-ops.cpp
+index d46957d83..ce1068220 100644
+--- a/tests/test-backend-ops.cpp
++++ b/tests/test-backend-ops.cpp
+@@ -4998,6 +4998,115 @@ struct test_ctl_tanh_fuse : public test_case {
+ // cascade; kind 5: the right-nested 5-way cascade; kind 6: a 3-way mix whose inner concat is
+ // separated from the full one by another op; kind 3: a weight mul follows the norm (not the
+ // pattern); kind 4: the concat output is consumed twice (must not fuse)
++// the inkling2 short conv with its state store (CONCAT + SET_ROWS + SSM_CONV): the conv input is
++// the history followed by the tokens, the store scatters the rollback windows into the state,
++// the conv is depthwise. the store result is read by the final add, so the write is part of the
++// graph and the build visits it before the conv (src0 first), as in the model; the storage is
++// compared through the store node
++struct test_conv_store_fuse : public test_case {
++    const std::array<int64_t, 3> ne;
++
++    ggml_tensor * store_node = nullptr;
++    ggml_tensor * out_node   = nullptr;
++
++    std::string op_desc(ggml_tensor * t) override {
++        GGML_UNUSED(t);
++        return "CONV_STORE_FUSE";
++    }
++
++    bool run_whole_graph() override { return true; }
++
++    std::vector<ggml_tensor *> fusion_test_nodes() override { return { store_node, out_node }; }
++
++    std::string vars() override {
++        return VARS_TO_STR1(ne);
++    }
++
++    test_conv_store_fuse(std::array<int64_t, 3> ne = {1024, 8, 0})
++        : ne(ne) {}
++
++    ggml_tensor * build_graph(ggml_context * ctx) override {
++        const int64_t C    = ne[0];
++        const int64_t T    = ne[1];
++        const int     kind = (int) ne[2];
++
++        const int64_t ncols = 3;                                                // n_conv - 1
++        const int64_t nw    = (kind == 1) ? std::min<int64_t>(T, 3) : T;        // stored windows
++        const int64_t nslot = nw + ((kind == 1) ? 2 : 0);                       // unused slots behind the windows
++
++        ggml_tensor * past = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, ncols, C, 1);
++        ggml_tensor * cur  = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, C, T, 1);
++        ggml_tensor * w    = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, 4, C, 1, 1);
++        ggml_tensor * st   = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, ncols, C, nslot);
++        ggml_tensor * ord  = ggml_new_tensor_1d(ctx, kind == 2 ? GGML_TYPE_I64 : GGML_TYPE_I32, nw);
++        ggml_set_name(past, "past");
++        ggml_set_name(cur, "cur");
++        ggml_set_name(w, "taps");
++        ggml_set_name(st, "state");
++        ggml_set_name(ord, "slot_order");
++
++        // the model: x = transpose(reshape(cur, C, T, 1)); the conv input is concat(past, x, 0)
++        ggml_tensor * x      = ggml_transpose(ctx, ggml_reshape_3d(ctx, cur, C, T, 1));   // [T x C x 1]
++        ggml_tensor * conv_x = ggml_concat(ctx, past, x, 0);                               // [L x C x 1]
++
++        // the store: [ncols, slot, channel] cells of the state; window j holds the last ncols
++        // inputs ending at token (T - nw + 1 + j), scattered by the slot order
++        ggml_tensor * slot_order = ggml_view_1d(ctx, ord, nw, 0);
++        ggml_tensor * windows = ggml_view_4d(ctx, conv_x, ncols, nw, C, 1,
++                sizeof(float), conv_x->nb[1], conv_x->nb[2],
++                ggml_row_size(conv_x->type, T - (nw - 1)));
++        ggml_tensor * slots   = ggml_view_4d(ctx, st, ncols, nslot, C, 1,
++                st->nb[2], st->nb[1], st->nb[2], 0);
++        ggml_tensor * store   = ggml_set_rows(ctx, slots, windows, slot_order);
++        ggml_set_name(store, "conv_store");
++        store_node = store;
++
++        ggml_tensor * conv = ggml_ssm_conv(ctx, conv_x, w);                                // [C x T x 1]
++        ggml_set_name(conv, "conv");
++
++        // the conv is broadcast over the store view (T divides the slot count in every kind)
++        ggml_tensor * out = ggml_add(ctx, store, ggml_reshape_4d(ctx, conv, 1, T, C, 1)); // [ncols x nslot x C x 1]
++        ggml_set_name(out, "out");
++        out_node = out;
++
++        if (kind == 3) {
++            // a second consumer of the concat output: the chain must stay unfused
++            out = ggml_add(ctx, out, ggml_reshape_4d(ctx, ggml_sum(ctx, conv_x), 1, 1, 1, 1));
++            ggml_set_name(out, "out_c2");
++            out_node = out;
++        }
++
++        return out;
++    }
++
++    void initialize_tensors(ggml_context * ctx) override {
++        const int     kind  = (int) ne[2];
++        const int64_t nw    = (kind == 1) ? std::min<int64_t>(ne[1], 3) : ne[1];
++        const int64_t nslot = nw + ((kind == 1) ? 2 : 0);
++
++        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
++            if (ggml_is_view_op(t->op)) { continue; }
++            if (t->type == GGML_TYPE_I64) {
++                std::vector<int64_t> data(t->ne[0]);
++                for (int64_t i = 0; i < nw; i++) {
++                    data[i] = nslot - 1 - i;   // the model's slot order: newest window first
++                }
++                ggml_backend_tensor_set(t, data.data(), 0, t->ne[0] * sizeof(int64_t));
++            } else if (t->type == GGML_TYPE_I32) {
++                std::vector<int32_t> data(t->ne[0]);
++                for (int64_t i = 0; i < nw; i++) {
++                    data[i] = (int32_t) (nslot - 1 - i);
++                }
++                ggml_backend_tensor_set(t, data.data(), 0, t->ne[0] * sizeof(int32_t));
++            } else if (strcmp(t->name, "state") == 0) {
++                init_tensor_uniform(t, -0.25f, 0.25f);
++            } else {
++                init_tensor_uniform(t);
++            }
++        }
++    }
++};
++
+ struct test_mix_tail_fuse : public test_case {
+     const std::array<int64_t, 3> ne;
+ 
+@@ -11574,6 +11683,12 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+     test_cases.emplace_back(new test_mix_tail_fuse({2304, 8, 4}));        // the concat output is consumed twice: must not fuse
+     test_cases.emplace_back(new test_mix_tail_fuse({2304, 8, 5}));        // the right-nested 5-way cascade
+     test_cases.emplace_back(new test_mix_tail_fuse({2304, 8, 6}));        // a 3-way mix whose inner concat is separated by another op
++    test_cases.emplace_back(new test_conv_store_fuse({1024, 8, 0}));   // the inkling2 K/V conv at the model shape
++    test_cases.emplace_back(new test_conv_store_fuse({2304, 8, 0}));   // the attention/FFN post conv
++    test_cases.emplace_back(new test_conv_store_fuse({1024, 1, 0}));   // a single token (batch-1 decode)
++    test_cases.emplace_back(new test_conv_store_fuse({64, 5, 1}));     // fewer windows than tokens, unused slots behind them
++    test_cases.emplace_back(new test_conv_store_fuse({1024, 8, 2}));   // 64-bit indices
++    test_cases.emplace_back(new test_conv_store_fuse({1024, 8, 3}));   // the concat output has another consumer: must not fuse
+     // full SiTU MoE activation: 48 per token
+     test_cases.emplace_back(new test_situ_fuse({1152, 8, 1}));
+     test_cases.emplace_back(new test_situ_fuse({1152, 24, 1}));
