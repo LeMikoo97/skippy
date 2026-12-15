@@ -72,6 +72,10 @@ LOCAL_CHECKS = {'r29-local': ('run.sh', 'correctness1.log', 'correctness2.log',
                 'r34-local/gate-m6c5': ('run.sh', 'correctness.log', 'correctness-attempt1.log'),
                 'r34-local/gate-m6c9': ('run.sh', 'correctness.log', 'correctness-attempt1.log'),
                  'r34-local/gate-m6c10': ('run.sh', 'correctness.log', 'correctness-attempt0.log'),
+                # round 45: the nine-cell gate and the five-cell gate (both FAIL: six selector modes abort at model load on the standing bundle) and the passing three-cell gate
+                'r34-local/gate-m6c11': ('run.sh', 'correctness.log'),
+                'r34-local/gate-m6c13': ('run.sh', 'correctness.log'),
+                'r34-local/gate-m6c13b': ('run.sh', 'correctness.log'),
                 # the round-36 r0 gate (the job's configuration with one repetition and a one-minute sustained warm-up): the runner only - the
                 # passing log is NOT carried: its 'state' lines name the processes of the local machine (the derived harness is in the bundle)
                 'r36-local/gate': ('run.sh',),

@@ -1,0 +1,1390 @@
+r45-c11-local-gate: start 2026-12-15T22:49:30Z checkout fa85ebb98cfa498b6e1c11bd65f3b4eba91b2ab2, harness bb206545ee64b985498ca7364d2d69aadcd20ac986d05e133366752c13e921f3, patches: 17
+[22:49:30] preparing the pinned llama.cpp tree
+[22:49:54] OLD = the repository's own queue at the pinned revision (no bundle patches in the base)
+[22:49:54] building the kept-stack server
+[22:51:12] rpath check bin-old: dyld[6968]: <19E18EE9-BBF4-3A51-B0E1-0BE7DCEC16B5> /Users/jdumay/skippy-fleet-hillclimb/r34-local/gate-m6c11/out/bin-old/libggml-metal.1.dylib
+[22:51:12] applying the candidate patch dspark-opprofile.patch
+[22:51:13] applying the candidate patch dspark-fusionstats.patch
+[22:51:13] applying the candidate patch dspark-chunking.patch
+[22:51:13] applying the candidate patch dspark-unfused.patch
+[22:51:13] applying the candidate patch dspark-classrun.patch
+[22:51:13] applying the candidate patch dspark-fusion3d.patch
+[22:51:13] applying the candidate patch dspark-widebin.patch
+[22:51:13] applying the candidate patch dspark-ctltanh.patch
+[22:51:13] applying the candidate patch dspark-relbias.patch
+[22:51:13] applying the candidate patch dspark-mixtail.patch
+[22:51:13] applying the candidate patch dspark-convstore.patch
+[22:51:13] applying the candidate patch dspark-iq2kernel-cgoh.patch
+[22:51:13] applying the candidate patch dspark-iq2xxs-m1-default.patch
+[22:51:14] applying the candidate patch dspark-iq2xxs-m2-default.patch
+[22:51:14] applying the candidate patch dspark-c6-dispatch.patch
+[22:51:14] applying the candidate patch dspark-c8-layout.patch
+[22:51:14] applying the candidate patch dspark-mulmv-shape.patch
+[22:51:14] building the candidate server (incremental: same build tree)
+[22:51:43] rpath check bin-new: dyld[12943]: <C136AD97-A10A-335C-B2A8-1738DD1FCE60> /Users/jdumay/skippy-fleet-hillclimb/r34-local/gate-m6c11/out/bin-new/libggml-metal.1.dylib
+[22:51:44] candidate binaries differ from the fixed stack
+[22:51:44] old server: /Users/jdumay/skippy-fleet-hillclimb/r34-local/gate-m6c11/out/bin-old/llama-server
+[22:51:44] new server: /Users/jdumay/skippy-fleet-hillclimb/r34-local/gate-m6c11/out/bin-new/llama-server (env: kept:GGML_METAL_C6_DISPATCH=1 GGML_METAL_MUL_MV_SMALL_K=128 GGML_METAL_MUL_MV_NSG=1;cg:GGML_METAL_C6_DISPATCH=1 GGML_METAL_MUL_MV_SMALL_K=128 GGML_METAL_MUL_MV_NSG=1 GGML_METAL_IQ2XXS_MV=cg;f16t:GGML_METAL_C6_DISPATCH=1 GGML_METAL_MUL_MV_SMALL_K=128 GGML_METAL_MUL_MV_NSG=1 GGML_METAL_IQ2XXS_MV=f16t_oh;f16c:GGML_METAL_C6_DISPATCH=1 GGML_METAL_MUL_MV_SMALL_K=128 GGML_METAL_MUL_MV_NSG=1 GGML_METAL_IQ2XXS_MV=f16c_oh;mk:GGML_METAL_C6_DISPATCH=1 GGML_METAL_MUL_MV_SMALL_K=128 GGML_METAL_MUL_MV_NSG=1 GGML_METAL_IQ2XXS_MV=mk_oh;mkc:GGML_METAL_C6_DISPATCH=1 GGML_METAL_MUL_MV_SMALL_K=128 GGML_METAL_MUL_MV_NSG=1 GGML_METAL_IQ2XXS_MV=mkc_oh;f4t:GGML_METAL_C6_DISPATCH=1 GGML_METAL_MUL_MV_SMALL_K=128 GGML_METAL_MUL_MV_NSG=1 GGML_METAL_IQ2XXS_MV=f4t_oh;f4c:GGML_METAL_C6_DISPATCH=1 GGML_METAL_MUL_MV_SMALL_K=128 GGML_METAL_MUL_MV_NSG=1 GGML_METAL_IQ2XXS_MV=f4c_oh;g64:GGML_METAL_C6_DISPATCH=1 GGML_METAL_MUL_MV_SMALL_K=128 GGML_METAL_MUL_MV_NSG=1 GGML_METAL_IQ2XXS_MV=g64_oh)
+[22:52:24] models verified
+[22:52:25] gpu: Total Number of Cores: 40
+[22:52:26] settle: stopped waiting after 0s (1-min load 45.42, limit 1.5); thermal record: No thermal warning level has been recorded;No performance warning level has been recorded;No CPU power status has been recorded;
+[22:52:26] node: Mac17,7 Apple M5 Max 128 GB  load: 45.42 80.64 59.82
+[22:52:26] bench warmup-kept (bin-new depth 7 env GGML_METAL_C6_DISPATCH=1 GGML_METAL_MUL_MV_SMALL_K=128 GGML_METAL_MUL_MV_NSG=1) load: 45.42 80.64 59.82
+[22:53:06] bench warmup-cg (bin-new depth 7 env GGML_METAL_C6_DISPATCH=1 GGML_METAL_MUL_MV_SMALL_K=128 GGML_METAL_MUL_MV_NSG=1 GGML_METAL_IQ2XXS_MV=cg) load: 37.48 74.54 58.56
+[22:53:38] bench warmup-f16t (bin-new depth 7 env GGML_METAL_C6_DISPATCH=1 GGML_METAL_MUL_MV_SMALL_K=128 GGML_METAL_MUL_MV_NSG=1 GGML_METAL_IQ2XXS_MV=f16t_oh) load: 39.10 71.24 57.91
+[22:53:42] warmup-f16t FAILED
+12  libllama-server-impl.dylib          0x0000000100b408a8 _ZL10server_runR13common_paramsiPPcR11server_roleRK15server_run_opts + 13148
+13  libllama-server-impl.dylib          0x0000000100b3d498 _Z12llama_serveriPPc + 864
+14  dyld                                0x0000000184948d7c start + 6652
+--- end server log ---
+server exited -6; see /Users/jdumay/skippy-fleet-hillclimb/r34-local/gate-m6c11/out/server-warmup-f16t.log
+[22:53:42] warmup arm failed (ignored)
+[22:53:43] bench warmup-f16c (bin-new depth 7 env GGML_METAL_C6_DISPATCH=1 GGML_METAL_MUL_MV_SMALL_K=128 GGML_METAL_MUL_MV_NSG=1 GGML_METAL_IQ2XXS_MV=f16c_oh) load: 44.06 71.74 58.16
+[22:53:46] warmup-f16c FAILED
+12  libllama-server-impl.dylib          0x00000001053a48a8 _ZL10server_runR13common_paramsiPPcR11server_roleRK15server_run_opts + 13148
+13  libllama-server-impl.dylib          0x00000001053a1498 _Z12llama_serveriPPc + 864
+14  dyld                                0x0000000184948d7c start + 6652
+--- end server log ---
+server exited -6; see /Users/jdumay/skippy-fleet-hillclimb/r34-local/gate-m6c11/out/server-warmup-f16c.log
+[22:53:46] warmup arm failed (ignored)
+[22:53:46] bench warmup-mk (bin-new depth 7 env GGML_METAL_C6_DISPATCH=1 GGML_METAL_MUL_MV_SMALL_K=128 GGML_METAL_MUL_MV_NSG=1 GGML_METAL_IQ2XXS_MV=mk_oh) load: 42.53 70.96 57.97
+[22:53:49] warmup-mk FAILED
+12  libllama-server-impl.dylib          0x0000000100f548a8 _ZL10server_runR13common_paramsiPPcR11server_roleRK15server_run_opts + 13148
+13  libllama-server-impl.dylib          0x0000000100f51498 _Z12llama_serveriPPc + 864
+14  dyld                                0x0000000184948d7c start + 6652
+--- end server log ---
+server exited -6; see /Users/jdumay/skippy-fleet-hillclimb/r34-local/gate-m6c11/out/server-warmup-mk.log
+[22:53:49] warmup arm failed (ignored)
+[22:53:49] bench warmup-mkc (bin-new depth 7 env GGML_METAL_C6_DISPATCH=1 GGML_METAL_MUL_MV_SMALL_K=128 GGML_METAL_MUL_MV_NSG=1 GGML_METAL_IQ2XXS_MV=mkc_oh) load: 41.29 70.23 57.78
+[22:53:53] warmup-mkc FAILED
+12  libllama-server-impl.dylib          0x000000010556c8a8 _ZL10server_runR13common_paramsiPPcR11server_roleRK15server_run_opts + 13148
+13  libllama-server-impl.dylib          0x0000000105569498 _Z12llama_serveriPPc + 864
+14  dyld                                0x0000000184948d7c start + 6652
+--- end server log ---
+server exited -6; see /Users/jdumay/skippy-fleet-hillclimb/r34-local/gate-m6c11/out/server-warmup-mkc.log
+[22:53:53] warmup arm failed (ignored)
+[22:53:53] bench warmup-f4t (bin-new depth 7 env GGML_METAL_C6_DISPATCH=1 GGML_METAL_MUL_MV_SMALL_K=128 GGML_METAL_MUL_MV_NSG=1 GGML_METAL_IQ2XXS_MV=f4t_oh) load: 41.29 70.23 57.78
+[22:53:57] warmup-f4t FAILED
+12  libllama-server-impl.dylib          0x0000000102a048a8 _ZL10server_runR13common_paramsiPPcR11server_roleRK15server_run_opts + 13148
+13  libllama-server-impl.dylib          0x0000000102a01498 _Z12llama_serveriPPc + 864
+14  dyld                                0x0000000184948d7c start + 6652
+--- end server log ---
+server exited -6; see /Users/jdumay/skippy-fleet-hillclimb/r34-local/gate-m6c11/out/server-warmup-f4t.log
+[22:53:57] warmup arm failed (ignored)
+[22:53:57] bench warmup-f4c (bin-new depth 7 env GGML_METAL_C6_DISPATCH=1 GGML_METAL_MUL_MV_SMALL_K=128 GGML_METAL_MUL_MV_NSG=1 GGML_METAL_IQ2XXS_MV=f4c_oh) load: 38.62 69.20 57.49
+[22:54:29] bench warmup-g64 (bin-new depth 7 env GGML_METAL_C6_DISPATCH=1 GGML_METAL_MUL_MV_SMALL_K=128 GGML_METAL_MUL_MV_NSG=1 GGML_METAL_IQ2XXS_MV=g64_oh) load: 27.84 63.67 55.89
+[22:54:32] warmup-g64 FAILED
+12  libllama-server-impl.dylib          0x00000001051d48a8 _ZL10server_runR13common_paramsiPPcR11server_roleRK15server_run_opts + 13148
+13  libllama-server-impl.dylib          0x00000001051d1498 _Z12llama_serveriPPc + 864
+14  dyld                                0x0000000184948d7c start + 6652
+--- end server log ---
+server exited -6; see /Users/jdumay/skippy-fleet-hillclimb/r34-local/gate-m6c11/out/server-warmup-g64.log
+[22:54:32] warmup arm failed (ignored)
+[22:54:32] bench old-d7 (bin-old depth 7) load: 26.25 62.74 55.61
+[22:55:19] bench new-kept-d7 (bin-new depth 7 env GGML_METAL_C6_DISPATCH=1 GGML_METAL_MUL_MV_SMALL_K=128 GGML_METAL_MUL_MV_NSG=1) load: 29.51 58.78 54.54
+[22:55:41] bench new-kept-d0 (bin-new depth 0 env GGML_METAL_C6_DISPATCH=1 GGML_METAL_MUL_MV_SMALL_K=128 GGML_METAL_MUL_MV_NSG=1) load: 21.84 54.65 53.17
+[22:56:14] bench new-cg-d7 (bin-new depth 7 env GGML_METAL_C6_DISPATCH=1 GGML_METAL_MUL_MV_SMALL_K=128 GGML_METAL_MUL_MV_NSG=1 GGML_METAL_IQ2XXS_MV=cg) load: 16.92 50.28 51.63
+[22:56:34] bench new-cg-d0 (bin-new depth 0 env GGML_METAL_C6_DISPATCH=1 GGML_METAL_MUL_MV_SMALL_K=128 GGML_METAL_MUL_MV_NSG=1 GGML_METAL_IQ2XXS_MV=cg) load: 17.40 48.16 50.84
+[22:56:59] bench new-f16t-d7 (bin-new depth 7 env GGML_METAL_C6_DISPATCH=1 GGML_METAL_MUL_MV_SMALL_K=128 GGML_METAL_MUL_MV_NSG=1 GGML_METAL_IQ2XXS_MV=f16t_oh) load: 26.64 48.02 50.72
+[22:57:04] new-f16t-d7 FAILED
+12  libllama-server-impl.dylib          0x00000001029f08a8 _ZL10server_runR13common_paramsiPPcR11server_roleRK15server_run_opts + 13148
+13  libllama-server-impl.dylib          0x00000001029ed498 _Z12llama_serveriPPc + 864
+14  dyld                                0x0000000184948d7c start + 6652
+--- end server log ---
+server exited -6; see /Users/jdumay/skippy-fleet-hillclimb/r34-local/gate-m6c11/out/server-new-f16t-d7.log
+[22:57:04] bench new-f16t-d0 (bin-new depth 0 env GGML_METAL_C6_DISPATCH=1 GGML_METAL_MUL_MV_SMALL_K=128 GGML_METAL_MUL_MV_NSG=1 GGML_METAL_IQ2XXS_MV=f16t_oh) load: 27.15 47.77 50.61
+[22:57:07] new-f16t-d0 FAILED
+12  libllama-server-impl.dylib          0x00000001008e08a8 _ZL10server_runR13common_paramsiPPcR11server_roleRK15server_run_opts + 13148
+13  libllama-server-impl.dylib          0x00000001008dd498 _Z12llama_serveriPPc + 864
+14  dyld                                0x0000000184948d7c start + 6652
+--- end server log ---
+server exited -6; see /Users/jdumay/skippy-fleet-hillclimb/r34-local/gate-m6c11/out/server-new-f16t-d0.log
+[22:57:08] bench new-f16c-d7 (bin-new depth 7 env GGML_METAL_C6_DISPATCH=1 GGML_METAL_MUL_MV_SMALL_K=128 GGML_METAL_MUL_MV_NSG=1 GGML_METAL_IQ2XXS_MV=f16c_oh) load: 27.94 47.59 50.53
+[22:57:11] new-f16c-d7 FAILED
+12  libllama-server-impl.dylib          0x00000001051588a8 _ZL10server_runR13common_paramsiPPcR11server_roleRK15server_run_opts + 13148
+13  libllama-server-impl.dylib          0x0000000105155498 _Z12llama_serveriPPc + 864
+14  dyld                                0x0000000184948d7c start + 6652
+--- end server log ---
+server exited -6; see /Users/jdumay/skippy-fleet-hillclimb/r34-local/gate-m6c11/out/server-new-f16c-d7.log
+[22:57:11] bench new-f16c-d0 (bin-new depth 0 env GGML_METAL_C6_DISPATCH=1 GGML_METAL_MUL_MV_SMALL_K=128 GGML_METAL_MUL_MV_NSG=1 GGML_METAL_IQ2XXS_MV=f16c_oh) load: 30.35 47.76 50.58
+[22:57:14] new-f16c-d0 FAILED
+12  libllama-server-impl.dylib          0x0000000100bec8a8 _ZL10server_runR13common_paramsiPPcR11server_roleRK15server_run_opts + 13148
+13  libllama-server-impl.dylib          0x0000000100be9498 _Z12llama_serveriPPc + 864
+14  dyld                                0x0000000184948d7c start + 6652
+--- end server log ---
+server exited -6; see /Users/jdumay/skippy-fleet-hillclimb/r34-local/gate-m6c11/out/server-new-f16c-d0.log
+[22:57:14] bench new-mk-d7 (bin-new depth 7 env GGML_METAL_C6_DISPATCH=1 GGML_METAL_MUL_MV_SMALL_K=128 GGML_METAL_MUL_MV_NSG=1 GGML_METAL_IQ2XXS_MV=mk_oh) load: 30.35 47.76 50.58
+[22:57:16] new-mk-d7 FAILED
+12  libllama-server-impl.dylib          0x00000001028508a8 _ZL10server_runR13common_paramsiPPcR11server_roleRK15server_run_opts + 13148
+13  libllama-server-impl.dylib          0x000000010284d498 _Z12llama_serveriPPc + 864
+14  dyld                                0x0000000184948d7c start + 6652
+--- end server log ---
+server exited -6; see /Users/jdumay/skippy-fleet-hillclimb/r34-local/gate-m6c11/out/server-new-mk-d7.log
+[22:57:16] bench new-mk-d0 (bin-new depth 0 env GGML_METAL_C6_DISPATCH=1 GGML_METAL_MUL_MV_SMALL_K=128 GGML_METAL_MUL_MV_NSG=1 GGML_METAL_IQ2XXS_MV=mk_oh) load: 29.04 47.20 50.36
+[22:57:20] new-mk-d0 FAILED
+12  libllama-server-impl.dylib          0x00000001027148a8 _ZL10server_runR13common_paramsiPPcR11server_roleRK15server_run_opts + 13148
+13  libllama-server-impl.dylib          0x0000000102711498 _Z12llama_serveriPPc + 864
+14  dyld                                0x0000000184948d7c start + 6652
+--- end server log ---
+server exited -6; see /Users/jdumay/skippy-fleet-hillclimb/r34-local/gate-m6c11/out/server-new-mk-d0.log
+[22:57:20] bench new-mkc-d7 (bin-new depth 7 env GGML_METAL_C6_DISPATCH=1 GGML_METAL_MUL_MV_SMALL_K=128 GGML_METAL_MUL_MV_NSG=1 GGML_METAL_IQ2XXS_MV=mkc_oh) load: 28.07 46.70 50.17
+[22:57:24] new-mkc-d7 FAILED
+13  libllama-server-impl.dylib          0x0000000104fe5498 _Z12llama_serveriPPc + 864
+14  dyld                                0x0000000184948d7c start + 6652
+0.03.223.077 E ggml_metal_library_compile_pipeline: kernel not found in any metal library: base = 'kernel_mul_mv_id_iq2_xxs_f32_v2mkc_oh', name = 'kernel_mul_mv_id_iq2_xxs_f32_v2mkc_oh_nsg=2_split=0'
+--- end server log ---
+server exited -6; see /Users/jdumay/skippy-fleet-hillclimb/r34-local/gate-m6c11/out/server-new-mkc-d7.log
+[22:57:24] bench new-mkc-d0 (bin-new depth 0 env GGML_METAL_C6_DISPATCH=1 GGML_METAL_MUL_MV_SMALL_K=128 GGML_METAL_MUL_MV_NSG=1 GGML_METAL_IQ2XXS_MV=mkc_oh) load: 28.07 46.70 50.17
+[22:57:28] new-mkc-d0 FAILED
+12  libllama-server-impl.dylib          0x0000000100b688a8 _ZL10server_runR13common_paramsiPPcR11server_roleRK15server_run_opts + 13148
+13  libllama-server-impl.dylib          0x0000000100b65498 _Z12llama_serveriPPc + 864
+14  dyld                                0x0000000184948d7c start + 6652
+--- end server log ---
+server exited -6; see /Users/jdumay/skippy-fleet-hillclimb/r34-local/gate-m6c11/out/server-new-mkc-d0.log
+[22:57:28] bench new-f4t-d7 (bin-new depth 7 env GGML_METAL_C6_DISPATCH=1 GGML_METAL_MUL_MV_SMALL_K=128 GGML_METAL_MUL_MV_NSG=1 GGML_METAL_IQ2XXS_MV=f4t_oh) load: 27.59 46.29 50.00
+[22:57:31] new-f4t-d7 FAILED
+12  libllama-server-impl.dylib          0x00000001008508a8 _ZL10server_runR13common_paramsiPPcR11server_roleRK15server_run_opts + 13148
+13  libllama-server-impl.dylib          0x000000010084d498 _Z12llama_serveriPPc + 864
+14  dyld                                0x0000000184948d7c start + 6652
+--- end server log ---
+server exited -6; see /Users/jdumay/skippy-fleet-hillclimb/r34-local/gate-m6c11/out/server-new-f4t-d7.log
+[22:57:31] bench new-f4t-d0 (bin-new depth 0 env GGML_METAL_C6_DISPATCH=1 GGML_METAL_MUL_MV_SMALL_K=128 GGML_METAL_MUL_MV_NSG=1 GGML_METAL_IQ2XXS_MV=f4t_oh) load: 28.34 46.14 49.92
+[22:57:34] new-f4t-d0 FAILED
+12  libllama-server-impl.dylib          0x00000001013b88a8 _ZL10server_runR13common_paramsiPPcR11server_roleRK15server_run_opts + 13148
+13  libllama-server-impl.dylib          0x00000001013b5498 _Z12llama_serveriPPc + 864
+14  dyld                                0x0000000184948d7c start + 6652
+--- end server log ---
+server exited -6; see /Users/jdumay/skippy-fleet-hillclimb/r34-local/gate-m6c11/out/server-new-f4t-d0.log
+[22:57:34] bench new-f4c-d7 (bin-new depth 7 env GGML_METAL_C6_DISPATCH=1 GGML_METAL_MUL_MV_SMALL_K=128 GGML_METAL_MUL_MV_NSG=1 GGML_METAL_IQ2XXS_MV=f4c_oh) load: 28.95 45.97 49.84
+[22:57:58] bench new-f4c-d0 (bin-new depth 0 env GGML_METAL_C6_DISPATCH=1 GGML_METAL_MUL_MV_SMALL_K=128 GGML_METAL_MUL_MV_NSG=1 GGML_METAL_IQ2XXS_MV=f4c_oh) load: 34.52 46.12 49.81
+[22:58:25] bench new-g64-d7 (bin-new depth 7 env GGML_METAL_C6_DISPATCH=1 GGML_METAL_MUL_MV_SMALL_K=128 GGML_METAL_MUL_MV_NSG=1 GGML_METAL_IQ2XXS_MV=g64_oh) load: 34.23 44.82 49.20
+[22:58:30] new-g64-d7 FAILED
+12  libllama-server-impl.dylib          0x0000000100a548a8 _ZL10server_runR13common_paramsiPPcR11server_roleRK15server_run_opts + 13148
+13  libllama-server-impl.dylib          0x0000000100a51498 _Z12llama_serveriPPc + 864
+14  dyld                                0x0000000184948d7c start + 6652
+--- end server log ---
+server exited -6; see /Users/jdumay/skippy-fleet-hillclimb/r34-local/gate-m6c11/out/server-new-g64-d7.log
+[22:58:30] bench new-g64-d0 (bin-new depth 0 env GGML_METAL_C6_DISPATCH=1 GGML_METAL_MUL_MV_SMALL_K=128 GGML_METAL_MUL_MV_NSG=1 GGML_METAL_IQ2XXS_MV=g64_oh) load: 31.73 44.12 48.93
+[22:58:36] new-g64-d0 FAILED
+13  libllama-server-impl.dylib          0x0000000102b71498 _Z12llama_serveriPPc + 864
+14  dyld                                0x0000000184948d7c start + 6652
+0.04.570.781 E ggml_metal_library_compile_pipeline: kernel not found in any metal library: base = 'kernel_mul_mv_id_iq2_xxs_f32_v2g64_oh', name = 'kernel_mul_mv_id_iq2_xxs_f32_v2g64_oh_nsg=2_split=0'
+--- end server log ---
+server exited -6; see /Users/jdumay/skippy-fleet-hillclimb/r34-local/gate-m6c11/out/server-new-g64-d0.log
+[22:58:36] bench old-d0 (bin-old depth 0) load: 32.63 44.10 48.89
+[22:59:16] end of the timed phase: load: 78.99 52.80 51.76; thermal record: No thermal warning level has been recorded;No performance warning level has been recorded;No CPU power status has been recorded;
+[22:59:16] dumping raw results into the job log
+RAWRESULT result-new-cg-d0 INKLING2_RESULT {"tag": "new-cg-d0", "depth": "0", "reps": 1, "median_tps": 13.140588022541742, "min_tps": 13.140588022541742, "max_tps": 13.140588022541742, "median_ttft": 15.112593167, "draft_n": null, "draft_n_accepted": null, "ids_sha": ["280359ac9279c7e0"], "tokens": [82136, 13, 198, 33739, 220, 84296, 25, 149917, 177903, 152275, 188987, 151537, 150443, 1011, 11, 149878, 159410, 220, 37989, 11, 149880, 155715, 161931, 13, 149917, 151861, 150406, 149887, 149928, 159040, 149884, 149977, 84296, 13, 198, 33739, 220, 86219, 25, 149917, 177903, 152275, 188987, 151537, 150443, 1011, 11, 149878, 159410, 220, 37989, 11, 149880, 155715, 161931, 13, 149917, 151861, 150406, 149887, 149928, 159040, 149884, 149977], "evidence": []}
+RAWRESULT result-new-cg-d7 INKLING2_RESULT {"tag": "new-cg-d7", "depth": "7", "reps": 1, "median_tps": 28.44812754876032, "min_tps": 28.44812754876032, "max_tps": 28.44812754876032, "median_ttft": 14.361185166999999, "draft_n": 59, "draft_n_accepted": 54, "ids_sha": ["280359ac9279c7e0"], "tokens": [82136, 13, 198, 33739, 220, 84296, 25, 149917, 177903, 152275, 188987, 151537, 150443, 1011, 11, 149878, 159410, 220, 37989, 11, 149880, 155715, 161931, 13, 149917, 151861, 150406, 149887, 149928, 159040, 149884, 149977, 84296, 13, 198, 33739, 220, 86219, 25, 149917, 177903, 152275, 188987, 151537, 150443, 1011, 11, 149878, 159410, 220, 37989, 11, 149880, 155715, 161931, 13, 149917, 151861, 150406, 149887, 149928, 159040, 149884, 149977], "evidence": ["0.02.712.670 I common_speculative_impl_draft_dflash: adding speculative implementation 'draft-dspark'", "0.02.712.671 I common_speculative_impl_draft_dflash: - n_max=7, n_min=0, p_min=0.00", "0.02.714.170 I init: DFlash target features via device buffer"]}
+FAILRESULT result-new-f16c-d0
+--- new-f16c-d0 server log tail (31 lines) ---
+0.00.213.685 I srv  llama_server: initializing ...
+0.00.213.702 I cmn  common_param: common_params_print_info: verbosity = 3 (adjust with the `-lv N` CLI arg)
+0.00.213.852 I srv  init_listene: The UI is disabled
+0.00.213.857 I srv  init_listene: Use --ui/--no-ui (or deprecated --webui/--no-webui) to enable/disable
+0.00.213.924 W srv  server_setup: security: no API key is set and CORS allows all origins (see https://github.com/ggml-org/llama.cpp/pull/25655)
+0.00.215.985 I srv    load_model: loading model '/Users/jdumay/skippy-fleet-hillclimb/r34-local/gate-m6c11/out/models/Inkling-2-Mini-AD-IQ2_M.gguf'
+0.00.678.852 W load: special_eos_id is not in special_eog_ids - the tokenizer config may be incorrect
+0.02.012.120 I cmn          init: llama threadpool init, n_threads = 6
+IQ2XXS_MV_TUNING variant=f16c_oh smem=2176 selected=1
+MUL_MV_ID_TUNING base=kernel_mul_mv_id_iq2_xxs_f32_v2f16c_oh nsg=2 nr0=4 smem=2176
+/Users/jdumay/skippy-fleet-hillclimb/sync-main/.deps/llama.cpp/ggml/src/ggml-metal/ggml-metal-device.m:1067: ggml_metal_encoder_set_pipeline: nil Metal pipeline (missing kernel; see compile_pipeline log above)
+
+WARNING: Using native backtrace. Set GGML_BACKTRACE_LLDB for more info.
+WARNING: GGML_BACKTRACE_LLDB may cause native MacOS Terminal.app to crash.
+See: https://github.com/ggml-org/llama.cpp/pull/17869
+0   libggml-base.1.dylib                0x00000001007c93d0 ggml_print_backtrace + 276
+1   libggml-base.1.dylib                0x0000000100841524 ggml_abort + 156
+2   libggml-metal.1.dylib               0x00000001028832c4 ggml_metal_encoder_set_bytes + 0
+3   libggml-metal.1.dylib               0x00000001028adab8 ggml_metal_op_mul_mat_id + 1828
+4   libggml-metal.1.dylib               0x00000001028a4010 ggml_metal_op_encode + 2312
+5   libggml-metal.1.dylib               0x0000000102897370 ggml_metal_graph_compute + 2628
+6   libggml-base.1.dylib                0x00000001007e9b54 ggml_backend_sched_graph_compute_async + 1852
+0.02.033.418 E ggml_metal_library_compile_pipeline: kernel not found in any metal library: base = 'kernel_mul_mv_id_iq2_xxs_f32_v2f16c_oh', name = 'kernel_mul_mv_id_iq2_xxs_f32_v2f16c_oh_nsg=2_split=0'
+7   libllama.1.dylib                    0x00000001022a69b8 _ZN13llama_context13graph_computeEP11ggml_cgraphb + 232
+8   libllama.1.dylib                    0x00000001022a613c _ZN13llama_context14process_ubatchERK12llama_ubatch14llm_graph_typeP22llama_memory_context_iR11ggml_statusRK25skippy_graph_build_inputs + 896
+9   libllama.1.dylib                    0x00000001022a81e0 _ZN13llama_context6decodeERK15llama_batch_extRK25skippy_graph_build_inputs + 3028
+10  libllama-common.1.dylib             0x00000001016a69a8 _Z23common_init_from_paramsR13common_paramsb + 2040
+11  libllama-server-impl.dylib          0x0000000100ccd7f4 _ZN19server_context_impl10load_modelER13common_params + 2060
+12  libllama-server-impl.dylib          0x0000000100bec8a8 _ZL10server_runR13common_paramsiPPcR11server_roleRK15server_run_opts + 13148
+13  libllama-server-impl.dylib          0x0000000100be9498 _Z12llama_serveriPPc + 864
+14  dyld                                0x0000000184948d7c start + 6652
+--- end server log ---
+FAILTRACE result-new-f16c-d0
+12  libllama-server-impl.dylib          0x0000000100bec8a8 _ZL10server_runR13common_paramsiPPcR11server_roleRK15server_run_opts + 13148
+13  libllama-server-impl.dylib          0x0000000100be9498 _Z12llama_serveriPPc + 864
+14  dyld                                0x0000000184948d7c start + 6652
+--- end server log ---
+server exited -6; see /Users/jdumay/skippy-fleet-hillclimb/r34-local/gate-m6c11/out/server-new-f16c-d0.log
+FAILRESULT result-new-f16c-d7
+--- new-f16c-d7 server log tail (30 lines) ---
+0.00.243.797 I srv  llama_server: initializing ...
+0.00.243.820 I cmn  common_param: common_params_print_info: verbosity = 3 (adjust with the `-lv N` CLI arg)
+0.00.244.007 I srv  init_listene: The UI is disabled
+0.00.244.007 I srv  init_listene: Use --ui/--no-ui (or deprecated --webui/--no-webui) to enable/disable
+0.00.244.091 W srv  server_setup: security: no API key is set and CORS allows all origins (see https://github.com/ggml-org/llama.cpp/pull/25655)
+0.00.245.889 I srv    load_model: loading model '/Users/jdumay/skippy-fleet-hillclimb/r34-local/gate-m6c11/out/models/Inkling-2-Mini-AD-IQ2_M.gguf'
+0.00.861.373 W load: special_eos_id is not in special_eog_ids - the tokenizer config may be incorrect
+0.02.484.987 I cmn          init: llama threadpool init, n_threads = 6
+IQ2XXS_MV_TUNING variant=f16c_oh smem=2176 selected=1
+MUL_MV_ID_TUNING base=kernel_mul_mv_id_iq2_xxs_f32_v2f16c_oh nsg=2 nr0=4 smem=2176
+/Users/jdumay/skippy-fleet-hillclimb/sync-main/.deps/llama.cpp/ggml/src/ggml-metal/ggml-metal-device.m:1067: ggml_metal_encoder_set_pipeline: nil Metal pipeline (missing kernel; see compile_pipeline log above)
+
+WARNING: Using native backtrace. Set GGML_BACKTRACE_LLDB for more info.
+WARNING: GGML_BACKTRACE_LLDB may cause native MacOS Terminal.app to crash.
+See: https://github.com/ggml-org/llama.cpp/pull/17869
+0   libggml-base.1.dylib                0x0000000104d2d3d0 ggml_print_backtrace + 276
+1   libggml-base.1.dylib                0x0000000104da5524 ggml_abort + 156
+2   libggml-metal.1.dylib               0x0000000106def2c4 ggml_metal_encoder_set_bytes + 0
+3   libggml-metal.1.dylib               0x0000000106e19ab8 ggml_metal_op_mul_mat_id + 1828
+4   libggml-metal.1.dylib               0x0000000106e10010 ggml_metal_op_encode + 2312
+5   libggml-metal.1.dylib               0x0000000106e03370 ggml_metal_graph_compute + 2628
+6   libggml-base.1.dylib                0x0000000104d4db54 ggml_backend_sched_graph_compute_async + 1852
+7   libllama.1.dylib                    0x00000001068129b8 _ZN13llama_context13graph_computeEP11ggml_cgraphb + 232
+8   libllama.1.dylib                    0x000000010681213c _ZN13llama_context14process_ubatchERK12llama_ubatch14llm_graph_typeP22llama_memory_context_iR11ggml_statusRK25skippy_graph_build_inputs + 896
+9   libllama.1.dylib                    0x00000001068141e0 _ZN13llama_context6decodeERK15llama_batch_extRK25skippy_graph_build_inputs + 3028
+10  libllama-common.1.dylib             0x0000000105c129a8 _Z23common_init_from_paramsR13common_paramsb + 2040
+11  libllama-server-impl.dylib          0x00000001052397f4 _ZN19server_context_impl10load_modelER13common_params + 2060
+12  libllama-server-impl.dylib          0x00000001051588a8 _ZL10server_runR13common_paramsiPPcR11server_roleRK15server_run_opts + 13148
+13  libllama-server-impl.dylib          0x0000000105155498 _Z12llama_serveriPPc + 864
+14  dyld                                0x0000000184948d7c start + 6652
+--- end server log ---
+FAILTRACE result-new-f16c-d7
+12  libllama-server-impl.dylib          0x00000001051588a8 _ZL10server_runR13common_paramsiPPcR11server_roleRK15server_run_opts + 13148
+13  libllama-server-impl.dylib          0x0000000105155498 _Z12llama_serveriPPc + 864
+14  dyld                                0x0000000184948d7c start + 6652
+--- end server log ---
+server exited -6; see /Users/jdumay/skippy-fleet-hillclimb/r34-local/gate-m6c11/out/server-new-f16c-d7.log
+FAILRESULT result-new-f16t-d0
+--- new-f16t-d0 server log tail (31 lines) ---
+0.00.178.251 I srv  llama_server: initializing ...
+0.00.178.267 I cmn  common_param: common_params_print_info: verbosity = 3 (adjust with the `-lv N` CLI arg)
+0.00.178.422 I srv  init_listene: The UI is disabled
+0.00.178.423 I srv  init_listene: Use --ui/--no-ui (or deprecated --webui/--no-webui) to enable/disable
+0.00.178.734 W srv  server_setup: security: no API key is set and CORS allows all origins (see https://github.com/ggml-org/llama.cpp/pull/25655)
+0.00.180.521 I srv    load_model: loading model '/Users/jdumay/skippy-fleet-hillclimb/r34-local/gate-m6c11/out/models/Inkling-2-Mini-AD-IQ2_M.gguf'
+0.01.085.090 W load: special_eos_id is not in special_eog_ids - the tokenizer config may be incorrect
+0.02.955.105 I cmn          init: llama threadpool init, n_threads = 6
+IQ2XXS_MV_TUNING variant=f16t_oh smem=16768 selected=1
+MUL_MV_ID_TUNING base=kernel_mul_mv_id_iq2_xxs_f32_v2f16t_oh nsg=2 nr0=4 smem=16768
+/Users/jdumay/skippy-fleet-hillclimb/sync-main/.deps/llama.cpp/ggml/src/ggml-metal/ggml-metal-device.m:1067: ggml_metal_encoder_set_pipeline: nil Metal pipeline (missing kernel; see compile_pipeline log above)
+
+WARNING: Using native backtrace. Set GGML_BACKTRACE_LLDB for more info.
+WARNING: GGML_BACKTRACE_LLDB may cause native MacOS Terminal.app to crash.
+See: https://github.com/ggml-org/llama.cpp/pull/17869
+0.02.993.296 E ggml_metal_library_compile_pipeline: kernel not found in any metal library: base = 'kernel_mul_mv_id_iq2_xxs_f32_v2f16t_oh', name = 'kernel_mul_mv_id_iq2_xxs_f32_v2f16t_oh_nsg=2_split=0'
+0   libggml-base.1.dylib                0x000000010039d3d0 ggml_print_backtrace + 276
+1   libggml-base.1.dylib                0x0000000100415524 ggml_abort + 156
+2   libggml-metal.1.dylib               0x00000001025772c4 ggml_metal_encoder_set_bytes + 0
+3   libggml-metal.1.dylib               0x00000001025a1ab8 ggml_metal_op_mul_mat_id + 1828
+4   libggml-metal.1.dylib               0x0000000102598010 ggml_metal_op_encode + 2312
+5   libggml-metal.1.dylib               0x000000010258b370 ggml_metal_graph_compute + 2628
+6   libggml-base.1.dylib                0x00000001003bdb54 ggml_backend_sched_graph_compute_async + 1852
+7   libllama.1.dylib                    0x0000000101f9a9b8 _ZN13llama_context13graph_computeEP11ggml_cgraphb + 232
+8   libllama.1.dylib                    0x0000000101f9a13c _ZN13llama_context14process_ubatchERK12llama_ubatch14llm_graph_typeP22llama_memory_context_iR11ggml_statusRK25skippy_graph_build_inputs + 896
+9   libllama.1.dylib                    0x0000000101f9c1e0 _ZN13llama_context6decodeERK15llama_batch_extRK25skippy_graph_build_inputs + 3028
+10  libllama-common.1.dylib             0x000000010139a9a8 _Z23common_init_from_paramsR13common_paramsb + 2040
+11  libllama-server-impl.dylib          0x00000001009c17f4 _ZN19server_context_impl10load_modelER13common_params + 2060
+12  libllama-server-impl.dylib          0x00000001008e08a8 _ZL10server_runR13common_paramsiPPcR11server_roleRK15server_run_opts + 13148
+13  libllama-server-impl.dylib          0x00000001008dd498 _Z12llama_serveriPPc + 864
+14  dyld                                0x0000000184948d7c start + 6652
+--- end server log ---
+FAILTRACE result-new-f16t-d0
+12  libllama-server-impl.dylib          0x00000001008e08a8 _ZL10server_runR13common_paramsiPPcR11server_roleRK15server_run_opts + 13148
+13  libllama-server-impl.dylib          0x00000001008dd498 _Z12llama_serveriPPc + 864
+14  dyld                                0x0000000184948d7c start + 6652
+--- end server log ---
+server exited -6; see /Users/jdumay/skippy-fleet-hillclimb/r34-local/gate-m6c11/out/server-new-f16t-d0.log
+FAILRESULT result-new-f16t-d7
+--- new-f16t-d7 server log tail (31 lines) ---
+0.00.213.817 I srv  llama_server: initializing ...
+0.00.213.834 I cmn  common_param: common_params_print_info: verbosity = 3 (adjust with the `-lv N` CLI arg)
+0.00.214.000 I srv  init_listene: The UI is disabled
+0.00.214.000 I srv  init_listene: Use --ui/--no-ui (or deprecated --webui/--no-webui) to enable/disable
+0.00.214.104 W srv  server_setup: security: no API key is set and CORS allows all origins (see https://github.com/ggml-org/llama.cpp/pull/25655)
+0.00.215.830 I srv    load_model: loading model '/Users/jdumay/skippy-fleet-hillclimb/r34-local/gate-m6c11/out/models/Inkling-2-Mini-AD-IQ2_M.gguf'
+0.01.465.240 W load: special_eos_id is not in special_eog_ids - the tokenizer config may be incorrect
+0.03.149.578 I cmn          init: llama threadpool init, n_threads = 6
+IQ2XXS_MV_TUNING variant=f16t_oh smem=16768 selected=1
+MUL_MV_ID_TUNING base=kernel_mul_mv_id_iq2_xxs_f32_v2f16t_oh nsg=2 nr0=4 smem=16768
+/Users/jdumay/skippy-fleet-hillclimb/sync-main/.deps/llama.cpp/ggml/src/ggml-metal/ggml-metal-device.m:1067: ggml_metal_encoder_set_pipeline: nil Metal pipeline (missing kernel; see compile_pipeline log above)
+
+WARNING: Using native backtrace. Set GGML_BACKTRACE_LLDB for more info.
+WARNING: GGML_BACKTRACE_LLDB may cause native MacOS Terminal.app to crash.
+See: https://github.com/ggml-org/llama.cpp/pull/17869
+0.03.212.196 E ggml_metal_library_compile_pipeline: kernel not found in any metal library: base = 'kernel_mul_mv_id_iq2_xxs_f32_v2f16t_oh', name = 'kernel_mul_mv_id_iq2_xxs_f32_v2f16t_oh_nsg=2_split=0'
+0   libggml-base.1.dylib                0x00000001024a53d0 ggml_print_backtrace + 276
+1   libggml-base.1.dylib                0x000000010251d524 ggml_abort + 156
+2   libggml-metal.1.dylib               0x00000001046872c4 ggml_metal_encoder_set_bytes + 0
+3   libggml-metal.1.dylib               0x00000001046b1ab8 ggml_metal_op_mul_mat_id + 1828
+4   libggml-metal.1.dylib               0x00000001046a8010 ggml_metal_op_encode + 2312
+5   libggml-metal.1.dylib               0x000000010469b370 ggml_metal_graph_compute + 2628
+6   libggml-base.1.dylib                0x00000001024c5b54 ggml_backend_sched_graph_compute_async + 1852
+7   libllama.1.dylib                    0x00000001040aa9b8 _ZN13llama_context13graph_computeEP11ggml_cgraphb + 232
+8   libllama.1.dylib                    0x00000001040aa13c _ZN13llama_context14process_ubatchERK12llama_ubatch14llm_graph_typeP22llama_memory_context_iR11ggml_statusRK25skippy_graph_build_inputs + 896
+9   libllama.1.dylib                    0x00000001040ac1e0 _ZN13llama_context6decodeERK15llama_batch_extRK25skippy_graph_build_inputs + 3028
+10  libllama-common.1.dylib             0x00000001034aa9a8 _Z23common_init_from_paramsR13common_paramsb + 2040
+11  libllama-server-impl.dylib          0x0000000102ad17f4 _ZN19server_context_impl10load_modelER13common_params + 2060
+12  libllama-server-impl.dylib          0x00000001029f08a8 _ZL10server_runR13common_paramsiPPcR11server_roleRK15server_run_opts + 13148
+13  libllama-server-impl.dylib          0x00000001029ed498 _Z12llama_serveriPPc + 864
+14  dyld                                0x0000000184948d7c start + 6652
+--- end server log ---
+FAILTRACE result-new-f16t-d7
+12  libllama-server-impl.dylib          0x00000001029f08a8 _ZL10server_runR13common_paramsiPPcR11server_roleRK15server_run_opts + 13148
+13  libllama-server-impl.dylib          0x00000001029ed498 _Z12llama_serveriPPc + 864
+14  dyld                                0x0000000184948d7c start + 6652
+--- end server log ---
+server exited -6; see /Users/jdumay/skippy-fleet-hillclimb/r34-local/gate-m6c11/out/server-new-f16t-d7.log
+RAWRESULT result-new-f4c-d0 INKLING2_RESULT {"tag": "new-f4c-d0", "depth": "0", "reps": 1, "median_tps": 9.918794982916056, "min_tps": 9.918794982916056, "max_tps": 9.918794982916056, "median_ttft": 16.860196666, "draft_n": null, "draft_n_accepted": null, "ids_sha": ["280359ac9279c7e0"], "tokens": [82136, 13, 198, 33739, 220, 84296, 25, 149917, 177903, 152275, 188987, 151537, 150443, 1011, 11, 149878, 159410, 220, 37989, 11, 149880, 155715, 161931, 13, 149917, 151861, 150406, 149887, 149928, 159040, 149884, 149977, 84296, 13, 198, 33739, 220, 86219, 25, 149917, 177903, 152275, 188987, 151537, 150443, 1011, 11, 149878, 159410, 220, 37989, 11, 149880, 155715, 161931, 13, 149917, 151861, 150406, 149887, 149928, 159040, 149884, 149977], "evidence": []}
+RAWRESULT result-new-f4c-d7 INKLING2_RESULT {"tag": "new-f4c-d7", "depth": "7", "reps": 1, "median_tps": 21.448137382469312, "min_tps": 21.448137382469312, "max_tps": 21.448137382469312, "median_ttft": 15.004405040999998, "draft_n": 59, "draft_n_accepted": 54, "ids_sha": ["280359ac9279c7e0"], "tokens": [82136, 13, 198, 33739, 220, 84296, 25, 149917, 177903, 152275, 188987, 151537, 150443, 1011, 11, 149878, 159410, 220, 37989, 11, 149880, 155715, 161931, 13, 149917, 151861, 150406, 149887, 149928, 159040, 149884, 149977, 84296, 13, 198, 33739, 220, 86219, 25, 149917, 177903, 152275, 188987, 151537, 150443, 1011, 11, 149878, 159410, 220, 37989, 11, 149880, 155715, 161931, 13, 149917, 151861, 150406, 149887, 149928, 159040, 149884, 149977], "evidence": ["0.03.704.724 I common_speculative_impl_draft_dflash: adding speculative implementation 'draft-dspark'", "0.03.704.725 I common_speculative_impl_draft_dflash: - n_max=7, n_min=0, p_min=0.00", "0.03.707.835 I init: DFlash target features via device buffer"]}
+FAILRESULT result-new-f4t-d0
+--- new-f4t-d0 server log tail (30 lines) ---
+0.00.169.822 I srv  llama_server: initializing ...
+0.00.169.839 I cmn  common_param: common_params_print_info: verbosity = 3 (adjust with the `-lv N` CLI arg)
+0.00.169.988 I srv  init_listene: The UI is disabled
+0.00.169.994 I srv  init_listene: Use --ui/--no-ui (or deprecated --webui/--no-webui) to enable/disable
+0.00.170.070 W srv  server_setup: security: no API key is set and CORS allows all origins (see https://github.com/ggml-org/llama.cpp/pull/25655)
+0.00.171.796 I srv    load_model: loading model '/Users/jdumay/skippy-fleet-hillclimb/r34-local/gate-m6c11/out/models/Inkling-2-Mini-AD-IQ2_M.gguf'
+0.00.542.065 W load: special_eos_id is not in special_eog_ids - the tokenizer config may be incorrect
+0.02.073.947 I cmn          init: llama threadpool init, n_threads = 6
+IQ2XXS_MV_TUNING variant=f4t_oh smem=8576 selected=1
+MUL_MV_ID_TUNING base=kernel_mul_mv_id_iq2_xxs_f32_v2f4t_oh nsg=2 nr0=4 smem=8576
+/Users/jdumay/skippy-fleet-hillclimb/sync-main/.deps/llama.cpp/ggml/src/ggml-metal/ggml-metal-device.m:1067: ggml_metal_encoder_set_pipeline: nil Metal pipeline (missing kernel; see compile_pipeline log above)
+
+WARNING: Using native backtrace. Set GGML_BACKTRACE_LLDB for more info.
+WARNING: GGML_BACKTRACE_LLDB may cause native MacOS Terminal.app to crash.
+See: https://github.com/ggml-org/llama.cpp/pull/17869
+0   libggml-base.1.dylib                0x000000010112d3d0 ggml_print_backtrace + 276
+1   libggml-base.1.dylib                0x00000001011a5524 ggml_abort + 156
+2   libggml-metal.1.dylib               0x000000010304f2c4 ggml_metal_encoder_set_bytes + 0
+3   libggml-metal.1.dylib               0x0000000103079ab8 ggml_metal_op_mul_mat_id + 1828
+4   libggml-metal.1.dylib               0x0000000103070010 ggml_metal_op_encode + 2312
+5   libggml-metal.1.dylib               0x0000000103063370 ggml_metal_graph_compute + 2628
+6   libggml-base.1.dylib                0x000000010114db54 ggml_backend_sched_graph_compute_async + 1852
+7   libllama.1.dylib                    0x0000000102a729b8 _ZN13llama_context13graph_computeEP11ggml_cgraphb + 232
+8   libllama.1.dylib                    0x0000000102a7213c _ZN13llama_context14process_ubatchERK12llama_ubatch14llm_graph_typeP22llama_memory_context_iR11ggml_statusRK25skippy_graph_build_inputs + 896
+9   libllama.1.dylib                    0x0000000102a741e0 _ZN13llama_context6decodeERK15llama_batch_extRK25skippy_graph_build_inputs + 3028
+10  libllama-common.1.dylib             0x0000000101e729a8 _Z23common_init_from_paramsR13common_paramsb + 2040
+11  libllama-server-impl.dylib          0x00000001014997f4 _ZN19server_context_impl10load_modelER13common_params + 2060
+12  libllama-server-impl.dylib          0x00000001013b88a8 _ZL10server_runR13common_paramsiPPcR11server_roleRK15server_run_opts + 13148
+13  libllama-server-impl.dylib          0x00000001013b5498 _Z12llama_serveriPPc + 864
+14  dyld                                0x0000000184948d7c start + 6652
+--- end server log ---
+FAILTRACE result-new-f4t-d0
+12  libllama-server-impl.dylib          0x00000001013b88a8 _ZL10server_runR13common_paramsiPPcR11server_roleRK15server_run_opts + 13148
+13  libllama-server-impl.dylib          0x00000001013b5498 _Z12llama_serveriPPc + 864
+14  dyld                                0x0000000184948d7c start + 6652
+--- end server log ---
+server exited -6; see /Users/jdumay/skippy-fleet-hillclimb/r34-local/gate-m6c11/out/server-new-f4t-d0.log
+FAILRESULT result-new-f4t-d7
+--- new-f4t-d7 server log tail (30 lines) ---
+0.00.251.681 I srv  llama_server: initializing ...
+0.00.251.701 I cmn  common_param: common_params_print_info: verbosity = 3 (adjust with the `-lv N` CLI arg)
+0.00.251.858 I srv  init_listene: The UI is disabled
+0.00.251.858 I srv  init_listene: Use --ui/--no-ui (or deprecated --webui/--no-webui) to enable/disable
+0.00.251.940 W srv  server_setup: security: no API key is set and CORS allows all origins (see https://github.com/ggml-org/llama.cpp/pull/25655)
+0.00.255.200 I srv    load_model: loading model '/Users/jdumay/skippy-fleet-hillclimb/r34-local/gate-m6c11/out/models/Inkling-2-Mini-AD-IQ2_M.gguf'
+0.00.803.154 W load: special_eos_id is not in special_eog_ids - the tokenizer config may be incorrect
+0.02.282.507 I cmn          init: llama threadpool init, n_threads = 6
+IQ2XXS_MV_TUNING variant=f4t_oh smem=8576 selected=1
+MUL_MV_ID_TUNING base=kernel_mul_mv_id_iq2_xxs_f32_v2f4t_oh nsg=2 nr0=4 smem=8576
+/Users/jdumay/skippy-fleet-hillclimb/sync-main/.deps/llama.cpp/ggml/src/ggml-metal/ggml-metal-device.m:1067: ggml_metal_encoder_set_pipeline: nil Metal pipeline (missing kernel; see compile_pipeline log above)
+
+WARNING: Using native backtrace. Set GGML_BACKTRACE_LLDB for more info.
+WARNING: GGML_BACKTRACE_LLDB may cause native MacOS Terminal.app to crash.
+See: https://github.com/ggml-org/llama.cpp/pull/17869
+0   libggml-base.1.dylib                0x00000001002fd3d0 ggml_print_backtrace + 276
+1   libggml-base.1.dylib                0x0000000100375524 ggml_abort + 156
+2   libggml-metal.1.dylib               0x00000001024e72c4 ggml_metal_encoder_set_bytes + 0
+3   libggml-metal.1.dylib               0x0000000102511ab8 ggml_metal_op_mul_mat_id + 1828
+4   libggml-metal.1.dylib               0x0000000102508010 ggml_metal_op_encode + 2312
+5   libggml-metal.1.dylib               0x00000001024fb370 ggml_metal_graph_compute + 2628
+6   libggml-base.1.dylib                0x000000010031db54 ggml_backend_sched_graph_compute_async + 1852
+7   libllama.1.dylib                    0x0000000101f0a9b8 _ZN13llama_context13graph_computeEP11ggml_cgraphb + 232
+8   libllama.1.dylib                    0x0000000101f0a13c _ZN13llama_context14process_ubatchERK12llama_ubatch14llm_graph_typeP22llama_memory_context_iR11ggml_statusRK25skippy_graph_build_inputs + 896
+9   libllama.1.dylib                    0x0000000101f0c1e0 _ZN13llama_context6decodeERK15llama_batch_extRK25skippy_graph_build_inputs + 3028
+10  libllama-common.1.dylib             0x000000010130a9a8 _Z23common_init_from_paramsR13common_paramsb + 2040
+11  libllama-server-impl.dylib          0x00000001009317f4 _ZN19server_context_impl10load_modelER13common_params + 2060
+12  libllama-server-impl.dylib          0x00000001008508a8 _ZL10server_runR13common_paramsiPPcR11server_roleRK15server_run_opts + 13148
+13  libllama-server-impl.dylib          0x000000010084d498 _Z12llama_serveriPPc + 864
+14  dyld                                0x0000000184948d7c start + 6652
+--- end server log ---
+FAILTRACE result-new-f4t-d7
+12  libllama-server-impl.dylib          0x00000001008508a8 _ZL10server_runR13common_paramsiPPcR11server_roleRK15server_run_opts + 13148
+13  libllama-server-impl.dylib          0x000000010084d498 _Z12llama_serveriPPc + 864
+14  dyld                                0x0000000184948d7c start + 6652
+--- end server log ---
+server exited -6; see /Users/jdumay/skippy-fleet-hillclimb/r34-local/gate-m6c11/out/server-new-f4t-d7.log
+FAILRESULT result-new-g64-d0
+--- new-g64-d0 server log tail (31 lines) ---
+0.00.419.611 I srv  llama_server: initializing ...
+0.00.419.629 I cmn  common_param: common_params_print_info: verbosity = 3 (adjust with the `-lv N` CLI arg)
+0.00.420.098 I srv  init_listene: The UI is disabled
+0.00.420.099 I srv  init_listene: Use --ui/--no-ui (or deprecated --webui/--no-webui) to enable/disable
+0.00.421.058 W srv  server_setup: security: no API key is set and CORS allows all origins (see https://github.com/ggml-org/llama.cpp/pull/25655)
+0.00.428.808 I srv    load_model: loading model '/Users/jdumay/skippy-fleet-hillclimb/r34-local/gate-m6c11/out/models/Inkling-2-Mini-AD-IQ2_M.gguf'
+0.02.083.360 W load: special_eos_id is not in special_eog_ids - the tokenizer config may be incorrect
+0.04.534.887 I cmn          init: llama threadpool init, n_threads = 6
+IQ2XXS_MV_TUNING variant=g64_oh smem=2176 selected=1
+MUL_MV_ID_TUNING base=kernel_mul_mv_id_iq2_xxs_f32_v2g64_oh nsg=2 nr0=4 smem=2176
+/Users/jdumay/skippy-fleet-hillclimb/sync-main/.deps/llama.cpp/ggml/src/ggml-metal/ggml-metal-device.m:1067: ggml_metal_encoder_set_pipeline: nil Metal pipeline (missing kernel; see compile_pipeline log above)
+
+WARNING: Using native backtrace. Set GGML_BACKTRACE_LLDB for more info.
+WARNING: GGML_BACKTRACE_LLDB may cause native MacOS Terminal.app to crash.
+See: https://github.com/ggml-org/llama.cpp/pull/17869
+0   libggml-base.1.dylib                0x00000001029913d0 ggml_print_backtrace + 276
+1   libggml-base.1.dylib                0x0000000102a09524 ggml_abort + 156
+2   libggml-metal.1.dylib               0x000000010480b2c4 ggml_metal_encoder_set_bytes + 0
+3   libggml-metal.1.dylib               0x0000000104835ab8 ggml_metal_op_mul_mat_id + 1828
+4   libggml-metal.1.dylib               0x000000010482c010 ggml_metal_op_encode + 2312
+5   libggml-metal.1.dylib               0x000000010481f370 ggml_metal_graph_compute + 2628
+6   libggml-base.1.dylib                0x00000001029b1b54 ggml_backend_sched_graph_compute_async + 1852
+7   libllama.1.dylib                    0x000000010422e9b8 _ZN13llama_context13graph_computeEP11ggml_cgraphb + 232
+8   libllama.1.dylib                    0x000000010422e13c _ZN13llama_context14process_ubatchERK12llama_ubatch14llm_graph_typeP22llama_memory_context_iR11ggml_statusRK25skippy_graph_build_inputs + 896
+9   libllama.1.dylib                    0x00000001042301e0 _ZN13llama_context6decodeERK15llama_batch_extRK25skippy_graph_build_inputs + 3028
+10  libllama-common.1.dylib             0x000000010362e9a8 _Z23common_init_from_paramsR13common_paramsb + 2040
+11  libllama-server-impl.dylib          0x0000000102c557f4 _ZN19server_context_impl10load_modelER13common_params + 2060
+12  libllama-server-impl.dylib          0x0000000102b748a8 _ZL10server_runR13common_paramsiPPcR11server_roleRK15server_run_opts + 13148
+13  libllama-server-impl.dylib          0x0000000102b71498 _Z12llama_serveriPPc + 864
+14  dyld                                0x0000000184948d7c start + 6652
+0.04.570.781 E ggml_metal_library_compile_pipeline: kernel not found in any metal library: base = 'kernel_mul_mv_id_iq2_xxs_f32_v2g64_oh', name = 'kernel_mul_mv_id_iq2_xxs_f32_v2g64_oh_nsg=2_split=0'
+--- end server log ---
+FAILTRACE result-new-g64-d0
+13  libllama-server-impl.dylib          0x0000000102b71498 _Z12llama_serveriPPc + 864
+14  dyld                                0x0000000184948d7c start + 6652
+0.04.570.781 E ggml_metal_library_compile_pipeline: kernel not found in any metal library: base = 'kernel_mul_mv_id_iq2_xxs_f32_v2g64_oh', name = 'kernel_mul_mv_id_iq2_xxs_f32_v2g64_oh_nsg=2_split=0'
+--- end server log ---
+server exited -6; see /Users/jdumay/skippy-fleet-hillclimb/r34-local/gate-m6c11/out/server-new-g64-d0.log
+FAILRESULT result-new-g64-d7
+--- new-g64-d7 server log tail (31 lines) ---
+0.00.231.675 I srv  llama_server: initializing ...
+0.00.231.688 I cmn  common_param: common_params_print_info: verbosity = 3 (adjust with the `-lv N` CLI arg)
+0.00.232.095 I srv  init_listene: The UI is disabled
+0.00.232.096 I srv  init_listene: Use --ui/--no-ui (or deprecated --webui/--no-webui) to enable/disable
+0.00.232.168 W srv  server_setup: security: no API key is set and CORS allows all origins (see https://github.com/ggml-org/llama.cpp/pull/25655)
+0.00.235.992 I srv    load_model: loading model '/Users/jdumay/skippy-fleet-hillclimb/r34-local/gate-m6c11/out/models/Inkling-2-Mini-AD-IQ2_M.gguf'
+0.01.580.126 W load: special_eos_id is not in special_eog_ids - the tokenizer config may be incorrect
+0.04.555.333 I cmn          init: llama threadpool init, n_threads = 6
+IQ2XXS_MV_TUNING variant=g64_oh smem=2176 selected=1
+MUL_MV_ID_TUNING base=kernel_mul_mv_id_iq2_xxs_f32_v2g64_oh nsg=2 nr0=4 smem=2176
+/Users/jdumay/skippy-fleet-hillclimb/sync-main/.deps/llama.cpp/ggml/src/ggml-metal/ggml-metal-device.m:1067: ggml_metal_encoder_set_pipeline: nil Metal pipeline (missing kernel; see compile_pipeline log above)
+
+WARNING: Using native backtrace. Set GGML_BACKTRACE_LLDB for more info.
+WARNING: GGML_BACKTRACE_LLDB may cause native MacOS Terminal.app to crash.
+See: https://github.com/ggml-org/llama.cpp/pull/17869
+0   libggml-base.1.dylib                0x000000010064d3d0 ggml_print_backtrace + 276
+1   libggml-base.1.dylib                0x00000001006c5524 ggml_abort + 156
+2   libggml-metal.1.dylib               0x00000001026eb2c4 ggml_metal_encoder_set_bytes + 0
+3   libggml-metal.1.dylib               0x0000000102715ab8 ggml_metal_op_mul_mat_id + 1828
+4   libggml-metal.1.dylib               0x000000010270c010 ggml_metal_op_encode + 2312
+5   libggml-metal.1.dylib               0x00000001026ff370 ggml_metal_graph_compute + 2628
+6   libggml-base.1.dylib                0x000000010066db54 ggml_backend_sched_graph_compute_async + 1852
+7   libllama.1.dylib                    0x000000010210e9b8 _ZN13llama_context13graph_computeEP11ggml_cgraphb + 232
+0.04.625.342 E ggml_metal_library_compile_pipeline: kernel not found in any metal library: base = 'kernel_mul_mv_id_iq2_xxs_f32_v2g64_oh', name = 'kernel_mul_mv_id_iq2_xxs_f32_v2g64_oh_nsg=2_split=0'
+8   libllama.1.dylib                    0x000000010210e13c _ZN13llama_context14process_ubatchERK12llama_ubatch14llm_graph_typeP22llama_memory_context_iR11ggml_statusRK25skippy_graph_build_inputs + 896
+9   libllama.1.dylib                    0x00000001021101e0 _ZN13llama_context6decodeERK15llama_batch_extRK25skippy_graph_build_inputs + 3028
+10  libllama-common.1.dylib             0x000000010150e9a8 _Z23common_init_from_paramsR13common_paramsb + 2040
+11  libllama-server-impl.dylib          0x0000000100b357f4 _ZN19server_context_impl10load_modelER13common_params + 2060
+12  libllama-server-impl.dylib          0x0000000100a548a8 _ZL10server_runR13common_paramsiPPcR11server_roleRK15server_run_opts + 13148
+13  libllama-server-impl.dylib          0x0000000100a51498 _Z12llama_serveriPPc + 864
+14  dyld                                0x0000000184948d7c start + 6652
+--- end server log ---
+FAILTRACE result-new-g64-d7
+12  libllama-server-impl.dylib          0x0000000100a548a8 _ZL10server_runR13common_paramsiPPcR11server_roleRK15server_run_opts + 13148
+13  libllama-server-impl.dylib          0x0000000100a51498 _Z12llama_serveriPPc + 864
+14  dyld                                0x0000000184948d7c start + 6652
+--- end server log ---
+server exited -6; see /Users/jdumay/skippy-fleet-hillclimb/r34-local/gate-m6c11/out/server-new-g64-d7.log
+RAWRESULT result-new-kept-d0 INKLING2_RESULT {"tag": "new-kept-d0", "depth": "0", "reps": 1, "median_tps": 10.361211571006368, "min_tps": 10.361211571006368, "max_tps": 10.361211571006368, "median_ttft": 22.4311925, "draft_n": null, "draft_n_accepted": null, "ids_sha": ["280359ac9279c7e0"], "tokens": [82136, 13, 198, 33739, 220, 84296, 25, 149917, 177903, 152275, 188987, 151537, 150443, 1011, 11, 149878, 159410, 220, 37989, 11, 149880, 155715, 161931, 13, 149917, 151861, 150406, 149887, 149928, 159040, 149884, 149977, 84296, 13, 198, 33739, 220, 86219, 25, 149917, 177903, 152275, 188987, 151537, 150443, 1011, 11, 149878, 159410, 220, 37989, 11, 149880, 155715, 161931, 13, 149917, 151861, 150406, 149887, 149928, 159040, 149884, 149977], "evidence": []}
+RAWRESULT result-new-kept-d7 INKLING2_RESULT {"tag": "new-kept-d7", "depth": "7", "reps": 1, "median_tps": 37.515475133492565, "min_tps": 37.515475133492565, "max_tps": 37.515475133492565, "median_ttft": 15.905997791999999, "draft_n": 59, "draft_n_accepted": 54, "ids_sha": ["280359ac9279c7e0"], "tokens": [82136, 13, 198, 33739, 220, 84296, 25, 149917, 177903, 152275, 188987, 151537, 150443, 1011, 11, 149878, 159410, 220, 37989, 11, 149880, 155715, 161931, 13, 149917, 151861, 150406, 149887, 149928, 159040, 149884, 149977, 84296, 13, 198, 33739, 220, 86219, 25, 149917, 177903, 152275, 188987, 151537, 150443, 1011, 11, 149878, 159410, 220, 37989, 11, 149880, 155715, 161931, 13, 149917, 151861, 150406, 149887, 149928, 159040, 149884, 149977], "evidence": ["0.03.275.217 I common_speculative_impl_draft_dflash: adding speculative implementation 'draft-dspark'", "0.03.275.219 I common_speculative_impl_draft_dflash: - n_max=7, n_min=0, p_min=0.00", "0.03.278.093 I init: DFlash target features via device buffer"]}
+FAILRESULT result-new-mk-d0
+--- new-mk-d0 server log tail (30 lines) ---
+0.00.120.968 I srv  llama_server: initializing ...
+0.00.120.979 I cmn  common_param: common_params_print_info: verbosity = 3 (adjust with the `-lv N` CLI arg)
+0.00.121.124 I srv  init_listene: The UI is disabled
+0.00.121.129 I srv  init_listene: Use --ui/--no-ui (or deprecated --webui/--no-webui) to enable/disable
+0.00.121.197 W srv  server_setup: security: no API key is set and CORS allows all origins (see https://github.com/ggml-org/llama.cpp/pull/25655)
+0.00.122.860 I srv    load_model: loading model '/Users/jdumay/skippy-fleet-hillclimb/r34-local/gate-m6c11/out/models/Inkling-2-Mini-AD-IQ2_M.gguf'
+0.00.542.167 W load: special_eos_id is not in special_eog_ids - the tokenizer config may be incorrect
+0.02.136.681 I cmn          init: llama threadpool init, n_threads = 6
+IQ2XXS_MV_TUNING variant=mk_oh smem=16768 selected=1
+MUL_MV_ID_TUNING base=kernel_mul_mv_id_iq2_xxs_f32_v2mk_oh nsg=2 nr0=4 smem=16768
+/Users/jdumay/skippy-fleet-hillclimb/sync-main/.deps/llama.cpp/ggml/src/ggml-metal/ggml-metal-device.m:1067: ggml_metal_encoder_set_pipeline: nil Metal pipeline (missing kernel; see compile_pipeline log above)
+
+WARNING: Using native backtrace. Set GGML_BACKTRACE_LLDB for more info.
+WARNING: GGML_BACKTRACE_LLDB may cause native MacOS Terminal.app to crash.
+See: https://github.com/ggml-org/llama.cpp/pull/17869
+0   libggml-base.1.dylib                0x00000001021913d0 ggml_print_backtrace + 276
+1   libggml-base.1.dylib                0x0000000102209524 ggml_abort + 156
+2   libggml-metal.1.dylib               0x00000001043ab2c4 ggml_metal_encoder_set_bytes + 0
+3   libggml-metal.1.dylib               0x00000001043d5ab8 ggml_metal_op_mul_mat_id + 1828
+4   libggml-metal.1.dylib               0x00000001043cc010 ggml_metal_op_encode + 2312
+5   libggml-metal.1.dylib               0x00000001043bf370 ggml_metal_graph_compute + 2628
+6   libggml-base.1.dylib                0x00000001021b1b54 ggml_backend_sched_graph_compute_async + 1852
+7   libllama.1.dylib                    0x0000000103dce9b8 _ZN13llama_context13graph_computeEP11ggml_cgraphb + 232
+8   libllama.1.dylib                    0x0000000103dce13c _ZN13llama_context14process_ubatchERK12llama_ubatch14llm_graph_typeP22llama_memory_context_iR11ggml_statusRK25skippy_graph_build_inputs + 896
+9   libllama.1.dylib                    0x0000000103dd01e0 _ZN13llama_context6decodeERK15llama_batch_extRK25skippy_graph_build_inputs + 3028
+10  libllama-common.1.dylib             0x00000001031ce9a8 _Z23common_init_from_paramsR13common_paramsb + 2040
+11  libllama-server-impl.dylib          0x00000001027f57f4 _ZN19server_context_impl10load_modelER13common_params + 2060
+12  libllama-server-impl.dylib          0x00000001027148a8 _ZL10server_runR13common_paramsiPPcR11server_roleRK15server_run_opts + 13148
+13  libllama-server-impl.dylib          0x0000000102711498 _Z12llama_serveriPPc + 864
+14  dyld                                0x0000000184948d7c start + 6652
+--- end server log ---
+FAILTRACE result-new-mk-d0
+12  libllama-server-impl.dylib          0x00000001027148a8 _ZL10server_runR13common_paramsiPPcR11server_roleRK15server_run_opts + 13148
+13  libllama-server-impl.dylib          0x0000000102711498 _Z12llama_serveriPPc + 864
+14  dyld                                0x0000000184948d7c start + 6652
+--- end server log ---
+server exited -6; see /Users/jdumay/skippy-fleet-hillclimb/r34-local/gate-m6c11/out/server-new-mk-d0.log
+FAILRESULT result-new-mk-d7
+--- new-mk-d7 server log tail (30 lines) ---
+0.00.135.455 I srv  llama_server: initializing ...
+0.00.135.469 I cmn  common_param: common_params_print_info: verbosity = 3 (adjust with the `-lv N` CLI arg)
+0.00.135.653 I srv  init_listene: The UI is disabled
+0.00.135.659 I srv  init_listene: Use --ui/--no-ui (or deprecated --webui/--no-webui) to enable/disable
+0.00.135.734 W srv  server_setup: security: no API key is set and CORS allows all origins (see https://github.com/ggml-org/llama.cpp/pull/25655)
+0.00.137.403 I srv    load_model: loading model '/Users/jdumay/skippy-fleet-hillclimb/r34-local/gate-m6c11/out/models/Inkling-2-Mini-AD-IQ2_M.gguf'
+0.00.440.593 W load: special_eos_id is not in special_eog_ids - the tokenizer config may be incorrect
+0.01.347.491 I cmn          init: llama threadpool init, n_threads = 6
+IQ2XXS_MV_TUNING variant=mk_oh smem=16768 selected=1
+MUL_MV_ID_TUNING base=kernel_mul_mv_id_iq2_xxs_f32_v2mk_oh nsg=2 nr0=4 smem=16768
+/Users/jdumay/skippy-fleet-hillclimb/sync-main/.deps/llama.cpp/ggml/src/ggml-metal/ggml-metal-device.m:1067: ggml_metal_encoder_set_pipeline: nil Metal pipeline (missing kernel; see compile_pipeline log above)
+
+WARNING: Using native backtrace. Set GGML_BACKTRACE_LLDB for more info.
+WARNING: GGML_BACKTRACE_LLDB may cause native MacOS Terminal.app to crash.
+See: https://github.com/ggml-org/llama.cpp/pull/17869
+0   libggml-base.1.dylib                0x00000001025c53d0 ggml_print_backtrace + 276
+1   libggml-base.1.dylib                0x000000010263d524 ggml_abort + 156
+2   libggml-metal.1.dylib               0x00000001044e72c4 ggml_metal_encoder_set_bytes + 0
+3   libggml-metal.1.dylib               0x0000000104511ab8 ggml_metal_op_mul_mat_id + 1828
+4   libggml-metal.1.dylib               0x0000000104508010 ggml_metal_op_encode + 2312
+5   libggml-metal.1.dylib               0x00000001044fb370 ggml_metal_graph_compute + 2628
+6   libggml-base.1.dylib                0x00000001025e5b54 ggml_backend_sched_graph_compute_async + 1852
+7   libllama.1.dylib                    0x0000000103f0a9b8 _ZN13llama_context13graph_computeEP11ggml_cgraphb + 232
+8   libllama.1.dylib                    0x0000000103f0a13c _ZN13llama_context14process_ubatchERK12llama_ubatch14llm_graph_typeP22llama_memory_context_iR11ggml_statusRK25skippy_graph_build_inputs + 896
+9   libllama.1.dylib                    0x0000000103f0c1e0 _ZN13llama_context6decodeERK15llama_batch_extRK25skippy_graph_build_inputs + 3028
+10  libllama-common.1.dylib             0x000000010330a9a8 _Z23common_init_from_paramsR13common_paramsb + 2040
+11  libllama-server-impl.dylib          0x00000001029317f4 _ZN19server_context_impl10load_modelER13common_params + 2060
+12  libllama-server-impl.dylib          0x00000001028508a8 _ZL10server_runR13common_paramsiPPcR11server_roleRK15server_run_opts + 13148
+13  libllama-server-impl.dylib          0x000000010284d498 _Z12llama_serveriPPc + 864
+14  dyld                                0x0000000184948d7c start + 6652
+--- end server log ---
+FAILTRACE result-new-mk-d7
+12  libllama-server-impl.dylib          0x00000001028508a8 _ZL10server_runR13common_paramsiPPcR11server_roleRK15server_run_opts + 13148
+13  libllama-server-impl.dylib          0x000000010284d498 _Z12llama_serveriPPc + 864
+14  dyld                                0x0000000184948d7c start + 6652
+--- end server log ---
+server exited -6; see /Users/jdumay/skippy-fleet-hillclimb/r34-local/gate-m6c11/out/server-new-mk-d7.log
+FAILRESULT result-new-mkc-d0
+--- new-mkc-d0 server log tail (31 lines) ---
+0.00.319.712 I srv  llama_server: initializing ...
+0.00.319.725 I cmn  common_param: common_params_print_info: verbosity = 3 (adjust with the `-lv N` CLI arg)
+0.00.319.851 I srv  init_listene: The UI is disabled
+0.00.319.853 I srv  init_listene: Use --ui/--no-ui (or deprecated --webui/--no-webui) to enable/disable
+0.00.319.920 W srv  server_setup: security: no API key is set and CORS allows all origins (see https://github.com/ggml-org/llama.cpp/pull/25655)
+0.00.321.715 I srv    load_model: loading model '/Users/jdumay/skippy-fleet-hillclimb/r34-local/gate-m6c11/out/models/Inkling-2-Mini-AD-IQ2_M.gguf'
+0.01.029.071 W load: special_eos_id is not in special_eog_ids - the tokenizer config may be incorrect
+0.02.559.708 I cmn          init: llama threadpool init, n_threads = 6
+IQ2XXS_MV_TUNING variant=mkc_oh smem=2176 selected=1
+MUL_MV_ID_TUNING base=kernel_mul_mv_id_iq2_xxs_f32_v2mkc_oh nsg=2 nr0=4 smem=2176
+/Users/jdumay/skippy-fleet-hillclimb/sync-main/.deps/llama.cpp/ggml/src/ggml-metal/ggml-metal-device.m:1067: ggml_metal_encoder_set_pipeline: nil Metal pipeline (missing kernel; see compile_pipeline log above)
+
+WARNING: Using native backtrace. Set GGML_BACKTRACE_LLDB for more info.
+WARNING: GGML_BACKTRACE_LLDB may cause native MacOS Terminal.app to crash.
+See: https://github.com/ggml-org/llama.cpp/pull/17869
+0   libggml-base.1.dylib                0x000000010058d3d0 ggml_print_backtrace + 276
+1   libggml-base.1.dylib                0x0000000100605524 ggml_abort + 156
+0.02.630.702 E ggml_metal_library_compile_pipeline: kernel not found in any metal library: base = 'kernel_mul_mv_id_iq2_xxs_f32_v2mkc_oh', name = 'kernel_mul_mv_id_iq2_xxs_f32_v2mkc_oh_nsg=2_split=0'
+2   libggml-metal.1.dylib               0x00000001027ff2c4 ggml_metal_encoder_set_bytes + 0
+3   libggml-metal.1.dylib               0x0000000102829ab8 ggml_metal_op_mul_mat_id + 1828
+4   libggml-metal.1.dylib               0x0000000102820010 ggml_metal_op_encode + 2312
+5   libggml-metal.1.dylib               0x0000000102813370 ggml_metal_graph_compute + 2628
+6   libggml-base.1.dylib                0x00000001005adb54 ggml_backend_sched_graph_compute_async + 1852
+7   libllama.1.dylib                    0x00000001022229b8 _ZN13llama_context13graph_computeEP11ggml_cgraphb + 232
+8   libllama.1.dylib                    0x000000010222213c _ZN13llama_context14process_ubatchERK12llama_ubatch14llm_graph_typeP22llama_memory_context_iR11ggml_statusRK25skippy_graph_build_inputs + 896
+9   libllama.1.dylib                    0x00000001022241e0 _ZN13llama_context6decodeERK15llama_batch_extRK25skippy_graph_build_inputs + 3028
+10  libllama-common.1.dylib             0x00000001016229a8 _Z23common_init_from_paramsR13common_paramsb + 2040
+11  libllama-server-impl.dylib          0x0000000100c497f4 _ZN19server_context_impl10load_modelER13common_params + 2060
+12  libllama-server-impl.dylib          0x0000000100b688a8 _ZL10server_runR13common_paramsiPPcR11server_roleRK15server_run_opts + 13148
+13  libllama-server-impl.dylib          0x0000000100b65498 _Z12llama_serveriPPc + 864
+14  dyld                                0x0000000184948d7c start + 6652
+--- end server log ---
+FAILTRACE result-new-mkc-d0
+12  libllama-server-impl.dylib          0x0000000100b688a8 _ZL10server_runR13common_paramsiPPcR11server_roleRK15server_run_opts + 13148
+13  libllama-server-impl.dylib          0x0000000100b65498 _Z12llama_serveriPPc + 864
+14  dyld                                0x0000000184948d7c start + 6652
+--- end server log ---
+server exited -6; see /Users/jdumay/skippy-fleet-hillclimb/r34-local/gate-m6c11/out/server-new-mkc-d0.log
+FAILRESULT result-new-mkc-d7
+--- new-mkc-d7 server log tail (31 lines) ---
+0.00.387.539 I srv  llama_server: initializing ...
+0.00.387.565 I cmn  common_param: common_params_print_info: verbosity = 3 (adjust with the `-lv N` CLI arg)
+0.00.387.739 I srv  init_listene: The UI is disabled
+0.00.387.739 I srv  init_listene: Use --ui/--no-ui (or deprecated --webui/--no-webui) to enable/disable
+0.00.387.823 W srv  server_setup: security: no API key is set and CORS allows all origins (see https://github.com/ggml-org/llama.cpp/pull/25655)
+0.00.389.738 I srv    load_model: loading model '/Users/jdumay/skippy-fleet-hillclimb/r34-local/gate-m6c11/out/models/Inkling-2-Mini-AD-IQ2_M.gguf'
+0.01.562.655 W load: special_eos_id is not in special_eog_ids - the tokenizer config may be incorrect
+0.03.183.838 I cmn          init: llama threadpool init, n_threads = 6
+IQ2XXS_MV_TUNING variant=mkc_oh smem=2176 selected=1
+MUL_MV_ID_TUNING base=kernel_mul_mv_id_iq2_xxs_f32_v2mkc_oh nsg=2 nr0=4 smem=2176
+/Users/jdumay/skippy-fleet-hillclimb/sync-main/.deps/llama.cpp/ggml/src/ggml-metal/ggml-metal-device.m:1067: ggml_metal_encoder_set_pipeline: nil Metal pipeline (missing kernel; see compile_pipeline log above)
+
+WARNING: Using native backtrace. Set GGML_BACKTRACE_LLDB for more info.
+WARNING: GGML_BACKTRACE_LLDB may cause native MacOS Terminal.app to crash.
+See: https://github.com/ggml-org/llama.cpp/pull/17869
+0   libggml-base.1.dylib                0x00000001049d53d0 ggml_print_backtrace + 276
+1   libggml-base.1.dylib                0x0000000104a4d524 ggml_abort + 156
+2   libggml-metal.1.dylib               0x0000000106c7f2c4 ggml_metal_encoder_set_bytes + 0
+3   libggml-metal.1.dylib               0x0000000106ca9ab8 ggml_metal_op_mul_mat_id + 1828
+4   libggml-metal.1.dylib               0x0000000106ca0010 ggml_metal_op_encode + 2312
+5   libggml-metal.1.dylib               0x0000000106c93370 ggml_metal_graph_compute + 2628
+6   libggml-base.1.dylib                0x00000001049f5b54 ggml_backend_sched_graph_compute_async + 1852
+7   libllama.1.dylib                    0x00000001066a29b8 _ZN13llama_context13graph_computeEP11ggml_cgraphb + 232
+8   libllama.1.dylib                    0x00000001066a213c _ZN13llama_context14process_ubatchERK12llama_ubatch14llm_graph_typeP22llama_memory_context_iR11ggml_statusRK25skippy_graph_build_inputs + 896
+9   libllama.1.dylib                    0x00000001066a41e0 _ZN13llama_context6decodeERK15llama_batch_extRK25skippy_graph_build_inputs + 3028
+10  libllama-common.1.dylib             0x0000000105aa29a8 _Z23common_init_from_paramsR13common_paramsb + 2040
+11  libllama-server-impl.dylib          0x00000001050c97f4 _ZN19server_context_impl10load_modelER13common_params + 2060
+12  libllama-server-impl.dylib          0x0000000104fe88a8 _ZL10server_runR13common_paramsiPPcR11server_roleRK15server_run_opts + 13148
+13  libllama-server-impl.dylib          0x0000000104fe5498 _Z12llama_serveriPPc + 864
+14  dyld                                0x0000000184948d7c start + 6652
+0.03.223.077 E ggml_metal_library_compile_pipeline: kernel not found in any metal library: base = 'kernel_mul_mv_id_iq2_xxs_f32_v2mkc_oh', name = 'kernel_mul_mv_id_iq2_xxs_f32_v2mkc_oh_nsg=2_split=0'
+--- end server log ---
+FAILTRACE result-new-mkc-d7
+13  libllama-server-impl.dylib          0x0000000104fe5498 _Z12llama_serveriPPc + 864
+14  dyld                                0x0000000184948d7c start + 6652
+0.03.223.077 E ggml_metal_library_compile_pipeline: kernel not found in any metal library: base = 'kernel_mul_mv_id_iq2_xxs_f32_v2mkc_oh', name = 'kernel_mul_mv_id_iq2_xxs_f32_v2mkc_oh_nsg=2_split=0'
+--- end server log ---
+server exited -6; see /Users/jdumay/skippy-fleet-hillclimb/r34-local/gate-m6c11/out/server-new-mkc-d7.log
+RAWRESULT result-old-d0 INKLING2_RESULT {"tag": "old-d0", "depth": "0", "reps": 1, "median_tps": 6.40102221276632, "min_tps": 6.40102221276632, "max_tps": 6.40102221276632, "median_ttft": 25.734236125, "draft_n": null, "draft_n_accepted": null, "ids_sha": ["280359ac9279c7e0"], "tokens": [82136, 13, 198, 33739, 220, 84296, 25, 149917, 177903, 152275, 188987, 151537, 150443, 1011, 11, 149878, 159410, 220, 37989, 11, 149880, 155715, 161931, 13, 149917, 151861, 150406, 149887, 149928, 159040, 149884, 149977, 84296, 13, 198, 33739, 220, 86219, 25, 149917, 177903, 152275, 188987, 151537, 150443, 1011, 11, 149878, 159410, 220, 37989, 11, 149880, 155715, 161931, 13, 149917, 151861, 150406, 149887, 149928, 159040, 149884, 149977], "evidence": []}
+RAWRESULT result-old-d7 INKLING2_RESULT {"tag": "old-d7", "depth": "7", "reps": 1, "median_tps": 19.306681736093598, "min_tps": 19.306681736093598, "max_tps": 19.306681736093598, "median_ttft": 27.741015, "draft_n": 55, "draft_n_accepted": 55, "ids_sha": ["280359ac9279c7e0"], "tokens": [82136, 13, 198, 33739, 220, 84296, 25, 149917, 177903, 152275, 188987, 151537, 150443, 1011, 11, 149878, 159410, 220, 37989, 11, 149880, 155715, 161931, 13, 149917, 151861, 150406, 149887, 149928, 159040, 149884, 149977, 84296, 13, 198, 33739, 220, 86219, 25, 149917, 177903, 152275, 188987, 151537, 150443, 1011, 11, 149878, 159410, 220, 37989, 11, 149880, 155715, 161931, 13, 149917, 151861, 150406, 149887, 149928, 159040, 149884, 149977], "evidence": ["0.14.689.683 I common_speculative_impl_draft_dflash: adding speculative implementation 'draft-dspark'", "0.14.689.687 I common_speculative_impl_draft_dflash: - n_max=7, n_min=0, p_min=0.00", "0.14.691.582 I init: DFlash target features via device buffer"]}
+RAWRESULT result-warmup-cg INKLING2_RESULT {"tag": "warmup-cg", "depth": "7", "reps": 1, "median_tps": 7.820776600633656, "min_tps": 7.820776600633656, "max_tps": 7.820776600633656, "median_ttft": 16.804334750000002, "draft_n": 59, "draft_n_accepted": 54, "ids_sha": ["280359ac9279c7e0"], "tokens": [82136, 13, 198, 33739, 220, 84296, 25, 149917, 177903, 152275, 188987, 151537, 150443, 1011, 11, 149878, 159410, 220, 37989, 11, 149880, 155715, 161931, 13, 149917, 151861, 150406, 149887, 149928, 159040, 149884, 149977, 84296, 13, 198, 33739, 220, 86219, 25, 149917, 177903, 152275, 188987, 151537, 150443, 1011, 11, 149878, 159410, 220, 37989, 11, 149880, 155715, 161931, 13, 149917, 151861, 150406, 149887, 149928, 159040, 149884, 149977], "evidence": ["0.03.911.286 I common_speculative_impl_draft_dflash: adding speculative implementation 'draft-dspark'", "0.03.911.287 I common_speculative_impl_draft_dflash: - n_max=7, n_min=0, p_min=0.00", "0.03.916.041 I init: DFlash target features via device buffer"]}
+FAILRESULT result-warmup-f16c
+--- warmup-f16c server log tail (31 lines) ---
+0.00.183.907 I srv  llama_server: initializing ...
+0.00.183.923 I cmn  common_param: common_params_print_info: verbosity = 3 (adjust with the `-lv N` CLI arg)
+0.00.185.636 I srv  init_listene: The UI is disabled
+0.00.185.642 I srv  init_listene: Use --ui/--no-ui (or deprecated --webui/--no-webui) to enable/disable
+0.00.188.618 W srv  server_setup: security: no API key is set and CORS allows all origins (see https://github.com/ggml-org/llama.cpp/pull/25655)
+0.00.191.653 I srv    load_model: loading model '/Users/jdumay/skippy-fleet-hillclimb/r34-local/gate-m6c11/out/models/Inkling-2-Mini-AD-IQ2_M.gguf'
+0.00.741.572 W load: special_eos_id is not in special_eog_ids - the tokenizer config may be incorrect
+0.02.488.362 I cmn          init: llama threadpool init, n_threads = 6
+IQ2XXS_MV_TUNING variant=f16c_oh smem=2176 selected=1
+MUL_MV_ID_TUNING base=kernel_mul_mv_id_iq2_xxs_f32_v2f16c_oh nsg=2 nr0=4 smem=2176
+/Users/jdumay/skippy-fleet-hillclimb/sync-main/.deps/llama.cpp/ggml/src/ggml-metal/ggml-metal-device.m:1067: ggml_metal_encoder_set_pipeline: nil Metal pipeline (missing kernel; see compile_pipeline log above)
+
+0.02.531.122 E ggml_metal_library_compile_pipeline: kernel not found in any metal library: base = 'kernel_mul_mv_id_iq2_xxs_f32_v2f16c_oh', name = 'kernel_mul_mv_id_iq2_xxs_f32_v2f16c_oh_nsg=2_split=0'
+WARNING: Using native backtrace. Set GGML_BACKTRACE_LLDB for more info.
+WARNING: GGML_BACKTRACE_LLDB may cause native MacOS Terminal.app to crash.
+See: https://github.com/ggml-org/llama.cpp/pull/17869
+0   libggml-base.1.dylib                0x00000001051193d0 ggml_print_backtrace + 276
+1   libggml-base.1.dylib                0x0000000105191524 ggml_abort + 156
+2   libggml-metal.1.dylib               0x000000010703b2c4 ggml_metal_encoder_set_bytes + 0
+3   libggml-metal.1.dylib               0x0000000107065ab8 ggml_metal_op_mul_mat_id + 1828
+4   libggml-metal.1.dylib               0x000000010705c010 ggml_metal_op_encode + 2312
+5   libggml-metal.1.dylib               0x000000010704f370 ggml_metal_graph_compute + 2628
+6   libggml-base.1.dylib                0x0000000105139b54 ggml_backend_sched_graph_compute_async + 1852
+7   libllama.1.dylib                    0x0000000106a5e9b8 _ZN13llama_context13graph_computeEP11ggml_cgraphb + 232
+8   libllama.1.dylib                    0x0000000106a5e13c _ZN13llama_context14process_ubatchERK12llama_ubatch14llm_graph_typeP22llama_memory_context_iR11ggml_statusRK25skippy_graph_build_inputs + 896
+9   libllama.1.dylib                    0x0000000106a601e0 _ZN13llama_context6decodeERK15llama_batch_extRK25skippy_graph_build_inputs + 3028
+10  libllama-common.1.dylib             0x0000000105e5e9a8 _Z23common_init_from_paramsR13common_paramsb + 2040
+11  libllama-server-impl.dylib          0x00000001054857f4 _ZN19server_context_impl10load_modelER13common_params + 2060
+12  libllama-server-impl.dylib          0x00000001053a48a8 _ZL10server_runR13common_paramsiPPcR11server_roleRK15server_run_opts + 13148
+13  libllama-server-impl.dylib          0x00000001053a1498 _Z12llama_serveriPPc + 864
+14  dyld                                0x0000000184948d7c start + 6652
+--- end server log ---
+FAILTRACE result-warmup-f16c
+12  libllama-server-impl.dylib          0x00000001053a48a8 _ZL10server_runR13common_paramsiPPcR11server_roleRK15server_run_opts + 13148
+13  libllama-server-impl.dylib          0x00000001053a1498 _Z12llama_serveriPPc + 864
+14  dyld                                0x0000000184948d7c start + 6652
+--- end server log ---
+server exited -6; see /Users/jdumay/skippy-fleet-hillclimb/r34-local/gate-m6c11/out/server-warmup-f16c.log
+FAILRESULT result-warmup-f16t
+--- warmup-f16t server log tail (31 lines) ---
+0.00.556.693 I srv  llama_server: initializing ...
+0.00.556.723 I cmn  common_param: common_params_print_info: verbosity = 3 (adjust with the `-lv N` CLI arg)
+0.00.557.294 I srv  init_listene: The UI is disabled
+0.00.557.295 I srv  init_listene: Use --ui/--no-ui (or deprecated --webui/--no-webui) to enable/disable
+0.00.574.708 W srv  server_setup: security: no API key is set and CORS allows all origins (see https://github.com/ggml-org/llama.cpp/pull/25655)
+0.00.582.080 I srv    load_model: loading model '/Users/jdumay/skippy-fleet-hillclimb/r34-local/gate-m6c11/out/models/Inkling-2-Mini-AD-IQ2_M.gguf'
+0.02.159.802 W load: special_eos_id is not in special_eog_ids - the tokenizer config may be incorrect
+0.03.620.074 I cmn          init: llama threadpool init, n_threads = 6
+IQ2XXS_MV_TUNING variant=f16t_oh smem=16768 selected=1
+MUL_MV_ID_TUNING base=kernel_mul_mv_id_iq2_xxs_f32_v2f16t_oh nsg=2 nr0=4 smem=16768
+/Users/jdumay/skippy-fleet-hillclimb/sync-main/.deps/llama.cpp/ggml/src/ggml-metal/ggml-metal-device.m:1067: ggml_metal_encoder_set_pipeline: nil Metal pipeline (missing kernel; see compile_pipeline log above)
+
+WARNING: Using native backtrace. Set GGML_BACKTRACE_LLDB for more info.
+WARNING: GGML_BACKTRACE_LLDB may cause native MacOS Terminal.app to crash.
+See: https://github.com/ggml-org/llama.cpp/pull/17869
+0.03.661.612 E ggml_metal_library_compile_pipeline: kernel not found in any metal library: base = 'kernel_mul_mv_id_iq2_xxs_f32_v2f16t_oh', name = 'kernel_mul_mv_id_iq2_xxs_f32_v2f16t_oh_nsg=2_split=0'
+0   libggml-base.1.dylib                0x00000001008b53d0 ggml_print_backtrace + 276
+1   libggml-base.1.dylib                0x000000010092d524 ggml_abort + 156
+2   libggml-metal.1.dylib               0x00000001027d72c4 ggml_metal_encoder_set_bytes + 0
+3   libggml-metal.1.dylib               0x0000000102801ab8 ggml_metal_op_mul_mat_id + 1828
+4   libggml-metal.1.dylib               0x00000001027f8010 ggml_metal_op_encode + 2312
+5   libggml-metal.1.dylib               0x00000001027eb370 ggml_metal_graph_compute + 2628
+6   libggml-base.1.dylib                0x00000001008d5b54 ggml_backend_sched_graph_compute_async + 1852
+7   libllama.1.dylib                    0x00000001021fa9b8 _ZN13llama_context13graph_computeEP11ggml_cgraphb + 232
+8   libllama.1.dylib                    0x00000001021fa13c _ZN13llama_context14process_ubatchERK12llama_ubatch14llm_graph_typeP22llama_memory_context_iR11ggml_statusRK25skippy_graph_build_inputs + 896
+9   libllama.1.dylib                    0x00000001021fc1e0 _ZN13llama_context6decodeERK15llama_batch_extRK25skippy_graph_build_inputs + 3028
+10  libllama-common.1.dylib             0x00000001015fa9a8 _Z23common_init_from_paramsR13common_paramsb + 2040
+11  libllama-server-impl.dylib          0x0000000100c217f4 _ZN19server_context_impl10load_modelER13common_params + 2060
+12  libllama-server-impl.dylib          0x0000000100b408a8 _ZL10server_runR13common_paramsiPPcR11server_roleRK15server_run_opts + 13148
+13  libllama-server-impl.dylib          0x0000000100b3d498 _Z12llama_serveriPPc + 864
+14  dyld                                0x0000000184948d7c start + 6652
+--- end server log ---
+FAILTRACE result-warmup-f16t
+12  libllama-server-impl.dylib          0x0000000100b408a8 _ZL10server_runR13common_paramsiPPcR11server_roleRK15server_run_opts + 13148
+13  libllama-server-impl.dylib          0x0000000100b3d498 _Z12llama_serveriPPc + 864
+14  dyld                                0x0000000184948d7c start + 6652
+--- end server log ---
+server exited -6; see /Users/jdumay/skippy-fleet-hillclimb/r34-local/gate-m6c11/out/server-warmup-f16t.log
+RAWRESULT result-warmup-f4c INKLING2_RESULT {"tag": "warmup-f4c", "depth": "7", "reps": 1, "median_tps": 16.749581526328214, "min_tps": 16.749581526328214, "max_tps": 16.749581526328214, "median_ttft": 21.816719875, "draft_n": 59, "draft_n_accepted": 54, "ids_sha": ["280359ac9279c7e0"], "tokens": [82136, 13, 198, 33739, 220, 84296, 25, 149917, 177903, 152275, 188987, 151537, 150443, 1011, 11, 149878, 159410, 220, 37989, 11, 149880, 155715, 161931, 13, 149917, 151861, 150406, 149887, 149928, 159040, 149884, 149977, 84296, 13, 198, 33739, 220, 86219, 25, 149917, 177903, 152275, 188987, 151537, 150443, 1011, 11, 149878, 159410, 220, 37989, 11, 149880, 155715, 161931, 13, 149917, 151861, 150406, 149887, 149928, 159040, 149884, 149977], "evidence": ["0.04.437.351 I common_speculative_impl_draft_dflash: adding speculative implementation 'draft-dspark'", "0.04.437.352 I common_speculative_impl_draft_dflash: - n_max=7, n_min=0, p_min=0.00", "0.04.439.106 I init: DFlash target features via device buffer"]}
+FAILRESULT result-warmup-f4t
+--- warmup-f4t server log tail (31 lines) ---
+0.00.455.200 I srv  llama_server: initializing ...
+0.00.455.226 I cmn  common_param: common_params_print_info: verbosity = 3 (adjust with the `-lv N` CLI arg)
+0.00.455.832 I srv  init_listene: The UI is disabled
+0.00.455.833 I srv  init_listene: Use --ui/--no-ui (or deprecated --webui/--no-webui) to enable/disable
+0.00.455.933 W srv  server_setup: security: no API key is set and CORS allows all origins (see https://github.com/ggml-org/llama.cpp/pull/25655)
+0.00.458.168 I srv    load_model: loading model '/Users/jdumay/skippy-fleet-hillclimb/r34-local/gate-m6c11/out/models/Inkling-2-Mini-AD-IQ2_M.gguf'
+0.00.815.327 W load: special_eos_id is not in special_eog_ids - the tokenizer config may be incorrect
+0.03.107.204 I cmn          init: llama threadpool init, n_threads = 6
+IQ2XXS_MV_TUNING variant=f4t_oh smem=8576 selected=1
+MUL_MV_ID_TUNING base=kernel_mul_mv_id_iq2_xxs_f32_v2f4t_oh nsg=2 nr0=4 smem=8576
+0.03.134.074 E ggml_metal_library_compile_pipeline: kernel not found in any metal library: base = 'kernel_mul_mv_id_iq2_xxs_f32_v2f4t_oh', name = 'kernel_mul_mv_id_iq2_xxs_f32_v2f4t_oh_nsg=2_split=0'
+/Users/jdumay/skippy-fleet-hillclimb/sync-main/.deps/llama.cpp/ggml/src/ggml-metal/ggml-metal-device.m:1067: ggml_metal_encoder_set_pipeline: nil Metal pipeline (missing kernel; see compile_pipeline log above)
+
+WARNING: Using native backtrace. Set GGML_BACKTRACE_LLDB for more info.
+WARNING: GGML_BACKTRACE_LLDB may cause native MacOS Terminal.app to crash.
+See: https://github.com/ggml-org/llama.cpp/pull/17869
+0   libggml-base.1.dylib                0x00000001028213d0 ggml_print_backtrace + 276
+1   libggml-base.1.dylib                0x0000000102899524 ggml_abort + 156
+2   libggml-metal.1.dylib               0x000000010469b2c4 ggml_metal_encoder_set_bytes + 0
+3   libggml-metal.1.dylib               0x00000001046c5ab8 ggml_metal_op_mul_mat_id + 1828
+4   libggml-metal.1.dylib               0x00000001046bc010 ggml_metal_op_encode + 2312
+5   libggml-metal.1.dylib               0x00000001046af370 ggml_metal_graph_compute + 2628
+6   libggml-base.1.dylib                0x0000000102841b54 ggml_backend_sched_graph_compute_async + 1852
+7   libllama.1.dylib                    0x00000001040be9b8 _ZN13llama_context13graph_computeEP11ggml_cgraphb + 232
+8   libllama.1.dylib                    0x00000001040be13c _ZN13llama_context14process_ubatchERK12llama_ubatch14llm_graph_typeP22llama_memory_context_iR11ggml_statusRK25skippy_graph_build_inputs + 896
+9   libllama.1.dylib                    0x00000001040c01e0 _ZN13llama_context6decodeERK15llama_batch_extRK25skippy_graph_build_inputs + 3028
+10  libllama-common.1.dylib             0x00000001034be9a8 _Z23common_init_from_paramsR13common_paramsb + 2040
+11  libllama-server-impl.dylib          0x0000000102ae57f4 _ZN19server_context_impl10load_modelER13common_params + 2060
+12  libllama-server-impl.dylib          0x0000000102a048a8 _ZL10server_runR13common_paramsiPPcR11server_roleRK15server_run_opts + 13148
+13  libllama-server-impl.dylib          0x0000000102a01498 _Z12llama_serveriPPc + 864
+14  dyld                                0x0000000184948d7c start + 6652
+--- end server log ---
+FAILTRACE result-warmup-f4t
+12  libllama-server-impl.dylib          0x0000000102a048a8 _ZL10server_runR13common_paramsiPPcR11server_roleRK15server_run_opts + 13148
+13  libllama-server-impl.dylib          0x0000000102a01498 _Z12llama_serveriPPc + 864
+14  dyld                                0x0000000184948d7c start + 6652
+--- end server log ---
+server exited -6; see /Users/jdumay/skippy-fleet-hillclimb/r34-local/gate-m6c11/out/server-warmup-f4t.log
+FAILRESULT result-warmup-g64
+--- warmup-g64 server log tail (31 lines) ---
+0.00.199.171 I srv  llama_server: initializing ...
+0.00.199.187 I cmn  common_param: common_params_print_info: verbosity = 3 (adjust with the `-lv N` CLI arg)
+0.00.199.582 I srv  init_listene: The UI is disabled
+0.00.199.584 I srv  init_listene: Use --ui/--no-ui (or deprecated --webui/--no-webui) to enable/disable
+0.00.199.662 W srv  server_setup: security: no API key is set and CORS allows all origins (see https://github.com/ggml-org/llama.cpp/pull/25655)
+0.00.201.314 I srv    load_model: loading model '/Users/jdumay/skippy-fleet-hillclimb/r34-local/gate-m6c11/out/models/Inkling-2-Mini-AD-IQ2_M.gguf'
+0.00.561.216 W load: special_eos_id is not in special_eog_ids - the tokenizer config may be incorrect
+0.02.255.754 I cmn          init: llama threadpool init, n_threads = 6
+IQ2XXS_MV_TUNING variant=g64_oh smem=2176 selected=1
+MUL_MV_ID_TUNING base=kernel_mul_mv_id_iq2_xxs_f32_v2g64_oh nsg=2 nr0=4 smem=2176
+/Users/jdumay/skippy-fleet-hillclimb/sync-main/.deps/llama.cpp/ggml/src/ggml-metal/ggml-metal-device.m:1067: ggml_metal_encoder_set_pipeline: nil Metal pipeline (missing kernel; see compile_pipeline log above)
+
+WARNING: Using native backtrace. Set GGML_BACKTRACE_LLDB for more info.
+WARNING: GGML_BACKTRACE_LLDB may cause native MacOS Terminal.app to crash.
+See: https://github.com/ggml-org/llama.cpp/pull/17869
+0.02.278.989 E 0   libggml-base.1.dylib                0x0000000104ff13d0 ggml_print_backtrace + 276
+ggml_metal_library_compile_pipeline: kernel not found in any metal library: base = 'kernel_mul_mv_id_iq2_xxs_f32_v2g64_oh', name = 'kernel_mul_mv_id_iq2_xxs_f32_v2g64_oh_nsg=2_split=0'
+1   libggml-base.1.dylib                0x0000000105069524 ggml_abort + 156
+2   libggml-metal.1.dylib               0x0000000106e6b2c4 ggml_metal_encoder_set_bytes + 0
+3   libggml-metal.1.dylib               0x0000000106e95ab8 ggml_metal_op_mul_mat_id + 1828
+4   libggml-metal.1.dylib               0x0000000106e8c010 ggml_metal_op_encode + 2312
+5   libggml-metal.1.dylib               0x0000000106e7f370 ggml_metal_graph_compute + 2628
+6   libggml-base.1.dylib                0x0000000105011b54 ggml_backend_sched_graph_compute_async + 1852
+7   libllama.1.dylib                    0x000000010688e9b8 _ZN13llama_context13graph_computeEP11ggml_cgraphb + 232
+8   libllama.1.dylib                    0x000000010688e13c _ZN13llama_context14process_ubatchERK12llama_ubatch14llm_graph_typeP22llama_memory_context_iR11ggml_statusRK25skippy_graph_build_inputs + 896
+9   libllama.1.dylib                    0x00000001068901e0 _ZN13llama_context6decodeERK15llama_batch_extRK25skippy_graph_build_inputs + 3028
+10  libllama-common.1.dylib             0x0000000105c8e9a8 _Z23common_init_from_paramsR13common_paramsb + 2040
+11  libllama-server-impl.dylib          0x00000001052b57f4 _ZN19server_context_impl10load_modelER13common_params + 2060
+12  libllama-server-impl.dylib          0x00000001051d48a8 _ZL10server_runR13common_paramsiPPcR11server_roleRK15server_run_opts + 13148
+13  libllama-server-impl.dylib          0x00000001051d1498 _Z12llama_serveriPPc + 864
+14  dyld                                0x0000000184948d7c start + 6652
+--- end server log ---
+FAILTRACE result-warmup-g64
+12  libllama-server-impl.dylib          0x00000001051d48a8 _ZL10server_runR13common_paramsiPPcR11server_roleRK15server_run_opts + 13148
+13  libllama-server-impl.dylib          0x00000001051d1498 _Z12llama_serveriPPc + 864
+14  dyld                                0x0000000184948d7c start + 6652
+--- end server log ---
+server exited -6; see /Users/jdumay/skippy-fleet-hillclimb/r34-local/gate-m6c11/out/server-warmup-g64.log
+RAWRESULT result-warmup-kept INKLING2_RESULT {"tag": "warmup-kept", "depth": "7", "reps": 1, "median_tps": 18.582212575202657, "min_tps": 18.582212575202657, "max_tps": 18.582212575202657, "median_ttft": 17.322014417000002, "draft_n": 59, "draft_n_accepted": 54, "ids_sha": ["280359ac9279c7e0"], "tokens": [82136, 13, 198, 33739, 220, 84296, 25, 149917, 177903, 152275, 188987, 151537, 150443, 1011, 11, 149878, 159410, 220, 37989, 11, 149880, 155715, 161931, 13, 149917, 151861, 150406, 149887, 149928, 159040, 149884, 149977, 84296, 13, 198, 33739, 220, 86219, 25, 149917, 177903, 152275, 188987, 151537, 150443, 1011, 11, 149878, 159410, 220, 37989, 11, 149880, 155715, 161931, 13, 149917, 151861, 150406, 149887, 149928, 159040, 149884, 149977], "evidence": ["0.17.333.672 I common_speculative_impl_draft_dflash: adding speculative implementation 'draft-dspark'", "0.17.333.678 I common_speculative_impl_draft_dflash: - n_max=7, n_min=0, p_min=0.00", "0.17.336.028 I init: DFlash target features via device buffer"]}
+FAILRESULT result-warmup-mk
+--- warmup-mk server log tail (31 lines) ---
+0.00.196.316 I srv  llama_server: initializing ...
+0.00.196.336 I cmn  common_param: common_params_print_info: verbosity = 3 (adjust with the `-lv N` CLI arg)
+0.00.196.680 I srv  init_listene: The UI is disabled
+0.00.196.681 I srv  init_listene: Use --ui/--no-ui (or deprecated --webui/--no-webui) to enable/disable
+0.00.196.772 W srv  server_setup: security: no API key is set and CORS allows all origins (see https://github.com/ggml-org/llama.cpp/pull/25655)
+0.00.198.581 I srv    load_model: loading model '/Users/jdumay/skippy-fleet-hillclimb/r34-local/gate-m6c11/out/models/Inkling-2-Mini-AD-IQ2_M.gguf'
+0.00.711.180 W load: special_eos_id is not in special_eog_ids - the tokenizer config may be incorrect
+0.02.848.547 I cmn          init: llama threadpool init, n_threads = 6
+IQ2XXS_MV_TUNING variant=mk_oh smem=16768 selected=1
+MUL_MV_ID_TUNING base=kernel_mul_mv_id_iq2_xxs_f32_v2mk_oh nsg=2 nr0=4 smem=16768
+/Users/jdumay/skippy-fleet-hillclimb/sync-main/.deps/llama.cpp/ggml/src/ggml-metal/ggml-metal-device.m:1067: ggml_metal_encoder_set_pipeline: nil Metal pipeline (missing kernel; see compile_pipeline log above)
+
+WARNING: Using native backtrace. Set GGML_BACKTRACE_LLDB for more info.
+WARNING: GGML_BACKTRACE_LLDB may cause native MacOS Terminal.app to crash.
+See: https://github.com/ggml-org/llama.cpp/pull/17869
+0.02.953.702 0   libggml-base.1.dylib                0x0000000100d713d0 ggml_print_backtrace + 276
+1   libggml-base.1.dylib                0x0000000100de9524 ggml_abort + 156
+2   libggml-metal.1.dylib               0x0000000102beb2c4 ggml_metal_encoder_set_bytes + 0
+E ggml_metal_library_compile_pipeline: kernel not found in any metal library: base = 'kernel_mul_mv_id_iq2_xxs_f32_v2mk_oh', name = 'kernel_mul_mv_id_iq2_xxs_f32_v2mk_oh_nsg=2_split=0'
+3   libggml-metal.1.dylib               0x0000000102c15ab8 ggml_metal_op_mul_mat_id + 1828
+4   libggml-metal.1.dylib               0x0000000102c0c010 ggml_metal_op_encode + 2312
+5   libggml-metal.1.dylib               0x0000000102bff370 ggml_metal_graph_compute + 2628
+6   libggml-base.1.dylib                0x0000000100d91b54 ggml_backend_sched_graph_compute_async + 1852
+7   libllama.1.dylib                    0x000000010260e9b8 _ZN13llama_context13graph_computeEP11ggml_cgraphb + 232
+8   libllama.1.dylib                    0x000000010260e13c _ZN13llama_context14process_ubatchERK12llama_ubatch14llm_graph_typeP22llama_memory_context_iR11ggml_statusRK25skippy_graph_build_inputs + 896
+9   libllama.1.dylib                    0x00000001026101e0 _ZN13llama_context6decodeERK15llama_batch_extRK25skippy_graph_build_inputs + 3028
+10  libllama-common.1.dylib             0x0000000101a0e9a8 _Z23common_init_from_paramsR13common_paramsb + 2040
+11  libllama-server-impl.dylib          0x00000001010357f4 _ZN19server_context_impl10load_modelER13common_params + 2060
+12  libllama-server-impl.dylib          0x0000000100f548a8 _ZL10server_runR13common_paramsiPPcR11server_roleRK15server_run_opts + 13148
+13  libllama-server-impl.dylib          0x0000000100f51498 _Z12llama_serveriPPc + 864
+14  dyld                                0x0000000184948d7c start + 6652
+--- end server log ---
+FAILTRACE result-warmup-mk
+12  libllama-server-impl.dylib          0x0000000100f548a8 _ZL10server_runR13common_paramsiPPcR11server_roleRK15server_run_opts + 13148
+13  libllama-server-impl.dylib          0x0000000100f51498 _Z12llama_serveriPPc + 864
+14  dyld                                0x0000000184948d7c start + 6652
+--- end server log ---
+server exited -6; see /Users/jdumay/skippy-fleet-hillclimb/r34-local/gate-m6c11/out/server-warmup-mk.log
+FAILRESULT result-warmup-mkc
+--- warmup-mkc server log tail (31 lines) ---
+0.00.290.140 I srv  llama_server: initializing ...
+0.00.290.154 I cmn  common_param: common_params_print_info: verbosity = 3 (adjust with the `-lv N` CLI arg)
+0.00.290.593 I srv  init_listene: The UI is disabled
+0.00.290.594 I srv  init_listene: Use --ui/--no-ui (or deprecated --webui/--no-webui) to enable/disable
+0.00.290.670 W srv  server_setup: security: no API key is set and CORS allows all origins (see https://github.com/ggml-org/llama.cpp/pull/25655)
+0.00.293.458 I srv    load_model: loading model '/Users/jdumay/skippy-fleet-hillclimb/r34-local/gate-m6c11/out/models/Inkling-2-Mini-AD-IQ2_M.gguf'
+0.01.138.466 W load: special_eos_id is not in special_eog_ids - the tokenizer config may be incorrect
+0.02.941.030 I cmn          init: llama threadpool init, n_threads = 6
+IQ2XXS_MV_TUNING variant=mkc_oh smem=2176 selected=1
+MUL_MV_ID_TUNING base=kernel_mul_mv_id_iq2_xxs_f32_v2mkc_oh nsg=2 nr0=4 smem=2176
+/Users/jdumay/skippy-fleet-hillclimb/sync-main/.deps/llama.cpp/ggml/src/ggml-metal/ggml-metal-device.m:1067: ggml_metal_encoder_set_pipeline: nil Metal pipeline (missing kernel; see compile_pipeline log above)
+
+WARNING: Using native backtrace. Set GGML_BACKTRACE_LLDB for more info.
+WARNING: GGML_BACKTRACE_LLDB may cause native MacOS Terminal.app to crash.
+See: https://github.com/ggml-org/llama.cpp/pull/17869
+0.02.965.129 E ggml_metal_library_compile_pipeline: kernel not found in any metal library: base = 'kernel_mul_mv_id_iq2_xxs_f32_v2mkc_oh', name = 'kernel_mul_mv_id_iq2_xxs_f32_v2mkc_oh_nsg=2_split=0'
+0   libggml-base.1.dylib                0x00000001052e13d0 ggml_print_backtrace + 276
+1   libggml-base.1.dylib                0x0000000105359524 ggml_abort + 156
+2   libggml-metal.1.dylib               0x00000001072032c4 ggml_metal_encoder_set_bytes + 0
+3   libggml-metal.1.dylib               0x000000010722dab8 ggml_metal_op_mul_mat_id + 1828
+4   libggml-metal.1.dylib               0x0000000107224010 ggml_metal_op_encode + 2312
+5   libggml-metal.1.dylib               0x0000000107217370 ggml_metal_graph_compute + 2628
+6   libggml-base.1.dylib                0x0000000105301b54 ggml_backend_sched_graph_compute_async + 1852
+7   libllama.1.dylib                    0x0000000106c269b8 _ZN13llama_context13graph_computeEP11ggml_cgraphb + 232
+8   libllama.1.dylib                    0x0000000106c2613c _ZN13llama_context14process_ubatchERK12llama_ubatch14llm_graph_typeP22llama_memory_context_iR11ggml_statusRK25skippy_graph_build_inputs + 896
+9   libllama.1.dylib                    0x0000000106c281e0 _ZN13llama_context6decodeERK15llama_batch_extRK25skippy_graph_build_inputs + 3028
+10  libllama-common.1.dylib             0x00000001060269a8 _Z23common_init_from_paramsR13common_paramsb + 2040
+11  libllama-server-impl.dylib          0x000000010564d7f4 _ZN19server_context_impl10load_modelER13common_params + 2060
+12  libllama-server-impl.dylib          0x000000010556c8a8 _ZL10server_runR13common_paramsiPPcR11server_roleRK15server_run_opts + 13148
+13  libllama-server-impl.dylib          0x0000000105569498 _Z12llama_serveriPPc + 864
+14  dyld                                0x0000000184948d7c start + 6652
+--- end server log ---
+FAILTRACE result-warmup-mkc
+12  libllama-server-impl.dylib          0x000000010556c8a8 _ZL10server_runR13common_paramsiPPcR11server_roleRK15server_run_opts + 13148
+13  libllama-server-impl.dylib          0x0000000105569498 _Z12llama_serveriPPc + 864
+14  dyld                                0x0000000184948d7c start + 6652
+--- end server log ---
+server exited -6; see /Users/jdumay/skippy-fleet-hillclimb/r34-local/gate-m6c11/out/server-warmup-mkc.log
+[22:59:18] collecting results
+NLMARK new-cg-d0 {"no_logits_graph": 0, "no_logits_default": 0, "logits_restored": 0, "no_logits_ignored": 0}
+NLMARK new-cg-d7 {"no_logits_graph": 0, "no_logits_default": 0, "logits_restored": 0, "no_logits_ignored": 0}
+NLMARK new-f4c-d0 {"no_logits_graph": 0, "no_logits_default": 0, "logits_restored": 0, "no_logits_ignored": 0}
+NLMARK new-f4c-d7 {"no_logits_graph": 0, "no_logits_default": 0, "logits_restored": 0, "no_logits_ignored": 0}
+NLMARK new-kept-d0 {"no_logits_graph": 0, "no_logits_default": 0, "logits_restored": 0, "no_logits_ignored": 0}
+NLMARK new-kept-d7 {"no_logits_graph": 0, "no_logits_default": 0, "logits_restored": 0, "no_logits_ignored": 0}
+NLMARK old-d0 {"no_logits_graph": 0, "no_logits_default": 0, "logits_restored": 0, "no_logits_ignored": 0}
+NLMARK old-d7 {"no_logits_graph": 0, "no_logits_default": 0, "logits_restored": 0, "no_logits_ignored": 0}
+NLMARK warmup-cg {"no_logits_graph": 0, "no_logits_default": 0, "logits_restored": 0, "no_logits_ignored": 0}
+NLMARK warmup-f4c {"no_logits_graph": 0, "no_logits_default": 0, "logits_restored": 0, "no_logits_ignored": 0}
+NLMARK warmup-kept {"no_logits_graph": 0, "no_logits_default": 0, "logits_restored": 0, "no_logits_ignored": 0}
+{
+ "candidate": "m6bns-c11-local-gate",
+ "node": {
+  "model": "Mac17,7",
+  "brand": "Apple M5 Max",
+  "mem_gb": 128,
+  "host": "carbon.lan"
+ },
+ "samples": {
+  "new_cg_d7": {
+   "new-cg-d7": 28.44812754876032
+  },
+  "new_f4c_d7": {
+   "new-f4c-d7": 21.448137382469312
+  },
+  "new_kept_d7": {
+   "new-kept-d7": 37.515475133492565
+  },
+  "old_d7": {
+   "old-d7": 19.306681736093598
+  },
+  "new_cg_d0": {
+   "new-cg-d0": 13.140588022541742
+  },
+  "new_f4c_d0": {
+   "new-f4c-d0": 9.918794982916056
+  },
+  "new_kept_d0": {
+   "new-kept-d0": 10.361211571006368
+  },
+  "old_d0": {
+   "old-d0": 6.40102221276632
+  }
+ },
+ "stats": {
+  "new_cg_d7": {
+   "n": 1,
+   "mean": 28.448,
+   "best": 28.448,
+   "worst": 28.448,
+   "spread_rel": 0.0
+  },
+  "new_f4c_d7": {
+   "n": 1,
+   "mean": 21.448,
+   "best": 21.448,
+   "worst": 21.448,
+   "spread_rel": 0.0
+  },
+  "new_kept_d7": {
+   "n": 1,
+   "mean": 37.515,
+   "best": 37.515,
+   "worst": 37.515,
+   "spread_rel": 0.0
+  },
+  "old_d7": {
+   "n": 1,
+   "mean": 19.307,
+   "best": 19.307,
+   "worst": 19.307,
+   "spread_rel": 0.0
+  },
+  "new_cg_d0": {
+   "n": 1,
+   "mean": 13.141,
+   "best": 13.141,
+   "worst": 13.141,
+   "spread_rel": 0.0
+  },
+  "new_f4c_d0": {
+   "n": 1,
+   "mean": 9.919,
+   "best": 9.919,
+   "worst": 9.919,
+   "spread_rel": 0.0
+  },
+  "new_kept_d0": {
+   "n": 1,
+   "mean": 10.361,
+   "best": 10.361,
+   "worst": 10.361,
+   "spread_rel": 0.0
+  },
+  "old_d0": {
+   "n": 1,
+   "mean": 6.401,
+   "best": 6.401,
+   "worst": 6.401,
+   "spread_rel": 0.0
+  }
+ },
+ "min_max": {
+  "new-cg-d0": [
+   13.140588022541742,
+   13.140588022541742
+  ],
+  "new-cg-d7": [
+   28.44812754876032,
+   28.44812754876032
+  ],
+  "new-f4c-d0": [
+   9.918794982916056,
+   9.918794982916056
+  ],
+  "new-f4c-d7": [
+   21.448137382469312,
+   21.448137382469312
+  ],
+  "new-kept-d0": [
+   10.361211571006368,
+   10.361211571006368
+  ],
+  "new-kept-d7": [
+   37.515475133492565,
+   37.515475133492565
+  ],
+  "old-d0": [
+   6.40102221276632,
+   6.40102221276632
+  ],
+  "old-d7": [
+   19.306681736093598,
+   19.306681736093598
+  ],
+  "warmup-cg": [
+   7.820776600633656,
+   7.820776600633656
+  ],
+  "warmup-f4c": [
+   16.749581526328214,
+   16.749581526328214
+  ],
+  "warmup-kept": [
+   18.582212575202657,
+   18.582212575202657
+  ]
+ },
+ "compare_new_minus_old": {
+  "new_cg": {
+   "d7": {
+    "old_mean_tps": 19.307,
+    "new_mean_tps": 28.448,
+    "delta_mean_tps": 9.141,
+    "delta_mean_rel": 0.4735,
+    "old_best_tps": 19.307,
+    "new_best_tps": 28.448,
+    "delta_best_tps": 9.141,
+    "old_ms_per_step": 414.357,
+    "new_ms_per_step": 281.215,
+    "delta_ms_per_step": 133.142,
+    "largest_within_arm_spread_rel": 0,
+    "resolves_above_arm_spread": true
+   },
+   "d0": {
+    "old_mean_tps": 6.401,
+    "new_mean_tps": 13.141,
+    "delta_mean_tps": 6.74,
+    "delta_mean_rel": 1.053,
+    "old_best_tps": 6.401,
+    "new_best_tps": 13.141,
+    "delta_best_tps": 6.74,
+    "old_ms_per_step": 1249.805,
+    "new_ms_per_step": 608.782,
+    "delta_ms_per_step": 641.023,
+    "largest_within_arm_spread_rel": 0,
+    "resolves_above_arm_spread": true
+   }
+  },
+  "new_f4c": {
+   "d7": {
+    "old_mean_tps": 19.307,
+    "new_mean_tps": 21.448,
+    "delta_mean_tps": 2.141,
+    "delta_mean_rel": 0.1109,
+    "old_best_tps": 19.307,
+    "new_best_tps": 21.448,
+    "delta_best_tps": 2.141,
+    "old_ms_per_step": 414.357,
+    "new_ms_per_step": 372.995,
+    "delta_ms_per_step": 41.362,
+    "largest_within_arm_spread_rel": 0,
+    "resolves_above_arm_spread": true
+   },
+   "d0": {
+    "old_mean_tps": 6.401,
+    "new_mean_tps": 9.919,
+    "delta_mean_tps": 3.518,
+    "delta_mean_rel": 0.5496,
+    "old_best_tps": 6.401,
+    "new_best_tps": 9.919,
+    "delta_best_tps": 3.518,
+    "old_ms_per_step": 1249.805,
+    "new_ms_per_step": 806.533,
+    "delta_ms_per_step": 443.272,
+    "largest_within_arm_spread_rel": 0,
+    "resolves_above_arm_spread": true
+   }
+  },
+  "new_kept": {
+   "d7": {
+    "old_mean_tps": 19.307,
+    "new_mean_tps": 37.515,
+    "delta_mean_tps": 18.208,
+    "delta_mean_rel": 0.9431,
+    "old_best_tps": 19.307,
+    "new_best_tps": 37.515,
+    "delta_best_tps": 18.208,
+    "old_ms_per_step": 414.357,
+    "new_ms_per_step": 213.248,
+    "delta_ms_per_step": 201.109,
+    "largest_within_arm_spread_rel": 0,
+    "resolves_above_arm_spread": true
+   },
+   "d0": {
+    "old_mean_tps": 6.401,
+    "new_mean_tps": 10.361,
+    "delta_mean_tps": 3.96,
+    "delta_mean_rel": 0.6187,
+    "old_best_tps": 6.401,
+    "new_best_tps": 10.361,
+    "delta_best_tps": 3.96,
+    "old_ms_per_step": 1249.805,
+    "new_ms_per_step": 772.126,
+    "delta_ms_per_step": 477.679,
+    "largest_within_arm_spread_rel": 0,
+    "resolves_above_arm_spread": true
+   }
+  }
+ },
+ "ids_sha": {
+  "new-cg-d0": [
+   "280359ac9279c7e0"
+  ],
+  "new-cg-d7": [
+   "280359ac9279c7e0"
+  ],
+  "new-f4c-d0": [
+   "280359ac9279c7e0"
+  ],
+  "new-f4c-d7": [
+   "280359ac9279c7e0"
+  ],
+  "new-kept-d0": [
+   "280359ac9279c7e0"
+  ],
+  "new-kept-d7": [
+   "280359ac9279c7e0"
+  ],
+  "old-d0": [
+   "280359ac9279c7e0"
+  ],
+  "old-d7": [
+   "280359ac9279c7e0"
+  ],
+  "warmup-cg": [
+   "280359ac9279c7e0"
+  ],
+  "warmup-f4c": [
+   "280359ac9279c7e0"
+  ],
+  "warmup-kept": [
+   "280359ac9279c7e0"
+  ]
+ },
+ "ids_identical": true,
+ "reps_per_run": {
+  "new-cg-d0": 1,
+  "new-cg-d7": 1,
+  "new-f4c-d0": 1,
+  "new-f4c-d7": 1,
+  "new-kept-d0": 1,
+  "new-kept-d7": 1,
+  "old-d0": 1,
+  "old-d7": 1,
+  "warmup-cg": 1,
+  "warmup-f4c": 1,
+  "warmup-kept": 1
+ },
+ "accepted": {
+  "new-cg-d7": [
+   54,
+   59
+  ],
+  "new-f4c-d7": [
+   54,
+   59
+  ],
+  "new-kept-d7": [
+   54,
+   59
+  ],
+  "old-d7": [
+   55,
+   55
+  ]
+ },
+ "ttft": {
+  "new-cg-d0": 15.112593167,
+  "new-cg-d7": 14.361185166999999,
+  "new-f4c-d0": 16.860196666,
+  "new-f4c-d7": 15.004405040999998,
+  "new-kept-d0": 22.4311925,
+  "new-kept-d7": 15.905997791999999,
+  "old-d0": 25.734236125,
+  "old-d7": 27.741015,
+  "warmup-cg": 16.804334750000002,
+  "warmup-f4c": 21.816719875,
+  "warmup-kept": 17.322014417000002
+ },
+ "warmup_tps": {
+  "warmup-cg": 7.820776600633656,
+  "warmup-f4c": 16.749581526328214,
+  "warmup-kept": 18.582212575202657
+ },
+ "markers": {
+  "new-cg-d0": {
+   "no_logits_graph": 0,
+   "no_logits_default": 0,
+   "logits_restored": 0,
+   "no_logits_ignored": 0
+  },
+  "new-cg-d7": {
+   "no_logits_graph": 0,
+   "no_logits_default": 0,
+   "logits_restored": 0,
+   "no_logits_ignored": 0
+  },
+  "new-f4c-d0": {
+   "no_logits_graph": 0,
+   "no_logits_default": 0,
+   "logits_restored": 0,
+   "no_logits_ignored": 0
+  },
+  "new-f4c-d7": {
+   "no_logits_graph": 0,
+   "no_logits_default": 0,
+   "logits_restored": 0,
+   "no_logits_ignored": 0
+  },
+  "new-kept-d0": {
+   "no_logits_graph": 0,
+   "no_logits_default": 0,
+   "logits_restored": 0,
+   "no_logits_ignored": 0
+  },
+  "new-kept-d7": {
+   "no_logits_graph": 0,
+   "no_logits_default": 0,
+   "logits_restored": 0,
+   "no_logits_ignored": 0
+  },
+  "old-d0": {
+   "no_logits_graph": 0,
+   "no_logits_default": 0,
+   "logits_restored": 0,
+   "no_logits_ignored": 0
+  },
+  "old-d7": {
+   "no_logits_graph": 0,
+   "no_logits_default": 0,
+   "logits_restored": 0,
+   "no_logits_ignored": 0
+  },
+  "warmup-cg": {
+   "no_logits_graph": 0,
+   "no_logits_default": 0,
+   "logits_restored": 0,
+   "no_logits_ignored": 0
+  },
+  "warmup-f4c": {
+   "no_logits_graph": 0,
+   "no_logits_default": 0,
+   "logits_restored": 0,
+   "no_logits_ignored": 0
+  },
+  "warmup-kept": {
+   "no_logits_graph": 0,
+   "no_logits_default": 0,
+   "logits_restored": 0,
+   "no_logits_ignored": 0
+  }
+ }
+}
+[22:59:18] done (failed arms: 1)
+GATE_RECORDS server-new-cg-d0 C6PROOF count=1 IQ2XXS_MV_TUNING count=1
+GATE_LINE server-new-cg-d0 IQ2XXS_MV_TUNING variant=cg smem=2176 selected=1
+GATE_RECORDS server-new-cg-d7 C6PROOF count=0 IQ2XXS_MV_TUNING count=1
+GATE_LINE server-new-cg-d7 IQ2XXS_MV_TUNING variant=cg smem=2176 selected=1
+GATE_RECORDS server-new-f16c-d0 C6PROOF count=0 IQ2XXS_MV_TUNING count=1
+GATE_LINE server-new-f16c-d0 IQ2XXS_MV_TUNING variant=f16c_oh smem=2176 selected=1
+GATE_RECORDS server-new-f16c-d7 C6PROOF count=0 IQ2XXS_MV_TUNING count=1
+GATE_LINE server-new-f16c-d7 IQ2XXS_MV_TUNING variant=f16c_oh smem=2176 selected=1
+GATE_RECORDS server-new-f16t-d0 C6PROOF count=0 IQ2XXS_MV_TUNING count=1
+GATE_LINE server-new-f16t-d0 IQ2XXS_MV_TUNING variant=f16t_oh smem=16768 selected=1
+GATE_RECORDS server-new-f16t-d7 C6PROOF count=0 IQ2XXS_MV_TUNING count=1
+GATE_LINE server-new-f16t-d7 IQ2XXS_MV_TUNING variant=f16t_oh smem=16768 selected=1
+GATE_RECORDS server-new-f4c-d0 C6PROOF count=1 IQ2XXS_MV_TUNING count=1
+GATE_LINE server-new-f4c-d0 IQ2XXS_MV_TUNING variant=f4c_oh smem=2176 selected=1
+GATE_RECORDS server-new-f4c-d7 C6PROOF count=0 IQ2XXS_MV_TUNING count=1
+GATE_LINE server-new-f4c-d7 IQ2XXS_MV_TUNING variant=f4c_oh smem=2176 selected=1
+GATE_RECORDS server-new-f4t-d0 C6PROOF count=0 IQ2XXS_MV_TUNING count=1
+GATE_LINE server-new-f4t-d0 IQ2XXS_MV_TUNING variant=f4t_oh smem=8576 selected=1
+GATE_RECORDS server-new-f4t-d7 C6PROOF count=0 IQ2XXS_MV_TUNING count=1
+GATE_LINE server-new-f4t-d7 IQ2XXS_MV_TUNING variant=f4t_oh smem=8576 selected=1
+GATE_RECORDS server-new-g64-d0 C6PROOF count=0 IQ2XXS_MV_TUNING count=1
+GATE_LINE server-new-g64-d0 IQ2XXS_MV_TUNING variant=g64_oh smem=2176 selected=1
+GATE_RECORDS server-new-g64-d7 C6PROOF count=0 IQ2XXS_MV_TUNING count=1
+GATE_LINE server-new-g64-d7 IQ2XXS_MV_TUNING variant=g64_oh smem=2176 selected=1
+GATE_RECORDS server-new-kept-d0 C6PROOF count=1 IQ2XXS_MV_TUNING count=1
+GATE_LINE server-new-kept-d0 IQ2XXS_MV_TUNING variant=cg_oh smem=2176 selected=1
+GATE_RECORDS server-new-kept-d7 C6PROOF count=0 IQ2XXS_MV_TUNING count=1
+GATE_LINE server-new-kept-d7 IQ2XXS_MV_TUNING variant=cg_oh smem=2176 selected=1
+GATE_RECORDS server-new-mk-d0 C6PROOF count=0 IQ2XXS_MV_TUNING count=1
+GATE_LINE server-new-mk-d0 IQ2XXS_MV_TUNING variant=mk_oh smem=16768 selected=1
+GATE_RECORDS server-new-mk-d7 C6PROOF count=0 IQ2XXS_MV_TUNING count=1
+GATE_LINE server-new-mk-d7 IQ2XXS_MV_TUNING variant=mk_oh smem=16768 selected=1
+GATE_RECORDS server-new-mkc-d0 C6PROOF count=0 IQ2XXS_MV_TUNING count=1
+GATE_LINE server-new-mkc-d0 IQ2XXS_MV_TUNING variant=mkc_oh smem=2176 selected=1
+GATE_RECORDS server-new-mkc-d7 C6PROOF count=0 IQ2XXS_MV_TUNING count=1
+GATE_LINE server-new-mkc-d7 IQ2XXS_MV_TUNING variant=mkc_oh smem=2176 selected=1
+GATE_RECORDS server-old-d0 C6PROOF count=0 IQ2XXS_MV_TUNING count=0
+GATE_RECORDS server-old-d7 C6PROOF count=0 IQ2XXS_MV_TUNING count=0
+GATE_RECORDS server-warmup-cg C6PROOF count=0 IQ2XXS_MV_TUNING count=1
+GATE_LINE server-warmup-cg IQ2XXS_MV_TUNING variant=cg smem=2176 selected=1
+GATE_RECORDS server-warmup-f16c C6PROOF count=0 IQ2XXS_MV_TUNING count=1
+GATE_LINE server-warmup-f16c IQ2XXS_MV_TUNING variant=f16c_oh smem=2176 selected=1
+GATE_RECORDS server-warmup-f16t C6PROOF count=0 IQ2XXS_MV_TUNING count=1
+GATE_LINE server-warmup-f16t IQ2XXS_MV_TUNING variant=f16t_oh smem=16768 selected=1
+GATE_RECORDS server-warmup-f4c C6PROOF count=0 IQ2XXS_MV_TUNING count=1
+GATE_LINE server-warmup-f4c IQ2XXS_MV_TUNING variant=f4c_oh smem=2176 selected=1
+GATE_RECORDS server-warmup-f4t C6PROOF count=0 IQ2XXS_MV_TUNING count=1
+GATE_LINE server-warmup-f4t IQ2XXS_MV_TUNING variant=f4t_oh smem=8576 selected=1
+GATE_RECORDS server-warmup-g64 C6PROOF count=0 IQ2XXS_MV_TUNING count=1
+GATE_LINE server-warmup-g64 IQ2XXS_MV_TUNING variant=g64_oh smem=2176 selected=1
+GATE_RECORDS server-warmup-kept C6PROOF count=0 IQ2XXS_MV_TUNING count=1
+GATE_LINE server-warmup-kept IQ2XXS_MV_TUNING variant=cg_oh smem=2176 selected=1
+GATE_RECORDS server-warmup-mk C6PROOF count=0 IQ2XXS_MV_TUNING count=1
+GATE_LINE server-warmup-mk IQ2XXS_MV_TUNING variant=mk_oh smem=16768 selected=1
+GATE_RECORDS server-warmup-mkc C6PROOF count=0 IQ2XXS_MV_TUNING count=1
+GATE_LINE server-warmup-mkc IQ2XXS_MV_TUNING variant=mkc_oh smem=2176 selected=1
+GATE_RECORDS results ids_identical=true count=1 ids_identical=false count=0
+GATE_TAG "tag": "new-cg-d0"
+GATE_TAG "tag": "new-cg-d7"
+GATE_TAG "tag": "new-f4c-d0"
+GATE_TAG "tag": "new-f4c-d7"
+GATE_TAG "tag": "new-kept-d0"
+GATE_TAG "tag": "new-kept-d7"
+GATE_TAG "tag": "old-d0"
+GATE_TAG "tag": "old-d7"
+GATE_TAG "tag": "warmup-cg"
+GATE_TAG "tag": "warmup-f4c"
+GATE_TAG "tag": "warmup-kept"
+r45-c11-local-gate: harness rc=1 end 2026-12-15T22:59:20Z
+GATE_PROOF new-kept-d0: C6PROOF 1, IQ2XXS_MV_TUNING 1: IQ2XXS_MV_TUNING variant=cg_oh smem=2176 selected=1
+GATE_PROOF new-cg-d0: C6PROOF 1, IQ2XXS_MV_TUNING 1: IQ2XXS_MV_TUNING variant=cg smem=2176 selected=1
+GATE_PROOF new-f16t-d0: C6PROOF 0, IQ2XXS_MV_TUNING 1: IQ2XXS_MV_TUNING variant=f16t_oh smem=16768 selected=1
+GATE_PROOF new-f16c-d0: C6PROOF 0, IQ2XXS_MV_TUNING 1: IQ2XXS_MV_TUNING variant=f16c_oh smem=2176 selected=1
+GATE_PROOF new-mk-d0: C6PROOF 0, IQ2XXS_MV_TUNING 1: IQ2XXS_MV_TUNING variant=mk_oh smem=16768 selected=1
+GATE_PROOF new-mkc-d0: C6PROOF 0, IQ2XXS_MV_TUNING 1: IQ2XXS_MV_TUNING variant=mkc_oh smem=2176 selected=1
+GATE_PROOF new-f4t-d0: C6PROOF 0, IQ2XXS_MV_TUNING 1: IQ2XXS_MV_TUNING variant=f4t_oh smem=8576 selected=1
+GATE_PROOF new-f4c-d0: C6PROOF 1, IQ2XXS_MV_TUNING 1: IQ2XXS_MV_TUNING variant=f4c_oh smem=2176 selected=1
+GATE_PROOF new-g64-d0: C6PROOF 0, IQ2XXS_MV_TUNING 1: IQ2XXS_MV_TUNING variant=g64_oh smem=2176 selected=1
+GATE_IDS new-cg-d0 ['280359ac9279c7e0']
+GATE_IDS new-cg-d7 ['280359ac9279c7e0']
+GATE_IDS new-f4c-d0 ['280359ac9279c7e0']
+GATE_IDS new-f4c-d7 ['280359ac9279c7e0']
+GATE_IDS new-kept-d0 ['280359ac9279c7e0']
+GATE_IDS new-kept-d7 ['280359ac9279c7e0']
+GATE_IDS old-d0 ['280359ac9279c7e0']
+GATE_IDS old-d7 ['280359ac9279c7e0']
+GATE_IDS warmup-cg ['280359ac9279c7e0']
+GATE_IDS warmup-f4c ['280359ac9279c7e0']
+GATE_IDS warmup-kept ['280359ac9279c7e0']
+GATE VERDICT FAIL: harness rc=1 | no single `done (failed arms: 0)` line | no new-f16t-d0 run among ['new-cg-d0', 'new-cg-d7', 'new-f4c-d0', 'new-f4c-d7', 'new-kept-d0', 'new-kept-d7', 'old-d0', 'old-d7', 'warmup-cg', 'warmup-f4c', 'warmup-kept'] | no new-f16c-d0 run among ['new-cg-d0', 'new-cg-d7', 'new-f4c-d0', 'new-f4c-d7', 'new-kept-d0', 'new-kept-d7', 'old-d0', 'old-d7', 'warmup-cg', 'warmup-f4c', 'warmup-kept'] | no new-mk-d0 run among ['new-cg-d0', 'new-cg-d7', 'new-f4c-d0', 'new-f4c-d7', 'new-kept-d0', 'new-kept-d7', 'old-d0', 'old-d7', 'warmup-cg', 'warmup-f4c', 'warmup-kept'] | no new-mkc-d0 run among ['new-cg-d0', 'new-cg-d7', 'new-f4c-d0', 'new-f4c-d7', 'new-kept-d0', 'new-kept-d7', 'old-d0', 'old-d7', 'warmup-cg', 'warmup-f4c', 'warmup-kept'] | no new-f4t-d0 run among ['new-cg-d0', 'new-cg-d7', 'new-f4c-d0', 'new-f4c-d7', 'new-kept-d0', 'new-kept-d7', 'old-d0', 'old-d7', 'warmup-cg', 'warmup-f4c', 'warmup-kept'] | no new-g64-d0 run among ['new-cg-d0', 'new-cg-d7', 'new-f4c-d0', 'new-f4c-d7', 'new-kept-d0', 'new-kept-d7', 'old-d0', 'old-d7', 'warmup-cg', 'warmup-f4c', 'warmup-kept'] | new-f16t-d0: no C6PROOF line in its server log (the kept state carries the c6 switch) | new-f16c-d0: no C6PROOF line in its server log (the kept state carries the c6 switch) | new-mk-d0: no C6PROOF line in its server log (the kept state carries the c6 switch) | new-mkc-d0: no C6PROOF line in its server log (the kept state carries the c6 switch) | new-f4t-d0: no C6PROOF line in its server log (the kept state carries the c6 switch) | new-g64-d0: no C6PROOF line in its server log (the kept state carries the c6 switch)
+r45-c11-local-gate: verdict rc=1
