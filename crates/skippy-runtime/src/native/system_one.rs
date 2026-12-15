@@ -59,12 +59,10 @@ impl StageModel {
 
         let probabilities = read_probabilities(
             self.inner.raw,
-            CanvasRead {
-                prompt_tokens,
-                canvas_tokens,
-                labels: &labels,
-                slots: &raw_slots,
-            },
+            prompt_tokens,
+            canvas_tokens,
+            &labels,
+            &raw_slots,
             cancellation,
         )?;
         let mut offset = 0usize;
@@ -106,25 +104,22 @@ impl StageModel {
     }
 }
 
-struct CanvasRead<'a> {
-    prompt_tokens: &'a [i32],
-    canvas_tokens: &'a [i32],
-    labels: &'a [i32],
-    slots: &'a [skippy_ffi::SystemOneSlot],
-}
-
 fn read_probabilities(
     model: *mut skippy_ffi::Model,
-    request: CanvasRead<'_>,
+    prompt_tokens: &[i32],
+    canvas_tokens: &[i32],
+    labels: &[i32],
+    slots: &[skippy_ffi::SystemOneSlot],
     cancellation: DecisionCancellation<'_>,
 ) -> Result<Vec<f32>> {
-    let mut probabilities = vec![0.0_f32; request.labels.len()];
+    let mut probabilities = vec![0.0_f32; labels.len()];
     let mut output_count = 0usize;
     let mut error = ptr::null_mut();
-    let cancellable = cancellation
-        .is_enabled()
-        .then(skippy_ffi::skippy_system_one_read_cancellable_fn)
-        .flatten();
+    let enabled = cancellation.is_enabled();
+    let cancellable = skippy_ffi::skippy_system_one_read_cancellable_fn();
+    // The native side reads a NULL abort callback as "never cancelled", so the
+    // cancellable entry point also serves reads without a probe; the legacy
+    // entry point remains for runtimes that do not export it.
     // SAFETY: the request buffers, model and cancellation probe are live
     // throughout the synchronized native call.
     let status = unsafe {
@@ -132,33 +127,41 @@ fn read_probabilities(
             crate::native_timing::timed("skippy_system_one_read_cancellable", || {
                 read(
                     model,
-                    request.prompt_tokens.as_ptr(),
-                    request.prompt_tokens.len(),
-                    request.canvas_tokens.as_ptr(),
-                    request.canvas_tokens.len(),
-                    request.labels.as_ptr(),
-                    request.labels.len(),
-                    request.slots.as_ptr(),
-                    request.slots.len(),
+                    prompt_tokens.as_ptr(),
+                    prompt_tokens.len(),
+                    canvas_tokens.as_ptr(),
+                    canvas_tokens.len(),
+                    labels.as_ptr(),
+                    labels.len(),
+                    slots.as_ptr(),
+                    slots.len(),
                     probabilities.as_mut_ptr(),
                     probabilities.len(),
                     &mut output_count,
-                    Some(crate::DecisionCancellation::native_cancelled),
-                    cancellation.native_user_data(),
+                    if enabled {
+                        Some(crate::DecisionCancellation::native_cancelled)
+                    } else {
+                        None
+                    },
+                    if enabled {
+                        cancellation.native_user_data()
+                    } else {
+                        ptr::null_mut()
+                    },
                     &mut error,
                 )
             })
         } else {
             native_call!(skippy_system_one_read(
                 model,
-                request.prompt_tokens.as_ptr(),
-                request.prompt_tokens.len(),
-                request.canvas_tokens.as_ptr(),
-                request.canvas_tokens.len(),
-                request.labels.as_ptr(),
-                request.labels.len(),
-                request.slots.as_ptr(),
-                request.slots.len(),
+                prompt_tokens.as_ptr(),
+                prompt_tokens.len(),
+                canvas_tokens.as_ptr(),
+                canvas_tokens.len(),
+                labels.as_ptr(),
+                labels.len(),
+                slots.as_ptr(),
+                slots.len(),
                 probabilities.as_mut_ptr(),
                 probabilities.len(),
                 &mut output_count,
