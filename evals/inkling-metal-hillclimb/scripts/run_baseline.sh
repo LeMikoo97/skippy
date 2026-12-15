@@ -28,10 +28,17 @@ LB="$W/build/bin/llama-bench"
 for d in 0 4096 16384; do
   "$LB" -m "$M" -ngl 999 -fa 1 -p 0 -n 128 -d "$d" -r 3 -o csv 2>>"$OUT/llama-bench-tg.err" | tail -n 1 | awk -F, -v d="$d" '{gsub(/"/,""); print "INKLING_TG depth=" d " tok_s=" $(NF-1)}'
 done
-# Same-binary A/B: INKLING_AB_ENV="NAME=value ..." reruns tg128 with those variables set.
+# Same-binary A/B: INKLING_AB_ENV="NAME=value ...;NAME=value ..." reruns tg128 and a 2-row verify
+# once per ';'-separated arm with those variables set, alternating with the default build twice.
 if [[ -n "${INKLING_AB_ENV:-}" ]]; then
-  for d in 0 4096; do
-    env $INKLING_AB_ENV "$LB" -m "$M" -ngl 999 -fa 1 -p 0 -n 128 -d "$d" -r 3 -o csv 2>>"$OUT/llama-bench-tg.err" | tail -n 1 | awk -F, -v d="$d" -v ab="$INKLING_AB_ENV" '{gsub(/"/,""); print "INKLING_TG_AB env=" ab " depth=" d " tok_s=" $(NF-1)}'
+  ab_arms=()
+  while IFS= read -r arm; do [[ -n "$arm" ]] && ab_arms+=("$arm"); done < <(printf '%s\n' "$INKLING_AB_ENV" | tr ';' '\n')
+  for r in 1 2; do
+    for arm in "DEFAULT=1" "${ab_arms[@]}"; do
+      tg=$(env $arm "$LB" -m "$M" -ngl 999 -fa 1 -p 0 -n 128 -r 3 -o csv 2>>"$OUT/llama-bench-tg.err" | tail -n 1 | awk -F, '{gsub(/"/,""); print $(NF-1)}')
+      v2=$(env $arm "$LB" -m "$M" -ngl 999 -fa 1 -p 2 -n 0 -d 1024 -r 3 -o csv 2>>"$OUT/llama-bench-tg.err" | tail -n 1 | awk -F, '{gsub(/"/,""); print $(NF-1)}')
+      echo "INKLING_TG_AB round=$r env=[$arm] tg128_tok_s=$tg verify2_tok_s=$v2"
+    done
   done
 fi
 # Verify-cost curve: one batch of k rows at 1K depth is what a k-row speculation verify costs.

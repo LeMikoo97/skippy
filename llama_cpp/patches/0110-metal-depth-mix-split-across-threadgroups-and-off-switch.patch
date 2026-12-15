@@ -1,0 +1,99 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Skippy CI <ci@skippy.local>
+Date: Tue, 15 Dec 2026 13:12:20 +1100
+Subject: [PATCH] metal: depth-mix split across threadgroups, and an off switch
+
+GGML_METAL_DEPTH_MIX_SPLIT=n spreads one (query, token) over n threadgroups:
+each computes the full scores and writes 1/n of the output, so a single-token
+mix is not confined to one core. GGML_METAL_DEPTH_MIX_DISABLE turns the fusion
+off for same-binary A/B.
+---
+ ggml/src/ggml-metal/ggml-metal-fusion.cpp | 5 +++++
+ ggml/src/ggml-metal/ggml-metal-impl.h     | 1 +
+ ggml/src/ggml-metal/ggml-metal-ops.cpp    | 5 ++++-
+ ggml/src/ggml-metal/kernels/misc.metal    | 6 +++++-
+ 4 files changed, 15 insertions(+), 2 deletions(-)
+
+diff --git a/ggml/src/ggml-metal/ggml-metal-fusion.cpp b/ggml/src/ggml-metal/ggml-metal-fusion.cpp
+index 639e8be02..1770d14d7 100644
+--- a/ggml/src/ggml-metal/ggml-metal-fusion.cpp
++++ b/ggml/src/ggml-metal/ggml-metal-fusion.cpp
+@@ -772,6 +772,11 @@ static bool ggml_metal_fusion_check_depth_mix(
+         const int                     * node_idxs,
+               int                       idx,
+               ggml_metal_fusion_mode    mode) {
++    static const bool disabled = getenv("GGML_METAL_DEPTH_MIX_DISABLE") != nullptr;
++    if (disabled) {
++        return false;
++    }
++
+     const int n = (int) fusion->ops.size();
+     if (n != 4 && n != 5) {
+         return false;
+diff --git a/ggml/src/ggml-metal/ggml-metal-impl.h b/ggml/src/ggml-metal/ggml-metal-impl.h
+index e064d16d6..c960b2a55 100644
+--- a/ggml/src/ggml-metal/ggml-metal-impl.h
++++ b/ggml/src/ggml-metal/ggml-metal-impl.h
+@@ -831,6 +831,7 @@ typedef struct {
+     int32_t  n_a;    // states read from the stack (a)
+     int32_t  n_b;    // states read from the block (b), 0 without a concat
+     float    scale;  // soft_max scale
++    int32_t  n_split; // threadgroups sharing one (query, token): each writes 1/n_split of out
+     uint64_t nba1;   // stack row stride (bytes)
+     uint64_t nba2;   // stack token stride
+     uint64_t nbb1;
+diff --git a/ggml/src/ggml-metal/ggml-metal-ops.cpp b/ggml/src/ggml-metal/ggml-metal-ops.cpp
+index 76358905e..0f5ecfbf0 100644
+--- a/ggml/src/ggml-metal/ggml-metal-ops.cpp
++++ b/ggml/src/ggml-metal/ggml-metal-ops.cpp
+@@ -7118,11 +7118,14 @@ int ggml_metal_op_depth_mix(ggml_metal_op_t ctx, int idx) {
+     float scale = 1.0f;
+     memcpy(&scale, (const float *) sm->op_params + 0, sizeof(float));
+ 
++    static const int n_split = std::max(1, getenv("GGML_METAL_DEPTH_MIX_SPLIT") ? atoi(getenv("GGML_METAL_DEPTH_MIX_SPLIT")) : 1);
++
+     ggml_metal_kargs_depth_mix args = {
+         /*.ne0   =*/ (int32_t) states->ne[0],
+         /*.n_a   =*/ (int32_t) a->ne[1],
+         /*.n_b   =*/ cat ? (int32_t) b->ne[1] : 0,
+         /*.scale =*/ scale,
++        /*.n_split =*/ n_split,
+         /*.nba1  =*/ a->nb[1],
+         /*.nba2  =*/ a->nb[2],
+         /*.nbb1  =*/ b->nb[1],
+@@ -7143,7 +7146,7 @@ int ggml_metal_op_depth_mix(ggml_metal_op_t ctx, int idx) {
+     ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(out), 4);
+     ggml_metal_encoder_set_threadgroup_memory_size(enc, pipeline.smem, 0);
+ 
+-    ggml_metal_encoder_dispatch_threadgroups(enc, (int) q->ne[1], (int) states->ne[2], 1, 256, 1, 1);
++    ggml_metal_encoder_dispatch_threadgroups(enc, (int) q->ne[1], (int) states->ne[2], n_split, 256, 1, 1);
+ 
+     ctx->count_fusions(fusion);
+ 
+diff --git a/ggml/src/ggml-metal/kernels/misc.metal b/ggml/src/ggml-metal/kernels/misc.metal
+index 7c1b0c321..68b7b155c 100644
+--- a/ggml/src/ggml-metal/kernels/misc.metal
++++ b/ggml/src/ggml-metal/kernels/misc.metal
+@@ -700,6 +700,10 @@ kernel void kernel_depth_mix_f32(
+     const int iq = tgpig.x;
+     const int it = tgpig.y;
+     const int E  = args.ne0;
++    // this threadgroup writes out[e0, e1); every threadgroup computes the full scores
++    const int per = (E + args.n_split - 1)/args.n_split;
++    const int e0  = tgpig.z*per;
++    const int e1  = min(E, e0 + per);
+     const int S  = args.n_a + args.n_b;
+ 
+     device const float * q = (device const float *) (src_q + iq*args.nbq1 + it*args.nbq2);
+@@ -753,7 +757,7 @@ kernel void kernel_depth_mix_f32(
+     const float inv = 1.0f/denom;
+ 
+     device float * out = (device float *) (dst + iq*args.nb1 + it*args.nb2);
+-    for (int e = tpitg; e < E; e += ntg) {
++    for (int e = e0 + tpitg; e < e1; e += ntg) {
+         float v = 0.0f;
+         for (int s = 0; s < S; ++s) {
+             device const float * row = s < args.n_a
+-- 
+2.54.0 (Apple Git-157)
+
