@@ -602,6 +602,15 @@ source - INFERRED to be the deployed behaviour). The co-tenant of the M6 a is ne
 - Records: result file `record/results/m6bns-c7-m6b-5e0f86e6a4a8.json` (written once, exported to MLflow once); the trail `record/decision-trail-m6b-nospec.tsv`
   (round zero = the job's `old-d0` arm, then round 37); Part B; the ledger. The same candidate on the M3 Ultra: REVERT, -15.282 pct (the Round 34 c7 bullet above).
 
+## Round 38 (registered in Part A 2026-12-15T00:16:27Z before the spec and the submit; the job submitted once 2026-12-15T00:20:08Z as `job_vkfmws6z68dqa6z`, running since 00:22:22Z on the M6 a `macmini-gq7vhw`): the M6 b no-speculation climb, M6B-NS - round c11, the host-side call-stack profile
+
+A PROFILE round, no patch, no verdict, nothing kept: where the encode time of a decode step goes on the M6. The c11 spec with exactly
+three differences (the job name; `target.nodes` = both M6 nodes from `tools/m6_target.py`, whichever is free first; `node_hw` M6-24GB).
+Hypothesis (INFERRED): at least 50 pct of the non-idle samples are in the backend's own per-node code. P3 on the M6 b against the
+standing 33.510 tok/s (the kept-d0 arm of round 37); on the M6 a not applied - no number of this climb exists there - and the unsampled
+control arm carries the neutrality check. Read with `tools/m6bns_c11.py 11 --write`; the verdict is recorded only. The standing number
+of the M6 b stays **33.510 tok/s = +7.728 pct** over its baseline (31.106).
+
 ## Round 29: the flash-attention vec row at the fleet point (decided on all three devices)
 
 Step 1 swept that setting on the attention kernel alone, per GPU generation, under a

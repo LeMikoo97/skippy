@@ -127,7 +127,7 @@ def rounds(o):
         m['device/gpu_family'] = f((o.get('families') or [None])[0])
         m['device/kv_dtype'] = f((o.get('dtypes') or [None])[0])
         m['valid'] = 1.0 if o.get('state') == 'MEASURED' else 0.0
-    elif k == 'm3uns-c11':
+    elif k in ('m3uns-c11', 'm6bns-c11'):        # round 34 c11 on the M3 Ultra; round 38 c11 on the M6 (tools/m6bns_c11.py)
         # round 34 c11: the host-side call-stack PROFILE at depth 0 (tools/m3uns_c11.py writes the file); a profile round: no verdict
         f = lambda x: 0.0 if x is None else float(x)      # noqa: E731
         p = o.get('plain') or {}
@@ -282,6 +282,8 @@ PROTOCOL = {'ab': 'ctx 4096, 64 greedy tokens, depth 7, reps 3, arms x 6, ids 28
                          'fusion table, graph optimizer, bf16 disabled), base the control, ids 280359ac9279c7e0',
              'm3uns-c11': 'ctx 4096, 64 greedy tokens, depth 0 (no speculation), plain arm x 6, base the control x 2 (the kept switch '+
                          'alone), a PROFILE round: three host call-stack samples of the server during plain-arm decodes, no verdict, ids 280359ac9279c7e0',
+             'm6bns-c11': 'ctx 4096, 64 greedy tokens, depth 0 (no speculation), plain arm x 6, base the control x 2 (the kept switch '+
+                         'alone), the host-side call-stack PROFILE on the M6 (round 38, both nodes): three samples, no verdict, ids 280359ac9279c7e0',
              'm3uns-c9': 'ctx 4096, 64 greedy tokens, depth 0 (no speculation), plain arm x 6, 16 arms x 2 (the kept switch plus one knob each), base the control, '
                          'ids 280359ac9279c7e0'}
 
