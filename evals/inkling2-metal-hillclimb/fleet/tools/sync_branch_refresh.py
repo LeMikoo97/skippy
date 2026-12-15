@@ -23,7 +23,7 @@ DST = SRC + '/sync-main'
 SUB = 'evals/inkling2-metal-hillclimb/fleet'
 BRANCH = 'inkling2-fleet-sync'
 BUNDLES = ['8f4a1385f678', 'e2416e016c21', 'a92194836670', 'b4c2f1b83a40', 'ea305f2f17bf', '717266a92ae1',
-               'e56817b4c437', '0695fccd2497', '8e12995bd9f6', '1f27d40bb9c0', '5e0f86e6a4a8', 'a09550286976', '0051d6e449fd', '1438f6545bed']   # 0051d6e449fd = round 34 c12 (the c6 order + dspark-c12-tuning-log.patch LAST)   # round 27, round 30, the round-29 sweep, round 29 step 2, round 31, round 33 (copied once its directory exists); round 34 c2 (the depth-0 profile job); round 36 r0 (the M1 Ultra measurement-building job); round 34 c5 (the FA vec decode-configuration sweep: the c2 bundle plus dspark-favec-knob.patch LAST); round 34 c6 (the dispatch class: the c1 bundle plus dspark-c6-dispatch.patch LAST, behind GGML_METAL_C6_DISPATCH)   # round 34 c7 (the residual query mix in ONE dispatch behind GGML_METAL_C7_MIX: the c6 bundle plus dspark-c7-mix.patch LAST)
+               'e56817b4c437', '0695fccd2497', '8e12995bd9f6', '1f27d40bb9c0', '5e0f86e6a4a8', 'a09550286976', '0051d6e449fd', '1438f6545bed', 'bf31eb1f8305', '41ad949f4e90']   # bf31eb1f8305 = round 42 c5 first bundle (the patch draft that did not compile; history); 41ad949f4e90 = round 42 c5 (the a09550286976 stack plus dspark-mulmv-shape.patch LAST)   # 0051d6e449fd = round 34 c12 (the c6 order + dspark-c12-tuning-log.patch LAST)   # round 27, round 30, the round-29 sweep, round 29 step 2, round 31, round 33 (copied once its directory exists); round 34 c2 (the depth-0 profile job); round 36 r0 (the M1 Ultra measurement-building job); round 34 c5 (the FA vec decode-configuration sweep: the c2 bundle plus dspark-favec-knob.patch LAST); round 34 c6 (the dispatch class: the c1 bundle plus dspark-c6-dispatch.patch LAST, behind GGML_METAL_C6_DISPATCH)   # round 34 c7 (the residual query mix in ONE dispatch behind GGML_METAL_C7_MIX: the c6 bundle plus dspark-c7-mix.patch LAST)
 # <directory> -> the files of the local correctness check that are carried: the runner and its logs
 LOCAL_CHECKS = {'r29-local': ('run.sh', 'correctness1.log', 'correctness2.log',
                               'correctness1-failed-launch.log', 'correctness1-failed-launch2.log',
@@ -66,6 +66,9 @@ LOCAL_CHECKS = {'r29-local': ('run.sh', 'correctness1.log', 'correctness2.log',
                 'r34-local/gate-m6c3': ('run.sh', 'verdict.py', 'correctness.log', 'verdict-c3.log'),
                 # the round-41 c4 gate (the seven environment arms of the iq2_xxs variant job's configuration, one repetition): the runner and the passing log
                 'r34-local/gate-m6c4': ('run.sh', 'correctness.log'),
+                # the round-42 c5 gate (the six thread-shape arms of the small-K dense q8_0 GEMV job's configuration, one repetition): the runner,
+                # the passing log and the log of the first attempt (the bundle whose patch draft did not compile; history)
+                'r34-local/gate-m6c5': ('run.sh', 'correctness.log', 'correctness-attempt1.log'),
                 # the round-36 r0 gate (the job's configuration with one repetition and a one-minute sustained warm-up): the runner only - the
                 # passing log is NOT carried: its 'state' lines name the processes of the local machine (the derived harness is in the bundle)
                 'r36-local/gate': ('run.sh',),

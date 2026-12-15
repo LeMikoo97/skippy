@@ -46,6 +46,7 @@ R, L = ROOT + '/record/results/', ROOT + '/job-logs/'
 GATE_LOG = ROOT + '/r34-local/gate/correctness.log'
 REF_ID = '280359ac9279c7e0'
 NAME = 'skippy-inkling2-m6bns-c%d-m6b-'
+DEAD = ('failed', 'cancelled', 'canceled', 'error', 'timeout', 'lost', 'dead')     # the end states save_logs.sh copies
 KIND = 'm6bns-profile'
 SUFFIXES = ['', '-r2', '-r3', '-r4', '-r5', '-r6']
 PLAIN = ['sweep-d0' + s for s in SUFFIXES]
@@ -501,6 +502,11 @@ def job_of(n):
     p = ROOT + '/fleet-jobs-all.json'
     js = json.load(open(p)) if os.path.exists(p) else []
     js = [j for j in js if j['name'].startswith(NAME % n)]
+    # a job that ended in a failure is no measurement: it is never the job a round is read from while a job of the
+    # name did not fail (round 42: three jobs share the name, two FAILED at the build, the re-run among them)
+    live = [j for j in js if j.get('status') not in DEAD]
+    if live:
+        js = live
     reruns = [j for j in js if j.get('rerun_of')]
     if reruns:
         return reruns[-1], True

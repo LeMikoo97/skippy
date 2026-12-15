@@ -1,0 +1,55 @@
+[out] PRESTAGE: models directory = /Users/gi/Library/Application Support/jianyang/work/run_6xng4ckbp6ajj36/artifacts/models, cache = /Users/gi/.cache/skippy-inkling2-hillclimb/models
+[out] PRESTAGE: staged Inkling-2-Mini-AD-IQ2_M.gguf by clone from /Users/gi/.cache/skippy-inkling2-hillclimb/models
+[out] PRESTAGE: staged dspark-Inkling-2-Mini-Q8_0.gguf by clone from /Users/gi/.cache/skippy-inkling2-hillclimb/models
+[out] total 17908112
+[out] drwxr-xr-x  4 gi  staff         128 Dec 15 05:48 .
+[out] drwxr-xr-x  3 gi  staff          96 Dec 15 05:48 ..
+[out] -rw-r--r--  1 gi  staff   503857696 Dec  8 12:36 dspark-Inkling-2-Mini-Q8_0.gguf
+[out] -rw-r--r--  1 gi  staff  8665091680 Dec  8 12:36 Inkling-2-Mini-AD-IQ2_M.gguf
+[out] bootstrap: just present (/opt/homebrew/bin/just)
+[out] bootstrap: cmake present (/opt/homebrew/bin/cmake)
+[out] bootstrap: ninja present (/opt/homebrew/bin/ninja)
+[err] info: using existing install for 1.99.1-aarch64-apple-darwin
+[err] info: the active toolchain `1.99.1-aarch64-apple-darwin` has been installed
+[err] info: it's active because: overridden by '/Users/gi/Library/Application Support/jianyang/work/run_6xng4ckbp6ajj36/workspace/skippy/rust-toolchain.toml'
+[out] cargo 1.99.1 (5f94df478 2026-08-27)
+[out] rustc 1.99.1 (58cf8f9c3 2026-10-13)
+[out] just 1.59.0
+[out] cmake version 4.5.1
+[out] Xcode 27.1
+[out] Build version 27A9275
+[out] [13:48:46] preparing the pinned llama.cpp tree
+[out] [13:49:20] OLD = the repository's own queue at the pinned revision (no bundle patches in the base)
+[out] [13:49:20] building the kept-stack server
+[out] [13:49:31] FATAL: build failed
+[out] make[2]: *** Waiting for unfinished jobs....
+[out] make[3]: *** [src/CMakeFiles/llama-clef-template.dir/__/common/jinja/lexer.cpp.o] Error 2
+[out] make[3]: *** [ggml/src/CMakeFiles/ggml-base.dir/ggml.c.o] Error 2
+[out] make[3]: *** Waiting for unfinished jobs....
+[out] make[2]: *** [src/CMakeFiles/llama-clef-template.dir/all] Error 2
+[out] sccache: error: path must be shorter than SUN_LEN
+[out] sccache: error: path must be shorter than SUN_LEN
+[out] make[3]: *** [vendor/cpp-httplib/CMakeFiles/cpp-httplib.dir/httplib.cpp.o] Error 2
+[out] make[2]: *** [vendor/cpp-httplib/CMakeFiles/cpp-httplib.dir/all] Error 2
+[out] -- UI: downloading from b13058: https://huggingface.co/buckets/ggml-org/llama-ui/resolve/b13058/dist.tar.gz
+[out] make[3]: *** [common/CMakeFiles/llama-common-base.dir/build-info.cpp.o] Error 2
+[out] make[2]: *** [common/CMakeFiles/llama-common-base.dir/all] Error 2
+[out] [  2%] Building C object ggml/src/CMakeFiles/ggml-base.dir/ggml-alloc.c.o
+[out] [  2%] Building CXX object ggml/src/CMakeFiles/ggml-base.dir/ggml-backend.cpp.o
+[out] [  2%] Building CXX object ggml/src/CMakeFiles/ggml-base.dir/ggml.cpp.o
+[out] sccache: error: path must be shorter than SUN_LEN
+[out] sccache: error: path must be shorter than SUN_LEN
+[out] sccache: error: path must be shorter than SUN_LEN
+[out] make[3]: *** [ggml/src/CMakeFiles/ggml-base.dir/ggml-alloc.c.o] Error 2
+[out] make[3]: *** [ggml/src/CMakeFiles/ggml-base.dir/ggml-backend.cpp.o] Error 2
+[out] make[3]: *** [ggml/src/CMakeFiles/ggml-base.dir/ggml.cpp.o] Error 2
+[out] make[2]: *** [ggml/src/CMakeFiles/ggml-base.dir/all] Error 2
+[out] -- UI: download dist.tar.gz.sha256 from b13058 failed: "HTTP response code said error"
+[out] -- UI: downloading from latest: https://huggingface.co/buckets/ggml-org/llama-ui/resolve/latest/dist.tar.gz
+[out] -- UI: archive verified and extracted
+[out] -- UI: HF download succeeded, stamp updated (ggml-org/llama-ui|b13058, resolved: latest)
+[out] -- UI: embedded 302 assets
+[out] [  2%] Built target llama-ui-assets
+[out] make[1]: *** [tools/server/CMakeFiles/llama-server.dir/rule] Error 2
+[out] make: *** [llama-server] Error 2
+[out] ab rc=1

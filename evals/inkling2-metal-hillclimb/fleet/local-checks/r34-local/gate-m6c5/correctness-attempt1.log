@@ -1,0 +1,63 @@
+r42-c5-local-gate: start 2026-12-15T13:05:12Z checkout 233f13670ee78b52c272708bb5afbd9f279e83dd, harness bb206545ee64b985498ca7364d2d69aadcd20ac986d05e133366752c13e921f3, patches: 17
+[13:05:12] preparing the pinned llama.cpp tree
+[13:05:17] OLD = the repository's own queue at the pinned revision (no bundle patches in the base)
+[13:05:17] building the kept-stack server
+[13:05:41] rpath check bin-old: dyld[77018]: <4CA4E21C-43B7-3F89-ADA4-AC3447EC33E1> /Users/jdumay/skippy-fleet-hillclimb/r34-local/gate-m6c5/out/bin-old/libggml-metal.1.dylib
+[13:05:41] applying the candidate patch dspark-opprofile.patch
+[13:05:41] applying the candidate patch dspark-fusionstats.patch
+[13:05:41] applying the candidate patch dspark-chunking.patch
+[13:05:41] applying the candidate patch dspark-unfused.patch
+[13:05:41] applying the candidate patch dspark-classrun.patch
+[13:05:41] applying the candidate patch dspark-fusion3d.patch
+[13:05:41] applying the candidate patch dspark-widebin.patch
+[13:05:41] applying the candidate patch dspark-ctltanh.patch
+[13:05:41] applying the candidate patch dspark-relbias.patch
+[13:05:41] applying the candidate patch dspark-mixtail.patch
+[13:05:41] applying the candidate patch dspark-convstore.patch
+[13:05:41] applying the candidate patch dspark-iq2kernel-cgoh.patch
+[13:05:41] applying the candidate patch dspark-iq2xxs-m1-default.patch
+[13:05:41] applying the candidate patch dspark-iq2xxs-m2-default.patch
+[13:05:41] applying the candidate patch dspark-c6-dispatch.patch
+[13:05:41] applying the candidate patch dspark-c8-layout.patch
+[13:05:41] applying the candidate patch dspark-mulmv-shape.patch
+[13:05:41] building the candidate server (incremental: same build tree)
+[13:05:43] FATAL: build failed
+/Users/jdumay/skippy-fleet-hillclimb/sync-main/.deps/llama.cpp/ggml/src/ggml-metal/ggml-metal-device.cpp:1295:9: error: 'case' statement not in switch statement
+ 1295 |         case GGML_TYPE_Q4_K:
+      |         ^
+/Users/jdumay/skippy-fleet-hillclimb/sync-main/.deps/llama.cpp/ggml/src/ggml-metal/ggml-metal-device.cpp:1299:15: error: 'break' statement not in loop or switch statement
+ 1299 |             } break;
+      |               ^
+/Users/jdumay/skippy-fleet-hillclimb/sync-main/.deps/llama.cpp/ggml/src/ggml-metal/ggml-metal-device.cpp:1300:9: error: 'case' statement not in switch statement
+ 1300 |         case GGML_TYPE_Q5_K:
+      |         ^
+/Users/jdumay/skippy-fleet-hillclimb/sync-main/.deps/llama.cpp/ggml/src/ggml-metal/ggml-metal-device.cpp:1304:15: error: 'break' statement not in loop or switch statement
+ 1304 |             } break;
+      |               ^
+/Users/jdumay/skippy-fleet-hillclimb/sync-main/.deps/llama.cpp/ggml/src/ggml-metal/ggml-metal-device.cpp:1305:9: error: 'case' statement not in switch statement
+ 1305 |         case GGML_TYPE_Q6_K:
+      |         ^
+/Users/jdumay/skippy-fleet-hillclimb/sync-main/.deps/llama.cpp/ggml/src/ggml-metal/ggml-metal-device.cpp:1309:15: error: 'break' statement not in loop or switch statement
+ 1309 |             } break;
+      |               ^
+/Users/jdumay/skippy-fleet-hillclimb/sync-main/.deps/llama.cpp/ggml/src/ggml-metal/ggml-metal-device.cpp:1310:9: error: 'case' statement not in switch statement
+ 1310 |         case GGML_TYPE_IQ2_XXS:
+      |         ^
+/Users/jdumay/skippy-fleet-hillclimb/sync-main/.deps/llama.cpp/ggml/src/ggml-metal/ggml-metal-device.cpp:1325:15: error: 'break' statement not in loop or switch statement
+ 1325 |             } break;
+      |               ^
+fatal error: too many errors emitted, stopping now [-ferror-limit=]
+1 warning and 20 errors generated.
+make[3]: *** [ggml/src/ggml-metal/CMakeFiles/ggml-metal.dir/ggml-metal-device.cpp.o] Error 1
+make[2]: *** [ggml/src/ggml-metal/CMakeFiles/ggml-metal.dir/all] Error 2
+make[1]: *** [tools/server/CMakeFiles/llama-server.dir/rule] Error 2
+make: *** [llama-server] Error 2
+GATE_RECORDS results ids_identical=true count=0 ids_identical=false count=0
+r42-c5-local-gate: harness rc=1 end 2026-12-15T13:05:43Z
+GATE_PROOF new-sk1-d0: C6PROOF 0, MUL_MV_TUNING 0: 
+GATE_PROOF new-sk1r4-d0: C6PROOF 0, MUL_MV_TUNING 0: 
+GATE_PROOF new-sk1r8-d0: C6PROOF 0, MUL_MV_TUNING 0: 
+GATE_PROOF new-sk2-d0: C6PROOF 0, MUL_MV_TUNING 0: 
+GATE_PROOF new-sk2r4-d0: C6PROOF 0, MUL_MV_TUNING 0: 
+GATE VERDICT FAIL: harness rc=1 | FATAL in the harness output | no single `done (failed arms: 0)` line | no RAWRESULT record | no old-d0 run among [] | no new-kept-d0 run among [] | no new-sk1-d0 run among [] | no new-sk1r4-d0 run among [] | no new-sk1r8-d0 run among [] | no new-sk2-d0 run among [] | no new-sk2r4-d0 run among [] | new-sk1-d0: no C6PROOF line in its server log (the kept state carries the c6 switch) | new-sk1-d0: no MUL_MV_TUNING proof line in its server log | new-sk1r4-d0: no C6PROOF line in its server log (the kept state carries the c6 switch) | new-sk1r4-d0: no MUL_MV_TUNING proof line in its server log | new-sk1r8-d0: no C6PROOF line in its server log (the kept state carries the c6 switch) | new-sk1r8-d0: no MUL_MV_TUNING proof line in its server log | new-sk2-d0: no C6PROOF line in its server log (the kept state carries the c6 switch) | new-sk2-d0: no MUL_MV_TUNING proof line in its server log | new-sk2r4-d0: no C6PROOF line in its server log (the kept state carries the c6 switch) | new-sk2r4-d0: no MUL_MV_TUNING proof line in its server log
+r42-c5-local-gate: verdict rc=1

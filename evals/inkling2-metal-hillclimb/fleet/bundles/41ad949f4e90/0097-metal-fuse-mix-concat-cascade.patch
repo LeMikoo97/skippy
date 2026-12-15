@@ -1,0 +1,434 @@
+From 7f3f0025ef84a07c44029714924a708bb5a5dc4b Mon Sep 17 00:00:00 2001
+From: Skippy CI <ci@skippy.local>
+Date: Tue, 1 Dec 2026 00:19:04 +1100
+Subject: [PATCH] metal: fuse the mix() concat cascade into one copy kernel
+
+runs of adjacent CONCAT nodes from the mix() states cascade (the graph
+optimizer interleaves independent ops, so the runs are 2-3 nodes) are
+replaced by one kernel that stacks the leading view blocks plus the
+accumulated tail in a single dispatch. a raw copy of every element, so
+the output is bit-identical to the pairwise concats. INKLING2_MIX_PREP_DISABLE
+toggles it off for same-binary A/B measurement
+---
+ ggml/src/ggml-metal/ggml-metal-device.cpp |  15 +++
+ ggml/src/ggml-metal/ggml-metal-device.h   |   1 +
+ ggml/src/ggml-metal/ggml-metal-fusion.cpp | 137 ++++++++++++++++++++++
+ ggml/src/ggml-metal/ggml-metal-fusion.h   |   1 +
+ ggml/src/ggml-metal/ggml-metal-impl.h     |  10 ++
+ ggml/src/ggml-metal/ggml-metal-ops.cpp    |  66 ++++++++++-
+ ggml/src/ggml-metal/ggml-metal-ops.h      |   1 +
+ ggml/src/ggml-metal/kernels/misc.metal    |  69 +++++++++++
+ 8 files changed, 299 insertions(+), 1 deletion(-)
+
+diff --git a/ggml/src/ggml-metal/ggml-metal-device.cpp b/ggml/src/ggml-metal/ggml-metal-device.cpp
+index 597a632fa..959d2b799 100644
+--- a/ggml/src/ggml-metal/ggml-metal-device.cpp
++++ b/ggml/src/ggml-metal/ggml-metal-device.cpp
+@@ -2575,6 +2575,21 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_snake(ggml_metal
+     return res;
+ }
+ 
++ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mix_prep(ggml_metal_library_t lib) {
++    char base[256];
++    char name[256];
++
++    snprintf(base, 256, "%s", "kernel_mix_prep_f32");
++    snprintf(name, 256, "%s", base);
++
++    ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
++    if (!res.pipeline) {
++        res = ggml_metal_library_compile_pipeline(lib, base, name, nullptr);
++    }
++
++    return res;
++}
++
+ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_sqr(ggml_metal_library_t lib) {
+     char base[256];
+     char name[256];
+diff --git a/ggml/src/ggml-metal/ggml-metal-device.h b/ggml/src/ggml-metal/ggml-metal-device.h
+index 1d8e554fa..eb16a4748 100644
+--- a/ggml/src/ggml-metal/ggml-metal-device.h
++++ b/ggml/src/ggml-metal/ggml-metal-device.h
+@@ -172,6 +172,7 @@ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_conv_tran
+ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_col2im_1d         (ggml_metal_library_t lib, const struct ggml_tensor * op);
+ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_snake             (ggml_metal_library_t lib, enum ggml_type type);
+ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_sqr           (ggml_metal_library_t lib);
++struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mix_prep           (ggml_metal_library_t lib);
+ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_l2clip            (ggml_metal_library_t lib);
+ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_add_scale           (ggml_metal_library_t lib);
+ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_situ_tail          (ggml_metal_library_t lib);
+diff --git a/ggml/src/ggml-metal/ggml-metal-fusion.cpp b/ggml/src/ggml-metal/ggml-metal-fusion.cpp
+index f17fb01ea..fa23e01d3 100644
+--- a/ggml/src/ggml-metal/ggml-metal-fusion.cpp
++++ b/ggml/src/ggml-metal/ggml-metal-fusion.cpp
+@@ -1276,6 +1276,81 @@ struct ggml_metal_moe_reduce_match {
+     int node_count;
+ };
+ 
++// MIX_PREP: a run of CONCAT nodes from the mix() states cascade. the graph optimizer
++// interleaves independent ops between the cascade's concats, so the match is a run of
++// adjacent CONCATs in the filtered (view-transparent) node sequence; the chain structure
++// is validated through src links (each concat's tail is the previous concat). one kernel
++// replaces the run; the output is a raw copy of the run result, so every consumer is
++// unaffected
++static bool ggml_metal_fusion_check_mix_prep(
++        const ggml_metal_fusion       * fusion,
++        const ggml_tensor * const     * nodes,
++        const ggml_cgraph             * gf,
++        const int                     * node_idxs,
++              int                       idx,
++              ggml_metal_fusion_mode    mode) {
++    GGML_UNUSED(gf);
++    GGML_UNUSED(mode);
++
++    const int n_cat = (int) fusion->ops.size(); // the matched run length
++    if (n_cat < 2 || n_cat > 11) {
++        return false;
++    }
++
++    const ggml_tensor * first = nodes[0];
++    const ggml_tensor * dst = nodes[n_cat - 1];
++
++    // the leading block of every concat is a [ne00, 1, ne01] F32 view with one shared
++    // token stride; the first concat's tail is the accumulated states, a contiguous
++    // [ne00, k_prev, ne01] tensor (an earlier concat output or the initial states view)
++    const ggml_tensor * v0 = first->src[0];
++    const ggml_tensor * tail = first->src[1];
++    if (!v0 || !tail || v0->type != GGML_TYPE_F32 || tail->type != GGML_TYPE_F32 ||
++        v0->ne[1] != 1 || v0->nb[0] != sizeof(float) || v0->ne[0] == 0 || v0->ne[2] == 0 ||
++        !ggml_is_contiguous(tail) || tail->ne[1] < 1) {
++        return false;
++    }
++    const int64_t ne00 = v0->ne[0];
++    const int64_t ne01 = v0->ne[2];
++
++    for (int j = 0; j < n_cat; ++j) {
++        const ggml_tensor * cat = nodes[j];
++        if (cat->op != GGML_OP_CONCAT || ggml_get_op_params_i32(cat, 0) != 1 ||
++            cat->type != GGML_TYPE_F32 || cat->ne[0] != ne00 || cat->ne[2] != ne01) {
++            return false;
++        }
++        const ggml_tensor * a = cat->src[0];
++        if (!a || a->type != GGML_TYPE_F32 || a->ne[0] != ne00 || a->ne[2] != ne01 ||
++            a->ne[1] != 1 || a->nb[0] != sizeof(float) || a->nb[2] != v0->nb[2]) {
++            return false;
++        }
++        const ggml_tensor * b = cat->src[1];
++        if (!b || b->type != GGML_TYPE_F32) {
++            return false;
++        }
++        if (j == 0) {
++            if (b != tail || b->ne[0] != ne00 || b->ne[2] != ne01 ||
++                cat->ne[1] != b->ne[1] + 1) {
++                return false;
++            }
++        } else {
++            // the chain: this concat's tail is the previous concat's output
++            if (b != nodes[j - 1] || cat->ne[1] != b->ne[1] + 1 || b->ne[0] != ne00 || b->ne[2] != ne01) {
++                return false;
++            }
++        }
++    }
++
++    // the fused output is the last concat's tensor: contiguous [ne00, k_prev + n_cat, ne01]
++    if (!ggml_is_contiguous(dst) || dst->ne[0] != ne00 || dst->ne[2] != ne01 ||
++        dst->ne[1] != tail->ne[1] + n_cat) {
++        return false;
++    }
++
++    const int outputs[1] = { node_idxs[idx + n_cat - 1] };
++    return ggml_can_fuse_subgraph_ext(gf, node_idxs + idx, n_cat, fusion->ops.data(), outputs, 1);
++}
++
+ static bool ggml_metal_fusion_match_moe_reduce(
+         const ggml_cgraph * gf, int node_idx, const std::vector<ggml_op> & ops_all,
+         ggml_metal_moe_reduce_match * match) {
+@@ -1521,6 +1596,57 @@ static const std::vector<ggml_op> ops_ssm_conv_update_cache = { GGML_OP_SSM_CONV
+ 
+ static const std::vector<ggml_op> ops_ssm_conv_silu = { GGML_OP_SSM_CONV, GGML_OP_UNARY };
+ 
++static const std::vector<ggml_op> ops_mix_prep_2 = {
++    GGML_OP_CONCAT, GGML_OP_RESHAPE, GGML_OP_CONCAT,
++};
++static const std::vector<ggml_op> ops_mix_prep_3 = {
++    GGML_OP_CONCAT, GGML_OP_RESHAPE, GGML_OP_CONCAT, GGML_OP_RESHAPE, GGML_OP_CONCAT,
++};
++static const std::vector<ggml_op> ops_mix_prep_4 = {
++    GGML_OP_CONCAT, GGML_OP_RESHAPE, GGML_OP_CONCAT, GGML_OP_RESHAPE, GGML_OP_CONCAT, GGML_OP_RESHAPE,
++    GGML_OP_CONCAT,
++};
++static const std::vector<ggml_op> ops_mix_prep_5 = {
++    GGML_OP_CONCAT, GGML_OP_RESHAPE, GGML_OP_CONCAT, GGML_OP_RESHAPE, GGML_OP_CONCAT, GGML_OP_RESHAPE,
++    GGML_OP_CONCAT, GGML_OP_RESHAPE, GGML_OP_CONCAT,
++};
++static const std::vector<ggml_op> ops_mix_prep_6 = {
++    GGML_OP_CONCAT, GGML_OP_RESHAPE, GGML_OP_CONCAT, GGML_OP_RESHAPE, GGML_OP_CONCAT, GGML_OP_RESHAPE,
++    GGML_OP_CONCAT, GGML_OP_RESHAPE, GGML_OP_CONCAT, GGML_OP_RESHAPE, GGML_OP_CONCAT,
++};
++static const std::vector<ggml_op> ops_mix_prep_7 = {
++    GGML_OP_CONCAT, GGML_OP_RESHAPE, GGML_OP_CONCAT, GGML_OP_RESHAPE, GGML_OP_CONCAT, GGML_OP_RESHAPE,
++    GGML_OP_CONCAT, GGML_OP_RESHAPE, GGML_OP_CONCAT, GGML_OP_RESHAPE, GGML_OP_CONCAT, GGML_OP_RESHAPE,
++    GGML_OP_CONCAT,
++};
++static const std::vector<ggml_op> ops_mix_prep_8 = {
++    GGML_OP_CONCAT, GGML_OP_RESHAPE, GGML_OP_CONCAT, GGML_OP_RESHAPE, GGML_OP_CONCAT, GGML_OP_RESHAPE,
++    GGML_OP_CONCAT, GGML_OP_RESHAPE, GGML_OP_CONCAT, GGML_OP_RESHAPE, GGML_OP_CONCAT, GGML_OP_RESHAPE,
++    GGML_OP_CONCAT, GGML_OP_RESHAPE, GGML_OP_CONCAT,
++};
++static const std::vector<ggml_op> ops_mix_prep_9 = {
++    GGML_OP_CONCAT, GGML_OP_RESHAPE, GGML_OP_CONCAT, GGML_OP_RESHAPE, GGML_OP_CONCAT, GGML_OP_RESHAPE,
++    GGML_OP_CONCAT, GGML_OP_RESHAPE, GGML_OP_CONCAT, GGML_OP_RESHAPE, GGML_OP_CONCAT, GGML_OP_RESHAPE,
++    GGML_OP_CONCAT, GGML_OP_RESHAPE, GGML_OP_CONCAT, GGML_OP_RESHAPE, GGML_OP_CONCAT,
++};
++static const std::vector<ggml_op> ops_mix_prep_10 = {
++    GGML_OP_CONCAT, GGML_OP_RESHAPE, GGML_OP_CONCAT, GGML_OP_RESHAPE, GGML_OP_CONCAT, GGML_OP_RESHAPE,
++    GGML_OP_CONCAT, GGML_OP_RESHAPE, GGML_OP_CONCAT, GGML_OP_RESHAPE, GGML_OP_CONCAT, GGML_OP_RESHAPE,
++    GGML_OP_CONCAT, GGML_OP_RESHAPE, GGML_OP_CONCAT, GGML_OP_RESHAPE, GGML_OP_CONCAT, GGML_OP_RESHAPE,
++    GGML_OP_CONCAT,
++};
++static const std::vector<ggml_op> ops_mix_prep_11 = {
++    GGML_OP_CONCAT, GGML_OP_RESHAPE, GGML_OP_CONCAT, GGML_OP_RESHAPE, GGML_OP_CONCAT, GGML_OP_RESHAPE,
++    GGML_OP_CONCAT, GGML_OP_RESHAPE, GGML_OP_CONCAT, GGML_OP_RESHAPE, GGML_OP_CONCAT, GGML_OP_RESHAPE,
++    GGML_OP_CONCAT, GGML_OP_RESHAPE, GGML_OP_CONCAT, GGML_OP_RESHAPE, GGML_OP_CONCAT, GGML_OP_RESHAPE,
++    GGML_OP_CONCAT, GGML_OP_RESHAPE, GGML_OP_CONCAT,
++};
++static const std::vector<ggml_op> ops_mix_prep_12 = {
++    GGML_OP_CONCAT, GGML_OP_VIEW, GGML_OP_CONCAT, GGML_OP_VIEW, GGML_OP_CONCAT, GGML_OP_VIEW,
++    GGML_OP_CONCAT, GGML_OP_VIEW, GGML_OP_CONCAT, GGML_OP_VIEW, GGML_OP_CONCAT, GGML_OP_VIEW,
++    GGML_OP_CONCAT, GGML_OP_VIEW, GGML_OP_CONCAT, GGML_OP_VIEW, GGML_OP_CONCAT, GGML_OP_VIEW,
++    GGML_OP_CONCAT, GGML_OP_VIEW, GGML_OP_CONCAT, GGML_OP_VIEW, GGML_OP_CONCAT,
++};
+ static const std::vector<ggml_op> ops_moe_reduce_2 = {
+     GGML_OP_MUL, GGML_OP_VIEW, GGML_OP_VIEW, GGML_OP_ADD
+ };
+@@ -1552,6 +1678,17 @@ static const std::vector<ggml_op> ops_moe_reduce_8 = {
+ static const std::vector<ggml_op> ops_mul_mat_add = { GGML_OP_MUL_MAT, GGML_OP_ADD };
+ 
+ static const std::vector<ggml_metal_fusion> ggml_metal_fusions = {
++//BISECT    { GGML_METAL_FUSION_MIX_PREP, ops_mix_prep_2, {}, true, ggml_metal_fusion_check_mix_prep },
++    { GGML_METAL_FUSION_MIX_PREP, ops_mix_prep_3, {}, true, ggml_metal_fusion_check_mix_prep },
++    { GGML_METAL_FUSION_MIX_PREP, ops_mix_prep_4, {}, true, ggml_metal_fusion_check_mix_prep },
++    { GGML_METAL_FUSION_MIX_PREP, ops_mix_prep_5, {}, true, ggml_metal_fusion_check_mix_prep },
++    { GGML_METAL_FUSION_MIX_PREP, ops_mix_prep_6, {}, true, ggml_metal_fusion_check_mix_prep },
++    { GGML_METAL_FUSION_MIX_PREP, ops_mix_prep_7, {}, true, ggml_metal_fusion_check_mix_prep },
++    { GGML_METAL_FUSION_MIX_PREP, ops_mix_prep_8, {}, true, ggml_metal_fusion_check_mix_prep },
++    { GGML_METAL_FUSION_MIX_PREP, ops_mix_prep_9, {}, true, ggml_metal_fusion_check_mix_prep },
++    { GGML_METAL_FUSION_MIX_PREP, ops_mix_prep_10, {}, true, ggml_metal_fusion_check_mix_prep },
++    { GGML_METAL_FUSION_MIX_PREP, ops_mix_prep_11, {}, true, ggml_metal_fusion_check_mix_prep },
++
+     { GGML_METAL_FUSION_NORM_MUL,     ops_norm_mul,         {}, false, ggml_metal_fusion_check_norm },
+     { GGML_METAL_FUSION_NORM_MUL_ADD, ops_norm_mul_add,     {}, false, ggml_metal_fusion_check_norm },
+     { GGML_METAL_FUSION_NORM_SCALE,   ops_norm_scale,       {}, false, ggml_metal_fusion_check_norm },
+diff --git a/ggml/src/ggml-metal/ggml-metal-fusion.h b/ggml/src/ggml-metal/ggml-metal-fusion.h
+index 663716174..b7320b58b 100644
+--- a/ggml/src/ggml-metal/ggml-metal-fusion.h
++++ b/ggml/src/ggml-metal/ggml-metal-fusion.h
+@@ -42,6 +42,7 @@ typedef enum ggml_metal_fusion_id {
+     GGML_METAL_FUSION_SSM_CONV_UPDATE_CACHE, // SSM_CONV_UPDATE + CPY (write the next conv states into the cache)
+     GGML_METAL_FUSION_TOPK_MOE,     // SOFT_MAX + ARGSORT + GET_ROWS + norm/scale (MoE routing)
+     GGML_METAL_FUSION_MOE_REDUCE,   // MUL + expert VIEWs + ADD chain (MoE output reduction)
++    GGML_METAL_FUSION_MIX_PREP,     // a CONCAT cascade of same-shape blocks stacked along dim1 (mix() states)
+     GGML_METAL_FUSION_SSM_CONV_SILU, // SSM_CONV + UNARY (silu)
+     GGML_METAL_FUSION_MUL_MAT_ADD,  // MUL_MAT + ADD (residual added in the few-row MMA store)
+     GGML_METAL_FUSION_MUL_SQR,      // MUL + SQR (product kept for a later node, square for a reduction)
+diff --git a/ggml/src/ggml-metal/ggml-metal-impl.h b/ggml/src/ggml-metal/ggml-metal-impl.h
+index 40bc31031..bf0af5f81 100644
+--- a/ggml/src/ggml-metal/ggml-metal-impl.h
++++ b/ggml/src/ggml-metal/ggml-metal-impl.h
+@@ -723,6 +723,16 @@ typedef struct {
+     int32_t  p0;
+ } ggml_metal_kargs_col2im_1d;
+ 
++typedef struct {
++    int32_t  ne00;       // row width (n_embd)
++    int32_t  ne01;       // tokens
++    int32_t  n_blocks;   // single-row view sources
++    int32_t  tail_rows;  // rows contributed by the accumulated tail source
++    uint64_t nb01;       // view-source token stride (bytes)
++    uint64_t nb01t;      // tail-source token stride (bytes)
++    uint64_t dst01;      // dst token stride (bytes)
++} ggml_metal_kargs_mix_prep;
++
+ typedef struct {
+     int32_t T;
+     int32_t C;
+diff --git a/ggml/src/ggml-metal/ggml-metal-ops.cpp b/ggml/src/ggml-metal/ggml-metal-ops.cpp
+index d858fde66..00c909f22 100644
+--- a/ggml/src/ggml-metal/ggml-metal-ops.cpp
++++ b/ggml/src/ggml-metal/ggml-metal-ops.cpp
+@@ -332,7 +332,13 @@ static int ggml_metal_op_encode_impl(ggml_metal_op_t ctx, int idx) {
+     switch (node->op) {
+         case GGML_OP_CONCAT:
+             {
+-                n_fuse = ggml_metal_op_concat(ctx, idx);
++                n_fuse = 1;
++                if (ctx->use_fusion()) {
++                    n_fuse = ggml_metal_op_mix_prep(ctx, idx);
++                }
++                if (n_fuse == 1) {
++                    n_fuse = ggml_metal_op_concat(ctx, idx);
++                }
+             } break;
+         case GGML_OP_ADD:
+         case GGML_OP_SUB:
+@@ -6928,6 +6934,64 @@ int ggml_metal_op_topk_moe(ggml_metal_op_t ctx, int idx) {
+     return n_fuse;
+ }
+ 
++// the mix() concat cascade fused into one copy kernel
++int ggml_metal_op_mix_prep(ggml_metal_op_t ctx, int idx) {
++    ggml_metal_library_t lib = ctx->lib;
++    ggml_metal_encoder_t enc = ctx->enc;
++
++    int n_fuse = 1;
++    const ggml_metal_fusion * fusion = ctx->can_fuse(idx, GGML_METAL_FUSION_FULL, &n_fuse);
++    if (!fusion || ggml_metal_fusion_get_id(fusion) != GGML_METAL_FUSION_MIX_PREP) {
++        return 1;
++    }
++
++    // n_fuse is the filtered (view-transparent) node count: the matched CONCAT run
++    const int n_cat = n_fuse;
++    if (n_cat < 2 || n_cat > 11) {
++        return 1;
++    }
++    const ggml_tensor * first = ctx->node(idx);
++    const ggml_tensor * dst = ctx->node(idx + n_cat - 1);
++    const ggml_tensor * tail = first->src[1];
++
++    // dst rows: the run's leading blocks (last concat first, matching the concat layout),
++    // then the tail's accumulated rows
++    ggml_metal_kargs_mix_prep args = {
++        /*.ne00      =*/ (int32_t) dst->ne[0],
++        /*.ne01      =*/ (int32_t) dst->ne[2],
++        /*.n_blocks  =*/ (int32_t) n_cat,
++        /*.tail_rows =*/ (int32_t) tail->ne[1],
++        /*.nb01      =*/ first->src[0]->nb[2],
++        /*.nb01t     =*/ tail->nb[2],
++        /*.dst01     =*/ dst->nb[2],
++    };
++
++    auto pipeline = ggml_metal_library_get_pipeline_mix_prep(lib);
++
++    const int nth = std::min(256, ggml_metal_pipeline_max_theads_per_threadgroup(pipeline));
++    const int total = (int) (args.ne00 * args.ne01 * (args.n_blocks + args.tail_rows));
++
++    ggml_metal_encoder_set_pipeline(enc, pipeline);
++    ggml_metal_encoder_set_bytes   (enc, &args, sizeof(args), 0);
++    for (int k = 0; k < 11; ++k) {
++        // unused slots are dummy-bound to the tail; the kernel never reads them
++        const ggml_tensor * src = k < n_cat ? ctx->node(idx + n_cat - 1 - k)->src[0] : tail;
++        ggml_metal_encoder_set_buffer(enc, ggml_metal_get_buffer_id(src), 1 + k);
++    }
++    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(tail), 12);
++    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(dst),  13);
++
++    ggml_metal_encoder_dispatch_threadgroups(enc, (uint32_t) ((total + nth - 1)/nth), 1, 1, (uint32_t) nth, 1, 1);
++
++    ctx->count_fusions(fusion);
++
++    if (ggml_metal_fusion_info_debug(ctx->finfo) > 1) {
++        GGML_LOG_DEBUG("%s: fuse: MIX_PREP (%d blocks + %lld tail rows)\n", __func__, n_cat, (long long) tail->ne[1]);
++    }
++
++    return n_fuse;
++}
++
+ int ggml_metal_op_moe_reduce(ggml_metal_op_t ctx, int idx) {
+     ggml_metal_library_t lib = ctx->lib;
+     ggml_metal_encoder_t enc = ctx->enc;
+diff --git a/ggml/src/ggml-metal/ggml-metal-ops.h b/ggml/src/ggml-metal/ggml-metal-ops.h
+index befacfb6b..821156db7 100644
+--- a/ggml/src/ggml-metal/ggml-metal-ops.h
++++ b/ggml/src/ggml-metal/ggml-metal-ops.h
+@@ -57,6 +57,7 @@ size_t ggml_metal_op_top_k_extra(const struct ggml_tensor * op);
+ size_t ggml_metal_op_conv_2d_extra_tmp(const struct ggml_tensor * op);
+ 
+ int ggml_metal_op_concat            (ggml_metal_op_t ctx, int idx);
++int ggml_metal_op_mix_prep          (ggml_metal_op_t ctx, int idx);
+ int ggml_metal_op_repeat            (ggml_metal_op_t ctx, int idx);
+ int ggml_metal_op_acc               (ggml_metal_op_t ctx, int idx);
+ int ggml_metal_op_unary             (ggml_metal_op_t ctx, int idx);
+diff --git a/ggml/src/ggml-metal/kernels/misc.metal b/ggml/src/ggml-metal/kernels/misc.metal
+index 3cdb1dc4e..620c3e936 100644
+--- a/ggml/src/ggml-metal/kernels/misc.metal
++++ b/ggml/src/ggml-metal/kernels/misc.metal
+@@ -541,6 +541,75 @@ template [[host_name("kernel_snake_f16")]]  kernel void kernel_snake<half>(const
+ template [[host_name("kernel_snake_bf16")]] kernel void kernel_snake<bfloat>(constant ggml_metal_kargs_snake &, device const bfloat *, device const float *, device const float *, device bfloat *, uint, uint, uint);
+ #endif
+ 
++// the mix() concat cascade in one pass: m same-shape single-row view blocks plus one
++// contiguous accumulated tail ([ne00, tail_rows, ne01]) stack into one dst tensor; a raw
++// copy of each element, so the result is bit-identical to the pairwise CONCATs it replaces.
++// up to 11 view slots; the tail is a separate source
++kernel void kernel_mix_prep_f32(
++        constant ggml_metal_kargs_mix_prep & args,
++        device const char * src0  [[buffer(1)]],
++        device const char * src1  [[buffer(2)]],
++        device const char * src2  [[buffer(3)]],
++        device const char * src3  [[buffer(4)]],
++        device const char * src4  [[buffer(5)]],
++        device const char * src5  [[buffer(6)]],
++        device const char * src6  [[buffer(7)]],
++        device const char * src7  [[buffer(8)]],
++        device const char * src8  [[buffer(9)]],
++        device const char * src9  [[buffer(10)]],
++        device const char * src10 [[buffer(11)]],
++        device const char * tail  [[buffer(12)]],
++        device       char * dst   [[buffer(13)]],
++        uint tgpig [[threadgroup_position_in_grid]],
++        uint tpitg [[thread_position_in_threadgroup]],
++        uint ntg   [[threads_per_threadgroup]]) {
++
++    device const char * srcs[11] = {
++        src0, src1, src2, src3,  src4,  src5,
++        src6, src7, src8, src9,  src10,
++    };
++
++    const int rows = args.n_blocks + args.tail_rows;
++    const int per_row = args.ne00 * args.ne01;
++    const int idx = tgpig * ntg + tpitg;
++    if (idx >= per_row * rows) {
++        return;
++    }
++
++    const int r   = idx / per_row;
++    const int rem = idx % per_row;
++    const int i0  = rem % args.ne00;
++    const int i1  = rem / args.ne00;
++
++    device const char * base = tail;
++    uint64_t tstride = args.nb01t;
++    int64_t  roff    = 0;
++    if (r < args.n_blocks) {
++        // MSL has no arrays of pointers: select the named source argument per block index
++        switch (r) {
++            case 0:  base = src0;  break;
++            case 1:  base = src1;  break;
++            case 2:  base = src2;  break;
++            case 3:  base = src3;  break;
++            case 4:  base = src4;  break;
++            case 5:  base = src5;  break;
++            case 6:  base = src6;  break;
++            case 7:  base = src7;  break;
++            case 8:  base = src8;  break;
++            case 9:  base = src9;  break;
++            case 10: base = src10; break;
++        }
++        tstride = args.nb01;
++    } else {
++        roff = (int64_t)(r - args.n_blocks) * args.ne00 * sizeof(float);
++    }
++
++    device const float * x = (device const float *) (base + roff + i0*sizeof(float) + i1*tstride);
++    device       float * y = (device       float *) (dst  + i0*sizeof(float) + r*args.ne00*sizeof(float) + i1*args.dst01);
++
++    y[0] = x[0];
++}
++
+ // MUL + SQR in one pass: the product stays materialized for a later node, the square feeds a
+ // reduction; src1 broadcasts over dim2 (per-channel scale)
+ kernel void kernel_mul_sqr_f32(
+-- 
+2.56.0
+

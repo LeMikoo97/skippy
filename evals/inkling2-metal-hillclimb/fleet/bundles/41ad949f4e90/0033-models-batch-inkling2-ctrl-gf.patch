@@ -1,0 +1,192 @@
+From 15eb670fef095e750fff775d7fdfa41e577afd78 Mon Sep 17 00:00:00 2001
+From: Skippy CI <ci@skippy.local>
+Date: Mon, 30 Nov 2026 17:20:25 +1100
+Subject: [PATCH] models: batch the inkling2 control gain/forget projections
+
+stack the ctrl_gain/ctrl_forget rows into one [rank, 2*n_embd] weight in a
+device weights buffer (built once at first graph build, diffusion-gemma
+style) so a single mm plus two views covers both tanh inputs. the mm is
+row-parallel so each output row keeps its exact arithmetic; halves the
+launch-bound rank-64 GEMV dispatches per control call. INKLING2_CTRL_GF_DISABLE
+toggles it off for same-binary A/B measurement
+---
+ src/models/inkling2-loop.cpp | 91 ++++++++++++++++++++++++++++++++++++
+ src/models/inkling2.cpp      | 15 +++++-
+ src/models/models.h          |  8 ++++
+ 3 files changed, 112 insertions(+), 2 deletions(-)
+
+diff --git a/src/models/inkling2-loop.cpp b/src/models/inkling2-loop.cpp
+index c12a41820..893385e75 100644
+--- a/src/models/inkling2-loop.cpp
++++ b/src/models/inkling2-loop.cpp
+@@ -1,4 +1,8 @@
+ #include "models.h"
++#include "ggml-backend.h"
++
++#include <mutex>
++#include <vector>
+ 
+ int llama_model_inkling2_loop::layer_phys(int il) const {
+     return il < n_phys ? il : core_start + (il - n_phys) % (core_end - core_start);
+@@ -69,12 +73,99 @@ void llama_model_inkling2_loop::post_arch_tensors(llama_model_loader &) {
+     }
+ }
+ 
++llama_model_inkling2_loop::~llama_model_inkling2_loop() {
++    if (ctrl_gf_buf) { ggml_backend_buffer_free(ctrl_gf_buf); ctrl_gf_buf = nullptr; }
++    if (ctrl_gf_ctx) { ggml_free(ctrl_gf_ctx); ctrl_gf_ctx = nullptr; }
++}
++
++// stack the ctrl_gain/ctrl_forget rows into one [rank, 2*n_embd] weight so a single mm
++// covers both tanh inputs (they share the post-ctrl_down input). built once on first graph
++// build into a device weights buffer, after the loader has finished reading (incl. lazy maps);
++// the mm computes each row independently, so the result is bit-identical to the two mms.
++// any failure just leaves ctrl_gf null and control() falls back to the two separate mms.
++static void inkling2_ensure_ctrl_gf(const llama_model_inkling2_loop & m) {
++    static std::mutex mutex;
++    std::lock_guard<std::mutex> lock(mutex);
++
++    if (getenv("INKLING2_CTRL_GF_DISABLE")) return;
++
++    size_t n_comb = 0;
++    for (const auto & l : m.loop_layers) {
++        for (int c = 0; c < llama_model_inkling2::LOOP_CTRL_COUNT; ++c) {
++            if (l.ctrl_gf[c]) return; // already built
++            if (l.ctrl_gain[c] && l.ctrl_forget[c]) ++n_comb;
++        }
++    }
++    if (!n_comb) return;
++
++    for (const auto & l : m.loop_layers) {
++        for (int c = 0; c < llama_model_inkling2::LOOP_CTRL_COUNT; ++c) {
++            const ggml_tensor * gain = l.ctrl_gain[c];
++            const ggml_tensor * forget = l.ctrl_forget[c];
++            if (!gain || !forget) continue;
++            if (gain->type != forget->type || !ggml_are_same_shape(gain, forget) || !gain->buffer || !forget->buffer) {
++                return; // unexpected layout: keep the separate mms
++            }
++        }
++    }
++
++    const ggml_tensor * first = nullptr;
++    for (const auto & l : m.loop_layers) {
++        for (int c = 0; c < llama_model_inkling2::LOOP_CTRL_COUNT && !first; ++c) {
++            if (l.ctrl_gain[c]) first = l.ctrl_gain[c];
++        }
++    }
++    const ggml_backend_dev_t dev = ggml_backend_buft_get_device(ggml_backend_buffer_get_type(first->buffer));
++    if (!dev) return;
++
++    ggml_init_params ip = { ggml_tensor_overhead()*(n_comb + 8), nullptr, /*.no_alloc =*/ true };
++    m.ctrl_gf_ctx = ggml_init(ip);
++    if (!m.ctrl_gf_ctx) return;
++
++    for (auto & l : m.loop_layers) {
++        for (int c = 0; c < llama_model_inkling2::LOOP_CTRL_COUNT; ++c) {
++            const ggml_tensor * gain = l.ctrl_gain[c];
++            if (!gain) continue;
++            l.ctrl_gf[c] = ggml_new_tensor_2d(m.ctrl_gf_ctx, gain->type, gain->ne[0], 2*gain->ne[1]);
++            ggml_set_name(l.ctrl_gf[c], gain->name);
++        }
++    }
++
++    m.ctrl_gf_buf = ggml_backend_alloc_ctx_tensors_from_buft(m.ctrl_gf_ctx, ggml_backend_dev_buffer_type(dev));
++    if (!m.ctrl_gf_buf) {
++        for (auto & l : m.loop_layers) for (int c = 0; c < llama_model_inkling2::LOOP_CTRL_COUNT; ++c) l.ctrl_gf[c] = nullptr;
++        ggml_free(m.ctrl_gf_ctx); m.ctrl_gf_ctx = nullptr;
++        LLAMA_LOG_WARN("inkling2: ctrl gain/forget batching skipped (buffer alloc failed)\n");
++        return;
++    }
++    ggml_backend_buffer_set_usage(m.ctrl_gf_buf, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
++
++    size_t bytes = 0;
++    for (const auto & l : m.loop_layers) {
++        for (int c = 0; c < llama_model_inkling2::LOOP_CTRL_COUNT; ++c) {
++            const ggml_tensor * gain = l.ctrl_gain[c];
++            const ggml_tensor * forget = l.ctrl_forget[c];
++            ggml_tensor * combined = l.ctrl_gf[c];
++            if (!gain || !combined) continue;
++
++            const size_t one = gain->ne[1] * gain->nb[1];
++            std::vector<uint8_t> rows(2*one);
++            ggml_backend_tensor_get(gain,   rows.data(),       0, one);
++            ggml_backend_tensor_get(forget, rows.data() + one, 0, one);
++            ggml_backend_tensor_set(combined, rows.data(), 0, rows.size());
++            bytes += rows.size();
++        }
++    }
++    LLAMA_LOG_INFO("inkling2: batched ctrl gain/forget: %zu weights, %.1f MB in one buffer\n", n_comb, bytes/1024.0/1024.0);
++}
++
+ std::unique_ptr<llm_graph_context> llama_model_inkling2_loop::build_arch_graph(const llm_graph_params & params) const {
+     return std::make_unique<graph>(params);
+ }
+ 
+ llama_model_inkling2_loop::graph::graph(const llm_graph_params & params) : llama_model_inkling2::graph(params, no_build{}) {
+     const auto & m = static_cast<const llama_model_inkling2_loop &>(model);
++    inkling2_ensure_ctrl_gf(m);
+     const int start = m.core_start;
+     const int end   = m.core_end;
+ 
+diff --git a/src/models/inkling2.cpp b/src/models/inkling2.cpp
+index 5560c1820..bd6b920dd 100644
+--- a/src/models/inkling2.cpp
++++ b/src/models/inkling2.cpp
+@@ -266,8 +266,19 @@ ggml_tensor * llama_model_inkling2::graph::control(ggml_tensor * cur, ggml_tenso
+     gate = ggml_reshape_2d(ctx0, ggml_rms_norm(ctx0, gate, 1e-6f), 2*n_embd, n_tokens);
+     gate = build_lora_mm(loop.ctrl_down[ctrl], gate);
+ 
+-    ggml_tensor * gain   = ggml_tanh(ctx0, build_lora_mm(loop.ctrl_gain[ctrl],   gate));
+-    ggml_tensor * forget = ggml_tanh(ctx0, build_lora_mm(loop.ctrl_forget[ctrl], gate));
++    // one batched mm covers both tanh inputs when the stacked weight is available: the first
++    // n_embd elements of each row are the gain, the rest the forget
++    ggml_tensor * gain = nullptr;
++    ggml_tensor * forget = nullptr;
++    if (loop.ctrl_gf[ctrl]) {
++        ggml_tensor * gf = build_lora_mm(loop.ctrl_gf[ctrl], gate);
++        const int64_t n_out = loop.ctrl_gain[ctrl]->ne[1];
++        gain   = ggml_tanh(ctx0, ggml_view_2d(ctx0, gf, n_out, n_tokens, gf->nb[1], 0));
++        forget = ggml_tanh(ctx0, ggml_view_2d(ctx0, gf, n_out, n_tokens, gf->nb[1], n_out*ggml_type_size(gf->type)));
++    } else {
++        gain   = ggml_tanh(ctx0, build_lora_mm(loop.ctrl_gain[ctrl],   gate));
++        forget = ggml_tanh(ctx0, build_lora_mm(loop.ctrl_forget[ctrl], gate));
++    }
+ 
+     return ggml_add(ctx0, ggml_sub(ctx0, cur, ggml_mul(ctx0, forget, cur)), ggml_mul(ctx0, gain, message));
+ }
+diff --git a/src/models/models.h b/src/models/models.h
+index c33f18e60..780496d75 100644
+--- a/src/models/models.h
++++ b/src/models/models.h
+@@ -2850,6 +2850,9 @@ struct llama_model_inkling2 : public llama_model_base {
+         ggml_tensor * ctrl_down[LOOP_CTRL_COUNT]   = {};
+         ggml_tensor * ctrl_gain[LOOP_CTRL_COUNT]   = {};
+         ggml_tensor * ctrl_forget[LOOP_CTRL_COUNT] = {};
++        // gain/forget rows stacked for one batched mm: [rank, 2*n_embd]; filled lazily at
++        // first graph build (inkling2_ensure_ctrl_gf); null leaves the two separate mms
++        mutable ggml_tensor * ctrl_gf[LOOP_CTRL_COUNT] = {};
+     };
+ 
+     struct graph : public llm_graph_context {
+@@ -2900,6 +2903,7 @@ struct llama_model_inkling2_loop : public llama_model_inkling2 {
+     void load_arch_hparams(llama_model_loader & ml) override;
+     void load_arch_tensors(llama_model_loader & ml) override;
+     void post_arch_tensors(llama_model_loader & ml) override;
++    ~llama_model_inkling2_loop() override;
+ 
+     int n_layer_phys() const override { return n_phys; }
+     int layer_phys(int il) const;
+@@ -2914,6 +2918,10 @@ struct llama_model_inkling2_loop : public llama_model_inkling2 {
+     // indexed by physical layer - core_start
+     std::vector<loop_layer> loop_layers;
+ 
++    // backing storage for the batched ctrl_gf weights, filled once on first use
++    mutable ggml_context *         ctrl_gf_ctx = nullptr;
++    mutable ggml_backend_buffer_t  ctrl_gf_buf = nullptr;
++
+     struct graph : public llama_model_inkling2::graph {
+         graph(const llm_graph_params & params);
+ 
+-- 
+2.56.0
+

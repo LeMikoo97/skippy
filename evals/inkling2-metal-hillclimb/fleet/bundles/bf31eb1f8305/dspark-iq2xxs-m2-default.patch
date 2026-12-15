@@ -1,0 +1,24 @@
+diff --git a/ggml/src/ggml-metal/ggml-metal-device.cpp b/ggml/src/ggml-metal/ggml-metal-device.cpp
+index e61ef4d55..9c9ca07af 100644
+--- a/ggml/src/ggml-metal/ggml-metal-device.cpp
++++ b/ggml/src/ggml-metal/ggml-metal-device.cpp
+@@ -1043,13 +1043,17 @@ static bool ggml_metal_iq2xxs_mv_variant(char * buf, size_t cap, size_t * smem,
+     }
+     const char * v = getenv("GGML_METAL_IQ2XXS_MV");
+     if (!v || !v[0]) {
+-        // Skippy M5 Pro climb round 2: default since job_vh2jhmp54hps0qr (+3.2% in situ) on every generation but the M1.
++        // Skippy M5 Pro climb round 2: default since job_vh2jhmp54hps0qr (+3.2% in situ) on every generation but the M1 and the M2.
+         // Skippy fleet round 23, measured in situ through the knob above on an M1 Ultra (Inkling 2 Mini, draft depth 7):
+         // there the reference kernel is about 5% faster in tokens/s than cg_oh with identical output, so the M1 generation keeps it.
+         const enum ggml_metal_device_id dev_id = dev ? ggml_metal_device_get_props(dev)->device_id : GGML_METAL_DEVICE_GENERIC;
+         const bool m1 = dev_id == GGML_METAL_DEVICE_M1 || dev_id == GGML_METAL_DEVICE_M1_PRO ||
+                         dev_id == GGML_METAL_DEVICE_M1_MAX || dev_id == GGML_METAL_DEVICE_M1_ULTRA;
+-        v = m1 ? "off" : "cg_oh";
++        // Skippy fleet round 23, measured in situ through the knob above on an M2 Air (Inkling 2 Mini, draft depth 7):
++        // there ru_oh is about 7% faster in tokens/s than cg_oh with identical output, so the M2 generation takes it.
++        const bool m2 = dev_id == GGML_METAL_DEVICE_M2 || dev_id == GGML_METAL_DEVICE_M2_PRO ||
++                        dev_id == GGML_METAL_DEVICE_M2_MAX || dev_id == GGML_METAL_DEVICE_M2_ULTRA;
++        v = m1 ? "off" : (m2 ? "ru_oh" : "cg_oh");
+     }
+     if (!strcmp(v, "off")) {
+         // the firing proof of the reference kernel (Skippy fleet round 25): a default must be able to prove itself

@@ -298,6 +298,32 @@ def rounds(o):
         m['proof_ok'] = 1.0 if o.get('proof_ok') else 0.0
         m['valid'] = 1.0 if o.get('valid') else 0.0
         m['ids_identical'] = 1.0 if (o.get('v2') or {}).get('reference_in_all_arms') else 0.0
+    elif k == 'm6bns-mulmvshape':
+        # round 42 c5 of the M6 climb: the small-K dense q8_0 GEMV thread-shape arms (tools/m6bns_mulmvshape.py writes the file)
+        f = lambda x: 0.0 if x is None else float(x)      # noqa: E731
+        for name, arm in (o.get('arms') or {}).items():
+            m['tps/' + name] = f(arm.get('mean_tps'))
+            m['tps_robust/' + name] = f(arm.get('robust_mean_tps'))
+        g = o.get('kept_vs_old_d0') or {}
+        m['gain_pct/kept_vs_old'] = f(g.get('mean_pct'))
+        m['se_pct/kept_vs_old'] = f(g.get('se_pct'))
+        for lab, a in (o.get('arms_decision') or {}).items():
+            g = a.get('gain_d0') or {}
+            m['gain_pct/' + lab] = f(g.get('mean_pct'))
+            m['se_pct/' + lab] = f(g.get('se_pct'))
+            m['pairs_positive/' + lab] = f(g.get('pairs_in_favour'))
+            m['n_pairs/' + lab] = f(g.get('n'))
+            m['robust_gain_pct/' + lab] = f(g.get('robust_gain_pct'))
+            m['gain_d7_pct/' + lab] = f((a.get('gain_d7_reported_only') or {}).get('mean_pct'))
+            m['kept/' + lab] = 1.0 if a.get('decision') == 'KEPT' else 0.0
+            m['revert/' + lab] = 1.0 if a.get('decision') == 'REVERT' else 0.0
+        m['bar_pct'] = f(o.get('bar_pct'))
+        m['kept'] = 1.0 if o.get('decision') == 'KEPT' else 0.0
+        m['falsified'] = 1.0 if o.get('decision') == 'FALSIFIED' else 0.0
+        m['v3/kept_vs_r39_pct'] = f((o.get('v3') or {}).get('diff_pct'))
+        m['proof_ok'] = 1.0 if o.get('proof_ok') else 0.0
+        m['valid'] = 1.0 if o.get('valid') else 0.0
+        m['ids_identical'] = 1.0 if (o.get('v2') or {}).get('reference_in_all_arms') else 0.0
     elif k == 'm3uns-c12':
         # round 34 c12: the tuning-log A/B of the M3 Ultra climb (tools/m3uns_c12.py writes the file): the c6 A/B metrics plus the proof
         # of this round (the MUL_MV_ID_TUNING lines per decode run: 0 with the switch set, above 0 in the kept runs; identical step numbers)
@@ -343,6 +369,9 @@ PROTOCOL = {'ab': 'ctx 4096, 64 greedy tokens, depth 7, reps 3, arms x 6, ids 28
                          'alone), the host-side call-stack PROFILE on the M6 (round 38, both nodes): three samples, no verdict, ids 280359ac9279c7e0',
              'm3uns-c9': 'ctx 4096, 64 greedy tokens, depth 0 (no speculation), plain arm x 6, 16 arms x 2 (the kept switch plus one knob each), base the control, '
                          'ids 280359ac9279c7e0',
+             'm6bns-mulmvshape': 'ctx 4096, 64 greedy tokens, depth 0 (no speculation; depth 7 reported only), reps 3, fourteen arms x 6 '
+                              '(old-d7 | new-<label>-d7 for kept, sk1, sk1r4, sk1r8, sk2, sk2r4 | new-<label>-d0 for the same | old-d0), '
+                              'the shape knobs GGML_METAL_MUL_MV_SMALL_K / _NSG / _NR0 of the bundle 41ad949f4e90, GGML_METAL_C6_DISPATCH=1 in every new arm',
              'm6bns-iq2var': 'ctx 4096, 64 greedy tokens, depth 0 (no speculation; depth 7 reported only), reps 3, sixteen arms x 6 '
                               '(old-d7 | new-<label>-d7 for kept, off, ruoh, r8, v1, ru, cgbal | new-<label>-d0 for the same | old-d0), '
                               'decision each new-<label>-d0 vs new-kept-d0, ids 280359ac9279c7e0',
