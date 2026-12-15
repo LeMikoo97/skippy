@@ -662,6 +662,22 @@ jobs:
           rm -rf "$product"
           cp -R dist/products/darwin-aarch64-metal "$product"
           just ci-smoke darwin-aarch64-metal "$product"
+      - name: Show and upload Metal tensor smoke evidence
+        if: failure()
+        shell: bash
+        run: |
+          find "$RUNNER_TEMP/metal-tensor-product/evidence" -name "*.log" 2>/dev/null | while read -r f; do
+            [ -f "$f" ] && { echo "::group::$f"; tail -n 200 "$f"; echo "::endgroup::"; }
+          done
+          true
+      - name: Upload Metal tensor smoke evidence
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ env.SKIPPY_ARTIFACT_SCOPE }}-metal-tensor-smoke-diagnostics
+          path: ${{ runner.temp }}/metal-tensor-product/evidence/**
+          if-no-files-found: ignore
+          retention-days: 7
   package_linux_x86_64_cpu:
     name: Build, package, and smoke · Linux x64 CPU
     needs: [plan, quality]
