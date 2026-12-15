@@ -608,7 +608,7 @@ impl IterationScheduler {
         let local_execution = crate::local_execution::LocalExecutionClock::default();
         let worker_local_execution = local_execution.clone();
         #[cfg(feature = "fault-injection")]
-        let worker_stage_id = config.stage_id.clone();
+        let worker_stage_id = format!("{} {}", config.stage_id, config.model_id);
         // The worker outlives whatever constructs it, so its span hangs off
         // the process root rather than the setup section that starts it.
         let scheduler_span = ActiveSpan::start_under_process(

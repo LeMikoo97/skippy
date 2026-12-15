@@ -118,9 +118,22 @@ pub(crate) fn injected_stall(stage_id: &str) {
     let Some(path) = std::env::var_os(ENV) else {
         return;
     };
-    // The file names the stage to stall; delete it (or change it) to resume.
-    while std::fs::read_to_string(&path).is_ok_and(|target| target.trim() == stage_id) {
+    // The file names the stage to stall, optionally followed by part of its
+    // model id; empty it (or change it) to resume. `stage_id` here is
+    // "<stage id> <model id>".
+    while std::fs::read_to_string(&path)
+        .is_ok_and(|target| fault_target_matches(target.trim(), stage_id))
+    {
         std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+#[cfg(feature = "fault-injection")]
+fn fault_target_matches(target: &str, stage: &str) -> bool {
+    let (stage_id, model_id) = stage.split_once(' ').unwrap_or((stage, ""));
+    match target.split_once(' ') {
+        Some((want_stage, want_model)) => want_stage == stage_id && model_id.contains(want_model),
+        None => !target.is_empty() && target == stage_id,
     }
 }
 
