@@ -6,8 +6,8 @@ gate's token check - Part A amended 2026-12-15T17:33:06Z). The proof is the patc
 'FA_VEC_SPLIT family=<n> dtype=<n> nwg=<n> nsg=<n> ne11=<n> src=<default|knob>' - exactly one per arm server log naming the arm's split
 with src=knob; one or two in every kept run, each nwg=32 and src=default; none in old.
 
-usage: tools/m6bns_fasplit.py 43            dry run on the job log of the round (the job read from fleet-jobs-all.json)
-       tools/m6bns_fasplit.py 43 --write    writes record/results/<name>.json ONCE (never over) - only on a VALID reading
+usage: tools/m6bns_fasplit.py 9             dry run on the job log of the round (the argument is the candidate's c-number: m6bns-c9)
+       tools/m6bns_fasplit.py 9 --write    writes record/results/<name>.json ONCE (never over) - only on a VALID reading
        tools/m6bns_fasplit.py --selftest   built cases
        tools/m6bns_fasplit.py --log <path> [--gate]   an explicit log (a gate log: --gate, shape only, never a measurement)
 """
@@ -80,7 +80,7 @@ def verdict(g):
 
 def read_for(ls, jid=None, node=None, is_rerun=False, n=None, explicit=False, gate=False, meta=None):
     """The reading of one log: the job's lines (prefixes stripped) or a gate log (shape only)."""
-    out = {'kind': KIND, 'round': n, 'job': jid, 'node': node, 'is_rerun': is_rerun, 'explicit_log': explicit, 'gate_log': gate,
+    out = {'kind': KIND, 'round': 43, 'candidate_c': n, 'job': jid, 'node': node, 'is_rerun': is_rerun, 'explicit_log': explicit, 'gate_log': gate,
            'decision_pair': 'each arm new-<label>-d0 against new-kept-d0', 'bar_pct': BAR_PCT, 'arms_registered': [PRE[c] for c in CELLS],
            'variants': VAR}
     out.update(meta or {})
@@ -433,7 +433,7 @@ def selftest():
 
     node = 'macmini-2x4jx1'
     # 1: a passing arm and nothing else -> KEPT s2, the others NEUTRAL
-    o = read_for(stripped(synth({'s2': 3.0})), jid='job_x', node=node, n=43, explicit=True, meta={'source_log': None})
+    o = read_for(stripped(synth({'s2': 3.0})), jid='job_x', node=node, n=9, explicit=True, meta={'source_log': None})
     ck('valid on a clean log', o['valid'])
     ck('KEPT s2', o['decision'] == 'KEPT' and o['kept_arm'] == 's2')
     ck('the other arms NEUTRAL', all(o['arms_decision'][l]['decision'] == 'NEUTRAL' for l in ARMS if l != 's2'))
@@ -442,55 +442,55 @@ def selftest():
     ck('proof ok', o['proof_ok'] and not o['proof_missing'])
     ck('V3 ok on the M6 b at the round-39 level', o['v3']['ok'])
     # 2: no arm passes -> FALSIFIED
-    o = read_for(stripped(synth()), jid='job_x', node=node, n=43, explicit=True)
+    o = read_for(stripped(synth()), jid='job_x', node=node, n=9, explicit=True)
     ck('FALSIFIED when no arm passes', o['valid'] and o['decision'] == 'FALSIFIED' and o['kept_arm'] is None)
     # 3: a loss resolves to REVERT
-    o = read_for(stripped(synth({'s4': -4.0})), jid='job_x', node=node, n=43, explicit=True)
+    o = read_for(stripped(synth({'s4': -4.0})), jid='job_x', node=node, n=9, explicit=True)
     ck('REVERT on a measured loss', o['arms_decision']['s4']['decision'] == 'REVERT' and o['decision'] == 'FALSIFIED')
     # 4: a missing proof -> INVALID
-    o = read_for(stripped(synth({'s2': 3.0}, proof=False)), jid='job_x', node=node, n=43, explicit=True)
+    o = read_for(stripped(synth({'s2': 3.0}, proof=False)), jid='job_x', node=node, n=9, explicit=True)
     ck('INVALID without the kernel proof', not o['valid'] and 'INVALID' == o['decision'] and any('FA_VEC_SPLIT lines' in x for x in o['invalid_because']))
     # 5: the proof naming another variant -> INVALID
-    o = read_for(stripped(synth({'s2': 3.0}, variant_ok=False)), jid='job_x', node=node, n=43, explicit=True)
+    o = read_for(stripped(synth({'s2': 3.0}, variant_ok=False)), jid='job_x', node=node, n=9, explicit=True)
     ck('INVALID when the proof names another variant', not o['valid'] and any('names shape' in x for x in o['invalid_because']))
     # 6: the knob missing from the arm's env -> INVALID (V1 switch)
-    o = read_for(stripped(synth({'s2': 3.0}, knob_env=False)), jid='job_x', node=node, n=43, explicit=True)
+    o = read_for(stripped(synth({'s2': 3.0}, knob_env=False)), jid='job_x', node=node, n=9, explicit=True)
     ck('INVALID when the knob is not in the env', not o['valid'] and any('not in its env' in x for x in o['switch_problems']))
     # 7: tokens differ -> REVERT per arm, no keep
-    o = read_for(stripped(synth({'s2': 3.0}, ids='deadbeef')), jid='job_x', node=node, n=43, explicit=True)
+    o = read_for(stripped(synth({'s2': 3.0}, ids='deadbeef')), jid='job_x', node=node, n=9, explicit=True)
     ck('tokens differ -> INVALID reading', not o['valid'] and any('tokens differ' in x for x in o['invalid_because']))
     # 8: a failed harness -> INVALID
-    o = read_for(stripped(synth({'s2': 3.0}, rc=1, failed=1)), jid='job_x', node=node, n=43, explicit=True)
+    o = read_for(stripped(synth({'s2': 3.0}, rc=1, failed=1)), jid='job_x', node=node, n=9, explicit=True)
     ck('INVALID on rc=1 / failed arms', not o['valid'])
     # 9: a c6 line in an old run -> INVALID
-    o = read_for(stripped(synth({'s2': 3.0}, c6_in_old=True)), jid='job_x', node=node, n=43, explicit=True)
+    o = read_for(stripped(synth({'s2': 3.0}, c6_in_old=True)), jid='job_x', node=node, n=9, explicit=True)
     ck('INVALID when old-d0 carries a C6PROOF line', not o['valid'] and any('old-d0' in x and 'C6PROOF' in x for x in o['proof_bad']))
     # 10: two arms pass -> the best mean
-    o = read_for(stripped(synth({'s2': 3.0, 's4': 2.0})), jid='job_x', node=node, n=43, explicit=True)
+    o = read_for(stripped(synth({'s2': 3.0, 's4': 2.0})), jid='job_x', node=node, n=9, explicit=True)
     ck('two passing arms -> the best mean', o['decision'] == 'KEPT' and o['kept_arm'] == 's2' and o['arms_decision']['s4']['decision'] == 'KEPT')
     # 11: the M6 a reports V3 only
-    o = read_for(stripped(synth({'s2': 3.0}, base=33.0)), jid='job_x', node='macmini-gq7vhw', n=43, explicit=True)
+    o = read_for(stripped(synth({'s2': 3.0}, base=33.0)), jid='job_x', node='macmini-gq7vhw', n=9, explicit=True)
     ck('V3 reported only on the M6 a', o['valid'] and o['v3']['ok'] and not o['v3']['agreement_required'])
     # 12: on the M6 b a kept arm 8 pct off round 39 -> INVALID
-    o = read_for(stripped(synth({'s2': 3.0}, base=36.5)), jid='job_x', node=node, n=43, explicit=True)
+    o = read_for(stripped(synth({'s2': 3.0}, base=36.5)), jid='job_x', node=node, n=9, explicit=True)
     ck('V3 fails 8 pct off on the M6 b', not o['valid'] and any(x.startswith('V3') for x in o['invalid_because']))
     # 13: a re-run that is invalid again says NOT MEASURED
-    o = read_for(stripped(synth({'s2': 3.0}, proof=False)), jid='job_x', node=node, n=43, explicit=True, is_rerun=True)
+    o = read_for(stripped(synth({'s2': 3.0}, proof=False)), jid='job_x', node=node, n=9, explicit=True, is_rerun=True)
     ck('NOT MEASURED (invalid twice)', 'NOT MEASURED' in state(o))
     # 14: the kept arm without the round-42 kept env -> INVALID (V1 switch)
-    o = read_for(stripped(synth({'s2': 3.0}, kept_env=False)), jid='job_x', node=node, n=43, explicit=True)
+    o = read_for(stripped(synth({'s2': 3.0}, kept_env=False)), jid='job_x', node=node, n=9, explicit=True)
     ck('INVALID when kept lacks the round-42 kept env', not o['valid'] and any('round-42 kept env' in x for x in o['switch_problems']))
     # 15: a split knob set in the kept arm -> INVALID (V1 switch)
-    o = read_for(stripped(synth({'s2': 3.0}, kept_knob=True)), jid='job_x', node=node, n=43, explicit=True)
+    o = read_for(stripped(synth({'s2': 3.0}, kept_knob=True)), jid='job_x', node=node, n=9, explicit=True)
     ck('INVALID when a split knob is set in kept', not o['valid'] and any('variant knob is set in the kept arm' in x for x in o['switch_problems']))
     # 16: a kept proof line with src=knob -> INVALID
-    o = read_for(stripped(synth({'s2': 3.0}, kept_src='knob')), jid='job_x', node=node, n=43, explicit=True)
+    o = read_for(stripped(synth({'s2': 3.0}, kept_src='knob')), jid='job_x', node=node, n=9, explicit=True)
     ck('INVALID when the kept proof says src=knob', not o['valid'] and any('src=default, required' in x for x in o['proof_bad']))
     # 17: two kept proof lines (the KV length crosses 2048) -> VALID, KEPT s2
-    o = read_for(stripped(synth({'s2': 3.0}, kept_two=True)), jid='job_x', node=node, n=43, explicit=True)
+    o = read_for(stripped(synth({'s2': 3.0}, kept_two=True)), jid='job_x', node=node, n=9, explicit=True)
     ck('valid with two kept proof lines', o['valid'] and o['decision'] == 'KEPT' and o['kept_arm'] == 's2')
     bad = [k for k, ok in checks if not ok]
-    for o in (read_for(stripped(synth({'s2': 3.0})), jid='job_x', node=node, n=43, explicit=True),):
+    for o in (read_for(stripped(synth({'s2': 3.0})), jid='job_x', node=node, n=9, explicit=True),):
         render(o)
     print('m6bns_fasplit selftest: %d checks, %d failed%s' % (len(checks), len(bad), (' (' + '; '.join(bad) + ')') if bad else ''))
     return 1 if bad else 0
@@ -515,7 +515,7 @@ def main():
         gate = '--gate' in a
         p = a[a.index('--log') + 1]
         ls = [s.rstrip('\n') for s in open(p, errors='replace')]
-        o = read_for(ls, jid=None, node=None, n=43, explicit=True, gate=gate)
+        o = read_for(ls, jid=None, node=None, n=9, explicit=True, gate=gate)
         render(o)
         return
     n = int(a[0])
