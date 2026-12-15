@@ -28,6 +28,12 @@ LB="$W/build/bin/llama-bench"
 for d in 0 4096 16384; do
   "$LB" -m "$M" -ngl 999 -fa 1 -p 0 -n 128 -d "$d" -r 3 -o csv 2>>"$OUT/llama-bench-tg.err" | tail -n 1 | awk -F, -v d="$d" '{gsub(/"/,""); print "INKLING_TG depth=" d " tok_s=" $(NF-1)}'
 done
+# Same-binary A/B: INKLING_AB_ENV="NAME=value ..." reruns tg128 with those variables set.
+if [[ -n "${INKLING_AB_ENV:-}" ]]; then
+  for d in 0 4096; do
+    env $INKLING_AB_ENV "$LB" -m "$M" -ngl 999 -fa 1 -p 0 -n 128 -d "$d" -r 3 -o csv 2>>"$OUT/llama-bench-tg.err" | tail -n 1 | awk -F, -v d="$d" -v ab="$INKLING_AB_ENV" '{gsub(/"/,""); print "INKLING_TG_AB env=" ab " depth=" d " tok_s=" $(NF-1)}'
+  done
+fi
 # Verify-cost curve: one batch of k rows at 1K depth is what a k-row speculation verify costs.
 "$LB" -m "$M" -ngl 999 -fa 1 -p 1,2,3,4,6,8 -n 0 -d 1024 -r 3 -o csv 2>"$OUT/llama-bench-verify.err" | python3 -c '
 import csv, sys
