@@ -126,8 +126,35 @@ pub(super) fn openai_media_error(error: anyhow::Error) -> InferenceError {
     }
 }
 
+/// Frontend I/O is stage-socket I/O, and those sockets carry read and write
+/// deadlines, so an expired deadline means the downstream stages stopped
+/// answering. The platform text for that ("Resource temporarily unavailable")
+/// says nothing useful to a caller, so name the condition instead.
 pub(super) fn openai_io_error(error: std::io::Error) -> InferenceError {
+    if matches!(
+        error.kind(),
+        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+    ) {
+        return InferenceError::backend(format!(
+            "downstream stage did not answer before its deadline ({error})"
+        ));
+    }
     InferenceError::backend(error.to_string())
+}
+
+#[cfg(test)]
+mod io_error_tests {
+    use super::openai_io_error;
+
+    #[test]
+    fn expired_stage_deadline_is_named() {
+        let error = openai_io_error(std::io::ErrorKind::WouldBlock.into());
+        assert!(
+            error
+                .to_string()
+                .contains("did not answer before its deadline")
+        );
+    }
 }
 
 #[cfg(test)]
