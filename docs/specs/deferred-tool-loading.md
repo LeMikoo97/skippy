@@ -87,10 +87,11 @@ tools are bound. The latter maps each tool result ID to the names it discovered,
 name for stable ordering. A template can render each definition immediately after that result. Adding a tool bound to a new
 result leaves earlier declarations in place.
 
-A template that ignores these variables keeps its usual tool placement. The template
-arguments are set from the request's tool entries when any effective tool is deferred.
-Explicit non-null values for either variable in `chat_template_kwargs` then return HTTP 400.
-Requests with no effective deferred tools may supply these variables directly.
+A template that ignores these variables keeps its usual tool placement. Skippy populates
+the arguments from the effective deferred tools. If any tool in the original request is
+marked deferred, explicit non-null values for these variables in `chat_template_kwargs`
+return HTTP 400, even if `tool_choice` excludes every deferred tool. A request that marks no
+tools may supply these variables directly.
 
 ## The sampler is unchanged
 

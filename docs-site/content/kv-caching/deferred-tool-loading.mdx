@@ -86,8 +86,9 @@ declaration for tools without a binding.
   Inkling template declares tools at the start of the prompt.
 - **The binding is rejected.** Match its ID to exactly one tool result in the request. Include
   that result when replaying history or continuing a conversation.
-- **The template arguments are rejected.** With deferral enabled, Skippy sets both deferral
-  variables. Omit custom values for those variables or set them to `null`.
+- **The template arguments are rejected.** Marking any tool with `defer_loading: true`
+  reserves both deferral variables, even if `tool_choice` selects a different tool.
+  Omit custom values for those variables or set them to `null`.
 
 ## Reference
 
@@ -100,7 +101,8 @@ declaration for tools without a binding.
 | `deferred_tools_by_call_id` | Map from tool result ID to the names it discovered, passed to the template |
 
 To override the configured template from the command line, use
-`--chat-template @inkling-2-mini-deferred.jinja`.
+`--chat-template @inkling-2-mini-deferred.jinja`. You can also use a model package with a
+compatible embedded template.
 
 For cache namespaces, see
 [Deterministic caching](/getting-started/first-request/#deterministic-caching).

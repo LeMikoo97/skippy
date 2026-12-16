@@ -19,7 +19,7 @@
 //! given, so a template that serialises a whole tool renders what it always did, and
 //! `false` renders exactly like an absent field.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 
 use serde_json::{Map, Value};
 use skippy_inference_api::generation::{GenerationMessage, GenerationRequest};
@@ -42,10 +42,17 @@ pub(in crate::frontend) fn template_inputs(
     request: &GenerationRequest,
     options: &ChatTemplateOptions,
 ) -> InferenceResult<(Option<String>, Option<String>)> {
-    // Validate every entry before `tool_choice` narrows the list, so a malformed field is a
-    // 400 whichever tool the request keeps in force.
+    // Check the whole request before choice narrows the tools. Otherwise
+    // caller-supplied placement arguments could take over after filtering.
+    let mut fields = None;
     if let Some(all) = request.tools.as_ref() {
-        collect_deferred_tools(all)?.validate_results(&request.messages)?;
+        let deferred = collect_deferred_tools(all)?;
+        deferred.validate_results(&request.messages)?;
+        if !deferred.names.is_empty() {
+            fields = Some(validate_deferred_kwargs(
+                options.chat_template_kwargs.as_deref(),
+            )?);
+        }
     }
     let Some(effective) =
         effective_tools_for_choice(request.tools.as_ref(), request.tool_choice.as_ref())
@@ -53,13 +60,9 @@ pub(in crate::frontend) fn template_inputs(
         return Ok((None, options.chat_template_kwargs.clone()));
     };
     let deferred = collect_deferred_tools(&effective)?;
-    let kwargs = if deferred.names.is_empty() {
-        options.chat_template_kwargs.clone()
-    } else {
-        Some(with_deferred_tools(
-            options.chat_template_kwargs.as_deref(),
-            &deferred,
-        )?)
+    let kwargs = match fields {
+        Some(fields) if !deferred.names.is_empty() => Some(with_deferred_tools(fields, &deferred)?),
+        _ => options.chat_template_kwargs.clone(),
     };
     let tools = without_fields(effective);
     let tools = serde_json::to_string(&tools)
@@ -109,6 +112,7 @@ fn collect_deferred_tools(tools: &Value) -> InferenceResult<DeferredTools<'_>> {
     let Some(entries) = tools.as_array() else {
         return Ok(deferred);
     };
+    let mut seen_names = HashSet::new();
     for entry in entries {
         let flag = entry
             .get(DEFER_LOADING)
@@ -142,7 +146,7 @@ fn collect_deferred_tools(tools: &Value) -> InferenceResult<DeferredTools<'_>> {
                     "a tool with {DEFER_LOADING}: true has no name"
                 ))
             })?;
-        if !deferred.names.contains(&name) {
+        if seen_names.insert(name) {
             deferred.names.push(name);
         }
         if let Some(id) = call_id {
@@ -188,21 +192,12 @@ fn without_fields(tools: Value) -> Value {
     }
 }
 
-/// The template kwargs with `deferred_tool_names` added beside the request's own. A request
-/// that names them itself while deferring tools could disagree with the field, so that is
-/// refused; the kwargs-only route stays open to requests that defer nothing.
-fn with_deferred_tools(
-    kwargs: Option<&str>,
-    deferred: &DeferredTools<'_>,
-) -> InferenceResult<String> {
-    let mut fields = match kwargs {
-        Some(json) => serde_json::from_str::<Value>(json)
-            .map_err(|_| InferenceError::invalid_request("chat_template_kwargs must be an object"))?
-            .as_object()
-            .cloned()
-            .ok_or_else(|| {
-                InferenceError::invalid_request("chat_template_kwargs must be an object")
-            })?,
+/// Reserve the placement arguments when any tool opts into deferral.
+fn validate_deferred_kwargs(kwargs: Option<&str>) -> InferenceResult<Map<String, Value>> {
+    let fields: Map<String, Value> = match kwargs {
+        Some(json) => serde_json::from_str(json).map_err(|_| {
+            InferenceError::invalid_request("chat_template_kwargs must be an object")
+        })?,
         None => Map::new(),
     };
     for key in [DEFERRED_TOOL_NAMES, DEFERRED_TOOLS_BY_CALL_ID] {
@@ -212,6 +207,13 @@ fn with_deferred_tools(
             )));
         }
     }
+    Ok(fields)
+}
+
+fn with_deferred_tools(
+    mut fields: Map<String, Value>,
+    deferred: &DeferredTools<'_>,
+) -> InferenceResult<String> {
     fields.insert(
         DEFERRED_TOOL_NAMES.to_owned(),
         serde_json::json!(deferred.names),
@@ -487,6 +489,48 @@ mod tests {
         assert_eq!(
             kwargs.as_deref(),
             Some(r#"{"deferred_tool_names":["search"]}"#)
+        );
+    }
+
+    #[test]
+    fn a_named_choice_cannot_bypass_reserved_template_arguments() {
+        let request = chat_request(
+            json!([
+                {"type": "function", "function": {"name": "lookup"}},
+                search_tool(Some(json!(true)))
+            ]),
+            json!({"tool_choice": {"type": "function", "function": {"name": "lookup"}}}),
+        );
+        for (key, value) in [
+            (DEFERRED_TOOL_NAMES, json!(["lookup"])),
+            (DEFERRED_TOOLS_BY_CALL_ID, json!({"call_1": ["lookup"]})),
+        ] {
+            let kwargs = json!({(key): value}).to_string();
+            let error =
+                template_inputs(&request, &template_options(Some(&kwargs))).expect_err("reserved");
+            assert_eq!(
+                error.to_string(),
+                format!(
+                    "{key} is set from tools with defer_loading: true; remove it from chat_template_kwargs"
+                )
+            );
+        }
+    }
+
+    #[test]
+    fn deferred_names_are_unique_in_first_seen_order() {
+        let tools = json!([
+            {"name": "zebra", "defer_loading": true},
+            {"name": "apple", "defer_loading": true},
+            {"name": "zebra", "defer_loading": true},
+            {"name": "fig", "defer_loading": true},
+            {"name": "apple", "defer_loading": true}
+        ]);
+        let (_, kwargs) = template_inputs(&chat_request(tools, json!({})), &template_options(None))
+            .expect("inputs");
+        assert_eq!(
+            parsed(&kwargs),
+            json!({"deferred_tool_names": ["zebra", "apple", "fig"]})
         );
     }
 
