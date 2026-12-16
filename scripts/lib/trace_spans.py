@@ -23,7 +23,7 @@ DECODE_SPANS = (
     "stage.openai_decode_summary",
 )
 HOST_PREFIXES = ("llama.", "skippy.", "native.", "ggml.", "stage.scheduler_",
-                 "stage.runtime_", "cuda.", "mtl.")
+                 "stage.runtime_", "cuda.", "mtl.", "ane.")
 SUFFIX = ".otlp.jsonl"
 
 
@@ -85,6 +85,7 @@ class Trace:
     label: str
     steps: list
     requests: list
+    ane_spans: dict = field(default_factory=dict)
 
 
 def attribute(value):
@@ -140,7 +141,7 @@ def request_from(span):
 
 
 def build(label, spans):
-    steps, buffers, hosts, requests, admits, tokens = [], [], [], {}, {}, {}
+    steps, buffers, hosts, ane_spans, requests, admits, tokens = [], [], [], {}, {}, {}, {}
     parent_of, span_rid, span_name = {}, {}, {}
     for span in spans:
         name = span["name"]
@@ -155,6 +156,8 @@ def build(label, spans):
         if sid and rid_attr is not None:
             span_rid[sid] = str(rid_attr)
         start, end = millis(span, "startTimeUnixNano"), millis(span, "endTimeUnixNano")
+        if name.startswith("ane."):
+            ane_spans.setdefault(name, []).append(max(0.0, end - start))
         if name == STEP:
             steps.append(step_from(span))
         elif name in GPU_BUFFERS:
@@ -176,7 +179,7 @@ def build(label, spans):
         request.tokens = sorted(tokens.get(rid, []))
         request.admit_start, request.admit_ms = admits.get(rid, (None, None))
     attach_context(steps, list(requests.values()))
-    return Trace(label, steps, sorted(requests.values(), key=lambda r: r.start))
+    return Trace(label, steps, sorted(requests.values(), key=lambda r: r.start), ane_spans)
 
 
 def resolve_span_request(span_id, parent_of, span_rid, span_name):

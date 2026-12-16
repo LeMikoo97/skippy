@@ -88,6 +88,37 @@ class StepModel(unittest.TestCase):
         self.assertAlmostEqual(coef[2], 2.0)
         self.assertEqual(len(TERMS), 8)
 
+    def test_out_of_step_ane_spans_are_summarized_in_steps_output(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "dflash-ane.otlp.jsonl"
+            items = [
+                MAKE.span("stage.openai_generation_summary", 0.0, 50.0, span_id="0000000000000001",
+                          **{"skippy.request_id": "r0", "llama_stage.first_token_ms": 10.0,
+                             "llama_stage.prompt_token_count": 64, "llama_stage.completion_token_count": 4}),
+                MAKE.span("stage.openai_decode_token", 49.9, 50.0, **{"skippy.request_id": "r0"}),
+                MAKE.span("stage.scheduler_feature_iteration", 10.0, 20.0,
+                          **{"skippy.scheduler.decode_requests": 1, "skippy.scheduler.prefill_requests": 0,
+                             "skippy.scheduler.prefill_tokens": 0, "skippy.span.gpu_execute_ms": 8.0}),
+                # Emitted on decode thread between scheduler steps.
+                MAKE.span("ane.dflash.ingest", 21.0, 23.0),
+                MAKE.span("ane.dflash.host_prep", 23.1, 24.5),
+                MAKE.span("ane.dflash.embed_read", 24.5, 24.7),
+                MAKE.span("ane.dflash.coreml_predict", 24.7, 34.7),
+                MAKE.span("ane.dflash.coreml_predict", 36.0, 44.0),
+            ]
+            MAKE.write(path, items)
+            data = json.loads(run_cli("steps", str(path), "--skip-requests", "0", "--json"))["dflash-ane"]
+            by_name = {row["name"]: row for row in data["ane_spans"]}
+            self.assertEqual(by_name["ane.dflash.coreml_predict"]["count"], 2)
+            self.assertAlmostEqual(by_name["ane.dflash.coreml_predict"]["total_ms"], 18.0, places=3)
+            self.assertAlmostEqual(by_name["ane.dflash.coreml_predict"]["p50_ms"], 9.0, places=3)
+            self.assertAlmostEqual(by_name["ane.dflash.host_prep"]["total_ms"], 1.4, places=3)
+            self.assertAlmostEqual(by_name["ane.dflash.embed_read"]["total_ms"], 0.2, places=3)
+            self.assertAlmostEqual(by_name["ane.dflash.ingest"]["total_ms"], 2.0, places=3)
+            markdown = run_cli("steps", str(path), "--skip-requests", "0")
+            self.assertIn("ANE spans (ms):", markdown)
+            self.assertIn("ane.dflash.coreml_predict", markdown)
+
 
 class Requests(unittest.TestCase):
     def test_wave_policy_trades_stall_for_first_token_and_gains_cache_hits(self):

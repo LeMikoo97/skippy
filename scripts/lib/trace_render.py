@@ -15,7 +15,7 @@ def table(header, rows):
     return "\n".join(lines)
 
 
-def steps_report(label, steps, kinds, groups, model, spans, limit):
+def steps_report(label, steps, kinds, groups, model, spans, limit, ane_rows=()):
     out = [f"## {label}", "", f"{len(steps)} steps in the profiled window.", "",
            "Step kinds (milliseconds; rows, prompts and tokens are medians):", "",
            table(["kind", "steps", "wall p50", "wall p95", "gpu p50", "rows", "prompts",
@@ -28,7 +28,7 @@ def steps_report(label, steps, kinds, groups, model, spans, limit):
                   [[g["kind"], g["rows"], g["prompts"], g["tokens"], g["depth"], g["steps"],
                     g["wall_p50"], g["wall_p95"], g["gpu_p50"], g["host_p50"], g["share"]]
                    for g in groups[:limit]]), ""]
-    out += model_lines(model) + span_lines(spans)
+    out += model_lines(model) + span_lines(spans) + ane_span_lines(ane_rows)
     return "\n".join(out)
 
 
@@ -49,6 +49,29 @@ def span_lines(spans):
         if rows:
             out += [f"{kind}: " + "; ".join(f"{n} {v:.2f}" for n, v in rows), ""]
     return out
+
+
+def ane_span_lines(ane_rows):
+    if not ane_rows:
+        return []
+    return [
+        "ANE spans (ms):",
+        "",
+        table(
+            ["span", "count", "total ms", "p50 ms", "p95 ms"],
+            [
+                [
+                    row["name"],
+                    row["count"],
+                    cell(row["total_ms"], 2),
+                    cell(row["p50_ms"], 2),
+                    cell(row["p95_ms"], 2),
+                ]
+                for row in ane_rows
+            ],
+        ),
+        "",
+    ]
 
 
 def requests_report(label, summary, rows, limit):

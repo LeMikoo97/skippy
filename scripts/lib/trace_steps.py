@@ -88,6 +88,22 @@ def host_span_table(steps, top=8):
     return out
 
 
+def ane_span_table(ane_spans):
+    """Summary rows for ANE spans in milliseconds, ordered by total time descending."""
+    rows = [
+        dict(
+            name=name,
+            count=len(durations),
+            total_ms=sum(durations),
+            p50_ms=median(durations),
+            p95_ms=percentile(durations, 95),
+        )
+        for name, durations in ane_spans.items()
+        if durations
+    ]
+    return sorted(rows, key=lambda r: (-r["total_ms"], r["name"]))
+
+
 def features(step, microbatch):
     rows = step.decode_rows
     context = (step.context or 0.0) if rows > 0 else 0.0

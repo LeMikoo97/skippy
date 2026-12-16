@@ -19,7 +19,7 @@ import sys
 from lib.trace_render import compare_report, requests_report, steps_report
 from lib.trace_requests import profiled, request_table, summary
 from lib.trace_spans import load
-from lib.trace_steps import fit, host_span_table, kind_table, step_table
+from lib.trace_steps import ane_span_table, fit, host_span_table, kind_table, step_table
 
 
 def selected(run, points):
@@ -33,8 +33,12 @@ def run_steps(args):
         steps = [s for s in steps if args.max_step_ms is None or s.wall_ms <= args.max_step_ms]
         kinds, groups = kind_table(steps), step_table(steps)
         model, spans = fit(steps, args.microbatch), host_span_table(steps)
-        data[label] = dict(kinds=kinds, groups=groups, model=model)
-        out.append(steps_report(label, steps, kinds, groups, model, spans, args.limit))
+        entry = dict(kinds=kinds, groups=groups, model=model)
+        ane_rows = ane_span_table(trace.ane_spans)
+        if ane_rows:
+            entry["ane_spans"] = ane_rows
+        data[label] = entry
+        out.append(steps_report(label, steps, kinds, groups, model, spans, args.limit, ane_rows))
     return data, out
 
 

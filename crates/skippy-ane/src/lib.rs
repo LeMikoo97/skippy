@@ -1,5 +1,7 @@
 //! Apple Neural Engine integration for Skippy workloads.
 
+use std::sync::OnceLock;
+
 #[cfg(target_os = "macos")]
 mod coreml_common;
 #[cfg(feature = "conversion")]
@@ -8,6 +10,50 @@ mod mil_common;
 pub mod dflash;
 pub mod ffn_prefill;
 pub mod target_verifier;
+
+/// Observer for process-wide ANE execution spans (`ane.*`).
+pub trait SpanObserver: Send + Sync {
+    /// Starts a named span on the calling thread and returns a token for [`SpanObserver::exit`].
+    fn enter(&self, name: &'static str) -> u64;
+    /// Completes the span started with `token` on the calling thread.
+    fn exit(&self, token: u64);
+}
+
+static SPAN_OBSERVER: OnceLock<Box<dyn SpanObserver>> = OnceLock::new();
+
+/// Installs the process-wide ANE span observer. The first installation wins.
+pub fn set_span_observer(observer: Box<dyn SpanObserver>) -> bool {
+    SPAN_OBSERVER.set(observer).is_ok()
+}
+
+struct SpanExit<'a> {
+    observer: &'a dyn SpanObserver,
+    token: u64,
+}
+
+impl Drop for SpanExit<'_> {
+    fn drop(&mut self) {
+        self.observer.exit(self.token);
+    }
+}
+
+/// Runs `work`, reporting its wall span under `name` when a process observer is installed.
+pub(crate) fn trace_span<T>(name: &'static str, work: impl FnOnce() -> T) -> T {
+    let Some(observer) = SPAN_OBSERVER.get() else {
+        return work();
+    };
+    trace_span_with(observer.as_ref(), name, work)
+}
+
+fn trace_span_with<T>(
+    observer: &dyn SpanObserver,
+    name: &'static str,
+    work: impl FnOnce() -> T,
+) -> T {
+    let token = observer.enter(name);
+    let _exit = SpanExit { observer, token };
+    work()
+}
 
 use anyhow::Result;
 use skippy_ane_scheduler::ane_scheduler::{
@@ -89,4 +135,83 @@ pub(crate) fn sha256_file(path: &std::path::Path) -> Result<String> {
         hash.update(&buffer[..count]);
     }
     Ok(hex::encode(hash.finalize()))
+}
+
+#[cfg(test)]
+mod span_tests {
+    use std::sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering},
+    };
+
+    use super::*;
+
+    struct Recorder {
+        next: AtomicU64,
+        events: Mutex<Vec<(&'static str, u64)>>,
+    }
+
+    impl SpanObserver for Recorder {
+        fn enter(&self, name: &'static str) -> u64 {
+            let token = self.next.fetch_add(1, Ordering::Relaxed);
+            self.events.lock().unwrap().push((name, token));
+            token
+        }
+
+        fn exit(&self, token: u64) {
+            self.events.lock().unwrap().push(("exit", token));
+        }
+    }
+
+    #[test]
+    fn nested_trace_spans_exit_in_lifo_order_on_early_return() {
+        let recorder = Recorder {
+            next: AtomicU64::new(1),
+            events: Mutex::new(Vec::new()),
+        };
+        let err: Result<(), &'static str> = trace_span_with(&recorder, "ane.dflash.ingest", || {
+            trace_span_with(&recorder, "ane.dflash.host_prep", || Err("boom"))
+        });
+        assert_eq!(err, Err("boom"));
+        assert_eq!(
+            *recorder.events.lock().unwrap(),
+            vec![
+                ("ane.dflash.ingest", 1),
+                ("ane.dflash.host_prep", 2),
+                ("exit", 2),
+                ("exit", 1),
+            ]
+        );
+    }
+
+    #[test]
+    fn trace_span_without_observer_runs_closure_directly() {
+        let out = trace_span("ane.test.noop", || 42usize);
+        assert_eq!(out, 42);
+    }
+
+    #[test]
+    fn set_span_observer_installs_first_observer_once() {
+        let recorder = Arc::new(Recorder {
+            next: AtomicU64::new(10),
+            events: Mutex::new(Vec::new()),
+        });
+        struct Shared(Arc<Recorder>);
+        impl SpanObserver for Shared {
+            fn enter(&self, name: &'static str) -> u64 {
+                self.0.enter(name)
+            }
+            fn exit(&self, token: u64) {
+                self.0.exit(token);
+            }
+        }
+        assert!(set_span_observer(Box::new(Shared(Arc::clone(&recorder)))));
+        assert!(!set_span_observer(Box::new(Shared(Arc::clone(&recorder)))));
+        let value = trace_span("ane.dflash.coreml_predict", || 99);
+        assert_eq!(value, 99);
+        assert_eq!(
+            *recorder.events.lock().unwrap(),
+            vec![("ane.dflash.coreml_predict", 10), ("exit", 10)]
+        );
+    }
 }

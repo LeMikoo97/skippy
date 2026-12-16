@@ -38,6 +38,9 @@ pub(super) fn component(name: &str) -> &'static str {
     if starts("musa.") {
         return "musa-gpu";
     }
+    if starts("ane.") {
+        return "apple-ane";
+    }
     if starts("skippy.") {
         return "skippy-runtime";
     }
@@ -103,6 +106,7 @@ mod tests {
         assert_eq!(component("cuda.command_buffer"), "cuda-gpu");
         assert_eq!(component("rocm.download_async"), "rocm-gpu");
         assert_eq!(component("musa.buffer_alloc"), "musa-gpu");
+        assert_eq!(component("ane.dflash.coreml_predict"), "apple-ane");
     }
 
     #[test]

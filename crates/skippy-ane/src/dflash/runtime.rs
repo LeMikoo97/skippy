@@ -379,33 +379,35 @@ impl AneDraft {
         if positions.is_empty() {
             return Ok(());
         }
-        let width = self
-            .profile
-            .feature_width()
-            .context("invalid DFlash feature width")?;
-        if features.len() != positions.len() * width {
-            bail!("ANE DFlash feature rows have the wrong width");
-        }
-        let lane = self.lane_index(seq_id)?;
-        for (&position, values) in positions.iter().zip(features.chunks_exact(width)) {
-            if position < 0 {
-                bail!("ANE DFlash feature position is negative");
+        crate::trace_span("ane.dflash.ingest", || {
+            let width = self
+                .profile
+                .feature_width()
+                .context("invalid DFlash feature width")?;
+            if features.len() != positions.len() * width {
+                bail!("ANE DFlash feature rows have the wrong width");
             }
-            self.lanes[lane].pending.push(FeatureRow {
-                position,
-                values: values.to_vec(),
-            });
-        }
-        while self.lanes[lane].pending.len() > self.rows {
-            let rows = self.lanes[lane]
-                .pending
-                .drain(..self.rows)
-                .collect::<Vec<_>>();
-            let after = rows.last().expect("nonempty chunk").position + 1;
-            let grant = schedule_ane_grant(&self.scheduler, self.ane_request(), None)?;
-            self.run_with_grant(lane, after, self.profile.mask_token as i32, &rows, grant)?;
-        }
-        Ok(())
+            let lane = self.lane_index(seq_id)?;
+            for (&position, values) in positions.iter().zip(features.chunks_exact(width)) {
+                if position < 0 {
+                    bail!("ANE DFlash feature position is negative");
+                }
+                self.lanes[lane].pending.push(FeatureRow {
+                    position,
+                    values: values.to_vec(),
+                });
+            }
+            while self.lanes[lane].pending.len() > self.rows {
+                let rows = self.lanes[lane]
+                    .pending
+                    .drain(..self.rows)
+                    .collect::<Vec<_>>();
+                let after = rows.last().expect("nonempty chunk").position + 1;
+                let grant = schedule_ane_grant(&self.scheduler, self.ane_request(), None)?;
+                self.run_with_grant(lane, after, self.profile.mask_token as i32, &rows, grant)?;
+            }
+            Ok(())
+        })
     }
 
     pub fn propose(
@@ -472,72 +474,80 @@ impl AneDraft {
     ) -> Result<Vec<i32>> {
         let context = self.context;
         let block_rows = self.rows;
-        self.scratch.features.fill(0);
-        self.scratch.write.fill(0);
-        self.scratch.ctx_positions.fill(0);
-        self.scratch.slots.copy_from_slice(&self.lanes[lane].slots);
-        for (row, feature) in rows.iter().enumerate() {
-            let position =
-                usize::try_from(feature.position).context("negative ANE feature position")?;
-            let slot = position % context;
-            self.scratch.ctx_positions[row] = feature.position;
-            self.scratch.write[row * context + slot] = f16::ONE.to_bits();
-            self.scratch.slots[slot] = Some(feature.position);
-            for (channel, &value) in feature.values.iter().enumerate() {
-                self.scratch.features[channel * block_rows + row] = f16::from_f32(value).to_bits();
-            }
-        }
-        rope_into(
-            &self.scratch.ctx_positions,
-            self.profile.rotary_width,
-            self.profile.rope_base,
-            &mut self.scratch.ctx_cos,
-            &mut self.scratch.ctx_sin,
-        );
-        for (index, slot) in self.scratch.query_positions.iter_mut().enumerate() {
-            *slot = anchor_position + index as i32;
-        }
-        rope_into(
-            &self.scratch.query_positions,
-            self.profile.rotary_width,
-            self.profile.rope_base,
-            &mut self.scratch.q_cos,
-            &mut self.scratch.q_sin,
-        );
-        self.scratch.mask.fill(f16::MIN.to_bits());
-        for row in 0..block_rows {
-            let offset = row * (context + block_rows);
-            for (slot, position) in self.scratch.slots.iter().enumerate() {
-                if position.is_some_and(|position| {
-                    position < anchor_position && position >= anchor_position - context as i32
-                }) {
-                    self.scratch.mask[offset + slot] = f16::ZERO.to_bits();
+        crate::trace_span("ane.dflash.host_prep", || -> Result<()> {
+            self.scratch.features.fill(0);
+            self.scratch.write.fill(0);
+            self.scratch.ctx_positions.fill(0);
+            self.scratch.slots.copy_from_slice(&self.lanes[lane].slots);
+            for (row, feature) in rows.iter().enumerate() {
+                let position =
+                    usize::try_from(feature.position).context("negative ANE feature position")?;
+                let slot = position % context;
+                self.scratch.ctx_positions[row] = feature.position;
+                self.scratch.write[row * context + slot] = f16::ONE.to_bits();
+                self.scratch.slots[slot] = Some(feature.position);
+                for (channel, &value) in feature.values.iter().enumerate() {
+                    self.scratch.features[channel * block_rows + row] =
+                        f16::from_f32(value).to_bits();
                 }
             }
-            let visible = if self.profile.causal {
-                row + 1
-            } else {
-                block_rows
-            };
-            self.scratch.mask[offset + context..offset + context + visible]
-                .fill(f16::ZERO.to_bits());
-        }
-        self.embeddings
-            .read_into(anchor, &mut self.scratch.anchor)?;
-        let result = self.coreml.predict(
-            lane,
-            &self.scratch.features,
-            &self.scratch.write,
-            &self.scratch.ctx_cos,
-            &self.scratch.ctx_sin,
-            &self.scratch.anchor,
-            &self.scratch.q_cos,
-            &self.scratch.q_sin,
-            &self.scratch.mask,
-        );
-        // Drop the ANE grant immediately after Core ML finishes so observed
-        // duration reflects only the dispatch and releases the slot promptly.
-        drop(grant);
+            rope_into(
+                &self.scratch.ctx_positions,
+                self.profile.rotary_width,
+                self.profile.rope_base,
+                &mut self.scratch.ctx_cos,
+                &mut self.scratch.ctx_sin,
+            );
+            for (index, slot) in self.scratch.query_positions.iter_mut().enumerate() {
+                *slot = anchor_position + index as i32;
+            }
+            rope_into(
+                &self.scratch.query_positions,
+                self.profile.rotary_width,
+                self.profile.rope_base,
+                &mut self.scratch.q_cos,
+                &mut self.scratch.q_sin,
+            );
+            self.scratch.mask.fill(f16::MIN.to_bits());
+            for row in 0..block_rows {
+                let offset = row * (context + block_rows);
+                for (slot, position) in self.scratch.slots.iter().enumerate() {
+                    if position.is_some_and(|position| {
+                        position < anchor_position && position >= anchor_position - context as i32
+                    }) {
+                        self.scratch.mask[offset + slot] = f16::ZERO.to_bits();
+                    }
+                }
+                let visible = if self.profile.causal {
+                    row + 1
+                } else {
+                    block_rows
+                };
+                self.scratch.mask[offset + context..offset + context + visible]
+                    .fill(f16::ZERO.to_bits());
+            }
+            Ok(())
+        })?;
+        crate::trace_span("ane.dflash.embed_read", || {
+            self.embeddings.read_into(anchor, &mut self.scratch.anchor)
+        })?;
+        let result = crate::trace_span("ane.dflash.coreml_predict", || {
+            let outcome = self.coreml.predict(
+                lane,
+                &self.scratch.features,
+                &self.scratch.write,
+                &self.scratch.ctx_cos,
+                &self.scratch.ctx_sin,
+                &self.scratch.anchor,
+                &self.scratch.q_cos,
+                &self.scratch.q_sin,
+                &self.scratch.mask,
+            );
+            // Drop the ANE grant immediately after Core ML finishes so observed
+            // duration reflects only the dispatch and releases the slot promptly.
+            drop(grant);
+            outcome
+        });
         let tokens = result?;
         self.resident_warm = true;
         self.lanes[lane].slots.copy_from_slice(&self.scratch.slots);
@@ -579,10 +589,12 @@ pub fn schedule_ane_grant(
     request: AneRequest,
     cancel: Option<&AtomicBool>,
 ) -> Result<AneGrant> {
-    match scheduler.schedule_blocking(request, cancel)? {
-        AneAssignment::Ane(grant) => Ok(grant),
-        AneAssignment::CpuFallback => bail!("ANE DFlash dispatch routed to CPU fallback"),
-    }
+    crate::trace_span("ane.dflash.schedule_wait", || {
+        match scheduler.schedule_blocking(request, cancel)? {
+            AneAssignment::Ane(grant) => Ok(grant),
+            AneAssignment::CpuFallback => bail!("ANE DFlash dispatch routed to CPU fallback"),
+        }
+    })
 }
 
 fn rope_into(
