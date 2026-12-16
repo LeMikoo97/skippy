@@ -70,11 +70,13 @@ above. Keep the same ID and schema for that tool on later requests.
 
 ## What Skippy does internally
 
-Skippy validates the deferral fields before applying `tool_choice`, then removes
-`deferred_tool_call_id` from the schemas it passes to the template. `defer_loading` stays where
-the request put it, so a template that reads the field keeps its own placement. Skippy adds
-`deferred_tool_names` and, when tools have bindings, `deferred_tools_by_call_id` to the template
-arguments. The enabled tool definitions remain available to the sampler.
+Skippy validates the deferral fields in both locations before applying `tool_choice`, then
+removes `deferred_tool_call_id` from the schemas it passes to the template. `defer_loading`
+remains in `tools_json`; `llama.cpp`'s tool parser normalises effective `defer_loading: true`
+onto `function` and omits `false` before the template runs, so templates that read the field
+keep their own placement. Skippy adds `deferred_tool_names` and, when tools have bindings,
+`deferred_tools_by_call_id` to the template arguments. The enabled tool definitions remain
+available to the sampler.
 
 The Inkling template uses the binding to emit each declaration after its search result, with
 a short instruction to call the newly available tools directly. It uses the standing tool
@@ -96,8 +98,8 @@ declaration for tools without a binding.
 | Item | Value |
 | --- | --- |
 | Request paths | `/v1/chat/completions` and `/v1/responses`, with flat or nested function entries on Responses |
-| `defer_loading` | Boolean on the tool entry or beside the function's fields; the latter wins where both carry it. Absent and `false` are equivalent. |
-| `deferred_tool_call_id` | Non-empty string on a deferred tool, in either place. Matches a Chat Completions `tool_call_id` or Responses `function_call_output.call_id`. |
+| `defer_loading` | Boolean on the tool entry or beside the function's fields; both are validated and the latter wins where both carry it. Absent and `false` are equivalent (`llama.cpp` normalises `true` onto `function` and omits `false`). |
+| `deferred_tool_call_id` | Non-empty string on a deferred tool, in either place (`null` is treated as absent; conflicting values return 400). Matches a Chat Completions `tool_call_id` or Responses `function_call_output.call_id`. |
 | `deferred_tool_names` | Deferred names in request order, passed to the template |
 | `deferred_tools_by_call_id` | Map from tool result ID to the names it discovered, passed to the template |
 

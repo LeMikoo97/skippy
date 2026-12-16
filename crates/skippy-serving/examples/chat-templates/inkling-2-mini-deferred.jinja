@@ -23,42 +23,61 @@
 
 {%- set deferred_names = deferred_tool_names if deferred_tool_names is defined and deferred_tool_names is not none else [] -%}
 {%- set discoveries = deferred_tools_by_call_id if deferred_tools_by_call_id is defined and deferred_tools_by_call_id is not none else {} -%}
-{#- Each deferred name and each bound definition is filed under its name once, so a tool is
-    classified by lookup and a discovery looks its definitions up instead of scanning for them. -#}
-{%- set deferred_pairs = namespace(pairs=[]) -%}
-{%- for name in deferred_names -%}
-    {%- set _ = deferred_pairs.pairs.append([name, true]) -%}
-{%- endfor -%}
-{%- set deferred = dict(deferred_pairs.pairs) -%}
-{%- set bound_pairs = namespace(pairs=[]) -%}
-{%- for id in discoveries -%}
-    {%- for name in discoveries[id] -%}
-        {%- set _ = bound_pairs.pairs.append([name, []]) -%}
+{#- Each bound deferred name is filed under its name once, so a tool is classified by a single
+    lookup and a discovery looks its definitions up instead of scanning for them. -#}
+{%- set bound = {} -%}
+{%- if deferred_names and discoveries -%}
+    {%- set deferred_pairs = [] -%}
+    {%- for name in deferred_names -%}
+        {%- set _ = deferred_pairs.append([name, true]) -%}
     {%- endfor -%}
-{%- endfor -%}
-{%- set bound = dict(bound_pairs.pairs) -%}
-{%- set standing = namespace(specs=[]) -%}
+    {%- set deferred = dict(deferred_pairs) -%}
+    {%- set bound_pairs = [] -%}
+    {%- for id in discoveries -%}
+        {%- for name in discoveries[id] -%}
+            {%- if name in deferred -%}
+                {%- set _ = bound_pairs.append([name, []]) -%}
+            {%- endif -%}
+        {%- endfor -%}
+    {%- endfor -%}
+    {%- set bound = dict(bound_pairs) -%}
+{%- endif -%}
+{%- set standing = [] -%}
 {%- if tools -%}
     {%- for tool in tools -%}
         {%- set fn = tool.function if tool.function is defined else tool -%}
+        {%- set name = fn.name -%}
         {%- set spec = {
             "description": (fn.description if fn.description is defined and fn.description else ""),
-            "name": fn.name,
+            "name": name,
             "parameters": (fn.parameters if fn.parameters is defined and fn.parameters else {}),
             "type": (tool.type if tool.type is defined and tool.type else "function"),
         } -%}
-        {%- if spec.name in deferred and spec.name in bound -%}
-            {%- set _ = bound[spec.name].append(spec) -%}
+        {%- set bucket = bound.get(name) if bound else none -%}
+        {%- if bucket is not none -%}
+            {%- set _ = bucket.append(spec) -%}
         {%- else -%}
-            {%- set _ = standing.specs.append(spec) -%}
+            {%- set _ = standing.append(spec) -%}
         {%- endif -%}
     {%- endfor -%}
 {%- endif -%}
-{%- if standing.specs -%}
+{%- if standing -%}
     {{- "<|message_system|>tool_declare<|content_xml|>" -}}
-    {{- standing.specs | tojson(sort_keys=true, separators=(",", ":")) -}}
+    {{- standing | tojson(sort_keys=true, separators=(",", ":")) -}}
     {{- "<|end_message|>" -}}
 {%- endif -%}
+
+{%- set call_id_pairs = [] -%}
+{%- for message in messages -%}
+    {%- if message.role == "assistant" and message.tool_calls -%}
+        {%- for tc in message.tool_calls -%}
+            {%- if tc.id is defined and tc.id is string and tc.id and tc.function is defined and tc.function.name is defined and tc.function.name is string -%}
+                {%- set _ = call_id_pairs.append([tc.id, tc.function.name]) -%}
+            {%- endif -%}
+        {%- endfor -%}
+    {%- endif -%}
+{%- endfor -%}
+{%- set tool_call_names = dict(call_id_pairs) if call_id_pairs else {} -%}
 
 {%- set state = namespace(effort_emitted=false) -%}
 {%- for message in messages -%}
@@ -74,16 +93,11 @@
     {%- if message.role == "tool" -%}
         {%- if message.name is defined and message.name -%}
             {%- set header.text = header.text ~ message.name -%}
-        {%- elif message.tool_call_id is defined and message.tool_call_id -%}
-            {%- for prev in messages -%}
-                {%- if prev.role == "assistant" and prev.tool_calls -%}
-                    {%- for tc in prev.tool_calls -%}
-                        {%- if tc.id is defined and tc.id == message.tool_call_id and tc.function.name is defined -%}
-                            {%- set header.text = header.text ~ tc.function.name -%}
-                        {%- endif -%}
-                    {%- endfor -%}
-                {%- endif -%}
-            {%- endfor -%}
+        {%- elif message.tool_call_id is defined and message.tool_call_id is string and message.tool_call_id -%}
+            {%- set resolved_name = tool_call_names.get(message.tool_call_id) -%}
+            {%- if resolved_name is not none -%}
+                {%- set header.text = header.text ~ resolved_name -%}
+            {%- endif -%}
         {%- endif -%}
     {%- elif message.role == "assistant" and message.name is defined and message.name -%}
         {%- set header.text = header.text ~ message.name -%}
@@ -153,15 +167,15 @@
     {%- else -%}
         {{- rendered -}}
     {%- endif -%}
-    {%- if message.role == "tool" and message.tool_call_id is defined and message.tool_call_id in discoveries -%}
-        {%- set loaded = namespace(specs=[]) -%}
+    {%- if message.role == "tool" and message.tool_call_id is defined and message.tool_call_id is string and message.tool_call_id in discoveries -%}
+        {%- set loaded = [] -%}
         {%- for name in discoveries[message.tool_call_id] -%}
-            {%- for spec in bound[name] -%}
-                {%- set _ = loaded.specs.append(spec) -%}
+            {%- for spec in bound.get(name, []) -%}
+                {%- set _ = loaded.append(spec) -%}
             {%- endfor -%}
         {%- endfor -%}
-        {%- if loaded.specs -%}
-            {%- set schemas = loaded.specs | tojson(sort_keys=true, separators=(",", ":")) -%}
+        {%- if loaded -%}
+            {%- set schemas = loaded | tojson(sort_keys=true, separators=(",", ":")) -%}
             {{- "<|message_system|>tool_declare<|content_xml|>" ~ schemas ~ "<|end_message|>" -}}
             {{- "<|message_system|><|content_text|>The search just loaded these tools. To use one, call it directly by the name in its definition.<|end_message|>" -}}
         {%- endif -%}

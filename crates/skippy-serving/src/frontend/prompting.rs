@@ -38,6 +38,44 @@ struct RenderedChatPrompt {
     metadata_json: String,
 }
 
+/// Serialized tool inputs shared across the main prompt and recurrent prefix renders.
+struct RenderedToolInputs {
+    tools_json: Option<String>,
+    chat_template_kwargs: Option<String>,
+    tool_choice_json: Option<String>,
+}
+
+impl RenderedToolInputs {
+    fn for_request(
+        request: &GenerationRequest,
+        options: &ChatTemplateOptions,
+    ) -> InferenceResult<Self> {
+        let (tools_json, chat_template_kwargs) =
+            tool_declaration::template_inputs(request, options)?;
+        let tool_choice_json = request
+            .tool_choice
+            .as_ref()
+            .map(serde_json::to_string)
+            .transpose()
+            .map_err(|error| {
+                InferenceError::invalid_request(format!("serialize tool_choice: {error}"))
+            })?;
+        Ok(Self {
+            tools_json,
+            chat_template_kwargs,
+            tool_choice_json,
+        })
+    }
+
+    fn without_tools(options: &ChatTemplateOptions) -> Self {
+        Self {
+            tools_json: None,
+            chat_template_kwargs: options.chat_template_kwargs.clone(),
+            tool_choice_json: None,
+        }
+    }
+}
+
 impl StageOpenAiBackend {
     /// Offload [`Self::prepare_chat_prompt`] to a blocking thread.
     ///
@@ -110,9 +148,10 @@ impl StageOpenAiBackend {
         }
 
         let marker = self.model.media_marker.clone();
+        let native_tools = RenderedToolInputs::for_request(request, &options)?;
 
         // Native path: render with tools and use the template's own metadata.
-        let native = self.render_chat_prompt(request, &options, &marker, None, true)?;
+        let native = self.render_chat_prompt(request, &options, &marker, None, &native_tools)?;
         let shape =
             crate::generation_stats::RequestShape::of_chat(request, tool_calls_requested(request));
 
@@ -128,14 +167,21 @@ impl StageOpenAiBackend {
         {
             let rewritten =
                 tool_emulation::rewrite_history_for_emulation(&request.messages, &instruction);
+            let no_tools = RenderedToolInputs::without_tools(&options);
             let emulated =
-                self.render_chat_prompt(request, &options, &marker, Some(&rewritten), false)?;
+                self.render_chat_prompt(request, &options, &marker, Some(&rewritten), &no_tools)?;
             let (recurrent_cache_prefix_text, recurrent_system_prefix_text) = if self
                 .renders_recurrent_checkpoints(&options, &emulated)
             {
                 (
-                    self.render_chat_prefix(request, &options, &marker, Some(&rewritten), false),
-                    self.render_system_prefix(request, &options, &marker, &rewritten, false),
+                    self.render_chat_prefix(
+                        request,
+                        &options,
+                        &marker,
+                        Some(&rewritten),
+                        &no_tools,
+                    ),
+                    self.render_system_prefix(request, &options, &marker, &rewritten, &no_tools),
                 )
             } else {
                 (None, None)
@@ -153,8 +199,14 @@ impl StageOpenAiBackend {
         let (recurrent_cache_prefix_text, recurrent_system_prefix_text) =
             if self.renders_recurrent_checkpoints(&options, &native) {
                 (
-                    self.render_chat_prefix(request, &options, &marker, None, true),
-                    self.render_system_prefix(request, &options, &marker, &request.messages, true),
+                    self.render_chat_prefix(request, &options, &marker, None, &native_tools),
+                    self.render_system_prefix(
+                        request,
+                        &options,
+                        &marker,
+                        &request.messages,
+                        &native_tools,
+                    ),
                 )
             } else {
                 (None, None)
@@ -191,11 +243,11 @@ impl StageOpenAiBackend {
         options: &ChatTemplateOptions,
         marker: &str,
         messages: Option<&[ChatMessage]>,
-        include_tools: bool,
+        tool_inputs: &RenderedToolInputs,
     ) -> Option<String> {
         let mut prefix_options = options.clone();
         prefix_options.add_assistant = false;
-        self.render_chat_prompt(request, &prefix_options, marker, messages, include_tools)
+        self.render_chat_prompt(request, &prefix_options, marker, messages, tool_inputs)
             .ok()
             .map(|rendered| rendered.prompt)
     }
@@ -208,22 +260,21 @@ impl StageOpenAiBackend {
         options: &ChatTemplateOptions,
         marker: &str,
         messages: &[ChatMessage],
-        include_tools: bool,
+        tool_inputs: &RenderedToolInputs,
     ) -> Option<String> {
         let prefix = system_prefix_messages(messages)?;
-        self.render_chat_prefix(request, options, marker, Some(&prefix), include_tools)
+        self.render_chat_prefix(request, options, marker, Some(&prefix), tool_inputs)
     }
 
     /// Applies the chat template for the given messages. When `messages` is
-    /// `None`, the request's own messages are used. When `include_tools` is
-    /// false, `tools`/`tool_choice` are omitted (used by the emulation path).
+    /// `None`, the request's own messages are used.
     fn render_chat_prompt(
         &self,
         request: &GenerationRequest,
         options: &ChatTemplateOptions,
         marker: &str,
         messages: Option<&[skippy_inference_api::generation::GenerationMessage]>,
-        include_tools: bool,
+        tool_inputs: &RenderedToolInputs,
     ) -> InferenceResult<RenderedChatPrompt> {
         let source_messages = messages.unwrap_or(&request.messages);
         let mut media = Vec::new();
@@ -234,25 +285,6 @@ impl StageOpenAiBackend {
         let messages_json = serde_json::to_string(&template_messages).map_err(|error| {
             InferenceError::invalid_request(format!("serialize messages: {error}"))
         })?;
-        // `tools` is what the sampler allows; what the prompt declares, and where, is
-        // the template's, told apart by the tools' declaration markers.
-        let (tools_json, chat_template_kwargs) = if include_tools {
-            tool_declaration::template_inputs(request, options)?
-        } else {
-            (None, options.chat_template_kwargs.clone())
-        };
-        let tool_choice_json = if include_tools {
-            request
-                .tool_choice
-                .as_ref()
-                .map(serde_json::to_string)
-                .transpose()
-                .map_err(|error| {
-                    InferenceError::invalid_request(format!("serialize tool_choice: {error}"))
-                })?
-        } else {
-            None
-        };
         // Short-lock reader pattern: clone the immutable reader and run the
         // template FFI on it, so template rendering never waits behind
         // decode's hold of the runtime mutex (and vice versa).
@@ -264,9 +296,9 @@ impl StageOpenAiBackend {
                     add_assistant: options.add_assistant,
                     enable_thinking: options.enable_thinking,
                     reasoning_format: options.reasoning_format,
-                    chat_template_kwargs,
-                    tools_json,
-                    tool_choice_json,
+                    chat_template_kwargs: tool_inputs.chat_template_kwargs.clone(),
+                    tools_json: tool_inputs.tools_json.clone(),
+                    tool_choice_json: tool_inputs.tool_choice_json.clone(),
                     parallel_tool_calls: request.parallel_tool_calls.unwrap_or(true),
                     chat_template: options.chat_template.clone(),
                     use_jinja: options.use_jinja,

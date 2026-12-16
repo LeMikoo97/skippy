@@ -7,7 +7,7 @@ runtime cached for the earlier turns covers nothing of the new prompt. On a mode
 template declares tools first, the inference after a discovery in a conversation of about
 1,500 tokens started with 0 cached prompt tokens, against the whole earlier conversation (799
 tokens) when the discovered tools were declared after the first tool result
-([measurement](#measurement)).
+([measurement](#measurement-of-the-first-result-template)).
 
 This is the request convention OpenAI's and Anthropic's tool search use, adapted to a prompt
 that a chat template renders. The sampler is not involved.
@@ -65,33 +65,41 @@ fields; where both carry it, the one beside the function's fields wins, as in ll
 parser, so the flat shape and the chat shape place a deferred tool alike.
 
 `defer_loading` is a boolean. `true` defers the tool; `false` means what an absent field means.
-Any other value is a 400, as is a deferred tool without a name. Every entry is validated
-before `tool_choice` narrows the list, so a malformed field is refused whichever tool the
-request keeps in force.
+Any other value in either location is a 400, as is a deferred tool without a non-empty name.
+Every entry is validated before `tool_choice` narrows the list, so a malformed field is refused
+whichever tool the request keeps in force.
 
-Deferral is by name. If two entries share a name and either defers, the name is in
-`deferred_tool_names`, so a template that filters by name declares both entries late.
-Duplicate names are already ambiguous in the OpenAI schema; the rule is stated so a template
-author knows which way it resolves.
+Deferral is by name. Entries sharing a name must agree on whether the tool is deferred and on
+`deferred_tool_call_id` when present; conflicting deferral states or bindings across duplicate
+entries return 400. Duplicate names are already ambiguous in the OpenAI schema; the rule is
+stated so a template author knows how they validate.
 
 A deferred tool can specify `deferred_tool_call_id`. The ID must identify exactly one tool
 result in the request's conversation. Use `tool_call_id` for Chat Completions and the
 `call_id` of a `function_call_output` for Responses. Put the binding next to
-`defer_loading` in either function shape. A binding requires `defer_loading: true`.
-Duplicate entries for one deferred name must agree on the binding when present.
+`defer_loading` in either function shape (`null` is treated as absent in either place, so a
+nested `null` does not shadow an entry-level binding). A binding requires `defer_loading: true`,
+and conflicting non-null bindings on the same entry return 400.
 The client keeps the binding and schema stable on later requests to reuse the rendered prefix.
+
+When `tool_choice` names a tool that carries `defer_loading: true`, Skippy keeps `defer_loading`
+untouched rather than clearing it, preserving the cached prefix if the tool was already revealed
+in history (for example via `tool_reference`). A client forcing an unrevealed deferred tool via
+`tool_choice` owns clearing `defer_loading` on that request.
 
 ## Template inputs
 
-The chat template receives the effective tools with `deferred_tool_call_id` removed,
+The chat template receives `tools_json` with `deferred_tool_call_id` removed,
 `deferred_tool_names` in request order, and `deferred_tools_by_call_id` when any effective
-tools are bound. `defer_loading` reaches the template where the client put it: a template that
-reads the field keeps its own placement (LFM3's template at the pinned llama.cpp keeps a
-deferred tool out of its opening declaration), and one that does not renders the tool as it
-always did with the field present. The last variable maps each tool result ID to the names it
-discovered, sorted by name for stable ordering. A template can render each definition
-immediately after that result. Adding a tool bound to a new
-result leaves earlier declarations in place.
+tools are bound. Before the Jinja template runs, `llama.cpp`'s tool parser normalises effective
+`defer_loading: true` onto `tool.function.defer_loading` and omits `false`, so templates that
+read the field keep its placement (LFM3's template at the pinned llama.cpp keeps a deferred
+tool out of its opening declaration). Templates that serialise `tool | tojson` without filtering
+`"defer_loading"` emit `"defer_loading": true` in the rendered prompt; templates that pick
+explicit keys (such as Inkling's stock template) ignore it. The last variable maps each tool
+result ID to the names it discovered, sorted by name for stable ordering. A template can render
+each definition immediately after that result. Adding a tool bound to a new result leaves
+earlier declarations in place.
 
 A template that ignores these variables keeps its usual tool placement. Skippy populates
 the arguments from the effective deferred tools. If any tool in the original request is
@@ -135,9 +143,11 @@ there: 1,280 tokens, everything up to the first tool message. It could not say w
 found which tool ([#485](https://github.com/Mesh-LLM/skippy/issues/485)); `deferred_tool_call_id`
 now does, and the template below declares each tool after the result that found it.
 
-The model's stock template, which does not read `deferred_tool_names`, rendered the same
-1,463-token prompt with the field on a discovered tool and without it, and the variant with
-nothing deferred rendered 1,463 as well.
+The model's stock template, which builds its spec from explicit keys and does not read
+`deferred_tool_names` or `defer_loading`, rendered the same 1,463-token prompt with the field on
+a discovered tool and without it, and the variant with nothing deferred rendered 1,463 as well
+(stock templates that serialise `tool | tojson` without filtering `"defer_loading"` emit the
+field when `defer_loading: true`).
 
 Calling behaviour is a separate matter. The model-driven turn (search, call the discovered
 search tool, search again, call the discovered update tool), three pairs, 1,024-token cap per

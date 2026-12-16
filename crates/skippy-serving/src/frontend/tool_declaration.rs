@@ -15,20 +15,24 @@
 //! deferred tools in `deferred_tool_names` and groups bound tools by the tool result
 //! that discovered them in `deferred_tools_by_call_id`.
 //!
-//! The field reaches the template where the client put it, on the entry or beside the
-//! function's fields (the latter wins when both carry it, as in llama.cpp's tool parser): a
-//! template that reads the field keeps its own placement, and one that does not renders the
-//! tool as it always did with the field present. `deferred_tool_call_id` is Skippy's own
-//! binding and never reaches the template.
+//! `defer_loading` is validated both on the tool entry and beside `function`'s fields (the
+//! latter wins when both carry valid booleans) and left in `tools_json`. `llama.cpp`'s tool
+//! parser normalises effective `defer_loading: true` onto `tool.function.defer_loading` and
+//! omits `false` before the template runs, so templates that read the field keep their own
+//! placement while templates that serialise `tool | tojson` without filtering `"defer_loading"`
+//! emit it. `deferred_tool_call_id` is Skippy's own binding, validated in both places, and
+//! stripped before serialising `tools_json`.
 
-use std::collections::{BTreeMap, HashSet};
+use std::borrow::Cow;
+use std::collections::hash_map::Entry;
+use std::collections::{BTreeMap, HashMap};
 
 use serde_json::{Map, Value};
 use skippy_inference_api::generation::{GenerationMessage, GenerationRequest};
 use skippy_inference_api::{InferenceError, InferenceResult};
 use skippy_runtime::ChatTemplateOptions;
 
-use super::generation::effective_tools_for_choice;
+use super::generation::effective_tools_for_choice_cow;
 
 /// The field on a tool entry that keeps it out of the prompt's initial declaration.
 const DEFER_LOADING: &str = "defer_loading";
@@ -44,38 +48,59 @@ pub(in crate::frontend) fn template_inputs(
     request: &GenerationRequest,
     options: &ChatTemplateOptions,
 ) -> InferenceResult<(Option<String>, Option<String>)> {
-    // Check the whole request before choice narrows the tools. Otherwise
-    // caller-supplied placement arguments could take over after filtering.
-    let mut fields = None;
-    if let Some(all) = request.tools.as_ref() {
-        let deferred = collect_deferred_tools(all)?;
-        deferred.validate_results(&request.messages)?;
-        if !deferred.names.is_empty() {
-            fields = Some(validate_deferred_kwargs(
-                options.chat_template_kwargs.as_deref(),
-            )?);
-        }
-    }
-    let Some(effective) =
-        effective_tools_for_choice(request.tools.as_ref(), request.tool_choice.as_ref())
-    else {
+    let Some(all) = request.tools.as_ref() else {
         return Ok((None, options.chat_template_kwargs.clone()));
     };
-    let deferred = collect_deferred_tools(&effective)?;
-    let kwargs = match fields {
-        Some(fields) if !deferred.names.is_empty() => Some(with_deferred_tools(fields, &deferred)?),
-        _ => options.chat_template_kwargs.clone(),
-    };
-    let tools = without_bindings(effective);
-    let tools = serde_json::to_string(&tools)
-        .map_err(|error| InferenceError::invalid_request(format!("serialize tools: {error}")))?;
-    Ok((Some(tools), kwargs))
+    // Check the whole request before choice narrows the tools. Otherwise
+    // caller-supplied placement arguments could take over after filtering.
+    let all_deferred = collect_deferred_tools(all)?;
+    all_deferred.validate_results(&request.messages)?;
+    let fields = (!all_deferred.names.is_empty())
+        .then(|| validate_deferred_kwargs(options.chat_template_kwargs.as_deref()))
+        .transpose()?;
+
+    match effective_tools_for_choice_cow(all, request.tool_choice.as_ref()) {
+        Cow::Borrowed(tools) => {
+            let kwargs = match fields {
+                Some(fields) => Some(with_deferred_tools(fields, &all_deferred)?),
+                None => options.chat_template_kwargs.clone(),
+            };
+            let tools = if all_deferred.has_binding_key {
+                let mut owned = tools.clone();
+                strip_bindings_in_place(&mut owned);
+                serde_json::to_string(&owned)
+            } else {
+                serde_json::to_string(tools)
+            }
+            .map_err(|error| {
+                InferenceError::invalid_request(format!("serialize tools: {error}"))
+            })?;
+            Ok((Some(tools), kwargs))
+        }
+        Cow::Owned(mut effective) => {
+            let effective_deferred = collect_deferred_tools(&effective)?;
+            let kwargs = match fields {
+                Some(fields) if !effective_deferred.names.is_empty() => {
+                    Some(with_deferred_tools(fields, &effective_deferred)?)
+                }
+                _ => options.chat_template_kwargs.clone(),
+            };
+            if effective_deferred.has_binding_key {
+                strip_bindings_in_place(&mut effective);
+            }
+            let tools = serde_json::to_string(&effective).map_err(|error| {
+                InferenceError::invalid_request(format!("serialize tools: {error}"))
+            })?;
+            Ok((Some(tools), kwargs))
+        }
+    }
 }
 
 #[derive(Default)]
 struct DeferredTools<'a> {
     names: Vec<&'a str>,
     call_ids: BTreeMap<&'a str, &'a str>,
+    has_binding_key: bool,
 }
 
 impl DeferredTools<'_> {
@@ -108,68 +133,137 @@ impl DeferredTools<'_> {
     }
 }
 
+#[derive(Clone, Copy)]
+enum ToolDeferralState<'a> {
+    Standing,
+    Deferred(Option<&'a str>),
+}
+
+fn parse_defer_loading(value: Option<&Value>) -> InferenceResult<Option<bool>> {
+    value
+        .map(|flag| {
+            flag.as_bool().ok_or_else(|| {
+                InferenceError::invalid_request(format!(
+                    "{DEFER_LOADING} on a tool must be true or false"
+                ))
+            })
+        })
+        .transpose()
+}
+
+fn parse_call_id(value: Option<&Value>) -> InferenceResult<Option<&str>> {
+    value
+        .map(|id| {
+            id.as_str()
+                .filter(|id| !id.trim().is_empty())
+                .ok_or_else(|| {
+                    InferenceError::invalid_request(format!(
+                        "{DEFERRED_TOOL_CALL_ID} must be a non-empty string"
+                    ))
+                })
+        })
+        .transpose()
+}
+
+fn resolve_entry_call_id<'a>(
+    name: &str,
+    fn_id: Option<&'a Value>,
+    entry_id: Option<&'a Value>,
+) -> InferenceResult<Option<&'a str>> {
+    let fn_id = parse_call_id(fn_id)?;
+    let entry_id = parse_call_id(entry_id)?;
+    if fn_id
+        .zip(entry_id)
+        .is_some_and(|(function_id, outer_id)| function_id != outer_id)
+    {
+        return Err(InferenceError::invalid_request(format!(
+            "conflicting {DEFERRED_TOOL_CALL_ID} values for {name:?}"
+        )));
+    }
+    Ok(fn_id.or(entry_id))
+}
+
 /// Validate deferral metadata and keep names in request order.
 fn collect_deferred_tools(tools: &Value) -> InferenceResult<DeferredTools<'_>> {
     let mut deferred = DeferredTools::default();
     let Some(entries) = tools.as_array() else {
         return Ok(deferred);
     };
-    let mut seen_names = HashSet::new();
+    let mut seen: HashMap<&str, ToolDeferralState<'_>> = HashMap::new();
     for entry in entries {
-        let flag = beside_function(entry, DEFER_LOADING)
-            .or_else(|| entry.get(DEFER_LOADING))
-            .map(|flag| {
-                flag.as_bool().ok_or_else(|| {
-                    InferenceError::invalid_request(format!(
-                        "{DEFER_LOADING} on a tool must be true or false"
-                    ))
-                })
-            })
-            .transpose()?
-            .unwrap_or(false);
-        // A binding is optional in both places; `null` is how an omitted one is spelled.
-        let call_id = beside_function(entry, DEFERRED_TOOL_CALL_ID)
-            .or_else(|| entry.get(DEFERRED_TOOL_CALL_ID))
-            .filter(|value| !value.is_null());
-        if !flag {
-            if call_id.is_some() {
-                return Err(InferenceError::invalid_request(format!(
-                    "{DEFERRED_TOOL_CALL_ID} requires {DEFER_LOADING}: true"
-                )));
-            }
-            continue;
+        let fn_flag = parse_defer_loading(beside_function(entry, DEFER_LOADING))?;
+        let entry_flag = parse_defer_loading(entry.get(DEFER_LOADING))?;
+        let flag = fn_flag.or(entry_flag).unwrap_or(false);
+
+        let raw_fn_id = beside_function(entry, DEFERRED_TOOL_CALL_ID);
+        let raw_entry_id = entry.get(DEFERRED_TOOL_CALL_ID);
+        if raw_fn_id.is_some() || raw_entry_id.is_some() {
+            deferred.has_binding_key = true;
         }
-        let name = entry
+        // A binding is optional in both places; filter `null` before fallback so a nested `null`
+        // does not shadow an entry-level binding.
+        let present_fn_id = raw_fn_id.filter(|value| !value.is_null());
+        let present_entry_id = raw_entry_id.filter(|value| !value.is_null());
+
+        let raw_name = entry
             .get("function")
             .and_then(|function| function.get("name"))
             .or_else(|| entry.get("name"))
             .and_then(Value::as_str)
-            .ok_or_else(|| {
-                InferenceError::invalid_request(format!(
-                    "a tool with {DEFER_LOADING}: true has no name"
-                ))
-            })?;
-        if seen_names.insert(name) {
-            deferred.names.push(name);
-        }
-        if let Some(id) = call_id {
-            let id = id
-                .as_str()
-                .filter(|id| !id.trim().is_empty())
-                .ok_or_else(|| {
-                    InferenceError::invalid_request(format!(
-                        "{DEFERRED_TOOL_CALL_ID} must be a non-empty string"
-                    ))
-                })?;
-            if deferred
-                .call_ids
-                .insert(name, id)
-                .is_some_and(|previous| previous != id)
-            {
+            .filter(|name| !name.trim().is_empty());
+
+        if !flag {
+            if present_fn_id.is_some() || present_entry_id.is_some() {
                 return Err(InferenceError::invalid_request(format!(
-                    "conflicting {DEFERRED_TOOL_CALL_ID} values for {name:?}"
+                    "{DEFERRED_TOOL_CALL_ID} requires {DEFER_LOADING}: true"
                 )));
             }
+            if let Some(name) = raw_name {
+                match seen.entry(name) {
+                    Entry::Occupied(existing)
+                        if matches!(existing.get(), ToolDeferralState::Deferred(_)) =>
+                    {
+                        return Err(InferenceError::invalid_request(format!(
+                            "conflicting {DEFER_LOADING} values for {name:?}"
+                        )));
+                    }
+                    Entry::Vacant(slot) => {
+                        slot.insert(ToolDeferralState::Standing);
+                    }
+                    Entry::Occupied(_) => {}
+                }
+            }
+            continue;
+        }
+
+        let name = raw_name.ok_or_else(|| {
+            InferenceError::invalid_request(format!(
+                "a tool with {DEFER_LOADING}: true has no name"
+            ))
+        })?;
+        let call_id = resolve_entry_call_id(name, present_fn_id, present_entry_id)?;
+
+        match seen.entry(name) {
+            Entry::Vacant(slot) => {
+                slot.insert(ToolDeferralState::Deferred(call_id));
+                deferred.names.push(name);
+                if let Some(id) = call_id {
+                    deferred.call_ids.insert(name, id);
+                }
+            }
+            Entry::Occupied(existing) => match *existing.get() {
+                ToolDeferralState::Standing => {
+                    return Err(InferenceError::invalid_request(format!(
+                        "conflicting {DEFER_LOADING} values for {name:?}"
+                    )));
+                }
+                ToolDeferralState::Deferred(previous) if previous != call_id => {
+                    return Err(InferenceError::invalid_request(format!(
+                        "conflicting {DEFERRED_TOOL_CALL_ID} values for {name:?}"
+                    )));
+                }
+                ToolDeferralState::Deferred(_) => {}
+            },
         }
     }
     Ok(deferred)
@@ -183,25 +277,17 @@ fn beside_function<'a>(entry: &'a Value, key: &str) -> Option<&'a Value> {
 
 /// Strip the result binding before serializing tools for the template: it is consumed into
 /// `deferred_tools_by_call_id` and is no template's to render.
-fn without_bindings(tools: Value) -> Value {
-    fn unbound(mut fields: Map<String, Value>) -> Value {
-        if let Some(Value::Object(function)) = fields.get_mut("function") {
-            function.remove(DEFERRED_TOOL_CALL_ID);
+fn strip_bindings_in_place(tools: &mut Value) {
+    let Some(entries) = tools.as_array_mut() else {
+        return;
+    };
+    for entry in entries {
+        if let Some(fields) = entry.as_object_mut() {
+            if let Some(Value::Object(function)) = fields.get_mut("function") {
+                function.remove(DEFERRED_TOOL_CALL_ID);
+            }
+            fields.remove(DEFERRED_TOOL_CALL_ID);
         }
-        fields.remove(DEFERRED_TOOL_CALL_ID);
-        Value::Object(fields)
-    }
-    match tools {
-        Value::Array(entries) => Value::Array(
-            entries
-                .into_iter()
-                .map(|entry| match entry {
-                    Value::Object(fields) => unbound(fields),
-                    other => other,
-                })
-                .collect(),
-        ),
-        other => other,
     }
 }
 
@@ -651,5 +737,223 @@ mod tests {
         )
         .expect_err("not an object");
         assert_eq!(error.to_string(), "chat_template_kwargs must be an object");
+    }
+
+    #[test]
+    fn nested_null_binding_does_not_shadow_entry_binding_and_is_stripped() {
+        let messages = json!({
+            "messages": [{"role": "tool", "tool_call_id": "c1", "content": "found search"}]
+        });
+        let deferred = json!([{
+            "type": "function",
+            "function": {
+                "name": "search",
+                "parameters": {"type": "object"},
+                "defer_loading": true,
+                "deferred_tool_call_id": null
+            },
+            "deferred_tool_call_id": "c1"
+        }]);
+        let (given, kwargs) = template_inputs(
+            &chat_request(deferred, messages.clone()),
+            &template_options(None),
+        )
+        .expect("inputs");
+        assert_eq!(
+            parsed(&kwargs),
+            json!({
+                "deferred_tool_names": ["search"],
+                "deferred_tools_by_call_id": {"c1": ["search"]}
+            })
+        );
+        assert_eq!(
+            parsed(&given),
+            json!([{
+                "type": "function",
+                "function": {
+                    "name": "search",
+                    "parameters": {"type": "object"},
+                    "defer_loading": true
+                }
+            }])
+        );
+
+        // Nested null must not mask an entry-level binding on a non-deferred tool.
+        for tool in [
+            json!([{
+                "type": "function",
+                "function": {"name": "search", "defer_loading": false, "deferred_tool_call_id": null},
+                "deferred_tool_call_id": "c1"
+            }]),
+            json!([{
+                "type": "function",
+                "function": {"name": "search", "deferred_tool_call_id": null},
+                "deferred_tool_call_id": "c1"
+            }]),
+        ] {
+            let error = template_inputs(
+                &chat_request(tool, messages.clone()),
+                &template_options(None),
+            )
+            .expect_err("binding requires defer_loading: true");
+            assert!(error.to_string().contains("requires"), "{error}");
+        }
+
+        // Explicit null binding keys on non-deferred tools are still stripped.
+        let (given, kwargs) = template_inputs(
+            &chat_request(
+                json!([{
+                    "type": "function",
+                    "function": {"name": "search", "deferred_tool_call_id": null},
+                    "deferred_tool_call_id": null
+                }]),
+                json!({}),
+            ),
+            &template_options(None),
+        )
+        .expect("inputs");
+        assert_eq!(
+            parsed(&given),
+            json!([{"type": "function", "function": {"name": "search"}}])
+        );
+        assert_eq!(kwargs, None);
+    }
+
+    #[test]
+    fn shadowed_entry_flags_and_same_entry_bindings_are_validated() {
+        for tool in [
+            json!([{
+                "type": "function",
+                "function": {"name": "search", "defer_loading": true},
+                "defer_loading": "late"
+            }]),
+            json!([{
+                "type": "function",
+                "function": {"name": "search", "defer_loading": false},
+                "defer_loading": null
+            }]),
+        ] {
+            let error = template_inputs(&chat_request(tool, json!({})), &template_options(None))
+                .expect_err("invalid shadowed flag");
+            assert_eq!(
+                error.to_string(),
+                "defer_loading on a tool must be true or false"
+            );
+        }
+
+        let messages = json!({
+            "messages": [
+                {"role": "tool", "tool_call_id": "c1", "content": "one"},
+                {"role": "tool", "tool_call_id": "c2", "content": "two"}
+            ]
+        });
+        let conflict = json!([{
+            "type": "function",
+            "function": {"name": "search", "defer_loading": true, "deferred_tool_call_id": "c1"},
+            "deferred_tool_call_id": "c2"
+        }]);
+        let error = template_inputs(
+            &chat_request(conflict, messages.clone()),
+            &template_options(None),
+        )
+        .expect_err("conflicting same-entry bindings");
+        assert!(error.to_string().contains("conflicting"), "{error}");
+
+        let invalid_outer = json!([{
+            "type": "function",
+            "function": {"name": "search", "defer_loading": true, "deferred_tool_call_id": "c1"},
+            "deferred_tool_call_id": 7
+        }]);
+        let error = template_inputs(
+            &chat_request(invalid_outer, messages.clone()),
+            &template_options(None),
+        )
+        .expect_err("invalid shadowed binding");
+        assert!(error.to_string().contains("non-empty string"), "{error}");
+
+        let identical = json!([{
+            "type": "function",
+            "function": {"name": "search", "defer_loading": true, "deferred_tool_call_id": "c1"},
+            "deferred_tool_call_id": "c1"
+        }]);
+        let (given, kwargs) =
+            template_inputs(&chat_request(identical, messages), &template_options(None))
+                .expect("identical bindings");
+        assert_eq!(
+            parsed(&given),
+            json!([{"type": "function", "function": {"name": "search", "defer_loading": true}}])
+        );
+        assert_eq!(
+            parsed(&kwargs),
+            json!({
+                "deferred_tool_names": ["search"],
+                "deferred_tools_by_call_id": {"c1": ["search"]}
+            })
+        );
+    }
+
+    #[test]
+    fn empty_and_whitespace_deferred_tool_names_are_rejected() {
+        for name in ["", "   "] {
+            let error = template_inputs(
+                &chat_request(
+                    json!([{"type": "function", "function": {"name": name}, "defer_loading": true}]),
+                    json!({}),
+                ),
+                &template_options(None),
+            )
+            .expect_err("blank name");
+            assert_eq!(
+                error.to_string(),
+                "a tool with defer_loading: true has no name"
+            );
+        }
+    }
+
+    #[test]
+    fn duplicate_tool_names_must_agree_on_deferral_and_binding() {
+        let messages = json!({
+            "messages": [{"role": "tool", "tool_call_id": "c1", "content": "one"}]
+        });
+        for tools in [
+            json!([
+                {"type": "function", "function": {"name": "search"}},
+                {"type": "function", "function": {"name": "search"}, "defer_loading": true}
+            ]),
+            json!([
+                {"type": "function", "function": {"name": "search"}, "defer_loading": true},
+                {"type": "function", "function": {"name": "search", "defer_loading": false}}
+            ]),
+            json!([
+                {"type": "function", "function": {"name": "search"}, "defer_loading": true, "deferred_tool_call_id": "c1"},
+                {"type": "function", "function": {"name": "search"}, "defer_loading": true}
+            ]),
+            json!([
+                {"type": "function", "function": {"name": "search"}, "defer_loading": true},
+                {"type": "function", "function": {"name": "search"}, "defer_loading": true, "deferred_tool_call_id": "c1"}
+            ]),
+        ] {
+            let error = template_inputs(
+                &chat_request(tools, messages.clone()),
+                &template_options(None),
+            )
+            .expect_err("conflicting duplicate tool");
+            assert!(error.to_string().contains("conflicting"), "{error}");
+        }
+
+        let matching = json!([
+            {"type": "function", "function": {"name": "search", "description": "a"}, "defer_loading": true, "deferred_tool_call_id": "c1"},
+            {"type": "function", "function": {"name": "search", "description": "b"}, "defer_loading": true, "deferred_tool_call_id": "c1"}
+        ]);
+        let (_, kwargs) =
+            template_inputs(&chat_request(matching, messages), &template_options(None))
+                .expect("matching duplicate tools");
+        assert_eq!(
+            parsed(&kwargs),
+            json!({
+                "deferred_tool_names": ["search"],
+                "deferred_tools_by_call_id": {"c1": ["search"]}
+            })
+        );
     }
 }
