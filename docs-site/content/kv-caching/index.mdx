@@ -94,6 +94,15 @@ For serialized runtimes on unified-memory systems, set
 With disk caching active, a locally prepared model using lookup and record
 can otherwise get a 256 MiB host-RAM tier when `prefix_cache_ram` is omitted.
 
+With disk caching active, a prefix that extends a shorter durable record is
+written as a chained record: only the attention rows beyond the earlier
+record's last whole segment window and the whole recurrent checkpoint leave
+the runtime, and the new manifest lists the earlier record's segments ahead of
+its own. The chained record restores on its own even after the earlier record
+is evicted, and a write whose earlier record is missing is refused. Models
+whose attention includes a sliding-window component are always captured
+whole. Set `prefix_cache_delta_capture = false` to write whole prefixes.
+
 Bound finished requests' attention retention with
 `--prefix-cache-retention-tokens` (16,384 by default), and bound entries with
 `--prefix-cache-max-entries`. These limits do not enlarge an individual
@@ -129,6 +138,7 @@ status, matched prefix tokens, suffix prefill tokens, and restore source.
 | `prefix_cache_checkpoint_ram` | Bound native L1 recurrent checkpoints |
 | `prefix_cache_retention_tokens` | Bound attention cells retained after requests finish |
 | `prefill_admission` | Cooperatively batch uncached suffixes, or serialize their prefill |
+| `prefix_cache_delta_capture` | Capture only the tokens beyond the longest durable ancestor of a prefix when writing it to disk. Default `true`; `false` re-exports the whole prefix. |
 | `prefix_cache_min_tokens` | Avoid recording prefixes below a token threshold |
 | `prefix_cache_stride_tokens` | Set shared-prefix checkpoint spacing |
 | `kv_cache_type_k`, `kv_cache_type_v` | Choose live key/value precision |
