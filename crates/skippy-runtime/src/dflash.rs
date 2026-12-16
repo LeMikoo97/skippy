@@ -197,6 +197,25 @@ impl DFlashDraft {
     ) -> Result<Self> {
         let api = skippy_ffi::llama_draft::llama_draft_api()
             .ok_or_else(|| anyhow!("native runtime does not export the draft-context API"))?;
+        validate_default_params(api)?;
+        let target_model = unsafe { (api.get_model)(target_ctx) };
+        if target_model.is_null() {
+            bail!("target context has no model");
+        }
+        #[cfg(target_os = "macos")]
+        if ane::requested(options, path) {
+            return ane::open_ane_draft(
+                target_ctx,
+                target_model,
+                api,
+                path,
+                target_path,
+                options,
+                config,
+            );
+        }
+        #[cfg(not(target_os = "macos"))]
+        let _ = target_path;
         let tensors = inspect_draft_tensors(path)?;
         if !tensors.embeds
             && let Some(tensor) = missing_borrowed_tensor(&config.resident_tensor_names)
@@ -204,11 +223,6 @@ impl DFlashDraft {
             bail!(
                 "the target stage does not load {tensor}, which the DFlash draft embeds its block with"
             );
-        }
-        validate_default_params(api)?;
-        let target_model = unsafe { (api.get_model)(target_ctx) };
-        if target_model.is_null() {
-            bail!("target context has no model");
         }
         let lanes = i32::try_from(config.lane_count.max(1)).context("lane count exceeds i32")?;
         let model = load_draft_model(api, path, options, config)?;
@@ -240,14 +254,7 @@ impl DFlashDraft {
             ane: None,
         };
         // From here the Drop impl owns the native handles.
-        draft.configure(
-            target_model,
-            options,
-            config,
-            tensors.markov,
-            path,
-            target_path,
-        )?;
+        draft.configure(target_model, options, config, tensors.markov)?;
         Ok(draft)
     }
 
@@ -257,11 +264,7 @@ impl DFlashDraft {
         options: &DFlashDraftOptions,
         config: &RuntimeConfig,
         markov: bool,
-        draft_path: &Path,
-        target_path: Option<&Path>,
     ) -> Result<()> {
-        #[cfg(not(target_os = "macos"))]
-        let _ = (draft_path, target_path);
         let api = self.api;
         let architecture =
             unsafe { skippy_ffi::llama_model_meta_val_str(self.model, "general.architecture") };
@@ -346,21 +349,13 @@ impl DFlashDraft {
             self.info.block_size,
             options.max_draft_tokens.unwrap_or(usize::MAX),
         );
-        #[cfg(target_os = "macos")]
-        ane::attach(self, options, config, draft_path, target_path)?;
         // The draft's model builder publishes whether its block attends
         // causally (a decoder contract that needs it sets the key even when
         // the file does not).
         let causal =
             unsafe { skippy_ffi::llama_model_meta_val_str(self.model, "dflash.attention.causal") }
                 .is_some_and(|value| value == "true");
-        #[cfg(target_os = "macos")]
-        let use_native_context = self.ane.is_none();
-        #[cfg(not(target_os = "macos"))]
-        let use_native_context = true;
-        if use_native_context {
-            self.configure_native_context(config, causal)?;
-        }
+        self.configure_native_context(config, causal)?;
         unsafe {
             for (&lid, &local) in self.info.target_layer_ids.iter().zip(&self.local_layers) {
                 if local {
@@ -864,18 +859,10 @@ fn load_draft_model(
     if options.device.as_deref() == Some("ANE") {
         bail!("ANE DFlash requires macOS and Apple Neural Engine");
     }
-    #[cfg(target_os = "macos")]
-    let use_ane = ane::requested(options);
-    #[cfg(not(target_os = "macos"))]
-    let use_ane = false;
-    let device_name = if use_ane {
-        None
-    } else {
-        options
-            .device
-            .as_deref()
-            .or(config.selected_backend_device.as_deref())
-    };
+    let device_name = options
+        .device
+        .as_deref()
+        .or(config.selected_backend_device.as_deref());
     let device_name = device_name
         .map(|name| CString::new(name).context("draft device name contains a NUL byte"))
         .transpose()?;
@@ -888,11 +875,7 @@ fn load_draft_model(
         devices.extend([device, ptr::null_mut()]);
     }
     let mut model_params: LlamaModelParams = unsafe { (api.model_default_params)() };
-    model_params.n_gpu_layers = if use_ane {
-        0
-    } else {
-        options.n_gpu_layers.unwrap_or(config.n_gpu_layers)
-    };
+    model_params.n_gpu_layers = options.n_gpu_layers.unwrap_or(config.n_gpu_layers);
     if !devices.is_empty() {
         model_params.devices = devices.as_mut_ptr().cast();
     }
@@ -2162,5 +2145,15 @@ mod tests {
         session.dflash_reset_health();
         let e3 = session.dflash.as_ref().unwrap().epoch;
         assert!(e3 > e2);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn ane_requested_matches_mlmodelc_path_without_device() {
+        let options = DFlashDraftOptions::default();
+        assert!(ane::requested(&options, Path::new("/tmp/draft.mlmodelc")));
+        if std::env::var_os("SKIPPY_DFLASH_ANE_MODEL").is_none() {
+            assert!(!ane::requested(&options, Path::new("/tmp/draft.gguf")));
+        }
     }
 }
