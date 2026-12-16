@@ -275,7 +275,11 @@ impl L2Hit {
                 let kv_len = layout.kv_bytes.min(layout.total_bytes);
                 let kv = self.wire_view(0..kv_len);
                 let recurrent = self.wire_view(kv_len..layout.total_bytes);
-                crate::payload::ExactStatePayload::KvRecurrent { kv, recurrent }
+                crate::payload::ExactStatePayload::KvRecurrent {
+                    kv,
+                    recurrent,
+                    capture_from: None,
+                }
             }
         }
     }
@@ -599,7 +603,19 @@ fn payload_wire(payload: &ExactStatePayload) -> Result<(Vec<u8>, u64, u64), L2In
             let recurrent_bytes = wire.len() as u64;
             Ok((wire, 0, recurrent_bytes))
         }
-        ExactStatePayload::KvRecurrent { kv, recurrent } => {
+        ExactStatePayload::KvRecurrent {
+            kv,
+            recurrent,
+            capture_from,
+        } => {
+            if capture_from.is_some() {
+                // L2 keys and verifies an entry by the BLAKE3 of the bytes it
+                // stores; a delta's bytes hash to neither its own key nor the
+                // key of the record it completes.
+                return Err(malformed(anyhow::anyhow!(
+                    "L2 stores whole exact state only; a ranged capture is L3-only"
+                )));
+            }
             let kv = kv.as_cow().map_err(malformed)?;
             let recurrent = recurrent.as_cow().map_err(malformed)?;
             let kv_bytes = kv.len() as u64;
@@ -1934,6 +1950,7 @@ mod tests {
         let digest = segment_digest(&wire_bytes);
         let manifest = HandoffManifest {
             version: MANIFEST_VERSION,
+            chain: None,
             codec: Some(PayloadCodec::raw()),
             model_identity: "blake3:model".to_string(),
             state_identity: "blake3:state".to_string(),
@@ -1994,6 +2011,7 @@ mod tests {
     fn from_manifest_rejects_unknown_kind_and_bad_tiling() {
         let mut manifest = HandoffManifest {
             version: MANIFEST_VERSION,
+            chain: None,
             codec: Some(PayloadCodec::raw()),
             model_identity: "m".to_string(),
             state_identity: "s".to_string(),
@@ -2719,6 +2737,7 @@ mod tests {
         let (w, digest) = wire(32, 61);
         let base = |index: u32, offset: u64, digest: String| HandoffManifest {
             version: MANIFEST_VERSION,
+            chain: None,
             codec: Some(PayloadCodec::raw()),
             model_identity: "m".to_string(),
             state_identity: "s".to_string(),

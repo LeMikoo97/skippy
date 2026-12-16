@@ -34,8 +34,11 @@ use serde::{Deserialize, Serialize};
 
 use crate::fsinfo;
 
+mod chain;
 mod packed;
 mod pressure;
+use chain::load_chain_parent;
+pub use chain::{CHAIN_DIGEST_DOMAIN, HandoffChain, chained_payload_digest};
 use packed::{PACK_DIR, PACK_INDEX_DIR, PackedReadRequest, PackedSegmentStore};
 pub use pressure::StorePressure;
 
@@ -57,9 +60,18 @@ const EVICTION_LOW_WATER_PERCENT: u64 = 85;
 /// On-disk format version stamped into every manifest. A released change to
 /// the layout bumps this and makes older entries misses, never migrations.
 ///
-/// Version 4 requires explicit per-segment codec identity; a manifest at this
-/// version whose segment lacks it is rejected rather than reinterpreted.
-pub const MANIFEST_VERSION: u32 = 4;
+/// Version 5 requires explicit per-segment codec identity and may carry a
+/// [`HandoffChain`], which lets a record inherit the segments of a durable
+/// ancestor instead of rewriting bytes the store already holds. A manifest at
+/// this version whose segment lacks its identity is rejected rather than
+/// reinterpreted. A version-5 manifest without a chain has version-4
+/// semantics: its key is the BLAKE3 of its assembled payload.
+pub const MANIFEST_VERSION: u32 = 5;
+
+/// The per-segment codec identity format without chained records. Read for
+/// compatibility, never written: every segment it lists was written by its
+/// own spill and its key is the BLAKE3 of its assembled payload.
+pub const LEGACY_PER_SEGMENT_IDENTITY_MANIFEST_VERSION: u32 = 4;
 
 /// The pre-codec-identity manifest format. These entries predate codec
 /// identity, are always raw by construction, and are decoded as raw through
@@ -173,7 +185,7 @@ impl CodecClass {
 ///
 /// The identity is namespaced per segment rather than per payload so one
 /// payload can mix raw and compressed segments (e.g. a grown prefix whose
-/// leading windows are compressed and whose new tail is raw), and so a v4
+/// leading windows are compressed and whose new tail is raw), and so a current
 /// manifest with the identity stripped from a segment is detectable and
 /// rejected instead of silently inheriting the payload codec or raw.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -285,7 +297,7 @@ pub struct HandoffSegmentRef {
     /// Per-segment codec identity: what the stored bytes are, what decoding
     /// them promises, and (for lossy codecs) which calibration applies.
     /// Required on a current-version manifest; the `Option` exists only so a
-    /// v4 manifest with the identity stripped is *detectable* and rejected —
+    /// current-version manifest with the identity stripped is *detectable* and rejected —
     /// it never falls back to the payload codec or to raw.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub codec_identity: Option<SegmentCodecIdentity>,
@@ -316,6 +328,14 @@ pub struct HandoffManifest {
     /// BLAKE3 of the assembled payload; also the manifest's key.
     pub payload_digest: String,
     pub segments: Vec<HandoffSegmentRef>,
+    /// Inheritance record of a record written as a delta of a durable
+    /// ancestor. `segments` always lists every segment of the assembled
+    /// payload, so lookup, assembly and refcounting never consult the chain;
+    /// it only names which segments this record wrote and which ancestor
+    /// supplied the rest. Absent on a legacy manifest and on any record whose
+    /// key is the BLAKE3 of its assembled payload.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chain: Option<HandoffChain>,
     pub kv_bytes: u64,
     /// Decoded native KV length. Equal to `kv_bytes` for native pages; for a
     /// CacheGen envelope `kv_bytes` is the archive boundary.
@@ -353,6 +373,7 @@ impl HandoffManifest {
             total_bytes: 0,
             payload_digest: String::new(),
             segments: Vec::new(),
+            chain: None,
             kv_bytes: 0,
             kv_decoded_bytes: 0,
             recurrent_bytes: 0,
@@ -501,6 +522,33 @@ impl PayloadGeometry {
             remaining -= len;
         }
         cuts
+    }
+
+    /// Largest window, in rows, a geometry is cut to. A larger window makes
+    /// one segment cover more of one column, so a delta that re-exports the
+    /// closing partial window of its ancestor copies more bytes that are
+    /// already durable; 64 rows keeps that below one segment per column.
+    pub const MAX_WINDOW_ROWS: u64 = 64;
+
+    /// The window height, in rows, that [`Self::plan`] cuts a page to when
+    /// `segment_bytes` is the largest segment a window may become: the
+    /// largest power of two of at most [`Self::MAX_WINDOW_ROWS`] rows whose
+    /// widest row fits in one segment. The capture side sizes a delta with
+    /// the same function, so the range it re-exports ends exactly on a window
+    /// boundary of the full page.
+    pub fn window_tokens(widest_row_bytes: u64, segment_bytes: u64) -> u64 {
+        (segment_bytes / widest_row_bytes.max(1))
+            .clamp(1, Self::MAX_WINDOW_ROWS)
+            .next_power_of_two()
+            .min(Self::MAX_WINDOW_ROWS)
+    }
+
+    /// Bytes one token adds across every block: the sum of the row strides.
+    pub fn bytes_per_row(&self) -> u64 {
+        self.blocks
+            .iter()
+            .map(|block| block.stride)
+            .fold(0u64, u64::saturating_add)
     }
 }
 
@@ -1307,6 +1355,17 @@ impl HandoffSegmentStore {
             bail!("manifest has no payload digest");
         }
         validate_manifest_compatibility(manifest)?;
+        // A chained record inherits segments from its parent. The parent is
+        // pinned before it is read and stays pinned until this manifest lands,
+        // so eviction cannot remove the inherited segments mid-commit; only
+        // the segments this record wrote are checked for presence.
+        let chained_parent = match manifest.chain.as_ref() {
+            Some(_) => Some(load_chain_parent(self, manifest)?),
+            None => None,
+        };
+        let _parent_pin = chained_parent
+            .as_ref()
+            .map(|parent| self.pin(&parent.payload_digest));
         let mut expected_offset = 0u64;
         let locations = manifest
             .segments
@@ -1328,6 +1387,8 @@ impl HandoffSegmentStore {
                     segment.offset
                 );
             }
+            // Inherited segments are checked for presence like any other;
+            // their bytes are never re-hashed here, assembly verifies them.
             self.validate_segment_ref(segment, location.as_ref())
                 .with_context(|| {
                     format!(
@@ -1440,12 +1501,17 @@ impl HandoffSegmentStore {
     }
 
     /// Assemble the full payload for a manifest, verifying every segment
-    /// digest, the tiling, and the whole-payload digest.
+    /// digest and the tiling, then the whole-payload digest — or, for a
+    /// chained record, its chain digest, which is recomputed from the new
+    /// segments without reading the parent.
     pub fn assemble(&self, manifest: &HandoffManifest) -> Result<Vec<u8>> {
         validate_manifest_compatibility(manifest)?;
         let total = usize::try_from(manifest.total_bytes).context("payload exceeds usize")?;
         let mut payload = Vec::with_capacity(total);
-        let mut payload_hasher = blake3::Hasher::new();
+        // A chained record is keyed by the digest of its chain, not by the
+        // BLAKE3 of the assembled bytes, so only an unchained record is
+        // hashed whole.
+        let mut payload_hasher = manifest.chain.is_none().then(blake3::Hasher::new);
         let locations = self
             .packed
             .load_manifest_index(&manifest.payload_digest, manifest.segments.len())?;
@@ -1478,22 +1544,29 @@ impl HandoffSegmentStore {
                     output_offset: segment.offset,
                 });
             } else {
-                self.append_packed(&packed_requests, &mut payload, &mut payload_hasher)?;
+                self.append_packed(&packed_requests, &mut payload, payload_hasher.as_mut())?;
                 packed_requests.clear();
                 let bytes = self.read_segment(&segment.digest)?;
-                payload_hasher.update(&bytes);
+                if let Some(hasher) = payload_hasher.as_mut() {
+                    hasher.update(&bytes);
+                }
                 payload.extend_from_slice(&bytes);
             }
         }
-        self.append_packed(&packed_requests, &mut payload, &mut payload_hasher)?;
+        self.append_packed(&packed_requests, &mut payload, payload_hasher.as_mut())?;
         if payload.len() != total {
             bail!(
                 "assembled {} bytes but manifest records {total}",
                 payload.len()
             );
         }
-        if payload_hasher.finalize().to_hex().as_str() != manifest.payload_digest {
-            bail!("assembled payload failed manifest digest verification");
+        match payload_hasher {
+            Some(hasher) => {
+                if hasher.finalize().to_hex().as_str() != manifest.payload_digest {
+                    bail!("assembled payload failed manifest digest verification");
+                }
+            }
+            None => manifest.validate_chain()?,
         }
         Ok(payload)
     }
@@ -1502,12 +1575,9 @@ impl HandoffSegmentStore {
         &self,
         requests: &[PackedReadRequest<'_>],
         payload: &mut Vec<u8>,
-        payload_hasher: &mut blake3::Hasher,
+        payload_hasher: Option<&mut blake3::Hasher>,
     ) -> Result<()> {
-        match self
-            .packed
-            .append_many(requests, payload, Some(payload_hasher))
-        {
+        match self.packed.append_many(requests, payload, payload_hasher) {
             Ok(()) => Ok(()),
             Err(failure) => {
                 let path = self.packed.pack_path(&failure.pack_digest);
@@ -1995,12 +2065,20 @@ fn reject_unsupported_codec(manifest: &HandoffManifest) -> Result<()> {
     }
 }
 
-/// Versions this build can read and write: the current per-segment format
-/// and the two legacy formats (pre-codec and payload-level-codec).
+/// Versions this build can read and write: the current chained format, the
+/// per-segment format it extended, and the two legacy formats (pre-codec and
+/// payload-level-codec).
 fn manifest_version_is_supported(version: u32) -> bool {
     version == MANIFEST_VERSION
+        || version == LEGACY_PER_SEGMENT_IDENTITY_MANIFEST_VERSION
         || version == LEGACY_MANIFEST_VERSION
         || version == LEGACY_PAYLOAD_CODEC_MANIFEST_VERSION
+}
+
+/// Whether a format version stamps codec identity on every segment. Native KV
+/// and CacheGen segments exist only at these versions.
+fn per_segment_identity_version(version: u32) -> bool {
+    version == MANIFEST_VERSION || version == LEGACY_PER_SEGMENT_IDENTITY_MANIFEST_VERSION
 }
 
 /// Reject a manifest whose segment codec identities this build cannot decode,
@@ -2036,7 +2114,7 @@ fn reject_unsupported_segment_codecs(manifest: &HandoffManifest) -> Result<()> {
         .as_deref()
         .is_some_and(|descriptor| serde_json::from_str::<serde_json::Value>(descriptor).is_ok());
     if has_native_kv
-        && (manifest.version != MANIFEST_VERSION
+        && (!per_segment_identity_version(manifest.version)
             || manifest.payload_kind != "kv-recurrent"
             || manifest.kv_bytes == 0
             || !has_runtime_descriptor
@@ -2049,7 +2127,7 @@ fn reject_unsupported_segment_codecs(manifest: &HandoffManifest) -> Result<()> {
         );
     }
     if has_cachegen_kv
-        && (manifest.version != MANIFEST_VERSION
+        && (!per_segment_identity_version(manifest.version)
             || manifest.payload_kind != "kv-recurrent"
             || manifest.kv_bytes == 0
             || manifest.kv_decoded_bytes == 0
@@ -2150,16 +2228,17 @@ fn reject_unsupported_segment_codecs(manifest: &HandoffManifest) -> Result<()> {
     Ok(())
 }
 
-/// The current format requires explicit per-segment codec identity. Shared
-/// by `decode_manifest` (on-disk reads) and
+/// The per-segment formats require explicit per-segment codec identity.
+/// Shared by `decode_manifest` (on-disk reads) and
 /// `validate_manifest_compatibility` (commit and assembly), so neither path
-/// can persist or partially read a v4 manifest whose segment identity was
+/// can persist or partially read a manifest whose segment identity was
 /// stripped — there is no fallback to the payload codec or to raw.
-fn require_v4_segment_identities(manifest: &HandoffManifest) -> Result<()> {
+fn require_per_segment_identities(manifest: &HandoffManifest) -> Result<()> {
     for segment in &manifest.segments {
         if segment.codec_identity.is_none() {
             bail!(
-                "manifest {digest} at version {MANIFEST_VERSION} is missing per-segment codec identity on segment {index}",
+                "manifest {digest} at version {} is missing per-segment codec identity on segment {index}",
+                manifest.version,
                 digest = manifest.payload_digest,
                 index = segment.index
             );
@@ -2178,14 +2257,15 @@ fn require_v4_segment_identities(manifest: &HandoffManifest) -> Result<()> {
 fn validate_manifest_compatibility(manifest: &HandoffManifest) -> Result<()> {
     if !manifest_version_is_supported(manifest.version) {
         bail!(
-            "manifest {} has version {} but this build reads {MANIFEST_VERSION} or legacy {LEGACY_MANIFEST_VERSION}/{LEGACY_PAYLOAD_CODEC_MANIFEST_VERSION}",
+            "manifest {} has version {} but this build reads {MANIFEST_VERSION} or legacy {LEGACY_PER_SEGMENT_IDENTITY_MANIFEST_VERSION}/{LEGACY_PAYLOAD_CODEC_MANIFEST_VERSION}/{LEGACY_MANIFEST_VERSION}",
             manifest.payload_digest,
             manifest.version
         );
     }
-    if manifest.version == MANIFEST_VERSION {
-        require_v4_segment_identities(manifest)?;
+    if per_segment_identity_version(manifest.version) {
+        require_per_segment_identities(manifest)?;
     }
+    manifest.validate_chain()?;
     reject_unsupported_codec(manifest)?;
     reject_unsupported_segment_codecs(manifest)
 }
@@ -2205,7 +2285,19 @@ fn decode_manifest(payload_digest: &str, bytes: &[u8]) -> Result<HandoffManifest
                     "manifest {payload_digest} at version {MANIFEST_VERSION} is missing its required codec identity"
                 );
             }
-            require_v4_segment_identities(&manifest)?;
+            require_per_segment_identities(&manifest)?;
+        }
+        LEGACY_PER_SEGMENT_IDENTITY_MANIFEST_VERSION => {
+            // The per-segment format without chains is read-only. It carries
+            // the same explicit codec identities as the current format, so a
+            // stripped payload codec or segment identity is rejected the same
+            // way rather than reinterpreted.
+            if manifest.codec.is_none() {
+                bail!(
+                    "manifest {payload_digest} at version {LEGACY_PER_SEGMENT_IDENTITY_MANIFEST_VERSION} is missing its required codec identity"
+                );
+            }
+            require_per_segment_identities(&manifest)?;
         }
         LEGACY_PAYLOAD_CODEC_MANIFEST_VERSION => {
             // Payload-level codec format: codec identity is carried once at the payload
@@ -2234,9 +2326,12 @@ fn decode_manifest(payload_digest: &str, bytes: &[u8]) -> Result<HandoffManifest
             }
         }
         other => bail!(
-            "manifest {payload_digest} has version {other} but this build reads {MANIFEST_VERSION} or legacy {LEGACY_MANIFEST_VERSION}/{LEGACY_PAYLOAD_CODEC_MANIFEST_VERSION}"
+            "manifest {payload_digest} has version {other} but this build reads {MANIFEST_VERSION} or legacy {LEGACY_PER_SEGMENT_IDENTITY_MANIFEST_VERSION}/{LEGACY_PAYLOAD_CODEC_MANIFEST_VERSION}/{LEGACY_MANIFEST_VERSION}"
         ),
     }
+    // Only the current version may carry a chain; a chain on a legacy
+    // version is a record this format never wrote.
+    manifest.validate_chain()?;
     // Central capability gate: no load entry point returns a manifest whose
     // codecs this build cannot decode. Startup reconciliation quarantines it,
     // manifest_for_prefix prunes the link and falls back to a shorter prefix,

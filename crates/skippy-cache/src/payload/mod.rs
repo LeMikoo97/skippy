@@ -26,6 +26,11 @@ pub enum ExactStatePayload {
     KvRecurrent {
         kv: CacheBytes,
         recurrent: CacheBytes,
+        /// First token the KV bytes hold, when they are a suffix of the page
+        /// rather than the whole of it. The payload is then the delta of a
+        /// record that is chained onto a durable ancestor and is never
+        /// admitted to a tier that keys entries by the bytes it stores.
+        capture_from: Option<u64>,
     },
 }
 
@@ -46,6 +51,28 @@ impl ExactStatePayload {
         Self::KvRecurrent {
             kv: CacheBytes::inline(kv),
             recurrent: CacheBytes::inline(recurrent),
+            capture_from: None,
+        }
+    }
+
+    /// A kv-recurrent payload whose KV bytes are the tokens from
+    /// `from_token` to the end of the page, with the whole recurrent
+    /// checkpoint. Only an L3 record chained onto a durable ancestor accepts
+    /// it.
+    pub fn kv_recurrent_range(from_token: u64, kv: Vec<u8>, recurrent: Vec<u8>) -> Self {
+        Self::KvRecurrent {
+            kv: CacheBytes::inline(kv),
+            recurrent: CacheBytes::inline(recurrent),
+            capture_from: Some(from_token),
+        }
+    }
+
+    /// The first token the KV bytes hold, or `None` when they hold the whole
+    /// page.
+    pub fn capture_from_token(&self) -> Option<u64> {
+        match self {
+            Self::KvRecurrent { capture_from, .. } => *capture_from,
+            _ => None,
         }
     }
 
@@ -61,7 +88,7 @@ impl ExactStatePayload {
         match self {
             Self::FullState { bytes } => bytes.len(),
             Self::RecurrentOnly { recurrent } => recurrent.len(),
-            Self::KvRecurrent { kv, recurrent } => kv.len().saturating_add(recurrent.len()),
+            Self::KvRecurrent { kv, recurrent, .. } => kv.len().saturating_add(recurrent.len()),
         }
     }
 
@@ -116,11 +143,19 @@ impl ExactStatePayload {
                 let (recurrent, stats) = blobs.store_bytes(recurrent);
                 (Self::RecurrentOnly { recurrent }, stats)
             }
-            Self::KvRecurrent { kv, recurrent } => {
+            Self::KvRecurrent {
+                kv,
+                recurrent,
+                capture_from,
+            } => {
                 let (kv, kv_stats) = blobs.store_bytes(kv);
                 let (recurrent, recurrent_stats) = blobs.store_bytes(recurrent);
                 (
-                    Self::KvRecurrent { kv, recurrent },
+                    Self::KvRecurrent {
+                        kv,
+                        recurrent,
+                        capture_from,
+                    },
                     kv_stats.saturating_add(recurrent_stats),
                 )
             }
@@ -131,7 +166,7 @@ impl ExactStatePayload {
         match self {
             Self::FullState { bytes } => blobs.release_bytes(bytes),
             Self::RecurrentOnly { recurrent } => blobs.release_bytes(recurrent),
-            Self::KvRecurrent { kv, recurrent } => blobs.release_bytes_batch(&[kv, recurrent]),
+            Self::KvRecurrent { kv, recurrent, .. } => blobs.release_bytes_batch(&[kv, recurrent]),
         }
     }
 }

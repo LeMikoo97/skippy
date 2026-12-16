@@ -532,7 +532,7 @@ mod tests {
         match payload {
             ExactStatePayload::FullState { bytes } => vec![bytes],
             ExactStatePayload::RecurrentOnly { recurrent } => vec![recurrent],
-            ExactStatePayload::KvRecurrent { kv, recurrent } => vec![kv, recurrent],
+            ExactStatePayload::KvRecurrent { kv, recurrent, .. } => vec![kv, recurrent],
         }
     }
 
