@@ -14,8 +14,8 @@ from lib import inference_noise_band, performance_nightly, performance_plan, per
 from lib.performance_arms import may_reject
 from lib.performance_audit import audit
 from lib.performance_nightly import (cells, compared, effective_tolerance, evidence, lane_report, lanes,
-                                     load_noise_config, markdown, matrix, night, parse_noise_config,
-                                     previous, verdict)
+                                     load_noise_config, markdown, matrix, memory_observation, night,
+                                     parse_noise_config, previous, receipt_audit_summary, verdict)
 from lib.performance_record import NOTE_LIMIT, Run, night_note, record_job, record_night, sha256
 
 SCRIPT = str(Path(__file__).resolve().parents[1] / "inference-performance-nightly.py")
@@ -414,6 +414,60 @@ class NoiseFloorTests(unittest.TestCase):
                           "commits", noise_config=cfg, node="macmini-g2hg9f", backend="metal")
         self.assertEqual(absorbed["state"], "within")
         self.assertIn("Within tolerance", absorbed["change"])
+
+
+class ObservationTests(unittest.TestCase):
+    def test_memory_observation_and_receipt_audit_are_non_gating(self):
+        mib = 1024 ** 2
+        plan = admitted(servers=["lanes1"])
+        record = measured(plan, rate={"candidate": 100.0, "baseline": 100.0})
+        for sample in record["samples"]:
+            if sample["arm"] == "candidate":
+                sample["memory"] = {"compute_bytes": 600 * mib, "process": {"peak_footprint_bytes": 4500 * mib}}
+                sample["receipt_audit"] = {"outcome": "AUDIT FAIL", "overhead_pct": 4.2}
+            elif sample["arm"] == "baseline":
+                sample["memory"] = {"compute_bytes": 400 * mib, "process": {"peak_rss_bytes": 3000 * mib}}
+                sample["receipt_audit"] = {"outcome": "AUDIT PASS", "overhead_pct": 2.0}
+        # Diagnostic samples must never leak into observation summaries.
+        record["samples"].append({
+            "model": "qwen35-4b", "server": "lanes1", "point": "single-short", "arm": "candidate",
+            "diagnostic": True, "metrics": {"output_tok_s": 50.0}, "rejected": None,
+            "memory": {"compute_bytes": 9999 * mib, "process": {"peak_footprint_bytes": 9999 * mib}},
+            "receipt_audit": {"outcome": "NO ANSWER", "overhead_pct": 99.0},
+        })
+        record["receipt_audit"] = {"no_audit": 2, "no_answer": 1, "overhead_pct": 3.1}
+
+        mem = memory_observation(record)
+        self.assertEqual(len(mem), 1)
+        self.assertEqual(mem[0]["compute_bytes"],
+                         {"candidate": float(600 * mib), "baseline": float(400 * mib), "delta_pct": 50.0})
+        self.assertEqual(mem[0]["peak_process_bytes"],
+                         {"candidate": float(4500 * mib), "baseline": float(3000 * mib), "delta_pct": 50.0})
+
+        audit_summary = receipt_audit_summary(record)
+        self.assertEqual(audit_summary,
+                         {"audit_pass": 3, "audit_fail": 3, "no_audit": 2, "no_answer": 1, "overhead_pct": 3.1})
+
+        # Full lane_report + night + markdown + verdict: large memory deltas and AUDIT FAIL never fail verdict().
+        clean_record = {**record, "samples": [s for s in record["samples"] if not s.get("diagnostic")]}
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "plan.json").write_text(json.dumps(plan), encoding="utf-8")
+            (root / "jobs.json").write_text(json.dumps(["job_1"]), encoding="utf-8")
+            (root / "n1-performance.json").write_text(json.dumps(clean_record), encoding="utf-8")
+            lane = lane_report(LANE, root, CANDIDATE, BASELINE, "commits")
+        self.assertEqual(lane["checks"], [])
+        report = night(CANDIDATE, BASELINE, "commits", [lane])
+        self.assertEqual((report["totals"]["regressions"], report["totals"]["unverified"]), (0, 0))
+        passed, _ = verdict("commits", {"plan": "success", "measure": "success", "report": "success",
+                                          "record": "success", "publish": "success"}, report["totals"])
+        self.assertTrue(passed)
+        text = markdown(report)
+        self.assertIn("## Memory footprint (Observation only — non-gating)", text)
+        self.assertIn("600.0 MiB", text)
+        self.assertIn("+50.0%", text)
+        self.assertIn("## C4 verifiable receipts (Observation only — non-gating)", text)
+        self.assertIn("| metal-studio | n1 | qwen35-4b | 3 | 3 | 2 | 1 | 3.10% |", text)
 
 
 class NightTests(unittest.TestCase):

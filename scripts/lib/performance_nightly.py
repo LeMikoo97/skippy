@@ -6,6 +6,7 @@ import json
 import math
 from pathlib import Path
 import re
+import statistics
 
 from . import inference_noise_band
 from .ci_artifacts import read_json
@@ -29,6 +30,19 @@ EXACT_FIELDS = {"node", "model", "point", "metric", "tolerance_pct"}
 # against itself, the first night or when asked, which measures the spread of two equal builds.
 # `unchanged`: main has not moved since the last successful nightly, so nothing is measured.
 MODES = ("commits", "noise", "unchanged")
+RECEIPT_OUTCOMES = {
+    "audit_pass": "audit_pass",
+    "pass": "audit_pass",
+    "audit pass": "audit_pass",
+    "audit_fail": "audit_fail",
+    "fail": "audit_fail",
+    "audit fail": "audit_fail",
+    "no_audit": "no_audit",
+    "no audit": "no_audit",
+    "no_answer": "no_answer",
+    "unanswered": "no_answer",
+    "no answer": "no_answer",
+}
 
 
 def _reject_duplicate_keys(pairs):
@@ -321,12 +335,104 @@ def cells(record, mode, *, noise_config=None, series_changes=None, previous_regr
     return result
 
 
+def _finite_number(value):
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
+
+
+def _arm_pair_summary(by_arm):
+    cand_vals, base_vals = by_arm.get("candidate"), by_arm.get("baseline")
+    cand = float(statistics.median(cand_vals)) if cand_vals else None
+    base = float(statistics.median(base_vals)) if base_vals else None
+    delta = 100.0 * (cand - base) / base if cand is not None and base is not None and base > 0 else None
+    return {"candidate": cand, "baseline": base, "delta_pct": delta}
+
+
+def memory_observation(record):
+    """Aggregate median compute_bytes and peak process memory per (model, server, point) across rounds.
+
+    Diagnostic samples are excluded. Observation-only: never gates nightly pass/fail verdicts."""
+    grouped = {}
+    for sample in record.get("samples", []):
+        if sample.get("diagnostic"):
+            continue
+        arm = sample.get("arm")
+        if arm not in ("candidate", "baseline"):
+            continue
+        mem = sample.get("memory") or {}
+        compute = mem.get("compute_bytes")
+        proc = mem.get("process") or {}
+        peak = proc.get("peak_footprint_bytes")
+        if peak is None:
+            peak = proc.get("peak_rss_bytes")
+        key = (sample["model"], sample["server"], sample["point"])
+        if _finite_number(compute) and compute >= 0:
+            grouped.setdefault(key, {"compute": {}, "peak": {}})["compute"].setdefault(arm, []).append(compute)
+        if _finite_number(peak) and peak >= 0:
+            grouped.setdefault(key, {"compute": {}, "peak": {}})["peak"].setdefault(arm, []).append(peak)
+    return [
+        {
+            "model": model,
+            "server": server,
+            "point": point,
+            "compute_bytes": _arm_pair_summary(bucket["compute"]),
+            "peak_process_bytes": _arm_pair_summary(bucket["peak"]),
+        }
+        for (model, server, point), bucket in sorted(grouped.items())
+    ]
+
+
+def receipt_audit_summary(record):
+    """Aggregate optional C4 verifiable receipt outcomes across non-diagnostic samples and record."""
+    counts = {"audit_pass": 0, "audit_fail": 0, "no_audit": 0, "no_answer": 0}
+    overheads = []
+    seen = False
+
+    def ingest(entry):
+        nonlocal seen
+        if entry is None:
+            return
+        if isinstance(entry, str):
+            mapped = RECEIPT_OUTCOMES.get(entry.strip().lower())
+            if mapped is not None:
+                counts[mapped] += 1
+                seen = True
+        elif isinstance(entry, list):
+            for item in entry:
+                ingest(item)
+        elif isinstance(entry, dict):
+            seen = True
+            for raw_key, target in (("audit_pass", "audit_pass"), ("pass", "audit_pass"),
+                                    ("audit_fail", "audit_fail"), ("fail", "audit_fail"),
+                                    ("no_audit", "no_audit"), ("no_answer", "no_answer"),
+                                    ("unanswered", "no_answer")):
+                value = entry.get(raw_key)
+                if type(value) is int and value >= 0:
+                    counts[target] += value
+            if "outcome" in entry:
+                ingest(entry["outcome"])
+            if "outcomes" in entry:
+                ingest(entry["outcomes"])
+            overhead = entry.get("overhead_pct")
+            if _finite_number(overhead):
+                overheads.append(float(overhead))
+
+    ingest(record.get("receipt_audit"))
+    for sample in record.get("samples", []):
+        if sample.get("diagnostic"):
+            continue
+        if "receipt_audit" in sample:
+            ingest(sample["receipt_audit"])
+    if not seen:
+        return None
+    return {**counts, "overhead_pct": float(statistics.median(overheads)) if overheads else None}
+
+
 def lane_report(lane, directory, candidate, baseline, mode, *, noise_config=None,
                 series_changes=None, previous_regressions=None):
     """One lane's job: what its evidence checks found, and how tonight's commit compares in
     each cell. A lane without a finished job has a check that says so and no cells."""
     report = {**{field: lane[field] for field in ("id", "backend", "node", "model")},
-              "job": None, "host": None, "cells": []}
+              "job": None, "host": None, "cells": [], "memory_observation": [], "receipt_audit": None}
     if directory is None or not (directory / "plan.json").is_file():
         return {**report, "checks": ["its job was not planned, or its evidence was not uploaded"]}
     plan = read_json(directory / "plan.json")
@@ -344,7 +450,9 @@ def lane_report(lane, directory, candidate, baseline, mode, *, noise_config=None
     return {**report, "host": host.get("gpu") or host.get("chip"), "checks": checks,
             "cells": cells(record, mode, noise_config=noise_config, series_changes=series_changes,
                            previous_regressions=previous_regressions, lane_id=lane["id"],
-                           node=lane["node"], backend=lane["backend"])}
+                           node=lane["node"], backend=lane["backend"]),
+            "memory_observation": memory_observation(record),
+            "receipt_audit": receipt_audit_summary(record)}
 
 
 def night(candidate, baseline, mode, lane_reports):
@@ -378,6 +486,48 @@ def changed(report, state, headers, columns):
 
 def _threshold_cell(found):
     return f'±{found["tolerance_pct"]:.2f}% ({plain(found["noise_source"])})'
+
+
+def _mib(value):
+    return f"{value / (1024 ** 2):.1f} MiB" if value is not None else "—"
+
+
+def _delta_pct(value):
+    return f"{value:+.1f}%" if value is not None else "—"
+
+
+def _observation_sections(report):
+    lines = []
+    mem_rows = [
+        [plain(lane["id"]), plain(entry["model"]), plain(entry["server"]), plain(entry["point"]),
+         _mib(entry["compute_bytes"]["baseline"]), _mib(entry["compute_bytes"]["candidate"]),
+         _delta_pct(entry["compute_bytes"]["delta_pct"]),
+         _mib(entry["peak_process_bytes"]["baseline"]), _mib(entry["peak_process_bytes"]["candidate"]),
+         _delta_pct(entry["peak_process_bytes"]["delta_pct"])]
+        for lane in report["lanes"] for entry in lane.get("memory_observation") or []
+    ]
+    if mem_rows:
+        lines += [
+            "", "## Memory footprint (Observation only — non-gating)", "",
+            "Median `compute_bytes` and peak process memory (`ri_phys_footprint` on macOS, `VmHWM` on Linux).", "",
+            *table(["Lane", "Model", "Server", "Point", "Compute (Previous)", "Compute (Tonight)",
+                    "Compute delta", "Peak memory (Previous)", "Peak memory (Tonight)", "Peak delta"], mem_rows),
+        ]
+    receipt_rows = [
+        [plain(lane["id"]), plain(lane["node"]), plain(lane["model"]),
+         str(audit_summary["audit_pass"]), str(audit_summary["audit_fail"]),
+         str(audit_summary["no_audit"]), str(audit_summary["no_answer"]),
+         f'{audit_summary["overhead_pct"]:.2f}%' if audit_summary["overhead_pct"] is not None else "—"]
+        for lane in report["lanes"] if (audit_summary := lane.get("receipt_audit")) is not None
+    ]
+    if receipt_rows:
+        lines += [
+            "", "## C4 verifiable receipts (Observation only — non-gating)", "",
+            "Outcome distribution and serving overhead for `skippy audit-receipt`.", "",
+            *table(["Lane", "Node", "Model", "AUDIT PASS", "AUDIT FAIL", "NO AUDIT", "NO ANSWER", "Overhead"],
+                   receipt_rows),
+        ]
+    return lines
 
 
 def markdown(report):
@@ -421,6 +571,7 @@ def markdown(report):
                      [[plain(lane["id"]), plain(lane["node"]), plain(lane["model"]), plain(lane["job"] or "none"),
                        plain("; ".join(lane["checks"])) if lane["checks"] else "held"]
                       for lane in report["lanes"]])]
+    lines += _observation_sections(report)
     return "\n".join(lines) + "\n"
 
 
