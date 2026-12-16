@@ -5,27 +5,48 @@ description: Keep discovered tool schemas out of the cached prefix with defer_lo
 
 # Deferred tool loading
 
-`defer_loading: true` on a tool entry keeps that tool callable but out of the prompt's
-initial tool declaration. It is the field OpenAI's and Anthropic's tool search use for the
-same purpose. Skippy tells the chat template which tools are deferred, and a template that
-supports the convention declares them where the model discovered them, after the earlier
-prompt, instead of rewriting its first message.
+Mark a tool with `defer_loading: true` to keep it available for calls while a compatible
+chat template places its definition after the search result that discovered it. Skippy uses
+the same flag as the tool search APIs from OpenAI and Anthropic.
+[OpenAI Tool search](https://developers.openai.com/api/docs/guides/tools-tool-search) ·
+[Anthropic Deferred tool loading](https://platform.claude.com/docs/en/agents-and-tools/tool-use/tool-search-tool#deferred-tool-loading)
 
-## Why it belongs under caching
+## Prompt cache reuse
 
-A chat template declares the request's tools at one place, usually the top of the prompt. An
-application that discovers tools mid-conversation, by searching a catalog and offering what
-the search returned, therefore changes that first message on every discovery. The
-[prefix cache](/kv-caching/) reuses only a prompt's leading tokens, so the inference after
-each discovery starts with nothing cached and prefills the whole conversation again.
+The [prefix cache](/kv-caching/) reuses the leading part of the prompt that stays the same.
+Adding a tool to the opening declaration changes that prefix and forces Skippy to process
+the earlier conversation again. Binding each discovered tool to its own search result lets
+the template append the new definition and reuse the cached prompt up to that result.
 
-Binding each discovered tool to its own search result keeps earlier declarations in place
-when another search finds more tools. Skippy can reuse the cached prompt up to the new result.
+## Example
 
-## Shortest working example
+Place the GGUF file `Inkling-2-Mini-IQ4_NL.gguf` and the template beside `settings.toml`.
+[Inkling 2 Mini template](https://github.com/Mesh-LLM/skippy/blob/main/crates/skippy-serving/examples/chat-templates/inkling-2-mini-deferred.jinja)
 
-Mark the discovered tool in the request. Send its full definition on every request, as
-before; the field controls what enters the prompt, not what the sampler may call.
+Save this complete configuration as `settings.toml`.
+
+```toml
+version = 1
+
+[model]
+model_path = "./Inkling-2-Mini-IQ4_NL.gguf"
+
+[kv]
+ctx_size = 32768
+
+[scheduling]
+generation_concurrency = 1
+
+[api]
+bind_addr = "127.0.0.1:9337"
+model_id = "inkling-2-mini"
+
+[chat]
+chat_template = "@inkling-2-mini-deferred.jinja"
+```
+
+Start Skippy with `skippy serve --settings settings.toml`. Both file paths are relative to
+`settings.toml`. Send the full definition of each discovered tool on every request.
 
 ```json
 {
@@ -46,20 +67,6 @@ before; the field controls what enters the prompt, not what the sampler may call
 
 Set `deferred_tool_call_id` to the ID of the call whose result discovered the tool, as shown
 above. Keep the same ID and schema for that tool on later requests.
-
-Save the [Inkling 2 Mini template](https://github.com/Mesh-LLM/skippy/blob/main/crates/skippy-serving/examples/chat-templates/inkling-2-mini-deferred.jinja)
-next to your `settings.toml` and set the template in the `[chat]` section.
-
-```toml
-version = 1
-
-[chat]
-chat_template = "@inkling-2-mini-deferred.jinja"
-```
-
-Start with `skippy serve --settings settings.toml --model-path /path/to/model.gguf`.
-The `@` path is relative to the settings file. The same template can be supplied with
-`--chat-template @inkling-2-mini-deferred.jinja`.
 
 ## What Skippy does internally
 
@@ -92,8 +99,8 @@ declaration for tools without a binding.
 | `deferred_tool_names` | Deferred names in request order, passed to the template |
 | `deferred_tools_by_call_id` | Map from tool result ID to the names it discovered, passed to the template |
 
-For the convention's origin, see OpenAI's
-[Tool search](https://platform.openai.com/docs/guides/tools-tool-search) and Anthropic's
-[Tool search tool](https://platform.claude.com/docs/en/agents-and-tools/tool-use/tool-search-tool).
+To override the configured template from the command line, use
+`--chat-template @inkling-2-mini-deferred.jinja`.
+
 For cache namespaces, see
 [Deterministic caching](/getting-started/first-request/#deterministic-caching).
