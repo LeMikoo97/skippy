@@ -3189,6 +3189,15 @@ A cosmetic defect, recorded and not repaired: the reader's STATE line carries th
 
 **The climb is unchanged.** Round 48 (the unfused-dispatch structure profile of the standing state) is closed: NOT MEASURED; round 49 (a glue-chain fusion round) is not registered (its Part A comes before any spec) as the state file says; nothing measured changed at this pass.
 
+#### Operator stop: the heartbeat polling stopped at the word of about 17:35Z Dec 16 - fleet-watch-80 `c960e7d9` deleted, no successor (written 2026-12-16T17:37:39Z)
+
+Operator word of about 17:35Z Dec 16, verbatim: "Round 48 still running? You e made zero progress. If you are still polling and doing nothing stop".
+
+- Round 48 (the unfused-dispatch structure profile) was NOT running: it closed NOT MEASURED (two jobs INVALID, `job_cq8ejt68qhkq13k`, `job_k7v24rkwh3x7hnq`) and is recorded above. No job of this campaign was in flight and nothing was submitted after it.
+- The condition held: the passes of 17:00Z, 17:15Z and 17:30Z Dec 16 polled and did design reading only (round 49: the creator of the CONT (1,2304) glue chain found, one candidate voided by a re-read of the copy encoder, the adjacent glue pairs ranked - EXPLORATORY, no measurement).
+- Acted on at the 17:35Z pass: `c960e7d9` fleet-watch-80 deleted through the paseo CLI at 2026-12-16T17:36:30Z (reply `deleted`; the schedule file confirmed gone; 2 of its 14 runs used, 0 failed fires); no successor created (fleet-watch-81 was never created); ledger line 372 (HEARTBEAT_DELETED); records recovery-src/hb80-deleted.json and recovery-src/hb80-schedule-copy.json.
+- State at the stop: M6 b baseline 31.106, standing 33.510 tok/s (MEASURED, the kept set plus the c6 patch), the stop line 46.659 tok/s DERIVED not reached; round 49 (a glue-chain fusion round) is NOT registered and nothing more is submitted without a word.
+
 ---
 
 # Part A: recovered text (the gbrain mirror page, fetched 2026-12-10T03:16Z)
