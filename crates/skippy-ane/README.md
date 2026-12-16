@@ -80,3 +80,18 @@ uses it to convert the paired GGUFs during model load.
 
 See [the ANE guide](../../evals/dflash_ane/README.md) for package requirements
 and runtime selection.
+
+## FFN hybrid prefill (`ffn_prefill`)
+
+`ffn_prefill` compiles a dense SwiGLU transformer FFN block (`rms_norm` ->
+`gate_proj` + `silu` -> `up_proj` + `mul` -> `down_proj` + residual add) over a
+static `[1, hidden_size, 1, tile_tokens]` FP16 prompt tile and schedules
+dispatches through `Arc<AneScheduler>` (`AneWorkload::CoreMlGraph`,
+`AnePriority::Interactive`) without holding scheduler locks across Core ML.
+When `AneScheduler` returns `AneAssignment::CpuFallback`, `AneFfnPrefill` runs
+the portable FP32 CPU reference path on the same weights.
+
+Core ML's ANE placement cost model keeps tiny FFN matrices (observed at
+`hidden_size <= 512`) on CPU (`0/3` ANE ops); production widths such as
+`hidden_size >= 1024` (e.g., `1024x2048` and Qwen3.6's `2048x6144`) place `3/3`
+linear `conv` projections on ANE.

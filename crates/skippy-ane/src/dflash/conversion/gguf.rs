@@ -10,6 +10,7 @@ use half::f16;
 use runtimed_gguf::GgufFile;
 
 use crate::dflash::profile::DFlashProfile;
+use crate::mil_common::load_gguf_tensor;
 
 pub(super) struct Pair {
     pub draft: GgufFile,
@@ -31,11 +32,11 @@ impl Pair {
     }
 
     pub(super) fn draft_tensor(&self, name: &str, shape: &[usize]) -> Result<Vec<f32>> {
-        load_tensor(&self.draft, name, shape)
+        load_gguf_tensor(&self.draft, name, shape)
     }
 
     pub(super) fn target_tensor(&self, name: &str, shape: &[usize]) -> Result<Vec<f32>> {
-        load_tensor(&self.target, name, shape)
+        load_gguf_tensor(&self.target, name, shape)
     }
 
     pub(super) fn embedding_tensor(&self) -> Result<Vec<f32>> {
@@ -121,20 +122,4 @@ fn validate_draft_tensors(draft: &GgufFile, profile: &DFlashProfile) -> Result<(
         }
     }
     Ok(())
-}
-
-fn load_tensor(file: &GgufFile, name: &str, shape: &[usize]) -> Result<Vec<f32>> {
-    let info = file
-        .tensor(name)
-        .with_context(|| format!("missing GGUF tensor {name}"))?;
-    let expected = shape
-        .iter()
-        .rev()
-        .map(|&dim| dim as u64)
-        .collect::<Vec<_>>();
-    if info.dims != expected {
-        bail!("GGUF tensor {name} shape {:?} != {:?}", info.dims, expected);
-    }
-    file.tensor_f32(info)
-        .with_context(|| format!("dequantize GGUF tensor {name}"))
 }

@@ -9,15 +9,15 @@ mod normalization;
 mod placement;
 mod weights;
 
-use std::collections::HashSet;
-use std::fs::File;
-use std::io::Read;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use anyhow::{Context, Result, bail};
 use mil_spec::write_mlpackage_stream;
 use serde_json::json;
-use sha2::{Digest, Sha256};
+
+use crate::mil_common::{
+    compile_package, install_artifacts, output_parent, sha256_file, validate_output_destinations,
+};
 
 use self::gguf::Pair;
 use self::weights::Weights;
@@ -108,126 +108,6 @@ pub fn convert(args: &ConversionOptions) -> Result<()> {
         (&staged_metadata, &metadata),
     ])?;
     Ok(())
-}
-
-fn output_parent(path: &Path) -> &Path {
-    path.parent()
-        .filter(|parent| !parent.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."))
-}
-
-fn validate_output_destinations(paths: &[&Path]) -> Result<()> {
-    let mut destinations = HashSet::new();
-    for path in paths {
-        let parent = output_parent(path);
-        let canonical_parent = std::fs::canonicalize(parent)
-            .with_context(|| format!("output directory does not exist: {}", parent.display()))?;
-        if !canonical_parent.is_dir() {
-            bail!("output parent is not a directory: {}", parent.display());
-        }
-        let name = path
-            .file_name()
-            .with_context(|| format!("output path has no file name: {}", path.display()))?;
-        if !destinations.insert(canonical_parent.join(name)) {
-            bail!(
-                "output destinations refer to the same path: {}",
-                path.display()
-            );
-        }
-        match std::fs::symlink_metadata(path) {
-            Ok(_) => bail!("output already exists: {}", path.display()),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error).with_context(|| format!("inspect {}", path.display())),
-        }
-    }
-    Ok(())
-}
-
-fn install_artifacts(artifacts: &[(&Path, &Path)]) -> Result<()> {
-    let mut installed = Vec::new();
-    for &(source, destination) in artifacts {
-        if let Err(error) = install_artifact(source, destination) {
-            let mut cleanup_errors = Vec::new();
-            for path in installed.into_iter().rev() {
-                if let Err(cleanup_error) = remove_installed_output(path) {
-                    cleanup_errors.push(cleanup_error.to_string());
-                }
-            }
-            if !cleanup_errors.is_empty() {
-                return Err(error.context(format!("cleanup failed: {}", cleanup_errors.join("; "))));
-            }
-            return Err(error);
-        }
-        installed.push(destination);
-    }
-    Ok(())
-}
-
-fn install_artifact(source: &Path, destination: &Path) -> Result<()> {
-    match std::fs::symlink_metadata(destination) {
-        Ok(_) => bail!("output already exists: {}", destination.display()),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Err(error) => {
-            return Err(error).with_context(|| format!("inspect {}", destination.display()));
-        }
-    }
-    std::fs::rename(source, destination)
-        .with_context(|| format!("install {}", destination.display()))
-}
-
-fn remove_installed_output(path: &Path) -> Result<()> {
-    let metadata = std::fs::symlink_metadata(path)
-        .with_context(|| format!("inspect installed output {}", path.display()))?;
-    if metadata.is_dir() {
-        std::fs::remove_dir_all(path)
-            .with_context(|| format!("remove incomplete output {}", path.display()))
-    } else {
-        std::fs::remove_file(path)
-            .with_context(|| format!("remove incomplete output {}", path.display()))
-    }
-}
-
-fn sha256_file(path: &Path) -> Result<String> {
-    let mut stream = File::open(path).with_context(|| format!("open {}", path.display()))?;
-    let mut hash = Sha256::new();
-    let mut buffer = [0u8; 1024 * 1024];
-    loop {
-        let count = stream.read(&mut buffer)?;
-        if count == 0 {
-            break;
-        }
-        hash.update(&buffer[..count]);
-    }
-    Ok(hex::encode(hash.finalize()))
-}
-
-#[cfg(target_os = "macos")]
-fn compile_package(path: &Path) -> Result<PathBuf> {
-    use std::sync::mpsc;
-
-    use anyhow::anyhow;
-    use block2::RcBlock;
-    use objc2_core_ml::MLModel;
-    use objc2_foundation::{NSError, NSString, NSURL};
-
-    let source = path.to_str().context("ANE package path is not UTF-8")?;
-    let url = NSURL::fileURLWithPath(&NSString::from_str(source));
-    let (tx, rx) = mpsc::channel::<Result<PathBuf>>();
-    let callback = RcBlock::new(move |compiled: *mut NSURL, error: *mut NSError| {
-        let result = unsafe { compiled.as_ref() }
-            .and_then(NSURL::path)
-            .map(|path| PathBuf::from(path.to_string()))
-            .ok_or_else(|| anyhow!("Core ML compilation failed: {error:p}"));
-        let _ = tx.send(result);
-    });
-    unsafe { MLModel::compileModelAtURL_completionHandler(&url, &callback) };
-    rx.recv()
-        .context("Core ML compiler did not return a result")?
-}
-
-#[cfg(not(target_os = "macos"))]
-fn compile_package(_path: &Path) -> Result<PathBuf> {
-    bail!("Core ML compilation requires macOS");
 }
 
 #[cfg(test)]

@@ -1,11 +1,12 @@
 //! Stateful DFlash MIL graph generated from a paired draft profile.
 
 use anyhow::Result;
-use mil_spec::{Block, DType, Feature, ModelMeta, NVT, TensorType, ValueType, encode_model};
+use mil_spec::{Block, DType, NVT, TensorType, ValueType, encode_model};
 
 use super::normalization::rms;
 use super::weights::Weights;
 use crate::dflash::profile::{DFlashProfile, DecoderContract, HiddenActivation};
+use crate::mil_common::{conv1x1 as conv, feature};
 
 struct Layer {
     q: String,
@@ -188,8 +189,8 @@ pub(super) fn build(
         feature("mask", &[rows, context + rows], DType::Fp16, false),
     ];
     let mut states = Vec::with_capacity(profile.layers() * 2);
-    for index in 0..profile.layers() {
-        let kv_heads = profile.kv_heads[index] as i64;
+    for (index, &kv_heads) in profile.kv_heads.iter().enumerate().take(profile.layers()) {
+        let kv_heads = kv_heads as i64;
         for kind in ["k", "v"] {
             states.push(feature(
                 &format!("{kind}{index}"),
@@ -211,7 +212,7 @@ pub(super) fn build(
         }))
         .collect::<Vec<_>>();
     let outputs = [feature("tokens", &[1, 1, rows - 1], DType::Int32, false)];
-    let meta = ModelMeta::new(9, "CoreML8")
+    let meta = mil_spec::ModelMeta::new(9, "CoreML8")
         .creator("Skippy Rust DFlash converter")
         .description("DFlash draft on Apple Neural Engine")
         .user_meta("skippy.dflash.layers", &profile.layers().to_string());
@@ -857,21 +858,6 @@ fn draft_ffn(
     )
 }
 
-fn conv(b: &mut Block, x: &str, weight: &str, output: i64, rows: i64, name: &str) -> String {
-    b.conv(
-        x,
-        weight,
-        None,
-        &[1, 1],
-        "valid",
-        &[0, 0, 0, 0],
-        &[1, 1],
-        1,
-        &[1, output, 1, rows],
-        name,
-    )
-}
-
 fn heads(b: &mut Block, x: &str, count: i64, head_width: i64, rows: i64, name: &str) -> String {
     let reshaped = b.reshape(x, &[count, head_width, rows], &format!("{name}_reshape"));
     b.transpose(&reshaped, &[0, 2, 1], &[count, rows, head_width], name)
@@ -952,14 +938,5 @@ fn rope(b: &mut Block, x: &str, cos: &str, sin: &str, shape: RopeShape, name: &s
             &[heads, rows, head_width],
             &format!("{name}_full"),
         )
-    }
-}
-
-fn feature(name: &str, shape: &[i64], dtype: DType, is_state: bool) -> Feature {
-    Feature {
-        name: name.into(),
-        shape: shape.to_vec(),
-        dtype,
-        is_state,
     }
 }
