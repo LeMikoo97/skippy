@@ -1,41 +1,30 @@
-//! Runtime ANE work-unit scheduler backed by [`crate::ane_plan`].
+//! Runtime ANE work-unit scheduler backed by [`skippy_offload::OffloadScheduler`].
 //!
-//! Coordinates Apple Neural Engine dispatches across independent callers and
-//! worker pools without holding the scheduler lock across foreign execution.
+//! Specialises [`OffloadScheduler<AppleNeuralEngine>`] with ANE terminology
+//! (`AneAssignment::{Ane, CpuFallback}`, `AneRequest`, `AneGrant`) without
+//! duplicating planning, locking, wakeup, or cost-learning machinery.
 
 use std::{
-    collections::{BTreeMap, HashMap},
-    num::NonZeroUsize,
-    sync::{
-        Arc, Condvar, Mutex, MutexGuard, OnceLock,
-        atomic::{AtomicBool, Ordering},
-    },
-    time::{Duration, Instant},
+    sync::{Arc, Mutex, OnceLock, atomic::AtomicBool},
+    time::Duration,
 };
 
-use crate::ane_plan::{ActiveDispatch, AneView, WaitingDispatch, assign_workers};
+use skippy_offload::{
+    OffloadAssignment, OffloadCostModel, OffloadDecision, OffloadGrant, OffloadPolicy,
+    OffloadRequest, OffloadScheduleError, OffloadScheduler, OffloadSchedulerConfig, OffloadView,
+};
+
 pub use crate::ane_plan::{
-    AneCostModel, AneCostSource, AneCostTerms, AneCostUnits, AneHostMetrics, AneHostSample,
-    AneLimits, AneModelKey, AnePlanError, AnePolicy, AnePriority, AneShape, AneShare, AneSlots,
-    AneTarget, AneViewError, AneWorkload, ContentionCap, FallbackWait, FixedAneCost,
-    LatencyBoundedAnePolicy, LatencyBoundedParams, MaxWait, NoAneHostMetrics, OnlineAneCost,
-    SharedAneCostTerms, WorkBalancedAnePolicy,
+    ActiveDispatch, AneCostModel, AneCostSource, AneCostTerms, AneCostUnits, AneHostMetrics,
+    AneHostSample, AneLimits, AneModelKey, AnePlanError, AnePolicy, AnePriority, AneShape,
+    AneShare, AneSlots, AneTarget, AneViewError, AneWorkload, AppleNeuralEngine, ContentionCap,
+    FallbackWait, FixedAneCost, LatencyBoundedAnePolicy, LatencyBoundedParams, MaxWait,
+    NoAneHostMetrics, OnlineAneCost, SharedAneCostTerms, WorkBalancedAnePolicy, assign_workers,
 };
-
-const WAIT_POLL_INTERVAL: Duration = Duration::from_millis(50);
+use crate::ane_plan::{AneView, OffloadSharedCost, WaitingDispatch};
 
 /// Error returned when waiting for an ANE dispatch grant cannot complete.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
-pub enum AneScheduleError {
-    #[error("ANE scheduling cancelled")]
-    Cancelled,
-    #[error("ANE scheduler state lock poisoned")]
-    LockPoisoned,
-    #[error("ANE scheduling plan failed: {0}")]
-    PlanFailed(#[from] AnePlanError),
-    #[error("ANE scheduler view invalid: {0}")]
-    InvalidView(#[from] AneViewError),
-}
+pub type AneScheduleError = OffloadScheduleError;
 
 /// Configuration for an [`AneScheduler`] instance.
 pub struct AneSchedulerConfig {
@@ -109,6 +98,15 @@ impl AneRequest {
         self.resident_warm = resident_warm;
         self
     }
+
+    pub const fn into_offload(self) -> OffloadRequest<AppleNeuralEngine> {
+        OffloadRequest::new(self.model, self.workload)
+            .with_priority(self.priority)
+            .with_units(self.units)
+            .with_exclusive_model(self.exclusive_model)
+            .with_fallback(self.can_fallback_cpu)
+            .with_resident_warm(self.resident_warm)
+    }
 }
 
 /// Decision returned to a caller after one or more scheduling ticks.
@@ -117,29 +115,26 @@ pub enum AneAssignment {
     CpuFallback,
 }
 
+impl From<OffloadAssignment<AppleNeuralEngine>> for AneAssignment {
+    fn from(assignment: OffloadAssignment<AppleNeuralEngine>) -> Self {
+        match assignment {
+            OffloadAssignment::Device(grant) => Self::Ane(AneGrant(grant)),
+            OffloadAssignment::Fallback => Self::CpuFallback,
+        }
+    }
+}
+
 /// RAII lease for one active ANE dispatch slot. Dropping records observed wall
 /// time into the policy and cost model and wakes waiting callers.
-pub struct AneGrant {
-    inner: Arc<SchedulerInner>,
-    active_id: u64,
-    shape: AneShape,
-    started: Instant,
-}
+pub struct AneGrant(OffloadGrant<AppleNeuralEngine>);
 
 impl AneGrant {
     pub fn shape(&self) -> AneShape {
-        self.shape
+        self.0.shape()
     }
 
     pub fn elapsed(&self) -> Duration {
-        self.started.elapsed()
-    }
-}
-
-impl Drop for AneGrant {
-    fn drop(&mut self) {
-        self.inner
-            .complete(self.active_id, self.shape, self.started.elapsed());
+        self.0.elapsed()
     }
 }
 
@@ -154,118 +149,70 @@ pub struct AneSchedulerSnapshot {
     pub telemetry: Vec<(&'static str, f64)>,
 }
 
-struct ActiveEntry {
-    model: AneModelKey,
-    workload: AneWorkload,
-    units: AneCostUnits,
-    started: Instant,
-    exclusive_model: bool,
-}
-
-struct WaitingEntry {
-    request: AneRequest,
-    arrived: Instant,
-}
-
-enum ResolvedGrant {
-    Ane { active_id: u64, shape: AneShape },
-    CpuFallback,
-    Failed(AneScheduleError),
-}
-
-impl ResolvedGrant {
-    fn into_assignment(
-        self,
-        inner: &Arc<SchedulerInner>,
-    ) -> Result<AneAssignment, AneScheduleError> {
-        match self {
-            Self::Ane { active_id, shape } => Ok(AneAssignment::Ane(AneGrant {
-                inner: Arc::clone(inner),
-                active_id,
-                shape,
-                started: Instant::now(),
-            })),
-            Self::CpuFallback => Ok(AneAssignment::CpuFallback),
-            Self::Failed(error) => Err(error),
-        }
-    }
-}
-
-struct SchedulerState {
-    limits: AneLimits,
+struct AnePolicyBridge {
     policy: Box<dyn AnePolicy>,
-    cost: Box<dyn AneCostModel>,
-    shared_terms: Option<SharedAneCostTerms>,
-    terms_version: u64,
-    host_metrics: Box<dyn AneHostMetrics>,
-    next_id: u64,
-    active: BTreeMap<u64, ActiveEntry>,
-    waiting: BTreeMap<u64, WaitingEntry>,
-    resolved: HashMap<u64, ResolvedGrant>,
+    cost: Arc<Mutex<Box<dyn AneCostModel>>>,
 }
 
-struct SchedulerInner {
-    state: Mutex<SchedulerState>,
-    condvar: Condvar,
-    #[cfg(feature = "ane-async")]
-    notify: tokio::sync::Notify,
-}
+impl OffloadPolicy<AppleNeuralEngine> for AnePolicyBridge {
+    fn name(&self) -> &'static str {
+        self.policy.name()
+    }
 
-impl SchedulerInner {
-    fn lock_state(&self) -> Result<MutexGuard<'_, SchedulerState>, AneScheduleError> {
-        self.state
+    fn plan(
+        &mut self,
+        view: &OffloadView<'_, AppleNeuralEngine>,
+        _cost: &dyn OffloadCostModel<AppleNeuralEngine>,
+    ) -> Result<OffloadDecision, AnePlanError> {
+        let ane_waiting: Vec<_> = view
+            .waiting()
+            .iter()
+            .copied()
+            .map(WaitingDispatch::from_offload)
+            .collect();
+        let ane_view = AneView::new(view.active(), &ane_waiting, view.limits())
+            .map_err(|_| AnePlanError::UnaccountedWaiting)?;
+        let cost_guard = self
+            .cost
             .lock()
-            .map_err(|_| AneScheduleError::LockPoisoned)
+            .map_err(|_| AnePlanError::UnaccountedWaiting)?;
+        self.policy
+            .plan(&ane_view, &**cost_guard)
+            .map(|decision| decision.into_offload())
     }
 
-    fn notify_waiters(&self) {
-        self.condvar.notify_all();
-        #[cfg(feature = "ane-async")]
-        self.notify.notify_waiters();
+    fn observe(&mut self, shape: &AneShape, took: Duration) {
+        self.policy.observe(shape, took);
     }
 
-    fn complete(&self, active_id: u64, shape: AneShape, elapsed: Duration) {
-        let woke = {
-            let Ok(mut state) = self.state.lock() else {
-                return;
-            };
-            if state.active.remove(&active_id).is_some() {
-                state.cost.observe(&shape, elapsed);
-                state.policy.observe(&shape, elapsed);
-            }
-            state.plan_tick()
-        };
-        if woke {
-            self.notify_waiters();
-        }
+    fn telemetry(&self) -> Vec<(&'static str, f64)> {
+        self.policy.telemetry()
     }
 }
 
 /// Shared ANE work-unit scheduler coordinating independent models and worker pools.
 pub struct AneScheduler {
-    inner: Arc<SchedulerInner>,
+    inner: Arc<OffloadScheduler<AppleNeuralEngine>>,
 }
 
 impl AneScheduler {
     pub fn new(config: AneSchedulerConfig) -> Arc<Self> {
-        Arc::new(Self {
-            inner: Arc::new(SchedulerInner {
-                state: Mutex::new(SchedulerState {
-                    limits: config.limits,
-                    policy: config.policy,
-                    cost: config.cost,
-                    shared_terms: config.shared_terms,
-                    terms_version: 0,
-                    host_metrics: config.host_metrics,
-                    next_id: 1,
-                    active: BTreeMap::new(),
-                    waiting: BTreeMap::new(),
-                    resolved: HashMap::new(),
-                }),
-                condvar: Condvar::new(),
-                #[cfg(feature = "ane-async")]
-                notify: tokio::sync::Notify::new(),
+        let shared_cost = Arc::new(Mutex::new(config.cost));
+        let offload_config = OffloadSchedulerConfig {
+            limits: config.limits,
+            policy: Box::new(AnePolicyBridge {
+                policy: config.policy,
+                cost: Arc::clone(&shared_cost),
             }),
+            cost: Box::new(OffloadSharedCost(shared_cost)),
+            shared_terms: config
+                .shared_terms
+                .as_ref()
+                .map(SharedAneCostTerms::clone_offload),
+            host_metrics: config.host_metrics,
+        };
+        Arc::new(Self {
+            inner: OffloadScheduler::new(offload_config),
         })
     }
 
@@ -276,6 +223,10 @@ impl AneScheduler {
         Arc::clone(SHARED.get_or_init(|| Self::new(AneSchedulerConfig::default())))
     }
 
+    pub fn as_offload(&self) -> &OffloadScheduler<AppleNeuralEngine> {
+        &self.inner
+    }
+
     /// Run a single non-blocking scheduling tick for `request`.
     ///
     /// Returns `Ok(None)` when the request is held by current occupancy or policy
@@ -284,23 +235,9 @@ impl AneScheduler {
         &self,
         request: AneRequest,
     ) -> Result<Option<AneAssignment>, AneScheduleError> {
-        let (outcome, wake_others) = {
-            let mut state = self.inner.lock_state()?;
-            let order = state.enqueue(request, Instant::now());
-            let woke = state.plan_tick();
-            let resolved = state.resolved.remove(&order);
-            if resolved.is_none() {
-                state.waiting.remove(&order);
-            }
-            let wake_others = woke && !state.resolved.is_empty();
-            (resolved, wake_others)
-        };
-        if wake_others {
-            self.inner.notify_waiters();
-        }
-        outcome
-            .map(|grant| grant.into_assignment(&self.inner))
-            .transpose()
+        self.inner
+            .try_schedule_sync(request.into_offload())
+            .map(|opt| opt.map(AneAssignment::from))
     }
 
     /// Wait synchronously until the configured [`AnePolicy`] admits `request`
@@ -310,40 +247,9 @@ impl AneScheduler {
         request: AneRequest,
         cancel: Option<&AtomicBool>,
     ) -> Result<AneAssignment, AneScheduleError> {
-        let mut guard = WaiterGuard::enqueue(Arc::clone(&self.inner), request)?;
-        let mut state = self.inner.lock_state()?;
-        loop {
-            if is_cancelled(cancel) {
-                drop(state);
-                return Err(AneScheduleError::Cancelled);
-            }
-            if let Some(grant) = state.resolved.remove(&guard.order) {
-                guard.completed = true;
-                drop(state);
-                return grant.into_assignment(&self.inner);
-            }
-            let woke = state.plan_tick();
-            if let Some(grant) = state.resolved.remove(&guard.order) {
-                guard.completed = true;
-                let wake_others = woke && !state.resolved.is_empty();
-                drop(state);
-                if wake_others {
-                    self.inner.notify_waiters();
-                }
-                return grant.into_assignment(&self.inner);
-            }
-            if woke && !state.resolved.is_empty() {
-                self.inner.notify_waiters();
-            }
-            // Hold the mutex directly into wait_timeout so no wakeup from complete()
-            // or a dropping sibling WaiterGuard can land between check and sleep.
-            let (next_state, _) = self
-                .inner
-                .condvar
-                .wait_timeout(state, WAIT_POLL_INTERVAL)
-                .map_err(|_| AneScheduleError::LockPoisoned)?;
-            state = next_state;
-        }
+        self.inner
+            .schedule_blocking(request.into_offload(), cancel)
+            .map(AneAssignment::from)
     }
 
     /// Wait asynchronously until the configured [`AnePolicy`] admits `request`
@@ -355,21 +261,10 @@ impl AneScheduler {
         request: AneRequest,
         cancel: Option<&AtomicBool>,
     ) -> Result<AneAssignment, AneScheduleError> {
-        let mut guard = WaiterGuard::enqueue(Arc::clone(&self.inner), request)?;
-        loop {
-            if is_cancelled(cancel) {
-                return Err(AneScheduleError::Cancelled);
-            }
-            let notified = self.inner.notify.notified();
-            tokio::pin!(notified);
-            notified.as_mut().enable();
-
-            if let Some(assignment) = guard.try_take_or_tick()? {
-                return Ok(assignment);
-            }
-
-            let _ = tokio::time::timeout(WAIT_POLL_INTERVAL, notified).await;
-        }
+        self.inner
+            .schedule_async(request.into_offload(), cancel)
+            .await
+            .map(AneAssignment::from)
     }
 
     /// Reserve up to `max_workers - 1` extra non-exclusive ANE worker slots for
@@ -386,343 +281,29 @@ impl AneScheduler {
         max_workers: usize,
         resident_warm: bool,
     ) -> (Vec<AneGrant>, Vec<Vec<usize>>) {
-        let max_workers = max_workers.min(costs.len()).max(1);
-        let Ok(mut state) = self.inner.state.lock() else {
-            return (Vec::new(), vec![(0..costs.len()).collect()]);
-        };
-        state.refresh_external_sources();
-        let predicted = state.predict_batch_costs(workload, costs, resident_warm);
-        let (extra_grants, wake_others) = state.reserve_extra_workers(
-            &self.inner,
-            model,
-            workload,
-            costs,
-            max_workers.saturating_sub(1),
-            resident_warm,
-        );
-        drop(state);
-        if wake_others {
-            self.inner.notify_waiters();
-        }
-
-        let workers = NonZeroUsize::new(1 + extra_grants.len()).unwrap_or(NonZeroUsize::MIN);
-        let batches = assign_workers(&predicted, workers);
-        (extra_grants, batches)
+        let (grants, batches) =
+            self.inner
+                .plan_batches(model, workload, costs, max_workers, resident_warm);
+        (grants.into_iter().map(AneGrant).collect(), batches)
     }
 
     pub fn snapshot(&self) -> AneSchedulerSnapshot {
-        let Ok(state) = self.inner.state.lock() else {
-            return AneSchedulerSnapshot {
-                policy: "unavailable",
-                active: 0,
-                waiting: 0,
-                max_in_flight: 0,
-                terms: None,
-                telemetry: Vec::new(),
-            };
-        };
+        let snap = self.inner.snapshot();
         AneSchedulerSnapshot {
-            policy: state.policy.name(),
-            active: state.active.len(),
-            waiting: state.waiting.len(),
-            max_in_flight: state.limits.max_in_flight.get(),
-            terms: state.cost.terms(),
-            telemetry: state.policy.telemetry(),
+            policy: snap.policy,
+            active: snap.active,
+            waiting: snap.waiting,
+            max_in_flight: snap.max_in_flight,
+            terms: snap.terms.map(AneCostTerms::from_offload),
+            telemetry: snap.telemetry,
         }
-    }
-}
-
-fn is_cancelled(cancel: Option<&AtomicBool>) -> bool {
-    cancel.is_some_and(|flag| flag.load(Ordering::Relaxed))
-}
-
-struct WaiterGuard {
-    inner: Arc<SchedulerInner>,
-    order: u64,
-    completed: bool,
-}
-
-impl WaiterGuard {
-    fn enqueue(inner: Arc<SchedulerInner>, request: AneRequest) -> Result<Self, AneScheduleError> {
-        let order = {
-            let mut state = inner.lock_state()?;
-            state.enqueue(request, Instant::now())
-        };
-        Ok(Self {
-            inner,
-            order,
-            completed: false,
-        })
-    }
-
-    #[cfg(feature = "ane-async")]
-    fn try_take_or_tick(&mut self) -> Result<Option<AneAssignment>, AneScheduleError> {
-        let (outcome, wake_others) = {
-            let mut state = self.inner.lock_state()?;
-            if let Some(grant) = state.resolved.remove(&self.order) {
-                (Some(grant), false)
-            } else {
-                let woke = state.plan_tick();
-                let resolved = state.resolved.remove(&self.order);
-                let wake_others = woke && !state.resolved.is_empty();
-                (resolved, wake_others)
-            }
-        };
-        if wake_others {
-            self.inner.notify_waiters();
-        }
-        let Some(grant) = outcome else {
-            return Ok(None);
-        };
-        self.completed = true;
-        grant.into_assignment(&self.inner).map(Some)
-    }
-}
-
-impl Drop for WaiterGuard {
-    fn drop(&mut self) {
-        if self.completed {
-            return;
-        }
-        let woke = {
-            let Ok(mut state) = self.inner.state.lock() else {
-                return;
-            };
-            state.waiting.remove(&self.order);
-            if let Some(ResolvedGrant::Ane { active_id, .. }) = state.resolved.remove(&self.order) {
-                state.active.remove(&active_id);
-            }
-            state.plan_tick()
-        };
-        if woke {
-            self.inner.notify_waiters();
-        }
-    }
-}
-
-fn batch_cost_units(raw: f32) -> AneCostUnits {
-    let value = f64::from(raw);
-    let clamped = if value.is_finite() {
-        value.max(0.1)
-    } else {
-        1.0
-    };
-    AneCostUnits::new(clamped).unwrap_or(AneCostUnits::ONE)
-}
-
-impl SchedulerState {
-    fn allocate_id(&mut self) -> u64 {
-        let id = self.next_id;
-        self.next_id = self.next_id.wrapping_add(1).max(1);
-        id
-    }
-
-    fn enqueue(&mut self, request: AneRequest, arrived: Instant) -> u64 {
-        let order = self.allocate_id();
-        self.waiting
-            .insert(order, WaitingEntry { request, arrived });
-        order
-    }
-
-    fn refresh_external_sources(&mut self) {
-        if let Some(published) = self
-            .shared_terms
-            .as_ref()
-            .and_then(SharedAneCostTerms::read)
-            && published.version != self.terms_version
-        {
-            self.cost.set_terms(published.terms);
-            self.terms_version = published.version;
-        }
-        let sample = self.host_metrics.sample();
-        self.cost.note_host(&sample);
-    }
-
-    fn predict_batch_costs(
-        &self,
-        workload: AneWorkload,
-        costs: &[f32],
-        resident_warm: bool,
-    ) -> Vec<Duration> {
-        costs
-            .iter()
-            .map(|&raw| {
-                self.cost.predict(&AneShape::solo(
-                    workload,
-                    batch_cost_units(raw),
-                    !resident_warm,
-                ))
-            })
-            .collect()
-    }
-
-    fn reserve_extra_workers(
-        &mut self,
-        inner: &Arc<SchedulerInner>,
-        model: AneModelKey,
-        workload: AneWorkload,
-        costs: &[f32],
-        wanted_extra: usize,
-        resident_warm: bool,
-    ) -> (Vec<AneGrant>, bool) {
-        let available = self
-            .limits
-            .max_in_flight
-            .get()
-            .saturating_sub(self.active.len())
-            .min(self.limits.max_per_model.get())
-            .min(wanted_extra);
-        if available == 0 {
-            return (Vec::new(), false);
-        }
-        let mean_units = if costs.is_empty() {
-            AneCostUnits::ONE
-        } else {
-            let sum: f64 = costs.iter().map(|&raw| batch_cost_units(raw).get()).sum();
-            AneCostUnits::new((sum / costs.len() as f64).max(0.1)).unwrap_or(AneCostUnits::ONE)
-        };
-        let now = Instant::now();
-        let request = AneRequest::new(model, workload)
-            .with_units(mean_units)
-            .with_exclusive_model(false)
-            .with_resident_warm(resident_warm);
-        let orders: Vec<u64> = (0..available).map(|_| self.enqueue(request, now)).collect();
-        let woke = self.plan_tick();
-
-        let mut extra_grants = Vec::new();
-        for order in orders {
-            match self.resolved.remove(&order) {
-                Some(ResolvedGrant::Ane { active_id, shape }) => {
-                    extra_grants.push(AneGrant {
-                        inner: Arc::clone(inner),
-                        active_id,
-                        shape,
-                        started: now,
-                    });
-                }
-                Some(ResolvedGrant::CpuFallback | ResolvedGrant::Failed(_)) => {}
-                None => {
-                    self.waiting.remove(&order);
-                }
-            }
-        }
-        let wake_others = woke && !self.resolved.is_empty();
-        (extra_grants, wake_others)
-    }
-
-    fn plan_tick(&mut self) -> bool {
-        if self.waiting.is_empty() {
-            return false;
-        }
-        self.refresh_external_sources();
-        let now = Instant::now();
-        let (active_view, waiting_orders, waiting_view) = self.build_view_inputs(now);
-        let view = match AneView::new(&active_view, &waiting_view, self.limits) {
-            Ok(view) => view,
-            Err(error) => return self.fail_waiting(AneScheduleError::InvalidView(error)),
-        };
-        let decision = match self.policy.plan(&view, self.cost.as_ref()) {
-            Ok(decision) => decision,
-            Err(error) => return self.fail_waiting(AneScheduleError::PlanFailed(error)),
-        };
-        self.apply_decision(&waiting_orders, decision, now)
-    }
-
-    fn fail_waiting(&mut self, error: AneScheduleError) -> bool {
-        if self.waiting.is_empty() {
-            return false;
-        }
-        for order in std::mem::take(&mut self.waiting).into_keys() {
-            self.resolved.insert(order, ResolvedGrant::Failed(error));
-        }
-        true
-    }
-
-    fn build_view_inputs(
-        &self,
-        now: Instant,
-    ) -> (Vec<ActiveDispatch>, Vec<u64>, Vec<WaitingDispatch>) {
-        let active_view = self
-            .active
-            .values()
-            .map(|entry| ActiveDispatch {
-                model: entry.model,
-                workload: entry.workload,
-                units: entry.units,
-                elapsed: now.saturating_duration_since(entry.started),
-                exclusive_model: entry.exclusive_model,
-            })
-            .collect();
-        let mut waiting_orders = Vec::with_capacity(self.waiting.len());
-        let mut waiting_view = Vec::with_capacity(self.waiting.len());
-        for (&order, entry) in &self.waiting {
-            waiting_orders.push(order);
-            waiting_view.push(WaitingDispatch {
-                order,
-                model: entry.request.model,
-                workload: entry.request.workload,
-                priority: entry.request.priority,
-                units: entry.request.units,
-                waited: now.saturating_duration_since(entry.arrived),
-                exclusive_model: entry.request.exclusive_model,
-                can_fallback_cpu: entry.request.can_fallback_cpu,
-                resident_warm: entry.request.resident_warm,
-            });
-        }
-        (active_view, waiting_orders, waiting_view)
-    }
-
-    fn apply_decision(
-        &mut self,
-        waiting_orders: &[u64],
-        decision: crate::ane_plan::AneDecision,
-        now: Instant,
-    ) -> bool {
-        if decision.plan.dispatches().is_empty() {
-            return false;
-        }
-        let total_conc = NonZeroUsize::new(self.active.len() + decision.plan.ane_count())
-            .unwrap_or(NonZeroUsize::MIN);
-        for planned in decision.plan.dispatches() {
-            let order = waiting_orders[planned.waiting];
-            let Some(entry) = self.waiting.remove(&order) else {
-                continue;
-            };
-            match planned.target {
-                AneTarget::CpuFallback => {
-                    self.resolved.insert(order, ResolvedGrant::CpuFallback);
-                }
-                AneTarget::Ane => {
-                    let active_id = self.allocate_id();
-                    let shape = AneShape::at_concurrency(
-                        entry.request.workload,
-                        entry.request.units,
-                        total_conc,
-                        !entry.request.resident_warm,
-                    );
-                    self.active.insert(
-                        active_id,
-                        ActiveEntry {
-                            model: entry.request.model,
-                            workload: entry.request.workload,
-                            units: entry.request.units,
-                            started: now,
-                            exclusive_model: entry.request.exclusive_model,
-                        },
-                    );
-                    self.resolved
-                        .insert(order, ResolvedGrant::Ane { active_id, shape });
-                }
-            }
-        }
-        true
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::num::NonZeroU32;
+    use std::num::{NonZeroU32, NonZeroUsize};
     use std::thread;
 
     fn test_scheduler(slots: usize) -> Arc<AneScheduler> {
@@ -1245,5 +826,11 @@ mod tests {
         drop(blocking_grant);
         assert_eq!(scheduler.snapshot().active, 0);
         assert_eq!(scheduler.snapshot().waiting, 0);
+    }
+
+    #[test]
+    fn as_offload_exposes_underlying_apple_neural_engine_scheduler() {
+        let scheduler = AneScheduler::shared_default();
+        assert_eq!(scheduler.as_offload().snapshot().device, "ane");
     }
 }

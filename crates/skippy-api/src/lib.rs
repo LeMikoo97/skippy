@@ -3,6 +3,7 @@ pub mod ane;
 pub mod family_policy;
 pub mod hardware;
 pub mod kv_cache;
+pub mod offload;
 pub mod speculative;
 pub mod stage;
 pub use stage::{SingleStageOptions, StageSourceIdentity, single_stage_config};

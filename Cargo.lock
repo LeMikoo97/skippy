@@ -5812,7 +5812,7 @@ dependencies = [
 name = "skippy-ane-scheduler"
 version = "0.80.0"
 dependencies = [
- "thiserror 2.0.21",
+ "skippy-offload",
  "tokio",
 ]
 
@@ -6208,6 +6208,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "skippy-offload"
+version = "0.80.0"
+dependencies = [
+ "thiserror 2.0.21",
+ "tokio",
+]
+
+[[package]]
 name = "skippy-onnx"
 version = "0.80.0"
 dependencies = [
@@ -6409,6 +6417,7 @@ dependencies = [
  "serde_json",
  "skippy-ane-scheduler",
  "skippy-cache",
+ "skippy-offload",
  "skippy-runtime",
  "thiserror 2.0.21",
 ]

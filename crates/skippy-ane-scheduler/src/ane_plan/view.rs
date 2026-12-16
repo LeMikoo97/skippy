@@ -1,70 +1,30 @@
-//! Typed view of one ANE scheduling tick: dispatches in flight, dispatches
-//! waiting for a slot, and hardware concurrency bounds.
+//! Apple Neural Engine device descriptor and typed scheduling view types
+//! backed by [`skippy_offload::plan`].
 
-use std::collections::HashSet;
-use std::num::NonZeroUsize;
 use std::time::Duration;
 
-/// A bounded share in `[0.0, 1.0]`.
-#[derive(Clone, Copy, Debug, PartialEq, PartialOrd)]
-pub struct AneShare(f64);
+use skippy_offload::{
+    OffloadCostTerms, OffloadDevice, OffloadSlots, OffloadView, OffloadWorkload,
+    WaitingDispatch as OffloadWaitingDispatch,
+};
 
-impl AneShare {
-    pub fn new(share: f64) -> Option<Self> {
-        (0.0..=1.0).contains(&share).then_some(Self(share))
-    }
+use super::cost::AneCostTerms;
 
-    pub const fn get(self) -> f64 {
-        self.0
-    }
-}
+pub use skippy_offload::plan::{
+    OffloadCostUnits as AneCostUnits, OffloadLimits as AneLimits, OffloadModelKey as AneModelKey,
+    OffloadPriority as AnePriority, OffloadShare as AneShare, OffloadSlots as AneSlots,
+    OffloadViewError as AneViewError,
+};
 
-/// Concurrent ANE dispatches permitted in flight across the host.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub struct AneSlots(NonZeroUsize);
+/// Apple Neural Engine [`OffloadDevice`] specialisation.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct AppleNeuralEngine;
 
-impl AneSlots {
-    pub const DEFAULT: Self = Self(NonZeroUsize::new(4).unwrap());
-
-    pub const fn new(slots: NonZeroUsize) -> Self {
-        Self(slots)
-    }
-
-    pub const fn get(self) -> usize {
-        self.0.get()
-    }
-}
-
-/// Stable identity for a compiled ANE model or graph family.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct AneModelKey(pub u64);
-
-impl AneModelKey {
-    /// Deterministic FNV-1a 64-bit key from a model identifier.
-    pub fn from_name(name: &str) -> Self {
-        const OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
-        const PRIME: u64 = 0x0100_0000_01b3;
-        let hash = name.as_bytes().iter().fold(OFFSET, |acc, &byte| {
-            (acc ^ u64::from(byte)).wrapping_mul(PRIME)
-        });
-        Self(hash)
-    }
-}
-
-/// Strictly positive, finite relative work estimate for an ANE dispatch.
-#[derive(Clone, Copy, Debug, PartialEq, PartialOrd)]
-pub struct AneCostUnits(f64);
-
-impl AneCostUnits {
-    pub const ONE: Self = Self(1.0);
-
-    pub fn new(units: f64) -> Option<Self> {
-        (units.is_finite() && units > 0.0).then_some(Self(units))
-    }
-
-    pub const fn get(self) -> f64 {
-        self.0
-    }
+impl OffloadDevice for AppleNeuralEngine {
+    type Workload = AneWorkload;
+    const NAME: &'static str = "ane";
+    const DEFAULT_COST_TERMS: OffloadCostTerms = AneCostTerms::APPLE_SILICON_DEFAULT.into_offload();
+    const DEFAULT_SLOTS: OffloadSlots = AneSlots::DEFAULT;
 }
 
 /// Execution shape of an ANE workload.
@@ -89,32 +49,20 @@ impl AneWorkload {
             Self::SpeculativeDraft => "speculative_draft",
         }
     }
+}
 
-    pub(super) const fn is_sequence(self) -> bool {
+impl OffloadWorkload for AneWorkload {
+    fn as_str(self) -> &'static str {
+        AneWorkload::as_str(self)
+    }
+
+    fn is_sequence(self) -> bool {
         matches!(self, Self::PackedSequence)
     }
 }
 
-/// Relative urgency for waiting ANE dispatches.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub enum AnePriority {
-    Background = 0,
-    #[default]
-    Normal = 1,
-    Interactive = 2,
-}
-
 /// A dispatch currently occupying an ANE slot.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct ActiveDispatch {
-    pub model: AneModelKey,
-    pub workload: AneWorkload,
-    pub units: AneCostUnits,
-    pub elapsed: Duration,
-    /// True when the model's runtime handle cannot overlap with another ANE
-    /// dispatch for the same model.
-    pub exclusive_model: bool,
-}
+pub type ActiveDispatch = skippy_offload::plan::ActiveDispatch<AppleNeuralEngine>;
 
 /// A dispatch waiting for an ANE decision.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -131,35 +79,34 @@ pub struct WaitingDispatch {
     pub resident_warm: bool,
 }
 
-/// Hardware and per-tick admission limits for the ANE scheduler.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct AneLimits {
-    pub max_in_flight: AneSlots,
-    pub max_batch_pick: NonZeroUsize,
-    /// Concurrent non-exclusive dispatches permitted for any single model.
-    pub max_per_model: NonZeroUsize,
-}
-
-impl Default for AneLimits {
-    fn default() -> Self {
-        Self {
-            max_in_flight: AneSlots::DEFAULT,
-            max_batch_pick: NonZeroUsize::new(4).unwrap(),
-            max_per_model: NonZeroUsize::new(4).unwrap(),
+impl WaitingDispatch {
+    pub(crate) fn to_offload(self) -> OffloadWaitingDispatch<AppleNeuralEngine> {
+        OffloadWaitingDispatch {
+            order: self.order,
+            model: self.model,
+            workload: self.workload,
+            priority: self.priority,
+            units: self.units,
+            waited: self.waited,
+            exclusive_model: self.exclusive_model,
+            can_fallback: self.can_fallback_cpu,
+            resident_warm: self.resident_warm,
         }
     }
-}
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
-pub enum AneViewError {
-    #[error("no waiting dispatches to schedule")]
-    NoWork,
-    #[error("duplicate arrival order among waiting dispatches")]
-    OrderTwice,
-    #[error("active dispatches exceed configured ANE slot capacity")]
-    OverInFlight,
-    #[error("two active dispatches claim exclusive access to the same model")]
-    DuplicateExclusiveActive,
+    pub(crate) fn from_offload(waiting: OffloadWaitingDispatch<AppleNeuralEngine>) -> Self {
+        Self {
+            order: waiting.order,
+            model: waiting.model,
+            workload: waiting.workload,
+            priority: waiting.priority,
+            units: waiting.units,
+            waited: waiting.waited,
+            exclusive_model: waiting.exclusive_model,
+            can_fallback_cpu: waiting.can_fallback,
+            resident_warm: waiting.resident_warm,
+        }
+    }
 }
 
 /// Everything an [`super::AnePolicy`] may read at one scheduling tick.
@@ -176,23 +123,12 @@ impl<'a> AneView<'a> {
         waiting: &'a [WaitingDispatch],
         limits: AneLimits,
     ) -> Result<Self, AneViewError> {
-        if waiting.is_empty() {
-            return Err(AneViewError::NoWork);
-        }
-        if active.len() > limits.max_in_flight.get() {
-            return Err(AneViewError::OverInFlight);
-        }
-        let mut exclusive_models = HashSet::new();
-        for item in active {
-            if item.exclusive_model && !exclusive_models.insert(item.model) {
-                return Err(AneViewError::DuplicateExclusiveActive);
-            }
-        }
-        let mut orders: Vec<u64> = waiting.iter().map(|item| item.order).collect();
-        orders.sort_unstable();
-        if orders.windows(2).any(|pair| pair[0] == pair[1]) {
-            return Err(AneViewError::OrderTwice);
-        }
+        let offload_waiting: Vec<_> = waiting
+            .iter()
+            .copied()
+            .map(WaitingDispatch::to_offload)
+            .collect();
+        OffloadView::new(active, &offload_waiting, limits)?;
         Ok(Self {
             active,
             waiting,
@@ -214,5 +150,20 @@ impl<'a> AneView<'a> {
 
     pub fn available_slots(&self) -> usize {
         self.limits.max_in_flight.get() - self.active.len()
+    }
+
+    pub(crate) fn with_offload<R>(
+        &self,
+        f: impl FnOnce(&OffloadView<'_, AppleNeuralEngine>) -> R,
+    ) -> R {
+        let offload_waiting: Vec<_> = self
+            .waiting
+            .iter()
+            .copied()
+            .map(WaitingDispatch::to_offload)
+            .collect();
+        let view = OffloadView::new(self.active, &offload_waiting, self.limits)
+            .expect("AneView invariants were verified by AneView::new");
+        f(&view)
     }
 }

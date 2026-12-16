@@ -5,6 +5,7 @@
 //! native ABI requests.
 
 pub use skippy_ane_scheduler::{ane_plan, ane_scheduler};
+pub use skippy_offload as offload;
 mod cache_policy;
 mod capacity;
 mod config;

@@ -1,10 +1,6 @@
 //! ANE work-unit scheduling seam: what dispatches run on the Apple Neural Engine
 //! at one scheduling tick, chosen by an [`AnePolicy`] from an [`AneView`] and
 //! priced by an [`AneCostModel`].
-//!
-//! The policy is a function of the view and cost model, assumes nothing about
-//! Core ML or E5RT handles, and emits an [`AnePlan`] that cannot violate slot,
-//! exclusivity, or fallback invariants.
 
 mod cost;
 mod plan;
@@ -15,6 +11,7 @@ mod view;
 #[cfg(test)]
 mod tests;
 
+pub(crate) use cost::OffloadSharedCost;
 pub use cost::{AneCostModel, AneCostSource, AneCostTerms, AneShape, FixedAneCost, OnlineAneCost};
 pub use plan::{
     AneDecision, AneHeld, AneHoldReason, AnePlan, AnePlanError, AneTarget, PlannedDispatch,
@@ -28,7 +25,7 @@ pub use sources::{
 };
 pub use view::{
     ActiveDispatch, AneCostUnits, AneLimits, AneModelKey, AnePriority, AneShare, AneSlots, AneView,
-    AneViewError, AneWorkload, WaitingDispatch,
+    AneViewError, AneWorkload, AppleNeuralEngine, WaitingDispatch,
 };
 
 use std::time::Duration;

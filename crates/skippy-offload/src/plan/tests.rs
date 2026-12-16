@@ -1,0 +1,400 @@
+use super::*;
+use std::num::{NonZeroU32, NonZeroUsize};
+use std::time::Duration;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum TestWorkload {
+    Kernel,
+    Sequence,
+}
+
+impl OffloadWorkload for TestWorkload {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Kernel => "kernel",
+            Self::Sequence => "sequence",
+        }
+    }
+
+    fn is_sequence(self) -> bool {
+        matches!(self, Self::Sequence)
+    }
+}
+
+struct TestDevice;
+
+impl OffloadDevice for TestDevice {
+    type Workload = TestWorkload;
+    const NAME: &'static str = "test_device";
+    const DEFAULT_COST_TERMS: OffloadCostTerms = OffloadCostTerms::GENERIC_DEFAULT;
+    const DEFAULT_SLOTS: OffloadSlots = OffloadSlots::DEFAULT;
+}
+
+fn waiting(order: u64, model: &str, units: f64) -> WaitingDispatch<TestDevice> {
+    WaitingDispatch {
+        order,
+        model: OffloadModelKey::from_name(model),
+        workload: TestWorkload::Kernel,
+        priority: OffloadPriority::Normal,
+        units: OffloadCostUnits::new(units).unwrap(),
+        waited: Duration::ZERO,
+        exclusive_model: true,
+        can_fallback: false,
+        resident_warm: true,
+    }
+}
+
+fn active(model: &str, exclusive_model: bool) -> ActiveDispatch<TestDevice> {
+    ActiveDispatch {
+        model: OffloadModelKey::from_name(model),
+        workload: TestWorkload::Kernel,
+        units: OffloadCostUnits::ONE,
+        elapsed: Duration::from_millis(5),
+        exclusive_model,
+    }
+}
+
+fn limits(slots: usize, batch: usize, per_model: usize) -> OffloadLimits {
+    OffloadLimits {
+        max_in_flight: OffloadSlots::new(NonZeroUsize::new(slots).unwrap()),
+        max_batch_pick: NonZeroUsize::new(batch).unwrap(),
+        max_per_model: NonZeroUsize::new(per_model).unwrap(),
+    }
+}
+
+#[test]
+fn view_rejects_invalid_inputs() {
+    let lim = limits(2, 2, 2);
+    assert_eq!(
+        OffloadView::<TestDevice>::new(&[], &[], lim).unwrap_err(),
+        OffloadViewError::NoWork
+    );
+
+    let dup_orders = [waiting(1, "a", 1.0), waiting(1, "b", 1.0)];
+    assert_eq!(
+        OffloadView::new(&[], &dup_orders, lim).unwrap_err(),
+        OffloadViewError::OrderTwice
+    );
+
+    let too_many_active = [active("a", true), active("b", true), active("c", true)];
+    assert_eq!(
+        OffloadView::new(&too_many_active, &[waiting(1, "d", 1.0)], lim).unwrap_err(),
+        OffloadViewError::OverInFlight
+    );
+
+    let dup_exclusive = [active("a", true), active("a", true)];
+    assert_eq!(
+        OffloadView::new(&dup_exclusive, &[waiting(1, "b", 1.0)], lim).unwrap_err(),
+        OffloadViewError::DuplicateExclusiveActive
+    );
+}
+
+#[test]
+fn plan_enforces_every_invariant() {
+    let mut w0 = waiting(0, "a", 1.0);
+    w0.exclusive_model = true;
+    let mut w1 = waiting(1, "a", 1.0);
+    w1.exclusive_model = true;
+    let mut w2 = waiting(2, "b", 1.0);
+    w2.can_fallback = true;
+    let queue = [w0, w1, w2];
+    let view = OffloadView::new(&[], &queue, limits(1, 1, 1)).unwrap();
+
+    assert_eq!(
+        OffloadPlan::new(
+            &view,
+            vec![PlannedDispatch {
+                waiting: 0,
+                target: OffloadTarget::Device
+            }],
+            vec![OffloadHeld {
+                waiting: 1,
+                reason: OffloadHoldReason::ModelBusy
+            }]
+        )
+        .unwrap_err(),
+        OffloadPlanError::UnaccountedWaiting
+    );
+
+    assert_eq!(
+        OffloadPlan::new(
+            &view,
+            vec![PlannedDispatch {
+                waiting: 0,
+                target: OffloadTarget::Fallback
+            }],
+            vec![
+                OffloadHeld {
+                    waiting: 1,
+                    reason: OffloadHoldReason::ModelBusy
+                },
+                OffloadHeld {
+                    waiting: 2,
+                    reason: OffloadHoldReason::SlotsFull
+                },
+            ]
+        )
+        .unwrap_err(),
+        OffloadPlanError::FallbackNotAllowed
+    );
+
+    assert_eq!(
+        OffloadPlan::new(
+            &view,
+            vec![
+                PlannedDispatch {
+                    waiting: 0,
+                    target: OffloadTarget::Device
+                },
+                PlannedDispatch {
+                    waiting: 2,
+                    target: OffloadTarget::Device
+                },
+            ],
+            vec![OffloadHeld {
+                waiting: 1,
+                reason: OffloadHoldReason::ModelBusy
+            }]
+        )
+        .unwrap_err(),
+        OffloadPlanError::OverSlots
+    );
+
+    let view2 = OffloadView::new(&[], &queue, limits(3, 3, 2)).unwrap();
+    assert_eq!(
+        OffloadPlan::new(
+            &view2,
+            vec![
+                PlannedDispatch {
+                    waiting: 0,
+                    target: OffloadTarget::Device
+                },
+                PlannedDispatch {
+                    waiting: 1,
+                    target: OffloadTarget::Device
+                },
+            ],
+            vec![OffloadHeld {
+                waiting: 2,
+                reason: OffloadHoldReason::NotChosen
+            }]
+        )
+        .unwrap_err(),
+        OffloadPlanError::ExclusiveModelConflict
+    );
+
+    assert_eq!(
+        OffloadPlan::new(
+            &view2,
+            vec![PlannedDispatch {
+                waiting: 0,
+                target: OffloadTarget::Device
+            }],
+            vec![
+                OffloadHeld {
+                    waiting: 0,
+                    reason: OffloadHoldReason::NotChosen
+                },
+                OffloadHeld {
+                    waiting: 1,
+                    reason: OffloadHoldReason::ModelBusy
+                },
+                OffloadHeld {
+                    waiting: 2,
+                    reason: OffloadHoldReason::NotChosen
+                },
+            ]
+        )
+        .unwrap_err(),
+        OffloadPlanError::HeldAndPlanned
+    );
+
+    let valid = OffloadPlan::new(
+        &view,
+        vec![
+            PlannedDispatch {
+                waiting: 0,
+                target: OffloadTarget::Device,
+            },
+            PlannedDispatch {
+                waiting: 2,
+                target: OffloadTarget::Fallback,
+            },
+        ],
+        vec![OffloadHeld {
+            waiting: 1,
+            reason: OffloadHoldReason::ModelBusy,
+        }],
+    )
+    .unwrap();
+    assert_eq!(valid.device_count(), 1);
+    assert_eq!(valid.fallback_count(), 1);
+}
+
+#[test]
+fn latency_bounded_respects_priority_aging_contention_and_fallback() {
+    let cost = FixedOffloadCost::<TestDevice>::new(OffloadCostTerms {
+        fixed_ms: 1.0,
+        per_unit_ms: 2.0,
+        per_concurrent_ms: 5.0,
+        concurrent_per_unit_ms: 4.0,
+        cold_ms: 20.0,
+        sequence_overhead_ms: 6.0,
+    });
+    let mut policy = LatencyBoundedPolicy::<TestDevice>::new(LatencyBoundedParams {
+        contention_cap: ContentionCap::from_millis(NonZeroU32::new(10).unwrap()),
+        max_wait: MaxWait::from_millis(NonZeroU32::new(500).unwrap()),
+        fallback_wait: FallbackWait::IMMEDIATE,
+    });
+
+    let mut bg_aged = waiting(0, "depth", 4.0);
+    bg_aged.priority = OffloadPriority::Background;
+    bg_aged.waited = Duration::from_millis(600);
+
+    let mut interactive = waiting(1, "embed", 1.0);
+    interactive.priority = OffloadPriority::Interactive;
+
+    let mut heavy_fallback = waiting(2, "seq", 3.0);
+    heavy_fallback.workload = TestWorkload::Sequence;
+    heavy_fallback.can_fallback = true;
+
+    let queue = [bg_aged, interactive, heavy_fallback];
+    let view = OffloadView::new(&[], &queue, limits(3, 3, 2)).unwrap();
+    let decision = policy.plan(&view, &cost).unwrap();
+
+    assert_eq!(
+        decision.plan.dispatches(),
+        &[
+            PlannedDispatch {
+                waiting: 0,
+                target: OffloadTarget::Device
+            },
+            PlannedDispatch {
+                waiting: 1,
+                target: OffloadTarget::Device
+            },
+            PlannedDispatch {
+                waiting: 2,
+                target: OffloadTarget::Fallback
+            },
+        ]
+    );
+    assert!(decision.plan.held().is_empty());
+}
+
+#[test]
+fn online_cost_model_learns_and_bounds_unexcited_directions() {
+    let truth = OffloadCostTerms {
+        fixed_ms: 2.0,
+        per_unit_ms: 4.5,
+        per_concurrent_ms: 3.0,
+        concurrent_per_unit_ms: 1.0,
+        cold_ms: 25.0,
+        sequence_overhead_ms: 6.0,
+    };
+    let seed = TestDevice::DEFAULT_COST_TERMS;
+    let mut model = OnlineOffloadCost::<TestDevice>::seeded(seed);
+
+    for step in 0..400u64 {
+        let units = OffloadCostUnits::new(1.0 + (step % 5) as f64).unwrap();
+        let conc = NonZeroUsize::new(1 + (step as usize % 3)).unwrap();
+        let shape = OffloadShape::at_concurrency(TestWorkload::Kernel, units, conc, false);
+        let actual = FixedOffloadCost::new(truth).predict(&shape);
+        model.observe(&shape, actual);
+    }
+
+    let probe = OffloadShape::at_concurrency(
+        TestWorkload::Kernel,
+        OffloadCostUnits::new(3.0).unwrap(),
+        NonZeroUsize::new(2).unwrap(),
+        false,
+    );
+    let expected = FixedOffloadCost::new(truth).predict(&probe).as_secs_f64();
+    let got = model.predict(&probe).as_secs_f64();
+    assert!(
+        (got - expected).abs() < 0.0005,
+        "expected {expected:.6}s, got {got:.6}s"
+    );
+
+    let learned = model.terms();
+    assert!((learned.cold_ms - seed.cold_ms).abs() < 1e-9);
+    assert!((learned.sequence_overhead_ms - seed.sequence_overhead_ms).abs() < 1e-9);
+    assert_eq!(model.observed(), 400);
+}
+
+#[test]
+fn shared_cost_terms_publish_and_version_lock_free() {
+    let shared = SharedCostTerms::new();
+    assert!(shared.read().is_none());
+
+    let mut terms = OffloadCostTerms::GENERIC_DEFAULT;
+    terms.fixed_ms = 1.25;
+    shared.publish(&terms);
+    let first = shared.read().unwrap();
+    assert_eq!(first.version, 1);
+    assert_eq!(first.terms, terms);
+
+    terms.per_unit_ms = 3.75;
+    shared.publish(&terms);
+    let second = shared.read().unwrap();
+    assert_eq!(second.version, 2);
+    assert_eq!(second.terms, terms);
+}
+
+#[test]
+fn assign_workers_balances_heaviest_first() {
+    let costs = [
+        Duration::from_millis(2),
+        Duration::from_millis(9),
+        Duration::from_millis(5),
+        Duration::from_millis(6),
+    ];
+    let batches = assign_workers(&costs, NonZeroUsize::new(2).unwrap());
+    let totals: Vec<Duration> = batches
+        .iter()
+        .map(|batch| batch.iter().map(|&idx| costs[idx]).sum())
+        .collect();
+    assert_eq!(
+        totals,
+        vec![Duration::from_millis(11), Duration::from_millis(11)]
+    );
+}
+
+#[test]
+fn cost_models_saturate_extreme_and_non_finite_predictions() {
+    let huge_units = OffloadCostUnits::new(f64::from(f32::MAX)).unwrap();
+    let huge_shape = OffloadShape::<TestDevice>::solo(TestWorkload::Kernel, huge_units, false);
+    assert_eq!(
+        FixedOffloadCost::<TestDevice>::default().predict(&huge_shape),
+        Duration::MAX
+    );
+    assert_eq!(
+        OnlineOffloadCost::<TestDevice>::default().predict(&huge_shape),
+        Duration::MAX
+    );
+
+    let cases = [
+        (f64::NAN, Duration::ZERO),
+        (f64::NEG_INFINITY, Duration::ZERO),
+        (-5.0, Duration::ZERO),
+        (f64::INFINITY, Duration::MAX),
+    ];
+    for (fixed_ms, expected) in cases {
+        let model = FixedOffloadCost::<TestDevice>::new(OffloadCostTerms {
+            fixed_ms,
+            per_unit_ms: 0.0,
+            per_concurrent_ms: 0.0,
+            concurrent_per_unit_ms: 0.0,
+            cold_ms: 0.0,
+            sequence_overhead_ms: 0.0,
+        });
+        assert_eq!(
+            model.predict(&OffloadShape::solo(
+                TestWorkload::Kernel,
+                OffloadCostUnits::ONE,
+                false
+            )),
+            expected
+        );
+    }
+}

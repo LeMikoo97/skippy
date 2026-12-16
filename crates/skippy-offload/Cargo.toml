@@ -1,0 +1,25 @@
+[package]
+name = "skippy-offload"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = ["crates-io"]
+description = "Std-only generic device offload work-unit planner and runtime dispatch coordinator"
+repository.workspace = true
+homepage = "https://github.com/Mesh-LLM/skippy"
+readme = "README.md"
+categories = ["concurrency", "artificial-intelligence"]
+
+[features]
+default = []
+async = ["dep:tokio"]
+
+[dependencies]
+thiserror = "2"
+tokio = { version = "1", features = ["sync", "time"], optional = true }
+
+[dev-dependencies]
+tokio = { version = "1", features = ["macros", "rt", "sync", "time"] }
+
+[lints]
+workspace = true
