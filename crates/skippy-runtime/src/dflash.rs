@@ -1072,42 +1072,71 @@ impl PreparedAneDFlashPropose {
                 return ExecutedAneDFlashPropose::Cancelled;
             }
             let propose_started = Instant::now();
-            let (scheduler, request) = {
-                let ane = lock_ane(&self.ane);
-                (Arc::clone(ane.scheduler()), ane.ane_request())
-            };
-            let grant = match skippy_ane::dflash::schedule_ane_grant(&scheduler, request, cancel) {
-                Ok(grant) => grant,
-                Err(error) => {
-                    if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
-                        return ExecutedAneDFlashPropose::Cancelled;
-                    }
+            #[cfg(feature = "ane-scheduler")]
+            let outcome = {
+                let (scheduler, request) = {
+                    let ane = lock_ane(&self.ane);
+                    (Arc::clone(ane.scheduler()), ane.ane_request())
+                };
+                let grant =
+                    match skippy_ane::dflash::schedule_ane_grant(&scheduler, request, cancel) {
+                        Ok(grant) => grant,
+                        Err(error) => {
+                            if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+                                return ExecutedAneDFlashPropose::Cancelled;
+                            }
+                            return ExecutedAneDFlashPropose::Failed {
+                                error: format!("{error:#}"),
+                                propose_us: elapsed_us(propose_started),
+                            };
+                        }
+                    };
+                if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+                    drop(grant);
+                    return ExecutedAneDFlashPropose::Cancelled;
+                }
+                let Ok(position) = i32::try_from(self.anchor_position) else {
+                    drop(grant);
                     return ExecutedAneDFlashPropose::Failed {
-                        error: format!("{error:#}"),
+                        error: "anchor position exceeds i32".to_owned(),
                         propose_us: elapsed_us(propose_started),
                     };
-                }
-            };
-            if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
-                drop(grant);
-                return ExecutedAneDFlashPropose::Cancelled;
-            }
-            let Ok(position) = i32::try_from(self.anchor_position) else {
-                drop(grant);
-                return ExecutedAneDFlashPropose::Failed {
-                    error: "anchor position exceeds i32".to_owned(),
-                    propose_us: elapsed_us(propose_started),
                 };
+                let mut ane = lock_ane(&self.ane);
+                (
+                    ane.propose_with_grant(
+                        grant,
+                        Some(self.lane_generation),
+                        self.seq_id,
+                        position,
+                        self.anchor,
+                        self.max_tokens,
+                    ),
+                    ane,
+                )
             };
-            let mut ane = lock_ane(&self.ane);
-            match ane.propose_with_grant(
-                grant,
-                Some(self.lane_generation),
-                self.seq_id,
-                position,
-                self.anchor,
-                self.max_tokens,
-            ) {
+            #[cfg(not(feature = "ane-scheduler"))]
+            let outcome = {
+                let Ok(position) = i32::try_from(self.anchor_position) else {
+                    return ExecutedAneDFlashPropose::Failed {
+                        error: "anchor position exceeds i32".to_owned(),
+                        propose_us: elapsed_us(propose_started),
+                    };
+                };
+                let mut ane = lock_ane(&self.ane);
+                (
+                    ane.propose_direct(
+                        Some(self.lane_generation),
+                        self.seq_id,
+                        position,
+                        self.anchor,
+                        self.max_tokens,
+                    ),
+                    ane,
+                )
+            };
+            let (result, mut ane) = outcome;
+            match result {
                 Ok(Some(proposal)) => ExecutedAneDFlashPropose::Tokens {
                     tokens: proposal.tokens,
                     propose_us: elapsed_us(propose_started),

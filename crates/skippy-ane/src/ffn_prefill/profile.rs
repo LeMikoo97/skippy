@@ -1,6 +1,7 @@
 //! Profile, validated weights, and GGUF loader for dense SwiGLU FFN prefill.
 
 use std::fs::File;
+#[cfg(feature = "ane-scheduler")]
 use std::io::{BufReader, Read};
 use std::path::Path;
 
@@ -218,6 +219,7 @@ impl FfnLayerWeights {
         Ok(())
     }
 
+    #[cfg(feature = "ane-scheduler")]
     pub(crate) fn read_f32_file(path: &Path, profile: &FfnPrefillProfile) -> Result<Self> {
         let mut reader =
             BufReader::new(File::open(path).with_context(|| format!("open {}", path.display()))?);
@@ -263,6 +265,7 @@ fn pseudo_unit(seed: u64, index: u64) -> f32 {
     unit * 2.0 - 1.0
 }
 
+#[cfg(feature = "ane-scheduler")]
 fn read_u64_array<const N: usize>(reader: &mut impl Read) -> Result<[u64; N]> {
     let mut out = [0u64; N];
     for slot in &mut out {
@@ -273,12 +276,14 @@ fn read_u64_array<const N: usize>(reader: &mut impl Read) -> Result<[u64; N]> {
     Ok(out)
 }
 
+#[cfg(feature = "ane-scheduler")]
 fn read_f32(reader: &mut impl Read) -> Result<f32> {
     let mut buf = [0u8; 4];
     reader.read_exact(&mut buf)?;
     Ok(f32::from_le_bytes(buf))
 }
 
+#[cfg(feature = "ane-scheduler")]
 fn read_f32_vec(reader: &mut impl Read, len: usize) -> Result<Vec<f32>> {
     let mut bytes = vec![0u8; len * 4];
     reader.read_exact(&mut bytes)?;

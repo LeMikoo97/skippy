@@ -16,10 +16,8 @@ use std::{
 
 use anyhow::{Context, Result};
 use half::f16;
-use skippy_ane_scheduler::ane_scheduler::{
-    AneAssignment, AneCostUnits, AneGrant, AneModelKey, AnePriority, AneRequest, AneScheduler,
-    AneWorkload,
-};
+
+use crate::ane_coord::{AneCoord, AneSlotLease, PackedSequenceDecision};
 
 pub(crate) use super::control_token::Selection;
 use super::{
@@ -51,8 +49,8 @@ pub(crate) struct Worker {
     shutdown: Arc<AtomicBool>,
     worker: Option<thread::JoinHandle<()>>,
     select: bool,
-    ane_scheduler: Option<Arc<AneScheduler>>,
-    model_key: AneModelKey,
+    ane: Option<AneCoord>,
+    model_key: String,
 }
 
 impl Drop for Worker {
@@ -75,7 +73,7 @@ struct Request {
     minimum_completion: usize,
     cancel: Arc<AtomicBool>,
     reply: mpsc::Sender<Reply>,
-    _ane_grant: Option<AneGrant>,
+    _ane_grant: Option<AneSlotLease>,
 }
 
 enum Reply {
@@ -147,7 +145,7 @@ impl Worker {
         encoder: PathBuf,
         decoder: PathBuf,
         contract: Contract,
-        ane_scheduler: Option<Arc<AneScheduler>>,
+        ane: Option<AneCoord>,
     ) -> Result<Option<Self>> {
         let cpu_only = options.coreml_cpu_only_control()?;
         let native_cpu_reference = cfg!(feature = "coreml-cpu-control")
@@ -168,13 +166,11 @@ impl Worker {
         } else {
             SequenceMode::Ane
         };
-        let scheduler = (mode == SequenceMode::Ane)
-            .then_some(ane_scheduler)
-            .flatten();
-        let model_key = AneModelKey::from_name(&format!(
+        let ane = (mode == SequenceMode::Ane).then_some(ane).flatten();
+        let model_key = format!(
             "{}:packed-sequence",
             encoder.parent().unwrap_or(&encoder).display()
-        ));
+        );
         Self::spawn(
             encoder,
             decoder,
@@ -182,7 +178,7 @@ impl Worker {
             mode,
             select,
             synchronous,
-            scheduler,
+            ane,
             model_key,
         )
     }
@@ -192,7 +188,7 @@ impl Worker {
         decoder: PathBuf,
         contract: Contract,
     ) -> Result<Option<Self>> {
-        let model_key = AneModelKey::from_name("packed-sequence:cpu-review");
+        let model_key = "packed-sequence:cpu-review".to_owned();
         Self::spawn(
             encoder,
             decoder,
@@ -213,8 +209,8 @@ impl Worker {
         mode: SequenceMode,
         select: bool,
         synchronous: bool,
-        ane_scheduler: Option<Arc<AneScheduler>>,
-        model_key: AneModelKey,
+        ane: Option<AneCoord>,
+        model_key: String,
     ) -> Result<Option<Self>> {
         let busy = Arc::new(AtomicBool::new(false));
         let worker_busy = Arc::clone(&busy);
@@ -294,7 +290,7 @@ impl Worker {
                 shutdown,
                 worker: Some(handle),
                 select,
-                ane_scheduler,
+                ane,
                 model_key,
             })),
             Err(error) => {
@@ -326,16 +322,10 @@ impl Worker {
         {
             return Ok(Outcome::Fallback(features));
         }
-        let ane_grant = if let Some(scheduler) = &self.ane_scheduler {
-            let request = AneRequest::new(self.model_key, AneWorkload::PackedSequence)
-                .with_priority(AnePriority::Normal)
-                .with_units(AneCostUnits::new(5.0).unwrap_or(AneCostUnits::ONE))
-                .with_exclusive_model(true)
-                .with_cpu_fallback(true)
-                .with_resident_warm(true);
-            match scheduler.try_schedule_sync(request) {
-                Ok(Some(AneAssignment::Ane(grant))) => Some(grant),
-                Ok(Some(AneAssignment::CpuFallback)) | Ok(None) | Err(_) => {
+        let ane_grant = if let Some(ane) = &self.ane {
+            match ane.try_schedule_packed_sequence(&self.model_key) {
+                PackedSequenceDecision::Admitted(grant) => grant,
+                PackedSequenceDecision::Fallback => {
                     self.busy.store(false, Ordering::Release);
                     return Ok(Outcome::Fallback(features));
                 }
@@ -981,8 +971,8 @@ mod tests {
             shutdown: Arc::new(AtomicBool::new(false)),
             worker: None,
             select: false,
-            ane_scheduler: None,
-            model_key: AneModelKey::from_name("test-packed-sequence"),
+            ane: None,
+            model_key: "test-packed-sequence".to_owned(),
         };
         let (resume, wait) = mpsc::channel();
         let (ready, prepared) = mpsc::channel();
@@ -1016,11 +1006,15 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(feature = "ane-scheduler")]
     #[test]
     fn saturated_ane_scheduler_routes_packed_sequence_worker_to_fallback() -> Result<()> {
+        use skippy_ane_scheduler::ane_plan::{
+            AneLimits, AneSlots, ContentionCap, FallbackWait, LatencyBoundedAnePolicy,
+            LatencyBoundedParams, MaxWait,
+        };
         use skippy_ane_scheduler::ane_scheduler::{
-            AneLimits, AneSchedulerConfig, AneSlots, ContentionCap, FallbackWait,
-            LatencyBoundedAnePolicy, LatencyBoundedParams, MaxWait,
+            AneAssignment, AneModelKey, AneRequest, AneScheduler, AneSchedulerConfig, AneWorkload,
         };
         use std::num::{NonZeroU32, NonZeroUsize};
 
@@ -1053,8 +1047,8 @@ mod tests {
             shutdown: Arc::new(AtomicBool::new(false)),
             worker: None,
             select: false,
-            ane_scheduler: Some(Arc::clone(&scheduler)),
-            model_key: AneModelKey::from_name("whisper:packed-sequence"),
+            ane: Some(AneCoord::from_scheduler(Arc::clone(&scheduler))),
+            model_key: "whisper:packed-sequence".to_owned(),
         };
         let cancel = AtomicBool::new(false);
         let shed = worker.run(vec![1.0], &[0], false, 1, 0, &cancel)?;
@@ -1094,8 +1088,8 @@ mod tests {
             shutdown: Arc::clone(&shutdown),
             worker: Some(handle),
             select: false,
-            ane_scheduler: None,
-            model_key: AneModelKey::from_name("whisper:drop-test"),
+            ane: None,
+            model_key: "whisper:drop-test".to_owned(),
         };
         assert!(!exited.load(Ordering::Acquire));
         drop(worker);

@@ -9,13 +9,13 @@ mod math;
 mod orientation;
 mod recognition;
 
-use std::{borrow::Cow, path::Path, sync::Arc};
+use std::{borrow::Cow, path::Path};
 
+use crate::ane_coord::AneCoord;
 use crate::execution::Graph as Session;
 use anyhow::{Context, Result, bail};
 use image::GrayImage;
 use serde::Serialize;
-use skippy_ane_scheduler::ane_scheduler::AneScheduler;
 
 use crate::execution::SessionOptions;
 
@@ -83,14 +83,14 @@ impl Engine {
         options: &SessionOptions,
         math: bool,
     ) -> Result<Self> {
-        Self::load_with_scheduler(model_dir, options, math, AneScheduler::shared_default())
+        Self::load_with_coord(model_dir, options, math, AneCoord::shared_default())
     }
 
-    pub(crate) fn load_with_scheduler(
+    pub(crate) fn load_with_coord(
         model_dir: &Path,
         options: &SessionOptions,
         math: bool,
-        ane_scheduler: Arc<AneScheduler>,
+        ane: AneCoord,
     ) -> Result<Self> {
         options.validate()?;
         let metadata: serde_json::Value = serde_json::from_slice(
@@ -108,8 +108,7 @@ impl Engine {
             })
             .transpose()?;
         let detector = options.load(&model_dir.join("det.onnx"))?;
-        let recognizers =
-            Recognizers::load_with_scheduler(model_dir, &metadata, options, ane_scheduler)?;
+        let recognizers = Recognizers::load_with_coord(model_dir, &metadata, options, ane)?;
         let order = model_dir.join("order.onnx");
         let order = order.is_file().then(|| options.load(&order)).transpose()?;
         let orientation = model_dir.join("orient.onnx");

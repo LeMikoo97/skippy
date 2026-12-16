@@ -8,14 +8,13 @@ pub(crate) mod pixels;
 pub mod whisper;
 
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
+use crate::ane_coord::AneCoord;
 use crate::execution::SessionOptions;
 use anyhow::{Context, Result, bail};
 use image::DynamicImage;
 use serde::{Deserialize, Serialize};
-use skippy_ane_scheduler::ane_scheduler::AneScheduler;
 
 pub use clip::LabelScore;
 pub use depth::{DepthMap, OutputResolution};
@@ -87,30 +86,30 @@ impl Engine {
         options: &SessionOptions,
         variant: Variant,
     ) -> Result<Self> {
-        Self::load_with_scheduler(
+        Self::load_with_coord(
             kind,
             directory,
             options,
             variant,
-            Some(AneScheduler::shared_default()),
+            Some(AneCoord::shared_default()),
         )
     }
 
-    pub(crate) fn load_with_scheduler(
+    pub(crate) fn load_with_coord(
         kind: ModelKind,
         directory: &Path,
         options: &SessionOptions,
         variant: Variant,
-        ane_scheduler: Option<Arc<AneScheduler>>,
+        ane: Option<AneCoord>,
     ) -> Result<Self> {
         options.validate()?;
         match kind {
             ModelKind::Clip => Ok(Self::Clip(Box::new(clip::Clip::load_with_execution(
                 directory, options, variant,
             )?))),
-            ModelKind::Whisper => Ok(Self::Whisper(Box::new(
-                whisper::Whisper::load_with_scheduler(directory, options, variant, ane_scheduler)?,
-            ))),
+            ModelKind::Whisper => Ok(Self::Whisper(Box::new(whisper::Whisper::load_with_coord(
+                directory, options, variant, ane,
+            )?))),
             ModelKind::Depth => Ok(Self::Depth(Box::new(depth::Depth::load_with_execution(
                 directory, options, variant,
             )?))),

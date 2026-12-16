@@ -13,6 +13,12 @@ path = "src/main.rs"
 
 [features]
 default = []
+ane-scheduler = [
+    "skippy-api/ane-scheduler",
+    "skippy-onnx/ane-scheduler",
+    "skippy-runtime/ane-scheduler",
+    "skippy-serving/ane-scheduler",
+]
 dynamic-native-runtime = ["skippy-serving/dynamic-native-runtime", "skippy-api/dynamic-native-runtime"]
 # Tracy as a telemetry sink; see skippy-serving/src/telemetry/tracy_sink.rs
 tracy = ["skippy-serving/tracy"]

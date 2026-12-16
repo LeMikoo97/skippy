@@ -16,12 +16,16 @@ use skippy_onnx::{
 
 use super::managed::{Loader, ManagedModels};
 
+#[cfg(feature = "ane-scheduler")]
 pub use skippy_onnx::{
     ane_plan::{AneHostMetrics, AneHostSample, NoAneHostMetrics},
     ane_scheduler::{AneScheduler, AneSchedulerConfig, AneSchedulerSnapshot},
+    registry::SharedAneHostMetrics,
+};
+pub use skippy_onnx::{
     execution::{DeviceSelection, SessionOptions},
     model::{ModelBundle, OnnxTask, OnnxVariant},
-    registry::{ModelConfig, SharedAneHostMetrics},
+    registry::ModelConfig,
     server::DEFAULT_MAX_BYTES,
 };
 
@@ -32,6 +36,7 @@ pub fn load(config: ModelConfig) -> Result<(ModelObject, BackendLease)> {
 }
 
 /// Load a task backend coordinated by an explicit [`AneScheduler`].
+#[cfg(feature = "ane-scheduler")]
 pub fn load_with_scheduler(
     config: ModelConfig,
     ane_scheduler: Arc<AneScheduler>,
@@ -48,6 +53,7 @@ pub fn loader(config: ModelConfig) -> Loader {
 }
 
 /// Managed loader variant sharing an explicit [`AneScheduler`].
+#[cfg(feature = "ane-scheduler")]
 pub fn loader_with_scheduler(config: ModelConfig, ane_scheduler: Arc<AneScheduler>) -> Loader {
     Box::new(move || load_with_scheduler(config, ane_scheduler))
 }

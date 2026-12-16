@@ -1,4 +1,5 @@
 //! Shared model preparation for standalone and embedded Skippy serving.
+#[cfg(feature = "ane-scheduler")]
 pub mod ane;
 pub mod family_policy;
 pub mod hardware;

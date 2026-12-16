@@ -56,17 +56,20 @@ fn trace_span_with<T>(
 }
 
 use anyhow::Result;
+#[cfg(feature = "ane-scheduler")]
 use skippy_ane_scheduler::ane_scheduler::{
     AneAssignment, AneCostUnits, AneModelKey, AnePriority, AneRequest, AneScheduler, AneWorkload,
 };
 
-/// Execution backend selected by [`AneScheduler`].
+/// Execution backend selected by `AneScheduler`.
+#[cfg(feature = "ane-scheduler")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DispatchBackend {
     Ane,
     CpuFallback,
 }
 
+#[cfg(feature = "ane-scheduler")]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn dispatch_with_scheduler<T>(
     scheduler: &AneScheduler,
@@ -96,6 +99,7 @@ pub(crate) fn dispatch_with_scheduler<T>(
     }
 }
 
+#[cfg(any(test, feature = "ane-scheduler"))]
 pub(crate) fn rope_fp16_tables(
     positions: &[i32],
     rotary_width: usize,

@@ -1,6 +1,7 @@
 //! Profile, weights, and GGUF loader for batched ANE speculative target verification.
 
 use std::fs::File;
+#[cfg(feature = "ane-scheduler")]
 use std::io::{BufReader, Read};
 use std::path::Path;
 
@@ -430,6 +431,7 @@ impl TargetModelWeights {
         Ok(())
     }
 
+    #[cfg(feature = "ane-scheduler")]
     pub(crate) fn read_f32_file(path: &Path, profile: &TargetVerifierProfile) -> Result<Self> {
         let mut reader =
             BufReader::new(File::open(path).with_context(|| format!("open {}", path.display()))?);
@@ -536,6 +538,7 @@ fn write_f32_slice(writer: &mut impl std::io::Write, values: &[f32]) -> Result<(
     Ok(())
 }
 
+#[cfg(feature = "ane-scheduler")]
 fn read_u64_array<const N: usize>(reader: &mut impl Read) -> Result<[u64; N]> {
     let mut out = [0u64; N];
     for slot in &mut out {
@@ -546,6 +549,7 @@ fn read_u64_array<const N: usize>(reader: &mut impl Read) -> Result<[u64; N]> {
     Ok(out)
 }
 
+#[cfg(feature = "ane-scheduler")]
 fn read_f32_array<const N: usize>(reader: &mut impl Read) -> Result<[f32; N]> {
     let mut out = [0.0f32; N];
     for slot in &mut out {
@@ -556,6 +560,7 @@ fn read_f32_array<const N: usize>(reader: &mut impl Read) -> Result<[f32; N]> {
     Ok(out)
 }
 
+#[cfg(feature = "ane-scheduler")]
 fn read_f32_vec(reader: &mut impl Read, len: usize) -> Result<Vec<f32>> {
     let mut bytes = vec![0u8; len * 4];
     reader.read_exact(&mut bytes)?;

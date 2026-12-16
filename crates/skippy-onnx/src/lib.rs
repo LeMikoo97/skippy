@@ -1,8 +1,10 @@
 //! ONNX graph execution and native task adapters for Skippy.
 
+#[cfg(feature = "ane-scheduler")]
 pub use skippy_ane_scheduler::{ane_plan, ane_scheduler};
 
 pub mod adapters;
+mod ane_coord;
 pub mod backend;
 pub mod execution;
 mod inference_pool;

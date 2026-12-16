@@ -3,7 +3,9 @@
 use std::collections::VecDeque;
 use std::fs::File;
 use std::path::Path;
+#[cfg(feature = "ane-scheduler")]
 use std::sync::Arc;
+#[cfg(feature = "ane-scheduler")]
 use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant};
 
@@ -11,6 +13,7 @@ use anyhow::{Context, Result, anyhow, bail};
 use half::f16;
 use memmap2::Mmap;
 use serde::Deserialize;
+#[cfg(feature = "ane-scheduler")]
 use skippy_ane_scheduler::ane_scheduler::{
     AneAssignment, AneCostUnits, AneGrant, AneModelKey, AnePriority, AneRequest, AneScheduler,
     AneWorkload,
@@ -191,9 +194,13 @@ impl ScratchBuffers {
 pub struct AneDraft {
     coreml: CoreMlDraft,
     embeddings: EmbeddingTable,
+    #[cfg(feature = "ane-scheduler")]
     scheduler: Arc<AneScheduler>,
+    #[cfg(feature = "ane-scheduler")]
     model_key: AneModelKey,
+    #[cfg(feature = "ane-scheduler")]
     cost_units: AneCostUnits,
+    #[cfg(feature = "ane-scheduler")]
     resident_warm: bool,
     scratch: ScratchBuffers,
     #[cfg(feature = "conversion")]
@@ -218,8 +225,7 @@ pub struct PairedGguf<'a> {
 }
 
 impl AneDraft {
-    /// Converts one paired GGUF into a private package and loads it on ANE
-    /// using the process-wide default [`AneScheduler`].
+    /// Converts one paired GGUF into a private package and loads it on ANE.
     #[cfg(feature = "conversion")]
     pub fn from_pair(
         lanes: usize,
@@ -227,24 +233,36 @@ impl AneDraft {
         mask_token: i32,
         pair: PairedGguf<'_>,
     ) -> Result<Self> {
-        Self::from_pair_with_scheduler(
+        Self::from_pair_inner(
             lanes,
             n_vocab,
             mask_token,
             pair,
+            #[cfg(feature = "ane-scheduler")]
             AneScheduler::shared_default(),
         )
     }
 
     /// Converts one paired GGUF into a private package and schedules its ANE
     /// predictions through `scheduler`.
-    #[cfg(feature = "conversion")]
+    #[cfg(all(feature = "conversion", feature = "ane-scheduler"))]
     pub fn from_pair_with_scheduler(
         lanes: usize,
         n_vocab: usize,
         mask_token: i32,
         pair: PairedGguf<'_>,
         scheduler: Arc<AneScheduler>,
+    ) -> Result<Self> {
+        Self::from_pair_inner(lanes, n_vocab, mask_token, pair, scheduler)
+    }
+
+    #[cfg(feature = "conversion")]
+    fn from_pair_inner(
+        lanes: usize,
+        n_vocab: usize,
+        mask_token: i32,
+        pair: PairedGguf<'_>,
+        #[cfg(feature = "ane-scheduler")] scheduler: Arc<AneScheduler>,
     ) -> Result<Self> {
         let package_dir = tempfile::tempdir().context("create ANE draft package directory")?;
         let model = package_dir.path().join("draft.mlpackage");
@@ -258,7 +276,7 @@ impl AneDraft {
             rows: pair.rows,
         })?;
         let compiled = model.with_extension("mlmodelc");
-        let mut draft = Self::open_with_scheduler(
+        let mut draft = Self::open_with_options(
             &compiled,
             &embeddings,
             lanes,
@@ -266,6 +284,7 @@ impl AneDraft {
             mask_token,
             pair.draft,
             pair.target,
+            #[cfg(feature = "ane-scheduler")]
             scheduler,
         )?;
         draft._package_dir = Some(package_dir);
@@ -279,16 +298,18 @@ impl AneDraft {
         draft_path: &Path,
         target_path: &Path,
     ) -> Result<Option<Self>> {
-        Self::from_env_with_scheduler(
+        Self::from_env_inner(
             lanes,
             n_vocab,
             mask_token,
             draft_path,
             target_path,
+            #[cfg(feature = "ane-scheduler")]
             AneScheduler::shared_default(),
         )
     }
 
+    #[cfg(feature = "ane-scheduler")]
     pub fn from_env_with_scheduler(
         lanes: usize,
         n_vocab: usize,
@@ -297,14 +318,7 @@ impl AneDraft {
         target_path: &Path,
         scheduler: Arc<AneScheduler>,
     ) -> Result<Option<Self>> {
-        let Some(model) = std::env::var_os("SKIPPY_DFLASH_ANE_MODEL") else {
-            return Ok(None);
-        };
-        let embeddings = std::env::var_os("SKIPPY_DFLASH_ANE_EMBEDDINGS")
-            .context("SKIPPY_DFLASH_ANE_EMBEDDINGS must name the paired target embeddings")?;
-        Self::open_with_scheduler(
-            Path::new(&model),
-            Path::new(&embeddings),
+        Self::from_env_inner(
             lanes,
             n_vocab,
             mask_token,
@@ -312,14 +326,43 @@ impl AneDraft {
             target_path,
             scheduler,
         )
+    }
+
+    fn from_env_inner(
+        lanes: usize,
+        n_vocab: usize,
+        mask_token: i32,
+        draft_path: &Path,
+        target_path: &Path,
+        #[cfg(feature = "ane-scheduler")] scheduler: Arc<AneScheduler>,
+    ) -> Result<Option<Self>> {
+        let Some(model) = std::env::var_os("SKIPPY_DFLASH_ANE_MODEL") else {
+            return Ok(None);
+        };
+        let embeddings = std::env::var_os("SKIPPY_DFLASH_ANE_EMBEDDINGS")
+            .context("SKIPPY_DFLASH_ANE_EMBEDDINGS must name the paired target embeddings")?;
+        Self::open_with_options(
+            Path::new(&model),
+            Path::new(&embeddings),
+            lanes,
+            n_vocab,
+            mask_token,
+            draft_path,
+            target_path,
+            #[cfg(feature = "ane-scheduler")]
+            scheduler,
+        )
         .map(Some)
     }
 
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "paired GGUF verification requires model, embeddings, and source paths"
+    #[cfg_attr(
+        feature = "ane-scheduler",
+        expect(
+            clippy::too_many_arguments,
+            reason = "paired GGUF verification requires model, embeddings, and source paths"
+        )
     )]
-    fn open_with_scheduler(
+    fn open_with_options(
         model: &Path,
         embeddings_path: &Path,
         lanes: usize,
@@ -327,7 +370,7 @@ impl AneDraft {
         mask_token: i32,
         draft_path: &Path,
         target_path: &Path,
-        scheduler: Arc<AneScheduler>,
+        #[cfg(feature = "ane-scheduler")] scheduler: Arc<AneScheduler>,
     ) -> Result<Self> {
         let metadata_path = Path::new(&model).with_extension("json");
         let metadata: PackageMetadata = serde_json::from_slice(
@@ -373,6 +416,7 @@ impl AneDraft {
         let embeddings = EmbeddingTable::open(embeddings_path, profile.vocabulary, profile.width)?;
         let scratch = ScratchBuffers::new(context, rows, ingest_rows, &profile)?;
         let coreml = CoreMlDraft::open(model, lanes, context, rows, ingest_rows, &profile)?;
+        #[cfg(feature = "ane-scheduler")]
         let model_key = AneModelKey::from_name(&format!(
             "dflash-l{}-w{}-c{}-r{}",
             profile.layers(),
@@ -383,10 +427,14 @@ impl AneDraft {
         Ok(Self {
             coreml,
             embeddings,
+            #[cfg(feature = "ane-scheduler")]
             scheduler,
+            #[cfg(feature = "ane-scheduler")]
             model_key,
+            #[cfg(feature = "ane-scheduler")]
             cost_units: AneCostUnits::new((rows as f64 / 4.0).clamp(0.5, 16.0))
                 .unwrap_or(AneCostUnits::ONE),
+            #[cfg(feature = "ane-scheduler")]
             resident_warm: false,
             scratch,
             #[cfg(feature = "conversion")]
@@ -408,10 +456,12 @@ impl AneDraft {
         self.rows - 1
     }
 
+    #[cfg(feature = "ane-scheduler")]
     pub fn scheduler(&self) -> &Arc<AneScheduler> {
         &self.scheduler
     }
 
+    #[cfg(feature = "ane-scheduler")]
     pub fn ane_request(&self) -> AneRequest {
         AneRequest::new(self.model_key, AneWorkload::CoreMlGraph)
             .with_priority(AnePriority::Interactive)
@@ -460,16 +510,47 @@ impl AneDraft {
     ) -> Result<Vec<i32>> {
         self.validate_propose_args(anchor_position, max_tokens)?;
         let _ = self.lane_index(seq_id)?;
-        let grant = schedule_ane_grant(&self.scheduler, self.ane_request(), None)?;
-        self.propose_with_grant(grant, None, seq_id, anchor_position, anchor, max_tokens)?
-            .map(|proposal| proposal.tokens)
-            .context("ANE DFlash lane state changed during proposal")
+        #[cfg(feature = "ane-scheduler")]
+        {
+            let grant = schedule_ane_grant(&self.scheduler, self.ane_request(), None)?;
+            self.propose_with_grant(grant, None, seq_id, anchor_position, anchor, max_tokens)?
+                .map(|proposal| proposal.tokens)
+                .context("ANE DFlash lane state changed during proposal")
+        }
+        #[cfg(not(feature = "ane-scheduler"))]
+        {
+            self.propose_direct(None, seq_id, anchor_position, anchor, max_tokens)?
+                .map(|proposal| proposal.tokens)
+                .context("ANE DFlash lane state changed during proposal")
+        }
     }
 
-    /// Execute a proposal using a pre-acquired [`AneGrant`] so callers can
+    /// Execute a proposal directly on Core ML without acquiring an
+    /// `AneScheduler` slot. Returns `Ok(None)` without mutating Core ML state
+    /// when `expected_generation` no longer matches the lane.
+    pub fn propose_direct(
+        &mut self,
+        expected_generation: Option<u64>,
+        seq_id: i32,
+        anchor_position: i32,
+        anchor: i32,
+        max_tokens: usize,
+    ) -> Result<Option<AneProposal>> {
+        self.propose_inner(
+            expected_generation,
+            seq_id,
+            anchor_position,
+            anchor,
+            max_tokens,
+            || {},
+        )
+    }
+
+    /// Execute a proposal using a pre-acquired `AneGrant` so callers can
     /// acquire scheduler capacity without holding outer runtime or draft locks.
     /// Returns `Ok(None)` without mutating Core ML state when `expected_generation`
     /// no longer matches the lane.
+    #[cfg(feature = "ane-scheduler")]
     pub fn propose_with_grant(
         &mut self,
         grant: AneGrant,
@@ -478,6 +559,25 @@ impl AneDraft {
         anchor_position: i32,
         anchor: i32,
         max_tokens: usize,
+    ) -> Result<Option<AneProposal>> {
+        self.propose_inner(
+            expected_generation,
+            seq_id,
+            anchor_position,
+            anchor,
+            max_tokens,
+            move || drop(grant),
+        )
+    }
+
+    fn propose_inner(
+        &mut self,
+        expected_generation: Option<u64>,
+        seq_id: i32,
+        anchor_position: i32,
+        anchor: i32,
+        max_tokens: usize,
+        after_predict: impl FnOnce(),
     ) -> Result<Option<AneProposal>> {
         self.validate_propose_args(anchor_position, max_tokens)?;
         let lane = self.lane_index(seq_id)?;
@@ -512,9 +612,9 @@ impl AneDraft {
             .into_iter()
             .collect();
         let outcome = self.run_predict(lane, anchor_position, anchor, &rows);
-        // Drop the ANE grant immediately after the final Core ML dispatch so
-        // observed duration covers the serialized work and releases promptly.
-        drop(grant);
+        // Drop the caller-supplied grant immediately after the final Core ML
+        // dispatch so observed duration covers only the serialized work.
+        after_predict();
         let mut tokens = outcome?;
         tokens.truncate(max_tokens);
         if tokens
@@ -652,7 +752,10 @@ impl AneDraft {
                 &self.scratch.mask,
             )
         })?;
-        self.resident_warm = true;
+        #[cfg(feature = "ane-scheduler")]
+        {
+            self.resident_warm = true;
+        }
         self.lanes[lane].slots.copy_from_slice(&self.scratch.slots);
         Ok(tokens)
     }
@@ -756,6 +859,7 @@ fn buffer_pending_rows(
     Ok(())
 }
 
+#[cfg(feature = "ane-scheduler")]
 pub fn schedule_ane_grant(
     scheduler: &AneScheduler,
     request: AneRequest,
@@ -822,7 +926,7 @@ mod tests {
         std::fs::write(model.with_extension("json"), serde_json::to_vec(&metadata)?)?;
         std::fs::write(&target, b"other")?;
 
-        let Err(error) = AneDraft::open_with_scheduler(
+        let Err(error) = AneDraft::open_with_options(
             &model,
             &embeddings,
             1,
@@ -830,6 +934,7 @@ mod tests {
             1,
             &draft,
             &target,
+            #[cfg(feature = "ane-scheduler")]
             AneScheduler::shared_default(),
         ) else {
             bail!("a package bound to another target should be rejected");
@@ -845,12 +950,16 @@ mod tests {
 #[cfg(test)]
 mod runtime_tests {
     use super::*;
+    use std::io::{Read, Seek, SeekFrom};
+
+    #[cfg(feature = "ane-scheduler")]
     use skippy_ane_scheduler::ane_plan::{
         AneLimits, AnePolicy, AneSlots, ContentionCap, FallbackWait, LatencyBoundedAnePolicy,
         LatencyBoundedParams, MaxWait,
     };
+    #[cfg(feature = "ane-scheduler")]
     use skippy_ane_scheduler::ane_scheduler::AneSchedulerConfig;
-    use std::io::{Read, Seek, SeekFrom};
+    #[cfg(feature = "ane-scheduler")]
     use std::num::{NonZeroU32, NonZeroUsize};
 
     #[test]
@@ -896,6 +1005,7 @@ mod runtime_tests {
         Ok(())
     }
 
+    #[cfg(feature = "ane-scheduler")]
     #[test]
     fn scheduler_grant_helper_accounts_slot_and_rejects_cpu_fallback_and_cancellation() -> Result<()>
     {
@@ -1031,7 +1141,7 @@ mod runtime_tests {
         std::fs::write(model.with_extension("json"), serde_json::to_vec(&metadata)?)?;
         std::fs::write(&target, b"changed-gguf-payload")?;
 
-        let Err(error) = AneDraft::open_with_scheduler(
+        let Err(error) = AneDraft::open_with_options(
             &model,
             &embeddings,
             1,
@@ -1039,6 +1149,7 @@ mod runtime_tests {
             1,
             &draft,
             &target,
+            #[cfg(feature = "ane-scheduler")]
             AneScheduler::shared_default(),
         ) else {
             bail!("a v3 package bound to another target fingerprint should be rejected");

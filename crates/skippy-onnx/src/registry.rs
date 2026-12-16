@@ -8,19 +8,23 @@ use std::{
 
 use anyhow::{Context, Result, ensure};
 use serde_json::Value;
+#[cfg(feature = "ane-scheduler")]
 use skippy_ane_scheduler::ane_scheduler::{
-    AneAssignment, AneHostMetrics, AneHostSample, AneScheduler, AneSchedulerConfig,
+    AneHostMetrics, AneHostSample, AneScheduler, AneSchedulerConfig,
 };
 
 use crate::{
+    ane_coord::AneCoord,
     execution::{Device, SessionOptions},
-    model::{Model as Engine, ModelBundle, OnnxTask, ane_request_for_task},
+    model::{Model as Engine, ModelBundle, OnnxTask},
     residency::{EngineLease, Residency},
 };
 
 /// Adapter allowing a shared [`AneHostMetrics`] source to satisfy [`AneSchedulerConfig::host_metrics`].
+#[cfg(feature = "ane-scheduler")]
 pub struct SharedAneHostMetrics<T: AneHostMetrics + Sync + ?Sized>(pub Arc<T>);
 
+#[cfg(feature = "ane-scheduler")]
 impl<T: AneHostMetrics + Sync + ?Sized> AneHostMetrics for SharedAneHostMetrics<T> {
     fn sample(&self) -> AneHostSample {
         self.0.sample()
@@ -47,40 +51,44 @@ impl ModelConfig {
 pub struct Model {
     pub(crate) config: ModelConfig,
     residency: Residency<Engine>,
-    ane_scheduler: Arc<AneScheduler>,
+    ane: AneCoord,
     failure: Arc<Mutex<Option<(Instant, String)>>>,
 }
 
 pub struct Registry {
     pub(crate) models: BTreeMap<String, Arc<Model>>,
-    ane_scheduler: Arc<AneScheduler>,
+    #[cfg_attr(not(feature = "ane-scheduler"), allow(dead_code))]
+    ane: AneCoord,
 }
 
 impl Registry {
     pub fn new(configs: Vec<ModelConfig>) -> Result<Self> {
-        Self::with_ane_scheduler(configs, AneScheduler::shared_default())
+        Self::with_coord(configs, AneCoord::shared_default())
     }
 
+    #[cfg(feature = "ane-scheduler")]
     pub fn with_ane_scheduler(
         configs: Vec<ModelConfig>,
         ane_scheduler: Arc<AneScheduler>,
     ) -> Result<Self> {
+        Self::with_coord(configs, AneCoord::from_scheduler(ane_scheduler))
+    }
+
+    fn with_coord(configs: Vec<ModelConfig>, ane: AneCoord) -> Result<Self> {
         let mut models = BTreeMap::new();
         for config in configs {
             config.validate()?;
             let id = config.model.clone();
-            let model = Model::new(config, None, Arc::clone(&ane_scheduler));
+            let model = Model::new(config, None, ane.clone());
             ensure!(
                 models.insert(id.clone(), model).is_none(),
                 "duplicate model ID: {id}"
             );
         }
-        Ok(Self {
-            models,
-            ane_scheduler,
-        })
+        Ok(Self { models, ane })
     }
 
+    #[cfg(feature = "ane-scheduler")]
     pub fn with_host_metrics(
         configs: Vec<ModelConfig>,
         host_metrics: Box<dyn AneHostMetrics>,
@@ -94,8 +102,9 @@ impl Registry {
         )
     }
 
+    #[cfg(feature = "ane-scheduler")]
     pub fn ane_scheduler(&self) -> &Arc<AneScheduler> {
-        &self.ane_scheduler
+        self.ane.scheduler()
     }
 
     pub fn select(&self, id: &str, task: OnnxTask) -> Result<Arc<Model>> {
@@ -136,40 +145,40 @@ impl Registry {
 }
 
 impl Model {
-    fn new(
-        config: ModelConfig,
-        engine: Option<Engine>,
-        ane_scheduler: Arc<AneScheduler>,
-    ) -> Arc<Self> {
+    fn new(config: ModelConfig, engine: Option<Engine>, ane: AneCoord) -> Arc<Self> {
         Arc::new(Self {
             residency: Residency::new(config.idle_timeout, 32, engine),
             config,
-            ane_scheduler,
+            ane,
             failure: Arc::new(Mutex::new(None)),
         })
     }
 
     /// Load before publishing a managed model. Call on the manager's blocking worker.
     pub fn load_eager(config: ModelConfig) -> Result<Arc<Self>> {
-        Self::load_eager_with_scheduler(config, AneScheduler::shared_default())
+        Self::load_eager_with_coord(config, AneCoord::shared_default())
     }
 
     /// Load before publishing a managed model using an explicit [`AneScheduler`].
+    #[cfg(feature = "ane-scheduler")]
     pub fn load_eager_with_scheduler(
         config: ModelConfig,
         ane_scheduler: Arc<AneScheduler>,
     ) -> Result<Arc<Self>> {
-        config.validate()?;
-        let engine = config.bundle.load_with_scheduler(
-            &config.options,
-            config.math,
-            Arc::clone(&ane_scheduler),
-        )?;
-        Ok(Self::new(config, Some(engine), ane_scheduler))
+        Self::load_eager_with_coord(config, AneCoord::from_scheduler(ane_scheduler))
     }
 
+    fn load_eager_with_coord(config: ModelConfig, ane: AneCoord) -> Result<Arc<Self>> {
+        config.validate()?;
+        let engine = config
+            .bundle
+            .load_with_coord(&config.options, config.math, ane.clone())?;
+        Ok(Self::new(config, Some(engine), ane))
+    }
+
+    #[cfg(feature = "ane-scheduler")]
     pub fn ane_scheduler(&self) -> &Arc<AneScheduler> {
-        &self.ane_scheduler
+        self.ane.scheduler()
     }
     pub fn id(&self) -> &str {
         &self.config.model
@@ -215,10 +224,10 @@ impl Model {
         let bundle = self.config.bundle.clone();
         let options = self.config.options.clone();
         let math = self.config.math;
-        let ane_scheduler = Arc::clone(&self.ane_scheduler);
+        let ane = self.ane.clone();
         let failure = self.failure.clone();
         let lease = tokio::task::spawn_blocking(move || {
-            let loaded = bundle.load_with_scheduler(&options, math, ane_scheduler);
+            let loaded = bundle.load_with_coord(&options, math, ane);
             if let Ok(mut failure) = failure.lock() {
                 *failure = loaded
                     .as_ref()
@@ -235,30 +244,49 @@ impl Model {
 
     pub(crate) async fn acquire(&self) -> Result<EngineLease<Engine>> {
         let (mut lease, resident_warm) = self.acquire_loaded().await?;
-        if self.config.options.device == Device::Ane {
-            let request =
-                ane_request_for_task(&self.config.model, self.config.bundle.task(), resident_warm);
-            if let AneAssignment::Ane(grant) =
-                self.ane_scheduler.schedule_async(request, None).await?
-            {
-                lease.attach_ane_grant(grant);
-            }
+        if self.config.options.device == Device::Ane
+            && let Some(grant) = self
+                .ane
+                .schedule_model(&self.config.model, self.config.bundle.task(), resident_warm)
+                .await?
+        {
+            lease.attach_ane_grant(grant);
         }
         Ok(lease)
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "ane-scheduler"))]
 mod tests {
     use super::*;
     use skippy_ane_scheduler::ane_plan::{
-        AneCostModel, AneCostTerms, AneLimits, AneShape, AneShare, AneSlots, AneWorkload,
-        ContentionCap, FallbackWait, FixedAneCost, LatencyBoundedAnePolicy, LatencyBoundedParams,
-        MaxWait,
+        AneCostModel, AneCostTerms, AneCostUnits, AneLimits, AneShape, AneShare, AneSlots,
+        AneWorkload, ContentionCap, FallbackWait, FixedAneCost, LatencyBoundedAnePolicy,
+        LatencyBoundedParams, MaxWait,
     };
-    use skippy_ane_scheduler::ane_scheduler::{AneModelKey, AnePriority, AneRequest};
+    use skippy_ane_scheduler::ane_scheduler::{
+        AneAssignment, AneModelKey, AnePriority, AneRequest,
+    };
     use std::num::{NonZeroU32, NonZeroUsize};
     use std::sync::atomic::{AtomicBool, Ordering};
+
+    fn ane_request_for_task(model_id: &str, task: OnnxTask, resident_warm: bool) -> AneRequest {
+        let (workload, priority, units) = match task {
+            OnnxTask::TextEmbedding | OnnxTask::ImageClassification => {
+                (AneWorkload::CoreMlGraph, AnePriority::Interactive, 1.0)
+            }
+            OnnxTask::ImageTextSimilarity => (AneWorkload::CoreMlGraph, AnePriority::Normal, 6.0),
+            OnnxTask::DocumentOcr => (AneWorkload::CoreMlGraph, AnePriority::Normal, 8.0),
+            OnnxTask::DepthEstimation => (AneWorkload::CoreMlGraph, AnePriority::Background, 16.0),
+            OnnxTask::Transcription => (AneWorkload::PackedSequence, AnePriority::Normal, 5.0),
+        };
+        AneRequest::new(AneModelKey::from_name(model_id), workload)
+            .with_priority(priority)
+            .with_units(AneCostUnits::new(units).unwrap_or(AneCostUnits::ONE))
+            .with_exclusive_model(true)
+            .with_cpu_fallback(false)
+            .with_resident_warm(resident_warm)
+    }
 
     struct ToggleHostMetrics(Arc<AtomicBool>);
 
@@ -363,7 +391,7 @@ mod tests {
         else {
             panic!("expected ANE grant");
         };
-        first_lease.attach_ane_grant(grant);
+        first_lease.attach_ane_grant(crate::ane_coord::AneSlotLease(grant));
         assert_eq!(scheduler.snapshot().active, 1);
 
         let sched_wait = Arc::clone(&scheduler);

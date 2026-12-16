@@ -1,18 +1,15 @@
 //! A complete ONNX model bundle selected by Skippy's artifact resolver.
 
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 
 use anyhow::{Context, Result, ensure};
-use skippy_ane_scheduler::ane_scheduler::{
-    AneCostUnits, AneModelKey, AnePriority, AneRequest, AneScheduler, AneWorkload,
-};
 use skippy_model_artifact::onnx::OnnxBundle;
 
 pub use skippy_model_artifact::onnx::{OnnxTask, OnnxVariant};
 
 use crate::{
     adapters::{self, ModelKind, Variant, classification::Classifier, embedding::TextEncoder},
+    ane_coord::AneCoord,
     execution::SessionOptions,
     ocr,
 };
@@ -71,23 +68,23 @@ impl ModelBundle {
     }
 
     pub fn load(&self, options: &SessionOptions, math: bool) -> Result<Model> {
-        self.load_inner(options, math, AneScheduler::shared_default(), false)
+        self.load_inner(options, math, AneCoord::shared_default(), false)
     }
 
-    pub(crate) fn load_with_scheduler(
+    pub(crate) fn load_with_coord(
         &self,
         options: &SessionOptions,
         math: bool,
-        ane_scheduler: Arc<AneScheduler>,
+        ane: AneCoord,
     ) -> Result<Model> {
-        self.load_inner(options, math, ane_scheduler, true)
+        self.load_inner(options, math, ane, true)
     }
 
     fn load_inner(
         &self,
         options: &SessionOptions,
         math: bool,
-        ane_scheduler: Arc<AneScheduler>,
+        ane: AneCoord,
         model_managed_ane: bool,
     ) -> Result<Model> {
         options.validate()?;
@@ -99,11 +96,11 @@ impl ModelBundle {
         }
         let kind = match self.bundle.task {
             OnnxTask::DocumentOcr => {
-                return Ok(Model::Ocr(Box::new(ocr::Engine::load_with_scheduler(
+                return Ok(Model::Ocr(Box::new(ocr::Engine::load_with_coord(
                     &self.directory,
                     options,
                     math,
-                    ane_scheduler,
+                    ane,
                 )?)));
             }
             OnnxTask::TextEmbedding => {
@@ -128,39 +125,12 @@ impl ModelBundle {
         };
         // Registry-managed models already acquire the ANE slot on `Model::acquire`;
         // direct bundle loads delegate packed-sequence scheduling to the adapter.
-        let adapter_scheduler = (!model_managed_ane).then_some(ane_scheduler);
-        let task = adapters::Engine::load_with_scheduler(
-            kind,
-            &self.directory,
-            options,
-            variant,
-            adapter_scheduler,
-        )
-        .with_context(|| format!("load ONNX bundle from {}", self.directory.display()))?;
+        let adapter_ane = (!model_managed_ane).then_some(ane);
+        let task =
+            adapters::Engine::load_with_coord(kind, &self.directory, options, variant, adapter_ane)
+                .with_context(|| format!("load ONNX bundle from {}", self.directory.display()))?;
         Ok(Model::Adapter(task))
     }
-}
-
-pub(crate) fn ane_request_for_task(
-    model_id: &str,
-    task: OnnxTask,
-    resident_warm: bool,
-) -> AneRequest {
-    let (workload, priority, units) = match task {
-        OnnxTask::TextEmbedding | OnnxTask::ImageClassification => {
-            (AneWorkload::CoreMlGraph, AnePriority::Interactive, 1.0)
-        }
-        OnnxTask::ImageTextSimilarity => (AneWorkload::CoreMlGraph, AnePriority::Normal, 6.0),
-        OnnxTask::DocumentOcr => (AneWorkload::CoreMlGraph, AnePriority::Normal, 8.0),
-        OnnxTask::DepthEstimation => (AneWorkload::CoreMlGraph, AnePriority::Background, 16.0),
-        OnnxTask::Transcription => (AneWorkload::PackedSequence, AnePriority::Normal, 5.0),
-    };
-    AneRequest::new(AneModelKey::from_name(model_id), workload)
-        .with_priority(priority)
-        .with_units(AneCostUnits::new(units).unwrap_or(AneCostUnits::ONE))
-        .with_exclusive_model(true)
-        .with_cpu_fallback(false)
-        .with_resident_warm(resident_warm)
 }
 
 pub enum Model {

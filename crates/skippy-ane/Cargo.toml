@@ -9,8 +9,9 @@ publish = ["crates-io"]
 readme = "README.md"
 
 [features]
-default = ["conversion"]
+default = ["conversion", "ane-scheduler"]
 conversion = ["dep:clap", "dep:mil_spec", "dep:runtimed_gguf", "dep:tempfile"]
+ane-scheduler = ["dep:skippy-ane-scheduler"]
 
 [[bin]]
 name = "skippy-ane-convert"
@@ -20,12 +21,12 @@ required-features = ["conversion"]
 [[example]]
 name = "ane_ffn_prefill_bench"
 path = "examples/ane_ffn_prefill_bench.rs"
-required-features = ["conversion"]
+required-features = ["conversion", "ane-scheduler"]
 
 [[example]]
 name = "ane_target_verifier_bench"
 path = "examples/ane_target_verifier_bench.rs"
-required-features = ["conversion"]
+required-features = ["conversion", "ane-scheduler"]
 
 [dependencies]
 anyhow.workspace = true
@@ -38,7 +39,7 @@ runtimed_gguf = { package = "syntrop-runtimed-gguf", version = "0.5.2", optional
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
-skippy-ane-scheduler = { path = "../skippy-ane-scheduler", version = "0.80.0" }
+skippy-ane-scheduler = { path = "../skippy-ane-scheduler", version = "0.80.0", optional = true }
 tempfile = { version = "3", optional = true }
 
 [target.'cfg(target_os = "macos")'.dependencies]

@@ -4,6 +4,7 @@
 //! the same [`IterationPlan`], while `skippy-serving` translates work items into
 //! native ABI requests.
 
+#[cfg(feature = "ane-scheduler")]
 pub use skippy_ane_scheduler::{ane_plan, ane_scheduler};
 pub use skippy_offload as offload;
 mod cache_policy;

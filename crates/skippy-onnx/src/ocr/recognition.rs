@@ -3,7 +3,6 @@
 use std::{
     collections::BTreeMap,
     path::{Path, PathBuf},
-    sync::Arc,
 };
 
 use crate::adapters::pixels::{inverted_padded_gray, resize_gray_triangle};
@@ -11,10 +10,10 @@ use crate::execution::Graph as Session;
 use anyhow::{Context, Result, bail};
 use image::GrayImage;
 use ort::{inputs, value::Tensor};
-use skippy_ane_scheduler::ane_scheduler::{AneModelKey, AneScheduler, AneWorkload};
 use unicode_normalization::UnicodeNormalization;
 
 use super::Line;
+use crate::ane_coord::AneCoord;
 use crate::execution::SessionOptions;
 use crate::inference_pool::InferencePool;
 
@@ -70,8 +69,8 @@ pub struct Recognizers {
 
 struct ParallelRecognition {
     pool: InferencePool,
-    ane_scheduler: Arc<AneScheduler>,
-    model_key: AneModelKey,
+    ane: AneCoord,
+    model_key: String,
     workers: Vec<RecognitionWorker>,
     directory: PathBuf,
     metadata: serde_json::Value,
@@ -95,20 +94,20 @@ impl Recognizers {
         metadata: &serde_json::Value,
         options: &SessionOptions,
     ) -> Result<Self> {
-        Self::load_with_scheduler(model_dir, metadata, options, AneScheduler::shared_default())
+        Self::load_with_coord(model_dir, metadata, options, AneCoord::shared_default())
     }
 
-    pub fn load_with_scheduler(
+    pub(crate) fn load_with_coord(
         model_dir: &Path,
         metadata: &serde_json::Value,
         options: &SessionOptions,
-        ane_scheduler: Arc<AneScheduler>,
+        ane: AneCoord,
     ) -> Result<Self> {
-        let model_key = AneModelKey::from_name(&format!("{}:ocr-lines", model_dir.display()));
+        let model_key = format!("{}:ocr-lines", model_dir.display());
         let parallel = InferencePool::for_independent_calls(options).map(|(pool, options)| {
             ParallelRecognition {
                 pool,
-                ane_scheduler,
+                ane,
                 model_key,
                 workers: Vec::new(),
                 directory: model_dir.to_owned(),
@@ -135,9 +134,8 @@ impl Recognizers {
             .iter()
             .map(|&[left, top, right, bottom]| (right - left).max(1.0) / (bottom - top).max(1.0))
             .collect::<Vec<_>>();
-        let (extra_grants, batches) = parallel.ane_scheduler.plan_batches(
-            parallel.model_key,
-            AneWorkload::OcrLineBatch,
+        let (extra_grants, batches) = parallel.ane.plan_ocr_batches(
+            &parallel.model_key,
             &costs,
             max_workers,
             !parallel.workers.is_empty(),

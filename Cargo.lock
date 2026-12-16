@@ -6375,7 +6375,6 @@ dependencies = [
  "serde_json",
  "sha2 0.11.3",
  "skippy-ane",
- "skippy-ane-scheduler",
  "skippy-cache",
  "skippy-ffi",
  "skippy-model",

@@ -9,8 +9,9 @@ use std::{
 };
 
 use anyhow::{Result, anyhow};
-use skippy_ane_scheduler::ane_scheduler::AneGrant;
 use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard, OwnedSemaphorePermit, Semaphore};
+
+use crate::ane_coord::AneSlotLease;
 
 pub struct Residency<E> {
     engine: Arc<AsyncMutex<Option<E>>>,
@@ -32,7 +33,7 @@ struct RequestLease {
 pub struct EngineLease<E> {
     // Drop the ANE grant first so wall time is recorded and queued waiters wake
     // before the per-model mutex unlocks.
-    ane_grant: Option<AneGrant>,
+    ane_grant: Option<AneSlotLease>,
     engine: OwnedMutexGuard<Option<E>>,
     _request: RequestLease,
 }
@@ -102,7 +103,7 @@ impl<E> EngineLease<E> {
         &mut self.engine
     }
 
-    pub(crate) fn attach_ane_grant(&mut self, grant: AneGrant) {
+    pub(crate) fn attach_ane_grant(&mut self, grant: AneSlotLease) {
         self.ane_grant = Some(grant);
     }
 }
