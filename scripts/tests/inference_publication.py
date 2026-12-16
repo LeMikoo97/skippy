@@ -123,8 +123,9 @@ class PublicationTests(unittest.TestCase):
             card = (dataset.directory / "README.md").read_text(encoding="utf-8")
             self.assertIn("| -9.00% | ±", card)
             self.assertIn("from 4 changes | Within noise |", card)
-            self.assertEqual(read_run(dataset.directory / "runs/36/1.parquet")["configurations"][12]["metrics"][0]["verdict"],
-                             "noise")
+            stored = read_run(dataset.directory / "runs/36/1.parquet")
+            passed = next(config for config in stored["configurations"] if config["outcome"] == "passed")
+            self.assertEqual(passed["metrics"][0]["verdict"], "noise")
 
     def test_a_retried_nightly_publishes_each_attempt_without_confirming_itself(self):
         publish = run_path(str(PR_PATH))["publish"]
