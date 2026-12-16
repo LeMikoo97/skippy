@@ -6257,6 +6257,59 @@ The job (name `skippy-inkling2-m6bns-c3-m6b-1438f6545bed`, both M6 nodes from `t
 - The kept pick at the decode key: on this local machine it is `q=1 ne=4 src=default` (MEASURED in the gate log; the first amendment's "src=baseline q=1 ne=1 expected" was an inference and is wrong here). On the lab node it is whatever its own kept-d0 log prints. An arm whose split equals the kept pick of ITS job (the pair q and ne) is an A A control: the reader reports it (`kept_decode_pick`, `aa_control_arms`); its decision follows the rule as written, and if the A A control alone passes the bar the reading is not a gain: the close-out records it as evidence of noise at that size and keeps nothing from it.
 - The reader: `tools/m6bns_fadsplit.py` (built by `recovery-src/drafts/r47/make-reader.py` from the round-43 reader by asserted replacements; self-test 26 checks, 0 failed; the gate log read in `--gate` mode, shape only: every proof line as this amendment says). Everything else stands as first registered and as first amended.
 
+## Round 48 - the M6 no-speculation climb (M6B-NS), round c16: the unfused-dispatch structure profile of the standing state at depth 0 - which single-op kernel dispatches remain per decode step, by op and shape, so that a fusion candidate is chosen from a table and not from a guess (a PROFILE round: no patch, no verdict; registered before any spec and before any submit, written 2026-12-16T13:07:07Z)
+
+**Why this round.** The M6 b standing number is 33.510 tok/s at depth 0 (MEASURED, round 37), +7.728 pct over the baseline 31.106. Rounds 43 to 47
+are CLOSED, falsified on the M6. Open by bound (state item 10): the small kinds, then the FLASH_ATTN_EXT f32 inner path (up to 3.9 pct). The round-39
+class table (MEASURED: `record/results/m6bns-c2-m6b-a09550286976.json`) gives the 'other' class 4.601 ms of GPU execute per compute over 916 command
+buffers of the profiling path, a bandwidth floor of 1.625 ms (260.55 MB at 160.31 GB/s) and so a headroom of 2.976 ms - about 10.0 pct of the token
+time T 29.779 ms (DERIVED; removing all of it bounds about +11.1 pct, DERIVED). The step's structure is known from the C6PROOF lines (MEASURED:
+`job-logs/job_zfy3pf72mpxth77.log`): 11473 graph nodes, 3579 kernel dispatches per decode step in the kept state, 2760 nodes elided by fusion, 336
+c6 groups eliding 608 nodes, 45 command buffers in the normal path. The COMPOSITION of the 3579 dispatches is unknown: no unfused-dispatch dump
+exists for the M6 (count 0 in the logs of rounds 37, 39 and 40). A fusion gain is (n - 1) times the per-dispatch latency per chain of n ops, so a
+candidate needs many repeated chains; the c7 arm of round 43 removed 362 dispatches and lost 4.834 pct (FEWER DISPATCHES IS NOT A GAIN). No fusion
+round is registered before the remaining dispatches are counted.
+
+**Hypothesis (the one statement this round tests; INFERRED, not a measurement).** The single-op dispatches of the standing decode step are
+concentrated: the (op, shape) kinds repeated at least 16 times per step carry at least half of the singles, and their measured time (the join with
+the round-40 per-op table) is at least 1.0 pct of T. Falsified if the repeated kinds carry less than half of the singles, or if their measured time
+is below 1.0 pct of T: the class 'fusion of the remaining single-op dispatches' then closes by measurement and the FLASH_ATTN_EXT f32 inner path
+follows by the registered order. The dump counts ops by op and shape, not adjacency: which repeated kinds are adjacent in the graph is INFERRED from
+the source and the patch queue, never from this table, and is said so in the next round's Part A.
+
+**Method (no patch; the standing bundle plus one record line of the harness; its own instrumentation).** Bundle `58f0be0e2673` = the standing bundle
+`b4545b536a96` with ONLY `run_ab_sync.sh` changed: the record list of the instrumented extra-arm logs gains `OPUNFUSED` (a count line and a tail of
+80 lines per log, between RECORDS_BEGIN and RECORDS_END markers, as for the other kinds). The eighteen patches are byte for byte those of the
+standing bundle (asserted by the local gate). The dump itself is the standing `dspark-unfused.patch`: `skippy_metal_unfused_count` counts every
+node encoded as a SINGLE op (neither a fused group nor a no-op) by op and its four extents, cumulative per server process; the flush prints one
+`OPUNFUSEDCTX ctx=... compute=... nodes=...` line and one `OPUNFUSED | OP=total [a xb xc xd]=count ...` line per graph compute when
+`SKIPPY_OPUNFUSED=1` AND `SKIPPY_PIPELAT=1`; the reader diffs consecutive dumps. The arm `unf` = the kept env plus `SKIPPY_PIPELAT=1
+SKIPPY_OPUNFUSED=1`, at depth 0 through `INKLING2_SWEEP_EXTRA`; the fixed protocol is otherwise untouched (ctx 4096, three repetitions, six plain
+runs; old against kept as the standing reference). The instrumented arm's own tok/s is NOT a measurement of the standing state. Target: both M6
+nodes (an any-of list from `tools/m6_target.py`, `node_hw` `M6-24GB`); a job that lands on the M6 a is read for its table only.
+
+**Bounds (registered).** The class ceiling is the 'other' headroom, 2.976 ms per token (about 10.0 pct of T, DERIVED). A fusion candidate on a set
+of kinds is bounded by the measured time of those kinds (the round-40 join); a round follows only if that bound is at or above the bar (+1.0 pct of
+T). The tail keeps the last 40 computes of each instrumented run: the table is that of the decode steps at the end of each run.
+
+**Validity (registered; the reader applies it as written).** V1: the arm's env line carries both switches, at least 2 env lines, at least 2
+segments with dumps, at most max(2, 2 pct) malformed dump lines. V2: one modal per-step table with at least 3 stable steps in at least 2 segments.
+V3: 1000 <= singles per step <= every KNOBPROOF step_dispatches of the log. INVALID -> the ONE `jy rerun`; invalid twice -> NOT MEASURED. A PROFILE
+round: no arm is kept or reverted; the M6 b standing number stays 33.510 whatever the reading.
+
+**Tools (the gate and the reader written and passed before this registration; the spec before the submit).** The local gate `tools/gate_c16.py`:
+GATE VERDICT PASS at 13:04:29Z Dec 16, 13 checks, 0 failed (`r34-local/gate-m6c16/correctness.log`): member order and count against the base,
+only `run_ab_sync.sh` differs, the eighteen patches equal the manifest queue, `bash -n`, the new record block run end to end on synthetic logs
+with the bundle's own collectors (the last min(80, count) lines, in order, between the markers; the plain run not dumped), the base harness
+copying no OPUNFUSED line, the reader reading the composed job log VALID (a synthetic step of 1044 singles; 68 stable steps in 2 segments). The
+reader `tools/m6bns_unfused.py` (kind `m6bns-unfused`; selftest OK): result file
+`record/results/m6bns-c16-m6b-58f0be0e2673.json`. The spec `recovery-src/specs/m6bns-c16-m6b.json` is derived by `tools/submit_m6bns_c16.py`
+from the round-47 c15 spec with these differences, each asserted: the job `name`; `flags.candidate` and `INKLING2_CANDIDATE`; the twelve
+`BUNDLE` chunks and `flags.bundle_digest`; `INKLING2_NEW_ENV` (the kept arm only); `INKLING2_SWEEP_EXTRA` (the `unf` arm) in the command and in
+the env; the port; `INKLING2_PATCHES` unchanged (18). ONE submit at priority 50; the job id, the reading tool and the rules go into the state file
+at once; the reading is RECORDED ONLY (a trail row, Part B). After it: a fusion round if the hypothesis holds, else the next class by the
+registered order - never a stop on an own reading.
+
 ## Round 36 - the M1 Ultra no-speculation climb (M1U-NS): decode tokens per second without speculation on `macstudio-2l0352`, +50 % over the baseline; round zero builds the measurement - operator word 2026-12-11 "The hilclimb should include m1 ultra. Same % goal." (registered before any harness change and before the spec, written 2026-12-11T18:56:16Z)
 
 **Why this climb.** Operator word of 2026-12-11: "The hilclimb should include m1 ultra. Same % goal.", with the hillclimb skill's arguments "m1 ultra

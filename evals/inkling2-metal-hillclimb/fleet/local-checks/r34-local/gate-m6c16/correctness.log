@@ -1,0 +1,16 @@
+ok - 1a member order and count equal the base (38): 38
+ok - 1b only run_ab_sync.sh differs from the base: ['run_ab_sync.sh']
+ok - 1c the eighteen dspark patches equal the manifest queue
+ok - 1d the manifest names the base and the bundle id
+ok - 2 the new harness passes bash -n
+ok - 3a the new record block runs clean
+ok - 3b server-sweep-x-unf-d0: count line, then exactly min(80, count) OPUNFUSED lines (the LAST ones, in order) between the markers: 80 lines
+ok - 3b server-sweep-x-unf-d0-r2: count line, then exactly min(80, count) OPUNFUSED lines (the LAST ones, in order) between the markers: 60 lines
+ok - 3c the plain run is not dumped and the other kinds are dumped as before
+ok - 4 the BASE harness copies no OPUNFUSED line: 0
+ok - 5 the reader reads the composed job log VALID: {"v1": {"bad_dump_lines": 0, "dump_lines": 70, "env_lines": 2, "ok": true, "segments_with_dumps": 2}, "v2": {"decode_nodes": 11473, "distinct_tables": 1, "modal_count": 68, "modal_segments": [0, 1], "ok": true, "steps": 68, "steps_at_decode_nodes": 68}, "v3": {"kept_step_nodes_dispatches_elided": [[11473, 3579, 2760]], "ok": true, "single_ops_per_step": 1044}}
+ok - 5b the per-step table is the synthetic step (ADD 96, MUL_MAT 48, MUL 900 = 1044 singles, at or above the registered V3 floor of 1000): [[["ADD", [4096, 1, 1, 1]], 96], [["MUL", [4096, 1, 48, 1]], 900], [["MUL_MAT", [2304, 1, 1, 1]], 48]]
+ok - 5c two segments, 68 stable steps at 11473 nodes (39 pairs in the 40-compute tail, 29 in the 30-compute one): {"decode_nodes": 11473, "distinct_tables": 1, "modal_count": 68, "modal_segments": [0, 1], "ok": true, "steps": 68, "steps_at_decode_nodes": 68}
+r48-c16-local-gate: verdict rc=0
+GATE VERDICT PASS 2026-12-16T13:04:29Z (13 checks, 0 failed): bundle 58f0be0e2673 against b4545b536a96, the harness record block end to end with tools/m6bns_unfused.py; no binary built, no speed measured
+GATE_RUN_EXIT 0 2026-12-16T13:04:29Z

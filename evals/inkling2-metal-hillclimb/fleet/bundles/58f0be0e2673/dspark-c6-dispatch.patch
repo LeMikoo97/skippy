@@ -1,0 +1,997 @@
+diff --git a/ggml/src/ggml-metal/ggml-metal-context.m b/ggml/src/ggml-metal/ggml-metal-context.m
+index 686c46458..9ba82b7b1 100644
+--- a/ggml/src/ggml-metal/ggml-metal-context.m
++++ b/ggml/src/ggml-metal/ggml-metal-context.m
+@@ -739,6 +739,7 @@ enum ggml_status ggml_metal_graph_compute(ggml_metal_t ctx, struct ggml_cgraph *
+         }
+ 
+         ctx->timing_compute_index++;
++        skippy_metal_dispatch_proof(ctx->timing_compute_index, gf->n_nodes);  // skippy c6: reads the counters of the computes before this one
+         ggml_metal_timing_graph_ops(gf);
+ 
+         const bool use_capture = ctx->capture_compute == 0;
+@@ -830,6 +831,7 @@ enum ggml_status ggml_metal_graph_compute(ggml_metal_t ctx, struct ggml_cgraph *
+ 
+                 ggml_metal_timing_encode_end(record);
+                 [cmd_buf commit];
++                skippy_metal_dispatch_chunk();
+ 
+                 // checked and released by ggml_metal_synchronize
+                 [ctx->cmd_bufs_ext addObject:cmd_buf];
+diff --git a/ggml/src/ggml-metal/ggml-metal-device.cpp b/ggml/src/ggml-metal/ggml-metal-device.cpp
+index 5ed9331d1..ab1387f2f 100644
+--- a/ggml/src/ggml-metal/ggml-metal-device.cpp
++++ b/ggml/src/ggml-metal/ggml-metal-device.cpp
+@@ -2467,6 +2467,32 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_l2_norm(ggml_met
+     return res;
+ }
+ 
++// Skippy round 34 c6: the l2_norm kernel with the fused multiplies of the inkling2 clip chain
++ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_l2_norm_scale(ggml_metal_library_t lib, const ggml_tensor * op) {
++    assert(op->op == GGML_OP_L2_NORM);
++
++    char base[256];
++    char name[256];
++
++    const bool is_c4 = op->src[0]->ne[0] % 4 == 0;
++
++    const char * t0_str = ggml_type_name(op->src[0]->type);
++    const char * t_str  = ggml_type_name(op->type);
++
++    snprintf(base, 256, "kernel_l2_norm_scale_%s_%s%s", t0_str, t_str, is_c4 ? "_4" : "");
++    snprintf(name, 256, "%s", base);
++
++    ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
++    if (!res.pipeline) {
++        res = ggml_metal_library_compile_pipeline(lib, base, name, nullptr);
++    }
++
++    res.c4   = is_c4;
++    res.smem = 32*sizeof(float);
++
++    return res;
++}
++
+ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_group_norm(ggml_metal_library_t lib, const ggml_tensor * op) {
+     assert(op->op == GGML_OP_GROUP_NORM);
+ 
+diff --git a/ggml/src/ggml-metal/ggml-metal-device.h b/ggml/src/ggml-metal/ggml-metal-device.h
+index 112d02f35..2764ee2a9 100644
+--- a/ggml/src/ggml-metal/ggml-metal-device.h
++++ b/ggml/src/ggml-metal/ggml-metal-device.h
+@@ -162,6 +162,7 @@ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_moe_reduc
+ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_bin               (ggml_metal_library_t lib, const struct ggml_tensor * op, int32_t n_fuse);
+ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_bin_one           (ggml_metal_library_t lib, enum ggml_op op);
+ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_l2_norm           (ggml_metal_library_t lib, const struct ggml_tensor * op);
++struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_l2_norm_scale   (ggml_metal_library_t lib, const struct ggml_tensor * op); // Skippy c6
+ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_group_norm        (ggml_metal_library_t lib, const struct ggml_tensor * op);
+ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_norm              (ggml_metal_library_t lib, const struct ggml_tensor * op, int32_t n_fuse);
+ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_norm_scale        (ggml_metal_library_t lib, const struct ggml_tensor * op);
+diff --git a/ggml/src/ggml-metal/ggml-metal-fusion.cpp b/ggml/src/ggml-metal/ggml-metal-fusion.cpp
+index 6edf1559c..cbbcd0fff 100644
+--- a/ggml/src/ggml-metal/ggml-metal-fusion.cpp
++++ b/ggml/src/ggml-metal/ggml-metal-fusion.cpp
+@@ -8,11 +8,27 @@
+ 
+ #include <algorithm>
+ #include <cstddef>
++#include <cstdlib>
+ #include <cstring>
+ #include <set>
+ #include <string>
+ #include <vector>
+ 
++// ---- Skippy round 34 c6: the dispatch switch ---------------------------------------------
++
++// read once per process: the three c6 patterns, their fused encoders and the dispatch proof line
++// run only when the variable is set to a non-zero value, so a process without it dispatches exactly
++// as the build without the c6 patch
++bool ggml_metal_c6_dispatch_enabled(void) {
++    static const int on = []() {
++        const char * env = getenv("GGML_METAL_C6_DISPATCH");
++        return env ? atoi(env) : 0;
++    }();
++    return on != 0;
++}
++
++// ------------------------------------------------------------------------------------------
++
+ // derive the non-empty op sequence from the raw `ops_all` sequence
+ static std::vector<ggml_op> ggml_metal_fusion_filter_ops(const std::vector<ggml_op> & ops_all) {
+     std::vector<ggml_op> ops;
+@@ -2355,11 +2371,240 @@ static bool ggml_metal_fusion_check_conv_store(
+     return true;
+ }
+ 
++// Skippy round 34 c6 (dormant unless GGML_METAL_C6_DISPATCH is set): the same conv chain with the plain
++// state store of the single-token path. with cparams.n_rs_seq == 0 the builder stores the last n_cols
++// inputs with ggml_cpy(last, cell): the cell is one contiguous row of n_cols*channels elements per
++// sequence and the copy is linear in the source order, so channel ic's n_cols values end up consecutive
++// at ic*n_cols - the layout the history view reads back (history[offset + ic][i0]). the fused kernel
++// writes the same elements from the two concat halves: one window starting at column wcol0. the cell is
++// the very region the history half reads (the history shifts by one token): a thread reads its own
++// channel's row and overwrites that same row, which is race-free when the two regions coincide exactly
++// (same address, same channel stride); that is required whenever the history half is read directly
++
++// set by the FULL-mode check right before the fused op encodes (same encoder thread): whether the
++// concat has readers outside the group, so it stays materialised and the kernel reads its output
++thread_local bool ggml_metal_fusion_conv_store_plain_concat = false;
++
++static bool ggml_metal_fusion_check_conv_store_plain(
++        const ggml_metal_fusion       * fusion,
++        const ggml_tensor * const     * nodes,
++        const ggml_cgraph             * gf,
++        const int                     * node_idxs,
++              int                       idx,
++              ggml_metal_fusion_mode    mode) {
++    GGML_UNUSED(fusion);
++    GGML_UNUSED(node_idxs);
++    GGML_UNUSED(idx);
++
++    if (!ggml_metal_c6_dispatch_enabled()) {
++        return false;
++    }
++
++    const ggml_tensor * concat = nodes[0];
++    const ggml_tensor * store  = nodes[1];
++    const ggml_tensor * conv   = nodes[2];
++
++    if (concat->op != GGML_OP_CONCAT || store->op != GGML_OP_CPY || conv->op != GGML_OP_SSM_CONV) {
++        return false;
++    }
++    if ((concat->flags & GGML_TENSOR_FLAG_OUTPUT) || (store->flags & GGML_TENSOR_FLAG_OUTPUT) ||
++            (conv->flags & GGML_TENSOR_FLAG_OUTPUT)) {
++        return false;
++    }
++
++    const ggml_tensor * past   = concat->src[0];
++    const ggml_tensor * x      = concat->src[1];
++    const ggml_tensor * last   = store->src[0];
++    const ggml_tensor * weight = conv->src[1];
++
++    if (!past || !x || !last || !weight || !conv->src[0]) {
++        return false;
++    }
++
++    // the concat stacks two f32 halves along dim 0 (the checks of the set_rows variant)
++    if (concat->type != GGML_TYPE_F32 || past->type != GGML_TYPE_F32 || x->type != GGML_TYPE_F32 ||
++            past->nb[0] % sizeof(float) != 0 || x->nb[0] % sizeof(float) != 0) {
++        return false;
++    }
++    if (past->ne[1] != concat->ne[1] || x->ne[1] != concat->ne[1] ||
++            past->ne[2] != concat->ne[2] || x->ne[2] != concat->ne[2] ||
++            past->ne[3] != concat->ne[3] || x->ne[3] != concat->ne[3]) {
++        return false;
++    }
++    const int64_t L = concat->ne[0];
++    const int64_t C = concat->ne[1];
++    if (past->ne[0] + x->ne[0] != L || L < 4 || L > 32 || C < 1) {
++        return false;
++    }
++    // a single sequence: the kernel indexes no sequence dimension
++    if (concat->ne[2] != 1 || concat->ne[3] != 1) {
++        return false;
++    }
++
++    // the conv reads the concat directly, with four f32 taps per channel
++    if (conv->src[0] != concat || conv->type != GGML_TYPE_F32) {
++        return false;
++    }
++    if (weight->type != GGML_TYPE_F32 || weight->ne[0] != 4 || weight->ne[1] != C ||
++            weight->ne[2] != 1 || weight->ne[3] != 1 || weight->nb[0] != sizeof(float)) {
++        return false;
++    }
++    const int64_t T = L - 4 + 1;
++    if (conv->ne[0] != C || conv->ne[1] != T || conv->ne[2] != 1 || conv->ne[3] != 1 ||
++            conv->nb[0] != sizeof(float)) {
++        return false;
++    }
++
++    // the store copies the last ncols columns of the concat (the whole history length) through one
++    // view that keeps the concat's channel and sequence strides, into a one-sequence cell
++    const int64_t ncols = last->ne[0];
++    if (last->op != GGML_OP_VIEW || ggml_metal_fusion_through_views(last) != concat ||
++            last->type != GGML_TYPE_F32 || ncols != past->ne[0] ||
++            last->ne[1] != C || last->ne[2] != 1 || last->ne[3] != 1 ||
++            last->nb[0] != sizeof(float) || last->nb[1] != concat->nb[1] || last->nb[2] != concat->nb[2]) {
++        return false;
++    }
++    const ggml_tensor * cell = store->src[1];
++    if (!cell || cell->op != GGML_OP_VIEW || cell->type != GGML_TYPE_F32 ||
++            cell->ne[0] != ncols*C || cell->ne[1] != 1 || cell->ne[2] != 1 || cell->ne[3] != 1 ||
++            cell->nb[0] != sizeof(float) || store->type != GGML_TYPE_F32 ||
++            store->nb[0] != sizeof(float) || store->nb[1] != cell->nb[1] ||
++            store->ne[0] != cell->ne[0] || store->ne[1] != cell->ne[1] ||
++            store->ne[2] != cell->ne[2] || store->ne[3] != cell->ne[3]) {
++        return false;
++    }
++
++    // the group's own readers of the concat are the store's view and the conv. anything else - the
++    // dynamic-tap lag windows of the full-attention convs - needs the concat rows, so the concat
++    // dispatch stays and the fused kernel reads its output instead of the two halves
++    // (this check runs for every candidate in every compute, so it must not walk the graph)
++    ggml_metal_fusion_conv_store_plain_concat = ggml_metal_fusion_use_count(gf, concat) != 2;
++
++    if (mode == GGML_METAL_FUSION_FULL) {
++        if (!concat->data || !conv->data || !store->data || !past->data || !x->data || !weight->data ||
++                !last->data || !cell->data) {
++            return false;
++        }
++        if (store->data != cell->data) {
++            return false;
++        }
++        // the stored window starts inside the concat, on an element boundary, and ends inside it
++        const ptrdiff_t boff = (const char *) last->data - (const char *) concat->data;
++        if (boff < 0 || boff % (ptrdiff_t) sizeof(float) != 0) {
++            return false;
++        }
++        const int64_t wcol0 = boff / (ptrdiff_t) sizeof(float);
++        if (wcol0 + ncols > L) {
++            return false;
++        }
++        // one dispatch reads the inputs and writes the conv output and the state: nothing read may
++        // live in either output
++        const ggml_tensor * reads[3] = { ggml_metal_fusion_conv_store_plain_concat ? concat : past, x, weight };
++        for (const ggml_tensor * t : reads) {
++            if (ggml_metal_fusion_overlap(conv, t)) {
++                return false;
++            }
++        }
++        if (ggml_metal_fusion_overlap(store, x) || ggml_metal_fusion_overlap(store, weight) ||
++                ggml_metal_fusion_overlap(conv, store)) {
++            return false;
++        }
++        // reading the history half straight from the state is safe only channel by channel: the
++        // cell must be the very region the history half reads (same address, same channel stride),
++        // so a thread overwrites the row it has just read; the concat output is a separate buffer
++        if (!ggml_metal_fusion_conv_store_plain_concat) {
++            const bool in_place = past->data == store->data && past->nb[0] == sizeof(float) &&
++                past->nb[1] == (uint64_t) ncols*sizeof(float);
++            if (!in_place) {
++                return false;
++            }
++        }
++    }
++
++    return true;
++}
++
++// Skippy round 34 c6 (dormant unless GGML_METAL_C6_DISPATCH is set): the inkling2 clip chain.
++// clip() is scale(l2_norm(cur, t), t), with a per-channel weight multiply in front of it for q and r.
++// the fused kernel is the l2_norm kernel with the same reduction, followed by the same multiplies in
++// the same order, so the chain is bit-identical to the unfused ops. the weight must be one f32 per
++// column (broadcast over the rows) and the scale must carry no bias
++static bool ggml_metal_fusion_check_l2_scale(
++        const ggml_metal_fusion       * fusion,
++        const ggml_tensor * const     * nodes,
++        const ggml_cgraph             * gf,
++        const int                     * node_idxs,
++              int                       idx,
++              ggml_metal_fusion_mode    mode) {
++    GGML_UNUSED(gf);
++    GGML_UNUSED(node_idxs);
++    GGML_UNUSED(idx);
++    GGML_UNUSED(mode);
++
++    const int n_ops = (int) fusion->ops.size();
++    if ((n_ops != 2 && n_ops != 3) || !ggml_metal_c6_dispatch_enabled()) {
++        return false;
++    }
++
++    const bool has_mul = n_ops == 3;
++
++    const ggml_tensor * mul   = has_mul ? nodes[0] : nullptr;
++    const ggml_tensor * norm  = nodes[n_ops - 2];
++    const ggml_tensor * scale = nodes[n_ops - 1];
++    const ggml_tensor * w     = has_mul ? mul->src[1] : nullptr;
++
++    if (norm->op != GGML_OP_L2_NORM || scale->op != GGML_OP_SCALE || (has_mul && mul->op != GGML_OP_MUL)) {
++        return false;
++    }
++    if (scale->src[0] != norm || scale->src[1] || norm->src[1]) {
++        return false;
++    }
++
++    const ggml_tensor * src = norm->src[0];
++    if (!src || src->type != GGML_TYPE_F32 || norm->type != GGML_TYPE_F32 || scale->type != GGML_TYPE_F32 ||
++            src->nb[0] != sizeof(float) || !ggml_is_contiguous_rows(src)) {
++        return false;
++    }
++
++    if (has_mul) {
++        // cur * weight, and the norm reads the product (the mul result is used by nothing else): one f32 weight
++        // per column, either per head ([width, n_head]) or shared by the heads ([width, 1])
++        const ggml_tensor * cur = mul->src[0];
++        const ggml_tensor * w   = mul->src[1];
++        if (norm->src[0] != mul || mul->src[2] || !cur || !w ||
++                cur->type != GGML_TYPE_F32 || w->type != GGML_TYPE_F32 || mul->type != GGML_TYPE_F32 ||
++                w->ne[0] != cur->ne[0] || (w->ne[1] != 1 && w->ne[1] != cur->ne[1]) || w->ne[2] != 1 || w->ne[3] != 1 ||
++                w->nb[0] != sizeof(float) || w->nb[1] != (uint64_t) w->ne[0]*sizeof(float) ||
++                cur->nb[0] != sizeof(float) || !ggml_is_contiguous_rows(cur) ||
++                !ggml_are_same_shape(mul, cur) || !ggml_are_same_shape(mul, norm)) {
++            return false;
++        }
++    }
++
++    // scale(x, s) with no bias
++    if (ggml_get_op_params_f32(scale, 1) != 0.0f) {
++        return false;
++    }
++
++    // the four-wide kernel reads the weight as float4
++    if (has_mul && src->ne[0] % 4 == 0 && ((uintptr_t) w->data % (4*sizeof(float))) != 0) {
++        return false;
++    }
++
++    return true;
++}
++
+ // the model builds the chain as concat, the three views of the store (window, slot order, cells),
+ // the store and the conv; the views are packed along
+ static const std::vector<ggml_op> ops_conv_store = {
+     GGML_OP_CONCAT, GGML_OP_VIEW, GGML_OP_VIEW, GGML_OP_VIEW, GGML_OP_SET_ROWS, GGML_OP_SSM_CONV
+ };
++// Skippy round 34 c6: the builder's two views (the stored columns, the state cell), the plain copy and the conv
++static const std::vector<ggml_op> ops_conv_store_plain = {
++    GGML_OP_CONCAT, GGML_OP_VIEW, GGML_OP_VIEW, GGML_OP_CPY, GGML_OP_SSM_CONV
++};
++static const std::vector<ggml_op> ops_l2_scale     = { GGML_OP_L2_NORM, GGML_OP_SCALE };
++static const std::vector<ggml_op> ops_mul_l2_scale = { GGML_OP_MUL, GGML_OP_L2_NORM, GGML_OP_SCALE };
+ static const std::vector<ggml_op> ops_rel_bias_mask = { GGML_OP_SUB, GGML_OP_CONT, GGML_OP_GET_ROWS, GGML_OP_CONT, GGML_OP_ADD, GGML_OP_CPY };// the tail of the same chain for the layer executions whose sub output aliases the bias matmul
+ // output (then the six-op pattern is rejected by its overlap check): the dense permute, the
+ // mask add and the f16 cast, the gathered rows being read through the permute strides
+@@ -2555,6 +2800,12 @@ static const std::vector<ggml_metal_fusion> ggml_metal_fusions = {
+ 
+     { GGML_METAL_FUSION_MUL_SQR_SUM, ops_mul_sqr_sum, {0}, true, ggml_metal_fusion_check_sqr_sum },
+     { GGML_METAL_FUSION_SQR_SUM,     ops_sqr_sum,     {},  true, ggml_metal_fusion_check_sqr_sum },
++
++    // Skippy round 34 c6: appended, so the indices of the entries above (the fusion stats) do not
++    // move; dormant unless GGML_METAL_C6_DISPATCH is set (the checks answer false first)
++    { GGML_METAL_FUSION_CONV_STORE_PLAIN, ops_conv_store_plain, {}, true, ggml_metal_fusion_check_conv_store_plain },
++    { GGML_METAL_FUSION_L2_SCALE,         ops_l2_scale,         {}, false, ggml_metal_fusion_check_l2_scale },
++    { GGML_METAL_FUSION_MUL_L2_SCALE,     ops_mul_l2_scale,     {}, false, ggml_metal_fusion_check_l2_scale },
+ };
+ 
+ // ---- alloc deps -----------------------------------------------------------
+diff --git a/ggml/src/ggml-metal/ggml-metal-fusion.h b/ggml/src/ggml-metal/ggml-metal-fusion.h
+index 511d4ee23..337ac5f11 100644
+--- a/ggml/src/ggml-metal/ggml-metal-fusion.h
++++ b/ggml/src/ggml-metal/ggml-metal-fusion.h
+@@ -59,12 +59,21 @@ typedef enum ggml_metal_fusion_id {
+     GGML_METAL_FUSION_REL_BIAS_TAIL, // CONT + ADD + CPY(f16) (the tail of the same chain when the sub output aliases the bias matmul output)
+     GGML_METAL_FUSION_MIX_TAIL,       // CONCAT + RMS_NORM + CONT (inkling2 mix tail: per-token expert halves concatenated, rms-normalised per half; the fused kernel writes the norm and its (1, 0, 2, 3) transpose)
+     GGML_METAL_FUSION_CONV_STORE,     // CONCAT + SET_ROWS + SSM_CONV (inkling2 short conv: history ++ tokens, the rollback windows stored into the recurrent state, the depthwise conv; one kernel reads both halves)
++    // Skippy round 34 c6: dormant unless the process sets GGML_METAL_C6_DISPATCH (the switch is
++    // read once, by ggml_metal_c6_dispatch_enabled); without it the encoder dispatches as before
++    GGML_METAL_FUSION_CONV_STORE_PLAIN, // CONCAT + VIEW + VIEW + CPY + SSM_CONV (the same conv with the plain state store of the single-token path)
++    GGML_METAL_FUSION_L2_SCALE,         // L2_NORM + SCALE (the inkling2 clip of k)
++    GGML_METAL_FUSION_MUL_L2_SCALE,     // MUL + L2_NORM + SCALE (the inkling2 clip of q and r, with the per-channel weight)
+ } ggml_metal_fusion_id;
+ 
+ struct ggml_metal_fusion; // defined in ggml-metal-fusion.cpp
+ 
+ typedef struct ggml_metal_fusion ggml_metal_fusion;
+ 
++// Skippy round 34 c6: true when the process set GGML_METAL_C6_DISPATCH to a non-zero value. the three
++// patterns above, their kernels and the dispatch proof line stay dormant otherwise
++bool ggml_metal_c6_dispatch_enabled(void);
++
+ // access the fusion identifier without exposing the full pattern definition
+ ggml_metal_fusion_id ggml_metal_fusion_get_id(const struct ggml_metal_fusion * fusion);
+ 
+diff --git a/ggml/src/ggml-metal/ggml-metal-impl.h b/ggml/src/ggml-metal/ggml-metal-impl.h
+index e6e773cef..fa4e2b11c 100644
+--- a/ggml/src/ggml-metal/ggml-metal-impl.h
++++ b/ggml/src/ggml-metal/ggml-metal-impl.h
+@@ -692,6 +692,29 @@ typedef struct {
+     float    eps;
+ } ggml_metal_kargs_l2_norm;
+ 
++// Skippy round 34 c6: the l2_norm row reduction followed by the multiplies of the inkling2 clip chain
++typedef struct {
++    int32_t  ne00;
++    int32_t  ne01;
++    int32_t  ne02;
++    int32_t  ne03;
++    uint64_t nb00;
++    uint64_t nb01;
++    uint64_t nb02;
++    uint64_t nb03;
++    int32_t  ne0;
++    int32_t  ne1;
++    int32_t  ne2;
++    int32_t  ne3;
++    uint64_t nb0;
++    uint64_t nb1;
++    uint64_t nb2;
++    uint64_t nb3;
++    float    eps;
++    float    scale;    // the factor of the trailing scale node (its bias is zero)
++    int32_t  has_mul;  // 1: x = src0 * src3, the weight rows are the src0 rows (ne01), one f32 per column
++} ggml_metal_kargs_l2_norm_scale;
++
+ typedef struct {
+     int64_t  ne00;
+     int64_t  ne01;
+@@ -898,7 +921,7 @@ typedef struct {
+     int32_t  nw;        // stored windows (= index count)
+     int32_t  idx64;     // 1: 64-bit indices
+     int32_t  wcol0;     // first column of window 0, in elements from the concat start
+-    int32_t  _pad;
++    int32_t  plain;     // Skippy c6: 1 = the plain state store: window j goes to state row j, no index is read
+     uint64_t nbp0;      // history: stride along the concat dimension (bytes)
+     uint64_t nbx0;      // tokens: stride along the concat dimension (bytes)
+     uint64_t nbp1;      // history: channel stride (bytes)
+diff --git a/ggml/src/ggml-metal/ggml-metal-ops.cpp b/ggml/src/ggml-metal/ggml-metal-ops.cpp
+index b5eef75fd..8c885a24a 100644
+--- a/ggml/src/ggml-metal/ggml-metal-ops.cpp
++++ b/ggml/src/ggml-metal/ggml-metal-ops.cpp
+@@ -346,6 +346,10 @@ static int ggml_metal_op_encode_impl(ggml_metal_op_t ctx, int idx) {
+                         // state window store, the depthwise conv)
+                         ctx->count_fusions(fusion);
+                         n_fuse = ggml_metal_op_conv_store_fused(ctx, idx, n_fuse);
++                    } else if (fusion && ggml_metal_fusion_get_id(fusion) == GGML_METAL_FUSION_CONV_STORE_PLAIN) {
++                        // Skippy c6: the same conv with the plain state store of the single-token path
++                        ctx->count_fusions(fusion);
++                        n_fuse = ggml_metal_op_conv_store_plain_fused(ctx, idx);
+                     } else {
+                         n_fuse = 1;
+                     }
+@@ -478,7 +482,19 @@ static int ggml_metal_op_encode_impl(ggml_metal_op_t ctx, int idx) {
+             } break;
+         case GGML_OP_L2_NORM:
+             {
+-                n_fuse = ggml_metal_op_l2_norm(ctx, idx);
++                n_fuse = 1;
++                if (ctx->use_fusion()) {
++                    int n = 1;
++                    const ggml_metal_fusion * fusion = ctx->can_fuse(idx, GGML_METAL_FUSION_FULL, &n);
++                    if (fusion && ggml_metal_fusion_get_id(fusion) == GGML_METAL_FUSION_L2_SCALE) {
++                        // Skippy c6: the inkling2 clip of k, l2_norm and its scale in one dispatch
++                        ctx->count_fusions(fusion);
++                        n_fuse = ggml_metal_op_l2_scale_fused(ctx, idx, n);
++                    }
++                }
++                if (n_fuse == 1) {
++                    n_fuse = ggml_metal_op_l2_norm(ctx, idx);
++                }
+             } break;
+         case GGML_OP_GROUP_NORM:
+             {
+@@ -679,6 +695,80 @@ static void skippy_metal_unfused_count(const ggml_tensor * node) {
+ }
+ // ---------------------------------------------------------------------------------------
+ 
++// ---- skippy c6 instrumentation: per-compute dispatch counters and the once-per-process proof ----
++//// counted only while GGML_METAL_C6_DISPATCH is set. dispatches = kernel dispatches encoded (a fused
++// group is one); elided = the nodes the fused groups absorbed; c6_* the same for the three c6 patterns
++// only; chunks = command buffers committed by the chunked encoder (the normal path)
++struct skippy_metal_dispatch_counts {
++    std::atomic<uint64_t> dispatches;
++    std::atomic<uint64_t> elided;
++    std::atomic<uint64_t> c6_groups;
++    std::atomic<uint64_t> c6_elided;
++    std::atomic<uint64_t> chunks;
++};
++static skippy_metal_dispatch_counts g_skippy_dispatch = {};
++
++static void skippy_metal_c6_count_group(int elided) {
++    g_skippy_dispatch.c6_groups.fetch_add(1, std::memory_order_relaxed);
++    g_skippy_dispatch.c6_elided.fetch_add(elided, std::memory_order_relaxed);
++}
++
++static void skippy_metal_dispatch_count(int res) {
++    if (!ggml_metal_c6_dispatch_enabled() || res <= 0) {
++        return;
++    }
++    g_skippy_dispatch.dispatches.fetch_add(1, std::memory_order_relaxed);
++    if (res > 1) {
++        g_skippy_dispatch.elided.fetch_add(res - 1, std::memory_order_relaxed);
++    }
++}
++
++void skippy_metal_dispatch_chunk(void) {
++    if (ggml_metal_c6_dispatch_enabled()) {
++        g_skippy_dispatch.chunks.fetch_add(1, std::memory_order_relaxed);
++    }
++}
++
++// called by the graph compute entry (the calling thread; the previous compute is fully encoded) with
++// the compute index and the graph's node count. prints one line per process: at the first compute that
++// follows fifteen computes of the same node count - a steady decode step (the prompt is four ubatches
++// and a draft never runs fifteen steps in a row) - with the cumulative totals and those of the step
++// just encoded. step_c6_elided is the dispatch count the three c6 patterns removed from that step
++void skippy_metal_dispatch_proof(uint32_t compute, int n_nodes) {
++    if (!ggml_metal_c6_dispatch_enabled()) {
++        return;
++    }
++
++    static bool done = false;
++    static int prev_n = -1;
++    static int streak = 0;
++    static uint64_t p_d = 0, p_e = 0, p_g = 0, p_ge = 0, p_c = 0;
++
++    const uint64_t d  = g_skippy_dispatch.dispatches.load();
++    const uint64_t e  = g_skippy_dispatch.elided.load();
++    const uint64_t g  = g_skippy_dispatch.c6_groups.load();
++    const uint64_t ge = g_skippy_dispatch.c6_elided.load();
++    const uint64_t c  = g_skippy_dispatch.chunks.load();
++
++    streak = (n_nodes == prev_n && n_nodes > 0) ? streak + 1 : 0;
++    prev_n = n_nodes;
++
++    if (!done && streak >= 15) {
++        done = true;
++        fprintf(stderr, "C6PROOF compute=%u nodes=%d streak=%d dispatches=%llu elided=%llu c6_groups=%llu c6_elided=%llu chunks=%llu"
++                        " | step_nodes=%d step_dispatches=%llu step_elided=%llu step_c6_groups=%llu step_c6_elided=%llu step_chunks=%llu\n",
++                compute, n_nodes, streak,
++                (unsigned long long) d, (unsigned long long) e, (unsigned long long) g, (unsigned long long) ge,
++                (unsigned long long) c, n_nodes,
++                (unsigned long long) (d - p_d), (unsigned long long) (e - p_e), (unsigned long long) (g - p_g),
++                (unsigned long long) (ge - p_ge), (unsigned long long) (c - p_c));
++        fflush(stderr);
++    }
++
++    p_d = d; p_e = e; p_g = g; p_ge = ge; p_c = c;
++}
++// -------------------------------------------------------------------------------------------------------
++
+ int ggml_metal_op_encode(ggml_metal_op_t ctx, int idx) {
+     if (ctx->use_capture) {
+         ggml_metal_encoder_debug_group_push(ctx->enc, ggml_op_desc(ctx->node(idx)));
+@@ -688,6 +778,7 @@ int ggml_metal_op_encode(ggml_metal_op_t ctx, int idx) {
+     if (res == 1) {
+         skippy_metal_unfused_count(ctx->node(idx));
+     }
++    skippy_metal_dispatch_count(res);
+     if (idx + res > ctx->n_nodes()) {
+         GGML_ABORT("fusion error: nodes spanning multiple encoders have been fused. this indicates a bug in the fusion logic %s",
+                 "https://github.com/ggml-org/llama.cpp/pull/14849");
+@@ -4795,6 +4886,12 @@ int ggml_metal_op_bin(ggml_metal_op_t ctx, int idx) {
+             ctx->count_fusions(fusion);
+             return ggml_metal_op_moe_reduce(ctx, idx);
+         }
++
++        // Skippy c6: the inkling2 clip of q and r, the weight multiply, the l2_norm and its scale in one dispatch
++        if (fusion && ggml_metal_fusion_get_id(fusion) == GGML_METAL_FUSION_MUL_L2_SCALE) {
++            ctx->count_fusions(fusion);
++            return ggml_metal_op_l2_scale_fused(ctx, idx, n_fuse);
++        }
+     }
+ 
+     ggml_tensor * op = ctx->node(idx);
+@@ -6298,7 +6395,7 @@ int ggml_metal_op_conv_store_fused(ggml_metal_op_t ctx, int idx, int n_fuse) {
+         /*.nw     =*/ (int32_t) windows->ne[1],
+         /*.idx64  =*/ idxs->type == GGML_TYPE_I64 ? 1 : 0,
+         /*.wcol0  =*/ (int32_t) wcol0,
+-        /*._pad   =*/ 0,
++        /*.plain  =*/ 0,
+         /*.nbp0   =*/ past->nb[0],
+         /*.nbx0   =*/ x->nb[0],
+         /*.nbp1   =*/ past->nb[1],
+@@ -6332,6 +6429,193 @@ int ggml_metal_op_conv_store_fused(ggml_metal_op_t ctx, int idx, int n_fuse) {
+     return 3;
+ }
+ 
++extern thread_local bool ggml_metal_fusion_conv_store_plain_concat;
++
++// Skippy round 34 c6 (GGML_METAL_C6_DISPATCH): the conv chain with the plain state store of the
++// single-token path, the same kernel with one window and no index read. without other readers of the
++// concat the kernel reads the two halves and the concat rows are never materialised; with other
++// readers (the dynamic-tap lag windows) the concat is dispatched first and the kernel reads its rows
++int ggml_metal_op_conv_store_plain_fused(ggml_metal_op_t ctx, int idx) {
++    ggml_metal_library_t lib = ctx->lib;
++    ggml_metal_encoder_t enc = ctx->enc;
++
++    const ggml_tensor * concat = ctx->node(idx);
++    const ggml_tensor * store  = ctx->node(idx + 1);
++    const ggml_tensor * conv   = ctx->node(idx + 2);
++
++    // the encode loop pre-checked the leading node only, check the rest of the chain
++    for (int i = 1; i < 3; ++i) {
++        if (!ggml_metal_op_concurrency_check(ctx, ctx->node(idx + i))) {
++            ggml_metal_op_concurrency_reset(ctx);
++
++            break;
++        }
++    }
++
++    const ggml_tensor * past   = concat->src[0];
++    const ggml_tensor * x      = concat->src[1];
++    const ggml_tensor * last   = store->src[0];
++    const ggml_tensor * weight = conv->src[1];
++
++    const bool from_concat = ggml_metal_fusion_conv_store_plain_concat;
++
++    // the window view carries its own offset into the concat (checked by the fusion check)
++    const int64_t wcol0 = ((const char *) last->data - (const char *) concat->data) / (int64_t) sizeof(float);
++
++    // the plain copy writes channel ic's ncols values consecutively at ic*ncols of the cell
++    const int64_t ncols = last->ne[0];
++
++    ggml_metal_buffer_id bid_past = ggml_metal_get_buffer_id(past);
++    ggml_metal_buffer_id bid_x    = ggml_metal_get_buffer_id(x);
++    uint64_t nbp0 = past->nb[0];
++    uint64_t nbx0 = x->nb[0];
++    uint64_t nbp1 = past->nb[1];
++    uint64_t nbx1 = x->nb[1];
++
++    if (from_concat) {
++        ggml_metal_op_concat(ctx, idx);
++
++        bid_past = ggml_metal_get_buffer_id(concat);
++        bid_x    = bid_past;
++        bid_x.offs += (size_t) past->ne[0]*sizeof(float);
++        nbp0 = nbx0 = concat->nb[0];
++        nbp1 = nbx1 = concat->nb[1];
++    }
++
++    ggml_metal_kargs_conv_store args = {
++        /*.ne00   =*/ (int32_t) past->ne[0],
++        /*.nc     =*/ (int32_t) conv->ne[0],
++        /*.nt     =*/ (int32_t) conv->ne[1],
++        /*.ncols  =*/ (int32_t) ncols,
++        /*.nw     =*/ 1,
++        /*.idx64  =*/ 0,
++        /*.wcol0  =*/ (int32_t) wcol0,
++        /*.plain  =*/ 1,
++        /*.nbp0   =*/ nbp0,
++        /*.nbx0   =*/ nbx0,
++        /*.nbp1   =*/ nbp1,
++        /*.nbx1   =*/ nbx1,
++        /*.nbw1   =*/ weight->nb[1],
++        /*.nbi    =*/ 0,
++        /*.nbd0   =*/ conv->nb[0],
++        /*.nbd1   =*/ conv->nb[1],
++        /*.nbs1   =*/ 0,
++        /*.nbs2   =*/ (uint64_t) ncols*sizeof(float),
++    };
++
++    auto pipeline = ggml_metal_library_get_pipeline_conv_store(lib);
++
++    // one thread per channel
++    const int nth = 256;
++    GGML_ASSERT(nth <= ggml_metal_pipeline_max_theads_per_threadgroup(pipeline));
++
++    ggml_metal_encoder_set_pipeline(enc, pipeline);
++    ggml_metal_encoder_set_bytes(enc, &args, sizeof(args), 0);
++    ggml_metal_encoder_set_buffer(enc, bid_past,                           1);
++    ggml_metal_encoder_set_buffer(enc, bid_x,                              2);
++    ggml_metal_encoder_set_buffer(enc, ggml_metal_get_buffer_id(weight),   3);
++    ggml_metal_encoder_set_buffer(enc, ggml_metal_get_buffer_id(weight),   4);  // no indices: never read
++    ggml_metal_encoder_set_buffer(enc, ggml_metal_get_buffer_id(conv),     5);
++    ggml_metal_encoder_set_buffer(enc, ggml_metal_get_buffer_id(store),    6);
++
++    const int nctg = (args.nc + nth - 1) / nth;
++    ggml_metal_encoder_dispatch_threadgroups(enc, nctg, 1, 1, nth, 1, 1);
++
++    // with the concat dispatched, three nodes become two dispatches
++    skippy_metal_c6_count_group(from_concat ? 1 : 2);
++
++    return 3;
++}
++
++// Skippy round 34 c6 (GGML_METAL_C6_DISPATCH): the inkling2 clip chain in one dispatch: the l2_norm
++// (nodes[n_fuse - 2]) with the multiplies around it, the scale node that follows it and, when
++// n_fuse == 3, the weight multiply that precedes it. the output is the scale node's tensor
++int ggml_metal_op_l2_scale_fused(ggml_metal_op_t ctx, int idx, int n_fuse) {
++    GGML_ASSERT(n_fuse == 2 || n_fuse == 3);
++    ggml_metal_library_t lib = ctx->lib;
++    ggml_metal_encoder_t enc = ctx->enc;
++
++    const ggml_tensor * mul   = n_fuse == 3 ? ctx->node(idx) : nullptr;
++    const ggml_tensor * op    = ctx->node(idx + n_fuse - 2);
++    const ggml_tensor * scale = ctx->node(idx + n_fuse - 1);
++
++    // the encode loop pre-checked the leading node only, check the rest of the chain
++    for (int i = 1; i < n_fuse; ++i) {
++        if (!ggml_metal_op_concurrency_check(ctx, ctx->node(idx + i))) {
++            ggml_metal_op_concurrency_reset(ctx);
++
++            break;
++        }
++    }
++
++    const ggml_tensor * src = mul ? mul->src[0] : op->src[0];
++    const ggml_tensor * w   = mul ? mul->src[1] : nullptr;
++
++    GGML_TENSOR_LOCALS( int32_t, ne0, src,   ne);
++    GGML_TENSOR_LOCALS(uint64_t, nb0, src,   nb);
++    GGML_TENSOR_LOCALS( int32_t, ne,  scale, ne);
++    GGML_TENSOR_LOCALS(uint64_t, nb,  scale, nb);
++
++    float eps;
++    memcpy(&eps, op->op_params, sizeof(float));
++
++    ggml_metal_kargs_l2_norm_scale args = {
++        /*.ne00  =*/ ne00,
++        /*.ne01  =*/ ne01,
++        /*.ne02  =*/ ne02,
++        /*.ne03  =*/ ne03,
++        /*.nb00  =*/ nb00,
++        /*.nb01  =*/ nb01,
++        /*.nb02  =*/ nb02,
++        /*.nb03  =*/ nb03,
++        /*.ne0   =*/ ne0,
++        /*.ne1   =*/ ne1,
++        /*.ne2   =*/ ne2,
++        /*.ne3   =*/ ne3,
++        /*.nb0   =*/ nb0,
++        /*.nb1   =*/ nb1,
++        /*.nb2   =*/ nb2,
++        /*.nb3   =*/ nb3,
++        /*.eps   =*/ eps,
++        /*.scale =*/ ggml_get_op_params_f32(scale, 0),
++        /*.has_mul =*/ w ? 1 : 0,
++    };
++
++    auto pipeline = ggml_metal_library_get_pipeline_l2_norm_scale(lib, op);
++
++    if (pipeline.c4) {
++        args.ne00 = ne00/4;
++        args.ne0  = ne0/4;
++    }
++
++    int nth = 32; // SIMD width
++
++    while (nth < ne00 && nth < ggml_metal_pipeline_max_theads_per_threadgroup(pipeline)) {
++        nth *= 2;
++    }
++
++    nth = std::min(nth, ggml_metal_pipeline_max_theads_per_threadgroup(pipeline));
++
++    const size_t smem = pipeline.smem;
++
++    ggml_metal_buffer_id bid_src0 = ggml_metal_get_buffer_id(src);
++    ggml_metal_buffer_id bid_dst  = ggml_metal_get_buffer_id(scale);
++
++    ggml_metal_encoder_set_pipeline(enc, pipeline);
++    ggml_metal_encoder_set_bytes   (enc, &args, sizeof(args), 0);
++    ggml_metal_encoder_set_buffer  (enc, bid_src0, 1);
++    ggml_metal_encoder_set_buffer  (enc, bid_dst,  2);
++    ggml_metal_encoder_set_buffer  (enc, w ? ggml_metal_get_buffer_id(w) : bid_src0, 3);  // no weight: never read
++
++    ggml_metal_encoder_set_threadgroup_memory_size(enc, smem, 0);
++
++    ggml_metal_encoder_dispatch_threadgroups(enc, ne01, ne02, ne03, nth, 1, 1);
++
++    skippy_metal_c6_count_group(n_fuse - 1);
++
++    return n_fuse;
++}
++
+ int ggml_metal_op_mix_tail_fused(ggml_metal_op_t ctx, int idx, int n_fuse) {
+     ggml_metal_library_t lib = ctx->lib;
+     ggml_metal_encoder_t enc = ctx->enc;
+diff --git a/ggml/src/ggml-metal/ggml-metal-ops.h b/ggml/src/ggml-metal/ggml-metal-ops.h
+index b7d5c02b7..ecd2a9f3d 100644
+--- a/ggml/src/ggml-metal/ggml-metal-ops.h
++++ b/ggml/src/ggml-metal/ggml-metal-ops.h
+@@ -2,6 +2,8 @@
+ 
+ #include "ggml-metal-device.h"
+ 
++#include <stdint.h>
++
+ #ifdef __cplusplus
+ extern "C" {
+ #endif
+@@ -27,6 +29,11 @@ int ggml_metal_op_n_nodes(ggml_metal_op_t ctx);
+ 
+ int ggml_metal_op_encode(ggml_metal_op_t ctx, int idx);
+ 
++// Skippy round 34 c6 instrumentation, called from ggml-metal-context.m: one command buffer of the
++// chunked encoder, and the once-per-process proof line (reads the counters of the computes before)
++void skippy_metal_dispatch_chunk(void);
++void skippy_metal_dispatch_proof(uint32_t compute, int n_nodes);
++
+ //
+ // available ops:
+ //
+@@ -113,6 +120,8 @@ int ggml_metal_op_rel_bias_mask_fused(ggml_metal_op_t ctx, int idx);
+ int ggml_metal_op_rel_bias_tail_fused(ggml_metal_op_t ctx, int idx);
+ int ggml_metal_op_mix_tail_fused(ggml_metal_op_t ctx, int idx, int n_fuse);
+ int ggml_metal_op_conv_store_fused(ggml_metal_op_t ctx, int idx, int n_fuse);
++int ggml_metal_op_conv_store_plain_fused(ggml_metal_op_t ctx, int idx); // Skippy c6
++int ggml_metal_op_l2_scale_fused   (ggml_metal_op_t ctx, int idx, int n_fuse); // Skippy c6
+ int ggml_metal_op_sigmoid_mul_fused  (ggml_metal_op_t ctx, int idx);
+ int ggml_metal_op_sqr_sum_fused     (ggml_metal_op_t ctx, int idx);
+ int ggml_metal_op_upscale           (ggml_metal_op_t ctx, int idx);
+diff --git a/ggml/src/ggml-metal/kernels/norm.metal b/ggml/src/ggml-metal/kernels/norm.metal
+index 98ac84fbb..dd1f7d609 100644
+--- a/ggml/src/ggml-metal/kernels/norm.metal
++++ b/ggml/src/ggml-metal/kernels/norm.metal
+@@ -236,6 +236,76 @@ typedef decltype(kernel_l2_norm_impl<float, float>) kernel_l2_norm_t;
+ template [[host_name("kernel_l2_norm_f32_f32")]]   kernel kernel_l2_norm_t kernel_l2_norm_impl<float,  float>;
+ template [[host_name("kernel_l2_norm_f32_f32_4")]] kernel kernel_l2_norm_t kernel_l2_norm_impl<float4, float4>;
+ 
++// Skippy round 34 c6 (GGML_METAL_C6_DISPATCH): the inkling2 clip chain in one pass:
++// ((x*w) * (1/max(sqrt(sum), eps))) * s. the reduction and the first multiply are those of
++// kernel_l2_norm_impl above on the same thread layout, and the multiplies around them are the MUL and
++// SCALE nodes of the chain in their order (the scale carries no bias), so the result is bit-identical
++// to the unfused ops. the weight (src3) holds one f32 per column of each row (row i01 reads its own row) and is read
++// only when args.has_mul is set. ggml_metal_round_f32 keeps the rounding of each value the unfused ops stored
++template <typename T> inline T ggml_metal_round_f32(T v);
++template <> inline float  ggml_metal_round_f32(float  v) { return as_type<float >(as_type<uint >(v)); }
++template <> inline float4 ggml_metal_round_f32(float4 v) { return as_type<float4>(as_type<uint4>(v)); }
++
++template <typename T0, typename T>
++kernel void kernel_l2_norm_scale_impl(
++        constant ggml_metal_kargs_l2_norm_scale & args,
++        device const char * src0,
++        device       char * dst,
++        device const char * src3,
++        threadgroup float * shmem_f32 [[threadgroup(0)]],
++        uint3   tgpig[[threadgroup_position_in_grid]],
++        ushort3 tpitg[[thread_position_in_threadgroup]],
++        ushort  sgitg[[simdgroup_index_in_threadgroup]],
++        ushort  tiitg[[thread_index_in_simdgroup]],
++        ushort3   ntg[[threads_per_threadgroup]]) {
++    const int i03 = tgpig.z;
++    const int i02 = tgpig.y;
++    const int i01 = tgpig.x;
++
++    if (sgitg == 0) {
++        shmem_f32[tiitg] = 0.0f;
++    }
++
++    device const T0 * x = (device const T0 *) (src0 + i03*args.nb03 + i02*args.nb02 + i01*args.nb01);
++    device       T  * y = (device       T  *) (dst  + i03*args.nb3  + i02*args.nb2  + i01*args.nb1);
++    device const T  * w = (device const T  *) src3;
++
++    float sumf = 0.0f;
++
++    // parallel sum
++    for (int i00 = tpitg.x; i00 < args.ne00; i00 += ntg.x) {
++        sumf += dot(x[i00], x[i00]);
++    }
++    sumf = simd_sum(sumf);
++
++    threadgroup_barrier(mem_flags::mem_threadgroup);
++
++    if (tiitg == 0) {
++        shmem_f32[sgitg] = sumf;
++    }
++
++    threadgroup_barrier(mem_flags::mem_threadgroup);
++
++    sumf = shmem_f32[tiitg];
++    sumf = simd_sum(sumf);
++
++    const float scale = 1.0f/max(sqrt(sumf), args.eps);
++
++    for (int i00 = tpitg.x; i00 < args.ne00; i00 += ntg.x) {
++        T v = (T) x[i00];
++        if (args.has_mul) {
++            v = ggml_metal_round_f32(v*w[i01*args.ne00 + i00]);  // the mul node stored its result before the norm read it
++        }
++        // the norm node stored its result (rounded to f32) before the scale node read it: keep that rounding
++        y[i00] = ggml_metal_round_f32(v*scale)*args.scale;
++    }
++}
++
++typedef decltype(kernel_l2_norm_scale_impl<float, float>) kernel_l2_norm_scale_t;
++
++template [[host_name("kernel_l2_norm_scale_f32_f32")]]   kernel kernel_l2_norm_scale_t kernel_l2_norm_scale_impl<float,  float>;
++template [[host_name("kernel_l2_norm_scale_f32_f32_4")]] kernel kernel_l2_norm_scale_t kernel_l2_norm_scale_impl<float4, float4>;
++
+ constant bool FC_group_norm_flat [[function_constant(FC_GROUP_NORM + 0)]];
+ 
+ kernel void kernel_group_norm_f32(
+@@ -246,7 +316,7 @@ kernel void kernel_group_norm_f32(
+         uint3   tgpig[[threadgroup_position_in_grid]],
+         ushort3 tpitg[[thread_position_in_threadgroup]],
+         ushort  sgitg[[simdgroup_index_in_threadgroup]],
+-        ushort  tiisg[[thread_index_in_simdgroup]],
++        ushort  tiitg[[thread_index_in_simdgroup]],
+         ushort3   ntg[[threads_per_threadgroup]]) {
+     const int64_t ne00 = args.ne00;
+     const int64_t ne01 = args.ne01;
+@@ -290,18 +360,18 @@ kernel void kernel_group_norm_f32(
+     tmp = simd_sum(tmp);
+     if (ntg.x > N_SIMDWIDTH) {
+         if (sgitg == 0) {
+-            buf[tiisg] = 0.0f;
++            buf[tiitg] = 0.0f;
+         }
+ 
+         threadgroup_barrier(mem_flags::mem_threadgroup);
+ 
+-        if (tiisg == 0) {
++        if (tiitg == 0) {
+             buf[sgitg] = tmp;
+         }
+ 
+         threadgroup_barrier(mem_flags::mem_threadgroup);
+ 
+-        tmp = buf[tiisg];
++        tmp = buf[tiitg];
+         tmp = simd_sum(tmp);
+     }
+ 
+@@ -334,18 +404,18 @@ kernel void kernel_group_norm_f32(
+     tmp = simd_sum(tmp);
+     if (ntg.x > N_SIMDWIDTH) {
+         if (sgitg == 0) {
+-            buf[tiisg] = 0.0f;
++            buf[tiitg] = 0.0f;
+         }
+ 
+         threadgroup_barrier(mem_flags::mem_threadgroup);
+ 
+-        if (tiisg == 0) {
++        if (tiitg == 0) {
+             buf[sgitg] = tmp;
+         }
+ 
+         threadgroup_barrier(mem_flags::mem_threadgroup);
+ 
+-        tmp = buf[tiisg];
++        tmp = buf[tiitg];
+         tmp = simd_sum(tmp);
+     }
+ 
+@@ -389,10 +459,10 @@ kernel void kernel_mix_tail_f32(
+         uint3   tgpig[[threadgroup_position_in_grid]],
+         ushort3 tpitg[[thread_position_in_threadgroup]],
+         ushort  sgitg[[simdgroup_index_in_threadgroup]],
+-        ushort  tiisg[[thread_index_in_simdgroup]],
++        ushort  tiitg[[thread_index_in_simdgroup]],
+         ushort3   ntg[[threads_per_threadgroup]]) {
+     if (sgitg == 0) {
+-        shmem_f32[tiisg] = 0.0f;
++        shmem_f32[tiitg] = 0.0f;
+     }
+ 
+     const int ir = tgpig.x;   // concat row
+@@ -420,13 +490,13 @@ kernel void kernel_mix_tail_f32(
+ 
+     threadgroup_barrier(mem_flags::mem_threadgroup);
+ 
+-    if (tiisg == 0) {
++    if (tiitg == 0) {
+         shmem_f32[sgitg] = sumf;
+     }
+ 
+     threadgroup_barrier(mem_flags::mem_threadgroup);
+ 
+-    sumf = shmem_f32[tiisg];
++    sumf = shmem_f32[tiitg];
+     sumf = simd_sum(sumf);
+ 
+     const float mean  = sumf/args.ne00;
+diff --git a/ggml/src/ggml-metal/kernels/ssm.metal b/ggml/src/ggml-metal/kernels/ssm.metal
+index c96fac6c3..e9bf56507 100644
+--- a/ggml/src/ggml-metal/kernels/ssm.metal
++++ b/ggml/src/ggml-metal/kernels/ssm.metal
+@@ -537,7 +537,10 @@ kernel void kernel_ssm_scan_ssd_mma_f32(
+ // inkling2 short convolution with its state store (GGML_METAL_FUSION_CONV_STORE): one thread per
+ // channel. the conv output is the same dot(float4, float4) of four consecutive columns with the
+ // four taps that kernel_ssm_conv_f32_f32_4 computes on the concatenated row, and the store copies
+-// the same windows that kernel_set_rows_f writes, so both are bit-identical to the unfused ops
++// the same windows that kernel_set_rows_f writes, so both are bit-identical to the unfused ops.
++// Skippy round 34 c6 (args.plain): the plain store of the single-token path, ggml_cpy(last, cell): one
++// window per channel, written to state row j = 0 with no index read; the cell is contiguous per channel
++// (channel stride nbs2, elements consecutive), which is what the copy writes and the history view reads
+ kernel void kernel_conv_store_f32(
+         constant ggml_metal_kargs_conv_store & args,
+         device const char * src0,   // history [ne00 x nc], f32 rows
+@@ -576,11 +579,13 @@ kernel void kernel_conv_store_f32(
+     }
+ 
+     for (int j = 0; j < args.nw; ++j) {
+-        int64_t i1;
+-        if (args.idx64) {
+-            i1 = *((device const int64_t *) (src3 + j*args.nbi));
+-        } else {
+-            i1 = *((device const int32_t *) (src3 + j*args.nbi));
++        int64_t i1 = 0;
++        if (!args.plain) {
++            if (args.idx64) {
++                i1 = *((device const int64_t *) (src3 + j*args.nbi));
++            } else {
++                i1 = *((device const int32_t *) (src3 + j*args.nbi));
++            }
+         }
+         device float * row = (device float *) (dsts + i1*args.nbs1 + ic*args.nbs2);
+         for (int k = 0; k < args.ncols; ++k) {

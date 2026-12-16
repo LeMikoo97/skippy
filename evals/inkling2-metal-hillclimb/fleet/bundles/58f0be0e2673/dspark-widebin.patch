@@ -1,0 +1,92 @@
+diff --git a/ggml/src/ggml-metal/ggml-metal-device.cpp b/ggml/src/ggml-metal/ggml-metal-device.cpp
+index d70ce4d15..bbba32492 100644
+--- a/ggml/src/ggml-metal/ggml-metal-device.cpp
++++ b/ggml/src/ggml-metal/ggml-metal-device.cpp
+@@ -2195,7 +2195,9 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_bin(ggml_metal_l
+     const bool is_c4 = (op->src[0]->ne[0] % 4 == 0) && (op->src[1]->ne[0] % 4 == 0);
+ 
+     const bool is_cb = op->src[0]->ne[0] != op->src[1]->ne[0];
+-    const bool is_rb = ggml_is_contiguous(op->src[0]) && ggml_is_contiguous(op->src[1]) && (ggml_nrows(op->src[1]) == 1) && ggml_nelements(op) < 65536;
++    // few-row wide tensors (a vocab-sized [n_vocab, 1] logits column) run on a single GPU core in the
++    // row-per-threadgroup path; the element-parallel kernel serves them regardless of element count
++    const bool is_rb = ggml_is_contiguous(op->src[0]) && ggml_is_contiguous(op->src[1]) && (ggml_nrows(op->src[1]) == 1) && (ggml_nelements(op) < 65536 || ggml_nrows(op) < 4);
+ 
+     snprintf(base, 256, "kernel_bin_fuse_%s_%s_%s%s", t0_str, t1_str, t_str, is_c4 ? "_4" : "");
+     snprintf(name, 256, "%s_op=%d_nf=%d_rb=%d_cb=%d", base, op_num, n_fuse, is_rb, is_cb);
+diff --git a/ggml/src/ggml-metal/ggml-metal-impl.h b/ggml/src/ggml-metal/ggml-metal-impl.h
+index 3c3397b0d..59d087e84 100644
+--- a/ggml/src/ggml-metal/ggml-metal-impl.h
++++ b/ggml/src/ggml-metal/ggml-metal-impl.h
+@@ -17,6 +17,9 @@
+ #define N_ARGMAX_NPART_MAX 256
+ #define N_ARGMAX_CHUNK 4096
+ 
++// elements per thread per threadgroup chunk in kernel_repeat (dim-0 split)
++#define GGML_METAL_REPEAT_ITERS 8
++
+ #define N_SG_CONV_2D 4
+ 
+ // kernel parameters for mat-vec threadgroups
+diff --git a/ggml/src/ggml-metal/ggml-metal-ops.cpp b/ggml/src/ggml-metal/ggml-metal-ops.cpp
+index de4df791b..219c7169c 100644
+--- a/ggml/src/ggml-metal/ggml-metal-ops.cpp
++++ b/ggml/src/ggml-metal/ggml-metal-ops.cpp
+@@ -743,7 +743,11 @@ int ggml_metal_op_repeat(ggml_metal_op_t ctx, int idx) {
+ 
+     const int nth = std::min(ggml_metal_pipeline_max_theads_per_threadgroup(pipeline), ne0);
+ 
+-    ggml_metal_encoder_dispatch_threadgroups(enc, ne1, ne2, ne3, nth, 1, 1);
++    // chunks of (nth * GGML_METAL_REPEAT_ITERS) elements along dim 0; a row that fits in one
++    // chunk keeps the original single-threadgroup dispatch per repeated row
++    const int nchunk = (ne0 + nth*GGML_METAL_REPEAT_ITERS - 1)/(nth*GGML_METAL_REPEAT_ITERS);
++
++    ggml_metal_encoder_dispatch_threadgroups(enc, nchunk, ne1, ne2*ne3, nth, 1, 1);
+ 
+     return 1;
+ }
+@@ -2542,7 +2546,9 @@ int ggml_metal_op_pool_1d(ggml_metal_op_t ctx, int idx) {
+ 
+     auto pipeline = ggml_metal_library_get_pipeline_pool_1d(lib, op, op_pool);
+ 
+-    const int nth = std::min(256, std::max(1, k0));
++    // one threadgroup per pooling window; a vocab-wide window (k0 = n_vocab) is memory bound,
++    // so use the pipeline's full threadgroup width instead of 256 threads on one core
++    const int nth = std::min(std::min(1024, ggml_metal_pipeline_max_theads_per_threadgroup(pipeline)), std::max(1, k0));
+     const int ntg = (int) np;
+ 
+     const size_t smem = op_pool == GGML_OP_POOL_AVG ?
+diff --git a/ggml/src/ggml-metal/kernels/binbcast.metal b/ggml/src/ggml-metal/kernels/binbcast.metal
+index e125b7a03..f89eeeb7d 100644
+--- a/ggml/src/ggml-metal/kernels/binbcast.metal
++++ b/ggml/src/ggml-metal/kernels/binbcast.metal
+@@ -213,9 +213,13 @@ kernel void kernel_repeat(
+         uint3   tgpig[[threadgroup_position_in_grid]],
+         ushort3 tpitg[[thread_position_in_threadgroup]],
+         ushort3   ntg[[threads_per_threadgroup]]) {
+-    const int i3 = tgpig.z;
+-    const int i2 = tgpig.y;
+-    const int i1 = tgpig.x;
++    // the x grid dimension splits the (possibly very wide) dim-0 range into chunks, so a
++    // single-row repeat (broadcasting a scalar over a vocab-sized logits column) uses many
++    // threadgroups instead of one; y/z carry the repeated dims
++    const int i23 = tgpig.z;
++    const int i2  = i23%args.ne2;
++    const int i3  = i23/args.ne2;
++    const int i1  = tgpig.y;
+ 
+     const int i03 = i3%args.ne03;
+     const int i02 = i2%args.ne02;
+@@ -224,8 +228,11 @@ kernel void kernel_repeat(
+     device const char * src0_ptr = src0 + i03*args.nb03 + i02*args.nb02 + i01*args.nb01;
+     device       char * dst_ptr  = dst  +  i3*args.nb3  +  i2*args.nb2  +  i1*args.nb1;
+ 
+-    for (int i0 = tpitg.x; i0 < args.ne0; i0 += ntg.x) {
+-        const int i00 = i0%args.ne00;
++    const int i0_lo = (int) tgpig.x*(int) ntg.x*GGML_METAL_REPEAT_ITERS;
++    const int i0_hi = min((int) args.ne0, i0_lo + (int) ntg.x*GGML_METAL_REPEAT_ITERS);
++
++    for (int i0 = i0_lo + tpitg.x; i0 < i0_hi; i0 += ntg.x) {
++        const int i00 = args.ne00 == 1 ? 0 : (args.ne00 == args.ne0 ? i0 : i0%args.ne00);
+         *((device T *)(dst_ptr + i0*args.nb0)) = *((device T *)(src0_ptr + i00*args.nb00));
+     }
+ }

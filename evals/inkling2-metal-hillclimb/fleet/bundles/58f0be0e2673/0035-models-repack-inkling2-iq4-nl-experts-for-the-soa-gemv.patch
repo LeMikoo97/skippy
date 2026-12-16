@@ -1,0 +1,160 @@
+From 173eae46d37808600bcef87316d6982acd718ac5 Mon Sep 17 00:00:00 2001
+From: Skippy CI <ci@skippy.local>
+Date: Wed, 2 Dec 2026 10:01:41 +1100
+Subject: [PATCH] models: repack the inkling2 IQ4_NL experts for the SoA GEMV
+
+each expert row is rearranged from the interleaved 18-byte blocks to
+[blocks x 16B codes][blocks x 2B scales], same footprint, values
+unchanged. the code half a thread owns becomes 8-byte aligned, so the MoE
+GEMV loads it as one uint2 instead of four uint16. one chunk of rows is
+staged on the host per step, so no extra resident memory. the tensor flag
+selects the SoA kernel; INKLING2_MOE_SOA opts in (set it in the
+candidate phase). an unset variable leaves the interleaved layout in place
+for the A/B control.
+
+the repack runs at the first graph build. the plain inkling2 graph calls it
+from its own ctor; the loop builder derives from the protected no_build ctor
+so that body never runs, and calls the repack itself.
+
+the write goes into the existing weights buffer, so it needs a writable
+buffer: load with --no-mmap. with mmap the Metal buffer wraps the GGUF
+read-only and the write faults.
+---
+ src/models/inkling2-loop.cpp |  2 ++
+ src/models/inkling2.cpp      | 70 ++++++++++++++++++++++++++++++++++++
+ src/models/models.h          |  4 +++
+ 3 files changed, 76 insertions(+)
+
+diff --git a/src/models/inkling2-loop.cpp b/src/models/inkling2-loop.cpp
+index dd6eda20b..59adc46fa 100644
+--- a/src/models/inkling2-loop.cpp
++++ b/src/models/inkling2-loop.cpp
+@@ -2,6 +2,7 @@
+ #include "ggml-backend.h"
+ 
+ void inkling2_ensure_attn_batch(const llama_model_inkling2 & m);
++void inkling2_ensure_moe_soa(const llama_model_inkling2 & m);
+ 
+ #include <mutex>
+ #include <vector>
+@@ -168,6 +169,7 @@ std::unique_ptr<llm_graph_context> llama_model_inkling2_loop::build_arch_graph(c
+ llama_model_inkling2_loop::graph::graph(const llm_graph_params & params) : llama_model_inkling2::graph(params, no_build{}) {
+     const auto & m = static_cast<const llama_model_inkling2_loop &>(model);
+     inkling2_ensure_attn_batch(m);
++    inkling2_ensure_moe_soa(m); // the base ctor body does not run for this builder
+     inkling2_ensure_ctrl_gf(m);
+     const int start = m.core_start;
+     const int end   = m.core_end;
+diff --git a/src/models/inkling2.cpp b/src/models/inkling2.cpp
+index f37864055..f6c84362e 100644
+--- a/src/models/inkling2.cpp
++++ b/src/models/inkling2.cpp
+@@ -3,6 +3,8 @@
+ 
+ #include "ggml-backend.h"
+ 
++#include <algorithm>
++#include <cstring>
+ #include <map>
+ #include <mutex>
+ #include <set>
+@@ -13,6 +15,73 @@ llama_model_inkling2::~llama_model_inkling2() {
+     if (attn_bat_ctx) { ggml_free(attn_bat_ctx); attn_bat_ctx = nullptr; }
+ }
+ 
++// repack each IQ4_NL MoE expert row from the interleaved 18-byte blocks to
++// [blocks x 16B codes][blocks x 2B scales], in place and without extra resident
++// memory: one chunk of rows is staged on the host, rearranged, written back.
++// the values are unchanged, so the MoE GEMV stays bit-exact; the 8-byte code
++// half a thread owns becomes aligned and loads as one uint2 instead of four uint16
++static void inkling2_repack_iq4_nl_soa(ggml_tensor * t) {
++    const int64_t nb_blocks = t->ne[0]/32;       // IQ4_NL: 32 values in an 18-byte block
++    const size_t  row_bytes = (size_t) t->nb[1]; // blocks*18
++    const int64_t n_rows    = t->ne[1]*t->ne[2]*t->ne[3];
++
++    const size_t chunk_rows = std::max<size_t>(1, (32u << 20)/row_bytes);
++
++    std::vector<uint8_t> stage(chunk_rows*row_bytes);
++    std::vector<uint8_t> row(row_bytes);
++
++    for (int64_t r0 = 0; r0 < n_rows; r0 += chunk_rows) {
++        const size_t nr = (size_t) std::min<int64_t>(chunk_rows, n_rows - r0);
++        ggml_backend_tensor_get(t, stage.data(), r0*row_bytes, nr*row_bytes);
++        for (size_t r = 0; r < nr; ++r) {
++            uint8_t * dst = stage.data() + r*row_bytes;
++            memcpy(row.data(), dst, row_bytes);
++            for (int64_t b = 0; b < nb_blocks; ++b) {
++                memcpy(dst + b*16, row.data() + b*18 + 2, 16);
++            }
++            for (int64_t b = 0; b < nb_blocks; ++b) {
++                memcpy(dst + nb_blocks*16 + b*2, row.data() + b*18, 2);
++            }
++        }
++        ggml_backend_tensor_set(t, stage.data(), r0*row_bytes, nr*row_bytes);
++    }
++}
++
++// repack the IQ4_NL expert tensors once, before the first graph build. the MoE GEMV
++// reads them through the SoA kernel (selected by the tensor flag); INKLING2_MOE_SOA
++// opts in, and an unset variable keeps the interleaved layout for A/B measurement
++void inkling2_ensure_moe_soa(const llama_model_inkling2 & m) {
++    static std::mutex mutex;
++    std::lock_guard<std::mutex> lock(mutex);
++
++    if (m.moe_soa_done) return;
++    m.moe_soa_done = true;
++
++    // opt-in: only INKLING2_MOE_SOA repacks. the control phase must keep the
++    // interleaved layout, so an unset variable returns before the write.
++    if (!getenv("INKLING2_MOE_SOA")) return;
++
++    int64_t n = 0;
++    size_t bytes = 0;
++    for (const auto & l : m.layers) {
++        ggml_tensor * ts[2] = { l.ffn_gate_up_exps, l.ffn_down_exps };
++        for (ggml_tensor * t : ts) {
++            if (!t || t->type != GGML_TYPE_IQ4_NL || t->ne[2] < 2 || !t->buffer) continue;
++            // loop models alias the physical layers' tensors, so repack each one once
++            if (t->flags & GGML_TENSOR_FLAG_IQ4_NL_SOA) continue;
++            if (t->ne[0] % 32 != 0 || (size_t) t->nb[1] != (size_t) (t->ne[0]/32)*18) continue;
++            inkling2_repack_iq4_nl_soa(t);
++            t->flags |= GGML_TENSOR_FLAG_IQ4_NL_SOA;
++            bytes += ggml_nbytes(t);
++            ++n;
++        }
++    }
++    // the server filters ggml INFO, so the proof of the repack goes to stderr
++    fprintf(stderr, "INKLING2_MOE_SOA tensors=%lld mb=%.1f\n", (long long) n, bytes/1024.0/1024.0);
++    LLAMA_LOG_INFO("inkling2: repacked %lld IQ4_NL expert tensors to the SoA row layout, %.1f MB\n",
++            (long long) n, bytes/1024.0/1024.0);
++}
++
+ // stack the wq/attn_rel/attn_sink_proj rows into one [n_embd, sum(M)] weight per physical
+ // layer: all three read the same input, so one mm plus three views replaces three
+ // launch-bound GEMVs. wqkv_gate stays separate (its mm feeds the sigmoid-gate fusion,
+@@ -578,6 +647,7 @@ void llama_model_inkling2::graph::build_output(ggml_tensor * cur, const std::vec
+ 
+ llama_model_inkling2::graph::graph(const llm_graph_params & params) : llm_graph_context(params) {
+     inkling2_ensure_attn_batch(static_cast<const llama_model_inkling2 &>(model));
++    inkling2_ensure_moe_soa(static_cast<const llama_model_inkling2 &>(model));
+     build_inputs();
+ 
+     ggml_tensor * cur = build_inp_embd(model.tok_embd);
+diff --git a/src/models/models.h b/src/models/models.h
+index b8fce0e1e..39fd4b969 100644
+--- a/src/models/models.h
++++ b/src/models/models.h
+@@ -2863,6 +2863,10 @@ struct llama_model_inkling2 : public llama_model_base {
+     mutable ggml_context *             attn_bat_ctx = nullptr;
+     mutable ggml_backend_buffer_t      attn_bat_buf = nullptr;
+ 
++    // IQ4_NL expert tensors repacked in place to the SoA row layout for the Metal GEMV;
++    // set once at the first graph build
++    mutable bool moe_soa_done = false;
++
+     struct graph : public llm_graph_context {
+         graph(const llm_graph_params & params);
+         ggml_tensor * mix(const std::vector<ggml_tensor *> & blocks, ggml_tensor * cur, ggml_tensor * query);
+-- 
+2.56.0
+

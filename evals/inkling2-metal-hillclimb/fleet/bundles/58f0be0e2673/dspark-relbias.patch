@@ -1,0 +1,795 @@
+diff --git a/ggml/src/ggml-metal/ggml-metal-device.cpp b/ggml/src/ggml-metal/ggml-metal-device.cpp
+index 9ef318264..3fbf3d340 100644
+--- a/ggml/src/ggml-metal/ggml-metal-device.cpp
++++ b/ggml/src/ggml-metal/ggml-metal-device.cpp
+@@ -2628,6 +2628,36 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_ctl_tanh(ggml_me
+     return res;
+ }
+ 
++ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_rel_bias_mask(ggml_metal_library_t lib) {
++    char base[256];
++    char name[256];
++
++    snprintf(base, 256, "%s", "kernel_rel_bias_mask_f16");
++    snprintf(name, 256, "%s", base);
++
++    ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
++    if (!res.pipeline) {
++        res = ggml_metal_library_compile_pipeline(lib, base, name, nullptr);
++    }
++
++    return res;
++}
++
++ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_rel_bias_tail(ggml_metal_library_t lib) {
++    char base[256];
++    char name[256];
++
++    snprintf(base, 256, "%s", "kernel_rel_bias_tail_f16");
++    snprintf(name, 256, "%s", base);
++
++    ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
++    if (!res.pipeline) {
++        res = ggml_metal_library_compile_pipeline(lib, base, name, nullptr);
++    }
++
++    return res;
++}
++
+ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_situ(ggml_metal_library_t lib) {
+     char base[256];
+     char name[256];
+diff --git a/ggml/src/ggml-metal/ggml-metal-device.h b/ggml/src/ggml-metal/ggml-metal-device.h
+index 775ae39f3..9f185529a 100644
+--- a/ggml/src/ggml-metal/ggml-metal-device.h
++++ b/ggml/src/ggml-metal/ggml-metal-device.h
+@@ -177,6 +177,8 @@ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_situ_tail
+ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_situ                (ggml_metal_library_t lib);
+ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_ctl_blend          (ggml_metal_library_t lib);
+ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_ctl_tanh           (ggml_metal_library_t lib);
++struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_rel_bias_mask       (ggml_metal_library_t lib);
++struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_rel_bias_tail       (ggml_metal_library_t lib);
+ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_sigmoid_mul        (ggml_metal_library_t lib);
+ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_sqr_sum             (ggml_metal_library_t lib);
+ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_conv_2d           (ggml_metal_library_t lib, const struct ggml_tensor * op);
+diff --git a/ggml/src/ggml-metal/ggml-metal-fusion.cpp b/ggml/src/ggml-metal/ggml-metal-fusion.cpp
+index df4fa414a..fbd5d227f 100644
+--- a/ggml/src/ggml-metal/ggml-metal-fusion.cpp
++++ b/ggml/src/ggml-metal/ggml-metal-fusion.cpp
+@@ -795,6 +795,277 @@ static bool ggml_metal_fusion_check_ctl_tanh(
+     return true;
+ }
+ 
++// follow src[0] through empty (view-only) ops: PERMUTE, RESHAPE, VIEW, TRANSPOSE
++static const ggml_tensor * ggml_metal_fusion_through_views(const ggml_tensor * t) {
++    while (t && ggml_op_is_empty(t->op) && t->src[0]) {
++        t = t->src[0];
++    }
++    return t;
++}
++
++// SUB + CONT + GET_ROWS + CONT + ADD + CPY(f16): the inkling2 rel-bias mask. the per-head
++// bias table table[r, h, tok] (r = distance bucket, output of the bias matmul) has the sink
++// subtracted, is gathered row-by-distance with the rel_pos index input, added to the dense
++// attention mask and cast to f16 for flash attention. the gather is a pure permutation, so
++// sub-then-gather equals gather-then-sub bit for bit, and the fused kernel computes exactly
++// f16(fl(fl(table[r, h, tok] - sinks[h, tok]) + mask[q, tok])) per output element, which is
++// what the SUB/GET_ROWS/ADD/CPY chain produces; the two CONT nodes only change strides
++static bool ggml_metal_fusion_check_rel_bias_mask(
++        const ggml_metal_fusion       * fusion,
++        const ggml_tensor * const     * nodes,
++        const ggml_cgraph             * gf,
++        const int                     * node_idxs,
++              int                       idx,
++              ggml_metal_fusion_mode    mode) {
++    GGML_UNUSED(fusion);
++    GGML_UNUSED(node_idxs);
++    GGML_UNUSED(idx);
++
++    const ggml_tensor * sub   = nodes[0];
++    const ggml_tensor * cont1 = nodes[1];
++    const ggml_tensor * getr  = nodes[2];
++    const ggml_tensor * cont2 = nodes[3];
++    const ggml_tensor * add   = nodes[4];
++    const ggml_tensor * cpy   = nodes[5];
++
++    // the chain is a straight line sub -> cont(permute) -> get_rows -> cont(permute(view)) -> add -> cpy
++    if (cont1->src[0]->op != GGML_OP_PERMUTE || cont1->src[0]->src[0] != sub) {
++        return false;
++    }
++    if (getr->src[0] != cont1 || cont2->src[0]->op != GGML_OP_PERMUTE ||
++        ggml_metal_fusion_through_views(cont2->src[0]) != getr) {
++        return false;
++    }
++    if (add->src[0] != cont2 || cpy->src[0] != add) {
++        return false;
++    }
++
++    // table: [R x H x T] f32 dense after the sub; sinks: [1 x H x T] f32 (per head and query)
++    if (sub->type != GGML_TYPE_F32 || !ggml_is_contiguous(sub) || sub->ne[3] != 1 || sub->ne[0] < 1) {
++        return false;
++    }
++    const ggml_tensor * sinks = sub->src[1];
++    if (!sinks || sinks->type != GGML_TYPE_F32 || sinks->ne[0] != 1 ||
++        sinks->ne[1] != sub->ne[1] || sinks->ne[2] != sub->ne[2] || sinks->ne[3] != 1 ||
++        sinks->nb[0] != sizeof(float) || sinks->nb[1] % sizeof(float) != 0 || sinks->nb[2] % sizeof(float) != 0) {
++        return false;
++    }
++    // cont1 is the (1, 0, 2, 3) permute of the table made dense: [H x R x T]
++    if (!(cont1->ne[0] == sub->ne[1] && cont1->ne[1] == sub->ne[0] && cont1->ne[2] == sub->ne[2] && cont1->ne[3] == 1)) {
++        return false;
++    }
++    {
++        const ggml_tensor * p = cont1->src[0];
++        if (!(p->nb[0] == sub->nb[1] && p->nb[1] == sub->nb[0] && p->nb[2] == sub->nb[2] && p->nb[3] == sub->nb[3])) {
++            return false;
++        }
++    }
++    if (!ggml_is_contiguous(cont1)) {
++        return false;
++    }
++
++    // the gather: one row per (kv position, query) of the index input, f32 rows of H values
++    const ggml_tensor * idxin = getr->src[1];
++    if (getr->type != GGML_TYPE_F32 || !ggml_is_contiguous(getr) ||
++        getr->ne[0] != sub->ne[1] || getr->ne[2] != sub->ne[2] || getr->ne[3] != 1 ||
++        getr->ne[1] != idxin->ne[0] || idxin->ne[1] != sub->ne[2] || idxin->ne[2] != 1 || idxin->ne[3] != 1 ||
++        idxin->type != GGML_TYPE_I32 || idxin->nb[0] != sizeof(int32_t) || idxin->nb[1] % sizeof(int32_t) != 0) {
++        return false;
++    }
++    // cont2 is the (2, 0, 1, 3) permute of the gathered [H x Q x T] (through any number of
++    // stride-preserving reshapes): [Q x T x H]
++    if (!(cont2->ne[0] == getr->ne[1] && cont2->ne[1] == getr->ne[2] && cont2->ne[2] == getr->ne[0] && cont2->ne[3] == 1)) {
++        return false;
++    }
++    {
++        const ggml_tensor * v = cont2->src[0]->src[0];
++        while (v && ggml_op_is_empty(v->op) && v != getr) {
++            if (!(v->nb[0] == getr->nb[0] && v->nb[1] == getr->nb[1] && v->nb[2] == getr->nb[2] && v->nb[3] == getr->nb[3])) {
++                return false;
++            }
++            v = v->src[0];
++        }
++        const ggml_tensor * p = cont2->src[0];
++        if (!(p->nb[0] == getr->nb[1] && p->nb[1] == getr->nb[2] && p->nb[2] == getr->nb[0] && p->nb[3] == getr->nb[3])) {
++            return false;
++        }
++    }
++    if (!ggml_is_contiguous(cont2)) {
++        return false;
++    }
++
++    // add: [Q x T x H] + mask [Q x T] (dense f32), cpy: the f16 attention mask of the same shape
++    const ggml_tensor * mask = add->src[1];
++    if (add->type != GGML_TYPE_F32 || !ggml_is_contiguous(add) ||
++        mask->type != GGML_TYPE_F32 || mask->ne[0] != add->ne[0] || mask->ne[1] != add->ne[1] ||
++        mask->ne[2] != 1 || mask->ne[3] != 1 ||
++        mask->nb[0] != sizeof(float) || mask->nb[1] % sizeof(float) != 0) {
++        return false;
++    }
++    if (cpy->type != GGML_TYPE_F16 || !ggml_is_contiguous(cpy) ||
++        !(cpy->ne[0] == add->ne[0] && cpy->ne[1] == add->ne[1] && cpy->ne[2] == add->ne[2] && cpy->ne[3] == 1)) {
++        return false;
++    }
++
++    // every intermediate (including the view tensors between the compute nodes) is consumed
++    // exactly once, by the next link of the chain: sub <- permute <- cont1 <- get_rows <-
++    // (reshape views) <- permute <- cont2 <- add <- cpy. the generic subgraph check counts uses
++    // by direct src pointers only and cannot see through the views, so the chain is walked here
++    for (int j = 0; j < 6; ++j) {
++        if ((nodes[j]->flags & GGML_TENSOR_FLAG_COMPUTE) == 0 || (nodes[j]->flags & GGML_TENSOR_FLAG_OUTPUT)) {
++            return false;
++        }
++    }
++    {
++        const ggml_tensor * links[16];
++        int n_links = 0;
++        links[n_links++] = sub;
++        links[n_links++] = cont1->src[0];
++        links[n_links++] = cont1;
++        links[n_links++] = getr;
++        for (const ggml_tensor * v = cont2->src[0]->src[0]; v && ggml_op_is_empty(v->op) && n_links < 14; v = v->src[0]) {
++            links[n_links++] = v;
++        }
++        links[n_links++] = cont2->src[0];
++        links[n_links++] = cont2;
++        links[n_links++] = add;
++        links[n_links++] = cpy;
++        GGML_ASSERT(n_links <= 16);
++
++        for (int j = 0; j < n_links - 1; ++j) {
++            const ggml_tensor * t = links[j];
++            const size_t hash_pos = ggml_hash_find(&gf->visited_hash_set, t);
++            if (t->flags & GGML_TENSOR_FLAG_OUTPUT) {
++                return false;
++            }
++            if (!ggml_bitset_get(gf->visited_hash_set.used, hash_pos) || gf->use_counts[hash_pos] != 1) {
++                return false;
++            }
++        }
++    }
++
++    if (mode == GGML_METAL_FUSION_FULL) {
++        for (const ggml_tensor * t : {sub, cont1, getr, cont2, add, cpy, sinks, idxin, mask, (const ggml_tensor *) sub->src[0]}) {
++            if (!t->data) {
++                return false;
++            }
++        }
++        // the fused kernel reads the bias matmul output, the sinks, the index input and the
++        // mask, and writes the cpy; the write must not overlap any of them. the elided nodes
++        // (sub, cont1, getr, cont2, add) are never written or read, so their storage is free
++        // for the allocator to reuse: the cpy output lands in the dead sub's block in the
++        // full-attention layers, which is why the sub itself is not an overlap input here
++        if (ggml_metal_fusion_overlap(cpy, sub->src[0]) || ggml_metal_fusion_overlap(cpy, mask) ||
++            ggml_metal_fusion_overlap(cpy, sinks) || ggml_metal_fusion_overlap(cpy, idxin)) {
++            return false;
++        }
++    }
++
++    return true;
++}
++
++// CONT + ADD + CPY(f16): the tail of the rel-bias mask chain, for the layer executions whose
++// SUB output aliases the bias matmul output (the allocator makes the sub in place and later
++// hands the f16 mask the same block). there the six-op pattern is rejected by its overlap
++// check and the sub, cont and get_rows run as separate kernels; this pattern packs the rest:
++// dst[q, tok, h] = f16(fl(fl(gathered[h, q, tok]) + mask[q, tok])), the gathered rows being a
++// dense [H x Q x T] f32 tensor that the leading CONT makes dense as [Q x T x H] through a
++// (2, 0, 1, 3) permute and any number of stride-preserving views
++static bool ggml_metal_fusion_check_rel_bias_tail(
++        const ggml_metal_fusion       * fusion,
++        const ggml_tensor * const     * nodes,
++        const ggml_cgraph             * gf,
++        const int                     * node_idxs,
++              int                       idx,
++              ggml_metal_fusion_mode    mode) {
++    GGML_UNUSED(fusion);
++    GGML_UNUSED(node_idxs);
++    GGML_UNUSED(idx);
++
++    const ggml_tensor * cont = nodes[0];
++    const ggml_tensor * add  = nodes[1];
++    const ggml_tensor * cpy  = nodes[2];
++
++    if (add->src[0] != cont || cpy->src[0] != add) {
++        return false;
++    }
++
++    // cont is the dense (2, 0, 1, 3) permute of a dense [H x Q x T] f32 tensor
++    const ggml_tensor * p = cont->src[0];
++    if (!p || p->op != GGML_OP_PERMUTE || !p->src[0]) {
++        return false;
++    }
++    const ggml_tensor * src = ggml_metal_fusion_through_views(p);
++    if (!src || src->type != GGML_TYPE_F32 || !ggml_is_contiguous(src) || src->ne[3] != 1 || src->ne[0] < 1) {
++        return false;
++    }
++    if (!(cont->ne[0] == src->ne[1] && cont->ne[1] == src->ne[2] && cont->ne[2] == src->ne[0] && cont->ne[3] == 1) ||
++        !(p->nb[0] == src->nb[1] && p->nb[1] == src->nb[2] && p->nb[2] == src->nb[0] && p->nb[3] == src->nb[3])) {
++        return false;
++    }
++    for (const ggml_tensor * v = p->src[0]; v && ggml_op_is_empty(v->op) && v != src; v = v->src[0]) {
++        if (!(v->nb[0] == src->nb[0] && v->nb[1] == src->nb[1] && v->nb[2] == src->nb[2] && v->nb[3] == src->nb[3])) {
++            return false;
++        }
++    }
++    if (cont->type != GGML_TYPE_F32 || !ggml_is_contiguous(cont)) {
++        return false;
++    }
++
++    // add: [Q x T x H] + mask [Q x T] (dense f32), cpy: the f16 mask of the same shape
++    const ggml_tensor * mask = add->src[1];
++    if (!mask || add->type != GGML_TYPE_F32 || !ggml_is_contiguous(add) ||
++        mask->type != GGML_TYPE_F32 || mask->ne[0] != add->ne[0] || mask->ne[1] != add->ne[1] ||
++        mask->ne[2] != 1 || mask->ne[3] != 1 ||
++        mask->nb[0] != sizeof(float) || mask->nb[1] % sizeof(float) != 0) {
++        return false;
++    }
++    if (cpy->type != GGML_TYPE_F16 || add->ne[3] != 1 || !ggml_is_contiguous(cpy) ||
++        !(cpy->ne[0] == add->ne[0] && cpy->ne[1] == add->ne[1] && cpy->ne[2] == add->ne[2])) {
++        return false;
++    }
++
++    // the chain is consumed exactly once per link (see the six-op pattern for the use-count walk)
++    for (int j = 0; j < 3; ++j) {
++        if ((nodes[j]->flags & GGML_TENSOR_FLAG_COMPUTE) == 0 || (nodes[j]->flags & GGML_TENSOR_FLAG_OUTPUT)) {
++            return false;
++        }
++    }
++    {
++        const ggml_tensor * links[16];
++        int n_links = 0;
++        links[n_links++] = p;
++        for (const ggml_tensor * v = p->src[0]; v && ggml_op_is_empty(v->op) && v != src && n_links < 14; v = v->src[0]) {
++            links[n_links++] = v;
++        }
++        links[n_links++] = cont;
++        links[n_links++] = add;
++        GGML_ASSERT(n_links <= 16);
++
++        for (int j = 0; j < n_links; ++j) {
++            const ggml_tensor * t = links[j];
++            const size_t hash_pos = ggml_hash_find(&gf->visited_hash_set, t);
++            if (!ggml_bitset_get(gf->visited_hash_set.used, hash_pos) || gf->use_counts[hash_pos] != 1) {
++                return false;
++            }
++        }
++    }
++
++    if (mode == GGML_METAL_FUSION_FULL) {
++        for (const ggml_tensor * t : {cont, add, cpy, src, mask}) {
++            if (!t->data) {
++                return false;
++            }
++        }
++        // the fused kernel reads the gathered rows and the mask and writes the f16 mask
++        if (ggml_metal_fusion_overlap(cpy, src) || ggml_metal_fusion_overlap(cpy, mask)) {
++            return false;
++        }
++    }
++
++    return true;
++}
++
+ // MUL + SQR + SUM_ROWS (or SQR + SUM_ROWS without the scale): the row L2-clip
+ // prelude, absorbed g13-style into one kernel. the square is reduced in the kernel with
+ // the exact thread layout of kernel_sum_rows_impl, so the sum is bit-identical; the square
+@@ -1658,6 +1929,14 @@ static const std::vector<ggml_op> ops_ctl_blend_b = { GGML_OP_MUL, GGML_OP_MUL,
+ // phase sees the same sequence and the reorder cannot interleave the two branches with other ops
+ static const std::vector<ggml_op> ops_ctl_tanh_a = { GGML_OP_UNARY, GGML_OP_MUL, GGML_OP_SUB, GGML_OP_UNARY, GGML_OP_MUL, GGML_OP_ADD };
+ static const std::vector<ggml_op> ops_ctl_tanh_b = { GGML_OP_UNARY, GGML_OP_MUL, GGML_OP_UNARY, GGML_OP_MUL, GGML_OP_SUB, GGML_OP_ADD };
++// the inkling2 rel-bias mask: the bias table (output of a matmul) minus the sinks, two stride
++// changes, the distance gather, the dense mask add and the f16 cast. shapes change along the
++// chain and the gather reads an index input, so the pattern is unsafe and the check callback
++// is the sole validator
++static const std::vector<ggml_op> ops_rel_bias_mask = { GGML_OP_SUB, GGML_OP_CONT, GGML_OP_GET_ROWS, GGML_OP_CONT, GGML_OP_ADD, GGML_OP_CPY };// the tail of the same chain for the layer executions whose sub output aliases the bias matmul
++// output (then the six-op pattern is rejected by its overlap check): the dense permute, the
++// mask add and the f16 cast, the gathered rows being read through the permute strides
++static const std::vector<ggml_op> ops_rel_bias_tail = { GGML_OP_CONT, GGML_OP_ADD, GGML_OP_CPY };
+ static const std::vector<ggml_op> ops_situ = {
+     GGML_OP_SCALE, GGML_OP_UNARY, GGML_OP_UNARY, GGML_OP_SCALE, GGML_OP_SCALE,
+     GGML_OP_UNARY, GGML_OP_MUL, GGML_OP_SCALE, GGML_OP_MUL
+@@ -1826,6 +2105,10 @@ static const std::vector<ggml_metal_fusion> ggml_metal_fusions = {
+     { GGML_METAL_FUSION_CTL_TANH, ops_ctl_tanh_a, {}, true, ggml_metal_fusion_check_ctl_tanh },
+     { GGML_METAL_FUSION_CTL_TANH, ops_ctl_tanh_b, {}, true, ggml_metal_fusion_check_ctl_tanh },
+ 
++    { GGML_METAL_FUSION_REL_BIAS_MASK, ops_rel_bias_mask, {}, true, ggml_metal_fusion_check_rel_bias_mask },
++
++    { GGML_METAL_FUSION_REL_BIAS_TAIL, ops_rel_bias_tail, {}, true, ggml_metal_fusion_check_rel_bias_tail },
++
+     { GGML_METAL_FUSION_SIGMOID_MUL, ops_sigmoid_mul, {}, false, ggml_metal_fusion_check_sigmoid_mul },
+ 
+     { GGML_METAL_FUSION_MUL_SQR_SUM, ops_mul_sqr_sum, {0}, true, ggml_metal_fusion_check_sqr_sum },
+diff --git a/ggml/src/ggml-metal/ggml-metal-fusion.h b/ggml/src/ggml-metal/ggml-metal-fusion.h
+index 3b15a68dd..829534830 100644
+--- a/ggml/src/ggml-metal/ggml-metal-fusion.h
++++ b/ggml/src/ggml-metal/ggml-metal-fusion.h
+@@ -54,6 +54,8 @@ typedef enum ggml_metal_fusion_id {
+     GGML_METAL_FUSION_SITU,        // SCALE+TANH+SIGMOID+SCALE+SCALE+TANH+MUL+SCALE+MUL (full SiTU MoE activation)
+     GGML_METAL_FUSION_CTL_BLEND,    // MUL + (SUB) + MUL + ADD (gated control blend, either emission order)
+     GGML_METAL_FUSION_CTL_TANH,     // UNARY(tanh) + MUL + UNARY(tanh) + SUB + MUL + ADD (control blend with the gate tanhs)
++    GGML_METAL_FUSION_REL_BIAS_MASK, // SUB + CONT + GET_ROWS + CONT + ADD + CPY(f16) (rel-bias table minus sinks, gathered by distance, added to the attention mask)
++    GGML_METAL_FUSION_REL_BIAS_TAIL, // CONT + ADD + CPY(f16) (the tail of the same chain when the sub output aliases the bias matmul output)
+ } ggml_metal_fusion_id;
+ 
+ struct ggml_metal_fusion; // defined in ggml-metal-fusion.cpp
+diff --git a/ggml/src/ggml-metal/ggml-metal-impl.h b/ggml/src/ggml-metal/ggml-metal-impl.h
+index 06d2b5b10..22af389fd 100644
+--- a/ggml/src/ggml-metal/ggml-metal-impl.h
++++ b/ggml/src/ggml-metal/ggml-metal-impl.h
+@@ -830,6 +830,33 @@ typedef struct {
+     uint64_t dst01;  // output row stride (bytes)
+ } ggml_metal_kargs_ctl_tanh;
+ 
++typedef struct {
++    int32_t  nr;      // table rows (distance buckets + the pad row)
++    int32_t  nh;      // heads per table row
++    int32_t  nt;      // queries (table dim 2)
++    uint64_t nbt1;    // table head stride (bytes)
++    uint64_t nbt2;    // table query stride (bytes)
++    uint64_t nbs1;    // sinks head stride (bytes)
++    uint64_t nbs2;    // sinks query stride (bytes)
++    int32_t  nq;      // mask rows (kv positions)
++    uint64_t nbi1;    // index input kv-row stride (bytes); the query stride is sizeof(int32_t)
++    uint64_t nbm0;    // mask kv-row stride (bytes); the query stride is sizeof(float)
++    uint64_t nbd1;    // dst query stride (bytes)
++    uint64_t nbd2;    // dst head stride (bytes); the kv-row stride is sizeof(half)
++} ggml_metal_kargs_rel_bias_mask;
++
++typedef struct {
++    int32_t  nh;      // heads (the contiguous dim of the gathered rows)
++    int32_t  nq;      // mask rows (kv positions)
++    int32_t  nt;      // queries
++    uint64_t nbs0;    // gathered head stride (bytes)
++    uint64_t nbs1;    // gathered kv-row stride (bytes)
++    uint64_t nbs2;    // gathered query stride (bytes)
++    uint64_t nbm0;    // mask kv-row stride (bytes); the query stride is sizeof(float)
++    uint64_t nbd1;    // dst query stride (bytes)
++    uint64_t nbd2;    // dst head stride (bytes); the kv-row stride is sizeof(half)
++} ggml_metal_kargs_rel_bias_tail;
++
+ typedef struct {
+     int32_t  IC;
+     int32_t  IH;
+diff --git a/ggml/src/ggml-metal/ggml-metal-ops.cpp b/ggml/src/ggml-metal/ggml-metal-ops.cpp
+index db1810696..cabc0f2a8 100644
+--- a/ggml/src/ggml-metal/ggml-metal-ops.cpp
++++ b/ggml/src/ggml-metal/ggml-metal-ops.cpp
+@@ -2600,6 +2600,16 @@ int ggml_metal_op_set(ggml_metal_op_t ctx, int idx) {
+ int ggml_metal_op_cpy(ggml_metal_op_t ctx, int idx) {
+     ggml_tensor * op = ctx->node(idx);
+ 
++    // the tail of the inkling2 rel-bias mask anchors at its dense permute
++    if (op->op == GGML_OP_CONT && ctx->use_fusion()) {
++        int n = 1;
++        const ggml_metal_fusion * fusion = ctx->can_fuse(idx, GGML_METAL_FUSION_FULL, &n);
++        if (fusion && ggml_metal_fusion_get_id(fusion) == GGML_METAL_FUSION_REL_BIAS_TAIL) {
++            ctx->count_fusions(fusion);
++            return ggml_metal_op_rel_bias_tail_fused(ctx, idx);
++        }
++    }
++
+     ggml_metal_library_t lib = ctx->lib;
+     ggml_metal_encoder_t enc = ctx->enc;
+ 
+@@ -4668,6 +4678,12 @@ int ggml_metal_op_bin(ggml_metal_op_t ctx, int idx) {
+             return ggml_metal_op_ctl_blend_fused(ctx, idx);
+         }
+ 
++        // the inkling2 rel-bias mask anchors at the table-minus-sinks sub
++        if (fusion && ggml_metal_fusion_get_id(fusion) == GGML_METAL_FUSION_REL_BIAS_MASK) {
++            ctx->count_fusions(fusion);
++            return ggml_metal_op_rel_bias_mask_fused(ctx, idx);
++        }
++
+         // SiTU epilogue: (act*sig) * (lb*tanh_up) in one pass
+         if (fusion && ggml_metal_fusion_get_id(fusion) == GGML_METAL_FUSION_SITU_TAIL) {
+             ctx->count_fusions(fusion);
+@@ -6033,6 +6049,119 @@ int ggml_metal_op_ctl_blend_fused(ggml_metal_op_t ctx, int idx) {
+     return 4;
+ }
+ 
++int ggml_metal_op_rel_bias_mask_fused(ggml_metal_op_t ctx, int idx) {
++    ggml_metal_library_t lib = ctx->lib;
++    ggml_metal_encoder_t enc = ctx->enc;
++
++    const ggml_tensor * sub  = ctx->node(idx + 0);
++    const ggml_tensor * getr = ctx->node(idx + 2);
++    const ggml_tensor * add  = ctx->node(idx + 4);
++    const ggml_tensor * cpy  = ctx->node(idx + 5);
++
++    const ggml_tensor * sinks = sub->src[1];
++    const ggml_tensor * idxin = getr->src[1];
++    const ggml_tensor * mask  = add->src[1];
++
++    // the encode loop pre-checked the leading sub only, check the rest of the chain
++    for (int i = 1; i < 6; ++i) {
++        if (!ggml_metal_op_concurrency_check(ctx, ctx->node(idx + i))) {
++            ggml_metal_op_concurrency_reset(ctx);
++
++            break;
++        }
++    }
++
++    // the sub node is elided: the kernel reads the bias matmul output and subtracts the sinks itself
++    const ggml_tensor * table = sub->src[0];
++
++    ggml_metal_kargs_rel_bias_mask args = {
++        /*.nr   =*/ (int32_t) table->ne[0],
++        /*.nh   =*/ (int32_t) table->ne[1],
++        /*.nt   =*/ (int32_t) table->ne[2],
++        /*.nbt1 =*/ table->nb[1],
++        /*.nbt2 =*/ table->nb[2],
++        /*.nbs1 =*/ sinks->nb[1],
++        /*.nbs2 =*/ sinks->nb[2],
++        /*.nq   =*/ (int32_t) add->ne[0],
++        /*.nbi1 =*/ idxin->nb[1],
++        /*.nbm0 =*/ mask->nb[1],
++        /*.nbd1 =*/ cpy->nb[1],
++        /*.nbd2 =*/ cpy->nb[2],
++    };
++
++    auto pipeline = ggml_metal_library_get_pipeline_rel_bias_mask(lib);
++
++    ggml_metal_encoder_set_pipeline(enc, pipeline);
++    ggml_metal_encoder_set_bytes   (enc, &args, sizeof(args), 0);
++    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(table),  1);
++    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(sinks),  2);
++    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(idxin),  3);
++    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(mask),   4);
++    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(cpy),    5);
++
++    // one thread per (kv position, query); each writes the nh heads of its output row
++    const int total = (int) (cpy->ne[0] * cpy->ne[1]);
++    const int nth = 256;
++    const int ntg = (total + nth - 1) / nth;
++    ggml_metal_encoder_dispatch_threadgroups(enc, ntg, 1, 1, nth, 1, 1);
++
++    return 6;
++}
++
++int ggml_metal_op_rel_bias_tail_fused(ggml_metal_op_t ctx, int idx) {
++    ggml_metal_library_t lib = ctx->lib;
++    ggml_metal_encoder_t enc = ctx->enc;
++
++    const ggml_tensor * cont = ctx->node(idx + 0);
++    const ggml_tensor * add  = ctx->node(idx + 1);
++    const ggml_tensor * cpy  = ctx->node(idx + 2);
++
++    const ggml_tensor * mask = add->src[1];
++
++    // the encode loop pre-checked the leading cont only, check the rest of the chain
++    for (int i = 1; i < 3; ++i) {
++        if (!ggml_metal_op_concurrency_check(ctx, ctx->node(idx + i))) {
++            ggml_metal_op_concurrency_reset(ctx);
++
++            break;
++        }
++    }
++
++    // the gathered rows: the dense tensor behind the permute (through any stride-preserving views)
++    const ggml_tensor * src = cont->src[0]->src[0];
++    while (ggml_op_is_empty(src->op) && src->src[0]) {
++        src = src->src[0];
++    }
++
++    ggml_metal_kargs_rel_bias_tail args = {
++        /*.nh   =*/ (int32_t) cont->ne[2],
++        /*.nq   =*/ (int32_t) cont->ne[0],
++        /*.nt   =*/ (int32_t) cont->ne[1],
++        /*.nbs0 =*/ src->nb[0],
++        /*.nbs1 =*/ src->nb[1],
++        /*.nbs2 =*/ src->nb[2],
++        /*.nbm0 =*/ mask->nb[1],
++        /*.nbd1 =*/ cpy->nb[1],
++        /*.nbd2 =*/ cpy->nb[2],
++    };
++
++    auto pipeline = ggml_metal_library_get_pipeline_rel_bias_tail(lib);
++
++    ggml_metal_encoder_set_pipeline(enc, pipeline);
++    ggml_metal_encoder_set_bytes   (enc, &args, sizeof(args), 0);
++    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(src),  1);
++    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(mask), 2);
++    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(cpy),  3);
++
++    // one thread per (kv position, query); each writes the nh heads of its output row
++    const int total = (int) (cpy->ne[0] * cpy->ne[1]);
++    const int nth = 256;
++    const int ntg = (total + nth - 1) / nth;
++    ggml_metal_encoder_dispatch_threadgroups(enc, ntg, 1, 1, nth, 1, 1);
++
++    return 3;
++}
++
+ int ggml_metal_op_ctl_tanh_fused(ggml_metal_op_t ctx, int idx) {
+     ggml_metal_library_t lib = ctx->lib;
+     ggml_metal_encoder_t enc = ctx->enc;
+diff --git a/ggml/src/ggml-metal/ggml-metal-ops.h b/ggml/src/ggml-metal/ggml-metal-ops.h
+index 19579e670..178fb17c6 100644
+--- a/ggml/src/ggml-metal/ggml-metal-ops.h
++++ b/ggml/src/ggml-metal/ggml-metal-ops.h
+@@ -102,6 +102,8 @@ int ggml_metal_op_situ_tail_fused   (ggml_metal_op_t ctx, int idx);
+ int ggml_metal_op_situ_fused        (ggml_metal_op_t ctx, int idx);
+ int ggml_metal_op_ctl_blend_fused    (ggml_metal_op_t ctx, int idx);
+ int ggml_metal_op_ctl_tanh_fused     (ggml_metal_op_t ctx, int idx);
++int ggml_metal_op_rel_bias_mask_fused(ggml_metal_op_t ctx, int idx);
++int ggml_metal_op_rel_bias_tail_fused(ggml_metal_op_t ctx, int idx);
+ int ggml_metal_op_sigmoid_mul_fused  (ggml_metal_op_t ctx, int idx);
+ int ggml_metal_op_sqr_sum_fused     (ggml_metal_op_t ctx, int idx);
+ int ggml_metal_op_upscale           (ggml_metal_op_t ctx, int idx);
+diff --git a/ggml/src/ggml-metal/kernels/misc.metal b/ggml/src/ggml-metal/kernels/misc.metal
+index 16c6fdc20..ed7e5f242 100644
+--- a/ggml/src/ggml-metal/kernels/misc.metal
++++ b/ggml/src/ggml-metal/kernels/misc.metal
+@@ -718,6 +718,75 @@ kernel void kernel_ctl_tanh_f32(
+ }
+ #pragma clang fp contract(fast)
+ 
++// inkling2 rel-bias mask tail (the layer executions whose sub output aliases the bias matmul
++// output): dst[q, tok, h] = f16(fl(fl(src[h, q, tok]) + mask[q, tok])) with the dense [H x Q x T]
++// gathered rows read in place, exactly as CONT + ADD + CPY(f16) produce. one thread per (q, tok)
++#pragma clang fp contract(off)
++kernel void kernel_rel_bias_tail_f16(
++        constant ggml_metal_kargs_rel_bias_tail & args,
++        device const char * src,
++        device const char * src_mask,
++        device       char * dst,
++        uint tgpig [[threadgroup_position_in_grid]],
++        uint tpitg [[thread_position_in_threadgroup]],
++        uint ntg   [[threads_per_threadgroup]]) {
++    const int i01 = tgpig * ntg + tpitg;
++    if (i01 >= (uint) (args.nq * args.nt)) { return; }
++    const int iq   = i01 / args.nt;
++    const int itok = i01 % args.nt;
++    device const char * srow = src + (size_t) iq*args.nbs1 + (size_t) itok*args.nbs2;
++    const float m = ((device const float *) (src_mask + (size_t) itok*args.nbm0))[iq];
++    device half * d = (device half *) (dst + (size_t) itok*args.nbd1 + (size_t) iq*2);
++    for (int h = 0; h < args.nh; ++h) {
++        const float s = *((device const float *) (srow + (size_t) h*args.nbs0));
++        d[(size_t) h*args.nbd2/2] = (half) (s + m);
++    }
++}
++#pragma clang fp contract(fast)
++
++// inkling2 rel-bias attention mask: dst[q, tok, h] = f16(fl(fl(table[idx[q, tok], h, tok] - sinks[h, tok]) + mask[q, tok])).
++// exactly the SUB / CONT / GET_ROWS / CONT / ADD / CPY(f16) chain of the graph, which only
++// changes strides in between: the gather is a permutation so the sub commutes with it bit for
++// bit. one thread per (q, tok) writes the nh heads of one output row; the table row is read
++// with head stride nbt1 and is L2-resident across the nq queries
++#pragma clang fp contract(off)
++kernel void kernel_rel_bias_mask_f16(
++        constant ggml_metal_kargs_rel_bias_mask & args,
++        device const char * src_table,
++        device const char * src_sinks,
++        device const char * src_idx,
++        device const char * src_mask,
++        device       char * dst,
++        uint tgpig [[threadgroup_position_in_grid]],
++        uint tpitg [[thread_position_in_threadgroup]],
++        uint ntg   [[threads_per_threadgroup]]) {
++
++    const int i01 = tgpig * ntg + tpitg;
++    if (i01 >= (uint) (args.nq * args.nt)) {
++        return;
++    }
++
++    const int iq  = i01 / args.nt;
++    const int itok = i01 % args.nt;
++
++    // the index input and the mask are dense [nq x nt]: dim0 (the kv position) is the fastest
++    const int r = ((device const int32_t *) (src_idx + (size_t) itok*args.nbi1))[iq];
++
++    // table[r, h, tok] with row r gathered; nb[0] of the table is sizeof(float) (dense)
++    device const char * trow = src_table + (size_t) r*4                 + (size_t) itok*args.nbt2;
++    device const char * srow = src_sinks                             + (size_t) itok*args.nbs2;
++
++    const float m = ((device const float *) (src_mask + (size_t) itok*args.nbm0))[iq];
++
++    device half * d = (device half *) (dst + (size_t) itok*args.nbd1 + (size_t) iq*2);
++
++    for (int h = 0; h < args.nh; ++h) {
++        const float t = *((device const float *) (trow + (size_t) h*args.nbt1)) - *((device const float *) (srow + (size_t) h*args.nbs1));
++        d[(size_t) h*args.nbd2/2] = (half) (t + m);
++    }
++}
++#pragma clang fp contract(fast)
++
+ // full SiTU MoE activation (inkling2): out = (b0*tanh(g*s0))*sigmoid(g) * (b1*tanh(u*s1)),
+ // the exact 9-op chain in one pass over the strided gate/up views; every op is a mul or
+ // a transcendental, so the op order matches the unfused chain bit-identically. the flat
+diff --git a/tests/test-backend-ops.cpp b/tests/test-backend-ops.cpp
+index 962980164..f82255ec2 100644
+--- a/tests/test-backend-ops.cpp
++++ b/tests/test-backend-ops.cpp
+@@ -4982,6 +4982,115 @@ struct test_ctl_tanh_fuse : public test_case {
+     }
+ };
+ 
++// rel-bias mask chain of the inkling2 attention: table (bias matmul output) minus sinks,
++// permute made dense, distance gather (GET_ROWS), reshape, permute made dense, add the dense
++// attention mask, cast to f16. the fused Metal kernel reads the bias matmul output directly
++// and subtracts the sinks itself (the gather is a permutation, so sub-then-gather is
++// gather-then-sub bit for bit). ne[2] selects the build: 0 = the graph build (reshape before
++// the second permute), 2 = without the intermediate reshape, 3 = the sub output is consumed
++// twice (the six-op pattern must not fire; its three-op tail CONT + ADD + CPY does), 4 = the
++// f32 mask requested as an output (must not fuse), 5 = the mask is a strided view of a wider
++// tensor
++struct test_rel_bias_mask_fuse : public test_case {
++    const std::array<int64_t, 3> ne;
++
++    const int64_t n_rows = 1025;   // distance buckets + the pad row
++    const int64_t n_head = 24;
++
++    std::string op_desc(ggml_tensor * t) override {
++        GGML_UNUSED(t);
++        return "REL_BIAS_MASK_FUSE";
++    }
++
++    bool run_whole_graph() override { return true; }
++
++    std::string vars() override {
++        return VARS_TO_STR1(ne);
++    }
++
++    test_rel_bias_mask_fuse(std::array<int64_t, 3> ne = {1024, 8, 0})
++        : ne(ne) {}
++
++    ggml_tensor * build_graph(ggml_context * ctx) override {
++        const int64_t n_kv  = ne[0];
++        const int64_t n_tok = ne[1];
++        const int     kind = (int) ne[2];
++
++        ggml_tensor * table0 = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n_rows, n_head, n_tok);   // the bias matmul output
++        ggml_tensor * sinks  = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 1, n_head, n_tok);
++        ggml_tensor * rel_pos = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_kv, n_tok);
++        ggml_tensor * mask_full = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 2*n_kv, n_tok);
++        ggml_set_name(table0, "table0");
++        ggml_set_name(sinks, "sinks");
++        ggml_set_name(rel_pos, "rel_pos");
++        ggml_set_name(mask_full, "mask_full");
++
++        // the dense attention mask [n_kv x n_tok]: the second half of a wider tensor when kind == 5
++        ggml_tensor * mask = kind == 5 ? ggml_view_2d(ctx, mask_full, n_kv, n_tok, mask_full->nb[1], n_kv*sizeof(float))
++                                       : ggml_view_2d(ctx, mask_full, n_kv, n_tok, mask_full->nb[1], 0);
++
++        ggml_tensor * subn = ggml_sub(ctx, table0, sinks);                                   // [n_rows x H x T]
++        ggml_tensor * table = ggml_cont(ctx, ggml_permute(ctx, subn, 1, 0, 2, 3));            // [H x n_rows x T]
++        ggml_tensor * kq_b0 = ggml_get_rows(ctx, table, rel_pos);                            // [H x n_kv x T]
++        ggml_tensor * kq_b  = kind == 2 ? kq_b0 : ggml_reshape_4d(ctx, kq_b0, n_head, n_kv, n_tok, 1);
++        ggml_tensor * kq_bc = ggml_cont(ctx, ggml_permute(ctx, kq_b, 2, 0, 1, 3));            // [n_kv x T x H]
++        ggml_tensor * kq_mask32 = ggml_add(ctx, kq_bc, mask);
++        ggml_tensor * out = ggml_cast(ctx, kq_mask32, GGML_TYPE_F16);
++        ggml_set_name(out, "out");
++
++        if (kind == 4) {
++            // the f32 mask is requested as an output: the add cannot be elided, must not fuse
++            ggml_set_output(kq_mask32);
++        }
++
++        if (kind == 3) {
++            // a second consumer of the sub output: the chain must stay unfused
++            ggml_tensor * scopy = ggml_cont(ctx, subn);
++            ggml_tensor * ssum  = ggml_cast(ctx, ggml_sum(ctx, scopy), GGML_TYPE_F16);
++            out = ggml_add(ctx, out, ggml_reshape_3d(ctx, ssum, 1, 1, 1));
++            ggml_set_name(out, "out2");
++        }
++
++        return out;
++    }
++
++    void initialize_tensors(ggml_context * ctx) override {
++        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
++            const std::string name = ggml_get_name(t);
++            if (name == "table0" || name == "sinks") {
++                init_tensor_uniform(t, -3.0f, 3.0f);
++            } else if (name == "rel_pos") {
++                // distance buckets over the whole table, including the pad row
++                std::mt19937 rng(0x5A17 + (uint32_t) (ne[0] + ne[1]));
++                std::uniform_int_distribution<int64_t> dist(0, n_rows - 1);
++                std::vector<int64_t> data(ggml_nelements(t));
++                for (size_t i = 0; i < data.size(); i++) {
++                    data[i] = dist(rng);
++                }
++                std::vector<int32_t> data32(data.size());
++                for (size_t i = 0; i < data.size(); i++) {
++                    data32[i] = (int32_t) data[i];
++                }
++                ggml_backend_tensor_set(t, data32.data(), 0, data32.size() * sizeof(int32_t));
++            } else if (name == "mask_full") {
++                // an attention mask: finite scores with fully masked rows at -1e9
++                std::mt19937 rng(0x5A17 + 1);
++                std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
++                std::vector<float> data(ggml_nelements(t));
++                for (size_t i = 0; i < data.size(); i++) {
++                    data[i] = dist(rng);
++                }
++                for (int64_t i1 = 0; i1 < t->ne[1]; ++i1) {
++                    for (int64_t i0 = t->ne[0] / 2; i0 < t->ne[0]; ++i0) {
++                        data[i0 + t->ne[0] * i1] = -1e9f;
++                    }
++                }
++                ggml_backend_tensor_set(t, data.data(), 0, data.size() * sizeof(float));
++            }
++        }
++    }
++};
++
+ struct test_situ_tail_fuse : public test_case {
+     const std::array<int64_t, 3> ne;
+ 
+@@ -11354,6 +11463,14 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+     test_cases.emplace_back(new test_ctl_tanh_fuse({2304, 1, 0}));    // c1 shape
+     test_cases.emplace_back(new test_ctl_tanh_fuse({2304, 8, 2}));    // sigmoid gates: must not fuse (CTL_TANH is tanh-only)
+     test_cases.emplace_back(new test_ctl_tanh_fuse({2304, 1, 2}));    // c1 shape, sigmoid gates
++    // inkling2 rel-bias mask chain (SUB + CONT + GET_ROWS + CONT + ADD + CPY(f16) in one kernel)
++    test_cases.emplace_back(new test_rel_bias_mask_fuse({1024, 8, 0}));   // SWA mask (n_kv 1024), the graph build
++    test_cases.emplace_back(new test_rel_bias_mask_fuse({2048, 8, 0}));   // full-attention mask (n_kv 2048)
++    test_cases.emplace_back(new test_rel_bias_mask_fuse({1024, 8, 2}));   // without the intermediate reshape
++    test_cases.emplace_back(new test_rel_bias_mask_fuse({1024, 8, 5}));   // mask as a strided view of a wider tensor
++    test_cases.emplace_back(new test_rel_bias_mask_fuse({1, 1, 0}));      // c1 shape
++    test_cases.emplace_back(new test_rel_bias_mask_fuse({1024, 8, 3}));   // the sub output is consumed twice: must not fuse
++    test_cases.emplace_back(new test_rel_bias_mask_fuse({1024, 8, 4}));   // f32 mask requested as an output: must not fuse
+     // full SiTU MoE activation: 48 per token
+     test_cases.emplace_back(new test_situ_fuse({1152, 8, 1}));
+     test_cases.emplace_back(new test_situ_fuse({1152, 24, 1}));

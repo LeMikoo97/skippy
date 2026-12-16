@@ -4,15 +4,16 @@
 Round 48 (M6B-NS c16): the reader of the unfused-dispatch STRUCTURE profile of the standing state at depth 0 on an M6 node.
 No patch: the kept arm of the standing bundle runs with SKIPPY_PIPELAT=1 SKIPPY_OPUNFUSED=1, and dspark-unfused.patch counts every
 node encoded as a SINGLE op (neither a fused group nor a no-op) by op and by its four extents, cumulatively per server process,
-printing one OPUNFUSED line per graph compute (after the OPUNFUSEDCTX line of that compute). A PROFILE round: no arm is kept or
-reverted; the standing number does not move.
+printing one OPUNFUSED line per graph compute (after the OPUNFUSEDCTX line of that compute). The standing harness copies no
+OPUNFUSED record into the job log: the round's bundle adds that dump (a tail of the lines starting OPUNFUSED, between RECORDS_BEGIN and
+RECORDS_END) to run_ab_sync.sh and nothing else. A PROFILE round: no arm is kept or reverted; the standing number does not move.
 
 Reading (the rules are registered in Part A of record/FLEET.md before the spec):
-  a segment = one server process (a new one starts when the compute index goes backwards); its tag is the KNOBPROOF tag printed in it;
+  a segment = one dump block the harness copied into the job log (RECORDS_BEGIN <run> OPUNFUSED up to RECORDS_END), tagged by the run name;
   a steady decode step = two consecutive dumps of one segment whose compute indices differ by one and whose node counts are equal;
   the decode node count = the node count with the most such steps;
   the per-step table = the difference of the two cumulative dumps (op, extents, count per step);
-  V1: the kept arm's env carries both switches as whole whitespace-delimited items in at least 6 env lines, and the log holds
+  V1: the arm's env carries both switches as whole whitespace-delimited items in at least 2 env lines (one per run), and the log holds
       OPUNFUSEDCTX and OPUNFUSED lines; a dump line that is cut or malformed makes no step pair and is counted (at most the larger of 2 and 2 pct of the dump lines);
   V2: the table is stable - the most common per-step table occurs at least 3 times in at least 2 segments;
   V3: its total lies between 1000 and the step dispatch count the kept arm's KNOBPROOF lines print (single ops + fused groups).
@@ -36,22 +37,24 @@ def selftest():
 ROOT = '/Users/jdumay/skippy-fleet-hillclimb'
 KIND = 'm6bns-unfused'
 ROUND = 48
-BID = 'b4545b536a96'
+BID = '58f0be0e2673'
 R40 = ROOT + '/record/results/m6bns-c3-m6b-1438f6545bed.json'
 OUT = ROOT + '/record/results/m6bns-c16-m6b-%s.json' % BID
 SWITCHES = ('SKIPPY_PIPELAT=1', 'SKIPPY_OPUNFUSED=1')
-MIN_ENV_LINES, MIN_STEPS, MIN_SEGS, MIN_TOTAL = 6, 3, 2, 1000
+MIN_ENV_LINES, MIN_STEPS, MIN_SEGS, MIN_TOTAL = 2, 3, 2, 1000
 
 CTX = re.compile(r'OPUNFUSEDCTX ctx=(\d+) compute=(\d+) nodes=(-?\d+)')
 DUMP = re.compile(r'OPUNFUSED \| (.*)$')
 SHAPE = re.compile(r'\[(-?\d+)x(-?\d+)x(-?\d+)x(-?\d+)\]=(\d+)')
 STEP = re.compile(r'step_nodes=(\d+) step_dispatches=(\d+) step_elided=(\d+)')
 TAG = re.compile(r'KNOBPROOF tag=(\S+)')
+BEGIN = re.compile(r'RECORDS_BEGIN (\S+) OPUNFUSED\s*$')          # the harness dump block of one server log (recovery-src/bundles/<id>/run_ab_sync.sh)
+ENDM = re.compile(r'RECORDS_END (\S+) OPUNFUSED\s*$')
 
 
 def env_has(env, token):
     """A switch is a whole whitespace-delimited item of the env list (the harness prints 'env' once for the whole list)."""
-    return re.search(r'(?:^|\s)' + re.escape(token) + r'(?=\s|$)', env) is not None
+    return re.search(r'(?:^|\s)' + re.escape(token) + r'(?=[\s)])', env) is not None   # the harness closes its env list with ')'
 
 
 def parse_dump(items):
@@ -74,21 +77,30 @@ def parse_dump(items):
 
 
 def read_log(path):
-    segments, cur, last_ctx, last_compute, env_lines, tags = [], None, None, None, 0, []
+    """The dump blocks the harness copied (RECORDS_BEGIN <run> OPUNFUSED ... RECORDS_END): one segment per block, tagged by the run name."""
+    segments, cur, env_lines = [], None, 0
     with open(path, errors='replace') as fh:
         for line in fh:
-            if 'OPUNFUSEDCTX ' in line:
-                m = CTX.search(line)
-                if m:
-                    ctx, compute, nodes = int(m.group(1)), int(m.group(2)), int(m.group(3))
-                    if cur is None or ctx != last_ctx or compute < last_compute:
-                        cur = {'ctx': ctx, 'tag': None, 'dumps': []}
-                        segments.append(cur)
-                    cur['dumps'].append({'compute': compute, 'nodes': nodes, 'table': None})
-                    last_ctx, last_compute = ctx, compute
-                    continue
+            m = BEGIN.search(line)
+            if m:
+                cur = {'ctx': None, 'tag': m.group(1), 'dumps': [], 'step': None}
+                segments.append(cur)
+                continue
+            if ENDM.search(line):
+                cur = None
+                continue
+            if cur is None:
+                if ' env ' in line and all(env_has(line, t) for t in SWITCHES):
+                    env_lines += 1
+                continue
+            m = CTX.search(line)
+            if m:
+                ctx, compute, nodes = int(m.group(1)), int(m.group(2)), int(m.group(3))
+                cur['ctx'] = ctx
+                cur['dumps'].append({'compute': compute, 'nodes': nodes, 'table': None})
+                continue
             m = DUMP.search(line)
-            if m and cur is not None and cur['dumps'] and cur['dumps'][-1]['table'] is None:
+            if m and cur['dumps'] and cur['dumps'][-1]['table'] is None:
                 body = m.group(1).rstrip()
                 if body.endswith('"'):
                     body = body[:-1].rstrip()
@@ -98,16 +110,7 @@ def read_log(path):
                     cur['dumps'][-1]['table'] = 'bad'
                     cur['dumps'][-1]['bad'] = str(e)[:120]
                 continue
-            m = TAG.search(line)
-            if m and 'C6PROOF' in line:
-                tags.append((m.group(1), line))
-                if cur is not None:
-                    s = STEP.search(line)
-                    if s:
-                        cur['step'] = (int(s.group(1)), int(s.group(2)), int(s.group(3)), m.group(1))
-            if ' env ' in line and all(env_has(line, t) for t in SWITCHES):
-                env_lines += 1
-    return segments, env_lines, tags
+    return segments, env_lines
 
 
 def steps_of(segments):
@@ -135,7 +138,7 @@ def r40_index():
 
 
 def read(path):
-    segments, env_lines, tags = read_log(path)
+    segments, env_lines = read_log(path)
     steps = steps_of(segments)
     v1 = {'env_lines': env_lines, 'segments_with_dumps': sum(1 for s in segments if s['dumps']),
           'dump_lines': sum(len(s['dumps']) for s in segments),
@@ -149,7 +152,7 @@ def read(path):
     v2 = {'steps': len(steps), 'decode_nodes': decode_nodes, 'steps_at_decode_nodes': sum(by_nodes[n] for n in [decode_nodes] if decode_nodes),
           'distinct_tables': len(tables), 'modal_count': modal_n, 'modal_segments': segs}
     v2['ok'] = modal_n >= MIN_STEPS and len(segs) >= MIN_SEGS
-    kept = sorted({(s['step'][0], s['step'][1], s['step'][2]) for s in segments if s.get('step')})
+    kept = sorted({(int(m.group(1)), int(m.group(2)), int(m.group(3))) for m in STEP.finditer(open(path, errors='replace').read())})
     total = sum(n for _, n in modal)
     v3 = {'single_ops_per_step': total, 'kept_step_nodes_dispatches_elided': kept}
     v3['ok'] = MIN_TOTAL <= total and bool(kept) and all(total <= d for _, d, _ in kept)
@@ -199,16 +202,17 @@ def _selftest_problems():
         return ' | '.join('%s=%d %s' % (op, sum(d.values()), ' '.join('[%s]=%d' % ('x'.join(str(x) for x in sh), n) for sh, n in sorted(d.items())))
                           for op, d in sorted(by_op.items()))
     def mk(seg, base, reps):
-        out = ['[out] KNOBPROOF tag=new-kept-d0-r%d C6PROOF compute=23 nodes=11473 streak=15 | step_nodes=11473 step_dispatches=3579 step_elided=2760 step_c6_groups=336 step_c6_elided=608 step_chunks=45' % seg]
-        for r in range(3):
-            out.append('[out] run=%d env GGML_METAL_C6_DISPATCH=1 %s %s' % (r, SWITCHES[0], SWITCHES[1]))
-            out.append('[out] other env GGML_METAL_C6_DISPATCH=1 SKIPPY_OPUNFUSED=0')
+        name = 'server-sweep-x-unf-d0' + ('' if seg == 1 else '-r2')
+        out = ['[out] KNOBPROOF tag=sweep-d0-r%d C6PROOF compute=23 nodes=11473 streak=15 | step_nodes=11473 step_dispatches=3579 step_elided=2760 step_c6_groups=336 step_c6_elided=608 step_chunks=45' % seg,
+               '[out] [08:00:59] bench sweep-x-unf-d0%s (bin-new depth 0 env GGML_METAL_C6_DISPATCH=1 %s %s) load: 0.86 0.93 1.17' % (('' if seg == 1 else '-r2'), SWITCHES[0], SWITCHES[1]),
+               '[out] RECORDS %s OPUNFUSED count=400' % name, '[out] RECORDS_BEGIN %s OPUNFUSED ' % name]
         cum = collections.Counter()
         out.append('[out] OPUNFUSEDCTX ctx=%d compute=1 nodes=300000' % seg); out.append('[out] OPUNFUSED | ' + dump({('ADD', (4096, 1, 1, 1)): 5}))
         cum.update({('ADD', (4096, 1, 1, 1)): 5})
         for i in range(reps):
             cum.update(base)
             out.append('[out] OPUNFUSEDCTX ctx=%d compute=%d nodes=11473' % (seg, 10 + i)); out.append('[out] OPUNFUSED | ' + dump({k: v for k, v in cum.items()}))
+        out.append('[out] RECORDS_END %s OPUNFUSED ' % name)
         return out
     base = {('ADD', (4096, 1, 1, 1)): 96, ('SCALE', (4096, 1, 1, 1)): 190, ('MUL_MAT', (2304, 1, 1, 1)): 48, ('SUB', (1025, 24, 1, 1)): 48}
     base[('MUL_MAT', (2304, 1, 1, 1))] = 48
