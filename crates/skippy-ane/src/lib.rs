@@ -159,10 +159,8 @@ pub(crate) fn dispatch_with_scheduler<T>(
         .with_resident_warm(resident_warm);
     match scheduler.schedule_blocking(request, None)? {
         AneAssignment::Ane(grant) => {
-            // Scheduler lock is not held while executing Core ML; drop releases grant.
-            let outcome = run_ane(output);
-            drop(grant);
-            Ok((DispatchBackend::Ane, outcome?))
+            // Scheduler lock is not held while executing Core ML; run() scopes grant drop.
+            Ok((DispatchBackend::Ane, grant.run(|_| run_ane(output))?))
         }
         AneAssignment::CpuFallback => Ok((DispatchBackend::CpuFallback, run_cpu(output)?)),
     }

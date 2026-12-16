@@ -129,6 +129,7 @@ impl From<OffloadAssignment<AppleNeuralEngine>> for AneAssignment {
 
 /// RAII lease for one active ANE dispatch slot. Dropping records observed wall
 /// time into the policy and cost model and wakes waiting callers.
+#[must_use = "dropping an AneGrant releases the ANE slot; scope ANE work with `grant.run(...)`"]
 pub struct AneGrant(OffloadGrant<AppleNeuralEngine>);
 
 impl AneGrant {
@@ -138,6 +139,11 @@ impl AneGrant {
 
     pub fn elapsed(&self) -> Duration {
         self.0.elapsed()
+    }
+
+    /// Executes `f` while holding this grant, releasing the ANE slot when `f` returns or unwinds.
+    pub fn run<R>(self, f: impl FnOnce(&Self) -> R) -> R {
+        f(&self)
     }
 }
 
@@ -954,5 +960,25 @@ mod tests {
         drop(first);
 
         assert!(scheduler.try_schedule_sync(depth).unwrap().is_none());
+    }
+
+    #[test]
+    fn ane_grant_run_holds_and_releases_active_slot() {
+        let scheduler = test_scheduler(1);
+        let AneAssignment::Ane(grant) = scheduler
+            .schedule_blocking(
+                AneRequest::new(AneModelKey::from_name("depth"), AneWorkload::CoreMlGraph),
+                None,
+            )
+            .unwrap()
+        else {
+            panic!("expected ANE grant");
+        };
+        let result = grant.run(|_| {
+            assert_eq!(scheduler.snapshot().active, 1);
+            7
+        });
+        assert_eq!(result, 7);
+        assert_eq!(scheduler.snapshot().active, 0);
     }
 }

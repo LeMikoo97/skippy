@@ -221,6 +221,7 @@ pub enum OffloadAssignment<D: OffloadDevice> {
 
 /// RAII lease for one active device dispatch slot. Dropping records observed
 /// wall time into the policy and cost model and wakes waiting callers.
+#[must_use = "dropping an OffloadGrant releases the device slot; scope device work with `grant.run(...)`"]
 pub struct OffloadGrant<D: OffloadDevice> {
     inner: Arc<SchedulerInner<D>>,
     active_id: u64,
@@ -235,6 +236,42 @@ impl<D: OffloadDevice> OffloadGrant<D> {
 
     pub fn elapsed(&self) -> Duration {
         self.started.elapsed()
+    }
+
+    /// Executes `f` while holding this grant, releasing the slot when `f` returns or unwinds.
+    ///
+    /// ```compile_fail
+    /// use skippy_offload::{
+    ///     OffloadAssignment, OffloadCostTerms, OffloadDevice, OffloadModelKey, OffloadRequest,
+    ///     OffloadScheduler, OffloadSchedulerConfig, OffloadSlots, OffloadWorkload,
+    /// };
+    ///
+    /// #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+    /// enum TestWorkload {
+    ///     Graph,
+    /// }
+    /// impl OffloadWorkload for TestWorkload {
+    ///     fn as_str(self) -> &'static str {
+    ///         "graph"
+    ///     }
+    /// }
+    /// struct TestDevice;
+    /// impl OffloadDevice for TestDevice {
+    ///     type Workload = TestWorkload;
+    ///     const NAME: &'static str = "test";
+    ///     const DEFAULT_COST_TERMS: OffloadCostTerms = OffloadCostTerms::GENERIC_DEFAULT;
+    ///     const DEFAULT_SLOTS: OffloadSlots = OffloadSlots::DEFAULT;
+    /// }
+    ///
+    /// let scheduler = OffloadScheduler::<TestDevice>::new(OffloadSchedulerConfig::default());
+    /// let req = OffloadRequest::new(OffloadModelKey::from_name("m"), TestWorkload::Graph);
+    /// if let Ok(OffloadAssignment::Device(grant)) = scheduler.schedule_blocking(req, None) {
+    ///     grant.run(|_| ());
+    ///     let _ = grant.elapsed();
+    /// }
+    /// ```
+    pub fn run<R>(self, f: impl FnOnce(&Self) -> R) -> R {
+        f(&self)
     }
 }
 
@@ -1781,5 +1818,38 @@ mod tests {
             .unwrap();
         let unblocked = scheduler.try_schedule_sync(bg).unwrap();
         assert!(matches!(unblocked, Some(OffloadAssignment::Device(_))));
+    }
+
+    #[test]
+    fn grant_run_holds_slot_and_releases_on_return_and_panic() {
+        use std::panic::{AssertUnwindSafe, catch_unwind};
+
+        let scheduler = test_scheduler(1);
+        let req = OffloadRequest::new(OffloadModelKey::from_name("m1"), MockWorkload::Graph);
+
+        let OffloadAssignment::Device(grant) = scheduler.schedule_blocking(req, None).unwrap()
+        else {
+            panic!("expected device grant");
+        };
+        let out = grant.run(|g| {
+            assert_eq!(scheduler.snapshot().active, 1);
+            let _ = g.elapsed();
+            42
+        });
+        assert_eq!(out, 42);
+        assert_eq!(scheduler.snapshot().active, 0);
+
+        let OffloadAssignment::Device(grant) = scheduler.schedule_blocking(req, None).unwrap()
+        else {
+            panic!("expected device grant");
+        };
+        let panicked = catch_unwind(AssertUnwindSafe(|| {
+            grant.run(|_| {
+                assert_eq!(scheduler.snapshot().active, 1);
+                panic!("boom");
+            });
+        }));
+        assert!(panicked.is_err());
+        assert_eq!(scheduler.snapshot().active, 0);
     }
 }

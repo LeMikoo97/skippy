@@ -363,21 +363,21 @@ impl LayaRuntime {
                     }
                 }
             })?;
-            let res = crate::trace_span("ane.laya.coreml_predict", || {
-                self.coreml.predict_bucket(
-                    bucket_index,
-                    embeds,
-                    type_emb,
-                    &self.cos_global[..rope_len],
-                    &self.sin_global[..rope_len],
-                    &self.scratch.mask[..mask_len],
-                    mask_swa,
-                    rope_swa,
-                    out_slice,
-                )
-            });
-            drop(grant);
-            res?;
+            grant.run(|_| {
+                crate::trace_span("ane.laya.coreml_predict", || {
+                    self.coreml.predict_bucket(
+                        bucket_index,
+                        embeds,
+                        type_emb,
+                        &self.cos_global[..rope_len],
+                        &self.sin_global[..rope_len],
+                        &self.scratch.mask[..mask_len],
+                        mask_swa,
+                        rope_swa,
+                        out_slice,
+                    )
+                })
+            })?;
         }
         #[cfg(not(feature = "ane-scheduler"))]
         {
