@@ -82,6 +82,10 @@ impl ReusableArray {
         Self::new_with_dtype(shape, MLMultiArrayDataType::Float16, label)
     }
 
+    pub(crate) fn new_int32(shape: &[usize], label: &str) -> Result<Self> {
+        Self::new_with_dtype(shape, MLMultiArrayDataType::Int32, label)
+    }
+
     fn new_with_dtype(shape: &[usize], dtype: MLMultiArrayDataType, label: &str) -> Result<Self> {
         let count = shape
             .iter()

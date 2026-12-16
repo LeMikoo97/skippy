@@ -95,3 +95,14 @@ Core ML's ANE placement cost model keeps tiny FFN matrices (observed at
 `hidden_size <= 512`) on CPU (`0/3` ANE ops); production widths such as
 `hidden_size >= 1024` (e.g., `1024x2048` and Qwen3.6's `2048x6144`) place `3/3`
 linear `conv` projections on ANE.
+
+## Batched speculative target verifier (`target_verifier`)
+
+`target_verifier` compiles a dense transformer decoder with stateful `MLState`
+KV caches (`k{i}`, `v{i}`), explicit `write` masks, RoPE tables, and causal
+verification masks for fixed `[1, hidden_size, 1, window_tokens]` windows.
+`AneTargetVerifier` schedules dispatches via `Arc<AneScheduler>`
+(`AneWorkload::CoreMlGraph`, `AnePriority::Interactive`) with portable FP32 CPU
+fallback (syncing `MLState` if CPU fallback runs mid-sequence) and supports
+`prefill`, `verify_window`, logical KV `rollback` (masking and overwriting
+rejected slots), and `reset`.

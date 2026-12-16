@@ -6,7 +6,7 @@ use mil_spec::{Block, DType, NVT, TensorType, ValueType, encode_model};
 use super::normalization::rms;
 use super::weights::Weights;
 use crate::dflash::profile::{DFlashProfile, DecoderContract, HiddenActivation};
-use crate::mil_common::{conv1x1 as conv, feature};
+use crate::mil_common::{RopeShape, conv1x1 as conv, feature, heads, rope};
 
 struct Layer {
     q: String,
@@ -36,13 +36,6 @@ struct LayerGeometry<'a> {
     profile: &'a DFlashProfile,
     index: usize,
     context: i64,
-    rows: i64,
-}
-
-struct RopeShape {
-    heads: i64,
-    head_width: i64,
-    rotary_width: i64,
     rows: i64,
 }
 
@@ -856,87 +849,4 @@ fn draft_ffn(
         rows,
         &format!("{p}_down"),
     )
-}
-
-fn heads(b: &mut Block, x: &str, count: i64, head_width: i64, rows: i64, name: &str) -> String {
-    let reshaped = b.reshape(x, &[count, head_width, rows], &format!("{name}_reshape"));
-    b.transpose(&reshaped, &[0, 2, 1], &[count, rows, head_width], name)
-}
-
-fn rope(b: &mut Block, x: &str, cos: &str, sin: &str, shape: RopeShape, name: &str) -> String {
-    let RopeShape {
-        heads,
-        head_width,
-        rotary_width,
-        rows,
-    } = shape;
-    let half = rotary_width / 2;
-    let rotary = if rotary_width == head_width {
-        x.to_string()
-    } else {
-        b.slice(
-            x,
-            &[0, 0, 0],
-            &[heads as i32, rows as i32, rotary_width as i32],
-            &[heads, rows, rotary_width],
-            &format!("{name}_prefix"),
-        )
-    };
-    let left = b.slice(
-        &rotary,
-        &[0, 0, 0],
-        &[heads as i32, rows as i32, half as i32],
-        &[heads, rows, half],
-        &format!("{name}_left"),
-    );
-    let right = b.slice(
-        &rotary,
-        &[0, 0, half as i32],
-        &[heads as i32, rows as i32, rotary_width as i32],
-        &[heads, rows, half],
-        &format!("{name}_right"),
-    );
-    let minus_one = b.konst_f16(&format!("{name}_minus_one"), -1.0);
-    let negated = b.mul(
-        &right,
-        &minus_one,
-        &[heads, rows, half],
-        &format!("{name}_negative"),
-    );
-    let rotated = b.concat(
-        &[negated, left],
-        2,
-        &[heads, rows, rotary_width],
-        &format!("{name}_rotated"),
-    );
-    let real = b.mul(
-        &rotary,
-        cos,
-        &[heads, rows, rotary_width],
-        &format!("{name}_cosine"),
-    );
-    let imaginary = b.mul(
-        &rotated,
-        sin,
-        &[heads, rows, rotary_width],
-        &format!("{name}_sine"),
-    );
-    let value = b.add(&real, &imaginary, &[heads, rows, rotary_width], name);
-    if rotary_width == head_width {
-        value
-    } else {
-        let tail = b.slice(
-            x,
-            &[0, 0, rotary_width as i32],
-            &[heads as i32, rows as i32, head_width as i32],
-            &[heads, rows, head_width - rotary_width],
-            &format!("{name}_tail"),
-        );
-        b.concat(
-            &[value, tail],
-            2,
-            &[heads, rows, head_width],
-            &format!("{name}_full"),
-        )
-    }
 }

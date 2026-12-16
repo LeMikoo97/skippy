@@ -38,7 +38,7 @@ pub(crate) fn inspect_ane_placement(compiled: &Path, label: &str) -> Result<Plac
     let owned_label = label.to_string();
     let callback = RcBlock::new(move |plan: *mut MLComputePlan, error: *mut NSError| {
         let result = unsafe { plan.as_ref() }
-            .ok_or_else(|| anyhow!("Core ML compute plan failed: {error:p}"))
+            .ok_or_else(|| anyhow!("Core ML compute plan failed: {}", format_ns_error(error)))
             .and_then(|plan| count_placement(plan, &owned_label));
         let _ = tx.send(result);
     });
@@ -118,12 +118,20 @@ pub(crate) fn compile_package(path: &Path) -> Result<PathBuf> {
         let result = unsafe { compiled.as_ref() }
             .and_then(NSURL::path)
             .map(|path| PathBuf::from(path.to_string()))
-            .ok_or_else(|| anyhow!("Core ML compilation failed: {error:p}"));
+            .ok_or_else(|| anyhow!("Core ML compilation failed: {}", format_ns_error(error)));
         let _ = tx.send(result);
     });
     unsafe { MLModel::compileModelAtURL_completionHandler(&url, &callback) };
     rx.recv()
         .context("Core ML compiler did not return a result")?
+}
+
+#[cfg(target_os = "macos")]
+fn format_ns_error(error: *mut objc2_foundation::NSError) -> String {
+    match unsafe { error.as_ref() } {
+        Some(err) => err.localizedDescription().to_string(),
+        None => "unknown error".to_string(),
+    }
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -266,6 +274,110 @@ pub(crate) fn conv1x1(
     )
 }
 
+pub(crate) fn heads(
+    b: &mut Block,
+    x: &str,
+    count: i64,
+    head_width: i64,
+    rows: i64,
+    name: &str,
+) -> String {
+    let reshaped = b.reshape(x, &[count, head_width, rows], &format!("{name}_reshape"));
+    b.transpose(&reshaped, &[0, 2, 1], &[count, rows, head_width], name)
+}
+
+pub(crate) struct RopeShape {
+    pub heads: i64,
+    pub head_width: i64,
+    pub rotary_width: i64,
+    pub rows: i64,
+}
+
+pub(crate) fn rope(
+    b: &mut Block,
+    x: &str,
+    cos: &str,
+    sin: &str,
+    shape: RopeShape,
+    name: &str,
+) -> String {
+    let RopeShape {
+        heads,
+        head_width,
+        rotary_width,
+        rows,
+    } = shape;
+    let half = rotary_width / 2;
+    let rotary = if rotary_width == head_width {
+        x.to_string()
+    } else {
+        b.slice(
+            x,
+            &[0, 0, 0],
+            &[heads as i32, rows as i32, rotary_width as i32],
+            &[heads, rows, rotary_width],
+            &format!("{name}_prefix"),
+        )
+    };
+    let left = b.slice(
+        &rotary,
+        &[0, 0, 0],
+        &[heads as i32, rows as i32, half as i32],
+        &[heads, rows, half],
+        &format!("{name}_left"),
+    );
+    let right = b.slice(
+        &rotary,
+        &[0, 0, half as i32],
+        &[heads as i32, rows as i32, rotary_width as i32],
+        &[heads, rows, half],
+        &format!("{name}_right"),
+    );
+    let minus_one = b.konst_f16(&format!("{name}_minus_one"), -1.0);
+    let negated = b.mul(
+        &right,
+        &minus_one,
+        &[heads, rows, half],
+        &format!("{name}_negative"),
+    );
+    let rotated = b.concat(
+        &[negated, left],
+        2,
+        &[heads, rows, rotary_width],
+        &format!("{name}_rotated"),
+    );
+    let real = b.mul(
+        &rotary,
+        cos,
+        &[heads, rows, rotary_width],
+        &format!("{name}_cosine"),
+    );
+    let imaginary = b.mul(
+        &rotated,
+        sin,
+        &[heads, rows, rotary_width],
+        &format!("{name}_sine"),
+    );
+    let value = b.add(&real, &imaginary, &[heads, rows, rotary_width], name);
+    if rotary_width == head_width {
+        value
+    } else {
+        let tail = b.slice(
+            x,
+            &[0, 0, rotary_width as i32],
+            &[heads as i32, rows as i32, head_width as i32],
+            &[heads, rows, head_width - rotary_width],
+            &format!("{name}_tail"),
+        );
+        b.concat(
+            &[value, tail],
+            2,
+            &[heads, rows, head_width],
+            &format!("{name}_full"),
+        )
+    }
+}
+
 pub(crate) fn feature(name: &str, shape: &[i64], dtype: DType, is_state: bool) -> Feature {
     Feature {
         name: name.into(),
@@ -392,6 +504,14 @@ pub(crate) fn gguf_positive(gguf: &GgufFile, key: &str) -> Result<usize> {
         bail!("{key} must be positive");
     }
     Ok(value)
+}
+
+pub(crate) fn gguf_optional_positive(gguf: &GgufFile, key: &str) -> Result<Option<usize>> {
+    if gguf.metadata.contains_key(key) {
+        Ok(Some(gguf_positive(gguf, key)?))
+    } else {
+        Ok(None)
+    }
 }
 
 pub(crate) fn gguf_optional_float(gguf: &GgufFile, key: &str) -> Result<Option<f32>> {

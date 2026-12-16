@@ -22,6 +22,11 @@ name = "ane_ffn_prefill_bench"
 path = "examples/ane_ffn_prefill_bench.rs"
 required-features = ["conversion"]
 
+[[example]]
+name = "ane_target_verifier_bench"
+path = "examples/ane_target_verifier_bench.rs"
+required-features = ["conversion"]
+
 [dependencies]
 anyhow.workspace = true
 clap = { workspace = true, optional = true }

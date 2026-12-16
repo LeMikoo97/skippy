@@ -5,11 +5,9 @@ use std::sync::Arc;
 
 use anyhow::{Context, Result, bail};
 use serde::Deserialize;
-use skippy_ane_scheduler::ane_scheduler::{
-    AneAssignment, AneCostUnits, AneModelKey, AnePriority, AneRequest, AneScheduler, AneWorkload,
-};
+use skippy_ane_scheduler::ane_scheduler::{AneCostUnits, AneModelKey, AnePriority, AneScheduler};
 
-use crate::DispatchBackend;
+use crate::{DispatchBackend, dispatch_with_scheduler};
 
 use super::profile::{FfnLayerWeights, FfnPrefillProfile};
 
@@ -172,9 +170,10 @@ impl AneFfnPrefill {
             let resident_warm = &mut self.resident_warm;
             let profile = &self.profile;
             let weights = &self.weights;
-            return dispatch_with_scheduler(
+            let (backend, ()) = dispatch_with_scheduler(
                 &self.scheduler,
                 self.model_key,
+                AnePriority::Interactive,
                 self.cost_units,
                 self.allow_cpu_fallback,
                 *resident_warm,
@@ -185,42 +184,12 @@ impl AneFfnPrefill {
                     Ok(())
                 },
                 |out| cpu_ffn_tile(profile, weights, input, out),
-            );
+            )?;
+            return Ok(backend);
         }
 
         cpu_ffn_tile(&self.profile, &self.weights, input, output)?;
         Ok(DispatchBackend::CpuFallback)
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn dispatch_with_scheduler(
-    scheduler: &AneScheduler,
-    model_key: AneModelKey,
-    cost_units: AneCostUnits,
-    allow_cpu_fallback: bool,
-    resident_warm: bool,
-    output: &mut [f32],
-    run_ane: impl FnOnce(&mut [f32]) -> Result<()>,
-    run_cpu: impl FnOnce(&mut [f32]) -> Result<()>,
-) -> Result<DispatchBackend> {
-    let request = AneRequest::new(model_key, AneWorkload::CoreMlGraph)
-        .with_priority(AnePriority::Interactive)
-        .with_units(cost_units)
-        .with_exclusive_model(true)
-        .with_cpu_fallback(allow_cpu_fallback)
-        .with_resident_warm(resident_warm);
-    match scheduler.schedule_blocking(request, None)? {
-        AneAssignment::Ane(grant) => {
-            let outcome = run_ane(output);
-            drop(grant);
-            outcome?;
-            Ok(DispatchBackend::Ane)
-        }
-        AneAssignment::CpuFallback => {
-            run_cpu(output)?;
-            Ok(DispatchBackend::CpuFallback)
-        }
     }
 }
 
@@ -362,7 +331,9 @@ mod tests {
         AneLimits, AneSlots, ContentionCap, FallbackWait, LatencyBoundedAnePolicy,
         LatencyBoundedParams, MaxWait,
     };
-    use skippy_ane_scheduler::ane_scheduler::{AneScheduler, AneSchedulerConfig};
+    use skippy_ane_scheduler::ane_scheduler::{
+        AneAssignment, AneRequest, AneScheduler, AneSchedulerConfig, AneWorkload,
+    };
 
     use super::*;
 
@@ -481,9 +452,10 @@ mod tests {
         assert_eq!(scheduler.snapshot().active, 0);
 
         // Verify error inside scheduled ANE execution releases the grant without leaking slots.
-        let err = dispatch_with_scheduler(
+        let err = dispatch_with_scheduler::<()>(
             &scheduler,
             AneModelKey::from_name("ffn-err-test"),
+            AnePriority::Interactive,
             AneCostUnits::ONE,
             false,
             true,
