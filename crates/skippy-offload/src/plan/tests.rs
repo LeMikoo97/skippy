@@ -565,3 +565,63 @@ fn online_cost_isolates_per_model_buckets_caps_lru_and_resets_on_set_terms() {
     model.set_terms(TestDevice::DEFAULT_COST_TERMS);
     assert_eq!(model.bucket_count(), 0);
 }
+
+#[test]
+fn background_pacing_holds_background_during_interactive_primary_and_allows_interactive_and_aged() {
+    let cost = FixedOffloadCost::<TestDevice>::default();
+    let mut policy = LatencyBoundedPolicy::<TestDevice>::new(
+        LatencyBoundedParams::default()
+            .with_max_wait(MaxWait::from_millis(NonZeroU32::new(200).unwrap()))
+            .with_background_pacing(BackgroundPacing::InterDispatchGap(
+                BackgroundGap::from_millis(NonZeroU32::new(60).unwrap()),
+            )),
+    );
+
+    let mut bg = waiting(0, "depth", 4.0);
+    bg.priority = OffloadPriority::Background;
+    let mut interactive = waiting(1, "dflash", 1.0);
+    interactive.priority = OffloadPriority::Interactive;
+    let mut aged_bg = waiting(2, "depth-aged", 4.0);
+    aged_bg.priority = OffloadPriority::Background;
+    aged_bg.waited = Duration::from_millis(250);
+
+    let queue = [bg, interactive, aged_bg];
+    let interactive_host = HostSample {
+        primary_activity: PrimaryDeviceActivity::InteractiveServing {
+            active_lanes: std::num::NonZeroU16::new(1).unwrap(),
+        },
+        ..HostSample::default()
+    };
+    let view = OffloadView::new(&[], &queue, limits(4, 4, 2))
+        .unwrap()
+        .with_host(interactive_host)
+        .with_since_last_background_complete(Some(Duration::from_millis(10)));
+    let decision = policy.plan(&view, &cost).unwrap();
+
+    assert_eq!(
+        decision.plan.dispatches(),
+        &[
+            PlannedDispatch {
+                waiting: 2,
+                target: OffloadTarget::Device,
+            },
+            PlannedDispatch {
+                waiting: 1,
+                target: OffloadTarget::Device,
+            },
+        ]
+    );
+    assert_eq!(
+        decision.plan.held(),
+        &[OffloadHeld {
+            waiting: 0,
+            reason: OffloadHoldReason::BackgroundPacing,
+        }]
+    );
+    let paced = policy
+        .telemetry()
+        .into_iter()
+        .find_map(|(k, v)| (k == "held_background_pacing").then_some(v))
+        .unwrap();
+    assert_eq!(paced, 1.0);
+}

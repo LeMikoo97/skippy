@@ -23,10 +23,13 @@ pub use decision::{
     PlannedDispatch,
 };
 pub use policy::{
-    ContentionCap, FallbackWait, LatencyBoundedParams, LatencyBoundedPolicy, MaxWait,
-    ReservationSlack, WorkBalancedPolicy, assign_workers,
+    BackgroundGap, BackgroundPacing, ContentionCap, FallbackWait, LatencyBoundedParams,
+    LatencyBoundedPolicy, MaxWait, ReservationSlack, WorkBalancedPolicy, assign_workers,
 };
-pub use sources::{HostMetrics, HostSample, NoHostMetrics, PublishedCostTerms, SharedCostTerms};
+pub use sources::{
+    HostMetrics, HostSample, NoHostMetrics, PrimaryDeviceActivity, PublishedCostTerms,
+    SharedCostTerms,
+};
 pub use view::{
     ActiveDispatch, HintEta, HintId, HintTtl, OffloadCostUnits, OffloadHint, OffloadLimits,
     OffloadModelKey, OffloadPriority, OffloadShare, OffloadSlots, OffloadView, OffloadViewError,

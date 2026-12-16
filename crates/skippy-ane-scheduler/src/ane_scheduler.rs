@@ -19,8 +19,9 @@ pub use crate::ane_plan::{
     ActiveDispatch, AneCostModel, AneCostSource, AneCostTerms, AneCostUnits, AneHint, AneHintEta,
     AneHintId, AneHintTtl, AneHostMetrics, AneHostSample, AneLimits, AneModelKey, AnePlanError,
     AnePolicy, AnePriority, AneShape, AneShare, AneSlots, AneTarget, AneUpcomingDispatch,
-    AneViewError, AneWorkload, AppleNeuralEngine, ContentionCap, FallbackWait, FixedAneCost,
-    LatencyBoundedAnePolicy, LatencyBoundedParams, MaxWait, NoAneHostMetrics, OnlineAneCost,
+    AneViewError, AneWorkload, AppleNeuralEngine, BackgroundGap, BackgroundPacing, ContentionCap,
+    FallbackWait, FixedAneCost, LatencyBoundedAnePolicy, LatencyBoundedParams, MaxWait,
+    NoAneHostMetrics, OnlineAneCost, PlannedDispatch, PrimaryDeviceActivity, PublishedAneTerms,
     ReservationSlack, SharedAneCostTerms, WorkBalancedAnePolicy, assign_workers,
 };
 use crate::ane_plan::{AneView, OffloadSharedCost, WaitingDispatch};
@@ -190,7 +191,8 @@ impl OffloadPolicy<AppleNeuralEngine> for AnePolicyBridge {
         let ane_view = AneView::new(view.active(), &ane_waiting, view.limits())
             .map_err(|_| AnePlanError::UnaccountedWaiting)?
             .with_upcoming(view.upcoming())
-            .with_host(view.host());
+            .with_host(view.host())
+            .with_since_last_background_complete(view.since_last_background_complete());
         let cost_guard = self
             .cost
             .lock()
@@ -262,6 +264,15 @@ impl AneScheduler {
     /// finish, or `None` if the ANE is idle.
     pub fn predicted_device_drain_eta(&self) -> Option<Duration> {
         self.inner.predicted_device_drain_eta()
+    }
+
+    /// Replace the live [`AneHostMetrics`] source at runtime and immediately
+    /// re-evaluate waiting ANE dispatches.
+    pub fn set_host_metrics(
+        &self,
+        host_metrics: Box<dyn AneHostMetrics>,
+    ) -> Result<(), AneScheduleError> {
+        self.inner.set_host_metrics(host_metrics)
     }
 
     /// Run a single non-blocking scheduling tick for `request`.
@@ -907,5 +918,41 @@ mod tests {
         assert!(scheduler.predicted_device_drain_eta().is_some());
         drop(assigned);
         assert!(scheduler.predicted_device_drain_eta().is_none());
+    }
+
+    #[test]
+    fn ane_scheduler_set_host_metrics_forwards_background_pacing_across_bridge() {
+        let scheduler = AneScheduler::new(AneSchedulerConfig {
+            policy: Box::new(LatencyBoundedAnePolicy::new(
+                LatencyBoundedParams::default().with_background_pacing(
+                    BackgroundPacing::InterDispatchGap(BackgroundGap::from_millis(
+                        NonZeroU32::new(60).unwrap(),
+                    )),
+                ),
+            )),
+            ..AneSchedulerConfig::default()
+        });
+        struct InteractiveHost;
+        impl AneHostMetrics for InteractiveHost {
+            fn sample(&self) -> AneHostSample {
+                AneHostSample {
+                    primary_activity: PrimaryDeviceActivity::InteractiveServing {
+                        active_lanes: std::num::NonZeroU16::new(1).unwrap(),
+                    },
+                    ..AneHostSample::default()
+                }
+            }
+        }
+        scheduler
+            .set_host_metrics(Box::new(InteractiveHost))
+            .unwrap();
+
+        let depth = AneRequest::new(AneModelKey::from_name("depth"), AneWorkload::CoreMlGraph)
+            .with_priority(AnePriority::Background);
+        let first = scheduler.try_schedule_sync(depth).unwrap();
+        assert!(matches!(first, Some(AneAssignment::Ane(_))));
+        drop(first);
+
+        assert!(scheduler.try_schedule_sync(depth).unwrap().is_none());
     }
 }

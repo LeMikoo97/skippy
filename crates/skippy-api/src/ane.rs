@@ -42,10 +42,11 @@ pub use skippy_scheduler::ane_plan::{
     ActiveDispatch, AneCostModel, AneCostSource, AneCostTerms, AneCostUnits, AneDecision, AneHeld,
     AneHint, AneHintEta, AneHintId, AneHintTtl, AneHoldReason, AneHostMetrics, AneHostSample,
     AneLimits, AneModelKey, AnePlan, AnePlanError, AnePolicy, AnePriority, AneShape, AneShare,
-    AneSlots, AneTarget, AneUpcomingDispatch, AneView, AneViewError, AneWorkload, ContentionCap,
-    FallbackWait, FixedAneCost, LatencyBoundedAnePolicy, LatencyBoundedParams, MaxWait,
-    NoAneHostMetrics, OnlineAneCost, PlannedDispatch, PublishedAneTerms, ReservationSlack,
-    SharedAneCostTerms, WaitingDispatch, WorkBalancedAnePolicy, assign_workers,
+    AneSlots, AneTarget, AneUpcomingDispatch, AneView, AneViewError, AneWorkload, BackgroundGap,
+    BackgroundPacing, ContentionCap, FallbackWait, FixedAneCost, LatencyBoundedAnePolicy,
+    LatencyBoundedParams, MaxWait, NoAneHostMetrics, OnlineAneCost, PlannedDispatch,
+    PrimaryDeviceActivity, PublishedAneTerms, ReservationSlack, SharedAneCostTerms,
+    WaitingDispatch, WorkBalancedAnePolicy, assign_workers,
 };
 pub use skippy_scheduler::ane_scheduler::{
     AneAssignment, AneGrant, AneHintGuard, AneRequest, AneScheduleError, AneScheduler,

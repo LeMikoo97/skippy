@@ -7,14 +7,14 @@ pub mod scheduler;
 
 pub use device::{OffloadDevice, OffloadWorkload};
 pub use plan::{
-    ActiveDispatch, ContentionCap, FallbackWait, FixedOffloadCost, HintEta, HintId, HintTtl,
-    HostMetrics, HostSample, LatencyBoundedParams, LatencyBoundedPolicy, MaxWait, NoHostMetrics,
-    OffloadCostModel, OffloadCostSource, OffloadCostTerms, OffloadCostUnits, OffloadDecision,
-    OffloadHeld, OffloadHint, OffloadHoldReason, OffloadLimits, OffloadModelKey, OffloadPlan,
-    OffloadPlanError, OffloadPolicy, OffloadPriority, OffloadShape, OffloadShare, OffloadSlots,
-    OffloadTarget, OffloadView, OffloadViewError, OnlineOffloadCost, PlannedDispatch,
-    PublishedCostTerms, ReservationSlack, SharedCostTerms, UpcomingDispatch, WaitingDispatch,
-    WorkBalancedPolicy, assign_workers,
+    ActiveDispatch, BackgroundGap, BackgroundPacing, ContentionCap, FallbackWait, FixedOffloadCost,
+    HintEta, HintId, HintTtl, HostMetrics, HostSample, LatencyBoundedParams, LatencyBoundedPolicy,
+    MaxWait, NoHostMetrics, OffloadCostModel, OffloadCostSource, OffloadCostTerms,
+    OffloadCostUnits, OffloadDecision, OffloadHeld, OffloadHint, OffloadHoldReason, OffloadLimits,
+    OffloadModelKey, OffloadPlan, OffloadPlanError, OffloadPolicy, OffloadPriority, OffloadShape,
+    OffloadShare, OffloadSlots, OffloadTarget, OffloadView, OffloadViewError, OnlineOffloadCost,
+    PlannedDispatch, PrimaryDeviceActivity, PublishedCostTerms, ReservationSlack, SharedCostTerms,
+    UpcomingDispatch, WaitingDispatch, WorkBalancedPolicy, assign_workers,
 };
 pub use scheduler::{
     OffloadAssignment, OffloadGrant, OffloadHintGuard, OffloadRequest, OffloadScheduleError,

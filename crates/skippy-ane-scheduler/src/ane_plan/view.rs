@@ -124,6 +124,7 @@ pub struct AneView<'a> {
     waiting: &'a [WaitingDispatch],
     upcoming: &'a [AneUpcomingDispatch],
     host: AneHostSample,
+    since_last_background_complete: Option<Duration>,
     limits: AneLimits,
 }
 
@@ -144,6 +145,7 @@ impl<'a> AneView<'a> {
             waiting,
             upcoming: &[],
             host: AneHostSample::default(),
+            since_last_background_complete: None,
             limits,
         })
     }
@@ -155,6 +157,11 @@ impl<'a> AneView<'a> {
 
     pub fn with_host(mut self, host: AneHostSample) -> Self {
         self.host = host;
+        self
+    }
+
+    pub fn with_since_last_background_complete(mut self, elapsed: Option<Duration>) -> Self {
+        self.since_last_background_complete = elapsed;
         self
     }
 
@@ -172,6 +179,10 @@ impl<'a> AneView<'a> {
 
     pub fn host(&self) -> AneHostSample {
         self.host
+    }
+
+    pub fn since_last_background_complete(&self) -> Option<Duration> {
+        self.since_last_background_complete
     }
 
     pub fn limits(&self) -> AneLimits {
@@ -195,7 +206,8 @@ impl<'a> AneView<'a> {
         let view = OffloadView::new(self.active, &offload_waiting, self.limits)
             .expect("AneView invariants were verified by AneView::new")
             .with_upcoming(self.upcoming)
-            .with_host(self.host);
+            .with_host(self.host)
+            .with_since_last_background_complete(self.since_last_background_complete);
         f(&view)
     }
 }

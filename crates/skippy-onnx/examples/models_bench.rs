@@ -3,6 +3,7 @@
 
 use std::{
     io::{self, BufRead, Write},
+    num::NonZeroU32,
     path::PathBuf,
     sync::atomic::AtomicBool,
     time::Instant,
@@ -58,6 +59,121 @@ struct Args {
     ready_file: Option<PathBuf>,
     #[arg(long, requires = "ready_file")]
     start_file: Option<PathBuf>,
+    /// Optional 16-byte SKHA host activity file for cross-process UMA pacing.
+    #[arg(long)]
+    host_activity_file: Option<PathBuf>,
+    /// Minimum quiet interval (ms) between background ANE dispatches while serving is active.
+    #[arg(long)]
+    background_pacing_ms: Option<NonZeroU32>,
+}
+
+#[cfg(feature = "ane-scheduler")]
+mod pacing {
+    use std::num::{NonZeroU16, NonZeroU32};
+    use std::path::PathBuf;
+    use std::sync::Arc;
+    use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+    use skippy_onnx::ane_plan::{
+        AneHostMetrics, AneHostSample, BackgroundGap, BackgroundPacing, LatencyBoundedAnePolicy,
+        LatencyBoundedParams, PrimaryDeviceActivity,
+    };
+    use skippy_onnx::ane_scheduler::{
+        AneAssignment, AneModelKey, AnePriority, AneRequest, AneScheduler, AneSchedulerConfig,
+        AneWorkload,
+    };
+
+    const STALE_AFTER: Duration = Duration::from_secs(2);
+
+    struct FileHostReader(PathBuf);
+
+    impl AneHostMetrics for FileHostReader {
+        fn sample(&self) -> AneHostSample {
+            let Ok(bytes) = std::fs::read(&self.0) else {
+                return AneHostSample::default();
+            };
+            let Ok(buf): Result<[u8; 16], _> = bytes.try_into() else {
+                return AneHostSample::default();
+            };
+            if &buf[..4] != b"SKHA" || buf[4] != 1 {
+                return AneHostSample::default();
+            }
+            let updated_ms = u64::from_le_bytes(buf[8..16].try_into().unwrap_or([0; 8]));
+            let now_ms = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .ok()
+                .and_then(|d| u64::try_from(d.as_millis()).ok())
+                .unwrap_or(0);
+            if now_ms.saturating_sub(updated_ms)
+                > u64::try_from(STALE_AFTER.as_millis()).unwrap_or(u64::MAX)
+            {
+                return AneHostSample::default();
+            }
+            let primary_activity = match buf[5] {
+                1 => PrimaryDeviceActivity::BatchCompute,
+                2 => NonZeroU16::new(u16::from_le_bytes(buf[6..8].try_into().unwrap_or([0; 2])))
+                    .map_or(PrimaryDeviceActivity::Idle, |active_lanes| {
+                        PrimaryDeviceActivity::InteractiveServing { active_lanes }
+                    }),
+                _ => PrimaryDeviceActivity::Idle,
+            };
+            AneHostSample {
+                primary_activity,
+                ..AneHostSample::default()
+            }
+        }
+    }
+
+    pub(super) struct BenchPacer {
+        scheduler: Arc<AneScheduler>,
+        request: AneRequest,
+    }
+
+    impl BenchPacer {
+        pub(super) fn maybe_new(
+            host_activity_file: Option<PathBuf>,
+            background_pacing_ms: Option<NonZeroU32>,
+            task: super::Task,
+        ) -> Option<Self> {
+            if host_activity_file.is_none() && background_pacing_ms.is_none() {
+                return None;
+            }
+            let gap = background_pacing_ms
+                .map(BackgroundGap::from_millis)
+                .unwrap_or(BackgroundGap::DEFAULT);
+            let mut config = AneSchedulerConfig {
+                policy: Box::new(LatencyBoundedAnePolicy::new(
+                    LatencyBoundedParams::default()
+                        .with_background_pacing(BackgroundPacing::InterDispatchGap(gap)),
+                )),
+                ..AneSchedulerConfig::default()
+            };
+            if let Some(path) = host_activity_file {
+                config.host_metrics = Box::new(FileHostReader(path));
+            }
+            let priority = match task {
+                super::Task::Depth => AnePriority::Background,
+                super::Task::Clip | super::Task::Indra | super::Task::Whisper => {
+                    AnePriority::Normal
+                }
+            };
+            Some(Self {
+                scheduler: AneScheduler::new(config),
+                request: AneRequest::new(
+                    AneModelKey::from_name("models-bench"),
+                    AneWorkload::CoreMlGraph,
+                )
+                .with_priority(priority),
+            })
+        }
+
+        pub(super) fn acquire(&self) -> Option<skippy_onnx::ane_scheduler::AneGrant> {
+            match self.scheduler.schedule_blocking(self.request, None).ok()? {
+                AneAssignment::Ane(grant) => Some(grant),
+                AneAssignment::CpuFallback => None,
+            }
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -240,6 +356,14 @@ fn main() -> Result<()> {
         return whisper_stdio(engine, load_ms);
     }
     let cancel = AtomicBool::new(false);
+    #[cfg(feature = "ane-scheduler")]
+    let pacer = pacing::BenchPacer::maybe_new(
+        args.host_activity_file.clone(),
+        args.background_pacing_ms,
+        args.task,
+    );
+    #[cfg(not(feature = "ane-scheduler"))]
+    let _ = (&args.host_activity_file, &args.background_pacing_ms);
     let labels = [
         "a scanned document",
         "a photograph of a dog",
@@ -271,6 +395,8 @@ fn main() -> Result<()> {
                 }
             }
         }
+        #[cfg(feature = "ane-scheduler")]
+        let _pace_grant = pacer.as_ref().and_then(pacing::BenchPacer::acquire);
         let start = Instant::now();
         let result = match &mut engine {
             Engine::Ocr(engine) => Output::Ocr(engine.recognize_image(&grayscale, 0)?),

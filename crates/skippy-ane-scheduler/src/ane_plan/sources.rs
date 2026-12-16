@@ -7,6 +7,7 @@ use super::cost::AneCostTerms;
 
 pub use skippy_offload::plan::{
     HostMetrics as AneHostMetrics, HostSample as AneHostSample, NoHostMetrics as NoAneHostMetrics,
+    PrimaryDeviceActivity,
 };
 
 /// ANE cost terms published from another thread and read without a lock.

@@ -10,7 +10,8 @@ use super::plan::{AneDecision, AnePlanError};
 use super::view::{AneView, AppleNeuralEngine};
 
 pub use skippy_offload::plan::{
-    ContentionCap, FallbackWait, LatencyBoundedParams, MaxWait, ReservationSlack, assign_workers,
+    BackgroundGap, BackgroundPacing, ContentionCap, FallbackWait, LatencyBoundedParams, MaxWait,
+    ReservationSlack, assign_workers,
 };
 
 fn ane_telemetry_name(name: &'static str) -> &'static str {

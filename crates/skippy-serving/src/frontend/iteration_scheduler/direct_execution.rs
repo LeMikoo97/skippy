@@ -122,9 +122,17 @@ impl SchedulerWorker {
             .iter()
             .map(|(request, _)| request.enqueued_at.elapsed().as_secs_f64() * 1_000.0)
             .collect();
+        let decode_lanes = requests
+            .iter()
+            .filter(|request| request.phase == skippy_runtime::IterationBatchPhase::Decode)
+            .count();
+        let host_metrics = crate::runtime_state::host_pressure::ServingHostMetrics::shared();
         let step_started = Instant::now();
+        let host_guard = host_metrics.enter_batch(decode_lanes);
         let result = runtime.iteration_batch_scored(&requests, &selections);
         let step_elapsed = step_started.elapsed();
+        drop(host_guard);
+        host_metrics.record_step_duration(step_elapsed);
         let hold = hold_started.elapsed();
         let kv_used_cells = runnable.first().and_then(|(request, _)| {
             sample_kv_used_cells(self.telemetry.as_ref(), &mut runtime, &request.session_id)

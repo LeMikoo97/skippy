@@ -49,14 +49,14 @@
 //! ```
 
 pub use skippy_scheduler::offload::{
-    ActiveDispatch, ContentionCap, FallbackWait, FixedOffloadCost, HintEta, HintId, HintTtl,
-    HostMetrics, HostSample, LatencyBoundedParams, LatencyBoundedPolicy, MaxWait, NoHostMetrics,
-    OffloadAssignment, OffloadCostModel, OffloadCostSource, OffloadCostTerms, OffloadCostUnits,
-    OffloadDecision, OffloadDevice, OffloadGrant, OffloadHeld, OffloadHint, OffloadHintGuard,
-    OffloadHoldReason, OffloadLimits, OffloadModelKey, OffloadPlan, OffloadPlanError,
-    OffloadPolicy, OffloadPriority, OffloadRequest, OffloadScheduleError, OffloadScheduler,
-    OffloadSchedulerConfig, OffloadSchedulerSnapshot, OffloadShape, OffloadShare, OffloadSlots,
-    OffloadTarget, OffloadView, OffloadViewError, OffloadWorkload, OnlineOffloadCost,
-    PlannedDispatch, PublishedCostTerms, ReservationSlack, SharedCostTerms, UpcomingDispatch,
-    WaitingDispatch, WorkBalancedPolicy, assign_workers, device, plan, scheduler,
+    ActiveDispatch, BackgroundGap, BackgroundPacing, ContentionCap, FallbackWait, FixedOffloadCost,
+    HintEta, HintId, HintTtl, HostMetrics, HostSample, LatencyBoundedParams, LatencyBoundedPolicy,
+    MaxWait, NoHostMetrics, OffloadAssignment, OffloadCostModel, OffloadCostSource,
+    OffloadCostTerms, OffloadCostUnits, OffloadDecision, OffloadDevice, OffloadGrant, OffloadHeld,
+    OffloadHint, OffloadHintGuard, OffloadHoldReason, OffloadLimits, OffloadModelKey, OffloadPlan,
+    OffloadPlanError, OffloadPolicy, OffloadPriority, OffloadRequest, OffloadScheduleError,
+    OffloadScheduler, OffloadSchedulerConfig, OffloadSchedulerSnapshot, OffloadShape, OffloadShare,
+    OffloadSlots, OffloadTarget, OffloadView, OffloadViewError, OffloadWorkload, OnlineOffloadCost,
+    PlannedDispatch, PrimaryDeviceActivity, PublishedCostTerms, ReservationSlack, SharedCostTerms,
+    UpcomingDispatch, WaitingDispatch, WorkBalancedPolicy, assign_workers, device, plan, scheduler,
 };

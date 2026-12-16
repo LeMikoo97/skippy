@@ -297,6 +297,7 @@ mod tests {
                     memory_pressure: AneShare::new(0.95),
                     device_temperature_c: Some(82.0),
                     device_clock_share: AneShare::new(0.2),
+                    ..AneHostSample::default()
                 }
             } else {
                 AneHostSample::default()

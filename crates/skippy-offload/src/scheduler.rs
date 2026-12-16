@@ -94,12 +94,12 @@ use crate::plan::{
     ActiveDispatch, OffloadDecision, OffloadView, UpcomingDispatch, WaitingDispatch, assign_workers,
 };
 pub use crate::plan::{
-    ContentionCap, FallbackWait, FixedOffloadCost, HintEta, HintId, HintTtl, HostMetrics,
-    HostSample, LatencyBoundedParams, LatencyBoundedPolicy, MaxWait, NoHostMetrics,
-    OffloadCostModel, OffloadCostSource, OffloadCostTerms, OffloadCostUnits, OffloadHint,
-    OffloadLimits, OffloadModelKey, OffloadPlanError, OffloadPolicy, OffloadPriority, OffloadShape,
-    OffloadShare, OffloadSlots, OffloadTarget, OffloadViewError, OnlineOffloadCost,
-    ReservationSlack, SharedCostTerms, WorkBalancedPolicy,
+    BackgroundGap, BackgroundPacing, ContentionCap, FallbackWait, FixedOffloadCost, HintEta,
+    HintId, HintTtl, HostMetrics, HostSample, LatencyBoundedParams, LatencyBoundedPolicy, MaxWait,
+    NoHostMetrics, OffloadCostModel, OffloadCostSource, OffloadCostTerms, OffloadCostUnits,
+    OffloadHint, OffloadLimits, OffloadModelKey, OffloadPlanError, OffloadPolicy, OffloadPriority,
+    OffloadShape, OffloadShare, OffloadSlots, OffloadTarget, OffloadViewError, OnlineOffloadCost,
+    PrimaryDeviceActivity, ReservationSlack, SharedCostTerms, WorkBalancedPolicy,
 };
 
 const WAIT_POLL_INTERVAL: Duration = Duration::from_millis(50);
@@ -291,6 +291,7 @@ pub struct OffloadSchedulerSnapshot {
 struct ActiveEntry<D: OffloadDevice> {
     model: OffloadModelKey,
     workload: D::Workload,
+    priority: OffloadPriority,
     units: OffloadCostUnits,
     started: Instant,
     exclusive_model: bool,
@@ -343,6 +344,7 @@ struct SchedulerState<D: OffloadDevice> {
     terms_version: u64,
     host_metrics: Box<dyn HostMetrics>,
     last_host_sample: HostSample,
+    last_background_complete: Option<Instant>,
     next_id: u64,
     active: BTreeMap<u64, ActiveEntry<D>>,
     waiting: BTreeMap<u64, WaitingEntry<D>>,
@@ -375,7 +377,10 @@ impl<D: OffloadDevice> SchedulerInner<D> {
             let Ok(mut state) = self.state.lock() else {
                 return;
             };
-            if state.active.remove(&active_id).is_some() {
+            if let Some(entry) = state.active.remove(&active_id) {
+                if entry.priority == OffloadPriority::Background {
+                    state.last_background_complete = Some(Instant::now());
+                }
                 state.cost.observe(&shape, elapsed);
                 state.policy.observe(&shape, elapsed);
             }
@@ -420,6 +425,7 @@ impl<D: OffloadDevice> OffloadScheduler<D> {
                     terms_version: 0,
                     host_metrics: config.host_metrics,
                     last_host_sample: HostSample::default(),
+                    last_background_complete: None,
                     next_id: 1,
                     active: BTreeMap::new(),
                     waiting: BTreeMap::new(),
@@ -478,6 +484,24 @@ impl<D: OffloadDevice> OffloadScheduler<D> {
     pub fn predicted_device_drain_eta(&self) -> Option<Duration> {
         let state = self.inner.state.lock().ok()?;
         state.predicted_eta_for(None, Instant::now())
+    }
+
+    /// Replace the live [`HostMetrics`] source at runtime and immediately
+    /// re-evaluate waiting dispatches.
+    pub fn set_host_metrics(
+        &self,
+        host_metrics: Box<dyn HostMetrics>,
+    ) -> Result<(), OffloadScheduleError> {
+        let woke = {
+            let mut state = self.inner.lock_state()?;
+            state.host_metrics = host_metrics;
+            state.refresh_external_sources();
+            state.plan_tick()
+        };
+        if woke {
+            self.inner.notify_waiters();
+        }
+        Ok(())
     }
 
     /// Run a single non-blocking scheduling tick for `request`.
@@ -770,10 +794,12 @@ impl<D: OffloadDevice> SchedulerState<D> {
     }
 
     fn next_wake_timeout(&self, now: Instant) -> Duration {
-        if self.waiting.is_empty() || self.hints.is_empty() {
+        if self.waiting.is_empty() {
             return WAIT_POLL_INTERVAL;
         }
-        self.hints
+        let mut timeout = WAIT_POLL_INTERVAL;
+        if let Some(soonest) = self
+            .hints
             .values()
             .filter(|entry| entry.expires_at > now)
             .map(|entry| {
@@ -783,9 +809,15 @@ impl<D: OffloadDevice> SchedulerState<D> {
                     .max(Duration::from_millis(1))
             })
             .min()
-            .map_or(WAIT_POLL_INTERVAL, |soonest| {
-                soonest.min(WAIT_POLL_INTERVAL)
-            })
+        {
+            timeout = timeout.min(soonest);
+        }
+        if self.last_host_sample.primary_activity.is_interactive()
+            && self.last_background_complete.is_some()
+        {
+            timeout = timeout.min(Duration::from_millis(10));
+        }
+        timeout
     }
 
     fn predicted_eta_for(&self, model: Option<OffloadModelKey>, now: Instant) -> Option<Duration> {
@@ -889,10 +921,14 @@ impl<D: OffloadDevice> SchedulerState<D> {
         self.refresh_external_sources();
         let (active_view, waiting_orders, waiting_view, upcoming_view) =
             self.build_view_inputs(now);
+        let since_bg = self
+            .last_background_complete
+            .map(|at| now.saturating_duration_since(at));
         let view = match OffloadView::new(&active_view, &waiting_view, self.limits) {
             Ok(view) => view
                 .with_upcoming(&upcoming_view)
-                .with_host(self.last_host_sample),
+                .with_host(self.last_host_sample)
+                .with_since_last_background_complete(since_bg),
             Err(error) => return self.fail_waiting(OffloadScheduleError::InvalidView(error)),
         };
         let decision = match self.policy.plan(&view, self.cost.as_ref()) {
@@ -1007,6 +1043,7 @@ impl<D: OffloadDevice> SchedulerState<D> {
                         ActiveEntry {
                             model: entry.request.model,
                             workload: entry.request.workload,
+                            priority: entry.request.priority,
                             units: entry.request.units,
                             started: now,
                             exclusive_model: entry.request.exclusive_model,
@@ -1696,5 +1733,53 @@ mod tests {
         drop(g2);
         drop(g1);
         assert!(scheduler.predicted_device_drain_eta().is_none());
+    }
+
+    #[test]
+    fn set_host_metrics_and_background_pacing_pace_consecutive_background_dispatches() {
+        let scheduler = OffloadScheduler::<MockDevice>::new(OffloadSchedulerConfig {
+            policy: Box::new(LatencyBoundedPolicy::new(
+                LatencyBoundedParams::default().with_background_pacing(
+                    BackgroundPacing::InterDispatchGap(BackgroundGap::from_millis(
+                        NonZeroU32::new(60).unwrap(),
+                    )),
+                ),
+            )),
+            ..OffloadSchedulerConfig::default()
+        });
+        struct StaticInteractiveHost(bool);
+        impl HostMetrics for StaticInteractiveHost {
+            fn sample(&self) -> HostSample {
+                HostSample {
+                    primary_activity: if self.0 {
+                        PrimaryDeviceActivity::InteractiveServing {
+                            active_lanes: std::num::NonZeroU16::new(2).unwrap(),
+                        }
+                    } else {
+                        PrimaryDeviceActivity::Idle
+                    },
+                    ..HostSample::default()
+                }
+            }
+        }
+        scheduler
+            .set_host_metrics(Box::new(StaticInteractiveHost(true)))
+            .unwrap();
+
+        let bg = OffloadRequest::new(OffloadModelKey::from_name("depth"), MockWorkload::Graph)
+            .with_priority(OffloadPriority::Background);
+        let first = scheduler.try_schedule_sync(bg).unwrap();
+        assert!(matches!(first, Some(OffloadAssignment::Device(_))));
+        drop(first);
+
+        // Immediately after completion, interactive primary traffic holds back-to-back background.
+        assert!(scheduler.try_schedule_sync(bg).unwrap().is_none());
+
+        // Switching primary activity back to Idle unblocks background immediately.
+        scheduler
+            .set_host_metrics(Box::new(StaticInteractiveHost(false)))
+            .unwrap();
+        let unblocked = scheduler.try_schedule_sync(bg).unwrap();
+        assert!(matches!(unblocked, Some(OffloadAssignment::Device(_))));
     }
 }

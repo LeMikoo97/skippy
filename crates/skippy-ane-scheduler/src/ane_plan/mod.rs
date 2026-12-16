@@ -17,11 +17,12 @@ pub use plan::{
     AneDecision, AneHeld, AneHoldReason, AnePlan, AnePlanError, AneTarget, PlannedDispatch,
 };
 pub use policy::{
-    ContentionCap, FallbackWait, LatencyBoundedAnePolicy, LatencyBoundedParams, MaxWait,
-    ReservationSlack, WorkBalancedAnePolicy, assign_workers,
+    BackgroundGap, BackgroundPacing, ContentionCap, FallbackWait, LatencyBoundedAnePolicy,
+    LatencyBoundedParams, MaxWait, ReservationSlack, WorkBalancedAnePolicy, assign_workers,
 };
 pub use sources::{
-    AneHostMetrics, AneHostSample, NoAneHostMetrics, PublishedAneTerms, SharedAneCostTerms,
+    AneHostMetrics, AneHostSample, NoAneHostMetrics, PrimaryDeviceActivity, PublishedAneTerms,
+    SharedAneCostTerms,
 };
 pub use view::{
     ActiveDispatch, AneCostUnits, AneHint, AneHintEta, AneHintId, AneHintTtl, AneLimits,

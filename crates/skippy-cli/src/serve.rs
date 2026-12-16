@@ -33,6 +33,8 @@ pub async fn run(
     prepare_native: impl Future<Output = Result<()>>,
 ) -> Result<()> {
     validate(&args)?;
+    skippy_serving::runtime_state::host_pressure::ServingHostMetrics::shared()
+        .set_activity_file(args.host_activity_file.clone());
     if !args.local_models.is_empty() {
         let mut has_native = false;
         let mut has_onnx = false;

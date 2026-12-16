@@ -138,6 +138,9 @@ pub struct ServeCommandArgs {
     /// Run an internal stage without a public inference API.
     #[arg(long)]
     pub worker_only: bool,
+    /// Optional 16-byte host activity file updated around primary-device batches.
+    #[arg(long)]
+    pub host_activity_file: Option<PathBuf>,
     #[command(flatten)]
     #[command(next_help_heading = "Model and public API")]
     pub public: ServeOpenAiArgs,

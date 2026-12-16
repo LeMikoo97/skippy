@@ -417,6 +417,7 @@ pub struct OffloadView<'a, D: OffloadDevice> {
     waiting: &'a [WaitingDispatch<D>],
     upcoming: &'a [UpcomingDispatch<D>],
     host: HostSample,
+    since_last_background_complete: Option<Duration>,
     limits: OffloadLimits,
 }
 
@@ -436,6 +437,10 @@ impl<D: OffloadDevice> fmt::Debug for OffloadView<'_, D> {
             .field("waiting", &self.waiting)
             .field("upcoming", &self.upcoming)
             .field("host", &self.host)
+            .field(
+                "since_last_background_complete",
+                &self.since_last_background_complete,
+            )
             .field("limits", &self.limits)
             .finish()
     }
@@ -469,6 +474,7 @@ impl<'a, D: OffloadDevice> OffloadView<'a, D> {
             waiting,
             upcoming: &[],
             host: HostSample::default(),
+            since_last_background_complete: None,
             limits,
         })
     }
@@ -480,6 +486,11 @@ impl<'a, D: OffloadDevice> OffloadView<'a, D> {
 
     pub fn with_host(mut self, host: HostSample) -> Self {
         self.host = host;
+        self
+    }
+
+    pub fn with_since_last_background_complete(mut self, elapsed: Option<Duration>) -> Self {
+        self.since_last_background_complete = elapsed;
         self
     }
 
@@ -497,6 +508,10 @@ impl<'a, D: OffloadDevice> OffloadView<'a, D> {
 
     pub fn host(&self) -> HostSample {
         self.host
+    }
+
+    pub fn since_last_background_complete(&self) -> Option<Duration> {
+        self.since_last_background_complete
     }
 
     pub fn limits(&self) -> OffloadLimits {

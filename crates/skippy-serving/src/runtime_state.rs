@@ -21,6 +21,7 @@ mod context_capacity;
 mod expert_placement;
 mod frame_operations;
 pub(crate) use frame_operations::slice_activation_frame;
+pub mod host_pressure;
 pub(crate) mod lane_admission;
 mod lane_lifecycle;
 pub mod lifecycle;

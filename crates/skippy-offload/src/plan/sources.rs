@@ -1,6 +1,7 @@
 //! Lock-free external cost terms and host state for device offload scheduling.
 //! Neither waits on a mutex on the scheduling hot path.
 
+use std::num::NonZeroU16;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -57,12 +58,30 @@ impl SharedCostTerms {
     }
 }
 
+/// Activity state of the host's primary compute device (e.g. Metal GPU).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PrimaryDeviceActivity {
+    #[default]
+    Idle,
+    BatchCompute,
+    InteractiveServing {
+        active_lanes: NonZeroU16,
+    },
+}
+
+impl PrimaryDeviceActivity {
+    pub const fn is_interactive(self) -> bool {
+        matches!(self, Self::InteractiveServing { .. })
+    }
+}
+
 /// Optional host telemetry sampled at scheduling time.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct HostSample {
     pub memory_pressure: Option<OffloadShare>,
     pub device_temperature_c: Option<f32>,
     pub device_clock_share: Option<OffloadShare>,
+    pub primary_activity: PrimaryDeviceActivity,
 }
 
 /// Source of host state a cost model may sample before pricing a tick.

@@ -31,6 +31,7 @@ pub enum OffloadHoldReason {
     LatencyCap,
     HigherPriority,
     ReservedForHigherPriority,
+    BackgroundPacing,
     BatchFull,
     NotChosen,
 }
@@ -43,6 +44,7 @@ impl OffloadHoldReason {
             Self::LatencyCap => "latency_cap",
             Self::HigherPriority => "higher_priority",
             Self::ReservedForHigherPriority => "reserved_for_higher_priority",
+            Self::BackgroundPacing => "background_pacing",
             Self::BatchFull => "batch_full",
             Self::NotChosen => "not_chosen",
         }
