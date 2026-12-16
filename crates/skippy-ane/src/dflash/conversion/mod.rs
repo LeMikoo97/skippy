@@ -51,7 +51,7 @@ pub fn convert(args: &ConversionOptions) -> Result<()> {
         tempfile::tempdir_in(parent).context("create ANE conversion staging directory")?;
     let package = staging.path().join("draft.mlpackage");
     let embeddings = staging.path().join("embeddings.f16");
-    let pair = Pair::open(&args.draft, &args.target)?;
+    let pair = Pair::open(&args.draft, &args.target, args.context)?;
     if args.rows > pair.profile.block_size {
         bail!("ANE proposal rows exceed the draft's trained block size");
     }

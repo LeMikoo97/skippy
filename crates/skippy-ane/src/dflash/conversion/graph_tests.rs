@@ -121,7 +121,7 @@ fn builds_non_qwen_graph_with_optional_post_norms_and_output_scale() {
         &[("general.architecture", MetaValue::Str("other".into()))],
         &[("token_embd.weight".into(), vec![12, 8])],
     );
-    let pair = Pair::open(&draft, &target).unwrap();
+    let pair = Pair::open(&draft, &target, 8).unwrap();
     let mask = pair
         .target_embeddings(&temp.path().join("embeddings.f16"))
         .unwrap();

@@ -7,7 +7,7 @@ pub mod profile;
 #[cfg(target_os = "macos")]
 mod runtime;
 
-#[cfg(target_os = "macos")]
-pub use runtime::AneDraft;
 #[cfg(all(target_os = "macos", feature = "conversion"))]
 pub use runtime::PairedGguf;
+#[cfg(target_os = "macos")]
+pub use runtime::{AneDraft, schedule_ane_grant};

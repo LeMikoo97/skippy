@@ -4,23 +4,30 @@ use std::path::Path;
 
 use anyhow::{Context, Result, anyhow, bail};
 use objc2::rc::{Retained, autoreleasepool};
-use objc2_core_ml::{MLModel, MLState};
+use objc2_core_ml::{MLDictionaryFeatureProvider, MLModel, MLPredictionOptions, MLState};
 
 use super::super::profile::DFlashProfile;
 use crate::coreml_common::{
-    ReusableArray, build_input_provider, load_ane_model, provider_ref, read_int32_output,
-    validate_input_shapes,
+    ReusableArray, build_input_provider, build_output_options, load_ane_model, provider_ref,
+    read_int32_output, validate_input_shapes,
 };
 
 /// The owning DFlash mutex serializes calls, including calls sharing an MLState.
 pub(super) struct CoreMlDraft {
     model: Retained<MLModel>,
     states: Vec<Retained<MLState>>,
-    context: usize,
+    input_features: ReusableArray,
+    input_write: ReusableArray,
+    input_ctx_cos: ReusableArray,
+    input_ctx_sin: ReusableArray,
+    input_anchor: ReusableArray,
+    input_q_cos: ReusableArray,
+    input_q_sin: ReusableArray,
+    input_mask: ReusableArray,
+    _output_tokens: ReusableArray,
+    provider: Retained<MLDictionaryFeatureProvider>,
+    options: Retained<MLPredictionOptions>,
     rows: usize,
-    feature_width: usize,
-    anchor_width: usize,
-    rotary_width: usize,
 }
 
 impl CoreMlDraft {
@@ -37,17 +44,50 @@ impl CoreMlDraft {
         autoreleasepool(|_| {
             let model = load_ane_model(path, "ANE draft")?;
             validate_shape(&model, context, rows, profile)?;
+            let feature_width = profile
+                .feature_width()
+                .context("invalid DFlash feature width")?;
+            let anchor_width = profile.width;
+            let rotary_width = profile.rotary_width;
             let states = (0..lanes).map(|_| unsafe { model.newState() }).collect();
+            let input_features = ReusableArray::new_fp16(&[1, feature_width, 1, rows], "features")?;
+            let input_write = ReusableArray::new_fp16(&[rows, context], "write")?;
+            let input_ctx_cos = ReusableArray::new_fp16(&[rows, rotary_width], "ctx_cos")?;
+            let input_ctx_sin = ReusableArray::new_fp16(&[rows, rotary_width], "ctx_sin")?;
+            let input_anchor = ReusableArray::new_fp16(&[1, anchor_width, 1, 1], "anchor")?;
+            let input_q_cos = ReusableArray::new_fp16(&[rows, rotary_width], "q_cos")?;
+            let input_q_sin = ReusableArray::new_fp16(&[rows, rotary_width], "q_sin")?;
+            let input_mask = ReusableArray::new_fp16(&[rows, context + rows], "mask")?;
+            let output_tokens = ReusableArray::new_int32(&[1, 1, rows - 1], "tokens")?;
+            let provider = build_input_provider(
+                &[
+                    ("features", input_features.feature_value()),
+                    ("write", input_write.feature_value()),
+                    ("ctx_cos", input_ctx_cos.feature_value()),
+                    ("ctx_sin", input_ctx_sin.feature_value()),
+                    ("anchor", input_anchor.feature_value()),
+                    ("q_cos", input_q_cos.feature_value()),
+                    ("q_sin", input_q_sin.feature_value()),
+                    ("mask", input_mask.feature_value()),
+                ],
+                "ANE draft",
+            )?;
+            let options = build_output_options(&[("tokens", output_tokens.array())]);
             Ok(Self {
                 model,
                 states,
-                context,
+                input_features,
+                input_write,
+                input_ctx_cos,
+                input_ctx_sin,
+                input_anchor,
+                input_q_cos,
+                input_q_sin,
+                input_mask,
+                _output_tokens: output_tokens,
+                provider,
+                options,
                 rows,
-                feature_width: profile
-                    .feature_width()
-                    .context("invalid DFlash feature width")?,
-                anchor_width: profile.width,
-                rotary_width: profile.rotary_width,
             })
         })
     }
@@ -79,37 +119,21 @@ impl CoreMlDraft {
     ) -> Result<Vec<i32>> {
         let state = self.states.get(lane).context("ANE draft lane is invalid")?;
         let rows = self.rows;
-        let context = self.context;
-        let feature_width = self.feature_width;
-        let anchor_width = self.anchor_width;
-        let rotary_width = self.rotary_width;
         autoreleasepool(|_| {
-            let inputs = [
-                ("features", &[1, feature_width, 1, rows][..], features),
-                ("write", &[rows, context], write),
-                ("ctx_cos", &[rows, rotary_width], ctx_cos),
-                ("ctx_sin", &[rows, rotary_width], ctx_sin),
-                ("anchor", &[1, anchor_width, 1, 1], anchor),
-                ("q_cos", &[rows, rotary_width], q_cos),
-                ("q_sin", &[rows, rotary_width], q_sin),
-                ("mask", &[rows, context + rows], mask),
-            ];
-            let arrays = inputs
-                .iter()
-                .map(|(name, shape, data)| {
-                    let array = ReusableArray::new_fp16(shape, name)?;
-                    array.write_fp16_bits(data)?;
-                    Ok((*name, array))
-                })
-                .collect::<Result<Vec<_>>>()?;
-            let refs = arrays
-                .iter()
-                .map(|(name, array)| (*name, array.feature_value()))
-                .collect::<Vec<_>>();
-            let provider = build_input_provider(&refs, "ANE draft")?;
+            self.input_features.write_fp16_bits(features)?;
+            self.input_write.write_fp16_bits(write)?;
+            self.input_ctx_cos.write_fp16_bits(ctx_cos)?;
+            self.input_ctx_sin.write_fp16_bits(ctx_sin)?;
+            self.input_anchor.write_fp16_bits(anchor)?;
+            self.input_q_cos.write_fp16_bits(q_cos)?;
+            self.input_q_sin.write_fp16_bits(q_sin)?;
+            self.input_mask.write_fp16_bits(mask)?;
             let output = unsafe {
-                self.model
-                    .predictionFromFeatures_usingState_error(provider_ref(&provider), state)
+                self.model.predictionFromFeatures_usingState_options_error(
+                    provider_ref(&self.provider),
+                    state,
+                    &self.options,
+                )
             }
             .map_err(|error| anyhow!("Core ML DFlash prediction failed: {error:?}"))?;
             read_int32_output(&output, "tokens", &[1, 1, rows - 1], "ANE draft")
@@ -140,4 +164,65 @@ fn validate_shape(
         ],
         "ANE draft",
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::coreml_common::read_fp16_output_as_f32;
+    use half::f16;
+
+    #[test]
+    fn reusable_arrays_isolate_and_reset_across_repeated_predictions() -> Result<()> {
+        autoreleasepool(|_| -> Result<()> {
+            let input_a = ReusableArray::new_fp16(&[1, 2, 1, 2], "a")?;
+            let input_b = ReusableArray::new_fp16(&[2, 2], "b")?;
+            let provider = build_input_provider(
+                &[
+                    ("a", input_a.feature_value()),
+                    ("b", input_b.feature_value()),
+                ],
+                "reusable-test",
+            )?;
+
+            let first_a: Vec<u16> = [1.0f32, -2.0, 3.5, 4.0]
+                .into_iter()
+                .map(|v| f16::from_f32(v).to_bits())
+                .collect();
+            let first_b: Vec<u16> = [0.25f32, 0.5, 0.75, 1.0]
+                .into_iter()
+                .map(|v| f16::from_f32(v).to_bits())
+                .collect();
+            input_a.write_fp16_bits(&first_a)?;
+            input_b.write_fp16_bits(&first_b)?;
+
+            // Overwrite with a shorter invalid slice must fail before mutating the array.
+            assert!(input_a.write_fp16_bits(&[0u16; 3]).is_err());
+
+            let mut out = vec![0.0f32; 4];
+            read_fp16_output_as_f32(
+                provider_ref(&provider),
+                "a",
+                &[1, 2, 1, 2],
+                &mut out,
+                "first-read",
+            )?;
+            assert_eq!(out, [1.0, -2.0, 3.5, 4.0]);
+
+            let second_a: Vec<u16> = [0.0f32, 9.0, -1.5, 0.0]
+                .into_iter()
+                .map(|v| f16::from_f32(v).to_bits())
+                .collect();
+            input_a.write_fp16_bits(&second_a)?;
+            read_fp16_output_as_f32(
+                provider_ref(&provider),
+                "a",
+                &[1, 2, 1, 2],
+                &mut out,
+                "second-read",
+            )?;
+            assert_eq!(out, [0.0, 9.0, -1.5, 0.0]);
+            Ok(())
+        })
+    }
 }

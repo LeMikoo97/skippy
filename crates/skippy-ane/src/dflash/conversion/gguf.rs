@@ -19,10 +19,10 @@ pub(super) struct Pair {
 }
 
 impl Pair {
-    pub(super) fn open(draft: &Path, target: &Path) -> Result<Self> {
+    pub(super) fn open(draft: &Path, target: &Path, context: usize) -> Result<Self> {
         let draft = GgufFile::open(draft).context("open paired DFlash GGUF")?;
         let target = GgufFile::open(target).context("open target GGUF")?;
-        let profile = DFlashProfile::from_gguf(&draft, &target)?;
+        let profile = DFlashProfile::from_gguf_for_context(&draft, &target, Some(context))?;
         validate_draft_tensors(&draft, &profile)?;
         Ok(Self {
             draft,

@@ -1,13 +1,18 @@
 //! Stateful draft execution and lane state for a compiled DFlash profile.
 
 use std::fs::File;
-use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 
 use anyhow::{Context, Result, anyhow, bail};
 use half::f16;
+use memmap2::Mmap;
 use serde::Deserialize;
-use sha2::{Digest, Sha256};
+use skippy_ane_scheduler::ane_scheduler::{
+    AneAssignment, AneCostUnits, AneGrant, AneModelKey, AnePriority, AneRequest, AneScheduler,
+    AneWorkload,
+};
 
 use super::profile::DFlashProfile;
 
@@ -24,6 +29,7 @@ struct FeatureRow {
 struct Lane {
     pending: Vec<FeatureRow>,
     slots: Vec<Option<i32>>,
+    generation: u64,
 }
 
 #[derive(Deserialize)]
@@ -39,10 +45,108 @@ struct PackageMetadata {
     profile: DFlashProfile,
 }
 
+struct EmbeddingTable {
+    mmap: Mmap,
+    vocabulary: usize,
+    width: usize,
+}
+
+impl EmbeddingTable {
+    fn open(path: &Path, vocabulary: usize, width: usize) -> Result<Self> {
+        let expected_bytes = vocabulary
+            .checked_mul(width)
+            .and_then(|elements| elements.checked_mul(2))
+            .context("ANE target embeddings size overflow")?;
+        let expected_u64 = u64::try_from(expected_bytes).context("embeddings size exceeds u64")?;
+        let file = File::open(path)
+            .with_context(|| format!("open ANE target embeddings {}", path.display()))?;
+        if file.metadata()?.len() != expected_u64 {
+            bail!("ANE target embeddings have the wrong size");
+        }
+        // SAFETY: the embeddings table is read-only after conversion and its
+        // exact byte length is verified against `vocabulary * width * 2`.
+        let mmap = unsafe { Mmap::map(&file) }
+            .with_context(|| format!("mmap ANE target embeddings {}", path.display()))?;
+        if mmap.len() != expected_bytes {
+            bail!("ANE target embeddings have the wrong size");
+        }
+        Ok(Self {
+            mmap,
+            vocabulary,
+            width,
+        })
+    }
+
+    fn read_into(&self, token: i32, dst: &mut [u16]) -> Result<()> {
+        if dst.len() != self.width {
+            bail!("ANE DFlash anchor buffer length mismatch");
+        }
+        let token = usize::try_from(token)
+            .ok()
+            .filter(|&token| token < self.vocabulary)
+            .ok_or_else(|| anyhow!("ANE DFlash anchor token {token} is invalid"))?;
+        let row_bytes = self.width * 2;
+        let start = token
+            .checked_mul(row_bytes)
+            .context("ANE DFlash embedding offset overflow")?;
+        let end = start
+            .checked_add(row_bytes)
+            .context("ANE DFlash embedding range overflow")?;
+        let bytes = self
+            .mmap
+            .get(start..end)
+            .context("ANE DFlash embedding slice out of bounds")?;
+        for (slot, chunk) in dst.iter_mut().zip(bytes.as_chunks::<2>().0) {
+            *slot = u16::from_le_bytes(*chunk);
+        }
+        Ok(())
+    }
+}
+
+struct ScratchBuffers {
+    features: Vec<u16>,
+    write: Vec<u16>,
+    ctx_positions: Vec<i32>,
+    query_positions: Vec<i32>,
+    ctx_cos: Vec<u16>,
+    ctx_sin: Vec<u16>,
+    q_cos: Vec<u16>,
+    q_sin: Vec<u16>,
+    mask: Vec<u16>,
+    anchor: Vec<u16>,
+    slots: Vec<Option<i32>>,
+}
+
+impl ScratchBuffers {
+    fn new(context: usize, rows: usize, profile: &DFlashProfile) -> Result<Self> {
+        let feature_width = profile
+            .feature_width()
+            .context("invalid DFlash feature width")?;
+        Ok(Self {
+            features: vec![0u16; feature_width * rows],
+            write: vec![0u16; rows * context],
+            ctx_positions: vec![0i32; rows],
+            query_positions: vec![0i32; rows],
+            ctx_cos: vec![0u16; rows * profile.rotary_width],
+            ctx_sin: vec![0u16; rows * profile.rotary_width],
+            q_cos: vec![0u16; rows * profile.rotary_width],
+            q_sin: vec![0u16; rows * profile.rotary_width],
+            mask: vec![f16::MIN.to_bits(); rows * (context + rows)],
+            anchor: vec![0u16; profile.width],
+            slots: vec![None; context],
+        })
+    }
+}
+
 /// One compiled model and one independent Core ML state per Skippy lane.
 pub struct AneDraft {
     coreml: CoreMlDraft,
-    embeddings: File,
+    embeddings: EmbeddingTable,
+    scheduler: Arc<AneScheduler>,
+    model_key: AneModelKey,
+    cost_units: AneCostUnits,
+    resident_warm: bool,
+    scratch: ScratchBuffers,
     #[cfg(feature = "conversion")]
     _package_dir: Option<tempfile::TempDir>,
     context: usize,
@@ -50,6 +154,10 @@ pub struct AneDraft {
     rows: usize,
     lanes: Vec<Lane>,
 }
+
+// SAFETY: `AneDraft` exclusively owns its Core ML model, per-lane states, and
+// reusable I/O buffers; callers access it through `&mut self` (or `Mutex<AneDraft>`).
+unsafe impl Send for AneDraft {}
 
 /// Local GGUF pair and Core ML graph dimensions for load-time conversion.
 #[cfg(feature = "conversion")]
@@ -61,13 +169,33 @@ pub struct PairedGguf<'a> {
 }
 
 impl AneDraft {
-    /// Converts one paired GGUF into a private package and loads it on ANE.
+    /// Converts one paired GGUF into a private package and loads it on ANE
+    /// using the process-wide default [`AneScheduler`].
     #[cfg(feature = "conversion")]
     pub fn from_pair(
         lanes: usize,
         n_vocab: usize,
         mask_token: i32,
         pair: PairedGguf<'_>,
+    ) -> Result<Self> {
+        Self::from_pair_with_scheduler(
+            lanes,
+            n_vocab,
+            mask_token,
+            pair,
+            AneScheduler::shared_default(),
+        )
+    }
+
+    /// Converts one paired GGUF into a private package and schedules its ANE
+    /// predictions through `scheduler`.
+    #[cfg(feature = "conversion")]
+    pub fn from_pair_with_scheduler(
+        lanes: usize,
+        n_vocab: usize,
+        mask_token: i32,
+        pair: PairedGguf<'_>,
+        scheduler: Arc<AneScheduler>,
     ) -> Result<Self> {
         let package_dir = tempfile::tempdir().context("create ANE draft package directory")?;
         let model = package_dir.path().join("draft.mlpackage");
@@ -81,7 +209,7 @@ impl AneDraft {
             rows: pair.rows,
         })?;
         let compiled = model.with_extension("mlmodelc");
-        let mut draft = Self::open(
+        let mut draft = Self::open_with_scheduler(
             &compiled,
             &embeddings,
             lanes,
@@ -89,6 +217,7 @@ impl AneDraft {
             mask_token,
             pair.draft,
             pair.target,
+            scheduler,
         )?;
         draft._package_dir = Some(package_dir);
         Ok(draft)
@@ -101,12 +230,30 @@ impl AneDraft {
         draft_path: &Path,
         target_path: &Path,
     ) -> Result<Option<Self>> {
+        Self::from_env_with_scheduler(
+            lanes,
+            n_vocab,
+            mask_token,
+            draft_path,
+            target_path,
+            AneScheduler::shared_default(),
+        )
+    }
+
+    pub fn from_env_with_scheduler(
+        lanes: usize,
+        n_vocab: usize,
+        mask_token: i32,
+        draft_path: &Path,
+        target_path: &Path,
+        scheduler: Arc<AneScheduler>,
+    ) -> Result<Option<Self>> {
         let Some(model) = std::env::var_os("SKIPPY_DFLASH_ANE_MODEL") else {
             return Ok(None);
         };
         let embeddings = std::env::var_os("SKIPPY_DFLASH_ANE_EMBEDDINGS")
             .context("SKIPPY_DFLASH_ANE_EMBEDDINGS must name the paired target embeddings")?;
-        Self::open(
+        Self::open_with_scheduler(
             Path::new(&model),
             Path::new(&embeddings),
             lanes,
@@ -114,11 +261,16 @@ impl AneDraft {
             mask_token,
             draft_path,
             target_path,
+            scheduler,
         )
         .map(Some)
     }
 
-    fn open(
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "paired GGUF verification requires model, embeddings, and source paths"
+    )]
+    fn open_with_scheduler(
         model: &Path,
         embeddings_path: &Path,
         lanes: usize,
@@ -126,6 +278,7 @@ impl AneDraft {
         mask_token: i32,
         draft_path: &Path,
         target_path: &Path,
+        scheduler: Arc<AneScheduler>,
     ) -> Result<Self> {
         let metadata_path = Path::new(&model).with_extension("json");
         let metadata: PackageMetadata = serde_json::from_slice(
@@ -150,24 +303,34 @@ impl AneDraft {
         if !metadata.token_output || metadata.taps != profile.target_layers {
             bail!("ANE DFlash package metadata does not match the paired draft graph");
         }
-        if file_sha256(draft_path)? != metadata.draft_sha256 {
+        if crate::sha256_file(draft_path)? != metadata.draft_sha256 {
             bail!("ANE DFlash package was generated from a different draft GGUF");
         }
-        if file_sha256(target_path)? != metadata.target_sha256 {
+        if crate::sha256_file(target_path)? != metadata.target_sha256 {
             bail!("ANE DFlash package was generated from a different target GGUF");
         }
-        if file_sha256(embeddings_path)? != metadata.embeddings_sha256 {
+        if crate::sha256_file(embeddings_path)? != metadata.embeddings_sha256 {
             bail!("ANE DFlash target embeddings do not match the package metadata");
         }
-        let embeddings = File::open(embeddings_path)
-            .with_context(|| format!("open ANE target embeddings {}", embeddings_path.display()))?;
-        if embeddings.metadata()?.len() != (profile.vocabulary * profile.width * 2) as u64 {
-            bail!("ANE target embeddings have the wrong size");
-        }
+        let embeddings = EmbeddingTable::open(embeddings_path, profile.vocabulary, profile.width)?;
+        let scratch = ScratchBuffers::new(context, rows, &profile)?;
         let coreml = CoreMlDraft::open(model, lanes, context, rows, &profile)?;
+        let model_key = AneModelKey::from_name(&format!(
+            "dflash-l{}-w{}-c{}-r{}",
+            profile.layers(),
+            profile.width,
+            context,
+            rows
+        ));
         Ok(Self {
             coreml,
             embeddings,
+            scheduler,
+            model_key,
+            cost_units: AneCostUnits::new((rows as f64 / 4.0).clamp(0.5, 16.0))
+                .unwrap_or(AneCostUnits::ONE),
+            resident_warm: false,
+            scratch,
             #[cfg(feature = "conversion")]
             _package_dir: None,
             context,
@@ -177,6 +340,7 @@ impl AneDraft {
                 .map(|_| Lane {
                     pending: Vec::new(),
                     slots: vec![None; context],
+                    generation: 0,
                 })
                 .collect(),
         })
@@ -186,7 +350,25 @@ impl AneDraft {
         self.rows - 1
     }
 
-    fn lane(&mut self, seq_id: i32) -> Result<usize> {
+    pub fn scheduler(&self) -> &Arc<AneScheduler> {
+        &self.scheduler
+    }
+
+    pub fn ane_request(&self) -> AneRequest {
+        AneRequest::new(self.model_key, AneWorkload::CoreMlGraph)
+            .with_priority(AnePriority::Interactive)
+            .with_units(self.cost_units)
+            .with_exclusive_model(true)
+            .with_cpu_fallback(false)
+            .with_resident_warm(self.resident_warm)
+    }
+
+    pub fn lane_generation(&self, seq_id: i32) -> Result<u64> {
+        let lane = self.lane_index(seq_id)?;
+        Ok(self.lanes[lane].generation)
+    }
+
+    fn lane_index(&self, seq_id: i32) -> Result<usize> {
         usize::try_from(seq_id)
             .ok()
             .filter(|&index| index < self.lanes.len())
@@ -204,7 +386,7 @@ impl AneDraft {
         if features.len() != positions.len() * width {
             bail!("ANE DFlash feature rows have the wrong width");
         }
-        let lane = self.lane(seq_id)?;
+        let lane = self.lane_index(seq_id)?;
         for (&position, values) in positions.iter().zip(features.chunks_exact(width)) {
             if position < 0 {
                 bail!("ANE DFlash feature position is negative");
@@ -220,7 +402,8 @@ impl AneDraft {
                 .drain(..self.rows)
                 .collect::<Vec<_>>();
             let after = rows.last().expect("nonempty chunk").position + 1;
-            self.run(lane, after, self.profile.mask_token as i32, &rows)?;
+            let grant = schedule_ane_grant(&self.scheduler, self.ane_request(), None)?;
+            self.run_with_grant(lane, after, self.profile.mask_token as i32, &rows, grant)?;
         }
         Ok(())
     }
@@ -232,15 +415,33 @@ impl AneDraft {
         anchor: i32,
         max_tokens: usize,
     ) -> Result<Vec<i32>> {
-        if max_tokens > self.rows - 1 {
-            bail!("ANE DFlash proposal count exceeds the compiled block width");
+        self.validate_propose_args(anchor_position, max_tokens)?;
+        let _ = self.lane_index(seq_id)?;
+        let grant = schedule_ane_grant(&self.scheduler, self.ane_request(), None)?;
+        self.propose_with_grant(grant, None, seq_id, anchor_position, anchor, max_tokens)?
+            .context("ANE DFlash lane state changed during proposal")
+    }
+
+    /// Execute a proposal using a pre-acquired [`AneGrant`] so callers can
+    /// acquire scheduler capacity without holding outer runtime or draft locks.
+    /// Returns `Ok(None)` without mutating Core ML state when `expected_generation`
+    /// no longer matches the lane.
+    pub fn propose_with_grant(
+        &mut self,
+        grant: AneGrant,
+        expected_generation: Option<u64>,
+        seq_id: i32,
+        anchor_position: i32,
+        anchor: i32,
+        max_tokens: usize,
+    ) -> Result<Option<Vec<i32>>> {
+        self.validate_propose_args(anchor_position, max_tokens)?;
+        let lane = self.lane_index(seq_id)?;
+        if expected_generation.is_some_and(|expected| self.lanes[lane].generation != expected) {
+            return Ok(None);
         }
-        if anchor_position < 0 {
-            bail!("ANE DFlash anchor position is negative");
-        }
-        let lane = self.lane(seq_id)?;
         let rows = std::mem::take(&mut self.lanes[lane].pending);
-        let mut tokens = self.run(lane, anchor_position, anchor, &rows)?;
+        let mut tokens = self.run_with_grant(lane, anchor_position, anchor, &rows, grant)?;
         tokens.truncate(max_tokens);
         if tokens
             .iter()
@@ -248,60 +449,69 @@ impl AneDraft {
         {
             bail!("ANE DFlash returned a token outside the target vocabulary");
         }
-        Ok(tokens)
+        Ok(Some(tokens))
     }
 
-    fn run(
+    fn validate_propose_args(&self, anchor_position: i32, max_tokens: usize) -> Result<()> {
+        if max_tokens > self.rows - 1 {
+            bail!("ANE DFlash proposal count exceeds the compiled block width");
+        }
+        if anchor_position < 0 {
+            bail!("ANE DFlash anchor position is negative");
+        }
+        Ok(())
+    }
+
+    fn run_with_grant(
         &mut self,
         lane: usize,
         anchor_position: i32,
         anchor: i32,
         rows: &[FeatureRow],
+        grant: AneGrant,
     ) -> Result<Vec<i32>> {
         let context = self.context;
         let block_rows = self.rows;
-        let mut features = vec![
-            0u16;
-            self.profile
-                .feature_width()
-                .context("invalid DFlash feature width")?
-                * block_rows
-        ];
-        let mut write = vec![0u16; block_rows * context];
-        let mut ctx_positions = vec![0i32; block_rows];
-        let mut slots = self.lanes[lane].slots.clone();
+        self.scratch.features.fill(0);
+        self.scratch.write.fill(0);
+        self.scratch.ctx_positions.fill(0);
+        self.scratch.slots.copy_from_slice(&self.lanes[lane].slots);
         for (row, feature) in rows.iter().enumerate() {
             let position =
                 usize::try_from(feature.position).context("negative ANE feature position")?;
             let slot = position % context;
-            ctx_positions[row] = feature.position;
-            write[row * context + slot] = f16::ONE.to_bits();
-            slots[slot] = Some(feature.position);
+            self.scratch.ctx_positions[row] = feature.position;
+            self.scratch.write[row * context + slot] = f16::ONE.to_bits();
+            self.scratch.slots[slot] = Some(feature.position);
             for (channel, &value) in feature.values.iter().enumerate() {
-                features[channel * block_rows + row] = f16::from_f32(value).to_bits();
+                self.scratch.features[channel * block_rows + row] = f16::from_f32(value).to_bits();
             }
         }
-        let (ctx_cos, ctx_sin) = rope(
-            &ctx_positions,
+        rope_into(
+            &self.scratch.ctx_positions,
             self.profile.rotary_width,
             self.profile.rope_base,
+            &mut self.scratch.ctx_cos,
+            &mut self.scratch.ctx_sin,
         );
-        let query_positions = (0..block_rows)
-            .map(|index| anchor_position + index as i32)
-            .collect::<Vec<_>>();
-        let (q_cos, q_sin) = rope(
-            &query_positions,
+        for (index, slot) in self.scratch.query_positions.iter_mut().enumerate() {
+            *slot = anchor_position + index as i32;
+        }
+        rope_into(
+            &self.scratch.query_positions,
             self.profile.rotary_width,
             self.profile.rope_base,
+            &mut self.scratch.q_cos,
+            &mut self.scratch.q_sin,
         );
-        let mut mask = vec![f16::MIN.to_bits(); block_rows * (context + block_rows)];
+        self.scratch.mask.fill(f16::MIN.to_bits());
         for row in 0..block_rows {
             let offset = row * (context + block_rows);
-            for (slot, position) in slots.iter().enumerate() {
+            for (slot, position) in self.scratch.slots.iter().enumerate() {
                 if position.is_some_and(|position| {
                     position < anchor_position && position >= anchor_position - context as i32
                 }) {
-                    mask[offset + slot] = f16::ZERO.to_bits();
+                    self.scratch.mask[offset + slot] = f16::ZERO.to_bits();
                 }
             }
             let visible = if self.profile.causal {
@@ -309,35 +519,33 @@ impl AneDraft {
             } else {
                 block_rows
             };
-            mask[offset + context..offset + context + visible].fill(f16::ZERO.to_bits());
+            self.scratch.mask[offset + context..offset + context + visible]
+                .fill(f16::ZERO.to_bits());
         }
-        let anchor = self.embedding(anchor)?;
-        let tokens = self.coreml.predict(
-            lane, &features, &write, &ctx_cos, &ctx_sin, &anchor, &q_cos, &q_sin, &mask,
-        )?;
-        self.lanes[lane].slots = slots;
+        self.embeddings
+            .read_into(anchor, &mut self.scratch.anchor)?;
+        let result = self.coreml.predict(
+            lane,
+            &self.scratch.features,
+            &self.scratch.write,
+            &self.scratch.ctx_cos,
+            &self.scratch.ctx_sin,
+            &self.scratch.anchor,
+            &self.scratch.q_cos,
+            &self.scratch.q_sin,
+            &self.scratch.mask,
+        );
+        // Drop the ANE grant immediately after Core ML finishes so observed
+        // duration reflects only the dispatch and releases the slot promptly.
+        drop(grant);
+        let tokens = result?;
+        self.resident_warm = true;
+        self.lanes[lane].slots.copy_from_slice(&self.scratch.slots);
         Ok(tokens)
     }
 
-    fn embedding(&mut self, token: i32) -> Result<Vec<u16>> {
-        let token = usize::try_from(token)
-            .ok()
-            .filter(|&token| token < self.profile.vocabulary)
-            .ok_or_else(|| anyhow!("ANE DFlash anchor token {token} is invalid"))?;
-        self.embeddings
-            .seek(SeekFrom::Start((token * self.profile.width * 2) as u64))?;
-        let mut bytes = vec![0u8; self.profile.width * 2];
-        self.embeddings.read_exact(&mut bytes)?;
-        Ok(bytes
-            .as_chunks::<2>()
-            .0
-            .iter()
-            .map(|chunk| u16::from_le_bytes(*chunk))
-            .collect())
-    }
-
     pub fn truncate(&mut self, seq_id: i32, position: i32) {
-        if let Ok(lane) = self.lane(seq_id) {
+        if let Ok(lane) = self.lane_index(seq_id) {
             self.lanes[lane]
                 .pending
                 .retain(|row| row.position < position);
@@ -346,14 +554,16 @@ impl AneDraft {
                     *slot = None;
                 }
             }
+            self.lanes[lane].generation = self.lanes[lane].generation.wrapping_add(1);
         }
     }
 
     pub fn clear(&mut self, seq_id: i32) {
-        if let Ok(lane) = self.lane(seq_id) {
+        if let Ok(lane) = self.lane_index(seq_id) {
             let _ = self.coreml.reset(lane);
             self.lanes[lane].pending.clear();
             self.lanes[lane].slots.fill(None);
+            self.lanes[lane].generation = self.lanes[lane].generation.wrapping_add(1);
         }
     }
 
@@ -364,34 +574,35 @@ impl AneDraft {
     }
 }
 
-fn rope(positions: &[i32], head_width: usize, base: f32) -> (Vec<u16>, Vec<u16>) {
-    let mut cosine = Vec::with_capacity(positions.len() * head_width);
-    let mut sine = Vec::with_capacity(positions.len() * head_width);
-    for &position in positions {
-        for axis in 0..head_width {
-            let exponent = -(((axis % (head_width / 2)) * 2) as f32) / head_width as f32;
-            let frequency = base.powf(exponent);
-            let angle = position as f32 * frequency;
-            cosine.push(f16::from_f32(angle.cos()).to_bits());
-            sine.push(f16::from_f32(angle.sin()).to_bits());
-        }
+pub fn schedule_ane_grant(
+    scheduler: &AneScheduler,
+    request: AneRequest,
+    cancel: Option<&AtomicBool>,
+) -> Result<AneGrant> {
+    match scheduler.schedule_blocking(request, cancel)? {
+        AneAssignment::Ane(grant) => Ok(grant),
+        AneAssignment::CpuFallback => bail!("ANE DFlash dispatch routed to CPU fallback"),
     }
-    (cosine, sine)
 }
 
-fn file_sha256(path: &Path) -> Result<String> {
-    let mut file =
-        File::open(path).with_context(|| format!("open {} for SHA-256", path.display()))?;
-    let mut digest = Sha256::new();
-    let mut buffer = [0u8; 1024 * 1024];
-    loop {
-        let count = file.read(&mut buffer)?;
-        if count == 0 {
-            break;
+fn rope_into(
+    positions: &[i32],
+    head_width: usize,
+    base: f32,
+    cosine: &mut [u16],
+    sine: &mut [u16],
+) {
+    let half = head_width / 2;
+    for (row, &position) in positions.iter().enumerate() {
+        let base_idx = row * head_width;
+        for axis in 0..head_width {
+            let exponent = -(((axis % half) * 2) as f32) / head_width as f32;
+            let frequency = base.powf(exponent);
+            let angle = position as f32 * frequency;
+            cosine[base_idx + axis] = f16::from_f32(angle.cos()).to_bits();
+            sine[base_idx + axis] = f16::from_f32(angle.sin()).to_bits();
         }
-        digest.update(&buffer[..count]);
     }
-    Ok(hex::encode(digest.finalize()))
 }
 
 #[cfg(all(test, feature = "conversion"))]
@@ -409,8 +620,8 @@ mod tests {
         std::fs::write(&target, b"first")?;
         let metadata = serde_json::json!({
             "format_version": 2,
-            "draft_sha256": file_sha256(&draft)?,
-            "target_sha256": file_sha256(&target)?,
+            "draft_sha256": crate::sha256_file(&draft)?,
+            "target_sha256": crate::sha256_file(&target)?,
             "embeddings_sha256": "",
             "context": 2,
             "rows": 2,
@@ -427,7 +638,16 @@ mod tests {
         std::fs::write(model.with_extension("json"), serde_json::to_vec(&metadata)?)?;
         std::fs::write(&target, b"other")?;
 
-        let Err(error) = AneDraft::open(&model, &embeddings, 1, 2, 1, &draft, &target) else {
+        let Err(error) = AneDraft::open_with_scheduler(
+            &model,
+            &embeddings,
+            1,
+            2,
+            1,
+            &draft,
+            &target,
+            AneScheduler::shared_default(),
+        ) else {
             bail!("a package bound to another target should be rejected");
         };
         assert_eq!(
@@ -435,5 +655,110 @@ mod tests {
             "ANE DFlash package was generated from a different target GGUF"
         );
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod runtime_tests {
+    use super::*;
+    use skippy_ane_scheduler::ane_plan::{
+        AneLimits, AnePolicy, AneSlots, ContentionCap, FallbackWait, LatencyBoundedAnePolicy,
+        LatencyBoundedParams, MaxWait,
+    };
+    use skippy_ane_scheduler::ane_scheduler::AneSchedulerConfig;
+    use std::io::{Read, Seek, SeekFrom};
+    use std::num::{NonZeroU32, NonZeroUsize};
+
+    #[test]
+    fn mmap_embeddings_match_file_seek_and_reject_invalid_tokens_or_sizes() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("embeddings.f16");
+        let vocab = 5usize;
+        let width = 4usize;
+        let mut raw = Vec::with_capacity(vocab * width * 2);
+        for token in 0..vocab {
+            for col in 0..width {
+                let bits = f16::from_f32((token * 10 + col) as f32 * 0.25).to_bits();
+                raw.extend_from_slice(&bits.to_le_bytes());
+            }
+        }
+        std::fs::write(&path, &raw)?;
+
+        let table = EmbeddingTable::open(&path, vocab, width)?;
+        let mut file = File::open(&path)?;
+        let mut actual = vec![0u16; width];
+        for token in 0..vocab {
+            table.read_into(token as i32, &mut actual)?;
+            file.seek(SeekFrom::Start((token * width * 2) as u64))?;
+            let mut bytes = vec![0u8; width * 2];
+            file.read_exact(&mut bytes)?;
+            let expected: Vec<u16> = bytes
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|c| u16::from_le_bytes(*c))
+                .collect();
+            assert_eq!(actual, expected);
+        }
+
+        assert!(table.read_into(-1, &mut actual).is_err());
+        assert!(table.read_into(vocab as i32, &mut actual).is_err());
+        let mut wrong_dst = vec![0u16; width + 1];
+        assert!(table.read_into(0, &mut wrong_dst).is_err());
+
+        let bad_path = dir.path().join("truncated.f16");
+        std::fs::write(&bad_path, &raw[..raw.len() - 2])?;
+        assert!(EmbeddingTable::open(&bad_path, vocab, width).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn scheduler_grant_helper_accounts_slot_and_rejects_cpu_fallback_and_cancellation() -> Result<()>
+    {
+        let scheduler = AneScheduler::new(AneSchedulerConfig {
+            limits: AneLimits {
+                max_in_flight: AneSlots::new(NonZeroUsize::new(1).unwrap()),
+                max_batch_pick: NonZeroUsize::new(1).unwrap(),
+                max_per_model: NonZeroUsize::new(1).unwrap(),
+            },
+            policy: Box::new(LatencyBoundedAnePolicy::new(LatencyBoundedParams {
+                contention_cap: ContentionCap::from_millis(NonZeroU32::new(50).unwrap()),
+                max_wait: MaxWait::DEFAULT,
+                fallback_wait: FallbackWait::IMMEDIATE,
+            })),
+            ..AneSchedulerConfig::default()
+        });
+        let req = AneRequest::new(AneModelKey::from_name("dflash"), AneWorkload::CoreMlGraph)
+            .with_priority(AnePriority::Interactive)
+            .with_cpu_fallback(false);
+        let grant = schedule_ane_grant(&scheduler, req, None)?;
+        assert_eq!(scheduler.snapshot().active, 1);
+
+        let cancel = AtomicBool::new(true);
+        let cancelled = schedule_ane_grant(&scheduler, req, Some(&cancel));
+        assert!(cancelled.is_err());
+        assert_eq!(scheduler.snapshot().waiting, 0);
+
+        let fallback_req = req.with_cpu_fallback(true);
+        let fallback_err = schedule_ane_grant(&scheduler, fallback_req, None)
+            .err()
+            .expect("cpu fallback should surface error");
+        assert!(fallback_err.to_string().contains("CPU fallback"));
+
+        drop(grant);
+        assert_eq!(scheduler.snapshot().active, 0);
+        let _ = LatencyBoundedAnePolicy::name;
+        Ok(())
+    }
+
+    #[test]
+    fn rope_into_matches_rope_fp16_tables() {
+        let positions = [0, 5, 17, 63];
+        let (expected_cos, expected_sin) = crate::rope_fp16_tables(&positions, 8, 10_000.0);
+        let mut actual_cos = vec![0u16; positions.len() * 8];
+        let mut actual_sin = vec![0u16; positions.len() * 8];
+        rope_into(&positions, 8, 10_000.0, &mut actual_cos, &mut actual_sin);
+        assert_eq!(actual_cos, expected_cos);
+        assert_eq!(actual_sin, expected_sin);
     }
 }

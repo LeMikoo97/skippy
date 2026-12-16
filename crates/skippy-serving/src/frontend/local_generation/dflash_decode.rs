@@ -6,6 +6,8 @@
 //! through the first mismatch, then trim or retire the speculative suffix.
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
 use skippy_inference_api::{InferenceError, InferenceResult};
@@ -338,15 +340,13 @@ impl StageOpenAiBackend {
             return Ok(DFlashSpanProgress::NotUsed);
         }
         let propose_started = Instant::now();
-        let owned_session_id = session_id.to_string();
         let anchor = state.current;
-        let proposal =
-            self.iteration_scheduler
-                .execute_runtime("dflash-propose", move |runtime| {
-                    runtime
-                        .dflash_propose(&owned_session_id, anchor, limit)
-                        .map_err(openai_backend_error)
-                })?;
+        let proposal = self.propose_dflash_releasing_runtime_lock(
+            session_id,
+            anchor,
+            limit,
+            request.cancellation,
+        )?;
         let draft_micros = propose_started.elapsed().as_secs_f64() * 1_000_000.0;
         if let Some(dflash) = state.dflash.as_mut() {
             dflash.stats.draft_propose_ms += draft_micros / 1_000.0;
@@ -413,6 +413,48 @@ impl StageOpenAiBackend {
             Ok(DFlashSpanProgress::Continue)
         }
     }
+
+    fn propose_dflash_releasing_runtime_lock(
+        &self,
+        session_id: &str,
+        anchor: i32,
+        limit: usize,
+        cancellation: Option<&skippy_inference_api::CancellationToken>,
+    ) -> InferenceResult<Option<skippy_runtime::DFlashProposal>> {
+        propose_dflash_with_runtime(&self.runtime, session_id, anchor, limit, cancellation)
+    }
+}
+
+struct CancelBridge {
+    flag: Arc<AtomicBool>,
+    watcher: Option<tokio::task::JoinHandle<()>>,
+}
+
+impl CancelBridge {
+    fn new(token: &skippy_inference_api::CancellationToken) -> Self {
+        let flag = Arc::new(AtomicBool::new(token.is_cancelled()));
+        let watcher = (!flag.load(Ordering::Relaxed))
+            .then(|| {
+                tokio::runtime::Handle::try_current().ok().map(|handle| {
+                    let token = token.clone();
+                    let watcher_flag = Arc::clone(&flag);
+                    handle.spawn(async move {
+                        token.cancelled().await;
+                        watcher_flag.store(true, Ordering::Release);
+                    })
+                })
+            })
+            .flatten();
+        Self { flag, watcher }
+    }
+}
+
+impl Drop for CancelBridge {
+    fn drop(&mut self) {
+        if let Some(watcher) = self.watcher.take() {
+            watcher.abort();
+        }
+    }
 }
 
 fn apply_committed_tokens(
@@ -441,6 +483,43 @@ fn apply_committed_tokens(
         .runtime_lock_acquires
         .saturating_add(execution.runtime_lock_acquires);
     Ok(())
+}
+
+fn propose_dflash_with_runtime(
+    runtime_lock: &std::sync::Mutex<crate::runtime_state::RuntimeState>,
+    session_id: &str,
+    anchor: i32,
+    limit: usize,
+    cancellation: Option<&skippy_inference_api::CancellationToken>,
+) -> InferenceResult<Option<skippy_runtime::DFlashProposal>> {
+    if cancellation.is_some_and(skippy_inference_api::CancellationToken::is_cancelled) {
+        return Err(InferenceError::cancelled("DFlash draft cancelled"));
+    }
+    let prepared = {
+        let mut runtime = crate::runtime_state::panic_recovery::lock_runtime(runtime_lock);
+        runtime
+            .prepare_dflash_propose(session_id, anchor, limit)
+            .map_err(openai_backend_error)?
+    };
+    match prepared {
+        skippy_runtime::PreparedDFlashPropose::None => Ok(None),
+        skippy_runtime::PreparedDFlashPropose::Resolved(proposal) => Ok(proposal),
+        skippy_runtime::PreparedDFlashPropose::PendingAne(job) => {
+            let cancel_bridge = cancellation.map(CancelBridge::new);
+            let executed = job.execute(cancel_bridge.as_ref().map(|bridge| bridge.flag.as_ref()));
+            drop(cancel_bridge);
+            if cancellation.is_some_and(skippy_inference_api::CancellationToken::is_cancelled) {
+                return Err(InferenceError::cancelled("DFlash draft cancelled"));
+            }
+            let mut runtime = crate::runtime_state::panic_recovery::lock_runtime(runtime_lock);
+            if cancellation.is_some_and(skippy_inference_api::CancellationToken::is_cancelled) {
+                return Err(InferenceError::cancelled("DFlash draft cancelled"));
+            }
+            runtime
+                .commit_ane_dflash_propose(session_id, &job, executed)
+                .map_err(openai_backend_error)
+        }
+    }
 }
 
 #[cfg(test)]
@@ -578,5 +657,43 @@ mod tests {
         assert_eq!(stats.first_reject_position_sum, 3);
         assert_eq!(stats.primary_verify_tokens, 18);
         assert!((stats.primary_verify_elapsed_ms - 4.0).abs() < f64::EPSILON);
+    }
+
+    #[tokio::test]
+    async fn cancel_bridge_propagates_token_cancellation_and_aborts_on_drop() {
+        let token = skippy_inference_api::CancellationToken::new();
+        let bridge = CancelBridge::new(&token);
+        assert!(!bridge.flag.load(Ordering::Acquire));
+        token.cancel();
+        tokio::task::yield_now().await;
+        assert!(bridge.flag.load(Ordering::Acquire));
+        drop(bridge);
+    }
+
+    #[test]
+    fn prepare_dflash_propose_returns_none_without_active_draft_and_rejects_missing_session() {
+        let mut runtime = crate::runtime_state::RuntimeState::new_modelless_for_test(1);
+        runtime.insert_modelless_session_without_dflash_for_test("sess-1");
+        let prepared = runtime.prepare_dflash_propose("sess-1", 42, 8).unwrap();
+        assert!(matches!(
+            prepared,
+            skippy_runtime::PreparedDFlashPropose::None
+        ));
+        assert!(runtime.prepare_dflash_propose("missing", 42, 8).is_err());
+
+        let shared = std::sync::Mutex::new(runtime);
+        assert!(
+            propose_dflash_with_runtime(&shared, "sess-1", 42, 8, None)
+                .unwrap()
+                .is_none()
+        );
+        let cancelled = skippy_inference_api::CancellationToken::new();
+        cancelled.cancel();
+        let err =
+            propose_dflash_with_runtime(&shared, "sess-1", 42, 8, Some(&cancelled)).unwrap_err();
+        assert_eq!(
+            err.kind(),
+            skippy_inference_api::InferenceErrorKind::Cancelled
+        );
     }
 }

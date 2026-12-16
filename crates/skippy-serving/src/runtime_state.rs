@@ -301,6 +301,18 @@ impl RuntimeState {
         runtime
     }
 
+    #[cfg(test)]
+    pub(crate) fn insert_modelless_session_without_dflash_for_test(&mut self, session_id: &str) {
+        self.sessions.insert(
+            session_id.to_string(),
+            RuntimeLaneSession {
+                index: self.sessions.len(),
+                session: skippy_runtime::StageSession::modelless_without_dflash_for_test(),
+                resident_prefix: None,
+            },
+        );
+    }
+
     /// A runtime with no model behind it, for tests that exercise code paths
     /// which never touch the model.
     ///

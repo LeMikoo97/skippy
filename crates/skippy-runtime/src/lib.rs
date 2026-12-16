@@ -58,6 +58,7 @@ pub use devices::{BackendDevice, BackendDeviceType, backend_devices, backend_dev
 pub use dflash::{
     DFLASH_BORROWED_TARGET_TENSOR, DFlashDraftInfo, DFlashDraftOptions, DFlashDraftStats,
     DFlashFeatureEncoding, DFlashFeatureRows, DFlashHealth, DFlashProposal, DFlashVariant,
+    ExecutedAneDFlashPropose, PreparedAneDFlashPropose, PreparedDFlashPropose,
     dflash_feature_identity, dflash_feature_layer, dflash_feature_payload_bytes,
     frame_has_dflash_features,
 };

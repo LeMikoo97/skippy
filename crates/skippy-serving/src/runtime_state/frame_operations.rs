@@ -527,16 +527,24 @@ impl RuntimeState {
         Ok(predicted)
     }
 
-    /// Drafts a DFlash block that follows `anchor`, the token this session
-    /// consumes next. `None` when the model has no DFlash draft attached.
-    pub(crate) fn dflash_propose(
+    pub(crate) fn prepare_dflash_propose(
         &mut self,
         session_id: &str,
         anchor: i32,
         max_tokens: usize,
+    ) -> Result<skippy_runtime::PreparedDFlashPropose> {
+        self.active_session(session_id)?
+            .prepare_dflash_propose(anchor, max_tokens)
+    }
+
+    pub(crate) fn commit_ane_dflash_propose(
+        &mut self,
+        session_id: &str,
+        prepared: &skippy_runtime::PreparedAneDFlashPropose,
+        executed: skippy_runtime::ExecutedAneDFlashPropose,
     ) -> Result<Option<skippy_runtime::DFlashProposal>> {
         self.active_session(session_id)?
-            .dflash_propose(anchor, max_tokens)
+            .commit_ane_dflash_propose(prepared, executed)
     }
 
     /// Whether this stage drafts DFlash blocks for a split target.

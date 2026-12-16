@@ -22,6 +22,7 @@ mod split;
 use std::ffi::CString;
 use std::path::Path;
 use std::ptr::{self, NonNull};
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::time::Instant;
 
@@ -174,7 +175,7 @@ pub(crate) struct DFlashDraft {
     layout: BlockLayout,
     batch: DraftBatch,
     #[cfg(target_os = "macos")]
-    ane: Option<AneDraft>,
+    ane: Option<Arc<Mutex<AneDraft>>>,
 }
 
 // The draft model, context, and Core ML states are only touched behind the
@@ -456,8 +457,8 @@ impl DFlashDraft {
         #[cfg(target_os = "macos")]
         if self.ane.is_some() {
             let features = self.gather_features(first_row, positions, remote)?;
-            if let Some(ane) = self.ane.as_mut() {
-                return ane.ingest(seq_id, &features, positions);
+            if let Some(ane) = self.ane.as_ref() {
+                return lock_ane(ane).ingest(seq_id, &features, positions);
             }
         }
         let layers = self.feature_layers(first_row, positions.len(), remote)?;
@@ -542,8 +543,8 @@ impl DFlashDraft {
             return Ok(());
         }
         #[cfg(target_os = "macos")]
-        if let Some(ane) = self.ane.as_mut() {
-            return ane.ingest(seq_id, features, positions);
+        if let Some(ane) = self.ane.as_ref() {
+            return lock_ane(ane).ingest(seq_id, features, positions);
         }
         let row_len = features.len() / positions.len();
         self.inject_rows(seq_id, positions, |row| {
@@ -580,8 +581,8 @@ impl DFlashDraft {
     /// Drops draft cache entries at or after `position` for one lane.
     pub(crate) fn truncate(&mut self, seq_id: i32, position: i32) {
         #[cfg(target_os = "macos")]
-        if let Some(ane) = self.ane.as_mut() {
-            ane.truncate(seq_id, position);
+        if let Some(ane) = self.ane.as_ref() {
+            lock_ane(ane).truncate(seq_id, position);
             return;
         }
         if let Some(ctx) = self.native_ctx {
@@ -593,8 +594,8 @@ impl DFlashDraft {
     /// Drops every lane's draft cache.
     fn clear_all(&mut self) {
         #[cfg(target_os = "macos")]
-        if let Some(ane) = self.ane.as_mut() {
-            ane.clear_all();
+        if let Some(ane) = self.ane.as_ref() {
+            lock_ane(ane).clear_all();
             return;
         }
         if let Some(ctx) = self.native_ctx {
@@ -605,8 +606,8 @@ impl DFlashDraft {
 
     pub(crate) fn clear(&mut self, seq_id: i32) {
         #[cfg(target_os = "macos")]
-        if let Some(ane) = self.ane.as_mut() {
-            ane.clear(seq_id);
+        if let Some(ane) = self.ane.as_ref() {
+            lock_ane(ane).clear(seq_id);
             return;
         }
         if let Some(ctx) = self.native_ctx {
@@ -629,7 +630,8 @@ impl DFlashDraft {
             return Ok(Vec::new());
         }
         #[cfg(target_os = "macos")]
-        if let Some(ane) = self.ane.as_mut() {
+        if let Some(ane) = self.ane.as_ref() {
+            let mut ane = lock_ane(ane);
             ane.truncate(seq_id, anchor_position);
             return ane.propose(seq_id, anchor_position, anchor, draft_tokens);
         }
@@ -1010,6 +1012,115 @@ pub(crate) struct DFlashSessionLink {
     /// Hold back the next decode's feature rows until the next proposal.
     defer_next_ingest: bool,
     pending: Option<PendingIngest>,
+    /// Monotonic epoch incremented on lane replacement, rewind, reset, or
+    /// context change so out-of-lock ANE proposals reject stale state commits.
+    epoch: u64,
+}
+
+/// Prepared DFlash proposal, split so ANE execution can run without holding the
+/// outer `RuntimeState` mutex.
+pub enum PreparedDFlashPropose {
+    None,
+    Resolved(Option<DFlashProposal>),
+    PendingAne(PreparedAneDFlashPropose),
+}
+
+/// Self-contained ANE DFlash proposal inputs safe to run outside `RuntimeState`.
+pub struct PreparedAneDFlashPropose {
+    #[cfg(target_os = "macos")]
+    ane: Arc<Mutex<AneDraft>>,
+    #[cfg(not(target_os = "macos"))]
+    _uninhabited: std::convert::Infallible,
+    seq_id: i32,
+    lane_generation: u64,
+    link_epoch: u64,
+    anchor_position: u64,
+    anchor: i32,
+    max_tokens: usize,
+    started: Instant,
+}
+
+/// Outcome of executing a [`PreparedAneDFlashPropose`] outside `RuntimeState`.
+pub enum ExecutedAneDFlashPropose {
+    Tokens { tokens: Vec<i32>, propose_us: u64 },
+    Stale { propose_us: u64 },
+    Cancelled,
+    Failed { error: String, propose_us: u64 },
+}
+
+impl PreparedAneDFlashPropose {
+    /// Executes the prepared ANE draft proposal without holding `RuntimeState`.
+    /// Acquires the `AneScheduler` slot before locking `AneDraft` so lane
+    /// cleanup on other threads never blocks behind scheduler queuing.
+    pub fn execute(&self, cancel: Option<&AtomicBool>) -> ExecutedAneDFlashPropose {
+        #[cfg(target_os = "macos")]
+        {
+            use std::sync::atomic::Ordering;
+
+            if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+                return ExecutedAneDFlashPropose::Cancelled;
+            }
+            let propose_started = Instant::now();
+            let (scheduler, request) = {
+                let ane = lock_ane(&self.ane);
+                (Arc::clone(ane.scheduler()), ane.ane_request())
+            };
+            let grant = match skippy_ane::dflash::schedule_ane_grant(&scheduler, request, cancel) {
+                Ok(grant) => grant,
+                Err(error) => {
+                    if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+                        return ExecutedAneDFlashPropose::Cancelled;
+                    }
+                    return ExecutedAneDFlashPropose::Failed {
+                        error: format!("{error:#}"),
+                        propose_us: elapsed_us(propose_started),
+                    };
+                }
+            };
+            if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+                drop(grant);
+                return ExecutedAneDFlashPropose::Cancelled;
+            }
+            let Ok(position) = i32::try_from(self.anchor_position) else {
+                drop(grant);
+                return ExecutedAneDFlashPropose::Failed {
+                    error: "anchor position exceeds i32".to_owned(),
+                    propose_us: elapsed_us(propose_started),
+                };
+            };
+            let mut ane = lock_ane(&self.ane);
+            match ane.propose_with_grant(
+                grant,
+                Some(self.lane_generation),
+                self.seq_id,
+                position,
+                self.anchor,
+                self.max_tokens,
+            ) {
+                Ok(Some(tokens)) => ExecutedAneDFlashPropose::Tokens {
+                    tokens,
+                    propose_us: elapsed_us(propose_started),
+                },
+                Ok(None) => ExecutedAneDFlashPropose::Stale {
+                    propose_us: elapsed_us(propose_started),
+                },
+                Err(error) => {
+                    if ane.lane_generation(self.seq_id).ok() == Some(self.lane_generation) {
+                        ane.clear(self.seq_id);
+                    }
+                    ExecutedAneDFlashPropose::Failed {
+                        error: format!("{error:#}"),
+                        propose_us: elapsed_us(propose_started),
+                    }
+                }
+            }
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = cancel;
+            match self._uninhabited {}
+        }
+    }
 }
 
 impl DFlashSessionLink {
@@ -1031,6 +1142,7 @@ impl DFlashSessionLink {
             stats: DFlashDraftStats::default(),
             defer_next_ingest: false,
             pending: None,
+            epoch: 0,
         })
     }
 
@@ -1046,6 +1158,7 @@ impl DFlashSessionLink {
             stats: DFlashDraftStats::default(),
             defer_next_ingest: false,
             pending: None,
+            epoch: 0,
         }
     }
 
@@ -1104,6 +1217,11 @@ impl DFlashSessionLink {
 /// leaving DFlash off until restart.
 fn lock_draft(draft: &Mutex<DFlashDraft>) -> MutexGuard<'_, DFlashDraft> {
     lock_recovering(draft, DFlashDraft::clear_all)
+}
+
+#[cfg(target_os = "macos")]
+fn lock_ane(ane: &Mutex<AneDraft>) -> MutexGuard<'_, AneDraft> {
+    lock_recovering(ane, AneDraft::clear_all)
 }
 
 fn lock_recovering<T>(mutex: &Mutex<T>, reset: impl FnOnce(&mut T)) -> MutexGuard<'_, T> {
@@ -1221,6 +1339,122 @@ impl StageSession {
         max_tokens: usize,
     ) -> Result<Option<DFlashProposal>> {
         self.dflash_propose_from(anchor, anchor_position, max_tokens)
+    }
+
+    /// Prepares a DFlash proposal under the session lock, returning
+    /// [`PreparedDFlashPropose::PendingAne`] when the Core ML ANE step can run
+    /// without holding `RuntimeState`.
+    pub fn prepare_dflash_propose(
+        &mut self,
+        anchor: i32,
+        max_tokens: usize,
+    ) -> Result<PreparedDFlashPropose> {
+        if self.dflash.is_none() {
+            return Ok(PreparedDFlashPropose::None);
+        }
+        let anchor_position = self.native_position()?;
+        #[cfg(target_os = "macos")]
+        {
+            let Some(link) = self.dflash.as_mut() else {
+                return Ok(PreparedDFlashPropose::None);
+            };
+            let started = Instant::now();
+            link.flush_pending();
+            if !link.context.can_propose(anchor_position) {
+                link.stats.proposals += 1;
+                return Ok(PreparedDFlashPropose::Resolved(Some(DFlashProposal {
+                    tokens: Vec::new(),
+                    proposal_compute_us: elapsed_us(started),
+                })));
+            }
+            let Some(draft_arc) = link.draft.upgrade() else {
+                return Ok(PreparedDFlashPropose::None);
+            };
+            let ane_opt = {
+                let draft = lock_draft(&draft_arc);
+                draft
+                    .ane
+                    .as_ref()
+                    .map(|ane| (Arc::clone(ane), draft.info.max_draft_tokens))
+            };
+            if let Some((ane, draft_limit)) = ane_opt {
+                let draft_tokens = max_tokens.min(draft_limit);
+                if draft_tokens == 0 {
+                    link.stats.proposals += 1;
+                    return Ok(PreparedDFlashPropose::Resolved(Some(DFlashProposal {
+                        tokens: Vec::new(),
+                        proposal_compute_us: elapsed_us(started),
+                    })));
+                }
+                let position =
+                    i32::try_from(anchor_position).context("anchor position exceeds i32")?;
+                let lane_generation = {
+                    let mut ane_guard = lock_ane(&ane);
+                    ane_guard.truncate(link.seq_id, position);
+                    ane_guard.lane_generation(link.seq_id)?
+                };
+                return Ok(PreparedDFlashPropose::PendingAne(
+                    PreparedAneDFlashPropose {
+                        ane,
+                        seq_id: link.seq_id,
+                        lane_generation,
+                        link_epoch: link.epoch,
+                        anchor_position,
+                        anchor,
+                        max_tokens: draft_tokens,
+                        started,
+                    },
+                ));
+            }
+        }
+        self.dflash_propose_from(anchor, anchor_position, max_tokens)
+            .map(PreparedDFlashPropose::Resolved)
+    }
+
+    /// Commits an out-of-lock ANE DFlash proposal only when the session's lane,
+    /// epoch, and position still match the prepared snapshot.
+    pub fn commit_ane_dflash_propose(
+        &mut self,
+        prepared: &PreparedAneDFlashPropose,
+        executed: ExecutedAneDFlashPropose,
+    ) -> Result<Option<DFlashProposal>> {
+        let current_position = self.native_position().ok();
+        let Some(link) = self.dflash.as_mut() else {
+            return Ok(None);
+        };
+        if link.seq_id != prepared.seq_id
+            || link.epoch != prepared.link_epoch
+            || current_position != Some(prepared.anchor_position)
+            || !link.context.can_propose(prepared.anchor_position)
+        {
+            return Ok(None);
+        }
+        match executed {
+            ExecutedAneDFlashPropose::Cancelled | ExecutedAneDFlashPropose::Stale { .. } => {
+                Ok(None)
+            }
+            ExecutedAneDFlashPropose::Tokens { tokens, propose_us } => {
+                link.stats.proposals += 1;
+                link.stats.propose_us = link.stats.propose_us.saturating_add(propose_us);
+                link.context.truncated(prepared.anchor_position);
+                Ok(Some(DFlashProposal {
+                    tokens,
+                    proposal_compute_us: elapsed_us(prepared.started),
+                }))
+            }
+            ExecutedAneDFlashPropose::Failed { error, propose_us } => {
+                link.stats.proposals += 1;
+                link.stats.propose_us = link.stats.propose_us.saturating_add(propose_us);
+                write_native_log_note(format!(
+                    "dflash proposal failed, draft context cleared: {error}"
+                ));
+                link.context.cleared(prepared.anchor_position);
+                Ok(Some(DFlashProposal {
+                    tokens: Vec::new(),
+                    proposal_compute_us: elapsed_us(prepared.started),
+                }))
+            }
+        }
     }
 
     fn dflash_propose_from(
@@ -1344,6 +1578,7 @@ impl StageSession {
         let Some(link) = self.dflash.as_mut() else {
             return;
         };
+        link.epoch = link.epoch.wrapping_add(1);
         link.flush_pending();
         let defer = std::mem::take(&mut link.defer_next_ingest);
         let count = u64::try_from(span_count).unwrap_or(u64::MAX);
@@ -1432,6 +1667,7 @@ impl StageSession {
         let Some(link) = self.dflash.as_mut() else {
             return;
         };
+        link.epoch = link.epoch.wrapping_add(1);
         link.pending = None;
         link.defer_next_ingest = false;
         link.with_draft(|draft, seq_id| draft.clear(seq_id));
@@ -1454,6 +1690,7 @@ impl StageSession {
         let Some(link) = self.dflash.as_mut() else {
             return;
         };
+        link.epoch = link.epoch.wrapping_add(1);
         link.flush_pending();
         match position.and_then(|position| i32::try_from(position).ok().map(|p| (position, p))) {
             Some((position, native)) => {
@@ -1482,6 +1719,7 @@ impl StageSession {
         let Some(link) = self.dflash.as_mut() else {
             return;
         };
+        link.epoch = link.epoch.wrapping_add(1);
         // The cache is cleared below; held-back rows are moot.
         link.pending = None;
         link.defer_next_ingest = false;
@@ -1513,6 +1751,7 @@ impl StageSession {
     /// Starts this session's loss counters over, for a new request.
     pub fn dflash_reset_health(&mut self) {
         if let Some(link) = self.dflash.as_mut() {
+            link.epoch = link.epoch.wrapping_add(1);
             link.context.reset_health();
             link.stats = DFlashDraftStats::default();
         }
@@ -1534,6 +1773,20 @@ impl StageSession {
             terminal_stage: true,
             batched_activation_exports: true,
             dflash: Some(DFlashSessionLink::detached(0)),
+            dflash_split: None,
+            _model_owner: None,
+        }
+    }
+
+    /// A session without native state or attached DFlash draft, for unit tests
+    /// of callers above the runtime.
+    pub fn modelless_without_dflash_for_test() -> Self {
+        Self {
+            raw: ptr::null_mut(),
+            token_count: 0,
+            terminal_stage: true,
+            batched_activation_exports: true,
+            dflash: None,
             dflash_split: None,
             _model_owner: None,
         }
@@ -1842,5 +2095,20 @@ mod tests {
             draft_batch_sizes(8, 8),
             (MAX_BLOCK_SIZE as u32, MAX_BLOCK_SIZE as u32)
         );
+    }
+
+    #[test]
+    fn link_epoch_advances_across_target_rewind_and_replace() {
+        let mut session = StageSession::detached_dflash_for_test();
+        let e0 = session.dflash.as_ref().unwrap().epoch;
+        session.dflash_after_rewind();
+        let e1 = session.dflash.as_ref().unwrap().epoch;
+        assert!(e1 > e0);
+        session.dflash_after_replace();
+        let e2 = session.dflash.as_ref().unwrap().epoch;
+        assert!(e2 > e1);
+        session.dflash_reset_health();
+        let e3 = session.dflash.as_ref().unwrap().epoch;
+        assert!(e3 > e2);
     }
 }
