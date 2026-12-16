@@ -4,7 +4,9 @@
 llama.cpp's own server, on the same machine. It is separate from
 qualification: qualification proves one commit works; this measures whether
 one commit is faster than another, so it needs every arm on one host, repeated
-rounds, and load that exercises batching.
+rounds, and load that exercises batching. See
+[`QUALIFICATION_GATES.md`](QUALIFICATION_GATES.md) for the unified correctness,
+performance, memory, and rollout gate definition.
 
 ## Running it
 

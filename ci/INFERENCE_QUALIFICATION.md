@@ -63,7 +63,9 @@ Comparisons between commits are a separate workflow with its own rules: see
 
 ## Evidence and checks
 
-Correctness, scored answer quality and serving performance are separate gates.
+Correctness, scored answer quality and serving performance are separate gates;
+[`QUALIFICATION_GATES.md`](QUALIFICATION_GATES.md) holds the unified definition
+across correctness, kernel activation, performance, and memory rollout tiers.
 Retain raw outputs and diagnostics for each. PR checks are bounded endpoint
 smoke tests and make no performance-score claim. Extended qualification
 requires a locked harness/scenario/corpus, declared context and load, consistent
