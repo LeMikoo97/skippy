@@ -11,8 +11,8 @@ use std::{
 
 use skippy_offload::{
     OffloadAssignment, OffloadCostModel, OffloadDecision, OffloadGrant, OffloadHintGuard,
-    OffloadPolicy, OffloadRequest, OffloadScheduleError, OffloadScheduler, OffloadSchedulerConfig,
-    OffloadView,
+    OffloadPolicy, OffloadPool, OffloadPoolError, OffloadRequest, OffloadScheduleError,
+    OffloadScheduler, OffloadSchedulerConfig, OffloadView,
 };
 
 pub use crate::ane_plan::{
@@ -129,6 +129,7 @@ impl From<OffloadAssignment<AppleNeuralEngine>> for AneAssignment {
 
 /// RAII lease for one active ANE dispatch slot. Dropping records observed wall
 /// time into the policy and cost model and wakes waiting callers.
+#[repr(transparent)]
 #[must_use = "dropping an AneGrant releases the ANE slot; scope ANE work with `grant.run(...)`"]
 pub struct AneGrant(OffloadGrant<AppleNeuralEngine>);
 
@@ -141,9 +142,45 @@ impl AneGrant {
         self.0.elapsed()
     }
 
+    /// Reborrows an underlying [`OffloadGrant<AppleNeuralEngine>`] as an [`AneGrant`].
+    pub fn from_offload_ref(grant: &OffloadGrant<AppleNeuralEngine>) -> &Self {
+        // SAFETY: `AneGrant` is `#[repr(transparent)]` over `OffloadGrant<AppleNeuralEngine>`,
+        // so both types share identical layout, alignment, and lifetime invariants.
+        unsafe { &*(std::ptr::from_ref(grant).cast::<Self>()) }
+    }
+
     /// Executes `f` while holding this grant, releasing the ANE slot when `f` returns or unwinds.
     pub fn run<R>(self, f: impl FnOnce(&Self) -> R) -> R {
         f(&self)
+    }
+}
+
+/// Error returned when creating or checking out from an [`AnePool`].
+pub type AnePoolError = OffloadPoolError;
+
+/// Lock-free ANE resource pool whose checkouts are bound to [`AneGrant`] moves.
+pub struct AnePool<R: Send>(OffloadPool<AppleNeuralEngine, R>);
+
+impl<R: Send> AnePool<R> {
+    /// Creates an ANE resource pool from a non-empty list of resources.
+    pub fn new(resources: Vec<R>) -> Result<Self, AnePoolError> {
+        OffloadPool::new(resources).map(Self)
+    }
+
+    /// Number of pooled ANE resource slots.
+    pub fn capacity(&self) -> usize {
+        self.0.capacity()
+    }
+
+    /// Checks out a resource without locking, runs `f` with `grant`, then
+    /// returns the resource before releasing the ANE grant.
+    pub fn run_with<T>(
+        &self,
+        grant: AneGrant,
+        f: impl FnOnce(&mut R, &AneGrant) -> T,
+    ) -> Result<T, AnePoolError> {
+        self.0
+            .run_with(grant.0, |r, g| f(r, AneGrant::from_offload_ref(g)))
     }
 }
 
@@ -979,6 +1016,33 @@ mod tests {
             7
         });
         assert_eq!(result, 7);
+        assert_eq!(scheduler.snapshot().active, 0);
+    }
+
+    #[test]
+    fn ane_pool_run_with_lends_resource_and_releases_grant() {
+        let scheduler = test_scheduler(1);
+        let pool = AnePool::new(vec![10usize]).unwrap();
+        assert_eq!(pool.capacity(), 1);
+
+        let AneAssignment::Ane(grant) = scheduler
+            .schedule_blocking(
+                AneRequest::new(AneModelKey::from_name("depth"), AneWorkload::CoreMlGraph),
+                None,
+            )
+            .unwrap()
+        else {
+            panic!("expected ANE grant");
+        };
+        let out = pool
+            .run_with(grant, |slot, g| {
+                assert_eq!(scheduler.snapshot().active, 1);
+                assert_eq!(g.shape().model, Some(AneModelKey::from_name("depth")));
+                *slot += 4;
+                *slot
+            })
+            .unwrap();
+        assert_eq!(out, 14);
         assert_eq!(scheduler.snapshot().active, 0);
     }
 }

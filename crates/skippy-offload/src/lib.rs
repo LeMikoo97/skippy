@@ -3,6 +3,7 @@
 
 pub mod device;
 pub mod plan;
+pub mod pool;
 pub mod scheduler;
 
 pub use device::{OffloadDevice, OffloadWorkload};
@@ -16,6 +17,7 @@ pub use plan::{
     PlannedDispatch, PrimaryDeviceActivity, PublishedCostTerms, ReservationSlack, SharedCostTerms,
     UpcomingDispatch, WaitingDispatch, WorkBalancedPolicy, assign_workers,
 };
+pub use pool::{OffloadPool, OffloadPoolError};
 pub use scheduler::{
     OffloadAssignment, OffloadGrant, OffloadHintGuard, OffloadRequest, OffloadScheduleError,
     OffloadScheduler, OffloadSchedulerConfig, OffloadSchedulerSnapshot,
