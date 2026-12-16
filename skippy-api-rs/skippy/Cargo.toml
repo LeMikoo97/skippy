@@ -9,7 +9,7 @@ rust-version = "1.88"
 publish = false
 
 [dependencies]
-skippy-sys = { path = "../skippy-sys", version = "0.80.0" }
+skippy-sys = { path = "../skippy-sys", version = "0.80.18" }
 thiserror = "2"
 
 [dev-dependencies]
