@@ -14,6 +14,7 @@ import traceback
 import tarfile
 import tempfile
 import time
+from contextlib import nullcontext
 from datetime import datetime, timezone
 from pathlib import Path
 from urllib.parse import quote
@@ -33,7 +34,7 @@ from lib.performance_backends import BACKENDS
 from lib.performance_load import request_rate, run_point, tokenizer
 from lib.performance_plan import (SCENARIO, arms, branch_name, comparison, formation_spec, job_spec,
                                   model_context, models, nodes, pull_request_head, pull_request_number,
-                                  request_tokens, scenario, split_pairs)
+                                  request_tokens, round_order, scenario, split_pairs)
 from lib.performance_report import against_control, markdown, rows, summarize
 from lib.performance_split import measure_split, split_peers, split_role
 from lib.process_memory import MemoryMonitor
@@ -506,8 +507,118 @@ def traced(built, help_text, args, applied, missing, trace):
             "SKIPPY_TELEMETRY_OTLP_METRICS_FILE": str(trace.parent / f"{trace.name}.metrics.jsonl")}
 
 
+COMPETING_PROCESSES = frozenset({
+    "cargo", "rustc", "clang", "clang++", "lld", "skippy", "llama-server", "llama-cli", "models_bench",
+})
+IOSURFACE_ERROR_RE = re.compile(r"IOSurfaceSharedEventAddEventListener|kIOSurface")
+
+
+def check_idle_host(*, max_load=2.0, max_proc_cpu=40.0):
+    """Fail fast if CPU load or competing build/inference workloads are active on this host."""
+    load_1m = os.getloadavg()[0]
+    if load_1m >= max_load:
+        raise RuntimeError(f"host is not idle: 1-minute load average {load_1m:.2f} >= {max_load:.2f}")
+    rows_text = capture(["ps", "-axo", "pid=,pcpu=,comm="])
+    self_pid = os.getpid()
+    for row in rows_text.splitlines():
+        parts = row.strip().split(None, 2)
+        if len(parts) != 3:
+            continue
+        pid_text, cpu_text, comm = parts
+        try:
+            pid = int(pid_text)
+            cpu = float(cpu_text)
+        except ValueError:
+            continue
+        if pid == self_pid:
+            continue
+        name = Path(comm).name.lower()
+        if name in COMPETING_PROCESSES:
+            raise RuntimeError(f"host is not idle: competing process {name} (pid={pid}, cpu={cpu:.1f}%)")
+        if cpu >= max_proc_cpu:
+            raise RuntimeError(f"host is not idle: busy process {name} (pid={pid}, cpu={cpu:.1f}%)")
+    return load_1m
+
+
+class _CorunSession:
+    """Runs a synchronized co-runner alongside one benchmark point via ready/start handshakes."""
+
+    def __init__(self, command_template, directory, label):
+        self.directory = directory
+        self.ready_file = directory / f"{label}.ready"
+        self.start_file = directory / f"{label}.start"
+        self.output_file = directory / f"{label}.json"
+        self.log_file = directory / f"{label}.log"
+        for path in (self.ready_file, self.start_file, self.output_file):
+            path.unlink(missing_ok=True)
+        substitutions = {
+            "{ready_file}": str(self.ready_file),
+            "{start_file}": str(self.start_file),
+            "{output_file}": str(self.output_file),
+        }
+        cmd, used = [], set()
+        for token in command_template:
+            replaced = token
+            for key, value in substitutions.items():
+                if key in replaced:
+                    replaced = replaced.replace(key, value)
+                    used.add(key)
+            cmd.append(replaced)
+        if "{ready_file}" not in used and "--ready-file" not in cmd:
+            cmd += ["--ready-file", str(self.ready_file)]
+        if "{start_file}" not in used and "--start-file" not in cmd:
+            cmd += ["--start-file", str(self.start_file)]
+        if "{output_file}" not in used and "--output" not in cmd:
+            cmd += ["--output", str(self.output_file)]
+        self.command = cmd
+        self.process = None
+        self._stream = None
+        self.active_across_point = None
+
+    def start_and_wait_ready(self, timeout=180):
+        self.directory.mkdir(parents=True, exist_ok=True)
+        self._stream = self.log_file.open("wb")
+        self.process = start(self.command, None, stdin=subprocess.DEVNULL,
+                             stdout=self._stream, stderr=self._stream)
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            if self.ready_file.is_file():
+                self.start_file.write_text("go\n", encoding="utf-8")
+                return
+            if self.process.poll() is not None:
+                raise RuntimeError(
+                    f"co-runner exited before signaling ready (rc={self.process.returncode}); see {self.log_file}"
+                )
+            time.sleep(0.05)
+        raise RuntimeError(f"co-runner did not signal ready within {timeout}s; see {self.log_file}")
+
+    def finish(self):
+        try:
+            if self.process is not None:
+                self.active_across_point = self.process.poll() is None
+                stop(self.process)
+        finally:
+            if self._stream is not None:
+                self._stream.close()
+                self._stream = None
+
+    def report(self, memory):
+        out = {
+            "command": self.command,
+            "log": str(self.log_file),
+            "active_across_point": self.active_across_point,
+            "returncode": self.process.returncode if self.process is not None else None,
+        }
+        if memory is not None:
+            out["memory"] = memory
+        if self.output_file.is_file():
+            out["output"] = read_json(self.output_file)
+        return out
+
+
 def measure(built, help_text, model, inputs, key, index, server, shape, output, trace=None,
-            prefixes=("MTL",), backend=None):
+            prefixes=("MTL",), backend=None, *, extra_env=None, corun_cmd=None, extra_args=None,
+            aiperf_root=None, kv_cache_root=None):
     """`index` is the round, or None for a diagnostic pass that writes `trace`."""
     coordinate = f'{inputs["repo"]}@{inputs["revision"]}'
     context = model_context(shape, server, inputs["trained_context"])
@@ -519,14 +630,23 @@ def measure(built, help_text, model, inputs, key, index, server, shape, output, 
     name = f'{key}-{pass_name}-{built["label"]}-{server["id"]}'
     kv_cache_dir = None
     if built["kind"] == "skippy":
-        kv_cache_dir = (WORK / "kv-cache" / name).resolve()
+        kv_base = WORK / "kv-cache" if kv_cache_root is None else kv_cache_root
+        kv_cache_dir = (kv_base / name).resolve()
         shutil.rmtree(kv_cache_dir, ignore_errors=True)
         kv_cache_dir.mkdir(parents=True, exist_ok=True)
     args, applied, missing = server_args(built, help_text, model, coordinate, context, server,
-                                         kv_cache_dir=kv_cache_dir)
-    overrides = None if trace is None else traced(built, help_text, args, applied, missing, trace)
+                                         kv_cache_dir=kv_cache_dir, extra_args=extra_args)
+    overrides = {}
+    if trace is not None:
+        trace.parent.mkdir(parents=True, exist_ok=True)
+        overrides.update(traced(built, help_text, args, applied, missing, trace))
     if kv_cache_dir is not None:
-        overrides = {**(overrides or {}), "SKIPPY_KV_CACHE_DISK_DIR": str(kv_cache_dir)}
+        overrides["SKIPPY_KV_CACHE_DISK_DIR"] = str(kv_cache_dir)
+    if extra_env:
+        overrides.update(extra_env)
+    overrides = overrides or None
+    output.mkdir(parents=True, exist_ok=True)
+    aiperf_base = WORK / "aiperf" if aiperf_root is None else aiperf_root
     log = output / f"{name}.log"
     samples = []
     try:
@@ -545,21 +665,39 @@ def measure(built, help_text, model, inputs, key, index, server, shape, output, 
                         offload(log, prefixes)
                         memory = memory_figures(log, prefixes)
                     warmup = point.get("warmup_requests", shape["warmup_requests"])
-                    with MemoryMonitor(getattr(process, "pid", None)) as monitor:
-                        metrics, rejected = run_point(ENDPOINT, point, coordinate, inputs["tokenizer_path"],
-                                                      warmup, WORK / "aiperf" / name / point["id"],
-                                                      may_reject=may_reject(built, server, point), server_log=log,
-                                                      rate=request_rate(point, backend), context=context)
+                    corun = (
+                        _CorunSession(corun_cmd, output / f"{name}-{point['id']}-corun", "corun")
+                        if corun_cmd else None
+                    )
+                    corun_memory = None
+                    try:
+                        if corun is not None:
+                            corun.start_and_wait_ready()
+                        with MemoryMonitor(getattr(process, "pid", None)) as monitor, \
+                                (MemoryMonitor(getattr(corun.process, "pid", None)) if corun is not None
+                                 else nullcontext()) as corun_monitor:
+                            metrics, rejected = run_point(ENDPOINT, point, coordinate, inputs["tokenizer_path"],
+                                                          warmup, aiperf_base / name / point["id"],
+                                                          may_reject=may_reject(built, server, point), server_log=log,
+                                                          rate=request_rate(point, backend), context=context)
+                        if corun_monitor is not None:
+                            corun_memory = corun_monitor.summary()
+                    finally:
+                        if corun is not None:
+                            corun.finish()
                     # A rejection is the answer of a server that is still serving; one that died is a fault.
                     if rejected is not None and process.poll() is not None:
                         raise RuntimeError("server exited while it was rejecting requests; inspect its log")
                     process_memory = monitor.summary()
                     sample_memory = {**memory, "process": process_memory} if process_memory is not None else dict(memory)
-                    samples.append({"model": key, "round": None if index is None else index + 1,
-                                    "arm": built["label"],
-                                    "server": server["id"], "point": point["id"], "applied": applied,
-                                    "unsupported": missing, "metrics": metrics, "rejected": rejected,
-                                    "memory": sample_memory})
+                    sample = {"model": key, "round": None if index is None else index + 1,
+                              "arm": built["label"],
+                              "server": server["id"], "point": point["id"], "applied": applied,
+                              "unsupported": missing, "metrics": metrics, "rejected": rejected,
+                              "memory": sample_memory}
+                    if corun is not None:
+                        sample["corun"] = corun.report(corun_memory)
+                    samples.append(sample)
             finally:
                 stop(process)
     finally:
@@ -719,6 +857,97 @@ def finish_measurement():
                 )
 
 
+def _assert_no_iosurface_errors(directory):
+    for log_path in sorted(directory.rglob("*.log")):
+        text = log_path.read_text(encoding="utf-8", errors="replace")
+        if match := IOSURFACE_ERROR_RE.search(text):
+            raise RuntimeError(f"IOSurface error ({match[0]}) found in {log_path}")
+
+
+def run_local(spec_path, output, *, skip_idle_check=False, rounds_override=None, trace_only=False):
+    """Execute an interleaved local multi-arm comparison using existing `measure` and `traced`."""
+    if os.geteuid() == 0:
+        raise ValueError("native inference must not execute as root")
+    spec = read_json(spec_path)
+    load_1m = None if skip_idle_check else check_idle_host()
+    binary = Path(spec["binary"]).resolve()
+    backend = spec.get("backend", "metal")
+    entry = BACKENDS[backend]
+    model_path = Path(spec["model"]).resolve()
+    model_key = spec.get("model_key", model_path.stem)
+    coordinate = spec.get("coordinate", f"local/{model_key}@local")
+    repo, _, revision = coordinate.partition("@")
+    inputs = {
+        "repo": repo,
+        "revision": revision or "local",
+        "trained_context": spec["trained_context"],
+        "tokenizer_path": str(Path(spec["tokenizer_path"]).resolve()),
+    }
+    head_sha = capture(["git", "rev-parse", "HEAD"]).strip()
+    built_base = {
+        "kind": "skippy",
+        "sha": head_sha,
+        "binary": str(binary),
+        "binary_sha256": digest(binary),
+    }
+    help_text = capabilities({**built_base, "label": "local"})
+    shape = {
+        "context_per_lane": spec.get("context_per_lane", 4096),
+        "warmup_requests": spec.get("warmup_requests", 2),
+        "servers": [arm["server"] for arm in spec["arms"]],
+    }
+    rounds = int(rounds_override if rounds_override is not None else spec.get("rounds", 3))
+    output.mkdir(parents=True, exist_ok=True)
+    logs_dir = output / "logs"
+    traces_dir = output / "traces"
+    aiperf_dir = output / "aiperf"
+    kv_dir = output / "kv-cache"
+    record = {
+        "schema_version": 1,
+        "harness": head_sha,
+        "started_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        "host": {"idle_load_1m": load_1m, "backend": backend, **entry["facts"]()},
+        "arms": [{**built_base, "label": arm["label"]} for arm in spec["arms"]],
+        "rounds": rounds,
+        "models": {model_key: {"repo": inputs["repo"], "revision": inputs["revision"],
+                               "trained_context": inputs["trained_context"]}},
+        "samples": [],
+        "diagnostic": {"telemetry": "debug", "samples": [], "failures": []},
+    }
+    write_json(output / RECORD, record)
+    if not trace_only:
+        for index in range(rounds):
+            for arm in round_order(spec["arms"], index):
+                arm_built = {**built_base, "label": arm["label"]}
+                samples = measure(
+                    arm_built, help_text, model_path, inputs, model_key, index, arm["server"],
+                    shape, logs_dir, prefixes=entry["device_prefixes"], backend=backend,
+                    extra_env=arm.get("extra_env"), corun_cmd=arm.get("corun_cmd"),
+                    extra_args=arm.get("extra_args"), aiperf_root=aiperf_dir, kv_cache_root=kv_dir,
+                )
+                record["samples"] += samples
+                write_json(output / RECORD, record)
+    for arm in spec.get("trace_arms") or [a for a in spec["arms"] if a.get("trace")]:
+        arm_built = {**built_base, "label": arm["label"]}
+        server = arm["server"]
+        trace_prefix = traces_dir / f'{model_key}-{arm["label"]}-{server["id"]}'
+        samples = measure(
+            arm_built, help_text, model_path, inputs, model_key, None, server, shape, logs_dir,
+            trace=trace_prefix, prefixes=entry["device_prefixes"], backend=backend,
+            extra_env=arm.get("extra_env"), corun_cmd=arm.get("corun_cmd"),
+            extra_args=arm.get("extra_args"), aiperf_root=aiperf_dir, kv_cache_root=kv_dir,
+        )
+        record["diagnostic"]["samples"] += samples
+        write_json(output / RECORD, record)
+    _assert_no_iosurface_errors(logs_dir)
+    if traces_dir.is_dir():
+        with tarfile.open(output / "traces.tar.gz", "w:gz") as archive:
+            archive.add(traces_dir, arcname="traces")
+    summary_rows = summarize(record["samples"])
+    write_json(output / "summary.json", summary_rows)
+    return record
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     actions = parser.add_subparsers(dest="action", required=True)
@@ -727,6 +956,12 @@ def main():
     actions.add_parser("cancel").add_argument("ledger", type=Path)
     actions.add_parser("toolcheck")
     actions.add_parser("build").add_argument("arm")
+    local_parser = actions.add_parser("local")
+    local_parser.add_argument("--spec", required=True, type=Path)
+    local_parser.add_argument("--output", required=True, type=Path)
+    local_parser.add_argument("--rounds", type=int, default=None)
+    local_parser.add_argument("--skip-idle-check", action="store_true")
+    local_parser.add_argument("--trace-only", action="store_true")
     step = actions.add_parser("step").add_subparsers(dest="step", required=True)
     step.add_parser("start")
     step.add_parser("model").add_argument("model")
@@ -748,6 +983,9 @@ def main():
         toolcheck()
     elif args.action == "build":
         build_arm(args.arm)
+    elif args.action == "local":
+        run_local(args.spec, args.output, skip_idle_check=args.skip_idle_check,
+                  rounds_override=args.rounds, trace_only=args.trace_only)
     elif args.step == "start":
         start_measurement()
     elif args.step == "model":

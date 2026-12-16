@@ -1719,6 +1719,79 @@ class ProcessMemoryTests(unittest.TestCase):
             {"compute_bytes": 999, "process": {"peak_rss_bytes": 250, "samples": 3}},
         ])
 
+    def test_server_args_omits_default_disabled_when_speculative_strategy_overridden(self):
+        built = {"label": "candidate", "kind": "skippy", "binary": "/bin/skippy"}
+        help_text = ("--startup-timeout-secs --bind-addr --model-id --ctx-size --n-gpu-layers "
+                     "--model-path --generation-concurrency --speculative-strategy --draft-model-path --debug")
+        server = {"id": "dflash", "lanes": 2, "pool_tokens": None,
+                  "skippy_flags": {"speculative-strategy": "dflash"},
+                  "points": [{"id": "p1", "concurrency": 2, "depth": 0,
+                              "input_tokens": 64, "output_tokens": 16, "requests": 4}]}
+        args, applied, _ = server_args(built, help_text, Path("/m.gguf"), "org/m@r1", 512, server,
+                                       extra_args=["--draft-model-path", "/d.gguf"])
+        self.assertEqual(args.count("--speculative-strategy"), 1)
+        self.assertEqual(args[args.index("--speculative-strategy") + 1], "dflash")
+        self.assertEqual(applied["speculative_strategy"], "dflash")
+        self.assertIn("--draft-model-path", args)
+
+    def test_measure_merges_extra_env_with_traced_overrides(self):
+        measure_fn = run_path(str(Path(__file__).resolve().parents[1] / "inference-performance.py"))["measure"]
+        fake_proc = Mock(pid=4321)
+        fake_proc.poll.return_value = None
+        seen_overrides = []
+
+        def fake_start(args, overrides=None, **kw):
+            seen_overrides.append(overrides)
+            return fake_proc
+
+        class NullMonitor:
+            def __init__(self, pid):
+                pass
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def summary(self):
+                return None
+
+        with TemporaryDirectory() as tmp:
+            work, out = Path(tmp) / "work", Path(tmp) / "out"
+            out.mkdir()
+            built = {"label": "ane-dflash", "kind": "skippy", "binary": "/bin/skippy"}
+            help_text = ("--startup-timeout-secs --bind-addr --model-id --ctx-size "
+                         "--n-gpu-layers --model-path --telemetry-level")
+            server = {"id": "lanes1", "lanes": 1, "pool_tokens": None, "points": [
+                {"id": "p1", "concurrency": 1, "depth": 0, "input_tokens": 64, "output_tokens": 16, "requests": 4},
+            ]}
+            shape = {"context_per_lane": 512, "warmup_requests": 0, "servers": [server]}
+            inputs = {"repo": "org/m", "revision": "r1", "trained_context": 4096, "tokenizer_path": "/t"}
+            with patch.dict(measure_fn.__globals__, WORK=work, start=fake_start, stop=lambda p: None,
+                            ready=lambda p, s: None, offload=lambda l, p: None,
+                            memory_figures=lambda l, p: {"compute_bytes": 1}, MemoryMonitor=NullMonitor,
+                            run_point=lambda *a, **kw: ({"output_tok_s": 10.0}, None)):
+                measure_fn(built, help_text, Path("/m.gguf"), inputs, "qwen", None, server, shape, out,
+                           trace=out / "traces" / "dflash",
+                           extra_env={"SKIPPY_DFLASH_ANE_MODEL": "/ane.mlmodelc"})
+        self.assertEqual(len(seen_overrides), 1)
+        self.assertIn("SKIPPY_TELEMETRY_OTLP_FILE", seen_overrides[0])
+        self.assertEqual(seen_overrides[0]["SKIPPY_DFLASH_ANE_MODEL"], "/ane.mlmodelc")
+
+    def test_idle_host_check_rejects_high_load_and_competing_processes(self):
+        ns = run_path(str(Path(__file__).resolve().parents[1] / "inference-performance.py"))
+        check_idle = ns["check_idle_host"]
+        with patch.dict(check_idle.__globals__, os=Mock(getloadavg=lambda: (3.5, 1.0, 1.0), getpid=os.getpid)):
+            with self.assertRaisesRegex(RuntimeError, "1-minute load average"):
+                check_idle()
+        fake_ps = "  99999  0.5 /usr/local/bin/cargo\n"
+        with patch.dict(check_idle.__globals__,
+                        os=Mock(getloadavg=lambda: (0.4, 0.4, 0.4), getpid=lambda: 1),
+                        capture=lambda *a, **kw: fake_ps):
+            with self.assertRaisesRegex(RuntimeError, "competing process cargo"):
+                check_idle()
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -108,7 +108,7 @@ def server_flags(built, help_text, server):
     return [(f"--{name}", value) for name, value in server["skippy_flags"].items()]
 
 
-def server_args(built, help_text, model, coordinate, context, server, *, kv_cache_dir=None):
+def server_args(built, help_text, model, coordinate, context, server, *, kv_cache_dir=None, extra_args=None):
     require_capabilities(built, help_text)
     lanes, pool = server["lanes"], server["pool_tokens"]
     if built["kind"] == "llama-server":
@@ -128,7 +128,10 @@ def server_args(built, help_text, model, coordinate, context, server, *, kv_cach
             "--n-gpu-layers", "999", "--bind-addr", f"127.0.0.1:{PORT}", "--model-path", str(model),
             "--model-id", coordinate]
     applied, missing = {"ctx_size": context}, []
-    wanted = [("--generation-concurrency", lanes), ("--speculative-strategy", "disabled")]
+    flags = server.get("skippy_flags", {})
+    wanted = [("--generation-concurrency", lanes)]
+    if "speculative-strategy" not in flags:
+        wanted.append(("--speculative-strategy", "disabled"))
     if pool is not None:
         wanted.append(("--kv-pool-tokens", pool))
     # llama.cpp's offloaded-layers line is the only GPU evidence older skippy
@@ -143,6 +146,8 @@ def server_args(built, help_text, model, coordinate, context, server, *, kv_cach
     for flag, value in server_flags(built, help_text, server):
         args += [flag, str(value)]
         applied[flag.removeprefix("--").replace("-", "_")] = value
+    if extra_args:
+        args += list(extra_args)
     if kv_cache_dir is not None and supports(help_text, "--kv-cache-disk-dir"):
         args += ["--kv-cache-disk-dir", str(kv_cache_dir)]
     return args, applied, missing
@@ -166,9 +171,12 @@ def split_server_args(built, help_text, stage_path, server, *, worker=False, kv_
     if worker:
         args.append("--worker-only")
     applied, missing = {"stage_transport": "binary", "worker_only": worker}, []
+    flags = server.get("skippy_flags", {})
     wanted = []
     if not worker:
-        wanted += [("--generation-concurrency", lanes), ("--speculative-strategy", "disabled")]
+        wanted.append(("--generation-concurrency", lanes))
+        if "speculative-strategy" not in flags:
+            wanted.append(("--speculative-strategy", "disabled"))
     if pool is not None:
         wanted.append(("--kv-pool-tokens", pool))
     wanted.append(("--debug", None))
