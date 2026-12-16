@@ -929,6 +929,10 @@ pub struct StageKvCacheConfig {
     /// What finished requests may keep resident in the KV pool for reuse.
     #[serde(default)]
     pub retention: StageKvRetention,
+    /// Capture only the tokens beyond the longest durable ancestor of a prefix
+    /// when spilling it to disk; off re-exports the whole prefix.
+    #[serde(default = "default_kv_cache_delta_capture")]
+    pub delta_capture: bool,
 }
 
 /// How many KV pool cells finished requests may keep resident, beyond what
@@ -987,6 +991,10 @@ fn default_kv_cache_shared_stride_tokens() -> u64 {
 
 fn default_kv_cache_shared_record_limit() -> u64 {
     2
+}
+
+fn default_kv_cache_delta_capture() -> bool {
+    true
 }
 
 fn default_ctx_size() -> u32 {

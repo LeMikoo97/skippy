@@ -295,6 +295,13 @@ pub const OPTIONS: &[OptionSpec] = &[
         "How a prompt's uncached suffix is prefilled: cooperative or serialized",
     ),
     option(
+        "prefix-cache-delta-capture",
+        "cache",
+        "kv_cache.delta_capture",
+        Kind::Bool,
+        "Capture only the tokens beyond the longest durable ancestor of a prefix; off re-exports the whole prefix",
+    ),
+    option(
         "continuous-batching",
         "scheduling",
         "tuning.continuous_batching",

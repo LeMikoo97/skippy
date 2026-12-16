@@ -61,6 +61,7 @@ impl FamilyPolicy {
             shared_prefix_stride_tokens: 128,
             shared_prefix_record_limit: derive_shared_prefix_record_limit(bounded_entries),
             prefill_admission: Default::default(),
+            delta_capture: true,
             retention: Default::default(),
         })
     }

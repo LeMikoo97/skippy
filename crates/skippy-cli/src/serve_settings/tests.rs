@@ -857,6 +857,35 @@ fn invalid_controls_fail_before_loading_models() {
 }
 
 #[test]
+fn prefix_cache_delta_capture_defaults_on_and_can_be_disabled() {
+    let stage: StageConfig = serde_json::from_value(skippy_config::example_config()).unwrap();
+    assert!(
+        stage
+            .kv_cache
+            .as_ref()
+            .is_none_or(|cache| cache.delta_capture),
+        "delta capture is on by default"
+    );
+    let Command::Serve(args) = parse_test(&[
+        "skippy",
+        "serve",
+        "--model",
+        "missing.gguf",
+        "--prefix-cache",
+        "on",
+        "--prefix-cache-delta-capture=false",
+    ])
+    .unwrap()
+    .command
+    else {
+        panic!()
+    };
+    let mut stage: StageConfig = serde_json::from_value(skippy_config::example_config()).unwrap();
+    args.public.settings.apply_stage(&mut stage).unwrap();
+    assert!(!stage.kv_cache.as_ref().unwrap().delta_capture);
+}
+
+#[test]
 fn checkpoint_ram_budget_does_not_require_disk() {
     let Command::Serve(args) = parse_test(&[
         "skippy",
