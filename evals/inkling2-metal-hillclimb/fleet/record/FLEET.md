@@ -3023,6 +3023,14 @@ A cosmetic defect, recorded and not repaired: the reader's STATE line carries th
 
 **Status at the 23:30Z pass.** The job left the queue at 23:22:50Z and is RUNNING on the M6 a (macmini-gq7vhw); status only while it runs - no second round is built for that device. The id list recovery-src/job-ids-from-page.json holds 107 ids; ledger line 333 is the SUBMITTED line.
 
+#### Heartbeat succession: fleet-watch-69 `a8476bed` replaces fleet-watch-68 `a4666906` at its run 6 (early; the limit is run 8) (written 2026-12-15T23:50:03Z)
+
+**What was done at the 23:45Z pass of fleet-watch-68 (run 6 of 14, its last).** The successor prompt recovery-src/heartbeat-fleet-watch-69-prompt.txt was built at 23:36:30Z by recovery-src/build-hb69.py from the fleet-watch-68 prompt by three asserted replacements (the name in the head; round 45 as SUBMITTED ONCE and IN FLIGHT or CLOSED as the state file says; the successor names fleet-watch-69 and fleet-watch-70): 13649 characters plus one newline, within the 13654 limit, mode 600, sha256 60a5d054aab35f12c09bb4eb11ad1b690161397609500fcdf1592e07759245ac. The driver recovery-src/hb69-create.sh (written fresh from the 68 driver, bash -n clean) created fleet-watch-69 ONCE at 2026-12-15T23:46:22Z through the paseo CLI (cron */15 UTC, maxRuns 14, expires 2026-12-16T05:46:22Z, nextRunAt 2026-12-16T00:00:00Z, target agent 7e5e6443-9613-475f-9c82-2a5b40706a9f), verified it with tools/verify_hb.py against the prompt file (the stored prompt equals the file except its trailing newline; VERIFIED 23:46:23Z) with the predecessor check given explicitly (--predecessor-min-runs 6: the succession ran EARLY, the predecessor fleet-watch-68 at its run 6), wrote ledger line 335 (HEARTBEAT_CREATED) and deleted fleet-watch-68 a4666906 ONCE VERIFIED at 2026-12-15T23:46:23Z (tools/hb_delete.py: reply deleted, the schedule file confirmed gone; 6 of its 14 runs used, 0 failed fires; the record recovery-src/hb68-deleted.json and the schedule copy recovery-src/hb68-schedule-copy.json). The outputs are kept mode 600: recovery-src/hb69-create.json, hb69-create.out, hb69-verify.txt, hb69-verified.json.
+
+**Why early.** Round 45 (M6B-NS c13) is in flight (job_0badb8hk5mq02cv, running on an M6 node since 23:22:50Z; expected to end near 00:45Z Dec 16, INFERRED), so the passes until then are status-only; running the succession at a quiet pass leaves margin before the limit (run 8 of fleet-watch-69 = the 01:45Z Dec 16 fire, for its own successor). The state file was written after the deletion (23:49:37Z) and says so.
+
+**The climb is unchanged.** Round 45's close-out follows the registered order when its job ends; the state file is authoritative.
+
 ---
 
 # Part A: recovered text (the gbrain mirror page, fetched 2026-12-10T03:16Z)
