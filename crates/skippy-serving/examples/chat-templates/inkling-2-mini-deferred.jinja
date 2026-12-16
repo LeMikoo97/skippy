@@ -21,13 +21,16 @@
     {{- "<|end_message|>" -}}
 {%- endmacro -%}
 
-{%- set deferred_names = deferred_tool_names if deferred_tool_names is defined and deferred_tool_names is not none else [] -%}
 {%- set discoveries = deferred_tools_by_call_id if deferred_tools_by_call_id is defined and deferred_tools_by_call_id is not none else {} -%}
-{%- set bound_names = namespace(names=[]) -%}
+{#- Each bound definition is filed under its name once, so a discovery looks its definitions up instead of scanning for them. -#}
+{%- set bound_pairs = namespace(pairs=[]) -%}
 {%- for id in discoveries -%}
-    {%- set bound_names.names = bound_names.names + discoveries[id] -%}
+    {%- for name in discoveries[id] -%}
+        {%- set _ = bound_pairs.pairs.append([name, []]) -%}
+    {%- endfor -%}
 {%- endfor -%}
-{%- set declarations = namespace(standing=[], deferred=[]) -%}
+{%- set bound = dict(bound_pairs.pairs) -%}
+{%- set standing = namespace(specs=[]) -%}
 {%- if tools -%}
     {%- for tool in tools -%}
         {%- set fn = tool.function if tool.function is defined else tool -%}
@@ -37,16 +40,16 @@
             "parameters": (fn.parameters if fn.parameters is defined and fn.parameters else {}),
             "type": (tool.type if tool.type is defined and tool.type else "function"),
         } -%}
-        {%- if spec.name in deferred_names and spec.name in bound_names.names -%}
-            {%- set declarations.deferred = declarations.deferred + [spec] -%}
+        {%- if spec.name in bound -%}
+            {%- set _ = bound[spec.name].append(spec) -%}
         {%- else -%}
-            {%- set declarations.standing = declarations.standing + [spec] -%}
+            {%- set _ = standing.specs.append(spec) -%}
         {%- endif -%}
     {%- endfor -%}
 {%- endif -%}
-{%- if declarations.standing -%}
+{%- if standing.specs -%}
     {{- "<|message_system|>tool_declare<|content_xml|>" -}}
-    {{- declarations.standing | tojson(sort_keys=true, separators=(",", ":")) -}}
+    {{- standing.specs | tojson(sort_keys=true, separators=(",", ":")) -}}
     {{- "<|end_message|>" -}}
 {%- endif -%}
 
@@ -144,13 +147,10 @@
         {{- rendered -}}
     {%- endif -%}
     {%- if message.role == "tool" and message.tool_call_id is defined and message.tool_call_id in discoveries -%}
-        {%- set names = discoveries[message.tool_call_id] -%}
         {%- set loaded = namespace(specs=[]) -%}
-        {%- for name in names -%}
-            {%- for spec in declarations.deferred -%}
-                {%- if spec.name == name -%}
-                    {%- set loaded.specs = loaded.specs + [spec] -%}
-                {%- endif -%}
+        {%- for name in discoveries[message.tool_call_id] -%}
+            {%- for spec in bound[name] -%}
+                {%- set _ = loaded.specs.append(spec) -%}
             {%- endfor -%}
         {%- endfor -%}
         {%- if loaded.specs -%}
