@@ -53,6 +53,7 @@ use crate::kv_integration::ExactStateKvExport;
 // capture accounting through the real channel/command types.
 #[cfg(test)]
 pub(crate) use exact_state_recording::CaptureTaskOutstandingGuard;
+pub(in crate::frontend) use exact_state_recording::ExactStateCheckpoint;
 
 mod cache_prefill;
 #[cfg(test)]

@@ -933,6 +933,33 @@ pub struct StageKvCacheConfig {
     /// when spilling it to disk; off re-exports the whole prefix.
     #[serde(default = "default_kv_cache_delta_capture")]
     pub delta_capture: bool,
+    /// When finished prefixes are offered to the disk tier.
+    #[serde(default = "default_kv_cache_turn_persistence")]
+    pub turn_persistence: StageKvTurnPersistence,
+    /// Shortest post-turn prefix, in tokens, that a turn-end capture may
+    /// take; None uses `min_tokens`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn_persist_min_tokens: Option<NonZeroU64>,
+    /// Largest post-turn prefix, in estimated capture bytes, that a turn-end
+    /// capture may take; larger prefixes are left to the idle capture. None
+    /// uses 1 GiB.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn_persist_budget_bytes: Option<NonZeroU64>,
+}
+
+/// When finished requests may have their resident prefix captured into the
+/// disk tier. Restore from the disk tier works the same under every variant.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum StageKvTurnPersistence {
+    /// Capture only while the runtime is idle, between requests.
+    #[default]
+    Idle,
+    /// Also capture a finished turn at once, ahead of any idle capture, so
+    /// the next turn of the same conversation can restore from disk.
+    TurnEnd,
+    /// Never capture a resident prefix.
+    Off,
 }
 
 /// How many KV pool cells finished requests may keep resident, beyond what
@@ -995,6 +1022,10 @@ fn default_kv_cache_shared_record_limit() -> u64 {
 
 fn default_kv_cache_delta_capture() -> bool {
     true
+}
+
+fn default_kv_cache_turn_persistence() -> StageKvTurnPersistence {
+    StageKvTurnPersistence::Idle
 }
 
 fn default_ctx_size() -> u32 {

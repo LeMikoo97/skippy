@@ -19,7 +19,7 @@ use super::{
     EXACT_STATE_RECORD_CAPACITY, EXACT_STATE_RECORD_QUEUE_BYTES, ExactStateAdmissionBudget,
     ExactStateByteLimits, KvLifecycleEvent, KvLifecycleObserver, KvStageIntegration,
     PendingExactStateRecord, RadixExactEntry, ResidentSequencePool, StageKvMode,
-    StagePrefixCachePayload, output_tokens::OutputTokenCache,
+    StagePrefixCachePayload, TurnPersistLimits, output_tokens::OutputTokenCache,
 };
 
 use super::cache_payload::{durable_cache_payload, effective_cache_payload};
@@ -367,6 +367,8 @@ impl KvStageIntegration {
             shared_checkpoint_align: shared_checkpoint_align(config),
             prefill_admission,
             delta_capture: cache_config.delta_capture,
+            turn_persistence: cache_config.turn_persistence,
+            turn_persist_limits: TurnPersistLimits::resolve(&cache_config),
             inflight_records,
             resident_config,
             retention: cache_config.retention,
@@ -956,6 +958,9 @@ pub(super) fn effective_cache_config(config: &StageConfig) -> Option<StageKvCach
         shared_prefix_record_limit,
         prefill_admission: Default::default(),
         delta_capture: true,
+        turn_persistence: skippy_protocol::StageKvTurnPersistence::Idle,
+        turn_persist_min_tokens: None,
+        turn_persist_budget_bytes: None,
         retention: Default::default(),
     })
 }
@@ -981,6 +986,7 @@ mod tests {
     mod durable_spill;
     mod exact_state_retention;
     mod runtime_admission;
+    mod turn_persistence;
 
     fn limits(soft_bytes: u64, hard_bytes: u64) -> ExactStateByteLimits {
         ExactStateByteLimits {
@@ -1637,6 +1643,9 @@ mod tests {
             shared_prefix_record_limit: 1,
             prefill_admission: Default::default(),
             delta_capture: true,
+            turn_persistence: skippy_protocol::StageKvTurnPersistence::Idle,
+            turn_persist_min_tokens: None,
+            turn_persist_budget_bytes: None,
             retention: Default::default(),
         });
         config
@@ -1676,6 +1685,9 @@ mod reserved_admission_harness {
                 shared_prefix_record_limit: 0,
                 prefill_admission: Default::default(),
                 delta_capture: true,
+                turn_persistence: skippy_protocol::StageKvTurnPersistence::Idle,
+                turn_persist_min_tokens: None,
+                turn_persist_budget_bytes: None,
                 retention: Default::default(),
             }),
             ..StageConfig::default()

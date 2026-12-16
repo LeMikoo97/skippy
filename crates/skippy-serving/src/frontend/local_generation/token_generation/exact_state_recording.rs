@@ -25,6 +25,18 @@ impl Drop for CaptureTaskOutstandingGuard {
     }
 }
 
+/// How one checkpoint at a known token boundary is recorded: the decision
+/// that asked for it, whether it writes through to the disk tier, when its
+/// KV rows are copied, and whether it is the last state of a finished turn,
+/// whose resident prefix may then be captured at once.
+#[derive(Clone, Copy)]
+pub(in crate::frontend) struct ExactStateCheckpoint {
+    pub(in crate::frontend) decision_prefix: &'static str,
+    pub(in crate::frontend) write_through_l3: bool,
+    pub(in crate::frontend) kv_export: ExactStateKvExport,
+    pub(in crate::frontend) turn_end: bool,
+}
+
 impl StageOpenAiBackend {
     pub(super) fn record_post_decode_exact_state(
         &self,
@@ -54,13 +66,21 @@ impl StageOpenAiBackend {
                 .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
         }
         let write_through_l3 = kv.full_exact_state_writes_through_l3(checkpoint_tokens.len());
+        // The first-token checkpoint names the prompt boundary. Only a later
+        // one, taken once the response is complete, ends a turn; the two
+        // callers that reach it are on paths that return before the other
+        // runs, so a request ends at most one turn.
+        let turn_end = state.generated_token_ids.len() > 1;
         let scheduled = self.enqueue_exact_state_record_at_tokens(
             session_id,
             request.ids,
             checkpoint_tokens,
-            "post_decode_checkpoint",
-            write_through_l3,
-            ExactStateKvExport::Now,
+            ExactStateCheckpoint {
+                decision_prefix: "post_decode_checkpoint",
+                write_through_l3,
+                kv_export: ExactStateKvExport::Now,
+                turn_end,
+            },
         );
         #[cfg(test)]
         if !scheduled {
@@ -75,20 +95,17 @@ impl StageOpenAiBackend {
         session_id: &str,
         ids: &InferenceGenerationIds,
         checkpoint_tokens: Vec<i32>,
-        decision_prefix: &'static str,
-        write_through_l3: bool,
-        kv_export: ExactStateKvExport,
+        checkpoint: ExactStateCheckpoint,
     ) -> bool {
         let checkpoint_token_count = checkpoint_tokens.len() as u64;
-        let record = self.exact_state_record_operation(
-            session_id,
+        let record =
+            self.exact_state_record_operation(session_id, ids, checkpoint_tokens, checkpoint);
+        self.enqueue_exact_state_operation(
             ids,
-            checkpoint_tokens,
-            decision_prefix,
-            write_through_l3,
-            kv_export,
-        );
-        self.enqueue_exact_state_operation(ids, decision_prefix, checkpoint_token_count, record)
+            checkpoint.decision_prefix,
+            checkpoint_token_count,
+            record,
+        )
     }
 
     /// The runtime work that records a recurrent state at `checkpoint_tokens`,
@@ -98,10 +115,14 @@ impl StageOpenAiBackend {
         session_id: &str,
         ids: &InferenceGenerationIds,
         checkpoint_tokens: Vec<i32>,
-        decision_prefix: &'static str,
-        write_through_l3: bool,
-        kv_export: ExactStateKvExport,
+        checkpoint: ExactStateCheckpoint,
     ) -> impl FnOnce(&mut RuntimeState) + Send + 'static {
+        let ExactStateCheckpoint {
+            decision_prefix,
+            write_through_l3,
+            kv_export,
+            turn_end,
+        } = checkpoint;
         let scheduler_backend = self.clone();
         let scheduler_session_id = session_id.to_string();
         let scheduler_ids = ids.clone();
@@ -131,9 +152,12 @@ impl StageOpenAiBackend {
                 &scheduler_session_id,
                 &scheduler_ids,
                 &checkpoint_tokens,
-                decision_prefix,
-                write_through_l3,
-                kv_export,
+                ExactStateCheckpoint {
+                    decision_prefix,
+                    write_through_l3,
+                    kv_export,
+                    turn_end,
+                },
             );
         }
     }
@@ -183,17 +207,25 @@ impl StageOpenAiBackend {
     /// The caller must hold the runtime lock. This check is intentionally
     /// canonical-position based: token text or a caller-supplied count cannot
     /// authorize exporting a state at a different native position.
-    #[allow(clippy::too_many_arguments)]
+    ///
+    /// `checkpoint.turn_end` says the state is the last one of a finished
+    /// turn. Under `turn_persistence = "turn-end"` the resident prefix it
+    /// leaves is then offered for capture at once; the idle offer below keeps
+    /// its turn only when that did not happen.
     pub(in crate::frontend) fn record_exact_state_at_tokens(
         &self,
         runtime: &mut RuntimeState,
         session_id: &str,
         ids: &InferenceGenerationIds,
         checkpoint_tokens: &[i32],
-        decision_prefix: &str,
-        write_through_l3: bool,
-        kv_export: ExactStateKvExport,
+        checkpoint: ExactStateCheckpoint,
     ) -> bool {
+        let ExactStateCheckpoint {
+            decision_prefix,
+            write_through_l3,
+            kv_export,
+            turn_end,
+        } = checkpoint;
         let Some(kv) = self.kv.as_ref() else {
             return false;
         };
@@ -285,13 +317,13 @@ impl StageOpenAiBackend {
             );
             #[cfg(test)]
             {
-                if recorded && decision_prefix == "post_decode_checkpoint" {
+                if recorded.is_some() && decision_prefix == "post_decode_checkpoint" {
                     super::capture_trace::POST_DECODE_RECORDED
                         .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
                 }
                 super::capture_trace::log_capture_decision(
                     decision_prefix,
-                    if recorded {
+                    if recorded.is_some() {
                         "native_prefix_recorded"
                     } else {
                         "native_prefix_skipped"
@@ -301,13 +333,19 @@ impl StageOpenAiBackend {
                     Some(&identity.namespace),
                 );
             }
-            if recorded && write_through_l3 && kv.l3.is_some() {
-                // A shared grid boundary is also a fallback. It can be
-                // offered before this request's exact chat prompt arrives.
-                let preferred = decision_prefix == "chat_prefix_checkpoint";
-                kv.offer_prefix_capture(runtime, session_id, identity, preferred);
+            if let Some(record) = &recorded
+                && kv.l3.is_some()
+            {
+                let turn_end_offered =
+                    turn_end && kv.offer_turn_end_capture(runtime, session_id, &identity, record);
+                if write_through_l3 && !turn_end_offered {
+                    // A shared grid boundary is also a fallback. It can be
+                    // offered before this request's exact chat prompt arrives.
+                    let preferred = decision_prefix == "chat_prefix_checkpoint";
+                    kv.offer_prefix_capture(runtime, session_id, identity, preferred);
+                }
             }
-            return recorded;
+            return recorded.is_some();
         }
         #[cfg(test)]
         let decision_namespace = identity.namespace.clone();
@@ -451,7 +489,7 @@ impl StageOpenAiBackend {
         }
     }
 
-    /// Keep a resident checkpoint and report whether it was kept, and why not.
+    /// Keep a resident checkpoint and return it, or say why none was kept.
     fn record_resident_checkpoint(
         &self,
         runtime: &mut RuntimeState,
@@ -460,10 +498,8 @@ impl StageOpenAiBackend {
         identity: &PrefillKvIdentity,
         checkpoint_tokens: &[i32],
         decision_prefix: &str,
-    ) -> bool {
-        let Some(kv) = self.kv.as_ref() else {
-            return false;
-        };
+    ) -> Option<ResidentPrefixRecord> {
+        let kv = self.kv.as_ref()?;
         let outcome =
             kv.record_resident_prefix_outcome(runtime, session_id, identity, checkpoint_tokens);
         let mut attrs = self.openai_attrs(ids);
@@ -498,7 +534,10 @@ impl StageOpenAiBackend {
         );
         self.telemetry
             .emit("stage.openai_kv_record_decision", attrs);
-        matches!(outcome, Ok(ResidentRecordOutcome::Recorded(_)))
+        match outcome {
+            Ok(ResidentRecordOutcome::Recorded(record)) => Some(record),
+            _ => None,
+        }
     }
 }
 

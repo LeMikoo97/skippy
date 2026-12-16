@@ -29,7 +29,8 @@ pub use config::{
     HostExpertPolicy, LoadMode, PeerConfig, PrefillChunk, PrefillPrompts, PrefillWait,
     SampleThreads, SplitMode, StageActivationCodec, StageActivationCodecPolicy, StageConfig,
     StageDevice, StageIdentity, StageKvCacheCodec, StageKvCacheConfig, StageKvCacheMode,
-    StageKvRetention, StagePrefillAdmission, StageTopology, StageTopologyEntry, WaitSessions,
+    StageKvRetention, StageKvTurnPersistence, StagePrefillAdmission, StageTopology,
+    StageTopologyEntry, WaitSessions,
 };
 pub use messages::{
     AckMessage, DecodeTokenMessage, ErrorMessage, FinalPrefillChunkMessage, MessageBase,

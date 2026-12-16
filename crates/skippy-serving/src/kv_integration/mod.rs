@@ -17,7 +17,7 @@ use skippy_cache::{
     SparseCheckpointPolicy, UnifiedRadixCache,
 };
 use skippy_metrics::attr as attr_key;
-use skippy_protocol::StageKvRetention;
+use skippy_protocol::{StageKvRetention, StageKvTurnPersistence};
 use skippy_runtime::{ActivationFrame, MemoryCacheCapabilities, ModelStateKind, RuntimeKvPageDesc};
 
 use crate::kv_proto::{
@@ -48,8 +48,9 @@ mod resident_prefill_tests;
 mod tier_metrics;
 use record_worker::ExactStateRecordWorker;
 mod resident_prefix;
+mod turn_persistence;
 
-pub use lifecycle::{KvLifecycleEvent, KvLifecycleObserver};
+pub use lifecycle::{KvLifecycleEvent, KvLifecycleObserver, TurnPersistSkipReason};
 pub use records::{
     AttachedPage, ExactStateRecord, ExactStateRestore, ExactStateRetentionPriority,
     LookupBatchOutcome, PrefillKvIdentity, RecordPageOutcome, ResidentActivationRecord,
@@ -57,6 +58,7 @@ pub use records::{
     ResidentPrefixRestore, ResidentRecordOutcome, ResidentRecordSkip,
 };
 pub use resident_prefix::{ResidentCapacityDecision, ResidentPrefixEviction};
+pub(crate) use turn_persistence::TurnPersistLimits;
 
 /// Return a bounded, stable telemetry class without exporting error text.
 ///
@@ -191,6 +193,10 @@ pub struct KvStageIntegration {
     /// Capture only the tokens beyond the longest durable ancestor of a
     /// prefix; off re-exports the whole prefix.
     pub(crate) delta_capture: bool,
+    /// When the prefix of a finished turn is captured into the disk tier.
+    pub(crate) turn_persistence: StageKvTurnPersistence,
+    /// The size limits a turn-end capture must fit.
+    pub(crate) turn_persist_limits: TurnPersistLimits,
     pub(crate) inflight_records: Arc<Mutex<BTreeSet<String>>>,
     pub(crate) resident_config: ResidentCacheConfig,
     /// What finished requests may keep resident beyond the active sessions.

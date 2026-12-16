@@ -29,6 +29,9 @@ fn fixture(root: &Path) -> (KvStageIntegration, PrefillKvIdentity) {
             shared_prefix_record_limit: 0,
             prefill_admission: Default::default(),
             delta_capture: true,
+            turn_persistence: skippy_protocol::StageKvTurnPersistence::Idle,
+            turn_persist_min_tokens: None,
+            turn_persist_budget_bytes: None,
             retention: Default::default(),
         }),
         ..StageConfig::default()

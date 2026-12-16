@@ -997,6 +997,9 @@ fn saturated_command_queue_defers_decode_headroom_eviction_to_first_decode_on_ti
             codec: skippy_protocol::StageKvCacheCodec::Native,
             prefill_admission: Default::default(),
             delta_capture: true,
+            turn_persistence: skippy_protocol::StageKvTurnPersistence::Idle,
+            turn_persist_min_tokens: None,
+            turn_persist_budget_bytes: None,
             retention: Default::default(),
         }),
         ..StageConfig::default()

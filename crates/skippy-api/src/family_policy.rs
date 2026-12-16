@@ -1,6 +1,6 @@
 use std::path::Path;
 
-use skippy_protocol::{StageConfig, StageKvCacheConfig, StageKvCacheMode};
+use skippy_protocol::{StageConfig, StageKvCacheConfig, StageKvCacheMode, StageKvTurnPersistence};
 
 use skippy_model_artifact::gguf::{GgufCompactMeta, scan_gguf_compact_meta};
 
@@ -63,6 +63,9 @@ impl FamilyPolicy {
             prefill_admission: Default::default(),
             delta_capture: true,
             retention: Default::default(),
+            turn_persistence: StageKvTurnPersistence::Idle,
+            turn_persist_min_tokens: None,
+            turn_persist_budget_bytes: None,
         })
     }
 }

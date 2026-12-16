@@ -61,6 +61,41 @@ pub enum KvLifecycleEvent {
     /// releasable candidate. `admission_deficit_tokens` is the exact
     /// existing shortfall the capacity planner already computes.
     CapacityApproachingLimit { admission_deficit_tokens: u64 },
+    /// The prefix of a finished turn was offered for capture at once, ahead
+    /// of the idle capture, under `turn_persistence = "turn-end"`.
+    /// `token_count` is the prefix length; `bytes` is the whole-prefix size
+    /// estimate the budget was compared against, not the delta a chained
+    /// record writes.
+    TurnPersistOffered { token_count: u64, bytes: u64 },
+    /// The prefix of a finished turn was left to the idle capture, or to
+    /// no capture, for `reason`.
+    TurnPersistSkipped { reason: TurnPersistSkipReason },
+}
+
+/// Why the prefix of a finished turn was not offered for capture at once.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TurnPersistSkipReason {
+    /// Turn-end persistence is not enabled.
+    Disabled,
+    /// The disk tier already holds every token of the prefix.
+    AlreadyDurable,
+    /// The prefix is shorter than the turn-end minimum.
+    BelowMinTokens,
+    /// The estimated capture exceeds the turn-end byte budget.
+    OverBudget,
+}
+
+impl TurnPersistSkipReason {
+    /// The name telemetry and logs use for this reason.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Disabled => "disabled",
+            Self::AlreadyDurable => "already_durable",
+            Self::BelowMinTokens => "below_min_tokens",
+            Self::OverBudget => "over_budget",
+        }
+    }
 }
 
 /// Optional sink for [`KvLifecycleEvent`]s. `try_observe` never returns an

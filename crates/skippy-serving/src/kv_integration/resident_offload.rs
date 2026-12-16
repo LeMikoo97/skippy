@@ -110,6 +110,10 @@ impl KvStageIntegration {
         runtime.drop_resident_prefix_sequence(session, victim.value.seq_id)
     }
 
+    /// Queue a capture of `identity` for the scheduler to run between work
+    /// turns, or at once when `preferred`. Every offer site passes through
+    /// here, so `turn_persistence = "off"` is one check: no prefix is ever
+    /// captured, while restore from the disk tier is unchanged.
     pub(crate) fn offer_prefix_capture(
         self: &Arc<Self>,
         runtime: &mut RuntimeState,
@@ -117,6 +121,9 @@ impl KvStageIntegration {
         identity: PrefillKvIdentity,
         preferred: bool,
     ) {
+        if self.turn_persistence == StageKvTurnPersistence::Off {
+            return;
+        }
         let cache = Arc::downgrade(self);
         let mut capture = None;
         runtime.offer_prefix_capture(session_id, preferred, move |runtime, session| {
@@ -198,6 +205,9 @@ mod tests {
                 shared_prefix_record_limit: 2,
                 prefill_admission: Default::default(),
                 delta_capture: true,
+                turn_persistence: skippy_protocol::StageKvTurnPersistence::Idle,
+                turn_persist_min_tokens: None,
+                turn_persist_budget_bytes: None,
                 retention: Default::default(),
             }),
             ..StageConfig::default()
