@@ -61,15 +61,22 @@ is `skippy-ane-convert`; it accepts `--draft`, `--target`, `--out`,
 conversion without a child process:
 
 ```rust,no_run
-use skippy_ane::dflash::conversion::{ConversionOptions, convert};
+use skippy_ane::{
+    DFlashHeadMode, WeightQuant,
+    dflash::conversion::{ConversionOptions, convert},
+};
 
 let options = ConversionOptions {
     draft: "draft.gguf".into(),
     target: "target.gguf".into(),
-    out: "draft.mlpackage".into(),
-    embeddings_out: "embeddings.f16".into(),
+    out: "draft.mlmodelc".into(),
+    embeddings_out: None,
     context: 512,
     rows: 7,
+    extra_propose_rows: vec![16],
+    head_mode: DFlashHeadMode::BodyOnly,
+    body_quant: WeightQuant::Int8PerChannel,
+    keep_package: false,
 };
 convert(&options)?;
 # Ok::<(), anyhow::Error>(())

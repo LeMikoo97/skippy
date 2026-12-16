@@ -7,34 +7,45 @@ use super::normalization::rms;
 use super::weights::Weights;
 use crate::dflash::profile::{DFlashProfile, DecoderContract, HiddenActivation};
 use crate::mil_common::{
-    BlobF16Ref, BlobQ8Ref, RopeShape, conv1x1 as conv, feature, heads, merge_multifunction_specs,
-    rope, write_state_and_read_back,
+    BlobF16Ref, BlobWeightRef, RopeShape, conv1x1 as conv, feature, heads,
+    merge_multifunction_specs, rope, write_state_and_read_back,
 };
+use crate::{DFlashHeadMode, WeightQuant};
 
 /// Proven M4 Max throughput sweet spot for context-only `ingest_N` sweeps
 /// (`2.78 ms` p50, `11.1 ms` / 256 prompt tokens).
 pub(super) const DEFAULT_INGEST_ROWS: usize = 64;
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct ProposeBucketSpec {
+    pub(super) function_name: String,
+    pub(super) rows: usize,
+}
+
 struct SharedIngestLayerWeights {
-    k: BlobQ8Ref,
-    v: BlobQ8Ref,
+    k: BlobWeightRef,
+    v: BlobWeightRef,
     attn_norm: BlobF16Ref,
     k_norm: BlobF16Ref,
 }
 
 struct SharedIngestWeights {
-    fc: BlobQ8Ref,
+    fc: BlobWeightRef,
     enc_norm: BlobF16Ref,
     aux_norm: Option<BlobF16Ref>,
     layers: Vec<SharedIngestLayerWeights>,
 }
 
 impl SharedIngestWeights {
-    fn write(weights: &mut Weights<'_>, profile: &DFlashProfile) -> Result<Self> {
+    fn write(
+        weights: &mut Weights<'_>,
+        profile: &DFlashProfile,
+        body_quant: crate::WeightQuant,
+    ) -> Result<Self> {
         let width = profile.width;
         let head_width = profile.head_width as i64;
         let feature_width = profile.feature_width().expect("validated profile width");
-        let fc = weights.write_draft_matrix("fc.weight", width, feature_width)?;
+        let fc = weights.write_draft_matrix("fc.weight", width, feature_width, body_quant)?;
         let enc_norm = weights.write_draft_vector(
             "enc.output_norm.weight",
             width,
@@ -58,11 +69,13 @@ impl SharedIngestWeights {
                     &format!("{prefix}attn_k.weight"),
                     kv_width,
                     width,
+                    body_quant,
                 )?,
                 v: weights.write_draft_matrix(
                     &format!("{prefix}attn_v.weight"),
                     kv_width,
                     width,
+                    body_quant,
                 )?,
                 attn_norm: weights.write_draft_vector(
                     &format!("{prefix}attn_norm.weight"),
@@ -112,6 +125,177 @@ impl SharedIngestWeights {
     }
 }
 
+struct SharedLayerWeights {
+    q: BlobWeightRef,
+    output: BlobWeightRef,
+    gate: BlobWeightRef,
+    up: BlobWeightRef,
+    down: BlobWeightRef,
+    q_norm: BlobF16Ref,
+    ffn_norm: BlobF16Ref,
+    attn_gate: Option<(BlobWeightRef, usize)>,
+    attn_post_norm: Option<BlobF16Ref>,
+    ffn_post_norm: Option<BlobF16Ref>,
+    output_scale: Option<BlobF16Ref>,
+}
+
+struct SharedProposeWeights {
+    mask_embedding: BlobF16Ref,
+    output_norm: BlobF16Ref,
+    layers: Vec<SharedLayerWeights>,
+    head_chunks: Vec<(BlobWeightRef, usize)>,
+}
+
+impl SharedProposeWeights {
+    fn write(
+        weights: &mut Weights<'_>,
+        mask_embedding: &[f32],
+        profile: &DFlashProfile,
+        head_mode: DFlashHeadMode,
+        body_quant: WeightQuant,
+    ) -> Result<Self> {
+        let width = profile.width;
+        let head_width = profile.head_width as i64;
+        let mask_embedding =
+            weights.write_vector("mask_embedding", mask_embedding, &[1, width as i64, 1, 1])?;
+        let output_norm =
+            weights.write_draft_vector("output_norm.weight", width, &[1, width as i64, 1, 1])?;
+        let mut layers = Vec::with_capacity(profile.layers());
+        for index in 0..profile.layers() {
+            let query_width = profile.query_heads[index] * profile.head_width;
+            let ffn_width = profile.ffn_width[index];
+            let prefix = format!("blk.{index}.");
+            layers.push(SharedLayerWeights {
+                q: weights.write_draft_matrix(
+                    &format!("{prefix}attn_q.weight"),
+                    query_width,
+                    width,
+                    body_quant,
+                )?,
+                output: weights.write_draft_matrix(
+                    &format!("{prefix}attn_output.weight"),
+                    width,
+                    query_width,
+                    body_quant,
+                )?,
+                gate: weights.write_draft_matrix(
+                    &format!("{prefix}ffn_gate.weight"),
+                    ffn_width,
+                    width,
+                    body_quant,
+                )?,
+                up: weights.write_draft_matrix(
+                    &format!("{prefix}ffn_up.weight"),
+                    ffn_width,
+                    width,
+                    body_quant,
+                )?,
+                down: weights.write_draft_matrix(
+                    &format!("{prefix}ffn_down.weight"),
+                    width,
+                    ffn_width,
+                    body_quant,
+                )?,
+                q_norm: weights.write_draft_vector(
+                    &format!("{prefix}attn_q_norm.weight"),
+                    head_width as usize,
+                    &[head_width],
+                )?,
+                ffn_norm: weights.write_draft_vector(
+                    &format!("{prefix}ffn_norm.weight"),
+                    width,
+                    &[1, width as i64, 1, 1],
+                )?,
+                attn_gate: if profile.decoder == DecoderContract::Laguna {
+                    weights.write_optional_draft_matrix(
+                        &format!("{prefix}attn_gate.weight"),
+                        width,
+                        &[profile.query_heads[index], query_width],
+                        body_quant,
+                    )?
+                } else {
+                    None
+                },
+                attn_post_norm: weights.write_optional_draft_vector(
+                    &format!("{prefix}post_attention_norm.weight"),
+                    width,
+                    &[1, width as i64, 1, 1],
+                )?,
+                ffn_post_norm: weights.write_optional_draft_vector(
+                    &format!("{prefix}post_ffw_norm.weight"),
+                    width,
+                    &[1, width as i64, 1, 1],
+                )?,
+                output_scale: weights.write_optional_draft_vector(
+                    &format!("{prefix}layer_output_scale.weight"),
+                    1,
+                    &[1],
+                )?,
+            });
+        }
+        let head_chunks = match head_mode {
+            DFlashHeadMode::Baked(head_quant) => {
+                weights.write_head_chunks(profile.vocabulary, width, head_quant)?
+            }
+            DFlashHeadMode::BodyOnly => Vec::new(),
+        };
+        Ok(Self {
+            mask_embedding,
+            output_norm,
+            layers,
+            head_chunks,
+        })
+    }
+
+    fn bind_layers(&self, b: &mut Block, ingest_bound: &IngestFusionBinding) -> Vec<Layer> {
+        self.layers
+            .iter()
+            .enumerate()
+            .map(|(index, layer)| {
+                let prefix = format!("blk.{index}.");
+                let ing = &ingest_bound.layers[index];
+                Layer {
+                    q: layer.q.bind(b, &format!("{prefix}attn_q.weight")),
+                    k: ing.k.clone(),
+                    v: ing.v.clone(),
+                    output: layer.output.bind(b, &format!("{prefix}attn_output.weight")),
+                    gate: layer.gate.bind(b, &format!("{prefix}ffn_gate.weight")),
+                    up: layer.up.bind(b, &format!("{prefix}ffn_up.weight")),
+                    down: layer.down.bind(b, &format!("{prefix}ffn_down.weight")),
+                    attn_norm: ing.attn_norm.clone(),
+                    q_norm: layer.q_norm.bind(b, &format!("{prefix}attn_q_norm.weight")),
+                    k_norm: ing.k_norm.clone(),
+                    ffn_norm: layer.ffn_norm.bind(b, &format!("{prefix}ffn_norm.weight")),
+                    attn_gate: layer
+                        .attn_gate
+                        .as_ref()
+                        .map(|(w, out)| (w.bind(b, &format!("{prefix}attn_gate.weight")), *out)),
+                    attn_post_norm: layer
+                        .attn_post_norm
+                        .as_ref()
+                        .map(|w| w.bind(b, &format!("{prefix}post_attention_norm.weight"))),
+                    ffn_post_norm: layer
+                        .ffn_post_norm
+                        .as_ref()
+                        .map(|w| w.bind(b, &format!("{prefix}post_ffw_norm.weight"))),
+                    output_scale: layer
+                        .output_scale
+                        .as_ref()
+                        .map(|w| w.bind(b, &format!("{prefix}layer_output_scale.weight"))),
+                }
+            })
+            .collect()
+    }
+
+    fn bind_head(&self, b: &mut Block) -> Vec<(String, usize)> {
+        self.head_chunks
+            .iter()
+            .enumerate()
+            .map(|(part, (w, out))| (w.bind(b, &format!("output.weight.{part}")), *out))
+            .collect()
+    }
+}
+
 struct IngestLayerBinding {
     k: String,
     v: String,
@@ -151,28 +335,80 @@ struct LayerGeometry<'a> {
     rows: i64,
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "converter passes context, base/extra buckets, ingest size, quantisation, and profile"
+)]
 pub(super) fn build(
     weights: &mut Weights<'_>,
     mask_embedding: &[f32],
     context: usize,
     rows: usize,
+    extra_propose_rows: &[usize],
     ingest_rows: Option<usize>,
+    head_mode: DFlashHeadMode,
+    body_quant: WeightQuant,
     profile: &DFlashProfile,
-) -> Result<Vec<u8>> {
-    let shared_ingest = SharedIngestWeights::write(weights, profile)?;
-    let main_spec = build_main_spec(
-        weights,
+) -> Result<(Vec<u8>, Vec<ProposeBucketSpec>)> {
+    let shared_ingest = SharedIngestWeights::write(weights, profile, body_quant)?;
+    let shared_propose =
+        SharedProposeWeights::write(weights, mask_embedding, profile, head_mode, body_quant)?;
+    let main_spec = build_propose_spec(
         &shared_ingest,
-        mask_embedding,
+        &shared_propose,
         context,
         rows,
+        head_mode,
         profile,
-    )?;
-    let Some(ingest_rows) = ingest_rows.filter(|&n| n > rows && n <= context) else {
-        return Ok(main_spec);
-    };
-    let ingest_spec = build_ingest_spec(&shared_ingest, context, ingest_rows, profile);
-    merge_multifunction_specs(&[("ingest", &ingest_spec), ("main", &main_spec)], "main")
+    );
+
+    let mut bucket_rows = vec![rows];
+    for &extra in extra_propose_rows {
+        if extra > rows && extra <= context && !bucket_rows.contains(&extra) {
+            bucket_rows.push(extra);
+        }
+    }
+    bucket_rows.sort_unstable();
+
+    let mut functions: Vec<(String, Vec<u8>)> = Vec::new();
+    let mut bucket_specs = Vec::with_capacity(bucket_rows.len());
+    if let Some(ingest_rows) = ingest_rows.filter(|&n| n > rows && n <= context) {
+        functions.push((
+            "ingest".to_owned(),
+            build_ingest_spec(&shared_ingest, context, ingest_rows, profile),
+        ));
+    }
+    functions.push(("main".to_owned(), main_spec));
+    bucket_specs.push(ProposeBucketSpec {
+        function_name: "main".to_owned(),
+        rows,
+    });
+    for extra in bucket_rows.into_iter().filter(|&r| r != rows) {
+        let name = format!("propose_{extra}");
+        let spec = build_propose_spec(
+            &shared_ingest,
+            &shared_propose,
+            context,
+            extra,
+            head_mode,
+            profile,
+        );
+        functions.push((name.clone(), spec));
+        bucket_specs.push(ProposeBucketSpec {
+            function_name: name,
+            rows: extra,
+        });
+    }
+
+    if functions.len() == 1 {
+        return Ok((functions.remove(0).1, bucket_specs));
+    }
+    let refs: Vec<(&str, &[u8])> = functions
+        .iter()
+        .map(|(name, spec)| (name.as_str(), spec.as_slice()))
+        .collect();
+    let merged = merge_multifunction_specs(&refs, "main")?;
+    Ok((merged, bucket_specs))
 }
 
 fn kv_state_features(context: i64, profile: &DFlashProfile) -> Vec<mil_spec::Feature> {
@@ -282,46 +518,36 @@ fn build_ingest_spec(
     encode_model(&inputs, &outputs, &states, &b, &fn_inputs, &meta)
 }
 
-fn build_main_spec(
-    weights: &mut Weights<'_>,
-    shared: &SharedIngestWeights,
-    mask_embedding: &[f32],
+fn build_propose_spec(
+    shared_ingest: &SharedIngestWeights,
+    shared_propose: &SharedProposeWeights,
     context: usize,
     rows: usize,
+    head_mode: DFlashHeadMode,
     profile: &DFlashProfile,
-) -> Result<Vec<u8>> {
+) -> Vec<u8> {
     let width = profile.width;
-    let vocabulary = profile.vocabulary;
     let context = context as i64;
     let rows = rows as i64;
     let mut b = Block::new();
-    let bound_ingest = shared.bind(&mut b);
-    let output_norm = weights.draft_vector(
-        &mut b,
-        "output_norm.weight",
-        width,
-        &[1, width as i64, 1, 1],
-    )?;
-    let mut layers = Vec::with_capacity(profile.layers());
-    for (index, ingest_layer) in bound_ingest.layers.iter().enumerate() {
-        layers.push(layer_weights(
-            weights,
-            &mut b,
-            index,
-            ingest_layer,
-            profile,
-        )?);
-    }
-    let mut mask_rows = Vec::with_capacity(width * (rows as usize - 1));
-    for &value in mask_embedding {
-        mask_rows.extend(std::iter::repeat_n(value, rows as usize - 1));
-    }
-    let mask_embed = weights.vector(
-        &mut b,
-        "mask_embedding",
-        &mask_rows,
-        &[1, width as i64, 1, rows - 1],
-    )?;
+    let bound_ingest = shared_ingest.bind(&mut b);
+    let output_norm = shared_propose
+        .output_norm
+        .bind(&mut b, "output_norm.weight");
+    let layers = shared_propose.bind_layers(&mut b, &bound_ingest);
+    let mask_unit = shared_propose.mask_embedding.bind(&mut b, "mask_embedding");
+    let repeat_count = rows as usize - 1;
+    let mask_embed = if repeat_count == 1 {
+        mask_unit
+    } else {
+        let mask_units = vec![mask_unit; repeat_count];
+        b.concat(
+            &mask_units,
+            3,
+            &[1, width as i64, 1, rows - 1],
+            &format!("mask_embed_r{rows}"),
+        )
+    };
     let history = ingest(&mut b, &bound_ingest, context, rows, profile);
     let hidden = draft_block(
         &mut b,
@@ -348,21 +574,38 @@ fn build_main_spec(
         &[1, width as i64, 1, rows - 1],
         "draft_hidden",
     );
-    let head_weights = weights.head(&mut b, vocabulary, width)?;
-    let mut logits = Vec::with_capacity(8);
-    for (part, (weight, output)) in head_weights.iter().enumerate() {
-        logits.push(conv(
-            &mut b,
-            &predicted,
-            weight,
-            *output as i64,
-            rows - 1,
-            &format!("head_{part}"),
-        ));
-    }
-    let logits = b.concat(&logits, 1, &[1, vocabulary as i64, 1, rows - 1], "logits");
-    let tokens = b.reduce_argmax(&logits, 1, false, &[1, 1, rows - 1], "tokens");
-    b.outputs = vec![tokens];
+    let outputs = match head_mode {
+        DFlashHeadMode::Baked(_) => {
+            let vocabulary = profile.vocabulary;
+            let head_weights = shared_propose.bind_head(&mut b);
+            // Keep full-vocab concat + single reduce_argmax on one graph boundary; per-chunk
+            // reduce_max + reduce_argmax fragmented ANE->CPU handoffs (29.34 vs 11.99 ms/win).
+            let mut logits = Vec::with_capacity(head_weights.len());
+            for (part, (weight, output)) in head_weights.iter().enumerate() {
+                logits.push(conv(
+                    &mut b,
+                    &predicted,
+                    weight,
+                    *output as i64,
+                    rows - 1,
+                    &format!("head_{part}"),
+                ));
+            }
+            let logits = b.concat(&logits, 1, &[1, vocabulary as i64, 1, rows - 1], "logits");
+            let tokens = b.reduce_argmax(&logits, 1, false, &[1, 1, rows - 1], "tokens");
+            b.outputs = vec![tokens];
+            vec![feature("tokens", &[1, 1, rows - 1], DType::Int32, false)]
+        }
+        DFlashHeadMode::BodyOnly => {
+            b.outputs = vec![predicted];
+            vec![feature(
+                "draft_hidden",
+                &[1, width as i64, 1, rows - 1],
+                DType::Fp16,
+                false,
+            )]
+        }
+    };
 
     let inputs = vec![
         feature(
@@ -406,84 +649,11 @@ fn build_main_spec(
     ];
     let states = kv_state_features(context, profile);
     let fn_inputs = fn_input_types(&inputs, &states);
-    let outputs = [feature("tokens", &[1, 1, rows - 1], DType::Int32, false)];
     let meta = mil_spec::ModelMeta::new(9, "CoreML8")
         .creator("Skippy Rust DFlash converter")
         .description("DFlash draft on Apple Neural Engine")
         .user_meta("skippy.dflash.layers", &profile.layers().to_string());
-    Ok(encode_model(
-        &inputs, &outputs, &states, &b, &fn_inputs, &meta,
-    ))
-}
-
-fn layer_weights(
-    weights: &mut Weights<'_>,
-    b: &mut Block,
-    index: usize,
-    ingest_bound: &IngestLayerBinding,
-    profile: &DFlashProfile,
-) -> Result<Layer> {
-    let width = profile.width;
-    let head_width = profile.head_width as i64;
-    let query_width = profile.query_heads[index] * profile.head_width;
-    let ffn_width = profile.ffn_width[index];
-    let prefix = format!("blk.{index}.");
-    Ok(Layer {
-        q: weights.draft_matrix(b, &format!("{prefix}attn_q.weight"), query_width, width)?,
-        k: ingest_bound.k.clone(),
-        v: ingest_bound.v.clone(),
-        output: weights.draft_matrix(
-            b,
-            &format!("{prefix}attn_output.weight"),
-            width,
-            query_width,
-        )?,
-        gate: weights.draft_matrix(b, &format!("{prefix}ffn_gate.weight"), ffn_width, width)?,
-        up: weights.draft_matrix(b, &format!("{prefix}ffn_up.weight"), ffn_width, width)?,
-        down: weights.draft_matrix(b, &format!("{prefix}ffn_down.weight"), width, ffn_width)?,
-        attn_norm: ingest_bound.attn_norm.clone(),
-        q_norm: weights.draft_vector(
-            b,
-            &format!("{prefix}attn_q_norm.weight"),
-            head_width as usize,
-            &[head_width],
-        )?,
-        k_norm: ingest_bound.k_norm.clone(),
-        ffn_norm: weights.draft_vector(
-            b,
-            &format!("{prefix}ffn_norm.weight"),
-            width,
-            &[1, width as i64, 1, 1],
-        )?,
-        attn_gate: if profile.decoder == DecoderContract::Laguna {
-            weights.optional_draft_matrix(
-                b,
-                &format!("{prefix}attn_gate.weight"),
-                width,
-                &[profile.query_heads[index], query_width],
-            )?
-        } else {
-            None
-        },
-        attn_post_norm: weights.optional_draft_vector(
-            b,
-            &format!("{prefix}post_attention_norm.weight"),
-            width,
-            &[1, width as i64, 1, 1],
-        )?,
-        ffn_post_norm: weights.optional_draft_vector(
-            b,
-            &format!("{prefix}post_ffw_norm.weight"),
-            width,
-            &[1, width as i64, 1, 1],
-        )?,
-        output_scale: weights.optional_draft_vector(
-            b,
-            &format!("{prefix}layer_output_scale.weight"),
-            1,
-            &[1],
-        )?,
-    })
+    encode_model(&inputs, &outputs, &states, &b, &fn_inputs, &meta)
 }
 
 fn ingest(

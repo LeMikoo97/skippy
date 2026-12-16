@@ -10,7 +10,7 @@ readme = "README.md"
 
 [features]
 default = ["conversion", "ane-scheduler"]
-conversion = ["dep:clap", "dep:mil_spec", "dep:runtimed_gguf", "dep:tempfile"]
+conversion = ["dep:clap", "dep:mil_spec", "dep:tempfile"]
 ane-scheduler = ["dep:skippy-ane-scheduler"]
 
 [[bin]]
@@ -35,12 +35,15 @@ half = "2"
 hex = "0.4"
 memmap2 = "0.9.11"
 mil_spec = { version = "0.4.2", optional = true }
-runtimed_gguf = { package = "syntrop-runtimed-gguf", version = "0.5.2", optional = true }
+runtimed_gguf = { package = "syntrop-runtimed-gguf", version = "0.5.2" }
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
 skippy-ane-scheduler = { path = "../skippy-ane-scheduler", version = "0.80.0", optional = true }
 tempfile = { version = "3", optional = true }
+
+[dev-dependencies]
+tempfile = "3"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 block2 = "0.6"

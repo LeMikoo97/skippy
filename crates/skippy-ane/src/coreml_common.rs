@@ -5,7 +5,6 @@ use std::path::Path;
 
 use anyhow::{Context, Result, anyhow, bail};
 use block2::StackBlock;
-#[cfg(any(test, feature = "ane-scheduler"))]
 use half::f16;
 use objc2::AnyThread;
 use objc2::rc::{Retained, autoreleasepool};
@@ -29,7 +28,7 @@ pub(crate) fn ensure_macos_15(label: &str) -> Result<()> {
     Ok(())
 }
 
-#[cfg(feature = "ane-scheduler")]
+#[cfg(any(test, feature = "ane-scheduler"))]
 pub(crate) fn load_ane_model(path: &Path, label: &str) -> Result<Retained<MLModel>> {
     load_ane_function(path, None, label)
 }
@@ -131,7 +130,7 @@ impl ReusableArray {
         &self.value
     }
 
-    #[cfg(feature = "ane-scheduler")]
+    #[cfg(any(test, feature = "ane-scheduler"))]
     pub(crate) fn write_f32_as_fp16(&self, src: &[f32]) -> Result<()> {
         if self.dtype != MLMultiArrayDataType::Float16 {
             bail!("expected Float16 array");
@@ -272,7 +271,6 @@ pub(crate) fn provider_ref(
     ProtocolObject::<dyn MLFeatureProvider>::from_ref(provider)
 }
 
-#[cfg(any(test, feature = "ane-scheduler"))]
 pub(crate) fn read_fp16_output_as_f32(
     output: &ProtocolObject<dyn MLFeatureProvider>,
     name: &str,
@@ -477,7 +475,6 @@ fn read_strided_i32_nd(storage: &[i32], shape: &[usize], strides: &[usize]) -> O
     Some(out)
 }
 
-#[cfg(any(test, feature = "ane-scheduler"))]
 fn read_strided_fp16_as_f32(
     storage: &[u16],
     shape: &[usize],

@@ -2,6 +2,7 @@
 //! ANE placement checks shared across `skippy-ane` workloads.
 
 use std::collections::HashSet;
+use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
@@ -9,6 +10,7 @@ use half::f16;
 use mil_spec::{BlobWriter, Block, DType, Feature};
 use runtimed_gguf::{GgufFile, MetaValue};
 
+use crate::WeightQuant;
 pub(crate) use crate::sha256_file;
 
 pub(crate) const WEIGHT_BLOB_PATH: &str = "@model_path/weights/weight.bin";
@@ -424,6 +426,68 @@ impl BlobQ8Ref {
     }
 }
 
+/// Handle to a 4-bit per-output-channel LUT weight matrix written into `weight.bin`.
+#[derive(Clone, Debug)]
+pub(crate) struct BlobQ4LutRef {
+    pub data_offset: u64,
+    pub lut_offset: u64,
+    pub shape: [i64; 4],
+}
+
+impl BlobQ4LutRef {
+    pub(crate) fn bind(&self, graph: &mut Block, name: &str) -> String {
+        graph.konst_q4(
+            &name.replace('.', "_"),
+            WEIGHT_BLOB_PATH,
+            self.data_offset,
+            self.lut_offset,
+            &self.shape,
+        )
+    }
+}
+
+/// Handle to a blockwise 4-bit affine weight matrix written into `weight.bin`.
+#[derive(Clone, Debug)]
+pub(crate) struct BlobQ4BlocksRef {
+    pub data_offset: u64,
+    pub scale_offset: u64,
+    pub offset_offset: u64,
+    pub shape: [i64; 4],
+    pub block: i64,
+}
+
+impl BlobQ4BlocksRef {
+    pub(crate) fn bind(&self, graph: &mut Block, name: &str) -> String {
+        graph.konst_q4_blocks(
+            &name.replace('.', "_"),
+            WEIGHT_BLOB_PATH,
+            self.data_offset,
+            self.scale_offset,
+            self.offset_offset,
+            &self.shape,
+            self.block,
+        )
+    }
+}
+
+/// Typed handle to any quantized matrix stored in `weight.bin`.
+#[derive(Clone, Debug)]
+pub(crate) enum BlobWeightRef {
+    Q8(BlobQ8Ref),
+    Q4Lut(BlobQ4LutRef),
+    Q4Blocks(BlobQ4BlocksRef),
+}
+
+impl BlobWeightRef {
+    pub(crate) fn bind(&self, graph: &mut Block, name: &str) -> String {
+        match self {
+            Self::Q8(inner) => inner.bind(graph, name),
+            Self::Q4Lut(inner) => inner.bind(graph, name),
+            Self::Q4Blocks(inner) => inner.bind(graph, name),
+        }
+    }
+}
+
 /// Handle to an FP16 constant tensor written into `weight.bin`.
 #[derive(Clone, Debug)]
 pub(crate) struct BlobF16Ref {
@@ -571,6 +635,96 @@ impl BlobWeights {
         })
     }
 
+    pub(crate) fn write_q4_lut_matrix(
+        &mut self,
+        name: &str,
+        output: usize,
+        input: usize,
+        values: &[f32],
+    ) -> Result<BlobQ4LutRef> {
+        if values.len() != output * input {
+            bail!("{name} matrix has the wrong number of elements");
+        }
+        let (packed, lut_bytes) = encode_q4_lut_rows(name, output, input, values)?;
+        let data_offset = self.writer.append(DType::Uint4, &packed)?;
+        let lut_offset = self.writer.append(DType::Fp16, &lut_bytes)?;
+        Ok(BlobQ4LutRef {
+            data_offset,
+            lut_offset,
+            shape: [output as i64, input as i64, 1, 1],
+        })
+    }
+
+    pub(crate) fn write_q4_blocks_matrix(
+        &mut self,
+        name: &str,
+        output: usize,
+        input: usize,
+        group_size: NonZeroUsize,
+        values: &[f32],
+    ) -> Result<BlobQ4BlocksRef> {
+        if values.len() != output * input {
+            bail!("{name} matrix has the wrong number of elements");
+        }
+        let group = group_size.get();
+        if !input.is_multiple_of(group) || group < 8 {
+            bail!(
+                "{name} input width {input} is not divisible by Int4Blockwise group_size {group}"
+            );
+        }
+        let groups_per_row = input / group;
+        let mut nibbles = Vec::with_capacity(values.len());
+        let mut scales = Vec::with_capacity(output * groups_per_row * 2);
+        let zero_offsets_count = output * groups_per_row;
+        for row in values.chunks_exact(input) {
+            for block in row.chunks_exact(group) {
+                let maximum = block.iter().copied().map(f32::abs).fold(0.0f32, f32::max);
+                if !maximum.is_finite() {
+                    bail!("{name} contains nonfinite weights");
+                }
+                let scale = if maximum == 0.0 { 1.0 } else { maximum / 7.0 };
+                scales.extend_from_slice(&f16::from_f32(scale).to_bits().to_le_bytes());
+                for &value in block {
+                    let q = (value / scale).round_ties_even().clamp(-8.0, 7.0) as i32 + 8;
+                    nibbles.push(q as u8);
+                }
+            }
+        }
+        let packed_data = pack_nibbles_le(&nibbles);
+        let packed_offsets = pack_nibbles_le(&vec![8u8; zero_offsets_count]);
+        let data_offset = self.writer.append(DType::Uint4, &packed_data)?;
+        let scale_offset = self.writer.append(DType::Fp16, &scales)?;
+        let offset_offset = self.writer.append(DType::Uint4, &packed_offsets)?;
+        Ok(BlobQ4BlocksRef {
+            data_offset,
+            scale_offset,
+            offset_offset,
+            shape: [output as i64, input as i64, 1, 1],
+            block: group as i64,
+        })
+    }
+
+    pub(crate) fn write_matrix(
+        &mut self,
+        name: &str,
+        output: usize,
+        input: usize,
+        values: &[f32],
+        quant: WeightQuant,
+    ) -> Result<BlobWeightRef> {
+        match quant {
+            WeightQuant::Int8PerChannel => Ok(BlobWeightRef::Q8(
+                self.write_q8_matrix(name, output, input, values)?,
+            )),
+            WeightQuant::Lut4PerChannel => Ok(BlobWeightRef::Q4Lut(
+                self.write_q4_lut_matrix(name, output, input, values)?,
+            )),
+            WeightQuant::Int4Blockwise { group_size } => Ok(BlobWeightRef::Q4Blocks(
+                self.write_q4_blocks_matrix(name, output, input, group_size, values)?,
+            )),
+        }
+    }
+
     pub(crate) fn matrix_q8(
         &mut self,
         graph: &mut Block,
@@ -617,6 +771,139 @@ impl BlobWeights {
     pub(crate) fn finish(self) -> Result<()> {
         self.writer.finish().context("finish Core ML weight blob")
     }
+}
+
+fn pack_nibbles_le(nibbles: &[u8]) -> Vec<u8> {
+    let mut packed = Vec::with_capacity(nibbles.len().div_ceil(2));
+    for pair in nibbles.chunks(2) {
+        let low = pair[0] & 0x0f;
+        let high = pair.get(1).copied().unwrap_or(0) & 0x0f;
+        packed.push(low | (high << 4));
+    }
+    packed
+}
+
+type Lut4Row = ([f16; 16], Vec<u8>);
+
+fn fit_row_q4_lut(row: &[f32]) -> Result<Lut4Row> {
+    if row.iter().any(|v| !v.is_finite()) {
+        bail!("matrix row contains nonfinite weights");
+    }
+    if row.is_empty() {
+        return Ok(([f16::ZERO; 16], Vec::new()));
+    }
+    let mut sorted = row.to_vec();
+    sorted.sort_unstable_by(f32::total_cmp);
+    let mut centroids = [0.0f32; 16];
+    let last = sorted.len() - 1;
+    for (bucket, centroid) in centroids.iter_mut().enumerate() {
+        let pos = (bucket * last + 7) / 15;
+        *centroid = sorted[pos];
+    }
+
+    let mut sums = [0.0f64; 16];
+    let mut counts = [0usize; 16];
+    for _ in 0..6 {
+        sums.fill(0.0);
+        counts.fill(0);
+        for &value in row {
+            let best = nearest_centroid(&centroids, value);
+            sums[best] += f64::from(value);
+            counts[best] += 1;
+        }
+        for bucket in 0..16 {
+            if counts[bucket] > 0 {
+                centroids[bucket] = (sums[bucket] / counts[bucket] as f64) as f32;
+            }
+        }
+    }
+
+    let lut: [f16; 16] = std::array::from_fn(|i| f16::from_f32(centroids[i]));
+    let lut_f32: [f32; 16] = std::array::from_fn(|i| lut[i].to_f32());
+    let mut indices = Vec::with_capacity(row.len());
+    for &value in row {
+        indices.push(nearest_centroid(&lut_f32, value) as u8);
+    }
+    Ok((lut, indices))
+}
+
+#[inline]
+fn nearest_centroid(centroids: &[f32; 16], value: f32) -> usize {
+    let mut best_idx = 0usize;
+    let mut best_dist = (value - centroids[0]).abs();
+    for (idx, &center) in centroids.iter().enumerate().skip(1) {
+        let dist = (value - center).abs();
+        if dist < best_dist {
+            best_dist = dist;
+            best_idx = idx;
+        }
+    }
+    best_idx
+}
+
+fn encode_q4_lut_rows(
+    name: &str,
+    output: usize,
+    input: usize,
+    values: &[f32],
+) -> Result<(Vec<u8>, Vec<u8>)> {
+    let workers = if output >= 256 {
+        std::thread::available_parallelism()
+            .map(|n| n.get().min(8))
+            .unwrap_or(1)
+    } else {
+        1
+    };
+
+    let row_results: Vec<Lut4Row> = if workers <= 1 {
+        values
+            .chunks_exact(input)
+            .map(fit_row_q4_lut)
+            .collect::<Result<_>>()
+            .with_context(|| format!("fit q4 LUT for {name}"))?
+    } else {
+        let rows_per_worker = output.div_ceil(workers);
+        let chunk_elems = rows_per_worker * input;
+        let chunks: Vec<&[f32]> = values.chunks(chunk_elems).collect();
+        let mut partial: Vec<Result<Vec<Lut4Row>>> = Vec::with_capacity(chunks.len());
+        std::thread::scope(|scope| {
+            let handles: Vec<_> = chunks
+                .into_iter()
+                .map(|chunk| {
+                    scope.spawn(move || {
+                        chunk
+                            .chunks_exact(input)
+                            .map(fit_row_q4_lut)
+                            .collect::<Result<Vec<_>>>()
+                    })
+                })
+                .collect();
+            for handle in handles {
+                partial.push(
+                    handle
+                        .join()
+                        .map_err(|_| anyhow::anyhow!("q4 LUT worker panicked"))?,
+                );
+            }
+            Result::<()>::Ok(())
+        })?;
+        let mut combined = Vec::with_capacity(output);
+        for part in partial {
+            combined.extend(part.with_context(|| format!("fit q4 LUT for {name}"))?);
+        }
+        combined
+    };
+
+    let mut lut_bytes = Vec::with_capacity(output * 16 * 2);
+    let mut flat_indices = Vec::with_capacity(values.len());
+    for (lut, indices) in row_results {
+        for entry in lut {
+            lut_bytes.extend_from_slice(&entry.to_bits().to_le_bytes());
+        }
+        flat_indices.extend_from_slice(&indices);
+    }
+    let packed = pack_nibbles_le(&flat_indices);
+    Ok((packed, lut_bytes))
 }
 
 pub(crate) fn load_gguf_tensor(file: &GgufFile, name: &str, shape: &[usize]) -> Result<Vec<f32>> {
@@ -750,5 +1037,144 @@ mod tests {
 
         assert!(merge_multifunction_specs(&[("ingest", &a)], "main").is_err());
         assert!(merge_multifunction_specs(&[("main", &a), ("main", &b)], "main").is_err());
+    }
+
+    #[test]
+    fn q4_lut_fitting_achieves_high_cosine_and_handles_odd_input_width() {
+        let output = 4usize;
+        let input = 31usize;
+        let values: Vec<f32> = (0..(output * input))
+            .map(|idx| ((idx as f32 * 0.37).sin()) * 0.5)
+            .collect();
+        let (packed, lut_bytes) =
+            super::encode_q4_lut_rows("synthetic", output, input, &values).unwrap();
+        assert_eq!(packed.len(), (output * input).div_ceil(2));
+        assert_eq!(lut_bytes.len(), output * 16 * 2);
+
+        let mut dot = 0.0f64;
+        let mut norm_a = 0.0f64;
+        let mut norm_b = 0.0f64;
+        for c in 0..output {
+            let mut lut = [0.0f32; 16];
+            for (k, entry) in lut.iter_mut().enumerate() {
+                let off = (c * 16 + k) * 2;
+                *entry =
+                    half::f16::from_bits(u16::from_le_bytes([lut_bytes[off], lut_bytes[off + 1]]))
+                        .to_f32();
+            }
+            for i in 0..input {
+                let elem = c * input + i;
+                let byte = packed[elem / 2];
+                let idx = if elem.is_multiple_of(2) {
+                    byte & 0x0f
+                } else {
+                    (byte >> 4) & 0x0f
+                } as usize;
+                let recon = f64::from(lut[idx]);
+                let orig = f64::from(values[elem]);
+                dot += recon * orig;
+                norm_a += recon * recon;
+                norm_b += orig * orig;
+            }
+        }
+        let cosine = dot / (norm_a.sqrt() * norm_b.sqrt());
+        assert!(cosine > 0.995, "q4 LUT cosine similarity too low: {cosine}");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn konst_q4_lut_runs_accurately_on_coreml() {
+        use objc2::rc::autoreleasepool;
+
+        use crate::coreml_common::{
+            ReusableArray, build_input_provider, build_output_options, load_ane_model,
+            provider_ref, read_fp16_output_as_f32,
+        };
+
+        let temp = tempfile::tempdir().unwrap();
+        let pkg = temp.path().join("q4_probe.mlpackage");
+        let weight_path = pkg.join("Data/com.apple.CoreML/weights/weight.bin");
+        std::fs::create_dir_all(weight_path.parent().unwrap()).unwrap();
+
+        let cout = 32usize;
+        let cin = 32usize;
+        let weights: Vec<f32> = (0..(cout * cin))
+            .map(|idx| ((idx as f32 * 0.21).cos()) * 0.35)
+            .collect();
+        let mut blob = super::BlobWeights::create(&weight_path).unwrap();
+        let w_ref = blob.write_q4_lut_matrix("w", cout, cin, &weights).unwrap();
+        blob.finish().unwrap();
+
+        let mut b = Block::new();
+        let w_var = w_ref.bind(&mut b, "w");
+        let x_arr: Vec<f32> = (0..cin).map(|i| ((i as f32) * 0.05) - 0.8).collect();
+        let y = super::conv1x1(&mut b, "x", &w_var, cout as i64, 1, "proj");
+        b.outputs = vec![y];
+
+        let inputs = [feature("x", &[1, cin as i64, 1, 1], DType::Fp16, false)];
+        let outputs = [feature("proj", &[1, cout as i64, 1, 1], DType::Fp16, false)];
+        let fn_inputs = [NVT {
+            name: "x".into(),
+            ty: ValueType::Tensor(TensorType::f16(&[1, cin as i64, 1, 1])),
+        }];
+        let meta = ModelMeta::new(9, "CoreML8");
+        let spec = encode_model(&inputs, &outputs, &[], &b, &fn_inputs, &meta);
+        mil_spec::write_mlpackage_stream(&pkg, &spec, Some(&weight_path)).unwrap();
+        let compiled = super::compile_package(&pkg).unwrap();
+
+        autoreleasepool(|_| {
+            let model = load_ane_model(&compiled, "q4-probe").unwrap();
+            let in_x = ReusableArray::new_fp16(&[1, cin, 1, 1], "x").unwrap();
+            in_x.write_f32_as_fp16(&x_arr).unwrap();
+            let out_proj = ReusableArray::new_fp16(&[1, cout, 1, 1], "proj").unwrap();
+            let provider =
+                build_input_provider(&[("x", in_x.feature_value())], "q4-probe").unwrap();
+            let options = build_output_options(&[("proj", out_proj.array())]);
+            let output = unsafe {
+                model.predictionFromFeatures_options_error(provider_ref(&provider), &options)
+            }
+            .unwrap();
+            let mut got = vec![0.0f32; cout];
+            read_fp16_output_as_f32(output.as_ref(), "proj", &[1, cout, 1, 1], &mut got, "q4")
+                .unwrap();
+
+            // Check both quantisation error against float32 and exact match against
+            // our own decoded low-nibble-first LUT reconstruction.
+            let (packed, lut_bytes) =
+                super::encode_q4_lut_rows("verify", cout, cin, &weights).unwrap();
+            let mut max_quant_err = 0.0f32;
+            let mut max_coreml_err = 0.0f32;
+            for c in 0..cout {
+                let exact: f32 = (0..cin).map(|k| weights[c * cin + k] * x_arr[k]).sum();
+                let recon: f32 = (0..cin)
+                    .map(|k| {
+                        let elem = c * cin + k;
+                        let byte = packed[elem / 2];
+                        let nibble = if elem.is_multiple_of(2) {
+                            byte & 0x0f
+                        } else {
+                            (byte >> 4) & 0x0f
+                        } as usize;
+                        let off = (c * 16 + nibble) * 2;
+                        let w = half::f16::from_bits(u16::from_le_bytes([
+                            lut_bytes[off],
+                            lut_bytes[off + 1],
+                        ]))
+                        .to_f32();
+                        w * x_arr[k]
+                    })
+                    .sum();
+                max_quant_err = max_quant_err.max((got[c] - exact).abs());
+                max_coreml_err = max_coreml_err.max((got[c] - recon).abs());
+            }
+            assert!(
+                max_coreml_err < 0.01,
+                "konst_q4 Core ML mismatch vs LUT reconstruction (nibble order/decode): {max_coreml_err}"
+            );
+            assert!(
+                max_quant_err < 0.15,
+                "konst_q4 quantisation error too large: {max_quant_err}"
+            );
+        });
     }
 }

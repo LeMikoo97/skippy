@@ -5,12 +5,57 @@ use std::path::Path;
 use anyhow::{Context, Result, anyhow, bail};
 use objc2::rc::{Retained, autoreleasepool};
 use objc2_core_ml::{MLDictionaryFeatureProvider, MLModel, MLPredictionOptions, MLState};
+use objc2_foundation::NSString;
 
 use super::super::profile::DFlashProfile;
 use crate::coreml_common::{
     ReusableArray, build_input_provider, build_output_options, load_ane_function, provider_ref,
-    read_int32_output, validate_input_shapes,
+    read_fp16_output_as_f32, read_int32_output, validate_input_shapes,
 };
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum OutputKind {
+    Tokens,
+    HiddenStates,
+}
+
+pub(super) enum PredictOutput {
+    Tokens(Vec<i32>),
+    HiddenStates {
+        rows: usize,
+        width: usize,
+        data: Vec<f32>,
+    },
+}
+
+enum BucketOutput {
+    Tokens(#[allow(dead_code)] ReusableArray),
+    HiddenStates(#[allow(dead_code)] ReusableArray),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct ProposeBucketSpec {
+    pub function: Option<String>,
+    pub rows: usize,
+}
+
+struct ProposeBucket {
+    rows: usize,
+    width: usize,
+    output_kind: OutputKind,
+    model: Retained<MLModel>,
+    input_features: ReusableArray,
+    input_write: ReusableArray,
+    input_ctx_cos: ReusableArray,
+    input_ctx_sin: ReusableArray,
+    input_anchor: ReusableArray,
+    input_q_cos: ReusableArray,
+    input_q_sin: ReusableArray,
+    input_mask: ReusableArray,
+    _output: BucketOutput,
+    provider: Retained<MLDictionaryFeatureProvider>,
+    options: Retained<MLPredictionOptions>,
+}
 
 struct CoreMlIngest {
     model: Retained<MLModel>,
@@ -25,21 +70,9 @@ struct CoreMlIngest {
 
 /// The owning DFlash mutex serializes calls, including calls sharing an MLState.
 pub(super) struct CoreMlDraft {
-    model: Retained<MLModel>,
+    buckets: Vec<ProposeBucket>,
     ingest: Option<CoreMlIngest>,
     states: Vec<Retained<MLState>>,
-    input_features: ReusableArray,
-    input_write: ReusableArray,
-    input_ctx_cos: ReusableArray,
-    input_ctx_sin: ReusableArray,
-    input_anchor: ReusableArray,
-    input_q_cos: ReusableArray,
-    input_q_sin: ReusableArray,
-    input_mask: ReusableArray,
-    _output_tokens: ReusableArray,
-    provider: Retained<MLDictionaryFeatureProvider>,
-    options: Retained<MLPredictionOptions>,
-    rows: usize,
 }
 
 impl CoreMlDraft {
@@ -47,68 +80,67 @@ impl CoreMlDraft {
         path: &Path,
         lanes: usize,
         context: usize,
-        rows: usize,
+        bucket_specs: &[ProposeBucketSpec],
         ingest_rows: Option<usize>,
+        output_kind: OutputKind,
         profile: &DFlashProfile,
     ) -> Result<Self> {
-        if lanes == 0 || context < rows || rows < 2 {
+        if lanes == 0 || bucket_specs.is_empty() {
             bail!("invalid ANE draft model dimensions");
         }
+        let feature_width = profile
+            .feature_width()
+            .context("invalid DFlash feature width")?;
+        let rotary_width = profile.rotary_width;
         autoreleasepool(|_| {
-            let model = load_ane_function(path, None, "ANE draft")?;
-            validate_shape(&model, context, rows, profile)?;
-            let feature_width = profile
-                .feature_width()
-                .context("invalid DFlash feature width")?;
-            let anchor_width = profile.width;
-            let rotary_width = profile.rotary_width;
-            let states = (0..lanes).map(|_| unsafe { model.newState() }).collect();
-            let input_features = ReusableArray::new_fp16(&[1, feature_width, 1, rows], "features")?;
-            let input_write = ReusableArray::new_fp16(&[rows, context], "write")?;
-            let input_ctx_cos = ReusableArray::new_fp16(&[rows, rotary_width], "ctx_cos")?;
-            let input_ctx_sin = ReusableArray::new_fp16(&[rows, rotary_width], "ctx_sin")?;
-            let input_anchor = ReusableArray::new_fp16(&[1, anchor_width, 1, 1], "anchor")?;
-            let input_q_cos = ReusableArray::new_fp16(&[rows, rotary_width], "q_cos")?;
-            let input_q_sin = ReusableArray::new_fp16(&[rows, rotary_width], "q_sin")?;
-            let input_mask = ReusableArray::new_fp16(&[rows, context + rows], "mask")?;
-            let output_tokens = ReusableArray::new_int32(&[1, 1, rows - 1], "tokens")?;
-            let provider = build_input_provider(
-                &[
-                    ("features", input_features.feature_value()),
-                    ("write", input_write.feature_value()),
-                    ("ctx_cos", input_ctx_cos.feature_value()),
-                    ("ctx_sin", input_ctx_sin.feature_value()),
-                    ("anchor", input_anchor.feature_value()),
-                    ("q_cos", input_q_cos.feature_value()),
-                    ("q_sin", input_q_sin.feature_value()),
-                    ("mask", input_mask.feature_value()),
-                ],
-                "ANE draft",
-            )?;
-            let options = build_output_options(&[("tokens", output_tokens.array())]);
+            let mut sorted_specs = bucket_specs.to_vec();
+            sorted_specs.sort_by_key(|spec| spec.rows);
+            let mut buckets = Vec::with_capacity(sorted_specs.len());
+            for spec in &sorted_specs {
+                if context < spec.rows || spec.rows < 2 {
+                    bail!("invalid ANE draft bucket rows {}", spec.rows);
+                }
+                buckets.push(open_propose_bucket(
+                    path,
+                    spec.function.as_deref(),
+                    context,
+                    spec.rows,
+                    output_kind,
+                    profile,
+                )?);
+            }
+            let states = (0..lanes)
+                .map(|_| unsafe { buckets[0].model.newState() })
+                .collect();
             let ingest = ingest_rows
                 .map(|ing_rows| {
                     open_ingest_function(path, context, ing_rows, feature_width, rotary_width)
                 })
                 .transpose()?;
             Ok(Self {
-                model,
+                buckets,
                 ingest,
                 states,
-                input_features,
-                input_write,
-                input_ctx_cos,
-                input_ctx_sin,
-                input_anchor,
-                input_q_cos,
-                input_q_sin,
-                input_mask,
-                _output_tokens: output_tokens,
-                provider,
-                options,
-                rows,
             })
         })
+    }
+
+    pub(super) fn bucket_rows(&self) -> Vec<usize> {
+        self.buckets.iter().map(|b| b.rows).collect()
+    }
+
+    pub(super) fn max_proposals(&self) -> usize {
+        self.buckets
+            .last()
+            .map(|b| b.rows.saturating_sub(1))
+            .unwrap_or(0)
+    }
+
+    pub(super) fn bucket_index_for(&self, max_tokens: usize) -> usize {
+        self.buckets
+            .iter()
+            .position(|b| b.rows.saturating_sub(1) >= max_tokens)
+            .unwrap_or_else(|| self.buckets.len() - 1)
     }
 
     pub(super) fn reset(&mut self, lane: usize) -> Result<()> {
@@ -116,7 +148,7 @@ impl CoreMlDraft {
             .states
             .get_mut(lane)
             .context("ANE draft lane is invalid")?;
-        *state = unsafe { self.model.newState() };
+        *state = unsafe { self.buckets[0].model.newState() };
         Ok(())
     }
 
@@ -159,6 +191,7 @@ impl CoreMlDraft {
     pub(super) fn predict(
         &mut self,
         lane: usize,
+        bucket_index: usize,
         features: &[u16],
         write: &[u16],
         ctx_cos: &[u16],
@@ -167,29 +200,135 @@ impl CoreMlDraft {
         q_cos: &[u16],
         q_sin: &[u16],
         mask: &[u16],
-    ) -> Result<Vec<i32>> {
+    ) -> Result<PredictOutput> {
         let state = self.states.get(lane).context("ANE draft lane is invalid")?;
-        let rows = self.rows;
+        let bucket = self
+            .buckets
+            .get_mut(bucket_index)
+            .context("ANE draft bucket index is invalid")?;
+        let rows = bucket.rows;
+        let width = bucket.width;
+        let output_kind = bucket.output_kind;
         autoreleasepool(|_| {
-            self.input_features.write_fp16_bits(features)?;
-            self.input_write.write_fp16_bits(write)?;
-            self.input_ctx_cos.write_fp16_bits(ctx_cos)?;
-            self.input_ctx_sin.write_fp16_bits(ctx_sin)?;
-            self.input_anchor.write_fp16_bits(anchor)?;
-            self.input_q_cos.write_fp16_bits(q_cos)?;
-            self.input_q_sin.write_fp16_bits(q_sin)?;
-            self.input_mask.write_fp16_bits(mask)?;
+            bucket.input_features.write_fp16_bits(features)?;
+            bucket.input_write.write_fp16_bits(write)?;
+            bucket.input_ctx_cos.write_fp16_bits(ctx_cos)?;
+            bucket.input_ctx_sin.write_fp16_bits(ctx_sin)?;
+            bucket.input_anchor.write_fp16_bits(anchor)?;
+            bucket.input_q_cos.write_fp16_bits(q_cos)?;
+            bucket.input_q_sin.write_fp16_bits(q_sin)?;
+            bucket.input_mask.write_fp16_bits(mask)?;
             let output = unsafe {
-                self.model.predictionFromFeatures_usingState_options_error(
-                    provider_ref(&self.provider),
-                    state,
-                    &self.options,
-                )
+                bucket
+                    .model
+                    .predictionFromFeatures_usingState_options_error(
+                        provider_ref(&bucket.provider),
+                        state,
+                        &bucket.options,
+                    )
             }
             .map_err(|error| anyhow!("Core ML DFlash prediction failed: {error:?}"))?;
-            read_int32_output(&output, "tokens", &[1, 1, rows - 1], "ANE draft")
+            match output_kind {
+                OutputKind::Tokens => Ok(PredictOutput::Tokens(read_int32_output(
+                    &output,
+                    "tokens",
+                    &[1, 1, rows - 1],
+                    "ANE draft",
+                )?)),
+                OutputKind::HiddenStates => {
+                    let out_rows = rows - 1;
+                    let mut planar = vec![0.0f32; width * out_rows];
+                    read_fp16_output_as_f32(
+                        &output,
+                        "draft_hidden",
+                        &[1, width, 1, out_rows],
+                        &mut planar,
+                        "ANE draft",
+                    )?;
+                    let mut row_major = vec![0.0f32; out_rows * width];
+                    for c in 0..width {
+                        for r in 0..out_rows {
+                            row_major[r * width + c] = planar[c * out_rows + r];
+                        }
+                    }
+                    Ok(PredictOutput::HiddenStates {
+                        rows: out_rows,
+                        width,
+                        data: row_major,
+                    })
+                }
+            }
         })
     }
+}
+
+fn open_propose_bucket(
+    path: &Path,
+    function_name: Option<&str>,
+    context: usize,
+    rows: usize,
+    output_kind: OutputKind,
+    profile: &DFlashProfile,
+) -> Result<ProposeBucket> {
+    let model = load_ane_function(path, function_name, "ANE draft")?;
+    validate_shape(&model, context, rows, output_kind, profile)?;
+    let feature_width = profile
+        .feature_width()
+        .context("invalid DFlash feature width")?;
+    let anchor_width = profile.width;
+    let rotary_width = profile.rotary_width;
+    let input_features = ReusableArray::new_fp16(&[1, feature_width, 1, rows], "features")?;
+    let input_write = ReusableArray::new_fp16(&[rows, context], "write")?;
+    let input_ctx_cos = ReusableArray::new_fp16(&[rows, rotary_width], "ctx_cos")?;
+    let input_ctx_sin = ReusableArray::new_fp16(&[rows, rotary_width], "ctx_sin")?;
+    let input_anchor = ReusableArray::new_fp16(&[1, anchor_width, 1, 1], "anchor")?;
+    let input_q_cos = ReusableArray::new_fp16(&[rows, rotary_width], "q_cos")?;
+    let input_q_sin = ReusableArray::new_fp16(&[rows, rotary_width], "q_sin")?;
+    let input_mask = ReusableArray::new_fp16(&[rows, context + rows], "mask")?;
+    let (bucket_output, options) = match output_kind {
+        OutputKind::Tokens => {
+            let output_tokens = ReusableArray::new_int32(&[1, 1, rows - 1], "tokens")?;
+            let options = build_output_options(&[("tokens", output_tokens.array())]);
+            (BucketOutput::Tokens(output_tokens), options)
+        }
+        OutputKind::HiddenStates => {
+            let output_hidden =
+                ReusableArray::new_fp16(&[1, anchor_width, 1, rows - 1], "draft_hidden")?;
+            let options = build_output_options(&[("draft_hidden", output_hidden.array())]);
+            (BucketOutput::HiddenStates(output_hidden), options)
+        }
+    };
+    let provider = build_input_provider(
+        &[
+            ("features", input_features.feature_value()),
+            ("write", input_write.feature_value()),
+            ("ctx_cos", input_ctx_cos.feature_value()),
+            ("ctx_sin", input_ctx_sin.feature_value()),
+            ("anchor", input_anchor.feature_value()),
+            ("q_cos", input_q_cos.feature_value()),
+            ("q_sin", input_q_sin.feature_value()),
+            ("mask", input_mask.feature_value()),
+        ],
+        "ANE draft",
+    )?;
+
+    Ok(ProposeBucket {
+        rows,
+        width: anchor_width,
+        output_kind,
+        model,
+        input_features,
+        input_write,
+        input_ctx_cos,
+        input_ctx_sin,
+        input_anchor,
+        input_q_cos,
+        input_q_sin,
+        input_mask,
+        _output: bucket_output,
+        provider,
+        options,
+    })
 }
 
 fn open_ingest_function(
@@ -245,6 +384,7 @@ fn validate_shape(
     model: &MLModel,
     context: usize,
     rows: usize,
+    output_kind: OutputKind,
     profile: &DFlashProfile,
 ) -> Result<()> {
     let feature_width = profile
@@ -263,13 +403,33 @@ fn validate_shape(
             ("mask", &[rows, context + rows]),
         ],
         "ANE draft",
-    )
+    )?;
+    let (out_name, expected_dims): (&str, Vec<usize>) = match output_kind {
+        OutputKind::Tokens => ("tokens", vec![1, 1, rows - 1]),
+        OutputKind::HiddenStates => ("draft_hidden", vec![1, profile.width, 1, rows - 1]),
+    };
+    let description = unsafe { model.modelDescription() };
+    let outputs = unsafe { description.outputDescriptionsByName() };
+    let feature = outputs
+        .objectForKey(&NSString::from_str(out_name))
+        .with_context(|| format!("ANE draft lacks {out_name} output"))?;
+    let constraint = unsafe { feature.multiArrayConstraint() }
+        .with_context(|| format!("ANE draft {out_name} output is not an array"))?;
+    let shape = unsafe { constraint.shape() };
+    if shape.len() != expected_dims.len()
+        || expected_dims
+            .iter()
+            .enumerate()
+            .any(|(index, &size)| shape.objectAtIndex(index).unsignedIntegerValue() != size)
+    {
+        bail!("ANE draft {out_name} output shape does not match the session");
+    }
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::coreml_common::read_fp16_output_as_f32;
     use half::f16;
 
     #[test]

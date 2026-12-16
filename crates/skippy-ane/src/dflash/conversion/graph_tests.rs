@@ -122,16 +122,32 @@ fn builds_non_qwen_graph_with_optional_post_norms_and_output_scale() {
         &[("token_embd.weight".into(), vec![12, 8])],
     );
     let pair = Pair::open(&draft, &target, 8).unwrap();
-    let mask = pair
-        .target_embeddings(&temp.path().join("embeddings.f16"))
-        .unwrap();
-    let mut weights = Weights::create(&pair, &temp.path().join("weights.bin")).unwrap();
-    let spec = graph::build(&mut weights, &mask, 8, 3, Some(6), &pair.profile).unwrap();
-    weights.finish().unwrap();
+    let mask = pair.mask_embedding_row().unwrap();
+    let baked_weights_path = temp.path().join("baked_weights.bin");
+    let mut baked_weights = Weights::create(&pair, &baked_weights_path).unwrap();
+    let (spec, buckets) = graph::build(
+        &mut baked_weights,
+        &mask,
+        8,
+        3,
+        &[5],
+        Some(6),
+        crate::DFlashHeadMode::Baked(crate::WeightQuant::Int8PerChannel),
+        crate::WeightQuant::Int8PerChannel,
+        &pair.profile,
+    )
+    .unwrap();
+    baked_weights.finish().unwrap();
+    assert_eq!(buckets.len(), 2);
+    assert_eq!(buckets[0].function_name, "main");
+    assert_eq!(buckets[0].rows, 3);
+    assert_eq!(buckets[1].function_name, "propose_5");
+    assert_eq!(buckets[1].rows, 5);
     for name in [
         "block_0_attn_post_norm",
         "block_1_ffn_post_norm",
         "block_1_output_scaled",
+        "tokens",
     ] {
         assert!(
             spec.windows(name.len())
@@ -142,5 +158,54 @@ fn builds_non_qwen_graph_with_optional_post_norms_and_output_scale() {
     let decoded = mil_spec::proto::decode(&spec).unwrap();
     let prog = decoded.msg(502).unwrap();
     let fn_names: Vec<_> = prog.map_entries(2).into_iter().map(|(k, _)| k).collect();
-    assert_eq!(fn_names, vec!["ingest".to_string(), "main".to_string()]);
+    assert_eq!(
+        fn_names,
+        vec![
+            "ingest".to_string(),
+            "main".to_string(),
+            "propose_5".to_string()
+        ]
+    );
+
+    let body_weights_path = temp.path().join("body_weights.bin");
+    let mut body_weights = Weights::create(&pair, &body_weights_path).unwrap();
+    let (body_spec, body_buckets) = graph::build(
+        &mut body_weights,
+        &mask,
+        8,
+        3,
+        &[5],
+        Some(6),
+        crate::DFlashHeadMode::BodyOnly,
+        crate::WeightQuant::Int8PerChannel,
+        &pair.profile,
+    )
+    .unwrap();
+    body_weights.finish().unwrap();
+    assert_eq!(body_buckets.len(), 2);
+    assert!(
+        body_spec
+            .windows("draft_hidden".len())
+            .any(|window| window == b"draft_hidden"),
+        "body_only graph must output draft_hidden"
+    );
+    for absent in [
+        b"\"tokens\"".as_slice(),
+        b"head_0".as_slice(),
+        b"\"logits\"".as_slice(),
+    ] {
+        assert!(
+            !body_spec
+                .windows(absent.len())
+                .any(|window| window == absent),
+            "body_only graph must not emit {}",
+            String::from_utf8_lossy(absent)
+        );
+    }
+    let baked_len = std::fs::metadata(&baked_weights_path).unwrap().len();
+    let body_len = std::fs::metadata(&body_weights_path).unwrap().len();
+    assert!(
+        baked_len > body_len + (12 * 8),
+        "body_only weights ({body_len}) should omit lm_head from baked ({baked_len})"
+    );
 }

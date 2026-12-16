@@ -59,6 +59,23 @@ impl Pair {
         }
     }
 
+    pub(super) fn mask_embedding_row(&self) -> Result<Vec<f32>> {
+        let profile = &self.profile;
+        let file = if self.draft.tensor("token_embd.weight").is_some() {
+            &self.draft
+        } else {
+            &self.target
+        };
+        crate::dflash::gguf_rows::GgufRowMatrix::read_row_f32_from_file(
+            file,
+            "token_embd.weight",
+            profile.mask_token,
+            profile.vocabulary,
+            profile.width,
+            profile.embedding_scale,
+        )
+    }
+
     pub(super) fn target_embeddings(&self, path: &Path) -> Result<Vec<f32>> {
         let profile = &self.profile;
         let mut values = self.embedding_tensor()?;

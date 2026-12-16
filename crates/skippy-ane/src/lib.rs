@@ -1,6 +1,10 @@
 //! Apple Neural Engine integration for Skippy workloads.
 
+use std::num::NonZeroUsize;
+use std::str::FromStr;
 use std::sync::OnceLock;
+
+use serde::{Deserialize, Serialize};
 
 #[cfg(target_os = "macos")]
 mod coreml_common;
@@ -10,6 +14,70 @@ mod mil_common;
 pub mod dflash;
 pub mod ffn_prefill;
 pub mod target_verifier;
+
+/// Weight storage representation for Core ML ANE constant tensors.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WeightQuant {
+    #[default]
+    Int8PerChannel,
+    Lut4PerChannel,
+    Int4Blockwise {
+        group_size: NonZeroUsize,
+    },
+}
+
+impl FromStr for WeightQuant {
+    type Err = String;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        match value {
+            "int8" | "int8_per_channel" => Ok(Self::Int8PerChannel),
+            "lut4" | "lut4_per_channel" => Ok(Self::Lut4PerChannel),
+            "q4_32" | "int4_block32" => Ok(Self::Int4Blockwise {
+                group_size: NonZeroUsize::new(32).expect("32 is non-zero"),
+            }),
+            other => Err(format!(
+                "unsupported weight quant '{other}' (expected int8, lut4, or q4_32)"
+            )),
+        }
+    }
+}
+
+/// Whether DFlash projects logits inside Core ML or emits normalized hidden states
+/// (`body_only`) for projection against the already-resident target LM head.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "mode", content = "quant", rename_all = "snake_case")]
+pub enum DFlashHeadMode {
+    Baked(WeightQuant),
+    BodyOnly,
+}
+
+impl Default for DFlashHeadMode {
+    fn default() -> Self {
+        Self::Baked(WeightQuant::Int8PerChannel)
+    }
+}
+
+/// Separate weight quantisation selection for DFlash draft head and body.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DFlashQuantConfig {
+    #[serde(default)]
+    pub head: WeightQuant,
+    #[serde(default)]
+    pub body: WeightQuant,
+}
+
+impl DFlashQuantConfig {
+    /// Converts this quantisation pair into a [`DFlashHeadMode`].
+    pub const fn head_mode(self, body_only: bool) -> DFlashHeadMode {
+        if body_only {
+            DFlashHeadMode::BodyOnly
+        } else {
+            DFlashHeadMode::Baked(self.head)
+        }
+    }
+}
 
 /// Observer for process-wide ANE execution spans (`ane.*`).
 pub trait SpanObserver: Send + Sync {
