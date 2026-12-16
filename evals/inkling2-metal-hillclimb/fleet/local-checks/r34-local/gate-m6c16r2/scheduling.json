@@ -1,0 +1,10 @@
+{
+ "INKLING2_DEPTH_SWEEP": "0",
+ "INKLING2_SWEEP_EXTRA_DEPTH": "0",
+ "spec_env_source": "recovery-src/specs/m6bns-c16-m6b.json (INKLING2_SWEEP_EXTRA unchanged by r2)",
+ "sweep_extra_sha256": "0bf2a734cfa6041b79f2e4e823bf3042fa27d3f8636c71141b3ae32ef1a58ddf",
+ "switches": [
+  "SKIPPY_PIPELAT=1",
+  "SKIPPY_OPUNFUSED=1"
+ ]
+}

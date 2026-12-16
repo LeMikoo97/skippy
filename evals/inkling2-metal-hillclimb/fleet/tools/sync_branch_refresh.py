@@ -81,7 +81,8 @@ LOCAL_CHECKS = {'r29-local': ('run.sh', 'correctness1.log', 'correctness2.log',
                 'r34-local/gate-m6c14': ('run.sh', 'correctness.log'),
                 'r34-local/gate-m6c15': ('run.sh', 'correctness.log'),
                 'r34-local/gate-m6c15b': ('run.sh', 'correctness.log'),
-                'r34-local/gate-m6c16': ('correctness.log',),   # the round-48 gate (tools/gate_c16.py is carried with the tools): its log
+                'r34-local/gate-m6c16': ('correctness.log',),
+                'r34-local/gate-m6c16r2': ('correctness.log', 'scheduling.json'),   # the round-48 r2 gate (tools/gate_c16r2.py): its log and sidecar   # the round-48 gate (tools/gate_c16.py is carried with the tools): its log
                 # the round-36 r0 gate (the job's configuration with one repetition and a one-minute sustained warm-up): the runner only - the
                 # passing log is NOT carried: its 'state' lines name the processes of the local machine (the derived harness is in the bundle)
                 'r36-local/gate': ('run.sh',),

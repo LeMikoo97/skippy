@@ -1,0 +1,13 @@
+ok - 1 the bundle run_ab_sync.sh equals its BUNDLE.tar.xz member (sha256 0285967621211df5) and the first gate still ends GATE_RUN_EXIT 0: GATE_RUN_EXIT 0 2026-12-16T13:04:29Z
+ok - 2a the depth-sweep assignment and guard occur exactly once each, in that order, before the records comment
+ok - 2b the extracted if-part (the harness assignment and guard up to the records comment, closed with fi) passes bash -n
+ok - 3 /bin/bash: under the FIRST spec env (INKLING2_DEPTH_SWEEP empty) the if-part schedules NO run at all: 0 runs 
+ok - 3 /opt/homebrew/bin/bash: under the FIRST spec env (INKLING2_DEPTH_SWEEP empty) the if-part schedules NO run at all: 0 runs 
+ok - 4a /bin/bash: under the r2 env (INKLING2_DEPTH_SWEEP 0) the if-part schedules sweep-x-unf-d0 and sweep-x-unf-d0-r2 ONCE each at depth 0: warmup-sweep depth=7 sweep-d0 depth=0 sweep-d0-r2 depth=0 sweep-d0-r3 depth=0 sweep-x-unf-d0 depth=0 sweep-x-unf-d0-r2 depth=0
+ok - 4b /bin/bash: both instrumented runs carry SKIPPY_PIPELAT=1 and SKIPPY_OPUNFUSED=1 and GGML_METAL_C6_DISPATCH=1 as whole env items
+ok - 4a /opt/homebrew/bin/bash: under the r2 env (INKLING2_DEPTH_SWEEP 0) the if-part schedules sweep-x-unf-d0 and sweep-x-unf-d0-r2 ONCE each at depth 0: warmup-sweep depth=7 sweep-d0 depth=0 sweep-d0-r2 depth=0 sweep-d0-r3 depth=0 sweep-x-unf-d0 depth=0 sweep-x-unf-d0-r2 depth=0
+ok - 4b /opt/homebrew/bin/bash: both instrumented runs carry SKIPPY_PIPELAT=1 and SKIPPY_OPUNFUSED=1 and GGML_METAL_C6_DISPATCH=1 as whole env items
+ok - 5 the reader tools/m6bns_unfused.py self-tests (rc 0, SELFTEST OK): SELFTEST OK {"est_ms_per_step_matched": 2.912, "kinds": 954,
+r48-c16r2-local-gate: verdict rc=0
+GATE VERDICT PASS 2026-12-16T14:35:19Z (10 checks, 0 failed): the harness of 58f0be0e2673 schedules the unf arm under the r2 env and not under the first env; no binary built, no speed measured
+GATE_RUN_EXIT 0 2026-12-16T14:35:19Z
