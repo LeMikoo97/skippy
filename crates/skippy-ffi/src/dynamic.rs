@@ -19,13 +19,14 @@ use crate::{
     MtmdDecoderPos, MtmdGenAudioInfo, MtmdHelperBitmapWrapper, MtmdHelperDecodeBudget,
     MtmdHelperGenAudio, MtmdHelperGenAudioInput, MtmdHelperInitOpt, MtmdHelperVideo,
     MtmdInputChunkType, MtmdInputChunks, MtmdInputText, NativeMtpDraft, NativeRuntimeLoadError,
-    NgramCache, Opaque, ReceiptAnchor, ReceiptGlueRequest, ReceiptMemoryFn, ReceiptReplayStep,
-    ReceiptStateFn, ReceiptUbatchFn, RuntimeConfig, SamplingConfig, Session,
+    NgramCache, Opaque, OutputHeadProjector, ReceiptAnchor, ReceiptGlueRequest, ReceiptMemoryFn,
+    ReceiptReplayStep, ReceiptStateFn, ReceiptUbatchFn, RuntimeConfig, SamplingConfig, Session,
     SkippyDecodeStepSampledMtpFn, SkippyModelAttachMtpDraftModelFn,
-    SkippySessionExportResidentFullStateFn, StagePlan, StagePlanDescV1, StagePlanProfileDescV1,
-    StagePlanStateDescV1, StagePlanStringRefV1, StagePlanValueDescV1, StagePlanValueKind,
-    StagePlanner, StagePlannerConfigV1, Status, SystemOneSlot, TensorInfo, TokenLogprobs,
-    TokenSignal, WorkloadInfoV1, runtime_abi_supported,
+    SkippyOutputHeadProjectorArgmaxFn, SkippyOutputHeadProjectorCreateFn,
+    SkippyOutputHeadProjectorFreeFn, SkippySessionExportResidentFullStateFn, StagePlan,
+    StagePlanDescV1, StagePlanProfileDescV1, StagePlanStateDescV1, StagePlanStringRefV1,
+    StagePlanValueDescV1, StagePlanValueKind, StagePlanner, StagePlannerConfigV1, Status,
+    SystemOneSlot, TensorInfo, TokenLogprobs, TokenSignal, WorkloadInfoV1, runtime_abi_supported,
 };
 
 static SYMBOLS: OnceLock<Symbols> = OnceLock::new();
@@ -686,6 +687,33 @@ pub fn skippy_session_export_resident_full_state_fn()
     })
 }
 
+pub fn skippy_output_head_projector_create_fn() -> Option<SkippyOutputHeadProjectorCreateFn> {
+    static CACHE: OnceLock<Option<SkippyOutputHeadProjectorCreateFn>> = OnceLock::new();
+    *CACHE.get_or_init(|| {
+        symbols().lookup_optional::<SkippyOutputHeadProjectorCreateFn>(
+            b"skippy_output_head_projector_create\0",
+        )
+    })
+}
+
+pub fn skippy_output_head_projector_free_fn() -> Option<SkippyOutputHeadProjectorFreeFn> {
+    static CACHE: OnceLock<Option<SkippyOutputHeadProjectorFreeFn>> = OnceLock::new();
+    *CACHE.get_or_init(|| {
+        symbols().lookup_optional::<SkippyOutputHeadProjectorFreeFn>(
+            b"skippy_output_head_projector_free\0",
+        )
+    })
+}
+
+pub fn skippy_output_head_projector_argmax_fn() -> Option<SkippyOutputHeadProjectorArgmaxFn> {
+    static CACHE: OnceLock<Option<SkippyOutputHeadProjectorArgmaxFn>> = OnceLock::new();
+    *CACHE.get_or_init(|| {
+        symbols().lookup_optional::<SkippyOutputHeadProjectorArgmaxFn>(
+            b"skippy_output_head_projector_argmax\0",
+        )
+    })
+}
+
 pub fn skippy_model_open_from_parts_with_events_fn() -> Option<SkippyModelOpenFromPartsWithEventsFn>
 {
     static CACHE: OnceLock<Option<SkippyModelOpenFromPartsWithEventsFn>> = OnceLock::new();
@@ -847,6 +875,51 @@ pub unsafe fn skippy_session_export_resident_full_state(
             output,
             output_capacity,
             out_bytes,
+            out_error,
+        )
+    }
+}
+
+#[allow(clippy::missing_safety_doc)]
+pub unsafe fn skippy_output_head_projector_create(
+    target_ctx: *const crate::bindings::skippy::llama_context,
+    out_projector: *mut *mut OutputHeadProjector,
+    out_error: *mut *mut Error,
+) -> Status {
+    let Some(function) = skippy_output_head_projector_create_fn() else {
+        return Status::Unsupported;
+    };
+    unsafe { function(target_ctx, out_projector, out_error) }
+}
+
+#[allow(clippy::missing_safety_doc)]
+pub unsafe fn skippy_output_head_projector_free(projector: *mut OutputHeadProjector) {
+    if let Some(function) = skippy_output_head_projector_free_fn() {
+        unsafe { function(projector) };
+    }
+}
+
+#[allow(clippy::missing_safety_doc)]
+pub unsafe fn skippy_output_head_projector_argmax(
+    projector: *mut OutputHeadProjector,
+    hidden_states: *const f32,
+    row_count: usize,
+    hidden_width: usize,
+    out_tokens: *mut i32,
+    out_token_capacity: usize,
+    out_error: *mut *mut Error,
+) -> Status {
+    let Some(function) = skippy_output_head_projector_argmax_fn() else {
+        return Status::Unsupported;
+    };
+    unsafe {
+        function(
+            projector,
+            hidden_states,
+            row_count,
+            hidden_width,
+            out_tokens,
+            out_token_capacity,
             out_error,
         )
     }

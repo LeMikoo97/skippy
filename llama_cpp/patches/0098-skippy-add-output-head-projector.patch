@@ -1,0 +1,406 @@
+From a627047641fa2124f500939df1aa4bb3262bb928 Mon Sep 17 00:00:00 2001
+From: Skippy CI <ci@skippy.local>
+Date: Thu, 17 Dec 2026 04:23:36 +1100
+Subject: [PATCH] skippy: add output head projector
+
+---
+ include/skippy/speculative_decoding.h |  21 ++
+ src/skippy/speculative_decoding.cpp   | 339 ++++++++++++++++++++++++++
+ 2 files changed, 360 insertions(+)
+
+diff --git a/include/skippy/speculative_decoding.h b/include/skippy/speculative_decoding.h
+index 0b5994482..73d1598f1 100644
+--- a/include/skippy/speculative_decoding.h
++++ b/include/skippy/speculative_decoding.h
+@@ -13,6 +13,7 @@ extern "C" {
+ #endif
+ 
+ struct skippy_ngram_cache;
++struct skippy_output_head_projector;
+ 
+ #define SKIPPY_NATIVE_MTP_MAX_DRAFT_TOKENS 8
+ 
+@@ -64,6 +65,26 @@ SKIPPY_COMMON_API enum skippy_status skippy_ngram_cache_draft(
+         size_t * out_token_count,
+         struct skippy_error ** out_error);
+ 
++/** @brief Creates an output-head argmax projector from a target context's output (or tied embedding) weights. */
++SKIPPY_COMMON_API enum skippy_status skippy_output_head_projector_create(
++        const struct llama_context * target_ctx,
++        struct skippy_output_head_projector ** out_projector,
++        struct skippy_error ** out_error);
++
++/** @brief Releases an output-head argmax projector. */
++SKIPPY_COMMON_API void skippy_output_head_projector_free(
++        struct skippy_output_head_projector * projector);
++
++/** @brief Projects `[row_count, hidden_width]` F32 hidden states to argmax token IDs. */
++SKIPPY_COMMON_API enum skippy_status skippy_output_head_projector_argmax(
++        struct skippy_output_head_projector * projector,
++        const float * hidden_states,
++        size_t row_count,
++        size_t hidden_width,
++        llama_token * out_tokens,
++        size_t out_token_capacity,
++        struct skippy_error ** out_error);
++
+ #ifdef __cplusplus
+ }
+ #endif
+diff --git a/src/skippy/speculative_decoding.cpp b/src/skippy/speculative_decoding.cpp
+index 3fb86667d..6676e0bde 100644
+--- a/src/skippy/speculative_decoding.cpp
++++ b/src/skippy/speculative_decoding.cpp
+@@ -22,6 +22,14 @@
+ #include <utility>
+ #include <vector>
+ 
++#include "llama-model.h"
++#include "ggml-alloc.h"
++#include "ggml-backend.h"
++#include "ggml-cpu.h"
++
++#include <memory>
++#include <mutex>
++
+ thread_local skippy_session * g_skippy_external_decode_session = nullptr;
+ 
+ const float * skippy_mtp_input_embeddings_from_activation_frame(
+@@ -675,3 +683,334 @@ enum skippy_status skippy_mtp_propose_after_row(
+     session->n_past = verified_end;
+     return status;
+ }
++
++struct skippy_output_head_projector {
++    std::mutex mutex;
++    struct ggml_tensor * output_w = nullptr;
++    int64_t n_embd = 0;
++    int64_t n_vocab = 0;
++    ggml_backend_t backend = nullptr;
++    ggml_gallocr_t gallocr = nullptr;
++    bool use_device_argmax = false;
++
++    struct ggml_context * graph_ctx = nullptr;
++    struct ggml_cgraph * graph = nullptr;
++    struct ggml_tensor * inp = nullptr;
++    struct ggml_tensor * logits = nullptr;
++    struct ggml_tensor * argmax = nullptr;
++    size_t cached_row_count = 0;
++    std::vector<float> host_logits;
++
++    ~skippy_output_head_projector() {
++        if (graph_ctx != nullptr) {
++            ggml_free(graph_ctx);
++            graph_ctx = nullptr;
++        }
++        if (gallocr != nullptr) {
++            ggml_gallocr_free(gallocr);
++            gallocr = nullptr;
++        }
++        if (backend != nullptr) {
++            ggml_backend_free(backend);
++            backend = nullptr;
++        }
++    }
++};
++
++namespace {
++
++struct skippy_output_head_graph {
++    struct ggml_context * ctx = nullptr;
++    struct ggml_cgraph * graph = nullptr;
++    struct ggml_tensor * inp = nullptr;
++    struct ggml_tensor * logits = nullptr;
++    struct ggml_tensor * argmax = nullptr;
++
++    skippy_output_head_graph() = default;
++    skippy_output_head_graph(const skippy_output_head_graph &) = delete;
++    skippy_output_head_graph & operator=(const skippy_output_head_graph &) = delete;
++
++    ~skippy_output_head_graph() {
++        if (ctx != nullptr) {
++            ggml_free(ctx);
++        }
++    }
++};
++
++static bool skippy_output_head_graph_build(
++        struct ggml_tensor * output_w,
++        size_t row_count,
++        bool build_argmax,
++        skippy_output_head_graph & out) {
++    const size_t ctx_size = ggml_tensor_overhead()*8 + ggml_graph_overhead();
++    struct ggml_init_params params = { ctx_size, nullptr, true };
++    out.ctx = ggml_init(params);
++    if (out.ctx == nullptr) {
++        return false;
++    }
++    out.inp = ggml_new_tensor_2d(
++            out.ctx, GGML_TYPE_F32, output_w->ne[0], static_cast<int64_t>(row_count));
++    if (out.inp == nullptr) {
++        return false;
++    }
++    ggml_set_input(out.inp);
++    out.logits = ggml_mul_mat(out.ctx, output_w, out.inp);
++    if (out.logits == nullptr) {
++        return false;
++    }
++    out.argmax = build_argmax ? ggml_argmax(out.ctx, out.logits) : nullptr;
++    if (build_argmax && out.argmax == nullptr) {
++        return false;
++    }
++    struct ggml_tensor * output = out.argmax != nullptr ? out.argmax : out.logits;
++    ggml_set_output(output);
++    out.graph = ggml_new_graph(out.ctx);
++    if (out.graph == nullptr) {
++        return false;
++    }
++    ggml_build_forward_expand(out.graph, output);
++    return true;
++}
++
++static enum skippy_status skippy_output_head_projector_ensure_graph(
++        skippy_output_head_projector * projector,
++        size_t row_count,
++        struct skippy_error ** out_error) {
++    if (projector->cached_row_count == row_count && projector->graph != nullptr) {
++        return SKIPPY_STATUS_OK;
++    }
++    if (projector->graph_ctx != nullptr) {
++        ggml_free(projector->graph_ctx);
++        projector->graph_ctx = nullptr;
++    }
++    projector->graph = nullptr;
++    projector->inp = nullptr;
++    projector->logits = nullptr;
++    projector->argmax = nullptr;
++    projector->cached_row_count = 0;
++
++    skippy_output_head_graph next;
++    if (!skippy_output_head_graph_build(
++                projector->output_w, row_count, projector->use_device_argmax, next)) {
++        skippy_set_error(out_error, SKIPPY_STATUS_RUNTIME_ERROR,
++                "failed to build output head projection graph");
++        return SKIPPY_STATUS_RUNTIME_ERROR;
++    }
++    if (!ggml_gallocr_reserve(projector->gallocr, next.graph) ||
++            !ggml_gallocr_alloc_graph(projector->gallocr, next.graph)) {
++        skippy_set_error(out_error, SKIPPY_STATUS_RUNTIME_ERROR,
++                "failed to allocate output head projection graph");
++        return SKIPPY_STATUS_RUNTIME_ERROR;
++    }
++    projector->graph_ctx = std::exchange(next.ctx, nullptr);
++    projector->graph = next.graph;
++    projector->inp = next.inp;
++    projector->logits = next.logits;
++    projector->argmax = next.argmax;
++    projector->cached_row_count = row_count;
++    return SKIPPY_STATUS_OK;
++}
++
++} // namespace
++
++enum skippy_status skippy_output_head_projector_create(
++        const struct llama_context * target_ctx,
++        struct skippy_output_head_projector ** out_projector,
++        struct skippy_error ** out_error) {
++    if (out_projector != nullptr) {
++        *out_projector = nullptr;
++    }
++    if (target_ctx == nullptr || out_projector == nullptr) {
++        skippy_set_error(out_error, SKIPPY_STATUS_INVALID_ARGUMENT,
++                "target_ctx and out_projector must not be null");
++        return SKIPPY_STATUS_INVALID_ARGUMENT;
++    }
++
++    enum skippy_status status = SKIPPY_STATUS_OK;
++    const bool ok = skippy_contain_native_failure(out_error, [&]() {
++        const llama_model & model = target_ctx->get_model();
++        struct ggml_tensor * output_w = model.output != nullptr ? model.output : model.tok_embd;
++        if (output_w == nullptr) {
++            skippy_set_error(out_error, SKIPPY_STATUS_INVALID_ARGUMENT,
++                    "target model has neither output nor token embedding weights");
++            status = SKIPPY_STATUS_INVALID_ARGUMENT;
++            return;
++        }
++        if (output_w->buffer == nullptr) {
++            skippy_set_error(out_error, SKIPPY_STATUS_INVALID_ARGUMENT,
++                    "target output weight tensor has no backend buffer");
++            status = SKIPPY_STATUS_INVALID_ARGUMENT;
++            return;
++        }
++        if (output_w->ne[0] <= 0 || output_w->ne[1] <= 0 ||
++                output_w->ne[2] != 1 || output_w->ne[3] != 1 ||
++                output_w->ne[1] > std::numeric_limits<llama_token>::max()) {
++            skippy_set_error(out_error, SKIPPY_STATUS_INVALID_ARGUMENT,
++                    "target output weight tensor does not have a valid 2D vocabulary shape");
++            status = SKIPPY_STATUS_INVALID_ARGUMENT;
++            return;
++        }
++
++        skippy_output_head_graph probe;
++        if (!skippy_output_head_graph_build(output_w, 1, true, probe)) {
++            skippy_set_error(out_error, SKIPPY_STATUS_RUNTIME_ERROR,
++                    "failed to build output head backend probe graph");
++            status = SKIPPY_STATUS_RUNTIME_ERROR;
++            return;
++        }
++
++        ggml_backend_buffer_type_t weight_buft = ggml_backend_buffer_get_type(output_w->buffer);
++        ggml_backend_dev_t dev = weight_buft != nullptr ? ggml_backend_buft_get_device(weight_buft) : nullptr;
++        ggml_backend_t backend = dev != nullptr ? ggml_backend_dev_init(dev, nullptr) : nullptr;
++        if (backend != nullptr &&
++                (!ggml_backend_supports_buft(backend, weight_buft) ||
++                 !ggml_backend_supports_op(backend, probe.logits))) {
++            ggml_backend_free(backend);
++            backend = nullptr;
++        }
++        if (backend == nullptr) {
++            backend = ggml_backend_cpu_init();
++            if (backend != nullptr &&
++                    (!ggml_backend_supports_buft(backend, weight_buft) ||
++                     !ggml_backend_supports_op(backend, probe.logits))) {
++                ggml_backend_free(backend);
++                backend = nullptr;
++            }
++        }
++        if (backend == nullptr) {
++            skippy_set_error(out_error, SKIPPY_STATUS_RUNTIME_ERROR,
++                    "no ggml backend supports the target output weight buffer and mul_mat");
++            status = SKIPPY_STATUS_RUNTIME_ERROR;
++            return;
++        }
++
++        auto projector = std::make_unique<skippy_output_head_projector>();
++        projector->output_w = output_w;
++        projector->n_embd = output_w->ne[0];
++        projector->n_vocab = output_w->ne[1];
++        projector->backend = backend;
++        projector->use_device_argmax = ggml_backend_supports_op(backend, probe.argmax);
++
++        ggml_backend_buffer_type_t default_buft = ggml_backend_get_default_buffer_type(backend);
++        projector->gallocr = default_buft != nullptr ? ggml_gallocr_new(default_buft) : nullptr;
++        if (projector->gallocr == nullptr) {
++            skippy_set_error(out_error, SKIPPY_STATUS_RUNTIME_ERROR,
++                    "failed to create ggml graph allocator for output head projector");
++            status = SKIPPY_STATUS_RUNTIME_ERROR;
++            return;
++        }
++
++        status = skippy_output_head_projector_ensure_graph(projector.get(), 1, out_error);
++        if (status != SKIPPY_STATUS_OK) {
++            return;
++        }
++
++        *out_projector = projector.release();
++    });
++    if (!ok) {
++        return SKIPPY_STATUS_RUNTIME_ERROR;
++    }
++    if (status != SKIPPY_STATUS_OK) {
++        return status;
++    }
++    return skippy_success(out_error);
++}
++
++void skippy_output_head_projector_free(struct skippy_output_head_projector * projector) {
++    delete projector;
++}
++
++enum skippy_status skippy_output_head_projector_argmax(
++        struct skippy_output_head_projector * projector,
++        const float * hidden_states,
++        size_t row_count,
++        size_t hidden_width,
++        llama_token * out_tokens,
++        size_t out_token_capacity,
++        struct skippy_error ** out_error) {
++    if (projector == nullptr) {
++        skippy_set_error(out_error, SKIPPY_STATUS_INVALID_ARGUMENT,
++                "output head projector must not be null");
++        return SKIPPY_STATUS_INVALID_ARGUMENT;
++    }
++    if (hidden_width != static_cast<size_t>(projector->n_embd)) {
++        skippy_set_error(out_error, SKIPPY_STATUS_INVALID_ARGUMENT,
++                "hidden_width does not match target output weight width");
++        return SKIPPY_STATUS_INVALID_ARGUMENT;
++    }
++    if (out_token_capacity < row_count) {
++        skippy_set_error(out_error, SKIPPY_STATUS_INVALID_ARGUMENT,
++                "out_token_capacity is smaller than row_count");
++        return SKIPPY_STATUS_INVALID_ARGUMENT;
++    }
++    if (row_count == 0) {
++        return skippy_success(out_error);
++    }
++    if (hidden_states == nullptr || out_tokens == nullptr) {
++        skippy_set_error(out_error, SKIPPY_STATUS_INVALID_ARGUMENT,
++                "hidden_states and out_tokens must not be null");
++        return SKIPPY_STATUS_INVALID_ARGUMENT;
++    }
++    if (row_count > static_cast<size_t>(std::numeric_limits<int64_t>::max()) ||
++            hidden_width > std::numeric_limits<size_t>::max() / row_count ||
++            row_count * hidden_width > std::numeric_limits<size_t>::max() / sizeof(float)) {
++        skippy_set_error(out_error, SKIPPY_STATUS_INVALID_ARGUMENT,
++                "output head input dimensions overflow");
++        return SKIPPY_STATUS_INVALID_ARGUMENT;
++    }
++
++    enum skippy_status status = SKIPPY_STATUS_OK;
++    const bool ok = skippy_contain_native_failure(out_error, [&]() {
++        std::lock_guard<std::mutex> lock(projector->mutex);
++        status = skippy_output_head_projector_ensure_graph(projector, row_count, out_error);
++        if (status != SKIPPY_STATUS_OK) {
++            return;
++        }
++
++        const size_t input_bytes = row_count * hidden_width * sizeof(float);
++        ggml_backend_tensor_set(projector->inp, hidden_states, 0, input_bytes);
++
++        const enum ggml_status compute_status =
++                ggml_backend_graph_compute(projector->backend, projector->graph);
++        if (compute_status != GGML_STATUS_SUCCESS) {
++            skippy_set_error(out_error, SKIPPY_STATUS_RUNTIME_ERROR,
++                    "output head graph compute failed");
++            status = SKIPPY_STATUS_RUNTIME_ERROR;
++            return;
++        }
++
++        static_assert(sizeof(llama_token) == sizeof(int32_t), "llama_token must match int32_t");
++        if (projector->use_device_argmax) {
++            ggml_backend_tensor_get(
++                    projector->argmax, out_tokens, 0, row_count * sizeof(llama_token));
++            return;
++        }
++
++        const size_t n_vocab = static_cast<size_t>(projector->n_vocab);
++        projector->host_logits.resize(row_count * n_vocab);
++        ggml_backend_tensor_get(
++                projector->logits,
++                projector->host_logits.data(),
++                0,
++                projector->host_logits.size() * sizeof(float));
++        for (size_t row = 0; row < row_count; ++row) {
++            const float * logits_row = projector->host_logits.data() + row * n_vocab;
++            float best_score = -std::numeric_limits<float>::infinity();
++            size_t best_idx = 0;
++            for (size_t tok = 0; tok < n_vocab; ++tok) {
++                if (logits_row[tok] > best_score) {
++                    best_score = logits_row[tok];
++                    best_idx = tok;
++                }
++            }
++            out_tokens[row] = static_cast<llama_token>(best_idx);
++        }
++    });
++    if (!ok) {
++        return SKIPPY_STATUS_RUNTIME_ERROR;
++    }
++    if (status != SKIPPY_STATUS_OK) {
++        return status;
++    }
++    return skippy_success(out_error);
++}
+-- 
+2.54.0 (Apple Git-157)
+

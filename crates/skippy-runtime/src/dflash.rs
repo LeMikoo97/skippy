@@ -1016,6 +1016,7 @@ pub struct PreparedAneDFlashPropose {
     ane: Arc<Mutex<AneDraft>>,
     #[cfg(not(target_os = "macos"))]
     _uninhabited: std::convert::Infallible,
+    _model_owner: Option<Arc<crate::native::StageModelInner>>,
     seq_id: i32,
     lane_generation: u64,
     link_epoch: u64,
@@ -1423,6 +1424,7 @@ impl StageSession {
                 return Ok(PreparedDFlashPropose::PendingAne(
                     PreparedAneDFlashPropose {
                         ane,
+                        _model_owner: self._model_owner.clone(),
                         seq_id: link.seq_id,
                         lane_generation,
                         link_epoch: link.epoch,

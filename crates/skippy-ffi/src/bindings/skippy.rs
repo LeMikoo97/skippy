@@ -21,12 +21,17 @@ pub const SKIPPY_MAX_DRY_SEQUENCE_BREAKERS: u32 = 8;
 pub const SKIPPY_MAX_DRY_SEQUENCE_BREAKER_BYTES: u32 = 16;
 pub const SKIPPY_SAMPLING_FLAG_ENABLED: u32 = 1;
 pub const SKIPPY_SAMPLING_FLAG_IGNORE_EOS: u32 = 2;
+#[doc = " Record each sampled token's log-probability and top_logprobs alternatives (skippy/logprobs.h)."]
 pub const SKIPPY_SAMPLING_FLAG_LOGPROBS: u32 = 4;
+#[doc = " Draw each sampled token with a uniform derived from the seed and the token's position, over the\n kept candidates in token id order, so a receipt's client can replay the draw (skippy/receipts.h).\n Without it the chain ends in llama.cpp's `dist` sampler."]
 pub const SKIPPY_SAMPLING_FLAG_INDEXED_DRAW: u32 = 8;
 pub const SKIPPY_GLM_DSA_POLICY_PROFILE_NONE: u32 = 0;
 pub const SKIPPY_GLM_DSA_POLICY_PROFILE_V1: u32 = 1;
+#[doc = " @brief Sentinel for `skippy_runtime_config` tri-state fields: keep the derived default."]
 pub const SKIPPY_TRISTATE_AUTO: i32 = -1;
+#[doc = " @brief Sentinel for `skippy_runtime_config` tri-state fields: force false."]
 pub const SKIPPY_TRISTATE_FALSE: u32 = 0;
+#[doc = " @brief Sentinel for `skippy_runtime_config` tri-state fields: force true."]
 pub const SKIPPY_TRISTATE_TRUE: u32 = 1;
 pub const SKIPPY_STAGE_PLANNER_CONFIG_V1_ABI_VERSION: u32 = 1;
 pub const SKIPPY_STAGE_PLANNER_TENSOR_V1_ABI_VERSION: u32 = 1;
@@ -38,17 +43,21 @@ pub const SKIPPY_STAGE_PLAN_STATE_DESC_V1_ABI_VERSION: u32 = 1;
 pub const SKIPPY_STAGE_PLAN_MAX_DIMS: u32 = 4;
 pub const SKIPPY_NATIVE_MTP_MAX_DRAFT_TOKENS: u32 = 8;
 pub const SKIPPY_CACHEGEN_RECORD_V1_ABI_VERSION: u32 = 1;
+#[doc = " @brief Most alternatives recorded per token (OpenAI's top_logprobs limit)."]
 pub const SKIPPY_MAX_TOP_LOGPROBS: u32 = 20;
 pub const SKIPPY_WORKLOAD_INFO_V1_ABI_VERSION: u32 = 1;
 pub const SKIPPY_LAYA_INFO_V1_ABI_VERSION: u32 = 1;
 pub const SKIPPY_LAYA_QTYPE_COUNT: u32 = 3;
 pub const SKIPPY_LAYA_MEMORY_V1_ABI_VERSION: u32 = 1;
+#[doc = " Longest question sequence a Laya GGUF may declare (`laya.max_len`). A model\n declaring more is refused at open, because each pass builds dense attention\n masks over up to `max_len` tokens."]
 pub const SKIPPY_LAYA_MAX_SEQUENCE_TOKENS: u32 = 4096;
 pub const SKIPPY_CLEF_INFO_V1_ABI_VERSION: u32 = 1;
 pub const SKIPPY_ASR_INFO_V1_ABI_VERSION: u32 = 1;
 pub const SKIPPY_ASR_TRANSCRIBE_PARAMS_V1_ABI_VERSION: u32 = 1;
 pub const SKIPPY_ASR_SEGMENT_V1_ABI_VERSION: u32 = 1;
+#[doc = " Sample rate of the PCM that `skippy_asr_decode_audio` returns."]
 pub const SKIPPY_ASR_SAMPLE_RATE: u32 = 16000;
+#[doc = " Longest audio `skippy_asr_decode_audio` decodes and `skippy_asr_transcribe`\n accepts: 30 minutes. Compressed uploads can expand far beyond their size,\n so the bound is on decoded samples, not input bytes."]
 pub const SKIPPY_ASR_MAX_SAMPLES: u32 = 28800000;
 #[repr(C)]
 #[derive(Debug)]
@@ -1079,6 +1088,11 @@ unsafe extern "C" {
 pub struct skippy_ngram_cache {
     _unused: [u8; 0],
 }
+#[repr(C)]
+#[derive(Debug)]
+pub struct skippy_output_head_projector {
+    _unused: [u8; 0],
+}
 #[doc = " @brief A bounded native MTP proposal returned alongside target decoding."]
 #[repr(C)]
 #[derive(Debug, Copy, Clone, PartialEq)]
@@ -1130,6 +1144,30 @@ unsafe extern "C" {
         output_tokens: *mut llama_token,
         output_token_capacity: usize,
         out_token_count: *mut usize,
+        out_error: *mut *mut skippy_error,
+    ) -> skippy_status;
+}
+unsafe extern "C" {
+    #[doc = " @brief Creates an output-head argmax projector from a target context's output (or tied embedding) weights."]
+    pub fn skippy_output_head_projector_create(
+        target_ctx: *const llama_context,
+        out_projector: *mut *mut skippy_output_head_projector,
+        out_error: *mut *mut skippy_error,
+    ) -> skippy_status;
+}
+unsafe extern "C" {
+    #[doc = " @brief Releases an output-head argmax projector."]
+    pub fn skippy_output_head_projector_free(projector: *mut skippy_output_head_projector);
+}
+unsafe extern "C" {
+    #[doc = " @brief Projects `[row_count, hidden_width]` F32 hidden states to argmax token IDs."]
+    pub fn skippy_output_head_projector_argmax(
+        projector: *mut skippy_output_head_projector,
+        hidden_states: *const f32,
+        row_count: usize,
+        hidden_width: usize,
+        out_tokens: *mut llama_token,
+        out_token_capacity: usize,
         out_error: *mut *mut skippy_error,
     ) -> skippy_status;
 }

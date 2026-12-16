@@ -1,11 +1,11 @@
 //! ANE DFlash attachment and package selection.
 
 use std::path::Path;
-use std::ptr;
+use std::ptr::{self, NonNull};
 use std::sync::{Arc, Mutex};
 
 use anyhow::{Context, Result, bail};
-use skippy_ane::dflash::{AneDraft, PairedGguf};
+use skippy_ane::dflash::{AneDraft, OutputHeadProjector, PairedGguf};
 use skippy_ffi::Opaque;
 use skippy_ffi::llama_draft::LlamaDraftApi;
 
@@ -19,6 +19,89 @@ pub(super) fn requested(options: &DFlashDraftOptions, draft_path: &Path) -> bool
     options.device.as_deref() == Some("ANE")
         || std::env::var_os("SKIPPY_DFLASH_ANE_MODEL").is_some()
         || draft_path.extension().is_some_and(|e| e == "mlmodelc")
+}
+
+struct NativeOutputHeadProjector {
+    raw: NonNull<skippy_ffi::OutputHeadProjector>,
+    free_fn: skippy_ffi::SkippyOutputHeadProjectorFreeFn,
+    argmax_fn: skippy_ffi::SkippyOutputHeadProjectorArgmaxFn,
+    width: usize,
+}
+
+// SAFETY: `skippy_output_head_projector` synchronizes internal graph/backend
+// state with a native `std::mutex`, and `PreparedAneDFlashPropose` /
+// `StageModelInner` keep the target `llama_model` alive across proposals.
+unsafe impl Send for NativeOutputHeadProjector {}
+unsafe impl Sync for NativeOutputHeadProjector {}
+
+impl NativeOutputHeadProjector {
+    fn try_open(target_ctx: *mut Opaque, width: usize) -> Result<Option<Self>> {
+        let (Some(create_fn), Some(free_fn), Some(argmax_fn)) = (
+            skippy_ffi::skippy_output_head_projector_create_fn(),
+            skippy_ffi::skippy_output_head_projector_free_fn(),
+            skippy_ffi::skippy_output_head_projector_argmax_fn(),
+        ) else {
+            return Ok(None);
+        };
+        let mut raw = ptr::null_mut();
+        let mut error = ptr::null_mut();
+        let status = unsafe { (create_fn)(target_ctx.cast(), &mut raw, &mut error) };
+        if status == skippy_ffi::Status::Unsupported {
+            crate::error::free_error(error);
+            return Ok(None);
+        }
+        crate::error::ensure_ok(status, error)?;
+        let raw =
+            NonNull::new(raw).context("native runtime created a null output head projector")?;
+        Ok(Some(Self {
+            raw,
+            free_fn,
+            argmax_fn,
+            width,
+        }))
+    }
+}
+
+impl Drop for NativeOutputHeadProjector {
+    fn drop(&mut self) {
+        unsafe { (self.free_fn)(self.raw.as_ptr()) };
+    }
+}
+
+impl OutputHeadProjector for NativeOutputHeadProjector {
+    fn project_argmax(&self, hidden: &[f32], rows: usize, width: usize) -> Result<Vec<i32>> {
+        if width != self.width {
+            bail!("output head width {width} != target width {}", self.width);
+        }
+        let expected_hidden = rows
+            .checked_mul(width)
+            .context("output head hidden buffer overflow")?;
+        if hidden.len() != expected_hidden {
+            bail!(
+                "output head hidden buffer length {} != {}",
+                hidden.len(),
+                expected_hidden
+            );
+        }
+        if rows == 0 {
+            return Ok(Vec::new());
+        }
+        let mut tokens = vec![0_i32; rows];
+        let mut error = ptr::null_mut();
+        let status = unsafe {
+            (self.argmax_fn)(
+                self.raw.as_ptr(),
+                hidden.as_ptr(),
+                rows,
+                width,
+                tokens.as_mut_ptr(),
+                tokens.len(),
+                &mut error,
+            )
+        };
+        crate::error::ensure_ok(status, error)?;
+        Ok(tokens)
+    }
 }
 
 pub(super) fn open_ane_draft(
@@ -47,7 +130,7 @@ pub(super) fn open_ane_draft(
     let lanes = usize::try_from(config.lane_count.max(1)).context("lane count exceeds usize")?;
     let lanes_i32 = i32::try_from(lanes).context("lane count exceeds i32")?;
 
-    let ane = if draft_path.extension().is_some_and(|e| e == "mlmodelc") {
+    let mut ane = if draft_path.extension().is_some_and(|e| e == "mlmodelc") {
         let embeddings = std::env::var_os("SKIPPY_DFLASH_ANE_EMBEDDINGS");
         AneDraft::from_compiled(
             draft_path,
@@ -140,6 +223,19 @@ pub(super) fn open_ane_draft(
     let mask_token = i32::try_from(profile.mask_token).context("draft mask token exceeds i32")?;
     let causal = profile.causal;
 
+    let mut head_backend = "embedded";
+    if ane.is_body_only() {
+        head_backend = "gguf-cpu";
+        if let Some(projector) = NativeOutputHeadProjector::try_open(target_ctx, n_embd_target)? {
+            ane.set_output_projector(Arc::new(projector));
+            head_backend = "native";
+        } else {
+            write_native_log_note(
+                "dflash body-only ANE native output head projector unavailable; using GGUF CPU fallback",
+            );
+        }
+    }
+
     unsafe {
         for (&lid, &local) in target_layer_ids.iter().zip(&local_layers) {
             if local {
@@ -148,8 +244,9 @@ pub(super) fn open_ane_draft(
         }
     }
     write_native_log_note(format!(
-        "dflash draft attached variant={} block_size={} max_draft_tokens={} target_layers={:?} local_layers={:?} input_layer={:?} mask_token={} causal={causal} mrope=false",
+        "dflash draft attached variant={} head={} block_size={} max_draft_tokens={} target_layers={:?} local_layers={:?} input_layer={:?} mask_token={} causal={causal} mrope=false",
         DFlashVariant::DFlash.as_str(),
+        head_backend,
         block_size,
         max_draft_tokens,
         target_layer_ids,
