@@ -28,7 +28,7 @@ pub(crate) fn ensure_macos_15(label: &str) -> Result<()> {
     Ok(())
 }
 
-#[cfg(any(test, feature = "ane-scheduler"))]
+#[cfg(any(feature = "ane-scheduler", all(test, feature = "conversion")))]
 pub(crate) fn load_ane_model(path: &Path, label: &str) -> Result<Retained<MLModel>> {
     load_ane_function(path, None, label)
 }
@@ -130,7 +130,7 @@ impl ReusableArray {
         &self.value
     }
 
-    #[cfg(any(test, feature = "ane-scheduler"))]
+    #[cfg(any(feature = "ane-scheduler", all(test, feature = "conversion")))]
     pub(crate) fn write_f32_as_fp16(&self, src: &[f32]) -> Result<()> {
         if self.dtype != MLMultiArrayDataType::Float16 {
             bail!("expected Float16 array");

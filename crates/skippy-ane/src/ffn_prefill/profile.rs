@@ -1,13 +1,16 @@
 //! Profile, validated weights, and GGUF loader for dense SwiGLU FFN prefill.
 
+#[cfg(any(feature = "conversion", feature = "ane-scheduler"))]
 use std::fs::File;
 #[cfg(feature = "ane-scheduler")]
 use std::io::{BufReader, Read};
+#[cfg(any(feature = "conversion", feature = "ane-scheduler"))]
 use std::path::Path;
 
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 
+#[cfg(any(feature = "conversion", feature = "ane-scheduler"))]
 const WEIGHT_FILE_MAGIC: &[u8; 8] = b"SKPFN001";
 
 /// Static shape and normalization contract for one compiled FFN prefill tile.
