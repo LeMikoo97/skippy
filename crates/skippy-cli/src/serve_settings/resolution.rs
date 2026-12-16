@@ -189,7 +189,31 @@ impl ServeSettings {
                         || budget.as_u64().is_some_and(|bytes| bytes > 0),
                     "prefix-cache-checkpoint-ram requires auto or a positive fixed IEC budget"
                 );
+                anyhow::ensure!(
+                    spec.name != "prefix-cache-turn-persist-budget"
+                        || budget.as_u64().is_some_and(|bytes| bytes > 0),
+                    "prefix-cache-turn-persist-budget requires a positive fixed IEC budget"
+                );
                 budget
+            } else if spec.name == "prefix-cache-turn-persist-min-tokens" {
+                let tokens = value
+                    .as_u64()
+                    .or_else(|| value.as_str().and_then(|text| text.parse::<u64>().ok()))
+                    .context("prefix-cache-turn-persist-min-tokens must be a token count")?;
+                anyhow::ensure!(
+                    tokens > 0,
+                    "prefix-cache-turn-persist-min-tokens requires a positive token count"
+                );
+                Value::from(tokens)
+            } else if spec.name == "prefix-cache-turn-persistence" {
+                let mode = value
+                    .as_str()
+                    .context("prefix-cache-turn-persistence must be idle, turn-end, or off")?;
+                anyhow::ensure!(
+                    matches!(mode, "idle" | "turn-end" | "off"),
+                    "prefix-cache-turn-persistence must be idle, turn-end, or off"
+                );
+                Value::String(mode.into())
             } else if spec.name == "prefix-cache-retention-tokens" {
                 retention(value)?
             } else if spec.name == "batch-prefill-prompts" {

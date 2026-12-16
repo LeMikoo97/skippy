@@ -19,7 +19,8 @@ fn cache_representation_is_not_an_operator_setting() {
     }
 }
 use crate::cli::Command;
-use skippy_protocol::StageConfig;
+use skippy_protocol::{StageConfig, StageKvTurnPersistence};
+use std::num::NonZeroU64;
 
 fn parse_test(args: &[&str]) -> Result<Cli> {
     parse_with_environment(args.iter().map(OsString::from), |_| None)
@@ -883,6 +884,125 @@ fn prefix_cache_delta_capture_defaults_on_and_can_be_disabled() {
     let mut stage: StageConfig = serde_json::from_value(skippy_config::example_config()).unwrap();
     args.public.settings.apply_stage(&mut stage).unwrap();
     assert!(!stage.kv_cache.as_ref().unwrap().delta_capture);
+}
+
+#[test]
+fn prefix_cache_turn_persistence_defaults_to_idle_and_parses_every_variant() {
+    let example: StageConfig = serde_json::from_value(skippy_config::example_config()).unwrap();
+    assert!(
+        example.kv_cache.as_ref().is_none_or(|cache| {
+            cache.turn_persistence == StageKvTurnPersistence::Idle
+                && cache.turn_persist_min_tokens.is_none()
+                && cache.turn_persist_budget_bytes.is_none()
+        }),
+        "turn-end persistence is off and its limits unset by default"
+    );
+    for (text, expected) in [
+        ("idle", StageKvTurnPersistence::Idle),
+        ("turn-end", StageKvTurnPersistence::TurnEnd),
+        ("off", StageKvTurnPersistence::Off),
+    ] {
+        let Command::Serve(args) = parse_test(&[
+            "skippy",
+            "serve",
+            "--model",
+            "missing.gguf",
+            "--prefix-cache",
+            "on",
+            "--prefix-cache-turn-persistence",
+            text,
+        ])
+        .unwrap()
+        .command
+        else {
+            panic!()
+        };
+        let mut stage: StageConfig =
+            serde_json::from_value(skippy_config::example_config()).unwrap();
+        args.public.settings.apply_stage(&mut stage).unwrap();
+        assert_eq!(
+            stage.kv_cache.as_ref().unwrap().turn_persistence,
+            expected,
+            "{text}"
+        );
+    }
+}
+
+#[test]
+fn prefix_cache_turn_persist_limits_reach_the_stage_and_reject_empty_values() {
+    let Command::Serve(args) = parse_test(&[
+        "skippy",
+        "serve",
+        "--model",
+        "missing.gguf",
+        "--prefix-cache",
+        "on",
+        "--prefix-cache-turn-persistence",
+        "turn-end",
+        "--prefix-cache-turn-persist-min-tokens",
+        "128",
+        "--prefix-cache-turn-persist-budget",
+        "512MiB",
+    ])
+    .unwrap()
+    .command
+    else {
+        panic!()
+    };
+    let mut stage: StageConfig = serde_json::from_value(skippy_config::example_config()).unwrap();
+    args.public.settings.apply_stage(&mut stage).unwrap();
+    let cache = stage.kv_cache.as_ref().unwrap();
+    assert_eq!(cache.turn_persist_min_tokens, NonZeroU64::new(128));
+    assert_eq!(
+        cache.turn_persist_budget_bytes,
+        NonZeroU64::new(512 * 1024 * 1024)
+    );
+
+    for (flag, value, message) in [
+        (
+            "--prefix-cache-turn-persist-min-tokens",
+            "0",
+            "requires a positive token count",
+        ),
+        (
+            "--prefix-cache-turn-persist-budget",
+            "off",
+            "requires a positive fixed IEC budget",
+        ),
+        (
+            "--prefix-cache-turn-persist-budget",
+            "0MiB",
+            "must be a positive whole number",
+        ),
+        (
+            "--prefix-cache-turn-persistence",
+            "always",
+            "must be idle, turn-end, or off",
+        ),
+    ] {
+        let Command::Serve(args) = parse_test(&[
+            "skippy",
+            "serve",
+            "--model",
+            "missing.gguf",
+            "--prefix-cache",
+            "on",
+            flag,
+            value,
+        ])
+        .unwrap()
+        .command
+        else {
+            panic!()
+        };
+        let mut stage: StageConfig =
+            serde_json::from_value(skippy_config::example_config()).unwrap();
+        let error = args.public.settings.apply_stage(&mut stage).unwrap_err();
+        assert!(
+            error.to_string().contains(message),
+            "{flag} {value}: {error}"
+        );
+    }
 }
 
 #[test]

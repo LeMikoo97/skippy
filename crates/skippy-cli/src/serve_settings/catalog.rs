@@ -302,6 +302,27 @@ pub const OPTIONS: &[OptionSpec] = &[
         "Capture only the tokens beyond the longest durable ancestor of a prefix; off re-exports the whole prefix",
     ),
     option(
+        "prefix-cache-turn-persistence",
+        "cache",
+        "kv_cache.turn_persistence",
+        Kind::Text,
+        "When finished turns are captured to the disk tier: idle, turn-end, or off",
+    ),
+    option(
+        "prefix-cache-turn-persist-min-tokens",
+        "cache",
+        "kv_cache.turn_persist_min_tokens",
+        Kind::Unsigned,
+        "Shortest finished turn, in tokens, a turn-end capture may take; unset uses the prefix cache minimum",
+    ),
+    option(
+        "prefix-cache-turn-persist-budget",
+        "cache",
+        "kv_cache.turn_persist_budget_bytes",
+        Kind::Bytes,
+        "Largest finished turn, as an IEC size, a turn-end capture may take; larger turns wait for idle capture; unset uses 1 GiB",
+    ),
+    option(
         "continuous-batching",
         "scheduling",
         "tuning.continuous_batching",

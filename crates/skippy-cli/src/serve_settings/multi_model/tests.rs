@@ -85,6 +85,66 @@ model_path = "models/large.gguf"
 }
 
 #[test]
+fn serve_resolves_turn_end_persistence_per_model() {
+    let (_directory, cli) = parse(
+        r#"
+version = 1
+
+[[models]]
+id = "eager"
+model_path = "models/eager.gguf"
+
+[models.settings]
+prefix_cache = "on"
+prefix_cache_turn_persistence = "turn-end"
+prefix_cache_turn_persist_min_tokens = 128
+prefix_cache_turn_persist_budget = "512MiB"
+
+[[models]]
+id = "idle"
+model_path = "models/idle.gguf"
+
+[models.settings]
+prefix_cache = "on"
+"#,
+        &["--print-effective-config"],
+        |_| None,
+    )
+    .unwrap();
+    let Command::Serve(args) = cli.command else {
+        panic!("expected serve");
+    };
+    assert_eq!(args.local_models.len(), 2);
+    let mut stages = Vec::new();
+    for model in &args.local_models {
+        let mut stage: skippy_protocol::StageConfig =
+            serde_json::from_value(skippy_config::example_config()).unwrap();
+        model.settings.apply_stage(&mut stage).unwrap();
+        stages.push(stage);
+    }
+    let eager = stages[0].kv_cache.as_ref().unwrap();
+    assert_eq!(
+        eager.turn_persistence,
+        skippy_protocol::StageKvTurnPersistence::TurnEnd
+    );
+    assert_eq!(
+        eager.turn_persist_min_tokens,
+        std::num::NonZeroU64::new(128)
+    );
+    assert_eq!(
+        eager.turn_persist_budget_bytes,
+        std::num::NonZeroU64::new(512 * 1024 * 1024)
+    );
+    let idle = stages[1].kv_cache.as_ref().unwrap();
+    assert_eq!(
+        idle.turn_persistence,
+        skippy_protocol::StageKvTurnPersistence::Idle
+    );
+    assert_eq!(idle.turn_persist_min_tokens, None);
+    assert_eq!(idle.turn_persist_budget_bytes, None);
+}
+
+#[test]
 fn serve_rejects_duplicate_ids_and_conflicting_launch_modes() {
     let file = "version = 1\n[[models]]\nid = 'small'\nmodel_path = 'small.gguf'\n";
     let duplicate = format!("{file}[[models]]\nid = 'small'\nmodel_path = 'other.gguf'\n");

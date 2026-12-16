@@ -73,6 +73,9 @@ prefix_cache_budget = "auto"
 prefix_cache_ram = "off"
 kv_cache_disk = "off"
 prefix_cache_delta_capture = true
+prefix_cache_turn_persistence = "idle"
+prefix_cache_turn_persist_min_tokens = 128
+prefix_cache_turn_persist_budget = "1GiB"
 
 [scheduling]
 generation_concurrency = 2
@@ -449,6 +452,9 @@ known size. Use them without `--prompt` or `--stage-transport`.
 | `--prefix-cache-retention-tokens` | `prefix_cache_retention_tokens` | KV cells finished requests keep resident for reuse: a token count or unbounded |
 | `--prefill-admission` | `prefill_admission` | How a prompt's uncached suffix is prefilled: cooperative or serialized |
 | `--prefix-cache-delta-capture` | `prefix_cache_delta_capture` | Capture only the tokens beyond the longest durable ancestor of a prefix when writing it to disk. Default `true`; `false` re-exports the whole prefix. |
+| `--prefix-cache-turn-persistence` | `prefix_cache_turn_persistence` | When a finished turn's prefix is captured to disk: `idle` (default, only between requests), `turn-end` (also at once when a turn completes), or `off` (never capture; restore still works). |
+| `--prefix-cache-turn-persist-min-tokens` | `prefix_cache_turn_persist_min_tokens` | Shortest finished turn, in tokens, a turn-end capture takes. Unset uses `prefix_cache_min_tokens`. |
+| `--prefix-cache-turn-persist-budget` | `prefix_cache_turn_persist_budget` | Largest finished turn, as an IEC size, a turn-end capture takes; larger turns wait for idle capture. Unset uses 1 GiB. |
 | `--prefix-cache-exact-budget` | `prefix_cache_exact_budget` | Exact-state retention ceiling: auto, unbounded, or IEC size; one snapshot may exceed it |
 | `--kv-cache-disk` | `kv_cache_disk` | `off` (default), `auto` (up to 64 GiB), or a fixed IEC size. |
 | `--kv-cache-disk-dir` | `kv_cache_disk_dir` | See `skippy serve --help` for values and defaults. |
