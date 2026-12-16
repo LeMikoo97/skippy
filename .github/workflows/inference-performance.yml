@@ -86,7 +86,7 @@ permissions:
   contents: read
 concurrency:
   # A comparison holds whole machines for hours; never cancel one for another.
-  group: inference-performance-${{ inputs.candidate }}-${{ inputs.baseline }}-${{ inputs.nodes }}
+  group: inference-performance-${{ inputs.backend }}-${{ inputs.candidate }}-${{ inputs.baseline }}-${{ inputs.nodes }}
   cancel-in-progress: false
   queue: max
 jobs:

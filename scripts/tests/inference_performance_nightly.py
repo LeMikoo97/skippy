@@ -75,12 +75,28 @@ class LaneTests(unittest.TestCase):
                 lanes()
 
     def test_every_shipped_lane_plans_a_job_on_its_pinned_node(self):
-        arm_list = performance_plan.arms(CANDIDATE, BASELINE, PIN)
-        for lane in lanes():
-            spec = performance_plan.job_spec("d" * 40, arm_list, [lane["model"]], lane["rounds"], lane["node"],
-                                             lane["id"], trace=lane["trace"], backend=lane["backend"],
-                                             servers=lane["servers"])
-            self.assertEqual(spec["target"]["nodes"], [lane["node"]])
+        noise_config = load_noise_config()
+        shipped_lanes = lanes()
+        self.assertEqual([lane["id"] for lane in shipped_lanes],
+                         ["metal-mini", "metal-m5-agentx", "metal-m3-studio", "metal-studio", "cuda-spark", "cuda-x86"])
+        for baseline_ref in (None, "e" * 40):
+            arm_list = performance_plan.arms(CANDIDATE, BASELINE, PIN, baseline_ref)
+            for lane in shipped_lanes:
+                spec = performance_plan.job_spec("d" * 40, arm_list, [lane["model"]], lane["rounds"], lane["node"],
+                                                 lane["id"], trace=lane["trace"], backend=lane["backend"],
+                                                 servers=lane["servers"])
+                self.assertEqual(spec["target"]["nodes"], [lane["node"]])
+                self.assertIn(lane["node"], noise_config["nodes"])
+                shape = performance_plan.scenario(lane["servers"])
+                steps = performance_plan.job_steps(arm_list, [lane["model"]], lane["rounds"], shape["servers"],
+                                                   lane["trace"], lane["backend"])
+                self.assertLessEqual(sum(minutes * 60 for _, _, minutes in steps), performance_plan.JOB_SECONDS,
+                                     lane["id"])
+        workflow_text = (performance_plan.ROOT / ".github/workflows/inference-performance.yml").read_text(encoding="utf-8")
+        self.assertIn(
+            "group: inference-performance-${{ inputs.backend }}-${{ inputs.candidate }}-${{ inputs.baseline }}-${{ inputs.nodes }}",
+            workflow_text,
+        )
 
     def test_a_lane_is_one_pinned_model_on_a_node_of_its_own(self):
         def second(field, value):
@@ -109,11 +125,12 @@ class LaneTests(unittest.TestCase):
         self.assertEqual((row["servers"], row["trace"], row["rounds"]), ("lanes4,lanes4-pool32k", True, value["rounds"]))
 
     def test_the_matrix_gives_the_workflow_one_call_per_lane(self):
+        shipped_lanes = shipped()["lanes"]
         rows = matrix(lanes())["include"]
-        self.assertEqual([row["id"] for row in rows], [lane["id"] for lane in shipped()["lanes"]])
-        for row in rows:
+        self.assertEqual([row["id"] for row in rows], [lane["id"] for lane in shipped_lanes])
+        for row, lane in zip(rows, shipped_lanes):
             self.assertEqual(set(row), {"id", "backend", "node", "model", "servers", "trace", "rounds"})
-            self.assertEqual((row["servers"], row["trace"]), ("", False))
+            self.assertEqual((row["servers"], row["trace"]), (",".join(lane.get("servers") or []), False))
         json.dumps(rows)
 
 
