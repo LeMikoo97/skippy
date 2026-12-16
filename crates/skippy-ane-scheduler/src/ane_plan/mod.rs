@@ -26,8 +26,9 @@ pub use sources::{
 };
 pub use view::{
     ActiveDispatch, AneCostUnits, AneHint, AneHintEta, AneHintId, AneHintTtl, AneLimits,
-    AneModelKey, AnePriority, AneShare, AneSlots, AneUpcomingDispatch, AneView, AneViewError,
-    AneWorkload, AppleNeuralEngine, WaitingDispatch,
+    AneModelKey, AneModelPoolInfo, AnePriority, AneResidencyTier, AneShare, AneSlots,
+    AneTransferBytes, AneUpcomingDispatch, AneView, AneViewError, AneWorkload, AppleNeuralEngine,
+    WaitingDispatch,
 };
 
 use std::time::Duration;

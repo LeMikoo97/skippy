@@ -41,6 +41,8 @@ fn waiting(order: u64, model: &str, units: f64) -> WaitingDispatch<TestDevice> {
         exclusive_model: true,
         can_fallback: false,
         resident_warm: true,
+        residency: ResidencyTier::DeviceLocal,
+        transfer_bytes: TransferBytes::ZERO,
     }
 }
 
@@ -51,6 +53,8 @@ fn active(model: &str, exclusive_model: bool) -> ActiveDispatch<TestDevice> {
         units: OffloadCostUnits::ONE,
         elapsed: Duration::from_millis(5),
         exclusive_model,
+        residency: ResidencyTier::DeviceLocal,
+        transfer_bytes: TransferBytes::ZERO,
     }
 }
 
@@ -240,6 +244,7 @@ fn latency_bounded_respects_priority_aging_contention_and_fallback() {
         concurrent_per_unit_ms: 4.0,
         cold_ms: 20.0,
         sequence_overhead_ms: 6.0,
+        per_mib_ms: 0.0,
     });
     let mut policy = LatencyBoundedPolicy::<TestDevice>::new(LatencyBoundedParams {
         contention_cap: ContentionCap::from_millis(NonZeroU32::new(10).unwrap()),
@@ -292,6 +297,7 @@ fn online_cost_model_learns_and_bounds_unexcited_directions() {
         concurrent_per_unit_ms: 1.0,
         cold_ms: 25.0,
         sequence_overhead_ms: 6.0,
+        per_mib_ms: 0.01,
     };
     let seed = TestDevice::DEFAULT_COST_TERMS;
     let mut model = OnlineOffloadCost::<TestDevice>::seeded(seed);
@@ -320,6 +326,7 @@ fn online_cost_model_learns_and_bounds_unexcited_directions() {
     let learned = model.terms();
     assert!((learned.cold_ms - seed.cold_ms).abs() < 1e-9);
     assert!((learned.sequence_overhead_ms - seed.sequence_overhead_ms).abs() < 1e-9);
+    assert!((learned.per_mib_ms - seed.per_mib_ms).abs() < 1e-9);
     assert_eq!(model.observed(), 400);
 }
 
@@ -388,6 +395,7 @@ fn cost_models_saturate_extreme_and_non_finite_predictions() {
             concurrent_per_unit_ms: 0.0,
             cold_ms: 0.0,
             sequence_overhead_ms: 0.0,
+            per_mib_ms: 0.0,
         });
         assert_eq!(
             model.predict(&OffloadShape::solo(
@@ -409,6 +417,7 @@ fn anticipation_holds_long_low_priority_for_imminent_high_priority_hint() {
         concurrent_per_unit_ms: 0.5,
         cold_ms: 10.0,
         sequence_overhead_ms: 4.0,
+        per_mib_ms: 0.01,
     });
     let mut policy = LatencyBoundedPolicy::<TestDevice>::new(LatencyBoundedParams {
         reservation_slack: ReservationSlack::from_millis(2),
@@ -427,6 +436,8 @@ fn anticipation_holds_long_low_priority_for_imminent_high_priority_hint() {
         remaining_eta: Duration::from_millis(5),
         exclusive_model: true,
         resident_warm: true,
+        residency: ResidencyTier::DeviceLocal,
+        transfer_bytes: TransferBytes::ZERO,
     }];
     let queue = [depth];
     let view = OffloadView::new(&[], &queue, limits(1, 1, 1))
@@ -474,6 +485,8 @@ fn anticipation_admits_short_low_priority_finishing_before_hint_eta_plus_slack()
         remaining_eta: Duration::from_millis(5),
         exclusive_model: true,
         resident_warm: true,
+        residency: ResidencyTier::DeviceLocal,
+        transfer_bytes: TransferBytes::ZERO,
     }];
     let queue = [quick];
     let view = OffloadView::new(&[], &queue, limits(1, 1, 1))
@@ -512,6 +525,8 @@ fn anticipation_respects_max_wait_starvation_aging() {
         remaining_eta: Duration::from_millis(2),
         exclusive_model: true,
         resident_warm: true,
+        residency: ResidencyTier::DeviceLocal,
+        transfer_bytes: TransferBytes::ZERO,
     }];
     let queue = [aged];
     let view = OffloadView::new(&[], &queue, limits(1, 1, 1))
@@ -624,4 +639,53 @@ fn background_pacing_holds_background_during_interactive_primary_and_allows_inte
         .find_map(|(k, v)| (k == "held_background_pacing").then_some(v))
         .unwrap();
     assert_eq!(paced, 1.0);
+}
+
+#[test]
+fn online_cost_learns_transfer_bandwidth_slope_without_perturbing_zero_transfer() {
+    let truth = OffloadCostTerms {
+        fixed_ms: 1.5,
+        per_unit_ms: 2.0,
+        per_concurrent_ms: 0.8,
+        concurrent_per_unit_ms: 0.4,
+        cold_ms: 12.0,
+        sequence_overhead_ms: 4.0,
+        per_mib_ms: 0.05,
+    };
+    let mut model = OnlineOffloadCost::<TestDevice>::seeded(OffloadCostTerms::GENERIC_DEFAULT);
+    let zero_probe = OffloadShape::solo(TestWorkload::Kernel, OffloadCostUnits::ONE, false);
+    let kv_model = OffloadModelKey::from_name("kv-stage");
+
+    for step in 0..300u64 {
+        let mib = 8 + (step % 16) * 8;
+        let shape = OffloadShape::solo(TestWorkload::Kernel, OffloadCostUnits::ONE, false)
+            .with_model(kv_model)
+            .with_transfer_bytes(TransferBytes::from_mib(mib));
+        let actual = FixedOffloadCost::new(truth).predict(&shape);
+        model.observe(&shape, actual);
+    }
+
+    let transfer_probe = OffloadShape::solo(TestWorkload::Kernel, OffloadCostUnits::ONE, false)
+        .with_model(kv_model)
+        .with_transfer_bytes(TransferBytes::from_mib(128));
+    let expected = FixedOffloadCost::new(truth)
+        .predict(&transfer_probe)
+        .as_secs_f64();
+    let got = model.predict(&transfer_probe).as_secs_f64();
+    assert!(
+        (got - expected).abs() < 0.0005,
+        "expected {expected:.6}s, got {got:.6}s"
+    );
+
+    let learned_slope = model
+        .terms_for(TestWorkload::Kernel, kv_model)
+        .unwrap()
+        .per_mib_ms;
+    assert!((learned_slope - 0.05).abs() < 0.005, "got {learned_slope}");
+
+    let zero_expected = FixedOffloadCost::new(truth)
+        .predict(&zero_probe)
+        .as_secs_f64();
+    let zero_got = model.predict(&zero_probe).as_secs_f64();
+    assert!((zero_got - zero_expected).abs() < 0.001);
 }

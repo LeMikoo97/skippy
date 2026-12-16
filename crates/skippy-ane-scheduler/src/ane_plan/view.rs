@@ -13,9 +13,10 @@ use super::sources::AneHostSample;
 
 pub use skippy_offload::plan::{
     HintEta as AneHintEta, HintId as AneHintId, HintTtl as AneHintTtl,
-    OffloadCostUnits as AneCostUnits, OffloadLimits as AneLimits, OffloadModelKey as AneModelKey,
-    OffloadPriority as AnePriority, OffloadShare as AneShare, OffloadSlots as AneSlots,
-    OffloadViewError as AneViewError,
+    ModelPoolInfo as AneModelPoolInfo, OffloadCostUnits as AneCostUnits,
+    OffloadLimits as AneLimits, OffloadModelKey as AneModelKey, OffloadPriority as AnePriority,
+    OffloadShare as AneShare, OffloadSlots as AneSlots, OffloadViewError as AneViewError,
+    ResidencyTier as AneResidencyTier, TransferBytes as AneTransferBytes,
 };
 
 /// Apple Neural Engine [`OffloadDevice`] specialisation.
@@ -85,6 +86,8 @@ pub struct WaitingDispatch {
     pub exclusive_model: bool,
     pub can_fallback_cpu: bool,
     pub resident_warm: bool,
+    pub residency: AneResidencyTier,
+    pub transfer_bytes: AneTransferBytes,
 }
 
 impl WaitingDispatch {
@@ -99,6 +102,8 @@ impl WaitingDispatch {
             exclusive_model: self.exclusive_model,
             can_fallback: self.can_fallback_cpu,
             resident_warm: self.resident_warm,
+            residency: self.residency,
+            transfer_bytes: self.transfer_bytes,
         }
     }
 
@@ -113,6 +118,8 @@ impl WaitingDispatch {
             exclusive_model: waiting.exclusive_model,
             can_fallback_cpu: waiting.can_fallback,
             resident_warm: waiting.resident_warm,
+            residency: waiting.residency,
+            transfer_bytes: waiting.transfer_bytes,
         }
     }
 }
@@ -123,6 +130,7 @@ pub struct AneView<'a> {
     active: &'a [ActiveDispatch],
     waiting: &'a [WaitingDispatch],
     upcoming: &'a [AneUpcomingDispatch],
+    model_pools: &'a [AneModelPoolInfo],
     host: AneHostSample,
     since_last_background_complete: Option<Duration>,
     limits: AneLimits,
@@ -144,6 +152,7 @@ impl<'a> AneView<'a> {
             active,
             waiting,
             upcoming: &[],
+            model_pools: &[],
             host: AneHostSample::default(),
             since_last_background_complete: None,
             limits,
@@ -152,6 +161,11 @@ impl<'a> AneView<'a> {
 
     pub fn with_upcoming(mut self, upcoming: &'a [AneUpcomingDispatch]) -> Self {
         self.upcoming = upcoming;
+        self
+    }
+
+    pub fn with_model_pools(mut self, model_pools: &'a [AneModelPoolInfo]) -> Self {
+        self.model_pools = model_pools;
         self
     }
 
@@ -175,6 +189,29 @@ impl<'a> AneView<'a> {
 
     pub fn upcoming(&self) -> &'a [AneUpcomingDispatch] {
         self.upcoming
+    }
+
+    pub fn model_pools(&self) -> &'a [AneModelPoolInfo] {
+        self.model_pools
+    }
+
+    pub fn max_per_model_for(&self, model: AneModelKey) -> std::num::NonZeroUsize {
+        self.model_pools
+            .iter()
+            .filter(|entry| entry.model == model)
+            .map(|entry| entry.capacity)
+            .min()
+            .map_or(self.limits.max_per_model, |cap| {
+                cap.min(self.limits.max_per_model)
+            })
+    }
+
+    pub fn residency_for(&self, model: AneModelKey) -> Option<AneResidencyTier> {
+        self.model_pools
+            .iter()
+            .filter(|entry| entry.model == model)
+            .map(|entry| entry.residency)
+            .max()
     }
 
     pub fn host(&self) -> AneHostSample {
@@ -206,6 +243,7 @@ impl<'a> AneView<'a> {
         let view = OffloadView::new(self.active, &offload_waiting, self.limits)
             .expect("AneView invariants were verified by AneView::new")
             .with_upcoming(self.upcoming)
+            .with_model_pools(self.model_pools)
             .with_host(self.host)
             .with_since_last_background_complete(self.since_last_background_complete);
         f(&view)

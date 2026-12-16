@@ -10,7 +10,7 @@ use std::time::Duration;
 use crate::device::{OffloadDevice, OffloadWorkload};
 
 use super::sources::HostSample;
-use super::view::{OffloadCostUnits, OffloadModelKey};
+use super::view::{OffloadCostUnits, OffloadModelKey, ResidencyTier, TransferBytes};
 
 /// Feature summary of one device dispatch as far as its wall time depends on it.
 pub struct OffloadShape<D: OffloadDevice> {
@@ -20,6 +20,8 @@ pub struct OffloadShape<D: OffloadDevice> {
     /// Total device dispatches in flight concurrently with this one (>= 1).
     pub concurrency: NonZeroUsize,
     pub cold_compile: bool,
+    pub transfer_bytes: TransferBytes,
+    pub residency: ResidencyTier,
 }
 
 impl<D: OffloadDevice> Clone for OffloadShape<D> {
@@ -37,6 +39,8 @@ impl<D: OffloadDevice> PartialEq for OffloadShape<D> {
             && self.units == other.units
             && self.concurrency == other.concurrency
             && self.cold_compile == other.cold_compile
+            && self.transfer_bytes == other.transfer_bytes
+            && self.residency == other.residency
     }
 }
 
@@ -49,6 +53,8 @@ impl<D: OffloadDevice> fmt::Debug for OffloadShape<D> {
             .field("units", &self.units)
             .field("concurrency", &self.concurrency)
             .field("cold_compile", &self.cold_compile)
+            .field("transfer_bytes", &self.transfer_bytes)
+            .field("residency", &self.residency)
             .finish()
     }
 }
@@ -61,6 +67,8 @@ impl<D: OffloadDevice> OffloadShape<D> {
             units,
             concurrency: NonZeroUsize::MIN,
             cold_compile,
+            transfer_bytes: TransferBytes::ZERO,
+            residency: ResidencyTier::DeviceLocal,
         }
     }
 
@@ -76,11 +84,23 @@ impl<D: OffloadDevice> OffloadShape<D> {
             units,
             concurrency,
             cold_compile,
+            transfer_bytes: TransferBytes::ZERO,
+            residency: ResidencyTier::DeviceLocal,
         }
     }
 
     pub const fn with_model(mut self, model: OffloadModelKey) -> Self {
         self.model = Some(model);
+        self
+    }
+
+    pub const fn with_transfer_bytes(mut self, transfer_bytes: TransferBytes) -> Self {
+        self.transfer_bytes = transfer_bytes;
+        self
+    }
+
+    pub const fn with_residency(mut self, residency: ResidencyTier) -> Self {
+        self.residency = residency;
         self
     }
 }
@@ -100,10 +120,12 @@ pub struct OffloadCostTerms {
     pub cold_ms: f64,
     /// Multi-stage setup overhead for sequence workloads.
     pub sequence_overhead_ms: f64,
+    /// Marginal memory-transfer latency per MiB of host or UMA traffic.
+    pub per_mib_ms: f64,
 }
 
 impl OffloadCostTerms {
-    pub const COUNT: usize = 6;
+    pub const COUNT: usize = 7;
 
     /// Neutral baseline seed for device offloads that do not provide calibrated terms.
     pub const GENERIC_DEFAULT: Self = Self {
@@ -113,6 +135,7 @@ impl OffloadCostTerms {
         concurrent_per_unit_ms: 0.25,
         cold_ms: 10.0,
         sequence_overhead_ms: 4.0,
+        per_mib_ms: 0.01,
     };
 
     fn features<D: OffloadDevice>(shape: &OffloadShape<D>) -> [f64; Self::COUNT] {
@@ -120,6 +143,7 @@ impl OffloadCostTerms {
         let extra_concurrent = shape.concurrency.get().saturating_sub(1) as f64;
         let cold = f64::from(u8::from(shape.cold_compile));
         let sequence = f64::from(u8::from(shape.workload.is_sequence()));
+        let transfer_mib = shape.transfer_bytes.as_mib();
         [
             1.0,
             units,
@@ -127,6 +151,7 @@ impl OffloadCostTerms {
             extra_concurrent * units,
             cold,
             sequence,
+            transfer_mib,
         ]
     }
 
@@ -138,6 +163,7 @@ impl OffloadCostTerms {
             "concurrent_per_unit_ms",
             "cold_ms",
             "sequence_overhead_ms",
+            "per_mib_ms",
         ];
         let values = self.as_array();
         std::array::from_fn(|i| (NAMES[i], values[i]))
@@ -151,6 +177,7 @@ impl OffloadCostTerms {
             self.concurrent_per_unit_ms,
             self.cold_ms,
             self.sequence_overhead_ms,
+            self.per_mib_ms,
         ]
     }
 
@@ -162,6 +189,7 @@ impl OffloadCostTerms {
             concurrent_per_unit_ms,
             cold_ms,
             sequence_overhead_ms,
+            per_mib_ms,
         ] = values;
         Self {
             fixed_ms,
@@ -170,6 +198,7 @@ impl OffloadCostTerms {
             concurrent_per_unit_ms,
             cold_ms,
             sequence_overhead_ms,
+            per_mib_ms,
         }
     }
 
@@ -276,7 +305,7 @@ struct RlsFit {
 }
 
 impl RlsFit {
-    const SCALE: [f64; OffloadCostTerms::COUNT] = [1.0, 10.0, 4.0, 40.0, 1.0, 1.0];
+    const SCALE: [f64; OffloadCostTerms::COUNT] = [1.0, 10.0, 4.0, 40.0, 1.0, 1.0, 256.0];
     const SEED_VARIANCE: f64 = 100.0;
     const MAX_VARIANCE: f64 = 1.0e4;
     const FORGETTING: f64 = 0.995;

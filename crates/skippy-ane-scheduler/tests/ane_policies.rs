@@ -2,9 +2,9 @@
 
 use skippy_ane_scheduler::ane_plan::{
     ActiveDispatch, AneCostModel, AneCostTerms, AneCostUnits, AneLimits, AneModelKey, AnePolicy,
-    AnePriority, AneShape, AneSlots, AneTarget, AneView, AneWorkload, ContentionCap, FallbackWait,
-    FixedAneCost, LatencyBoundedAnePolicy, LatencyBoundedParams, MaxWait, OnlineAneCost,
-    WaitingDispatch, WorkBalancedAnePolicy,
+    AnePriority, AneResidencyTier, AneShape, AneSlots, AneTarget, AneTransferBytes, AneView,
+    AneWorkload, ContentionCap, FallbackWait, FixedAneCost, LatencyBoundedAnePolicy,
+    LatencyBoundedParams, MaxWait, OnlineAneCost, WaitingDispatch, WorkBalancedAnePolicy,
 };
 use std::num::{NonZeroU32, NonZeroUsize};
 use std::time::Duration;
@@ -76,6 +76,8 @@ fn simulate(
                     exclusive_model: job.exclusive_model,
                     can_fallback_cpu: job.can_fallback_cpu,
                     resident_warm: job.resident_warm,
+                    residency: AneResidencyTier::DeviceLocal,
+                    transfer_bytes: AneTransferBytes::ZERO,
                 },
             ));
             next_arrival += 1;
@@ -90,6 +92,8 @@ fn simulate(
                     units: r.units,
                     elapsed: now.saturating_sub(r.started),
                     exclusive_model: r.exclusive_model,
+                    residency: AneResidencyTier::DeviceLocal,
+                    transfer_bytes: AneTransferBytes::ZERO,
                 })
                 .collect();
             let waiting_view: Vec<WaitingDispatch> = waiting
@@ -195,6 +199,7 @@ fn latency_bounded_keeps_interactive_wait_low_under_mixed_multi_model_burst() {
             concurrent_per_unit_ms: 0.8,
             cold_ms: 20.0,
             sequence_overhead_ms: 6.0,
+            per_mib_ms: 0.005,
         },
     };
     let jobs = vec![

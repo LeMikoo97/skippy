@@ -11,18 +11,19 @@ use std::{
 
 use skippy_offload::{
     OffloadAssignment, OffloadCostModel, OffloadDecision, OffloadGrant, OffloadHintGuard,
-    OffloadPolicy, OffloadPool, OffloadPoolError, OffloadRequest, OffloadScheduleError,
-    OffloadScheduler, OffloadSchedulerConfig, OffloadView,
+    OffloadPolicy, OffloadPool, OffloadPoolError, OffloadPoolOutcome, OffloadPoolRunError,
+    OffloadRequest, OffloadScheduleError, OffloadScheduler, OffloadSchedulerConfig, OffloadView,
 };
 
 pub use crate::ane_plan::{
     ActiveDispatch, AneCostModel, AneCostSource, AneCostTerms, AneCostUnits, AneHint, AneHintEta,
-    AneHintId, AneHintTtl, AneHostMetrics, AneHostSample, AneLimits, AneModelKey, AnePlanError,
-    AnePolicy, AnePriority, AneShape, AneShare, AneSlots, AneTarget, AneUpcomingDispatch,
-    AneViewError, AneWorkload, AppleNeuralEngine, BackgroundGap, BackgroundPacing, ContentionCap,
-    FallbackWait, FixedAneCost, LatencyBoundedAnePolicy, LatencyBoundedParams, MaxWait,
-    NoAneHostMetrics, OnlineAneCost, PlannedDispatch, PrimaryDeviceActivity, PublishedAneTerms,
-    ReservationSlack, SharedAneCostTerms, WorkBalancedAnePolicy, assign_workers,
+    AneHintId, AneHintTtl, AneHostMetrics, AneHostSample, AneLimits, AneModelKey, AneModelPoolInfo,
+    AnePlanError, AnePolicy, AnePriority, AneResidencyTier, AneShape, AneShare, AneSlots,
+    AneTarget, AneTransferBytes, AneUpcomingDispatch, AneViewError, AneWorkload, AppleNeuralEngine,
+    BackgroundGap, BackgroundPacing, ContentionCap, FallbackWait, FixedAneCost,
+    LatencyBoundedAnePolicy, LatencyBoundedParams, MaxWait, NoAneHostMetrics, OnlineAneCost,
+    PlannedDispatch, PrimaryDeviceActivity, PublishedAneTerms, ReservationSlack,
+    SharedAneCostTerms, WorkBalancedAnePolicy, assign_workers,
 };
 use crate::ane_plan::{AneView, OffloadSharedCost, WaitingDispatch};
 
@@ -60,11 +61,13 @@ pub struct AneRequest {
     pub exclusive_model: bool,
     pub can_fallback_cpu: bool,
     pub resident_warm: bool,
+    pub residency: AneResidencyTier,
+    pub transfer_bytes: AneTransferBytes,
 }
 
 impl AneRequest {
     /// Construct a request with normal priority, one cost unit, exclusive model
-    /// access, warm residency, and no CPU fallback.
+    /// access, warm residency, zero transfer bytes, device-local tier, and no CPU fallback.
     pub const fn new(model: AneModelKey, workload: AneWorkload) -> Self {
         Self {
             model,
@@ -74,6 +77,8 @@ impl AneRequest {
             exclusive_model: true,
             can_fallback_cpu: false,
             resident_warm: true,
+            residency: AneResidencyTier::DeviceLocal,
+            transfer_bytes: AneTransferBytes::ZERO,
         }
     }
 
@@ -102,6 +107,16 @@ impl AneRequest {
         self
     }
 
+    pub const fn with_residency(mut self, residency: AneResidencyTier) -> Self {
+        self.residency = residency;
+        self
+    }
+
+    pub const fn with_transfer_bytes(mut self, transfer_bytes: AneTransferBytes) -> Self {
+        self.transfer_bytes = transfer_bytes;
+        self
+    }
+
     pub const fn into_offload(self) -> OffloadRequest<AppleNeuralEngine> {
         OffloadRequest::new(self.model, self.workload)
             .with_priority(self.priority)
@@ -109,6 +124,8 @@ impl AneRequest {
             .with_exclusive_model(self.exclusive_model)
             .with_fallback(self.can_fallback_cpu)
             .with_resident_warm(self.resident_warm)
+            .with_residency(self.residency)
+            .with_transfer_bytes(self.transfer_bytes)
     }
 }
 
@@ -158,22 +175,40 @@ impl AneGrant {
 /// Error returned when creating or checking out from an [`AnePool`].
 pub type AnePoolError = OffloadPoolError;
 
-/// Lock-free ANE resource pool whose checkouts are bound to [`AneGrant`] moves.
+/// Outcome of scheduling and optionally running work through [`AnePool::schedule_and_run`].
+pub type AnePoolOutcome<T> = OffloadPoolOutcome<T>;
+
+/// Error returned when [`AnePool::schedule_and_run`] fails to schedule or execute.
+pub type AnePoolRunError = OffloadPoolRunError;
+
+/// Lock-free ANE resource pool bound to a model key on [`AneScheduler`] and
+/// scoped to [`AneGrant`] moves.
 pub struct AnePool<R: Send>(OffloadPool<AppleNeuralEngine, R>);
 
 impl<R: Send> AnePool<R> {
-    /// Creates an ANE resource pool from a non-empty list of resources.
-    pub fn new(resources: Vec<R>) -> Result<Self, AnePoolError> {
-        OffloadPool::new(resources).map(Self)
-    }
-
     /// Number of pooled ANE resource slots.
     pub fn capacity(&self) -> usize {
         self.0.capacity()
     }
 
-    /// Checks out a resource without locking, runs `f` with `grant`, then
-    /// returns the resource before releasing the ANE grant.
+    /// Model key whose concurrency is bounded by this pool.
+    pub const fn model_key(&self) -> AneModelKey {
+        self.0.model_key()
+    }
+
+    /// Current backing memory residency tier advertised to the scheduler.
+    pub fn residency(&self) -> AneResidencyTier {
+        self.0.residency()
+    }
+
+    /// Updates this pool's backing residency tier on the scheduler and wakes waiters
+    /// if a relaxation allows blocked work to proceed.
+    pub fn set_residency(&self, residency: AneResidencyTier) -> Result<(), AnePoolError> {
+        self.0.set_residency(residency)
+    }
+
+    /// Validates `grant`, checks out a resource without locking, runs `f` with `grant`,
+    /// then returns the resource before releasing the ANE grant.
     pub fn run_with<T>(
         &self,
         grant: AneGrant,
@@ -181,6 +216,20 @@ impl<R: Send> AnePool<R> {
     ) -> Result<T, AnePoolError> {
         self.0
             .run_with(grant.0, |r, g| f(r, AneGrant::from_offload_ref(g)))
+    }
+
+    /// Blocks until [`AneScheduler`] admits `request` (or sheds to CPU fallback)
+    /// and runs `f` with an exclusively checked-out pool resource while holding the grant.
+    pub fn schedule_and_run<T>(
+        &self,
+        request: AneRequest,
+        cancel: Option<&AtomicBool>,
+        f: impl FnOnce(&mut R, &AneGrant) -> T,
+    ) -> Result<AnePoolOutcome<T>, AnePoolRunError> {
+        self.0
+            .schedule_and_run(request.into_offload(), cancel, |r, g| {
+                f(r, AneGrant::from_offload_ref(g))
+            })
     }
 }
 
@@ -234,6 +283,7 @@ impl OffloadPolicy<AppleNeuralEngine> for AnePolicyBridge {
         let ane_view = AneView::new(view.active(), &ane_waiting, view.limits())
             .map_err(|_| AnePlanError::UnaccountedWaiting)?
             .with_upcoming(view.upcoming())
+            .with_model_pools(view.model_pools())
             .with_host(view.host())
             .with_since_last_background_complete(view.since_last_background_complete());
         let cost_guard = self
@@ -289,6 +339,30 @@ impl AneScheduler {
 
     pub fn as_offload(&self) -> &OffloadScheduler<AppleNeuralEngine> {
         &self.inner
+    }
+
+    /// Creates a fixed-capacity lock-free ANE resource pool bound to `model_key`
+    /// on this scheduler with `AneResidencyTier::DeviceLocal` backing residency.
+    pub fn pool<R: Send>(
+        &self,
+        model_key: AneModelKey,
+        resources: Vec<R>,
+    ) -> Result<AnePool<R>, AnePoolError> {
+        self.pool_with_residency(model_key, AneResidencyTier::DeviceLocal, resources)
+    }
+
+    /// Creates a fixed-capacity lock-free ANE resource pool bound to `model_key`
+    /// with an explicit backing [`AneResidencyTier`], exposing capacity and
+    /// tier-fit to policies before dispatch.
+    pub fn pool_with_residency<R: Send>(
+        &self,
+        model_key: AneModelKey,
+        residency: AneResidencyTier,
+        resources: Vec<R>,
+    ) -> Result<AnePool<R>, AnePoolError> {
+        self.inner
+            .pool_with_residency(model_key, residency, resources)
+            .map(AnePool)
     }
 
     /// Post an anticipatory dispatch hint to reserve ANE capacity ahead of an
@@ -1022,14 +1096,13 @@ mod tests {
     #[test]
     fn ane_pool_run_with_lends_resource_and_releases_grant() {
         let scheduler = test_scheduler(1);
-        let pool = AnePool::new(vec![10usize]).unwrap();
+        let model = AneModelKey::from_name("depth");
+        let pool = scheduler.pool(model, vec![10usize]).unwrap();
         assert_eq!(pool.capacity(), 1);
+        assert_eq!(pool.model_key(), model);
 
         let AneAssignment::Ane(grant) = scheduler
-            .schedule_blocking(
-                AneRequest::new(AneModelKey::from_name("depth"), AneWorkload::CoreMlGraph),
-                None,
-            )
+            .schedule_blocking(AneRequest::new(model, AneWorkload::CoreMlGraph), None)
             .unwrap()
         else {
             panic!("expected ANE grant");
@@ -1037,12 +1110,32 @@ mod tests {
         let out = pool
             .run_with(grant, |slot, g| {
                 assert_eq!(scheduler.snapshot().active, 1);
-                assert_eq!(g.shape().model, Some(AneModelKey::from_name("depth")));
+                assert_eq!(g.shape().model, Some(model));
                 *slot += 4;
                 *slot
             })
             .unwrap();
         assert_eq!(out, 14);
+        assert_eq!(scheduler.snapshot().active, 0);
+    }
+
+    #[test]
+    fn ane_pool_caps_non_exclusive_concurrency_through_policy_bridge() {
+        let scheduler = test_scheduler(4);
+        let model = AneModelKey::from_name("depth");
+        let pool = scheduler.pool(model, vec![1usize, 2]).unwrap();
+
+        let req = AneRequest::new(model, AneWorkload::CoreMlGraph).with_exclusive_model(false);
+        let AneAssignment::Ane(g1) = scheduler.try_schedule_sync(req).unwrap().unwrap() else {
+            panic!("expected 1st ANE grant");
+        };
+        let AneAssignment::Ane(g2) = scheduler.try_schedule_sync(req).unwrap().unwrap() else {
+            panic!("expected 2nd ANE grant");
+        };
+        assert!(scheduler.try_schedule_sync(req).unwrap().is_none());
+        assert_eq!(scheduler.snapshot().active, 2);
+
+        drop((g1, g2, pool));
         assert_eq!(scheduler.snapshot().active, 0);
     }
 }

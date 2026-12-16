@@ -33,6 +33,7 @@ pub enum OffloadHoldReason {
     ReservedForHigherPriority,
     BackgroundPacing,
     BatchFull,
+    TierMismatch,
     NotChosen,
 }
 
@@ -46,6 +47,7 @@ impl OffloadHoldReason {
             Self::ReservedForHigherPriority => "reserved_for_higher_priority",
             Self::BackgroundPacing => "background_pacing",
             Self::BatchFull => "batch_full",
+            Self::TierMismatch => "tier_mismatch",
             Self::NotChosen => "not_chosen",
         }
     }
@@ -134,7 +136,7 @@ impl OffloadPlan {
                     *count += 1;
                     if item.exclusive_model {
                         exclusive_models.insert(item.model);
-                    } else if *count > limits.max_per_model.get() {
+                    } else if *count > view.max_per_model_for(item.model).get() {
                         return Err(OffloadPlanError::OverPerModel);
                     }
                 }

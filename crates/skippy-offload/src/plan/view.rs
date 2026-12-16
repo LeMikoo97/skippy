@@ -90,6 +90,8 @@ pub struct ActiveDispatch<D: OffloadDevice> {
     /// True when the model's runtime handle cannot overlap with another
     /// dispatch for the same model.
     pub exclusive_model: bool,
+    pub residency: ResidencyTier,
+    pub transfer_bytes: TransferBytes,
 }
 
 impl<D: OffloadDevice> Clone for ActiveDispatch<D> {
@@ -107,6 +109,8 @@ impl<D: OffloadDevice> PartialEq for ActiveDispatch<D> {
             && self.units == other.units
             && self.elapsed == other.elapsed
             && self.exclusive_model == other.exclusive_model
+            && self.residency == other.residency
+            && self.transfer_bytes == other.transfer_bytes
     }
 }
 
@@ -119,6 +123,8 @@ impl<D: OffloadDevice> fmt::Debug for ActiveDispatch<D> {
             .field("units", &self.units)
             .field("elapsed", &self.elapsed)
             .field("exclusive_model", &self.exclusive_model)
+            .field("residency", &self.residency)
+            .field("transfer_bytes", &self.transfer_bytes)
             .finish()
     }
 }
@@ -135,6 +141,8 @@ pub struct WaitingDispatch<D: OffloadDevice> {
     pub exclusive_model: bool,
     pub can_fallback: bool,
     pub resident_warm: bool,
+    pub residency: ResidencyTier,
+    pub transfer_bytes: TransferBytes,
 }
 
 impl<D: OffloadDevice> Clone for WaitingDispatch<D> {
@@ -156,6 +164,8 @@ impl<D: OffloadDevice> PartialEq for WaitingDispatch<D> {
             && self.exclusive_model == other.exclusive_model
             && self.can_fallback == other.can_fallback
             && self.resident_warm == other.resident_warm
+            && self.residency == other.residency
+            && self.transfer_bytes == other.transfer_bytes
     }
 }
 
@@ -172,6 +182,8 @@ impl<D: OffloadDevice> fmt::Debug for WaitingDispatch<D> {
             .field("exclusive_model", &self.exclusive_model)
             .field("can_fallback", &self.can_fallback)
             .field("resident_warm", &self.resident_warm)
+            .field("residency", &self.residency)
+            .field("transfer_bytes", &self.transfer_bytes)
             .finish()
     }
 }
@@ -241,6 +253,8 @@ pub struct OffloadHint<D: OffloadDevice> {
     pub ttl: HintTtl,
     pub exclusive_model: bool,
     pub resident_warm: bool,
+    pub residency: ResidencyTier,
+    pub transfer_bytes: TransferBytes,
 }
 
 impl<D: OffloadDevice> Clone for OffloadHint<D> {
@@ -261,6 +275,8 @@ impl<D: OffloadDevice> PartialEq for OffloadHint<D> {
             && self.ttl == other.ttl
             && self.exclusive_model == other.exclusive_model
             && self.resident_warm == other.resident_warm
+            && self.residency == other.residency
+            && self.transfer_bytes == other.transfer_bytes
     }
 }
 
@@ -276,6 +292,8 @@ impl<D: OffloadDevice> fmt::Debug for OffloadHint<D> {
             .field("ttl", &self.ttl)
             .field("exclusive_model", &self.exclusive_model)
             .field("resident_warm", &self.resident_warm)
+            .field("residency", &self.residency)
+            .field("transfer_bytes", &self.transfer_bytes)
             .finish()
     }
 }
@@ -292,6 +310,8 @@ impl<D: OffloadDevice> OffloadHint<D> {
             ttl: HintTtl::DEFAULT,
             exclusive_model: true,
             resident_warm: true,
+            residency: ResidencyTier::DeviceLocal,
+            transfer_bytes: TransferBytes::ZERO,
         }
     }
 
@@ -319,6 +339,16 @@ impl<D: OffloadDevice> OffloadHint<D> {
         self.resident_warm = resident_warm;
         self
     }
+
+    pub const fn with_residency(mut self, residency: ResidencyTier) -> Self {
+        self.residency = residency;
+        self
+    }
+
+    pub const fn with_transfer_bytes(mut self, transfer_bytes: TransferBytes) -> Self {
+        self.transfer_bytes = transfer_bytes;
+        self
+    }
 }
 
 /// Live, unexpired anticipatory hint visible on one [`OffloadView`] tick.
@@ -331,6 +361,8 @@ pub struct UpcomingDispatch<D: OffloadDevice> {
     pub remaining_eta: Duration,
     pub exclusive_model: bool,
     pub resident_warm: bool,
+    pub residency: ResidencyTier,
+    pub transfer_bytes: TransferBytes,
 }
 
 impl<D: OffloadDevice> Clone for UpcomingDispatch<D> {
@@ -351,6 +383,8 @@ impl<D: OffloadDevice> PartialEq for UpcomingDispatch<D> {
             && self.remaining_eta == other.remaining_eta
             && self.exclusive_model == other.exclusive_model
             && self.resident_warm == other.resident_warm
+            && self.residency == other.residency
+            && self.transfer_bytes == other.transfer_bytes
     }
 }
 
@@ -366,6 +400,8 @@ impl<D: OffloadDevice> fmt::Debug for UpcomingDispatch<D> {
             .field("remaining_eta", &self.remaining_eta)
             .field("exclusive_model", &self.exclusive_model)
             .field("resident_warm", &self.resident_warm)
+            .field("residency", &self.residency)
+            .field("transfer_bytes", &self.transfer_bytes)
             .finish()
     }
 }
@@ -399,6 +435,55 @@ impl Default for OffloadLimits {
     }
 }
 
+/// Memory residency tier of a model's backing weights or state on the target device.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum ResidencyTier {
+    /// Working set fits in device-local SRAM / scratchpad without spill.
+    #[default]
+    DeviceLocal,
+    /// Working set spills from device SRAM into shared unified memory (LPDDR / UMA).
+    UnifiedMemorySpill,
+    /// Backing weights or KV state reside in host/L2 memory or storage and require staging.
+    HostStaged,
+}
+
+/// Estimated host or unified-memory byte transfer for a dispatch (weight reads,
+/// SRAM spill traffic, or KV staging), used by cost models to price bandwidth contention.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct TransferBytes(u64);
+
+impl TransferBytes {
+    pub const ZERO: Self = Self(0);
+
+    pub const fn from_bytes(bytes: u64) -> Self {
+        Self(bytes)
+    }
+
+    pub const fn from_kib(kib: u64) -> Self {
+        Self(kib.saturating_mul(1_024))
+    }
+
+    pub const fn from_mib(mib: u64) -> Self {
+        Self(mib.saturating_mul(1_024 * 1_024))
+    }
+
+    pub const fn get(self) -> u64 {
+        self.0
+    }
+
+    pub fn as_mib(self) -> f64 {
+        self.0 as f64 / (1_024.0 * 1_024.0)
+    }
+}
+
+/// Registered per-model pool capabilities exposed to policies before dispatch.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ModelPoolInfo {
+    pub model: OffloadModelKey,
+    pub capacity: NonZeroUsize,
+    pub residency: ResidencyTier,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum OffloadViewError {
     #[error("no waiting dispatches to schedule")]
@@ -416,6 +501,7 @@ pub struct OffloadView<'a, D: OffloadDevice> {
     active: &'a [ActiveDispatch<D>],
     waiting: &'a [WaitingDispatch<D>],
     upcoming: &'a [UpcomingDispatch<D>],
+    model_pools: &'a [ModelPoolInfo],
     host: HostSample,
     since_last_background_complete: Option<Duration>,
     limits: OffloadLimits,
@@ -436,6 +522,7 @@ impl<D: OffloadDevice> fmt::Debug for OffloadView<'_, D> {
             .field("active", &self.active)
             .field("waiting", &self.waiting)
             .field("upcoming", &self.upcoming)
+            .field("model_pools", &self.model_pools)
             .field("host", &self.host)
             .field(
                 "since_last_background_complete",
@@ -473,6 +560,7 @@ impl<'a, D: OffloadDevice> OffloadView<'a, D> {
             active,
             waiting,
             upcoming: &[],
+            model_pools: &[],
             host: HostSample::default(),
             since_last_background_complete: None,
             limits,
@@ -481,6 +569,11 @@ impl<'a, D: OffloadDevice> OffloadView<'a, D> {
 
     pub fn with_upcoming(mut self, upcoming: &'a [UpcomingDispatch<D>]) -> Self {
         self.upcoming = upcoming;
+        self
+    }
+
+    pub fn with_model_pools(mut self, model_pools: &'a [ModelPoolInfo]) -> Self {
+        self.model_pools = model_pools;
         self
     }
 
@@ -504,6 +597,29 @@ impl<'a, D: OffloadDevice> OffloadView<'a, D> {
 
     pub fn upcoming(&self) -> &'a [UpcomingDispatch<D>] {
         self.upcoming
+    }
+
+    pub fn model_pools(&self) -> &'a [ModelPoolInfo] {
+        self.model_pools
+    }
+
+    pub fn max_per_model_for(&self, model: OffloadModelKey) -> NonZeroUsize {
+        self.model_pools
+            .iter()
+            .filter(|entry| entry.model == model)
+            .map(|entry| entry.capacity)
+            .min()
+            .map_or(self.limits.max_per_model, |cap| {
+                cap.min(self.limits.max_per_model)
+            })
+    }
+
+    pub fn residency_for(&self, model: OffloadModelKey) -> Option<ResidencyTier> {
+        self.model_pools
+            .iter()
+            .filter(|entry| entry.model == model)
+            .map(|entry| entry.residency)
+            .max()
     }
 
     pub fn host(&self) -> HostSample {

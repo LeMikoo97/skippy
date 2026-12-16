@@ -46,6 +46,7 @@ impl OffloadDevice for MockNpuDevice {
         concurrent_per_unit_ms: 0.3,
         cold_ms: 12.0,
         sequence_overhead_ms: 5.0,
+        per_mib_ms: 0.01,
     };
     const DEFAULT_SLOTS: OffloadSlots = OffloadSlots::new(NonZeroUsize::new(2).unwrap());
 }
@@ -77,6 +78,7 @@ impl OffloadDevice for MockGpuDevice {
         concurrent_per_unit_ms: 0.05,
         cold_ms: 4.0,
         sequence_overhead_ms: 0.0,
+        per_mib_ms: 0.005,
     };
     const DEFAULT_SLOTS: OffloadSlots = OffloadSlots::new(NonZeroUsize::new(4).unwrap());
 }
@@ -102,6 +104,7 @@ fn distinct_devices_use_independent_defaults_and_online_cost_learning() {
         concurrent_per_unit_ms: 0.8,
         cold_ms: 12.0,
         sequence_overhead_ms: 5.0,
+        per_mib_ms: 0.01,
     };
     let gpu_truth = OffloadCostTerms {
         fixed_ms: 0.5,
@@ -110,6 +113,7 @@ fn distinct_devices_use_independent_defaults_and_online_cost_learning() {
         concurrent_per_unit_ms: 0.1,
         cold_ms: 4.0,
         sequence_overhead_ms: 0.0,
+        per_mib_ms: 0.005,
     };
 
     let mut npu_online = OnlineOffloadCost::<MockNpuDevice>::default();

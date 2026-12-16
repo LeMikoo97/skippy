@@ -28,6 +28,8 @@ pub struct AneCostTerms {
     pub cold_ms: f64,
     /// Multi-stage setup overhead for packed sequence decoders.
     pub sequence_overhead_ms: f64,
+    /// Marginal memory-transfer latency per MiB of host or UMA traffic.
+    pub per_mib_ms: f64,
 }
 
 impl AneCostTerms {
@@ -40,6 +42,7 @@ impl AneCostTerms {
         concurrent_per_unit_ms: 0.35,
         cold_ms: 25.0,
         sequence_overhead_ms: 6.0,
+        per_mib_ms: 0.005,
     };
 
     pub const fn into_offload(self) -> OffloadCostTerms {
@@ -50,6 +53,7 @@ impl AneCostTerms {
             concurrent_per_unit_ms: self.concurrent_per_unit_ms,
             cold_ms: self.cold_ms,
             sequence_overhead_ms: self.sequence_overhead_ms,
+            per_mib_ms: self.per_mib_ms,
         }
     }
 
@@ -61,6 +65,7 @@ impl AneCostTerms {
             concurrent_per_unit_ms: terms.concurrent_per_unit_ms,
             cold_ms: terms.cold_ms,
             sequence_overhead_ms: terms.sequence_overhead_ms,
+            per_mib_ms: terms.per_mib_ms,
         }
     }
 

@@ -31,9 +31,9 @@ pub use sources::{
     SharedCostTerms,
 };
 pub use view::{
-    ActiveDispatch, HintEta, HintId, HintTtl, OffloadCostUnits, OffloadHint, OffloadLimits,
-    OffloadModelKey, OffloadPriority, OffloadShare, OffloadSlots, OffloadView, OffloadViewError,
-    UpcomingDispatch, WaitingDispatch,
+    ActiveDispatch, HintEta, HintId, HintTtl, ModelPoolInfo, OffloadCostUnits, OffloadHint,
+    OffloadLimits, OffloadModelKey, OffloadPriority, OffloadShare, OffloadSlots, OffloadView,
+    OffloadViewError, ResidencyTier, TransferBytes, UpcomingDispatch, WaitingDispatch,
 };
 
 /// Chooses which waiting dispatches enter the offload device or fall back on one

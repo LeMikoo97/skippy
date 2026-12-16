@@ -13,6 +13,8 @@ fn waiting(order: u64, model: &str, units: f64) -> WaitingDispatch {
         exclusive_model: true,
         can_fallback_cpu: false,
         resident_warm: true,
+        residency: AneResidencyTier::DeviceLocal,
+        transfer_bytes: AneTransferBytes::ZERO,
     }
 }
 
@@ -23,6 +25,8 @@ fn active(model: &str, exclusive_model: bool) -> ActiveDispatch {
         units: AneCostUnits::ONE,
         elapsed: Duration::from_millis(5),
         exclusive_model,
+        residency: AneResidencyTier::DeviceLocal,
+        transfer_bytes: AneTransferBytes::ZERO,
     }
 }
 
@@ -213,6 +217,7 @@ fn latency_bounded_respects_priority_aging_contention_and_fallback() {
             concurrent_per_unit_ms: 4.0,
             cold_ms: 20.0,
             sequence_overhead_ms: 6.0,
+            per_mib_ms: 0.0,
         },
     };
     let mut policy = LatencyBoundedAnePolicy::new(LatencyBoundedParams {
@@ -268,6 +273,7 @@ fn online_cost_model_learns_and_bounds_unexcited_directions() {
         concurrent_per_unit_ms: 1.0,
         cold_ms: 25.0,
         sequence_overhead_ms: 6.0,
+        per_mib_ms: 0.005,
     };
     let seed = AneCostTerms::APPLE_SILICON_DEFAULT;
     let mut model = OnlineAneCost::seeded(seed);
@@ -359,6 +365,7 @@ fn cost_models_saturate_extreme_and_non_finite_predictions() {
                 concurrent_per_unit_ms: 0.0,
                 cold_ms: 0.0,
                 sequence_overhead_ms: 0.0,
+                per_mib_ms: 0.0,
             },
         };
         assert_eq!(

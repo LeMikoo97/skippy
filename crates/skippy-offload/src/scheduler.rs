@@ -91,7 +91,8 @@ use std::{
 
 use crate::device::OffloadDevice;
 use crate::plan::{
-    ActiveDispatch, OffloadDecision, OffloadView, UpcomingDispatch, WaitingDispatch, assign_workers,
+    ActiveDispatch, ModelPoolInfo, OffloadDecision, OffloadView, ResidencyTier, TransferBytes,
+    UpcomingDispatch, WaitingDispatch, assign_workers,
 };
 pub use crate::plan::{
     BackgroundGap, BackgroundPacing, ContentionCap, FallbackWait, FixedOffloadCost, HintEta,
@@ -101,6 +102,7 @@ pub use crate::plan::{
     OffloadShape, OffloadShare, OffloadSlots, OffloadTarget, OffloadViewError, OnlineOffloadCost,
     PrimaryDeviceActivity, ReservationSlack, SharedCostTerms, WorkBalancedPolicy,
 };
+use crate::pool::{OffloadPool, OffloadPoolError};
 
 const WAIT_POLL_INTERVAL: Duration = Duration::from_millis(50);
 
@@ -147,6 +149,8 @@ pub struct OffloadRequest<D: OffloadDevice> {
     pub exclusive_model: bool,
     pub can_fallback: bool,
     pub resident_warm: bool,
+    pub residency: ResidencyTier,
+    pub transfer_bytes: TransferBytes,
 }
 
 impl<D: OffloadDevice> Clone for OffloadRequest<D> {
@@ -168,13 +172,15 @@ impl<D: OffloadDevice> fmt::Debug for OffloadRequest<D> {
             .field("exclusive_model", &self.exclusive_model)
             .field("can_fallback", &self.can_fallback)
             .field("resident_warm", &self.resident_warm)
+            .field("residency", &self.residency)
+            .field("transfer_bytes", &self.transfer_bytes)
             .finish()
     }
 }
 
 impl<D: OffloadDevice> OffloadRequest<D> {
     /// Construct a request with normal priority, one cost unit, exclusive model
-    /// access, warm residency, and no fallback.
+    /// access, warm residency, zero transfer bytes, device-local tier, and no fallback.
     pub const fn new(model: OffloadModelKey, workload: D::Workload) -> Self {
         Self {
             model,
@@ -184,6 +190,8 @@ impl<D: OffloadDevice> OffloadRequest<D> {
             exclusive_model: true,
             can_fallback: false,
             resident_warm: true,
+            residency: ResidencyTier::DeviceLocal,
+            transfer_bytes: TransferBytes::ZERO,
         }
     }
 
@@ -211,6 +219,16 @@ impl<D: OffloadDevice> OffloadRequest<D> {
         self.resident_warm = resident_warm;
         self
     }
+
+    pub const fn with_residency(mut self, residency: ResidencyTier) -> Self {
+        self.residency = residency;
+        self
+    }
+
+    pub const fn with_transfer_bytes(mut self, transfer_bytes: TransferBytes) -> Self {
+        self.transfer_bytes = transfer_bytes;
+        self
+    }
 }
 
 /// Decision returned to a caller after one or more scheduling ticks.
@@ -230,6 +248,10 @@ pub struct OffloadGrant<D: OffloadDevice> {
 }
 
 impl<D: OffloadDevice> OffloadGrant<D> {
+    pub(crate) fn scheduler_inner(&self) -> &Arc<SchedulerInner<D>> {
+        &self.inner
+    }
+
     pub fn shape(&self) -> OffloadShape<D> {
         self.shape
     }
@@ -333,6 +355,14 @@ struct ActiveEntry<D: OffloadDevice> {
     started: Instant,
     exclusive_model: bool,
     resident_warm: bool,
+    residency: ResidencyTier,
+    transfer_bytes: TransferBytes,
+}
+
+struct PoolRegistration {
+    id: NonZeroU64,
+    capacity: NonZeroUsize,
+    residency: ResidencyTier,
 }
 
 struct HintEntry<D: OffloadDevice> {
@@ -386,10 +416,11 @@ struct SchedulerState<D: OffloadDevice> {
     active: BTreeMap<u64, ActiveEntry<D>>,
     waiting: BTreeMap<u64, WaitingEntry<D>>,
     hints: BTreeMap<HintId, HintEntry<D>>,
+    model_pools: HashMap<OffloadModelKey, Vec<PoolRegistration>>,
     resolved: HashMap<u64, ResolvedGrant<D>>,
 }
 
-struct SchedulerInner<D: OffloadDevice> {
+pub(crate) struct SchedulerInner<D: OffloadDevice> {
     state: Mutex<SchedulerState<D>>,
     condvar: Condvar,
     #[cfg(feature = "async")]
@@ -401,6 +432,106 @@ impl<D: OffloadDevice> SchedulerInner<D> {
         self.state
             .lock()
             .map_err(|_| OffloadScheduleError::LockPoisoned)
+    }
+
+    pub(crate) fn register_pool(
+        &self,
+        model: OffloadModelKey,
+        capacity: NonZeroUsize,
+        residency: ResidencyTier,
+    ) -> Result<NonZeroU64, OffloadScheduleError> {
+        let mut state = self.lock_state()?;
+        let pool_id = NonZeroU64::new(state.allocate_id()).expect("allocate_id yields non-zero");
+        state
+            .model_pools
+            .entry(model)
+            .or_default()
+            .push(PoolRegistration {
+                id: pool_id,
+                capacity,
+                residency,
+            });
+        Ok(pool_id)
+    }
+
+    pub(crate) fn update_pool_residency(
+        &self,
+        model: OffloadModelKey,
+        pool_id: NonZeroU64,
+        residency: ResidencyTier,
+    ) -> Result<(), OffloadScheduleError> {
+        let woke = {
+            let mut state = self.lock_state()?;
+            if let Some(entries) = state.model_pools.get_mut(&model)
+                && let Some(entry) = entries.iter_mut().find(|entry| entry.id == pool_id)
+            {
+                entry.residency = residency;
+            }
+            state.plan_tick()
+        };
+        if woke {
+            self.notify_waiters();
+        }
+        Ok(())
+    }
+
+    pub(crate) fn unregister_pool(&self, model: OffloadModelKey, pool_id: NonZeroU64) {
+        let woke = {
+            let Ok(mut state) = self.state.lock() else {
+                return;
+            };
+            if let Some(entries) = state.model_pools.get_mut(&model) {
+                entries.retain(|entry| entry.id != pool_id);
+                if entries.is_empty() {
+                    state.model_pools.remove(&model);
+                }
+            }
+            state.plan_tick()
+        };
+        if woke {
+            self.notify_waiters();
+        }
+    }
+
+    pub(crate) fn schedule_blocking(
+        self: &Arc<Self>,
+        request: OffloadRequest<D>,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<OffloadAssignment<D>, OffloadScheduleError> {
+        let mut guard = WaiterGuard::enqueue(Arc::clone(self), request)?;
+        let mut state = self.lock_state()?;
+        loop {
+            if is_cancelled(cancel) {
+                drop(state);
+                return Err(OffloadScheduleError::Cancelled);
+            }
+            if let Some(grant) = state.resolved.remove(&guard.order) {
+                guard.completed = true;
+                drop(state);
+                return grant.into_assignment(self);
+            }
+            let woke = state.plan_tick();
+            if let Some(grant) = state.resolved.remove(&guard.order) {
+                guard.completed = true;
+                let wake_others = woke && !state.resolved.is_empty();
+                drop(state);
+                if wake_others {
+                    self.notify_waiters();
+                }
+                return grant.into_assignment(self);
+            }
+            if woke && !state.resolved.is_empty() {
+                self.notify_waiters();
+            }
+            let wait_timeout = state.next_wake_timeout(Instant::now());
+            // Hold the mutex directly into wait_timeout so no wakeup from complete()
+            // or a dropping sibling WaiterGuard can land between check and sleep.
+            let (next_state, _) = self
+                .condvar
+                .wait_timeout(state, wait_timeout)
+                .map_err(|_| OffloadScheduleError::LockPoisoned)?;
+            state = next_state;
+        }
     }
 
     fn notify_waiters(&self) {
@@ -467,6 +598,7 @@ impl<D: OffloadDevice> OffloadScheduler<D> {
                     active: BTreeMap::new(),
                     waiting: BTreeMap::new(),
                     hints: BTreeMap::new(),
+                    model_pools: HashMap::new(),
                     resolved: HashMap::new(),
                 }),
                 condvar: Condvar::new(),
@@ -474,6 +606,28 @@ impl<D: OffloadDevice> OffloadScheduler<D> {
                 notify: tokio::sync::Notify::new(),
             }),
         })
+    }
+
+    /// Creates a fixed-capacity lock-free resource pool bound to `model_key`
+    /// on this scheduler with `ResidencyTier::DeviceLocal` backing residency.
+    pub fn pool<R: Send>(
+        &self,
+        model_key: OffloadModelKey,
+        resources: Vec<R>,
+    ) -> Result<OffloadPool<D, R>, OffloadPoolError> {
+        self.pool_with_residency(model_key, ResidencyTier::DeviceLocal, resources)
+    }
+
+    /// Creates a fixed-capacity lock-free resource pool bound to `model_key`
+    /// with an explicit backing [`ResidencyTier`], exposing capacity and
+    /// tier-fit to policies before dispatch.
+    pub fn pool_with_residency<R: Send>(
+        &self,
+        model_key: OffloadModelKey,
+        residency: ResidencyTier,
+        resources: Vec<R>,
+    ) -> Result<OffloadPool<D, R>, OffloadPoolError> {
+        OffloadPool::register(Arc::clone(&self.inner), model_key, residency, resources)
     }
 
     /// Post an anticipatory dispatch hint. Dropping the returned guard (or
@@ -575,41 +729,7 @@ impl<D: OffloadDevice> OffloadScheduler<D> {
         request: OffloadRequest<D>,
         cancel: Option<&AtomicBool>,
     ) -> Result<OffloadAssignment<D>, OffloadScheduleError> {
-        let mut guard = WaiterGuard::enqueue(Arc::clone(&self.inner), request)?;
-        let mut state = self.inner.lock_state()?;
-        loop {
-            if is_cancelled(cancel) {
-                drop(state);
-                return Err(OffloadScheduleError::Cancelled);
-            }
-            if let Some(grant) = state.resolved.remove(&guard.order) {
-                guard.completed = true;
-                drop(state);
-                return grant.into_assignment(&self.inner);
-            }
-            let woke = state.plan_tick();
-            if let Some(grant) = state.resolved.remove(&guard.order) {
-                guard.completed = true;
-                let wake_others = woke && !state.resolved.is_empty();
-                drop(state);
-                if wake_others {
-                    self.inner.notify_waiters();
-                }
-                return grant.into_assignment(&self.inner);
-            }
-            if woke && !state.resolved.is_empty() {
-                self.inner.notify_waiters();
-            }
-            let wait_timeout = state.next_wake_timeout(Instant::now());
-            // Hold the mutex directly into wait_timeout so no wakeup from complete()
-            // or a dropping sibling WaiterGuard can land between check and sleep.
-            let (next_state, _) = self
-                .inner
-                .condvar
-                .wait_timeout(state, wait_timeout)
-                .map_err(|_| OffloadScheduleError::LockPoisoned)?;
-            state = next_state;
-        }
+        self.inner.schedule_blocking(request, cancel)
     }
 
     /// Wait asynchronously until the configured [`OffloadPolicy`] admits `request`
@@ -869,7 +989,9 @@ impl<D: OffloadDevice> SchedulerState<D> {
                     total_conc,
                     !entry.resident_warm,
                 )
-                .with_model(entry.model);
+                .with_model(entry.model)
+                .with_transfer_bytes(entry.transfer_bytes)
+                .with_residency(entry.residency);
                 let predicted = self.cost.predict(&shape);
                 predicted.saturating_sub(now.saturating_duration_since(entry.started))
             })
@@ -894,6 +1016,41 @@ impl<D: OffloadDevice> SchedulerState<D> {
             .collect()
     }
 
+    fn effective_max_per_model(&self, model: OffloadModelKey) -> usize {
+        let pool_cap = self
+            .model_pools
+            .get(&model)
+            .and_then(|entries| entries.iter().map(|entry| entry.capacity).min());
+        pool_cap.map_or(self.limits.max_per_model.get(), |cap| {
+            cap.get().min(self.limits.max_per_model.get())
+        })
+    }
+
+    fn pool_residency(&self, model: OffloadModelKey) -> Option<ResidencyTier> {
+        self.model_pools
+            .get(&model)
+            .and_then(|entries| entries.iter().map(|entry| entry.residency).max())
+    }
+
+    fn model_pools(&self) -> Vec<ModelPoolInfo> {
+        self.model_pools
+            .iter()
+            .filter_map(|(&model, entries)| {
+                let capacity = entries.iter().map(|entry| entry.capacity).min()?;
+                let residency = entries
+                    .iter()
+                    .map(|entry| entry.residency)
+                    .max()
+                    .unwrap_or_default();
+                Some(ModelPoolInfo {
+                    model,
+                    capacity,
+                    residency,
+                })
+            })
+            .collect()
+    }
+
     fn reserve_extra_workers(
         &mut self,
         inner: &Arc<SchedulerInner<D>>,
@@ -903,12 +1060,20 @@ impl<D: OffloadDevice> SchedulerState<D> {
         wanted_extra: usize,
         resident_warm: bool,
     ) -> (Vec<OffloadGrant<D>>, bool) {
+        let active_for_model = self
+            .active
+            .values()
+            .filter(|entry| entry.model == model)
+            .count();
+        let remaining_for_model = self
+            .effective_max_per_model(model)
+            .saturating_sub(active_for_model);
         let available = self
             .limits
             .max_in_flight
             .get()
             .saturating_sub(self.active.len())
-            .min(self.limits.max_per_model.get())
+            .min(remaining_for_model)
             .min(wanted_extra);
         if available == 0 {
             return (Vec::new(), false);
@@ -958,12 +1123,14 @@ impl<D: OffloadDevice> SchedulerState<D> {
         self.refresh_external_sources();
         let (active_view, waiting_orders, waiting_view, upcoming_view) =
             self.build_view_inputs(now);
+        let model_pools = self.model_pools();
         let since_bg = self
             .last_background_complete
             .map(|at| now.saturating_duration_since(at));
         let view = match OffloadView::new(&active_view, &waiting_view, self.limits) {
             Ok(view) => view
                 .with_upcoming(&upcoming_view)
+                .with_model_pools(&model_pools)
                 .with_host(self.last_host_sample)
                 .with_since_last_background_complete(since_bg),
             Err(error) => return self.fail_waiting(OffloadScheduleError::InvalidView(error)),
@@ -1004,11 +1171,18 @@ impl<D: OffloadDevice> SchedulerState<D> {
                 units: entry.units,
                 elapsed: now.saturating_duration_since(entry.started),
                 exclusive_model: entry.exclusive_model,
+                residency: entry.residency,
+                transfer_bytes: entry.transfer_bytes,
             })
             .collect();
         let mut waiting_orders = Vec::with_capacity(self.waiting.len());
         let mut waiting_view = Vec::with_capacity(self.waiting.len());
         for (&order, entry) in &self.waiting {
+            let residency = self
+                .pool_residency(entry.request.model)
+                .map_or(entry.request.residency, |tier| {
+                    tier.max(entry.request.residency)
+                });
             waiting_orders.push(order);
             waiting_view.push(WaitingDispatch {
                 order,
@@ -1020,6 +1194,8 @@ impl<D: OffloadDevice> SchedulerState<D> {
                 exclusive_model: entry.request.exclusive_model,
                 can_fallback: entry.request.can_fallback,
                 resident_warm: entry.request.resident_warm,
+                residency,
+                transfer_bytes: entry.request.transfer_bytes,
             });
         }
         let upcoming_view = self
@@ -1031,6 +1207,9 @@ impl<D: OffloadDevice> SchedulerState<D> {
                     .posted
                     .checked_add(entry.hint.eta.get())
                     .unwrap_or(entry.expires_at);
+                let residency = self
+                    .pool_residency(entry.hint.model)
+                    .map_or(entry.hint.residency, |tier| tier.max(entry.hint.residency));
                 UpcomingDispatch {
                     id,
                     model: entry.hint.model,
@@ -1040,6 +1219,8 @@ impl<D: OffloadDevice> SchedulerState<D> {
                     remaining_eta: target_arrival.saturating_duration_since(now),
                     exclusive_model: entry.hint.exclusive_model,
                     resident_warm: entry.hint.resident_warm,
+                    residency,
+                    transfer_bytes: entry.hint.transfer_bytes,
                 }
             })
             .collect();
@@ -1068,13 +1249,20 @@ impl<D: OffloadDevice> SchedulerState<D> {
                 }
                 OffloadTarget::Device => {
                     let active_id = self.allocate_id();
+                    let residency = self
+                        .pool_residency(entry.request.model)
+                        .map_or(entry.request.residency, |tier| {
+                            tier.max(entry.request.residency)
+                        });
                     let shape = OffloadShape::at_concurrency(
                         entry.request.workload,
                         entry.request.units,
                         total_conc,
                         !entry.request.resident_warm,
                     )
-                    .with_model(entry.request.model);
+                    .with_model(entry.request.model)
+                    .with_transfer_bytes(entry.request.transfer_bytes)
+                    .with_residency(residency);
                     self.active.insert(
                         active_id,
                         ActiveEntry {
@@ -1085,6 +1273,8 @@ impl<D: OffloadDevice> SchedulerState<D> {
                             started: now,
                             exclusive_model: entry.request.exclusive_model,
                             resident_warm: entry.request.resident_warm,
+                            residency,
+                            transfer_bytes: entry.request.transfer_bytes,
                         },
                     );
                     self.resolved
