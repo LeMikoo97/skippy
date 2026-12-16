@@ -134,6 +134,8 @@ public:
                                     rust::Slice<float> output) noexcept;
 
     // `tokens` holds every group concatenated; `lengths[i]` is group i's size.
+    // The group split lives in bridge-owned scratch, so a warm call allocates
+    // nothing - which is also why this is not const.
     [[nodiscard]] EmbedResult embed_batch(const Session& session,
                                           rust::Slice<const std::int32_t> tokens,
                                           rust::Slice<const std::uint32_t> lengths,
@@ -143,6 +145,7 @@ public:
                                       rust::Str document) noexcept;
 
     // One score per document; the whole group is decoded in a single pass.
+    // The document views live in bridge-owned scratch for the call alone.
     [[nodiscard]] RerankBatchResult rerank_batch(const Session& session, rust::Str query,
                                                  rust::Slice<const rust::Str> documents,
                                                  rust::Slice<float> scores) noexcept;

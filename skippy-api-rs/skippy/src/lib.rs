@@ -198,8 +198,7 @@ impl Runtime {
 
 impl StageChain<'_> {
     pub fn run(&mut self, tokens: &[Token]) -> Result<Option<Vec<u8>>, StageError> {
-        let native: Vec<i32> = tokens.iter().map(|token| token.0).collect();
-        let result = self.runtime.lock().pin_mut().run_chain(self.chain.pin_mut(), &native);
+        let result = self.runtime.lock().pin_mut().run_chain(self.chain.pin_mut(), tokens_as_native(tokens));
         if !result.ok {
             return Err(StageError::Rejected(result.error));
         }
@@ -344,8 +343,8 @@ impl StagedSession<'_> {
     /// Returns the number of values written, or the backend's reason: a
     /// non-terminal stage has no pooling head and refuses to embed.
     pub fn embed_into(&mut self, tokens: &[Token], output: &mut [f32]) -> Result<usize, StageError> {
-        let native: Vec<i32> = tokens.iter().map(|token| token.0).collect();
-        let result = self.model.runtime.lock().pin_mut().staged_embed(self.handle.pin_mut(), &native, output);
+        let result =
+            self.model.runtime.lock().pin_mut().staged_embed(self.handle.pin_mut(), tokens_as_native(tokens), output);
         if result.ok { Ok(result.dimensions) } else { Err(StageError::Rejected(result.error)) }
     }
 }
@@ -536,18 +535,19 @@ impl Session<'_> {
     }
 
     /// One unit-normalised embedding per group, decoded in a single native
-    /// pass. Needs a session created with `SessionConfig::sequences` at least
-    /// `groups.len()`.
+    /// pass. Needs an embedding session created with `SessionConfig::sequences`
+    /// at least `groups.len()`.
     pub fn embed_batch(&mut self, groups: &[&[Token]]) -> Result<Vec<Vec<f32>>, WorkloadError> {
-        let mut flat: Vec<i32> = Vec::with_capacity(groups.iter().map(|group| group.len()).sum());
+        let extent = batch_extent(&self.workload, groups.iter().map(|group| group.len()))?;
+        let dimensions = self.workload.output_dimensions;
+        let mut flat: Vec<i32> = Vec::with_capacity(extent.tokens);
         let mut lengths: Vec<u32> = Vec::with_capacity(groups.len());
         for group in groups {
             flat.extend(group.iter().map(|token| token.0));
             lengths.push(u32::try_from(group.len()).map_err(|_| WorkloadError::TooManyTokens)?);
         }
 
-        let dimensions = self.workload.output_dimensions;
-        let mut output = vec![0.0f32; dimensions * groups.len()];
+        let mut output = vec![0.0f32; extent.values];
         let result = self.runtime.lock().pin_mut().embed_batch(&self.handle, &flat, &lengths, &mut output);
         workload_result(result.status, &result.error)?;
         Ok(output.chunks_exact(dimensions).map(<[f32]>::to_vec).collect())
@@ -586,6 +586,40 @@ impl Drop for Session<'_> {
     fn drop(&mut self) {
         let _ = self.runtime.lock().pin_mut().release_session(self.handle.pin_mut());
     }
+}
+
+/// How much of each buffer one `embed_batch` call fills, settled before
+/// anything is allocated or the bridge is called.
+#[derive(Debug, PartialEq, Eq)]
+struct BatchExtent {
+    /// Values in the flattened token buffer.
+    tokens: usize,
+    /// Values in the output buffer: one embedding per group.
+    values: usize,
+}
+
+/// Sizes a batch against the session's workload: what the backend would
+/// refuse is refused here, as a typed error rather than a wrapping size.
+fn batch_extent(
+    workload: &WorkloadInfo,
+    lengths: impl ExactSizeIterator<Item = usize>,
+) -> Result<BatchExtent, WorkloadError> {
+    // The native check would report the zero width first; the kind is the
+    // better answer and is already known here.
+    if workload.kind != WorkloadKind::Embedding {
+        return Err(WorkloadError::UnsupportedWorkload);
+    }
+    let dimensions = workload.output_dimensions;
+    if dimensions == 0 {
+        return Err(WorkloadError::NoEmbeddingDimensions);
+    }
+    // A size that does not fit exceeds any sequence or token budget a session
+    // was created with, which is what the backend would have said.
+    let values = dimensions.checked_mul(lengths.len()).ok_or(WorkloadError::TooManySequences)?;
+    let tokens = lengths
+        .into_iter()
+        .try_fold(0usize, |total, length| total.checked_add(length).ok_or(WorkloadError::TooManyTokens))?;
+    Ok(BatchExtent { tokens, values })
 }
 
 /// The model path: the bridge carries the loader's reason in
@@ -755,5 +789,59 @@ mod tests {
     #[test]
     fn empty_plans_are_out_of_memory() {
         assert_eq!(plan_or_oom(Vec::new()), Err(StagePlanError::OutOfMemory));
+    }
+
+    /// Runs `embed_batch` on a session whose bridge is never meant to be
+    /// reached: the handle is null, so anything that crosses into native code
+    /// panics at the deref. What Rust refuses first needs no model to prove.
+    fn embed_batch_of(workload: WorkloadInfo, groups: &[&[Token]]) -> Result<Vec<Vec<f32>>, WorkloadError> {
+        let runtime = Runtime { bridge: Mutex::new(UniquePtr::null()) };
+        let mut session = Session { runtime: &runtime, _model: PhantomData, handle: UniquePtr::null(), workload };
+        let result = session.embed_batch(groups);
+        // Nothing native exists behind this session, so its Drop has nothing
+        // to release - and could not hand a null handle to a null bridge.
+        std::mem::forget(session);
+        result
+    }
+
+    fn embedding_of_width(output_dimensions: usize) -> WorkloadInfo {
+        WorkloadInfo {
+            kind: WorkloadKind::Embedding,
+            pooling: NativePooling::None,
+            embedding_pooling: Some(Pooling::Mean),
+            output_dimensions,
+            classifier_outputs: 0,
+            has_encoder: true,
+            has_decoder: false,
+        }
+    }
+
+    #[test]
+    fn a_batch_too_large_to_size_is_a_typed_error() {
+        let groups = [&[Token(1)][..], &[Token(2)][..]];
+        let error = embed_batch_of(embedding_of_width(usize::MAX), &groups).unwrap_err();
+        assert_eq!(error, WorkloadError::TooManySequences);
+
+        // The token total is checked too, though no real slices could reach it.
+        assert_eq!(
+            batch_extent(&embedding_of_width(1), [usize::MAX, 1].into_iter()),
+            Err(WorkloadError::TooManyTokens)
+        );
+    }
+
+    #[test]
+    fn a_batch_extent_is_its_token_total_and_one_embedding_per_group() {
+        assert_eq!(batch_extent(&embedding_of_width(4), [2, 3].into_iter()), Ok(BatchExtent { tokens: 5, values: 8 }));
+    }
+
+    #[test]
+    fn a_batch_on_a_session_that_cannot_embed_is_refused_before_the_bridge() {
+        let zero_width = embedding_of_width(0);
+        let error = embed_batch_of(zero_width, &[&[Token(1)]]).unwrap_err();
+        assert_eq!(error, WorkloadError::NoEmbeddingDimensions);
+
+        let reranker = WorkloadInfo { kind: WorkloadKind::Rerank, classifier_outputs: 1, ..zero_width };
+        let error = embed_batch_of(reranker, &[&[Token(1)]]).unwrap_err();
+        assert_eq!(error, WorkloadError::UnsupportedWorkload);
     }
 }

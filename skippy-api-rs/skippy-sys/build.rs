@@ -58,6 +58,7 @@ fn main() {
         .define("LLAMA_BUILD_COMMON", "OFF")
         .define("LLAMA_BUILD_TOOLS", "OFF")
         .define("LLAMA_CURL", "OFF")
+        .define("GGML_CPU_KLEIDIAI", "OFF")
         .build_target("skippy_llama")
         .build()
         .join("build");
@@ -78,6 +79,7 @@ fn main() {
         .flag_if_supported("-Wall")
         .flag_if_supported("-Wextra")
         .flag_if_supported("-Wpedantic")
+        .flag_if_supported("-Werror")
         .compile("skippy_sys_bridge");
 }
 
