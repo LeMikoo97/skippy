@@ -13,6 +13,7 @@ mod mil_common;
 
 pub mod dflash;
 pub mod ffn_prefill;
+pub mod laya;
 pub mod target_verifier;
 
 /// Weight storage representation for Core ML ANE constant tensors.
