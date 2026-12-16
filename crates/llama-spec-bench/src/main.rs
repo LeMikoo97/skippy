@@ -161,7 +161,12 @@ fn main() -> Result<()> {
             args.target_model_path.display()
         );
     }
-    if !args.draft_model_path.is_file() {
+    let valid_draft = if args.dflash {
+        skippy_runtime::is_dflash_draft_path(&args.draft_model_path)
+    } else {
+        args.draft_model_path.is_file()
+    };
+    if !valid_draft {
         bail!(
             "draft model does not exist: {}",
             args.draft_model_path.display()

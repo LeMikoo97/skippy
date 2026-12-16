@@ -87,6 +87,17 @@ impl DFlashVariant {
     }
 }
 
+pub(crate) fn has_mlmodelc_extension(path: &Path) -> bool {
+    path.extension().is_some_and(|ext| ext == "mlmodelc")
+}
+
+/// Returns whether `path` is a readable DFlash draft target on this platform:
+/// a regular GGUF file anywhere, or a compiled `.mlmodelc` directory bundle on
+/// macOS.
+pub fn is_dflash_draft_path(path: &Path) -> bool {
+    path.is_file() || (cfg!(target_os = "macos") && path.is_dir() && has_mlmodelc_extension(path))
+}
+
 /// Caller-selected draft placement and proposal bounds.
 #[derive(Debug, Clone, Default)]
 pub struct DFlashDraftOptions {
@@ -2156,6 +2167,31 @@ mod tests {
         assert!(ane::requested(&options, Path::new("/tmp/draft.mlmodelc")));
         if std::env::var_os("SKIPPY_DFLASH_ANE_MODEL").is_none() {
             assert!(!ane::requested(&options, Path::new("/tmp/draft.gguf")));
+        }
+    }
+
+    #[test]
+    fn dflash_draft_path_accepts_files_and_macos_mlmodelc_bundles() {
+        let dir = tempfile::tempdir().unwrap();
+        let gguf_file = dir.path().join("draft.gguf");
+        std::fs::write(&gguf_file, b"").unwrap();
+        let mlmodelc_dir = dir.path().join("draft.mlmodelc");
+        std::fs::create_dir(&mlmodelc_dir).unwrap();
+        let plain_dir = dir.path().join("plain_dir");
+        std::fs::create_dir(&plain_dir).unwrap();
+        let missing = dir.path().join("missing.mlmodelc");
+
+        for (case, path, expected) in [
+            ("regular gguf file", gguf_file.as_path(), true),
+            (
+                "mlmodelc bundle dir",
+                mlmodelc_dir.as_path(),
+                cfg!(target_os = "macos"),
+            ),
+            ("non-mlmodelc dir", plain_dir.as_path(), false),
+            ("missing path", missing.as_path(), false),
+        ] {
+            assert_eq!(is_dflash_draft_path(path), expected, "{case}");
         }
     }
 }

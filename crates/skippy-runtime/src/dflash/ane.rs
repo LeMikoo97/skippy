@@ -18,7 +18,7 @@ use crate::write_native_log_note;
 pub(super) fn requested(options: &DFlashDraftOptions, draft_path: &Path) -> bool {
     options.device.as_deref() == Some("ANE")
         || std::env::var_os("SKIPPY_DFLASH_ANE_MODEL").is_some()
-        || draft_path.extension().is_some_and(|e| e == "mlmodelc")
+        || super::has_mlmodelc_extension(draft_path)
 }
 
 struct NativeOutputHeadProjector {
@@ -130,7 +130,7 @@ pub(super) fn open_ane_draft(
     let lanes = usize::try_from(config.lane_count.max(1)).context("lane count exceeds usize")?;
     let lanes_i32 = i32::try_from(lanes).context("lane count exceeds i32")?;
 
-    let mut ane = if draft_path.extension().is_some_and(|e| e == "mlmodelc") {
+    let mut ane = if super::has_mlmodelc_extension(draft_path) {
         let embeddings = std::env::var_os("SKIPPY_DFLASH_ANE_EMBEDDINGS");
         AneDraft::from_compiled(
             draft_path,

@@ -60,7 +60,7 @@ pub use dflash::{
     DFlashFeatureEncoding, DFlashFeatureRows, DFlashHealth, DFlashProposal, DFlashVariant,
     ExecutedAneDFlashPropose, PreparedAneDFlashPropose, PreparedDFlashPropose,
     dflash_feature_identity, dflash_feature_layer, dflash_feature_payload_bytes,
-    frame_has_dflash_features,
+    frame_has_dflash_features, is_dflash_draft_path,
 };
 pub use error::NativeError;
 pub(crate) use error::ensure_ok;
