@@ -325,6 +325,32 @@ def rounds(o):
         m['proof_ok'] = 1.0 if o.get('proof_ok') else 0.0
         m['valid'] = 1.0 if o.get('valid') else 0.0
         m['ids_identical'] = 1.0 if (o.get('v2') or {}).get('reference_in_all_arms') else 0.0
+    elif k == 'm6bns-rpt':
+        # round 49 c17 of the M6 climb: the tiny-K q8_0 GEMV one-row-per-thread kernel, threadgroup-size arms (tools/m6bns_rpt.py writes the file)
+        f = lambda x: 0.0 if x is None else float(x)      # noqa: E731
+        for key, v in (o.get('means') or {}).items():     # kept_d0, old_d0, rpt32_d0 ... and the depth-7 means (reported only)
+            m['tps/' + key] = f(v)
+        g = o.get('kept_vs_old_d0') or {}
+        m['gain_pct/kept_vs_old'] = f(g.get('mean_pct'))
+        m['se_pct/kept_vs_old'] = f(g.get('se_pct'))
+        for lab, a in (o.get('arms_decision') or {}).items():
+            g = a.get('gain_d0') or {}
+            m['gain_pct/' + lab] = f(g.get('mean_pct'))
+            m['se_pct/' + lab] = f(g.get('se_pct'))
+            m['pairs_positive/' + lab] = f(g.get('pairs_in_favour'))
+            m['n_pairs/' + lab] = f(g.get('n'))
+            m['robust_gain_pct/' + lab] = f(g.get('robust_gain_pct'))
+            g7 = a.get('gain_d7') or a.get('gain_d7_reported_only') or {}
+            m['gain_d7_pct/' + lab] = f(g7.get('mean_pct'))
+            m['neutral/' + lab] = 1.0 if a.get('decision') == 'NEUTRAL' else 0.0
+            m['kept/' + lab] = 1.0 if a.get('decision') == 'KEPT' else 0.0
+        m['bar_pct'] = f(o.get('bar_pct'))
+        m['kept'] = 1.0 if o.get('decision') == 'KEPT' else 0.0
+        m['falsified'] = 1.0 if o.get('decision') == 'FALSIFIED' else 0.0
+        m['proof_ok'] = 1.0 if o.get('proof_ok') else 0.0
+        if 'valid' in o:
+            m['valid'] = 1.0 if o.get('valid') else 0.0
+        m['ids_identical'] = 1.0 if (o.get('v2') or {}).get('reference_in_all_arms') else 0.0
     elif k in ('m6bns-fasplit', 'm6bns-q2shape'):
         # round 43 c9 of the M6 climb: the FLASH_ATTN_EXT token-split arms (tools/m6bns_fasplit.py writes the file);
         # round 44 c10: the q2_0 MoE down GEMV thread-shape arms (tools/m6bns_q2shape.py writes the file)
@@ -406,6 +432,10 @@ PROTOCOL = {'ab': 'ctx 4096, 64 greedy tokens, depth 7, reps 3, arms x 6, ids 28
              'm6bns-mulmvshape': 'ctx 4096, 64 greedy tokens, depth 0 (no speculation; depth 7 reported only), reps 3, fourteen arms x 6 '
                               '(old-d7 | new-<label>-d7 for kept, sk1, sk1r4, sk1r8, sk2, sk2r4 | new-<label>-d0 for the same | old-d0), '
                               'the shape knobs GGML_METAL_MUL_MV_SMALL_K / _NSG / _NR0 of the bundle 41ad949f4e90, GGML_METAL_C6_DISPATCH=1 in every new arm',
+             'm6bns-rpt': 'ctx 4096, 64 greedy tokens, depth 0 (no speculation; depth 7 reported only), reps 3, twelve cells x 6 '
+                          '(old-d7 | new-<label>-d7 for kept, rpt32, rpt64, rpt128, rpt256 | new-<label>-d0 for the same | old-d0), '
+                          'the one-row-per-thread kernel of the bundle a95fe8830249 behind GGML_METAL_MUL_MV_Q8_RPT=64 and GGML_METAL_MUL_MV_Q8_RPT_TG=<32|64|128|256> '
+                          'on the round-42 kept env, GGML_METAL_C6_DISPATCH=1 in every new arm, decision each new-<label>-d0 vs new-kept-d0',
              'm6bns-iq2var': 'ctx 4096, 64 greedy tokens, depth 0 (no speculation; depth 7 reported only), reps 3, sixteen arms x 6 '
                               '(old-d7 | new-<label>-d7 for kept, off, ruoh, r8, v1, ru, cgbal | new-<label>-d0 for the same | old-d0), '
                               'decision each new-<label>-d0 vs new-kept-d0, ids 280359ac9279c7e0',

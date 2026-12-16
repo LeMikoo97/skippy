@@ -3,6 +3,17 @@
  "bundle": "a95fe8830249",
  "candidate": "m6bns-c17-m6b",
  "chunks": 12,
+ "closeout_tools": "tools/m6bns_rpt.py 17 (dry 21:48Z, --write 21:49Z; never changed after the read), recovery-src/entry-r49-closed.md (Part B 21:51:08Z), the trail row c17 (round 49), ledger line 382 (MEASURED); the MLflow mirror written 22:05Z Dec 16 (run 590e9108d61c4c169acfabe4d74f9d8b)",
+ "closeout_written_utc": "2026-12-16T21:52:59Z",
+ "decision": "FALSIFIED: no threadgroup-size arm of the one-row-per-thread kernel passes the bar against the kept arm at depth 0 (rpt32 +0.250, rpt64 +0.179, rpt128 +0.210, rpt256 +0.141 pct); NOTHING KEPT",
+ "depth0_means_tps": {
+  "kept": 33.982,
+  "old": 30.903,
+  "rpt128": 34.053,
+  "rpt256": 34.029,
+  "rpt32": 34.067,
+  "rpt64": 34.043
+ },
  "derived_from": "58f0be0e2673",
  "digests": {
   "sha256_b64": "a95fe8830249a580c9ae6bd6c4e533bb75c07d172cefb59591de8e6ab1869e7b",
@@ -62,9 +73,14 @@
  "harness_mtime": 1797425389,
  "harness_sha256": "0285967621211df5be37f19ce17f6a01d394c020bdc54f2fc9321d7edd580f22",
  "harness_sha256_base": "bb206545ee64b985498ca7364d2d69aadcd20ac986d05e133366752c13e921f3",
- "job": null,
+ "job": "job_tfbks8yjr148kzk",
  "job_name": "skippy-inkling2-m6bns-c17-m6b-a95fe8830249",
- "manifest_updated_utc": "2026-12-16T19:13:13Z",
+ "jobs": [
+  "job_6v0bk8tyvp9kd8b INVALID (not measured; presumed dead by the lab) 2026-12-16T20:06:09Z",
+  "job_tfbks8yjr148kzk SUCCEEDED 2026-12-16T21:44:44Z (the ONE jy rerun; MEASURED: FALSIFIED)"
+ ],
+ "manifest_updated_utc": "2026-12-16T21:52:59Z",
+ "mlflow_run": "590e9108d61c4c169acfabe4d74f9d8b in the experiment 46 (written 2026-12-16T22:05Z Dec 16: 52 metrics, the artifacts result.json and the job log; the exporter tools/mlflow_export.py got its branch for the kind m6bns-rpt at the 22:00Z pass; the first attempt at 21:49Z planned 0 runs - recovery-src/m6bns-c17-mlflow-export-2149-empty.txt)",
  "new_env": "PLANNED arms (final text in the spec tool): old; kept = GGML_METAL_C6_DISPATCH=1 GGML_METAL_MUL_MV_SMALL_K=128 GGML_METAL_MUL_MV_NSG=1; rpt32; rpt64; rpt128; rpt256 = the kept env plus GGML_METAL_MUL_MV_Q8_RPT=64 and GGML_METAL_MUL_MV_Q8_RPT_TG=<n>",
  "new_patch_mtime": 1797448006,
  "part_a_heading": "## Round 49 - the M6 no-speculation climb (M6B-NS), round c17: the tiny-K dense q8_0 GEMV (the loop-block control-gain projection, 64 to 4608) by a one-row-per-thread kernel, swept by its threadgroup size at depth 0 (registered before any spec and before any submit, written 2026-12-16T19:12:51Z)",
@@ -76,7 +92,7 @@
  "patch_hunks": 2,
  "patch_note": "round 49 (M6B-NS c17): ADDS the kernel kernel_mul_mv_q8_0_f32_rpt (tiny-K q8_0 GEMV, one row per thread) and its env-gated selection in the Q8_0 case of ggml_metal_library_get_pipeline_mul_mv: GGML_METAL_MUL_MV_Q8_RPT=<K> selects it for ne00 <= K at batch 1 (single matrix, contiguous f32 column), GGML_METAL_MUL_MV_Q8_RPT_TG=<32|64|128|256> is the threadgroup size (default 64); one firing-proof line per process (MUL_MV_RPT kmax=<n> tg=<n>); default off = the standing path; 73 added lines, none removed",
  "patch_sha256": "1ee229e74850f5694e79b99da9f6852b608cfea3652ad924e1c4e8cfabb1075b",
- "preliminary": true,
+ "preliminary": false,
  "queue_sha256": {
   "0033-models-batch-inkling2-ctrl-gf.patch": "cf7612626d3537902aece1e707cb85674703e487e9707897f72630935d6c0ced",
   "0034-models-batch-inkling2-attn-projections.patch": "d7fe7ecd9510ea2c738b12785e2ae603e612373bdd84aa6c6c97d288c4a2286c",
@@ -119,8 +135,13 @@
   "timeline_collect.py": "4871bee17e9a59c8650831764af8d1eae91f3f7217737d39672a3134db030432"
  },
  "reading_tool": "tools/m6bns_rpt.py (to write; selftest before the spec)",
+ "result_file": "record/results/m6bns-c17-m6b-a95fe8830249-rerun.json",
  "rev": "c1d8ffcd8c68c0b7666d958433dae934348e8bd9",
  "round": "m6bns-c17",
- "status": "PRELIMINARY: Part A registered 2026-12-16T19:12:51Z (record/FLEET.md line 6380); local gate PASS 19:06:06Z; the spec and the job follow",
- "submit_tool": "tools/submit_m6bns_c15.py (dry run clean, then ONE --write; record recovery-src/m6bns-c15-m6b-submit.json)"
+ "spec": "recovery-src/specs/m6bns-c17-m6b.json",
+ "spec_sha256": "840b1a4ed17b16e9077c2140188e80653412bf43737069215e98c3fb0c3a5257",
+ "status": "MEASURED 2026-12-16T21:49:01Z: round 49 (M6B-NS c17) closed by the registered rule - FALSIFIED; the first job job_6v0bk8tyvp9kd8b INVALID (presumed dead 20:06:09Z), the ONE re-run job_tfbks8yjr148kzk SUCCEEDED 21:44:44Z on the M6 b; nothing kept, the standing number stays 33.510",
+ "status_at_submission": "SUBMITTED once 19:13:46Z Dec 16: job_6v0bk8tyvp9kd8b (INVALID: presumed dead by the lab 20:06:09Z); the ONE jy rerun 20:18:05Z Dec 16: job_tfbks8yjr148kzk (SUCCEEDED 21:44:44Z)",
+ "submit_tool": "tools/submit_m6bns_c15.py (dry run clean, then ONE --write; record recovery-src/m6bns-c15-m6b-submit.json)",
+ "submitted_utc": "2026-12-16T19:13:46Z"
 }
