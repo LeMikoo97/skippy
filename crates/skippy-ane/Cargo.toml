@@ -27,6 +27,7 @@ runtimed_gguf = { package = "syntrop-runtimed-gguf", version = "0.5.2", optional
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
+skippy-ane-scheduler = { path = "../skippy-ane-scheduler", version = "0.80.0" }
 tempfile = { version = "3", optional = true }
 
 [target.'cfg(target_os = "macos")'.dependencies]

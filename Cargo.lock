@@ -5802,8 +5802,17 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.11.3",
+ "skippy-ane-scheduler",
  "syntrop-runtimed-gguf",
  "tempfile",
+]
+
+[[package]]
+name = "skippy-ane-scheduler"
+version = "0.80.0"
+dependencies = [
+ "thiserror 2.0.21",
+ "tokio",
 ]
 
 [[package]]
@@ -6395,10 +6404,10 @@ version = "0.80.0"
 dependencies = [
  "serde",
  "serde_json",
+ "skippy-ane-scheduler",
  "skippy-cache",
  "skippy-runtime",
  "thiserror 2.0.21",
- "tokio",
 ]
 
 [[package]]

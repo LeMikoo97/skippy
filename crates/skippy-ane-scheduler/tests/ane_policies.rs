@@ -1,6 +1,6 @@
-//! Closed-loop deterministic simulator for `skippy_scheduler::ane_plan` policies.
+//! Closed-loop deterministic simulator for `skippy_ane_scheduler::ane_plan` policies.
 
-use skippy_scheduler::ane_plan::{
+use skippy_ane_scheduler::ane_plan::{
     ActiveDispatch, AneCostModel, AneCostTerms, AneCostUnits, AneLimits, AneModelKey, AnePolicy,
     AnePriority, AneShape, AneSlots, AneTarget, AneView, AneWorkload, ContentionCap, FallbackWait,
     FixedAneCost, LatencyBoundedAnePolicy, LatencyBoundedParams, MaxWait, OnlineAneCost,
