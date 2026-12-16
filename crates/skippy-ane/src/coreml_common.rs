@@ -29,6 +29,14 @@ pub(crate) fn ensure_macos_15(label: &str) -> Result<()> {
 }
 
 pub(crate) fn load_ane_model(path: &Path, label: &str) -> Result<Retained<MLModel>> {
+    load_ane_function(path, None, label)
+}
+
+pub(crate) fn load_ane_function(
+    path: &Path,
+    function_name: Option<&str>,
+    label: &str,
+) -> Result<Retained<MLModel>> {
     ensure_macos_15(label)?;
     let path_str = path
         .to_str()
@@ -37,8 +45,11 @@ pub(crate) fn load_ane_model(path: &Path, label: &str) -> Result<Retained<MLMode
         let url = NSURL::fileURLWithPath(&NSString::from_str(path_str));
         let configuration = unsafe { MLModelConfiguration::new() };
         unsafe { configuration.setComputeUnits(MLComputeUnits::CPUAndNeuralEngine) };
+        if let Some(name) = function_name {
+            unsafe { configuration.setFunctionName(Some(&NSString::from_str(name))) };
+        }
         unsafe { MLModel::modelWithContentsOfURL_configuration_error(&url, &configuration) }
-            .map_err(|error| anyhow!("load Core ML {label}: {error:?}"))
+            .map_err(|error| anyhow!("load Core ML {label} ({function_name:?}): {error:?}"))
     })
 }
 

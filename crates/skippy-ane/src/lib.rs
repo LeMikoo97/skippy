@@ -137,6 +137,42 @@ pub(crate) fn sha256_file(path: &std::path::Path) -> Result<String> {
     Ok(hex::encode(hash.finalize()))
 }
 
+/// Fast structural fingerprint for multi-gigabyte GGUF target weights.
+///
+/// Hashes total file length, up to the first 4 MiB (GGUF header, metadata KV,
+/// and tensor index), and up to the last 64 KiB so opening a 22+ GiB target
+/// takes milliseconds instead of hashing the entire weight payload.
+pub fn gguf_structural_fingerprint(path: &std::path::Path) -> Result<String> {
+    use std::io::{Read, Seek, SeekFrom};
+
+    use anyhow::Context;
+    use sha2::{Digest, Sha256};
+
+    const HEAD_BYTES: usize = 4 * 1024 * 1024;
+    const TAIL_BYTES: usize = 64 * 1024;
+
+    let mut file = std::fs::File::open(path).with_context(|| format!("open {}", path.display()))?;
+    let len = file.metadata()?.len();
+    let mut hash = Sha256::new();
+    hash.update(len.to_le_bytes());
+
+    let head_len = usize::try_from(len.min(HEAD_BYTES as u64)).unwrap_or(HEAD_BYTES);
+    let mut head = vec![0u8; head_len];
+    file.read_exact(&mut head)?;
+    hash.update(&head);
+
+    if len > HEAD_BYTES as u64 {
+        let tail_start = len.saturating_sub(TAIL_BYTES as u64).max(HEAD_BYTES as u64);
+        let tail_len = usize::try_from(len - tail_start).unwrap_or(TAIL_BYTES);
+        let mut tail = vec![0u8; tail_len];
+        file.seek(SeekFrom::Start(tail_start))?;
+        file.read_exact(&mut tail)?;
+        hash.update(&tail);
+    }
+
+    Ok(format!("gguf-fp-v1:{}", hex::encode(hash.finalize())))
+}
+
 #[cfg(test)]
 mod span_tests {
     use std::sync::{

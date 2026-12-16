@@ -21,6 +21,15 @@ pub(crate) struct PlacementReport {
 
 #[cfg(target_os = "macos")]
 pub(crate) fn inspect_ane_placement(compiled: &Path, label: &str) -> Result<PlacementReport> {
+    inspect_function_ane_placement(compiled, None, label)
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn inspect_function_ane_placement(
+    compiled: &Path,
+    function_name: Option<&str>,
+    label: &str,
+) -> Result<PlacementReport> {
     use std::sync::mpsc;
 
     use anyhow::anyhow;
@@ -34,12 +43,16 @@ pub(crate) fn inspect_ane_placement(compiled: &Path, label: &str) -> Result<Plac
     let url = NSURL::fileURLWithPath(&NSString::from_str(path));
     let configuration = unsafe { MLModelConfiguration::new() };
     unsafe { configuration.setComputeUnits(MLComputeUnits::CPUAndNeuralEngine) };
+    if let Some(name) = function_name {
+        unsafe { configuration.setFunctionName(Some(&NSString::from_str(name))) };
+    }
     let (tx, rx) = mpsc::channel();
     let owned_label = label.to_string();
+    let target_function = function_name.unwrap_or("main").to_string();
     let callback = RcBlock::new(move |plan: *mut MLComputePlan, error: *mut NSError| {
         let result = unsafe { plan.as_ref() }
             .ok_or_else(|| anyhow!("Core ML compute plan failed: {}", format_ns_error(error)))
-            .and_then(|plan| count_placement(plan, &owned_label));
+            .and_then(|plan| count_placement(plan, &target_function, &owned_label));
         let _ = tx.send(result);
     });
     unsafe {
@@ -62,7 +75,11 @@ pub(crate) fn inspect_ane_placement(compiled: &Path, label: &str) -> Result<Plac
 }
 
 #[cfg(target_os = "macos")]
-fn count_placement(plan: &objc2_core_ml::MLComputePlan, label: &str) -> Result<PlacementReport> {
+fn count_placement(
+    plan: &objc2_core_ml::MLComputePlan,
+    function_name: &str,
+    label: &str,
+) -> Result<PlacementReport> {
     use objc2::ClassType;
     use objc2_core_ml::MLNeuralEngineComputeDevice;
     use objc2_foundation::{NSObjectProtocol, NSString};
@@ -71,10 +88,10 @@ fn count_placement(plan: &objc2_core_ml::MLComputePlan, label: &str) -> Result<P
     let program =
         unsafe { structure.program() }.with_context(|| format!("{label} is not an ML Program"))?;
     let functions = unsafe { program.functions() };
-    let main = functions
-        .objectForKey(&NSString::from_str("main"))
-        .with_context(|| format!("{label} ML Program has no main function"))?;
-    let block = unsafe { main.block() };
+    let func = functions
+        .objectForKey(&NSString::from_str(function_name))
+        .with_context(|| format!("{label} ML Program has no {function_name} function"))?;
+    let block = unsafe { func.block() };
     let operations = unsafe { block.operations() };
     let mut result = PlacementReport {
         neural_operations: 0,
@@ -387,6 +404,128 @@ pub(crate) fn feature(name: &str, shape: &[i64], dtype: DType, is_state: bool) -
     }
 }
 
+/// Handle to an INT8 per-channel weight matrix written into `weight.bin`.
+#[derive(Clone, Debug)]
+pub(crate) struct BlobQ8Ref {
+    pub data_offset: u64,
+    pub scale_offset: u64,
+    pub shape: [i64; 4],
+}
+
+impl BlobQ8Ref {
+    pub(crate) fn bind(&self, graph: &mut Block, name: &str) -> String {
+        graph.konst_q8(
+            &name.replace('.', "_"),
+            WEIGHT_BLOB_PATH,
+            self.data_offset,
+            self.scale_offset,
+            &self.shape,
+        )
+    }
+}
+
+/// Handle to an FP16 constant tensor written into `weight.bin`.
+#[derive(Clone, Debug)]
+pub(crate) struct BlobF16Ref {
+    pub offset: u64,
+    pub shape: Vec<i64>,
+}
+
+impl BlobF16Ref {
+    pub(crate) fn bind(&self, graph: &mut Block, name: &str) -> String {
+        graph.konst_blob(
+            &name.replace('.', "_"),
+            WEIGHT_BLOB_PATH,
+            self.offset,
+            DType::Fp16,
+            &self.shape,
+        )
+    }
+}
+
+/// Write `value` into `state` and immediately re-read it.
+///
+/// Core ML's planner rejects any function with error `-14` (and disguises it
+/// on multi-function loads as `".functionName must be nil unless the model type
+/// is ML Program"`) if `write_state` is not followed by a `read_state` whose
+/// value reaches a graph output.
+pub(crate) fn write_state_and_read_back(
+    b: &mut Block,
+    state: &str,
+    value: &str,
+    shape: &[i64],
+    read_name: &str,
+) -> String {
+    b.write_state(state, value);
+    b.read_state(state, shape, read_name)
+}
+
+/// Merge single-function `encode_model` specs sharing a single `weight.bin`
+/// into a Core ML 8+ multi-function `MLProgram`.
+///
+/// Moves top-level `ModelDescription.{input=1, output=10, state=13}` into per-function
+/// `FunctionDescription.{name=1, input=2, output=3, state=6}` entries under
+/// `ModelDescription.functions=20`, sets `defaultFunctionName=21`, and copies each
+/// spec's `Program.functions["main"]` into `Program.functions[name]`.
+pub(crate) fn merge_multifunction_specs(
+    specs: &[(&str, &[u8])],
+    default_fn: &str,
+) -> Result<Vec<u8>> {
+    use mil_spec::proto::{PMut, decode, encode};
+
+    let base_bytes = specs.first().context("at least one spec required")?.1;
+    let mut seen = HashSet::with_capacity(specs.len());
+    for &(name, _) in specs {
+        if !seen.insert(name) {
+            bail!("duplicate Core ML function name {name}");
+        }
+    }
+    if !seen.contains(default_fn) {
+        bail!("default Core ML function {default_fn} is not present in specs");
+    }
+
+    let mut merged = decode(base_bytes).context("decode base Core ML spec")?;
+    let mut desc = merged.msg(2).context("Model.description missing")?;
+    let mut prog = merged.msg(502).context("Model.mlProgram missing")?;
+
+    desc.remove_all(1);
+    desc.remove_all(10);
+    desc.remove_all(13);
+    desc.remove_all(20);
+    prog.remove_all(2);
+
+    for &(name, raw) in specs {
+        let spec = decode(raw).with_context(|| format!("decode Core ML spec {name}"))?;
+        let spec_desc = spec.msg(2).context("spec description missing")?;
+        let spec_prog = spec.msg(502).context("spec program missing")?;
+
+        let mut fn_desc = PMut::default();
+        fn_desc.push_str(1, name);
+        for input in spec_desc.get_all(1) {
+            fn_desc.push(2, input.clone());
+        }
+        for output in spec_desc.get_all(10) {
+            fn_desc.push(3, output.clone());
+        }
+        for state in spec_desc.get_all(13) {
+            fn_desc.push(6, state.clone());
+        }
+        desc.push_msg(20, &fn_desc);
+
+        let entries = spec_prog.map_entries(2);
+        let main_fn = entries
+            .into_iter()
+            .find(|(k, _)| k == "main")
+            .and_then(|(_, e)| e.get(2).cloned())
+            .with_context(|| format!("{name} missing Program.functions[\"main\"]"))?;
+        prog.push_map_entry(2, name, main_fn);
+    }
+    desc.set_str(21, default_fn);
+    merged.set_msg(2, &desc);
+    merged.set_msg(502, &prog);
+    Ok(encode(&merged))
+}
+
 pub(crate) struct BlobWeights {
     writer: BlobWriter,
 }
@@ -398,14 +537,13 @@ impl BlobWeights {
         Ok(Self { writer })
     }
 
-    pub(crate) fn matrix_q8(
+    pub(crate) fn write_q8_matrix(
         &mut self,
-        graph: &mut Block,
         name: &str,
         output: usize,
         input: usize,
         values: &[f32],
-    ) -> Result<String> {
+    ) -> Result<BlobQ8Ref> {
         if values.len() != output * input {
             bail!("{name} matrix has the wrong number of elements");
         }
@@ -426,14 +564,43 @@ impl BlobWeights {
         }
         let data_offset = self.writer.append(DType::Int8, &quantized)?;
         let scale_offset = self.writer.append(DType::Fp16, &scales)?;
-        let ident = name.replace('.', "_");
-        Ok(graph.konst_q8(
-            &ident,
-            WEIGHT_BLOB_PATH,
+        Ok(BlobQ8Ref {
             data_offset,
             scale_offset,
-            &[output as i64, input as i64, 1, 1],
-        ))
+            shape: [output as i64, input as i64, 1, 1],
+        })
+    }
+
+    pub(crate) fn matrix_q8(
+        &mut self,
+        graph: &mut Block,
+        name: &str,
+        output: usize,
+        input: usize,
+        values: &[f32],
+    ) -> Result<String> {
+        let weight = self.write_q8_matrix(name, output, input, values)?;
+        Ok(weight.bind(graph, name))
+    }
+
+    pub(crate) fn write_f16_tensor(
+        &mut self,
+        name: &str,
+        values: &[f32],
+        shape: &[i64],
+    ) -> Result<BlobF16Ref> {
+        if shape.iter().product::<i64>() as usize != values.len() {
+            bail!("{name} constant has the wrong shape");
+        }
+        let bytes = values
+            .iter()
+            .flat_map(|&value| f16::from_f32(value).to_bits().to_le_bytes())
+            .collect::<Vec<_>>();
+        let offset = self.writer.append(DType::Fp16, &bytes)?;
+        Ok(BlobF16Ref {
+            offset,
+            shape: shape.to_vec(),
+        })
     }
 
     pub(crate) fn tensor_f16(
@@ -443,21 +610,8 @@ impl BlobWeights {
         values: &[f32],
         shape: &[i64],
     ) -> Result<String> {
-        if shape.iter().product::<i64>() as usize != values.len() {
-            bail!("{name} constant has the wrong shape");
-        }
-        let bytes = values
-            .iter()
-            .flat_map(|&value| f16::from_f32(value).to_bits().to_le_bytes())
-            .collect::<Vec<_>>();
-        let offset = self.writer.append(DType::Fp16, &bytes)?;
-        Ok(graph.konst_blob(
-            &name.replace('.', "_"),
-            WEIGHT_BLOB_PATH,
-            offset,
-            DType::Fp16,
-            shape,
-        ))
+        let tensor = self.write_f16_tensor(name, values, shape)?;
+        Ok(tensor.bind(graph, name))
     }
 
     pub(crate) fn finish(self) -> Result<()> {
@@ -545,7 +699,10 @@ pub(crate) fn gguf_per_layer(gguf: &GgufFile, key: &str, layers: usize) -> Resul
 
 #[cfg(test)]
 mod tests {
-    use super::requires_neural_engine;
+    use mil_spec::proto::decode;
+    use mil_spec::{Block, DType, ModelMeta, NVT, TensorType, ValueType, encode_model};
+
+    use super::{feature, merge_multifunction_specs, requires_neural_engine};
 
     #[test]
     fn bare_and_prefixed_costly_ops_require_ane() {
@@ -553,5 +710,45 @@ mod tests {
             assert!(requires_neural_engine(name), "{name}");
         }
         assert!(!requires_neural_engine("ios18.argmax"));
+    }
+
+    fn trivial_spec(mul: bool) -> Vec<u8> {
+        let shape = [1i64, 4, 1, 4];
+        let mut b = Block::new();
+        let y = if mul {
+            b.mul("x", "x", &shape, "y")
+        } else {
+            b.add("x", "x", &shape, "y")
+        };
+        b.outputs = vec![y];
+        let inputs = [feature("x", &shape, DType::Fp16, false)];
+        let outputs = [feature("y", &shape, DType::Fp16, false)];
+        let fn_inputs = [NVT {
+            name: "x".into(),
+            ty: ValueType::Tensor(TensorType::f16(&shape)),
+        }];
+        let meta = ModelMeta::new(9, "CoreML8");
+        encode_model(&inputs, &outputs, &[], &b, &fn_inputs, &meta)
+    }
+
+    #[test]
+    fn merge_multifunction_specs_populates_descriptions_and_program_entries() {
+        let a = trivial_spec(false);
+        let b = trivial_spec(true);
+        let merged = merge_multifunction_specs(&[("ingest", &a), ("main", &b)], "main").unwrap();
+        let decoded = decode(&merged).unwrap();
+        let desc = decoded.msg(2).unwrap();
+        assert!(desc.get_all(1).is_empty());
+        assert!(desc.get_all(10).is_empty());
+        assert!(desc.get_all(13).is_empty());
+        assert_eq!(desc.str(21).as_deref(), Some("main"));
+        let fn_names: Vec<_> = desc.msgs(20).into_iter().filter_map(|m| m.str(1)).collect();
+        assert_eq!(fn_names, vec!["ingest".to_string(), "main".to_string()]);
+        let prog = decoded.msg(502).unwrap();
+        let prog_names: Vec<_> = prog.map_entries(2).into_iter().map(|(k, _)| k).collect();
+        assert_eq!(prog_names, vec!["ingest".to_string(), "main".to_string()]);
+
+        assert!(merge_multifunction_specs(&[("ingest", &a)], "main").is_err());
+        assert!(merge_multifunction_specs(&[("main", &a), ("main", &b)], "main").is_err());
     }
 }

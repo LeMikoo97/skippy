@@ -59,25 +59,41 @@ pub fn convert(args: &ConversionOptions) -> Result<()> {
     let weight_path = package.join("Data/com.apple.CoreML/weights/weight.bin");
     std::fs::create_dir_all(weight_path.parent().expect("weight path has parent"))?;
     let mut weights = Weights::create(&pair, &weight_path)?;
+    let ingest_rows =
+        (args.context > args.rows).then_some(args.context.min(graph::DEFAULT_INGEST_ROWS));
     let spec = graph::build(
         &mut weights,
         &mask_embedding,
         args.context,
         args.rows,
+        ingest_rows,
         &pair.profile,
     )?;
     weights.finish()?;
     write_mlpackage_stream(&package, &spec, Some(&weight_path))?;
     let compiled_temp = compile_package(&package)?;
     #[cfg(target_os = "macos")]
-    let placement = placement::inspect(&compiled_temp)?;
+    let placement = placement::inspect_function(&compiled_temp, Some("main"), "draft")?;
+    #[cfg(target_os = "macos")]
+    let ingest_placement = ingest_rows
+        .map(|_| placement::inspect_function(&compiled_temp, Some("ingest"), "draft ingest"))
+        .transpose()?;
+    #[cfg(not(target_os = "macos"))]
+    let placement = crate::mil_common::PlacementReport {
+        neural_operations: 0,
+        neural_operations_on_ane: 0,
+    };
+    #[cfg(not(target_os = "macos"))]
+    let ingest_placement: Option<placement::Placement> = None;
     let manifest = json!({
-        "format_version": 2,
+        "format_version": 3,
         "draft_sha256": sha256_file(&args.draft)?,
-        "target_sha256": sha256_file(&args.target)?,
+        "target_fingerprint": crate::gguf_structural_fingerprint(&args.target)?,
         "embeddings_sha256": sha256_file(&embeddings)?,
         "context": args.context,
         "rows": args.rows,
+        "ingest_rows": ingest_rows,
+        "ingest_function": ingest_rows.map(|_| "ingest"),
         "body_only": false,
         "int8": true,
         "token_output": true,
@@ -97,6 +113,16 @@ pub fn convert(args: &ConversionOptions) -> Result<()> {
             "neural_operations_on_ane".into(),
             json!(placement.neural_operations_on_ane),
         );
+        if let Some(ingest) = ingest_placement {
+            fields.insert(
+                "ingest_neural_operations".into(),
+                json!(ingest.neural_operations),
+            );
+            fields.insert(
+                "ingest_neural_operations_on_ane".into(),
+                json!(ingest.neural_operations_on_ane),
+            );
+        }
         manifest
     };
     let staged_metadata = staging.path().join("draft.json");

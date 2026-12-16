@@ -45,10 +45,15 @@ pub struct AneProposal {
 struct PackageMetadata {
     format_version: u32,
     draft_sha256: String,
-    target_sha256: String,
+    #[serde(default)]
+    target_sha256: Option<String>,
+    #[serde(default)]
+    target_fingerprint: Option<String>,
     embeddings_sha256: String,
     context: usize,
     rows: usize,
+    #[serde(default)]
+    ingest_rows: Option<usize>,
     token_output: bool,
     taps: Vec<u32>,
     profile: DFlashProfile,
@@ -112,6 +117,31 @@ impl EmbeddingTable {
     }
 }
 
+struct IngestScratchBuffers {
+    rows: usize,
+    features: Vec<u16>,
+    write: Vec<u16>,
+    ctx_positions: Vec<i32>,
+    ctx_cos: Vec<u16>,
+    ctx_sin: Vec<u16>,
+}
+
+impl IngestScratchBuffers {
+    fn new(context: usize, ingest_rows: usize, profile: &DFlashProfile) -> Result<Self> {
+        let feature_width = profile
+            .feature_width()
+            .context("invalid DFlash feature width")?;
+        Ok(Self {
+            rows: ingest_rows,
+            features: vec![0u16; feature_width * ingest_rows],
+            write: vec![0u16; ingest_rows * context],
+            ctx_positions: vec![0i32; ingest_rows],
+            ctx_cos: vec![0u16; ingest_rows * profile.rotary_width],
+            ctx_sin: vec![0u16; ingest_rows * profile.rotary_width],
+        })
+    }
+}
+
 struct ScratchBuffers {
     features: Vec<u16>,
     write: Vec<u16>,
@@ -124,13 +154,22 @@ struct ScratchBuffers {
     mask: Vec<u16>,
     anchor: Vec<u16>,
     slots: Vec<Option<i32>>,
+    ingest: Option<IngestScratchBuffers>,
 }
 
 impl ScratchBuffers {
-    fn new(context: usize, rows: usize, profile: &DFlashProfile) -> Result<Self> {
+    fn new(
+        context: usize,
+        rows: usize,
+        ingest_rows: Option<usize>,
+        profile: &DFlashProfile,
+    ) -> Result<Self> {
         let feature_width = profile
             .feature_width()
             .context("invalid DFlash feature width")?;
+        let ingest = ingest_rows
+            .map(|n| IngestScratchBuffers::new(context, n, profile))
+            .transpose()?;
         Ok(Self {
             features: vec![0u16; feature_width * rows],
             write: vec![0u16; rows * context],
@@ -143,6 +182,7 @@ impl ScratchBuffers {
             mask: vec![f16::MIN.to_bits(); rows * (context + rows)],
             anchor: vec![0u16; profile.width],
             slots: vec![None; context],
+            ingest,
         })
     }
 }
@@ -295,11 +335,12 @@ impl AneDraft {
                 .with_context(|| format!("read ANE draft metadata {}", metadata_path.display()))?,
         )
         .with_context(|| format!("parse ANE draft metadata {}", metadata_path.display()))?;
-        if metadata.format_version != 2 {
+        if metadata.format_version != 2 && metadata.format_version != 3 {
             bail!("ANE DFlash package format is incompatible with this runtime");
         }
         let context = metadata.context;
         let rows = metadata.rows;
+        let ingest_rows = metadata.ingest_rows.filter(|&n| n > rows && n <= context);
         let profile = metadata.profile;
         if n_vocab != profile.vocabulary
             || usize::try_from(mask_token).ok() != Some(profile.mask_token)
@@ -315,15 +356,23 @@ impl AneDraft {
         if crate::sha256_file(draft_path)? != metadata.draft_sha256 {
             bail!("ANE DFlash package was generated from a different draft GGUF");
         }
-        if crate::sha256_file(target_path)? != metadata.target_sha256 {
-            bail!("ANE DFlash package was generated from a different target GGUF");
+        if let Some(expected_fp) = metadata.target_fingerprint.as_deref() {
+            if crate::gguf_structural_fingerprint(target_path)? != expected_fp {
+                bail!("ANE DFlash package was generated from a different target GGUF");
+            }
+        } else if let Some(expected_sha) = metadata.target_sha256.as_deref() {
+            if crate::sha256_file(target_path)? != expected_sha {
+                bail!("ANE DFlash package was generated from a different target GGUF");
+            }
+        } else {
+            bail!("ANE DFlash package metadata lacks target integrity checksum");
         }
         if crate::sha256_file(embeddings_path)? != metadata.embeddings_sha256 {
             bail!("ANE DFlash target embeddings do not match the package metadata");
         }
         let embeddings = EmbeddingTable::open(embeddings_path, profile.vocabulary, profile.width)?;
-        let scratch = ScratchBuffers::new(context, rows, &profile)?;
-        let coreml = CoreMlDraft::open(model, lanes, context, rows, &profile)?;
+        let scratch = ScratchBuffers::new(context, rows, ingest_rows, &profile)?;
+        let coreml = CoreMlDraft::open(model, lanes, context, rows, ingest_rows, &profile)?;
         let model_key = AneModelKey::from_name(&format!(
             "dflash-l{}-w{}-c{}-r{}",
             profile.layers(),
@@ -438,11 +487,20 @@ impl AneDraft {
         let ingest_elapsed = if self.lanes[lane].pending.len() > self.rows {
             let started = Instant::now();
             crate::trace_span("ane.dflash.ingest", || -> Result<()> {
-                while self.lanes[lane].pending.len() > self.rows {
-                    let chunk: Vec<FeatureRow> =
-                        self.lanes[lane].pending.drain(..self.rows).collect();
-                    let after = chunk.last().expect("nonempty chunk").position + 1;
-                    self.run_predict(lane, after, self.profile.mask_token as i32, &chunk)?;
+                if let Some(chunk_rows) = self.scratch.ingest.as_ref().map(|ing| ing.rows) {
+                    while self.lanes[lane].pending.len() > self.rows {
+                        let take = self.lanes[lane].pending.len().min(chunk_rows);
+                        let chunk: Vec<FeatureRow> =
+                            self.lanes[lane].pending.drain(..take).collect();
+                        self.run_ingest_chunk(lane, &chunk)?;
+                    }
+                } else {
+                    while self.lanes[lane].pending.len() > self.rows {
+                        let chunk: Vec<FeatureRow> =
+                            self.lanes[lane].pending.drain(..self.rows).collect();
+                        let after = chunk.last().expect("nonempty chunk").position + 1;
+                        self.run_predict(lane, after, self.profile.mask_token as i32, &chunk)?;
+                    }
                 }
                 Ok(())
             })?;
@@ -481,6 +539,49 @@ impl AneDraft {
         Ok(())
     }
 
+    fn run_ingest_chunk(&mut self, lane: usize, rows: &[FeatureRow]) -> Result<()> {
+        let context = self.context;
+        let rotary_width = self.profile.rotary_width;
+        let rope_base = self.profile.rope_base;
+        crate::trace_span("ane.dflash.host_prep", || -> Result<()> {
+            let ingest = self
+                .scratch
+                .ingest
+                .as_mut()
+                .context("ANE DFlash ingest scratch missing")?;
+            self.scratch.slots.copy_from_slice(&self.lanes[lane].slots);
+            prepare_context_inputs(
+                rows,
+                context,
+                ingest.rows,
+                rotary_width,
+                rope_base,
+                &mut self.scratch.slots,
+                &mut ingest.features,
+                &mut ingest.write,
+                &mut ingest.ctx_positions,
+                &mut ingest.ctx_cos,
+                &mut ingest.ctx_sin,
+            )
+        })?;
+        crate::trace_span("ane.dflash.coreml_predict", || {
+            let ingest = self
+                .scratch
+                .ingest
+                .as_ref()
+                .context("ANE DFlash ingest scratch missing")?;
+            self.coreml.predict_ingest(
+                lane,
+                &ingest.features,
+                &ingest.write,
+                &ingest.ctx_cos,
+                &ingest.ctx_sin,
+            )
+        })?;
+        self.lanes[lane].slots.copy_from_slice(&self.scratch.slots);
+        Ok(())
+    }
+
     fn run_predict(
         &mut self,
         lane: usize,
@@ -491,28 +592,20 @@ impl AneDraft {
         let context = self.context;
         let block_rows = self.rows;
         crate::trace_span("ane.dflash.host_prep", || -> Result<()> {
-            self.scratch.features.fill(0);
-            self.scratch.write.fill(0);
-            self.scratch.ctx_positions.fill(0);
             self.scratch.slots.copy_from_slice(&self.lanes[lane].slots);
-            for (row, feature) in rows.iter().enumerate() {
-                let position =
-                    usize::try_from(feature.position).context("negative ANE feature position")?;
-                let slot = position % context;
-                self.scratch.ctx_positions[row] = feature.position;
-                self.scratch.write[row * context + slot] = f16::ONE.to_bits();
-                self.scratch.slots[slot] = Some(feature.position);
-                for (channel, &value) in feature.values.iter().enumerate() {
-                    self.scratch.features[channel * block_rows + row] = value;
-                }
-            }
-            rope_into(
-                &self.scratch.ctx_positions,
+            prepare_context_inputs(
+                rows,
+                context,
+                block_rows,
                 self.profile.rotary_width,
                 self.profile.rope_base,
+                &mut self.scratch.slots,
+                &mut self.scratch.features,
+                &mut self.scratch.write,
+                &mut self.scratch.ctx_positions,
                 &mut self.scratch.ctx_cos,
                 &mut self.scratch.ctx_sin,
-            );
+            )?;
             for (index, slot) in self.scratch.query_positions.iter_mut().enumerate() {
                 *slot = anchor_position + index as i32;
             }
@@ -592,6 +685,41 @@ impl AneDraft {
             self.clear(lane as i32);
         }
     }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "packs shared DFlash context tensors cleanly across ingest and propose"
+)]
+fn prepare_context_inputs(
+    rows: &[FeatureRow],
+    context: usize,
+    block_rows: usize,
+    rotary_width: usize,
+    rope_base: f32,
+    slots: &mut [Option<i32>],
+    features: &mut [u16],
+    write: &mut [u16],
+    ctx_positions: &mut [i32],
+    ctx_cos: &mut [u16],
+    ctx_sin: &mut [u16],
+) -> Result<()> {
+    features.fill(0);
+    write.fill(0);
+    ctx_positions.fill(0);
+    for (row, feature) in rows.iter().enumerate() {
+        let position =
+            usize::try_from(feature.position).context("negative ANE feature position")?;
+        let slot = position % context;
+        ctx_positions[row] = feature.position;
+        write[row * context + slot] = f16::ONE.to_bits();
+        slots[slot] = Some(feature.position);
+        for (channel, &value) in feature.values.iter().enumerate() {
+            features[channel * block_rows + row] = value;
+        }
+    }
+    rope_into(ctx_positions, rotary_width, rope_base, ctx_cos, ctx_sin);
+    Ok(())
 }
 
 fn buffer_pending_rows(
@@ -869,6 +997,55 @@ mod runtime_tests {
             .is_err()
         );
         assert!(buffer_pending_rows(&mut pending, context, width, &[0.0; 3], &[0, 1]).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn v3_package_rejects_mismatched_target_fingerprint_without_full_sha() -> Result<()> {
+        let files = tempfile::tempdir()?;
+        let model = files.path().join("draft.mlmodelc");
+        let embeddings = files.path().join("embeddings.f16");
+        let draft = files.path().join("draft.gguf");
+        let target = files.path().join("target.gguf");
+        std::fs::write(&draft, b"draft")?;
+        std::fs::write(&target, b"first-gguf-payload")?;
+        let metadata = serde_json::json!({
+            "format_version": 3,
+            "draft_sha256": crate::sha256_file(&draft)?,
+            "target_fingerprint": crate::gguf_structural_fingerprint(&target)?,
+            "embeddings_sha256": "",
+            "context": 8,
+            "rows": 3,
+            "ingest_rows": 6,
+            "token_output": true,
+            "taps": [0],
+            "profile": {
+                "width": 2, "vocabulary": 2, "mask_token": 1, "target_layers": [0],
+                "query_heads": [1], "kv_heads": [1], "head_width": 2, "rotary_width": 2,
+                "ffn_width": [2], "block_size": 2, "decoder": "standard", "causal": false,
+                "rope_base": 10000.0, "rms_epsilon": 1e-5, "embedding_scale": 1.0,
+                "value_scale": 1.0, "attention_scale": 1.0, "activation": "silu"
+            }
+        });
+        std::fs::write(model.with_extension("json"), serde_json::to_vec(&metadata)?)?;
+        std::fs::write(&target, b"changed-gguf-payload")?;
+
+        let Err(error) = AneDraft::open_with_scheduler(
+            &model,
+            &embeddings,
+            1,
+            2,
+            1,
+            &draft,
+            &target,
+            AneScheduler::shared_default(),
+        ) else {
+            bail!("a v3 package bound to another target fingerprint should be rejected");
+        };
+        assert_eq!(
+            error.to_string(),
+            "ANE DFlash package was generated from a different target GGUF"
+        );
         Ok(())
     }
 }

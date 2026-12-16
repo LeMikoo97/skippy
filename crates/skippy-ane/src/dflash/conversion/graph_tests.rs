@@ -126,7 +126,7 @@ fn builds_non_qwen_graph_with_optional_post_norms_and_output_scale() {
         .target_embeddings(&temp.path().join("embeddings.f16"))
         .unwrap();
     let mut weights = Weights::create(&pair, &temp.path().join("weights.bin")).unwrap();
-    let spec = graph::build(&mut weights, &mask, 8, 3, &pair.profile).unwrap();
+    let spec = graph::build(&mut weights, &mask, 8, 3, Some(6), &pair.profile).unwrap();
     weights.finish().unwrap();
     for name in [
         "block_0_attn_post_norm",
@@ -139,4 +139,8 @@ fn builds_non_qwen_graph_with_optional_post_norms_and_output_scale() {
             "missing {name}"
         );
     }
+    let decoded = mil_spec::proto::decode(&spec).unwrap();
+    let prog = decoded.msg(502).unwrap();
+    let fn_names: Vec<_> = prog.map_entries(2).into_iter().map(|(k, _)| k).collect();
+    assert_eq!(fn_names, vec!["ingest".to_string(), "main".to_string()]);
 }

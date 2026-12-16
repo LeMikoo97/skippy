@@ -5,7 +5,7 @@ use std::path::Path;
 use anyhow::{Context, Result, bail};
 use mil_spec::Block;
 
-use crate::mil_common::BlobWeights;
+use crate::mil_common::{BlobF16Ref, BlobQ8Ref, BlobWeights};
 
 use super::gguf::Pair;
 
@@ -18,6 +18,16 @@ impl<'a> Weights<'a> {
     pub(super) fn create(pair: &'a Pair, path: &Path) -> Result<Self> {
         let blob = BlobWeights::create(path)?;
         Ok(Self { pair, blob })
+    }
+
+    pub(super) fn write_draft_matrix(
+        &mut self,
+        tensor: &str,
+        output: usize,
+        input: usize,
+    ) -> Result<BlobQ8Ref> {
+        let values = self.pair.draft_tensor(tensor, &[output, input])?;
+        self.blob.write_q8_matrix(tensor, output, input, &values)
     }
 
     pub(super) fn draft_matrix(
@@ -76,6 +86,16 @@ impl<'a> Weights<'a> {
             .collect()
     }
 
+    pub(super) fn write_draft_vector(
+        &mut self,
+        tensor: &str,
+        width: usize,
+        shape: &[i64],
+    ) -> Result<BlobF16Ref> {
+        let values = self.pair.draft_tensor(tensor, &[width])?;
+        self.blob.write_f16_tensor(tensor, &values, shape)
+    }
+
     pub(super) fn draft_vector(
         &mut self,
         graph: &mut Block,
@@ -101,15 +121,14 @@ impl<'a> Weights<'a> {
         }
     }
 
-    pub(super) fn draft_array(
+    pub(super) fn write_draft_array(
         &mut self,
-        graph: &mut Block,
         tensor: &str,
         dims: &[usize],
         shape: &[i64],
-    ) -> Result<String> {
+    ) -> Result<BlobF16Ref> {
         let values = self.pair.draft_tensor(tensor, dims)?;
-        self.vector(graph, tensor, &values, shape)
+        self.blob.write_f16_tensor(tensor, &values, shape)
     }
 
     pub(super) fn vector(

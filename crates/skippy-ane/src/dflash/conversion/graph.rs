@@ -6,7 +6,125 @@ use mil_spec::{Block, DType, NVT, TensorType, ValueType, encode_model};
 use super::normalization::rms;
 use super::weights::Weights;
 use crate::dflash::profile::{DFlashProfile, DecoderContract, HiddenActivation};
-use crate::mil_common::{RopeShape, conv1x1 as conv, feature, heads, rope};
+use crate::mil_common::{
+    BlobF16Ref, BlobQ8Ref, RopeShape, conv1x1 as conv, feature, heads, merge_multifunction_specs,
+    rope, write_state_and_read_back,
+};
+
+/// Proven M4 Max throughput sweet spot for context-only `ingest_N` sweeps
+/// (`2.78 ms` p50, `11.1 ms` / 256 prompt tokens).
+pub(super) const DEFAULT_INGEST_ROWS: usize = 64;
+
+struct SharedIngestLayerWeights {
+    k: BlobQ8Ref,
+    v: BlobQ8Ref,
+    attn_norm: BlobF16Ref,
+    k_norm: BlobF16Ref,
+}
+
+struct SharedIngestWeights {
+    fc: BlobQ8Ref,
+    enc_norm: BlobF16Ref,
+    aux_norm: Option<BlobF16Ref>,
+    layers: Vec<SharedIngestLayerWeights>,
+}
+
+impl SharedIngestWeights {
+    fn write(weights: &mut Weights<'_>, profile: &DFlashProfile) -> Result<Self> {
+        let width = profile.width;
+        let head_width = profile.head_width as i64;
+        let feature_width = profile.feature_width().expect("validated profile width");
+        let fc = weights.write_draft_matrix("fc.weight", width, feature_width)?;
+        let enc_norm = weights.write_draft_vector(
+            "enc.output_norm.weight",
+            width,
+            &[1, width as i64, 1, 1],
+        )?;
+        let aux_norm = if profile.decoder == DecoderContract::Laguna {
+            Some(weights.write_draft_array(
+                "enc.aux_norm.weight",
+                &[profile.target_layers.len(), width],
+                &[profile.target_layers.len() as i64, width as i64, 1],
+            )?)
+        } else {
+            None
+        };
+        let mut layers = Vec::with_capacity(profile.layers());
+        for index in 0..profile.layers() {
+            let kv_width = profile.kv_heads[index] * profile.head_width;
+            let prefix = format!("blk.{index}.");
+            layers.push(SharedIngestLayerWeights {
+                k: weights.write_draft_matrix(
+                    &format!("{prefix}attn_k.weight"),
+                    kv_width,
+                    width,
+                )?,
+                v: weights.write_draft_matrix(
+                    &format!("{prefix}attn_v.weight"),
+                    kv_width,
+                    width,
+                )?,
+                attn_norm: weights.write_draft_vector(
+                    &format!("{prefix}attn_norm.weight"),
+                    width,
+                    &[1, width as i64, 1, 1],
+                )?,
+                k_norm: weights.write_draft_vector(
+                    &format!("{prefix}attn_k_norm.weight"),
+                    head_width as usize,
+                    &[head_width],
+                )?,
+            });
+        }
+        Ok(Self {
+            fc,
+            enc_norm,
+            aux_norm,
+            layers,
+        })
+    }
+
+    fn bind(&self, b: &mut Block) -> IngestFusionBinding {
+        IngestFusionBinding {
+            projection: self.fc.bind(b, "fc.weight"),
+            norm: self.enc_norm.bind(b, "enc.output_norm.weight"),
+            aux_norm: self
+                .aux_norm
+                .as_ref()
+                .map(|w| w.bind(b, "enc.aux_norm.weight")),
+            layers: self
+                .layers
+                .iter()
+                .enumerate()
+                .map(|(index, layer)| {
+                    let prefix = format!("blk.{index}.");
+                    IngestLayerBinding {
+                        k: layer.k.bind(b, &format!("{prefix}attn_k.weight")),
+                        v: layer.v.bind(b, &format!("{prefix}attn_v.weight")),
+                        attn_norm: layer
+                            .attn_norm
+                            .bind(b, &format!("{prefix}attn_norm.weight")),
+                        k_norm: layer.k_norm.bind(b, &format!("{prefix}attn_k_norm.weight")),
+                    }
+                })
+                .collect(),
+        }
+    }
+}
+
+struct IngestLayerBinding {
+    k: String,
+    v: String,
+    attn_norm: String,
+    k_norm: String,
+}
+
+struct IngestFusionBinding {
+    projection: String,
+    norm: String,
+    aux_norm: Option<String>,
+    layers: Vec<IngestLayerBinding>,
+}
 
 struct Layer {
     q: String,
@@ -26,12 +144,6 @@ struct Layer {
     output_scale: Option<String>,
 }
 
-struct Fusion<'a> {
-    projection: &'a str,
-    norm: &'a str,
-    aux_norm: Option<&'a str>,
-}
-
 struct LayerGeometry<'a> {
     profile: &'a DFlashProfile,
     index: usize,
@@ -44,45 +156,161 @@ pub(super) fn build(
     mask_embedding: &[f32],
     context: usize,
     rows: usize,
+    ingest_rows: Option<usize>,
+    profile: &DFlashProfile,
+) -> Result<Vec<u8>> {
+    let shared_ingest = SharedIngestWeights::write(weights, profile)?;
+    let main_spec = build_main_spec(
+        weights,
+        &shared_ingest,
+        mask_embedding,
+        context,
+        rows,
+        profile,
+    )?;
+    let Some(ingest_rows) = ingest_rows.filter(|&n| n > rows && n <= context) else {
+        return Ok(main_spec);
+    };
+    let ingest_spec = build_ingest_spec(&shared_ingest, context, ingest_rows, profile);
+    merge_multifunction_specs(&[("ingest", &ingest_spec), ("main", &main_spec)], "main")
+}
+
+fn kv_state_features(context: i64, profile: &DFlashProfile) -> Vec<mil_spec::Feature> {
+    let head_width = profile.head_width as i64;
+    let mut states = Vec::with_capacity(profile.layers() * 2);
+    for (index, &kv_heads) in profile.kv_heads.iter().enumerate().take(profile.layers()) {
+        let kv_heads = kv_heads as i64;
+        for kind in ["k", "v"] {
+            states.push(feature(
+                &format!("{kind}{index}"),
+                &[kv_heads, context, head_width],
+                DType::Fp16,
+                true,
+            ));
+        }
+    }
+    states
+}
+
+fn fn_input_types(inputs: &[mil_spec::Feature], states: &[mil_spec::Feature]) -> Vec<NVT> {
+    inputs
+        .iter()
+        .map(|feature| NVT {
+            name: feature.name.clone(),
+            ty: ValueType::Tensor(TensorType::f16(&feature.shape)),
+        })
+        .chain(states.iter().map(|feature| NVT {
+            name: feature.name.clone(),
+            ty: ValueType::State(TensorType::f16(&feature.shape)),
+        }))
+        .collect()
+}
+
+fn build_ingest_spec(
+    shared: &SharedIngestWeights,
+    context: usize,
+    rows: usize,
+    profile: &DFlashProfile,
+) -> Vec<u8> {
+    let context = context as i64;
+    let rows = rows as i64;
+    let mut b = Block::new();
+    let bound = shared.bind(&mut b);
+    let history = ingest(&mut b, &bound, context, rows, profile);
+    let mut ack_terms = Vec::with_capacity(history.len() * 2);
+    for (index, (k_upd, v_upd)) in history.iter().enumerate() {
+        for (kind, tensor) in [("k", k_upd), ("v", v_upd)] {
+            ack_terms.push(b.slice(
+                tensor,
+                &[0, 0, 0],
+                &[1, 1, 1],
+                &[1, 1, 1],
+                &format!("ingest_{index}_{kind}_tap"),
+            ));
+        }
+    }
+    let mut ack = ack_terms.remove(0);
+    if ack_terms.is_empty() {
+        let zero = b.konst_f16("ack_zero", 0.0);
+        ack = b.add(&ack, &zero, &[1, 1, 1], "ack");
+    } else {
+        let last = ack_terms.len() - 1;
+        for (idx, term) in ack_terms.into_iter().enumerate() {
+            let out_name = if idx == last {
+                "ack".to_owned()
+            } else {
+                format!("ack_sum_{idx}")
+            };
+            ack = b.add(&ack, &term, &[1, 1, 1], &out_name);
+        }
+    }
+    b.outputs = vec![ack];
+
+    let inputs = vec![
+        feature(
+            "features",
+            &[
+                1,
+                profile.feature_width().expect("validated profile width") as i64,
+                1,
+                rows,
+            ],
+            DType::Fp16,
+            false,
+        ),
+        feature("write", &[rows, context], DType::Fp16, false),
+        feature(
+            "ctx_cos",
+            &[rows, profile.rotary_width as i64],
+            DType::Fp16,
+            false,
+        ),
+        feature(
+            "ctx_sin",
+            &[rows, profile.rotary_width as i64],
+            DType::Fp16,
+            false,
+        ),
+    ];
+    let states = kv_state_features(context, profile);
+    let fn_inputs = fn_input_types(&inputs, &states);
+    let outputs = [feature("ack", &[1, 1, 1], DType::Fp16, false)];
+    let meta = mil_spec::ModelMeta::new(9, "CoreML8")
+        .creator("Skippy Rust DFlash converter")
+        .description("DFlash context ingest on Apple Neural Engine")
+        .user_meta("skippy.dflash.layers", &profile.layers().to_string());
+    encode_model(&inputs, &outputs, &states, &b, &fn_inputs, &meta)
+}
+
+fn build_main_spec(
+    weights: &mut Weights<'_>,
+    shared: &SharedIngestWeights,
+    mask_embedding: &[f32],
+    context: usize,
+    rows: usize,
     profile: &DFlashProfile,
 ) -> Result<Vec<u8>> {
     let width = profile.width;
     let vocabulary = profile.vocabulary;
-    let head_width = profile.head_width as i64;
     let context = context as i64;
     let rows = rows as i64;
     let mut b = Block::new();
-    let fc = weights.draft_matrix(
-        &mut b,
-        "fc.weight",
-        width,
-        profile.feature_width().expect("validated profile width"),
-    )?;
-    let enc_norm = weights.draft_vector(
-        &mut b,
-        "enc.output_norm.weight",
-        width,
-        &[1, width as i64, 1, 1],
-    )?;
+    let bound_ingest = shared.bind(&mut b);
     let output_norm = weights.draft_vector(
         &mut b,
         "output_norm.weight",
         width,
         &[1, width as i64, 1, 1],
     )?;
-    let aux_norm = if profile.decoder == DecoderContract::Laguna {
-        Some(weights.draft_array(
-            &mut b,
-            "enc.aux_norm.weight",
-            &[profile.target_layers.len(), width],
-            &[profile.target_layers.len() as i64, width as i64, 1],
-        )?)
-    } else {
-        None
-    };
     let mut layers = Vec::with_capacity(profile.layers());
-    for index in 0..profile.layers() {
-        layers.push(layer_weights(weights, &mut b, index, profile)?);
+    for (index, ingest_layer) in bound_ingest.layers.iter().enumerate() {
+        layers.push(layer_weights(
+            weights,
+            &mut b,
+            index,
+            ingest_layer,
+            profile,
+        )?);
     }
     let mut mask_rows = Vec::with_capacity(width * (rows as usize - 1));
     for &value in mask_embedding {
@@ -94,12 +322,7 @@ pub(super) fn build(
         &mask_rows,
         &[1, width as i64, 1, rows - 1],
     )?;
-    let fusion = Fusion {
-        projection: &fc,
-        norm: &enc_norm,
-        aux_norm: aux_norm.as_deref(),
-    };
-    let history = ingest(&mut b, &layers, &fusion, context, rows, profile);
+    let history = ingest(&mut b, &bound_ingest, context, rows, profile);
     let hidden = draft_block(
         &mut b,
         &layers,
@@ -181,29 +404,8 @@ pub(super) fn build(
         ),
         feature("mask", &[rows, context + rows], DType::Fp16, false),
     ];
-    let mut states = Vec::with_capacity(profile.layers() * 2);
-    for (index, &kv_heads) in profile.kv_heads.iter().enumerate().take(profile.layers()) {
-        let kv_heads = kv_heads as i64;
-        for kind in ["k", "v"] {
-            states.push(feature(
-                &format!("{kind}{index}"),
-                &[kv_heads, context, head_width],
-                DType::Fp16,
-                true,
-            ));
-        }
-    }
-    let fn_inputs = inputs
-        .iter()
-        .map(|feature| NVT {
-            name: feature.name.clone(),
-            ty: ValueType::Tensor(TensorType::f16(&feature.shape)),
-        })
-        .chain(states.iter().map(|feature| NVT {
-            name: feature.name.clone(),
-            ty: ValueType::State(TensorType::f16(&feature.shape)),
-        }))
-        .collect::<Vec<_>>();
+    let states = kv_state_features(context, profile);
+    let fn_inputs = fn_input_types(&inputs, &states);
     let outputs = [feature("tokens", &[1, 1, rows - 1], DType::Int32, false)];
     let meta = mil_spec::ModelMeta::new(9, "CoreML8")
         .creator("Skippy Rust DFlash converter")
@@ -218,18 +420,18 @@ fn layer_weights(
     weights: &mut Weights<'_>,
     b: &mut Block,
     index: usize,
+    ingest_bound: &IngestLayerBinding,
     profile: &DFlashProfile,
 ) -> Result<Layer> {
     let width = profile.width;
     let head_width = profile.head_width as i64;
     let query_width = profile.query_heads[index] * profile.head_width;
-    let kv_width = profile.kv_heads[index] * profile.head_width;
     let ffn_width = profile.ffn_width[index];
     let prefix = format!("blk.{index}.");
     Ok(Layer {
         q: weights.draft_matrix(b, &format!("{prefix}attn_q.weight"), query_width, width)?,
-        k: weights.draft_matrix(b, &format!("{prefix}attn_k.weight"), kv_width, width)?,
-        v: weights.draft_matrix(b, &format!("{prefix}attn_v.weight"), kv_width, width)?,
+        k: ingest_bound.k.clone(),
+        v: ingest_bound.v.clone(),
         output: weights.draft_matrix(
             b,
             &format!("{prefix}attn_output.weight"),
@@ -239,24 +441,14 @@ fn layer_weights(
         gate: weights.draft_matrix(b, &format!("{prefix}ffn_gate.weight"), ffn_width, width)?,
         up: weights.draft_matrix(b, &format!("{prefix}ffn_up.weight"), ffn_width, width)?,
         down: weights.draft_matrix(b, &format!("{prefix}ffn_down.weight"), width, ffn_width)?,
-        attn_norm: weights.draft_vector(
-            b,
-            &format!("{prefix}attn_norm.weight"),
-            width,
-            &[1, width as i64, 1, 1],
-        )?,
+        attn_norm: ingest_bound.attn_norm.clone(),
         q_norm: weights.draft_vector(
             b,
             &format!("{prefix}attn_q_norm.weight"),
             head_width as usize,
             &[head_width],
         )?,
-        k_norm: weights.draft_vector(
-            b,
-            &format!("{prefix}attn_k_norm.weight"),
-            head_width as usize,
-            &[head_width],
-        )?,
+        k_norm: ingest_bound.k_norm.clone(),
         ffn_norm: weights.draft_vector(
             b,
             &format!("{prefix}ffn_norm.weight"),
@@ -296,15 +488,14 @@ fn layer_weights(
 
 fn ingest(
     b: &mut Block,
-    layers: &[Layer],
-    fusion: &Fusion<'_>,
+    fusion: &IngestFusionBinding,
     context: i64,
     rows: i64,
     profile: &DFlashProfile,
 ) -> Vec<(String, String)> {
     let width = profile.width;
     let head_width = profile.head_width as i64;
-    let features = if let Some(aux_norm) = fusion.aux_norm {
+    let features = if let Some(aux_norm) = fusion.aux_norm.as_deref() {
         let taps = profile.target_layers.len() as i64;
         let shape = &[taps, width as i64, rows];
         let reshaped = b.reshape("features", shape, "aux_features");
@@ -324,7 +515,7 @@ fn ingest(
     let fused = conv(
         b,
         &features,
-        fusion.projection,
+        &fusion.projection,
         width as i64,
         rows,
         "fused_projection",
@@ -332,7 +523,7 @@ fn ingest(
     let fused = rms(
         b,
         &fused,
-        fusion.norm,
+        &fusion.norm,
         &[1, width as i64, 1, rows],
         1,
         "fused_norm",
@@ -344,8 +535,8 @@ fn ingest(
     let keep = b.reshape(&keep, &[1, context, 1], "keep_3d");
     let put = b.transpose("write", &[1, 0], &[context, rows], "write_transposed");
     let put = b.reshape(&put, &[1, context, rows], "write_3d");
-    let mut history = Vec::with_capacity(layers.len());
-    for (index, layer) in layers.iter().enumerate() {
+    let mut history = Vec::with_capacity(fusion.layers.len());
+    for (index, layer) in fusion.layers.iter().enumerate() {
         let kv_heads = profile.kv_heads[index] as i64;
         let kv_width = kv_heads * head_width;
         let label = format!("ingest_{index}");
@@ -443,9 +634,10 @@ fn ingest(
                 &[kv_heads, context, head_width],
                 &format!("{label}_{kind}_merged"),
             );
-            b.write_state(&state, &merged);
-            updated.push(b.read_state(
+            updated.push(write_state_and_read_back(
+                b,
                 &state,
+                &merged,
                 &[kv_heads, context, head_width],
                 &format!("{label}_{kind}_updated"),
             ));
