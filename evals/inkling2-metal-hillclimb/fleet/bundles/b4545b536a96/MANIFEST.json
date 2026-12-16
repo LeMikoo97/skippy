@@ -3,6 +3,7 @@
  "candidate": "m6bns-c15-m6b",
  "chunks": 12,
  "closeout_tools": "recovery-src/make-closeout-c15.py (ML pending the export) and recovery-src/test-closeout-c15.py (synthetic test PASS 2026-12-16T09:46Z, dry and write mode, KEPT | NOISE | FALSIFIED on both nodes)",
+ "closeout_written_utc": "2026-12-16T10:37:27Z",
  "derived_from": "41ad949f4e90",
  "digests": {
   "sha256_b64": "b4545b536a96c1c62183967c9f7f758d1793b662699a9724953dc09d4bbbd5cb",
@@ -60,13 +61,15 @@
  "harness_sha256": "bb206545ee64b985498ca7364d2d69aadcd20ac986d05e133366752c13e921f3",
  "job": "job_cbdct01xa52b6j6",
  "job_name": "skippy-inkling2-m6bns-c15-m6b-b4545b536a96",
- "manifest_updated_utc": "2026-12-16T09:47:18Z",
+ "manifest_updated_utc": "2026-12-16T10:39:10Z",
+ "mlflow_run": "51b3c3bd353f4617b40a352234ef758e",
  "new_env": "PLANNED arms (final text in the spec tool): old; kept; d12; d14; d24 - every new arm = the kept env (GGML_METAL_C6_DISPATCH=1 GGML_METAL_MUL_MV_SMALL_K=128 GGML_METAL_MUL_MV_NSG=1) plus GGML_METAL_FA_VEC_CFG=1,2 | 1,4 | 2,4",
  "new_patch_mtime": 1797409197,
  "part_a_amended_utc": "2026-12-16T08:06:05Z",
  "part_a_amendment_heading": "## Round 47 (AMENDMENT, registered before any spec and before any submit, written 2026-12-16T08:06:05Z) - the M6 no-speculation climb (M6B-NS), round c15: the patch is self-contained against the pinned tuning file - the lab kept stack carries no measurement switch (the switch, the pick logging and the family-11 row are worktree-only, RECORDED ONLY); V4 corrected",
  "part_a_heading": "## Round 47 - the M6 no-speculation climb (M6B-NS), round c15: the FLASH_ATTN_EXT decode kernel by its per-thread work split at the decode shape (the simdgroup lane split NE of the vec q4_0 kernel), measured through the kept tree's `GGML_METAL_FA_VEC_CFG` switch moved to the decode key (registered before any spec and before any submit, written 2026-12-16T07:20:40Z)",
  "part_a_registered_utc": "2026-12-16T07:20:40Z",
+ "part_b_entry": "record/FLEET.md line 3120 (2026-12-16T10:38:24Z)",
  "patch_change": [
   "dspark-favec-decode-split.patch"
  ],
@@ -116,12 +119,16 @@
   "timeline_collect.py": "4871bee17e9a59c8650831764af8d1eae91f3f7217737d39672a3134db030432"
  },
  "reading_tool": "tools/m6bns_fadsplit.py 15 (selftest 26 checks, 0 failed; written 2026-12-16T08:49Z before any read)",
+ "result_file": "record/results/m6bns-c15-m6b-b4545b536a96.json",
  "rev": "c1d8ffcd8c68c0b7666d958433dae934348e8bd9",
  "round": "m6bns-c15",
  "spec": "recovery-src/specs/m6bns-c15-m6b.json",
  "spec_sha256": "7f6a7280de09565c4fec623e397f481e1d736d4168e26b100a2a9abf2af9ddf2",
- "status": "SUBMITTED once 2026-12-16T09:07:41Z: job_cbdct01xa52b6j6 (queued at submit; RUNNING since 09:07:43Z Dec 16 on the M6 b macmini-2x4jx1; never submitted twice - a re-run is jy rerun, only on an INVALID reading). Before that GATED: local gate-m6c15b PASS 2026-12-16T08:23:24Z (harness rc 0, ids identical, every proof line as the amended V4). The reader, the submit tool and the close-out scripts are written; the close-out follows when the job ends.",
+ "status": "MEASURED 2026-12-16T10:39:10Z: job_cbdct01xa52b6j6 SUCCEEDED on the M6 b macmini-2x4jx1 (started 09:07:43Z, ended 10:24:14Z Dec 16): FALSIFIED - no per-thread split arm beats the kept pick of this job (q=1 ne=1) at the decode shape by the bar: (Q 1, NE 2) 0.185 pct, (Q 1, NE 4) 0.467 pct, (Q 2, NE 4) -0.352 pct against the kept arm at depth 0 (kept mean 34.141, old 31.085 tok/s); nothing kept, RECORDED ONLY; by the registered rule the other instantiated splits are NOT tried. Never submitted twice, never re-read.",
+ "status_at_submission": "SUBMITTED once 2026-12-16T09:07:41Z: job_cbdct01xa52b6j6 (queued at submit; RUNNING since 09:07:43Z Dec 16 on the M6 b macmini-2x4jx1; never submitted twice - a re-run is jy rerun, only on an INVALID reading). Before that GATED: local gate-m6c15b PASS 2026-12-16T08:23:24Z (harness rc 0, ids identical, every proof line as the amended V4). The reader, the submit tool and the close-out scripts are written; the close-out follows when the job ends.",
  "submit_tool": "tools/submit_m6bns_c15.py (dry run clean, then ONE --write; record recovery-src/m6bns-c15-m6b-submit.json)",
  "submitted_utc": "2026-12-16T09:07:41Z",
- "supersedes": "af88dcafcfe9"
+ "supersedes": "af88dcafcfe9",
+ "trail_row": "record/decision-trail-m6b-nospec.tsv row 13",
+ "verdict": "FALSIFIED"
 }
