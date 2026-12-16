@@ -427,13 +427,9 @@ fn normalize_function(value: &mut Value, param: &'static str) -> Result<bool, In
             function.remove(field);
         }
     }
+    // `defer_loading` stays with the function's fields, where chat templates that read the
+    // field look first, so the flat shape places a deferred tool as the chat shape does.
     object.insert("type".into(), Value::String("function".into()));
-    // Placement metadata lives beside the function definition in both wire shapes.
-    for field in ["defer_loading", "deferred_tool_call_id"] {
-        if let Some(value) = function.remove(field) {
-            object.insert(field.into(), value);
-        }
-    }
     object.insert("function".into(), Value::Object(function));
     let _ = param;
     Ok(true)
@@ -453,7 +449,7 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn defer_loading_stays_on_the_entry_when_the_flat_function_is_nested() {
+    fn defer_loading_nests_with_the_flat_function_fields() {
         let mut request = json!({"tools": [{
             "type": "function", "name": "weather", "parameters": {"type": "object"},
             "defer_loading": true, "deferred_tool_call_id": "call_1"
@@ -463,8 +459,10 @@ mod tests {
             request["tools"][0],
             json!({
                 "type": "function",
-                "function": {"name": "weather", "parameters": {"type": "object"}},
-                "defer_loading": true, "deferred_tool_call_id": "call_1"
+                "function": {
+                    "name": "weather", "parameters": {"type": "object"},
+                    "defer_loading": true, "deferred_tool_call_id": "call_1"
+                }
             })
         );
     }

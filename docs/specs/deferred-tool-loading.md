@@ -60,17 +60,19 @@ An entry of `tools` may carry `"defer_loading": true`:
 `/v1/chat/completions` and `/v1/responses` both accept it. The Responses API also accepts the
 flat function shape, `{"type": "function", "name": ..., "parameters": ..., "defer_loading": true}`,
 which is where OpenAI puts the field: the request normaliser moves the function's fields under
-`function` and leaves `defer_loading` on the entry, where the chat shape reads it.
+`function`, `defer_loading` with them. The field may sit on the entry or beside the function's
+fields; where both carry it, the one beside the function's fields wins, as in llama.cpp's tool
+parser, so the flat shape and the chat shape place a deferred tool alike.
 
-`defer_loading` is a boolean. `true` defers the tool; `false` means what an absent field means,
-and the template is given the same bytes for either. Any other value is a 400, as is a deferred
-tool without a name. Every entry is validated before `tool_choice` narrows the list, so a
-malformed field is refused whichever tool the request keeps in force.
+`defer_loading` is a boolean. `true` defers the tool; `false` means what an absent field means.
+Any other value is a 400, as is a deferred tool without a name. Every entry is validated
+before `tool_choice` narrows the list, so a malformed field is refused whichever tool the
+request keeps in force.
 
 Deferral is by name. If two entries share a name and either defers, the name is in
-`deferred_tool_names` and every entry is given to the template without the field, so a template
-that filters by name declares both entries late. Duplicate names are already ambiguous in the
-OpenAI schema; the rule is stated so a template author knows which way it resolves.
+`deferred_tool_names`, so a template that filters by name declares both entries late.
+Duplicate names are already ambiguous in the OpenAI schema; the rule is stated so a template
+author knows which way it resolves.
 
 A deferred tool can specify `deferred_tool_call_id`. The ID must identify exactly one tool
 result in the request's conversation. Use `tool_call_id` for Chat Completions and the
@@ -81,10 +83,14 @@ The client keeps the binding and schema stable on later requests to reuse the re
 
 ## Template inputs
 
-The chat template receives the effective tools with the deferral fields removed,
+The chat template receives the effective tools with `deferred_tool_call_id` removed,
 `deferred_tool_names` in request order, and `deferred_tools_by_call_id` when any effective
-tools are bound. The latter maps each tool result ID to the names it discovered, sorted by
-name for stable ordering. A template can render each definition immediately after that result. Adding a tool bound to a new
+tools are bound. `defer_loading` reaches the template where the client put it: a template that
+reads the field keeps its own placement (LFM3's template at the pinned llama.cpp keeps a
+deferred tool out of its opening declaration), and one that does not renders the tool as it
+always did with the field present. The last variable maps each tool result ID to the names it
+discovered, sorted by name for stable ordering. A template can render each definition
+immediately after that result. Adding a tool bound to a new
 result leaves earlier declarations in place.
 
 A template that ignores these variables keeps its usual tool placement. Skippy populates

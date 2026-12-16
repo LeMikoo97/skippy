@@ -15,9 +15,11 @@
 //! deferred tools in `deferred_tool_names` and groups bound tools by the tool result
 //! that discovered them in `deferred_tools_by_call_id`.
 //!
-//! The field never reaches the template: it is removed from the tools the template is
-//! given, so a template that serialises a whole tool renders what it always did, and
-//! `false` renders exactly like an absent field.
+//! The field reaches the template where the client put it, on the entry or beside the
+//! function's fields (the latter wins when both carry it, as in llama.cpp's tool parser): a
+//! template that reads the field keeps its own placement, and one that does not renders the
+//! tool as it always did with the field present. `deferred_tool_call_id` is Skippy's own
+//! binding and never reaches the template.
 
 use std::collections::{BTreeMap, HashSet};
 
@@ -64,7 +66,7 @@ pub(in crate::frontend) fn template_inputs(
         Some(fields) if !deferred.names.is_empty() => Some(with_deferred_tools(fields, &deferred)?),
         _ => options.chat_template_kwargs.clone(),
     };
-    let tools = without_fields(effective);
+    let tools = without_bindings(effective);
     let tools = serde_json::to_string(&tools)
         .map_err(|error| InferenceError::invalid_request(format!("serialize tools: {error}")))?;
     Ok((Some(tools), kwargs))
@@ -114,8 +116,8 @@ fn collect_deferred_tools(tools: &Value) -> InferenceResult<DeferredTools<'_>> {
     };
     let mut seen_names = HashSet::new();
     for entry in entries {
-        let flag = entry
-            .get(DEFER_LOADING)
+        let flag = beside_function(entry, DEFER_LOADING)
+            .or_else(|| entry.get(DEFER_LOADING))
             .map(|flag| {
                 flag.as_bool().ok_or_else(|| {
                     InferenceError::invalid_request(format!(
@@ -125,8 +127,8 @@ fn collect_deferred_tools(tools: &Value) -> InferenceResult<DeferredTools<'_>> {
             })
             .transpose()?
             .unwrap_or(false);
-        let call_id = entry
-            .get(DEFERRED_TOOL_CALL_ID)
+        let call_id = beside_function(entry, DEFERRED_TOOL_CALL_ID)
+            .or_else(|| entry.get(DEFERRED_TOOL_CALL_ID))
             .filter(|value| !value.is_null());
         if !flag {
             if call_id.is_some() {
@@ -172,18 +174,31 @@ fn collect_deferred_tools(tools: &Value) -> InferenceResult<DeferredTools<'_>> {
     Ok(deferred)
 }
 
-/// Strip placement hints before serializing tools for the template.
-fn without_fields(tools: Value) -> Value {
+/// A placement field beside the function's fields wins over the one on the entry, as in
+/// llama.cpp's tool parser. A `null` there means the field is absent.
+fn beside_function<'a>(entry: &'a Value, key: &str) -> Option<&'a Value> {
+    entry
+        .get("function")
+        .and_then(|function| function.get(key))
+        .filter(|value| !value.is_null())
+}
+
+/// Strip the result binding before serializing tools for the template: it is consumed into
+/// `deferred_tools_by_call_id` and is no template's to render.
+fn without_bindings(tools: Value) -> Value {
+    fn unbound(mut fields: Map<String, Value>) -> Value {
+        if let Some(Value::Object(function)) = fields.get_mut("function") {
+            function.remove(DEFERRED_TOOL_CALL_ID);
+        }
+        fields.remove(DEFERRED_TOOL_CALL_ID);
+        Value::Object(fields)
+    }
     match tools {
         Value::Array(entries) => Value::Array(
             entries
                 .into_iter()
                 .map(|entry| match entry {
-                    Value::Object(mut fields) => {
-                        fields.remove(DEFER_LOADING);
-                        fields.remove(DEFERRED_TOOL_CALL_ID);
-                        Value::Object(fields)
-                    }
+                    Value::Object(fields) => unbound(fields),
                     other => other,
                 })
                 .collect(),
@@ -292,16 +307,13 @@ mod tests {
             {"defer_loading": true, "name": "append_note", "parameters": {"type": "object"}}
         ]);
         let options = template_options(Some(r#"{"reasoning_effort":"low"}"#));
-        let request = chat_request(tools, json!({}));
+        let request = chat_request(tools.clone(), json!({}));
         let (given, kwargs) = template_inputs(&request, &options).expect("inputs");
 
         assert_eq!(
             parsed(&given),
-            json!([
-                {"type": "function", "function": {"name": "lookup"}},
-                {"type": "function", "function": {"name": "search", "parameters": {"type": "object"}}},
-                {"name": "append_note", "parameters": {"type": "object"}}
-            ])
+            tools,
+            "the field reaches the template as sent"
         );
         assert_eq!(
             parsed(&kwargs),
@@ -314,7 +326,7 @@ mod tests {
     }
 
     #[test]
-    fn result_bindings_group_effective_tools_and_are_removed_from_schemas() {
+    fn result_bindings_are_grouped_and_their_ids_never_reach_the_template() {
         let tools = json!([
             {"defer_loading": true, "deferred_tool_call_id": "c2", "name": "append"},
             {"defer_loading": true, "deferred_tool_call_id": "c1", "name": "lookup"},
@@ -331,7 +343,11 @@ mod tests {
         .expect("template inputs");
         assert_eq!(
             parsed(&given),
-            json!([{"name": "append"}, {"name": "lookup"}, {"name": "fetch"}])
+            json!([
+                {"defer_loading": true, "name": "append"},
+                {"defer_loading": true, "name": "lookup"},
+                {"defer_loading": true, "name": "fetch"}
+            ])
         );
         assert_eq!(
             parsed(&kwargs),
@@ -394,7 +410,7 @@ mod tests {
             &template_options(None),
         )
         .expect("inputs");
-        assert_eq!(parsed(&given), json!([search_tool(None)]));
+        assert_eq!(parsed(&given), json!([search_tool(Some(json!(true)))]));
         assert_eq!(
             kwargs.as_deref(),
             Some(r#"{"deferred_tool_names":["search"]}"#)
@@ -409,7 +425,7 @@ mod tests {
             json!({"tool_choice": {"type": "function", "function": {"name": "search"}}}),
         );
         let (given, kwargs) = template_inputs(&request, &template_options(None)).expect("inputs");
-        assert_eq!(parsed(&given), json!([search_tool(None)]));
+        assert_eq!(parsed(&given), json!([search_tool(Some(json!(true)))]));
         assert_eq!(
             kwargs.as_deref(),
             Some(r#"{"deferred_tool_names":["search"]}"#)
@@ -441,13 +457,13 @@ mod tests {
             );
         }
 
-        // false defers nothing and renders like an absent field.
+        // false defers nothing; the field reaches the template as sent.
         let (given, kwargs) = template_inputs(
             &chat_request(json!([search_tool(Some(json!(false)))]), json!({})),
             &template_options(None),
         )
         .expect("inputs");
-        assert_eq!(parsed(&given), json!([search_tool(None)]));
+        assert_eq!(parsed(&given), json!([search_tool(Some(json!(false)))]));
         assert_eq!(kwargs, None);
     }
 
@@ -464,6 +480,58 @@ mod tests {
         assert_eq!(
             error.to_string(),
             "a tool with defer_loading: true has no name"
+        );
+    }
+
+    #[test]
+    fn the_field_beside_the_function_fields_wins_over_the_one_on_the_entry() {
+        let beside = json!({
+            "type": "function",
+            "function": {
+                "name": "search",
+                "parameters": {"type": "object"},
+                "defer_loading": true,
+                "deferred_tool_call_id": "c1"
+            }
+        });
+        let input = json!({"messages": [{"role": "tool", "tool_call_id": "c1", "content": "found search"}]});
+        let (given, kwargs) = template_inputs(
+            &chat_request(json!([beside]), input),
+            &template_options(None),
+        )
+        .expect("inputs");
+        assert_eq!(
+            parsed(&kwargs),
+            json!({
+                "deferred_tool_names": ["search"],
+                "deferred_tools_by_call_id": {"c1": ["search"]}
+            })
+        );
+        assert_eq!(
+            parsed(&given),
+            json!([{
+                "type": "function",
+                "function": {"name": "search", "parameters": {"type": "object"}, "defer_loading": true}
+            }])
+        );
+
+        // Where both carry the field, the one beside the function's fields decides.
+        let both = json!([{
+            "type": "function",
+            "function": {"name": "search", "defer_loading": false},
+            "defer_loading": true
+        }]);
+        let (_, kwargs) = template_inputs(&chat_request(both, json!({})), &template_options(None))
+            .expect("inputs");
+        assert_eq!(kwargs, None);
+
+        let malformed =
+            json!([{"type": "function", "function": {"name": "search", "defer_loading": "late"}}]);
+        let error = template_inputs(&chat_request(malformed, json!({})), &template_options(None))
+            .expect_err("not a boolean");
+        assert_eq!(
+            error.to_string(),
+            "defer_loading on a tool must be true or false"
         );
     }
 
@@ -541,7 +609,7 @@ mod tests {
             &template_options(Some(r#"{"deferred_tool_names":null}"#)),
         )
         .expect("inputs");
-        assert_eq!(parsed(&given), json!([search_tool(None)]));
+        assert_eq!(parsed(&given), json!([search_tool(Some(json!(true)))]));
         assert_eq!(
             kwargs.as_deref(),
             Some(r#"{"deferred_tool_names":["search"]}"#)
