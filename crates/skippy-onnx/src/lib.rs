@@ -1,5 +1,7 @@
 //! ONNX graph execution and native task adapters for Skippy.
 
+pub use skippy_ane_scheduler::{ane_plan, ane_scheduler};
+
 pub mod adapters;
 pub mod backend;
 pub mod execution;

@@ -9,12 +9,14 @@ use std::ops::Range;
 use std::path::Path;
 #[cfg(all(feature = "coreml", target_os = "macos", target_arch = "aarch64"))]
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use anyhow::{Context, Result, bail};
 use ort::session::SessionInputValue;
 use ort::value::{DynValue, Tensor, ValueType};
 use serde::Serialize;
+use skippy_ane_scheduler::ane_scheduler::AneScheduler;
 use tokenizers::Tokenizer;
 
 use super::{Variant, graph, read_json};
@@ -99,6 +101,22 @@ impl Whisper {
         options: &SessionOptions,
         variant: Variant,
     ) -> Result<Self> {
+        Self::load_with_scheduler(
+            directory,
+            options,
+            variant,
+            Some(AneScheduler::shared_default()),
+        )
+    }
+
+    pub(crate) fn load_with_scheduler(
+        directory: &Path,
+        options: &SessionOptions,
+        variant: Variant,
+        ane_scheduler: Option<Arc<AneScheduler>>,
+    ) -> Result<Self> {
+        #[cfg(not(all(feature = "coreml", target_os = "macos", target_arch = "aarch64")))]
+        let _ = &ane_scheduler;
         options.validate()?;
         let config = read_json(directory, "config.json")?;
         let generation = read_json(directory, "generation_config.json")?;
@@ -157,6 +175,7 @@ impl Whisper {
                 encoder_path.clone(),
                 decoder_path.clone(),
                 contract,
+                ane_scheduler,
             )?;
             (native, reference)
         } else {

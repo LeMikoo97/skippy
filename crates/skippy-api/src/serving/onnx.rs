@@ -17,9 +17,11 @@ use skippy_onnx::{
 use super::managed::{Loader, ManagedModels};
 
 pub use skippy_onnx::{
+    ane_plan::{AneHostMetrics, AneHostSample, NoAneHostMetrics},
+    ane_scheduler::{AneScheduler, AneSchedulerConfig, AneSchedulerSnapshot},
     execution::{DeviceSelection, SessionOptions},
     model::{ModelBundle, OnnxTask, OnnxVariant},
-    registry::ModelConfig,
+    registry::{ModelConfig, SharedAneHostMetrics},
     server::DEFAULT_MAX_BYTES,
 };
 
@@ -29,9 +31,25 @@ pub fn load(config: ModelConfig) -> Result<(ModelObject, BackendLease)> {
     Ok(Backend::entry(Model::load_eager(config)?))
 }
 
+/// Load a task backend coordinated by an explicit [`AneScheduler`].
+pub fn load_with_scheduler(
+    config: ModelConfig,
+    ane_scheduler: Arc<AneScheduler>,
+) -> Result<(ModelObject, BackendLease)> {
+    Ok(Backend::entry(Model::load_eager_with_scheduler(
+        config,
+        ane_scheduler,
+    )?))
+}
+
 /// Use the same load, drain and unload operations as other managed models.
 pub fn loader(config: ModelConfig) -> Loader {
     Box::new(move || load(config))
+}
+
+/// Managed loader variant sharing an explicit [`AneScheduler`].
+pub fn loader_with_scheduler(config: ModelConfig, ane_scheduler: Arc<AneScheduler>) -> Loader {
+    Box::new(move || load_with_scheduler(config, ane_scheduler))
 }
 
 /// Mount discovery, embeddings, speech transcription, and the ONNX media routes

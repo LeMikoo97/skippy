@@ -70,22 +70,3 @@ impl InferencePool {
             .install(|| jobs.into_par_iter().map(execute).collect())
     }
 }
-
-/// Put expensive jobs first, then give each job to the least loaded worker.
-/// Stable assignment lets a worker keep its compiled input shapes resident.
-pub(crate) fn balance_jobs(costs: &[f32], workers: usize) -> Vec<Vec<usize>> {
-    let mut order = (0..costs.len()).collect::<Vec<_>>();
-    order.sort_by(|&first, &second| costs[second].total_cmp(&costs[first]));
-    let mut batches = vec![Vec::new(); workers];
-    let mut loads = vec![0.0_f32; workers];
-    for index in order {
-        let worker = loads
-            .iter()
-            .enumerate()
-            .min_by(|a, b| a.1.total_cmp(b.1))
-            .map_or(0, |(worker, _)| worker);
-        loads[worker] += costs[index];
-        batches[worker].push(index);
-    }
-    batches
-}

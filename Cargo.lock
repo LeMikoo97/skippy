@@ -6234,6 +6234,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.11.3",
+ "skippy-ane-scheduler",
  "skippy-inference-api",
  "skippy-model-artifact",
  "skippy-onnx-protobuf",

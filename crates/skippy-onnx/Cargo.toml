@@ -29,6 +29,7 @@ pdfium-render = { version = "0.9", default-features = false, features = ["pdfium
 rayon = "1.12"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+skippy-ane-scheduler = { path = "../skippy-ane-scheduler", version = "0.80.0", features = ["ane-async"] }
 skippy-model-artifact = { path = "../skippy-model-artifact", version = "0.80.0" }
 skippy-inference-api = { path = "../skippy-inference-api", version = "0.80.0" }
 skippy-runtime = { path = "../skippy-runtime", version = "0.80.0", optional = true }
