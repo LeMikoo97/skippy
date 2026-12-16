@@ -109,8 +109,9 @@ derives from its tool declaration: it sees the same `tools`.
 ## Measurement of the first-result template
 
 A server built from this change, Inkling-2-Mini-IQ4_NL (Metal, Apple M5 Max), temperature 0,
-seed 42, a fixture catalog searched through a tool the model calls. The template is the variant
-above, passed per request; the discovered tools carry `"defer_loading": true`. The measurement
+seed 42, a fixture catalog searched through a tool the model calls. The template is a
+first-result variant passed per request, one that declares every deferred tool after the first
+tool message; the discovered tools carry `"defer_loading": true`. The measurement
 predates the rename of the field from a Skippy-specific marker to the providers' `defer_loading`;
 the rename changed the field's name and type and nothing on this path.
 
@@ -128,11 +129,11 @@ Every pair rendered the same numbers in its arm.
 | After the write | 2,276 / 2,113 | 2,283 / 2,120 |
 | Uncached prompt tokens, whole turn | 4,731 | 2,666 (−43.6%) |
 
-The variant declares every deferred tool after the first tool message, so the second discovery
-rewrites that block and the prefix ends there: 1,280 tokens, everything up to the first tool
-message. A template that declared each tool after the tool result that found it would keep the
-whole earlier conversation in the prefix; the request convention does not say which result
-found which tool ([#485](https://github.com/Mesh-LLM/skippy/issues/485)).
+That variant, measured before the request carried a binding, declares every deferred tool
+after the first tool message, so the second discovery rewrites that block and the prefix ends
+there: 1,280 tokens, everything up to the first tool message. It could not say which result
+found which tool ([#485](https://github.com/Mesh-LLM/skippy/issues/485)); `deferred_tool_call_id`
+now does, and the template below declares each tool after the result that found it.
 
 The model's stock template, which does not read `deferred_tool_names`, rendered the same
 1,463-token prompt with the field on a discovered tool and without it, and the variant with
