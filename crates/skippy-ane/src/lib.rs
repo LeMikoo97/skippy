@@ -107,7 +107,7 @@ impl Drop for SpanExit<'_> {
 }
 
 /// Runs `work`, reporting its wall span under `name` when a process observer is installed.
-pub(crate) fn trace_span<T>(name: &'static str, work: impl FnOnce() -> T) -> T {
+pub fn trace_span<T>(name: &'static str, work: impl FnOnce() -> T) -> T {
     let Some(observer) = SPAN_OBSERVER.get() else {
         return work();
     };

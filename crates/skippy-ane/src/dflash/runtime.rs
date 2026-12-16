@@ -350,6 +350,15 @@ pub struct PendingAneProposal {
 impl PendingAneProposal {
     /// Projects hidden states (when `body_only`) and validates the resulting draft tokens.
     pub fn finish(self) -> Result<AneProposal> {
+        self.finish_with_cancel(None)
+    }
+
+    /// Variant of [`PendingAneProposal::finish`] that honours cooperative cancellation
+    /// before and during host output-head projection.
+    pub fn finish_with_cancel(self, cancel: Option<&AtomicBool>) -> Result<AneProposal> {
+        if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+            bail!("ANE DFlash output head projection cancelled");
+        }
         let mut tokens = match self.raw {
             PredictOutput::Tokens(tokens) => tokens,
             PredictOutput::HiddenStates { rows, width, data } => {
@@ -358,7 +367,7 @@ impl PendingAneProposal {
                     .as_ref()
                     .context("body_only ANE draft requires an OutputHeadProjector")?;
                 crate::trace_span("ane.dflash.head_project", || {
-                    projector.project_argmax(&data, rows, width)
+                    projector.project_argmax_cancellable(&data, rows, width, cancel)
                 })?
             }
         };
@@ -2192,6 +2201,39 @@ mod runtime_tests {
             .propose_ane_direct(Some(0), 0, 0, 0, 2)?
             .expect("direct proposal");
         assert_eq!(pending.finish()?.tokens, vec![2, 2]);
+        Ok(())
+    }
+
+    #[test]
+    fn finish_with_cancel_short_circuits_before_projector() -> Result<()> {
+        struct BombProjector;
+        impl OutputHeadProjector for BombProjector {
+            fn project_argmax(
+                &self,
+                _hidden: &[f32],
+                _rows: usize,
+                _width: usize,
+            ) -> Result<Vec<i32>> {
+                panic!("projector should not be called once cancelled");
+            }
+        }
+
+        let pending = PendingAneProposal {
+            raw: PredictOutput::HiddenStates {
+                rows: 2,
+                width: 2,
+                data: vec![0.0; 4],
+            },
+            output_projector: Some(Arc::new(BombProjector)),
+            max_tokens: 2,
+            vocabulary: 4,
+            ingest_elapsed: Duration::ZERO,
+        };
+        let cancel = AtomicBool::new(true);
+        let err = pending
+            .finish_with_cancel(Some(&cancel))
+            .expect_err("pre-cancelled finish should fail before calling projector");
+        assert!(err.to_string().contains("cancelled"));
         Ok(())
     }
 }

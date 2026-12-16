@@ -1,6 +1,7 @@
 //! Direct row reads and streaming projection over mapped GGUF weight matrices.
 
 use std::path::Path;
+use std::sync::atomic::AtomicBool;
 
 use anyhow::{Context, Result, bail};
 use half::f16;
@@ -12,6 +13,19 @@ use runtimed_gguf::{GgmlDtype, GgufFile};
 pub trait OutputHeadProjector: Send + Sync {
     /// Returns one greedy token ID per row in `hidden` (`rows * width`, row-major).
     fn project_argmax(&self, hidden: &[f32], rows: usize, width: usize) -> Result<Vec<i32>>;
+
+    /// Variant of [`OutputHeadProjector::project_argmax`] that honours cooperative
+    /// cancellation before scheduling or executing device work.
+    fn project_argmax_cancellable(
+        &self,
+        hidden: &[f32],
+        rows: usize,
+        width: usize,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<Vec<i32>> {
+        let _ = cancel;
+        self.project_argmax(hidden, rows, width)
+    }
 }
 
 /// Memory-mapped GGUF 2D matrix `[rows, cols]` (`GGML` dims `[cols, rows]`) supporting
