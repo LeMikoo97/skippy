@@ -156,3 +156,35 @@ fn planned_work_reaches_runtime_admission_without_coalescing_an_empty_direct_que
     assert!(worker.direct_iterations.is_empty());
     assert!(!worker.last_served_direct);
 }
+
+#[test]
+fn coalesce_excludes_inline_runtime_work_from_wait_window() {
+    let (commands, receiver) = std_mpsc::channel();
+    let mut worker = worker(receiver);
+    worker.active_runtime_sessions = 2;
+    let _generating = DirectSession::enter(&worker.direct_sessions, DirectRole::Generating);
+    let mut first = tests::direct_iteration("first", 1);
+    first.work = IterationWork::Generation;
+    worker.direct_iterations.push_back(first);
+    let (operation, result) = runtime_operation("save-prefix", |_| {
+        std::thread::sleep(Duration::from_millis(6));
+        Ok(())
+    });
+    let worker_commands = commands.clone();
+    worker_commands
+        .send(SchedulerCommand::ExecuteRuntime(operation))
+        .unwrap();
+    let follower = std::thread::spawn(move || {
+        result.recv().unwrap().unwrap();
+        worker_commands
+            .send(SchedulerCommand::ExecuteIteration(Box::new(
+                tests::direct_iteration("second", 7),
+            )))
+            .unwrap();
+    });
+
+    assert!(worker.coalesce_direct_iterations());
+    follower.join().unwrap();
+    assert_eq!(worker.direct_iterations.len(), 2);
+    assert_eq!(worker.direct_iterations[1].session_id, "second");
+}
