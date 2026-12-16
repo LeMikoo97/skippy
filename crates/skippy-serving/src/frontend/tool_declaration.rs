@@ -127,6 +127,7 @@ fn collect_deferred_tools(tools: &Value) -> InferenceResult<DeferredTools<'_>> {
             })
             .transpose()?
             .unwrap_or(false);
+        // A binding is optional in both places; `null` is how an omitted one is spelled.
         let call_id = beside_function(entry, DEFERRED_TOOL_CALL_ID)
             .or_else(|| entry.get(DEFERRED_TOOL_CALL_ID))
             .filter(|value| !value.is_null());
@@ -175,12 +176,9 @@ fn collect_deferred_tools(tools: &Value) -> InferenceResult<DeferredTools<'_>> {
 }
 
 /// A placement field beside the function's fields wins over the one on the entry, as in
-/// llama.cpp's tool parser. A `null` there means the field is absent.
+/// llama.cpp's tool parser.
 fn beside_function<'a>(entry: &'a Value, key: &str) -> Option<&'a Value> {
-    entry
-        .get("function")
-        .and_then(|function| function.get(key))
-        .filter(|value| !value.is_null())
+    entry.get("function").and_then(|function| function.get(key))
 }
 
 /// Strip the result binding before serializing tools for the template: it is consumed into
@@ -525,14 +523,24 @@ mod tests {
             .expect("inputs");
         assert_eq!(kwargs, None);
 
-        let malformed =
-            json!([{"type": "function", "function": {"name": "search", "defer_loading": "late"}}]);
-        let error = template_inputs(&chat_request(malformed, json!({})), &template_options(None))
-            .expect_err("not a boolean");
-        assert_eq!(
-            error.to_string(),
-            "defer_loading on a tool must be true or false"
-        );
+        // `null` is not a boolean in either place, and the one beside the function's fields
+        // decides where both carry the field.
+        for tool in [
+            json!([{"type": "function", "function": {"name": "search", "defer_loading": "late"}}]),
+            json!([{"type": "function", "function": {"name": "search", "defer_loading": null}}]),
+            json!([{
+                "type": "function",
+                "function": {"name": "search", "defer_loading": null},
+                "defer_loading": true
+            }]),
+        ] {
+            let error = template_inputs(&chat_request(tool, json!({})), &template_options(None))
+                .expect_err("not a boolean");
+            assert_eq!(
+                error.to_string(),
+                "defer_loading on a tool must be true or false"
+            );
+        }
     }
 
     #[test]
