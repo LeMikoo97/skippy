@@ -131,7 +131,14 @@ PR runs a short endpoint smoke at context 4096: real GPU startup, the three
 scored cases with deterministic repeats, and a streamed answer with a 60-second
 request deadline and 16-token output cap. It does not run CPU parity or AgentX.
 Nightly uses two 900-second AgentX measurements; release uses two 1800-second
-measurements, both at context 65536. Streaming and first-turn-prefix cache busting are explicit. Extended
+measurements, both at context 65536, with an explicit 300-second drain grace
+period (`--benchmark-grace-period 300`). AIPerf 0.14.0 requires at least 95%
+profiling metric coverage over the configured duration; at concurrency 1 on
+slow dense models (for example Qwen3.8-27B on GB10), a boundary turn can exceed
+the default 30-second grace period, get cancelled, and drop its telemetry below
+95%. Extending the drain window to 300 seconds returns as soon as the in-flight
+turn finishes while bounding a stalled server to five minutes and preserving
+`submission_valid=true`. Streaming and first-turn-prefix cache busting are explicit. Extended
 runs require exactly two complete, valid AIPerf trial exports; every profile
 rejects nonzero request error rates, error summaries and missing error evidence.
 These capacity-limited runs are not full-native-context leaderboard submissions.

@@ -8,8 +8,15 @@ set -euo pipefail
 tidy="$1"; filecheck="$2"; plugin="$3"; fixture="$4"; stubs="$5"
 checks="$(sed -n 's|^// CHECKS: ||p' "$fixture")"
 config="$(sed -n 's|^// CONFIG: ||p' "$fixture")"
+extra_args=()
+if [[ "$(uname -s)" == Darwin ]] && command -v xcrun >/dev/null 2>&1; then
+    sdk="$(xcrun --show-sdk-path 2>/dev/null || true)"
+    if [[ -n "$sdk" ]]; then
+        extra_args+=(-isysroot "$sdk")
+    fi
+fi
 out="$("$tidy" --load="$plugin" -checks="-*,${checks}" --config="${config}" --header-filter='.*' \
-    "$fixture" -- -std=c++23 -I "$stubs" 2>/dev/null || true)"
+    "$fixture" -- -std=c++23 "${extra_args[@]}" -I "$stubs" 2>/dev/null || true)"
 if grep -Eq '^[[:space:]]*// CHECK:' "$fixture"; then
     printf '%s\n' "$out" \
       | "$filecheck" "$fixture" --check-prefix=CHECK --implicit-check-not='warning: ' --allow-empty

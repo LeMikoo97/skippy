@@ -32,6 +32,7 @@ mod stage_execution;
 mod stop_sequences;
 mod system_one;
 mod token_counting;
+mod tool_declaration;
 mod tool_emulation;
 mod util;
 

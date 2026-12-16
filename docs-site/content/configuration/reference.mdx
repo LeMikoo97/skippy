@@ -188,8 +188,12 @@ Common controls include `bind_addr`,
 ## `[distributed]`
 
 Prepared stage plan, ordered topology, binary stage transport, worker-only
-mode, activation codec, flow control, and downstream timeouts. Split identity
-and tensor closure remain owned by the generated stage plan.
+mode, activation codec, flow control, downstream timeouts, and opt-in
+verifiable inference receipts (`receipts`, `receipts_listen`,
+`receipts_allow_remote`, `receipts_downstream`, `receipts_claimed_model`, and
+`receipts_signing_key`). Split identity and tensor closure remain owned by the
+generated stage plan. See [Inference receipts](/inference-receipts/) for
+receipt serving requirements and defaults.
 
 ## `[runtime]`
 

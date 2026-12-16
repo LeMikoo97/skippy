@@ -131,6 +131,20 @@ def completion(server, endpoint, deadline):
     return response
 
 
+def require_metal_tensor(logs):
+    """Fail unless ggml kept the Metal tensor API on, so its kernels really compiled.
+
+    ggml silently falls back to the simdgroup kernels when its tensor probe fails,
+    so a passing completion alone does not prove the tensor kernels build. ggml's
+    "has tensor = true" device line is logged before the log callback is installed,
+    so look for a tensor-API pipeline that actually compiled and loaded instead.
+    """
+    text = b"".join(path.read_bytes() for path in logs)
+    if not re.search(rb"loaded kernel_(mul_mm|flash_attn_ext)_tensor_", text):
+        raise RuntimeError("GGML_METAL_TENSOR_ENABLE is set but ggml did not enable the "
+                           "Metal tensor API; its kernels failed to compile or were skipped")
+
+
 def smoke(host, runtime, product_input):
     model_path = os.environ.get("SKIPPY_CI_MODEL")
     if not model_path:
@@ -171,6 +185,8 @@ def smoke(host, runtime, product_input):
                     stop(server)
                 if server.returncode != 0:
                     raise RuntimeError(f"packaged server exited with status {server.returncode}")
+        if backend == "metal" and os.environ.get("GGML_METAL_TENSOR_ENABLE"):
+            require_metal_tensor(logs)
         artifacts.write_json(output / "smoke.json", {
             "source": artifacts.source(), "variant": variant, "backend": backend,
             "archive_sha256": artifacts.digest(product_input / f"skippy-{variant}.tar.gz"),
