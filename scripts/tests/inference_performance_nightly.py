@@ -10,10 +10,11 @@ from runpy import run_path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
-from lib import performance_nightly, performance_plan, performance_report
+from lib import inference_noise_band, performance_nightly, performance_plan, performance_report
 from lib.performance_arms import may_reject
 from lib.performance_audit import audit
-from lib.performance_nightly import (cells, compared, evidence, lane_report, lanes, markdown, matrix, night,
+from lib.performance_nightly import (cells, compared, effective_tolerance, evidence, lane_report, lanes,
+                                     load_noise_config, markdown, matrix, night, parse_noise_config,
                                      previous, verdict)
 from lib.performance_record import NOTE_LIMIT, Run, night_note, record_job, record_night, sha256
 
@@ -255,6 +256,147 @@ class RegressionTests(unittest.TestCase):
         self.assertEqual(cells({"samples": rejected + rounds("candidate", (90, 91, 89))}, "commits"), [])
         self.assertEqual(cells({"samples": rounds("baseline", (9, 9, 9), "request_per_s")
                                 + rounds("candidate", (1, 1, 1), "request_per_s")}, "commits"), [])
+
+
+class NoiseFloorTests(unittest.TestCase):
+    def sample_noise_config(self, **overrides):
+        base = {
+            "schema_version": 1,
+            "unit": "percent",
+            "source": "test source",
+            "notes": "test notes",
+            "exact": [
+                {"node": "macmini-g2hg9f", "model": "qwen35-9b", "point": "single-short",
+                 "metric": "output_tok_s", "tolerance_pct": 18.0},
+            ],
+            "nodes": {
+                "macmini-g2hg9f": {"backend": "metal", "metrics": {"output_tok_s": 10.8, "ttft_ms_p50": 0.4}},
+            },
+            "backends": {
+                "metal": {"metrics": {"output_tok_s": 12.0, "itl_ms_p50": 28.38}},
+            },
+        }
+        base.update(overrides)
+        return base
+
+    def test_shipped_noise_config_loads_and_maps_all_nodes(self):
+        config = load_noise_config()
+        raw = json.loads(performance_nightly.NOISE.read_text(encoding="utf-8"))
+        self.assertEqual(raw["schema_version"], 1)
+        self.assertIn("49449846625", raw["notes"])
+        expected_nodes = {
+            "macstudio-2l0352": ("metal", 41.24),
+            "macstudio-4f19n3": ("metal", 21.09),
+            "macmini-g2hg9f": ("metal", 10.8),
+            "macmini-hk732f": ("metal", 10.8),
+            "spark-001272": ("cuda", 5.59),
+            "lab-a33338": ("cuda-x86", 1.41),
+        }
+        for node, (backend, tok_pct) in expected_nodes.items():
+            self.assertEqual(raw["nodes"][node]["backend"], backend)
+            self.assertEqual(float(config["nodes"][node]["output_tok_s"] * 100), tok_pct)
+        self.assertEqual(set(config["backends"]), {"metal", "cuda", "cuda-x86"})
+
+    def test_noise_schema_fails_closed_on_invalid_inputs_and_duplicate_keys(self):
+        cases = [
+            lambda c: c.update(schema_version=2),
+            lambda c: c.update(unit="ratio"),
+            lambda c: c.update(source=" "),
+            lambda c: c["nodes"]["macmini-g2hg9f"]["metrics"].update(output_tok_s=-0.1),
+            lambda c: c["nodes"]["macmini-g2hg9f"]["metrics"].update(output_tok_s=float("nan")),
+            lambda c: c["nodes"]["macmini-g2hg9f"]["metrics"].update(output_tok_s=float("inf")),
+            lambda c: c["nodes"]["macmini-g2hg9f"]["metrics"].update(output_tok_s=True),
+            lambda c: c["nodes"]["macmini-g2hg9f"]["metrics"].update(output_tok_s="10.8"),
+            lambda c: c["nodes"]["macmini-g2hg9f"]["metrics"].update(unknown_metric=5.0),
+            lambda c: c["backends"].update({"space-heater": {"metrics": {"output_tok_s": 5.0}}}),
+            lambda c: c["exact"].append(dict(c["exact"][0])),
+        ]
+        for mutate in cases:
+            cfg = self.sample_noise_config()
+            mutate(cfg)
+            with self.assertRaises(ValueError):
+                parse_noise_config(cfg)
+
+        with TemporaryDirectory() as tmp:
+            bad = Path(tmp) / "dup.json"
+            bad.write_text('{"schema_version": 1, "schema_version": 1}', encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "duplicate JSON key"):
+                load_noise_config(bad)
+
+    def test_lookup_hierarchy_and_dynamic_noise_band_unification(self):
+        cfg = parse_noise_config(self.sample_noise_config())
+        cases = [
+            ("macmini-g2hg9f", "metal", "qwen35-9b", "single-short", "output_tok_s", None, 18.0, "exact:"),
+            ("macmini-g2hg9f", "metal", "qwen35-9b", "c4-short", "output_tok_s", None, 10.8, "node:"),
+            ("macmini-g2hg9f", "metal", "qwen35-9b", "c4-short", "ttft_ms_p50", None, 1.0, "global:TOLERANCE"),
+            ("other-mac", "metal", "qwen35-9b", "c4-short", "itl_ms_p50", None, 28.38, "backend:"),
+            ("other-host", "rocm", "qwen35-9b", "c4-short", "output_tok_s", None, 1.0, "global:TOLERANCE"),
+            ("macmini-g2hg9f", "metal", "qwen35-9b", "c4-short", "output_tok_s", [0.02, -0.02, 0.02], 10.8, "node:"),
+            ("macmini-g2hg9f", "metal", "qwen35-9b", "c4-short", "output_tok_s", [0.08, -0.08, 0.08, -0.08],
+             float(3 * 1.4826 * 8.0), "noise_band:4changes"),
+            ("macmini-g2hg9f", "metal", "qwen35-9b", "c4-short", "output_tok_s", [0.01, -0.01, 0.01, -0.01],
+             10.8, "node:"),
+        ]
+        for node, backend, model, point, metric, changes, expected_pct, prefix in cases:
+            tol, source = effective_tolerance(cfg, node, backend, model, point, metric, changes)
+            self.assertAlmostEqual(float(tol * 100), expected_pct, places=4)
+            self.assertTrue(source.startswith(prefix), (source, prefix))
+
+    def test_cells_apply_calibrated_floor_llama_blame_and_consecutive_confirmation(self):
+        cfg = parse_noise_config(self.sample_noise_config())
+        samples = (
+            [{"model": "qwen35-9b", "server": "lanes4", "point": "c4-short", "arm": arm,
+              "metrics": {"output_tok_s": val}, "rejected": None}
+             for arm, vals in (("baseline", (100.0, 100.0, 100.0)), ("candidate", (80.0, 80.0, 80.0)),
+                               ("baseline-reference", (100.0, 100.0, 100.0)), ("reference", (85.0, 85.0, 85.0)))
+             for val in vals]
+        )
+        record = {"host": {"node": "macmini-g2hg9f", "backend": "metal"}, "samples": samples}
+        first_night = cells(record, "commits", noise_config=cfg, previous_regressions=set(),
+                            lane_id="metal-mini", node="macmini-g2hg9f", backend="metal")
+        self.assertEqual(len(first_night), 1)
+        cell = first_night[0]
+        self.assertEqual((cell["state"], cell["owner"], cell["confirmed"]), ("unconfirmed", "llama.cpp", False))
+        self.assertEqual(cell["tolerance_pct"], 10.8)
+        self.assertEqual(cell["noise_source"], "node:macmini-g2hg9f:output_tok_s")
+
+        # Skippy regression unconfirmed -> night passes; confirmed on second night -> night fails.
+        skippy_samples = [s for s in samples if s["arm"] in ("baseline", "candidate")]
+        unconf_cell, = cells({"host": {"node": "macmini-g2hg9f", "backend": "metal"}, "samples": skippy_samples},
+                             "commits", noise_config=cfg, previous_regressions=set(),
+                             lane_id="metal-mini", node="macmini-g2hg9f", backend="metal")
+        self.assertEqual((unconf_cell["state"], unconf_cell["owner"], unconf_cell["confirmed"]),
+                         ("unconfirmed", "skippy", False))
+        unconf_report = night(CANDIDATE, BASELINE, "commits", [{
+            "id": "metal-mini", "backend": "metal", "node": "macmini-g2hg9f", "model": "qwen35-9b",
+            "job": "job_1", "host": "Apple M5 Pro", "checks": [], "cells": [unconf_cell],
+        }])
+        self.assertEqual(unconf_report["totals"]["regressions"], 0)
+        self.assertIn("## Unconfirmed regressions", markdown(unconf_report))
+        self.assertIn("±10.80% (node:macmini-g2hg9f:output\\_tok\\_s)", markdown(unconf_report))
+
+        key = ("metal-mini", "qwen35-9b", "lanes4", "c4-short", "output_tok_s")
+        conf_cell, = cells({"host": {"node": "macmini-g2hg9f", "backend": "metal"}, "samples": skippy_samples},
+                           "commits", noise_config=cfg, previous_regressions={key},
+                           lane_id="metal-mini", node="macmini-g2hg9f", backend="metal")
+        self.assertEqual((conf_cell["state"], conf_cell["owner"], conf_cell["confirmed"]),
+                         ("regressed", "skippy", True))
+        with patch.object(inference_noise_band, "CONFIRM", False):
+            no_confirm, = cells({"host": {"node": "macmini-g2hg9f", "backend": "metal"}, "samples": skippy_samples},
+                                "commits", noise_config=cfg, previous_regressions=set(),
+                                lane_id="metal-mini", node="macmini-g2hg9f", backend="metal")
+            self.assertEqual((no_confirm["state"], no_confirm["confirmed"]), ("regressed", True))
+
+        # Calibrated floor absorbs smaller drops cleanly.
+        within_samples = [
+            {"model": "qwen35-9b", "server": "lanes4", "point": "c4-short", "arm": arm,
+             "metrics": {"output_tok_s": val}, "rejected": None}
+            for arm, val in (("baseline", 100.0), ("candidate", 92.0))
+        ]
+        absorbed, = cells({"host": {"node": "macmini-g2hg9f", "backend": "metal"}, "samples": within_samples},
+                          "commits", noise_config=cfg, node="macmini-g2hg9f", backend="metal")
+        self.assertEqual(absorbed["state"], "within")
+        self.assertIn("Within tolerance", absorbed["change"])
 
 
 class NightTests(unittest.TestCase):

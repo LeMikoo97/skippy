@@ -28,8 +28,8 @@ ARM_TITLES = {"baseline": "Baseline", "candidate": "Candidate", "reference": "Re
               "baseline-reference": "Baseline reference"}
 
 
-def classify(metric, measured, previous):
-    return baseline_classify(metric, measured, previous, tolerance=TOLERANCE)
+def classify(metric, measured, previous, tolerance=TOLERANCE):
+    return baseline_classify(metric, measured, previous, tolerance=tolerance)
 
 
 def summarize(samples):
@@ -98,13 +98,13 @@ def against_control(rows, shape, servers):
     return rows
 
 
-def described(metric, delta, measured, previous):
-    result = classify(metric, measured["median"], previous["median"])
+def described(metric, delta, measured, previous, tolerance=TOLERANCE):
+    result = classify(metric, measured["median"], previous["median"], tolerance=tolerance)
     overlap = "; round ranges overlap" if delta["ranges_overlap"] else "; round ranges do not overlap"
     return f'{delta["percent"]:+.2f}% · {HEALTH_LABELS[result]}{overlap}'
 
 
-def verdict(row):
+def verdict(row, tolerance=TOLERANCE):
     if not row.get("settings_match", True):
         return "Different settings — no matched-settings verdict"
     arms = row["arms"]
@@ -113,15 +113,17 @@ def verdict(row):
             return "Control"
         delta = row["candidate_vs_control"]
         return "New series" if delta is None else described(row["metric"], delta, arms["candidate"],
-                                                            row["control"]["stats"])
+                                                            row["control"]["stats"], tolerance=tolerance)
     delta = row["candidate_vs_baseline"]
-    return "New series" if delta is None else described(row["metric"], delta, arms["candidate"], arms["baseline"])
+    return "New series" if delta is None else described(row["metric"], delta, arms["candidate"], arms["baseline"],
+                                                        tolerance=tolerance)
 
 
-def llama_change(row):
+def llama_change(row, tolerance=TOLERANCE):
     """llama.cpp at the candidate's pin against the baseline's: moving with Skippy means llama.cpp moved."""
     delta, arms = row["reference_vs_baseline_reference"], row["arms"]
-    return "—" if delta is None else described(row["metric"], delta, arms["reference"], arms["baseline-reference"])
+    return "—" if delta is None else described(row["metric"], delta, arms["reference"], arms["baseline-reference"],
+                                                tolerance=tolerance)
 
 
 def report_view(host, rows, record):

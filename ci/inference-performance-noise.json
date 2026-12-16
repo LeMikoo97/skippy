@@ -1,0 +1,104 @@
+{
+  "schema_version": 1,
+  "unit": "percent",
+  "source": "variance-report.md (90th-percentile 2-sigma across points of max(same-SHA cross-run CV, A/A noise sigma, round CV))",
+  "notes": "Empirical per-node and per-backend 2-sigma noise floors. c1-agentx awaits fresh A/A calibration after run 49449846625 timed out.",
+  "exact": [],
+  "nodes": {
+    "macstudio-2l0352": {
+      "backend": "metal",
+      "hardware": "Apple M1 Ultra",
+      "source": "variance-report.md#by_machine_metric_2s_pct",
+      "notes": "Apple M1 Ultra 128 GB; 14 observed cells across points (p90 2-sigma).",
+      "metrics": {
+        "itl_ms_p50": 47.34,
+        "output_tok_s": 41.24,
+        "ttft_ms_p50": 39.29
+      }
+    },
+    "macstudio-4f19n3": {
+      "backend": "metal",
+      "hardware": "Apple M3 Ultra",
+      "source": "variance-report.md#by_machine_metric_2s_pct",
+      "notes": "Apple M3 Ultra 256 GB; 70 observed cells across points (p90 2-sigma).",
+      "metrics": {
+        "itl_ms_p50": 29.44,
+        "output_tok_s": 21.09,
+        "ttft_ms_p50": 23.32
+      }
+    },
+    "macmini-g2hg9f": {
+      "backend": "metal",
+      "hardware": "Apple M5 Pro",
+      "source": "variance-report.md#by_machine_metric_2s_pct",
+      "notes": "Apple M5 Pro 48 GB; 21 observed cells across points (p90 2-sigma).",
+      "metrics": {
+        "itl_ms_p50": 28.38,
+        "output_tok_s": 10.8,
+        "ttft_ms_p50": 31.26
+      }
+    },
+    "macmini-hk732f": {
+      "backend": "metal",
+      "hardware": "Apple M5 Pro",
+      "source": "variance-report.md#by_machine_metric_2s_pct",
+      "notes": "Spare Apple M5 Pro 48 GB matching macmini-g2hg9f; c1-agentx awaits fresh A/A calibration after run 49449846625 timed out.",
+      "metrics": {
+        "itl_ms_p50": 28.38,
+        "output_tok_s": 10.8,
+        "ttft_ms_p50": 31.26
+      }
+    },
+    "spark-001272": {
+      "backend": "cuda",
+      "hardware": "NVIDIA GB10",
+      "source": "variance-report.md#by_machine_metric_2s_pct",
+      "notes": "NVIDIA GB10; 118 observed cells across points (p90 2-sigma).",
+      "metrics": {
+        "itl_ms_p50": 9.04,
+        "output_tok_s": 5.59,
+        "ttft_ms_p50": 15.46
+      }
+    },
+    "lab-a33338": {
+      "backend": "cuda-x86",
+      "hardware": "NVIDIA GeForce RTX 5080",
+      "source": "variance-report.md#by_machine_metric_2s_pct",
+      "notes": "NVIDIA GeForce RTX 5080; 19 observed cells across points (p90 2-sigma).",
+      "metrics": {
+        "itl_ms_p50": 4.68,
+        "output_tok_s": 1.41,
+        "ttft_ms_p50": 8.5
+      }
+    }
+  },
+  "backends": {
+    "metal": {
+      "source": "variance-report.md#by_machine_metric_2s_pct",
+      "notes": "Minimum empirical 2-sigma floor across Apple Silicon hosts (M1 Ultra, M3 Ultra, M5 Pro).",
+      "metrics": {
+        "itl_ms_p50": 28.38,
+        "output_tok_s": 10.8,
+        "ttft_ms_p50": 23.32
+      }
+    },
+    "cuda": {
+      "source": "variance-report.md#by_machine_metric_2s_pct",
+      "notes": "NVIDIA GB10 empirical 2-sigma floor.",
+      "metrics": {
+        "itl_ms_p50": 9.04,
+        "output_tok_s": 5.59,
+        "ttft_ms_p50": 15.46
+      }
+    },
+    "cuda-x86": {
+      "source": "variance-report.md#by_machine_metric_2s_pct",
+      "notes": "NVIDIA GeForce RTX 5080 empirical 2-sigma floor.",
+      "metrics": {
+        "itl_ms_p50": 4.68,
+        "output_tok_s": 1.41,
+        "ttft_ms_p50": 8.5
+      }
+    }
+  }
+}
