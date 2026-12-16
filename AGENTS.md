@@ -86,7 +86,9 @@ Use `.github/PULL_REQUEST_TEMPLATE.md` for PR descriptions, including when
 creating a PR through an agent or CLI. Replace prompts with evidence from the
 final diff; do not submit an empty template or only a list of changed files.
 Keep descriptions current when the scope changes.
-The required `PR checks` gate rejects missing or incomplete acceptance criteria.
+The required `PR checks` gate rejects missing or incomplete acceptance criteria;
+verified Dependabot dependency-update PRs are exempt because the bot cannot
+complete human contributor declarations.
 Retain the template's standard criteria and check them only when satisfied;
 additional criteria in that section must also be complete. Editing the PR
 description re-evaluates the gate. Checkboxes do not replace CI or review.

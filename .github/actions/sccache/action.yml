@@ -92,7 +92,7 @@ runs:
           namespace="$NATIVE_WINDOWS_CUDA_NAMESPACE"
         else
           recipe_digest="$({
-            git ls-files -z Cargo.lock skippy-api-rs/Cargo.lock rust-toolchain.toml \
+            git ls-files -z Cargo.lock rust-toolchain.toml \
               .cargo/config.toml Justfile scripts/build-llama.sh scripts/cargo-linker\* \
               llama_cpp/upstream.txt llama_cpp/whisper-upstream.txt llama_cpp/patches
           } | xargs -0 git hash-object | bash scripts/artifact-file.sh sha256 -)"

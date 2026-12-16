@@ -22,17 +22,34 @@ def github(path):
                               capture_stdout=True))
 
 
+DEPENDABOT_BOT_ID = "49699333"
+DEPENDABOT_REF = re.compile(r"dependabot/(?:[A-Za-z0-9][A-Za-z0-9._-]*/)*[A-Za-z0-9][A-Za-z0-9._-]*")
+
+
+def is_dependabot(pr):
+    user = pr.get("user") or {}
+    head = pr.get("head") or {}
+    base = pr.get("base") or {}
+    ref = head.get("ref")
+    return (user.get("type") == "Bot" and user.get("login") == "dependabot[bot]"
+            and str(user.get("id")) == DEPENDABOT_BOT_ID
+            and base.get("ref") == "main"
+            and isinstance(ref, str) and DEPENDABOT_REF.fullmatch(ref) is not None)
+
+
 def admit_pr_author(pr):
     author = pr["user"]["login"]
     if pr["user"].get("type") == "Bot":
         match = re.fullmatch(r"([A-Za-z0-9-]+)\[bot\]", author)
         expected = os.environ.get("SKIPPY_UPGRADE_APP_BOT_ID", "")
-        if (not match or not re.fullmatch(r"[1-9][0-9]*", expected)
-                or str(pr["user"].get("id")) != expected
-                or pr["base"]["ref"] != "main"
-                or not re.fullmatch(r"automation/llama-[a-f0-9]{12}", pr["head"]["ref"])):
-            raise ValueError("PR bot is not the configured upgrade publisher App")
-        return
+        if (match and re.fullmatch(r"[1-9][0-9]*", expected)
+                and str(pr["user"].get("id")) == expected
+                and pr["base"]["ref"] == "main"
+                and re.fullmatch(r"automation/llama-[a-f0-9]{12}", pr["head"]["ref"])):
+            return
+        if is_dependabot(pr):
+            return
+        raise ValueError("PR bot is not the configured upgrade publisher App or Dependabot")
     if not re.fullmatch(r"[A-Za-z0-9-]+", author):
         raise ValueError("invalid PR identity")
     permission = github(f"repos/{REPO}/collaborators/{author}/permission")["permission"]

@@ -40,6 +40,10 @@ Failures identify the missing or incomplete criterion in the status and log.
 PR description edits trigger a new evaluation, and the controller re-reads the
 live description before publishing success. These are contributor declarations;
 passing checkboxes do not establish test results or replace CI and review.
+Verified Dependabot dependency-update PRs (same-repository `dependabot/*` branch
+targeting `main`, authored by Dependabot's bot account ID `49699333`) are exempt
+from this checklist because the bot cannot complete human contributor
+declarations; the review and CI requirements still apply.
 This gate takes effect once the controller reaches `main`, and then applies
 to existing open PRs at their next evaluation as well as new PRs.
 
@@ -56,7 +60,10 @@ the protected `fork-native.yml` controller described below. A pinned
 commit using `some-with-excludes`: each changed file must match an inclusion
 and no exclusion. The routes are independent; mixed PRs run all applicable work.
 The protected path loads its author admission helper from `main` so stacked
-PRs can qualify against base commits that predate the helper.
+PRs can qualify against base commits that predate the helper. Author admission
+accepts repository collaborators with write access, the configured upgrade
+publisher App on `automation/llama-*` branches, and Dependabot's bot account
+(ID `49699333`) on same-repository `dependabot/*` branches targeting `main`.
 
 | Route | Selected work |
 | --- | --- |
@@ -734,9 +741,10 @@ machines are insufficient. The large family battery additionally requests
 model and concurrent baseline contexts, not merely the GGUF file size.
 
 The JY inference ladder additionally permits trusted same-repository PRs from
-verified repository collaborators to use native jobs on persistent dedicated
-Sparks. Protected dispatch code verifies trust before sending a pinned source
-SHA. Jobs use the standard JY account and its existing host permissions without publisher credentials,
+verified repository collaborators, the configured upgrade publisher App, and
+Dependabot's dependency-update branches to use native jobs on persistent
+dedicated Sparks. Protected dispatch code verifies trust by collaborator
+permission or immutable bot account ID before sending a pinned source SHA. Jobs use the standard JY account and its existing host permissions without publisher credentials,
 fresh workspaces, read-only admitted models, exclusive machine reservations and
 bounded leases. Clean up job processes and workspaces after every outcome;
 quarantine an allocation whose cleanup fails. Fork and other untrusted PRs still
