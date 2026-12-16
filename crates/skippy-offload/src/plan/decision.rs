@@ -30,6 +30,7 @@ pub enum OffloadHoldReason {
     ModelBusy,
     LatencyCap,
     HigherPriority,
+    ReservedForHigherPriority,
     BatchFull,
     NotChosen,
 }
@@ -41,6 +42,7 @@ impl OffloadHoldReason {
             Self::ModelBusy => "model_busy",
             Self::LatencyCap => "latency_cap",
             Self::HigherPriority => "higher_priority",
+            Self::ReservedForHigherPriority => "reserved_for_higher_priority",
             Self::BatchFull => "batch_full",
             Self::NotChosen => "not_chosen",
         }

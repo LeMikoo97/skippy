@@ -41,11 +41,47 @@
 //! let wrong_req = OffloadRequest::<DeviceB>::new(OffloadModelKey::from_name("m"), WorkloadB::Op);
 //! let _ = scheduler.try_schedule_sync(wrong_req);
 //! ```
+//!
+//! Anticipation hints are also bound to their device type:
+//!
+//! ```compile_fail,E0308
+//! # use skippy_offload::{
+//! #     HintEta, OffloadCostTerms, OffloadDevice, OffloadHint, OffloadModelKey, OffloadScheduler,
+//! #     OffloadSchedulerConfig, OffloadSlots, OffloadWorkload,
+//! # };
+//! # #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+//! # enum WorkloadA { Op }
+//! # impl OffloadWorkload for WorkloadA { fn as_str(self) -> &'static str { "op" } }
+//! # struct DeviceA;
+//! # impl OffloadDevice for DeviceA {
+//! #     type Workload = WorkloadA;
+//! #     const NAME: &'static str = "a";
+//! #     const DEFAULT_COST_TERMS: OffloadCostTerms = OffloadCostTerms::GENERIC_DEFAULT;
+//! #     const DEFAULT_SLOTS: OffloadSlots = OffloadSlots::DEFAULT;
+//! # }
+//! # #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+//! # enum WorkloadB { Op }
+//! # impl OffloadWorkload for WorkloadB { fn as_str(self) -> &'static str { "op" } }
+//! # struct DeviceB;
+//! # impl OffloadDevice for DeviceB {
+//! #     type Workload = WorkloadB;
+//! #     const NAME: &'static str = "b";
+//! #     const DEFAULT_COST_TERMS: OffloadCostTerms = OffloadCostTerms::GENERIC_DEFAULT;
+//! #     const DEFAULT_SLOTS: OffloadSlots = OffloadSlots::DEFAULT;
+//! # }
+//! let scheduler = OffloadScheduler::<DeviceA>::new(OffloadSchedulerConfig::default());
+//! let wrong_hint = OffloadHint::<DeviceB>::new(
+//!     OffloadModelKey::from_name("m"),
+//!     WorkloadB::Op,
+//!     HintEta::from_millis(5),
+//! );
+//! let _ = scheduler.post_hint(wrong_hint);
+//! ```
 
 use std::{
     collections::{BTreeMap, HashMap},
     fmt,
-    num::NonZeroUsize,
+    num::{NonZeroU64, NonZeroUsize},
     sync::{
         Arc, Condvar, Mutex, MutexGuard,
         atomic::{AtomicBool, Ordering},
@@ -54,13 +90,16 @@ use std::{
 };
 
 use crate::device::OffloadDevice;
-use crate::plan::{ActiveDispatch, OffloadDecision, OffloadView, WaitingDispatch, assign_workers};
+use crate::plan::{
+    ActiveDispatch, OffloadDecision, OffloadView, UpcomingDispatch, WaitingDispatch, assign_workers,
+};
 pub use crate::plan::{
-    ContentionCap, FallbackWait, FixedOffloadCost, HostMetrics, HostSample, LatencyBoundedParams,
-    LatencyBoundedPolicy, MaxWait, NoHostMetrics, OffloadCostModel, OffloadCostSource,
-    OffloadCostTerms, OffloadCostUnits, OffloadLimits, OffloadModelKey, OffloadPlanError,
-    OffloadPolicy, OffloadPriority, OffloadShape, OffloadShare, OffloadSlots, OffloadTarget,
-    OffloadViewError, OnlineOffloadCost, SharedCostTerms, WorkBalancedPolicy,
+    ContentionCap, FallbackWait, FixedOffloadCost, HintEta, HintId, HintTtl, HostMetrics,
+    HostSample, LatencyBoundedParams, LatencyBoundedPolicy, MaxWait, NoHostMetrics,
+    OffloadCostModel, OffloadCostSource, OffloadCostTerms, OffloadCostUnits, OffloadHint,
+    OffloadLimits, OffloadModelKey, OffloadPlanError, OffloadPolicy, OffloadPriority, OffloadShape,
+    OffloadShare, OffloadSlots, OffloadTarget, OffloadViewError, OnlineOffloadCost,
+    ReservationSlack, SharedCostTerms, WorkBalancedPolicy,
 };
 
 const WAIT_POLL_INTERVAL: Duration = Duration::from_millis(50);
@@ -206,6 +245,36 @@ impl<D: OffloadDevice> Drop for OffloadGrant<D> {
     }
 }
 
+/// RAII lease for one anticipatory dispatch hint. Dropping or calling
+/// [`Self::consume`] removes the hint and immediately wakes waiting callers.
+pub struct OffloadHintGuard<D: OffloadDevice> {
+    inner: Arc<SchedulerInner<D>>,
+    id: HintId,
+    active: bool,
+}
+
+impl<D: OffloadDevice> OffloadHintGuard<D> {
+    pub const fn id(&self) -> HintId {
+        self.id
+    }
+
+    pub fn consume(mut self) {
+        if self.active {
+            self.active = false;
+            self.inner.cancel_hint(self.id);
+        }
+    }
+}
+
+impl<D: OffloadDevice> Drop for OffloadHintGuard<D> {
+    fn drop(&mut self) {
+        if self.active {
+            self.active = false;
+            self.inner.cancel_hint(self.id);
+        }
+    }
+}
+
 /// Point-in-time diagnostic view of an [`OffloadScheduler`].
 #[derive(Clone, Debug)]
 pub struct OffloadSchedulerSnapshot {
@@ -213,6 +282,7 @@ pub struct OffloadSchedulerSnapshot {
     pub policy: &'static str,
     pub active: usize,
     pub waiting: usize,
+    pub active_hints: usize,
     pub max_in_flight: usize,
     pub terms: Option<OffloadCostTerms>,
     pub telemetry: Vec<(&'static str, f64)>,
@@ -224,6 +294,13 @@ struct ActiveEntry<D: OffloadDevice> {
     units: OffloadCostUnits,
     started: Instant,
     exclusive_model: bool,
+    resident_warm: bool,
+}
+
+struct HintEntry<D: OffloadDevice> {
+    hint: OffloadHint<D>,
+    posted: Instant,
+    expires_at: Instant,
 }
 
 struct WaitingEntry<D: OffloadDevice> {
@@ -265,9 +342,11 @@ struct SchedulerState<D: OffloadDevice> {
     shared_terms: Option<SharedCostTerms>,
     terms_version: u64,
     host_metrics: Box<dyn HostMetrics>,
+    last_host_sample: HostSample,
     next_id: u64,
     active: BTreeMap<u64, ActiveEntry<D>>,
     waiting: BTreeMap<u64, WaitingEntry<D>>,
+    hints: BTreeMap<HintId, HintEntry<D>>,
     resolved: HashMap<u64, ResolvedGrant<D>>,
 }
 
@@ -306,6 +385,22 @@ impl<D: OffloadDevice> SchedulerInner<D> {
             self.notify_waiters();
         }
     }
+
+    fn cancel_hint(&self, id: HintId) {
+        let woke = {
+            let Ok(mut state) = self.state.lock() else {
+                return;
+            };
+            if state.hints.remove(&id).is_some() {
+                state.plan_tick()
+            } else {
+                false
+            }
+        };
+        if woke {
+            self.notify_waiters();
+        }
+    }
 }
 
 /// Shared device work-unit scheduler coordinating independent models and worker pools.
@@ -324,9 +419,11 @@ impl<D: OffloadDevice> OffloadScheduler<D> {
                     shared_terms: config.shared_terms,
                     terms_version: 0,
                     host_metrics: config.host_metrics,
+                    last_host_sample: HostSample::default(),
                     next_id: 1,
                     active: BTreeMap::new(),
                     waiting: BTreeMap::new(),
+                    hints: BTreeMap::new(),
                     resolved: HashMap::new(),
                 }),
                 condvar: Condvar::new(),
@@ -334,6 +431,53 @@ impl<D: OffloadDevice> OffloadScheduler<D> {
                 notify: tokio::sync::Notify::new(),
             }),
         })
+    }
+
+    /// Post an anticipatory dispatch hint. Dropping the returned guard (or
+    /// letting its [`HintTtl`] elapse) removes the reservation automatically.
+    pub fn post_hint(
+        &self,
+        hint: OffloadHint<D>,
+    ) -> Result<OffloadHintGuard<D>, OffloadScheduleError> {
+        let id = {
+            let mut state = self.inner.lock_state()?;
+            let now = Instant::now();
+            state.prune_expired_hints(now);
+            let id = HintId::new(
+                NonZeroU64::new(state.allocate_id()).expect("allocate_id yields non-zero"),
+            );
+            let expires_at = now
+                .checked_add(hint.ttl.get())
+                .unwrap_or_else(|| now + Duration::from_secs(86_400));
+            state.hints.insert(
+                id,
+                HintEntry {
+                    hint,
+                    posted: now,
+                    expires_at,
+                },
+            );
+            id
+        };
+        Ok(OffloadHintGuard {
+            inner: Arc::clone(&self.inner),
+            id,
+            active: true,
+        })
+    }
+
+    /// Predicted remaining duration for an active dispatch of `model`, or
+    /// `None` if `model` has no active dispatches.
+    pub fn predicted_completion_eta(&self, model: OffloadModelKey) -> Option<Duration> {
+        let state = self.inner.state.lock().ok()?;
+        state.predicted_eta_for(Some(model), Instant::now())
+    }
+
+    /// Predicted remaining duration until all currently active dispatches
+    /// finish, or `None` if the device is idle.
+    pub fn predicted_device_drain_eta(&self) -> Option<Duration> {
+        let state = self.inner.state.lock().ok()?;
+        state.predicted_eta_for(None, Instant::now())
     }
 
     /// Run a single non-blocking scheduling tick for `request`.
@@ -395,12 +539,13 @@ impl<D: OffloadDevice> OffloadScheduler<D> {
             if woke && !state.resolved.is_empty() {
                 self.inner.notify_waiters();
             }
+            let wait_timeout = state.next_wake_timeout(Instant::now());
             // Hold the mutex directly into wait_timeout so no wakeup from complete()
             // or a dropping sibling WaiterGuard can land between check and sleep.
             let (next_state, _) = self
                 .inner
                 .condvar
-                .wait_timeout(state, WAIT_POLL_INTERVAL)
+                .wait_timeout(state, wait_timeout)
                 .map_err(|_| OffloadScheduleError::LockPoisoned)?;
             state = next_state;
         }
@@ -424,11 +569,12 @@ impl<D: OffloadDevice> OffloadScheduler<D> {
             tokio::pin!(notified);
             notified.as_mut().enable();
 
-            if let Some(assignment) = guard.try_take_or_tick()? {
+            let (maybe_assignment, wait_timeout) = guard.try_take_or_tick()?;
+            if let Some(assignment) = maybe_assignment {
                 return Ok(assignment);
             }
 
-            let _ = tokio::time::timeout(WAIT_POLL_INTERVAL, notified).await;
+            let _ = tokio::time::timeout(wait_timeout, notified).await;
         }
     }
 
@@ -452,7 +598,7 @@ impl<D: OffloadDevice> OffloadScheduler<D> {
             return (Vec::new(), vec![(0..costs.len()).collect()]);
         };
         state.refresh_external_sources();
-        let predicted = state.predict_batch_costs(workload, costs, resident_warm);
+        let predicted = state.predict_batch_costs(model, workload, costs, resident_warm);
         let (extra_grants, wake_others) = state.reserve_extra_workers(
             &self.inner,
             model,
@@ -478,16 +624,24 @@ impl<D: OffloadDevice> OffloadScheduler<D> {
                 policy: "unavailable",
                 active: 0,
                 waiting: 0,
+                active_hints: 0,
                 max_in_flight: 0,
                 terms: None,
                 telemetry: Vec::new(),
             };
         };
+        let now = Instant::now();
+        let active_hints = state
+            .hints
+            .values()
+            .filter(|entry| entry.expires_at > now)
+            .count();
         OffloadSchedulerSnapshot {
             device: D::NAME,
             policy: state.policy.name(),
             active: state.active.len(),
             waiting: state.waiting.len(),
+            active_hints,
             max_in_flight: state.limits.max_in_flight.get(),
             terms: state.cost.terms(),
             telemetry: state.policy.telemetry(),
@@ -522,26 +676,31 @@ impl<D: OffloadDevice> WaiterGuard<D> {
     }
 
     #[cfg(feature = "async")]
-    fn try_take_or_tick(&mut self) -> Result<Option<OffloadAssignment<D>>, OffloadScheduleError> {
-        let (outcome, wake_others) = {
+    fn try_take_or_tick(
+        &mut self,
+    ) -> Result<(Option<OffloadAssignment<D>>, Duration), OffloadScheduleError> {
+        let (outcome, wake_others, wait_timeout) = {
             let mut state = self.inner.lock_state()?;
             if let Some(grant) = state.resolved.remove(&self.order) {
-                (Some(grant), false)
+                (Some(grant), false, WAIT_POLL_INTERVAL)
             } else {
                 let woke = state.plan_tick();
                 let resolved = state.resolved.remove(&self.order);
                 let wake_others = woke && !state.resolved.is_empty();
-                (resolved, wake_others)
+                let wait_timeout = state.next_wake_timeout(Instant::now());
+                (resolved, wake_others, wait_timeout)
             }
         };
         if wake_others {
             self.inner.notify_waiters();
         }
         let Some(grant) = outcome else {
-            return Ok(None);
+            return Ok((None, wait_timeout));
         };
         self.completed = true;
-        grant.into_assignment(&self.inner).map(Some)
+        grant
+            .into_assignment(&self.inner)
+            .map(|assignment| (Some(assignment), wait_timeout))
     }
 }
 
@@ -600,11 +759,57 @@ impl<D: OffloadDevice> SchedulerState<D> {
             self.terms_version = published.version;
         }
         let sample = self.host_metrics.sample();
+        self.last_host_sample = sample;
         self.cost.note_host(&sample);
+    }
+
+    fn prune_expired_hints(&mut self, now: Instant) -> bool {
+        let before = self.hints.len();
+        self.hints.retain(|_, entry| entry.expires_at > now);
+        self.hints.len() != before
+    }
+
+    fn next_wake_timeout(&self, now: Instant) -> Duration {
+        if self.waiting.is_empty() || self.hints.is_empty() {
+            return WAIT_POLL_INTERVAL;
+        }
+        self.hints
+            .values()
+            .filter(|entry| entry.expires_at > now)
+            .map(|entry| {
+                entry
+                    .expires_at
+                    .saturating_duration_since(now)
+                    .max(Duration::from_millis(1))
+            })
+            .min()
+            .map_or(WAIT_POLL_INTERVAL, |soonest| {
+                soonest.min(WAIT_POLL_INTERVAL)
+            })
+    }
+
+    fn predicted_eta_for(&self, model: Option<OffloadModelKey>, now: Instant) -> Option<Duration> {
+        let total_conc = NonZeroUsize::new(self.active.len().max(1)).unwrap();
+        self.active
+            .values()
+            .filter(|entry| model.is_none_or(|target| entry.model == target))
+            .map(|entry| {
+                let shape = OffloadShape::at_concurrency(
+                    entry.workload,
+                    entry.units,
+                    total_conc,
+                    !entry.resident_warm,
+                )
+                .with_model(entry.model);
+                let predicted = self.cost.predict(&shape);
+                predicted.saturating_sub(now.saturating_duration_since(entry.started))
+            })
+            .max()
     }
 
     fn predict_batch_costs(
         &self,
+        model: OffloadModelKey,
         workload: D::Workload,
         costs: &[f32],
         resident_warm: bool,
@@ -612,11 +817,10 @@ impl<D: OffloadDevice> SchedulerState<D> {
         costs
             .iter()
             .map(|&raw| {
-                self.cost.predict(&OffloadShape::solo(
-                    workload,
-                    batch_cost_units(raw),
-                    !resident_warm,
-                ))
+                self.cost.predict(
+                    &OffloadShape::solo(workload, batch_cost_units(raw), !resident_warm)
+                        .with_model(model),
+                )
             })
             .collect()
     }
@@ -677,14 +881,18 @@ impl<D: OffloadDevice> SchedulerState<D> {
     }
 
     fn plan_tick(&mut self) -> bool {
+        let now = Instant::now();
+        self.prune_expired_hints(now);
         if self.waiting.is_empty() {
             return false;
         }
         self.refresh_external_sources();
-        let now = Instant::now();
-        let (active_view, waiting_orders, waiting_view) = self.build_view_inputs(now);
+        let (active_view, waiting_orders, waiting_view, upcoming_view) =
+            self.build_view_inputs(now);
         let view = match OffloadView::new(&active_view, &waiting_view, self.limits) {
-            Ok(view) => view,
+            Ok(view) => view
+                .with_upcoming(&upcoming_view)
+                .with_host(self.last_host_sample),
             Err(error) => return self.fail_waiting(OffloadScheduleError::InvalidView(error)),
         };
         let decision = match self.policy.plan(&view, self.cost.as_ref()) {
@@ -704,10 +912,16 @@ impl<D: OffloadDevice> SchedulerState<D> {
         true
     }
 
+    #[allow(clippy::type_complexity)]
     fn build_view_inputs(
         &self,
         now: Instant,
-    ) -> (Vec<ActiveDispatch<D>>, Vec<u64>, Vec<WaitingDispatch<D>>) {
+    ) -> (
+        Vec<ActiveDispatch<D>>,
+        Vec<u64>,
+        Vec<WaitingDispatch<D>>,
+        Vec<UpcomingDispatch<D>>,
+    ) {
         let active_view = self
             .active
             .values()
@@ -735,7 +949,28 @@ impl<D: OffloadDevice> SchedulerState<D> {
                 resident_warm: entry.request.resident_warm,
             });
         }
-        (active_view, waiting_orders, waiting_view)
+        let upcoming_view = self
+            .hints
+            .iter()
+            .filter(|(_, entry)| entry.expires_at > now)
+            .map(|(&id, entry)| {
+                let target_arrival = entry
+                    .posted
+                    .checked_add(entry.hint.eta.get())
+                    .unwrap_or(entry.expires_at);
+                UpcomingDispatch {
+                    id,
+                    model: entry.hint.model,
+                    workload: entry.hint.workload,
+                    priority: entry.hint.priority,
+                    units: entry.hint.units,
+                    remaining_eta: target_arrival.saturating_duration_since(now),
+                    exclusive_model: entry.hint.exclusive_model,
+                    resident_warm: entry.hint.resident_warm,
+                }
+            })
+            .collect();
+        (active_view, waiting_orders, waiting_view, upcoming_view)
     }
 
     fn apply_decision(
@@ -765,7 +1000,8 @@ impl<D: OffloadDevice> SchedulerState<D> {
                         entry.request.units,
                         total_conc,
                         !entry.request.resident_warm,
-                    );
+                    )
+                    .with_model(entry.request.model);
                     self.active.insert(
                         active_id,
                         ActiveEntry {
@@ -774,6 +1010,7 @@ impl<D: OffloadDevice> SchedulerState<D> {
                             units: entry.request.units,
                             started: now,
                             exclusive_model: entry.request.exclusive_model,
+                            resident_warm: entry.request.resident_warm,
                         },
                     );
                     self.resolved
@@ -834,6 +1071,7 @@ mod tests {
                 contention_cap: ContentionCap::from_millis(NonZeroU32::new(50).unwrap()),
                 max_wait: MaxWait::DEFAULT,
                 fallback_wait: FallbackWait::IMMEDIATE,
+                ..LatencyBoundedParams::default()
             })),
             ..OffloadSchedulerConfig::default()
         })
@@ -1346,5 +1584,117 @@ mod tests {
         drop(blocking_grant);
         assert_eq!(scheduler.snapshot().active, 0);
         assert_eq!(scheduler.snapshot().waiting, 0);
+    }
+
+    #[test]
+    fn hint_guard_holds_low_priority_waiter_and_drop_wakes_immediately() {
+        let scheduler = test_scheduler(1);
+        let dflash = OffloadModelKey::from_name("dflash");
+        let depth = OffloadModelKey::from_name("depth");
+        let guard = scheduler
+            .post_hint(
+                OffloadHint::new(dflash, MockWorkload::Graph, HintEta::from_millis(5))
+                    .with_ttl(HintTtl::from_millis(NonZeroU32::new(500).unwrap())),
+            )
+            .unwrap();
+        assert_eq!(scheduler.snapshot().active_hints, 1);
+
+        let bg_req = OffloadRequest::new(depth, MockWorkload::Graph)
+            .with_priority(OffloadPriority::Background)
+            .with_units(OffloadCostUnits::new(20.0).unwrap());
+        assert!(scheduler.try_schedule_sync(bg_req).unwrap().is_none());
+
+        let scheduler_wait = Arc::clone(&scheduler);
+        let waiter = thread::spawn(move || scheduler_wait.schedule_blocking(bg_req, None));
+        while scheduler.snapshot().waiting == 0 {
+            thread::sleep(Duration::from_millis(2));
+        }
+
+        let wake_start = Instant::now();
+        drop(guard);
+        let assigned = waiter.join().unwrap().unwrap();
+        assert!(matches!(assigned, OffloadAssignment::Device(_)));
+        assert!(
+            wake_start.elapsed() < Duration::from_millis(40),
+            "expected prompt wake on hint drop, took {:?}",
+            wake_start.elapsed()
+        );
+        assert_eq!(scheduler.snapshot().active_hints, 0);
+    }
+
+    #[test]
+    fn hint_ttl_expiry_wakes_held_waiter_without_waiting_full_poll_interval() {
+        let scheduler = test_scheduler(1);
+        let dflash = OffloadModelKey::from_name("dflash");
+        let depth = OffloadModelKey::from_name("depth");
+        let _guard = scheduler
+            .post_hint(
+                OffloadHint::new(dflash, MockWorkload::Graph, HintEta::from_millis(2))
+                    .with_ttl(HintTtl::from_millis(NonZeroU32::new(15).unwrap())),
+            )
+            .unwrap();
+
+        let bg_req = OffloadRequest::new(depth, MockWorkload::Graph)
+            .with_priority(OffloadPriority::Background)
+            .with_units(OffloadCostUnits::new(20.0).unwrap());
+        let start = Instant::now();
+        let assigned = scheduler.schedule_blocking(bg_req, None).unwrap();
+        let elapsed = start.elapsed();
+        assert!(matches!(assigned, OffloadAssignment::Device(_)));
+        assert!(
+            elapsed < Duration::from_millis(45),
+            "expected wake near 15ms TTL expiry instead of 50ms poll, took {elapsed:?}"
+        );
+        assert_eq!(scheduler.snapshot().active_hints, 0);
+    }
+
+    #[test]
+    fn predicted_completion_eta_tracks_active_model_and_device_drain() {
+        let scheduler = test_scheduler(2);
+        let m1 = OffloadModelKey::from_name("m1");
+        let m2 = OffloadModelKey::from_name("m2");
+        assert!(scheduler.predicted_device_drain_eta().is_none());
+
+        let g1 = match scheduler
+            .try_schedule_sync(
+                OffloadRequest::new(m1, MockWorkload::Graph)
+                    .with_units(OffloadCostUnits::new(20.0).unwrap()),
+            )
+            .unwrap()
+        {
+            Some(OffloadAssignment::Device(grant)) => grant,
+            _ => panic!("expected device grant"),
+        };
+        let g2 = match scheduler
+            .try_schedule_sync(
+                OffloadRequest::new(m2, MockWorkload::Graph)
+                    .with_units(OffloadCostUnits::new(4.0).unwrap()),
+            )
+            .unwrap()
+        {
+            Some(OffloadAssignment::Device(grant)) => grant,
+            _ => panic!("expected device grant"),
+        };
+
+        let eta1 = scheduler.predicted_completion_eta(m1).unwrap();
+        let eta2 = scheduler.predicted_completion_eta(m2).unwrap();
+        let drain = scheduler.predicted_device_drain_eta().unwrap();
+        assert!(
+            eta1 > eta2,
+            "expected larger work unit ETA {eta1:?} > {eta2:?}"
+        );
+        assert!(
+            drain >= eta2 && drain <= eta1 && eta1.saturating_sub(drain) < Duration::from_millis(2),
+            "expected device drain {drain:?} to track max model ETA ({eta1:?}, {eta2:?})"
+        );
+        assert!(
+            scheduler
+                .predicted_completion_eta(OffloadModelKey::from_name("missing"))
+                .is_none()
+        );
+
+        drop(g2);
+        drop(g1);
+        assert!(scheduler.predicted_device_drain_eta().is_none());
     }
 }

@@ -10,16 +10,18 @@ use std::{
 };
 
 use skippy_offload::{
-    OffloadAssignment, OffloadCostModel, OffloadDecision, OffloadGrant, OffloadPolicy,
-    OffloadRequest, OffloadScheduleError, OffloadScheduler, OffloadSchedulerConfig, OffloadView,
+    OffloadAssignment, OffloadCostModel, OffloadDecision, OffloadGrant, OffloadHintGuard,
+    OffloadPolicy, OffloadRequest, OffloadScheduleError, OffloadScheduler, OffloadSchedulerConfig,
+    OffloadView,
 };
 
 pub use crate::ane_plan::{
-    ActiveDispatch, AneCostModel, AneCostSource, AneCostTerms, AneCostUnits, AneHostMetrics,
-    AneHostSample, AneLimits, AneModelKey, AnePlanError, AnePolicy, AnePriority, AneShape,
-    AneShare, AneSlots, AneTarget, AneViewError, AneWorkload, AppleNeuralEngine, ContentionCap,
-    FallbackWait, FixedAneCost, LatencyBoundedAnePolicy, LatencyBoundedParams, MaxWait,
-    NoAneHostMetrics, OnlineAneCost, SharedAneCostTerms, WorkBalancedAnePolicy, assign_workers,
+    ActiveDispatch, AneCostModel, AneCostSource, AneCostTerms, AneCostUnits, AneHint, AneHintEta,
+    AneHintId, AneHintTtl, AneHostMetrics, AneHostSample, AneLimits, AneModelKey, AnePlanError,
+    AnePolicy, AnePriority, AneShape, AneShare, AneSlots, AneTarget, AneUpcomingDispatch,
+    AneViewError, AneWorkload, AppleNeuralEngine, ContentionCap, FallbackWait, FixedAneCost,
+    LatencyBoundedAnePolicy, LatencyBoundedParams, MaxWait, NoAneHostMetrics, OnlineAneCost,
+    ReservationSlack, SharedAneCostTerms, WorkBalancedAnePolicy, assign_workers,
 };
 use crate::ane_plan::{AneView, OffloadSharedCost, WaitingDispatch};
 
@@ -138,12 +140,27 @@ impl AneGrant {
     }
 }
 
+/// RAII lease for one anticipatory ANE hint. Dropping or calling
+/// [`Self::consume`] removes the hint and immediately wakes waiting callers.
+pub struct AneHintGuard(OffloadHintGuard<AppleNeuralEngine>);
+
+impl AneHintGuard {
+    pub const fn id(&self) -> AneHintId {
+        self.0.id()
+    }
+
+    pub fn consume(self) {
+        self.0.consume();
+    }
+}
+
 /// Point-in-time diagnostic view of an [`AneScheduler`].
 #[derive(Clone, Debug)]
 pub struct AneSchedulerSnapshot {
     pub policy: &'static str,
     pub active: usize,
     pub waiting: usize,
+    pub active_hints: usize,
     pub max_in_flight: usize,
     pub terms: Option<AneCostTerms>,
     pub telemetry: Vec<(&'static str, f64)>,
@@ -171,7 +188,9 @@ impl OffloadPolicy<AppleNeuralEngine> for AnePolicyBridge {
             .map(WaitingDispatch::from_offload)
             .collect();
         let ane_view = AneView::new(view.active(), &ane_waiting, view.limits())
-            .map_err(|_| AnePlanError::UnaccountedWaiting)?;
+            .map_err(|_| AnePlanError::UnaccountedWaiting)?
+            .with_upcoming(view.upcoming())
+            .with_host(view.host());
         let cost_guard = self
             .cost
             .lock()
@@ -225,6 +244,24 @@ impl AneScheduler {
 
     pub fn as_offload(&self) -> &OffloadScheduler<AppleNeuralEngine> {
         &self.inner
+    }
+
+    /// Post an anticipatory dispatch hint to reserve ANE capacity ahead of an
+    /// imminent high-priority submission.
+    pub fn post_hint(&self, hint: AneHint) -> Result<AneHintGuard, AneScheduleError> {
+        self.inner.post_hint(hint).map(AneHintGuard)
+    }
+
+    /// Predicted remaining duration for an active dispatch of `model`, or
+    /// `None` if `model` has no active dispatches.
+    pub fn predicted_completion_eta(&self, model: AneModelKey) -> Option<Duration> {
+        self.inner.predicted_completion_eta(model)
+    }
+
+    /// Predicted remaining duration until all currently active ANE dispatches
+    /// finish, or `None` if the ANE is idle.
+    pub fn predicted_device_drain_eta(&self) -> Option<Duration> {
+        self.inner.predicted_device_drain_eta()
     }
 
     /// Run a single non-blocking scheduling tick for `request`.
@@ -293,6 +330,7 @@ impl AneScheduler {
             policy: snap.policy,
             active: snap.active,
             waiting: snap.waiting,
+            active_hints: snap.active_hints,
             max_in_flight: snap.max_in_flight,
             terms: snap.terms.map(AneCostTerms::from_offload),
             telemetry: snap.telemetry,
@@ -317,6 +355,7 @@ mod tests {
                 contention_cap: ContentionCap::from_millis(NonZeroU32::new(50).unwrap()),
                 max_wait: MaxWait::DEFAULT,
                 fallback_wait: FallbackWait::IMMEDIATE,
+                ..LatencyBoundedParams::default()
             })),
             ..AneSchedulerConfig::default()
         })
@@ -832,5 +871,41 @@ mod tests {
     fn as_offload_exposes_underlying_apple_neural_engine_scheduler() {
         let scheduler = AneScheduler::shared_default();
         assert_eq!(scheduler.as_offload().snapshot().device, "ane");
+    }
+
+    #[test]
+    fn ane_bridge_forwards_hints_and_exposes_eta_and_active_hints() {
+        let scheduler = test_scheduler(1);
+        let dflash = AneModelKey::from_name("dflash");
+        let depth = AneModelKey::from_name("depth");
+
+        let guard = scheduler
+            .post_hint(
+                AneHint::new(
+                    dflash,
+                    AneWorkload::SpeculativeDraft,
+                    AneHintEta::from_millis(5),
+                )
+                .with_ttl(AneHintTtl::from_millis(NonZeroU32::new(500).unwrap())),
+            )
+            .unwrap();
+        assert_eq!(scheduler.snapshot().active_hints, 1);
+
+        let bg = AneRequest::new(depth, AneWorkload::CoreMlGraph)
+            .with_priority(AnePriority::Background)
+            .with_units(AneCostUnits::new(20.0).unwrap());
+        assert!(scheduler.try_schedule_sync(bg).unwrap().is_none());
+
+        guard.consume();
+        assert_eq!(scheduler.snapshot().active_hints, 0);
+
+        let assigned = match scheduler.try_schedule_sync(bg).unwrap() {
+            Some(AneAssignment::Ane(grant)) => grant,
+            _ => panic!("expected ANE grant after hint consume"),
+        };
+        assert!(scheduler.predicted_completion_eta(depth).is_some());
+        assert!(scheduler.predicted_device_drain_eta().is_some());
+        drop(assigned);
+        assert!(scheduler.predicted_device_drain_eta().is_none());
     }
 }

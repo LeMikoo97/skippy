@@ -1120,6 +1120,7 @@ mod tests {
                 contention_cap: ContentionCap::DEFAULT,
                 max_wait: MaxWait::DEFAULT,
                 fallback_wait: FallbackWait::IMMEDIATE,
+                ..LatencyBoundedParams::default()
             })),
             ..AneSchedulerConfig::default()
         });

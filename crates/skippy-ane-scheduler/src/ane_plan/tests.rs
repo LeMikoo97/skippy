@@ -219,6 +219,7 @@ fn latency_bounded_respects_priority_aging_contention_and_fallback() {
         contention_cap: ContentionCap::from_millis(NonZeroU32::new(10).unwrap()),
         max_wait: MaxWait::from_millis(NonZeroU32::new(500).unwrap()),
         fallback_wait: FallbackWait::IMMEDIATE,
+        ..LatencyBoundedParams::default()
     });
 
     let mut bg_aged = waiting(0, "depth", 4.0);

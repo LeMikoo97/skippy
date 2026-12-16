@@ -24,12 +24,13 @@ pub use decision::{
 };
 pub use policy::{
     ContentionCap, FallbackWait, LatencyBoundedParams, LatencyBoundedPolicy, MaxWait,
-    WorkBalancedPolicy, assign_workers,
+    ReservationSlack, WorkBalancedPolicy, assign_workers,
 };
 pub use sources::{HostMetrics, HostSample, NoHostMetrics, PublishedCostTerms, SharedCostTerms};
 pub use view::{
-    ActiveDispatch, OffloadCostUnits, OffloadLimits, OffloadModelKey, OffloadPriority,
-    OffloadShare, OffloadSlots, OffloadView, OffloadViewError, WaitingDispatch,
+    ActiveDispatch, HintEta, HintId, HintTtl, OffloadCostUnits, OffloadHint, OffloadLimits,
+    OffloadModelKey, OffloadPriority, OffloadShare, OffloadSlots, OffloadView, OffloadViewError,
+    UpcomingDispatch, WaitingDispatch,
 };
 
 /// Chooses which waiting dispatches enter the offload device or fall back on one

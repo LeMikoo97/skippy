@@ -264,6 +264,7 @@ fn latency_bounded_keeps_interactive_wait_low_under_mixed_multi_model_burst() {
         contention_cap: ContentionCap::from_millis(NonZeroU32::new(15).unwrap()),
         max_wait: MaxWait::DEFAULT,
         fallback_wait: FallbackWait::IMMEDIATE,
+        ..LatencyBoundedParams::default()
     });
     let mut cost = OnlineAneCost::default();
     let summary = simulate(&jobs, limits, &truth, &mut policy, &mut cost);

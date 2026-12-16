@@ -8,7 +8,7 @@ use skippy_offload::plan::{
 };
 
 use super::sources::AneHostSample;
-use super::view::AppleNeuralEngine;
+use super::view::{AneModelKey, AneWorkload, AppleNeuralEngine};
 
 /// Feature summary of one ANE dispatch as far as its wall time depends on it.
 pub type AneShape = OffloadShape<AppleNeuralEngine>;
@@ -138,6 +138,16 @@ impl OnlineAneCost {
 
     pub fn observed(&self) -> u64 {
         self.0.observed()
+    }
+
+    pub fn bucket_count(&self) -> usize {
+        self.0.bucket_count()
+    }
+
+    pub fn terms_for(&self, workload: AneWorkload, model: AneModelKey) -> Option<AneCostTerms> {
+        self.0
+            .terms_for(workload, model)
+            .map(AneCostTerms::from_offload)
     }
 }
 

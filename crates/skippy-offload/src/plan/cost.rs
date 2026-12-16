@@ -10,10 +10,11 @@ use std::time::Duration;
 use crate::device::{OffloadDevice, OffloadWorkload};
 
 use super::sources::HostSample;
-use super::view::OffloadCostUnits;
+use super::view::{OffloadCostUnits, OffloadModelKey};
 
 /// Feature summary of one device dispatch as far as its wall time depends on it.
 pub struct OffloadShape<D: OffloadDevice> {
+    pub model: Option<OffloadModelKey>,
     pub workload: D::Workload,
     pub units: OffloadCostUnits,
     /// Total device dispatches in flight concurrently with this one (>= 1).
@@ -31,7 +32,8 @@ impl<D: OffloadDevice> Copy for OffloadShape<D> {}
 
 impl<D: OffloadDevice> PartialEq for OffloadShape<D> {
     fn eq(&self, other: &Self) -> bool {
-        self.workload == other.workload
+        self.model == other.model
+            && self.workload == other.workload
             && self.units == other.units
             && self.concurrency == other.concurrency
             && self.cold_compile == other.cold_compile
@@ -42,6 +44,7 @@ impl<D: OffloadDevice> fmt::Debug for OffloadShape<D> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("OffloadShape")
             .field("device", &D::NAME)
+            .field("model", &self.model)
             .field("workload", &self.workload)
             .field("units", &self.units)
             .field("concurrency", &self.concurrency)
@@ -53,6 +56,7 @@ impl<D: OffloadDevice> fmt::Debug for OffloadShape<D> {
 impl<D: OffloadDevice> OffloadShape<D> {
     pub fn solo(workload: D::Workload, units: OffloadCostUnits, cold_compile: bool) -> Self {
         Self {
+            model: None,
             workload,
             units,
             concurrency: NonZeroUsize::MIN,
@@ -67,11 +71,17 @@ impl<D: OffloadDevice> OffloadShape<D> {
         cold_compile: bool,
     ) -> Self {
         Self {
+            model: None,
             workload,
             units,
             concurrency,
             cold_compile,
         }
+    }
+
+    pub const fn with_model(mut self, model: OffloadModelKey) -> Self {
+        self.model = Some(model);
+        self
     }
 }
 
@@ -251,46 +261,27 @@ impl<D: OffloadDevice> OffloadCostModel<D> for FixedOffloadCost<D> {
     fn note_host(&mut self, _host: &HostSample) {}
 }
 
-/// Online linear offload cost model updated per dispatch via recursive least
-/// squares with directional forgetting and per-direction covariance bounds.
-pub struct OnlineOffloadCost<D: OffloadDevice> {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct CostBucketKey<W: OffloadWorkload> {
+    workload: W,
+    model: Option<OffloadModelKey>,
+}
+
+#[derive(Clone, Debug)]
+struct RlsFit {
     terms: [f64; OffloadCostTerms::COUNT],
     covariance: [[f64; OffloadCostTerms::COUNT]; OffloadCostTerms::COUNT],
     forgetting: f64,
     observed: u64,
-    _device: PhantomData<fn() -> D>,
 }
 
-impl<D: OffloadDevice> Clone for OnlineOffloadCost<D> {
-    fn clone(&self) -> Self {
-        Self {
-            terms: self.terms,
-            covariance: self.covariance,
-            forgetting: self.forgetting,
-            observed: self.observed,
-            _device: PhantomData,
-        }
-    }
-}
-
-impl<D: OffloadDevice> fmt::Debug for OnlineOffloadCost<D> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("OnlineOffloadCost")
-            .field("device", &D::NAME)
-            .field("terms", &self.terms())
-            .field("forgetting", &self.forgetting)
-            .field("observed", &self.observed)
-            .finish()
-    }
-}
-
-impl<D: OffloadDevice> OnlineOffloadCost<D> {
+impl RlsFit {
     const SCALE: [f64; OffloadCostTerms::COUNT] = [1.0, 10.0, 4.0, 40.0, 1.0, 1.0];
     const SEED_VARIANCE: f64 = 100.0;
     const MAX_VARIANCE: f64 = 1.0e4;
     const FORGETTING: f64 = 0.995;
 
-    pub fn seeded(seed: OffloadCostTerms) -> Self {
+    fn seeded(seed: OffloadCostTerms) -> Self {
         let mut terms = seed.as_array();
         terms
             .iter_mut()
@@ -303,11 +294,12 @@ impl<D: OffloadDevice> OnlineOffloadCost<D> {
             covariance,
             forgetting: Self::FORGETTING,
             observed: 0,
-            _device: PhantomData,
         }
     }
 
-    fn scaled_features(shape: &OffloadShape<D>) -> [f64; OffloadCostTerms::COUNT] {
+    fn scaled_features<D: OffloadDevice>(
+        shape: &OffloadShape<D>,
+    ) -> [f64; OffloadCostTerms::COUNT] {
         let mut features = OffloadCostTerms::features(shape);
         features
             .iter_mut()
@@ -316,28 +308,7 @@ impl<D: OffloadDevice> OnlineOffloadCost<D> {
         features
     }
 
-    pub fn terms(&self) -> OffloadCostTerms {
-        let mut terms = self.terms;
-        terms
-            .iter_mut()
-            .zip(Self::SCALE)
-            .for_each(|(term, scale)| *term /= scale);
-        OffloadCostTerms::from_array(terms)
-    }
-
-    pub fn observed(&self) -> u64 {
-        self.observed
-    }
-}
-
-impl<D: OffloadDevice> Default for OnlineOffloadCost<D> {
-    fn default() -> Self {
-        Self::seeded(D::DEFAULT_COST_TERMS)
-    }
-}
-
-impl<D: OffloadDevice> OffloadCostModel<D> for OnlineOffloadCost<D> {
-    fn predict(&self, shape: &OffloadShape<D>) -> Duration {
+    fn predict<D: OffloadDevice>(&self, shape: &OffloadShape<D>) -> Duration {
         let millis: f64 = Self::scaled_features(shape)
             .iter()
             .zip(self.terms)
@@ -346,7 +317,7 @@ impl<D: OffloadDevice> OffloadCostModel<D> for OnlineOffloadCost<D> {
         duration_from_millis(millis)
     }
 
-    fn observe(&mut self, shape: &OffloadShape<D>, actual: Duration) {
+    fn observe<D: OffloadDevice>(&mut self, shape: &OffloadShape<D>, actual: Duration) {
         const N: usize = OffloadCostTerms::COUNT;
         let x = Self::scaled_features(shape);
         let px: [f64; N] =
@@ -390,8 +361,13 @@ impl<D: OffloadDevice> OffloadCostModel<D> for OnlineOffloadCost<D> {
         self.observed += 1;
     }
 
-    fn terms(&self) -> Option<OffloadCostTerms> {
-        Some(OnlineOffloadCost::terms(self))
+    fn terms(&self) -> OffloadCostTerms {
+        let mut terms = self.terms;
+        terms
+            .iter_mut()
+            .zip(Self::SCALE)
+            .for_each(|(term, scale)| *term /= scale);
+        OffloadCostTerms::from_array(terms)
     }
 
     fn set_terms(&mut self, terms: OffloadCostTerms) {
@@ -400,6 +376,158 @@ impl<D: OffloadDevice> OffloadCostModel<D> for OnlineOffloadCost<D> {
             .iter_mut()
             .zip(Self::SCALE)
             .for_each(|(term, scale)| *term *= scale);
+    }
+}
+
+/// Online linear offload cost model updated per dispatch via recursive least
+/// squares with directional forgetting, per-model/workload bucketing, and
+/// per-direction covariance bounds.
+pub struct OnlineOffloadCost<D: OffloadDevice> {
+    seed: OffloadCostTerms,
+    global: RlsFit,
+    buckets: Vec<(CostBucketKey<D::Workload>, RlsFit, u64)>,
+    next_touch: u64,
+    _device: PhantomData<fn() -> D>,
+}
+
+impl<D: OffloadDevice> Clone for OnlineOffloadCost<D> {
+    fn clone(&self) -> Self {
+        Self {
+            seed: self.seed,
+            global: self.global.clone(),
+            buckets: self.buckets.clone(),
+            next_touch: self.next_touch,
+            _device: PhantomData,
+        }
+    }
+}
+
+impl<D: OffloadDevice> fmt::Debug for OnlineOffloadCost<D> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("OnlineOffloadCost")
+            .field("device", &D::NAME)
+            .field("terms", &self.terms())
+            .field("observed", &self.observed())
+            .field("buckets", &self.buckets.len())
+            .finish()
+    }
+}
+
+impl<D: OffloadDevice> OnlineOffloadCost<D> {
+    pub const MAX_BUCKETS: usize = 32;
+
+    pub fn seeded(seed: OffloadCostTerms) -> Self {
+        Self {
+            seed,
+            global: RlsFit::seeded(seed),
+            buckets: Vec::new(),
+            next_touch: 0,
+            _device: PhantomData,
+        }
+    }
+
+    pub fn terms(&self) -> OffloadCostTerms {
+        self.global.terms()
+    }
+
+    pub fn observed(&self) -> u64 {
+        self.global.observed
+    }
+
+    pub fn bucket_count(&self) -> usize {
+        self.buckets.len()
+    }
+
+    pub fn terms_for(
+        &self,
+        workload: D::Workload,
+        model: OffloadModelKey,
+    ) -> Option<OffloadCostTerms> {
+        let key = CostBucketKey {
+            workload,
+            model: Some(model),
+        };
+        self.buckets
+            .iter()
+            .find(|(entry_key, fit, _)| *entry_key == key && fit.observed > 0)
+            .map(|(_, fit, _)| fit.terms())
+    }
+
+    fn find_bucket(
+        &self,
+        workload: D::Workload,
+        model: Option<OffloadModelKey>,
+    ) -> Option<&RlsFit> {
+        let key = CostBucketKey { workload, model };
+        self.buckets
+            .iter()
+            .find(|(entry_key, fit, _)| *entry_key == key && fit.observed > 0)
+            .map(|(_, fit, _)| fit)
+    }
+
+    fn next_lru_touch(&mut self) -> u64 {
+        self.next_touch = self.next_touch.wrapping_add(1).max(1);
+        self.next_touch
+    }
+}
+
+impl<D: OffloadDevice> Default for OnlineOffloadCost<D> {
+    fn default() -> Self {
+        Self::seeded(D::DEFAULT_COST_TERMS)
+    }
+}
+
+impl<D: OffloadDevice> OffloadCostModel<D> for OnlineOffloadCost<D> {
+    fn predict(&self, shape: &OffloadShape<D>) -> Duration {
+        if let Some(model) = shape.model
+            && let Some(fit) = self.find_bucket(shape.workload, Some(model))
+        {
+            return fit.predict(shape);
+        }
+        if let Some(fit) = self.find_bucket(shape.workload, None) {
+            return fit.predict(shape);
+        }
+        self.global.predict(shape)
+    }
+
+    fn observe(&mut self, shape: &OffloadShape<D>, actual: Duration) {
+        self.global.observe(shape, actual);
+        let key = CostBucketKey {
+            workload: shape.workload,
+            model: shape.model,
+        };
+        let touch = self.next_lru_touch();
+        if let Some((_, fit, entry_touch)) = self
+            .buckets
+            .iter_mut()
+            .find(|(entry_key, _, _)| *entry_key == key)
+        {
+            fit.observe(shape, actual);
+            *entry_touch = touch;
+            return;
+        }
+        if self.buckets.len() >= Self::MAX_BUCKETS
+            && let Some((lru_idx, _)) = self
+                .buckets
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, (_, _, entry_touch))| *entry_touch)
+        {
+            self.buckets.swap_remove(lru_idx);
+        }
+        let mut fit = RlsFit::seeded(self.seed);
+        fit.observe(shape, actual);
+        self.buckets.push((key, fit, touch));
+    }
+
+    fn terms(&self) -> Option<OffloadCostTerms> {
+        Some(OnlineOffloadCost::terms(self))
+    }
+
+    fn set_terms(&mut self, terms: OffloadCostTerms) {
+        self.seed = terms;
+        self.global.set_terms(terms);
+        self.buckets.clear();
     }
 
     fn note_host(&mut self, _host: &HostSample) {}

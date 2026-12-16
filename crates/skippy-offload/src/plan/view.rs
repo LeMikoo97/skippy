@@ -3,10 +3,12 @@
 
 use std::collections::HashSet;
 use std::fmt;
-use std::num::NonZeroUsize;
+use std::num::{NonZeroU32, NonZeroU64, NonZeroUsize};
 use std::time::Duration;
 
 use crate::device::OffloadDevice;
+
+use super::sources::HostSample;
 
 /// Bounded share in `[0.0, 1.0]`.
 #[derive(Clone, Copy, Debug, PartialEq, PartialOrd)]
@@ -174,6 +176,200 @@ impl<D: OffloadDevice> fmt::Debug for WaitingDispatch<D> {
     }
 }
 
+/// Opaque, non-zero identifier allocated by an offload scheduler for one
+/// active anticipatory dispatch hint.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct HintId(NonZeroU64);
+
+impl HintId {
+    pub const fn new(id: NonZeroU64) -> Self {
+        Self(id)
+    }
+
+    pub const fn get(self) -> u64 {
+        self.0.get()
+    }
+}
+
+/// Estimated delay before an anticipated dispatch is submitted.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub struct HintEta(Duration);
+
+impl HintEta {
+    pub const ZERO: Self = Self(Duration::ZERO);
+
+    pub const fn from_duration(duration: Duration) -> Self {
+        Self(duration)
+    }
+
+    pub const fn from_millis(millis: u64) -> Self {
+        Self(Duration::from_millis(millis))
+    }
+
+    pub const fn get(self) -> Duration {
+        self.0
+    }
+}
+
+/// Hard validity window after which an unfulfilled anticipation hint expires.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct HintTtl(Duration);
+
+impl HintTtl {
+    pub const DEFAULT: Self = Self(Duration::from_millis(250));
+
+    pub const fn from_millis(millis: NonZeroU32) -> Self {
+        Self(Duration::from_millis(millis.get() as u64))
+    }
+
+    pub fn new(ttl: Duration) -> Option<Self> {
+        (!ttl.is_zero()).then_some(Self(ttl))
+    }
+
+    pub const fn get(self) -> Duration {
+        self.0
+    }
+}
+
+/// Advance notice that a caller expects to submit a dispatch soon.
+pub struct OffloadHint<D: OffloadDevice> {
+    pub model: OffloadModelKey,
+    pub workload: D::Workload,
+    pub priority: OffloadPriority,
+    pub units: OffloadCostUnits,
+    pub eta: HintEta,
+    pub ttl: HintTtl,
+    pub exclusive_model: bool,
+    pub resident_warm: bool,
+}
+
+impl<D: OffloadDevice> Clone for OffloadHint<D> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<D: OffloadDevice> Copy for OffloadHint<D> {}
+
+impl<D: OffloadDevice> PartialEq for OffloadHint<D> {
+    fn eq(&self, other: &Self) -> bool {
+        self.model == other.model
+            && self.workload == other.workload
+            && self.priority == other.priority
+            && self.units == other.units
+            && self.eta == other.eta
+            && self.ttl == other.ttl
+            && self.exclusive_model == other.exclusive_model
+            && self.resident_warm == other.resident_warm
+    }
+}
+
+impl<D: OffloadDevice> fmt::Debug for OffloadHint<D> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("OffloadHint")
+            .field("device", &D::NAME)
+            .field("model", &self.model)
+            .field("workload", &self.workload)
+            .field("priority", &self.priority)
+            .field("units", &self.units)
+            .field("eta", &self.eta)
+            .field("ttl", &self.ttl)
+            .field("exclusive_model", &self.exclusive_model)
+            .field("resident_warm", &self.resident_warm)
+            .finish()
+    }
+}
+
+impl<D: OffloadDevice> OffloadHint<D> {
+    /// Construct an interactive, warm, exclusive hint with [`HintTtl::DEFAULT`].
+    pub const fn new(model: OffloadModelKey, workload: D::Workload, eta: HintEta) -> Self {
+        Self {
+            model,
+            workload,
+            priority: OffloadPriority::Interactive,
+            units: OffloadCostUnits::ONE,
+            eta,
+            ttl: HintTtl::DEFAULT,
+            exclusive_model: true,
+            resident_warm: true,
+        }
+    }
+
+    pub const fn with_priority(mut self, priority: OffloadPriority) -> Self {
+        self.priority = priority;
+        self
+    }
+
+    pub const fn with_units(mut self, units: OffloadCostUnits) -> Self {
+        self.units = units;
+        self
+    }
+
+    pub const fn with_ttl(mut self, ttl: HintTtl) -> Self {
+        self.ttl = ttl;
+        self
+    }
+
+    pub const fn with_exclusive_model(mut self, exclusive: bool) -> Self {
+        self.exclusive_model = exclusive;
+        self
+    }
+
+    pub const fn with_resident_warm(mut self, resident_warm: bool) -> Self {
+        self.resident_warm = resident_warm;
+        self
+    }
+}
+
+/// Live, unexpired anticipatory hint visible on one [`OffloadView`] tick.
+pub struct UpcomingDispatch<D: OffloadDevice> {
+    pub id: HintId,
+    pub model: OffloadModelKey,
+    pub workload: D::Workload,
+    pub priority: OffloadPriority,
+    pub units: OffloadCostUnits,
+    pub remaining_eta: Duration,
+    pub exclusive_model: bool,
+    pub resident_warm: bool,
+}
+
+impl<D: OffloadDevice> Clone for UpcomingDispatch<D> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<D: OffloadDevice> Copy for UpcomingDispatch<D> {}
+
+impl<D: OffloadDevice> PartialEq for UpcomingDispatch<D> {
+    fn eq(&self, other: &Self) -> bool {
+        self.id == other.id
+            && self.model == other.model
+            && self.workload == other.workload
+            && self.priority == other.priority
+            && self.units == other.units
+            && self.remaining_eta == other.remaining_eta
+            && self.exclusive_model == other.exclusive_model
+            && self.resident_warm == other.resident_warm
+    }
+}
+
+impl<D: OffloadDevice> fmt::Debug for UpcomingDispatch<D> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("UpcomingDispatch")
+            .field("device", &D::NAME)
+            .field("id", &self.id)
+            .field("model", &self.model)
+            .field("workload", &self.workload)
+            .field("priority", &self.priority)
+            .field("units", &self.units)
+            .field("remaining_eta", &self.remaining_eta)
+            .field("exclusive_model", &self.exclusive_model)
+            .field("resident_warm", &self.resident_warm)
+            .finish()
+    }
+}
+
 /// Hardware and per-tick admission limits for an offload scheduler.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct OffloadLimits {
@@ -219,6 +415,8 @@ pub enum OffloadViewError {
 pub struct OffloadView<'a, D: OffloadDevice> {
     active: &'a [ActiveDispatch<D>],
     waiting: &'a [WaitingDispatch<D>],
+    upcoming: &'a [UpcomingDispatch<D>],
+    host: HostSample,
     limits: OffloadLimits,
 }
 
@@ -236,6 +434,8 @@ impl<D: OffloadDevice> fmt::Debug for OffloadView<'_, D> {
             .field("device", &D::NAME)
             .field("active", &self.active)
             .field("waiting", &self.waiting)
+            .field("upcoming", &self.upcoming)
+            .field("host", &self.host)
             .field("limits", &self.limits)
             .finish()
     }
@@ -267,8 +467,20 @@ impl<'a, D: OffloadDevice> OffloadView<'a, D> {
         Ok(Self {
             active,
             waiting,
+            upcoming: &[],
+            host: HostSample::default(),
             limits,
         })
+    }
+
+    pub fn with_upcoming(mut self, upcoming: &'a [UpcomingDispatch<D>]) -> Self {
+        self.upcoming = upcoming;
+        self
+    }
+
+    pub fn with_host(mut self, host: HostSample) -> Self {
+        self.host = host;
+        self
     }
 
     pub fn active(&self) -> &'a [ActiveDispatch<D>] {
@@ -277,6 +489,14 @@ impl<'a, D: OffloadDevice> OffloadView<'a, D> {
 
     pub fn waiting(&self) -> &'a [WaitingDispatch<D>] {
         self.waiting
+    }
+
+    pub fn upcoming(&self) -> &'a [UpcomingDispatch<D>] {
+        self.upcoming
+    }
+
+    pub fn host(&self) -> HostSample {
+        self.host
     }
 
     pub fn limits(&self) -> OffloadLimits {

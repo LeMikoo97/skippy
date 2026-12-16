@@ -9,8 +9,10 @@ use skippy_offload::{
 };
 
 use super::cost::AneCostTerms;
+use super::sources::AneHostSample;
 
 pub use skippy_offload::plan::{
+    HintEta as AneHintEta, HintId as AneHintId, HintTtl as AneHintTtl,
     OffloadCostUnits as AneCostUnits, OffloadLimits as AneLimits, OffloadModelKey as AneModelKey,
     OffloadPriority as AnePriority, OffloadShare as AneShare, OffloadSlots as AneSlots,
     OffloadViewError as AneViewError,
@@ -64,6 +66,12 @@ impl OffloadWorkload for AneWorkload {
 /// A dispatch currently occupying an ANE slot.
 pub type ActiveDispatch = skippy_offload::plan::ActiveDispatch<AppleNeuralEngine>;
 
+/// Advance notice of an upcoming ANE dispatch.
+pub type AneHint = skippy_offload::plan::OffloadHint<AppleNeuralEngine>;
+
+/// Live, unexpired anticipatory ANE hint visible on one [`AneView`] tick.
+pub type AneUpcomingDispatch = skippy_offload::plan::UpcomingDispatch<AppleNeuralEngine>;
+
 /// A dispatch waiting for an ANE decision.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct WaitingDispatch {
@@ -114,6 +122,8 @@ impl WaitingDispatch {
 pub struct AneView<'a> {
     active: &'a [ActiveDispatch],
     waiting: &'a [WaitingDispatch],
+    upcoming: &'a [AneUpcomingDispatch],
+    host: AneHostSample,
     limits: AneLimits,
 }
 
@@ -132,8 +142,20 @@ impl<'a> AneView<'a> {
         Ok(Self {
             active,
             waiting,
+            upcoming: &[],
+            host: AneHostSample::default(),
             limits,
         })
+    }
+
+    pub fn with_upcoming(mut self, upcoming: &'a [AneUpcomingDispatch]) -> Self {
+        self.upcoming = upcoming;
+        self
+    }
+
+    pub fn with_host(mut self, host: AneHostSample) -> Self {
+        self.host = host;
+        self
     }
 
     pub fn active(&self) -> &'a [ActiveDispatch] {
@@ -142,6 +164,14 @@ impl<'a> AneView<'a> {
 
     pub fn waiting(&self) -> &'a [WaitingDispatch] {
         self.waiting
+    }
+
+    pub fn upcoming(&self) -> &'a [AneUpcomingDispatch] {
+        self.upcoming
+    }
+
+    pub fn host(&self) -> AneHostSample {
+        self.host
     }
 
     pub fn limits(&self) -> AneLimits {
@@ -163,7 +193,9 @@ impl<'a> AneView<'a> {
             .map(WaitingDispatch::to_offload)
             .collect();
         let view = OffloadView::new(self.active, &offload_waiting, self.limits)
-            .expect("AneView invariants were verified by AneView::new");
+            .expect("AneView invariants were verified by AneView::new")
+            .with_upcoming(self.upcoming)
+            .with_host(self.host);
         f(&view)
     }
 }

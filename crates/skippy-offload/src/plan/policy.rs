@@ -18,7 +18,7 @@ use super::decision::{
     OffloadDecision, OffloadHeld, OffloadHoldReason, OffloadPlan, OffloadPlanError, OffloadTarget,
     PlannedDispatch,
 };
-use super::view::{OffloadLimits, OffloadModelKey, OffloadView, WaitingDispatch};
+use super::view::{OffloadLimits, OffloadModelKey, OffloadView, UpcomingDispatch, WaitingDispatch};
 
 /// Maximum predicted contention latency an extra concurrent dispatch may add
 /// while at least one dispatch is already in flight.
@@ -72,11 +72,52 @@ impl FallbackWait {
     }
 }
 
+/// Margin added to an incoming hint's remaining ETA when deciding whether a
+/// lower-priority dispatch would overlap the reserved high-priority arrival.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct ReservationSlack(Duration);
+
+impl ReservationSlack {
+    pub const ZERO: Self = Self(Duration::ZERO);
+    pub const DEFAULT: Self = Self(Duration::from_millis(2));
+
+    pub const fn from_millis(millis: u64) -> Self {
+        Self(Duration::from_millis(millis))
+    }
+
+    pub const fn get(self) -> Duration {
+        self.0
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct LatencyBoundedParams {
     pub contention_cap: ContentionCap,
     pub max_wait: MaxWait,
     pub fallback_wait: FallbackWait,
+    pub reservation_slack: ReservationSlack,
+}
+
+impl LatencyBoundedParams {
+    pub const fn with_contention_cap(mut self, contention_cap: ContentionCap) -> Self {
+        self.contention_cap = contention_cap;
+        self
+    }
+
+    pub const fn with_max_wait(mut self, max_wait: MaxWait) -> Self {
+        self.max_wait = max_wait;
+        self
+    }
+
+    pub const fn with_fallback_wait(mut self, fallback_wait: FallbackWait) -> Self {
+        self.fallback_wait = fallback_wait;
+        self
+    }
+
+    pub const fn with_reservation_slack(mut self, reservation_slack: ReservationSlack) -> Self {
+        self.reservation_slack = reservation_slack;
+        self
+    }
 }
 
 impl Default for LatencyBoundedParams {
@@ -85,6 +126,7 @@ impl Default for LatencyBoundedParams {
             contention_cap: ContentionCap::DEFAULT,
             max_wait: MaxWait::DEFAULT,
             fallback_wait: FallbackWait::DEFAULT,
+            reservation_slack: ReservationSlack::DEFAULT,
         }
     }
 }
@@ -99,6 +141,7 @@ pub struct LatencyBoundedPolicy<D: OffloadDevice> {
     held_slots_full: u64,
     held_model_busy: u64,
     held_latency_cap: u64,
+    held_reserved: u64,
     _device: PhantomData<fn() -> D>,
 }
 
@@ -112,6 +155,7 @@ impl<D: OffloadDevice> Clone for LatencyBoundedPolicy<D> {
             held_slots_full: self.held_slots_full,
             held_model_busy: self.held_model_busy,
             held_latency_cap: self.held_latency_cap,
+            held_reserved: self.held_reserved,
             _device: PhantomData,
         }
     }
@@ -139,6 +183,7 @@ impl<D: OffloadDevice> LatencyBoundedPolicy<D> {
             held_slots_full: 0,
             held_model_busy: 0,
             held_latency_cap: 0,
+            held_reserved: 0,
             _device: PhantomData,
         }
     }
@@ -155,11 +200,10 @@ impl<D: OffloadDevice> LatencyBoundedPolicy<D> {
             .iter()
             .enumerate()
             .map(|(index, item)| {
-                let solo = predict(&OffloadShape::solo(
-                    item.workload,
-                    item.units,
-                    !item.resident_warm,
-                ));
+                let solo = predict(
+                    &OffloadShape::solo(item.workload, item.units, !item.resident_warm)
+                        .with_model(item.model),
+                );
                 (index, solo)
             })
             .collect();
@@ -186,10 +230,71 @@ impl<D: OffloadDevice> LatencyBoundedPolicy<D> {
         ranked
     }
 
-    fn check_block_reason<F>(
+    fn check_reservation_conflict<F>(
         &self,
         occupancy: &ActiveOccupancy,
         limits: OffloadLimits,
+        upcoming: &[UpcomingDispatch<D>],
+        item: &WaitingDispatch<D>,
+        solo: Duration,
+        predict: &F,
+    ) -> Option<OffloadHoldReason>
+    where
+        F: Fn(&OffloadShape<D>) -> Duration,
+    {
+        if upcoming.is_empty() {
+            return None;
+        }
+        let slack = self.params.reservation_slack.get();
+        let overlapping: Vec<&UpcomingDispatch<D>> = upcoming
+            .iter()
+            .filter(|hint| {
+                hint.priority > item.priority && solo > hint.remaining_eta.saturating_add(slack)
+            })
+            .collect();
+        if overlapping.is_empty() {
+            return None;
+        }
+
+        let remaining_after_item = limits
+            .max_in_flight
+            .get()
+            .saturating_sub(occupancy.in_flight + 1);
+        if remaining_after_item < overlapping.len() {
+            return Some(OffloadHoldReason::ReservedForHigherPriority);
+        }
+
+        let conc_after_both =
+            NonZeroUsize::new((occupancy.in_flight + 2).min(limits.max_in_flight.get()))
+                .unwrap_or(NonZeroUsize::MIN);
+        for hint in overlapping {
+            if hint.model == item.model && (hint.exclusive_model || item.exclusive_model) {
+                return Some(OffloadHoldReason::ReservedForHigherPriority);
+            }
+            let hint_solo = predict(
+                &OffloadShape::solo(hint.workload, hint.units, !hint.resident_warm)
+                    .with_model(hint.model),
+            );
+            let hint_at_conc = predict(
+                &OffloadShape::at_concurrency(
+                    hint.workload,
+                    hint.units,
+                    conc_after_both,
+                    !hint.resident_warm,
+                )
+                .with_model(hint.model),
+            );
+            if hint_at_conc.saturating_sub(hint_solo) > self.params.contention_cap.get() {
+                return Some(OffloadHoldReason::ReservedForHigherPriority);
+            }
+        }
+        None
+    }
+
+    fn check_block_reason<F>(
+        &self,
+        occupancy: &ActiveOccupancy,
+        view: &OffloadView<'_, D>,
         picks: usize,
         item: &WaitingDispatch<D>,
         solo: Duration,
@@ -198,7 +303,21 @@ impl<D: OffloadDevice> LatencyBoundedPolicy<D> {
     where
         F: Fn(&OffloadShape<D>) -> Duration,
     {
+        let limits = view.limits();
         if let Some(reason) = occupancy.base_block_reason(limits, picks, item) {
+            return Some(reason);
+        }
+        let aged = item.waited >= self.params.max_wait.get();
+        if !aged
+            && let Some(reason) = self.check_reservation_conflict(
+                occupancy,
+                limits,
+                view.upcoming(),
+                item,
+                solo,
+                predict,
+            )
+        {
             return Some(reason);
         }
         if occupancy.in_flight > 0 {
@@ -208,10 +327,10 @@ impl<D: OffloadDevice> LatencyBoundedPolicy<D> {
                 item.units,
                 next_conc,
                 !item.resident_warm,
-            );
+            )
+            .with_model(item.model);
             let at_conc = predict(&shape);
             let delta = at_conc.saturating_sub(solo);
-            let aged = item.waited >= self.params.max_wait.get();
             if !aged && delta > self.params.contention_cap.get() {
                 return Some(OffloadHoldReason::LatencyCap);
             }
@@ -224,6 +343,7 @@ impl<D: OffloadDevice> LatencyBoundedPolicy<D> {
             OffloadHoldReason::SlotsFull => self.held_slots_full += 1,
             OffloadHoldReason::ModelBusy => self.held_model_busy += 1,
             OffloadHoldReason::LatencyCap => self.held_latency_cap += 1,
+            OffloadHoldReason::ReservedForHigherPriority => self.held_reserved += 1,
             _ => {}
         }
     }
@@ -237,7 +357,6 @@ impl<D: OffloadDevice> LatencyBoundedPolicy<D> {
     where
         F: Fn(&OffloadShape<D>) -> Duration,
     {
-        let limits = view.limits();
         let waiting = view.waiting();
         let ranked = self.candidate_order(waiting, &predict);
         let mut occupancy = ActiveOccupancy::from_view(view);
@@ -250,7 +369,7 @@ impl<D: OffloadDevice> LatencyBoundedPolicy<D> {
         for (index, solo) in ranked {
             let item = &waiting[index];
             if let Some(reason) =
-                self.check_block_reason(&occupancy, limits, device_picks, item, solo, &predict)
+                self.check_block_reason(&occupancy, view, device_picks, item, solo, &predict)
             {
                 if item.can_fallback && item.waited >= self.params.fallback_wait.get() {
                     dispatches.push(PlannedDispatch {
@@ -274,7 +393,8 @@ impl<D: OffloadDevice> LatencyBoundedPolicy<D> {
                 item.units,
                 next_conc,
                 !item.resident_warm,
-            );
+            )
+            .with_model(item.model);
             let at_conc = predict(&shape);
             predicted = predicted.max(at_conc);
             predicted_contention = predicted_contention.max(at_conc.saturating_sub(solo));
@@ -395,6 +515,7 @@ impl<D: OffloadDevice> OffloadPolicy<D> for LatencyBoundedPolicy<D> {
             ("held_slots_full", self.held_slots_full as f64),
             ("held_model_busy", self.held_model_busy as f64),
             ("held_latency_cap", self.held_latency_cap as f64),
+            ("held_reserved", self.held_reserved as f64),
         ]
     }
 }
@@ -455,11 +576,10 @@ impl<D: OffloadDevice> WorkBalancedPolicy<D> {
             .iter()
             .enumerate()
             .map(|(index, item)| {
-                let solo = predict(&OffloadShape::solo(
-                    item.workload,
-                    item.units,
-                    !item.resident_warm,
-                ));
+                let solo = predict(
+                    &OffloadShape::solo(item.workload, item.units, !item.resident_warm)
+                        .with_model(item.model),
+                );
                 (index, solo)
             })
             .collect();
@@ -498,7 +618,8 @@ impl<D: OffloadDevice> WorkBalancedPolicy<D> {
                 item.units,
                 next_conc,
                 !item.resident_warm,
-            );
+            )
+            .with_model(item.model);
             let at_conc = predict(&shape);
             predicted = predicted.max(at_conc);
             predicted_contention = predicted_contention.max(at_conc.saturating_sub(solo));

@@ -165,6 +165,7 @@ fn policies_and_overflow_clamping_work_across_devices() {
             contention_cap: ContentionCap::from_millis(NonZeroU32::new(5).unwrap()),
             max_wait: MaxWait::DEFAULT,
             fallback_wait: FallbackWait::IMMEDIATE,
+            ..LatencyBoundedParams::default()
         })),
         cost: Box::new(FixedOffloadCost::new(OffloadCostTerms {
             per_concurrent_ms: 8.0,

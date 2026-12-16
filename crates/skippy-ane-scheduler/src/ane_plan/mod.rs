@@ -18,14 +18,15 @@ pub use plan::{
 };
 pub use policy::{
     ContentionCap, FallbackWait, LatencyBoundedAnePolicy, LatencyBoundedParams, MaxWait,
-    WorkBalancedAnePolicy, assign_workers,
+    ReservationSlack, WorkBalancedAnePolicy, assign_workers,
 };
 pub use sources::{
     AneHostMetrics, AneHostSample, NoAneHostMetrics, PublishedAneTerms, SharedAneCostTerms,
 };
 pub use view::{
-    ActiveDispatch, AneCostUnits, AneLimits, AneModelKey, AnePriority, AneShare, AneSlots, AneView,
-    AneViewError, AneWorkload, AppleNeuralEngine, WaitingDispatch,
+    ActiveDispatch, AneCostUnits, AneHint, AneHintEta, AneHintId, AneHintTtl, AneLimits,
+    AneModelKey, AnePriority, AneShare, AneSlots, AneUpcomingDispatch, AneView, AneViewError,
+    AneWorkload, AppleNeuralEngine, WaitingDispatch,
 };
 
 use std::time::Duration;

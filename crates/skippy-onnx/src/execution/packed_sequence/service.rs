@@ -1034,6 +1034,7 @@ mod tests {
                 contention_cap: ContentionCap::from_millis(NonZeroU32::new(50).unwrap()),
                 max_wait: MaxWait::DEFAULT,
                 fallback_wait: FallbackWait::IMMEDIATE,
+                ..LatencyBoundedParams::default()
             })),
             ..AneSchedulerConfig::default()
         });
