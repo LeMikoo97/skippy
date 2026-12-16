@@ -335,3 +335,38 @@ fn assign_workers_balances_heaviest_first() {
         vec![Duration::from_millis(11), Duration::from_millis(11)]
     );
 }
+
+#[test]
+fn cost_models_saturate_extreme_and_non_finite_predictions() {
+    let huge_units = AneCostUnits::new(f64::from(f32::MAX)).unwrap();
+    let huge_shape = AneShape::solo(AneWorkload::OcrLineBatch, huge_units, false);
+    assert_eq!(FixedAneCost::default().predict(&huge_shape), Duration::MAX);
+    assert_eq!(OnlineAneCost::default().predict(&huge_shape), Duration::MAX);
+
+    let cases = [
+        (f64::NAN, Duration::ZERO),
+        (f64::NEG_INFINITY, Duration::ZERO),
+        (-5.0, Duration::ZERO),
+        (f64::INFINITY, Duration::MAX),
+    ];
+    for (fixed_ms, expected) in cases {
+        let model = FixedAneCost {
+            terms: AneCostTerms {
+                fixed_ms,
+                per_unit_ms: 0.0,
+                per_concurrent_ms: 0.0,
+                concurrent_per_unit_ms: 0.0,
+                cold_ms: 0.0,
+                sequence_overhead_ms: 0.0,
+            },
+        };
+        assert_eq!(
+            model.predict(&AneShape::solo(
+                AneWorkload::CoreMlGraph,
+                AneCostUnits::ONE,
+                false
+            )),
+            expected
+        );
+    }
+}

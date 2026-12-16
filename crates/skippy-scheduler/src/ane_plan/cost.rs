@@ -141,10 +141,10 @@ impl AneCostTerms {
 }
 
 fn duration_from_millis(millis: f64) -> Duration {
-    if !millis.is_finite() || millis <= 0.0 {
+    if millis.is_nan() || millis <= 0.0 {
         Duration::ZERO
     } else {
-        Duration::from_secs_f64(millis / 1_000.0)
+        Duration::try_from_secs_f64(millis / 1_000.0).unwrap_or(Duration::MAX)
     }
 }
 
