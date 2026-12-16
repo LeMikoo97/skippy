@@ -16,8 +16,11 @@
 mod context;
 mod draft_batch;
 mod feature_wire;
+mod head_gate;
 mod readout;
 mod split;
+
+pub use head_gate::{MetalHeadDevice, MetalHeadWorkload, shared_metal_head_scheduler};
 
 use std::ffi::CString;
 use std::path::Path;
@@ -1120,7 +1123,7 @@ impl PreparedAneDFlashPropose {
                 )
             };
             let result = match pending_result {
-                Ok(Some(pending)) => pending.finish().map(Some),
+                Ok(Some(pending)) => pending.finish_with_cancel(cancel).map(Some),
                 Ok(None) => Ok(None),
                 Err(error) => Err(error),
             };
@@ -1135,6 +1138,9 @@ impl PreparedAneDFlashPropose {
                     propose_us: elapsed_us(propose_started),
                 },
                 Err(error) => {
+                    if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+                        return ExecutedAneDFlashPropose::Cancelled;
+                    }
                     if self.ane.lane_generation(self.seq_id).ok() == Some(self.lane_generation) {
                         self.ane.clear(self.seq_id);
                     }

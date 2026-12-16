@@ -6379,6 +6379,7 @@ dependencies = [
  "skippy-ffi",
  "skippy-model",
  "skippy-model-ref",
+ "skippy-offload",
  "skippy-package-format",
  "skippy-protocol",
  "tempfile",

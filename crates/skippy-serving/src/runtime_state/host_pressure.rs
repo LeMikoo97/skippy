@@ -40,12 +40,14 @@ impl Default for ServingHostMetrics {
 }
 
 impl ServingHostMetrics {
-    /// Process-wide tracker installed into [`AneScheduler::shared_default`] when
-    /// the `ane-scheduler` feature is enabled.
+    /// Process-wide tracker installed into [`MetalHeadDevice`] and (when enabled)
+    /// [`AneScheduler::shared_default`].
     pub fn shared() -> Arc<Self> {
         static SHARED: OnceLock<Arc<ServingHostMetrics>> = OnceLock::new();
         Arc::clone(SHARED.get_or_init(|| {
             let metrics = Arc::new(Self::default());
+            let _ = skippy_runtime::shared_metal_head_scheduler()
+                .set_host_metrics(Box::new(SharedServingHostMetrics(Arc::clone(&metrics))));
             #[cfg(feature = "ane-scheduler")]
             {
                 let _ = skippy_scheduler::ane_scheduler::AneScheduler::shared_default()
@@ -339,6 +341,24 @@ mod tests {
             reader.read_activity_at(2_000),
             PrimaryDeviceActivity::InteractiveServing {
                 active_lanes: NonZeroU16::new(4).unwrap(),
+            }
+        );
+    }
+
+    #[test]
+    fn shared_host_metrics_feeds_metal_head_scheduler() {
+        let shared = ServingHostMetrics::shared();
+        let metal_head = skippy_runtime::shared_metal_head_scheduler();
+
+        let _guard = shared.enter_batch(1);
+        let req = skippy_runtime::MetalHeadDevice::sample_request();
+        let assignment = metal_head.try_schedule_sync(req).unwrap();
+        drop(assignment);
+
+        assert_eq!(
+            metal_head.last_host_sample().unwrap().primary_activity,
+            PrimaryDeviceActivity::InteractiveServing {
+                active_lanes: NonZeroU16::new(1).unwrap(),
             }
         );
     }

@@ -3,12 +3,15 @@
 use std::path::Path;
 use std::ptr::{self, NonNull};
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 
 use anyhow::{Context, Result, bail};
 use skippy_ane::dflash::{AneDraft, OutputHeadProjector, PairedGguf};
 use skippy_ffi::Opaque;
 use skippy_ffi::llama_draft::LlamaDraftApi;
+use skippy_offload::{OffloadModelKey, ResidencyTier};
 
+use super::head_gate::{GatedHeadProjector, output_head_weight_bytes, shared_metal_head_scheduler};
 use super::{
     BlockLayout, DEFAULT_BLOCK_SIZE, DFlashDraft, DFlashDraftInfo, DFlashDraftOptions,
     DFlashVariant, DraftBatch, RuntimeConfig, check_head_input, positive_usize, split,
@@ -21,21 +24,19 @@ pub(super) fn requested(options: &DFlashDraftOptions, draft_path: &Path) -> bool
         || super::has_mlmodelc_extension(draft_path)
 }
 
-struct NativeOutputHeadProjector {
+struct NativeHeadHandle {
     raw: NonNull<skippy_ffi::OutputHeadProjector>,
     free_fn: skippy_ffi::SkippyOutputHeadProjectorFreeFn,
     argmax_fn: skippy_ffi::SkippyOutputHeadProjectorArgmaxFn,
-    width: usize,
 }
 
-// SAFETY: `skippy_output_head_projector` synchronizes internal graph/backend
-// state with a native `std::mutex`, and `PreparedAneDFlashPropose` /
-// `StageModelInner` keep the target `llama_model` alive across proposals.
-unsafe impl Send for NativeOutputHeadProjector {}
-unsafe impl Sync for NativeOutputHeadProjector {}
+// SAFETY: Ownership of `raw` is moved exclusively into `OffloadPool<MetalHeadDevice, NativeHeadHandle>`,
+// whose atomic slot checkout transfers `&mut NativeHeadHandle` to at most one caller at a time,
+// while `PreparedAneDFlashPropose` / `StageModelInner` keep the target `llama_model` alive.
+unsafe impl Send for NativeHeadHandle {}
 
-impl NativeOutputHeadProjector {
-    fn try_open(target_ctx: *mut Opaque, width: usize) -> Result<Option<Self>> {
+impl NativeHeadHandle {
+    fn try_open(target_ctx: *mut Opaque) -> Result<Option<Self>> {
         let (Some(create_fn), Some(free_fn), Some(argmax_fn)) = (
             skippy_ffi::skippy_output_head_projector_create_fn(),
             skippy_ffi::skippy_output_head_projector_free_fn(),
@@ -57,19 +58,74 @@ impl NativeOutputHeadProjector {
             raw,
             free_fn,
             argmax_fn,
-            width,
         }))
+    }
+
+    fn project_argmax(&mut self, hidden: &[f32], rows: usize, width: usize) -> Result<Vec<i32>> {
+        let mut tokens = vec![0_i32; rows];
+        let mut error = ptr::null_mut();
+        let status = unsafe {
+            (self.argmax_fn)(
+                self.raw.as_ptr(),
+                hidden.as_ptr(),
+                rows,
+                width,
+                tokens.as_mut_ptr(),
+                tokens.len(),
+                &mut error,
+            )
+        };
+        crate::error::ensure_ok(status, error)?;
+        Ok(tokens)
     }
 }
 
-impl Drop for NativeOutputHeadProjector {
+impl Drop for NativeHeadHandle {
     fn drop(&mut self) {
         unsafe { (self.free_fn)(self.raw.as_ptr()) };
     }
 }
 
+struct NativeOutputHeadProjector {
+    gated: GatedHeadProjector<NativeHeadHandle>,
+    width: usize,
+}
+
+impl NativeOutputHeadProjector {
+    fn try_open(
+        target_ctx: *mut Opaque,
+        width: usize,
+        target_path: &Path,
+        n_vocab: usize,
+    ) -> Result<Option<Self>> {
+        let Some(handle) = NativeHeadHandle::try_open(target_ctx)? else {
+            return Ok(None);
+        };
+        let weight_bytes = output_head_weight_bytes(target_path, n_vocab, width);
+        let model_key = OffloadModelKey::from_name(&target_path.to_string_lossy());
+        let gated = GatedHeadProjector::new(
+            Arc::clone(shared_metal_head_scheduler()),
+            model_key,
+            weight_bytes,
+            ResidencyTier::UnifiedMemorySpill,
+            handle,
+        )?;
+        Ok(Some(Self { gated, width }))
+    }
+}
+
 impl OutputHeadProjector for NativeOutputHeadProjector {
     fn project_argmax(&self, hidden: &[f32], rows: usize, width: usize) -> Result<Vec<i32>> {
+        self.project_argmax_cancellable(hidden, rows, width, None)
+    }
+
+    fn project_argmax_cancellable(
+        &self,
+        hidden: &[f32],
+        rows: usize,
+        width: usize,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<Vec<i32>> {
         if width != self.width {
             bail!("output head width {width} != target width {}", self.width);
         }
@@ -86,21 +142,14 @@ impl OutputHeadProjector for NativeOutputHeadProjector {
         if rows == 0 {
             return Ok(Vec::new());
         }
-        let mut tokens = vec![0_i32; rows];
-        let mut error = ptr::null_mut();
-        let status = unsafe {
-            (self.argmax_fn)(
-                self.raw.as_ptr(),
-                hidden.as_ptr(),
-                rows,
-                width,
-                tokens.as_mut_ptr(),
-                tokens.len(),
-                &mut error,
-            )
-        };
-        crate::error::ensure_ok(status, error)?;
-        Ok(tokens)
+        let grant = skippy_ane::trace_span("ane.dflash.head_schedule_wait", || {
+            self.gated.schedule(rows, width, cancel)
+        })
+        .map_err(anyhow::Error::from)?;
+        skippy_ane::trace_span("ane.dflash.head_exec", || {
+            self.gated
+                .run_with_grant(grant, |handle| handle.project_argmax(hidden, rows, width))
+        })
     }
 }
 
@@ -226,7 +275,9 @@ pub(super) fn open_ane_draft(
     let mut head_backend = "embedded";
     if ane.is_body_only() {
         head_backend = "gguf-cpu";
-        if let Some(projector) = NativeOutputHeadProjector::try_open(target_ctx, n_embd_target)? {
+        if let Some(projector) =
+            NativeOutputHeadProjector::try_open(target_ctx, n_embd_target, target, n_vocab)?
+        {
             ane.set_output_projector(Arc::new(projector));
             head_backend = "native";
         } else {

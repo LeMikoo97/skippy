@@ -58,9 +58,10 @@ pub use devices::{BackendDevice, BackendDeviceType, backend_devices, backend_dev
 pub use dflash::{
     DFLASH_BORROWED_TARGET_TENSOR, DFlashDraftInfo, DFlashDraftOptions, DFlashDraftStats,
     DFlashFeatureEncoding, DFlashFeatureRows, DFlashHealth, DFlashProposal, DFlashVariant,
-    ExecutedAneDFlashPropose, PreparedAneDFlashPropose, PreparedDFlashPropose,
-    dflash_feature_identity, dflash_feature_layer, dflash_feature_payload_bytes,
-    frame_has_dflash_features, is_dflash_draft_path,
+    ExecutedAneDFlashPropose, MetalHeadDevice, MetalHeadWorkload, PreparedAneDFlashPropose,
+    PreparedDFlashPropose, dflash_feature_identity, dflash_feature_layer,
+    dflash_feature_payload_bytes, frame_has_dflash_features, is_dflash_draft_path,
+    shared_metal_head_scheduler,
 };
 pub use error::NativeError;
 pub(crate) use error::ensure_ok;

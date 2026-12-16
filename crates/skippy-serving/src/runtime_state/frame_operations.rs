@@ -522,6 +522,8 @@ impl RuntimeState {
         let token_count = u64::try_from(token_ids.len())
             .context("linear verification token count exceeds u64")?;
         let session = self.session(session_id)?;
+        let _host_guard =
+            crate::runtime_state::host_pressure::ServingHostMetrics::shared().enter_batch(1);
         let predicted = session.verify_tokens_sampled(token_ids, sampling)?;
         self.add_session_tokens(session_id, token_count);
         Ok(predicted)
@@ -726,6 +728,8 @@ impl RuntimeState {
         let token_count = u64::try_from(token_ids.len())
             .context("native MTP verification token count exceeds u64")?;
         let session = self.session(session_id)?;
+        let _host_guard =
+            crate::runtime_state::host_pressure::ServingHostMetrics::shared().enter_batch(1);
         let (predicted, draft) =
             session.verify_tokens_sampled_mtp(token_ids, sampling, max_draft_tokens)?;
         self.add_session_tokens(session_id, token_count);
@@ -758,6 +762,8 @@ impl RuntimeState {
         max_draft_tokens: usize,
     ) -> Result<(Vec<i32>, Option<NativeMtpDraft>, ActivationFrame)> {
         let session = self.session(session_id)?;
+        let _host_guard =
+            crate::runtime_state::host_pressure::ServingHostMetrics::shared().enter_batch(1);
         let output = session.verify_tokens_frame_sampled(
             token_ids,
             sampling,

@@ -695,6 +695,16 @@ impl<D: OffloadDevice> OffloadScheduler<D> {
         Ok(())
     }
 
+    /// Most recent host telemetry sample observed by [`set_host_metrics`] or a
+    /// scheduling tick.
+    pub fn last_host_sample(&self) -> Option<HostSample> {
+        self.inner
+            .state
+            .lock()
+            .ok()
+            .map(|state| state.last_host_sample)
+    }
+
     /// Run a single non-blocking scheduling tick for `request`.
     ///
     /// Returns `Ok(None)` when the request is held by current occupancy or policy
