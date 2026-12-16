@@ -93,6 +93,9 @@ run its full path, such as `skippy models download --help`.
 | `--prefix-cache-checkpoint-ram SIZE` | Set the native L1 recurrent-checkpoint budget. The default is 1 GiB. |
 | `--prefix-cache-ram SIZE` | Set the separate L2 host-RAM budget for disk fills. Use `off` to disable L2. |
 | `--prefix-cache-delta-capture` | Capture only the tokens beyond the longest durable ancestor of a prefix when writing it to disk. On by default; pass `--prefix-cache-delta-capture=false` to re-export the whole prefix. |
+| `--prefix-cache-turn-persistence MODE` | When a finished turn's prefix is captured to disk: `idle` (default), `turn-end` (also at once when a turn completes), or `off`. |
+| `--prefix-cache-turn-persist-min-tokens N` | Shortest finished turn a turn-end capture takes. Defaults to `--prefix-cache-min-tokens`. |
+| `--prefix-cache-turn-persist-budget SIZE` | Largest finished turn a turn-end capture takes, as an IEC size. Defaults to 1 GiB. |
 | `--mmproj PATH` | Select a multimodal projector GGUF. By default, Skippy looks for a matching installed projector. |
 | `--speech-device DEVICE` | ggml backend device for a Whisper speech model: `auto` (default) uses the first GPU when one exists, `cpu` the CPU, or a backend name such as `MTL0`. |
 | `--speech-lanes N` | Maximum concurrent transcriptions for a Whisper speech model; each holds its own decoder state. Defaults to 2. |

@@ -103,6 +103,16 @@ is evicted, and a write whose earlier record is missing is refused. Models
 whose attention includes a sliding-window component are always captured
 whole. Set `prefix_cache_delta_capture = false` to write whole prefixes.
 
+Capture normally waits for an idle runtime. On a busy server, set
+`prefix_cache_turn_persistence = "turn-end"` to also capture the prefix of each
+finished assistant turn at once, so the next turn of the same conversation
+restores from disk even after the resident entry is evicted. Turns shorter
+than `prefix_cache_turn_persist_min_tokens` (default:
+`prefix_cache_min_tokens`), turns the disk tier already holds in full, and
+turns whose whole-prefix size exceeds `prefix_cache_turn_persist_budget`
+(default: 1 GiB) are left to the idle capture. `"off"` never captures, while
+restore from existing records keeps working.
+
 Bound finished requests' attention retention with
 `--prefix-cache-retention-tokens` (16,384 by default), and bound entries with
 `--prefix-cache-max-entries`. These limits do not enlarge an individual
@@ -139,6 +149,9 @@ status, matched prefix tokens, suffix prefill tokens, and restore source.
 | `prefix_cache_retention_tokens` | Bound attention cells retained after requests finish |
 | `prefill_admission` | Cooperatively batch uncached suffixes, or serialize their prefill |
 | `prefix_cache_delta_capture` | Capture only the tokens beyond the longest durable ancestor of a prefix when writing it to disk. Default `true`; `false` re-exports the whole prefix. |
+| `prefix_cache_turn_persistence` | When a finished turn's prefix is captured to disk: `idle` (default), `turn-end` (also at once when a turn completes), or `off`. |
+| `prefix_cache_turn_persist_min_tokens` | Shortest finished turn a turn-end capture takes. Defaults to `prefix_cache_min_tokens`. |
+| `prefix_cache_turn_persist_budget` | Largest finished turn a turn-end capture takes. Defaults to 1 GiB. |
 | `prefix_cache_min_tokens` | Avoid recording prefixes below a token threshold |
 | `prefix_cache_stride_tokens` | Set shared-prefix checkpoint spacing |
 | `kv_cache_type_k`, `kv_cache_type_v` | Choose live key/value precision |

@@ -180,3 +180,17 @@ readable), the idle capture exports only the attention rows beyond the longest
 ancestor when `kv_cache.delta_capture` is on (the default), and a chained
 record skips L2 promotion because L2 admits fills under a whole-payload
 digest. Pages with a sliding-window component are captured whole.
+
+2026-12-17: turn-end persistence is implemented on `feat/kv-persist-on-turn`
+(stacked on `feat/kv-append-only-records`). `kv_cache.turn_persistence`
+(`--prefix-cache-turn-persistence`) selects `idle` (the default: captures only
+between requests), `turn-end` (the last post-decode checkpoint of a request
+also offers its resident prefix as a preferred capture, so it runs ahead of
+idle work and while other requests are active), or `off` (no capture is ever
+offered; restore is unchanged). A turn is offered only when it is at least
+`turn_persist_min_tokens` long (default `min_tokens`), its whole-prefix size
+estimate fits `turn_persist_budget_bytes` (default 1 GiB), and the disk tier
+does not already hold it; otherwise it is left to the idle capture. With
+delta capture on, the turn-end record chains onto the previous turn's record
+and writes only the new tokens. The device tests and the
+`lanes4-sharegpt-turn-end` harness pair are added but not yet run.
