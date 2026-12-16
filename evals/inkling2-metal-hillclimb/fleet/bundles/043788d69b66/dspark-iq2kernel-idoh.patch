@@ -1,0 +1,29 @@
+diff --git a/ggml/src/ggml-metal/kernels/mul_mv.metal b/ggml/src/ggml-metal/kernels/mul_mv.metal
+--- a/ggml/src/ggml-metal/kernels/mul_mv.metal	2026-12-16 13:33:46
++++ b/ggml/src/ggml-metal/kernels/mul_mv.metal	2026-12-16 13:33:46
+@@ -3948,6 +3948,12 @@
+ IQ2V_KERNEL(f4c, oh, 2)
+ IQ2V_KERNEL(mkc, nobal, false)
+ IQ2V_KERNEL(mkc, bal, true)
++IQ2V_KERNEL(f16t, oh, 2)
++IQ2V_KERNEL(f16c, oh, 2)
++IQ2V_KERNEL(mk, oh, 2)
++IQ2V_KERNEL(mkc, oh, 2)
++IQ2V_KERNEL(f4t, oh, 2)
++IQ2V_KERNEL(g64, oh, 2)
+ 
+ #undef IQ2V_KERNEL
+ 
+@@ -5666,6 +5672,12 @@
+ IQ2V_ID(rm, oh)
+ IQ2V_ID(g64m, oh)
+ IQ2V_ID(f4c, oh)
++IQ2V_ID(f16t, oh)
++IQ2V_ID(f16c, oh)
++IQ2V_ID(mk, oh)
++IQ2V_ID(mkc, oh)
++IQ2V_ID(f4t, oh)
++IQ2V_ID(g64, oh)
+ 
+ #undef IQ2V_ID
+ template [[host_name("kernel_mul_mv_id_iq2_xs_f32")]]  kernel kernel_mul_mv_id_t kernel_mul_mv_id<mmv_fn<kernel_mul_mv_iq2_xs_f32_disp<ggml_metal_kargs_mul_mv>>>;
