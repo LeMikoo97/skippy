@@ -28,6 +28,7 @@ mod tests {
             shared_prefix_stride_tokens: 128,
             shared_prefix_record_limit: 2,
             prefill_admission: Default::default(),
+            delta_capture: true,
             retention: Default::default(),
         };
         assert_eq!(checkpoint_budget(&cache), DEFAULT_CHECKPOINT_BYTES);

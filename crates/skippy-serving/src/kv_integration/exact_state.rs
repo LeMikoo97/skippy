@@ -1167,7 +1167,9 @@ impl KvStageIntegration {
         if resident {
             self.rewarm_resident_prefix(runtime, session_id, identity, tokens)?;
         }
-        let l2_promotion_digest = if fill.cachegen_kv {
+        // L2 admits a fill under the key its whole payload hashes to; a chained
+        // record is keyed by its chain digest instead, so it stays on disk.
+        let l2_promotion_digest = if fill.cachegen_kv || fill.chained {
             None
         } else {
             self.l2.as_ref().and_then(|l2| {
@@ -1408,6 +1410,7 @@ mod tests {
             native_kv_passthrough: true,
             cachegen_kv: false,
             kv_decoded_bytes: desc.payload_bytes,
+            manifest_version: skippy_cache::MANIFEST_VERSION,
         }
     }
 

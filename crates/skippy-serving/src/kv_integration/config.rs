@@ -366,6 +366,7 @@ impl KvStageIntegration {
             checkpoint_policy,
             shared_checkpoint_align: shared_checkpoint_align(config),
             prefill_admission,
+            delta_capture: cache_config.delta_capture,
             inflight_records,
             resident_config,
             retention: cache_config.retention,
@@ -446,17 +447,6 @@ impl KvStageIntegration {
 const DEFAULT_L3_BUDGET_BYTES: u64 = 32 * 1024 * 1024 * 1024;
 const DEFAULT_L3_MINIMUM_FREE_BYTES: u64 = 16 * 1024 * 1024 * 1024;
 const L3_SEGMENT_BYTES: usize = 8 * 1024 * 1024;
-/// Cap on rows per segment.
-///
-/// Windows are the dedupe granularity: a turn leaves a partial window in every
-/// run, and those rows are rewritten next turn, so amplification is roughly
-/// `1 + (tokens_so_far mod window) / new_tokens`. Measured on an M4 mini with
-/// 2000-token base and 300-token turns: 512 rows gives 1.92x over the soak
-/// (worst turn 2.55x) and misses §13.4's 1.2x gate; 128 rows gives 1.18x with
-/// no margin; 64 rows gives 1.07x (worst turn 1.17x). The cost of the smaller
-/// window is segment count, which is why it is capped rather than shrunk
-/// further.
-const L3_MAX_WINDOW_ROWS: u64 = 64;
 
 fn l3_manager_from_env(config: &StageConfig) -> Result<Option<L3CacheManager>> {
     let Ok(root) = std::env::var("SKIPPY_L3_DIR") else {
@@ -616,11 +606,16 @@ pub(super) fn kv_page_geometry(
     }
     // The window must depend only on the model's shape, never on this entry's
     // token count, or the boundaries move between turns and nothing dedupes.
+    // Its cap is the dedupe granularity: a turn leaves a partial window in
+    // every run, and those rows are rewritten next turn, so amplification is
+    // roughly `1 + (tokens_so_far mod window) / new_tokens`. Measured on an
+    // M4 mini with 2000-token base and 300-token turns: 512 rows gives 1.92x
+    // over the soak (worst turn 2.55x) and misses §13.4's 1.2x gate; 128 rows
+    // gives 1.18x with no margin; 64 rows gives 1.07x (worst turn 1.17x). The
+    // cost of the smaller window is segment count, which is why the cap is 64
+    // rows rather than a smaller one.
     let widest = blocks.iter().map(|block| block.stride).max()?;
-    let window_rows = (L3_SEGMENT_BYTES as u64 / widest.max(1))
-        .clamp(1, L3_MAX_WINDOW_ROWS)
-        .next_power_of_two()
-        .min(L3_MAX_WINDOW_ROWS);
+    let window_rows = PayloadGeometry::window_tokens(widest, L3_SEGMENT_BYTES as u64);
     let geometry = PayloadGeometry {
         blocks,
         rows,
@@ -635,6 +630,25 @@ pub(super) fn kv_page_geometry(
         tail_bytes: tail,
         ..geometry
     })
+}
+
+/// The page descriptor of the tokens from `from_token` to the end of `desc`:
+/// the same layout over the rows a delta capture holds.
+pub(super) fn kv_range_descriptor(
+    desc: &RuntimeKvPageDesc,
+    from_token: u64,
+) -> Option<RuntimeKvPageDesc> {
+    if desc.token_count == 0 {
+        return None;
+    }
+    let bytes_per_token = desc.payload_bytes / desc.token_count;
+    let mut range = desc.clone();
+    range.token_start = desc.token_start.checked_add(from_token)?;
+    range.token_count = desc.token_count.checked_sub(from_token)?;
+    range.payload_bytes = desc
+        .payload_bytes
+        .checked_sub(from_token.checked_mul(bytes_per_token)?)?;
+    Some(range)
 }
 
 fn emit_cache_disabled_warning(config: &StageConfig, reason: &str) {
@@ -805,6 +819,7 @@ fn store_exact_radix_record_with_codec(
         extra,
         namespace,
         token_ids,
+        chain: None,
         l3_cost,
     });
     if write_through_l3 && let Some(l3) = l3 {
@@ -940,6 +955,7 @@ pub(super) fn effective_cache_config(config: &StageConfig) -> Option<StageKvCach
         shared_prefix_stride_tokens,
         shared_prefix_record_limit,
         prefill_admission: Default::default(),
+        delta_capture: true,
         retention: Default::default(),
     })
 }
@@ -1620,6 +1636,7 @@ mod tests {
             shared_prefix_stride_tokens: 1,
             shared_prefix_record_limit: 1,
             prefill_admission: Default::default(),
+            delta_capture: true,
             retention: Default::default(),
         });
         config
@@ -1658,6 +1675,7 @@ mod reserved_admission_harness {
                 shared_prefix_stride_tokens: 1,
                 shared_prefix_record_limit: 0,
                 prefill_admission: Default::default(),
+                delta_capture: true,
                 retention: Default::default(),
             }),
             ..StageConfig::default()

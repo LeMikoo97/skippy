@@ -37,6 +37,34 @@ impl AttentionCapture {
         Ok(parts.map(|parts| Self { page, parts }))
     }
 
+    /// Capture only the tokens from `range.token_start` to the end of `full`,
+    /// as the runtime describes that range. Only a single-component page can
+    /// be captured in part: its cells are position-stable, so the rows a range
+    /// skips are the bytes an earlier record of the same prefix holds. A
+    /// composite page carries a sliding-window component that reuses rows as
+    /// they fall out of the window, so its rows below a position do not stay
+    /// resident and a range of it is not a suffix of an earlier capture; it is
+    /// captured whole.
+    pub(super) fn new_range(
+        full: RuntimeKvPageDesc,
+        range: RuntimeKvPageDesc,
+        step_bytes: u64,
+    ) -> Result<Option<Self>> {
+        let full_end = full.token_start.checked_add(full.token_count);
+        if full.has_sliding_window_component()
+            || range.token_start <= full.token_start
+            || range.token_start.checked_add(range.token_count) != full_end
+        {
+            return Ok(None);
+        }
+        full.validate_payload(usize::try_from(full.payload_bytes)?)?;
+        let part = KvCaptureChunks::try_new(range.clone(), step_bytes);
+        Ok(part.map(|part| Self {
+            page: range,
+            parts: vec![(None, part)],
+        }))
+    }
+
     pub(super) fn step(
         &mut self,
         runtime: &mut RuntimeState,
@@ -370,5 +398,60 @@ mod tests {
         assert!(chunks.append(bad).is_err());
         assert_eq!(chunks.next_range(), Some(64..66));
         assert!(chunks.assemble().is_err());
+    }
+
+    #[test]
+    fn a_range_capture_holds_only_the_suffix_rows() {
+        let full = descriptor(false);
+        let range = RuntimeKvPageDesc {
+            token_start: 66,
+            token_count: 1,
+            payload_bytes: 6,
+            ..full.clone()
+        };
+        let mut capture = AttentionCapture::new_range(full, range.clone(), 12)
+            .unwrap()
+            .expect("a plain KV page captures in range");
+        assert_eq!(capture.byte_len(), 6);
+        let part = &mut capture.parts[0].1;
+        assert_eq!(part.next_range(), Some(66..67));
+        part.append(RuntimeKvPage {
+            desc: range,
+            payload: [&[14, 15][..], &[26, 27, 28], &[32]].concat(),
+        })
+        .unwrap();
+        assert_eq!(capture.assemble().unwrap(), [14, 15, 26, 27, 28, 32]);
+    }
+
+    #[test]
+    fn a_range_capture_refuses_composite_pages_and_non_suffix_ranges() {
+        // A sliding-window composite page is marked by its codec, whatever
+        // its components describe.
+        let composite = RuntimeKvPageDesc {
+            codec: 2,
+            version: 2,
+            component_count: 2,
+            components: Box::new([Default::default(); 2]),
+            ..descriptor(false)
+        };
+        assert!(composite.has_sliding_window_component());
+        let range = RuntimeKvPageDesc {
+            token_start: 66,
+            token_count: 1,
+            payload_bytes: 6,
+            ..composite.clone()
+        };
+        assert!(
+            AttentionCapture::new_range(composite, range, 2)
+                .unwrap()
+                .is_none()
+        );
+        let full = descriptor(false);
+        let whole = full.clone();
+        assert!(
+            AttentionCapture::new_range(full, whole, 12)
+                .unwrap()
+                .is_none()
+        );
     }
 }

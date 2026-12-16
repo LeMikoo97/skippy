@@ -15,6 +15,7 @@ fn pending(token: i32, bytes: usize) -> PendingDurableSpill {
         namespace: "native-test".into(),
         token_ids: vec![token],
         native_raw: true,
+        chain: None,
         l3_cost: None,
     }
 }
@@ -103,4 +104,30 @@ fn native_spill_blocked_and_refused_write_retains_then_releases_credits() {
             .unwrap()
             .is_none()
     );
+}
+
+#[test]
+fn native_spill_whose_chain_and_payload_disagree_writes_nothing() {
+    let root = std::env::temp_dir()
+        .join("skippy-server-l3-tests")
+        .join(format!("chained-native-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let tier = L3Tier::open(&root, 16 << 20, "blake3:test-tier".to_string(), 4096).unwrap();
+    let mut chained = pending(1, 64);
+    chained.chain = Some(skippy_cache::ChainRef {
+        parent_payload_digest: "0".repeat(64),
+        parent_token_count: 1,
+        parent_version: skippy_cache::MANIFEST_VERSION,
+    });
+    assert!(matches!(
+        spill_exact_record_to_l3(&tier, false, chained),
+        SpillOutcome::SkippedOrFailed
+    ));
+    assert!(
+        tier.locate_longest("native-test", &[1], 1)
+            .unwrap()
+            .is_none(),
+        "no record is published for a chain the payload does not extend"
+    );
+    let _ = std::fs::remove_dir_all(root);
 }

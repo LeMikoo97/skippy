@@ -55,6 +55,7 @@ pub(super) fn prefix_cache_test_config() -> StageConfig {
             shared_prefix_stride_tokens: 128,
             shared_prefix_record_limit: 2,
             prefill_admission: Default::default(),
+            delta_capture: true,
             retention: Default::default(),
         }),
         native_mtp_enabled: true,

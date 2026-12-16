@@ -120,6 +120,7 @@ pub(super) fn recurrent_test_backend_with_lanes(
             shared_prefix_stride_tokens: 1,
             shared_prefix_record_limit: 0,
             prefill_admission: Default::default(),
+            delta_capture: true,
             retention: Default::default(),
         }),
         native_mtp_enabled: false,

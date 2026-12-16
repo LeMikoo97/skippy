@@ -188,6 +188,9 @@ pub struct KvStageIntegration {
     /// on the stride grid.
     pub(crate) shared_checkpoint_align: NonZeroU64,
     pub(crate) prefill_admission: scheduling::CacheSchedulingPolicy,
+    /// Capture only the tokens beyond the longest durable ancestor of a
+    /// prefix; off re-exports the whole prefix.
+    pub(crate) delta_capture: bool,
     pub(crate) inflight_records: Arc<Mutex<BTreeSet<String>>>,
     pub(crate) resident_config: ResidentCacheConfig,
     /// What finished requests may keep resident beyond the active sessions.

@@ -116,6 +116,7 @@ mod tests {
                 shared_prefix_stride_tokens: 32,
                 shared_prefix_record_limit: 2,
                 prefill_admission: Default::default(),
+                delta_capture: true,
                 retention: Default::default(),
             }),
             native_mtp_enabled: true,
@@ -178,6 +179,7 @@ mod checkpoint_matching_tests {
                 shared_prefix_stride_tokens: 128,
                 shared_prefix_record_limit: 2,
                 prefill_admission: Default::default(),
+                delta_capture: true,
                 retention: Default::default(),
             }),
             ..StageConfig::default()
