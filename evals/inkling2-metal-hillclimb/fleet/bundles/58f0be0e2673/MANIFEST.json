@@ -2,8 +2,8 @@
  "bundle": "58f0be0e2673",
  "candidate": "m6bns-c16-m6b",
  "chunks": 12,
- "closeout_tools": "recovery-src/make-closeout-c15.py (ML pending the export) and recovery-src/test-closeout-c15.py (synthetic test PASS 2026-12-16T09:46Z, dry and write mode, KEPT | NOISE | FALSIFIED on both nodes)",
- "closeout_written_utc": "2026-12-16T10:37:27Z",
+ "closeout_tools": "tools/m6bns_unfused.py (reader, id pattern corrected before the first read), tools/decide_c16.py (selftest OK; not reached: the reading is INVALID), recovery-src/explore_c16.py (EXPLORATORY structure read, recovery-src/explore-c16-1522Z.txt), recovery-src/entry-m6bns-c16.md (Part B), the trail row c16 (round 48)",
+ "closeout_written_utc": "2026-12-16T15:33:48Z",
  "derived_from": "b4545b536a96",
  "digests": {
   "sha256_b64": "58f0be0e26733debe59c9646c83cf6cb3ae138e7aa46921967207f227f60c660",
@@ -63,7 +63,11 @@
  "harness_sha256_base": "bb206545ee64b985498ca7364d2d69aadcd20ac986d05e133366752c13e921f3",
  "job": null,
  "job_name": "skippy-inkling2-m6bns-c16-m6b-58f0be0e2673",
- "manifest_updated_utc": "2026-12-16T10:39:10Z",
+ "jobs": [
+  "job_cq8ejt68qhkq13k INVALID (not measured) 2026-12-16T14:06:01Z",
+  "job_k7v24rkwh3x7hnq INVALID (not measured) 2026-12-16T15:11:50Z"
+ ],
+ "manifest_updated_utc": "2026-12-16T15:33:48Z",
  "new_env": "PLANNED (final text in the spec tool): the A/B arms unchanged (old; kept = the round-42 kept env with the c6 switch); one extra arm unf = the kept env plus SKIPPY_PIPELAT=1 SKIPPY_OPUNFUSED=1 at depth 0",
  "new_patch_mtime": 1797409197,
  "part_a_amendment_heading": "## Round 47 (AMENDMENT, registered before any spec and before any submit, written 2026-12-16T08:06:05Z) - the M6 no-speculation climb (M6B-NS), round c15: the patch is self-contained against the pinned tuning file - the lab kept stack carries no measurement switch (the switch, the pick logging and the family-11 row are worktree-only, RECORDED ONLY); V4 corrected",
@@ -74,7 +78,7 @@
  "patch_hunks": 3,
  "patch_note": "SELF-CONTAINED against the pinned ggml-metal-tuning.cpp (the lab kept stack has no switch): ADDS the includes <cstdio>, <cstdlib>, <mutex>, the pick logging FA_VEC_PICK (one line per distinct lookup key) and the measurement switch GGML_METAL_FA_VEC_CFG=<Q>,<NE> acting on the DECODE lookup key only (q4_0, head 128, KV bucket 2, batch bucket 0) with the proof line FA_VEC_CFG q=<n> ne=<n> ne11=<n>; NO table row; with the switch unset no pick differs from the table (print-only evidence); no arithmetic change",
  "patch_sha256": "3ebf286c71adadfd3c303a4487b6d9dbd697848271d28542cd0fe32cbb294991",
- "preliminary": true,
+ "preliminary": false,
  "queue_sha256": {
   "0033-models-batch-inkling2-ctrl-gf.patch": "cf7612626d3537902aece1e707cb85674703e487e9707897f72630935d6c0ced",
   "0034-models-batch-inkling2-attn-projections.patch": "d7fe7ecd9510ea2c738b12785e2ae603e612373bdd84aa6c6c97d288c4a2286c",
@@ -118,10 +122,10 @@
  "reading_tool": "tools/m6bns_unfused.py (selftest OK before the spec)",
  "rev": "c1d8ffcd8c68c0b7666d958433dae934348e8bd9",
  "round": "m6bns-c16",
- "spec": "recovery-src/specs/m6bns-c15-m6b.json",
+ "spec": "recovery-src/specs/m6bns-c16-m6b-r2.json (r2; the first: recovery-src/specs/m6bns-c16-m6b.json)",
  "spec_sha256": "7f6a7280de09565c4fec623e397f481e1d736d4168e26b100a2a9abf2af9ddf2",
- "status": "PRELIMINARY: the round-48 bundle (M6B-NS c16, the unfused-dispatch structure profile); Part A not yet registered; supersedes b4545b536a96 for this round only (nothing is kept or reverted by a profile)",
- "status_at_submission": "SUBMITTED once 2026-12-16T09:07:41Z: job_cbdct01xa52b6j6 (queued at submit; RUNNING since 09:07:43Z Dec 16 on the M6 b macmini-2x4jx1; never submitted twice - a re-run is jy rerun, only on an INVALID reading). Before that GATED: local gate-m6c15b PASS 2026-12-16T08:23:24Z (harness rc 0, ids identical, every proof line as the amended V4). The reader, the submit tool and the close-out scripts are written; the close-out follows when the job ends.",
+ "status": "NOT MEASURED 2026-12-16T15:19:56Z: round 48 (M6B-NS c16, the unfused-dispatch structure profile) closed by the registered rule - job_cq8ejt68qhkq13k (the M6 a, 13:18:06Z-14:06:01Z Dec 16) ran no instrumented arm (the spec INKLING2_DEPTH_SWEEP empty); the revised r2 spec (INKLING2_DEPTH_SWEEP 0, amendment registered 14:36:29Z) job_k7v24rkwh3x7hnq (the M6 b, 14:37:34Z-15:11:50Z Dec 16) ran the arm but printed no OPUNFUSEDCTX line (printed after the pipe flush clears pipe_t0 - INFERRED); the registered reader reads INVALID by V1 for both; no result file, no MLflow run; the standing number stays 33.510; the bundle is not a kept state (a PROFILE round)",
+ "status_at_submission": "SUBMITTED once 13:18:03Z Dec 16: job_cq8ejt68qhkq13k (the first spec, gate-m6c16 PASS 13:04:29Z; INVALID: no instrumented arm); the revised spec r2 submitted once 14:37:30Z Dec 16: job_k7v24rkwh3x7hnq (gate-m6c16r2 PASS 14:35:19Z; INVALID by V1: no OPUNFUSEDCTX line)",
  "submit_tool": "tools/submit_m6bns_c15.py (dry run clean, then ONE --write; record recovery-src/m6bns-c15-m6b-submit.json)",
  "submitted_utc": "2026-12-16T09:07:41Z"
 }

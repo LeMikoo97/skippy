@@ -253,7 +253,7 @@ def main():
     log = None
     if '--log' in args:
         i = args.index('--log'); log = args[i + 1]; del args[i:i + 2]
-    assert len(args) == 1 and re.fullmatch(r'job_[0-9a-z]{16}', args[0]), __doc__
+    assert len(args) == 1 and re.fullmatch(r'job_[0-9a-z]{15,16}', args[0])   # 2026-12-16T15:18Z: lab ids have 15 or 16 characters after job_ (job_k7v24rkwh3x7hnq has 15); an argument-pattern fix BEFORE the first read of any job - nothing of V1-V3 touched, __doc__
     job = args[0]
     log = log or ROOT + '/job-logs/%s.log' % job
     res = read(log)
