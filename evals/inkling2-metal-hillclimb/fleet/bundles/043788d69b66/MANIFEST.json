@@ -113,5 +113,5 @@
  "round": "m6bns-c14",
  "spec": "recovery-src/specs/m6bns-c14-m6b.json",
  "spec_sha256": "76a5d951b5b10fcfdaacccc8dfa7b8ce1c101ce5ffcbd6986767639a090df5f8",
- "status": "SUBMITTED 2026-12-16T02:48:31Z: job job_y371cx94gpkz5gt (queued at submit); local gate r34-local/gate-m6c14 PASSED 2026-12-16T02:44:33Z (first run, seven cells, no arm withdrawn); reading owing until the job ends"
+ "status": "MEASURED 2026-12-16T04:48Z: job job_y371cx94gpkz5gt ended 04:37:08Z Dec 16 SUCCEEDED on the M6 b - FALSIFIED: no owner/helper arm passes the bar against the kept arm (f16t_oh -35.833, f16c_oh -33.885, mk_oh -23.276, mkc_oh -12.928, f4t_oh -4.423, g64_oh -1.121 pct); result record/results/m6bns-c14-m6b-043788d69b66.json; RECORDED ONLY, the patch is not kept; previously: SUBMITTED 2026-12-16T02:48:31Z: job job_y371cx94gpkz5gt (queued at submit); local gate r34-local/gate-m6c14 PASSED 2026-12-16T02:44:33Z (first run, seven cells, no arm withdrawn); reading owing until the job ends"
 }
