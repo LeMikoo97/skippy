@@ -21,8 +21,15 @@
     {{- "<|end_message|>" -}}
 {%- endmacro -%}
 
+{%- set deferred_names = deferred_tool_names if deferred_tool_names is defined and deferred_tool_names is not none else [] -%}
 {%- set discoveries = deferred_tools_by_call_id if deferred_tools_by_call_id is defined and deferred_tools_by_call_id is not none else {} -%}
-{#- Each bound definition is filed under its name once, so a discovery looks its definitions up instead of scanning for them. -#}
+{#- Each deferred name and each bound definition is filed under its name once, so a tool is
+    classified by lookup and a discovery looks its definitions up instead of scanning for them. -#}
+{%- set deferred_pairs = namespace(pairs=[]) -%}
+{%- for name in deferred_names -%}
+    {%- set _ = deferred_pairs.pairs.append([name, true]) -%}
+{%- endfor -%}
+{%- set deferred = dict(deferred_pairs.pairs) -%}
 {%- set bound_pairs = namespace(pairs=[]) -%}
 {%- for id in discoveries -%}
     {%- for name in discoveries[id] -%}
@@ -40,7 +47,7 @@
             "parameters": (fn.parameters if fn.parameters is defined and fn.parameters else {}),
             "type": (tool.type if tool.type is defined and tool.type else "function"),
         } -%}
-        {%- if spec.name in bound -%}
+        {%- if spec.name in deferred and spec.name in bound -%}
             {%- set _ = bound[spec.name].append(spec) -%}
         {%- else -%}
             {%- set _ = standing.specs.append(spec) -%}
