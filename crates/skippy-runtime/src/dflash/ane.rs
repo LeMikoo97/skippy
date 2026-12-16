@@ -2,7 +2,7 @@
 
 use std::path::Path;
 use std::ptr::{self, NonNull};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use anyhow::{Context, Result, bail};
 use skippy_ane::dflash::{AneDraft, OutputHeadProjector, PairedGguf};
@@ -279,6 +279,6 @@ pub(super) fn open_ane_draft(
         mrope: false,
         layout: BlockLayout::BonusAnchor,
         batch: DraftBatch::default(),
-        ane: Some(Arc::new(Mutex::new(ane))),
+        ane: Some(Arc::new(ane)),
     })
 }

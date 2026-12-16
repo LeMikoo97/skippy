@@ -188,12 +188,11 @@ pub(crate) struct DFlashDraft {
     layout: BlockLayout,
     batch: DraftBatch,
     #[cfg(target_os = "macos")]
-    ane: Option<Arc<Mutex<AneDraft>>>,
+    ane: Option<Arc<AneDraft>>,
 }
 
-// The draft model, context, and Core ML states are only touched behind the
-// owning Mutex. Skippy serializes target-context use on the runtime worker,
-// including every prediction that uses a Core ML state.
+// The native draft model and context are only touched behind the owning Mutex,
+// while `AneDraft` manages per-lane and execution-scratch synchronization internally.
 unsafe impl Send for DFlashDraft {}
 
 impl DFlashDraft {
@@ -466,7 +465,7 @@ impl DFlashDraft {
         if self.ane.is_some() {
             let features = self.gather_features(first_row, positions, remote)?;
             if let Some(ane) = self.ane.as_ref() {
-                return lock_ane(ane).ingest(seq_id, &features, positions);
+                return ane.ingest(seq_id, &features, positions);
             }
         }
         let layers = self.feature_layers(first_row, positions.len(), remote)?;
@@ -552,7 +551,7 @@ impl DFlashDraft {
         }
         #[cfg(target_os = "macos")]
         if let Some(ane) = self.ane.as_ref() {
-            return lock_ane(ane).ingest(seq_id, features, positions);
+            return ane.ingest(seq_id, features, positions);
         }
         let row_len = features.len() / positions.len();
         self.inject_rows(seq_id, positions, |row| {
@@ -590,7 +589,7 @@ impl DFlashDraft {
     pub(crate) fn truncate(&mut self, seq_id: i32, position: i32) {
         #[cfg(target_os = "macos")]
         if let Some(ane) = self.ane.as_ref() {
-            lock_ane(ane).truncate(seq_id, position);
+            ane.truncate(seq_id, position);
             return;
         }
         if let Some(ctx) = self.native_ctx {
@@ -603,7 +602,7 @@ impl DFlashDraft {
     fn clear_all(&mut self) {
         #[cfg(target_os = "macos")]
         if let Some(ane) = self.ane.as_ref() {
-            lock_ane(ane).clear_all();
+            ane.clear_all();
             return;
         }
         if let Some(ctx) = self.native_ctx {
@@ -615,7 +614,7 @@ impl DFlashDraft {
     pub(crate) fn clear(&mut self, seq_id: i32) {
         #[cfg(target_os = "macos")]
         if let Some(ane) = self.ane.as_ref() {
-            lock_ane(ane).clear(seq_id);
+            ane.clear(seq_id);
             return;
         }
         if let Some(ctx) = self.native_ctx {
@@ -639,7 +638,6 @@ impl DFlashDraft {
         }
         #[cfg(target_os = "macos")]
         if let Some(ane) = self.ane.as_ref() {
-            let mut ane = lock_ane(ane);
             ane.truncate(seq_id, anchor_position);
             return ane.propose(seq_id, anchor_position, anchor, draft_tokens);
         }
@@ -1024,7 +1022,7 @@ pub enum PreparedDFlashPropose {
 /// Self-contained ANE DFlash proposal inputs safe to run outside `RuntimeState`.
 pub struct PreparedAneDFlashPropose {
     #[cfg(target_os = "macos")]
-    ane: Arc<Mutex<AneDraft>>,
+    ane: Arc<AneDraft>,
     #[cfg(not(target_os = "macos"))]
     _uninhabited: std::convert::Infallible,
     _model_owner: Option<Arc<crate::native::StageModelInner>>,
@@ -1056,8 +1054,8 @@ pub enum ExecutedAneDFlashPropose {
 
 impl PreparedAneDFlashPropose {
     /// Executes the prepared ANE draft proposal without holding `RuntimeState`.
-    /// Acquires the `AneScheduler` slot before locking `AneDraft` so lane
-    /// cleanup on other threads never blocks behind scheduler queuing.
+    /// Acquires the `AneScheduler` slot before checking out `AneDraft` execution
+    /// scratch or lane state, and runs host output-head projection outside both.
     pub fn execute(&self, cancel: Option<&AtomicBool>) -> ExecutedAneDFlashPropose {
         #[cfg(target_os = "macos")]
         {
@@ -1068,24 +1066,23 @@ impl PreparedAneDFlashPropose {
             }
             let propose_started = Instant::now();
             #[cfg(feature = "ane-scheduler")]
-            let outcome = {
-                let (scheduler, request) = {
-                    let ane = lock_ane(&self.ane);
-                    (Arc::clone(ane.scheduler()), ane.ane_request())
-                };
-                let grant =
-                    match skippy_ane::dflash::schedule_ane_grant(&scheduler, request, cancel) {
-                        Ok(grant) => grant,
-                        Err(error) => {
-                            if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
-                                return ExecutedAneDFlashPropose::Cancelled;
-                            }
-                            return ExecutedAneDFlashPropose::Failed {
-                                error: format!("{error:#}"),
-                                propose_us: elapsed_us(propose_started),
-                            };
+            let pending_result = {
+                let grant = match skippy_ane::dflash::schedule_ane_grant(
+                    self.ane.scheduler(),
+                    self.ane.ane_request(),
+                    cancel,
+                ) {
+                    Ok(grant) => grant,
+                    Err(error) => {
+                        if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+                            return ExecutedAneDFlashPropose::Cancelled;
                         }
-                    };
+                        return ExecutedAneDFlashPropose::Failed {
+                            error: format!("{error:#}"),
+                            propose_us: elapsed_us(propose_started),
+                        };
+                    }
+                };
                 if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
                     drop(grant);
                     return ExecutedAneDFlashPropose::Cancelled;
@@ -1097,40 +1094,36 @@ impl PreparedAneDFlashPropose {
                         propose_us: elapsed_us(propose_started),
                     };
                 };
-                let mut ane = lock_ane(&self.ane);
-                (
-                    ane.propose_with_grant(
-                        grant,
-                        Some(self.lane_generation),
-                        self.seq_id,
-                        position,
-                        self.anchor,
-                        self.max_tokens,
-                    ),
-                    ane,
+                self.ane.propose_ane_with_grant(
+                    grant,
+                    Some(self.lane_generation),
+                    self.seq_id,
+                    position,
+                    self.anchor,
+                    self.max_tokens,
                 )
             };
             #[cfg(not(feature = "ane-scheduler"))]
-            let outcome = {
+            let pending_result = {
                 let Ok(position) = i32::try_from(self.anchor_position) else {
                     return ExecutedAneDFlashPropose::Failed {
                         error: "anchor position exceeds i32".to_owned(),
                         propose_us: elapsed_us(propose_started),
                     };
                 };
-                let mut ane = lock_ane(&self.ane);
-                (
-                    ane.propose_direct(
-                        Some(self.lane_generation),
-                        self.seq_id,
-                        position,
-                        self.anchor,
-                        self.max_tokens,
-                    ),
-                    ane,
+                self.ane.propose_ane_direct(
+                    Some(self.lane_generation),
+                    self.seq_id,
+                    position,
+                    self.anchor,
+                    self.max_tokens,
                 )
             };
-            let (result, mut ane) = outcome;
+            let result = match pending_result {
+                Ok(Some(pending)) => pending.finish().map(Some),
+                Ok(None) => Ok(None),
+                Err(error) => Err(error),
+            };
             match result {
                 Ok(Some(proposal)) => ExecutedAneDFlashPropose::Tokens {
                     tokens: proposal.tokens,
@@ -1142,8 +1135,8 @@ impl PreparedAneDFlashPropose {
                     propose_us: elapsed_us(propose_started),
                 },
                 Err(error) => {
-                    if ane.lane_generation(self.seq_id).ok() == Some(self.lane_generation) {
-                        ane.clear(self.seq_id);
+                    if self.ane.lane_generation(self.seq_id).ok() == Some(self.lane_generation) {
+                        self.ane.clear(self.seq_id);
                     }
                     ExecutedAneDFlashPropose::Failed {
                         error: format!("{error:#}"),
@@ -1254,11 +1247,6 @@ impl DFlashSessionLink {
 /// leaving DFlash off until restart.
 fn lock_draft(draft: &Mutex<DFlashDraft>) -> MutexGuard<'_, DFlashDraft> {
     lock_recovering(draft, DFlashDraft::clear_all)
-}
-
-#[cfg(target_os = "macos")]
-fn lock_ane(ane: &Mutex<AneDraft>) -> MutexGuard<'_, AneDraft> {
-    lock_recovering(ane, AneDraft::clear_all)
 }
 
 fn lock_recovering<T>(mutex: &Mutex<T>, reset: impl FnOnce(&mut T)) -> MutexGuard<'_, T> {
@@ -1427,11 +1415,8 @@ impl StageSession {
                 }
                 let position =
                     i32::try_from(anchor_position).context("anchor position exceeds i32")?;
-                let lane_generation = {
-                    let mut ane_guard = lock_ane(&ane);
-                    ane_guard.truncate(link.seq_id, position);
-                    ane_guard.lane_generation(link.seq_id)?
-                };
+                ane.truncate(link.seq_id, position);
+                let lane_generation = ane.lane_generation(link.seq_id)?;
                 return Ok(PreparedDFlashPropose::PendingAne(
                     PreparedAneDFlashPropose {
                         ane,

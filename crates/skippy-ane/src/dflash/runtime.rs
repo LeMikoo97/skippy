@@ -2,10 +2,11 @@
 
 use std::collections::VecDeque;
 use std::fs::File;
+use std::ops::{Deref, DerefMut};
 use std::path::Path;
-use std::sync::Arc;
-#[cfg(feature = "ane-scheduler")]
-use std::sync::atomic::AtomicBool;
+use std::ptr::{self, NonNull};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicPtr, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -14,8 +15,8 @@ use memmap2::Mmap;
 use serde::Deserialize;
 #[cfg(feature = "ane-scheduler")]
 use skippy_ane_scheduler::ane_scheduler::{
-    AneAssignment, AneCostUnits, AneGrant, AneModelKey, AnePriority, AneRequest, AneScheduler,
-    AneWorkload,
+    AneAssignment, AneCostUnits, AneGrant, AneModelKey, AnePool, AnePriority, AneRequest,
+    AneScheduler, AneWorkload,
 };
 
 use super::gguf_rows::{GgufOutputHeadProjector, GgufRowMatrix, OutputHeadProjector};
@@ -24,17 +25,309 @@ use super::profile::DFlashProfile;
 #[path = "coreml.rs"]
 mod coreml;
 
-use coreml::{CoreMlDraft, OutputKind, PredictOutput, ProposeBucketSpec};
+#[cfg(test)]
+use coreml::MockCoreMlModels;
+use coreml::{
+    CoreMlExecScratch, CoreMlLaneState, CoreMlModels, OutputKind, PredictOutput, ProposeBucketSpec,
+};
 
 struct FeatureRow {
     position: i32,
     values: Vec<u16>,
 }
 
-struct Lane {
+struct WaiterGuard<'a>(&'a AtomicUsize);
+
+impl<'a> WaiterGuard<'a> {
+    fn enter(waiters: &'a AtomicUsize) -> Self {
+        waiters.fetch_add(1, Ordering::SeqCst);
+        Self(waiters)
+    }
+}
+
+impl Drop for WaiterGuard<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+#[cfg(not(feature = "ane-scheduler"))]
+struct DirectExecSlot<T: Send> {
+    ptr: AtomicPtr<T>,
+    waiters: AtomicUsize,
+    wait_lock: Mutex<()>,
+    wait_cv: Condvar,
+}
+
+#[cfg(not(feature = "ane-scheduler"))]
+// SAFETY: `ptr` uniquely owns a heap-allocated `T: Send` when non-null and grants
+// `&mut T` to at most one `DirectExecCheckout` at a time.
+unsafe impl<T: Send> Send for DirectExecSlot<T> {}
+
+#[cfg(not(feature = "ane-scheduler"))]
+// SAFETY: Concurrent callers claim `ptr` via `swap(null_mut(), SeqCst)` and coordinate
+// wait/wake via `waiters`, `wait_lock`, and `wait_cv` with `SeqCst` ordering.
+unsafe impl<T: Send> Sync for DirectExecSlot<T> {}
+
+#[cfg(not(feature = "ane-scheduler"))]
+struct DirectExecCheckout<'a, T: Send> {
+    slot: &'a DirectExecSlot<T>,
+    ptr: NonNull<T>,
+}
+
+#[cfg(not(feature = "ane-scheduler"))]
+impl<T: Send> Deref for DirectExecCheckout<'_, T> {
+    type Target = T;
+
+    fn deref(&self) -> &Self::Target {
+        // SAFETY: `ptr` was atomically taken from `slot.ptr`, giving exclusive access.
+        unsafe { self.ptr.as_ref() }
+    }
+}
+
+#[cfg(not(feature = "ane-scheduler"))]
+impl<T: Send> DerefMut for DirectExecCheckout<'_, T> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        // SAFETY: `ptr` was atomically taken from `slot.ptr` and `&mut self` is unique.
+        unsafe { self.ptr.as_mut() }
+    }
+}
+
+#[cfg(not(feature = "ane-scheduler"))]
+impl<T: Send> Drop for DirectExecCheckout<'_, T> {
+    fn drop(&mut self) {
+        self.slot.ptr.store(self.ptr.as_ptr(), Ordering::SeqCst);
+        if self.slot.waiters.load(Ordering::SeqCst) > 0 {
+            let _guard = self
+                .slot
+                .wait_lock
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            self.slot.wait_cv.notify_one();
+        }
+    }
+}
+
+#[cfg(not(feature = "ane-scheduler"))]
+impl<T: Send> DirectExecSlot<T> {
+    fn new(value: T) -> Self {
+        Self {
+            ptr: AtomicPtr::new(Box::into_raw(Box::new(value))),
+            waiters: AtomicUsize::new(0),
+            wait_lock: Mutex::new(()),
+            wait_cv: Condvar::new(),
+        }
+    }
+
+    fn checkout(&self) -> DirectExecCheckout<'_, T> {
+        if let Some(ptr) = NonNull::new(self.ptr.swap(ptr::null_mut(), Ordering::SeqCst)) {
+            return DirectExecCheckout { slot: self, ptr };
+        }
+        let _waiter = WaiterGuard::enter(&self.waiters);
+        let mut guard = self
+            .wait_lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let ptr = loop {
+            if let Some(ptr) = NonNull::new(self.ptr.swap(ptr::null_mut(), Ordering::SeqCst)) {
+                break ptr;
+            }
+            guard = self
+                .wait_cv
+                .wait(guard)
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+        };
+        drop(guard);
+        DirectExecCheckout { slot: self, ptr }
+    }
+}
+
+#[cfg(not(feature = "ane-scheduler"))]
+impl<T: Send> Drop for DirectExecSlot<T> {
+    fn drop(&mut self) {
+        let ptr = std::mem::replace(self.ptr.get_mut(), ptr::null_mut());
+        if !ptr.is_null() {
+            // SAFETY: `ptr` was allocated with `Box::into_raw` in `DirectExecSlot::new`
+            // and is non-null once no `DirectExecCheckout` borrows `self`.
+            unsafe { drop(Box::from_raw(ptr)) };
+        }
+    }
+}
+
+struct AneLane {
     pending: VecDeque<FeatureRow>,
     slots: Vec<Option<i32>>,
-    generation: u64,
+    coreml_state: CoreMlLaneState,
+}
+
+struct LaneSlot {
+    ptr: AtomicPtr<AneLane>,
+    generation: AtomicU64,
+    pending_clear: AtomicBool,
+    pending_truncate: AtomicI32,
+    waiters: AtomicUsize,
+    wait_lock: Mutex<()>,
+    wait_cv: Condvar,
+}
+
+// SAFETY: `ptr` uniquely owns one heap-allocated `AneLane` when non-null and grants
+// `&mut AneLane` to at most one caller at a time.
+unsafe impl Send for LaneSlot {}
+
+// SAFETY: Concurrent callers claim `ptr` atomically, coordinate wait/wake with
+// `waiters`/`wait_lock`/`wait_cv`, and coalesce non-blocking clears/truncates via
+// atomic pending flags drained on checkout/drop.
+unsafe impl Sync for LaneSlot {}
+
+struct CheckedOutLane<'a> {
+    slot: &'a LaneSlot,
+    coreml: &'a CoreMlModels,
+    ptr: NonNull<AneLane>,
+}
+
+impl Deref for CheckedOutLane<'_> {
+    type Target = AneLane;
+
+    fn deref(&self) -> &Self::Target {
+        // SAFETY: `ptr` was atomically taken from `slot.ptr`, giving exclusive access.
+        unsafe { self.ptr.as_ref() }
+    }
+}
+
+impl DerefMut for CheckedOutLane<'_> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        // SAFETY: `ptr` was atomically taken from `slot.ptr` and `&mut self` is unique.
+        unsafe { self.ptr.as_mut() }
+    }
+}
+
+impl Drop for CheckedOutLane<'_> {
+    fn drop(&mut self) {
+        self.slot.ptr.store(self.ptr.as_ptr(), Ordering::SeqCst);
+        self.slot.drain_pending(self.coreml);
+        if self.slot.waiters.load(Ordering::SeqCst) > 0 {
+            let _guard = self
+                .slot
+                .wait_lock
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            self.slot.wait_cv.notify_all();
+        }
+    }
+}
+
+impl LaneSlot {
+    fn new(lane: AneLane) -> Self {
+        Self {
+            ptr: AtomicPtr::new(Box::into_raw(Box::new(lane))),
+            generation: AtomicU64::new(0),
+            pending_clear: AtomicBool::new(false),
+            pending_truncate: AtomicI32::new(i32::MAX),
+            waiters: AtomicUsize::new(0),
+            wait_lock: Mutex::new(()),
+            wait_cv: Condvar::new(),
+        }
+    }
+
+    fn generation(&self) -> u64 {
+        self.generation.load(Ordering::Acquire)
+    }
+
+    fn has_pending(&self) -> bool {
+        self.pending_clear.load(Ordering::SeqCst)
+            || self.pending_truncate.load(Ordering::SeqCst) < i32::MAX
+    }
+
+    fn apply_pending(&self, lane: &mut AneLane, coreml: &CoreMlModels) {
+        let clear = self.pending_clear.swap(false, Ordering::AcqRel);
+        let truncate_pos = self.pending_truncate.swap(i32::MAX, Ordering::AcqRel);
+        if clear {
+            lane.coreml_state = coreml.new_lane_state();
+            lane.pending.clear();
+            lane.slots.fill(None);
+        } else if truncate_pos < i32::MAX {
+            lane.pending.retain(|row| row.position < truncate_pos);
+            for slot in &mut lane.slots {
+                if slot.is_some_and(|value| value >= truncate_pos) {
+                    *slot = None;
+                }
+            }
+        }
+    }
+
+    fn try_checkout<'a>(&'a self, coreml: &'a CoreMlModels) -> Option<CheckedOutLane<'a>> {
+        let ptr = NonNull::new(self.ptr.swap(ptr::null_mut(), Ordering::AcqRel))?;
+        let mut checked_out = CheckedOutLane {
+            slot: self,
+            coreml,
+            ptr,
+        };
+        self.apply_pending(&mut checked_out, coreml);
+        Some(checked_out)
+    }
+
+    fn checkout_blocking<'a>(&'a self, coreml: &'a CoreMlModels) -> CheckedOutLane<'a> {
+        if let Some(checked_out) = self.try_checkout(coreml) {
+            return checked_out;
+        }
+        let _waiter = WaiterGuard::enter(&self.waiters);
+        let mut guard = self
+            .wait_lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let ptr = loop {
+            if let Some(ptr) = NonNull::new(self.ptr.swap(ptr::null_mut(), Ordering::SeqCst)) {
+                break ptr;
+            }
+            guard = self
+                .wait_cv
+                .wait(guard)
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+        };
+        drop(guard);
+        let mut checked_out = CheckedOutLane {
+            slot: self,
+            coreml,
+            ptr,
+        };
+        self.apply_pending(&mut checked_out, coreml);
+        checked_out
+    }
+
+    fn drain_pending(&self, coreml: &CoreMlModels) {
+        while self.has_pending() {
+            let Some(mut ptr) = NonNull::new(self.ptr.swap(ptr::null_mut(), Ordering::AcqRel))
+            else {
+                return;
+            };
+            // SAFETY: `ptr` was atomically taken from `self.ptr`, giving exclusive access.
+            unsafe { self.apply_pending(ptr.as_mut(), coreml) };
+            self.ptr.store(ptr.as_ptr(), Ordering::SeqCst);
+        }
+    }
+
+    fn truncate(&self, position: i32, coreml: &CoreMlModels) {
+        self.generation.fetch_add(1, Ordering::AcqRel);
+        self.pending_truncate.fetch_min(position, Ordering::SeqCst);
+        std::sync::atomic::fence(Ordering::SeqCst);
+        drop(self.try_checkout(coreml));
+    }
+
+    fn clear(&self, coreml: &CoreMlModels) {
+        self.generation.fetch_add(1, Ordering::AcqRel);
+        self.pending_clear.store(true, Ordering::SeqCst);
+        std::sync::atomic::fence(Ordering::SeqCst);
+        drop(self.try_checkout(coreml));
+    }
+
+    fn reclaim(&mut self) {
+        let ptr = std::mem::replace(self.ptr.get_mut(), ptr::null_mut());
+        if !ptr.is_null() {
+            // SAFETY: `ptr` was allocated with `Box::into_raw` in `LaneSlot::new` and is
+            // non-null once no `CheckedOutLane` borrows `self`.
+            unsafe { drop(Box::from_raw(ptr)) };
+        }
+    }
 }
 
 /// Draft tokens returned by ANE DFlash and any lazy pre-propose ingest duration.
@@ -42,6 +335,45 @@ struct Lane {
 pub struct AneProposal {
     pub tokens: Vec<i32>,
     pub ingest_elapsed: Duration,
+}
+
+/// Completed Core ML prediction ready for host-side head projection and token validation
+/// outside ANE scheduler, pool, and lane locks.
+pub struct PendingAneProposal {
+    raw: PredictOutput,
+    output_projector: Option<Arc<dyn OutputHeadProjector>>,
+    max_tokens: usize,
+    vocabulary: usize,
+    ingest_elapsed: Duration,
+}
+
+impl PendingAneProposal {
+    /// Projects hidden states (when `body_only`) and validates the resulting draft tokens.
+    pub fn finish(self) -> Result<AneProposal> {
+        let mut tokens = match self.raw {
+            PredictOutput::Tokens(tokens) => tokens,
+            PredictOutput::HiddenStates { rows, width, data } => {
+                let projector = self
+                    .output_projector
+                    .as_ref()
+                    .context("body_only ANE draft requires an OutputHeadProjector")?;
+                crate::trace_span("ane.dflash.head_project", || {
+                    projector.project_argmax(&data, rows, width)
+                })?
+            }
+        };
+        tokens.truncate(self.max_tokens);
+        if tokens
+            .iter()
+            .any(|&token| token < 0 || token as usize >= self.vocabulary)
+        {
+            bail!("ANE DFlash returned a token outside the target vocabulary");
+        }
+        Ok(AneProposal {
+            tokens,
+            ingest_elapsed: self.ingest_elapsed,
+        })
+    }
 }
 
 #[derive(Deserialize)]
@@ -224,6 +556,7 @@ impl ProposeScratchBuffers {
 struct ScratchBuffers {
     anchor: Vec<u16>,
     slots: Vec<Option<i32>>,
+    pending_rows: Vec<FeatureRow>,
     propose: Vec<ProposeScratchBuffers>,
     ingest: Option<IngestScratchBuffers>,
 }
@@ -245,15 +578,21 @@ impl ScratchBuffers {
         Ok(Self {
             anchor: vec![0u16; profile.width],
             slots: vec![None; context],
+            pending_rows: Vec::with_capacity(context),
             propose,
             ingest,
         })
     }
 }
 
+struct DraftExecScratch {
+    host: ScratchBuffers,
+    coreml: CoreMlExecScratch,
+}
+
 /// One compiled model and one independent Core ML state per Skippy lane.
 pub struct AneDraft {
-    coreml: CoreMlDraft,
+    coreml: CoreMlModels,
     embeddings: EmbeddingTable,
     output_projector: Option<Arc<dyn OutputHeadProjector>>,
     #[cfg(feature = "ane-scheduler")]
@@ -263,19 +602,32 @@ pub struct AneDraft {
     #[cfg(feature = "ane-scheduler")]
     cost_units: AneCostUnits,
     #[cfg(feature = "ane-scheduler")]
-    resident_warm: bool,
-    scratch: ScratchBuffers,
+    resident_warm: AtomicBool,
+    #[cfg(feature = "ane-scheduler")]
+    exec_pool: AnePool<DraftExecScratch>,
+    #[cfg(not(feature = "ane-scheduler"))]
+    exec_slot: DirectExecSlot<DraftExecScratch>,
     #[cfg(feature = "conversion")]
     _package_dir: Option<tempfile::TempDir>,
     context: usize,
     profile: DFlashProfile,
     max_proposals: usize,
-    lanes: Vec<Lane>,
+    lanes: Vec<LaneSlot>,
 }
 
-// SAFETY: `AneDraft` exclusively owns its Core ML model, per-lane states, and
-// reusable I/O buffers; callers access it through `&mut self` (or `Mutex<AneDraft>`).
-unsafe impl Send for AneDraft {}
+impl Drop for AneDraft {
+    fn drop(&mut self) {
+        for lane in &mut self.lanes {
+            lane.reclaim();
+        }
+    }
+}
+
+// Compile-time guard verifying `AneDraft` stays `Send + Sync` without unsafe overrides.
+const _: fn() = || {
+    fn assert_send_sync<T: Send + Sync>() {}
+    assert_send_sync::<AneDraft>();
+};
 
 /// Local GGUF pair and Core ML graph dimensions for load-time conversion.
 #[cfg(feature = "conversion")]
@@ -592,7 +944,7 @@ impl AneDraft {
         } else {
             None
         };
-        let coreml = CoreMlDraft::open(
+        let (coreml, coreml_scratch, coreml_states) = CoreMlModels::open(
             model,
             lanes,
             context,
@@ -602,7 +954,11 @@ impl AneDraft {
             &profile,
         )?;
         let bucket_rows = coreml.bucket_rows();
-        let scratch = ScratchBuffers::new(context, &bucket_rows, ingest_rows, &profile)?;
+        let host_scratch = ScratchBuffers::new(context, &bucket_rows, ingest_rows, &profile)?;
+        let exec_scratch = DraftExecScratch {
+            host: host_scratch,
+            coreml: coreml_scratch,
+        };
         let max_proposals = coreml.max_proposals();
         #[cfg(feature = "ane-scheduler")]
         let model_key = AneModelKey::from_name(&format!(
@@ -612,6 +968,22 @@ impl AneDraft {
             context,
             max_bucket_rows
         ));
+        #[cfg(feature = "ane-scheduler")]
+        let exec_pool = scheduler
+            .pool(model_key, vec![exec_scratch])
+            .context("register ANE DFlash execution pool")?;
+        #[cfg(not(feature = "ane-scheduler"))]
+        let exec_slot = DirectExecSlot::new(exec_scratch);
+        let lanes = coreml_states
+            .into_iter()
+            .map(|coreml_state| {
+                LaneSlot::new(AneLane {
+                    pending: VecDeque::new(),
+                    slots: vec![None; context],
+                    coreml_state,
+                })
+            })
+            .collect();
         Ok(Self {
             coreml,
             embeddings,
@@ -624,20 +996,17 @@ impl AneDraft {
             cost_units: AneCostUnits::new((max_bucket_rows as f64 / 4.0).clamp(0.5, 16.0))
                 .unwrap_or(AneCostUnits::ONE),
             #[cfg(feature = "ane-scheduler")]
-            resident_warm: false,
-            scratch,
+            resident_warm: AtomicBool::new(false),
+            #[cfg(feature = "ane-scheduler")]
+            exec_pool,
+            #[cfg(not(feature = "ane-scheduler"))]
+            exec_slot,
             #[cfg(feature = "conversion")]
             _package_dir: None,
             context,
             profile,
             max_proposals,
-            lanes: (0..lanes)
-                .map(|_| Lane {
-                    pending: VecDeque::new(),
-                    slots: vec![None; context],
-                    generation: 0,
-                })
-                .collect(),
+            lanes,
         })
     }
 
@@ -650,7 +1019,7 @@ impl AneDraft {
     }
 
     pub fn is_body_only(&self) -> bool {
-        self.output_projector.is_some()
+        self.coreml.is_body_only()
     }
 
     /// Replaces the output head projector used by `body_only` packages (for instance,
@@ -671,12 +1040,12 @@ impl AneDraft {
             .with_units(self.cost_units)
             .with_exclusive_model(true)
             .with_cpu_fallback(false)
-            .with_resident_warm(self.resident_warm)
+            .with_resident_warm(self.resident_warm.load(Ordering::Relaxed))
     }
 
     pub fn lane_generation(&self, seq_id: i32) -> Result<u64> {
         let lane = self.lane_index(seq_id)?;
-        Ok(self.lanes[lane].generation)
+        Ok(self.lanes[lane].generation())
     }
 
     fn lane_index(&self, seq_id: i32) -> Result<usize> {
@@ -686,7 +1055,7 @@ impl AneDraft {
             .ok_or_else(|| anyhow!("ANE DFlash lane {seq_id} is invalid"))
     }
 
-    pub fn ingest(&mut self, seq_id: i32, features: &[f32], positions: &[i32]) -> Result<()> {
+    pub fn ingest(&self, seq_id: i32, features: &[f32], positions: &[i32]) -> Result<()> {
         if positions.is_empty() {
             return Ok(());
         }
@@ -694,59 +1063,72 @@ impl AneDraft {
             .profile
             .feature_width()
             .context("invalid DFlash feature width")?;
-        let lane = self.lane_index(seq_id)?;
-        buffer_pending_rows(
-            &mut self.lanes[lane].pending,
-            self.context,
-            width,
-            features,
-            positions,
-        )
+        validate_pending_rows(width, features, positions)?;
+        let lane_idx = self.lane_index(seq_id)?;
+        let mut lane = self.lanes[lane_idx].checkout_blocking(&self.coreml);
+        buffer_pending_rows(&mut lane.pending, self.context, width, features, positions)
     }
 
     pub fn propose(
-        &mut self,
+        &self,
         seq_id: i32,
         anchor_position: i32,
         anchor: i32,
         max_tokens: usize,
     ) -> Result<Vec<i32>> {
-        self.validate_propose_args(anchor_position, max_tokens)?;
-        let _ = self.lane_index(seq_id)?;
+        self.validate_propose_inputs(seq_id, anchor_position, max_tokens)?;
         #[cfg(feature = "ane-scheduler")]
-        {
+        let pending = {
             let grant = schedule_ane_grant(&self.scheduler, self.ane_request(), None)?;
-            self.propose_with_grant(grant, None, seq_id, anchor_position, anchor, max_tokens)?
-                .map(|proposal| proposal.tokens)
-                .context("ANE DFlash lane state changed during proposal")
-        }
+            self.propose_ane_with_grant(grant, None, seq_id, anchor_position, anchor, max_tokens)?
+        };
         #[cfg(not(feature = "ane-scheduler"))]
-        {
-            self.propose_direct(None, seq_id, anchor_position, anchor, max_tokens)?
-                .map(|proposal| proposal.tokens)
-                .context("ANE DFlash lane state changed during proposal")
-        }
+        let pending = self.propose_ane_direct(None, seq_id, anchor_position, anchor, max_tokens)?;
+        let proposal = pending
+            .context("ANE DFlash lane state changed during proposal")?
+            .finish()?;
+        Ok(proposal.tokens)
     }
 
-    /// Execute a proposal directly on Core ML without acquiring an
-    /// `AneScheduler` slot. Returns `Ok(None)` without mutating Core ML state
-    /// when `expected_generation` no longer matches the lane.
-    pub fn propose_direct(
-        &mut self,
+    /// Execute a proposal without a caller-supplied `AneGrant`.
+    /// When `ane-scheduler` is disabled, this checks out the lock-free direct
+    /// execution slot directly; when enabled via workspace feature unification,
+    /// it acquires an internal grant from `self.scheduler()`.
+    /// Returns `Ok(None)` without mutating Core ML state when `expected_generation`
+    /// no longer matches the lane.
+    pub fn propose_ane_direct(
+        &self,
         expected_generation: Option<u64>,
         seq_id: i32,
         anchor_position: i32,
         anchor: i32,
         max_tokens: usize,
-    ) -> Result<Option<AneProposal>> {
-        self.propose_inner(
-            expected_generation,
-            seq_id,
-            anchor_position,
-            anchor,
-            max_tokens,
-            || {},
-        )
+    ) -> Result<Option<PendingAneProposal>> {
+        self.validate_propose_inputs(seq_id, anchor_position, max_tokens)?;
+        #[cfg(feature = "ane-scheduler")]
+        {
+            let grant = schedule_ane_grant(&self.scheduler, self.ane_request(), None)?;
+            self.propose_ane_with_grant(
+                grant,
+                expected_generation,
+                seq_id,
+                anchor_position,
+                anchor,
+                max_tokens,
+            )
+        }
+        #[cfg(not(feature = "ane-scheduler"))]
+        {
+            let mut scratch = self.exec_slot.checkout();
+            self.propose_ane_inner(
+                &mut scratch,
+                expected_generation,
+                seq_id,
+                anchor_position,
+                anchor,
+                max_tokens,
+            )
+        }
     }
 
     /// Execute a proposal using a pre-acquired `AneGrant` so callers can
@@ -754,120 +1136,148 @@ impl AneDraft {
     /// Returns `Ok(None)` without mutating Core ML state when `expected_generation`
     /// no longer matches the lane.
     #[cfg(feature = "ane-scheduler")]
-    pub fn propose_with_grant(
-        &mut self,
+    pub fn propose_ane_with_grant(
+        &self,
         grant: AneGrant,
         expected_generation: Option<u64>,
         seq_id: i32,
         anchor_position: i32,
         anchor: i32,
         max_tokens: usize,
-    ) -> Result<Option<AneProposal>> {
-        self.propose_inner(
-            expected_generation,
-            seq_id,
-            anchor_position,
-            anchor,
-            max_tokens,
-            move || drop(grant),
-        )
+    ) -> Result<Option<PendingAneProposal>> {
+        self.validate_propose_inputs(seq_id, anchor_position, max_tokens)?;
+        self.exec_pool
+            .run_with(grant, |scratch, _grant| {
+                self.propose_ane_inner(
+                    scratch,
+                    expected_generation,
+                    seq_id,
+                    anchor_position,
+                    anchor,
+                    max_tokens,
+                )
+            })
+            .context("check out ANE DFlash execution scratch")?
     }
 
-    fn propose_inner(
-        &mut self,
+    fn propose_ane_inner(
+        &self,
+        scratch: &mut DraftExecScratch,
         expected_generation: Option<u64>,
         seq_id: i32,
         anchor_position: i32,
         anchor: i32,
         max_tokens: usize,
-        after_predict: impl FnOnce(),
-    ) -> Result<Option<AneProposal>> {
-        self.validate_propose_args(anchor_position, max_tokens)?;
-        let lane = self.lane_index(seq_id)?;
-        if expected_generation.is_some_and(|expected| self.lanes[lane].generation != expected) {
+    ) -> Result<Option<PendingAneProposal>> {
+        let lane_idx = self.lane_index(seq_id)?;
+        let mut lane = self.lanes[lane_idx].checkout_blocking(&self.coreml);
+        if expected_generation.is_some_and(|expected| self.lanes[lane_idx].generation() != expected)
+        {
             return Ok(None);
         }
         let bucket_index = self.coreml.bucket_index_for(max_tokens);
-        let bucket_rows = self.scratch.propose[bucket_index].rows;
-        let ingest_elapsed = if self.lanes[lane].pending.len() > bucket_rows {
+        let bucket_rows = scratch.host.propose[bucket_index].rows;
+        let mut pending_rows = std::mem::take(&mut scratch.host.pending_rows);
+        let ingest_elapsed = if lane.pending.len() > bucket_rows {
             let started = Instant::now();
-            crate::trace_span("ane.dflash.ingest", || -> Result<()> {
-                if let Some(chunk_rows) = self.scratch.ingest.as_ref().map(|ing| ing.rows) {
-                    while self.lanes[lane].pending.len() > bucket_rows {
-                        let take = self.lanes[lane].pending.len().min(chunk_rows);
-                        let chunk: Vec<FeatureRow> =
-                            self.lanes[lane].pending.drain(..take).collect();
-                        self.run_ingest_chunk(lane, &chunk)?;
+            let ingest_res = crate::trace_span("ane.dflash.ingest", || -> Result<()> {
+                if let Some(chunk_rows) = scratch.host.ingest.as_ref().map(|ing| ing.rows) {
+                    while lane.pending.len() > bucket_rows {
+                        let take = lane.pending.len().min(chunk_rows);
+                        pending_rows.clear();
+                        pending_rows.extend(lane.pending.drain(..take));
+                        self.run_ingest_chunk(scratch, &mut lane, &pending_rows)?;
                     }
                 } else {
-                    while self.lanes[lane].pending.len() > bucket_rows {
-                        let chunk: Vec<FeatureRow> =
-                            self.lanes[lane].pending.drain(..bucket_rows).collect();
-                        let after = chunk.last().expect("nonempty chunk").position + 1;
-                        self.run_predict(
-                            lane,
+                    while lane.pending.len() > bucket_rows {
+                        pending_rows.clear();
+                        pending_rows.extend(lane.pending.drain(..bucket_rows));
+                        let after = pending_rows.last().expect("nonempty chunk").position + 1;
+                        let _ = self.run_predict(
+                            scratch,
+                            &mut lane,
                             bucket_index,
                             after,
                             self.profile.mask_token as i32,
-                            &chunk,
+                            &pending_rows,
                         )?;
                     }
                 }
                 Ok(())
-            })?;
+            });
+            if let Err(err) = ingest_res {
+                pending_rows.clear();
+                scratch.host.pending_rows = pending_rows;
+                return Err(err);
+            }
             started.elapsed()
         } else {
             Duration::ZERO
         };
-        let rows: Vec<FeatureRow> = std::mem::take(&mut self.lanes[lane].pending)
-            .into_iter()
-            .collect();
-        let outcome = self.run_predict(lane, bucket_index, anchor_position, anchor, &rows);
-        // Drop the caller-supplied grant immediately after the final Core ML
-        // dispatch so observed duration covers only the serialized work.
-        after_predict();
-        let mut tokens = outcome?;
-        tokens.truncate(max_tokens);
-        if tokens
-            .iter()
-            .any(|&token| token < 0 || token as usize >= self.profile.vocabulary)
-        {
-            bail!("ANE DFlash returned a token outside the target vocabulary");
-        }
-        Ok(Some(AneProposal {
-            tokens,
+        pending_rows.clear();
+        pending_rows.extend(lane.pending.drain(..));
+        let outcome = self.run_predict(
+            scratch,
+            &mut lane,
+            bucket_index,
+            anchor_position,
+            anchor,
+            &pending_rows,
+        );
+        pending_rows.clear();
+        scratch.host.pending_rows = pending_rows;
+        let raw = outcome?;
+        Ok(Some(PendingAneProposal {
+            raw,
+            output_projector: self.output_projector.clone(),
+            max_tokens,
+            vocabulary: self.profile.vocabulary,
             ingest_elapsed,
         }))
     }
 
-    fn validate_propose_args(&self, anchor_position: i32, max_tokens: usize) -> Result<()> {
+    fn validate_propose_inputs(
+        &self,
+        seq_id: i32,
+        anchor_position: i32,
+        max_tokens: usize,
+    ) -> Result<()> {
         if max_tokens > self.max_proposals {
             bail!("ANE DFlash proposal count exceeds the compiled block width");
         }
         if anchor_position < 0 {
             bail!("ANE DFlash anchor position is negative");
         }
+        if self.coreml.is_body_only() && self.output_projector.is_none() {
+            bail!("body_only ANE draft requires an OutputHeadProjector");
+        }
+        let _ = self.lane_index(seq_id)?;
         Ok(())
     }
 
-    fn run_ingest_chunk(&mut self, lane: usize, rows: &[FeatureRow]) -> Result<()> {
+    fn run_ingest_chunk(
+        &self,
+        scratch: &mut DraftExecScratch,
+        lane: &mut AneLane,
+        rows: &[FeatureRow],
+    ) -> Result<()> {
         let context = self.context;
         let rotary_width = self.profile.rotary_width;
         let rope_base = self.profile.rope_base;
         crate::trace_span("ane.dflash.host_prep", || -> Result<()> {
-            let ingest = self
-                .scratch
+            let ingest = scratch
+                .host
                 .ingest
                 .as_mut()
                 .context("ANE DFlash ingest scratch missing")?;
-            self.scratch.slots.copy_from_slice(&self.lanes[lane].slots);
+            scratch.host.slots.copy_from_slice(&lane.slots);
             prepare_context_inputs(
                 rows,
                 context,
                 ingest.rows,
                 rotary_width,
                 rope_base,
-                &mut self.scratch.slots,
+                &mut scratch.host.slots,
                 &mut ingest.features,
                 &mut ingest.write,
                 &mut ingest.ctx_positions,
@@ -876,43 +1286,45 @@ impl AneDraft {
             )
         })?;
         crate::trace_span("ane.dflash.coreml_predict", || {
-            let ingest = self
-                .scratch
+            let ingest = scratch
+                .host
                 .ingest
                 .as_ref()
                 .context("ANE DFlash ingest scratch missing")?;
             self.coreml.predict_ingest(
-                lane,
+                &mut scratch.coreml,
+                &mut lane.coreml_state,
                 &ingest.features,
                 &ingest.write,
                 &ingest.ctx_cos,
                 &ingest.ctx_sin,
             )
         })?;
-        self.lanes[lane].slots.copy_from_slice(&self.scratch.slots);
+        lane.slots.copy_from_slice(&scratch.host.slots);
         Ok(())
     }
 
     fn run_predict(
-        &mut self,
-        lane: usize,
+        &self,
+        scratch: &mut DraftExecScratch,
+        lane: &mut AneLane,
         bucket_index: usize,
         anchor_position: i32,
         anchor: i32,
         rows: &[FeatureRow],
-    ) -> Result<Vec<i32>> {
+    ) -> Result<PredictOutput> {
         let context = self.context;
-        let block_rows = self.scratch.propose[bucket_index].rows;
+        let block_rows = scratch.host.propose[bucket_index].rows;
         crate::trace_span("ane.dflash.host_prep", || -> Result<()> {
-            let propose = &mut self.scratch.propose[bucket_index];
-            self.scratch.slots.copy_from_slice(&self.lanes[lane].slots);
+            let propose = &mut scratch.host.propose[bucket_index];
+            scratch.host.slots.copy_from_slice(&lane.slots);
             prepare_context_inputs(
                 rows,
                 context,
                 block_rows,
                 self.profile.rotary_width,
                 self.profile.rope_base,
-                &mut self.scratch.slots,
+                &mut scratch.host.slots,
                 &mut propose.features,
                 &mut propose.write,
                 &mut propose.ctx_positions,
@@ -932,7 +1344,7 @@ impl AneDraft {
             propose.mask.fill(f16::MIN.to_bits());
             for row in 0..block_rows {
                 let offset = row * (context + block_rows);
-                for (slot, position) in self.scratch.slots.iter().enumerate() {
+                for (slot, position) in scratch.host.slots.iter().enumerate() {
                     if position.is_some_and(|position| {
                         position < anchor_position && position >= anchor_position - context as i32
                     }) {
@@ -950,69 +1362,45 @@ impl AneDraft {
             Ok(())
         })?;
         crate::trace_span("ane.dflash.embed_read", || {
-            self.embeddings.read_into(anchor, &mut self.scratch.anchor)
+            self.embeddings.read_into(anchor, &mut scratch.host.anchor)
         })?;
         let predicted = crate::trace_span("ane.dflash.coreml_predict", || {
-            let propose = &self.scratch.propose[bucket_index];
+            let propose = &scratch.host.propose[bucket_index];
             self.coreml.predict(
-                lane,
+                &mut scratch.coreml,
+                &mut lane.coreml_state,
                 bucket_index,
                 &propose.features,
                 &propose.write,
                 &propose.ctx_cos,
                 &propose.ctx_sin,
-                &self.scratch.anchor,
+                &scratch.host.anchor,
                 &propose.q_cos,
                 &propose.q_sin,
                 &propose.mask,
             )
         })?;
-        let tokens = match predicted {
-            PredictOutput::Tokens(tokens) => tokens,
-            PredictOutput::HiddenStates { rows, width, data } => {
-                let projector = self
-                    .output_projector
-                    .as_ref()
-                    .context("body_only ANE draft requires an OutputHeadProjector")?;
-                crate::trace_span("ane.dflash.head_project", || {
-                    projector.project_argmax(&data, rows, width)
-                })?
-            }
-        };
         #[cfg(feature = "ane-scheduler")]
-        {
-            self.resident_warm = true;
-        }
-        self.lanes[lane].slots.copy_from_slice(&self.scratch.slots);
-        Ok(tokens)
+        self.resident_warm.store(true, Ordering::Relaxed);
+        lane.slots.copy_from_slice(&scratch.host.slots);
+        Ok(predicted)
     }
 
-    pub fn truncate(&mut self, seq_id: i32, position: i32) {
+    pub fn truncate(&self, seq_id: i32, position: i32) {
         if let Ok(lane) = self.lane_index(seq_id) {
-            self.lanes[lane]
-                .pending
-                .retain(|row| row.position < position);
-            for slot in &mut self.lanes[lane].slots {
-                if slot.is_some_and(|value| value >= position) {
-                    *slot = None;
-                }
-            }
-            self.lanes[lane].generation = self.lanes[lane].generation.wrapping_add(1);
+            self.lanes[lane].truncate(position, &self.coreml);
         }
     }
 
-    pub fn clear(&mut self, seq_id: i32) {
+    pub fn clear(&self, seq_id: i32) {
         if let Ok(lane) = self.lane_index(seq_id) {
-            let _ = self.coreml.reset(lane);
-            self.lanes[lane].pending.clear();
-            self.lanes[lane].slots.fill(None);
-            self.lanes[lane].generation = self.lanes[lane].generation.wrapping_add(1);
+            self.lanes[lane].clear(&self.coreml);
         }
     }
 
-    pub fn clear_all(&mut self) {
-        for lane in 0..self.lanes.len() {
-            self.clear(lane as i32);
+    pub fn clear_all(&self) {
+        for lane in &self.lanes {
+            lane.clear(&self.coreml);
         }
     }
 }
@@ -1052,13 +1440,7 @@ fn prepare_context_inputs(
     Ok(())
 }
 
-fn buffer_pending_rows(
-    pending: &mut VecDeque<FeatureRow>,
-    context: usize,
-    width: usize,
-    features: &[f32],
-    positions: &[i32],
-) -> Result<()> {
+fn validate_pending_rows(width: usize, features: &[f32], positions: &[i32]) -> Result<()> {
     if features.len() != positions.len() * width {
         bail!("ANE DFlash feature rows have the wrong width");
     }
@@ -1067,6 +1449,17 @@ fn buffer_pending_rows(
             bail!("ANE DFlash feature position is negative");
         }
     }
+    Ok(())
+}
+
+fn buffer_pending_rows(
+    pending: &mut VecDeque<FeatureRow>,
+    context: usize,
+    width: usize,
+    features: &[f32],
+    positions: &[i32],
+) -> Result<()> {
+    validate_pending_rows(width, features, positions)?;
     let keep_from = positions.len().saturating_sub(context);
     for (&position, values) in positions[keep_from..]
         .iter()
@@ -1471,6 +1864,334 @@ mod runtime_tests {
             error.to_string(),
             "ANE DFlash package was generated from a different target GGUF"
         );
+        Ok(())
+    }
+
+    fn test_profile(width: usize, vocab: usize, block_size: usize) -> Result<DFlashProfile> {
+        Ok(serde_json::from_value(serde_json::json!({
+            "width": width,
+            "vocabulary": vocab,
+            "mask_token": 1,
+            "target_layers": [0],
+            "query_heads": [1],
+            "kv_heads": [1],
+            "head_width": width,
+            "rotary_width": width,
+            "ffn_width": [2],
+            "block_size": block_size,
+            "decoder": "standard",
+            "causal": false,
+            "rope_base": 10000.0,
+            "rms_epsilon": 1e-5,
+            "embedding_scale": 1.0,
+            "value_scale": 1.0,
+            "attention_scale": 1.0,
+            "activation": "silu"
+        }))?)
+    }
+
+    fn build_mock_draft(
+        on_predict: Option<Arc<dyn Fn() + Send + Sync>>,
+        output_projector: Option<Arc<dyn OutputHeadProjector>>,
+        #[cfg(feature = "ane-scheduler")] scheduler: Arc<AneScheduler>,
+    ) -> Result<(tempfile::TempDir, AneDraft)> {
+        let (lanes, context, rows, width, vocab) = (1, 8, 3, 2, 4);
+        let dir = tempfile::tempdir()?;
+        let embeddings_path = dir.path().join("embeddings.f16");
+        std::fs::write(&embeddings_path, vec![0u8; vocab * width * 2])?;
+        let embeddings = EmbeddingTable::open(&embeddings_path, vocab, width)?;
+        let profile = test_profile(width, vocab, rows)?;
+        let (coreml, coreml_scratch, coreml_states) = CoreMlModels::from_mock(
+            MockCoreMlModels {
+                output_kind: OutputKind::HiddenStates,
+                bucket_rows: vec![rows],
+                ingest_rows: None,
+                canned_output: PredictOutput::HiddenStates {
+                    rows: rows - 1,
+                    width,
+                    data: vec![0.25; (rows - 1) * width],
+                },
+                on_predict,
+                on_ingest: None,
+            },
+            lanes,
+        );
+        let host_scratch = ScratchBuffers::new(context, &[rows], None, &profile)?;
+        let exec_scratch = DraftExecScratch {
+            host: host_scratch,
+            coreml: coreml_scratch,
+        };
+        let max_proposals = coreml.max_proposals();
+        #[cfg(feature = "ane-scheduler")]
+        let model_key = AneModelKey::from_name("mock-dflash");
+        #[cfg(feature = "ane-scheduler")]
+        let exec_pool = scheduler
+            .pool(model_key, vec![exec_scratch])
+            .context("register mock ANE DFlash execution pool")?;
+        #[cfg(not(feature = "ane-scheduler"))]
+        let exec_slot = DirectExecSlot::new(exec_scratch);
+        let lanes = coreml_states
+            .into_iter()
+            .map(|coreml_state| {
+                LaneSlot::new(AneLane {
+                    pending: VecDeque::new(),
+                    slots: vec![None; context],
+                    coreml_state,
+                })
+            })
+            .collect();
+        Ok((
+            dir,
+            AneDraft {
+                coreml,
+                embeddings,
+                output_projector,
+                #[cfg(feature = "ane-scheduler")]
+                scheduler,
+                #[cfg(feature = "ane-scheduler")]
+                model_key,
+                #[cfg(feature = "ane-scheduler")]
+                cost_units: AneCostUnits::ONE,
+                #[cfg(feature = "ane-scheduler")]
+                resident_warm: AtomicBool::new(false),
+                #[cfg(feature = "ane-scheduler")]
+                exec_pool,
+                #[cfg(not(feature = "ane-scheduler"))]
+                exec_slot,
+                #[cfg(feature = "conversion")]
+                _package_dir: None,
+                context,
+                profile,
+                max_proposals,
+                lanes,
+            },
+        ))
+    }
+
+    #[cfg(feature = "ane-scheduler")]
+    fn test_scheduler() -> Arc<AneScheduler> {
+        AneScheduler::new(AneSchedulerConfig {
+            limits: AneLimits {
+                max_in_flight: AneSlots::new(NonZeroUsize::new(1).unwrap()),
+                max_batch_pick: NonZeroUsize::new(1).unwrap(),
+                max_per_model: NonZeroUsize::new(1).unwrap(),
+            },
+            policy: Box::new(LatencyBoundedAnePolicy::new(LatencyBoundedParams {
+                contention_cap: ContentionCap::from_millis(NonZeroU32::new(50).unwrap()),
+                max_wait: MaxWait::DEFAULT,
+                fallback_wait: FallbackWait::IMMEDIATE,
+                ..LatencyBoundedParams::default()
+            })),
+            ..AneSchedulerConfig::default()
+        })
+    }
+
+    #[cfg(feature = "ane-scheduler")]
+    struct MockProjector {
+        scheduler: Arc<AneScheduler>,
+        observed_active: Arc<AtomicUsize>,
+        token: i32,
+    }
+
+    #[cfg(feature = "ane-scheduler")]
+    impl OutputHeadProjector for MockProjector {
+        fn project_argmax(&self, _hidden: &[f32], rows: usize, _width: usize) -> Result<Vec<i32>> {
+            self.observed_active
+                .store(self.scheduler.snapshot().active, Ordering::SeqCst);
+            Ok(vec![self.token; rows])
+        }
+    }
+
+    #[cfg(feature = "ane-scheduler")]
+    #[test]
+    fn head_projection_runs_after_scheduler_grant_and_pool_release() -> Result<()> {
+        let scheduler = test_scheduler();
+        let coreml_active = Arc::new(AtomicUsize::new(usize::MAX));
+        let projector_active = Arc::new(AtomicUsize::new(usize::MAX));
+        let scheduler_for_hook = Arc::clone(&scheduler);
+        let coreml_active_hook = Arc::clone(&coreml_active);
+        let projector = Arc::new(MockProjector {
+            scheduler: Arc::clone(&scheduler),
+            observed_active: Arc::clone(&projector_active),
+            token: 3,
+        });
+        let (_dir, draft) = build_mock_draft(
+            Some(Arc::new(move || {
+                coreml_active_hook.store(scheduler_for_hook.snapshot().active, Ordering::SeqCst);
+            })),
+            Some(projector),
+            Arc::clone(&scheduler),
+        )?;
+
+        let grant = schedule_ane_grant(&scheduler, draft.ane_request(), None)?;
+        let pending = draft
+            .propose_ane_with_grant(grant, Some(0), 0, 0, 0, 2)?
+            .expect("proposal should not be stale");
+        assert_eq!(scheduler.snapshot().active, 0);
+        let proposal = pending.finish()?;
+
+        assert_eq!(coreml_active.load(Ordering::SeqCst), 1);
+        assert_eq!(projector_active.load(Ordering::SeqCst), 0);
+        assert_eq!(proposal.tokens, vec![3, 3]);
+        assert!(draft.resident_warm.load(Ordering::Relaxed));
+
+        // Body-only draft without an OutputHeadProjector must fail fast before mutating lane state.
+        let (_dir_no_proj, draft_no_proj) = build_mock_draft(None, None, Arc::clone(&scheduler))?;
+        let grant = schedule_ane_grant(&scheduler, draft_no_proj.ane_request(), None)?;
+        let err = draft_no_proj
+            .propose_ane_with_grant(grant, Some(0), 0, 0, 0, 1)
+            .err()
+            .expect("missing output projector should fail fast");
+        assert!(err.to_string().contains("OutputHeadProjector"));
+        assert_eq!(scheduler.snapshot().active, 0);
+        assert_eq!(draft_no_proj.lane_generation(0)?, 0);
+        Ok(())
+    }
+
+    #[cfg(feature = "ane-scheduler")]
+    #[test]
+    fn concurrent_truncate_and_clear_drain_on_checkout_drop_without_deadlock() -> Result<()> {
+        let scheduler = test_scheduler();
+        let armed = Arc::new(AtomicBool::new(false));
+        let gate = Arc::new((Mutex::new((0usize, 0usize)), Condvar::new()));
+        let armed_hook = Arc::clone(&armed);
+        let gate_hook = Arc::clone(&gate);
+        let projector = Arc::new(MockProjector {
+            scheduler: Arc::clone(&scheduler),
+            observed_active: Arc::new(AtomicUsize::new(usize::MAX)),
+            token: 1,
+        });
+        let (_dir, draft) = build_mock_draft(
+            Some(Arc::new(move || {
+                if !armed_hook.load(Ordering::SeqCst) {
+                    return;
+                }
+                let (lock, cv) = &*gate_hook;
+                let mut state = lock.lock().unwrap();
+                state.0 += 1;
+                let ticket = state.0;
+                cv.notify_all();
+                while state.1 < ticket {
+                    state = cv.wait(state).unwrap();
+                }
+            })),
+            Some(projector),
+            Arc::clone(&scheduler),
+        )?;
+        let draft = Arc::new(draft);
+
+        // Seed slots [0..5] via one completed proposal, then queue [5..8] for the racing proposal.
+        draft.ingest(0, &[0.1; 10], &[0, 1, 2, 3, 4])?;
+        assert_eq!(draft.propose(0, 5, 0, 1)?, vec![1]);
+
+        armed.store(true, Ordering::SeqCst);
+        draft.ingest(0, &[0.2; 6], &[5, 6, 7])?;
+        let gen0 = draft.lane_generation(0)?;
+        let draft_worker = Arc::clone(&draft);
+        let handle = std::thread::spawn(move || -> Result<Option<PendingAneProposal>> {
+            let grant =
+                schedule_ane_grant(draft_worker.scheduler(), draft_worker.ane_request(), None)?;
+            draft_worker.propose_ane_with_grant(grant, Some(gen0), 0, 8, 0, 1)
+        });
+
+        // Wait until worker is inside Core ML predict (holding CheckedOutLane).
+        {
+            let (lock, cv) = &*gate;
+            let mut state = lock.lock().unwrap();
+            while state.0 < 1 {
+                state = cv.wait(state).unwrap();
+            }
+        }
+
+        // Concurrent narrower + wider truncates must be non-blocking and preserve min(6, 3, 7) == 3.
+        draft.truncate(0, 6);
+        draft.truncate(0, 3);
+        draft.truncate(0, 7);
+        assert_eq!(draft.lane_generation(0)?, gen0 + 3);
+
+        {
+            let (lock, cv) = &*gate;
+            lock.lock().unwrap().1 = 1;
+            cv.notify_all();
+        }
+        let pending = handle
+            .join()
+            .expect("worker thread panicked")?
+            .expect("proposal should finish");
+        let _ = pending.finish()?;
+
+        {
+            let lane = draft.lanes[0].checkout_blocking(&draft.coreml);
+            assert!(lane.pending.is_empty());
+            assert_eq!(
+                lane.slots,
+                vec![Some(0), Some(1), Some(2), None, None, None, None, None]
+            );
+        }
+
+        // Now race clear(0) + a blocked ingest waiter against an in-flight proposal.
+        let gen1 = draft.lane_generation(0)?;
+        let draft_worker = Arc::clone(&draft);
+        let propose_handle = std::thread::spawn(move || -> Result<Option<PendingAneProposal>> {
+            let grant =
+                schedule_ane_grant(draft_worker.scheduler(), draft_worker.ane_request(), None)?;
+            draft_worker.propose_ane_with_grant(grant, Some(gen1), 0, 3, 0, 1)
+        });
+
+        {
+            let (lock, cv) = &*gate;
+            let mut state = lock.lock().unwrap();
+            while state.0 < 2 {
+                state = cv.wait(state).unwrap();
+            }
+        }
+
+        let draft_ingest = Arc::clone(&draft);
+        let ingest_handle = std::thread::spawn(move || draft_ingest.ingest(0, &[0.3, 0.4], &[6]));
+        // Yield briefly so ingest enters wait_cv on the busy lane, then issue non-blocking clear.
+        std::thread::yield_now();
+        draft.clear(0);
+
+        {
+            let (lock, cv) = &*gate;
+            lock.lock().unwrap().1 = 2;
+            cv.notify_all();
+        }
+
+        let _ = propose_handle
+            .join()
+            .expect("propose worker panicked")?
+            .expect("proposal should finish")
+            .finish()?;
+        ingest_handle.join().expect("ingest waiter panicked")?;
+
+        let lane = draft.lanes[0].checkout_blocking(&draft.coreml);
+        assert_eq!(lane.slots, vec![None; 8]);
+        assert_eq!(lane.pending.len(), 1);
+        assert_eq!(lane.pending[0].position, 6);
+        Ok(())
+    }
+
+    #[cfg(not(feature = "ane-scheduler"))]
+    #[test]
+    fn direct_exec_slot_proposes_and_releases_without_scheduler() -> Result<()> {
+        struct SimpleProjector;
+        impl OutputHeadProjector for SimpleProjector {
+            fn project_argmax(
+                &self,
+                _hidden: &[f32],
+                rows: usize,
+                _width: usize,
+            ) -> Result<Vec<i32>> {
+                Ok(vec![2; rows])
+            }
+        }
+
+        let (_dir, draft) = build_mock_draft(None, Some(Arc::new(SimpleProjector)))?;
+        let pending = draft
+            .propose_ane_direct(Some(0), 0, 0, 0, 2)?
+            .expect("direct proposal");
+        assert_eq!(pending.finish()?.tokens, vec![2, 2]);
         Ok(())
     }
 }

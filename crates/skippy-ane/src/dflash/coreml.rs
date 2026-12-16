@@ -1,6 +1,8 @@
 //! Rust bindings for the stateful Core ML draft model.
 
 use std::path::Path;
+#[cfg(test)]
+use std::sync::Arc;
 
 use anyhow::{Context, Result, anyhow, bail};
 use objc2::rc::{Retained, autoreleasepool};
@@ -19,6 +21,7 @@ pub(super) enum OutputKind {
     HiddenStates,
 }
 
+#[derive(Clone, Debug)]
 pub(super) enum PredictOutput {
     Tokens(Vec<i32>),
     HiddenStates {
@@ -39,11 +42,14 @@ pub(super) struct ProposeBucketSpec {
     pub rows: usize,
 }
 
-struct ProposeBucket {
+struct ProposeBucketModel {
     rows: usize,
     width: usize,
     output_kind: OutputKind,
     model: Retained<MLModel>,
+}
+
+struct ProposeBucketScratch {
     input_features: ReusableArray,
     input_write: ReusableArray,
     input_ctx_cos: ReusableArray,
@@ -57,8 +63,7 @@ struct ProposeBucket {
     options: Retained<MLPredictionOptions>,
 }
 
-struct CoreMlIngest {
-    model: Retained<MLModel>,
+struct IngestScratch {
     input_features: ReusableArray,
     input_write: ReusableArray,
     input_ctx_cos: ReusableArray,
@@ -68,14 +73,78 @@ struct CoreMlIngest {
     options: Retained<MLPredictionOptions>,
 }
 
-/// The owning DFlash mutex serializes calls, including calls sharing an MLState.
-pub(super) struct CoreMlDraft {
-    buckets: Vec<ProposeBucket>,
-    ingest: Option<CoreMlIngest>,
-    states: Vec<Retained<MLState>>,
+/// Reusable pre-allocated Core ML input/output buffers and prediction options.
+pub(super) struct CoreMlExecScratch {
+    propose: Vec<ProposeBucketScratch>,
+    ingest: Option<IngestScratch>,
 }
 
-impl CoreMlDraft {
+// SAFETY: `CoreMlExecScratch` exclusively owns its pre-allocated `MLMultiArray`s,
+// `MLDictionaryFeatureProvider`s, and `MLPredictionOptions`, and is only mutated under
+// `&mut self` after exclusive pool or slot checkout.
+unsafe impl Send for CoreMlExecScratch {}
+
+/// Per-lane mutable Core ML recurrent state (`MLState`).
+pub(super) struct CoreMlLaneState {
+    #[cfg(not(test))]
+    state: Retained<MLState>,
+    #[cfg(test)]
+    state: Option<Retained<MLState>>,
+}
+
+// SAFETY: Each `CoreMlLaneState` exclusively owns one `MLState` instance and is only
+// read, passed to `predictionFromFeatures_usingState`, or replaced while its owning
+// lane slot is exclusively checked out.
+unsafe impl Send for CoreMlLaneState {}
+
+impl CoreMlLaneState {
+    #[cfg(not(test))]
+    fn live_state(&self) -> Result<&MLState> {
+        Ok(&self.state)
+    }
+
+    #[cfg(test)]
+    fn live_state(&self) -> Result<&MLState> {
+        self.state
+            .as_deref()
+            .context("mock Core ML lane state has no live MLState")
+    }
+}
+
+pub(super) struct LiveCoreMlModels {
+    output_kind: OutputKind,
+    buckets: Vec<ProposeBucketModel>,
+    ingest: Option<Retained<MLModel>>,
+}
+
+#[cfg(test)]
+pub(super) struct MockCoreMlModels {
+    pub output_kind: OutputKind,
+    pub bucket_rows: Vec<usize>,
+    pub ingest_rows: Option<usize>,
+    pub canned_output: PredictOutput,
+    pub on_predict: Option<Arc<dyn Fn() + Send + Sync>>,
+    pub on_ingest: Option<Arc<dyn Fn() + Send + Sync>>,
+}
+
+/// Immutable compiled Core ML draft models shared across lanes and predictions.
+pub(super) enum CoreMlModels {
+    Live(LiveCoreMlModels),
+    #[cfg(test)]
+    Mock(MockCoreMlModels),
+}
+
+// SAFETY: `CoreMlModels` holds immutable compiled `Retained<MLModel>` handles after
+// loading (or immutable test hooks). Core ML supports concurrent `newState()` and
+// `predictionFromFeatures_usingState` across threads when paired with disjoint
+// `CoreMlExecScratch` and `CoreMlLaneState` instances.
+unsafe impl Send for CoreMlModels {}
+
+// SAFETY: All fields of `CoreMlModels` are immutable after construction; shared
+// callers pass independent `CoreMlExecScratch` and `CoreMlLaneState` values.
+unsafe impl Sync for CoreMlModels {}
+
+impl CoreMlModels {
     pub(super) fn open(
         path: &Path,
         lanes: usize,
@@ -84,7 +153,7 @@ impl CoreMlDraft {
         ingest_rows: Option<usize>,
         output_kind: OutputKind,
         profile: &DFlashProfile,
-    ) -> Result<Self> {
+    ) -> Result<(Self, CoreMlExecScratch, Vec<CoreMlLaneState>)> {
         if lanes == 0 || bucket_specs.is_empty() {
             bail!("invalid ANE draft model dimensions");
         }
@@ -96,92 +165,172 @@ impl CoreMlDraft {
             let mut sorted_specs = bucket_specs.to_vec();
             sorted_specs.sort_by_key(|spec| spec.rows);
             let mut buckets = Vec::with_capacity(sorted_specs.len());
+            let mut propose_scratch = Vec::with_capacity(sorted_specs.len());
             for spec in &sorted_specs {
                 if context < spec.rows || spec.rows < 2 {
                     bail!("invalid ANE draft bucket rows {}", spec.rows);
                 }
-                buckets.push(open_propose_bucket(
+                let (bucket_model, bucket_scratch) = open_propose_bucket(
                     path,
                     spec.function.as_deref(),
                     context,
                     spec.rows,
                     output_kind,
                     profile,
-                )?);
+                )?;
+                buckets.push(bucket_model);
+                propose_scratch.push(bucket_scratch);
             }
-            let states = (0..lanes)
-                .map(|_| unsafe { buckets[0].model.newState() })
-                .collect();
-            let ingest = ingest_rows
-                .map(|ing_rows| {
-                    open_ingest_function(path, context, ing_rows, feature_width, rotary_width)
-                })
-                .transpose()?;
-            Ok(Self {
+            let (ingest, ingest_scratch) = match ingest_rows {
+                Some(ing_rows) => {
+                    let (model, scratch) =
+                        open_ingest_function(path, context, ing_rows, feature_width, rotary_width)?;
+                    (Some(model), Some(scratch))
+                }
+                None => (None, None),
+            };
+            let models = Self::Live(LiveCoreMlModels {
+                output_kind,
                 buckets,
                 ingest,
-                states,
-            })
+            });
+            let states = (0..lanes).map(|_| models.new_lane_state()).collect();
+            let scratch = CoreMlExecScratch {
+                propose: propose_scratch,
+                ingest: ingest_scratch,
+            };
+            Ok((models, scratch, states))
         })
     }
 
+    #[cfg(test)]
+    pub(super) fn from_mock(
+        mock: MockCoreMlModels,
+        lanes: usize,
+    ) -> (Self, CoreMlExecScratch, Vec<CoreMlLaneState>) {
+        let models = Self::Mock(mock);
+        let states = (0..lanes).map(|_| models.new_lane_state()).collect();
+        let scratch = CoreMlExecScratch {
+            propose: Vec::new(),
+            ingest: None,
+        };
+        (models, scratch, states)
+    }
+
     pub(super) fn bucket_rows(&self) -> Vec<usize> {
-        self.buckets.iter().map(|b| b.rows).collect()
+        match self {
+            Self::Live(live) => live.buckets.iter().map(|b| b.rows).collect(),
+            #[cfg(test)]
+            Self::Mock(mock) => mock.bucket_rows.clone(),
+        }
     }
 
     pub(super) fn max_proposals(&self) -> usize {
-        self.buckets
-            .last()
-            .map(|b| b.rows.saturating_sub(1))
-            .unwrap_or(0)
+        match self {
+            Self::Live(live) => live
+                .buckets
+                .last()
+                .map(|b| b.rows.saturating_sub(1))
+                .unwrap_or(0),
+            #[cfg(test)]
+            Self::Mock(mock) => mock
+                .bucket_rows
+                .last()
+                .map(|&rows| rows.saturating_sub(1))
+                .unwrap_or(0),
+        }
     }
 
     pub(super) fn bucket_index_for(&self, max_tokens: usize) -> usize {
-        self.buckets
-            .iter()
-            .position(|b| b.rows.saturating_sub(1) >= max_tokens)
-            .unwrap_or_else(|| self.buckets.len() - 1)
+        match self {
+            Self::Live(live) => live
+                .buckets
+                .iter()
+                .position(|b| b.rows.saturating_sub(1) >= max_tokens)
+                .unwrap_or_else(|| live.buckets.len() - 1),
+            #[cfg(test)]
+            Self::Mock(mock) => mock
+                .bucket_rows
+                .iter()
+                .position(|&rows| rows.saturating_sub(1) >= max_tokens)
+                .unwrap_or_else(|| mock.bucket_rows.len() - 1),
+        }
     }
 
-    pub(super) fn reset(&mut self, lane: usize) -> Result<()> {
-        let state = self
-            .states
-            .get_mut(lane)
-            .context("ANE draft lane is invalid")?;
-        *state = unsafe { self.buckets[0].model.newState() };
-        Ok(())
+    pub(super) fn is_body_only(&self) -> bool {
+        let kind = match self {
+            Self::Live(live) => live.output_kind,
+            #[cfg(test)]
+            Self::Mock(mock) => mock.output_kind,
+        };
+        kind == OutputKind::HiddenStates
+    }
+
+    pub(super) fn new_lane_state(&self) -> CoreMlLaneState {
+        match self {
+            Self::Live(live) => {
+                let state = unsafe { live.buckets[0].model.newState() };
+                CoreMlLaneState {
+                    #[cfg(not(test))]
+                    state,
+                    #[cfg(test)]
+                    state: Some(state),
+                }
+            }
+            #[cfg(test)]
+            Self::Mock(_) => CoreMlLaneState { state: None },
+        }
     }
 
     pub(super) fn predict_ingest(
-        &mut self,
-        lane: usize,
+        &self,
+        scratch: &mut CoreMlExecScratch,
+        lane_state: &mut CoreMlLaneState,
         features: &[u16],
         write: &[u16],
         ctx_cos: &[u16],
         ctx_sin: &[u16],
     ) -> Result<()> {
-        let state = self.states.get(lane).context("ANE draft lane is invalid")?;
-        let ingest = self
-            .ingest
-            .as_mut()
-            .context("ANE draft package does not contain an ingest function")?;
-        autoreleasepool(|_| {
-            ingest.input_features.write_fp16_bits(features)?;
-            ingest.input_write.write_fp16_bits(write)?;
-            ingest.input_ctx_cos.write_fp16_bits(ctx_cos)?;
-            ingest.input_ctx_sin.write_fp16_bits(ctx_sin)?;
-            let _ = unsafe {
-                ingest
-                    .model
-                    .predictionFromFeatures_usingState_options_error(
-                        provider_ref(&ingest.provider),
-                        state,
-                        &ingest.options,
-                    )
+        match self {
+            Self::Live(live) => {
+                let model = live
+                    .ingest
+                    .as_ref()
+                    .context("ANE draft package does not contain an ingest function")?;
+                let ingest = scratch
+                    .ingest
+                    .as_mut()
+                    .context("ANE draft ingest scratch missing")?;
+                let state = lane_state.live_state()?;
+                autoreleasepool(|_| {
+                    ingest.input_features.write_fp16_bits(features)?;
+                    ingest.input_write.write_fp16_bits(write)?;
+                    ingest.input_ctx_cos.write_fp16_bits(ctx_cos)?;
+                    ingest.input_ctx_sin.write_fp16_bits(ctx_sin)?;
+                    let _ = unsafe {
+                        model.predictionFromFeatures_usingState_options_error(
+                            provider_ref(&ingest.provider),
+                            state,
+                            &ingest.options,
+                        )
+                    }
+                    .map_err(|error| {
+                        anyhow!("Core ML DFlash ingest prediction failed: {error:?}")
+                    })?;
+                    Ok(())
+                })
             }
-            .map_err(|error| anyhow!("Core ML DFlash ingest prediction failed: {error:?}"))?;
-            Ok(())
-        })
+            #[cfg(test)]
+            Self::Mock(mock) => {
+                if mock.ingest_rows.is_none() {
+                    bail!("ANE draft package does not contain an ingest function");
+                }
+                if let Some(hook) = &mock.on_ingest {
+                    hook();
+                }
+                Ok(())
+            }
+        }
     }
 
     #[expect(
@@ -189,8 +338,9 @@ impl CoreMlDraft {
         reason = "Core ML's fixed model inputs form the ABI"
     )]
     pub(super) fn predict(
-        &mut self,
-        lane: usize,
+        &self,
+        scratch: &mut CoreMlExecScratch,
+        lane_state: &mut CoreMlLaneState,
         bucket_index: usize,
         features: &[u16],
         write: &[u16],
@@ -201,64 +351,82 @@ impl CoreMlDraft {
         q_sin: &[u16],
         mask: &[u16],
     ) -> Result<PredictOutput> {
-        let state = self.states.get(lane).context("ANE draft lane is invalid")?;
-        let bucket = self
-            .buckets
-            .get_mut(bucket_index)
-            .context("ANE draft bucket index is invalid")?;
-        let rows = bucket.rows;
-        let width = bucket.width;
-        let output_kind = bucket.output_kind;
-        autoreleasepool(|_| {
-            bucket.input_features.write_fp16_bits(features)?;
-            bucket.input_write.write_fp16_bits(write)?;
-            bucket.input_ctx_cos.write_fp16_bits(ctx_cos)?;
-            bucket.input_ctx_sin.write_fp16_bits(ctx_sin)?;
-            bucket.input_anchor.write_fp16_bits(anchor)?;
-            bucket.input_q_cos.write_fp16_bits(q_cos)?;
-            bucket.input_q_sin.write_fp16_bits(q_sin)?;
-            bucket.input_mask.write_fp16_bits(mask)?;
-            let output = unsafe {
-                bucket
-                    .model
-                    .predictionFromFeatures_usingState_options_error(
-                        provider_ref(&bucket.provider),
-                        state,
-                        &bucket.options,
-                    )
-            }
-            .map_err(|error| anyhow!("Core ML DFlash prediction failed: {error:?}"))?;
-            match output_kind {
-                OutputKind::Tokens => Ok(PredictOutput::Tokens(read_int32_output(
-                    &output,
-                    "tokens",
-                    &[1, 1, rows - 1],
-                    "ANE draft",
-                )?)),
-                OutputKind::HiddenStates => {
-                    let out_rows = rows - 1;
-                    let mut planar = vec![0.0f32; width * out_rows];
-                    read_fp16_output_as_f32(
-                        &output,
-                        "draft_hidden",
-                        &[1, width, 1, out_rows],
-                        &mut planar,
-                        "ANE draft",
-                    )?;
-                    let mut row_major = vec![0.0f32; out_rows * width];
-                    for c in 0..width {
-                        for r in 0..out_rows {
-                            row_major[r * width + c] = planar[c * out_rows + r];
+        match self {
+            Self::Live(live) => {
+                let bucket = live
+                    .buckets
+                    .get(bucket_index)
+                    .context("ANE draft bucket index is invalid")?;
+                let bucket_scratch = scratch
+                    .propose
+                    .get_mut(bucket_index)
+                    .context("ANE draft bucket scratch index is invalid")?;
+                let state = lane_state.live_state()?;
+                let rows = bucket.rows;
+                let width = bucket.width;
+                let output_kind = bucket.output_kind;
+                autoreleasepool(|_| {
+                    bucket_scratch.input_features.write_fp16_bits(features)?;
+                    bucket_scratch.input_write.write_fp16_bits(write)?;
+                    bucket_scratch.input_ctx_cos.write_fp16_bits(ctx_cos)?;
+                    bucket_scratch.input_ctx_sin.write_fp16_bits(ctx_sin)?;
+                    bucket_scratch.input_anchor.write_fp16_bits(anchor)?;
+                    bucket_scratch.input_q_cos.write_fp16_bits(q_cos)?;
+                    bucket_scratch.input_q_sin.write_fp16_bits(q_sin)?;
+                    bucket_scratch.input_mask.write_fp16_bits(mask)?;
+                    let output = unsafe {
+                        bucket
+                            .model
+                            .predictionFromFeatures_usingState_options_error(
+                                provider_ref(&bucket_scratch.provider),
+                                state,
+                                &bucket_scratch.options,
+                            )
+                    }
+                    .map_err(|error| anyhow!("Core ML DFlash prediction failed: {error:?}"))?;
+                    match output_kind {
+                        OutputKind::Tokens => Ok(PredictOutput::Tokens(read_int32_output(
+                            &output,
+                            "tokens",
+                            &[1, 1, rows - 1],
+                            "ANE draft",
+                        )?)),
+                        OutputKind::HiddenStates => {
+                            let out_rows = rows - 1;
+                            let mut planar = vec![0.0f32; width * out_rows];
+                            read_fp16_output_as_f32(
+                                &output,
+                                "draft_hidden",
+                                &[1, width, 1, out_rows],
+                                &mut planar,
+                                "ANE draft",
+                            )?;
+                            let mut row_major = vec![0.0f32; out_rows * width];
+                            for c in 0..width {
+                                for r in 0..out_rows {
+                                    row_major[r * width + c] = planar[c * out_rows + r];
+                                }
+                            }
+                            Ok(PredictOutput::HiddenStates {
+                                rows: out_rows,
+                                width,
+                                data: row_major,
+                            })
                         }
                     }
-                    Ok(PredictOutput::HiddenStates {
-                        rows: out_rows,
-                        width,
-                        data: row_major,
-                    })
-                }
+                })
             }
-        })
+            #[cfg(test)]
+            Self::Mock(mock) => {
+                if bucket_index >= mock.bucket_rows.len() {
+                    bail!("ANE draft bucket index is invalid");
+                }
+                if let Some(hook) = &mock.on_predict {
+                    hook();
+                }
+                Ok(mock.canned_output.clone())
+            }
+        }
     }
 }
 
@@ -269,7 +437,7 @@ fn open_propose_bucket(
     rows: usize,
     output_kind: OutputKind,
     profile: &DFlashProfile,
-) -> Result<ProposeBucket> {
+) -> Result<(ProposeBucketModel, ProposeBucketScratch)> {
     let model = load_ane_function(path, function_name, "ANE draft")?;
     validate_shape(&model, context, rows, output_kind, profile)?;
     let feature_width = profile
@@ -312,23 +480,27 @@ fn open_propose_bucket(
         "ANE draft",
     )?;
 
-    Ok(ProposeBucket {
-        rows,
-        width: anchor_width,
-        output_kind,
-        model,
-        input_features,
-        input_write,
-        input_ctx_cos,
-        input_ctx_sin,
-        input_anchor,
-        input_q_cos,
-        input_q_sin,
-        input_mask,
-        _output: bucket_output,
-        provider,
-        options,
-    })
+    Ok((
+        ProposeBucketModel {
+            rows,
+            width: anchor_width,
+            output_kind,
+            model,
+        },
+        ProposeBucketScratch {
+            input_features,
+            input_write,
+            input_ctx_cos,
+            input_ctx_sin,
+            input_anchor,
+            input_q_cos,
+            input_q_sin,
+            input_mask,
+            _output: bucket_output,
+            provider,
+            options,
+        },
+    ))
 }
 
 fn open_ingest_function(
@@ -337,7 +509,7 @@ fn open_ingest_function(
     ingest_rows: usize,
     feature_width: usize,
     rotary_width: usize,
-) -> Result<CoreMlIngest> {
+) -> Result<(Retained<MLModel>, IngestScratch)> {
     if context < ingest_rows || ingest_rows == 0 {
         bail!("invalid ANE draft ingest dimensions");
     }
@@ -368,16 +540,18 @@ fn open_ingest_function(
         "ANE draft ingest",
     )?;
     let options = build_output_options(&[("ack", output_ack.array())]);
-    Ok(CoreMlIngest {
+    Ok((
         model,
-        input_features,
-        input_write,
-        input_ctx_cos,
-        input_ctx_sin,
-        _output_ack: output_ack,
-        provider,
-        options,
-    })
+        IngestScratch {
+            input_features,
+            input_write,
+            input_ctx_cos,
+            input_ctx_sin,
+            _output_ack: output_ack,
+            provider,
+            options,
+        },
+    ))
 }
 
 fn validate_shape(
