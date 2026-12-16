@@ -1,0 +1,116 @@
+diff --git a/src/models/inkling2.cpp b/src/models/inkling2.cpp
+--- a/src/models/inkling2.cpp
++++ b/src/models/inkling2.cpp
+@@ -4,6 +4,7 @@
+ #include "ggml-backend.h"
+ 
+ #include <algorithm>
++#include <cstdio>
+ #include <cstring>
+ #include <map>
+ #include <mutex>
+@@ -20,6 +21,16 @@
+ // memory: one chunk of rows is staged on the host, rearranged, written back.
+ // the values are unchanged, so the MoE GEMV stays bit-exact; the 8-byte code
+ // half a thread owns becomes aligned and loads as one uint2 instead of four uint16
++// Skippy round 34 c8: the layout class. INKLING2_C8_LAYOUT, read once per process; off unless set.
++// a1 = copies of a mix slice not built because the view is already contiguous;
++// a2 = strided slices served contiguous by the channel-major mix result. Counted for n_tokens 1 only.
++static bool inkling2_c8_layout_enabled() {
++    static const bool on = getenv("INKLING2_C8_LAYOUT") != nullptr;
++    return on;
++}
++static long long inkling2_c8_a1 = 0;
++static long long inkling2_c8_a2 = 0;
++
+ static void inkling2_repack_iq4_nl_soa(ggml_tensor * t) {
+     const int64_t nb_blocks = t->ne[0]/32;       // IQ4_NL: 32 values in an 18-byte block
+     const size_t  row_bytes = (size_t) t->nb[1]; // blocks*18
+@@ -349,7 +360,7 @@
+ }
+ 
+ // attention over the depth: mix the earlier block outputs and cur with learned queries
+-ggml_tensor * llama_model_inkling2::graph::mix(const std::vector<ggml_tensor *> & blocks, ggml_tensor * cur, ggml_tensor * query) {
++ggml_tensor * llama_model_inkling2::graph::mix(const std::vector<ggml_tensor *> & blocks, ggml_tensor * cur, ggml_tensor * query, bool channel_major) {
+     // [norm(b_n-1), ..., norm(b_0), norm(cur)]
+     ggml_tensor * states = mix_stack({cur});
+     if (!blocks.empty()) {
+@@ -363,7 +374,12 @@
+     ggml_tensor * scores = ggml_mul_mat(ctx0, states, queries);
+     scores = ggml_soft_max_ext(ctx0, scores, nullptr, 1.0f/sqrtf(n_embd), 0.0f);
+ 
+-    return ggml_mul_mat(ctx0, scores, ggml_cont(ctx0, ggml_transpose(ctx0, states))); // [n_queries, n_embd, n_tokens]
++    ggml_tensor * states_t = ggml_cont(ctx0, ggml_transpose(ctx0, states));
++    if (channel_major && query->ne[1] > 1) {
++        // skippy c8: the same two operands in the other order: [n_embd, n_queries, n_tokens], channel-major
++        return ggml_mul_mat(ctx0, states_t, scores);
++    }
++    return ggml_mul_mat(ctx0, scores, states_t); // [n_queries, n_embd, n_tokens]
+ }
+ 
+ // causal short convolution with a residual; dynamic adds input-dependent taps per head
+@@ -487,9 +503,20 @@
+     // attention inputs: SWA layers mix one, full-attention layers one each for Q, K and V
+     ggml_tensor * inputs[3] = {cur, cur, cur};
+     if (layer.attn_res_query) {
+-        ggml_tensor * mixed = mix(blocks, cur, layer.attn_res_query);
++        // skippy c8 (INKLING2_C8_LAYOUT): with more than one query the mix result is channel-major, so every slice is contiguous
++        const bool c8_on = inkling2_c8_layout_enabled();
++        const bool c8_cm = c8_on && layer.attn_res_query->ne[1] > 1;
++        ggml_tensor * mixed = mix(blocks, cur, layer.attn_res_query, c8_cm);
+         for (int j = 0; j < 3; ++j) {
+-            inputs[j] = ggml_reshape_2d(ctx0, ggml_cont(ctx0, ggml_view_3d(ctx0, mixed, 1, n_embd, n_tokens, mixed->nb[1], mixed->nb[2], (is_swa ? 0 : j)*mixed->nb[0])), n_embd, n_tokens);
++            ggml_tensor * slice = c8_cm
++                ? ggml_view_3d(ctx0, mixed, 1, n_embd, n_tokens, mixed->nb[0], mixed->nb[2], (is_swa ? 0 : j)*mixed->nb[1])
++                : ggml_view_3d(ctx0, mixed, 1, n_embd, n_tokens, mixed->nb[1], mixed->nb[2], (is_swa ? 0 : j)*mixed->nb[0]);
++            // a copy is built only where the view is not contiguous
++            const bool no_copy = c8_on && ggml_is_contiguous(slice);
++            if (no_copy && n_tokens == 1) {
++                if (c8_cm) { inkling2_c8_a2++; } else { inkling2_c8_a1++; }
++            }
++            inputs[j] = ggml_reshape_2d(ctx0, no_copy ? slice : ggml_cont(ctx0, slice), n_embd, n_tokens);
+         }
+     }
+ 
+@@ -588,7 +615,7 @@
+     cb(ffn_inp, "ffn_inp", il);
+ 
+     // MoE
+-    cur = ggml_reshape_2d(ctx0, mix(blocks, cur, layer.ffn_res_query), n_embd, n_tokens);
++    cur = ggml_reshape_2d(ctx0, mix(blocks, cur, layer.ffn_res_query, false), n_embd, n_tokens);
+     if (messages) {
+         cur = control(cur, message(LOOP_CTRL_FFN), *loop, LOOP_CTRL_FFN);
+     }
+@@ -620,12 +647,19 @@
+ }
+ 
+ void llama_model_inkling2::graph::build_output(ggml_tensor * cur, const std::vector<ggml_tensor *> & blocks) {
+-    cur = ggml_reshape_2d(ctx0, mix(blocks, cur, model.output_res_query), n_embd, n_tokens);
++    cur = ggml_reshape_2d(ctx0, mix(blocks, cur, model.output_res_query, false), n_embd, n_tokens);
+     cur = build_norm(cur, model.output_norm, nullptr, LLM_NORM_RMS, -1);
+ 
+     // DSpark target features: the last one is the final norm output of every token
+     res->t_layer_inp[n_layer] = cur;
+ 
++    // skippy c8: the C8PROOF line of this graph build, once per decode graph (n_tokens 1); the counters restart
++    if (inkling2_c8_layout_enabled() && n_tokens == 1) {
++        fprintf(stderr, "C8PROOF a1=%lld a2=%lld n_tokens=%d\n", inkling2_c8_a1, inkling2_c8_a2, (int) n_tokens);
++        inkling2_c8_a1 = 0;
++        inkling2_c8_a2 = 0;
++    }
++
+     if (inp_out_ids) {
+         cur = ggml_get_rows(ctx0, cur, inp_out_ids);
+     }
+diff --git a/src/models/models.h b/src/models/models.h
+--- a/src/models/models.h
++++ b/src/models/models.h
+@@ -2869,7 +2869,7 @@
+ 
+     struct graph : public llm_graph_context {
+         graph(const llm_graph_params & params);
+-        ggml_tensor * mix(const std::vector<ggml_tensor *> & blocks, ggml_tensor * cur, ggml_tensor * query);
++        ggml_tensor * mix(const std::vector<ggml_tensor *> & blocks, ggml_tensor * cur, ggml_tensor * query, bool channel_major = false);
+         ggml_tensor * clip(ggml_tensor * cur, ggml_tensor * scale, float threshold);
+         ggml_tensor * convolve(
+                 ggml_tensor * cur,

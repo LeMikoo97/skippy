@@ -25,7 +25,8 @@ BRANCH = 'inkling2-fleet-sync'
 BUNDLES = ['8f4a1385f678', 'e2416e016c21', 'a92194836670', 'b4c2f1b83a40', 'ea305f2f17bf', '717266a92ae1',
                'e56817b4c437', '0695fccd2497', '8e12995bd9f6', '1f27d40bb9c0', '5e0f86e6a4a8', 'a09550286976', '0051d6e449fd', '1438f6545bed', 'bf31eb1f8305', '41ad949f4e90',
                '325874c7ea79', 'fadc24a9bafb', '043788d69b66', 'b4545b536a96',   # b4545b536a96 = round 47 c15 (41ad949f4e90 + dspark-favec-decode-split.patch LAST; the twelve-chunk bundle of job_cbdct01xa52b6j6; supersedes af88dcafcfe9)   # 043788d69b66 = round 46 c14 (41ad949f4e90 + dspark-iq2kernel-idoh.patch LAST)   # 325874c7ea79 = round 43 c9 (41ad949f4e90 + dspark-favec-split.patch LAST; the twelve-chunk bundle of job_xvyh3zfnjdz51jg)   # bf31eb1f8305 = round 42 c5 first bundle (the patch draft that did not compile; history); 41ad949f4e90 = round 42 c5 (the a09550286976 stack plus dspark-mulmv-shape.patch LAST)   # 0051d6e449fd = round 34 c12 (the c6 order + dspark-c12-tuning-log.patch LAST)   # round 27, round 30, the round-29 sweep, round 29 step 2, round 31, round 33 (copied once its directory exists); round 34 c2 (the depth-0 profile job); round 36 r0 (the M1 Ultra measurement-building job); round 34 c5 (the FA vec decode-configuration sweep: the c2 bundle plus dspark-favec-knob.patch LAST); round 34 c6 (the dispatch class: the c1 bundle plus dspark-c6-dispatch.patch LAST, behind GGML_METAL_C6_DISPATCH)   # round 34 c7 (the residual query mix in ONE dispatch behind GGML_METAL_C7_MIX: the c6 bundle plus dspark-c7-mix.patch LAST)
-               '58f0be0e2673']   # 58f0be0e2673 = round 48 c16 (b4545b536a96 with only run_ab_sync.sh changed: the OPUNFUSED record of the instrumented extra-arm logs; the eighteen patches byte for byte)
+               '58f0be0e2673',   # 58f0be0e2673 = round 48 c16 (b4545b536a96 with only run_ab_sync.sh changed: the OPUNFUSED record of the instrumented extra-arm logs; the eighteen patches byte for byte)
+               'a95fe8830249']   # a95fe8830249 = round 49 c17 (58f0be0e2673 + dspark-rpt-gain.patch LAST: the one-row-per-thread q8_0 GEMV for K 64 to 4608; the nineteen patches)
 # <directory> -> the files of the local correctness check that are carried: the runner and its logs
 LOCAL_CHECKS = {'r29-local': ('run.sh', 'correctness1.log', 'correctness2.log',
                               'correctness1-failed-launch.log', 'correctness1-failed-launch2.log',
@@ -83,6 +84,8 @@ LOCAL_CHECKS = {'r29-local': ('run.sh', 'correctness1.log', 'correctness2.log',
                 'r34-local/gate-m6c15b': ('run.sh', 'correctness.log'),
                 'r34-local/gate-m6c16': ('correctness.log',),
                 'r34-local/gate-m6c16r2': ('correctness.log', 'scheduling.json'),   # the round-48 r2 gate (tools/gate_c16r2.py): its log and sidecar   # the round-48 gate (tools/gate_c16.py is carried with the tools): its log
+                # the round-49 gate (tools/gate_c17.py is carried with the tools): its verdict log and the numerical log (no binary, no server log, no build)
+                'r49-local/gate-m6c17': ('correctness.log', 'numerical.log'),
                 # the round-36 r0 gate (the job's configuration with one repetition and a one-minute sustained warm-up): the runner only - the
                 # passing log is NOT carried: its 'state' lines name the processes of the local machine (the derived harness is in the bundle)
                 'r36-local/gate': ('run.sh',),

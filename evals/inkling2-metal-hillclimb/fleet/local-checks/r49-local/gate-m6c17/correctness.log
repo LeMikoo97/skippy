@@ -1,0 +1,16 @@
+r49-c17 local gate: 13 checks, 0 failed; started 2026-12-16T19:05:21Z
+ok   the patch file is the built one
+ok   the edited standing tree equals the patched files (sha256)
+ok   rpt_test builds against the gate build
+ok   the off-run prints no MUL_MV_RPT line
+ok   tg32: rc 0, exactly one MUL_MV_RPT line naming tg=32, outputs equal off within 1e-4 (max abs diff 1.910e-06)
+ok   tg64: rc 0, exactly one MUL_MV_RPT line naming tg=64, outputs equal off within 1e-4 (max abs diff 1.910e-06)
+ok   tg128: rc 0, exactly one MUL_MV_RPT line naming tg=128, outputs equal off within 1e-4 (max abs diff 1.910e-06)
+ok   tg256: rc 0, exactly one MUL_MV_RPT line naming tg=256, outputs equal off within 1e-4 (max abs diff 1.910e-06)
+ok   scope: K=4608 x N=64 with the switch on prints no MUL_MV_RPT line and its outputs are IDENTICAL to off
+ok   scope: K=96 above the limit 64 prints no MUL_MV_RPT line
+ok   TG unset defaults to 64 (outputs equal the tg64 run)
+ok   real server path ON: the kept env plus the switch runs the IQ2_M model at depth 0 (2 reps of 64 tokens), exactly one MUL_MV_RPT line, no error or assert line
+ok   real server path OFF: no MUL_MV_RPT line, no error or assert line
+GATE VERDICT PASS
+r49-c17-local-gate: verdict rc=0 2026-12-16T19:06:06Z

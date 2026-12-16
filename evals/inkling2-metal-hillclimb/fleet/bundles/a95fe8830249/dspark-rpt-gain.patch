@@ -1,0 +1,93 @@
+diff --git a/ggml/src/ggml-metal/ggml-metal-device.cpp b/ggml/src/ggml-metal/ggml-metal-device.cpp
+--- a/ggml/src/ggml-metal/ggml-metal-device.cpp
++++ b/ggml/src/ggml-metal/ggml-metal-device.cpp
+@@ -1273,6 +1273,32 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv(ggml_meta
+                         }
+                     }
+                 }
++
++                // Skippy fleet round 49 (M6B-NS c17): one row per thread for tiny-K dense q8_0 GEMVs at batch 1.
++                // The generic kernel gives a simdgroup nr0 rows and spreads each row's blocks over its 32 lanes: at K = 64
++                // only 8 lanes of 32 load and the op is thousands of threadgroups that each do two small loads. Here a
++                // threadgroup of TG threads owns TG rows, one per thread. GGML_METAL_MUL_MV_Q8_RPT=<K> selects the kernel
++                // for ne00 <= K; GGML_METAL_MUL_MV_Q8_RPT_TG=<32|64|128|256> is the threadgroup size (default 64).
++                // Default off = the standing path. One firing-proof line per process (MUL_MV_RPT).
++                {
++                    static const int rpt_kmax = getenv("GGML_METAL_MUL_MV_Q8_RPT")    ? atoi(getenv("GGML_METAL_MUL_MV_Q8_RPT"))    : 0;
++                    static const int rpt_tg   = getenv("GGML_METAL_MUL_MV_Q8_RPT_TG") ? atoi(getenv("GGML_METAL_MUL_MV_Q8_RPT_TG")) : 64;
++                    static const int rpt_sel  = (rpt_tg == 32 || rpt_tg == 128 || rpt_tg == 256) ? rpt_tg : 64;
++                    static bool printed = false;
++
++                    if (rpt_kmax > 0 && (int) ne00 <= rpt_kmax && ne11 == 1 && ne12 == 1 && ne13 == 1 && ne02 == 1 && ne03 == 1 &&
++                        ne00 % 32 == 0 && ne10 == ne00 && tsrc1 == GGML_TYPE_F32 && op->src[1]->nb[0] == sizeof(float)) {
++                        nsg = rpt_sel/32;
++                        nr0 = rpt_sel;
++                        smem = 0;
++                        snprintf(suffix_buf, sizeof(suffix_buf), "_rpt");
++                        if (!printed) {
++                            // firing proof: a sweep must find this line, else its knobs are not in the build
++                            fprintf(stderr, "MUL_MV_RPT kmax=%d tg=%d\n", rpt_kmax, rpt_sel);
++                            printed = true;
++                        }
++                    }
++                }
+             } break;
+         case GGML_TYPE_MXFP4:
+             {
+diff --git a/ggml/src/ggml-metal/kernels/mul_mv.metal b/ggml/src/ggml-metal/kernels/mul_mv.metal
+--- a/ggml/src/ggml-metal/kernels/mul_mv.metal
++++ b/ggml/src/ggml-metal/kernels/mul_mv.metal
+@@ -633,6 +633,53 @@ kernel void kernel_mul_mv_q8_0_f32_r8(
+     kernel_mul_mv_q8_0_f32_impl<8, constant ggml_metal_kargs_mul_mv &>(args, src0, src1, dst, shmem, tgpig, tiisg, sgitg);
+ }
+ 
++// Skippy fleet round 49 (M6B-NS c17): tiny-K q8_0 GEMV, one row per thread.
++// A threadgroup of args.nr0 threads owns args.nr0 consecutive rows of src0 (the host sets nr0 = threads per
++// threadgroup); every thread computes one full row against the single src1 column: nb blocks of 32 int8 quants and
++// their f16 scales, dot product with the f32 activations in f32, the same arithmetic as the generic kernel.
++[[host_name("kernel_mul_mv_q8_0_f32_rpt")]]
++kernel void kernel_mul_mv_q8_0_f32_rpt(
++        constant ggml_metal_kargs_mul_mv & args,
++        device const char * src0,
++        device const char * src1,
++        device       char * dst,
++        uint3 tgpig[[threadgroup_position_in_grid]],
++        uint   tiitg[[thread_index_in_threadgroup]]) {
++    const int r0 = tgpig.x*args.nr0 + tiitg;   // one row per thread
++    const int r1 = tgpig.y;
++    const int im = tgpig.z;
++
++    if (r0 >= args.ne01) {
++        return;
++    }
++
++    const uint i12 = im%args.ne12;
++    const uint i13 = im/args.ne12;
++
++    device const block_q8_0 * x = (device const block_q8_0 *) (src0 + (uint64_t) r0*args.nb01 + (i12/args.r2)*args.nb02 + (i13/args.r3)*args.nb03);
++    device const float      * y = (device const float *)      (src1 + (uint64_t) r1*args.nb11 + i12*args.nb12 + i13*args.nb13);
++
++    const int nb = args.ne00/QK8_0;
++
++    float sumf = 0.f;
++
++    for (int ib = 0; ib < nb; ++ib) {
++        device const int8_t * qs = x[ib].qs;
++        device const float  * yb = y + ib*QK8_0;
++
++        float sumq = 0.f;
++        for (int i = 0; i < QK8_0; ++i) {
++            sumq += qs[i]*yb[i];
++        }
++
++        sumf += sumq*x[ib].d;
++    }
++
++    device float * dst_f32 = (device float *) dst + (uint64_t) im*args.ne0*args.ne1 + (uint64_t) r1*args.ne0 + r0;
++
++    *dst_f32 = sumf;
++}
++
+ // mat-vec kernel processing in chunks of float4
+ // chpb - chunks per quantization block
+ template<short r1ptg, typename q_t, short chpb, void (*deq_t4)(device const q_t *, short, thread float4 &) >
