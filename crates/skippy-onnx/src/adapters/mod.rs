@@ -5,21 +5,112 @@ pub mod clip;
 pub mod depth;
 pub mod embedding;
 pub(crate) mod pixels;
+pub mod reranker;
 pub mod whisper;
 
+use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 
-use crate::ane_coord::AneCoord;
-use crate::execution::SessionOptions;
-use anyhow::{Context, Result, bail};
+use crate::ane_coord::{AneCoord, AneSlotLease};
+use crate::execution::{Device, Graph, SessionOptions};
+use anyhow::{Context, Result, bail, ensure};
 use image::DynamicImage;
 use serde::{Deserialize, Serialize};
+use tokenizers::Tokenizer;
 
 pub use clip::LabelScore;
 pub use depth::{DepthMap, OutputResolution};
+pub use embedding::{Embeddings, TextEncoder};
 pub use pixels::resize_rgb;
+pub use reranker::{RerankScores, ScoreActivation, TextReranker};
 pub use whisper::Transcription;
+
+const DEFAULT_BUCKET_LENGTHS: [usize; 4] = [64, 128, 256, 512];
+const MAX_TEXT_BATCH_SIZE: usize = 256;
+
+/// Validated, strictly increasing sequence-length buckets used to bound Core ML
+/// shape specialization.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SequenceBuckets(Vec<NonZeroUsize>);
+
+impl SequenceBuckets {
+    pub fn new(buckets: Vec<NonZeroUsize>) -> Result<Self> {
+        ensure!(!buckets.is_empty(), "sequence buckets cannot be empty");
+        ensure!(
+            buckets.windows(2).all(|pair| pair[0] < pair[1]),
+            "sequence buckets must be strictly increasing"
+        );
+        Ok(Self(buckets))
+    }
+
+    pub fn from_lengths(lengths: &[usize]) -> Result<Self> {
+        let buckets = lengths
+            .iter()
+            .map(|&len| NonZeroUsize::new(len).context("sequence bucket length must be positive"))
+            .collect::<Result<Vec<_>>>()?;
+        Self::new(buckets)
+    }
+
+    pub fn as_slice(&self) -> &[NonZeroUsize] {
+        &self.0
+    }
+
+    /// Smallest bucket `>= max_input_len` clamped to `limit`, or `max_input_len`
+    /// clamped to `limit` if it exceeds the largest bucket.
+    pub fn select_for(&self, max_input_len: NonZeroUsize, limit: NonZeroUsize) -> NonZeroUsize {
+        match self
+            .0
+            .iter()
+            .copied()
+            .find(|bucket| bucket.get() >= max_input_len.get())
+        {
+            Some(bucket) => bucket.min(limit),
+            None => max_input_len.min(limit),
+        }
+    }
+}
+
+impl Default for SequenceBuckets {
+    fn default() -> Self {
+        let buckets = DEFAULT_BUCKET_LENGTHS
+            .into_iter()
+            .filter_map(NonZeroUsize::new)
+            .collect();
+        Self(buckets)
+    }
+}
+
+/// Sequence padding policy for encoder-only ONNX text adapters.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub enum BucketingPolicy {
+    #[default]
+    Dynamic,
+    Static(SequenceBuckets),
+}
+
+impl BucketingPolicy {
+    pub fn default_for_device(device: Device) -> Self {
+        match device {
+            Device::Ane => Self::Static(SequenceBuckets::default()),
+            Device::Cpu => Self::Dynamic,
+        }
+    }
+
+    pub fn target_length(&self, max_input_len: NonZeroUsize, limit: NonZeroUsize) -> NonZeroUsize {
+        match self {
+            Self::Dynamic => max_input_len.min(limit),
+            Self::Static(buckets) => buckets.select_for(max_input_len, limit),
+        }
+    }
+
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::Dynamic => "dynamic",
+            Self::Static(_) => "static",
+        }
+    }
+}
 
 #[derive(Debug)]
 pub struct InvalidRequest(pub String);
@@ -236,6 +327,163 @@ fn validate_vector(shape: &[i64], data: &[f32], name: &str, expected: usize) -> 
     Ok(())
 }
 
+pub(crate) struct PaddedBatch {
+    pub(crate) tokens: Vec<i64>,
+    pub(crate) mask: Vec<i64>,
+    pub(crate) type_ids: Vec<i64>,
+    pub(crate) length: usize,
+}
+
+pub(crate) fn validate_text_batch_size(size: usize, kind: &str) -> Result<()> {
+    if !(1..=MAX_TEXT_BATCH_SIZE).contains(&size) {
+        return Err(InvalidRequest::new(format!(
+            "input: provide between 1 and {MAX_TEXT_BATCH_SIZE} {kind} inputs; this request has {size}"
+        ))
+        .into());
+    }
+    Ok(())
+}
+
+pub(crate) fn prepare_padded_batch(
+    ids: &[&[u32]],
+    types: Option<&[&[u32]]>,
+    pad: u32,
+    limit: NonZeroUsize,
+    policy: &BucketingPolicy,
+) -> Result<PaddedBatch> {
+    ensure!(!ids.is_empty(), "empty text batch");
+    if let Some(types) = types {
+        ensure!(types.len() == ids.len(), "mismatched token_type_ids batch");
+    }
+    let mut max_len = 0usize;
+    for (index, input) in ids.iter().enumerate() {
+        if input.is_empty() {
+            return Err(InvalidRequest::new(format!(
+                "input[{index}]: array tokens cannot be empty"
+            ))
+            .into());
+        }
+        if input.len() > limit.get() {
+            return Err(InvalidRequest::new(format!(
+                "input[{index}]: maximum input length is {} tokens; this input has {}",
+                limit.get(),
+                input.len()
+            ))
+            .into());
+        }
+        if let Some(types) = types {
+            ensure!(
+                types[index].len() == input.len(),
+                "mismatched token_type_ids length at input[{index}]"
+            );
+        }
+        max_len = max_len.max(input.len());
+    }
+    let max_input_len = NonZeroUsize::new(max_len).context("checked non-empty input")?;
+    let length = policy.target_length(max_input_len, limit).get();
+    let batch = ids.len();
+    let mut tokens = vec![i64::from(pad); batch * length];
+    let mut mask = vec![0i64; batch * length];
+    let mut type_ids = vec![0i64; batch * length];
+    for (index, input) in ids.iter().enumerate() {
+        let start = index * length;
+        let end = start + input.len();
+        mask[start..end].fill(1);
+        for (target, &id) in tokens[start..end].iter_mut().zip(*input) {
+            *target = i64::from(id);
+        }
+        if let Some(types) = types {
+            for (target, &id) in type_ids[start..end].iter_mut().zip(types[index]) {
+                *target = i64::from(id);
+            }
+        }
+    }
+    Ok(PaddedBatch {
+        tokens,
+        mask,
+        type_ids,
+        length,
+    })
+}
+
+pub(crate) fn load_text_encoder_contract(
+    directory: &Path,
+    options: &SessionOptions,
+    graph_path: &Path,
+    kind: &str,
+) -> Result<(Graph, Tokenizer, u32, NonZeroUsize, bool)> {
+    options.validate()?;
+    let config = read_json(directory, "config.json")?;
+    let pad = u32::try_from(
+        config["pad_token_id"]
+            .as_u64()
+            .context("missing pad token")?,
+    )?;
+    let limit = usize::try_from(
+        config["max_position_embeddings"]
+            .as_u64()
+            .context("missing text context length")?,
+    )?;
+    let limit = NonZeroUsize::new(limit).context("text context length must be positive")?;
+    ensure!(
+        limit.get() <= i32::MAX as usize,
+        "{kind} context length exceeds the supported range"
+    );
+    let mut tokenizer = Tokenizer::from_file(directory.join("tokenizer.json"))
+        .map_err(|error| anyhow::anyhow!("load {kind} tokenizer: {error}"))?;
+    tokenizer
+        .id_to_token(pad)
+        .context("pad token is absent from the vocabulary")?;
+    tokenizer.with_padding(None);
+    tokenizer
+        .with_truncation(None)
+        .map_err(|error| anyhow::anyhow!("configure {kind} tokenizer: {error}"))?;
+    let graph = options.load(graph_path)?;
+    let has = |name| graph.inputs().iter().any(|input| input.name() == name);
+    ensure!(
+        has("input_ids")
+            && has("attention_mask")
+            && graph.inputs().iter().all(|input| matches!(
+                input.name(),
+                "input_ids" | "attention_mask" | "token_type_ids"
+            )),
+        "unsupported {kind} graph input contract"
+    );
+    let has_token_type_ids = has("token_type_ids");
+    Ok((graph, tokenizer, pad, limit, has_token_type_ids))
+}
+
+#[cfg(feature = "ane-scheduler")]
+pub(crate) fn acquire_ane_slot(
+    ane: Option<&AneCoord>,
+    model_key: &str,
+    resident_warm: bool,
+) -> Option<AneSlotLease> {
+    use skippy_ane_scheduler::ane_scheduler::{
+        AneAssignment, AneCostUnits, AneModelKey, AnePriority, AneRequest, AneWorkload,
+    };
+    let coord = ane?;
+    let request = AneRequest::new(AneModelKey::from_name(model_key), AneWorkload::CoreMlGraph)
+        .with_priority(AnePriority::Interactive)
+        .with_units(AneCostUnits::ONE)
+        .with_exclusive_model(true)
+        .with_cpu_fallback(false)
+        .with_resident_warm(resident_warm);
+    match coord.scheduler().schedule_blocking(request, None).ok()? {
+        AneAssignment::Ane(grant) => Some(AneSlotLease(grant)),
+        AneAssignment::CpuFallback => None,
+    }
+}
+
+#[cfg(not(feature = "ane-scheduler"))]
+pub(crate) fn acquire_ane_slot(
+    _ane: Option<&AneCoord>,
+    _model_key: &str,
+    _resident_warm: bool,
+) -> Option<AneSlotLease> {
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -273,5 +521,58 @@ mod tests {
             graph(root, "vision_model", Variant::Int8),
             root.join("onnx/vision_model_int8.onnx")
         );
+    }
+
+    #[test]
+    fn sequence_buckets_validation_and_selection() {
+        assert!(SequenceBuckets::from_lengths(&[]).is_err());
+        assert!(SequenceBuckets::from_lengths(&[0, 64]).is_err());
+        assert!(SequenceBuckets::from_lengths(&[128, 64]).is_err());
+        assert!(SequenceBuckets::from_lengths(&[64, 64]).is_err());
+
+        let buckets = SequenceBuckets::default();
+        let limit = NonZeroUsize::new(512).unwrap();
+        let tight_limit = NonZeroUsize::new(220).unwrap();
+        let high_limit = NonZeroUsize::new(1024).unwrap();
+        for (input_len, cap, expected) in [
+            (1, limit, 64),
+            (64, limit, 64),
+            (65, limit, 128),
+            (200, tight_limit, 220),
+            (600, high_limit, 600),
+        ] {
+            let selected = buckets.select_for(NonZeroUsize::new(input_len).unwrap(), cap);
+            assert_eq!(selected.get(), expected);
+        }
+        assert_eq!(
+            BucketingPolicy::Dynamic
+                .target_length(NonZeroUsize::new(37).unwrap(), limit)
+                .get(),
+            37
+        );
+    }
+
+    #[test]
+    fn prepare_padded_batch_pads_ids_zeroes_mask_and_rejects_oversize() {
+        let policy = BucketingPolicy::Static(SequenceBuckets::from_lengths(&[4, 8]).unwrap());
+        let limit = NonZeroUsize::new(6).unwrap();
+        let a: &[u32] = &[10, 11];
+        let b: &[u32] = &[20, 21, 22, 23, 24];
+        let types_a: &[u32] = &[0, 0];
+        let types_b: &[u32] = &[0, 0, 1, 1, 1];
+        let batch =
+            prepare_padded_batch(&[a, b], Some(&[types_a, types_b]), 99, limit, &policy).unwrap();
+        // Smallest bucket >= 5 is 8, clamped to limit 6.
+        assert_eq!(batch.length, 6);
+        assert_eq!(
+            batch.tokens,
+            vec![10, 11, 99, 99, 99, 99, 20, 21, 22, 23, 24, 99]
+        );
+        assert_eq!(batch.mask, vec![1, 1, 0, 0, 0, 0, 1, 1, 1, 1, 1, 0]);
+        assert_eq!(batch.type_ids, vec![0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 0]);
+
+        let too_long: &[u32] = &[1, 2, 3, 4, 5, 6, 7];
+        assert!(prepare_padded_batch(&[too_long], None, 99, limit, &policy).is_err());
+        assert!(prepare_padded_batch(&[&[]], None, 99, limit, &policy).is_err());
     }
 }

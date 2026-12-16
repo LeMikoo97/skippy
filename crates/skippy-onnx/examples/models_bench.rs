@@ -2,6 +2,7 @@
 //! Whisper WAV decoding and feature extraction are included.
 
 use std::{
+    collections::BTreeMap,
     io::{self, BufRead, Write},
     num::NonZeroU32,
     path::PathBuf,
@@ -15,10 +16,20 @@ use image::DynamicImage;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use skippy_onnx::{
-    adapters::{self, DepthMap, LabelScore, ModelKind, OutputResolution, Transcription, Variant},
+    adapters::{
+        self, BucketingPolicy, DepthMap, Embeddings, LabelScore, ModelKind, OutputResolution,
+        RerankScores, SequenceBuckets, TextEncoder, TextReranker, Transcription, Variant,
+    },
     execution::{Device, SessionOptions},
     ocr::{self, Page},
 };
+
+const DEFAULT_SEQ_LENGTHS: &[usize] = &[24, 48, 80, 120, 192, 280, 384, 480];
+const PROMPT_WORDS: &[&str] = &[
+    "alpha", "bravo", "charlie", "delta", "echo", "foxtrot", "golf", "hotel", "india", "juliet",
+    "kilo", "lima",
+];
+const RERANK_QUERY: &str = "What causes memory pressure during concurrent neural inference?";
 
 #[derive(Clone, Copy, Debug, ValueEnum)]
 enum Task {
@@ -26,6 +37,14 @@ enum Task {
     Clip,
     Whisper,
     Depth,
+    Embed,
+    Rerank,
+}
+
+#[derive(Clone, Copy, Debug, ValueEnum)]
+enum BucketPolicyArg {
+    Dynamic,
+    Static,
 }
 
 #[derive(Parser)]
@@ -65,6 +84,12 @@ struct Args {
     /// Minimum quiet interval (ms) between background ANE dispatches while serving is active.
     #[arg(long)]
     background_pacing_ms: Option<NonZeroU32>,
+    /// Sequence bucketing policy for `embed` and `rerank` tasks.
+    #[arg(long, value_enum)]
+    bucket_policy: Option<BucketPolicyArg>,
+    /// Comma-separated target sequence lengths for `embed` and `rerank` benchmarks.
+    #[arg(long, value_delimiter = ',')]
+    seq_lengths: Vec<usize>,
 }
 
 #[cfg(feature = "ane-scheduler")]
@@ -153,6 +178,7 @@ mod pacing {
             }
             let priority = match task {
                 super::Task::Depth => AnePriority::Background,
+                super::Task::Embed | super::Task::Rerank => AnePriority::Interactive,
                 super::Task::Clip | super::Task::Indra | super::Task::Whisper => {
                     AnePriority::Normal
                 }
@@ -212,6 +238,8 @@ fn whisper_stdio(engine: &mut adapters::Engine, load_ms: f64) -> Result<()> {
 
 enum Engine {
     Ocr(Box<ocr::Engine>),
+    Embed(Box<TextEncoder>),
+    Rerank(Box<TextReranker>),
     Other(adapters::Engine),
 }
 
@@ -220,6 +248,8 @@ enum Output {
     Clip(Vec<LabelScore>),
     Whisper(Transcription),
     Depth(DepthMap),
+    Embed(Vec<Embeddings>),
+    Rerank(Vec<RerankScores>),
 }
 
 impl Output {
@@ -235,6 +265,13 @@ impl Output {
             Self::Clip(scores) => json!({"scores":scores}),
             Self::Whisper(result) => json!(result),
             Self::Depth(map) => json!(map),
+            Self::Embed(items) => json!(
+                items
+                    .iter()
+                    .map(|item| json!({"vectors": item.vectors, "token_count": item.token_count}))
+                    .collect::<Vec<_>>()
+            ),
+            Self::Rerank(items) => json!(items),
         }
     }
 
@@ -251,6 +288,14 @@ impl Output {
             Self::Clip(scores) => scores.iter().all(|score| score.score.is_finite()),
             Self::Whisper(_) => true,
             Self::Depth(map) => map.values.iter().all(|value| value.is_finite()),
+            Self::Embed(items) => items.iter().all(|item| {
+                item.vectors
+                    .iter()
+                    .all(|vec| vec.iter().all(|value| value.is_finite()))
+            }),
+            Self::Rerank(items) => items
+                .iter()
+                .all(|item| item.scores.iter().all(|value| value.is_finite())),
         }
     }
 
@@ -260,6 +305,52 @@ impl Output {
             _ => None,
         }
     }
+}
+
+fn deterministic_words(count: usize) -> String {
+    (0..count.max(1))
+        .map(|i| PROMPT_WORDS[i % PROMPT_WORDS.len()])
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn calibrate_text(
+    target_tokens: usize,
+    limit: usize,
+    mut measure: impl FnMut(&str) -> Result<usize>,
+) -> Result<String> {
+    let target = target_tokens.clamp(1, limit);
+    let mut low = 1usize;
+    let mut high = target.max(1);
+    let mut best = deterministic_words(1);
+    while low <= high {
+        let mid = low + (high - low) / 2;
+        let candidate = deterministic_words(mid);
+        let tokens = measure(&candidate)?;
+        if tokens <= target {
+            best = candidate;
+            if tokens == target {
+                break;
+            }
+            low = mid + 1;
+        } else {
+            if mid <= 1 {
+                break;
+            }
+            high = mid - 1;
+        }
+    }
+    Ok(best)
+}
+
+fn percentile_ms(sorted: &[f64], percentile: f64) -> Option<f64> {
+    if sorted.is_empty() {
+        return None;
+    }
+    let idx = ((percentile * sorted.len() as f64).ceil() as usize)
+        .saturating_sub(1)
+        .min(sorted.len() - 1);
+    Some(sorted[idx])
 }
 
 fn peak_rss_bytes() -> Option<u64> {
@@ -290,6 +381,10 @@ fn main() -> Result<()> {
     let args = Args::parse();
     ensure!(args.iterations > 0, "iterations must be positive");
     ensure!(
+        args.seq_lengths.iter().all(|&length| length > 0),
+        "seq-lengths must be positive"
+    );
+    ensure!(
         !args.whisper_stdio || matches!(args.task, Task::Whisper),
         "whisper-stdio requires task whisper"
     );
@@ -307,8 +402,13 @@ fn main() -> Result<()> {
         .with_ansi(false)
         .with_writer(std::io::stderr)
         .init();
-    let image: DynamicImage = image::open(&args.image).context("read benchmark image")?;
-    let grayscale = image.to_luma8();
+    let (image, grayscale) = if matches!(args.task, Task::Indra | Task::Clip | Task::Depth) {
+        let image: DynamicImage = image::open(&args.image).context("read benchmark image")?;
+        let grayscale = image.to_luma8();
+        (Some(image), Some(grayscale))
+    } else {
+        (None, None)
+    };
     let audio = if matches!(args.task, Task::Whisper) && !args.whisper_stdio {
         std::fs::read(&args.audio).context("read benchmark audio")?
     } else {
@@ -320,6 +420,11 @@ fn main() -> Result<()> {
         diagnostics: args.diagnostics.clone(),
     };
     options.validate()?;
+    let bucket_policy = match args.bucket_policy {
+        Some(BucketPolicyArg::Dynamic) => BucketingPolicy::Dynamic,
+        Some(BucketPolicyArg::Static) => BucketingPolicy::Static(SequenceBuckets::default()),
+        None => BucketingPolicy::default_for_device(args.device),
+    };
     #[cfg(feature = "coreml-cpu-control")]
     let coreml_policy = options.coreml_control_info()?;
     #[cfg(not(feature = "coreml-cpu-control"))]
@@ -337,12 +442,22 @@ fn main() -> Result<()> {
             &options,
             false,
         )?)),
+        Task::Embed => Engine::Embed(Box::new(TextEncoder::load_with_policy(
+            &args.model_dir,
+            &options,
+            bucket_policy.clone(),
+        )?)),
+        Task::Rerank => Engine::Rerank(Box::new(TextReranker::load_with_policy(
+            &args.model_dir,
+            &options,
+            bucket_policy.clone(),
+        )?)),
         task => Engine::Other(adapters::Engine::load_with_execution(
             match task {
                 Task::Clip => ModelKind::Clip,
                 Task::Whisper => ModelKind::Whisper,
                 Task::Depth => ModelKind::Depth,
-                Task::Indra => unreachable!(),
+                Task::Indra | Task::Embed | Task::Rerank => unreachable!(),
             },
             &args.model_dir,
             &options,
@@ -355,6 +470,30 @@ fn main() -> Result<()> {
     {
         return whisper_stdio(engine, load_ms);
     }
+    let target_seq_lengths = if args.seq_lengths.is_empty() {
+        DEFAULT_SEQ_LENGTHS
+    } else {
+        args.seq_lengths.as_slice()
+    };
+    let text_prompts: Vec<String> = match &engine {
+        Engine::Embed(encoder) => target_seq_lengths
+            .iter()
+            .map(|&target| {
+                calibrate_text(target, encoder.max_tokens(), |text| {
+                    encoder.token_count(text)
+                })
+            })
+            .collect::<Result<Vec<_>>>()?,
+        Engine::Rerank(reranker) => target_seq_lengths
+            .iter()
+            .map(|&target| {
+                calibrate_text(target, reranker.max_tokens(), |doc| {
+                    reranker.pair_token_count(RERANK_QUERY, doc)
+                })
+            })
+            .collect::<Result<Vec<_>>>()?,
+        _ => Vec::new(),
+    };
     let cancel = AtomicBool::new(false);
     #[cfg(feature = "ane-scheduler")]
     let pacer = pacing::BenchPacer::maybe_new(
@@ -381,6 +520,11 @@ fn main() -> Result<()> {
     let mut changed_outputs = Vec::new();
     for index in 0..args.warmups + args.iterations {
         if index == args.warmups {
+            match &mut engine {
+                Engine::Embed(encoder) => encoder.reset_bucket_hits(),
+                Engine::Rerank(reranker) => reranker.reset_bucket_hits(),
+                _ => {}
+            }
             if let Some(path) = &args.ready_file {
                 std::fs::write(path, std::process::id().to_string())?;
             }
@@ -395,23 +539,67 @@ fn main() -> Result<()> {
                 }
             }
         }
-        #[cfg(feature = "ane-scheduler")]
-        let _pace_grant = pacer.as_ref().and_then(pacing::BenchPacer::acquire);
-        let start = Instant::now();
+        let mut call_timings = Vec::new();
         let result = match &mut engine {
-            Engine::Ocr(engine) => Output::Ocr(engine.recognize_image(&grayscale, 0)?),
-            Engine::Other(engine) => match args.task {
-                Task::Clip => {
-                    Output::Clip(engine.clip_rank(&image, &labels, labels.len(), false, &cancel)?)
+            Engine::Ocr(engine) => {
+                #[cfg(feature = "ane-scheduler")]
+                let _pace_grant = pacer.as_ref().and_then(pacing::BenchPacer::acquire);
+                let start = Instant::now();
+                let out = Output::Ocr(
+                    engine.recognize_image(grayscale.as_ref().context("missing image")?, 0)?,
+                );
+                call_timings.push(start.elapsed().as_secs_f64() * 1000.0);
+                out
+            }
+            Engine::Embed(encoder) => {
+                let mut outputs = Vec::with_capacity(text_prompts.len());
+                for prompt in &text_prompts {
+                    #[cfg(feature = "ane-scheduler")]
+                    let _pace_grant = pacer.as_ref().and_then(pacing::BenchPacer::acquire);
+                    let start = Instant::now();
+                    let batch = [prompt.clone()];
+                    outputs.push(encoder.embed_texts(&batch)?);
+                    call_timings.push(start.elapsed().as_secs_f64() * 1000.0);
                 }
-                Task::Whisper => {
-                    Output::Whisper(engine.transcribe_wav(&audio, "en", 128, &cancel)?)
+                Output::Embed(outputs)
+            }
+            Engine::Rerank(reranker) => {
+                let mut outputs = Vec::with_capacity(text_prompts.len());
+                for doc in &text_prompts {
+                    #[cfg(feature = "ane-scheduler")]
+                    let _pace_grant = pacer.as_ref().and_then(pacing::BenchPacer::acquire);
+                    let start = Instant::now();
+                    let docs = [doc.clone()];
+                    outputs.push(reranker.rerank(RERANK_QUERY, &docs)?);
+                    call_timings.push(start.elapsed().as_secs_f64() * 1000.0);
                 }
-                Task::Depth => Output::Depth(engine.depth(&image, OutputResolution::Native)?),
-                Task::Indra => unreachable!(),
-            },
+                Output::Rerank(outputs)
+            }
+            Engine::Other(engine) => {
+                #[cfg(feature = "ane-scheduler")]
+                let _pace_grant = pacer.as_ref().and_then(pacing::BenchPacer::acquire);
+                let start = Instant::now();
+                let out = match args.task {
+                    Task::Clip => Output::Clip(engine.clip_rank(
+                        image.as_ref().context("missing image")?,
+                        &labels,
+                        labels.len(),
+                        false,
+                        &cancel,
+                    )?),
+                    Task::Whisper => {
+                        Output::Whisper(engine.transcribe_wav(&audio, "en", 128, &cancel)?)
+                    }
+                    Task::Depth => Output::Depth(engine.depth(
+                        image.as_ref().context("missing image")?,
+                        OutputResolution::Native,
+                    )?),
+                    Task::Indra | Task::Embed | Task::Rerank => unreachable!(),
+                };
+                call_timings.push(start.elapsed().as_secs_f64() * 1000.0);
+                out
+            }
         };
-        let elapsed = start.elapsed().as_secs_f64() * 1000.0;
         finite_outputs &= result.finite();
         let content = result.snapshot();
         if let Some(expected) = &reference {
@@ -423,23 +611,48 @@ fn main() -> Result<()> {
             reference = Some(content);
         }
         if index >= args.warmups {
-            samples_ms.push(elapsed);
+            samples_ms.extend(call_timings);
             generated_tokens.push(result.generated_tokens());
         } else {
-            warmup_ms.push(elapsed);
+            warmup_ms.extend(call_timings);
         }
     }
+    let mut sorted_ms = samples_ms.clone();
+    sorted_ms.sort_by(f64::total_cmp);
+    let total_ms: f64 = samples_ms.iter().sum();
+    let mean_ms = total_ms / samples_ms.len() as f64;
+    let p50_ms = percentile_ms(&sorted_ms, 0.50);
+    let p95_ms = percentile_ms(&sorted_ms, 0.95);
+    let throughput_per_s = if total_ms > 0.0 {
+        Some(samples_ms.len() as f64 / (total_ms / 1000.0))
+    } else {
+        None
+    };
+    let max_rss_bytes = peak_rss_bytes();
+    let bucket_hits: Option<&BTreeMap<usize, u64>> = match &engine {
+        Engine::Embed(encoder) => Some(encoder.bucket_hits()),
+        Engine::Rerank(reranker) => Some(reranker.bucket_hits()),
+        _ => None,
+    };
+    let reported_bucket_policy =
+        matches!(args.task, Task::Embed | Task::Rerank).then_some(bucket_policy.label());
     let task = format!("{:?}", args.task).to_lowercase();
     let report = json!({
         "task":task,"device":args.device,"cpu_threads":args.cpu_threads,
+        "bucket_policy":reported_bucket_policy,
+        "bucket_hits":bucket_hits,
+        "seq_lengths":matches!(args.task, Task::Embed | Task::Rerank).then_some(target_seq_lengths),
         "coreml_cpu_only_control":coreml_policy["coreml_cpu_only_control"],
         "engine_policy":if coreml_policy["coreml_cpu_only_control"] == true {"generic_prepared_coreml_cpu_only_control"} else if args.device == Device::Ane && matches!(args.task, Task::Whisper) {"default_ane_sequence_with_original_graph_fallback"} else if args.device == Device::Ane {"ordinary_public_coreml"} else {"original_ort_cpu"},
         "coreml_policy":coreml_policy,
         "diagnostic":args.diagnostics.is_some(),"load_ms":load_ms,
-        "warmup_ms":warmup_ms,"samples_ms":samples_ms,"content":reference,
+        "warmup_ms":warmup_ms,"samples_ms":samples_ms,
+        "mean_ms":mean_ms,"p50_ms":p50_ms,"p95_ms":p95_ms,"throughput_per_s":throughput_per_s,
+        "content":reference,
         "changed_outputs":changed_outputs,"repeat_content_exact":repeat_content_exact,
         "finite_outputs":finite_outputs,"generated_tokens":generated_tokens,
-        "peak_rss_bytes":peak_rss_bytes(),
+        "peak_rss_bytes":max_rss_bytes,
+        "max_rss_bytes":max_rss_bytes,
         "memory_limits":"Process high-water RSS includes model, runtime, input and benchmark snapshot allocations; unavailable on unsupported platforms.",
         "runtime":ort::info(),
         "inputs":{"image":args.image,"audio":args.audio,"model_dir":args.model_dir},
@@ -449,6 +662,8 @@ fn main() -> Result<()> {
             Task::Clip=>"one decoded image embedding plus four text labels and complete cosine ranking; no embedding/result reuse",
             Task::Whisper=>"complete English WAV transcription; request-local KV cache; max_output_tokens=128",
             Task::Depth=>"one decoded image native-resolution relative depth map",
+            Task::Embed=>"deterministic multi-length prompt suite encoded one request at a time",
+            Task::Rerank=>"deterministic multi-length query-document pair suite scored one request at a time",
         },
     });
     std::fs::write(

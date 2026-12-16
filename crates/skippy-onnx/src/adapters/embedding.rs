@@ -1,20 +1,33 @@
 //! Tokenization and mean pooling for encoder-only ONNX embedding bundles.
 
+use std::collections::BTreeMap;
+use std::num::NonZeroUsize;
 use std::path::Path;
 
 use anyhow::{Context, Result, anyhow, ensure};
 use ort::value::Tensor;
 use tokenizers::Tokenizer;
 
-use crate::execution::{Graph, SessionOptions};
+use crate::ane_coord::AneCoord;
+use crate::execution::{Device, Graph, SessionOptions};
 
-use super::{InvalidRequest, read_json};
+use super::{
+    BucketingPolicy, InvalidRequest, acquire_ane_slot, load_text_encoder_contract,
+    prepare_padded_batch, validate_text_batch_size,
+};
 
 pub struct TextEncoder {
     graph: Graph,
     tokenizer: Tokenizer,
     pad: u32,
-    limit: usize,
+    limit: NonZeroUsize,
+    has_token_type_ids: bool,
+    policy: BucketingPolicy,
+    bucket_hits: BTreeMap<usize, u64>,
+    ane: Option<AneCoord>,
+    model_key: String,
+    use_ane: bool,
+    resident_warm: bool,
 }
 
 pub struct Embeddings {
@@ -24,53 +37,78 @@ pub struct Embeddings {
 
 impl TextEncoder {
     pub fn load(directory: &Path, options: &SessionOptions) -> Result<Self> {
-        let config = read_json(directory, "config.json")?;
-        let pad = u32::try_from(
-            config["pad_token_id"]
-                .as_u64()
-                .context("missing pad token")?,
-        )?;
-        let limit = usize::try_from(
-            config["max_position_embeddings"]
-                .as_u64()
-                .context("missing text context length")?,
-        )?;
-        ensure!(limit > 0, "text context length must be positive");
-        let mut tokenizer = Tokenizer::from_file(directory.join("tokenizer.json"))
-            .map_err(|error| anyhow!("load embedding tokenizer: {error}"))?;
-        tokenizer
-            .id_to_token(pad)
-            .context("pad token is absent from the vocabulary")?;
-        tokenizer.with_padding(None);
-        // Do not truncate: silently dropping tokens changes the vector the
-        // caller asked for. An over-long input is refused by `embed_batch`,
-        // which names the member and the limit. The limit is still recorded
-        // for that check.
-        ensure!(
-            limit <= i32::MAX as usize,
-            "embedding context length exceeds the supported range"
-        );
-        let graph = options.load(&directory.join("onnx/model.onnx"))?;
-        let has = |name| graph.inputs().iter().any(|input| input.name() == name);
-        ensure!(
-            has("input_ids")
-                && has("attention_mask")
-                && graph.inputs().iter().all(|input| matches!(
-                    input.name(),
-                    "input_ids" | "attention_mask" | "token_type_ids"
-                )),
-            "unsupported embedding graph input contract"
-        );
+        Self::load_with_coord(
+            directory,
+            options,
+            BucketingPolicy::default_for_device(options.device),
+            None,
+        )
+    }
+
+    pub fn load_with_policy(
+        directory: &Path,
+        options: &SessionOptions,
+        policy: BucketingPolicy,
+    ) -> Result<Self> {
+        Self::load_with_coord(directory, options, policy, None)
+    }
+
+    pub(crate) fn load_with_coord(
+        directory: &Path,
+        options: &SessionOptions,
+        policy: BucketingPolicy,
+        ane: Option<AneCoord>,
+    ) -> Result<Self> {
+        let graph_path = directory.join("onnx/model.onnx");
+        let (graph, tokenizer, pad, limit, has_token_type_ids) =
+            load_text_encoder_contract(directory, options, &graph_path, "embedding")?;
+        let use_ane = graph.execution_info().resolved_device == Device::Ane;
         Ok(Self {
             graph,
             tokenizer,
             pad,
             limit,
+            has_token_type_ids,
+            policy,
+            bucket_hits: BTreeMap::new(),
+            ane,
+            model_key: directory.display().to_string(),
+            use_ane,
+            resident_warm: false,
         })
     }
 
+    pub fn with_bucketing_policy(mut self, policy: BucketingPolicy) -> Self {
+        self.policy = policy;
+        self
+    }
+
+    pub fn bucketing_policy(&self) -> &BucketingPolicy {
+        &self.policy
+    }
+
+    pub fn bucket_hits(&self) -> &BTreeMap<usize, u64> {
+        &self.bucket_hits
+    }
+
+    pub fn reset_bucket_hits(&mut self) {
+        self.bucket_hits.clear();
+    }
+
+    pub fn max_tokens(&self) -> usize {
+        self.limit.get()
+    }
+
+    pub fn token_count(&self, text: &str) -> Result<usize> {
+        let encoding = self
+            .tokenizer
+            .encode(text, true)
+            .map_err(|error| anyhow!("tokenize embedding text: {error}"))?;
+        Ok(encoding.len())
+    }
+
     pub fn embed_texts(&mut self, texts: &[String]) -> Result<Embeddings> {
-        validate_batch(texts.len())?;
+        validate_text_batch_size(texts.len(), "embedding")?;
         ensure!(
             texts
                 .iter()
@@ -90,7 +128,7 @@ impl TextEncoder {
     }
 
     pub fn embed_tokens(&mut self, tokens: &[Vec<u32>]) -> Result<Embeddings> {
-        validate_batch(tokens.len())?;
+        validate_text_batch_size(tokens.len(), "embedding")?;
         for (index, input) in tokens.iter().enumerate() {
             if let Some(id) = input
                 .iter()
@@ -107,62 +145,27 @@ impl TextEncoder {
     }
 
     fn embed_batch(&mut self, ids: &[&[u32]], types: Option<&[&[u32]]>) -> Result<Embeddings> {
-        ensure!(!ids.is_empty(), "empty embedding batch");
-        for (index, input) in ids.iter().enumerate() {
-            if input.is_empty() {
-                return Err(InvalidRequest::new(format!(
-                    "input[{index}]: array tokens cannot be empty"
-                ))
-                .into());
-            }
-            if input.len() > self.limit {
-                return Err(InvalidRequest::new(format!(
-                    "input[{index}]: maximum input length is {} tokens; this input has {}",
-                    self.limit,
-                    input.len()
-                ))
-                .into());
-            }
-        }
+        let padded = prepare_padded_batch(ids, types, self.pad, self.limit, &self.policy)?;
         let batch = ids.len();
-        let length = ids
-            .iter()
-            .map(|input| input.len())
-            .max()
-            .expect("checked non-empty batch");
-        let mut tokens = vec![i64::from(self.pad); batch * length];
-        let mut mask = vec![0i64; batch * length];
-        let mut type_ids = vec![0i64; batch * length];
-        for (index, input) in ids.iter().enumerate() {
-            let start = index * length;
-            let end = start + input.len();
-            mask[start..end].fill(1);
-            for (target, &id) in tokens[start..end].iter_mut().zip(*input) {
-                *target = i64::from(id);
-            }
-            if let Some(types) = types {
-                for (target, &id) in type_ids[start..end].iter_mut().zip(types[index]) {
-                    *target = i64::from(id);
-                }
-            }
-        }
+        let length = padded.length;
         let shape = [batch, length];
         let mut values = ort::inputs! {
-            "input_ids" => Tensor::from_array((shape, tokens))?,
-            "attention_mask" => Tensor::from_array((shape, mask))?
+            "input_ids" => Tensor::from_array((shape, padded.tokens))?,
+            "attention_mask" => Tensor::from_array((shape, padded.mask))?
         };
-        if self
-            .graph
-            .inputs()
-            .iter()
-            .any(|input| input.name() == "token_type_ids")
-        {
+        if self.has_token_type_ids {
             values.push((
                 "token_type_ids".into(),
-                Tensor::from_array((shape, type_ids))?.into(),
+                Tensor::from_array((shape, padded.type_ids))?.into(),
             ));
         }
+        let _ane_grant = self
+            .use_ane
+            .then(|| acquire_ane_slot(self.ane.as_ref(), &self.model_key, self.resident_warm))
+            .flatten();
         let output = self.graph.run(values)?;
+        self.resident_warm = true;
+        *self.bucket_hits.entry(length).or_insert(0) += 1;
         let mut matching = (0..output.len()).filter_map(|index| {
             let (shape, data) = output[index].try_extract_tensor::<f32>().ok()?;
             let &[rows, tokens, hidden] = shape.as_ref() else {
@@ -176,44 +179,68 @@ impl TextEncoder {
             matching.next().is_none(),
             "ambiguous embedding token output"
         );
-        let vectors = ids
-            .iter()
-            .zip(data.chunks_exact(length * hidden))
-            .map(|(tokens, rows)| {
-                let mut pooled = vec![0.0; hidden];
-                for row in rows.chunks_exact(hidden).take(tokens.len()) {
-                    for (target, value) in pooled.iter_mut().zip(row) {
-                        *target += value;
-                    }
-                }
-                let count = tokens.len() as f32;
-                for value in &mut pooled {
-                    *value /= count;
-                }
-                let norm = pooled.iter().map(|value| value * value).sum::<f32>().sqrt();
-                ensure!(
-                    norm.is_finite(),
-                    "embedding output contains nonfinite values"
-                );
-                for value in &mut pooled {
-                    *value /= norm.max(1e-12);
-                }
-                Ok(pooled)
-            })
-            .collect::<Result<Vec<_>>>()?;
+        let real_lengths = ids.iter().map(|input| input.len()).collect::<Vec<_>>();
+        let vectors = mean_pool_l2(data, length, &real_lengths, hidden)?;
         Ok(Embeddings {
             vectors,
-            token_count: u32::try_from(ids.iter().map(|input| input.len()).sum::<usize>())?,
+            token_count: u32::try_from(real_lengths.iter().sum::<usize>())?,
         })
     }
 }
 
-fn validate_batch(size: usize) -> Result<()> {
-    if !(1..=256).contains(&size) {
-        return Err(InvalidRequest::new(format!(
-            "input: provide between 1 and 256 embedding inputs; this request has {size}"
-        ))
-        .into());
+fn mean_pool_l2(
+    data: &[f32],
+    seq_len: usize,
+    real_lengths: &[usize],
+    hidden: usize,
+) -> Result<Vec<Vec<f32>>> {
+    ensure!(
+        data.len() == real_lengths.len() * seq_len * hidden,
+        "unexpected embedding output element count"
+    );
+    real_lengths
+        .iter()
+        .zip(data.chunks_exact(seq_len * hidden))
+        .map(|(&real_len, rows)| {
+            ensure!(
+                real_len > 0 && real_len <= seq_len,
+                "invalid real token length for mean pooling"
+            );
+            let mut pooled = vec![0.0; hidden];
+            for row in rows.chunks_exact(hidden).take(real_len) {
+                for (target, value) in pooled.iter_mut().zip(row) {
+                    *target += value;
+                }
+            }
+            let count = real_len as f32;
+            for value in &mut pooled {
+                *value /= count;
+            }
+            let norm = pooled.iter().map(|value| value * value).sum::<f32>().sqrt();
+            ensure!(
+                norm.is_finite(),
+                "embedding output contains nonfinite values"
+            );
+            for value in &mut pooled {
+                *value /= norm.max(1e-12);
+            }
+            Ok(pooled)
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mean_pool_l2_ignores_pad_positions() {
+        let unpadded = [1.0_f32, 0.0, 3.0, 0.0];
+        let padded = [1.0_f32, 0.0, 3.0, 0.0, 999.0, -999.0, 42.0, 123.0];
+        let a = mean_pool_l2(&unpadded, 2, &[2], 2).unwrap();
+        let b = mean_pool_l2(&padded, 4, &[2], 2).unwrap();
+        assert_eq!(a, b);
+        assert!((a[0][0] - 1.0).abs() < 1e-6);
+        assert!((a[0][1] - 0.0).abs() < 1e-6);
     }
-    Ok(())
 }
