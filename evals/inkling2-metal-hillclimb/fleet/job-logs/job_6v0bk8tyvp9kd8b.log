@@ -1,0 +1,80 @@
+[out] PRESTAGE: models directory = /Users/gi/Library/Application Support/jianyang/work/run_h0c7abz4arjvgw9/artifacts/models, cache = /Users/gi/.cache/skippy-inkling2-hillclimb/models
+[out] PRESTAGE: staged Inkling-2-Mini-AD-IQ2_M.gguf by clone from /Users/gi/.cache/skippy-inkling2-hillclimb/models
+[out] PRESTAGE: staged dspark-Inkling-2-Mini-Q8_0.gguf by clone from /Users/gi/.cache/skippy-inkling2-hillclimb/models
+[out] total 17908112
+[out] drwxr-xr-x  4 gi  staff         128 Dec 16 11:13 .
+[out] drwxr-xr-x  3 gi  staff          96 Dec 16 11:13 ..
+[out] -rw-r--r--  1 gi  staff   503857696 Dec  8 12:36 dspark-Inkling-2-Mini-Q8_0.gguf
+[out] -rw-r--r--  1 gi  staff  8665091680 Dec  8 12:36 Inkling-2-Mini-AD-IQ2_M.gguf
+[out] bootstrap: just present (/opt/homebrew/bin/just)
+[out] bootstrap: cmake present (/opt/homebrew/bin/cmake)
+[out] bootstrap: ninja present (/opt/homebrew/bin/ninja)
+[err] info: using existing install for 1.99.1-aarch64-apple-darwin
+[err] info: the active toolchain `1.99.1-aarch64-apple-darwin` has been installed
+[err] info: it's active because: overridden by '/Users/gi/Library/Application Support/jianyang/work/run_h0c7abz4arjvgw9/workspace/skippy/rust-toolchain.toml'
+[out] cargo 1.99.1 (5f94df478 2026-08-27)
+[out] rustc 1.99.1 (58cf8f9c3 2026-10-13)
+[out] just 1.59.0
+[out] cmake version 4.5.1
+[out] Xcode 27.1
+[out] Build version 27A9275
+[out] [19:13:53] preparing the pinned llama.cpp tree
+[out] [19:14:25] OLD = the repository's own queue at the pinned revision (no bundle patches in the base)
+[out] [19:14:25] building the kept-stack server
+[out] [19:15:23] rpath check bin-old: dyld[73762]: <6494391D-BFDE-3DF7-AAF3-E3DD9088656D> /Users/gi/Library/Application Support/jianyang/work/run_h0c7abz4arjvgw9/artifacts/bin-old/libggml-metal.1.dylib
+[out] [19:15:23] applying the candidate patch dspark-opprofile.patch
+[out] [19:15:23] applying the candidate patch dspark-fusionstats.patch
+[out] [19:15:23] applying the candidate patch dspark-chunking.patch
+[out] [19:15:23] applying the candidate patch dspark-unfused.patch
+[out] [19:15:23] applying the candidate patch dspark-classrun.patch
+[out] [19:15:23] applying the candidate patch dspark-fusion3d.patch
+[out] [19:15:23] applying the candidate patch dspark-widebin.patch
+[out] [19:15:23] applying the candidate patch dspark-ctltanh.patch
+[out] [19:15:23] applying the candidate patch dspark-relbias.patch
+[out] [19:15:23] applying the candidate patch dspark-mixtail.patch
+[out] [19:15:23] applying the candidate patch dspark-convstore.patch
+[out] [19:15:23] applying the candidate patch dspark-iq2kernel-cgoh.patch
+[out] [19:15:23] applying the candidate patch dspark-iq2xxs-m1-default.patch
+[out] [19:15:23] applying the candidate patch dspark-iq2xxs-m2-default.patch
+[out] [19:15:23] applying the candidate patch dspark-c6-dispatch.patch
+[out] [19:15:23] applying the candidate patch dspark-c8-layout.patch
+[out] [19:15:23] applying the candidate patch dspark-mulmv-shape.patch
+[out] [19:15:23] applying the candidate patch dspark-favec-decode-split.patch
+[out] [19:15:23] applying the candidate patch dspark-rpt-gain.patch
+[out] [19:15:23] building the candidate server (incremental: same build tree)
+[out] [19:15:45] rpath check bin-new: dyld[76393]: <94838C05-ECA5-3377-9083-6254432FECB3> /Users/gi/Library/Application Support/jianyang/work/run_h0c7abz4arjvgw9/artifacts/bin-new/libggml-metal.1.dylib
+[out] [19:15:45] candidate binaries differ from the fixed stack
+[out] [19:15:45] old server: /Users/gi/Library/Application Support/jianyang/work/run_h0c7abz4arjvgw9/artifacts/bin-old/llama-server
+[out] [19:15:45] new server: /Users/gi/Library/Application Support/jianyang/work/run_h0c7abz4arjvgw9/artifacts/bin-new/llama-server (env: kept:GGML_METAL_C6_DISPATCH=1 GGML_METAL_MUL_MV_SMALL_K=128 GGML_METAL_MUL_MV_NSG=1;rpt32:GGML_METAL_C6_DISPATCH=1 GGML_METAL_MUL_MV_SMALL_K=128 GGML_METAL_MUL_MV_NSG=1 GGML_METAL_MUL_MV_Q8_RPT=64 GGML_METAL_MUL_MV_Q8_RPT_TG=32;rpt64:GGML_METAL_C6_DISPATCH=1 GGML_METAL_MUL_MV_SMALL_K=128 GGML_METAL_MUL_MV_NSG=1 GGML_METAL_MUL_MV_Q8_RPT=64 GGML_METAL_MUL_MV_Q8_RPT_TG=64;rpt128:GGML_METAL_C6_DISPATCH=1 GGML_METAL_MUL_MV_SMALL_K=128 GGML_METAL_MUL_MV_NSG=1 GGML_METAL_MUL_MV_Q8_RPT=64 GGML_METAL_MUL_MV_Q8_RPT_TG=128;rpt256:GGML_METAL_C6_DISPATCH=1 GGML_METAL_MUL_MV_SMALL_K=128 GGML_METAL_MUL_MV_NSG=1 GGML_METAL_MUL_MV_Q8_RPT=64 GGML_METAL_MUL_MV_Q8_RPT_TG=256)
+[out] [19:16:01] models verified
+[out] [19:16:01] gpu: Total Number of Cores: 12
+[out] [19:41:15] settle: 1514s after the build (>= 1500s, 1-min load 1.17 < 1.5); thermal record: No thermal warning level has been recorded;No performance warning level has been recorded;No CPU power status has been recorded;
+[out] [19:41:15] node: Mac18,5 Apple M6 24 GB  load: 1.17 1.12 1.24
+[out] [19:41:15] bench warmup-kept (bin-new depth 7 env GGML_METAL_C6_DISPATCH=1 GGML_METAL_MUL_MV_SMALL_K=128 GGML_METAL_MUL_MV_NSG=1) load: 1.17 1.12 1.24
+[out] [19:41:57] bench warmup-rpt32 (bin-new depth 7 env GGML_METAL_C6_DISPATCH=1 GGML_METAL_MUL_MV_SMALL_K=128 GGML_METAL_MUL_MV_NSG=1 GGML_METAL_MUL_MV_Q8_RPT=64 GGML_METAL_MUL_MV_Q8_RPT_TG=32) load: 1.06 1.08 1.22
+[out] [19:42:38] bench warmup-rpt64 (bin-new depth 7 env GGML_METAL_C6_DISPATCH=1 GGML_METAL_MUL_MV_SMALL_K=128 GGML_METAL_MUL_MV_NSG=1 GGML_METAL_MUL_MV_Q8_RPT=64 GGML_METAL_MUL_MV_Q8_RPT_TG=64) load: 0.65 0.98 1.18
+[out] [19:43:20] bench warmup-rpt128 (bin-new depth 7 env GGML_METAL_C6_DISPATCH=1 GGML_METAL_MUL_MV_SMALL_K=128 GGML_METAL_MUL_MV_NSG=1 GGML_METAL_MUL_MV_Q8_RPT=64 GGML_METAL_MUL_MV_Q8_RPT_TG=128) load: 0.72 0.95 1.16
+[out] [19:44:01] bench warmup-rpt256 (bin-new depth 7 env GGML_METAL_C6_DISPATCH=1 GGML_METAL_MUL_MV_SMALL_K=128 GGML_METAL_MUL_MV_NSG=1 GGML_METAL_MUL_MV_Q8_RPT=64 GGML_METAL_MUL_MV_Q8_RPT_TG=256) load: 0.68 0.91 1.13
+[out] [19:44:42] bench old-d7 (bin-old depth 7) load: 0.53 0.84 1.09
+[out] [19:45:35] bench new-kept-d7 (bin-new depth 7 env GGML_METAL_C6_DISPATCH=1 GGML_METAL_MUL_MV_SMALL_K=128 GGML_METAL_MUL_MV_NSG=1) load: 0.88 0.87 1.08
+[out] [19:46:17] bench new-kept-d0 (bin-new depth 0 env GGML_METAL_C6_DISPATCH=1 GGML_METAL_MUL_MV_SMALL_K=128 GGML_METAL_MUL_MV_NSG=1) load: 0.64 0.80 1.05
+[out] [19:47:02] bench new-rpt32-d7 (bin-new depth 7 env GGML_METAL_C6_DISPATCH=1 GGML_METAL_MUL_MV_SMALL_K=128 GGML_METAL_MUL_MV_NSG=1 GGML_METAL_MUL_MV_Q8_RPT=64 GGML_METAL_MUL_MV_Q8_RPT_TG=32) load: 1.01 0.88 1.06
+[out] [19:47:44] bench new-rpt32-d0 (bin-new depth 0 env GGML_METAL_C6_DISPATCH=1 GGML_METAL_MUL_MV_SMALL_K=128 GGML_METAL_MUL_MV_NSG=1 GGML_METAL_MUL_MV_Q8_RPT=64 GGML_METAL_MUL_MV_Q8_RPT_TG=32) load: 1.04 0.92 1.07
+[out] [19:48:30] bench new-rpt64-d7 (bin-new depth 7 env GGML_METAL_C6_DISPATCH=1 GGML_METAL_MUL_MV_SMALL_K=128 GGML_METAL_MUL_MV_NSG=1 GGML_METAL_MUL_MV_Q8_RPT=64 GGML_METAL_MUL_MV_Q8_RPT_TG=64) load: 0.64 0.83 1.03
+[out] [19:49:12] bench new-rpt64-d0 (bin-new depth 0 env GGML_METAL_C6_DISPATCH=1 GGML_METAL_MUL_MV_SMALL_K=128 GGML_METAL_MUL_MV_NSG=1 GGML_METAL_MUL_MV_Q8_RPT=64 GGML_METAL_MUL_MV_Q8_RPT_TG=64) load: 1.01 0.89 1.04
+[out] [19:49:58] bench new-rpt128-d7 (bin-new depth 7 env GGML_METAL_C6_DISPATCH=1 GGML_METAL_MUL_MV_SMALL_K=128 GGML_METAL_MUL_MV_NSG=1 GGML_METAL_MUL_MV_Q8_RPT=64 GGML_METAL_MUL_MV_Q8_RPT_TG=128) load: 0.79 0.84 1.01
+[out] [19:50:40] bench new-rpt128-d0 (bin-new depth 0 env GGML_METAL_C6_DISPATCH=1 GGML_METAL_MUL_MV_SMALL_K=128 GGML_METAL_MUL_MV_NSG=1 GGML_METAL_MUL_MV_Q8_RPT=64 GGML_METAL_MUL_MV_Q8_RPT_TG=128) load: 0.76 0.83 0.99
+[out] [19:51:26] bench new-rpt256-d7 (bin-new depth 7 env GGML_METAL_C6_DISPATCH=1 GGML_METAL_MUL_MV_SMALL_K=128 GGML_METAL_MUL_MV_NSG=1 GGML_METAL_MUL_MV_Q8_RPT=64 GGML_METAL_MUL_MV_Q8_RPT_TG=256) load: 0.74 0.83 0.99
+[out] [19:52:08] bench new-rpt256-d0 (bin-new depth 0 env GGML_METAL_C6_DISPATCH=1 GGML_METAL_MUL_MV_SMALL_K=128 GGML_METAL_MUL_MV_NSG=1 GGML_METAL_MUL_MV_Q8_RPT=64 GGML_METAL_MUL_MV_Q8_RPT_TG=256) load: 0.59 0.78 0.96
+[out] [19:52:54] bench old-d0 (bin-old depth 0) load: 0.96 0.86 0.98
+[out] [19:53:51] bench old-d7-r2 (bin-old depth 7) load: 0.85 0.85 0.97
+[out] [19:54:45] bench new-kept-d7-r2 (bin-new depth 7 env GGML_METAL_C6_DISPATCH=1 GGML_METAL_MUL_MV_SMALL_K=128 GGML_METAL_MUL_MV_NSG=1) load: 0.60 0.79 0.94
+[out] [19:55:27] bench new-kept-d0-r2 (bin-new depth 0 env GGML_METAL_C6_DISPATCH=1 GGML_METAL_MUL_MV_SMALL_K=128 GGML_METAL_MUL_MV_NSG=1) load: 0.96 0.85 0.95
+[out] [19:56:13] bench new-rpt32-d7-r2 (bin-new depth 7 env GGML_METAL_C6_DISPATCH=1 GGML_METAL_MUL_MV_SMALL_K=128 GGML_METAL_MUL_MV_NSG=1 GGML_METAL_MUL_MV_Q8_RPT=64 GGML_METAL_MUL_MV_Q8_RPT_TG=32) load: 1.08 0.90 0.96
+[out] [19:56:55] bench new-rpt32-d0-r2 (bin-new depth 0 env GGML_METAL_C6_DISPATCH=1 GGML_METAL_MUL_MV_SMALL_K=128 GGML_METAL_MUL_MV_NSG=1 GGML_METAL_MUL_MV_Q8_RPT=64 GGML_METAL_MUL_MV_Q8_RPT_TG=32) load: 1.47 1.03 1.01
+[out] [19:57:41] bench new-rpt64-d7-r2 (bin-new depth 7 env GGML_METAL_C6_DISPATCH=1 GGML_METAL_MUL_MV_SMALL_K=128 GGML_METAL_MUL_MV_NSG=1 GGML_METAL_MUL_MV_Q8_RPT=64 GGML_METAL_MUL_MV_Q8_RPT_TG=64) load: 1.47 1.09 1.03
+[out] [19:58:23] bench new-rpt64-d0-r2 (bin-new depth 0 env GGML_METAL_C6_DISPATCH=1 GGML_METAL_MUL_MV_SMALL_K=128 GGML_METAL_MUL_MV_NSG=1 GGML_METAL_MUL_MV_Q8_RPT=64 GGML_METAL_MUL_MV_Q8_RPT_TG=64) load: 1.01 1.02 1.01
+[out] [19:59:09] bench new-rpt128-d7-r2 (bin-new depth 7 env GGML_METAL_C6_DISPATCH=1 GGML_METAL_MUL_MV_SMALL_K=128 GGML_METAL_MUL_MV_NSG=1 GGML_METAL_MUL_MV_Q8_RPT=64 GGML_METAL_MUL_MV_Q8_RPT_TG=128) load: 0.93 0.99 0.99
+[out] [19:59:51] bench new-rpt128-d0-r2 (bin-new depth 0 env GGML_METAL_C6_DISPATCH=1 GGML_METAL_MUL_MV_SMALL_K=128 GGML_METAL_MUL_MV_NSG=1 GGML_METAL_MUL_MV_Q8_RPT=64 GGML_METAL_MUL_MV_Q8_RPT_TG=128) load: 0.68 0.91 0.96
+[out] [20:00:37] bench new-rpt256-d7-r2 (bin-new depth 7 env GGML_METAL_C6_DISPATCH=1 GGML_METAL_MUL_MV_SMALL_K=128 GGML_METAL_MUL_MV_NSG=1 GGML_METAL_MUL_MV_Q8_RPT=64 GGML_METAL_MUL_MV_Q8_RPT_TG=256) load: 1.10 0.99 0.99
+[out] [20:01:20] bench new-rpt256-d0-r2 (bin-new depth 0 env GGML_METAL_C6_DISPATCH=1 GGML_METAL_MUL_MV_SMALL_K=128 GGML_METAL_MUL_MV_NSG=1 GGML_METAL_MUL_MV_Q8_RPT=64 GGML_METAL_MUL_MV_Q8_RPT_TG=256) load: 2.15 1.22 1.07
