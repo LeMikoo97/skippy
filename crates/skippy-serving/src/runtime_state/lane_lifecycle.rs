@@ -159,6 +159,7 @@ impl RuntimeState {
             }
         };
         let mut lane = borrowed.lane;
+        lane.session.dflash_mark_unattended(true);
         let warmed = (|| {
             // The native context clamps configured limits during loading.
             let tokens = vec![token_id; prefill_tokens.min(lane.session.batch_size()?)];
@@ -176,6 +177,7 @@ impl RuntimeState {
             };
             StageSession::iteration_batch_sampled(&mut [request]).map(|_| ())
         })();
+        lane.session.dflash_mark_unattended(false);
         let result = warmed.and_then(|_| lane.session.reset());
         self.park_borrowed_lane(
             BorrowedLane {
@@ -243,6 +245,7 @@ impl RuntimeState {
             ) {
                 tracing::warn!(?error, "serving warmup could not configure chat sampling");
             }
+            lane.session.dflash_mark_unattended(true);
             requests.push(IterationBatchRequest {
                 session: &mut lane.session,
                 token_ids: std::slice::from_ref(&token_id),
@@ -265,6 +268,7 @@ impl RuntimeState {
             );
         }
         for (mut lane, from_pool) in lanes {
+            lane.session.dflash_mark_unattended(false);
             // Only successfully warmed and reset borrowed lanes are reusable.
             let result = lane.session.reset();
             self.park_borrowed_lane(

@@ -389,6 +389,8 @@ impl StageOpenAiBackend {
             return Ok(DFlashSpanProgress::NotUsed);
         };
         if let Some(dflash) = state.dflash.as_mut() {
+            dflash.stats.adaptive_window_enabled = dflash.adaptive.is_some();
+            let first_window = dflash.stats.windows == 0;
             let accepted = record_window(
                 &mut dflash.stats,
                 proposal.tokens.len(),
@@ -397,10 +399,15 @@ impl StageOpenAiBackend {
             );
             dflash.backoff.record_window(accepted);
             if let Some(adaptive) = dflash.adaptive.as_mut() {
+                let adaptive_draft_micros = if first_window {
+                    (draft_micros - proposal.ingest_elapsed_us as f64).max(0.0)
+                } else {
+                    draft_micros
+                };
                 adaptive.record(
                     verify_inputs.len(),
                     (execution.verification_elapsed_us + execution.repair_elapsed_us) as f64,
-                    draft_micros,
+                    adaptive_draft_micros,
                     proposal.tokens.len(),
                     accepted,
                 );

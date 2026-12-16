@@ -1,9 +1,11 @@
 //! Stateful draft execution and lane state for a compiled DFlash profile.
 
+use std::collections::VecDeque;
 use std::fs::File;
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail};
 use half::f16;
@@ -23,13 +25,20 @@ use coreml::CoreMlDraft;
 
 struct FeatureRow {
     position: i32,
-    values: Vec<f32>,
+    values: Vec<u16>,
 }
 
 struct Lane {
-    pending: Vec<FeatureRow>,
+    pending: VecDeque<FeatureRow>,
     slots: Vec<Option<i32>>,
     generation: u64,
+}
+
+/// Draft tokens returned by ANE DFlash and any lazy pre-propose ingest duration.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AneProposal {
+    pub tokens: Vec<i32>,
+    pub ingest_elapsed: Duration,
 }
 
 #[derive(Deserialize)]
@@ -338,7 +347,7 @@ impl AneDraft {
             rows,
             lanes: (0..lanes)
                 .map(|_| Lane {
-                    pending: Vec::new(),
+                    pending: VecDeque::new(),
                     slots: vec![None; context],
                     generation: 0,
                 })
@@ -379,35 +388,18 @@ impl AneDraft {
         if positions.is_empty() {
             return Ok(());
         }
-        crate::trace_span("ane.dflash.ingest", || {
-            let width = self
-                .profile
-                .feature_width()
-                .context("invalid DFlash feature width")?;
-            if features.len() != positions.len() * width {
-                bail!("ANE DFlash feature rows have the wrong width");
-            }
-            let lane = self.lane_index(seq_id)?;
-            for (&position, values) in positions.iter().zip(features.chunks_exact(width)) {
-                if position < 0 {
-                    bail!("ANE DFlash feature position is negative");
-                }
-                self.lanes[lane].pending.push(FeatureRow {
-                    position,
-                    values: values.to_vec(),
-                });
-            }
-            while self.lanes[lane].pending.len() > self.rows {
-                let rows = self.lanes[lane]
-                    .pending
-                    .drain(..self.rows)
-                    .collect::<Vec<_>>();
-                let after = rows.last().expect("nonempty chunk").position + 1;
-                let grant = schedule_ane_grant(&self.scheduler, self.ane_request(), None)?;
-                self.run_with_grant(lane, after, self.profile.mask_token as i32, &rows, grant)?;
-            }
-            Ok(())
-        })
+        let width = self
+            .profile
+            .feature_width()
+            .context("invalid DFlash feature width")?;
+        let lane = self.lane_index(seq_id)?;
+        buffer_pending_rows(
+            &mut self.lanes[lane].pending,
+            self.context,
+            width,
+            features,
+            positions,
+        )
     }
 
     pub fn propose(
@@ -421,6 +413,7 @@ impl AneDraft {
         let _ = self.lane_index(seq_id)?;
         let grant = schedule_ane_grant(&self.scheduler, self.ane_request(), None)?;
         self.propose_with_grant(grant, None, seq_id, anchor_position, anchor, max_tokens)?
+            .map(|proposal| proposal.tokens)
             .context("ANE DFlash lane state changed during proposal")
     }
 
@@ -436,14 +429,35 @@ impl AneDraft {
         anchor_position: i32,
         anchor: i32,
         max_tokens: usize,
-    ) -> Result<Option<Vec<i32>>> {
+    ) -> Result<Option<AneProposal>> {
         self.validate_propose_args(anchor_position, max_tokens)?;
         let lane = self.lane_index(seq_id)?;
         if expected_generation.is_some_and(|expected| self.lanes[lane].generation != expected) {
             return Ok(None);
         }
-        let rows = std::mem::take(&mut self.lanes[lane].pending);
-        let mut tokens = self.run_with_grant(lane, anchor_position, anchor, &rows, grant)?;
+        let ingest_elapsed = if self.lanes[lane].pending.len() > self.rows {
+            let started = Instant::now();
+            crate::trace_span("ane.dflash.ingest", || -> Result<()> {
+                while self.lanes[lane].pending.len() > self.rows {
+                    let chunk: Vec<FeatureRow> =
+                        self.lanes[lane].pending.drain(..self.rows).collect();
+                    let after = chunk.last().expect("nonempty chunk").position + 1;
+                    self.run_predict(lane, after, self.profile.mask_token as i32, &chunk)?;
+                }
+                Ok(())
+            })?;
+            started.elapsed()
+        } else {
+            Duration::ZERO
+        };
+        let rows: Vec<FeatureRow> = std::mem::take(&mut self.lanes[lane].pending)
+            .into_iter()
+            .collect();
+        let outcome = self.run_predict(lane, anchor_position, anchor, &rows);
+        // Drop the ANE grant immediately after the final Core ML dispatch so
+        // observed duration covers the serialized work and releases promptly.
+        drop(grant);
+        let mut tokens = outcome?;
         tokens.truncate(max_tokens);
         if tokens
             .iter()
@@ -451,7 +465,10 @@ impl AneDraft {
         {
             bail!("ANE DFlash returned a token outside the target vocabulary");
         }
-        Ok(Some(tokens))
+        Ok(Some(AneProposal {
+            tokens,
+            ingest_elapsed,
+        }))
     }
 
     fn validate_propose_args(&self, anchor_position: i32, max_tokens: usize) -> Result<()> {
@@ -464,13 +481,12 @@ impl AneDraft {
         Ok(())
     }
 
-    fn run_with_grant(
+    fn run_predict(
         &mut self,
         lane: usize,
         anchor_position: i32,
         anchor: i32,
         rows: &[FeatureRow],
-        grant: AneGrant,
     ) -> Result<Vec<i32>> {
         let context = self.context;
         let block_rows = self.rows;
@@ -487,8 +503,7 @@ impl AneDraft {
                 self.scratch.write[row * context + slot] = f16::ONE.to_bits();
                 self.scratch.slots[slot] = Some(feature.position);
                 for (channel, &value) in feature.values.iter().enumerate() {
-                    self.scratch.features[channel * block_rows + row] =
-                        f16::from_f32(value).to_bits();
+                    self.scratch.features[channel * block_rows + row] = value;
                 }
             }
             rope_into(
@@ -531,8 +546,8 @@ impl AneDraft {
         crate::trace_span("ane.dflash.embed_read", || {
             self.embeddings.read_into(anchor, &mut self.scratch.anchor)
         })?;
-        let result = crate::trace_span("ane.dflash.coreml_predict", || {
-            let outcome = self.coreml.predict(
+        let tokens = crate::trace_span("ane.dflash.coreml_predict", || {
+            self.coreml.predict(
                 lane,
                 &self.scratch.features,
                 &self.scratch.write,
@@ -542,13 +557,8 @@ impl AneDraft {
                 &self.scratch.q_cos,
                 &self.scratch.q_sin,
                 &self.scratch.mask,
-            );
-            // Drop the ANE grant immediately after Core ML finishes so observed
-            // duration reflects only the dispatch and releases the slot promptly.
-            drop(grant);
-            outcome
-        });
-        let tokens = result?;
+            )
+        })?;
         self.resident_warm = true;
         self.lanes[lane].slots.copy_from_slice(&self.scratch.slots);
         Ok(tokens)
@@ -582,6 +592,40 @@ impl AneDraft {
             self.clear(lane as i32);
         }
     }
+}
+
+fn buffer_pending_rows(
+    pending: &mut VecDeque<FeatureRow>,
+    context: usize,
+    width: usize,
+    features: &[f32],
+    positions: &[i32],
+) -> Result<()> {
+    if features.len() != positions.len() * width {
+        bail!("ANE DFlash feature rows have the wrong width");
+    }
+    for &position in positions {
+        if position < 0 {
+            bail!("ANE DFlash feature position is negative");
+        }
+    }
+    let keep_from = positions.len().saturating_sub(context);
+    for (&position, values) in positions[keep_from..]
+        .iter()
+        .zip(features[keep_from * width..].chunks_exact(width))
+    {
+        pending.push_back(FeatureRow {
+            position,
+            values: values
+                .iter()
+                .map(|&value| f16::from_f32(value).to_bits())
+                .collect(),
+        });
+    }
+    while pending.len() > context {
+        pending.pop_front();
+    }
+    Ok(())
 }
 
 pub fn schedule_ane_grant(
@@ -772,5 +816,59 @@ mod runtime_tests {
         rope_into(&positions, 8, 10_000.0, &mut actual_cos, &mut actual_sin);
         assert_eq!(actual_cos, expected_cos);
         assert_eq!(actual_sin, expected_sin);
+    }
+
+    #[test]
+    fn buffer_pending_rows_bounds_to_context_preserves_fp16_and_validates() -> Result<()> {
+        let mut pending = VecDeque::new();
+        let width = 2usize;
+        let context = 512usize;
+
+        // Single batch exceeding context retains only the final `context` rows.
+        let total = 700usize;
+        let positions: Vec<i32> = (0..total as i32).collect();
+        let features: Vec<f32> = (0..total * width).map(|i| i as f32 * 0.25).collect();
+        buffer_pending_rows(&mut pending, context, width, &features, &positions)?;
+        assert_eq!(pending.len(), context);
+        assert_eq!(pending.front().unwrap().position, (total - context) as i32);
+        assert_eq!(pending.back().unwrap().position, (total - 1) as i32);
+        let expected_first = [
+            f16::from_f32(((total - context) * width) as f32 * 0.25).to_bits(),
+            f16::from_f32(((total - context) * width + 1) as f32 * 0.25).to_bits(),
+        ];
+        assert_eq!(pending.front().unwrap().values, expected_first);
+
+        // Multi-chunk 4 x 512 keeps positions 1536..2048.
+        pending.clear();
+        for chunk in 0..4i32 {
+            let start = chunk * 512;
+            let chunk_pos: Vec<i32> = (start..start + 512).collect();
+            let chunk_feat = vec![1.5f32; 512 * width];
+            buffer_pending_rows(&mut pending, context, width, &chunk_feat, &chunk_pos)?;
+        }
+        assert_eq!(pending.len(), context);
+        assert_eq!(pending.front().unwrap().position, 1536);
+        assert_eq!(pending.back().unwrap().position, 2047);
+
+        // Truncate removes positions >= target position cleanly.
+        pending.retain(|row| row.position < 1600);
+        assert_eq!(pending.len(), 64);
+        assert_eq!(pending.back().unwrap().position, 1599);
+
+        // Negative position in skipped prefix still errors; wrong width errors.
+        let mut bad_pos: Vec<i32> = (0..600).collect();
+        bad_pos[5] = -1;
+        assert!(
+            buffer_pending_rows(
+                &mut pending,
+                context,
+                width,
+                &vec![0.0; 600 * width],
+                &bad_pos
+            )
+            .is_err()
+        );
+        assert!(buffer_pending_rows(&mut pending, context, width, &[0.0; 3], &[0, 1]).is_err());
+        Ok(())
     }
 }

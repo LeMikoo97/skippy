@@ -116,6 +116,8 @@ pub struct DFlashProposal {
     /// Draft time for this block: the block decode, plus the feature rows of
     /// the last decode when their injection was deferred to it.
     pub proposal_compute_us: u64,
+    /// Deferred ANE prefill/flush ingest elapsed time folded into this proposal.
+    pub ingest_elapsed_us: u64,
 }
 
 /// Where a session's draft spent its time since the session was last
@@ -1042,10 +1044,19 @@ pub struct PreparedAneDFlashPropose {
 
 /// Outcome of executing a [`PreparedAneDFlashPropose`] outside `RuntimeState`.
 pub enum ExecutedAneDFlashPropose {
-    Tokens { tokens: Vec<i32>, propose_us: u64 },
-    Stale { propose_us: u64 },
+    Tokens {
+        tokens: Vec<i32>,
+        propose_us: u64,
+        ingest_elapsed_us: u64,
+    },
+    Stale {
+        propose_us: u64,
+    },
     Cancelled,
-    Failed { error: String, propose_us: u64 },
+    Failed {
+        error: String,
+        propose_us: u64,
+    },
 }
 
 impl PreparedAneDFlashPropose {
@@ -1097,9 +1108,11 @@ impl PreparedAneDFlashPropose {
                 self.anchor,
                 self.max_tokens,
             ) {
-                Ok(Some(tokens)) => ExecutedAneDFlashPropose::Tokens {
-                    tokens,
+                Ok(Some(proposal)) => ExecutedAneDFlashPropose::Tokens {
+                    tokens: proposal.tokens,
                     propose_us: elapsed_us(propose_started),
+                    ingest_elapsed_us: u64::try_from(proposal.ingest_elapsed.as_micros())
+                        .unwrap_or(u64::MAX),
                 },
                 Ok(None) => ExecutedAneDFlashPropose::Stale {
                     propose_us: elapsed_us(propose_started),
@@ -1365,6 +1378,7 @@ impl StageSession {
                 return Ok(PreparedDFlashPropose::Resolved(Some(DFlashProposal {
                     tokens: Vec::new(),
                     proposal_compute_us: elapsed_us(started),
+                    ingest_elapsed_us: 0,
                 })));
             }
             let Some(draft_arc) = link.draft.upgrade() else {
@@ -1384,6 +1398,7 @@ impl StageSession {
                     return Ok(PreparedDFlashPropose::Resolved(Some(DFlashProposal {
                         tokens: Vec::new(),
                         proposal_compute_us: elapsed_us(started),
+                        ingest_elapsed_us: 0,
                     })));
                 }
                 let position =
@@ -1433,13 +1448,18 @@ impl StageSession {
             ExecutedAneDFlashPropose::Cancelled | ExecutedAneDFlashPropose::Stale { .. } => {
                 Ok(None)
             }
-            ExecutedAneDFlashPropose::Tokens { tokens, propose_us } => {
+            ExecutedAneDFlashPropose::Tokens {
+                tokens,
+                propose_us,
+                ingest_elapsed_us,
+            } => {
                 link.stats.proposals += 1;
                 link.stats.propose_us = link.stats.propose_us.saturating_add(propose_us);
                 link.context.truncated(prepared.anchor_position);
                 Ok(Some(DFlashProposal {
                     tokens,
                     proposal_compute_us: elapsed_us(prepared.started),
+                    ingest_elapsed_us,
                 }))
             }
             ExecutedAneDFlashPropose::Failed { error, propose_us } => {
@@ -1452,6 +1472,7 @@ impl StageSession {
                 Ok(Some(DFlashProposal {
                     tokens: Vec::new(),
                     proposal_compute_us: elapsed_us(prepared.started),
+                    ingest_elapsed_us: 0,
                 }))
             }
         }
@@ -1477,6 +1498,7 @@ impl StageSession {
             return Ok(Some(DFlashProposal {
                 tokens: Vec::new(),
                 proposal_compute_us: elapsed_us(started),
+                ingest_elapsed_us: 0,
             }));
         }
         let position = i32::try_from(anchor_position).context("anchor position exceeds i32")?;
@@ -1510,6 +1532,7 @@ impl StageSession {
         Ok(tokens.map(|tokens| DFlashProposal {
             tokens,
             proposal_compute_us: elapsed_us(started),
+            ingest_elapsed_us: 0,
         }))
     }
 
