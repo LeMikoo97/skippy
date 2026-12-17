@@ -287,6 +287,32 @@ skippy plan-split --model-path model.gguf \
 
 For a full split example and startup order, see [Pipeline parallelism](/pipeline-parallelism/).
 
+## `audit-receipt` and `recheck-receipt`
+
+Send a chat request to a node serving with receipts, verify the returned
+receipt and opening against the claimed GGUF on CPU, or re-verify a saved
+evidence file offline.
+
+```console
+skippy audit-receipt \
+  --api http://127.0.0.1:9337 \
+  --receipts http://127.0.0.1:9501 \
+  --claimed-model /models/Qwen3-4B-Q8_0.gguf \
+  --evidence evidence.json
+
+skippy recheck-receipt \
+  --evidence evidence.json \
+  --claimed-model /models/Qwen3-4B-Q8_0.gguf
+```
+
+Both commands exit `0` (`AUDIT PASS`), `1` (`AUDIT FAIL` or CLI error), `2`
+(`NO AUDIT`), or `3` (`NO ANSWER`), and honor the global `--output` flag
+(`auto` emits human text on a TTY and JSON when redirected). See
+[Inference receipts](/inference-receipts/) and
+[Auditing and rechecking receipts](/inference-receipts/auditing/) for the full
+option tables, serving flags (`--receipts`, `--receipts-listen`), and backend
+requirements.
+
 ## Diagnostics and example configuration
 
 | Command | Options and behavior |

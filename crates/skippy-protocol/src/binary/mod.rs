@@ -38,10 +38,11 @@ pub use types::{
     STAGE_ACTIVATION_FRAME_VERSION, STAGE_ACTIVATION_IDENTITY_BYTES,
     STAGE_ACTIVATION_PART_OPTIONAL, STAGE_LOGIT_BIAS_WIRE_BYTES, STAGE_REPLY_STATS_FIELD_COUNT,
     STAGE_REPLY_STATS_WIRE_BYTES, STAGE_SAMPLING_CONFIG_BASE_BYTES, STAGE_STATE_HEADER_BYTES,
-    STAGE_STATE_VERSION, STAGE_WIRE_FIXED_HEADER_BYTES, StageActivationDesc, StageActivationFrame,
-    StageActivationPartDesc, StageLogitBias, StageNativeMtpDraft, StageReply, StageReplyStats,
-    StageReplyWindow, StageRequestEpoch, StageSamplingConfig, StageStateHeader, StageWireMessage,
-    WireMessageKind, WireReplyKind, WireStagePhase, state_flags,
+    STAGE_STATE_VERSION, STAGE_TRACE_CONTEXT_WIRE_BYTES, STAGE_WIRE_FIXED_HEADER_BYTES,
+    StageActivationDesc, StageActivationFrame, StageActivationPartDesc, StageLogitBias,
+    StageNativeMtpDraft, StageReply, StageReplyStats, StageReplyWindow, StageRequestEpoch,
+    StageSamplingConfig, StageStateHeader, StageTraceContext, StageWireMessage, WireMessageKind,
+    WireReplyKind, WireStagePhase, state_flags,
 };
 
 pub(crate) fn invalid_data(message: &'static str) -> std::io::Error {
@@ -521,6 +522,7 @@ mod tests {
             session_id: 11,
             sampling: None,
             chat_sampling_metadata: None,
+            trace_context: None,
             tokens: vec![11],
             positions: Vec::new(),
             activation: encode_activation_frame(codec, &frame.desc, &frame.payload).unwrap(),
@@ -800,6 +802,7 @@ mod tests {
             session_id: 11,
             sampling: None,
             chat_sampling_metadata: None,
+            trace_context: None,
             tokens: vec![1001, 1002, 1003, 1004],
             positions: Vec::new(),
             activation: Vec::new(),
@@ -832,6 +835,7 @@ mod tests {
             session_id: 2,
             sampling: None,
             chat_sampling_metadata: None,
+            trace_context: None,
             tokens: vec![3],
             positions: Vec::new(),
             activation: Vec::new(),
@@ -902,6 +906,7 @@ mod tests {
                 ..StageSamplingConfig::default()
             }),
             chat_sampling_metadata: Some("{}".to_string()),
+            trace_context: None,
             tokens: vec![1, 2],
             positions: vec![0],
             activation: encode_raw_activation_frame(&frame).unwrap(),
@@ -1047,6 +1052,7 @@ mod tests {
             session_id: 17,
             sampling: None,
             chat_sampling_metadata: None,
+            trace_context: None,
             tokens: vec![11, 22],
             positions: Vec::new(),
             activation: Vec::new(),
@@ -1079,6 +1085,7 @@ mod tests {
             session_id: 23,
             sampling: None,
             chat_sampling_metadata: None,
+            trace_context: None,
             tokens: Vec::new(),
             positions: Vec::new(),
             activation: Vec::new(),
@@ -1144,6 +1151,7 @@ mod tests {
             session_id: 29,
             sampling: None,
             chat_sampling_metadata: None,
+            trace_context: None,
             tokens: (0..value_count).collect(),
             positions: (10_000..10_000 + value_count).collect(),
             activation: Vec::new(),
@@ -1218,6 +1226,7 @@ mod tests {
             session_id: u64::MAX,
             sampling: None,
             chat_sampling_metadata: None,
+            trace_context: None,
             tokens,
             positions: Vec::new(),
             activation: Vec::new(),
@@ -1250,6 +1259,7 @@ mod tests {
             session_id: 29,
             sampling: None,
             chat_sampling_metadata: None,
+            trace_context: None,
             tokens: Vec::new(),
             positions: Vec::new(),
             activation: Vec::new(),
@@ -1279,6 +1289,7 @@ mod tests {
             session_id: 29,
             sampling: None,
             chat_sampling_metadata: None,
+            trace_context: None,
             tokens: Vec::new(),
             positions: Vec::new(),
             activation: Vec::new(),
@@ -1309,6 +1320,7 @@ mod tests {
             session_id: 37,
             sampling: None,
             chat_sampling_metadata: None,
+            trace_context: None,
             tokens: Vec::new(),
             positions: Vec::new(),
             activation: Vec::new(),
@@ -1354,6 +1366,7 @@ mod tests {
             session_id: 37,
             sampling: None,
             chat_sampling_metadata: None,
+            trace_context: None,
             tokens: Vec::new(),
             positions: Vec::new(),
             activation: Vec::new(),
@@ -1380,6 +1393,7 @@ mod tests {
             session_id: 43,
             sampling: None,
             chat_sampling_metadata: None,
+            trace_context: None,
             tokens: Vec::new(),
             positions: Vec::new(),
             activation: Vec::new(),
@@ -1622,5 +1636,36 @@ mod tests {
         )
         .expect("an in-budget frame must decode through the budgeted entry point");
         assert_eq!(decoded.request_id, 7);
+    }
+
+    #[test]
+    fn stage_message_round_trips_trace_context_and_rejects_zero_ids() {
+        let mut message = StageWireMessage::stop_with_identity(7, 11);
+        message.kind = WireMessageKind::DecodeEmbd;
+        message.state = StageStateHeader::new(WireMessageKind::DecodeEmbd);
+        message.state.source_stage_index = -1;
+        message.token_count = 1;
+        message.tokens = vec![42];
+        message.trace_context = Some(StageTraceContext::new([0x4b; 16], [0x0f; 8], 0x01).unwrap());
+
+        let mut bytes = Vec::new();
+        write_stage_message(&mut bytes, &message).unwrap();
+        assert_eq!(bytes.len(), message.estimated_wire_bytes());
+        assert_eq!(
+            bytes.len(),
+            STAGE_WIRE_FIXED_HEADER_BYTES + STAGE_TRACE_CONTEXT_WIRE_BYTES + 4
+        );
+
+        let decoded = read_stage_message(Cursor::new(&bytes), 2048).unwrap();
+        assert_eq!(decoded.trace_context, message.trace_context);
+
+        // Zeroing trace_id while TRACE_CONTEXT flag is set must fail decode.
+        let mut corrupted = bytes;
+        let trace_offset = STAGE_WIRE_FIXED_HEADER_BYTES;
+        corrupted[trace_offset..trace_offset + 16].fill(0);
+        assert_invalid_data(
+            read_stage_message(Cursor::new(corrupted), 2048),
+            "trace context trace_id must be non-zero",
+        );
     }
 }

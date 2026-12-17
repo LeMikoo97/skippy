@@ -373,11 +373,101 @@ ended as no audit.
   macOS thus issues no receipts. A CPU bundle built without BLAS passed
   honest greedy, sampled and cached-prefix audits on this machine, and a
   node that claimed other weights failed.
-- Result: Metal stays without receipts. To bring it back, the client
-  needs a profile for the tensor API kernel, or a stage must run the
-  older kernel at the prefill cost above. It also needs a profile for how
-  Metal dequantizes K-quant weights, or K-quant weights on Metal must
-  stay without an audit.
+- Result: Metal stayed without receipts on the 2026-11-11 build. See
+  [Metal, 2026-12-04](#metal-2026-12-04) for the Metal rounding profiles
+  that resolved both causes.
+
+### Metal, 2026-12-04
+
+Measured on the same Apple M6 Mac mini (24 GB, macOS 27), llama.cpp pin
+`918fe468dbaae80bcdaf975c1b368023f2578ead`, release build (`just
+release-build metal`), two-stage splits with `--n-gpu-layers -1`.
+
+Direct hardware probes on Apple M6 established both causes of the
+2026-11-11 discrepancies:
+
+- `mpp::tensor_ops::matmul2d` (`kernel_mul_mm_tensor`) multiplies `half`
+  (or `bfloat`) threadgroup weight tiles against `device float`
+  activations by truncating each `f32` activation to TF32
+  round-toward-zero (`bits & 0xFFFF_E000`) and accumulating in `f32`
+  (`metal_tf32_rtz` / `tf32_rtz`).
+- `dequantize_q4_0`, `dequantize_q4_1`, and (prior to patch 0085)
+  `dequantize_q4_K` in `ggml-metal/kernels/dequantize.h` compute
+  `xb->d / 16.h` in `half` precision for upper nibbles, hitting
+  half-precision subnormal rounding on typical small block scales, and
+  `kernel_mul_mm` / `kernel_mul_mm_tensor` / `kernel_mul_mm_id*` stage
+  weights as `half` tiles (`metal_f16`, `metal_tf32_rtz`, `metal_mma_raw`).
+  Patch 0085 later promoted `dequantize_q4_K` to `xb->d / 16.f`, leaving
+  only `q4_0` and `q4_1` on `metal_mma_raw`.
+
+End-to-end audits (`skippy audit-receipt` and `skippy recheck-receipt`):
+
+| Model / configuration | Mode | Audits | Worst matrix error | Worst attention error | Opening time |
+|---|---|---|---|---|---|
+| `Qwen3-4B-Q8_0` | greedy, sampled, ~1K prompt, cached prefix | 4/4 pass (+ 4/4 recheck) | `1.99e-6` | `1.39e-3` | `0.31–1.36 s` |
+| `Qwen3-4B-Q6_K` | greedy, sampled, ~1K prompt, cached prefix | 4/4 pass (+ 4/4 recheck) | `2.09e-6` | `4.21e-3` | `0.27–1.08 s` |
+| `Qwen3-4B-Q5_K_M` | greedy, sampled, ~1K prompt, cached prefix | 4/4 pass (+ 4/4 recheck) | `1.55e-6` | `2.43e-3` | `0.23–0.87 s` |
+| `Qwen3-4B-Q4_K_M` | greedy, sampled, ~1K prompt, cached prefix | 4/4 pass (+ 4/4 recheck) | `2.59e-6` | `2.85e-3` | `0.26–0.64 s` |
+| `Qwen3-4B-Q4_0` (`q4_0` + `q4_1`) | greedy, sampled, ~1K prompt, cached prefix | 4/4 pass (+ 4/4 recheck) | `2.05e-6` | `1.37e-3` | `0.25–0.99 s` |
+| `Qwen3-4B-IQ4_XS` | greedy, sampled, ~1K prompt, cached prefix | 4/4 pass (+ 4/4 recheck) | `1.27e-6` | `2.30e-3` | `0.23–1.03 s` |
+| `Qwen3-4B-Q8_0` (`GGML_METAL_TENSOR_DISABLE=1`) | greedy, ~1K prompt | 2/2 pass (+ 2/2 recheck) | `2.82e-6` | `4.76e-3` | `0.46–1.83 s` |
+| `Qwen3-4B-Q4_K_M` (`GGML_METAL_TENSOR_DISABLE=1`) | greedy, ~1K prompt | 2/2 pass (+ 2/2 recheck) | `3.79e-6` | `4.01e-3` | `0.26–1.62 s` |
+| `granite-3.1-3b-a800m-instruct` (`Q4_K_M`, `Q8_0` MoE) | greedy, ~1.3K prompt | 4/4 pass | `6.85e-7` | `3.22e-3` | `0.42–1.19 s` |
+| `Qwen3-4B-Q4_K_M` (4 concurrent lanes) | 4 parallel sampled audits | 4/4 pass | `1.41e-6` | `9.88e-4` | `0.37–1.08 s` |
+| `Qwen3-4B-Q4_K_M` (~8K prompt) | greedy | 1/1 pass | `1.57e-6` | `9.06e-4` | `4.11 s` |
+| `Qwen3-8B` (`Q4_K_M`, `Q8_0`) | greedy, sampled | 4/4 pass | `1.45e-6` | `1.82e-3` | `0.36–0.72 s` |
+
+- Cheating detection: serving `Q4_K_M` while claiming `Q8_0` or `Q5_K_M`,
+  and serving `Q6_K` while claiming `Q8_0`, all failed provably (16/16
+  columns failed, worst error `2.25e-2`–`1.08e-1`), and `recheck-receipt`
+  failed provably on all three.
+- Hybrid GDN note (`Qwen3.5-9B` `Q4_K_M` / `Q8_0`): all weight matrices
+  (`1.2e-7`–`6.3e-7`), the output head, and prefill recurrent outputs
+  (`4.2e-7`) passed, while `states left` diverged (~`1.0`) due to a
+  separate in-place recurrent/conv state snapshot interaction on this
+  branch.
+- Serving cost before Metal GPU BLAKE3 digests (2026-12-04, two
+  alternating rounds, 6 decode runs of 256 tokens and 5 prefill runs per
+  arm, CPU host-path hashing):
+  - `Qwen3-4B-Q8_0`: decode `33.7 -> 32.9 tok/s` (`-2.2%`), prefill
+    `1,971.0 -> 1,748.8 tok/s` (`-11.3%`).
+  - `Qwen3-4B-Q4_K_M`: decode `52.1 -> 50.6 tok/s` (`-2.9%`), prefill
+    `1,934.9 -> 1,695.9 tok/s` (`-12.4%`).
+- Serving cost with Metal GPU BLAKE3 digests (`ggml_backend_receipt_digest`,
+  `kernels/receipt_digest.metal`, 2026-12-07, three alternating rounds
+  each on Apple M6, 4×~1K prefill, 3×~2K prefill, 4×192-token decode per
+  arm; GPU digest time `7.0 ms` per 512-token ubatch / `0.15 ms` per
+  1-token decode):
+  - `Qwen3-4B-Q4_K_M` (mean / median): ~1K prefill `1,056.1 -> 1,027.4`
+    (`-2.7%` / `-2.4%`, down from `-12.2%` / `-13.0%` baseline), ~2K
+    prefill `1,108.0 -> 1,084.7` (`-2.1%` / `-1.6%`), decode `52.3 -> 50.4`
+    (`-3.5%` / `-3.0%`). Total 2-stage RSS delta `+307 MB` (down from
+    `~2.5 GB` of host staging blocks).
+  - `Qwen3-4B-Q8_0` (mean / median): ~1K prefill `1,061.3 -> 1,031.2`
+    (`-2.8%` / `-2.4%`, down from `-15.8%` / `-14.5%` baseline), ~2K
+    prefill `1,112.3 -> 1,087.3` (`-2.2%` / `-2.9%`), decode `33.6 -> 32.9`
+    (`-1.9%` / `-2.0%`). Total 2-stage RSS delta `-116 MB`.
+- 200-prompt soak test across short, medium, long (~1K), and cached-prefix
+  turns with greedy and sampled draws (`temperature` 0.0, 0.3, 0.7, 1.2):
+  - `Qwen3-4B-Q4_K_M`: `100/100` pass, `11,661` columns (`0` past `1e-3`,
+    `0` near-tie repairs), matrix error p50 `1.31e-6` / p99 `2.31e-6` /
+    max `3.81e-6`, `800/800` attention picks (max `4.95e-3`, 20.7% of
+    limit), `400/400` head positions (max `1.46e-7`), `240/240` sampled
+    draws exact, open p50 `0.38 s` / max `1.85 s`.
+  - `Qwen3-4B-Q8_0`: `60/60` pass, `6,984` columns (`0` past `1e-3`,
+    `0` near-tie repairs), matrix error p50 `1.29e-6` / p99 `2.23e-6` /
+    max `2.54e-6`, `480/480` attention picks (max `4.77e-3`, 19.7% of
+    limit), `240/240` head positions (max `1.61e-7`), `144/144` sampled
+    draws exact, open p50 `0.48 s` / max `2.30 s`.
+  - `granite-3.1-3b-a800m-instruct-Q4_K_M` (MoE): `40/40` pass, `11,182`
+    columns (`0` past `1e-3`, `0` near-tie repairs), matrix error p50
+    `5.73e-7` / p99 `8.69e-7` / max `9.39e-7`, `320/320` attention picks
+    (max `6.79e-3`, 33.0% of limit), `160/160` head positions (max
+    `1.85e-7`), `96/96` sampled draws exact, open p50 `0.43 s` / max
+    `1.71 s`.
+  - Total soak: `200/200` pass, `0 / 29,827` columns past `1e-3`, `0`
+    near-tie repairs, `480/480` sampled draws exact (0 ties, 0 band
+    draws).
 
 ### Sampling draws, 2026-11-10
 

@@ -1068,11 +1068,12 @@ challenge. The correction needs authentication between stages.
 | Serving budget | Decode at most 3% slower and prefill at most 10% slower than with receipts off | UX |
 
 The weight types with rounding profiles are f32, q8_0, q4_0, q5_0,
-iq4_nl, iq4_xs and the K-quants q2_K to q6_K on the CPU and CUDA, the
-same except q2_K on ROCm, and f16 and bf16 on the CPU. The backend
-families with profiles are the CPU, CUDA and ROCm. Vulkan and Metal have
-no profiles. A stage on a backend without profiles issues no receipts,
-and a receipt that names one is not audited. On ROCm, the recorder asks `ggml-hip` for `GGML_PREC_F32` on matrix
+iq4_nl, iq4_xs and the K-quants q2_K to q6_K on the CPU, CUDA and Metal,
+the same except q2_K on ROCm, f16 and bf16 on the CPU and Metal, and q4_1
+and q5_1 on Metal. The backend families with profiles are the CPU, CUDA,
+ROCm and Metal. Vulkan has no profiles. A stage on a backend without
+profiles issues no receipts, and a receipt that names one is not audited.
+On ROCm, the recorder asks `ggml-hip` for `GGML_PREC_F32` on matrix
 products so hipBLAS fallbacks (such as q6_K at batch > 256 on RDNA3/3.5)
 accumulate in f32 (`raw`) while MMVQ and MMQ stay unchanged, and for
 `GGML_PREC_F32` on flash attention so `ggml-hip` runs the tile kernel
@@ -1080,6 +1081,22 @@ with `float2` VKQ accumulation and skips warp-uniform zero weights
 (preventing both RDNA3 `half2` WMMA attention drift on long contexts and
 WMMA's 1-ULP masked-V sensitivity across freed cells and concurrent
 lanes, while leaving non-receipt inference on WMMA).
+
+Metal selects its matmul kernel by batch size and GPU generation:
+`mul_mv` / `mul_mv_ext` (`raw`) for decode and small batches,
+`mul_mv_mma` (`raw`, or `metal_mma_raw` for `q4_0` and `q4_1` whose
+`dequantize_*` divides `xb->d` by `16.h` in half precision for upper
+nibbles; `dequantize_q4_K` divides by `16.f` in float precision) for
+2..16-row batches, `mul_mm` / `mul_mm_id*` (`metal_f16`, or `f16`/`bf16`
+for 16-bit float weights) on simdgroup matrix units and MoE prefill, and
+`mul_mm_tensor` (`metal_tf32_rtz`, or `tf32_rtz` for `f16`/`bf16` weights
+on M5/M6 tensor ops, which truncate `f32` activations to TF32
+round-toward-zero against threadgroup `half` or `bfloat` weight tiles; or
+`metal_f16_raw` when `mul_mm_tensor` is forced on pre-M5 GPUs with
+`GGML_METAL_TENSOR_ENABLE=1` where `f32` activations are not truncated).
+Output heads of type `q4_0` or `q4_1` on Metal are refused (like `q4_K`
+and `q5_K` on CUDA and ROCm) because `mul_mv_mma_gen` applies
+`xb->d / 16.h` on multi-lane batches.
 
 A stage names the backend its own matrix products run on, and issues no
 receipts when they can run on two. That is the case for a partial
@@ -1260,21 +1277,23 @@ This is the single list for all receipts documents.
    built. In Mesh, the receipts VRF key is a new key per request.
 6. **Splits with remote stages.** A split that a node coordinates with a
    stage on another node does not satisfy the `receipts` tier.
-7. **Backends and models.** CPU, CUDA and ROCm stages are audited. Metal
-   is not audited. On 2026-11-11, an honest Metal node with Q4_K_M
-   weights failed 12 of 12 audits on a build that let it record, and
-   Q8_0 weights passed with a margin of 1.19 times. See
-   [the measurement](RECEIPTS_MEASUREMENTS.md#metal-2026-11-11). The CPU
-   runtime for macOS uses the Accelerate BLAS, which has no profile, so
-   no stage on macOS issues receipts. ROCm was measured on an AMD Radeon
-   8060S (`gfx1151`, ROCm 10.0); other AMD GPU architectures and ROCm
-   releases share the same `ggml-hip` kernels and f32 hipBLAS fallback
-   path, though they have not been separately measured yet. Vulkan is not audited either. On 2026-11-10, an honest
+7. **Backends and models.** CPU, CUDA, ROCm and Metal stages are audited.
+   The CPU runtime for macOS uses the Accelerate BLAS, which has no
+   profile, so a macOS stage issues receipts only when fully offloaded to
+   Metal. Metal computes receipt BLAKE3 digests asynchronously on the GPU
+   via `ggml_backend_receipt_digest` (`kernels/receipt_digest.metal`),
+   bringing Apple M6 prefill overhead to 2.1%–2.8% (well inside the 10%
+   prefill budget; decode 1.9%–3.0% median); see
+   [the measurement](RECEIPTS_MEASUREMENTS.md#metal-2026-12-04). ROCm was
+   measured on an AMD Radeon 8060S (`gfx1151`, ROCm 10.0); other AMD GPU
+   architectures and ROCm releases share the same `ggml-hip` kernels and
+   f32 hipBLAS fallback path, though they have not been separately
+   measured yet. Vulkan is not audited either. On 2026-11-10, an honest
    Vulkan node with Q4_K_M weights on an integrated GPU passed 2 of 16
    audits, because the integer-dot kernels round K-quant weights in a way
    that no profile models. Q8_0 weights passed there with 1% of margin.
    See [the measurement](RECEIPTS_MEASUREMENTS.md#vulkan-on-the-final-build).
-   A stage on one of these backends issues no receipts, and a Mesh
+   A stage on an unaudited backend issues no receipts, and a Mesh
    runtime on one does not advertise the `receipts` flag. Vulkan needs a
    profile for the integer-dot kernels on K-quants, and more margin for
    Q8_0 on integrated GPUs, before it can come back. DSA models have no

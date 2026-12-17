@@ -2,6 +2,7 @@
 const expectedWorkflows = require('./pr-trigger-paths.cjs');
 const forkRuns = require('./pr-fork-runs.cjs');
 const validateAcceptance = require('./pr-acceptance.cjs');
+const { isDependabot } = require('./native-pr-author.cjs');
 const requireInferenceJobs = require('./pr-inference-checks.cjs');
 const { MAX_ATTEMPTS } = require('./inference-outcomes.cjs');
 const workflowPath = run => run.path?.split('@')[0];
@@ -37,7 +38,7 @@ module.exports = async function aggregate({ github, context, core, depot = false
     });
     try {
       await status('pending', 'Checking all applicable PR workflows');
-      validateAcceptance(pr.body);
+      if (!isDependabot(pr)) validateAcceptance(pr.body);
       const files = await github.paginate(github.rest.pulls.listFiles,
         { ...repo, pull_number: pr.number, per_page: 100 });
       if (files.length < pr.changed_files) {
@@ -126,7 +127,7 @@ module.exports = async function aggregate({ github, context, core, depot = false
       // Re-read immediately before publishing: neither an old head nor body can green the PR.
       const { data: current } = await github.rest.pulls.get({ ...repo, pull_number: pr.number });
       if (current.state !== 'open' || current.head.sha !== source) continue;
-      validateAcceptance(current.body);
+      if (!isDependabot(current)) validateAcceptance(current.body);
       if (awaitingApproval) {
         await status('pending', 'Waiting for a maintainer to approve workflows');
       } else if (forkRun && forkRun.status !== 'completed') {

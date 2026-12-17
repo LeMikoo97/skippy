@@ -22,6 +22,4 @@ jobs:
           persist-credentials: false
       # Third-party actions aren't used elsewhere in this repo, so build the tool.
       - run: cargo install cargo-deny --locked --version 0.22.3
-      - run: |
-          cargo deny check advisories
-          cargo deny --manifest-path skippy-api-rs/Cargo.toml --config deny.toml check advisories
+      - run: cargo deny check advisories

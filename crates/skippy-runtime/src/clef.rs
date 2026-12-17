@@ -208,25 +208,36 @@ impl ClefModel {
         let mut scores = vec![0f32; option_count];
         let mut count = 0usize;
         let mut error = ptr::null_mut();
-        let cancellable = cancellation
-            .is_enabled()
-            .then(skippy_ffi::skippy_clef_read_cancellable_fn)
-            .flatten();
+        let enabled = cancellation.is_enabled();
+        let cancellable = skippy_ffi::skippy_clef_read_cancellable_fn();
+        // The native side reads a NULL abort callback as "never cancelled", so
+        // the cancellable entry point also serves reads without a probe; the
+        // legacy entry point remains for runtimes that do not export it.
         // SAFETY: the model and buffers are live and the callback borrows this
         // stack frame only for the synchronized native call.
         let status = unsafe {
             if let Some(read) = cancellable {
-                read(
-                    self.raw,
-                    request_json.as_ptr().cast(),
-                    request_json.len(),
-                    scores.as_mut_ptr(),
-                    scores.len(),
-                    &mut count,
-                    Some(DecisionCancellation::native_cancelled),
-                    cancellation.native_user_data(),
-                    &mut error,
-                )
+                crate::native_timing::timed("skippy_clef_read_cancellable", || {
+                    read(
+                        self.raw,
+                        request_json.as_ptr().cast(),
+                        request_json.len(),
+                        scores.as_mut_ptr(),
+                        scores.len(),
+                        &mut count,
+                        if enabled {
+                            Some(DecisionCancellation::native_cancelled)
+                        } else {
+                            None
+                        },
+                        if enabled {
+                            cancellation.native_user_data()
+                        } else {
+                            ptr::null_mut()
+                        },
+                        &mut error,
+                    )
+                })
             } else {
                 skippy_ffi::skippy_clef_read(
                     self.raw,

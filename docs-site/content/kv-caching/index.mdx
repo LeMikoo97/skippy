@@ -13,6 +13,11 @@ Use prefix caching for stable system prompts, tool schemas, long documents,
 and multi-turn conversations. It improves time to first token when requests
 share enough leading tokens to make restoration cheaper than recomputation.
 
+Tool schemas only stay in the cached prefix if the request keeps them there.
+An application that discovers tools mid-conversation rewrites the first
+message on every discovery unless those tools are deferred; see
+[Deferred tool loading](/kv-caching/deferred-tool-loading/).
+
 Applications continue to send the complete prompt or conversation. Skippy does
 not perform fuzzy or semantic prompt matching. Reuse ends at the first token
 that differs.

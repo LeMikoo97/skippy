@@ -8,10 +8,15 @@ description = "Wire protocol types for Skippy staged runtime serving"
 repository = "https://github.com/Mesh-LLM/skippy"
 homepage = "https://github.com/Mesh-LLM/skippy"
 
+[features]
+default = ["trace"]
+trace = ["dep:skippy-trace"]
+
 [dependencies]
 prost = "0.14"
 serde.workspace = true
 skippy-tokenizer = { path = "../skippy-tokenizer", version = "0.80.0" }
+skippy-trace = { path = "../skippy-trace", version = "0.80.0", default-features = false, optional = true }
 
 [dev-dependencies]
 serde_json.workspace = true

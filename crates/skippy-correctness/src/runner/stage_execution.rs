@@ -150,6 +150,7 @@ pub(in crate::runner) fn binary_decode_message(
         positions: vec![args.decode_step],
         activation,
         raw_bytes: Vec::new(),
+        trace_context: None,
     })
 }
 

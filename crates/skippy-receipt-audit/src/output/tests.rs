@@ -296,7 +296,7 @@ fn every_output_carries_its_outcome_and_pass() {
     assert_eq!(audited(&failed), ("fail".into(), false.into()));
     let unchecked = finished(|o| o.anchors = Check::Unavailable("offline".into()));
     assert_eq!(audited(&unchecked), ("no_audit".into(), false.into()));
-    let no_audit = NoAuditOutput::new("r1", "no rounding profiles for backend MTL0 yet");
+    let no_audit = NoAuditOutput::new("r1", "no rounding profiles for backend Vulkan0 yet");
     assert_eq!(
         json(serde_json::to_value(&no_audit).unwrap()),
         ("no_audit".into(), false.into())

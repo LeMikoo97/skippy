@@ -85,6 +85,8 @@ std::vector<std::string> parse_paths(std::string_view text) {
         for (const auto extension : extensions) {
             if (token.ends_with(extension) && token.find('/') != std::string_view::npos &&
                 token.find('*') == std::string_view::npos &&
+                token.find('<') == std::string_view::npos &&
+                token.find('>') == std::string_view::npos &&
                 token.find(' ') == std::string_view::npos && !token.starts_with("http")) {
                 paths.emplace_back(token);
                 break;
@@ -100,14 +102,26 @@ std::string read_file(const fs::path& path) {
     return std::string(std::istreambuf_iterator<char>(stream), std::istreambuf_iterator<char>());
 }
 
+std::string read_nonempty_doc(const fs::path& path) {
+    auto text = read_file(path);
+    EXPECT_FALSE(text.empty()) << "failed to read non-empty doc: " << path;
+    return text;
+}
+
+std::string_view leaf_symbol(std::string_view symbol) {
+    const auto pos = symbol.rfind("::");
+    return pos == std::string_view::npos ? symbol : symbol.substr(pos + 2);
+}
+
 const fs::path& skippy_api_dir() {
-    static const fs::path dir = fs::path(__FILE__).parent_path().parent_path();
+    static const fs::path dir = fs::path(SKIPPY_API_SOURCE_DIR);
     return dir;
 }
 
-fs::path resolve(const std::string& cited) {
+fs::path resolve(const std::string& cited, const fs::path& doc_dir) {
     const fs::path base = skippy_api_dir();
-    for (const fs::path& prefix : {base, base.parent_path(), base.parent_path().parent_path()}) {
+    const fs::path llama_deps = base.parent_path() / ".deps/llama.cpp";
+    for (const fs::path& prefix : {doc_dir, base, base.parent_path(), llama_deps}) {
         const fs::path candidate = prefix / cited;
         if (fs::exists(candidate)) return candidate;
     }
@@ -131,10 +145,16 @@ TEST(RulesConsistency, ParserExtractsCitedPaths) {
     EXPECT_EQ(cited[1], "just/skippy.just");
 }
 
+TEST(RulesConsistency, LeafSymbolHandlesUnqualifiedAndQualified) {
+    EXPECT_EQ(leaf_symbol("str.replace"), "str.replace");
+    EXPECT_EQ(leaf_symbol("LlamaBackend::last_load_error_"), "last_load_error_");
+    EXPECT_EQ(leaf_symbol("::global_symbol"), "global_symbol");
+}
+
 TEST(RulesConsistency, NoSymbolIsBothPatternAndAntiPattern) {
     std::vector<Tag> tags;
     for (const char* doc : {"AGENTS.md", "TYPE-RULES.md"}) {
-        const auto more = parse_tags(read_file(skippy_api_dir() / doc), doc);
+        const auto more = parse_tags(read_nonempty_doc(skippy_api_dir() / doc), doc);
         tags.insert(tags.end(), more.begin(), more.end());
     }
     EXPECT_FALSE(tags.empty()) << "the docs carry no role tags at all";
@@ -151,9 +171,10 @@ TEST(RulesConsistency, NoSymbolIsBothPatternAndAntiPattern) {
 }
 
 TEST(RulesConsistency, CitedPathsExist) {
-    for (const char* doc : {"AGENTS.md", "TYPE-RULES.md"}) {
-        for (const auto& cited : parse_paths(read_file(skippy_api_dir() / doc))) {
-            EXPECT_FALSE(resolve(cited).empty())
+    for (const char* doc : {"AGENTS.md", "TYPE-RULES.md", "README.md", "tidy/README.md"}) {
+        const fs::path doc_path = skippy_api_dir() / doc;
+        for (const auto& cited : parse_paths(read_nonempty_doc(doc_path))) {
+            EXPECT_FALSE(resolve(cited, doc_path.parent_path()).empty())
                 << doc << " cites a path that does not exist: " << cited;
         }
     }
@@ -162,7 +183,7 @@ TEST(RulesConsistency, CitedPathsExist) {
 TEST(RulesConsistency, AntiPatternSymbolsAreGoneFromSources) {
     std::vector<Tag> tags;
     for (const char* doc : {"AGENTS.md", "TYPE-RULES.md"}) {
-        const auto more = parse_tags(read_file(skippy_api_dir() / doc), doc);
+        const auto more = parse_tags(read_nonempty_doc(skippy_api_dir() / doc), doc);
         tags.insert(tags.end(), more.begin(), more.end());
     }
     std::vector<std::string> haystacks;
@@ -173,7 +194,7 @@ TEST(RulesConsistency, AntiPatternSymbolsAreGoneFromSources) {
     }
     for (const auto& tag : tags) {
         if (tag.kind != "anti-pattern") continue;
-        const auto leaf = tag.symbol.substr(tag.symbol.rfind("::") + 2);
+        const auto leaf = leaf_symbol(tag.symbol);
         for (const auto& haystack : haystacks) {
             if (haystack.find(leaf) != std::string::npos) {
                 ADD_FAILURE() << "anti-pattern symbol " << tag.symbol << " (" << tag.file << ":"

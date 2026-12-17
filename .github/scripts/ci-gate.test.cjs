@@ -522,6 +522,28 @@ test('native CI verifies the configured publisher App without trusting arbitrary
   await assert.rejects(() => check({ ...candidate, user: { ...candidate.user, login: 'publisher' } }), /configured upgrade publisher App/);
 });
 
+test('native CI admits only Dependabot dependency updates by immutable bot identity and branch', async () => {
+  const admit = require('./native-pr-author.cjs');
+  const candidate = {
+    head: { sha: 'a'.repeat(40), ref: 'dependabot/cargo/sha2-0.11.3', repo: { id: 42 } },
+    base: { ref: 'main', repo: { id: 42 } },
+    user: { login: 'dependabot[bot]', type: 'Bot', id: 49699333 },
+  };
+  const check = (pr = candidate) => admit({
+    publisherBotId: '123', context: { repo: {}, payload: { pull_request: pr, repository: { id: 42 } } },
+    github: { rest: { repos: { getCollaboratorPermissionLevel: () => assert.fail('Dependabot is not a collaborator') } } },
+  });
+  await assert.doesNotReject(() => check());
+  await assert.doesNotReject(() => check({ ...candidate, head: { ...candidate.head, ref: 'dependabot/github_actions/actions/checkout-7.0.1' } }));
+  await assert.doesNotReject(() => check({ ...candidate, head: { ...candidate.head, ref: 'dependabot/npm_and_yarn/docs-site/typescript-7.0.2' } }));
+  await assert.rejects(() => check({ ...candidate, user: { ...candidate.user, id: 999 } }), /configured upgrade publisher App or Dependabot/);
+  await assert.rejects(() => check({ ...candidate, user: { ...candidate.user, login: 'other-bot[bot]' } }), /configured upgrade publisher App or Dependabot/);
+  await assert.rejects(() => check({ ...candidate, head: { ...candidate.head, ref: 'feature' } }), /configured upgrade publisher App or Dependabot/);
+  await assert.rejects(() => check({ ...candidate, head: { ...candidate.head, ref: 'dependabot/../main' } }), /configured upgrade publisher App or Dependabot/);
+  await assert.rejects(() => check({ ...candidate, base: { ...candidate.base, ref: 'feature' } }), /configured upgrade publisher App or Dependabot/);
+  await assert.rejects(() => check({ ...candidate, head: { ...candidate.head, repo: { id: 43 } } }), /same-repository PR/);
+});
+
 test('main can reuse only a receipt for the exact release dispatch and candidate', async () => {
   const changes = workflow.split('\n  changes:\n')[1].split('\n  plan:\n')[0];
   const receiptScript = changes.split('      - name: Reuse qualification')[1].split('          script: |\n')[1].split('\n      - uses:')[0];

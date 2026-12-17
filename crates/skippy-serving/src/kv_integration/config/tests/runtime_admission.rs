@@ -32,6 +32,41 @@ fn absent_weight_identity_disables_disk_without_disabling_native_cache() {
 }
 
 #[test]
+fn l3_admission_rejects_unenforced_persistence_policies() {
+    let root = tempfile::tempdir().unwrap();
+    let manager = L3CacheManager::acquire(root.path(), StoreLimits::new(1_000_000, 0)).unwrap();
+    let mut config = enabled_auto_config("persistence-policy");
+    let admit = |config: &StageConfig| {
+        KvStageIntegration::from_loaded_model_with_l3_manager(
+            config,
+            Some(ModelStateKind::Dense),
+            Some(skippy_runtime::MemoryCacheCapabilities {
+                resident: true,
+                resident_attention: true,
+                resident_checkpoint: false,
+                kv_recurrent: true,
+                full_state: true,
+            }),
+            Some(manager.clone()),
+            None,
+        )
+    };
+    assert!(admit(&config).unwrap().unwrap().l3.is_some());
+
+    config.kv_cache.as_mut().unwrap().persistence = Some(skippy_protocol::CachePersistencePolicy {
+        model_disk_budget: Some(skippy_protocol::ModelDiskBudget {
+            budget_bytes: NonZeroU64::new(4_096).unwrap(),
+            low_water: skippy_protocol::LowWaterPercent::DEFAULT,
+        }),
+        ..Default::default()
+    });
+    let Err(error) = admit(&config) else {
+        panic!("L3 admission accepted an unenforced persistence policy");
+    };
+    assert!(error.to_string().contains("kv_cache.persistence"));
+}
+
+#[test]
 fn admitted_model_identity_enables_disk_without_reopening_model_files() {
     let root = tempfile::tempdir().unwrap();
     let manager = L3CacheManager::acquire(root.path(), StoreLimits::new(1_000_000, 0)).unwrap();

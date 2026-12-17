@@ -201,7 +201,7 @@ pub fn check_head_with_key(
     let head = OutputHead::from_weights(weights)?;
     let tensor = weights.tensor(&head.weight)?;
     let family = BackendFamily::checked(backend)?;
-    let profiles = audit::checked_profiles(family, tensor.ggml_type)?;
+    let profiles = audit::checked_head_profiles(family, tensor.ggml_type)?;
     let usable = key.usable(tensor.rows(), usize::try_from(tensor.row_len())?)?;
     let picked = picked_rows(rows_seed, tensor.rows());
     let scales = scale_candidates(weights);

@@ -46,7 +46,7 @@ fn assert_wire_parity(wire: ChatCompletionRequest) {
 #[test]
 fn borrowed_projection_preserves_characterized_backend_requests() {
     let cases: Value =
-        serde_json::from_str(include_str!("fixtures/generation-wire-main.json")).unwrap();
+        serde_json::from_str(include_str!("../fixtures/generation-wire-main.json")).unwrap();
     let mut requests = 0;
     for case in cases.as_array().unwrap() {
         for backend in case["backend"].as_array().unwrap() {

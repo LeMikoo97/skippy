@@ -54,7 +54,8 @@ pub use embedded::{
     EmbeddedRuntimeOptions, EmbeddedRuntimeStatus, EmbeddedServerHandle, EmbeddedServerStatus,
     EmbeddedState, SkippyRuntimeHandle, start_binary_stage, start_binary_stage_with_sessions,
     start_embedded_openai, start_openai_backend, start_openai_backend_with_lifecycle_observer,
-    start_openai_backend_with_routes, start_openai_backend_with_tokenizer,
+    start_openai_backend_with_routes, start_openai_backend_with_routes_and_telemetry,
+    start_openai_backend_with_tokenizer,
     start_openai_backend_with_tokenizer_and_lifecycle_observer,
 };
 pub use frontend::{

@@ -4,7 +4,7 @@
 //! its backend for each weight type
 //! ([`skippy_receipts::rounding_profiles::profiles_for`]), and a pair
 //! without a profile makes every audit of the stage end as no audit: f16
-//! and bf16 weights on CUDA, for example, or Q4_1 anywhere. A stage that
+//! and bf16 weights on CUDA, for example, or Q4_1 on CPU or CUDA. A stage that
 //! issued receipts for such a model would look audited to a client that
 //! asks for receipts, and never be. So it issues none, as on a backend no
 //! audit covers ([`super::audited_backend`]).
@@ -108,6 +108,7 @@ mod tests {
 
     const F32: u32 = 0;
     const F16: u32 = 1;
+    const Q4_0: u32 = 2;
     const Q8_0: u32 = 8;
     const Q4_K: u32 = 12;
 
@@ -134,6 +135,7 @@ mod tests {
         let why = reason(&f16, BackendFamily::Cuda, false).unwrap();
         assert!(why.contains("f16 weights (blk.0.attn_q.weight)"), "{why}");
         assert_eq!(reason(&f16, BackendFamily::Cpu, true), None);
+        assert_eq!(reason(&f16, BackendFamily::Metal, true), None);
     }
 
     #[test]
@@ -156,7 +158,8 @@ mod tests {
         assert_eq!(reason(&tied, BackendFamily::Cuda, false), None);
         let why = reason(&tied, BackendFamily::Cuda, true).unwrap();
         assert!(why.contains("(token_embd.weight)"), "{why}");
-        // a CUDA or ROCm stage holding a Q4_K output head is refused (block_sums head)
+        // CUDA and ROCm refuse a Q4_K output head (block_sums); Metal allows
+        // Q4_K and refuses Q4_0 (xb->d / 16.h in mul_mv_mma_gen)
         let q4k_head = [
             tensor("blk.0.attn_q.weight", Some(0), Q4_K),
             tensor("output.weight", None, Q4_K),
@@ -165,11 +168,21 @@ mod tests {
         assert!(reason(&q4k_head, BackendFamily::Cuda, true).is_some());
         assert_eq!(reason(&q4k_head, BackendFamily::Rocm, false), None);
         assert!(reason(&q4k_head, BackendFamily::Rocm, true).is_some());
+        assert_eq!(reason(&q4k_head, BackendFamily::Metal, false), None);
+        assert_eq!(reason(&q4k_head, BackendFamily::Metal, true), None);
         assert_eq!(reason(&q4k_head, BackendFamily::Cpu, true), None);
         // Q2_K is refused on ROCm (MMA block sums have no profile)
         let q2k = [tensor("blk.0.attn_q.weight", Some(0), 10)];
         assert!(reason(&q2k, BackendFamily::Rocm, false).is_some());
         assert_eq!(reason(&q2k, BackendFamily::Cuda, false), None);
+        let q4_0_head = [
+            tensor("blk.0.attn_q.weight", Some(0), Q4_0),
+            tensor("output.weight", None, Q4_0),
+        ];
+        assert_eq!(reason(&q4_0_head, BackendFamily::Metal, false), None);
+        assert!(reason(&q4_0_head, BackendFamily::Metal, true).is_some());
+        assert_eq!(reason(&q4_0_head, BackendFamily::Cuda, true), None);
+        assert_eq!(reason(&q4_0_head, BackendFamily::Cpu, true), None);
     }
 
     #[test]

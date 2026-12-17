@@ -97,6 +97,7 @@ pub struct EmbeddedRuntimeOptions {
     /// [`RuntimeLaunchOverrides::recurrent_rollback_tokens`].
     pub recurrent_rollback_tokens: u32,
     pub metrics_otlp_grpc: Option<String>,
+    pub trace: crate::telemetry::TraceOptions,
     pub telemetry_queue_capacity: usize,
     pub telemetry_level: TelemetryLevel,
     /// Optional session-lifecycle observer, attached to the loaded
@@ -200,8 +201,14 @@ impl SkippyRuntimeHandle {
 
     pub fn load(options: EmbeddedRuntimeOptions) -> Result<Self> {
         validate_config(&options.config, options.topology.as_ref())?;
-        let telemetry = Telemetry::new(
-            options.metrics_otlp_grpc,
+        let telemetry = Telemetry::new_with_options(
+            crate::telemetry::TelemetryOptions {
+                metrics_otlp_grpc: options.metrics_otlp_grpc,
+                #[cfg(feature = "trace")]
+                metrics_otlp_http: options.trace.otlp_http,
+                #[cfg(feature = "trace")]
+                extra_trace_sinks: options.trace.extra_sinks,
+            },
             options.telemetry_queue_capacity,
             options.config.clone(),
             options.telemetry_level,
@@ -254,8 +261,14 @@ impl SkippyRuntimeHandle {
         model_open_events: Option<Arc<skippy_runtime::ModelOpenEventQueue>>,
     ) -> Result<Self> {
         validate_config(&options.config, options.topology.as_ref())?;
-        let telemetry = Telemetry::new(
-            options.metrics_otlp_grpc,
+        let telemetry = Telemetry::new_with_options(
+            crate::telemetry::TelemetryOptions {
+                metrics_otlp_grpc: options.metrics_otlp_grpc,
+                #[cfg(feature = "trace")]
+                metrics_otlp_http: options.trace.otlp_http,
+                #[cfg(feature = "trace")]
+                extra_trace_sinks: options.trace.extra_sinks,
+            },
             options.telemetry_queue_capacity,
             options.config.clone(),
             options.telemetry_level,
@@ -622,6 +635,25 @@ pub fn start_openai_backend_with_routes(
     let router = openai_backend_router_with_lifecycle_observer(backend, lifecycle_observer)
         .merge(tokenizer_http_router(tokenizer))
         .merge(routes);
+    start_inference_router(bind_addr, router)
+}
+
+/// [`start_openai_backend_with_routes`] with Skippy's OpenAI HTTP telemetry middleware layered in.
+pub fn start_openai_backend_with_routes_and_telemetry(
+    bind_addr: SocketAddr,
+    backend: Arc<dyn InferenceBackend>,
+    tokenizer: TokenizerCapability,
+    lifecycle_observer: Option<Arc<dyn InferenceLifecycleObserver>>,
+    routes: Router,
+    telemetry: Telemetry,
+) -> EmbeddedServerHandle {
+    let router = openai_backend_router_with_lifecycle_observer(backend, lifecycle_observer)
+        .merge(tokenizer_http_router(tokenizer))
+        .merge(routes)
+        .layer(axum::middleware::from_fn_with_state(
+            telemetry,
+            crate::frontend::openai_http_telemetry,
+        ));
     start_inference_router(bind_addr, router)
 }
 

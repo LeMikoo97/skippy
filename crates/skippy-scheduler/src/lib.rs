@@ -10,6 +10,7 @@ mod capacity;
 mod config;
 #[cfg(feature = "runtime")]
 mod engine;
+pub mod resource_plan;
 #[cfg(feature = "runtime")]
 mod sequence;
 pub mod step_plan;

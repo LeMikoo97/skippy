@@ -16,6 +16,7 @@ use skippy_runtime::ChatReasoningFormat;
 use skippy_runtime::ChatTemplateOptions;
 use skippy_runtime::GenerationSignalWindow;
 use skippy_runtime::MediaInput;
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 
 pub(in crate::frontend) fn ensure_requested_model(
@@ -426,16 +427,15 @@ pub(in crate::frontend) fn tool_choice_function_name(value: &Value) -> Option<St
 /// would drop a call to any other tool as an empty stop reply). Unnamed
 /// choices (`auto`/`required`/`none`/`any`) and a named tool that is not among
 /// the offered tools keep the original list.
-pub(in crate::frontend) fn effective_tools_for_choice(
-    tools: Option<&Value>,
+pub(in crate::frontend) fn effective_tools_for_choice_cow<'a>(
+    tools: &'a Value,
     tool_choice: Option<&Value>,
-) -> Option<Value> {
-    let tools = tools?;
+) -> Cow<'a, Value> {
     let Some(choice) = tool_choice.and_then(tool_choice_function_name) else {
-        return Some(tools.clone());
+        return Cow::Borrowed(tools);
     };
     let Some(entries) = tools.as_array() else {
-        return Some(tools.clone());
+        return Cow::Borrowed(tools);
     };
     let filtered: Vec<Value> = entries
         .iter()
@@ -450,10 +450,18 @@ pub(in crate::frontend) fn effective_tools_for_choice(
         .cloned()
         .collect();
     if filtered.is_empty() {
-        Some(tools.clone())
+        Cow::Borrowed(tools)
     } else {
-        Some(Value::Array(filtered))
+        Cow::Owned(Value::Array(filtered))
     }
+}
+
+#[cfg(test)]
+pub(in crate::frontend) fn effective_tools_for_choice(
+    tools: Option<&Value>,
+    tool_choice: Option<&Value>,
+) -> Option<Value> {
+    tools.map(|tools| effective_tools_for_choice_cow(tools, tool_choice).into_owned())
 }
 
 pub(in crate::frontend) fn request_tool_names(request: &GenerationRequest) -> Vec<String> {
