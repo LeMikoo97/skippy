@@ -428,10 +428,10 @@ case "$LLAMA_BACKEND" in
       echo "CUDA toolkit compiler was not found; set CUDACXX, CMAKE_CUDA_COMPILER, NVCC, or put nvcc on PATH" >&2
       exit 1
     fi
-    # CUDA graphs were turned off at the 26394b4e67 pin, whose graph-capture
-    # path could abort while updating a captured graph under a warmed
-    # multi-request workload (#1977). Built in, they can still be turned off
-    # on a node at run time with GGML_CUDA_DISABLE_GRAPHS=1 (#2202).
+    # CUDA graphs are built in below. The graph-capture path at an older
+    # pin, 26394b4e67, could abort while updating a captured graph under a
+    # warmed multi-request workload. A node can turn graphs off at run time
+    # with GGML_CUDA_DISABLE_GRAPHS=1.
     CMAKE_ARGS+=(-DGGML_CUDA=ON -DGGML_CUDA_GRAPHS=ON)
     if [[ -n "${CUDACXX:-}" ]]; then
       CMAKE_ARGS+=(-DCMAKE_CUDA_COMPILER="$CUDACXX")
@@ -595,7 +595,10 @@ if [[ "$SKIPPY_SPEECH_RECOGNITION" == "ON" ]]; then
   "$ROOT/scripts/prepare-whisper.sh"
 fi
 
-cmake "${CMAKE_ARGS[@]}"
+# ggml takes SOURCE_DATE_EPOCH for a cross build and turns off its x86 SIMD
+# defaults (AVX, AVX2, FMA, F16C, ...). GGML_NATIVE is set above, so hide the
+# variable from configure: makepkg and other reproducible builds export it.
+env -u SOURCE_DATE_EPOCH cmake "${CMAKE_ARGS[@]}"
 
 BUILD_TARGETS=(llama llama-common mtmd)
 if [[ "$LLAMA_STAGE_WORKLOAD_ORACLE" == "ON" ]]; then

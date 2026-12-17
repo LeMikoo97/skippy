@@ -1,0 +1,1072 @@
+From bba0e59903ab50a3f90f6aa404ffa4eca1552b17 Mon Sep 17 00:00:00 2001
+From: Skippy CI <ci@skippy.local>
+Date: Wed, 9 Dec 2026 16:30:19 +1100
+Subject: [PATCH 2/2] ggml-metal: adaptive NR1 mul_mm_id and direct-row and
+ sparse half8x8 flash attention
+
+mul_mm_id picks NR1 in {8, 16, 32} from the mean rows per expert (ggml_metal_op_mul_mat_id_nr1), threads it through the map0 and mul_mm_id pipelines as FC_MUL_MM + 8, and runs the map0 pass in parallel (with a threadgroup barrier before Pass 2 reuses shmem for sids); mul_mat_id_use_mm also admits wide ne20 token slices.
+
+Flash attention skips kernel_flash_attn_ext_rows when every kv_rows slice is one contiguous cache-row range with a uniform stride (ggml_metal_rows_direct_range), rebasing K/V by rows_base and addressing slices by rows_stride, and routes QSA sparse masks through the half8x8 kernel with block skipping when it fits in threadgroup memory. The ggml_metal_op_mul_mat_occupancy_ok gate from the few-row MMA patch is unchanged.
+---
+ ggml/src/ggml-metal/ggml-metal-common.cpp     |  18 +-
+ ggml/src/ggml-metal/ggml-metal-common.h       |   1 +
+ ggml/src/ggml-metal/ggml-metal-device.cpp     |  22 +-
+ ggml/src/ggml-metal/ggml-metal-device.h       |   2 +-
+ ggml/src/ggml-metal/ggml-metal-ops.cpp        | 117 ++++++++-
+ ggml/src/ggml-metal/kernels/mul_mm.metal      | 239 ++++++++++--------
+ .../ggml-metal/kernels/mul_mm_tensor.metal    | 121 +++++----
+ tests/test-backend-ops.cpp                    |  64 +++++
+ 8 files changed, 412 insertions(+), 172 deletions(-)
+
+diff --git a/ggml/src/ggml-metal/ggml-metal-common.cpp b/ggml/src/ggml-metal/ggml-metal-common.cpp
+index af3b2cb96..461be0639 100644
+--- a/ggml/src/ggml-metal/ggml-metal-common.cpp
++++ b/ggml/src/ggml-metal/ggml-metal-common.cpp
+@@ -44,9 +44,25 @@ bool ggml_metal_op_mul_mat_use_mm(const struct ggml_tensor * op, bool has_simdgr
+ bool ggml_metal_op_mul_mat_id_use_mm(const struct ggml_tensor * op, bool has_simdgroup_mm) {
+     const int64_t ne00 = op->src[0]->ne[0];
+     const int64_t ne02 = op->src[0]->ne[2];
++    const int64_t ne20 = op->src[2]->ne[0];
+     const int64_t ne21 = op->src[2]->ne[1];
+ 
+-    return has_simdgroup_mm && ne00 >= 64 && ne02 <= 1024 && ne21 >= 32;
++    return has_simdgroup_mm && ne00 >= 64 && ne02 <= 1024 && (ne21*ne20 >= 128 || ne21 >= 32);
++}
++
++int ggml_metal_op_mul_mat_id_nr1(const struct ggml_tensor * op) {
++    const int64_t ne02 = op->src[0]->ne[2];
++    const int64_t ne20 = op->src[2]->ne[0];
++    const int64_t ne21 = op->src[2]->ne[1];
++
++    const int64_t mean = (ne21*ne20)/ne02;
++    if (mean < 10) {
++        return 8;
++    }
++    if (mean < 24) {
++        return 16;
++    }
++    return 32;
+ }
+ 
+ // the most src1 rows of the few-row MMA kernels
+diff --git a/ggml/src/ggml-metal/ggml-metal-common.h b/ggml/src/ggml-metal/ggml-metal-common.h
+index e2596bbc7..122aef460 100644
+--- a/ggml/src/ggml-metal/ggml-metal-common.h
++++ b/ggml/src/ggml-metal/ggml-metal-common.h
+@@ -54,6 +54,7 @@ void ggml_graph_optimize(struct ggml_cgraph * gf);
+ bool ggml_metal_op_mul_mat_use_fwht (const struct ggml_tensor * op, size_t max_tg_mem);
+ bool ggml_metal_op_mul_mat_use_mm   (const struct ggml_tensor * op, bool has_simdgroup_mm);
+ bool ggml_metal_op_mul_mat_id_use_mm(const struct ggml_tensor * op, bool has_simdgroup_mm);
++int  ggml_metal_op_mul_mat_id_nr1   (const struct ggml_tensor * op);
+ 
+ bool ggml_metal_op_mul_mat_use_mma    (const struct ggml_tensor * op);
+ bool ggml_metal_op_mul_mat_may_use_mma(const struct ggml_tensor * op); // graph structure only
+diff --git a/ggml/src/ggml-metal/ggml-metal-device.cpp b/ggml/src/ggml-metal/ggml-metal-device.cpp
+index 26c0e12ea..f9434e504 100644
+--- a/ggml/src/ggml-metal/ggml-metal-device.cpp
++++ b/ggml/src/ggml-metal/ggml-metal-device.cpp
+@@ -1353,25 +1353,27 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv(ggml_meta
+     return res;
+ }
+ 
+-ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mm_id_map0(ggml_metal_library_t lib, int ne02, int ne20) {
++ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mm_id_map0(ggml_metal_library_t lib, int ne02, int ne20, int nr1) {
+     char base[256];
+     char name[256];
+ 
+     snprintf(base, 256, "kernel_mul_mm_id_map0_ne20_%d", ne20);
+-    snprintf(name, 256, "%s_ne02=%d", base, ne02);
++    snprintf(name, 256, "%s_ne02=%d_nr1=%d", base, ne02, nr1);
+ 
+     ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
+     if (!res.pipeline) {
+         ggml_metal_cv_t cv = ggml_metal_cv_init();
+         ggml_metal_cv_set_int32(cv, ne02, FC_MUL_MM + 7);
++        ggml_metal_cv_set_int32(cv, nr1,  FC_MUL_MM + 8);
+ 
+         res = ggml_metal_library_compile_pipeline(lib, base, name, cv);
+ 
+         ggml_metal_cv_free(cv);
+     }
+ 
+-    // per expert: entry count + base offset, followed by the staging of the ids of ntg tokens
+-    res.smem = 2*(size_t) ne02*sizeof(uint32_t) + (size_t) ne02*ne20*sizeof(uint16_t);
++    // staging of the ids of ntg tokens, reused between passes for per-simdgroup scan totals
++    const size_t nsg = (size_t) (ne02 + 31)/32;
++    res.smem = std::max(2*nsg*sizeof(uint32_t), (size_t) ne02*ne20*sizeof(uint16_t));
+     res.smem = GGML_PAD(res.smem, 16);
+ 
+     return res;
+@@ -1403,25 +1405,31 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mm_id(ggml_m
+ 
+     const bool bc_inp = op->src[0]->ne[0] % 32 != 0;
+ 
++    const int nr1 = ggml_metal_op_mul_mat_id_nr1(op);
++
+     const bool use_tensor = props_dev->has_tensor && !prec_f32;
+ 
+     const char * infix = use_tensor ? "_tensor" : "";
+     const char * suffix = prec_f32 ? "_prec_f32" : (prec_bf16 ? "_prec_bf16" : "");
+     snprintf(base, 256, "kernel_mul_mm_id%s_%s_%s%s", infix, ggml_type_name(tsrc0), ggml_type_name(tsrc1), suffix);
+-    snprintf(name, 256, "%s_bci=%d", base, bc_inp);
++    snprintf(name, 256, "%s_bci=%d_nr1=%d", base, bc_inp, nr1);
+ 
+     ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
+     if (!res.pipeline) {
+         ggml_metal_cv_t cv = ggml_metal_cv_init();
+ 
+-        ggml_metal_cv_set_bool(cv, bc_inp, FC_MUL_MM + 0);
++        ggml_metal_cv_set_bool (cv, bc_inp, FC_MUL_MM + 0);
++        ggml_metal_cv_set_int32(cv, nr1,    FC_MUL_MM + 8);
+ 
+         res = ggml_metal_library_compile_pipeline(lib, base, name, cv);
+ 
+         ggml_metal_cv_free(cv);
+     }
+ 
+-    res.smem = prec_f32 ? 12288 : 8192;
++    const size_t s_size = prec_f32 ? sizeof(float) : sizeof(ggml_fp16_t);
++    const size_t ab_bytes = (size_t) (64*32 + nr1*32)*s_size;
++    const size_t c_bytes  = (size_t) 64*nr1*sizeof(float);
++    res.smem = std::max(ab_bytes, c_bytes);
+ 
+     return res;
+ }
+diff --git a/ggml/src/ggml-metal/ggml-metal-device.h b/ggml/src/ggml-metal/ggml-metal-device.h
+index edb15187f..4123bf4c0 100644
+--- a/ggml/src/ggml-metal/ggml-metal-device.h
++++ b/ggml/src/ggml-metal/ggml-metal-device.h
+@@ -144,7 +144,7 @@ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_mm
+ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_mma_auto   (ggml_metal_library_t lib, const struct ggml_tensor * op, bool add);
+ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mm            (ggml_metal_library_t lib, const struct ggml_tensor * op);
+ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv            (ggml_metal_library_t lib, const struct ggml_tensor * op);
+-struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mm_id_map0    (ggml_metal_library_t lib, int ne02, int ne20);
++struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mm_id_map0    (ggml_metal_library_t lib, int ne02, int ne20, int nr1);
+ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mm_id_zero    (ggml_metal_library_t lib);
+ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mm_id         (ggml_metal_library_t lib, const struct ggml_tensor * op);
+ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_id         (ggml_metal_library_t lib, const struct ggml_tensor * op);
+diff --git a/ggml/src/ggml-metal/ggml-metal-ops.cpp b/ggml/src/ggml-metal/ggml-metal-ops.cpp
+index 8b2d08b51..155af0998 100644
+--- a/ggml/src/ggml-metal/ggml-metal-ops.cpp
++++ b/ggml/src/ggml-metal/ggml-metal-ops.cpp
+@@ -39,6 +39,61 @@ static ggml_metal_buffer_id ggml_metal_get_buffer_id(const ggml_tensor * t) {
+ // only padding; a block of only padding is skipped, and a run ending inside its block reads on
+ // to the block's end, so that read must stay inside the cache. Every entry is checked: the row
+ // list contract allows any order.
++// Check whether every slice of `lists` is a single contiguous cache-row range
++// [rows_base[s] .. rows_base[s] + N_s - 1] followed by -1 padding, with a uniform non-negative
++// slice stride and all reads inside [0, n_cache_rows).
++static bool ggml_metal_rows_direct_range(
++        const int32_t * lists,
++        int64_t n_entries_per_slice,
++        int64_t n_slices,
++        int64_t n_cache_rows,
++        bool    mask_blocks_complete,
++        int64_t & out_base,
++        int64_t & out_stride) {
++    const auto padding = [](int32_t row) { return row < 0; };
++    int64_t base0  = 0;
++    int64_t stride = 0;
++
++    for (int64_t s = 0; s < n_slices; ++s) {
++        const int32_t * list = lists + s*n_entries_per_slice;
++        const int32_t * tail = std::find_if(list, list + n_entries_per_slice, padding);
++        const int64_t   live = tail - list;
++
++        const bool run    = std::adjacent_find(list, tail, [](int32_t a, int32_t z) { return z != a + 1; }) == tail;
++        const bool padded = std::all_of(tail, list + n_entries_per_slice, padding);
++        if (!run || !padded) {
++            return false;
++        }
++
++        if (live == 0 && n_slices > 1) {
++            return false;
++        }
++
++        const int64_t first = live > 0 ? (int64_t) list[0] : 0;
++        const int64_t read_rows = mask_blocks_complete
++            ? (live > 0 ? GGML_PAD(live, (int64_t) OP_FLASH_ATTN_EXT_NCPSG) : 0)
++            : n_entries_per_slice;
++        if (first < 0 || first + read_rows > n_cache_rows) {
++            return false;
++        }
++
++        if (s == 0) {
++            base0 = first;
++        } else if (s == 1) {
++            stride = first - base0;
++            if (stride < 0) {
++                return false;
++            }
++        } else if (first - base0 != s*stride) {
++            return false;
++        }
++    }
++
++    out_base   = base0;
++    out_stride = stride;
++    return true;
++}
++
+ static int64_t ggml_metal_rows_first_gathered_block(const int32_t * lists, int64_t n_entries, int64_t n_cache_rows) {
+     constexpr int64_t C = OP_FLASH_ATTN_EXT_VEC_NCPSG;
+     const auto padding = [](int32_t row) { return row < 0; };
+@@ -3106,9 +3161,10 @@ static int64_t ggml_metal_op_mul_mat_id_max_tiles(const ggml_tensor * op) {
+     const int64_t ne02 = op->src[0]->ne[2]; // n_expert
+     const int64_t ne20 = op->src[2]->ne[0]; // n_expert_used
+     const int64_t ne21 = op->src[2]->ne[1]; // n_token
++    const int64_t nr1  = ggml_metal_op_mul_mat_id_nr1(op);
+ 
+     const int64_t n_rows = ne20*ne21;
+-    const int64_t tiles  = (n_rows + 31)/32 + (ne02 < n_rows ? ne02 : n_rows) - 1;
++    const int64_t tiles  = (n_rows + nr1 - 1)/nr1 + (ne02 < n_rows ? ne02 : n_rows) - 1;
+ 
+     return n_rows < tiles ? n_rows : tiles;
+ }
+@@ -3197,7 +3253,7 @@ int ggml_metal_op_mul_mat_id(ggml_metal_op_t ctx, int idx) {
+                 nb21,
+             };
+ 
+-            auto pipeline = ggml_metal_library_get_pipeline_mul_mm_id_map0(lib, ne02, ne20);
++            auto pipeline = ggml_metal_library_get_pipeline_mul_mm_id_map0(lib, ne02, ne20, ggml_metal_op_mul_mat_id_nr1(op));
+ 
+             const size_t smem = pipeline.smem;
+ 
+@@ -3932,14 +3988,41 @@ int ggml_metal_op_flash_attn_ext(ggml_metal_op_t ctx, int idx) {
+ 
+     const bool use_vec = ggml_metal_op_flash_attn_ext_use_vec(op);
+ 
++    // for prefill (half8x8 / tensor), skip kernel_flash_attn_ext_rows when every slice of
++    // kv_rows is a single contiguous cache-row range [rows_base .. rows_base + N - 1] + masked padding
++    // with a uniform non-negative slice stride and 4-byte aligned Metal buffer offsets
++    const bool use_tensor_direct = !use_sparse && ggml_metal_op_flash_attn_ext_use_tensor(op, props_dev->has_tensor);
++    const int64_t nqptg_direct = use_tensor_direct
++        ? (ne00 >= 512 ? OP_FLASH_ATTN_EXT_TENSOR_NQPSG_LARGE : OP_FLASH_ATTN_EXT_TENSOR_NQPSG)
++        : OP_FLASH_ATTN_EXT_NQPSG;
++    const bool mask_blocks_complete = ne01 % nqptg_direct == 0 && ne01 <= ne31 && ne11_attn <= ne30;
++
++    int64_t rows_base   = 0;
++    int64_t rows_stride = 0;
++    const bool rows_direct = has_rows && !use_vec && rows_dense &&
++        ggml_metal_rows_direct_range(
++                (const int32_t *) kv_rows->data, ne11_attn, kv_rows->ne[1], ne11,
++                mask_blocks_complete, rows_base, rows_stride);
++
+     // with kv_rows, the non-vec path gathers the referenced rows into a contiguous F16 buffer and
+-    // attends over it with the F16 kernel - quantized KV is first dequantized with the F16 pass
+-    const bool rows_gather = has_rows && !use_vec;
++    // attends over it with the F16 kernel unless every slice maps directly to contiguous cache rows
++    bool rows_gather = has_rows && !use_vec && !rows_direct;
+ 
+-    // the vec kernels dequantize the KV inline; no need for the F16 dequant pass in the sparse path
+-    const bool dequant_kv = !use_sparse && (rows_gather ?
++    // the vec and sparse half8x8 kernels dequantize KV inline; no upfront F16 dequant pass
++    bool dequant_kv = !use_sparse && (rows_gather ?
+         ggml_is_quantized(op->src[1]->type) : ggml_metal_op_flash_attn_ext_use_kv_f16(op));
+ 
++    if (rows_direct) {
++        const bool v_is_view = ggml_metal_op_flash_attn_ext_v_is_view_of_k(op);
++        const uint64_t nb11_dir = dequant_kv ? sizeof(ggml_fp16_t)*ne10 : nb11;
++        const uint64_t nb21_dir = dequant_kv ? sizeof(ggml_fp16_t)*(v_is_view ? ne10 : ne20) : nb21;
++        if (((size_t) rows_base*nb11_dir) % 4 != 0 || ((size_t) rows_base*nb21_dir) % 4 != 0 ||
++            ((size_t) rows_stride*nb11_dir) % 4 != 0 || ((size_t) rows_stride*nb21_dir) % 4 != 0) {
++            rows_gather = true;
++            dequant_kv  = ggml_is_quantized(op->src[1]->type);
++        }
++    }
++
+     const bool use_kv_f16 = !use_sparse && (rows_gather ? true : dequant_kv);
+ 
+     ggml_metal_buffer_id bid_idx = bid_kv_f16;
+@@ -4113,6 +4196,17 @@ int ggml_metal_op_flash_attn_ext(ggml_metal_op_t ctx, int idx) {
+         }
+     }
+ 
++    int32_t rows_ne13 = ne13;
++    if (has_rows && !use_vec && !rows_gather) {
++        bid_k.offs += (size_t) rows_base*nb11_attn;
++        bid_v.offs += (size_t) rows_base*nb21_attn;
++        if (rows_stride > 0) {
++            rows_ne13 = ne03;
++            nb13_attn = (uint64_t) rows_stride*nb11_attn;
++            nb23_attn = (uint64_t) rows_stride*nb21_attn;
++        }
++    }
++
+     if (!use_sparse && ggml_metal_op_flash_attn_ext_use_tensor(op, props_dev->has_tensor)) {
+         // tensor API kernel
+         const int nqptg = ne00 >= 512 ? OP_FLASH_ATTN_EXT_TENSOR_NQPSG_LARGE : OP_FLASH_ATTN_EXT_TENSOR_NQPSG; // queries per threadgroup
+@@ -4160,7 +4254,7 @@ int ggml_metal_op_flash_attn_ext(ggml_metal_op_t ctx, int idx) {
+             /*.nb03          =*/ nb03,
+             /*.ne11          =*/ (int32_t) ne11_attn,
+             /*.ne_12_2       =*/ ne12,
+-            /*.ne_12_3       =*/ has_rows ? ne03 : ne13, // the gathered K/V holds one copy per stream
++            /*.ne_12_3       =*/ rows_gather ? ne03 : rows_ne13, // gathered or strided per-stream K/V
+             /*.ns10          =*/ ns10,
+             /*.nb11          =*/ nb11_attn,
+             /*.nb12          =*/ nb12_attn,
+@@ -4207,8 +4301,11 @@ int ggml_metal_op_flash_attn_ext(ggml_metal_op_t ctx, int idx) {
+         ggml_metal_encoder_set_threadgroup_memory_size(enc, smem, 0);
+ 
+         ggml_metal_encoder_dispatch_threadgroups(enc, (ne01 + nqptg - 1)/nqptg, ne02, ne03, 32, nsg, 1);
+-    } else if (!use_sparse && !ggml_metal_op_flash_attn_ext_use_vec(op)) {
+-        // half8x8 kernel
++    } else if (!ggml_metal_op_flash_attn_ext_use_vec(op) &&
++            GGML_PAD((OP_FLASH_ATTN_EXT_NQPSG*(ne00 + 2*GGML_PAD(ne20, 64) + 4*OP_FLASH_ATTN_EXT_NCPSG) +
++                (!use_kv_f16 && ggml_is_quantized(op->src[1]->type) ? 16*32*(ne00 >= 512 ? 8 : 4) : 0))*sizeof(ggml_fp16_t), 16)
++                <= props_dev->max_theadgroup_memory_size) {
++        // half8x8 kernel (also handles QSA use_sparse masks with blk block-skipping when !use_vec)
+         const int nqptg = OP_FLASH_ATTN_EXT_NQPSG; // queries per threadgroup
+         const int ncpsg = OP_FLASH_ATTN_EXT_NCPSG; // cache values per simdgroup
+ 
+@@ -4320,7 +4417,7 @@ int ggml_metal_op_flash_attn_ext(ggml_metal_op_t ctx, int idx) {
+             /*.nb03          =*/ nb03,
+             /*.ne11          =*/ (int32_t) ne11_attn,
+             /*.ne_12_2       =*/ ne12,
+-            /*.ne_12_3       =*/ has_rows ? ne03 : ne13, // the gathered K/V holds one copy per stream
++            /*.ne_12_3       =*/ rows_gather ? ne03 : rows_ne13, // gathered or strided per-stream K/V
+             /*.ns10          =*/ ns10,
+             /*.nb11          =*/ nb11_attn,
+             /*.nb12          =*/ nb12_attn,
+diff --git a/ggml/src/ggml-metal/kernels/mul_mm.metal b/ggml/src/ggml-metal/kernels/mul_mm.metal
+index 1d47b9166..ce504e2d4 100644
+--- a/ggml/src/ggml-metal/kernels/mul_mm.metal
++++ b/ggml/src/ggml-metal/kernels/mul_mm.metal
+@@ -8,6 +8,7 @@ constant short   FC_mul_mm_ne13         [[function_constant(FC_MUL_MM + 3)]];
+ constant short   FC_mul_mm_r2           [[function_constant(FC_MUL_MM + 4)]];
+ constant short   FC_mul_mm_r3           [[function_constant(FC_MUL_MM + 5)]];
+ constant int32_t FC_mul_mm_id_map0_ne02 [[function_constant(FC_MUL_MM + 7)]];
++constant int32_t FC_mul_mm_id_nr1       [[function_constant(FC_MUL_MM + 8)]];
+ 
+ // each block_q contains 16*nl weights
+ 
+@@ -241,15 +242,19 @@ kernel void kernel_mul_mm_id_map0(
+         device        char * hids,
+         threadgroup   char * shmem [[threadgroup(0)]],
+         ushort tpitg[[thread_position_in_threadgroup]],
++        ushort tiisg[[thread_index_in_simdgroup]],
++        ushort sgitg[[simdgroup_index_in_threadgroup]],
+         ushort   ntg[[threads_per_threadgroup]]) {
+     const short ide = tpitg; // expert id
+ 
+-    // per expert: entry count (pass 1), replaced by the base offset of the slice (pass 2)
+-    threadgroup uint32_t * cnt = (threadgroup uint32_t *) (shmem);
+-    threadgroup uint32_t * bas = cnt + FC_mul_mm_id_map0_ne02;
++    const uint32_t nsg = (FC_mul_mm_id_map0_ne02 + 31)/32;
++
++    // per-simdgroup totals for parallel exclusive scan reuse shmem while sids is inactive
++    threadgroup uint32_t * sg_base_tot = (threadgroup uint32_t *) (shmem);
++    threadgroup uint32_t * sg_tile_tot = sg_base_tot + nsg;
+ 
+     // staging of the ids of ntg tokens
+-    threadgroup uint16_t * sids = (threadgroup uint16_t *) (bas + FC_mul_mm_id_map0_ne02);
++    threadgroup uint16_t * sids = (threadgroup uint16_t *) (shmem);
+ 
+     // pass 1: count the entries of this expert - every occurrence of this expert within the
+     // ids is an entry (duplicate ids produce multiple entries for the same token)
+@@ -283,53 +288,67 @@ kernel void kernel_mul_mm_id_map0(
+         threadgroup_barrier(mem_flags::mem_threadgroup);
+     }
+ 
+-    cnt[ide] = n_all;
+-
+-    threadgroup_barrier(mem_flags::mem_threadgroup);
+-
+-    // exclusive prefix sum over the counts: the entries of this expert start at bas[ide] -
+-    // every slice is padded by one entry for the uniform dummy store of pass 2 - and emit the
+-    // entry tile descriptors of kernel_mul_mm_id: (expert, first entry, valid rows) per tile
+-    if (tpitg == 0) {
+-        constexpr uint32_t NTILE = 32; // must match NR1 of kernel_mul_mm_id
++    // parallel exclusive prefix sum over expert counts and tile counts:
++    // every slice is padded by one entry for the uniform dummy store of pass 2
++    const uint32_t NTILE   = (uint32_t) FC_mul_mm_id_nr1;
++    const uint32_t n_tiles = (n_all + NTILE - 1)/NTILE;
+ 
+-        uint32_t base = 0;
+-        uint32_t tile = 0;
++    const uint32_t sg_base_excl = simd_prefix_exclusive_sum(n_all + 1);
++    const uint32_t sg_tile_excl = simd_prefix_exclusive_sum(n_tiles);
++    const uint32_t sg_base_sum  = simd_sum(n_all + 1);
++    const uint32_t sg_tile_sum  = simd_sum(n_tiles);
+ 
+-        device uint32_t * tpe_u32 = (device uint32_t *) (htpe);
++    if (tiisg == 0) {
++        sg_base_tot[sgitg] = sg_base_sum;
++        sg_tile_tot[sgitg] = sg_tile_sum;
++    }
+ 
+-        for (int e = 0; e < FC_mul_mm_id_map0_ne02; ++e) {
+-            const uint32_t n = cnt[e];
++    threadgroup_barrier(mem_flags::mem_threadgroup);
+ 
+-            bas[e] = base;
++    // ne02 <= 1024 guarantees nsg <= 32, so simdgroup 0 scans all simdgroup totals
++    if (sgitg == 0) {
++        const uint32_t b = tiisg < nsg ? sg_base_tot[tiisg] : 0;
++        const uint32_t t = tiisg < nsg ? sg_tile_tot[tiisg] : 0;
++        const uint32_t b_excl = simd_prefix_exclusive_sum(b);
++        const uint32_t t_excl = simd_prefix_exclusive_sum(t);
++        const uint32_t t_all  = simd_sum(t);
++
++        if (tiisg < nsg) {
++            sg_base_tot[tiisg] = b_excl;
++            sg_tile_tot[tiisg] = t_excl;
++        }
++        if (tiisg == 0) {
++            ((device uint32_t *) htpe)[0] = t_all;
++        }
++    }
+ 
+-            for (uint32_t k = 0; k < n; k += NTILE) {
+-                tpe_u32[1 + 3*tile    ] = e;
+-                tpe_u32[1 + 3*tile + 1] = base + k;
+-                tpe_u32[1 + 3*tile + 2] = n - k < NTILE ? n - k : NTILE;
++    threadgroup_barrier(mem_flags::mem_threadgroup);
+ 
+-                tile++;
+-            }
++    const uint32_t my_base = sg_base_tot[sgitg] + sg_base_excl;
++    const uint32_t my_tile = sg_tile_tot[sgitg] + sg_tile_excl;
+ 
+-            base += n + 1;
+-        }
++    // Wait for every simdgroup to read sg_base_tot/sg_tile_tot before Pass 2 reuses shmem for sids.
++    threadgroup_barrier(mem_flags::mem_threadgroup);
+ 
+-        tpe_u32[0] = tile;
++    device uint32_t * tpe_u32 = (device uint32_t *) (htpe);
++    for (uint32_t k = 0, t = my_tile; k < n_all; k += NTILE, ++t) {
++        tpe_u32[1 + 3*t    ] = ide;
++        tpe_u32[1 + 3*t + 1] = my_base + k;
++        tpe_u32[1 + 3*t + 2] = n_all - k < NTILE ? n_all - k : NTILE;
+     }
+ 
+-    threadgroup_barrier(mem_flags::mem_threadgroup);
+-
+     // pass 2: write the entries of this expert into its slice of the compact list
+     device int32_t * ids_i32 = (device int32_t *) (hids);
+ 
+-    uint32_t ient = bas[ide];
++    uint32_t ient = my_base;
+ 
+     for (int i21 = 0; i21 < args.ne21; i21 += ntg) { // n_tokens
+         if (i21 + tpitg < args.ne21) {
+             device const int32_t * src2_i32 = (device const int32_t *) (src2 + (i21 + tpitg)*args.nb21);
+ 
+             FOR_UNROLL (short i20 = 0; i20 < ne20; i20++) {
+-                sids[tpitg*ne20 + i20] = src2_i32[i20];
++                const int32_t id = src2_i32[i20];
++                sids[tpitg*ne20 + i20] = id == -1 ? 0xFFFF : (uint16_t) id;
+             }
+         }
+ 
+@@ -413,19 +432,19 @@ template [[host_name("kernel_mul_mm_id_map0_ne20_10")]] kernel kernel_mul_mm_id_
+ template [[host_name("kernel_mul_mm_id_map0_ne20_16")]] kernel kernel_mul_mm_id_map0_t kernel_mul_mm_id_map0<16>;
+ template [[host_name("kernel_mul_mm_id_map0_ne20_22")]] kernel kernel_mul_mm_id_map0_t kernel_mul_mm_id_map0<22>;
+ 
+-template<typename S0, typename S1, typename block_q, short nl, void (*dequantize_func)(device const block_q *, short, thread typename value_type_4x4<S0>::type &), typename T0, typename T1>
+-kernel void kernel_mul_mm_id(
++template<typename S0, typename S1, typename block_q, short nl, void (*dequantize_func)(device const block_q *, short, thread typename value_type_4x4<S0>::type &), typename T0, typename T1, int NR1>
++static inline void kernel_mul_mm_id_impl(
+         constant ggml_metal_kargs_mul_mm_id & args,
+         device const char * src0,
+         device const char * src1,
+         device const char * htpe,
+         device const char * hids,
+         device       char * dst,
+-        threadgroup  char * shmem [[threadgroup(0)]],
+-        uint3  tgpig[[threadgroup_position_in_grid]],
+-        ushort tiitg[[thread_index_in_threadgroup]],
+-        ushort tiisg[[thread_index_in_simdgroup]],
+-        ushort sgitg[[simdgroup_index_in_threadgroup]]) {
++        threadgroup  char * shmem,
++        uint3  tgpig,
++        ushort tiitg,
++        ushort tiisg,
++        ushort sgitg) {
+     using S0_4x4 = typename value_type_4x4<S0>::type;
+     using S0_8x8 = typename value_type_8x8<S0>::type;
+     using S1_2x4 = typename value_type_2x4<S1>::type;
+@@ -434,16 +453,19 @@ kernel void kernel_mul_mm_id(
+     using T1_2x4 = typename value_type_2x4<T1>::type;
+ 
+     constexpr int NR0 = 64;
+-    constexpr int NR1 = 32;
+ 
+     constexpr int NK  = 32;
+     constexpr int NL0 = NK/16;
+     constexpr int NL1 = NK/8;
++    constexpr int NSY = NR1/8;
++
++    constexpr short NMA = (NR1 == 32) ? 4 : 2;
++    constexpr short NMB = (NR1 == 8)  ? 1 : 2;
++    constexpr short NMC = NMA*NMB;
+ 
+     threadgroup S0 * sa = (threadgroup S0 *)(shmem);
+     threadgroup S1 * sb = (threadgroup S1 *)(shmem + NR0*NK*sizeof(S0));
+ 
+-
+     const int tile = tgpig.x; // entry tile, described by the prepass
+     const int r0   = tgpig.y*NR0;
+ 
+@@ -462,7 +484,7 @@ kernel void kernel_mul_mm_id(
+     // number of entries in this tile, always <= NR1
+     const short nr1 = (short) ((tpe_u32[1 + 3*tile + 2] < NR1) ? tpe_u32[1 + 3*tile + 2] : NR1);
+ 
+-    // if this block is of 64x32 shape or smaller
++    // if this block is of 64xNR1 shape or smaller
+     const short nr0 = (args.ne0 - r0 < NR0) ? (args.ne0 - r0) : NR0;
+ 
+     // a thread shouldn't load data outside of the matrix
+@@ -477,39 +499,37 @@ kernel void kernel_mul_mm_id(
+ 
+     const short iy = 8*(tiitg % NL1);
+ 
+-    // skip the upper half of the token tile when the expert did not fill it
+-    constexpr short NR1H = NR1/2;
+-
+-    S0_8x8 ma[4];
+-    S1_8x8 mb[2];
++    S0_8x8 ma[NMA];
++    S1_8x8 mb[NMB];
+ 
+-    simdgroup_float8x8 mc[8];
++    simdgroup_float8x8 mc[NMC];
+ 
+-    const short lr1 = ((short)tiitg/NL1) < nr1 ? ((short)tiitg/NL1) : nr1 - 1; // 0 .. 31
++    const bool load_y = (short)tiitg < NR1*NL1;
+ 
+     short il = il0;
+ 
+-    const int id = ids_i32[idb + lr1];
+-
+-    const short i11 = (id % args.ne20) % args.ne11;
+-    const int   i12 = (id / args.ne20);
+-
+     device const block_q * x = (device const block_q *)(src0 + args.nb01*(r0 + lr0) + offset0) + offset1;
+ 
+-    device const T1 * y = (device const T1 *)(src1
+-        + args.nb13*i13
+-        + args.nb12*i12
+-        + args.nb11*i11
+-        + args.nb10*iy);
+-
+-    const bool has_hi = nr1 > NR1H;
++    device const T1 * y = nullptr;
++    if (load_y) {
++        const short lr1 = ((short)tiitg/NL1) < nr1 ? ((short)tiitg/NL1) : nr1 - 1;
++        const int id = ids_i32[idb + lr1];
++        const short i11 = (id % args.ne20) % args.ne11;
++        const int   i12 = (id / args.ne20);
++
++        y = (device const T1 *)(src1
++            + args.nb13*i13
++            + args.nb12*i12
++            + args.nb11*i11
++            + args.nb10*iy);
++    }
+ 
+-    for (short i = 0; i < 8; i++){
++    for (short i = 0; i < NMC; i++){
+         mc[i] = make_filled_simdgroup_matrix<float, 8>(0.f);
+     }
+ 
+-    // simdgroups 2,3 own rows NR1H..NR1-1
+-    const bool sg_active = has_hi || sgitg < 2;
++    // for NR1 == 32, simdgroups 2,3 own rows 16..31 and skip when nr1 <= 16
++    const bool sg_active = (NR1 == 32) ? (nr1 > 16 || sgitg < 2) : true;
+ 
+     for (int loop_k = 0; loop_k < args.ne00; loop_k += NK) {
+         // load data and store to threadgroup memory
+@@ -521,8 +541,6 @@ kernel void kernel_mul_mm_id(
+                 const short sx = 2*il0 + i/8;
+                 const short sy = (tiitg/NL0)/8;
+ 
+-              //const short lx = i%8;
+-              //const short ly = (tiitg/NL0)%8;
+                 const short lx = (tiitg/NL0)%8;
+                 const short ly = i%8;
+ 
+@@ -540,93 +558,86 @@ kernel void kernel_mul_mm_id(
+                 const short sx = 2*il0 + i/8;
+                 const short sy = (tiitg/NL0)/8;
+ 
+-              //const short lx = i%8;
+-              //const short ly = (tiitg/NL0)%8;
+                 const short lx = (tiitg/NL0)%8;
+                 const short ly = i%8;
+ 
+                 const short ib = 8*sx + sy;
+ 
+-                // NOTE: this is massively slower.. WTF?
+-                //sa[64*ib + 8*ly + lx] = temp_a[i/4][i%4];
+-
+                 *(sa + 64*ib + 8*ly + lx) = temp_a[i/4][i%4];
+             }
+         }
+ 
+-        if (FC_mul_mm_bc_inp) {
+-            for (short i = 0; i < 8; ++i) {
++        if (load_y) {
++            if (FC_mul_mm_bc_inp) {
++                for (short i = 0; i < 8; ++i) {
++                    const short sx = (tiitg%NL1);
++                    const short sy = (tiitg/NL1)/8;
++
++                    const short lx = i;
++                    const short ly = (tiitg/NL1)%8;
++
++                    const short ib = NSY*sx + sy;
++
++                    *(sb + 64*ib + 8*ly + lx) = loop_k + iy + i < args.ne00 ? (S1) *((device T1 *) y + i) : 0;
++                }
++            } else {
+                 const short sx = (tiitg%NL1);
+                 const short sy = (tiitg/NL1)/8;
+ 
+-                const short lx = i;
+                 const short ly = (tiitg/NL1)%8;
+-              //const short lx = (tiitg/NL1)%8;
+-              //const short ly = i;
+ 
+-                const short ib = 4*sx + sy;
++                const short ib = NSY*sx + sy;
+ 
+-                *(sb + 64*ib + 8*ly + lx) = loop_k + iy + i < args.ne00 ? (S1) *((device T1 *) y + i) : 0;
++                *(threadgroup S1_2x4 *)(sb + 64*ib + 8*ly) = (S1_2x4)(*((device T1_2x4 *) y));
+             }
+-        } else {
+-            const short sx = (tiitg%NL1);
+-            const short sy = (tiitg/NL1)/8;
+-
+-          //const short dx = sx;
+-          //const short dy = sy;
+-
+-            const short ly = (tiitg/NL1)%8;
+-
+-            const short ib = 4*sx + sy;
+ 
+-            *(threadgroup S1_2x4 *)(sb + 64*ib + 8*ly) = (S1_2x4)(*((device T1_2x4 *) y));
++            y += NK;
+         }
+ 
+         il = (il + 2 < nl) ? il + 2 : il % 2;
+         x  = (il < 2) ? x + (2 + nl - 1)/nl : x;
+ 
+-        y += NK;
+-
+         threadgroup_barrier(mem_flags::mem_threadgroup);
+ 
+         if (sg_active) {
+             // load matrices from threadgroup memory and conduct outer products
+-            threadgroup const S0 * lsma = (sa + 4*64*(sgitg%2));
+-            threadgroup const S1 * lsmb = (sb + 2*64*(sgitg/2));
++            threadgroup const S0 * lsma = sa + (NR1 == 32 ? 4*64*(sgitg%2) : 2*64*sgitg);
++            threadgroup const S1 * lsmb = sb + (NR1 == 32 ? 2*64*(sgitg/2) : 0);
+ 
+             FOR_UNROLL (short ik = 0; ik < NK/8; ik++) {
+                 simdgroup_barrier(mem_flags::mem_none);
+ 
+-                FOR_UNROLL (short i = 0; i < 4; i++) {
++                FOR_UNROLL (short i = 0; i < NMA; i++) {
+                     simdgroup_load(ma[i], lsma + 64*i, 8, 0, false);
+                 }
+ 
+                 simdgroup_barrier(mem_flags::mem_none);
+ 
+-                FOR_UNROLL (short i = 0; i < 2; i++) {
++                FOR_UNROLL (short i = 0; i < NMB; i++) {
+                     simdgroup_load(mb[i], lsmb + 64*i, 8, 0, false);
+                 }
+ 
+                 simdgroup_barrier(mem_flags::mem_none);
+ 
+-                FOR_UNROLL (short i = 0; i < 8; i++){
+-                    simdgroup_multiply_accumulate(mc[i], mb[i/4], ma[i%4], mc[i]);
++                FOR_UNROLL (short i = 0; i < NMC; i++){
++                    simdgroup_multiply_accumulate(mc[i], mb[i/NMA], ma[i%NMA], mc[i]);
+                 }
+ 
+                 lsma += 8*64;
+-                lsmb += 4*64;
++                lsmb += NSY*64;
+             }
+         }
+     }
+ 
+-    // block is smaller than 64x32, we should avoid writing data outside of the matrix
++    // block is smaller than 64xNR1, we should avoid writing data outside of the matrix
+     threadgroup_barrier(mem_flags::mem_threadgroup);
+ 
+     if (sg_active) {
+-        threadgroup float * temp_str = ((threadgroup float *) shmem) + 32*(sgitg&1) + (16*(sgitg >> 1))*NR0;
++        threadgroup float * temp_str = ((threadgroup float *) shmem) +
++            (NR1 == 32 ? 32*(sgitg&1) + (16*(sgitg >> 1))*NR0 : 16*sgitg);
+ 
+-        for (short i = 0; i < 8; i++) {
+-            simdgroup_store(mc[i], temp_str + 8*(i%4) + 8*NR0*(i/4), NR0, 0, false);
++        for (short i = 0; i < NMC; i++) {
++            simdgroup_store(mc[i], temp_str + 8*(i%NMA) + 8*NR0*(i/NMA), NR0, 0, false);
+         }
+     }
+ 
+@@ -656,6 +667,30 @@ kernel void kernel_mul_mm_id(
+     }
+ }
+ 
++template<typename S0, typename S1, typename block_q, short nl, void (*dequantize_func)(device const block_q *, short, thread typename value_type_4x4<S0>::type &), typename T0, typename T1>
++kernel void kernel_mul_mm_id(
++        constant ggml_metal_kargs_mul_mm_id & args,
++        device const char * src0,
++        device const char * src1,
++        device const char * htpe,
++        device const char * hids,
++        device       char * dst,
++        threadgroup  char * shmem [[threadgroup(0)]],
++        uint3  tgpig[[threadgroup_position_in_grid]],
++        ushort tiitg[[thread_index_in_threadgroup]],
++        ushort tiisg[[thread_index_in_simdgroup]],
++        ushort sgitg[[simdgroup_index_in_threadgroup]]) {
++#define FWD_TMPL S0, S1, block_q, nl, dequantize_func, T0, T1
++#define FWD_ARGS args, src0, src1, htpe, hids, dst, shmem, tgpig, tiitg, tiisg, sgitg
++    switch (FC_mul_mm_id_nr1) {
++        case  8: kernel_mul_mm_id_impl<FWD_TMPL,  8>(FWD_ARGS); break;
++        case 16: kernel_mul_mm_id_impl<FWD_TMPL, 16>(FWD_ARGS); break;
++        default: kernel_mul_mm_id_impl<FWD_TMPL, 32>(FWD_ARGS); break;
++    }
++#undef FWD_TMPL
++#undef FWD_ARGS
++}
++
+ // matrix-matrix multiplication
+ //
+ 
+diff --git a/ggml/src/ggml-metal/kernels/mul_mm_tensor.metal b/ggml/src/ggml-metal/kernels/mul_mm_tensor.metal
+index 2ccce5f41..010420044 100644
+--- a/ggml/src/ggml-metal/kernels/mul_mm_tensor.metal
++++ b/ggml/src/ggml-metal/kernels/mul_mm_tensor.metal
+@@ -10,6 +10,7 @@ constant short   FC_mul_mm_ne13         [[function_constant(FC_MUL_MM + 3)]];
+ constant short   FC_mul_mm_r2           [[function_constant(FC_MUL_MM + 4)]];
+ constant short   FC_mul_mm_r3           [[function_constant(FC_MUL_MM + 5)]];
+ constant int32_t FC_mul_mm_id_map0_ne02 [[function_constant(FC_MUL_MM + 7)]];
++constant int32_t FC_mul_mm_id_nr1       [[function_constant(FC_MUL_MM + 8)]];
+ 
+ // each block_q contains 16*nl weights
+ template<
+@@ -152,19 +153,19 @@ kernel void kernel_mul_mm_tensor(
+     cT.store(tD);
+ }
+ 
+-template<typename S0, typename S1, typename block_q, short nl, void (*dequantize_func)(device const block_q *, short, thread typename value_type_4x4<S0>::type &), typename T0, typename T1>
+-kernel void kernel_mul_mm_id_tensor(
++template<typename S0, typename S1, typename block_q, short nl, void (*dequantize_func)(device const block_q *, short, thread typename value_type_4x4<S0>::type &), typename T0, typename T1, int NR1>
++static inline void kernel_mul_mm_id_tensor_impl(
+         constant ggml_metal_kargs_mul_mm_id & args,
+         device const char * src0,
+         device const char * src1,
+         device const char * htpe,
+         device const char * hids,
+         device       char * dst,
+-        threadgroup  char * shmem [[threadgroup(0)]],
+-        uint3  tgpig[[threadgroup_position_in_grid]],
+-        ushort tiitg[[thread_index_in_threadgroup]],
+-        ushort tiisg[[thread_index_in_simdgroup]],
+-        ushort sgitg[[simdgroup_index_in_threadgroup]]) {
++        threadgroup  char * shmem,
++        uint3  tgpig,
++        ushort tiitg,
++        ushort tiisg,
++        ushort sgitg) {
+     using S0_4x4 = typename value_type_4x4<S0>::type;
+     using S0_8x8 = typename value_type_8x8<S0>::type;
+     using S1_2x4 = typename value_type_2x4<S1>::type;
+@@ -173,7 +174,6 @@ kernel void kernel_mul_mm_id_tensor(
+     using T1_2x4 = typename value_type_2x4<T1>::type;
+ 
+     constexpr int NR0 = 64;
+-    constexpr int NR1 = 32;
+ 
+     constexpr int NK  = 32;
+     constexpr int NL0 = NK/16;
+@@ -202,7 +202,7 @@ kernel void kernel_mul_mm_id_tensor(
+     // number of entries in this tile, always <= NR1
+     const short nr1 = (short) ((tpe_u32[1 + 3*tile + 2] < NR1) ? tpe_u32[1 + 3*tile + 2] : NR1);
+ 
+-    // if this block is of 64x32 shape or smaller
++    // if this block is of 64xNR1 shape or smaller
+     const short nr0 = (args.ne0 - r0 < NR0) ? (args.ne0 - r0) : NR0;
+ 
+     // a thread shouldn't load data outside of the matrix
+@@ -217,38 +217,40 @@ kernel void kernel_mul_mm_id_tensor(
+ 
+     const short iy = 8*(tiitg % NL1);
+ 
+-    // skip the upper half of the token tile when the expert did not fill it
+-    constexpr short NR1H = NR1/2;
++    // NR1 == 32 splits into two 16-row halves; NR1 == 8 or 16 uses one tile of size NR1
++    constexpr short NR1_TILE = (NR1 == 32) ? 16 : NR1;
+ 
+     auto tA  = tensor<threadgroup S0, dextents<int32_t, 2>, tensor_inline>(sa, dextents<int32_t, 2>(NK, NR0));
+ 
+     // sb is [NR1][NK] row-major
+-    auto tB0 = tensor<threadgroup S1, dextents<int32_t, 2>, tensor_inline>(sb,             dextents<int32_t, 2>(NK, NR1H));
+-    auto tB1 = tensor<threadgroup S1, dextents<int32_t, 2>, tensor_inline>(sb + NR1H*NK,   dextents<int32_t, 2>(NK, NR1H));
++    auto tB0 = tensor<threadgroup S1, dextents<int32_t, 2>, tensor_inline>(sb,               dextents<int32_t, 2>(NK, NR1_TILE));
++    auto tB1 = tensor<threadgroup S1, dextents<int32_t, 2>, tensor_inline>(sb + NR1_TILE*NK, dextents<int32_t, 2>(NK, NR1_TILE));
+ 
+     mpp::tensor_ops::matmul2d<
+-        mpp::tensor_ops::matmul2d_descriptor(NR1H, NR0, NK, false, true, false, mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate),
++        mpp::tensor_ops::matmul2d_descriptor(NR1_TILE, NR0, NK, false, true, false, mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate),
+         execution_simdgroups<4>> mm;
+ 
+-
+-    const short lr1 = ((short)tiitg/NL1) < nr1 ? ((short)tiitg/NL1) : nr1 - 1; // 0 .. 31
++    const bool load_y = (short)tiitg < NR1*NL1;
+ 
+     short il = il0;
+ 
+-    const int id = ids_i32[idb + lr1];
+-
+-    const short i11 = (id % args.ne20) % args.ne11;
+-    const int   i12 = (id / args.ne20);
+-
+     device const block_q * x = (device const block_q *)(src0 + args.nb01*(r0 + lr0) + offset0) + offset1;
+ 
+-    device const T1 * y = (device const T1 *)(src1
+-        + args.nb13*i13
+-        + args.nb12*i12
+-        + args.nb11*i11
+-        + args.nb10*iy);
++    device const T1 * y = nullptr;
++    if (load_y) {
++        const short lr1 = ((short)tiitg/NL1) < nr1 ? ((short)tiitg/NL1) : nr1 - 1;
++        const int id = ids_i32[idb + lr1];
++        const short i11 = (id % args.ne20) % args.ne11;
++        const int   i12 = (id / args.ne20);
++
++        y = (device const T1 *)(src1
++            + args.nb13*i13
++            + args.nb12*i12
++            + args.nb11*i11
++            + args.nb10*iy);
++    }
+ 
+-    const bool has_hi = nr1 > NR1H;
++    const bool has_hi = (NR1 == 32) && (nr1 > NR1_TILE);
+ 
+     auto cT0 = mm.get_destination_cooperative_tensor<decltype(tB0), decltype(tA), float>();
+     auto cT1 = mm.get_destination_cooperative_tensor<decltype(tB1), decltype(tA), float>();
+@@ -265,8 +267,6 @@ kernel void kernel_mul_mm_id_tensor(
+ 
+                 const short lx = i%8;
+                 const short ly = (tiitg/NL0)%8;
+-                //const short lx = (tiitg/NL0)%8;
+-                //const short ly = i%8;
+ 
+                 *(sa + NK*(8*sy + ly) + 8*sx + lx) = loop_k + 16*il + i < args.ne00 ? (S0) *((device T0 *) x + i) : 0;
+             }
+@@ -282,42 +282,37 @@ kernel void kernel_mul_mm_id_tensor(
+ 
+                 const short lx = i%8;
+                 const short ly = (tiitg/NL0)%8;
+-                //const short lx = (tiitg/NL0)%8;
+-                //const short ly = i%8;
+ 
+                 *(sa + NK*(8*sy + ly) + 8*sx + lx) = temp_a[i/4][i%4];
+             }
+         }
+ 
+-        if (FC_mul_mm_bc_inp) {
+-            for (short i = 0; i < 8; ++i) {
++        if (load_y) {
++            if (FC_mul_mm_bc_inp) {
++                for (short i = 0; i < 8; ++i) {
++                    const short sx = (tiitg%NL1);
++                    const short sy = (tiitg/NL1)/8;
++
++                    const short lx = i;
++                    const short ly = (tiitg/NL1)%8;
++
++                    *(sb + NK*(8*sy + ly) + 8*sx + lx) = loop_k + iy + i < args.ne00 ? (S1) *((device T1 *) y + i) : 0;
++                }
++            } else {
+                 const short sx = (tiitg%NL1);
+                 const short sy = (tiitg/NL1)/8;
+ 
+-                const short lx = i;
+                 const short ly = (tiitg/NL1)%8;
+-                //const short lx = (tiitg/NL1)%8;
+-                //const short ly = i;
+ 
+-                *(sb + NK*(8*sy + ly) + 8*sx + lx) = loop_k + iy + i < args.ne00 ? (S1) *((device T1 *) y + i) : 0;
++                *(threadgroup S1_2x4 *)(sb + NK*(8*sy + ly) + 8*sx) = (S1_2x4)(*((device T1_2x4 *) y));
+             }
+-        } else {
+-            const short sx = (tiitg%NL1);
+-            const short sy = (tiitg/NL1)/8;
+-
+-            //const short lx = i;
+-            const short ly = (tiitg/NL1)%8;
+-            //const short lx = (tiitg/NL1)%8;
+-            //const short ly = i;
+ 
+-            *(threadgroup S1_2x4 *)(sb + NK*(8*sy + ly) + 8*sx) = (S1_2x4)(*((device T1_2x4 *) y));
++            y += NK;
+         }
+ 
+         il = (il + 2 < nl) ? il + 2 : il % 2;
+         x  = (il < 2) ? x + (2 + nl - 1)/nl : x;
+ 
+-        y += NK;
+-
+         threadgroup_barrier(mem_flags::mem_threadgroup);
+ 
+         auto sA  = tA.slice(0, 0);
+@@ -332,14 +327,14 @@ kernel void kernel_mul_mm_id_tensor(
+         }
+     }
+ 
+-    // block is smaller than 64x32, we should avoid writing data outside of the matrix
++    // block is smaller than 64xNR1, we should avoid writing data outside of the matrix
+     threadgroup_barrier(mem_flags::mem_threadgroup);
+ 
+-    auto tC0 = tensor<threadgroup float, dextents<int32_t, 2>, tensor_inline>(sc,             dextents<int32_t, 2>(NR0, NR1H));
++    auto tC0 = tensor<threadgroup float, dextents<int32_t, 2>, tensor_inline>(sc, dextents<int32_t, 2>(NR0, NR1_TILE));
+     cT0.store(tC0);
+ 
+     if (has_hi) {
+-        auto tC1 = tensor<threadgroup float, dextents<int32_t, 2>, tensor_inline>(sc + NR1H*NR0, dextents<int32_t, 2>(NR0, NR1H));
++        auto tC1 = tensor<threadgroup float, dextents<int32_t, 2>, tensor_inline>(sc + NR1_TILE*NR0, dextents<int32_t, 2>(NR0, NR1_TILE));
+         cT1.store(tC1);
+     }
+ 
+@@ -369,6 +364,30 @@ kernel void kernel_mul_mm_id_tensor(
+     }
+ }
+ 
++template<typename S0, typename S1, typename block_q, short nl, void (*dequantize_func)(device const block_q *, short, thread typename value_type_4x4<S0>::type &), typename T0, typename T1>
++kernel void kernel_mul_mm_id_tensor(
++        constant ggml_metal_kargs_mul_mm_id & args,
++        device const char * src0,
++        device const char * src1,
++        device const char * htpe,
++        device const char * hids,
++        device       char * dst,
++        threadgroup  char * shmem [[threadgroup(0)]],
++        uint3  tgpig[[threadgroup_position_in_grid]],
++        ushort tiitg[[thread_index_in_threadgroup]],
++        ushort tiisg[[thread_index_in_simdgroup]],
++        ushort sgitg[[simdgroup_index_in_threadgroup]]) {
++#define FWD_TMPL S0, S1, block_q, nl, dequantize_func, T0, T1
++#define FWD_ARGS args, src0, src1, htpe, hids, dst, shmem, tgpig, tiitg, tiisg, sgitg
++    switch (FC_mul_mm_id_nr1) {
++        case  8: kernel_mul_mm_id_tensor_impl<FWD_TMPL,  8>(FWD_ARGS); break;
++        case 16: kernel_mul_mm_id_tensor_impl<FWD_TMPL, 16>(FWD_ARGS); break;
++        default: kernel_mul_mm_id_tensor_impl<FWD_TMPL, 32>(FWD_ARGS); break;
++    }
++#undef FWD_TMPL
++#undef FWD_ARGS
++}
++
+ // matrix-matrix multiplication
+ //
+ 
+diff --git a/tests/test-backend-ops.cpp b/tests/test-backend-ops.cpp
+index 64b928310..dfe2097fb 100644
+--- a/tests/test-backend-ops.cpp
++++ b/tests/test-backend-ops.cpp
+@@ -1347,6 +1347,7 @@ struct test_case {
+     }
+ 
+     virtual bool run_whole_graph() { return false; }
++    virtual int repeat_dispatches() { return 0; }
+     // the output must be the same in each run on the same backend
+     virtual bool deterministic(ggml_backend_t backend) {
+         GGML_UNUSED(backend);
+@@ -1634,6 +1635,35 @@ struct test_case {
+                                                                run_whole_graph() ? fused_nodes_to_verify.data() : nullptr,
+                                                                fused_nodes_to_verify.size());
+ 
++        if (const int n_repeats = repeat_dispatches(); n_repeats > 0 && ud.ok && cmp_ok) {
++            std::vector<float> ref_out = tensor_to_float(out);
++            for (int i = 0; i < n_repeats && ud.ok; i++) {
++                ggml_backend_tensor_memset(out, 0xff, 0, ggml_nbytes(out));
++                if (ggml_backend_graph_compute(backend1, gf) != GGML_STATUS_SUCCESS) {
++                    printf("[%s] repeat dispatch %d failed ", ggml_op_desc(out), i);
++                    ud.ok = false;
++                    break;
++                }
++                std::vector<float> cur_out = tensor_to_float(out);
++                for (size_t j = 0; j < cur_out.size(); j++) {
++                    if (std::isnan(cur_out[j]) || isinf_or_max(cur_out[j])) {
++                        printf("[%s] non-finite output on repeat %d at index %zu (%f) ",
++                               ggml_op_desc(out), i, j, cur_out[j]);
++                        ud.ok = false;
++                        break;
++                    }
++                }
++                if (ud.ok) {
++                    const double repeat_err = err(cur_out.data(), ref_out.data(), cur_out.size());
++                    if (repeat_err > max_err(backend1)) {
++                        printf("[%s] repeat %d ERR = %.9f > %.9f ",
++                               ggml_op_desc(out), i, repeat_err, max_err(backend1));
++                        ud.ok = false;
++                    }
++                }
++            }
++        }
++
+         // compare backend1 with itself: a second copy of the graph must give the same bytes
+         if (deterministic(backend1)) {
+             auto callback_same = [](int index, ggml_tensor * t1, ggml_tensor * t2, void * user_data) -> bool {
+@@ -7099,6 +7129,34 @@ struct test_mul_mat_id_dup : public test_mul_mat_id {
+     }
+ };
+ 
++// Multi-simdgroup MUL_MAT_ID with experts 0..31 inactive while higher simdgroups run
++struct test_mul_mat_id_skew : public test_mul_mat_id {
++    using test_mul_mat_id::test_mul_mat_id;
++    std::string vars() override { return test_mul_mat_id::vars() + ",skew=1"; }
++    int repeat_dispatches() override { return 100; }
++    void initialize_tensors(ggml_context * ctx) override {
++        GGML_ASSERT(n_mats > 32 && n_used <= n_mats - 32);
++        std::default_random_engine rng(1234);
++        std::vector<int32_t> pool(n_mats - 32);
++        std::iota(pool.begin(), pool.end(), 32);
++        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
++            if (t->type == GGML_TYPE_I32) {
++                if (ggml_is_view_op(t->op)) { continue; }
++                for (int64_t r = 0; r < ggml_nrows(t); r++) {
++                    std::shuffle(pool.begin(), pool.end(), rng);
++                    std::vector<int32_t> data(t->ne[0]);
++                    for (int i = 0; i < t->ne[0]; i++) {
++                        data[i] = pool[i % pool.size()];
++                    }
++                    ggml_backend_tensor_set(t, data.data(), r * t->nb[1], t->ne[0] * sizeof(int32_t));
++                }
++            } else {
++                init_tensor_uniform(t);
++            }
++        }
++    }
++};
++
+ // FP4 W4A8 path on the MoE path (GGML_PREC_Q8 on src1 disallows 4-bit activations)
+ struct test_mul_mat_id_w4a8 : public test_mul_mat_id {
+     test_mul_mat_id_w4a8(ggml_type type_a = GGML_TYPE_NVFP4, ggml_type type_b = GGML_TYPE_F32,
+@@ -14140,6 +14198,12 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+         test_cases.emplace_back(new test_mul_mat_id(type_a, GGML_TYPE_F32, 8, 1, false, 512, 1, 256));
+     }
+ 
++    // Multi-simdgroup MoE regression: sgitg == 0 (experts 0..31) has n_all == 0 while higher simdgroups run.
++    for (ggml_type type_a : {GGML_TYPE_F16, GGML_TYPE_Q4_K}) {
++        test_cases.emplace_back(new test_mul_mat_id_skew(type_a, GGML_TYPE_F32, 128,  8, false, 64, 16, 256));
++        test_cases.emplace_back(new test_mul_mat_id_skew(type_a, GGML_TYPE_F32, 512, 10, false, 64, 16, 256));
++    }
++
+     for (ggml_type type_a : other_types) {
+         for (ggml_type type_b : {GGML_TYPE_F32}) {
+             if (ggml_blck_size(type_a) != 256) {
+-- 
+2.54.0 (Apple Git-157)
+

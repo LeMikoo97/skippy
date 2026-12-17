@@ -39,6 +39,13 @@ pub fn scan_installed_artifacts_in(cache_root: &Path) -> Vec<InstalledModelArtif
         let (format, model_ref, size_bytes) = if is_primary_gguf(&path) {
             let size = std::fs::metadata(&path).map_or(0, |metadata| metadata.len());
             (ModelFormat::Gguf, local::model_ref_for_path(&path), size)
+        } else if is_primary_speech_ggml(&path) {
+            let size = std::fs::metadata(&path).map_or(0, |metadata| metadata.len());
+            (
+                ModelFormat::SpeechGgml,
+                local::model_ref_for_path(&path),
+                size,
+            )
         } else if let Some((directory, bundle)) = OnnxBundle::from_local(&path)
             && let Some(identity) = crate::huggingface_identity_for_path_in_cache(&path, cache_root)
         {
@@ -99,6 +106,15 @@ fn is_primary_gguf(path: &Path) -> bool {
         && skippy_model_ref::split_gguf_shard_info(&name).is_none_or(|shard| shard.part == "00001")
 }
 
+fn is_primary_speech_ggml(path: &Path) -> bool {
+    let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+        return false;
+    };
+    let name = name.to_ascii_lowercase();
+    skippy_model_ref::is_speech_ggml_reference(&name)
+        && skippy_model_ref::normalize_speech_distribution_id(&name).is_some()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -113,12 +129,20 @@ mod tests {
             "model-00002-of-00002.safetensors",
             "model-Q4_K_M.gguf",
             "mmproj.gguf",
+            "ggml-base.en.bin",
         ] {
             std::fs::write(snapshot.join(file), b"weight").unwrap();
         }
         let found = scan_installed_artifacts_in(temp.path());
-        assert_eq!(found.len(), 1);
+        assert_eq!(found.len(), 2);
         assert!(found.iter().any(|entry| entry.format == ModelFormat::Gguf));
+        assert!(found.iter().any(|entry| {
+            entry.format == ModelFormat::SpeechGgml
+                && entry
+                    .load_path
+                    .file_name()
+                    .is_some_and(|name| name == "ggml-base.en.bin")
+        }));
     }
 
     #[test]

@@ -427,6 +427,8 @@ fn normalize_function(value: &mut Value, param: &'static str) -> Result<bool, In
             function.remove(field);
         }
     }
+    // `defer_loading` stays with the function's fields, where chat templates that read the
+    // field look first, so the flat shape places a deferred tool as the chat shape does.
     object.insert("type".into(), Value::String("function".into()));
     object.insert("function".into(), Value::Object(function));
     let _ = param;
@@ -445,6 +447,25 @@ fn missing_function_name(param: &str) -> &'static str {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn defer_loading_nests_with_the_flat_function_fields() {
+        let mut request = json!({"tools": [{
+            "type": "function", "name": "weather", "parameters": {"type": "object"},
+            "defer_loading": true, "deferred_tool_call_id": "call_1"
+        }]});
+        normalize(request.as_object_mut().unwrap(), None).unwrap();
+        assert_eq!(
+            request["tools"][0],
+            json!({
+                "type": "function",
+                "function": {
+                    "name": "weather", "parameters": {"type": "object"},
+                    "defer_loading": true, "deferred_tool_call_id": "call_1"
+                }
+            })
+        );
+    }
 
     #[test]
     fn nullable_resource_fields_can_be_reused_as_request_tools() {

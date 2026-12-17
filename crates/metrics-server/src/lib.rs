@@ -304,7 +304,7 @@ mod tests {
 
     /// A drive-by web page can only send CORS-safelisted content types without
     /// a preflight. Sending `text/plain` protobuf bytes must be rejected and
-    /// must not create a run, closing the cross-origin injection path (#886).
+    /// must not create a run, closing the cross-origin injection path.
     #[tokio::test]
     async fn otlp_http_trace_ingest_rejects_cors_safelisted_content_type() {
         let store = in_memory_store(false);

@@ -7,7 +7,7 @@ use crate::frontend::generation::{
     GenerationCacheStats, LocalGeneration, PhaseTimer, StageOpenAiBackend, TokenControl,
     decode_token_phase,
 };
-use crate::frontend::iteration_scheduler::iteration_work::IterationWork;
+use crate::frontend::iteration_scheduler::iteration_work::{IterationWork, StepRequestMeta};
 use crate::frontend::{NativeMtpDraft, NativeMtpDraftOrigin};
 
 use super::token_generation::{DecodeState, decode_native_mtp};
@@ -84,9 +84,18 @@ impl StageOpenAiBackend {
             let channel = state
                 .direct_iteration_channel
                 .get_or_insert_with(|| self.iteration_scheduler.direct_iteration_channel());
+            let step_meta = StepRequestMeta {
+                produced_tokens: u32::try_from(state.decoded_tokens).unwrap_or(u32::MAX),
+                context_tokens: request
+                    .prompt_token_ids
+                    .len()
+                    .saturating_add(state.decoded_tokens),
+                output_bound: std::num::NonZeroU32::new(request.max_tokens),
+                ..StepRequestMeta::default()
+            };
             let outcome = self
                 .iteration_scheduler
-                .execute_iteration_on_with_before_execute(
+                .execute_iteration_with_meta_and_before_execute(
                     channel,
                     session_id,
                     &[state.current],
@@ -94,6 +103,7 @@ impl StageOpenAiBackend {
                     request.sampling.enabled.then_some(request.sampling),
                     true,
                     IterationWork::Generation,
+                    step_meta,
                     None,
                     request.cancellation,
                     before_decode,

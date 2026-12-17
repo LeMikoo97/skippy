@@ -404,6 +404,19 @@ pub type SkippyDecodeStepSampledMtpFn = unsafe extern "C" fn(
     out_error: *mut *mut Error,
 ) -> Status;
 
+pub type SkippySessionExportResidentFullStateFn = unsafe extern "C" fn(
+    session: *mut Session,
+    cache_seq_id: i32,
+    token_ids: *const i32,
+    token_count: usize,
+    layer_start: i32,
+    layer_end: i32,
+    output: *mut c_void,
+    output_capacity: usize,
+    out_bytes: *mut usize,
+    out_error: *mut *mut Error,
+) -> Status;
+
 /// Untyped native pointers borrowed across the ABI boundary.
 /// Sentinel for `RuntimeConfig` tri-state fields: keep the native derived default.
 pub const TRISTATE_AUTO: i32 = bindings::skippy::SKIPPY_TRISTATE_AUTO;

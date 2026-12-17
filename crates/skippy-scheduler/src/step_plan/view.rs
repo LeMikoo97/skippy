@@ -2,7 +2,7 @@
 //! waiting to prefill, and what one step may hold. Built once per step on
 //! the scheduler's own thread; the policy reads it and keeps nothing.
 
-use std::num::{NonZeroU32, NonZeroUsize};
+use std::num::{NonZeroU32, NonZeroU64, NonZeroUsize};
 use std::time::Duration;
 
 /// The most tokens one step carries, prompt and generated together.
@@ -199,6 +199,14 @@ impl WaitingPrompt {
     }
 }
 
+/// Whether generating rows and prompt chunks may share a step.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum StepMixing {
+    #[default]
+    Mixed,
+    Separate,
+}
+
 /// What one step may hold.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct StepLimits {
@@ -209,6 +217,33 @@ pub struct StepLimits {
     pub min_chunk: MinChunk,
     /// Tokens of cache the pool can still take, when it is bounded.
     pub pool_room_tokens: Option<usize>,
+    /// The most prompt chunks one step takes, when bounded.
+    pub max_prompts: Option<NonZeroUsize>,
+}
+
+/// How urgent a prefix-cache capture is relative to prompt and decode work.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum CacheCaptureUrgency {
+    Background,
+    TurnEnd,
+    Shutdown,
+}
+
+/// Whether a cache capture checkpoints the full state or a delta from a parent.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CacheCaptureKind {
+    Full,
+    Delta { parent_tokens: NonZeroUsize },
+}
+
+/// A pending prefix-cache capture offered to the step planner.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CacheCaptureOffer {
+    pub order: u64,
+    pub bytes: NonZeroU64,
+    pub tokens: NonZeroUsize,
+    pub urgency: CacheCaptureUrgency,
+    pub kind: CacheCaptureKind,
 }
 
 /// Everything a policy may know at a step.
@@ -216,16 +251,22 @@ pub struct StepLimits {
 pub struct StepView<'a> {
     generating: &'a [GeneratingRequest],
     waiting: &'a [WaitingPrompt],
+    captures: &'a [CacheCaptureOffer],
     limits: StepLimits,
     engine: EngineFacts,
+    mixing: StepMixing,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ViewError {
-    /// Nothing is generating and no prompt has a chunk offered.
+    /// Nothing is generating, no prompt has a chunk offered, and no cache capture is offered.
     NoWork,
     /// Two waiting prompts share an order.
     OrderTwice,
+    /// Two cache capture offers share an order.
+    CaptureOrderTwice,
+    /// A delta cache capture has parent_tokens >= tokens.
+    InvalidCaptureDelta,
     /// An offer reaches past what is left of its prompt.
     OfferPastPrompt,
 }
@@ -236,7 +277,19 @@ impl<'a> StepView<'a> {
         waiting: &'a [WaitingPrompt],
         limits: StepLimits,
     ) -> Result<Self, ViewError> {
-        if generating.is_empty() && waiting.iter().all(|prompt| prompt.offer.is_none()) {
+        Self::new_with_captures(generating, waiting, &[], limits)
+    }
+
+    pub fn new_with_captures(
+        generating: &'a [GeneratingRequest],
+        waiting: &'a [WaitingPrompt],
+        captures: &'a [CacheCaptureOffer],
+        limits: StepLimits,
+    ) -> Result<Self, ViewError> {
+        if generating.is_empty()
+            && waiting.iter().all(|prompt| prompt.offer.is_none())
+            && captures.is_empty()
+        {
             return Err(ViewError::NoWork);
         }
         if waiting.iter().any(|prompt| {
@@ -251,11 +304,26 @@ impl<'a> StepView<'a> {
         if orders.windows(2).any(|pair| pair[0] == pair[1]) {
             return Err(ViewError::OrderTwice);
         }
+        let mut capture_orders: Vec<u64> = captures.iter().map(|capture| capture.order).collect();
+        capture_orders.sort_unstable();
+        if capture_orders.windows(2).any(|pair| pair[0] == pair[1]) {
+            return Err(ViewError::CaptureOrderTwice);
+        }
+        if captures.iter().any(|capture| {
+            matches!(
+                capture.kind,
+                CacheCaptureKind::Delta { parent_tokens } if parent_tokens >= capture.tokens
+            )
+        }) {
+            return Err(ViewError::InvalidCaptureDelta);
+        }
         Ok(Self {
             generating,
             waiting,
+            captures,
             limits,
             engine: EngineFacts::default(),
+            mixing: StepMixing::Mixed,
         })
     }
 
@@ -267,12 +335,24 @@ impl<'a> StepView<'a> {
         self.engine
     }
 
+    pub fn with_mixing(self, mixing: StepMixing) -> Self {
+        Self { mixing, ..self }
+    }
+
+    pub fn mixing(&self) -> StepMixing {
+        self.mixing
+    }
+
     pub fn generating(&self) -> &'a [GeneratingRequest] {
         self.generating
     }
 
     pub fn waiting(&self) -> &'a [WaitingPrompt] {
         self.waiting
+    }
+
+    pub fn captures(&self) -> &'a [CacheCaptureOffer] {
+        self.captures
     }
 
     pub fn limits(&self) -> StepLimits {

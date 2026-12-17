@@ -7,6 +7,11 @@
 /// wraps `llama_model*` and decodes on a `llama_context*`; a staged model
 /// wraps `skippy_model*` and runs workloads on a `skippy_session*`. They share
 /// no ownership rules, so keeping them apart keeps both honest.
+///
+/// Ownership: `StagedModel` owns its `skippy_model` and `StagedSession` its
+/// `skippy_session`, each through a `unique_ptr` whose deleter releases the
+/// handle through the ABI and frees any error the ABI reports. A session borrows
+/// its model, so it is released first.
 
 #include "stage_load.h"
 
@@ -22,6 +27,7 @@ using StageSpec = StageLoadConfig::Spec;
 #include <optional>
 #include <span>
 #include <string>
+#include <type_traits>
 #include <vector>
 
 namespace skippy::llama {
@@ -36,12 +42,24 @@ struct StagedFailure {
 
 class StagedSession;
 
+/// Releases a staged model through the ABI. A failed release has no caller
+/// left to report to; the error the ABI returns is freed either way.
+struct StagedModelDeleter {
+    // NOLINTNEXTLINE(skippy-no-raw-pointer): the unique_ptr's own cell hands its deleter the pointer it owns (TYPE-RULES.md §4)
+    void operator()(skippy_model* model) const noexcept;
+};
+
+/// Releases a staged session through the ABI, as `StagedModelDeleter` does.
+struct StagedSessionDeleter {
+    // NOLINTNEXTLINE(skippy-no-raw-pointer): the unique_ptr's own cell hands its deleter the pointer it owns (TYPE-RULES.md §4)
+    void operator()(skippy_session* session) const noexcept;
+};
+
 /// Owns one stage of a model.
 class StagedModel {
 public:
     StagedModel() = default;
-    ~StagedModel();
-    StagedModel(StagedModel&& other) noexcept;
+    StagedModel(StagedModel&&) noexcept = default;
     StagedModel& operator=(StagedModel&&) = delete;
     StagedModel(const StagedModel&) = delete;
     StagedModel& operator=(const StagedModel&) = delete;
@@ -53,21 +71,26 @@ public:
     [[nodiscard]] std::expected<StagedSession, StagedFailure> create_session() const;
 
     [[nodiscard]] LayerRange layers() const noexcept { return layers_; }
-    [[nodiscard]] skippy_model* native() const noexcept { return model_; }
+    [[nodiscard]] skippy_model* native() const noexcept { return model_.get(); }
 
 private:
-    StagedModel(skippy_model* model, LayerRange layers) noexcept : model_(model), layers_(layers) {}
+    StagedModel(std::unique_ptr<skippy_model, StagedModelDeleter> model, LayerRange layers) noexcept
+        : model_(std::move(model)), layers_(layers) {}
 
-    skippy_model* model_ = nullptr;
+    std::unique_ptr<skippy_model, StagedModelDeleter> model_;
     LayerRange layers_{};
 };
+
+// Pins (TYPE-RULES.md §3.4): an owner moves without throwing and releases
+// without failing.
+static_assert(std::is_nothrow_move_constructible_v<StagedModel>);
+static_assert(std::is_nothrow_destructible_v<StagedModel>);
 
 /// Owns one session on a stage.
 class StagedSession {
 public:
     StagedSession() = default;
-    ~StagedSession();
-    StagedSession(StagedSession&& other) noexcept;
+    StagedSession(StagedSession&&) noexcept = default;
     StagedSession& operator=(StagedSession&&) = delete;
     StagedSession(const StagedSession&) = delete;
     StagedSession& operator=(const StagedSession&) = delete;
@@ -76,14 +99,18 @@ public:
     [[nodiscard]] std::expected<std::uint32_t, StagedFailure>
     embed(std::span<const llama_token> tokens, std::span<float> output);
 
-    [[nodiscard]] skippy_session* native() const noexcept { return session_; }
+    [[nodiscard]] skippy_session* native() const noexcept { return session_.get(); }
 
 private:
     friend class StagedModel;
-    explicit StagedSession(skippy_session* session) noexcept : session_(session) {}
+    explicit StagedSession(std::unique_ptr<skippy_session, StagedSessionDeleter> session) noexcept
+        : session_(std::move(session)) {}
 
-    skippy_session* session_ = nullptr;
+    std::unique_ptr<skippy_session, StagedSessionDeleter> session_;
 };
+
+static_assert(std::is_nothrow_move_constructible_v<StagedSession>);
+static_assert(std::is_nothrow_destructible_v<StagedSession>);
 
 /// Converts a planned loader config into an owning spec.
 [[nodiscard]] StageSpec own(const StageLoadConfig& config);

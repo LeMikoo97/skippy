@@ -14,6 +14,7 @@ from .inference_checks import ENDPOINT, memory_figures, offload
 from .inference_peer import PeerControl, port_available
 from .performance_arms import may_reject, split_server_args
 from .performance_load import request_rate, run_point
+from .process_memory import MemoryMonitor
 
 
 def split_role():
@@ -124,18 +125,22 @@ def measure_split(built, help_text, model, inputs, key, index, server, shape, ou
                         memory = memory_figures(log, prefixes)
                         for point in segment:
                             warmup = point.get("warmup_requests", shape["warmup_requests"])
-                            metrics, rejected = run_point(
-                                ENDPOINT, point, coordinate, inputs["tokenizer_path"], warmup,
-                                work / "aiperf" / name / point["id"],
-                                may_reject=may_reject(built, server, point), server_log=log,
-                                rate=request_rate(point, backend), context=context)
+                            with MemoryMonitor(getattr(process, "pid", None)) as monitor:
+                                metrics, rejected = run_point(
+                                    ENDPOINT, point, coordinate, inputs["tokenizer_path"], warmup,
+                                    work / "aiperf" / name / point["id"],
+                                    may_reject=may_reject(built, server, point), server_log=log,
+                                    rate=request_rate(point, backend), context=context)
                             if rejected is not None and process.poll() is not None:
                                 raise RuntimeError("server exited while it was rejecting requests; inspect its log")
+                            process_memory = monitor.summary()
+                            sample_memory = ({**memory, "process": process_memory}
+                                             if process_memory is not None else dict(memory))
                             samples.append({
                                 "model": key, "round": None if index is None else index + 1,
                                 "arm": built["label"], "server": server["id"], "point": point["id"],
                                 "applied": applied, "unsupported": missing, "metrics": metrics,
-                                "rejected": rejected, "memory": memory,
+                                "rejected": rejected, "memory": sample_memory,
                                 "split_admissions_sha256": admissions_sha256,
                             })
                     except Exception as error:

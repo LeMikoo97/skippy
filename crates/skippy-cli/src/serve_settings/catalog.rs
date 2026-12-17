@@ -327,7 +327,7 @@ pub const OPTIONS: &[OptionSpec] = &[
         "scheduling",
         "batch.policy",
         Kind::Text,
-        "Algorithm that forms the scheduler's batches: arrival_order, or prompt_order to prefill the oldest prompts first",
+        "Algorithm that forms the scheduler's batches: arrival_order (default), prompt_order, shortest_first, or co_finish",
     ),
     option(
         "batch-prefill-prompts",

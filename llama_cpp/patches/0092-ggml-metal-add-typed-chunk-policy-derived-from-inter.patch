@@ -1,0 +1,296 @@
+From d8aebee39d5e76d8bf2e8c2eeb27ec59d4b13da8 Mon Sep 17 00:00:00 2001
+From: Skippy CI <ci@skippy.local>
+Date: Mon, 7 Dec 2026 17:03:39 +1100
+Subject: [PATCH] ggml-metal: add typed chunk policy derived from inter-CB gap
+
+---
+ ggml/include/ggml-metal.h                |  17 +++
+ ggml/src/ggml-metal/ggml-metal-context.h |   4 +
+ ggml/src/ggml-metal/ggml-metal-context.m | 163 ++++++++++++++++++++++-
+ ggml/src/ggml-metal/ggml-metal.cpp       |  16 +++
+ 4 files changed, 195 insertions(+), 5 deletions(-)
+
+diff --git a/ggml/include/ggml-metal.h b/ggml/include/ggml-metal.h
+index 6ebb860dfe78d62ae0a757447209c2f5ffa3bd5b..f883fe9bdc8e384dbbf213d38a909c010e9ade8b 100644
+--- a/ggml/include/ggml-metal.h
++++ b/ggml/include/ggml-metal.h
+@@ -64,6 +64,23 @@ struct ggml_metal_hw_props {
+ 
+ GGML_BACKEND_API bool ggml_backend_metal_get_hw_props(ggml_backend_t backend, struct ggml_metal_hw_props * out);
+ 
++#define GGML_METAL_CHUNK_SCHEDULE_MAX 16
++
++enum ggml_metal_chunk_policy_kind {
++    GGML_METAL_CHUNK_POLICY_AUTO = 0,
++    GGML_METAL_CHUNK_POLICY_FIXED,
++    GGML_METAL_CHUNK_POLICY_SCHEDULE,
++};
++
++struct ggml_metal_chunk_policy {
++    enum ggml_metal_chunk_policy_kind kind;
++    uint16_t nodes[GGML_METAL_CHUNK_SCHEDULE_MAX];
++    uint8_t  n_nodes;
++};
++
++GGML_BACKEND_API void                           ggml_backend_metal_set_chunk_policy(ggml_backend_t backend, struct ggml_metal_chunk_policy policy);
++GGML_BACKEND_API struct ggml_metal_chunk_policy ggml_backend_metal_get_chunk_policy(ggml_backend_t backend);
++
+ GGML_BACKEND_API ggml_backend_reg_t ggml_backend_metal_reg(void);
+ 
+ #ifdef __cplusplus
+diff --git a/ggml/src/ggml-metal/ggml-metal-context.h b/ggml/src/ggml-metal/ggml-metal-context.h
+index 9f535105be973111956bcea0a763267daf588893..a7884d529b0a3067647fefb423a56dc3501958cf 100644
+--- a/ggml/src/ggml-metal/ggml-metal-context.h
++++ b/ggml/src/ggml-metal/ggml-metal-context.h
+@@ -1,5 +1,6 @@
+ #pragma once
+ 
++#include "ggml-metal.h"
+ #include "ggml-metal-device.h"
+ 
+ #ifdef __cplusplus
+@@ -39,6 +40,9 @@ void ggml_metal_capture_next_compute(ggml_metal_t ctx);
+ 
+ ggml_metal_device_t ggml_metal_get_device(ggml_metal_t ctx);
+ 
++void                           ggml_metal_set_chunk_policy(ggml_metal_t ctx, struct ggml_metal_chunk_policy policy);
++struct ggml_metal_chunk_policy ggml_metal_get_chunk_policy(ggml_metal_t ctx);
++
+ #ifdef __cplusplus
+ }
+ #endif
+diff --git a/ggml/src/ggml-metal/ggml-metal-context.m b/ggml/src/ggml-metal/ggml-metal-context.m
+index 3ae4a311697a89fd796ee4f8b82e57b8df8db071..020d8a3115130308e550d63113e060833cfdd7c3 100644
+--- a/ggml/src/ggml-metal/ggml-metal-context.m
++++ b/ggml/src/ggml-metal/ggml-metal-context.m
+@@ -88,8 +88,123 @@
+     // error state - set when a command buffer fails during synchronize
+     // once set, graph_compute will return GGML_STATUS_FAILED until the backend is recreated
+     bool has_error;
++
++    // chunked single-thread submission policy and resolved per-chunk node counts
++    struct ggml_metal_chunk_policy chunk_policy;
++    uint16_t chunk_sizes[GGML_METAL_CHUNK_SCHEDULE_MAX];
++    uint8_t  n_chunk_sizes;
+ };
+ 
++static void ggml_metal_resolve_chunk_policy(ggml_metal_t ctx) {
++    ctx->n_chunk_sizes = 0;
++
++    switch (ctx->chunk_policy.kind) {
++        case GGML_METAL_CHUNK_POLICY_FIXED:
++            {
++                const uint16_t n = ctx->chunk_policy.nodes[0];
++                ctx->chunk_sizes[0] = n > 0 ? n : 256;
++                ctx->n_chunk_sizes  = 1;
++            } break;
++        case GGML_METAL_CHUNK_POLICY_SCHEDULE:
++            {
++                const uint8_t lim = ctx->chunk_policy.n_nodes <= GGML_METAL_CHUNK_SCHEDULE_MAX
++                        ? ctx->chunk_policy.n_nodes : GGML_METAL_CHUNK_SCHEDULE_MAX;
++                for (uint8_t i = 0; i < lim; ++i) {
++                    if (ctx->chunk_policy.nodes[i] > 0) {
++                        ctx->chunk_sizes[ctx->n_chunk_sizes++] = ctx->chunk_policy.nodes[i];
++                    }
++                }
++                if (ctx->n_chunk_sizes == 0) {
++                    ctx->chunk_sizes[0] = 256;
++                    ctx->n_chunk_sizes  = 1;
++                }
++            } break;
++        case GGML_METAL_CHUNK_POLICY_AUTO:
++        default:
++            {
++                const struct ggml_metal_device_props * props = ggml_metal_device_get_props(ctx->dev);
++                // Apple7/Apple8 (M1/M2) incur ~9-11 us startup probe gaps (~42-55 us on full LLM
++                // CBs) vs ~1.1 us on Apple9+ (M3/M4). macOS 27 reports Metal4 on M1 Ultra, so
++                // check the measured gap (>= 5 us) and Apple GPU family (< Apple9).
++                if (props && (props->cb_gap_ns >= 5000 || (props->gpu_family > 0 && props->gpu_family < 9))) {
++                    ctx->chunk_sizes[0] = 256;
++                    ctx->chunk_sizes[1] = 512;
++                    ctx->chunk_sizes[2] = 1024;
++                    ctx->chunk_sizes[3] = 2048;
++                    ctx->n_chunk_sizes  = 4;
++                } else {
++                    ctx->chunk_sizes[0] = 256;
++                    ctx->n_chunk_sizes  = 1;
++                }
++            } break;
++    }
++}
++
++static bool ggml_metal_parse_chunk_policy_env(const char * env, struct ggml_metal_chunk_policy * out) {
++    if (env == NULL || env[0] == '\0') {
++        return false;
++    }
++
++    memset(out, 0, sizeof(*out));
++    if (strcmp(env, "auto") == 0) {
++        out->kind = GGML_METAL_CHUNK_POLICY_AUTO;
++        return true;
++    }
++
++    const char * p = env;
++    while (*p && out->n_nodes < GGML_METAL_CHUNK_SCHEDULE_MAX) {
++        char * endp = NULL;
++        const long v = strtol(p, &endp, 10);
++        if (endp == p || v <= 0 || v > UINT16_MAX) {
++            return false;
++        }
++        out->nodes[out->n_nodes++] = (uint16_t) v;
++        if (*endp == ',') {
++            if (endp[1] == '\0') {
++                return false;
++            }
++            p = endp + 1;
++        } else if (*endp == '\0') {
++            p = endp;
++        } else {
++            return false;
++        }
++    }
++
++    if (out->n_nodes == 0 || *p != '\0') {
++        return false;
++    }
++
++    out->kind = out->n_nodes == 1 ? GGML_METAL_CHUNK_POLICY_FIXED : GGML_METAL_CHUNK_POLICY_SCHEDULE;
++    return true;
++}
++
++static void ggml_metal_log_chunk_policy(ggml_metal_t ctx) {
++    const char * kind_str = "auto";
++    if (ctx->chunk_policy.kind == GGML_METAL_CHUNK_POLICY_FIXED) {
++        kind_str = "fixed";
++    } else if (ctx->chunk_policy.kind == GGML_METAL_CHUNK_POLICY_SCHEDULE) {
++        kind_str = "schedule";
++    }
++
++    char buf[128];
++    size_t pos = 0;
++    for (uint8_t i = 0; i < ctx->n_chunk_sizes && pos + 8 < sizeof(buf); ++i) {
++        pos += (size_t) snprintf(buf + pos, sizeof(buf) - pos, "%s%u", i > 0 ? "," : "", (unsigned) ctx->chunk_sizes[i]);
++    }
++    if (pos == 0) {
++        snprintf(buf, sizeof(buf), "256");
++    }
++
++    const struct ggml_metal_device_props * props = ggml_metal_device_get_props(ctx->dev);
++    if (props) {
++        GGML_LOG_INFO("%s: hw props           = apple%d metal%d cores=%u cb_gap=%.2f us\n",
++                __func__, props->gpu_family, props->metal_family, props->gpu_core_count,
++                props->cb_gap_ns / 1000.0);
++    }
++    GGML_LOG_INFO("%s: chunk policy       = %s (%s)\n", __func__, kind_str, buf);
++}
++
+ ggml_metal_t ggml_metal_init(ggml_metal_device_t dev) {
+     GGML_LOG_INFO("%s: allocating\n", __func__);
+ 
+@@ -200,6 +315,22 @@ ggml_metal_t ggml_metal_init(ggml_metal_device_t dev) {
+ 
+         res->pipelines_ext = ggml_metal_pipelines_init();
+ 
++        {
++            struct ggml_metal_chunk_policy policy;
++            memset(&policy, 0, sizeof(policy));
++            policy.kind = GGML_METAL_CHUNK_POLICY_AUTO;
++
++            const char * env_sched = getenv("GGML_METAL_CHUNK_SCHEDULE");
++            if (env_sched != NULL && !ggml_metal_parse_chunk_policy_env(env_sched, &policy)) {
++                GGML_LOG_WARN("%s: ignoring invalid GGML_METAL_CHUNK_SCHEDULE='%s'\n", __func__, env_sched);
++                memset(&policy, 0, sizeof(policy));
++                policy.kind = GGML_METAL_CHUNK_POLICY_AUTO;
++            }
++
++            ggml_metal_set_chunk_policy(res, policy);
++            ggml_metal_log_chunk_policy(res);
++        }
++
+         return res;
+     }
+ }
+@@ -579,10 +710,19 @@ static enum ggml_status ggml_metal_graph_compute_by_class(ggml_metal_t ctx, stru
+     return GGML_STATUS_SUCCESS;
+ }
+ 
+-static int ggml_metal_chunk_end(const struct ggml_cgraph * gf, int start) {
++static int ggml_metal_chunk_size_for(ggml_metal_t ctx, int chunk_index) {
++    if (ctx->n_chunk_sizes == 0) {
++        return 256;
++    }
++    const uint8_t idx = chunk_index < ctx->n_chunk_sizes ? (uint8_t) chunk_index : (uint8_t) (ctx->n_chunk_sizes - 1);
++    return (int) ctx->chunk_sizes[idx];
++}
++
++static int ggml_metal_chunk_end(ggml_metal_t ctx, const struct ggml_cgraph * gf, int start, int chunk_index) {
+     int end = start;
++    const int limit = MIN(start + ggml_metal_chunk_size_for(ctx, chunk_index), gf->n_nodes);
+     // A fusion cannot span command buffers.
+-    while (end < MIN(start + 256, gf->n_nodes)) {
++    while (end < limit) {
+         end += ggml_metal_fusion_max(gf, end);
+     }
+     return MIN(end, gf->n_nodes);
+@@ -697,14 +837,13 @@ enum ggml_status ggml_metal_graph_compute(ggml_metal_t ctx, struct ggml_cgraph *
+             const bool time_chunks = ggml_metal_timing_enabled();
+             int n_chunks = 0;
+             if (time_chunks) {
+-                for (int i = 0; i < gf->n_nodes; i = ggml_metal_chunk_end(gf, i)) {
+-                    ++n_chunks;
++                for (int i = 0; i < gf->n_nodes; i = ggml_metal_chunk_end(ctx, gf, i, n_chunks), ++n_chunks) {
+                 }
+             }
+ 
+             int chunk_index = 0;
+             for (int i0 = 0; i0 < gf->n_nodes; ++chunk_index) {
+-                const int i1 = ggml_metal_chunk_end(gf, i0);
++                const int i1 = ggml_metal_chunk_end(ctx, gf, i0, chunk_index);
+ 
+                 id<MTLCommandBuffer> cmd_buf = [queue commandBufferWithUnretainedReferences];
+                 [cmd_buf retain];
+@@ -1001,3 +1140,17 @@ void ggml_metal_capture_next_compute(ggml_metal_t ctx) {
+ ggml_metal_device_t ggml_metal_get_device(ggml_metal_t ctx) {
+     return ctx->dev;
+ }
++
++void ggml_metal_set_chunk_policy(ggml_metal_t ctx, struct ggml_metal_chunk_policy policy) {
++    ctx->chunk_policy = policy;
++    ggml_metal_resolve_chunk_policy(ctx);
++}
++
++struct ggml_metal_chunk_policy ggml_metal_get_chunk_policy(ggml_metal_t ctx) {
++    struct ggml_metal_chunk_policy res = ctx->chunk_policy;
++    res.n_nodes = ctx->n_chunk_sizes;
++    for (uint8_t i = 0; i < ctx->n_chunk_sizes; ++i) {
++        res.nodes[i] = ctx->chunk_sizes[i];
++    }
++    return res;
++}
+diff --git a/ggml/src/ggml-metal/ggml-metal.cpp b/ggml/src/ggml-metal/ggml-metal.cpp
+index fc1af5bafd3451c954a130d1c7957b20aacd0d5a..53bb01fcffb53ec7ea77e9a25088d6494dbdc3e0 100644
+--- a/ggml/src/ggml-metal/ggml-metal.cpp
++++ b/ggml/src/ggml-metal/ggml-metal.cpp
+@@ -760,6 +760,22 @@ bool ggml_backend_metal_get_hw_props(ggml_backend_t backend, struct ggml_metal_h
+     return true;
+ }
+ 
++void ggml_backend_metal_set_chunk_policy(ggml_backend_t backend, struct ggml_metal_chunk_policy policy) {
++    GGML_ASSERT(ggml_backend_is_metal(backend));
++
++    ggml_metal_t ctx = (ggml_metal_t)backend->context;
++
++    ggml_metal_set_chunk_policy(ctx, policy);
++}
++
++struct ggml_metal_chunk_policy ggml_backend_metal_get_chunk_policy(ggml_backend_t backend) {
++    GGML_ASSERT(ggml_backend_is_metal(backend));
++
++    ggml_metal_t ctx = (ggml_metal_t)backend->context;
++
++    return ggml_metal_get_chunk_policy(ctx);
++}
++
+ // backend device
+ 
+ static const char * ggml_backend_metal_device_get_name(ggml_backend_dev_t dev) {

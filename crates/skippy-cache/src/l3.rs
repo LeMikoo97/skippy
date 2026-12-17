@@ -16,15 +16,16 @@
 //! - **Idempotency**: putting a segment that already exists is a no-op;
 //!   concurrent writers of the same bytes converge on one object via
 //!   temp-file + atomic rename.
-//! - **Capped budget**: `enforce_budget` evicts oldest manifests first (the
-//!   newest is never evicted) and garbage-collects unreferenced segments.
+//! - **Capped budget**: `enforce_budget` evicts inactive manifests in
+//!   [`L3EvictionRanker`] order (defaulting to [`LruEvictionRanker`], oldest
+//!   first) and garbage-collects unreferenced segments.
 
 use std::{
     fs,
     io::Write,
     path::{Path, PathBuf},
     sync::{
-        Mutex, RwLock,
+        Arc, Mutex, RwLock,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
 };
@@ -67,8 +68,8 @@ pub const MANIFEST_VERSION: u32 = 4;
 /// written at this version.
 pub const LEGACY_MANIFEST_VERSION: u32 = 2;
 
-/// The payload-level-codec manifest format (#1750): codec identity is carried
-/// once on the payload and every segment is implicitly that codec. Read for
+/// The payload-level-codec manifest format: codec identity is carried once on
+/// the payload and every segment is implicitly that codec. Read for
 /// compatibility, never written. New manifests stamp identity per segment.
 pub const LEGACY_PAYLOAD_CODEC_MANIFEST_VERSION: u32 = 3;
 
@@ -659,6 +660,30 @@ pub struct StoreReconciliation {
     pub removed_orphan_bytes: u64,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct L3EvictionCandidate {
+    pub payload_digest: String,
+    pub model_identity: String,
+    pub payload_bytes: u64,
+    pub token_count: u64,
+    /// Zero is least-recently-used; higher values were used more recently.
+    pub recency_rank: u64,
+}
+
+/// Orders L3 manifests for eviction; index 0 is evicted first.
+pub trait L3EvictionRanker: Send + Sync + std::fmt::Debug {
+    fn rank_victims(&self, candidates: &mut [L3EvictionCandidate]);
+}
+
+#[derive(Debug, Default, Clone, Copy)]
+pub struct LruEvictionRanker;
+
+impl L3EvictionRanker for LruEvictionRanker {
+    fn rank_victims(&self, candidates: &mut [L3EvictionCandidate]) {
+        candidates.sort_by_key(|candidate| candidate.recency_rank);
+    }
+}
+
 #[derive(Debug)]
 pub struct HandoffSegmentStore {
     root: PathBuf,
@@ -701,6 +726,7 @@ pub struct HandoffSegmentStore {
     /// segment" under exactly the pressure the cache is for.
     inflight_segments: Mutex<std::collections::BTreeMap<String, usize>>,
     packed: PackedSegmentStore,
+    eviction_ranker: Arc<dyn L3EvictionRanker>,
 }
 
 pub fn segment_digest(bytes: &[u8]) -> String {
@@ -828,7 +854,13 @@ impl HandoffSegmentStore {
             quarantined_objects: AtomicU64::new(0),
             inflight_segments: Mutex::new(std::collections::BTreeMap::new()),
             packed,
+            eviction_ranker: Arc::new(LruEvictionRanker),
         }))
+    }
+
+    pub fn with_eviction_ranker(mut self, ranker: Arc<dyn L3EvictionRanker>) -> Self {
+        self.eviction_ranker = ranker;
+        self
     }
 
     pub fn root(&self) -> &Path {
@@ -1773,7 +1805,6 @@ impl HandoffSegmentStore {
         if usage_before <= target_bytes {
             return Ok(0);
         }
-        // Least-recently-used last, so eviction pops from the back.
         let keys = self.list_manifests()?;
         let mut manifests = Vec::with_capacity(keys.len());
         let mut reference_counts: std::collections::HashMap<String, (usize, u64)> =
@@ -1802,18 +1833,46 @@ impl HandoffSegmentStore {
             }
             manifests.push((manifest, locations));
         }
+        let manifest_count = manifests.len();
+        let mut candidates = Vec::new();
+        let mut eligible_lru = Vec::new();
+        let mut by_digest = std::collections::HashMap::with_capacity(manifest_count);
+        for (idx, (manifest, locations)) in manifests.into_iter().enumerate() {
+            let eligible = !self.is_pinned(&manifest.payload_digest)
+                && model_identity.is_none_or(|identity| manifest.model_identity == identity);
+            if eligible {
+                let digest = manifest.payload_digest.clone();
+                candidates.push(L3EvictionCandidate {
+                    payload_digest: digest.clone(),
+                    model_identity: manifest.model_identity.clone(),
+                    payload_bytes: manifest.total_bytes,
+                    token_count: manifest.token_count,
+                    // `list_manifests` returns newest first, oldest last; rank 0 is oldest.
+                    recency_rank: (manifest_count - 1 - idx) as u64,
+                });
+                eligible_lru.push(digest.clone());
+                by_digest.insert(digest, (manifest, locations));
+            }
+        }
+        // `manifests` is newest-first; reversing gives oldest-first LRU fallback order.
+        eligible_lru.reverse();
+        self.eviction_ranker.rank_victims(&mut candidates);
         let mut freeable = usage_before;
         let mut evicted_any = false;
-        while freeable > target_bytes {
-            let Some(position) = manifests.iter().rposition(|(manifest, _)| {
-                !self.is_pinned(&manifest.payload_digest)
-                    && model_identity.is_none_or(|identity| manifest.model_identity == identity)
-            }) else {
-                // Everything left is in use. Refusing the write is correct;
-                // tearing state out from under a live operation is not.
+        let victim_order = candidates
+            .into_iter()
+            .map(|candidate| candidate.payload_digest)
+            .chain(eligible_lru);
+        for digest in victim_order {
+            if freeable <= target_bytes {
                 break;
+            }
+            if self.is_pinned(&digest) {
+                continue;
+            }
+            let Some((evicted, locations)) = by_digest.remove(&digest) else {
+                continue;
             };
-            let (evicted, locations) = manifests.remove(position);
             let manifest_path = self.manifest_path(&evicted.payload_digest);
             let manifest_bytes = fs::metadata(&manifest_path)
                 .map(|metadata| metadata.len())
@@ -2208,7 +2267,7 @@ fn decode_manifest(payload_digest: &str, bytes: &[u8]) -> Result<HandoffManifest
             require_v4_segment_identities(&manifest)?;
         }
         LEGACY_PAYLOAD_CODEC_MANIFEST_VERSION => {
-            // #1750 format: codec identity is carried once at the payload
+            // Payload-level codec format: codec identity is carried once at the payload
             // level and every segment implicitly is that codec. The payload
             // codec is required there (a stripped one is rejected, same as
             // current), and no per-segment identity exists to normalize —

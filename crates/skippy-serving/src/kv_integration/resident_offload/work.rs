@@ -9,7 +9,7 @@ use anyhow::{Context, ensure};
 use super::kv_chunks::AttentionCapture;
 use super::*;
 use crate::kv_integration::config::durable_spill::{
-    DurableSpillPayload, DurableSpillReservation, PendingDurableSpill,
+    DurableSpillPayload, DurableSpillReservation, DurableSpillSender, PendingDurableSpill,
 };
 
 const CAPTURE_STEP_BYTES: usize = 8 * 1024 * 1024;
@@ -103,6 +103,11 @@ impl KvStageIntegration {
             return Ok(ControlFlow::Break(false));
         };
         let Some(capture) = state.as_mut() else {
+            if self.durable_payload == Some(StagePrefixCachePayload::FullState) {
+                return Ok(ControlFlow::Break(
+                    self.capture_resident_full_state(runtime, identity, entry)?,
+                ));
+            }
             *state = self.prepare_prefix_capture(runtime, session, identity, entry)?;
             return Ok(if state.is_some() {
                 ControlFlow::Continue(())
@@ -146,6 +151,67 @@ impl KvStageIntegration {
         )))
     }
 
+    fn prepare_native_offload_target(
+        &self,
+        identity: &PrefillKvIdentity,
+    ) -> Option<(
+        DurableSpillSender,
+        MemoryCacheCapabilities,
+        NativeOffloadClaim,
+    )> {
+        let sender = self
+            .exact_state_record_worker
+            .durable_sender
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()?;
+        let capabilities = self.loaded_memory_cache?;
+        if self.l3.is_none()
+            || sender.has_native_checkpoint(&identity.namespace, &identity.token_ids)
+        {
+            return None;
+        }
+        let claim = NativeOffloadClaim::acquire(
+            &self.inflight_records,
+            &identity.namespace,
+            &identity.token_ids,
+        )?;
+        Some((sender, capabilities, claim))
+    }
+
+    fn capture_resident_full_state(
+        &self,
+        runtime: &mut RuntimeState,
+        identity: &PrefillKvIdentity,
+        entry: RadixResidentEntry,
+    ) -> Result<bool> {
+        let Some((sender, _, claim)) = self.prepare_native_offload_target(identity) else {
+            return Ok(false);
+        };
+        // A page leaves out cell tiers beside the attention cells, so whole state is
+        // the one complete export: a lane that borrows the prefix reads it.
+        let Some((state, reservation)) =
+            runtime.export_resident_full_state(entry.seq_id, &identity.token_ids, |bytes| {
+                sender.try_reserve(bytes)
+            })?
+        else {
+            return Ok(false);
+        };
+        Ok(sender.send_reserved(
+            PendingDurableSpill {
+                page_id: entry.page_id,
+                payload: ExactStatePayload::full_state(state).into(),
+                extra: ExactStateExtra::default(),
+                namespace: identity.namespace.clone(),
+                token_ids: identity.token_ids.to_vec(),
+                l3_cost: None,
+                native_raw: true,
+            },
+            reservation,
+            claim,
+        ))
+    }
+
     fn prepare_prefix_capture(
         &self,
         runtime: &mut RuntimeState,
@@ -153,25 +219,8 @@ impl KvStageIntegration {
         identity: &PrefillKvIdentity,
         entry: RadixResidentEntry,
     ) -> Result<Option<NativePrefixCapture>> {
-        let sender = self
-            .exact_state_record_worker
-            .durable_sender
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone();
-        let (Some(sender), Some(capabilities)) = (sender, self.loaded_memory_cache) else {
-            return Ok(None);
-        };
-        if self.l3.is_none()
-            || sender.has_native_checkpoint(&identity.namespace, &identity.token_ids)
-        {
-            return Ok(None);
-        }
-        let Some(claim) = NativeOffloadClaim::acquire(
-            &self.inflight_records,
-            &identity.namespace,
-            &identity.token_ids,
-        ) else {
+        let Some((sender, capabilities, claim)) = self.prepare_native_offload_target(identity)
+        else {
             return Ok(None);
         };
         let sequence = entry.seq_id;

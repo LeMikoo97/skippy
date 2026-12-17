@@ -1,5 +1,6 @@
 //! Checkpoint-aware prefill yields native iterations between exact boundaries.
 use super::*;
+use crate::frontend::iteration_scheduler::iteration_work::{CheckpointTarget, prefix_key_of};
 use crate::frontend::local_generation::resident_prefill::PromptPrefill;
 
 pub(super) fn deferred_suffix_prefill_enabled(
@@ -137,10 +138,7 @@ impl StageOpenAiBackend {
         let scheduler_prefill_tokens = Arc::clone(&prefill_tokens);
         let record_prefill_tokens = Arc::clone(&prefill_tokens);
         let mut scheduler_cache_stats = std::mem::take(cache_stats);
-        let cache_operation_deadline = cache_operation_deadline(
-            self.generation_admission_timeout,
-            request.prompt_token_ids.len(),
-        );
+        let prefill_deadline = self.prefill_deadline(request.prompt_token_ids.len());
         // Disk metadata probes must not occupy the iteration worker or runtime.
         // Keep the original deadline: time spent here still consumes its budget.
         if request
@@ -157,7 +155,7 @@ impl StageOpenAiBackend {
             "feature-kv-restore-prefill-record",
             crate::frontend::iteration_scheduler::cache_runtime::CacheAwareRuntimeRequest {
                 operation_id: request.ids.request_id_string(),
-                deadline: cache_operation_deadline,
+                deadline: prefill_deadline.overall(),
                 cancellation: request.cancellation,
                 prompt_tokens: Arc::clone(&prefill_tokens),
                 priority: request.ids.request_tier().priority(),
@@ -202,9 +200,12 @@ impl StageOpenAiBackend {
             max_tokens,
         );
         if deferred_suffix_prefill && capacity.admitted {
-            let prompt = PromptPrefill::begin(
+            let mut prompt = PromptPrefill::begin(
                 session_id,
-                cache_operation_deadline,
+                request.prompt_token_ids.len(),
+                std::num::NonZeroU32::new(max_tokens),
+                restored_prefill_tokens,
+                prefill_deadline,
                 request.cancellation,
                 self.iteration_scheduler.prefilling(),
             );
@@ -238,12 +239,19 @@ impl StageOpenAiBackend {
                 else {
                     continue;
                 };
+                let target = CheckpointTarget {
+                    boundary,
+                    key: prefix_key_of(&checkpoint.page_id),
+                };
                 let checkpoint_prefill = self.prefill_suffix(
                     &prompt,
+                    suffix_start,
+                    Some(target),
                     &request.prompt_token_ids[suffix_start..boundary],
                     None,
                     false,
                 )?;
+                prompt.note_captured_prefix(target.key, boundary);
                 checkpoint_chunks =
                     checkpoint_chunks.saturating_add(checkpoint_prefill.chunk_count);
                 scheduler_batch_size_max =
@@ -269,6 +277,8 @@ impl StageOpenAiBackend {
 
             let suffix_outcome = self.prefill_suffix(
                 &prompt,
+                suffix_start,
+                None,
                 &request.prompt_token_ids[suffix_start..],
                 request.sampling.enabled.then_some(request.sampling),
                 max_tokens > 0,
@@ -320,7 +330,7 @@ impl StageOpenAiBackend {
                 let record_outcome = self.iteration_scheduler.execute_runtime_timed_bounded(
                     "feature-kv-record",
                     request.ids.request_id_string(),
-                    cache_operation_deadline,
+                    prefill_deadline.record(),
                     request.cancellation,
                     move |runtime| {
                         let record = scheduler_backend.record_and_evict_kv(

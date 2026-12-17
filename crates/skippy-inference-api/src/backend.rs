@@ -79,6 +79,8 @@ pub struct InferenceRequestContext {
     backend_lease: Option<crate::model_dispatch::BackendLease>,
     receipt: Option<crate::receipts::ReceiptRequest>,
     request_class: crate::InferenceRequestClass,
+    #[cfg(feature = "trace")]
+    trace_context: Option<skippy_trace::SpanContext>,
 }
 
 impl InferenceRequestContext {
@@ -161,6 +163,19 @@ impl InferenceRequestContext {
         self.request_class
     }
 
+    /// Attach an inbound or caller-supplied W3C Trace Context for span parenting.
+    #[cfg(feature = "trace")]
+    pub fn with_trace_context(mut self, trace_context: Option<skippy_trace::SpanContext>) -> Self {
+        self.trace_context = trace_context;
+        self
+    }
+
+    /// Return the W3C Trace Context associated with this request, if any.
+    #[cfg(feature = "trace")]
+    pub fn trace_context(&self) -> Option<&skippy_trace::SpanContext> {
+        self.trace_context.as_ref()
+    }
+
     /// Return the frontend request identifier when the caller supplied one.
     pub fn request_id(&self) -> Option<RequestId> {
         self.request_id
@@ -208,6 +223,8 @@ impl Default for InferenceRequestContext {
             backend_lease: None,
             receipt: None,
             request_class: crate::InferenceRequestClass::default(),
+            #[cfg(feature = "trace")]
+            trace_context: None,
         }
     }
 }
@@ -218,6 +235,19 @@ pub trait InferenceBackend: Send + Sync + 'static {
     fn http_exchange_policy(&self) -> Option<Arc<dyn crate::http_exchange::HttpExchangePolicy>> {
         None
     }
+
+    /// The identity of the one model this backend serves, when it serves one.
+    ///
+    /// The frontend resolves a System One request that omits `model` to this
+    /// identity: Strands Decider and other Jev-shape clients may leave the
+    /// field out, and an omitted model means "the model this server serves".
+    /// A backend without a single served model leaves the default `None`, and
+    /// an omitted model then reaches it unchanged. Transparent wrappers
+    /// delegate this to the backend they wrap.
+    fn served_model_id(&self) -> Option<&str> {
+        None
+    }
+
     async fn models(&self) -> InferenceResult<Vec<ModelObject>>;
 
     /// Effective token capacity for a single loaded model, when known.

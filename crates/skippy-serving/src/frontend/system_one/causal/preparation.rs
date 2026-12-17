@@ -1,6 +1,7 @@
 //! Optional prefix preparation owns its failures and completed-work accounting.
 
 use super::*;
+use crate::frontend::stage_execution::STAGE_AUTHORIZATION_FAILED;
 use futures_util::Stream;
 
 pub(super) struct PreparedPrefixes {
@@ -13,9 +14,9 @@ impl StageOpenAiBackend {
     pub(super) async fn warm_decision_prefixes(
         &self,
         plan: &DecisionPlan,
-        cancellation: &CancellationToken,
-        class: skippy_inference_api::InferenceRequestClass,
+        context: &InferenceRequestContext,
     ) -> InferenceResult<PreparedPrefixes> {
+        let cancellation = context.cancellation_token();
         let mut usage = DecisionReadoutUsage::default();
         if !self
             .kv
@@ -29,10 +30,8 @@ impl StageOpenAiBackend {
         }
         if plan.questions.len() > 1 && plan.shared_prefix_tokens > 0 {
             let tokens = plan.questions[0].prompt[..plan.shared_prefix_tokens].to_vec();
-            let result = self
-                .run_readout_job(warmup_job(tokens), cancellation, class)
-                .await;
-            if !accumulate_preparation(stream::iter([result]), cancellation, &mut usage).await? {
+            let result = self.run_readout_job(warmup_job(tokens), context).await;
+            if !accumulate_preparation(stream::iter([result]), &cancellation, &mut usage).await? {
                 return Ok(PreparedPrefixes {
                     usage,
                     reuse_cache: false,
@@ -49,31 +48,38 @@ impl StageOpenAiBackend {
         let results = stream::iter(
             prompts
                 .into_iter()
-                .map(|job| self.run_readout_job(job, cancellation, class)),
+                .map(|job| self.run_readout_job(job, context)),
         )
         .buffer_unordered(width);
-        let reuse_cache = accumulate_preparation(results, cancellation, &mut usage).await?;
+        let reuse_cache = accumulate_preparation(results, &cancellation, &mut usage).await?;
         Ok(PreparedPrefixes { usage, reuse_cache })
     }
 }
 
-/// Drain preparation, retaining completed work and propagating only cancellation.
+/// Drain preparation, retaining completed work. An authorization refusal must
+/// not turn into a more expensive retry without the cache.
 async fn accumulate_preparation(
     results: impl Stream<Item = Result<ReadoutResult, ReadoutFailure>>,
     cancellation: &CancellationToken,
     usage: &mut DecisionReadoutUsage,
 ) -> InferenceResult<bool> {
     let mut reuse_cache = true;
+    let mut denied = None;
     futures_util::pin_mut!(results);
     while let Some(result) = results.next().await {
         let (evaluated, cached) = match result {
             Ok(result) => (result.evaluated_tokens, result.cached_tokens),
             Err(failure) => {
                 reuse_cache = false;
-                if failure.error.body().error.code.as_deref() == Some("request_cancelled") {
-                    cancellation.cancel();
-                } else {
-                    tracing::warn!(error = %failure.error, "decision prefix preparation failed; scoring will recompute without prefix caching");
+                match failure.error.body().error.code.as_deref() {
+                    Some(STAGE_AUTHORIZATION_FAILED) => {
+                        denied.get_or_insert(failure.error);
+                        cancellation.cancel();
+                    }
+                    Some("request_cancelled") => cancellation.cancel(),
+                    _ => {
+                        tracing::warn!(error = %failure.error, "decision prefix preparation failed; scoring will recompute without prefix caching")
+                    }
                 }
                 // A failed warmup owns an isolated session, which execute() drops
                 // before yielding this result. Never reuse its unfinished lane.
@@ -84,6 +90,9 @@ async fn accumulate_preparation(
         usage.cached_tokens += cached;
         usage.cache_preparation_tokens += evaluated;
     }
+    if let Some(error) = denied {
+        return Err(*error);
+    }
     if cancellation.is_cancelled() {
         return Err(InferenceError::cancelled("decision preparation cancelled"));
     }
@@ -93,6 +102,30 @@ async fn accumulate_preparation(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn denied_prefix_stops_scoring_and_drains_other_warmups() {
+        let cancellation = CancellationToken::new();
+        let mut usage = DecisionReadoutUsage::default();
+        let denied = InferenceError::backend("denied").with_code(STAGE_AUTHORIZATION_FAILED);
+        let results = stream::iter([
+            Err(denied.into()),
+            Ok(ReadoutResult {
+                scores: vec![],
+                evaluated_tokens: 6,
+                cached_tokens: 0,
+            }),
+        ]);
+        let error = accumulate_preparation(results, &cancellation, &mut usage)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            error.body().error.code.as_deref(),
+            Some(STAGE_AUTHORIZATION_FAILED)
+        );
+        assert!(cancellation.is_cancelled());
+        assert_eq!(usage.cache_preparation_tokens, 6);
+    }
 
     /// A failed optional warmup neither cancels scoring nor discards completed work.
     #[tokio::test]

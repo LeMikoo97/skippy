@@ -88,4 +88,4 @@ Smoke prefill and decode rates and AgentX output throughput measure different wo
 
 Changes are signed differences from the reference. Higher throughput and lower latency are favorable. Request error rate changes are shown in percentage points.
 
-Qualification compares each measurement with the saved baseline using the configured tolerance. The baseline advances when the result meets the improvement threshold.
+Qualification compares each measurement with the saved baseline. Nightly runs judge each change against its noise band, derived from that series' recent night-to-night changes and never narrower than the configured tolerance; the run note states the exact rule. Changes beyond the tolerance but inside the band are shown as within noise. A regression beyond the band fails only when the previous nightly also exceeded it, and series with too little history are reported without failing. The baseline advances when an improvement exceeds the band.

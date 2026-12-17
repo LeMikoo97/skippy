@@ -11,11 +11,11 @@ Signed-off-by: Michael Neale <14976+michaelneale@users.noreply.github.com>
 ---
  include/skippy.h            |   1 +
  include/skippy/common.h     |   3 +-
- include/skippy/system_one.h |  60 +++++++++
+ include/skippy/system_one.h |  86 +++++++++
  src/CMakeLists.txt          |   1 +
  src/skippy/abi.cpp          |   1 +
- src/skippy/system_one.cpp   | 243 ++++++++++++++++++++++++++++++++++++
- 6 files changed, 308 insertions(+), 1 deletion(-)
+ src/skippy/system_one.cpp   | 303 ++++++++++++++++++++++++++++++++++++
+ 6 files changed, 394 insertions(+), 1 deletion(-)
  create mode 100644 include/skippy/system_one.h
  create mode 100644 src/skippy/system_one.cpp
 
@@ -53,10 +53,10 @@ index 557ba51694839de1611ef2b33a7cce90437e8b84..108d50c48519c0f09fe9e85b641bf9b7
  
 diff --git a/include/skippy/system_one.h b/include/skippy/system_one.h
 new file mode 100644
-index 0000000000000000000000000000000000000000..4faf057ba9d302358e7924642ffbe5e715625141
+index 0000000000000000000000000000000000000000..672d1da7dcf5e5f4e9881e46af1cc5f013a6eeb4
 --- /dev/null
 +++ b/include/skippy/system_one.h
-@@ -0,0 +1,60 @@
+@@ -0,0 +1,86 @@
 +#ifndef SKIPPY_SYSTEM_ONE_H
 +#define SKIPPY_SYSTEM_ONE_H
 +
@@ -112,6 +112,32 @@ index 0000000000000000000000000000000000000000..4faf057ba9d302358e7924642ffbe5e7
 +        size_t * out_output_count,
 +        struct skippy_error ** out_error);
 +
++typedef bool (*skippy_system_one_abort_callback)(void * user_data);
++
++/**
++ * @brief Scores diffusion labels while checking for cancellation.
++ *
++ * A non-NULL callback is checked before each prompt chunk and the canvas,
++ * at supported backend abort points, and after submitted work is drained.
++ * Cancelled reads fail with SKIPPY_STATUS_RUNTIME_ERROR.
++ */
++LLAMA_API enum skippy_status skippy_system_one_read_cancellable(
++        struct skippy_model * model,
++        const llama_token * prompt_tokens,
++        size_t prompt_token_count,
++        const llama_token * canvas_tokens,
++        size_t canvas_token_count,
++        const llama_token * label_token_ids,
++        size_t label_token_count,
++        const struct skippy_system_one_slot * slots,
++        size_t slot_count,
++        float * out_probabilities,
++        size_t output_capacity,
++        size_t * out_output_count,
++        skippy_system_one_abort_callback abort_callback,
++        void * abort_user_data,
++        struct skippy_error ** out_error);
++
 +#ifdef __cplusplus
 +}
 +#endif
@@ -143,10 +169,10 @@ index 15c5c343bc42e295cb01a435d71b6d3b59096c3f..95a845de0d09b3e36643c8612c0746c9
  
 diff --git a/src/skippy/system_one.cpp b/src/skippy/system_one.cpp
 new file mode 100644
-index 0000000000000000000000000000000000000000..d0c51d87ad62835a675e62f72d430161c0242000
+index 0000000000000000000000000000000000000000..a8021d071828757784b6050cd30be3902f246163
 --- /dev/null
 +++ b/src/skippy/system_one.cpp
-@@ -0,0 +1,243 @@
+@@ -0,0 +1,303 @@
 +#include "skippy/system_one.h"
 +
 +#include "skippy/errors.h"
@@ -177,7 +203,27 @@ index 0000000000000000000000000000000000000000..d0c51d87ad62835a675e62f72d430161
 +public:
 +    system_one_scope(skippy_model * model, int32_t lane) : model(model), lane(lane) {}
 +
++    void set_abort(skippy_system_one_abort_callback callback, void * user_data) {
++        if (callback != nullptr) {
++            llama_set_abort_callback(model->ctx, callback, user_data);
++            abort_installed = true;
++        }
++    }
++
++    void clear_abort() {
++        if (abort_installed) {
++            llama_set_abort_callback(model->ctx, nullptr, nullptr);
++            abort_installed = false;
++        }
++    }
++
 +    ~system_one_scope() {
++        if (abort_installed) {
++            // Even a failed decode can have submitted work holding the callback.
++            llama_synchronize(model->ctx);
++            skippy_mark_context_synchronized(model);
++            clear_abort();
++        }
 +        if (model != nullptr && model->model != nullptr) {
 +            llama_diffusion_set_sc(model->model, nullptr, 0.0f, 1.0f, false);
 +            llama_diffusion_set_phase(model->model, 0, 0, 0);
@@ -188,6 +234,7 @@ index 0000000000000000000000000000000000000000..d0c51d87ad62835a675e62f72d430161
 +private:
 +    skippy_model * model;
 +    int32_t lane;
++    bool abort_installed = false;
 +};
 +
 +class system_one_batch_guard {
@@ -218,6 +265,34 @@ index 0000000000000000000000000000000000000000..d0c51d87ad62835a675e62f72d430161
 +        size_t output_capacity,
 +        size_t * out_output_count,
 +        struct skippy_error ** out_error) {
++    return skippy_system_one_read_cancellable(model, prompt_tokens, prompt_token_count,
++            canvas_tokens, canvas_token_count, label_token_ids, label_token_count, slots,
++            slot_count, out_probabilities, output_capacity, out_output_count, nullptr, nullptr, out_error);
++}
++
++extern "C" enum skippy_status skippy_system_one_read_cancellable(
++        struct skippy_model * model,
++        const llama_token * prompt_tokens,
++        size_t prompt_token_count,
++        const llama_token * canvas_tokens,
++        size_t canvas_token_count,
++        const llama_token * label_token_ids,
++        size_t label_token_count,
++        const struct skippy_system_one_slot * slots,
++        size_t slot_count,
++        float * out_probabilities,
++        size_t output_capacity,
++        size_t * out_output_count,
++        skippy_system_one_abort_callback abort_callback,
++        void * abort_user_data,
++        struct skippy_error ** out_error) {
++    const auto cancelled = [&] { return abort_callback != nullptr && abort_callback(abort_user_data); };
++    const auto cancelled_read = [&] {
++        return system_one_fail(out_error, SKIPPY_STATUS_RUNTIME_ERROR, "diffusion decision cancelled");
++    };
++    if (cancelled()) {
++        return cancelled_read();
++    }
 +    if (out_output_count != nullptr) {
 +        *out_output_count = label_token_count;
 +    }
@@ -307,6 +382,7 @@ index 0000000000000000000000000000000000000000..d0c51d87ad62835a675e62f72d430161
 +        system_one_scope scope(model, lane);
 +
 +        skippy_synchronize_context_if_pending(model);
++        scope.set_abort(abort_callback, abort_user_data);
 +        llama_set_causal_attn(model->ctx, false);
 +        llama_diffusion_set_sc(model->model, nullptr, 0.0f, 1.0f, false);
 +
@@ -320,6 +396,9 @@ index 0000000000000000000000000000000000000000..d0c51d87ad62835a675e62f72d430161
 +        const skippy_graph_build_inputs graph_inputs = skippy_graph_build_inputs_from_config(&model->config);
 +
 +        for (int32_t offset = 0; offset < prompt_count; offset += ubatch_size) {
++            if (cancelled()) {
++                return cancelled_read();
++            }
 +            const int32_t chunk_count = std::min(ubatch_size, prompt_count - offset);
 +            llama_diffusion_set_phase(model->model, 1, prompt_count, offset);
 +            batch.n_tokens = chunk_count;
@@ -336,6 +415,9 @@ index 0000000000000000000000000000000000000000..d0c51d87ad62835a675e62f72d430161
 +            }
 +        }
 +
++        if (cancelled()) {
++            return cancelled_read();
++        }
 +        llama_diffusion_set_phase(model->model, 2, prompt_count, 0);
 +        batch.n_tokens = canvas_count;
 +        for (int32_t index = 0; index < canvas_count; ++index) {
@@ -352,6 +434,10 @@ index 0000000000000000000000000000000000000000..d0c51d87ad62835a675e62f72d430161
 +        skippy_mark_context_work_pending(model);
 +        model->ctx->synchronize();
 +        skippy_mark_context_synchronized(model);
++        scope.clear_abort();
++        if (cancelled()) {
++            return cancelled_read();
++        }
 +
 +        for (size_t slot_index = 0; slot_index < slot_count; ++slot_index) {
 +            const skippy_system_one_slot & slot = slots[slot_index];

@@ -21,10 +21,15 @@ pub use pixels::resize_rgb;
 pub use whisper::Transcription;
 
 #[derive(Debug)]
-pub struct InvalidRequest(pub &'static str);
+pub struct InvalidRequest(pub String);
+impl InvalidRequest {
+    pub fn new(message: impl Into<String>) -> Self {
+        Self(message.into())
+    }
+}
 impl std::fmt::Display for InvalidRequest {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(self.0)
+        f.write_str(&self.0)
     }
 }
 impl std::error::Error for InvalidRequest {}
@@ -143,6 +148,22 @@ impl Engine {
         match self {
             Self::Whisper(engine) => {
                 engine.transcribe_wav(wav, language, max_output_tokens, cancel)
+            }
+            _ => bail!("model does not support transcription"),
+        }
+    }
+
+    #[cfg(feature = "live-transcription")]
+    pub(crate) fn transcribe_pcm(
+        &mut self,
+        samples: &[f32],
+        language: &str,
+        max_output_tokens: usize,
+        cancel: &AtomicBool,
+    ) -> Result<Transcription> {
+        match self {
+            Self::Whisper(engine) => {
+                engine.transcribe_pcm(samples, language, max_output_tokens, cancel)
             }
             _ => bail!("model does not support transcription"),
         }

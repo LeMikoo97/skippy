@@ -483,7 +483,12 @@ pub fn section(name: &str) -> &'static str {
     match name {
         "ctx-size" => "kv",
         "n-gpu-layers" | "gpu-id" | "onnx-device" => "execution",
-        "mmproj" | "onnx-math" | "onnx-request-defaults" | "onnx-pdfium-library" => "media",
+        "mmproj"
+        | "onnx-math"
+        | "onnx-request-defaults"
+        | "onnx-pdfium-library"
+        | "speech-device"
+        | "speech-lanes" => "media",
         "on-demand" | "idle-evict-secs" | "residency-budget-bytes" => "execution",
         "bind-addr" | "model-id" | "default-max-tokens" | "guardrails" | "prompt" => "api",
         "config"

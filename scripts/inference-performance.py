@@ -36,6 +36,7 @@ from lib.performance_plan import (SCENARIO, arms, branch_name, comparison, forma
                                   request_tokens, scenario, split_pairs)
 from lib.performance_report import against_control, markdown, rows, summarize
 from lib.performance_split import measure_split, split_peers, split_role
+from lib.process_memory import MemoryMonitor
 
 REPO = "Mesh-LLM/skippy"
 LLAMA_REPO = "ggml-org/llama.cpp"
@@ -544,18 +545,21 @@ def measure(built, help_text, model, inputs, key, index, server, shape, output, 
                         offload(log, prefixes)
                         memory = memory_figures(log, prefixes)
                     warmup = point.get("warmup_requests", shape["warmup_requests"])
-                    metrics, rejected = run_point(ENDPOINT, point, coordinate, inputs["tokenizer_path"],
-                                                  warmup, WORK / "aiperf" / name / point["id"],
-                                                  may_reject=may_reject(built, server, point), server_log=log,
-                                                  rate=request_rate(point, backend), context=context)
+                    with MemoryMonitor(getattr(process, "pid", None)) as monitor:
+                        metrics, rejected = run_point(ENDPOINT, point, coordinate, inputs["tokenizer_path"],
+                                                      warmup, WORK / "aiperf" / name / point["id"],
+                                                      may_reject=may_reject(built, server, point), server_log=log,
+                                                      rate=request_rate(point, backend), context=context)
                     # A rejection is the answer of a server that is still serving; one that died is a fault.
                     if rejected is not None and process.poll() is not None:
                         raise RuntimeError("server exited while it was rejecting requests; inspect its log")
+                    process_memory = monitor.summary()
+                    sample_memory = {**memory, "process": process_memory} if process_memory is not None else dict(memory)
                     samples.append({"model": key, "round": None if index is None else index + 1,
                                     "arm": built["label"],
                                     "server": server["id"], "point": point["id"], "applied": applied,
                                     "unsupported": missing, "metrics": metrics, "rejected": rejected,
-                                    "memory": memory})
+                                    "memory": sample_memory})
             finally:
                 stop(process)
     finally:

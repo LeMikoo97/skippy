@@ -197,14 +197,18 @@ pub struct AnthropicMetadata {
 pub struct AnthropicUsage {
     pub input_tokens: u32,
     pub output_tokens: u32,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub cache_read_input_tokens: Option<u32>,
+    /// Always present, as on the reference API. Skippy never writes a cache
+    /// entry billed as creation, so this stays zero.
+    pub cache_creation_input_tokens: u32,
+    pub cache_read_input_tokens: u32,
 }
 
 /// A block in a non-streaming response's `content` array.
 #[derive(Debug, Clone, Serialize, PartialEq)]
 #[serde(tag = "type")]
 pub enum AnthropicResponseBlock {
+    #[serde(rename = "thinking")]
+    Thinking { thinking: String, signature: String },
     #[serde(rename = "text")]
     Text { text: String },
     #[serde(rename = "tool_use")]
@@ -266,7 +270,6 @@ pub struct AnthropicMessageStart {
     pub role: &'static str,
     pub model: String,
     pub content: Vec<Value>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub stop_reason: Option<&'static str>,
     pub stop_sequence: Option<Value>,
     pub usage: AnthropicUsage,
@@ -275,6 +278,10 @@ pub struct AnthropicMessageStart {
 #[derive(Debug, Clone, Serialize, PartialEq)]
 #[serde(tag = "type")]
 pub enum AnthropicDelta {
+    #[serde(rename = "thinking_delta")]
+    Thinking { thinking: String },
+    #[serde(rename = "signature_delta")]
+    Signature { signature: String },
     #[serde(rename = "text_delta")]
     Text { text: String },
     #[serde(rename = "input_json_delta")]

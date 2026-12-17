@@ -268,6 +268,7 @@ impl StageOpenAiBackend {
                         downstream,
                         request.prediction_return.as_ref(),
                         WireReplyKind::PredictedTokens,
+                        request.cancellation,
                     )?;
                     native_mtp_counters.observe_early_verdict_draft_wait(draft_wait.elapsed_ms());
                     request.observe_reply_stats(&draft_reply.stats);

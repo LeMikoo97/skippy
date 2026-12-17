@@ -1,4 +1,4 @@
-//! Encoder-decoder lane admission for the embedded OpenAI frontend (#1954).
+//! Encoder-decoder lane admission for the embedded OpenAI frontend.
 //!
 //! Native serializes encoder-decoder work onto a single lane, so the loaded
 //! [`RuntimeState`] reports one lane even when `StageConfig::lane_count` is

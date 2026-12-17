@@ -115,6 +115,39 @@ The `options` map includes CLI defaults; `null` marks an automatic or omitted
 operator value whose resolved behavior is represented by the stage/frontend or
 selected after loading. `overrides` contains only explicitly supplied settings.
 
+## Serve a Whisper speech model
+
+A whisper.cpp model file (`ggml-*.bin`) is detected by its header and served
+as speech recognition instead of text generation. Select it with a `model`
+Hugging Face reference or a local `model_path`; `speech_device` and
+`speech_lanes` live under `[media]`.
+
+```toml
+version = 1
+
+[model]
+model = "ggerganov/whisper.cpp:ggml-large-v3-turbo-q5_0.bin"
+# or: model_path = "/models/ggml-large-v3-turbo-q5_0.bin"
+
+[media]
+speech_device = "auto"
+speech_lanes = 2
+```
+
+```sh
+skippy serve --settings whisper.toml
+curl -sS http://127.0.0.1:9337/v1/audio/transcriptions \
+  -F model=ggml-large-v3-turbo-q5_0.bin -F file=@recording.wav
+```
+
+The served model ID defaults to the file name; set `model_id` under `[api]`
+to change it. `speech_device` is `auto` (the first GPU when one exists),
+`cpu`, or a ggml backend device name such as `MTL0`. The model serves
+`/v1/audio/transcriptions`, `/v1/audio/translations`, and live transcription
+over `/v1/realtime`, and refuses every other surface. Generation controls
+(`ctx_size`, `n_gpu_layers`, `mmproj`, `gpu_id`) and split stages do not apply;
+`--print-effective-config` reports the workload as `speech-recognition`.
+
 ## Serve ONNX models
 
 Use the same model source and settings precedence as other local models.
@@ -427,9 +460,9 @@ known size. Use them without `--prompt` or `--stage-transport`.
 | `--pipeline-decode-groups` | `pipeline_decode_groups` | Number of decode dispatch groups |
 | `--prefill-coalesce-max-ms` | `prefill_coalesce_max_ms` | Longest a prompt waits for others to join its prefill wave, in milliseconds; zero never waits |
 | `--sample-threads` | `sample_threads` | Threads that sample one decode wave: 0 as many as the wave and the hardware allow, 1 the scheduler thread alone, N at most N |
-| `--batch-policy` | `batch_policy` | Algorithm that forms the scheduler's batches: arrival_order, or prompt_order to prefill the oldest prompts first |
+| `--batch-policy` | `batch_policy` | Algorithm that forms the scheduler's batches: arrival_order (default), prompt_order, shortest_first, or co_finish |
 | `--batch-prefill-prompts` | `batch_prefill_prompts` | How many prompts one batch prefills: all, or at most N; unset, all under arrival_order and 1 under prompt_order |
-| `--batch-prefill-wait` | `batch_prefill_wait` | How long a batch that holds a prompt waits for more requests: wave (default) for a full set of lanes, or active for the sessions already running |
+| `--batch-prefill-wait` | `batch_prefill_wait` | How long a batch that holds a prompt waits for more requests: wave for a full set of lanes (default under arrival_order and prompt_order), or active for the sessions already running (default under shortest_first and co_finish, whose step planner groups prompts itself) |
 | `--batch-mixing` | `batch_mixing` | Whether a batch may hold prompt chunks and generated tokens together: mixed (default), or separate for one kind per batch |
 | `--batch-wait-sessions` | `batch_wait_sessions` | Which sessions a batch waits for: runtime (default) for every session the runtime holds, or direct for only the prompts in their chunked prefill and the requests generating tokens |
 | `--batch-prefill-chunk` | `batch_prefill_chunk` | How many prompt tokens one step takes: microbatch (default) for one microbatch, or adaptive for up to a whole batch while no other request is generating tokens and batch-prefill-shared-tokens while some are; single-stage servers with cooperative admission only |
@@ -450,6 +483,12 @@ known size. Use them without `--prompt` or `--stage-transport`.
 | `--prefill-adaptive-step` | `prefill_adaptive_step` | Tokens the adaptive-ramp policy adds when it grows a chunk. Split stage 0 only |
 | `--prefill-adaptive-max` | `prefill_adaptive_max` | Largest adaptive-ramp chunk. Split stage 0 only |
 | `--prefill-adaptive-target-ms` | `prefill_adaptive_target_ms` | Processing time per chunk the adaptive-ramp policy aims for, in milliseconds. Split stage 0 only |
+
+When `batch_policy` is `shortest_first` or `co_finish`, the setup-aware step
+planner defaults to an automatic decode-scaled stall cap (`250–750 ms`, `6×`
+decode-step latency, with whole-offer setup snap for short prompts and sub-grid
+tail capture). In a stage configuration (`--config`), `batch.stall_cap_ms`
+overrides this with a fixed positive millisecond ceiling.
 
 ### [sampling]
 
@@ -502,6 +541,12 @@ known size. Use them without `--prompt` or `--stage-transport`.
 | `--jinja` | `jinja` | Use the Jinja template engine |
 | `--skip-chat-parsing` | `skip_chat_parsing` | Skip structured chat-output parsing |
 
+For Responses clients, `GET /v1/models` reports the selected chat template's
+observed effort choices in `thinking.efforts`. If the template has a binary
+control and advertises `["none", "high"]`, use `reasoning.effort: "none"`
+for Off and `reasoning.effort: "high"` for On in `POST /v1/responses`.
+Use the model's advertised values when it has additional effort levels.
+
 ### [speculative]
 
 | CLI flag | TOML key | Purpose |
@@ -547,6 +592,8 @@ known size. Use them without `--prompt` or `--stage-transport`.
 | `--image-max-tokens` | `image_max_tokens` | Maximum image token budget |
 | `--media-batch-max-tokens` | `media_batch_max_tokens` | Maximum media processing batch token count |
 | `--mmproj` | `mmproj` | See `skippy serve --help` for values and defaults. |
+| `--speech-device` | `speech_device` | ggml backend device for a Whisper speech model: `auto`, `cpu`, or a backend name such as `MTL0`. Defaults to `auto`. |
+| `--speech-lanes` | `speech_lanes` | Maximum concurrent transcriptions for a Whisper speech model. Defaults to 2. |
 
 ### [api]
 
@@ -680,7 +727,10 @@ ubatch, `llama.process_ubatch` (detail `build` or `reuse`, for graph reuse)
 holding `llama.memory_apply`, `llama.graph_build`, `llama.graph_alloc`,
 `llama.set_inputs` and `llama.graph_compute` (encoding and submitting the
 graph), then `llama.output_extract` and, for recurrent and hybrid models,
-`llama.recurrent_sync`. `llama.synchronize` is the host waiting for the
+`llama.recurrent_sync` after an ubatch with outputs, after the last ubatch, and
+after every ubatch when the scheduler cannot order the next ubatch's inputs
+behind the running graph (several devices, or one that reads host inputs in
+place). `llama.synchronize` is the host waiting for the
 device, and `skippy.sample` and `skippy.token_logprobs` follow. Phase spans
 carry `skippy.native.detail` and one measured value such as
 `skippy.native.tokens` or `skippy.native.nodes`. Compilation appears where it

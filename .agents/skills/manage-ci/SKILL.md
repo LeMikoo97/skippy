@@ -26,7 +26,10 @@ contract; no downstream product's workflow topology applies here.
   or incomplete sections fail. Comments and code examples are not evidence.
   Description edits re-evaluate the gate; re-read the live body before publishing
   success. This validates contributor declarations, not the truth of those
-  declarations; retain CI and review requirements.
+  declarations; retain CI and review requirements. Verified Dependabot
+  dependency-update PRs (same-repository `dependabot/*` branch targeting `main`,
+  authored by the Dependabot bot account ID `49699333`) are exempt because the
+  bot cannot complete human contributor declarations.
 
 - `.github/workflows/ci.yml` owns code checks and package builds. Declarative
   native paths trigger CI on automation, code, package or qualification inputs.
@@ -41,7 +44,8 @@ contract; no downstream product's workflow topology applies here.
   Keep shared Windows/build inputs conservative until platform validation replaces
   the coverage being removed. Main pushes retain conservative source
   checks. Inference, packaging and native main changes select both device
-  smokes; native changes additionally select Graph Contracts. Compare main
+  smokes; native changes additionally select Graph Contracts and the Windows
+  x64 CPU archive, so MSVC-only breaks fail on the merge push. Compare main
   changes since a verified successful ancestor main-push CI run so coalesced
   and failed pushes cannot hide untested inputs. If previous coverage cannot
   be verified, require both device smokes and Graph Contracts. The protected
@@ -86,6 +90,12 @@ contract; no downstream product's workflow topology applies here.
   requires its actual admission/CI/inference jobs, not a fork-controlled job name.
   Its run title is the candidate SHA; GitHub records main in `workflow_run` run
   metadata. Keep aggregate wake routing and concurrency bound to that title.
+- `.github/workflows/deny.yml` runs `just deny` against the RustSec advisory
+  database (policy in `deny.toml`) for both the main and `skippy-api-rs`
+  workspaces on pushes to main, on PRs that touch a manifest, a lockfile or
+  `deny.toml`, and daily for newly published advisories. It builds cargo-deny on
+  a GitHub-hosted runner instead of using a third-party action, and it is not a
+  `PR checks` producer.
 - `.github/workflows/docs.yml` directly validates `docs-site/**` changes on PRs
   and deploys to beta on protected-main pushes. The protected PR aggregate
   expects this workflow when docs paths match. Tagged release validation calls
@@ -103,6 +113,10 @@ contract; no downstream product's workflow topology applies here.
   Only the publisher can promote the verified commit and create its tag together.
   It cannot move an existing tag or publish an incomplete
   artifact matrix. Canary runs leave main, tags, and publication untouched.
+  Stable publications draft with GitHub-generated notes from the newest stable
+  base, and the release_notes job regroups them into Keep a Changelog sections
+  without ever changing the referenced pull-request set; see
+  `.agents/skills/release-notes/SKILL.md`.
 - `.github/workflows/llama-upgrade.yml` keeps control on protected main, prepares
   an immutable candidate and runs existing full CI. It runs nightly at 20:17
   Australia/Sydney (including daylight saving) and on manual dispatch. Resolve
@@ -241,7 +255,10 @@ contract; no downstream product's workflow topology applies here.
   The configured upgrade publisher App is also admitted on same-repository
   upgrade branches targeting main by its immutable bot account ID. Protected
   publisher preflight binds that configured ID to the authenticated App; native
-  jobs receive no App credential. Other bots are not admitted by branch name.
+  jobs receive no App credential. Dependabot dependency-update PRs are admitted
+  on same-repository `dependabot/*` branches targeting main by Dependabot's
+  immutable bot account ID `49699333`. Other bots are not admitted by branch
+  name.
   Dispatch and admission policy run from protected code, never from PR source.
   Fork PRs enter native execution only through `fork-native.yml`, after the
   expected fork `pull_request` CI run succeeds under the repository's required

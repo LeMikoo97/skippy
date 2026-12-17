@@ -25,8 +25,8 @@
 //! every cut over a fixed node set and therefore does not affect the choice.
 //! Minimising a sum, not a maximum, means packing the fastest node to its
 //! memory limit and spilling only what will not fit. That is a different cut:
-//! on the two-mini pair in #1935 the min-max objective chose 12/24, while
-//! min-sum pushes layers onto the faster node.
+//! on the two-mini pair in Mesh-LLM/mesh-llm#1935 the min-max objective chose
+//! 12/24, while min-sum pushes layers onto the faster node.
 //!
 //! This is also why memory-first placement is not already the latency answer.
 //! It fills nodes in *node order*, which is the order the mesh happened to
@@ -348,7 +348,8 @@ mod tests {
         assert_eq!(balanced[0].layer_end, 5);
     }
 
-    /// The finding behind two objectives: on #1935's own pair they disagree.
+    /// The finding behind two objectives: on Mesh-LLM/mesh-llm#1935's own
+    /// pair they disagree.
     ///
     /// Min-max levels the stages so the saturated pipeline cycles faster.
     /// Min-sum pushes layers onto the faster node, because a single request

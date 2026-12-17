@@ -19,6 +19,42 @@ concurrency:
   # Serialize evaluations for one PR commit without replacing a pending run.
   queue: max
 jobs:
+  commit_convention:
+    name: Commit convention
+    # Runs for every pull request regardless of changed paths: a title-only
+    # or documentation-only PR still squash-merges its title onto main, and
+    # `edited` re-runs it when the title changes, so a stale verdict never
+    # survives the title that produced it. The controller itself is unfiltered.
+    if: github.event_name == 'pull_request_target'
+    runs-on: ${{ vars.SKIPPY_DEPOT_RUNNERS_ENABLED == 'true' && 'depot-ubuntu-24.04-4' || 'ubuntu-24.04' }}
+    timeout-minutes: 5
+    steps:
+      # Checked out from main like the aggregate: the job validates PR-authored
+      # text (the title, delivered via the environment), so it only needs the
+      # script itself, and candidate code never executes here.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: main
+          persist-credentials: false
+      - name: Check commit convention
+        env:
+          # Pull-request-authored text reaches the script through the
+          # environment and is never interpolated into the shell.
+          PR_TITLE: ${{ github.event.pull_request.title }}
+        run: |
+          set -euo pipefail
+          # Bootstrap: branches opened before this PR cannot arm the gate —
+          # the script only exists on main once its introduction PR merges.
+          if [[ ! -f scripts/check-conventional-commit.py ]]; then
+            echo "Commit convention gate not armed: scripts/check-conventional-commit.py is not on main yet."
+            echo "It arrives with the pull request that introduces it; nothing to check."
+            exit 0
+          fi
+          # The repository squash-merges, so the pull request title becomes the
+          # commit subject on main and has to satisfy Conventional Commits:
+          # the release-notes classifier reads its type. PR titles are never
+          # git-generated commits, so validation is strict.
+          python3 scripts/check-conventional-commit.py --message "$PR_TITLE"
   aggregate:
     name: Evaluate aggregate PR checks
     if: >-

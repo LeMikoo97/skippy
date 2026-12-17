@@ -6519,7 +6519,7 @@ new file mode 100644
 index 000000000..c6e584621
 --- /dev/null
 +++ b/src/skippy/receipts_readback.cpp
-@@ -0,0 +1,1036 @@
+@@ -0,0 +1,1044 @@
 +// Reading a computed ubatch's receipt tensors back to the host, and reporting
 +// them.
 +//
@@ -6660,7 +6660,11 @@ index 000000000..c6e584621
 +            }
 +            std::string job_error;
 +            try {
-+                ggml_backend_event_synchronize(staged[next.s]);
++                // wait on the copier's own stream: synchronizing the event from
++                // this thread would, on Vulkan, reset the command buffer that
++                // recorded it while the decoding thread records on its pool
++                ggml_backend_event_wait(copier, staged[next.s]);
++                ggml_backend_synchronize(copier);
 +                for (const auto & [start, end] : next.ranges) {
 +                    for (size_t at = start; at < end; at += PIECE) {
 +                        const size_t n = std::min(PIECE, end - at);
@@ -7197,6 +7201,10 @@ index 000000000..c6e584621
 +        transfer = std::move(fresh);
 +    }
 +    const int s = transfer->next_staging;
++    // the copy thread only waits on this event; the ubatch that recorded it
++    // has been reported, so synchronizing it here, on the decoding thread,
++    // does not block and lets the backend reuse what recorded it
++    ggml_backend_event_synchronize(transfer->staged[s]);
 +    ggml_backend_buffer_t & staging = transfer->staging[s];
 +    if (staging == nullptr || ggml_backend_buffer_get_size(staging) < size) {
 +        if (staging != nullptr) {

@@ -54,7 +54,10 @@ pub use completions::{
     CompletionResponse,
 };
 pub use embeddings::{
-    Embedding, EmbeddingInput, EmbeddingOutput, EmbeddingResponse, EmbeddingsRequest,
+    Embedding, EmbeddingInput, EmbeddingOutput, EmbeddingResponse, EmbeddingUsage,
+    EmbeddingsRequest, MAX_EMBEDDING_INPUT_TOKENS, MAX_EMBEDDING_INPUTS,
+    MAX_EMBEDDING_REQUEST_TOKENS, embedding_input_error, resolve_embedding_dimensions,
+    truncate_and_renormalize,
 };
 pub use errors::{
     InferenceError, InferenceErrorKind, already_openai_error, map_upstream_error_body,

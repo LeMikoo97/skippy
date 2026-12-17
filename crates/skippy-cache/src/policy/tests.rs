@@ -1,4 +1,4 @@
-//! Unit and comparison tests for the benefit policy (#1650 first slice).
+//! Unit and comparison tests for the benefit policy.
 
 use super::*;
 use crate::policy::admission::AdmissionDecisionKind;
@@ -233,7 +233,7 @@ fn beats_lru_on_one_shot_pollution_trace() {
     const TOLERANCE: f64 = 0.05;
     let wins_saved = comparison.policy_saved_cost > comparison.lru_saved_cost;
     let wins_written = comparison.policy_bytes_written < comparison.lru_bytes_written;
-    // Strict improvement in at least one dimension (#1650 acceptance).
+    // Strict improvement in at least one dimension.
     assert!(
         wins_saved || wins_written,
         "one-shot pollution @ {capacity}: saved policy={:.1} lru={:.1}, written policy={} lru={} — no strict improvement",
@@ -1029,7 +1029,7 @@ fn admitted_coreference_removal_repairs_the_probation_cap() {
 #[test]
 fn cap_repair_prefers_unpinned_over_older_pinned_probationer() {
     // Older pinned probationer (key 1) must never be selected while the
-    // younger unpinned probationer (key 2) can repair the cap (#1650).
+    // younger unpinned probationer (key 2) can repair the cap.
     let mut policy = BenefitPolicy::new(PolicyConfig {
         probation_byte_budget: 1 << 20,
         ..PolicyConfig::default()

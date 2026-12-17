@@ -158,7 +158,7 @@ fn iteration_samples_reject_duplicate_or_out_of_range_indexes() {
     assert!(collect_iteration_samples(3, 4, &[0, 1, 2, 0], &[1, 2, 3, 4]).is_err());
 }
 
-/// Open a small native session for iteration-batch regression fixtures.
+/// A session without a native handle for batch validation and accounting.
 fn batch_session(terminal_stage: bool, batched_activation_exports: bool) -> StageSession {
     StageSession {
         raw: ptr::null_mut(),
@@ -248,6 +248,106 @@ fn optional_activation_parts_always_run_one_at_a_time() {
         &mut dense,
         Some(&frame)
     )));
+}
+
+fn batch_output(count: usize) -> RawIterationOutput {
+    RawIterationOutput {
+        output_descs: vec![empty_raw_activation_desc(); count],
+        output_payloads: vec![Vec::new(); count],
+        output_bytes: vec![0; count],
+        sampled_output_count: 0,
+        sampled_request_indexes: vec![0; count],
+        predicted_tokens: vec![0; count],
+        score_outputs: Vec::new(),
+    }
+}
+
+fn assert_batch_error(error: anyhow::Error, executed: usize, reason: &str) {
+    let partial = error
+        .downcast_ref::<PartialBatchExecution>()
+        .expect("batch progress");
+    assert_eq!(partial.executed(), executed);
+    assert!(partial.error().to_string().contains(reason), "{error:#}");
+}
+
+#[test]
+fn invalid_second_readout_preserves_both_completed_requests() {
+    let mut first = batch_session(true, true);
+    let mut second = batch_session(true, true);
+    let mut requests = [
+        decode_request(&mut first, None),
+        decode_request(&mut second, None),
+    ];
+    for request in &mut requests {
+        request.phase = IterationBatchPhase::Prefill;
+        request.sample_last = false;
+    }
+    requests[0].token_ids = &[7, 8, 9];
+    let mut outputs = batch_output(2);
+    // The second score is still the NaN sentinel after native success.
+    outputs.score_outputs = vec![vec![-0.5], vec![f32::NAN]];
+    let error = outputs.finish(&mut requests).err().expect("invalid score");
+    assert_eq!((first.token_count, second.token_count), (3, 1));
+    assert_batch_error(error, 2, "invalid log probabilities");
+}
+
+#[test]
+fn invalid_sample_indexes_preserve_all_session_positions() {
+    let mut first = batch_session(true, true);
+    let mut second = batch_session(true, true);
+    let mut requests = [
+        decode_request(&mut first, None),
+        decode_request(&mut second, None),
+    ];
+    let mut outputs = batch_output(2);
+    outputs.sampled_output_count = 2;
+    outputs.sampled_request_indexes = vec![1, 1];
+    let error = outputs
+        .finish(&mut requests)
+        .err()
+        .expect("duplicate sample");
+    assert_eq!((first.token_count, second.token_count), (1, 1));
+    assert_batch_error(error, 2, "duplicate sample");
+}
+
+#[test]
+fn oversized_activation_preserves_the_completed_batch() {
+    let mut session = batch_session(false, true);
+    let mut outputs = batch_output(1);
+    outputs.output_bytes[0] = 1;
+    let error = outputs
+        .finish(&mut [decode_request(&mut session, None)])
+        .err()
+        .expect("oversized frame");
+    assert_eq!(session.token_count, 1);
+    assert_batch_error(error, 1, "exceeds its buffer");
+}
+
+#[test]
+fn serial_readout_includes_only_native_progress_after_the_prefix() {
+    let rejected = PartialBatchExecution::after_prefix(2, anyhow!("rejected before execution"));
+    assert_eq!(rejected.executed(), 2);
+    let completed = PartialBatchExecution::new(1, anyhow!("invalid score"));
+    let error = PartialBatchExecution::after_prefix(2, completed.into());
+    assert_eq!(error.executed(), 3);
+    assert_eq!(error.error().to_string(), "invalid score");
+}
+
+#[test]
+fn count_overflow_reports_full_execution_without_a_partial_update() {
+    let mut first = batch_session(true, true);
+    let mut second = batch_session(true, true);
+    second.token_count = u64::MAX;
+    let mut requests = [
+        decode_request(&mut first, None),
+        decode_request(&mut second, None),
+    ];
+    let error = batch_output(2)
+        .finish(&mut requests)
+        .err()
+        .expect("token count overflow");
+    assert_eq!((first.token_count, second.token_count), (0, u64::MAX));
+    assert_batch_error(error, 2, "session token count overflow");
 }
 
 /// Partial native execution reports exactly which requests completed.

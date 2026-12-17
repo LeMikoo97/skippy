@@ -323,6 +323,20 @@ impl BigHeadModel {
         request: &DecisionRequest,
         provider: &mut dyn HiddenStateProvider,
     ) -> Result<DecisionOutput, DecisionError> {
+        self.decide_with_provider_cancellable(
+            request,
+            provider,
+            super::DecisionCancellation::default(),
+        )
+    }
+
+    pub(super) fn decide_with_provider_cancellable(
+        &self,
+        request: &DecisionRequest,
+        provider: &mut dyn HiddenStateProvider,
+        cancellation: super::DecisionCancellation<'_>,
+    ) -> Result<DecisionOutput, DecisionError> {
+        cancellation.checkpoint()?;
         let mut rendered = render(request, ANSWER_MARKER)?;
         let score_route = self.score_readout.as_ref().and_then(|readout| {
             rendered
@@ -334,6 +348,7 @@ impl BigHeadModel {
         let mut probabilities = Vec::with_capacity(rendered.len());
         let mut input_tokens = 0;
         for (q, hidden) in rendered.iter().zip(states) {
+            cancellation.checkpoint()?;
             if hidden.len() != q.n_options + 1 {
                 return Err(DecisionError::Backend(anyhow::anyhow!(
                     "BigHead expected {} option states + 1 answer state, got {}",
@@ -397,11 +412,20 @@ impl BigHeadModel {
 
 impl DecisionModel for BigHeadModel {
     fn decide(&self, request: &DecisionRequest) -> Result<DecisionOutput, DecisionError> {
+        self.decide_cancellable(request, super::DecisionCancellation::default())
+    }
+
+    fn decide_cancellable(
+        &self,
+        request: &DecisionRequest,
+        cancellation: super::DecisionCancellation<'_>,
+    ) -> Result<DecisionOutput, DecisionError> {
+        cancellation.checkpoint()?;
         let state = self.states.as_ref().ok_or_else(|| self.unavailable())?;
         let mut provider = state.lock().map_err(|_| {
             DecisionError::Backend(anyhow::anyhow!("BigHead provider lock poisoned"))
         })?;
-        self.decide_with_provider(request, provider.as_mut())
+        self.decide_with_provider_cancellable(request, provider.as_mut(), cancellation)
     }
 }
 

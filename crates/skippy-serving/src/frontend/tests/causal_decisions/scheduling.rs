@@ -3,6 +3,7 @@
 use super::*;
 use crate::frontend::iteration_scheduler::iteration_work::PromptStart;
 use crate::frontend::iteration_scheduler::readout::ReadoutIteration;
+use crate::stage_session::{StageSession, StageUsage, StageWork};
 use skippy_inference_api::CancellationToken;
 
 /// Planning with a retained vocabulary reader does not acquire the runtime lock.
@@ -69,6 +70,7 @@ fn causal_decisions_scheduler_batches_and_drains_cancelled_waves() -> Result<()>
         selected_tokens: &selected,
         input: None,
         cancellation: None,
+        reservation: None,
     };
     let outputs = scheduler.execute_readout_wave(ids.iter().map(|id| make(*id)).collect())?;
     assert_eq!(outputs.len(), ids.len());
@@ -85,13 +87,27 @@ fn causal_decisions_scheduler_batches_and_drains_cancelled_waves() -> Result<()>
     }
     let cancellation = CancellationToken::new();
     cancellation.cancel();
+    let positions = tokens.len() as u64;
+    let rejected = Arc::new(StageSession::new(positions));
+    let completed = Arc::new(StageSession::new(positions));
     let mut cancelled = make("cancelled-readout");
     cancelled.cancellation = Some(cancellation);
+    cancelled.reservation = Some(rejected.reserve(StageWork::Prefill(positions))?);
+    let mut admitted = make("admitted-readout");
+    admitted.reservation = Some(completed.reserve(StageWork::Prefill(positions))?);
     let error = scheduler
-        .execute_readout_wave(vec![cancelled, make("admitted-readout")])
+        .execute_readout_wave(vec![cancelled, admitted])
         .err()
         .context("cancelled wave must fail")?;
     assert!(error.to_string().contains("cancelled"));
+    assert_eq!(rejected.close(), StageUsage::default());
+    assert_eq!(
+        completed.close(),
+        StageUsage {
+            prefill: positions,
+            ..Default::default()
+        }
+    );
     let mut runtime = backend.runtime.lock().unwrap();
     assert_eq!(runtime.session_token_count("cancelled-readout"), None);
     assert_eq!(

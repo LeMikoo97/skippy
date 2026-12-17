@@ -1,0 +1,272 @@
+---
+title: Inference receipts
+description: Serve verifiable inference receipts so clients can audit which model and quantization ran.
+---
+
+# Inference receipts
+
+An inference receipt is a signed cryptographic commitment attached to a
+generation turn that lets a client verify a serving node ran the GGUF model and
+quantization it claims. This feature is **experimental** and **off by default**.
+
+Use inference receipts when clients send requests to serving nodes they do not
+fully trust and need evidence that the node did not substitute a smaller model
+or a lower quantization. If you run Skippy inside [Mesh LLM](https://meshllm.cloud),
+see the [Mesh LLM inference receipts guide](https://meshllm.cloud/docs/capabilities/inference-receipts/)
+for peer auditing and trust policy; the backends and receipt capabilities
+available in Mesh depend on the Skippy version that Mesh ships.
+
+Do not confuse an inference receipt with `skippy-serving`'s local generation
+receipt hook, which digests generated token IDs for local lifecycle tracking
+and does not prove which weights computed them.
+
+## Quick start: serve and audit a split
+
+Standalone Skippy issues receipts on binary stage serving
+(`skippy serve --stage-transport binary`). This example splits a local GGUF
+across two stages on one machine, enables receipts on both, audits one turn,
+and rechecks the saved evidence.
+
+1. Plan a two-stage split. Pass `--n-gpu-layers -1` to offload every layer to
+   an audited GPU backend, or omit it (`0`) on CPU-only machines.
+
+   ```console
+   skippy plan-split \
+     --model-path /models/Qwen3-4B-Q8_0.gguf \
+     --worker 127.0.0.1:9400 \
+     --worker 127.0.0.1:9401 \
+     --n-gpu-layers -1 \
+     --output-dir receipt-plan
+   ```
+
+2. Start the downstream stage first with `--receipts`. Downstream stages do not
+   need their own HTTP receipts listener; stage 0 reaches them over the binary
+   stage connection.
+
+   ```console
+   skippy serve \
+     --stage-transport binary \
+     --worker-only \
+     --config receipt-plan/stage-1.json \
+     --receipts
+   ```
+
+3. Start stage 0 with `--receipts-listen` on a loopback address.
+
+   ```console
+   skippy serve \
+     --stage-transport binary \
+     --config receipt-plan/stage-0.json \
+     --bind-addr 127.0.0.1:9337 \
+     --receipts-listen 127.0.0.1:9501
+   ```
+
+   Check each stage's log for a `receipts on:` line before auditing. If a stage
+   cannot issue receipts (for example, because a GPU is present with
+   `--n-gpu-layers 0` and `--op-offload=false` was not set, or on a macOS CPU
+   stage), Skippy logs `Receipts stay off for this model stage` and serves
+   normally without receipts.
+
+4. Audit one turn and save the evidence file. Standalone `skippy serve` does
+   not mount receipt routes on the OpenAI listener, so pass `--receipts`.
+
+   ```console
+   skippy audit-receipt \
+     --api http://127.0.0.1:9337 \
+     --receipts http://127.0.0.1:9501 \
+     --claimed-model /models/Qwen3-4B-Q8_0.gguf \
+     --evidence evidence.json
+   ```
+
+   An honest node ends with `AUDIT PASS` and exit code `0`.
+
+5. Recheck the saved evidence offline against the claimed GGUF.
+
+   ```console
+   skippy recheck-receipt \
+     --evidence evidence.json \
+     --claimed-model /models/Qwen3-4B-Q8_0.gguf
+   ```
+
+## How inference receipts work
+
+```mermaid
+sequenceDiagram
+  participant Client as Client / Auditor
+  participant Stage0 as Stage 0 (API + Receipts)
+  participant Later as Downstream stages
+
+  Client->>Stage0: POST /v1/chat/completions (x-receipt-client-key)
+  Stage0->>Later: Run ubatches & record BLAKE3 leaf digests
+  Later-->>Stage0: Stage Merkle roots
+  Stage0-->>Client: Response + signed receipt (turn_root)
+  Client->>Stage0: POST /receipts/open (VRF challenge + proof)
+  Stage0->>Later: Replay challenged ubatches in scratch context
+  Later-->>Stage0: Opened layer values & Merkle paths
+  Stage0-->>Client: Signed opening (x-receipt-opening-signature)
+  Client->>Stage0: POST /receipts/rows (drawn attention blocks)
+  Stage0-->>Client: Signed K/V rows
+  Note over Client: Verify Merkle paths, weight rows, glue, head & attention on CPU
+```
+
+1. **Client key binding.** The client sends its 32-byte VRF public key in the
+   `x-receipt-client-key` request header (64 hex digits).
+2. **Per-stage recording.** While serving the turn, each stage hashes layer
+   residuals, token-mixing values, and stored KV rows into a BLAKE3 Merkle
+   tree, keeping leaf hashes and a compact replay log rather than full
+   activations. CUDA, ROCm, and Metal compute the BLAKE3 digests on the GPU to
+   minimize host readback.
+3. **Signed turn root.** At the end of the turn, stage 0 collects every stage's
+   Merkle root and binds them with the turn's tokens, client key, optional
+   parent turn root, runtime identity, and sampler statement into a BLAKE3 turn
+   root signed with the node's Ed25519 key. Stage 0 returns this bound receipt
+   in the response's `receipt` field.
+4. **Unpredictable challenge.** Using ECVRF (RFC 9381) over the turn root, the
+   client derives a challenge that neither party can steer: up to 4 layers
+   (weighted by byte size), up to 4 positions per layer, up to 4 sampled head
+   positions, up to 2 attention positions per layer, and up to 2 cached-prefix
+   positions when the turn continued a prefix.
+5. **Scratch-context replay.** Each stage replays only the ubatches covering
+   the challenged positions in a scratch context and returns the opened values,
+   Merkle paths, and attention block partials, signed by stage 0 in
+   `x-receipt-opening-signature`.
+6. **CPU verification.** On its own CPU, the auditor verifies the signatures,
+   Merkle paths, 16 random rows per weight matmul (all rows for MoE routers)
+   against backend-specific rounding profiles, intermediate glue ops, layer 0
+   embeddings, output logits and sampling, and drawn attention blocks.
+
+A request without `x-receipt-client-key` on a standalone split produces an
+unbound receipt accessible only on `--receipts-listen`; `skippy audit-receipt`
+rejects unbound receipts.
+
+### Retention and pinning
+
+Each stage keeps replay logs and receipt records in memory within fixed bounds:
+
+- **Challenge window.** Bound turns stay challengeable for the 10-minute
+  challenge window (plus a 2-second margin, 602 seconds total), with a firm KV
+  pin for the first 12 seconds. During an active opening the pin extends up to
+  20 seconds, and for up to 30 seconds after the opening so the client can
+  fetch attention rows.
+- **Memory caps.** Each stage retains at most 1 GiB of turn replay logs and
+  64 MiB of receipt records (within that budget, at most 256 expired records),
+  plus up to 128 MiB of cached openings. Pinned cells of one client key hold at
+  most half of a KV stream, and all pinned cells at most three quarters; under
+  cache pressure, the oldest lingering pins yield first. If a later request
+  overwrites a turn's KV cells, opening returns `409 Conflict`
+  (`cells_overwritten`).
+
+## Supported backends and requirements
+
+Receipts require measured rounding profiles so the auditor can distinguish
+legitimate backend arithmetic from substituted weights. Skippy currently
+supports receipts on **CPU, CUDA, ROCm, and Metal**. Vulkan and other backends
+have no rounding profiles and do not issue receipts.
+
+When a stage starts with `--receipts` or `--receipts-listen` on an unsupported
+backend, weight type, KV cache type, or environment configuration, the recorder
+stays off, Skippy logs `Receipts stay off for this model stage` with the
+reason, and the stage serves requests normally without receipts.
+
+| Backend | Supported layer weight types | Unsupported output-head types (`output.weight` / tied `token_embd.weight`) | Placement and environment requirements |
+| --- | --- | --- | --- |
+| **CPU** | `F32`, `F16`, `BF16`, `Q8_0`, `Q4_0`, `Q5_0`, `Q2_K`, `Q3_K`, `Q4_K`, `Q5_K`, `Q6_K`, `IQ4_NL`, `IQ4_XS` | None (all supported CPU types work) | If a GPU is present in the runtime, set `op_offload = false` (`--op-offload=false`). Cannot run with a registered BLAS accelerator (such as Accelerate on macOS). |
+| **CUDA** | `F32`, `Q8_0`, `Q4_0`, `Q5_0`, `Q2_K`, `Q3_K`, `Q4_K`, `Q5_K`, `Q6_K`, `IQ4_NL`, `IQ4_XS` | `Q4_K`, `Q5_K` (plus types without layer profiles: `F16`, `BF16`, `Q4_1`, `Q5_1`) | Full stage offload (`--n-gpu-layers -1` or at least `n_layers + 1 - layer_start`), no host-memory MoE experts, and all GPUs in one backend family. |
+| **ROCm** | `F32`, `Q8_0`, `Q4_0`, `Q5_0`, `Q3_K`, `Q4_K`, `Q5_K`, `Q6_K`, `IQ4_NL`, `IQ4_XS` | `Q4_K`, `Q5_K` (plus types without layer profiles: `F16`, `BF16`, `Q2_K`, `Q4_1`, `Q5_1`) | Same full-offload rule as CUDA. `GGML_CUDA_CUBLAS_COMPUTE_TYPE` must stay unset (or `auto`, `f32`, or `fp32`) so it does not override f32 hipBLAS accumulation. |
+| **Metal** | `F32`, `F16`, `BF16`, `Q8_0`, `Q4_0`, `Q4_1`, `Q5_0`, `Q5_1`, `Q2_K`, `Q3_K`, `Q4_K`, `Q5_K`, `Q6_K`, `IQ4_NL`, `IQ4_XS` | `Q4_0`, `Q4_1` | Full stage offload required (`--n-gpu-layers -1` or at least `n_layers + 1 - layer_start`) with no host-memory MoE experts. Because macOS registers Accelerate BLAS, macOS stages issue receipts only on Metal. |
+
+Notes on model and runtime compatibility:
+
+- **Output head vs. layer weights.** Many `Q4_K_M` and `Q5_K_M` GGUF files
+  store `output.weight` as `Q6_K` or `Q8_0`, which is supported on CUDA and
+  ROCm even though `Q4_K`/`Q5_K` output heads are not.
+- **Dense and MoE models.** Both dense and Mixture-of-Experts models are
+  supported. Native MTP heads are supported; the receipt covers the trunk
+  layers that verify each draft, not the MTP head.
+- **Flash Attention and KV cache.** Flash Attention must stay enabled
+  (`--flash-attention`, default `auto`; transposed V caches get no receipt),
+  and both live KV cache types (`kv_cache_type_k` and `kv_cache_type_v`) must
+  use `f16` (the default; while the auditor covers `f16` and `f32` rows, only
+  `f16`, `q8_0`, and `q4_0` are selectable when serving). Quantized KV caches
+  (`q8_0` or `q4_0`) keep receipts off.
+- **Hybrid and recurrent models.** Hybrid attention/recurrent models (such as
+  Qwen3.5) issue receipts on turns starting at position 0, but cannot issue
+  receipts on turns that continue a cached prefix. Purely recurrent models with
+  no attention KV cache fail at startup when receipts are enabled.
+- **Exact runtime match.** A bound receipt records the `skippy-abi` version,
+  `llama.cpp` commit, and patch-queue hash. The auditor must run the exact same
+  Skippy build, or the audit ends with `NO AUDIT`.
+
+## Security, cost, and limitations
+
+### Keep the receipts API private
+
+Openings contain activations derived from the prompt. `--receipts-listen`
+refuses any non-loopback address unless you pass `--receipts-allow-remote`.
+Only expose `--receipts-listen` to trusted auditors, and keep binary stage
+ports private to the stages of the pipeline (the stage port does not
+authenticate peers).
+
+### Serving and opening cost
+
+- **Serving overhead.** Recording runs on every ubatch while receipts are
+  enabled (for both bound and unbound turns) and marks receipt tensors as graph
+  outputs. Measured overhead on two-stage `Qwen3-4B` splits depends heavily on
+  hardware and memory bandwidth: on an RTX 5090 (CUDA), decode was ~1.5% slower
+  and prefill ~3% slower; on an Apple M6 (Metal, with on-GPU BLAKE3 hashing),
+  prefill was 2.1–2.8% slower and decode 1.9–3.0% median (up to 3.5% mean on
+  `Q4_K_M`); on a unified-memory ROCm APU (`gfx1151`), decode was 4–8% slower
+  and prefill 13–44% slower (highest on `Q4_K_M` when `Q6_K` prefill falls back
+  to f32 hipBLAS).
+- **Replay cost.** Openings replay only the ubatches containing challenged
+  positions (plus up to two prefix ubatches for cached continuations) in a
+  scratch context freed after 60 seconds of idle time. Each stage processes one
+  opening or rows request at a time.
+
+### Common issues and open limitations
+
+- **Turns that get no receipt.** A stage serves normally without a `receipt`
+  field when a turn includes image tokens, continues a cached prefix on a
+  hybrid stage, follows a context shift, state load, or KV compaction, exceeds
+  the 1 GiB replay or 64 MiB receipt budget, reuses an active receipt ID, or
+  when a downstream stage was started without `--receipts`. Check stage 0 logs
+  for `receipt <id> not committed:` or query `GET /receipts/{id}`.
+- **Sampling coverage.** Greedy turns and sampled turns using `temperature`,
+  `top_k`, `top_p`, `min_p`, and `reasoning_budget` are verified (sampled turns
+  use the replayable `indexed-v1` draw within a 0.01% RMS draw band). Turns
+  using penalties, grammars, DRY, XTC, mirostat, typical/top-n-sigma sampling,
+  or models with logit soft-capping still verify weights and logits, but skip
+  token-choice judgement. For reasoning budgets, the auditor replays the tags
+  stated by the node and prints them in the report rather than deriving them
+  from the chat template.
+- **Sampled checks and tolerances.** Each audit samples 4 layers, 4 positions
+  per layer, 4 sampled tokens, and 2 positions of any cached prefix rather than
+  every position. Attention combination checks use a loose tolerance that scales
+  with context length (`2e-2` up to ~420 positions, `6.3e-2` at 4,096, `1.8e-1`
+  at 32,768), paired with exact recomputation (`1e-6`) of two drawn 64-position
+  blocks.
+- **No generated-token prefix reuse.** With receipts enabled, repeated greedy
+  requests recompute generated tokens rather than reusing them from cache.
+
+## Serving options reference
+
+All serving receipt flags require `--stage-transport binary`. Use either
+`--receipts` or `--receipts-listen`, never both; the other four flags require
+one of them. The same options work in `--settings` TOML files under
+`[distributed]` using snake case (and via `SKIPPY_SERVE_*` environment
+variables).
+
+| CLI flag | TOML key (`[distributed]`) | Default | Purpose |
+| --- | --- | --- | --- |
+| `--receipts` | `receipts` | `false` | Enable receipts without serving an HTTP receipts API (use on downstream stages). |
+| `--receipts-listen ADDR` | `receipts_listen` | Unset | Enable receipts and serve the stage receipts HTTP API on `ADDR` (use on stage 0). |
+| `--receipts-allow-remote` | `receipts_allow_remote` | `false` | Allow a non-loopback `--receipts-listen` address. |
+| `--receipts-downstream URL` | `receipts_downstream` | Unset | Reach the next stage's receipts API over HTTP instead of the binary stage connection. |
+| `--receipts-claimed-model NAME` | `receipts_claimed_model` | Stage `model_id` | Model identifier embedded in issued receipts (for example `repo@commit/file`). |
+| `--receipts-signing-key FILE` | `receipts_signing_key` | Ephemeral key | Path to a file containing a 64-hex-character Ed25519 signing seed. Without it, a fresh key is generated at each start. |
+
+## Next steps
+
+- [Audit a serving node and recheck saved evidence](/inference-receipts/auditing/)
+- [Inspect the receipt JSON format and HTTP API](/inference-receipts/protocol/)
+- [Full operator and design guide in the repository](https://github.com/Mesh-LLM/skippy/blob/main/docs/RECEIPTS.md) (for deeper internals and troubleshooting; where individual notes in that file lag recent backend additions, this docs site reflects current `main`)

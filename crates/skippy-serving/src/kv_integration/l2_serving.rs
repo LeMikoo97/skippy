@@ -331,6 +331,7 @@ impl KvStageIntegration {
             false
         } else {
             ExactStateAdmissionCredit::acquire(
+                self.exact_state_admission_budget,
                 &self.admission_outstanding,
                 &self.admission_best_effort_outstanding,
                 CaptureAdmission::BestEffort,
@@ -343,7 +344,8 @@ impl KvStageIntegration {
                             payload,
                             extra: ExactStateExtra { kv_desc },
                             namespace: identity.namespace.clone(),
-                            retention_priority: identity.retention_priority(),
+                            retention_priority: identity
+                                .exact_state_retention_priority(CaptureAdmission::BestEffort),
                             token_ids: tokens.to_vec(),
                             l3_fill_claim: None,
                             write_through_l3: false,

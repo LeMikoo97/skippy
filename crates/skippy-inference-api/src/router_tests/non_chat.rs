@@ -87,6 +87,9 @@ async fn embeddings_route_preserves_batch_order_and_usage() {
     assert_eq!(body["data"][1]["embedding"], json!([2.0, -0.5]));
     assert_eq!(body["usage"]["prompt_tokens"], 7);
     assert_eq!(body["usage"]["total_tokens"], 7);
+    // OpenAI's embedding usage has no completion count; an embedding request
+    // generates no tokens.
+    assert!(body["usage"].get("completion_tokens").is_none());
 }
 
 #[tokio::test]
@@ -106,6 +109,71 @@ async fn embeddings_route_returns_openai_error_for_invalid_format() {
     let body = response_body_json(response).await;
     assert_eq!(body["error"]["type"], "invalid_request_error");
     assert_eq!(body["error"]["code"], "invalid_value");
+}
+
+#[tokio::test]
+/// A refused batch names the member, its location, and the limit before the
+/// backend is reached, so a client is not left to bisect the request.
+async fn embeddings_route_names_the_refused_member() {
+    for (input, location) in [
+        (json!(["ok", ""]), "input[1]"),
+        (json!([[1, 2], []]), "input[1]"),
+        (json!([[1, 2], [-3, 4]]), "input[1]"),
+    ] {
+        let response = post_json(
+            "/v1/embeddings",
+            json!({ "model": "embed-model", "input": input }),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{input}");
+        let body = response_body_json(response).await;
+        assert_eq!(body["error"]["type"], "invalid_request_error");
+        assert!(
+            body["error"]["message"]
+                .as_str()
+                .is_some_and(|message| message.contains(location)),
+            "{input}: {body}"
+        );
+        assert_eq!(body["error"]["param"], location);
+    }
+}
+
+#[tokio::test]
+/// OpenAI's request bounds are enforced at the HTTP boundary.
+async fn embeddings_route_enforces_openai_request_bounds() {
+    let oversized = json!({
+        "model": "embed-model",
+        "input": vec!["x"; crate::MAX_EMBEDDING_INPUTS + 1],
+    });
+    let response = post_json("/v1/embeddings", oversized).await;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let body = response_body_json(response).await;
+    assert!(
+        body["error"]["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("2048")),
+        "{body}"
+    );
+}
+
+#[tokio::test]
+/// A body that parses but names a member in the wrong shape keeps the accepted
+/// shapes from `EmbeddingInput`'s deserialization, so the caller can fix the
+/// request, and no untagged-enum detail. A body that is not JSON at all still
+/// gets OpenAI's parse-failure text, which
+/// `broken_json_body_uses_the_openai_parse_failure_message` pins.
+async fn embeddings_route_explains_a_malformed_input_array() {
+    let response = post_json(
+        "/v1/embeddings",
+        json!({ "model": "embed-model", "input": ["text", [1, 2]] }),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let body = response_body_json(response).await;
+    let message = body["error"]["message"].as_str().unwrap_or_default();
+    assert!(message.contains("input"), "{body}");
+    assert!(message.contains("array of strings"), "{body}");
+    assert!(!message.contains("untagged"), "{body}");
 }
 
 #[tokio::test]
@@ -331,4 +399,28 @@ async fn duplicate_audio_model_field_is_rejected() {
                 .contains("duplicate multipart model field")
         );
     }
+}
+
+#[tokio::test]
+/// A syntactically broken body gets OpenAI's parse-failure message; the
+/// framework's own deserialize detail stays out of it.
+async fn broken_json_body_uses_the_openai_parse_failure_message() {
+    let response = router_for(Arc::new(FakeBackend))
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/embeddings")
+                .header("content-type", "application/json")
+                .body(Body::from("{\"model\":"))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let body = response_body_json(response).await;
+    assert_eq!(
+        body["error"]["message"],
+        "We could not parse the JSON body of your request."
+    );
 }

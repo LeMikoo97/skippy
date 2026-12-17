@@ -54,14 +54,23 @@ Generation inputs and allowlists live in two reviewed places:
   Rust-facing discriminant spellings stable.
 
 `build.rs` watches the wrapper headers, the generator, the llama.cpp pin
-(`llama_cpp/upstream.txt`), the patch queue, and the patched-tree
-identity as `rerun-if-changed` inputs, and regenerates on demand:
+(`llama_cpp/upstream.txt`), the patch queue, the patched-tree identity, and
+`LIBCLANG_PATH`/`CLANG_PATH`/`LLVM_CONFIG_PATH` as rerun inputs, and
+regenerates on demand:
 
 | `SKIPPY_FFI_BINDGEN` | Behavior |
 | --- | --- |
 | unset | Compile the committed bindings as-is. No libclang needed. |
-| `regen` | Regenerate the committed bindings in place (write-if-changed). |
-| `check` | Regenerate in memory and fail the build on any diff. CI uses this; `SKIPPY_FFI_BINDGEN_SELFTEST=1` additionally runs a mutation probe proving that narrowing a consumed native struct field changes the generated bindings. |
+| `regen` | Regenerate the committed bindings in place when the canonical ABI differs (write-if-changed), preserving generated doc comments. |
+| `check` | Regenerate in memory and compare canonicalised ABI ASTs (`syn` + `prettyplease` with `#[doc]` stripped) against the committed files. CI uses this; `SKIPPY_FFI_BINDGEN_SELFTEST=1` additionally runs a mutation probe proving that narrowing a consumed native struct field changes the canonical ABI while doc/whitespace edits do not. |
+
+Why `check` compares canonicalised ASTs instead of raw bytes: `libclang`
+versions differ on comment attachment (LLVM 23 started returning doc comments
+for `#define` macros from `clang_Cursor_getRawCommentText` while LLVM 22
+returns `NULL`), and host `rustfmt` versions can differ on line wrapping.
+Stripping `#[doc]` attributes and canonicalising with `prettyplease` lets
+committed `src/bindings/*.rs` keep doc comments while allowing `check` and
+no-op `regen` to pass on any supported LLVM or `rustfmt` release.
 
 Workflow after changing a native header, the pin, or the patch queue:
 
@@ -73,14 +82,14 @@ SKIPPY_FFI_BINDGEN=regen cargo check -p skippy-ffi
 
 Required toolchain for `regen`/`check`:
 
-- `bindgen 0.71` as a build dependency (pinned in `Cargo.lock`; compilation
+- `bindgen 0.73` as a build dependency (pinned in `Cargo.lock`; compilation
   does not need libclang).
 - `libclang` discoverable by `clang-sys`: Xcode or the Command Line Tools on
-  macOS (`/Library/Developer/CommandLineTools/usr/lib/libclang.dylib`), or
-  `llvm-dev`/`libclang-dev` on Debian/Ubuntu. Set `LIBCLANG_PATH` if your
-  install is non-standard.
+  macOS (`/Library/Developer/CommandLineTools/usr/lib/libclang.dylib`), Homebrew
+  LLVM, or `llvm-dev`/`libclang-dev` on Debian/Ubuntu. Set `LIBCLANG_PATH` if
+  your install is non-standard.
 - `rustfmt` on `PATH`. The crate's `rustfmt.toml` pins `edition = "2024"` so
-  bindgen's formatter pass and `cargo fmt` agree byte-for-byte.
+  bindgen's formatter pass and `cargo fmt` agree when regenerating.
 
 Failures name the fix: a stale-binding panic in `check` mode prints the pin
 and patched-tree identity and the exact regen command; a missing prepared

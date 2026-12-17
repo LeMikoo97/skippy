@@ -1,6 +1,7 @@
 """Offline Vulkan device admission and exact-archive release evidence contracts."""
 
 import importlib.util
+import io
 import json
 import os
 import shutil
@@ -167,6 +168,63 @@ class VulkanSdkInstaller(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "pinned SDK"):
                 installer.install("latest")
             download.assert_not_called()
+
+    def test_windows_sharing_violation_does_not_override_installer_result(self):
+        installer = self.installer()
+        _, filename, checksum = installer.PACKAGES["Windows"]
+        real_cleanup = tempfile.TemporaryDirectory.cleanup
+        for failures, exit_code in ((1, 0), (4, 0), (4, 5)):
+            with self.subTest(failures=failures, exit_code=exit_code), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                environment = root / "github-env"
+                path = root / "github-path"
+                remaining_locks = failures
+
+                def cleanup(download):
+                    nonlocal remaining_locks
+                    archive = Path(download.name) / filename
+                    if remaining_locks:
+                        remaining_locks -= 1
+                        error = PermissionError(13, "installer is locked", str(archive))
+                        error.winerror = 32
+                        raise error
+                    real_cleanup(download)
+
+                def command(args, **kwargs):
+                    if args[0] == "curl":
+                        Path(args[args.index("--output") + 1]).write_bytes(b"installer")
+                    elif args[-1] == "install":
+                        if exit_code:
+                            raise subprocess.CalledProcessError(exit_code, args)
+                        sdk = Path(args[args.index("--root") + 1])
+                        for relative in ("Bin/glslc.exe", "include/vulkan/vulkan_core.h"):
+                            installed = sdk / relative
+                            installed.parent.mkdir(parents=True, exist_ok=True)
+                            installed.touch()
+                    else:
+                        self.assertEqual(Path(args[0]).name, "glslc.exe")
+                        self.assertEqual(args[1:], ["--version"])
+
+                with (patch.dict(os.environ, RUNNER_TEMP=directory,
+                                 GITHUB_ENV=str(environment), GITHUB_PATH=str(path)),
+                      patch.object(installer.platform, "system", return_value="Windows"),
+                      patch.object(installer.platform, "machine", return_value="AMD64"),
+                      patch.object(installer, "command", side_effect=command),
+                      patch.object(installer, "digest", return_value=checksum),
+                      patch.object(tempfile.TemporaryDirectory, "cleanup", cleanup),
+                      patch.object(installer.time, "sleep"),
+                      patch("sys.stderr", new_callable=io.StringIO) as diagnostics):
+                    if exit_code:
+                        with self.assertRaises(subprocess.CalledProcessError) as failed:
+                            installer.install(installer.VERSION)
+                        self.assertEqual(failed.exception.returncode, exit_code)
+                        self.assertFalse(environment.exists())
+                    else:
+                        installer.install(installer.VERSION)
+                        self.assertIn(f"SKIPPY_VULKAN_SDK_VERSION={installer.VERSION}", environment.read_text())
+                        self.assertEqual(Path(path.read_text().strip()).name, "Bin")
+                    self.assertEqual(bool(list(root.glob("skippy-vulkan-download-*"))), failures == 4)
+                    self.assertEqual("runner cleanup will remove" in diagnostics.getvalue(), failures == 4)
 
 
 if __name__ == "__main__":

@@ -2,7 +2,8 @@
 
 use super::*;
 
-// Exact post-93 state from the base.en/MTL0/400 ms reproduction of issue #2779.
+// Exact post-93 state from the base.en/MTL0/400 ms reproduction of
+// Mesh-LLM/mesh-llm#2779.
 // Model revision: 5359861c739e955e79d9a303bcbc70fb988958b1.
 // Model SHA256: a03779c86df3323075f5e796cb2ce5029f00ec8869eee3fdfb897afe36c6d002.
 // JFK upstream revision: 231638a0717b7822784297e5980965ffcec05810.

@@ -25,7 +25,7 @@ fn exact_state_retention_floor_survives_a_hard_cap_blind_to_recurrent_state() {
             pending(
                 &format!("session-{index}"),
                 &[1, index + 2],
-                &distinct_payload(index as u8, 32),
+                &distinct_payload(index as u16, 32),
                 &budget,
             ),
         )
@@ -45,22 +45,22 @@ fn exact_state_retention_floor_survives_a_hard_cap_blind_to_recurrent_state() {
 }
 
 /// Payload bytes that dedupe into distinct 4-byte blocks per `seed`.
-///
-/// Seeds 0..7 map to disjoint 32-byte ranges: a wrapped `seed * 64` used to
-/// alias seed 4 onto seed 0, which deduped the fifth snapshot's blocks and
-/// removed the byte pressure this helper exists to create.
-fn distinct_payload(seed: u8, len: usize) -> Vec<u8> {
-    let base = (seed % 4) * 64 + 32 * (seed / 4);
-    (0..len)
-        .map(|offset| base.wrapping_add(offset as u8))
-        .collect()
+fn distinct_payload(seed: u16, len: usize) -> Vec<u8> {
+    let mut out = Vec::with_capacity(len);
+    let [lo, hi] = seed.to_le_bytes();
+    for block in 0..len.div_ceil(4) {
+        let [blo, bhi] = (block as u16).to_le_bytes();
+        out.extend_from_slice(&[lo, hi, blo, bhi]);
+    }
+    out.truncate(len);
+    out
 }
 
 fn store_sessions(
     radix: &Mutex<UnifiedRadixCache<RadixResidentEntry, RadixExactEntry>>,
     blobs: &Mutex<CacheBlobStore>,
     limits: ExactStateByteLimits,
-    sessions: &[(&str, &[i32], u8)],
+    sessions: &[(&str, &[i32], u16)],
 ) {
     let budget = StorageBudget::new();
     for (page, tokens, seed) in sessions {
@@ -75,6 +75,171 @@ fn store_sessions(
         )
         .unwrap();
     }
+}
+
+fn store_with_retention(
+    radix: &Mutex<UnifiedRadixCache<RadixResidentEntry, RadixExactEntry>>,
+    blobs: &Mutex<CacheBlobStore>,
+    max_entries: usize,
+    limits: ExactStateByteLimits,
+    entries: &[(
+        &str,
+        &[i32],
+        u16,
+        crate::kv_integration::ExactStateRetentionPriority,
+    )],
+) {
+    let budget = StorageBudget::new();
+    for (page, tokens, seed, retention_priority) in entries {
+        let mut record = pending(page, tokens, &distinct_payload(*seed, 32), &budget);
+        record.retention_priority = *retention_priority;
+        store_exact_radix_record(radix, blobs, max_entries, limits, None, None, record).unwrap();
+    }
+}
+
+fn priority(
+    tier: skippy_inference_api::InferenceRequestTier,
+    capture: crate::kv_integration::CaptureAdmission,
+) -> crate::kv_integration::ExactStateRetentionPriority {
+    crate::kv_integration::ExactStateRetentionPriority::new(tier, capture)
+}
+
+#[test]
+fn post_decode_continuations_leave_before_shared_boundaries_under_entry_pressure() {
+    use crate::kv_integration::CaptureAdmission::{BestEffort, Continuation};
+    use skippy_inference_api::InferenceRequestTier::Local;
+
+    let radix = Mutex::new(UnifiedRadixCache::new());
+    let blobs = Mutex::new(CacheBlobStore::new(4));
+    store_with_retention(
+        &radix,
+        &blobs,
+        3,
+        limits(0, 0),
+        &[
+            ("shared", &[1, 2], 0, priority(Local, BestEffort)),
+            ("a-decode", &[1, 2, 3], 1, priority(Local, Continuation)),
+            ("b-decode", &[1, 2, 4], 2, priority(Local, Continuation)),
+            ("c-decode", &[1, 2, 5], 3, priority(Local, Continuation)),
+        ],
+    );
+    let mut radix = radix.lock().unwrap();
+    assert!(
+        radix.lookup_recurrent("model", &[1, 2, 6]).is_some(),
+        "a sibling branching at the shared boundary must still hit it"
+    );
+    assert!(
+        radix.recurrent_exact("model", &[1, 2, 3]).is_none(),
+        "the oldest continuation leaves first"
+    );
+    for tokens in [&[1, 2, 4][..], &[1, 2, 5]] {
+        assert!(radix.recurrent_exact("model", tokens).is_some());
+    }
+}
+
+#[test]
+fn post_decode_continuations_leave_before_shared_boundaries_under_byte_pressure() {
+    use crate::kv_integration::CaptureAdmission::{BestEffort, Continuation};
+    use skippy_inference_api::InferenceRequestTier::Local;
+
+    let radix = Mutex::new(UnifiedRadixCache::new());
+    let blobs = Mutex::new(CacheBlobStore::new(4));
+    // An explicit ceiling of three snapshots. The hard pass reclaims
+    // superseded checkpoints first; the boundary and its first continuation
+    // are both superseded by the longer continuation.
+    let ceiling = ExactStateByteLimits {
+        soft_bytes: 0,
+        hard_bytes: 3 * 32,
+        hard_is_explicit: true,
+    };
+    store_with_retention(
+        &radix,
+        &blobs,
+        512,
+        ceiling,
+        &[
+            ("shared", &[1, 2], 0, priority(Local, BestEffort)),
+            ("a-decode", &[1, 2, 3], 1, priority(Local, Continuation)),
+            (
+                "a-decode-2",
+                &[1, 2, 3, 4],
+                2,
+                priority(Local, Continuation),
+            ),
+            ("b", &[7, 8], 3, priority(Local, Continuation)),
+        ],
+    );
+    let mut radix = radix.lock().unwrap();
+    assert!(
+        radix.lookup_recurrent("model", &[1, 2, 6]).is_some(),
+        "the superseded shared boundary survives"
+    );
+    assert!(
+        radix.recurrent_exact("model", &[1, 2, 3]).is_none(),
+        "the superseded continuation is reclaimed first"
+    );
+    assert_eq!(blobs.lock().unwrap().physical_bytes(), 3 * 32);
+}
+
+#[test]
+fn combined_tier_and_capture_retention_orders_eviction_under_entry_and_byte_pressure() {
+    use crate::kv_integration::CaptureAdmission::{BestEffort, Continuation};
+    use skippy_inference_api::InferenceRequestTier::{Local, Mesh, Trusted};
+
+    let radix = Mutex::new(UnifiedRadixCache::new());
+    let blobs = Mutex::new(CacheBlobStore::new(4));
+    store_with_retention(
+        &radix,
+        &blobs,
+        3,
+        limits(0, 0),
+        &[
+            ("mesh-shared", &[1, 2], 0, priority(Mesh, BestEffort)),
+            ("local-cont", &[3, 4], 1, priority(Local, Continuation)),
+            ("trusted-shared", &[5, 6], 2, priority(Trusted, BestEffort)),
+            ("local-shared", &[7, 8], 3, priority(Local, BestEffort)),
+        ],
+    );
+    {
+        let mut radix = radix.lock().unwrap();
+        assert!(
+            radix.recurrent_exact("model", &[1, 2]).is_none(),
+            "mesh shared boundary leaves before higher-tier continuations"
+        );
+        for tokens in [&[3, 4][..], &[5, 6], &[7, 8]] {
+            assert!(radix.recurrent_exact("model", tokens).is_some());
+        }
+    }
+
+    let radix = Mutex::new(UnifiedRadixCache::new());
+    let blobs = Mutex::new(CacheBlobStore::new(4));
+    let ceiling = ExactStateByteLimits {
+        soft_bytes: 0,
+        hard_bytes: 3 * 32,
+        hard_is_explicit: true,
+    };
+    store_with_retention(
+        &radix,
+        &blobs,
+        512,
+        ceiling,
+        &[
+            ("local-cont", &[1, 2], 0, priority(Local, Continuation)),
+            ("local-decode", &[1, 2, 3], 1, priority(Local, Continuation)),
+            ("mesh-shared", &[5, 6], 2, priority(Mesh, BestEffort)),
+            ("mesh-decode", &[5, 6, 7], 3, priority(Mesh, Continuation)),
+        ],
+    );
+    let mut radix = radix.lock().unwrap();
+    assert!(
+        radix.recurrent_exact("model", &[5, 6]).is_none(),
+        "superseded mesh shared boundary leaves before superseded local continuation"
+    );
+    assert!(
+        radix.recurrent_exact("model", &[1, 2]).is_some(),
+        "local continuation survives ahead of lower-tier shared boundary"
+    );
+    assert_eq!(blobs.lock().unwrap().physical_bytes(), 3 * 32);
 }
 
 #[test]
@@ -307,4 +472,141 @@ fn soft_pressure_keeps_a_branch_point_sibling_conversations_still_match() {
         radix.lookup_recurrent("model", &[1, 2, 6]).is_some(),
         "a sibling branch diverging at the shared prefix must still hit it"
     );
+}
+
+#[test]
+fn checkpoint_budget_floor_retains_more_than_sixteen_branch_points_under_soft_pressure() {
+    use crate::kv_integration::CaptureAdmission::{BestEffort, Continuation};
+    use skippy_inference_api::InferenceRequestTier::Local;
+
+    let checkpoint_budget = 20 * 32;
+    let floored = super::super::exact_state_limits::exact_state_byte_limits(
+        10,
+        None,
+        None,
+        Some(checkpoint_budget),
+    );
+    assert_eq!(floored.hard_bytes, checkpoint_budget);
+
+    let radix = Mutex::new(UnifiedRadixCache::new());
+    let blobs = Mutex::new(CacheBlobStore::new(4));
+    let budget = StorageBudget::new();
+    let mut seed = 0_u16;
+    let mut store = |page: &str, tokens: &[i32], capture| {
+        let mut record = pending(page, tokens, &distinct_payload(seed, 32), &budget);
+        seed += 1;
+        record.retention_priority = priority(Local, capture);
+        store_exact_radix_record(&radix, &blobs, 512, floored, None, None, record).unwrap();
+    };
+
+    for depth in 2..=17 {
+        let prefix: Vec<i32> = (1..=depth).collect();
+        store(&format!("shared-{depth}"), &prefix, BestEffort);
+    }
+    let leaf1: Vec<i32> = (1..=18).collect();
+    store("leaf-1", &leaf1, Continuation);
+    for branch in [101, 102, 103] {
+        let mut tokens: Vec<i32> = (1..=17).collect();
+        tokens.push(branch);
+        store(&format!("leaf-{branch}"), &tokens, Continuation);
+    }
+
+    assert_eq!(radix.lock().unwrap().stats().recurrent_entries, 20);
+    assert_eq!(blobs.lock().unwrap().physical_bytes(), checkpoint_budget);
+
+    let mut extended = leaf1.clone();
+    extended.push(104);
+    store("leaf-1-extended", &extended, Continuation);
+
+    assert_eq!(blobs.lock().unwrap().physical_bytes(), checkpoint_budget);
+    let mut radix = radix.lock().unwrap();
+    assert_eq!(radix.stats().recurrent_entries, 20);
+    assert!(
+        radix.recurrent_exact("model", &leaf1).is_none(),
+        "superseded continuation leaves before shared branch points"
+    );
+    let mut sibling: Vec<i32> = (1..=17).collect();
+    sibling.push(999);
+    assert_eq!(
+        radix
+            .lookup_recurrent("model", &sibling)
+            .unwrap()
+            .stored_tokens
+            .len(),
+        17
+    );
+}
+
+#[test]
+fn request_tier_ordering_holds_past_sixteen_entries_under_c16_and_pool_pressure() {
+    use crate::kv_integration::CaptureAdmission::{BestEffort, Continuation};
+    use skippy_inference_api::InferenceRequestTier::{Local, Mesh, Trusted};
+
+    let budget_limits =
+        super::super::exact_state_limits::exact_state_byte_limits(20 * 32, None, None, None);
+    let radix = Mutex::new(UnifiedRadixCache::new());
+    let blobs = Mutex::new(CacheBlobStore::new(4));
+    let mut entries: Vec<(
+        String,
+        Vec<i32>,
+        u16,
+        crate::kv_integration::ExactStateRetentionPriority,
+    )> = Vec::new();
+    let mut seed = 0_u16;
+
+    // Insert higher-tier families first so Local entries are oldest under LRU tie-breaking.
+    for family in 1..=9 {
+        entries.push((
+            format!("local-shared-{family}"),
+            vec![family, 1],
+            seed,
+            priority(Local, BestEffort),
+        ));
+        seed += 1;
+        entries.push((
+            format!("local-cont-{family}"),
+            vec![family, 1, 2],
+            seed,
+            priority(Local, Continuation),
+        ));
+        seed += 1;
+    }
+    for (name, tokens, tier, capture) in [
+        ("trusted-shared", vec![10, 1], Trusted, BestEffort),
+        ("trusted-cont-old", vec![10, 1, 2], Trusted, Continuation),
+        ("trusted-cont-new", vec![11, 1], Trusted, Continuation),
+        ("mesh-shared", vec![13, 1], Mesh, BestEffort),
+        ("mesh-cont-old", vec![13, 1, 2], Mesh, Continuation),
+        ("mesh-cont-new", vec![14, 1], Mesh, Continuation),
+    ] {
+        entries.push((name.to_string(), tokens, seed, priority(tier, capture)));
+        seed += 1;
+    }
+
+    let borrowed: Vec<(
+        &str,
+        &[i32],
+        u16,
+        crate::kv_integration::ExactStateRetentionPriority,
+    )> = entries
+        .iter()
+        .map(|(name, tokens, s, p)| (name.as_str(), tokens.as_slice(), *s, *p))
+        .collect();
+    store_with_retention(&radix, &blobs, 512, budget_limits, &borrowed);
+
+    let mut radix = radix.lock().unwrap();
+    assert_eq!(radix.stats().recurrent_entries, 20);
+    assert_eq!(blobs.lock().unwrap().physical_bytes(), 20 * 32);
+    for family in 1..=9 {
+        assert!(radix.recurrent_exact("model", &[family, 1]).is_some());
+        assert!(radix.recurrent_exact("model", &[family, 1, 2]).is_some());
+    }
+    assert!(radix.recurrent_exact("model", &[10, 1]).is_some());
+    assert!(radix.recurrent_exact("model", &[11, 1]).is_some());
+    for evicted in [&[10, 1, 2][..], &[13, 1], &[13, 1, 2], &[14, 1]] {
+        assert!(
+            radix.recurrent_exact("model", evicted).is_none(),
+            "lower-tier or colder continuation {evicted:?} must leave first"
+        );
+    }
 }

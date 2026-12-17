@@ -2,7 +2,8 @@
 
 The input contains one measurement per run, configuration, workload, and metric.
 A reference value comes from the pinned Hugging Face snapshot. Qualification
-supplies the verdict after applying the configured tolerance.
+supplies the verdict after applying the configured tolerance or, for nightly
+runs, the series' noise band.
 """
 
 from datetime import datetime, timezone
@@ -38,6 +39,8 @@ VERDICTS = {
     "regressed": "Regression",
     "improved": "Improvement",
     "inconclusive": "Inconclusive",
+    "noise": "Within noise",
+    "unconfirmed": "Unconfirmed regression",
 }
 SHA = re.compile(r"[0-9a-f]{40}")
 HTTPS = re.compile(r"https://[a-zA-Z0-9.-]+[/a-zA-Z0-9_.~%?&=#:+-]*")
@@ -99,6 +102,16 @@ def delta(metric, current, reference):
         unit = METRICS[metric][1]
         return f"{difference:+,.2f}" + (f" {unit}" if unit else "")
     return f"{(difference / reference) * 100:+.2f}%"
+
+
+def noise_band(row):
+    band = row.get("noise_band")
+    if band is None:
+        return UNAVAILABLE
+    changes = f'{band["changes"]} change' + ("" if band["changes"] == 1 else "s")
+    if band["band"] is None:
+        return f"Too little history ({changes})"
+    return f'±{number(band["band"]) * 100:.2f}% from {changes}'
 
 
 def comparison(row):
@@ -186,6 +199,7 @@ def run_sections(run, heading, charts=(), *, show_baseline_link=True):
     workloads = {}
     updates = []
     seen = set()
+    bands = any("noise_band" in row for config in run["configurations"] for row in config["metrics"])
     for config in run["configurations"]:
         for row in config["metrics"]:
             workload, config_id, metric = row["workload"], config["id"], row["metric"]
@@ -194,7 +208,10 @@ def run_sections(run, heading, charts=(), *, show_baseline_link=True):
                 raise ValueError(f"duplicate qualification measurement: {key!r}")
             seen.add(key)
             display_config = plain(configuration_label(config_id))
-            workloads.setdefault(workload, []).append([display_config, *comparison(row)])
+            cells = comparison(row)
+            if bands:
+                cells.insert(-1, noise_band(row))
+            workloads.setdefault(workload, []).append([display_config, *cells])
             if row.get("baseline_update"):
                 if run.get("published") is not True or config["outcome"] != "passed":
                     raise ValueError("baseline updates require a published run and passing configuration")
@@ -207,7 +224,7 @@ def run_sections(run, heading, charts=(), *, show_baseline_link=True):
         sections.extend([
             "", f"{heading} {plain(workload_label(workload))}", "",
             *table(["Configuration", "Metric", "This run", "Saved baseline", "Baseline commit",
-                    "Change vs saved", "Comparison"], rows),
+                    "Change vs saved", *(["Noise band"] if bands else []), "Comparison"], rows),
         ])
     if updates:
         sections.extend([
@@ -351,8 +368,13 @@ def dataset_card(report, charts=None):
         "Changes are signed differences from the reference. Higher throughput and lower latency "
         "are favorable. Request error rate changes are shown in percentage points.",
         "",
-        "Qualification compares each measurement with the saved baseline using the configured "
-        "tolerance. The baseline advances when the result meets the improvement threshold.",
+        "Qualification compares each measurement with the saved baseline. Nightly runs judge "
+        "each change against its noise band, derived from that series' recent night-to-night "
+        "changes and never narrower than the configured tolerance; the run note states the "
+        "exact rule. Changes beyond the tolerance but inside the band are shown as within "
+        "noise. A regression beyond the band fails only when the previous nightly also "
+        "exceeded it, and series with too little history are reported without failing. "
+        "The baseline advances when an improvement exceeds the band.",
         "",
     ])
     links = []

@@ -62,6 +62,8 @@ native_symbols! {
     SKIPPY_EMIT_UNLOAD_EVENT = skippy_emit_unload_event,
     SKIPPY_MODEL_WORKLOAD_INFO_V1 = skippy_model_workload_info_v1,
     SKIPPY_SESSION_EMBED = skippy_session_embed,
+    SKIPPY_SESSION_EMBED_BATCH = skippy_session_embed_batch,
+    SKIPPY_SESSION_EMBED_BATCH_CAPACITY = skippy_session_embed_batch_capacity,
     SKIPPY_SESSION_RERANK = skippy_session_rerank,
     SKIPPY_SESSION_ENCODE_PROMPT = skippy_session_encode_prompt,
     SKIPPY_LAYA_MODEL_OPEN = skippy_laya_model_open,

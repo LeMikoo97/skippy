@@ -20,7 +20,7 @@ fs2 = "0.4"
 libc = "0.2.183"
 serde.workspace = true
 serde_json.workspace = true
-skippy-protocol = { path = "../skippy-protocol", version = "0.80.0"  }
+skippy-protocol = { path = "../skippy-protocol", version = "0.80.0", default-features = false }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.101", features = [
@@ -33,7 +33,7 @@ windows-sys = { version = "0.101", features = [
 ] }
 
 [features]
-# Evidence-only CubeCL spike (#1652): nothing in the library links CubeCL
+# Evidence-only CubeCL spike: nothing in the library links CubeCL
 # unless this feature is on. The example is excluded from default builds.
 cachegen-spike = ["dep:cubecl", "cubecl/cpu", "cubecl/wgpu"]
 

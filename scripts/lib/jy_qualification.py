@@ -30,7 +30,7 @@ def transient(error):
         return error.status in TRANSIENT_HTTP_STATUSES
     if isinstance(error, URLError):
         return isinstance(error.reason, (ConnectionError, TimeoutError))
-    return isinstance(error, (ConnectionError, TimeoutError, IncompleteRead))
+    return isinstance(error, (ConnectionError, TimeoutError, IncompleteRead, json.JSONDecodeError))
 
 
 def backoff(attempt, error=None):
@@ -99,7 +99,8 @@ class Pilot:
         for attempt in count():
             try:
                 return self.sign_in()
-            except (ConnectionError, TimeoutError, IncompleteRead, URLError, PilotHTTPError) as error:
+            except (ConnectionError, TimeoutError, IncompleteRead, URLError, PilotHTTPError,
+                    json.JSONDecodeError) as error:
                 delay = backoff(attempt, error)
                 if not transient(error) or time.monotonic() + delay >= until:
                     raise
@@ -148,7 +149,8 @@ class Pilot:
                 raise TimeoutError(f"JY status read deadline expired for {path}")
             try:
                 return self.request(method, path, body, token, timeout=timeout)
-            except (ConnectionError, TimeoutError, IncompleteRead, URLError, PilotHTTPError) as error:
+            except (ConnectionError, TimeoutError, IncompleteRead, URLError, PilotHTTPError,
+                    json.JSONDecodeError) as error:
                 # An expired session is renewed once; the key never changes.
                 if (isinstance(error, PilotHTTPError) and error.status == 401
                         and not signed_in_again and "JIANYANG_API_KEY" not in os.environ):

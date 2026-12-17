@@ -132,6 +132,13 @@ struct RuntimeLaneSession {
     resident_prefix: Option<ResidentLanePrefix>,
 }
 
+/// An execution lane taken for a job that ends within one call, with whether
+/// the idle pool lent it.
+struct BorrowedLane {
+    lane: RuntimeLaneSession,
+    from_pool: bool,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RuntimeSessionLaneStats {
     pub index: usize,
@@ -225,6 +232,28 @@ impl RuntimeState {
             u64::try_from(token_ids.len()).context("embedding token count exceeds u64")?,
         );
         Ok(embedding)
+    }
+
+    /// Report how many inputs and tokens one packed embedding decode admits.
+    pub fn embed_batch_limits(&mut self, session_id: &str) -> Result<(usize, usize)> {
+        self.session(session_id)?.embed_batch_limits()
+    }
+
+    /// Execute a packed embedding decode in the caller's owned session and
+    /// account every token it consumed.
+    pub fn embed_batch(
+        &mut self,
+        session_id: &str,
+        inputs: &[&[i32]],
+        dimensions: usize,
+    ) -> Result<Vec<Vec<f32>>> {
+        let embeddings = self.session(session_id)?.embed_batch(inputs, dimensions)?;
+        let tokens = inputs.iter().map(|input| input.len()).sum::<usize>();
+        self.session_token_counts.insert(
+            session_id.to_string(),
+            u64::try_from(tokens).context("embedding token count exceeds u64")?,
+        );
+        Ok(embeddings)
     }
 
     /// Score one query-document pair and update its session's token accounting.
@@ -360,6 +389,11 @@ impl RuntimeState {
 
     pub(crate) fn active_session_count(&self) -> usize {
         self.sessions.len()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn active_session_id(&self) -> Option<String> {
+        self.sessions.keys().next().cloned()
     }
 
     #[cfg(test)]

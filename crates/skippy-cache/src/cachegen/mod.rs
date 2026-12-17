@@ -1,5 +1,5 @@
 //! CacheGen experiments and the pinned LMCache-compatible CPU reference
-//! used by the acceptance gate in #1652.
+//! used by the acceptance gate in Mesh-LLM/mesh-llm#1652.
 //!
 //! [`lmcache`] owns the active reference algorithm. [`container`], [`reference`],
 //! and [`rans`] retain the earlier simplified prototype and its historical

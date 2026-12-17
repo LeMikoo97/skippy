@@ -530,6 +530,87 @@ class RewriterReport(unittest.TestCase):
                                      "--graph-verify-result", "skipped")
         self.assertEqual(result.returncode, 0, result.stderr)
 
+    def write_refusing_report(self, directory):
+        report = directory / "report.json"
+        report.write_text(json.dumps({
+            "builders": [{
+                "verdict": "unsupported_shape", "file": "src/models/m.cpp",
+                "constructor": "m::graph::graph(const llm_graph_params &)",
+                "unsupported_reason": "cannot prove the delegated visit counter",
+            }],
+            "summary": {"unsupported_shape": 1, "error": 0},
+        }))
+        return report
+
+    def write_whole_model_report(self, directory, scope_evidence, execution_scope):
+        report = directory / "report.json"
+        report.write_text(json.dumps({
+            "builders": [{
+                "verdict": "supported_whole_model", "file": "src/models/m.cpp",
+                "constructor": "m::graph::graph(const llm_graph_params &)",
+                "proof": {"execution_scope": execution_scope,
+                          "scope_evidence": scope_evidence},
+            }],
+            "summary": {"supported_whole_model": 1, "error": 0},
+        }))
+        return report
+
+    def test_a_whole_model_verdict_requires_its_sequential_domain_proof(self):
+        # "supported" with no edits is indistinguishable from a generator
+        # that quietly gave up, so a whole-model verdict must carry the
+        # proof the rewriter established, whatever its scope claims.
+        for scope, evidence in (("final_stage_sidecar", []),
+                                ("multiple_sequential_layer_domains", []),
+                                ("multiple_sequential_layer_domains", ["", "  "])):
+            with self.subTest(scope=scope, evidence=evidence):
+                with tempfile.TemporaryDirectory() as tmp:
+                    report = self.write_whole_model_report(Path(tmp), evidence, scope)
+                    result = self.run_report("--report", str(report))
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("whole-model verdict without sequential-domain proof",
+                              result.stderr)
+
+    def test_a_proven_whole_model_verdict_passes_the_gate(self):
+        # hrm-text and metis16 delegate their layer domains and intervene on
+        # the carried activation between invocations, so they cannot carry
+        # block boundaries. The rewriter proves that intervention itself;
+        # the proven verdict passes like any other supported builder.
+        with tempfile.TemporaryDirectory() as tmp:
+            report = self.write_whole_model_report(
+                Path(tmp),
+                ["lps", "intervened_domain_activation: m::graph::build_stack is re-entered "
+                       "with ggml_add(ctx0, zH, zL) instead of the previous domain's exit"],
+                "multiple_sequential_layer_domains")
+            result = self.run_report("--report", str(report))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('"supported_whole_model": 1', result.stdout)
+
+    def test_there_is_no_exemption_path(self):
+        # A refusal must be fixed in the rewriter, never waived: no flag or
+        # file may admit a builder whose block boundaries could not be proven.
+        with tempfile.TemporaryDirectory() as tmp:
+            report = self.write_refusing_report(Path(tmp))
+            exemption = Path(tmp) / "whole-model-builders.json"
+            exemption.write_text(json.dumps({"builders": [{
+                "file": "src/models/m.cpp",
+                "constructor": "m::graph::graph(const llm_graph_params &)",
+                "unsupported_reason": "cannot prove the delegated visit counter",
+            }]}))
+            # Neither the report gate nor the generator takes one.
+            for script, flag in (("rewriter-report.py", "--allowlist"),
+                                 ("generate-skippy-family-patch.py", "--whole-model-allowlist")):
+                with self.subTest(script=script):
+                    offered = subprocess.run(
+                        [sys.executable, str(SCRIPTS / script), flag, str(exemption)],
+                        capture_output=True, text=True, cwd=SCRIPTS)
+                    # argparse prints its usage before failing: the flag is
+                    # not offered at all, whatever else the invocation lacks.
+                    self.assertEqual(offered.returncode, 2, offered.stderr)
+                    self.assertNotIn(flag, offered.stderr)
+            result = self.run_report("--report", str(report))
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("rewriter refused decoder builders", result.stderr)
+
 
 class CargoDownloadsCache(unittest.TestCase):
     """The ~/.cargo downloads cache must not cross filesystem layouts."""

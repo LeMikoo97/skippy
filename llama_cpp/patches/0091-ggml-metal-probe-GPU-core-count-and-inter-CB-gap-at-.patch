@@ -1,0 +1,320 @@
+From 401cb15fefdb8bceed1aa0cc55fd60f23756a462 Mon Sep 17 00:00:00 2001
+From: Skippy CI <ci@skippy.local>
+Date: Mon, 7 Dec 2026 17:01:21 +1100
+Subject: [PATCH] ggml-metal: probe GPU core count and inter-CB gap at device
+ init
+
+---
+ ggml/include/ggml-metal.h                |  10 ++
+ ggml/src/ggml-metal/ggml-metal-context.h |   2 +
+ ggml/src/ggml-metal/ggml-metal-context.m |   4 +
+ ggml/src/ggml-metal/ggml-metal-device.h  |   5 +-
+ ggml/src/ggml-metal/ggml-metal-device.m  | 179 ++++++++++++++++++++++-
+ ggml/src/ggml-metal/ggml-metal.cpp       |  22 +++
+ 6 files changed, 220 insertions(+), 2 deletions(-)
+
+diff --git a/ggml/include/ggml-metal.h b/ggml/include/ggml-metal.h
+index 433838f0d6d68d1fffabbe18a23e3c2bca3ee2fc..6ebb860dfe78d62ae0a757447209c2f5ffa3bd5b 100644
+--- a/ggml/include/ggml-metal.h
++++ b/ggml/include/ggml-metal.h
+@@ -54,6 +54,16 @@ GGML_BACKEND_API bool ggml_backend_metal_supports_family(ggml_backend_t backend,
+ // capture all command buffers committed the next time `ggml_backend_graph_compute` is called
+ GGML_BACKEND_API void ggml_backend_metal_capture_next_compute(ggml_backend_t backend);
+ 
++struct ggml_metal_hw_props {
++    int      gpu_family;
++    int      metal_family;
++    uint32_t gpu_core_count;
++    uint32_t cb_gap_ns;
++    bool     has_tensor;
++};
++
++GGML_BACKEND_API bool ggml_backend_metal_get_hw_props(ggml_backend_t backend, struct ggml_metal_hw_props * out);
++
+ GGML_BACKEND_API ggml_backend_reg_t ggml_backend_metal_reg(void);
+ 
+ #ifdef __cplusplus
+diff --git a/ggml/src/ggml-metal/ggml-metal-context.h b/ggml/src/ggml-metal/ggml-metal-context.h
+index b538b1ad20a1d265ebb572e13b56a3042c4a3953..9f535105be973111956bcea0a763267daf588893 100644
+--- a/ggml/src/ggml-metal/ggml-metal-context.h
++++ b/ggml/src/ggml-metal/ggml-metal-context.h
+@@ -37,6 +37,8 @@ void ggml_metal_set_abort_callback  (ggml_metal_t ctx, ggml_abort_callback abort
+ bool ggml_metal_supports_family     (ggml_metal_t ctx, int family);
+ void ggml_metal_capture_next_compute(ggml_metal_t ctx);
+ 
++ggml_metal_device_t ggml_metal_get_device(ggml_metal_t ctx);
++
+ #ifdef __cplusplus
+ }
+ #endif
+diff --git a/ggml/src/ggml-metal/ggml-metal-context.m b/ggml/src/ggml-metal/ggml-metal-context.m
+index 423606e34ea44139753f4503e6ad4773e5945899..3ae4a311697a89fd796ee4f8b82e57b8df8db071 100644
+--- a/ggml/src/ggml-metal/ggml-metal-context.m
++++ b/ggml/src/ggml-metal/ggml-metal-context.m
+@@ -997,3 +997,7 @@ bool ggml_metal_supports_family(ggml_metal_t ctx, int family) {
+ void ggml_metal_capture_next_compute(ggml_metal_t ctx) {
+     ctx->capture_compute = 1;
+ }
++
++ggml_metal_device_t ggml_metal_get_device(ggml_metal_t ctx) {
++    return ctx->dev;
++}
+diff --git a/ggml/src/ggml-metal/ggml-metal-device.h b/ggml/src/ggml-metal/ggml-metal-device.h
+index 26394e6f89d850e034598a6dc0ffd5e2be3f1496..631988f8ece7031f37d790377463db5c658d8a95 100644
+--- a/ggml/src/ggml-metal/ggml-metal-device.h
++++ b/ggml/src/ggml-metal/ggml-metal-device.h
+@@ -318,7 +318,10 @@ struct ggml_metal_device_props {
+     bool use_shared_buffers;
+ 
+     enum ggml_metal_device_id device_id;
+-    int gpu_family;
++    int      gpu_family;
++    int      metal_family;
++    uint32_t gpu_core_count;
++    uint32_t cb_gap_ns;
+ 
+     int op_offload_min_batch_size;
+ };
+diff --git a/ggml/src/ggml-metal/ggml-metal-device.m b/ggml/src/ggml-metal/ggml-metal-device.m
+index 0faebd74b435064108f16f5e050b760c3cb31617..e935f65b389abc8bc761552039daa97531794e0b 100644
+--- a/ggml/src/ggml-metal/ggml-metal-device.m
++++ b/ggml/src/ggml-metal/ggml-metal-device.m
+@@ -13,7 +13,13 @@
+ 
+ #include <stdatomic.h>
+ #include <limits.h>
++#include <math.h>
+ #include <stdio.h>
++#include <string.h>
++
++#if TARGET_OS_OSX
++#include <dlfcn.h>
++#endif
+ 
+ #ifndef TARGET_OS_VISION
+ #define TARGET_OS_VISION 0
+@@ -1306,6 +1312,170 @@ static enum ggml_metal_device_id ggml_metal_device_id_parse(const char * name) {
+     return "GGML_METAL_DEVICE_GENERIC";
+ }
+ 
++#if TARGET_OS_OSX
++static uint32_t ggml_metal_iookit_gpu_core_count(void * iokit, id<MTLDevice> device) {
++    typedef CFMutableDictionaryRef (*fn_id_matching_t)(uint64_t);
++    typedef uint32_t               (*fn_get_service_t)(uint32_t, CFDictionaryRef);
++    typedef CFTypeRef              (*fn_create_prop_t)(uint32_t, CFStringRef, CFAllocatorRef, uint32_t);
++    typedef int                    (*fn_release_t)(uint32_t);
++
++    fn_id_matching_t fn_id_matching = (fn_id_matching_t) dlsym(iokit, "IORegistryEntryIDMatching");
++    fn_get_service_t fn_get_service = (fn_get_service_t) dlsym(iokit, "IOServiceGetMatchingService");
++    fn_create_prop_t fn_create_prop = (fn_create_prop_t) dlsym(iokit, "IORegistryEntryCreateCFProperty");
++    fn_release_t     fn_release     = (fn_release_t)     dlsym(iokit, "IOObjectRelease");
++
++    if (!fn_id_matching || !fn_get_service || !fn_create_prop || !fn_release) {
++        return 0;
++    }
++
++    CFMutableDictionaryRef matching = fn_id_matching((uint64_t) [device registryID]);
++    if (!matching) {
++        return 0;
++    }
++
++    // IOServiceGetMatchingService consumes one reference to `matching`.
++    uint32_t svc = fn_get_service(0, matching);
++    if (svc == 0) {
++        return 0;
++    }
++
++    uint32_t cores = 0;
++    CFTypeRef prop = fn_create_prop(svc, CFSTR("gpu-core-count"), kCFAllocatorDefault, 0);
++    if (prop) {
++        if (CFGetTypeID(prop) == CFNumberGetTypeID()) {
++            int32_t val = 0;
++            if (CFNumberGetValue((CFNumberRef) prop, kCFNumberSInt32Type, &val) && val > 0) {
++                cores = (uint32_t) val;
++            }
++        } else if (CFGetTypeID(prop) == CFDataGetTypeID() && CFDataGetLength((CFDataRef) prop) == sizeof(uint32_t)) {
++            uint32_t val = 0;
++            memcpy(&val, CFDataGetBytePtr((CFDataRef) prop), sizeof(val));
++            cores = val;
++        }
++        CFRelease(prop);
++    }
++
++    fn_release(svc);
++    return cores;
++}
++
++static uint32_t ggml_metal_query_gpu_core_count(id<MTLDevice> device) {
++    if (device == nil) {
++        return 0;
++    }
++
++    // Resolve IOKit dynamically so libggml-metal keeps zero extra framework link dependencies.
++    void * iokit = dlopen("/System/Library/Frameworks/IOKit.framework/IOKit", RTLD_LAZY);
++    if (!iokit) {
++        return 0;
++    }
++
++    const uint32_t cores = ggml_metal_iookit_gpu_core_count(iokit, device);
++    dlclose(iokit);
++    return cores;
++}
++#else
++static uint32_t ggml_metal_query_gpu_core_count(id<MTLDevice> device) {
++    GGML_UNUSED(device);
++    return 0;
++}
++#endif
++
++static uint32_t ggml_metal_probe_cb_gap_ns(id<MTLDevice> device, id<MTLCommandQueue> queue, ggml_metal_library_t lib) {
++    if (@available(macOS 10.15, iOS 10.3, *)) {
++        if (device == nil || queue == nil || lib == NULL) {
++            return 0;
++        }
++
++        struct ggml_metal_pipeline_with_params p = ggml_metal_library_get_pipeline_mul_mm_id_zero(lib);
++        if (!p.pipeline || !p.pipeline->obj) {
++            return 0;
++        }
++
++        // Zero-filled 16B buffer makes kernel_mul_mm_id_zero see id == 0 != -1 and exit immediately.
++        id<MTLBuffer> buf = [device newBufferWithLength:16 options:MTLResourceStorageModeShared];
++        if (buf == nil) {
++            return 0;
++        }
++        memset([buf contents], 0, 16);
++
++        enum { N_PROBE = 8 };
++        id<MTLCommandBuffer> cbs[N_PROBE];
++        ggml_metal_kargs_mul_mm_id_zero args = { 0 };
++        const MTLSize tg_one = MTLSizeMake(1, 1, 1);
++
++        // Pre-encode all CBs before committing so CPU encode time cannot contaminate GPU inter-CB gaps.
++        // cb[0] runs 64 tiny dispatches so cb[1..N_PROBE-1] are already committed and resident in the GPU
++        // queue before cb[0] finishes.
++        int n_ok = 0;
++        for (int i = 0; i < N_PROBE; ++i) {
++            id<MTLCommandBuffer> cb = [queue commandBufferWithUnretainedReferences];
++            if (cb == nil) {
++                break;
++            }
++            id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
++            if (enc == nil) {
++                break;
++            }
++
++            [enc setComputePipelineState:p.pipeline->obj];
++            [enc setBytes:&args length:sizeof(args) atIndex:0];
++            [enc setBuffer:buf offset:0 atIndex:1];
++            [enc setBuffer:buf offset:0 atIndex:2];
++            const int n_disp = (i == 0) ? 64 : 1;
++            for (int d = 0; d < n_disp; ++d) {
++                [enc dispatchThreadgroups:tg_one threadsPerThreadgroup:tg_one];
++            }
++            [enc endEncoding];
++            [cb enqueue];
++
++            cbs[n_ok++] = cb;
++        }
++
++        for (int i = 0; i < n_ok; ++i) {
++            [cbs[i] commit];
++        }
++
++        if (n_ok > 0) {
++            [cbs[n_ok - 1] waitUntilCompleted];
++        }
++
++        uint64_t gaps[N_PROBE];
++        int n_gaps = 0;
++        // Skip cb[0]->cb[1] cold wakeup; measure steady back-to-back compute CB handoff.
++        for (int i = 2; i < n_ok; ++i) {
++            const CFTimeInterval prev_end = [cbs[i - 1] GPUEndTime];
++            const CFTimeInterval cur_start = [cbs[i] GPUStartTime];
++            if (prev_end <= 0.0 || cur_start <= 0.0) {
++                continue;
++            }
++            const double diff_ns = (cur_start - prev_end) * 1e9;
++            gaps[n_gaps++] = diff_ns > 0.0 ? (uint64_t) llround(diff_ns) : 0;
++        }
++
++        [buf release];
++
++        if (n_gaps == 0) {
++            return 0;
++        }
++
++        for (int i = 1; i < n_gaps; ++i) {
++            uint64_t key = gaps[i];
++            int j = i - 1;
++            while (j >= 0 && gaps[j] > key) {
++                gaps[j + 1] = gaps[j];
++                --j;
++            }
++            gaps[j + 1] = key;
++        }
++
++        const uint64_t med = gaps[n_gaps / 2];
++        return med > UINT32_MAX ? UINT32_MAX : (uint32_t) med;
++    }
++
++    return 0;
++}
++
+ ggml_metal_device_t ggml_metal_device_init(int device, int n_devices) {
+     ggml_metal_device_t dev = calloc(1, sizeof(struct ggml_metal_device));
+ 
+@@ -1545,12 +1715,19 @@ ggml_metal_device_t ggml_metal_device_init(int device, int n_devices) {
+ 
+                     for (int i = MTLGPUFamilyMetal3_GGML + 5; i >= MTLGPUFamilyMetal3_GGML; --i) {
+                         if ([dev->mtl_device supportsFamily:i]) {
+-                            GGML_LOG_INFO("%s: GPU family: MTLGPUFamilyMetal%d  (%d)\n", __func__, i - (int) MTLGPUFamilyMetal3_GGML + 3, i);
++                            dev->props.metal_family = i - (int) MTLGPUFamilyMetal3_GGML + 3;
++                            GGML_LOG_INFO("%s: GPU family: MTLGPUFamilyMetal%d  (%d)\n", __func__, dev->props.metal_family, i);
+                             break;
+                         }
+                     }
+                 }
+ 
++                dev->props.gpu_core_count = ggml_metal_query_gpu_core_count(dev->mtl_device);
++                dev->props.cb_gap_ns      = ggml_metal_probe_cb_gap_ns(dev->mtl_device, dev->mtl_queue, dev->library);
++
++                GGML_LOG_INFO("%s: GPU cores             = %u\n", __func__, dev->props.gpu_core_count);
++                GGML_LOG_INFO("%s: inter-CB GPU gap      = %.2f us\n", __func__, dev->props.cb_gap_ns / 1000.0);
++
+                 GGML_LOG_INFO("%s: simdgroup reduction   = %s\n", __func__, dev->props.has_simdgroup_reduction ? "true" : "false");
+                 GGML_LOG_INFO("%s: simdgroup matrix mul. = %s\n", __func__, dev->props.has_simdgroup_mm        ? "true" : "false");
+                 GGML_LOG_INFO("%s: has unified memory    = %s\n", __func__, dev->props.has_unified_memory      ? "true" : "false");
+diff --git a/ggml/src/ggml-metal/ggml-metal.cpp b/ggml/src/ggml-metal/ggml-metal.cpp
+index c54e571c84e773c65b6a880628a2a729880ad04d..fc1af5bafd3451c954a130d1c7957b20aacd0d5a 100644
+--- a/ggml/src/ggml-metal/ggml-metal.cpp
++++ b/ggml/src/ggml-metal/ggml-metal.cpp
+@@ -738,6 +738,28 @@ void ggml_backend_metal_capture_next_compute(ggml_backend_t backend) {
+     ggml_metal_capture_next_compute(ctx);
+ }
+ 
++bool ggml_backend_metal_get_hw_props(ggml_backend_t backend, struct ggml_metal_hw_props * out) {
++    if (!ggml_backend_is_metal(backend) || out == NULL) {
++        return false;
++    }
++
++    ggml_metal_t ctx = (ggml_metal_t)backend->context;
++    const ggml_metal_device_props * props = ggml_metal_device_get_props(ggml_metal_get_device(ctx));
++    if (props == NULL) {
++        return false;
++    }
++
++    *out = {
++        /* .gpu_family     = */ props->gpu_family,
++        /* .metal_family   = */ props->metal_family,
++        /* .gpu_core_count = */ props->gpu_core_count,
++        /* .cb_gap_ns      = */ props->cb_gap_ns,
++        /* .has_tensor     = */ props->has_tensor,
++    };
++
++    return true;
++}
++
+ // backend device
+ 
+ static const char * ggml_backend_metal_device_get_name(ggml_backend_dev_t dev) {

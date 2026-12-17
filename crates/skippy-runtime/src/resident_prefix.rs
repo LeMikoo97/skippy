@@ -5,6 +5,11 @@ use crate::{KvPageComponentRole, RuntimeKvPage, RuntimeKvPageDesc, Status, sessi
 use anyhow::{Result, ensure};
 use std::{ops::Range, ptr};
 
+/// Whether the loaded native runtime exports zero-lane-borrow resident full-state export.
+pub fn supports_resident_full_state_export() -> bool {
+    skippy_ffi::skippy_session_export_resident_full_state_fn().is_some()
+}
+
 impl StageSession {
     pub fn resident_kv_page_desc(
         &mut self,
@@ -196,6 +201,67 @@ impl StageSession {
         ensure!(
             written <= payload.len(),
             "resident recurrent export exceeded reserved bytes"
+        );
+        payload.truncate(written);
+        Ok(payload)
+    }
+
+    pub fn resident_full_state_bytes(
+        &mut self,
+        sequence: i32,
+        tokens: &[i32],
+        layers: (i32, i32),
+    ) -> Result<usize> {
+        let mut bytes = 0;
+        let mut error = ptr::null_mut();
+        // SAFETY: The live session, token slice, and byte-count/error outputs remain valid.
+        let status = unsafe {
+            native_call!(skippy_session_export_resident_full_state(
+                self.raw,
+                sequence,
+                tokens.as_ptr(),
+                tokens.len(),
+                layers.0,
+                layers.1,
+                ptr::null_mut(),
+                0,
+                &mut bytes,
+                &mut error,
+            ))
+        };
+        check_export_size(status, error)?;
+        Ok(bytes)
+    }
+
+    pub fn export_resident_full_state(
+        &mut self,
+        sequence: i32,
+        tokens: &[i32],
+        layers: (i32, i32),
+        bytes: usize,
+    ) -> Result<Vec<u8>> {
+        let mut payload = vec![0; bytes];
+        let mut written = 0;
+        let mut error = ptr::null_mut();
+        // SAFETY: The session is live, token slice is readable, and output storage matches the reserved capacity.
+        let status = unsafe {
+            native_call!(skippy_session_export_resident_full_state(
+                self.raw,
+                sequence,
+                tokens.as_ptr(),
+                tokens.len(),
+                layers.0,
+                layers.1,
+                payload.as_mut_ptr().cast(),
+                payload.len(),
+                &mut written,
+                &mut error,
+            ))
+        };
+        ensure_ok(status, error)?;
+        ensure!(
+            written <= payload.len(),
+            "resident full-state export exceeded reserved bytes"
         );
         payload.truncate(written);
         Ok(payload)

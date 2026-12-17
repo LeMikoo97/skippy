@@ -18,8 +18,7 @@ controls supported by a measurement or deployment requirement.
 | TOML key | Purpose |
 | --- | --- |
 | `model` | Select a catalog ID, Hugging Face reference, or a local model path |
-| `model_path` | Select a local GGUF or ONNX bundle explicitly |
-| `mmproj` | Select a multimodal projector |
+| `model_path` | Select a local GGUF, ONNX bundle, or whisper.cpp speech model explicitly |
 | `mmap`, `mlock` | Control model weight mapping and page locking |
 
 ## `[[models]]`
@@ -59,7 +58,7 @@ on runtime allocations.
 | `gpu_id` | Pin a local model to a stable GPU ID. Requires GPU offload and conflicts with `device` and prepared stage configs. |
 | `onnx_device` | Select `auto` (default), `cpu`, or `ane` for a local ONNX bundle. Auto selects ANE on Apple silicon with Core ML available and CPU otherwise. |
 | `threads`, `threads_batch` | Set CPU threads for generation and prompt processing |
-| `batch_size`, `microbatch_size` | Set native batch token limits. Local preparation defaults to 2048 and 512, respectively. |
+| `batch_size`, `microbatch_size` | Set native batch token limits. Local preparation defaults to 2048 and 512, respectively. An embedding or rerank stage reserves `min(ctx_size, 8192)` tokens of batch so a full OpenAI-length embedding input is admitted in one pass, and honors a larger `batch_size`; set `ctx_size` to bound that reservation. |
 | `split_mode`, `main_gpu` | Configure supported multi-GPU placement |
 | `on_demand` | Defer native loading until the first inference request. Defaults to `false` (eager loading). |
 | `idle_evict_secs` | Release the model after 1–86,400 idle seconds. Omit to disable idle eviction. |
@@ -105,9 +104,9 @@ The environment overrides are `SKIPPY_SERVE_ON_DEMAND`,
 | --- | --- |
 | `generation_concurrency` | Set active generation lanes |
 | `continuous_batching` | Serve concurrent lanes in the iteration scheduler |
-| `batch_policy` | Select `arrival_order` (default), or `prompt_order` to prefill the oldest prompts first |
+| `batch_policy` | Select `arrival_order` (default), `prompt_order` to prefill the oldest prompts first, `shortest_first`, or `co_finish` |
 | `batch_prefill_prompts` | Cap the prompts one batch prefills: `all`, or a count. Unset, `arrival_order` takes all and `prompt_order` takes 1 |
-| `batch_prefill_wait` | Select `wave` (default), where a batch holding a prompt waits for a full set of lanes, or `active`, where it waits only for the sessions already running |
+| `batch_prefill_wait` | Select `wave`, where a batch holding a prompt waits for a full set of lanes (default under `arrival_order` and `prompt_order`), or `active`, where it waits only for the sessions already running (default under `shortest_first` and `co_finish`) |
 | `batch_mixing` | Select `mixed` (default), where generated tokens join batches that hold prompt chunks, or `separate`, where each batch holds one kind |
 | `batch_wait_sessions` | Select `runtime` (default), where a batch waits for every session the runtime holds, or `direct`, where it waits only for prompts in their chunked prefill and requests generating tokens, so a queued or finished session never holds it up |
 | `batch_prefill_chunk` | Select `microbatch` (default), where each step takes one `microbatch_size` chunk of a prompt, or `adaptive`, where a prompt takes up to `batch_size` tokens a step while no other request is generating tokens, and `batch_prefill_shared_tokens` less one token for each request that is |
@@ -119,6 +118,12 @@ The environment overrides are `SKIPPY_SERVE_ON_DEMAND`,
 | `generation_queue_capacity` | Bound queued requests |
 | `generation_admission_timeout_secs` | Bound queue wait time. Defaults to `0`, which waits until cancellation. |
 | `prefill_chunk_size`, `prefill_chunk_policy` | Configure the chunks stage 0 of a split prefills and sends downstream. Local serving prefills in `microbatch_size` chunks, or as `batch_prefill_chunk` says, and rejects these settings. A split model's stage 0 rejects `batch_prefill_chunk` and `batch_prefill_shared_tokens`, as does serialized admission. |
+
+When `batch_policy` is `shortest_first` or `co_finish`, the setup-aware step
+planner defaults to an automatic decode-scaled stall cap (`250–750 ms`, `6×`
+decode-step latency, with whole-offer setup snap for short prompts and sub-grid
+tail capture). In a stage configuration (`--config`), `batch.stall_cap_ms`
+overrides that with a fixed positive millisecond ceiling.
 
 ## `[sampling]`
 
@@ -155,10 +160,17 @@ explicit draft or speculative plan takes precedence.
 ## `[media]`
 
 `mmproj` selects the optional multimodal projector GGUF. This section also
-controls request-side media limits.
+controls request-side media limits and Whisper speech recognition:
+`speech_device` picks the ggml backend device for a Whisper model (`auto` by
+default, `cpu`, or a backend name such as `MTL0`), and `speech_lanes` bounds
+concurrent transcriptions (default 2). Both apply only when the served model is
+a whisper.cpp `ggml-*.bin` file.
 
 | TOML key | Purpose |
 | --- | --- |
+| `mmproj` | Select a multimodal projector |
+| `speech_device` | Pick the ggml backend device for a Whisper model (`auto`, `cpu`, or a backend name such as `MTL0`) |
+| `speech_lanes` | Bound concurrent transcriptions for a Whisper model (default 2) |
 | `onnx_math` | Enable optional Indra math recognition. Defaults to `false`. |
 | `onnx_request_defaults` | Set task defaults for an ONNX model, such as `{ language = "en" }` for Whisper. |
 | `onnx_pdfium_library` | Select the Pdfium dynamic library for PDF input. |
@@ -176,13 +188,23 @@ Common controls include `bind_addr`,
 ## `[distributed]`
 
 Prepared stage plan, ordered topology, binary stage transport, worker-only
-mode, activation codec, flow control, and downstream timeouts. Split identity
-and tensor closure remain owned by the generated stage plan.
+mode, activation codec, flow control, downstream timeouts, and opt-in
+verifiable inference receipts (`receipts`, `receipts_listen`,
+`receipts_allow_remote`, `receipts_downstream`, `receipts_claimed_model`, and
+`receipts_signing_key`). Split identity and tensor closure remain owned by the
+generated stage plan. See [Inference receipts](/inference-receipts/) for
+receipt serving requirements and defaults.
 
 ## `[runtime]`
 
 Native runtime bundle roots, cache location, release selection, and selection
 policy.
+
+| Environment variable | Purpose |
+| --- | --- |
+| `SKIPPY_EMBEDDING_MRL=1` | Declare that the loaded embedding model was trained with Matryoshka Representation Learning, so `POST /v1/embeddings` may return a shorter, renormalized vector. Absent, a model declares this itself with GGUF metadata `skippy.embedding.mrl = true`. |
+
+[Embedding dimensions](/http-api/#dimensions)
 
 ## `[diagnostics]`
 

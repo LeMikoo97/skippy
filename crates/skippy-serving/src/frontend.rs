@@ -28,9 +28,11 @@ mod sampling_cache_key;
 mod speculation_gate;
 mod speculative;
 mod speech_recognition;
+mod stage_execution;
 mod stop_sequences;
 mod system_one;
 mod token_counting;
+mod tool_declaration;
 mod tool_emulation;
 mod util;
 
@@ -43,6 +45,7 @@ use self::{
 };
 
 pub use self::admission::DECODE_BATCH_HEADROOM_TOKENS;
+pub(crate) use self::generation::openai_http_telemetry;
 pub(crate) use self::generation::serve_embedded_openai_with_scheduler;
 use self::generation::*;
 pub use self::generation::{
@@ -82,7 +85,9 @@ pub use self::speculative::{
     NgramExtensionConfig, NgramProposalConfig, NgramProposerKind, SpeculativeDecodeConfig,
     VerifyWindowConfig,
 };
-pub use self::speech_recognition::{SpeechRecognitionBackend, SpeechTranscriber};
+pub use self::speech_recognition::{
+    LiveSpeechBackend, SpeechRecognitionBackend, SpeechTranscriber,
+};
 pub use self::system_one::{DecisionModelBackend, LayaSystemOneBackend};
 
 #[cfg(test)]

@@ -206,12 +206,18 @@ def verify(directory):
     return release
 
 
+def carries_source(body, source):
+    """The body opens with its provenance line; generated release notes may follow it."""
+    line = f"Skippy source: {source}"
+    return isinstance(body, str) and (body == line or body.startswith(line + "\n"))
+
+
 def admit_draft(path):
     release = artifacts.read_json(path)
     if release.get("isDraft") is not True:
         raise ValueError("refusing to overwrite a published release")
     source = validate(release["tagName"])
-    if release.get("body") != f"Skippy source: {source}":
+    if not carries_source(release.get("body"), source):
         raise ValueError("draft source identity does not match checkout")
 
 
@@ -231,7 +237,7 @@ def upload_plan(directory, path):
     local = verify(directory)
     remote = artifacts.read_json(path)
     if (remote.get("draft") is not True or remote.get("tag_name") != local["tag"]
-            or remote.get("body") != f'Skippy source: {local["source"]}'):
+            or not carries_source(remote.get("body"), local["source"])):
         raise ValueError("refusing a published or foreign draft release")
     if not isinstance(remote.get("assets"), list):
         raise ValueError("release API omitted assets")

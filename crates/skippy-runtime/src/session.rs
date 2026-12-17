@@ -185,6 +185,82 @@ impl StageSession {
         Ok(output)
     }
 
+    /// Report how many inputs and tokens one packed embedding decode admits.
+    pub fn embed_batch_limits(&self) -> Result<(usize, usize)> {
+        let mut max_inputs = 0usize;
+        let mut max_tokens = 0usize;
+        let mut error = ptr::null_mut();
+        let status = unsafe {
+            native_call!(skippy_session_embed_batch_capacity(
+                self.raw,
+                &mut max_inputs,
+                &mut max_tokens,
+                &mut error,
+            ))
+        };
+        ensure_ok(status, error)?;
+        if max_inputs == 0 || max_tokens == 0 {
+            return Err(anyhow!("skippy session admits no packed embedding inputs"));
+        }
+        Ok((max_inputs, max_tokens))
+    }
+
+    /// Produce one native pooled vector per input in a single packed decode.
+    ///
+    /// The batch must satisfy [`StageSession::embed_batch_limits`]; the serving
+    /// layer splits a request that does not.
+    pub fn embed_batch(&mut self, inputs: &[&[i32]], dimensions: usize) -> Result<Vec<Vec<f32>>> {
+        if dimensions == 0 {
+            return Err(anyhow!("embedding dimensions must be greater than zero"));
+        }
+        if inputs.is_empty() {
+            return Err(anyhow!("at least one embedding input is required"));
+        }
+        let mut token_ids = Vec::with_capacity(inputs.iter().map(|input| input.len()).sum());
+        let mut token_counts = Vec::with_capacity(inputs.len());
+        for (index, input) in inputs.iter().enumerate() {
+            if input.is_empty() {
+                return Err(anyhow!("embedding input {index} has no tokens"));
+            }
+            token_ids.extend_from_slice(input);
+            token_counts.push(input.len());
+        }
+        let mut output = vec![0.0_f32; dimensions * inputs.len()];
+        let mut actual_dimensions = 0usize;
+        let mut vectors = 0usize;
+        let mut error = ptr::null_mut();
+        let status = unsafe {
+            native_call!(skippy_session_embed_batch(
+                self.raw,
+                token_ids.as_ptr(),
+                token_counts.as_ptr(),
+                token_counts.len(),
+                output.as_mut_ptr(),
+                output.len(),
+                &mut actual_dimensions,
+                &mut vectors,
+                &mut error,
+            ))
+        };
+        ensure_ok(status, error)?;
+        if actual_dimensions != dimensions {
+            return Err(anyhow!(
+                "native embedding dimensions changed from {dimensions} to {actual_dimensions}"
+            ));
+        }
+        if vectors != inputs.len() {
+            return Err(anyhow!(
+                "native packed decode returned {vectors} vectors for {} inputs",
+                inputs.len()
+            ));
+        }
+        self.token_count = u64::try_from(token_ids.len()).context("token count exceeds u64")?;
+        Ok(output
+            .chunks_exact(dimensions)
+            .map(<[f32]>::to_vec)
+            .collect())
+    }
+
     /// Score a query/document pair and return the native template's consumed tokens.
     pub fn rerank(&mut self, query: &str, document: &str) -> Result<(f32, usize)> {
         let query = CString::new(query).context("rerank query contains an interior NUL byte")?;

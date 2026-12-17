@@ -21,10 +21,10 @@ use crate::frontend::generation_receipt::GenerationLifecycleState;
 use crate::frontend::generation_receipt::complete_generation_before_cleanup;
 use crate::frontend::local_generation::LocalGenerationReceiptFinalization;
 use crate::frontend::request::wire_sampling_config;
-use crate::frontend::util::generation_stop_values;
 use crate::frontend::util::openai_backend_error;
 use crate::frontend::util::openai_io_error;
 use crate::frontend::util::openai_media_error;
+use crate::frontend::util::{generation_stop_values, reported_stop_count};
 use crate::frontend::wire_messages::MultimodalPrefillArgs;
 use crate::frontend::wire_messages::ReusableDecodeMessage;
 use crate::frontend::wire_messages::ReusableDecodeMessageArgs;
@@ -198,6 +198,16 @@ impl StageOpenAiBackend {
     ) -> InferenceResult<GeneratedText> {
         match self.mode.clone() {
             InferenceBackendMode::EmbeddedStageZero {
+                stage_coordinator: Some(_),
+                ..
+            } => {
+                // Projected positions are only known after native media prefill.
+                // Without an upfront bound, the first iteration cannot be admitted.
+                return Err(InferenceError::unsupported(
+                    "stage authorization requires a text-only prompt",
+                ));
+            }
+            InferenceBackendMode::EmbeddedStageZero {
                 config,
                 activation_width,
                 downstream_wire_condition,
@@ -288,6 +298,7 @@ impl StageOpenAiBackend {
         let mut receipt_model_generation_elapsed = None;
         let mut collector =
             TextGenerationCollector::new(self.model_reader(), stop_values, on_text_chunk)?
+                .with_reported_stops(reported_stop_count(stop))
                 .with_emulation_stop(emulation_active)
                 .with_ignore_eos(sampling.ignore_eos);
         let (result, mut session_cleanup) = LocalSessionCleanupGuard::run(
@@ -686,6 +697,7 @@ impl StageOpenAiBackend {
             .collect::<Vec<_>>();
         let mut collector =
             TextGenerationCollector::new(self.model_reader(), stop_values, on_text_chunk)?
+                .with_reported_stops(reported_stop_count(request.stop))
                 .with_emulation_stop(request.emulation_active)
                 .with_ignore_eos(request.sampling.ignore_eos);
         let session_id = request.ids.session_id;
@@ -995,6 +1007,7 @@ impl StageOpenAiBackend {
                     request.sampling.enabled.then_some(&request.sampling),
                     None,
                     true,
+                    None,
                 )?;
                 if let Some(alignment) = batch_outcome.session_alignment {
                     let mut attrs = self.openai_attrs(&request.ids);
@@ -1042,6 +1055,7 @@ impl StageOpenAiBackend {
                     &mut lane.stream,
                     request.prediction_return.as_ref(),
                     WireReplyKind::PredictedToken,
+                    request.cancellation,
                 )?;
                 let downstream_wait_ms = wait_timer.elapsed_ms();
                 decode_downstream_wait_ms += downstream_wait_ms;

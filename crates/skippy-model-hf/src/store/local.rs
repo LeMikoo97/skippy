@@ -758,17 +758,29 @@ fn find_hf_cache_model_ref_path(
             .map(|file| skippy_model_artifact::ModelArtifactFile::new(&file.file_name))
             .collect::<Vec<_>>();
         for file in &revision.files {
-            if !skippy_model_artifact::selection::is_gguf_model_candidate(&file.file_name, &files) {
-                continue;
-            }
             let matches = match model.selector.as_deref() {
+                Some(selector) if skippy_model_ref::is_speech_ggml_reference(selector) => {
+                    // A speech reference names one exact whisper.cpp file;
+                    // GGUF candidate ranking does not apply to `.bin` files.
+                    let selector_lower = selector.to_ascii_lowercase();
+                    Path::new(&file.file_name)
+                        .file_name()
+                        .and_then(|name| name.to_str())
+                        .is_some_and(|name| name.to_ascii_lowercase() == selector_lower)
+                }
                 Some(selector) => {
-                    file.file_name == selector
+                    skippy_model_artifact::selection::is_gguf_model_candidate(
+                        &file.file_name,
+                        &files,
+                    ) && (file.file_name == selector
                         || gguf_matches_quant_selector(&file.file_name, selector)
                         || normalize_gguf_distribution_id(&file.file_name).as_deref()
-                            == Some(selector)
+                            == Some(selector))
                 }
-                None => true,
+                None => skippy_model_artifact::selection::is_gguf_model_candidate(
+                    &file.file_name,
+                    &files,
+                ),
             };
             if matches {
                 candidates.push(cache_scanned_file_path(root, &repo, revision, file));

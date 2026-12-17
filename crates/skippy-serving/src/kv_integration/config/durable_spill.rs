@@ -228,11 +228,15 @@ pub(in crate::kv_integration) fn start_durable_spill_worker(
                 while pause.load(std::sync::atomic::Ordering::Acquire) {
                     std::thread::sleep(std::time::Duration::from_millis(2));
                 }
-                let prefix = pending
-                    .native_raw
-                    .then(|| (pending.namespace.clone(), pending.token_ids.clone()));
+                let prefix = pending.native_raw.then(|| {
+                    (
+                        pending.namespace.clone(),
+                        pending.token_ids.clone(),
+                        pending.extra.kv_desc.is_some(),
+                    )
+                });
                 let outcome = spill_exact_record_to_l3(&l3, cachegen_enabled, pending);
-                if let Some((namespace, tokens)) = prefix {
+                if let Some((namespace, tokens, expects_native_kv)) = prefix {
                     let location = match outcome {
                         SpillOutcome::AlreadyPresent(location) => Some(location),
                         SpillOutcome::Spilled => l3
@@ -240,7 +244,8 @@ pub(in crate::kv_integration) fn start_durable_spill_worker(
                             .ok()
                             .flatten()
                             .filter(|loc| {
-                                loc.token_count == tokens.len() as u64 && loc.native_kv_passthrough
+                                loc.token_count == tokens.len() as u64
+                                    && (!expects_native_kv || loc.native_kv_passthrough)
                             }),
                         SpillOutcome::SkippedOrFailed => None,
                     };
@@ -285,10 +290,11 @@ pub(in crate::kv_integration) fn spill_exact_record_to_l3(
     // Native eviction already owns the runtime and resident index. Resolve
     // committed disk entries here on the durable worker, never under either
     // scheduler lock. The in-flight claim remains held across this lookup.
+    let expects_native_kv = extra.kv_desc.is_some();
     if native_raw
         && let Ok(Some(entry)) = l3.locate_longest(&namespace, &token_ids, 1)
         && entry.token_count == token_ids.len() as u64
-        && entry.native_kv_passthrough
+        && (!expects_native_kv || entry.native_kv_passthrough)
     {
         return SpillOutcome::AlreadyPresent(entry);
     }

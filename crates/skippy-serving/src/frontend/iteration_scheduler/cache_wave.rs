@@ -92,6 +92,7 @@ mod tests {
             max_direct_batch_size: 4,
             direct_group_batch_size: 4,
             batch_policy: crate::frontend::iteration_scheduler::batch_policy::default_policy(),
+            step_planner: None,
             max_direct_iteration_tokens: 32,
             max_commands_per_turn: 8,
             iteration_interval: Duration::ZERO,

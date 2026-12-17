@@ -159,6 +159,8 @@ pub struct ServeBinaryArgs {
     #[arg(skip)]
     pub metrics_otlp_grpc: Option<String>,
     #[arg(skip)]
+    pub metrics_otlp_http: Option<String>,
+    #[arg(skip)]
     pub telemetry_queue_capacity: usize,
     #[arg(skip)]
     pub telemetry_level: TelemetryLevel,
@@ -312,6 +314,15 @@ pub struct ServeOpenAiArgs {
     /// Multimodal projector GGUF; otherwise use a matching installed sidecar.
     #[arg(long, conflicts_with = "config")]
     pub mmproj: Option<PathBuf>,
+    /// ggml backend device for a Whisper speech model: "auto" uses the first
+    /// GPU when one exists, "cpu" the CPU, or a backend name such as "MTL0".
+    /// Defaults to "auto".
+    #[arg(long, conflicts_with = "config")]
+    pub speech_device: Option<String>,
+    /// Maximum concurrent transcriptions for a Whisper speech model. Each
+    /// holds its own decoder state. Defaults to 2.
+    #[arg(long, conflicts_with = "config")]
+    pub speech_lanes: Option<usize>,
     #[arg(long)]
     pub topology: Option<PathBuf>,
     /// Public API address (default: 127.0.0.1:9337); in worker mode,
@@ -381,6 +392,11 @@ pub struct ServeOpenAiArgs {
     pub startup_timeout_secs: u64,
     #[arg(long)]
     pub metrics_otlp_grpc: Option<String>,
+    #[arg(
+        long,
+        help = "OTLP/HTTP traces endpoint (falls back to OTEL_EXPORTER_OTLP_TRACES_ENDPOINT or OTEL_EXPORTER_OTLP_ENDPOINT)"
+    )]
+    pub metrics_otlp_http: Option<String>,
     #[arg(long, default_value_t = 1024)]
     pub telemetry_queue_capacity: usize,
     #[arg(long, value_enum, default_value_t = TelemetryLevel::Summary)]

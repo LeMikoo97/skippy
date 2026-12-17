@@ -118,9 +118,9 @@ def publish(api, fetch_file, add, delete, evidence, identity, report_output=None
         if older_within_profile or older_across_profiles:
             raise ValueError("older nightly qualification cannot replace newer publication")
         run["baseline_revision"] = info.sha
-    run, baselines = apply_baselines(run, state["baselines"])
     history_paths = state["history"][:HISTORY_LIMIT - 1]
     history = load_history(history_paths, fetch)
+    run, baselines = apply_baselines(run, state["baselines"], history)
     report = {"schema_version": 1, "runs": [run, *history], "active_baselines": baselines}
     manifest = {"schema_version": 1, "last_run_number": number,
                 "history": [path, *history_paths], "baselines": baselines}

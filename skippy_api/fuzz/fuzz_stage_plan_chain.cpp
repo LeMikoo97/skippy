@@ -6,14 +6,19 @@
 #include "stage_load.h"
 #include "stage_plan.h"
 
+#include <algorithm>
 #include <cassert>
 #include <cstdint>
+#include <ranges>
+#include <span>
 #include <string>
 #include <vector>
 
+// NOLINTNEXTLINE(skippy-no-raw-pointer): libFuzzer C entry point ABI
 extern "C" int LLVMFuzzerTestOneInput(const std::uint8_t* data, std::size_t size) {
-    if (size < 5U) return 0;
-    const auto profile_count = static_cast<std::size_t>(data[0] % 8U) + 1U;
+    const std::span<const std::uint8_t> bytes{data, size};
+    if (bytes.size() < 5U) return 0;
+    const auto profile_count = static_cast<std::size_t>(bytes[0] % 8U) + 1U;
     std::size_t at = 1U;
 
     skippy::StagePlan plan;
@@ -21,31 +26,35 @@ extern "C" int LLVMFuzzerTestOneInput(const std::uint8_t* data, std::size_t size
     plan.range = skippy::LayerRange{.start = 0, .end = 1};
     plan.package = skippy::PackageId{"pkg"};
     plan.id = skippy::PlanId{"plan"};
-    for (std::size_t index = 0; index < profile_count && at + 8U <= size; ++index) {
-        const auto imports = static_cast<std::size_t>(data[at] % 16U);
-        const auto exports = static_cast<std::size_t>(data[at + 1U] % 16U);
-        at += 2U;
-        skippy::OwnedProfile profile;
-        profile.id = skippy::ProfileId{"p" + std::to_string(index)};
-        profile.slice_range = skippy::LayerRange{.start = 0, .end = 1};
-        for (std::size_t value = 0; value < imports; ++value) {
-            profile.activation_imports.push_back(skippy::OwnedValue{
-                .identity = skippy::ValueIdentity{"in" + std::to_string(value)},
-                .binding = skippy::ValueBinding{"b" + std::to_string(value)},
-            });
-        }
-        for (std::size_t value = 0; value < exports; ++value) {
-            profile.activation_exports.push_back(skippy::OwnedValue{
-                .identity = skippy::ValueIdentity{"out" + std::to_string(value)},
-                .binding = skippy::ValueBinding{"b" + std::to_string(value)},
-            });
-        }
-        if (at < size) {
-            profile.tokens = static_cast<std::uint32_t>(data[at]);
-            ++at;
-        }
-        plan.append(std::move(profile));
-    }
+    std::ranges::for_each(
+        std::views::iota(std::size_t{0}, profile_count), [&](const std::size_t index) {
+            if (at + 8U > bytes.size()) return;
+            const auto imports = static_cast<std::size_t>(bytes[at] % 16U);
+            const auto exports = static_cast<std::size_t>(bytes[at + 1U] % 16U);
+            at += 2U;
+            skippy::OwnedProfile profile;
+            profile.id = skippy::ProfileId{"p" + std::to_string(index)};
+            profile.slice_range = skippy::LayerRange{.start = 0, .end = 1};
+            std::ranges::for_each(
+                std::views::iota(std::size_t{0}, imports), [&](const std::size_t value) {
+                    profile.activation_imports.push_back(skippy::OwnedValue{
+                        .identity = skippy::ValueIdentity{"in" + std::to_string(value)},
+                        .binding = skippy::ValueBinding{"b" + std::to_string(value)},
+                    });
+                });
+            std::ranges::for_each(
+                std::views::iota(std::size_t{0}, exports), [&](const std::size_t value) {
+                    profile.activation_exports.push_back(skippy::OwnedValue{
+                        .identity = skippy::ValueIdentity{"out" + std::to_string(value)},
+                        .binding = skippy::ValueBinding{"b" + std::to_string(value)},
+                    });
+                });
+            if (at < bytes.size()) {
+                profile.tokens = static_cast<std::uint32_t>(bytes[at]);
+                ++at;
+            }
+            plan.append(std::move(profile));
+        });
 
     skippy::StagePlan clone = plan.clone();
     {

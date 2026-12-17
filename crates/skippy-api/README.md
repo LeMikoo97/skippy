@@ -242,7 +242,14 @@ request.
 
 For a standalone server, see the [multi-model serving settings](../../docs/SERVING_SETTINGS.md#serve-multiple-local-models).
 
-### Task models in an embedded server
+### Native Whisper in an embedded server
+
+Construct `serving::SpeechRecognitionBackend` with a `SpeechTranscriber`
+and use the shared inference router. The
+[Embedding guide](../../docs-site/content/embedding.mdx#embed-native-whisper)
+shows how to open a native Whisper model and submit a typed audio request.
+
+### ONNX task models in an embedded server
 
 Enable the `onnx` feature for ONNX model loading and the shared task router.
 Use `onnx-coreml` to enable Core ML on supported Apple hosts. Use the same
@@ -275,6 +282,4 @@ let app = onnx::managed_router(models.clone(), None, onnx::DEFAULT_MAX_BYTES);
 
 Use `models.backend()` for typed embedding and transcription calls in the same
 process. For HTTP, clients discover task model IDs at `GET /skippy/v1/models`
-and send requests to the endpoint for that model's task. Native Whisper users
-can construct `serving::SpeechRecognitionBackend` with a `SpeechTranscriber`
-and use the shared inference router.
+and send requests to the endpoint for that model's task.

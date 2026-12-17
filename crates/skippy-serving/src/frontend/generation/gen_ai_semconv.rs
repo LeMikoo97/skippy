@@ -6,13 +6,24 @@
 use std::collections::BTreeMap;
 
 use serde_json::{Value, json};
-use skippy_metrics::semconv;
+#[cfg(feature = "trace")]
+use skippy_trace::genai::{GenAiOperation as TraceGenAiOperation, ProviderName, semconv};
+
+#[cfg(not(feature = "trace"))]
+mod semconv {
+    pub const GEN_AI_OPERATION_NAME: &str = skippy_metrics::semconv::GEN_AI_OPERATION_NAME;
+    pub const GEN_AI_PROVIDER_NAME: &str = skippy_metrics::semconv::GEN_AI_PROVIDER_NAME;
+    pub const GEN_AI_RESPONSE_MODEL: &str = skippy_metrics::semconv::GEN_AI_RESPONSE_MODEL;
+    pub const GEN_AI_USAGE_INPUT_TOKENS: &str = skippy_metrics::semconv::GEN_AI_USAGE_INPUT_TOKENS;
+    pub const GEN_AI_USAGE_OUTPUT_TOKENS: &str =
+        skippy_metrics::semconv::GEN_AI_USAGE_OUTPUT_TOKENS;
+    pub const GEN_AI_USAGE_CACHE_READ_INPUT_TOKENS: &str =
+        skippy_metrics::semconv::GEN_AI_USAGE_CACHE_READ_INPUT_TOKENS;
+    pub const SESSION_ID: &str = skippy_metrics::semconv::SESSION_ID;
+}
 
 use super::InferenceGenerationIds;
 use crate::generation_stats::RequestShape;
-
-/// No well-known `gen_ai.provider.name` covers a self-hosted server.
-const PROVIDER_NAME: &str = "skippy";
 
 /// The `gen_ai.operation.name` values the generation path serves.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -31,6 +42,12 @@ impl GenAiOperation {
     }
 
     const fn as_str(self) -> &'static str {
+        #[cfg(feature = "trace")]
+        match self {
+            Self::Chat => TraceGenAiOperation::Chat.as_str(),
+            Self::TextCompletion => TraceGenAiOperation::TextCompletion.as_str(),
+        }
+        #[cfg(not(feature = "trace"))]
         match self {
             Self::Chat => "chat",
             Self::TextCompletion => "text_completion",
@@ -54,6 +71,11 @@ pub(in crate::frontend) fn gen_ai_attrs(
     usage: &GenAiUsage,
     ids: &InferenceGenerationIds,
 ) -> BTreeMap<String, Value> {
+    #[cfg(feature = "trace")]
+    let provider_name = ProviderName::Skippy.as_str();
+    #[cfg(not(feature = "trace"))]
+    let provider_name = "skippy";
+
     let mut attrs = BTreeMap::from([
         (
             semconv::GEN_AI_OPERATION_NAME.to_string(),
@@ -61,7 +83,7 @@ pub(in crate::frontend) fn gen_ai_attrs(
         ),
         (
             semconv::GEN_AI_PROVIDER_NAME.to_string(),
-            json!(PROVIDER_NAME),
+            json!(provider_name),
         ),
         (semconv::GEN_AI_RESPONSE_MODEL.to_string(), json!(model_id)),
         (

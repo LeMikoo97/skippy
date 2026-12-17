@@ -1,4 +1,5 @@
-//! Cold exports read immutable cache owners, never a borrowed execution lane.
+//! Cold exports read cache owners, never modifying the lane serving a request
+//! ([`RuntimeState::export_resident_full_state`]).
 use super::*;
 
 use std::ops::ControlFlow;

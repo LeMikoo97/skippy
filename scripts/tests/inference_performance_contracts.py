@@ -1,15 +1,18 @@
 """Offline checks for the performance comparison's plan, servers, parsing and report."""
 
 import json
+import os
 import re
 import struct
+import sys
+import time
 import unittest
 from pathlib import Path
 from runpy import run_path
 from tempfile import TemporaryDirectory
 from unittest.mock import Mock, patch
 
-from lib import performance_arms, performance_backends, performance_load, performance_plan
+from lib import performance_arms, performance_backends, performance_load, performance_plan, process_memory
 from lib.gguf_header import trained_context
 from lib.inference_checks import memory_figures
 from lib.inference_nightly_metrics import contract
@@ -1544,6 +1547,177 @@ class SplitFormationTests(unittest.TestCase):
                         server, shape, out, work=work, harness_sha="a" * 40, ready_fn=lambda p, s: None)
                     self.assertEqual(samples, [])
                     self.assertEqual(calls, [("await", None), ("worker_ready",), ("await", "complete"), ("ack",)])
+
+
+class ProcessMemoryTests(unittest.TestCase):
+    def test_parse_proc_status_table(self):
+        cases = [
+            (
+                "Name:\tskippy\nVmHWM:\t   2048 kB\nVmRSS:\t   1024 kB\n"
+                "RssAnon:\t    512 kB\nRssFile:\t    256 kB\nRssShmem:\t     64 kB\n",
+                {
+                    "peak_rss_bytes": 2048 * 1024,
+                    "rss_bytes": 1024 * 1024,
+                    "rss_anon_bytes": 512 * 1024,
+                    "rss_file_bytes": 256 * 1024,
+                    "rss_shmem_bytes": 64 * 1024,
+                },
+            ),
+            ("VmRSS:\t  42 kB\nVmPeak:\t 99 kB\n", {"rss_bytes": 42 * 1024}),
+            ("", {}),
+            ("VmRSS: not_a_number kB\nVmHWM: 100 MB\n", {}),
+        ]
+        for text, expected in cases:
+            self.assertEqual(process_memory.parse_proc_status(text), expected)
+
+    def test_live_snapshot(self):
+        snap = process_memory.snapshot(os.getpid())
+        self.assertIsNotNone(snap)
+        self.assertGreater(snap["rss_bytes"], 0)
+        if sys.platform == "darwin":
+            self.assertGreater(snap["footprint_bytes"], 0)
+            self.assertGreaterEqual(snap["peak_footprint_bytes"], snap["footprint_bytes"])
+        elif sys.platform.startswith("linux"):
+            self.assertGreaterEqual(snap["peak_rss_bytes"], snap["rss_bytes"])
+
+    def test_memory_monitor_tracks_peak_and_ignores_invalid_pid(self):
+        for bad_pid in (None, 0, -1, True):
+            with process_memory.MemoryMonitor(bad_pid, interval=0.01) as monitor:
+                pass
+            self.assertIsNone(monitor.summary())
+
+        seq = iter([
+            {"rss_bytes": 100, "peak_rss_bytes": 120, "footprint_bytes": 200, "peak_footprint_bytes": 250},
+            {"rss_bytes": 300, "peak_rss_bytes": 320, "footprint_bytes": 500, "peak_footprint_bytes": 520},
+            {"rss_bytes": 150, "peak_rss_bytes": 320, "footprint_bytes": 280, "peak_footprint_bytes": 520,
+             "rss_anon_bytes": 90},
+        ])
+        last = {"rss_bytes": 150, "peak_rss_bytes": 320, "footprint_bytes": 280, "peak_footprint_bytes": 520,
+                "rss_anon_bytes": 90}
+
+        def fake_sampler(_pid):
+            return next(seq, last)
+
+        with process_memory.MemoryMonitor(12345, interval=0.01, sampler=fake_sampler) as monitor:
+            time.sleep(0.035)
+        summary = monitor.summary()
+        self.assertIsNotNone(summary)
+        self.assertGreaterEqual(summary["samples"], 2)
+        self.assertEqual(summary["start_rss_bytes"], 100)
+        self.assertEqual(summary["peak_rss_bytes"], 300)
+        self.assertEqual(summary["end_rss_bytes"], 150)
+        self.assertEqual(summary["process_peak_rss_bytes"], 320)
+        self.assertEqual(summary["start_footprint_bytes"], 200)
+        self.assertEqual(summary["peak_footprint_bytes"], 500)
+        self.assertEqual(summary["end_footprint_bytes"], 280)
+        self.assertEqual(summary["process_peak_footprint_bytes"], 520)
+        self.assertEqual(summary["end_rss_anon_bytes"], 90)
+
+    def test_report_rows_and_markdown_memory(self):
+        mib = 1024 ** 2
+        shape = {
+            "context_per_lane": 8192, "warmup_requests": 0,
+            "servers": [{"id": "lanes1", "lanes": 1, "pool_tokens": None, "points": [
+                {"id": "single-short", "concurrency": 1, "depth": 0,
+                 "input_tokens": 512, "output_tokens": 128, "requests": 8},
+            ]}],
+        }
+        metrics = {"output_tok_s": 50.0, "ttft_ms_p50": 100.0, "itl_ms_p50": 20.0}
+        with_proc = {
+            "harness": "h" * 40, "scenario_sha256": "s" * 64, "started_at": "2026-12-14T00:00:00Z",
+            "host": {"backend": "metal"},
+            "arms": [
+                {"label": "candidate", "kind": "skippy", "sha": "a" * 40, "binary_sha256": "x" * 64},
+                {"label": "baseline", "kind": "skippy", "sha": "b" * 40, "binary_sha256": "y" * 64},
+            ],
+            "models": {"qwen35-4b": {"revision": "r1", "trained_context": 32768}},
+            "samples": [
+                {"model": "qwen35-4b", "round": 1, "arm": "candidate", "server": "lanes1",
+                 "point": "single-short", "applied": {}, "unsupported": [], "rejected": None,
+                 "metrics": metrics, "memory": {
+                     "kv_caches": [{"bytes": 256 * mib, "cells": 8192}], "recurrent": [],
+                     "compute_bytes": 538 * mib,
+                     "process": {"peak_rss_bytes": 1000 * mib, "process_peak_rss_bytes": 1100 * mib,
+                                 "peak_footprint_bytes": 3000 * mib, "process_peak_footprint_bytes": 3100 * mib,
+                                 "end_rss_anon_bytes": 900 * mib, "end_rss_file_bytes": 100 * mib}}},
+                {"model": "qwen35-4b", "round": 1, "arm": "baseline", "server": "lanes1",
+                 "point": "single-short", "applied": {}, "unsupported": [], "rejected": None,
+                 "metrics": metrics, "memory": {
+                     "kv_caches": [{"bytes": 256 * mib, "cells": 8192}], "recurrent": [],
+                     "compute_bytes": 1048 * mib,
+                     "process": {"peak_rss_bytes": 1200 * mib, "process_peak_rss_bytes": 1250 * mib,
+                                 "peak_footprint_bytes": 4000 * mib, "process_peak_footprint_bytes": 4050 * mib}}},
+            ],
+        }
+        cand_row, base_row = list(performance_report.rows(with_proc, shape, {}, "job_1", {}))
+        self.assertEqual(cand_row["memory_compute_bytes"], 538 * mib)
+        self.assertEqual(cand_row["memory_kv_bytes"], 256 * mib)
+        self.assertEqual(cand_row["memory_peak_rss_bytes"], 1000 * mib)
+        self.assertEqual(cand_row["memory_process_peak_rss_bytes"], 1100 * mib)
+        self.assertEqual(cand_row["memory_peak_footprint_bytes"], 3000 * mib)
+        self.assertEqual(cand_row["memory_process_peak_footprint_bytes"], 3100 * mib)
+        self.assertEqual(cand_row["memory_end_rss_anon_bytes"], 900 * mib)
+        self.assertEqual(cand_row["memory_end_rss_file_bytes"], 100 * mib)
+        self.assertIsNone(base_row["memory_end_rss_anon_bytes"])
+
+        summary_rows = performance_report.summarize(with_proc["samples"])
+        md = performance_report.markdown("Test", "mac", summary_rows, with_proc)
+        self.assertIn("## Process memory (peak)", md)
+        self.assertIn("3000.0 MiB", md)
+        self.assertIn("4000.0 MiB", md)
+        self.assertIn("-25.0%", md)
+
+        without_proc = {**with_proc, "samples": [
+            {**s, "memory": {}} for s in with_proc["samples"]
+        ]}
+        plain_row, _ = list(performance_report.rows(without_proc, shape, {}, "job_1", {}))
+        self.assertIsNone(plain_row["memory_compute_bytes"])
+        self.assertIsNone(plain_row["memory_kv_bytes"])
+        self.assertIsNone(plain_row["memory_peak_footprint_bytes"])
+        plain_md = performance_report.markdown("Test", "mac", performance_report.summarize(without_proc["samples"]),
+                                               without_proc)
+        self.assertNotIn("## Process memory (peak)", plain_md)
+
+    def test_measure_records_per_point_process_memory(self):
+        measure_fn = run_path(str(Path(__file__).resolve().parents[1] / "inference-performance.py"))["measure"]
+        fake_proc = Mock(pid=4321)
+        fake_proc.poll.return_value = None
+        summaries = iter([{"peak_rss_bytes": 100, "samples": 2}, {"peak_rss_bytes": 250, "samples": 3}])
+
+        class FakeMonitor:
+            def __init__(self, pid):
+                self._pid = pid
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def summary(self):
+                return next(summaries)
+
+        with TemporaryDirectory() as tmp:
+            work, out = Path(tmp) / "work", Path(tmp) / "out"
+            out.mkdir()
+            built = {"label": "candidate", "kind": "skippy", "binary": "/bin/skippy"}
+            help_text = "--startup-timeout-secs --bind-addr --model-id --ctx-size --n-gpu-layers --model-path"
+            server = {"id": "lanes4", "lanes": 4, "pool_tokens": None, "points": [
+                {"id": "p1", "concurrency": 4, "depth": 0, "input_tokens": 64, "output_tokens": 16, "requests": 4},
+                {"id": "p2", "concurrency": 4, "depth": 0, "input_tokens": 64, "output_tokens": 16, "requests": 4},
+            ]}
+            shape = {"context_per_lane": 512, "warmup_requests": 0, "servers": [server]}
+            inputs = {"repo": "org/m", "revision": "r1", "trained_context": 4096, "tokenizer_path": "/t"}
+            with patch.dict(measure_fn.__globals__, WORK=work, start=lambda *a, **kw: fake_proc,
+                            stop=lambda p: None, ready=lambda p, s: None, offload=lambda l, p: None,
+                            memory_figures=lambda l, p: {"compute_bytes": 999}, MemoryMonitor=FakeMonitor,
+                            run_point=lambda *a, **kw: ({"output_tok_s": 10.0}, None)):
+                samples = measure_fn(built, help_text, Path("/m.gguf"), inputs, "qwen35-4b", 0,
+                                     server, shape, out)
+        self.assertEqual([s["memory"] for s in samples], [
+            {"compute_bytes": 999, "process": {"peak_rss_bytes": 100, "samples": 2}},
+            {"compute_bytes": 999, "process": {"peak_rss_bytes": 250, "samples": 3}},
+        ])
 
 
 if __name__ == "__main__":

@@ -236,6 +236,7 @@ pub struct LlamaHiddenStateProvider<'a> {
     session: &'a mut StageSession,
     context: *mut skippy_ffi::Opaque,
     n_embd: usize,
+    cancellation: super::DecisionCancellation<'a>,
 }
 
 impl<'a> LlamaHiddenStateProvider<'a> {
@@ -298,7 +299,16 @@ impl<'a> LlamaHiddenStateProvider<'a> {
             session,
             context,
             n_embd: n_embd as usize,
+            cancellation: super::DecisionCancellation::default(),
         })
+    }
+
+    pub(super) fn with_cancellation(
+        mut self,
+        cancellation: super::DecisionCancellation<'a>,
+    ) -> Self {
+        self.cancellation = cancellation;
+        self
     }
 }
 
@@ -344,7 +354,9 @@ impl HiddenStateProvider for LlamaHiddenStateProvider<'_> {
         };
         let mut states = Vec::with_capacity(rendered.len());
         let mut pieces = HashMap::new();
+        let cancellation = self.cancellation;
         for question in rendered {
+            cancellation.checkpoint()?;
             let prompt_tokens = tokenize(&question.prompt, true)?;
             let plain = tokenize(&question.prompt, false)?;
             let positions = resolve_positions(
@@ -368,6 +380,7 @@ impl HiddenStateProvider for LlamaHiddenStateProvider<'_> {
                 &positions,
                 batch_size,
                 |chunk| {
+                    cancellation.checkpoint()?;
                     self.session
                         .prefill_chunk(chunk)
                         .map_err(DecisionError::Backend)

@@ -22,6 +22,7 @@ use crate::vocabulary::{ensure_in_vocabulary, vocabulary_size};
 mod receipt_attention;
 mod receipt_glue;
 mod receipts;
+mod system_one;
 
 pub use receipt_attention::{
     ReceiptAttention, ReceiptAttentionOp, ReceiptAttentionWindow, ReceiptStoredRows,
@@ -872,104 +873,6 @@ impl StageModel {
         tokenize(self.inner.raw, text, add_special)
     }
 
-    /// Scores caller-declared labels at fixed positions in a DiffusionGemma
-    /// answer canvas using one zero-self-conditioning diffusion read.
-    pub fn system_one_read(
-        &self,
-        prompt_tokens: &[i32],
-        canvas_tokens: &[i32],
-        slots: &[SystemOneReadSlot],
-    ) -> Result<Vec<Vec<f32>>> {
-        if skippy_ffi::try_abi_features()
-            .is_none_or(|features| features & skippy_ffi::FEATURE_SYSTEM_ONE == 0)
-        {
-            return Err(anyhow!("native runtime does not support System One reads"));
-        }
-
-        let label_count = slots
-            .iter()
-            .try_fold(0usize, |count, slot| {
-                count.checked_add(slot.label_token_ids.len())
-            })
-            .context("System One label-token count overflow")?;
-        let mut labels = Vec::with_capacity(label_count);
-        let mut raw_slots = Vec::with_capacity(slots.len());
-        for slot in slots {
-            let label_token_offset = labels.len();
-            labels.extend_from_slice(&slot.label_token_ids);
-            raw_slots.push(skippy_ffi::SystemOneSlot {
-                canvas_position: slot.canvas_position,
-                label_token_offset,
-                label_token_count: slot.label_token_ids.len(),
-            });
-        }
-
-        let mut probabilities = vec![0.0_f32; labels.len()];
-        let mut output_count = 0usize;
-        let mut error = ptr::null_mut();
-        let status = unsafe {
-            native_call!(skippy_system_one_read(
-                self.inner.raw,
-                prompt_tokens.as_ptr(),
-                prompt_tokens.len(),
-                canvas_tokens.as_ptr(),
-                canvas_tokens.len(),
-                labels.as_ptr(),
-                labels.len(),
-                raw_slots.as_ptr(),
-                raw_slots.len(),
-                probabilities.as_mut_ptr(),
-                probabilities.len(),
-                &mut output_count,
-                &mut error,
-            ))
-        };
-        ensure_ok(status, error)?;
-        if output_count != probabilities.len() {
-            return Err(anyhow!(
-                "native System One read returned {output_count} probabilities for {} labels",
-                probabilities.len()
-            ));
-        }
-
-        let mut offset = 0usize;
-        Ok(slots
-            .iter()
-            .map(|slot| {
-                let end = offset + slot.label_token_ids.len();
-                let distribution = probabilities[offset..end].to_vec();
-                offset = end;
-                distribution
-            })
-            .collect())
-    }
-
-    /// Returns the fixed answer-canvas length encoded by a DiffusionGemma model.
-    pub fn system_one_canvas_length(&self) -> Result<usize> {
-        if skippy_ffi::try_abi_features()
-            .is_none_or(|features| features & skippy_ffi::FEATURE_SYSTEM_ONE == 0)
-        {
-            return Err(anyhow!("native runtime does not support System One reads"));
-        }
-
-        let mut canvas_token_count = 0usize;
-        let mut error = ptr::null_mut();
-        let status = unsafe {
-            native_call!(skippy_system_one_canvas_length(
-                self.inner.raw,
-                &mut canvas_token_count,
-                &mut error,
-            ))
-        };
-        ensure_ok(status, error)?;
-        if canvas_token_count == 0 {
-            return Err(anyhow!(
-                "native System One canvas length must be greater than zero"
-            ));
-        }
-        Ok(canvas_token_count)
-    }
-
     /// Tokenize without allocating a token buffer larger than `max_tokens`.
     ///
     /// The common case uses one native call with an optimistic buffer. If the
@@ -1013,7 +916,7 @@ impl StageModel {
     /// native microbatch, so it is only sound while the whole iteration is one
     /// microbatch. This branch rejects `kv_unified = false` in
     /// `RuntimeConfig::validate`, and native model loading always enables the
-    /// shared KV pool. #2238 permits non-unified KV only when a multi-lane
+    /// shared KV pool. Non-unified KV is permitted only when a multi-lane
     /// activation-exporting stage is rejected at model open; a single lane
     /// cannot batch requests. Recurrent and hybrid memory, including the
     /// qwen4exp indexer, splits an all-output batch by sequence (`split_seq`),
@@ -1190,6 +1093,31 @@ impl StageModelReader {
         unsafe { skippy_ffi::skippy_model_supports_causal_readout(self.inner.raw) }
     }
 
+    /// Number of tokens in the model vocabulary; valid ids are `0..size`.
+    ///
+    /// Callers that accept caller-supplied token ids use this to refuse ids the
+    /// native token lookup cannot index instead of passing them to a decode.
+    pub fn vocabulary_size(&self) -> Result<usize> {
+        vocabulary_size(self.inner.raw)
+    }
+
+    /// Whether this model may return shortened embeddings.
+    ///
+    /// A shorter vector is only meaningful for a model trained with Matryoshka
+    /// Representation Learning. That fact is not part of llama.cpp's model
+    /// schema, so a model declares it in GGUF metadata as
+    /// `skippy.embedding.mrl = true`, or an operator enables it for the process
+    /// with `SKIPPY_EMBEDDING_MRL=1`.
+    pub fn embedding_supports_mrl(&self) -> bool {
+        static ENV_OVERRIDE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ENV_OVERRIDE.get_or_init(|| {
+            matches!(
+                std::env::var("SKIPPY_EMBEDDING_MRL").as_deref(),
+                Ok("1" | "true" | "TRUE" | "yes" | "YES")
+            )
+        }) || gguf_flag(self.inner.raw, "skippy.embedding.mrl").unwrap_or(false)
+    }
+
     pub fn tokenize(&self, text: &str, add_special: bool) -> Result<Vec<i32>> {
         tokenize(self.inner.raw, text, add_special)
     }
@@ -1229,6 +1157,29 @@ impl StageModelReader {
     pub fn token_is_eog(&self, token: i32) -> Result<bool> {
         token_is_eog(self.inner.raw, token)
     }
+}
+
+/// Read a boolean-valued GGUF metadata key. `None` when the model or the key
+/// is absent, or the value is not a recognized boolean.
+fn gguf_flag(raw: *mut RawModel, key: &str) -> Option<bool> {
+    if raw.is_null() {
+        return None;
+    }
+    // SAFETY: `raw` is a live Skippy model; the llama model it returns is owned
+    // by it and only read here for its immutable metadata.
+    let model: *const skippy_ffi::Opaque =
+        unsafe { skippy_ffi::skippy_model_llama_model(raw) }.cast();
+    if model.is_null() {
+        return None;
+    }
+    // SAFETY: `model` is the live llama model checked above.
+    unsafe { skippy_ffi::llama_model_meta_val_str(model, key) }.and_then(|value| {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "1" | "true" | "yes" => Some(true),
+            "0" | "false" | "no" => Some(false),
+            _ => None,
+        }
+    })
 }
 
 fn detokenize_bytes(raw: *mut RawModel, tokens: &[i32]) -> Result<Vec<u8>> {

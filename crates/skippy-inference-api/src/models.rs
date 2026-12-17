@@ -65,6 +65,11 @@ pub enum ModelTask {
     ImageClassification,
 }
 
+/// Keep an absent capability out of the serialized model metadata.
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
 /// Task and format facts produced by the model runtime and exposed through
 /// Skippy model discovery. Consumers can preserve these facts when building
 /// richer catalogs, while adding their own provider and availability data.
@@ -80,6 +85,13 @@ pub struct ModelMetadata {
     pub input_modalities: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub output_modalities: Vec<String>,
+    /// Native embedding width, present for an embedding workload.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub embedding_dimensions: Option<u32>,
+    /// Whether `POST /v1/embeddings` accepts a smaller `dimensions` and returns
+    /// the shortened, renormalized vector.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub supports_embedding_dimensions: bool,
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
@@ -188,15 +200,16 @@ mod tests {
         assert!(bare.get("thinking").is_none());
 
         let controls = crate::thinking::ThinkingControls {
-            toggle: crate::thinking::ThinkingToggle::Observed,
             reasoning_parser: Some(true),
-            efforts: vec!["low".to_string(), "medium".to_string()],
+            efforts: vec![crate::ReasoningEffort::None, crate::ReasoningEffort::High],
         };
         let probed = serde_json::to_value(
             ModelObject::new("org/model:Q4_K_M").with_thinking(Some(controls)),
         )
         .unwrap();
-        assert_eq!(probed["thinking"]["toggle"], "observed");
-        assert_eq!(probed["thinking"]["efforts"][0], "low");
+        assert_eq!(
+            probed["thinking"],
+            serde_json::json!({ "reasoning_parser": true, "efforts": ["none", "high"] })
+        );
     }
 }

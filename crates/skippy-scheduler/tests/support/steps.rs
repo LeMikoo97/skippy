@@ -67,6 +67,7 @@ impl StepRecord {
             StepClass::Mixed => format!("M{}", self.decode_rows),
             StepClass::PromptOnly => "P".to_string(),
             StepClass::Separate => "S".to_string(),
+            StepClass::CacheCapture => "C".to_string(),
         };
         self.chunks
             .iter()
@@ -160,6 +161,7 @@ pub fn simulate_steps(
         grid: ChunkGrid::DEFAULT,
         min_chunk: MinChunk::new(NonZeroUsize::new(config.min_chunk).ok_or("min chunk")?),
         pool_room_tokens: None,
+        max_prompts: None,
     };
     let mut report = StepSimReport::default();
     let mut now = Duration::ZERO;

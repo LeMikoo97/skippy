@@ -45,9 +45,9 @@ GGUF files to an immutable revision and reuses installed files from the shared
 Hugging Face cache. It reports the model ID and API address when
 `GET /v1/models` succeeds.
 
-Skippy serves GGUF models and supported ONNX bundles. If you have a
-SafeTensors checkpoint, choose a published runtime bundle for the same
-model or convert the checkpoint offline.
+Skippy serves GGUF models, whisper.cpp speech models, and supported ONNX
+bundles. If you have a SafeTensors checkpoint, choose a published runtime
+bundle for the same model or convert the checkpoint offline.
 
 ```sh
 skippy-quantize convert /models/checkpoint /models/model.gguf
@@ -67,6 +67,21 @@ the corresponding automatic choices.
 For multimodal GGUFs, Skippy looks for a matching installed `mmproj` sidecar.
 Catalog downloads include the catalog's projector asset; select an explicit
 local projector with `--mmproj /path/to/mmproj.gguf`.
+
+A whisper.cpp model file (`ggml-*.bin`) is detected by its header and served
+as speech recognition instead of text generation. Point `--model` at a
+Hugging Face reference to the file, or `--model-path` at a local copy. It
+answers `/v1/audio/transcriptions`, `/v1/audio/translations`, and live
+transcription over `/v1/realtime`, and refuses chat. Select the device with
+`--speech-device` (`auto` by default, `cpu`, or a backend name such as `MTL0`)
+and bound concurrent transcriptions with `--speech-lanes` (default 2). The
+same keys work in a settings TOML under `[media]`.
+
+```sh
+skippy serve --model ggerganov/whisper.cpp:ggml-large-v3-turbo-q5_0.bin
+curl -sS http://127.0.0.1:9337/v1/audio/transcriptions \
+  -F model=ggml-large-v3-turbo-q5_0.bin -F file=@recording.wav
+```
 
 For an ONNX model, point `--model-path` at the complete bundle or use a
 Hugging Face reference with the `:onnx` selector. Skippy resolves and caches

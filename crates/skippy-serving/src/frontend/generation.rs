@@ -46,6 +46,7 @@ pub(in crate::frontend) use concurrency::*;
 pub(in crate::frontend) use draft_runner::*;
 pub(in crate::frontend) use execution::{generation_ids, run_blocking_generation_worker};
 pub(in crate::frontend) use gen_ai_semconv::{GenAiOperation, GenAiUsage, gen_ai_attrs};
+pub(crate) use http_request_span::openai_http_telemetry;
 #[cfg(test)]
 pub(in crate::frontend) use incremental_text::recorded_fixture;
 pub(in crate::frontend) use parsing::*;

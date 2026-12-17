@@ -337,7 +337,12 @@ Each measured server's startup also reports what it allocated beyond its
 weights, and every sample carries it as `memory`: each KV cache with its cells (a
 sliding-window model has two), the recurrent state, and the largest compute
 buffer on the device. Those are the figures a host's memory reserve is sized
-from, measured rather than estimated.
+from, measured rather than estimated. During each point, `memory.process` also
+samples live and peak OS memory on the serving process (Linux `/proc/<pid>/status`
+`VmRSS`/`VmHWM`/`RssAnon`/`RssFile`/`RssShmem`; macOS `proc_pid_rusage`
+`ri_resident_size`, `ri_phys_footprint`, and `ri_lifetime_max_phys_footprint`,
+which includes unified Metal buffers), exported to flat rows and rendered under
+`## Process memory (peak)` when present.
 
 ## Traces
 

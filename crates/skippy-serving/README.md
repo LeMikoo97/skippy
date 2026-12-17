@@ -115,6 +115,30 @@ topology, builds the stage configs, loads/starts handles, watches readiness and
 status, withdraws routes before shutdown, and then calls handle shutdown during
 unload or replan.
 
+### Optional split stage sessions
+
+An embedding host can install a `StageCoordinator` through
+`ModelServingHooks::with_stage_coordinator` and start each downstream stage
+with `start_binary_stage_with_sessions`. The host authenticates the buyer,
+binds the model revision and layer assignment to an attempt, and returns a
+shared `StageSession` for that attempt. Wire request and session IDs correlate
+frames within a loaded stage. They carry no authorization by themselves.
+
+Installing a coordinator on an unsplit model fails at load time. Metered
+split requests currently accept text only. Multimodal prompts are rejected
+before media projection because the position count is unknown at admission.
+
+The coordinator authorizes a cumulative position count before dispatch.
+Each runtime independently reserves its queued and running positions, then
+counts successful prefill, decode and verification work before forwarding.
+If a batch fails partway through, each completed request keeps its charge.
+The failed and unstarted requests release their reservations. A cached
+prediction requires an open, positive grant but consumes no positions.
+The host closes the allowance and awaits `drained()` for final counters, even
+on cancellation or a downstream failure. Pricing, authorization transport
+and settlement belong to the embedding application. The existing entrypoints
+keep their behavior without these hooks.
+
 ### In-process tokenizer capability
 
 `SkippyRuntimeHandle::tokenizer_capability()` returns a model-bound
@@ -141,11 +165,11 @@ deadline handling.
 ## Notes
 
 - `serve --stage-transport binary` is the tuned binary stage-to-stage path.
-- Binary stages participate in the breaking generation-19 stage protocol.
-  Stage compatibility requires the complete `stage-generation-19` control,
+- Binary stages participate in the breaking generation-21 stage protocol.
+  Stage compatibility requires the complete `stage-generation-21` control,
   status-list, strict-content-identity, stage-admission, and stale-window-discard
-  bundle, including bounded causal decision readouts. Older peers are rejected
-  during split planning rather than being mixed into a generation-19 topology.
+  bundle, including bounded causal decision readouts. Split planning rejects
+  older peers before binary transport begins.
 - Binary stages accept upstream protocol connections concurrently. Model
   execution remains serialized by the per-process runtime lock, but readiness,
   abandoned, or broken connections do not monopolize the listener and block the

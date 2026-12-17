@@ -109,6 +109,8 @@ Each event carries the machine's `backend`, `gpu_family` and `vram_gb`, and:
 | `request_kind` | `agentic`, `chat`, `completion` | `agentic` when tools were offered or the history carries tool results |
 | `tools_offered`, `tool_results`, `system_prompt` | `true` | Whether each was present. Never the tools, their names, or any message text |
 | `user_turns` | `1`, `3-4` | User messages in the history, bucketed |
+| `logprobs` | `none`, `chosen`, `top_1_5`, `top_6_20` | Alternatives per token the request asked logprobs for, banded: none, the chosen token alone, or up to 5 or 20 alternatives. Counts only, never the logprob values |
+| `sampled` | `true` | Whether the request sampled rather than decoding greedily: sampling on and a temperature above zero |
 | `serving` | `local`, `split` | Whole model, or stage 0 of a split |
 | `downstream_lanes`, `concurrency_limit` | `4`, `2` | Persistent lanes to the next split stage, and generations admitted at once |
 | `context_size`, `prompt_tokens`, `completion_tokens`, `context_tokens`, `context_fill`, `context_band` | `32768`, `3000`, `200`, `3200`, `0.0977`, `2k-8k` | Token counts only, never tokens |

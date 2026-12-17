@@ -801,7 +801,7 @@ impl GenerationTokenLimit {
                 //
                 // Rejecting a ceiling that wouldn't fit made routing and the
                 // backend disagree about a request the server could serve
-                // comfortably — issue #1350.
+                // comfortably.
                 let remaining = context_budget_completion_tokens(prompt_token_count, ctx_size)?;
                 Ok(remaining.min(max_tokens))
             }

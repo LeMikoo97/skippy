@@ -6,7 +6,7 @@ use skippy_guardrails::MESH_COMPACT_FIELD;
 
 use super::content_items::translate_responses_content_item;
 use super::conversation::{is_responses_tool_item, translate_responses_conversation_items};
-use super::{request_validation, store, stream, tools, turn};
+use super::{store, stream, tools, turn};
 use crate::errors::InferenceError;
 
 pub(super) fn alias_chat_max_tokens(object: &mut Map<String, Value>) -> bool {
@@ -193,7 +193,6 @@ pub(super) fn translate_openai_responses_input(
             id.as_str().unwrap_or_default(),
         ));
     }
-    request_validation::validate_request_fields(object)?;
     if object.insert(MESH_COMPACT_FIELD.into(), Value::Bool(false)) != Some(Value::Bool(false)) {
         changed = true;
     }
@@ -283,6 +282,17 @@ pub(super) fn translate_openai_responses_input(
     }
 
     Ok(changed)
+}
+
+/// Move the validated Responses control into the shared generation field.
+pub(super) fn translate_reasoning(object: &mut Map<String, Value>) -> bool {
+    let Some(mut reasoning) = object.remove("reasoning") else {
+        return false;
+    };
+    if let Some(effort) = reasoning.get_mut("effort").map(Value::take) {
+        object.insert("reasoning_effort".into(), effort);
+    }
+    true
 }
 
 pub(super) fn responses_conversation_id(value: &Value) -> Option<String> {

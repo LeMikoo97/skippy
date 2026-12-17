@@ -51,7 +51,7 @@ fn preflight_l3_kv_location(
 }
 
 /// Admission class for an exact-state capture.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum CaptureAdmission {
     /// Same-session continuation boundary (post-decode). Re-derivable only by
     /// replaying generation; competes for the reserved recorder slot.
@@ -83,14 +83,35 @@ pub(crate) enum SessionEndCapture {
     Deferred,
 }
 
-/// Total in-flight exact-state payloads per stage — exporting, queued in the
-/// recorder channel, or held by the recorder worker. Sized as channel
-/// capacity (1) plus one worker-held record.
-pub const EXACT_STATE_ADMISSION_TOTAL: usize = 2;
 /// Slots reserved for [`CaptureAdmission::Continuation`]: BestEffort captures
-/// can never occupy more than `TOTAL - RESERVED` slots, so a continuation
-/// boundary always finds a slot unless the whole budget is exhausted.
+/// can never take them, so a continuation boundary always finds room unless
+/// continuations themselves have exhausted the budget.
 pub const EXACT_STATE_ADMISSION_RESERVED: usize = 1;
+
+/// Most BestEffort credits one stage hands out, however many lanes it runs.
+const EXACT_STATE_ADMISSION_BEST_EFFORT_MAX: usize = 16;
+
+/// In-flight exact-state payloads one stage may hold: exporting, queued in
+/// the recorder channel, or held by the recorder worker. Each prefill lane
+/// captures at most one shared boundary at a time, so the BestEffort share
+/// follows the lane count; the reserved slots above it are for continuations.
+#[derive(Debug, Clone, Copy)]
+pub struct ExactStateAdmissionBudget {
+    best_effort_cap: usize,
+    total_cap: usize,
+}
+
+impl ExactStateAdmissionBudget {
+    pub fn for_lanes(lane_count: u32) -> Self {
+        let best_effort_cap = usize::try_from(lane_count)
+            .unwrap_or(1)
+            .clamp(1, EXACT_STATE_ADMISSION_BEST_EFFORT_MAX);
+        Self {
+            best_effort_cap,
+            total_cap: best_effort_cap + EXACT_STATE_ADMISSION_RESERVED,
+        }
+    }
+}
 
 /// Move-only credit for one in-flight exact-state payload. Construction
 /// reserves a slot atomically (CAS, so competing producers cannot
@@ -107,7 +128,12 @@ pub struct ExactStateAdmissionCredit {
 }
 
 impl ExactStateAdmissionCredit {
+    pub(crate) fn class(&self) -> CaptureAdmission {
+        self.class
+    }
+
     pub(crate) fn acquire(
+        budget: ExactStateAdmissionBudget,
         total: &Arc<std::sync::atomic::AtomicUsize>,
         best_effort: &Arc<std::sync::atomic::AtomicUsize>,
         class: CaptureAdmission,
@@ -117,7 +143,7 @@ impl ExactStateAdmissionCredit {
             CaptureAdmission::Continuation => {
                 let mut observed = total.load(Acquire);
                 loop {
-                    if observed >= EXACT_STATE_ADMISSION_TOTAL {
+                    if observed >= budget.total_cap {
                         return None;
                     }
                     match total.compare_exchange_weak(observed, observed + 1, AcqRel, Acquire) {
@@ -134,10 +160,9 @@ impl ExactStateAdmissionCredit {
                 }
             }
             CaptureAdmission::BestEffort => {
-                let reserved_cap = EXACT_STATE_ADMISSION_TOTAL - EXACT_STATE_ADMISSION_RESERVED;
                 let mut observed_best_effort = best_effort.load(Acquire);
                 loop {
-                    if observed_best_effort >= reserved_cap {
+                    if observed_best_effort >= budget.best_effort_cap {
                         return None;
                     }
                     match best_effort.compare_exchange_weak(
@@ -154,7 +179,7 @@ impl ExactStateAdmissionCredit {
                 // if the total budget was exhausted concurrently.
                 let mut observed_total = total.load(Acquire);
                 loop {
-                    if observed_total >= EXACT_STATE_ADMISSION_TOTAL {
+                    if observed_total >= budget.total_cap {
                         best_effort.fetch_sub(1, AcqRel);
                         return None;
                     }
@@ -412,6 +437,7 @@ impl KvStageIntegration {
             let promotion_enqueued = if let (Some(payload), Some(extra)) =
                 (promotion_payload, promotion_extra)
                 && let Some(admission_credit) = ExactStateAdmissionCredit::acquire(
+                    self.exact_state_admission_budget,
                     &self.admission_outstanding,
                     &self.admission_best_effort_outstanding,
                     CaptureAdmission::BestEffort,
@@ -424,7 +450,8 @@ impl KvStageIntegration {
                         payload,
                         extra,
                         namespace: identity.namespace.clone(),
-                        retention_priority: identity.retention_priority(),
+                        retention_priority: identity
+                            .exact_state_retention_priority(CaptureAdmission::BestEffort),
                         token_ids: stored_tokens,
                         l3_fill_claim: None,
                         write_through_l3: true,
@@ -752,6 +779,7 @@ impl KvStageIntegration {
         // path. Acquisition is a CAS reservation, so competing producers
         // cannot oversubscribe the budget.
         let Some(mut admission_credit) = ExactStateAdmissionCredit::acquire(
+            self.exact_state_admission_budget,
             &self.admission_outstanding,
             &self.admission_best_effort_outstanding,
             admission,
@@ -847,12 +875,13 @@ impl KvStageIntegration {
         };
         let payload_kind = payload.kind();
         let logical_bytes = payload.byte_len();
+        let retention_priority = identity.exact_state_retention_priority(admission_credit.class());
         match self.enqueue_exact_state_record(PendingExactStateRecord {
             page_id: identity.page_id.clone(),
             payload,
             extra,
             namespace: identity.namespace.clone(),
-            retention_priority: identity.retention_priority(),
+            retention_priority,
             token_ids: identity.token_ids.clone(),
             l3_fill_claim: None,
             write_through_l3,
@@ -1169,6 +1198,7 @@ impl KvStageIntegration {
             }));
         }
         let rewarm_enqueued = ExactStateAdmissionCredit::acquire(
+            self.exact_state_admission_budget,
             &self.admission_outstanding,
             &self.admission_best_effort_outstanding,
             CaptureAdmission::BestEffort,
@@ -1180,7 +1210,8 @@ impl KvStageIntegration {
                     payload: fill.payload,
                     extra: ExactStateExtra { kv_desc },
                     namespace: identity.namespace.clone(),
-                    retention_priority: identity.retention_priority(),
+                    retention_priority: identity
+                        .exact_state_retention_priority(CaptureAdmission::BestEffort),
                     token_ids: identity.token_ids[..token_count as usize].to_vec(),
                     l3_fill_claim: Some(l3_fill_claim_key(l3, location)),
                     write_through_l3: false,
@@ -1425,7 +1456,7 @@ mod tests {
 #[cfg(test)]
 mod admission_credit_tests {
     use super::{
-        CaptureAdmission, EXACT_STATE_ADMISSION_RESERVED, EXACT_STATE_ADMISSION_TOTAL,
+        CaptureAdmission, EXACT_STATE_ADMISSION_BEST_EFFORT_MAX, ExactStateAdmissionBudget,
         ExactStateAdmissionCredit,
     };
     use std::sync::{
@@ -1433,18 +1464,29 @@ mod admission_credit_tests {
         atomic::{AtomicUsize, Ordering},
     };
 
+    const SINGLE_LANE: u32 = 1;
+
     fn counters() -> (Arc<AtomicUsize>, Arc<AtomicUsize>) {
         (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)))
+    }
+
+    fn acquire(
+        total: &Arc<AtomicUsize>,
+        best_effort: &Arc<AtomicUsize>,
+        class: CaptureAdmission,
+    ) -> Option<ExactStateAdmissionCredit> {
+        ExactStateAdmissionCredit::acquire(
+            ExactStateAdmissionBudget::for_lanes(SINGLE_LANE),
+            total,
+            best_effort,
+            class,
+        )
     }
 
     #[test]
     fn construction_and_drop_account_exactly_once() {
         let (total, best_effort) = counters();
-        let guard = ExactStateAdmissionCredit::acquire(
-            &total,
-            &best_effort,
-            CaptureAdmission::Continuation,
-        );
+        let guard = acquire(&total, &best_effort, CaptureAdmission::Continuation);
         assert!(guard.is_some(), "fresh budget admits Continuation");
         assert_eq!(total.load(Ordering::Acquire), 1);
         drop(guard);
@@ -1454,40 +1496,28 @@ mod admission_credit_tests {
     #[test]
     fn continuation_declines_when_total_budget_exhausted() {
         let (total, best_effort) = counters();
-        let first = ExactStateAdmissionCredit::acquire(
-            &total,
-            &best_effort,
-            CaptureAdmission::Continuation,
-        );
-        let second = ExactStateAdmissionCredit::acquire(
-            &total,
-            &best_effort,
-            CaptureAdmission::Continuation,
-        );
-        assert!(first.is_some() && second.is_some(), "two slots for TOTAL=2");
-        let third = ExactStateAdmissionCredit::acquire(
-            &total,
-            &best_effort,
-            CaptureAdmission::Continuation,
+        let first = acquire(&total, &best_effort, CaptureAdmission::Continuation);
+        let second = acquire(&total, &best_effort, CaptureAdmission::Continuation);
+        assert!(
+            first.is_some() && second.is_some(),
+            "two slots at the single-lane total"
         );
         assert!(
-            third.is_none(),
-            "third Continuation must decline at TOTAL=2"
+            acquire(&total, &best_effort, CaptureAdmission::Continuation).is_none(),
+            "third Continuation must decline at total 2"
         );
         assert_eq!(total.load(Ordering::Acquire), 2);
     }
 
     #[test]
-    fn best_effort_declines_at_reserved_cap_even_with_budget_headroom() {
+    fn best_effort_declines_at_its_cap_even_with_total_headroom() {
         let (total, best_effort) = counters();
-        let first =
-            ExactStateAdmissionCredit::acquire(&total, &best_effort, CaptureAdmission::BestEffort);
+        let first = acquire(&total, &best_effort, CaptureAdmission::BestEffort);
         assert!(first.is_some());
-        let second =
-            ExactStateAdmissionCredit::acquire(&total, &best_effort, CaptureAdmission::BestEffort);
+        let second = acquire(&total, &best_effort, CaptureAdmission::BestEffort);
         assert!(
             second.is_none(),
-            "BestEffort cap is TOTAL - RESERVED = 1; second must decline"
+            "the single lane's one BestEffort slot is taken; second must decline"
         );
         assert_eq!(best_effort.load(Ordering::Acquire), 1);
     }
@@ -1495,14 +1525,9 @@ mod admission_credit_tests {
     #[test]
     fn continuation_admits_after_best_effort_under_reserved_share() {
         let (total, best_effort) = counters();
-        let best =
-            ExactStateAdmissionCredit::acquire(&total, &best_effort, CaptureAdmission::BestEffort);
+        let best = acquire(&total, &best_effort, CaptureAdmission::BestEffort);
         assert!(best.is_some(), "BestEffort takes its single slot");
-        let cont = ExactStateAdmissionCredit::acquire(
-            &total,
-            &best_effort,
-            CaptureAdmission::Continuation,
-        );
+        let cont = acquire(&total, &best_effort, CaptureAdmission::Continuation);
         assert!(
             cont.is_some(),
             "Continuation must admit into the reserved share"
@@ -1510,10 +1535,60 @@ mod admission_credit_tests {
     }
 
     #[test]
+    fn best_effort_credits_scale_with_lanes_and_leave_the_reserved_slot() {
+        for (lanes, best_effort_cap) in [
+            (0, 1),
+            (1, 1),
+            (4, 4),
+            (16, 16),
+            (u32::MAX, EXACT_STATE_ADMISSION_BEST_EFFORT_MAX),
+        ] {
+            let budget = ExactStateAdmissionBudget::for_lanes(lanes);
+            assert_eq!(budget.best_effort_cap, best_effort_cap, "lanes={lanes}");
+            assert_eq!(budget.total_cap, best_effort_cap + 1, "lanes={lanes}");
+
+            let (total, best_effort) = counters();
+            let held: Vec<_> = (0..best_effort_cap)
+                .map(|_| {
+                    ExactStateAdmissionCredit::acquire(
+                        budget,
+                        &total,
+                        &best_effort,
+                        CaptureAdmission::BestEffort,
+                    )
+                    .expect("one shared-boundary capture per lane")
+                })
+                .collect();
+            assert!(
+                ExactStateAdmissionCredit::acquire(
+                    budget,
+                    &total,
+                    &best_effort,
+                    CaptureAdmission::BestEffort
+                )
+                .is_none(),
+                "lanes={lanes}: one more shared boundary than lanes must decline"
+            );
+            let continuation = ExactStateAdmissionCredit::acquire(
+                budget,
+                &total,
+                &best_effort,
+                CaptureAdmission::Continuation,
+            )
+            .expect("a continuation still finds the reserved slot");
+            assert_eq!(total.load(Ordering::Acquire), held.len() + 1);
+            drop((held, continuation));
+            assert_eq!(best_effort.load(Ordering::Acquire), 0);
+            assert_eq!(total.load(Ordering::Acquire), 0);
+        }
+    }
+
+    #[test]
     fn concurrent_producers_never_oversubscribe_the_budget() {
         use std::sync::Barrier;
         const THREADS: usize = 4;
         const ATTEMPTS: usize = 25;
+        let budget = ExactStateAdmissionBudget::for_lanes(SINGLE_LANE);
         // ONE shared budget for every producer: racing acquisitions hit the
         // SAME counters, classes are mixed per attempt (both CAS paths,
         // including the BestEffort rollback, race concurrently), credits are
@@ -1534,9 +1609,7 @@ mod admission_credit_tests {
                         } else {
                             CaptureAdmission::BestEffort
                         };
-                        if let Some(credit) =
-                            ExactStateAdmissionCredit::acquire(&total, &best_effort, class)
-                        {
+                        if let Some(credit) = acquire(&total, &best_effort, class) {
                             held.push((class, credit));
                         }
                     }
@@ -1553,11 +1626,11 @@ mod admission_credit_tests {
             .filter(|(class, _)| *class == CaptureAdmission::BestEffort)
             .count();
         // Retention bounds with mixed classes: Continuation fills at most
-        // TOTAL slots, BestEffort at most TOTAL - RESERVED, and together they
-        // cannot exceed the total budget.
-        assert!(held.len() <= EXACT_STATE_ADMISSION_TOTAL);
+        // `total_cap` slots, BestEffort at most `best_effort_cap`, and
+        // together they cannot exceed the total budget.
+        assert!(held.len() <= budget.total_cap);
         assert!(
-            held_best_effort <= EXACT_STATE_ADMISSION_TOTAL - EXACT_STATE_ADMISSION_RESERVED,
+            held_best_effort <= budget.best_effort_cap,
             "BestEffort holds must respect the reserved share"
         );
         assert_eq!(
@@ -1571,15 +1644,11 @@ mod admission_credit_tests {
             "retained credits must account for the BestEffort counter"
         );
 
-        // Top the budget up to exactly TOTAL held credits so the hammer below
-        // runs against a deterministically exhausted budget.
-        while held.len() < EXACT_STATE_ADMISSION_TOTAL {
-            let credit = ExactStateAdmissionCredit::acquire(
-                &total,
-                &best_effort,
-                CaptureAdmission::Continuation,
-            )
-            .expect("topping up an under-subscribed budget must succeed");
+        // Top the budget up to exactly `total_cap` held credits so the hammer
+        // below runs against a deterministically exhausted budget.
+        while held.len() < budget.total_cap {
+            let credit = acquire(&total, &best_effort, CaptureAdmission::Continuation)
+                .expect("topping up an under-subscribed budget must succeed");
             held.push((CaptureAdmission::Continuation, credit));
         }
 
@@ -1597,12 +1666,7 @@ mod admission_credit_tests {
                     hammer.wait();
                     for _ in 0..ATTEMPTS {
                         assert!(
-                            ExactStateAdmissionCredit::acquire(
-                                &total,
-                                &best_effort,
-                                CaptureAdmission::BestEffort
-                            )
-                            .is_none(),
+                            acquire(&total, &best_effort, CaptureAdmission::BestEffort).is_none(),
                             "an exhausted budget must decline every BestEffort attempt"
                         );
                     }
@@ -1628,13 +1692,8 @@ mod admission_credit_tests {
         drop(held);
         assert_eq!(total.load(Ordering::Acquire), 0);
         assert_eq!(best_effort.load(Ordering::Acquire), 0);
-        let recovery_continuation = ExactStateAdmissionCredit::acquire(
-            &total,
-            &best_effort,
-            CaptureAdmission::Continuation,
-        );
-        let recovery_best_effort =
-            ExactStateAdmissionCredit::acquire(&total, &best_effort, CaptureAdmission::BestEffort);
+        let recovery_continuation = acquire(&total, &best_effort, CaptureAdmission::Continuation);
+        let recovery_best_effort = acquire(&total, &best_effort, CaptureAdmission::BestEffort);
         assert!(
             recovery_continuation.is_some() && recovery_best_effort.is_some(),
             "budget must recover after the drain"
@@ -1655,18 +1714,10 @@ mod admission_credit_tests {
         // mixed-contention test above can retain a BestEffort credit, in
         // which case its hammer exits at the class cap throughout.
         let (total, best_effort) = counters();
-        let first = ExactStateAdmissionCredit::acquire(
-            &total,
-            &best_effort,
-            CaptureAdmission::Continuation,
-        )
-        .expect("first Continuation admitted");
-        let second = ExactStateAdmissionCredit::acquire(
-            &total,
-            &best_effort,
-            CaptureAdmission::Continuation,
-        )
-        .expect("second Continuation admitted");
+        let first = acquire(&total, &best_effort, CaptureAdmission::Continuation)
+            .expect("first Continuation admitted");
+        let second = acquire(&total, &best_effort, CaptureAdmission::Continuation)
+            .expect("second Continuation admitted");
         assert_eq!(total.load(Ordering::Acquire), 2);
         assert_eq!(best_effort.load(Ordering::Acquire), 0);
 
@@ -1680,12 +1731,7 @@ mod admission_credit_tests {
                     barrier.wait();
                     for _ in 0..ATTEMPTS {
                         assert!(
-                            ExactStateAdmissionCredit::acquire(
-                                &total,
-                                &best_effort,
-                                CaptureAdmission::BestEffort
-                            )
-                            .is_none(),
+                            acquire(&total, &best_effort, CaptureAdmission::BestEffort).is_none(),
                             "a continuation-exhausted budget must decline every BestEffort via rollback"
                         );
                     }
@@ -1711,8 +1757,7 @@ mod admission_credit_tests {
         assert_eq!(total.load(Ordering::Acquire), 0);
         assert_eq!(best_effort.load(Ordering::Acquire), 0);
         assert!(
-            ExactStateAdmissionCredit::acquire(&total, &best_effort, CaptureAdmission::BestEffort)
-                .is_some(),
+            acquire(&total, &best_effort, CaptureAdmission::BestEffort).is_some(),
             "budget recovers after the drain"
         );
     }

@@ -58,10 +58,7 @@ pub struct SpeechRecognitionBackend {
     model: Arc<dyn SpeechTranscriber>,
     /// Bounds concurrent transcriptions; each holds its own decoder state.
     lanes: Arc<Semaphore>,
-    /// Bounds live sessions, each of which holds a blocking thread.
-    live_sessions: Arc<Semaphore>,
-    /// A live session with no input for this long ends.
-    live_idle_timeout: Duration,
+    live: LiveSpeechBackend,
 }
 
 /// Live sessions one backend runs at once.
@@ -75,20 +72,27 @@ impl SpeechRecognitionBackend {
         model: Arc<dyn SpeechTranscriber>,
         concurrency: usize,
     ) -> Self {
+        let lanes = Arc::new(Semaphore::new(concurrency.max(1)));
+        let live_model = model.clone();
         Self {
             model_id: model_id.into(),
             model,
-            lanes: Arc::new(Semaphore::new(concurrency.max(1))),
-            live_sessions: Arc::new(Semaphore::new(DEFAULT_MAX_LIVE_SESSIONS)),
-            live_idle_timeout: DEFAULT_LIVE_IDLE_TIMEOUT,
+            live: LiveSpeechBackend::new(
+                lanes.clone(),
+                false,
+                move |pcm, options, cancellation| {
+                    live_model.transcribe(pcm, options, &|| cancellation.is_cancelled())
+                },
+            ),
+            lanes,
         }
     }
 
     /// Overrides how many live sessions may run at once and how long one may
     /// sit without input before it ends.
     pub fn with_live_limits(mut self, max_sessions: usize, idle_timeout: Duration) -> Self {
-        self.live_sessions = Arc::new(Semaphore::new(max_sessions.max(1)));
-        self.live_idle_timeout = idle_timeout;
+        self.live.sessions = Arc::new(Semaphore::new(max_sessions.max(1)));
+        self.live.idle_timeout = idle_timeout;
         self
     }
 
@@ -203,16 +207,98 @@ impl InferenceBackend for SpeechRecognitionBackend {
                 config.model, self.model_id
             )));
         }
+        Ok(self.live.start(config, context))
+    }
+
+    async fn chat_completion(
+        &self,
+        _request: GenerationRequest,
+    ) -> InferenceResult<GenerationResponse> {
+        Err(speech_only())
+    }
+
+    async fn chat_completion_stream(
+        &self,
+        _request: GenerationRequest,
+        _context: InferenceRequestContext,
+    ) -> InferenceResult<GenerationEventStream> {
+        Err(speech_only())
+    }
+}
+
+type SpeechPass = dyn Fn(&[f32], &TranscriptionOptions, &CancellationToken) -> anyhow::Result<Transcription>
+    + Send
+    + Sync;
+
+/// Runs the live PCM and transcript event protocol for a speech transcriber.
+#[derive(Clone)]
+pub struct LiveSpeechBackend {
+    transcribe: Arc<SpeechPass>,
+    lanes: Arc<Semaphore>,
+    sessions: Arc<Semaphore>,
+    idle_timeout: Duration,
+    whole_windows: bool,
+}
+
+impl LiveSpeechBackend {
+    /// Create a backend for a transcriber that returns text without segment times.
+    /// A pass runs on the session's blocking worker and must honor cancellation.
+    pub fn without_segment_times(
+        concurrency: usize,
+        transcribe: impl Fn(
+            &[f32],
+            &TranscriptionOptions,
+            &CancellationToken,
+        ) -> anyhow::Result<Transcription>
+        + Send
+        + Sync
+        + 'static,
+    ) -> Self {
+        Self::new(
+            Arc::new(Semaphore::new(concurrency.max(1))),
+            true,
+            transcribe,
+        )
+    }
+
+    fn new(
+        lanes: Arc<Semaphore>,
+        whole_windows: bool,
+        transcribe: impl Fn(
+            &[f32],
+            &TranscriptionOptions,
+            &CancellationToken,
+        ) -> anyhow::Result<Transcription>
+        + Send
+        + Sync
+        + 'static,
+    ) -> Self {
+        Self {
+            transcribe: Arc::new(transcribe),
+            lanes,
+            sessions: Arc::new(Semaphore::new(DEFAULT_MAX_LIVE_SESSIONS)),
+            idle_timeout: DEFAULT_LIVE_IDLE_TIMEOUT,
+            whole_windows,
+        }
+    }
+
+    /// Open a live session. The owning backend validates model selection.
+    pub fn start(
+        &self,
+        config: RealtimeTranscriptionConfig,
+        context: InferenceRequestContext,
+    ) -> RealtimeTranscriptionSession {
         let (session, mut input, output) = RealtimeTranscriptionSession::channels();
         let live = LiveSession {
-            model: self.model.clone(),
+            transcribe: self.transcribe.clone(),
             lanes: self.lanes.clone(),
             runtime: tokio::runtime::Handle::current(),
             cancellation: context.cancellation_token(),
-            idle_timeout: self.live_idle_timeout,
+            idle_timeout: self.idle_timeout,
             output,
+            whole_windows: self.whole_windows,
         };
-        let sessions = self.live_sessions.clone();
+        let sessions = self.sessions.clone();
         tokio::spawn(async move {
             // No thread until the client sends something: an idle or probing
             // connection costs nothing here.
@@ -235,38 +321,25 @@ impl InferenceBackend for SpeechRecognitionBackend {
             };
             let _ = task::spawn_blocking(move || {
                 let _slot = slot;
+                let _context = context;
                 live.run(config, first, input);
             })
             .await;
         });
-        Ok(session)
-    }
-
-    async fn chat_completion(
-        &self,
-        _request: GenerationRequest,
-    ) -> InferenceResult<GenerationResponse> {
-        Err(speech_only())
-    }
-
-    async fn chat_completion_stream(
-        &self,
-        _request: GenerationRequest,
-        _context: InferenceRequestContext,
-    ) -> InferenceResult<GenerationEventStream> {
-        Err(speech_only())
+        session
     }
 }
 
 /// One live transcription session, run on a blocking thread: it owns the
 /// stream state and takes a model lane only while a pass runs.
 struct LiveSession {
-    model: Arc<dyn SpeechTranscriber>,
+    transcribe: Arc<SpeechPass>,
     lanes: Arc<Semaphore>,
     runtime: tokio::runtime::Handle,
     cancellation: CancellationToken,
     idle_timeout: Duration,
     output: mpsc::Sender<RealtimeOutput>,
+    whole_windows: bool,
 }
 
 impl LiveSession {
@@ -277,7 +350,12 @@ impl LiveSession {
         first: RealtimeInput,
         mut input: mpsc::Receiver<RealtimeInput>,
     ) {
-        let mut stream = SpeechStream::new(stream_config(&config));
+        let config_for_stream = stream_config(&config);
+        let mut stream = if self.whole_windows {
+            SpeechStream::new_without_segment_times(config_for_stream)
+        } else {
+            SpeechStream::new(config_for_stream)
+        };
         let mut resampler = PcmResampler::new(config.input_sample_rate);
         let mut next = Some(first);
         while let Some(command) = next.take() {
@@ -393,8 +471,7 @@ impl LiveSession {
                 }
             }
         })?;
-        self.model
-            .transcribe(samples, options, &|| self.cancellation.is_cancelled())
+        (self.transcribe)(samples, options, &self.cancellation)
     }
 
     fn report(&self, event: SpeechStreamEvent) {

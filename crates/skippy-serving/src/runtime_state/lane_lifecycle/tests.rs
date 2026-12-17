@@ -4,6 +4,8 @@ use std::sync::Mutex as StdMutex;
 
 #[path = "tests/generation_warmup.rs"]
 mod generation_warmup;
+#[path = "tests/resident_copy.rs"]
+mod resident_copy;
 
 struct RecordingSessionObserver(StdMutex<Vec<crate::runtime_state::SessionLifecycleEvent>>);
 
@@ -241,6 +243,33 @@ fn create_indexed_lane_resource_returns_freed_index_on_create_failure() {
     assert_eq!(idx, 0);
     assert_eq!(next_lane_index, 1);
     assert!(free_lane_indices.is_empty());
+}
+
+#[test]
+fn a_temporary_job_declines_when_every_lane_is_busy() -> Result<()> {
+    let mut runtime = RuntimeState::new_modelless_for_test(1);
+    runtime.next_lane_index = 1;
+    assert_eq!(runtime.with_clean_lane(|_| Ok(Some(())))?, None);
+    Ok(())
+}
+
+#[test]
+fn a_temporary_job_borrows_an_idle_lane_and_releases_one_it_cannot_reset() -> Result<()> {
+    let mut runtime = RuntimeState::new_modelless_for_test(1);
+    runtime.idle_sessions.push(RuntimeLaneSession {
+        index: 0,
+        session: skippy_runtime::StageSession::detached_dflash_for_test(),
+        resident_prefix: None,
+    });
+    runtime.next_lane_index = 1;
+    assert_eq!(
+        runtime.with_clean_lane(|lane| Ok(Some(lane.token_count())))?,
+        Some(0)
+    );
+    // a detached test session has no native state to reset, so its lane is released, not parked
+    assert!(runtime.idle_sessions.is_empty());
+    assert_eq!(runtime.free_lane_indices, [0]);
+    Ok(())
 }
 
 #[test]

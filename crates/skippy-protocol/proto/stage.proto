@@ -18,6 +18,8 @@ message StageControlRequest {
     ClaimCoordinator claim_coordinator = 7;
     LoadStage load_local_stage = 8;
   }
+  optional string traceparent = 9;
+  optional string tracestate = 10;
 }
 
 message StageControlResponse {

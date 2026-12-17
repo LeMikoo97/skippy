@@ -4,6 +4,8 @@ pub mod adapters;
 pub mod backend;
 pub mod execution;
 mod inference_pool;
+#[cfg(feature = "live-transcription")]
+mod live_transcription;
 pub mod model;
 pub mod ocr;
 pub mod pdf;

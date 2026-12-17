@@ -27,7 +27,7 @@ use std::time::Instant;
 ///
 /// Exported because host-runtime routing must use the same rule when it decides
 /// whether a target's context can fit a request. Two different rules here mean
-/// routing can refuse a request the server would have served (see issue #1350).
+/// routing can refuse a request the server would have served.
 pub const DECODE_BATCH_HEADROOM_TOKENS: usize = 512;
 
 #[derive(Debug)]

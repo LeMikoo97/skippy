@@ -211,6 +211,7 @@ pub fn admitted_stage_config(
             family_policy.stage_kv_cache_config_for_package(&config, Path::new(&package.local_ref))
         },
     );
+    crate::family_policy::apply_default_n_ubatch(&mut config);
     Ok(config)
 }
 

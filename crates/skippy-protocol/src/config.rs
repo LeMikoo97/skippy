@@ -337,6 +337,12 @@ pub enum BatchPolicyKind {
     /// The oldest prompts prefill first, one at a time unless
     /// `prefill_prompts` allows more.
     PromptOrder,
+    /// Setup-aware step partition prioritizing shortest remaining prompts
+    /// first (SSP-S) with online step-cost learning and decode stall capping.
+    ShortestFirst,
+    /// Setup-aware step partition co-finishing each group's prompts together
+    /// behind a hold barrier (SSP-CF) with online step-cost learning.
+    CoFinish,
 }
 
 impl BatchPolicyKind {
@@ -344,6 +350,8 @@ impl BatchPolicyKind {
         match self {
             Self::ArrivalOrder => "arrival_order",
             Self::PromptOrder => "prompt_order",
+            Self::ShortestFirst => "shortest_first",
+            Self::CoFinish => "co_finish",
         }
     }
 }
@@ -517,6 +525,9 @@ pub struct BatchConfig {
     pub prefill_chunk: Option<PrefillChunk>,
     /// Where the shared-prefix checkpoint lands.
     pub checkpoint_align: Option<CheckpointAlign>,
+    /// The most one step may add to each generating request's gap, in
+    /// milliseconds, for the policies that cap it.
+    pub stall_cap_ms: Option<NonZeroU32>,
 }
 
 impl BatchConfig {
@@ -553,6 +564,8 @@ struct BatchConfigWire {
     prefill_shared_tokens: Option<NonZeroU32>,
     #[serde(default)]
     checkpoint_align: Option<CheckpointAlign>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    stall_cap_ms: Option<NonZeroU32>,
 }
 
 impl TryFrom<BatchConfigWire> for BatchConfig {
@@ -579,6 +592,7 @@ impl TryFrom<BatchConfigWire> for BatchConfig {
             wait_sessions: wire.wait_sessions,
             prefill_chunk,
             checkpoint_align: wire.checkpoint_align,
+            stall_cap_ms: wire.stall_cap_ms,
         })
     }
 }
@@ -599,6 +613,7 @@ impl From<BatchConfig> for BatchConfigWire {
             }),
             prefill_shared_tokens: config.prefill_shared_tokens(),
             checkpoint_align: config.checkpoint_align,
+            stall_cap_ms: config.stall_cap_ms,
         }
     }
 }
@@ -914,6 +929,104 @@ pub struct StageKvCacheConfig {
     /// What finished requests may keep resident in the KV pool for reuse.
     #[serde(default)]
     pub retention: StageKvRetention,
+    /// Reserved for L3 persistence. Serving rejects a configured policy at
+    /// cache admission until the runtime can enforce it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub persistence: Option<CachePersistencePolicy>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum L3RecordFormat {
+    #[default]
+    FullSnapshot,
+    AppendOnlyDelta,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum TurnPersistenceTrigger {
+    Off,
+    #[default]
+    IdleOnly,
+    TurnEnd,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize)]
+#[serde(try_from = "u8", into = "u8")]
+pub struct LowWaterPercent(u8);
+
+impl LowWaterPercent {
+    pub const DEFAULT: Self = Self(75);
+
+    pub const fn new(percent: u8) -> Option<Self> {
+        if percent >= 1 && percent <= 99 {
+            Some(Self(percent))
+        } else {
+            None
+        }
+    }
+
+    pub const fn get(self) -> u8 {
+        self.0
+    }
+
+    pub const fn target_bytes(self, budget_bytes: u64) -> u64 {
+        ((budget_bytes as u128 * self.0 as u128) / 100) as u64
+    }
+}
+
+impl Default for LowWaterPercent {
+    fn default() -> Self {
+        Self::DEFAULT
+    }
+}
+
+impl TryFrom<u8> for LowWaterPercent {
+    type Error = String;
+
+    fn try_from(percent: u8) -> Result<Self, Self::Error> {
+        Self::new(percent)
+            .ok_or_else(|| format!("low_water percent must be in 1..=99, got {percent}"))
+    }
+}
+
+impl From<LowWaterPercent> for u8 {
+    fn from(percent: LowWaterPercent) -> Self {
+        percent.0
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ModelDiskBudget {
+    pub budget_bytes: NonZeroU64,
+    #[serde(default)]
+    pub low_water: LowWaterPercent,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize, Serialize)]
+#[serde(tag = "mode", rename_all = "kebab-case", deny_unknown_fields)]
+pub enum ShutdownFlushPolicy {
+    #[default]
+    Disabled,
+    Bounded {
+        budget_bytes: NonZeroU64,
+        timeout_ms: NonZeroU64,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct CachePersistencePolicy {
+    #[serde(default)]
+    pub record_format: L3RecordFormat,
+    #[serde(default)]
+    pub turn_persistence: TurnPersistenceTrigger,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_disk_budget: Option<ModelDiskBudget>,
+    #[serde(default)]
+    pub shutdown_flush: ShutdownFlushPolicy,
 }
 
 /// How many KV pool cells finished requests may keep resident, beyond what
@@ -1128,6 +1241,28 @@ mod prefill_chunk_tests {
     }
 }
 
+#[cfg(test)]
+mod stall_cap_tests {
+    use super::BatchConfig;
+    use serde_json::json;
+    use std::num::NonZeroU32;
+
+    #[test]
+    fn stall_cap_ms_round_trips_and_an_unset_one_stays_off_the_wire() {
+        let config: BatchConfig = serde_json::from_value(json!({ "stall_cap_ms": 120 })).unwrap();
+        assert_eq!(config.stall_cap_ms, NonZeroU32::new(120));
+        assert_eq!(
+            serde_json::to_value(&config).unwrap()["stall_cap_ms"],
+            json!(120)
+        );
+        assert!(serde_json::from_value::<BatchConfig>(json!({ "stall_cap_ms": 0 })).is_err());
+        assert_eq!(
+            serde_json::to_string(&BatchConfig::default()).unwrap(),
+            r#"{"policy":null,"decode_window_us":null,"prefill_window_per_token_us":null,"prefill_prompts":null,"prefill_wait":null,"mixing":null,"wait_sessions":null,"prefill_chunk":null,"prefill_shared_tokens":null,"checkpoint_align":null}"#
+        );
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 pub struct StageTopology {
     pub topology_id: String,
@@ -1199,5 +1334,72 @@ mod operator_cache_config_tests {
             "mode": "lookup-record", "max_entries": 32, "max_bytes": 1024,
         });
         assert!(serde_json::from_value::<StageConfig>(resources).is_ok());
+    }
+}
+
+#[cfg(test)]
+mod cache_persistence_policy_tests {
+    use super::{
+        CachePersistencePolicy, L3RecordFormat, LowWaterPercent, ModelDiskBudget,
+        ShutdownFlushPolicy, StageKvCacheConfig, TurnPersistenceTrigger,
+    };
+    use serde_json::json;
+    use std::num::NonZeroU64;
+
+    #[test]
+    fn low_water_percent_validates_range_on_serde_and_computes_target() {
+        for valid in [1u8, 75, 99] {
+            let parsed: LowWaterPercent = serde_json::from_value(json!(valid)).unwrap();
+            assert_eq!(parsed.get(), valid);
+            assert_eq!(serde_json::to_value(parsed).unwrap(), json!(valid));
+        }
+        for invalid in [0u8, 100, 255] {
+            assert!(serde_json::from_value::<LowWaterPercent>(json!(invalid)).is_err());
+        }
+        assert_eq!(
+            LowWaterPercent::DEFAULT.target_bytes(u64::MAX),
+            ((u64::MAX as u128 * 75) / 100) as u64
+        );
+    }
+
+    #[test]
+    fn stage_kv_cache_config_omits_unset_persistence_on_wire() {
+        let parsed: StageKvCacheConfig = serde_json::from_value(json!({})).unwrap();
+        assert_eq!(parsed.persistence, None);
+        let serialized = serde_json::to_value(&parsed).unwrap();
+        assert!(serialized.get("persistence").is_none());
+    }
+
+    #[test]
+    fn cache_persistence_policy_roundtrips_all_variants() {
+        let variants = [
+            CachePersistencePolicy::default(),
+            CachePersistencePolicy {
+                record_format: L3RecordFormat::FullSnapshot,
+                turn_persistence: TurnPersistenceTrigger::Off,
+                model_disk_budget: Some(ModelDiskBudget {
+                    budget_bytes: NonZeroU64::new(4096).unwrap(),
+                    low_water: LowWaterPercent::default(),
+                }),
+                shutdown_flush: ShutdownFlushPolicy::Disabled,
+            },
+            CachePersistencePolicy {
+                record_format: L3RecordFormat::AppendOnlyDelta,
+                turn_persistence: TurnPersistenceTrigger::TurnEnd,
+                model_disk_budget: Some(ModelDiskBudget {
+                    budget_bytes: NonZeroU64::new(8192).unwrap(),
+                    low_water: LowWaterPercent::new(60).unwrap(),
+                }),
+                shutdown_flush: ShutdownFlushPolicy::Bounded {
+                    budget_bytes: NonZeroU64::new(1024).unwrap(),
+                    timeout_ms: NonZeroU64::new(500).unwrap(),
+                },
+            },
+        ];
+        for policy in variants {
+            let encoded = serde_json::to_value(policy).unwrap();
+            let decoded: CachePersistencePolicy = serde_json::from_value(encoded).unwrap();
+            assert_eq!(decoded, policy);
+        }
     }
 }
