@@ -68,6 +68,7 @@ async fn terminal_with_sessions(
         config,
         topology: None,
         metrics_otlp_grpc: None,
+        trace: Default::default(),
         telemetry_queue_capacity: 1,
         telemetry_level: crate::telemetry::TelemetryLevel::Off,
         max_inflight: 4,

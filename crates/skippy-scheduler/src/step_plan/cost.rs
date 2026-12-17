@@ -63,6 +63,92 @@ impl StepShape {
 }
 
 const DEPTH_UNIT_TOKENS: f64 = 4_096.0;
+const BYTES_PER_MIB: f64 = 1_048_576.0;
+
+/// Payload size of a prefix-cache capture step.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CacheCaptureShape {
+    pub bytes: u64,
+}
+
+/// Payload size and delta chain depth of a prefix-cache restore.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CacheRestoreShape {
+    pub bytes: u64,
+    pub chain_depth: u16,
+}
+
+/// Linear wall-time terms for prefix-cache capture and restore I/O, in milliseconds.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CacheIoCostTerms {
+    fixed_ms: f64,
+    capture_per_mib_ms: f64,
+    restore_per_mib_ms: f64,
+    per_chain_hop_ms: f64,
+}
+
+impl CacheIoCostTerms {
+    pub const DEFAULT: Self = Self {
+        fixed_ms: 1.0,
+        capture_per_mib_ms: 0.25,
+        restore_per_mib_ms: 0.25,
+        per_chain_hop_ms: 0.5,
+    };
+
+    pub fn new(
+        fixed_ms: f64,
+        capture_per_mib_ms: f64,
+        restore_per_mib_ms: f64,
+        per_chain_hop_ms: f64,
+    ) -> Option<Self> {
+        let valid = |v: f64| v.is_finite() && v >= 0.0;
+        (valid(fixed_ms)
+            && valid(capture_per_mib_ms)
+            && valid(restore_per_mib_ms)
+            && valid(per_chain_hop_ms))
+        .then_some(Self {
+            fixed_ms,
+            capture_per_mib_ms,
+            restore_per_mib_ms,
+            per_chain_hop_ms,
+        })
+    }
+
+    pub const fn fixed_ms(&self) -> f64 {
+        self.fixed_ms
+    }
+
+    pub const fn capture_per_mib_ms(&self) -> f64 {
+        self.capture_per_mib_ms
+    }
+
+    pub const fn restore_per_mib_ms(&self) -> f64 {
+        self.restore_per_mib_ms
+    }
+
+    pub const fn per_chain_hop_ms(&self) -> f64 {
+        self.per_chain_hop_ms
+    }
+
+    pub fn predict_capture(&self, shape: &CacheCaptureShape) -> Duration {
+        let mib = shape.bytes as f64 / BYTES_PER_MIB;
+        duration_from_millis(self.fixed_ms + self.capture_per_mib_ms * mib)
+    }
+
+    pub fn predict_restore(&self, shape: &CacheRestoreShape) -> Duration {
+        let mib = shape.bytes as f64 / BYTES_PER_MIB;
+        let hops = f64::from(shape.chain_depth);
+        duration_from_millis(
+            self.fixed_ms + self.restore_per_mib_ms * mib + self.per_chain_hop_ms * hops,
+        )
+    }
+}
+
+impl Default for CacheIoCostTerms {
+    fn default() -> Self {
+        Self::DEFAULT
+    }
+}
 
 /// The tokens one native microbatch takes. A step's prompt tokens run in
 /// ceil(tokens / ubatch) of them, and part of the fixed cost recurs with each.
@@ -112,6 +198,31 @@ pub trait StepCostModel: Send {
     fn decode_observed(&self) -> Option<u64> {
         None
     }
+    /// Wall time of a prefix-cache capture.
+    fn predict_capture(&self, shape: &CacheCaptureShape) -> Duration {
+        CacheIoCostTerms::DEFAULT.predict_capture(shape)
+    }
+    /// A prefix-cache capture of `shape` took `actual`.
+    fn observe_capture(&mut self, _shape: &CacheCaptureShape, _actual: Duration) {}
+    /// Wall time of a prefix-cache restore.
+    fn predict_restore(&self, shape: &CacheRestoreShape) -> Duration {
+        CacheIoCostTerms::DEFAULT.predict_restore(shape)
+    }
+    /// A prefix-cache restore of `shape` took `actual`.
+    fn observe_restore(&mut self, _shape: &CacheRestoreShape, _actual: Duration) {}
+    /// Whether restoring `restore` is predicted faster than prefilling `prefill_tokens`.
+    fn restore_beats_prefill(
+        &self,
+        restore: &CacheRestoreShape,
+        prefill_tokens: usize,
+        deepest_context: usize,
+    ) -> bool {
+        if prefill_tokens == 0 {
+            return false;
+        }
+        self.predict_restore(restore)
+            < self.predict(&StepShape::prompt_only(prefill_tokens, 1, deepest_context))
+    }
 }
 
 /// The cost of a step whose generating rows share it with prompt chunks,
@@ -160,8 +271,12 @@ impl MixOrSplit {
         }
     }
 
+    pub(super) fn split_cost(&self) -> Duration {
+        self.prompt_step.saturating_add(self.decode_step)
+    }
+
     pub fn mixing_pays(&self) -> bool {
-        self.mixed < self.prompt_step + self.decode_step
+        self.mixed < self.split_cost()
     }
 
     /// What the step adds to each generating request's gap: the mixed
@@ -313,7 +428,10 @@ impl StepCostTerms {
 }
 
 fn duration_from_millis(millis: f64) -> Duration {
-    Duration::from_secs_f64(millis.max(0.0) / 1_000.0)
+    if millis.is_nan() || millis <= 0.0 {
+        return Duration::ZERO;
+    }
+    Duration::try_from_secs_f64(millis / 1_000.0).unwrap_or(Duration::MAX)
 }
 
 /// What sharing a step saves over two steps, measured where the linear
@@ -372,6 +490,7 @@ pub struct FixedStepCost {
     /// Added to a step of one decode row alone.
     pub one_row: f64,
     pub ubatch: Ubatch,
+    pub cache_io: CacheIoCostTerms,
 }
 
 impl FixedStepCost {
@@ -382,6 +501,7 @@ impl FixedStepCost {
         mix_gains: Some(MixGainTable::GB10_QWEN35_4B),
         one_row: 0.947,
         ubatch: Ubatch::DEFAULT,
+        cache_io: CacheIoCostTerms::DEFAULT,
     };
 
     pub const fn linear(terms: StepCostTerms, ubatch: Ubatch) -> Self {
@@ -390,7 +510,12 @@ impl FixedStepCost {
             mix_gains: None,
             one_row: 0.0,
             ubatch,
+            cache_io: CacheIoCostTerms::DEFAULT,
         }
+    }
+
+    pub const fn with_cache_io(self, cache_io: CacheIoCostTerms) -> Self {
+        Self { cache_io, ..self }
     }
 
     fn millis(&self, shape: &StepShape) -> f64 {
@@ -438,6 +563,14 @@ impl StepCostModel for FixedStepCost {
     fn ubatch(&self) -> Option<Ubatch> {
         Some(self.ubatch)
     }
+
+    fn predict_capture(&self, shape: &CacheCaptureShape) -> Duration {
+        self.cache_io.predict_capture(shape)
+    }
+
+    fn predict_restore(&self, shape: &CacheRestoreShape) -> Duration {
+        self.cache_io.predict_restore(shape)
+    }
 }
 
 /// The linear terms refitted on every finished step by recursive least
@@ -453,6 +586,9 @@ pub struct OnlineStepCost {
     mixed_observed: u64,
     decode_observed: u64,
     ubatch: Ubatch,
+    cache_io: CacheIoCostTerms,
+    capture_observed: u64,
+    restore_observed: u64,
 }
 
 impl OnlineStepCost {
@@ -491,6 +627,10 @@ impl OnlineStepCost {
     const MIXED_WARMUP_INNOVATION_MS: f64 = 25.0;
     const MAX_VARIANCE: f64 = 1.0e4;
     const FORGETTING: f64 = 0.995;
+    const CACHE_IO_EWMA_ALPHA: f64 = 0.2;
+    const CACHE_IO_MIN_RATE_BYTES: u64 = 64 * 1024;
+    const CACHE_IO_MAX_SAMPLE_PER_MIB_MS: f64 = 60_000.0;
+    const CACHE_IO_MAX_INNOVATION_MS: f64 = 50.0;
 
     pub fn seeded(seed: StepCostTerms, ubatch: Ubatch) -> Self {
         let mut terms = seed.as_array();
@@ -511,7 +651,55 @@ impl OnlineStepCost {
             mixed_observed: 0,
             decode_observed: 0,
             ubatch,
+            cache_io: CacheIoCostTerms::DEFAULT,
+            capture_observed: 0,
+            restore_observed: 0,
         }
+    }
+
+    pub fn cache_io(&self) -> CacheIoCostTerms {
+        self.cache_io
+    }
+
+    fn update_cache_io_per_mib(
+        &mut self,
+        is_capture: bool,
+        bytes: u64,
+        chain_depth: u16,
+        actual: Duration,
+    ) {
+        if bytes < Self::CACHE_IO_MIN_RATE_BYTES {
+            return;
+        }
+        let actual_ms = actual.as_secs_f64() * 1_000.0;
+        if !actual_ms.is_finite() || actual_ms < 0.0 {
+            return;
+        }
+        let mib = bytes as f64 / BYTES_PER_MIB;
+        let hop_ms = self.cache_io.per_chain_hop_ms * f64::from(chain_depth);
+        let sample = ((actual_ms - self.cache_io.fixed_ms - hop_ms).max(0.0) / mib)
+            .min(Self::CACHE_IO_MAX_SAMPLE_PER_MIB_MS);
+        let (rate, count) = if is_capture {
+            (
+                &mut self.cache_io.capture_per_mib_ms,
+                &mut self.capture_observed,
+            )
+        } else {
+            (
+                &mut self.cache_io.restore_per_mib_ms,
+                &mut self.restore_observed,
+            )
+        };
+        if *count == 0 {
+            *rate = sample;
+        } else {
+            let innovation = (sample - *rate).clamp(
+                -Self::CACHE_IO_MAX_INNOVATION_MS,
+                Self::CACHE_IO_MAX_INNOVATION_MS,
+            );
+            *rate = (*rate + Self::CACHE_IO_EWMA_ALPHA * innovation).max(0.0);
+        }
+        *count = count.saturating_add(1);
     }
 
     fn scaled_features(&self, shape: &StepShape) -> [f64; StepCostTerms::COUNT] {
@@ -650,6 +838,22 @@ impl StepCostModel for OnlineStepCost {
 
     fn decode_observed(&self) -> Option<u64> {
         Some(self.decode_observed)
+    }
+
+    fn predict_capture(&self, shape: &CacheCaptureShape) -> Duration {
+        self.cache_io.predict_capture(shape)
+    }
+
+    fn observe_capture(&mut self, shape: &CacheCaptureShape, actual: Duration) {
+        self.update_cache_io_per_mib(true, shape.bytes, 0, actual);
+    }
+
+    fn predict_restore(&self, shape: &CacheRestoreShape) -> Duration {
+        self.cache_io.predict_restore(shape)
+    }
+
+    fn observe_restore(&mut self, shape: &CacheRestoreShape, actual: Duration) {
+        self.update_cache_io_per_mib(false, shape.bytes, shape.chain_depth, actual);
     }
 }
 

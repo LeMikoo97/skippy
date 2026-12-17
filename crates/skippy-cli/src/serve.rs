@@ -186,6 +186,7 @@ async fn serve_binary_stage(mut args: ServeCommandArgs) -> Result<()> {
     args.stage.config = args.public.config.clone().context("--config is required")?;
     args.stage.topology = args.public.topology.clone();
     args.stage.metrics_otlp_grpc = args.public.metrics_otlp_grpc.clone();
+    args.stage.metrics_otlp_http = args.public.metrics_otlp_http.clone();
     args.stage.telemetry_queue_capacity = args.public.telemetry_queue_capacity;
     args.stage.telemetry_level = args.public.telemetry_level;
     args.stage.worker_only = args.worker_only;

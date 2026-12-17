@@ -121,6 +121,7 @@ pub(super) fn recurrent_test_backend_with_lanes(
             shared_prefix_record_limit: 0,
             prefill_admission: Default::default(),
             retention: Default::default(),
+            persistence: None,
         }),
         native_mtp_enabled: false,
         load_mode: LoadMode::RuntimeSlice,

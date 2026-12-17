@@ -394,6 +394,7 @@ mod tests {
                 mtp_source: skippy_runtime::MtpSource::Disabled,
                 recurrent_rollback_tokens: 0,
                 metrics_otlp_grpc: None,
+                trace: Default::default(),
                 telemetry_queue_capacity: 0,
                 telemetry_level: skippy_serving::telemetry::TelemetryLevel::Off,
                 session_lifecycle_observer: None,

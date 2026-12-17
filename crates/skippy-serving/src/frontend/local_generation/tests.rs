@@ -1003,6 +1003,7 @@ fn saturated_command_queue_defers_decode_headroom_eviction_to_first_decode_on_ti
             codec: skippy_protocol::StageKvCacheCodec::Native,
             prefill_admission: Default::default(),
             retention: Default::default(),
+            persistence: None,
         }),
         ..StageConfig::default()
     };

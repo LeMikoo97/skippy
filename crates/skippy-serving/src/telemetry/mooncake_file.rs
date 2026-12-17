@@ -198,25 +198,27 @@ impl TraceSink for MooncakeFileTraceSink {
         false
     }
 
-    fn mooncake_hasher(&self) -> Option<&PrefixBlockHasher> {
+    fn flush(&self, timeout: Duration) {
+        self.file.flush(timeout);
+    }
+}
+
+impl MooncakeFileTraceSink {
+    pub(super) fn mooncake_hasher(&self) -> Option<&PrefixBlockHasher> {
         Some(self.file.hasher())
     }
 
-    fn observe_mooncake_arrival(&self, arrival_unix_nanos: u64) {
+    pub(super) fn observe_mooncake_arrival(&self, arrival_unix_nanos: u64) {
         self.file.observe_arrival(arrival_unix_nanos);
     }
 
-    fn record_mooncake_request(&self, record: &MooncakeRequestRecord) {
+    pub(super) fn record_mooncake_request(&self, record: &MooncakeRequestRecord) {
         if record.input_length == 0 {
             return;
         }
         if !self.file.try_send(record.clone()) {
             self.stats.dropped.fetch_add(1, Ordering::Relaxed);
         }
-    }
-
-    fn flush(&self, timeout: Duration) {
-        self.file.flush(timeout);
     }
 }
 

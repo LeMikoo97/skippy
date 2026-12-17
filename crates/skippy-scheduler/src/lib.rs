@@ -8,6 +8,7 @@ mod cache_policy;
 mod capacity;
 mod config;
 mod engine;
+pub mod resource_plan;
 mod sequence;
 pub mod speculative;
 pub mod step_plan;
